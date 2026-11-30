@@ -36,6 +36,15 @@ const GRAPH_BUDGET: u64 = 1;
 const QUORUM_OK: u64 = 0;
 const QUORUM_INVALID_THRESHOLD: u64 = 2;
 const QUORUM_BAD_INPUT: u64 = 3;
+const QUORUM_DUPLICATE_KEYID: u64 = 4;
+
+// Key kinds of the role quorum (match `@vesper/loom-tuf`).
+const KEY_KIND_ED25519: u64 = 1;
+const KEY_KIND_ECDSA_P256: u64 = 2;
+const KEY_KIND_RSA_PSS_SHA256: u64 = 3;
+
+/// Length of a TUF key id (SHA-256 of the canonical key).
+pub const KEYID_LEN: usize = 32;
 
 #[cfg(unix)]
 pub mod state;
@@ -420,6 +429,117 @@ pub fn verify_ed25519_quorum(
         QUORUM_INVALID_THRESHOLD => fail("invalid role threshold"),
         QUORUM_BAD_INPUT => fail("malformed quorum input buffer"),
         _ => fail("role signature threshold not met"),
+    }
+}
+
+/// A TUF key type together with its one signature scheme.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RoleKeyKind {
+    /// `ed25519`: a raw 32-byte public key.
+    Ed25519,
+    /// `ecdsa-sha2-nistp256`: an uncompressed SEC1 point, ASN.1 signatures.
+    EcdsaP256,
+    /// `rsassa-pss-sha256`: a DER `RSAPublicKey`, 2048 to 8192 bits.
+    RsaPssSha256,
+}
+
+impl RoleKeyKind {
+    fn code(self) -> u64 {
+        match self {
+            RoleKeyKind::Ed25519 => KEY_KIND_ED25519,
+            RoleKeyKind::EcdsaP256 => KEY_KIND_ECDSA_P256,
+            RoleKeyKind::RsaPssSha256 => KEY_KIND_RSA_PSS_SHA256,
+        }
+    }
+}
+
+/// A decoded verification key of a root or delegation.
+#[derive(Clone, Copy, Debug)]
+pub struct RoleKey<'a> {
+    pub id: [u8; KEYID_LEN],
+    pub kind: RoleKeyKind,
+    pub public: &'a [u8],
+}
+
+/// One signature of a signed role.
+#[derive(Clone, Copy, Debug)]
+pub struct RoleSignature<'a> {
+    pub keyid: [u8; KEYID_LEN],
+    pub sig: &'a [u8],
+}
+
+/// Checks a role's signature threshold over the canonical `signed` bytes
+/// with `@vesper/loom-tuf` (Ed25519, ECDSA P-256 and RSA-PSS keys). A
+/// repeated signature keyid is an error; unauthorized or unknown keys and bad
+/// signatures do not count.
+pub fn verify_role_quorum(
+    payload: &[u8],
+    role_keyids: &[[u8; KEYID_LEN]],
+    threshold: u64,
+    keys: &[RoleKey<'_>],
+    signatures: &[RoleSignature<'_>],
+) -> Result<(), TufError> {
+    let role_keyids = role_keyids.concat();
+    let key_ids = keys.iter().flat_map(|k| k.id).collect::<Vec<u8>>();
+    let key_kinds: Vec<u64> = keys.iter().map(|k| k.kind.code()).collect();
+    let key_flat = keys
+        .iter()
+        .flat_map(|k| k.public.to_vec())
+        .collect::<Vec<u8>>();
+    let key_lens: Vec<u64> = keys.iter().map(|k| k.public.len() as u64).collect();
+    let sig_ids = signatures.iter().flat_map(|s| s.keyid).collect::<Vec<u8>>();
+    let sig_flat = signatures
+        .iter()
+        .flat_map(|s| s.sig.to_vec())
+        .collect::<Vec<u8>>();
+    let sig_lens: Vec<u64> = signatures.iter().map(|s| s.sig.len() as u64).collect();
+    match binding::tuf_verify_role_quorum(
+        payload,
+        &role_keyids,
+        threshold,
+        &key_ids,
+        &key_kinds,
+        &key_flat,
+        &key_lens,
+        &sig_ids,
+        &sig_flat,
+        &sig_lens,
+    ) {
+        QUORUM_OK => Ok(()),
+        QUORUM_INVALID_THRESHOLD => fail("invalid role threshold"),
+        QUORUM_BAD_INPUT => fail("malformed quorum input buffer"),
+        QUORUM_DUPLICATE_KEYID => fail("duplicate signature keyid"),
+        _ => fail("role signature threshold not met"),
+    }
+}
+
+/// Why [`canonical_json`] could not produce canonical bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CanonicalJsonError {
+    /// Not valid JSON (or nested deeper than serde_json's limit of 128).
+    Invalid,
+    /// A number is a float, which canonical JSON forbids.
+    Float,
+    /// A string is not ASCII, so it needs Unicode NFC normalization, which
+    /// the Vesper implementation does not do yet.
+    NeedsNormalization,
+}
+
+const CANON_INVALID: u64 = 1;
+const CANON_FLOAT: u64 = 2;
+const CANON_NON_ASCII: u64 = 3;
+
+/// The OLPC canonical JSON form of an ASCII JSON document (sorted keys, only
+/// the quote and backslash escaped, integers only), computed by
+/// `@vesper/loom-tuf`; the bytes `tough` signs and checks.
+pub fn canonical_json(document: &[u8]) -> Result<Vec<u8>, CanonicalJsonError> {
+    let mut out = Vec::new();
+    match binding::tuf_canonical_json(document, &mut out) {
+        QUORUM_OK => Ok(out),
+        CANON_FLOAT => Err(CanonicalJsonError::Float),
+        CANON_NON_ASCII => Err(CanonicalJsonError::NeedsNormalization),
+        CANON_INVALID => Err(CanonicalJsonError::Invalid),
+        _ => Err(CanonicalJsonError::Invalid),
     }
 }
 

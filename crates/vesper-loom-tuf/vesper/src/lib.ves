@@ -4,7 +4,9 @@
 //
 // @export abi 4 options
 use self::checkpoint::parse_checkpoint_json as parse_checkpoint_json_impl;
-use @vesper/crypto::{CryptoError, HashAlg, ed25519_verify, hash};
+use @vesper/crypto::{
+    CryptoError, EcdsaAlg, HashAlg, RsaAlg, ecdsa_verify, ed25519_verify, hash, rsa_verify
+};
 
 // ---------------------------------------------------------------------------
 // Named protocol, ASCII, UTF-8, and limit constants.
@@ -102,6 +104,13 @@ const QUORUM_OK: u64 = 0;
 const QUORUM_INSUFFICIENT: u64 = 1;
 const QUORUM_INVALID_THRESHOLD: u64 = 2;
 const QUORUM_BAD_INPUT: u64 = 3;
+const QUORUM_DUPLICATE_KEYID: u64 = 4;
+const LENS_OVERFLOW: u64 = 18446744073709551615;
+
+// Key kinds of `tuf_verify_role_quorum` (TUF key type with its one scheme).
+const KEY_KIND_ED25519: u64 = 1;
+const KEY_KIND_ECDSA_P256: u64 = 2;
+const KEY_KIND_RSA_PSS_SHA256: u64 = 3;
 
 // Hex encoding constants.
 const HEX_NIBBLE_MASK: u8 = 15;
@@ -881,6 +890,152 @@ pub fn tuf_verify_ed25519_quorum(
     QUORUM_INSUFFICIENT
 }
 
+// Start of entry `index` in a flat buffer whose entry lengths are `lens`.
+fn entry_offset(in lens: ChunkSeq[u64], index: u64) -> u64 {
+    let mut off: u64 = 0;
+    let mut i: u64 = 0;
+    loop {
+        if i >= index {
+            break;
+        }
+        off = wrapping_add(off, at_u64(in lens, i));
+        i = wrapping_add(i, 1);
+    }
+    off
+}
+
+// The sum of `lens`, or `u64::MAX` as soon as it passes `limit` (so a length
+// that would wrap the sum can never match a buffer's size).
+fn sum_lens(in lens: ChunkSeq[u64], limit: u64) -> u64 {
+    let mut total: u64 = 0;
+    let mut i: u64 = 0;
+    loop {
+        if i >= lens.len() {
+            return total;
+        }
+        let len = at_u64(in lens, i);
+        if len > wrapping_sub(limit, total) {
+            return LENS_OVERFLOW;
+        }
+        total = wrapping_add(total, len);
+        i = wrapping_add(i, 1);
+    }
+}
+
+fn find_keyid(in ids: ChunkSeq[u8], count: u64, in sig_ids: ChunkSeq[u8], sig_index: u64) -> u64 {
+    let sig_off = wrapping_mul(sig_index, KEYID_BYTES);
+    let mut k: u64 = 0;
+    loop {
+        if k >= count {
+            return count;
+        }
+        if bytes_eq_at(in ids, wrapping_mul(k, KEYID_BYTES), in sig_ids, sig_off, KEYID_BYTES) {
+            return k;
+        }
+        k = wrapping_add(k, 1);
+    }
+}
+
+fn verify_with_key(
+    kind: u64,
+    in key: Slice[u8],
+    in payload: Slice[u8],
+    in sig: Slice[u8]
+) -> bool eff [Ffi[Crypto]] {
+    if kind == KEY_KIND_ED25519 {
+        return ed25519_verify(in key, in payload, in sig);
+    }
+    if kind == KEY_KIND_ECDSA_P256 {
+        return ecdsa_verify(EcdsaAlg::P256Sha256Asn1, in key, in payload, in sig);
+    }
+    if kind == KEY_KIND_RSA_PSS_SHA256 {
+        return rsa_verify(RsaAlg::PssSha256, in key, in payload, in sig);
+    }
+    false
+}
+
+// TUF role threshold check over typed keys, as `tough`'s `Root::verify_role`:
+// a repeated signature keyid is an error; a signature counts when its keyid
+// is authorized for the role, names a known key and verifies; the count must
+// reach the threshold.
+pub fn tuf_verify_role_quorum(
+    in payload: ChunkSeq[u8],
+    in role_keyids: ChunkSeq[u8],
+    threshold: u64,
+    in key_ids: ChunkSeq[u8],
+    in key_kinds: ChunkSeq[u64],
+    in key_flat: ChunkSeq[u8],
+    in key_lens: ChunkSeq[u64],
+    in sig_ids: ChunkSeq[u8],
+    in sig_flat: ChunkSeq[u8],
+    in sig_lens: ChunkSeq[u64]
+) -> u64 eff [Ffi[Crypto]] {
+    if threshold == 0 {
+        return QUORUM_INVALID_THRESHOLD;
+    }
+    let key_count = key_ids.len() >> KEYID_SHIFT;
+    let sig_count = sig_ids.len() >> KEYID_SHIFT;
+    let role_count = role_keyids.len() >> KEYID_SHIFT;
+    if (role_keyids.len() & KEYID_MASK) != 0
+        || (key_ids.len() & KEYID_MASK) != 0
+        || (sig_ids.len() & KEYID_MASK) != 0
+        || key_kinds.len() != key_count
+        || key_lens.len() != key_count
+        || sig_lens.len() != sig_count
+        || sum_lens(in key_lens, key_flat.len()) != key_flat.len()
+        || sum_lens(in sig_lens, sig_flat.len()) != sig_flat.len()
+    {
+        return QUORUM_BAD_INPUT;
+    }
+    let mut valid: u64 = 0;
+    let mut si: u64 = 0;
+    loop {
+        if si >= sig_count {
+            break;
+        }
+        // A keyid repeated among the signatures fails the whole role.
+        let mut prev: u64 = 0;
+        loop {
+            if prev >= si {
+                break;
+            }
+            if bytes_eq_at(
+                in sig_ids,
+                wrapping_mul(prev, KEYID_BYTES),
+                in sig_ids,
+                wrapping_mul(si, KEYID_BYTES),
+                KEYID_BYTES
+            ) {
+                return QUORUM_DUPLICATE_KEYID;
+            }
+            prev = wrapping_add(prev, 1);
+        }
+        let authorized = find_keyid(in role_keyids, role_count, in sig_ids, si) < role_count;
+        if authorized {
+            let ki = find_keyid(in key_ids, key_count, in sig_ids, si);
+            if ki < key_count {
+                let k_start = entry_offset(in key_lens, ki);
+                let k_end = wrapping_add(k_start, at_u64(in key_lens, ki));
+                let s_start = entry_offset(in sig_lens, si);
+                let s_end = wrapping_add(s_start, at_u64(in sig_lens, si));
+                if verify_with_key(
+                    at_u64(in key_kinds, ki),
+                    in key_flat[k_start..k_end],
+                    in payload.as_slice(),
+                    in sig_flat[s_start..s_end]
+                ) {
+                    valid = wrapping_add(valid, 1);
+                }
+            }
+        }
+        si = wrapping_add(si, 1);
+    }
+    if valid >= threshold {
+        return QUORUM_OK;
+    }
+    QUORUM_INSUFFICIENT
+}
+
 // ---------------------------------------------------------------------------
 // TUF role-name percent-encoding/decoding and checkpoint structural invariants.
 
@@ -1334,4 +1489,620 @@ pub fn tuf_encode_checkpoint_json(
     push_cjson_string(inout buf, in checksum, 0, checksum.len());
     buf.push(BYTE_RBRACE);
     buf
+}
+
+// ---------------------------------------------------------------------------
+// Canonical JSON (olpc-cjson), ASCII documents. Strings that need Unicode NFC
+// normalization are reported as `CANON_NON_ASCII` so the caller can fall back
+// until the Unicode data package lands.
+
+const CANON_OK: u64 = 0;
+const CANON_INVALID: u64 = 1;
+const CANON_FLOAT: u64 = 2;
+const CANON_NON_ASCII: u64 = 3;
+
+// serde_json's default recursion limit (128) rejects the 128th nested array
+// or object, so 127 levels are the most it accepts.
+const CANON_MAX_DEPTH: u64 = 127;
+// Marks a float inside a value; it is an error only if it reaches the output
+// (a float in a duplicate key's overridden value is dropped, as in serde_json).
+const CANON_FLOAT_MARK: u8 = 255;
+const ASCII_LIMIT: u8 = 128;
+const CANON_UNICODE_ESCAPE_DIGITS: u64 = 4;
+const HEX_SHIFT_BITS: u64 = 4;
+const HEX_ALPHA_OFFSET: u8 = 10;
+const BYTE_BACKSPACE: u8 = 8;
+const BYTE_FORM_FEED: u8 = 12;
+const BYTE_PLUS_SIGN: u8 = 43;
+const BYTE_UPPER_E_CHAR: u8 = 69;
+const BYTE_LOWER_E_CHAR: u8 = 101;
+const I64_MIN_MAGNITUDE: u64 = 9223372036854775808;
+const U64_MAX_DIV_10: u64 = 1844674407370955161;
+const U64_MAX_LAST_DIGIT: u64 = 5;
+const DECIMAL_BASE: u64 = 10;
+// Significant digits kept to decide whether a float overflows f64, the
+// largest decimal exponent of a finite f64 (1.797...e308), and f64::MAX's
+// first 17 significant digits.
+const FLOAT_SIG_DIGITS: u64 = 17;
+const FLOAT_MAX_EXP: u64 = 308;
+const FLOAT_MAX_SIG: u64 = 17976931348623158;
+const FLOAT_EXP_CAP: u64 = 1099511627776;
+
+const CMP_LESS: u64 = 0;
+const CMP_EQUAL: u64 = 1;
+const CMP_GREATER: u64 = 2;
+
+fn canon_set_err(inout err: u64, code: u64) {
+    if err == CANON_OK {
+        err = code;
+    }
+}
+
+fn canon_skip_ws(in src: ChunkSeq[u8], pos: u64) -> u64 {
+    let n = src.len();
+    let mut i = pos;
+    loop {
+        if i >= n {
+            return i;
+        }
+        let b = at_u8(in src, i);
+        if b != BYTE_SPACE && b != BYTE_TAB && b != BYTE_LF && b != BYTE_CR {
+            return i;
+        }
+        i = wrapping_add(i, 1);
+    }
+}
+
+fn canon_hex_value(b: u8) -> u64 {
+    if b >= BYTE_ZERO && b <= BYTE_NINE {
+        return widen_u64(wrapping_sub(b, BYTE_ZERO));
+    }
+    if b >= BYTE_LOWER_A && b <= BYTE_LOWER_F {
+        return widen_u64(wrapping_add(wrapping_sub(b, BYTE_LOWER_A), HEX_ALPHA_OFFSET));
+    }
+    if b >= BYTE_UPPER_A && b <= BYTE_UPPER_F {
+        return widen_u64(wrapping_add(wrapping_sub(b, BYTE_UPPER_A), HEX_ALPHA_OFFSET));
+    }
+    HEX_BAD
+}
+
+const HEX_BAD: u64 = 256;
+
+fn canon_push_char(inout buf_out: ChunkSeq[u8], b: u8) {
+    // olpc-cjson escapes only the quote and the backslash.
+    if b == BYTE_QUOTE || b == BYTE_BACKSLASH {
+        buf_out.push(BYTE_BACKSLASH);
+    }
+    buf_out.push(b);
+}
+
+// `pos` is at the opening quote. Appends the quoted canonical string.
+fn canon_string(
+    in src: ChunkSeq[u8],
+    pos: u64,
+    inout buf_out: ChunkSeq[u8],
+    inout err: u64
+) -> u64 {
+    let n = src.len();
+    buf_out.push(BYTE_QUOTE);
+    let mut i = wrapping_add(pos, 1);
+    loop {
+        if i >= n {
+            canon_set_err(inout err, CANON_INVALID);
+            return i;
+        }
+        let b = at_u8(in src, i);
+        if b == BYTE_QUOTE {
+            buf_out.push(BYTE_QUOTE);
+            return wrapping_add(i, 1);
+        }
+        if b >= ASCII_LIMIT {
+            canon_set_err(inout err, CANON_NON_ASCII);
+            i = wrapping_add(i, 1);
+            continue;
+        }
+        if b < BYTE_SPACE {
+            canon_set_err(inout err, CANON_INVALID);
+            return i;
+        }
+        if b != BYTE_BACKSLASH {
+            buf_out.push(b);
+            i = wrapping_add(i, 1);
+            continue;
+        }
+        let e = at_u8(in src, wrapping_add(i, 1));
+        i = wrapping_add(i, 2);
+        if e == BYTE_QUOTE || e == BYTE_BACKSLASH || e == BYTE_SLASH {
+            canon_push_char(inout buf_out, e);
+        } else if e == BYTE_LOWER_B {
+            buf_out.push(BYTE_BACKSPACE);
+        } else if e == BYTE_LOWER_F {
+            buf_out.push(BYTE_FORM_FEED);
+        } else if e == BYTE_LOWER_N {
+            buf_out.push(BYTE_LF);
+        } else if e == BYTE_LOWER_R {
+            buf_out.push(BYTE_CR);
+        } else if e == BYTE_LOWER_T {
+            buf_out.push(BYTE_TAB);
+        } else if e == BYTE_LOWER_U {
+            let mut code: u64 = 0;
+            let mut d: u64 = 0;
+            loop {
+                if d >= CANON_UNICODE_ESCAPE_DIGITS {
+                    break;
+                }
+                let h = canon_hex_value(at_u8(in src, wrapping_add(i, d)));
+                if h == HEX_BAD {
+                    canon_set_err(inout err, CANON_INVALID);
+                    return i;
+                }
+                code = (code << HEX_SHIFT_BITS) | h;
+                d = wrapping_add(d, 1);
+            }
+            i = wrapping_add(i, CANON_UNICODE_ESCAPE_DIGITS);
+            if code >= widen_u64(ASCII_LIMIT) {
+                canon_set_err(inout err, CANON_NON_ASCII);
+            } else {
+                canon_push_char(inout buf_out, wrapping_u8(code));
+            }
+        } else {
+            canon_set_err(inout err, CANON_INVALID);
+            return i;
+        }
+    }
+}
+
+fn canon_is_digit(b: u8) -> bool {
+    b >= BYTE_ZERO && b <= BYTE_NINE
+}
+
+// Appends a canonical number, or the float mark for a number serde_json
+// reads as a float. Returns the position after the number.
+fn canon_number(
+    in src: ChunkSeq[u8],
+    pos: u64,
+    inout buf_out: ChunkSeq[u8],
+    inout err: u64
+) -> u64 {
+    let mut i = pos;
+    let negative = at_u8(in src, i) == BYTE_DASH;
+    if negative {
+        i = wrapping_add(i, 1);
+    }
+    let first = at_u8(in src, i);
+    if !canon_is_digit(first) {
+        canon_set_err(inout err, CANON_INVALID);
+        return i;
+    }
+    let mut magnitude: u64 = 0;
+    let mut overflow = false;
+    // Decimal exponent of the first significant digit is
+    // `exp_up - exp_down`; `sig` holds its first 17 significant digits.
+    let mut seen_nonzero = false;
+    let mut sig: u64 = 0;
+    let mut sig_count: u64 = 0;
+    let mut exp_up: u64 = 0;
+    let mut exp_down: u64 = 0;
+    if first == BYTE_ZERO {
+        i = wrapping_add(i, 1);
+    } else {
+        loop {
+            let d = at_u8(in src, i);
+            if !canon_is_digit(d) {
+                break;
+            }
+            let v = widen_u64(wrapping_sub(d, BYTE_ZERO));
+            if magnitude > U64_MAX_DIV_10
+                || (magnitude == U64_MAX_DIV_10 && v > U64_MAX_LAST_DIGIT)
+            {
+                overflow = true;
+            }
+            magnitude = wrapping_add(wrapping_mul(magnitude, DECIMAL_BASE), v);
+            if seen_nonzero {
+                exp_up = wrapping_add(exp_up, 1);
+            }
+            seen_nonzero = true;
+            if sig_count < FLOAT_SIG_DIGITS {
+                sig = wrapping_add(wrapping_mul(sig, DECIMAL_BASE), v);
+                sig_count = wrapping_add(sig_count, 1);
+            }
+            i = wrapping_add(i, 1);
+        }
+    }
+    let mut is_float = false;
+    if at_u8(in src, i) == BYTE_DOT {
+        is_float = true;
+        i = wrapping_add(i, 1);
+        if !canon_is_digit(at_u8(in src, i)) {
+            canon_set_err(inout err, CANON_INVALID);
+            return i;
+        }
+        loop {
+            let d = at_u8(in src, i);
+            if !canon_is_digit(d) {
+                break;
+            }
+            let v = widen_u64(wrapping_sub(d, BYTE_ZERO));
+            if !seen_nonzero {
+                exp_down = wrapping_add(exp_down, 1);
+                if v != 0 {
+                    seen_nonzero = true;
+                }
+            }
+            if seen_nonzero && sig_count < FLOAT_SIG_DIGITS {
+                sig = wrapping_add(wrapping_mul(sig, DECIMAL_BASE), v);
+                sig_count = wrapping_add(sig_count, 1);
+            }
+            i = wrapping_add(i, 1);
+        }
+    }
+    let mut exp_mag: u64 = 0;
+    let mut exp_negative = false;
+    let e = at_u8(in src, i);
+    if e == BYTE_LOWER_E_CHAR || e == BYTE_UPPER_E_CHAR {
+        is_float = true;
+        i = wrapping_add(i, 1);
+        let s = at_u8(in src, i);
+        if s == BYTE_PLUS_SIGN || s == BYTE_DASH {
+            exp_negative = s == BYTE_DASH;
+            i = wrapping_add(i, 1);
+        }
+        if !canon_is_digit(at_u8(in src, i)) {
+            canon_set_err(inout err, CANON_INVALID);
+            return i;
+        }
+        loop {
+            let d = at_u8(in src, i);
+            if !canon_is_digit(d) {
+                break;
+            }
+            if exp_mag < FLOAT_EXP_CAP {
+                exp_mag = wrapping_add(
+                    wrapping_mul(exp_mag, DECIMAL_BASE),
+                    widen_u64(wrapping_sub(d, BYTE_ZERO))
+                );
+            }
+            i = wrapping_add(i, 1);
+        }
+    }
+    if !is_float {
+        if overflow {
+            is_float = true;
+        }
+        if negative && (magnitude > I64_MIN_MAGNITUDE || magnitude == 0) {
+            is_float = true;
+        }
+    }
+    if is_float {
+        // serde_json refuses a float that rounds to infinity; the
+        // boundary case (the 17 leading digits equal f64::MAX's) is reported
+        // as a float rather than an overflow.
+        if seen_nonzero {
+            let mut up = exp_up;
+            let mut down = exp_down;
+            if exp_negative {
+                down = wrapping_add(down, exp_mag);
+            } else {
+                up = wrapping_add(up, exp_mag);
+            }
+            let mut padded = sig;
+            let mut pc = sig_count;
+            loop {
+                if pc >= FLOAT_SIG_DIGITS {
+                    break;
+                }
+                padded = wrapping_mul(padded, DECIMAL_BASE);
+                pc = wrapping_add(pc, 1);
+            }
+            let floor_exp = wrapping_add(down, FLOAT_MAX_EXP);
+            if up > floor_exp || (up == floor_exp && padded > FLOAT_MAX_SIG) {
+                canon_set_err(inout err, CANON_INVALID);
+                return i;
+            }
+        }
+        buf_out.push(CANON_FLOAT_MARK);
+    } else {
+        let mut k = pos;
+        loop {
+            if k >= i {
+                break;
+            }
+            buf_out.push(at_u8(in src, k));
+            k = wrapping_add(k, 1);
+        }
+    }
+    i
+}
+
+fn canon_literal(
+    in src: ChunkSeq[u8],
+    pos: u64,
+    in word: Str,
+    inout buf_out: ChunkSeq[u8],
+    inout err: u64
+) -> u64 {
+    let len = word.len();
+    let mut k: u64 = 0;
+    loop {
+        if k >= len {
+            break;
+        }
+        if at_u8(in src, wrapping_add(pos, k)) != str_byte(in word, k) {
+            canon_set_err(inout err, CANON_INVALID);
+            return pos;
+        }
+        buf_out.push(str_byte(in word, k));
+        k = wrapping_add(k, 1);
+    }
+    wrapping_add(pos, len)
+}
+
+// Lexicographic comparison of `blob[a0..a1]` and `blob[b0..b1]`.
+fn canon_cmp(in blob: ChunkSeq[u8], a0: u64, a1: u64, b0: u64, b1: u64) -> u64 {
+    let la = wrapping_sub(a1, a0);
+    let lb = wrapping_sub(b1, b0);
+    let common = if la < lb { la } else { lb };
+    let mut k: u64 = 0;
+    loop {
+        if k >= common {
+            break;
+        }
+        let x = at_u8(in blob, wrapping_add(a0, k));
+        let y = at_u8(in blob, wrapping_add(b0, k));
+        if x < y {
+            return CMP_LESS;
+        }
+        if x > y {
+            return CMP_GREATER;
+        }
+        k = wrapping_add(k, 1);
+    }
+    if la < lb {
+        return CMP_LESS;
+    }
+    if la > lb {
+        return CMP_GREATER;
+    }
+    CMP_EQUAL
+}
+
+// Entry `e` of `spans` is (key start, key end, value start, value end).
+const SPAN_WORDS: u64 = 4;
+
+fn canon_key_cmp(in blob: ChunkSeq[u8], in spans: ChunkSeq[u64], x: u64, y: u64) -> u64 {
+    let xo = wrapping_mul(x, SPAN_WORDS);
+    let yo = wrapping_mul(y, SPAN_WORDS);
+    canon_cmp(
+        in blob,
+        at_u64(in spans, xo),
+        at_u64(in spans, wrapping_add(xo, 1)),
+        at_u64(in spans, yo),
+        at_u64(in spans, wrapping_add(yo, 1))
+    )
+}
+
+// Appends the canonical form of the value at `pos` and returns the position
+// after it.
+fn canon_value(
+    in src: ChunkSeq[u8],
+    pos0: u64,
+    depth: u64,
+    inout buf_out: ChunkSeq[u8],
+    inout err: u64
+) -> u64 {
+    let pos = canon_skip_ws(in src, pos0);
+    if pos >= src.len() {
+        canon_set_err(inout err, CANON_INVALID);
+        return pos;
+    }
+    let b = at_u8(in src, pos);
+    if b == BYTE_QUOTE {
+        return canon_string(in src, pos, inout buf_out, inout err);
+    }
+    if b == BYTE_DASH || canon_is_digit(b) {
+        return canon_number(in src, pos, inout buf_out, inout err);
+    }
+    if b == BYTE_LOWER_T {
+        return canon_literal(in src, pos, "true", inout buf_out, inout err);
+    }
+    if b == BYTE_LOWER_F {
+        return canon_literal(in src, pos, "false", inout buf_out, inout err);
+    }
+    if b == BYTE_LOWER_N {
+        return canon_literal(in src, pos, "null", inout buf_out, inout err);
+    }
+    if b == BYTE_LBRACKET {
+        if depth >= CANON_MAX_DEPTH {
+            canon_set_err(inout err, CANON_INVALID);
+            return pos;
+        }
+        buf_out.push(BYTE_LBRACKET);
+        let mut i = canon_skip_ws(in src, wrapping_add(pos, 1));
+        if at_u8(in src, i) == BYTE_RBRACKET {
+            buf_out.push(BYTE_RBRACKET);
+            return wrapping_add(i, 1);
+        }
+        loop {
+            i = canon_value(in src, i, wrapping_add(depth, 1), inout buf_out, inout err);
+            if err == CANON_INVALID {
+                return i;
+            }
+            i = canon_skip_ws(in src, i);
+            let c = at_u8(in src, i);
+            i = wrapping_add(i, 1);
+            if c == BYTE_COMMA {
+                buf_out.push(BYTE_COMMA);
+                continue;
+            }
+            if c == BYTE_RBRACKET {
+                buf_out.push(BYTE_RBRACKET);
+                return i;
+            }
+            canon_set_err(inout err, CANON_INVALID);
+            return i;
+        }
+    }
+    if b == BYTE_LBRACE {
+        if depth >= CANON_MAX_DEPTH {
+            canon_set_err(inout err, CANON_INVALID);
+            return pos;
+        }
+        let mut blob: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        let mut spans: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        let mut i = canon_skip_ws(in src, wrapping_add(pos, 1));
+        if at_u8(in src, i) == BYTE_RBRACE {
+            buf_out.push(BYTE_LBRACE);
+            buf_out.push(BYTE_RBRACE);
+            return wrapping_add(i, 1);
+        }
+        loop {
+            i = canon_skip_ws(in src, i);
+            if at_u8(in src, i) != BYTE_QUOTE {
+                canon_set_err(inout err, CANON_INVALID);
+                return i;
+            }
+            let k0 = blob.len();
+            i = canon_string(in src, i, inout blob, inout err);
+            if err == CANON_INVALID {
+                return i;
+            }
+            let k1 = blob.len();
+            i = canon_skip_ws(in src, i);
+            if at_u8(in src, i) != BYTE_COLON {
+                canon_set_err(inout err, CANON_INVALID);
+                return i;
+            }
+            i = wrapping_add(i, 1);
+            let v0 = blob.len();
+            i = canon_value(in src, i, wrapping_add(depth, 1), inout blob, inout err);
+            if err == CANON_INVALID {
+                return i;
+            }
+            let v1 = blob.len();
+            spans.push(k0);
+            spans.push(k1);
+            spans.push(v0);
+            spans.push(v1);
+            i = canon_skip_ws(in src, i);
+            let c = at_u8(in src, i);
+            i = wrapping_add(i, 1);
+            if c == BYTE_COMMA {
+                continue;
+            }
+            if c == BYTE_RBRACE {
+                break;
+            }
+            canon_set_err(inout err, CANON_INVALID);
+            return i;
+        }
+        // Stable insertion sort of entry indices by encoded key.
+        let count = spans.len() >> 2;
+        let mut order: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        let mut x: u64 = 0;
+        loop {
+            if x >= count {
+                break;
+            }
+            order.push(x);
+            let mut j = x;
+            loop {
+                if j == 0 {
+                    break;
+                }
+                let prev = at_u64(in order, wrapping_sub(j, 1));
+                let cur = at_u64(in order, j);
+                if canon_key_cmp(in blob, in spans, prev, cur) != CMP_GREATER {
+                    break;
+                }
+                put_u64(inout order, wrapping_sub(j, 1), cur);
+                put_u64(inout order, j, prev);
+                j = wrapping_sub(j, 1);
+            }
+            x = wrapping_add(x, 1);
+        }
+        buf_out.push(BYTE_LBRACE);
+        let mut first = true;
+        let mut r: u64 = 0;
+        loop {
+            if r >= count {
+                break;
+            }
+            let e = at_u64(in order, r);
+            let mut last_of_run = true;
+            if wrapping_add(r, 1) < count {
+                if canon_key_cmp(in blob, in spans, e, at_u64(in order, wrapping_add(r, 1)))
+                    == CMP_EQUAL
+                {
+                    last_of_run = false;
+                }
+            }
+            if last_of_run {
+                if !first {
+                    buf_out.push(BYTE_COMMA);
+                }
+                first = false;
+                let o = wrapping_mul(e, SPAN_WORDS);
+                let mut k = at_u64(in spans, o);
+                let k_end = at_u64(in spans, wrapping_add(o, 1));
+                loop {
+                    if k >= k_end {
+                        break;
+                    }
+                    buf_out.push(at_u8(in blob, k));
+                    k = wrapping_add(k, 1);
+                }
+                buf_out.push(BYTE_COLON);
+                let mut v = at_u64(in spans, wrapping_add(o, 2));
+                let v_end = at_u64(in spans, wrapping_add(o, 3));
+                loop {
+                    if v >= v_end {
+                        break;
+                    }
+                    buf_out.push(at_u8(in blob, v));
+                    v = wrapping_add(v, 1);
+                }
+            }
+            r = wrapping_add(r, 1);
+        }
+        buf_out.push(BYTE_RBRACE);
+        return i;
+    }
+    canon_set_err(inout err, CANON_INVALID);
+    pos
+}
+
+pub fn tuf_canonical_json(in input: ChunkSeq[u8], inout r#out: ChunkSeq[u8]) -> u64 {
+    let mut err: u64 = CANON_OK;
+    let mut buf: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let end = canon_value(in input, 0, 0, inout buf, inout err);
+    if err == CANON_INVALID {
+        return CANON_INVALID;
+    }
+    let tail = canon_skip_ws(in input, end);
+    if tail != input.len() {
+        return CANON_INVALID;
+    }
+    if err != CANON_OK {
+        return err;
+    }
+    let n = buf.len();
+    let mut k: u64 = 0;
+    loop {
+        if k >= n {
+            break;
+        }
+        if at_u8(in buf, k) == CANON_FLOAT_MARK {
+            return CANON_FLOAT;
+        }
+        k = wrapping_add(k, 1);
+    }
+    k = 0;
+    loop {
+        if k >= n {
+            break;
+        }
+        r#out.push(at_u8(in buf, k));
+        k = wrapping_add(k, 1);
+    }
+    CANON_OK
 }

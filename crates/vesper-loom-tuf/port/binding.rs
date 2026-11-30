@@ -21,6 +21,7 @@ unsafe extern "C" {
     fn vesper_loom_tuf_live_allocations() -> i64;
     fn vesper_loom_tuf_box_new(size: i64) -> i64;
     fn vesper_loom_tuf_tuf_bound_json(data: i64, max_depth: i64, max_nodes: i64, max_collection: i64) -> i64;
+    fn vesper_loom_tuf_tuf_canonical_json(input: i64, out: *mut u64) -> i64;
     fn vesper_loom_tuf_tuf_check_checkpoint_invariants(wire_len: i64, max_checkpoint_bytes: i64, schema_version: i64, timestamp_version: i64, snapshot_version: i64, role_count: i64, max_roles: i64, has_zero_role: i64, has_targets_role: i64) -> i64;
     fn vesper_loom_tuf_tuf_check_graph_depth(adj_words: i64, max_depth: i64, budget_in: i64) -> i64;
     fn vesper_loom_tuf_tuf_encode_checkpoint_json(schema_version: i64, timestamp_version: i64, snapshot_version: i64, repo_id: *mut u64, bootstrap_sha256: *mut u64, verified_at: *mut u64, checksum: *mut u64, roots_flat: *mut u64, root_lens: *mut u64, role_names_flat: *mut u64, role_name_lens: *mut u64, role_versions: *mut u64) -> i64;
@@ -33,6 +34,7 @@ unsafe extern "C" {
     fn vesper_loom_tuf_tuf_valid_name(name: *mut u64) -> i64;
     fn vesper_loom_tuf_tuf_validate_limits(metadata_file_bytes: i64, metadata_total_bytes: i64, target_bytes: i64, targets_total_bytes: i64, files: i64, directory_depth: i64, json_depth: i64, roles: i64, root_updates: i64, checkpoint_bytes: i64) -> i64;
     fn vesper_loom_tuf_tuf_verify_ed25519_quorum(payload: i64, role_keyids: i64, threshold: i64, pubkeys: i64, sigs: i64) -> i64;
+    fn vesper_loom_tuf_tuf_verify_role_quorum(payload: i64, role_keyids: i64, threshold: i64, key_ids: i64, key_kinds: i64, key_flat: i64, key_lens: i64, sig_ids: i64, sig_flat: i64, sig_lens: i64) -> i64;
 }
 
 /// The sequence runtime of the Vesper library `loom_tuf`.
@@ -53,6 +55,15 @@ pub fn tuf_bound_json(data: &[u8], max_depth: u64, max_nodes: u64, max_collectio
     // pointer is a live, writable buffer of the size the ABI requires, and
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_seq(data, |seq_data| unsafe { vesper_loom_tuf_tuf_bound_json(seq_data as i64, max_depth as i64, max_nodes as i64, max_collection as i64) });
+    raw as u64
+}
+
+/// Calls `tuf_canonical_json` of the Vesper library `loom_tuf` (`vesper_loom_tuf_tuf_canonical_json`).
+pub fn tuf_canonical_json(input: &[u8], out: &mut Vec<u8>) -> u64 {
+    // SAFETY: `vesper_loom_tuf_tuf_canonical_json` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_seq(input, |seq_input| vesper_port_abi::with_seq_mut(RUNTIME, out, |seq_out| unsafe { vesper_loom_tuf_tuf_canonical_json(seq_input as i64, seq_out) }));
     raw as u64
 }
 
@@ -161,5 +172,14 @@ pub fn tuf_verify_ed25519_quorum(payload: &[u8], role_keyids: &[u8], threshold: 
     // pointer is a live, writable buffer of the size the ABI requires, and
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_seq(payload, |seq_payload| vesper_port_abi::with_seq(role_keyids, |seq_role_keyids| vesper_port_abi::with_seq(pubkeys, |seq_pubkeys| vesper_port_abi::with_seq(sigs, |seq_sigs| unsafe { vesper_loom_tuf_tuf_verify_ed25519_quorum(seq_payload as i64, seq_role_keyids as i64, threshold as i64, seq_pubkeys as i64, seq_sigs as i64) }))));
+    raw as u64
+}
+
+/// Calls `tuf_verify_role_quorum` of the Vesper library `loom_tuf` (`vesper_loom_tuf_tuf_verify_role_quorum`).
+pub fn tuf_verify_role_quorum(payload: &[u8], role_keyids: &[u8], threshold: u64, key_ids: &[u8], key_kinds: &[u64], key_flat: &[u8], key_lens: &[u64], sig_ids: &[u8], sig_flat: &[u8], sig_lens: &[u64]) -> u64 {
+    // SAFETY: `vesper_loom_tuf_tuf_verify_role_quorum` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_seq(payload, |seq_payload| vesper_port_abi::with_seq(role_keyids, |seq_role_keyids| vesper_port_abi::with_seq(key_ids, |seq_key_ids| vesper_port_abi::with_seq(key_kinds, |seq_key_kinds| vesper_port_abi::with_seq(key_flat, |seq_key_flat| vesper_port_abi::with_seq(key_lens, |seq_key_lens| vesper_port_abi::with_seq(sig_ids, |seq_sig_ids| vesper_port_abi::with_seq(sig_flat, |seq_sig_flat| vesper_port_abi::with_seq(sig_lens, |seq_sig_lens| unsafe { vesper_loom_tuf_tuf_verify_role_quorum(seq_payload as i64, seq_role_keyids as i64, threshold as i64, seq_key_ids as i64, seq_key_kinds as i64, seq_key_flat as i64, seq_key_lens as i64, seq_sig_ids as i64, seq_sig_flat as i64, seq_sig_lens as i64) })))))))));
     raw as u64
 }

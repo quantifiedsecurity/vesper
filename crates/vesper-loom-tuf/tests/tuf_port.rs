@@ -1,13 +1,23 @@
 //! Differential and ABBA flip-gate tests for `@vesper/loom-tuf`
 //! (Rust-exit SH6 lane 16, #1411 / #2295).
-use aws_lc_rs::signature::{ED25519, Ed25519KeyPair, KeyPair, UnparsedPublicKey};
+#[path = "../port/binding.rs"]
+#[allow(dead_code)]
+mod binding;
+
+use aws_lc_rs::rand::SystemRandom;
+use aws_lc_rs::rsa::KeySize;
+use aws_lc_rs::signature::{
+    ECDSA_P256_SHA256_ASN1, ECDSA_P256_SHA256_ASN1_SIGNING, ED25519, EcdsaKeyPair, Ed25519KeyPair,
+    KeyPair, RSA_PSS_2048_8192_SHA256, RSA_PSS_SHA256, RsaKeyPair, UnparsedPublicKey,
+};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::hint::black_box;
 use std::time::Instant;
 use vesper_loom_tuf::{
-    Limits, is_valid_target_name, percent_decode_role, percent_encode_role, sha256_hex,
-    validate_delegation_graph, validate_json_bounds, verify_ed25519_quorum,
+    CanonicalJsonError, Limits, RoleKey, RoleKeyKind, RoleSignature, canonical_json,
+    is_valid_target_name, percent_decode_role, percent_encode_role, sha256_hex,
+    validate_delegation_graph, validate_json_bounds, verify_ed25519_quorum, verify_role_quorum,
 };
 
 const ABBA_WARMUP_EPOCHS: usize = 2;
@@ -15,6 +25,7 @@ const ABBA_EPOCHS: usize = 30;
 const ABBA_JSON_OPS: usize = 64;
 const ABBA_GRAPH_OPS: usize = 128;
 const ABBA_QUORUM_OPS: usize = 16;
+const ABBA_CANON_OPS: usize = 32;
 
 const KEYID_LEN: usize = 32;
 const PUBKEY_LEN: usize = 32;
@@ -175,6 +186,42 @@ mod reference {
         }
         Err("role signature threshold not met")
     }
+    pub fn verify_role_quorum(
+        payload: &[u8],
+        role_keyids: &[[u8; KEYID_LEN]],
+        threshold: u64,
+        keys: &[RoleKey<'_>],
+        signatures: &[RoleSignature<'_>],
+    ) -> Result<(), &'static str> {
+        if threshold == 0 {
+            return Err("invalid role threshold");
+        }
+        let mut seen: BTreeSet<[u8; KEYID_LEN]> = BTreeSet::new();
+        let mut valid = 0u64;
+        for s in signatures {
+            if !seen.insert(s.keyid) {
+                return Err("duplicate signature keyid");
+            }
+            if !role_keyids.contains(&s.keyid) {
+                continue;
+            }
+            if let Some(k) = keys.iter().find(|k| k.id == s.keyid) {
+                let alg: &dyn aws_lc_rs::signature::VerificationAlgorithm = match k.kind {
+                    RoleKeyKind::Ed25519 => &ED25519,
+                    RoleKeyKind::EcdsaP256 => &ECDSA_P256_SHA256_ASN1,
+                    RoleKeyKind::RsaPssSha256 => &RSA_PSS_2048_8192_SHA256,
+                };
+                if alg.verify_sig(k.public, payload, s.sig).is_ok() {
+                    valid += 1;
+                }
+            }
+        }
+        if valid >= threshold {
+            Ok(())
+        } else {
+            Err("role signature threshold not met")
+        }
+    }
 }
 
 fn make_keypair(seed: u8) -> (Ed25519KeyPair, [u8; KEYID_LEN], [u8; PUBKEY_LEN]) {
@@ -182,6 +229,390 @@ fn make_keypair(seed: u8) -> (Ed25519KeyPair, [u8; KEYID_LEN], [u8; PUBKEY_LEN])
     let pk: [u8; PUBKEY_LEN] = kp.public_key().as_ref().try_into().unwrap();
     let kid: [u8; KEYID_LEN] = Sha256::digest(pk).into();
     (kp, kid, pk)
+}
+
+type SignFn = Box<dyn Fn(&[u8]) -> Vec<u8>>;
+
+struct TypedKey {
+    id: [u8; KEYID_LEN],
+    kind: RoleKeyKind,
+    public: Vec<u8>,
+    sign: SignFn,
+}
+
+fn typed_keys() -> Vec<TypedKey> {
+    let rng = SystemRandom::new();
+    let mut keys = Vec::new();
+    for seed in [11u8, 12] {
+        let kp = Ed25519KeyPair::from_seed_unchecked(&[seed; 32]).unwrap();
+        let public = kp.public_key().as_ref().to_vec();
+        keys.push(TypedKey {
+            id: Sha256::digest(&public).into(),
+            kind: RoleKeyKind::Ed25519,
+            public,
+            sign: Box::new(move |m| kp.sign(m).as_ref().to_vec()),
+        });
+    }
+    for _ in 0..2 {
+        let kp = EcdsaKeyPair::generate(&ECDSA_P256_SHA256_ASN1_SIGNING).unwrap();
+        let public = kp.public_key().as_ref().to_vec();
+        let rng = SystemRandom::new();
+        keys.push(TypedKey {
+            id: Sha256::digest(&public).into(),
+            kind: RoleKeyKind::EcdsaP256,
+            public,
+            sign: Box::new(move |m| kp.sign(&rng, m).unwrap().as_ref().to_vec()),
+        });
+    }
+    let kp = RsaKeyPair::generate(KeySize::Rsa2048).unwrap();
+    let public = kp.public_key().as_ref().to_vec();
+    keys.push(TypedKey {
+        id: Sha256::digest(&public).into(),
+        kind: RoleKeyKind::RsaPssSha256,
+        public,
+        sign: Box::new(move |m| {
+            let mut sig = vec![0u8; kp.public_modulus_len()];
+            kp.sign(&RSA_PSS_SHA256, &rng, m, &mut sig).unwrap();
+            sig
+        }),
+    });
+    keys
+}
+
+/// Length arrays that wrap the running sum must be refused, not sliced.
+#[test]
+fn role_quorum_refuses_overflowing_lengths() {
+    const BAD_INPUT: u64 = 3;
+    let id = [7u8; KEYID_LEN];
+    let both_ids = [id, [8u8; KEYID_LEN]].concat();
+    for (key_lens, sig_lens) in [
+        (vec![u64::MAX, 2], vec![1u64, 0]),
+        (vec![1u64, 0], vec![u64::MAX, 2]),
+        (vec![u64::MAX - 1, 3], vec![1u64, 0]),
+    ] {
+        let status = binding::tuf_verify_role_quorum(
+            b"payload",
+            &id,
+            1,
+            &both_ids,
+            &[1, 1],
+            &[0u8],
+            &key_lens,
+            &id,
+            &[0u8],
+            &sig_lens[..1],
+        );
+        assert_eq!(
+            status, BAD_INPUT,
+            "key_lens {key_lens:?} sig_lens {sig_lens:?}"
+        );
+    }
+}
+
+#[test]
+fn role_quorum_matches_tough_reference() {
+    let keys = typed_keys();
+    let role_keys: Vec<RoleKey<'_>> = keys
+        .iter()
+        .map(|k| RoleKey {
+            id: k.id,
+            kind: k.kind,
+            public: &k.public,
+        })
+        .collect();
+    let payload = br#"{"_type":"targets","spec_version":"1.0.0","version":7}"#;
+    let other = br#"{"_type":"targets","spec_version":"1.0.0","version":8}"#;
+    let good: Vec<Vec<u8>> = keys.iter().map(|k| (k.sign)(payload)).collect();
+    let stale: Vec<Vec<u8>> = keys.iter().map(|k| (k.sign)(other)).collect();
+    let mut truncated = good[2].clone();
+    truncated.truncate(truncated.len() - 1);
+    let mut flipped = good[4].clone();
+    flipped[10] ^= 1;
+    let authorized: Vec<[u8; KEYID_LEN]> = keys.iter().take(4).map(|k| k.id).collect();
+    let all: Vec<[u8; KEYID_LEN]> = keys.iter().map(|k| k.id).collect();
+    fn sig_of<'a>(keys: &[TypedKey], i: usize, bytes: &'a [u8]) -> RoleSignature<'a> {
+        RoleSignature {
+            keyid: keys[i].id,
+            sig: bytes,
+        }
+    }
+    macro_rules! sig {
+        ($i:expr, $b:expr) => {
+            sig_of(&keys, $i, $b)
+        };
+    }
+    let mut cases = 0;
+    let signature_sets: Vec<Vec<RoleSignature<'_>>> = vec![
+        vec![],
+        vec![sig!(0, &good[0])],
+        vec![sig!(0, &good[0]), sig!(2, &good[2])],
+        vec![
+            sig!(0, &good[0]),
+            sig!(1, &good[1]),
+            sig!(2, &good[2]),
+            sig!(3, &good[3]),
+        ],
+        vec![sig!(4, &good[4])],
+        vec![sig!(4, &good[4]), sig!(0, &good[0])],
+        vec![sig!(0, &good[0]), sig!(0, &good[0])],
+        vec![sig!(0, &stale[0]), sig!(2, &stale[2])],
+        vec![sig!(2, &truncated), sig!(3, &good[3])],
+        vec![sig!(4, &flipped), sig!(3, &good[3])],
+        vec![sig!(0, &good[2]), sig!(2, &good[0])],
+        vec![sig!(0, &good[0]), sig!(2, &good[2]), sig!(0, &good[0])],
+        vec![
+            RoleSignature {
+                keyid: [9; KEYID_LEN],
+                sig: &good[0],
+            },
+            sig!(1, &good[1]),
+        ],
+        vec![sig!(0, &[]), sig!(4, &[])],
+    ];
+    for role in [&authorized, &all, &Vec::new()] {
+        for threshold in [0u64, 1, 2, 3, 5] {
+            for sigs in &signature_sets {
+                for payload in [&payload[..], &other[..]] {
+                    assert_eq!(
+                        verify_role_quorum(payload, role, threshold, &role_keys, sigs)
+                            .map_err(|e| e.to_string()),
+                        reference::verify_role_quorum(payload, role, threshold, &role_keys, sigs)
+                            .map_err(str::to_owned),
+                        "threshold={threshold} role={} sigs={}",
+                        role.len(),
+                        sigs.len()
+                    );
+                    cases += 1;
+                }
+            }
+        }
+    }
+    // A key that does not decode never verifies.
+    let bad_keys = [RoleKey {
+        id: keys[2].id,
+        kind: RoleKeyKind::EcdsaP256,
+        public: &[0u8; 5],
+    }];
+    let sigs = [sig!(2, &good[2])];
+    assert_eq!(
+        verify_role_quorum(payload, &authorized, 1, &bad_keys, &sigs).is_ok(),
+        reference::verify_role_quorum(payload, &authorized, 1, &bad_keys, &sigs).is_ok()
+    );
+    println!("role quorum cases {cases}");
+}
+
+fn reference_canonical(doc: &[u8]) -> Result<Vec<u8>, CanonicalJsonError> {
+    let value: serde_json::Value =
+        serde_json::from_slice(doc).map_err(|_| CanonicalJsonError::Invalid)?;
+    let mut buf = Vec::new();
+    let mut ser =
+        serde_json::Serializer::with_formatter(&mut buf, olpc_cjson::CanonicalFormatter::new());
+    serde::Serialize::serialize(&value, &mut ser).map_err(|_| CanonicalJsonError::Float)?;
+    Ok(buf)
+}
+
+const MUTATION_BYTES: &[u8] = b"{}[],:\\\" 0-e.";
+
+struct Xorshift(u64);
+
+impl Xorshift {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+    fn below(&mut self, n: u64) -> u64 {
+        self.next() % n
+    }
+}
+
+fn random_string(rng: &mut Xorshift) -> String {
+    const ALPHABET: &[&str] = &[
+        "a", "b", "z", "A", "0", " ", "!", "\\\"", "\\\\", "\\/", "\\n", "\\t", "\\b", "\\f",
+        "\\r", "\\u0000", "\\u001f", "\\u007f", "\\u0041", "\\u0022", "\\u005c", "/", "~", "_",
+    ];
+    let len = rng.below(5);
+    (0..len)
+        .map(|_| ALPHABET[rng.below(ALPHABET.len() as u64) as usize])
+        .collect()
+}
+
+fn random_json(rng: &mut Xorshift, depth: u32, out: &mut String) {
+    let kind = if depth >= 4 {
+        rng.below(6)
+    } else {
+        rng.below(8)
+    };
+    match kind {
+        0 => out.push_str("null"),
+        1 => out.push_str(if rng.below(2) == 0 { "true" } else { "false" }),
+        2 => out.push_str(&format!("{}", rng.below(1000) as i64 - 500)),
+        3 => out.push_str(&format!("\"{}\"", random_string(rng))),
+        4 => out.push_str(
+            [
+                "0",
+                "-1",
+                "18446744073709551615",
+                "-9223372036854775808",
+                "7",
+            ][rng.below(5) as usize],
+        ),
+        5 => out.push_str(
+            [
+                "1.5",
+                "1e3",
+                "-0",
+                "0.0",
+                "18446744073709551616",
+                "-9223372036854775809",
+                "2E-2",
+            ][rng.below(7) as usize],
+        ),
+        6 => {
+            out.push('[');
+            for i in 0..rng.below(4) {
+                if i > 0 {
+                    out.push(',');
+                }
+                random_json(rng, depth + 1, out);
+            }
+            out.push(']');
+        }
+        _ => {
+            out.push('{');
+            for i in 0..rng.below(5) {
+                if i > 0 {
+                    out.push_str(if rng.below(2) == 0 { "," } else { " , " });
+                }
+                out.push_str(&format!("\"{}\":", random_string(rng)));
+                random_json(rng, depth + 1, out);
+            }
+            out.push('}');
+        }
+    }
+}
+
+#[test]
+fn canonical_json_matches_olpc_cjson() {
+    let mut docs: Vec<Vec<u8>> = [
+        "{}",
+        "[]",
+        "null",
+        "true",
+        " false ",
+        "0",
+        "-0",
+        "-1",
+        "12",
+        "1.0",
+        "1e2",
+        "\"\"",
+        "\"a\"",
+        "{\"b\":1,\"a\":2}",
+        "{\"a\":1,\"a\":2}",
+        "{\"a\":1.5,\"a\":2}",
+        "{\"a \":1,\"a\":2}",
+        "{\"a\":1,}",
+        "[1,]",
+        "[1 2]",
+        "{\"a\" 1}",
+        "{a:1}",
+        "01",
+        "+1",
+        "1.",
+        ".5",
+        "1e",
+        "tru",
+        "nul",
+        "\"\\x\"",
+        "\"\\u12\"",
+        "\"\\u00e9\"",
+        "\"é\"",
+        "{\"é\":1}",
+        "\"\\ud800\"",
+        "\"tab\there\"",
+        "{\"signed\":{\"_type\":\"root\",\"keys\":{},\"version\":1},\"signatures\":[]}",
+        "",
+        "  ",
+        "{}x",
+        "[[[[]]]]",
+        "\"\\\"\\\\\"",
+        "18446744073709551616",
+        "-9223372036854775808",
+        "-9223372036854775809",
+        "9223372036854775808",
+    ]
+    .iter()
+    .map(|s| s.as_bytes().to_vec())
+    .collect();
+    docs.push(b"\"\xff\"".to_vec());
+    for edge in [
+        "1e309",
+        "1.8e308",
+        "1.7976931348623157e308",
+        "1.7976931348623159e308",
+        "1e-400",
+        "0e999999999999",
+        "0.000e5",
+        "1e99999999999999999999",
+        "-1e400",
+        "[1e400]",
+        "{\"a\":1e400,\"a\":2}",
+        "1.7976931348623158e308",
+        "17976931348623159e292",
+        "0.00017976931348623159e312",
+        "1E308",
+        "9.99e307",
+    ] {
+        docs.push(edge.as_bytes().to_vec());
+    }
+    docs.push("9".repeat(400).into_bytes());
+    docs.push(format!("0.{}1e400", "0".repeat(500)).into_bytes());
+    for depth in [127usize, 128, 129, 130] {
+        docs.push(format!("{}{}", "[".repeat(depth), "]".repeat(depth)).into_bytes());
+        docs.push(format!("{}1{}", "{\"a\":".repeat(depth), "}".repeat(depth)).into_bytes());
+    }
+    let mut rng = Xorshift(0x9e37_79b9_7f4a_7c15);
+    for _ in 0..3000 {
+        let mut s = String::new();
+        random_json(&mut rng, 0, &mut s);
+        docs.push(s.clone().into_bytes());
+        // Byte-level mutations of a valid document.
+        let mut bytes = s.into_bytes();
+        if !bytes.is_empty() {
+            let at = rng.below(bytes.len() as u64) as usize;
+            match rng.below(3) {
+                0 => {
+                    bytes.remove(at);
+                }
+                1 => bytes[at] = MUTATION_BYTES[rng.below(MUTATION_BYTES.len() as u64) as usize],
+                _ => bytes.insert(at, b'"'),
+            }
+            docs.push(bytes);
+        }
+    }
+    let mut compared = 0usize;
+    let mut skipped = 0usize;
+    for doc in &docs {
+        let got = canonical_json(doc);
+        if got == Err(CanonicalJsonError::NeedsNormalization) {
+            skipped += 1;
+            continue;
+        }
+        let want = reference_canonical(doc);
+        // serde_json parses floats with its own inexact multiply, so for a
+        // float near the f64 limit it may say "out of range" (Invalid) where
+        // the port says Float. Both reject the document.
+        let float_like = doc.iter().any(|b| matches!(b, b'.' | b'e' | b'E'));
+        let both_rejected = got.is_err() && want.is_err();
+        if !(float_like && both_rejected) {
+            assert_eq!(got, want, "document {:?}", String::from_utf8_lossy(doc));
+        }
+        compared += 1;
+    }
+    println!("canonical json compared {compared} skipped {skipped}");
+    assert!(compared > 3000);
 }
 
 #[test]
@@ -718,4 +1149,133 @@ fn abba_tuf() {
         enc_pairs.push(format!("{}:{}", a1 + a2, b1 + b2));
     }
     println!("flip-gate pairs checkpoint_encode {}", enc_pairs.join(" "));
+}
+
+#[test]
+#[ignore = "ABBA flip-gate benchmark; run through aspect ci flip-gate"]
+fn abba_role_quorum() {
+    let keys = typed_keys();
+    let role_keys: Vec<RoleKey<'_>> = keys
+        .iter()
+        .map(|k| RoleKey {
+            id: k.id,
+            kind: k.kind,
+            public: &k.public,
+        })
+        .collect();
+    let payload = vec![b'{'; 2048];
+    let sigs_bytes: Vec<Vec<u8>> = keys.iter().map(|k| (k.sign)(&payload)).collect();
+    let signatures: Vec<RoleSignature<'_>> = keys
+        .iter()
+        .zip(&sigs_bytes)
+        .map(|(k, s)| RoleSignature {
+            keyid: k.id,
+            sig: s,
+        })
+        .collect();
+    let role: Vec<[u8; KEYID_LEN]> = keys.iter().map(|k| k.id).collect();
+    let threshold = keys.len() as u64;
+    let run_rust = || {
+        for _ in 0..ABBA_QUORUM_OPS {
+            assert!(
+                reference::verify_role_quorum(
+                    black_box(&payload),
+                    black_box(&role),
+                    threshold,
+                    black_box(&role_keys),
+                    black_box(&signatures)
+                )
+                .is_ok()
+            );
+        }
+    };
+    let run_vesper = || {
+        for _ in 0..ABBA_QUORUM_OPS {
+            assert!(
+                verify_role_quorum(
+                    black_box(&payload),
+                    black_box(&role),
+                    threshold,
+                    black_box(&role_keys),
+                    black_box(&signatures)
+                )
+                .is_ok()
+            );
+        }
+    };
+    for _ in 0..ABBA_WARMUP_EPOCHS {
+        run_rust();
+        run_vesper();
+        run_vesper();
+        run_rust();
+    }
+    let mut pairs = Vec::with_capacity(ABBA_EPOCHS);
+    for _ in 0..ABBA_EPOCHS {
+        let t0 = Instant::now();
+        run_rust();
+        let a1 = t0.elapsed().as_nanos().max(1);
+        let t1 = Instant::now();
+        run_vesper();
+        let b1 = t1.elapsed().as_nanos().max(1);
+        let t2 = Instant::now();
+        run_vesper();
+        let b2 = t2.elapsed().as_nanos().max(1);
+        let t3 = Instant::now();
+        run_rust();
+        let a2 = t3.elapsed().as_nanos().max(1);
+        pairs.push(format!("{}:{}", a1 + a2, b1 + b2));
+    }
+    println!("flip-gate pairs role_quorum {}", pairs.join(" "));
+}
+
+#[test]
+#[ignore = "ABBA flip-gate benchmark; run through aspect ci flip-gate"]
+fn abba_canonical_json() {
+    let mut doc = String::from(
+        "{\"signed\":{\"_type\":\"targets\",\"spec_version\":\"1.0.0\",\"version\":42,\"expires\":\"2030-01-01T00:00:00Z\",\"targets\":{",
+    );
+    for i in 0..48 {
+        if i > 0 {
+            doc.push(',');
+        }
+        doc.push_str(&format!(
+            "\"pkg/item-{i}.tar.zst\":{{\"length\":{len},\"hashes\":{{\"sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}},\"custom\":{{\"z\":1,\"a\\n\":[1,2,3]}}}}",
+            len = 4096 + i * 17
+        ));
+    }
+    doc.push_str("}},\"signatures\":[{\"keyid\":\"00\",\"sig\":\"11\"}]}");
+    let bytes = doc.as_bytes();
+    let run_rust = || {
+        for _ in 0..ABBA_CANON_OPS {
+            assert!(black_box(reference_canonical(black_box(bytes))).is_ok());
+        }
+    };
+    let run_vesper = || {
+        for _ in 0..ABBA_CANON_OPS {
+            assert!(black_box(canonical_json(black_box(bytes))).is_ok());
+        }
+    };
+    for _ in 0..ABBA_WARMUP_EPOCHS {
+        run_rust();
+        run_vesper();
+        run_vesper();
+        run_rust();
+    }
+    let mut pairs = Vec::with_capacity(ABBA_EPOCHS);
+    for _ in 0..ABBA_EPOCHS {
+        let t0 = Instant::now();
+        run_rust();
+        let a1 = t0.elapsed().as_nanos().max(1);
+        let t1 = Instant::now();
+        run_vesper();
+        let b1 = t1.elapsed().as_nanos().max(1);
+        let t2 = Instant::now();
+        run_vesper();
+        let b2 = t2.elapsed().as_nanos().max(1);
+        let t3 = Instant::now();
+        run_rust();
+        let a2 = t3.elapsed().as_nanos().max(1);
+        pairs.push(format!("{}:{}", a1 + a2, b1 + b2));
+    }
+    println!("flip-gate pairs canonical_json {}", pairs.join(" "));
 }
