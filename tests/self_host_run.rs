@@ -447,6 +447,42 @@ const PROGRAMS: &[(&str, &str)] = &[
         "region_first_chunk",
         "fn main() -> i64 { region r(8) { let x = r.box((1, 2)); 0 } }",
     ),
+    // `dyn` parameters: each call builds the callee's vtable from the
+    // argument's type (`in` and `inout`), a callee forwards its own to another
+    // `dyn` parameter, and a recursive one forwards to itself.
+    (
+        "dyn_parameters",
+        "struct Circle { r: i64 } struct Rect { w: i64, h: i64 } \
+         trait Shape { fn area(in self) -> i64; fn grow(inout self, by: i64); } \
+         impl Shape for Circle { fn area(in self) -> i64 { wrapping_mul(wrapping_mul(self.r, self.r), 3) } \
+         fn grow(inout self, by: i64) { self.r = wrapping_add(self.r, by); } } \
+         impl Shape for Rect { fn area(in self) -> i64 { wrapping_mul(self.w, self.h) } \
+         fn grow(inout self, by: i64) { self.w = wrapping_add(self.w, by); } } \
+         impl Shape for i64 { fn area(in self) -> i64 { self } \
+         fn grow(inout self, by: i64) { self = wrapping_add(self, by); } } \
+         fn describe(in s: dyn Shape) -> i64 { wrapping_mul(s.area(), 10) } \
+         fn pump(inout s: dyn Shape) { s.grow(1); } \
+         fn both(inout s: dyn Shape) -> i64 { pump(inout s); describe(in s) } \
+         fn deep(inout s: dyn Shape, n: i64) -> i64 { if n == 0 { s.area() } else { s.grow(2); deep(inout s, wrapping_sub(n, 1)) } } \
+         fn main() -> (i64, i64, i64, i64, i64, i64) { let mut c = Circle { r: 2 }; let mut r = Rect { w: 3, h: 5 }; \
+         let mut n: i64 = 7; (describe(in c), describe(in r), both(inout c), both(inout r), deep(inout n, 3), c.r) }",
+    ),
+    // A `sink dyn` parameter that is consumed, and a trait with arguments.
+    (
+        "dyn_sink_and_trait_arguments",
+        "struct Note { tag: u64 } struct Plain { v: u64 } \
+         trait Consume { fn size(in self) -> u64; fn finish(sink self) -> u64; } \
+         impl Consume for Note { fn size(in self) -> u64 { self.tag } fn finish(sink self) -> u64 { wrapping_add(self.tag, 1000) } } \
+         impl Consume for Plain { fn size(in self) -> u64 { self.v } fn finish(sink self) -> u64 { self.v } } \
+         fn take(sink x: dyn Consume) -> u64 { x.finish() } \
+         fn look(in x: dyn Consume) -> u64 { x.size() } \
+         trait Scale[T] { fn scale(in self, k: T) -> T; } \
+         impl Scale[i64] for Plain { fn scale(in self, k: i64) -> i64 { wrapping_mul(k, 2) } } \
+         impl Scale[i64] for Note { fn scale(in self, k: i64) -> i64 { wrapping_add(k, 5) } } \
+         fn apply(in s: dyn Scale[i64], k: i64) -> i64 { s.scale(k) } \
+         fn main() -> (u64, u64, u64, i64, i64) { (take(sink Note { tag: 3 }), look(in Plain { v: 9 }), take(sink Plain { v: 4 }), \
+         apply(in Plain { v: 1 }, 10), apply(in Note { tag: 0 }, 10)) }",
+    ),
 ];
 
 /// Whether the driver's `run` entry checks accept `main`

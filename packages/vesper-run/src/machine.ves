@@ -62,6 +62,9 @@ pub const T_BOUND: u8 = 17;
 // low half).
 pub const T_F64: u8 = 18;
 pub const T_F32: u8 = 19;
+// A `dyn` parameter's vtable (`Value::Tuple` of its slot functions, held
+// in the callee's environment): its index in `vtab_starts`.
+pub const T_VTAB: u8 = 20;
 pub const T_UNDEF: u8 = 255;
 
 // Unary codes; a conversion is U_CONV + family * CONV_STRIDE + target kind.
@@ -133,6 +136,11 @@ const SITE_HANDLE: u64 = 1;
 const SITE_EFFECT_CALL: u64 = 2;
 const SITE_TRY: u64 = 3;
 const SITE_CLOSURE: u64 = 4;
+const SITE_DYN_CALL: u64 = 5;
+const SITE_STUB_CALL: u64 = 6;
+// How a call hands a `dyn` parameter its vtable (`DYN_*` in run_words.rs).
+const DYN_FORWARD: u64 = 1;
+const DYN_VTABLE: u64 = 2;
 
 // A type's integer kind is not known yet / it has none.
 const TK_UNSEEN: u8 = 254;
@@ -380,6 +388,13 @@ pub struct M {
     float_modes: bool,
     // The atomic prelude's intercepted functions: pairs of (function index, `AT_*` code).
     atomic_fns: ChunkSeq[u64],
+    // The vtables the effect table names: per vtable the offset in `vtab_slots`
+    // of its slot count, then its slot function indices (NONE64 when the
+    // program lacks the function); and the call site whose `dyn` parameters
+    // the next `invoke_with` binds (site offset + 1, or 0).
+    vtab_starts: ChunkSeq[u64],
+    vtab_slots: ChunkSeq[u64],
+    dyn_site: u64,
 }
 
 fn fr_zero() -> Fr {
@@ -491,6 +506,9 @@ pub fn machine_new(sink ctx: Ctx, sink program: Program, fuel: u64) -> M {
         flushes: ChunkSeq::new[bool](),
         float_modes: false,
         atomic_fns: ChunkSeq::new[u64](),
+        vtab_starts: ChunkSeq::new[u64](),
+        vtab_slots: ChunkSeq::new[u64](),
+        dyn_site: 0,
     }
 }
 
@@ -739,6 +757,27 @@ pub fn read_sites(inout machine: M, inout reader: Reader, in bytes: Slice[u8]) {
             let body = opt_name_word(in machine, reader.word(in bytes));
             machine.sites.push(body);
             machine.sites.push(reader.word(in bytes));
+        } else if kind == SITE_DYN_CALL {
+            let dyn_count = reader.word(in bytes);
+            machine.sites.push(dyn_count);
+            for j in 0..dyn_count {
+                let key = opt_name_word(in machine, reader.word(in bytes));
+                machine.sites.push(key);
+                let how = reader.word(in bytes);
+                machine.sites.push(how);
+                let argument = reader.word(in bytes);
+                machine.sites.push(
+                    if how == DYN_FORWARD {
+                        name_word(in machine, argument)
+                    } else {
+                        argument
+                    }
+                );
+            }
+        } else if kind == SITE_STUB_CALL {
+            machine.sites.push(reader.word(in bytes));
+            let key = opt_name_word(in machine, reader.word(in bytes));
+            machine.sites.push(key);
         }
     }
     machine.canonical_nans = reader.word(in bytes) != 0;
@@ -756,6 +795,16 @@ pub fn read_sites(inout machine: M, inout reader: Reader, in bytes: Slice[u8]) {
         if func_index != NONE64 {
             machine.atomic_fns.push(func_index);
             machine.atomic_fns.push(code);
+        }
+    }
+    let vtab_count = reader.word(in bytes);
+    for i in 0..vtab_count {
+        machine.vtab_starts.push(machine.vtab_slots.len());
+        let slot_count = reader.word(in bytes);
+        machine.vtab_slots.push(slot_count);
+        for j in 0..slot_count {
+            let slot = fn_index(in machine, n32(name_word(in machine, reader.word(in bytes))));
+            machine.vtab_slots.push(slot);
         }
     }
 }
@@ -2177,6 +2226,40 @@ fn split_place(inout machine: M, place: u32, code: u64) -> u64 {
 
 // Whether every function the entry reaches runs on this machine; fills
 // `aux` for their instructions.
+// dyn call: the parameter count, then per parameter its key + 1, how
+// and argument; stub call: the slot, then the receiver's key + 1.
+const DC_COUNT: u64 = 2;
+const DC_ROWS: u64 = 3;
+const DC_ROW_WORDS: u64 = 3;
+const SC_SLOT: u64 = 2;
+const SC_KEY: u64 = 3;
+
+// `scan` of the `dyn` call at site `at`: every vtable it names is complete and its
+// slot functions are reached; an unresolved or boxed object is declined.
+fn scan_dyn_call(inout machine: M, at: u64, callee: u32, inout work: ChunkSeq[u64]) {
+    let count = site_word(in machine, add(at, DC_COUNT));
+    for i in 0..count {
+        let row = add(add(at, DC_ROWS), wrapping_mul(i, DC_ROW_WORDS));
+        let how = site_word(in machine, inc(row));
+        let argument = site_word(in machine, add(row, 2));
+        if how == DYN_VTABLE {
+            let start = u64_at(in machine.vtab_starts, argument);
+            let slots = u64_at(in machine.vtab_slots, start);
+            for j in 0..slots {
+                let slot = u64_at(in machine.vtab_slots, add(inc(start), j));
+                if slot == NONE64 {
+                    decline(inout machine, "a vtable slot of a call of ", callee);
+                    return;
+                }
+                reach(inout machine, slot, inout work);
+            }
+        } else if how != DYN_FORWARD {
+            decline(inout machine, "a boxed or unresolved dyn argument of ", callee);
+            return;
+        }
+    }
+}
+
 pub fn scan(inout machine: M) {
     let mut work: ChunkSeq[u64] = ChunkSeq::new[u64]();
     reach(inout machine, machine.entry, inout work);
@@ -2301,13 +2384,28 @@ pub fn scan(inout machine: M) {
                 } else if op == Op::Call {
                     let callee = n32(machine.program.op(operand_at));
                     let callee_index = fn_index(in machine, callee);
-                    if callee_index == NONE64 {
+                    let stub_site = site(in machine, inst_id, SITE_STUB_CALL);
+                    if stub_site != NONE64 {
+                        // A vtable stub: its slot function runs, from the receiver's vtable.
+                        if site_word(in machine, add(stub_site, SC_KEY)) == 0 {
+                            decline(
+                                inout machine,
+                                "a vtable call without its receiver type: ",
+                                callee
+                            );
+                        }
+                        let ok = machine.aux.try_set(inst_id, NONE64);
+                    } else if callee_index == NONE64 {
                         if site(in machine, inst_id, SITE_EFFECT_CALL) == NONE64 {
                             decline(inout machine, "a call of ", callee);
                         } else {
                             let ok = machine.aux.try_set(inst_id, NONE64);
                         }
                     } else {
+                        let dyn_site = site(in machine, inst_id, SITE_DYN_CALL);
+                        if dyn_site != NONE64 {
+                            scan_dyn_call(inout machine, dyn_site, callee, inout work);
+                        }
                         reach(inout machine, callee_index, inout work);
                         let ok = machine.aux.try_set(inst_id, callee_index);
                     }
@@ -3729,6 +3827,40 @@ fn invoke_with(inout machine: M, func_index: u64, cap_start: u64, cap_count: u64
     if machine.declined {
         return;
     }
+    // Each `dyn` parameter's vtable, by its hidden type parameter's key: the
+    // caller's own when it forwards one (resolved before the callee's entries exist).
+    let dyn_site = machine.dyn_site;
+    machine.dyn_site = 0;
+    let mut dyn_entries: ChunkSeq[En] = ChunkSeq::new[En]();
+    if dyn_site != 0 {
+        let at = wrapping_sub(dyn_site, 1);
+        let dyn_count = site_word(in machine, add(at, DC_COUNT));
+        for i in 0..dyn_count {
+            let row = add(add(at, DC_ROWS), wrapping_mul(i, DC_ROW_WORDS));
+            let how = site_word(in machine, inc(row));
+            let argument = site_word(in machine, add(row, 2));
+            let mut vtable = argument;
+            if how == DYN_FORWARD {
+                vtable = find_vtable(in machine, n32(argument));
+                if vtable == NONE64 {
+                    decline(
+                        inout machine,
+                        "a forwarded dyn argument outside its object's activation",
+                        NONE32
+                    );
+                    return;
+                }
+            }
+            let cell = machine.cells.len();
+            machine.cells.push(Val { tag: T_VTAB, payload: vtable });
+            dyn_entries.push(En {
+                name: n32(wrapping_sub(site_word(in machine, row), 1)),
+                cell: cell,
+                seg_start: 0,
+                seg_count: 0
+            });
+        }
+    }
     // `snapshot_environment`: the captures, by value.
     for i in 0..cap_count {
         let cell = machine.cells.len();
@@ -3739,6 +3871,12 @@ fn invoke_with(inout machine: M, func_index: u64, cap_start: u64, cap_count: u64
             seg_start: 0,
             seg_count: 0
         });
+    }
+    for i in 0..dyn_entries.len() {
+        match dyn_entries.try_get(i) {
+            Option::Some(env_entry) => machine.env.push(env_entry),
+            Option::None => {},
+        }
     }
     for i in 0..slots.len() {
         match slots.try_get(i) {
@@ -3761,6 +3899,45 @@ fn invoke_with(inout machine: M, func_index: u64, cap_start: u64, cap_count: u64
             kind: FR_IR,
             serial: 0
         };
+}
+
+// The vtable held by the `dyn` parameter keyed `key` in the current environment,
+// or NONE64 when it is not bound there.
+fn find_vtable(in machine: M, key: u32) -> u64 {
+    let bound_index = binding(in machine, key);
+    if bound_index == NONE64 {
+        return NONE64;
+    }
+    let value = match machine.cells.try_get(entry(in machine, bound_index).cell) {
+        Option::Some(found) => found,
+        Option::None => undef(),
+    };
+    if value.tag == T_VTAB {
+        value.payload
+    } else {
+        NONE64
+    }
+}
+
+// A call of vtable stub site `at` (`dyn_slot`): the receiver's slot function runs on the
+// collected arguments. A vtable the environment does not hold declines (a
+// nested body does not carry the evidence).
+fn stub_call(inout machine: M, at: u64) {
+    let vtable = find_vtable(
+        in machine,
+        n32(wrapping_sub(site_word(in machine, add(at, SC_KEY)), 1))
+    );
+    if vtable == NONE64 {
+        decline(inout machine, "a vtable call outside its object's activation", NONE32);
+        return;
+    }
+    let start = u64_at(in machine.vtab_starts, vtable);
+    let slot = site_word(in machine, add(at, SC_SLOT));
+    if slot >= u64_at(in machine.vtab_slots, start) {
+        fail(inout machine, "a vtable lacks a slot");
+        return;
+    }
+    invoke(inout machine, u64_at(in machine.vtab_slots, add(inc(start), slot)));
 }
 
 // Calls value `callee` (`Op::Indirect`).
@@ -4057,6 +4234,11 @@ fn step(inout machine: M) {
         }
         suspend(inout machine, inst.dest, inst.ty);
         let callee_index = u64_at(in machine.aux, inst_id);
+        let stub_site = site(in machine, inst_id, SITE_STUB_CALL);
+        if stub_site != NONE64 {
+            stub_call(inout machine, stub_site);
+            return;
+        }
         if callee_index == NONE64 {
             // An effect operation (`Value::EffectOp`).
             let at = site(in machine, inst_id, SITE_EFFECT_CALL);
@@ -4073,6 +4255,10 @@ fn step(inout machine: M) {
                 site_word(in machine, add(at, EC_LABEL))
             );
             return;
+        }
+        let dyn_site = site(in machine, inst_id, SITE_DYN_CALL);
+        if dyn_site != NONE64 {
+            machine.dyn_site = inc(dyn_site);
         }
         invoke(inout machine, callee_index);
         return;

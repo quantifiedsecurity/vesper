@@ -28,13 +28,12 @@ pub enum Answer {
 
 /// The world-level features the Vesper machine does not model yet, which
 /// the Rust evaluator reads from the world rather than the program: the
-/// scoped-worker prelude is no longer here (the machine runs `atomics::intercepted` operations), `dyn`
-/// objects (vtable stubs and hidden parameters), element views and the
-/// generated `Pinned[T]`. `None` when the program may run.
+/// scoped-worker prelude is no longer here (the machine runs `atomics::intercepted` operations), nor
+/// are `dyn` parameters (the effect table names each call's vtables, and
+/// the machine declines a boxed object); element views and the generated
+/// `Pinned[T]` remain. `None` when the program may run.
 pub fn world_declines(world: &World) -> Option<&'static str> {
-    if !world.dyn_objects.stubs.is_empty() || !world.dyn_objects.params.is_empty() {
-        Some("dyn objects")
-    } else if !world.element_views.is_empty() {
+    if !world.element_views.is_empty() {
         Some("element views")
     } else if world.adts.contains_key("Pinned") {
         Some("pinned buffers")
@@ -76,6 +75,16 @@ const SITE_HANDLE: u64 = 1;
 const SITE_EFFECT_CALL: u64 = 2;
 const SITE_TRY: u64 = 3;
 const SITE_CLOSURE: u64 = 4;
+const SITE_DYN_CALL: u64 = 5;
+const SITE_STUB_CALL: u64 = 6;
+// How a call hands a `dyn` parameter its vtable: unresolved (the machine
+// declines), forwarded from the caller's own `dyn` parameter, a vtable of
+// the table after the atomics, or the vtable of a lent boxed object (the
+// machine declines).
+const DYN_UNRESOLVED: u64 = 0;
+const DYN_FORWARD: u64 = 1;
+const DYN_VTABLE: u64 = 2;
+const DYN_BOXED: u64 = 3;
 // Handle flags: the expression has a type (a `Frame::Coerce`); a state;
 // the state initializer (a `$handler_init` name at span 0..0) has a type.
 const FLAG_COERCE: u64 = 1;
@@ -101,9 +110,11 @@ const PAT_PAIR: u64 = u64::MAX - 1;
 ///            op-count (op clause-fn+1 pattern-count pattern...)...
 ///   effect call: effect op instance-key+1 label+1 region-op payload-size+1
 ///   try:     instance-key+1
+///   dyn call, stub call: see `dyn_call_row`
 ///   closure: coerce free-count free-name... body-fn+1 param-count
 /// canonical-nans  flush-count flush-instruction...
 /// atomic-count (function-name code)...
+/// vtable-count, per vtable: slot-count, slot function name...
 /// ```
 ///
 /// A pattern word is 0 for `_`, name + 1 for a binding, or `u64::MAX` for
@@ -133,6 +144,8 @@ fn sites(world: &World, program: &Program, t: &mut Tables) -> Vec<u64> {
         out.push(key.unwrap_or(0));
     }
     let mut rows = vec![];
+    // The vtables the `dyn` call rows name: their slot functions.
+    let mut vtabs: Vec<Vec<u64>> = vec![];
     let mut global = 0u64;
     for f in program.functions.values() {
         for b in &f.blocks {
@@ -229,6 +242,12 @@ fn sites(world: &World, program: &Program, t: &mut Tables) -> Vec<u64> {
                             }
                         }
                         rows.push(row);
+                    }
+                    Op::Call { callee, .. }
+                        if world.dyn_objects.params.contains_key(callee)
+                            || world.dyn_objects.stubs.contains_key(callee) =>
+                    {
+                        rows.push(dyn_call_row(world, t, &mut vtabs, at, callee, &i.span));
                     }
                     Op::Call {
                         callee,
@@ -341,6 +360,11 @@ fn sites(world: &World, program: &Program, t: &mut Tables) -> Vec<u64> {
     for (name, code) in atomics {
         out.extend([t.enc.name(&name), code]);
     }
+    out.push(vtabs.len() as u64);
+    for vtab in vtabs {
+        out.push(vtab.len() as u64);
+        out.extend(vtab);
+    }
     out
 }
 
@@ -380,4 +404,70 @@ fn text(words: &[u64]) -> String {
     }
     bytes.truncate(len);
     String::from_utf8_lossy(&bytes).into_owned()
+}
+
+/// The environment key of the vtable of the `dyn` parameter whose hidden
+/// type parameter is `generic` (`runtime::dyn_key`).
+fn dyn_key(generic: &str) -> String {
+    format!("$static:$dyn:{generic}")
+}
+
+/// The effect-table row of a call of a function with `dyn` parameters, or of
+/// a vtable stub: what `Runtime::invoke_scoped` resolves at the call from
+/// the call's type arguments (`world.calls`).
+///
+/// ```text
+/// dyn call: n, then per `dyn` parameter in name order:
+///           key+1 (`$static:$dyn:<hidden type parameter>`), how, argument
+/// stub call: slot, receiver key + 1 (0 when the call has no receiver type)
+/// ```
+///
+/// `how` is a `DYN_*` word: the argument is the caller's key (forward) or a
+/// vtable's index in the table that ends the effect table.
+fn dyn_call_row(
+    world: &World,
+    t: &mut Tables,
+    vtabs: &mut Vec<Vec<u64>>,
+    at: u64,
+    callee: &str,
+    span: &vesper::ast::Span,
+) -> Vec<u64> {
+    use vesper::ast::{Type, substitute};
+    use vesper::dyn_trait::{is_boxed, is_dyn_generic, object};
+    let vars = world.calls.get(&(span.start, span.end));
+    if let Some((_, slot)) = world.dyn_objects.stubs.get(callee) {
+        let receiver = vars
+            .and_then(|v| v.get("$Self"))
+            .map_or(0, |r| t.enc.name(&dyn_key(r.name())) + 1);
+        return vec![at, SITE_STUB_CALL, *slot as u64, receiver];
+    }
+    let params = &world.dyn_objects.params[callee];
+    let mut row = vec![at, SITE_DYN_CALL, params.len() as u64];
+    for (generic, trait_ty) in params {
+        row.push(t.enc.name(&dyn_key(generic)) + 1);
+        let (how, argument) = match vars.and_then(|v| v.get(generic)) {
+            Some(Type::Named(h, args)) if args.is_empty() && is_dyn_generic(h) => {
+                (DYN_FORWARD, t.enc.name(&dyn_key(h)))
+            }
+            Some(actual) if is_boxed(actual) => (DYN_BOXED, 0),
+            Some(actual) => {
+                let object = object(substitute(trait_ty, vars.unwrap()));
+                match world.dyn_objects.vtable(&object, actual) {
+                    Some(vtable) => {
+                        let slots: Vec<u64> =
+                            vtable.methods.iter().map(|(m, _)| t.enc.name(m)).collect();
+                        let index = vtabs.iter().position(|v| *v == slots).unwrap_or_else(|| {
+                            vtabs.push(slots);
+                            vtabs.len() - 1
+                        });
+                        (DYN_VTABLE, index as u64)
+                    }
+                    None => (DYN_UNRESOLVED, 0),
+                }
+            }
+            None => (DYN_UNRESOLVED, 0),
+        };
+        row.extend([how, argument]);
+    }
+    row
 }
