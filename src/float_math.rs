@@ -11,8 +11,10 @@
 //! without dedicated support and computes the same bits on every target,
 //! instead of calling the platform's libm.
 use crate::ast::*;
+use crate::integer_widths::{PreludeCache, cached_prelude};
 use crate::numeric::float::{transcendental, transcendental_closure, transcendental_source};
 use std::collections::BTreeSet;
+use std::sync::LazyLock;
 
 /// Whether `name` is one of the prelude's source functions (a
 /// transcendental or one of its helpers).
@@ -81,21 +83,11 @@ pub(crate) fn prelude(module: &Module, after: usize) -> Module {
             }
         }
     }
-    if names.is_empty() {
-        return Module::default();
-    }
-    let source: String = names
-        .iter()
-        .filter_map(|n| transcendental_source(n))
-        .map(|f| format!("{f}\n"))
-        .collect();
-    let parsed = crate::integer_widths::parse_at(&source, end + 1);
-    debug_assert!(
-        parsed.diagnostics.is_empty(),
-        "float prelude: {:?}",
-        parsed.diagnostics
-    );
-    parsed.module
+    static PARSED: PreludeCache = LazyLock::new(Default::default);
+    let sources = names
+        .into_iter()
+        .filter_map(|name| transcendental_source(name).map(|source| (name, source)));
+    cached_prelude(&PARSED, sources, end + 1)
 }
 
 /// The typed refusal of Lean extraction for the float intrinsic `name`, or
