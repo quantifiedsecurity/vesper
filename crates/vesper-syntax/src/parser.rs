@@ -573,7 +573,8 @@ fn parse_module_profile(
         && (source.contains('!') || source.contains("macro"))
     {
         let syntax = SyntaxNode::new_root(green.clone());
-        if let Err(error) = crate::macro_source::validate_surface(source, p.tokens, &syntax, macros)
+        if let Err(error) =
+            crate::macro_source::validate_surface(source, p.tokens, &syntax, &module.uses, macros)
         {
             p.diagnostics.push(Diagnostic::new(
                 "E0002",

@@ -406,6 +406,18 @@ fn call_node(kind: u8) -> bool {
         || kind == N_TAGGED_LITERAL
 }
 
+fn expandable_call(in state: St, in registry: Reg, in cst: Cst, node: u64) -> bool {
+    let kind = node_at(in cst, node).kind;
+    if call_node(kind) {
+        return true;
+    }
+    if kind != NodeKind::SurfaceMacroCall {
+        return false;
+    }
+    let (start, end) = head_range(in cst, node);
+    registered_call(in registry, in state.src, in cst, node, author(in state, start, end))
+}
+
 // `head_range(node)`.
 fn head_range(in cst: Cst, n: u64) -> (u64, u64) {
     let op = child_of(in cst, n, N_SUGAR_OPERATOR);
@@ -490,6 +502,10 @@ struct Parsed {
 }
 
 fn parse(in src: ChunkSeq[u8], include_tests: bool) -> Parsed {
+    parse_checks(in src, include_tests, true)
+}
+
+fn parse_checks(in src: ChunkSeq[u8], include_tests: bool, validate_macros: bool) -> Parsed {
     let mut diags = diags_new();
     let lexed = lex_sugar_with_limits(
         in src.as_slice(),
@@ -506,15 +522,26 @@ fn parse(in src: ChunkSeq[u8], include_tests: bool) -> Parsed {
     let mut lim = macro_limits_default();
     lim.max_source_bytes = MACRO_BYTES;
     lim.max_tokens = MACRO_TOKENS;
-    let surface = parse_macro_surface_tokens(
-        in src.as_slice(),
-        lexed,
-        diags,
-        max_diagnostics(),
-        hard_depth(),
-        include_tests,
-        lim
-    );
+    let surface = if validate_macros {
+        parse_macro_surface_tokens(
+            in src.as_slice(),
+            lexed,
+            diags,
+            max_diagnostics(),
+            hard_depth(),
+            include_tests,
+            lim
+        )
+    } else {
+        parse_surface_tokens(
+            in src.as_slice(),
+            lexed,
+            diags,
+            max_diagnostics(),
+            hard_depth(),
+            include_tests
+        )
+    };
     parsed_surface(surface)
 }
 
@@ -712,10 +739,11 @@ pub fn inspect_module_sugars(
     };
     for node_index in 0..cst.nodes.len() {
         let node = node_at(in cst, node_index);
-        if node.kind == NodeKind::SugarDecl || call_node(node.kind) {
+        let call = call_node(node.kind) || node.kind == NodeKind::SurfaceMacroCall;
+        if node.kind == NodeKind::SugarDecl || call {
             surface.has_sugar = true;
         }
-        if call_node(node.kind) {
+        if call {
             surface.has_calls = true;
         }
         if node.kind != NodeKind::Item
@@ -1271,18 +1299,12 @@ fn bind(inout registry: Reg, id: u64, visible_first: u64, visible_len: u64, env:
     dg_ok()
 }
 
-// `Registry::get(key, call, author)`: the definition, or NONE with `err`
-// set; `alias` is set for an alias binding.
-fn lookup(
+fn find_head(
     in registry: Reg,
     in src: ChunkSeq[u8],
     key_start: u64,
     key_end: u64,
-    call_start: u64,
-    call_end: u64,
-    author: u64,
-    inout alias: bool,
-    inout err: Dg
+    author: u64
 ) -> u64 {
     let env = if author != NONE && author < registry.imported_scope.len() {
         inc(w64(in registry.imported_scope, author))
@@ -1303,9 +1325,41 @@ fn lookup(
                 key_end
             )
         {
-            alias = w64(in registry.heads, add(row, 3)) == 1;
-            return w64(in registry.heads, add(row, 2));
+            return row;
         }
+    }
+    NONE
+}
+
+fn registered_call(
+    in registry: Reg,
+    in src: ChunkSeq[u8],
+    in cst: Cst,
+    node: u64,
+    author: u64
+) -> bool {
+    let (start, end) = call_key(in cst, in src, node);
+    let head = find_head(in registry, in src, start, end, author);
+    head != NONE && sort_is(in registry, w64(in registry.heads, add(head, 2)), in "call")
+}
+
+// `Registry::get(key, call, author)`: the definition, or NONE with `err`
+// set; `alias` is set for an alias binding.
+fn lookup(
+    in registry: Reg,
+    in src: ChunkSeq[u8],
+    key_start: u64,
+    key_end: u64,
+    call_start: u64,
+    call_end: u64,
+    author: u64,
+    inout alias: bool,
+    inout err: Dg
+) -> u64 {
+    let row = find_head(in registry, in src, key_start, key_end, author);
+    if row != NONE {
+        alias = w64(in registry.heads, add(row, 3)) == 1;
+        return w64(in registry.heads, add(row, 2));
     }
     let mut message = ChunkSeq::new[u8]();
     cat(inout message, in "unresolved sugar `");
@@ -1375,6 +1429,8 @@ fn fits_sort(in registry: Reg, kind: u8, def: u64) -> bool {
         sort_is(in registry, def, in "infix")
     } else if kind == N_TAGGED_LITERAL {
         sort_is(in registry, def, in "tag")
+    } else if kind == NodeKind::SurfaceMacroCall {
+        sort_is(in registry, def, in "call")
     } else {
         false
     }
@@ -2431,7 +2487,7 @@ pub fn expand(in source: ChunkSeq[u8], in imports: Imports, include_tests: bool)
         if spent.failed {
             return ex_err(spent, state, registry);
         }
-        let parsed = parse(in state.src, include_tests);
+        let parsed = parse_checks(in state.src, include_tests, false);
         if parsed.refused.failed {
             return ex_err(parsed.refused, state, registry);
         }
@@ -2439,12 +2495,16 @@ pub fn expand(in source: ChunkSeq[u8], in imports: Imports, include_tests: bool)
 
         let mut calls = ChunkSeq::new[u64]();
         let mut starts = ChunkSeq::new[u64]();
+        let mut macro_syntax = false;
         for node_index in 0..parsed.cst.nodes.len() {
             let kind = node_at(in parsed.cst, node_index).kind;
             if kind == N_SUGAR_DECL {
                 decls.push(node_index);
             }
-            if call_node(kind) {
+            macro_syntax = macro_syntax
+                || kind == NodeKind::SurfaceMacroCall
+                || kind == NodeKind::SurfaceMacroDecl;
+            if expandable_call(in state, in registry, in parsed.cst, node_index) {
                 calls.push(node_index);
                 starts.push(sig_start(in parsed.cst, node_index));
             }
@@ -2462,6 +2522,13 @@ pub fn expand(in source: ChunkSeq[u8], in imports: Imports, include_tests: bool)
         let cst = parsed.cst;
         if !has_calls && decls.len() == 0 {
             if changed {
+                if macro_syntax {
+                    let strict = parse(in state.src, include_tests);
+                    if strict.diags.len() != 0 {
+                        let failure = mapped_diag(in state, in strict, 0);
+                        return ex_err(failure, state, registry);
+                    }
+                }
                 let protected = protect(inout state, parsed.surface, include_tests, inout work);
                 if protected.failed {
                     return ex_err(protected, state, registry);
@@ -2518,6 +2585,16 @@ pub fn expand(in source: ChunkSeq[u8], in imports: Imports, include_tests: bool)
                 n_start(in cst, decl),
                 n_end(in cst, decl)
             );
+        }
+        if macro_syntax && decls.len() != 0 {
+            calls.clear();
+            starts.clear();
+            for node in 0..cst.nodes.len() {
+                if expandable_call(in state, in registry, in cst, node) {
+                    calls.push(node);
+                    starts.push(sig_start(in cst, node));
+                }
+            }
         }
         let mut skip_to: u64 = 0;
         // Pending calls as forest nodes; nested reparses join the forest.
@@ -2872,13 +2949,13 @@ fn expand_call(
                     wrapped.push(32);
                 }
                 cat_range(inout wrapped, in state.src, start, end);
-                let inside = parse(in wrapped, include_tests);
+                let inside = parse_checks(in wrapped, include_tests, false);
                 if inside.refused.failed {
                     return step_err(inside.refused);
                 }
                 let mut found = ChunkSeq::new[u64]();
                 for nested_node in 0..inside.cst.nodes.len() {
-                    if call_node(node_at(in inside.cst, nested_node).kind) {
+                    if expandable_call(in state, in registry, in inside.cst, nested_node) {
                         found.push(nested_node);
                     }
                 }
@@ -3020,6 +3097,7 @@ fn expand_call(
     }
     let end = if rule_tail { tail_end } else { call_end };
     let expr = sort_is(in registry, def, in "expr")
+        || sort_is(in registry, def, in "call")
         || sort_is(in registry, def, in "infix")
         || sort_is(in registry, def, in "tag");
     let prefix: u64 = if expr { 1 } else { 0 };
@@ -4625,7 +4703,10 @@ fn bootstrap_expand_raw(
         let kind = node_at(in cst, node).kind;
         // Only tagged literals expand here; a statement, expression, item,
         // pattern, dotted or pipe call goes to the full expander (`expand`).
-        if call_node(kind) && kind != N_TAGGED_LITERAL {
+        if (call_node(kind) && kind != N_TAGGED_LITERAL)
+            || (kind == NodeKind::SurfaceMacroCall
+                && registered_call(in registry, in source, in cst, node, NONE))
+        {
             return Result::Err(diag(
                 in "a sugar call the bootstrap path leaves to the full expander",
                 sig_start(in cst, node),

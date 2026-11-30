@@ -41,6 +41,28 @@ fn nested_rules_and_aliases_expand_before_core_parsing() {
 }
 
 #[test]
+fn call_sugar_resolves_aliases_and_keeps_syntax_holes_in_the_template_branch() {
+    let definition = "pub sugar when:call {
+        rule (when!($condition:expr_syntax, $result:expr_syntax,)) =>
+            { if $condition { $result } else { 0 } }
+    }";
+    let source = "fn main()->u64 { choose!(false, long_call(),) }";
+    let out = expand_sugar_with_imports(source, &[("choose", definition)])
+        .unwrap()
+        .unwrap();
+    let branch = out.source.find("if (false)").unwrap();
+    let call = out.source.find("long_call()").unwrap();
+    let original = source.find("long_call()").unwrap();
+    assert!(branch < call, "{}", out.source);
+    assert_eq!(
+        out.original_span(call..call + "long_call()".len()),
+        original..original + "long_call()".len(),
+    );
+    assert_eq!(out.import_origins, [Some(0)]);
+    assert!(parser::parse(&out.source).diagnostics.is_empty());
+}
+
+#[test]
 fn unresolved_wrong_slot_and_recursive_rules_are_diagnostics() {
     assert_eq!(
         expand_sugar("fn main(){unknown {}}").unwrap_err().code,

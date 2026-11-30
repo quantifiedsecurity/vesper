@@ -89,6 +89,37 @@ impl Drop for Fixture {
 }
 
 #[test]
+fn forge_migrates_legacy_expression_macro_source() {
+    let source =
+        "macro twice(/* slot */ $x: expr) -> expr { quote { wrapping_add(/* body */ $x, $x) } }
+fn main() -> u64 { twice!(21) }";
+    let original = Fixture::new(source);
+    let migrated = output(
+        Command::new(binary())
+            .args(["forge", "migrate"])
+            .arg(&original.path),
+    );
+    assert!(
+        migrated.status.success(),
+        "{}",
+        String::from_utf8_lossy(&migrated.stderr)
+    );
+    let text = String::from_utf8(migrated.stdout).unwrap();
+    assert!(text.contains("sugar twice: call"));
+    assert!(text.contains("$x:expr_syntax"));
+    assert!(text.contains("/* slot */"));
+    assert!(text.contains("/* body */"));
+    let file = Fixture::new(&text);
+    let result = output(Command::new(binary()).arg("run").arg(&file.path));
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert_eq!(String::from_utf8(result.stdout).unwrap().trim(), "42");
+}
+
+#[test]
 fn source_sugar_runs_and_builds_through_the_normal_compiler() {
     let source = "sugar take_right: infix(`.+`, additive, left) { rule ($a:expr .+ $b:expr) => { $b } }\nfn main() -> i64 { 1 .+ 42 }";
     let snapshot =

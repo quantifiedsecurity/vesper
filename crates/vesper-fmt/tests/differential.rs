@@ -146,6 +146,18 @@ fn is_macro_source(source: &str) -> bool {
 }
 
 #[test]
+fn imported_call_sugar_formats_in_the_port() {
+    let source = "use self::helpers::{twice};fn f()->u64{twice!(21)}";
+    let limits = Limits::default();
+    let seed = fmt_seed::format_source(source, seed_limits(limits)).unwrap();
+    let port = port_format_source(source, limits)
+        .expect("port-backed formatter")
+        .unwrap();
+    assert_eq!(port.output, seed.output);
+    assert_eq!(port.changed, seed.changed);
+}
+
+#[test]
 fn repository_sources_format_byte_identically() {
     let files = repository_sources();
     let floor = if under_bazel() { 300 } else { 800 };

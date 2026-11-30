@@ -17,7 +17,10 @@ impl Parser<'_> {
         if self.at_word(0, "infix") {
             self.sugar_infix_sort();
         } else {
-            self.sugar_choice(&["stmt", "expr", "pat", "tag", "item"], "sugar sort");
+            self.sugar_choice(
+                &["stmt", "expr", "call", "pat", "tag", "item"],
+                "sugar sort",
+            );
         }
         if self.at_word(0, "emits") {
             self.bump();
@@ -171,7 +174,16 @@ impl Parser<'_> {
                 );
             } else {
                 self.sugar_choice(
-                    &["ident", "pat", "ty", "expr", "place", "block", "scope"],
+                    &[
+                        "ident",
+                        "pat",
+                        "ty",
+                        "expr",
+                        "expr_syntax",
+                        "place",
+                        "block",
+                        "scope",
+                    ],
                     "hole sort",
                 );
             }

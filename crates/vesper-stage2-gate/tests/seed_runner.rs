@@ -496,6 +496,43 @@ fn main() -> u64 {
 }
 
 #[test]
+fn stage2_expands_hygienic_call_sugar_with_lazy_syntax() {
+    with_large_stack(|| {
+        let dir = fresh("call-sugar");
+        let compiler = stage_a(&dir);
+        let package = dir.join("wrap");
+        write_probe(
+            &package,
+            &manifest("call-sugar"),
+            r#"use self::helpers::{when as choose, twice};
+fn touch(inout n: u64) -> u64 { n = n +% 1; 20 }
+fn main() -> u64 {
+    let mut n = 0u64;
+    let omitted = choose!(false, touch(inout n),);
+    let repeated = twice!(touch(inout n));
+    1 +% n +% omitted +% repeated
+}
+"#,
+        );
+        std::fs::write(
+            package.join("src/helpers.ves"),
+            r#"pub sugar when : call {
+    rule (when!($guard:expr_syntax, $body:expr_syntax,)) => {
+        if $guard { $body } else { 0 }
+    }
+}
+pub sugar twice : call {
+    rule (twice!($value:expr)) => { $value +% $value }
+}
+"#,
+        )
+        .unwrap();
+        let wasm = build_compiler_package_probe(&compiler, &dir).unwrap();
+        assert_eq!(support::run(&wasm, &support::Ctx::default()).unwrap(), 42);
+    });
+}
+
+#[test]
 fn stage2_checks_implicit_sequence_view_loans() {
     with_large_stack(|| {
         let dir = fresh("sequence-view-loans");

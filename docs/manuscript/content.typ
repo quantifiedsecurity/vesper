@@ -362,7 +362,7 @@ MeasureDecl    ::= 'ghost' 'measure' LowerIdent TypeParams?
                    '(' 'in' LowerIdent ':' Type ')' '->' BaseType Block ;
 SugarDecl      ::= 'sugar' LowerIdent ':' SugarSort SugarEmits?
                    '{' SugarRule+ '}' ;
-SugarSort      ::= 'stmt' | 'expr' | 'pat' | 'tag' | 'item'
+SugarSort      ::= 'stmt' | 'expr' | 'call' | 'pat' | 'tag' | 'item'
                  | 'infix' '(' CustomSym ',' PrecBand ',' Assoc ')' ;
 CustomSym      ::= '`' ( '|>' | '|?>' | DottedBinOp ) '`' ;
 PrecBand       ::= 'pipeline' | 'logical' | 'compare' | 'additive' | 'multiplicative' ;
@@ -375,7 +375,8 @@ SugarHole      ::= HolePass? '$' LowerIdent ':' HoleSort
                  | '$' '..' LowerIdent ':' ( 'stmts' | 'scope' | 'args' | 'items' | 'pats' )
                  | '$' '(' SugarAtom+ ')' Punct? ( '*' | '+' ) ;   (* repetition *)
 HolePass       ::= 'in' | 'inout' | 'out' | 'sink' ;   (* omitted defaults to 'in' *)
-HoleSort       ::= 'ident' | 'pat' | 'ty' | 'expr' | 'place' | 'block' | 'scope' ;
+HoleSort       ::= 'ident' | 'pat' | 'ty' | 'expr' | 'expr_syntax'
+                 | 'place' | 'block' | 'scope' ;
 MacroDecl      ::= 'macro' LowerIdent '{' MacroRule+ '}' ;
 ConstDecl      ::= 'const' UpperIdent ':' Type '=' Expr ';' ;  (* 'const' is contextual *)
 
@@ -603,7 +604,7 @@ during declaration collection and type checking.
 
 *Multiple handler heads.* A comma-separated `handle` head lists the effects in nesting order, with the first head outermost. An unqualified operation must belong to exactly one listed effect. Qualify an ambiguous operation with its effect name or capability label, as in `io::raise(error, _)`. Each clause uses the argument, state and continuation rules of its selected effect. The source `return` clause handles normal completion at the innermost boundary. Outer boundaries forward that result. A clause that terminates the computation supplies its result directly. Omitted `return` clauses forward the normal result under the ordinary state rules.
 
-*Sugar disambiguation.* `sugar` declarations (#link(<ch-6-sugar>)[Section 7.5]) never add productions; every user form must fit `ItemSugar`, `TailSugarStmt`, `ClauseSugarExpr`, `PatternSugar`, `PipeExpr`, `DottedBinOp`, or `TaggedDelimExpr`. `SugarToken` is any token except an unbalanced closing delimiter, and `SymbolTail` continues an operator glyph sequence. Eight rules make the choice between core syntax and a sugar slot deterministic, using only tokens and the lossless CST's trivia, never imports:
+*Sugar disambiguation.* `sugar` declarations (#link(<ch-6-sugar>)[Section 7.5]) never add productions; every user form must fit `ItemSugar`, `TailSugarStmt`, `ClauseSugarExpr`, `PatternSugar`, `PipeExpr`, `DottedBinOp`, `TaggedDelimExpr`, or `name!(...)`. `SugarToken` is any token except an unbalanced closing delimiter, and `SymbolTail` continues an operator glyph sequence. Eight rules make the choice between core syntax and a sugar slot deterministic, using only tokens and the lossless CST's trivia, never imports:
 
 + *Adjacent tags.* The lexer emits a `TagIdent` only when a `LowerIdent` starting with two ASCII letters touches a `'"'` or `'{'` with no whitespace or comment between them, as in `hex"dead beef"` or `bits{ ver: u4 = 4 }`. A spaced `name {` is never a tagged literal. Stylus never inserts or removes that space.
 + *Header mode.* The scrutinee of `match`, the condition of `if`, the range of `for`, and every `HeaderExpr` head of a sugar form parse in header mode: the expression ends before a `{` that follows a complete operand and before a `HeadWord`. A struct literal or clause sugar in those positions needs parentheses, as with Rust's restriction on struct literals in conditions. So `if ready { ... }`, `scratch tmp[256] { ... }`, and `decreases hi - lo { ... }` all end their header at the `{`, and `send (AppendReq { entry }) on sink ch;` parenthesizes its struct literal.
@@ -613,6 +614,8 @@ during declaration collection and type checking.
 + *Token-tree groups.* Stage 1 keeps every `SugarGroup` as a balanced token tree. Stage 2 re-parses it by the sort of the hole it binds (`$b:block` as a `Block`, `$( ... ),*` as a field or arm list), so `emplace out pkt { magic: 1, crc: c }` and `modify_reg inout r { .txe = 1 }` need no block-shaped contents. Stylus formats a group as a block when it parses as one, and as a token tree otherwise.
 + *No word operators.* A `LowerIdent` after a complete operand always ends a header; there are no infix word operators such as `x matches p`, because choosing them would require knowing which sugars are imported.
 + *Stage 2 classification.* Stage 2 resolves the skeleton's head word against in-scope `sugar` bindings. An unbound head raises `E0142` (`UnresolvedSugar`); a binding whose sort does not fit the slot (an `expr` sugar used as an item, or a `tag` sugar written spaced) raises `E0141` (`SugarSortMismatch`). Formatting and Chroma Tier 0 highlighting never depend on this step.
+
+*Call sugar.* Declare `sugar when : call` with a rule such as `rule (when!($test:expr_syntax, $value:expr_syntax)) => { if $test { $value } else { 0 } }`. An invocation `when!(condition, expression)` resolves in the active sugar scope, including imported aliases. Each `expr_syntax` hole is an expression from the caller, evaluated when control reaches its use in the expanded template. It can occur in a branch that never runs. Ordinary `expr` holes retain their evaluate-once behavior. The checker validates the expanded control flow and maps copied expression spans to the invocation.
 
 In a pattern position, a lowercase name by itself binds a value. A following pattern operand, parenthesized list, or spaced braced group starts a `PatternSugar`, as in `present value`, `present(value)`, or `absent {}`. Core pattern delimiters such as `=>`, `|`, `=` and `in` still end the pattern. A rule declared with sort `pat` may splice a pattern hole whose binders the caller can use in a match arm. A binder written literally in the template receives a fresh name.
 
@@ -676,7 +679,7 @@ Represent every constant declaration directly in a scoped item table. The curren
 
 Parenthesize an uppercase constant index before a call, as in `handlers[(DEFAULT)](x)`.
 
-Give hygienic `sugar` a call form for `name!(...)` and an explicit syntax-capture hole whose caller expression is evaluated at the template's use site. Keep ordinary expression holes evaluate-once. Type-check the expanded control flow, including each possible exit, and preserve call-site spans and the distinction between caller and expansion bindings. Migrate restricted expression macros to call sugar.
+Migrate restricted `macro` and `quote` declarations to call sugar.
 
 The runner accepts `@case(edge(42))` on a test function and type-checks the generated call in its module. Named cases run in source order, including legacy `// @case edge(42)` rows, and labels must be unique within the function.
 
@@ -1631,14 +1634,12 @@ pub fn derive_wire_hash(in schema: AdtSchema) -> Result[CstItem, MacroDiag] {
 
 User-extensible syntax usually forces a trade-off that conflicts with verified systems programming. Unstructured token-tree macros (`macro_rules!`) preserve import-free lexing at the cost of mandatory `!` call-site sigils, opaque interiors where canonical formatters bail out, and silent mutation or consumption of caller variables (`my_macro!(x)` expanding to `&mut x` or `drop(x)`). Conversely, dynamic parser-table extensions (#link("https://arxiv.org/abs/2001.10490")[Lean 4 `syntax`], Agda mixfix) couple Stage 1 parsing to transitive module imports. That coupling defeats the import-free parsing goal (#link(<ch-2-1>)[Section 2.1]), the snippet-level *Chroma* Tier 0 highlighting target (#link(<ch-20>)[Chapter 21]), and comment-preserving *Stylus* formatting (#link(<ch-18>)[Chapter 19]).
 
-Vesper proposes to address both problems through *Skeletal Enforestation* (`sugar`, Tier 0 of Vesper Forge), adapting #link("https://gopiandcode.uk/pdfs/rhombus-oopsla23.pdf")[Rhombus Shrubbery enforestation] to Vesper's LL(2) grammar and four-mode place calculus. Stylus implements import-free surface parsing and formatting of these slots using the disambiguation rules in #link(<ch-2-2>)[Section 2.2]. The compiler resolves user-defined rules and expands them to core expressions, statements, or items before type checking and execution. Modules can combine sugar with the supported expression-macro profile. For example, `vesper run` prints `42` for this module. The sugar selects the right operand and the expression macro returns it.
+Vesper proposes to address both problems through *Skeletal Enforestation* (`sugar`, Tier 0 of Vesper Forge), adapting #link("https://gopiandcode.uk/pdfs/rhombus-oopsla23.pdf")[Rhombus Shrubbery enforestation] to Vesper's LL(2) grammar and four-mode place calculus. Stylus implements import-free surface parsing and formatting of these slots using the disambiguation rules in #link(<ch-2-2>)[Section 2.2]. The compiler resolves user-defined rules and expands them to core expressions, statements, or items before type checking and execution. Rules can compose across syntax forms. In the following module, the infix rule selects the right operand and the hygienic call rule returns it. Running the module prints `42`.
 
 #_compact-listing[
 ```rust
-macro keep($value: expr) -> expr {
-    quote {
-        $value
-    }
+sugar keep: call {
+    rule (keep!($value:expr)) => { $value }
 }
 sugar second: infix(`.+`, additive, left) {
     rule ($left:expr .+ $right:expr) => {
@@ -1651,7 +1652,9 @@ fn main() -> i64 {
 ```
 ]
 
-The expression-macro checker resolves a closed set of functions. In a package, functions that contain a macro invocation and the functions they call must resolve within that set. Other functions in the file can use package imports normally. The rule expander also diagnoses templates whose opaque token-tree headers leave the scope or evaluation count of a substitution ambiguous.
+Use `vesper forge migrate SOURCE` to convert a checked legacy expression-macro file to call sugar. The conversion uses `expr_syntax` captures to preserve use-site evaluation. The command writes the converted source to standard output after checking it.
+
+The checker for legacy expression macros resolves a closed set of functions. In a package, functions that contain a macro invocation and the functions they call must resolve within that set. Other functions in the file can use package imports normally. The rule expander also diagnoses templates whose opaque token-tree headers leave the scope or evaluation count of a substitution ambiguous.
 
 The table compares the intended properties:
 

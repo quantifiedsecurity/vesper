@@ -146,7 +146,7 @@ fn charge(work: &mut usize, units: usize, span: Span) -> Result<(), Diagnostic> 
 }
 
 fn parse(source: &str, include_tests: bool) -> Result<parser::Parse, Diagnostic> {
-    parser::parse_expansion_scopes(
+    parser::parse_surface_cst(
         source,
         parser::ParseLimits {
             max_source_bytes: MAX_BYTES,
@@ -305,20 +305,22 @@ fn bind(
 }
 
 impl Registry {
+    fn find(&self, key: &str, author: Option<usize>) -> Option<(&Definition, bool)> {
+        let env = author
+            .and_then(|id| self.imported_scope.get(id))
+            .map_or(&self.heads, |&id| &self.scopes[id]);
+        env.get(key).map(|&(id, alias)| (&self.defs[id], alias))
+    }
+
     fn get(
         &self,
         key: &str,
         call: &Span,
         author: Option<usize>,
     ) -> Result<(&Definition, bool), Diagnostic> {
-        let env = author
-            .and_then(|id| self.imported_scope.get(id))
-            .map_or(&self.heads, |&id| &self.scopes[id]);
-        env.get(key)
-            .map(|&(id, alias)| (&self.defs[id], alias))
-            .ok_or_else(|| {
-                Diagnostic::new("E0142", format!("unresolved sugar `{key}`"), call.clone())
-            })
+        self.find(key, author).ok_or_else(|| {
+            Diagnostic::new("E0142", format!("unresolved sugar `{key}`"), call.clone())
+        })
     }
 }
 
@@ -411,8 +413,17 @@ fn fits_sort(k: SyntaxKind, sort: &str) -> bool {
         parser::SUGAR_EXPR => sort == "expr",
         parser::PIPE_EXPR | parser::DOTTED_EXPR => sort == "infix",
         parser::TAGGED_LITERAL => sort == "tag",
+        parser::SURFACE_MACRO_CALL => sort == "call",
         _ => false,
     }
+}
+
+fn expandable_call(state: &ExpandedSugar, registry: &Registry, node: &SyntaxNode) -> bool {
+    call_node(node.kind())
+        || (node.kind() == parser::SURFACE_MACRO_CALL
+            && registry
+                .find(&call_key(node), author(state, node))
+                .is_some_and(|(def, _)| def.sort == "call"))
 }
 
 /// End of the statement's enclosing lexical block. Tokens inside comments and
@@ -746,9 +757,9 @@ pub fn rust_expand_sugar(
             .descendants()
             .filter(|n| n.kind() == parser::SUGAR_DECL)
             .collect();
-        let calls: Vec<_> = root.descendants().filter(|n| call_node(n.kind())).collect();
-        let starts: Vec<_> = calls.iter().map(|n| significant_range(n).start).collect();
-        let has_calls = !calls.is_empty();
+        let has_calls = root
+            .descendants()
+            .any(|n| expandable_call(&state, &registry, &n));
         if let Some(d) = parsed.diagnostics.into_iter().next() {
             // Preserve the existing parser's diagnostics for ordinary input.
             if !changed && decls.is_empty() && !has_calls {
@@ -768,6 +779,30 @@ pub fn rust_expand_sugar(
         }
         if !has_calls && decls.is_empty() {
             if changed {
+                if root.descendants().any(|node| {
+                    matches!(
+                        node.kind(),
+                        parser::SURFACE_MACRO_DECL | parser::SURFACE_MACRO_CALL
+                    )
+                }) {
+                    let legacy = parser::parse_expansion_scopes(
+                        &state.source,
+                        parser::ParseLimits {
+                            max_source_bytes: MAX_BYTES,
+                            max_tokens: lexer::HARD_TOKENS,
+                            ..Default::default()
+                        },
+                        include_tests,
+                    )
+                    .map_err(|e| e.diagnostic(0))?;
+                    if let Some(d) = legacy.diagnostics.into_iter().next() {
+                        return Err(Diagnostic::new(
+                            &d.code,
+                            d.message,
+                            state.original_span(d.span),
+                        ));
+                    }
+                }
                 hygiene::protect(&mut state, &mark, &mut work, parsed.module)?;
             }
             return Ok(changed.then_some(state));
@@ -798,6 +833,11 @@ pub fn rust_expand_sugar(
                 copies: vec![],
             });
         }
+        let calls: Vec<_> = root
+            .descendants()
+            .filter(|n| expandable_call(&state, &registry, n))
+            .collect();
+        let starts: Vec<_> = calls.iter().map(|n| significant_range(n).start).collect();
         let mut skip_to = 0;
         let mut pending = VecDeque::from(calls);
         while let Some(node) = pending.pop_front() {
@@ -920,7 +960,7 @@ pub fn rust_expand_sugar(
                     let inside = parse(&wrapped, include_tests)?.syntax();
                     let nested: Vec<_> = inside
                         .descendants()
-                        .filter(|n| call_node(n.kind()))
+                        .filter(|n| expandable_call(&state, &registry, n))
                         .collect();
                     if !nested.is_empty() {
                         postpone = true;
@@ -1008,7 +1048,7 @@ pub fn rust_expand_sugar(
                 call.end
             };
             let mut text = rendered.text;
-            let expr = matches!(def.sort.as_str(), "expr" | "infix" | "tag");
+            let expr = matches!(def.sort.as_str(), "expr" | "call" | "infix" | "tag");
             let prefix = usize::from(expr);
             if expr {
                 text = format!("({text}\n)");

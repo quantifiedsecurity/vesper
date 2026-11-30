@@ -64,7 +64,9 @@ impl ModuleSugar {
             return result;
         }
         let tree = surface.syntax();
-        result.surface = tree.descendants().any(|n| parser::is_sugar_node(n.kind()));
+        result.surface = tree
+            .descendants()
+            .any(|n| parser::is_sugar_node(n.kind()) || n.kind() == parser::SURFACE_MACRO_CALL);
         if !result.surface {
             return result;
         }

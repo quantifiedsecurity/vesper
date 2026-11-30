@@ -226,6 +226,28 @@ fn every_import_diagnostic_has_a_reject_fixture() {
 }
 
 #[test]
+fn imported_call_sugar_preserves_lazy_and_evaluate_once_arguments() {
+    let checked = world("tests/fixtures/packages/accept/call_sugar");
+    let interpreted = Runtime::new(&checked.world).run("main", vec![]).unwrap();
+    assert_eq!(interpreted.to_string(), "42");
+    assert_eq!(
+        native::jit(&checked.world, "main").unwrap().to_string(),
+        "42"
+    );
+}
+
+#[test]
+fn imported_call_sugar_expands_inside_legacy_macro_arguments() {
+    let checked = world("tests/fixtures/packages/accept/call_sugar_in_legacy");
+    let interpreted = Runtime::new(&checked.world).run("main", vec![]).unwrap();
+    assert_eq!(interpreted.to_string(), "42");
+    assert_eq!(
+        native::jit(&checked.world, "main").unwrap().to_string(),
+        "42"
+    );
+}
+
+#[test]
 fn traits_models_and_bounds_work_across_modules() {
     // `best(square(3), square(4))` (16) * 1000 + side 5 * 100 + 9 * 10 + 1
     // (`use model Descending` picks the smaller element).

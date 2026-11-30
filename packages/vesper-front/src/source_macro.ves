@@ -27,7 +27,7 @@ use self::diag::{diags_new, diag_push};
 use self::lex::{lex_with_limits, trivia_kind, token_end};
 use self::parse::{ranged_parser, ranged_reset, source_header, source_item, parse_surface_tokens};
 use self::recover::{ranged_tokens};
-use self::tree::{tree_new, build_events};
+use self::tree::{NodeKind, tree_new, build_events};
 
 fn none() -> u64 {
     18446744073709551615
@@ -1057,19 +1057,29 @@ fn sig_at(in m: Mp, in t: Tokens, offset: u64) -> u64 {
     }
 }
 
-// `contains_call`: a name followed by `!` among the significant tokens
-// `a..b`.
-fn contains_call(in m: Mp, in t: Tokens, a: u64, b: u64) -> bool {
-    if wrapping_sub(b, a) < 2 || b < a {
-        return false;
+// Distinguish modern call sugar from other nested macro invocations.
+fn nested_call_sugar(
+    inout m: Mp,
+    in t: Tokens,
+    in src: Slice[u8],
+    a: u64,
+    b: u64,
+    in heads: ChunkSeq[u64]
+) -> Option[bool] eff [Fail[MacroError]] {
+    if b <= a || wrapping_sub(b, a) < 2 {
+        return Option::Some(false);
     }
+    let mut sugar = false;
     for i in a..wrapping_sub(b, 1) {
         let k = sk(in m, in t, i);
         if (k == k_lower() || k == k_upper()) && sk(in m, in t, inc(i)) == k_bang() {
-            return true;
+            if !has_sugar_head(inout m, in src, in heads, ss(in m, in t, i), se(in m, in t, i)) {
+                return Option::None;
+            }
+            sugar = true;
         }
     }
-    false
+    Option::Some(sugar)
 }
 
 // `check_arity`: the macro named `s..e` exists and, unless `arity` is
@@ -1097,6 +1107,7 @@ fn template_calls(
     in src: Slice[u8],
     a: u64,
     b: u64,
+    in sugar_heads: ChunkSeq[u64],
     inout count: u64
 ) eff [Fail[MacroError]] {
     m.pos = a;
@@ -1109,6 +1120,18 @@ fn template_calls(
             || (m.pos > a && sk(in m, in t, wrapping_sub(m.pos, 1)) == k_dollar())
         {
             bump(inout m, in t);
+            continue;
+        }
+        if has_sugar_head(
+            inout m,
+            in src,
+            in sugar_heads,
+            ss(in m, in t, m.pos),
+            se(in m, in t, m.pos)
+        ) {
+            m.pos = add(m.pos, 2);
+            expect(inout m, in t, k_l_paren());
+            m.pos = inc(matching(inout m, in t, wrapping_sub(m.pos, 1)));
             continue;
         }
         count = inc(count);
@@ -1140,7 +1163,10 @@ fn template_calls(
                     bump(inout m, in t);
                 }
             }
-            if m.pos == start || m.pos >= b || contains_call(in m, in t, start, m.pos) {
+            if m.pos == start
+                || m.pos >= b
+                || nested_call_sugar(inout m, in t, in src, start, m.pos, in sugar_heads).is_none()
+            {
                 fail_here(in m, in t, ME_UNSUPPORTED);
             }
             arity = inc(arity);
@@ -1215,11 +1241,17 @@ fn surface_call(
     in t: Tokens,
     in src: Slice[u8],
     in nodes: Nodes,
-    node: u64
+    node: u64,
+    in heads: ChunkSeq[u64]
 ) eff [Fail[MacroError]] {
     let start = sig_at(in m, in t, w32(in nodes.start, node));
     let ns = ss(in m, in t, start);
     let ne = se(in m, in t, start);
+    let end = sig_at(in m, in t, w32(in nodes.end, node));
+    let prior = wrapping_sub(end, 2);
+    if sk(in m, in t, prior) == k_comma() {
+        raise(ME_SYNTAX, ss(in m, in t, prior), se(in m, in t, prior));
+    }
     let mut arity: u64 = 0;
     for j in inc(node)..u64_at(in nodes.sub_end, node) {
         if w32(in nodes.parent, j) != node || u8_at(in nodes.kind, j) != N_SURFACE_MACRO_ARG {
@@ -1232,10 +1264,14 @@ fn surface_call(
         let a = sig_at(in m, in t, bs);
         let b = sig_at(in m, in t, be);
         work(inout m, wrapping_sub(b, a));
-        if contains_call(in m, in t, a, b) {
-            raise(ME_UNSUPPORTED, bs, be);
-        }
-        if !subtree_has_sugar(in nodes, j) {
+        let has_call_sugar = match nested_call_sugar(inout m, in t, in src, a, b, in heads) {
+            Option::Some(sugar) => sugar,
+            Option::None => {
+                raise(ME_UNSUPPORTED, bs, be);
+                false
+            },
+        };
+        if !has_call_sugar && !subtree_has_sugar(in nodes, j) {
             m.pos = a;
             expr(inout m, in t, in src, MODE_ARGUMENT, 0, 1);
             if m.pos != b {
@@ -1250,6 +1286,132 @@ fn has_macro_node(in nodes: Nodes) -> bool {
     for j in 0..nodes.kind.len() {
         let k = u8_at(in nodes.kind, j);
         if k == N_SURFACE_MACRO_DECL || k == N_SURFACE_MACRO_CALL {
+            return true;
+        }
+    }
+    false
+}
+
+// The sort token in `sugar name : sort`.
+const SUGAR_SORT_OFFSET: u64 = 3;
+
+// The editor has syntax but no package registry. Defer modern call heads
+// declared in this module or provided by an explicit import.
+fn sugar_heads(in m: Mp, in t: Tokens, in src: Slice[u8], in nodes: Nodes) -> ChunkSeq[u64] {
+    let mut result = ChunkSeq::new[u64]();
+    for j in 0..nodes.kind.len() {
+        let k = u8_at(in nodes.kind, j);
+        if k != NodeKind::SugarDecl && k != NodeKind::Item {
+            continue;
+        }
+        let start = sig_at(in m, in t, w32(in nodes.start, j));
+        let end = sig_at(in m, in t, w32(in nodes.end, j));
+        if k == NodeKind::SugarDecl {
+            for i in start..end {
+                if text_is(in src, ss(in m, in t, i), se(in m, in t, i), in "sugar".as_bytes()) {
+                    let sort = add(i, SUGAR_SORT_OFFSET);
+                    if sort < end
+                        && text_is(
+                            in src,
+                            ss(in m, in t, sort),
+                            se(in m, in t, sort),
+                            in "call".as_bytes()
+                        )
+                    {
+                        result.push(ss(in m, in t, inc(i)));
+                        result.push(se(in m, in t, inc(i)));
+                    }
+                    break;
+                }
+            }
+        } else if w32(in nodes.parent, j) == 0 {
+            let begin = if text_is(
+                in src,
+                ss(in m, in t, start),
+                se(in m, in t, start),
+                in "pub".as_bytes()
+            ) {
+                inc(start)
+            } else {
+                start
+            };
+            if !text_is(in src, ss(in m, in t, begin), se(in m, in t, begin), in "use".as_bytes()) {
+                continue;
+            }
+            for i in inc(begin)..end {
+                let separator = sk(in m, in t, i);
+                let prior = wrapping_sub(i, 1);
+                if (separator == k_comma() || separator == k_r_brace() || separator == k_semi())
+                    && sk(in m, in t, prior) == k_lower()
+                {
+                    result.push(ss(in m, in t, prior));
+                    result.push(se(in m, in t, prior));
+                }
+            }
+        }
+    }
+    result
+}
+
+fn has_sugar_head(
+    inout m: Mp,
+    in src: Slice[u8],
+    in heads: ChunkSeq[u64],
+    s: u64,
+    e: u64
+) -> bool eff [Fail[MacroError]] {
+    for i in 0..(heads.len() >> 1) {
+        let start = u64_at(in heads, i << 1);
+        let end = u64_at(in heads, inc(i << 1));
+        work(inout m, wrapping_sub(e, s));
+        if same_text(in src, start, end, s, e) {
+            for d in 0..defs_len(in m) {
+                let ds = def_word(in m, d, 0);
+                let de = def_word(in m, d, 1);
+                work(inout m, add(wrapping_sub(e, s), wrapping_sub(de, ds)));
+                if same_text(in src, s, e, ds, de) {
+                    return false;
+                }
+            }
+            return true;
+        }
+    }
+    false
+}
+
+// In a validated surface, a call with no local legacy declaration belongs
+// to call sugar. Formatters do not need to resolve the imported definition.
+pub fn has_call_sugar(
+    in src: Slice[u8],
+    in t: Tokens,
+    in events: ChunkSeq[u32],
+    limits: MacroLimits
+) -> bool {
+    let nodes = nodes_of(in t, in events);
+    let m = mp_new(in t, limits);
+    let mut legacy = ChunkSeq::new[u64]();
+    for i in 0..nodes.kind.len() {
+        if u8_at(in nodes.kind, i) == N_SURFACE_MACRO_DECL {
+            let macro = sig_at(in m, in t, w32(in nodes.start, i));
+            legacy.push(inc(macro));
+        }
+    }
+    for i in 0..nodes.kind.len() {
+        if u8_at(in nodes.kind, i) != N_SURFACE_MACRO_CALL {
+            continue;
+        }
+        let call = sig_at(in m, in t, w32(in nodes.start, i));
+        let start = ss(in m, in t, call);
+        let end = se(in m, in t, call);
+        let mut declared = false;
+        for j in 0..legacy.len() {
+            let name = u64_at(in legacy, j);
+            if same_text(in src, start, end, ss(in m, in t, name), se(in m, in t, name)) {
+                declared = true;
+                break;
+            }
+        }
+        if !declared {
             return true;
         }
     }
@@ -1302,16 +1464,23 @@ fn validate_nodes(
         }
     }
     let mut count: u64 = 0;
+    let heads = sugar_heads(in m, in t, in src, in nodes);
     for j in 0..nodes.kind.len() {
         let k = u8_at(in nodes.kind, j);
         if k == N_SURFACE_MACRO_CALL {
+            let start = sig_at(in m, in t, w32(in nodes.start, j));
+            let s = ss(in m, in t, start);
+            let e = se(in m, in t, start);
+            if has_sugar_head(inout m, in src, in heads, s, e) {
+                continue;
+            }
             count = inc(count);
             bound(count, lim.max_invocations, R_INVOCATIONS);
-            surface_call(inout m, in t, in src, in nodes, j);
+            surface_call(inout m, in t, in src, in nodes, j, in heads);
         } else if k == N_SUGAR_TEMPLATE && defs_len(in m) != 0 {
             let a = sig_at(in m, in t, w32(in nodes.start, j));
             let b = sig_at(in m, in t, w32(in nodes.end, j));
-            template_calls(inout m, in t, in src, a, b, inout count);
+            template_calls(inout m, in t, in src, a, b, in heads, inout count);
         }
     }
 }

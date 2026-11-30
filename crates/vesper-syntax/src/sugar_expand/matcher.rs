@@ -310,7 +310,9 @@ fn valid_fragment(
         _ => {}
     }
     let (prefix, suffix) = match sort {
-        "expr" | "place" | "block" | "scope" if !sequence => ("fn __f(){let __x = (", ");}"),
+        "expr" | "expr_syntax" | "place" | "block" | "scope" if !sequence => {
+            ("fn __f(){let __x = (", ");}")
+        }
         "ty" => ("fn __f(__x: ", "){}"),
         "pat" => ("fn __f(){let ", " = __x;}"),
         "args" => ("fn __f(){__call(", ");}"),

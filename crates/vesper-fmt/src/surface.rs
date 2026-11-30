@@ -139,9 +139,31 @@ pub(super) fn syntax(
     {
         macro_source::charge_profile(tokens, macros, work)?;
     }
-    let has_surface_extensions = syntax
+    let word = |node: &SyntaxNode, index| {
+        node.descendants_with_tokens()
+            .filter_map(|child| child.into_token())
+            .filter(|token| {
+                ![K::Whitespace, K::Comment, K::BlockComment]
+                    .iter()
+                    .any(|kind| *kind as u16 == token.kind().0)
+            })
+            .nth(index)
+            .map(|token| token.text().to_owned())
+    };
+    let legacy_macros = syntax
         .descendants()
-        .any(|n| parser::is_sugar_node(n.kind()) || n.kind() == parser::SCRIPT_CLI_ATTRIBUTE);
+        .filter(|node| node.kind() == parser::SURFACE_MACRO_DECL)
+        .filter_map(|node| word(&node, 1))
+        .collect::<std::collections::BTreeSet<_>>();
+    let has_call_sugar = surface.diagnostics.is_empty()
+        && syntax.descendants().any(|node| {
+            node.kind() == parser::SURFACE_MACRO_CALL
+                && word(&node, 0).is_some_and(|name| !legacy_macros.contains(&name))
+        });
+    let has_surface_extensions = has_call_sugar
+        || syntax
+            .descendants()
+            .any(|n| parser::is_sugar_node(n.kind()) || n.kind() == parser::SCRIPT_CLI_ATTRIBUTE);
     if let Some(d) = surface.diagnostics.first() {
         // The batch macro parser skips test-only items. A mixed-module error
         // there must not be accepted through its recovery CST.

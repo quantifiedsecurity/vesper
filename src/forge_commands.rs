@@ -12,7 +12,7 @@ use vesper::{
     },
 };
 
-const HELP: &str = "Usage: vesper forge <check|expand|lean> SOURCE [--package @local/source] [--policy FILE] [--json] [--provenance FILE]\n\nCheck declarative Expr macros using whole-body hygiene, the ordinary checker and actual compiler-derived authority.\ncheck returns bounded JSON with the source map and per-function macro provenance; expand writes exactly the fully checked expanded source.\nlean writes the Lean extraction of the expanded program with `$macro_provenance` marker constants; --provenance FILE (lean only) writes the provenance manifest that `vesper proof-audit --macro-provenance` requires for theorems about expanded code.\nMacro-bearing functions must be top-level and nongeneric, with at most eight plain named parameters.\nProjected parameters, source Tier2, attributes, derives, recursive/nested macros and other categories are unsupported.\nNo native code or WASI component is executed. Existing check/LSP behavior is unchanged.\n";
+const HELP: &str = "Usage: vesper forge <check|expand|lean|migrate> SOURCE [--package @local/source] [--policy FILE] [--json] [--provenance FILE]\n\nCheck declarative Expr macros using whole-body hygiene, the ordinary checker and actual compiler-derived authority.\ncheck returns bounded JSON with the source map and per-function macro provenance; expand writes exactly the fully checked expanded source.\nmigrate writes checked source with legacy Expr macro declarations converted to hygienic call sugar.\nlean writes the Lean extraction of the expanded program with `$macro_provenance` marker constants; --provenance FILE (lean only) writes the provenance manifest that `vesper proof-audit --macro-provenance` requires for theorems about expanded code.\nMacro-bearing functions must be top-level and nongeneric, with at most eight plain named parameters.\nProjected parameters, source Tier2, attributes, derives, recursive/nested macros and other categories are unsupported.\nNo native code or WASI component is executed. Existing check/LSP behavior is unchanged.\n";
 const MAX_POLICY: usize = 64 * 1024;
 const MAX_JSON: usize = 2 * 1024 * 1024;
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -20,6 +20,7 @@ enum Action {
     Check,
     Expand,
     Lean,
+    Migrate,
 }
 struct Args {
     check: bool,
@@ -45,7 +46,8 @@ fn args(args: &[String]) -> Result<Args, String> {
         "check" => Action::Check,
         "expand" => Action::Expand,
         "lean" => Action::Lean,
-        _ => return Err("expected forge check, expand or lean".into()),
+        "migrate" => Action::Migrate,
+        _ => return Err("expected forge check, expand, lean or migrate".into()),
     };
     let check = action == Action::Check;
     let mut provenance = None;
@@ -321,15 +323,31 @@ pub fn run(arguments: Vec<String>) -> Result<(), String> {
     } else {
         PolicyConfig::default()
     };
-    match forge::expand_source(
-        &source,
-        &CompileConfig {
-            package: args.package,
-            policy,
-        },
-        limits,
-    ) {
+    let config = CompileConfig {
+        package: args.package,
+        policy,
+    };
+    match forge::expand_source(&source, &config, limits) {
         Ok(artifact) => {
+            if args.action == Action::Migrate {
+                let migrated = migrate_declarations(&source)?;
+                forge::expand_source(&migrated, &config, limits).map_err(|failure| {
+                    let details = failure
+                        .diagnostics()
+                        .iter()
+                        .map(|d| format!("{} {}", d.code, d.message))
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    format!(
+                        "migrated source failed checking: {}\n{details}",
+                        failure.message()
+                    )
+                })?;
+                return io::stdout()
+                    .lock()
+                    .write_all(migrated.as_bytes())
+                    .map_err(|e| e.to_string());
+            }
             if args.action == Action::Lean {
                 return write_lean(&artifact, args.provenance.as_deref());
             }
@@ -355,6 +373,51 @@ pub fn run(arguments: Vec<String>) -> Result<(), String> {
             error.origins(),
         ),
     }
+}
+
+fn migrate_declarations(source: &str) -> Result<String, String> {
+    use vesper_syntax::{lexer::TokenKind, macro_source};
+
+    let parsed =
+        macro_source::parse(source, macro_source::Limits::default()).map_err(|e| e.to_string())?;
+    let mut output = String::with_capacity(source.len());
+    let mut start = 0;
+    let tokens = parsed.tokens();
+    for definition in parsed.definitions() {
+        output.push_str(&source[start..definition.span.start]);
+        let name = &source[definition.name_span.clone()];
+        let first = tokens.partition_point(|tok| tok.span.start < definition.span.start);
+        let last = tokens.partition_point(|tok| tok.span.end <= definition.span.end);
+        let comments = tokens[first..last]
+            .iter()
+            .filter(|tok| matches!(tok.kind, TokenKind::Comment | TokenKind::BlockComment));
+        for comment in comments
+            .clone()
+            .filter(|tok| tok.span.end <= definition.quote_span.start)
+        {
+            output.push_str(&source[comment.span.clone()]);
+            output.push('\n');
+        }
+        output.push_str(&format!("sugar {name}: call {{\n    rule ({name}!("));
+        for (index, parameter) in definition.parameters.iter().enumerate() {
+            if index != 0 {
+                output.push_str(", ");
+            }
+            let parameter = &source[parameter.name_span.clone()];
+            output.push_str(&format!("${parameter}:expr_syntax"));
+        }
+        output.push_str(")) => {");
+        output.push_str(&source[definition.quote_span.clone()]);
+        output.push_str("}\n}");
+        for comment in comments.filter(|tok| tok.span.start >= definition.quote_span.end) {
+            output.push('\n');
+            output.push_str(&source[comment.span.clone()]);
+            output.push('\n');
+        }
+        start = definition.span.end;
+    }
+    output.push_str(&source[start..]);
+    Ok(output)
 }
 
 /// Write the provenance manifest first (refusing to replace an existing file),

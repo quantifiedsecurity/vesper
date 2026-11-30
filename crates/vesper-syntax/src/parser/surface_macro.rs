@@ -50,9 +50,6 @@ impl Parser<'_> {
             if !self.eat(K::Comma) {
                 break;
             }
-            if self.at(K::RParen) {
-                self.error("expression macro arguments cannot end with a trailing comma");
-            }
         }
         self.expect(K::RParen);
         self.builder.finish_node();

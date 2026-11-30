@@ -297,7 +297,7 @@ fn operand_span(text: &str) -> Span {
 
 fn permission(hole: &Hole<'_>) -> Result<Option<SugarPass>, String> {
     match hole.cap.sort.as_str() {
-        "expr" => Ok(Some(SugarPass::In)),
+        "expr" | "expr_syntax" => Ok(Some(SugarPass::In)),
         "place" => Ok(Some(
             hole.cap
                 .pass
@@ -313,7 +313,7 @@ fn permission(hole: &Hole<'_>) -> Result<Option<SugarPass>, String> {
 impl Rendered {
     fn hole(&mut self, h: &Hole<'_>, max: usize) -> Result<(), String> {
         let wrapping = match h.cap.sort.as_str() {
-            "expr" => ("(", ")"),
+            "expr" | "expr_syntax" => ("(", ")"),
             "scope" if h.value.from_tail => ("{", "}"),
             _ => ("", ""),
         };
