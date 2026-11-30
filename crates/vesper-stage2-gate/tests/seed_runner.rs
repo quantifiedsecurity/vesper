@@ -945,6 +945,22 @@ fn main() -> u64 {
                  }",
                 "E0215",
             ),
+            (
+                "guard-array-write",
+                "fn main() -> u64 {
+                     let mut a: [u64; 1] = [0];
+                     match true { true if { a.set(0, 42); false } => 0, _ => a[0] }
+                 }",
+                "E0215",
+            ),
+            (
+                "guard-sequence-write",
+                "fn main() -> u64 {
+                     let mut a = ChunkSeq[u64]::new();
+                     match true { true if { a.push(42); false } => 0, _ => a.len() }
+                 }",
+                "E0215",
+            ),
         ] {
             let error = build(&compiler, &dir, label, source).unwrap_err();
             assert!(error.contains(code), "{label}: {error}");

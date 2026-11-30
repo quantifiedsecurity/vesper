@@ -29,6 +29,21 @@ fn main() -> u64 {
 }
 "#;
 
+const ELEMENT_VIEW: &str = r#"
+struct State { n: u64, slots: ChunkSeq[u64] }
+fn main() -> u64 {
+    let mut slots = ChunkSeq[u64]::new();
+    slots.push(1);
+    let mut states = ChunkSeq[State]::new();
+    states.push(sink State { n: 41, slots });
+    match states.try_get(0) {
+        Some(s) if s.n == 0 => 0,
+        Some(s) if s.n == 41 => s.n +% s.slots.len(),
+        _ => 0,
+    }
+}
+"#;
+
 fn checked(source: &str) -> check::Checked {
     let parsed = parser::parse(source);
     assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
@@ -37,7 +52,7 @@ fn checked(source: &str) -> check::Checked {
 
 #[test]
 fn failed_guards_preserve_ownership_and_skip_the_remaining_alternatives() {
-    for source in [LINEAR_GUARDS, GUARDED_OR] {
+    for source in [LINEAR_GUARDS, GUARDED_OR, ELEMENT_VIEW] {
         let checked = checked(source);
         assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
         for optimize in [false, true] {
@@ -52,6 +67,25 @@ fn failed_guards_preserve_ownership_and_skip_the_remaining_alternatives() {
             );
         }
     }
+}
+
+#[test]
+fn guarded_matches_keep_exhaustive_lean_control_flow_and_static_string_results() {
+    for source in [
+        "fn main() -> u64 { match true { true if false => 0, _ => 42 } }",
+        "fn main() -> u64 { match true { true if false => 0, false => 0, true => 42 } }",
+        "fn main() -> u64 { match true { false => 0, true => 42, true if false => 1 } }",
+    ] {
+        let checked = checked(source);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        vesper::lean::extract(&checked.world).unwrap();
+    }
+    let checked = checked(
+        r#"fn label(flag: bool) -> Str {
+            match flag { true if flag => "yes", _ => "no" }
+        }"#,
+    );
+    assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
 }
 
 #[test]

@@ -2674,8 +2674,9 @@ fn fused_pattern(p: &Pattern) -> bool {
 }
 
 /// The `try_get` results of graph `f` (checked, or hoisted out of a counted
-/// loop's bounds checks) that only its own block's `match` and that match's
-/// arm bindings consume (`Some(x)`, `Some(_)`, `None`, `_`).
+/// loop's bounds checks) that only match terminators and their arm bindings
+/// consume (`Some(x)`, `Some(_)`, `None`, `_`). A guard may perform several
+/// matches on the same bounds check and element address.
 pub(super) fn fused_reads(
     f: &crate::ir::FunctionIr,
 ) -> BTreeMap<crate::ir::ValueId, Option<FusedRead>> {
@@ -2698,6 +2699,14 @@ pub(super) fn fused_reads(
         {
             continue;
         }
+        let unique_definition = f
+            .blocks
+            .iter()
+            .flat_map(|b| &b.instructions)
+            .filter(|i| i.dest == *value)
+            .take(2)
+            .count()
+            == 1;
         let only_arm_binds = f.blocks.iter().all(|b| {
             let terminator_ok = match &b.terminator {
                 Terminator::Return(v) | Terminator::Branch { condition: v, .. } => v != value,
@@ -2705,8 +2714,9 @@ pub(super) fn fused_reads(
                 // The fast copy of a versioned loop (`crate::bounds_hoist`)
                 // keeps the value ids of its instructions, so its own read
                 // and match of the same value fuse too.
-                Terminator::Match { value: v, .. } => {
-                    v != value || b.instructions.iter().any(|i| i.dest == *value)
+                Terminator::Match { value: v, arms } => {
+                    v != value || (arms.iter().all(|(p, _)| fused_pattern(p))
+                        && (unique_definition || b.instructions.iter().any(|i| i.dest == *value)))
                 }
                 Terminator::Unreachable => true,
             };
