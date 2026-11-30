@@ -1,0 +1,174 @@
+use @vesper/verify-source::logic_interface::{is_root, Linked, imports, assemble, declaration};
+use @vesper/verify-source::boolean_contract::{Export, Report, checked_exports};
+use @vesper/verify-source::max_contract_source_bytes;
+use @vesper-std/fs::{kind_file};
+use @vesper-std/fs::walk::{Entries, entry_count, entry_kind, entry_start, entry_end, entry_join};
+use @vesper-std/hash::blake3::{Digest, blake3, digest_hex};
+use self::verify::regular_text;
+
+const MAX_OPEN_MODULES: u64 = 128;
+const MAX_IMPORT_DEPTH: u64 = 32;
+const MAX_INTERFACE_BYTES: u64 = 16777216;
+struct Interface {
+    entry: u64,
+    exports: ChunkSeq[Export],
+    stamp: String
+}
+pub struct Library {
+    observed: ChunkSeq[Option[Digest]],
+    compiled: ChunkSeq[Interface],
+    active: ChunkSeq[u64],
+    bytes: u64
+}
+pub fn library() -> Library {
+    Library {
+        observed: ChunkSeq::new[Option[Digest]](),
+        compiled: ChunkSeq::new[Interface](),
+        active: ChunkSeq::new[u64](),
+        bytes: 0
+    }
+}
+// A dependency can be encountered both during the directory walk and while
+// linking another module. Both reads must describe the same source bytes.
+pub fn observe(inout lib: Library, entry: u64, in source: Str) -> bool {
+    if entry >= lib.observed.len() {
+        lib.observed.resize(wrapping_add(entry, 1), Option::None);
+    }
+    let digest = blake3(in source.as_bytes());
+    match lib.observed.try_get(entry) {
+        Option::Some(previous) => match previous {
+            Option::Some(v) => v == digest,
+            Option::None => lib.observed.try_set(entry, Option::Some(digest)),
+        },
+        Option::None => false,
+    }
+}
+fn find(in entries: Entries, in path: Slice[u8]) -> Option[u64] {
+    let mut root: Option[u64] = Option::None;
+    for i in 0..entry_count(in entries) {
+        if entry_kind(in entries, i) != kind_file() {
+            continue;
+        }
+        let a = entry_start(in entries, i);
+        let b = entry_end(in entries, i);
+        if is_root(in entries.bytes[a..b]) {
+            if path.len() == 0 {
+                if root != Option::None {
+                    return Option::None;
+                }
+                root = Option::Some(i);
+            }
+            continue;
+        }
+        if entries.bytes[a..b].eq(in path) {
+            return Option::Some(i);
+        }
+    }
+    root
+}
+fn resolve(
+    in root: Slice[u8],
+    in entries: Entries,
+    entry: u64,
+    budget: u64,
+    inout lib: Library
+) -> Option[u64] eff [Ffi[StdFs]] {
+    for i in 0..lib.compiled.len() {
+        match lib.compiled.try_get(i) {
+            Option::Some(v) => if v.entry == entry {
+                return Option::Some(i);
+            },
+            Option::None => return Option::None,
+        }
+    }
+    if lib.compiled.len() >= MAX_OPEN_MODULES || lib.active.len() >= MAX_IMPORT_DEPTH {
+        return Option::None;
+    }
+    for ancestor in lib.active {
+        if ancestor == entry {
+            return Option::None;
+        }
+    }
+    let path = entry_join(in root, in entries, entry);
+    let src = match regular_text(in path.as_slice()) {
+        Option::Some(v) => v,
+        Option::None => return Option::None,
+    };
+    if !observe(inout lib, entry, in src.as_str()) {
+        return Option::None;
+    }
+    if src.len() > wrapping_sub(MAX_INTERFACE_BYTES, lib.bytes) {
+        return Option::None;
+    }
+    lib.bytes = wrapping_add(lib.bytes, src.len());
+    let mut error = Report { status: 0, start: 0, end: 0 };
+    let depth = lib.active.len();
+    lib.active.push(entry);
+    let linked = link(in root, in entries, entry, in src.as_str(), budget, inout lib, inout error);
+    lib.active.truncate(depth);
+    let module = match linked {
+        Option::Some(v) => v,
+        Option::None => return Option::None,
+    };
+    let exports = match checked_exports(in module.source.as_str(), budget) {
+        Option::Some(v) => v,
+        Option::None => return Option::None,
+    };
+    let mut stamp = String::new();
+    digest_hex(blake3(in module.source.as_bytes()), inout stamp);
+    let index = lib.compiled.len();
+    lib.compiled.push(Interface { entry: entry, exports: exports, stamp: stamp });
+    Option::Some(index)
+}
+pub fn link(
+    in root: Slice[u8],
+    in entries: Entries,
+    entry: u64,
+    in source: Str,
+    budget: u64,
+    inout lib: Library,
+    inout failure: Report
+) -> Option[Linked] eff [Ffi[StdFs]] {
+    let a = entry_start(in entries, entry);
+    let b = entry_end(in entries, entry);
+    let uses = match imports(in source.as_bytes(), in entries.bytes[a..b]) {
+        Option::Some(v) => v,
+        Option::None => return Option::None,
+    };
+    let mut code = ChunkSeq::new[u8]();
+    for binding in uses.bindings {
+        failure.start = binding.start;
+        failure.end = binding.end;
+        let producer = match find(in entries, in binding.path.as_slice()) {
+            Option::Some(v) => v,
+            Option::None => return Option::None,
+        };
+        let index = match resolve(in root, in entries, producer, budget, inout lib) {
+            Option::Some(v) => v,
+            Option::None => return Option::None,
+        };
+        let mut found = false;
+        match lib.compiled.try_get(index) {
+            Option::Some(interface) => {
+                for def in interface.exports {
+                    if def.name.as_bytes().eq(in binding.name.as_bytes()) {
+                        declaration(
+                            in def,
+                            in binding.alias.as_str(),
+                            in interface.stamp.as_str(),
+                            binding.reexport,
+                            inout code
+                        );
+                        found = true;
+                        break;
+                    }
+                }
+            },
+            Option::None => return Option::None,
+        }
+        if !found || wrapping_add(code.len(), source.len()) > max_contract_source_bytes() {
+            return Option::None;
+        }
+    }
+    assemble(in source.as_bytes(), in uses, in code.as_slice())
+}

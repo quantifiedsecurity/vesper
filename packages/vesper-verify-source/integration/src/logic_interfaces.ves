@@ -1,0 +1,103 @@
+use @vesper/verify-source::boolean_contract::{checked_exports, file_report, Export};
+use @vesper/verify-source::logic_interface::{imports, declaration, assemble, original};
+use @vesper/coma::contract::{VERIFIED, REFUTED, INVALID};
+const BUDGET: u64 = 1024;
+const PRODUCER: Str = "@logic(closed) fn hidden(x:bool)->bool {!x} @logic(open) pub fn invert(x:bool)->bool {hidden(x)}";
+fn consume(in source: Str, status: u64) -> bool {
+    let exports = match checked_exports(in PRODUCER, BUDGET) {
+        Option::Some(v) => v,
+        Option::None => return false,
+    };
+    let uses = match imports(in source.as_bytes(), in "lib.ves".as_bytes()) {
+        Option::Some(v) => v,
+        Option::None => return false,
+    };
+    let mut definitions = ChunkSeq::new[u8]();
+    match uses.bindings.try_get(0) {
+        Option::Some(b) => match exports.try_get(0) {
+            Option::Some(v) =>
+                declaration(in v, in b.alias.as_str(), in "digest", b.reexport, inout definitions),
+            Option::None => return false,
+        },
+        Option::None => return false,
+    }
+    let module = match assemble(in source.as_bytes(), in uses, in definitions.as_slice()) {
+        Option::Some(v) => v,
+        Option::None => return false,
+    };
+    let report = file_report(in module.source.as_str(), BUDGET);
+    if report.status != status {
+        return false;
+    }
+    if status == REFUTED {
+        let a = original(in module, report.start);
+        let b = original(in module, report.end);
+        let bytes = source.as_bytes();
+        return b <= bytes.len() && a < b && bytes[a..b].eq(in "ensures result==neg(x)".as_bytes());
+    }
+    true
+}
+test {
+    fn test_visibility() -> bool {
+        let src = "@logic(open) fn private()->bool{true} @logic(closed) pub fn hidden()->bool{false} @logic pub fn unspecified()->bool{true} @logic(open) pub fn visible()->bool{true}";
+        match checked_exports(in src, BUDGET) {
+            Option::Some(v) => v.len() == 1 && match v.try_get(0) {
+                Option::Some(d) => d.name.as_bytes().eq(in "visible".as_bytes()) && d.table == 1,
+                Option::None => false,
+            },
+            Option::None => false,
+        }
+    }
+    fn test_invalid_producer() -> bool {
+        match checked_exports(
+            in "@logic(open) pub fn visible()->bool {true} fn bad()->bool ensures result {false}",
+            BUDGET
+        ) {
+            Option::None => true,
+            Option::Some(_) => false,
+        }
+    }
+    fn test_alias() -> bool {
+        consume(
+            in "use self::defs::invert as neg; fn f(x:bool)->bool ensures result==neg(x) {!x}",
+            VERIFIED
+        )
+    }
+    fn test_span() -> bool {
+        consume(
+            in "use self::defs::invert as neg; fn f(x:bool)->bool ensures result==neg(x) {x}",
+            REFUTED
+        )
+    }
+    fn test_runtime_use_rejected() -> bool {
+        consume(
+            in "use self::defs::invert as neg; fn f(x:bool)->bool ensures result==neg(x) {neg(x)}",
+            INVALID
+        )
+    }
+    fn test_grouped_parent_import() -> bool {
+        let source = "pub use super::super::pred::{invert as neg, yes};";
+        match imports(in source.as_bytes(), in "a/b/consumer.ves".as_bytes()) {
+            Option::Some(v) => v.bindings.len() == 2 && match v.bindings.try_get(0) {
+                Option::Some(b) =>
+                    b.reexport
+                        && b.path.as_slice().eq(in "a/pred.ves".as_bytes())
+                        && b.alias.as_bytes().eq(in "neg".as_bytes()),
+                Option::None => false,
+            },
+            Option::None => false,
+        }
+    }
+    fn test_above_root() -> bool {
+        match imports(in "use super::pred;".as_bytes(), in "main.ves".as_bytes()) {
+            Option::None => true,
+            Option::Some(_) => false,
+        }
+    }
+    fn test_duplicate_alias() -> bool {
+        consume(
+            in "use self::defs::invert as neg; fn neg(x:bool)->bool ensures result {true}",
+            INVALID
+        )
+    }
+}

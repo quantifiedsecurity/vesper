@@ -686,11 +686,23 @@ pub fn typed_signature(
     Option::Some(name)
 }
 
-fn parse_logic(inout p: Parser, in src: Slice[u8]) -> bool {
+pub struct Export {
+    pub name: String,
+    pub arity: u64,
+    pub table: u64
+}
+fn parse_logic(
+    inout p: Parser,
+    in src: Slice[u8],
+    collect: bool,
+    inout exports: ChunkSeq[Export]
+) -> bool {
     if !take_word(inout p, in src, in "logic") {
         return false;
     }
+    let mut opened = false;
     if take(inout p, k_l_paren()) {
+        opened = spells(in p, in src, in "open");
         if !(take_word(inout p, in src, in "open") || take_word(inout p, in src, in "closed"))
             || !take(inout p, k_r_paren())
         {
@@ -700,10 +712,11 @@ fn parse_logic(inout p: Parser, in src: Slice[u8]) -> bool {
     if self::integer_contract::has_integer(in p, in src) {
         return self::ordered_sequence::define(inout p, in src);
     }
-    match signature(inout p, in src, false, false) {
-        Option::Some(name) => {},
+    let visible = opened && spells(in p, in src, in "pub");
+    let name = match signature(inout p, in src, false, false) {
+        Option::Some(name) => name,
         Option::None => return false,
-    }
+    };
     if p.mutable_params != 0 || !take(inout p, k_l_brace()) {
         return false;
     }
@@ -717,6 +730,9 @@ fn parse_logic(inout p: Parser, in src: Slice[u8]) -> bool {
     let symbol = p.declared.try_get(wrapping_sub(p.declared.len(), 1)).unwrap_or(0);
     p.ghost_names.push(symbol);
     p.logic.push(Logic { symbol: symbol, arity: p.params.len(), table: table & p.domain });
+    if collect && visible {
+        exports.push(Export { name: name, arity: p.params.len(), table: table & p.domain });
+    }
     true
 }
 
@@ -1139,6 +1155,63 @@ fn check_file_components(
     inout evidence: self::premise_core::Premises,
     inout batch: self::component_cache::Batch
 ) -> Report {
+    let mut exports = ChunkSeq::new[Export]();
+    check_file_collect(
+        in source,
+        in name,
+        all,
+        budget,
+        emit,
+        inout output,
+        inout receipts,
+        inout capture,
+        inout evidence,
+        false,
+        inout exports,
+        inout batch
+    )
+}
+pub fn checked_exports(in source: Str, budget: u64) -> Option[ChunkSeq[Export]] {
+    let mut exports = ChunkSeq::new[Export]();
+    let mut output = ChunkSeq::new[u8]();
+    let mut receipts = disabled();
+    let mut capture = Capture::Disabled;
+    let mut evidence = self::premise_core::premises(false);
+    let mut batch = self::component_cache::empty();
+    let outcome = check_file_collect(
+        in source,
+        in "",
+        true,
+        budget,
+        false,
+        inout output,
+        inout receipts,
+        inout capture,
+        inout evidence,
+        true,
+        inout exports,
+        inout batch
+    );
+    if outcome.status == VERIFIED {
+        Option::Some(exports)
+    } else {
+        Option::None
+    }
+}
+fn check_file_collect(
+    in source: Str,
+    in name: Str,
+    all: bool,
+    budget: u64,
+    emit: bool,
+    inout output: ChunkSeq[u8],
+    inout receipts: Receipts,
+    inout capture: Capture,
+    inout evidence: self::premise_core::Premises,
+    collect: bool,
+    inout exports: ChunkSeq[Export],
+    inout batch: self::component_cache::Batch
+) -> Report {
     let bytes = source.as_bytes();
     if find(in bytes, in "ghost".as_bytes()) != Option::None
         && find(in bytes, in "linear".as_bytes()) != Option::None
@@ -1161,6 +1234,8 @@ fn check_file_components(
                         inout receipts,
                         inout capture,
                         inout evidence,
+                        collect,
+                        inout exports,
                         inout batch
                     );
                 }
@@ -1185,6 +1260,8 @@ fn check_file_components(
         inout receipts,
         inout capture,
         inout evidence,
+        collect,
+        inout exports,
         inout batch
     )
 }
@@ -1198,6 +1275,8 @@ fn check_executable_file(
     inout receipts: Receipts,
     inout capture: Capture,
     inout evidence: self::premise_core::Premises,
+    collect: bool,
+    inout exports: ChunkSeq[Export],
     inout batch: self::component_cache::Batch
 ) -> Report {
     let src = source.as_bytes();
@@ -1401,7 +1480,7 @@ fn check_executable_file(
                 if all || same_name(in lemma_name.as_str(), in name) {
                     proved = true;
                 }
-            } else if !parse_logic(inout p, in src) {
+            } else if !parse_logic(inout p, in src, collect, inout exports) {
                 return unlocated(INVALID);
             }
             erase_span(inout erased, start, p.last_end);

@@ -1,0 +1,329 @@
+// A package import binds only the named public, open mathematical function.
+// Its interpretation comes from checking the defining module. Reify that
+// interpretation under the importing name without exposing private helpers.
+use self::boolean_contract::{Export, erase_span, token_spells};
+use @vesper/front::Tokens;
+use @vesper/front::diag::diags_new;
+use @vesper/front::util::w32;
+use @vesper/front::lex::{
+    lex_spec_with_limits, max_source_bytes, max_tokens, max_diagnostics, trivia_kind, token_end
+};
+use @vesper/front::kinds::{k_eof, k_lower, k_semi, k_l_brace, k_r_brace, k_comma, k_colon_colon};
+const MAX_IMPORTS: u64 = 128;
+const FIRST_PARAMETER: u8 = 97;
+const SLASH: u8 = 47;
+const PUBLIC: Str = "pub";
+const USE: Str = "use";
+const ROOT: Str = "self";
+const PARENT: Str = "super";
+const ALIAS: Str = "as";
+pub struct Binding {
+    pub reexport: bool,
+    pub path: ChunkSeq[u8],
+    pub name: String,
+    pub alias: String,
+    pub start: u64,
+    pub end: u64
+}
+pub struct Imports {
+    pub bindings: ChunkSeq[Binding],
+    pub insertion: u64
+}
+fn kind(in t: Tokens, i: u64) -> u8 {
+    t.kind.try_get(i).unwrap_or(k_eof())
+}
+fn skip(in t: Tokens, pos: u64) -> u64 {
+    let mut i = pos;
+    while trivia_kind(kind(in t, i)) {
+        i = wrapping_add(i, 1);
+    }
+    i
+}
+fn advance(in t: Tokens, inout pos: u64) {
+    pos = skip(in t, wrapping_add(pos, 1));
+}
+fn word(in t: Tokens, in src: Slice[u8], inout pos: u64) -> Option[String] {
+    if kind(in t, pos) != k_lower() {
+        return Option::None;
+    }
+    let s = w32(in t.start, pos);
+    let e = token_end(in t, pos);
+    advance(in t, inout pos);
+    String::from_utf8(in src[s..e])
+}
+fn append_name(inout path: ChunkSeq[u8], in name: Str) {
+    if path.len() != 0 {
+        path.push(SLASH);
+    }
+    path.extend(in name.as_bytes());
+}
+fn parent(inout path: ChunkSeq[u8]) -> bool {
+    if path.len() == 0 {
+        return false;
+    }
+    let mut i = path.len();
+    while i > 0 {
+        i = wrapping_sub(i, 1);
+        if path.try_get(i) == Option::Some(SLASH) {
+            break;
+        }
+    }
+    path.truncate(i);
+    true
+}
+pub fn is_root(in path: Slice[u8]) -> bool {
+    path.eq(in "lib.ves".as_bytes()) || path.eq(in "main.ves".as_bytes())
+}
+fn binding(
+    in t: Tokens,
+    in src: Slice[u8],
+    inout pos: u64,
+    in path: ChunkSeq[u8],
+    sink name: String,
+    start: u64,
+    reexport: bool,
+    inout imports: Imports
+) -> bool {
+    if imports.bindings.len() >= MAX_IMPORTS {
+        return false;
+    }
+    let alias = if token_spells(in t, pos, in src, in ALIAS) {
+        advance(in t, inout pos);
+        match word(in t, in src, inout pos) {
+            Option::Some(v) => v,
+            Option::None => return false,
+        }
+    } else {
+        let mut v = String::new();
+        v.push_str(in name.as_str());
+        v
+    };
+    let mut file = ChunkSeq::new[u8]();
+    if path.len() != 0 {
+        file.extend(in path.as_slice());
+        file.extend(in ".ves".as_bytes());
+    }
+    imports.bindings.push(Binding {
+        reexport: reexport,
+        path: file,
+        name: name,
+        alias: alias,
+        start: start,
+        end: 0
+    });
+    true
+}
+// The module path is relative to the package's active source directory.
+pub fn imports(in src: Slice[u8], in relative: Slice[u8]) -> Option[Imports] {
+    let mut result = Imports { bindings: ChunkSeq::new[Binding](), insertion: 0 };
+    let mut d = diags_new();
+    let t = lex_spec_with_limits(
+        in src,
+        inout d,
+        max_source_bytes(),
+        max_tokens(),
+        max_diagnostics()
+    );
+    if t.rejected || t.limited || d.code.len() != 0 {
+        return Option::None;
+    }
+    let mut pos = skip(in t, 0);
+    loop {
+        let start = w32(in t.start, pos);
+        let reexport = token_spells(in t, pos, in src, in PUBLIC);
+        if reexport {
+            advance(in t, inout pos);
+        }
+        if !token_spells(in t, pos, in src, in USE) {
+            break;
+        }
+        advance(in t, inout pos);
+        let first = result.bindings.len();
+        let mut path = ChunkSeq::new[u8]();
+        if token_spells(in t, pos, in src, in ROOT) {
+            advance(in t, inout pos);
+        } else if token_spells(in t, pos, in src, in PARENT) {
+            path.extend(in relative);
+            if !parent(inout path) || is_root(in relative) {
+                return Option::None;
+            }
+            advance(in t, inout pos);
+            while kind(in t, pos) == k_colon_colon() {
+                let mut peek = pos;
+                advance(in t, inout peek);
+                if !token_spells(in t, peek, in src, in PARENT) {
+                    break;
+                }
+                if !parent(inout path) {
+                    return Option::None;
+                }
+                pos = peek;
+                advance(in t, inout pos);
+            }
+        } else {
+            while kind(in t, pos) != k_semi() {
+                if kind(in t, pos) == k_eof() {
+                    return Option::None;
+                }
+                advance(in t, inout pos);
+            }
+            result.insertion = token_end(in t, pos);
+            advance(in t, inout pos);
+            continue;
+        }
+        if kind(in t, pos) != k_colon_colon() {
+            return Option::None;
+        }
+        advance(in t, inout pos);
+        loop {
+            if kind(in t, pos) == k_l_brace() {
+                advance(in t, inout pos);
+                loop {
+                    let name = match word(in t, in src, inout pos) {
+                        Option::Some(v) => v,
+                        Option::None => return Option::None,
+                    };
+                    if !binding(
+                        in t,
+                        in src,
+                        inout pos,
+                        in path,
+                        sink name,
+                        start,
+                        reexport,
+                        inout result
+                    ) {
+                        return Option::None;
+                    }
+                    if kind(in t, pos) != k_comma() {
+                        break;
+                    }
+                    advance(in t, inout pos);
+                    if kind(in t, pos) == k_r_brace() {
+                        break;
+                    }
+                }
+                if kind(in t, pos) != k_r_brace() {
+                    return Option::None;
+                }
+                advance(in t, inout pos);
+                break;
+            }
+            let name = match word(in t, in src, inout pos) {
+                Option::Some(v) => v,
+                Option::None => return Option::None,
+            };
+            if kind(in t, pos) == k_colon_colon() {
+                append_name(inout path, in name.as_str());
+                advance(in t, inout pos);
+                continue;
+            }
+            if !binding(
+                in t,
+                in src,
+                inout pos,
+                in path,
+                sink name,
+                start,
+                reexport,
+                inout result
+            ) {
+                return Option::None;
+            }
+            break;
+        }
+        if kind(in t, pos) != k_semi() {
+            return Option::None;
+        }
+        result.insertion = token_end(in t, pos);
+        for i in first..result.bindings.len() {
+            match result.bindings.try_get_mut(i) {
+                Option::Some(v) => v.end = result.insertion,
+                Option::None => return Option::None,
+            }
+        }
+        advance(in t, inout pos);
+    }
+    Option::Some(result)
+}
+pub fn declaration(
+    in def: Export,
+    in alias: Str,
+    in stamp: Str,
+    reexport: bool,
+    inout output: ChunkSeq[u8]
+) {
+    let label = if reexport {
+        "\n@logic(open) pub fn "
+    } else {
+        "\n@logic fn "
+    };
+    output.extend(in label.as_bytes());
+    output.extend(in alias.as_bytes());
+    output.extend(in "(".as_bytes());
+    for i in 0..def.arity {
+        if i != 0 {
+            output.extend(in ",".as_bytes());
+        }
+        output.push(wrapping_add(FIRST_PARAMETER, wrapping_u8(i)));
+        output.extend(in ":bool".as_bytes());
+    }
+    output.extend(in ")->bool { // interface ".as_bytes());
+    output.extend(in stamp.as_bytes());
+    output.extend(in "\nfalse".as_bytes());
+    let rows = wrapping_shl_u64(1, wrapping_u32(def.arity));
+    for row in 0..rows {
+        if (wrapping_shr_u64(def.table, wrapping_u32(row)) & 1) == 0 {
+            continue;
+        }
+        output.extend(in " || (true".as_bytes());
+        for i in 0..def.arity {
+            output.extend(in " && ".as_bytes());
+            if (wrapping_shr_u64(row, wrapping_u32(i)) & 1) == 0 {
+                output.extend(in "!".as_bytes());
+            }
+            output.push(wrapping_add(FIRST_PARAMETER, wrapping_u8(i)));
+        }
+        output.extend(in ")".as_bytes());
+    }
+    output.extend(in "}\n".as_bytes());
+}
+pub struct Linked {
+    pub source: String,
+    pub insertion: u64,
+    pub added: u64
+}
+pub fn assemble(
+    in src: Slice[u8],
+    in imports: Imports,
+    in definitions: Slice[u8]
+) -> Option[Linked] {
+    if wrapping_add(src.len(), definitions.len()) > max_source_bytes() {
+        return Option::None;
+    }
+    let mut body = ChunkSeq::new[u8]();
+    body.extend(in src);
+    for b in imports.bindings {
+        erase_span(inout body, b.start, b.end);
+    }
+    let bytes = body.as_slice();
+    let at = imports.insertion;
+    let mut output = ChunkSeq::new[u8]();
+    output.extend(in bytes[0..at]);
+    output.extend(in definitions);
+    output.extend(in bytes[at..bytes.len()]);
+    match String::from_utf8(in output.as_slice()) {
+        Option::Some(v) =>
+            Option::Some(Linked { source: v, insertion: at, added: definitions.len() }),
+        Option::None => Option::None,
+    }
+}
+pub fn original(in link: Linked, offset: u64) -> u64 {
+    if offset <= link.insertion {
+        return offset;
+    }
+    if offset < wrapping_add(link.insertion, link.added) {
+        return link.insertion;
+    }
+    wrapping_sub(offset, link.added)
+}
