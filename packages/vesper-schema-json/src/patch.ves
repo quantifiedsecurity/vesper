@@ -1,6 +1,6 @@
-use @vesper/serde::{Kind, Limits, doc_new};
+use @vesper/serde::{Kind, Limits, doc_new, string_decode};
 use @vesper/serde::index::{tok};
-use self::{JsonBudget, parsed, lookup_checked};
+use self::{JsonBudget, SourceRange, parsed, lookup_checked};
 
 const ROOT_INDEX: u64 = 0;
 
@@ -9,6 +9,12 @@ pub copy enum PatchField[T] {
     Omitted,
     ClearNull,
     Set(T),
+}
+
+pub enum PatchString {
+    StringOmitted,
+    StringClearNull,
+    StringSet(ChunkSeq[u8]),
 }
 
 // Read a nullable boolean member of a JSON object. This is a bounded
@@ -61,7 +67,138 @@ pub fn boolean_field(
     }
 }
 
+// Read a nullable string member, retaining its complete JSON token span in
+// the original input. The caller must keep the same input alive and decode
+// JSON escapes before treating the contents as a string value.
+pub fn string_field(
+    in input: Slice[u8],
+    in name: Slice[u8],
+    budget: JsonBudget
+) -> Option[PatchField[SourceRange]] {
+    if String::from_utf8(in name) == Option::None {
+        return Option::None;
+    }
+    let limits = Limits {
+        max_input_bytes: budget.max_input_bytes,
+        max_depth: budget.max_depth,
+        max_tokens: budget.max_tokens,
+        max_string_bytes: budget.max_string_bytes,
+        max_total_string_bytes: budget.max_total_string_bytes,
+        max_work: budget.max_work,
+        max_index_bytes: budget.max_index_bytes
+    };
+    let mut doc = doc_new();
+    if !parsed(inout doc, in input, limits) {
+        return Option::None;
+    }
+    match tok(in doc.tokens, ROOT_INDEX).kind {
+        Kind::Object => {},
+        _ => return Option::None,
+    }
+    let (checked, index) = lookup_checked(in doc, in input, ROOT_INDEX, in name, budget.max_work);
+    if !checked {
+        return Option::None;
+    }
+    match index {
+        Option::None => Option::Some(PatchField::Omitted),
+        Option::Some(value_index) => {
+            let value = tok(in doc.tokens, value_index);
+            match value.kind {
+                Kind::Null => Option::Some(PatchField::ClearNull),
+                Kind::String =>
+                    Option::Some(PatchField::Set(SourceRange {
+                        start: value.start,
+                        end: value.end
+                    })),
+                _ => Option::None,
+            }
+        },
+    }
+}
+
+// Decode the selected JSON string into owned UTF-8 bytes after the parser has
+// validated the input and applied the supplied string budgets.
+pub fn decoded_string_field(
+    in input: Slice[u8],
+    in name: Slice[u8],
+    budget: JsonBudget
+) -> Option[PatchString] {
+    let field = match string_field(in input, in name, budget) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    match field {
+        PatchField::Omitted => Option::Some(PatchString::StringOmitted),
+        PatchField::ClearNull => Option::Some(PatchString::StringClearNull),
+        PatchField::Set(span) => {
+            let start = wrapping_add(span.start, 1);
+            let end = wrapping_sub(span.end, 1);
+            let mut decoded = ChunkSeq::new[u8]();
+            decoded.resize(wrapping_sub(end, start), 0);
+            let written = string_decode(in input[start..end], inout decoded[0..decoded.len()]);
+            decoded.truncate(written);
+            Option::Some(PatchString::StringSet(decoded))
+        },
+    }
+}
+
 test {
+    fn test_decoded_patch_string_preserves_states_and_unicode() -> bool {
+        let input = "{\"name\":\"a\\u0062\"}";
+        let value = match decoded_string_field(
+            in input.as_bytes(),
+            in "name".as_bytes(),
+            budget()
+        ) {
+            Option::Some(PatchString::StringSet(bytes)) => bytes,
+            _ => return false,
+        };
+        let missing = "{}";
+        let null = "{\"name\":null}";
+        let omitted = match decoded_string_field(
+            in missing.as_bytes(),
+            in "name".as_bytes(),
+            budget()
+        ) {
+            Option::Some(PatchString::StringOmitted) => true,
+            _ => false,
+        };
+        let cleared = match decoded_string_field(
+            in null.as_bytes(),
+            in "name".as_bytes(),
+            budget()
+        ) {
+            Option::Some(PatchString::StringClearNull) => true,
+            _ => false,
+        };
+        value.as_slice().eq(in "ab".as_bytes()) && omitted && cleared
+    }
+    fn test_string_patch_states_and_original_span() -> bool {
+        let missing = "{}";
+        let null = "{\"name\":null}";
+        let value = "{\"name\":\"a\\u0062\"}";
+        let patch = match string_field(in value.as_bytes(), in "name".as_bytes(), budget()) {
+            Option::Some(item) => item,
+            Option::None => return false,
+        };
+        let span = match patch {
+            PatchField::Set(item) => item,
+            _ => return false
+        };
+        let bytes = value.as_bytes();
+        string_field(in missing.as_bytes(), in "name".as_bytes(), budget())
+            == Option::Some(PatchField::Omitted)
+            && string_field(in null.as_bytes(), in "name".as_bytes(), budget())
+                == Option::Some(PatchField::ClearNull)
+            && bytes[span.start..span.end].eq(in "\"a\\u0062\"".as_bytes())
+    }
+
+    fn test_string_patch_rejects_wrong_values_and_duplicates() -> bool {
+        let wrong = "{\"name\":false}";
+        let duplicate = "{\"name\":\"a\",\"name\":\"b\"}";
+        string_field(in wrong.as_bytes(), in "name".as_bytes(), budget()) == Option::None
+            && string_field(in duplicate.as_bytes(), in "name".as_bytes(), budget()) == Option::None
+    }
     fn budget() -> JsonBudget {
         JsonBudget {
             max_input_bytes: 1024,
