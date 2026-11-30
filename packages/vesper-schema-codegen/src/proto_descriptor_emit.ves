@@ -1,0 +1,178 @@
+use self::proto_descriptor_graph::{
+    DescriptorGraph, DescriptorLimits, DescriptorTypeCode, DescriptorCardinality
+};
+use self::proto_descriptor_layout::{RecordFieldLayout, MessageStorage, plan_descriptor_records};
+
+const DOT: u8 = 46;
+const UNDERSCORE: u8 = 95;
+const NAME_PREFIX: Str = "Proto";
+const DOT_ESCAPE: Str = "_p";
+const UNDERSCORE_ESCAPE: Str = "_u";
+
+fn append(inout output: ChunkSeq[u8], in bytes: Slice[u8], limit: u64) -> bool {
+    if output.len() > limit || bytes.len() > wrapping_sub(limit, output.len()) {
+        return false;
+    }
+    output.extend(in bytes);
+    true
+}
+
+// Escape separators and underscores independently, so package and nested
+// names cannot collide when flattened into a single Vesper module.
+fn append_name(inout output: ChunkSeq[u8], in graph: DescriptorGraph, id: u32, limit: u64) -> bool {
+    let message = match graph.messages.try_get(widen_u64(id)) {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    if !append(inout output, in NAME_PREFIX.as_bytes(), limit) {
+        return false;
+    }
+    for byte in graph.names[message.name.start..message.name.end] {
+        if byte == DOT {
+            if !append(inout output, in DOT_ESCAPE.as_bytes(), limit) {
+                return false;
+            }
+        } else if byte == UNDERSCORE {
+            if !append(inout output, in UNDERSCORE_ESCAPE.as_bytes(), limit) {
+                return false;
+            }
+        } else {
+            if output.len() >= limit {
+                return false;
+            }
+            output.push(byte);
+        }
+    }
+    true
+}
+
+fn append_type(
+    inout output: ChunkSeq[u8],
+    in graph: DescriptorGraph,
+    field: RecordFieldLayout,
+    limit: u64
+) -> bool {
+    match field.message {
+        Option::Some(message) => {
+            return message.storage == MessageStorage::InlineMessage
+                && append_name(inout output, in graph, message.target, limit);
+        },
+        Option::None => (),
+    }
+    let name = match field.field.kind {
+        DescriptorTypeCode::Bool => "bool",
+        DescriptorTypeCode::Double => "f64",
+        DescriptorTypeCode::Float => "f32",
+        DescriptorTypeCode::Uint32 | DescriptorTypeCode::Fixed32 => "u32",
+        DescriptorTypeCode::Uint64 | DescriptorTypeCode::Fixed64 => "u64",
+        DescriptorTypeCode::Int32 | DescriptorTypeCode::Sint32 | DescriptorTypeCode::Sfixed32 =>
+            "i32",
+        DescriptorTypeCode::Int64 | DescriptorTypeCode::Sint64 | DescriptorTypeCode::Sfixed64 =>
+            "i64",
+        _ => return false,
+    };
+    append(inout output, in name.as_bytes(), limit)
+}
+
+// Emit copy record declarations for the explicit-presence profile's
+// singular primitive and inline message fields. The schema must be closed
+// over its message references. Layouts requiring boxing, oneofs, sequences,
+// enum resolution or region-backed strings and bytes are rejected.
+pub fn emit_descriptor_records(
+    in descriptors: Slice[u8],
+    descriptor_limits: DescriptorLimits,
+    max_fields: u64,
+    max_cycle_work: u64,
+    max_output_bytes: u64
+) -> Option[ChunkSeq[u8]] {
+    let layout = match plan_descriptor_records(
+        in descriptors,
+        descriptor_limits,
+        max_fields,
+        max_cycle_work
+    ) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    let mut source = ChunkSeq::new[u8]();
+    let mut field_index: u64 = 0;
+    for ordinal in 0..layout.graph.messages.len() {
+        let id = wrapping_u32(ordinal);
+        if !append(inout source, in "pub copy struct ".as_bytes(), max_output_bytes)
+            || !append_name(inout source, in layout.graph, id, max_output_bytes)
+            || !append(inout source, in " {\n".as_bytes(), max_output_bytes)
+        {
+            return Option::None;
+        }
+        loop {
+            let field = match layout.fields.try_get(field_index) {
+                Option::Some(value) => value,
+                Option::None => break,
+            };
+            if field.field.parent != id {
+                break;
+            }
+            let name = field.field.name;
+            if field.field.cardinality == DescriptorCardinality::RepeatedElements
+                || field.field.oneof_index != Option::None
+                || !append(inout source, in "    pub field_".as_bytes(), max_output_bytes)
+                || !append(inout source, in descriptors[name.start..name.end], max_output_bytes)
+                || !append(inout source, in ": Option[".as_bytes(), max_output_bytes)
+                || !append_type(inout source, in layout.graph, field, max_output_bytes)
+                || !append(inout source, in "],\n".as_bytes(), max_output_bytes)
+            {
+                return Option::None;
+            }
+            field_index = wrapping_add(field_index, 1);
+        }
+        if !append(inout source, in "}\n".as_bytes(), max_output_bytes) {
+            return Option::None;
+        }
+    }
+    Option::Some(source)
+}
+
+test {
+    fn limits() -> DescriptorLimits {
+        DescriptorLimits {
+            max_bytes: 256,
+            max_fields_per_record: 8,
+            max_messages: 4,
+            max_message_depth: 4,
+            max_references: 4,
+            max_name_bytes: 128,
+            max_name_lookups: 32,
+        }
+    }
+
+    fn test_emits_singular_descriptor_fields_in_order() -> bool {
+        let fixture = "\x0a\x5d\x12\x01\x70\x22\x3d\x0a\x04\x52\x6f\x6f\x74\x12\x0a\x0a\x02\x6f\x6b\x18\x01\x20\x01\x28\x08\x12\x1a\x0a\x05\x63\x68\x69\x6c\x64\x18\x02\x20\x01\x28\x0b\x32\x0b\x2e\x70\x2e\x53\x75\x62\x5f\x49\x74\x65\x6d\x12\x0d\x0a\x05\x72\x61\x74\x69\x6f\x18\x03\x20\x01\x28\x01\x22\x19\x0a\x08\x53\x75\x62\x5f\x49\x74\x65\x6d\x12\x0d\x0a\x05\x63\x6f\x75\x6e\x74\x18\x01\x20\x01\x28\x0f";
+        let expected = "pub copy struct Proto_pp_pRoot {\n    pub field_ok: Option[bool],\n    pub field_child: Option[Proto_pp_pSub_uItem],\n    pub field_ratio: Option[f64],\n}\npub copy struct Proto_pp_pSub_uItem {\n    pub field_count: Option[i32],\n}\n";
+        let output = match emit_descriptor_records(
+            in fixture.as_bytes(),
+            limits(),
+            4,
+            16,
+            expected.len()
+        ) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        output.as_slice().eq(in expected.as_bytes())
+            && emit_descriptor_records(
+                in fixture.as_bytes(),
+                limits(),
+                4,
+                16,
+                wrapping_sub(expected.len(), 1)
+            )
+                == Option::None
+    }
+
+    fn test_rejects_boxed_and_repeated_layouts() -> bool {
+        let recursive = "\x0a\x23\x12\x01\x70\x22\x1e\x0a\x04\x52\x6f\x6f\x74\x12\x16\x0a\x05\x63\x68\x69\x6c\x64\x18\x01\x20\x01\x28\x0b\x32\x07\x2e\x70\x2e\x52\x6f\x6f\x74";
+        let repeated = "\x0a\x1a\x12\x01\x70\x22\x15\x0a\x04\x52\x6f\x6f\x74\x12\x0d\x0a\x05\x69\x74\x65\x6d\x73\x18\x01\x20\x03\x28\x05";
+        emit_descriptor_records(in recursive.as_bytes(), limits(), 4, 16, 256) == Option::None
+            && emit_descriptor_records(in repeated.as_bytes(), limits(), 4, 16, 256) == Option::None
+    }
+}
