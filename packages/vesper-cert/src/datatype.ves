@@ -1,0 +1,217 @@
+// Replay conflicts in finite, inductive datatype terms. Sorts, symbols,
+// constructor declarations and atom meanings belong to the original VC.
+use self::theory::Terms;
+use self::euf::valid_term_dag;
+
+pub const MAX_TERMS: u64 = 128;
+pub const MAX_FIELDS: u64 = 1024;
+pub const MAX_ATOMS: u64 = 256;
+
+pub struct Arena {
+    pub terms: Terms,
+    pub sorts: ChunkSeq[u64],
+    pub constructors: ChunkSeq[bool]
+}
+pub copy enum Rule {
+    ApplyCongruence,
+    ProjectField
+}
+pub copy struct Step {
+    pub rule: Rule,
+    pub a: u64,
+    pub b: u64,
+    pub field: u64
+}
+pub copy struct Edge {
+    pub parent: u64,
+    pub field: u64
+}
+pub enum Clash {
+    DistinctConstructors(u64, u64),
+    NegativeAtom(u64),
+    InfiniteTerm(ChunkSeq[Edge])
+}
+pub struct Proof {
+    pub steps: ChunkSeq[Step],
+    pub clash: Clash
+}
+
+pub fn at(in xs: ChunkSeq[u64], i: u64) -> u64 {
+    xs.try_get(i).unwrap_or(0)
+}
+pub fn count(in a: Arena, i: u64) -> u64 {
+    wrapping_sub(at(in a.terms.offsets, wrapping_add(i, 1)), at(in a.terms.offsets, i))
+}
+pub fn child(in a: Arena, i: u64, k: u64) -> u64 {
+    at(in a.terms.children, wrapping_add(at(in a.terms.offsets, i), k))
+}
+pub fn constructor(in a: Arena, i: u64) -> bool {
+    a.constructors.try_get(i).unwrap_or(false)
+}
+pub fn head(in a: Arena, i: u64) -> u64 {
+    at(in a.terms.symbols, i)
+}
+
+pub fn valid(in a: Arena) -> bool {
+    let n = a.terms.symbols.len();
+    let atoms = a.terms.atom_left.len();
+    if n == 0
+        || n > MAX_TERMS
+        || a.sorts.len() != n
+        || a.constructors.len() != n
+        || atoms > MAX_ATOMS
+        || a.terms.atom_right.len() != atoms
+        || a.terms.children.len() > MAX_FIELDS
+        || !valid_term_dag(n, in a.terms.offsets, in a.terms.children)
+    {
+        return false;
+    }
+    for i in 0..atoms {
+        let x = at(in a.terms.atom_left, i);
+        let y = at(in a.terms.atom_right, i);
+        if x >= n || y >= n || at(in a.sorts, x) != at(in a.sorts, y) {
+            return false;
+        }
+    }
+    for i in 0..n {
+        for j in 0..i {
+            if head(in a, i) != head(in a, j) {
+                continue;
+            }
+            if constructor(in a, i) != constructor(in a, j)
+                || at(in a.sorts, i) != at(in a.sorts, j)
+                || count(in a, i) != count(in a, j)
+            {
+                return false;
+            }
+            for k in 0..count(in a, i) {
+                if at(in a.sorts, child(in a, i, k)) != at(in a.sorts, child(in a, j, k)) {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+// Flat class representatives keep a replay step deterministic.
+fn unite(inout classes: ChunkSeq[u64], x: u64, y: u64) -> bool {
+    let left = at(in classes, x);
+    let right = at(in classes, y);
+    if left == right {
+        return false;
+    }
+    for j in 0..classes.len() {
+        if at(in classes, j) == right {
+            let ok = classes.try_set(j, left);
+        }
+    }
+    true
+}
+pub fn initial(in a: Arena, in model: ChunkSeq[u64]) -> Option[ChunkSeq[u64]] {
+    if !valid(in a) || model.len() != a.terms.atom_left.len() {
+        return Option::None;
+    }
+    let mut classes = ChunkSeq::new[u64]();
+    for i in 0..a.sorts.len() {
+        classes.push(i);
+    }
+    for i in 0..model.len() {
+        let bit = at(in model, i);
+        if bit > 1 {
+            return Option::None;
+        }
+        if bit == 1 {
+            let joined = unite(
+                inout classes,
+                at(in a.terms.atom_left, i),
+                at(in a.terms.atom_right, i)
+            );
+        }
+    }
+    Option::Some(classes)
+}
+pub fn apply(in a: Arena, inout classes: ChunkSeq[u64], step: Step) -> bool {
+    let x = step.a;
+    let y = step.b;
+    if x >= a.sorts.len() || y >= a.sorts.len() || head(in a, x) != head(in a, y) {
+        return false;
+    }
+    let fields = count(in a, x);
+    if step.rule == Rule::ApplyCongruence {
+        if at(in classes, x) == at(in classes, y) {
+            return false;
+        }
+        for k in 0..fields {
+            if at(in classes, child(in a, x, k)) != at(in classes, child(in a, y, k)) {
+                return false;
+            }
+        }
+        unite(inout classes, x, y)
+    } else {
+        if !constructor(in a, x) || at(in classes, x) != at(in classes, y) || step.field >= fields {
+            return false;
+        }
+        unite(inout classes, child(in a, x, step.field), child(in a, y, step.field))
+    }
+}
+
+pub fn replay(in a: Arena, in model: ChunkSeq[u64], in proof: Proof) -> bool {
+    let mut classes = match initial(in a, in model) {
+        Option::Some(v) => v,
+        Option::None => return false,
+    };
+    if proof.steps.len() >= a.sorts.len() {
+        return false;
+    }
+    for step in proof.steps {
+        if !apply(in a, inout classes, step) {
+            return false;
+        }
+    }
+    let n = a.sorts.len();
+    match proof.clash {
+        Clash::NegativeAtom(i) =>
+            i < model.len()
+                && at(in model, i) == 0
+                && at(in classes, at(in a.terms.atom_left, i))
+                    == at(in classes, at(in a.terms.atom_right, i)),
+        Clash::DistinctConstructors(x, y) =>
+            x < n
+                && y < n
+                && constructor(in a, x)
+                && constructor(in a, y)
+                && head(in a, x) != head(in a, y)
+                && at(in classes, x) == at(in classes, y),
+        Clash::InfiniteTerm(path) => {
+            if path.len() == 0 || path.len() > n {
+                return false;
+            }
+            for i in 0..path.len() {
+                let edge = match path.try_get(i) {
+                    Option::Some(v) => v,
+                    Option::None => return false,
+                };
+                let next = if wrapping_add(i, 1) == path.len() {
+                    0
+                } else {
+                    wrapping_add(i, 1)
+                };
+                let target = match path.try_get(next) {
+                    Option::Some(v) => v.parent,
+                    Option::None => return false,
+                };
+                if edge.parent >= n
+                    || target >= n
+                    || !constructor(in a, edge.parent)
+                    || edge.field >= count(in a, edge.parent)
+                    || at(in classes, child(in a, edge.parent, edge.field))
+                        != at(in classes, target)
+                {
+                    return false;
+                }
+            }
+            true
+        },
+    }
+}

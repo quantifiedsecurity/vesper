@@ -1,0 +1,169 @@
+// Search for independently replayable datatype conflicts in a candidate
+// valuation of equality atoms. Only accepted congruence or constructor
+// projection steps can merge classes.
+use @vesper/cert::datatype::{
+    Arena, Proof, Step, Edge, Rule, Clash, initial, apply, at, count, child, head, constructor,
+    replay
+};
+
+fn spend(inout fuel: u64) -> bool {
+    if fuel == 0 {
+        return false;
+    }
+    fuel = wrapping_sub(fuel, 1);
+    true
+}
+
+// Search paths of proper constructor subterms modulo established equality.
+fn cycle(in a: Arena, in classes: ChunkSeq[u64], inout fuel: u64) -> Option[Clash] {
+    let n = classes.len();
+    for start in 0..n {
+        if at(in classes, start) != start {
+            continue;
+        }
+        let mut via = ChunkSeq::new[Edge]();
+        via.resize(n, Edge { parent: n, field: 0 });
+        let mut queue = ChunkSeq::new[u64]();
+        queue.push(start);
+        let mut pos: u64 = 0;
+        while pos < queue.len() {
+            let current = at(in queue, pos);
+            pos = wrapping_add(pos, 1);
+            for parent in 0..n {
+                if !spend(inout fuel) {
+                    return Option::None;
+                }
+                if at(in classes, parent) != current || !constructor(in a, parent) {
+                    continue;
+                }
+                for field in 0..count(in a, parent) {
+                    if !spend(inout fuel) {
+                        return Option::None;
+                    }
+                    let target = at(in classes, child(in a, parent, field));
+                    let edge = Edge { parent: parent, field: field };
+                    if target == start {
+                        let mut backwards = ChunkSeq::new[Edge]();
+                        backwards.push(edge);
+                        let mut from = current;
+                        while from != start {
+                            let pred = match via.try_get(from) {
+                                Option::Some(v) => v,
+                                Option::None => return Option::None,
+                            };
+                            if pred.parent >= n || backwards.len() >= n {
+                                return Option::None;
+                            }
+                            backwards.push(pred);
+                            from = at(in classes, pred.parent);
+                        }
+                        let mut path = ChunkSeq::new[Edge]();
+                        let mut i = backwards.len();
+                        while i > 0 {
+                            i = wrapping_sub(i, 1);
+                            match backwards.try_get(i) {
+                                Option::Some(v) => path.push(v),
+                                Option::None => return Option::None,
+                            }
+                        }
+                        return Option::Some(Clash::InfiniteTerm(path));
+                    }
+                    match via.try_get(target) {
+                        Option::Some(prev) => if prev.parent == n {
+                            let ok = via.try_set(target, edge);
+                            queue.push(target);
+                        },
+                        Option::None => return Option::None,
+                    }
+                }
+            }
+        }
+    }
+    Option::None
+}
+
+pub fn conflict(in a: Arena, in model: ChunkSeq[u64], budget: u64) -> Option[Proof] {
+    let mut classes = match initial(in a, in model) {
+        Option::Some(v) => v,
+        Option::None => return Option::None,
+    };
+    let n = classes.len();
+    let mut steps = ChunkSeq::new[Step]();
+    let mut fuel = budget;
+    loop {
+        let mut changed = false;
+        for x in 0..n {
+            for y in 0..x {
+                if !spend(inout fuel) {
+                    return Option::None;
+                }
+                if head(in a, x) != head(in a, y) {
+                    continue;
+                }
+                if at(in classes, x) != at(in classes, y) {
+                    let s = Step { rule: Rule::ApplyCongruence, a: x, b: y, field: 0 };
+                    if apply(in a, inout classes, s) {
+                        steps.push(s);
+                        changed = true;
+                    }
+                } else if constructor(in a, x) {
+                    for k in 0..count(in a, x) {
+                        if !spend(inout fuel) {
+                            return Option::None;
+                        }
+                        let s = Step { rule: Rule::ProjectField, a: x, b: y, field: k };
+                        if apply(in a, inout classes, s) {
+                            steps.push(s);
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    for i in 0..model.len() {
+        if at(in model, i) == 0
+            && at(in classes, at(in a.terms.atom_left, i))
+                == at(in classes, at(in a.terms.atom_right, i))
+        {
+            let proof = Proof { steps: steps, clash: Clash::NegativeAtom(i) };
+            return if replay(in a, in model, in proof) {
+                Option::Some(proof)
+            } else {
+                Option::None
+            };
+        }
+    }
+    for x in 0..n {
+        for y in 0..x {
+            if !spend(inout fuel) {
+                return Option::None;
+            }
+            if at(in classes, x) == at(in classes, y)
+                && constructor(in a, x)
+                && constructor(in a, y)
+                && head(in a, x) != head(in a, y)
+            {
+                let proof = Proof { steps: steps, clash: Clash::DistinctConstructors(x, y) };
+                return if replay(in a, in model, in proof) {
+                    Option::Some(proof)
+                } else {
+                    Option::None
+                };
+            }
+        }
+    }
+    let clash = match cycle(in a, in classes, inout fuel) {
+        Option::Some(v) => v,
+        Option::None => return Option::None,
+    };
+    let proof = Proof { steps: steps, clash: clash };
+    if replay(in a, in model, in proof) {
+        Option::Some(proof)
+    } else {
+        Option::None
+    }
+}

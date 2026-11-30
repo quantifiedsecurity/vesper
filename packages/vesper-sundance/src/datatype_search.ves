@@ -1,0 +1,180 @@
+// Refine the same Boolean session until its refutation can be replayed
+// against the caller's original clauses and datatype declarations.
+use @vesper/cert::datatype::{Arena, valid};
+use @vesper/cert::datatype_theory::{Lemma, Receipt, check, blocking_clause, MAX_LEMMAS};
+use @vesper/cert::theory::Refutation;
+use self::dpll::LITERAL_RADIX;
+use self::datatype::conflict;
+
+pub fn refute(
+    in input: ChunkSeq[u64],
+    in offsets: ChunkSeq[u64],
+    in a: Arena,
+    lemma_limit: u64,
+    theory_budget: u64,
+    search_budget: u64
+) -> Option[Receipt] {
+    if lemma_limit > MAX_LEMMAS || !valid(in a) {
+        return Option::None;
+    }
+    let atoms = a.terms.atom_left.len();
+    let mut variables = atoms;
+    for literal in input {
+        let variable = literal / LITERAL_RADIX;
+        if variable > variables {
+            variables = variable;
+        }
+    }
+    let mut session = match self::cdcl::begin(in input, in offsets, variables) {
+        Option::Some(s) => s,
+        Option::None => return Option::None,
+    };
+    let mut lemmas = ChunkSeq::new[Lemma]();
+    loop {
+        let searched = self::cdcl::solve(inout session, search_budget);
+        if searched.status == self::cdcl::UNSAT {
+            let p = match searched.proof {
+                Option::Some(v) => v,
+                Option::None => return Option::None,
+            };
+            let receipt = Receipt {
+                lemmas: lemmas,
+                refutation: Refutation {
+                    literals: p.literals,
+                    offsets: p.offsets,
+                    hints: p.hints,
+                    hint_offsets: p.hint_offsets
+                }
+            };
+            if check(in input, in offsets, in a, in receipt) {
+                return Option::Some(receipt);
+            }
+            return Option::None;
+        }
+        if searched.status != self::cdcl::SAT || lemmas.len() >= lemma_limit {
+            return Option::None;
+        }
+        let mut model = ChunkSeq::new[u64]();
+        for i in 0..atoms {
+            match searched.model.try_get(i) {
+                Option::Some(bit) => model.push(bit),
+                Option::None => return Option::None,
+            }
+        }
+        let proof = match conflict(in a, in model, theory_budget) {
+            Option::Some(v) => v,
+            Option::None => return Option::None,
+        };
+        let clause = blocking_clause(in model);
+        if !self::cdcl::assume_clause(inout session, in clause) {
+            return Option::None;
+        }
+        lemmas.push(Lemma { model: model, proof: proof });
+    }
+}
+
+test {
+    fn empty_arena() -> Arena {
+        let mut offsets = ChunkSeq::new[u64]();
+        offsets.push(0);
+        Arena {
+            terms: @vesper/cert::theory::Terms {
+                symbols: ChunkSeq::new[u64](),
+                offsets: offsets,
+                children: ChunkSeq::new[u64](),
+                atom_left: ChunkSeq::new[u64](),
+                atom_right: ChunkSeq::new[u64]()
+            },
+            sorts: ChunkSeq::new[u64](),
+            constructors: ChunkSeq::new[bool]()
+        }
+    }
+    fn node(inout a: Arena, symbol: u64, sort: u64, constructor: bool, field: Option[u64]) -> u64 {
+        let index = a.sorts.len();
+        a.sorts.push(sort);
+        a.constructors.push(constructor);
+        a.terms.symbols.push(symbol);
+        match field {
+            Option::Some(i) => a.terms.children.push(i),
+            Option::None => {},
+        }
+        a.terms.offsets.push(a.terms.children.len());
+        index
+    }
+    fn atom(inout a: Arena, x: u64, y: u64) {
+        a.terms.atom_left.push(x);
+        a.terms.atom_right.push(y);
+    }
+    fn pair(x: u64, y: u64) -> ChunkSeq[u64] {
+        let mut seq = ChunkSeq::new[u64]();
+        seq.push(x);
+        seq.push(y);
+        seq
+    }
+    fn test_constructor_injectivity() -> bool {
+        let mut a = empty_arena();
+        let x = node(inout a, 0, 0, false, Option::None);
+        let y = node(inout a, 1, 0, false, Option::None);
+        let sx = node(inout a, 2, 1, true, Option::Some(x));
+        let sy = node(inout a, 2, 1, true, Option::Some(y));
+        atom(inout a, sx, sy);
+        atom(inout a, x, y);
+        let model = pair(1, 0);
+        let p = match conflict(in a, in model, 1000) {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
+        if p.steps.len() != 1 || !@vesper/cert::datatype::replay(in a, in model, in p) {
+            return false;
+        }
+        let ok = a.constructors.try_set(sx, false);
+        let ok2 = a.constructors.try_set(sy, false);
+        !@vesper/cert::datatype::replay(in a, in model, in p)
+            && conflict(in a, in model, 1000) == Option::None
+    }
+    fn test_mutually_recursive_constructor_cycle() -> bool {
+        let mut a = empty_arena();
+        let x = node(inout a, 0, 0, false, Option::None);
+        let y = node(inout a, 1, 1, false, Option::None);
+        let sy = node(inout a, 2, 0, true, Option::Some(y));
+        let tx = node(inout a, 3, 1, true, Option::Some(x));
+        atom(inout a, x, sy);
+        atom(inout a, y, tx);
+        let model = pair(1, 1);
+        let p = match conflict(in a, in model, 1000) {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
+        if !@vesper/cert::datatype::replay(in a, in model, in p)
+            || conflict(in a, in model, 0) != Option::None
+        {
+            return false;
+        }
+        let ok = a.constructors.try_set(tx, false);
+        !@vesper/cert::datatype::replay(in a, in model, in p)
+            && conflict(in a, in model, 1000) == Option::None
+    }
+    fn test_multi_model_datatype_refutation() -> bool {
+        let mut a = empty_arena();
+        let x = node(inout a, 0, 0, true, Option::None);
+        let y = node(inout a, 1, 0, true, Option::None);
+        let z = node(inout a, 2, 0, true, Option::None);
+        atom(inout a, x, y);
+        atom(inout a, x, z);
+        let mut input = pair(2, 4);
+        let ends = pair(0, 2);
+        let r = match refute(in input, in ends, in a, 8, 1000, 4096) {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
+        if r.lemmas.len() < 2
+            || !check(in input, in ends, in a, in r)
+            || refute(in input, in ends, in a, 1, 1000, 4096) != Option::None
+        {
+            return false;
+        }
+        let ok = input.try_set(0, 3);
+        !check(in input, in ends, in a, in r)
+            && refute(in input, in ends, in a, 8, 1000, 4096) == Option::None
+    }
+}
