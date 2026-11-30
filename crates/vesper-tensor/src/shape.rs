@@ -5,7 +5,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::{Error, valid_name};
+use crate::Error;
 
 pub type Environment = BTreeMap<String, u64>;
 
@@ -201,7 +201,7 @@ impl Dimensions {
     }
 
     pub fn symbol(&mut self, name: &str) -> Result<DimId, Error> {
-        if !valid_name(name) {
+        if !crate::valid_name(name) {
             return Err(Error::InvalidName);
         }
         self.insert(Expr::Symbol(name.into()), 1)

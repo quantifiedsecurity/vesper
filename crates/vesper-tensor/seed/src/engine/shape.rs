@@ -2,8 +2,9 @@
 //! Stage 2). The package vesper-tensor normalizes with the Vesper port
 //! (vesper/src/shape.ves); this seed copy, which the compiler links, keeps
 //! the Rust code. Moved here from src/shape.rs by the shape flip (#3913).
-use crate::Error;
 use crate::shape::{CanonicalDim, DimId, Dimensions, Environment, Expr};
+
+use crate::Error;
 
 pub(crate) fn normalize(
     dims: &Dimensions,
