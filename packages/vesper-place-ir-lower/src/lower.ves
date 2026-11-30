@@ -83,6 +83,10 @@ const I_FLOAT_NOT_UNARY: u64 = 32;
 
 // An `if` arm: an expression, a `bool` literal (`&&` and `||`), or none.
 const BR_EXPR: u8 = 0;
+const MATCH_ARM_WORDS: u64 = 2;
+const BOOL_MATCH_ARMS: u64 = 2;
+const BOOL_TRUE_WORD: u64 = 1;
+const BOOL_FALSE_WORD: u64 = 0;
 const BR_LIT: u8 = 1;
 const BR_NONE: u8 = 2;
 
@@ -132,6 +136,7 @@ pub struct L {
     ctx: Ctx,
     ast: Ast,
     program: Program,
+    verification_matches: bool,
     // Symbols the rules compare against.
     and_sym: u32,
     or_sym: u32,
@@ -221,6 +226,7 @@ pub fn l_new(sink ctx: Ctx, sink ast: Ast) -> L {
     let empty: ChunkSeq[u32] = ChunkSeq::new[u32]();
     let empty_path = program.add_path(in empty);
     L {
+        verification_matches: false,
         and_sym: intern(inout ctx, "&&"),
         or_sym: intern(inout ctx, "||"),
         div_sym: intern(inout ctx, "/"),
@@ -1076,10 +1082,10 @@ pub fn expr(inout l: L, id: u64) -> u32 {
     if kind == X_BINARY {
         let op = n32(ex.a);
         if op == l.and_sym {
-            return lower_if(inout l, ex.b, BR_EXPR, ex.c, BR_LIT, 0, ex.s0, ex.s1);
+            return lower_if(inout l, ex.b, BR_EXPR, ex.c, BR_LIT, BOOL_FALSE_WORD, ex.s0, ex.s1);
         }
         if op == l.or_sym {
-            return lower_if(inout l, ex.b, BR_LIT, 1, BR_EXPR, ex.c, ex.s0, ex.s1);
+            return lower_if(inout l, ex.b, BR_LIT, BOOL_TRUE_WORD, BR_EXPR, ex.c, ex.s0, ex.s1);
         }
         let lhs = operand(inout l, op, ex.b);
         let rhs = operand(inout l, op, ex.c);
@@ -1576,6 +1582,33 @@ fn lower_match(inout l: L, ex: Ex) -> u32 {
         }
         previous = body;
     }
+    if l.verification_matches && ex.n == BOOL_MATCH_ARMS {
+        let scrutinee = l.ast.ex(ex.a);
+        let ty = span_type(in l, scrutinee.s0, scrutinee.s1);
+        let checked_bool = l.ctx.types.kind(ty) == TyKind::Named
+            && l.ctx.types.name(ty) == l.ctx.world.k.bool_;
+        let first = l.ast.pt(l.ast.x(ex.b));
+        let second_arm = wrapping_add(ex.b, MATCH_ARM_WORDS);
+        let second = l.ast.pt(l.ast.x(second_arm));
+        if checked_bool
+            && first.kind == Pat::Literal
+            && second.kind == Pat::Literal
+            && first.a == Lit::Bool
+            && second.a == Lit::Bool
+            && first.c == 0
+            && second.c == 0
+            && ((first.b == BOOL_TRUE_WORD && second.b == BOOL_FALSE_WORD)
+                || (first.b == BOOL_FALSE_WORD && second.b == BOOL_TRUE_WORD))
+        {
+            let a = l.ast.x(wrapping_add(ex.b, 1));
+            let b = l.ast.x(wrapping_add(second_arm, 1));
+            let yes = if first.b == BOOL_TRUE_WORD { a } else { b };
+            let no = if first.b == BOOL_TRUE_WORD { b } else { a };
+            // On a checked exhaustive Bool match, the literal patterns
+            // bind no names and the two arms share an ordinary continuation.
+            return lower_if(inout l, ex.a, BR_EXPR, yes, BR_EXPR, no, ex.s0, ex.s1);
+        }
+    }
     let value = expr(inout l, ex.a);
     let join = new_block(inout l);
     let result = fresh(inout l);
@@ -1590,7 +1623,7 @@ fn lower_match(inout l: L, ex: Ex) -> u32 {
     put(inout l, w(value), Tag::Value);
     put(inout l, ex.n, Tag::Raw);
     for i in 0..ex.n {
-        pattern(inout l, l.ast.x(add(ex.b, wrapping_mul(i, 2))), 0, false);
+        pattern(inout l, l.ast.x(add(ex.b, wrapping_mul(i, MATCH_ARM_WORDS))), 0, false);
         put(inout l, add(first_arm, i), Tag::Block);
     }
     set_term(inout l, l.cur_block, Term::Match, ops_start);
@@ -1603,9 +1636,9 @@ fn lower_match(inout l: L, ex: Ex) -> u32 {
         restore(inout l, mark);
         let bind_start = l.operands.len();
         put(inout l, w(value), Tag::Value);
-        pattern(inout l, l.ast.x(add(ex.b, wrapping_mul(i, 2))), value_ty, true);
+        pattern(inout l, l.ast.x(add(ex.b, wrapping_mul(i, MATCH_ARM_WORDS))), value_ty, true);
         let bind = emit(inout l, Op::Bind, bind_start, first_body.s0, first_body.s1);
-        let arm_value = expr(inout l, l.ast.x(add(ex.b, inc(wrapping_mul(i, 2)))));
+        let arm_value = expr(inout l, l.ast.x(add(ex.b, inc(wrapping_mul(i, MATCH_ARM_WORDS)))));
         jump(inout l, l.cur_block, join, arm_value);
     }
     l.cur_block = join;
@@ -3226,6 +3259,7 @@ fn dummy_low() -> L {
     let ast = ast_empty();
     let program = program_new();
     L {
+        verification_matches: false,
         and_sym: 0,
         or_sym: 0,
         div_sym: 0,
@@ -3296,6 +3330,7 @@ fn rebuild_low(
     n_effs: u64
 ) -> (L, u64) {
     let L {
+        verification_matches,
         and_sym,
         or_sym,
         div_sym,
@@ -3369,6 +3404,7 @@ fn rebuild_low(
         stage2_heap_reset(heap_mark);
     }
     let r#out = L {
+        verification_matches: verification_matches,
         and_sym: and_sym,
         or_sym: or_sym,
         div_sym: div_sym,
