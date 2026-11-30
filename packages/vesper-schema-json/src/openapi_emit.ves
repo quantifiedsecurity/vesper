@@ -115,7 +115,112 @@ pub fn emit_status_enum(
     Option::Some(output)
 }
 
+// Emit a status-selection obligation for the same exact-status subset as the
+// enum emitter. The token is consumed by one generated status function. This
+// does not implement transport, response bodies, or a complete responder.
+pub fn emit_status_obligation(
+    in input: Slice[u8],
+    budget: JsonBudget,
+    operation_index: u64,
+    max_paths: u64,
+    max_members: u64,
+    max_operations: u64,
+    max_responses: u64,
+    max_output_bytes: u64
+) -> Option[ChunkSeq[u8]] {
+    let mut output = match emit_status_enum(
+        in input,
+        budget,
+        operation_index,
+        max_paths,
+        max_members,
+        max_operations,
+        max_responses,
+        max_output_bytes
+    ) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    let ops = match operations(in input, budget, max_paths, max_members, max_operations) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    let op = match ops.try_get(operation_index) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    let statuses = match response_statuses(in input, op.responses, budget, max_responses) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    let start = wrapping_add(op.operation_id.start, 1);
+    let end = wrapping_sub(op.operation_id.end, 1);
+    let mut id = ChunkSeq::new[u8]();
+    id.resize(wrapping_sub(end, start), 0);
+    let written = string_decode(in input[start..end], inout id[0..id.len()]);
+    id.truncate(written);
+    if !identifier(in id.as_slice()) {
+        return Option::None;
+    }
+    output.extend(in "\npub linear struct Response".as_bytes());
+    output.extend(in id.as_slice());
+    output.extend(in "Pending { marker: u8 }\n\npub fn response_".as_bytes());
+    output.extend(in id.as_slice());
+    output.extend(in "_pending() -> Response".as_bytes());
+    output.extend(in id.as_slice());
+    output.extend(in "Pending { Response".as_bytes());
+    output.extend(in id.as_slice());
+    output.extend(in "Pending { marker: 0 } }\n".as_bytes());
+    for status in statuses.as_slice() {
+        let number = match status.pattern {
+            StatusPattern::Exact(value) => value,
+            _ => return Option::None,
+        };
+        output.extend(in "\npub fn response_".as_bytes());
+        output.extend(in id.as_slice());
+        output.extend(in "_status_".as_bytes());
+        put_status(inout output, number);
+        output.extend(in "(sink pending: Response".as_bytes());
+        output.extend(in id.as_slice());
+        output.extend(in "Pending) -> Response".as_bytes());
+        output.extend(in id.as_slice());
+        output.extend(in " { let Response".as_bytes());
+        output.extend(in id.as_slice());
+        output.extend(in "Pending { marker: _ } = pending; Response".as_bytes());
+        output.extend(in id.as_slice());
+        output.extend(in "::Response".as_bytes());
+        output.extend(in id.as_slice());
+        output.extend(in "_Status".as_bytes());
+        put_status(inout output, number);
+        output.extend(in " }\n".as_bytes());
+        if output.len() > max_output_bytes {
+            return Option::None;
+        }
+    }
+    if output.len() > max_output_bytes {
+        return Option::None;
+    }
+    Option::Some(output)
+}
+
 test {
+    fn test_generates_linear_status_obligation() -> bool {
+        let input = "{\"openapi\":\"3.1.0\",\"paths\":{\"/a\":{\"post\":{\"operationId\":\"create\",\"responses\":{\"201\":{},\"409\":{}}}}}}";
+        let expected = "pub copy enum Responsecreate {\n    Responsecreate_Status201,\n    Responsecreate_Status409,\n}\n\npub linear struct ResponsecreatePending { marker: u8 }\n\npub fn response_create_pending() -> ResponsecreatePending { ResponsecreatePending { marker: 0 } }\n\npub fn response_create_status_201(sink pending: ResponsecreatePending) -> Responsecreate { let ResponsecreatePending { marker: _ } = pending; Responsecreate::Responsecreate_Status201 }\n\npub fn response_create_status_409(sink pending: ResponsecreatePending) -> Responsecreate { let ResponsecreatePending { marker: _ } = pending; Responsecreate::Responsecreate_Status409 }\n";
+        match emit_status_obligation(in input.as_bytes(), budget(), 0, 1, 1, 1, 2, 1024) {
+            Option::Some(value) => value.as_slice().eq(in expected.as_bytes()),
+            Option::None => false,
+        }
+    }
+
+    fn test_status_obligation_rejects_unknown_statuses_and_limits() -> bool {
+        let input = "{\"openapi\":\"3.1.0\",\"paths\":{\"/a\":{\"get\":{\"operationId\":\"read\",\"responses\":{\"200\":{}}}}}}";
+        let wildcard = "{\"openapi\":\"3.1.0\",\"paths\":{\"/a\":{\"get\":{\"operationId\":\"read\",\"responses\":{\"2XX\":{}}}}}}";
+        emit_status_obligation(in wildcard.as_bytes(), budget(), 0, 1, 1, 1, 1, 1024)
+            == Option::None
+            && emit_status_obligation(in input.as_bytes(), budget(), 0, 1, 1, 1, 1, 80)
+                == Option::None
+    }
     fn budget() -> JsonBudget {
         JsonBudget {
             max_input_bytes: 2048,
