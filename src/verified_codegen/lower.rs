@@ -2791,26 +2791,39 @@ struct SlotLifetime {
     home: Slot,
 }
 
-/// Calls preserve the current frame. The other transfers must go forward
-/// or leave the function for lexical slot intervals to be sufficient.
-fn has_forward_frame_flow(rows: &[Lir]) -> bool {
-    let mut seen_labels = BTreeSet::new();
-    for row in rows {
+/// At each row, record one past the latest source of a backedge targeting
+/// that row or an earlier one. A lexical lifetime intersects a backedge
+/// exactly when this number at its last use exceeds its first row.
+/// Local handlers can introduce implicit backedges, so keep their conservative
+/// allocation. Calls and the shared trap exits do not re-enter this frame.
+fn frame_backedges(rows: &[Lir]) -> Option<Vec<usize>> {
+    let mut labels = BTreeMap::new();
+    let mut ends = Vec::new();
+    for (index, row) in rows.iter().enumerate() {
         match *row {
             Lir::Label(label) => {
-                seen_labels.insert(label);
+                labels.insert(label, index);
             }
-            Lir::Jump(target) | Lir::BranchZero { target, .. } if seen_labels.contains(&target) => {
-                return false;
+            Lir::Jump(target) | Lir::BranchZero { target, .. } => {
+                if let Some(&start) = labels.get(&target) {
+                    if ends.is_empty() {
+                        ends.resize(rows.len(), 0);
+                    }
+                    ends[start] = index + 1;
+                }
             }
-            // An implicit failure could jump back to its local handler.
             Lir::Scope { ovf, div0 } if ovf >= FIRST_FREE_LABEL || div0 >= FIRST_FREE_LABEL => {
-                return false;
+                return None;
             }
             _ => {}
         }
     }
-    true
+    let mut latest = 0;
+    for end in &mut ends {
+        latest = latest.max(*end);
+        *end = latest;
+    }
+    Some(ends)
 }
 
 fn compact_frame(rows: &mut [Lir], slots: Slot) -> Slot {
@@ -2841,13 +2854,23 @@ fn compact_frame(rows: &mut [Lir], slots: Slot) -> Slot {
         }
     }
     let has_cross_region_value = lives.iter().any(|life| !life.pinned && life.crosses_region);
-    let forward = has_cross_region_value && has_forward_frame_flow(rows);
+    let backedges = if has_cross_region_value {
+        frame_backedges(rows)
+    } else {
+        Some(Vec::new())
+    };
     // Fixed homes handle multiple definitions, read-before-write and values
     // that could stay live around a backedge. Local intervals cannot be
     // entered after their definition, since every jump target is a boundary.
     let mut next = 0;
     for life in &mut lives {
-        life.pinned |= life.crosses_region && !forward;
+        if !life.pinned && life.crosses_region {
+            let first = life.first.expect("cross-block definition");
+            let last = life.last.expect("cross-block use");
+            life.pinned = backedges
+                .as_ref()
+                .is_none_or(|ends| ends.get(last).is_some_and(|&end| end > first));
+        }
         if life.pinned {
             life.home = next;
             next += 1;
@@ -2918,6 +2941,33 @@ mod frame_tests {
             div0: TrapKind::DivisionByZero.label(),
         };
         assert_eq!(compact_frame(&mut handler_rows, 2), 2);
+    }
+
+    #[test]
+    fn shares_disjoint_cross_block_lifetimes_around_a_loop() {
+        let before = FIRST_FREE_LABEL;
+        let loop_head = before + 1;
+        let after = loop_head + 1;
+        let mut rows = [
+            Lir::Const { dst: 0, word: 11 },
+            Lir::Jump(before),
+            Lir::Label(before),
+            Lir::StoreIn { src: 0, index: 0 },
+            Lir::Const { dst: 1, word: 1 },
+            Lir::Label(loop_head),
+            Lir::BranchZero {
+                cond: 1,
+                target: loop_head,
+            },
+            Lir::Const { dst: 2, word: 22 },
+            Lir::Jump(after),
+            Lir::Label(after),
+            Lir::StoreIn { src: 2, index: 1 },
+            Lir::Return,
+        ];
+        assert_eq!(compact_frame(&mut rows, 3), 2);
+        assert_eq!(rows[3], Lir::StoreIn { src: 1, index: 0 });
+        assert_eq!(rows[10], Lir::StoreIn { src: 1, index: 1 });
     }
 }
 

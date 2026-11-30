@@ -42,7 +42,7 @@ use @vesper/check-data::input::{Ctx, Reader, read_ctx};
 use @vesper/check-layout::{Layouts, layout_of, layouts_new};
 use @vesper/place-ir::{InstRow, Program, read_program};
 use @vesper/place-ir::codes::{Lit, Op, Pat, Term};
-use @vesper-std/collections::sets::{flat_set_new};
+use @vesper-std/collections::flat_table::{flat_table_new};
 
 const NONE32: u32 = 4294967295;
 pub const NONE: u64 = 18446744073709551615;
@@ -4771,27 +4771,39 @@ fn release_slot(
     }
 }
 
-// Calls preserve the current frame. Other transfers must go forward or
-// leave the function for lexical slot intervals to be sufficient.
-fn has_forward_frame_flow(in rows: ChunkSeq[Lir]) -> bool {
-    let mut seen = flat_set_new[u64]();
+// Each row records one past the latest source of a backedge targeting
+// that row or an earlier one. Local handlers may have implicit backedges.
+fn frame_backedges(in rows: ChunkSeq[Lir]) -> (bool, ChunkSeq[u64]) {
+    let mut labels = flat_table_new[u64, u64]();
+    let mut ends = ChunkSeq::new[u64]();
     for i in 0..rows.len() {
         let r = match rows.try_get(i) {
             Option::Some(r) => r,
             Option::None => continue,
         };
         if r.tag == LIR_LABEL {
-            let _ = seen.insert(r.f1);
-        } else if r.tag == LIR_JUMP && seen.contains(r.f1) {
-            return false;
-        } else if r.tag == LIR_BRANCH_ZERO && seen.contains(r.f2) {
-            return false;
+            let _ = labels.insert(r.f1, i);
+        } else if r.tag == LIR_JUMP || r.tag == LIR_BRANCH_ZERO {
+            let target = if r.tag == LIR_JUMP { r.f1 } else { r.f2 };
+            if let Option::Some(start) = labels.get(target) {
+                if ends.len() == 0 {
+                    ends.resize(rows.len(), 0);
+                }
+                let _ = ends.try_set(start, inc(i));
+            }
         } else if r.tag == LIR_SCOPE && (r.f1 >= FIRST_FREE_LABEL || r.f2 >= FIRST_FREE_LABEL) {
-            // An implicit failure could jump back to its local handler.
-            return false;
+            return (true, ChunkSeq::new[u64]());
         }
     }
-    true
+    let mut latest: u64 = 0;
+    for i in 0..ends.len() {
+        let end = u64_at(in ends, i);
+        if end > latest {
+            latest = end;
+        }
+        let _ = ends.try_set(i, latest);
+    }
+    (false, ends)
 }
 
 fn compact_frame(inout rows: ChunkSeq[Lir], slots: u64) -> u64 {
@@ -4829,18 +4841,26 @@ fn compact_frame(inout rows: ChunkSeq[Lir], slots: u64) -> u64 {
             region = inc(region);
         }
     }
-    let mut forward = false;
+    let mut has_cross_region_value = false;
     for slot in 0..slots {
         let life = slot_lifetime(in lives, slot);
         if !life.pinned && life.crosses_region {
-            forward = has_forward_frame_flow(in rows);
+            has_cross_region_value = true;
             break;
         }
     }
+    let (local_handler, backedges) = if has_cross_region_value {
+        frame_backedges(in rows)
+    } else {
+        (false, ChunkSeq::new[u64]())
+    };
     let mut next: u64 = 0;
     for slot in 0..slots {
         let mut life = slot_lifetime(in lives, slot);
-        if life.pinned || (life.crosses_region && !forward) {
+        if life.pinned
+            || (life.crosses_region
+                && (local_handler || u64_at(in backedges, life.last) > life.first))
+        {
             life.pinned = true;
             life.home = next;
             next = inc(next);
