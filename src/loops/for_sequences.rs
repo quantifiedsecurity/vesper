@@ -195,10 +195,10 @@ impl Checker<'_> {
     /// Rejects a write, `inout` loan or move of a place a `for` iterates.
     pub(super) fn check_loop_borrows(&mut self, p: &Place, span: &Span) -> bool {
         let mut ok = true;
-        for (borrowed, origin) in self.loop_borrows.clone() {
+        for (borrowed, origin) in &self.loop_borrows {
             if borrowed.overlaps(p) {
                 ok = false;
-                self.error(
+                self.diagnostics.push(Diagnostic::new(
                     "E0301",
                     format!(
                         "access to '{}' conflicts with the 'for' loop that iterates '{}'",
@@ -206,9 +206,9 @@ impl Checker<'_> {
                         borrowed.display()
                     ),
                     span.clone(),
-                );
-                self.related(origin, "this loop reads the elements of the place");
-                self.help("A 'for' loop over a sequence reads its length once; its body may read the sequence but not write, lend `inout` or move it. Iterate the indices instead.");
+                )
+                .with_related(origin.clone(), "this loop reads the elements of the place")
+                .with_help("A 'for' loop over a sequence reads its length once; its body may read the sequence but not write, lend `inout` or move it. Iterate the indices instead."));
             }
         }
         ok

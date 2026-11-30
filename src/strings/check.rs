@@ -302,23 +302,23 @@ impl Checker<'_> {
         let mut ok = true;
         // The accessed binding: a nested binding that shadows the source's
         // name is another place.
-        let accessed = env.bindings.get(&p.root).map(|b| b.span.clone());
-        for (source, binding, view, at) in self.view_sources.clone() {
+        let accessed = env.bindings.get(&p.root).map(|b| &b.span);
+        for (source, binding, view, at) in &self.view_sources {
             // The view is live while its binding is in scope, also while a
             // nested block, loop or match arm shadows it (it comes back
             // when the shadow ends): conservatively, a later binding of
             // the same name keeps the loan.
             let live = env
                 .bindings
-                .get(&view)
-                .is_some_and(|b| b.span == at || b.span.start > at.start)
+                .get(view)
+                .is_some_and(|b| &b.span == at || b.span.start > at.start)
                 || self
                     .shadowed
                     .iter()
-                    .any(|frame| frame.get(&view).is_some_and(|b| b.span == at));
-            if live && accessed.as_ref() == Some(&binding) && source.overlaps(p) {
+                    .any(|frame| frame.get(view).is_some_and(|b| &b.span == at));
+            if live && accessed == Some(binding) && source.overlaps(p) {
                 ok = false;
-                self.error(
+                self.diagnostics.push(Diagnostic::new(
                     "E1531",
                     format!(
                         "cannot {} '{}' while the view '{view}' of it is in scope",
@@ -326,9 +326,9 @@ impl Checker<'_> {
                         p.display()
                     ),
                     span.clone(),
-                );
-                self.related(at, "the view is bound here");
-                self.help("A bound view lives until the end of its block; change or move the source after that block, or copy what the view reads.");
+                )
+                .with_related(at.clone(), "the view is bound here")
+                .with_help("A bound view lives until the end of its block; change or move the source after that block, or copy what the view reads."));
             }
         }
         ok

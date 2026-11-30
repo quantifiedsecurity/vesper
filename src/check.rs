@@ -1709,7 +1709,7 @@ impl Checker<'_> {
         span: Span,
         initialize: bool,
     ) -> Type {
-        let Some(b) = env.bindings.get(&p.root).cloned() else {
+        let Some(b) = env.bindings.get(&p.root) else {
             self.error("E0201", format!("unknown binding '{}'", p.root), span);
             return Type::Infer;
         };
@@ -1779,15 +1779,15 @@ impl Checker<'_> {
                 self.diagnostics.push(d);
             }
         }
-        for (loan, mode, origin) in self.loans.clone() {
+        let writes = matches!(usage, Usage::Borrow(Pass::Inout))
+            || (matches!(usage, Usage::Own) && self.mode(&ty) != Mode::Copy);
+        for (loan, mode, origin) in &self.loans {
             let reserved =
-                mode == Pass::Inout && self.reserved_loans.contains(&(origin.start, origin.end));
-            let exclusive = (mode != Pass::In && !reserved)
-                || matches!(usage, Usage::Borrow(Pass::Inout))
-                || (matches!(usage, Usage::Own) && self.mode(&ty) != Mode::Copy);
+                *mode == Pass::Inout && self.reserved_loans.contains(&(origin.start, origin.end));
+            let exclusive = (*mode != Pass::In && !reserved) || writes;
             if exclusive && loan.overlaps(p) {
                 transfer_allowed = false;
-                self.error(
+                self.diagnostics.push(Diagnostic::new(
                     "E0301",
                     format!(
                         "access to '{}' conflicts with active argument loan '{}'",
@@ -1795,21 +1795,16 @@ impl Checker<'_> {
                         loan.display()
                     ),
                     span.clone(),
-                );
-                self.related(origin, "conflicting argument access requested here");
-                self.related(b.span.clone(), "accessed binding introduced here");
-                self.help("An exclusive argument loan cannot overlap another access while the call's arguments are evaluated.");
+                )
+                .with_related(origin.clone(), "conflicting argument access requested here")
+                .with_related(b.span.clone(), "accessed binding introduced here")
+                .with_help("An exclusive argument loan cannot overlap another access while the call's arguments are evaluated."));
             }
         }
-        if (matches!(usage, Usage::Borrow(Pass::Inout))
-            || (matches!(usage, Usage::Own) && self.mode(&ty) != Mode::Copy))
-            && !self.loop_borrows.is_empty()
-            && !self.check_loop_borrows(p, &span)
-        {
+        if writes && !self.loop_borrows.is_empty() && !self.check_loop_borrows(p, &span) {
             transfer_allowed = false;
         }
-        if (matches!(usage, Usage::Borrow(Pass::Inout))
-            || (matches!(usage, Usage::Own) && self.mode(&ty) != Mode::Copy))
+        if writes
             && !self.view_sources.is_empty()
             && !self.check_view_sources(
                 p,
@@ -1824,14 +1819,12 @@ impl Checker<'_> {
         {
             transfer_allowed = false;
         }
-        let writes = matches!(usage, Usage::Borrow(Pass::Inout))
-            || (matches!(usage, Usage::Own) && self.mode(&ty) != Mode::Copy);
-        for (borrowed, origin, lent) in self.match_borrows.clone() {
+        for (borrowed, origin, lent) in &self.match_borrows {
             // An `inout` element view (§13) lends its sequence
             // exclusively: the arms cannot even read it.
-            if (writes || lent == Pass::Inout) && borrowed.overlaps(p) {
+            if (writes || *lent == Pass::Inout) && borrowed.overlaps(p) {
                 transfer_allowed = false;
-                self.error(
+                self.diagnostics.push(Diagnostic::new(
                     "E0301",
                     format!(
                         "access to '{}' conflicts with the borrow of '{}' by an enclosing match",
@@ -1839,13 +1832,13 @@ impl Checker<'_> {
                         borrowed.display()
                     ),
                     span.clone(),
-                );
-                self.related(origin, "this match lends the place to its arms");
-                self.help("The bindings of a match on a borrowed place borrow its payloads; the place cannot be written, lent `inout` or moved until the match ends.");
+                )
+                .with_related(origin.clone(), "this match lends the place to its arms")
+                .with_help("The bindings of a match on a borrowed place borrow its payloads; the place cannot be written, lent `inout` or moved until the match ends."));
             }
         }
         match usage {
-            Usage::Own if self.mode(&ty) != Mode::Copy => {
+            Usage::Own if writes => {
                 if b.pass != Pass::Sink {
                     transfer_allowed = false;
                     self.error(
