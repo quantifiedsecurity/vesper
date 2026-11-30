@@ -342,6 +342,7 @@ const ARM64_FUNCTION_GOT_PAGE: u64 = 8;
 const ARM64_FUNCTION_GOT_LOAD: u64 = 9;
 const X86_FUNCTION_GOT: u64 = 10;
 const WIN64_CALL: u64 = 11;
+const WIN64_FUNCTION_ADDRESS: u64 = 12;
 const LIBCALL_TARGET_BASE: u64 = u32::MAX as u64 + 1;
 const MEMMOVE_LIBCALL: u32 = 0;
 const MEMCPY_LIBCALL: u32 = 1;
@@ -4558,6 +4559,10 @@ fn decode_machine_code(bytes: &[u8], records: &[u8]) -> Option<MachineCode> {
             ),
             WIN64_CALL => (
                 Reloc::X86CallPCRel4,
+                ModuleRelocTarget::user(FUNCTION_NAMESPACE, target),
+            ),
+            WIN64_FUNCTION_ADDRESS => (
+                Reloc::X86PCRel4,
                 ModuleRelocTarget::user(FUNCTION_NAMESPACE, target),
             ),
             RELATIVE_DATA => (

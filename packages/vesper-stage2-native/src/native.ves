@@ -1,5 +1,11 @@
+use @vesper/hybrid-native-backend::coff::{coff_unwind};
+use @vesper/hybrid-native-backend::scalar::{
+    encode_windows_function, WINDOWS_ABI, FLOAT_STACK_ARGUMENT
+};
+use @vesper/hybrid-native-backend::x86_64::{WIN64_ARGUMENTS};
+use self::float_literal::{binary32_literal_bits};
 use self::integer_bounds::{
-    IntegerBounds, low_bits_mask, sign_bit, bounds_include, arithmetic_bounds
+    IntegerBounds, conversion_fits, low_bits_mask, sign_bit, bounds_include, arithmetic_bounds
 };
 use self::call_graph::{
     ArithmeticExit, ArithmeticFault, CallGraph, CallTarget, ClauseCaptures, FailExit, NativeImport,
@@ -136,20 +142,6 @@ const WRAPPING_CONVERSION_PREFIX: Str = "wrapping_";
 const WIDEN_CONVERSION_PREFIX: Str = "widen_";
 const NARROW_CONVERSION_PREFIX: Str = "narrow_";
 const INTEGER_BOUND_DEPTH: u64 = 3;
-const F64_FRACTION_BITS: u64 = 52;
-const F32_FRACTION_BITS: u64 = 23;
-const F64_EXPONENT_MASK: u64 = 2047;
-const F32_EXPONENT_MASK: u64 = 255;
-const F64_EXPONENT_BIAS: u64 = 1023;
-const F32_EXPONENT_BIAS: u64 = 127;
-const F64_TO_F32_BIAS: u64 = F64_EXPONENT_BIAS - F32_EXPONENT_BIAS;
-// Binary64 biased exponents at binary32's normal, half-subnormal, and overflow boundaries.
-const F32_MIN_NORMAL_F64_EXPONENT: u64 = 897;
-const F32_HALF_SUBNORMAL_F64_EXPONENT: u64 = 873;
-const F32_OVERFLOW_F64_EXPONENT: u64 = 1151;
-const F32_DISCARDED_BITS: u64 = F64_FRACTION_BITS - F32_FRACTION_BITS;
-const F32_INFINITY_BITS: u64 = F32_EXPONENT_MASK << F32_FRACTION_BITS;
-const F32_NAN_QUIET_BIT: u64 = 1 << (F32_FRACTION_BITS - 1);
 
 enum Assignment: _ {
     Unsupported = 0,
@@ -199,6 +191,7 @@ struct Function {
     integer_registers: u64,
     aarch64: bool,
     arm_darwin_export: bool,
+    windows: bool,
     arguments: u64,
     gp_arguments: u64,
     incoming_stack_arguments: u64,
@@ -1473,6 +1466,7 @@ fn scalar_argument(in low: L, at: u64, kind: u8, block: u64, inout m: Function) 
 }
 
 struct CallArguments {
+    widths: ChunkSeq[u64],
     integers: ChunkSeq[u64],
     floats: ChunkSeq[u64],
     stack: ChunkSeq[u64],
@@ -1481,12 +1475,18 @@ struct CallArguments {
 impl CallArguments {
     fn new() -> CallArguments {
         CallArguments {
+            widths: ChunkSeq::new[u64](),
             integers: ChunkSeq::new[u64](),
             floats: ChunkSeq::new[u64](),
             stack: ChunkSeq::new[u64]()
         }
     }
     fn push(inout self, value: u64, float_width: u64, inout m: Function) {
+        if m.windows {
+            self.integers.push(value);
+            self.widths.push(float_width);
+            return;
+        }
         if float_width != 0 {
             if self.floats.len() < XMM_ARGUMENTS {
                 self.floats.push(value);
@@ -1500,6 +1500,29 @@ impl CallArguments {
         }
     }
     fn call(inout self, target: u64, result: u8, indirect: bool, inout m: Function) -> u64 {
+        let op = if result == ScalarKind::Unit || is_aggregate(result) {
+            CALL_VOID
+        } else if is_float(result) {
+            CALL_FLOAT
+        } else {
+            CALL
+        };
+        if m.windows {
+            for i in 0..self.integers.len() {
+                let _ = m.record(
+                    CALL_ARGUMENT,
+                    self.integers.try_get(i).unwrap_or(NO_VALUE),
+                    0,
+                    self.widths.try_get(i).unwrap_or(0)
+                );
+            }
+            return m.record(
+                op,
+                target,
+                self.integers.len(),
+                if indirect { INDIRECT_CALL } else { 0 }
+            );
+        }
         // Operand loads must precede the contiguous call argument records.
         if m.aarch64 {
             for i in 0..self.stack.len() {
@@ -1527,13 +1550,6 @@ impl CallArguments {
         for i in 0..self.floats.len() {
             let _ = m.record(CALL_ARGUMENT, self.floats.try_get(i).unwrap_or(NO_VALUE), 0, 0);
         }
-        let op = if result == ScalarKind::Unit || is_aggregate(result) {
-            CALL_VOID
-        } else if is_float(result) {
-            CALL_FLOAT
-        } else {
-            CALL
-        };
         let layout = if m.aarch64 {
             aarch64_call_layout(self.floats.len(), self.stack.len())
         } else {
@@ -1728,7 +1744,7 @@ fn lower_call(
     let mut result_pointer = NO_VALUE;
     if aggregate {
         result_pointer = m.record(STACK_ADDRESS, HOME_SLOT, buffer, 0);
-        arguments.integers.push(result_pointer);
+        arguments.push(result_pointer, 0, inout m);
     }
     let forwards_operation = !indirect
         && m.operation.is_some()
@@ -3728,43 +3744,6 @@ fn literal_bits(in low: L, at: u64, kind: u8) -> Option[u64] {
     Option::Some(bits & mask)
 }
 
-// Place IR stores the parsed binary64 bits. Round those bits to binary32
-// without depending on floating-point instructions in the bootstrap compiler.
-fn binary32_literal_bits(bits: u64) -> u64 {
-    let sign = (bits >> (QWORD_BITS - 1)) << (DWORD_BITS - 1);
-    let exponent = (bits >> F64_FRACTION_BITS) & F64_EXPONENT_MASK;
-    let fraction = bits & low_bits_mask(F64_FRACTION_BITS);
-    if exponent == F64_EXPONENT_MASK && fraction != 0 {
-        let payload = wrapping_shr_u64(fraction, wrapping_u32(F32_DISCARDED_BITS));
-        return sign | F32_INFINITY_BITS | F32_NAN_QUIET_BIT | payload;
-    }
-    if exponent >= F32_OVERFLOW_F64_EXPONENT {
-        return sign | F32_INFINITY_BITS;
-    }
-    if exponent < F32_HALF_SUBNORMAL_F64_EXPONENT {
-        return sign;
-    }
-    let (base, significand, shift) = if exponent >= F32_MIN_NORMAL_F64_EXPONENT {
-        (wrapping_sub(exponent, F64_TO_F32_BIAS) << F32_FRACTION_BITS, fraction, F32_DISCARDED_BITS)
-    } else {
-        (
-            0,
-            fraction | (1 << F64_FRACTION_BITS),
-            add(F32_DISCARDED_BITS, wrapping_sub(F32_MIN_NORMAL_F64_EXPONENT, exponent))
-        )
-    };
-    let kept = wrapping_shr_u64(significand, wrapping_u32(shift));
-    let discarded = significand & low_bits_mask(shift);
-    let half = sign_bit(shift);
-    let rounded = if discarded > half || (discarded == half && (kept & 1) != 0) {
-        inc(kept)
-    } else {
-        kept
-    };
-    // Carry out of the fraction rounds into the adjacent exponent.
-    sign | add(base, rounded)
-}
-
 fn lower_literal(in low: L, at: u64, kind: u8, inout m: Function) -> u64 {
     if is_float(kind)
         && low.program.op(at) == Lit::Float
@@ -3799,20 +3778,6 @@ fn conversion_spells(in low: L, op: u32, target: u32, in prefix: Slice[u8]) -> b
     true
 }
 
-fn conversion_fits(bits: u64, signed: bool, from: u64, target_signed: bool, to: u64) -> bool {
-    if signed && (bits & sign_bit(from)) != 0 {
-        let magnitude = wrapping_sub(0, bits) & low_bits_mask(from);
-        target_signed && magnitude <= sign_bit(to)
-    } else {
-        let max = if target_signed {
-            wrapping_sub(sign_bit(to), 1)
-        } else {
-            low_bits_mask(to)
-        };
-        bits <= max
-    }
-}
-
 copy struct FloatOperands {
     first: u64,
     second: u64,
@@ -3822,6 +3787,7 @@ copy struct FloatOperands {
 fn lower_float_import(
     imported: u64,
     count: u64,
+    kind: u8,
     args: FloatOperands,
     inout m: Function,
     inout graph: CallGraph
@@ -3837,14 +3803,16 @@ fn lower_float_import(
     if target == NO_VALUE {
         return NO_VALUE;
     }
-    let _ = m.record(CALL_ARGUMENT, args.first, 0, 0);
+    let mut arguments = CallArguments::new();
+    let width = abi_width(kind);
+    arguments.push(args.first, width, inout m);
     if count >= BINARY_FLOAT_ARGUMENTS {
-        let _ = m.record(CALL_ARGUMENT, args.second, 0, 0);
+        arguments.push(args.second, width, inout m);
     }
     if count == FUSED_FLOAT_ARGUMENTS {
-        let _ = m.record(CALL_ARGUMENT, args.third, 0, 0);
+        arguments.push(args.third, width, inout m);
     }
-    m.record(CALL_FLOAT, target, count, count)
+    arguments.call(target, kind, false, inout m)
 }
 
 fn lower_float_remainder(
@@ -3860,7 +3828,7 @@ fn lower_float_remainder(
         NativeImport::Fmod
     };
     let args = FloatOperands { first: lhs, second: rhs, third: NO_VALUE };
-    lower_float_import(imported, BINARY_FLOAT_ARGUMENTS, args, inout m, inout graph)
+    lower_float_import(imported, BINARY_FLOAT_ARGUMENTS, kind, args, inout m, inout graph)
 }
 
 fn lower_float_math(
@@ -3909,7 +3877,7 @@ fn lower_float_math(
         },
         _ => NativeImport::None,
     };
-    lower_float_import(imported, math_arity(op), args, inout m, inout graph)
+    lower_float_import(imported, math_arity(op), kind, args, inout m, inout graph)
 }
 
 fn lower_float_unary(
@@ -6948,7 +6916,19 @@ fn lower_entry(in low: L, inout m: Function) -> bool {
     let mut fp: u64 = 0;
     for arg in 0..m.arguments {
         let kind = m.value_kind(arg);
-        if fp < XMM_ARGUMENTS && !m.is_inout(arg) && is_float(kind) {
+        if m.windows && !m.is_inout(arg) && is_float(kind) {
+            let position = add(wrapping_sub(m.gp_arguments, m.arguments), arg);
+            let op = if position < WIN64_ARGUMENTS {
+                FLOAT_ARGUMENT
+            } else {
+                FLOAT_STACK_ARGUMENT
+            };
+            let value = m.record(op, position, 0, abi_width(kind));
+            if fp == 0 {
+                float_start = value;
+            }
+            fp = inc(fp);
+        } else if fp < XMM_ARGUMENTS && !m.is_inout(arg) && is_float(kind) {
             let value = m.record(FLOAT_ARGUMENT, fp, 0, abi_width(kind));
             if fp == 0 {
                 float_start = value;
@@ -7034,7 +7014,17 @@ fn lower_entry(in low: L, inout m: Function) -> bool {
         let kind = m.value_kind(arg);
         let inout_arg = m.is_inout(arg);
         let floating = !inout_arg && is_float(kind);
-        let cell = if floating && float_index < XMM_ARGUMENTS {
+        let cell = if m.windows {
+            let position = gp;
+            gp = inc(gp);
+            if floating {
+                let value = add(float_start, float_index);
+                float_index = inc(float_index);
+                value
+            } else {
+                position
+            }
+        } else if floating && float_index < XMM_ARGUMENTS {
             let cell = add(float_start, float_index);
             float_index = inc(float_index);
             cell
@@ -7090,15 +7080,19 @@ fn lower_function(
     handler: Option[FailExit],
     operation: Option[TailOperation],
     continuation_return: u64,
-    aarch64: bool,
-    arm_darwin: bool,
-    arm_darwin_export: bool,
+    target_format: u8,
+    exported: bool,
     inout graph: CallGraph,
-    inout calls: ChunkSeq[u64]
+    inout calls: ChunkSeq[u64],
+    inout unwind: ChunkSeq[u8]
 ) -> ChunkSeq[u8] {
     if row.bc == 0 {
         return ChunkSeq::new[u8]();
     }
+    let arm_darwin = target_format == NativeTarget::ArmMachO;
+    let aarch64 = arm_darwin || target_format == NativeTarget::ArmElf;
+    let arm_darwin_export = arm_darwin && exported;
+    let windows = target_format == NativeTarget::WinCoff;
     let result = scalar_kind(in low, f.result);
     if arm_darwin_export && result == ScalarKind::Function {
         return ChunkSeq::new[u8]();
@@ -7112,6 +7106,7 @@ fn lower_function(
     let mut m = Function {
         aarch64: aarch64,
         arm_darwin_export: arm_darwin_export,
+        windows: windows,
         integer_registers: if aarch64 {
             AARCH64_ARGUMENTS
         } else {
@@ -7173,7 +7168,7 @@ fn lower_function(
         }
         m.parameters.push(kind);
         m.inout_parameters.push(param.pass == TyPass::Inout);
-        if param.pass == TyPass::Inout || !is_float(kind) {
+        if windows || param.pass == TyPass::Inout || !is_float(kind) {
             m.gp_arguments = inc(m.gp_arguments);
         } else {
             floats = inc(floats);
@@ -7199,7 +7194,13 @@ fn lower_function(
     if !plan_blocks(in low, row, inout m) || !plan_homes(in low, f, row, inout m) {
         return ChunkSeq::new[u8]();
     }
-    m.words.push(m.gp_arguments);
+    m.words.push(
+        if windows {
+            m.gp_arguments | WINDOWS_ABI
+        } else {
+            m.gp_arguments
+        }
+    );
     m.words.push(NO_VALUE);
     let mut frame_bytes = if operation_environment {
         add(m.environment_home(), HOME_BYTES)
@@ -7256,7 +7257,9 @@ fn lower_function(
             return ChunkSeq::new[u8]();
         }
     }
-    if aarch64 {
+    if windows {
+        encode_windows_function(in m.words.as_slice(), inout calls, inout unwind)
+    } else if aarch64 {
         encode_aarch64(in m.words.as_slice(), true, arm_darwin, inout calls)
     } else {
         encode_block(in m.words.as_slice(), true, inout calls)
@@ -7287,6 +7290,7 @@ pub enum NativeTarget: _ {
     ArmElf = 1,
     X86MachO = 2,
     ArmMachO = 3,
+    WinCoff = 4,
 }
 
 pub fn compile_object(
@@ -7323,11 +7327,14 @@ pub fn compile_object(
         let _ = graph.indices.try_set(entry_index, NO_VALUE);
     }
     let mut object = text_object(aarch64);
+    let mut coff = coff_unwind();
     let mut symbol: u64 = 0;
     loop {
         let target = match graph.pending.try_get(symbol) {
             Option::Some(next) => next,
-            Option::None => return if arm_darwin || target_format == NativeTarget::X86MachO {
+            Option::None => return if target_format == NativeTarget::WinCoff {
+                coff.write(in object)
+            } else if arm_darwin || target_format == NativeTarget::X86MachO {
                 write_text(in object)
             } else {
                 object.write()
@@ -7352,6 +7359,7 @@ pub fn compile_object(
         }
         let row = low.program.function(wrapping_sub(w(row_number), 1));
         let mut calls = ChunkSeq::new[u64]();
+        let mut unwind = ChunkSeq::new[u8]();
         let code = lower_function(
             in low,
             f,
@@ -7359,11 +7367,11 @@ pub fn compile_object(
             target.handler,
             target.operation,
             target.continuation_return,
-            aarch64,
-            arm_darwin,
-            arm_darwin && symbol == 0,
+            target_format,
+            symbol == 0,
             inout graph,
-            inout calls
+            inout calls,
+            inout unwind
         );
         let mut spelling = ChunkSeq::new[u8]();
         if symbol == 0 {
@@ -7388,6 +7396,9 @@ pub fn compile_object(
             symbol == 0
         ) {
             return ChunkSeq::new[u8]();
+        }
+        if unwind.len() != 0 {
+            coff.add(symbol, code.len(), in unwind.as_slice());
         }
         symbol = inc(symbol);
     }

@@ -1,6 +1,11 @@
 use @vesper/codegen-freestanding::util::{grow, push16, push32, put32};
 use self::object_bytes::{fits, pad_to, valid_name};
 use self::scalar::{align_up, word_at};
+use self::elf::{
+    TextObject, EXPORTED, UNDEFINED, PLT32, RELOC_WORDS as TEXT_RELOC_WORDS,
+    RELOC_OFFSET as TEXT_RELOC_OFFSET, RELOC_SYMBOL as TEXT_RELOC_SYMBOL,
+    RELOC_KIND as TEXT_RELOC_KIND
+};
 
 // Header: (section count, symbol count, relocation count, characteristics).
 // Sections: (name offset, name length, data offset, size, characteristics).
@@ -69,6 +74,212 @@ const SECREL: u64 = 11;
 const U16_BYTES: u64 = 2;
 const U32_BYTES: u64 = 4;
 const U64_BYTES: u64 = 8;
+
+const CODE: Str = ".text";
+const FUNCTION_TABLE: Str = ".pdata";
+const UNWIND_DATA: Str = ".xdata";
+const CODE_NUMBER: u64 = 1;
+const FUNCTION_TABLE_NUMBER: u64 = 2;
+const UNWIND_DATA_NUMBER: u64 = 3;
+const SCN_CODE: u64 = 0x20;
+const SCN_INITIALIZED_DATA: u64 = 0x40;
+const SCN_ALIGN_4: u64 = 0x00300000;
+const SCN_EXECUTE: u64 = 0x20000000;
+const SCN_READ: u64 = 0x40000000;
+const FUNCTION_TYPE: u64 = 0x20;
+const STORAGE_EXTERNAL: u64 = 2;
+const STORAGE_STATIC: u64 = 3;
+const RUNTIME_FUNCTION_FIELDS: u64 = 3;
+
+pub struct CoffUnwind {
+    info: ChunkSeq[u8],
+    table: ChunkSeq[u8],
+    targets: ChunkSeq[u64],
+}
+
+pub fn coff_unwind() -> CoffUnwind {
+    CoffUnwind {
+        info: ChunkSeq::new[u8](),
+        table: ChunkSeq::new[u8](),
+        targets: ChunkSeq::new[u64]()
+    }
+}
+
+fn request_section(
+    inout words: ChunkSeq[u64],
+    inout bytes: ChunkSeq[u8],
+    in name: Str,
+    in data: Slice[u8],
+    flags: u64
+) {
+    words.push(bytes.len());
+    words.push(name.len());
+    bytes.extend(in name.as_bytes());
+    words.push(bytes.len());
+    words.push(data.len());
+    words.push(flags);
+    bytes.extend(in data);
+}
+
+fn request_symbol(
+    inout words: ChunkSeq[u64],
+    name: u64,
+    len: u64,
+    offset: u64,
+    section: u64,
+    ty: u64,
+    storage: u64
+) {
+    words.push(name);
+    words.push(len);
+    words.push(offset);
+    words.push(section);
+    words.push(ty);
+    words.push(storage);
+    words.push(0);
+    words.push(0);
+}
+
+fn request_relocation(inout words: ChunkSeq[u64], section: u64, at: u64, target: u64, ty: u64) {
+    words.push(wrapping_sub(section, 1));
+    words.push(at);
+    words.push(target);
+    words.push(ty);
+}
+
+impl CoffUnwind {
+    pub fn add(inout self, symbol: u64, code_size: u64, in unwind: Slice[u8]) {
+        self.targets.push(symbol);
+        let offset = align_up(self.info.len(), U32_BYTES);
+        pad_to(inout self.info, offset);
+        push32(inout self.table, 0);
+        push32(inout self.table, wrapping_u32(code_size));
+        push32(inout self.table, wrapping_u32(offset));
+        self.info.extend(in unwind);
+    }
+
+    pub fn write(in self, in object: TextObject) -> ChunkSeq[u8] {
+        let has_unwind = self.targets.len() != 0;
+        let mut words = ChunkSeq::new[u64]();
+        let mut bytes = ChunkSeq::new[u8]();
+        let text_relocs = object.relocations.len() / TEXT_RELOC_WORDS;
+        let unwind_symbol = object.symbols.len();
+        words.push(
+            if has_unwind {
+                UNWIND_DATA_NUMBER
+            } else {
+                CODE_NUMBER
+            }
+        );
+        words.push(
+            if has_unwind {
+                wrapping_add(unwind_symbol, 1)
+            } else {
+                unwind_symbol
+            }
+        );
+        words.push(wrapping_add(
+            text_relocs,
+            wrapping_mul(self.targets.len(), RUNTIME_FUNCTION_FIELDS)
+        ));
+        words.push(0);
+        request_section(
+            inout words,
+            inout bytes,
+            in CODE,
+            in object.text.as_slice(),
+            SCN_CODE | SCN_ALIGN_4 | SCN_READ | SCN_EXECUTE
+        );
+        if has_unwind {
+            let flags = SCN_INITIALIZED_DATA | SCN_ALIGN_4 | SCN_READ;
+            request_section(
+                inout words,
+                inout bytes,
+                in FUNCTION_TABLE,
+                in self.table.as_slice(),
+                flags
+            );
+            request_section(
+                inout words,
+                inout bytes,
+                in UNWIND_DATA,
+                in self.info.as_slice(),
+                flags
+            );
+        }
+        let names = bytes.len();
+        bytes.extend(in object.names.as_slice());
+        for id in 0..object.symbols.len() {
+            let symbol = match object.symbols.try_get(id) {
+                Option::Some(s) => s,
+                Option::None => return ChunkSeq::new[u8](),
+            };
+            request_symbol(
+                inout words,
+                wrapping_add(names, symbol.name),
+                symbol.name_length,
+                symbol.offset,
+                if symbol.linkage == UNDEFINED {
+                    0
+                } else {
+                    CODE_NUMBER
+                },
+                FUNCTION_TYPE,
+                if symbol.linkage == EXPORTED || symbol.linkage == UNDEFINED {
+                    STORAGE_EXTERNAL
+                } else {
+                    STORAGE_STATIC
+                }
+            );
+        }
+        if has_unwind {
+            let name = bytes.len();
+            bytes.extend(in UNWIND_DATA.as_bytes());
+            request_symbol(
+                inout words,
+                name,
+                UNWIND_DATA.len(),
+                0,
+                UNWIND_DATA_NUMBER,
+                0,
+                STORAGE_STATIC
+            );
+        }
+        for i in 0..text_relocs {
+            let at = wrapping_mul(i, TEXT_RELOC_WORDS);
+            let relocations = object.relocations.as_slice();
+            if field(in relocations, at, TEXT_RELOC_KIND) != PLT32 {
+                return ChunkSeq::new[u8]();
+            }
+            request_relocation(
+                inout words,
+                CODE_NUMBER,
+                field(in relocations, at, TEXT_RELOC_OFFSET),
+                field(in relocations, at, TEXT_RELOC_SYMBOL),
+                REL32
+            );
+        }
+        for row in 0..self.targets.len() {
+            let symbol = self.targets.try_get(row).unwrap_or(object.symbols.len());
+            for column in 0..RUNTIME_FUNCTION_FIELDS {
+                let cell = wrapping_add(wrapping_mul(row, RUNTIME_FUNCTION_FIELDS), column);
+                let target = if column == wrapping_sub(RUNTIME_FUNCTION_FIELDS, 1) {
+                    unwind_symbol
+                } else {
+                    symbol
+                };
+                request_relocation(
+                    inout words,
+                    FUNCTION_TABLE_NUMBER,
+                    wrapping_mul(cell, U32_BYTES),
+                    target,
+                    ADDR32NB
+                );
+            }
+        }
+        write_coff(in words.as_slice(), in bytes.as_slice())
+    }
+}
 
 fn field(in words: Slice[u64], record: u64, index: u64) -> u64 {
     word_at(in words, wrapping_add(record, index))

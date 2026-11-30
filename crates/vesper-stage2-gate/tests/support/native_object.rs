@@ -1,5 +1,5 @@
 //! Stage 2 builds @vesper/stage2-native and checks the architecture,
-//! symbols and relocations of its ELF and Mach-O objects. A C caller
+//! symbols and relocations of its ELF, Mach-O, and COFF objects. A C caller
 //! links and exercises the x86-64 Linux entries (SH7, #2209).
 use super::support::*;
 use std::path::Path;
@@ -806,6 +806,34 @@ pub fn check_stage2_native_object(stage2: &Compiler, dir: &Path) {
                 }
         }));
     }
+    let windows_target = "x86_64-pc-windows-msvc";
+    assert_eq!(compile_with(&["calls", "--target", windows_target]), 0);
+    let coff_bytes = std::fs::read(&object).unwrap();
+    let coff = object::File::parse(coff_bytes.as_slice()).unwrap();
+    assert_eq!(coff.format(), object::BinaryFormat::Coff);
+    assert_eq!(coff.architecture(), object::Architecture::X86_64);
+    assert!(coff.symbol_by_name("calls").unwrap().is_global());
+    let text = coff.section_by_name(".text").unwrap();
+    assert_eq!(text.relocations().count(), 4);
+    assert!(text.relocations().all(|(_, reloc)| reloc.flags()
+        == object::RelocationFlags::Coff {
+            typ: object::pe::IMAGE_REL_AMD64_REL32
+        }));
+    let pdata = coff.section_by_name(".pdata").unwrap();
+    assert_eq!(pdata.relocations().count(), 6);
+    assert!(pdata.relocations().all(|(_, reloc)| reloc.flags()
+        == object::RelocationFlags::Coff {
+            typ: object::pe::IMAGE_REL_AMD64_ADDR32NB
+        }));
+    assert!(coff.section_by_name(".xdata").unwrap().size() > 0);
+    assert_eq!(
+        compile_with(&["mixed_stack_call", "--target", windows_target]),
+        0
+    );
+    assert_eq!(
+        compile_with(&["apply_callback", "--target", windows_target]),
+        0
+    );
     assert_eq!(
         compile("stack_args"),
         0,
