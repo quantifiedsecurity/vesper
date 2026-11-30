@@ -1,0 +1,396 @@
+// Ground matching for explicit universal Horn assumptions. Only terms and
+// equality atoms already in the VC can be used. The trigger must bind every
+// variable; search exhaustion or an unavailable ground term is inconclusive.
+use @vesper/cert::quantified::{Schema, Instance, valid_schema, valid_terms, check_instance, check};
+use @vesper/cert::theory::{Terms, Refutation};
+use self::cdcl::{begin, solve, assume_clause, SAT, UNSAT};
+use self::dpll::LITERAL_RADIX;
+
+pub struct Witness {
+    pub instances: ChunkSeq[Instance],
+    pub proof: Refutation
+}
+
+fn at(in xs: ChunkSeq[u64], i: u64) -> u64 {
+    xs.try_get(i).unwrap_or(0)
+}
+fn spend(inout left: u64) -> bool {
+    if left == 0 {
+        return false;
+    }
+    left = wrapping_sub(left, 1);
+    true
+}
+
+fn match_head(in t: Terms, in sorts: ChunkSeq[u64], in s: Schema, p: u64, g: u64) -> bool {
+    at(in s.sorts, p) == at(in sorts, g)
+        && at(in s.symbols, p) == at(in t.symbols, g)
+        && wrapping_sub(at(in s.offsets, wrapping_add(p, 1)), at(in s.offsets, p))
+            == wrapping_sub(at(in t.offsets, wrapping_add(g, 1)), at(in t.offsets, g))
+}
+
+fn ground_image(
+    in t: Terms,
+    in sorts: ChunkSeq[u64],
+    in s: Schema,
+    ground: u64,
+    inout remaining: u64
+) -> Option[ChunkSeq[u64]] {
+    // Charge initialization before allocating a candidate image.
+    if s.sorts.len() > remaining {
+        return Option::None;
+    }
+    remaining = wrapping_sub(remaining, s.sorts.len());
+    let missing = sorts.len();
+    let mut image = ChunkSeq::new[u64]();
+    image.resize(s.sorts.len(), missing);
+    let ok = image.try_set(s.trigger, ground);
+    // Parents precede their children on this descending pass, so repeated
+    // pattern nodes must select the exact same ground term.
+    let mut n = wrapping_add(s.trigger, 1);
+    while n > 0 {
+        if !spend(inout remaining) {
+            return Option::None;
+        }
+        n = wrapping_sub(n, 1);
+        let g = at(in image, n);
+        if g == missing {
+            continue;
+        }
+        if at(in s.sorts, n) != at(in sorts, g) {
+            return Option::None;
+        }
+        if n < s.variables {
+            continue;
+        }
+        if !match_head(in t, in sorts, in s, n, g) {
+            return Option::None;
+        }
+        let start = at(in s.offsets, n);
+        for j in start..at(in s.offsets, wrapping_add(n, 1)) {
+            if !spend(inout remaining) {
+                return Option::None;
+            }
+            let c = at(in s.children, j);
+            let target = at(
+                in t.children,
+                wrapping_add(at(in t.offsets, g), wrapping_sub(j, start))
+            );
+            if at(in image, c) != missing && at(in image, c) != target {
+                return Option::None;
+            }
+            let ok = image.try_set(c, target);
+        }
+    }
+    // Reconstruct any other pattern applications from their ground children.
+    for p in 0..s.sorts.len() {
+        if !spend(inout remaining) {
+            return Option::None;
+        }
+        if at(in image, p) != missing {
+            continue;
+        }
+        if p < s.variables {
+            return Option::None;
+        }
+        for g in 0..sorts.len() {
+            if !spend(inout remaining) {
+                return Option::None;
+            }
+            if !match_head(in t, in sorts, in s, p, g) {
+                continue;
+            }
+            let start = at(in s.offsets, p);
+            let mut matches = true;
+            for j in start..at(in s.offsets, wrapping_add(p, 1)) {
+                if !spend(inout remaining) {
+                    return Option::None;
+                }
+                let c = at(in s.children, j);
+                if at(in image, c)
+                    != at(in t.children, wrapping_add(at(in t.offsets, g), wrapping_sub(j, start)))
+                {
+                    matches = false;
+                    break;
+                }
+            }
+            if matches {
+                let ok = image.try_set(p, g);
+                break;
+            }
+        }
+        if at(in image, p) == missing {
+            return Option::None;
+        }
+    }
+    Option::Some(image)
+}
+
+fn violated_clause(
+    in t: Terms,
+    in s: Schema,
+    in image: ChunkSeq[u64],
+    in model: ChunkSeq[u64],
+    inout remaining: u64
+) -> Option[ChunkSeq[u64]] {
+    let mut clause = ChunkSeq::new[u64]();
+    for i in 0..s.left.len() {
+        let a = at(in image, at(in s.left, i));
+        let b = at(in image, at(in s.right, i));
+        let premise = wrapping_add(i, 1) < s.left.len();
+        let mut found = false;
+        for atom in 0..t.atom_left.len() {
+            if !spend(inout remaining) {
+                return Option::None;
+            }
+            if at(in t.atom_left, atom) == a
+                && at(in t.atom_right, atom) == b
+                && (at(in model, atom) == 1) == premise
+            {
+                clause.push(wrapping_add(
+                    wrapping_mul(wrapping_add(atom, 1), LITERAL_RADIX),
+                    if premise { 1 } else { 0 }
+                ));
+                found = true;
+                break;
+            }
+        }
+        if !found {
+            return Option::None;
+        }
+    }
+    Option::Some(clause)
+}
+
+fn next_instance(
+    in t: Terms,
+    in sorts: ChunkSeq[u64],
+    in axioms: ChunkSeq[Schema],
+    in model: ChunkSeq[u64],
+    inout remaining: u64
+) -> Option[Instance] {
+    for i in 0..axioms.len() {
+        match axioms.try_get(i) {
+            Option::Some(s) => {
+                for g in 0..sorts.len() {
+                    if !spend(inout remaining) {
+                        return Option::None;
+                    }
+                    let image = match ground_image(in t, in sorts, in s, g, inout remaining) {
+                        Option::Some(v) => v,
+                        Option::None => continue,
+                    };
+                    let clause = match violated_clause(
+                        in t,
+                        in s,
+                        in image,
+                        in model,
+                        inout remaining
+                    ) {
+                        Option::Some(v) => v,
+                        Option::None => continue,
+                    };
+                    let instance = Instance { axiom: i, image: image, clause: clause };
+                    if check_instance(in t, in sorts, in s, in instance) {
+                        return Option::Some(instance);
+                    }
+                }
+            },
+            Option::None => return Option::None,
+        }
+    }
+    Option::None
+}
+
+pub fn refute(
+    in input: ChunkSeq[u64],
+    in offsets: ChunkSeq[u64],
+    in t: Terms,
+    in sorts: ChunkSeq[u64],
+    in axioms: ChunkSeq[Schema],
+    instance_limit: u64,
+    match_budget: u64,
+    search_budget: u64
+) -> Option[Witness] {
+    if !valid_terms(in t, in sorts) {
+        return Option::None;
+    }
+    for i in 0..axioms.len() {
+        match axioms.try_get(i) {
+            Option::Some(s) => if !valid_schema(in s) {
+                return Option::None;
+            },
+            Option::None => return Option::None,
+        }
+    }
+    let mut session = match begin(in input, in offsets, t.atom_left.len()) {
+        Option::Some(v) => v,
+        Option::None => return Option::None,
+    };
+    let mut instances = ChunkSeq::new[Instance]();
+    let mut remaining = match_budget;
+    loop {
+        let out = solve(inout session, search_budget);
+        if out.status == UNSAT {
+            let p = match out.proof {
+                Option::Some(v) => v,
+                Option::None => return Option::None,
+            };
+            let proof = Refutation {
+                literals: p.literals,
+                offsets: p.offsets,
+                hints: p.hints,
+                hint_offsets: p.hint_offsets
+            };
+            if !check(in input, in offsets, in t, in sorts, in axioms, in instances, in proof) {
+                return Option::None;
+            }
+            return Option::Some(Witness { instances: instances, proof: proof });
+        }
+        if out.status != SAT || instance_limit <= instances.len() {
+            return Option::None;
+        }
+        let instance = match next_instance(
+            in t,
+            in sorts,
+            in axioms,
+            in out.model,
+            inout remaining
+        ) {
+            Option::Some(v) => v,
+            Option::None => return Option::None,
+        };
+        if !assume_clause(inout session, in instance.clause) {
+            return Option::None;
+        }
+        instances.push(instance);
+    }
+}
+
+test {
+    fn two(a: u64, b: u64) -> ChunkSeq[u64] {
+        let mut xs = ChunkSeq::new[u64]();
+        xs.push(a);
+        xs.push(b);
+        xs
+    }
+    fn one(a: u64) -> ChunkSeq[u64] {
+        let mut xs = ChunkSeq::new[u64]();
+        xs.push(a);
+        xs
+    }
+    fn terms() -> Terms {
+        let mut offsets = two(0, 0);
+        offsets.push(1);
+        Terms {
+            symbols: two(10, 20),
+            offsets: offsets,
+            children: one(0),
+            atom_left: one(1),
+            atom_right: one(0)
+        }
+    }
+    fn universal() -> Schema {
+        let mut offsets = two(0, 0);
+        offsets.push(1);
+        Schema {
+            variables: 1,
+            symbols: two(0, 20),
+            sorts: two(1, 1),
+            offsets: offsets,
+            children: one(0),
+            left: one(1),
+            right: one(0),
+            trigger: 1
+        }
+    }
+    fn test_checked_trigger_refutes_negated_instance() -> bool {
+        // t0=a, t1=f(a), atom 1 is f(a)=a. The sole original universal
+        // assumption is forall x. f(x)=x with trigger f(x).
+        let mut t = terms();
+        let sorts = two(1, 1);
+        let mut axioms = ChunkSeq::new[Schema]();
+        axioms.push(universal());
+        let input = one(3);
+        let ends = two(0, 1);
+        let witness = match refute(in input, in ends, in t, in sorts, in axioms, 1, 128, 128) {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
+        if witness.instances.len() != 1
+            || !check(
+                in input,
+                in ends,
+                in t,
+                in sorts,
+                in axioms,
+                in witness.instances,
+                in witness.proof
+            )
+        {
+            return false;
+        }
+        let ok = t.atom_right.try_set(0, 1);
+        if check(
+            in input,
+            in ends,
+            in t,
+            in sorts,
+            in axioms,
+            in witness.instances,
+            in witness.proof
+        ) {
+            return false;
+        }
+        let ok = t.atom_right.try_set(0, 0);
+        axioms.truncate(0);
+        !check(in input, in ends, in t, in sorts, in axioms, in witness.instances, in witness.proof)
+    }
+    fn test_horn_premises_keep_their_polarity() -> bool {
+        // forall x. x=x implies f(x)=x. The proof must include the
+        // negative occurrence of the premise and the positive conclusion.
+        let mut t = terms();
+        t.atom_left.push(0);
+        t.atom_right.push(0);
+        let sorts = two(1, 1);
+        let mut s = universal();
+        s.left = two(0, 1);
+        s.right = two(0, 0);
+        let mut instance = Instance { axiom: 0, image: two(0, 1), clause: two(5, 2) };
+        if !check_instance(in t, in sorts, in s, in instance) {
+            return false;
+        }
+        let ok = instance.clause.try_set(0, 4);
+        if check_instance(in t, in sorts, in s, in instance) {
+            return false;
+        }
+        instance.clause.truncate(1);
+        !check_instance(in t, in sorts, in s, in instance)
+    }
+
+    fn test_universal_requires_well_sorted_ground_substitution() -> bool {
+        let t = terms();
+        let mut s = universal();
+        let mut instance = Instance { axiom: 0, image: two(0, 1), clause: one(2) };
+        let sorts = two(1, 1);
+        if !check_instance(in t, in sorts, in s, in instance) {
+            return false;
+        }
+        let ok = instance.image.try_set(0, 1);
+        if check_instance(in t, in sorts, in s, in instance) {
+            return false;
+        }
+        let ok = instance.image.try_set(0, 0);
+        let ok = s.sorts.try_set(0, 2);
+        !check_instance(in t, in sorts, in s, in instance)
+    }
+    fn test_universal_budget_and_satisfiable_control() -> bool {
+        let t = terms();
+        let sorts = two(1, 1);
+        let ends = two(0, 1);
+        let mut axioms = ChunkSeq::new[Schema]();
+        axioms.push(universal());
+        refute(in one(3), in ends, in t, in sorts, in axioms, 1, 0, 128) == Option::None
+            && refute(in one(2), in ends, in t, in sorts, in axioms, 1, 128, 128) == Option::None
+    }
+}

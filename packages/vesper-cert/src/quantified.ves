@@ -1,0 +1,184 @@
+// Horn clauses over typed term patterns. The original VC supplies the
+// universal assumptions, symbol signatures, ground sorts, and atom mapping.
+// A certificate only selects an assumption and supplies its ground image.
+use self::{valid_offsets, check_refutation};
+use self::theory::{Terms, Refutation};
+
+pub struct Schema {
+    // The first variables nodes are universally bound variables. The
+    // remaining nodes are applications in topological order.
+    pub variables: u64,
+    pub symbols: ChunkSeq[u64],
+    pub sorts: ChunkSeq[u64],
+    pub offsets: ChunkSeq[u64],
+    pub children: ChunkSeq[u64],
+    // All but the final equality are premises. The last is the conclusion.
+    pub left: ChunkSeq[u64],
+    pub right: ChunkSeq[u64],
+    pub trigger: u64
+}
+
+pub struct Instance {
+    pub axiom: u64,
+    pub image: ChunkSeq[u64],
+    pub clause: ChunkSeq[u64]
+}
+
+pub const LITERAL_RADIX: u64 = 2;
+
+fn at(in xs: ChunkSeq[u64], i: u64) -> u64 {
+    xs.try_get(i).unwrap_or(0)
+}
+
+fn dag(nodes: u64, in offsets: ChunkSeq[u64], in children: ChunkSeq[u64]) -> bool {
+    if !valid_offsets(in offsets, children.len()) || wrapping_sub(offsets.len(), 1) != nodes {
+        return false;
+    }
+    for i in 0..nodes {
+        for j in at(in offsets, i)..at(in offsets, wrapping_add(i, 1)) {
+            if at(in children, j) >= i {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+pub fn valid_terms(in t: Terms, in sorts: ChunkSeq[u64]) -> bool {
+    if t.symbols.len() != sorts.len()
+        || t.atom_left.len() != t.atom_right.len()
+        || !dag(sorts.len(), in t.offsets, in t.children)
+    {
+        return false;
+    }
+    for i in 0..t.atom_left.len() {
+        let a = at(in t.atom_left, i);
+        let b = at(in t.atom_right, i);
+        if a >= sorts.len() || b >= sorts.len() || at(in sorts, a) != at(in sorts, b) {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn valid_schema(in s: Schema) -> bool {
+    let n = s.sorts.len();
+    if n != s.symbols.len()
+        || s.variables > n
+        || s.trigger < s.variables
+        || s.trigger >= n
+        || s.left.len() == 0
+        || s.left.len() != s.right.len()
+        || !dag(n, in s.offsets, in s.children)
+    {
+        return false;
+    }
+    if at(in s.offsets, s.variables) != 0 {
+        return false;
+    }
+    for i in 0..s.left.len() {
+        let a = at(in s.left, i);
+        let b = at(in s.right, i);
+        if a >= n || b >= n || at(in s.sorts, a) != at(in s.sorts, b) {
+            return false;
+        }
+    }
+    true
+}
+
+// The same image slot is used at every occurrence of a quantified variable.
+// An application is valid only when both the symbol and *every* argument
+// agree with the caller's ground term.
+pub fn check_instance(
+    in t: Terms,
+    in sorts: ChunkSeq[u64],
+    in s: Schema,
+    in instance: Instance
+) -> bool {
+    if !valid_terms(in t, in sorts)
+        || !valid_schema(in s)
+        || instance.image.len() != s.sorts.len()
+        || instance.clause.len() != s.left.len()
+    {
+        return false;
+    }
+    for node in 0..s.sorts.len() {
+        let ground = at(in instance.image, node);
+        if ground >= sorts.len() || at(in sorts, ground) != at(in s.sorts, node) {
+            return false;
+        }
+        if node < s.variables {
+            continue;
+        }
+        let pattern = at(in s.offsets, node);
+        let start = at(in t.offsets, ground);
+        let arity = wrapping_sub(at(in s.offsets, wrapping_add(node, 1)), pattern);
+        if at(in s.symbols, node) != at(in t.symbols, ground)
+            || arity != wrapping_sub(at(in t.offsets, wrapping_add(ground, 1)), start)
+        {
+            return false;
+        }
+        for i in 0..arity {
+            let child = at(in s.children, wrapping_add(pattern, i));
+            if at(in instance.image, child) != at(in t.children, wrapping_add(start, i)) {
+                return false;
+            }
+        }
+    }
+    for i in 0..instance.clause.len() {
+        let lit = at(in instance.clause, i);
+        let var = lit / LITERAL_RADIX;
+        let premise = wrapping_add(i, 1) < instance.clause.len();
+        if var == 0 || var > t.atom_left.len() || (lit % LITERAL_RADIX == 1) != premise {
+            return false;
+        }
+        let atom = wrapping_sub(var, 1);
+        if at(in instance.image, at(in s.left, i)) != at(in t.atom_left, atom)
+            || at(in instance.image, at(in s.right, i)) != at(in t.atom_right, atom)
+        {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn check(
+    in input: ChunkSeq[u64],
+    in offsets: ChunkSeq[u64],
+    in t: Terms,
+    in sorts: ChunkSeq[u64],
+    in axioms: ChunkSeq[Schema],
+    in instances: ChunkSeq[Instance],
+    in proof: Refutation
+) -> bool {
+    if !valid_offsets(in offsets, input.len()) {
+        return false;
+    }
+    let mut lits = ChunkSeq::new[u64]();
+    lits.extend(in input.as_slice());
+    let mut ends = ChunkSeq::new[u64]();
+    ends.extend(in offsets.as_slice());
+    for i in 0..instances.len() {
+        match instances.try_get(i) {
+            Option::Some(instance) => match axioms.try_get(instance.axiom) {
+                Option::Some(schema) => {
+                    if !check_instance(in t, in sorts, in schema, in instance) {
+                        return false;
+                    }
+                    lits.extend(in instance.clause.as_slice());
+                    ends.push(lits.len());
+                },
+                Option::None => return false,
+            },
+            Option::None => return false,
+        }
+    }
+    check_refutation(
+        in lits,
+        in ends,
+        in proof.literals,
+        in proof.offsets,
+        in proof.hints,
+        in proof.hint_offsets
+    )
+}
