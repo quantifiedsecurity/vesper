@@ -1,0 +1,206 @@
+use self::boolean_contract::{
+    Report, Parser, Logic, Postcondition, IMPLICATION_PRECEDENCE, take_word, take, kind, advance,
+    unlocated, expression, apply_table
+};
+use self::check_boolean_lemma_with_receipts;
+use @vesper/coma::receipt_stream::Receipts;
+use @vesper/coma::contract::VERIFIED;
+use @vesper/front::util::w32;
+use @vesper/front::lex::token_sym;
+use @vesper/front::kinds::{
+    k_let, k_eq, k_colon, k_lower, k_l_paren, k_r_paren, k_l_brace, k_r_brace, k_semi
+};
+const ASSERT: Str = "assert";
+const BY: Str = "by";
+const COMPUTE: Str = "compute";
+const GHOST: Str = "ghost";
+
+pub copy struct Local {
+    symbol: u32,
+    table: u64
+}
+
+pub fn lookup_local(in p: Parser, symbol: u32) -> Option[u64] {
+    let mut n = p.locals.len();
+    while n > 0 {
+        n = wrapping_sub(n, 1);
+        match p.locals.try_get(n) {
+            Option::Some(v) => if v.symbol == symbol {
+                return Option::Some(v.table);
+            },
+            Option::None => return Option::None,
+        }
+    }
+    Option::None
+}
+
+fn bind_local(inout p: Parser, in src: Slice[u8]) -> bool {
+    if kind(in p) != k_lower() {
+        return false;
+    }
+    let sym = token_sym(in p.tokens, p.pos);
+    advance(inout p);
+    if take(inout p, k_colon()) && !take_word(inout p, in src, in "bool") {
+        return false;
+    }
+    if !take(inout p, k_eq()) {
+        return false;
+    }
+    let table = match expression(inout p, in src, false, IMPLICATION_PRECEDENCE, 0) {
+        Option::Some(v) => v,
+        Option::None => return false,
+    };
+    if !take(inout p, k_semi()) {
+        return false;
+    }
+    p.locals.push(Local { symbol: sym, table: table });
+    true
+}
+
+copy struct GhostGoal {
+    clause: Postcondition,
+    context: u64
+}
+
+pub struct Steps {
+    goals: ChunkSeq[GhostGoal],
+    pub start: u64,
+    pub end: u64
+}
+// At function entry all parameter values still denote the pre-state. In
+// a lemma every statement is erased. Calls must name an earlier checked
+// lemma and establish its instantiated precondition at the call site.
+fn proof_statement(inout p: Parser, in src: Slice[u8], pre: u64) -> Option[GhostGoal] {
+    let start = w32(in p.tokens.start, p.pos);
+    let mut context = pre;
+    let table = if take_word(inout p, in src, in ASSERT) {
+        if !take(inout p, k_l_paren()) {
+            return Option::None;
+        }
+        let goal = match expression(inout p, in src, false, IMPLICATION_PRECEDENCE, 0) {
+            Option::Some(v) => v,
+            Option::None => return Option::None,
+        };
+        if !take(inout p, k_r_paren()) {
+            return Option::None;
+        }
+        if take_word(inout p, in src, in BY) {
+            if !take(inout p, k_l_paren())
+                || !take_word(inout p, in src, in COMPUTE)
+                || !take(inout p, k_r_paren())
+            {
+                return Option::None;
+            }
+            context = p.domain;
+        }
+        goal
+    } else {
+        if kind(in p) != k_lower() {
+            return Option::None;
+        }
+        let symbol = token_sym(in p.tokens, p.pos);
+        if lookup_local(in p, symbol) != Option::None {
+            return Option::None;
+        }
+        for name in p.params {
+            if name == symbol {
+                return Option::None;
+            }
+        }
+        let mut target: Option[Logic] = Option::None;
+        for lemma in p.lemmas {
+            if lemma.symbol == symbol {
+                target = Option::Some(lemma);
+                break;
+            }
+        }
+        let def = match target {
+            Option::Some(v) => v,
+            Option::None => return Option::None,
+        };
+        advance(inout p);
+        if !take(inout p, k_l_paren()) {
+            return Option::None;
+        }
+        match apply_table(inout p, in src, false, 0, def) {
+            Option::Some(v) => v,
+            Option::None => return Option::None,
+        }
+    };
+    if !take(inout p, k_semi()) {
+        return Option::None;
+    }
+    Option::Some(GhostGoal {
+        clause: Postcondition { table: table, start: start, end: p.last_end },
+        context: context
+    })
+}
+
+pub fn check_statements(
+    in steps: Steps,
+    arity: u64,
+    budget: u64,
+    inout receipts: Receipts
+) -> Report {
+    for step in steps.goals {
+        let code = check_boolean_lemma_with_receipts(
+            arity,
+            step.context,
+            step.clause.table,
+            budget,
+            inout receipts
+        );
+        if code != VERIFIED {
+            return Report { status: code, start: step.clause.start, end: step.clause.end };
+        }
+    }
+    unlocated(VERIFIED)
+}
+
+pub fn read_steps(inout p: Parser, in src: Slice[u8], pre: u64, proof: bool) -> Option[Steps] {
+    let ghost_start = w32(in p.tokens.start, p.pos);
+    let mut ghost_end = ghost_start;
+    let mut ghost = ChunkSeq::new[GhostGoal]();
+    let entry = p.locals.len();
+    loop {
+        if take_word(inout p, in src, in GHOST) {
+            if !take(inout p, k_l_brace()) {
+                return Option::None;
+            }
+            let base = p.locals.len();
+            loop {
+                if take(inout p, k_r_brace()) {
+                    break;
+                }
+                if take(inout p, k_let()) {
+                    if !bind_local(inout p, in src) {
+                        return Option::None;
+                    }
+                    continue;
+                }
+                match proof_statement(inout p, in src, pre) {
+                    Option::Some(v) => ghost.push(v),
+                    Option::None => return Option::None,
+                }
+            }
+            p.locals.truncate(base);
+            let semicolon = take(inout p, k_semi());
+            ghost_end = p.last_end;
+        } else if proof && kind(in p) != k_r_brace() {
+            if take(inout p, k_let()) {
+                if !bind_local(inout p, in src) {
+                    return Option::None;
+                }
+                continue;
+            }
+            match proof_statement(inout p, in src, pre) {
+                Option::Some(v) => ghost.push(v),
+                Option::None => return Option::None,
+            }
+        } else {
+            break;
+        }
+    }
+    p.locals.truncate(entry);
+    Option::Some(Steps { goals: ghost, start: ghost_start, end: ghost_end })
+}

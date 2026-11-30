@@ -1,3 +1,4 @@
+use self::ghost_statements::{Steps, Local, lookup_local, read_steps, check_statements};
 use @vesper/coma::receipt_stream::{Receipts, disabled, bind_program};
 use @vesper/place-ir::dump_program;
 use @vesper/sundance::big_lia::MAX_COLUMNS;
@@ -29,7 +30,7 @@ const UNIVERSAL: Str = "forall";
 const EXISTENTIAL: Str = "exists";
 const PRE_STATE: Str = "old";
 const MAX_DEPTH: u64 = 64;
-const IMPLICATION_PRECEDENCE: u64 = 1;
+pub const IMPLICATION_PRECEDENCE: u64 = 1;
 const OR_PRECEDENCE: u64 = 2;
 const AND_PRECEDENCE: u64 = 3;
 const EQUALITY_PRECEDENCE: u64 = 4;
@@ -50,7 +51,7 @@ const REQUIRES: Str = "requires";
 const ENSURES: Str = "ensures";
 const RESULT: Str = "result";
 
-copy struct Logic {
+pub copy struct Logic {
     symbol: u32,
     arity: u64,
     table: u64
@@ -67,6 +68,8 @@ pub struct Parser {
     bound_values: ChunkSeq[bool],
     binder_budget: u64,
     logic: ChunkSeq[Logic],
+    lemmas: ChunkSeq[Logic],
+    locals: ChunkSeq[Local],
     rows: u64,
     domain: u64,
 }
@@ -133,7 +136,7 @@ fn precedence(k: u8) -> u64 {
 }
 
 // The lower half of each table uses result=false, the upper half result=true.
-fn expression(
+pub fn expression(
     inout p: Parser,
     in src: Slice[u8],
     post: bool,
@@ -179,6 +182,9 @@ fn expression(
                     return Option::None;
                 }
             }
+            if lookup_local(in p, sym) != Option::None {
+                return Option::None;
+            }
             for i in 0..p.bound_names.len() {
                 if p.bound_names.try_get(i) == Option::Some(sym) {
                     return Option::None;
@@ -219,6 +225,13 @@ fn expression(
                         }
                     }
                 }
+            }
+            match lookup_local(in p, sym) {
+                Option::Some(value) => {
+                    found = true;
+                    bits = value & p.domain;
+                },
+                Option::None => {},
             }
             let mut n = p.bound_names.len();
             while n > 0 {
@@ -367,6 +380,16 @@ fn logic_call(
         Option::Some(v) => v,
         Option::None => return Option::None,
     };
+    apply_table(inout p, in src, post, depth, def)
+}
+
+pub fn apply_table(
+    inout p: Parser,
+    in src: Slice[u8],
+    post: bool,
+    depth: u64,
+    def: Logic
+) -> Option[u64] {
     let mut args = ChunkSeq::new[u64]();
     for i in 0..def.arity {
         if i > 0 && !take(inout p, k_comma()) {
@@ -402,7 +425,7 @@ pub copy struct Report {
     pub end: u64
 }
 
-copy struct Postcondition {
+pub copy struct Postcondition {
     table: u64,
     start: u64,
     end: u64
@@ -418,6 +441,7 @@ struct Contract {
     rows: u64,
     pre: u64,
     posts: ChunkSeq[Postcondition],
+    ghost: Steps,
     body_start: u64,
     body_end: u64,
     start: u64,
@@ -575,13 +599,14 @@ fn parse_contract(inout p: Parser, in src: Slice[u8], proof: bool) -> Option[Con
         return Option::None;
     }
     let end = w32(in p.tokens.start, p.pos);
-    let body_start = p.pos;
     // Bodies are parsed and type checked by the regular frontend after
     // masking. Lexical braces in comments and strings are single tokens.
     advance(inout p);
-    if proof && kind(in p) != k_r_brace() {
-        return Option::None;
-    }
+    let ghost = match read_steps(inout p, in src, pre, proof) {
+        Option::Some(v) => v,
+        Option::None => return Option::None,
+    };
+    let body_start = p.pos;
     let mut braces: u64 = 1;
     while braces != 0 {
         let k = kind(in p);
@@ -602,6 +627,7 @@ fn parse_contract(inout p: Parser, in src: Slice[u8], proof: bool) -> Option[Con
         rows: p.rows,
         pre: pre,
         posts: posts,
+        ghost: ghost,
         body_start: body_start,
         body_end: p.pos,
         start: start,
@@ -707,6 +733,8 @@ fn check_file(
         bound_values: ChunkSeq::new[bool](),
         binder_budget: MAX_BINDER_EVALUATIONS,
         logic: ChunkSeq::new[Logic](),
+        lemmas: ChunkSeq::new[Logic](),
+        locals: ChunkSeq::new[Local](),
         rows: 1,
         domain: 1
     };
@@ -730,6 +758,15 @@ fn check_file(
                         Option::Some(v) => v,
                         Option::None => return unlocated(INVALID),
                     };
+                    let checked = check_statements(
+                        in lemma.ghost,
+                        lemma.arity,
+                        budget,
+                        inout receipts
+                    );
+                    if checked.status != VERIFIED {
+                        return checked;
+                    }
                     for j in 0..lemma.posts.len() {
                         match lemma.posts.try_get(j) {
                             Option::Some(goal) => {
@@ -751,6 +788,8 @@ fn check_file(
                             Option::None => return unlocated(INVALID),
                         }
                     }
+                    let sym = p.declared.try_get(wrapping_sub(p.declared.len(), 1)).unwrap_or(0);
+                    p.lemmas.push(Logic { symbol: sym, arity: lemma.arity, table: lemma.pre });
                     lemma.name
                 };
                 p.ghost_names
@@ -768,10 +807,18 @@ fn check_file(
             Option::Some(value) => value,
             Option::None => return unlocated(INVALID),
         };
+        let checked = check_statements(in contract.ghost, contract.arity, budget, inout receipts);
+        if checked.status != VERIFIED {
+            return checked;
+        }
+        erase_span(inout erased, contract.ghost.start, contract.ghost.end);
         erase_span(inout erased, contract.start, contract.end);
         contracts.push(contract);
     }
     if contracts.len() == 0 {
+        if emit {
+            output.extend(in erased.as_slice());
+        }
         return unlocated(
             if proved || (all && p.logic.len() > 0) {
                 VERIFIED
