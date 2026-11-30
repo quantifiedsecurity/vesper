@@ -3458,16 +3458,24 @@ fn rewrite_expr(
             if let Some(name) = resolved.get(&key) {
                 let callee_span = callee.span.clone();
                 if let ExprKind::Field(base, _) = &callee.kind {
-                    let pass = params
+                    let default_pass = params
                         .get(name)
                         .and_then(|p| p.first().copied())
                         .unwrap_or_default();
+                    let (pass, explicit, operand) = match &base.kind {
+                        ExprKind::Unary(marker, operand)
+                            if let Some(pass) = Pass::from_receiver_marker(marker) =>
+                        {
+                            (pass, true, &**operand)
+                        }
+                        _ => (default_pass, false, &**base),
+                    };
                     args.insert(
                         0,
                         Arg {
                             pass,
-                            explicit: false,
-                            expr: (**base).clone(),
+                            explicit,
+                            expr: operand.clone(),
                         },
                     );
                 }

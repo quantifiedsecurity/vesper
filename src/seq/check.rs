@@ -354,8 +354,17 @@ impl Checker<'_> {
             );
         }
         if op == SeqOp::AsSlice {
+            self.check_receiver_mode(
+                base,
+                if method == "as_slice_mut" {
+                    Pass::Inout
+                } else {
+                    Pass::In
+                },
+            );
             return Some(self.slice_view(base, None, env, span, method == "as_slice_mut"));
         }
+        self.check_receiver_mode(base, op.receiver_pass());
         let arity = match op {
             SeqOp::Len
             | SeqOp::SliceLen

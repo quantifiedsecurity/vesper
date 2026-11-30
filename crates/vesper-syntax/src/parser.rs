@@ -4288,6 +4288,22 @@ impl<'a> Parser<'a> {
                 }
                 K::LParen => {
                     self.bump_token();
+                    if self.at(K::In)
+                        || matches!(self.kind(), K::Inout | K::Sink)
+                            && self.pass_word_is_mode(false)
+                            && !matches!(self.nth(1), K::Pipe | K::Or)
+                    {
+                        let (pass, _) = self.pass();
+                        let operand = self.delimited_expr();
+                        self.expect(K::RParen);
+                        if !self.at(K::Dot) {
+                            self.error("a parenthesized pass mode needs a method call");
+                        }
+                        return Expr {
+                            kind: ExprKind::Unary(pass.receiver_marker().into(), Box::new(operand)),
+                            span: start..self.end(),
+                        };
+                    }
                     let mut values = vec![];
                     let mut comma = false;
                     while !self.at(K::RParen) && !self.at(K::Eof) {
