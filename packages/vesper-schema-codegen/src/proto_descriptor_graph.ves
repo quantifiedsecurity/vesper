@@ -6,7 +6,15 @@ use self::proto_interop::{scan, read_varint, RawField};
 const SET_FILE: u64 = 1;
 const FILE_PACKAGE: u64 = 2;
 const FILE_MESSAGE: u64 = 4;
+const FILE_SERVICE: u64 = 6;
 const FILE_EXTENSION: u64 = 7;
+const SERVICE_NAME: u64 = 1;
+const SERVICE_METHOD: u64 = 2;
+const METHOD_NAME: u64 = 1;
+const METHOD_INPUT: u64 = 2;
+const METHOD_OUTPUT: u64 = 3;
+const METHOD_CLIENT_STREAMING: u64 = 5;
+const METHOD_SERVER_STREAMING: u64 = 6;
 const MESSAGE_NAME: u64 = 1;
 const MESSAGE_FIELD: u64 = 2;
 const MESSAGE_NESTED: u64 = 3;
@@ -97,6 +105,27 @@ pub struct DescriptorGraph {
     pub names: ChunkSeq[u8],
     pub messages: ChunkSeq[DescriptorMessage],
     pub references: ChunkSeq[DescriptorReference],
+}
+
+pub copy enum DescriptorRpcMode {
+    Unary,
+    ClientStreaming,
+    ServerStreaming,
+    BidirectionalStreaming,
+}
+
+pub copy struct DescriptorRpcMethod {
+    pub name: ByteRange,
+    pub input_message: u32,
+    pub output_message: u32,
+    pub mode: DescriptorRpcMode,
+}
+
+pub struct DescriptorService {
+    // Name ranges index the descriptor bytes. Method message IDs index the graph.
+    pub package: ByteRange,
+    pub name: ByteRange,
+    pub methods: ChunkSeq[DescriptorRpcMethod],
 }
 
 copy struct MessageScope {
@@ -258,6 +287,36 @@ fn add_message(
     true
 }
 
+fn file_package(
+    in data: Slice[u8],
+    file: ByteRange,
+    in record: Slice[RawField]
+) -> Option[ByteRange] {
+    let mut package: Option[ByteRange] = Option::None;
+    for field in record {
+        if field.number == FILE_EXTENSION {
+            return Option::None;
+        }
+        if field.number == FILE_PACKAGE {
+            if package != Option::None {
+                return Option::None;
+            }
+            let range = match payload(in data[file.start..file.end], field, file.start) {
+                Option::Some(value) => value,
+                Option::None => return Option::None,
+            };
+            if range.start != range.end && !valid_name(in data[range.start..range.end], true) {
+                return Option::None;
+            }
+            package = Option::Some(range);
+        }
+    }
+    match package {
+        Option::Some(value) => Option::Some(value),
+        Option::None => Option::Some(ByteRange { start: 0, end: 0 }),
+    }
+}
+
 fn add_file(
     in data: Slice[u8],
     file: ByteRange,
@@ -269,28 +328,9 @@ fn add_file(
         Option::Some(value) => value,
         Option::None => return false,
     };
-    let mut package: Option[ByteRange] = Option::None;
-    for field in record.as_slice() {
-        if field.number == FILE_EXTENSION {
-            return false;
-        }
-        if field.number == FILE_PACKAGE {
-            if package != Option::None {
-                return false;
-            }
-            let range = match payload(in data[file.start..file.end], field, file.start) {
-                Option::Some(value) => value,
-                Option::None => return false,
-            };
-            if range.start != range.end && !valid_name(in data[range.start..range.end], true) {
-                return false;
-            }
-            package = Option::Some(range);
-        }
-    }
-    let package_range = match package {
+    let package_range = match file_package(in data, file, in record.as_slice()) {
         Option::Some(value) => value,
-        Option::None => ByteRange { start: 0, end: 0 },
+        Option::None => return false,
     };
     let scope = MessageScope { package: package_range, parent_name: Option::None, depth: 1 };
     for field in record.as_slice() {
@@ -641,6 +681,228 @@ pub fn read_descriptor_fields(
     Option::Some(result)
 }
 
+fn rpc_text(
+    in data: Slice[u8],
+    in record: Slice[RawField],
+    descriptor: ByteRange,
+    number: u64
+) -> Option[ByteRange] {
+    let mut found: Option[ByteRange] = Option::None;
+    for field in record {
+        if field.number == number {
+            if found != Option::None {
+                return Option::None;
+            }
+            found = payload(in data[descriptor.start..descriptor.end], field, descriptor.start);
+            if found == Option::None {
+                return Option::None;
+            }
+        }
+    }
+    found
+}
+
+fn rpc_streaming(in bytes: Slice[u8], in record: Slice[RawField], number: u64) -> Option[bool] {
+    let mut found = false;
+    let mut streaming = false;
+    for field in record {
+        if field.number == number {
+            if found {
+                return Option::None;
+            }
+            found = true;
+            match scalar(in bytes, field) {
+                Option::Some(0) => streaming = false,
+                Option::Some(1) => streaming = true,
+                _ => return Option::None,
+            }
+        }
+    }
+    Option::Some(streaming)
+}
+
+fn rpc_method(
+    in data: Slice[u8],
+    descriptor: ByteRange,
+    in graph: DescriptorGraph,
+    limits: DescriptorLimits,
+    inout work: u64
+) -> Option[DescriptorRpcMethod] {
+    let bytes = data[descriptor.start..descriptor.end];
+    let record = match fields(in bytes, limits) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    let name = match rpc_text(in data, in record.as_slice(), descriptor, METHOD_NAME) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    if !valid_name(in data[name.start..name.end], false) {
+        return Option::None;
+    }
+    let input = match rpc_text(in data, in record.as_slice(), descriptor, METHOD_INPUT) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    let output = match rpc_text(in data, in record.as_slice(), descriptor, METHOD_OUTPUT) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    let input_message = match lookup(in graph, in data[input.start..input.end], inout work) {
+        Option::Some(Option::Some(value)) => value,
+        _ => return Option::None,
+    };
+    let output_message = match lookup(in graph, in data[output.start..output.end], inout work) {
+        Option::Some(Option::Some(value)) => value,
+        _ => return Option::None,
+    };
+    let client = match rpc_streaming(in bytes, in record.as_slice(), METHOD_CLIENT_STREAMING) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    let server = match rpc_streaming(in bytes, in record.as_slice(), METHOD_SERVER_STREAMING) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    let mode = match (client, server) {
+        (false, false) => DescriptorRpcMode::Unary,
+        (true, false) => DescriptorRpcMode::ClientStreaming,
+        (false, true) => DescriptorRpcMode::ServerStreaming,
+        (true, true) => DescriptorRpcMode::BidirectionalStreaming,
+    };
+    Option::Some(DescriptorRpcMethod {
+        name: name,
+        input_message: input_message,
+        output_message: output_message,
+        mode: mode
+    })
+}
+
+fn rpc_service(
+    in data: Slice[u8],
+    descriptor: ByteRange,
+    package: ByteRange,
+    in graph: DescriptorGraph,
+    limits: DescriptorLimits,
+    inout methods_left: u64,
+    inout work: u64
+) -> Option[DescriptorService] {
+    let bytes = data[descriptor.start..descriptor.end];
+    let record = match fields(in bytes, limits) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    let name = match rpc_text(in data, in record.as_slice(), descriptor, SERVICE_NAME) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    if !valid_name(in data[name.start..name.end], false) {
+        return Option::None;
+    }
+    let mut methods = ChunkSeq::new[DescriptorRpcMethod]();
+    for field in record.as_slice() {
+        if field.number == SERVICE_METHOD {
+            if methods_left == 0 {
+                return Option::None;
+            }
+            methods_left = wrapping_sub(methods_left, 1);
+            let range = match payload(in bytes, field, descriptor.start) {
+                Option::Some(value) => value,
+                Option::None => return Option::None,
+            };
+            let method = match rpc_method(in data, range, in graph, limits, inout work) {
+                Option::Some(value) => value,
+                Option::None => return Option::None,
+            };
+            for prior in methods.as_slice() {
+                if work == 0
+                    || data[prior.name.start..prior.name.end]
+                        .eq(in data[method.name.start..method.name.end])
+                {
+                    return Option::None;
+                }
+                work = wrapping_sub(work, 1);
+            }
+            methods.push(method);
+        }
+    }
+    Option::Some(DescriptorService { package: package, name: name, methods: methods })
+}
+
+// Read services and methods in descriptor order. The message graph must come
+// from the same descriptor bytes. Name resolution and duplicate checks share
+// the lookup budget for this projection.
+pub fn read_descriptor_services(
+    in data: Slice[u8],
+    in graph: DescriptorGraph,
+    limits: DescriptorLimits,
+    max_services: u64,
+    max_methods: u64
+) -> Option[ChunkSeq[DescriptorService]] {
+    let set = match fields(in data, limits) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    let mut services = ChunkSeq::new[DescriptorService]();
+    let mut work = limits.max_name_lookups;
+    let mut methods_left = max_methods;
+    for file in set.as_slice() {
+        if file.number == SET_FILE {
+            let range = match payload(in data, file, 0) {
+                Option::Some(value) => value,
+                Option::None => return Option::None,
+            };
+            let bytes = data[range.start..range.end];
+            let record = match fields(in bytes, limits) {
+                Option::Some(value) => value,
+                Option::None => return Option::None,
+            };
+            let package = match file_package(in data, range, in record.as_slice()) {
+                Option::Some(value) => value,
+                Option::None => return Option::None,
+            };
+            for field in record.as_slice() {
+                if field.number == FILE_SERVICE {
+                    if services.len() >= max_services {
+                        return Option::None;
+                    }
+                    let descriptor = match payload(in bytes, field, range.start) {
+                        Option::Some(value) => value,
+                        Option::None => return Option::None,
+                    };
+                    let service = match rpc_service(
+                        in data,
+                        descriptor,
+                        package,
+                        in graph,
+                        limits,
+                        inout methods_left,
+                        inout work
+                    ) {
+                        Option::Some(value) => value,
+                        Option::None => return Option::None,
+                    };
+                    for prior in services {
+                        if work == 0 {
+                            return Option::None;
+                        }
+                        work = wrapping_sub(work, 1);
+                        if data[prior.package.start..prior.package.end]
+                            .eq(in data[package.start..package.end])
+                            && data[prior.name.start..prior.name.end]
+                                .eq(in data[service.name.start..service.name.end])
+                        {
+                            return Option::None;
+                        }
+                    }
+                    services.push(service);
+                }
+            }
+        }
+    }
+    Option::Some(services)
+}
+
 test {
     use self::proto_bytes::{write_field};
 
@@ -662,6 +924,68 @@ test {
             Option::None => return Option::None,
         };
         read_descriptor_fields(in data, in graph, budget(), limit)
+    }
+
+    fn services_for(
+        in data: Slice[u8],
+        limits: DescriptorLimits,
+        max_methods: u64
+    ) -> Option[ChunkSeq[DescriptorService]] {
+        let graph = match read_descriptor_graph(in data, limits) {
+            Option::Some(value) => value,
+            Option::None => return Option::None,
+        };
+        read_descriptor_services(in data, in graph, limits, 1, max_methods)
+    }
+
+    fn test_rpc_streaming_modes_and_cross_file_types() -> bool {
+        let fixture = "\x0a\x6a\x12\x01\x70\x22\x03\x0a\x01\x41\x32\x60\x0a\x01\x53\x12\x13\x0a\x05\x55\x6e\x61\x72\x79\x12\x04\x2e\x70\x2e\x41\x1a\x04\x2e\x71\x2e\x42\x12\x16\x0a\x06\x43\x6c\x69\x65\x6e\x74\x12\x04\x2e\x70\x2e\x41\x1a\x04\x2e\x71\x2e\x42\x28\x01\x12\x16\x0a\x06\x53\x65\x72\x76\x65\x72\x12\x04\x2e\x70\x2e\x41\x1a\x04\x2e\x71\x2e\x42\x30\x01\x12\x16\x0a\x04\x42\x6f\x74\x68\x12\x04\x2e\x70\x2e\x41\x1a\x04\x2e\x71\x2e\x42\x28\x01\x30\x01\x0a\x08\x12\x01\x71\x22\x03\x0a\x01\x42";
+        let data = fixture.as_bytes();
+        let mut limits = budget();
+        limits.max_name_lookups = 18;
+        let services = match services_for(in data, limits, 4) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        if services.len() != 1 || services_for(in data, limits, 3) != Option::None {
+            return false;
+        }
+        for service in services {
+            if !data[service.package.start..service.package.end].eq(in "p".as_bytes())
+                || !data[service.name.start..service.name.end].eq(in "S".as_bytes())
+                || service.methods.len() != 4
+            {
+                return false;
+            }
+            let mut index: u64 = 0;
+            for method in service.methods.as_slice() {
+                let (name, mode) = match index {
+                    0 => ("Unary", DescriptorRpcMode::Unary),
+                    1 => ("Client", DescriptorRpcMode::ClientStreaming),
+                    2 => ("Server", DescriptorRpcMode::ServerStreaming),
+                    _ => ("Both", DescriptorRpcMode::BidirectionalStreaming),
+                };
+                if method.input_message != 0
+                    || method.output_message != 1
+                    || method.mode != mode
+                    || !data[method.name.start..method.name.end].eq(in name.as_bytes())
+                {
+                    return false;
+                }
+                index = wrapping_add(index, 1);
+            }
+        }
+        limits.max_name_lookups = 17;
+        services_for(in data, limits, 4) == Option::None
+    }
+
+    fn test_rpc_rejects_invalid_stream_flag_duplicate_method_and_unknown_type() -> bool {
+        let invalid_flag = "\x0a\x23\x12\x01\x70\x22\x03\x0a\x01\x41\x32\x19\x0a\x01\x53\x12\x14\x0a\x04\x43\x61\x6c\x6c\x12\x04\x2e\x70\x2e\x41\x1a\x04\x2e\x71\x2e\x42\x28\x02\x0a\x08\x12\x01\x71\x22\x03\x0a\x01\x42";
+        let duplicate = "\x0a\x37\x12\x01\x70\x22\x03\x0a\x01\x41\x32\x2d\x0a\x01\x53\x12\x12\x0a\x04\x43\x61\x6c\x6c\x12\x04\x2e\x70\x2e\x41\x1a\x04\x2e\x71\x2e\x42\x12\x14\x0a\x04\x43\x61\x6c\x6c\x12\x04\x2e\x70\x2e\x41\x1a\x04\x2e\x71\x2e\x42\x28\x01\x0a\x08\x12\x01\x71\x22\x03\x0a\x01\x42";
+        let missing = "\x0a\x21\x12\x01\x70\x22\x03\x0a\x01\x41\x32\x17\x0a\x01\x53\x12\x12\x0a\x04\x43\x61\x6c\x6c\x12\x04\x2e\x70\x2e\x41\x1a\x04\x2e\x71\x2e\x43\x0a\x08\x12\x01\x71\x22\x03\x0a\x01\x42";
+        services_for(in invalid_flag.as_bytes(), budget(), 2) == Option::None
+            && services_for(in duplicate.as_bytes(), budget(), 2) == Option::None
+            && services_for(in missing.as_bytes(), budget(), 2) == Option::None
     }
 
     fn test_projects_descriptor_fields_and_oneof_membership() -> bool {
