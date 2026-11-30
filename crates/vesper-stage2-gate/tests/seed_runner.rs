@@ -1444,6 +1444,37 @@ fn main() -> u64 {
                 "{name}"
             );
         }
+
+        let consuming = r#"
+linear struct Token { value: u64 }
+fn main() -> u64 {
+    region r(cap = 16) {
+        let mark = r.checkpoint();
+        let token = Token { value: 42 };
+        let boxed = r.box(sink token);
+        let Token { value } = r.take(sink boxed);
+        r.commit(sink mark);
+        value
+    }
+}
+"#;
+        for (label, marker) in [
+            ("region-box-missing-sink", "sink token"),
+            ("region-take-missing-sink", "sink boxed"),
+            ("region-commit-missing-sink", "sink mark"),
+        ] {
+            let invalid = consuming.replace(marker, marker.strip_prefix("sink ").unwrap());
+            let error = build(&compiler, &dir, label, &invalid).unwrap_err();
+            assert!(
+                error.contains("E0314 move from a non-copy place needs sink"),
+                "{error}"
+            );
+        }
+        let component = build(&compiler, &dir, "region-consume", consuming).unwrap();
+        assert_eq!(
+            support::run(&component, &support::Ctx::default()).unwrap(),
+            42
+        );
     });
 }
 
@@ -2275,7 +2306,7 @@ fn vwasm_matches_wasmtime_on_the_corpus() {
                 }
             }
         ";
-        let copy_take = "fn main() -> i64 { region r { let b = r.box(1); r.take(b) } }";
+        let copy_take = "fn main() -> i64 { region r { let b = r.box(1); r.take(sink b) } }";
         for (name, src, expected) in [
             (
                 "region-brands",
@@ -2342,7 +2373,7 @@ fn vwasm_matches_wasmtime_on_the_corpus() {
                 "region-affine-move",
                 "affine struct A { v: i64 }
                  fn main() -> i64 { region r {
-                     let b = r.box(A { v: 1 }); let c = b; let A { v } = r.take(b); v
+                     let b = r.box(A { v: 1 }); let c = b; let A { v } = r.take(sink b); v
                  } }",
                 "E0303: use of moved place 'b'",
             ),
@@ -2351,7 +2382,7 @@ fn vwasm_matches_wasmtime_on_the_corpus() {
                 "linear struct T { v: i64 }
                  fn main() -> i64 { region r {
                      let b = r.box(T { v: 1 }); let m = r.checkpoint();
-                     r.rewind(m); let T { v } = r.take(b); v
+                     r.rewind(sink m); let T { v } = r.take(sink b); v
                  } }",
                 "E0795: cannot rewind while the linear region payload 'b' is live",
             ),
