@@ -190,6 +190,15 @@ pub const INST_EXIT_MEMORY: u64 = 126;
 // then the type's shape (`body_equal_shape`).
 pub const INST_AGG_EQ: u64 = 127;
 pub const EQ_NEGATED: u64 = 1;
+// A text comparison (`str_compare`, `==` through `<=`): the Cranelift
+// condition code of the operator, then the operands' byte order.
+pub const INST_STR_CMP: u64 = 129;
+const STR_CMP_EQ: u64 = 0;
+const STR_CMP_NE: u64 = 1;
+const STR_CMP_LT: u64 = 2;
+const STR_CMP_GE: u64 = 3;
+const STR_CMP_GT: u64 = 4;
+const STR_CMP_LE: u64 = 5;
 // `body_equal_shape`'s nodes: a scalar compared by `icmp` in a word
 // (`SHAPE_WORD`) or an `i128` (`SHAPE_WIDE`) or by `fcmp` (`SHAPE_F32`,
 // `SHAPE_F64`); a product, its field count and per field its offset and
@@ -543,6 +552,9 @@ const IEX_BAND: u64 = 19;
 const IEX_BOR: u64 = 20;
 const IEX_BXOR: u64 = 21;
 const IEX_WORD_BIN: u64 = 22;
+// A rotation (`Codegen::shift`): the sub word is 1 for `rotate_left` and
+// 2 for `rotate_right`.
+const IEX_ROTATE: u64 = 23;
 
 // Sub-operations of `INST_WRITE_OP`.
 const WOP_IADD: u64 = 1;
@@ -1890,6 +1902,17 @@ impl Gen {
                 }
                 return false;
             }
+            let rotation = get(in self.tables.rotations, op);
+            if rotation != 0 && l1 == LANE_I64 {
+                kind = INST_INT_EXTRA;
+                extra.push(IEX_ROTATE);
+                extra.push(widen_u64(rotation));
+                extra.push(k0);
+                extra.push(k0);
+                extra.push(k1);
+                extra.push(rk);
+                return true;
+            }
             if l1 != LANE_I128 {
                 return false;
             }
@@ -2114,6 +2137,22 @@ impl Gen {
             extra.push(sub_iex);
             extra.push(0);
             extra.push(0);
+            extra.push(k0);
+            extra.push(k1);
+            extra.push(rk);
+            return true;
+        }
+        let rotation = get(in self.tables.rotations, op);
+        if rotation != 0 {
+            // `Codegen::shift`'s rotation: in the kind's own width.
+            let ik = self.kind_of(d0);
+            if ik == 0 || kind_wide(ik) {
+                return false;
+            }
+            kind = INST_INT_EXTRA;
+            extra.push(IEX_ROTATE);
+            extra.push(widen_u64(rotation));
+            extra.push(widen_u64(ik));
             extra.push(k0);
             extra.push(k1);
             extra.push(rk);
@@ -3524,7 +3563,9 @@ impl Gen {
                     && !place
                     && (field_pass == PASS_IN
                         || (field_pass == PASS_SINK && self.split_source(widen_u64(i.dest)))
-                        || (field_pass == PASS_INOUT && self.body_call_lends(widen_u64(i.dest))));
+                        || (field_pass == PASS_INOUT
+                            && (self.body_call_lends(widen_u64(i.dest))
+                                || self.body_seq_lends(widen_u64(i.dest)))));
                 // A struct field read by value is copied out of its place
                 // (#2811, fnptrs `pick`).
                 let copied_field = res_lane == LANE_PRODUCT
@@ -3903,6 +3944,9 @@ impl Gen {
                 && kind != INST_SPLIT_READ
                 && kind != INST_SPLIT_COPY
                 && kind != INST_RAISE
+                // An early `return` is a word zero whatever type its
+                // expression takes (`Codegen::exit_to`'s `self.zero()`).
+                && kind != INST_EXIT
             {
                 return false;
             }
@@ -3922,6 +3966,7 @@ impl Gen {
                 && kind != INST_SPLIT_LOAD
                 && kind != INST_ICONST
                 && kind != INST_AGG_EQ
+                && kind != INST_STR_CMP
             {
                 for k in 0..ops.len() {
                     if self.body_lane(n32(u64_at(in h.vty, u64_at(in ops, k)))) == LANE_PRODUCT {
@@ -5767,13 +5812,30 @@ impl Gen {
         inout extra: ChunkSeq[u64]
     ) -> bool {
         let ops_s = self.ops;
-        if op != ops_s.eq && op != ops_s.ne {
-            return false;
-        }
         let d0 = default_type(inout self.ctx.types, t0);
         let d1 = default_type(inout self.ctx.types, t1);
         // Text compares by its bytes (`str_compare`), not by its words.
-        if d0 != d1 || self.is_text(d0) {
+        if self.is_text(d0) || self.is_text(d1) {
+            let cc = if op == ops_s.eq {
+                STR_CMP_EQ
+            } else if op == ops_s.ne {
+                STR_CMP_NE
+            } else if op == ops_s.lt {
+                STR_CMP_LT
+            } else if op == ops_s.ge {
+                STR_CMP_GE
+            } else if op == ops_s.gt {
+                STR_CMP_GT
+            } else if op == ops_s.le {
+                STR_CMP_LE
+            } else {
+                return false;
+            };
+            kind = INST_STR_CMP;
+            extra.push(cc);
+            return true;
+        }
+        if (op != ops_s.eq && op != ops_s.ne) || d0 != d1 {
             return false;
         }
         let size = self.body_product_size(d0);

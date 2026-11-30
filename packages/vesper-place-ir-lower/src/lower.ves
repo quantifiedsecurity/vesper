@@ -1158,6 +1158,53 @@ fn is_array_set(in l: L, ex: Ex, callee: Ex) -> bool {
     true
 }
 
+// `a.len()` on an array: its length as a literal, as Rust's arrays lowering
+// rewrites it. A base that is not a place (`place_like`: a name, a literal
+// or a field of one) is still evaluated first, for its effects.
+const ARRAY_LEN_METHOD: Str = "len";
+
+fn array_type(in l: L, base: Ex) -> u32 {
+    let ty = span_type(in l, base.s0, base.s1);
+    if ty == NONE32 || l.ctx.types.kind(ty) != TyKind::Tuple || l.ctx.types.arity(ty) == 0 {
+        return NONE32;
+    }
+    let first = l.ctx.types.arg(ty, 0);
+    for i in 1..l.ctx.types.arity(ty) {
+        if l.ctx.types.arg(ty, i) != first {
+            return NONE32;
+        }
+    }
+    ty
+}
+
+fn is_array_len(in l: L, ex: Ex, callee: Ex) -> bool {
+    if ex.n != 0 || !l.ctx.names.spells(n32(callee.b), in ARRAY_LEN_METHOD.as_bytes()) {
+        return false;
+    }
+    array_type(in l, l.ast.ex(callee.a)) != NONE32
+}
+
+fn place_like(in l: L, id: u64) -> bool {
+    let e = l.ast.ex(id);
+    if e.kind == X_NAME || e.kind == X_LITERAL {
+        return true;
+    }
+    if e.kind == X_FIELD {
+        return place_like(in l, e.a);
+    }
+    false
+}
+
+fn array_len(inout l: L, ex: Ex, callee: Ex) -> u32 {
+    if !place_like(in l, callee.a) {
+        expr(inout l, callee.a);
+    }
+    let ty = array_type(in l, l.ast.ex(callee.a));
+    let ops_start = l.operands.len();
+    put_literal(inout l, Lit::Int, l.ctx.types.arity(ty), 0);
+    emit(inout l, Op::Const, ops_start, ex.s0, ex.s1)
+}
+
 fn array_set(inout l: L, ex: Ex, callee: Ex) -> u32 {
     let index = expr(inout l, l.ast.x(inc(ex.b)));
     let value = expr(inout l, l.ast.x(add(ex.b, inc(wrapping_mul(ARRAY_SET_VALUE_ARG, 2)))));
@@ -1798,6 +1845,9 @@ fn call(inout l: L, ex: Ex) -> u32 {
     }
     if name == NONE32 && callee.kind == X_FIELD && is_array_set(in l, ex, callee) {
         return array_set(inout l, ex, callee);
+    }
+    if name == NONE32 && callee.kind == X_FIELD && is_array_len(in l, ex, callee) {
+        return array_len(inout l, ex, callee);
     }
     if name == NONE32 {
         return indirect(inout l, ex, callee);
