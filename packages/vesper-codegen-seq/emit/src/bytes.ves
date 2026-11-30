@@ -1268,6 +1268,7 @@ pub fn compare_bytes(
 // `Needle`'s kinds `find_bytes` builds: one byte, or either of two.
 const NEEDLE_ONE: u64 = 0;
 const NEEDLE_EITHER: u64 = 1;
+const NEEDLE_NOT_IN: u64 = 2;
 const BYTE_MASK: i64 = 255;
 
 // `byte_scan_op`'s `find_byte` (`either` false: byte `x`) or
@@ -1304,6 +1305,36 @@ pub fn find_bytes(
         }
     };
     find_first(inout b, in m, p, len, n, simd, optimize)
+}
+
+// `find_not_in` (`SeqOp::FindNotIn`): the first byte whose class bit is
+// not set by the `lo`/`hi` tables (selected by `high`, its low bit), as
+// the body emitter calls it (#3407): whether one was found, and its index.
+pub fn find_not_in_bytes(
+    inout b: Builder,
+    in m: Module,
+    p: Value,
+    len: Value,
+    lo: Value,
+    hi: Value,
+    high: Value,
+    optimize: bool,
+) -> (Value, Value) eff [Ffi[Cranelift]] {
+    let simd_base = byte_scans_vectorized(in m, optimize);
+    let high = ins_band_imm(inout b, high, 1);
+    let shuffles = has_x86_pshufb_lowering(in m) || isa_triple_arch(in m) == arch_aarch64();
+    let simd = simd_base && shuffles;
+    if simd_base && !simd {
+        find_not_in_runs(inout b, p, len, lo, hi, high)
+    } else {
+        let n = Needle {
+            kind: NEEDLE_NOT_IN,
+            a: lo,
+            b: hi,
+            c: high,
+        };
+        find_first(inout b, in m, p, len, n, simd, optimize)
+    }
 }
 
 pub fn emit_byte_op(call: u64, inout b: Builder, in m: Module) eff [Ffi[Cranelift]] {
@@ -1713,20 +1744,8 @@ pub fn emit_byte_op(call: u64, inout b: Builder, in m: Module) eff [Ffi[Cranelif
         } else {
             let lo = value_of_word(call_arg(call, 14));
             let hi = value_of_word(call_arg(call, 15));
-            let high = ins_band_imm(inout b, value_of_word(call_arg(call, 16)), 1);
-            let shuffles = has_x86_pshufb_lowering(in m) || isa_triple_arch(in m) == arch_aarch64();
-            let simd = simd_base && shuffles;
-            if simd_base && !simd {
-                find_not_in_runs(inout b, p, len, lo, hi, high)
-            } else {
-                let n = Needle {
-                    kind: 2,
-                    a: lo,
-                    b: hi,
-                    c: high,
-                };
-                find_first(inout b, in m, p, len, n, simd, optimize)
-            }
+            let high = value_of_word(call_arg(call, 16));
+            find_not_in_bytes(inout b, in m, p, len, lo, hi, high, optimize)
         };
         let u64_e = ElemDesc {
             flags: 64 << 8,

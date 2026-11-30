@@ -311,6 +311,13 @@ const SEQ_TRUNCATE: u64 = 60;
 const TRUNCATE_LABEL: Str = "Truncate";
 // `truncate`'s operands: the receiver and the new length.
 const TRUNCATE_OPERANDS: u64 = 2;
+// `fill(v)` of a slice or sequence of plain elements (#3407, grammar's
+// `pk_unpack_into`): the form, whether the receiver is a `ChunkSeq`, the
+// element stride, then its descriptor's flags and type code.
+const SEQ_FILL: u64 = 62;
+const FILL_LABEL: Str = "Fill";
+// `fill`'s operands: the receiver and the value.
+const FILL_OPERANDS: u64 = 2;
 // A `ChunkSeq`'s `pop` (#2653) with its `Option` kept as tag and payload
 // words, as `SEQ_LAST`'s is.
 const SEQ_POP: u64 = 52;
@@ -395,6 +402,12 @@ const FIND_BYTE_LABEL: Str = "FindByte";
 const FIND_EITHER_LABEL: Str = "FindEither";
 const FIND_BYTE_OPERANDS: u64 = 2;
 const FIND_EITHER_OPERANDS: u64 = 3;
+// `find_not_in`: the receiver, the two class tables and the high flag.
+const FIND_NOT_IN_LABEL: Str = "FindNotIn";
+const FIND_NOT_IN_OPERANDS: u64 = 4;
+// `SEQ_FIND`'s mode words: 0 `find_byte`, then `find_either`, `find_not_in`.
+const FIND_MODE_EITHER: u64 = 1;
+const FIND_MODE_NOT_IN: u64 = 2;
 // The label @vesper/place-ir-lower gives a `SeqOp::Wide`
 // (`Wide(Wide { bytes: B, big: G, write: W, total: T })`), and a
 // hoisted one's prefix.
@@ -4062,14 +4075,24 @@ impl Gen {
         }
         let find_byte = self.ctx.names.spells(label, in FIND_BYTE_LABEL.as_bytes());
         let find_either = self.ctx.names.spells(label, in FIND_EITHER_LABEL.as_bytes());
-        if (find_byte && n == FIND_BYTE_OPERANDS) || (find_either && n == FIND_EITHER_OPERANDS) {
+        let find_not_in = self.ctx.names.spells(label, in FIND_NOT_IN_LABEL.as_bytes());
+        if (find_byte && n == FIND_BYTE_OPERANDS)
+            || (find_either && n == FIND_EITHER_OPERANDS)
+            || (find_not_in && n == FIND_NOT_IN_OPERANDS)
+        {
             let (stride, _) = self.body_elem(receiver);
             if !(slice || chunk) || stride != STRIDE_BYTE {
                 return false;
             }
             extra.push(SEQ_FIND);
             extra.push(if chunk { 1 } else { 0 });
-            extra.push(if find_either { 1 } else { 0 });
+            extra.push(if find_not_in {
+                FIND_MODE_NOT_IN
+            } else if find_either {
+                FIND_MODE_EITHER
+            } else {
+                0
+            });
             let k = self.ctx.world.k;
             return self.body_option(in h, i, k.u64_, inout extra);
         }
@@ -4403,9 +4426,32 @@ impl Gen {
             return true;
         }
 
+        if (slice || chunk)
+            && n == FILL_OPERANDS
+            && self.ctx.names.spells(label, in FILL_LABEL.as_bytes())
+        {
+            let (stride, lane) = self.body_elem(receiver);
+            if stride == 0 {
+                return false;
+            }
+            let elem = default_type(inout self.ctx.types, self.ctx.types.arg(receiver, 0));
+            let (flags, ty) = self.body_elem_desc(elem, stride, lane);
+            extra.push(SEQ_FILL);
+            extra.push(if chunk { 1 } else { 0 });
+            extra.push(stride);
+            extra.push(flags);
+            extra.push(ty);
+            return true;
+        }
         if chunk && n == 3 && label == ops_s.seq_resize {
             let (stride, lane) = self.body_elem(receiver);
-            let l = self.body_receiver_local(in h, i);
+            let mut steps: ChunkSeq[u64] = ChunkSeq::new[u64]();
+            let mut l = self.body_receiver_local(in h, i);
+            if l == NONE64 {
+                // A field of a struct, as `push`'s receiver (bounds_hoist's
+                // `self.flags.resize(..)`).
+                l = self.body_receiver_field(in h, i, inout steps);
+            }
             if stride == 0 || l == NONE64 {
                 return false;
             }
@@ -4416,6 +4462,8 @@ impl Gen {
             extra.push(flags);
             extra.push(ty);
             extra.push(l);
+            extra.push(steps.len());
+            extra.extend(in steps.as_slice());
             return true;
         }
         if chunk && n == 2 && label == ops_s.seq_extend {

@@ -7546,6 +7546,195 @@ fn vesper_find_bytes_match() {
 /// scanners.
 const MIN_FIND_BYTES_EMITTED: u64 = 12;
 
+/// `find_not_in` of a slice and a `ChunkSeq` (#3407, response's
+/// `response_plan_header`): a class of low bytes, one with the high half,
+/// returned as its `Option`; the optimize path scans 16 bytes at a time.
+const FIND_NOT_IN: &str = "
+fn word_end(in s: Slice[u8]) -> Option[u64] {
+    s.find_not_in(18446744073709551615, 18446744073709551615, false)
+}
+
+fn digits_end(in s: ChunkSeq[u8], high: bool) -> u64 {
+    match s.find_not_in(18428729675200069632, 0, high) {
+        Option::Some(i) => i,
+        Option::None => 99,
+    }
+}
+
+fn main() -> i64 {
+    let mut s: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    for i in 0..40 {
+        s.push(48);
+    }
+    s.push(200);
+    s.push(32);
+    let at = match word_end(in s.as_slice()) {
+        Option::Some(i) => i,
+        Option::None => 7,
+    };
+    wrapping_i64(at ^ digits_end(in s, true) ^ digits_end(in s, false))
+}
+";
+
+#[test]
+fn vesper_find_not_in_matches() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(FIND_NOT_IN);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        let before = EMITTED_HERE.with(std::cell::Cell::get);
+        let total = both("find_not_in", &checked.world, true);
+        let emitted = EMITTED_HERE.with(std::cell::Cell::get) - before;
+        eprintln!(
+            "find_not_in: {}; {emitted} functions emitted from Vesper",
+            total.summary()
+        );
+        let ran = if cross() { 0 } else { 2 };
+        assert_eq!((total.worlds, total.ran), (2, ran), "{}", total.summary());
+        let min_emitted = if cross() {
+            MIN_FIND_NOT_IN_EMITTED / 2
+        } else {
+            MIN_FIND_NOT_IN_EMITTED
+        };
+        assert!(
+            emitted >= min_emitted,
+            "only {emitted} find_not_in functions came from Vesper (expected {min_emitted})"
+        );
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
+
+/// `FIND_NOT_IN`'s functions emitted from Vesper on this test's thread,
+/// both settings, both comparisons of a JIT-running host.
+const MIN_FIND_NOT_IN_EMITTED: u64 = 6;
+
+/// `fill` of a byte slice lent `inout` (grammar's `pk_unpack_into`), a
+/// word `ChunkSeq`, a four-byte `ChunkSeq` and a sub-slice (#3407).
+const FILL_SEQS: &str = "
+fn zero(inout s: Slice[u8]) {
+    s.fill(0);
+}
+
+fn words(inout s: ChunkSeq[u64], v: u64) -> u64 {
+    s.fill(v);
+    s.len()
+}
+
+fn quarters(n: u64) -> u64 {
+    let mut s: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    for i in 0..n {
+        s.push(5);
+    }
+    s.fill(9);
+    s.len()
+}
+
+fn main() -> i64 {
+    let mut b: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    for i in 0..20 {
+        b.push(165);
+    }
+    zero(inout b[4..9]);
+    let mut w: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for i in 0..6 {
+        w.push(i);
+    }
+    wrapping_i64(words(inout w, 3) ^ quarters(7) ^ b.len())
+}
+";
+
+#[test]
+fn vesper_fill_seqs_match() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(FILL_SEQS);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        let before = EMITTED_HERE.with(std::cell::Cell::get);
+        let total = both("fill_seqs", &checked.world, true);
+        let emitted = EMITTED_HERE.with(std::cell::Cell::get) - before;
+        eprintln!(
+            "fill_seqs: {}; {emitted} functions emitted from Vesper",
+            total.summary()
+        );
+        let ran = if cross() { 0 } else { 2 };
+        assert_eq!((total.worlds, total.ran), (2, ran), "{}", total.summary());
+        let min_emitted = if cross() {
+            MIN_FILL_SEQS_EMITTED / 2
+        } else {
+            MIN_FILL_SEQS_EMITTED
+        };
+        assert!(
+            emitted >= min_emitted,
+            "only {emitted} fill functions came from Vesper (expected {min_emitted})"
+        );
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
+
+/// `FILL_SEQS`' functions emitted from Vesper on this test's thread, both
+/// settings, both comparisons of a JIT-running host.
+const MIN_FILL_SEQS_EMITTED: u64 = 6;
+
+/// `resize` of a `ChunkSeq` field of an `inout` struct (#3407,
+/// bounds_hoist's `self.flags.resize(..)`), growing past its capacity and
+/// shrinking.
+const RESIZE_FIELDS: &str = "
+struct Tables {
+    flags: ChunkSeq[u8],
+    map: ChunkSeq[u64],
+}
+
+fn grow(inout t: Tables, n: u64) -> u64 {
+    t.flags.resize(n, 1);
+    t.map.resize(n, 7);
+    t.flags.len() ^ t.map.len()
+}
+
+fn main() -> i64 {
+    let mut t = Tables { flags: ChunkSeq::new[u8](), map: ChunkSeq::new[u64]() };
+    t.map.push(3);
+    let a = grow(inout t, 40);
+    let b = grow(inout t, 5);
+    let c = grow(inout t, 90);
+    wrapping_i64(a ^ b ^ c ^ t.map.len())
+}
+";
+
+#[test]
+fn vesper_resize_fields_match() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(RESIZE_FIELDS);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        let before = EMITTED_HERE.with(std::cell::Cell::get);
+        let total = both("resize_fields", &checked.world, true);
+        let emitted = EMITTED_HERE.with(std::cell::Cell::get) - before;
+        eprintln!(
+            "resize_fields: {}; {emitted} functions emitted from Vesper",
+            total.summary()
+        );
+        let ran = if cross() { 0 } else { 2 };
+        assert_eq!((total.worlds, total.ran), (2, ran), "{}", total.summary());
+        let min_emitted = if cross() {
+            MIN_RESIZE_FIELDS_EMITTED / 2
+        } else {
+            MIN_RESIZE_FIELDS_EMITTED
+        };
+        assert!(
+            emitted >= min_emitted,
+            "only {emitted} field resize functions came from Vesper (expected {min_emitted})"
+        );
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
+
+/// `RESIZE_FIELDS`' functions emitted from Vesper on this test's thread,
+/// both settings, both comparisons of a JIT-running host.
+const MIN_RESIZE_FIELDS_EMITTED: u64 = 2;
+
 /// Sequence fields of `in` struct parameters read once at entry (#2873,
 /// crucible's `Fuzzer::cmp_row`, h3's `capsule_reader_core_at_boundary`):
 /// `seq_entry_view` loads the field's handle at entry, and every access

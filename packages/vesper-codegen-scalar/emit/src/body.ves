@@ -63,7 +63,7 @@ use @vesper/codegen-seq-emit::seq_ops::{sub_slice};
 use @vesper/codegen-seq-emit::hoist::{bounds_guard};
 use @vesper/codegen-seq-emit::strings::{str_append, str_push_char};
 use @vesper/codegen-seq-emit::bytes::{
-    compare_bytes, find_bytes, seq_fill_elems, seq_move_overlapping
+    compare_bytes, find_bytes, find_not_in_bytes, seq_fill_elems, seq_move_overlapping
 };
 use @vesper/codegen-seq-emit::common::{
     ElemDesc, NO_VALUE_WORD, alloc, copy_bytes, runtime_call, seq_move, seq_set_len_if
@@ -285,6 +285,11 @@ const SEQ_COPY_FROM: u64 = 54;
 const SEQ_COPY_WITHIN: u64 = 55;
 // Where `copy_within`'s destination index sits among its operands.
 const COPY_WITHIN_AT: u64 = 3;
+// `find_byte`, `find_either` and `find_not_in`'s plan modes (the word after
+// the receiver kind), and where `find_not_in`'s `high` operand sits.
+const FIND_MODE_EITHER: u64 = 1;
+const FIND_MODE_NOT_IN: u64 = 2;
+const FIND_NOT_IN_HIGH: u64 = 3;
 // `ChunkSeq::with_capacity` (`seq_make`), then its element stride.
 const SEQ_WITH_CAPACITY: u64 = 41;
 // `SEQ_FUSED_TRY_GET` and `SEQ_TRY_GET` of a `ChunkSeq` receiver.
@@ -312,6 +317,9 @@ const SEQ_CLEAR: u64 = 48;
 // `ChunkSeq::truncate` of elements with nothing to drop: the length
 // lowered to the shorter of itself and the operand (`seq_set_len_if`).
 const SEQ_TRUNCATE: u64 = 60;
+// `fill(v)` of a slice or sequence of plain elements (#3407): each element
+// stored with `seq_fill_elems`.
+const SEQ_FILL: u64 = 62;
 // `eq`, `eq_ignore_ascii_case` or `cmp` of two byte slices or sequences
 // (#2653): the form, whether each is a `ChunkSeq`, whether folding case,
 // whether `cmp`.
@@ -3008,6 +3016,34 @@ impl Body {
             seq_set_len_if(inout b, x, some, zero);
             return zero;
         }
+        if form == SEQ_FILL {
+            let chunk = w.next() != 0;
+            let stride = w.next();
+            let flags = w.next();
+            let ty = w.next();
+            let (handle, start, len) = if chunk {
+                self.chunk_view(inout b, x)
+            } else {
+                self.seq_view(inout b, x)
+            };
+            let desc = ElemDesc { flags: flags, size_or_ty: ty, stride: wrapping_i64(stride) };
+            // The fill reads the data word itself, trusted when the header
+            // is invariant.
+            let invariant = self.is_invariant(handle);
+            seq_fill_elems(
+                inout b,
+                in m,
+                handle,
+                start,
+                len,
+                y,
+                desc,
+                self.optimize,
+                NO_VALUE_WORD,
+                invariant
+            );
+            return ins_iconst(inout b, ty_i64(), 0);
+        }
         if form == SEQ_TRUNCATE {
             let len = self.seq_word(inout b, x, HEADER_LEN);
             let shorter = ins_icmp(inout b, cc_ult(), y, len);
@@ -3050,7 +3086,7 @@ impl Body {
             return compare_bytes(inout b, in m, p, q, len, len2, order, fold, self.optimize);
         }
         if form == SEQ_FIND {
-            return self.seq_find(inout b, inout m, inout w, x, y, z, dest);
+            return self.seq_find(inout b, inout m, inout w, in ops, x, y, z, dest);
         }
         if form == SEQ_LAST
             || form == SEQ_POP
@@ -3278,13 +3314,15 @@ impl Body {
         inout b: Builder,
         inout m: Module,
         inout w: Words,
+        in ops: ChunkSeq[u64],
         x: Value,
         y: Value,
         z: Value,
         dest: u64
     ) -> Value eff [Ffi[Cranelift]] {
         let chunk = w.next() != 0;
-        let either = w.next() != 0;
+        let mode = w.next();
+        let either = mode == FIND_MODE_EITHER;
         let (handle, start, len) = if chunk {
             self.chunk_view(inout b, x)
         } else {
@@ -3292,7 +3330,12 @@ impl Body {
         };
         let zero = ins_iconst(inout b, ty_i64(), 0);
         let p = self.seq_elem_addr(inout b, handle, start, zero, STRIDE_BYTE);
-        let (present, index) = find_bytes(inout b, in m, p, len, either, y, z, zero, self.optimize);
+        let (present, index) = if mode == FIND_MODE_NOT_IN {
+            let high = self.value(at64(in ops, FIND_NOT_IN_HIGH));
+            find_not_in_bytes(inout b, in m, p, len, y, z, high, self.optimize)
+        } else {
+            find_bytes(inout b, in m, p, len, either, y, z, zero, self.optimize)
+        };
         let o = self.option_open(inout b, in m, inout w, dest, present);
         if is_invalid(o.out) {
             return o.out;
@@ -3652,6 +3695,10 @@ impl Body {
         let flags = w.next();
         let ty = w.next();
         let local = w.next();
+        let mut steps: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        for _ in 0..w.next() {
+            steps.push(w.next());
+        }
         let len = self.seq_word(inout b, x, HEADER_LEN);
         let longer = ins_icmp(inout b, cc_ugt(), n, len);
         let grow = create_block(inout b);
@@ -3673,7 +3720,7 @@ impl Body {
             desc: ElemDesc { flags: flags, size_or_ty: ty, stride: wrapping_i64(stride) },
             source: (x, x, x),
         };
-        self.reserve_then(inout b, inout m, x, n, local, in ChunkSeq::new[u64](), t);
+        self.reserve_then(inout b, inout m, x, n, local, in steps, t);
         ins_jump0(inout b, done);
         switch_to_block(inout b, done);
         ins_iconst(inout b, ty_i64(), 0)
