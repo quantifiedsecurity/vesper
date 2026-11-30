@@ -706,6 +706,7 @@ impl<'m> Writer<'m> {
     fn module(&mut self, m: &'m Module) -> [Vec<u64>; 5] {
         let Module {
             items,
+            source_layout: _,
             type_aliases,
             symbolic_array_lengths: _,
             sugar_origins: _,
@@ -876,7 +877,7 @@ pub fn optimize_module_input(
 ) -> Vec<u8> {
     let defaulted: Vec<_> = types
         .iter()
-        .map(|(&span, ty)| (span, vesper::numeric::default_type(ty)))
+        .map(|(span, ty)| (span, vesper::numeric::default_type(ty)))
         .filter(|(_, ty)| *ty != Type::Infer)
         .collect();
     let mut w = Writer::new();
@@ -897,7 +898,7 @@ pub fn optimize_module_input(
         0,
         types.len() as u64,
     ];
-    for (&(start, end), ty) in types {
+    for ((start, end), ty) in types {
         out.extend([start as u64, end as u64, type_code(ty)]);
     }
     out.push(defaulted.len() as u64);

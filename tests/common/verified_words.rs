@@ -307,8 +307,8 @@ pub fn mono_input_with(
     }
     words.push(calls.len() as u64);
     for ((start, end), args) in calls {
-        words.push(*start as u64);
-        words.push(*end as u64);
+        words.push(start as u64);
+        words.push(end as u64);
         words.push(args.len() as u64);
         for (k, ty) in args {
             let n = t.enc.name(k);

@@ -429,7 +429,7 @@ pub(crate) fn check_source_with_sugar(
     for ts in [&checked.expression_types, &checked.world.types] {
         type_budget(ts.values(), limits, &mut remaining)?;
         for (key, ty) in ts {
-            metadata(key, &mut bytes)?;
+            metadata(&key, &mut bytes)?;
             metadata(ty, &mut bytes)?;
         }
     }

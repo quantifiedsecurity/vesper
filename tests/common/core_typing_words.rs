@@ -711,10 +711,10 @@ pub fn rust_types(w: &World, checked: &[(usize, usize)]) -> String {
     for &(a, b) in checked {
         out.push_str(&format!("F {a} {b}\n"));
         for ((s, t), ty) in w.types.range((a, 0)..) {
-            if *s > b {
+            if s > b {
                 break;
             }
-            if *t <= b {
+            if t <= b {
                 out.push_str(&format!("T {s} {t} {ty:?}\n"));
             }
         }

@@ -891,7 +891,7 @@ fn escapes(
 pub(crate) fn check_forwards(
     lowered: &Lowered,
     world: &crate::check::World,
-    resolved: &BTreeMap<(usize, usize), String>,
+    resolved: &SourceTable<String>,
 ) -> Vec<Diagnostic> {
     let mut out = vec![];
     for fw in &lowered.forwards {

@@ -80,6 +80,7 @@ pub fn elaborate(module: &Module, cx: &Context) -> Elaborated {
     }
     Elaborated {
         module: Module {
+            source_layout: module.source_layout.clone(),
             items,
             type_aliases: module.type_aliases.clone(),
             symbolic_array_lengths: module.symbolic_array_lengths,

@@ -793,8 +793,8 @@ mod isa {
         }
         i.word(w.types.len() as u64);
         for ((s, e), t) in &w.types {
-            i.word(*s as u64);
-            i.word(*e as u64);
+            i.word(s as u64);
+            i.word(e as u64);
             i.ty(t);
         }
         i.0

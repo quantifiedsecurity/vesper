@@ -1238,11 +1238,11 @@ fn derive_inner(
     }
     let mut max_type_bytes = 1usize;
     for (key, ty) in &checked.checked().expression_types {
-        type_walk(ty, 0, &mut b, !static_callees.contains(key))?;
+        type_walk(ty, 0, &mut b, !static_callees.contains(&key))?;
         max_type_bytes = max_type_bytes.max(b.inspect(ty)?);
     }
     for (key, ty) in &world.types {
-        type_walk(ty, 0, &mut b, !static_callees.contains(key))?;
+        type_walk(ty, 0, &mut b, !static_callees.contains(&key))?;
         max_type_bytes = max_type_bytes.max(b.inspect(ty)?);
     }
     for ty in world.function_results.values() {

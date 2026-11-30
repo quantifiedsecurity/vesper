@@ -6,23 +6,30 @@
 //! [`Layered`] keeps those earlier entries behind an [`Rc`], shared by every
 //! copy, and only the current function's entries are copied. It reads and
 //! writes like the `BTreeMap` it stands for.
-use std::{collections::BTreeMap, rc::Rc};
+use crate::ast::{SourceLayout, SourceTable};
+use std::rc::Rc;
 
 type Key = (usize, usize);
 
 #[derive(Clone, Debug)]
 pub(super) struct Layered<V> {
     /// The entries as of the last [`Self::freeze`], shared by copies.
-    below: Rc<BTreeMap<Key, V>>,
+    below: Rc<SourceTable<V>>,
     /// Changes since then: `None` removes the entry below.
-    above: BTreeMap<Key, Option<V>>,
+    above: SourceTable<Option<V>>,
 }
 
 impl<V> Default for Layered<V> {
     fn default() -> Self {
+        Self::new(SourceLayout::default())
+    }
+}
+
+impl<V> Layered<V> {
+    pub(super) fn new(layout: SourceLayout) -> Self {
         Self {
-            below: Rc::default(),
-            above: BTreeMap::new(),
+            below: Rc::new(SourceTable::with_layout(layout.clone())),
+            above: SourceTable::with_layout(layout),
         }
     }
 }
@@ -48,15 +55,9 @@ impl<V: Clone> Layered<V> {
 
     /// Removes the entries whose span lies within `start..=end`.
     pub(super) fn remove_within(&mut self, start: usize, end: usize) {
-        let range = (start, 0)..=(end, usize::MAX);
-        let inside: Vec<Key> = self
-            .below
-            .range(range.clone())
-            .map(|(k, _)| *k)
-            .chain(self.above.range(range).map(|(k, _)| *k))
-            .filter(|k| k.1 <= end)
-            .collect();
-        for k in inside {
+        let below = self.below.keys_within(start, end);
+        let above = self.above.keys_within(start, end);
+        for k in below.into_iter().chain(above) {
             self.above.insert(k, None);
         }
     }
@@ -67,20 +68,10 @@ impl<V: Clone> Layered<V> {
         if self.above.is_empty() {
             return;
         }
-        let below = Rc::make_mut(&mut self.below);
-        for (k, v) in std::mem::take(&mut self.above) {
-            match v {
-                Some(v) => {
-                    below.insert(k, v);
-                }
-                None => {
-                    below.remove(&k);
-                }
-            }
-        }
+        Rc::make_mut(&mut self.below).apply_changes(&mut self.above);
     }
 
-    pub(super) fn into_map(mut self) -> BTreeMap<Key, V> {
+    pub(super) fn into_map(mut self) -> SourceTable<V> {
         self.freeze();
         Rc::try_unwrap(self.below).unwrap_or_else(|shared| (*shared).clone())
     }
@@ -123,6 +114,10 @@ mod tests {
             }
         }
         assert_eq!(copy.get(&(2, 2)), Some(&2));
-        assert_eq!(l.into_map(), m);
+        assert!(
+            l.into_map()
+                .iter()
+                .eq(m.iter().map(|(&key, value)| (key, value)))
+        );
     }
 }

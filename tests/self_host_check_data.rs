@@ -177,10 +177,10 @@ fn constructor_queries(w: &World) -> Vec<(Option<String>, String)> {
 /// Span probes: every expression span, every partial and overflowing
 /// operation, and a span next to each expression that is none of them.
 fn span_probes(w: &World) -> Vec<(usize, usize)> {
-    let mut out: Vec<(usize, usize)> = w.types.keys().copied().collect();
+    let mut out: Vec<(usize, usize)> = w.types.keys().collect();
     out.extend(w.partial_ops.iter().copied());
     out.extend(w.overflow_ops.iter().copied());
-    out.extend(w.types.keys().map(|(a, b)| (*a, b + 1)));
+    out.extend(w.types.keys().map(|(a, b)| (a, b + 1)));
     out
 }
 

@@ -776,7 +776,7 @@ impl Enc {
         }
         out.push(w.types.len() as u64);
         for ((a, b), t) in &w.types {
-            out.extend([*a as u64, *b as u64]);
+            out.extend([a as u64, b as u64]);
             out.push(self.ty(t));
         }
         Self::spans(&mut out, &w.partial_ops);

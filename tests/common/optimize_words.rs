@@ -286,7 +286,7 @@ impl Batch {
         }
         let mut words = vec![types.len() as u64];
         for ((s, e), t) in types {
-            words.extend([*s as u64, *e as u64, type_code(t)]);
+            words.extend([s as u64, e as u64, type_code(t)]);
         }
         words.push(w.count);
         words.extend(&w.exprs);

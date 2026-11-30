@@ -431,7 +431,7 @@ impl DriverGraph {
     /// `Loading::finish` takes them from the loader.
     fn finish(
         self,
-        module: Module,
+        mut module: Module,
         qualified: BTreeMap<String, String>,
         diagnostics: Vec<PackageDiagnostic>,
     ) -> Assembled {
@@ -500,13 +500,15 @@ impl DriverGraph {
                 source.text = text;
             }
         }
+        let sources = SourceMap {
+            files,
+            qualified,
+            expansions: Default::default(),
+        };
+        module.source_layout = sources.layout();
         Assembled {
             module,
-            sources: SourceMap {
-                files,
-                qualified,
-                expansions: Default::default(),
-            },
+            sources,
             diagnostics,
             manifest_errors: vec![],
             package: packages.first().copied().unwrap_or_default().to_owned(),

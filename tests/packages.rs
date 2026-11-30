@@ -62,12 +62,45 @@ fn checked_file_locations_survive_a_different_graph_root() {
             Some(file.text.len()..file.text.len())
         );
         assert_eq!(file.local_span(&(file.base..eof + 1)), None);
-        (file.base, file.id.clone(), types)
+        (file.clone(), checked.expression_types, types)
     };
-    let (base, file, types) = locations(GEOMETRY);
-    let (new_base, new_file, new_types) = locations(APP);
-    assert_ne!(base, new_base);
-    assert_eq!((file, types), (new_file, new_types));
+    let (file, types, expected) = locations(GEOMETRY);
+    let (rebased, rebased_types, found) = locations(APP);
+    assert_ne!(file.base, rebased.base);
+    assert_eq!(file.id, rebased.id);
+    assert_eq!(expected, found);
+    let expected = expected.iter().map(|(span, ty)| (span.clone(), ty));
+    assert!(file.expression_types(&rebased_types).eq(expected.clone()));
+    assert!(rebased.expression_types(&types).eq(expected));
+}
+
+#[test]
+fn equal_local_ranges_have_independent_expression_types() {
+    let root = Path::new("tests/fixtures/packages/accept/local_expression_types");
+    let assembled = packages::load(root).unwrap();
+    assert!(assembled.ok());
+    let checked = check::check(&assembled.module);
+    assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+    let mut ranges = Vec::new();
+    for (source, ty) in [("src/lib.ves", "u64"), ("src/other.ves", "i64")] {
+        let source = assembled
+            .sources
+            .files
+            .iter()
+            .find(|file| file.id.as_ref().unwrap().relative == Path::new(source))
+            .unwrap();
+        let (start, _) = source.text.match_indices('7').next().unwrap();
+        let end = start + 1;
+        let local = source
+            .expression_types(&checked.expression_types)
+            .find(|(range, _)| *range == (start..end))
+            .unwrap();
+        let global = (source.base + start, source.base + end);
+        assert_eq!(local.1.name(), ty);
+        assert_eq!(checked.expression_types[&global], *local.1);
+        ranges.push(local.0);
+    }
+    assert_eq!(ranges[0], ranges[1]);
 }
 
 #[test]
@@ -236,6 +269,12 @@ fn every_import_diagnostic_has_a_reject_fixture() {
         packages::AMBIGUOUS,
         "src/shapes/area.ves",
         "'Square' is also declared in",
+    );
+    assert_rejects(
+        "ambiguous_operation",
+        packages::AMBIGUOUS,
+        "ambiguous_operation/src/other.ves",
+        "'tick' is also declared in",
     );
     assert_rejects(
         "private_variant",

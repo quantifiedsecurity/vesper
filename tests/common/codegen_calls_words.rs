@@ -209,7 +209,7 @@ fn calls_section(e: &mut Enc, w: &World, tasks: &[(String, u64)]) -> Vec<u64> {
     };
     out.push(w.calls.len() as u64);
     for ((s, t), vs) in &w.calls {
-        out.extend([*s as u64, *t as u64]);
+        out.extend([s as u64, t as u64]);
         pairs(e, vs, &mut out);
     }
     let d = &w.dyn_objects;

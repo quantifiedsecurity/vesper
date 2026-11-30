@@ -338,8 +338,8 @@ pub fn wasm_input(w: &World, program: &Program, entry: &str, o: &WasmOptions) ->
     }
     s.raw(w.calls.len() as u64);
     for ((a, b), vars) in &w.calls {
-        s.raw(*a as u64);
-        s.raw(*b as u64);
+        s.raw(a as u64);
+        s.raw(b as u64);
         s.raw(vars.len() as u64);
         for (k, ty) in vars {
             s.name(k);

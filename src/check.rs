@@ -87,7 +87,7 @@ pub struct World {
     /// enclosing scope for the call it is lent to.
     pub lent_closures: BTreeMap<String, BTreeSet<String>>,
     pub string_capacity: usize,
-    pub calls: BTreeMap<(usize, usize), BTreeMap<String, Type>>,
+    pub calls: SourceTable<BTreeMap<String, Type>>,
     /// Source trait/model elaboration metadata (empty without traits).
     pub elaboration: Elaboration,
     /// Names of the generated transcendental prelude functions this module
@@ -471,7 +471,7 @@ impl World {
                 effect_inference: vec![],
                 traits: None,
                 current: String::new(),
-                resolved: BTreeMap::new(),
+                resolved: SourceTable::new(),
                 control: vec![],
                 shadowed: vec![],
                 literals: Default::default(),
@@ -989,7 +989,7 @@ fn extract_receiver_modes(function: &mut Function, modes: &mut BTreeMap<(usize, 
 pub(crate) fn check_core(
     module: &Module,
     traits: Option<&dyn TraitCalls>,
-) -> (Checked, BTreeMap<(usize, usize), String>) {
+) -> (Checked, SourceTable<String>) {
     check_core_with_ir(module, traits, None)
 }
 
@@ -997,7 +997,7 @@ pub(crate) fn check_core_with_ir(
     module: &Module,
     traits: Option<&dyn TraitCalls>,
     retained: Option<&mut Option<crate::ir::Program>>,
-) -> (Checked, BTreeMap<(usize, usize), String>) {
+) -> (Checked, SourceTable<String>) {
     // Module constants (§2.2): every use is a call of the constant.
     let with_consts = crate::arrays::lower_consts(module);
     let module = with_consts.as_ref().unwrap_or(module);
@@ -1025,8 +1025,8 @@ pub(crate) fn check_core_with_ir(
             sugar: &ceilings,
             world: &world,
             diagnostics: collection_errors.clone(),
-            types: Default::default(),
-            calls: Default::default(),
+            types: layered::Layered::new(module.source_layout.clone()),
+            calls: layered::Layered::new(module.source_layout.clone()),
             moves: BTreeMap::new(),
             results: BTreeMap::new(),
             handler_effects: BTreeMap::new(),
@@ -1056,7 +1056,7 @@ pub(crate) fn check_core_with_ir(
             effect_inference: vec![],
             traits,
             current: String::new(),
-            resolved: BTreeMap::new(),
+            resolved: SourceTable::with_layout(module.source_layout.clone()),
             control: vec![],
             shadowed: vec![],
             literals: Default::default(),
@@ -1315,7 +1315,7 @@ struct Checker<'a> {
     effect_inference: Vec<(bool, usize, Effects, String)>,
     traits: Option<&'a dyn TraitCalls>,
     current: String,
-    resolved: BTreeMap<(usize, usize), String>,
+    resolved: SourceTable<String>,
     script_pipes: Option<BTreeMap<(usize, usize), String>>,
     os_view_params: Option<&'a BTreeSet<(usize, usize)>>,
     view_args: script_ops::ViewSites,

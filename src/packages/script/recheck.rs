@@ -26,6 +26,7 @@ impl NativeDependencies {
         }
         let Module {
             items,
+            source_layout: _,
             type_aliases,
             symbolic_array_lengths,
             sugar_origins,

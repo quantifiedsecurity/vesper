@@ -7,6 +7,10 @@ use self::names::{Names};
 use self::types::{Types, Vars, substitute, vars_new, TyKind, TyMode};
 
 const NONE32: u32 = 4294967295;
+// Source AST positions are u32. Stage 2 reserves the higher words after
+// the module slots for instantiated code (vesper-stage2/src/ast_lower.ves).
+pub const SOURCE_OFFSET_BITS: u32 = 32;
+const SOURCE_OFFSET_MASK: u64 = 4294967295;
 
 pub copy struct Adt {
     name: u32,
@@ -191,8 +195,13 @@ pub struct World {
     effects: ChunkSeq[EffectRow],
     // symbol -> effect index + 1
     effect_by_name: ChunkSeq[u32],
-    // `world.types`: the type of each checked expression span.
+    // `world.types`: the type of each checked expression span. In a package
+    // the upper word of the start is the file slot and both offsets are local.
     expr_types: ChunkSeq[SpanRow],
+    // Assembly-local module slots, in source-base order. Standalone and
+    // legacy wire inputs leave this empty. Portable lookups use the host's
+    // package/file identity and are resolved against their assembly.
+    source_bases: ChunkSeq[u64],
     // `world.partial_ops` and `world.overflow_ops`.
     partial_ops: ChunkSeq[SpanRow],
     overflow_ops: ChunkSeq[SpanRow],
@@ -210,6 +219,7 @@ pub fn world_new(k: Known) -> World {
         effects: ChunkSeq::new[EffectRow](),
         effect_by_name: ChunkSeq::new[u32](),
         expr_types: ChunkSeq::new[SpanRow](),
+        source_bases: ChunkSeq::new[u64](),
         partial_ops: ChunkSeq::new[SpanRow](),
         overflow_ops: ChunkSeq::new[SpanRow](),
     }
@@ -393,6 +403,7 @@ impl World {
             effects: effects,
             effect_by_name: copy_seq[u32](in self.effect_by_name),
             expr_types: copy_span_rows(in self.expr_types),
+            source_bases: copy_seq[u64](in self.source_bases),
             partial_ops: copy_span_rows(in self.partial_ops),
             overflow_ops: copy_span_rows(in self.overflow_ops),
         }
@@ -468,9 +479,53 @@ impl World {
         }
     }
 
+    // Anchor both endpoints at the start file, including a range crossing
+    // a file boundary, so the flat projection remains reversible. Generated
+    // instances already have a high-word namespace past all module slots.
+    pub fn expr_key(in self, start: u64, end: u64) -> (u64, u64) {
+        if self.source_bases.len() == 0 || start > SOURCE_OFFSET_MASK || end > SOURCE_OFFSET_MASK {
+            return (start, end);
+        }
+        let mut lo: u64 = 0;
+        let mut hi = self.source_bases.len();
+        while wrapping_add(lo, 1) < hi {
+            let mid = wrapping_add(lo, wrapping_sub(hi, lo) / 2);
+            if u64_at(in self.source_bases, mid) <= start {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        let base = u64_at(in self.source_bases, lo);
+        (
+            wrapping_shl_u64(lo, SOURCE_OFFSET_BITS) | wrapping_sub(start, base),
+            wrapping_sub(end, base)
+        )
+    }
+
+    pub fn expr_type_index(in self, start: u64, end: u64) -> u64 {
+        let (key_start, key_end) = self.expr_key(start, end);
+        find_span(in self.expr_types, key_start, key_end)
+    }
+
+    // Explicit projection for flat wire rows and consumers of source spans.
+    pub fn expr_type_span(in self, i: u64) -> SpanRow {
+        let row = span_row(in self.expr_types, i);
+        let slot = row.start >> SOURCE_OFFSET_BITS;
+        match self.source_bases.try_get(slot) {
+            Option::Some(base) =>
+                SpanRow {
+                    start: wrapping_add(base, row.start & SOURCE_OFFSET_MASK),
+                    end: wrapping_add(base, row.end),
+                    ty: row.ty
+                },
+            Option::None => row,
+        }
+    }
+
     // The type the checker gave expression span (start, end), or NONE32.
     pub fn expr_type(in self, start: u64, end: u64) -> u32 {
-        let i = find_span(in self.expr_types, start, end);
+        let i = self.expr_type_index(start, end);
         span_row(in self.expr_types, i).ty
     }
 
@@ -510,6 +565,32 @@ impl World {
             }
         }
         NONE32
+    }
+}
+
+test {
+    fn test_expression_types_use_file_local_coordinates() -> bool {
+        let mut names = self::names::names_new();
+        let mut world = world_new(known_new(inout names));
+        world.source_bases.push(0);
+        world.source_bases.push(20);
+        let (a0, a1) = world.expr_key(2, 4);
+        let (b0, b1) = world.expr_key(22, 24);
+        let instance = wrapping_shl_u64(world.source_bases.len(), SOURCE_OFFSET_BITS);
+        let (c0, c1) = world.expr_key(wrapping_add(instance, 2), wrapping_add(instance, 4));
+        world.expr_types.push(SpanRow { start: a0, end: a1, ty: 1 });
+        world.expr_types.push(SpanRow { start: b0, end: b1, ty: 2 });
+        world.expr_types.push(SpanRow { start: c0, end: c1, ty: 3 });
+        let _ = world.source_bases.try_set(1, 40);
+        let projected = world.expr_type_span(1);
+        let cloned = world.deep_clone_in_heap();
+        a0 != b0
+            && a1 == b1
+            && world.expr_type(2, 4) == 1
+            && cloned.expr_type(42, 44) == 2
+            && projected.start == 42
+            && projected.end == 44
+            && cloned.expr_type(wrapping_add(instance, 2), wrapping_add(instance, 4)) == 3
     }
 }
 

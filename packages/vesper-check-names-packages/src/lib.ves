@@ -26,7 +26,7 @@ use @vesper-std/intern::{Interner, symbol_from_id};
 use @vesper-std/arena::{idx_from_raw};
 use @vesper/check-data::{pack_text};
 use self::state::{
-    St, at32, at64, at8, intern_str, join_path, kind_model, kind_value, emit, err, hi, inc,
+    Binding, St, at32, at64, at8, intern_str, join_path, kind_model, kind_value, emit, err, hi, inc,
     kind_has, kind_sugar, lo, n32, none, pair, push_sym, put, put_decimal, put_sym, st_new, w
 };
 use self::load::{
@@ -94,14 +94,13 @@ fn hidden_and_variants(inout loader: St) {
             continue;
         }
         let key = pair(at32(in loader.enum_mod, enum_index), at32(in loader.enum_name, enum_index));
-        let owner_name = name_of(inout loader, key);
         let owner_shown = shown(inout loader, key);
         let first = w(at32(in loader.enum_variant_first, enum_index));
         let count = w(at32(in loader.enum_variant_len, enum_index));
         for i in 0..count {
             let variant = at32(in loader.enum_variants, wrapping_add(first, i));
             if !loader.variant_owner.contains_key(variant) {
-                loader.variant_owner.insert(variant, owner_name);
+                loader.variant_owner.insert(variant, key);
                 loader.variant_shown.insert(variant, owner_shown);
             }
         }
@@ -166,23 +165,19 @@ fn bind_group(
         return;
     }
     let mut members: ChunkSeq[u32] = ChunkSeq::new[u32]();
-    let mut targets: ChunkSeq[u32] = ChunkSeq::new[u32]();
     for i in 0..loader.result_members.len() {
         let member = at32(in loader.result_members, i);
-        let key = at64(in loader.result_keys, i);
         let local_member = join_path(inout loader, local, member);
         members.push(local_member);
-        let target = name_of(inout loader, key);
-        targets.push(target);
     }
-    // The member set, sorted by symbol (a set compares by its elements).
-    let mut source: ChunkSeq[u32] = ChunkSeq::new[u32]();
-    for i in 0..targets.len() {
-        let target = at32(in targets, i);
+    // The member set, sorted by resolved definition.
+    let mut source: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for i in 0..loader.result_keys.len() {
+        let target = at64(in loader.result_keys, i);
         let mut j = source.len();
         let mut dup = false;
         for k in 0..source.len() {
-            if at32(in source, k) == target {
+            if at64(in source, k) == target {
                 dup = true;
             }
         }
@@ -192,7 +187,7 @@ fn bind_group(
                 if j == 0 {
                     break;
                 }
-                let prev = at32(in source, wrapping_sub(j, 1));
+                let prev = at64(in source, wrapping_sub(j, 1));
                 if prev <= target {
                     break;
                 }
@@ -209,7 +204,7 @@ fn bind_group(
             let mut same = len == source.len();
             if same {
                 for k in 0..len {
-                    if at32(in loader.group_pool, wrapping_add(w(first), k)) != at32(in source, k) {
+                    if at64(in loader.group_pool, wrapping_add(w(first), k)) != at64(in source, k) {
                         same = false;
                     }
                 }
@@ -231,7 +226,7 @@ fn bind_group(
     for i in 0..members.len() {
         match loader.names.get(at32(in members, i)) {
             Option::Some(binding) => {
-                if lo(binding) != at32(in targets, i) {
+                if binding.definition != at64(in loader.result_keys, i) {
                     ambiguous_name(
                         inout loader,
                         local,
@@ -250,15 +245,16 @@ fn bind_group(
     loader.group_pool.extend(in source.as_slice());
     loader.groups.insert(local, first | wrapping_shl_u64(source.len(), 32));
     for i in 0..members.len() {
-        let target = at32(in targets, i);
+        let definition = at64(in loader.result_keys, i);
+        let lowered = name_of(inout loader, definition);
         if public {
-            exported.push(target);
+            exported.push(lowered);
         }
         loader.names.insert(
             at32(in members, i),
-            w(target) | wrapping_shl_u64(widen_u64(kind_value()), 32)
+            Binding { definition: definition, lowered: lowered, kind: kind_value() }
         );
-        loader.targets.insert(target, 1);
+        loader.targets.insert(definition, 1);
     }
 }
 
@@ -285,8 +281,8 @@ pub fn bind(inout loader: St, module: u32, inout exported: ChunkSeq[u32]) {
             Option::Some(k) => k,
             Option::None => 0,
         };
-        loader.names.insert(name, w(mangled) | wrapping_shl_u64(widen_u64(kind), 32));
-        loader.targets.insert(mangled, 1);
+        loader.names.insert(name, Binding { definition: key, lowered: mangled, kind: kind });
+        loader.targets.insert(key, 1);
     }
     let use_first = w(at32(in loader.mod_use_first, w(module)));
     let use_count = w(at32(in loader.mod_use_len, w(module)));
@@ -360,7 +356,11 @@ pub fn bind(inout loader: St, module: u32, inout exported: ChunkSeq[u32]) {
                 continue;
             }
             let clash = match loader.names.get(local) {
-                Option::Some(binding) => lo(binding) != target,
+                Option::Some(binding) =>
+                    binding.definition != key
+                        && !(lo(binding.definition) == lo(key)
+                            && is_foreign(in loader, binding.definition)
+                            && is_foreign(in loader, key)),
                 Option::None => false,
             };
             if clash {
@@ -377,8 +377,10 @@ pub fn bind(inout loader: St, module: u32, inout exported: ChunkSeq[u32]) {
                 if public && kind != kind_sugar() && !is_foreign(in loader, key) {
                     exported.push(target);
                 }
-                loader.names.insert(local, w(target) | wrapping_shl_u64(widen_u64(kind), 32));
-                loader.targets.insert(target, 1);
+                loader
+                    .names
+                    .insert(local, Binding { definition: key, lowered: target, kind: kind });
+                loader.targets.insert(key, 1);
             }
         }
     }
@@ -544,11 +546,8 @@ fn assemble_module_bytes(inout loader: St, in input: Slice[u8], module: u32) -> 
     loader.cur_pkg = at32(in loader.mod_pkg, w(module));
     loader.is_root = module == loader.root_mod;
     let file = at32(in loader.mod_file, w(module));
-    loader
-        .shift = n32(match loader.file_base.try_get(w(file)) {
-            Option::Some(base) => base,
-            Option::None => 0,
-        });
+    let base = loader.file_base.try_get(w(file)).unwrap_or(0);
+    loader.shift = n32(base);
     loader.values.clear();
     loader.types.clear();
     let mut ast = match loader.cached_asts.pop() {
@@ -637,7 +636,7 @@ fn assemble_module_bytes(inout loader: St, in input: Slice[u8], module: u32) -> 
     for i in 0..listed {
         let public_name = tr(inout loader, in ast, at32(in ast.m_public, i));
         match loader.names.get(public_name) {
-            Option::Some(binding) => loader.public_out.push(lo(binding)),
+            Option::Some(binding) => loader.public_out.push(binding.lowered),
             Option::None => {},
         }
     }
@@ -648,7 +647,7 @@ fn assemble_module_bytes(inout loader: St, in input: Slice[u8], module: u32) -> 
     // once for the whole program.
     ast.m_uses.clear();
     ast.m_public.clear();
-    AssembledModule { ast: ast, file: file }
+    AssembledModule { ast: ast, file: file, base: base }
 }
 
 /// A prepared package graph. Pull renamed modules in load order with
@@ -662,7 +661,8 @@ pub struct Assembly {
 /// One module's renamed AST, with spans in the virtual concatenation.
 pub struct AssembledModule {
     ast: Ast,
-    file: u32
+    file: u32,
+    base: u64,
 }
 
 /// Package-wide metadata. The public and qualified names and file display

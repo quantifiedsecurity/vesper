@@ -335,7 +335,7 @@ fn encode_task(enc: &mut Enc, tail: &mut Vec<u64>, world: &World) {
     }
     let mut calls = vec![world.calls.len() as u64];
     for ((a, b), vars) in &world.calls {
-        calls.extend([*a as u64, *b as u64, vars.len() as u64]);
+        calls.extend([a as u64, b as u64, vars.len() as u64]);
         for (n, t) in vars {
             calls.extend([enc.name(n), enc.ty(t)]);
         }

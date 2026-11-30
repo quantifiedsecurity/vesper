@@ -815,6 +815,7 @@ impl<'a> Ast<'a> {
                 == ARRAY_LENGTH_MARKER
         });
         Module {
+            source_layout: Default::default(),
             sugar_origins: Vec::new(),
             items: self.m_items.iter().map(|&i| self.item(i)).collect(),
             symbolic_array_lengths,

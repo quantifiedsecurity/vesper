@@ -2,14 +2,16 @@
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeSet, ops::Range};
 
+mod source_table;
 mod spans;
+pub use source_table::{PackageFileId, SourceFileRange, SourceLayout, SourceTable, SourceView};
 pub use spans::VisitSpans;
 
 /// Ordinary infix operators fit inline. Longer user-defined spellings share their text.
 pub type InfixOperator = smol_str::SmolStr;
 
 pub type Span = Range<usize>;
-pub type TypeMap = std::collections::BTreeMap<(usize, usize), Type>;
+pub type TypeMap = SourceTable<Type>;
 /// A supplied secondary source label. Its range and causal meaning are
 /// validated by producers and source-aware adapters, not by this metadata DTO.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -318,6 +320,10 @@ pub struct SugarEffectRegion {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct Module {
     pub items: Vec<Item>,
+    /// Local source identities for package modules. The flat syntax/wire form
+    /// carries spans only, so an assembly installs this layout after decoding.
+    #[serde(skip)]
+    pub source_layout: SourceLayout,
     /// Transparent type definitions, resolved before collecting checked types.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub type_aliases: Vec<TypeAlias>,

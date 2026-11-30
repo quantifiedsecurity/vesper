@@ -71,7 +71,9 @@ impl Checker<'_> {
             base.partial_ops.retain(|k| !inside(k));
             base.overflow_ops.retain(|k| !inside(k));
             base.slice_args.retain(|k, _| !inside(k));
-            base.resolved.retain(|k, _| !inside(k));
+            for key in base.resolved.keys_within(f.span.start, f.span.end) {
+                base.resolved.remove(&key);
+            }
             base
         };
         let mut hints = BTreeMap::new();

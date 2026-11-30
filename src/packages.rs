@@ -27,9 +27,9 @@
 //!   variants and effect operations keep their names, two modules may not
 //!   declare the same one ([`AMBIGUOUS`]), and a module may use a variant
 //!   only when it declares or imports the enum.
-//! - Each file's spans are shifted by its offset in a virtual concatenation
-//!   of all sources ([`SourceMap`]), so span-keyed checker tables never
-//!   collide and diagnostics map back to the right file.
+//! - The flat AST uses offsets in a virtual concatenation for diagnostics
+//!   ([`SourceMap`]). Package checker facts use file identities and local
+//!   ranges, which stay the same when the graph is assembled in another order.
 pub mod script;
 mod sugar;
 
@@ -60,21 +60,7 @@ const MAX_FILES: usize = 4096;
 const MAX_DEPTH: usize = 32;
 const MAX_PACKAGES: usize = 256;
 
-/// Stable within a resolved dependency graph. The path includes the selected
-/// source directory, so target-specific implementations have distinct keys.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-pub struct PackageFileId {
-    pub package: String,
-    pub relative: PathBuf,
-    pub view: SourceView,
-}
-
-/// Sugar retains a second text at the same package path for diagnostics.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub enum SourceView {
-    Module,
-    SugarOriginal,
-}
+pub use crate::ast::{PackageFileId, SourceView};
 
 /// One source file of an assembled program.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -97,15 +83,20 @@ impl SourceFile {
     }
 
     /// Iterate this file's checked expression types in local byte coordinates.
-    /// The caller must use the type table from the same assembly.
+    /// A package file can be queried through a different assembly of the same
+    /// source revision, even if its virtual base changed.
     pub fn expression_types<'a>(
         &'a self,
         types: &'a TypeMap,
     ) -> impl Iterator<Item = (Span, &'a Type)> + 'a {
-        let end = self.base + self.text.len();
-        types
-            .range((self.base, 0)..=(end, usize::MAX))
-            .filter_map(|(&(start, end), ty)| Some((self.local_span(&(start..end))?, ty)))
+        let local = self.id.iter().flat_map(|id| types.file(id));
+        let standalone = self.id.is_none().then_some(()).into_iter().flat_map(|()| {
+            let end = self.base + self.text.len();
+            types
+                .range((self.base, 0)..=(end, usize::MAX))
+                .filter_map(|((start, end), ty)| Some((self.local_span(&(start..end))?, ty)))
+        });
+        local.chain(standalone)
     }
 }
 
@@ -127,6 +118,21 @@ pub struct SourceExpansion {
 }
 
 impl SourceMap {
+    pub fn layout(&self) -> SourceLayout {
+        SourceLayout::new(
+            self.files
+                .iter()
+                .filter_map(|file| {
+                    Some(SourceFileRange {
+                        id: file.id.clone()?,
+                        base: file.base,
+                        len: file.text.len(),
+                    })
+                })
+                .collect(),
+        )
+    }
+
     /// Project a file-local diagnostic for display, leaving backend spans unchanged.
     pub fn for_display(&self, input: &PackageDiagnostic) -> PackageDiagnostic {
         let Some(expansion) = input.file.and_then(|file| self.expansions.get(&file)) else {
@@ -862,8 +868,11 @@ impl Loading<'_> {
 
     /// The fields of [`Assembled`] the assembly leaves alone, around
     /// `module`.
-    fn finish(self, module: Module) -> Assembled {
+    fn finish(self, mut module: Module) -> Assembled {
         let loader = self.loader;
+        if loader.manifest_errors.is_empty() {
+            module.source_layout = loader.sources.layout();
+        }
         let package = self
             .root
             .map(|i| loader.packages[i].name.as_str().to_owned())
@@ -1698,20 +1707,19 @@ impl Loader<'_> {
         }
         // Enum variants keep their names; record each one's owning enum so a
         // module may use it only when it declares or imports that enum.
-        let mut variants: BTreeMap<String, (String, String)> = BTreeMap::new();
+        let mut variants = BTreeMap::new();
         for (p, package) in packages.iter().enumerate() {
             for m in &package.modules {
                 for item in &m.parsed.items {
                     if let Item::Adt(a) = item
                         && a.is_enum
                     {
-                        let key = (p, m.path.clone(), a.name.clone());
-                        let owner = resolver.name_of(&key);
-                        let shown = resolver.shown(&key);
+                        let definition = resolver.identity((p, m.path.clone(), a.name.clone()));
+                        let shown = resolver.shown(&(p, m.path.clone(), a.name.clone()));
                         for v in &a.variants {
                             variants
                                 .entry(v.name.clone())
-                                .or_insert_with(|| (owner.clone(), shown.clone()));
+                                .or_insert_with(|| (definition.clone(), shown.clone()));
                         }
                     }
                 }
@@ -1761,7 +1769,7 @@ impl Loader<'_> {
                 let file = m.file;
                 let base = self.sources.files[file].base;
                 // Names this module binds: its own items, then its imports.
-                let mut names: BTreeMap<String, (String, Kind)> = BTreeMap::new();
+                let mut names = BTreeMap::new();
                 let own = &resolver.tables[&(p, m.path.clone())].items;
                 for (n, kind) in own {
                     let key = (p, m.path.clone(), n.clone());
@@ -1771,10 +1779,17 @@ impl Loader<'_> {
                             .qualified
                             .insert(mangled.clone(), resolver.shown(&key));
                     }
-                    names.insert(n.clone(), (mangled, *kind));
+                    names.insert(
+                        n.clone(),
+                        BoundName {
+                            definition: resolver.identity(key),
+                            lowered: mangled,
+                            kind: *kind,
+                        },
+                    );
                 }
                 let mut exported = vec![];
-                let mut groups: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+                let mut groups: BTreeMap<String, BTreeSet<DefinitionId<'_>>> = BTreeMap::new();
                 for u in &m.parsed.uses {
                     let (target_pkg, target_path, module_shown) =
                         match resolver.use_module(p, &m.path, u) {
@@ -1817,7 +1832,14 @@ impl Loader<'_> {
                                     let targets = members
                                         .into_iter()
                                         .map(|(member, key)| {
-                                            (format!("{local}::{member}"), resolver.name_of(&key))
+                                            (
+                                                format!("{local}::{member}"),
+                                                BoundName {
+                                                    lowered: resolver.name_of(&key),
+                                                    definition: resolver.identity(key),
+                                                    kind: Kind::Value,
+                                                },
+                                            )
                                         })
                                         .collect::<Vec<_>>();
                                     // Two imports of one local enum name must
@@ -1825,7 +1847,7 @@ impl Loader<'_> {
                                     // and the member sets must agree.
                                     let source = targets
                                         .iter()
-                                        .map(|(_, t)| t.clone())
+                                        .map(|(_, target)| target.definition.clone())
                                         .collect::<BTreeSet<_>>();
                                     match groups.get(local) {
                                         Some(existing) if *existing != source => {
@@ -1840,7 +1862,9 @@ impl Loader<'_> {
                                         _ => {}
                                     }
                                     if targets.iter().any(|(m, t)| {
-                                        names.get(m).is_some_and(|(existing, _)| existing != t)
+                                        names.get(m).is_some_and(|existing| {
+                                            existing.definition != t.definition
+                                        })
                                     }) {
                                         self.error(
                                             file,
@@ -1855,9 +1879,9 @@ impl Loader<'_> {
                                     groups.insert(local.to_owned(), source);
                                     for (member, target) in targets {
                                         if u.public {
-                                            exported.push(target.clone());
+                                            exported.push(target.lowered.clone());
                                         }
-                                        names.insert(member, (target, Kind::Value));
+                                        names.insert(member, target);
                                     }
                                 }
                                 Err(d) => self.diagnostics.push(PackageDiagnostic {
@@ -1892,7 +1916,6 @@ impl Loader<'_> {
                                 continue;
                             }
                         };
-                        let target = resolver.name_of(&key);
                         let local = n.local().to_owned();
                         if own.contains_key(&local) {
                             self.error(
@@ -1903,8 +1926,11 @@ impl Loader<'_> {
                             );
                             continue;
                         }
+                        let target = resolver.name_of(&key);
+                        let foreign = resolver.is_foreign(&key);
+                        let definition = resolver.identity(key);
                         match names.get(&local) {
-                            Some((existing, _)) if *existing != target => {
+                            Some(existing) if existing.definition != definition => {
                                 self.error(
                                     file,
                                     AMBIGUOUS,
@@ -1915,10 +1941,17 @@ impl Loader<'_> {
                             _ => {
                                 // A `.vsys` type is not a source item, so a
                                 // root module does not export it.
-                                if u.public && kind != Kind::Sugar && !resolver.is_foreign(&key) {
+                                if u.public && kind != Kind::Sugar && !foreign {
                                     exported.push(target.clone());
                                 }
-                                names.insert(local, (target, kind));
+                                names.insert(
+                                    local,
+                                    BoundName {
+                                        definition,
+                                        lowered: target,
+                                        kind,
+                                    },
+                                );
                             }
                         }
                     }
@@ -2036,7 +2069,7 @@ impl Loader<'_> {
                     m.parsed
                         .public_items
                         .iter()
-                        .filter_map(|n| names.get(n).map(|(t, _)| t.clone())),
+                        .filter_map(|n| names.get(n).map(|binding| binding.lowered.clone())),
                 );
                 // A root module's `pub use` names are its exports too
                 // (manuscript ch 11.3, "Re-exports").
@@ -2107,8 +2140,27 @@ impl Table {
     }
 }
 
-/// (package index, module path, item name).
+/// A location used to walk this resolver's package graph.
 type ItemKey = (usize, Vec<String>, String);
+
+/// The declaration reached after walking the graph. Package traversal and
+/// the choice of root export name do not affect this identity.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum DefinitionId<'a> {
+    Source {
+        package: &'a str,
+        module: Vec<String>,
+        name: String,
+    },
+    Foreign(String),
+}
+
+struct BoundName<'a> {
+    definition: DefinitionId<'a>,
+    /// Spelling used when emitting the flat AST for backend consumers.
+    lowered: String,
+    kind: Kind,
+}
 
 /// Module and item lookup over the whole package graph: `use` targets,
 /// qualified paths, re-exports and the internal name of every item.
@@ -2207,6 +2259,18 @@ impl<'a> Resolver<'a> {
                 .tables
                 .get(&(*pkg, vec![]))
                 .is_some_and(|t| t.items.contains_key(item))
+    }
+
+    fn identity(&self, key: ItemKey) -> DefinitionId<'a> {
+        if self.is_foreign(&key) {
+            return DefinitionId::Foreign(key.2);
+        }
+        let (pkg, module, name) = key;
+        DefinitionId::Source {
+            package: self.packages[pkg].name.as_str(),
+            module,
+            name,
+        }
     }
     /// The display name `@scope/name::m::item`.
     fn shown(&self, (pkg, path, item): &ItemKey) -> String {
@@ -2818,11 +2882,11 @@ fn global_names(item: &Item) -> Vec<(String, Span)> {
 struct Renamer<'a> {
     /// Names bound by the module: own items and imports, with the
     /// namespaces each one lives in.
-    names: &'a BTreeMap<String, (String, Kind)>,
+    names: &'a BTreeMap<String, BoundName<'a>>,
     /// Root-module names this module must not see unimported.
     hidden: Option<&'a BTreeMap<String, Kind>>,
-    /// Enum variant -> (owning enum's internal name, its display name).
-    variants: &'a BTreeMap<String, (String, String)>,
+    /// Enum variant -> the owning enum's declaration.
+    variants: &'a BTreeMap<String, (DefinitionId<'a>, String)>,
     /// Constant function (internal name) -> its literal value.
     literals: &'a BTreeMap<String, Literal>,
     /// Untyped value enum members (internal names), used as literals.
@@ -2883,7 +2947,7 @@ impl Renamer<'_> {
                 return Some(target);
             }
             if !n.starts_with(&self.sugar.fresh_prefix)
-                && (self.names.get(n).is_some_and(|(_, kind)| kind.has(ns))
+                && (self.names.get(n).is_some_and(|name| name.kind.has(ns))
                     || self
                         .hidden
                         .is_some_and(|h| h.get(n).is_some_and(|k| k.has(ns)))
@@ -2900,16 +2964,19 @@ impl Renamer<'_> {
             }
             return None;
         }
-        if let Some((t, kind)) = self.names.get(n)
-            && kind.has(ns)
+        if let Some(binding) = self.names.get(n)
+            && binding.kind.has(ns)
         {
-            return Some(t.clone());
+            return Some(binding.lowered.clone());
         }
         // Variants are values: a type such as `String` is never one, even
         // when some package's enum has a variant of that spelling.
         if ns == Kind::Value
             && let Some((owner, shown)) = self.variants.get(n)
-            && !self.names.values().any(|(t, _)| t == owner)
+            && !self
+                .names
+                .values()
+                .any(|binding| &binding.definition == owner)
         {
             self.diagnostics.push(
                 Diagnostic::new(
@@ -2978,9 +3045,9 @@ impl Renamer<'_> {
         // A value enum member `E::M` (own `const$E::M` or imported).
         if n.contains("::")
             && self.definition(span).is_none()
-            && let Some((t, _)) = self.names.get(n.as_str())
+            && let Some(binding) = self.names.get(n.as_str())
         {
-            *n = t.clone();
+            *n = binding.lowered.clone();
             return;
         }
         let (package, module) = self
@@ -3016,7 +3083,9 @@ impl Renamer<'_> {
         if let Some(scope) = self.definition(span) {
             self.resolver.sugar_name(scope, &synthetic, Kind::Value)
         } else {
-            self.names.get(&synthetic).map(|(target, _)| target.clone())
+            self.names
+                .get(&synthetic)
+                .map(|binding| binding.lowered.clone())
         }
     }
 
@@ -3170,8 +3239,8 @@ impl Renamer<'_> {
             Item::Adt(a) => {
                 let span = a.span.clone();
                 let old = a.name.clone();
-                if let Some((t, _)) = self.names.get(&old) {
-                    a.name = t.clone();
+                if let Some(binding) = self.names.get(&old) {
+                    a.name = binding.lowered.clone();
                 }
                 let mark = self.types.len();
                 self.generics(&a.generics);
@@ -3187,8 +3256,8 @@ impl Renamer<'_> {
                 self.span(&mut a.span);
             }
             Item::Function(f) => {
-                if let Some((t, _)) = self.names.get(&f.name) {
-                    f.name = t.clone();
+                if let Some(binding) = self.names.get(&f.name) {
+                    f.name = binding.lowered.clone();
                 }
                 self.function(f, &[]);
                 if let Some(literal) = self.literals.get(&f.name) {
@@ -3196,8 +3265,8 @@ impl Renamer<'_> {
                 }
             }
             Item::Effect(e) => {
-                if let Some((t, _)) = self.names.get(&e.name) {
-                    e.name = t.clone();
+                if let Some(binding) = self.names.get(&e.name) {
+                    e.name = binding.lowered.clone();
                 }
                 let mark = self.types.len();
                 self.generics(&e.generics);
@@ -3223,8 +3292,8 @@ impl Renamer<'_> {
                 self.types.truncate(mark);
             }
             Item::Trait(t) => {
-                if let Some((name, _)) = self.names.get(&t.name) {
-                    t.name = name.clone();
+                if let Some(binding) = self.names.get(&t.name) {
+                    t.name = binding.lowered.clone();
                 }
                 let mark = self.types.len();
                 self.types.push("Self".into());
@@ -3241,9 +3310,9 @@ impl Renamer<'_> {
             }
             Item::Conformance(c) => {
                 if let ConformanceKind::Model { name, .. } = &mut c.kind
-                    && let Some((internal, _)) = self.names.get(name)
+                    && let Some(binding) = self.names.get(name)
                 {
-                    *name = internal.clone();
+                    *name = binding.lowered.clone();
                 }
                 let mark = self.types.len();
                 self.types.push("Self".into());
@@ -3291,9 +3360,10 @@ impl Renamer<'_> {
             Some((h, r)) => (h, Some(r)),
             None => (owner, None),
         };
-        let Some((t, _)) = self.names.get(head) else {
+        let Some(binding) = self.names.get(head) else {
             return owner.to_owned();
         };
+        let t = &binding.lowered;
         match rest {
             Some(r) => format!("{t}::{r}"),
             None => t.clone(),
@@ -3353,7 +3423,7 @@ impl Renamer<'_> {
                         .names
                         .get(&explicit)
                         .or_else(|| self.names.get(name.as_str()))
-                        .map(|(target, _)| target.clone()),
+                        .map(|binding| binding.lowered.clone()),
                 };
                 if let Some(t) = local.filter(|t| crate::arrays::is_const_function(t)) {
                     *name = t;

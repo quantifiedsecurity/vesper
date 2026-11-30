@@ -974,6 +974,7 @@ fn generated_name(c: &Conformance, method: &str) -> String {
 
 fn base_module(module: &Module) -> Module {
     Module {
+        source_layout: module.source_layout.clone(),
         sugar_origins: module.sugar_origins.clone(),
         items: module
             .items
@@ -3400,7 +3401,7 @@ fn walk_expr(e: &mut Expr, g: &mut dyn FnMut(&mut Type, &Span)) {
 
 /// Replaces every resolved trait call by an ordinary call of its generated
 /// function (receivers become the first argument).
-fn rewrite_calls(mut module: Module, resolved: &BTreeMap<(usize, usize), String>) -> Module {
+fn rewrite_calls(mut module: Module, resolved: &SourceTable<String>) -> Module {
     let params: BTreeMap<String, Vec<Pass>> = module
         .items
         .iter()
@@ -3433,7 +3434,7 @@ fn rewrite_calls(mut module: Module, resolved: &BTreeMap<(usize, usize), String>
 
 fn rewrite_expr(
     e: &mut Expr,
-    resolved: &BTreeMap<(usize, usize), String>,
+    resolved: &SourceTable<String>,
     params: &BTreeMap<String, Vec<Pass>>,
 ) {
     let key = (e.span.start, e.span.end);

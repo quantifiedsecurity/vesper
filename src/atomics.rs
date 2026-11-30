@@ -595,7 +595,7 @@ pub fn thread_affine(world: &World, body: &str, data: &Type) -> bool {
         if world
             .types
             .range((lo, 0)..(hi + 1, 0))
-            .any(|((_, end), t)| *end <= hi && affine(t))
+            .any(|((_, end), t)| end <= hi && affine(t))
         {
             return true;
         }
