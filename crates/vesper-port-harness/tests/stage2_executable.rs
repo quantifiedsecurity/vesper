@@ -422,16 +422,13 @@ fn cli_declines(wasmtime: &Path, cli: &Path, name: &str, scratch: &Path) -> Resu
     Ok(())
 }
 
-/// Builds one fixture with the Rust-free `vesper build`, links its object
-/// and compares both with the Rust compiler's.
-fn cli_compare(
+/// Builds and links one fixture with the Rust-free `vesper build`.
+fn cli_executable(
     wasmtime: &Path,
     cli: &Path,
-    compiler: &Path,
     name: &str,
-    defined_status: bool,
     scratch: &Path,
-) -> Result<(), String> {
+) -> Result<(PathBuf, PathBuf), String> {
     let dir = scratch.join(name);
     let package = vesper_port_harness::copy_package(&fixtures().join(name), &dir.join("input"))?;
     let package = package
@@ -464,6 +461,20 @@ fn cli_compare(
             .arg(&stage2_exe)
             .arg("-lm"),
     )?;
+    Ok((object, stage2_exe))
+}
+
+/// Compares the object and executable with the Rust compiler's.
+fn cli_compare(
+    wasmtime: &Path,
+    cli: &Path,
+    compiler: &Path,
+    name: &str,
+    defined_status: bool,
+    scratch: &Path,
+) -> Result<(), String> {
+    let (object, stage2_exe) = cli_executable(wasmtime, cli, name, scratch)?;
+    let dir = scratch.join(name);
     let rust_object = dir.join("rust.o");
     let host_package = fixtures().join(name);
     checked(
@@ -549,6 +560,13 @@ fn rust_free_vesper_build_matches_rust() {
             Ok(()) => eprintln!("{name}: identical"),
             Err(e) => failures.push(format!("{name}: {e}")),
         }
+    }
+    match cli_executable(&wasmtime, &cli, "wide_surface", &scratch)
+        .and_then(|(_, exe)| outcome(&exe))
+    {
+        Ok((Some(42), output)) if output.is_empty() => {}
+        Ok(actual) => failures.push(format!("wide_surface: unexpected outcome {actual:?}")),
+        Err(error) => failures.push(format!("wide_surface: {error}")),
     }
     let _ = std::fs::remove_dir_all(&scratch);
     assert!(

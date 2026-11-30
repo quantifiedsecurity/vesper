@@ -9,17 +9,146 @@ use @vesper/cranelift::{
     cc_ult, create_block, ins_band, ins_band_imm, ins_binary_imm, ins_bnot, ins_bor, ins_brif0,
     ins_bxor, ins_clz, ins_ctz, ins_iadd, ins_icmp, ins_icmp_imm, ins_iconcat, ins_iconst, ins_imul,
     ins_ineg, ins_ireduce, ins_ishl, ins_ishl_imm, ins_isplit, ins_isub, ins_jump, ins_popcnt,
-    ins_select, ins_sextend, ins_sshr, ins_sshr_imm, ins_udiv, ins_uextend, ins_ushr, ins_ushr_imm,
-    inst_result, invalid, is_invalid, switch_to_block, ty_i128, ty_i64, vals2
+    ins_umulhi, ins_select, ins_sextend, ins_sshr, ins_sshr_imm, ins_udiv, ins_uextend, ins_ushr,
+    ins_ushr_imm, inst_result, invalid, is_invalid, switch_to_block, ty_i128, ty_i64, vals2
 };
 use super::body::{
     BIT_OP_CLZ, BIT_OP_CTZ, BIT_OP_POPCNT, BIT_OP_WRAPPING_NEG, DIGIT_BASE, DIGIT_BITS, DIGIT_MASK,
-    WBIN_BAND, WBIN_BOR, WBIN_BXOR, WBIN_EQ, WBIN_IADD, WBIN_IMUL, WBIN_ISUB, WBIN_NE, WBIN_SDIV,
-    WBIN_SGE, WBIN_SGT, WBIN_SHL, WBIN_SLE, WBIN_SLT, WBIN_SREM, WBIN_SSHR, WBIN_UDIV, WBIN_UGE,
-    WBIN_UGT, WBIN_ULE, WBIN_ULT, WBIN_UREM, WBIN_USHR, WORD_BITS, WORD_TOP_BIT, WUN_BIT, WUN_BNOT,
-    WUN_CONVERT, WUN_INEG, is_wide_kind
+    KIND_WIDE_U128, WBIN_BAND, WBIN_BOR, WBIN_BXOR, WBIN_EQ, WBIN_IADD, WBIN_IMUL, WBIN_ISUB,
+    WBIN_NE, WBIN_SDIV, WBIN_SGE, WBIN_SGT, WBIN_SHL, WBIN_SLE, WBIN_SLT, WBIN_SREM, WBIN_SSHR,
+    WBIN_UDIV, WBIN_UGE, WBIN_UGT, WBIN_ULE, WBIN_ULT, WBIN_UREM, WBIN_USHR, WBIN_WRAP_SHL,
+    WBIN_WRAP_USHR, WBIN_WRAP_SSHR, WBIN_SAT_ADD, WBIN_SAT_SUB, WBIN_SAT_MUL, WORD_BITS,
+    WORD_TOP_BIT, WUN_BIT, WUN_BNOT, WUN_CONVERT, WUN_INEG, is_wide_kind, wide_const
 };
 use super::{coerce, kind_unsigned};
+
+const WIDE_SHIFT_MASK: i64 = 127;
+const ALL_WORD_BITS: u64 = 18446744073709551615;
+const SIGNED_MIN_HIGH: u64 = 9223372036854775808;
+const SIGNED_MAX_HIGH: u64 = 9223372036854775807;
+
+// Cranelift can rewrite a wide select as an unsupported wide min/max.
+fn wide_select(inout b: Builder, cond: Value, yes: Value, no: Value) -> Value eff [Ffi[Cranelift]] {
+    let yl = ins_isplit(inout b, yes);
+    let yh = inst_result(inout b, 1);
+    let nl = ins_isplit(inout b, no);
+    let nh = inst_result(inout b, 1);
+    let lo = ins_select(inout b, cond, yl, nl);
+    let hi = ins_select(inout b, cond, yh, nh);
+    ins_iconcat(inout b, lo, hi)
+}
+
+// Unsigned product modulo 2^128 and whether the full product exceeds it.
+fn wide_product(inout b: Builder, lhs: Value, rhs: Value) -> (Value, Value) eff [Ffi[Cranelift]] {
+    let al = ins_isplit(inout b, lhs);
+    let ah = inst_result(inout b, 1);
+    let bl = ins_isplit(inout b, rhs);
+    let bh = inst_result(inout b, 1);
+    let ah_set = ins_icmp_imm(inout b, cc_ne(), ah, 0);
+    let bh_set = ins_icmp_imm(inout b, cc_ne(), bh, 0);
+    let both = ins_band(inout b, ah_set, bh_set);
+    let c1 = ins_umulhi(inout b, ah, bl);
+    let c2 = ins_umulhi(inout b, al, bh);
+    let c = ins_bor(inout b, c1, c2);
+    let cross_high = ins_icmp_imm(inout b, cc_ne(), c, 0);
+    let l1 = ins_imul(inout b, ah, bl);
+    let l2 = ins_imul(inout b, al, bh);
+    let cross = ins_iadd(inout b, l1, l2);
+    let low_high = ins_umulhi(inout b, al, bl);
+    let high = ins_iadd(inout b, low_high, cross);
+    let carry = ins_icmp(inout b, cc_ult(), high, cross);
+    let outer = ins_bor(inout b, both, cross_high);
+    let overflow = ins_bor(inout b, outer, carry);
+    let low = ins_imul(inout b, al, bl);
+    (ins_iconcat(inout b, low, high), overflow)
+}
+
+fn saturating_wide(
+    inout b: Builder,
+    op: u64,
+    lhs: Value,
+    rhs: Value,
+    unsigned: bool
+) -> Value eff [Ffi[Cranelift]] {
+    if op == WBIN_SAT_MUL {
+        if unsigned {
+            let (product, overflow) = wide_product(inout b, lhs, rhs);
+            let max = wide_const(inout b, ALL_WORD_BITS, ALL_WORD_BITS);
+            return wide_select(inout b, overflow, max, product);
+        }
+        let lhs_negative = wide_negative(inout b, lhs);
+        let rhs_negative = wide_negative(inout b, rhs);
+        let left = wide_magnitude(inout b, lhs, lhs_negative);
+        let right = wide_magnitude(inout b, rhs, rhs_negative);
+        let (magnitude, overflow) = wide_product(inout b, left, right);
+        let negative = ins_bxor(inout b, lhs_negative, rhs_negative);
+        let min = wide_const(inout b, 0, SIGNED_MIN_HIGH);
+        let max = wide_const(inout b, ALL_WORD_BITS, SIGNED_MAX_HIGH);
+        let limit = wide_select(inout b, negative, min, max);
+        let outside = ins_icmp(inout b, cc_ugt(), magnitude, limit);
+        let clamp = ins_bor(inout b, overflow, outside);
+        let product = wide_magnitude(inout b, magnitude, negative);
+        return wide_select(inout b, clamp, limit, product);
+    }
+    let add = op == WBIN_SAT_ADD;
+    let result = if add {
+        ins_iadd(inout b, lhs, rhs)
+    } else {
+        ins_isub(inout b, lhs, rhs)
+    };
+    if unsigned {
+        let overflow = if add {
+            ins_icmp(inout b, cc_ult(), result, lhs)
+        } else {
+            ins_icmp(inout b, cc_ult(), lhs, rhs)
+        };
+        let word = if add { ALL_WORD_BITS } else { 0 };
+        let bound = wide_const(inout b, word, word);
+        return wide_select(inout b, overflow, bound, result);
+    }
+    let changed = ins_bxor(inout b, lhs, result);
+    let sign_test = if add {
+        ins_bxor(inout b, rhs, result)
+    } else {
+        ins_bxor(inout b, lhs, rhs)
+    };
+    let signs = ins_band(inout b, changed, sign_test);
+    let overflow = wide_negative(inout b, signs);
+    let negative = wide_negative(inout b, lhs);
+    let min = wide_const(inout b, 0, SIGNED_MIN_HIGH);
+    let max = wide_const(inout b, ALL_WORD_BITS, SIGNED_MAX_HIGH);
+    let bound = wide_select(inout b, negative, min, max);
+    wide_select(inout b, overflow, bound, result)
+}
+
+pub fn emit_wide_surface(
+    inout b: Builder,
+    op: u64,
+    lhs: Value,
+    rhs: Value,
+    lhs_kind: u64,
+    rhs_kind: u64
+) -> Value eff [Ffi[Cranelift]] {
+    if op == WBIN_SAT_ADD || op == WBIN_SAT_SUB || op == WBIN_SAT_MUL {
+        return saturating_wide(inout b, op, lhs, rhs, lhs_kind == KIND_WIDE_U128);
+    }
+    if op == WBIN_WRAP_SHL || op == WBIN_WRAP_USHR || op == WBIN_WRAP_SSHR {
+        let low = if is_wide_kind(rhs_kind) {
+            ins_ireduce(inout b, ty_i64(), rhs)
+        } else {
+            rhs
+        };
+        let count = ins_band_imm(inout b, low, WIDE_SHIFT_MASK);
+        return if op == WBIN_WRAP_SHL {
+            ins_ishl(inout b, lhs, count)
+        } else if op == WBIN_WRAP_USHR {
+            ins_ushr(inout b, lhs, count)
+        } else {
+            ins_sshr(inout b, lhs, count)
+        };
+    }
+    emit_wide_binary(inout b, op, lhs, rhs)
+}
 
 // `Codegen::wide_negative`: whether the `I128` `v` is negative.
 fn wide_negative(inout b: Builder, v: Value) -> Value eff [Ffi[Cranelift]] {

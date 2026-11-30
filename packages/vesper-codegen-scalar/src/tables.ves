@@ -9,25 +9,29 @@
 // where the checker recorded a possible failure, else a trap), then the
 // element loaded at `base + i * stride`.
 //
-// Slice 1 covers a constant tuple of one-word integer, `bool` or `f64`
-// literals, and an index of an array of such elements. The check's
+// The table planner covers flat tuples and structs of integer, `bool`
+// or `f64` literals. Wide integers occupy two consecutive words.
+// For an array index, the check's
 // `index_below` elision reads the Cranelift values that define the index,
 // so an index the walk may prove in bounds (a constant, a mask, a
 // remainder, a zero extension or a `select` of such values, found through
 // the variables a local's reads resolve to) leaves the function to the
 // Rust walk.
 
-use @vesper/check-data::util::{add, inc, n32, u64_at};
+use @vesper/check-data::util::{add, inc, n32, u64_at, w};
 use @vesper/check-data::types::{TyKind, default_type};
 use @vesper/check-layout::{L_PRODUCT, layout_of};
 use @vesper/place-ir::{FnRow, InstRow};
 use @vesper/place-ir::codes::{Lit, Op, Pat, Tag, Term};
 use super::{Gen};
-use super::body::{Header, LANE_F64, LANE_I64, LANE_PRODUCT};
+use super::body::{Header, LANE_F64, LANE_I64, LANE_I128, LANE_PRODUCT};
 
 const NONE32: u32 = 4294967295;
 const NONE64: u64 = 18446744073709551615;
 const WORD_BYTES: u64 = 8;
+const WIDE_BYTES: u64 = 16;
+const NAMED_FIELD_WORDS: u64 = 2;
+const LITERAL_HIGH_WORD: u64 = 2;
 
 // A table read's words (`INST_TABLE`): whether every use only reads it,
 // then its size and its words.
@@ -100,8 +104,8 @@ impl Gen {
 
     // `Codegen::constant_table` of call `i` (#2789): whether every use of
     // its value only reads an element or a field, then the table's size
-    // and its words (`arrays::constant_bytes`). False for a callee that is
-    // not a table or a table slice 1 does not cover.
+    // and its words (`arrays::constant_bytes`). False when the callee or
+    // the initializer is outside the supported subset.
     fn body_table(inout self, i: InstRow, inout extra: ChunkSeq[u64]) -> bool {
         if self.program.op(inc(i.a)) != 0 || self.body_lane(i.ty) != LANE_PRODUCT {
             return false;
@@ -127,70 +131,137 @@ impl Gen {
         true
     }
 
-    // The words of a constant tuple of type `ty` that function `fi` builds
-    // from literals in one block and returns, or false.
+    // The words of a flat constant product built from literals in one block.
     fn table_words(inout self, fi: u64, ty: u32, inout words: ChunkSeq[u64]) -> bool {
-        let mut lanes: ChunkSeq[u64] = ChunkSeq::new[u64]();
-        if !self.table_elements(ty, inout lanes) {
-            return false;
-        }
         let f = self.program.function(fi);
         if f.bc != 1 {
             return false;
         }
         let row = self.program.block(f.b0);
-        if row.term != Term::Return {
+        if row.term != Term::Return || row.ic == 0 {
             return false;
         }
-        let result = self.program.op(row.ta);
-        // each literal's value id, word and lane
-        let mut ids: ChunkSeq[u64] = ChunkSeq::new[u64]();
-        let mut values: ChunkSeq[u64] = ChunkSeq::new[u64]();
-        let mut value_lanes: ChunkSeq[u64] = ChunkSeq::new[u64]();
-        let mut built = false;
-        for ii in 0..row.ic {
-            let x = self.program.inst(add(row.i0, ii));
-            if x.op == Op::Const {
-                let lit = self.program.op(x.a);
-                if lit != Lit::Int && lit != Lit::Bool && lit != Lit::Float {
-                    return false;
-                }
-                ids.push(widen_u64(x.dest));
-                values.push(self.program.op(inc(x.a)));
-                value_lanes.push(
-                    if lit == Lit::Float {
-                        LANE_F64
-                    } else {
-                        LANE_I64
-                    }
-                );
-            } else if x.op == Op::Tuple && widen_u64(x.dest) == result && !built {
-                let n = self.program.op(x.a);
-                if n != lanes.len() {
-                    return false;
-                }
-                for k in 0..n {
-                    let id = self.program.op(add(inc(x.a), k));
-                    let mut found = false;
-                    for j in 0..ids.len() {
-                        if u64_at(in ids, j) == id
-                            && u64_at(in value_lanes, j) == u64_at(in lanes, k)
-                        {
-                            words.push(u64_at(in values, j));
-                            found = true;
-                            break;
-                        }
-                    }
-                    if !found {
-                        return false;
-                    }
-                }
-                built = true;
-            } else {
+        let constructor_at = add(row.i0, wrapping_sub(row.ic, 1));
+        let constructor = self.program.inst(constructor_at);
+        if (constructor.op != Op::Tuple && constructor.op != Op::Data)
+            || w(constructor.dest) != self.program.op(row.ta)
+        {
+            return false;
+        }
+        for at in row.i0..constructor_at {
+            if self.program.inst(at).op != Op::Const {
                 return false;
             }
         }
-        built
+        let mark = self.layouts.mark();
+        let d = default_type(inout self.ctx.types, ty);
+        let layout = layout_of(
+            inout self.layouts,
+            inout self.ctx.types,
+            inout self.ctx.names,
+            in self.ctx.world,
+            d
+        );
+        let ok = layout != NONE32
+            && self.table_product_words(row.i0, constructor_at, constructor, layout, inout words);
+        self.layouts.reset(mark);
+        ok
+    }
+
+    fn table_product_words(
+        inout self,
+        start: u64,
+        end: u64,
+        constructor: InstRow,
+        layout: u32,
+        inout words: ChunkSeq[u64]
+    ) -> bool {
+        let product = self.layouts.node(layout);
+        let named = constructor.op == Op::Data;
+        let count_at = if named {
+            inc(constructor.a)
+        } else {
+            constructor.a
+        };
+        let count = self.program.op(count_at);
+        let size = w(product.size);
+        if product.kind != L_PRODUCT
+            || count == 0
+            || count != w(product.n)
+            || size % WORD_BYTES != 0
+        {
+            return false;
+        }
+
+        // Layout order can differ from the source order of named fields.
+        words.resize(size / WORD_BYTES, 0);
+        for i in 0..count {
+            let field = self.layouts.lfield(add(w(product.a), i));
+            let mut at = add(inc(count_at), i);
+            if named {
+                at = inc(count_at);
+                let end = add(at, wrapping_mul(count, NAMED_FIELD_WORDS));
+                while at < end && self.program.op(at) != w(field.name) {
+                    at = add(at, NAMED_FIELD_WORDS);
+                }
+                if at == end {
+                    return false;
+                }
+                at = inc(at);
+            }
+            let value = self.program.op(at);
+            let lane = self.table_scalar_lane(field.ty);
+            let offset = wrapping_u64(widen_i64(field.offset));
+            let width = if lane == LANE_I128 {
+                WIDE_BYTES
+            } else {
+                WORD_BYTES
+            };
+            if lane == 0
+                || offset % WORD_BYTES != 0
+                || offset >= size
+                || width > wrapping_sub(size, offset)
+                || w(self.layouts.node(field.layout).size) != width
+            {
+                return false;
+            }
+            if !self
+                .table_literal_words(start, end, value, lane, offset / WORD_BYTES, inout words)
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn table_literal_words(
+        in self,
+        start: u64,
+        end: u64,
+        value: u64,
+        lane: u64,
+        index: u64,
+        inout words: ChunkSeq[u64]
+    ) -> bool {
+        // The caller verified all preceding instructions are literals.
+        for at in start..end {
+            let row = self.program.inst(at);
+            if w(row.dest) != value {
+                continue;
+            }
+            let tag = self.program.op(row.a);
+            if lane == LANE_I128 && (tag == Lit::Int || tag == Lit::WideInt) {
+                let _ = words.try_set(index, self.program.op(inc(row.a)));
+                return words.try_set(inc(index), self.program.op(add(row.a, LITERAL_HIGH_WORD)));
+            }
+            if (lane == LANE_I64 && (tag == Lit::Int || tag == Lit::Bool))
+                || (lane == LANE_F64 && tag == Lit::Float)
+            {
+                return words.try_set(index, self.program.op(inc(row.a)));
+            }
+            return false;
+        }
+        false
     }
 
     // The lane of each element of the tuple type `ty`, a word apart from
@@ -240,8 +311,7 @@ impl Gen {
         }
         true
     }
-
-    // The lane of a one-word integer, `bool` or `f64` type, else 0.
+    // The lane of an encodable scalar field, else 0.
     fn table_scalar_lane(inout self, ty: u32) -> u64 {
         let d = default_type(inout self.ctx.types, ty);
         let node = self.ctx.types.node(d);
@@ -252,8 +322,8 @@ impl Gen {
         if node.name == k.f64_ {
             return LANE_F64;
         }
-        if (node.name == k.bool_ || k.is_integer(node.name)) && self.body_lane(d) == LANE_I64 {
-            return LANE_I64;
+        if node.name == k.bool_ || k.is_integer(node.name) || k.is_wide(node.name) {
+            return self.body_lane(d);
         }
         0
     }
