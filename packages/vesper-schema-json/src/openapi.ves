@@ -51,6 +51,7 @@ pub copy struct Operation {
     pub method: HttpMethod,
     pub object: SourceRange,
     pub path: SourceRange,
+    pub path_item: SourceRange,
     pub operation_id: SourceRange,
     pub responses: SourceRange,
 }
@@ -63,8 +64,8 @@ pub copy enum ParameterLocation {
 }
 
 // Name and schema spans point into the original document. This is an
-// operation-level reader; callers must still merge path-level parameters and
-// validate each schema before generating an HTTP handler.
+// parameter reader; callers must still validate each schema before generating
+// an HTTP handler.
 pub copy struct OperationParameter {
     pub name: SourceRange,
     pub location: ParameterLocation,
@@ -252,6 +253,62 @@ pub fn operation_parameters(
             }
         });
         index = item.next;
+    }
+    Option::Some(result)
+}
+
+// Merge the parameter lists of an Operation returned by `operations`. A
+// matching operation-level name and location replaces its path-level entry;
+// distinct names or locations remain in path order followed by operation order.
+// The schemas and parameter serialization rules still require validation.
+pub fn merged_operation_parameters(
+    in input: Slice[u8],
+    operation: Operation,
+    budget: JsonBudget,
+    max_parameters: u64
+) -> Option[ChunkSeq[OperationParameter]] {
+    if operation.path_item.start > operation.object.start
+        || operation.object.end > operation.path_item.end
+        || operation.path_item.end > input.len()
+    {
+        return Option::None;
+    }
+    let mut result = match operation_parameters(
+        in input,
+        operation.path_item,
+        budget,
+        max_parameters
+    ) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    let local = match operation_parameters(in input, operation.object, budget, max_parameters) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    for candidate in local.as_slice() {
+        let mut matched = false;
+        for index in 0..result.len() {
+            let prior = match result.try_get(index) {
+                Option::Some(value) => value,
+                Option::None => return Option::None,
+            };
+            if prior.location == candidate.location
+                && same_string(in input, prior.name, in input, candidate.name)
+            {
+                if !result.try_set(index, candidate) {
+                    return Option::None;
+                }
+                matched = true;
+                break;
+            }
+        }
+        if !matched {
+            if result.len() >= max_parameters {
+                return Option::None;
+            }
+            result.push(candidate);
+        }
     }
     Option::Some(result)
 }
@@ -706,6 +763,7 @@ pub fn operations(
                         method: verb,
                         object: SourceRange { start: value.start, end: value.end },
                         path: SourceRange { start: path_token.start, end: path_token.end },
+                        path_item: SourceRange { start: path_item.start, end: path_item.end },
                         operation_id: SourceRange { start: id_token.start, end: id_token.end },
                         responses: SourceRange { start: responses.start, end: responses.end }
                     });
@@ -720,6 +778,55 @@ pub fn operations(
 }
 
 test {
+    fn test_merges_path_and_operation_parameters() -> bool {
+        let input = "{\"openapi\":\"3.1.0\",\"paths\":{\"/x/{id}\":{\"parameters\":[{\"name\":\"id\",\"in\":\"path\",\"required\":true,\"schema\":{\"type\":\"string\"}},{\"name\":\"n\",\"in\":\"query\",\"schema\":false}],\"get\":{\"operationId\":\"read\",\"parameters\":[{\"name\":\"\\u006e\",\"in\":\"query\",\"required\":true,\"schema\":true},{\"name\":\"n\",\"in\":\"header\",\"schema\":{}}],\"responses\":{\"200\":{}}}}}}";
+        let ops = match operations(in input.as_bytes(), budget(), 1, 2, 1) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let op = match ops.try_get(0) {
+            Option::Some(value) => value,
+            Option::None => return false
+        };
+        let params = match merged_operation_parameters(in input.as_bytes(), op, budget(), 3) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let path = match params.try_get(0) {
+            Option::Some(value) => value,
+            Option::None => return false
+        };
+        let query = match params.try_get(1) {
+            Option::Some(value) => value,
+            Option::None => return false
+        };
+        let header = match params.try_get(2) {
+            Option::Some(value) => value,
+            Option::None => return false
+        };
+        let bytes = input.as_bytes();
+        params.len() == 3
+            && path.location == ParameterLocation::Path
+            && path.required
+            && query.location == ParameterLocation::Query
+            && query.required
+            && bytes[query.schema.start..query.schema.end].eq(in "true".as_bytes())
+            && header.location == ParameterLocation::Header
+            && merged_operation_parameters(in input.as_bytes(), op, budget(), 2) == Option::None
+    }
+
+    fn test_merged_parameters_rejects_non_nested_operation() -> bool {
+        let input = "{\"parameters\":[]}";
+        let op = Operation {
+            method: HttpMethod::Get,
+            object: SourceRange { start: 0, end: input.len() },
+            path: SourceRange { start: 0, end: 0 },
+            path_item: SourceRange { start: 1, end: input.len() },
+            operation_id: SourceRange { start: 0, end: 0 },
+            responses: SourceRange { start: 0, end: 0 }
+        };
+        merged_operation_parameters(in input.as_bytes(), op, budget(), 1) == Option::None
+    }
     fn test_parameters_from_document_operation() -> bool {
         let input = "{\"openapi\":\"3.1.0\",\"paths\":{\"/x/{id}\":{\"get\":{\"operationId\":\"read\",\"parameters\":[{\"name\":\"id\",\"in\":\"path\",\"required\":true,\"schema\":{\"type\":\"string\"}}],\"responses\":{\"200\":{}}}}}}";
         let ops = match operations(in input.as_bytes(), budget(), 1, 1, 1) {
