@@ -27,17 +27,15 @@ pub enum Answer {
     Declined(String),
 }
 
-/// The world-level features the Vesper machine does not model yet, which
-/// the Rust evaluator reads from the world rather than the program: the
-/// scoped-worker prelude is no longer here (the machine runs `atomics::intercepted` operations), nor
-/// are `dyn` parameters (the effect table names each call's vtables, and
-/// the machine declines a boxed object); element views and the generated
-/// `Pinned[T]` remain. `None` when the program may run.
+/// The world-level features the Vesper machine does not model, which the
+/// Rust evaluator reads from the world rather than the program: the generated
+/// `Pinned[T]` of a `.vsys` import, whose `address` the evaluator refuses
+/// (foreign memory). A source `Pinned` is an ordinary struct, and element
+/// views (§13) are lent by the machine as sequence element places. `None`
+/// when the program may run.
 pub fn world_declines(world: &World) -> Option<&'static str> {
-    if !world.element_views.is_empty() {
-        Some("element views")
-    } else if world.adts.contains_key("Pinned") {
-        Some("pinned buffers")
+    if world.adts.get("Pinned").is_some_and(|a| a.span == (0..0)) {
+        Some("generated pinned buffers")
     } else {
         None
     }
@@ -104,8 +102,11 @@ const SITE_CLOSURE: u64 = 4;
 const SITE_DYN_CALL: u64 = 5;
 const SITE_STUB_CALL: u64 = 6;
 const SITE_BOX: u64 = 7;
+const SITE_ELEMENT_BIND: u64 = 8;
 // A boxed object whose vtable the world lacks (`Runtime` fails the box).
 const BOX_UNRESOLVED: u64 = u64::MAX;
+// An element view's `Some(..)` pattern that is neither a binding nor `_`.
+const ELEMENT_VIEW_OTHER: u64 = u64::MAX;
 // How a call hands a `dyn` parameter its vtable: unresolved (the machine
 // declines), forwarded from the caller's own `dyn` parameter, a vtable of
 // the table after the atomics, or the vtable of a lent boxed object (the
@@ -139,6 +140,7 @@ const PAT_PAIR: u64 = u64::MAX - 1;
 ///            op-count (op clause-fn+1 pattern-count pattern...)...
 ///   effect call: effect op instance-key+1 label+1 region-op payload-size+1
 ///   try:     instance-key+1
+///   element view bind: base value, index value, name+1 (0 for `_`)
 ///   box:     vtable index (a boxed object's vtable; `u64::MAX` when unresolved)
 ///   dyn call, stub call: see `dyn_call_row`
 ///   closure: coerce free-count free-name... body-fn+1 param-count
@@ -167,6 +169,7 @@ fn sites(world: &World, program: &Program, t: &mut Tables) -> Vec<u64> {
     use vesper::ast::{ExprKind, PatternKind};
     use vesper::ir::Op;
     use vesper::numeric::instance_key;
+    use vesper::seq::SeqOp;
     let named = |n: &str| vesper::ast::Type::Named(n.into(), vec![]);
     let mut out = vec![];
     for ty in ["ArithOverflow", "RuntimeError"] {
@@ -272,6 +275,56 @@ fn sites(world: &World, program: &Program, t: &mut Tables) -> Vec<u64> {
                             }
                         }
                         rows.push(row);
+                    }
+                    Op::Bind { pattern, value } => {
+                        // `Some(x)` of an element view's `try_get` (§13): `x` names
+                        // the element in its sequence.
+                        if world.element_views.is_empty() {
+                            continue;
+                        }
+                        let PatternKind::Constructor { name, fields, .. } = &pattern.kind else {
+                            continue;
+                        };
+                        let (true, Some((_, inner))) = (name.ends_with("Some"), fields.first())
+                        else {
+                            continue;
+                        };
+                        let Some(def) = f
+                            .blocks
+                            .iter()
+                            .flat_map(|b| &b.instructions)
+                            .find(|d| d.dest == *value)
+                        else {
+                            continue;
+                        };
+                        let Op::Seq {
+                            op: SeqOp::TryGet | SeqOp::Hoisted(vesper::seq::Access::TryGet),
+                            args,
+                        } = &def.op
+                        else {
+                            continue;
+                        };
+                        if !world
+                            .element_views
+                            .contains_key(&(def.span.start, def.span.end))
+                        {
+                            continue;
+                        }
+                        let (Some(base), Some(index)) = (args.first(), args.get(1)) else {
+                            continue;
+                        };
+                        let bound = match &inner.kind {
+                            PatternKind::Wild => 0,
+                            PatternKind::Bind(n) => t.enc.name(n) + 1,
+                            _ => ELEMENT_VIEW_OTHER,
+                        };
+                        rows.push(vec![
+                            at,
+                            SITE_ELEMENT_BIND,
+                            u64::from(base.value),
+                            u64::from(index.value),
+                            bound,
+                        ]);
                     }
                     Op::Fip { args, .. } => {
                         // A boxed object (§7.3) carries its vtable beside its value.

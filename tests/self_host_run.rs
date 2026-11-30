@@ -58,6 +58,92 @@ const CONFIGS: &[(bool, u64)] = &[
 /// Programs for the machine's paths the corpus reaches rarely.
 const PROGRAMS: &[(&str, &str)] = &[
     (
+        // Element views (§13): `f(inout s[i])`, methods on `s[i]`, `match s.try_get(i)`
+        // and `try_get_mut`, `swap` and `replace` lend or bind the element in place.
+        "element_views_arguments",
+        "struct State { slots: ChunkSeq[u32], n: u64 } \
+         fn fresh(n: u64) -> State { State { slots: ChunkSeq::new[u32](), n: n } } \
+         impl State { \
+           fn bump(inout self, v: u32) { self.slots.push(v); self.n = wrapping_add(self.n, 1); } \
+           fn weight(in self) -> u64 { wrapping_add(self.slots.len(), wrapping_mul(self.n, 10)) } } \
+         fn add(inout s: State, v: u32) { s.slots.push(v); s.n = wrapping_add(s.n, 100); } \
+         fn weigh(in s: State) -> u64 { s.weight() } \
+         fn body() -> u64 eff [Fail[RuntimeError]] { \
+           let mut states = ChunkSeq::new[State](); \
+           states.push(fresh(0)); states.push(fresh(0)); \
+           add(inout states[1], 7); add(inout states[1], 8); add(inout states[0], 9); \
+           states[1].bump(3); \
+           wrapping_add(weigh(in states[0]), wrapping_mul(states[1].weight(), 10000)) } \
+         fn main() -> u64 { handle Fail[RuntimeError] in { body() } \
+           with { return x => x, raise(e, k) => 999, } }",
+    ),
+    (
+        "element_views_match",
+        "struct State { slots: ChunkSeq[u32], n: u64 } \
+         fn fresh(n: u64) -> State { State { slots: ChunkSeq::new[u32](), n: n } } \
+         fn add(inout s: State, v: u32) { s.slots.push(v); s.n = wrapping_add(s.n, 1); } \
+         fn total(in states: ChunkSeq[State]) -> u64 { \
+           let mut i: u64 = 0; let mut t: u64 = 0; \
+           loop { match states.try_get(i) { \
+             Some(s) => { t = wrapping_add(t, wrapping_add(s.slots.len(), wrapping_mul(s.n, 1000))); }, \
+             None => { break; }, } \
+             i = wrapping_add(i, 1); } t } \
+         fn touch(inout xs: Slice[State]) -> bool { \
+           match xs.try_get_mut(0) { Some(s) => { add(inout s, 1); true }, None => false } } \
+         fn main() -> u64 { \
+           let mut states = ChunkSeq::new[State](); \
+           states.push(fresh(0)); states.push(fresh(0)); \
+           match states.try_get_mut(1) { \
+             Some(s) => { add(inout s, 4); add(inout s, 5); s.n = wrapping_add(s.n, 10); s.slots.push(6); }, \
+             None => {}, } \
+           let missed = match states.try_get_mut(7) { Some(s) => { s.n = 99; 1 }, None => 0 }; \
+           let touched = touch(inout states[0..1]); \
+           let mut nested = ChunkSeq::new[ChunkSeq[u64]](); nested.push(ChunkSeq::new[u64]()); \
+           match nested.try_get_mut(0) { Some(q) => { q.push(3); q.push(4); }, None => {} } \
+           let q = match nested.try_get(0) { Some(q) => q.len(), _ => 0 }; \
+           let mut words = ChunkSeq::new[u64](); words.push(5); \
+           match words.try_get_mut(0) { Some(w) => { w = wrapping_mul(w, 3); }, None => {} } \
+           let w = match words.try_get(0) { Some(w) => w, None => 0 }; \
+           let r = wrapping_add(total(in states), wrapping_mul(q, 1000000)); \
+           let flags = if touched { 10000000 } else { 0 }; \
+           wrapping_add(wrapping_add(r, flags), wrapping_add(wrapping_mul(missed, 7), wrapping_mul(w, 100000000))) }",
+    ),
+    (
+        "element_views_swap_replace",
+        "struct State { slots: ChunkSeq[u32], n: u64 } \
+         fn fresh(n: u64) -> State { State { slots: ChunkSeq::new[u32](), n: n } } \
+         fn put[T: mod affine](inout xs: ChunkSeq[T], i: u64, sink v: T) -> T eff [Fail[RuntimeError]] { \
+           replace(inout xs[i], sink v) } \
+         fn lend[T: mod affine](inout xs: ChunkSeq[T], inout y: T) eff [Fail[RuntimeError]] { \
+           swap(inout xs[0], inout y) } \
+         fn body() -> u64 eff [Fail[RuntimeError]] { \
+           let mut a = ChunkSeq::new[u32](); a.push(1); a.push(2); a.push(3); \
+           let old = put(inout a, 1, 7); \
+           let mut y: u32 = 40; lend(inout a, inout y); \
+           let mut states = ChunkSeq::new[State](); states.push(fresh(5)); \
+           let mut other = fresh(6); other.slots.push(1); \
+           swap(inout states[0], inout other); \
+           let was = replace(inout states[0], fresh(8)); \
+           let mut spare = fresh(2); lend(inout states, inout spare); \
+           let r = wrapping_add(wrapping_add(was.n, wrapping_mul(other.n, 10)), wrapping_mul(spare.n, 100)); \
+           let digits = wrapping_add(wrapping_add(widen_u64(a[0]), wrapping_mul(widen_u64(a[1]), 100)), wrapping_mul(widen_u64(a[2]), 10000)); \
+           wrapping_add(wrapping_add(digits, wrapping_mul(widen_u64(old), 1000000)), \
+             wrapping_add(wrapping_mul(widen_u64(y), 10000000), wrapping_mul(r, 1000000000))) } \
+         fn main() -> u64 { handle Fail[RuntimeError] in { body() } \
+           with { return x => x, raise(e, k) => 999, } }",
+    ),
+    (
+        // A source `Pinned[T]` is an ordinary struct (the generated one of a
+        // `.vsys` import is not run here).
+        "source_pinned_struct",
+        "linear struct Pinned[T] { data: ChunkSeq[T] } \
+         fn umem() -> Pinned[u8] { \
+           let mut b = ChunkSeq::with_capacity[u8](16); b.resize(16, 3); Pinned { data: b } } \
+         fn release(sink p: Pinned[u8]) -> u64 { let Pinned { data } = p; data.len() } \
+         fn main() -> u64 { let mut p = umem(); p.data.push(9u8); \
+           let last = widen_u64(p.data[?16] ?? 0u8); wrapping_add(last, wrapping_mul(release(sink p), 100)) }",
+    ),
+    (
         "arith",
         "fn main() -> i64 { let a: i64 = 7; let b = wrapping_sub(wrapping_mul(a, 6), 2); b }",
     ),

@@ -42,9 +42,10 @@ use self::wide::{
     is_wide_kind, negate_wide, pattern_of_i128, put_decimal, residue, rotate_wide, saturating_wide,
     shift_wide, signed_of
 };
+use self::regions::{Rb, Rm, region_end, region_perform, value_layout_size};
 
-const NONE32: u32 = 4294967295;
-const NONE64: u64 = 18446744073709551615;
+pub const NONE32: u32 = 4294967295;
+pub const NONE64: u64 = 18446744073709551615;
 
 // Value tags beyond the integer kinds 0..=7.
 pub const T_BOOL: u8 = 8;
@@ -127,7 +128,7 @@ const FR_EVIDENCE: u8 = 4;
 
 // What `drive` holds (`Control::Ir`, `Control::Return`).
 const C_IR: u8 = 0;
-const C_RET: u8 = 1;
+pub const C_RET: u8 = 1;
 // `Control::Eval` of the handler expression of instruction `pending`.
 const C_INSTALL: u8 = 2;
 
@@ -144,6 +145,10 @@ const SITE_CLOSURE: u64 = 4;
 const SITE_DYN_CALL: u64 = 5;
 const SITE_STUB_CALL: u64 = 6;
 const SITE_BOX: u64 = 7;
+const SITE_ELEMENT_BIND: u64 = 8;
+// `#` starts an element segment; no index past this fits a sequence.
+const ELEMENT_MARK: u8 = 35;
+const ELEMENT_INDEX_LIMIT: u64 = 1844674407370955161;
 const WRITEBACK_WORDS: u64 = 3;
 // A boxed object's vtable index when the world has no vtable for it.
 const BOX_UNRESOLVED: u64 = 0xFFFF_FFFF_FFFF_FFFF;
@@ -166,7 +171,7 @@ copy struct Agg {
     kid_count: u64,
 }
 
-copy struct Fr {
+pub copy struct Fr {
     func_index: u64,
     block: u64,
     ip: u64,
@@ -328,6 +333,10 @@ pub struct M {
     arg_vals: ChunkSeq[Val],
     arg_roots: ChunkSeq[u64],
     arg_paths: ChunkSeq[u64],
+    // An `inout` argument that lends a sequence element (`element_place`): the
+    // cell holding the sequence + 1 (0 for none) and the element's segment.
+    arg_elems: ChunkSeq[u64],
+    arg_elem_segs: ChunkSeq[u32],
     // The pass of each collected call argument; empty when `arg_vals` was set up by hand.
     arg_passes: ChunkSeq[u64],
     failed: bool,
@@ -436,11 +445,11 @@ fn fr_zero() -> Fr {
     }
 }
 
-fn undef() -> Val {
+pub fn undef() -> Val {
     Val { tag: T_UNDEF, payload: 0 }
 }
 
-fn unit() -> Val {
+pub fn unit() -> Val {
     Val { tag: T_TUPLE, payload: NONE64 }
 }
 
@@ -474,6 +483,8 @@ pub fn machine_new(sink ctx: Ctx, sink program: Program, fuel: u64) -> M {
         arg_vals: ChunkSeq::new[Val](),
         arg_roots: ChunkSeq::new[u64](),
         arg_paths: ChunkSeq::new[u64](),
+        arg_elems: ChunkSeq::new[u64](),
+        arg_elem_segs: ChunkSeq::new[u32](),
         arg_passes: ChunkSeq::new[u64](),
         failed: false,
         declined: false,
@@ -540,11 +551,11 @@ pub fn machine_new(sink ctx: Ctx, sink program: Program, fuel: u64) -> M {
 
 // ----- text --------------------------------------------------------------------
 
-fn put(inout r#out: ChunkSeq[u8], in text: Str) {
+pub fn put(inout r#out: ChunkSeq[u8], in text: Str) {
     r#out.extend(in text.as_bytes());
 }
 
-fn put_sym(inout r#out: ChunkSeq[u8], in names: Names, sym: u32) {
+pub fn put_sym(inout r#out: ChunkSeq[u8], in names: Names, sym: u32) {
     let text_start = names.start(sym);
     let text_end = names.end(sym);
     for i in text_start..text_end {
@@ -561,7 +572,7 @@ fn put_signed(inout r#out: ChunkSeq[u8], value: i64) {
     }
 }
 
-fn fail(inout machine: M, in text: Str) {
+pub fn fail(inout machine: M, in text: Str) {
     if !machine.failed {
         machine.failed = true;
         machine.message.clear();
@@ -580,7 +591,7 @@ fn fail_sym(inout machine: M, in prefix: Str, sym: u32, in suffix: Str) {
     }
 }
 
-fn decline(inout machine: M, in reason: Str, sym: u32) {
+pub fn decline(inout machine: M, in reason: Str, sym: u32) {
     if !machine.declined {
         machine.declined = true;
         machine.message.clear();
@@ -604,7 +615,7 @@ const HS_LABEL: u64 = 3;
 const HS_KEY: u64 = 4;
 const HS_FLAGS: u64 = 5;
 const HS_STATIC: u64 = 6;
-const HS_REGION: u64 = 7;
+pub const HS_REGION: u64 = 7;
 const HS_FREE_COUNT: u64 = 8;
 const HS_FREE: u64 = 9;
 // After the captured names: body fn + 1, return clause fn + 1, return
@@ -622,16 +633,16 @@ const CL_FN: u64 = 1;
 const CL_PAT_COUNT: u64 = 2;
 const CL_PATS: u64 = 3;
 // effect call: effect, operation, instance key + 1, label + 1.
-const EC_EFFECT: u64 = 2;
+pub const EC_EFFECT: u64 = 2;
 const EC_OP: u64 = 3;
-const EC_KEY: u64 = 4;
+pub const EC_KEY: u64 = 4;
 // A labelled operation's capability label + 1 (`stop.raise(x)`), or 0.
-const EC_LABEL: u64 = 5;
+pub const EC_LABEL: u64 = 5;
 // A region operation's `RO_*` code, or 0; a `box`'s payload layout size + 1
 // from the call's `RegionBox[r, T]` type, or 0 when the type does not fix it
 // (the value's type then gives the size, `value_layout_size`).
 const EC_REGION: u64 = 6;
-const EC_PAYLOAD: u64 = 7;
+pub const EC_PAYLOAD: u64 = 7;
 // try: instance key + 1.
 const TRY_KEY: u64 = 2;
 // closure: coerce flag, captured names (count, names), body fn + 1, then
@@ -680,7 +691,7 @@ const ARG_WORDS: u64 = 4;
 const CONT_SERIAL: u64 = 4294967296;
 const CONT_INDEX_MASK: u64 = 4294967295;
 
-fn site_word(in machine: M, at: u64) -> u64 {
+pub fn site_word(in machine: M, at: u64) -> u64 {
     u64_at(in machine.sites, at)
 }
 
@@ -800,6 +811,17 @@ pub fn read_sites(inout machine: M, inout reader: Reader, in bytes: Slice[u8]) {
                     }
                 );
             }
+        } else if kind == SITE_ELEMENT_BIND {
+            machine.sites.push(reader.word(in bytes));
+            machine.sites.push(reader.word(in bytes));
+            let raw_name = reader.word(in bytes);
+            machine.sites.push(
+                if raw_name == ELEMENT_VIEW_OTHER {
+                    raw_name
+                } else {
+                    opt_name_word(in machine, raw_name)
+                }
+            );
         } else if kind == SITE_BOX {
             machine.sites.push(reader.word(in bytes));
         } else if kind == SITE_STUB_CALL {
@@ -838,7 +860,7 @@ pub fn read_sites(inout machine: M, inout reader: Reader, in bytes: Slice[u8]) {
 }
 
 // The site of instruction `inst_id` of kind `kind`, or NONE64.
-fn site(in machine: M, inst_id: u64, kind: u64) -> u64 {
+pub fn site(in machine: M, inst_id: u64, kind: u64) -> u64 {
     let slot = u64_at(in machine.site_of, inst_id);
     if slot == 0 {
         return NONE64;
@@ -1212,11 +1234,16 @@ fn perform(inout machine: M, effect: u32, op_name: u32, key: u64, label: u64) {
     // A place born in the handled body lives in the continuation's snapshot:
     // the cell's index in `k_cells`, else NONE64.
     let mut place_born: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    // An element view's sequence value (the arena above the handler is dropped).
+    let mut place_elem: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut place_elem_vals: ChunkSeq[Val] = ChunkSeq::new[Val]();
     let cont_index = cont.payload & CONT_INDEX_MASK;
     let cont_cells = kt_at(in machine, cont_index).cell_start;
     for j in 0..arg_count {
         let mut cell = NONE64;
         let mut born = NONE64;
+        let mut elem_flag: u64 = 0;
+        let mut elem_val = undef();
         let seg_start = place_segs.len();
         let root = u64_at(in machine.arg_roots, j);
         if root != 0 && u64_at(in machine.arg_passes, j) == PASS_INOUT {
@@ -1238,8 +1265,16 @@ fn perform(inout machine: M, effect: u32, op_name: u32, key: u64, label: u64) {
                 }
             }
         }
+        let elem = u64_at(in machine.arg_elems, j);
+        if cell == NONE64 && born == NONE64 && elem != 0 {
+            elem_flag = 1;
+            elem_val = val_at(in machine.cells, wrapping_sub(elem, 1));
+            place_segs.push(u32_at(in machine.arg_elem_segs, j));
+        }
         place_cell.push(cell);
         place_born.push(born);
+        place_elem.push(elem_flag);
+        place_elem_vals.push(elem_val);
         place_seg_start.push(seg_start);
         place_seg_count.push(wrapping_sub(place_segs.len(), seg_start));
     }
@@ -1264,6 +1299,10 @@ fn perform(inout machine: M, effect: u32, op_name: u32, key: u64, label: u64) {
             } else {
                 NONE64
             };
+            if cell == NONE64 && born == NONE64 && j < arg_count && u64_at(in place_elem, j) != 0 {
+                cell = machine.cells.len();
+                machine.cells.push(val_at(in place_elem_vals, j));
+            }
             if cell == NONE64 && born != NONE64 {
                 // The clause's place starts as the snapshot's cell; a resume
                 // copies the clause's writes back into the snapshot.
@@ -1298,7 +1337,7 @@ fn perform(inout machine: M, effect: u32, op_name: u32, key: u64, label: u64) {
 // The stack index of the handler an operation of `effect` with instance
 // key `key` and label `label` (each symbol + 1, or 0) reaches (`target` of
 // `Value::EffectOp`), or NONE64.
-fn find_target(inout machine: M, effect: u32, key: u64, label: u64) -> u64 {
+pub fn find_target(inout machine: M, effect: u32, key: u64, label: u64) -> u64 {
     let mut found = NONE64;
     if label != 0 {
         // `$label:<label>` first, then the instance as unlabelled.
@@ -1313,14 +1352,14 @@ fn find_target(inout machine: M, effect: u32, key: u64, label: u64) -> u64 {
     found
 }
 
-fn stack_at(in machine: M, index: u64) -> Fr {
+pub fn stack_at(in machine: M, index: u64) -> Fr {
     match machine.stack.try_get(index) {
         Option::Some(frame) => frame,
         Option::None => fr_zero(),
     }
 }
 
-fn val_at(in seq: ChunkSeq[Val], index: u64) -> Val {
+pub fn val_at(in seq: ChunkSeq[Val], index: u64) -> Val {
     match seq.try_get(index) {
         Option::Some(value) => value,
         Option::None => undef(),
@@ -2080,7 +2119,7 @@ fn wide_binary(inout machine: M, code: u64, lhs: Val, rhs: Val, inout failure: u
 }
 
 // How deep `type_ok` and `inner_effects` follow a type.
-const TYPE_DEPTH_LIMIT: u64 = 64;
+pub const TYPE_DEPTH_LIMIT: u64 = 64;
 
 // Whether the machine runs values of type `ty` (`scan`).
 // Whether type `ty` is an object type `dyn Trait`.
@@ -2502,9 +2541,13 @@ fn pat_end(in machine: M, at: u64) -> u64 {
     }
 }
 
-// Declines a literal the machine has no value for (a byte string).
-fn scan_literal(inout machine: M, at: u64) {
+// Declines a literal the machine has no value for: a byte string in a
+// pattern (a byte string constant is a slice over fresh bytes).
+fn scan_literal(inout machine: M, at: u64, bytes_ok: bool) {
     let kind = machine.program.op(at);
+    if bytes_ok && kind == widen_u64(Lit::ByteString) {
+        return;
+    }
     if kind != widen_u64(Lit::Int)
         && kind != widen_u64(Lit::WideInt)
         && kind != widen_u64(Lit::String)
@@ -2519,7 +2562,7 @@ fn scan_pattern(inout machine: M, at: u64) {
     let kind = machine.program.op(at);
     let body_at = add(at, 3);
     if kind == widen_u64(Pat::Literal) {
-        scan_literal(inout machine, body_at);
+        scan_literal(inout machine, body_at, false);
     } else if kind == widen_u64(Pat::Tuple) {
         let n = machine.program.op(body_at);
         let mut sub_at = inc(body_at);
@@ -2590,6 +2633,13 @@ const DC_ROWS: u64 = 3;
 const DC_ROW_WORDS: u64 = 3;
 const SC_SLOT: u64 = 2;
 const SB_VTABLE: u64 = 2;
+// An element-view binding: the sequence's and the index's value ids, then the
+// bound name + 1 (0 for `_`).
+const SE_BASE: u64 = 2;
+const SE_INDEX: u64 = 3;
+const SE_NAME: u64 = 4;
+// An element view's pattern that is neither a binding nor `_`.
+const ELEMENT_VIEW_OTHER: u64 = 0xFFFF_FFFF_FFFF_FFFF;
 const SC_KEY: u64 = 3;
 
 // `scan` of the `dyn` call at site `at`: every vtable it names is complete and its
@@ -2700,7 +2750,7 @@ pub fn scan(inout machine: M) {
                 let operand_at = inst.a;
                 let op = inst.op;
                 if op == Op::Const {
-                    scan_literal(inout machine, operand_at);
+                    scan_literal(inout machine, operand_at, true);
                 } else if op == Op::Read {
                     let root = n32(machine.program.op(operand_at));
                     let path = machine.program.op(inc(operand_at));
@@ -2710,6 +2760,12 @@ pub fn scan(inout machine: M) {
                     }
                 } else if op == Op::Bind {
                     scan_pattern(inout machine, inc(operand_at));
+                    let view_site = site(in machine, inst_id, SITE_ELEMENT_BIND);
+                    if view_site != NONE64
+                        && site_word(in machine, add(view_site, SE_NAME)) == ELEMENT_VIEW_OTHER
+                    {
+                        decline(inout machine, "an element view pattern in ", fn_info.name);
+                    }
                 } else if op == Op::Write {
                     let op_sym = n32(machine.program.op(inc(operand_at)));
                     let mut code: u64 = 0;
@@ -2859,7 +2915,7 @@ pub fn scan(inout machine: M) {
 
 // ----- values ------------------------------------------------------------------
 
-fn agg(in machine: M, value: Val) -> Agg {
+pub fn agg(in machine: M, value: Val) -> Agg {
     if value.payload == NONE64 {
         return Agg { ctor: 0, kid_start: 0, kid_count: 0 };
     }
@@ -2869,7 +2925,7 @@ fn agg(in machine: M, value: Val) -> Agg {
     }
 }
 
-fn kid(in machine: M, kid_index: u64) -> Val {
+pub fn kid(in machine: M, kid_index: u64) -> Val {
     match machine.kids.try_get(kid_index) {
         Option::Some(v) => v,
         Option::None => undef(),
@@ -2877,7 +2933,7 @@ fn kid(in machine: M, kid_index: u64) -> Val {
 }
 
 // A new aggregate from `kids[a..]` (appended by the caller).
-fn make(inout machine: M, tag: u8, ctor: u32, kid_start: u64) -> Val {
+pub fn make(inout machine: M, tag: u8, ctor: u32, kid_start: u64) -> Val {
     let kid_count = wrapping_sub(machine.kids.len(), kid_start);
     if tag == T_TUPLE && kid_count == 0 {
         return unit();
@@ -2887,13 +2943,13 @@ fn make(inout machine: M, tag: u8, ctor: u32, kid_start: u64) -> Val {
     Val { tag: tag, payload: heap_index }
 }
 
-fn push_kid(inout machine: M, name: u32, value: Val) {
+pub fn push_kid(inout machine: M, name: u32, value: Val) {
     machine.kids.push(value);
     machine.kid_names.push(name);
 }
 
 // The index of field `name` of a data value, or NONE64.
-fn field_index(in machine: M, aggregate: Agg, name: u32) -> u64 {
+pub fn field_index(in machine: M, aggregate: Agg, name: u32) -> u64 {
     for i in 0..aggregate.kid_count {
         if u32_at(in machine.kid_names, add(aggregate.kid_start, i)) == name {
             return i;
@@ -3198,6 +3254,35 @@ fn child(in machine: M, value: Val, seg: u32, inout err: u64) -> u64 {
     NONE64
 }
 
+// The path segment of sequence element `i` (`element_segment`): `#i`.
+fn element_segment(inout machine: M, i: u64) -> u32 {
+    let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    text.push(ELEMENT_MARK);
+    push_decimal(inout text, i);
+    machine.ctx.names.intern(in text[0..text.len()])
+}
+
+// The element index of segment `seg` (`element_index`), or NONE64.
+fn element_index(in machine: M, seg: u32) -> u64 {
+    let text_start = machine.ctx.names.start(seg);
+    let text_end = machine.ctx.names.end(seg);
+    if text_start >= text_end || u8_at(in machine.ctx.names.text, text_start) != ELEMENT_MARK {
+        return NONE64;
+    }
+    let mut value: u64 = 0;
+    for j in inc(text_start)..text_end {
+        let byte = u8_at(in machine.ctx.names.text, j);
+        if byte < 48 || byte > 57 || value > ELEMENT_INDEX_LIMIT {
+            return NONE64;
+        }
+        value = add(wrapping_mul(value, 10), widen_u64(wrapping_sub(byte, 48)));
+    }
+    if inc(text_start) == text_end {
+        return NONE64;
+    }
+    value
+}
+
 // `slot_get` of `cells[cell]` along `machine.path`.
 fn read_path(inout machine: M, cell: u64) -> Val {
     let mut value = match machine.cells.try_get(cell) {
@@ -3206,6 +3291,17 @@ fn read_path(inout machine: M, cell: u64) -> Val {
     };
     for i in 0..machine.path.len() {
         let seg = u32_at(in machine.path, i);
+        if value.tag == T_SEQ && element_index(in machine, seg) != NONE64 {
+            // An element view (§13): the element of the sequence.
+            let view = seq_view(inout machine, value);
+            let element = element_index(in machine, seg);
+            if element >= view.len {
+                fail(inout machine, "element view out of bounds");
+                return undef();
+            }
+            value = item(in machine, view, element);
+            continue;
+        }
         let mut err: u64 = 0;
         let child_index = child(in machine, value, seg, inout err);
         if err == 1 {
@@ -3237,6 +3333,22 @@ fn put_path(inout machine: M, value: Val, seg_index: u64, new: Val) -> Val {
         return new;
     }
     let seg = u32_at(in machine.path, seg_index);
+    if value.tag == T_SEQ && element_index(in machine, seg) != NONE64 {
+        // An element view (§13): the sequence is shared, so the element is
+        // written in place.
+        let view = seq_view(inout machine, value);
+        let element = element_index(in machine, seg);
+        if element >= view.len {
+            fail(inout machine, "index out of bounds");
+            return undef();
+        }
+        let inner = put_path(inout machine, item(in machine, view, element), inc(seg_index), new);
+        if machine.failed {
+            return undef();
+        }
+        set_item(inout machine, view, element, inner);
+        return value;
+    }
     let mut err: u64 = 0;
     let child_index = child(in machine, value, seg, inout err);
     if err == 1 {
@@ -3286,7 +3398,7 @@ fn write_path(inout machine: M, cell: u64, new: Val) {
 }
 
 // The latest binding of `name` in the current activation, or NONE64.
-fn binding(in machine: M, name: u32) -> u64 {
+pub fn binding(in machine: M, name: u32) -> u64 {
     let mut index = machine.env.len();
     loop {
         if index <= machine.frame.env_base {
@@ -3344,6 +3456,47 @@ fn bind_new(inout machine: M, name: u32, value: Val) {
 }
 
 // ----- patterns ----------------------------------------------------------------
+
+// An element view's `Some(x)` (`element_view_bind`, §13): `x` names the element
+// `s[i]` in its sequence's cell, so writes through it reach the element.
+fn bind_element_view(inout machine: M, at: u64) {
+    let base = get(inout machine, site_word(in machine, add(at, SE_BASE)));
+    let index = get(inout machine, site_word(in machine, add(at, SE_INDEX)));
+    if machine.failed {
+        return;
+    }
+    if index.tag > K_I32 {
+        fail(inout machine, "an element view's index is not an integer");
+        return;
+    }
+    let mut seq = base;
+    let mut start: u64 = 0;
+    if base.tag == T_SLICE {
+        let view = sl_at(in machine, base.payload);
+        seq = Val { tag: T_SEQ, payload: view.seq };
+        start = view.start;
+    } else if base.tag != T_SEQ {
+        fail(inout machine, "an element view's receiver is not a sequence");
+        return;
+    }
+    let name_word = site_word(in machine, add(at, SE_NAME));
+    if name_word == 0 {
+        return;
+    }
+    let seg_start = machine.segs.len();
+    let segment = element_segment(inout machine, add(start, index.payload));
+    machine.segs.push(segment);
+    let cell = machine.cells.len();
+    machine.cells.push(seq);
+    let name = n32(wrapping_sub(name_word, 1));
+    let bound_index = binding(in machine, name);
+    let bound = En { name: name, cell: cell, seg_start: seg_start, seg_count: 1 };
+    if bound_index != NONE64 {
+        let ok = machine.env.try_set(bound_index, bound);
+    } else {
+        machine.env.push(bound);
+    }
+}
 
 // Whether literal words `at` (kind, lo, hi) match `value` (`bind_pattern`).
 fn literal_matches(in machine: M, at: u64, value: Val) -> bool {
@@ -4081,6 +4234,8 @@ fn collect_args(inout machine: M, args_at: u64) -> u64 {
     machine.arg_roots.clear();
     machine.arg_paths.clear();
     machine.arg_passes.clear();
+    machine.arg_elems.clear();
+    machine.arg_elem_segs.clear();
     for i in 0..n {
         let arg_at = add(inc(args_at), wrapping_mul(i, ARG_WORDS));
         machine.arg_passes.push(machine.program.op(arg_at));
@@ -4088,8 +4243,70 @@ fn collect_args(inout machine: M, args_at: u64) -> u64 {
         machine.arg_vals.push(value);
         machine.arg_roots.push(machine.program.op(add(arg_at, 2)));
         machine.arg_paths.push(machine.program.op(add(arg_at, 3)));
+        let mut elem_seg: u32 = 0;
+        let mut elem_cell = NONE64;
+        if machine.program.op(arg_at) == PASS_INOUT && !machine.failed {
+            elem_cell = element_place(
+                inout machine,
+                machine.program.op(inc(arg_at)),
+                inout elem_seg
+            );
+        }
+        machine.arg_elems.push(
+            if elem_cell == NONE64 {
+                0
+            } else {
+                inc(elem_cell)
+            }
+        );
+        machine.arg_elem_segs.push(elem_seg);
     }
     n
+}
+
+// The place an `inout` argument lends when it is the element `s[i]` of a
+// sequence (`element_ref`, §13): a cell holding the sequence, and the element's
+// segment, or NONE64 when the argument's value is no such element.
+fn element_place(inout machine: M, value_id: u64, inout seg: u32) -> u64 {
+    let fn_row = machine.program.function(machine.frame.func_index);
+    for block_index in 0..fn_row.bc {
+        let block = machine.program.block(add(fn_row.b0, block_index));
+        for inst_index in 0..block.ic {
+            let inst_id = add(block.i0, inst_index);
+            let inst = machine.program.inst(inst_id);
+            if w(inst.dest) != value_id {
+                continue;
+            }
+            if inst.op != Op::Seq {
+                return NONE64;
+            }
+            let code = u64_at(in machine.aux, inst_id);
+            if code != SQ_GET && code != add(SQ_HOISTED, SQ_GET) {
+                return NONE64;
+            }
+            let base_at = add(inc(inc(inst.a)), 1);
+            let index_at = add(base_at, ARG_WORDS);
+            let base = get(inout machine, machine.program.op(base_at));
+            let index = get(inout machine, machine.program.op(index_at));
+            if machine.failed || index.tag > K_I32 {
+                return NONE64;
+            }
+            let mut seq = base;
+            let mut start: u64 = 0;
+            if base.tag == T_SLICE {
+                let view = sl_at(in machine, base.payload);
+                seq = Val { tag: T_SEQ, payload: view.seq };
+                start = view.start;
+            } else if base.tag != T_SEQ {
+                return NONE64;
+            }
+            seg = element_segment(inout machine, add(start, index.payload));
+            let cell = machine.cells.len();
+            machine.cells.push(seq);
+            return cell;
+        }
+    }
+    NONE64
 }
 
 // `invoke_scoped` of function `func_index` on the collected arguments, after the
@@ -4282,6 +4499,19 @@ fn invoke_with(inout machine: M, func_index: u64, cap_start: u64, cap_count: u64
                     });
                     found = true;
                 }
+            }
+            let elem = u64_at(in machine.arg_elems, i);
+            if !found && elem != 0 {
+                // An element view: the sequence's cell and the element's segment.
+                let seg_start = machine.segs.len();
+                machine.segs.push(u32_at(in machine.arg_elem_segs, i));
+                slots.push(En {
+                    name: param_row.name,
+                    cell: wrapping_sub(elem, 1),
+                    seg_start: seg_start,
+                    seg_count: 1
+                });
+                found = true;
             }
             let value = val_at(in machine.arg_vals, i);
             if !found && value.tag == T_SLICE {
@@ -4538,6 +4768,8 @@ fn step(inout machine: M) {
             result = bool_val(lo != 0);
         } else if kind == widen_u64(Lit::Float) {
             result = Val { tag: T_F64, payload: lo };
+        } else if kind == widen_u64(Lit::ByteString) {
+            result = byte_string(inout machine, n32(lo));
         } else {
             result = lit_str(inout machine, n32(lo));
         }
@@ -4561,15 +4793,23 @@ fn step(inout machine: M) {
             result = read_path(inout machine, env_entry.cell);
         }
     } else if op == Op::Bind {
-        let value = get(inout machine, machine.program.op(operand_at));
-        if machine.failed {
-            return;
+        let view_site = site(in machine, inst_id, SITE_ELEMENT_BIND);
+        if view_site != NONE64 {
+            bind_element_view(inout machine, view_site);
+            if machine.failed {
+                return;
+            }
+        } else {
+            let value = get(inout machine, machine.program.op(operand_at));
+            if machine.failed {
+                return;
+            }
+            if !pat_matches(inout machine, inc(operand_at), value) {
+                fail(inout machine, "IR binding pattern mismatch");
+                return;
+            }
+            pat_bind(inout machine, inc(operand_at), value);
         }
-        if !pat_matches(inout machine, inc(operand_at), value) {
-            fail(inout machine, "IR binding pattern mismatch");
-            return;
-        }
-        pat_bind(inout machine, inc(operand_at), value);
         result = unit();
     } else if op == Op::Write {
         let value = get(inout machine, machine.program.op(add(operand_at, 2)));
@@ -5070,6 +5310,9 @@ const SQ_FILL: u64 = 19;
 const SQ_COPY_FROM: u64 = 20;
 const SQ_TRY_COPY_FROM: u64 = 21;
 const SQ_EXTEND_REVERSED: u64 = 22;
+const SQ_RESIZE: u64 = 23;
+const SQ_SWAP: u64 = 24;
+const SQ_REPLACE: u64 = 25;
 // String primitives (`SeqOp::Str`), below `SQ_WIDE`.
 const SQ_STR_LEN: u64 = 101;
 const SQ_STR_BYTE_AT: u64 = 102;
@@ -5092,6 +5335,10 @@ const UTF8_CONT_TAG: u64 = 128;
 const UTF8_CONT_SHIFT: u32 = 6;
 const UTF8_CONT_MASK: u64 = 63;
 const UTF8_LEAD2: u64 = 192;
+// The two low bits of a two-byte scalar's lead byte (0xC2, 0xC3), which hold
+// the high bits of a byte string byte, and their weight.
+const BYTE_LEAD2_MASK: u64 = 3;
+const BYTE_LEAD2_STEP: u64 = 64;
 const UTF8_LEAD3: u64 = 224;
 const UTF8_LEAD4: u64 = 240;
 const UTF8_CONTS2: u32 = 1;
@@ -5192,6 +5439,12 @@ fn seq_code(in machine: M, sym: u32) -> u64 {
         SQ_STR_CLEAR
     } else if spells(in machine, sym, "Str(Reserve)") {
         SQ_STR_RESERVE
+    } else if spells(in machine, sym, "Resize") {
+        SQ_RESIZE
+    } else if spells(in machine, sym, "Swap") {
+        SQ_SWAP
+    } else if spells(in machine, sym, "Replace") {
+        SQ_REPLACE
     } else if spells(in machine, sym, "Hoisted(Get)") {
         add(SQ_HOISTED, SQ_GET)
     } else if spells(in machine, sym, "Hoisted(Set)") {
@@ -5232,7 +5485,7 @@ fn new_slice(inout machine: M, view: Sl) -> Val {
 }
 
 // Element `i` of a view.
-fn item(in machine: M, view: Sl, i: u64) -> Val {
+pub fn item(in machine: M, view: Sl, i: u64) -> Val {
     val_at(in machine.seq_items, add(add(sq_at(in machine, view.seq).at, view.start), i))
 }
 
@@ -5322,7 +5575,7 @@ fn option_val(inout machine: M, has: bool, value: Val) -> Val {
     make(inout machine, T_DATA, machine.none_sym, kid_start)
 }
 
-fn u64_val(n: u64) -> Val {
+pub fn u64_val(n: u64) -> Val {
     Val { tag: K_U64, payload: n }
 }
 
@@ -5357,6 +5610,34 @@ fn push_text(inout machine: M, text: Val) {
 }
 
 // The string of literal `sym`, made once: strings never change.
+// A byte string constant (`seq::byte_string`): a slice over a fresh sequence of
+// the bytes. The name payload encodes each byte as the scalar of its value.
+fn byte_string(inout machine: M, sym: u32) -> Val {
+    let seq = new_seq(inout machine);
+    let text_start = machine.ctx.names.start(sym);
+    let text_end = machine.ctx.names.end(sym);
+    let mut i = text_start;
+    let mut count: u64 = 0;
+    loop {
+        if i >= text_end {
+            break;
+        }
+        let lead = u8_at(in machine.ctx.names.text, i);
+        let mut byte = widen_u64(lead);
+        i = inc(i);
+        if widen_u64(lead) >= UTF8_LEAD2 && i < text_end {
+            // A scalar of 0x80..=0xFF: two bytes.
+            let cont = widen_u64(u8_at(in machine.ctx.names.text, i));
+            byte = wrapping_mul(widen_u64(lead) & BYTE_LEAD2_MASK, BYTE_LEAD2_STEP)
+                | (cont & UTF8_CONT_MASK);
+            i = inc(i);
+        }
+        push_item(inout machine, seq.payload, Val { tag: K_U8, payload: byte });
+        count = inc(count);
+    }
+    new_slice(inout machine, Sl { seq: seq.payload, start: 0, len: count })
+}
+
 fn lit_str(inout machine: M, sym: u32) -> Val {
     let index = w(sym);
     let cached = u64_at(in machine.lit_strs, index);
@@ -5449,6 +5730,38 @@ fn write_receiver(inout machine: M, updated: Val) {
     let env_entry = entry(in machine, bound_index);
     slot_path(inout machine, env_entry);
     let path = u64_at(in machine.arg_paths, 0);
+    for j in 0..machine.program.path(path).n {
+        machine.path.push(machine.program.path_name(path, j));
+    }
+    write_path(inout machine, env_entry.cell, updated);
+}
+
+// Writes `updated` to the place of argument `index` (`swap` and `replace`):
+// an element view's element, else the argument's bound place.
+fn write_arg_place(inout machine: M, index: u64, updated: Val) {
+    if machine.failed {
+        return;
+    }
+    let elem = u64_at(in machine.arg_elems, index);
+    if elem != 0 {
+        machine.path.clear();
+        machine.path.push(u32_at(in machine.arg_elem_segs, index));
+        write_path(inout machine, wrapping_sub(elem, 1), updated);
+        return;
+    }
+    let root = u64_at(in machine.arg_roots, index);
+    if root == 0 {
+        fail(inout machine, "swap and replace require places");
+        return;
+    }
+    let bound_index = binding(in machine, n32(wrapping_sub(root, 1)));
+    if bound_index == NONE64 {
+        fail(inout machine, "undefined swap or replace place");
+        return;
+    }
+    let env_entry = entry(in machine, bound_index);
+    slot_path(inout machine, env_entry);
+    let path = u64_at(in machine.arg_paths, index);
     for j in 0..machine.program.path(path).n {
         machine.path.push(machine.program.path_name(path, j));
     }
@@ -5767,6 +6080,35 @@ fn seq_op(inout machine: M, code: u64, inout oob: bool) -> Val {
         put(inout machine.message, " is out of bounds of length ");
         push_decimal(inout machine.message, view.len);
         return unit();
+    }
+    if code == SQ_RESIZE {
+        let id = seq_id(inout machine, arg0);
+        let n = seq_index(inout machine, arg1);
+        if machine.failed {
+            return unit();
+        }
+        if n > SEQ_CAPACITY_LIMIT {
+            decline(inout machine, "a large ChunkSeq resize", NONE32);
+            return unit();
+        }
+        let len = sq_at(in machine, id).len;
+        if n <= len {
+            set_len(inout machine, id, n);
+        } else {
+            for i in len..n {
+                push_item(inout machine, id, arg2);
+            }
+        }
+        return unit();
+    }
+    if code == SQ_SWAP || code == SQ_REPLACE {
+        // `swap(inout a, inout b)` and `replace(inout a, v)` write their places.
+        write_arg_place(inout machine, 0, arg1);
+        if code == SQ_SWAP {
+            write_arg_place(inout machine, 1, arg0);
+            return unit();
+        }
+        return arg0;
     }
     if code == SQ_FILL {
         let view = seq_view(inout machine, arg0);
@@ -6306,637 +6648,4 @@ fn call_closure(inout machine: M, callee: Val) {
     let body = site_fn(in machine, site_word(in machine, add(tail, CT_BODY)));
     push_evidence_frame(inout machine, closure.ev_start, closure.ev_count);
     invoke_with(inout machine, body, closure.cap_start, closure.cap_count, true);
-}
-
-// ----- regions -----------------------------------------------------------------
-//
-// Region blocks (src/regions/eval.rs over src/regions/store.rs): a block's
-// region opens on its first operation, keyed by its handler's serial, and
-// closes when the handler returns. Each one is an @vesper/alloc `Book` of
-// one chunk bounded by the block's capacity, as `store::config` sets up
-// `vesper_alloc::Region`; payloads are machine values beside their byte
-// allocations (`vesper.region.accounting/1`).
-
-// `regions::OPERATIONS` codes (index + 1), as run_words.rs writes them.
-const RO_BOX: u64 = 1;
-const RO_GET: u64 = 2;
-const RO_SET: u64 = 3;
-const RO_TAKE: u64 = 4;
-const RO_CHECKPOINT: u64 = 5;
-const RO_REWIND: u64 = 6;
-const RO_COMMIT: u64 = 7;
-const RO_USED: u64 = 8;
-// `store::MAX_ALLOCATIONS`, `store::MAX_CHECKPOINTS` and `store::SLOT_ALIGN`.
-const REGION_MAX_ALLOCATIONS: u64 = 1048576;
-const REGION_MAX_CHECKPOINTS: u64 = 256;
-const SLOT_ALIGN: u64 = 8;
-// The book's slot kind of a byte allocation (`KIND_BYTES` in the crate).
-const KIND_BYTES: u64 = 0;
-// The address the book is given for a block's chunk: the machine keeps no
-// payload bytes, so any nonzero base aligned for every chunk will do.
-const REGION_CHUNK_BASE: u64 = 4096;
-
-// A box: its region, its book slot and serial, its payload and whether it
-// is still there (`Boxed` in a block's table).
-copy struct Rb {
-    region: u64,
-    slot: u64,
-    serial: u64,
-    value: Val,
-    present: bool,
-}
-
-// A watermark: its region, its book serial and whether it was not yet
-// rewound or committed.
-copy struct Rm {
-    region: u64,
-    serial: u64,
-    present: bool,
-}
-
-// `store::slot_bytes`: the bytes a payload of layout size `size` occupies.
-fn slot_bytes(size: u64) -> u64 {
-    let slots = add(size, wrapping_sub(SLOT_ALIGN, 1)) / SLOT_ALIGN;
-    wrapping_mul(if slots == 0 { 1 } else { slots }, SLOT_ALIGN)
-}
-
-// The index of region `id`'s book in `books`, or NONE64 when it is not open.
-fn book_of(in machine: M, id: u64) -> u64 {
-    for i in 0..machine.book_ids.len() {
-        if u64_at(in machine.book_ids, i) == id {
-            return i;
-        }
-    }
-    NONE64
-}
-
-// Moves book `index` (and its id) to the end of `books`.
-fn lift_book(inout machine: M, index: u64) {
-    let last = wrapping_sub(machine.books.len(), 1);
-    if index >= last {
-        return;
-    }
-    let mut above: ChunkSeq[Book] = ChunkSeq::new[Book]();
-    for i in index..last {
-        match machine.books.pop() {
-            Option::Some(book) => above.push(sink book),
-            Option::None => {},
-        }
-    }
-    let target = match machine.books.pop() {
-        Option::Some(book) => book,
-        Option::None => {
-            return;
-        },
-    };
-    loop {
-        match above.pop() {
-            Option::Some(book) => machine.books.push(sink book),
-            Option::None => {
-                break;
-            },
-        }
-    }
-    machine.books.push(sink target);
-    let id = u64_at(in machine.book_ids, index);
-    for i in index..last {
-        let ok = machine.book_ids.try_set(i, u64_at(in machine.book_ids, inc(i)));
-    }
-    let ok = machine.book_ids.try_set(last, id);
-}
-
-// `Regions::open`: the book of a block of `capacity` bytes (`store::config`).
-fn region_open(inout machine: M, id: u64, capacity: u64) {
-    machine.books.push(book_new(Cfg {
-        initial: capacity,
-        max_chunk: capacity,
-        max_reserved: capacity,
-        max_align: SLOT_ALIGN,
-        max_allocations: REGION_MAX_ALLOCATIONS,
-        max_checkpoints: REGION_MAX_CHECKPOINTS,
-        retained: capacity
-    }));
-    machine.book_ids.push(id);
-}
-
-// `region_end`: a region block's handler returned, so its region closes.
-fn region_end(inout machine: M, handler: Fr) {
-    if site_word(in machine, add(handler.func_index, HS_REGION)) == 0 {
-        return;
-    }
-    let index = book_of(in machine, handler.serial);
-    if index == NONE64 {
-        return;
-    }
-    lift_book(inout machine, index);
-    match machine.books.pop() {
-        Option::Some(book) => {},
-        Option::None => {},
-    }
-    machine.book_ids.truncate(wrapping_sub(machine.book_ids.len(), 1));
-}
-
-// `{e:?}` of the `AllocError` (or, from `checkpoint`, the `RegionError`) a
-// book fault stands for (`port::region_error`).
-fn put_fault(inout r#out: ChunkSeq[u8], f: Fault, from_checkpoint: bool) {
-    match f {
-        Fault::InvalidAlignment(align) => {
-            put(inout r#out, "InvalidAlignment { align: ");
-            push_decimal(inout r#out, align);
-            put(inout r#out, " }");
-        },
-        Fault::AlignmentTooLarge { align, max } => {
-            put(inout r#out, "AlignmentTooLarge { align: ");
-            push_decimal(inout r#out, align);
-            put(inout r#out, ", max: ");
-            push_decimal(inout r#out, max);
-            put(inout r#out, " }");
-        },
-        Fault::CapacityExceeded { requested, reserved, limit } => {
-            put(inout r#out, "CapacityExceeded { requested: ");
-            push_decimal(inout r#out, requested);
-            put(inout r#out, ", reserved: ");
-            push_decimal(inout r#out, reserved);
-            put(inout r#out, ", limit: ");
-            push_decimal(inout r#out, limit);
-            put(inout r#out, " }");
-        },
-        Fault::TooManyAllocations(limit) => {
-            put(inout r#out, "TooManyAllocations { limit: ");
-            push_decimal(inout r#out, limit);
-            put(inout r#out, " }");
-        },
-        Fault::TooManyCheckpoints(limit) => {
-            put(inout r#out, "TooManyCheckpoints { limit: ");
-            push_decimal(inout r#out, limit);
-            put(inout r#out, " }");
-        },
-        Fault::ExhaustedSerials => {
-            if from_checkpoint {
-                put(inout r#out, "Alloc(ExhaustedSerials)");
-            } else {
-                put(inout r#out, "ExhaustedSerials");
-            }
-        },
-        // `alloc_error` of any other fault.
-        _ => put(inout r#out, "SizeOverflow"),
-    }
-}
-
-// A region fault ends the run (`RegionFault` as an error string).
-fn region_fail(inout machine: M, in prefix: Str, f: Fault, from_checkpoint: bool) {
-    if machine.failed {
-        return;
-    }
-    machine.failed = true;
-    machine.message.clear();
-    put(inout machine.message, prefix);
-    put_fault(inout machine.message, f, from_checkpoint);
-}
-
-// A `RegionBox` or `Watermark` handle (`eval::handle`).
-fn region_handle(inout machine: M, ty: u32, id: u64, index: u64) -> Val {
-    let kid_start = machine.kids.len();
-    push_kid(inout machine, machine.index_field_sym, u64_val(index));
-    push_kid(inout machine, machine.region_sym, u64_val(id));
-    make(inout machine, T_DATA, ty, kid_start)
-}
-
-// `eval::handle_index`: the index a handle of type `ty` in region `id`
-// names, or NONE64 after failing.
-fn region_index(inout machine: M, value: Val, ty: u32, id: u64) -> u64 {
-    let aggregate = agg(in machine, value);
-    if value.tag != T_DATA || aggregate.ctor != ty {
-        fail(inout machine, "region operation expects a ");
-        put_sym(inout machine.message, in machine.ctx.names, ty);
-        return NONE64;
-    }
-    let region_at = field_index(in machine, aggregate, machine.region_sym);
-    let index_at = field_index(in machine, aggregate, machine.index_field_sym);
-    if region_at == NONE64 || index_at == NONE64 {
-        fail(inout machine, "malformed region handle");
-        return NONE64;
-    }
-    let region = kid(in machine, add(aggregate.kid_start, region_at));
-    let index = kid(in machine, add(aggregate.kid_start, index_at));
-    if region.tag != K_U64 || index.tag != K_U64 {
-        fail(inout machine, "malformed region handle");
-        return NONE64;
-    }
-    if region.payload != id {
-        fail(inout machine, "region handle belongs to another region");
-        return NONE64;
-    }
-    index.payload
-}
-
-fn rb_at(in machine: M, index: u64) -> Rb {
-    match machine.rboxes.try_get(index) {
-        Option::Some(found) => found,
-        Option::None => Rb { region: 0, slot: 0, serial: 0, value: undef(), present: false },
-    }
-}
-
-fn rm_at(in machine: M, index: u64) -> Rm {
-    match machine.rmarks.try_get(index) {
-        Option::Some(found) => found,
-        Option::None => Rm { region: 0, serial: 0, present: false },
-    }
-}
-
-// `Regions::boxed`: whether box `index` of region `id` still holds its
-// bytes, after failing with the fault when it does not.
-fn region_boxed(inout machine: M, in book: Book, id: u64, index: u64) -> bool {
-    let boxed = rb_at(in machine, index);
-    if index >= machine.rboxes.len() || boxed.region != id {
-        fail(inout machine, "region handle does not belong to this region");
-        return false;
-    }
-    let live = boxed.present && match book_view(in book, boxed.slot, boxed.serial, KIND_BYTES) {
-        Result::Ok(view) => true,
-        Result::Err(f) => false,
-    };
-    if !live {
-        fail(inout machine, "region handle is stale (rewound, reset or moved out)");
-    }
-    live
-}
-
-// `Regions::mark`: takes watermark `index` of region `id` out of its table;
-// its book serial, or NONE64 after failing.
-fn region_mark(inout machine: M, id: u64, index: u64) -> u64 {
-    let mark = rm_at(in machine, index);
-    if index >= machine.rmarks.len() || mark.region != id || !mark.present {
-        fail(inout machine, "region handle does not belong to this region");
-        return NONE64;
-    }
-    let mut taken = mark;
-    taken.present = false;
-    let ok = machine.rmarks.try_set(index, taken);
-    mark.serial
-}
-
-// `region_perform`: operation `code` of the region effect call at site
-// `at`, on the region block its capability names; the value returns to the
-// suspended caller.
-fn region_perform(inout machine: M, at: u64, code: u64) {
-    let found = find_target(
-        inout machine,
-        n32(site_word(in machine, add(at, EC_EFFECT))),
-        site_word(in machine, add(at, EC_KEY)),
-        site_word(in machine, add(at, EC_LABEL))
-    );
-    if machine.declined {
-        return;
-    }
-    if found == NONE64 {
-        fail(inout machine, "region capability is not active");
-        return;
-    }
-    let handler = stack_at(in machine, found);
-    let id = handler.serial;
-    let mut index = book_of(in machine, id);
-    if index == NONE64 {
-        let capacity = site_word(in machine, add(handler.func_index, HS_REGION));
-        if capacity == 0 {
-            fail(inout machine, "region capability is no longer active");
-            return;
-        }
-        region_open(inout machine, id, capacity);
-        index = wrapping_sub(machine.books.len(), 1);
-    }
-    lift_book(inout machine, index);
-    let mut book = match machine.books.pop() {
-        Option::Some(found_book) => found_book,
-        Option::None => {
-            fail(inout machine, "region capability is no longer active");
-            return;
-        },
-    };
-    let value = region_op(inout machine, inout book, at, code, id);
-    machine.books.push(sink book);
-    if machine.failed || machine.declined {
-        return;
-    }
-    machine.ret_value = value;
-    machine.control = C_RET;
-}
-
-fn region_op(inout machine: M, inout book: Book, at: u64, code: u64, id: u64) -> Val {
-    let arg = val_at(in machine.arg_vals, 0);
-    let box_sym = machine.ctx.world.k.region_box;
-    let mark_sym = machine.ctx.world.k.watermark;
-    if code == RO_BOX {
-        let payload = site_word(in machine, add(at, EC_PAYLOAD));
-        let size = if payload == 0 {
-            value_layout_size(inout machine, arg)
-        } else {
-            wrapping_sub(payload, 1)
-        };
-        if size == NONE64 {
-            return unit();
-        }
-        let bytes = slot_bytes(size);
-        let mut placed = book_alloc(inout book, bytes, SLOT_ALIGN, KIND_BYTES, 0, false, 0, 0);
-        match placed {
-            Placed::Need { cap, align } => {
-                placed = book_alloc(
-                    inout book,
-                    bytes,
-                    SLOT_ALIGN,
-                    KIND_BYTES,
-                    0,
-                    false,
-                    REGION_CHUNK_BASE,
-                    cap
-                );
-            },
-            _ => {},
-        }
-        match placed {
-            Placed::Done { slot, serial, addr, pending } => {
-                let index = machine.rboxes.len();
-                machine.rboxes.push(Rb {
-                    region: id,
-                    slot: slot,
-                    serial: serial,
-                    value: arg,
-                    present: true
-                });
-                return region_handle(inout machine, box_sym, id, index);
-            },
-            // A second chunk request (`placed`'s `SizeOverflow`).
-            Placed::Need { cap, align } =>
-                region_fail(inout machine, "region bound exhausted: ", Fault::SizeOverflow, false),
-            Placed::Fail(f) => region_fail(inout machine, "region bound exhausted: ", f, false),
-        }
-        return unit();
-    }
-    if code == RO_GET || code == RO_SET || code == RO_TAKE {
-        let index = region_index(inout machine, arg, box_sym, id);
-        if index == NONE64 || !region_boxed(inout machine, in book, id, index) {
-            return unit();
-        }
-        let mut boxed = rb_at(in machine, index);
-        if code == RO_GET {
-            return boxed.value;
-        }
-        if code == RO_SET {
-            boxed.value = val_at(in machine.arg_vals, 1);
-            let ok = machine.rboxes.try_set(index, boxed);
-            return unit();
-        }
-        boxed.present = false;
-        let ok = machine.rboxes.try_set(index, boxed);
-        match book_release(inout book, boxed.slot, boxed.serial) {
-            Result::Ok(n) => {},
-            Result::Err(f) =>
-                fail(inout machine, "region handle is stale (rewound, reset or moved out)"),
-        }
-        return boxed.value;
-    }
-    if code == RO_CHECKPOINT {
-        match book_checkpoint(inout book) {
-            Result::Ok(serial) => {
-                let index = machine.rmarks.len();
-                machine.rmarks.push(Rm { region: id, serial: serial, present: true });
-                return region_handle(inout machine, mark_sym, id, index);
-            },
-            Result::Err(f) => region_fail(inout machine, "region bound exhausted: ", f, true),
-        }
-        return unit();
-    }
-    if code == RO_REWIND || code == RO_COMMIT {
-        let index = region_index(inout machine, arg, mark_sym, id);
-        if index == NONE64 {
-            return unit();
-        }
-        let serial = region_mark(inout machine, id, index);
-        if serial == NONE64 {
-            return unit();
-        }
-        let done = if code == RO_REWIND {
-            book_rewind(inout book, serial)
-        } else {
-            book_commit(inout book, serial)
-        };
-        match done {
-            Result::Ok(n) => {},
-            Result::Err(f) => match f {
-                Fault::Linear(count) => {
-                    if !machine.failed {
-                        machine.failed = true;
-                        machine.message.clear();
-                        push_decimal(inout machine.message, count);
-                        put(inout machine.message, " linear region payload(s) are still live");
-                    }
-                },
-                _ => fail(inout machine, "region handle is stale (rewound, reset or moved out)"),
-            },
-        }
-        return unit();
-    }
-    if code == RO_USED {
-        return u64_val(book_stats(in book).used);
-    }
-    fail(inout machine, "unknown region operation");
-    unit()
-}
-
-// ----- region payload layouts ----------------------------------------------------
-
-// `eval::value_type`: the type of a region payload whose call type does not
-// fix it (inside a generic function), as a type id, or NONE32 when the
-// value's data type is not in the world. Type arguments of generic data
-// come from the fields the value holds; one the value does not determine
-// (the `T` of `Option::None`) is a machine word, as are functions, closures
-// and the other machine values.
-fn value_type(inout machine: M, value: Val, depth: u64) -> u32 {
-    let known = machine.ctx.world.k;
-    if depth > TYPE_DEPTH_LIMIT {
-        return NONE32;
-    }
-    if value.tag == K_I64 {
-        return machine.ctx.types.named0(known.i64_);
-    } else if value.tag == K_U8 {
-        return machine.ctx.types.named0(known.u8_);
-    } else if value.tag == K_U16 {
-        return machine.ctx.types.named0(known.u16_);
-    } else if value.tag == K_U32 {
-        return machine.ctx.types.named0(known.u32_);
-    } else if value.tag == K_I8 {
-        return machine.ctx.types.named0(known.i8_);
-    } else if value.tag == K_I16 {
-        return machine.ctx.types.named0(known.i16_);
-    } else if value.tag == K_I32 {
-        return machine.ctx.types.named0(known.i32_);
-    } else if value.tag == W_I128 {
-        return machine.ctx.types.named0(known.i128_);
-    } else if value.tag == W_U128 {
-        return machine.ctx.types.named0(known.u128_);
-    } else if value.tag == T_F64 {
-        return machine.ctx.types.named0(known.f64_);
-    } else if value.tag == T_F32 {
-        return machine.ctx.types.named0(known.f32_);
-    } else if value.tag == T_BOOL {
-        return machine.ctx.types.named0(known.bool_);
-    } else if value.tag == T_STR {
-        return machine.ctx.types.named0(known.string);
-    } else if value.tag == T_TUPLE {
-        let aggregate = agg(in machine, value);
-        let mut items: ChunkSeq[u32] = ChunkSeq::new[u32]();
-        for i in 0..aggregate.kid_count {
-            let item = value_type(
-                inout machine,
-                kid(in machine, add(aggregate.kid_start, i)),
-                inc(depth)
-            );
-            if item == NONE32 {
-                return NONE32;
-            }
-            items.push(item);
-        }
-        return machine.ctx.types.tuple(in items);
-    } else if value.tag == T_DATA {
-        return data_type(inout machine, value, depth);
-    }
-    // `u64` itself, functions, closures, sequences and the rest: one word.
-    machine.ctx.types.named0(known.u64_)
-}
-
-// The `Type::Named` of a data value: its ADT (the only one with a variant
-// of that name), with each generic bound from a field that determines it.
-fn data_type(inout machine: M, value: Val, depth: u64) -> u32 {
-    let aggregate = agg(in machine, value);
-    let mut adt_index = NONE64;
-    let mut variant_index = NONE64;
-    for i in 0..machine.ctx.world.adts.len() {
-        let adt = machine.ctx.world.adt(n32(i));
-        for j in 0..w(adt.vn) {
-            if machine.ctx.world.variant(add(w(adt.va), j)).name == aggregate.ctor {
-                if adt_index != NONE64 {
-                    decline(inout machine, "a region payload of an ambiguous variant", NONE32);
-                    return NONE32;
-                }
-                adt_index = i;
-                variant_index = add(w(adt.va), j);
-            }
-        }
-    }
-    if adt_index == NONE64 {
-        return NONE32;
-    }
-    let adt = machine.ctx.world.adt(n32(adt_index));
-    let variant = machine.ctx.world.variant(variant_index);
-    // Per generic: its bound type id, or NONE32.
-    let mut bound: ChunkSeq[u32] = ChunkSeq::new[u32]();
-    for g in 0..w(adt.gn) {
-        bound.push(NONE32);
-    }
-    for f in 0..w(variant.fc) {
-        let field = machine.ctx.world.field(add(w(variant.fa), f));
-        let at = field_index(in machine, aggregate, field.name);
-        if at != NONE64 {
-            let actual = value_type(
-                inout machine,
-                kid(in machine, add(aggregate.kid_start, at)),
-                inc(depth)
-            );
-            if actual != NONE32 {
-                bind_generics(in machine, adt, field.ty, actual, inout bound, 0);
-            }
-        }
-    }
-    let mut args: ChunkSeq[u32] = ChunkSeq::new[u32]();
-    for g in 0..w(adt.gn) {
-        let found = u32_at(in bound, g);
-        args.push(
-            if found == NONE32 {
-                machine.ctx.types.named0(machine.ctx.world.k.u64_)
-            } else {
-                found
-            }
-        );
-    }
-    machine.ctx.types.named(adt.name, in args)
-}
-
-// `eval::bind_generics`: binds the generics of `adt` that `actual`
-// determines in the declared field type `declared` (first binding wins).
-fn bind_generics(
-    in machine: M,
-    adt: Adt,
-    declared: u32,
-    actual: u32,
-    inout bound: ChunkSeq[u32],
-    depth: u64
-) {
-    if depth > TYPE_DEPTH_LIMIT {
-        return;
-    }
-    let kind = machine.ctx.types.kind(declared);
-    if kind == TyKind::Named && machine.ctx.types.arity(declared) == 0 {
-        for g in 0..w(adt.gn) {
-            if machine.ctx.world.generic(add(w(adt.ga), g)).name
-                == machine.ctx.types.name(declared)
-            {
-                if u32_at(in bound, g) == NONE32 {
-                    let ok = bound.try_set(g, actual);
-                }
-                return;
-            }
-        }
-    }
-    if kind != machine.ctx.types.kind(actual)
-        || machine.ctx.types.arity(declared) != machine.ctx.types.arity(actual)
-    {
-        return;
-    }
-    if kind == TyKind::Named && machine.ctx.types.name(declared) != machine.ctx.types.name(actual) {
-        return;
-    }
-    if kind == TyKind::Named || kind == TyKind::Tuple {
-        for i in 0..machine.ctx.types.arity(declared) {
-            bind_generics(
-                in machine,
-                adt,
-                machine.ctx.types.arg(declared, i),
-                machine.ctx.types.arg(actual, i),
-                inout bound,
-                inc(depth)
-            );
-        }
-    }
-}
-
-// `region_payload_size` from the value: its layout's size, or NONE64 after
-// failing as `Layout::of` or `value_type` does.
-fn value_layout_size(inout machine: M, value: Val) -> u64 {
-    let ty = value_type(inout machine, value, 0);
-    if machine.declined {
-        return NONE64;
-    }
-    if ty == NONE32 {
-        fail(inout machine, "the size of this region payload is not known");
-        return NONE64;
-    }
-    let l = layout_of(
-        inout machine.layouts,
-        inout machine.ctx.types,
-        inout machine.ctx.names,
-        in machine.ctx.world,
-        ty
-    );
-    if l == NONE32 {
-        if !machine.failed {
-            machine.failed = true;
-            machine.message.clear();
-            machine.message.extend(in machine.layouts.err[0..machine.layouts.err.len()]);
-        }
-        return NONE64;
-    }
-    match machine.layouts.nodes.try_get(w(l)) {
-        Option::Some(node) => w(node.size),
-        Option::None => NONE64,
-    }
 }
