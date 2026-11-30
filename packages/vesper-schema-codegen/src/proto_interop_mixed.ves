@@ -24,20 +24,46 @@ pub struct DecodedMixed {
     pub unknown: ChunkSeq[u8],
 }
 
-fn descriptor(in schema: Slice[Field], limits: MixedLimits) -> Option[ChunkSeq[u64]] {
+pub struct DecodedCollections {
+    pub singular: DecodedMixed,
+    // Elements retain encounter order across packed and expanded occurrences.
+    pub repeated: ChunkSeq[Value],
+}
+
+fn descriptor(
+    in schema: Slice[Field],
+    limits: MixedLimits,
+    allow_repeated: bool
+) -> Option[ChunkSeq[u64]] {
     if schema.len() > limits.max_fields {
         return Option::None;
     }
     let mut result = ChunkSeq::new[u64]();
     let mut previous: u64 = 0;
     for field in schema {
-        if field.repeated || field.number <= previous || !valid_proto_field_number(field.number) {
+        if (!allow_repeated && field.repeated)
+            || field.number <= previous
+            || !valid_proto_field_number(field.number)
+        {
             return Option::None;
         }
         result.push(field.number);
         previous = field.number;
     }
     Option::Some(result)
+}
+
+fn matches_wire(item: Field, wire: u64) -> bool {
+    if expected_wire(item.kind) == wire {
+        return true;
+    }
+    if !item.repeated || wire != LENGTH_WIRE_TYPE {
+        return false;
+    }
+    match item.kind {
+        Kind::Scalar(_) => true,
+        Kind::Text | Kind::Bytes => false,
+    }
 }
 
 fn expected_wire(kind: Kind) -> u64 {
@@ -51,6 +77,21 @@ fn matching_slot(in schema: Slice[Field], field: RawField) -> Option[u64] {
     if !field.known {
         return Option::None;
     }
+    let slot = match field_slot(in schema, field.number) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    match schema.try_get(slot) {
+        Option::Some(item) => if matches_wire(item, field.wire_type) {
+            Option::Some(slot)
+        } else {
+            Option::None
+        },
+        Option::None => Option::None,
+    }
+}
+
+fn field_slot(in schema: Slice[Field], number: u64) -> Option[u64] {
     let mut low: u64 = 0;
     let mut high = schema.len();
     while low < high {
@@ -59,14 +100,12 @@ fn matching_slot(in schema: Slice[Field], field: RawField) -> Option[u64] {
             Option::Some(value) => value,
             Option::None => return Option::None,
         };
-        if item.number < field.number {
+        if item.number < number {
             low = wrapping_add(mid, 1);
-        } else if item.number > field.number {
+        } else if item.number > number {
             high = mid;
-        } else if expected_wire(item.kind) == field.wire_type {
-            return Option::Some(mid);
         } else {
-            return Option::None;
+            return Option::Some(mid);
         }
     }
     Option::None
@@ -144,7 +183,65 @@ pub fn decode(
     in bytes: Slice[u8],
     limits: MixedLimits
 ) -> Option[DecodedMixed] {
-    let numbers = match descriptor(in schema, limits) {
+    match decode_fields(in schema, in bytes, limits, false, 0) {
+        Option::Some(value) => Option::Some(value.singular),
+        Option::None => Option::None,
+    }
+}
+
+// Repeated scalars accept both packed and expanded occurrences regardless of
+// the schema's preferred encoding. Text and bytes are always separate values.
+// max_items bounds expanded elements rather than only wire occurrences.
+pub fn decode_collections(
+    in schema: Slice[Field],
+    in bytes: Slice[u8],
+    limits: MixedLimits,
+    max_items: u64
+) -> Option[DecodedCollections] {
+    decode_fields(in schema, in bytes, limits, true, max_items)
+}
+
+fn append_packed(
+    inout values: ChunkSeq[Value],
+    in payload: Slice[u8],
+    number: u64,
+    kind: ScalarKind,
+    max_items: u64
+) -> bool {
+    let mut pos: u64 = 0;
+    while pos < payload.len() {
+        if values.len() >= max_items {
+            return false;
+        }
+        let decoded = if wire_type(kind) == VARINT_WIRE_TYPE {
+            read_varint(in payload, pos)
+        } else {
+            read_scalar(kind, in payload, pos)
+        };
+        let item = match decoded {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        values.push(Value {
+            number: number,
+            scalar: scalar_bits(kind, item.value),
+            start: 0,
+            end: 0,
+            is_bytes: false
+        });
+        pos = item.next;
+    }
+    true
+}
+
+fn decode_fields(
+    in schema: Slice[Field],
+    in bytes: Slice[u8],
+    limits: MixedLimits,
+    allow_repeated: bool,
+    max_items: u64
+) -> Option[DecodedCollections] {
+    let numbers = match descriptor(in schema, limits, allow_repeated) {
         Option::Some(value) => value,
         Option::None => return Option::None,
     };
@@ -161,6 +258,7 @@ pub fn decode(
     let mut values = ChunkSeq::new[Option[Value]]();
     values.resize(schema.len(), Option::None);
     let mut unknown = ChunkSeq::new[u8]();
+    let mut repeated = ChunkSeq::new[Value]();
     for field in fields.as_slice() {
         match matching_slot(in schema, field) {
             Option::Some(index) => {
@@ -168,11 +266,49 @@ pub fn decode(
                     Option::Some(value) => value,
                     Option::None => return Option::None,
                 };
-                let value = match read_value(in bytes, item.kind, field, limits.max_value_bytes) {
-                    Option::Some(value) => value,
-                    Option::None => return Option::None,
-                };
-                values.try_set(index, Option::Some(value));
+                if field.wire_type != expected_wire(item.kind) {
+                    let range = match read_value(
+                        in bytes,
+                        Kind::Bytes,
+                        field,
+                        limits.max_value_bytes
+                    ) {
+                        Option::Some(value) => value,
+                        Option::None => return Option::None,
+                    };
+                    match item.kind {
+                        Kind::Scalar(kind) => {
+                            if !append_packed(
+                                inout repeated,
+                                in bytes[range.start..range.end],
+                                field.number,
+                                kind,
+                                max_items
+                            ) {
+                                return Option::None;
+                            }
+                        },
+                        _ => return Option::None,
+                    }
+                } else {
+                    let value = match read_value(
+                        in bytes,
+                        item.kind,
+                        field,
+                        limits.max_value_bytes
+                    ) {
+                        Option::Some(value) => value,
+                        Option::None => return Option::None,
+                    };
+                    if item.repeated {
+                        if repeated.len() >= max_items {
+                            return Option::None;
+                        }
+                        repeated.push(value);
+                    } else {
+                        values.try_set(index, Option::Some(value));
+                    }
+                }
             },
             Option::None => {
                 if wrapping_sub(field.end, field.start)
@@ -184,7 +320,8 @@ pub fn decode(
             },
         }
     }
-    Option::Some(DecodedMixed { values: values, unknown: unknown })
+    let singular = DecodedMixed { values: values, unknown: unknown };
+    Option::Some(DecodedCollections { singular: singular, repeated: repeated })
 }
 
 fn append_value(
@@ -248,10 +385,130 @@ pub fn encode(
     in unknown: Slice[u8],
     limits: MixedLimits
 ) -> Option[ChunkSeq[u8]] {
+    let repeated = ChunkSeq::new[Value]();
+    let packed = ChunkSeq::new[bool]();
+    encode_fields(
+        in schema,
+        in values,
+        in repeated.as_slice(),
+        in packed.as_slice(),
+        in data,
+        in unknown,
+        limits,
+        false
+    )
+}
+
+// The packed flags are in schema order. Only repeated numeric fields may
+// have a true flag. Elements are written in supplied order, with contiguous
+// values of the same packed field sharing one segment. Singular fields
+// precede repeated elements and retained unknown occurrences.
+pub fn encode_collections(
+    in schema: Slice[Field],
+    in singular: Slice[Option[Value]],
+    in repeated: Slice[Value],
+    in packed: Slice[bool],
+    in data: Slice[u8],
+    in unknown: Slice[u8],
+    limits: MixedLimits,
+    max_items: u64
+) -> Option[ChunkSeq[u8]] {
+    if packed.len() != schema.len() || repeated.len() > max_items {
+        return Option::None;
+    }
+    encode_fields(in schema, in singular, in repeated, in packed, in data, in unknown, limits, true)
+}
+
+fn append_repeated_values(
+    inout out: ChunkSeq[u8],
+    in schema: Slice[Field],
+    in repeated: Slice[Value],
+    in packed: Slice[bool],
+    in data: Slice[u8],
+    limits: MixedLimits,
+    limit: u64,
+    inout occurrences: u64
+) -> bool {
+    let mut pos: u64 = 0;
+    while pos < repeated.len() {
+        if occurrences >= limits.max_occurrences {
+            return false;
+        }
+        let value = match repeated.try_get(pos) {
+            Option::Some(value) => value,
+            Option::None => return false
+        };
+        let slot = match field_slot(in schema, value.number) {
+            Option::Some(value) => value,
+            Option::None => return false
+        };
+        let field = match schema.try_get(slot) {
+            Option::Some(value) => value,
+            Option::None => return false
+        };
+        if !field.repeated {
+            return false;
+        }
+        let remaining = wrapping_sub(limit, out.len());
+        if packed.try_get(slot) == Option::Some(true) {
+            let kind = match field.kind {
+                Kind::Scalar(value) => value,
+                _ => return false
+            };
+            let mut body = ChunkSeq::new[u8]();
+            while pos < repeated.len() {
+                let element = match repeated.try_get(pos) {
+                    Option::Some(value) => value,
+                    Option::None => return false
+                };
+                if element.number != field.number {
+                    break;
+                }
+                if element.is_bytes {
+                    return false;
+                }
+                let encoded = match write_scalar(kind, element.scalar) {
+                    Option::Some(value) => value,
+                    Option::None => return false
+                };
+                if encoded.len() > wrapping_sub(remaining, body.len())
+                    || encoded.len() > wrapping_sub(limits.max_value_bytes, body.len())
+                {
+                    return false;
+                }
+                body.extend(in encoded.as_slice());
+                pos = wrapping_add(pos, 1);
+            }
+            let segment = match write_field(field.number, in body.as_slice(), remaining, false) {
+                Option::Some(value) => value,
+                Option::None => return false,
+            };
+            out.extend(in segment.as_slice());
+        } else {
+            if !append_value(inout out, in data, field, value, remaining, limits.max_value_bytes) {
+                return false;
+            }
+            pos = wrapping_add(pos, 1);
+        }
+        occurrences = wrapping_add(occurrences, 1);
+    }
+    true
+}
+
+fn encode_fields(
+    in schema: Slice[Field],
+    in values: Slice[Option[Value]],
+    in repeated: Slice[Value],
+    in packed: Slice[bool],
+    in data: Slice[u8],
+    in unknown: Slice[u8],
+    limits: MixedLimits,
+    allow_repeated: bool
+) -> Option[ChunkSeq[u8]] {
     if values.len() != schema.len() || unknown.len() > limits.max_unknown_bytes {
         return Option::None;
     }
-    let numbers = match descriptor(in schema, limits) {
+    let numbers = match descriptor(in schema, limits, allow_repeated) {
         Option::Some(value) => value,
         Option::None => return Option::None,
     };
@@ -267,10 +524,19 @@ pub fn encode(
             Option::Some(value) => value,
             Option::None => return Option::None,
         };
+        if packed.try_get(index) == Option::Some(true) {
+            match field.kind {
+                Kind::Scalar(_) => if !field.repeated {
+                    return Option::None;
+                },
+                _ => return Option::None,
+            }
+        }
         match values.try_get(index) {
             Option::Some(Option::Some(value)) => {
                 let remaining = wrapping_sub(limit, out.len());
-                if count >= limits.max_occurrences
+                if field.repeated
+                    || count >= limits.max_occurrences
                     || !append_value(
                         inout out,
                         in data,
@@ -287,6 +553,18 @@ pub fn encode(
             Option::Some(Option::None) => {},
             Option::None => return Option::None,
         }
+    }
+    if !append_repeated_values(
+        inout out,
+        in schema,
+        in repeated,
+        in packed,
+        in data,
+        limits,
+        limit,
+        inout count
+    ) {
+        return Option::None;
     }
     let preserved = match scan(
         in unknown,
@@ -308,6 +586,98 @@ pub fn encode(
 }
 
 test {
+    fn collections_schema() -> ChunkSeq[Field] {
+        let mut schema = ChunkSeq::new[Field]();
+        schema.push(Field { number: 1, kind: Kind::Scalar(ScalarKind::S32), repeated: true });
+        schema.push(Field { number: 2, kind: Kind::Scalar(ScalarKind::Fixed32), repeated: true });
+        schema.push(Field { number: 3, kind: Kind::Text, repeated: true });
+        schema
+    }
+
+    fn test_collections_mix_packed_expanded_and_text() -> bool {
+        let schema = collections_schema();
+        // Three sint32 values, two fixed32 values, two strings, and a
+        // wrong-wire-type occurrence of field 3.
+        let input = "\x0a\x02\x01\x04\x1a\x01a\x15\x01\x00\x00\x00\x08\x06\x12\x04\x02\x00\x00\x00\x1a\x00\x18\x01";
+        let decoded = match decode_collections(
+            in schema.as_slice(),
+            in input.as_bytes(),
+            budget(),
+            7
+        ) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let third = Value { number: 2, scalar: 1, start: 0, end: 0, is_bytes: false };
+        let fourth = Value { number: 1, scalar: 3, start: 0, end: 0, is_bytes: false };
+        let fifth = Value { number: 2, scalar: 2, start: 0, end: 0, is_bytes: false };
+        let last = Value { number: 3, scalar: 0, start: 22, end: 22, is_bytes: true };
+        decoded.repeated.len() == 7
+            && decoded.repeated.try_get(3) == Option::Some(third)
+            && decoded.repeated.try_get(4) == Option::Some(fourth)
+            && decoded.repeated.try_get(5) == Option::Some(fifth)
+            && decoded.repeated.try_get(6) == Option::Some(last)
+            && decoded.singular.values.try_get(0) == Option::Some(Option::None)
+            && decoded.singular.unknown.as_slice().eq(in "\x18\x01".as_bytes())
+            && decode_collections(in schema.as_slice(), in input.as_bytes(), budget(), 6)
+                == Option::None
+            && decode(in schema.as_slice(), in input.as_bytes(), budget()) == Option::None
+    }
+
+    fn test_packed_fixed_value_cannot_read_past_segment() -> bool {
+        let schema = collections_schema();
+        let input = "\x12\x03\x01\x00\x00\x08\x04";
+        let empty = "\x12\x00";
+        decode_collections(in schema.as_slice(), in input.as_bytes(), budget(), 3) == Option::None
+            && decode_collections(in schema.as_slice(), in empty.as_bytes(), budget(), 0)
+                != Option::None
+    }
+
+    fn test_encode_collections_honors_per_field_packing() -> bool {
+        let schema = collections_schema();
+        let input = "\x08\x01\x08\x04\x12\x08\x01\x00\x00\x00\x02\x00\x00\x00\x1a\x01a\x18\x01";
+        let output = "\x0a\x02\x01\x04\x15\x01\x00\x00\x00\x15\x02\x00\x00\x00\x1a\x01a\x18\x01";
+        let mut packed = ChunkSeq::new[bool]();
+        packed.push(true);
+        packed.push(false);
+        packed.push(false);
+        let decoded = match decode_collections(
+            in schema.as_slice(),
+            in input.as_bytes(),
+            budget(),
+            5
+        ) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let encoded = match encode_collections(
+            in schema.as_slice(),
+            in decoded.singular.values.as_slice(),
+            in decoded.repeated.as_slice(),
+            in packed.as_slice(),
+            in input.as_bytes(),
+            in decoded.singular.unknown.as_slice(),
+            budget(),
+            5
+        ) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let shadow = "\x0a\x01\x01";
+        encoded.as_slice().eq(in output.as_bytes())
+            && encode_collections(
+                in schema.as_slice(),
+                in decoded.singular.values.as_slice(),
+                in decoded.repeated.as_slice(),
+                in packed.as_slice(),
+                in input.as_bytes(),
+                in shadow.as_bytes(),
+                budget(),
+                5
+            )
+                == Option::None
+    }
+
     fn sample_schema() -> ChunkSeq[Field] {
         let mut schema = ChunkSeq::new[Field]();
         schema.push(Field { number: 1, kind: Kind::Scalar(ScalarKind::Bool), repeated: false });
