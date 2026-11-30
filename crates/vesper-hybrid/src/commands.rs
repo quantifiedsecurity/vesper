@@ -266,6 +266,12 @@ pub mod host {
 
         const MAX_POLICY: usize = 64 * 1024;
         const MAX_JSON: usize = 2 * 1024 * 1024;
+        // `Action::Migrate` of src/forge_commands.rs: only the Rust `forge`
+        // command runs it; this hook has no migration.
+        const ACTION_MIGRATE: u32 = 3;
+        if action == ACTION_MIGRATE {
+            return Err("forge migrate is not available through the driver hook".into());
+        }
         let check = action == 0;
 
         struct InputError {

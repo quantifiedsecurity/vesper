@@ -10,6 +10,7 @@ use @vesper/driver::cli::{cli_help};
 use @vesper-std/fs::{IoError, write_stderr, write_stdout};
 use @vesper/check-diagnostics::{CheckedFields, checked_fields, is_clean_decline};
 use @vesper/check-lower-input::{post_checks_from_source};
+use @vesper/ast::{StmtNode, none, type_at};
 use @vesper/ast::lower::{lower_source};
 use @vesper/ast::words::{put_ast_words};
 use super::{read_args, value};
@@ -53,7 +54,8 @@ pub struct HostSession {
     fields: ChunkSeq[u8],
     file: ChunkSeq[u8],
     json: bool,
-    include_tests: bool
+    include_tests: bool,
+    ast_optimize: bool
 }
 
 // An empty session.
@@ -67,7 +69,8 @@ pub fn host_session_new() -> HostSession {
         fields: ChunkSeq::new[u8](),
         file: ChunkSeq::new[u8](),
         json: false,
-        include_tests: false
+        include_tests: false,
+        ast_optimize: true
     }
 }
 
@@ -109,6 +112,7 @@ pub fn dh_open(inout s: HostSession, in record: Slice[u8]) -> bool eff [Ffi[StdE
     s.file = value(in o, slot_input());
     s.json = o.json;
     s.include_tests = o.include_tests;
+    s.ast_optimize = o.ast_optimize;
     true
 }
 
@@ -191,15 +195,24 @@ fn world_decls(inout s: HostSession, in arg: Slice[u8]) -> i64 {
 const WORD_BYTES: u64 = 8;
 const BYTE_BITS: u32 = 8;
 const BYTE_MASK: u64 = 255;
+// @vesper/ast statement kind of a `let`.
+const STMT_LET: u8 = 1;
+// @vesper/ast type kind of an inferred type (`TypeNode`).
+const TYPE_INFER: u8 = 5;
 // The sugar origins that follow the `ast` section of `HirInput` when the
 // source expanded no sugar: their count, 0.
 const NO_SUGAR_ORIGINS: u64 = 0;
 
 // `HirInput`: the module's `ast` section followed by its sugar origins, as
 // `hir_module_input` encodes the parse (@vesper/driver-front's `emit_hir`
-// reads it). A sugar expansion or the test blocks are `NOT_YET`.
+// reads it). The shipped compiler runs the AST optimizer before it emits
+// the module (`optimize::rules` rewrites checked arithmetic, folds
+// `wrapping_` calls, ...), which this pass does not, so the pass answers
+// only under `--no-ast-opt` (or `--no-opt`). The module is the checked one,
+// whose `let` bindings carry their inferred types, so a `let` without a
+// type is `NOT_YET`, as are a sugar expansion and the test blocks.
 fn hir_input(inout s: HostSession) -> i64 {
-    if s.expansion.len() != 0 || s.include_tests {
+    if s.expansion.len() != 0 || s.include_tests || s.ast_optimize {
         return not_yet(inout s);
     }
     let text = match String::from_utf8(in s.source.as_slice()) {
@@ -207,6 +220,15 @@ fn hir_input(inout s: HostSession) -> i64 {
         Option::None => return not_yet(inout s),
     };
     let ast = lower_source(in text.as_str()).ast;
+    for i in 0..ast.stmts.len() {
+        let st = match ast.stmts.at(i) {
+            Option::Some(st) => st,
+            Option::None => StmtNode { kind: 0, pat: 0, ty: 0, value: 0, mutable: true },
+        };
+        if st.kind == STMT_LET && (st.ty == none() || type_at(in ast, st.ty).kind == TYPE_INFER) {
+            return not_yet(inout s);
+        }
+    }
     let mut words: ChunkSeq[u64] = ChunkSeq::new[u64]();
     put_ast_words(inout words, in ast);
     words.push(NO_SUGAR_ORIGINS);
