@@ -1210,3 +1210,76 @@ fn main() -> u64 {
         "expected try_set after try_get on same index to reuse bounds check (got {ult_checks}):\n{fn_clif}"
     );
 }
+
+/// A function that raises through a helper into its own failure record
+/// needs no scratch slot for the error payload: the callee writes the
+/// function's own record and the cold block only returns.
+#[test]
+fn failing_calls_write_the_functions_own_error_record() {
+    let source = "copy struct Bad { kind: u64, offset: u64, a: u64, b: u64 }
+fn fail(kind: u64, offset: u64) -> Never eff [Fail[Bad]] {
+    Fail::raise(Bad { kind: kind, offset: offset, a: 0, b: 0 })
+}
+fn scan(in s: Slice[u8], limit: u64) -> u64 eff [Fail[Bad]] {
+    let mut total: u64 = 0;
+    let mut i: u64 = 0;
+    loop {
+        if i >= limit {
+            break;
+        }
+        let byte = match s.try_get(i) {
+            Option::Some(b) => widen_u64(b),
+            Option::None => fail(1, i),
+        };
+        if byte == 255 {
+            fail(2, i);
+        }
+        if total > 1000000 {
+            fail(3, i);
+        }
+        total = wrapping_add(total, byte);
+        i = wrapping_add(i, 1);
+    }
+    total
+}
+fn main() -> u64 {
+    let mut a = ChunkSeq::new[u8]();
+    for i in 0..10 {
+        a.push(wrapping_u8(i));
+    }
+    handle Fail[Bad] in {
+        scan(in a.as_slice(), 10)
+    } with {
+        return x => x,
+        raise(e, _) => wrapping_add(1000, e.kind),
+    }
+}";
+    let c = accepted(source);
+    let mut seen = 0;
+    native::object_with_observer(
+        &c.world,
+        "main",
+        None,
+        true,
+        Some(&mut |f: native::EmittedFunction| {
+            if f.source != "scan" {
+                return;
+            }
+            seen += 1;
+            let func = &f.function;
+            for block in func.layout.blocks() {
+                for inst in func.layout.block_insts(block) {
+                    assert_ne!(
+                        func.dfg.insts[inst].opcode(),
+                        Opcode::StackAddr,
+                        "{}",
+                        func.display()
+                    );
+                }
+            }
+        }),
+    )
+    .unwrap();
+    assert!(seen > 0, "scan was not emitted");
+    assert_eq!(agree(source), "45");
+}

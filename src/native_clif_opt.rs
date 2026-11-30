@@ -112,6 +112,8 @@ pub const STEPS: &[Step] = &[
     ),
     ("remove_dead", remove_dead),
     ("sink_slot_inits", sink_slot_inits),
+    ("forward_error_records", forward_error_records),
+    ("remove_dead", remove_dead),
     ("merge_tails", merge_tails),
     ("shrink_unused_slots", shrink_unused_slots),
 ];
@@ -173,6 +175,226 @@ pub fn capture<R>(f: impl FnOnce() -> R) -> (R, Vec<ir::Function>) {
     let r = f();
     let got = CAPTURED.with(|c| std::mem::replace(&mut *c.borrow_mut(), outer));
     (r, got.unwrap_or_default())
+}
+
+/// Offset of the error payload in a failure record (`fail_record_size`).
+const ERROR_PAYLOAD_OFFSET: i32 = 8;
+/// Bytes in one word of a failure record.
+const RECORD_WORD_BYTES: i64 = 8;
+
+/// A call that fails into a scratch record the caller copies, word by
+/// word, into its own failure record and returns, writes into that record
+/// itself.
+///
+/// The register-status ABI (`NativeAbi`) gives a failing callee the
+/// caller's storage for the error payload only, and a successful call
+/// stores nothing there. A `Fail::raise` that goes straight out of a
+/// `fail_only` function therefore needs no scratch slot: the callee may
+/// write the function's own record, and the cold block that copied the
+/// payload only returns. Without the slot, each such site stops holding a
+/// frame slot and a `stack_addr` that Cranelift hoists to the function
+/// entry or the loop preheader and spills (a decoder with many checks
+/// paid dozens of entry stores per call).
+///
+/// The record must be the function's own record (an entry parameter), be
+/// copied whole by a cold block reached only from the call, and be
+/// read nowhere else.
+pub fn forward_error_records(func: &mut ir::Function) {
+    let Some(entry) = func.layout.entry_block() else {
+        return;
+    };
+    let all = insts(func);
+    let mut uses: HashMap<Value, Vec<Inst>> = HashMap::new();
+    for &(_, inst) in &all {
+        for v in values_of(func, inst) {
+            uses.entry(v).or_default().push(inst);
+        }
+    }
+    let mut preds: HashMap<Block, usize> = HashMap::new();
+    for &(_, inst) in &all {
+        for dest in func.dfg.insts[inst]
+            .branch_destination(&func.dfg.jump_tables, &func.dfg.exception_tables)
+        {
+            *preds.entry(dest.block(&func.dfg.value_lists)).or_default() += 1;
+        }
+    }
+    for &(call_block, addr) in &all {
+        let InstructionData::StackLoad {
+            opcode: Opcode::StackAddr,
+            stack_slot,
+            offset,
+        } = func.dfg.insts[addr]
+        else {
+            continue;
+        };
+        let size = i64::from(func.sized_stack_slots[stack_slot].size);
+        let record = func.dfg.first_result(addr);
+        let users = uses.get(&record).cloned().unwrap_or_default();
+        let (mut calls, mut loads) = (Vec::new(), Vec::new());
+        for &user in &users {
+            match &func.dfg.insts[user] {
+                InstructionData::Call { .. } => calls.push(user),
+                InstructionData::Load {
+                    opcode: Opcode::Load,
+                    arg,
+                    offset,
+                    ..
+                } if func.dfg.resolve_aliases(*arg) == record
+                    && i64::from(*offset) >= i64::from(ERROR_PAYLOAD_OFFSET) =>
+                {
+                    loads.push(user)
+                }
+                _ => {}
+            }
+        }
+        let [call] = calls[..] else { continue };
+        if i64::from(offset) != 0 || calls.len() + loads.len() != users.len() || loads.is_empty() {
+            continue;
+        }
+        // The call passes the record once; no other operand aliases it.
+        if values_of(func, call)
+            .iter()
+            .filter(|&&v| v == record)
+            .count()
+            != 1
+        {
+            continue;
+        }
+        let Some(&(error_block, _)) = all.iter().find(|&&(_, i)| i == loads[0]) else {
+            continue;
+        };
+        // The loads, their stores and constants, then a return; one
+        // predecessor, and it is the block of the call.
+        if error_block == entry
+            || preds.get(&error_block).copied() != Some(1)
+            || !func.dfg.block_params(error_block).is_empty()
+            || func.layout.inst_block(call) != Some(call_block)
+        {
+            continue;
+        }
+        // A register-status failure call returns (result, status), and its
+        // caller branches to the error block when the status equals an
+        // index `k`, then returns that same `k` as its own status. Calls
+        // that only fill an aggregate (no status result) do not match.
+        let results = func.dfg.inst_results(call).to_vec();
+        let [_, status] = results[..] else { continue };
+        let Some(term) = func.layout.block_insts(call_block).next_back() else {
+            continue;
+        };
+        let InstructionData::Brif { arg, blocks, .. } = func.dfg.insts[term] else {
+            continue;
+        };
+        if blocks[0].block(&func.dfg.value_lists) != error_block {
+            continue;
+        }
+        let Some(test) = func.dfg.value_def(func.dfg.resolve_aliases(arg)).inst() else {
+            continue;
+        };
+        let InstructionData::IntCompareImm {
+            opcode: Opcode::IcmpImm,
+            cond: ir::condcodes::IntCC::Equal,
+            arg: tested,
+            imm: failing,
+        } = func.dfg.insts[test]
+        else {
+            continue;
+        };
+        if func.dfg.resolve_aliases(tested) != status {
+            continue;
+        }
+        let failing = failing.bits();
+        let returns_status = |func: &ir::Function, ret: Inst| {
+            let args = func.dfg.inst_args(ret);
+            args.len() == results.len()
+                && args.last().is_some_and(|&v| {
+                    func.dfg
+                        .value_def(func.dfg.resolve_aliases(v))
+                        .inst()
+                        .is_some_and(|d| {
+                            matches!(
+                                func.dfg.insts[d],
+                                InstructionData::UnaryImm { opcode: Opcode::Iconst, imm } if imm.bits() == failing
+                            )
+                        })
+                })
+        };
+        let mut own: Option<Value> = None;
+        let mut copied = Vec::new();
+        let mut remove = Vec::new();
+        let mut ok = true;
+        let mut returns = false;
+        let mut loaded: HashMap<Value, i64> = HashMap::new();
+        for inst in func.layout.block_insts(error_block) {
+            match &func.dfg.insts[inst] {
+                InstructionData::UnaryImm {
+                    opcode: Opcode::Iconst,
+                    ..
+                } => {}
+                InstructionData::Load {
+                    opcode: Opcode::Load,
+                    arg,
+                    offset,
+                    ..
+                } if func.dfg.resolve_aliases(*arg) == record => {
+                    loaded.insert(func.dfg.first_result(inst), i64::from(*offset));
+                    remove.push(inst);
+                }
+                InstructionData::Store {
+                    opcode: Opcode::Store,
+                    args,
+                    offset,
+                    ..
+                } => {
+                    let value = func.dfg.resolve_aliases(args[0]);
+                    let to = func.dfg.resolve_aliases(args[1]);
+                    let is_param = func.dfg.block_params(entry).contains(&to);
+                    if loaded.get(&value) != Some(&i64::from(*offset))
+                        || !is_param
+                        || own.is_some_and(|o| o != to)
+                    {
+                        ok = false;
+                        break;
+                    }
+                    own = Some(to);
+                    copied.push(i64::from(*offset));
+                    remove.push(inst);
+                }
+                InstructionData::MultiAry {
+                    opcode: Opcode::Return,
+                    ..
+                } => returns = returns_status(func, inst),
+                _ => {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        let Some(own) = own else { continue };
+        copied.sort_unstable();
+        // The whole payload, word by word, and nothing else read from it.
+        let words = (size - i64::from(ERROR_PAYLOAD_OFFSET)) / RECORD_WORD_BYTES;
+        let whole = copied
+            .iter()
+            .copied()
+            .eq((0..words).map(|w| i64::from(ERROR_PAYLOAD_OFFSET) + RECORD_WORD_BYTES * w));
+        if !ok || !returns || !whole || loads.len() != remove.len() / 2 {
+            continue;
+        }
+        // The loads of the record that the stores did not use would be read
+        // from the function's own record: only the copied words may be read.
+        if loaded.keys().any(|v| {
+            uses.get(v)
+                .is_none_or(|u| u.iter().any(|&i| !remove.contains(&i)))
+        }) {
+            continue;
+        }
+        for inst in remove {
+            func.layout.remove_inst(inst);
+        }
+        func.dfg.detach_inst_results(addr);
+        func.layout.remove_inst(addr);
+        func.dfg.change_to_alias(record, own);
+    }
 }
 
 /// Cranelift lays out every declared slot, used or not: a promoted slot
