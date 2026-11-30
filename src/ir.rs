@@ -805,6 +805,161 @@ impl Lower<'_> {
         };
         Argument { pass, value, place }
     }
+    fn guarded_match(
+        &mut self,
+        expression: &Expr,
+        source: &Expr,
+        arms: &[(Pattern, Expr)],
+    ) -> ValueId {
+        let scrutinee = self.expr(source);
+        let ty = self.values[&scrutinee].clone();
+        let borrow = self
+            .world
+            .guarded_borrows
+            .contains(&(expression.span.start, expression.span.end));
+        let outer = self.names.clone();
+        let slot = if borrow {
+            None
+        } else {
+            let name = format!("$match{}", self.fresh());
+            let pattern = self.rename_pattern(
+                &Pattern {
+                    kind: PatternKind::Bind(name),
+                    span: source.span.clone(),
+                    integer_kind: None,
+                    float_kind: None,
+                },
+                &ty,
+            );
+            let PatternKind::Bind(slot) = &pattern.kind else {
+                unreachable!()
+            };
+            let slot = slot.clone();
+            self.emit(
+                Op::Bind {
+                    pattern,
+                    value: scrutinee,
+                },
+                source,
+                false,
+            );
+            Some(slot)
+        };
+        let join = self.new_block();
+        let out = self.fresh();
+        self.values.insert(
+            out,
+            crate::numeric::default_type(
+                self.types
+                    .get(&(expression.span.start, expression.span.end))
+                    .unwrap_or(&Type::Infer),
+            ),
+        );
+        self.blocks[join].params.push(out);
+
+        let mut start = 0;
+        while start < arms.len() {
+            let body_span = &arms[start].1.span;
+            let end = start
+                + arms[start..]
+                    .iter()
+                    .take_while(|(_, body)| &body.span == body_span)
+                    .count();
+            let next_group = self.new_block();
+            let value = self.read_match_slot(slot.as_deref(), scrutinee, source, Pass::In);
+            let selected = arms[start..end]
+                .iter()
+                .map(|(pattern, _)| (pattern.clone(), self.new_block()))
+                .collect::<Vec<_>>();
+            let fallback = Pattern {
+                kind: PatternKind::Wild,
+                span: expression.span.clone(),
+                integer_kind: None,
+                float_kind: None,
+            };
+            let match_arms = selected
+                .iter()
+                .cloned()
+                .chain([(fallback, next_group)])
+                .collect();
+            self.blocks[self.current].terminator = Terminator::Match {
+                value,
+                arms: match_arms,
+            };
+
+            for ((pattern, body), (_, block)) in arms[start..end].iter().zip(selected) {
+                self.current = block;
+                self.names = outer.clone();
+                let body = if let Some((condition, then)) = body.match_guard() {
+                    let bindings = self.rename_pattern(pattern, &ty);
+                    self.emit(
+                        Op::Bind {
+                            pattern: bindings,
+                            value,
+                        },
+                        condition,
+                        false,
+                    );
+                    let condition = self.expr(condition);
+                    let take = self.new_block();
+                    self.blocks[self.current].terminator = Terminator::Branch {
+                        condition,
+                        yes: take,
+                        no: next_group,
+                    };
+                    self.current = take;
+                    self.names = outer.clone();
+                    then
+                } else {
+                    body
+                };
+                let owned = self.read_match_slot(slot.as_deref(), scrutinee, source, Pass::Sink);
+                let bindings = self.rename_pattern(pattern, &ty);
+                self.emit(
+                    Op::Bind {
+                        pattern: bindings,
+                        value: owned,
+                    },
+                    body,
+                    false,
+                );
+                let value = self.expr(body);
+                self.blocks[self.current].terminator = Terminator::Jump {
+                    block: join,
+                    args: vec![value],
+                };
+            }
+            self.current = next_group;
+            self.names = outer.clone();
+            start = end;
+        }
+        self.current = join;
+        self.names = outer;
+        out
+    }
+
+    fn read_match_slot(
+        &mut self,
+        slot: Option<&str>,
+        original: ValueId,
+        source: &Expr,
+        pass: Pass,
+    ) -> ValueId {
+        match slot {
+            Some(root) => self.emit(
+                Op::Read {
+                    root: root.to_owned(),
+                    path: vec![],
+                    pass,
+                    projections: vec![],
+                },
+                source,
+                false,
+            ),
+            None => original,
+        }
+    }
+
     fn expr(&mut self, e: &Expr) -> u32 {
         if matches!(e.kind, ExprKind::Closure { .. } | ExprKind::Handle { .. }) {
             self.prepare_nested(e);
@@ -1373,6 +1528,9 @@ impl Lower<'_> {
                 output
             }
             ExprKind::Match { value, arms } => {
+                if arms.iter().any(|(_, body)| body.match_guard().is_some()) {
+                    return self.guarded_match(e, value, arms);
+                }
                 let value = self.expr(value);
                 let join = self.new_block();
                 let out = self.fresh();

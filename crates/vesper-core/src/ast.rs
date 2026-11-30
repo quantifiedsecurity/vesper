@@ -555,6 +555,24 @@ pub struct Expr {
     pub kind: ExprKind,
     pub span: Span,
 }
+impl Expr {
+    /// The condition and body of a guarded match arm. The zero-width unit
+    /// branch is the parser's marker for continuing to the next arm.
+    pub fn match_guard(&self) -> Option<(&Expr, &Expr)> {
+        let ExprKind::If {
+            condition,
+            then,
+            otherwise: Some(fallback),
+        } = &self.kind
+        else {
+            return None;
+        };
+        (fallback.span.is_empty()
+            && matches!(&fallback.kind, ExprKind::Tuple(fields) if fields.is_empty()))
+        .then_some((condition, then))
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub enum Literal {
     Int(i128),

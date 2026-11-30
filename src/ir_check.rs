@@ -861,7 +861,9 @@ impl<'a> Flow<'a> {
                     // A borrowed scrutinee lends its place to the arms'
                     // bindings, which the checker keeps from conflicting
                     // with any write (§4.3); it takes no value loan.
-                    if *read_pass != Pass::Sink {
+                    if *read_pass != Pass::Sink
+                        && (*read_pass != Pass::In || !self.scrutinees.contains(&i.dest))
+                    {
                         loan = Some((places, pass));
                     }
                 }

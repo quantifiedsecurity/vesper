@@ -100,6 +100,7 @@ pub enum LinearCode: _ {
     Merged = 3,
     RegionMovedPlace = 4,
     RegionRewindLive = 5,
+    GuardAccess = 6,
 }
 
 copy struct Lb {
@@ -148,6 +149,7 @@ struct Lc {
     handles: ChunkSeq[u32],
     region_labels: ChunkSeq[u32],
     region_active: bool,
+    guard_limit: u64,
 }
 
 fn no_fault() -> LinearFault {
@@ -570,6 +572,28 @@ fn forget(inout lc: Lc, in a: Ast, id: u64) {
     }
 }
 
+fn guard_access(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64, write: bool) {
+    if lc.guard_limit == NONE64 {
+        return;
+    }
+    let root = place_root(in a, id);
+    let index = find(in lc, root);
+    if index >= lc.guard_limit {
+        return;
+    }
+    let mut binding = binding(in lc, index);
+    let expr = a.ex(id);
+    let ty = c.world.expr_type(expr.s0, expr.s1);
+    if write
+        || (ty != NONE32
+            && mode_of(inout c.types, in c.names, in c.world, ty, in lc.bounds) != TyMode::Copy)
+    {
+        binding.s0 = expr.s0;
+        binding.s1 = expr.s1;
+        report(inout lc, LinearCode::GuardAccess, binding);
+    }
+}
+
 // Walks expression `id`; `moving` when its value is consumed.
 fn walk(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64, moving: bool) {
     if id == NONE64 || lc.dead {
@@ -577,6 +601,9 @@ fn walk(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64, moving: bool) {
     }
     let e = a.ex(id);
     let k = e.kind;
+    if moving && (k == X_NAME || k == X_FIELD) {
+        guard_access(inout c, inout lc, in a, id, false);
+    }
     if k == X_NAME {
         use_name(inout lc, n32(e.a), moving, e);
     } else if k == X_TUPLE {
@@ -605,6 +632,7 @@ fn walk(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64, moving: bool) {
         walk(inout c, inout lc, in a, e.b, false);
         walk(inout c, inout lc, in a, e.c, false);
     } else if k == X_ASSIGN {
+        guard_access(inout c, inout lc, in a, e.b, true);
         walk(inout c, inout lc, in a, e.c, true);
         let target = a.ex(e.b);
         if target.kind == X_NAME {
@@ -673,8 +701,23 @@ fn walk(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64, moving: bool) {
             let at = add(e.b, wrapping_mul(i, PAIR_WORDS));
             restore(inout lc, in before);
             lc.dead = false;
+            let body = a.x(inc(at));
+            let body = if a.guarded_arm(body) {
+                let arm = a.ex(body);
+                bind_pattern(inout c, inout lc, in a, a.x(at), false);
+                let previous_guard = lc.guard_limit;
+                lc.guard_limit = lc.env.len();
+                walk(inout c, inout lc, in a, arm.a, false);
+                lc.guard_limit = previous_guard;
+                pop_to(inout lc, n);
+                restore(inout lc, in before);
+                lc.dead = false;
+                arm.b
+            } else {
+                body
+            };
             bind_pattern(inout c, inout lc, in a, a.x(at), owned);
-            walk(inout c, inout lc, in a, a.x(inc(at)), moving);
+            walk(inout c, inout lc, in a, body, moving);
             pop_to(inout lc, n);
             if !lc.dead {
                 let arm = snapshot(in lc, n);
@@ -818,6 +861,9 @@ fn region_call(inout c: Ctx, inout lc: Lc, in a: Ast, e: Ex, callee: Ex) -> bool
         || c.names.spells(operation, in "set".as_bytes());
     for i in 0..e.n {
         let arg = a.x(add(e.b, inc(wrapping_mul(i, PAIR_WORDS))));
+        if i == 0 && c.names.spells(operation, in "set".as_bytes()) {
+            guard_access(inout c, inout lc, in a, arg, true);
+        }
         walk(inout c, inout lc, in a, arg, !borrowing || i != 0);
     }
     if e.n > 0 && c.names.spells(operation, in "rewind".as_bytes()) {
@@ -925,6 +971,9 @@ fn param_pass(in a: Ast, param_start: u64, param_count: u64, i: u64, otherwise: 
 }
 
 fn walk_arg(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64, pass: u8) {
+    if pass == TyPass::Inout {
+        guard_access(inout c, inout lc, in a, id, true);
+    }
     if pass == PASS_UNRESOLVED {
         walk(inout c, inout lc, in a, id, false);
         let e = a.ex(id);
@@ -1054,6 +1103,7 @@ fn check_fn(
         handles: copy_u32s(in handles),
         region_labels: ChunkSeq::new[u32](),
         region_active: region_active,
+        guard_limit: NONE64,
     };
     if region_active {
         let row = c.types.row(func.effects);
@@ -1096,7 +1146,16 @@ fn check_functions(
     region_active: bool
 ) -> LinearFault {
     if handles.len() == 0 && !region_active {
-        return no_fault();
+        let mut guarded = false;
+        for i in 0..a.exs.len() {
+            if a.guarded_arm(i) {
+                guarded = true;
+                break;
+            }
+        }
+        if !guarded {
+            return no_fault();
+        }
     }
     for fi in 0..a.fns.len() {
         let func = a.function(fi);
@@ -1115,6 +1174,10 @@ fn check_functions(
 pub fn write_linear_fault(in names: Names, fault: LinearFault, inout out: ChunkSeq[u8]) {
     if fault.code == LinearCode::RegionMovedPlace {
         out.extend(in "E0303: use of moved place '".as_bytes());
+        push_name(in names, fault.name, inout out);
+        out.extend(in "'".as_bytes());
+    } else if fault.code == LinearCode::GuardAccess {
+        out.extend(in "E0215: match guard cannot move or modify binding '".as_bytes());
         push_name(in names, fault.name, inout out);
         out.extend(in "'".as_bytes());
     } else if fault.code == LinearCode::RegionRewindLive {

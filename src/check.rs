@@ -67,6 +67,7 @@ pub struct World {
     /// view `match` (§13): their `Some` binding names the element in place
     /// instead of a copy of it.
     pub element_views: BTreeMap<(usize, usize), Pass>,
+    pub guarded_borrows: BTreeSet<(usize, usize)>,
     /// Lent closures (§4.2), by the name of their body's function
     /// ([`crate::ir::nested_name`]): the names each borrows `in` from its
     /// enclosing scope for the call it is lent to.
@@ -431,6 +432,7 @@ impl World {
                 partial_ops: BTreeSet::new(),
                 overflow_ops: BTreeSet::new(),
                 element_views: BTreeMap::new(),
+                guarded_borrows: BTreeSet::new(),
                 element_view: None,
                 dead: 0,
                 string_capacity: 0,
@@ -889,6 +891,7 @@ pub(crate) fn check_core(
             partial_ops: BTreeSet::new(),
             overflow_ops: BTreeSet::new(),
             element_views: BTreeMap::new(),
+            guarded_borrows: BTreeSet::new(),
             element_view: None,
             dead: 0,
             string_capacity: 0,
@@ -938,6 +941,7 @@ pub(crate) fn check_core(
             partial_ops,
             overflow_ops,
             element_views,
+            guarded_borrows,
             lent_bodies,
             string_capacity,
             resolved: trait_calls,
@@ -963,6 +967,7 @@ pub(crate) fn check_core(
         world.partial_ops = partial_ops;
         world.overflow_ops = overflow_ops;
         world.element_views = element_views;
+        world.guarded_borrows = guarded_borrows;
         world.lent_closures = lent_bodies;
         world.string_capacity = string_capacity;
         diagnostics = errors;
@@ -1108,6 +1113,7 @@ struct Checker<'a> {
     partial_ops: BTreeSet<(usize, usize)>,
     overflow_ops: BTreeSet<(usize, usize)>,
     element_views: BTreeMap<(usize, usize), Pass>,
+    guarded_borrows: BTreeSet<(usize, usize)>,
     /// Set while the scrutinee of an element view `match` is checked: how
     /// the view borrows the element (§13).
     element_view: Option<Pass>,
@@ -2641,6 +2647,9 @@ impl Checker<'_> {
                     .as_ref()
                     .map(|(pass, _)| *pass)
                     .or_else(|| self.borrowed_scrutinee(value, env));
+                if borrowed.is_some() && arms.iter().any(|(_, body)| body.match_guard().is_some()) {
+                    self.guarded_borrows.insert((e.span.start, e.span.end));
+                }
                 let usage = borrowed.map_or(Usage::Own, |_| Usage::Borrow(Pass::In));
                 self.element_view = view.as_ref().map(|(pass, _)| *pass);
                 let t = self.expr(value, env, usage);
@@ -2672,7 +2681,41 @@ impl Checker<'_> {
                     self.bind_mode(pat, &t, &mut arm, borrowed.unwrap_or(Pass::Sink));
                     let repeat = group.as_ref().is_some_and(|(s, _)| *s == body.span);
                     let before = self.diagnostics.len();
-                    let arm_type = self.expr_expected(body, &mut arm, Usage::Own, expected);
+                    let arm_body = if let Some((condition, guarded)) = body.match_guard() {
+                        let mut guard_env = arm.clone();
+                        for (name, binding) in &mut guard_env.bindings {
+                            if original
+                                .bindings
+                                .get(name)
+                                .is_none_or(|old| old.span != binding.span)
+                            {
+                                binding.pass = Pass::In;
+                            }
+                        }
+                        self.expr_expected(
+                            condition,
+                            &mut guard_env,
+                            Usage::Own,
+                            &Type::named("bool"),
+                        );
+                        if arm.bindings.iter().any(|(name, before)| {
+                            guard_env.bindings.get(name).is_none_or(|after| {
+                                before.span != after.span
+                                    || before.moved != after.moved
+                                    || before.mutation != after.mutation
+                            })
+                        }) {
+                            self.error(
+                                "E0215",
+                                "a match guard cannot move or modify a binding from its arm or surrounding scope",
+                                condition.span.clone(),
+                            );
+                        }
+                        guarded
+                    } else {
+                        body
+                    };
+                    let arm_type = self.expr_expected(arm_body, &mut arm, Usage::Own, expected);
                     let names = arm
                         .bindings
                         .iter()
@@ -2730,7 +2773,10 @@ impl Checker<'_> {
                 }
                 self.match_borrows.truncate(borrow_base);
                 for (_, body) in arms {
-                    self.constrain_literals(body, &result);
+                    self.constrain_literals(
+                        body.match_guard().map_or(body, |(_, arm)| arm),
+                        &result,
+                    );
                 }
                 if let Some(first) = branches.first() {
                     *env = first.clone();
@@ -5211,6 +5257,7 @@ impl Checker<'_> {
     fn coverage(&mut self, arms: &[(Pattern, Expr)], t: &Type, span: Span) {
         let rows = arms
             .iter()
+            .filter(|(_, body)| body.match_guard().is_none())
             .map(|(p, _)| vec![p.clone()])
             .collect::<Vec<_>>();
         if !matrix_covered(self.world, &rows, std::slice::from_ref(t), 0) {
