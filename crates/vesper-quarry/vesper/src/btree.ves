@@ -1,0 +1,116 @@
+// @vesper/quarry::btree: the B+Tree root-to-leaf descent of `src/store/btree.rs`.
+//
+// The tree code runs as a step machine: Rust owns page access and hands
+// each page to `descend_step`, which reads it and says which page to fetch
+// next. No callbacks cross the boundary.
+
+const KIND_OFF: u64 = 24;
+const LEVEL_OFF: u64 = 25;
+const COUNT_OFF: u64 = 20;
+const CHILD_OFF: u64 = 32;
+const KIND_INTERNAL: u64 = 18;
+const KIND_LEAF: u64 = 19;
+const MAX_DEPTH: u64 = 32;
+const BYTE_MASK: u64 = 255;
+const KEY_OFF: u64 = 3304;
+
+// `descend_step` state words.
+const ST_EXPECT: u64 = 0;
+const ST_DEPTH: u64 = 1;
+const ST_ROWID: u64 = 2;
+const ST_INV_TS: u64 = 3;
+const ST_INDEX: u64 = 4;
+const ST_NEXT: u64 = 5;
+
+// `descend_step` results.
+const STEP_DOWN: u64 = 0;
+const STEP_LEAF: u64 = 1;
+const STEP_CHILD_LEVEL: u64 = 2;
+const STEP_TOO_DEEP: u64 = 3;
+const STEP_BAD_KIND: u64 = 4;
+
+fn get_u8(in b: Slice[u8], idx: u64) -> u64 {
+    match b.try_get(idx) {
+        Option::Some(v) => widen_u64(v),
+        Option::None => 0,
+    }
+}
+
+fn rd16(in b: Slice[u8], off: u64) -> u64 {
+    get_u8(in b, off) | (get_u8(in b, wrapping_add(off, 1)) << 8)
+}
+
+fn rd32(in b: Slice[u8], off: u64) -> u64 {
+    get_u8(in b, off)
+        | (get_u8(in b, wrapping_add(off, 1)) << 8)
+        | (get_u8(in b, wrapping_add(off, 2)) << 16)
+        | (get_u8(in b, wrapping_add(off, 3)) << 24)
+}
+
+fn rd64(in b: Slice[u8], off: u64) -> u64 {
+    match b.try_read_u64_le(off) {
+        Option::Some(v) => v,
+        Option::None => 0,
+    }
+}
+
+fn key_le(a_r: u64, a_t: u64, b_r: u64, b_t: u64) -> bool {
+    a_r < b_r || (a_r == b_r && a_t <= b_t)
+}
+
+// One level of the descent. `st` holds [expected level + 1 (0: none), path
+// length so far, key rowid, key inverse timestamp, out: child index, out:
+// next page id]. Returns STEP_DOWN (fetch `st[ST_NEXT]`, remember the page
+// with child index `st[ST_INDEX]`), STEP_LEAF, or an error code.
+pub fn descend_step(in b: Slice[u8], inout st: Slice[u64]) -> u64 {
+    let expect = match st.try_get(ST_EXPECT) {
+        Option::Some(v) => v,
+        Option::None => 0,
+    };
+    let lvl = get_u8(in b, LEVEL_OFF);
+    if expect != 0 && wrapping_sub(expect, 1) != lvl {
+        return STEP_CHILD_LEVEL;
+    }
+    let kind = get_u8(in b, KIND_OFF);
+    if kind == KIND_LEAF {
+        return STEP_LEAF;
+    }
+    if kind != KIND_INTERNAL {
+        return STEP_BAD_KIND;
+    }
+    let rowid = match st.try_get(ST_ROWID) {
+        Option::Some(v) => v,
+        Option::None => 0,
+    };
+    let inv_ts = match st.try_get(ST_INV_TS) {
+        Option::Some(v) => v,
+        Option::None => 0,
+    };
+    let n = rd16(in b, COUNT_OFF);
+    let mut lo: u64 = 0;
+    let mut hi: u64 = n;
+    loop {
+        if lo >= hi {
+            break;
+        }
+        let mid = wrapping_add(lo, wrapping_sub(hi, lo) >> 1);
+        let koff = wrapping_add(KEY_OFF, mid << 4);
+        if key_le(rd64(in b, koff), rd64(in b, wrapping_add(koff, 8)), rowid, inv_ts) {
+            lo = wrapping_add(mid, 1);
+        } else {
+            hi = mid;
+        }
+    }
+    let depth = match st.try_get(ST_DEPTH) {
+        Option::Some(v) => wrapping_add(v, 1),
+        Option::None => 1,
+    };
+    st.try_set(ST_EXPECT, wrapping_add(wrapping_sub(lvl, 1) & BYTE_MASK, 1));
+    st.try_set(ST_DEPTH, depth);
+    st.try_set(ST_INDEX, lo);
+    st.try_set(ST_NEXT, rd32(in b, wrapping_add(CHILD_OFF, lo << 2)));
+    if depth > MAX_DEPTH {
+        return STEP_TOO_DEEP;
+    }
+    STEP_DOWN
+}

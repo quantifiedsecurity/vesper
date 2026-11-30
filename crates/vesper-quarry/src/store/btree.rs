@@ -9,12 +9,12 @@
 //! Every mutation runs inside one commit group's private page staging, so
 //! this code never sees a concurrent change; concurrent readers traverse
 //! installed pages with latch coupling (see `super::latched`).
-use super::error::{corrupt, StoreError, StoreErrorKind, StoreResult};
+use super::error::{StoreError, StoreErrorKind, StoreResult, corrupt};
 use super::pages::{
-    child, count, entry_bytes, internal_build, internal_insert, internal_key, internal_parts,
-    internal_remove, internal_set_key, kind, layout_of, leaf_build, leaf_decode, leaf_insert,
-    leaf_remove, leaf_search, level, max_capacity, new_page, route, set_sibling, sibling, Entry,
-    Key, Page, KIND_INTERNAL, KIND_LEAF,
+    Entry, KIND_INTERNAL, KIND_LEAF, Key, Page, child, count, entry_bytes, internal_build,
+    internal_insert, internal_key, internal_parts, internal_remove, internal_set_key, kind,
+    layout_of, leaf_build, leaf_decode, leaf_insert, leaf_remove, leaf_search, level, max_capacity,
+    new_page, route, set_sibling, sibling,
 };
 use crate::ScalarType;
 
@@ -52,26 +52,36 @@ pub(crate) fn new_leaf(p: &mut dyn Pager, types: &[ScalarType], cfg: TreeCfg) ->
     Ok(id)
 }
 
+// `descend_step` result codes (vesper/src/btree.ves).
+const STEP_DOWN: u64 = 0;
+const STEP_LEAF: u64 = 1;
+const STEP_CHILD_LEVEL: u64 = 2;
+const STEP_TOO_DEEP: u64 = 3;
+// `descend_step` state words: expected level + 1 (0: none), path length,
+// key rowid, key inverse timestamp, then the step's child index and next
+// page id.
+const ST_WORDS: usize = 6;
+const ST_DEPTH: usize = 1;
+const ST_INDEX: usize = 4;
+const ST_NEXT: usize = 5;
+
 fn descend(p: &mut dyn Pager, root: u64, key: Key) -> StoreResult<(Vec<(u64, usize)>, u64)> {
     let mut path = Vec::new();
     let mut id = root;
-    let mut expect: Option<u8> = None;
+    let mut st = [0u64; ST_WORDS];
+    st[2] = key.rowid;
+    st[3] = key.inv_ts;
+    debug_assert_eq!(st[ST_DEPTH], 0);
     loop {
         let b = p.page(id)?;
-        if expect.is_some_and(|l| l != level(b)) {
-            return Err(tree_corrupt("child level"));
-        }
-        match kind(b) {
-            KIND_INTERNAL => {
-                let i = route(b, key);
-                expect = Some(level(b) - 1);
-                path.push((id, i));
-                id = child(b, i);
-                if path.len() > MAX_DEPTH {
-                    return Err(tree_corrupt("too deep"));
-                }
+        match crate::port::binding::btree_descend_step(b, &mut st) {
+            STEP_LEAF => return Ok((path, id)),
+            STEP_DOWN => {
+                path.push((id, st[ST_INDEX] as usize));
+                id = st[ST_NEXT];
             }
-            KIND_LEAF => return Ok((path, id)),
+            STEP_CHILD_LEVEL => return Err(tree_corrupt("child level")),
+            STEP_TOO_DEEP => return Err(tree_corrupt("too deep")),
             _ => return Err(tree_corrupt("unexpected page kind")),
         }
     }
@@ -622,5 +632,215 @@ fn check_at(
             Ok(())
         }
         _ => Err(tree_corrupt("unexpected page kind")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    struct MemPager {
+        pages: HashMap<u64, Box<Page>>,
+        next: u64,
+    }
+
+    impl Pager for MemPager {
+        fn page(&mut self, id: u64) -> StoreResult<&Page> {
+            self.pages
+                .get(&id)
+                .map(|p| &**p)
+                .ok_or_else(|| tree_corrupt("missing page"))
+        }
+        fn page_mut(&mut self, id: u64) -> StoreResult<&mut Page> {
+            self.pages
+                .get_mut(&id)
+                .map(|p| &mut **p)
+                .ok_or_else(|| tree_corrupt("missing page"))
+        }
+        fn alloc(&mut self) -> StoreResult<u64> {
+            let id = self.next;
+            self.next += 1;
+            self.pages.insert(id, new_page());
+            Ok(id)
+        }
+        fn free(&mut self, id: u64) -> StoreResult<()> {
+            self.pages.remove(&id);
+            Ok(())
+        }
+    }
+
+    /// The Rust descent the step machine replaced.
+    fn descend_reference(
+        p: &mut dyn Pager,
+        root: u64,
+        key: Key,
+    ) -> StoreResult<(Vec<(u64, usize)>, u64)> {
+        let mut path = Vec::new();
+        let mut id = root;
+        let mut expect: Option<u8> = None;
+        loop {
+            let b = p.page(id)?;
+            if expect.is_some_and(|l| l != level(b)) {
+                return Err(tree_corrupt("child level"));
+            }
+            match kind(b) {
+                KIND_INTERNAL => {
+                    let i = route(b, key);
+                    expect = Some(level(b).wrapping_sub(1));
+                    path.push((id, i));
+                    id = child(b, i);
+                    if path.len() > MAX_DEPTH {
+                        return Err(tree_corrupt("too deep"));
+                    }
+                }
+                KIND_LEAF => return Ok((path, id)),
+                _ => return Err(tree_corrupt("unexpected page kind")),
+            }
+        }
+    }
+
+    fn same(a: StoreResult<(Vec<(u64, usize)>, u64)>, b: StoreResult<(Vec<(u64, usize)>, u64)>) {
+        match (a, b) {
+            (Ok(x), Ok(y)) => assert_eq!(x, y),
+            (Err(x), Err(y)) => assert_eq!(x.to_string(), y.to_string()),
+            (x, y) => panic!("descent differs: {x:?} vs {y:?}"),
+        }
+    }
+
+    #[test]
+    fn descent_matches_the_rust_reference() {
+        let cfg = TreeCfg {
+            fanout: 3,
+            leaf_max: 2,
+        };
+        let types = [ScalarType::U64];
+        let mut p = MemPager {
+            pages: HashMap::new(),
+            next: 2,
+        };
+        let mut root = new_leaf(&mut p, &types, cfg).unwrap();
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut keys = Vec::new();
+        for n in 0..400u64 {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let key = Key::version(seed >> 40, n + 1);
+            keys.push(key);
+            let e = Entry {
+                key,
+                tomb: false,
+                values: vec![crate::Value::U64(n)],
+            };
+            root = insert(&mut p, cfg, &types, root, e).unwrap();
+            if n % 25 == 0 {
+                for &k in &keys {
+                    same(descend(&mut p, root, k), descend_reference(&mut p, root, k));
+                }
+            }
+        }
+        for probe in [Key::MIN, Key::MAX, Key::version(u64::MAX, 0)] {
+            same(
+                descend(&mut p, root, probe),
+                descend_reference(&mut p, root, probe),
+            );
+        }
+        // Corrupt pages: a wrong child level, an unknown kind, a cycle.
+        let key = keys[7];
+        let (path, leaf) = descend_reference(&mut p, root, key).unwrap();
+        assert!(path.len() >= 2);
+        let (mid, _) = path[1];
+        for byte in [0u8, 1, 2, 7, 255] {
+            let saved = p.pages[&mid][25];
+            p.pages.get_mut(&mid).unwrap()[25] = byte;
+            same(
+                descend(&mut p, root, key),
+                descend_reference(&mut p, root, key),
+            );
+            p.pages.get_mut(&mid).unwrap()[25] = saved;
+            let saved = p.pages[&leaf][24];
+            p.pages.get_mut(&leaf).unwrap()[24] = byte;
+            same(
+                descend(&mut p, root, key),
+                descend_reference(&mut p, root, key),
+            );
+            p.pages.get_mut(&leaf).unwrap()[24] = saved;
+        }
+        let (rootpage, i) = path[0];
+        let saved = child(&p.pages[&rootpage][..], i);
+        p.pages.get_mut(&rootpage).unwrap()[32 + 4 * i..36 + 4 * i]
+            .copy_from_slice(&(rootpage as u32).to_le_bytes());
+        same(
+            descend(&mut p, root, key),
+            descend_reference(&mut p, root, key),
+        );
+        p.pages.get_mut(&rootpage).unwrap()[32 + 4 * i..36 + 4 * i]
+            .copy_from_slice(&(saved as u32).to_le_bytes());
+        same(
+            descend(&mut p, root, key),
+            descend_reference(&mut p, root, key),
+        );
+    }
+
+    /// ABBA timing of the step machine against the Rust reference on a deep
+    /// tree: `cargo test --release -- --ignored descent_abba --nocapture`.
+    #[test]
+    #[ignore]
+    fn descent_abba() {
+        const KEYS: u64 = 20_000;
+        const ROUNDS: usize = 40;
+        const PASSES: usize = 20;
+        let cfg = TreeCfg {
+            fanout: 4,
+            leaf_max: 8,
+        };
+        let types = [ScalarType::U64];
+        let mut p = MemPager {
+            pages: HashMap::new(),
+            next: 2,
+        };
+        let mut root = new_leaf(&mut p, &types, cfg).unwrap();
+        let mut keys = Vec::new();
+        for n in 0..KEYS {
+            let key = Key::version(n.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 40, n + 1);
+            keys.push(key);
+            let e = Entry {
+                key,
+                tomb: false,
+                values: vec![crate::Value::U64(n)],
+            };
+            root = insert(&mut p, cfg, &types, root, e).unwrap();
+        }
+        let mut run = |port: bool| {
+            let t = std::time::Instant::now();
+            let mut sum = 0u64;
+            for _ in 0..PASSES {
+                for &k in &keys {
+                    let r = if port {
+                        descend(&mut p, root, k)
+                    } else {
+                        descend_reference(&mut p, root, k)
+                    };
+                    sum = sum.wrapping_add(r.unwrap().1);
+                }
+            }
+            std::hint::black_box(sum);
+            t.elapsed().as_secs_f64()
+        };
+        let mut ratios = Vec::new();
+        for _ in 0..ROUNDS {
+            let (a1, b1, b2, a2) = (run(false), run(true), run(true), run(false));
+            ratios.push((b1 + b2) / (a1 + a2));
+        }
+        let n = ratios.len() as f64;
+        let mean = ratios.iter().sum::<f64>() / n;
+        let var = ratios.iter().map(|r| (r - mean).powi(2)).sum::<f64>() / (n - 1.0);
+        let half = 1.96 * (var / n).sqrt();
+        println!(
+            "descend port/rust {mean:.3}x [{:.3}, {:.3}]",
+            mean - half,
+            mean + half
+        );
     }
 }
