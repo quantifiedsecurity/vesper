@@ -49,7 +49,7 @@ pub fn main() -> u64 eff [Ffi[StdFs], Ffi[StdEnv]] {
     let root = arg(1);
     let roots_path = arg(2);
     let optimize = arg(3);
-    let out = arg(4);
+    let r#out = arg(4);
     let os = arg(5);
     let mut roots: ChunkSeq[u8] = ChunkSeq::new[u8]();
     handle Fail[IoError] in {
@@ -75,7 +75,7 @@ pub fn main() -> u64 eff [Ffi[StdFs], Ffi[StdEnv]] {
         let _ok = body.try_write_u64_le(0, flags);
     }
     handle Fail[IoError] in {
-        write_path(in out.as_slice(), in body.as_slice());
+        write_path(in r#out.as_slice(), in body.as_slice());
     } with {
         return v => v,
         raise(_e, _k) => {},

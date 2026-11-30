@@ -699,7 +699,7 @@ fn cps_handlers_run_without_stack_switching() {
         // Handler state through a CPS clause.
         "linear effect Log { fn log(sink v: i64); } fn main() -> i64 { handle Log state total = 0 in { Log::log(1); Log::log(2); Log::log(3); 7 } with { return (x, total) => wrapping_add(wrapping_mul(total, 100), x), log(v, total, k) => { let r = k((), wrapping_add(total, v)); wrapping_add(r, 1000) }, } }",
         // Suffixes perform an outer effect and raise into an outer Fail.
-        "linear effect Ask { fn ask() -> i64; } linear effect Out { fn out(sink v: i64) -> i64; } fn main() -> i64 { handle Out in { handle Ask in { wrapping_add(Ask::ask(), 1) } with { return x => x, ask(k) => { let r = k(5); Out::out(r) }, } } with { return x => x, out(v, k) => k(wrapping_mul(v, 3)), } }",
+        "linear effect Ask { fn ask() -> i64; } linear effect Out { fn r#out(sink v: i64) -> i64; } fn main() -> i64 { handle Out in { handle Ask in { wrapping_add(Ask::ask(), 1) } with { return x => x, ask(k) => { let r = k(5); Out::r#out(r) }, } } with { return x => x, r#out(v, k) => k(wrapping_mul(v, 3)), } }",
         "linear effect Ask { fn ask() -> i64; } fn main() -> i64 { handle Fail[ArithOverflow] in { handle Ask in { Ask::ask() } with { return x => x, ask(k) => { let r = k(9223372036854775807); r + 1 }, } } with { return x => x, raise(e, k) => -5, } }",
         // The body aborts to an outer handler after a CPS clause resumed:
         // the inner handler's pending suffixes are dropped.

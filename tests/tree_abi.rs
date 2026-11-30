@@ -73,21 +73,21 @@ fn atom(in t: Term) -> bool {
     }
 }
 
-fn put(in t: Term, inout out: String) {
+fn put(in t: Term, inout r#out: String) {
     match t {
-        Term::Ident(s) => out.push_str(s),
-        Term::Nat(n) => out.push_str("n"),
+        Term::Ident(s) => r#out.push_str(s),
+        Term::Nat(n) => r#out.push_str("n"),
         Term::App(f, a) => match f {
             Box(g) => match a {
                 Box(x) => {
-                    put(in g, inout out);
-                    out.push_str(" ");
+                    put(in g, inout r#out);
+                    r#out.push_str(" ");
                     if atom(in x) {
-                        put(in x, inout out);
+                        put(in x, inout r#out);
                     } else {
-                        out.push_str("(");
-                        put(in x, inout out);
-                        out.push_str(")");
+                        r#out.push_str("(");
+                        put(in x, inout r#out);
+                        r#out.push_str(")");
                     }
                 },
             },
@@ -95,38 +95,38 @@ fn put(in t: Term, inout out: String) {
         Term::Arrow(a, b) => match a {
             Box(x) => match b {
                 Box(y) => {
-                    out.push_str("(");
-                    put(in x, inout out);
-                    out.push_str(" -> ");
-                    put(in y, inout out);
-                    out.push_str(")");
+                    r#out.push_str("(");
+                    put(in x, inout r#out);
+                    r#out.push_str(" -> ");
+                    put(in y, inout r#out);
+                    r#out.push_str(")");
                 },
             },
         },
         Term::Lam { name, body } => match body {
             Box(b) => {
-                out.push_str("fun ");
-                out.push_str(name);
-                out.push_str(" => ");
-                put(in b, inout out);
+                r#out.push_str("fun ");
+                r#out.push_str(name);
+                r#out.push_str(" => ");
+                put(in b, inout r#out);
             },
         },
         Term::Hole(h) => match h {
             Option::Some(x) => match x {
                 Box(y) => {
-                    out.push_str("?");
-                    put(in y, inout out);
+                    r#out.push_str("?");
+                    put(in y, inout r#out);
                 },
             },
-            Option::None => out.push_str("_"),
+            Option::None => r#out.push_str("_"),
         },
     }
 }
 
 pub fn render(in t: Term) -> String {
-    let mut out = String::new();
-    put(in t, inout out);
-    out
+    let mut r#out = String::new();
+    put(in t, inout r#out);
+    r#out
 }
 
 pub fn size(in t: Term) -> u64 {

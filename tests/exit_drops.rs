@@ -60,13 +60,13 @@ fn execute(source: &str) -> String {
 /// a buffer.
 #[test]
 fn raise_drops_a_live_struct_string_field() {
-    let src = "struct P { out: String, err: u64 }
+    let src = "struct P { r#out: String, err: u64 }
 fn f(n: u64) -> String eff [Fail[u64]] {
-    let mut p = P { out: String::with_capacity(64), err: 0 };
-    p.out.push_str(\"partial\");
+    let mut p = P { r#out: String::with_capacity(64), err: 0 };
+    p.r#out.push_str(\"partial\");
     if n == 0 { Fail::raise(1); }
-    let P { out, err } = p;
-    out
+    let P { r#out, err } = p;
+    r#out
 }
 fn main() -> u64 {
     let a = handle Fail[u64] in { f(0).len() } with { return x => x, raise(e, k) => wrapping_add(100, e), };
@@ -99,13 +99,13 @@ fn main() -> u64 {
 /// Gap 3: an early `return` inside an `if` after a scratch struct is made.
 #[test]
 fn early_return_drops_a_scratch_struct() {
-    let src = "struct P { out: String, err: u64 }
+    let src = "struct P { r#out: String, err: u64 }
 fn h(c: bool) -> u64 {
-    let mut p = P { out: String::with_capacity(16), err: 3 };
-    p.out.push_str(\"scratch\");
+    let mut p = P { r#out: String::with_capacity(16), err: 3 };
+    p.r#out.push_str(\"scratch\");
     if c { return 0; }
-    let P { out, err } = p;
-    wrapping_add(out.len(), err)
+    let P { r#out, err } = p;
+    wrapping_add(r#out.len(), err)
 }
 fn main() -> u64 { wrapping_add(wrapping_mul(h(true), 100), h(false)) }
 ";
@@ -116,15 +116,15 @@ fn main() -> u64 { wrapping_add(wrapping_mul(h(true), 100), h(false)) }
 /// struct that owns a string and a sequence.
 #[test]
 fn question_mark_drops_live_fields() {
-    let src = "struct P { out: String, seen: ChunkSeq[u64], n: u64 }
+    let src = "struct P { r#out: String, seen: ChunkSeq[u64], n: u64 }
 fn check(n: u64) -> Result[u64, u64] { if n == 0 { Result::Err(7) } else { Result::Ok(n) } }
 fn f(n: u64) -> u64 eff [Fail[u64]] {
-    let mut p = P { out: String::with_capacity(8), seen: ChunkSeq::new(), n: n };
-    p.out.push_str(\"abc\");
+    let mut p = P { r#out: String::with_capacity(8), seen: ChunkSeq::new(), n: n };
+    p.r#out.push_str(\"abc\");
     p.seen.push(n);
     let v = check(n)?;
-    let P { out, seen, n } = p;
-    wrapping_add(wrapping_add(out.len(), seen.len()), v)
+    let P { r#out, seen, n } = p;
+    wrapping_add(wrapping_add(r#out.len(), seen.len()), v)
 }
 fn main() -> u64 {
     let a = handle Fail[u64] in { f(0) } with { return x => x, raise(e, k) => wrapping_add(100, e), };
@@ -139,23 +139,23 @@ fn main() -> u64 {
 /// drops the body's live struct.
 #[test]
 fn a_handler_abort_drops_the_body_struct() {
-    let src = "struct P { out: String, err: u64 }
+    let src = "struct P { r#out: String, err: u64 }
 fn work(n: u64) -> u64 eff [Fail[u64]] {
-    let mut p = P { out: String::with_capacity(8), err: n };
-    p.out.push_str(\"body\");
+    let mut p = P { r#out: String::with_capacity(8), err: n };
+    p.r#out.push_str(\"body\");
     if p.err > 2 { Fail::raise(p.err); }
-    let P { out, err } = p;
-    wrapping_add(out.len(), err)
+    let P { r#out, err } = p;
+    wrapping_add(r#out.len(), err)
 }
 fn main() -> u64 {
     let mut t: u64 = 0;
     for n in 0..6 {
         t = wrapping_add(t, handle Fail[u64] in {
-            let mut q = P { out: String::with_capacity(4), err: 0 };
-            q.out.push_str(\"outer\");
+            let mut q = P { r#out: String::with_capacity(4), err: 0 };
+            q.r#out.push_str(\"outer\");
             let r = work(n);
-            let P { out, err } = q;
-            wrapping_add(r, out.len())
+            let P { r#out, err } = q;
+            wrapping_add(r, r#out.len())
         } with { return v => v, raise(e, k) => wrapping_mul(e, 100), });
     }
     t
@@ -254,14 +254,14 @@ fn main() -> u64 { wrapping_add(make(3).len(), make(4).len()) }
 /// struct is freed once, when the body is unwound.
 #[test]
 fn a_clause_that_raises_again_frees_the_body_struct_once() {
-    let src = "struct P { out: String, err: u64 }
+    let src = "struct P { r#out: String, err: u64 }
 fn held(x: u64) -> u64 eff [Fail[u64]] {
     handle Fail[u64] in {
-        let mut p = P { out: String::with_capacity(8), err: x };
-        p.out.push_str(\"held\");
+        let mut p = P { r#out: String::with_capacity(8), err: x };
+        p.r#out.push_str(\"held\");
         if x > 5 { Fail::raise(x); }
-        let P { out, err } = p;
-        wrapping_add(out.len(), err)
+        let P { r#out, err } = p;
+        wrapping_add(r#out.len(), err)
     } with { return v => v, raise(e, k) => if e > 6 { Fail::raise(wrapping_add(e, 10)) } else { e }, }
 }
 fn main() -> u64 {

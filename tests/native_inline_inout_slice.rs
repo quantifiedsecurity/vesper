@@ -176,14 +176,14 @@ fn model_digest(s: &[u8]) -> u64 {
 
 /// The Warp repro (port-p3b-warp.md, gap 1): `put3` forwards its own
 /// `inout` slice parameter to `w8` three times.
-const PUT3: &str = "fn w8(inout out: Slice[u8], at: u64, v: u8) -> u64 {
-    out.try_set(at, v);
+const PUT3: &str = "fn w8(inout r#out: Slice[u8], at: u64, v: u8) -> u64 {
+    r#out.try_set(at, v);
     wrapping_add(at, 1)
 }
-fn put3(inout out: Slice[u8]) -> u64 {
-    let a = w8(inout out, 0, 1);
-    let b = w8(inout out, a, 2);
-    w8(inout out, b, 3)
+fn put3(inout r#out: Slice[u8]) -> u64 {
+    let a = w8(inout r#out, 0, 1);
+    let b = w8(inout r#out, a, 2);
+    w8(inout r#out, b, 3)
 }
 fn main() -> u64 {
     let mut s: ChunkSeq[u8] = ChunkSeq::new[u8]();
@@ -245,14 +245,14 @@ fn put3_object_has_no_helper_calls() {
 #[test]
 fn writes_reach_the_callers_buffer() {
     let source = program(
-        "fn put_u16(inout out: Slice[u8], at: u64, v: u64) -> u64 {
-    out.try_set(at, wrapping_u8(v >> 8));
-    out.try_set(wrapping_add(at, 1), wrapping_u8(v));
+        "fn put_u16(inout r#out: Slice[u8], at: u64, v: u64) -> u64 {
+    r#out.try_set(at, wrapping_u8(v >> 8));
+    r#out.try_set(wrapping_add(at, 1), wrapping_u8(v));
     wrapping_add(at, 2)
 }
-fn fill_hdr(inout out: Slice[u8], a: u64, b: u64) -> u64 {
-    let at = put_u16(inout out, 0, a);
-    put_u16(inout out, at, b)
+fn fill_hdr(inout r#out: Slice[u8], a: u64, b: u64) -> u64 {
+    let at = put_u16(inout r#out, 0, a);
+    put_u16(inout r#out, at, b)
 }
 fn run() -> u64 {
     let mut s = bytes(16);
@@ -285,13 +285,13 @@ fn main() -> u64 { run() }",
 /// a word slice: the inlined raise performs the caller's `Fail`.
 #[test]
 fn looping_and_failing_writers() {
-    let source = "fn ramp(inout out: Slice[u64], k: u64) eff [Fail[RuntimeError]] {
-    for i in 0..out.len() {
-        out.set(i, wrapping_mul(wrapping_add(i, 1), k));
+    let source = "fn ramp(inout r#out: Slice[u64], k: u64) eff [Fail[RuntimeError]] {
+    for i in 0..r#out.len() {
+        r#out.set(i, wrapping_mul(wrapping_add(i, 1), k));
     }
 }
-fn poke(inout out: Slice[u64], at: u64) eff [Fail[RuntimeError]] {
-    out.set(at, 7);
+fn poke(inout r#out: Slice[u64], at: u64) eff [Fail[RuntimeError]] {
+    r#out.set(at, 7);
 }
 fn fill(inout w: ChunkSeq[u64], at: u64) -> u64 eff [Fail[RuntimeError]] {
     ramp(inout w.as_slice_mut(), 3);

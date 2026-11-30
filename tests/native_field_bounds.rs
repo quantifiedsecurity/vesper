@@ -66,7 +66,7 @@ fn differential(source: &str) -> String {
     evaluated
 }
 
-const SOURCE: &str = "struct St { toks: ChunkSeq[u64], out: ChunkSeq[u64], n: u64 }
+const SOURCE: &str = "struct St { toks: ChunkSeq[u64], r#out: ChunkSeq[u64], n: u64 }
 fn fill(n: u64) -> ChunkSeq[u64] {
     let mut s: ChunkSeq[u64] = ChunkSeq::new[u64]();
     for i in 0..n {
@@ -80,7 +80,7 @@ fn copy_out(inout st: St, n: u64) {
             Option::Some(x) => x,
             Option::None => 99,
         };
-        st.out.push(t);
+        st.r#out.push(t);
         st.n = wrapping_add(st.n, t);
     }
 }
@@ -104,13 +104,13 @@ fn sum(in s: ChunkSeq[u64]) -> u64 {
     acc
 }
 fn main() -> u64 {
-    let mut st = St { toks: fill(10), out: ChunkSeq::new[u64](), n: 0 };
+    let mut st = St { toks: fill(10), r#out: ChunkSeq::new[u64](), n: 0 };
     // In bounds: the fast copy runs.
     copy_out(inout st, 10);
     // Past the end: the guard fails and the checked loop yields 99s.
     copy_out(inout st, 14);
     grow(inout st, 5);
-    wrapping_add(wrapping_add(sum(in st.out), sum(in st.toks)), st.n)
+    wrapping_add(wrapping_add(sum(in st.r#out), sum(in st.toks)), st.n)
 }
 ";
 

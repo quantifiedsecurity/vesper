@@ -167,7 +167,7 @@ fn boxed_fields_options_and_results() {
     );
 }
 
-const PROCESSORS: &str = "struct Gain { k: i64, out: ChunkSeq[i64] }
+const PROCESSORS: &str = "struct Gain { k: i64, r#out: ChunkSeq[i64] }
 struct Offset { by: i64, label: String }
 trait Processor {
     fn process(inout self, x: i64) -> i64;
@@ -175,7 +175,7 @@ trait Processor {
 impl Processor for Gain {
     fn process(inout self, x: i64) -> i64 {
         let y = wrapping_mul(x, self.k);
-        self.out.push(y);
+        self.r#out.push(y);
         y
     }
 }
@@ -188,7 +188,7 @@ fn label() -> String {
     s
 }
 fn gain(k: i64) -> Box[dyn Processor] {
-    Box::new(Gain { k: k, out: ChunkSeq::new[i64]() })
+    Box::new(Gain { k: k, r#out: ChunkSeq::new[i64]() })
 }
 ";
 

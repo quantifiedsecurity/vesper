@@ -612,9 +612,9 @@ fn run() -> u64 eff [Fail[RuntimeError]] {{
     for off in 0..offsets {{
         for n in 0..=max_len {{
             let hi = wrapping_add(off, n);
-            let mut out: ChunkSeq[u8] = ChunkSeq::new[u8]();
-            out.extend_ascii_lowercase(in s[off..hi]);
-            acc = mix(acc, bit(out.eq(in lower[off..hi])));
+            let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            r#out.extend_ascii_lowercase(in s[off..hi]);
+            acc = mix(acc, bit(r#out.eq(in lower[off..hi])));
             let mut grown: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](1);
             grown.push(65);
             grown.extend_ascii_lowercase(in s[off..hi]);
@@ -679,9 +679,9 @@ fn optimized_objects_use_vectors() {
         Option::None => 0,
     };
     let same: u64 = if s.eq_ignore_ascii_case(in s[0..n]) { 1 } else { 0 };
-    let mut out: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    out.extend_ascii_lowercase(in s.as_slice());
-    wrapping_add(wrapping_add(out.len(), found), same)
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    r#out.extend_ascii_lowercase(in s.as_slice());
+    wrapping_add(wrapping_add(r#out.len(), found), same)
 }
 ";
     let class = "fn main() -> u64 {

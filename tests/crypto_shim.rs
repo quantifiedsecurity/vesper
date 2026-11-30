@@ -110,7 +110,7 @@ fn nibble(c: u8) -> u8 {
 
 // Bytes from lowercase hex digits.
 fn hex(in s: Slice[u8]) -> ChunkSeq[u8] {
-    let mut out: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](s.len() / 2);
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](s.len() / 2);
     let mut i: u64 = 0;
     loop {
         if wrapping_add(i, 1) >= wrapping_add(s.len(), 1) {
@@ -124,10 +124,10 @@ fn hex(in s: Slice[u8]) -> ChunkSeq[u8] {
             Option::Some(x) => nibble(x),
             Option::None => 0,
         };
-        out.push(wrapping_u8(wrapping_add(wrapping_mul(widen_u64(hi), 16), widen_u64(lo))));
+        r#out.push(wrapping_u8(wrapping_add(wrapping_mul(widen_u64(hi), 16), widen_u64(lo))));
         i = wrapping_add(i, 2);
     }
-    out
+    r#out
 }
 
 fn fold(acc: u64, in s: Slice[u8]) -> u64 {
@@ -455,7 +455,7 @@ pub fn mlkem() -> u64 eff [Ffi[Crypto]] {
         }
         let mut m = zeros(32);
         m.fill(66);
-        let mut out: u64 = 0;
+        let mut r#out: u64 = 0;
         let mut first: u64 = 0;
         let best = mlkem768_isa_detect();
         let mut isas: ChunkSeq[u32] = ChunkSeq::with_capacity[u32](2);
@@ -490,14 +490,14 @@ pub fn mlkem() -> u64 eff [Ffi[Crypto]] {
                 return 10;
             }
             wipe(inout dk.as_slice_mut());
-            out = fold(fnv0(), in ss.as_slice());
+            r#out = fold(fnv0(), in ss.as_slice());
             if first == 0 {
-                first = out;
-            } else if first != out {
+                first = r#out;
+            } else if first != r#out {
                 return 11;
             }
         }
-        out
+        r#out
     } with {
         return v => v,
         raise(e, _) => status_of(e),

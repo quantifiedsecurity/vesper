@@ -103,9 +103,9 @@ fn sign_extend_checked_delta_and_group_read_match() {
     let src = r#"
 use @vesper/bench-pmu::{sign_extend_pmc, checked_delta, decode_group_read2};
 
-fn push_u64_le(inout out: ChunkSeq[u8], v: u64) {
+fn push_u64_le(inout r#out: ChunkSeq[u8], v: u64) {
     for i in 0..8 {
-        out.push(wrapping_u8(wrapping_shr_u64(v, wrapping_u32(wrapping_mul(i, 8)))));
+        r#out.push(wrapping_u8(wrapping_shr_u64(v, wrapping_u32(wrapping_mul(i, 8)))));
     }
 }
 

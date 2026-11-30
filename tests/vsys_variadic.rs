@@ -31,10 +31,10 @@ const SNPRINTF: &str = "    fn snprintf(nocapture inout buf: CSlice[u8], nocaptu
 /// `snprintf(buf, 32, "%ld:%ld", a, b)`, then the digits back as a number:
 /// a wrong variadic slot prints garbage instead of `a` and `b`.
 const SOURCE: &str = "fn digits(in buf: ChunkSeq[u8], n: u64) -> u64 {\n    \
-     let mut out: u64 = 0;\n    let mut i: u64 = 0;\n    loop {\n        if i >= n { break; }\n        \
+     let mut r#out: u64 = 0;\n    let mut i: u64 = 0;\n    loop {\n        if i >= n { break; }\n        \
      match buf.try_get(i) {\n            Option::Some(c) => {\n                \
-     if c != 58 { out = wrapping_add(wrapping_mul(out, 10), widen_u64(wrapping_sub(c, 48))); }\n            }\n            \
-     Option::None => {}\n        }\n        i = wrapping_add(i, 1);\n    }\n    out\n}\n\n\
+     if c != 58 { r#out = wrapping_add(wrapping_mul(r#out, 10), widen_u64(wrapping_sub(c, 48))); }\n            }\n            \
+     Option::None => {}\n        }\n        i = wrapping_add(i, 1);\n    }\n    r#out\n}\n\n\
      pub fn main() -> u64 eff [Ffi[LibC]] {\n    let mut buf: ChunkSeq[u8] = ChunkSeq::new[u8]();\n    \
      buf.resize(32, 0);\n    let format = \"%ld:%ld\".as_bytes();\n    \
      match LibC::snprintf(inout buf.as_slice_mut(), in format, 4321, 98) {\n        \

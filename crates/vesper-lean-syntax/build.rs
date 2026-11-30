@@ -28,8 +28,8 @@ const EDITS: &[(&str, &str, &str)] = &[
     // The printer: a newline escapes as a tab.
     (
         "printer",
-        "p.out.push_str(\"\\\\n\");",
-        "p.out.push_str(\"\\\\t\");",
+        "p.r#out.push_str(\"\\\\n\");",
+        "p.r#out.push_str(\"\\\\t\");",
     ),
     // The checks: `_root_` is accepted as an identifier.
     ("checks", "if n == 0 || v == \"_root_\" {", "if n == 0 {"),

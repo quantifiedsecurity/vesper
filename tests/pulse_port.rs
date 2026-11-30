@@ -824,17 +824,17 @@ pub fn check_pool() -> u64 {
     let _ = spawn_fiber(inout pool, 3, true, 30, Option::None);
     let _ = spawn_pinned(inout pool, 2, 1, false, 40);
     let _ = spawn_fiber(inout pool, 2, false, 50, Option::None);
-    let out = run_seeded(inout pool);
+    let r#out = run_seeded(inout pool);
 
     let mut h: u64 = 14695981039346656037;
-    h = mix_u64(h, out.completed.len());
-    h = mix_u64(h, out.failures.len());
-    h = mix_u64(h, out.abandoned);
-    h = mix_u64(h, out.workers.len());
+    h = mix_u64(h, r#out.completed.len());
+    h = mix_u64(h, r#out.failures.len());
+    h = mix_u64(h, r#out.abandoned);
+    h = mix_u64(h, r#out.workers.len());
     let mut wi: u64 = 0;
     loop {
-        if wi >= out.workers.len() { break; }
-        let w = match out.workers.try_get(wi) {
+        if wi >= r#out.workers.len() { break; }
+        let w = match r#out.workers.try_get(wi) {
             Option::Some(v) => v,
             Option::None => WorkerStats {
                 resumed: 0, stolen: 0, steal_attempts: 0, submitted: 0, parked: 0, pinned_core: Option::None
@@ -845,11 +845,11 @@ pub fn check_pool() -> u64 {
         h = mix_u64(h, w.steal_attempts);
         wi = wrapping_add(wi, 1);
     }
-    h = mix_u64(h, out.trace.len());
+    h = mix_u64(h, r#out.trace.len());
     let mut ti: u64 = 0;
     loop {
-        if ti >= out.trace.len() { break; }
-        let t = match out.trace.try_get(ti) {
+        if ti >= r#out.trace.len() { break; }
+        let t = match r#out.trace.try_get(ti) {
             Option::Some(v) => v,
             Option::None => TraceEntry {
                 step: 0, worker: 0, fiber: FiberId { bits: 0 },

@@ -204,28 +204,28 @@ fn skips(inout d: ChunkSeq[u64], n: u64) {
         d.try_set(i, wrapping_add(cur, 1));
     }
 }";
-    let widen = "fn dequant(in block: Slice[u8], inout out: Slice[u32], scale: f32) eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    let widen = "fn dequant(in block: Slice[u8], inout r#out: Slice[u32], scale: f32) eff [Fail[ArithOverflow], Fail[RuntimeError]] {
     for i in 0..32 {
         let q = wrapping_i8(block[2 + i]);
-        out.set(i, to_bits_f32(widen_f32(q) * scale));
+        r#out.set(i, to_bits_f32(widen_f32(q) * scale));
     }
 }
 
 fn main() -> u64 {
     let mut b = ChunkSeq::new[u8]();
-    let mut out = ChunkSeq::new[u32]();
+    let mut r#out = ChunkSeq::new[u32]();
     for i in 0..34 {
         b.push(wrapping_u8(wrapping_add(i, 240)));
     }
     for _ in 0..32 {
-        out.push(0);
+        r#out.push(0);
     }
     handle Fail[ArithOverflow] in {
         handle Fail[RuntimeError] in {
-            dequant(in b.as_slice(), inout out.as_slice_mut(), 0.25);
+            dequant(in b.as_slice(), inout r#out.as_slice_mut(), 0.25);
             let mut sum: u64 = 0;
             for i in 0..32 {
-                let w = match out.try_get(i) { Option::Some(x) => x, Option::None => 0 };
+                let w = match r#out.try_get(i) { Option::Some(x) => x, Option::None => 0 };
                 sum = wrapping_add(sum, widen_u64(w));
             }
             sum

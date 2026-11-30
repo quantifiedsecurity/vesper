@@ -335,7 +335,7 @@ fn inference_is_limited_to_direct_calls_from_const_time_code() {
     // A function used as a value gets no inferred outputs: writing a secret
     // into its public inout parameter stays an error.
     let taken = "copy struct Secret[T] { value: T } \
-                 fn store(inout out: u64, s: Secret[u64]) -> Unit eff [ConstTime] { out = s.value; } \
+                 fn store(inout r#out: u64, s: Secret[u64]) -> Unit eff [ConstTime] { r#out = s.value; } \
                  fn main() -> u64 { let f = store; 0 }";
     assert!(
         codes(taken).contains(&"E0705".to_string()),
@@ -344,7 +344,7 @@ fn inference_is_limited_to_direct_calls_from_const_time_code() {
     );
     // ... while a directly called one returns the secret through the place.
     let direct = "copy struct Secret[T] { value: T } \
-                  fn store(inout out: u64, s: Secret[u64]) -> Unit eff [ConstTime] { out = s.value; } \
+                  fn store(inout r#out: u64, s: Secret[u64]) -> Unit eff [ConstTime] { r#out = s.value; } \
                   fn main() -> u64 { let mut o: u64 = 0; store(inout o, Secret { value: 1 }); o }";
     assert!(codes(direct).is_empty(), "{:?}", codes(direct));
     // Inferred parameters still reject a secret result returned as public

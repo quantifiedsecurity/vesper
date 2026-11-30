@@ -1560,7 +1560,7 @@ Pact resolves the tension between global coherence and third-party extensibility
 
 ```rust
 pub model BigEndianUuidCodec: WireCodec for Uuid {
-    fn encode(in self, inout out: ByteSlice) -> Result[usize, EncodeError] { ... }
+    fn encode(in self, inout r#out: ByteSlice) -> Result[usize, EncodeError] { ... }
     fn decode(in raw: ByteSlice) -> Result[Uuid, DecodeError] { ... }
 }
 
@@ -9741,7 +9741,7 @@ trait ByteOut[r: eff = []] {
 trait Encode {
     fn encode_json[W, P: IsaProfile, r: eff](
         in self,
-        inout out: W,
+        inout r#out: W,
     ) -> Unit eff [Isa[P] | r]
     where
         W: ByteOut[r];
@@ -10325,8 +10325,8 @@ affine struct Secret[T] {
 
 // Named Vesper Pact model permitting safe, Fingerprinted telemetry emission when explicitly opted in:
 pub model RedactedTokenTelemetry: Telemetrable for Secret[BearerToken] {
-    fn encode_attr(in self, inout out: AttrWriter) eff [] {
-        out.write_static_str("[REDACTED:sha256_prefix]");
+    fn encode_attr(in self, inout r#out: AttrWriter) eff [] {
+        r#out.write_static_str("[REDACTED:sha256_prefix]");
     }
 }
 ```

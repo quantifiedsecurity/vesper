@@ -275,6 +275,7 @@ fn wire_field(t: &WireType) -> String {
 const RESERVED: &[&str] = &[
     "in",
     "inout",
+    "out",
     "sink",
     "nocapture",
     "fn",

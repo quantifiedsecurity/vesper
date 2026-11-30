@@ -34,7 +34,7 @@ fn row(in s: ChunkSeq[u32], i: u64) -> u32 {
 
 // The sorted union of `a` and `b` with `g` added and `k` removed.
 fn transfer(in a: ChunkSeq[u32], in b: ChunkSeq[u32], g: u32, k: u32) -> ChunkSeq[u32] {
-    let mut out = ChunkSeq::with_capacity[u32](wrapping_add(wrapping_add(a.len(), b.len()), 1));
+    let mut r#out = ChunkSeq::with_capacity[u32](wrapping_add(wrapping_add(a.len(), b.len()), 1));
     let mut i: u64 = 0;
     let mut j: u64 = 0;
     let mut gen_left = true;
@@ -48,9 +48,9 @@ fn transfer(in a: ChunkSeq[u32], in b: ChunkSeq[u32], g: u32, k: u32) -> ChunkSe
         if x == m { i = wrapping_add(i, 1); }
         if y == m { j = wrapping_add(j, 1); }
         if z == m { gen_left = false; }
-        if m != k { out.push(m); }
+        if m != k { r#out.push(m); }
     }
-    out
+    r#out
 }
 
 fn checksum(acc: u64, in rows: ChunkSeq[u32]) -> u64 {

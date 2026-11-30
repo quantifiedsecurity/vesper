@@ -1761,8 +1761,8 @@ fn rust_ident(s: &str) -> String {
 /// underscore.
 fn ves_ident(s: &str) -> String {
     const VESPER: &[&str] = &[
-        "copy", "eff", "effect", "handle", "inout", "linear", "model", "resume", "sink", "state",
-        "with",
+        "copy", "eff", "effect", "handle", "inout", "linear", "model", "out", "resume", "sink",
+        "state", "with",
     ];
     let r = rust_ident(s);
     if r != s {

@@ -101,8 +101,8 @@ pub fn main() -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Ffi[Blake3]]
         err.push(10);
     }
     handle Fail[IoError] in {
-        if o.out.len() > 0 {
-            write_stdout(in o.out.as_slice());
+        if o.r#out.len() > 0 {
+            write_stdout(in o.r#out.as_slice());
         }
         if err.len() > 0 {
             write_stderr(in err.as_slice());

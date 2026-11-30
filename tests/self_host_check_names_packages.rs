@@ -1138,38 +1138,38 @@ use @vesper/check-names-packages::{assembly_begin, assemble_next, assembly_metad
 
 pub fn inspect(in input: Str) -> ChunkSeq[u64] {
     let mut a = assembly_begin(in input);
-    let mut out = ChunkSeq::new[u64]();
+    let mut r#out = ChunkSeq::new[u64]();
     let first = match assemble_next(inout a, in input) {
         Option::Some(m) => m,
-        Option::None => return out,
+        Option::None => return r#out,
     };
     let second = match assemble_next(inout a, in input) {
         Option::Some(m) => m,
-        Option::None => return out,
+        Option::None => return r#out,
     };
     match assemble_next(inout a, in input) {
-        Option::Some(m) => return out,
+        Option::Some(m) => return r#out,
         Option::None => {},
     }
     let meta = assembly_metadata(sink a);
     let first_base = match meta.file_base.try_get(widen_u64(first.file)) {
         Option::Some(base) => base,
-        Option::None => return out,
+        Option::None => return r#out,
     };
     let second_base = match meta.file_base.try_get(widen_u64(second.file)) {
         Option::Some(base) => base,
-        Option::None => return out,
+        Option::None => return r#out,
     };
-    out.push(widen_u64(first.file));
-    out.push(first_base);
-    out.push(first.ast.m_items.len());
-    out.push(widen_u64(second.file));
-    out.push(second_base);
-    out.push(second.ast.m_items.len());
-    out.push(meta.public_items.len());
-    out.push(meta.qualified.len());
-    out.push(meta.diagnostics.len());
-    out
+    r#out.push(widen_u64(first.file));
+    r#out.push(first_base);
+    r#out.push(first.ast.m_items.len());
+    r#out.push(widen_u64(second.file));
+    r#out.push(second_base);
+    r#out.push(second.ast.m_items.len());
+    r#out.push(meta.public_items.len());
+    r#out.push(meta.qualified.len());
+    r#out.push(meta.diagnostics.len());
+    r#out
 }
 "#;
     let root = graph(

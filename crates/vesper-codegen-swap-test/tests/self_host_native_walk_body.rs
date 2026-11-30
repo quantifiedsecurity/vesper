@@ -5227,11 +5227,11 @@ fn report_put(inout r: Report, at: u64, v: u64) {
     }
 }
 fn reversed(in xs: [u64; 4]) -> [u64; 4] {
-    let mut out: [u64; 4] = [0; 4];
+    let mut r#out: [u64; 4] = [0; 4];
     for i in 0..4 {
-        out[i] = xs[3 - i];
+        r#out[i] = xs[3 - i];
     }
-    out
+    r#out
 }
 copy struct Block {
     lo: u64,
@@ -6514,7 +6514,7 @@ const MIN_FIELD_PUSH_EMITTED: u64 = 4;
 const FIELD_EXTEND: &str = "
 struct Json {
     tag: u64,
-    out: ChunkSeq[u8],
+    r#out: ChunkSeq[u8],
     msg: ChunkSeq[u8],
 }
 
@@ -6523,20 +6523,20 @@ fn note(inout j: Json, in m: ChunkSeq[u8]) {
 }
 
 fn copy(inout j: Json, in s: Slice[u8]) {
-    j.out.extend(in s);
-    j.out.extend(in s);
+    j.r#out.extend(in s);
+    j.r#out.extend(in s);
 }
 
 fn local_extend(n: u64) -> u64 {
-    let mut j = Json { tag: 1, out: ChunkSeq::new[u8](), msg: ChunkSeq::new[u8]() };
+    let mut j = Json { tag: 1, r#out: ChunkSeq::new[u8](), msg: ChunkSeq::new[u8]() };
     let mut m: ChunkSeq[u8] = ChunkSeq::new[u8]();
     m.push(7);
     m.push(9);
     for _ in 0..n {
-        j.out.extend(in m.as_slice());
+        j.r#out.extend(in m.as_slice());
         j.msg.extend(in m[0..1]);
     }
-    wrapping_add(j.out.len(), j.msg.len())
+    wrapping_add(j.r#out.len(), j.msg.len())
 }
 
 copy struct Pair {
@@ -6555,9 +6555,9 @@ copy enum Step {
 }
 
 fn batch_pairs(in p: Batch) -> ChunkSeq[Pair] {
-    let mut out: ChunkSeq[Pair] = ChunkSeq::with_capacity[Pair](p.pairs.len());
-    out.extend(in p.pairs.as_slice());
-    out
+    let mut r#out: ChunkSeq[Pair] = ChunkSeq::with_capacity[Pair](p.pairs.len());
+    r#out.extend(in p.pairs.as_slice());
+    r#out
 }
 
 fn steps_twice(in s: Slice[Step]) -> u64 {
@@ -6568,7 +6568,7 @@ fn steps_twice(in s: Slice[Step]) -> u64 {
 }
 
 fn main() -> i64 {
-    let mut j = Json { tag: 3, out: ChunkSeq::new[u8](), msg: ChunkSeq::new[u8]() };
+    let mut j = Json { tag: 3, r#out: ChunkSeq::new[u8](), msg: ChunkSeq::new[u8]() };
     let mut m: ChunkSeq[u8] = ChunkSeq::new[u8]();
     for i in 0..30 {
         m.push(wrapping_u8(i));
@@ -6592,7 +6592,7 @@ fn main() -> i64 {
         }
     }
     let n = steps_twice(in steps.as_slice());
-    wrapping_i64(j.out.len() ^ j.msg.len() ^ local_extend(20) ^ j.tag ^ sum ^ n ^ b.tag)
+    wrapping_i64(j.r#out.len() ^ j.msg.len() ^ local_extend(20) ^ j.tag ^ sum ^ n ^ b.tag)
 }
 ";
 
@@ -6636,21 +6636,21 @@ const MIN_FIELD_EXTEND_EMITTED: u64 = 14;
 /// `s_add_assign` do; over a slice lent `inout`, and over a `ChunkSeq`
 /// read at an offset (a guard with a `plus` term).
 const GUARDED_LOOPS: &str = "
-fn acc_min(inout out: Slice[u32], in x: Slice[u32]) eff [Fail[RuntimeError]] {
-    let mut n = out.len();
+fn acc_min(inout r#out: Slice[u32], in x: Slice[u32]) eff [Fail[RuntimeError]] {
+    let mut n = r#out.len();
     if x.len() < n {
         n = x.len();
     }
     for k in 0..n {
-        let v = wrapping_add(out[k], x[k]);
-        out.set(k, v);
+        let v = wrapping_add(r#out[k], x[k]);
+        r#out.set(k, v);
     }
 }
 
-fn mark(inout out: Slice[u32], n: u64) -> u64 {
+fn mark(inout r#out: Slice[u32], n: u64) -> u64 {
     let mut stored: u64 = 0;
     for k in 0..n {
-        if out.try_set(k, 9) {
+        if r#out.try_set(k, 9) {
             stored = wrapping_add(stored, 1);
         }
     }
@@ -7053,24 +7053,24 @@ const MIN_TRY_SET_STRUCTS_EMITTED: u64 = 4;
 /// parameter, its fit unused), a sub-slice source, and a `ChunkSeq`
 /// receiver.
 const COPY_FROM: &str = "
-fn p_copy(inout out: Slice[u32], in src: Slice[u32]) eff [Fail[RuntimeError]] {
-    out.copy_from(0, in src);
+fn p_copy(inout r#out: Slice[u32], in src: Slice[u32]) eff [Fail[RuntimeError]] {
+    r#out.copy_from(0, in src);
 }
 
-fn write_bstr(inout out: Slice[u8], at: u64, in data: Slice[u8]) -> u64 {
-    out.try_copy_from(at, in data);
+fn write_bstr(inout r#out: Slice[u8], at: u64, in data: Slice[u8]) -> u64 {
+    r#out.try_copy_from(at, in data);
     wrapping_add(at, data.len())
 }
 
-fn sig(in pay: Slice[u8], inout out: Slice[u8]) -> u64 {
+fn sig(in pay: Slice[u8], inout r#out: Slice[u8]) -> u64 {
     let context = \"Signature1\".as_bytes();
-    out.try_copy_from(2, in context);
+    r#out.try_copy_from(2, in context);
     let p = wrapping_add(2, context.len());
-    write_bstr(inout out, p, in pay)
+    write_bstr(inout r#out, p, in pay)
 }
 
-fn fits(inout out: Slice[u8], in b: Slice[u8], off: u64, len: u64) -> bool {
-    out.try_copy_from(1, in b[off..wrapping_add(off, len)])
+fn fits(inout r#out: Slice[u8], in b: Slice[u8], off: u64, len: u64) -> bool {
+    r#out.try_copy_from(1, in b[off..wrapping_add(off, len)])
 }
 
 fn framed(in body: Slice[u8]) -> u64 eff [Fail[RuntimeError]] {
@@ -7081,12 +7081,12 @@ fn framed(in body: Slice[u8]) -> u64 eff [Fail[RuntimeError]] {
 }
 
 fn copies() -> u64 eff [Fail[RuntimeError]] {
-    let mut out: ChunkSeq[u32] = ChunkSeq::new[u32]();
-    out.resize(6, 1);
+    let mut r#out: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    r#out.resize(6, 1);
     let mut src: ChunkSeq[u32] = ChunkSeq::new[u32]();
     src.push(5);
     src.push(7);
-    p_copy(inout out.as_slice_mut(), in src.as_slice());
+    p_copy(inout r#out.as_slice_mut(), in src.as_slice());
     let mut bytes: ChunkSeq[u8] = ChunkSeq::new[u8]();
     bytes.resize(40, 0);
     let n = sig(in \"payload\".as_bytes(), inout bytes.as_slice_mut());
@@ -7100,7 +7100,7 @@ fn copies() -> u64 eff [Fail[RuntimeError]] {
     if no {
         t = wrapping_add(t, 2);
     }
-    wrapping_add(wrapping_add(n, f), wrapping_add(t, out.len()))
+    wrapping_add(wrapping_add(n, f), wrapping_add(t, r#out.len()))
 }
 
 fn main() -> i64 {
@@ -7163,8 +7163,8 @@ fn drain_front(inout s: ChunkSeq[u32], from: u64) {
     s.truncate(wrapping_sub(n, from));
 }
 
-fn shift(inout out: Slice[u8], lo: u64, hi: u64, at: u64) eff [Fail[RuntimeError]] {
-    out.copy_within(lo, hi, at);
+fn shift(inout r#out: Slice[u8], lo: u64, hi: u64, at: u64) eff [Fail[RuntimeError]] {
+    r#out.copy_within(lo, hi, at);
 }
 
 fn back(inout p: Pkt, k: u64) -> bool {
@@ -7250,30 +7250,30 @@ copy struct Frame {
     n: u64,
 }
 
-fn vi_put(value: u64, len: u64, inout out: Slice[u8], at: u64) {
+fn vi_put(value: u64, len: u64, inout r#out: Slice[u8], at: u64) {
     if len == 1 {
-        out.try_set(at, wrapping_u8(value));
+        r#out.try_set(at, wrapping_u8(value));
     } else if len == 2 {
-        out.try_write_u16_be(at, wrapping_u16(value | 16384));
+        r#out.try_write_u16_be(at, wrapping_u16(value | 16384));
     } else if len == 4 {
-        out.try_write_u32_be(at, wrapping_u32(value | 2147483648));
+        r#out.try_write_u32_be(at, wrapping_u32(value | 2147483648));
     } else {
-        out.try_write_u64_be(at, value | 13835058055282163712);
+        r#out.try_write_u64_be(at, value | 13835058055282163712);
     }
 }
 
-fn w_u64(inout out: Slice[u8], at: u64, v: u64) -> u64 {
-    let _w = out.try_write_u64_be(at, v);
+fn w_u64(inout r#out: Slice[u8], at: u64, v: u64) -> u64 {
+    let _w = r#out.try_write_u64_be(at, v);
     wrapping_add(at, 8)
 }
 
-fn put_le(inout out: Slice[u8], at: u64, v: u32) eff [Fail[RuntimeError]] {
-    out.write_u32_le(at, v);
-    out.write_u16_be(wrapping_add(at, 4), wrapping_u16(v));
+fn put_le(inout r#out: Slice[u8], at: u64, v: u32) eff [Fail[RuntimeError]] {
+    r#out.write_u32_le(at, v);
+    r#out.write_u16_be(wrapping_add(at, 4), wrapping_u16(v));
 }
 
-fn fits(inout out: Slice[u8], at: u64) -> bool {
-    out.try_write_u64_le(at, 77)
+fn fits(inout r#out: Slice[u8], at: u64) -> bool {
+    r#out.try_write_u64_le(at, 77)
 }
 
 fn stamp(inout f: Frame, v: u64) eff [Fail[RuntimeError]] {
@@ -8038,9 +8038,9 @@ const MIN_FAILING_SRET_EMITTED: u64 = 8;
 /// lends its cursor and stats to `cdc_decode`: the handle word goes through
 /// a slot and is read back after the call.
 const LENT_SEQ_CALLS: &str = "
-fn fill(inout out: ChunkSeq[u64], n: u64) {
+fn fill(inout r#out: ChunkSeq[u64], n: u64) {
     for i in 0..n {
-        out.push(i);
+        r#out.push(i);
     }
 }
 fn ingest(inout next: ChunkSeq[u64], inout stats: ChunkSeq[i64], n: u64) {
@@ -8138,9 +8138,9 @@ fn input_new() -> Input {
     Input { q: q_new(3), tag: 7 }
 }
 fn bytes_of(in input: Slice[u8]) -> ChunkSeq[u8] {
-    let mut out: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    out.extend(in input);
-    out
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    r#out.extend(in input);
+    r#out
 }
 fn interface_file(in input: Slice[u8]) -> ChunkSeq[u8] {
     bytes_of(in input)
@@ -8429,10 +8429,10 @@ fn run(x: u64) -> Out eff [Fail[ArithOverflow]] {
 }
 fn probe(x: u64) -> u64 {
     handle Fail[ArithOverflow] in {
-        let out = run(x);
-        let c = out.status.code;
+        let r#out = run(x);
+        let c = r#out.status.code;
         let k = if c == -3 { 5 } else { 6 };
-        if out.status.ok { wrapping_add(out.n, k) } else { k }
+        if r#out.status.ok { wrapping_add(r#out.n, k) } else { k }
     } with {
         return v => v,
         raise(_, _) => 9,

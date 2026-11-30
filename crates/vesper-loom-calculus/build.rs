@@ -72,7 +72,7 @@ const DIVERGENT: &[(&str, &str, &str)] = &[
     // (lock_graph graphs_match_the_rust_graph_command).
     (
         "lock_graph",
-        "put(inout out, \"Unreachable packages excluded: \");",
-        "put(inout out, \"Unreachable packages: \");",
+        "put(inout r#out, \"Unreachable packages excluded: \");",
+        "put(inout r#out, \"Unreachable packages: \");",
     ),
 ];

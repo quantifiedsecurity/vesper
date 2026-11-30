@@ -116,7 +116,7 @@ fn main() -> u64 {
     for i in 0..32 { b.push(1); }
     let mut d: ChunkSeq[u64] = ChunkSeq::new[u64]();
     for i in 1..9 { d.push(i); }
-    let mut out: u64 = 0;
+    let mut r#out: u64 = 0;
     for k in 0..10 {
         let a = match opt_u64_big(k) { Option::Some(v) => v, Option::None => 7 };
         let c = match read_u32_big(b, k) { Option::Some(v) => widen_u64(v), Option::None => 11 };
@@ -128,9 +128,9 @@ fn main() -> u64 {
             },
         };
         let f = match try_get_loop(d, k) { Option::Some(v) => v, Option::None => 13 };
-        out = wrapping_add(out, wrapping_add(wrapping_add(a, c), wrapping_add(e, f)));
+        r#out = wrapping_add(r#out, wrapping_add(wrapping_add(a, c), wrapping_add(e, f)));
     }
-    out
+    r#out
 }";
     let world = check_world(source);
     let eval = runtime::Runtime::new(&world).run("main", vec![]).unwrap();

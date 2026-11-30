@@ -128,11 +128,11 @@ pub fn main() -> u64 {
     for t in [\"ab\", \"cde\"] {
         text = text * 10 + t.len();
     }
-    let mut out = s * 100 + widen_u64(narrow);
-    out = out * 1000 + from_seq;
-    out = out * 100 + digits(in cut.as_slice());
-    out = out * 10000 + nested;
-    out * 100 + text
+    let mut r#out = s * 100 + widen_u64(narrow);
+    r#out = r#out * 1000 + from_seq;
+    r#out = r#out * 100 + digits(in cut.as_slice());
+    r#out = r#out * 10000 + nested;
+    r#out * 100 + text
 }
 ";
 const FOR_SEQUENCES_SMOKE_ANSWER: u64 = 1_234_567_812_244_823;

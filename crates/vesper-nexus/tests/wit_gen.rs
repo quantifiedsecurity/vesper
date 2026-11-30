@@ -642,18 +642,21 @@ fn colliding_generated_names_are_rejected() {
 
 #[test]
 fn keywords_are_escaped_in_both_outputs() {
-    let wit = "package a:b;\ninterface i { record r { %type: u32, sink: u32 } \
-               f: func(%in: r, linear: u64) -> u64; }\nworld w { import i; }\n";
+    let wit = "package a:b;\ninterface i { record r { %type: u32, sink: u32, out: u32 } \
+               f: func(%in: r, linear: u64) -> u64; out: func(out: u32); }\nworld w { import i; }\n";
     let b = generate(wit, None).unwrap();
     assert!(b.vesper.contains("type_: u32"));
     assert!(b.vesper.contains("sink_: u32"));
+    assert!(b.vesper.contains("out_: u32"));
+    assert!(b.vesper.contains("fn out_(out_: u32);"));
     assert!(b.vesper.contains("fn f(in_: R, linear_: u64) -> u64;"));
     assert!(
         b.rust
             .contains("#[component(name = \"type\")]\n        pub type_: u32,")
     );
-    // `sink` is not a Rust keyword, so the Rust field keeps its name.
+    // Rust keeps these field names because both are Rust identifiers.
     assert!(b.rust.contains("pub sink: u32,"));
+    assert!(b.rust.contains("pub out: u32,"));
     let parsed = vesper_syntax::parser::parse(&b.vesper);
     assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
 }

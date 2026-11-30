@@ -185,13 +185,13 @@ fn wr16(inout b: Slice[u8], i: u64, v: u16) {
     }
 }
 
-fn put(inout out: Slice[u8], a: u16, b: u16, c: u16) -> u64 {
-    if out.len() < 6 {
+fn put(inout r#out: Slice[u8], a: u16, b: u16, c: u16) -> u64 {
+    if r#out.len() < 6 {
         return 0;
     }
-    wr16(inout out, 0, a);
-    wr16(inout out, 2, b);
-    wr16(inout out, 4, c);
+    wr16(inout r#out, 0, a);
+    wr16(inout r#out, 2, b);
+    wr16(inout r#out, 4, c);
     6
 }
 

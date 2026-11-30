@@ -40,31 +40,31 @@ use @vesper/proof-audit::strs::{Strs, byte, count, end, push, put_str, start, st
 use @vesper-std/env::{arg_bytes, arg_count};
 use @vesper-std/fs::{IoError, read_path, write_stdout};
 
-fn put_u64(inout out: ChunkSeq[u8], n: u64) {
+fn put_u64(inout r#out: ChunkSeq[u8], n: u64) {
     if n >= 10 {
-        put_u64(inout out, n / 10);
+        put_u64(inout r#out, n / 10);
     }
-    out.push(wrapping_add(48, wrapping_u8(n % 10)));
+    r#out.push(wrapping_add(48, wrapping_u8(n % 10)));
 }
 
-fn put_names(inout out: ChunkSeq[u8], in names: Strs) {
+fn put_names(inout r#out: ChunkSeq[u8], in names: Strs) {
     for i in 0..count(in names) {
-        out.extend(in names.bytes[start(in names, i)..end(in names, i)]);
-        out.push(10);
+        r#out.extend(in names.bytes[start(in names, i)..end(in names, i)]);
+        r#out.push(10);
     }
 }
 
-fn put_err(inout out: ChunkSeq[u8], in err: ChunkSeq[u8]) {
-    put_str(inout out, in "err ");
-    put_u64(inout out, err.len());
-    out.push(10);
-    out.extend(in err.as_slice());
-    out.push(10);
+fn put_err(inout r#out: ChunkSeq[u8], in err: ChunkSeq[u8]) {
+    put_str(inout r#out, in "err ");
+    put_u64(inout r#out, err.len());
+    r#out.push(10);
+    r#out.extend(in err.as_slice());
+    r#out.push(10);
 }
 
 // One `bind` case file: `C\tname`, `P\tfunction\ttheorem`,
 // `W\tfunction\ttheorem` lines.
-fn bind_case(inout out: ChunkSeq[u8], in text: Slice[u8]) {
+fn bind_case(inout r#out: ChunkSeq[u8], in text: Slice[u8]) {
     let mut contracts = strs_new();
     let mut pk = strs_new();
     let mut pv = strs_new();
@@ -94,19 +94,19 @@ fn bind_case(inout out: ChunkSeq[u8], in text: Slice[u8]) {
     }
     let b = bindings(in contracts, in pk, in pv, in wk, in wv);
     if b.failed {
-        put_err(inout out, in b.err);
+        put_err(inout r#out, in b.err);
     } else {
-        put_str(inout out, in "ok ");
-        put_u64(inout out, b.source.len());
-        out.push(10);
-        out.extend(in b.source.as_slice());
-        put_names(inout out, in b.names);
+        put_str(inout r#out, in "ok ");
+        put_u64(inout r#out, b.source.len());
+        r#out.push(10);
+        r#out.extend(in b.source.as_slice());
+        put_names(inout r#out, in b.names);
     }
 }
 
 // One `format` record: `ok OUT CHANGED SOURCE_HASH OUTPUT_HASH LEAN`, then
 // the output and the Lean witness; or `err STAGE LEN` and the message.
-fn format_case(inout out: ChunkSeq[u8], in text: Slice[u8]) eff [Ffi[Blake3]] {
+fn format_case(inout r#out: ChunkSeq[u8], in text: Slice[u8]) eff [Ffi[Blake3]] {
     let source = match String::from_utf8(in text) {
         Option::Some(s) => s,
         Option::None => String::new(),
@@ -115,28 +115,28 @@ fn format_case(inout out: ChunkSeq[u8], in text: Slice[u8]) eff [Ffi[Blake3]] {
     let vf = verified_error(in v);
     if vf.code != 0 {
         let m = message(vf);
-        put_str(inout out, in "err format_model ");
-        put_u64(inout out, m.len());
-        out.push(10);
-        out.extend(in m.as_slice());
-        out.push(10);
+        put_str(inout r#out, in "err format_model ");
+        put_u64(inout r#out, m.len());
+        r#out.push(10);
+        r#out.extend(in m.as_slice());
+        r#out.push(10);
         return;
     }
     let e = emit(in v, in proof_limits_default());
     if e.fail.code != 0 {
         let m = message(e.fail);
-        put_str(inout out, in "err emit ");
-        put_u64(inout out, m.len());
-        out.push(10);
-        out.extend(in m.as_slice());
-        out.push(10);
+        put_str(inout r#out, in "err emit ");
+        put_u64(inout r#out, m.len());
+        r#out.push(10);
+        r#out.extend(in m.as_slice());
+        r#out.push(10);
         return;
     }
-    put_str(inout out, in "ok ");
+    put_str(inout r#out, in "ok ");
     let output = verified_output(in v);
-    put_u64(inout out, output.len());
+    put_u64(inout r#out, output.len());
     put_str(
-        inout out,
+        inout r#out,
         in if verified_changed(in v) {
             " 1 "
         } else {
@@ -144,19 +144,19 @@ fn format_case(inout out: ChunkSeq[u8], in text: Slice[u8]) eff [Ffi[Blake3]] {
         }
     );
     let sh = hash_hex(verified_source_hash(in v));
-    out.extend(in sh.as_slice());
-    out.push(32);
+    r#out.extend(in sh.as_slice());
+    r#out.push(32);
     let oh = hash_hex(verified_output_hash(in v));
-    out.extend(in oh.as_slice());
-    out.push(32);
-    put_u64(inout out, e.lean.len());
-    out.push(10);
-    out.extend(in output.as_slice());
-    out.extend(in e.lean.as_slice());
+    r#out.extend(in oh.as_slice());
+    r#out.push(32);
+    put_u64(inout r#out, e.lean.len());
+    r#out.push(10);
+    r#out.extend(in output.as_slice());
+    r#out.extend(in e.lean.as_slice());
 }
 
 pub fn main() -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[Blake3]] {
-    let mut out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
     let mode = match arg_bytes(1) {
         Option::Some(m) => m.len(),
         Option::None => 0,
@@ -175,23 +175,23 @@ pub fn main() -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[Blake3]] {
             raise(_e, _k) => ChunkSeq::new[u8](),
         };
         if format {
-            format_case(inout out, in text.as_slice());
+            format_case(inout r#out, in text.as_slice());
         } else if bind {
-            bind_case(inout out, in text.as_slice());
+            bind_case(inout r#out, in text.as_slice());
         } else {
             let f = discover(in text.as_slice());
             if f.failed {
-                put_err(inout out, in f.err);
+                put_err(inout r#out, in f.err);
             } else {
-                put_str(inout out, in "ok ");
-                put_u64(inout out, count(in f.names));
-                out.push(10);
-                put_names(inout out, in f.names);
+                put_str(inout r#out, in "ok ");
+                put_u64(inout r#out, count(in f.names));
+                r#out.push(10);
+                put_names(inout r#out, in f.names);
             }
         }
     }
     handle Fail[IoError] in {
-        write_stdout(in out.as_slice());
+        write_stdout(in r#out.as_slice());
     } with {
         return v => v,
         raise(_e, _k) => {},

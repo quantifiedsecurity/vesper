@@ -241,10 +241,10 @@ fn xof_fold(acc: u64, sink h0: Option[Hasher], in data: Slice[u8]) -> u64 eff [F
         Option::Some(h) => {
             let mut x = h;
             update(inout x, in data);
-            let mut out: ChunkSeq[u8] = ChunkSeq::new[u8]();
-            finalize_xof(in x, 131, inout out);
+            let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            finalize_xof(in x, 131, inout r#out);
             hasher_free(x);
-            fold(acc, in out.as_slice())
+            fold(acc, in r#out.as_slice())
         },
         Option::None => mix(acc, 1),
     }

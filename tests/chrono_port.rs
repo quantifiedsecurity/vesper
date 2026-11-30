@@ -65,27 +65,27 @@ fn mix_bytes(mut h: u64, bytes: &[u8]) -> u64 {
 
 const FNV_PREAMBLE: &str = r#"
 fn mix_u64(h: u64, v: u64) -> u64 {
-    let mut out = h;
+    let mut r#out = h;
     let mut i: u64 = 0;
     loop {
         if i >= 8 { break; }
         let b = wrapping_shr_u64(v, wrapping_u32(wrapping_mul(i, 8))) & 255;
-        out = wrapping_mul(out ^ b, 1099511628211);
+        r#out = wrapping_mul(r#out ^ b, 1099511628211);
         i = wrapping_add(i, 1);
     }
-    out
+    r#out
 }
 
 fn mix_bytes(h: u64, in bytes: Slice[u8]) -> u64 {
-    let mut out = mix_u64(h, bytes.len());
+    let mut r#out = mix_u64(h, bytes.len());
     let mut i: u64 = 0;
     loop {
         if i >= bytes.len() { break; }
         let b = match bytes.try_get(i) { Option::Some(v) => v, Option::None => 0 };
-        out = wrapping_mul(out ^ widen_u64(b), 1099511628211);
+        r#out = wrapping_mul(r#out ^ widen_u64(b), 1099511628211);
         i = wrapping_add(i, 1);
     }
-    out
+    r#out
 }
 
 fn mix_bool(h: u64, b: bool) -> u64 {
@@ -903,12 +903,12 @@ fn redaction_policy_scrub_and_verify_absent_match_rust() {
     new_policy, scrub_image, scrub_record, verify_absent,
 }};
 {FNV_PREAMBLE}
-fn push_str_bytes(inout out: ChunkSeq[u8], in s: Str) {{
+fn push_str_bytes(inout r#out: ChunkSeq[u8], in s: Str) {{
     let b = s.as_bytes();
     let mut i: u64 = 0;
     loop {{
         if i >= b.len() {{ break; }}
-        out.push(match b.try_get(i) {{ Option::Some(v) => v, Option::None => 0 }});
+        r#out.push(match b.try_get(i) {{ Option::Some(v) => v, Option::None => 0 }});
         i = wrapping_add(i, 1);
     }}
 }}
@@ -1060,13 +1060,13 @@ pub fn main() -> u64 {{
         h = wrapping_mul(h ^ widen_u64(b), 1099511628211);
         ti = wrapping_add(ti, 1);
     }}
-    h = mix_u64(h, d1.out.frames);
-    h = mix_u64(h, d1.out.padding);
-    let s1 = stream_for(in d1.out, 1);
+    h = mix_u64(h, d1.r#out.frames);
+    h = mix_u64(h, d1.r#out.padding);
+    let s1 = stream_for(in d1.r#out, 1);
     h = mix_bytes(h, in s1.as_slice());
-    h = mix_u64(h, d2.out.frames);
-    h = mix_u64(h, d2.out.syncs);
-    let s2 = stream_for(in d2.out, 1);
+    h = mix_u64(h, d2.r#out.frames);
+    h = mix_u64(h, d2.r#out.syncs);
+    let s2 = stream_for(in d2.r#out, 1);
     h = mix_bytes(h, in s2.as_slice());
     h = mix_bool(h, no_sync_err);
     h = mix_bool(h, partial_err);
@@ -1394,12 +1394,12 @@ fn shard_arena_cow_checkpoint_delta_and_blake3_match_rust() {
 }};
 use @vesper/chrono::ring::{{RecorderConfig, new_recorder}};
 {FNV_PREAMBLE}
-fn push_str_bytes(inout out: ChunkSeq[u8], in s: Str) {{
+fn push_str_bytes(inout r#out: ChunkSeq[u8], in s: Str) {{
     let b = s.as_bytes();
     let mut i: u64 = 0;
     loop {{
         if i >= b.len() {{ break; }}
-        out.push(match b.try_get(i) {{ Option::Some(v) => v, Option::None => 0 }});
+        r#out.push(match b.try_get(i) {{ Option::Some(v) => v, Option::None => 0 }});
         i = wrapping_add(i, 1);
     }}
 }}
@@ -1555,12 +1555,12 @@ use @vesper/chrono::ring::{{
     capture_snapshot, new_recorder, record_effect, record_inout_write, small_config,
 }};
 {FNV_PREAMBLE}
-fn push_str_bytes(inout out: ChunkSeq[u8], in s: Str) {{
+fn push_str_bytes(inout r#out: ChunkSeq[u8], in s: Str) {{
     let b = s.as_bytes();
     let mut i: u64 = 0;
     loop {{
         if i >= b.len() {{ break; }}
-        out.push(match b.try_get(i) {{ Option::Some(v) => v, Option::None => 0 }});
+        r#out.push(match b.try_get(i) {{ Option::Some(v) => v, Option::None => 0 }});
         i = wrapping_add(i, 1);
     }}
 }}
@@ -1685,12 +1685,12 @@ fn activation_checkpoint_encode_decode_and_blake3_match_rust() {
     default_checkpoint_limits, encode_checkpoint,
 }};
 {FNV_PREAMBLE}
-fn push_str_bytes(inout out: ChunkSeq[u8], in s: Str) {{
+fn push_str_bytes(inout r#out: ChunkSeq[u8], in s: Str) {{
     let b = s.as_bytes();
     let mut i: u64 = 0;
     loop {{
         if i >= b.len() {{ break; }}
-        out.push(match b.try_get(i) {{ Option::Some(v) => v, Option::None => 0 }});
+        r#out.push(match b.try_get(i) {{ Option::Some(v) => v, Option::None => 0 }});
         i = wrapping_add(i, 1);
     }}
 }}

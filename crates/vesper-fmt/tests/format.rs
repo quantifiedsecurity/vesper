@@ -1049,7 +1049,7 @@ fn a_calls_one_argument_stays_on_its_line_and_breaks_inside_like_rustfmt() {
     assert_eq!(
         verify(
             "fn f(){rows.push(Row{name:first_long_field_value,width:second_long_field_value,kind:kind_value});\
-             out.push(combine_the_values(first_long_argument_value,second_long_argument_value,third_value));\
+             r#out.push(combine_the_values(first_long_argument_value,second_long_argument_value,third_value));\
              let n=widen(match lookup(table,key){Option::Some(v)=>v,Option::None=>0,});}"
         ),
         "fn f() {
@@ -1058,7 +1058,7 @@ fn a_calls_one_argument_stays_on_its_line_and_breaks_inside_like_rustfmt() {
         width: second_long_field_value,
         kind: kind_value
     });
-    out.push(combine_the_values(
+    r#out.push(combine_the_values(
         first_long_argument_value,
         second_long_argument_value,
         third_value
@@ -1092,20 +1092,20 @@ fn g() -> u64 {
     // break as before.
     assert_eq!(
         verify(
-            "fn f(){out.push(a,Row{name:first_long_field_value,width:second_long_field_value,kind:kind_value});\
-             out.push(lookup(first_long_argument_value,second_long_argument_value,third_value_names).value);\
-             out.push(Row{name:first_long_field_value,width:second_long_field_value,kind:k},);\
+            "fn f(){r#out.push(a,Row{name:first_long_field_value,width:second_long_field_value,kind:kind_value});\
+             r#out.push(lookup(first_long_argument_value,second_long_argument_value,third_value_names).value);\
+             r#out.push(Row{name:first_long_field_value,width:second_long_field_value,kind:k},);\
              if a{if b{if c{if d{the_outer_function_with_a_long_name(the_inner_function_with_a_longer_name_too_xy(first,second));}}}}}"
         ),
         "fn f() {
-    out.push(
+    r#out.push(
         a,
         Row { name: first_long_field_value, width: second_long_field_value, kind: kind_value }
     );
-    out.push(
+    r#out.push(
         lookup(first_long_argument_value, second_long_argument_value, third_value_names).value
     );
-    out.push(
+    r#out.push(
         Row { name: first_long_field_value, width: second_long_field_value, kind: k },
     );
     if a {

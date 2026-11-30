@@ -212,7 +212,7 @@ fn f(inout s: ChunkSeq[u64]) { put(inout s, { s.clear(); 1 }); }",
         // port-p3b-warp.md side note: the inner `inout` loan of a nested
         // call is a write of the reserved place.
         (
-            "fn w8(inout out: ChunkSeq[u64], at: u64, v: u64) -> u64 { out.push(v); wrapping_add(at, 1) }
+            "fn w8(inout r#out: ChunkSeq[u64], at: u64, v: u64) -> u64 { r#out.push(v); wrapping_add(at, 1) }
 fn f(inout o: ChunkSeq[u64]) -> u64 { w8(inout o, w8(inout o, 0, 1), 2) }",
             "E0301",
             "conflicts with active argument loan",

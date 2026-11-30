@@ -44,18 +44,18 @@ fn blake3_main(iters: u64) -> String {
 fn main() -> u64 {{
     let mut cv: ChunkSeq[u32] = ChunkSeq::with_capacity[u32](8);
     let mut m: ChunkSeq[u32] = ChunkSeq::with_capacity[u32](16);
-    let mut out: ChunkSeq[u32] = ChunkSeq::with_capacity[u32](16);
+    let mut r#out: ChunkSeq[u32] = ChunkSeq::with_capacity[u32](16);
     cv.resize(8, 1);
     m.resize(16, 7);
-    out.resize(16, 0);
+    r#out.resize(16, 0);
     let mut i: u64 = 0;
     loop {{
         if i >= {iters} {{ break; }}
-        compress(in cv.as_slice(), in m.as_slice(), i, 64, 11, inout out.as_slice_mut());
-        cv.try_copy_from(0, in out[0..8]);
+        compress(in cv.as_slice(), in m.as_slice(), i, 64, 11, inout r#out.as_slice_mut());
+        cv.try_copy_from(0, in r#out[0..8]);
         i = wrapping_add(i, 1);
     }}
-    match out.try_get(3) {{ Option::Some(x) => wrapping_u64(x), Option::None => 0 }}
+    match r#out.try_get(3) {{ Option::Some(x) => wrapping_u64(x), Option::None => 0 }}
 }}
 "
     )
@@ -71,7 +71,7 @@ fn blake3_source(spill: bool, iters: u64) -> String {
         Option::None => 0,
     }
 }
-pub fn compress(in cv: Slice[u32], in m: Slice[u32], counter: u64, block_len: u32, flags: u32, inout out: Slice[u32]) {
+pub fn compress(in cv: Slice[u32], in m: Slice[u32], counter: u64, block_len: u32, flags: u32, inout r#out: Slice[u32]) {
 ",
     );
     for i in 0..8 {

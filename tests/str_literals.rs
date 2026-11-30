@@ -54,11 +54,11 @@ fn main() -> u64 {
     let w = ".ves".as_bytes();
     let n = name(3);
     let t = "héllo".as_str();
-    let mut out = String::new();
+    let mut r#out = String::new();
     for k in 0..5 {
-        out.push_str(name(wrapping_u8(k)));
+        r#out.push_str(name(wrapping_u8(k)));
     }
-    let mut h: u64 = out.len();
+    let mut h: u64 = r#out.len();
     h = wrapping_add(wrapping_mul(h, 1000), w.len());
     h = wrapping_add(wrapping_mul(h, 1000), wrapping_add(n.len(), count(name(4))));
     h = wrapping_add(wrapping_mul(h, 1000), t.len());

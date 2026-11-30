@@ -124,7 +124,7 @@ copy struct Q {
     n: u64,
     f: Rec,
     o: Option[u64],
-    out: Outer,
+    r#out: Outer,
     s: Shape,
     p: Outer
 }
@@ -136,18 +136,18 @@ fn set_all(inout q: Q, a: u64, b: u64, c: u64, depth: u64) {
     }
     q.f = Rec { a: a, b: b, c: c };
     q.o = Option::Some(wrapping_add(a, b));
-    q.out = Outer { inner: Inner { x: c, y: a }, k: b };
+    q.r#out = Outer { inner: Inner { x: c, y: a }, k: b };
     q.s = Shape::Box(a, b, c);
 }
 
 fn swap_scalars(inout q: Q) {
     q.f = Rec { a: q.f.c, b: q.f.a, c: q.f.b };
-    q.out = Outer { inner: Inner { x: q.out.inner.y, y: q.out.inner.x }, k: q.out.k };
+    q.r#out = Outer { inner: Inner { x: q.r#out.inner.y, y: q.r#out.inner.x }, k: q.r#out.k };
 }
 
 fn swap_aggregates(inout q: Q) {
-    q.p = Outer { inner: q.out.inner, k: q.p.k };
-    q.out = Outer { inner: Inner { x: q.out.k, y: q.out.inner.x }, k: q.out.inner.y };
+    q.p = Outer { inner: q.r#out.inner, k: q.p.k };
+    q.r#out = Outer { inner: Inner { x: q.r#out.k, y: q.r#out.inner.x }, k: q.r#out.inner.y };
 }
 
 fn score(q: Q) -> u64 {
@@ -160,9 +160,9 @@ fn score(q: Q) -> u64 {
         Shape::Box(a, b, c) => wrapping_add(wrapping_mul(a, 7), wrapping_add(wrapping_mul(b, 11), c))
     };
     let f = wrapping_add(wrapping_mul(q.f.a, 3), wrapping_add(wrapping_mul(q.f.b, 5), wrapping_mul(q.f.c, 13)));
-    let out = wrapping_add(wrapping_mul(q.out.inner.x, 17), wrapping_add(wrapping_mul(q.out.inner.y, 19), wrapping_mul(q.out.k, 23)));
+    let r#out = wrapping_add(wrapping_mul(q.r#out.inner.x, 17), wrapping_add(wrapping_mul(q.r#out.inner.y, 19), wrapping_mul(q.r#out.k, 23)));
     let p = wrapping_add(wrapping_mul(q.p.inner.x, 29), wrapping_add(wrapping_mul(q.p.inner.y, 31), wrapping_mul(q.p.k, 37)));
-    wrapping_add(wrapping_add(o, s), wrapping_add(f, wrapping_add(out, p)))
+    wrapping_add(wrapping_add(o, s), wrapping_add(f, wrapping_add(r#out, p)))
 }
 
 fn main() -> u64 {
@@ -170,7 +170,7 @@ fn main() -> u64 {
         n: 1,
         f: Rec { a: 0, b: 0, c: 0 },
         o: Option::None,
-        out: Outer { inner: Inner { x: 0, y: 0 }, k: 0 },
+        r#out: Outer { inner: Inner { x: 0, y: 0 }, k: 0 },
         s: Shape::Dot(4),
         p: Outer { inner: Inner { x: 1, y: 2 }, k: 3 }
     };
@@ -218,7 +218,7 @@ copy struct Outer {
 copy struct Q {
     f: Rec,
     o: Option[u64],
-    out: Outer,
+    r#out: Outer,
     p: Outer
 }
 
@@ -229,7 +229,7 @@ fn placed(inout q: Q, a: u64, b: u64, c: u64, d: u64, e: u64, depth: u64) {
     }
     q.f = Rec { a: a, b: b, c: c };
     q.o = Option::Some(d);
-    q.out = Outer { inner: Inner { x: e, y: a }, k: b };
+    q.r#out = Outer { inner: Inner { x: e, y: a }, k: b };
 }
 
 fn kept(inout q: Q, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, depth: u64) {
@@ -237,11 +237,11 @@ fn kept(inout q: Q, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, depth: u64) 
         kept(inout q, a, b, c, d, e, f, wrapping_sub(depth, 1));
         return;
     }
-    q.p = Outer { inner: q.out.inner, k: wrapping_add(q.p.k, a) };
+    q.p = Outer { inner: q.r#out.inner, k: wrapping_add(q.p.k, a) };
 }
 
 fn main() -> u64 {
-    let mut q = Q { f: Rec { a: 0, b: 0, c: 0 }, o: Option::None, out: Outer { inner: Inner { x: 0, y: 0 }, k: 0 }, p: Outer { inner: Inner { x: 1, y: 2 }, k: 3 } };
+    let mut q = Q { f: Rec { a: 0, b: 0, c: 0 }, o: Option::None, r#out: Outer { inner: Inner { x: 0, y: 0 }, k: 0 }, p: Outer { inner: Inner { x: 1, y: 2 }, k: 3 } };
     placed(inout q, 1, 2, 3, 4, 5, 1);
     kept(inout q, 1, 2, 3, 4, 5, 6, 1);
     wrapping_add(q.p.inner.x, q.f.c)

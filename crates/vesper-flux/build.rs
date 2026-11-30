@@ -40,8 +40,8 @@ const DIVERGENT: &[(&str, &str, &str)] = &[
     // consolidate: zero sums are kept.
     (
         "consolidate",
-        "        if !acc_is_zero(acc) {\n            if !acc_fits(acc) {\n                overflow = true;\n            }\n            push_row(inout out, in cells, fat, width);",
-        "        if true {\n            if !acc_fits(acc) {\n                overflow = true;\n            }\n            push_row(inout out, in cells, fat, width);",
+        "        if !acc_is_zero(acc) {\n            if !acc_fits(acc) {\n                overflow = true;\n            }\n            push_row(inout r#out, in cells, fat, width);",
+        "        if true {\n            if !acc_fits(acc) {\n                overflow = true;\n            }\n            push_row(inout r#out, in cells, fat, width);",
     ),
     // join: the join product limit is off by one.
     (

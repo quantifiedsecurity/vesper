@@ -173,23 +173,23 @@ fn name(in stem: Str, i: u64, in ext: Str) -> String {
 fn one(i: u64) -> u64 eff [Ffi[StdFs], Fail[IoError]] {
     let src = read_string(name("input", i, ".ves"));
     let t = parse_tables(src);
-    let mut out = ChunkSeq::new[u8]();
+    let mut r#out = ChunkSeq::new[u8]();
     for j in 0..t.len() {
         match t.try_get(j) {
             Option::Some(w) => {
-                out.push(wrapping_u8(w & 255));
-                out.push(wrapping_u8((w >> 8) & 255));
-                out.push(wrapping_u8((w >> 16) & 255));
-                out.push(wrapping_u8((w >> 24) & 255));
-                out.push(wrapping_u8((w >> 32) & 255));
-                out.push(wrapping_u8((w >> 40) & 255));
-                out.push(wrapping_u8((w >> 48) & 255));
-                out.push(wrapping_u8((w >> 56) & 255));
+                r#out.push(wrapping_u8(w & 255));
+                r#out.push(wrapping_u8((w >> 8) & 255));
+                r#out.push(wrapping_u8((w >> 16) & 255));
+                r#out.push(wrapping_u8((w >> 24) & 255));
+                r#out.push(wrapping_u8((w >> 32) & 255));
+                r#out.push(wrapping_u8((w >> 40) & 255));
+                r#out.push(wrapping_u8((w >> 48) & 255));
+                r#out.push(wrapping_u8((w >> 56) & 255));
             },
             Option::None => {},
         }
     }
-    write(name("output", i, ".bin"), out.as_slice());
+    write(name("output", i, ".bin"), r#out.as_slice());
     t.len()
 }
 

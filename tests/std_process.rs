@@ -53,8 +53,8 @@ pub fn shell() -> u64 eff [Ffi[StdProcess]] {
         arg(inout c, in "first argument");
         env(inout c, in "VESPER_STD_X", in "x value");
         cwd(inout c, in "@DIR@");
-        let out = output(c);
-        mix(mix(status_word(out.status), hash(in out.stdout.as_slice())), hash(in out.stderr.as_slice()))
+        let r#out = output(c);
+        mix(mix(status_word(r#out.status), hash(in r#out.stdout.as_slice())), hash(in r#out.stderr.as_slice()))
     } with {
         return v => v,
         raise(e, _) => code(e),
@@ -96,8 +96,8 @@ pub fn missing() -> u64 eff [Ffi[StdProcess]] {
     };
     let b = handle Fail[IoError] in {
         let d = command(in "vesper-std-no-such-program-on-path");
-        let out = output(d);
-        status_word(out.status)
+        let r#out = output(d);
+        status_word(r#out.status)
     } with {
         return v => v,
         raise(e, _) => code(e),
@@ -654,8 +654,8 @@ pub fn win_shell() -> u64 eff [Ffi[StdProcess]] {
         arg(inout c, in "echo %VESPER_STD_X% & cd & exit /b 3");
         env(inout c, in "VESPER_STD_X", in "xvalue");
         cwd(inout c, in "@DIR@");
-        let out = output(c);
-        mix(status_word(out.status), hash(in out.stdout.as_slice()))
+        let r#out = output(c);
+        mix(status_word(r#out.status), hash(in r#out.stdout.as_slice()))
     } with {
         return v => v,
         raise(e, _) => code(e),
