@@ -5,4 +5,5 @@
 pub(crate) mod gguf;
 pub(crate) mod json;
 pub(crate) mod llama;
+pub(crate) mod shape;
 pub(crate) mod tokenizer;

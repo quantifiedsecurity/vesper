@@ -5,17 +5,17 @@
 
 use std::collections::BTreeMap;
 
-use crate::{valid_name, Error};
+use crate::{Error, valid_name};
 
 pub type Environment = BTreeMap<String, u64>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct DimId(usize, u64);
+pub struct DimId(pub(crate) usize, pub(crate) u64);
 
 #[derive(Clone, Debug)]
-// The port-backed build reads the flat tables instead (see `Flat`).
-#[cfg_attr(feature = "vesper-port", allow(dead_code))]
-enum Expr {
+// The port build reads the flat tables instead (see `Flat`).
+#[cfg_attr(vesper_port, allow(dead_code))]
+pub(crate) enum Expr {
     Const(u64),
     Symbol(String),
     Mul(DimId, DimId),
@@ -23,19 +23,41 @@ enum Expr {
 
 #[derive(Debug)]
 pub struct Dimensions {
-    owner: u64,
-    nodes: Vec<(Expr, usize)>,
+    pub(crate) owner: u64,
+    pub(crate) nodes: Vec<(Expr, usize)>,
     max_nodes: usize,
     max_depth: usize,
-    max_factors: usize,
-    #[cfg(feature = "vesper-port")]
+    pub(crate) max_factors: usize,
+    #[cfg(vesper_port)]
     flat: Flat,
+    /// The port's work tables, kept between calls: `normalize` leaves `work`
+    /// all zero.
+    #[cfg(vesper_port)]
+    scratch: std::sync::Mutex<Scratch>,
+}
+
+/// Words of work per node in `Scratch::work`.
+#[cfg(vesper_port)]
+const WORK_WORDS_PER_NODE: usize = 4;
+/// Words of walk stack per node in `Scratch::stack`, and the slack beyond.
+#[cfg(vesper_port)]
+const STACK_WORDS_PER_NODE: usize = 3;
+#[cfg(vesper_port)]
+const STACK_SLACK_WORDS: usize = 4;
+
+/// The port's scratch tables, each as long as the arena has nodes.
+#[cfg(vesper_port)]
+#[derive(Debug, Default)]
+struct Scratch {
+    work: Vec<u64>,
+    order: Vec<u64>,
+    stack: Vec<u64>,
 }
 
 /// The port-backed build's copy of the arena, as `vesper/src/shape.ves`
 /// reads it: three words per node (kind, then the constant, the symbol's
 /// index, or the factor nodes), and each symbol name's index.
-#[cfg(feature = "vesper-port")]
+#[cfg(vesper_port)]
 #[derive(Debug, Default)]
 struct Flat {
     nodes: Vec<u64>,
@@ -145,8 +167,10 @@ impl Dimensions {
             max_nodes,
             max_depth,
             max_factors,
-            #[cfg(feature = "vesper-port")]
+            #[cfg(vesper_port)]
             flat: Flat::default(),
+            #[cfg(vesper_port)]
+            scratch: std::sync::Mutex::default(),
         })
     }
 
@@ -155,7 +179,7 @@ impl Dimensions {
             return Err(Error::Limit("dimension nodes/depth"));
         }
         let id = DimId(self.nodes.len(), self.owner);
-        #[cfg(feature = "vesper-port")]
+        #[cfg(vesper_port)]
         {
             let flat = &mut self.flat;
             let words = match &expr {
@@ -192,88 +216,25 @@ impl Dimensions {
         self.insert(Expr::Mul(a, b), da.max(db) + 1)
     }
 
-    #[cfg(not(feature = "vesper-port"))]
+    #[cfg(not(vesper_port))]
     pub fn normalize(&self, id: DimId, env: &Environment) -> Result<CanonicalDim, Error> {
-        if id.1 != self.owner || id.0 >= self.nodes.len() {
-            return Err(Error::InvalidId);
-        }
-        // Evaluate each DAG node once. Unreachable expressions cannot reject a
-        // requested expression, but are never recursively traversed.
-        let mut needed = vec![false; id.0 + 1];
-        needed[id.0] = true;
-        for i in (0..=id.0).rev() {
-            if needed[i] {
-                if let Expr::Mul(a, b) = self.nodes[i].0 {
-                    needed[a.0] = true;
-                    needed[b.0] = true;
-                }
-            }
-        }
-        let mut out: Vec<Option<CanonicalDim>> = vec![None; id.0 + 1];
-        for i in 0..=id.0 {
-            if !needed[i] {
-                continue;
-            }
-            let value = match &self.nodes[i].0 {
-                Expr::Const(n) => CanonicalDim {
-                    coefficient: *n,
-                    symbols: vec![],
-                },
-                Expr::Symbol(s) => match env.get(s) {
-                    Some(n) => CanonicalDim {
-                        coefficient: *n,
-                        symbols: vec![],
-                    },
-                    None => CanonicalDim {
-                        coefficient: 1,
-                        symbols: vec![s.clone()],
-                    },
-                },
-                Expr::Mul(a, b) => {
-                    let a = out[a.0].as_ref().ok_or(Error::InvalidId)?;
-                    let b = out[b.0].as_ref().ok_or(Error::InvalidId)?;
-                    let coefficient = a
-                        .coefficient
-                        .checked_mul(b.coefficient)
-                        .ok_or(Error::Overflow)?;
-                    let count = a
-                        .symbols
-                        .len()
-                        .checked_add(b.symbols.len())
-                        .ok_or(Error::Overflow)?;
-                    if count > self.max_factors {
-                        return Err(Error::Limit("symbol factors"));
-                    }
-                    let mut symbols = a.symbols.clone();
-                    symbols.extend(b.symbols.iter().cloned());
-                    symbols.sort();
-                    // Keep zero's symbolic factors: binding can still make a
-                    // nested subexpression overflow. Do not erase that domain.
-                    CanonicalDim {
-                        coefficient,
-                        symbols,
-                    }
-                }
-            };
-            out[i] = Some(value);
-        }
-        out[id.0].take().ok_or(Error::InvalidId)
+        crate::engine::shape::normalize(self, id, env)
     }
 
     /// The port-backed build: `vesper/src/shape.ves` counts each node's
     /// factors instead of listing them, and returns the factors as ranks in
     /// name order, which one ordered pass over the names and `env` gives.
-    #[cfg(feature = "vesper-port")]
+    #[cfg(vesper_port)]
     pub fn normalize(&self, id: DimId, env: &Environment) -> Result<CanonicalDim, Error> {
         if id.1 != self.owner || id.0 >= self.nodes.len() {
             return Err(Error::InvalidId);
         }
         let symbols = self.flat.names.len();
-        // One zeroed buffer: bindings, ranks, work words and the result.
-        let mut words = vec![0u64; 3 * symbols + 4 * (id.0 + 1) + 2 + self.max_factors];
+        let nodes = id.0 + 1;
+        // One zeroed buffer: bindings, ranks and the result.
+        let mut words = vec![0u64; 3 * symbols + 2 + self.max_factors];
         let (bound, rest) = words.split_at_mut(2 * symbols);
-        let (ranks, rest) = rest.split_at_mut(symbols);
-        let (work, out) = rest.split_at_mut(4 * (id.0 + 1));
+        let (ranks, out) = rest.split_at_mut(symbols);
         let mut by_rank = Vec::with_capacity(symbols);
         let mut bindings = env.iter().peekable();
         for (rank, (name, &index)) in self.flat.names.iter().enumerate() {
@@ -289,15 +250,30 @@ impl Dimensions {
             ranks[index] = rank as u64;
             by_rank.push(name);
         }
+        let mut guard = self
+            .scratch
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let scratch = &mut *guard;
+        if scratch.work.len() < WORK_WORDS_PER_NODE * nodes {
+            scratch.work.resize(WORK_WORDS_PER_NODE * nodes, 0);
+            scratch.order.resize(nodes, 0);
+            scratch
+                .stack
+                .resize(STACK_WORDS_PER_NODE * nodes + STACK_SLACK_WORDS, 0);
+        }
         let code = crate::port::must(crate::port::binding::shape_normalize(
-            &self.flat.nodes[..3 * (id.0 + 1)],
+            &self.flat.nodes[..3 * nodes],
             id.0 as u64,
             bound,
             ranks,
             self.max_factors as u64,
-            work,
+            &mut scratch.work,
+            &mut scratch.order,
+            &mut scratch.stack,
             out,
         ));
+        drop(guard);
         match code {
             0 => Ok(CanonicalDim {
                 coefficient: out[0],
