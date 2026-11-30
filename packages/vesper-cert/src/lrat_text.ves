@@ -1,12 +1,16 @@
-// Strict, bounded text decoder for the RUP-only LRAT subset. It accepts
-// addition records: ID signed-literals 0 positive-hint-IDs 0. Deletions,
-// RAT hints and comments are rejected. All decoded steps are checked by
-// check_lrat_rup against the caller-supplied original CNF.
+// Strict, bounded text LRAT decoders. Addition records
+// have the form ID signed-literals 0 positive-hint-IDs 0; deletion records
+// are ID d clause-IDs 0. The fast RUP path rejects RAT hints; the mixed path
+// accepts RAT target hints. Both accept comments between records. Deletions are
+// enforced while reading hints; the final RUP replay may retain deleted
+// clauses because each addition was justified using only live premises.
 use self::check_lrat_rup;
+use self::live::{Records, RUP, RAT, DELETE, RUP_OR_PURE_RAT};
 
 const MAX_BYTES: u64 = 16777216;
 const MAX_STEPS: u64 = 1048576;
 const MAX_LITERAL_VARIABLE: u64 = 9223372036854775807;
+const MAX_EXPANDED_HINTS: u64 = 16777216;
 const ASCII_ZERO: u8 = 48;
 const ASCII_NINE: u8 = 57;
 const ASCII_MINUS: u8 = 45;
@@ -14,6 +18,8 @@ const ASCII_SPACE: u8 = 32;
 const ASCII_TAB: u8 = 9;
 const ASCII_LF: u8 = 10;
 const ASCII_CR: u8 = 13;
+const ASCII_DELETE: u8 = 100;
+const ASCII_COMMENT: u8 = 99;
 const DECIMAL_BASE: u64 = 10;
 
 struct Token {
@@ -34,6 +40,19 @@ fn skip_space(in text: Slice[u8], from: u64) -> u64 {
         pos = wrapping_add(pos, 1);
     }
     pos
+}
+
+fn skip_records(in text: Slice[u8], from: u64) -> u64 {
+    let mut pos = from;
+    loop {
+        pos = skip_space(in text, pos);
+        if pos >= text.len() || byte(in text, pos) != ASCII_COMMENT {
+            return pos;
+        }
+        while pos < text.len() && byte(in text, pos) != ASCII_LF {
+            pos = wrapping_add(pos, 1);
+        }
+    }
 }
 
 fn token(in text: Slice[u8], from: u64) -> Option[Token] {
@@ -69,12 +88,30 @@ fn token(in text: Slice[u8], from: u64) -> Option[Token] {
     Option::Some(Token { value: value, negative: negative, next: pos })
 }
 
-pub fn check(
+fn find(in ids: ChunkSeq[u64], target: u64) -> u64 {
+    let mut low: u64 = 0;
+    let mut high = ids.len();
+    while low < high {
+        let mid = wrapping_add(low, wrapping_sub(high, low) / 2);
+        if ids.try_get(mid).unwrap_or(0) < target {
+            low = wrapping_add(mid, 1);
+        } else {
+            high = mid;
+        }
+    }
+    if low < ids.len() && ids.try_get(low).unwrap_or(0) == target {
+        low
+    } else {
+        ids.len()
+    }
+}
+
+pub fn check_rup(
     in input_literals: ChunkSeq[u64],
     in input_offsets: ChunkSeq[u64],
     in text: Slice[u8]
 ) -> bool {
-    if text.len() > MAX_BYTES {
+    if text.len() > MAX_BYTES || input_offsets.len() == 0 {
         return false;
     }
     let mut proof = ChunkSeq::new[u64]();
@@ -82,16 +119,21 @@ pub fn check(
     let mut ids = ChunkSeq::new[u64]();
     let mut hints = ChunkSeq::new[u64]();
     let mut hint_offsets = ChunkSeq::new[u64]();
+    let mut known = ChunkSeq::new[u64]();
+    let mut active = ChunkSeq::new[bool]();
+    let original_count = wrapping_sub(input_offsets.len(), 1);
+    for i in 0..original_count {
+        known.push(wrapping_add(i, 1));
+        active.push(true);
+    }
+    let mut previous = original_count;
     proof_offsets.push(0);
     hint_offsets.push(0);
     let mut pos: u64 = 0;
     loop {
-        pos = skip_space(in text, pos);
+        pos = skip_records(in text, pos);
         if pos == text.len() {
             break;
-        }
-        if ids.len() >= MAX_STEPS {
-            return false;
         }
         let id = match token(in text, pos) {
             Option::Some(v) => v,
@@ -100,8 +142,37 @@ pub fn check(
         if id.negative || id.value == 0 {
             return false;
         }
-        ids.push(id.value);
         pos = id.next;
+        let next = skip_space(in text, pos);
+        if next < text.len() && byte(in text, next) == ASCII_DELETE {
+            pos = wrapping_add(next, 1);
+            if pos < text.len() && !whitespace(byte(in text, pos)) {
+                return false;
+            }
+            loop {
+                let deleted = match token(in text, pos) {
+                    Option::Some(value) => value,
+                    Option::None => return false,
+                };
+                pos = deleted.next;
+                if deleted.negative {
+                    return false;
+                }
+                if deleted.value == 0 {
+                    break;
+                }
+                let index = find(in known, deleted.value);
+                if index == known.len() || !active.try_get(index).unwrap_or(false) {
+                    return false;
+                }
+                let ok = active.try_set(index, false);
+            }
+            continue;
+        }
+        if ids.len() >= MAX_STEPS || id.value <= previous {
+            return false;
+        }
+        ids.push(id.value);
         loop {
             let lit = match token(in text, pos) {
                 Option::Some(v) => v,
@@ -139,9 +210,16 @@ pub fn check(
             if hint.value == 0 {
                 break;
             }
+            let index = find(in known, hint.value);
+            if index == known.len() || !active.try_get(index).unwrap_or(false) {
+                return false;
+            }
             hints.push(hint.value);
         }
         hint_offsets.push(hints.len());
+        known.push(id.value);
+        active.push(true);
+        previous = id.value;
     }
     check_lrat_rup(
         in input_literals,
@@ -154,7 +232,296 @@ pub fn check(
     )
 }
 
+// Use the fast RUP path when possible and the mixed checker for RAT records.
+pub fn check(
+    in input_literals: ChunkSeq[u64],
+    in input_offsets: ChunkSeq[u64],
+    in text: Slice[u8]
+) -> bool {
+    check_rup(in input_literals, in input_offsets, in text)
+        || check_mixed(in input_literals, in input_offsets, in text)
+}
+
+// Decode mixed RUP/RAT LRAT records, including live deletions. Negative hint
+// IDs introduce RAT targets; positive hints before the first target are
+// prepended to each target's proof. A RAT addition uses its first literal as
+// pivot. Without target markers, a nonempty addition may be a RUP step or a
+// pure-pivot RAT candidate with a valid nonconflicting unit-propagation prefix.
+pub fn check_mixed(
+    in input_literals: ChunkSeq[u64],
+    in input_offsets: ChunkSeq[u64],
+    in text: Slice[u8]
+) -> bool {
+    if text.len() > MAX_BYTES {
+        return false;
+    }
+    let mut records = Records {
+        kinds: ChunkSeq::new[u64](),
+        ids: ChunkSeq::new[u64](),
+        pivots: ChunkSeq::new[u64](),
+        clauses: ChunkSeq::new[u64](),
+        clause_offsets: ChunkSeq::new[u64](),
+        targets: ChunkSeq::new[u64](),
+        target_offsets: ChunkSeq::new[u64](),
+        rup_hints: ChunkSeq::new[u64](),
+        rup_offsets: ChunkSeq::new[u64](),
+        rat_hints: ChunkSeq::new[u64](),
+        rat_offsets: ChunkSeq::new[u64]()
+    };
+    records.clause_offsets.push(0);
+    records.target_offsets.push(0);
+    records.rup_offsets.push(0);
+    records.rat_offsets.push(0);
+    let mut pos: u64 = 0;
+    loop {
+        pos = skip_records(in text, pos);
+        if pos == text.len() {
+            break;
+        }
+        if records.kinds.len() >= MAX_STEPS {
+            return false;
+        }
+        let id = match token(in text, pos) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        if id.negative || id.value == 0 {
+            return false;
+        }
+        pos = id.next;
+        let next = skip_space(in text, pos);
+        if next < text.len() && byte(in text, next) == ASCII_DELETE {
+            pos = wrapping_add(next, 1);
+            if pos < text.len() && !whitespace(byte(in text, pos)) {
+                return false;
+            }
+            loop {
+                let deleted = match token(in text, pos) {
+                    Option::Some(value) => value,
+                    Option::None => return false,
+                };
+                pos = deleted.next;
+                if deleted.negative {
+                    return false;
+                }
+                if deleted.value == 0 {
+                    break;
+                }
+                records.clauses.push(deleted.value);
+            }
+            records.kinds.push(DELETE);
+            records.ids.push(0);
+            records.pivots.push(0);
+            records.clause_offsets.push(records.clauses.len());
+            records.target_offsets.push(records.targets.len());
+            records.rup_offsets.push(records.rup_hints.len());
+            continue;
+        }
+        let clause_start = records.clauses.len();
+        loop {
+            let lit = match token(in text, pos) {
+                Option::Some(value) => value,
+                Option::None => return false,
+            };
+            pos = lit.next;
+            if lit.value == 0 {
+                if lit.negative {
+                    return false;
+                }
+                break;
+            }
+            if lit.value > MAX_LITERAL_VARIABLE {
+                return false;
+            }
+            let encoded = wrapping_mul(lit.value, 2);
+            records.clauses.push(
+                if lit.negative {
+                    wrapping_add(encoded, 1)
+                } else {
+                    encoded
+                }
+            );
+        }
+        records.clause_offsets.push(records.clauses.len());
+        let mut prefix = ChunkSeq::new[u64]();
+        let mut is_rat = false;
+        loop {
+            let hint = match token(in text, pos) {
+                Option::Some(value) => value,
+                Option::None => return false,
+            };
+            pos = hint.next;
+            if hint.value == 0 {
+                if hint.negative {
+                    return false;
+                }
+                break;
+            }
+            if hint.negative {
+                if is_rat {
+                    records.rat_offsets.push(records.rat_hints.len());
+                }
+                is_rat = true;
+                records.targets.push(hint.value);
+                let expanded = match checked_add_u64(records.rat_hints.len(), prefix.len()) {
+                    Option::Some(value) => value,
+                    Option::None => return false,
+                };
+                if expanded > MAX_EXPANDED_HINTS {
+                    return false;
+                }
+                records.rat_hints.extend(in prefix.as_slice());
+            } else if is_rat {
+                if records.rat_hints.len() >= MAX_EXPANDED_HINTS {
+                    return false;
+                }
+                records.rat_hints.push(hint.value);
+            } else {
+                prefix.push(hint.value);
+            }
+        }
+        if is_rat {
+            if clause_start == records.clauses.len() {
+                return false;
+            }
+            records.kinds.push(RAT);
+            records.pivots.push(records.clauses.try_get(clause_start).unwrap_or(0));
+            records.rat_offsets.push(records.rat_hints.len());
+        } else if clause_start != records.clauses.len() {
+            records.kinds.push(RUP_OR_PURE_RAT);
+            records.pivots.push(records.clauses.try_get(clause_start).unwrap_or(0));
+            records.rup_hints.extend(in prefix.as_slice());
+        } else {
+            records.kinds.push(RUP);
+            records.pivots.push(0);
+            records.rup_hints.extend(in prefix.as_slice());
+        }
+        records.ids.push(id.value);
+        records.target_offsets.push(records.targets.len());
+        records.rup_offsets.push(records.rup_hints.len());
+    }
+    self::live::check(in input_literals, in input_offsets, in records)
+}
+
 test {
+    fn test_rat_multiple_targets() -> bool {
+        // (!p or q), (!p or r), q, r, s, !s.
+        let mut input = ChunkSeq::new[u64]();
+        input.push(3);
+        input.push(4);
+        input.push(3);
+        input.push(6);
+        input.push(4);
+        input.push(6);
+        input.push(8);
+        input.push(9);
+        let mut offsets = ChunkSeq::new[u64]();
+        offsets.push(0);
+        offsets.push(2);
+        offsets.push(4);
+        offsets.push(5);
+        offsets.push(6);
+        offsets.push(7);
+        offsets.push(8);
+        if !check(in input, in offsets, in "7 1 0 -1 3 -2 4 0\n8 0 5 6 0\n".as_bytes()) {
+            return false;
+        }
+        if !check(
+            in input,
+            in offsets,
+            in "c input proof\n7 1 0 -1 3 -2 4 0\nc next\n8 0 5 6 0\nc done".as_bytes()
+        ) {
+            return false;
+        }
+        if check(in input, in offsets, in "7 1 0 -1 3 0\n8 0 5 6 0\n".as_bytes()) {
+            return false;
+        }
+        ! check(in input, in offsets, in "7 1 0 -2 4 -1 3 0\n8 0 5 6 0\n".as_bytes())
+    }
+
+    fn test_mixed_rat_text_and_deleted_premises() -> bool {
+        let mut input = ChunkSeq::new[u64]();
+        input.push(3);
+        input.push(4);
+        input.push(4);
+        input.push(6);
+        input.push(7);
+        let mut offsets = ChunkSeq::new[u64]();
+        offsets.push(0);
+        offsets.push(2);
+        offsets.push(3);
+        offsets.push(4);
+        offsets.push(5);
+        if !check(in input, in offsets, in "5 1 0 -1 2 0\n5 d 1 0\n6 0 3 4 0\n".as_bytes()) {
+            return false;
+        }
+        if !check_mixed(in input, in offsets, in "5 1 0 2 -1 0\n5 d 1 0\n6 0 3 4 0\n".as_bytes()) {
+            return false;
+        }
+        if check_mixed(in input, in offsets, in "5 1 0 -2 2 0\n5 d 1 0\n6 0 3 4 0\n".as_bytes()) {
+            return false;
+        }
+        if check_mixed(in input, in offsets, in "5 1 0 -1 2 0\n5 d 3 0\n6 0 3 4 0\n".as_bytes()) {
+            return false;
+        }
+        if check_mixed(in input, in offsets, in "5 1 0 -1 2 0\n5 d 1 0\n6 0 3 -0\n".as_bytes()) {
+            return false;
+        }
+        check_mixed(in input, in offsets, in "5 0 3 4 0\n".as_bytes())
+    }
+
+    fn test_pure_rat_after_deletion() -> bool {
+        let mut input = ChunkSeq::new[u64]();
+        input.push(3);
+        input.push(4);
+        input.push(5);
+        let mut offsets = ChunkSeq::new[u64]();
+        offsets.push(0);
+        offsets.push(1);
+        offsets.push(2);
+        offsets.push(3);
+        if !check_mixed(in input, in offsets, in "3 d 1 0\n4 1 0 0\n5 0 2 3 0\n".as_bytes()) {
+            return false;
+        }
+        if !check(in input, in offsets, in "3 d 1 0\n4 1 0 2 0\n5 0 2 3 0\n".as_bytes()) {
+            return false;
+        }
+        if check(in input, in offsets, in "3 d 1 0\n4 1 0 9 0\n5 0 2 3 0\n".as_bytes()) {
+            return false;
+        }
+        ! check_mixed(in input, in offsets, in "3 d 2 0\n4 1 0 0\n5 0 2 3 0\n".as_bytes())
+    }
+
+    fn test_deletion_liveness_and_malformed_records() -> bool {
+        // (x or y), !x, !y; derive y, delete !x, and derive empty.
+        let mut input = ChunkSeq::new[u64]();
+        input.push(2);
+        input.push(4);
+        input.push(3);
+        input.push(5);
+        let mut offsets = ChunkSeq::new[u64]();
+        offsets.push(0);
+        offsets.push(2);
+        offsets.push(3);
+        offsets.push(4);
+        if !check(in input, in offsets, in "10 2 0 1 2 0\n10 d 2 0\n20 0 10 3 0\n".as_bytes()) {
+            return false;
+        }
+        if check(in input, in offsets, in "10 2 0 1 2 0\n10 d 10 0\n20 0 10 3 0\n".as_bytes()) {
+            return false;
+        }
+        if check(in input, in offsets, in "10 2 0 1 2 0\n10 d 2 2 0\n20 0 10 3 0\n".as_bytes()) {
+            return false;
+        }
+        if check(in input, in offsets, in "10 2 0 1 2 0\n10 d -2 0\n20 0 10 3 0\n".as_bytes()) {
+            return false;
+        }
+        if check(in input, in offsets, in "10 2 0 1 2 0\n10 d 42 0\n20 0 10 3 0\n".as_bytes()) {
+            return false;
+        }
+        ! check(in input, in offsets, in "10 2 0 1 2 0\n10 d2 0\n20 0 10 3 0\n".as_bytes())
+    }
+
     fn test_text_refutation_and_mutations() -> bool {
         let mut input = ChunkSeq::new[u64]();
         input.push(2);
