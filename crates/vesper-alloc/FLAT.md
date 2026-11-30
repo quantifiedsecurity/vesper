@@ -76,7 +76,7 @@ independent ordered-map oracle and demonstrates disjoint mutation:
 
 ```sh
 cargo run -p vesper-alloc --example flat_table
-cargo test -p vesper-alloc --test flat_region --test flat_layout
+cargo test -p vesper-alloc --test flat_tables
 ```
 
 This provides runtime region ownership, scalar control groups and inline entry
