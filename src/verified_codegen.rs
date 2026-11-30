@@ -734,8 +734,20 @@ fn compile_prepared(
     }
     let mut machine_instructions = 0;
     for (_, rows) in &lir {
+        let mut previous = None;
         for row in rows {
             for m in select(row) {
+                // An adjacent frame-slot store leaves this register holding the
+                // value the load would read. Labels and every other instruction
+                // break adjacency.
+                if matches!(
+                    (previous, m),
+                    (Some(M::St(Loc::Slot(dst), stored)), M::Ld(loaded, Loc::Slot(src)))
+                        if src == dst && loaded == stored
+                ) {
+                    continue;
+                }
+                previous = Some(m);
                 machine_instructions += 1;
                 match options.target.arch {
                     Arch::X86_64 => x86_64::emit(&mut a, &m)?,
