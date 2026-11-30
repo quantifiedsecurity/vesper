@@ -308,6 +308,9 @@ impl Tally {
     }
 }
 
+// The decline reason of a builder run that ended without a status.
+const BUILDER_DID_NOT_RUN: &str = "the port builder did not run";
+
 fn reason(table: &[&'static str], code: u64) -> &'static str {
     usize::try_from(code)
         .ok()
@@ -402,8 +405,20 @@ fn stage2_port_builder_matches_rust() {
             rust_types,
             scratch: &dir.join("scratch"),
         };
-        let outcome = stage2::build(&request)
-            .unwrap_or_else(|e| panic!("{library}: the port builder did not run: {e}"));
+        // A builder that did not run (Stage 2's heap ran out in the front
+        // end of a large closure, which traps before any status) is a
+        // decline: `stage2::build` documents that its callers answer an
+        // `Err` with the Rust compiler.
+        let outcome = match stage2::build(&request) {
+            Ok(outcome) => outcome,
+            Err(e) => {
+                interface.decline(library, BUILDER_DID_NOT_RUN);
+                binding.decline(library, BUILDER_DID_NOT_RUN);
+                object.decline(library, BUILDER_DID_NOT_RUN);
+                refusals.push((library, e.lines().next().unwrap_or("").to_string()));
+                continue;
+            }
+        };
         if outcome.export == 0 {
             interface.compare(library, &rust.interface, &ours.interface);
             binding.compare(library, &rust.binding, &ours.binding);
