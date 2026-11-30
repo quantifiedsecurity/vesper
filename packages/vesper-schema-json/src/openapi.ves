@@ -22,6 +22,10 @@ const PARAMETER_HEADER: Str = "header";
 const PARAMETER_PATH: Str = "path";
 const PARAMETER_COOKIE: Str = "cookie";
 const JSON_TRUE: Str = "true";
+const JSON_FALSE: Str = "false";
+const ASCII_UPPER_A: u8 = 65;
+const ASCII_UPPER_Z: u8 = 90;
+const ASCII_CASE_OFFSET: u8 = 32;
 const OPEN_BRACE: u8 = 123;
 const CLOSE_BRACE: u8 = 125;
 const JSON_QUOTE: u8 = 34;
@@ -65,6 +69,98 @@ pub copy enum ParameterLocation {
     Header,
     Path,
     Cookie,
+}
+
+// Ranges index a caller-owned buffer of already transport-decoded names and
+// values. The HTTP transport remains responsible for percent decoding,
+// cookie parsing, header framing and handling unsupported serialization.
+pub copy struct ParameterValue {
+    pub location: ParameterLocation,
+    pub name: SourceRange,
+    pub value: SourceRange,
+}
+
+fn parameter_names_equal(in left: Slice[u8], in right: Slice[u8], header: bool) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    for index in 0..left.len() {
+        let mut a = match left.try_get(index) {
+            Option::Some(value) => value,
+            Option::None => return false
+        };
+        let mut b = match right.try_get(index) {
+            Option::Some(value) => value,
+            Option::None => return false
+        };
+        if header {
+            if a >= ASCII_UPPER_A && a <= ASCII_UPPER_Z {
+                a = wrapping_add(a, ASCII_CASE_OFFSET);
+            }
+            if b >= ASCII_UPPER_A && b <= ASCII_UPPER_Z {
+                b = wrapping_add(b, ASCII_CASE_OFFSET);
+            }
+        }
+        if a != b {
+            return false;
+        }
+    }
+    true
+}
+
+// Decode an unrefined Boolean parameter. The outer option signals an invalid
+// input or missing required parameter; the inner option distinguishes an
+// omitted optional parameter from a present true or false value.
+pub fn decode_boolean_parameter(
+    in data: Slice[u8],
+    in values: Slice[ParameterValue],
+    location: ParameterLocation,
+    in name: Slice[u8],
+    required: bool,
+    max_bytes: u64,
+    max_values: u64
+) -> Option[Option[bool]] {
+    if data.len() > max_bytes
+        || values.len() > max_values
+        || name.len() == 0
+        || String::from_utf8(in name) == Option::None
+    {
+        return Option::None;
+    }
+    let mut result: Option[bool] = Option::None;
+    for item in values {
+        if item.name.start > item.name.end
+            || item.name.end > data.len()
+            || item.value.start > item.value.end
+            || item.value.end > data.len()
+        {
+            return Option::None;
+        }
+        if item.location != location
+            || !parameter_names_equal(
+                in data[item.name.start..item.name.end],
+                in name,
+                location == ParameterLocation::Header
+            )
+        {
+            continue;
+        }
+        if result != Option::None {
+            return Option::None;
+        }
+        let value = data[item.value.start..item.value.end];
+        if value.eq(in JSON_TRUE.as_bytes()) {
+            result = Option::Some(true);
+        } else if value.eq(in JSON_FALSE.as_bytes()) {
+            result = Option::Some(false);
+        } else {
+            return Option::None;
+        }
+    }
+    if required && result == Option::None {
+        return Option::None;
+    }
+    Option::Some(result)
 }
 
 // Name and schema spans point into the original document. This is an
@@ -894,6 +990,124 @@ pub fn operations(
 }
 
 test {
+    fn test_boolean_parameter_presence_and_header_case() -> bool {
+        let data = "X-Flagtrueflagfalse";
+        let mut values = ChunkSeq::new[ParameterValue]();
+        values.push(ParameterValue {
+            location: ParameterLocation::Header,
+            name: SourceRange { start: 0, end: 6 },
+            value: SourceRange { start: 6, end: 10 }
+        });
+        values.push(ParameterValue {
+            location: ParameterLocation::Query,
+            name: SourceRange { start: 10, end: 14 },
+            value: SourceRange { start: 14, end: 19 }
+        });
+        decode_boolean_parameter(
+            in data.as_bytes(),
+            in values.as_slice(),
+            ParameterLocation::Header,
+            in "x-flag".as_bytes(),
+            true,
+            19,
+            2
+        )
+            == Option::Some(Option::Some(true))
+            && decode_boolean_parameter(
+                in data.as_bytes(),
+                in values.as_slice(),
+                ParameterLocation::Query,
+                in "flag".as_bytes(),
+                false,
+                19,
+                2
+            )
+                == Option::Some(Option::Some(false))
+            && decode_boolean_parameter(
+                in data.as_bytes(),
+                in values.as_slice(),
+                ParameterLocation::Path,
+                in "flag".as_bytes(),
+                false,
+                19,
+                2
+            )
+                == Option::Some(Option::None)
+            && decode_boolean_parameter(
+                in data.as_bytes(),
+                in values.as_slice(),
+                ParameterLocation::Path,
+                in "flag".as_bytes(),
+                true,
+                19,
+                2
+            )
+                == Option::None
+    }
+
+    fn test_boolean_parameter_rejects_duplicates_invalid_values_and_bounds() -> bool {
+        let data = "Flagtrueflagfalse";
+        let mut values = ChunkSeq::new[ParameterValue]();
+        values.push(ParameterValue {
+            location: ParameterLocation::Header,
+            name: SourceRange { start: 0, end: 4 },
+            value: SourceRange { start: 4, end: 8 }
+        });
+        values.push(ParameterValue {
+            location: ParameterLocation::Header,
+            name: SourceRange { start: 8, end: 12 },
+            value: SourceRange { start: 12, end: 17 }
+        });
+        if decode_boolean_parameter(
+            in data.as_bytes(),
+            in values.as_slice(),
+            ParameterLocation::Header,
+            in "flag".as_bytes(),
+            false,
+            17,
+            2
+        )
+            != Option::None
+        {
+            return false;
+        }
+        values.clear();
+        values.push(ParameterValue {
+            location: ParameterLocation::Query,
+            name: SourceRange { start: 0, end: 4 },
+            value: SourceRange { start: 4, end: 7 }
+        });
+        decode_boolean_parameter(
+            in data.as_bytes(),
+            in values.as_slice(),
+            ParameterLocation::Query,
+            in "Flag".as_bytes(),
+            false,
+            17,
+            1
+        )
+            == Option::None
+            && decode_boolean_parameter(
+                in data.as_bytes(),
+                in values.as_slice(),
+                ParameterLocation::Query,
+                in "Flag".as_bytes(),
+                false,
+                16,
+                1
+            )
+                == Option::None
+            && decode_boolean_parameter(
+                in data.as_bytes(),
+                in values.as_slice(),
+                ParameterLocation::Query,
+                in "Flag".as_bytes(),
+                false,
+                17,
+                0
+            )
+                == Option::None
+    }
     fn path_valid(in input: Slice[u8]) -> bool {
         let ops = match operations(in input, budget(), 1, 2, 1) {
             Option::Some(value) => value,

@@ -143,6 +143,122 @@ pub fn emit_boolean_parameters(
     Option::Some(output)
 }
 
+// Add a typed decoder over transport-decoded parameter occurrences. The
+// transport remains responsible for URL, header and cookie parsing.
+pub fn emit_boolean_parameter_decoder(
+    in input: Slice[u8],
+    budget: JsonBudget,
+    operation_index: u64,
+    max_paths: u64,
+    max_members: u64,
+    max_operations: u64,
+    max_parameters: u64,
+    max_output_bytes: u64
+) -> Option[ChunkSeq[u8]] {
+    let declaration = match emit_boolean_parameters(
+        in input,
+        budget,
+        operation_index,
+        max_paths,
+        max_members,
+        max_operations,
+        max_parameters,
+        max_output_bytes
+    ) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    let ops = match operations(in input, budget, max_paths, max_members, max_operations) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    let op = match ops.try_get(operation_index) {
+        Option::Some(value) => value,
+        Option::None => return Option::None
+    };
+    let params = match merged_operation_parameters(in input, op, budget, max_parameters) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    let id_start = wrapping_add(op.operation_id.start, 1);
+    let id_end = wrapping_sub(op.operation_id.end, 1);
+    let mut id = ChunkSeq::new[u8]();
+    id.resize(wrapping_sub(id_end, id_start), 0);
+    let id_len = string_decode(in input[id_start..id_end], inout id[0..id.len()]);
+    id.truncate(id_len);
+    if !identifier(in id.as_slice()) {
+        return Option::None;
+    }
+    let mut output = ChunkSeq::new[u8]();
+    output.extend(
+        in "use @vesper-codegen/schema-json::openapi::{ParameterValue, ParameterLocation, decode_boolean_parameter};\n\n"
+            .as_bytes()
+    );
+    output.extend(in declaration.as_slice());
+    output.extend(in "\npub fn parameters_".as_bytes());
+    output.extend(in id.as_slice());
+    output.extend(
+        in "_decode(in data: Slice[u8], in values: Slice[ParameterValue], max_bytes: u64, max_values: u64) -> Option[Parameters"
+            .as_bytes()
+    );
+    output.extend(in id.as_slice());
+    output.extend(
+        in "] {\n    if data.len() > max_bytes || values.len() > max_values { return Option::None; }\n    Option::Some(Parameters"
+            .as_bytes()
+    );
+    output.extend(in id.as_slice());
+    output.extend(in " {\n".as_bytes());
+    for param in params.as_slice() {
+        let start = wrapping_add(param.name.start, 1);
+        let end = wrapping_sub(param.name.end, 1);
+        let mut name = ChunkSeq::new[u8]();
+        name.resize(wrapping_sub(end, start), 0);
+        let written = string_decode(in input[start..end], inout name[0..name.len()]);
+        name.truncate(written);
+        if !identifier(in name.as_slice()) {
+            return Option::None;
+        }
+        output.extend(in "        param_".as_bytes());
+        match param.location {
+            ParameterLocation::Query => output.extend(in "query_".as_bytes()),
+            ParameterLocation::Header => output.extend(in "header_".as_bytes()),
+            ParameterLocation::Path => output.extend(in "path_".as_bytes()),
+            ParameterLocation::Cookie => output.extend(in "cookie_".as_bytes()),
+        }
+        output.extend(in name.as_slice());
+        output.extend(
+            in ": match decode_boolean_parameter(in data, in values, ParameterLocation::".as_bytes()
+        );
+        match param.location {
+            ParameterLocation::Query => output.extend(in "Query".as_bytes()),
+            ParameterLocation::Header => output.extend(in "Header".as_bytes()),
+            ParameterLocation::Path => output.extend(in "Path".as_bytes()),
+            ParameterLocation::Cookie => output.extend(in "Cookie".as_bytes()),
+        }
+        output.extend(in ", in \"".as_bytes());
+        output.extend(in name.as_slice());
+        if param.required {
+            output.extend(
+                in "\".as_bytes(), true, max_bytes, max_values) { Option::Some(Option::Some(value)) => value, _ => return Option::None },\n"
+                    .as_bytes()
+            );
+        } else {
+            output.extend(
+                in "\".as_bytes(), false, max_bytes, max_values) { Option::Some(value) => value, Option::None => return Option::None },\n"
+                    .as_bytes()
+            );
+        }
+        if output.len() > max_output_bytes {
+            return Option::None;
+        }
+    }
+    output.extend(in "    })\n}\n".as_bytes());
+    if output.len() > max_output_bytes {
+        return Option::None;
+    }
+    Option::Some(output)
+}
+
 fn identifier(in name: Slice[u8]) -> bool {
     if name.len() == 0 {
         return false;
@@ -335,6 +451,47 @@ pub fn emit_status_obligation(
 }
 
 test {
+    fn contains(in text: Slice[u8], in fragment: Slice[u8]) -> bool {
+        if text.len() < fragment.len() {
+            return false;
+        }
+        for index in 0..wrapping_add(wrapping_sub(text.len(), fragment.len()), 1) {
+            if text[index..wrapping_add(index, fragment.len())].eq(in fragment) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn test_emits_boolean_parameter_decoder() -> bool {
+        let input = "{\"openapi\":\"3.1.0\",\"paths\":{\"/a/{flag}\":{\"parameters\":[{\"name\":\"flag\",\"in\":\"path\",\"required\":true,\"schema\":{\"type\":\"boolean\"}}],\"get\":{\"operationId\":\"read\",\"parameters\":[{\"name\":\"flag\",\"in\":\"query\",\"schema\":{\"type\":\"boolean\"}}],\"responses\":{\"200\":{}}}}}}";
+        let output = match emit_boolean_parameter_decoder(
+            in input.as_bytes(),
+            budget(),
+            0,
+            1,
+            2,
+            1,
+            2,
+            2048
+        ) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        contains(in output.as_slice(), in "pub fn parameters_read_decode".as_bytes())
+            && contains(
+                in output.as_slice(),
+                in "if data.len() > max_bytes || values.len() > max_values".as_bytes()
+            )
+            && contains(
+                in output.as_slice(),
+                in "ParameterLocation::Path, in \"flag\".as_bytes(), true".as_bytes()
+            )
+            && contains(
+                in output.as_slice(),
+                in "ParameterLocation::Query, in \"flag\".as_bytes(), false".as_bytes()
+            )
+    }
     fn test_emits_boolean_parameter_declaration() -> bool {
         let input = "{\"openapi\":\"3.1.0\",\"paths\":{\"/a/{flag}\":{\"parameters\":[{\"name\":\"flag\",\"in\":\"path\",\"required\":true,\"schema\":{\"type\":\"boolean\"}}],\"get\":{\"operationId\":\"read\",\"parameters\":[{\"name\":\"flag\",\"in\":\"query\",\"schema\":{\"type\":\"boolean\"}}],\"responses\":{\"200\":{}}}}}}";
         let expected = "pub copy struct Parametersread {\n    pub param_path_flag: bool,\n    pub param_query_flag: Option[bool],\n}\n";
