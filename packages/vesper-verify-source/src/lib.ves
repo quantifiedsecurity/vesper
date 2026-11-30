@@ -1,14 +1,25 @@
-// A narrow source-to-IR proof bridge for zero-argument Boolean functions.
-// The expected result is supplied by the caller; source-level contracts,
+// A narrow source-to-IR proof bridge for bounded Boolean functions.
+// Expected results are supplied by the caller; source-level contracts,
 // ghost code, and general functions are not yet handled here. This checks the
 // lowered IR, not correspondence with native code or every source-level check.
 // Lowering or unsupported IR returns INVALID instead of claiming verification.
 use @vesper/check-lower-input::lowered_from_source;
 use @vesper/place-ir::Tag;
+use @vesper/check-data::types::{TyKind, TyPass};
 use @vesper/coma::{ATOM, NOT, IMPLIES};
 use @vesper/coma::recipe::formula_new;
 use @vesper/coma::contract::INVALID;
 use @vesper/coma::place_control::check_boolean_result;
+use @vesper/coma::place_control::check_boolean_result_with_roots;
+use @vesper/coma::place_diamond::check as check_diamond;
+use @vesper/coma::recipe::branch;
+
+const MAX_BOOLEAN_PARAMETERS: u64 = 5;
+const PARAMETER_WORDS: u64 = 6;
+const PARAM_PASS_OFFSET: u64 = 1;
+const PARAM_PROJECTIONS_OFFSET: u64 = 2;
+const PARAM_TYPE_OFFSET: u64 = 3;
+const BOOLEAN_VALUES: u64 = 2;
 
 pub fn check_zero_argument(in source: Str, in name: Str, expected: bool, budget: u64) -> u64 {
     let mut code: u64 = 0;
@@ -66,6 +77,163 @@ pub fn check_zero_argument(in source: Str, in name: Str, expected: bool, budget:
         in bindings,
         precondition,
         result,
+        budget
+    )
+}
+
+// Check a Boolean function against a caller-supplied truth table. Parameter 0
+// is the low bit of the table index. Only direct immutable Boolean parameters
+// and the IR subset supported by Coma are accepted; unsupported cases fail
+// closed. Higher table bits beyond the parameter domain are ignored.
+pub fn check_boolean_table(
+    in source: Str,
+    in name: Str,
+    arity: u64,
+    table: u64,
+    budget: u64
+) -> u64 {
+    if arity > MAX_BOOLEAN_PARAMETERS {
+        return INVALID;
+    }
+    let mut code: u64 = 0;
+    let lowered = match lowered_from_source(in source, inout code) {
+        Option::Some(value) => value,
+        Option::None => return INVALID,
+    };
+    let mut found = lowered.program.fn_count();
+    for i in 0..lowered.program.fn_count() {
+        let f = lowered.program.function(i);
+        if lowered.ctx.names.spells(f.name, in name.as_bytes()) {
+            if found != lowered.program.fn_count() {
+                return INVALID;
+            }
+            found = i;
+        }
+    }
+    if found == lowered.program.fn_count() {
+        return INVALID;
+    }
+    let f = lowered.program.function(found);
+    let required = wrapping_add(1, wrapping_mul(arity, PARAMETER_WORDS));
+    let header_end = match checked_add_u64(f.ha, required) {
+        Option::Some(value) => value,
+        Option::None => return INVALID,
+    };
+    if f.hn < required
+        || header_end > lowered.program.ops.len()
+        || header_end > lowered.program.tags.len()
+        || lowered.program.tag(f.ha) != Tag::Raw
+        || lowered.program.op(f.ha) != arity
+    {
+        return INVALID;
+    }
+    let mut formula = formula_new();
+    let mut roots = ChunkSeq::new[u64]();
+    let mut root_nodes = ChunkSeq::new[u64]();
+    for i in 0..arity {
+        let at = wrapping_add(wrapping_add(f.ha, 1), wrapping_mul(i, PARAMETER_WORDS));
+        let pass = wrapping_add(at, PARAM_PASS_OFFSET);
+        let projections = wrapping_add(at, PARAM_PROJECTIONS_OFFSET);
+        let ty_pos = wrapping_add(at, PARAM_TYPE_OFFSET);
+        let ty = lowered.program.op(ty_pos);
+        if lowered.program.tag(at) != Tag::Name
+            || lowered.program.tag(pass) != Tag::Raw
+            || lowered.program.tag(projections) != Tag::Raw
+            || lowered.program.tag(ty_pos) != Tag::Type
+            || lowered.program.op(pass) != TyPass::In
+            || lowered.program.op(projections) != 0
+            || ty >= lowered.ctx.types.nodes.len()
+        {
+            return INVALID;
+        }
+        let node = lowered.ctx.types.node(wrapping_u32(ty));
+        if node.kind != TyKind::Named
+            || node.n != 0
+            || !lowered.ctx.names.spells(node.name, in "bool".as_bytes())
+        {
+            return INVALID;
+        }
+        roots.push(lowered.program.op(at));
+        root_nodes.push(formula.tags.len());
+        formula.tags.push(ATOM);
+        formula.a.push(0);
+        formula.b.push(0);
+    }
+    // A fresh atom provides explicit true and false even for arity zero.
+    let fresh = formula.tags.len();
+    formula.tags.push(ATOM);
+    formula.a.push(0);
+    formula.b.push(0);
+    let truth = formula.tags.len();
+    formula.tags.push(IMPLIES);
+    formula.a.push(fresh);
+    formula.b.push(fresh);
+    let falsity = formula.tags.len();
+    formula.tags.push(NOT);
+    formula.a.push(truth);
+    formula.b.push(0);
+    let mut count: u64 = 1;
+    for i in 0..arity {
+        count = wrapping_mul(count, BOOLEAN_VALUES);
+    }
+    let mut choices = ChunkSeq::new[u64]();
+    for i in 0..count {
+        choices.push(
+            if (wrapping_shr_u64(table, wrapping_u32(i)) & 1) == 1 {
+                truth
+            } else {
+                falsity
+            }
+        );
+    }
+    for i in 0..arity {
+        let mut next = ChunkSeq::new[u64]();
+        for j in 0..(choices.len() / BOOLEAN_VALUES) {
+            let left = choices.try_get(wrapping_mul(j, BOOLEAN_VALUES)).unwrap_or(0);
+            let right = choices
+                .try_get(wrapping_add(wrapping_mul(j, BOOLEAN_VALUES), 1))
+                .unwrap_or(0);
+            let node = match branch(
+                inout formula,
+                root_nodes.try_get(i).unwrap_or(0),
+                right,
+                left
+            ) {
+                Option::Some(value) => value,
+                Option::None => return INVALID,
+            };
+            next.push(node);
+        }
+        choices = next;
+    }
+    let expected = choices.try_get(0).unwrap_or(0);
+    let inputs = ChunkSeq::new[u64]();
+    let input_nodes = ChunkSeq::new[u64]();
+    let status = check_boolean_result_with_roots(
+        in lowered.program,
+        found,
+        in lowered.ctx.names,
+        inout formula,
+        in inputs,
+        in input_nodes,
+        in roots,
+        in root_nodes,
+        truth,
+        expected,
+        budget
+    );
+    if status != INVALID {
+        return status;
+    }
+    check_diamond(
+        in lowered.program,
+        found,
+        in lowered.ctx.names,
+        inout formula,
+        in roots,
+        in root_nodes,
+        truth,
+        expected,
         budget
     )
 }
