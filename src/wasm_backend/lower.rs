@@ -4078,19 +4078,31 @@ impl<'l, 'a> Emit<'l, 'a> {
         if let Some(base) = crate::numeric::wrapping_shift(op)
             && let (Some(kind), Some(_)) = (integer(s1), integer(s2))
         {
+            // Wasm masks the shift count to the width of the instruction.
+            if kind == IntegerKind::U32 {
+                self.code.extend([
+                    I::LocalGet(x),
+                    I::I32WrapI64,
+                    I::LocalGet(y),
+                    I::I32WrapI64,
+                    if base == "<<" { I::I32Shl } else { I::I32ShrU },
+                    I::I64ExtendI32U,
+                    I::LocalSet(d),
+                ]);
+                return Ok(d);
+            }
             let shift = match base {
                 "<<" => I::I64Shl,
                 _ if kind.unsigned() => I::I64ShrU,
                 _ => I::I64ShrS,
             };
-            self.code.extend([
-                I::LocalGet(x),
-                I::LocalGet(y),
-                I::I64Const(i64::from(kind.bits()) - 1),
-                I::I64And,
-                shift,
-            ]);
-            if kind.bits() < 64 {
+            self.code.extend([I::LocalGet(x), I::LocalGet(y)]);
+            if kind.bits() < u64::BITS {
+                self.code
+                    .extend([I::I64Const(i64::from(kind.bits()) - 1), I::I64And]);
+            }
+            self.push(shift);
+            if kind.bits() < u64::BITS {
                 self.code
                     .extend([I::I64Const(kind.mask() as i64), I::I64And]);
             }

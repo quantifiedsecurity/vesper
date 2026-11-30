@@ -9,7 +9,7 @@ use @vesper/place-ir::codes::{Lit, Op, Pat, PoolKind, Term};
 use @vesper/check-data::util::{add, inc, n32, u8_at, u32_at, u64_at, w};
 use @vesper/check-data::names::{function_region_name};
 use @vesper/check-data::types::{TyKind, TyPass, Vars, vars_new};
-use self::enc::{Code, ValTy, code_for, function_bytes, vt};
+use self::enc::{Code, OP_I32_SHL, OP_I32_SHR_S, OP_I32_SHR_U, ValTy, code_for, function_bytes, vt};
 use self::cps::{CpsPoint, CpsEmit, cps_emit_new, prepare_cps};
 use self::handlers::{FxTypes, abort_matches, abort_pending, emit_pending_resumes, fx_types};
 use self::err::{WErr, werr, werr_syms};
@@ -4657,27 +4657,49 @@ impl L {
             Fail::raise(werr_syms(K_UNSUPPORTED, U_OPERATION, 252, self.cur_fn.inst.base, op_sym));
         }
         if self.is_op(op_sym, "<<%") || self.is_op(op_sym, ">>%") {
-            let wasm_op = if self.is_op(op_sym, "<<%") {
-                OP_I64_SHL
-            } else if ik_unsigned(lhs_scalar) {
-                OP_I64_SHR_U
+            let left = self.is_op(op_sym, "<<%");
+            let unsigned = ik_unsigned(lhs_scalar);
+            let narrow = lhs_scalar == SC_U32 || lhs_scalar == SC_I32;
+            let subword = !narrow && lhs_scalar != SC_I64 && lhs_scalar != SC_U64;
+            // Wasm masks the shift count to the width of the instruction.
+            let wasm_op = if left {
+                if narrow { OP_I32_SHL } else { OP_I64_SHL }
+            } else if unsigned {
+                if narrow { OP_I32_SHR_U } else { OP_I64_SHR_U }
             } else {
-                OP_I64_SHR_S
+                if narrow { OP_I32_SHR_S } else { OP_I64_SHR_S }
             };
             self.cur_fn.code.get(lhs);
+            if narrow {
+                self.cur_fn.code.op(OP_I32_WRAP_I64);
+            }
             self.cur_fn.code.get(rhs);
-            self.cur_fn.code.u64_const(wrapping_sub(ik_bits(lhs_scalar), 1));
-            self.cur_fn.code.op(OP_I64_AND);
-            self.cur_fn.code.op(wasm_op);
-            if ik_unsigned(lhs_scalar) {
-                self.cur_fn.code.u64_const(ik_mask(lhs_scalar));
+            if narrow {
+                self.cur_fn.code.op(OP_I32_WRAP_I64);
+            } else if subword {
+                self.cur_fn.code.u64_const(wrapping_sub(ik_bits(lhs_scalar), 1));
                 self.cur_fn.code.op(OP_I64_AND);
-            } else if ik_bits(lhs_scalar) < 64 {
-                let shift = wrapping_sub(64, ik_bits(lhs_scalar));
-                self.cur_fn.code.u64_const(shift);
-                self.cur_fn.code.op(OP_I64_SHL);
-                self.cur_fn.code.u64_const(shift);
-                self.cur_fn.code.op(OP_I64_SHR_S);
+            }
+            self.cur_fn.code.op(wasm_op);
+            if narrow {
+                self.cur_fn.code.op(
+                    if unsigned {
+                        OP_I64_EXTEND_I32_U
+                    } else {
+                        OP_I64_EXTEND_I32_S
+                    }
+                );
+            } else if subword {
+                if unsigned {
+                    self.cur_fn.code.u64_const(ik_mask(lhs_scalar));
+                    self.cur_fn.code.op(OP_I64_AND);
+                } else {
+                    let shift = wrapping_sub(ik_bits(SC_I64), ik_bits(lhs_scalar));
+                    self.cur_fn.code.u64_const(shift);
+                    self.cur_fn.code.op(OP_I64_SHL);
+                    self.cur_fn.code.u64_const(shift);
+                    self.cur_fn.code.op(OP_I64_SHR_S);
+                }
             }
             self.cur_fn.code.set(result);
             return result;
