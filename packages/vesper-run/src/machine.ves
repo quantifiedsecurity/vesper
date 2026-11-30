@@ -1,7 +1,7 @@
 // The core machine of `Runtime::drive` over Place IR (slice 1 of #2053).
 //
 // Values are two words (`Val`): a tag and a payload. Integers carry their
-// kind in the tag (arith.ves); tuples and data point at a row of `heap`,
+// kind in the tag (arith.ves; `i128` and `u128` hold a `wides` index, wide.ves); tuples and data point at a row of `heap`,
 // whose children are `kids[kid_start..kid_start+kid_count]` (and, for data,
 // the field names at the same indices of `kid_names`). Values never change
 // once made, so a Rust `clone` is a copy here, and assigning through a place
@@ -35,7 +35,12 @@ use self::arith::{
     B_LOR, B_LT, B_MUL, B_NE, B_OR, B_REM, B_ROTL, B_ROTR, B_SHL, B_SHR, B_SUB, B_WADD, B_WMUL,
     B_WSUB, B_WSHL, B_WSHR, B_XOR, B_SAT_ADD, B_SAT_SUB, B_SAT_MUL, F_OK, F_OVERFLOW, K_I16, K_I32,
     K_I64, K_I8, K_U16, K_U32, K_U64, K_U8, bit, bitwise, checked, exact, fits, is_signed, min_of,
-    mask, max_of, not, rotate, saturating, shift, wrap, wrapping
+    mask, max_of, not, rotate, saturating, shift, wrap, wrapping, bits
+};
+use self::wide::{
+    I128_MAX_PATTERN, U128_MAX, W_I128, W_U128, WIDE_BITS, checked_wide, compare_wide, is_negative,
+    is_wide_kind, negate_wide, pattern_of_i128, put_decimal, residue, rotate_wide, saturating_wide,
+    shift_wide, signed_of
 };
 
 const NONE32: u32 = 4294967295;
@@ -73,14 +78,14 @@ const U_NOT: u64 = 2;
 const U_INV: u64 = 3;
 const U_CONV: u64 = 16;
 // The codes of one conversion family: one per integer kind.
-const CONV_STRIDE: u64 = 16;
+const CONV_STRIDE: u64 = 32;
 const C_WIDEN: u64 = 0;
 const C_NARROW: u64 = 1;
 const C_WRAPPING: u64 = 2;
 const C_SATURATING: u64 = 3;
 const SATURATING_CAST_PREFIX: Str = "saturating$";
 // A float intrinsic is U_FLOAT + operation * 2 + float kind.
-const U_FLOAT: u64 = 128;
+const U_FLOAT: u64 = 256;
 const FC_WIDEN: u64 = 0;
 const FC_NEAREST: u64 = 1;
 const FC_TO_BITS: u64 = 2;
@@ -299,6 +304,8 @@ pub struct M {
     block_params: ChunkSeq[u64],
     // per type id: its integer kind, TK_NONE, or TK_UNSEEN
     type_kinds: ChunkSeq[u8],
+    // the bit patterns of the 128-bit values made so far (`wide_val`)
+    wides: ChunkSeq[u128],
     // per symbol: the symbol of its last `::` segment + 1, or 0 unseen
     short_syms: ChunkSeq[u32],
     vals: ChunkSeq[Val],
@@ -460,6 +467,7 @@ pub fn machine_new(sink ctx: Ctx, sink program: Program, fuel: u64) -> M {
         arg_passes: ChunkSeq::new[u64](),
         failed: false,
         declined: false,
+        wides: ChunkSeq::new[u128](),
         message: ChunkSeq::new[u8](),
         sites: ChunkSeq::new[u64](),
         site_of: ChunkSeq::new[u64](),
@@ -1740,6 +1748,10 @@ fn int_kind(inout machine: M, ty: u32) -> u8 {
             K_I16
         } else if name == known.i32_ {
             K_I32
+        } else if name == known.i128_ {
+            W_I128
+        } else if name == known.u128_ {
+            W_U128
         } else {
             TK_NONE
         }
@@ -1765,11 +1777,22 @@ fn coerce(inout machine: M, value: Val, ty: u32) -> Val {
         }
         return value;
     }
-    if value.tag > K_I32 {
+    if !is_integer(value) {
         return value;
     }
     let kind = int_kind(inout machine, ty);
     if kind == TK_NONE {
+        return value;
+    }
+    if is_wide_kind(kind) {
+        if value.tag == kind {
+            return value;
+        }
+        let pattern = exact_pattern(in machine, value);
+        return wide_val(inout machine, kind == W_I128, pattern);
+    }
+    if is_wide_kind(value.tag) {
+        // `value_kind` knows no 128-bit value: it stays as it is.
         return value;
     }
     Val { tag: kind, payload: wrap(kind, exact(value.tag, value.payload)) }
@@ -1802,6 +1825,212 @@ fn is_float(value: Val) -> bool {
     value.tag == T_F64 || value.tag == T_F32
 }
 
+// ----- 128-bit integers --------------------------------------------------------
+
+// A 128-bit value: its bit pattern joins `wides` and the payload indexes it
+// (`Value::Wide`; values never change, so the table only grows).
+fn wide_val(inout machine: M, signed: bool, pattern: u128) -> Val {
+    let index = machine.wides.len();
+    machine.wides.push(pattern);
+    Val { tag: if signed { W_I128 } else { W_U128 }, payload: index }
+}
+
+fn wide_pattern(in machine: M, value: Val) -> u128 {
+    match machine.wides.try_get(value.payload) {
+        Option::Some(pattern) => pattern,
+        Option::None => 0,
+    }
+}
+
+fn is_integer(value: Val) -> bool {
+    value.tag <= K_I32 || is_wide_kind(value.tag)
+}
+
+// `exact_of`: an integer value's pattern, sign- or zero-extended to 128 bits,
+// and whether the value is negative.
+fn exact_pattern(in machine: M, value: Val) -> u128 {
+    if is_wide_kind(value.tag) {
+        wide_pattern(in machine, value)
+    } else {
+        pattern_of_i128(exact(value.tag, value.payload))
+    }
+}
+
+fn exact_negative(in machine: M, value: Val) -> bool {
+    if is_wide_kind(value.tag) {
+        is_negative(value.tag == W_I128, wide_pattern(in machine, value))
+    } else {
+        is_signed(value.tag) && wrapping_i64(value.payload) < 0
+    }
+}
+
+fn kind_bits(kind: u8) -> u64 {
+    if is_wide_kind(kind) {
+        WIDE_BITS
+    } else {
+        bits(kind)
+    }
+}
+
+fn kind_signed(kind: u8) -> bool {
+    kind == W_I128 || (kind <= K_I32 && is_signed(kind))
+}
+
+// `IntegerKind::min` of a signed kind, `max_u128` of any.
+fn kind_min(kind: u8) -> i128 {
+    if kind == W_I128 {
+        signed_of(wide_min_pattern())
+    } else if kind_signed(kind) {
+        min_of(kind)
+    } else {
+        0
+    }
+}
+
+fn wide_min_pattern() -> u128 {
+    wrapping_add(I128_MAX_PATTERN, 1)
+}
+
+fn kind_max(kind: u8) -> u128 {
+    if kind == W_I128 {
+        I128_MAX_PATTERN
+    } else if kind == W_U128 {
+        U128_MAX
+    } else {
+        pattern_of_i128(max_of(kind))
+    }
+}
+
+// `Exact::fits`.
+fn exact_fits(kind: u8, pattern: u128, negative: bool) -> bool {
+    if negative {
+        kind_signed(kind) && signed_of(pattern) >= kind_min(kind)
+    } else {
+        pattern <= kind_max(kind)
+    }
+}
+
+// `Exact::wrap`: the pattern modulo 2^bits of the kind, zero-extended.
+fn wrap_to(kind: u8, pattern: u128) -> u128 {
+    if is_wide_kind(kind) {
+        pattern
+    } else {
+        pattern & widen_u128(mask(kind))
+    }
+}
+
+// `wide::convert`: the conversion `family` of an integer to `target`, whose
+// source or target is a 128-bit kind.
+fn wide_convert(inout machine: M, family: u64, target: u8, value: Val, inout failure: u8) -> Val {
+    let pattern = exact_pattern(in machine, value);
+    let negative = exact_negative(in machine, value);
+    let mut result: u128 = 0;
+    if family == C_WRAPPING || exact_fits(target, pattern, negative) {
+        result = wrap_to(target, pattern);
+    } else if family == C_SATURATING {
+        result = if negative {
+            wrap_to(target, pattern_of_i128(kind_min(target)))
+        } else {
+            kind_max(target)
+        };
+    } else {
+        failure = F_OVERFLOW;
+        return undef();
+    }
+    if is_wide_kind(target) {
+        wide_val(inout machine, target == W_I128, result)
+    } else {
+        int_val(target, wrapping_i128(result))
+    }
+}
+
+// `wide_binary`: a binary operator with a 128-bit operand. A shift amount or
+// rotation keeps its own kind; the other operators take the 128-bit kind.
+fn wide_binary(inout machine: M, code: u64, lhs: Val, rhs: Val, inout failure: u8) -> Val {
+    if !is_integer(lhs) || !is_integer(rhs) {
+        fail(inout machine, "invalid 128-bit operands");
+        return undef();
+    }
+    let op = wrapping_u8(code);
+    let a = exact_pattern(in machine, lhs);
+    let b = exact_pattern(in machine, rhs);
+    let lhs_wide = is_wide_kind(lhs.tag);
+    let lhs_signed = lhs.tag == W_I128;
+    if op == B_WSHL || op == B_WSHR {
+        // The low bits determine the residue for every supported width.
+        let amount = residue(b, widen_u128(kind_bits(lhs.tag)));
+        if lhs_wide {
+            let shifted = shift_wide(lhs_signed, op == B_WSHL, a, amount);
+            return wide_val(inout machine, lhs_signed, shifted);
+        }
+        let direction = if op == B_WSHL { B_BSHL } else { B_BSHR };
+        return int_val(
+            lhs.tag,
+            bitwise(lhs.tag, direction, exact(lhs.tag, lhs.payload), signed_of(amount))
+        );
+    }
+    if op == B_SHL || op == B_SHR {
+        // An amount past the i128 domain is out of range either way.
+        let amount: i128 = if exact_negative(in machine, rhs) || b <= I128_MAX_PATTERN {
+            signed_of(b)
+        } else {
+            signed_of(I128_MAX_PATTERN)
+        };
+        if lhs_wide {
+            if amount < 0 || amount >= widen_i128(WIDE_BITS) {
+                failure = F_OVERFLOW;
+                return undef();
+            }
+            let shifted = shift_wide(lhs_signed, op == B_SHL, a, pattern_of_i128(amount));
+            return wide_val(inout machine, lhs_signed, shifted);
+        }
+        let result = shift(lhs.tag, op, exact(lhs.tag, lhs.payload), amount, inout failure);
+        return int_val(lhs.tag, result);
+    }
+    if op == B_ROTL || op == B_ROTR {
+        // The amount modulo 128, exact for every kind (the widths divide it).
+        let amount = residue(b, widen_u128(WIDE_BITS));
+        if lhs_wide {
+            let rotated = rotate_wide(op == B_ROTL, a, amount);
+            return wide_val(inout machine, lhs_signed, rotated);
+        }
+        return int_val(
+            lhs.tag,
+            rotate(lhs.tag, op == B_ROTL, exact(lhs.tag, lhs.payload), signed_of(amount))
+        );
+    }
+    let signed = if lhs_wide {
+        lhs_signed
+    } else {
+        rhs.tag == W_I128
+    };
+    if op == B_ADD || op == B_SUB || op == B_MUL || op == B_DIV || op == B_REM {
+        let result = checked_wide(signed, op, a, b, inout failure);
+        return wide_val(inout machine, signed, result);
+    }
+    if op == B_SAT_ADD || op == B_SAT_SUB || op == B_SAT_MUL {
+        return wide_val(inout machine, signed, saturating_wide(signed, op, a, b));
+    }
+    if op == B_WADD {
+        return wide_val(inout machine, signed, wrapping_add(a, b));
+    } else if op == B_WSUB {
+        return wide_val(inout machine, signed, wrapping_sub(a, b));
+    } else if op == B_WMUL {
+        return wide_val(inout machine, signed, wrapping_mul(a, b));
+    } else if op == B_AND {
+        return wide_val(inout machine, signed, a & b);
+    } else if op == B_OR {
+        return wide_val(inout machine, signed, a | b);
+    } else if op == B_XOR {
+        return wide_val(inout machine, signed, a ^ b);
+    }
+    if op == B_EQ || op == B_NE || op == B_LT || op == B_LE || op == B_GT || op == B_GE {
+        return bool_val(compare_wide(signed, op, a, b));
+    }
+    fail(inout machine, "invalid 128-bit integer operator");
+    undef()
+}
+
 // How deep `type_ok` and `inner_effects` follow a type.
 const TYPE_DEPTH_LIMIT: u64 = 64;
 
@@ -1814,9 +2043,7 @@ fn type_ok(in machine: M, ty: u32, depth: u64) -> bool {
     if node.kind == TyKind::Named {
         let name = node.name;
         let known = machine.ctx.world.k;
-        if name == known.i128_
-            || name == known.u128_
-            || name == known.tiled_seq
+        if name == known.tiled_seq
             || name == known.vec
             || name == known.mask
             || name == known.dyn_
@@ -1986,6 +2213,10 @@ fn kind_named(in machine: M, text_start: u64, text_end: u64) -> u8 {
         K_I16
     } else if sym == known.i32_ {
         K_I32
+    } else if sym == known.i128_ {
+        W_I128
+    } else if sym == known.u128_ {
+        W_U128
     } else {
         TK_NONE
     }
@@ -2202,17 +2433,12 @@ fn pat_end(in machine: M, at: u64) -> u64 {
     }
 }
 
-// Declines a literal the machine has no value for (a 128-bit integer).
+// Declines a literal the machine has no value for (a byte string).
 fn scan_literal(inout machine: M, at: u64) {
     let kind = machine.program.op(at);
-    let lo = machine.program.op(inc(at));
-    let hi = machine.program.op(add(at, 2));
-    if kind == widen_u64(Lit::Int) {
-        let neg = hi == NONE64 && (lo >> 63) == 1;
-        if !(hi == 0 || neg) {
-            decline(inout machine, "a 128-bit integer literal", NONE32);
-        }
-    } else if kind != widen_u64(Lit::String)
+    if kind != widen_u64(Lit::Int)
+        && kind != widen_u64(Lit::WideInt)
+        && kind != widen_u64(Lit::String)
         && kind != widen_u64(Lit::Bool)
         && kind != widen_u64(Lit::Float)
     {
@@ -2600,6 +2826,8 @@ fn display(in machine: M, value: Val, inout r#out: ChunkSeq[u8], depth: u64) {
         } else {
             push_decimal(inout r#out, value.payload);
         }
+    } else if is_wide_kind(value.tag) {
+        put_decimal(inout r#out, value.tag == W_I128, wide_pattern(in machine, value));
     } else if value.tag == T_F64 {
         put_float(
             inout r#out,
@@ -2770,6 +2998,9 @@ fn put_float(
 
 // `equal`.
 fn equal(in machine: M, lhs: Val, rhs: Val) -> bool {
+    if is_wide_kind(lhs.tag) {
+        return lhs.tag == rhs.tag && wide_pattern(in machine, lhs) == wide_pattern(in machine, rhs);
+    }
     if lhs.tag == T_STR {
         return rhs.tag == T_STR && text_order(in machine, lhs, rhs) == ORDER_EQUAL;
     }
@@ -3010,7 +3241,20 @@ fn literal_matches(in machine: M, at: u64, value: Val) -> bool {
     let kind = machine.program.op(at);
     let lo = machine.program.op(inc(at));
     let hi = machine.program.op(add(at, 2));
+    if kind == widen_u64(Lit::WideInt) {
+        // `Exact::of(U128, n)` against the value's exact value.
+        return is_wide_kind(value.tag)
+            && !exact_negative(in machine, value)
+            && exact_pattern(in machine, value)
+                == (wrapping_shl_u128(widen_u128(hi), 64) | widen_u128(lo));
+    }
     if kind == widen_u64(Lit::Int) {
+        if is_wide_kind(value.tag) {
+            let literal_negative = (hi >> 63) == 1;
+            return exact_negative(in machine, value) == literal_negative
+                && exact_pattern(in machine, value)
+                    == (wrapping_shl_u128(widen_u128(hi), 64) | widen_u128(lo));
+        }
         if value.tag > K_I32 {
             return false;
         }
@@ -3133,9 +3377,12 @@ fn bool_val(value: bool) -> Val {
     Val { tag: T_BOOL, payload: if value { 1 } else { 0 } }
 }
 
-// `binary` (without floats and 128-bit integers); the failure code in `failure`.
+// `binary`; the failure code in `failure`.
 fn binary(inout machine: M, code: u64, lhs: Val, rhs: Val, inout failure: u8) -> Val {
     let op = wrapping_u8(code);
+    if is_wide_kind(lhs.tag) || is_wide_kind(rhs.tag) {
+        return wide_binary(inout machine, code, lhs, rhs, inout failure);
+    }
     if lhs.tag <= K_I32 && rhs.tag <= K_I32 {
         let lhs_kind = lhs.tag;
         if op == B_SHL || op == B_SHR {
@@ -3472,7 +3719,7 @@ fn float_unary(inout machine: M, code: u64, value: Val) -> Val {
     Val { tag: T_F64, payload: value.payload }
 }
 
-// `unary` (without 128-bit integers).
+// `unary`.
 fn unary(inout machine: M, code: u64, value: Val, inout failure: u8) -> Val {
     if code == U_NOT {
         if value.tag == T_BOOL {
@@ -3498,6 +3745,17 @@ fn unary(inout machine: M, code: u64, value: Val, inout failure: u8) -> Val {
     if code >= U_CONV {
         let family = wrapping_sub(code, U_CONV) / CONV_STRIDE;
         let target_kind = wrapping_u8(wrapping_sub(code, U_CONV) % CONV_STRIDE);
+        if !is_float(value) && (is_wide_kind(value.tag) || is_wide_kind(target_kind)) {
+            if !is_integer(value) {
+                fail(inout machine, "invalid conversion operand");
+                return undef();
+            }
+            return wide_convert(inout machine, family, target_kind, value, inout failure);
+        }
+        if is_float(value) && is_wide_kind(target_kind) && family == C_SATURATING {
+            decline(inout machine, "a float-to-128-bit conversion", NONE32);
+            return undef();
+        }
         if family == C_SATURATING {
             let n = if is_float(value) {
                 let f = if value.tag == T_F32 {
@@ -3542,6 +3800,18 @@ fn unary(inout machine: M, code: u64, value: Val, inout failure: u8) -> Val {
             return undef();
         }
         return int_val(target_kind, exact_value);
+    }
+    if is_wide_kind(value.tag) {
+        let signed = value.tag == W_I128;
+        let pattern = wide_pattern(in machine, value);
+        if code == U_INV {
+            return wide_val(inout machine, signed, pattern ^ U128_MAX);
+        }
+        let negated = negate_wide(signed, pattern, inout failure);
+        if failure != F_OK {
+            return undef();
+        }
+        return wide_val(inout machine, signed, negated);
     }
     if value.tag > K_I32 {
         fail(inout machine, "invalid unary operands");
@@ -4070,11 +4340,23 @@ fn step(inout machine: M) {
         let lo = machine.program.op(inc(operand_at));
         if kind == widen_u64(Lit::Int) {
             let hi = machine.program.op(add(operand_at, 2));
-            result = if hi == 0 && (lo >> 63) == 1 {
-                Val { tag: K_U64, payload: lo }
+            // `int_literal_value`: an `i64` where it fits, then a `u64`,
+            // then a signed 128-bit pattern.
+            let negative_word = (lo >> 63) == 1;
+            if hi == 0 && !negative_word {
+                result = Val { tag: K_I64, payload: lo };
+            } else if hi == NONE64 && negative_word {
+                result = Val { tag: K_I64, payload: lo };
+            } else if hi == 0 {
+                result = Val { tag: K_U64, payload: lo };
             } else {
-                Val { tag: K_I64, payload: lo }
-            };
+                let pattern = wrapping_shl_u128(widen_u128(hi), 64) | widen_u128(lo);
+                result = wide_val(inout machine, true, pattern);
+            }
+        } else if kind == widen_u64(Lit::WideInt) {
+            let hi = machine.program.op(add(operand_at, 2));
+            let pattern = wrapping_shl_u128(widen_u128(hi), 64) | widen_u128(lo);
+            result = wide_val(inout machine, false, pattern);
         } else if kind == widen_u64(Lit::Bool) {
             result = bool_val(lo != 0);
         } else if kind == widen_u64(Lit::Float) {
@@ -6303,6 +6585,10 @@ fn value_type(inout machine: M, value: Val, depth: u64) -> u32 {
         return machine.ctx.types.named0(known.i16_);
     } else if value.tag == K_I32 {
         return machine.ctx.types.named0(known.i32_);
+    } else if value.tag == W_I128 {
+        return machine.ctx.types.named0(known.i128_);
+    } else if value.tag == W_U128 {
+        return machine.ctx.types.named0(known.u128_);
     } else if value.tag == T_F64 {
         return machine.ctx.types.named0(known.f64_);
     } else if value.tag == T_F32 {

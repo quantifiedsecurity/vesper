@@ -1,0 +1,288 @@
+// The 128-bit integers of the evaluator (`i128` and `u128`): the pattern
+// operations of vesper-core's numeric/wide.rs and the 128-bit arm of
+// `wide_binary` in src/runtime.rs.
+//
+// A value of either kind is its two's-complement bit pattern as a `u128`
+// (the signed kind reads it as an `i128`). The machine keeps the patterns
+// in a table and a value's payload indexes it (machine.ves). Every
+// operation here takes and returns patterns; a failure goes in `failure`
+// with arith.ves's codes.
+
+use self::arith::{
+    B_ADD, B_DIV, B_EQ, B_GE, B_GT, B_LE, B_LT, B_MUL, B_NE, B_REM, B_SAT_ADD, B_SAT_SUB, B_SUB,
+    F_DIV_ZERO, F_OK, F_OVERFLOW
+};
+
+// The value tags of the two kinds (beside the narrow kinds 0..=7 and the
+// machine's other tags).
+pub const W_I128: u8 = 20;
+pub const W_U128: u8 = 21;
+
+// The bits of a 128-bit kind.
+pub const WIDE_BITS: u64 = 128;
+
+// `u128::MAX` and the patterns of `i128::MIN` and `i128::MAX`.
+pub const U128_MAX: u128 = 340282366920938463463374607431768211455;
+pub const I128_MIN_PATTERN: u128 = 170141183460469231731687303715884105728;
+pub const I128_MAX_PATTERN: u128 = 170141183460469231731687303715884105727;
+
+const DECIMAL_BASE: u128 = 10;
+const ASCII_ZERO: u8 = 48;
+const ASCII_MINUS: u8 = 45;
+
+pub fn is_wide_kind(kind: u8) -> bool {
+    kind == W_I128 || kind == W_U128
+}
+
+// The pattern of `n` as a `u128`, and the `i128` a pattern reads as.
+pub fn pattern_of_i128(n: i128) -> u128 {
+    wrapping_u128(n)
+}
+
+pub fn signed_of(pattern: u128) -> i128 {
+    wrapping_i128(pattern)
+}
+
+// Whether `pattern` is negative in the kind `signed` selects.
+pub fn is_negative(signed: bool, pattern: u128) -> bool {
+    signed && pattern >= I128_MIN_PATTERN
+}
+
+fn signed_arith(op: u8, a: i128, b: i128) -> Option[i128] {
+    handle Fail[ArithOverflow] in {
+        Option::Some(
+            if op == B_ADD {
+                a + b
+            } else if op == B_SUB {
+                a - b
+            } else {
+                a * b
+            }
+        )
+    } with {
+        return value => value,
+        raise(e, resume) => Option::None,
+    }
+}
+
+fn unsigned_arith(op: u8, a: u128, b: u128) -> Option[u128] {
+    handle Fail[ArithOverflow] in {
+        Option::Some(
+            if op == B_ADD {
+                a + b
+            } else if op == B_SUB {
+                a - b
+            } else {
+                a * b
+            }
+        )
+    } with {
+        return value => value,
+        raise(e, resume) => Option::None,
+    }
+}
+
+// `/` and `%` with a nonzero divisor (and, for `%`, one that is not -1).
+fn signed_div_rem(op: u8, a: i128, b: i128) -> Option[i128] {
+    handle Fail[RuntimeError] in {
+        handle Fail[ArithOverflow] in {
+            Option::Some(if op == B_DIV { a / b } else { a % b })
+        } with {
+            return value => value,
+            raise(e, resume) => Option::None,
+        }
+    } with {
+        return value => value,
+        raise(e, resume) => Option::None,
+    }
+}
+
+fn unsigned_div_rem(op: u8, a: u128, b: u128) -> Option[u128] {
+    handle Fail[RuntimeError] in {
+        Option::Some(if op == B_DIV { a / b } else { a % b })
+    } with {
+        return value => value,
+        raise(e, resume) => Option::None,
+    }
+}
+
+// `wide::checked`: `+ - * / %` of the kind `signed` selects.
+pub fn checked_wide(signed: bool, op: u8, a: u128, b: u128, inout failure: u8) -> u128 {
+    let divides = op == B_DIV || op == B_REM;
+    if divides && b == 0 {
+        failure = F_DIV_ZERO;
+        return 0;
+    }
+    let mut ok = false;
+    let mut result: u128 = 0;
+    if signed {
+        let x = signed_of(a);
+        let y = signed_of(b);
+        let minus_one: i128 = wrapping_sub(0, 1);
+        let outcome = if op == B_REM && y == minus_one {
+            // MIN % -1 is 0, as for every signed kind.
+            Option::Some(0)
+        } else if divides {
+            signed_div_rem(op, x, y)
+        } else {
+            signed_arith(op, x, y)
+        };
+        match outcome {
+            Option::Some(value) => {
+                ok = true;
+                result = pattern_of_i128(value);
+            }
+            Option::None => {}
+        }
+    } else {
+        let outcome = if divides {
+            unsigned_div_rem(op, a, b)
+        } else {
+            unsigned_arith(op, a, b)
+        };
+        match outcome {
+            Option::Some(value) => {
+                ok = true;
+                result = value;
+            }
+            Option::None => {}
+        }
+    }
+    if !ok {
+        failure = F_OVERFLOW;
+        return 0;
+    }
+    result
+}
+
+// `IntegerKind::saturating` of `+ - *` (`op` is B_SAT_ADD, B_SAT_SUB or B_SAT_MUL).
+pub fn saturating_wide(signed: bool, op: u8, a: u128, b: u128) -> u128 {
+    let base = if op == B_SAT_ADD {
+        B_ADD
+    } else if op == B_SAT_SUB {
+        B_SUB
+    } else {
+        B_MUL
+    };
+    let mut status: u8 = F_OK;
+    let value = checked_wide(signed, base, a, b, inout status);
+    if status == F_OK {
+        return value;
+    }
+    let low = if !signed {
+        base == B_SUB
+    } else if base == B_MUL {
+        is_negative(true, a) != is_negative(true, b)
+    } else {
+        is_negative(true, a)
+    };
+    if low {
+        if signed { I128_MIN_PATTERN } else { 0 }
+    } else if signed {
+        I128_MAX_PATTERN
+    } else {
+        U128_MAX
+    }
+}
+
+// `wide::checked_neg`: `-a`, a failure unless the result is in range.
+pub fn negate_wide(signed: bool, a: u128, inout failure: u8) -> u128 {
+    if signed {
+        if a == I128_MIN_PATTERN {
+            failure = F_OVERFLOW;
+            return 0;
+        }
+        return wrapping_sub(0, a);
+    }
+    if a != 0 {
+        failure = F_OVERFLOW;
+    }
+    0
+}
+
+// `wide::compare` read as the comparison operator `op`.
+pub fn compare_wide(signed: bool, op: u8, a: u128, b: u128) -> bool {
+    let x = signed_of(a);
+    let y = signed_of(b);
+    if op == B_EQ {
+        a == b
+    } else if op == B_NE {
+        a != b
+    } else if op == B_LT {
+        if signed { x < y } else { a < b }
+    } else if op == B_LE {
+        if signed { x <= y } else { a <= b }
+    } else if op == B_GT {
+        if signed { x > y } else { a > b }
+    } else if signed {
+        x >= y
+    } else {
+        a >= b
+    }
+}
+
+// `wide::shift`: `<<` (`left`) or `>>` by an amount in `0..128`.
+pub fn shift_wide(signed: bool, left: bool, a: u128, amount: u128) -> u128 {
+    let by = wrapping_u32(wrapping_u64(amount));
+    if left {
+        wrapping_shl_u128(a, by)
+    } else if signed {
+        wrapping_shr_i128_pattern(a, by)
+    } else {
+        wrapping_shr_u128(a, by)
+    }
+}
+
+// An arithmetic right shift of a pattern read as an `i128`.
+fn wrapping_shr_i128_pattern(a: u128, by: u32) -> u128 {
+    pattern_of_i128(wrapping_shr_i128(signed_of(a), by))
+}
+
+// `wide::rotate`: by `amount` modulo 128 (`amount` is already below it).
+pub fn rotate_wide(left: bool, a: u128, amount: u128) -> u128 {
+    if left {
+        rotate_left(a, amount)
+    } else {
+        rotate_right(a, amount)
+    }
+}
+
+// The decimal text of a value (`Display`).
+pub fn put_decimal(inout r#out: ChunkSeq[u8], signed: bool, pattern: u128) {
+    let mut magnitude = pattern;
+    if is_negative(signed, pattern) {
+        r#out.push(ASCII_MINUS);
+        magnitude = wrapping_sub(0, pattern);
+    }
+    let mut digits: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    loop {
+        let digit = wrapping_u8(magnitude % DECIMAL_BASE);
+        digits.push(wrapping_add(ASCII_ZERO, digit));
+        magnitude = magnitude / DECIMAL_BASE;
+        if magnitude == 0 {
+            break;
+        }
+    }
+    let count = digits.len();
+    for j in 0..count {
+        r#out.push(u8_of(in digits, wrapping_sub(wrapping_sub(count, 1), j)));
+    }
+}
+
+fn u8_of(in digits: ChunkSeq[u8], index: u64) -> u8 {
+    match digits.try_get(index) {
+        Option::Some(byte) => byte,
+        Option::None => ASCII_ZERO,
+    }
+}
+
+// `a % n` for a nonzero `n` (a bit width): the remainder of a shift or
+// rotation amount.
+pub fn residue(a: u128, n: u128) -> u128 {
+    handle Fail[RuntimeError] in {
+        a % n
+    } with {
+        return value => value,
+        raise(e, resume) => 0,
+    }
+}

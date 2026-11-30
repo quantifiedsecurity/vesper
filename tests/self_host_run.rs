@@ -456,6 +456,148 @@ const PROGRAMS: &[(&str, &str)] = &[
         "region_first_chunk",
         "fn main() -> i64 { region r(8) { let x = r.box((1, 2)); 0 } }",
     ),
+    (
+        // 128-bit integers: checked arithmetic, its failures and the signed
+        // corners, then the total operators.
+        "wide_arith",
+        "fn w(hi: u64, lo: u64) -> u128 { (widen_u128(hi) << 64) | widen_u128(lo) } \
+         fn s(hi: u64, lo: u64) -> i128 { wrapping_i128(w(hi, lo)) } \
+         fn add(a: u128, b: u128) -> u128 { handle Fail[ArithOverflow] in { a + b } with { \
+         return v => v, raise(e, k) => 7 } } \
+         fn mul(a: i128, b: i128) -> i128 { handle Fail[ArithOverflow] in { a * b } with { \
+         return v => v, raise(e, k) => 8 } } \
+         fn sub(a: u128, b: u128) -> u128 { handle Fail[ArithOverflow] in { a - b } with { \
+         return v => v, raise(e, k) => 9 } } \
+         fn div(a: i128, b: i128) -> i128 { handle Fail[RuntimeError] in { \
+         handle Fail[ArithOverflow] in { a / b } with { return v => v, raise(e, k) => 1 } } \
+         with { return v => v, raise(e, k) => 2 } } \
+         fn rem(a: i128, b: i128) -> i128 { handle Fail[RuntimeError] in { a % b } with { \
+         return v => v, raise(e, k) => 3 } } \
+         fn udiv(a: u128, b: u128) -> (u128, u128) { handle Fail[RuntimeError] in { (a / b, a % b) } \
+         with { return v => v, raise(e, k) => (4, 4) } } \
+         fn main() -> (u128, u128, i128, i128, i128, i128, i128, (u128, u128), (u128, u128), u128, u128, \
+         bool, bool, bool, bool) { \
+         let max = w(18446744073709551615, 18446744073709551615); \
+         let min = s(9223372036854775808, 0); \
+         (add(max, 1), add(5, 6), mul(min, -1), mul(s(1, 0), 3), div(min, 3), div(min, -1), div(5, 0), \
+         udiv(max, w(0, 10)), udiv(5, 0), sub(0, 1), sub(w(2, 0), w(1, 5)), \
+         min < 0, max > w(0, 1), min <= min, max != w(0, 1)) }",
+    ),
+    (
+        "wide_signed_rem",
+        "fn rem(a: i128, b: i128) -> i128 { handle Fail[RuntimeError] in { a % b } with { \
+         return v => v, raise(e, k) => 3 } } \
+         fn main() -> (i128, i128, i128, i128) { \
+         let min = wrapping_i128((widen_u128(9223372036854775808) << 64)); \
+         let neg: i128 = -7; (rem(min, -1), rem(neg, 3), rem(7, -3), rem(5, 0)) }",
+    ),
+    (
+        "wide_total",
+        "fn w(hi: u64, lo: u64) -> u128 { (widen_u128(hi) << 64) | widen_u128(lo) } \
+         fn s(hi: u64, lo: u64) -> i128 { wrapping_i128(w(hi, lo)) } \
+         fn main() -> (u128, u128, i128, i128, u128, u128, i128, i128, i128, u128, u128, u128) { \
+         let max = w(18446744073709551615, 18446744073709551615); \
+         let min = s(9223372036854775808, 0); let one: u128 = 1; let top = wrapping_sub(min, 1); \
+         (wrapping_add(max, one), wrapping_mul(max, max), top, wrapping_mul(min, -1), max +| 5, \
+         w(3, 0) -| w(4, 0), min -| 1, top +| 1, min *| 2, w(1, 0) *| w(1, 0), \
+         w(0, 255) & w(3, 15), w(1, 0) ^ (w(0, 5) | w(2, 0))) }",
+    ),
+    (
+        "wide_shifts",
+        "fn w(hi: u64, lo: u64) -> u128 { (widen_u128(hi) << 64) | widen_u128(lo) } \
+         fn s(hi: u64, lo: u64) -> i128 { wrapping_i128(w(hi, lo)) } \
+         fn shl(x: u128, n: u128) -> u128 { handle Fail[ArithOverflow] in { x << n } with { \
+         return v => v, raise(e, k) => 5 } } \
+         fn shr(x: i128, n: i64) -> i128 { handle Fail[ArithOverflow] in { x >> n } with { \
+         return v => v, raise(e, k) => 6 } } \
+         fn narrow(x: u8, n: u128) -> u8 { handle Fail[ArithOverflow] in { x << n } with { \
+         return v => v, raise(e, k) => 7 } } \
+         fn main() -> (u128, u128, u128, i128, i128, i128, u8, u8, u128, u128, u128, i128, i64, i64, u128) { \
+         let min = s(9223372036854775808, 0); let big: u128 = 340282366920938463463374607431768211455; \
+         (shl(1, 127), shl(1, 128), shl(w(0, 3), 100), shr(min, 127), shr(min, 128), shr(min, -1), \
+         narrow(3, 7), narrow(3, 8), rotate_left(w(8, 1), 3), rotate_right(w(8, 1), big), \
+         w(1, 3) <<% 130, min >>% 191, rotate_right(5, w(0, 1)), rotate_left(129, big), w(7, 7) >>% 64) }",
+    ),
+    (
+        "wide_shifts_by_wide",
+        "fn q(a: u64, n: u128) -> u64 { rotate_right(a, n) } \
+         fn t(a: i32, n: u128) -> i32 { handle Fail[ArithOverflow] in { a >> n } with { \
+         return v => v, raise(e, k) => 9 } } \
+         fn main() -> (u64, u64, i32, i32, i32, u8) { let big: u128 = 340282366920938463463374607431768211455; \
+         let n: u128 = 3; let x: u8 = 130; (q(1, 1), q(1, big), t(-64, 2), t(-64, 32), t(-64, big), x <<% n) }",
+    ),
+    (
+        "wide_casts",
+        "fn narrow(x: u128) -> u64 { handle Fail[ArithOverflow] in { narrow_u64(x) } with { \
+         return v => v, raise(e, k) => 1 } } \
+         fn snarrow(x: i128) -> i64 { handle Fail[ArithOverflow] in { narrow_i64(x) } with { \
+         return v => v, raise(e, k) => 2 } } \
+         fn main() -> (u128, i128, i128, u64, u64, i64, i64, u128, u128, i128, i128, i8, u128, u8, u64) { \
+         let a: u64 = 18446744073709551615; let b: i64 = -5; \
+         let max: u128 = 340282366920938463463374607431768211455; let m: i128 = -5; \
+         (widen_u128(a), widen_i128(b), widen_i128(a), narrow(widen_u128(a)), narrow(max), snarrow(m), \
+         snarrow(widen_i128(a)), wrapping_u128(b), wrapping_u128(m), wrapping_i128(max), widen_i128(b), \
+         wrapping_i8(max), max as| u128, wrapping_u8(m), wrapping_u64(max)) }",
+    ),
+    (
+        "wide_saturating_casts",
+        "fn main() -> (u128, i128, u64, i64, u8, i128, u128, i8) { \
+         let max: u128 = 340282366920938463463374607431768211455; let m: i128 = -5; \
+         let big: i128 = 170141183460469231731687303715884105727; \
+         let a: u64 = 18446744073709551615; \
+         (m as| u128, max as| i128, max as| u64, big as| i64, m as| u8, a as| i128, big as| u128, big as| i8) }",
+    ),
+    (
+        "wide_unary",
+        "fn neg(x: i128) -> i128 { handle Fail[ArithOverflow] in { -x } with { \
+         return v => v, raise(e, k) => 1 } } \
+         fn uneg(x: u128) -> u128 { handle Fail[ArithOverflow] in { -x } with { \
+         return v => v, raise(e, k) => 2 } } \
+         fn main() -> (i128, i128, u128, u128, u128, i128, i128) { \
+         let min = wrapping_i128((widen_u128(9223372036854775808) << 64)); \
+         let top: u128 = 340282366920938463463374607431768211455; let zero: i128 = 0; \
+         (neg(5), neg(min), uneg(0), uneg(1), ~top, ~min, ~zero) }",
+    ),
+    (
+        "wide_patterns",
+        "fn name(x: u128) -> i64 { match x { 0 => 1, 18446744073709551616 => 2, \
+         340282366920938463463374607431768211455 => 3, 255 => 5, _ => 4 } } \
+         fn sign(x: i128) -> i64 { match x { -170141183460469231731687303715884105728 => 1, 0 => 2, \
+         -1 => 6, 170141183460469231731687303715884105727 => 7, _ => 3 } } \
+         fn main() -> (i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64) { \
+         let big: u128 = 18446744073709551616; \
+         (name(0), name(big), name(340282366920938463463374607431768211455), name(255), name(7), \
+         sign(-170141183460469231731687303715884105728), sign(0), sign(-1), \
+         sign(170141183460469231731687303715884105727), sign(9), name(big + 1), \
+         match (1, big) { (1, 18446744073709551616) => 8, _ => 9 }) }",
+    ),
+    (
+        "wide_aggregates",
+        "enum E { A(u128), B(i128, bool) } \
+         fn main() -> ((u128, i128), E, E, bool, bool, Option[u128]) { \
+         let x = (340282366920938463463374607431768211455, -170141183460469231731687303715884105728); \
+         let (p, q) = x; let y = (wrapping_add(p, 2), q); \
+         (y, E::A(18446744073709551616), E::B(-1, true), x == x, x == y, \
+         Option::Some(18446744073709551616)) }",
+    ),
+    (
+        "wide_loop",
+        "fn mix(h: u128, x: u128) -> u128 { wrapping_mul(h ^ x, 1099511628211) } \
+         fn main() -> (u128, i128, u64) { let mut h: u128 = 14695981039346656037; \
+         let mut acc: i128 = 0; let mut n: u64 = 0; \
+         for i in 0..300 { let a: u128 = (wrapping_u128(i) << 70) | wrapping_u128(i); \
+         let b: i128 = wrapping_i128(a) >> 3; h = mix(h, rotate_left(a, wrapping_u128(i))); \
+         acc = wrapping_add(acc, b); if wrapping_i128(h) < acc { n = wrapping_add(n, 1); } } \
+         (h, acc, n) }",
+    ),
+    (
+        "wide_literals_big",
+        "fn main() -> (u128, i128, i128, u128, u128, bool) { \
+         let a = 18446744073709551616; let b: i128 = -9223372036854775809; \
+         let c: i128 = 9223372036854775807; let d: u128 = 9223372036854775808; \
+         (340282366920938463463374607431768211455, a, b, wrapping_add(widen_u128(18446744073709551615), 1), d, \
+         c == 9223372036854775807) }",
+    ),
     // `dyn` parameters: each call builds the callee's vtable from the
     // argument's type (`in` and `inout`), a callee forwards its own to another
     // `dyn` parameter, and a recursive one forwards to itself.
