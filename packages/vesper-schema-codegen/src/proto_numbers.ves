@@ -1,0 +1,138 @@
+use self::{valid_proto_field_number};
+
+// Integer literals in .proto files may be decimal, octal, or hexadecimal.
+// Reject invalid digits and overflow before accepting a field number.
+pub const U64_MAX_VALUE: u64 = 18446744073709551615;
+const DECIMAL_BASE: u64 = 10;
+const OCTAL_BASE: u64 = 8;
+const HEX_BASE: u64 = 16;
+const DECIMAL_LIMIT: u64 = 1844674407370955161;
+const DECIMAL_LAST_DIGIT: u64 = 5;
+const OCTAL_LIMIT: u64 = 2305843009213693951;
+const OCTAL_LAST_DIGIT: u64 = 7;
+const HEX_LIMIT: u64 = 1152921504606846975;
+const HEX_LAST_DIGIT: u64 = 15;
+
+enum Ascii: _ {
+    Zero = 48,
+    Nine = 57,
+    UpperA = 65,
+    UpperF = 70,
+    UpperX = 88,
+    LowerA = 97,
+    LowerF = 102,
+    LowerX = 120,
+}
+
+fn digit(c: u8) -> Option[u64] {
+    if c >= Ascii::Zero && c <= Ascii::Nine {
+        Option::Some(widen_u64(wrapping_sub(c, Ascii::Zero)))
+    } else if c >= Ascii::UpperA && c <= Ascii::UpperF {
+        Option::Some(wrapping_add(widen_u64(wrapping_sub(c, Ascii::UpperA)), DECIMAL_BASE))
+    } else if c >= Ascii::LowerA && c <= Ascii::LowerF {
+        Option::Some(wrapping_add(widen_u64(wrapping_sub(c, Ascii::LowerA)), DECIMAL_BASE))
+    } else {
+        Option::None
+    }
+}
+
+pub fn parse_unsigned(in text: Slice[u8]) -> Option[u64] {
+    if text.len() == 0 {
+        return Option::None;
+    }
+    let mut base = DECIMAL_BASE;
+    let mut pos: u64 = 0;
+    if text.try_get(0) == Option::Some(Ascii::Zero) && text.len() > 1 {
+        match text.try_get(1) {
+            Option::Some(Ascii::LowerX) | Option::Some(Ascii::UpperX) => {
+                base = HEX_BASE;
+                pos = 2;
+            },
+            _ => {
+                base = OCTAL_BASE;
+                pos = 1;
+            },
+        }
+    }
+    if pos >= text.len() {
+        return Option::None;
+    }
+    let mut value: u64 = 0;
+    loop {
+        if pos >= text.len() {
+            break;
+        }
+        let c = match text.try_get(pos) {
+            Option::Some(item) => item,
+            Option::None => return Option::None,
+        };
+        let part = match digit(c) {
+            Option::Some(item) => item,
+            Option::None => return Option::None,
+        };
+        let (limit, last) = if base == HEX_BASE {
+            (HEX_LIMIT, HEX_LAST_DIGIT)
+        } else if base == OCTAL_BASE {
+            (OCTAL_LIMIT, OCTAL_LAST_DIGIT)
+        } else {
+            (DECIMAL_LIMIT, DECIMAL_LAST_DIGIT)
+        };
+        if part >= base || value > limit || (value == limit && part > last) {
+            return Option::None;
+        }
+        value = wrapping_add(wrapping_mul(value, base), part);
+        pos = wrapping_add(pos, 1);
+    }
+    Option::Some(value)
+}
+
+// Field numbers are a stricter subset of Protobuf integer literals.
+pub fn parse_field_number(in text: Slice[u8]) -> Option[u64] {
+    match parse_unsigned(in text) {
+        Option::Some(number) => if valid_proto_field_number(number) {
+            Option::Some(number)
+        } else {
+            Option::None
+        },
+        Option::None => Option::None,
+    }
+}
+
+test {
+    fn test_integer_bases() -> bool {
+        let decimal = "42";
+        let octal = "052";
+        let hex = "0x2A";
+        let zero = "0";
+        parse_unsigned(in decimal.as_bytes()) == Option::Some(42)
+            && parse_unsigned(in octal.as_bytes()) == Option::Some(42)
+            && parse_unsigned(in hex.as_bytes()) == Option::Some(42)
+            && parse_unsigned(in zero.as_bytes()) == Option::Some(0)
+    }
+
+    fn test_rejects_bad_digits_and_overflow() -> bool {
+        let empty = "";
+        let prefix = "0x";
+        let bad_octal = "08";
+        let bad_hex = "0x2g";
+        let max = "18446744073709551615";
+        let overflow = "18446744073709551616";
+        parse_unsigned(in empty.as_bytes()) == Option::None
+            && parse_unsigned(in prefix.as_bytes()) == Option::None
+            && parse_unsigned(in bad_octal.as_bytes()) == Option::None
+            && parse_unsigned(in bad_hex.as_bytes()) == Option::None
+            && parse_unsigned(in max.as_bytes()) == Option::Some(U64_MAX_VALUE)
+            && parse_unsigned(in overflow.as_bytes()) == Option::None
+    }
+
+    fn test_field_number_constraints() -> bool {
+        let valid = "0x10";
+        let zero = "0";
+        let reserved = "19000";
+        let excessive = "536870912";
+        parse_field_number(in valid.as_bytes()) == Option::Some(16)
+            && parse_field_number(in zero.as_bytes()) == Option::None
+            && parse_field_number(in reserved.as_bytes()) == Option::None
+            && parse_field_number(in excessive.as_bytes()) == Option::None
+    }
+}

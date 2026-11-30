@@ -1,0 +1,155 @@
+use @vesper-std/hash::blake3::{blake3_derive_key, digest_bytes};
+
+const SOURCE_BLOB_CONTEXT: Str = "vesper-loom-cas 2026-11 v1 source blob";
+const ARTIFACT_BLOB_CONTEXT: Str = "vesper-loom-cas 2026-11 v1 artifact blob";
+const SOURCE_TREE_CONTEXT: Str = "vesper-loom-cas 2026-11 v1 source tree";
+const DERIVATION_CONTEXT: Str = "vesper-loom-cas 2026-11 v1 derivation key";
+const HEX_NIBBLE_BITS: u32 = 4;
+const HEX_NIBBLE_MASK: u8 = 15;
+
+fn digest(in context: Str, in bytes: Slice[u8], max_bytes: u64) -> Option[ChunkSeq[u8]] {
+    if bytes.len() > max_bytes {
+        return Option::None;
+    }
+    let mut output = ChunkSeq::new[u8]();
+    digest_bytes(blake3_derive_key(in context, in bytes), inout output);
+    Option::Some(output)
+}
+
+pub fn source_blob_digest(in bytes: Slice[u8], max_bytes: u64) -> Option[ChunkSeq[u8]] {
+    digest(in SOURCE_BLOB_CONTEXT, in bytes, max_bytes)
+}
+
+pub fn artifact_blob_digest(in bytes: Slice[u8], max_bytes: u64) -> Option[ChunkSeq[u8]] {
+    digest(in ARTIFACT_BLOB_CONTEXT, in bytes, max_bytes)
+}
+
+// The caller must validate the canonical tree encoding before using its ID.
+pub fn hash_source_tree_encoding(in bytes: Slice[u8], max_bytes: u64) -> Option[ChunkSeq[u8]] {
+    digest(in SOURCE_TREE_CONTEXT, in bytes, max_bytes)
+}
+
+// This hashes supplied bytes only. The caller must separately validate that
+// they are a complete canonical VLDI encoding before treating it as a key.
+pub fn hash_derivation_encoding(in bytes: Slice[u8], max_bytes: u64) -> Option[ChunkSeq[u8]] {
+    digest(in DERIVATION_CONTEXT, in bytes, max_bytes)
+}
+
+fn matches_hex(in hash: Slice[u8], in expected: Str) -> bool {
+    let digits = "0123456789abcdef";
+    let mut hex = ChunkSeq::new[u8]();
+    for byte in hash {
+        let high = wrapping_shr_u8(byte, HEX_NIBBLE_BITS);
+        let low = byte & HEX_NIBBLE_MASK;
+        match digits.as_bytes().try_get(widen_u64(high)) {
+            Option::Some(value) => hex.push(value),
+            Option::None => return false,
+        }
+        match digits.as_bytes().try_get(widen_u64(low)) {
+            Option::Some(value) => hex.push(value),
+            Option::None => return false,
+        }
+    }
+    hex.as_slice().eq(in expected.as_bytes())
+}
+
+fn fixture_string(inout bytes: ChunkSeq[u8], in value: Str) {
+    bytes.push(wrapping_u8(value.len()));
+    bytes.push(0);
+    bytes.push(0);
+    bytes.push(0);
+    bytes.extend(in value.as_bytes());
+}
+
+test {
+    fn test_derivation_golden() -> bool {
+        let mut encoding = ChunkSeq::new[u8]();
+        encoding.extend(in "VLDI".as_bytes());
+        encoding.push(1);
+        encoding.push(0);
+        encoding.push(0);
+        encoding.push(0);
+        encoding.push(3);
+        fixture_string(inout encoding, in "vesper-codegen-clif");
+        fixture_string(inout encoding, in "0.1.0");
+        encoding.push(1);
+        fixture_string(inout encoding, in "x86_64-unknown-linux-gnu");
+        encoding.push(1);
+        encoding.push(0);
+        encoding.push(0);
+        encoding.push(0);
+        fixture_string(inout encoding, in "opt-level");
+        fixture_string(inout encoding, in "2");
+        encoding.push(1);
+        encoding.push(0);
+        encoding.push(0);
+        encoding.push(0);
+        fixture_string(inout encoding, in "source");
+        encoding.push(1);
+        encoding.push(2);
+        encoding.push(0x24);
+        encoding.push(0x82);
+        encoding.push(0xff);
+        encoding.push(0x30);
+        encoding.push(0x79);
+        encoding.push(0x2f);
+        encoding.push(0x10);
+        encoding.push(0x7f);
+        encoding.push(0x7e);
+        encoding.push(0x93);
+        encoding.push(0x99);
+        encoding.push(0x90);
+        encoding.push(0xc1);
+        encoding.push(0xab);
+        encoding.push(0x45);
+        encoding.push(0x19);
+        encoding.push(0x7a);
+        encoding.push(0x41);
+        encoding.push(0x36);
+        encoding.push(0x26);
+        encoding.push(0xd1);
+        encoding.push(0x77);
+        encoding.push(0xcb);
+        encoding.push(0x96);
+        encoding.push(0xd4);
+        encoding.push(0xb3);
+        encoding.push(0x8e);
+        encoding.push(0x56);
+        encoding.push(0x12);
+        encoding.push(0xd1);
+        encoding.push(0x46);
+        encoding.push(0xd5);
+        let result = match hash_derivation_encoding(in encoding.as_slice(), 256) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        matches_hex(
+            in result.as_slice(),
+            in "3e90a8c83313fd544b0f07549bd8af11c2ec9d85f8aa26971a846dcabe11948c"
+        )
+    }
+
+    fn test_source_blob_golden() -> bool {
+        let input = "vesper";
+        let expected = "f9d86c28af87cdf6ceec016efdfb89ed94391ba12041d48c887075289f94aabe";
+        let hash = match source_blob_digest(in input.as_bytes(), 6) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        matches_hex(in hash.as_slice(), in expected.as_str())
+    }
+
+    fn test_domain_separation_and_budget() -> bool {
+        let input = "vesper";
+        let source = match source_blob_digest(in input.as_bytes(), 6) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let artifact = match artifact_blob_digest(in input.as_bytes(), 6) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        !source.as_slice().eq(in artifact.as_slice())
+            && source_blob_digest(in input.as_bytes(), 5) == Option::None
+    }
+}

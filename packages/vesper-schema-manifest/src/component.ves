@@ -1,0 +1,127 @@
+use self::keys::{artifact_blob_digest};
+use self::plan::{Plan, read_plan};
+
+const WASM_MAGIC: Str = "\0asm";
+const HEADER_BYTES: u64 = 8;
+const VERSION_FIRST_OFFSET: u64 = 4;
+const COMPONENT_VERSION: u8 = 13;
+const LAYER_FIRST_OFFSET: u64 = 6;
+const COMPONENT_LAYER: u8 = 1;
+const ARTIFACT_DOMAIN: u8 = 3;
+const BLOB_KIND: u8 = 1;
+
+// This classifies only the WebAssembly component header. It does not parse
+// sections, verify WIT exports, or establish that the component is runnable.
+pub fn has_component_header(in bytes: Slice[u8]) -> bool {
+    bytes.len() >= HEADER_BYTES
+        && bytes[0..WASM_MAGIC.len()].eq(in WASM_MAGIC.as_bytes())
+        && bytes.try_get(VERSION_FIRST_OFFSET) == Option::Some(COMPONENT_VERSION)
+        && bytes.try_get(wrapping_add(VERSION_FIRST_OFFSET, 1)) == Option::Some(0)
+        && bytes.try_get(LAYER_FIRST_OFFSET) == Option::Some(COMPONENT_LAYER)
+        && bytes.try_get(wrapping_add(LAYER_FIRST_OFFSET, 1)) == Option::Some(0)
+}
+
+// Compute an Artifact Blob identity over the exact component bytes after the
+// header check. A trusted sandbox must still validate and instantiate them.
+pub fn component_id(in bytes: Slice[u8], max_component_bytes: u64) -> Option[ChunkSeq[u8]] {
+    if !has_component_header(in bytes) {
+        return Option::None;
+    }
+    let digest = match artifact_blob_digest(in bytes, max_component_bytes) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    let mut id = ChunkSeq::new[u8]();
+    id.push(ARTIFACT_DOMAIN);
+    id.push(BLOB_KIND);
+    id.extend(in digest.as_slice());
+    Option::Some(id)
+}
+
+// Bind a step to an exact component Artifact Blob ID supplied by a trusted
+// resolver. This does not itself parse a lockfile, verify source provenance,
+// validate Wasm sections, or authorize execution.
+pub fn matches_resolved_component(
+    in plan: Plan,
+    step_index: u64,
+    in resolved_plugin: Slice[u8],
+    in expected_id: Slice[u8],
+    in bytes: Slice[u8],
+    max_component_bytes: u64
+) -> bool {
+    let step = match plan.steps.try_get(step_index) {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    if step.plugin.start > step.plugin.end || step.plugin.end > plan.text.len() {
+        return false;
+    }
+    if !plan.text[step.plugin.start..step.plugin.end].eq(in resolved_plugin) {
+        return false;
+    }
+    let actual = match component_id(in bytes, max_component_bytes) {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    actual.as_slice().eq(in expected_id)
+}
+
+test {
+    fn test_resolved_component_binds_plugin_and_artifact() -> bool {
+        let source = "[package]\ncapability_ceiling=[]\n[build-dependencies]\n\"@v/p\"={version=\"1\",wasm_step=true}\n[[codegen]]\nname=\"x\"\nplugin=\"@v/p\"\nentry=\"e\"\nmount_module=\"gen::x\"\nfuel_limit=1\nmax_output_bytes=1\ninputs=[{host=\"a\",guest=\"/in/a\"}]\nsources=[\"/in/a/x\"]\nemits_effects=[]\n";
+        let plan = match read_plan(in source.as_bytes(), 512, 1, 4, 512) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let bytes = "\0asm\x0d\0\x01\0";
+        let expected = match component_id(in bytes.as_bytes(), 8) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        matches_resolved_component(
+            in plan,
+            0,
+            in "@v/p".as_bytes(),
+            in expected.as_slice(),
+            in bytes.as_bytes(),
+            8
+        )
+            && !matches_resolved_component(
+                in plan,
+                0,
+                in "@v/other".as_bytes(),
+                in expected.as_slice(),
+                in bytes.as_bytes(),
+                8
+            )
+    }
+
+    fn test_distinguishes_wasm_headers() -> bool {
+        let component = "\0asm\x0d\0\x01\0";
+        let core = "\0asm\x01\0\0\0";
+        let native = "\x7fELF";
+        has_component_header(in component.as_bytes())
+            && !has_component_header(in core.as_bytes())
+            && !has_component_header(in native.as_bytes())
+            && !has_component_header(in "\0asm".as_bytes())
+    }
+
+    fn test_identity_binds_exact_bytes_and_limit() -> bool {
+        let mut bytes = ChunkSeq::new[u8]();
+        bytes.extend(in "\0asm\x0d\0\x01\0".as_bytes());
+        let first = match component_id(in bytes.as_slice(), 9) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        bytes.push(0);
+        let second = match component_id(in bytes.as_slice(), 9) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        first.len() == 34
+            && first.try_get(0) == Option::Some(ARTIFACT_DOMAIN)
+            && first.try_get(1) == Option::Some(BLOB_KIND)
+            && !first.as_slice().eq(in second.as_slice())
+            && component_id(in bytes.as_slice(), 8) == Option::None
+    }
+}

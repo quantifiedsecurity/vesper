@@ -1,0 +1,491 @@
+use @vesper/serde::{Kind, Limits, doc_new, string_equals};
+use @vesper/serde::index::{tok};
+use self::{
+    JsonBudget, Family, SourceRange, classify, parsed, lookup, lookup_checked, decoded_string
+};
+
+const ROOT_INDEX: u64 = 0;
+const PATH_PREFIX: u8 = 47;
+const FIRST_STATUS_DIGIT: u8 = 49;
+const LAST_STATUS_DIGIT: u8 = 53;
+const ZERO_DIGIT: u8 = 48;
+const LAST_DIGIT: u8 = 57;
+const WILDCARD: u8 = 88;
+const STATUS_WIDTH: u64 = 3;
+const HUNDRED: u64 = 100;
+const TEN: u64 = 10;
+const MAX_STATUS_EXCLUSIVE: u64 = 600;
+const EXTENSION_X: u8 = 120;
+const EXTENSION_DASH: u8 = 45;
+
+pub copy enum StatusPattern {
+    Exact(u64),
+    Class(u64),
+    Default,
+}
+
+pub copy struct ResponseStatus {
+    pub pattern: StatusPattern,
+    pub value: SourceRange,
+}
+
+pub copy enum HttpMethod {
+    Get,
+    Put,
+    Post,
+    Delete,
+    Options,
+    Head,
+    Patch,
+    Trace,
+}
+
+// Ranges include the JSON quotes for strings and point into the original
+// schema input. `responses` is the complete response object range.
+pub copy struct Operation {
+    pub method: HttpMethod,
+    pub object: SourceRange,
+    pub path: SourceRange,
+    pub operation_id: SourceRange,
+    pub responses: SourceRange,
+}
+
+fn method(in text: Slice[u8]) -> Option[HttpMethod] {
+    if text.eq(in "get".as_bytes()) {
+        Option::Some(HttpMethod::Get)
+    } else if text.eq(in "put".as_bytes()) {
+        Option::Some(HttpMethod::Put)
+    } else if text.eq(in "post".as_bytes()) {
+        Option::Some(HttpMethod::Post)
+    } else if text.eq(in "delete".as_bytes()) {
+        Option::Some(HttpMethod::Delete)
+    } else if text.eq(in "options".as_bytes()) {
+        Option::Some(HttpMethod::Options)
+    } else if text.eq(in "head".as_bytes()) {
+        Option::Some(HttpMethod::Head)
+    } else if text.eq(in "patch".as_bytes()) {
+        Option::Some(HttpMethod::Patch)
+    } else if text.eq(in "trace".as_bytes()) {
+        Option::Some(HttpMethod::Trace)
+    } else {
+        Option::None
+    }
+}
+
+fn status_pattern(in text: Slice[u8]) -> Option[StatusPattern] {
+    if text.eq(in "default".as_bytes()) {
+        return Option::Some(StatusPattern::Default);
+    }
+    if text.len() != STATUS_WIDTH {
+        return Option::None;
+    }
+    let first = match text.try_get(0) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    let second = match text.try_get(1) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    let third = match text.try_get(2) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    if first < FIRST_STATUS_DIGIT || first > LAST_STATUS_DIGIT {
+        return Option::None;
+    }
+    let class = widen_u64(wrapping_sub(first, ZERO_DIGIT));
+    if second == WILDCARD && third == WILDCARD {
+        return Option::Some(StatusPattern::Class(class));
+    }
+    if second < ZERO_DIGIT || second > LAST_DIGIT || third < ZERO_DIGIT || third > LAST_DIGIT {
+        return Option::None;
+    }
+    let status = wrapping_add(
+        wrapping_mul(class, HUNDRED),
+        wrapping_add(
+            wrapping_mul(widen_u64(wrapping_sub(second, ZERO_DIGIT)), TEN),
+            widen_u64(wrapping_sub(third, ZERO_DIGIT))
+        )
+    );
+    Option::Some(StatusPattern::Exact(status))
+}
+
+// Parse one response object using the range returned by `operations`. Response
+// $refs are rejected pending reference resolution; contents remain unchecked.
+pub fn response_statuses(
+    in input: Slice[u8],
+    responses: SourceRange,
+    budget: JsonBudget,
+    max_responses: u64
+) -> Option[ChunkSeq[ResponseStatus]] {
+    if responses.start > responses.end || responses.end > input.len() {
+        return Option::None;
+    }
+    let limits = Limits {
+        max_input_bytes: budget.max_input_bytes,
+        max_depth: budget.max_depth,
+        max_tokens: budget.max_tokens,
+        max_string_bytes: budget.max_string_bytes,
+        max_total_string_bytes: budget.max_total_string_bytes,
+        max_work: budget.max_work,
+        max_index_bytes: budget.max_index_bytes
+    };
+    let mut doc = doc_new();
+    if !parsed(inout doc, in input[responses.start..responses.end], limits) {
+        return Option::None;
+    }
+    let root = tok(in doc.tokens, ROOT_INDEX);
+    match root.kind {
+        Kind::Object => {},
+        _ => return Option::None,
+    }
+    let mut result = ChunkSeq::new[ResponseStatus]();
+    let mut index: u64 = 1;
+    loop {
+        if index >= root.next {
+            break;
+        }
+        let name = match decoded_string(in doc, in input[responses.start..responses.end], index) {
+            Option::Some(value) => value,
+            Option::None => return Option::None,
+        };
+        let value_index = wrapping_add(index, 1);
+        let value = tok(in doc.tokens, value_index);
+        if name.len() >= 2
+            && name.try_get(0) == Option::Some(EXTENSION_X)
+            && name.try_get(1) == Option::Some(EXTENSION_DASH)
+        {
+            index = value.next;
+            continue;
+        }
+        if result.len() >= max_responses {
+            return Option::None;
+        }
+        let pattern = match status_pattern(in name.as_slice()) {
+            Option::Some(value) => value,
+            Option::None => return Option::None,
+        };
+        match value.kind {
+            Kind::Object => {},
+            _ => return Option::None,
+        }
+        let (checked, reference) = lookup_checked(
+            in doc,
+            in input[responses.start..responses.end],
+            value_index,
+            in "$ref".as_bytes(),
+            budget.max_work
+        );
+        if !checked || reference != Option::None {
+            return Option::None;
+        }
+        result.push(ResponseStatus {
+            pattern: pattern,
+            value: SourceRange {
+                start: wrapping_add(responses.start, value.start),
+                end: wrapping_add(responses.start, value.end)
+            }
+        });
+        index = value.next;
+    }
+    if result.len() == 0 {
+        return Option::None;
+    }
+    Option::Some(result)
+}
+
+// OpenAPI gives an explicit response precedence over a class wildcard and a
+// class wildcard precedence over default.
+pub fn response_for_status(in statuses: Slice[ResponseStatus], status: u64) -> Option[SourceRange] {
+    if status < HUNDRED || status >= MAX_STATUS_EXCLUSIVE {
+        return Option::None;
+    }
+    let mut class: Option[SourceRange] = Option::None;
+    let mut default: Option[SourceRange] = Option::None;
+    for response in statuses {
+        match response.pattern {
+            StatusPattern::Exact(value) => if value == status {
+                return Option::Some(response.value);
+            },
+            StatusPattern::Class(value) => if value == status / HUNDRED {
+                class = Option::Some(response.value);
+            },
+            StatusPattern::Default => {
+                default = Option::Some(response.value);
+            },
+        }
+    }
+    match class {
+        Option::Some(value) => Option::Some(value),
+        Option::None => default,
+    }
+}
+
+// Collect operation identities and source spans from JSON OpenAPI 3.1 paths.
+// This is a partial reader: it rejects path-item $ref, requires operationId
+// and responses for each HTTP operation, and does not validate parameters,
+// response bodies, security, JSON Schema, YAML, or generated Vesper output.
+pub fn operations(
+    in input: Slice[u8],
+    budget: JsonBudget,
+    max_paths: u64,
+    max_members: u64,
+    max_operations: u64
+) -> Option[ChunkSeq[Operation]] {
+    if classify(in input, budget) != Option::Some(Family::OpenApi31) {
+        return Option::None;
+    }
+    let limits = Limits {
+        max_input_bytes: budget.max_input_bytes,
+        max_depth: budget.max_depth,
+        max_tokens: budget.max_tokens,
+        max_string_bytes: budget.max_string_bytes,
+        max_total_string_bytes: budget.max_total_string_bytes,
+        max_work: budget.max_work,
+        max_index_bytes: budget.max_index_bytes
+    };
+    let mut doc = doc_new();
+    if !parsed(inout doc, in input, limits) {
+        return Option::None;
+    }
+    let paths_index = match lookup(
+        in doc,
+        in input,
+        ROOT_INDEX,
+        in "paths".as_bytes(),
+        budget.max_work
+    ) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    let paths = tok(in doc.tokens, paths_index);
+    match paths.kind {
+        Kind::Object => {},
+        _ => return Option::None,
+    }
+    let mut result = ChunkSeq::new[Operation]();
+    let mut index = wrapping_add(paths_index, 1);
+    let mut path_count: u64 = 0;
+    let mut member_count: u64 = 0;
+    loop {
+        if index >= paths.next {
+            break;
+        }
+        if path_count >= max_paths {
+            return Option::None;
+        }
+        path_count = wrapping_add(path_count, 1);
+        let path_token = tok(in doc.tokens, index);
+        let path_text = match decoded_string(in doc, in input, index) {
+            Option::Some(value) => value,
+            Option::None => return Option::None,
+        };
+        if path_text.try_get(0) != Option::Some(PATH_PREFIX) {
+            return Option::None;
+        }
+        let path_index = wrapping_add(index, 1);
+        let path_item = tok(in doc.tokens, path_index);
+        match path_item.kind {
+            Kind::Object => {},
+            _ => return Option::None,
+        }
+        let (ref_ok, reference) = lookup_checked(
+            in doc,
+            in input,
+            path_index,
+            in "$ref".as_bytes(),
+            budget.max_work
+        );
+        if !ref_ok || reference != Option::None {
+            return Option::None;
+        }
+        let mut member = wrapping_add(path_index, 1);
+        loop {
+            if member >= path_item.next {
+                break;
+            }
+            if member_count >= max_members {
+                return Option::None;
+            }
+            member_count = wrapping_add(member_count, 1);
+            let member_name = match decoded_string(in doc, in input, member) {
+                Option::Some(value) => value,
+                Option::None => return Option::None,
+            };
+            let value_index = wrapping_add(member, 1);
+            let value = tok(in doc.tokens, value_index);
+            match method(in member_name.as_slice()) {
+                Option::Some(verb) => {
+                    if result.len() >= max_operations {
+                        return Option::None;
+                    }
+                    match value.kind {
+                        Kind::Object => {},
+                        _ => return Option::None,
+                    }
+                    let id_index = match lookup(
+                        in doc,
+                        in input,
+                        value_index,
+                        in "operationId".as_bytes(),
+                        budget.max_work
+                    ) {
+                        Option::Some(found) => found,
+                        Option::None => return Option::None,
+                    };
+                    let id_token = tok(in doc.tokens, id_index);
+                    let id = match decoded_string(in doc, in input, id_index) {
+                        Option::Some(found) => found,
+                        Option::None => return Option::None,
+                    };
+                    if id.len() == 0 {
+                        return Option::None;
+                    }
+                    for old in result.as_slice() {
+                        if string_equals(
+                            in input[
+                                wrapping_add(old.operation_id.start, 1)..wrapping_sub(
+                                    old.operation_id.end,
+                                    1
+                                )
+                            ],
+                            in id.as_slice()
+                        ) {
+                            return Option::None;
+                        }
+                    }
+                    let response_index = match lookup(
+                        in doc,
+                        in input,
+                        value_index,
+                        in "responses".as_bytes(),
+                        budget.max_work
+                    ) {
+                        Option::Some(found) => found,
+                        Option::None => return Option::None,
+                    };
+                    let responses = tok(in doc.tokens, response_index);
+                    match responses.kind {
+                        Kind::Object => {},
+                        _ => return Option::None,
+                    }
+                    if responses.next == wrapping_add(response_index, 1) {
+                        return Option::None;
+                    }
+                    result.push(Operation {
+                        method: verb,
+                        object: SourceRange { start: value.start, end: value.end },
+                        path: SourceRange { start: path_token.start, end: path_token.end },
+                        operation_id: SourceRange { start: id_token.start, end: id_token.end },
+                        responses: SourceRange { start: responses.start, end: responses.end }
+                    });
+                },
+                Option::None => {},
+            }
+            member = value.next;
+        }
+        index = path_item.next;
+    }
+    Option::Some(result)
+}
+
+test {
+    fn budget() -> JsonBudget {
+        JsonBudget {
+            max_input_bytes: 2048,
+            max_depth: 32,
+            max_tokens: 256,
+            max_string_bytes: 1024,
+            max_total_string_bytes: 2048,
+            max_work: 50000,
+            max_index_bytes: 32768
+        }
+    }
+
+    fn test_response_precedence_and_ranges() -> bool {
+        let input = "{\"default\":{},\"2XX\":{},\"200\":{},\"x-note\":true}";
+        let responses = SourceRange { start: 0, end: input.len() };
+        let statuses = match response_statuses(in input.as_bytes(), responses, budget(), 3) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let exact = match response_for_status(in statuses.as_slice(), 200) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let class = match response_for_status(in statuses.as_slice(), 201) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let default = match response_for_status(in statuses.as_slice(), 404) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        statuses.len() == 3
+            && default.start < class.start
+            && class.start < exact.start
+            && response_for_status(in statuses.as_slice(), 600) == Option::None
+    }
+
+    fn test_rejects_bad_response_keys_references_and_limits() -> bool {
+        let invalid = "{\"600\":{}}";
+        let reference = "{\"200\":{\"$ref\":\"#/components/responses/Ok\"}}";
+        let valid = "{\"200\":{}}";
+        response_statuses(
+            in invalid.as_bytes(),
+            SourceRange { start: 0, end: invalid.len() },
+            budget(),
+            1
+        )
+            == Option::None
+            && response_statuses(
+                in reference.as_bytes(),
+                SourceRange { start: 0, end: reference.len() },
+                budget(),
+                1
+            )
+                == Option::None
+            && response_statuses(
+                in valid.as_bytes(),
+                SourceRange { start: 0, end: valid.len() },
+                budget(),
+                0
+            )
+                == Option::None
+    }
+
+    fn test_collects_operations_and_source_spans() -> bool {
+        let input = "{\"openapi\":\"3.1.0\",\"paths\":{\"/v1/a\":{\"get\":{\"operationId\":\"list\",\"responses\":{\"200\":{}}},\"post\":{\"operationId\":\"create\",\"responses\":{\"201\":{}}}}}}";
+        let result = match operations(in input.as_bytes(), budget(), 1, 2, 2) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        match (result.try_get(0), result.try_get(1)) {
+            (Option::Some(a), Option::Some(b)) =>
+                result.len() == 2
+                    && a.method == HttpMethod::Get
+                    && b.method == HttpMethod::Post
+                    && a.path.start == b.path.start
+                    && a.operation_id.end > a.operation_id.start
+                    && b.responses.end > b.responses.start,
+            _ => false,
+        }
+    }
+
+    fn test_rejects_duplicates_references_and_missing_responses() -> bool {
+        let duplicate = "{\"openapi\":\"3.1.0\",\"paths\":{\"/a\":{\"get\":{\"operationId\":\"same\",\"responses\":{\"200\":{}}},\"post\":{\"operationId\":\"s\\u0061me\",\"responses\":{\"200\":{}}}}}}";
+        let reference = "{\"openapi\":\"3.1.0\",\"paths\":{\"/a\":{\"$ref\":\"#/x\"}}}";
+        let no_responses = "{\"openapi\":\"3.1.0\",\"paths\":{\"/a\":{\"get\":{\"operationId\":\"a\"}}}}";
+        operations(in duplicate.as_bytes(), budget(), 2, 4, 4) == Option::None
+            && operations(in reference.as_bytes(), budget(), 2, 4, 4) == Option::None
+            && operations(in no_responses.as_bytes(), budget(), 2, 4, 4) == Option::None
+    }
+
+    fn test_operation_budgets() -> bool {
+        let input = "{\"openapi\":\"3.1.0\",\"paths\":{\"/a\":{\"get\":{\"operationId\":\"a\",\"responses\":{\"200\":{}}}}}}";
+        operations(in input.as_bytes(), budget(), 0, 1, 1) == Option::None
+            && operations(in input.as_bytes(), budget(), 1, 0, 1) == Option::None
+            && operations(in input.as_bytes(), budget(), 1, 1, 0) == Option::None
+    }
+}

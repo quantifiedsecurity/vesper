@@ -1,0 +1,151 @@
+use @vesper/serde::{string_decode};
+use self::{JsonBudget};
+use self::openapi::{operations, response_statuses, StatusPattern};
+
+const UPPER_A: u8 = 65;
+const UPPER_Z: u8 = 90;
+const LOWER_A: u8 = 97;
+const LOWER_Z: u8 = 122;
+const DIGIT_ZERO: u8 = 48;
+const DIGIT_NINE: u8 = 57;
+const UNDERSCORE: u8 = 95;
+const HUNDRED: u64 = 100;
+const TEN: u64 = 10;
+
+fn identifier(in name: Slice[u8]) -> bool {
+    if name.len() == 0 {
+        return false;
+    }
+    for byte in name {
+        if !(byte >= UPPER_A && byte <= UPPER_Z)
+            && !(byte >= LOWER_A && byte <= LOWER_Z)
+            && !(byte >= DIGIT_ZERO && byte <= DIGIT_NINE)
+            && byte != UNDERSCORE
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn put_status(inout output: ChunkSeq[u8], value: u64) {
+    output.push(wrapping_add(DIGIT_ZERO, wrapping_u8(value / HUNDRED)));
+    output.push(wrapping_add(DIGIT_ZERO, wrapping_u8((value / TEN) % TEN)));
+    output.push(wrapping_add(DIGIT_ZERO, wrapping_u8(value % TEN)));
+}
+
+// Generate a simple status enum for one operation in the supported JSON
+// subset. It rejects wildcard/default responses and non-ASCII operation IDs;
+// it is not the specified linear responder or a complete schema compiler.
+pub fn emit_status_enum(
+    in input: Slice[u8],
+    budget: JsonBudget,
+    operation_index: u64,
+    max_paths: u64,
+    max_members: u64,
+    max_operations: u64,
+    max_responses: u64,
+    max_output_bytes: u64
+) -> Option[ChunkSeq[u8]] {
+    let ops = match operations(in input, budget, max_paths, max_members, max_operations) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    let op = match ops.try_get(operation_index) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    let statuses = match response_statuses(in input, op.responses, budget, max_responses) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    let start = wrapping_add(op.operation_id.start, 1);
+    let end = wrapping_sub(op.operation_id.end, 1);
+    let mut id = ChunkSeq::new[u8]();
+    id.resize(wrapping_sub(end, start), 0);
+    let written = string_decode(in input[start..end], inout id[0..id.len()]);
+    id.truncate(written);
+    if !identifier(in id.as_slice()) {
+        return Option::None;
+    }
+    let mut numbers = ChunkSeq::new[u64]();
+    for status in statuses.as_slice() {
+        let number = match status.pattern {
+            StatusPattern::Exact(value) => value,
+            _ => return Option::None,
+        };
+        numbers.push(number);
+        let mut at = wrapping_sub(numbers.len(), 1);
+        loop {
+            if at == 0 {
+                break;
+            }
+            let before = wrapping_sub(at, 1);
+            let prior = match numbers.try_get(before) {
+                Option::Some(value) => value,
+                Option::None => return Option::None,
+            };
+            if prior < number {
+                break;
+            }
+            if !numbers.try_set(at, prior) || !numbers.try_set(before, number) {
+                return Option::None;
+            }
+            at = before;
+        }
+    }
+    let mut output = ChunkSeq::new[u8]();
+    output.extend(in "pub copy enum Response".as_bytes());
+    output.extend(in id.as_slice());
+    output.extend(in " {\n".as_bytes());
+    for number in numbers.as_slice() {
+        output.extend(in "    Response".as_bytes());
+        output.extend(in id.as_slice());
+        output.extend(in "_Status".as_bytes());
+        put_status(inout output, number);
+        output.extend(in ",\n".as_bytes());
+        if output.len() > max_output_bytes {
+            return Option::None;
+        }
+    }
+    output.extend(in "}\n".as_bytes());
+    if output.len() > max_output_bytes {
+        return Option::None;
+    }
+    Option::Some(output)
+}
+
+test {
+    fn budget() -> JsonBudget {
+        JsonBudget {
+            max_input_bytes: 2048,
+            max_depth: 32,
+            max_tokens: 256,
+            max_string_bytes: 1024,
+            max_total_string_bytes: 2048,
+            max_work: 50000,
+            max_index_bytes: 32768
+        }
+    }
+
+    fn test_generates_sorted_status_enum() -> bool {
+        let input = "{\"openapi\":\"3.1.0\",\"paths\":{\"/a\":{\"post\":{\"operationId\":\"create\",\"responses\":{\"409\":{},\"201\":{}}}}}}";
+        let expected = "pub copy enum Responsecreate {\n    Responsecreate_Status201,\n    Responsecreate_Status409,\n}\n";
+        match emit_status_enum(in input.as_bytes(), budget(), 0, 1, 1, 1, 2, 256) {
+            Option::Some(value) => value.as_slice().eq(in expected.as_bytes()),
+            Option::None => false,
+        }
+    }
+
+    fn test_rejects_wildcards_and_unsafe_names() -> bool {
+        let wildcard = "{\"openapi\":\"3.1.0\",\"paths\":{\"/a\":{\"get\":{\"operationId\":\"read\",\"responses\":{\"2XX\":{}}}}}}";
+        let name = "{\"openapi\":\"3.1.0\",\"paths\":{\"/a\":{\"get\":{\"operationId\":\"bad-name\",\"responses\":{\"200\":{}}}}}}";
+        emit_status_enum(in wildcard.as_bytes(), budget(), 0, 1, 1, 1, 1, 256) == Option::None
+            && emit_status_enum(in name.as_bytes(), budget(), 0, 1, 1, 1, 1, 256) == Option::None
+    }
+
+    fn test_output_budget_is_enforced() -> bool {
+        let input = "{\"openapi\":\"3.1.0\",\"paths\":{\"/a\":{\"get\":{\"operationId\":\"read\",\"responses\":{\"200\":{}}}}}}";
+        emit_status_enum(in input.as_bytes(), budget(), 0, 1, 1, 1, 1, 1) == Option::None
+    }
+}

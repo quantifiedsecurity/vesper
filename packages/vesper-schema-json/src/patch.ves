@@ -1,0 +1,99 @@
+use @vesper/serde::{Kind, Limits, doc_new};
+use @vesper/serde::index::{tok};
+use self::{JsonBudget, parsed, lookup_checked};
+
+const ROOT_INDEX: u64 = 0;
+
+// A PATCH property can be absent, explicitly null, or present with a value.
+pub copy enum PatchField[T] {
+    Omitted,
+    ClearNull,
+    Set(T),
+}
+
+// Read a nullable boolean member of a JSON object. This is a bounded
+// primitive for PATCH decoding, not a generated schema validator.
+pub fn boolean_field(
+    in input: Slice[u8],
+    in name: Slice[u8],
+    budget: JsonBudget
+) -> Option[PatchField[bool]] {
+    if String::from_utf8(in name) == Option::None {
+        return Option::None;
+    }
+    let limits = Limits {
+        max_input_bytes: budget.max_input_bytes,
+        max_depth: budget.max_depth,
+        max_tokens: budget.max_tokens,
+        max_string_bytes: budget.max_string_bytes,
+        max_total_string_bytes: budget.max_total_string_bytes,
+        max_work: budget.max_work,
+        max_index_bytes: budget.max_index_bytes
+    };
+    let mut doc = doc_new();
+    if !parsed(inout doc, in input, limits) {
+        return Option::None;
+    }
+    match tok(in doc.tokens, ROOT_INDEX).kind {
+        Kind::Object => {},
+        _ => return Option::None,
+    }
+    let (checked, index) = lookup_checked(in doc, in input, ROOT_INDEX, in name, budget.max_work);
+    if !checked {
+        return Option::None;
+    }
+    match index {
+        Option::None => Option::Some(PatchField::Omitted),
+        Option::Some(value_index) => {
+            let value = tok(in doc.tokens, value_index);
+            match value.kind {
+                Kind::Null => Option::Some(PatchField::ClearNull),
+                Kind::Bool => if input[value.start..value.end].eq(in "true".as_bytes()) {
+                    Option::Some(PatchField::Set(true))
+                } else if input[value.start..value.end].eq(in "false".as_bytes()) {
+                    Option::Some(PatchField::Set(false))
+                } else {
+                    Option::None
+                },
+                _ => Option::None,
+            }
+        },
+    }
+}
+
+test {
+    fn budget() -> JsonBudget {
+        JsonBudget {
+            max_input_bytes: 1024,
+            max_depth: 16,
+            max_tokens: 64,
+            max_string_bytes: 512,
+            max_total_string_bytes: 1024,
+            max_work: 10000,
+            max_index_bytes: 8192
+        }
+    }
+
+    fn test_missing_null_false_and_true_are_distinct() -> bool {
+        let missing = "{}";
+        let null = "{\"flag\":null}";
+        let no = "{\"flag\":false}";
+        let yes = "{\"flag\":true}";
+        boolean_field(in missing.as_bytes(), in "flag".as_bytes(), budget())
+            == Option::Some(PatchField::Omitted)
+            && boolean_field(in null.as_bytes(), in "flag".as_bytes(), budget())
+                == Option::Some(PatchField::ClearNull)
+            && boolean_field(in no.as_bytes(), in "flag".as_bytes(), budget())
+                == Option::Some(PatchField::Set(false))
+            && boolean_field(in yes.as_bytes(), in "flag".as_bytes(), budget())
+                == Option::Some(PatchField::Set(true))
+    }
+
+    fn test_rejects_wrong_type_and_duplicate_key() -> bool {
+        let wrong = "{\"flag\":0}";
+        let duplicate = "{\"flag\":true,\"flag\":false}";
+        boolean_field(in wrong.as_bytes(), in "flag".as_bytes(), budget()) == Option::None
+            && boolean_field(in duplicate.as_bytes(), in "flag".as_bytes(), budget())
+                == Option::None
+    }
+}

@@ -1,0 +1,121 @@
+use @vesper-std/toml::{parse, Doc};
+use self::paths::{normalized_relative, source_under_mount, valid_guest_mount};
+
+fn string_field(in document: Doc, row: u32, in key: Str) -> Option[ChunkSeq[u8]] {
+    let id = match document.field(row, in key) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    document.string_bytes(id)
+}
+
+fn array_field(in document: Doc, row: u32, in key: Str) -> Option[ChunkSeq[u32]] {
+    let id = match document.field(row, in key) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    document.array_values(id)
+}
+
+// Validate path syntax and source coverage only. This does not authorize a
+// step or resolve host paths, symlinks, locked plugins, or capabilities.
+pub fn valid_step_io(in source: Slice[u8], max_bytes: u64, max_steps: u64) -> bool {
+    if source.len() > max_bytes {
+        return false;
+    }
+    let text = match String::from_utf8(in source) {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    let document = parse(in text.as_bytes());
+    let root = match document.root_id() {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    let id = match document.field(root, in "codegen") {
+        Option::Some(value) => value,
+        Option::None => return true,
+    };
+    let rows = match document.array_of_tables_values(id) {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    if rows.len() > max_steps {
+        return false;
+    }
+    for row in rows.as_slice() {
+        let inputs = match array_field(in document, row, in "inputs") {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let sources = match array_field(in document, row, in "sources") {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        if inputs.len() == 0 || sources.len() == 0 {
+            return false;
+        }
+        for input in inputs.as_slice() {
+            let host = match string_field(in document, input, in "host") {
+                Option::Some(value) => value,
+                Option::None => return false,
+            };
+            let guest = match string_field(in document, input, in "guest") {
+                Option::Some(value) => value,
+                Option::None => return false,
+            };
+            if !normalized_relative(in host.as_slice()) || !valid_guest_mount(in guest.as_slice()) {
+                return false;
+            }
+            for prior in inputs.as_slice() {
+                if prior == input {
+                    break;
+                }
+                let other = match string_field(in document, prior, in "guest") {
+                    Option::Some(value) => value,
+                    Option::None => return false,
+                };
+                if guest.as_slice().eq(in other.as_slice())
+                    || source_under_mount(in guest.as_slice(), in other.as_slice())
+                    || source_under_mount(in other.as_slice(), in guest.as_slice())
+                {
+                    return false;
+                }
+            }
+        }
+        for item in sources.as_slice() {
+            let path = match document.string_bytes(item) {
+                Option::Some(value) => value,
+                Option::None => return false,
+            };
+            let mut covered = false;
+            for input in inputs.as_slice() {
+                let guest = match string_field(in document, input, in "guest") {
+                    Option::Some(value) => value,
+                    Option::None => return false,
+                };
+                if source_under_mount(in path.as_slice(), in guest.as_slice()) {
+                    covered = true;
+                    break;
+                }
+            }
+            if !covered {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+test {
+    fn test_valid_and_escaping_sources() -> bool {
+        let valid = "[[codegen]]\ninputs = [{host=\"schemas/proto\",guest=\"/in/proto\"}]\nsources = [\"/in/proto/a.proto\"]\n";
+        let invalid = "[[codegen]]\ninputs = [{host=\"schemas/proto\",guest=\"/in/proto\"}]\nsources = [\"/in/proto/../a.proto\"]\n";
+        valid_step_io(in valid.as_bytes(), 256, 1) && !valid_step_io(in invalid.as_bytes(), 256, 1)
+    }
+
+    fn test_overlapping_mounts() -> bool {
+        let source = "[[codegen]]\ninputs = [{host=\"a\",guest=\"/in/p\"},{host=\"b\",guest=\"/in/p/nested\"}]\nsources = [\"/in/p/a.proto\"]\n";
+        !valid_step_io(in source.as_bytes(), 256, 1)
+    }
+}

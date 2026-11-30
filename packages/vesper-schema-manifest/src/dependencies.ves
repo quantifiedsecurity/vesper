@@ -1,0 +1,80 @@
+use @vesper-std/toml::{parse};
+
+// Checks the declaration, not the lockfile or the component's actual digest.
+pub fn plugins_declared(in source: Slice[u8], max_bytes: u64, max_steps: u64) -> bool {
+    if source.len() > max_bytes {
+        return false;
+    }
+    let text = match String::from_utf8(in source) {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    let document = parse(in text.as_bytes());
+    let root = match document.root_id() {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    let codegen = match document.field(root, in "codegen") {
+        Option::Some(value) => value,
+        Option::None => return true,
+    };
+    let rows = match document.array_of_tables_values(codegen) {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    if rows.len() > max_steps {
+        return false;
+    }
+    let dependencies = match document.field(root, in "build-dependencies") {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    for row in rows.as_slice() {
+        let plugin_id = match document.field(row, in "plugin") {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let plugin_bytes = match document.string_bytes(plugin_id) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let plugin = match String::from_utf8(in plugin_bytes.as_slice()) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let dep = match document.field(dependencies, in plugin.as_str()) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let wasm = match document.field(dep, in "wasm_step") {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        if document.boolean(wasm) != Option::Some(true) {
+            return false;
+        }
+        let version = match document.field(dep, in "version") {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let version_text = match document.string_bytes(version) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        if version_text.len() == 0 {
+            return false;
+        }
+    }
+    true
+}
+
+test {
+    fn test_plugin_must_be_declared_wasi() -> bool {
+        let valid = "[build-dependencies]\n\"@v/p\" = {version=\"^0.4\",wasm_step=true}\n[[codegen]]\nplugin=\"@v/p\"\n";
+        let native = "[build-dependencies]\n\"@v/p\" = {version=\"^0.4\",wasm_step=false}\n[[codegen]]\nplugin=\"@v/p\"\n";
+        let missing = "[build-dependencies]\n\"@v/q\" = {version=\"^0.4\",wasm_step=true}\n[[codegen]]\nplugin=\"@v/p\"\n";
+        plugins_declared(in valid.as_bytes(), 256, 1)
+            && !plugins_declared(in native.as_bytes(), 256, 1)
+            && !plugins_declared(in missing.as_bytes(), 256, 1)
+    }
+}

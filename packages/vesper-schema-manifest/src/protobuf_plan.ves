@@ -1,0 +1,544 @@
+use self::plan::{Plan, read_plan};
+use self::prepared_inputs::{PreparedInputs};
+use self::paths::{source_under_mount};
+use self::tree::{Entry, source_tree_digest};
+use self::tree_proof::{Level, verify_file};
+use self::keys::{source_blob_digest};
+use @vesper-codegen/core::proto_message::{parse_message};
+use @vesper-codegen/core::proto_plugin::{compile_explicit_presence, CompileLimits, CompileOutput};
+
+const PLUGIN: Str = "@vesper-codegen/protobuf";
+const ENTRY: Str = "compile-proto";
+const PROFILE_OPTION: Str = "profile";
+const OBJECT_ID_BYTES: u64 = 34;
+const OBJECT_ID_HEADER_BYTES: u64 = 2;
+const PREPARED_PREFIX_BYTES: u64 = 68;
+const MAX_U64: u64 = 18446744073709551615;
+const SOURCE_DOMAIN: u8 = 1;
+const TREE_KIND: u8 = 2;
+const FILE_KIND: u8 = 1;
+const EXECUTABLE_KIND: u8 = 2;
+const SLASH: u8 = 47;
+
+pub copy enum PlanCompileError {
+    InvalidPlan,
+    CompileFailed,
+}
+
+// Verify a direct child of one declared mount against its prepared Source Tree
+// ID. The supplied canonical directory entries are rehashed, as are the file
+// bytes. The caller must obtain PreparedInputs from trusted, independent safe
+// snapshots; this function does not perform filesystem I/O. Nested paths are
+// deliberately rejected until a complete Merkle path proof is available.
+pub fn verify_direct_source(
+    in plan: Plan,
+    step_index: u64,
+    in prepared: PreparedInputs,
+    in schema: Slice[u8],
+    in names: Slice[u8],
+    in entries: Slice[Entry],
+    in digests: Slice[u8],
+    max_schema_bytes: u64,
+    max_tree_bytes: u64,
+    max_tree_work: u64
+) -> bool {
+    let step = match plan.steps.try_get(step_index) {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    if schema.len() > max_schema_bytes
+        || step.sources_start > step.sources_end
+        || step.sources_end > plan.sources.len()
+        || wrapping_sub(step.sources_end, step.sources_start) != 1
+        || step.mounts_start > step.mounts_end
+        || step.mounts_end > plan.mounts.len()
+    {
+        return false;
+    }
+    let source = match plan.sources.try_get(step.sources_start) {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    if source.start > source.end || source.end > plan.text.len() {
+        return false;
+    }
+    let mut selected: Option[u64] = Option::None;
+    let mut name_start: u64 = 0;
+    for index in step.mounts_start..step.mounts_end {
+        let mount = match plan.mounts.try_get(index) {
+            Option::Some(value) => value,
+            Option::None => return false
+        };
+        if mount.guest.start > mount.guest.end || mount.guest.end > plan.text.len() {
+            return false;
+        }
+        if source_under_mount(
+            in plan.text[source.start..source.end],
+            in plan.text[mount.guest.start..mount.guest.end]
+        ) {
+            if selected != Option::None {
+                return false;
+            }
+            selected = Option::Some(wrapping_sub(index, step.mounts_start));
+            name_start = wrapping_add(
+                source.start,
+                wrapping_add(wrapping_sub(mount.guest.end, mount.guest.start), 1)
+            );
+        }
+    }
+    let mount_index = match selected {
+        Option::Some(value) => value,
+        Option::None => return false
+    };
+    if name_start >= source.end {
+        return false;
+    }
+    for byte in plan.text[name_start..source.end] {
+        if byte == SLASH {
+            return false;
+        }
+    }
+    if mount_index > wrapping_sub(MAX_U64, PREPARED_PREFIX_BYTES) / OBJECT_ID_BYTES {
+        return false;
+    }
+    let offset = wrapping_add(PREPARED_PREFIX_BYTES, wrapping_mul(mount_index, OBJECT_ID_BYTES));
+    let end = wrapping_add(offset, OBJECT_ID_BYTES);
+    if offset < PREPARED_PREFIX_BYTES
+        || end < offset
+        || end > prepared.ids.len()
+        || prepared.ids.try_get(offset) != Option::Some(SOURCE_DOMAIN)
+        || prepared.ids.try_get(wrapping_add(offset, 1)) != Option::Some(TREE_KIND)
+    {
+        return false;
+    }
+    let tree_hash = match source_tree_digest(
+        in names,
+        in entries,
+        in digests,
+        max_tree_bytes,
+        max_tree_work
+    ) {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    if !prepared
+        .ids[wrapping_add(offset, OBJECT_ID_HEADER_BYTES)..end]
+        .eq(in tree_hash.as_slice())
+    {
+        return false;
+    }
+    let blob = match source_blob_digest(in schema, max_schema_bytes) {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    for entry in entries {
+        if names[entry.name.start..entry.name.end].eq(in plan.text[name_start..source.end]) {
+            return (entry.kind == FILE_KIND || entry.kind == EXECUTABLE_KIND)
+                && entry.size == schema.len()
+                && digests[entry.digest_offset..wrapping_add(entry.digest_offset, blob.len())]
+                    .eq(in blob.as_slice());
+        }
+    }
+    false
+}
+
+// Verify nested schema paths against the corresponding prepared mount root.
+// `levels` supplies each complete canonical directory in root-to-leaf order.
+pub fn verify_nested_source(
+    in plan: Plan,
+    step_index: u64,
+    in prepared: PreparedInputs,
+    in schema: Slice[u8],
+    in names: Slice[u8],
+    in entries: Slice[Entry],
+    in digests: Slice[u8],
+    in levels: Slice[Level],
+    max_depth: u64,
+    max_schema_bytes: u64,
+    max_tree_bytes: u64,
+    max_tree_work: u64
+) -> bool {
+    let step = match plan.steps.try_get(step_index) {
+        Option::Some(value) => value,
+        Option::None => return false
+    };
+    if step.sources_start > step.sources_end
+        || step.sources_end > plan.sources.len()
+        || wrapping_sub(step.sources_end, step.sources_start) != 1
+        || step.mounts_start > step.mounts_end
+        || step.mounts_end > plan.mounts.len()
+    {
+        return false;
+    }
+    let source = match plan.sources.try_get(step.sources_start) {
+        Option::Some(value) => value,
+        Option::None => return false
+    };
+    if source.start > source.end || source.end > plan.text.len() {
+        return false;
+    }
+    let mut selected: Option[u64] = Option::None;
+    let mut relative_start: u64 = 0;
+    for index in step.mounts_start..step.mounts_end {
+        let mount = match plan.mounts.try_get(index) {
+            Option::Some(value) => value,
+            Option::None => return false
+        };
+        if mount.guest.start > mount.guest.end || mount.guest.end > plan.text.len() {
+            return false;
+        }
+        if source_under_mount(
+            in plan.text[source.start..source.end],
+            in plan.text[mount.guest.start..mount.guest.end]
+        ) {
+            if selected != Option::None {
+                return false;
+            }
+            selected = Option::Some(wrapping_sub(index, step.mounts_start));
+            relative_start = wrapping_add(
+                source.start,
+                wrapping_add(wrapping_sub(mount.guest.end, mount.guest.start), 1)
+            );
+        }
+    }
+    let index = match selected {
+        Option::Some(value) => value,
+        Option::None => return false
+    };
+    if relative_start >= source.end
+        || index > wrapping_sub(MAX_U64, PREPARED_PREFIX_BYTES) / OBJECT_ID_BYTES
+    {
+        return false;
+    }
+    let id_start = wrapping_add(PREPARED_PREFIX_BYTES, wrapping_mul(index, OBJECT_ID_BYTES));
+    let id_end = wrapping_add(id_start, OBJECT_ID_BYTES);
+    if id_end < id_start || id_end > prepared.ids.len() {
+        return false;
+    }
+    verify_file(
+        in plan.text[relative_start..source.end],
+        in schema,
+        in prepared.ids[id_start..id_end],
+        in names,
+        in entries,
+        in digests,
+        in levels,
+        max_depth,
+        max_schema_bytes,
+        max_tree_bytes,
+        max_tree_work
+    )
+}
+
+pub fn compile_one_with_path_proof(
+    in plan: Plan,
+    step_index: u64,
+    in prepared: PreparedInputs,
+    in schema: Slice[u8],
+    in names: Slice[u8],
+    in entries: Slice[Entry],
+    in digests: Slice[u8],
+    in levels: Slice[Level],
+    limits: CompileLimits,
+    max_depth: u64,
+    max_tree_bytes: u64,
+    max_tree_work: u64
+) -> Result[CompileOutput, PlanCompileError] {
+    if !verify_nested_source(
+        in plan,
+        step_index,
+        in prepared,
+        in schema,
+        in names,
+        in entries,
+        in digests,
+        in levels,
+        max_depth,
+        limits.max_schema_bytes,
+        max_tree_bytes,
+        max_tree_work
+    ) {
+        return Result::Err(PlanCompileError::InvalidPlan);
+    }
+    compile_one(in plan, step_index, in schema, limits)
+}
+
+// Verify external output for this supported generator by re-running the pure
+// compiler against the proved source and comparing both files exactly. This
+// is not a replacement for compiler parsing, capability checking, module
+// collision checks, or safe materialization of the /out tree.
+pub fn verify_output_with_path_proof(
+    in plan: Plan,
+    step_index: u64,
+    in prepared: PreparedInputs,
+    in schema: Slice[u8],
+    in names: Slice[u8],
+    in entries: Slice[Entry],
+    in digests: Slice[u8],
+    in levels: Slice[Level],
+    in generated_source: Slice[u8],
+    in generated_map: Slice[u8],
+    limits: CompileLimits,
+    max_depth: u64,
+    max_tree_bytes: u64,
+    max_tree_work: u64
+) -> bool {
+    if generated_source.len() > limits.max_source_bytes
+        || generated_map.len() > limits.max_map_bytes
+        || generated_source.len() > limits.max_total_output_bytes
+        || generated_map.len() > wrapping_sub(limits.max_total_output_bytes, generated_source.len())
+    {
+        return false;
+    }
+    let expected = match compile_one_with_path_proof(
+        in plan,
+        step_index,
+        in prepared,
+        in schema,
+        in names,
+        in entries,
+        in digests,
+        in levels,
+        limits,
+        max_depth,
+        max_tree_bytes,
+        max_tree_work
+    ) {
+        Result::Ok(value) => value,
+        Result::Err(_) => return false,
+    };
+    output_matches(in expected, in generated_source, in generated_map)
+}
+
+fn output_matches(in expected: CompileOutput, in source: Slice[u8], in map: Slice[u8]) -> bool {
+    expected.source.as_slice().eq(in source) && expected.source_map.as_slice().eq(in map)
+}
+
+pub fn compile_one_verified(
+    in plan: Plan,
+    step_index: u64,
+    in prepared: PreparedInputs,
+    in schema: Slice[u8],
+    in names: Slice[u8],
+    in entries: Slice[Entry],
+    in digests: Slice[u8],
+    limits: CompileLimits,
+    max_tree_bytes: u64,
+    max_tree_work: u64
+) -> Result[CompileOutput, PlanCompileError] {
+    if !verify_direct_source(
+        in plan,
+        step_index,
+        in prepared,
+        in schema,
+        in names,
+        in entries,
+        in digests,
+        limits.max_schema_bytes,
+        max_tree_bytes,
+        max_tree_work
+    ) {
+        return Result::Err(PlanCompileError::InvalidPlan);
+    }
+    compile_one(in plan, step_index, in schema, limits)
+}
+
+// Compile one source from a validated manifest plan. The caller must read
+// `schema` from the declared guest source using verified snapshots and must
+// enforce component identity, sandboxing, and output confinement separately.
+// Multiple sources and additional options fail closed until supported.
+pub fn compile_one(
+    in plan: Plan,
+    step_index: u64,
+    in schema: Slice[u8],
+    limits: CompileLimits
+) -> Result[CompileOutput, PlanCompileError] {
+    let step = match plan.steps.try_get(step_index) {
+        Option::Some(value) => value,
+        Option::None => return Result::Err(PlanCompileError::InvalidPlan),
+    };
+    if step.plugin.start > step.plugin.end
+        || step.plugin.end > plan.text.len()
+        || step.entry.start > step.entry.end
+        || step.entry.end > plan.text.len()
+        || !plan.text[step.plugin.start..step.plugin.end].eq(in PLUGIN.as_bytes())
+        || !plan.text[step.entry.start..step.entry.end].eq(in ENTRY.as_bytes())
+        || step.sources_start > step.sources_end
+        || step.sources_end > plan.sources.len()
+        || wrapping_sub(step.sources_end, step.sources_start) != 1
+        || step.options_start > step.options_end
+        || step.options_end > plan.options.len()
+        || wrapping_sub(step.options_end, step.options_start) != 1
+        || schema.len() > limits.max_schema_bytes
+    {
+        return Result::Err(PlanCompileError::InvalidPlan);
+    }
+    let source = match plan.sources.try_get(step.sources_start) {
+        Option::Some(value) => value,
+        Option::None => return Result::Err(PlanCompileError::InvalidPlan),
+    };
+    let option = match plan.options.try_get(step.options_start) {
+        Option::Some(value) => value,
+        Option::None => return Result::Err(PlanCompileError::InvalidPlan),
+    };
+    if source.start > source.end
+        || source.end > plan.text.len()
+        || option.name.start > option.name.end
+        || option.name.end > plan.text.len()
+        || option.value.start > option.value.end
+        || option.value.end > plan.text.len()
+        || !plan.text[option.name.start..option.name.end].eq(in PROFILE_OPTION.as_bytes())
+    {
+        return Result::Err(PlanCompileError::InvalidPlan);
+    }
+    let parsed = match parse_message(in schema) {
+        Option::Some(value) => value,
+        Option::None => return Result::Err(PlanCompileError::CompileFailed),
+    };
+    let mut bounded = limits;
+    if step.max_output_bytes < bounded.max_total_output_bytes {
+        bounded.max_total_output_bytes = step.max_output_bytes;
+    }
+    match compile_explicit_presence(
+        in plan.text[option.value.start..option.value.end],
+        in schema,
+        in plan.text[source.start..source.end],
+        in schema[parsed.package_start..parsed.package_end],
+        bounded
+    ) {
+        Result::Ok(value) => Result::Ok(value),
+        Result::Err(_) => Result::Err(PlanCompileError::CompileFailed),
+    }
+}
+
+test {
+    use self::derivation::{Span};
+
+    fn test_rejects_changed_output() -> bool {
+        let mut source = ChunkSeq::new[u8]();
+        source.extend(in "source".as_bytes());
+        let mut map = ChunkSeq::new[u8]();
+        map.extend(in "map".as_bytes());
+        let output = CompileOutput { source: source, source_map: map };
+        output_matches(in output, in "source".as_bytes(), in "map".as_bytes())
+            && !output_matches(in output, in "source!".as_bytes(), in "map".as_bytes())
+            && !output_matches(in output, in "source".as_bytes(), in "bad".as_bytes())
+    }
+
+    fn test_direct_snapshot_proof() -> bool {
+        let text = manifest();
+        let plan = match read_plan(in text.as_bytes(), 1024, 1, 4, 1024) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let schema = "message M { bool flag = 1; }";
+        let blob = match source_blob_digest(in schema.as_bytes(), 128) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let name = "a.proto";
+        let mut entries = ChunkSeq::new[Entry]();
+        entries.push(Entry {
+            name: Span { start: 0, end: 7 },
+            kind: FILE_KIND,
+            digest_offset: 0,
+            size: schema.len()
+        });
+        let root = match source_tree_digest(
+            in name.as_bytes(),
+            in entries.as_slice(),
+            in blob.as_slice(),
+            256,
+            1
+        ) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let mut ids = ChunkSeq::new[u8]();
+        ids.resize(PREPARED_PREFIX_BYTES, 0);
+        ids.push(SOURCE_DOMAIN);
+        ids.push(TREE_KIND);
+        ids.extend(in root.as_slice());
+        let prepared = PreparedInputs { ids: ids, invocation: ChunkSeq::new[u8]() };
+        let mut levels = ChunkSeq::new[Level]();
+        levels.push(Level { entries_start: 0, entries_end: 1 });
+        if !verify_nested_source(
+            in plan,
+            0,
+            in prepared,
+            in schema.as_bytes(),
+            in name.as_bytes(),
+            in entries.as_slice(),
+            in blob.as_slice(),
+            in levels.as_slice(),
+            1,
+            128,
+            256,
+            1
+        ) {
+            return false;
+        }
+        ! verify_direct_source(
+            in plan,
+            0,
+            in prepared,
+            in "message M { bool flag = 2; }".as_bytes(),
+            in name.as_bytes(),
+            in entries.as_slice(),
+            in blob.as_slice(),
+            128,
+            256,
+            1
+        )
+    }
+
+    fn manifest() -> Str {
+        "[package]\ncapability_ceiling=[]\n[build-dependencies]\n\"@vesper-codegen/protobuf\"={version=\"1\",wasm_step=true}\n[[codegen]]\nname=\"x\"\nplugin=\"@vesper-codegen/protobuf\"\nentry=\"compile-proto\"\nmount_module=\"gen::x\"\nfuel_limit=1\nmax_output_bytes=8192\ninputs=[{host=\"schemas\",guest=\"/in/proto\"}]\nsources=[\"/in/proto/a.proto\"]\nemits_effects=[]\noptions={profile=\"explicit-presence/1\"}\n"
+    }
+
+    fn test_plan_compiles_declared_source() -> bool {
+        let text = manifest();
+        let plan = match read_plan(in text.as_bytes(), 1024, 1, 4, 1024) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let schema = "package acme; message M { repeated uint32 n = 1; }";
+        let limits = CompileLimits {
+            max_schema_bytes: 128,
+            max_fields: 1,
+            max_map_bytes: 512,
+            max_source_bytes: 8192,
+            max_total_output_bytes: 8704
+        };
+        match compile_one(in plan, 0, in schema.as_bytes(), limits) {
+            Result::Ok(value) => value.source.len() > 0 && value.source_map.len() > 0,
+            Result::Err(_) => false,
+        }
+    }
+
+    fn test_plan_enforces_step_output_limit() -> bool {
+        let text = manifest();
+        let mut plan = match read_plan(in text.as_bytes(), 1024, 1, 4, 1024) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let mut step = match plan.steps.try_get(0) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        step.max_output_bytes = 1;
+        if !plan.steps.try_set(0, step) {
+            return false;
+        }
+        let schema = "message M { bool flag = 1; }";
+        let limits = CompileLimits {
+            max_schema_bytes: 128,
+            max_fields: 1,
+            max_map_bytes: 512,
+            max_source_bytes: 8192,
+            max_total_output_bytes: 8704
+        };
+        compile_one(in plan, 0, in schema.as_bytes(), limits)
+            == Result::Err(PlanCompileError::CompileFailed)
+    }
+}

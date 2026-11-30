@@ -1,0 +1,268 @@
+use self::{valid_proto_field_number};
+use self::proto_wire::{read_key, read_varint, write_varint};
+use self::proto_scalar_codec::{ScalarKind, read_scalar, write_scalar, wire_type};
+use self::proto_packed::{decode_payload, encode_field};
+
+const LENGTH_WIRE_TYPE: u64 = 2;
+const MAX_WIRE_BYTES: u64 = 2147483647;
+const FIELD_NUMBER_SHIFT: u32 = 3;
+
+pub copy struct Field {
+    pub number: u64,
+    pub kind: ScalarKind,
+    pub repeated: bool,
+}
+
+// Elements from repeated fields appear contiguously and in their wire order.
+// Presence is explicit: a singular zero has an element, an absent field none.
+pub copy struct Element {
+    pub number: u64,
+    pub value: u64,
+}
+
+fn valid_schema(in fields: Slice[Field], max_fields: u64) -> bool {
+    if fields.len() > max_fields {
+        return false;
+    }
+    let mut previous: u64 = 0;
+    for field in fields {
+        if !valid_proto_field_number(field.number) || field.number <= previous {
+            return false;
+        }
+        previous = field.number;
+    }
+    true
+}
+
+// Strict numeric subset of explicit-presence/1. Each repeated field has one
+// nonempty packed occurrence; unknown, duplicate and out-of-order tags fail.
+pub fn decode(
+    in schema: Slice[Field],
+    in bytes: Slice[u8],
+    max_bytes: u64,
+    max_fields: u64,
+    max_items: u64
+) -> Option[ChunkSeq[Element]] {
+    if bytes.len() > max_bytes
+        || bytes.len() > MAX_WIRE_BYTES
+        || !valid_schema(in schema, max_fields)
+    {
+        return Option::None;
+    }
+    let mut output = ChunkSeq::new[Element]();
+    let mut pos: u64 = 0;
+    let mut previous: u64 = 0;
+    loop {
+        if pos == bytes.len() {
+            break;
+        }
+        let key = match read_key(in bytes, pos) {
+            Option::Some(value) => value,
+            Option::None => return Option::None,
+        };
+        if key.number <= previous {
+            return Option::None;
+        }
+        let mut found = false;
+        let mut kind = ScalarKind::U64;
+        let mut repeated = false;
+        for field in schema {
+            if field.number == key.number {
+                found = true;
+                kind = field.kind;
+                repeated = field.repeated;
+                break;
+            }
+        }
+        if !found {
+            return Option::None;
+        }
+        if repeated {
+            if key.wire_type != LENGTH_WIRE_TYPE {
+                return Option::None;
+            }
+            let length = match read_varint(in bytes, key.next) {
+                Option::Some(value) => value,
+                Option::None => return Option::None,
+            };
+            if length.next > bytes.len()
+                || length.value > MAX_WIRE_BYTES
+                || length.value > wrapping_sub(bytes.len(), length.next)
+            {
+                return Option::None;
+            }
+            let end = wrapping_add(length.next, length.value);
+            let items = match decode_payload(
+                kind,
+                in bytes[length.next..end],
+                max_bytes,
+                wrapping_sub(max_items, output.len())
+            ) {
+                Option::Some(value) => value,
+                Option::None => return Option::None,
+            };
+            for value in items.as_slice() {
+                output.push(Element { number: key.number, value: value });
+            }
+            pos = end;
+        } else {
+            if key.wire_type != wire_type(kind) || output.len() >= max_items {
+                return Option::None;
+            }
+            let item = match read_scalar(kind, in bytes, key.next) {
+                Option::Some(value) => value,
+                Option::None => return Option::None,
+            };
+            output.push(Element { number: key.number, value: item.value });
+            pos = item.next;
+        }
+        previous = key.number;
+    }
+    Option::Some(output)
+}
+
+// Encodes a sorted element stream. Adjacent equal numbers form one packed
+// repeated field; singular fields must have exactly one element.
+pub fn encode(
+    in schema: Slice[Field],
+    in items: Slice[Element],
+    max_bytes: u64,
+    max_fields: u64,
+    max_items: u64
+) -> Option[ChunkSeq[u8]] {
+    if items.len() > max_items || !valid_schema(in schema, max_fields) {
+        return Option::None;
+    }
+    let mut output = ChunkSeq::new[u8]();
+    let mut index: u64 = 0;
+    let mut previous: u64 = 0;
+    loop {
+        if index == items.len() {
+            break;
+        }
+        let item = match items.try_get(index) {
+            Option::Some(value) => value,
+            Option::None => return Option::None,
+        };
+        if item.number <= previous {
+            return Option::None;
+        }
+        let mut found = false;
+        let mut kind = ScalarKind::U64;
+        let mut repeated = false;
+        for field in schema {
+            if field.number == item.number {
+                found = true;
+                kind = field.kind;
+                repeated = field.repeated;
+                break;
+            }
+        }
+        if !found {
+            return Option::None;
+        }
+        let mut frame = ChunkSeq::new[u8]();
+        if repeated {
+            let mut values = ChunkSeq::new[u64]();
+            loop {
+                if index == items.len() {
+                    break;
+                }
+                let next = match items.try_get(index) {
+                    Option::Some(value) => value,
+                    Option::None => return Option::None,
+                };
+                if next.number != item.number {
+                    break;
+                }
+                values.push(next.value);
+                index = wrapping_add(index, 1);
+            }
+            frame = match encode_field(
+                item.number,
+                kind,
+                in values.as_slice(),
+                max_bytes,
+                max_items
+            ) {
+                Option::Some(value) => value,
+                Option::None => return Option::None,
+            };
+        } else {
+            let key = write_varint(
+                wrapping_shl_u64(item.number, FIELD_NUMBER_SHIFT) | wire_type(kind)
+            );
+            let value = match write_scalar(kind, item.value) {
+                Option::Some(value) => value,
+                Option::None => return Option::None,
+            };
+            frame.extend(in key.as_slice());
+            frame.extend(in value.as_slice());
+            index = wrapping_add(index, 1);
+        }
+        if output.len() > max_bytes || frame.len() > wrapping_sub(max_bytes, output.len()) {
+            return Option::None;
+        }
+        output.extend(in frame.as_slice());
+        if output.len() > MAX_WIRE_BYTES {
+            return Option::None;
+        }
+        previous = item.number;
+    }
+    Option::Some(output)
+}
+
+test {
+    fn test_singular_and_packed_in_one_message() -> bool {
+        let mut schema = ChunkSeq::new[Field]();
+        schema.push(Field { number: 1, kind: ScalarKind::Bool, repeated: false });
+        schema.push(Field { number: 2, kind: ScalarKind::U64, repeated: true });
+        let mut bytes = ChunkSeq::new[u8]();
+        bytes.push(8);
+        bytes.push(1);
+        let mut values = ChunkSeq::new[Element]();
+        values.push(Element { number: 1, value: 1 });
+        values.push(Element { number: 2, value: 1 });
+        values.push(Element { number: 2, value: 150 });
+        let encoded = match encode(in schema.as_slice(), in values.as_slice(), 7, 2, 3) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        bytes.push(18);
+        bytes.push(3);
+        bytes.push(1);
+        bytes.push(150);
+        bytes.push(1);
+        if !encoded.as_slice().eq(in bytes.as_slice()) {
+            return false;
+        }
+        match decode(in schema.as_slice(), in bytes.as_slice(), 7, 2, 3) {
+            Option::Some(items) => {
+                if items.len() != 3 {
+                    return false;
+                }
+                match items.try_get(2) {
+                    Option::Some(last) => last.number == 2 && last.value == 150,
+                    Option::None => false,
+                }
+            },
+            Option::None => false,
+        }
+    }
+
+    fn test_duplicate_segment_and_item_budget() -> bool {
+        let mut schema = ChunkSeq::new[Field]();
+        schema.push(Field { number: 1, kind: ScalarKind::U64, repeated: true });
+        let mut bytes = ChunkSeq::new[u8]();
+        bytes.push(10);
+        bytes.push(1);
+        bytes.push(1);
+        if decode(in schema.as_slice(), in bytes.as_slice(), 6, 1, 0) != Option::None {
+            return false;
+        }
+        bytes.push(10);
+        bytes.push(1);
+        bytes.push(2);
+        decode(in schema.as_slice(), in bytes.as_slice(), 6, 1, 2) == Option::None
+    }
+}

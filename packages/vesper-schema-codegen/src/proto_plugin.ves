@@ -1,0 +1,114 @@
+use self::proto_map::{emit_mapped_framed_codec};
+
+pub const EXPLICIT_PRESENCE_PROFILE: Str = "explicit-presence/1";
+pub const SOURCE_OUTPUT_PATH: Str = "mod.ves";
+pub const MAP_OUTPUT_PATH: Str = "mod.ves.map";
+
+pub copy enum CompileError {
+    UnsupportedProfile,
+    InvalidSchemaPathOrLimit,
+    OutputLimit,
+}
+
+pub copy struct CompileLimits {
+    pub max_schema_bytes: u64,
+    pub max_fields: u64,
+    pub max_map_bytes: u64,
+    pub max_source_bytes: u64,
+    pub max_total_output_bytes: u64,
+}
+
+pub struct CompileOutput {
+    pub source: ChunkSeq[u8],
+    pub source_map: ChunkSeq[u8],
+}
+
+// Compile the currently supported flat scalar subset into the two files of a
+// single generated module. These are in-memory artifacts, not a WASI entry
+// point: the caller must supply verified input bytes and persist outputs in
+// an isolated /out directory. Unsupported syntax fails without partial output.
+pub fn compile_explicit_presence(
+    in profile: Slice[u8],
+    in schema: Slice[u8],
+    in guest_path: Slice[u8],
+    in package: Slice[u8],
+    limits: CompileLimits
+) -> Result[CompileOutput, CompileError] {
+    if !profile.eq(in EXPLICIT_PRESENCE_PROFILE.as_bytes()) {
+        return Result::Err(CompileError::UnsupportedProfile);
+    }
+    let generated = match emit_mapped_framed_codec(
+        in schema,
+        in guest_path,
+        in package,
+        limits.max_schema_bytes,
+        limits.max_fields,
+        limits.max_map_bytes,
+        limits.max_source_bytes
+    ) {
+        Option::Some(value) => value,
+        Option::None => return Result::Err(CompileError::InvalidSchemaPathOrLimit),
+    };
+    if generated.source.len() > limits.max_total_output_bytes
+        || generated.map.len() > wrapping_sub(limits.max_total_output_bytes, generated.source.len())
+    {
+        return Result::Err(CompileError::OutputLimit);
+    }
+    Result::Ok(CompileOutput { source: generated.source, source_map: generated.map })
+}
+
+test {
+    use self::proto_map::{decode_map};
+
+    fn limits() -> CompileLimits {
+        CompileLimits {
+            max_schema_bytes: 128,
+            max_fields: 2,
+            max_map_bytes: 512,
+            max_source_bytes: 8192,
+            max_total_output_bytes: 8704
+        }
+    }
+
+    fn test_compiles_matching_source_and_map() -> bool {
+        let schema = "package acme;\nmessage M { repeated uint32 counts = 2; bool flag = 1; }";
+        let output = match compile_explicit_presence(
+            in "explicit-presence/1".as_bytes(),
+            in schema.as_bytes(),
+            in "/in/a.proto".as_bytes(),
+            in "acme".as_bytes(),
+            limits()
+        ) {
+            Result::Ok(value) => value,
+            Result::Err(_) => return false,
+        };
+        match decode_map(in output.source_map.as_slice(), output.source.len(), 512, 3) {
+            Option::Some(value) => value.entries.len() == 3,
+            Option::None => false,
+        }
+    }
+
+    fn test_profile_and_combined_limit() -> bool {
+        let schema = "message M { bool flag = 1; }";
+        let bad_profile = compile_explicit_presence(
+            in "editions-wire/1".as_bytes(),
+            in schema.as_bytes(),
+            in "/in/a.proto".as_bytes(),
+            in "".as_bytes(),
+            limits()
+        );
+        if bad_profile != Result::Err(CompileError::UnsupportedProfile) {
+            return false;
+        }
+        let mut bounded = limits();
+        bounded.max_total_output_bytes = 1;
+        let too_small = compile_explicit_presence(
+            in "explicit-presence/1".as_bytes(),
+            in schema.as_bytes(),
+            in "/in/a.proto".as_bytes(),
+            in "".as_bytes(),
+            bounded
+        );
+        too_small == Result::Err(CompileError::OutputLimit)
+    }
+}

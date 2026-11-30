@@ -1,0 +1,328 @@
+use self::proto_message::{parse_message};
+use self::proto_scalar_codec::{ScalarField, ScalarKind, ScalarValue, encode, decode};
+use self::proto_mixed::{Field, decode as decode_mixed};
+use self::proto_dynamic::{Field as DynamicField, Kind as DynamicKind, decode as decode_dynamic};
+
+// Float values use their unchanged IEEE-754 bit patterns in ScalarValue; the
+// fixed-width codec preserves all bits, including signed zero and NaN payloads.
+fn scalar_kind(in text: Slice[u8]) -> Option[ScalarKind] {
+    if text.eq(in "uint32".as_bytes()) {
+        Option::Some(ScalarKind::U32)
+    } else if text.eq(in "uint64".as_bytes()) {
+        Option::Some(ScalarKind::U64)
+    } else if text.eq(in "bool".as_bytes()) {
+        Option::Some(ScalarKind::Bool)
+    } else if text.eq(in "fixed32".as_bytes()) || text.eq(in "float".as_bytes()) {
+        Option::Some(ScalarKind::Fixed32)
+    } else if text.eq(in "fixed64".as_bytes()) || text.eq(in "double".as_bytes()) {
+        Option::Some(ScalarKind::Fixed64)
+    } else if text.eq(in "int32".as_bytes()) {
+        Option::Some(ScalarKind::I32)
+    } else if text.eq(in "int64".as_bytes()) {
+        Option::Some(ScalarKind::I64)
+    } else if text.eq(in "sint32".as_bytes()) {
+        Option::Some(ScalarKind::S32)
+    } else if text.eq(in "sint64".as_bytes()) {
+        Option::Some(ScalarKind::S64)
+    } else if text.eq(in "sfixed32".as_bytes()) {
+        Option::Some(ScalarKind::SFixed32)
+    } else if text.eq(in "sfixed64".as_bytes()) {
+        Option::Some(ScalarKind::SFixed64)
+    } else {
+        Option::None
+    }
+}
+
+// Compile flat scalar, bytes and string fields into a dynamic decoder schema.
+// Named and nested messages are not accepted by the current parser.
+pub fn compile_dynamic_schema(
+    in source: Slice[u8],
+    max_source_bytes: u64,
+    max_fields: u64
+) -> Option[ChunkSeq[DynamicField]] {
+    if source.len() > max_source_bytes {
+        return Option::None;
+    }
+    let message = match parse_message(in source) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    if message.fields.len() > max_fields {
+        return Option::None;
+    }
+    let mut schema = ChunkSeq::new[DynamicField]();
+    for field in message.fields.as_slice() {
+        let text = source[field.type_start..field.type_end];
+        let kind = if text.eq(in "string".as_bytes()) {
+            DynamicKind::Text
+        } else if text.eq(in "bytes".as_bytes()) {
+            DynamicKind::Bytes
+        } else {
+            match scalar_kind(in text) {
+                Option::Some(value) => DynamicKind::Scalar(value),
+                Option::None => return Option::None,
+            }
+        };
+        let item = DynamicField { number: field.number, kind: kind, repeated: field.repeated };
+        schema.push(item);
+        let mut index = wrapping_sub(schema.len(), 1);
+        loop {
+            if index == 0 {
+                break;
+            }
+            let previous = wrapping_sub(index, 1);
+            let before = match schema.try_get(previous) {
+                Option::Some(value) => value,
+                Option::None => return Option::None,
+            };
+            if before.number < item.number {
+                break;
+            }
+            if !schema.try_set(index, before) || !schema.try_set(previous, item) {
+                return Option::None;
+            }
+            index = previous;
+        }
+    }
+    Option::Some(schema)
+}
+
+// Produces an ordered numeric schema while retaining singular versus repeated
+// cardinality. Type resolution rejects string, bytes, and named types for now.
+pub fn compile_mixed_schema(
+    in source: Slice[u8],
+    max_source_bytes: u64,
+    max_fields: u64
+) -> Option[ChunkSeq[Field]] {
+    if source.len() > max_source_bytes {
+        return Option::None;
+    }
+    let message = match parse_message(in source) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    if message.fields.len() > max_fields {
+        return Option::None;
+    }
+    let mut schema = ChunkSeq::new[Field]();
+    for field in message.fields.as_slice() {
+        let kind = match scalar_kind(in source[field.type_start..field.type_end]) {
+            Option::Some(value) => value,
+            Option::None => return Option::None,
+        };
+        let item = Field { number: field.number, kind: kind, repeated: field.repeated };
+        schema.push(item);
+        let mut index = wrapping_sub(schema.len(), 1);
+        loop {
+            if index == 0 {
+                break;
+            }
+            let previous = wrapping_sub(index, 1);
+            let before = match schema.try_get(previous) {
+                Option::Some(value) => value,
+                Option::None => return Option::None,
+            };
+            if before.number < item.number {
+                break;
+            }
+            if !schema.try_set(index, before) || !schema.try_set(previous, item) {
+                return Option::None;
+            }
+            index = previous;
+        }
+    }
+    Option::Some(schema)
+}
+
+// Compiles a single supported message into an ordered descriptor for the
+// strict scalar wire codec. It rejects unsupported kinds instead of silently
+// producing a partial descriptor. Source bytes and descriptor size are bounded
+// independently by the caller.
+pub fn compile_scalar_schema(
+    in source: Slice[u8],
+    max_source_bytes: u64,
+    max_fields: u64
+) -> Option[ChunkSeq[ScalarField]] {
+    if source.len() > max_source_bytes {
+        return Option::None;
+    }
+    let message = match parse_message(in source) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    if message.fields.len() > max_fields {
+        return Option::None;
+    }
+    let mut schema = ChunkSeq::new[ScalarField]();
+    for field in message.fields.as_slice() {
+        if field.repeated {
+            return Option::None;
+        }
+        let kind = match scalar_kind(in source[field.type_start..field.type_end]) {
+            Option::Some(value) => value,
+            Option::None => return Option::None,
+        };
+        let item = ScalarField { number: field.number, kind: kind };
+        schema.push(item);
+        let mut index = wrapping_sub(schema.len(), 1);
+        loop {
+            if index == 0 {
+                break;
+            }
+            let before_index = wrapping_sub(index, 1);
+            let before = match schema.try_get(before_index) {
+                Option::Some(value) => value,
+                Option::None => return Option::None,
+            };
+            if before.number < item.number {
+                break;
+            }
+            if !schema.try_set(index, before) || !schema.try_set(before_index, item) {
+                return Option::None;
+            }
+            index = before_index;
+        }
+    }
+    Option::Some(schema)
+}
+
+test {
+    fn test_floating_point_bit_patterns_round_trip() -> bool {
+        let source = "message M { float f = 1; double d = 2; }";
+        let schema = match compile_scalar_schema(in source.as_bytes(), 128, 2) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let mut values = ChunkSeq::new[ScalarValue]();
+        // IEEE-754 encodings of -0.0f and positive infinity respectively.
+        values.push(ScalarValue { number: 1, value: 0x80000000 });
+        values.push(ScalarValue { number: 2, value: 0x7ff0000000000000 });
+        let bytes = match encode(in schema.as_slice(), in values.as_slice(), 14, 2) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let decoded = match decode(in schema.as_slice(), in bytes.as_slice(), 14, 2) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        match (decoded.try_get(0), decoded.try_get(1)) {
+            (Option::Some(f), Option::Some(d)) =>
+                f.value == 0x80000000 && d.value == 0x7ff0000000000000,
+            _ => false,
+        }
+    }
+
+    fn test_schema_decodes_repeated_text() -> bool {
+        let source = "message M { repeated string names = 2; bytes id = 1; }";
+        let schema = match compile_dynamic_schema(in source.as_bytes(), 128, 2) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let mut bytes = ChunkSeq::new[u8]();
+        bytes.push(10);
+        bytes.push(0);
+        bytes.push(18);
+        bytes.push(1);
+        bytes.push(97);
+        bytes.push(18);
+        bytes.push(1);
+        bytes.push(98);
+        match decode_dynamic(in schema.as_slice(), in bytes.as_slice(), 8, 2, 3) {
+            Option::Some(values) => values.len() == 3,
+            Option::None => false,
+        }
+    }
+
+    fn test_compile_repeated_field() -> bool {
+        let source = "message M { repeated uint64 items = 2; bool ready = 1; }";
+        match compile_mixed_schema(in source.as_bytes(), 128, 2) {
+            Option::Some(schema) => match (schema.try_get(0), schema.try_get(1)) {
+                (Option::Some(first), Option::Some(second)) =>
+                    first.number == 1 && !first.repeated && second.number == 2 && second.repeated,
+                _ => false,
+            },
+            Option::None => false,
+        }
+    }
+
+    fn test_repeated_schema_decodes_wire() -> bool {
+        let source = "message M { repeated uint64 items = 2; bool ready = 1; }";
+        let schema = match compile_mixed_schema(in source.as_bytes(), 128, 2) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let mut bytes = ChunkSeq::new[u8]();
+        bytes.push(8);
+        bytes.push(1);
+        bytes.push(18);
+        bytes.push(2);
+        bytes.push(1);
+        bytes.push(2);
+        match decode_mixed(in schema.as_slice(), in bytes.as_slice(), 6, 2, 3) {
+            Option::Some(values) => values.len() == 3,
+            Option::None => false,
+        }
+    }
+
+    fn test_singular_codec_rejects_repeated() -> bool {
+        let source = "message M { repeated uint64 items = 1; }";
+        compile_scalar_schema(in source.as_bytes(), 128, 1) == Option::None
+    }
+
+    fn test_schema_to_wire() -> bool {
+        let source = "edition = \"2023\"; package acme.payments; message M { bool enabled = 2; uint64 count = 1; }";
+        let schema = match compile_scalar_schema(in source.as_bytes(), 128, 2) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let mut values = ChunkSeq::new[ScalarValue]();
+        values.push(ScalarValue { number: 1, value: 150 });
+        values.push(ScalarValue { number: 2, value: 1 });
+        let bytes = match encode(in schema.as_slice(), in values.as_slice(), 5, 2) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        if bytes.len() != 5
+            || bytes.try_get(0) != Option::Some(8)
+            || bytes.try_get(1) != Option::Some(150)
+            || bytes.try_get(2) != Option::Some(1)
+            || bytes.try_get(3) != Option::Some(16)
+            || bytes.try_get(4) != Option::Some(1)
+        {
+            return false;
+        }
+        match decode(in schema.as_slice(), in bytes.as_slice(), 5, 2) {
+            Option::Some(decoded) => decoded.len() == 2,
+            Option::None => false,
+        }
+    }
+
+    fn test_compiles_and_orders_schema() -> bool {
+        let source = "message M { bool enabled = 9; uint64 count = 1; uint32 seq = 3; }";
+        match compile_scalar_schema(in source.as_bytes(), 128, 3) {
+            Option::Some(schema) => {
+                if schema.len() != 3 {
+                    return false;
+                }
+                match (schema.try_get(0), schema.try_get(1), schema.try_get(2)) {
+                    (Option::Some(a), Option::Some(b), Option::Some(c)) =>
+                        a.number == 1 && b.number == 3 && c.number == 9,
+                    _ => false,
+                }
+            },
+            Option::None => false,
+        }
+    }
+
+    fn test_rejects_limits_and_unsupported_types() -> bool {
+        let source = "message M { uint64 a = 1; }";
+        let unsupported = "message M { string a = 1; }";
+        if compile_scalar_schema(in source.as_bytes(), 1, 1) != Option::None {
+            return false;
+        }
+        if compile_scalar_schema(in source.as_bytes(), 128, 0) != Option::None {
+            return false;
+        }
+        compile_scalar_schema(in unsupported.as_bytes(), 128, 1) == Option::None
+    }
+}
