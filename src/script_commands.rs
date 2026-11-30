@@ -23,6 +23,9 @@ const SHEBANG_OPTION_PREFIX_LENGTH: u64 = 5;
 const WASI_BACKEND_OPTION: &str = "wasi_backend";
 const CALLER_DERIVATION: &str = "vesper.script.caller.v1";
 const CALLER_OBJECT_SUFFIX: &str = ".o";
+const LIBRARY_DERIVATION: &str = "vesper.script.library.v1";
+const LIBRARY_SUFFIX: &str = ".vlib";
+const LIBRARY_MAGIC: &[u8] = b"VLIB\x01";
 
 #[derive(Default)]
 struct Options {
@@ -400,18 +403,28 @@ pub(crate) fn execute(argv: &[OsString]) -> Result<Option<i32>, String> {
                 };
                 if let Some(partition) = script.aot_partition(&checked, &imports) {
                     let caller = cache.caller_object(&script, &partition)?;
-                    let dependencies = checked
-                        .with_lowering(None, |world| {
-                            vesper::native::export::object(world, &partition.libraries, None, true)
-                        })
-                        .map_err(|error| error.to_string())?;
+                    let dependencies = match cache.library_objects(&partition, checked.world())? {
+                        Some(objects) => objects,
+                        None => vec![
+                            checked
+                                .with_lowering(None, |world| {
+                                    vesper::native::export::object(
+                                        world,
+                                        &partition.libraries,
+                                        None,
+                                        true,
+                                    )
+                                })
+                                .map_err(|error| error.to_string())?,
+                        ],
+                    };
                     vsys_commands::link_objects(
                         &command,
                         &checked,
                         &imports,
                         output,
                         &caller,
-                        Some(&dependencies),
+                        &dependencies,
                     )
                     .map(|_| ())
                 } else {
@@ -637,6 +650,78 @@ impl ArtifactCache<'_> {
             fs::write(output, bytes).map_err(|error| error.to_string())
         })?;
         Ok(bytes)
+    }
+
+    fn library_objects(
+        &self,
+        partition: &script::AotPartition,
+        context: &vesper::check::World,
+    ) -> Result<Option<Vec<Vec<u8>>>, String> {
+        use vesper::native::export;
+        let Some(modules) = &partition.leaf_modules else {
+            return Ok(None);
+        };
+        let mut objects = Vec::new();
+        // The module input fixes the leaf's NaN policy. Bind the host ISA flags
+        // as well, including any additional requirements of the linked program.
+        let isa = vesper::native::object_isa_optimized(context, None, true)?;
+        for (name, module) in modules {
+            let mut module_bytes = Vec::new();
+            ciborium::into_writer(module, &mut module_bytes).map_err(|e| e.to_string())?;
+            let header = &partition.interfaces[name];
+            let header_id = self
+                .cas
+                .put_blob(Domain::Interface, header)
+                .map_err(|e| e.to_string())?
+                .id;
+            let mut inputs =
+                DerivationInputs::new(Domain::Artifact, LIBRARY_DERIVATION, self.compiler)
+                    .with_target(self.host)
+                    .with_input("module", self.input(&module_bytes)?)
+                    .with_input("interface", header_id);
+            for flag in isa.flags().iter().chain(isa.isa_flags()) {
+                inputs = inputs.with_option(flag.name, flag.value_string());
+            }
+            let mut prefix = LIBRARY_MAGIC.to_vec();
+            prefix.extend_from_slice(&(header.len() as u64).to_le_bytes());
+            prefix.extend_from_slice(header);
+            prefix.resize(prefix.len().next_multiple_of(align_of::<u64>()), 0);
+            let cached = self.artifact(&inputs, LIBRARY_SUFFIX, |output| {
+                use std::io::Write;
+                let checked = vesper::check::check(module);
+                if !checked.diagnostics.is_empty() {
+                    return Err("cannot check the native leaf independently".into());
+                }
+                let public = module.public_items.iter().cloned().collect();
+                let library = export::plan_native(
+                    &checked.world,
+                    &public,
+                    &partition.libraries.library,
+                    &Default::default(),
+                )
+                .map_err(|_| "unsupported independent native ABI")?;
+                let mut expected = partition.libraries.clone();
+                expected.functions.retain(|f| public.contains(&f.name));
+                if expected != library {
+                    return Err("independent native ABI differs from the linked program".into());
+                }
+                let object = export::object(&checked.world, &library, None, true)?;
+                let mut file = fs::File::create(output).map_err(|e| e.to_string())?;
+                file.write_all(&prefix)
+                    .and_then(|_| file.write_all(&object))
+                    .map_err(|e| e.to_string())
+            });
+            // Unsupported independent compilation still has the checked whole-program path.
+            let Ok((_, mut bundle)) = cached else {
+                return Ok(None);
+            };
+            if !bundle.starts_with(&prefix) {
+                return Err("invalid cached native library header".into());
+            }
+            bundle.drain(..prefix.len());
+            objects.push(bundle);
+        }
+        Ok(Some(objects))
     }
 
     fn input(&self, bytes: &[u8]) -> Result<ObjectId, String> {

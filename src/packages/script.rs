@@ -182,6 +182,8 @@ pub struct AotPartition {
     /// Binary checked interface headers for the independently compiled leaves.
     pub interfaces: BTreeMap<String, Vec<u8>>,
     pub caller_input: Vec<u8>,
+    /// Closed, rebased modules for independent native library compilation.
+    pub leaf_modules: Option<BTreeMap<String, Module>>,
 }
 
 const NATIVE_SCRIPT_LIBRARY: &str = "script_dependencies";
@@ -784,17 +786,21 @@ impl Script {
             .collect();
         let mut caller_module = self.package.module.clone();
         let mut declarations = BTreeMap::new();
-        caller_module.items.retain_mut(|item| {
-            let Item::Function(f) = item else { return true };
-            if !private_and_public.contains(&f.name) {
-                return true;
+        let mut leaf_items = Vec::new();
+        for mut item in std::mem::take(&mut caller_module.items) {
+            if let Item::Function(f) = &mut item
+                && private_and_public.contains(&f.name)
+            {
+                if public.contains(&f.name) {
+                    let body = f.body.take();
+                    declarations.insert(f.name.clone(), Item::Function(f.clone()));
+                    f.body = body;
+                }
+                leaf_items.push(item);
+            } else {
+                caller_module.items.push(item);
             }
-            if public.contains(&f.name) {
-                f.body = None;
-                declarations.insert(f.name.clone(), item.clone());
-            }
-            false
-        });
+        }
         if declarations.len() != public.len() {
             return None;
         }
@@ -813,7 +819,62 @@ impl Script {
             libraries,
             interfaces,
             caller_input,
+            leaf_modules: self.leaf_modules(leaf_items, checked.world()),
         })
+    }
+
+    fn leaf_modules(
+        &self,
+        items: Vec<Item>,
+        world: &crate::check::World,
+    ) -> Option<BTreeMap<String, Module>> {
+        let graph =
+            crate::anvil_hash::FunctionGraph::from_checked_module(&self.package.module, world);
+        for (package, functions) in &self.separate_leaves {
+            for export in self.dependency_exports.get(package)? {
+                if !graph.transitive_callees(export)?.is_subset(functions) {
+                    return None;
+                }
+            }
+        }
+        let sources = &self.package.sources;
+        let mut bases = BTreeMap::new();
+        for file in &sources.files {
+            if let Some(id) = &file.id
+                && self.separate_leaves.contains_key(&id.package)
+            {
+                bases.entry(&id.package).or_insert(file.base);
+            }
+        }
+        let mut modules = BTreeMap::<String, Module>::new();
+        for mut item in items {
+            let Item::Function(f) = &mut item else {
+                return None;
+            };
+            let file = &sources.files[sources.file_at(f.span.start)?];
+            let id = file.id.as_ref()?;
+            if !self.separate_leaves.get(&id.package)?.contains(&f.name) {
+                return None;
+            }
+            let base = *bases.get(&id.package)?;
+            let mut valid = true;
+            f.visit_spans(&mut |span| {
+                if file.local_span(span).is_some() {
+                    *span = span.start - base..span.end - base;
+                } else {
+                    valid = false;
+                }
+            });
+            if !valid {
+                return None;
+            }
+            let module = modules.entry(id.package.clone()).or_default();
+            if self.dependency_exports[&id.package].contains(&f.name) {
+                module.public_items.push(f.name.clone());
+            }
+            module.items.push(item);
+        }
+        Some(modules)
     }
 
     /// Encode checked source contracts and their native call layouts. The

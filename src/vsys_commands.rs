@@ -425,7 +425,7 @@ pub(crate) fn build(
             )
         })
         .map_err(|e| e.to_string())?;
-    link_objects(c, checked, imports, &path, &bytes, None)
+    link_objects(c, checked, imports, &path, &bytes, &[])
 }
 
 pub(crate) fn link_objects(
@@ -434,7 +434,7 @@ pub(crate) fn link_objects(
     imports: &Imports,
     path: &std::path::Path,
     caller: &[u8],
-    dependencies: Option<&[u8]>,
+    dependencies: &[Vec<u8>],
 ) -> Result<PathBuf, String> {
     let scratch = LinkScratch::new(path)?;
     let object = scratch.0.join("vesper.o");
@@ -455,8 +455,8 @@ pub(crate) fn link_objects(
         },
     );
     let mut objects = package_objects(c, &scratch.0, &used)?;
-    if let Some(bytes) = dependencies {
-        let dependency_object = scratch.0.join("vesper-dependencies.o");
+    for (index, bytes) in dependencies.iter().enumerate() {
+        let dependency_object = scratch.0.join(format!("vesper-dependencies-{index}.o"));
         fs::write(&dependency_object, bytes).map_err(|e| e.to_string())?;
         objects.push(dependency_object);
     }
