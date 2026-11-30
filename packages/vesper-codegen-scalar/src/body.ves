@@ -110,6 +110,9 @@ pub const RUNTIME_FREES: u64 = 4;
 pub const DROP_SLOT: u64 = 262144;
 // With `DROP_SLOT`, a struct slot (#2909): its size and drop tree follow.
 pub const FIELDS_SLOT: u64 = 524288;
+// The storage size of a struct slot that is a by-value parameter
+// (`SeqDrop::Owned`): none, as it is the parameter's own pointer.
+const OWNED_SLOT_SIZE: u64 = 0;
 // The words of each entry of `Gen::temps`: block, instruction, value.
 const TEMP_WORDS: u64 = 3;
 pub const INST_BIND: u64 = 3;
@@ -5381,7 +5384,16 @@ impl Gen {
                     && !self.body_borrowed_param(in h, name)
                     && type_needs_drop(inout self.ctx, t)
                 {
-                    return self.drop_refused(DROP_OWNED_AGGREGATE);
+                    // `SeqDrop::Owned`: freed at each exit by the type's
+                    // drop tree, as a struct slot is, with no storage of
+                    // its own (`OWNED_SLOT_SIZE`).
+                    let mut tree: ChunkSeq[u64] = ChunkSeq::new[u64]();
+                    let mut size: u64 = 0;
+                    if !self.body_fields_tree(t, inout tree, inout size) {
+                        return self.drop_refused(DROP_OWNED_AGGREGATE);
+                    }
+                    slots.push(name);
+                    continue;
                 }
                 // A struct local that owns a sequence or string, such as
                 // one bound to a call's result (#2909), is `seq_drop_plan`'s
@@ -5710,6 +5722,16 @@ impl Gen {
         for j in 0..h.params.len() {
             if u64_at(in h.params, j) == name {
                 return u64_at(in h.ppass, j) != PASS_SINK;
+            }
+        }
+        false
+    }
+
+    // Whether local `name` is a parameter of the body.
+    fn body_is_param(in self, in h: Header, name: u64) -> bool {
+        for j in 0..h.params.len() {
+            if u64_at(in h.params, j) == name {
+                return true;
             }
         }
         false
@@ -6651,6 +6673,11 @@ impl Gen {
                 let mut tree: ChunkSeq[u64] = ChunkSeq::new[u64]();
                 let mut size: u64 = 0;
                 let _ = self.body_fields_tree(t, inout tree, inout size);
+                // A parameter has no storage of its own: its slot is the
+                // parameter's pointer.
+                if self.body_is_param(in h, name) {
+                    size = OWNED_SLOT_SIZE;
+                }
                 graph_words.push(self.body_kind(t) | home | drop | FIELDS_SLOT);
                 graph_words.push(size);
                 graph_words.push(tree.len());

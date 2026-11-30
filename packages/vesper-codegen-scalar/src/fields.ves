@@ -6,7 +6,7 @@
 
 use @vesper/check-data::util::{add, n32, u64_at};
 use @vesper/check-data::types::{TyKind, default_type};
-use @vesper/check-layout::{L_PRODUCT, layout_of};
+use @vesper/check-layout::{L_ENUM, L_PRODUCT, LField, layout_of};
 use @vesper/codegen-aggregates::{type_holds_sequence, type_needs_drop};
 use super::{Gen};
 use super::body::{Header};
@@ -15,6 +15,7 @@ use super::body::{Header};
 const NODE_SEQ: u64 = 1;
 const NODE_STR: u64 = 2;
 const NODE_PRODUCT: u64 = 4;
+const NODE_ENUM: u64 = 5;
 // `codegen_swap::ty_code(types::I64)`: a sequence handle's word.
 const TY_CODE_HANDLE: u64 = 4;
 // No type or layout (`layout_of` of a type it cannot lay out).
@@ -104,11 +105,17 @@ impl Gen {
             in self.ctx.world,
             d
         );
-        let mut ok = l != NONE32 && self.layouts.node(l).kind == L_PRODUCT;
+        let is_enum = l != NONE32 && self.layouts.node(l).kind == L_ENUM;
+        let mut ok = l != NONE32 && (self.layouts.node(l).kind == L_PRODUCT || is_enum);
         if ok {
             size = widen_u64(self.layouts.node(l).size);
             let before = r#out.len();
-            ok = self.body_fields_product(l, inout r#out) && r#out.len() > before;
+            let built = if is_enum {
+                self.body_fields_enum(l, inout r#out)
+            } else {
+                self.body_fields_product(l, inout r#out)
+            };
+            ok = built && r#out.len() > before;
             // A product with no owning field has no slot.
             if ok && r#out.len() == add(before, EMPTY_PRODUCT_WORDS) {
                 ok = false;
@@ -135,67 +142,127 @@ impl Gen {
             if !type_needs_drop(inout self.ctx, field.ty) {
                 continue;
             }
-            let ft = default_type(inout self.ctx.types, field.ty);
-            let aggregate = self.layouts.aggregate(field.layout);
-            r#out.push(wrapping_u64(widen_i64(field.offset)));
-            r#out.push(if aggregate { 1 } else { 0 });
-            r#out.push(if aggregate { 0 } else { TY_CODE_HANDLE });
-            if self.body_seq_type(ft) {
-                if aggregate {
-                    return false;
-                }
-                let elem = default_type(inout self.ctx.types, self.ctx.types.arg(ft, 0));
-                if type_needs_drop(inout self.ctx, elem) {
-                    return false;
-                }
-                // An element that frees nothing: its type's hash names no
-                // element glue (`emit_drop_elements_tree`).
-                let el = layout_of(
-                    inout self.layouts,
-                    inout self.ctx.types,
-                    inout self.ctx.names,
-                    in self.ctx.world,
-                    elem
-                );
-                if el != NONE32 && self.layouts.aggregate(el) {
-                    // An aggregate element: its size is the stride
-                    // (`seq::elem_bytes`), and it has no scalar type.
-                    let stride = widen_u64(self.layouts.node(el).size);
-                    if stride == 0 {
-                        return false;
-                    }
-                    r#out.push(NODE_SEQ);
-                    r#out.push(0);
-                    r#out.push(stride);
-                    r#out.push(0);
-                    r#out.push(1);
-                    r#out.push(0);
-                } else {
-                    let (stride, lane) = self.body_elem(ft);
-                    if stride == 0 {
-                        return false;
-                    }
-                    let (_, ty) = self.body_elem_desc(elem, stride, lane);
-                    r#out.push(NODE_SEQ);
-                    r#out.push(0);
-                    r#out.push(stride);
-                    r#out.push(0);
-                    r#out.push(0);
-                    r#out.push(ty);
-                }
-            } else if self.body_string_type(ft) {
-                if !aggregate {
-                    return false;
-                }
-                r#out.push(NODE_STR);
-            } else if aggregate && self.layouts.node(field.layout).kind == L_PRODUCT {
-                if !self.body_fields_product(field.layout, inout r#out) {
-                    return false;
-                }
-            } else {
+            if !self.body_drop_field(field, inout r#out) {
                 return false;
             }
         }
+        true
+    }
+
+    // `encode_drop_tree_world` of enum layout `l`: the variants that own
+    // something, each with its tag index and its owning fields.
+    fn body_fields_enum(inout self, l: u32, inout r#out: ChunkSeq[u64]) -> bool {
+        let node = self.layouts.node(l);
+        let mut owning: u64 = 0;
+        for k in 0..widen_u64(node.n) {
+            let v = self.layouts.lvariant(add(widen_u64(node.a), k));
+            if self.body_variant_owning(v.fa, v.fc) != 0 {
+                owning = add(owning, 1);
+            }
+        }
+        r#out.push(NODE_ENUM);
+        r#out.push(owning);
+        for k in 0..widen_u64(node.n) {
+            let v = self.layouts.lvariant(add(widen_u64(node.a), k));
+            let fields = self.body_variant_owning(v.fa, v.fc);
+            if fields == 0 {
+                continue;
+            }
+            r#out.push(k);
+            r#out.push(fields);
+            for j in 0..widen_u64(v.fc) {
+                let field = self.layouts.lfield(add(widen_u64(v.fa), j));
+                if !type_needs_drop(inout self.ctx, field.ty) {
+                    continue;
+                }
+                if !self.body_drop_field(field, inout r#out) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    // How many of the `count` fields of a variant from `first` own memory.
+    fn body_variant_owning(inout self, first: u32, count: u32) -> u64 {
+        let mut owning: u64 = 0;
+        for j in 0..widen_u64(count) {
+            let field = self.layouts.lfield(add(widen_u64(first), j));
+            if type_needs_drop(inout self.ctx, field.ty) {
+                owning = add(owning, 1);
+            }
+        }
+        owning
+    }
+
+    // One owning field's words: its offset, whether it is an aggregate,
+    // its scalar type, then its subtree.
+    fn body_drop_field(inout self, field: LField, inout r#out: ChunkSeq[u64]) -> bool {
+        let ft = default_type(inout self.ctx.types, field.ty);
+        let aggregate = self.layouts.aggregate(field.layout);
+        r#out.push(wrapping_u64(widen_i64(field.offset)));
+        r#out.push(if aggregate { 1 } else { 0 });
+        r#out.push(if aggregate { 0 } else { TY_CODE_HANDLE });
+        if self.body_seq_type(ft) {
+            if aggregate {
+                return false;
+            }
+            let elem = default_type(inout self.ctx.types, self.ctx.types.arg(ft, 0));
+            if type_needs_drop(inout self.ctx, elem) {
+                return false;
+            }
+            // An element that frees nothing: its type's hash names no
+            // element glue (`emit_drop_elements_tree`).
+            let el = layout_of(
+                inout self.layouts,
+                inout self.ctx.types,
+                inout self.ctx.names,
+                in self.ctx.world,
+                elem
+            );
+            if el != NONE32 && self.layouts.aggregate(el) {
+                // An aggregate element: its size is the stride
+                // (`seq::elem_bytes`), and it has no scalar type.
+                let stride = widen_u64(self.layouts.node(el).size);
+                if stride == 0 {
+                    return false;
+                }
+                r#out.push(NODE_SEQ);
+                r#out.push(0);
+                r#out.push(stride);
+                r#out.push(0);
+                r#out.push(1);
+                r#out.push(0);
+            } else {
+                let (stride, lane) = self.body_elem(ft);
+                if stride == 0 {
+                    return false;
+                }
+                let (_, ty) = self.body_elem_desc(elem, stride, lane);
+                r#out.push(NODE_SEQ);
+                r#out.push(0);
+                r#out.push(stride);
+                r#out.push(0);
+                r#out.push(0);
+                r#out.push(ty);
+            }
+        } else if self.body_string_type(ft) {
+            if !aggregate {
+                return false;
+            }
+            r#out.push(NODE_STR);
+        } else if aggregate && self.layouts.node(field.layout).kind == L_PRODUCT {
+            if !self.body_fields_product(field.layout, inout r#out) {
+                return false;
+            }
+        } else if aggregate && self.layouts.node(field.layout).kind == L_ENUM {
+            if !self.body_fields_enum(field.layout, inout r#out) {
+                return false;
+            }
+        } else {
+            return false;
+        }
+
         true
     }
 }
