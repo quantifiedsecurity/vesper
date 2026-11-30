@@ -1,0 +1,290 @@
+use @vesper/serde::{Doc, Kind, Limits, doc_new};
+use @vesper/serde::index::{tok};
+use self::{JsonBudget, decoded_string, parsed};
+use self::openapi::{method};
+use self::openapi_emit::{preserves_declared_scalar_contract};
+
+const ROOT: u64 = 0;
+const OPENAPI: Str = "openapi";
+const INFO: Str = "info";
+const PATHS: Str = "paths";
+const SUMMARY: Str = "summary";
+const DESCRIPTION: Str = "description";
+const OPERATION_ID: Str = "operationId";
+const PARAMETERS: Str = "parameters";
+const RESPONSES: Str = "responses";
+const NAME: Str = "name";
+const LOCATION: Str = "in";
+const REQUIRED: Str = "required";
+const SCHEMA: Str = "schema";
+
+copy enum ReleaseNode {
+    Document,
+    Paths,
+    PathItem,
+    Operation,
+    Parameters,
+    Parameter,
+    Responses,
+    Response,
+    Leaf,
+}
+
+// A release check must reject wire features outside the audit's profile.
+// This profile covers default scalar parameter serialization and bodyless
+// responses. It rejects references, security, and custom transport rules.
+pub fn preserves_scalar_release_contract(
+    in baseline: Slice[u8],
+    in candidate: Slice[u8],
+    budget: JsonBudget,
+    max_paths: u64,
+    max_members: u64,
+    max_operations: u64,
+    max_responses: u64,
+    max_parameters: u64
+) -> bool {
+    supported_release_document(in baseline, budget)
+        && supported_release_document(in candidate, budget)
+        && preserves_declared_scalar_contract(
+            in baseline,
+            in candidate,
+            budget,
+            max_paths,
+            max_members,
+            max_operations,
+            max_responses,
+            max_parameters
+        )
+}
+
+fn supported_release_document(in input: Slice[u8], budget: JsonBudget) -> bool {
+    let mut doc = doc_new();
+    let limits = Limits {
+        max_input_bytes: budget.max_input_bytes,
+        max_depth: budget.max_depth,
+        max_tokens: budget.max_tokens,
+        max_string_bytes: budget.max_string_bytes,
+        max_total_string_bytes: budget.max_total_string_bytes,
+        max_work: budget.max_work,
+        max_index_bytes: budget.max_index_bytes
+    };
+    parsed(inout doc, in input, limits)
+        && supported_node(in doc, in input, ROOT, ReleaseNode::Document)
+}
+
+fn supported_node(in doc: Doc, in input: Slice[u8], index: u64, node: ReleaseNode) -> bool {
+    if node == ReleaseNode::Leaf {
+        return true;
+    }
+    let token = tok(in doc.tokens, index);
+    let mut item = wrapping_add(index, 1);
+    if node == ReleaseNode::Parameters {
+        if token.kind != Kind::Array {
+            return false;
+        }
+        while item < token.next {
+            if !supported_node(in doc, in input, item, ReleaseNode::Parameter) {
+                return false;
+            }
+            item = tok(in doc.tokens, item).next;
+        }
+        return true;
+    }
+    if token.kind != Kind::Object {
+        return false;
+    }
+    while item < token.next {
+        let key = match decoded_string(in doc, in input, item) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let child = match member_node(node, in key.as_slice()) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let value = wrapping_add(item, 1);
+        if !supported_node(in doc, in input, value, child) {
+            return false;
+        }
+        item = tok(in doc.tokens, value).next;
+    }
+    true
+}
+
+fn member_node(parent: ReleaseNode, in key: Slice[u8]) -> Option[ReleaseNode] {
+    match parent {
+        ReleaseNode::Document if key.eq(in PATHS.as_bytes()) => Option::Some(ReleaseNode::Paths),
+        ReleaseNode::Document if key.eq(in OPENAPI.as_bytes()) || key.eq(in INFO.as_bytes()) =>
+            Option::Some(ReleaseNode::Leaf),
+        ReleaseNode::Paths => Option::Some(ReleaseNode::PathItem),
+        ReleaseNode::PathItem | ReleaseNode::Operation if key.eq(in PARAMETERS.as_bytes()) =>
+            Option::Some(ReleaseNode::Parameters),
+        ReleaseNode::PathItem | ReleaseNode::Operation if key.eq(in SUMMARY.as_bytes())
+            || key.eq(in DESCRIPTION.as_bytes()) =>
+            Option::Some(ReleaseNode::Leaf),
+        ReleaseNode::Operation if key.eq(in RESPONSES.as_bytes()) =>
+            Option::Some(ReleaseNode::Responses),
+        ReleaseNode::Operation if key.eq(in OPERATION_ID.as_bytes()) =>
+            Option::Some(ReleaseNode::Leaf),
+        ReleaseNode::PathItem => match method(in key) {
+            Option::Some(_) => Option::Some(ReleaseNode::Operation),
+            Option::None => Option::None,
+        },
+        ReleaseNode::Responses => Option::Some(ReleaseNode::Response),
+        ReleaseNode::Response if key.eq(in DESCRIPTION.as_bytes()) =>
+            Option::Some(ReleaseNode::Leaf),
+        ReleaseNode::Parameter if key.eq(in NAME.as_bytes())
+            || key.eq(in LOCATION.as_bytes())
+            || key.eq(in REQUIRED.as_bytes())
+            || key.eq(in DESCRIPTION.as_bytes())
+            || key.eq(in SCHEMA.as_bytes()) =>
+            Option::Some(ReleaseNode::Leaf),
+        _ => Option::None,
+    }
+}
+
+test {
+    use @vesper/serde::Error;
+    use @vesper/serde::json::{JsonWrite, Value, json};
+
+    fn test_release_audit_accepts_bodyless_scalar_operations() -> bool {
+        handle Fail[Error] in {
+            let parameter = json {
+                "name": "limit",
+                "in": "query",
+                "schema": {
+                    "type": "integer",
+                    "minimum": 1
+                }
+            };
+            let operation = json {
+                "operationId": "list",
+                "parameters": [parameter],
+                "responses": {
+                    "204": {
+                        "description": "No Content"
+                    }
+                }
+            };
+            let source = bytes(
+                in json {
+                    "openapi": "3.1.0",
+                    "info": {
+                        "title": "Inventory",
+                        "version": "1.0.0"
+                    },
+                    "paths": {
+                        "/items": {
+                            "get": operation
+                        }
+                    }
+                }
+            );
+            preserves_scalar_release_contract(
+                in source.as_slice(),
+                in source.as_slice(),
+                budget(),
+                2,
+                4,
+                2,
+                2,
+                2
+            )
+        } with {
+            return result => result,
+            raise(_error, _continuation) => false,
+        }
+    }
+
+    fn test_release_audit_rejects_response_bodies_and_custom_serialization() -> bool {
+        handle Fail[Error] in {
+            let response = json {
+                "content": {
+                    "application/json": {}
+                }
+            };
+            let body = bytes(
+                in json {
+                    "paths": {
+                        "/items": {
+                            "get": {
+                                "responses": {
+                                    "200": response
+                                }
+                            }
+                        }
+                    }
+                }
+            );
+            let serialization = bytes(
+                in json {
+                    "paths": {
+                        "/items": {
+                            "parameters": [
+                                {
+                                    "style": "matrix"
+                                }
+                            ]
+                        }
+                    }
+                }
+            );
+            !supported_release_document(in body.as_slice(), budget())
+                && !supported_release_document(in serialization.as_slice(), budget())
+        } with {
+            return result => result,
+            raise(_error, _continuation) => false,
+        }
+    }
+
+    fn test_release_audit_rejects_security_and_request_bodies() -> bool {
+        handle Fail[Error] in {
+            let operation = json {
+                "requestBody": {
+                    "required": true
+                }
+            };
+            let security = bytes(
+                in json {
+                    "security": [
+                        {
+                            "bearer": []
+                        }
+                    ]
+                }
+            );
+            let upload = bytes(
+                in json {
+                    "paths": {
+                        "/items": {
+                            "post": operation
+                        }
+                    }
+                }
+            );
+            !supported_release_document(in security.as_slice(), budget())
+                && !supported_release_document(in upload.as_slice(), budget())
+        } with {
+            return result => result,
+            raise(_error, _continuation) => false,
+        }
+    }
+
+    fn budget() -> JsonBudget {
+        JsonBudget {
+            max_input_bytes: 2048,
+            max_depth: 32,
+            max_tokens: 256,
+            max_string_bytes: 1024,
+            max_total_string_bytes: 2048,
+            max_work: 50000,
+            max_index_bytes: 30000
+        }
+    }
+
+    fn bytes(in value: Value) -> ChunkSeq[u8] eff [Fail[Error]] {
+        let mut source = ChunkSeq::new[u8]();
+        value.write_json(inout source);
+        source
+    }
+}

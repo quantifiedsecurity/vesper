@@ -112,6 +112,7 @@ LOOM_PACKAGE_DIRS = [
     "packages/vesper-run-input",
     "packages/vesper-schema-build",
     "packages/vesper-schema-codegen",
+    "packages/vesper-schema-contract",
     "packages/vesper-schema-json",
     "packages/vesper-schema-locked-request",
     "packages/vesper-schema-manifest",

@@ -1,0 +1,671 @@
+use @vesper/serde::{Doc, Error, Kind, Limits, doc_field, doc_new, doc_parse, string_decode};
+use @vesper/serde::index::{tok};
+
+const ROOT: u64 = 0;
+const DIGIT_ZERO: u8 = 48;
+const DIGIT_NINE: u8 = 57;
+const SLASH: u8 = 47;
+const TILDE: u8 = 126;
+const DIGIT_ONE: u8 = 49;
+const DECIMAL_BASE: u64 = 10;
+const U64_DECIMAL_LIMIT: u64 = 1844674407370955161;
+const U64_LAST_DIGIT: u64 = 5;
+const HASH: u8 = 35;
+const PERCENT: u8 = 37;
+const UPPER_A: u8 = 65;
+const UPPER_F: u8 = 70;
+const LOWER_A: u8 = 97;
+const LOWER_F: u8 = 102;
+const HEX_LETTER_START: u8 = 10;
+const HEX_BASE: u8 = 16;
+
+pub copy struct SourceRange {
+    pub start: u64,
+    pub end: u64,
+}
+
+pub copy enum Family {
+    OpenApi31,
+    AsyncApi30,
+}
+
+// Limits apply to the JSON parser, not to a subsequent schema compiler.
+pub copy struct JsonBudget {
+    pub max_input_bytes: u64,
+    pub max_depth: u64,
+    pub max_tokens: u64,
+    pub max_string_bytes: u64,
+    pub max_total_string_bytes: u64,
+    pub max_work: u64,
+    pub max_index_bytes: u64,
+}
+
+pub fn parser_limits(budget: JsonBudget) -> Limits {
+    Limits {
+        max_input_bytes: budget.max_input_bytes,
+        max_depth: budget.max_depth,
+        max_tokens: budget.max_tokens,
+        max_string_bytes: budget.max_string_bytes,
+        max_total_string_bytes: budget.max_total_string_bytes,
+        max_work: budget.max_work,
+        max_index_bytes: budget.max_index_bytes
+    }
+}
+
+pub fn parsed(inout doc: Doc, in input: Slice[u8], limits: Limits) -> bool {
+    handle Fail[Error] in {
+        doc_parse(inout doc, in input, limits);
+        true
+    } with {
+        return value => value,
+        raise(_error, _continuation) => false,
+    }
+}
+
+fn field(in doc: Doc, in input: Slice[u8], in key: Str, max_work: u64) -> (bool, Option[u64]) {
+    handle Fail[Error] in {
+        (true, doc_field(in doc, in input, ROOT, in key.as_bytes(), max_work))
+    } with {
+        return value => value,
+        raise(_error, _continuation) => (false, Option::None),
+    }
+}
+
+pub fn lookup(
+    in doc: Doc,
+    in input: Slice[u8],
+    index: u64,
+    in key: Slice[u8],
+    max_work: u64
+) -> Option[u64] {
+    handle Fail[Error] in {
+        doc_field(in doc, in input, index, in key, max_work)
+    } with {
+        return value => value,
+        raise(_error, _continuation) => Option::None,
+    }
+}
+
+pub fn lookup_checked(
+    in doc: Doc,
+    in input: Slice[u8],
+    index: u64,
+    in key: Slice[u8],
+    max_work: u64
+) -> (bool, Option[u64]) {
+    handle Fail[Error] in {
+        (true, doc_field(in doc, in input, index, in key, max_work))
+    } with {
+        return value => value,
+        raise(_error, _continuation) => (false, Option::None),
+    }
+}
+
+fn pointer_token(in pointer: Slice[u8]) -> Option[ChunkSeq[u8]] {
+    let mut decoded = ChunkSeq::new[u8]();
+    let mut pos: u64 = 0;
+    loop {
+        if pos == pointer.len() {
+            break;
+        }
+        let byte = match pointer.try_get(pos) {
+            Option::Some(value) => value,
+            Option::None => return Option::None,
+        };
+        pos = wrapping_add(pos, 1);
+        if byte == TILDE {
+            let escape = match pointer.try_get(pos) {
+                Option::Some(value) => value,
+                Option::None => return Option::None,
+            };
+            pos = wrapping_add(pos, 1);
+            if escape == DIGIT_ZERO {
+                decoded.push(TILDE);
+            } else if escape == DIGIT_ONE {
+                decoded.push(SLASH);
+            } else {
+                return Option::None;
+            }
+        } else {
+            decoded.push(byte);
+        }
+    }
+    Option::Some(decoded)
+}
+
+fn array_index(in text: Slice[u8]) -> Option[u64] {
+    if text.len() == 0 || (text.len() > 1 && text.try_get(0) == Option::Some(DIGIT_ZERO)) {
+        return Option::None;
+    }
+    let mut value: u64 = 0;
+    for byte in text {
+        if byte < DIGIT_ZERO || byte > DIGIT_NINE {
+            return Option::None;
+        }
+        let digit = widen_u64(wrapping_sub(byte, DIGIT_ZERO));
+        if value > U64_DECIMAL_LIMIT || (value == U64_DECIMAL_LIMIT && digit > U64_LAST_DIGIT) {
+            return Option::None;
+        }
+        value = wrapping_add(wrapping_mul(value, DECIMAL_BASE), digit);
+    }
+    Option::Some(value)
+}
+
+fn hex_value(byte: u8) -> Option[u8] {
+    if byte >= DIGIT_ZERO && byte <= DIGIT_NINE {
+        Option::Some(wrapping_sub(byte, DIGIT_ZERO))
+    } else if byte >= UPPER_A && byte <= UPPER_F {
+        Option::Some(wrapping_add(wrapping_sub(byte, UPPER_A), HEX_LETTER_START))
+    } else if byte >= LOWER_A && byte <= LOWER_F {
+        Option::Some(wrapping_add(wrapping_sub(byte, LOWER_A), HEX_LETTER_START))
+    } else {
+        Option::None
+    }
+}
+
+fn decode_fragment(in fragment: Slice[u8]) -> Option[ChunkSeq[u8]] {
+    if fragment.try_get(0) != Option::Some(HASH) {
+        return Option::None;
+    }
+    let mut decoded = ChunkSeq::new[u8]();
+    let mut pos: u64 = 1;
+    loop {
+        if pos == fragment.len() {
+            break;
+        }
+        let byte = match fragment.try_get(pos) {
+            Option::Some(value) => value,
+            Option::None => return Option::None,
+        };
+        pos = wrapping_add(pos, 1);
+        if byte == PERCENT {
+            let high = match fragment.try_get(pos) {
+                Option::Some(value) => match hex_value(value) {
+                    Option::Some(digit) => digit,
+                    Option::None => return Option::None,
+                },
+                Option::None => return Option::None,
+            };
+            let low = match fragment.try_get(wrapping_add(pos, 1)) {
+                Option::Some(value) => match hex_value(value) {
+                    Option::Some(digit) => digit,
+                    Option::None => return Option::None,
+                },
+                Option::None => return Option::None,
+            };
+            decoded.push(wrapping_add(wrapping_mul(high, HEX_BASE), low));
+            pos = wrapping_add(pos, 2);
+        } else {
+            decoded.push(byte);
+        }
+    }
+    Option::Some(decoded)
+}
+
+// Check fragment syntax without resolving it against a JSON document.
+pub fn valid_pointer_fragment(in fragment: Slice[u8]) -> bool {
+    let decoded = match decode_fragment(in fragment) {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    if decoded.len() == 0 {
+        return true;
+    }
+    if decoded.try_get(0) != Option::Some(SLASH)
+        || String::from_utf8(in decoded.as_slice()) == Option::None
+    {
+        return false;
+    }
+    let mut escaped = false;
+    for byte in decoded.as_slice() {
+        if escaped {
+            if byte != DIGIT_ZERO && byte != DIGIT_ONE {
+                return false;
+            }
+            escaped = false;
+        } else {
+            escaped = byte == TILDE;
+        }
+    }
+    ! escaped
+}
+
+// Resolve a local URI fragment by percent-decoding before interpreting
+// JSON Pointer escapes.
+pub fn resolve_fragment(
+    in input: Slice[u8],
+    in fragment: Slice[u8],
+    budget: JsonBudget,
+    max_fragment_bytes: u64,
+    max_steps: u64
+) -> Option[SourceRange] {
+    if fragment.len() > max_fragment_bytes {
+        return Option::None;
+    }
+    let decoded = match decode_fragment(in fragment) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    resolve_pointer(in input, in decoded.as_slice(), budget, max_fragment_bytes, max_steps)
+}
+
+// Resolve a plain RFC 6901 JSON Pointer in a validated document. External
+// references, dynamic anchors, and schema semantics are
+// not handled here. The returned range addresses the original JSON bytes.
+pub fn resolve_pointer(
+    in input: Slice[u8],
+    in pointer: Slice[u8],
+    budget: JsonBudget,
+    max_pointer_bytes: u64,
+    max_steps: u64
+) -> Option[SourceRange] {
+    if pointer.len() > max_pointer_bytes || String::from_utf8(in pointer) == Option::None {
+        return Option::None;
+    }
+    let limits = Limits {
+        max_input_bytes: budget.max_input_bytes,
+        max_depth: budget.max_depth,
+        max_tokens: budget.max_tokens,
+        max_string_bytes: budget.max_string_bytes,
+        max_total_string_bytes: budget.max_total_string_bytes,
+        max_work: budget.max_work,
+        max_index_bytes: budget.max_index_bytes
+    };
+    let mut doc = doc_new();
+    if !parsed(inout doc, in input, limits) {
+        return Option::None;
+    }
+    let node = match resolve_pointer_token(
+        in doc,
+        in input,
+        in pointer,
+        budget.max_work,
+        max_steps
+    ) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    let result = tok(in doc.tokens, node);
+    Option::Some(SourceRange { start: result.start, end: result.end })
+}
+
+// Look up a fragment in a Doc already parsed from input. Return its token ID
+// so callers can inspect child members without reparsing the document.
+pub fn resolve_fragment_token(
+    in doc: Doc,
+    in input: Slice[u8],
+    in fragment: Slice[u8],
+    max_fragment_bytes: u64,
+    max_steps: u64,
+    max_work: u64
+) -> Option[u64] {
+    if fragment.len() > max_fragment_bytes {
+        return Option::None;
+    }
+    let decoded = match decode_fragment(in fragment) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    if String::from_utf8(in decoded.as_slice()) == Option::None {
+        return Option::None;
+    }
+    resolve_pointer_token(in doc, in input, in decoded.as_slice(), max_work, max_steps)
+}
+
+fn resolve_pointer_token(
+    in doc: Doc,
+    in input: Slice[u8],
+    in pointer: Slice[u8],
+    max_work: u64,
+    max_steps: u64
+) -> Option[u64] {
+    let mut node = ROOT;
+    let mut pos: u64 = 0;
+    let mut steps: u64 = 0;
+    loop {
+        if pos == pointer.len() {
+            break;
+        }
+        if pointer.try_get(pos) != Option::Some(SLASH) || steps >= max_steps {
+            return Option::None;
+        }
+        steps = wrapping_add(steps, 1);
+        pos = wrapping_add(pos, 1);
+        let start = pos;
+        loop {
+            if pos == pointer.len() || pointer.try_get(pos) == Option::Some(SLASH) {
+                break;
+            }
+            pos = wrapping_add(pos, 1);
+        }
+        let name = match pointer_token(in pointer[start..pos]) {
+            Option::Some(value) => value,
+            Option::None => return Option::None,
+        };
+        let current = tok(in doc.tokens, node);
+        match current.kind {
+            Kind::Object => {
+                node = match lookup(in doc, in input, node, in name.as_slice(), max_work) {
+                    Option::Some(value) => value,
+                    Option::None => return Option::None,
+                };
+            },
+            Kind::Array => {
+                let target = match array_index(in name.as_slice()) {
+                    Option::Some(value) => value,
+                    Option::None => return Option::None,
+                };
+                let mut item = wrapping_add(node, 1);
+                let mut ordinal: u64 = 0;
+                loop {
+                    if item >= current.next {
+                        return Option::None;
+                    }
+                    if ordinal == target {
+                        break;
+                    }
+                    if steps >= max_steps {
+                        return Option::None;
+                    }
+                    steps = wrapping_add(steps, 1);
+                    item = tok(in doc.tokens, item).next;
+                    ordinal = wrapping_add(ordinal, 1);
+                }
+                node = item;
+            },
+            _ => return Option::None,
+        }
+    }
+    Option::Some(node)
+}
+
+pub fn decoded_string(in doc: Doc, in input: Slice[u8], index: u64) -> Option[ChunkSeq[u8]] {
+    let token = tok(in doc.tokens, index);
+    match token.kind {
+        Kind::String => {},
+        _ => return Option::None,
+    }
+    let mut output = ChunkSeq::new[u8]();
+    output.resize(token.decoded_len, 0);
+    let size = string_decode(
+        in input[wrapping_add(token.start, 1)..wrapping_sub(token.end, 1)],
+        inout output[0..output.len()]
+    );
+    output.truncate(size);
+    Option::Some(output)
+}
+
+// Recognize 3.1.x version strings without accepting prereleases or leading
+// zeros in the patch version. This identifies a family, not schema validity.
+fn openapi_version(in version: Slice[u8]) -> bool {
+    let prefix = "3.1.";
+    if version.len() <= prefix.len() || !version[0..prefix.len()].eq(in prefix.as_bytes()) {
+        return false;
+    }
+    let mut index = prefix.len();
+    if wrapping_sub(version.len(), index) > 1
+        && version.try_get(index) == Option::Some(DIGIT_ZERO)
+    {
+        return false;
+    }
+    loop {
+        if index == version.len() {
+            break;
+        }
+        let digit = match version.try_get(index) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        if digit < DIGIT_ZERO || digit > DIGIT_NINE {
+            return false;
+        }
+        index = wrapping_add(index, 1);
+    }
+    true
+}
+
+// Classify a complete, validated JSON document by its version member. This
+// does not validate required OpenAPI/AsyncAPI objects, resolve references,
+// accept YAML, or generate source; callers must not treat it as authorization.
+pub fn classify(in input: Slice[u8], budget: JsonBudget) -> Option[Family] {
+    let limits = Limits {
+        max_input_bytes: budget.max_input_bytes,
+        max_depth: budget.max_depth,
+        max_tokens: budget.max_tokens,
+        max_string_bytes: budget.max_string_bytes,
+        max_total_string_bytes: budget.max_total_string_bytes,
+        max_work: budget.max_work,
+        max_index_bytes: budget.max_index_bytes
+    };
+    let mut doc = doc_new();
+    if !parsed(inout doc, in input, limits) {
+        return Option::None;
+    }
+    match tok(in doc.tokens, ROOT).kind {
+        Kind::Object => {},
+        _ => return Option::None,
+    }
+    let (open_ok, open) = field(in doc, in input, in "openapi", budget.max_work);
+    let (async_ok, asyncapi) = field(in doc, in input, in "asyncapi", budget.max_work);
+    if !open_ok || !async_ok {
+        return Option::None;
+    }
+    match (open, asyncapi) {
+        (Option::Some(index), Option::None) => {
+            let value = match decoded_string(in doc, in input, index) {
+                Option::Some(value) => value,
+                Option::None => return Option::None,
+            };
+            if openapi_version(in value.as_slice()) {
+                Option::Some(Family::OpenApi31)
+            } else {
+                Option::None
+            }
+        },
+        (Option::None, Option::Some(index)) => {
+            let value = match decoded_string(in doc, in input, index) {
+                Option::Some(value) => value,
+                Option::None => return Option::None,
+            };
+            if value.as_slice().eq(in "3.0.0".as_bytes()) {
+                Option::Some(Family::AsyncApi30)
+            } else {
+                Option::None
+            }
+        },
+        _ => Option::None,
+    }
+}
+
+test {
+    use @vesper/serde::Error;
+    use @vesper/serde::json::{JsonWrite, expect_json_exact, json, json_limits, parse_json};
+    fn budget() -> JsonBudget {
+        JsonBudget {
+            max_input_bytes: 1024,
+            max_depth: 16,
+            max_tokens: 64,
+            max_string_bytes: 512,
+            max_total_string_bytes: 1024,
+            max_work: 10000,
+            max_index_bytes: 8192
+        }
+    }
+
+    fn test_pointer_resolves_escaped_keys_and_arrays() -> bool {
+        handle Fail[Error] in {
+            let value = json {
+                "a/b": {
+                    "~": [false, 42]
+                }
+            };
+            let mut input = ChunkSeq::new[u8]();
+            value.write_json(inout input);
+            let pointer = "/a~1b/~0/1";
+            let range = match resolve_pointer(
+                in input.as_slice(),
+                in pointer.as_bytes(),
+                budget(),
+                64,
+                8
+            ) {
+                Option::Some(value) => value,
+                Option::None => return false,
+            };
+            let actual = parse_json(in input[range.start..range.end], json_limits());
+            let expected = json {
+                42
+            };
+            expect_json_exact(in actual, in expected)
+        } with {
+            return result => result,
+            raise(_error, _continuation) => false,
+        }
+    }
+
+    fn test_local_fragment_decoding() -> bool {
+        handle Fail[Error] in {
+            let value = json {
+                "a/b": {
+                    "x y": 42
+                }
+            };
+            let mut input = ChunkSeq::new[u8]();
+            value.write_json(inout input);
+            let fragment = "#%2Fa~1b/x%20y";
+            let range = match resolve_fragment(
+                in input.as_slice(),
+                in fragment.as_bytes(),
+                budget(),
+                64,
+                4
+            ) {
+                Option::Some(value) => value,
+                Option::None => return false,
+            };
+            let actual = parse_json(in input[range.start..range.end], json_limits());
+            let expected = json {
+                42
+            };
+            expect_json_exact(in actual, in expected)
+        } with {
+            return result => result,
+            raise(_error, _continuation) => false,
+        }
+    }
+
+    fn test_fragment_rejects_bad_escapes_and_external_references() -> bool {
+        handle Fail[Error] in {
+            let value = json {
+                "x": 1
+            };
+            let mut input = ChunkSeq::new[u8]();
+            value.write_json(inout input);
+            let invalid = "#/x%2";
+            let invalid_hex = "#/x%zz";
+            let non_utf8 = "#/%ff";
+            let external = "other.json#/x";
+            resolve_fragment(in input.as_slice(), in invalid.as_bytes(), budget(), 64, 4)
+                == Option::None
+                && resolve_fragment(in input.as_slice(), in invalid_hex.as_bytes(), budget(), 64, 4)
+                    == Option::None
+                && resolve_fragment(in input.as_slice(), in non_utf8.as_bytes(), budget(), 64, 4)
+                    == Option::None
+                && resolve_fragment(in input.as_slice(), in external.as_bytes(), budget(), 64, 4)
+                    == Option::None
+        } with {
+            return result => result,
+            raise(_error, _continuation) => false,
+        }
+    }
+
+    fn test_pointer_rejects_invalid_and_over_budget() -> bool {
+        handle Fail[Error] in {
+            let value = json {
+                "a": [1, 2]
+            };
+            let mut input = ChunkSeq::new[u8]();
+            value.write_json(inout input);
+            let invalid_escape = "/a~2";
+            let leading_zero = "/a/01";
+            let valid = "/a/1";
+            let missing = "/a/2";
+            resolve_pointer(in input.as_slice(), in invalid_escape.as_bytes(), budget(), 64, 8)
+                == Option::None
+                && resolve_pointer(in input.as_slice(), in leading_zero.as_bytes(), budget(), 64, 8)
+                    == Option::None
+                && resolve_pointer(in input.as_slice(), in missing.as_bytes(), budget(), 64, 8)
+                    == Option::None
+                && resolve_pointer(in input.as_slice(), in valid.as_bytes(), budget(), 64, 2)
+                    == Option::None
+                && resolve_pointer(in input.as_slice(), in valid.as_bytes(), budget(), 2, 8)
+                    == Option::None
+        } with {
+            return result => result,
+            raise(_error, _continuation) => false,
+        }
+    }
+
+    fn test_identifies_openapi_and_asyncapi() -> bool {
+        handle Fail[Error] in {
+            let open = json {
+                "openapi": "3.1.1"
+            };
+            let mut input = ChunkSeq::new[u8]();
+            open.write_json(inout input);
+            let escaped = "{\"asyncapi\":\"3.0.\\u0030\"}"; // json-literal-allow: escaped version spelling
+            classify(in input.as_slice(), budget()) == Option::Some(Family::OpenApi31)
+                && classify(in escaped.as_bytes(), budget()) == Option::Some(Family::AsyncApi30)
+        } with {
+            return result => result,
+            raise(_error, _continuation) => false,
+        }
+    }
+
+    fn test_rejects_ambiguous_invalid_and_unsupported() -> bool {
+        handle Fail[Error] in {
+            let both_value = json {
+                "openapi": "3.1.0",
+                "asyncapi": "3.0.0"
+            };
+            let bad_value = json {
+                "openapi": "3.1.01"
+            };
+            let mut both = ChunkSeq::new[u8]();
+            let mut bad = ChunkSeq::new[u8]();
+            both_value.write_json(inout both);
+            bad_value.write_json(inout bad);
+            let duplicate = "{\"openapi\":\"3.1.0\",\"openapi\":\"3.1.1\"}"; // json-literal-allow: duplicate object key
+            let truncated = "{\"openapi\":\"3.1.0\""; // json-literal-allow: truncated JSON input
+            classify(in both.as_slice(), budget()) == Option::None
+                && classify(in duplicate.as_bytes(), budget()) == Option::None
+                && classify(in bad.as_slice(), budget()) == Option::None
+                && classify(in truncated.as_bytes(), budget()) == Option::None
+        } with {
+            return result => result,
+            raise(_error, _continuation) => false,
+        }
+    }
+
+    fn test_input_limit_and_root_shape() -> bool {
+        handle Fail[Error] in {
+            let object = json {
+                "openapi": "3.1.0"
+            };
+            let values = json {
+                ["3.1.0"]
+            };
+            let mut input = ChunkSeq::new[u8]();
+            let mut array = ChunkSeq::new[u8]();
+            object.write_json(inout input);
+            values.write_json(inout array);
+            let mut limited = budget();
+            limited.max_input_bytes = 1;
+            classify(in input.as_slice(), limited) == Option::None
+                && classify(in array.as_slice(), budget()) == Option::None
+        } with {
+            return result => result,
+            raise(_error, _continuation) => false,
+        }
+    }
+}

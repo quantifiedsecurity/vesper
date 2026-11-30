@@ -1,0 +1,252 @@
+use @vesper/driver::{Args, args_count, args_new, args_push, eq};
+use @vesper-codegen/schema-contract::{JsonBudget};
+use @vesper-codegen/schema-contract::openapi_release::{preserves_scalar_release_contract};
+use @vesper-std/fs::{IoError, error_text, is_file_path, read_path_limit};
+use super::{Ascii, PrintFailed, arg, byte_at, fail, print, stdout_stream};
+
+pub const SEMVER_COMMAND: Str = "semver";
+const SCHEMA_BASELINE: Str = "--schema-baseline";
+const SCHEMA_CANDIDATE: Str = "--schema-candidate";
+const OLD_VERSION: Str = "--old-version";
+const NEW_VERSION: Str = "--new-version";
+const LONG_HELP: Str = "--help";
+const SHORT_HELP: Str = "-h";
+const MAX_SCHEMA_BYTES: u64 = 1048576;
+const MAX_PATHS: u64 = 256;
+const MAX_PATH_MEMBERS: u64 = 4096;
+const MAX_OPERATIONS: u64 = 1024;
+const MAX_RESPONSES: u64 = 128;
+const MAX_PARAMETERS: u64 = 128;
+
+pub struct SchemaComparison {
+    pub baseline: ChunkSeq[u8],
+    pub candidate: ChunkSeq[u8],
+    pub interface_args: Args,
+}
+
+pub enum SemverInvocation {
+    InterfaceOnly,
+    Help,
+    Compare(SchemaComparison),
+    BadArguments(String),
+}
+
+pub fn semver_invocation(in args: Args) -> SemverInvocation {
+    let mut forward = args_new();
+    args_push(inout forward, in SEMVER_COMMAND.as_bytes());
+    let mut baseline = ChunkSeq::new[u8]();
+    let mut candidate = ChunkSeq::new[u8]();
+    let mut index: u64 = 1;
+    let count = args_count(in args);
+    while index < count {
+        let flag = arg(in args, index);
+        let text = flag.as_slice();
+        if eq(in text, in LONG_HELP) || eq(in text, in SHORT_HELP) {
+            return SemverInvocation::Help;
+        }
+        let is_baseline = eq(in text, in SCHEMA_BASELINE);
+        let is_candidate = eq(in text, in SCHEMA_CANDIDATE);
+        index = wrapping_add(index, 1);
+        if is_baseline || is_candidate {
+            if (is_baseline && baseline.len() != 0) || (is_candidate && candidate.len() != 0) {
+                return SemverInvocation::BadArguments("schema options may only be specified once");
+            }
+            let path = if index < count {
+                arg(in args, index)
+            } else {
+                ChunkSeq::new[u8]()
+            };
+            if path.len() == 0 || byte_at(in path.as_slice(), 0) == Ascii::Dash {
+                return SemverInvocation::BadArguments("schema options require a file path");
+            }
+            if is_baseline {
+                baseline.extend(in path.as_slice());
+            } else {
+                candidate.extend(in path.as_slice());
+            }
+            index = wrapping_add(index, 1);
+        } else {
+            args_push(inout forward, in text);
+            // A version option consumes its next argument in the interface tool.
+            if (eq(in text, in OLD_VERSION) || eq(in text, in NEW_VERSION)) && index < count {
+                let version = arg(in args, index);
+                args_push(inout forward, in version.as_slice());
+                index = wrapping_add(index, 1);
+            }
+        }
+    }
+    if baseline.len() == 0 && candidate.len() == 0 {
+        return SemverInvocation::InterfaceOnly;
+    }
+    if baseline.len() == 0 || candidate.len() == 0 {
+        return SemverInvocation::BadArguments(
+            "--schema-baseline and --schema-candidate must be specified together"
+        );
+    }
+    SemverInvocation::Compare(SchemaComparison {
+        baseline: baseline,
+        candidate: candidate,
+        interface_args: forward
+    })
+}
+
+pub fn semver_help() -> i64 eff [Ffi[StdFs], Fail[PrintFailed]] {
+    print(
+        stdout_stream(),
+        in "Usage: vesper semver <old.vhir> <new.vhir> [--json] [--old-version X --new-version Y]\n       [--schema-baseline OLD.json --schema-candidate NEW.json]\n\nThe paired schema flags also require compatible OpenAPI 3.1 JSON documents with decoded scalar parameters and bodyless responses.\n"
+            .as_bytes()
+    );
+    0
+}
+
+pub fn check_schema_comparison(
+    in compared: SchemaComparison
+) -> bool eff [Ffi[StdFs], Fail[PrintFailed]] {
+    let old = match read_schema(in compared.baseline.as_slice()) {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    let new = match read_schema(in compared.candidate.as_slice()) {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    let budget = JsonBudget {
+        max_input_bytes: MAX_SCHEMA_BYTES,
+        max_depth: 128,
+        max_tokens: 65536,
+        max_string_bytes: MAX_SCHEMA_BYTES,
+        max_total_string_bytes: MAX_SCHEMA_BYTES,
+        max_work: 16777216,
+        max_index_bytes: 33554432
+    };
+    if !preserves_scalar_release_contract(
+        in old.as_slice(),
+        in new.as_slice(),
+        budget,
+        MAX_PATHS,
+        MAX_PATH_MEMBERS,
+        MAX_OPERATIONS,
+        MAX_RESPONSES,
+        MAX_PARAMETERS
+    ) {
+        let _ = fail(
+            in "OpenAPI schemas are incompatible or outside the supported scalar release profile"
+                .as_bytes()
+        );
+        return false;
+    }
+    true
+}
+
+fn read_schema(in path: Slice[u8]) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs], Fail[PrintFailed]] {
+    if !is_file_path(in path) {
+        schema_read_error(in path, in "expected a regular schema file".as_bytes());
+        return Option::None;
+    }
+    let read = handle Fail[IoError] in {
+        read_path_limit(in path, wrapping_add(MAX_SCHEMA_BYTES, 1))
+    } with {
+        return bytes => Result::Ok(bytes),
+        raise(error, _) => Result::Err(error),
+    };
+    match read {
+        Result::Ok(bytes) if bytes.len() > MAX_SCHEMA_BYTES => {
+            schema_read_error(in path, in "schema exceeds the 1 MiB input limit".as_bytes());
+            Option::None
+        },
+        Result::Ok(bytes) => Option::Some(bytes),
+        Result::Err(error) => {
+            let detail = error_text(error);
+            schema_read_error(in path, in detail.as_slice());
+            Option::None
+        },
+    }
+}
+
+fn schema_read_error(
+    in path: Slice[u8],
+    in message: Slice[u8]
+) eff [Ffi[StdFs], Fail[PrintFailed]] {
+    let mut detail = ChunkSeq::new[u8]();
+    detail.extend(in path);
+    detail.extend(in ": ".as_bytes());
+    detail.extend(in message);
+    let _ = fail(in detail.as_slice());
+}
+
+test {
+    fn test_schema_semver_keeps_interface_arguments_in_order() -> bool {
+        let mut args = command();
+        args_push(inout args, in "old.vhir".as_bytes());
+        args_push(inout args, in SCHEMA_CANDIDATE.as_bytes());
+        args_push(inout args, in "candidate.json".as_bytes());
+        args_push(inout args, in OLD_VERSION.as_bytes());
+        args_push(inout args, in "1.0.0".as_bytes());
+        args_push(inout args, in "new.vhir".as_bytes());
+        args_push(inout args, in SCHEMA_BASELINE.as_bytes());
+        args_push(inout args, in "baseline.json".as_bytes());
+        args_push(inout args, in NEW_VERSION.as_bytes());
+        args_push(inout args, in "1.1.0".as_bytes());
+        args_push(inout args, in "--json".as_bytes());
+        match semver_invocation(in args) {
+            SemverInvocation::Compare(compared) =>
+                eq(in compared.baseline.as_slice(), in "baseline.json")
+                    && eq(in compared.candidate.as_slice(), in "candidate.json")
+                    && args_count(in compared.interface_args) == 8
+                    && argument_is(in compared.interface_args, 0, in SEMVER_COMMAND)
+                    && argument_is(in compared.interface_args, 1, in "old.vhir")
+                    && argument_is(in compared.interface_args, 2, in OLD_VERSION)
+                    && argument_is(in compared.interface_args, 3, in "1.0.0")
+                    && argument_is(in compared.interface_args, 4, in "new.vhir")
+                    && argument_is(in compared.interface_args, 5, in NEW_VERSION)
+                    && argument_is(in compared.interface_args, 6, in "1.1.0")
+                    && argument_is(in compared.interface_args, 7, in "--json"),
+            _ => false,
+        }
+    }
+
+    fn test_schema_semver_rejects_unpaired_and_duplicate_flags() -> bool {
+        let mut args = command();
+        args_push(inout args, in SCHEMA_BASELINE.as_bytes());
+        if !bad(in args) {
+            return false;
+        }
+        args_push(inout args, in "baseline.json".as_bytes());
+        if !bad(in args) {
+            return false;
+        }
+        args_push(inout args, in SCHEMA_BASELINE.as_bytes());
+        args_push(inout args, in "another.json".as_bytes());
+        args_push(inout args, in SCHEMA_CANDIDATE.as_bytes());
+        args_push(inout args, in "candidate.json".as_bytes());
+        bad(in args)
+    }
+
+    fn test_schema_semver_preserves_interface_only_dispatch() -> bool {
+        let mut args = command();
+        args_push(inout args, in "old.vhir".as_bytes());
+        args_push(inout args, in "new.vhir".as_bytes());
+        match semver_invocation(in args) {
+            SemverInvocation::InterfaceOnly => true,
+            _ => false,
+        }
+    }
+
+    fn argument_is(in args: Args, index: u64, in expected: Str) -> bool {
+        let value = arg(in args, index);
+        eq(in value.as_slice(), in expected)
+    }
+
+    fn bad(in args: Args) -> bool {
+        match semver_invocation(in args) {
+            SemverInvocation::BadArguments(_) => true,
+            _ => false,
+        }
+    }
+
+    fn command() -> Args {
+        let mut args = args_new();
+        args_push(inout args, in SEMVER_COMMAND.as_bytes());
+        args
+    }
+}

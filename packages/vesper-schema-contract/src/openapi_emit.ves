@@ -1,0 +1,1799 @@
+use @vesper/serde::{string_decode, Doc, Error, Kind, Limits, doc_i64, doc_u64, doc_new};
+use @vesper/serde::index::{tok};
+use self::{JsonBudget, SourceRange, parsed, lookup_checked, decoded_string};
+use self::openapi::{
+    operations, response_statuses, StatusPattern, ParameterLocation, merged_operation_parameters,
+    path_parameters_match, path_matches_parameters, preserves_operation_responses, same_string,
+    Operation, OperationParameter
+};
+
+const UPPER_A: u8 = 65;
+const UPPER_Z: u8 = 90;
+const LOWER_A: u8 = 97;
+const LOWER_Z: u8 = 122;
+const DIGIT_ZERO: u8 = 48;
+const DIGIT_NINE: u8 = 57;
+const UNDERSCORE: u8 = 95;
+const TEN: u64 = 10;
+const MINUS_SIGN: u8 = 45;
+const ROOT: u64 = 0;
+const SINGLE_MEMBER_OBJECT_TOKENS: u64 = 3;
+const TYPE_KEY: Str = "type";
+const MINIMUM_KEY: Str = "minimum";
+const MAXIMUM_KEY: Str = "maximum";
+const EXCLUSIVE_MINIMUM_KEY: Str = "exclusiveMinimum";
+const EXCLUSIVE_MAXIMUM_KEY: Str = "exclusiveMaximum";
+const MULTIPLE_OF_KEY: Str = "multipleOf";
+const FORMAT_KEY: Str = "format";
+const BOOLEAN_TYPE: Str = "boolean";
+const INTEGER_TYPE: Str = "integer";
+const STRING_TYPE: Str = "string";
+const MINIMUM_LENGTH_KEY: Str = "minLength";
+const MAXIMUM_LENGTH_KEY: Str = "maxLength";
+const INT32_FORMAT: Str = "int32";
+const INT64_FORMAT: Str = "int64";
+const INT32_MIN: i64 = -2147483648;
+const INT32_MAX: i64 = 2147483647;
+const INT64_MIN: i64 = -9223372036854775808;
+const INT64_MAX: i64 = 9223372036854775807;
+
+copy enum IntegerWidth {
+    Signed32,
+    Signed64,
+}
+
+copy struct IntegerSchema {
+    width: IntegerWidth,
+    minimum: Option[i64],
+    maximum: Option[i64],
+    multiple_of: Option[i64],
+}
+
+copy struct StringSchema {
+    minimum_length: u64,
+    maximum_length: Option[u64],
+}
+
+copy enum ScalarParameter {
+    ScalarBoolean,
+    ScalarInteger(IntegerSchema),
+    ScalarText(StringSchema),
+}
+
+fn integer_bound(in doc: Doc, in source: Slice[u8], index: u64) -> Option[i64] {
+    handle Fail[Error] in {
+        Option::Some(doc_i64(in doc, in source, index))
+    } with {
+        return value => value,
+        raise(_error, _continuation) => Option::None,
+    }
+}
+
+fn tighter_minimum(current: Option[i64], candidate: i64) -> Option[i64] {
+    match current {
+        Option::Some(value) if value >= candidate => current,
+        _ => Option::Some(candidate),
+    }
+}
+
+fn tighter_maximum(current: Option[i64], candidate: i64) -> Option[i64] {
+    match current {
+        Option::Some(value) if value <= candidate => current,
+        _ => Option::Some(candidate),
+    }
+}
+
+fn integer_schema(in doc: Doc, in source: Slice[u8], max_work: u64) -> Option[IntegerSchema] {
+    let mut schema = IntegerSchema {
+        width: IntegerWidth::Signed64,
+        minimum: Option::None,
+        maximum: Option::None,
+        multiple_of: Option::None,
+    };
+    let mut member: u64 = 1;
+    while member < tok(in doc.tokens, ROOT).next {
+        let key = match decoded_string(in doc, in source, member) {
+            Option::Some(value) => value,
+            Option::None => return Option::None,
+        };
+        let value = wrapping_add(member, 1);
+        let (unique, _) = lookup_checked(in doc, in source, ROOT, in key.as_slice(), max_work);
+        if !unique {
+            return Option::None;
+        }
+        if key.as_slice().eq(in FORMAT_KEY.as_bytes()) {
+            let format = match decoded_string(in doc, in source, value) {
+                Option::Some(value) => value,
+                Option::None => return Option::None,
+            };
+            if format.as_slice().eq(in INT32_FORMAT.as_bytes()) {
+                schema.width = IntegerWidth::Signed32;
+            } else if !format.as_slice().eq(in INT64_FORMAT.as_bytes()) {
+                return Option::None;
+            }
+        } else if !key.as_slice().eq(in TYPE_KEY.as_bytes()) {
+            let bound = match integer_bound(in doc, in source, value) {
+                Option::Some(number) => number,
+                Option::None => return Option::None,
+            };
+            if key.as_slice().eq(in MINIMUM_KEY.as_bytes()) {
+                schema.minimum = tighter_minimum(schema.minimum, bound);
+            } else if key.as_slice().eq(in MAXIMUM_KEY.as_bytes()) {
+                schema.maximum = tighter_maximum(schema.maximum, bound);
+            } else if key.as_slice().eq(in EXCLUSIVE_MINIMUM_KEY.as_bytes()) {
+                let minimum = wrapping_add(bound, 1);
+                if minimum <= bound {
+                    return Option::None;
+                }
+                schema.minimum = tighter_minimum(schema.minimum, minimum);
+            } else if key.as_slice().eq(in EXCLUSIVE_MAXIMUM_KEY.as_bytes()) {
+                let maximum = wrapping_sub(bound, 1);
+                if maximum >= bound {
+                    return Option::None;
+                }
+                schema.maximum = tighter_maximum(schema.maximum, maximum);
+            } else if key.as_slice().eq(in MULTIPLE_OF_KEY.as_bytes()) && bound > 0 {
+                schema.multiple_of = Option::Some(bound);
+            } else {
+                return Option::None;
+            }
+        }
+        member = tok(in doc.tokens, value).next;
+    }
+    if schema.width == IntegerWidth::Signed32 {
+        schema.minimum = tighter_minimum(schema.minimum, INT32_MIN);
+        schema.maximum = tighter_maximum(schema.maximum, INT32_MAX);
+    }
+    match (schema.minimum, schema.maximum) {
+        (Option::Some(minimum), Option::Some(maximum)) if minimum > maximum => Option::None,
+        _ => Option::Some(schema),
+    }
+}
+
+fn string_schema(in doc: Doc, in source: Slice[u8]) -> Option[StringSchema] {
+    let mut minimum: Option[u64] = Option::None;
+    let mut maximum: Option[u64] = Option::None;
+    let mut member: u64 = 1;
+    while member < tok(in doc.tokens, ROOT).next {
+        let key = match decoded_string(in doc, in source, member) {
+            Option::Some(value) => value,
+            Option::None => return Option::None,
+        };
+        let index = wrapping_add(member, 1);
+        if !key.as_slice().eq(in TYPE_KEY.as_bytes()) {
+            let length = handle Fail[Error] in {
+                Option::Some(doc_u64(in doc, in source, index))
+            } with {
+                return value => value,
+                raise(_error, _continuation) => Option::None,
+            };
+            if length == Option::None {
+                return Option::None;
+            }
+            if key.as_slice().eq(in MINIMUM_LENGTH_KEY.as_bytes()) && minimum == Option::None {
+                minimum = length;
+            } else if key.as_slice().eq(in MAXIMUM_LENGTH_KEY.as_bytes())
+                && maximum == Option::None
+            {
+                maximum = length;
+            } else {
+                return Option::None;
+            }
+        }
+        member = tok(in doc.tokens, index).next;
+    }
+    let minimum_length = match minimum {
+        Option::Some(value) => value,
+        Option::None => 0,
+    };
+    match maximum {
+        Option::Some(value) if value < minimum_length => Option::None,
+        _ => Option::Some(StringSchema { minimum_length, maximum_length: maximum }),
+    }
+}
+
+fn parameter_type(
+    in input: Slice[u8],
+    schema: SourceRange,
+    budget: JsonBudget,
+    allow_scalar: bool
+) -> Option[ScalarParameter] {
+    if schema.start > schema.end || schema.end > input.len() {
+        return Option::None;
+    }
+    let source = input[schema.start..schema.end];
+    let limits = Limits {
+        max_input_bytes: budget.max_input_bytes,
+        max_depth: budget.max_depth,
+        max_tokens: budget.max_tokens,
+        max_string_bytes: budget.max_string_bytes,
+        max_total_string_bytes: budget.max_total_string_bytes,
+        max_work: budget.max_work,
+        max_index_bytes: budget.max_index_bytes
+    };
+    let mut doc = doc_new();
+    if !parsed(inout doc, in source, limits) {
+        return Option::None;
+    }
+    let root = tok(in doc.tokens, ROOT);
+    match root.kind {
+        Kind::Object => {},
+        _ => return Option::None
+    }
+    let (checked, found) = lookup_checked(
+        in doc,
+        in source,
+        ROOT,
+        in TYPE_KEY.as_bytes(),
+        budget.max_work
+    );
+    if !checked {
+        return Option::None;
+    }
+    let index = match found {
+        Option::Some(value) => value,
+        Option::None => return Option::None
+    };
+    let kind = match decoded_string(in doc, in source, index) {
+        Option::Some(value) => value,
+        Option::None => return Option::None
+    };
+    if kind.as_slice().eq(in BOOLEAN_TYPE.as_bytes()) && root.next == SINGLE_MEMBER_OBJECT_TOKENS {
+        Option::Some(ScalarParameter::ScalarBoolean)
+    } else if allow_scalar && kind.as_slice().eq(in INTEGER_TYPE.as_bytes()) {
+        match integer_schema(in doc, in source, budget.max_work) {
+            Option::Some(value) => Option::Some(ScalarParameter::ScalarInteger(value)),
+            Option::None => Option::None,
+        }
+    } else if allow_scalar && kind.as_slice().eq(in STRING_TYPE.as_bytes()) {
+        match string_schema(in doc, in source) {
+            Option::Some(value) => Option::Some(ScalarParameter::ScalarText(value)),
+            Option::None => Option::None,
+        }
+    } else {
+        Option::None
+    }
+}
+
+// Audit the accepted values of one scalar parameter using the same supported
+// schema profile as emit_scalar_parameter_decoder.
+pub fn preserves_scalar_parameter_schema(
+    in baseline: Slice[u8],
+    baseline_schema: SourceRange,
+    in candidate: Slice[u8],
+    candidate_schema: SourceRange,
+    budget: JsonBudget
+) -> bool {
+    match (
+        parameter_type(in baseline, baseline_schema, budget, true),
+        parameter_type(in candidate, candidate_schema, budget, true)
+    ) {
+        (Option::Some(ScalarParameter::ScalarBoolean), Option::Some(ScalarParameter::ScalarBoolean)) => true,
+        (
+            Option::Some(ScalarParameter::ScalarInteger(old)),
+            Option::Some(ScalarParameter::ScalarInteger(new))
+        ) =>
+            handle Fail[RuntimeError] in {
+            preserves_integer_domain(old, new)
+        } with {
+            return result => result,
+            raise(_error, _continuation) => false,
+        },
+        (Option::Some(ScalarParameter::ScalarText(old)), Option::Some(ScalarParameter::ScalarText(new))) =>
+            new.minimum_length <= old.minimum_length
+                && match (old.maximum_length, new.maximum_length)
+        {
+            (_, Option::None) => true,
+            (Option::Some(old_max), Option::Some(new_max)) => old_max <= new_max,
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+fn integer_domain(schema: IntegerSchema) -> (i64, i64, i64) {
+    let minimum = match schema.minimum {
+        Option::Some(value) => value,
+        Option::None => INT64_MIN,
+    };
+    let maximum = match schema.maximum {
+        Option::Some(value) => value,
+        Option::None => INT64_MAX,
+    };
+    let divisor = match schema.multiple_of {
+        Option::Some(value) => value,
+        Option::None => 1,
+    };
+    (minimum, maximum, divisor)
+}
+
+fn nonnegative_remainder(value: i64, divisor: i64) -> i64 eff [Fail[RuntimeError]] {
+    let remainder = value % divisor;
+    if remainder < 0 {
+        wrapping_add(remainder, divisor)
+    } else {
+        remainder
+    }
+}
+
+fn preserves_integer_domain(
+    old: IntegerSchema,
+    new: IntegerSchema
+) -> bool eff [Fail[RuntimeError]] {
+    let (minimum, maximum, step) = integer_domain(old);
+    let remainder = nonnegative_remainder(minimum, step);
+    let distance = if remainder == 0 {
+        0
+    } else {
+        wrapping_sub(step, remainder)
+    };
+    let first = wrapping_add(minimum, distance);
+    let last = wrapping_sub(maximum, nonnegative_remainder(maximum, step));
+    if first < minimum || last > maximum || first > last {
+        return true;
+    }
+    let (new_minimum, new_maximum, new_step) = integer_domain(new);
+    // The first value and the step determine divisibility of every value.
+    first >= new_minimum
+        && last <= new_maximum
+        && first % new_step == 0
+        && (first == last || step % new_step == 0)
+}
+
+// Audit existing routes, response keys, and decoded scalar parameters.
+// Body schemas, transport serialization, and security are separate checks.
+pub fn preserves_declared_scalar_contract(
+    in baseline: Slice[u8],
+    in candidate: Slice[u8],
+    budget: JsonBudget,
+    max_paths: u64,
+    max_members: u64,
+    max_operations: u64,
+    max_responses: u64,
+    max_parameters: u64
+) -> bool {
+    let previous = match operations(in baseline, budget, max_paths, max_members, max_operations) {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    let current = match operations(in candidate, budget, max_paths, max_members, max_operations) {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    if !preserves_operation_responses(
+        in baseline,
+        in previous.as_slice(),
+        in candidate,
+        in current.as_slice(),
+        budget,
+        max_responses
+    ) {
+        return false;
+    }
+    // The response audit ensures a unique operation with the same route and ID.
+    for old in previous.as_slice() {
+        let mut matched = false;
+        for new in current.as_slice() {
+            if same_string(in baseline, old.operation_id, in candidate, new.operation_id) {
+                if !preserves_operation_parameters(
+                    in baseline,
+                    old,
+                    in candidate,
+                    new,
+                    budget,
+                    max_parameters
+                ) {
+                    return false;
+                }
+                matched = true;
+                break;
+            }
+        }
+        if !matched {
+            return false;
+        }
+    }
+    true
+}
+
+fn preserves_operation_parameters(
+    in baseline: Slice[u8],
+    old: Operation,
+    in candidate: Slice[u8],
+    new: Operation,
+    budget: JsonBudget,
+    max_parameters: u64
+) -> bool {
+    let previous = match merged_operation_parameters(in baseline, old, budget, max_parameters) {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    let current = match merged_operation_parameters(in candidate, new, budget, max_parameters) {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    if !path_matches_parameters(in baseline, old.path, in previous.as_slice())
+        || !path_matches_parameters(in candidate, new.path, in current.as_slice())
+    {
+        return false;
+    }
+    for parameter in previous.as_slice() {
+        let replacement = match find_parameter(
+            in baseline,
+            parameter,
+            in candidate,
+            in current.as_slice()
+        ) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        if (replacement.required && !parameter.required)
+            || !preserves_scalar_parameter_schema(
+                in baseline,
+                parameter.schema,
+                in candidate,
+                replacement.schema,
+                budget
+            )
+        {
+            return false;
+        }
+    }
+    for parameter in current.as_slice() {
+        if find_parameter(in candidate, parameter, in baseline, in previous.as_slice())
+            == Option::None
+            && (parameter.required
+                || parameter_type(in candidate, parameter.schema, budget, true) == Option::None)
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn find_parameter(
+    in input: Slice[u8],
+    parameter: OperationParameter,
+    in candidates_input: Slice[u8],
+    in candidates: Slice[OperationParameter]
+) -> Option[OperationParameter] {
+    for candidate in candidates {
+        if parameter.location == candidate.location
+            && same_string(in input, parameter.name, in candidates_input, candidate.name)
+        {
+            return Option::Some(candidate);
+        }
+    }
+    Option::None
+}
+
+// Generate the declaration only for unrefined Boolean parameters. Parameter
+// transport decoding and serialization are not generated by this function.
+pub fn emit_boolean_parameters(
+    in input: Slice[u8],
+    budget: JsonBudget,
+    operation_index: u64,
+    max_paths: u64,
+    max_members: u64,
+    max_operations: u64,
+    max_parameters: u64,
+    max_output_bytes: u64
+) -> Option[ChunkSeq[u8]] {
+    emit_parameter_record(
+        in input,
+        budget,
+        operation_index,
+        max_paths,
+        max_members,
+        max_operations,
+        max_parameters,
+        max_output_bytes,
+        false
+    )
+}
+
+fn emit_parameter_record(
+    in input: Slice[u8],
+    budget: JsonBudget,
+    operation_index: u64,
+    max_paths: u64,
+    max_members: u64,
+    max_operations: u64,
+    max_parameters: u64,
+    max_output_bytes: u64,
+    allow_scalar: bool
+) -> Option[ChunkSeq[u8]] {
+    let ops = match operations(in input, budget, max_paths, max_members, max_operations) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    let op = match ops.try_get(operation_index) {
+        Option::Some(value) => value,
+        Option::None => return Option::None
+    };
+    if !path_parameters_match(in input, op, budget, max_parameters) {
+        return Option::None;
+    }
+    let params = match merged_operation_parameters(in input, op, budget, max_parameters) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    let id_start = wrapping_add(op.operation_id.start, 1);
+    let id_end = wrapping_sub(op.operation_id.end, 1);
+    let mut id = ChunkSeq::new[u8]();
+    id.resize(wrapping_sub(id_end, id_start), 0);
+    let id_len = string_decode(in input[id_start..id_end], inout id[0..id.len()]);
+    id.truncate(id_len);
+    if !identifier(in id.as_slice()) {
+        return Option::None;
+    }
+    let mut output = ChunkSeq::new[u8]();
+    output.extend(in "pub copy struct Parameters".as_bytes());
+    output.extend(in id.as_slice());
+    output.extend(in " {\n".as_bytes());
+    for param in params.as_slice() {
+        let scalar = match parameter_type(in input, param.schema, budget, allow_scalar) {
+            Option::Some(value) => value,
+            Option::None => return Option::None,
+        };
+        let start = wrapping_add(param.name.start, 1);
+        let end = wrapping_sub(param.name.end, 1);
+        let mut name = ChunkSeq::new[u8]();
+        name.resize(wrapping_sub(end, start), 0);
+        let written = string_decode(in input[start..end], inout name[0..name.len()]);
+        name.truncate(written);
+        if !identifier(in name.as_slice()) {
+            return Option::None;
+        }
+        output.extend(in "    pub param_".as_bytes());
+        match param.location {
+            ParameterLocation::Query => output.extend(in "query_".as_bytes()),
+            ParameterLocation::Header => output.extend(in "header_".as_bytes()),
+            ParameterLocation::Path => output.extend(in "path_".as_bytes()),
+            ParameterLocation::Cookie => output.extend(in "cookie_".as_bytes()),
+        }
+        output.extend(in name.as_slice());
+        let ty = match scalar {
+            ScalarParameter::ScalarBoolean => "bool",
+            ScalarParameter::ScalarText(_) => "SourceRange",
+            ScalarParameter::ScalarInteger(schema) => match schema.width {
+                IntegerWidth::Signed32 => "i32",
+                IntegerWidth::Signed64 => "i64",
+            },
+        };
+        if param.required {
+            output.extend(in ": ".as_bytes());
+            output.extend(in ty.as_bytes());
+            output.extend(in ",\n".as_bytes());
+        } else {
+            output.extend(in ": Option[".as_bytes());
+            output.extend(in ty.as_bytes());
+            output.extend(in "],\n".as_bytes());
+        }
+        if output.len() > max_output_bytes {
+            return Option::None;
+        }
+    }
+    output.extend(in "}\n".as_bytes());
+    if output.len() > max_output_bytes {
+        return Option::None;
+    }
+    Option::Some(output)
+}
+
+// Add a typed decoder over transport-decoded parameter occurrences. The
+// transport remains responsible for URL, header and cookie parsing.
+pub fn emit_boolean_parameter_decoder(
+    in input: Slice[u8],
+    budget: JsonBudget,
+    operation_index: u64,
+    max_paths: u64,
+    max_members: u64,
+    max_operations: u64,
+    max_parameters: u64,
+    max_output_bytes: u64
+) -> Option[ChunkSeq[u8]] {
+    emit_parameter_decoder(
+        in input,
+        budget,
+        operation_index,
+        max_paths,
+        max_members,
+        max_operations,
+        max_parameters,
+        max_output_bytes,
+        false
+    )
+}
+
+// Generate a mixed Boolean, integer and UTF-8 string parameter decoder.
+// String fields are validated ranges into the supplied transport buffer.
+pub fn emit_scalar_parameter_decoder(
+    in input: Slice[u8],
+    budget: JsonBudget,
+    operation_index: u64,
+    max_paths: u64,
+    max_members: u64,
+    max_operations: u64,
+    max_parameters: u64,
+    max_output_bytes: u64
+) -> Option[ChunkSeq[u8]] {
+    emit_parameter_decoder(
+        in input,
+        budget,
+        operation_index,
+        max_paths,
+        max_members,
+        max_operations,
+        max_parameters,
+        max_output_bytes,
+        true
+    )
+}
+
+fn emit_parameter_decoder(
+    in input: Slice[u8],
+    budget: JsonBudget,
+    operation_index: u64,
+    max_paths: u64,
+    max_members: u64,
+    max_operations: u64,
+    max_parameters: u64,
+    max_output_bytes: u64,
+    allow_scalar: bool
+) -> Option[ChunkSeq[u8]] {
+    let declaration = match emit_parameter_record(
+        in input,
+        budget,
+        operation_index,
+        max_paths,
+        max_members,
+        max_operations,
+        max_parameters,
+        max_output_bytes,
+        allow_scalar
+    ) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    let ops = match operations(in input, budget, max_paths, max_members, max_operations) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    let op = match ops.try_get(operation_index) {
+        Option::Some(value) => value,
+        Option::None => return Option::None
+    };
+    let params = match merged_operation_parameters(in input, op, budget, max_parameters) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    let id_start = wrapping_add(op.operation_id.start, 1);
+    let id_end = wrapping_sub(op.operation_id.end, 1);
+    let mut id = ChunkSeq::new[u8]();
+    id.resize(wrapping_sub(id_end, id_start), 0);
+    let id_len = string_decode(in input[id_start..id_end], inout id[0..id.len()]);
+    id.truncate(id_len);
+    if !identifier(in id.as_slice()) {
+        return Option::None;
+    }
+    let mut output = ChunkSeq::new[u8]();
+    output.extend(
+        in "use @vesper-codegen/schema-json::openapi::{ParameterValue, ParameterLocation, decode_boolean_parameter"
+            .as_bytes()
+    );
+    if allow_scalar {
+        output.extend(in ", decode_integer_parameter, decode_string_parameter".as_bytes());
+    }
+    output.extend(in "};\n\n".as_bytes());
+    if allow_scalar {
+        output.extend(in "use @vesper-codegen/schema-json::{SourceRange};\n\n".as_bytes());
+    }
+    output.extend(in declaration.as_slice());
+    output.extend(in "\npub fn parameters_".as_bytes());
+    output.extend(in id.as_slice());
+    output.extend(
+        in "_decode(in data: Slice[u8], in values: Slice[ParameterValue], max_bytes: u64, max_values: u64) -> Option[Parameters"
+            .as_bytes()
+    );
+    output.extend(in id.as_slice());
+    output.extend(
+        in "] {\n    if data.len() > max_bytes || values.len() > max_values { return Option::None; }\n    Option::Some(Parameters"
+            .as_bytes()
+    );
+    output.extend(in id.as_slice());
+    output.extend(in " {\n".as_bytes());
+    for param in params.as_slice() {
+        let scalar = if allow_scalar {
+            match parameter_type(in input, param.schema, budget, true) {
+                Option::Some(value) => value,
+                Option::None => return Option::None,
+            }
+        } else {
+            ScalarParameter::ScalarBoolean
+        };
+        let decoder = match scalar {
+            ScalarParameter::ScalarBoolean => "decode_boolean_parameter",
+            ScalarParameter::ScalarInteger(_) => "decode_integer_parameter",
+            ScalarParameter::ScalarText(_) => "decode_string_parameter",
+        };
+        let start = wrapping_add(param.name.start, 1);
+        let end = wrapping_sub(param.name.end, 1);
+        let mut name = ChunkSeq::new[u8]();
+        name.resize(wrapping_sub(end, start), 0);
+        let written = string_decode(in input[start..end], inout name[0..name.len()]);
+        name.truncate(written);
+        if !identifier(in name.as_slice()) {
+            return Option::None;
+        }
+        output.extend(in "        param_".as_bytes());
+        match param.location {
+            ParameterLocation::Query => output.extend(in "query_".as_bytes()),
+            ParameterLocation::Header => output.extend(in "header_".as_bytes()),
+            ParameterLocation::Path => output.extend(in "path_".as_bytes()),
+            ParameterLocation::Cookie => output.extend(in "cookie_".as_bytes()),
+        }
+        output.extend(in name.as_slice());
+        output.extend(in ": match ".as_bytes());
+        output.extend(in decoder.as_bytes());
+        output.extend(in "(in data, in values, ParameterLocation::".as_bytes());
+        match param.location {
+            ParameterLocation::Query => output.extend(in "Query".as_bytes()),
+            ParameterLocation::Header => output.extend(in "Header".as_bytes()),
+            ParameterLocation::Path => output.extend(in "Path".as_bytes()),
+            ParameterLocation::Cookie => output.extend(in "Cookie".as_bytes()),
+        }
+        output.extend(in ", in \"".as_bytes());
+        output.extend(in name.as_slice());
+        append_parameter_result(inout output, scalar, param.required);
+        if output.len() > max_output_bytes {
+            return Option::None;
+        }
+    }
+    output.extend(in "    })\n}\n".as_bytes());
+    if output.len() > max_output_bytes {
+        return Option::None;
+    }
+    Option::Some(output)
+}
+
+fn append_parameter_result(inout output: ChunkSeq[u8], scalar: ScalarParameter, required: bool) {
+    match scalar {
+        ScalarParameter::ScalarInteger(schema) =>
+            if schema.minimum != Option::None
+                || schema.maximum != Option::None
+                || schema.multiple_of != Option::None
+        {
+            append_checked_integer_result(inout output, schema, required);
+            return;
+        },
+        _ => (),
+    }
+    append_parameter_arguments(inout output, required);
+    if let ScalarParameter::ScalarText(schema) = scalar {
+        output.extend(in ", ".as_bytes());
+        put_decimal(inout output, schema.minimum_length);
+        match schema.maximum_length {
+            Option::Some(maximum) => {
+                output.extend(in ", Option::Some(".as_bytes());
+                put_decimal(inout output, maximum);
+                output.extend(in ")".as_bytes());
+            },
+            Option::None => output.extend(in ", Option::None".as_bytes()),
+        }
+    }
+    if required {
+        output.extend(
+            in ") { Option::Some(Option::Some(value)) => value, _ => return Option::None },\n"
+                .as_bytes()
+        );
+    } else {
+        output.extend(
+            in ") { Option::Some(value) => value, Option::None => return Option::None },\n"
+                .as_bytes()
+        );
+    }
+}
+
+fn append_parameter_arguments(inout output: ChunkSeq[u8], required: bool) {
+    let required_literal = if required { "true" } else { "false" };
+    output.extend(in "\".as_bytes(), ".as_bytes());
+    output.extend(in required_literal.as_bytes());
+    output.extend(in ", max_bytes, max_values".as_bytes());
+}
+
+fn append_checked_integer_result(
+    inout output: ChunkSeq[u8],
+    schema: IntegerSchema,
+    required: bool
+) {
+    append_parameter_arguments(inout output, required);
+    output.extend(in ") { Option::Some(Option::Some(value)) => { ".as_bytes());
+    append_bound(inout output, in "<", schema.minimum);
+    append_bound(inout output, in ">", schema.maximum);
+    match schema.multiple_of {
+        Option::Some(divisor) => {
+            output.extend(in "if value % ".as_bytes());
+            put_decimal(inout output, wrapping_u64(divisor));
+            output.extend(in " != 0 { return Option::None; } ".as_bytes());
+        },
+        Option::None => (),
+    }
+    if !required {
+        output.extend(in "Option::Some(".as_bytes());
+    }
+    let result = match schema.width {
+        IntegerWidth::Signed32 => "wrapping_i32(wrapping_u64(value))",
+        IntegerWidth::Signed64 => "value",
+    };
+    output.extend(in result.as_bytes());
+    if required {
+        output.extend(in " }, _ => return Option::None },\n".as_bytes());
+    } else {
+        output.extend(
+            in ") }, Option::Some(Option::None) => Option::None, Option::None => return Option::None },\n"
+                .as_bytes()
+        );
+    }
+}
+
+fn append_bound(inout output: ChunkSeq[u8], in operator: Str, bound: Option[i64]) {
+    match bound {
+        Option::Some(value) => {
+            output.extend(in "if value ".as_bytes());
+            output.extend(in operator.as_bytes());
+            output.extend(in " ".as_bytes());
+            let bits = wrapping_u64(value);
+            if value < 0 {
+                output.push(MINUS_SIGN);
+                put_decimal(inout output, wrapping_sub(0, bits));
+            } else {
+                put_decimal(inout output, bits);
+            }
+            output.extend(in " { return Option::None; } ".as_bytes());
+        },
+        Option::None => (),
+    }
+}
+
+fn identifier(in name: Slice[u8]) -> bool {
+    if name.len() == 0 {
+        return false;
+    }
+    for byte in name {
+        if !(byte >= UPPER_A && byte <= UPPER_Z)
+            && !(byte >= LOWER_A && byte <= LOWER_Z)
+            && !(byte >= DIGIT_ZERO && byte <= DIGIT_NINE)
+            && byte != UNDERSCORE
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn put_decimal(inout output: ChunkSeq[u8], value: u64) {
+    if value >= TEN {
+        put_decimal(inout output, value / TEN);
+    }
+    output.push(wrapping_add(DIGIT_ZERO, wrapping_u8(value % TEN)));
+}
+
+// Generate a simple status enum for one operation in the supported JSON
+// subset. It rejects wildcard/default responses and non-ASCII operation IDs;
+// it is not the specified linear responder or a complete schema compiler.
+pub fn emit_status_enum(
+    in input: Slice[u8],
+    budget: JsonBudget,
+    operation_index: u64,
+    max_paths: u64,
+    max_members: u64,
+    max_operations: u64,
+    max_responses: u64,
+    max_output_bytes: u64
+) -> Option[ChunkSeq[u8]] {
+    let ops = match operations(in input, budget, max_paths, max_members, max_operations) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    let op = match ops.try_get(operation_index) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    let statuses = match response_statuses(in input, op.responses, budget, max_responses) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    let start = wrapping_add(op.operation_id.start, 1);
+    let end = wrapping_sub(op.operation_id.end, 1);
+    let mut id = ChunkSeq::new[u8]();
+    id.resize(wrapping_sub(end, start), 0);
+    let written = string_decode(in input[start..end], inout id[0..id.len()]);
+    id.truncate(written);
+    if !identifier(in id.as_slice()) {
+        return Option::None;
+    }
+    let mut numbers = ChunkSeq::new[u64]();
+    for status in statuses.as_slice() {
+        let number = match status.pattern {
+            StatusPattern::Exact(value) => value,
+            _ => return Option::None,
+        };
+        numbers.push(number);
+        let mut at = wrapping_sub(numbers.len(), 1);
+        loop {
+            if at == 0 {
+                break;
+            }
+            let before = wrapping_sub(at, 1);
+            let prior = match numbers.try_get(before) {
+                Option::Some(value) => value,
+                Option::None => return Option::None,
+            };
+            if prior < number {
+                break;
+            }
+            if !numbers.try_set(at, prior) || !numbers.try_set(before, number) {
+                return Option::None;
+            }
+            at = before;
+        }
+    }
+    let mut output = ChunkSeq::new[u8]();
+    output.extend(in "pub copy enum Response".as_bytes());
+    output.extend(in id.as_slice());
+    output.extend(in " {\n".as_bytes());
+    for number in numbers.as_slice() {
+        output.extend(in "    Response".as_bytes());
+        output.extend(in id.as_slice());
+        output.extend(in "_Status".as_bytes());
+        put_decimal(inout output, number);
+        output.extend(in ",\n".as_bytes());
+        if output.len() > max_output_bytes {
+            return Option::None;
+        }
+    }
+    output.extend(in "}\n".as_bytes());
+    if output.len() > max_output_bytes {
+        return Option::None;
+    }
+    Option::Some(output)
+}
+
+// Emit a status-selection obligation for the same exact-status subset as the
+// enum emitter. The token is consumed by one generated status function. This
+// does not implement transport, response bodies, or a complete responder.
+pub fn emit_status_obligation(
+    in input: Slice[u8],
+    budget: JsonBudget,
+    operation_index: u64,
+    max_paths: u64,
+    max_members: u64,
+    max_operations: u64,
+    max_responses: u64,
+    max_output_bytes: u64
+) -> Option[ChunkSeq[u8]] {
+    let mut output = match emit_status_enum(
+        in input,
+        budget,
+        operation_index,
+        max_paths,
+        max_members,
+        max_operations,
+        max_responses,
+        max_output_bytes
+    ) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    let ops = match operations(in input, budget, max_paths, max_members, max_operations) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    let op = match ops.try_get(operation_index) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    let statuses = match response_statuses(in input, op.responses, budget, max_responses) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    let start = wrapping_add(op.operation_id.start, 1);
+    let end = wrapping_sub(op.operation_id.end, 1);
+    let mut id = ChunkSeq::new[u8]();
+    id.resize(wrapping_sub(end, start), 0);
+    let written = string_decode(in input[start..end], inout id[0..id.len()]);
+    id.truncate(written);
+    if !identifier(in id.as_slice()) {
+        return Option::None;
+    }
+    output.extend(in "\npub linear struct Response".as_bytes());
+    output.extend(in id.as_slice());
+    output.extend(in "Pending { marker: u8 }\n\npub fn response_".as_bytes());
+    output.extend(in id.as_slice());
+    output.extend(in "_pending() -> Response".as_bytes());
+    output.extend(in id.as_slice());
+    output.extend(in "Pending { Response".as_bytes());
+    output.extend(in id.as_slice());
+    output.extend(in "Pending { marker: 0 } }\n".as_bytes());
+    for status in statuses.as_slice() {
+        let number = match status.pattern {
+            StatusPattern::Exact(value) => value,
+            _ => return Option::None,
+        };
+        output.extend(in "\npub fn response_".as_bytes());
+        output.extend(in id.as_slice());
+        output.extend(in "_status_".as_bytes());
+        put_decimal(inout output, number);
+        output.extend(in "(sink pending: Response".as_bytes());
+        output.extend(in id.as_slice());
+        output.extend(in "Pending) -> Response".as_bytes());
+        output.extend(in id.as_slice());
+        output.extend(in " { let Response".as_bytes());
+        output.extend(in id.as_slice());
+        output.extend(in "Pending { marker: _ } = pending; Response".as_bytes());
+        output.extend(in id.as_slice());
+        output.extend(in "::Response".as_bytes());
+        output.extend(in id.as_slice());
+        output.extend(in "_Status".as_bytes());
+        put_decimal(inout output, number);
+        output.extend(in " }\n".as_bytes());
+        if output.len() > max_output_bytes {
+            return Option::None;
+        }
+    }
+    if output.len() > max_output_bytes {
+        return Option::None;
+    }
+    Option::Some(output)
+}
+
+test {
+    use @vesper/serde::json::{JsonWrite, Value, json, json_array, json_push};
+
+    fn test_scalar_operation_audit_uses_effective_parameters() -> bool {
+        handle Fail[Error] in {
+            let old = contract_fixture(0, 4, false, false);
+            let wider = contract_fixture(100, 2, true, false);
+            contract_preserves(in old, in wider, 2)
+        } with {
+            return result => result,
+            raise(_error, _continuation) => false,
+        }
+    }
+
+    fn test_scalar_operation_audit_rejects_tighter_parameters() -> bool {
+        handle Fail[Error] in {
+            let old = contract_fixture(0, 4, false, false);
+            let tighter = contract_fixture(0, 5, false, false);
+            !contract_preserves(in old, in tighter, 2)
+        } with {
+            return result => result,
+            raise(_error, _continuation) => false,
+        }
+    }
+
+    fn test_scalar_operation_audit_enforces_parameter_budget() -> bool {
+        handle Fail[Error] in {
+            let old = contract_fixture(0, 4, false, false);
+            let wider = contract_fixture(100, 2, true, false);
+            !contract_preserves(in old, in wider, 1)
+        } with {
+            return result => result,
+            raise(_error, _continuation) => false,
+        }
+    }
+
+    fn test_scalar_operation_audit_rejects_new_required_parameters() -> bool {
+        handle Fail[Error] in {
+            let old = contract_fixture(0, 4, false, false);
+            let required = contract_fixture(0, 4, true, true);
+            !contract_preserves(in old, in required, 2)
+        } with {
+            return result => result,
+            raise(_error, _continuation) => false,
+        }
+    }
+
+    fn contract_fixture(
+        inherited_minimum: i64,
+        effective_minimum: i64,
+        add_parameter: bool,
+        required: bool
+    ) -> Value eff [Fail[Error]] {
+        let mut parameters = json_array();
+        json_push(
+            inout parameters,
+            in json {
+                "name": "limit",
+                "in": "query",
+                "schema": {
+                    "type": "integer",
+                    "minimum": effective_minimum
+                }
+            }
+        );
+        if add_parameter {
+            json_push(
+                inout parameters,
+                in json {
+                    "name": "details",
+                    "in": "query",
+                    "required": required,
+                    "schema": {
+                        "type": "boolean"
+                    }
+                }
+            );
+        }
+        json {
+            "openapi": "3.1.0",
+            "paths": {
+                "/items": {
+                    "parameters": [
+                        {
+                            "name": "limit",
+                            "in": "query",
+                            "schema": {
+                                "type": "integer",
+                                "minimum": inherited_minimum
+                            }
+                        }
+                    ],
+                    "get": {
+                        "operationId": "listItems",
+                        "parameters": parameters,
+                        "responses": {
+                            "200": {
+                                "description": "OK"
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn contract_preserves(
+        in old: Value,
+        in new: Value,
+        max_parameters: u64
+    ) -> bool eff [Fail[Error]] {
+        let mut baseline = ChunkSeq::new[u8]();
+        old.write_json(inout baseline);
+        let mut candidate = ChunkSeq::new[u8]();
+        new.write_json(inout candidate);
+        preserves_declared_scalar_contract(
+            in baseline.as_slice(),
+            in candidate.as_slice(),
+            budget(),
+            2,
+            4,
+            2,
+            2,
+            max_parameters
+        )
+    }
+
+    fn test_scalar_parameter_schema_preserves_integer_values() -> bool {
+        handle Fail[Error] in {
+            let old = json {
+                "type": "integer",
+                "exclusiveMinimum": -7,
+                "maximum": 7,
+                "multipleOf": 3
+            };
+            let wider = json {
+                "type": "integer",
+                "minimum": -6,
+                "maximum": 6
+            };
+            let narrower = json {
+                "type": "integer",
+                "minimum": -7,
+                "maximum": 7,
+                "multipleOf": 2
+            };
+            schema_preserves(in old, in wider)
+                && !schema_preserves(in wider, in old)
+                && !schema_preserves(in old, in narrower)
+        } with {
+            return result => result,
+            raise(_error, _continuation) => false,
+        }
+    }
+
+    fn test_scalar_parameter_schema_rejects_duplicate_constraints() -> bool {
+        let old = "{\"type\":\"integer\",\"maximum\":10}"; // json-literal-allow: use raw source for the duplicate-key comparison
+        let duplicate = "{\"type\":\"integer\",\"maximum\":10,\"max\\u0069mum\":100}"; // json-literal-allow: duplicate decoded constraint key
+        !preserves_scalar_parameter_schema(
+            in old.as_bytes(),
+            SourceRange { start: 0, end: old.len() },
+            in duplicate.as_bytes(),
+            SourceRange { start: 0, end: duplicate.len() },
+            budget()
+        )
+    }
+
+    fn test_scalar_parameter_schema_checks_integer_width_and_sparse_domains() -> bool {
+        handle Fail[Error] in {
+            let int32 = json {
+                "type": "integer",
+                "format": "int32"
+            };
+            let int64 = json {
+                "type": "integer",
+                "format": "int64"
+            };
+            let sparse = json {
+                "type": "integer",
+                "minimum": 5,
+                "maximum": 9,
+                "multipleOf": 3
+            };
+            let divisible = json {
+                "type": "integer",
+                "minimum": 6,
+                "maximum": 6,
+                "multipleOf": 2
+            };
+            let at_limit = json {
+                "type": "integer",
+                "minimum": 9223372036854775807,
+                "multipleOf": 2
+            };
+            schema_preserves(in int32, in int64)
+                && !schema_preserves(in int64, in int32)
+                && !schema_preserves(in sparse, in divisible)
+                && schema_preserves(in divisible, in sparse)
+                && schema_preserves(in at_limit, in int32)
+        } with {
+            return result => result,
+            raise(_error, _continuation) => false,
+        }
+    }
+
+    fn test_scalar_parameter_schema_preserves_string_lengths() -> bool {
+        handle Fail[Error] in {
+            let old = json {
+                "type": "string",
+                "minLength": 2,
+                "maxLength": 10
+            };
+            let wider = json {
+                "type": "string",
+                "minLength": 1
+            };
+            let shorter = json {
+                "type": "string",
+                "maxLength": 9
+            };
+            let boolean = json {
+                "type": "boolean"
+            };
+            schema_preserves(in old, in wider)
+                && !schema_preserves(in old, in shorter)
+                && !schema_preserves(in wider, in old)
+                && !schema_preserves(in boolean, in wider)
+                && schema_preserves(in boolean, in boolean)
+        } with {
+            return result => result,
+            raise(_error, _continuation) => false,
+        }
+    }
+
+    fn schema_preserves(in old: Value, in new: Value) -> bool eff [Fail[Error]] {
+        let mut baseline = ChunkSeq::new[u8]();
+        old.write_json(inout baseline);
+        let mut candidate = ChunkSeq::new[u8]();
+        new.write_json(inout candidate);
+        preserves_scalar_parameter_schema(
+            in baseline.as_slice(),
+            SourceRange { start: 0, end: baseline.len() },
+            in candidate.as_slice(),
+            SourceRange { start: 0, end: candidate.len() },
+            budget()
+        )
+    }
+
+    fn contains(in text: Slice[u8], in fragment: Slice[u8]) -> bool {
+        if text.len() < fragment.len() {
+            return false;
+        }
+        for index in 0..wrapping_add(wrapping_sub(text.len(), fragment.len()), 1) {
+            if text[index..wrapping_add(index, fragment.len())].eq(in fragment) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn test_integer_schema_checks_width_and_inclusive_bounds() -> bool {
+        handle Fail[Error] in {
+            let bounded = json {
+                "type": "integer",
+                "format": "int32",
+                "minimum": -3,
+                "maximum": 12
+            };
+            let width = json {
+                "type": "integer",
+                "format": "int32"
+            };
+            let empty = json {
+                "type": "integer",
+                "minimum": 13,
+                "maximum": 12
+            };
+            let unsupported = json {
+                "type": "integer",
+                "multipleOf": 0
+            };
+            let bounded = document_bytes(in bounded);
+            let width = document_bytes(in width);
+            let empty = document_bytes(in empty);
+            let unsupported = document_bytes(in unsupported);
+            let bounded = parameter_type(
+                in bounded.as_slice(),
+                SourceRange { start: 0, end: bounded.len() },
+                budget(),
+                true
+            );
+            let width = parameter_type(
+                in width.as_slice(),
+                SourceRange { start: 0, end: width.len() },
+                budget(),
+                true
+            );
+            bounded
+                == Option::Some(ScalarParameter::ScalarInteger(IntegerSchema {
+                    width: IntegerWidth::Signed32,
+                    minimum: Option::Some(-3),
+                    maximum: Option::Some(12),
+                    multiple_of: Option::None,
+                }))
+                && width
+                    == Option::Some(
+                        ScalarParameter::ScalarInteger(IntegerSchema {
+                            width: IntegerWidth::Signed32,
+                            minimum: Option::Some(INT32_MIN),
+                            maximum: Option::Some(INT32_MAX),
+                            multiple_of: Option::None,
+                        })
+                    )
+                && parameter_type(
+                    in empty.as_slice(),
+                    SourceRange { start: 0, end: empty.len() },
+                    budget(),
+                    true
+                )
+                    == Option::None
+                && parameter_type(
+                    in unsupported.as_slice(),
+                    SourceRange { start: 0, end: unsupported.len() },
+                    budget(),
+                    true
+                )
+                    == Option::None
+        } with {
+            return result => result,
+            raise(_error, _continuation) => false,
+        }
+    }
+
+    fn test_integer_schema_intersects_exclusive_bounds_and_preserves_multiple() -> bool {
+        handle Fail[Error] in {
+            let schema = json {
+                "type": "integer",
+                "exclusiveMinimum": -3,
+                "minimum": -10,
+                "maximum": 20,
+                "exclusiveMaximum": 13,
+                "multipleOf": 2
+            };
+            let overflow = json {
+                "type": "integer",
+                "exclusiveMinimum": 9223372036854775807
+            };
+            let underflow = json {
+                "type": "integer",
+                "exclusiveMaximum": -9223372036854775808
+            };
+            let schema = document_bytes(in schema);
+            let overflow = document_bytes(in overflow);
+            let underflow = document_bytes(in underflow);
+            parameter_type(
+                in schema.as_slice(),
+                SourceRange { start: 0, end: schema.len() },
+                budget(),
+                true
+            )
+                == Option::Some(
+                    ScalarParameter::ScalarInteger(IntegerSchema {
+                        width: IntegerWidth::Signed64,
+                        minimum: Option::Some(-2),
+                        maximum: Option::Some(12),
+                        multiple_of: Option::Some(2),
+                    })
+                )
+                && parameter_type(
+                    in overflow.as_slice(),
+                    SourceRange { start: 0, end: overflow.len() },
+                    budget(),
+                    true
+                )
+                    == Option::None
+                && parameter_type(
+                    in underflow.as_slice(),
+                    SourceRange { start: 0, end: underflow.len() },
+                    budget(),
+                    true
+                )
+                    == Option::None
+        } with {
+            return result => result,
+            raise(_error, _continuation) => false,
+        }
+    }
+
+    fn test_string_schema_checks_length_constraints() -> bool {
+        handle Fail[Error] in {
+            let bounded = json {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 3
+            };
+            let contradictory = json {
+                "type": "string",
+                "minLength": 2,
+                "maxLength": 1
+            };
+            let fractional = json {
+                "type": "string",
+                "maxLength": 1.5
+            };
+            let unsupported = json {
+                "type": "string",
+                "pattern": ".*"
+            };
+            let bounded = document_bytes(in bounded);
+            let contradictory = document_bytes(in contradictory);
+            let fractional = document_bytes(in fractional);
+            let unsupported = document_bytes(in unsupported);
+            parameter_type(
+                in bounded.as_slice(),
+                SourceRange { start: 0, end: bounded.len() },
+                budget(),
+                true
+            )
+                == Option::Some(
+                    ScalarParameter::ScalarText(StringSchema {
+                        minimum_length: 1,
+                        maximum_length: Option::Some(3),
+                    })
+                )
+                && parameter_type(
+                    in contradictory.as_slice(),
+                    SourceRange { start: 0, end: contradictory.len() },
+                    budget(),
+                    true
+                )
+                    == Option::None
+                && parameter_type(
+                    in fractional.as_slice(),
+                    SourceRange { start: 0, end: fractional.len() },
+                    budget(),
+                    true
+                )
+                    == Option::None
+                && parameter_type(
+                    in unsupported.as_slice(),
+                    SourceRange { start: 0, end: unsupported.len() },
+                    budget(),
+                    true
+                )
+                    == Option::None
+        } with {
+            return result => result,
+            raise(_error, _continuation) => false,
+        }
+    }
+
+    fn test_emits_boolean_parameter_decoder() -> bool {
+        handle Fail[Error] in {
+            let path_parameter = json {
+                "name": "flag",
+                "in": "path",
+                "required": true,
+                "schema": {
+                    "type": "boolean"
+                }
+            };
+            let query_parameter = json {
+                "name": "flag",
+                "in": "query",
+                "schema": {
+                    "type": "boolean"
+                }
+            };
+            let operation = json {
+                "operationId": "read",
+                "parameters": [query_parameter],
+                "responses": {
+                    "200": {}
+                }
+            };
+            let path = json {
+                "parameters": [path_parameter],
+                "get": operation
+            };
+            let document = json {
+                "openapi": "3.1.0",
+                "paths": {
+                    "/a/{flag}": path
+                }
+            };
+            let input = document_bytes(in document);
+            let output = match emit_boolean_parameter_decoder(
+                in input.as_slice(),
+                budget(),
+                0,
+                1,
+                2,
+                1,
+                2,
+                2048
+            ) {
+                Option::Some(value) => value,
+                Option::None => return false,
+            };
+            contains(in output.as_slice(), in "pub fn parameters_read_decode".as_bytes())
+                && contains(
+                    in output.as_slice(),
+                    in "if data.len() > max_bytes || values.len() > max_values".as_bytes()
+                )
+                && contains(
+                    in output.as_slice(),
+                    in "ParameterLocation::Path, in \"flag\".as_bytes(), true".as_bytes()
+                )
+                && contains(
+                    in output.as_slice(),
+                    in "ParameterLocation::Query, in \"flag\".as_bytes(), false".as_bytes()
+                )
+        } with {
+            return result => result,
+            raise(_error, _continuation) => false,
+        }
+    }
+
+    fn get_document(in path: Str, in name: Str, in status: Str) -> Value eff [Fail[Error]] {
+        let responses = json {
+            status: {}
+        };
+        let operation = json {
+            "operationId": name,
+            "responses": responses
+        };
+        let paths = json {
+            path: {
+                "get": operation
+            }
+        };
+        json {
+            "openapi": "3.1.0",
+            "paths": paths
+        }
+    }
+
+    fn document_bytes(in value: Value) -> ChunkSeq[u8] eff [Fail[Error]] {
+        let mut bytes = ChunkSeq::new[u8]();
+        value.write_json(inout bytes);
+        bytes
+    }
+    fn test_emits_boolean_parameter_declaration() -> bool {
+        handle Fail[Error] in {
+            let path_parameter = json {
+                "name": "flag",
+                "in": "path",
+                "required": true,
+                "schema": {
+                    "type": "boolean"
+                }
+            };
+            let query_parameter = json {
+                "name": "flag",
+                "in": "query",
+                "schema": {
+                    "type": "boolean"
+                }
+            };
+            let document = json {
+                "openapi": "3.1.0",
+                "paths": {
+                    "/a/{flag}": {
+                        "parameters": [path_parameter],
+                        "get": {
+                            "operationId": "read",
+                            "parameters": [query_parameter],
+                            "responses": {
+                                "200": {}
+                            }
+                        }
+                    }
+                }
+            };
+            let mut input = ChunkSeq::new[u8]();
+            document.write_json(inout input);
+            let expected = "pub copy struct Parametersread {\n    pub param_path_flag: bool,\n    pub param_query_flag: Option[bool],\n}\n";
+            match emit_boolean_parameters(in input.as_slice(), budget(), 0, 1, 2, 1, 2, 256) {
+                Option::Some(value) => value.as_slice().eq(in expected.as_bytes()),
+                Option::None => false,
+            }
+        } with {
+            return result => result,
+            raise(_error, _continuation) => false,
+        }
+    }
+
+    fn test_boolean_parameter_declaration_rejects_constraints_and_missing_path() -> bool {
+        handle Fail[Error] in {
+            let parameter = json {
+                "name": "flag",
+                "in": "query",
+                "schema": {
+                    "type": "boolean",
+                    "const": true
+                }
+            };
+            let operation = json {
+                "operationId": "read",
+                "parameters": [parameter],
+                "responses": {
+                    "200": {}
+                }
+            };
+            let paths = json {
+                "/a": {
+                    "get": operation
+                }
+            };
+            let constrained_doc = json {
+                "openapi": "3.1.0",
+                "paths": paths
+            };
+            let missing_doc = get_document(in "/a/{id}", in "read", in "200");
+            let constrained = document_bytes(in constrained_doc);
+            let missing = document_bytes(in missing_doc);
+            emit_boolean_parameters(in constrained.as_slice(), budget(), 0, 1, 1, 1, 1, 256)
+                == Option::None
+                && emit_boolean_parameters(in missing.as_slice(), budget(), 0, 1, 1, 1, 1, 256)
+                    == Option::None
+        } with {
+            return result => result,
+            raise(_error, _continuation) => false,
+        }
+    }
+    fn test_generates_linear_status_obligation() -> bool {
+        handle Fail[Error] in {
+            let document = json {
+                "openapi": "3.1.0",
+                "paths": {
+                    "/a": {
+                        "post": {
+                            "operationId": "create",
+                            "responses": {
+                                "201": {},
+                                "409": {}
+                            }
+                        }
+                    }
+                }
+            };
+            let mut input = ChunkSeq::new[u8]();
+            document.write_json(inout input);
+            let expected = "pub copy enum Responsecreate {\n    Responsecreate_Status201,\n    Responsecreate_Status409,\n}\n\npub linear struct ResponsecreatePending { marker: u8 }\n\npub fn response_create_pending() -> ResponsecreatePending { ResponsecreatePending { marker: 0 } }\n\npub fn response_create_status_201(sink pending: ResponsecreatePending) -> Responsecreate { let ResponsecreatePending { marker: _ } = pending; Responsecreate::Responsecreate_Status201 }\n\npub fn response_create_status_409(sink pending: ResponsecreatePending) -> Responsecreate { let ResponsecreatePending { marker: _ } = pending; Responsecreate::Responsecreate_Status409 }\n";
+            match emit_status_obligation(in input.as_slice(), budget(), 0, 1, 1, 1, 2, 1024) {
+                Option::Some(value) => value.as_slice().eq(in expected.as_bytes()),
+                Option::None => false,
+            }
+        } with {
+            return result => result,
+            raise(_error, _continuation) => false,
+        }
+    }
+
+    fn test_status_obligation_rejects_unknown_statuses_and_limits() -> bool {
+        handle Fail[Error] in {
+            let input_doc = get_document(in "/a", in "read", in "200");
+            let wildcard_doc = get_document(in "/a", in "read", in "2XX");
+            let input = document_bytes(in input_doc);
+            let wildcard = document_bytes(in wildcard_doc);
+            emit_status_obligation(in wildcard.as_slice(), budget(), 0, 1, 1, 1, 1, 1024)
+                == Option::None
+                && emit_status_obligation(in input.as_slice(), budget(), 0, 1, 1, 1, 1, 80)
+                    == Option::None
+        } with {
+            return result => result,
+            raise(_error, _continuation) => false,
+        }
+    }
+    fn budget() -> JsonBudget {
+        JsonBudget {
+            max_input_bytes: 2048,
+            max_depth: 32,
+            max_tokens: 256,
+            max_string_bytes: 1024,
+            max_total_string_bytes: 2048,
+            max_work: 50000,
+            max_index_bytes: 32768
+        }
+    }
+
+    fn test_generates_sorted_status_enum() -> bool {
+        handle Fail[Error] in {
+            let document = json {
+                "openapi": "3.1.0",
+                "paths": {
+                    "/a": {
+                        "post": {
+                            "operationId": "create",
+                            "responses": {
+                                "409": {},
+                                "201": {}
+                            }
+                        }
+                    }
+                }
+            };
+            let mut input = ChunkSeq::new[u8]();
+            document.write_json(inout input);
+            let expected = "pub copy enum Responsecreate {\n    Responsecreate_Status201,\n    Responsecreate_Status409,\n}\n";
+            match emit_status_enum(in input.as_slice(), budget(), 0, 1, 1, 1, 2, 256) {
+                Option::Some(value) => value.as_slice().eq(in expected.as_bytes()),
+                Option::None => false,
+            }
+        } with {
+            return result => result,
+            raise(_error, _continuation) => false,
+        }
+    }
+
+    fn test_rejects_wildcards_and_unsafe_names() -> bool {
+        handle Fail[Error] in {
+            let wildcard_doc = get_document(in "/a", in "read", in "2XX");
+            let name_doc = get_document(in "/a", in "bad-name", in "200");
+            let wildcard = document_bytes(in wildcard_doc);
+            let name = document_bytes(in name_doc);
+            emit_status_enum(in wildcard.as_slice(), budget(), 0, 1, 1, 1, 1, 256) == Option::None
+                && emit_status_enum(in name.as_slice(), budget(), 0, 1, 1, 1, 1, 256)
+                    == Option::None
+        } with {
+            return result => result,
+            raise(_error, _continuation) => false,
+        }
+    }
+
+    fn test_output_budget_is_enforced() -> bool {
+        handle Fail[Error] in {
+            let document = json {
+                "openapi": "3.1.0",
+                "paths": {
+                    "/a": {
+                        "get": {
+                            "operationId": "read",
+                            "responses": {
+                                "200": {}
+                            }
+                        }
+                    }
+                }
+            };
+            let mut input = ChunkSeq::new[u8]();
+            document.write_json(inout input);
+            emit_status_enum(in input.as_slice(), budget(), 0, 1, 1, 1, 1, 1) == Option::None
+        } with {
+            return result => result,
+            raise(_error, _continuation) => false,
+        }
+    }
+}
