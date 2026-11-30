@@ -96,6 +96,7 @@ pub const STEPS: &[Step] = &[
     ("thread_constant_param_jumps", thread_constant_param_jumps),
     ("propagate_branch_conditions", propagate_branch_conditions),
     ("remove_constant_params", remove_constant_params),
+    ("merge_congruent_params", merge_congruent_params),
     ("fold_narrow_extends", fold_narrow_extends),
     (
         "fold_trivial_arith_and_bool_extends",
@@ -544,6 +545,140 @@ pub fn remove_constant_params(func: &mut ir::Function) {
         }
         if !changed {
             return;
+        }
+    }
+}
+
+/// Block parameters of one block that receive congruent values on every
+/// edge become one parameter.
+///
+/// A seq local that a growing push writes back is held twice by the lowering
+/// (its variable and the value the push read), and both are loop-carried
+/// with the same value on every edge: the entry value, and the grown handle
+/// on the cold path. Cranelift keeps both as phis, so every push shuffles
+/// the handle between registers. Two parameters of one block and type are
+/// congruent when each edge passes the same value, or parameters that are
+/// themselves congruent (an optimistic partition, refined to a fixed
+/// point, so a pair that only feeds itself around a loop merges too).
+pub fn merge_congruent_params(func: &mut ir::Function) {
+    let entry = func.layout.entry_block();
+    let mut edges: HashMap<Block, Vec<(Inst, usize)>> = HashMap::new();
+    for (_, inst) in insts(func) {
+        let dests = func.dfg.insts[inst]
+            .branch_destination(&func.dfg.jump_tables, &func.dfg.exception_tables);
+        for (k, call) in dests.iter().enumerate() {
+            edges
+                .entry(call.block(&func.dfg.value_lists))
+                .or_default()
+                .push((inst, k));
+        }
+    }
+    // The class of each candidate parameter: parameters of one block and
+    // type start together.
+    let mut class: HashMap<Value, usize> = HashMap::new();
+    let mut blocks: Vec<Block> = Vec::new();
+    let mut next_class = 0usize;
+    for block in func.layout.blocks() {
+        if Some(block) == entry || !edges.contains_key(&block) {
+            continue;
+        }
+        let mut by_type: HashMap<Type, usize> = HashMap::new();
+        for &p in func.dfg.block_params(block) {
+            let ty = func.dfg.value_type(p);
+            let id = *by_type.entry(ty).or_insert_with(|| {
+                next_class += 1;
+                next_class
+            });
+            class.insert(p, id);
+        }
+        blocks.push(block);
+    }
+    // What an edge's argument stands for: its class when it is a candidate
+    // parameter, else the value itself (tagged apart from classes).
+    let key_of = |func: &ir::Function,
+                  class: &HashMap<Value, usize>,
+                  arg: Option<BlockArg>|
+     -> Option<(bool, usize)> {
+        match arg {
+            Some(BlockArg::Value(v)) => {
+                let v = func.dfg.resolve_aliases(v);
+                Some(match class.get(&v) {
+                    Some(&c) => (true, c),
+                    None => (false, v.as_u32() as usize),
+                })
+            }
+            _ => None,
+        }
+    };
+    loop {
+        let mut changed = false;
+        for &block in &blocks {
+            let params = func.dfg.block_params(block).to_vec();
+            let mut groups: BTreeMap<usize, Vec<Value>> = BTreeMap::new();
+            for &p in &params {
+                groups.entry(class[&p]).or_default().push(p);
+            }
+            for members in groups.into_values() {
+                if members.len() < 2 {
+                    continue;
+                }
+                // Split the class by the arguments its members get.
+                let mut parts: BTreeMap<Vec<Option<(bool, usize)>>, Vec<Value>> = BTreeMap::new();
+                for &p in &members {
+                    let i = params.iter().position(|&q| q == p).unwrap_or(0);
+                    let signature = edges[&block]
+                        .iter()
+                        .map(|&(inst, k)| {
+                            let call = func.dfg.insts[inst].branch_destination(
+                                &func.dfg.jump_tables,
+                                &func.dfg.exception_tables,
+                            )[k];
+                            key_of(func, &class, call.args(&func.dfg.value_lists).nth(i))
+                        })
+                        .collect::<Vec<_>>();
+                    parts.entry(signature).or_default().push(p);
+                }
+                if parts.len() > 1 {
+                    for part in parts.into_values().skip(1) {
+                        next_class += 1;
+                        for p in part {
+                            class.insert(p, next_class);
+                        }
+                    }
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    for &block in &blocks {
+        let params = func.dfg.block_params(block).to_vec();
+        let mut first_of: HashMap<usize, Value> = HashMap::new();
+        let mut merges: Vec<(usize, Value, Value)> = Vec::new();
+        for (i, &p) in params.iter().enumerate() {
+            match first_of.get(&class[&p]) {
+                Some(&keep) => merges.push((i, p, keep)),
+                None => {
+                    first_of.insert(class[&p], p);
+                }
+            }
+        }
+        for &(i, p, keep) in merges.iter().rev() {
+            for &(inst, k) in &edges[&block] {
+                let ir::DataFlowGraph {
+                    insts,
+                    jump_tables,
+                    exception_tables,
+                    value_lists,
+                    ..
+                } = &mut func.dfg;
+                insts[inst].branch_destination_mut(jump_tables, exception_tables)[k]
+                    .remove(i, value_lists);
+            }
+            func.dfg.remove_block_param(p);
+            func.dfg.change_to_alias(p, keep);
         }
     }
 }
