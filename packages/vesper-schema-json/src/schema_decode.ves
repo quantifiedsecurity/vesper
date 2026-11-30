@@ -1,7 +1,10 @@
 use @vesper/serde::{Kind, Limits, doc_new};
 use @vesper/serde::index::{tok};
 use self::{JsonBudget, SourceRange, parsed, lookup_checked, decoded_string};
-use self::schema_emit::{emit_record, required_property};
+use self::schema_emit::{
+    emit_record, required_property, additional_properties_allowed, boolean_domain, property_bounds,
+    nullable_boolean_type
+};
 
 const ROOT: u64 = 0;
 const VALIDATION_RECORD_NAME: Str = "Validation";
@@ -11,11 +14,12 @@ const VALIDATION_RECORD_NAME: Str = "Validation";
 pub copy struct BooleanMember {
     pub name: SourceRange,
     pub present: bool,
+    pub is_null: bool,
     pub value: bool,
 }
 
-// Decode the exact boolean-only object subset accepted by emit_record. Unknown
-// data properties remain allowed, matching JSON Schema's default behavior.
+// Decode the boolean-only object subset accepted by emit_record, including
+// boolean additionalProperties and its default-true behavior.
 // This returns dynamic values, not a generated typed decoder or zero-alloc view.
 pub fn decode_boolean_record(
     in schema_input: Slice[u8],
@@ -74,6 +78,73 @@ pub fn decode_boolean_record(
         Option::None => return Option::None,
     };
     let props = tok(in schema_doc.tokens, props_index);
+    let allow_extra = match additional_properties_allowed(
+        in schema_doc,
+        in schema_input[schema.start..schema.end],
+        budget
+    ) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    let (min_properties, max_properties) = match property_bounds(
+        in schema_doc,
+        in schema_input[schema.start..schema.end],
+        budget
+    ) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    if !allow_extra || min_properties != Option::None || max_properties != Option::None {
+        let data_root = tok(in data_doc.tokens, ROOT);
+        let mut member = wrapping_add(ROOT, 1);
+        let mut count: u64 = 0;
+        loop {
+            if member >= data_root.next {
+                break;
+            }
+            let name = match decoded_string(in data_doc, in data, member) {
+                Option::Some(value) => value,
+                Option::None => return Option::None,
+            };
+            // Reject duplicate decoded names before counting object members.
+            let (unique, _) = lookup_checked(
+                in data_doc,
+                in data,
+                ROOT,
+                in name.as_slice(),
+                budget.max_work
+            );
+            if !unique {
+                return Option::None;
+            }
+            if !allow_extra {
+                let (checked, found) = lookup_checked(
+                    in schema_doc,
+                    in schema_input[schema.start..schema.end],
+                    props_index,
+                    in name.as_slice(),
+                    budget.max_work
+                );
+                if !checked || found == Option::None {
+                    return Option::None;
+                }
+            }
+            count = wrapping_add(count, 1);
+            member = tok(in data_doc.tokens, wrapping_add(member, 1)).next;
+        }
+        match min_properties {
+            Option::Some(min) => if count < min {
+                return Option::None;
+            },
+            Option::None => (),
+        }
+        match max_properties {
+            Option::Some(max) => if count > max {
+                return Option::None;
+            },
+            Option::None => (),
+        }
+    }
     let (required_checked, required) = lookup_checked(
         in schema_doc,
         in schema_input[schema.start..schema.end],
@@ -122,33 +193,64 @@ pub fn decode_boolean_record(
         if !checked {
             return Option::None;
         }
-        let (present, value) = match value_index {
+        let nullable = match nullable_boolean_type(
+            in schema_doc,
+            in schema_input[schema.start..schema.end],
+            wrapping_add(index, 1),
+            budget
+        ) {
+            Option::Some(value) => value,
+            Option::None => return Option::None,
+        };
+        let (present, is_null, value) = match value_index {
             Option::None => if required {
                 return Option::None;
             } else {
-                (false, false)
+                (false, false, false)
             },
             Option::Some(found) => {
                 let token = tok(in data_doc.tokens, found);
                 match token.kind {
-                    Kind::Bool => {},
+                    Kind::Null => if nullable {
+                        (true, true, false)
+                    } else {
+                        return Option::None;
+                    },
+                    Kind::Bool => if data[token.start..token.end].eq(in "true".as_bytes()) {
+                        (true, false, true)
+                    } else if data[token.start..token.end].eq(in "false".as_bytes()) {
+                        (true, false, false)
+                    } else {
+                        return Option::None;
+                    },
                     _ => return Option::None,
-                }
-                if data[token.start..token.end].eq(in "true".as_bytes()) {
-                    (true, true)
-                } else if data[token.start..token.end].eq(in "false".as_bytes()) {
-                    (true, false)
-                } else {
-                    return Option::None;
                 }
             },
         };
+        if present {
+            let (allow_false, allow_true, allow_null) = match boolean_domain(
+                in schema_doc,
+                in schema_input[schema.start..schema.end],
+                wrapping_add(index, 1),
+                budget
+            ) {
+                Option::Some(value) => value,
+                Option::None => return Option::None,
+            };
+            if (is_null && !allow_null)
+                || (!is_null && value && !allow_true)
+                || (!is_null && !value && !allow_false)
+            {
+                return Option::None;
+            }
+        }
         output.push(BooleanMember {
             name: SourceRange {
                 start: wrapping_add(schema.start, name_token.start),
                 end: wrapping_add(schema.start, name_token.end)
             },
             present: present,
+            is_null: is_null,
             value: value
         });
         index = tok(in schema_doc.tokens, wrapping_add(index, 1)).next;
@@ -157,6 +259,208 @@ pub fn decode_boolean_record(
 }
 
 test {
+    fn test_nullable_const_and_enum() -> bool {
+        let schema = "{\"type\":\"object\",\"properties\":{\"x\":{\"type\":[\"boolean\",\"null\"],\"const\":null,\"enum\":[true,null]}}}";
+        let duplicate = "{\"type\":\"object\",\"properties\":{\"x\":{\"type\":[\"boolean\",\"null\"],\"enum\":[null,null]}}}";
+        let range = SourceRange { start: 0, end: schema.len() };
+        let duplicate_range = SourceRange { start: 0, end: duplicate.len() };
+        decode_boolean_record(
+            in schema.as_bytes(),
+            range,
+            in "{\"x\":null}".as_bytes(),
+            budget(),
+            1,
+            512
+        )
+            != Option::None
+            && decode_boolean_record(
+                in schema.as_bytes(),
+                range,
+                in "{\"x\":true}".as_bytes(),
+                budget(),
+                1,
+                512
+            )
+                == Option::None
+            && decode_boolean_record(
+                in schema.as_bytes(),
+                range,
+                in "{}".as_bytes(),
+                budget(),
+                1,
+                512
+            )
+                != Option::None
+            && decode_boolean_record(
+                in duplicate.as_bytes(),
+                duplicate_range,
+                in "{}".as_bytes(),
+                budget(),
+                1,
+                512
+            )
+                == Option::None
+    }
+
+    fn test_nullable_enum_excludes_null() -> bool {
+        let schema = "{\"type\":\"object\",\"properties\":{\"x\":{\"type\":[\"boolean\",\"null\"],\"enum\":[false]}}}";
+        let range = SourceRange { start: 0, end: schema.len() };
+        decode_boolean_record(
+            in schema.as_bytes(),
+            range,
+            in "{\"x\":false}".as_bytes(),
+            budget(),
+            1,
+            512
+        )
+            != Option::None
+            && decode_boolean_record(
+                in schema.as_bytes(),
+                range,
+                in "{\"x\":null}".as_bytes(),
+                budget(),
+                1,
+                512
+            )
+                == Option::None
+    }
+    fn test_nullable_boolean_presence() -> bool {
+        let schema = "{\"type\":\"object\",\"properties\":{\"required\":{\"type\":[\"boolean\",\"null\"]},\"optional\":{\"type\":[\"null\",\"boolean\"]}},\"required\":[\"required\"]}";
+        let range = SourceRange { start: 0, end: schema.len() };
+        let values = match decode_boolean_record(
+            in schema.as_bytes(),
+            range,
+            in "{\"required\":null,\"optional\":false}".as_bytes(),
+            budget(),
+            2,
+            512
+        ) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let valid = match (values.try_get(0), values.try_get(1)) {
+            (Option::Some(a), Option::Some(b)) =>
+                a.present && a.is_null && b.present && !b.is_null && !b.value,
+            _ => false,
+        };
+        valid
+            && decode_boolean_record(
+                in schema.as_bytes(),
+                range,
+                in "{}".as_bytes(),
+                budget(),
+                2,
+                512
+            )
+                == Option::None
+    }
+    fn test_object_property_count_constraints() -> bool {
+        let schema = "{\"type\":\"object\",\"properties\":{\"flag\":{\"type\":\"boolean\"}},\"minProperties\":1,\"maxProperties\":2}";
+        let range = SourceRange { start: 0, end: schema.len() };
+        decode_boolean_record(in schema.as_bytes(), range, in "{}".as_bytes(), budget(), 1, 256)
+            == Option::None
+            && decode_boolean_record(
+                in schema.as_bytes(),
+                range,
+                in "{\"flag\":false}".as_bytes(),
+                budget(),
+                1,
+                256
+            )
+                != Option::None
+            && decode_boolean_record(
+                in schema.as_bytes(),
+                range,
+                in "{\"flag\":false,\"x\":1}".as_bytes(),
+                budget(),
+                1,
+                256
+            )
+                != Option::None
+            && decode_boolean_record(
+                in schema.as_bytes(),
+                range,
+                in "{\"flag\":false,\"x\":1,\"y\":2}".as_bytes(),
+                budget(),
+                1,
+                256
+            )
+                == Option::None
+            && decode_boolean_record(
+                in schema.as_bytes(),
+                range,
+                in "{\"x\":1,\"\\u0078\":2}".as_bytes(),
+                budget(),
+                1,
+                256
+            )
+                == Option::None
+    }
+
+    fn test_rejects_unsupported_property_bound_values() -> bool {
+        let negative = "{\"type\":\"object\",\"properties\":{},\"minProperties\":-1}";
+        let overflow = "{\"type\":\"object\",\"properties\":{},\"maxProperties\":18446744073709551616}";
+        let a = SourceRange { start: 0, end: negative.len() };
+        let b = SourceRange { start: 0, end: overflow.len() };
+        decode_boolean_record(in negative.as_bytes(), a, in "{}".as_bytes(), budget(), 0, 256)
+            == Option::None
+            && decode_boolean_record(
+                in overflow.as_bytes(),
+                b,
+                in "{}".as_bytes(),
+                budget(),
+                0,
+                256
+            )
+                == Option::None
+    }
+
+    fn test_additional_properties_policy() -> bool {
+        let closed = "{\"type\":\"object\",\"properties\":{\"active\":{\"type\":\"boolean\"}},\"additionalProperties\":false}";
+        let open = "{\"type\":\"object\",\"properties\":{\"active\":{\"type\":\"boolean\"}},\"additionalProperties\":true}";
+        let unsupported = "{\"type\":\"object\",\"properties\":{\"active\":{\"type\":\"boolean\"}},\"additionalProperties\":{\"type\":\"boolean\"}}";
+        let known = "{\"\\u0061ctive\":true}";
+        let extra = "{\"active\":true,\"extra\":false}";
+        let closed_range = SourceRange { start: 0, end: closed.len() };
+        let open_range = SourceRange { start: 0, end: open.len() };
+        let unsupported_range = SourceRange { start: 0, end: unsupported.len() };
+        decode_boolean_record(
+            in closed.as_bytes(),
+            closed_range,
+            in known.as_bytes(),
+            budget(),
+            1,
+            256
+        )
+            != Option::None
+            && decode_boolean_record(
+                in closed.as_bytes(),
+                closed_range,
+                in extra.as_bytes(),
+                budget(),
+                1,
+                256
+            )
+                == Option::None
+            && decode_boolean_record(
+                in open.as_bytes(),
+                open_range,
+                in extra.as_bytes(),
+                budget(),
+                1,
+                256
+            )
+                != Option::None
+            && decode_boolean_record(
+                in unsupported.as_bytes(),
+                unsupported_range,
+                in known.as_bytes(),
+                budget(),
+                1,
+                256
+            )
+                == Option::None
+    }
     fn budget() -> JsonBudget {
         JsonBudget {
             max_input_bytes: 2048,
@@ -191,12 +495,12 @@ test {
         }
     }
 
-    fn test_rejects_missing_required_wrong_type_and_constraints() -> bool {
+    fn test_rejects_missing_required_wrong_type_and_violated_const() -> bool {
         let schema = "{\"type\":\"object\",\"properties\":{\"active\":{\"type\":\"boolean\"}},\"required\":[\"active\"]}";
         let constrained = "{\"type\":\"object\",\"properties\":{\"active\":{\"type\":\"boolean\",\"const\":true}}}";
         let missing = "{}";
         let wrong = "{\"active\":null}";
-        let good = "{\"active\":true}";
+        let wrong_const = "{\"active\":false}";
         let range = SourceRange { start: 0, end: schema.len() };
         let constrained_range = SourceRange { start: 0, end: constrained.len() };
         decode_boolean_record(in schema.as_bytes(), range, in missing.as_bytes(), budget(), 1, 256)
@@ -213,7 +517,50 @@ test {
             && decode_boolean_record(
                 in constrained.as_bytes(),
                 constrained_range,
-                in good.as_bytes(),
+                in wrong_const.as_bytes(),
+                budget(),
+                1,
+                256
+            )
+                == Option::None
+    }
+
+    fn test_boolean_constraints_and_optional_presence() -> bool {
+        let schema = "{\"type\":\"object\",\"properties\":{\"active\":{\"enum\":[true,false],\"const\":true,\"type\":\"boolean\"}}}";
+        let invalid = "{\"type\":\"object\",\"properties\":{\"active\":{\"type\":\"boolean\",\"enum\":[true,true]}}}";
+        let range = SourceRange { start: 0, end: schema.len() };
+        let invalid_range = SourceRange { start: 0, end: invalid.len() };
+        decode_boolean_record(
+            in schema.as_bytes(),
+            range,
+            in "{\"active\":true}".as_bytes(),
+            budget(),
+            1,
+            256
+        )
+            != Option::None
+            && decode_boolean_record(
+                in schema.as_bytes(),
+                range,
+                in "{\"active\":false}".as_bytes(),
+                budget(),
+                1,
+                256
+            )
+                == Option::None
+            && decode_boolean_record(
+                in schema.as_bytes(),
+                range,
+                in "{}".as_bytes(),
+                budget(),
+                1,
+                256
+            )
+                != Option::None
+            && decode_boolean_record(
+                in invalid.as_bytes(),
+                invalid_range,
+                in "{}".as_bytes(),
                 budget(),
                 1,
                 256

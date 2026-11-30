@@ -1,7 +1,7 @@
 use @vesper/serde::{Kind, Limits, doc_new};
 use @vesper/serde::index::{tok};
 use self::{JsonBudget, SourceRange, parsed, lookup_checked, decoded_string};
-use self::schema_emit::{emit_record, required_property};
+use self::schema_emit::{emit_record, emit_patch_record, required_property, nullable_boolean_type};
 
 const ROOT: u64 = 0;
 const DECIMAL_BASE: u64 = 10;
@@ -72,14 +72,37 @@ pub fn emit_typed_decoder(
     max_fields: u64,
     max_output_bytes: u64
 ) -> Option[ChunkSeq[u8]] {
-    let declaration = match emit_record(
-        in input,
-        schema,
-        in record_name,
-        budget,
-        max_fields,
-        max_output_bytes
-    ) {
+    emit_decoder(in input, schema, in record_name, budget, max_fields, max_output_bytes, false)
+}
+
+// Emit a JSON Merge Patch decoder that preserves omitted, null, and boolean
+// values. The same bounded schema validator checks the complete input object.
+pub fn emit_typed_patch_decoder(
+    in input: Slice[u8],
+    schema: SourceRange,
+    in record_name: Slice[u8],
+    budget: JsonBudget,
+    max_fields: u64,
+    max_output_bytes: u64
+) -> Option[ChunkSeq[u8]] {
+    emit_decoder(in input, schema, in record_name, budget, max_fields, max_output_bytes, true)
+}
+
+fn emit_decoder(
+    in input: Slice[u8],
+    schema: SourceRange,
+    in record_name: Slice[u8],
+    budget: JsonBudget,
+    max_fields: u64,
+    max_output_bytes: u64,
+    patch: bool
+) -> Option[ChunkSeq[u8]] {
+    let declaration = match if patch {
+        emit_patch_record(in input, schema, in record_name, budget, max_fields, max_output_bytes)
+    } else {
+        emit_record(in input, schema, in record_name, budget, max_fields, max_output_bytes)
+    }
+    {
         Option::Some(value) => value,
         Option::None => return Option::None,
     };
@@ -189,20 +212,52 @@ pub fn emit_typed_decoder(
             Option::Some(value) => value,
             Option::None => return Option::None,
         };
+        let nullable = match nullable_boolean_type(
+            in doc,
+            in input[schema.start..schema.end],
+            wrapping_add(index, 1),
+            budget
+        ) {
+            Option::Some(value) => value,
+            Option::None => return Option::None,
+        };
         output.extend(in "        field_".as_bytes());
         output.extend(in name.as_slice());
         output.extend(in ": ".as_bytes());
-        if !is_required {
+        if nullable && patch {
+            output.extend(in "if !v".as_bytes());
+            put_decimal(inout output, ordinal);
+            output.extend(in ".present { PatchField::Omitted } else if v".as_bytes());
+            put_decimal(inout output, ordinal);
+            output.extend(
+                in ".is_null { PatchField::ClearNull } else { PatchField::Set(v".as_bytes()
+            );
+            put_decimal(inout output, ordinal);
+            output.extend(in ".value) }".as_bytes());
+        } else if nullable {
+            if !is_required {
+                output.extend(in "if v".as_bytes());
+                put_decimal(inout output, ordinal);
+                output.extend(in ".present { Option::Some(".as_bytes());
+            }
+            output.extend(in "if v".as_bytes());
+            put_decimal(inout output, ordinal);
+            output.extend(in ".is_null { Option::None } else { Option::Some(v".as_bytes());
+            put_decimal(inout output, ordinal);
+            output.extend(in ".value) }".as_bytes());
+            if !is_required {
+                output.extend(in ") } else { Option::None }".as_bytes());
+            }
+        } else if !is_required {
             output.extend(in "if v".as_bytes());
             put_decimal(inout output, ordinal);
             output.extend(in ".present { Option::Some(v".as_bytes());
+            put_decimal(inout output, ordinal);
+            output.extend(in ".value) } else { Option::None }".as_bytes());
         } else {
             output.extend(in "v".as_bytes());
-        }
-        put_decimal(inout output, ordinal);
-        output.extend(in ".value".as_bytes());
-        if !is_required {
-            output.extend(in ") } else { Option::None }".as_bytes());
+            put_decimal(inout output, ordinal);
+            output.extend(in ".value".as_bytes());
         }
         output.extend(in ",\n".as_bytes());
         if output.len() > max_output_bytes {
@@ -219,6 +274,73 @@ pub fn emit_typed_decoder(
 }
 
 test {
+    fn test_typed_patch_decoder_emits_three_states() -> bool {
+        let schema = "{\"type\":\"object\",\"properties\":{\"flag\":{\"type\":[\"boolean\",\"null\"]}},\"additionalProperties\":false}";
+        let range = SourceRange { start: 0, end: schema.len() };
+        let output = match emit_typed_patch_decoder(
+            in schema.as_bytes(),
+            range,
+            in "R".as_bytes(),
+            budget(),
+            1,
+            8192
+        ) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        includes(in output.as_slice(), in "field_flag: PatchField[bool]".as_bytes())
+            && includes(
+                in output.as_slice(),
+                in "if !v0.present { PatchField::Omitted } else if v0.is_null { PatchField::ClearNull } else { PatchField::Set(v0.value) }"
+                    .as_bytes()
+            )
+            && emit_typed_patch_decoder(
+                in schema.as_bytes(),
+                range,
+                in "R".as_bytes(),
+                budget(),
+                1,
+                1
+            )
+                == Option::None
+    }
+    fn includes(in text: Slice[u8], in piece: Slice[u8]) -> bool {
+        if piece.len() > text.len() {
+            return false;
+        }
+        for index in 0..wrapping_add(wrapping_sub(text.len(), piece.len()), 1) {
+            if text[index..wrapping_add(index, piece.len())].eq(in piece) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn test_nullable_typed_decoder() -> bool {
+        let schema = "{\"type\":\"object\",\"properties\":{\"required\":{\"type\":[\"boolean\",\"null\"]},\"optional\":{\"type\":[\"null\",\"boolean\"]}},\"required\":[\"required\"]}";
+        let range = SourceRange { start: 0, end: schema.len() };
+        let output = match emit_typed_decoder(
+            in schema.as_bytes(),
+            range,
+            in "R".as_bytes(),
+            budget(),
+            2,
+            8192
+        ) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        includes(
+            in output.as_slice(),
+            in "field_required: if v0.is_null { Option::None } else { Option::Some(v0.value) }"
+                .as_bytes()
+        )
+            && includes(
+                in output.as_slice(),
+                in "field_optional: if v1.present { Option::Some(if v1.is_null { Option::None } else { Option::Some(v1.value) }) } else { Option::None }"
+                    .as_bytes()
+            )
+    }
     fn budget() -> JsonBudget {
         JsonBudget {
             max_input_bytes: 2048,
