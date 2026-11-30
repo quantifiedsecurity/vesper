@@ -1,0 +1,163 @@
+"""Exercise contracts through the packaged Vesper CLI."""
+
+load("./lib/process.axl", "capture", "check", "command", "exit_code", "root_path", "scratch_dir")
+
+_CLI_TARGET = "//:cli_wasm"
+_CLI_ARTIFACT = "bazel-bin/vesper-cli.wasm"
+_NATIVE_SCHEMA = "vesper.native-verification/1"
+_VERIFIED = "verified"
+_REFUTED = "refuted"
+_POSTCONDITION = "E0701"
+_INVARIANT = "E0702"
+
+_BINARY_SEARCH = """use @vesper-std/verify::{Int, Seq, LogicalView, forall, old, assert_by, ghost_calc};
+
+@logic(open)
+pub fn is_sorted(in s: Seq[u64]) -> bool {
+    forall(|i: Int, j: Int|
+        #[trigger(s[i], s[j])]
+        (0 <= i && i < j && j < s.len()) ==> s[i] <= s[j]
+    )
+}
+
+@proof
+fn sorted_prefix_lemma(in s: Seq[u64], k: Int)
+    requires is_sorted(s) && 0 <= k && k <= s.len()
+    ensures  is_sorted(s.subseq(0, k))
+    decreases k
+{}
+
+pub fn binary_search(in table: Slice[u64], target: u64) -> Option[u64]
+    requires is_sorted(table.view())
+    ensures match result {
+        Option::Some(idx) => idx.view() < table.view().len() && table.view()[idx.view()] == target,
+        Option::None      => forall(|k: Int| #[trigger(table.view()[k])]
+                                 0 <= k && k < table.view().len() ==> table.view()[k] != target),
+    }
+{
+    let mut lo: u64 = 0;
+    let mut hi: u64 = table.len();
+
+    while lo < hi
+        invariant lo <= hi && hi <= table.len()
+        invariant forall(|k: Int| #[trigger(table.view()[k])]
+            0 <= k && k < lo.view() ==> table.view()[k] < target)
+        invariant forall(|k: Int| #[trigger(table.view()[k])]
+            hi.view() <= k && k < table.view().len() ==> target < table.view()[k])
+        decreases hi.view() - lo.view()
+    {
+        let mid = lo + (hi - lo) / 2;
+        let v = table[mid];
+        if v < target {
+            lo = mid + 1;
+        } else if v > target {
+            hi = mid;
+        } else {
+            return Option::Some(mid);
+        }
+    };
+    Option::None
+}
+"""
+
+_TRANSFER = """pub copy struct Account {pub balance:u64,pub id:u64}
+pub copy struct InsufficientFunds {}
+pub fn transfer_checked(inout src: Account, inout dst: Account, amount: u64) -> Unit
+    eff [Fail[InsufficientFunds]]
+    requires src.balance.view() + dst.balance.view() <= u64::MAX.view()
+    ensures  src.balance.view() == old(src.balance).view() - amount.view()
+    ensures  dst.balance.view() == old(dst.balance).view() + amount.view()
+    ensures  src.id == old(src.id) && dst.id == old(dst.id)
+    try_ensures Fail[InsufficientFunds](_) =>
+        src == old(src) && dst == old(dst)
+{
+    if src.balance < amount {
+        Fail::raise(InsufficientFunds {});
+    }
+    src.balance = src.balance - amount;
+    dst.balance = dst.balance + amount;
+}
+"""
+_TRANSFER_FAILURE = "try_ensures Fail[InsufficientFunds](_) =>\n        src == old(src) && dst == old(dst)"
+
+_LOOP_MUTANT = """copy struct Pair {a:bool,b:bool}
+impl Invariant for Pair {
+    @logic fn invariant(in self)->bool {self.a==self.b}
+}
+fn clear(inout p:Pair) {
+    while p.a {p.a=false;};
+    p.b=false;
+}
+"""
+
+_WORD_STABILITY = """fn masked(x:u8)->u8
+    ensures result==(x & 15)
+{
+    x & 15
+}
+"""
+
+def _outcome(ctx, binary, artifact, directory, name, source, expected, diagnostic = "", marker = "", stable = False):
+    ctx.std.fs.write(directory + "/" + name, source)
+    args = [
+        "run",
+        "--allow-precompiled",
+        "--dir", directory + "::.",
+        "--dir", directory + "/home::/audit-home",
+        "--env", "HOME=/audit-home",
+        "--argv0", "vesper",
+        artifact,
+        "verify", name, "--json",
+    ]
+    if stable:
+        args.append("--check-stability")
+    result = command(ctx, binary, args, directory).stdout("piped").stderr("piped").spawn().wait_with_output()
+    allowed_codes = [0, 1] if expected == _REFUTED else [0]
+    if exit_code(result.status) not in allowed_codes:
+        ctx.std.io.stderr.write(result.stderr)
+        ctx.std.process.exit(1, "Could not run verifier for " + name)
+    report = json.decode(result.stdout)
+    if report.get("schema") != _NATIVE_SCHEMA or report.get("status") != expected:
+        ctx.std.io.stderr.write(result.stdout)
+        ctx.std.process.exit(1, "Unexpected verification outcome for " + name)
+    if diagnostic:
+        start = source.find(marker)
+        if start < 0 or report.get("code") != diagnostic or report.get("start") != start or report.get("end") != start + len(marker):
+            ctx.std.io.stderr.write(result.stdout)
+            ctx.std.process.exit(1, "Unexpected diagnostic code or span for " + name)
+    ctx.std.io.stdout.write(name + " " + expected + "\n")
+
+def _verify_native_source(ctx: TaskContext) -> int:
+    root = ctx.std.env.aspect_root_dir()
+    argv = ctx.args.tool_args
+    if len(argv) > 1:
+        ctx.std.process.exit(2, "usage: aspect ci verify-native-source -- [VESPER_CLI_WASM]")
+    if argv:
+        artifact = root_path(ctx.std.env.current_dir(), argv[0])
+    else:
+        bazel = ctx.std.process.which("bazel") or ctx.std.process.which("bazelisk")
+        if not bazel:
+            ctx.std.process.exit(1, "Could not find Bazel to build " + _CLI_TARGET)
+        check(ctx, bazel, ["build", "--jobs=1", _CLI_TARGET], root)
+        artifact = root_path(root, _CLI_ARTIFACT)
+    binary = capture(ctx, ctx.std.env.current_exe(), ["bootstrap", "stage2", "--", "which"], root).strip()
+    directory = scratch_dir(ctx, "vesper-native-verification-")
+    ctx.std.fs.create_dir_all(directory + "/home")
+    packaged = directory + "/vesper-cli.cwasm"
+    check(ctx, binary, ["compile", artifact, "-o", packaged], directory)
+
+    _outcome(ctx, binary, packaged, directory, "binary_search.ves", _BINARY_SEARCH, _VERIFIED)
+    _outcome(ctx, binary, packaged, directory, "transfer.ves", _TRANSFER, _VERIFIED)
+    changed = _TRANSFER.replace("        Fail::raise", "        src.id = amount;\n        Fail::raise")
+    _outcome(ctx, binary, packaged, directory, "transfer_mutant.ves", changed, _REFUTED, _POSTCONDITION, _TRANSFER_FAILURE)
+    _outcome(ctx, binary, packaged, directory, "loop_mutant.ves", _LOOP_MUTANT, _REFUTED, _INVARIANT, "while")
+    _outcome(ctx, binary, packaged, directory, "masked.ves", _WORD_STABILITY, _VERIFIED, stable = True)
+    return 0
+
+verify_native_source = task(
+    kind = "verify-native-source",
+    group = ["ci"],
+    summary = "Check source verification through the packaged Vesper CLI",
+    implementation = _verify_native_source,
+    args = {"tool_args": args.trailing_var_args(description = "An optional prebuilt vesper-cli.wasm path.")},
+)
