@@ -52,7 +52,7 @@ impl Default for FastLogHistogram {
 impl FastLogHistogram {
     pub const FOOTPRINT_BYTES: usize = core::mem::size_of::<Self>();
     pub fn bucket_index(value: u64) -> usize {
-        crate::port::no_overflow(crate::port::bucket_index(value))
+        crate::port::bucket_index(value)
     }
     pub fn bin_range(index: usize) -> Option<BinRange> {
         crate::port::no_overflow(crate::port::bin_range(index))
@@ -63,19 +63,13 @@ impl FastLogHistogram {
         value: u64,
         span_id: core::num::NonZeroU64,
     ) -> Result<(), HistogramError> {
-        match crate::port::histogram_record(
+        crate::port::histogram_record(
             &mut self.buckets,
             &mut self.exemplars,
             &mut self.stats,
             value,
             span_id.get(),
-        ) {
-            Ok(()) => Ok(()),
-            Err(crate::port::HistogramRecordError::HistogramError(e)) => Err(e),
-            Err(crate::port::HistogramRecordError::ArithOverflow(e)) => {
-                crate::port::no_overflow(Err(e))
-            }
-        }
+        )
     }
     /// Exact sum of all recorded values.
     pub const fn sum(&self) -> u128 {

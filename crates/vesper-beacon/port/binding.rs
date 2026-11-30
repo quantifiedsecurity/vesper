@@ -614,7 +614,7 @@ unsafe extern "C" {
     fn vesper_beacon_seq_free(seq: i64) -> i64;
     fn vesper_beacon_live_allocations() -> i64;
     fn vesper_beacon_bin_range(result: *mut u64, index: i64, fail: *mut u64) -> i64;
-    fn vesper_beacon_bucket_index(value: i64, fail: *mut u64) -> i64;
+    fn vesper_beacon_bucket_index(value: i64) -> i64;
     fn vesper_beacon_exp_bucket_index(v: i64, scale: i64, fail: *mut u64) -> i64;
     fn vesper_beacon_exp_record(counts: *mut u64, st: *mut u64, value: i64, fail: *mut u64) -> i64;
     fn vesper_beacon_format_traceparent(context: *mut u64, out: *mut u64) -> i64;
@@ -659,17 +659,12 @@ pub fn bin_range(index: usize) -> Result<Option<crate::port::BinRange>, vesper_p
 }
 
 /// Calls `bucket_index` of the Vesper library `beacon` (`vesper_beacon_bucket_index`).
-pub fn bucket_index(value: u64) -> Result<usize, vesper_port_abi::ArithOverflow> {
-    let mut fail = [0u64; 2];
+pub fn bucket_index(value: u64) -> usize {
     // SAFETY: `vesper_beacon_bucket_index` has exactly this signature in the export ABI; every
     // pointer is a live, writable buffer of the size the ABI requires, and
     // every handle passed is owned or borrowed as its mode requires.
-    let raw = unsafe { vesper_beacon_bucket_index(value as i64, fail.as_mut_ptr()) };
-    match fail[0] {
-        0 => Ok(raw as usize),
-        1 => Err(<vesper_port_abi::ArithOverflow as Abi>::get(&fail[1..])),
-        status => panic!("invalid failure status {status} from vesper_beacon_bucket_index"),
-    }
+    let raw = unsafe { vesper_beacon_bucket_index(value as i64) };
+    raw as usize
 }
 
 /// Calls `exp_bucket_index` of the Vesper library `beacon` (`vesper_beacon_exp_bucket_index`).
@@ -711,7 +706,7 @@ pub fn format_traceparent(context: &repr::SpanContext, out: &mut [u8]) -> () {
 }
 
 /// Calls `histogram_record` of the Vesper library `beacon` (`vesper_beacon_histogram_record`).
-pub fn histogram_record(buckets: &mut [u64], exemplars: &mut [u64], stats: &mut repr::HistogramStats, value: u64, span_id: u64) -> Result<(), crate::port::HistogramRecordError> {
+pub fn histogram_record(buckets: &mut [u64], exemplars: &mut [u64], stats: &mut repr::HistogramStats, value: u64, span_id: u64) -> Result<(), crate::port::HistogramError> {
     let mut fail = [0u64; 3];
     // SAFETY: `vesper_beacon_histogram_record` has exactly this signature in the export ABI; every
     // pointer is a live, writable buffer of the size the ABI requires, and
@@ -719,8 +714,7 @@ pub fn histogram_record(buckets: &mut [u64], exemplars: &mut [u64], stats: &mut 
     let raw = vesper_port_abi::with_slice_mut(buckets, |view_buckets| vesper_port_abi::with_slice_mut(exemplars, |view_exemplars| unsafe { vesper_beacon_histogram_record(view_buckets, view_exemplars, (stats as *mut repr::HistogramStats).cast::<u64>(), value as i64, span_id as i64, fail.as_mut_ptr()) }));
     match fail[0] {
         0 => Ok({ let _ = raw; }),
-        1 => Err(crate::port::HistogramRecordError::HistogramError(<crate::port::HistogramError as Abi>::get(&fail[1..]))),
-        2 => Err(crate::port::HistogramRecordError::ArithOverflow(<vesper_port_abi::ArithOverflow as Abi>::get(&fail[1..]))),
+        1 => Err(<crate::port::HistogramError as Abi>::get(&fail[1..])),
         status => panic!("invalid failure status {status} from vesper_beacon_histogram_record"),
     }
 }

@@ -92,14 +92,6 @@ pub struct RingState {
     pub len: u64,
 }
 
-/// `histogram_record` raises a histogram error or (never, for any input)
-/// an arithmetic overflow.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum HistogramRecordError {
-    HistogramError(HistogramError),
-    ArithOverflow(ArithOverflow),
-}
-
 /// The same union for `exp_record`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ExpRecordError {
