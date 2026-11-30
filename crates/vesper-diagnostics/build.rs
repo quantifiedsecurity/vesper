@@ -27,8 +27,8 @@ const EDITS: &[(&str, &str, &str)] = &[
     // The prepare checks: the source's line count is not charged.
     (
         "prepare",
-        "    bound(line_count(in t), caps.max_lines, Res::Lines);",
-        "    bound(1, caps.max_lines, Res::Lines);",
+        "    bound(line_count(in t), caps.max_lines, Res::ResLines);",
+        "    bound(1, caps.max_lines, Res::ResLines);",
     ),
     // The LSP JSON: a 4-byte char counts one UTF-16 unit.
     (

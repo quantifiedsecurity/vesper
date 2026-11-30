@@ -32,32 +32,32 @@ impl Abi for crate::port::Failure {
             crate::port::Failure::SpanLimits => {
                 out[0] = 0;
             }
-            crate::port::Failure::Budget(f0) => {
+            crate::port::Failure::FailBudget(f0) => {
                 out[0] = 1;
                 Abi::put(f0, &mut out[1..]);
             }
-            crate::port::Failure::ReversedRange => {
+            crate::port::Failure::FailReversedRange => {
                 out[0] = 2;
             }
-            crate::port::Failure::ByteOutOfBounds => {
+            crate::port::Failure::FailByteOutOfBounds => {
                 out[0] = 3;
             }
-            crate::port::Failure::Utf8Boundary => {
+            crate::port::Failure::FailUtf8Boundary => {
                 out[0] = 4;
             }
-            crate::port::Failure::LineEndingInterior => {
+            crate::port::Failure::FailLineEndingInterior => {
                 out[0] = 5;
             }
-            crate::port::Failure::InvalidDiagnostic => {
+            crate::port::Failure::FailInvalidDiagnostic => {
                 out[0] = 6;
             }
-            crate::port::Failure::InvalidLimits => {
+            crate::port::Failure::FailInvalidLimits => {
                 out[0] = 7;
             }
             crate::port::Failure::Name => {
                 out[0] = 8;
             }
-            crate::port::Failure::Output => {
+            crate::port::Failure::FailOutput => {
                 out[0] = 9;
             }
             crate::port::Failure::UnsupportedLineEnding => {
@@ -68,15 +68,15 @@ impl Abi for crate::port::Failure {
     fn get(words: &[u64]) -> Self {
         match words[0] {
             0 => crate::port::Failure::SpanLimits,
-            1 => crate::port::Failure::Budget(Abi::get(&words[1..])),
-            2 => crate::port::Failure::ReversedRange,
-            3 => crate::port::Failure::ByteOutOfBounds,
-            4 => crate::port::Failure::Utf8Boundary,
-            5 => crate::port::Failure::LineEndingInterior,
-            6 => crate::port::Failure::InvalidDiagnostic,
-            7 => crate::port::Failure::InvalidLimits,
+            1 => crate::port::Failure::FailBudget(Abi::get(&words[1..])),
+            2 => crate::port::Failure::FailReversedRange,
+            3 => crate::port::Failure::FailByteOutOfBounds,
+            4 => crate::port::Failure::FailUtf8Boundary,
+            5 => crate::port::Failure::FailLineEndingInterior,
+            6 => crate::port::Failure::FailInvalidDiagnostic,
+            7 => crate::port::Failure::FailInvalidLimits,
             8 => crate::port::Failure::Name,
-            9 => crate::port::Failure::Output,
+            9 => crate::port::Failure::FailOutput,
             10 => crate::port::Failure::UnsupportedLineEnding,
             tag => panic!("invalid Failure tag {tag} from Vesper"),
         }
@@ -87,50 +87,50 @@ impl Abi for crate::port::Res {
     const WORDS: usize = 1;
     fn put(&self, out: &mut [u64]) {
         match self {
-            crate::port::Res::Source => {
+            crate::port::Res::ResSource => {
                 out[0] = 0;
             }
-            crate::port::Res::Lines => {
+            crate::port::Res::ResLines => {
                 out[0] = 1;
             }
-            crate::port::Res::Metadata => {
+            crate::port::Res::ResMetadata => {
                 out[0] = 2;
             }
-            crate::port::Res::Work => {
+            crate::port::Res::ResWork => {
                 out[0] = 3;
             }
-            crate::port::Res::Edits => {
+            crate::port::Res::ResEdits => {
                 out[0] = 4;
             }
-            crate::port::Res::Output => {
+            crate::port::Res::ResOutput => {
                 out[0] = 5;
             }
-            crate::port::Res::Diagnostics => {
+            crate::port::Res::ResDiagnostics => {
                 out[0] = 6;
             }
-            crate::port::Res::Labels => {
+            crate::port::Res::ResLabels => {
                 out[0] = 7;
             }
-            crate::port::Res::Fixes => {
+            crate::port::Res::ResFixes => {
                 out[0] = 8;
             }
-            crate::port::Res::Text => {
+            crate::port::Res::ResText => {
                 out[0] = 9;
             }
         }
     }
     fn get(words: &[u64]) -> Self {
         match words[0] {
-            0 => crate::port::Res::Source,
-            1 => crate::port::Res::Lines,
-            2 => crate::port::Res::Metadata,
-            3 => crate::port::Res::Work,
-            4 => crate::port::Res::Edits,
-            5 => crate::port::Res::Output,
-            6 => crate::port::Res::Diagnostics,
-            7 => crate::port::Res::Labels,
-            8 => crate::port::Res::Fixes,
-            9 => crate::port::Res::Text,
+            0 => crate::port::Res::ResSource,
+            1 => crate::port::Res::ResLines,
+            2 => crate::port::Res::ResMetadata,
+            3 => crate::port::Res::ResWork,
+            4 => crate::port::Res::ResEdits,
+            5 => crate::port::Res::ResOutput,
+            6 => crate::port::Res::ResDiagnostics,
+            7 => crate::port::Res::ResLabels,
+            8 => crate::port::Res::ResFixes,
+            9 => crate::port::Res::ResText,
             tag => panic!("invalid Res tag {tag} from Vesper"),
         }
     }
