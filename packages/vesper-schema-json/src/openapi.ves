@@ -1,4 +1,4 @@
-use @vesper/serde::{Kind, Limits, doc_new, string_equals};
+use @vesper/serde::{Kind, Limits, doc_new, string_equals, string_decode};
 use @vesper/serde::index::{tok};
 use self::{
     JsonBudget, Family, SourceRange, classify, parsed, lookup, lookup_checked, decoded_string
@@ -166,6 +166,11 @@ pub fn response_statuses(
             Option::Some(value) => value,
             Option::None => return Option::None,
         };
+        for existing in result.as_slice() {
+            if existing.pattern == pattern {
+                return Option::None;
+            }
+        }
         match value.kind {
             Kind::Object => {},
             _ => return Option::None,
@@ -193,6 +198,124 @@ pub fn response_statuses(
         return Option::None;
     }
     Option::Some(result)
+}
+
+// Compare JSON string tokens after unescaping, so spelling differences such
+// as `a` and `\u0061` cannot change an operation's identity.
+fn same_string(in a: Slice[u8], left: SourceRange, in b: Slice[u8], right: SourceRange) -> bool {
+    let right_start = wrapping_add(right.start, 1);
+    let right_end = wrapping_sub(right.end, 1);
+    let mut decoded = ChunkSeq::new[u8]();
+    decoded.resize(wrapping_sub(right_end, right_start), 0);
+    let written = string_decode(in b[right_start..right_end], inout decoded[0..decoded.len()]);
+    decoded.truncate(written);
+    string_equals(
+        in a[wrapping_add(left.start, 1)..wrapping_sub(left.end, 1)],
+        in decoded.as_slice()
+    )
+}
+
+fn same_route(in a: Slice[u8], left: Operation, in b: Slice[u8], right: Operation) -> bool {
+    left.method == right.method && same_string(in a, left.path, in b, right.path)
+}
+
+// Conservatively audit whether each existing operation keeps its declared
+// response keys. This is not a complete compatibility check: response bodies,
+// security, parameters, and unsupported references require separate checks.
+pub fn preserves_declared_responses(
+    in old_input: Slice[u8],
+    in new_input: Slice[u8],
+    budget: JsonBudget,
+    max_paths: u64,
+    max_members: u64,
+    max_operations: u64,
+    max_responses: u64
+) -> bool {
+    let old = match operations(in old_input, budget, max_paths, max_members, max_operations) {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    let new = match operations(in new_input, budget, max_paths, max_members, max_operations) {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    for candidate in new.as_slice() {
+        if response_statuses(in new_input, candidate.responses, budget, max_responses)
+            == Option::None
+        {
+            return false;
+        }
+        let mut matches: u64 = 0;
+        for item in new.as_slice() {
+            if same_route(in new_input, candidate, in new_input, item) {
+                matches = wrapping_add(matches, 1);
+            }
+        }
+        if matches != 1 {
+            return false;
+        }
+    }
+    for operation in old.as_slice() {
+        let previous = match response_statuses(
+            in old_input,
+            operation.responses,
+            budget,
+            max_responses
+        ) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let mut old_matches: u64 = 0;
+        for item in old.as_slice() {
+            if same_route(in old_input, operation, in old_input, item) {
+                old_matches = wrapping_add(old_matches, 1);
+            }
+        }
+        if old_matches != 1 {
+            return false;
+        }
+        let mut matched = false;
+        for candidate in new.as_slice() {
+            if same_route(in old_input, operation, in new_input, candidate) {
+                if matched
+                    || !same_string(
+                        in old_input,
+                        operation.operation_id,
+                        in new_input,
+                        candidate.operation_id
+                    )
+                {
+                    return false;
+                }
+                let current = match response_statuses(
+                    in new_input,
+                    candidate.responses,
+                    budget,
+                    max_responses
+                ) {
+                    Option::Some(value) => value,
+                    Option::None => return false,
+                };
+                for status in previous.as_slice() {
+                    let mut found = false;
+                    for item in current.as_slice() {
+                        if status.pattern == item.pattern {
+                            found = true;
+                            break;
+                        }
+                    }
+                    if !found {
+                        return false;
+                    }
+                }
+                matched = true;
+            }
+        }
+        if !matched {
+            return false;
+        }
+    }
+    true
 }
 
 // OpenAPI gives an explicit response precedence over a class wildcard and a
@@ -391,6 +514,74 @@ pub fn operations(
 }
 
 test {
+    fn test_response_audit_preserves_keys_and_decoded_identity() -> bool {
+        let old = "{\"openapi\":\"3.1.0\",\"paths\":{\"/a\":{\"get\":{\"operationId\":\"read\",\"responses\":{\"200\":{},\"2XX\":{},\"default\":{}}}}}}";
+        let compatible = "{\"openapi\":\"3.1.0\",\"paths\":{\"/\\u0061\":{\"get\":{\"operationId\":\"r\\u0065ad\",\"responses\":{\"default\":{},\"2XX\":{},\"201\":{},\"200\":{}}}}}}";
+        let removed = "{\"openapi\":\"3.1.0\",\"paths\":{\"/a\":{\"get\":{\"operationId\":\"read\",\"responses\":{\"200\":{},\"default\":{}}}}}}";
+        let renamed = "{\"openapi\":\"3.1.0\",\"paths\":{\"/a\":{\"get\":{\"operationId\":\"fetch\",\"responses\":{\"200\":{},\"2XX\":{},\"default\":{}}}}}}";
+        preserves_declared_responses(
+            in old.as_bytes(),
+            in compatible.as_bytes(),
+            budget(),
+            2,
+            2,
+            2,
+            4
+        )
+            && !preserves_declared_responses(
+                in old.as_bytes(),
+                in removed.as_bytes(),
+                budget(),
+                2,
+                2,
+                2,
+                4
+            )
+            && !preserves_declared_responses(
+                in old.as_bytes(),
+                in renamed.as_bytes(),
+                budget(),
+                2,
+                2,
+                2,
+                4
+            )
+    }
+
+    fn test_rejects_duplicate_response_keys_after_unescaping() -> bool {
+        let input = "{\"200\":{},\"\\u003200\":{}}";
+        response_statuses(
+            in input.as_bytes(),
+            SourceRange { start: 0, end: input.len() },
+            budget(),
+            2
+        )
+            == Option::None
+    }
+
+    fn test_response_audit_rejects_ambiguous_routes() -> bool {
+        let old = "{\"openapi\":\"3.1.0\",\"paths\":{\"/a\":{\"get\":{\"operationId\":\"read\",\"responses\":{\"200\":{}}}}}}";
+        let ambiguous = "{\"openapi\":\"3.1.0\",\"paths\":{\"/a\":{\"get\":{\"operationId\":\"read\",\"responses\":{\"200\":{}}}},\"/\\u0061\":{\"get\":{\"operationId\":\"other\",\"responses\":{\"200\":{}}}}}}";
+        !preserves_declared_responses(
+            in old.as_bytes(),
+            in ambiguous.as_bytes(),
+            budget(),
+            2,
+            2,
+            2,
+            2
+        )
+            && !preserves_declared_responses(
+                in ambiguous.as_bytes(),
+                in old.as_bytes(),
+                budget(),
+                2,
+                2,
+                2,
+                2
+            )
+    }
+
     fn budget() -> JsonBudget {
         JsonBudget {
             max_input_bytes: 2048,
