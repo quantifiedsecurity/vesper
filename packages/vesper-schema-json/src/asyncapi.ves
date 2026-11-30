@@ -1,4 +1,4 @@
-use @vesper/serde::{Doc, Kind, Limits, doc_new};
+use @vesper/serde::{Doc, Kind, Limits, doc_new, string_equals};
 use @vesper/serde::index::{tok};
 use self::{
     JsonBudget, Family, SourceRange, classify, parsed, lookup, lookup_checked, decoded_string,
@@ -6,6 +6,14 @@ use self::{
 };
 
 const ROOT: u64 = 0;
+const REFERENCE_OBJECT_TOKENS: u64 = 3;
+
+fn same_name(in input: Slice[u8], existing: SourceRange, in decoded: Slice[u8]) -> bool {
+    string_equals(
+        in input[wrapping_add(existing.start, 1)..wrapping_sub(existing.end, 1)],
+        in decoded
+    )
+}
 
 pub copy enum AsyncAction {
     Send,
@@ -93,6 +101,19 @@ pub fn channel_messages(
             return Option::None;
         }
         let name = tok(in doc.tokens, index);
+        let decoded_name = match decoded_string(
+            in doc,
+            in input[channel.start..channel.end],
+            index
+        ) {
+            Option::Some(value) => value,
+            Option::None => return Option::None,
+        };
+        for prior in result.as_slice() {
+            if same_name(in input, prior.name, in decoded_name.as_slice()) {
+                return Option::None;
+            }
+        }
         let value_index = wrapping_add(index, 1);
         let value = tok(in doc.tokens, value_index);
         match value.kind {
@@ -180,6 +201,15 @@ fn read_channels(
             return Option::None;
         }
         let name = tok(in doc.tokens, index);
+        let decoded_name = match decoded_string(in doc, in input, index) {
+            Option::Some(value) => value,
+            Option::None => return Option::None,
+        };
+        for prior in result.as_slice() {
+            if same_name(in input, prior.name, in decoded_name.as_slice()) {
+                return Option::None;
+            }
+        }
         let value_index = wrapping_add(index, 1);
         let value = tok(in doc.tokens, value_index);
         match value.kind {
@@ -314,6 +344,15 @@ pub fn operations(
             return Option::None;
         }
         let name = tok(in doc.tokens, index);
+        let decoded_name = match decoded_string(in doc, in input, index) {
+            Option::Some(value) => value,
+            Option::None => return Option::None,
+        };
+        for prior in result.as_slice() {
+            if same_name(in input, prior.operation_name, in decoded_name.as_slice()) {
+                return Option::None;
+            }
+        }
         let operation_index = wrapping_add(index, 1);
         let operation = tok(in doc.tokens, operation_index);
         match operation.kind {
@@ -377,6 +416,9 @@ pub fn operations(
             Kind::Object => {},
             _ => return Option::None,
         }
+        if channel_ref.next != wrapping_add(channel_ref_index, REFERENCE_OBJECT_TOKENS) {
+            return Option::None;
+        }
         let ref_index = match lookup(
             in doc,
             in input,
@@ -423,6 +465,26 @@ pub fn operations(
 }
 
 test {
+    fn test_rejects_channel_reference_siblings() -> bool {
+        let input = "{\"asyncapi\":\"3.0.0\",\"channels\":{\"a\":{}},\"operations\":{\"x\":{\"action\":\"send\",\"channel\":{\"$ref\":\"#/channels/a\",\"description\":\"ignored\"}}}}";
+        operations(in input.as_bytes(), budget(), 1, 1, 64, 4) == Option::None
+    }
+
+    fn test_rejects_duplicate_decoded_names() -> bool {
+        let channel = "{\"asyncapi\":\"3.0.0\",\"channels\":{\"a\":{},\"\\u0061\":{}}}";
+        let message = "{\"messages\":{\"m\":{},\"\\u006d\":{}}}";
+        let operation = "{\"asyncapi\":\"3.0.0\",\"channels\":{\"a\":{}},\"operations\":{\"x\":{\"action\":\"send\",\"channel\":{\"$ref\":\"#/channels/a\"}},\"\\u0078\":{\"action\":\"receive\",\"channel\":{\"$ref\":\"#/channels/a\"}}}}";
+        channels(in channel.as_bytes(), budget(), 2) == Option::None
+            && channel_messages(
+                in message.as_bytes(),
+                SourceRange { start: 0, end: message.len() },
+                budget(),
+                2
+            )
+                == Option::None
+            && operations(in operation.as_bytes(), budget(), 1, 2, 64, 4) == Option::None
+    }
+
     fn budget() -> JsonBudget {
         JsonBudget {
             max_input_bytes: 2048,
