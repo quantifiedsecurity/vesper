@@ -1,0 +1,159 @@
+use @vesper-std/graph::{GraphIndex, graph_builder};
+use @vesper-std/graph::scc::{scc};
+
+pub copy struct MessageReference {
+    pub parent: u32,
+    pub child: u32,
+}
+
+// An edge slot is its zero-based link index plus one. Zero ends a list.
+const END_OF_EDGES: u64 = 0;
+
+copy struct Link {
+    child: u32,
+    next: u64,
+}
+
+struct RetainedEdges {
+    heads: ChunkSeq[u64],
+    links: ChunkSeq[Link],
+    visited: ChunkSeq[u64],
+    pending: ChunkSeq[u32],
+}
+
+fn reaches(
+    inout retained: RetainedEdges,
+    start: u32,
+    target: u32,
+    search: u64,
+    inout work: u64
+) -> Option[bool] {
+    if start == target {
+        return Option::Some(true);
+    }
+    retained.pending.push(start);
+    retained.visited.try_set(widen_u64(start), search);
+    while retained.pending.len() > 0 {
+        let node = match retained.pending.pop() {
+            Option::Some(value) => value,
+            Option::None => return Option::None,
+        };
+        let mut slot = match retained.heads.try_get(widen_u64(node)) {
+            Option::Some(value) => value,
+            Option::None => return Option::None,
+        };
+        while slot != END_OF_EDGES {
+            if work == 0 {
+                return Option::None;
+            }
+            work = wrapping_sub(work, 1);
+            let link = match retained.links.try_get(wrapping_sub(slot, 1)) {
+                Option::Some(value) => value,
+                Option::None => return Option::None,
+            };
+            if link.child == target {
+                retained.pending.resize(0, 0);
+                return Option::Some(true);
+            }
+            let child = widen_u64(link.child);
+            if retained.visited.try_get(child) != Option::Some(search) {
+                retained.visited.try_set(child, search);
+                retained.pending.push(link.child);
+            }
+            slot = link.next;
+        }
+    }
+    Option::Some(false)
+}
+
+// Return the indices of fields that need boxing to break value recursion.
+// Pass only inline message references, in canonical descriptor order.
+// Cross-component references cannot form cycles and are never boxed. Inside
+// each SCC, keep an edge if it preserves acyclicity. Each excluded edge
+// would close a cycle even by itself, so the result is inclusion-minimal.
+// The work budget charges input nodes and edges and each search edge visit.
+pub fn box_recursive_fields(
+    message_count: u32,
+    in references: Slice[MessageReference],
+    max_work: u64
+) -> Option[ChunkSeq[u64]] {
+    let nodes = widen_u64(message_count);
+    if message_count == GraphIndex::Missing
+        || nodes > max_work
+        || references.len() > wrapping_sub(max_work, nodes)
+    {
+        return Option::None;
+    }
+    let mut builder = graph_builder(message_count);
+    for edge in references {
+        if !builder.add_edge(edge.parent, edge.child) {
+            return Option::None;
+        }
+    }
+    let graph = builder.build();
+    let components = scc(in graph);
+    let mut retained = RetainedEdges {
+        heads: ChunkSeq::new[u64](),
+        links: ChunkSeq::new[Link](),
+        visited: ChunkSeq::new[u64](),
+        pending: ChunkSeq::new[u32](),
+    };
+    retained.heads.resize(nodes, END_OF_EDGES);
+    retained.visited.resize(nodes, 0);
+    let mut boxed = ChunkSeq::new[u64]();
+    let mut work = wrapping_sub(wrapping_sub(max_work, nodes), references.len());
+    let mut index: u64 = 0;
+    for edge in references {
+        if components.component(edge.parent) == components.component(edge.child) {
+            match reaches(
+                inout retained,
+                edge.child,
+                edge.parent,
+                wrapping_add(index, 1),
+                inout work
+            ) {
+                Option::Some(true) => boxed.push(index),
+                Option::Some(false) => {
+                    let parent = widen_u64(edge.parent);
+                    let next = match retained.heads.try_get(parent) {
+                        Option::Some(value) => value,
+                        Option::None => return Option::None,
+                    };
+                    retained.links.push(Link { child: edge.child, next: next });
+                    retained.heads.try_set(parent, retained.links.len());
+                },
+                Option::None => return Option::None,
+            }
+        }
+        index = wrapping_add(index, 1);
+    }
+    Option::Some(boxed)
+}
+
+test {
+    fn test_boxes_only_cycle_closing_fields() -> bool {
+        let mut edges = ChunkSeq::new[MessageReference]();
+        edges.push(MessageReference { parent: 0, child: 1 });
+        edges.push(MessageReference { parent: 1, child: 2 });
+        edges.push(MessageReference { parent: 2, child: 0 });
+        edges.push(MessageReference { parent: 2, child: 3 });
+        edges.push(MessageReference { parent: 3, child: 3 });
+        edges.push(MessageReference { parent: 0, child: 1 });
+        match box_recursive_fields(5, in edges.as_slice(), 32) {
+            Option::Some(boxed) =>
+                boxed.len() == 2
+                    && boxed.try_get(0) == Option::Some(2)
+                    && boxed.try_get(1) == Option::Some(4),
+            Option::None => false,
+        }
+    }
+
+    fn test_invalid_reference_and_search_budget() -> bool {
+        let mut edges = ChunkSeq::new[MessageReference]();
+        edges.push(MessageReference { parent: 0, child: 1 });
+        edges.push(MessageReference { parent: 1, child: 0 });
+        box_recursive_fields(1, in edges.as_slice(), 8) == Option::None
+            && box_recursive_fields(2, in edges.as_slice(), 4) == Option::None
+            && box_recursive_fields(2, in edges.as_slice(), 5) != Option::None
+    }
+}
