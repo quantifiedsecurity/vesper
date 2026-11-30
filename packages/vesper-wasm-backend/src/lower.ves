@@ -357,6 +357,8 @@ pub copy struct Cell {
     cell: u32,
     root: u32,
     path: u64,
+    // Wasm local holding the evaluated array index, or NONE32.
+    index_local: u32,
 }
 
 pub struct L {
@@ -1783,6 +1785,18 @@ impl L {
         self.write_name(root, updated);
     }
 
+    fn shallow_aggregate_copy(inout self, base: u32, slots: u64) -> u32 eff [Fail[WErr]] {
+        let dst = self.alloc_block(wrapping_mul(8, slots));
+        for i in 0..slots {
+            let offset = wrapping_mul(8, i);
+            self.cur_fn.code.get(dst);
+            self.cur_fn.code.addr();
+            self.load(base, offset);
+            self.cur_fn.code.store(offset);
+        }
+        dst
+    }
+
     fn cow(
         inout self,
         base: u32,
@@ -1793,13 +1807,7 @@ impl L {
     ) -> u32 eff [Fail[WErr]] {
         let n = self.ctx.slots(ty);
         let (off, field_ty) = self.ctx.field(ty, u32_at(in segs, seg_index));
-        let dst = self.alloc_block(wrapping_mul(8, n));
-        for i in 0..n {
-            self.cur_fn.code.get(dst);
-            self.cur_fn.code.addr();
-            self.load(base, wrapping_mul(8, i));
-            self.cur_fn.code.store(wrapping_mul(8, i));
-        }
+        let dst = self.shallow_aggregate_copy(base, n);
         let inner = if inc(seg_index) == segs.len() {
             value
         } else {
@@ -3506,6 +3514,40 @@ impl L {
         (passes, tys)
     }
 
+    fn indexed_argument(
+        inout self,
+        value: u64,
+        inout cells: ChunkSeq[Cell]
+    ) -> Option[u32] eff [Fail[WErr]] {
+        let info = self.cur_fn.info;
+        let row = self.ctx.ir.place_definition(info, value);
+        if row == 0 {
+            return Option::None;
+        }
+        let indexed = self.ctx.ir.program.inst(w(wrapping_sub(row, 1)));
+        if indexed.op != Op::Index {
+            return Option::None;
+        }
+        let base = self.ctx.ir.word(indexed.a);
+        let row = self.ctx.ir.place_definition(info, base);
+        if row == 0 {
+            return Option::None;
+        }
+        let read = self.ctx.ir.program.inst(w(wrapping_sub(row, 1)));
+        if read.op != Op::Read {
+            return Option::None;
+        }
+        let root = n32(self.ctx.ir.word(read.a));
+        // The argument's Index instruction has already checked this index.
+        let index = self.value(self.ctx.ir.word(inc(indexed.a)));
+        let path = self.ctx.ir.word(inc(read.a));
+        let val = self.value(value);
+        let cell = self.alloc_block(8);
+        self.store(cell, 0, val);
+        cells.push(Cell { cell: cell, root: root, path: path, index_local: index });
+        Option::Some(cell)
+    }
+
     // `call_args` of the arguments at `ops[at]` (n, n x (pass, value,
     // root, path)): values, or cells for `inout` places.
     fn call_args(
@@ -3550,6 +3592,10 @@ impl L {
                 continue;
             }
             if root == 0 {
+                if let Option::Some(cell) = self.indexed_argument(vid, inout cells) {
+                    r#out.push(cell);
+                    continue;
+                }
                 // A temporary view (`inout s.as_slice_mut()`, `inout
                 // s[a..b]`): its elements are written in place, so the cell
                 // needs no writeback.
@@ -3579,7 +3625,7 @@ impl L {
             let cell = self.alloc_block(8);
             self.store(cell, 0, val);
             r#out.push(cell);
-            cells.push(Cell { cell: cell, root: root_sym, path: path });
+            cells.push(Cell { cell: cell, root: root_sym, path: path, index_local: NONE32 });
         }
         r#out
     }
@@ -3592,7 +3638,15 @@ impl L {
                     self.load(cell.cell, 0);
                     self.cur_fn.code.set(val);
                     let segs = self.path_names(cell.path);
-                    self.write_place(cell.root, in segs, val);
+                    if cell.index_local == NONE32 {
+                        self.write_place(cell.root, in segs, val);
+                    } else {
+                        let (base, ty) = self.read_place(cell.root, in segs);
+                        let slots = self.ctx.slots(ty);
+                        let copy = self.shallow_aggregate_copy(base, slots);
+                        self.elem_store(copy, cell.index_local, 8, val);
+                        self.write_place(cell.root, in segs, copy);
+                    }
                 },
                 Option::None => {},
             }
@@ -3880,7 +3934,7 @@ impl L {
             let cell = self.alloc_block(8);
             self.store(cell, 0, val);
             r#out.push(cell);
-            cells.push(Cell { cell: cell, root: root_sym, path: path });
+            cells.push(Cell { cell: cell, root: root_sym, path: path, index_local: NONE32 });
         }
         r#out
     }

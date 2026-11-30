@@ -5,7 +5,7 @@
 // the facts the backend reads from closure and handler expressions (the
 // pool keeps those expressions on the Rust side).
 
-use @vesper/place-ir::codes::{Lit, Pat};
+use @vesper/place-ir::codes::{Lit, Op, Pat};
 use @vesper/check-data::util::{add, inc, n32, u32_at, u64_at, w};
 use @vesper/check-data::world::{set_by_symbol};
 use @vesper/check-data::input::{Ctx, Reader};
@@ -852,6 +852,8 @@ pub struct Ir {
     fn_params: ChunkSeq[IrParam],
     fn_locals: ChunkSeq[IrLocal],
     value_tys: ChunkSeq[u32],
+    // Aligned with value_tys. A read or index instruction's row plus one.
+    place_defs: ChunkSeq[u32],
     // symbol -> function index + 1
     by_name: ChunkSeq[u32],
 }
@@ -867,6 +869,7 @@ pub fn ir_new(sink program: Program) -> Ir {
         fn_params: ChunkSeq::new[IrParam](),
         fn_locals: ChunkSeq::new[IrLocal](),
         value_tys: ChunkSeq::new[u32](),
+        place_defs: ChunkSeq::new[u32](),
         by_name: ChunkSeq::new[u32](),
     };
     for fn_index in 0..ir.program.fns.len() {
@@ -904,6 +907,16 @@ pub fn ir_new(sink program: Program) -> Ir {
         let value_start = ir.value_tys.len();
         for i in 0..top {
             ir.value_tys.push(NONE32);
+            ir.place_defs.push(0);
+        }
+        for block in row.b0..add(row.b0, row.bc) {
+            let b = ir.program.block(block);
+            for at in b.i0..add(b.i0, b.ic) {
+                let inst = ir.program.inst(at);
+                if (inst.op == Op::Read || inst.op == Op::Index) && w(inst.dest) < top {
+                    let _ = ir.place_defs.try_set(add(value_start, w(inst.dest)), n32(inc(at)));
+                }
+            }
         }
         for i in 0..n_values {
             let value = op_at(in ir.program, add(pos, wrapping_mul(i, 2)));
@@ -980,6 +993,14 @@ impl Ir {
             return NONE32;
         }
         u32_at(in self.value_tys, add(func.value_start, value))
+    }
+
+    // Indexed arguments can recover the place from their existing SSA definitions.
+    pub fn place_definition(in self, func: FnInfo, value: u64) -> u32 {
+        if value >= func.value_count {
+            return 0;
+        }
+        u32_at(in self.place_defs, add(func.value_start, value))
     }
 
     // The type of local `name` of function `func`, or NONE32.

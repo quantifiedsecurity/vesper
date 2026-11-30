@@ -1164,6 +1164,47 @@ fn main() -> u64 {
         let error =
             build(&compiler, &dir, "overlapping-fixed-array-element", &invalid).unwrap_err();
         assert!(error.contains("E0301"), "{error}");
+
+        let dynamic = r#"
+copy struct Board { data: [u64; 2] }
+const START: Board = Board { data: [40, 11] };
+fn index(inout visits: u64) -> u64 {
+    visits = visits +% 1;
+    0
+}
+fn aborting(inout value: u64) eff [Fail[RuntimeError]] {
+    value = value +% 1;
+    Fail::raise(RuntimeError::IndexOutOfBounds)
+}
+fn main() -> u64 {
+    let mut local = START;
+    let mut visits = 0u64;
+    handle Fail[RuntimeError] in {
+        aborting(inout local.data[index(inout visits)]);
+    } with {
+        raise(_) => (),
+    };
+    if START.data[0] == 40 && local.data[1] == 11 { local.data[0] +% visits } else { 0 }
+}
+"#;
+        for (name, source, expected) in [
+            ("dynamic-index-writeback", dynamic.to_owned(), 42),
+            (
+                "dynamic-index-bounds",
+                dynamic.replace(
+                    "    0
+}", "    2
+}",
+                ),
+                41,
+            ),
+        ] {
+            let component = build(&compiler, &dir, name, &source).unwrap();
+            assert_eq!(
+                support::run(&component, &support::Ctx::default()).unwrap(),
+                expected
+            );
+        }
     });
 }
 
