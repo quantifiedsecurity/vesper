@@ -253,8 +253,14 @@ pub model Selected: Score for Point {
     type Out = u64;
     fn score(in self) -> u64 { self.n *% 2 }
 }
-pub trait Read { fn read(in self) -> u64; }
-impl Read for Point { fn read(in self) -> u64 { self.n } }
+pub trait Read {
+    fn read(in self) -> u64;
+    fn bump(inout self);
+}
+impl Read for Point {
+    fn read(in self) -> u64 { self.n }
+    fn bump(inout self) { self.n = self.n +% 1; }
+}
 "#;
         std::fs::write(package.join("src/left.ves"), module).unwrap();
         std::fs::write(package.join("src/right.ves"), module).unwrap();
@@ -266,8 +272,9 @@ impl Read for Point { fn read(in self) -> u64 { self.n } }
 
         let boxed = source.replace(
             "left_value(a) +% right_value",
-            r#"let boxed: Box[dyn rhs::Read] = Box::new[dyn self::right::Read](b);
-    if boxed.read() == 11 { left_value(a) +% right_value } else { 0 }"#,
+            r#"let mut boxed: Box[dyn rhs::Read] = Box::new[dyn self::right::Read](b);
+    boxed.bump();
+    if boxed.read() == 12 { left_value(a) +% right_value } else { 0 }"#,
         );
         std::fs::write(package.join("src/lib.ves"), boxed).unwrap();
         let error = build_compiler_package_probe(&compiler, &dir).unwrap_err();
@@ -750,6 +757,28 @@ fn main() -> u64 {
             assert!(error.contains(diagnostic), "{error}");
         }
         let component = build(&compiler, &dir, "required", required).unwrap();
+        assert_eq!(
+            support::run(&component, &support::Ctx::default()).unwrap(),
+            42
+        );
+
+        let regional_indirect = r#"
+fn main() -> u64 {
+    region r(cap = 8) {
+        let callback: copy fn(inout u64) = |inout x| { x = x +% 1; };
+        let mut value = 41u64;
+        callback(inout value);
+        value
+    }
+}
+"#;
+        let missing = regional_indirect.replace("callback(inout value)", "callback(value)");
+        let error = build(&compiler, &dir, "region-indirect-missing", &missing).unwrap_err();
+        assert!(
+            error.contains("E0314 mutating argument needs inout"),
+            "{error}"
+        );
+        let component = build(&compiler, &dir, "region-indirect", regional_indirect).unwrap();
         assert_eq!(
             support::run(&component, &support::Ctx::default()).unwrap(),
             42
