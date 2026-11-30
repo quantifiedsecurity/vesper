@@ -1,9 +1,11 @@
-use self::plan::{Span};
-use self::paths::{normalized_relative};
+use self::plan::{Plan, Span};
+use self::paths::{normalized_relative, valid_module_mount};
 
 const VESPER_SUFFIX: Str = ".ves";
 const MAP_SUFFIX: Str = ".ves.map";
 const MAP_TRAILER: Str = ".map";
+const ROOT_SOURCE: Str = "mod.ves";
+const MODULE_SEPARATOR: Str = "::";
 const SLASH: u8 = 47;
 const ASCII_SPACE: u8 = 32;
 const ASCII_DELETE: u8 = 127;
@@ -15,6 +17,18 @@ pub copy struct OutputFile {
     // Span indexes the caller's path buffer; byte_len is the declared size.
     pub path: Span,
     pub byte_len: u64,
+}
+
+pub copy struct OutputModule {
+    // name indexes OutputModules.names. File paths index the input path buffer.
+    pub name: Span,
+    pub source: OutputFile,
+    pub source_map: Option[OutputFile],
+}
+
+pub struct OutputModules {
+    pub names: ChunkSeq[u8],
+    pub modules: ChunkSeq[OutputModule],
 }
 
 copy enum OutputKind {
@@ -144,7 +158,130 @@ pub fn valid_output_files(
     true
 }
 
+fn append_module_name(
+    inout names: ChunkSeq[u8],
+    in mount: Slice[u8],
+    in path: Slice[u8],
+    max_module_bytes: u64
+) -> Option[Span] {
+    let start = names.len();
+    if start > max_module_bytes || mount.len() > wrapping_sub(max_module_bytes, start) {
+        return Option::None;
+    }
+    names.extend(in mount);
+    if !path.eq(in ROOT_SOURCE.as_bytes()) {
+        let stem = path[0..wrapping_sub(path.len(), VESPER_SUFFIX.len())];
+        let separator = MODULE_SEPARATOR.as_bytes();
+        let mut available = wrapping_sub(max_module_bytes, names.len());
+        if separator.len() > available {
+            return Option::None;
+        }
+        names.extend(in separator);
+        available = wrapping_sub(available, separator.len());
+        for byte in stem {
+            if byte == SLASH {
+                if separator.len() > available {
+                    return Option::None;
+                }
+                names.extend(in separator);
+                available = wrapping_sub(available, separator.len());
+            } else {
+                if available == 0 {
+                    return Option::None;
+                }
+                names.push(byte);
+                available = wrapping_sub(available, 1);
+            }
+        }
+    }
+    let end = names.len();
+    if !valid_module_mount(in names[start..end]) {
+        return Option::None;
+    }
+    Option::Some(Span { start: start, end: end })
+}
+
+fn find_source_map(
+    in paths: Slice[u8],
+    in files: Slice[OutputFile],
+    in source: Slice[u8]
+) -> Option[OutputFile] {
+    for file in files {
+        let path = paths[file.path.start..file.path.end];
+        if path.len() >= source.len()
+            && path[0..source.len()].eq(in source)
+            && path[source.len()..path.len()].eq(in MAP_TRAILER.as_bytes())
+        {
+            return Option::Some(file);
+        }
+    }
+    Option::None
+}
+
+// Map an output inventory under one manifest step's generated mount. The
+// root mod.ves names the mount itself; other files follow relative module paths.
+// Names omit the self:: qualifier. The caller still verifies file contents,
+// name resolution against handwritten modules, and declaration capabilities.
+pub fn plan_output_modules(
+    in plan: Plan,
+    step_index: u64,
+    in paths: Slice[u8],
+    in files: Slice[OutputFile],
+    max_path_bytes: u64,
+    max_files: u64,
+    max_module_bytes: u64
+) -> Option[OutputModules] {
+    let step = match plan.steps.try_get(step_index) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    if step.module.start > step.module.end
+        || step.module.end > plan.text.len()
+        || !valid_output_files(in paths, in files, max_path_bytes, max_files, step.max_output_bytes)
+    {
+        return Option::None;
+    }
+    let mount = plan.text[step.module.start..step.module.end];
+    if !valid_module_mount(in mount) {
+        return Option::None;
+    }
+    let mut result = OutputModules {
+        names: ChunkSeq::new[u8](),
+        modules: ChunkSeq::new[OutputModule]()
+    };
+    let mut root_found = false;
+    for file in files {
+        let path = paths[file.path.start..file.path.end];
+        if kind(in path) != Option::Some(OutputKind::VesperSource) {
+            continue;
+        }
+        let name = match append_module_name(
+            inout result.names,
+            in mount,
+            in path,
+            max_module_bytes
+        ) {
+            Option::Some(value) => value,
+            Option::None => return Option::None,
+        };
+        if path.eq(in ROOT_SOURCE.as_bytes()) {
+            root_found = true;
+        }
+        result.modules.push(OutputModule {
+            name: name,
+            source: file,
+            source_map: find_source_map(in paths, in files, in path),
+        });
+    }
+    if !root_found {
+        return Option::None;
+    }
+    Option::Some(result)
+}
+
 test {
+    use self::plan::{read_plan};
+
     fn add(
         inout paths: ChunkSeq[u8],
         inout files: ChunkSeq[OutputFile],
@@ -154,6 +291,81 @@ test {
         let start = paths.len();
         paths.extend(in name);
         files.push(OutputFile { path: Span { start: start, end: paths.len() }, byte_len: size });
+    }
+
+    fn manifest() -> Option[Plan] {
+        let source = "[package]\ncapability_ceiling=[]\n[build-dependencies]\n\"@v/p\"={version=\"1\",wasm_step=true}\n[[codegen]]\nname=\"wire\"\nplugin=\"@v/p\"\nentry=\"e\"\nmount_module=\"gen::wire\"\nfuel_limit=1\nmax_output_bytes=8\ninputs=[{host=\"a\",guest=\"/in/a\"}]\nsources=[\"/in/a/x\"]\nemits_effects=[]\n";
+        read_plan(in source.as_bytes(), 512, 1, 4, 512)
+    }
+
+    fn test_plans_root_nested_module_and_map() -> bool {
+        let plan = match manifest() {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let mut paths = ChunkSeq::new[u8]();
+        let mut files = ChunkSeq::new[OutputFile]();
+        add(inout paths, inout files, in "mod.ves.map".as_bytes(), 2);
+        add(inout paths, inout files, in "nested/types2.ves".as_bytes(), 3);
+        add(inout paths, inout files, in "mod.ves".as_bytes(), 3);
+        let resolved = match plan_output_modules(
+            in plan,
+            0,
+            in paths.as_slice(),
+            in files.as_slice(),
+            64,
+            3,
+            34
+        ) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let nested = match resolved.modules.try_get(0) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let root = match resolved.modules.try_get(1) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        resolved.modules.len() == 2
+            && resolved
+                .names[nested.name.start..nested.name.end]
+                .eq(in "gen::wire::nested::types2".as_bytes())
+            && resolved.names[root.name.start..root.name.end].eq(in "gen::wire".as_bytes())
+            && Option::Some(nested.source) == files.try_get(1)
+            && nested.source_map == Option::None
+            && Option::Some(root.source) == files.try_get(2)
+            && root.source_map == files.try_get(0)
+            && plan_output_modules(in plan, 0, in paths.as_slice(), in files.as_slice(), 64, 3, 33)
+                == Option::None
+    }
+
+    fn test_rejects_unmountable_outputs() -> bool {
+        let plan = match manifest() {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let mut paths = ChunkSeq::new[u8]();
+        let mut files = ChunkSeq::new[OutputFile]();
+        add(inout paths, inout files, in "nested/types.ves".as_bytes(), 2);
+        if plan_output_modules(in plan, 0, in paths.as_slice(), in files.as_slice(), 64, 3, 64)
+            != Option::None
+        {
+            return false;
+        }
+        add(inout paths, inout files, in "mod.ves".as_bytes(), 7);
+        if plan_output_modules(in plan, 0, in paths.as_slice(), in files.as_slice(), 64, 3, 64)
+            != Option::None
+        {
+            return false;
+        }
+        paths.clear();
+        files.clear();
+        add(inout paths, inout files, in "mod.ves".as_bytes(), 2);
+        add(inout paths, inout files, in "nested/bad-name.ves".as_bytes(), 2);
+        plan_output_modules(in plan, 0, in paths.as_slice(), in files.as_slice(), 64, 3, 64)
+            == Option::None
     }
 
     fn test_accepts_source_and_matching_map() -> bool {
