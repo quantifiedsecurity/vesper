@@ -289,7 +289,9 @@ impl Plan {
         let (text, mut parsed) = if mixed_imports {
             forge::parse(expanded, m.sugar.tests, &mut m.sugar.audited)?
         } else {
-            crate::forge_frontend::parse_expanded_sugar(expanded, m.sugar.tests)?
+            let (text, parsed, _) =
+                crate::forge_frontend::parse_package_sugar(expanded, m.sugar.tests)?;
+            (text, parsed)
         };
         if mixed_imports {
             parsed.module.uses = m.parsed.uses.clone();
@@ -398,6 +400,11 @@ impl Loader<'_> {
                     && let Some(prepare) = prepare.as_deref_mut()
                 {
                     let mut prepared = prepare(&m.disk_path, &mut file.text)?;
+                    if !m.parsed.sugar_origins.is_empty() {
+                        // Test discovery may parse the prepared source before
+                        // its sugar-origin table is attached.
+                        prepared = parser::parse_expanded_package(&file.text, m.sugar.tests);
+                    }
                     if m.sugar.surface && prepared.module.uses.is_empty() {
                         prepared.module.uses = std::mem::take(&mut m.parsed.uses);
                     }

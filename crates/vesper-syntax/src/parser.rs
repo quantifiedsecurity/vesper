@@ -30,6 +30,8 @@ mod effect_aliases;
 mod macro_driver;
 mod surface_macro;
 pub use surface_macro::{SURFACE_MACRO_ARG, SURFACE_MACRO_CALL, SURFACE_MACRO_DECL};
+mod constant_values;
+pub use constant_values::{constant_values, local_constant_values};
 mod recovery_driver;
 mod scope;
 mod sugar_decl;
@@ -350,6 +352,12 @@ pub fn parse_for_compilation(source: &str, include_tests: bool) -> Parse {
     parse_module(source, include_tests, SyntaxMode::Compilation)
 }
 
+/// Keep names and patterns for the package resolver to interpret using
+/// the definition scopes of expanded sugar.
+pub fn parse_expanded_package(source: &str, include_tests: bool) -> Parse {
+    parse_module(source, include_tests, SyntaxMode::ExpandedPackage)
+}
+
 fn parse_module(source: &str, include_tests: bool, syntax: SyntaxMode) -> Parse {
     let limits = ParseLimits::default();
     match parse_module_profile(source, limits, include_tests, false, None, false, syntax) {
@@ -486,6 +494,7 @@ fn parse_module_profile(
     };
     let mut p = Parser {
         surface,
+        defer_constants: syntax == SyntaxMode::ExpandedPackage,
         template_scopes,
         group_ends,
         before_handler_in: false,
@@ -550,7 +559,9 @@ fn parse_module_profile(
         module = Module::default();
     }
     if !surface {
-        lower_const_uses(&mut module);
+        if syntax != SyntaxMode::ExpandedPackage {
+            lower_const_uses(&mut module);
+        }
         if !p.halted
             && !p.effect_aliases.is_empty()
             && let Err(diagnostic) =
@@ -591,13 +602,14 @@ enum BracketType {
 enum SyntaxMode {
     Lossless,
     Compilation,
+    ExpandedPackage,
 }
 
 struct SyntaxBuilder(Option<GreenNodeBuilder<'static>>);
 
 impl SyntaxBuilder {
     fn new(mode: SyntaxMode) -> Self {
-        Self((mode == SyntaxMode::Lossless).then(GreenNodeBuilder::new))
+        Self((mode != SyntaxMode::Compilation).then(GreenNodeBuilder::new))
     }
 
     fn start_node(&mut self, kind: SyntaxKind) {
@@ -638,6 +650,7 @@ impl SyntaxBuilder {
 
 struct Parser<'a> {
     surface: bool,
+    defer_constants: bool,
     template_scopes: bool,
     group_ends: Vec<usize>,
     before_handler_in: bool,
@@ -2017,18 +2030,22 @@ impl<'a> Parser<'a> {
             };
             // A value built from literals and earlier members by operators
             // is folded to its literal, so every use is free and a pattern.
-            let earlier_member = |n: &str| {
+            let earlier_member = |n: &str, _: &Span| {
+                if self.defer_constants {
+                    return None;
+                }
                 let member = n.strip_prefix(name)?.strip_prefix("::")?;
                 u64::try_from(*known.get(member)?).ok()
             };
-            let value = match fold_nonnegative_integer(&value, u64::MAX, u64::BITS, &earlier_member)
-            {
-                Some(n) => Expr {
-                    kind: ExprKind::Literal(Literal::Int(i128::from(n))),
-                    span: value.span.clone(),
-                },
-                None => value,
-            };
+            let value =
+                match fold_nonnegative_integer(&value, u64::MAX, u64::BITS, false, &earlier_member)
+                {
+                    Some(n) => Expr {
+                        kind: ExprKind::Literal(Literal::Int(i128::from(n))),
+                        span: value.span.clone(),
+                    },
+                    None => value,
+                };
             let n = int_value(&value);
             if let Some(n) = n {
                 known.insert(member.clone(), n);
@@ -4972,12 +4989,25 @@ fn fold_nonnegative_integer(
     e: &Expr,
     maximum: u64,
     width: u32,
-    name_value: &impl Fn(&str) -> Option<u64>,
+    wrapping: bool,
+    name_value: &impl Fn(&str, &Span) -> Option<u64>,
 ) -> Option<u64> {
-    let fold = |e: &Expr| fold_nonnegative_integer(e, maximum, width, name_value);
+    let fold = |e: &Expr| fold_nonnegative_integer(e, maximum, width, wrapping, name_value);
     let value = match &e.kind {
         ExprKind::Literal(Literal::Int(n)) => u64::try_from(*n).ok(),
-        ExprKind::Name(n) => name_value(n),
+        ExprKind::Name(n) => name_value(n, &e.span),
+        ExprKind::Call {
+            callee,
+            types,
+            args,
+        } if types.is_empty()
+            && args.is_empty()
+            && callee.span.is_empty()
+            && let ExprKind::Name(name) = &callee.kind
+            && name.starts_with(CONST_PREFIX) =>
+        {
+            name_value(name, &e.span)
+        }
         ExprKind::Block {
             statements,
             tail: Some(t),
@@ -4988,6 +5018,9 @@ fn fold_nonnegative_integer(
                 "+" => a.checked_add(b),
                 "-" => a.checked_sub(b),
                 "*" => a.checked_mul(b),
+                "+%" if wrapping => Some(a.wrapping_add(b) & (u64::MAX >> (u64::BITS - width))),
+                "-%" if wrapping => Some(a.wrapping_sub(b) & (u64::MAX >> (u64::BITS - width))),
+                "*%" if wrapping => Some(a.wrapping_mul(b) & (u64::MAX >> (u64::BITS - width))),
                 "/" => a.checked_div(b),
                 "%" => a.checked_rem(b),
                 "&" => Some(a & b),
@@ -5030,16 +5063,28 @@ fn int_value(e: &Expr) -> Option<i128> {
 /// The literal value of a module constant's function, for use in patterns.
 /// Includes checked nonnegative integer expressions on one-word kinds.
 pub fn const_literal(f: &Function) -> Option<Literal> {
+    const_literal_with(f, &|_, _| None)
+}
+
+fn const_literal_with(
+    f: &Function,
+    lookup: &impl Fn(&str, &Span) -> Option<u64>,
+) -> Option<Literal> {
     let body = f.body.as_ref()?;
     if let Some(n) = int_value(body) {
         return Some(Literal::Int(n));
     }
-    if let Some(kind) = vesper_core::numeric::IntegerKind::from_type(&f.result)
-        && !kind.wide()
-        && let Some(n) =
-            fold_nonnegative_integer(body, u64::try_from(kind.max()).ok()?, kind.bits(), &|_| {
-                None
-            })
+    // Untyped enum expressions use the early enum fold's nonnegative
+    // 64-bit arithmetic. Wrapping requires a declared representation.
+    let bounds = if f.result == Type::Infer {
+        Some((u64::MAX, u64::BITS, false))
+    } else {
+        vesper_core::numeric::IntegerKind::from_type(&f.result)
+            .filter(|kind| !kind.wide())
+            .and_then(|kind| Some((u64::try_from(kind.max()).ok()?, kind.bits(), true)))
+    };
+    if let Some((maximum, width, wrapping)) = bounds
+        && let Some(n) = fold_nonnegative_integer(body, maximum, width, wrapping, lookup)
     {
         return Some(Literal::Int(i128::from(n)));
     }
@@ -5188,6 +5233,7 @@ fn splat(value: Expr, n: usize, span: Span) -> ExprKind {
 /// literal constant into its literal, before a package loader renames the
 /// module's items. Returns whether the module declares a constant.
 pub fn lower_const_uses(module: &mut Module) -> bool {
+    let known = local_constant_values(&module.items);
     let consts = module
         .items
         .iter()
@@ -5196,7 +5242,7 @@ pub fn lower_const_uses(module: &mut Module) -> bool {
                 f.name[CONST_PREFIX.len()..].to_owned(),
                 ConstUse {
                     function: f.name.clone(),
-                    literal: const_literal(f),
+                    literal: known.get(&f.name).cloned(),
                     untyped: f.result == Type::Infer,
                 },
             )),
@@ -5206,8 +5252,42 @@ pub fn lower_const_uses(module: &mut Module) -> bool {
     if consts.is_empty() {
         return false;
     }
+    for item in &mut module.items {
+        if let Item::Function(f) = item
+            && let Some(literal) = known.get(&f.name)
+        {
+            fold_constant_body(f, literal);
+        }
+    }
     lower_const_names(module, &consts);
     true
+}
+
+/// Use the checked scalar result as the initializer's tail expression.
+pub fn fold_constant_body(f: &mut Function, literal: &Literal) {
+    let Some(body) = &mut f.body else { return };
+    let ExprKind::Block {
+        statements,
+        tail: Some(tail),
+    } = &mut body.kind
+    else {
+        return;
+    };
+    if statements.is_empty() && computed_constant(tail) {
+        tail.kind = ExprKind::Literal(literal.clone());
+    }
+}
+
+// A literal or its fixed-kind wrapper must still be checked as written.
+fn computed_constant(expr: &Expr) -> bool {
+    match &expr.kind {
+        ExprKind::Name(_) | ExprKind::Call { .. } | ExprKind::Binary(..) => true,
+        ExprKind::Block {
+            statements,
+            tail: Some(tail),
+        } if statements.is_empty() => computed_constant(tail),
+        _ => false,
+    }
 }
 
 /// One constant as [`lower_const_names`] rewrites its uses: its function,

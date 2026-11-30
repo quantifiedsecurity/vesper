@@ -6,11 +6,12 @@
 // Diagnostics carry file-local spans (the node's span before it shifts),
 // as in Rust.
 
+use @vesper/ast::lower::{fold_constant_body};
 use @vesper/ast::{
     Ast, Lit, AdtNode, ArgNode, AssocBindNode, AssocDeclNode, ClauseNode, ConfNode, EffectDeclNode,
     EffectNode, EffectsNode, ExprNode, FieldNode, FnNode, GenericNode, ImplNode, ParamNode, PatNode,
-    ListRef, LIT_INT, StmtNode, TraitNode, TraitRefNode, TypeAliasNode, TypeNode, VariantNode,
-    WhereNode, expr_at, list_at, list_len, lit_at, none as ast_none, pat_at, type_at,
+    ListRef, LIT_INT, LIT_UNRESOLVED, StmtNode, TraitNode, TraitRefNode, TypeAliasNode, TypeNode,
+    VariantNode, WhereNode, expr_at, list_at, list_len, lit_at, none as ast_none, pat_at, type_at,
     TYPE_INT_LITERAL, TYPE_NAMED, TYPE_TUPLE, TYPE_FUNCTION, TYPE_ROW, FUNCTION_PARAM_WORDS,
     FUNCTION_PARAM_TYPE, PAT_RANGE
 };
@@ -92,15 +93,48 @@ fn in_hole(in loader: St, region: u64, start: u32, end: u32) -> bool {
 // region that holds `start..end` outside its holes (the last of equally
 // long ones), when that module is another one; else `none()`.
 fn definition(in loader: St, start: u32, end: u32) -> u32 {
+    find_definition(
+        in loader,
+        loader.cur_module,
+        loader.cur_region_first,
+        loader.cur_region_count,
+        start,
+        end
+    )
+}
+
+pub fn constant_definition(in loader: St, module: u32, start: u32, end: u32) -> u32 {
+    match loader.sugar_row.get(module) {
+        Option::Some(row) =>
+            find_definition(
+                in loader,
+                module,
+                w(at32(in loader.srm_first, w(row))),
+                w(at32(in loader.srm_count, w(row))),
+                start,
+                end
+            ),
+        Option::None => none(),
+    }
+}
+
+fn find_definition(
+    in loader: St,
+    module: u32,
+    first: u64,
+    count: u64,
+    start: u32,
+    end: u32
+) -> u32 {
     let mut best = none();
     let mut best_len: u32 = 0;
-    let mut i = loader.cur_region_count;
+    let mut i = count;
     loop {
         if i == 0 {
             break;
         }
         i = wrapping_sub(i, 1);
-        let region = wrapping_add(loader.cur_region_first, i);
+        let region = wrapping_add(first, i);
         let region_start = at32(in loader.sr_start, region);
         let region_end = at32(in loader.sr_end, region);
         if region_start <= start && end <= region_end && !in_hole(in loader, region, start, end) {
@@ -115,11 +149,7 @@ fn definition(in loader: St, start: u32, end: u32) -> u32 {
         return none();
     }
     let author = at32(in loader.sr_author, w(best));
-    if author == loader.cur_module {
-        none()
-    } else {
-        author
-    }
+    if author == module { none() } else { author }
 }
 
 // Whether `name` starts with the module's fresh sugar prefix.
@@ -316,8 +346,12 @@ fn literal_of(in loader: St, inout ast: Ast, name: u32) -> u32 {
     match loader.lit_row.get(name) {
         Option::Some(row) => {
             let index = w(row);
+            let kind = at8(in loader.lit_kind, index);
+            if kind == LIT_UNRESOLVED {
+                return ast_none();
+            }
             let lit = Lit {
-                kind: at8(in loader.lit_kind, index),
+                kind: kind,
                 neg: at8(in loader.lit_neg, index) != 0,
                 bits: at64(in loader.lit_bits, index),
                 hi: at64(in loader.lit_hi, index)
@@ -559,18 +593,31 @@ fn generics(inout loader: St, in ast: Ast, list: u32) {
 // A constructor pattern's name (file-local span): a constant (own or
 // imported) names its function, and a field-less pattern of a literal
 // constant becomes the literal (kind 3). Kept out of `pattern`'s frame.
+fn constant_name(inout loader: St, name: u32, start: u32, end: u32) -> u32 {
+    let scope = definition(in loader, start, end);
+    let prefixed = const_of(inout loader, name);
+    if scope != none() {
+        let owned = sugar_name(inout loader, scope, prefixed, kind_value());
+        if owned == none() {
+            sugar_name(inout loader, scope, name, kind_value())
+        } else {
+            owned
+        }
+    } else {
+        match loader.names.get(prefixed) {
+            Option::Some(binding) => lo(binding),
+            Option::None => match loader.names.get(name) {
+                Option::Some(binding) => lo(binding),
+                Option::None => none(),
+            },
+        }
+    }
+}
+
 fn constructor_pattern(inout loader: St, inout ast: Ast, node: PatNode) -> PatNode {
     let mut result = node;
     let name = tr(inout loader, in ast, result.a);
-    let scope = definition(in loader, result.start, result.end);
-    let local = if scope != none() {
-        sugar_name(inout loader, scope, name, kind_value())
-    } else {
-        match loader.names.get(name) {
-            Option::Some(binding) => lo(binding),
-            Option::None => none(),
-        }
-    };
+    let local = constant_name(inout loader, name, result.start, result.end);
     let new_name = if local != none() && (const_flags(inout loader, local) & 2) != 0 {
         local
     } else {
@@ -714,7 +761,17 @@ fn name_expr(inout loader: St, inout ast: Ast, node: ExprNode) -> ExprNode {
     let mut result = node;
     let name = tr(inout loader, in ast, result.a);
     let written = (const_flags(inout loader, name) & 1) != 0;
-    let new_name = value_name(inout loader, name, result.start, result.end);
+    let first = sym_byte(in loader, name, 0);
+    let constant = if first >= b'A' && first <= b'Z' {
+        constant_name(inout loader, name, result.start, result.end)
+    } else {
+        none()
+    };
+    let new_name = if constant != none() && (const_flags(inout loader, constant) & 2) != 0 {
+        constant
+    } else {
+        value_name(inout loader, name, result.start, result.end)
+    };
     if new_name != name {
         result.a = back(inout loader, inout ast, new_name);
     }
@@ -1008,6 +1065,11 @@ pub fn item(inout loader: St, inout ast: Ast, kind: u8, node: u32) {
         let func = fn_at(in ast, node);
         let name = own_name(inout loader, inout ast, func.name);
         function(inout loader, inout ast, node, 0, name);
+        let resolved = tr(inout loader, in ast, name);
+        let literal = literal_of(in loader, inout ast, resolved);
+        if literal != ast_none() {
+            fold_constant_body(inout ast, func.body, literal);
+        }
     } else if kind == 3 {
         let mut decl = effect_decl_at(in ast, node);
         decl.name = own_name(inout loader, inout ast, decl.name);

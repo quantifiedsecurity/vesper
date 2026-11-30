@@ -361,3 +361,121 @@ fn main() -> u64 {
         "E0401",
     );
 }
+
+#[test]
+fn constant_dependencies_supply_patterns_and_array_types() {
+    differential(
+        "folded_dependencies",
+        "const RESULT: u64 = (BASE << 1) + EXTRA;
+const EXTRA: u64 = 2;
+const BASE: u64 = 20;
+const WIDTH: u64 = EXTRA;
+fn main() -> u64 {
+    let pair: [u64; WIDTH] = [20, 22];
+    let (a, b) = pair;
+    match a +% b { RESULT => RESULT, _ => 0 }
+}",
+        42,
+    );
+
+    let temp = Temp::new();
+    let dir = &temp.0;
+    fs::create_dir_all(dir.join("src")).unwrap();
+    fs::write(
+        dir.join("Loom.toml"),
+        "[package]\nname = \"@demo/const-dependencies\"\nversion = \"0.1.0\"\nedition = \"2026\"\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("src/main.ves"),
+        "use self::numbers as numbers;
+const RESULT: u64 = numbers::BITS + 6;
+const WIDTH: u64 = numbers::N;
+fn main() -> u64 {
+    let pair: [u64; WIDTH] = [20, 22];
+    let (a, b) = pair;
+    match a +% b { RESULT => RESULT, _ => 0 }
+}",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("src/numbers.ves"),
+        "use self::raw::VALUE as seed;
+pub const BITS: u64 = (seed << 5) | 4;
+pub const N: u64 = seed +% 1;
+",
+    )
+    .unwrap();
+    fs::write(dir.join("src/raw.ves"), "pub const VALUE: u64 = 1;").unwrap();
+    let assembled = vesper::packages::load(dir).unwrap();
+    assert!(assembled.ok(), "{:?}", assembled.diagnostics);
+    let checked = check::check(&assembled.module);
+    assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+    for optimize in [false, true] {
+        let mut runtime = Runtime::new(&checked.world);
+        runtime.optimize = optimize;
+        assert_eq!(runtime.run("main", vec![]).unwrap().to_string(), "42");
+        assert_eq!(
+            native::jit_with_options(&checked.world, "main", optimize)
+                .unwrap()
+                .to_string(),
+            "42"
+        );
+    }
+}
+
+#[test]
+fn constant_initializers_resolve_sugar_names_at_the_definition_site() {
+    let temp = Temp::new();
+    let dir = &temp.0;
+    fs::create_dir_all(dir.join("src")).unwrap();
+    fs::write(
+        dir.join("Loom.toml"),
+        "[package]\nname = \"@demo/constant-sugar\"\nversion = \"0.1.0\"\nedition = \"2026\"\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("src/main.ves"),
+        r#"use self::rules::builtin_limit;
+const LIMIT: u64 = 99;
+const INITIAL: u64 = builtin_limit {};
+const ANSWER: u64 = INITIAL + 35;
+enum Flags: _ { A = 1, B = Flags::A | 2, C }
+fn main() -> u64 {
+    match (42u64, 4u64) { (ANSWER, Flags::C) => ANSWER, _ => LIMIT }
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.join("src/rules.ves"),
+        r#"const LIMIT: u64 = 7;
+pub sugar builtin_limit: expr {
+    rule (builtin_limit $body:block) => { LIMIT }
+}
+"#,
+    )
+    .unwrap();
+    let assembled = vesper::packages::load(dir).unwrap();
+    assert!(assembled.ok(), "{:?}", assembled.diagnostics);
+    let checked = check::check(&assembled.module);
+    assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+    let mut runtime = Runtime::new(&checked.world);
+    assert_eq!(runtime.run("main", vec![]).unwrap().to_string(), "42");
+}
+
+#[test]
+fn constant_folding_keeps_declared_width_and_fixed_literal_kinds() {
+    differential(
+        "narrow_enum_wrap",
+        "enum Opcode: u8 { Wrapped = 255 +% 1, Next }
+fn main() -> u64 {
+    if Opcode::Next == 1 {
+        match 0u8 { Opcode::Wrapped => 42, _ => 0 }
+    } else { 0 }
+}",
+        42,
+    );
+    rejects("const X: u32 = b'a'; fn main() -> u32 { X }", "E0200");
+    rejects("const X: u8 = { 'a' }; fn main() -> u8 { X }", "E0200");
+}

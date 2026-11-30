@@ -1655,27 +1655,38 @@ impl Loader<'_> {
                 }
             }
         }
-        // The literal value of every constant that has one, by internal
-        // name: such a constant may be a match pattern in any module.
-        let mut literals: BTreeMap<String, Literal> = BTreeMap::new();
-        // Untyped value enum members (`enum E: _`): their uses are literals.
-        let mut untyped: BTreeSet<String> = BTreeSet::new();
+        // Fold literal constants by canonical declaration name before any
+        // type or pattern consumes them during module renaming.
+        let mut constants = BTreeMap::new();
+        let mut scopes = BTreeMap::new();
+        let mut untyped = BTreeSet::new();
         for (p, package) in packages.iter().enumerate() {
             for m in &package.modules {
                 for item in &m.parsed.items {
                     if let Item::Function(f) = item
                         && f.name.starts_with(CONST_PREFIX)
-                        && let Some(l) = crate::parser::const_literal(f)
                     {
                         let name = resolver.name_of(&(p, m.path.clone(), f.name.clone()));
                         if f.result == Type::Infer {
                             untyped.insert(name.clone());
                         }
-                        literals.insert(name, l);
+                        scopes.insert(name.clone(), (p, m));
+                        constants.insert(name, f.as_ref());
                     }
                 }
             }
         }
+        let literals = crate::parser::constant_values(&constants, |name, dependency, span| {
+            let (mut package, mut module) = scopes[name];
+            if let Some((p, path)) =
+                sugar_definition(&module.parsed.sugar_origins, &module.sugar, span)
+                && (*p != package || *path != module.path)
+            {
+                package = *p;
+                module = packages[package].modules.iter().find(|m| m.path == *path)?;
+            }
+            resolver.constant_dependency(package, module, dependency)
+        });
         let mut out = Module::default();
         // Variant and operation names stay global; record their owners.
         let mut globals: BTreeMap<String, (String, usize, Span)> = BTreeMap::new();
@@ -2516,6 +2527,66 @@ impl<'a> Resolver<'a> {
         }
         self.renamed = renamed;
     }
+    /// Resolve an initializer reference through the declaration's lexical
+    /// module. Ordinary package renaming still reports bad imports.
+    fn constant_dependency(
+        &self,
+        package: usize,
+        module: &ModuleSource,
+        written: &str,
+    ) -> Option<String> {
+        let name = written.strip_prefix(CONST_PREFIX).unwrap_or(written);
+        let local = format!("{CONST_PREFIX}{name}");
+        let module_key = (package, module.path.clone());
+        if self.tables[&module_key].items.contains_key(&local) {
+            return Some(self.name_of(&(package, module.path.clone(), local)));
+        }
+        if is_qualified(name)
+            || name
+                .split_once("::")
+                .is_some_and(|(head, _)| self.module_alias(package, &module.path, head).is_some())
+        {
+            return self.qualified(package, &module.path, name, 0..0).ok();
+        }
+        for usage in &module.parsed.uses {
+            let Ok((target, path, shown)) = self.use_module(package, &module.path, usage) else {
+                continue;
+            };
+            let local = target == package && path == module.path;
+            for import in &usage.names {
+                if let Some(member) = name
+                    .strip_prefix(import.local())
+                    .and_then(|s| s.strip_prefix("::"))
+                    && let Some(Ok(members)) = self.group(
+                        target,
+                        &path,
+                        &import.name,
+                        local,
+                        &shown,
+                        import.span.clone(),
+                    )
+                    && let Some((_, key)) = members.into_iter().find(|(n, _)| n == member)
+                {
+                    return Some(self.name_of(&key));
+                }
+                if import.local() == name
+                    && let Ok((key, _)) = self.lookup(
+                        target,
+                        &path,
+                        &import.name,
+                        local,
+                        &shown,
+                        import.span.clone(),
+                    )
+                    && key.2.starts_with(CONST_PREFIX)
+                {
+                    return Some(self.name_of(&key));
+                }
+            }
+        }
+        None
+    }
+
     /// A qualified path `self::m::f`, `super::m::T::new` or
     /// `@scope/name::m::E::V`: its root, the longest module path that
     /// leaves an item, the item, then any `::rest` (an associated name or
@@ -2700,24 +2771,32 @@ struct Renamer<'a> {
     array_nodes_remaining: usize,
     diagnostics: Vec<Diagnostic>,
 }
+fn sugar_definition<'a>(
+    regions: &[SugarEffectRegion],
+    sugar: &'a sugar::ModuleSugar,
+    span: &Span,
+) -> Option<&'a ModuleKey> {
+    regions
+        .iter()
+        .zip(&sugar.origins)
+        .rev()
+        .filter(|(r, _)| {
+            r.expanded.start <= span.start
+                && span.end <= r.expanded.end
+                && !r
+                    .holes
+                    .iter()
+                    .any(|h| h.start <= span.start && span.end <= h.end)
+        })
+        .min_by_key(|(r, _)| r.expanded.len())
+        .map(|(_, (scope, _))| scope)
+}
+
 impl Renamer<'_> {
     fn definition(&self, span: &Span) -> Option<&ModuleKey> {
-        let scope = self.effect_scope.or_else(|| {
-            self.regions
-                .iter()
-                .zip(&self.sugar.origins)
-                .rev()
-                .filter(|(r, _)| {
-                    r.expanded.start <= span.start
-                        && span.end <= r.expanded.end
-                        && !r
-                            .holes
-                            .iter()
-                            .any(|h| h.start <= span.start && span.end <= h.end)
-                })
-                .min_by_key(|(r, _)| r.expanded.len())
-                .map(|(_, (scope, _))| scope)
-        })?;
+        let scope = self
+            .effect_scope
+            .or_else(|| sugar_definition(self.regions, self.sugar, span))?;
         (scope.0 != self.package || scope.1 != self.module).then_some(scope)
     }
     fn span(&self, s: &mut Span) {
@@ -2848,6 +2927,28 @@ impl Renamer<'_> {
             };
         }
     }
+    fn local_constant(&mut self, name: &str, span: &Span) -> Option<String> {
+        if !name.as_bytes().first().is_some_and(u8::is_ascii_uppercase) {
+            return None;
+        }
+        let synthetic = format!("{CONST_PREFIX}{name}");
+        let (target, imported) = if let Some(scope) = self.definition(span) {
+            (
+                self.resolver.sugar_name(scope, &synthetic, Kind::Value)?,
+                true,
+            )
+        } else {
+            (
+                self.names.get(&synthetic)?.0.clone(),
+                !self.own.contains_key(&synthetic),
+            )
+        };
+        if imported {
+            self.audit_package_reference(name, span);
+        }
+        Some(target)
+    }
+
     fn value_name(&mut self, n: &mut String, span: &Span) {
         if n.contains("::") {
             self.type_name(n, span);
@@ -3000,6 +3101,9 @@ impl Renamer<'_> {
                     f.name = t.clone();
                 }
                 self.function(f, &[]);
+                if let Some(literal) = self.literals.get(&f.name) {
+                    crate::parser::fold_constant_body(f, literal);
+                }
             }
             Item::Effect(e) => {
                 if let Some((t, _)) = self.names.get(&e.name) {
@@ -3134,9 +3238,17 @@ impl Renamer<'_> {
                 named,
             } => {
                 let foreign = self.definition(&span);
+                let explicit = format!("{CONST_PREFIX}{name}");
                 let local = match foreign {
-                    Some(scope) => self.resolver.sugar_name(scope, name, Kind::Value),
-                    None => self.names.get(name.as_str()).map(|(t, _)| t.clone()),
+                    Some(scope) => self
+                        .resolver
+                        .sugar_name(scope, &explicit, Kind::Value)
+                        .or_else(|| self.resolver.sugar_name(scope, name, Kind::Value)),
+                    None => self
+                        .names
+                        .get(&explicit)
+                        .or_else(|| self.names.get(name.as_str()))
+                        .map(|(target, _)| target.clone()),
                 };
                 if let Some(t) = local.filter(|t| crate::arrays::is_const_function(t)) {
                     if foreign.is_some() || !self.own.contains_key(name.as_str()) {
@@ -3177,7 +3289,11 @@ impl Renamer<'_> {
             ExprKind::Literal(_) => {}
             ExprKind::Name(n) => {
                 let written = n.contains(CONST_PREFIX);
-                self.value_name(n, &span);
+                if let Some(target) = self.local_constant(n, &span) {
+                    *n = target;
+                } else {
+                    self.value_name(n, &span);
+                }
                 // An imported constant or a path to one is a call of its
                 // function, as the parser makes a module's own (empty
                 // callee span: see `parser::lower_const_names`).

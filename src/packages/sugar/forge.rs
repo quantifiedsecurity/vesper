@@ -123,11 +123,7 @@ pub(super) fn parse(
         let start = segment.expanded.start + span.start - segment.original.start;
         text.replace_range(start..start + body.len(), &body);
     }
-    let mut parsed = if tests {
-        parser::parse_for_tests(&text)
-    } else {
-        parser::parse(&text)
-    };
+    let mut parsed = parser::parse_expanded_package(&text, tests);
     parsed.module.sugar_origins = checked.module.sugar_origins;
     Ok((text, parsed))
 }
