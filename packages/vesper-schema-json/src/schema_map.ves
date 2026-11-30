@@ -1,5 +1,5 @@
-use self::schema_origins::{MappedRecord, valid_guest_path};
-use self::{valid_pointer_fragment};
+use self::schema_origins::{MappedRecord, emit_mapped_record, valid_guest_path};
+use self::{JsonBudget, valid_pointer_fragment};
 
 // VSJM/1 is distinct from the Protobuf-specific VSMP/1 format. Its records
 // contain generated start/length, source line/byte-column and a JSON Pointer.
@@ -23,6 +23,83 @@ pub struct DecodedMap {
     pub path_start: u64,
     pub path_end: u64,
     pub entries: ChunkSeq[Entry],
+}
+
+pub copy struct RecordFileLimits {
+    pub max_fields: u64,
+    pub max_pointer_bytes: u64,
+    pub max_pointer_steps: u64,
+    pub max_provenance_text_bytes: u64,
+    pub max_total_output_bytes: u64,
+}
+
+pub struct RecordFiles {
+    pub source: ChunkSeq[u8],
+    pub source_map: ChunkSeq[u8],
+}
+
+// Compile a supported JSON Schema record and its sidecar as a pair. Both
+// files count toward max_total_output_bytes, and a failure returns neither.
+pub fn emit_record_files(
+    in input: Slice[u8],
+    in schema_pointer: Slice[u8],
+    in guest_path: Slice[u8],
+    in record_name: Slice[u8],
+    budget: JsonBudget,
+    limits: RecordFileLimits
+) -> Option[RecordFiles] {
+    let mapped = match emit_mapped_record(
+        in input,
+        in schema_pointer,
+        in guest_path,
+        in record_name,
+        budget,
+        limits.max_fields,
+        limits.max_pointer_bytes,
+        limits.max_pointer_steps,
+        limits.max_total_output_bytes,
+        limits.max_provenance_text_bytes
+    ) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    let remaining = wrapping_sub(limits.max_total_output_bytes, mapped.source.len());
+    let source_map = match encode(in mapped, remaining) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    Option::Some(RecordFiles { source: mapped.source, source_map: source_map })
+}
+
+// Check a supplied pair by recompiling it against the same schema bytes and
+// invocation. The caller supplies the schema bytes from its verified snapshot.
+pub fn verify_record_files(
+    in input: Slice[u8],
+    in schema_pointer: Slice[u8],
+    in guest_path: Slice[u8],
+    in record_name: Slice[u8],
+    in source: Slice[u8],
+    in source_map: Slice[u8],
+    budget: JsonBudget,
+    limits: RecordFileLimits
+) -> bool {
+    if source.len() > limits.max_total_output_bytes
+        || source_map.len() > wrapping_sub(limits.max_total_output_bytes, source.len())
+    {
+        return false;
+    }
+    let expected = match emit_record_files(
+        in input,
+        in schema_pointer,
+        in guest_path,
+        in record_name,
+        budget,
+        limits
+    ) {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    source.eq(in expected.source.as_slice()) && source_map.eq(in expected.source_map.as_slice())
 }
 
 fn append(inout output: ChunkSeq[u8], in bytes: Slice[u8], limit: u64) -> bool {
@@ -235,8 +312,6 @@ pub fn find(in map: DecodedMap, offset: u64) -> Option[Entry] {
 }
 
 test {
-    use self::{JsonBudget};
-    use self::schema_origins::{emit_mapped_record};
     use @vesper/serde::Error;
     use @vesper/serde::json::{JsonWrite, json};
 
@@ -249,6 +324,118 @@ test {
             max_total_string_bytes: 2048,
             max_work: 50000,
             max_index_bytes: 32768
+        }
+    }
+
+    fn file_limits() -> RecordFileLimits {
+        RecordFileLimits {
+            max_fields: 0,
+            max_pointer_bytes: 128,
+            max_pointer_steps: 8,
+            max_provenance_text_bytes: 512,
+            max_total_output_bytes: 512,
+        }
+    }
+
+    fn test_record_files_share_one_byte_budget() -> bool {
+        handle Fail[Error] in {
+            let schema = json {
+                "type": "object",
+                "properties": {}
+            };
+            let mut input = ChunkSeq::new[u8]();
+            schema.write_json(inout input);
+            let pointer = "#";
+            let path = "/in/item.json";
+            let name = "Item";
+            let mut limits = file_limits();
+            let files = match emit_record_files(
+                in input.as_slice(),
+                in pointer.as_bytes(),
+                in path.as_bytes(),
+                in name.as_bytes(),
+                budget(),
+                limits
+            ) {
+                Option::Some(value) => value,
+                Option::None => return false,
+            };
+            limits
+                .max_total_output_bytes = wrapping_add(files.source.len(), files.source_map.len());
+            if !verify_record_files(
+                in input.as_slice(),
+                in pointer.as_bytes(),
+                in path.as_bytes(),
+                in name.as_bytes(),
+                in files.source.as_slice(),
+                in files.source_map.as_slice(),
+                budget(),
+                limits
+            ) {
+                return false;
+            }
+            limits.max_total_output_bytes = wrapping_sub(limits.max_total_output_bytes, 1);
+            emit_record_files(
+                in input.as_slice(),
+                in pointer.as_bytes(),
+                in path.as_bytes(),
+                in name.as_bytes(),
+                budget(),
+                limits
+            )
+                == Option::None
+        } with {
+            return result => result,
+            raise(_error, _continuation) => false,
+        }
+    }
+
+    fn test_rejects_record_files_from_a_different_invocation() -> bool {
+        handle Fail[Error] in {
+            let schema = json {
+                "type": "object",
+                "properties": {}
+            };
+            let mut input = ChunkSeq::new[u8]();
+            schema.write_json(inout input);
+            let pointer = "#";
+            let path = "/in/item.json";
+            let name = "Item";
+            let limits = file_limits();
+            let files = match emit_record_files(
+                in input.as_slice(),
+                in pointer.as_bytes(),
+                in path.as_bytes(),
+                in name.as_bytes(),
+                budget(),
+                limits
+            ) {
+                Option::Some(value) => value,
+                Option::None => return false,
+            };
+            !verify_record_files(
+                in input.as_slice(),
+                in pointer.as_bytes(),
+                in "/in/other.json".as_bytes(),
+                in name.as_bytes(),
+                in files.source.as_slice(),
+                in files.source_map.as_slice(),
+                budget(),
+                limits
+            )
+                && !verify_record_files(
+                    in input.as_slice(),
+                    in pointer.as_bytes(),
+                    in path.as_bytes(),
+                    in "Other".as_bytes(),
+                    in files.source.as_slice(),
+                    in files.source_map.as_slice(),
+                    budget(),
+                    limits
+                )
+        } with {
+            return result => result,
+            raise(_error, _continuation) => false,
         }
     }
 
