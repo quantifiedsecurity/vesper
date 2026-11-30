@@ -1,0 +1,46 @@
+use @vesper/verify-source::boolean_contract::file_report;
+use @vesper/coma::contract::{VERIFIED, REFUTED, INVALID};
+const SEARCH_BUDGET: u64 = 4096;
+
+test {
+    fn test_checkpoint_preserves_writes_and_resumption() -> bool {
+        file_report(
+            in "effect Cancel { fn check()->Unit; } fn update(inout value:u64,payload:u64,done:u64)->Unit eff [Cancel] ensures value==done try_ensures Cancel => value==payload {value=payload;Cancel::check();value=done;}",
+            SEARCH_BUDGET
+        )
+            .status
+            == VERIFIED
+    }
+    fn test_second_checkpoint_has_distinct_state() -> bool {
+        let source = "effect Cancel { fn check()->Unit; } fn update(inout value:u64,payload:u64,done:u64)->Unit eff [Cancel] ensures value==done try_ensures Cancel(_) => value==payload {value=payload;Cancel::check();value=done;Cancel::check();}";
+        let outcome = file_report(in source, SEARCH_BUDGET);
+        outcome.status == REFUTED
+            && source
+                .as_bytes()[outcome.start..outcome.end]
+                .eq(in "try_ensures Cancel(_) => value==payload".as_bytes())
+    }
+    fn test_cancel_leaves_fail_handler() -> bool {
+        file_report(
+            in "effect Cancel { fn check()->Unit; } fn update(inout value:u64,payload:u64,done:u64)->Unit eff [Cancel] ensures value==done try_ensures Cancel => value==payload {handle Fail[u64] in {value=payload;Cancel::check();Fail::raise(payload);} with {return _=>{},raise(_,_)=>{},};value=done;}",
+            SEARCH_BUDGET
+        )
+            .status
+            == VERIFIED
+    }
+    fn test_fail_and_cancel_check_distinct_projected_frames() -> bool {
+        file_report(
+            in "effect Cancel { fn check()->Unit; } copy struct Account {balance:u64,id:u64} copy struct Broken {} fn update(inout a:Account,payload:u64,done:u64)->Unit eff [Fail[Broken],Cancel] ensures a.balance==done try_ensures Fail[Broken](_) => a.balance==done && a.id==old(a.id) try_ensures Cancel => a.balance==payload && a.id==old(a.id) {a.balance=payload;Cancel::check();a.balance=done;if done<payload {Fail::raise(Broken {});} }",
+            SEARCH_BUDGET
+        )
+            .status
+            == VERIFIED
+    }
+    fn test_checked_declaration_is_required() -> bool {
+        file_report(
+            in "fn update(inout value:u64)->Unit eff [Cancel] try_ensures Cancel => value==old(value) {Cancel::check();}",
+            SEARCH_BUDGET
+        )
+            .status
+            == INVALID
+    }
+}

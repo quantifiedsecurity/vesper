@@ -1,4 +1,4 @@
-// Enumerate acyclic typed paths. Fail::raise records its state at the call.
+// Enumerate acyclic typed paths. Exceptional exits retain the state at the call.
 use self::affine_state::{Arena, Inequality, combine, literal, negate, contradiction};
 use self::record_layout::{Layout, Name, NO_FIELD, append};
 use self::boolean_contract::{Report, unlocated};
@@ -19,6 +19,10 @@ const CALL_WORDS: u64 = 8;
 const CALL_ARG: u64 = 3;
 const CALL_TYPE_COUNT: u64 = 6;
 const CALL_CAPABILITY: u64 = 7;
+const CHECKPOINT_WORDS: u64 = 4;
+const CHECKPOINT_TYPE_COUNT: u64 = 2;
+const CHECKPOINT_CAPABILITY: u64 = 3;
+const CANCEL_CHECK: Str = "Cancel::check";
 const HANDLER_POOL: u64 = 2;
 const HANDLER_ALIAS_COUNT: u64 = 3;
 const HANDLER_ALIASES: u64 = 4;
@@ -55,10 +59,15 @@ struct Frame {
     keys: ChunkSeq[u64],
     regs: ChunkSeq[Value]
 }
+pub copy enum Outcome {
+    AffineNormal,
+    AffineFailed,
+    AffineCancelled
+}
 pub struct Exit {
     pub slots: ChunkSeq[u64],
     pub guard: ChunkSeq[Inequality],
-    pub raised: bool,
+    pub outcome: Outcome,
     pub error: Option[u64]
 }
 struct Context {
@@ -101,6 +110,13 @@ fn named(in l: L, sym: u64, in src: Slice[u8], n: Name) -> bool {
     let mut b = ChunkSeq::new[u8]();
     append(inout b, in src, n.start, n.end);
     l.ctx.names.spells(wrapping_u32(sym), in b.as_slice())
+}
+fn unit_type(in l: L, ty: u32) -> bool {
+    if ty == l.ctx.types.unit {
+        return true;
+    }
+    let t = l.ctx.types.node(ty);
+    t.kind == TyKind::Named && t.n == 0 && l.ctx.names.spells(t.name, in "Unit".as_bytes())
 }
 fn graph(in l: L, sym: u32) -> Option[FnRow] {
     for i in 0..l.program.fn_count() {
@@ -338,6 +354,18 @@ fn walk(
                 next.slots.extend(in exit.slots.as_slice());
                 next.guard.clear();
                 next.guard.extend(in exit.guard.as_slice());
+                if exit.outcome == Outcome::AffineCancelled {
+                    if exits.len() >= MAX_VISITS {
+                        return unlocated(UNKNOWN);
+                    }
+                    exits.push(Exit {
+                        slots: next.slots,
+                        guard: next.guard,
+                        outcome: exit.outcome,
+                        error: Option::None
+                    });
+                    continue;
+                }
                 next.keys.push(widen_u64(inst.dest));
                 next.regs.push(Value::Unit);
                 let mut after = cursor;
@@ -500,6 +528,30 @@ fn walk(
                 Option::None => return unlocated(INVALID),
             }
             Value::Marker
+        } else if layout.cancel
+            && inst.op == Op::Call
+            && inst.n == CHECKPOINT_WORDS
+            && unit_type(in l, inst.ty)
+            && l.ctx.names.spells(wrapping_u32(root), in CANCEL_CHECK.as_bytes())
+            && l.program.op(first) == 0
+            && l.program.op(wrapping_add(at, CHECKPOINT_TYPE_COUNT)) == 0
+            && l.program.op(wrapping_add(at, CHECKPOINT_CAPABILITY)) == 0
+        {
+            // An enclosing Cancel handler may abort here or resume with Unit.
+            if exits.len() >= MAX_VISITS {
+                return unlocated(UNKNOWN);
+            }
+            let mut slots = ChunkSeq::new[u64]();
+            slots.extend(in state.slots.as_slice());
+            let mut guard = ChunkSeq::new[Inequality]();
+            guard.extend(in state.guard.as_slice());
+            exits.push(Exit {
+                slots: slots,
+                guard: guard,
+                outcome: Outcome::AffineCancelled,
+                error: Option::None
+            });
+            Value::Unit
         } else if inst.op == Op::Call
             && inst.n == CALL_WORDS
             && l.ctx.names.spells(wrapping_u32(root), in "Fail::raise".as_bytes())
@@ -520,7 +572,12 @@ fn walk(
                 },
                 _ => return unlocated(INVALID),
             };
-            exits.push(Exit { slots: state.slots, guard: state.guard, raised: true, error: error });
+            exits.push(Exit {
+                slots: state.slots,
+                guard: state.guard,
+                outcome: Outcome::AffineFailed,
+                error: error
+            });
             return unlocated(VERIFIED);
         } else if inst.op == Op::Unit && inst.n == 0 {
             Value::Unit
@@ -539,7 +596,7 @@ fn walk(
         exits.push(Exit {
             slots: state.slots,
             guard: state.guard,
-            raised: false,
+            outcome: Outcome::AffineNormal,
             error: Option::None
         });
         return unlocated(VERIFIED);

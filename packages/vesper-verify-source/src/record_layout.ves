@@ -5,8 +5,13 @@ use @vesper/front::lex::{token_end, token_sym};
 use @vesper/front::util::{byte, w32};
 use @vesper/sundance::big_lia::MAX_COLUMNS;
 pub const NO_FIELD: u64 = 18446744073709551615;
+pub const CANCEL: Str = "Cancel";
 pub copy struct Name {
     pub sym: u32,
+    pub start: u64,
+    pub end: u64
+}
+pub copy struct CancelDecl {
     pub start: u64,
     pub end: u64
 }
@@ -27,7 +32,21 @@ pub struct Layout {
     pub slots: ChunkSeq[Slot],
     pub marker: Option[Name],
     pub scalar_error: bool,
+    pub cancel: bool,
     pub signature_end: u64
+}
+
+pub fn cancel_declaration(inout p: Parser, in src: Slice[u8]) -> bool {
+    take_word(inout p, in src, in CANCEL)
+        && take_word(inout p, in src, in "{")
+        && take_word(inout p, in src, in "fn")
+        && take_word(inout p, in src, in "check")
+        && take_word(inout p, in src, in "(")
+        && take_word(inout p, in src, in ")")
+        && take_word(inout p, in src, in "->")
+        && take_word(inout p, in src, in "Unit")
+        && take_word(inout p, in src, in ";")
+        && take_word(inout p, in src, in "}")
 }
 pub fn name(inout p: Parser, k: u8) -> Option[Name] {
     if kind(in p) != k {
@@ -187,35 +206,60 @@ pub fn signature(inout p: Parser, in src: Slice[u8], in shapes: ChunkSeq[Shape])
             slots: slots,
             marker: Option::None,
             scalar_error: false,
+            cancel: false,
             signature_end: signature_end
         });
     }
-    if !take_word(inout p, in src, in "[")
-        || !take_word(inout p, in src, in "Fail")
-        || !take_word(inout p, in src, in "[")
-    {
+    if !take_word(inout p, in src, in "[") {
         return Option::None;
     }
-    let scalar_error = self::boolean_contract::spells(in p, in src, in "u64");
-    let marker = match name(inout p, if scalar_error { k_lower() } else { k_upper() }) {
-        Option::Some(v) => v,
-        Option::None => return Option::None,
-    };
-    if !scalar_error {
-        match shapes.try_get(shape_index(in shapes, marker.sym)) {
-            Option::Some(s) => if s.fields.len() != 0 {
+    let mut scalar_error = false;
+    let mut marker: Option[Name] = Option::None;
+    let mut cancel = false;
+    loop {
+        if take_word(inout p, in src, in CANCEL) {
+            if cancel {
                 return Option::None;
-            },
-            Option::None => return Option::None,
+            }
+            cancel = true;
+        } else {
+            match marker {
+                Option::Some(_) => return Option::None,
+                Option::None => {},
+            }
+            if !take_word(inout p, in src, in "Fail") || !take_word(inout p, in src, in "[") {
+                return Option::None;
+            }
+            scalar_error = self::boolean_contract::spells(in p, in src, in "u64");
+            let error = match name(inout p, if scalar_error { k_lower() } else { k_upper() }) {
+                Option::Some(v) => v,
+                Option::None => return Option::None,
+            };
+            if !scalar_error {
+                match shapes.try_get(shape_index(in shapes, error.sym)) {
+                    Option::Some(s) => if s.fields.len() != 0 {
+                        return Option::None;
+                    },
+                    Option::None => return Option::None,
+                }
+            }
+            if !take_word(inout p, in src, in "]") {
+                return Option::None;
+            }
+            marker = Option::Some(error);
         }
-    }
-    if !take_word(inout p, in src, in "]") || !take_word(inout p, in src, in "]") {
-        return Option::None;
+        if take_word(inout p, in src, in "]") {
+            break;
+        }
+        if !take_word(inout p, in src, in ",") {
+            return Option::None;
+        }
     }
     Option::Some(Layout {
         slots: slots,
-        marker: Option::Some(marker),
+        marker: marker,
         scalar_error: scalar_error,
+        cancel: cancel,
         signature_end: signature_end
     })
 }
@@ -230,6 +274,7 @@ pub fn has_contract(inout p: Parser, in src: Slice[u8], in shapes: ChunkSeq[Shap
     let mut normal = false;
     let mut exceptional = false;
     let mut scalar_error = false;
+    let mut cancel = false;
     let mut writable = false;
     let mut unit = false;
     let mut handler = false;
@@ -258,6 +303,10 @@ pub fn has_contract(inout p: Parser, in src: Slice[u8], in shapes: ChunkSeq[Shap
                 {
                     scalar_error = true;
                 }
+                continue;
+            }
+            if !normal && take_word(inout p, in src, in CANCEL) {
+                cancel = true;
                 continue;
             }
             if take_word(inout p, in src, in "try_ensures") {
@@ -296,5 +345,6 @@ pub fn has_contract(inout p: Parser, in src: Slice[u8], in shapes: ChunkSeq[Shap
     }
     p.pos = start;
     p.last_end = end;
-    ((record || handler) && (normal || exceptional)) || (scalar_error && exceptional)
+    ((record || handler || (cancel && unit)) && (normal || exceptional))
+        || (scalar_error && exceptional)
 }

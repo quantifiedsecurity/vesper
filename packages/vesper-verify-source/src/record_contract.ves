@@ -1,11 +1,13 @@
 use self::boolean_contract::{
     Parser, Report, advance, kind, take_word, spells, unlocated, erase_span
 };
-use self::record_layout::{Layout, Name, Shape, NO_FIELD, name, append, signature};
+use self::record_layout::{
+    CancelDecl, Layout, Name, Shape, CANCEL, NO_FIELD, name, append, signature
+};
 use self::affine_state::{
     Arena, Inequality, new, variable, literal, combine, contradiction, negate, WORD_MAX
 };
-use self::record_place::Exit;
+use self::record_place::{Exit, Outcome};
 use @vesper/front::lex::{token_sym, token_end};
 use @vesper/front::kinds::{k_lower, k_upper, k_eof, k_int, k_suffixed_int};
 use @vesper/front::util::{w32, integer_suffix_start};
@@ -296,13 +298,14 @@ copy struct Clause {
     end_pos: u64,
     start: u64,
     end: u64,
-    raised: bool,
+    outcome: Outcome,
     binder: Option[u32]
 }
 pub fn verify(
     inout p: Parser,
     in src: Slice[u8],
     in shapes: ChunkSeq[Shape],
+    cancel_decl: Option[CancelDecl],
     budget: u64,
     inout erased: ChunkSeq[u8],
     inout fn_name: ChunkSeq[u8]
@@ -350,8 +353,23 @@ pub fn verify(
         let at = w32(in p.tokens.start, p.pos);
         let req = take_word(inout p, in src, in "requires");
         let raised = !req && take_word(inout p, in src, in "try_ensures");
+        let mut outcome = Outcome::AffineNormal;
         let mut binder: Option[u32] = Option::None;
-        if raised {
+        if raised && take_word(inout p, in src, in CANCEL) {
+            if !layout.cancel {
+                return unlocated(INVALID);
+            }
+            if take_word(inout p, in src, in "(")
+                && (!take_word(inout p, in src, in "_") || !take_word(inout p, in src, in ")"))
+            {
+                return unlocated(INVALID);
+            }
+            if !take_word(inout p, in src, in "=>") {
+                return unlocated(INVALID);
+            }
+            outcome = Outcome::AffineCancelled;
+        } else if raised {
+            outcome = Outcome::AffineFailed;
             let marker = match layout.marker {
                 Option::Some(v) => v,
                 Option::None => return unlocated(INVALID),
@@ -415,7 +433,7 @@ pub fn verify(
                 end_pos: p.pos,
                 start: at,
                 end: p.last_end,
-                raised: raised,
+                outcome: outcome,
                 binder: binder
             });
         }
@@ -442,6 +460,15 @@ pub fn verify(
     let after = p.pos;
     let end = p.last_end;
     let mut typed = ChunkSeq::new[u8]();
+    if layout.cancel {
+        match cancel_decl {
+            Option::Some(decl) => {
+                append(inout typed, in src, decl.start, decl.end);
+                typed.extend(in "\n".as_bytes());
+            },
+            Option::None => return unlocated(INVALID),
+        }
+    }
     for s in shapes {
         append(inout typed, in src, s.start, s.end);
         typed.extend(in "\n".as_bytes());
@@ -455,6 +482,10 @@ pub fn verify(
             typed.extend(in "]".as_bytes());
         },
         Option::None => {},
+    }
+    if layout.cancel {
+        typed.extend(in ",".as_bytes());
+        typed.extend(in CANCEL.as_bytes());
     }
     typed.extend(in "] ".as_bytes());
     let base = typed.len();
@@ -500,7 +531,7 @@ pub fn verify(
     }
     for exit in exits {
         for clause in clauses {
-            if clause.raised == exit.raised {
+            if clause.outcome == exit.outcome {
                 p.pos = clause.pos;
                 let mut goals = ChunkSeq::new[Inequality]();
                 let error = match clause.binder {
