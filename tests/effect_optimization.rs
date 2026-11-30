@@ -134,4 +134,13 @@ fn evidence_checker_accepts_reordered_edges_and_counts_duplicates() {
         errors[0].message,
         "state-token phi does not match predecessor evidence"
     );
+
+    let function = program.functions.get_mut("main").unwrap();
+    let ir::Terminator::Branch { yes, no, .. } = &mut function.blocks[source].terminator else {
+        unreachable!("source is a branch");
+    };
+    *yes = source;
+    *no = source;
+    ir::thread_tokens(&mut program);
+    assert!(ir_check::evidence(&program).is_empty());
 }
