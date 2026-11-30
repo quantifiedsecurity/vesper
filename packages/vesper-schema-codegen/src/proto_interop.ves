@@ -12,10 +12,13 @@ const WIRE_MASK: u64 = 7;
 const WIRE_VARINT: u64 = 0;
 const WIRE_FIXED64: u64 = 1;
 const WIRE_LENGTH: u64 = 2;
+const WIRE_START_GROUP: u64 = 3;
+const WIRE_END_GROUP: u64 = 4;
 const WIRE_FIXED32: u64 = 5;
 const FIXED64_BYTES: u64 = 8;
 const FIXED32_BYTES: u64 = 4;
 const MAX_WIRE_BYTES: u64 = 2147483647;
+const MAX_GROUP_DEPTH: u64 = 64;
 const BISECTION_DIVISOR: u64 = 2;
 
 // Offsets include the original key, length prefix, and value. Keeping the
@@ -78,7 +81,6 @@ fn field_end(in bytes: Slice[u8], wire_type: u64, start: u64) -> Option[u64] {
         payload_start = length.next;
         length.value
     } else {
-        // Legacy groups need matched end tags and a separate nesting budget.
         return Option::None;
     };
     if payload_start > bytes.len()
@@ -88,6 +90,49 @@ fn field_end(in bytes: Slice[u8], wire_type: u64, start: u64) -> Option[u64] {
         return Option::None;
     }
     Option::Some(wrapping_add(payload_start, size))
+}
+
+// Groups are parsed iteratively so nesting is explicitly bounded. Their
+// contents remain part of the enclosing raw field, including the matching end
+// tag, which allows unknown proto2 groups to round-trip byte for byte.
+fn group_end(in bytes: Slice[u8], start: u64, first_number: u64) -> Option[u64] {
+    let mut stack = ChunkSeq::new[u64]();
+    stack.push(first_number);
+    let mut pos = start;
+    loop {
+        let key = match read_varint(in bytes, pos) {
+            Option::Some(value) => value,
+            Option::None => return Option::None,
+        };
+        let number = wrapping_shr_u64(key.value, FIELD_NUMBER_SHIFT);
+        let wire_type = key.value & WIRE_MASK;
+        if number == 0 || number > PROTO_MAX_FIELD_NUMBER {
+            return Option::None;
+        }
+        if wire_type == WIRE_START_GROUP {
+            if stack.len() >= MAX_GROUP_DEPTH {
+                return Option::None;
+            }
+            stack.push(number);
+            pos = key.next;
+        } else if wire_type == WIRE_END_GROUP {
+            match stack.pop() {
+                Option::Some(expected) => if number != expected {
+                    return Option::None;
+                },
+                Option::None => return Option::None,
+            }
+            pos = key.next;
+            if stack.len() == 0 {
+                return Option::Some(pos);
+            }
+        } else {
+            pos = match field_end(in bytes, wire_type, key.next) {
+                Option::Some(value) => value,
+                Option::None => return Option::None,
+            };
+        }
+    }
 }
 
 // The descriptor is validated as strictly sorted before scanning, allowing
@@ -117,7 +162,8 @@ fn is_known(in numbers: Slice[u64], target: u64) -> bool {
 
 // This scans wire occurrences, including out-of-order and repeated tags, and
 // classifies them by number. It does not yet implement typed field decoding,
-// feature resolution, legacy groups, or the complete Editions profile.
+// feature resolution or the complete Editions profile. Group nesting has a
+// fixed hard limit; max_fields counts top-level occurrences.
 pub fn scan(
     in bytes: Slice[u8],
     in known_numbers: Slice[u64],
@@ -153,7 +199,12 @@ pub fn scan(
         if number == 0 || number > PROTO_MAX_FIELD_NUMBER {
             return Option::None;
         }
-        let end = match field_end(in bytes, wire_type, key.next) {
+        let end = match if wire_type == WIRE_START_GROUP {
+            group_end(in bytes, key.next, number)
+        } else {
+            field_end(in bytes, wire_type, key.next)
+        }
+        {
             Option::Some(value) => value,
             Option::None => return Option::None,
         };
@@ -255,6 +306,124 @@ pub fn append_unknown(
 }
 
 test {
+    fn test_group_preserves_mixed_wire_types_and_nonminimal_tags() -> bool {
+        let mut input = ChunkSeq::new[u8]();
+        input.push(139);
+        input
+            .push(0); // non-minimal field 1 start-group
+        input
+            .push(17); // field 2 fixed64
+        for byte in 0..8 {
+            input.push(wrapping_u8(byte));
+        }
+        input.push(26);
+        input.push(129);
+        input.push(0);
+        input
+            .push(120); // length-delimited
+        input
+            .push(37); // field 4 fixed32
+        for byte in 0..4 {
+            input.push(wrapping_u8(byte));
+        }
+        input.push(140);
+        input
+            .push(0); // non-minimal field 1 end-group
+        let known = ChunkSeq::new[u64]();
+        match extract_unknown(in input.as_slice(), in known.as_slice(), 64, 1, 0, 64) {
+            Option::Some(value) => value.as_slice().eq(in input.as_slice()),
+            Option::None => false,
+        }
+    }
+    fn test_nested_unknown_group_round_trip() -> bool {
+        let mut input = ChunkSeq::new[u8]();
+        input
+            .push(11); // start field 1
+        input
+            .push(19); // start field 2
+        input.push(24);
+        input
+            .push(1); // field 3 varint
+        input
+            .push(20); // end field 2
+        input
+            .push(12); // end field 1
+        let mut known = ChunkSeq::new[u64]();
+        known.push(4);
+        let unknown = match extract_unknown(in input.as_slice(), in known.as_slice(), 6, 1, 1, 6) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let mut updated = ChunkSeq::new[u8]();
+        updated.push(32);
+        updated.push(1);
+        let result = match append_unknown(
+            in updated.as_slice(),
+            in unknown.as_slice(),
+            in known.as_slice(),
+            8,
+            2,
+            1
+        ) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let roundtrip = match extract_unknown(
+            in result.as_slice(),
+            in known.as_slice(),
+            8,
+            2,
+            1,
+            6
+        ) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        if !roundtrip.as_slice().eq(in input.as_slice()) {
+            return false;
+        }
+        known.clear();
+        known.push(1);
+        let empty = ChunkSeq::new[u8]();
+        append_unknown(in empty.as_slice(), in unknown.as_slice(), in known.as_slice(), 6, 1, 1)
+            == Option::None
+    }
+
+    fn test_group_rejects_mismatched_and_excessive_nesting() -> bool {
+        let known = ChunkSeq::new[u64]();
+        let mut input = ChunkSeq::new[u8]();
+        input.push(11);
+        input
+            .push(20); // field 1 start, field 2 end
+        if scan(in input.as_slice(), in known.as_slice(), 256, 1, 0) != Option::None {
+            return false;
+        }
+        input.clear();
+        input
+            .push(12); // orphan end tag
+        if scan(in input.as_slice(), in known.as_slice(), 256, 1, 0) != Option::None {
+            return false;
+        }
+        input.clear();
+        for _ in 0..64 {
+            input.push(11);
+        }
+        for _ in 0..64 {
+            input.push(12);
+        }
+        if scan(in input.as_slice(), in known.as_slice(), 256, 1, 0) == Option::None {
+            return false;
+        }
+        input.clear();
+        for _ in 0..65 {
+            input.push(11);
+        }
+        for _ in 0..65 {
+            input.push(12);
+        }
+        scan(in input.as_slice(), in known.as_slice(), 256, 1, 0) == Option::None
+    }
+
     fn test_known_lookup_boundaries_and_gaps() -> bool {
         let mut known = ChunkSeq::new[u64]();
         if is_known(in known.as_slice(), 1) {
