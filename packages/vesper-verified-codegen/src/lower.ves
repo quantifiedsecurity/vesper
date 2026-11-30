@@ -31,11 +31,11 @@ use self::machine::{
     T_OVERFLOW, T_REGION, T_UNREACHABLE
 };
 use self::certificate::{put_debug};
-use self::evidence::{Sites, sites_new};
+use self::evidence::{Sites, less, sites_new};
 use self::cover::{Rf, rf_copy, rf_has, rf_len, rf_new, rf_push};
 use self::exprs::{Cl, Ex, Hx, P_BIND, P_OTHER, X_HANDLE, nested_instance, nested_name, read_exprs};
 use @vesper/check-data::util::{add, inc, n32, push_decimal, u32_at, u64_at, u8_at, w};
-use @vesper/check-data::names::{Names};
+use @vesper/check-data::names::{Names, function_region_name, region_identity};
 use @vesper/check-data::types::{TyKind, Types, Vars, default_type, display, substitute, vars_new};
 use @vesper/check-data::world::{Adt, Field, Variant, World, constructor};
 use @vesper/check-data::input::{Ctx, Reader, read_ctx};
@@ -51,6 +51,8 @@ const NO_ADT: u32 = 4294967295;
 const MAX_FRAME_WORDS: u64 = 4000;
 const COMPARE_SCRATCH_WORDS: u64 = 2;
 const MAX_DEPTH: u64 = 32;
+const INSTANCE_ARGS_START: u8 = 60;
+const INTERNAL_NAME_START: u8 = 36;
 // `machine::FIRST_FREE_LABEL`: labels below it are the shared abort exits.
 pub const FIRST_FREE_LABEL: u64 = 4;
 // The program heap's globals (heap word indices): words in use beyond the
@@ -1713,7 +1715,8 @@ fn effects_supported(inout lw: Lw, f: Fn) eff [Fail[VErr]] {
         if e.name == lw.sy.region && lw.regions_active {
             continue;
         }
-        let labeled = e.label != 0 && lw.c.names.byte(wrapping_sub(e.label, 1), 0) != 36;
+        let labeled = e.label != 0
+            && lw.c.names.byte(wrapping_sub(e.label, 1), 0) != INTERNAL_NAME_START;
         if e.name != lw.sy.fail || labeled || e.n != 1 {
             let mut d = tx("effect ");
             lw.put_sym(e.name, inout d);
@@ -1747,11 +1750,71 @@ fn row_caps(in lw: Lw, f: Fn, inout out: ChunkSeq[u32]) {
         if e.name == lw.sy.region
             && e.label != 0
             && e.n == 0
-            && lw.c.names.byte(wrapping_sub(e.label, 1), 0) != 36
+            && lw.c.names.byte(wrapping_sub(e.label, 1), 0) != INTERNAL_NAME_START
         {
             out.push(wrapping_sub(e.label, 1));
         }
     }
+}
+
+copy struct RegionAlias {
+    label: u32,
+    identity: u32,
+}
+
+fn source_function(in lw: Lw, name: u32) -> u32 {
+    for i in 0..lw.c.names.size(name) {
+        if lw.c.names.byte(name, i) == INSTANCE_ARGS_START {
+            let mut base = ChunkSeq::with_capacity[u8](i);
+            for j in 0..i {
+                base.push(lw.c.names.byte(name, j));
+            }
+            return lw.c.names.lookup(in base.as_slice());
+        }
+    }
+    name
+}
+
+// The checked type names for a source function's region effect labels.
+// Match the Rust planner's name order, independent of symbol ids.
+fn row_cap_aliases(inout lw: Lw, f: Fn) -> ChunkSeq[RegionAlias] {
+    let mut aliases = ChunkSeq::new[RegionAlias]();
+    if !lw.regions_active {
+        return aliases;
+    }
+    let source = source_function(in lw, f.name);
+    if source == NONE32 || u8_at(in lw.world_fn, w(source)) == 0 {
+        return aliases;
+    }
+    let node = lw.c.types.node(f.effects);
+    let row = lw.c.types.row(node.r2);
+    for i in 0..w(row.n) {
+        let e = lw.c.types.effect_at(add(w(row.a), i));
+        if e.name == lw.sy.region && e.label != 0 && e.n == 0 {
+            let label = wrapping_sub(e.label, 1);
+            if lw.c.names.byte(label, 0) != INTERNAL_NAME_START {
+                let identity = function_region_name(inout lw.c.names, source, i);
+                let alias = RegionAlias { label: label, identity: identity };
+                let mut at = aliases.len();
+                aliases.push(alias);
+                while at > 0 {
+                    let before = wrapping_sub(at, 1);
+                    match aliases.try_get(before) {
+                        Option::Some(prev) => {
+                            if !less(in lw.c.names, label, prev.label) {
+                                break;
+                            }
+                            let moved = aliases.try_set(at, prev);
+                            at = before;
+                        },
+                        Option::None => break,
+                    }
+                }
+                let inserted = aliases.try_set(at, alias);
+            }
+        }
+    }
+    aliases
 }
 
 pub fn is_wrapping(sy: Sy, s: u32) -> bool {
@@ -1941,6 +2004,7 @@ pub fn plan(inout lw: Lw) -> Plan eff [Fail[VErr]] {
             let ca = calls.len();
             let ha = hds.len();
             let sy = lw.sy;
+            let aliases = row_cap_aliases(inout lw, f);
             for bi in 0..f.bc {
                 let blk = lw.p.block(add(f.b0, bi));
                 for k in 0..blk.ic {
@@ -1964,7 +2028,13 @@ pub fn plan(inout lw: Lw) -> Plan eff [Fail[VErr]] {
                                         inner.push(c);
                                     }
                                 }
+                                for j in 0..aliases.len() {
+                                    if let Option::Some(alias) = aliases.try_get(j) {
+                                        inner.push(alias.identity);
+                                    }
+                                }
                                 inner.push(label);
+                                inner.push(region_identity(inout lw.c.names, ins.s0));
                                 qca.push(caps.len());
                                 qcn.push(inner.len());
                                 for j in 0..inner.len() {
@@ -1979,8 +2049,17 @@ pub fn plan(inout lw: Lw) -> Plan eff [Fail[VErr]] {
                             if u8_at(in seen, w(g)) == 0 {
                                 set_table8(inout seen, w(g), 1);
                                 queue.push(g);
-                                qca.push(NONE);
-                                qcn.push(0);
+                                qca.push(caps.len());
+                                qcn.push(add(cpn, aliases.len()));
+                                for j in 0..cpn {
+                                    let inherited = u32_at(in caps, add(cpa, j));
+                                    caps.push(inherited);
+                                }
+                                for j in 0..aliases.len() {
+                                    if let Option::Some(alias) = aliases.try_get(j) {
+                                        caps.push(alias.identity);
+                                    }
+                                }
                             }
                         }
                         hds.push(h);
@@ -3044,13 +3123,20 @@ fn call_catch(
     code: u64,
     handler: u64
 ) eff [Fail[VErr]] {
-    call_opening(inout lw, inout fl, in plan, n, in args, dst, code, handler, NONE32, 0);
+    call_opening(inout lw, inout fl, in plan, n, in args, dst, code, handler, NONE32, NONE32, 0);
 }
 
 // The header slot of region capability `label` in scope (`own`, the block
 // being opened, resolves to `own_slot` first).
-fn cap_slot(in lw: Lw, in fl: Fl, label: u32, own: u32, own_slot: u64) -> u64 eff [Fail[VErr]] {
-    if own != NONE32 && label == own {
+fn cap_slot(
+    in lw: Lw,
+    in fl: Fl,
+    label: u32,
+    own: u32,
+    identity: u32,
+    own_slot: u64
+) -> u64 eff [Fail[VErr]] {
+    if own != NONE32 && (label == own || label == identity) {
         return own_slot;
     }
     let mut k = fl.caps.len() / 2;
@@ -3082,13 +3168,14 @@ fn call_opening(
     code: u64,
     handler: u64,
     own: u32,
+    identity: u32,
     own_slot: u64
 ) eff [Fail[VErr]] {
     let target = planned(in plan, n);
     let mut cap_slots = ChunkSeq::new[u64]();
     for j in 0..target.cpn {
         let c = u32_at(in plan.caps, add(target.cpa, j));
-        cap_slots.push(cap_slot(in lw, in fl, c, own, own_slot));
+        cap_slots.push(cap_slot(in lw, in fl, c, own, identity, own_slot));
     }
     let ret = target.ret_words;
     let mut area = add(ret, cap_slots.len());
@@ -3397,7 +3484,8 @@ fn region_block(
         Fail::raise(err(E_INVALID, d));
     }
     fl.open.push(header);
-    call_opening(inout lw, inout fl, in plan, n, in args, dst, 0, 0, label, header);
+    let identity = region_identity(inout lw.c.names, ins.s0);
+    call_opening(inout lw, inout fl, in plan, n, in args, dst, 0, 0, label, identity, header);
     fl.open.truncate(wrapping_sub(fl.open.len(), 1));
     region_close(inout lw, inout fl, header);
 }
@@ -3450,7 +3538,7 @@ fn region_operation(
         lw.put_sym(callee, inout d);
         Fail::raise(ufail(in fl, U_EFFECT, d));
     }
-    let header = cap_slot(in lw, in fl, label, NONE32, 0);
+    let header = cap_slot(in lw, in fl, label, NONE32, NONE32, 0);
     let sy = lw.sy;
     let dest = w(ins.dest);
     if callee == sy.rbox {
@@ -4343,10 +4431,20 @@ fn lower_body(inout lw: Lw, inout fl: Fl, in plan: Plan) eff [Fail[VErr]] {
         }
         index = add(index, sn);
     }
+    let aliases = row_cap_aliases(inout lw, f);
     for j in 0..me.cpn {
         let slot = alloc(in lw, inout fl, 1);
         push(inout fl, lir(LIR_LOAD_IN, 0, 0, slot, index, 0));
-        fl.caps.push(w(u32_at(in plan.caps, add(me.cpa, j))));
+        let label = u32_at(in plan.caps, add(me.cpa, j));
+        for i in 0..aliases.len() {
+            if let Option::Some(alias) = aliases.try_get(i) {
+                if alias.label == label {
+                    fl.caps.push(w(alias.identity));
+                    fl.caps.push(slot);
+                }
+            }
+        }
+        fl.caps.push(w(label));
         fl.caps.push(slot);
         index = inc(index);
     }
