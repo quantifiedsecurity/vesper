@@ -606,3 +606,192 @@ pub fn remove(
         wr16(inout b, OFF_FREE_OFFSET, PAGE_SIZE);
     }
 }
+
+// ---- Entry codec (`read_entry` and `write_entry` in src/store/pages.rs) ----
+//
+// Entries cross the boundary as flat words, `3 + 3 * ncols` per entry:
+// `[rowid, inv_ts, tomb, (kind, a, b) * ncols]`. A column `kind` is
+// COL_NULL, COL_FIXED (`a` = the raw word, one byte for a boolean) or
+// COL_VAR (`a`, `b` = heap offset and length on read, pool offset and
+// length on write). `cols` is the same `(nulls, data, width)` triple per
+// column that `remove` takes.
+const COL_NULL: u64 = 0;
+const COL_FIXED: u64 = 1;
+const COL_VAR: u64 = 2;
+const ENTRY_HEAD_WORDS: u64 = 3;
+const ENTRY_COL_WORDS: u64 = 3;
+const ENTRY_COL_A: u64 = 1;
+const ENTRY_COL_B: u64 = 2;
+const ENTRY_TOMB: u64 = 2;
+const ENTRY_TS: u64 = 1;
+const VAR_LEN_CELL: u64 = 2;
+const FIXED_BOOL_WIDTH: u64 = 1;
+
+fn set_bit(inout b: Slice[u8], base: u64, i: u64) {
+    let idx = wrapping_add(base, i >> BITMAP_SHIFT);
+    let one: u64 = 1;
+    let mask = wrapping_shl_u64(one, wrapping_u32(i & BIT_MASK_7));
+    let cur = get(in b, idx);
+    b.try_set(idx, wrapping_u8(cur | mask));
+}
+
+fn entry_stride(ncols: u64) -> u64 {
+    wrapping_add(ENTRY_HEAD_WORDS, wrapping_mul(ENTRY_COL_WORDS, ncols))
+}
+
+// Writes the entry at `flat[entry_at..]` into physical `slot`, sets its
+// occupancy bit and returns the new heap top.
+fn write_one(
+    inout b: Slice[u8],
+    used: u64,
+    keys: u64,
+    tomb: u64,
+    in cols: Slice[u64],
+    in flat: Slice[u64],
+    in pool: Slice[u8],
+    slot: u64,
+    entry_at: u64,
+    top_in: u64
+) -> u64 {
+    let mut top = top_in;
+    let kbase = wrapping_add(keys, wrapping_mul(KEY_STRIDE, slot));
+    let _ = b.try_write_u64_le(kbase, g64(in flat, entry_at));
+    let _ = b.try_write_u64_le(
+        wrapping_add(kbase, KEY_TS_OFF),
+        g64(in flat, wrapping_add(entry_at, ENTRY_TS))
+    );
+    b.try_set(
+        wrapping_add(tomb, slot),
+        wrapping_u8(g64(in flat, wrapping_add(entry_at, ENTRY_TOMB)))
+    );
+    set_bit(inout b, used, slot);
+    let ncols = cols.len() / COL_TRIPLE;
+    for c in 0..ncols {
+        let cb = wrapping_mul(c, COL_TRIPLE);
+        let nulls = g64(in cols, cb);
+        let data = g64(in cols, wrapping_add(cb, COL_DATA_OFF));
+        let width = g64(in cols, wrapping_add(cb, COL_WIDTH_OFF));
+        let vb = wrapping_add(
+            wrapping_add(entry_at, ENTRY_HEAD_WORDS),
+            wrapping_mul(ENTRY_COL_WORDS, c)
+        );
+        let kind = g64(in flat, vb);
+        let a = g64(in flat, wrapping_add(vb, ENTRY_COL_A));
+        let len = g64(in flat, wrapping_add(vb, ENTRY_COL_B));
+        if kind == COL_NULL {
+            set_bit(inout b, nulls, slot);
+        } else {
+            clear_bit(inout b, nulls, slot);
+            if kind == COL_FIXED {
+                let at = wrapping_add(data, wrapping_mul(width, slot));
+                if width == FIXED_BOOL_WIDTH {
+                    b.try_set(at, wrapping_u8(a));
+                } else {
+                    let _ = b.try_write_u64_le(at, a);
+                }
+            } else {
+                let cell = wrapping_add(data, wrapping_mul(VAR_CELL_STRIDE, slot));
+                if len == 0 {
+                    wr16(inout b, cell, 0);
+                    wr16(inout b, wrapping_add(cell, VAR_LEN_CELL), 0);
+                } else {
+                    top = wrapping_sub(top, len);
+                    b.try_copy_from(top, in pool[a..wrapping_add(a, len)]);
+                    wr16(inout b, cell, top);
+                    wr16(inout b, wrapping_add(cell, VAR_LEN_CELL), len);
+                }
+            }
+        }
+    }
+    top
+}
+
+// Writes `slots.len()` entries, entry `i` into physical slot `slots[i]`,
+// growing the heap down from `top`. Returns the new heap top.
+pub fn write_entries(
+    inout b: Slice[u8],
+    used: u64,
+    keys: u64,
+    tomb: u64,
+    in cols: Slice[u64],
+    in slots: Slice[u64],
+    in flat: Slice[u64],
+    in pool: Slice[u8],
+    top_in: u64
+) -> u64 {
+    let stride = entry_stride(cols.len() / COL_TRIPLE);
+    let mut top = top_in;
+    for i in 0..slots.len() {
+        top = write_one(
+            inout b,
+            used,
+            keys,
+            tomb,
+            in cols,
+            in flat,
+            in pool,
+            g64(in slots, i),
+            wrapping_mul(i, stride),
+            top
+        );
+    }
+    top
+}
+
+// Reads the `n` entries at directory positions `0..n` of a validated leaf
+// into `r#out`; a tombstone reads as all-null columns.
+pub fn read_entries(
+    in b: Slice[u8],
+    dir: u64,
+    keys: u64,
+    tomb: u64,
+    in cols: Slice[u64],
+    n: u64,
+    inout r#out: Slice[u64]
+) {
+    let ncols = cols.len() / COL_TRIPLE;
+    let stride = entry_stride(ncols);
+    for pos in 0..n {
+        let slot = rd16(in b, wrapping_add(dir, wrapping_mul(DIR_STRIDE, pos)));
+        let kbase = wrapping_add(keys, wrapping_mul(KEY_STRIDE, slot));
+        let at = wrapping_mul(pos, stride);
+        let is_tomb = get(in b, wrapping_add(tomb, slot));
+        let _ = r#out.try_set(at, rd64(in b, kbase));
+        let _ = r#out
+            .try_set(wrapping_add(at, ENTRY_TS), rd64(in b, wrapping_add(kbase, KEY_TS_OFF)));
+        let _ = r#out.try_set(wrapping_add(at, ENTRY_TOMB), is_tomb);
+        for c in 0..ncols {
+            let cb = wrapping_mul(c, COL_TRIPLE);
+            let nulls = g64(in cols, cb);
+            let data = g64(in cols, wrapping_add(cb, COL_DATA_OFF));
+            let width = g64(in cols, wrapping_add(cb, COL_WIDTH_OFF));
+            let vb = wrapping_add(
+                wrapping_add(at, ENTRY_HEAD_WORDS),
+                wrapping_mul(ENTRY_COL_WORDS, c)
+            );
+            if is_tomb == 0 && !bit(in b, nulls, slot) {
+                if width == FIXED_U64_WIDTH {
+                    let _ = r#out.try_set(vb, COL_FIXED);
+                    let _ = r#out.try_set(
+                        wrapping_add(vb, ENTRY_COL_A),
+                        rd64(in b, wrapping_add(data, wrapping_mul(width, slot)))
+                    );
+                } else if width == FIXED_BOOL_WIDTH {
+                    let _ = r#out.try_set(vb, COL_FIXED);
+                    let _ = r#out.try_set(
+                        wrapping_add(vb, ENTRY_COL_A),
+                        get(in b, wrapping_add(data, slot))
+                    );
+                } else {
+                    let cell = wrapping_add(data, wrapping_mul(VAR_CELL_STRIDE, slot));
+                    let _ = r#out.try_set(vb, COL_VAR);
+                    let _ = r#out.try_set(wrapping_add(vb, ENTRY_COL_A), rd16(in b, cell));
+                    let _ = r#out.try_set(
+                        wrapping_add(vb, ENTRY_COL_B),
+                        rd16(in b, wrapping_add(cell, VAR_LEN_CELL))
+                    );
+                }
+            }
+        }
+    }
+}

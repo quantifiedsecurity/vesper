@@ -2639,6 +2639,26 @@ impl View {
     }
 }
 
+/// Decode each page of [`bench_leaf_pages`] and build it again; a digest of
+/// the rebuilt pages. Hook of the `leaf_build_abba` example.
+#[doc(hidden)]
+pub fn bench_leaf_rebuild(pages: &[Vec<u8>]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut out = vec![0u8; PAGE_SIZE];
+    for b in pages {
+        let (lay, entries) = pages::leaf_decode(b).expect("valid leaf");
+        assert!(pages::leaf_build(
+            &mut out,
+            7,
+            &lay.types,
+            &entries,
+            usize::MAX
+        ));
+        h = (h ^ pages::rd64(&out, 64) ^ out.len() as u64).wrapping_mul(0x100_0000_01b3);
+    }
+    h
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

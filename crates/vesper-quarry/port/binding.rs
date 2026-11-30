@@ -770,8 +770,10 @@ unsafe extern "C" {
     fn vesper_quarry_leaf_compact(b: *mut u64, dir: i64, end_off: i64, var_cols: *mut u64, scratch: *mut u64) -> i64;
     fn vesper_quarry_leaf_garbage(b: *mut u64, dir: i64, var_cols: *mut u64) -> i64;
     fn vesper_quarry_leaf_max_capacity(type_tags: *mut u64) -> i64;
+    fn vesper_quarry_leaf_read_entries(b: *mut u64, dir: i64, keys: i64, tomb: i64, cols: *mut u64, n: i64, out: *mut u64) -> i64;
     fn vesper_quarry_leaf_remove(b: *mut u64, dir: i64, used: i64, keys: i64, tomb: i64, end_off: i64, cols: *mut u64, pos: i64) -> i64;
     fn vesper_quarry_leaf_search(b: *mut u64, dir: i64, keys: i64, rowid: i64, inv_ts: i64) -> i64;
+    fn vesper_quarry_leaf_write_entries(b: *mut u64, used: i64, keys: i64, tomb: i64, cols: *mut u64, slots: *mut u64, flat: *mut u64, pool: *mut u64, top: i64) -> i64;
     fn vesper_quarry_meta_decode(b: *mut u64, out_hdr: *mut u64, out_tables: *mut u64, out_cols: *mut u64, out_indexes: *mut u64) -> i64;
     fn vesper_quarry_optimize(result: *mut u64, plan: *mut u64) -> i64;
     fn vesper_quarry_page_insert(b: *mut u64, record: *mut u64) -> i64;
@@ -906,6 +908,15 @@ pub fn leaf_max_capacity(type_tags: &[u8]) -> u64 {
     raw as u64
 }
 
+/// Calls `leaf_read_entries` of the Vesper library `quarry` (`vesper_quarry_leaf_read_entries`).
+pub fn leaf_read_entries(b: &[u8], dir: u64, keys: u64, tomb: u64, cols: &[u64], n: u64, out: &mut [u64]) -> () {
+    // SAFETY: `vesper_quarry_leaf_read_entries` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(b, |view_b| vesper_port_abi::with_slice(cols, |view_cols| vesper_port_abi::with_slice_mut(out, |view_out| unsafe { vesper_quarry_leaf_read_entries(view_b, dir as i64, keys as i64, tomb as i64, view_cols, n as i64, view_out) })));
+    { let _ = raw; }
+}
+
 /// Calls `leaf_remove` of the Vesper library `quarry` (`vesper_quarry_leaf_remove`).
 pub fn leaf_remove(b: &mut [u8], dir: u64, used: u64, keys: u64, tomb: u64, end_off: u64, cols: &[u64], pos: u64) -> () {
     // SAFETY: `vesper_quarry_leaf_remove` has exactly this signature in the export ABI; every
@@ -921,6 +932,15 @@ pub fn leaf_search(b: &[u8], dir: u64, keys: u64, rowid: u64, inv_ts: u64) -> u6
     // pointer is a live, writable buffer of the size the ABI requires, and
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_slice(b, |view_b| unsafe { vesper_quarry_leaf_search(view_b, dir as i64, keys as i64, rowid as i64, inv_ts as i64) });
+    raw as u64
+}
+
+/// Calls `leaf_write_entries` of the Vesper library `quarry` (`vesper_quarry_leaf_write_entries`).
+pub fn leaf_write_entries(b: &mut [u8], used: u64, keys: u64, tomb: u64, cols: &[u64], slots: &[u64], flat: &[u64], pool: &[u8], top: u64) -> u64 {
+    // SAFETY: `vesper_quarry_leaf_write_entries` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice_mut(b, |view_b| vesper_port_abi::with_slice(cols, |view_cols| vesper_port_abi::with_slice(slots, |view_slots| vesper_port_abi::with_slice(flat, |view_flat| vesper_port_abi::with_slice(pool, |view_pool| unsafe { vesper_quarry_leaf_write_entries(view_b, used as i64, keys as i64, tomb as i64, view_cols, view_slots, view_flat, view_pool, top as i64) })))));
     raw as u64
 }
 

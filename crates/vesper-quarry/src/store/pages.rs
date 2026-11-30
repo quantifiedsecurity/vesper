@@ -740,6 +740,7 @@ pub(crate) fn layout_of(b: &[u8]) -> StoreResult<LeafLayout> {
 fn bit(b: &[u8], base: usize, i: usize) -> bool {
     b[base + i / 8] & (1 << (i % 8)) != 0
 }
+#[cfg(test)]
 fn set_bit(b: &mut [u8], base: usize, i: usize, on: bool) {
     if on {
         b[base + i / 8] |= 1 << (i % 8);
@@ -773,6 +774,7 @@ pub(crate) fn leaf_search(b: &[u8], lay: &LeafLayout, key: Key) -> Result<usize,
         Err(idx)
     }
 }
+#[cfg(test)]
 fn read_value(b: &[u8], lay: &LeafLayout, col: usize, slot: usize) -> StoreResult<Value> {
     let (nulls, data, s) = lay.cols[col];
     if bit(b, nulls, slot) {
@@ -809,6 +811,7 @@ fn read_value(b: &[u8], lay: &LeafLayout, col: usize, slot: usize) -> StoreResul
         }
     })
 }
+#[cfg(test)]
 fn var_slice<'a>(b: &'a [u8], _lay: &LeafLayout, off: usize, len: usize) -> StoreResult<&'a [u8]> {
     if len == 0 {
         return Ok(&[]);
@@ -818,6 +821,7 @@ fn var_slice<'a>(b: &'a [u8], _lay: &LeafLayout, off: usize, len: usize) -> Stor
     }
     Ok(&b[off..off + len])
 }
+#[cfg(test)]
 fn read_entry(b: &[u8], lay: &LeafLayout, slot: usize) -> StoreResult<Entry> {
     let key = Key::read(b, lay.keys + 16 * slot);
     let tomb = match b[lay.tomb + slot] {
@@ -868,12 +872,136 @@ pub(crate) fn leaf_decode(b: &[u8]) -> StoreResult<(LeafLayout, Vec<Entry>)> {
             .unwrap_or("leaf check");
         return Err(corrupt(msg));
     }
-    let n = count(b);
-    let mut entries = Vec::with_capacity(n);
-    for pos in 0..n {
-        entries.push(read_entry(b, &lay, leaf_slot(b, &lay, pos))?);
-    }
+    let entries = read_entries(b, &lay)?;
     Ok((lay, entries))
+}
+const ENTRY_HEAD_WORDS: usize = 3;
+const ENTRY_COL_WORDS: usize = 3;
+const COL_NULL: u64 = 0;
+const COL_FIXED: u64 = 1;
+const COL_VAR: u64 = 2;
+
+/// `(nulls, data, width)` per column, as the Vesper leaf functions take them.
+fn leaf_col_words(lay: &LeafLayout) -> Vec<u64> {
+    let mut cols = Vec::with_capacity(lay.cols.len() * LEAF_COL_TRIPLE);
+    for &(nulls, data, st) in &lay.cols {
+        cols.push(nulls as u64);
+        cols.push(data as u64);
+        cols.push(match st {
+            Store::Fixed(w) => w as u64,
+            Store::Var => LEAF_VAR_WIDTH,
+        });
+    }
+    cols
+}
+
+/// Writes `entries[i]` into physical slot `slots[i]` in Vesper, growing the
+/// heap down from `top`; returns the new heap top.
+fn write_entries(
+    b: &mut [u8],
+    lay: &LeafLayout,
+    slots: &[u64],
+    entries: &[&Entry],
+    top: usize,
+) -> usize {
+    let mut flat =
+        Vec::with_capacity(entries.len() * (ENTRY_HEAD_WORDS + ENTRY_COL_WORDS * lay.cols.len()));
+    let mut pool = Vec::new();
+    for e in entries {
+        flat.extend([e.key.rowid, e.key.inv_ts, u64::from(e.tomb)]);
+        for c in 0..lay.cols.len() {
+            let v = if e.tomb { &Value::Null } else { &e.values[c] };
+            let (kind, a, n) = match v {
+                Value::Null => (COL_NULL, 0, 0),
+                Value::U64(x) => (COL_FIXED, *x, 0),
+                Value::I64(x) => (COL_FIXED, *x as u64, 0),
+                Value::F64(x) => (COL_FIXED, x.to_bits(), 0),
+                Value::Bool(x) => (COL_FIXED, u64::from(*x), 0),
+                Value::Text(s) => (
+                    COL_VAR,
+                    pool.len() as u64,
+                    push_bytes(&mut pool, s.as_bytes()),
+                ),
+                Value::Bytes(x) => (COL_VAR, pool.len() as u64, push_bytes(&mut pool, x)),
+            };
+            flat.extend([kind, a, n]);
+        }
+    }
+    crate::port::binding::leaf_write_entries(
+        b,
+        lay.used as u64,
+        lay.keys as u64,
+        lay.tomb as u64,
+        &leaf_col_words(lay),
+        slots,
+        &flat,
+        &pool,
+        top as u64,
+    ) as usize
+}
+fn push_bytes(pool: &mut Vec<u8>, bytes: &[u8]) -> u64 {
+    pool.extend_from_slice(bytes);
+    bytes.len() as u64
+}
+
+/// Reads every entry of a validated leaf in key order (Vesper reads the
+/// words; the values are built here).
+fn read_entries(b: &[u8], lay: &LeafLayout) -> StoreResult<Vec<Entry>> {
+    let n = count(b);
+    let ncols = lay.types.len();
+    let stride = ENTRY_HEAD_WORDS + ENTRY_COL_WORDS * ncols;
+    let mut words = vec![0u64; n * stride];
+    crate::port::binding::leaf_read_entries(
+        b,
+        lay.dir as u64,
+        lay.keys as u64,
+        lay.tomb as u64,
+        &leaf_col_words(lay),
+        n as u64,
+        &mut words,
+    );
+    let mut entries = Vec::with_capacity(n);
+    for w in words.chunks_exact(stride) {
+        let tomb = w[2] != 0;
+        let mut values = Vec::new();
+        if !tomb {
+            values.reserve(ncols);
+            for (c, &ty) in lay.types.iter().enumerate() {
+                let [kind, a, len] = w[ENTRY_HEAD_WORDS + ENTRY_COL_WORDS * c..][..ENTRY_COL_WORDS]
+                else {
+                    unreachable!()
+                };
+                values.push(match (kind, ty) {
+                    (COL_NULL, _) => Value::Null,
+                    (_, ScalarType::U64) => Value::U64(a),
+                    (_, ScalarType::I64) => Value::I64(a as i64),
+                    (_, ScalarType::F64) => Value::F64(f64::from_bits(a)),
+                    (_, ScalarType::Bool) => Value::Bool(a != 0),
+                    (_, t) => {
+                        let bytes: &[u8] = if len == 0 {
+                            &[]
+                        } else {
+                            &b[a as usize..(a + len) as usize]
+                        };
+                        if t == ScalarType::Text {
+                            Value::Text(String::from_utf8_lossy(bytes).into_owned())
+                        } else {
+                            Value::Bytes(bytes.to_vec())
+                        }
+                    }
+                });
+            }
+        }
+        entries.push(Entry {
+            key: Key {
+                rowid: w[0],
+                inv_ts: w[1],
+            },
+            tomb,
+            values,
+        });
+    }
+    Ok(entries)
 }
 #[cfg(test)]
 fn slot_is_zero(b: &[u8], lay: &LeafLayout, s: usize) -> bool {
@@ -923,6 +1051,8 @@ pub(crate) fn leaf_garbage(b: &[u8], lay: &LeafLayout) -> usize {
     let nvar = pack_var_cols(lay, &mut var_cols);
     crate::port::binding::leaf_garbage(b, lay.dir as u64, &var_cols[..nvar]) as usize
 }
+/// The Rust entry writer the port replaced; the differential reference.
+#[cfg(test)]
 fn write_entry(b: &mut [u8], lay: &LeafLayout, slot: usize, e: &Entry, top: &mut usize) {
     e.key.write(b, lay.keys + 16 * slot);
     b[lay.tomb + slot] = u8::from(e.tomb);
@@ -987,11 +1117,11 @@ pub(crate) fn leaf_build(
         b[34 + i] = type_tag(t);
     }
     wr16(b, 26, c as u16);
-    let mut top = PAGE_SIZE;
-    for (pos, e) in entries.iter().enumerate() {
-        write_entry(b, &lay, pos, e, &mut top);
+    let slots: Vec<u64> = (0..n as u64).collect();
+    let refs: Vec<&Entry> = entries.iter().collect();
+    let top = write_entries(b, &lay, &slots, &refs, PAGE_SIZE);
+    for pos in 0..n {
         wr16(b, lay.dir + 2 * pos, pos as u16);
-        set_bit(b, lay.used, pos, true);
     }
     set_count(b, n);
     set_free_offset(b, top);
@@ -1015,10 +1145,8 @@ pub(crate) fn leaf_insert(b: &mut [u8], lay: &LeafLayout, pos: usize, e: &Entry)
     let Some(slot) = (0..lay.c).find(|&s| !bit(b, lay.used, s)) else {
         return false;
     };
-    let mut top = heap_start(b);
-    write_entry(b, lay, slot, e, &mut top);
+    let top = write_entries(b, lay, &[slot as u64], &[e], heap_start(b));
     set_free_offset(b, top);
-    set_bit(b, lay.used, slot, true);
     b.copy_within(lay.dir + 2 * pos..lay.dir + 2 * n, lay.dir + 2 * pos + 2);
     wr16(b, lay.dir + 2 * pos, slot as u16);
     set_count(b, n + 1);
@@ -1053,6 +1181,126 @@ pub(crate) fn leaf_remove(b: &mut [u8], lay: &LeafLayout, pos: usize) {
 #[cfg(test)]
 mod leaf_differential {
     use super::*;
+
+    /// `leaf_build` as the Rust build ran it before the entry writer moved to
+    /// Vesper, with `write_entry` as the reference.
+    fn leaf_build_reference(
+        b: &mut [u8],
+        id: u64,
+        types: &[ScalarType],
+        entries: &[Entry],
+        max_entries: usize,
+    ) -> bool {
+        let n = entries.len();
+        let var: usize = entries.iter().map(var_bytes).sum();
+        let ceiling = max_capacity(types).min(max_entries);
+        if n > ceiling {
+            return false;
+        }
+        let mut c = (n + n / 2 + 4).min(ceiling).max(n.max(1));
+        while c > n.max(1) && leaf_layout(types, c).end + var > PAGE_SIZE {
+            c -= 1;
+        }
+        let lay = leaf_layout(types, c);
+        if lay.end + var > PAGE_SIZE {
+            return false;
+        }
+        let sib = if kind(b) == KIND_LEAF { sibling(b) } else { 0 };
+        format(b, id, KIND_LEAF, 0);
+        set_sibling(b, sib);
+        wr16(b, 32, types.len() as u16);
+        for (i, &t) in types.iter().enumerate() {
+            b[34 + i] = type_tag(t);
+        }
+        wr16(b, 26, c as u16);
+        let mut top = PAGE_SIZE;
+        for (pos, e) in entries.iter().enumerate() {
+            write_entry(b, &lay, pos, e, &mut top);
+            wr16(b, lay.dir + 2 * pos, pos as u16);
+            set_bit(b, lay.used, pos, true);
+        }
+        set_count(b, n);
+        set_free_offset(b, top);
+        true
+    }
+
+    const WRITE_CASES: u64 = 400;
+    const WRITE_ROWS: u64 = 40;
+    const TEXT_POOL: [&str; 5] = ["", "ada", "Zürich", "a longer text value", "x"];
+
+    #[test]
+    fn vesper_entry_writer_matches_the_rust_writer() {
+        let mut x: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut next = move || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        let all = [
+            ScalarType::U64,
+            ScalarType::I64,
+            ScalarType::F64,
+            ScalarType::Bool,
+            ScalarType::Text,
+            ScalarType::Bytes,
+        ];
+        for case in 0..WRITE_CASES {
+            let types: Vec<ScalarType> = (0..1 + next() % 6)
+                .map(|_| all[(next() % 6) as usize])
+                .collect();
+            let mut rowid = 0u64;
+            let entries: Vec<Entry> = (0..next() % WRITE_ROWS)
+                .map(|_| {
+                    rowid += 1 + next() % 3;
+                    let tomb = next() % 8 == 0;
+                    let values = if tomb {
+                        Vec::new()
+                    } else {
+                        types
+                            .iter()
+                            .map(|t| {
+                                if next() % 5 == 0 {
+                                    return Value::Null;
+                                }
+                                match t {
+                                    ScalarType::U64 => Value::U64(next()),
+                                    ScalarType::I64 => Value::I64(next() as i64),
+                                    ScalarType::F64 => Value::F64((next() % 1000) as f64 / 8.0),
+                                    ScalarType::Bool => Value::Bool(next() % 2 == 0),
+                                    ScalarType::Text => {
+                                        Value::Text(TEXT_POOL[(next() % 5) as usize].to_string())
+                                    }
+                                    ScalarType::Bytes => Value::Bytes(
+                                        (0..next() % 20).map(|_| next() as u8).collect(),
+                                    ),
+                                }
+                            })
+                            .collect()
+                    };
+                    Entry {
+                        key: Key::version(rowid, next() % 100),
+                        tomb,
+                        values,
+                    }
+                })
+                .collect();
+            let mut want = vec![0u8; PAGE_SIZE];
+            let mut got = vec![0u8; PAGE_SIZE];
+            let fits = leaf_build_reference(&mut want, 5, &types, &entries, usize::MAX);
+            assert_eq!(
+                fits,
+                leaf_build(&mut got, 5, &types, &entries, usize::MAX),
+                "case {case}"
+            );
+            assert_eq!(want, got, "case {case}: built pages differ");
+            if !fits {
+                continue;
+            }
+            let (_, back) = leaf_decode(&got).expect("decode");
+            assert_eq!(back, entries, "case {case}: round trip");
+        }
+    }
 
     /// The Rust leaf decoder the port replaced (#1401), the differential
     /// reference. Decodes and fully validates a leaf: directory permutation, occupancy
