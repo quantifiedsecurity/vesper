@@ -5,7 +5,8 @@ use self::boolean_contract::{Report, unlocated};
 use @vesper/coma::contract::{INVALID, UNKNOWN, VERIFIED};
 use @vesper/place-ir::{FnRow, InstRow, Lit, Op, Pat, Tag, Term};
 use @vesper/place-ir-lower::lower::L;
-use @vesper/check-data::types::TyKind;
+use @vesper/place-ir-lower::ast::Pt;
+use @vesper/check-data::types::{TyKind, TyPass};
 const MAX_VISITS: u64 = 64;
 const RIGHT: u64 = 2;
 const READ_WORDS: u64 = 4;
@@ -28,6 +29,7 @@ const HANDLER_ALIAS_COUNT: u64 = 3;
 const HANDLER_ALIASES: u64 = 4;
 const ALIAS_WORDS: u64 = 2;
 const RAISE_PATTERNS: u64 = 2;
+const NEVER_TYPE: Str = "Never";
 const BLOCK_HEADER: u64 = 4;
 const EDGE_WORDS: u64 = 2;
 const WORD_BITS: u64 = 64;
@@ -68,7 +70,8 @@ pub struct Exit {
     pub slots: ChunkSeq[u64],
     pub guard: ChunkSeq[Inequality],
     pub outcome: Outcome,
-    pub error: Option[u64]
+    pub error: Option[u64],
+    result: Option[u64]
 }
 struct Context {
     visits: u64,
@@ -76,14 +79,31 @@ struct Context {
     zero: u64,
     top: u64,
     base: u64,
-    body: u64,
-    owner: u32
+    body: u64
 }
 copy struct Cursor {
     function: FnRow,
     block: u64,
     offset: u64,
-    caught: bool
+    caught: bool,
+    owner: u32,
+    result: ResultKind
+}
+copy enum ResultKind {
+    ReturnsUnit,
+    ReturnsWord,
+    NeverReturns
+}
+copy struct HandlerClause {
+    function: FnRow,
+    bind: Option[u64]
+}
+copy struct AbortiveHandler {
+    body: FnRow,
+    body_result: ResultKind,
+    return_clause: HandlerClause,
+    raise_clause: HandlerClause,
+    result: ResultKind
 }
 fn register(in f: Frame, key: u64) -> Value {
     for i in 0..f.keys.len() {
@@ -172,11 +192,80 @@ fn result_word(in l: L, in state: Frame, inst: InstRow) -> Value {
         _ => Value::MissingRecordPlace,
     }
 }
+fn unit_type(in l: L, ty: u32) -> bool {
+    if ty == l.ctx.types.unit {
+        return true;
+    }
+    let node = l.ctx.types.node(ty);
+    node.kind == TyKind::Named && node.n == 0 && l.ctx.names.spells(node.name, in "Unit".as_bytes())
+}
+fn word_type(in l: L, ty: u32) -> bool {
+    self::place_word::typed_width(in l, widen_u64(ty)) == WORD_BITS
+}
+fn never_type(in l: L, ty: u32) -> bool {
+    let node = l.ctx.types.node(ty);
+    node.kind == TyKind::Named
+        && node.n == 0
+        && l.ctx.names.spells(node.name, in NEVER_TYPE.as_bytes())
+}
+fn handler_clause(
+    in l: L,
+    body: u64,
+    pat: Pt,
+    word_input: bool,
+    word_result: bool
+) -> Option[HandlerClause] {
+    let bind = if pat.kind == Pat::Bind && word_input {
+        Option::Some(pat.a)
+    } else if pat.kind == Pat::Wild {
+        Option::None
+    } else {
+        return Option::None;
+    };
+    for f in l.ast.fns {
+        if !f.has_body || f.body != body || f.name != f.owner {
+            continue;
+        }
+        if (word_result && !word_type(in l, f.result))
+            || (!word_result && !unit_type(in l, f.result))
+        {
+            return Option::None;
+        }
+        match bind {
+            Option::Some(symbol) => {
+                if f.param_count != 1 {
+                    return Option::None;
+                }
+                let param = l.ast.param(f.param_start);
+                if widen_u64(param.name) != symbol
+                    || !word_type(in l, param.ty)
+                    || param.pass != TyPass::Sink
+                    || param.proj_count != 0
+                {
+                    return Option::None;
+                }
+            },
+            Option::None => if f.param_count != 0 {
+                return Option::None;
+            },
+        }
+        return match graph(in l, f.name) {
+            Option::Some(function) =>
+                Option::Some(HandlerClause { function: function, bind: bind }),
+            Option::None => Option::None,
+        };
+    }
+    Option::None
+}
 
-// Admit a stateless lexical Fail[u64] handler with two empty wildcard
-// clauses. The lowered body keeps the enclosing mutable slots by reference.
-fn abortive_body(in l: L, inst: InstRow, owner: u32) -> Option[FnRow] {
-    if inst.n <= HANDLER_ALIASES || l.program.op(inst.a) != 0 || inst.ty != l.ctx.types.unit {
+// The body borrows the enclosing slots. Clauses may consume their own
+// scalar input and must omit the continuation and ambient captures.
+fn abortive_handler(in l: L, inst: InstRow, owner: u32) -> Option[AbortiveHandler] {
+    let result_word = word_type(in l, inst.ty);
+    if inst.n <= HANDLER_ALIASES
+        || l.program.op(inst.a) != 0
+        || (!result_word && !unit_type(in l, inst.ty))
+    {
         return Option::None;
     }
     let aliases = l.program.op(wrapping_add(inst.a, HANDLER_ALIAS_COUNT));
@@ -213,25 +302,70 @@ fn abortive_body(in l: L, inst: InstRow, owner: u32) -> Option[FnRow] {
         if ret.pattern_count != 1
             || raise.pattern_count != RAISE_PATTERNS
             || !l.ctx.names.spells(raise.name, in "raise".as_bytes())
-            || !l.ast.is_empty_block(ret.body)
-            || !l.ast.is_empty_block(raise.body)
-            || l.ast.pt(l.ast.x(ret.pattern_start)).kind != Pat::Wild
+            || l.ast.pt(l.ast.x(wrapping_add(raise.pattern_start, 1))).kind != Pat::Wild
         {
             return Option::None;
         }
-        for i in 0..RAISE_PATTERNS {
-            if l.ast.pt(l.ast.x(wrapping_add(raise.pattern_start, i))).kind != Pat::Wild {
-                return Option::None;
-            }
-        }
         for f in l.ast.fns {
             if f.has_body && f.body == h.body && f.owner == owner && f.name != owner {
-                return graph(in l, f.name);
+                let body_word = word_type(in l, f.result);
+                let body_result = if body_word {
+                    ResultKind::ReturnsWord
+                } else if unit_type(in l, f.result) {
+                    ResultKind::ReturnsUnit
+                } else if never_type(in l, f.result) {
+                    ResultKind::NeverReturns
+                } else {
+                    return Option::None;
+                };
+                let body = match graph(in l, f.name) {
+                    Option::Some(v) => v,
+                    Option::None => return Option::None,
+                };
+                let return_clause = match handler_clause(
+                    in l,
+                    ret.body,
+                    l.ast.pt(l.ast.x(ret.pattern_start)),
+                    body_word,
+                    result_word
+                ) {
+                    Option::Some(v) => v,
+                    Option::None => return Option::None,
+                };
+                let raise_clause = match handler_clause(
+                    in l,
+                    raise.body,
+                    l.ast.pt(l.ast.x(raise.pattern_start)),
+                    true,
+                    result_word
+                ) {
+                    Option::Some(v) => v,
+                    Option::None => return Option::None,
+                };
+                return Option::Some(AbortiveHandler {
+                    body: body,
+                    body_result: body_result,
+                    return_clause: return_clause,
+                    raise_clause: raise_clause,
+                    result: if result_word {
+                        ResultKind::ReturnsWord
+                    } else {
+                        ResultKind::ReturnsUnit
+                    }
+                });
             }
         }
         return Option::None;
     }
     Option::None
+}
+fn continue_with(in parent: Frame, in exit: Exit) -> Frame {
+    let mut state = fork(in parent);
+    state.slots.clear();
+    state.slots.extend(in exit.slots.as_slice());
+    state.guard.clear();
+    state.guard.extend(in exit.guard.as_slice());
+    state
 }
 fn index(in l: L, in t: Layout, in src: Slice[u8], root: u64, path: u64, write: bool) -> u64 {
     for i in 0..t.slots.len() {
@@ -326,7 +460,7 @@ fn walk(
             continue;
         }
         if inst.op == Op::Handle {
-            let nested = match abortive_body(in l, inst, c.owner) {
+            let handler = match abortive_handler(in l, inst, cursor.owner) {
                 Option::Some(v) => v,
                 Option::None => return unlocated(INVALID),
             };
@@ -343,33 +477,60 @@ fn walk(
                 inout c,
                 inout handled,
                 sink input,
-                Cursor { function: nested, block: 0, offset: 0, caught: true }
+                Cursor {
+                    function: handler.body,
+                    block: 0,
+                    offset: 0,
+                    caught: true,
+                    owner: cursor.owner,
+                    result: handler.body_result
+                }
             );
             if status.status != VERIFIED {
                 return status;
             }
             for exit in handled {
-                let mut next = fork(in state);
-                next.slots.clear();
-                next.slots.extend(in exit.slots.as_slice());
-                next.guard.clear();
-                next.guard.extend(in exit.guard.as_slice());
                 if exit.outcome == Outcome::AffineCancelled {
                     if exits.len() >= MAX_VISITS {
                         return unlocated(UNKNOWN);
                     }
+                    let next = continue_with(in state, in exit);
                     exits.push(Exit {
                         slots: next.slots,
                         guard: next.guard,
                         outcome: exit.outcome,
-                        error: Option::None
+                        error: Option::None,
+                        result: Option::None
                     });
                     continue;
                 }
-                next.keys.push(widen_u64(inst.dest));
-                next.regs.push(Value::Unit);
-                let mut after = cursor;
-                after.offset = wrapping_add(wrapping_sub(j, block.i0), 1);
+                let failed = exit.outcome == Outcome::AffineFailed;
+                let clause = if failed {
+                    handler.raise_clause
+                } else {
+                    handler.return_clause
+                };
+                let mut input = continue_with(in state, in exit);
+                input.keys.clear();
+                input.regs.clear();
+                input.locals.clear();
+                match clause.bind {
+                    Option::Some(symbol) => {
+                        for slot in layout.slots {
+                            if named(in l, symbol, in src, slot.root) {
+                                return unlocated(INVALID);
+                            }
+                        }
+                        let term = if failed { exit.error } else { exit.result };
+                        match term {
+                            Option::Some(v) =>
+                                input.locals.push(Local { symbol: symbol, value: Value::Word(v) }),
+                            Option::None => return unlocated(INVALID),
+                        }
+                    },
+                    Option::None => {},
+                }
+                let mut results = ChunkSeq::new[Exit]();
                 let status = walk(
                     in l,
                     in src,
@@ -377,12 +538,46 @@ fn walk(
                     inout a,
                     in pre,
                     inout c,
-                    inout exits,
-                    sink next,
-                    after
+                    inout results,
+                    sink input,
+                    Cursor {
+                        function: clause.function,
+                        block: 0,
+                        offset: 0,
+                        caught: false,
+                        owner: clause.function.name,
+                        result: handler.result
+                    }
                 );
                 if status.status != VERIFIED {
                     return status;
+                }
+                for result in results {
+                    if result.outcome != Outcome::AffineNormal {
+                        return unlocated(INVALID);
+                    }
+                    let mut next = continue_with(in state, in result);
+                    next.keys.push(widen_u64(inst.dest));
+                    next.regs.push(match result.result {
+                        Option::Some(term) => Value::Word(term),
+                        Option::None => Value::Unit,
+                    });
+                    let mut after = cursor;
+                    after.offset = wrapping_add(wrapping_sub(j, block.i0), 1);
+                    let status = walk(
+                        in l,
+                        in src,
+                        in layout,
+                        inout a,
+                        in pre,
+                        inout c,
+                        inout exits,
+                        sink next,
+                        after
+                    );
+                    if status.status != VERIFIED {
+                        return status;
+                    }
                 }
             }
             return unlocated(VERIFIED);
@@ -509,7 +704,8 @@ fn walk(
                         slots: state.slots,
                         guard: state.guard,
                         outcome: Outcome::AffineFailed,
-                        error: Option::Some(term)
+                        error: Option::Some(term),
+                        result: Option::None
                     });
                     return unlocated(VERIFIED);
                 },
@@ -549,7 +745,8 @@ fn walk(
                 slots: slots,
                 guard: guard,
                 outcome: Outcome::AffineCancelled,
-                error: Option::None
+                error: Option::None,
+                result: Option::None
             });
             Value::Unit
         } else if inst.op == Op::Call
@@ -576,10 +773,17 @@ fn walk(
                 slots: state.slots,
                 guard: state.guard,
                 outcome: Outcome::AffineFailed,
-                error: error
+                error: error,
+                result: Option::None
             });
             return unlocated(VERIFIED);
-        } else if inst.op == Op::Unit && inst.n == 0 {
+        } else if (inst.op == Op::Unit && inst.n == 0)
+            || (inst.op == Op::Tuple
+                && inst.n == 1
+                && root == 0
+                && l.program.tag(at) == Tag::Raw
+                && unit_type(in l, inst.ty))
+        {
             Value::Unit
         } else {
             return unlocated(INVALID);
@@ -589,15 +793,25 @@ fn walk(
     }
     let at = block.ta;
     if block.term == Term::Return && block.tn == 1 {
-        match register(in state, l.program.op(at)) {
-            Value::Unit => {},
+        let result = match register(in state, l.program.op(at)) {
+            Value::Word(term) => if cursor.result == ResultKind::ReturnsWord {
+                Option::Some(term)
+            } else {
+                return unlocated(INVALID);
+            },
+            Value::Unit => if cursor.result == ResultKind::ReturnsUnit {
+                Option::None
+            } else {
+                return unlocated(INVALID);
+            },
             _ => return unlocated(INVALID),
-        }
+        };
         exits.push(Exit {
             slots: state.slots,
             guard: state.guard,
             outcome: Outcome::AffineNormal,
-            error: Option::None
+            error: Option::None,
+            result: result
         });
         return unlocated(VERIFIED);
     }
@@ -609,6 +823,9 @@ fn walk(
         let mut yes = fork(in state);
         yes.guard.push(q);
         state.guard.push(negate(q));
+        let mut then = cursor;
+        then.block = l.program.op(wrapping_add(at, 1));
+        then.offset = 0;
         let done = walk(
             in l,
             in src,
@@ -618,16 +835,14 @@ fn walk(
             inout c,
             inout exits,
             sink yes,
-            Cursor {
-                function: fun,
-                block: l.program.op(wrapping_add(at, 1)),
-                offset: 0,
-                caught: cursor.caught
-            }
+            then
         );
         if done.status != VERIFIED {
             return done;
         }
+        let mut otherwise = cursor;
+        otherwise.block = l.program.op(wrapping_add(at, RIGHT));
+        otherwise.offset = 0;
         return walk(
             in l,
             in src,
@@ -637,12 +852,7 @@ fn walk(
             inout c,
             inout exits,
             sink state,
-            Cursor {
-                function: fun,
-                block: l.program.op(wrapping_add(at, RIGHT)),
-                offset: 0,
-                caught: cursor.caught
-            }
+            otherwise
         );
     }
     if block.term == Term::Jump && block.tn >= RIGHT {
@@ -662,6 +872,9 @@ fn walk(
             state.keys.push(l.program.op(wrapping_add(next.ha, header)));
             state.regs.push(value);
         }
+        let mut next = cursor;
+        next.block = target;
+        next.offset = 0;
         return walk(
             in l,
             in src,
@@ -671,7 +884,7 @@ fn walk(
             inout c,
             inout exits,
             sink state,
-            Cursor { function: fun, block: target, offset: 0, caught: cursor.caught }
+            next
         );
     }
     unlocated(INVALID)
@@ -711,15 +924,7 @@ pub fn check(
         keys: ChunkSeq::new[u64](),
         regs: ChunkSeq::new[Value]()
     };
-    let mut c = Context {
-        visits: 0,
-        budget: budget,
-        zero: zero,
-        top: top,
-        base: base,
-        body: body,
-        owner: fun.name
-    };
+    let mut c = Context { visits: 0, budget: budget, zero: zero, top: top, base: base, body: body };
     walk(
         in l,
         in src,
@@ -729,6 +934,13 @@ pub fn check(
         inout c,
         inout exits,
         sink f,
-        Cursor { function: fun, block: 0, offset: 0, caught: false }
+        Cursor {
+            function: fun,
+            block: 0,
+            offset: 0,
+            caught: false,
+            owner: fun.name,
+            result: ResultKind::ReturnsUnit
+        }
     )
 }
