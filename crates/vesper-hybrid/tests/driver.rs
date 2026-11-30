@@ -835,7 +835,7 @@ fn wasm_driver_reports_output_path_and_rename_errors() {
                 .lines()
                 .any(|line| line.starts_with(WASM_STATS_PREFIX)
                     && line.ends_with(WASM_STATS_NO_FALLBACK)),
-            "{path:?}: {report}"
+            "{path:?}: {vesper:?}"
         );
         let (_, stderr) = stat(&vesper.stderr, WASM_STATS_PREFIX, WASM_STATS_COMPONENTS);
         assert!(!rust.status.success(), "{path:?}: {rust:?}");
@@ -893,7 +893,7 @@ fn wasm_driver_reports_temporary_open_errors() {
                 .lines()
                 .any(|line| line.starts_with(WASM_STATS_PREFIX)
                     && line.ends_with(WASM_STATS_NO_FALLBACK)),
-            "{path:?}: {report}"
+            "{path:?}: {vesper:?}"
         );
         let (_, stderr) = stat(&vesper.stderr, WASM_STATS_PREFIX, WASM_STATS_COMPONENTS);
         let expected = String::from_utf8_lossy(&rust.stderr);

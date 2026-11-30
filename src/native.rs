@@ -2771,6 +2771,16 @@ fn isa_with_flags(
     } else {
         cranelift_native::builder().map_err(str::to_string)?
     };
+    if builder.triple().operating_system == target_lexicon::OperatingSystem::Windows {
+        // Windows grows the stack one guard page at a time. Touch each page
+        // before allocating large native frames, without a runtime libcall.
+        flags
+            .set("enable_probestack", "true")
+            .map_err(|e| e.to_string())?;
+        flags
+            .set("probestack_strategy", "inline")
+            .map_err(|e| e.to_string())?;
+    }
     if matches!(
         builder.triple().operating_system,
         target_lexicon::OperatingSystem::Linux
