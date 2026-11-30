@@ -1,0 +1,377 @@
+// Restart-based model refinement over explicitly tagged EUF and integer
+// atoms. The certificate kernel rechecks every lemma and the final proof.
+// This does not implement incremental theory propagation or Nelson-Oppen.
+use @vesper/cert::combined_theory::{check, BOOLEAN_ATOM, EUF_ATOM, INTEGER_ATOM};
+use @vesper/cert::theory::{Terms, Lemma as EufLemma, Refutation};
+use @vesper/cert::arith_theory::{Atoms, IntegerLemma};
+use @vesper/cert::euf::check_horn_lemma;
+use @vesper/cert::farkas::check_rounded_lemma;
+use self::dpll::LITERAL_RADIX;
+use self::euf::prove_horn;
+use self::lia::{find_integer_conflict, MAX_COLUMNS, MAX_ROWS};
+
+const MAX_LEMMAS: u64 = 256;
+
+pub struct Witness {
+    pub euf: ChunkSeq[EufLemma],
+    pub integer: ChunkSeq[IntegerLemma],
+    pub order_kinds: ChunkSeq[u64],
+    pub order_indices: ChunkSeq[u64],
+    pub refutation: Refutation,
+}
+
+fn at(in xs: ChunkSeq[u64], i: u64) -> u64 {
+    xs.try_get(i).unwrap_or(0)
+}
+
+fn euf_lemma(
+    in terms: Terms,
+    in kinds: ChunkSeq[u64],
+    in model: ChunkSeq[u64],
+    budget: u64
+) -> Option[EufLemma] {
+    let mut premises = ChunkSeq::new[u64]();
+    let mut goals = ChunkSeq::new[u64]();
+    for atom in 0..kinds.len() {
+        if at(in kinds, atom) != EUF_ATOM {
+            continue;
+        }
+        match model.try_get(atom) {
+            Option::Some(v) => {
+                let positive = wrapping_mul(wrapping_add(atom, 1), LITERAL_RADIX);
+                if v == 1 {
+                    premises.push(wrapping_add(positive, 1));
+                } else {
+                    goals.push(positive);
+                }
+            },
+            Option::None => {},
+        }
+    }
+    for i in 0..goals.len() {
+        let mut clause = ChunkSeq::new[u64]();
+        clause.extend(in premises.as_slice());
+        clause.push(at(in goals, i));
+        let equality = match prove_horn(
+            in terms.symbols,
+            in terms.offsets,
+            in terms.children,
+            in terms.atom_left,
+            in terms.atom_right,
+            in clause,
+            budget
+        ) {
+            Option::Some(p) => p,
+            Option::None => continue,
+        };
+        let lemma = EufLemma {
+            clause: clause,
+            rules: equality.rules,
+            left: equality.left,
+            right: equality.right,
+            ref_a: equality.ref_a,
+            ref_b: equality.ref_b
+        };
+        if !check_horn_lemma(
+            in terms.symbols,
+            in terms.offsets,
+            in terms.children,
+            in terms.atom_left,
+            in terms.atom_right,
+            in lemma.clause,
+            in lemma.rules,
+            in lemma.left,
+            in lemma.right,
+            in lemma.ref_a,
+            in lemma.ref_b
+        ) {
+            return Option::None;
+        }
+        return Option::Some(lemma);
+    }
+    Option::None
+}
+
+fn integer_lemma(
+    in atoms: Atoms,
+    in kinds: ChunkSeq[u64],
+    in model: ChunkSeq[u64],
+    budget: u64
+) -> Option[IntegerLemma] {
+    let mut clause = ChunkSeq::new[u64]();
+    let mut coefficients = ChunkSeq::new[i64]();
+    let mut bounds = ChunkSeq::new[i64]();
+    for atom in 0..kinds.len() {
+        if at(in kinds, atom) != INTEGER_ATOM {
+            continue;
+        }
+        match model.try_get(atom) {
+            Option::Some(v) => {
+                let positive = wrapping_mul(wrapping_add(atom, 1), LITERAL_RADIX);
+                clause.push(
+                    if v == 1 {
+                        wrapping_add(positive, 1)
+                    } else {
+                        positive
+                    }
+                );
+                let bound = atoms.bounds.try_get(atom).unwrap_or(0);
+                bounds.push(
+                    if v == 1 {
+                        bound
+                    } else {
+                        match checked_sub_i64(-1, bound) {
+                            Option::Some(b) => b,
+                            Option::None => return Option::None
+                        }
+                    }
+                );
+                for column in 0..atoms.columns {
+                    let coefficient = atoms
+                        .coefficients
+                        .try_get(wrapping_add(wrapping_mul(atom, atoms.columns), column))
+                        .unwrap_or(0);
+                    coefficients.push(
+                        if v == 1 {
+                            coefficient
+                        } else {
+                            match checked_sub_i64(0, coefficient) {
+                                Option::Some(c) => c,
+                                Option::None => return Option::None
+                            }
+                        }
+                    );
+                }
+            },
+            Option::None => {},
+        }
+    }
+    let arithmetic = match find_integer_conflict(
+        atoms.columns,
+        in coefficients,
+        in bounds,
+        budget
+    ) {
+        Option::Some(p) => p,
+        Option::None => return Option::None,
+    };
+    let lemma = IntegerLemma {
+        clause: clause,
+        divisors: arithmetic.divisors,
+        multipliers: arithmetic.multipliers
+    };
+    if !check_rounded_lemma(
+        atoms.columns,
+        in atoms.coefficients,
+        in atoms.bounds,
+        in lemma.clause,
+        in lemma.divisors,
+        in lemma.multipliers
+    ) {
+        return Option::None;
+    }
+    Option::Some(lemma)
+}
+
+// Each refinement and Boolean solve has a separate budget. None covers
+// satisfiable, invalid, unsupported, and exhausted inputs.
+pub fn refute(
+    in input: ChunkSeq[u64],
+    in input_offsets: ChunkSeq[u64],
+    in kinds: ChunkSeq[u64],
+    in terms: Terms,
+    in atoms: Atoms,
+    lemma_limit: u64,
+    theory_budget: u64,
+    search_budget: u64
+) -> Option[Witness] {
+    if lemma_limit > MAX_LEMMAS
+        || terms.atom_left.len() != kinds.len()
+        || terms.atom_right.len() != kinds.len()
+        || atoms.bounds.len() != kinds.len()
+        || atoms.columns > MAX_COLUMNS
+        || kinds.len() > MAX_ROWS
+        || atoms.coefficients.len() != wrapping_mul(atoms.columns, kinds.len())
+    {
+        return Option::None;
+    }
+    for i in 0..kinds.len() {
+        let kind = at(in kinds, i);
+        if kind != BOOLEAN_ATOM && kind != EUF_ATOM && kind != INTEGER_ATOM {
+            return Option::None;
+        }
+    }
+    let mut variables: u64 = 0;
+    for i in 0..input.len() {
+        let variable = at(in input, i) / LITERAL_RADIX;
+        if variable > kinds.len() {
+            return Option::None;
+        }
+        if variable > variables {
+            variables = variable;
+        }
+    }
+    let mut literals = ChunkSeq::new[u64]();
+    literals.extend(in input.as_slice());
+    let mut offsets = ChunkSeq::new[u64]();
+    offsets.extend(in input_offsets.as_slice());
+    let mut euf = ChunkSeq::new[EufLemma]();
+    let mut integer = ChunkSeq::new[IntegerLemma]();
+    let mut order_kinds = ChunkSeq::new[u64]();
+    let mut order_indices = ChunkSeq::new[u64]();
+    loop {
+        let searched = self::cdcl::search(in literals, in offsets, variables, search_budget);
+        if searched.status == self::cdcl::UNSAT {
+            let proof = match searched.proof {
+                Option::Some(p) => p,
+                Option::None => return Option::None
+            };
+            let refutation = Refutation {
+                literals: proof.literals,
+                offsets: proof.offsets,
+                hints: proof.hints,
+                hint_offsets: proof.hint_offsets
+            };
+            if !check(
+                in input,
+                in input_offsets,
+                in kinds,
+                in terms,
+                in atoms,
+                in euf,
+                in integer,
+                in order_kinds,
+                in order_indices,
+                in refutation
+            ) {
+                return Option::None;
+            }
+            return Option::Some(Witness {
+                euf: euf,
+                integer: integer,
+                order_kinds: order_kinds,
+                order_indices: order_indices,
+                refutation: refutation
+            });
+        }
+        if searched.status != self::cdcl::SAT || order_kinds.len() >= lemma_limit {
+            return Option::None;
+        }
+        match euf_lemma(in terms, in kinds, in searched.model, theory_budget) {
+            Option::Some(lemma) => {
+                literals.extend(in lemma.clause.as_slice());
+                offsets.push(literals.len());
+                order_kinds.push(EUF_ATOM);
+                order_indices.push(euf.len());
+                euf.push(lemma);
+                continue;
+            },
+            Option::None => {},
+        }
+        match integer_lemma(in atoms, in kinds, in searched.model, theory_budget) {
+            Option::Some(lemma) => {
+                literals.extend(in lemma.clause.as_slice());
+                offsets.push(literals.len());
+                order_kinds.push(INTEGER_ATOM);
+                order_indices.push(integer.len());
+                integer.push(lemma);
+            },
+            Option::None => return Option::None,
+        }
+    }
+}
+
+test {
+    fn test_mixed_model_refinement_and_mutations() -> bool {
+        let mut input = ChunkSeq::new[u64]();
+        input.push(3);
+        input.push(5);
+        let mut offsets = ChunkSeq::new[u64]();
+        offsets.push(0);
+        offsets.push(2);
+        let mut kinds = ChunkSeq::new[u64]();
+        kinds.push(EUF_ATOM);
+        kinds.push(INTEGER_ATOM);
+        let mut terms = Terms {
+            symbols: ChunkSeq::new[u64](),
+            offsets: ChunkSeq::new[u64](),
+            children: ChunkSeq::new[u64](),
+            atom_left: ChunkSeq::new[u64](),
+            atom_right: ChunkSeq::new[u64]()
+        };
+        terms.symbols.push(10);
+        terms.offsets.push(0);
+        terms.offsets.push(0);
+        terms.atom_left.push(0);
+        terms.atom_left.push(0);
+        terms.atom_right.push(0);
+        terms.atom_right.push(0);
+        let mut atoms = Atoms {
+            columns: 1,
+            coefficients: ChunkSeq::new[i64](),
+            bounds: ChunkSeq::new[i64]()
+        };
+        atoms.coefficients.push(0);
+        atoms.coefficients.push(0);
+        atoms.bounds.push(0);
+        atoms.bounds.push(0);
+        if refute(in input, in offsets, in kinds, in terms, in atoms, 1, 1000, 1024)
+            != Option::None
+        {
+            return false;
+        }
+        let mut satisfiable = ChunkSeq::new[u64]();
+        satisfiable.push(2);
+        let mut one = ChunkSeq::new[u64]();
+        one.push(0);
+        one.push(1);
+        if refute(in satisfiable, in one, in kinds, in terms, in atoms, 8, 1000, 1024)
+            != Option::None
+        {
+            return false;
+        }
+        let witness = match refute(
+            in input,
+            in offsets,
+            in kinds,
+            in terms,
+            in atoms,
+            8,
+            1000,
+            1024
+        ) {
+            Option::Some(w) => w,
+            Option::None => return false,
+        };
+        if witness.euf.len() == 0
+            || witness.integer.len() == 0
+            || !check(
+                in input,
+                in offsets,
+                in kinds,
+                in terms,
+                in atoms,
+                in witness.euf,
+                in witness.integer,
+                in witness.order_kinds,
+                in witness.order_indices,
+                in witness.refutation
+            )
+        {
+            return false;
+        }
+        let ok = kinds.try_set(0, INTEGER_ATOM);
+        !check(
+            in input,
+            in offsets,
+            in kinds,
+            in terms,
+            in atoms,
+            in witness.euf,
+            in witness.integer,
+            in witness.order_kinds,
+            in witness.order_indices,
+            in witness.refutation
+        )
+    }
+}

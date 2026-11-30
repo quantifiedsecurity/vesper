@@ -1,0 +1,301 @@
+// Replay ordered EUF and integer lemmas against explicitly tagged atoms.
+// The caller supplies the trusted VC-to-atom mappings and the input CNF.
+use self::check_refutation;
+use self::euf::check_horn_lemma;
+use self::farkas::check_rounded_lemma;
+use self::theory::{Terms, Lemma as EufLemma, Refutation};
+use self::arith_theory::{Atoms, IntegerLemma};
+
+pub const BOOLEAN_ATOM: u64 = 0;
+pub const EUF_ATOM: u64 = 1;
+pub const INTEGER_ATOM: u64 = 2;
+const FIRST_LITERAL: u64 = 2;
+const LITERAL_RADIX: u64 = 2;
+
+fn at(in xs: ChunkSeq[u64], i: u64) -> u64 {
+    xs.try_get(i).unwrap_or(0)
+}
+
+fn clause_has_kind(in clause: ChunkSeq[u64], in kinds: ChunkSeq[u64], kind: u64) -> bool {
+    for i in 0..clause.len() {
+        let lit = at(in clause, i);
+        if lit < FIRST_LITERAL
+            || lit / LITERAL_RADIX > kinds.len()
+            || at(in kinds, wrapping_sub(lit / LITERAL_RADIX, 1)) != kind
+        {
+            return false;
+        }
+    }
+    true
+}
+
+// `order_kinds` and `order_indices` give a permutation of the two lemma
+// arrays. Every supplied lemma is checked exactly once before its clause is
+// appended; the final RUP proof is replayed against the resulting database.
+pub fn check(
+    in input: ChunkSeq[u64],
+    in input_offsets: ChunkSeq[u64],
+    in kinds: ChunkSeq[u64],
+    in terms: Terms,
+    in atoms: Atoms,
+    in euf_lemmas: ChunkSeq[EufLemma],
+    in integer_lemmas: ChunkSeq[IntegerLemma],
+    in order_kinds: ChunkSeq[u64],
+    in order_indices: ChunkSeq[u64],
+    in proof: Refutation
+) -> bool {
+    if input_offsets.len() == 0
+        || at(in input_offsets, 0) != 0
+        || terms.atom_left.len() != kinds.len()
+        || terms.atom_right.len() != kinds.len()
+        || atoms.bounds.len() != kinds.len()
+        || order_kinds.len() != order_indices.len()
+    {
+        return false;
+    }
+    let total = match checked_add_u64(euf_lemmas.len(), integer_lemmas.len()) {
+        Option::Some(v) => v,
+        Option::None => return false,
+    };
+    if total != order_kinds.len() {
+        return false;
+    }
+    for i in 0..kinds.len() {
+        let kind = at(in kinds, i);
+        if kind != BOOLEAN_ATOM && kind != EUF_ATOM && kind != INTEGER_ATOM {
+            return false;
+        }
+    }
+    let mut previous: u64 = 0;
+    for i in 0..input_offsets.len() {
+        let end = at(in input_offsets, i);
+        if end < previous || end > input.len() {
+            return false;
+        }
+        previous = end;
+    }
+    if previous != input.len() {
+        return false;
+    }
+    for i in 0..input.len() {
+        let lit = at(in input, i);
+        if lit < FIRST_LITERAL || lit / LITERAL_RADIX > kinds.len() {
+            return false;
+        }
+    }
+    let mut seen_euf = ChunkSeq::new[u64]();
+    seen_euf.resize(euf_lemmas.len(), 0);
+    let mut seen_integer = ChunkSeq::new[u64]();
+    seen_integer.resize(integer_lemmas.len(), 0);
+    let mut literals = ChunkSeq::new[u64]();
+    literals.extend(in input.as_slice());
+    let mut offsets = ChunkSeq::new[u64]();
+    offsets.extend(in input_offsets.as_slice());
+    for i in 0..order_kinds.len() {
+        let index = at(in order_indices, i);
+        if at(in order_kinds, i) == EUF_ATOM {
+            if index >= seen_euf.len() || at(in seen_euf, index) != 0 {
+                return false;
+            }
+            let ok = seen_euf.try_set(index, 1);
+            match euf_lemmas.try_get(index) {
+                Option::Some(lemma) => {
+                    if !clause_has_kind(in lemma.clause, in kinds, EUF_ATOM)
+                        || !check_horn_lemma(
+                            in terms.symbols,
+                            in terms.offsets,
+                            in terms.children,
+                            in terms.atom_left,
+                            in terms.atom_right,
+                            in lemma.clause,
+                            in lemma.rules,
+                            in lemma.left,
+                            in lemma.right,
+                            in lemma.ref_a,
+                            in lemma.ref_b
+                        )
+                    {
+                        return false;
+                    }
+                    literals.extend(in lemma.clause.as_slice());
+                },
+                Option::None => return false,
+            }
+        } else if at(in order_kinds, i) == INTEGER_ATOM {
+            if index >= seen_integer.len() || at(in seen_integer, index) != 0 {
+                return false;
+            }
+            let ok = seen_integer.try_set(index, 1);
+            match integer_lemmas.try_get(index) {
+                Option::Some(lemma) => {
+                    if !clause_has_kind(in lemma.clause, in kinds, INTEGER_ATOM)
+                        || !check_rounded_lemma(
+                            atoms.columns,
+                            in atoms.coefficients,
+                            in atoms.bounds,
+                            in lemma.clause,
+                            in lemma.divisors,
+                            in lemma.multipliers
+                        )
+                    {
+                        return false;
+                    }
+                    literals.extend(in lemma.clause.as_slice());
+                },
+                Option::None => return false,
+            }
+        } else {
+            return false;
+        }
+        offsets.push(literals.len());
+    }
+    check_refutation(
+        in literals,
+        in offsets,
+        in proof.literals,
+        in proof.offsets,
+        in proof.hints,
+        in proof.hint_offsets
+    )
+}
+
+test {
+    fn test_mixed_proof_and_mapping_mutations() -> bool {
+        let mut input = ChunkSeq::new[u64]();
+        input.push(3);
+        input.push(5);
+        let mut offsets = ChunkSeq::new[u64]();
+        offsets.push(0);
+        offsets.push(2);
+        let mut kinds = ChunkSeq::new[u64]();
+        kinds.push(EUF_ATOM);
+        kinds.push(INTEGER_ATOM);
+        let mut terms = Terms {
+            symbols: ChunkSeq::new[u64](),
+            offsets: ChunkSeq::new[u64](),
+            children: ChunkSeq::new[u64](),
+            atom_left: ChunkSeq::new[u64](),
+            atom_right: ChunkSeq::new[u64]()
+        };
+        terms.symbols.push(10);
+        terms.offsets.push(0);
+        terms.offsets.push(0);
+        terms.atom_left.push(0);
+        terms.atom_left.push(0);
+        terms.atom_right.push(0);
+        terms.atom_right.push(0);
+        let mut atoms = Atoms {
+            columns: 1,
+            coefficients: ChunkSeq::new[i64](),
+            bounds: ChunkSeq::new[i64]()
+        };
+        atoms.coefficients.push(0);
+        atoms.coefficients.push(0);
+        atoms.bounds.push(0);
+        atoms.bounds.push(0);
+        let mut eq = EufLemma {
+            clause: ChunkSeq::new[u64](),
+            rules: ChunkSeq::new[u64](),
+            left: ChunkSeq::new[u64](),
+            right: ChunkSeq::new[u64](),
+            ref_a: ChunkSeq::new[u64](),
+            ref_b: ChunkSeq::new[u64]()
+        };
+        eq.clause.push(2);
+        eq.rules.push(self::euf::REFL);
+        eq.left.push(0);
+        eq.right.push(0);
+        eq.ref_a.push(0);
+        eq.ref_b.push(0);
+        let mut inequality = IntegerLemma {
+            clause: ChunkSeq::new[u64](),
+            divisors: ChunkSeq::new[i64](),
+            multipliers: ChunkSeq::new[i64]()
+        };
+        inequality.clause.push(4);
+        inequality.divisors.push(1);
+        inequality.multipliers.push(1);
+        let mut euf = ChunkSeq::new[EufLemma]();
+        euf.push(eq);
+        let mut integer = ChunkSeq::new[IntegerLemma]();
+        integer.push(inequality);
+        let mut order = ChunkSeq::new[u64]();
+        order.push(EUF_ATOM);
+        order.push(INTEGER_ATOM);
+        let mut indices = ChunkSeq::new[u64]();
+        indices.push(0);
+        indices.push(0);
+        let mut proof = Refutation {
+            literals: ChunkSeq::new[u64](),
+            offsets: ChunkSeq::new[u64](),
+            hints: ChunkSeq::new[u64](),
+            hint_offsets: ChunkSeq::new[u64]()
+        };
+        proof.offsets.push(0);
+        proof.offsets.push(0);
+        proof.hints.push(1);
+        proof.hints.push(2);
+        proof.hints.push(0);
+        proof.hint_offsets.push(0);
+        proof.hint_offsets.push(3);
+        if !check(
+            in input,
+            in offsets,
+            in kinds,
+            in terms,
+            in atoms,
+            in euf,
+            in integer,
+            in order,
+            in indices,
+            in proof
+        ) {
+            return false;
+        }
+        let ok = kinds.try_set(0, INTEGER_ATOM);
+        if check(
+            in input,
+            in offsets,
+            in kinds,
+            in terms,
+            in atoms,
+            in euf,
+            in integer,
+            in order,
+            in indices,
+            in proof
+        ) {
+            return false;
+        }
+        let ok = kinds.try_set(0, EUF_ATOM);
+        let ok = order.try_set(1, EUF_ATOM);
+        if check(
+            in input,
+            in offsets,
+            in kinds,
+            in terms,
+            in atoms,
+            in euf,
+            in integer,
+            in order,
+            in indices,
+            in proof
+        ) {
+            return false;
+        }
+        let ok = order.try_set(1, INTEGER_ATOM);
+        let ok = atoms.bounds.try_set(1, -1);
+        !check(
+            in input,
+            in offsets,
+            in kinds,
+            in terms,
+            in atoms,
+            in euf,
+            in integer,
+            in order,
+            in indices,
+            in proof
+        )
+    }
+}
