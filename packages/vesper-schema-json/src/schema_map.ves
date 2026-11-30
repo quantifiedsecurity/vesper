@@ -1,0 +1,332 @@
+use self::schema_origins::{MappedRecord, valid_guest_path};
+
+// VSJM/1 is distinct from the Protobuf-specific VSMP/1 format. Its records
+// contain generated start/length, source line/byte-column and a JSON Pointer.
+const MAGIC: Str = "VSJM\x01";
+const VARINT_PAYLOAD: u8 = 127;
+const VARINT_CONTINUATION: u8 = 128;
+const VARINT_BITS: u32 = 7;
+const VARINT_LAST_INDEX: u64 = 9;
+const VARINT_LAST_MAX: u8 = 1;
+const HASH: u8 = 35;
+const SLASH: u8 = 47;
+
+pub copy struct Entry {
+    pub generated_start: u64,
+    pub generated_end: u64,
+    pub source_line: u64,
+    pub source_byte_column: u64,
+    pub pointer_start: u64,
+    pub pointer_end: u64,
+}
+
+pub struct DecodedMap {
+    pub path_start: u64,
+    pub path_end: u64,
+    pub entries: ChunkSeq[Entry],
+}
+
+fn append(inout output: ChunkSeq[u8], in bytes: Slice[u8], limit: u64) -> bool {
+    if output.len() > limit || bytes.len() > wrapping_sub(limit, output.len()) {
+        return false;
+    }
+    output.extend(in bytes);
+    true
+}
+
+fn integer(inout output: ChunkSeq[u8], value: u64, limit: u64) -> bool {
+    let mut remaining = value;
+    loop {
+        if output.len() >= limit {
+            return false;
+        }
+        let byte = wrapping_u8(remaining & widen_u64(VARINT_PAYLOAD));
+        remaining = wrapping_shr_u64(remaining, VARINT_BITS);
+        output.push(
+            if remaining == 0 {
+                byte
+            } else {
+                byte | VARINT_CONTINUATION
+            }
+        );
+        if remaining == 0 {
+            return true;
+        }
+    }
+}
+
+fn read_integer(in bytes: Slice[u8], inout pos: u64) -> Option[u64] {
+    let mut value: u64 = 0;
+    let mut index: u64 = 0;
+    loop {
+        if index > VARINT_LAST_INDEX {
+            return Option::None;
+        }
+        let byte = match bytes.try_get(pos) {
+            Option::Some(item) => item,
+            Option::None => return Option::None,
+        };
+        let payload = byte & VARINT_PAYLOAD;
+        if index == VARINT_LAST_INDEX && payload > VARINT_LAST_MAX {
+            return Option::None;
+        }
+        value = value
+            | wrapping_shl_u64(widen_u64(payload), wrapping_mul(wrapping_u32(index), VARINT_BITS));
+        pos = wrapping_add(pos, 1);
+        if byte & VARINT_CONTINUATION == 0 {
+            if index > 0 && payload == 0 {
+                return Option::None;
+            }
+            return Option::Some(value);
+        }
+        index = wrapping_add(index, 1);
+    }
+}
+
+fn pointer(in value: Slice[u8]) -> bool {
+    value.try_get(0) == Option::Some(HASH)
+        && (value.len() == 1 || value.try_get(1) == Option::Some(SLASH))
+}
+
+// Serializes origins produced by emit_mapped_record. Decoding validates the
+// entire map; neither operation authenticates it against an input document.
+pub fn encode(in mapped: MappedRecord, max_bytes: u64) -> Option[ChunkSeq[u8]] {
+    if !valid_guest_path(in mapped.guest_path.as_slice()) || mapped.origins.len() == 0 {
+        return Option::None;
+    }
+    let mut output = ChunkSeq::new[u8]();
+    if !append(inout output, in MAGIC.as_bytes(), max_bytes)
+        || !integer(inout output, mapped.guest_path.len(), max_bytes)
+        || !append(inout output, in mapped.guest_path.as_slice(), max_bytes)
+        || !integer(inout output, mapped.origins.len(), max_bytes)
+    {
+        return Option::None;
+    }
+    let mut previous_end: u64 = 0;
+    for origin in mapped.origins.as_slice() {
+        if origin.generated_start < previous_end
+            || origin.generated_start >= origin.generated_end
+            || origin.generated_end > mapped.source.len()
+            || origin.source_line == 0
+            || origin.source_byte_column == 0
+            || origin.pointer_start > origin.pointer_end
+            || origin.pointer_end > mapped.pointers.len()
+        {
+            return Option::None;
+        }
+        let length = wrapping_sub(origin.pointer_end, origin.pointer_start);
+        if !pointer(in mapped.pointers[origin.pointer_start..origin.pointer_end])
+            || !integer(inout output, origin.generated_start, max_bytes)
+            || !integer(
+                inout output,
+                wrapping_sub(origin.generated_end, origin.generated_start),
+                max_bytes
+            )
+            || !integer(inout output, origin.source_line, max_bytes)
+            || !integer(inout output, origin.source_byte_column, max_bytes)
+            || !integer(inout output, length, max_bytes)
+            || !append(
+                inout output,
+                in mapped.pointers[origin.pointer_start..origin.pointer_end],
+                max_bytes
+            )
+        {
+            return Option::None;
+        }
+        previous_end = origin.generated_end;
+    }
+    Option::Some(output)
+}
+
+pub fn decode(
+    in bytes: Slice[u8],
+    generated_len: u64,
+    max_bytes: u64,
+    max_entries: u64
+) -> Option[DecodedMap] {
+    if bytes.len() > max_bytes
+        || bytes.len() < MAGIC.len()
+        || !bytes[0..MAGIC.len()].eq(in MAGIC.as_bytes())
+    {
+        return Option::None;
+    }
+    let mut pos = MAGIC.len();
+    let path_len = match read_integer(in bytes, inout pos) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    if path_len == 0 || pos > bytes.len() || path_len > wrapping_sub(bytes.len(), pos) {
+        return Option::None;
+    }
+    let path_start = pos;
+    pos = wrapping_add(pos, path_len);
+    let path_end = pos;
+    if !valid_guest_path(in bytes[path_start..path_end]) {
+        return Option::None;
+    }
+    let count = match read_integer(in bytes, inout pos) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    if count == 0 || count > max_entries {
+        return Option::None;
+    }
+    let mut entries = ChunkSeq::new[Entry]();
+    let mut previous_end: u64 = 0;
+    for _ in 0..count {
+        let start = match read_integer(in bytes, inout pos) {
+            Option::Some(v) => v,
+            Option::None => return Option::None
+        };
+        let length = match read_integer(in bytes, inout pos) {
+            Option::Some(v) => v,
+            Option::None => return Option::None
+        };
+        let line = match read_integer(in bytes, inout pos) {
+            Option::Some(v) => v,
+            Option::None => return Option::None
+        };
+        let column = match read_integer(in bytes, inout pos) {
+            Option::Some(v) => v,
+            Option::None => return Option::None
+        };
+        let pointer_len = match read_integer(in bytes, inout pos) {
+            Option::Some(v) => v,
+            Option::None => return Option::None
+        };
+        if start < previous_end
+            || length == 0
+            || start > generated_len
+            || length > wrapping_sub(generated_len, start)
+            || line == 0
+            || column == 0
+            || pos > bytes.len()
+            || pointer_len > wrapping_sub(bytes.len(), pos)
+        {
+            return Option::None;
+        }
+        let end = wrapping_add(start, length);
+        let pointer_end = wrapping_add(pos, pointer_len);
+        if !pointer(in bytes[pos..pointer_end]) {
+            return Option::None;
+        }
+        entries.push(Entry {
+            generated_start: start,
+            generated_end: end,
+            source_line: line,
+            source_byte_column: column,
+            pointer_start: pos,
+            pointer_end: pointer_end
+        });
+        previous_end = end;
+        pos = pointer_end;
+    }
+    if pos != bytes.len() {
+        return Option::None;
+    }
+    Option::Some(DecodedMap { path_start: path_start, path_end: path_end, entries: entries })
+}
+
+pub fn find(in map: DecodedMap, offset: u64) -> Option[Entry] {
+    for entry in map.entries.as_slice() {
+        if offset < entry.generated_start {
+            break;
+        }
+        if offset < entry.generated_end {
+            return Option::Some(entry);
+        }
+    }
+    Option::None
+}
+
+test {
+    use self::{JsonBudget};
+    use self::schema_origins::{emit_mapped_record};
+
+    fn budget() -> JsonBudget {
+        JsonBudget {
+            max_input_bytes: 2048,
+            max_depth: 32,
+            max_tokens: 256,
+            max_string_bytes: 1024,
+            max_total_string_bytes: 2048,
+            max_work: 50000,
+            max_index_bytes: 32768
+        }
+    }
+
+    fn test_map_round_trip_and_navigation() -> bool {
+        let schema = "{\n\"type\":\"object\",\n\"properties\":{\"ok\":{\"type\":\"boolean\"}}}";
+        let record = match emit_mapped_record(
+            in schema.as_bytes(),
+            in "#".as_bytes(),
+            in "/in/schema.json".as_bytes(),
+            in "Item".as_bytes(),
+            budget(),
+            1,
+            128,
+            8,
+            512,
+            512
+        ) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let bytes = match encode(in record, 512) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let decoded = match decode(in bytes.as_slice(), record.source.len(), 512, 2) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let field = match decoded.entries.try_get(1) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        field.source_line == 3
+            && bytes[field.pointer_start..field.pointer_end].eq(in "#/properties/ok".as_bytes())
+            && find(in decoded, field.generated_start) == Option::Some(field)
+            && find(in decoded, field.generated_end) == Option::None
+    }
+
+    fn test_rejects_corruption_and_budgets() -> bool {
+        let schema = "{\"type\":\"object\",\"properties\":{}}";
+        let record = match emit_mapped_record(
+            in schema.as_bytes(),
+            in "#".as_bytes(),
+            in "/in/a.json".as_bytes(),
+            in "Item".as_bytes(),
+            budget(),
+            0,
+            128,
+            8,
+            512,
+            512
+        ) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        if encode(in record, 1) != Option::None {
+            return false;
+        }
+        let mut bytes = match encode(in record, 512) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        if decode(in bytes.as_slice(), record.source.len(), 512, 0) != Option::None
+            || decode(in bytes.as_slice(), 0, 512, 1) != Option::None
+        {
+            return false;
+        }
+        bytes.push(0);
+        decode(in bytes.as_slice(), record.source.len(), 512, 1) == Option::None
+    }
+
+    fn test_rejects_noncanonical_varint_and_unsafe_path() -> bool {
+        let noncanonical = "VSJM\x01\x81\x00";
+        let unsafe_path = "VSJM\x01\x08/in/../x\x01\x00\x01\x01\x01\x01#";
+        decode(in noncanonical.as_bytes(), 1, 128, 1) == Option::None
+            && decode(in unsafe_path.as_bytes(), 1, 128, 1) == Option::None
+    }
+}
