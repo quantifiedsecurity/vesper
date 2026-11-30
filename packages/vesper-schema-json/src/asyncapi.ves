@@ -2,7 +2,7 @@ use @vesper/serde::{Doc, Kind, Limits, doc_new, string_equals};
 use @vesper/serde::index::{tok};
 use self::{
     JsonBudget, Family, SourceRange, classify, parsed, lookup, lookup_checked, decoded_string,
-    resolve_fragment_token
+    resolve_fragment, resolve_fragment_token
 };
 
 const ROOT: u64 = 0;
@@ -33,6 +33,11 @@ pub copy struct AsyncOperation {
     // A raw operation-level messages array; callers must resolve and validate
     // every entry against the channel before using a selected message.
     pub message_selection: Option[SourceRange],
+}
+
+copy struct LocatedOperation {
+    operation: AsyncOperation,
+    object: SourceRange,
 }
 
 pub copy struct AsyncReply {
@@ -388,7 +393,7 @@ fn channel_reference(
     let target = tok(in doc.tokens, channel_index);
     let channel = SourceRange { start: target.start, end: target.end };
     for declared in declared_channels {
-        if declared.object == channel {
+        if declared.object.start == channel.start && declared.object.end == channel.end {
             return Option::Some(channel);
         }
     }
@@ -572,6 +577,62 @@ pub fn operations(
     max_reference_bytes: u64,
     max_pointer_steps: u64
 ) -> Option[ChunkSeq[AsyncOperation]] {
+    let located = located_operations(
+        in input,
+        budget,
+        max_channels,
+        max_operations,
+        max_reference_bytes,
+        max_pointer_steps
+    )?;
+    let mut result = ChunkSeq::new[AsyncOperation]();
+    for item in located.as_slice() {
+        result.push(item.operation);
+    }
+    Option::Some(result)
+}
+
+// Resolve an operation selector to an exact member of the operations table.
+pub fn selected_operation(
+    in input: Slice[u8],
+    in pointer: Slice[u8],
+    budget: JsonBudget,
+    max_channels: u64,
+    max_operations: u64,
+    max_reference_bytes: u64,
+    max_pointer_steps: u64
+) -> Option[(AsyncOperation, SourceRange)] {
+    let selected = resolve_fragment(
+        in input,
+        in pointer,
+        budget,
+        max_reference_bytes,
+        max_pointer_steps
+    )?;
+    let located = located_operations(
+        in input,
+        budget,
+        max_channels,
+        max_operations,
+        max_reference_bytes,
+        max_pointer_steps
+    )?;
+    for item in located.as_slice() {
+        if item.object.start == selected.start && item.object.end == selected.end {
+            return Option::Some((item.operation, item.object));
+        }
+    }
+    Option::None
+}
+
+fn located_operations(
+    in input: Slice[u8],
+    budget: JsonBudget,
+    max_channels: u64,
+    max_operations: u64,
+    max_reference_bytes: u64,
+    max_pointer_steps: u64
+) -> Option[ChunkSeq[LocatedOperation]] {
     if classify(in input, budget) != Option::Some(Family::AsyncApi30) {
         return Option::None;
     }
@@ -607,7 +668,7 @@ pub fn operations(
         Kind::Object => {},
         _ => return Option::None,
     }
-    let mut result = ChunkSeq::new[AsyncOperation]();
+    let mut result = ChunkSeq::new[LocatedOperation]();
     let mut index = wrapping_add(operations_index, 1);
     loop {
         if index >= items.next {
@@ -622,7 +683,7 @@ pub fn operations(
             Option::None => return Option::None,
         };
         for prior in result.as_slice() {
-            if same_name(in input, prior.operation_name, in decoded_name.as_slice()) {
+            if same_name(in input, prior.operation.operation_name, in decoded_name.as_slice()) {
                 return Option::None;
             }
         }
@@ -686,11 +747,14 @@ pub fn operations(
             Option::Some(value) => value,
             Option::None => return Option::None,
         };
-        result.push(AsyncOperation {
-            action: action,
-            operation_name: SourceRange { start: name.start, end: name.end },
-            channel: channel,
-            message_selection: message_selection
+        result.push(LocatedOperation {
+            operation: AsyncOperation {
+                action: action,
+                operation_name: SourceRange { start: name.start, end: name.end },
+                channel: channel,
+                message_selection: message_selection
+            },
+            object: SourceRange { start: operation.start, end: operation.end },
         });
         index = operation.next;
     }

@@ -4,16 +4,353 @@ use self::{
     JsonBudget, SourceRange, parsed, lookup, lookup_checked, decoded_string, resolve_fragment
 };
 use self::asyncapi::{
-    operations, operation_reply, channel_message_entries, ChannelMessage, AsyncAction
+    operations, operation_reply, channel_message_entries, selected_operation, ChannelMessage,
+    AsyncAction
 };
 use self::schema_emit::{identifier};
 use self::schema_all_of::{AllOfReferenceLimits, PayloadOutput, emit_payload};
+use self::typed_codec::{emit_boolean_record_codec};
+use self::typed_emit::{emit_boolean_record_decoder, emit_boolean_record_decoder_body};
+use self::asyncapi_correlation::{correlation_expression, read_correlation_location};
 
 const ROOT: u64 = 0;
 const REF_OBJECT_TOKENS: u64 = 3;
 const REFERENCE_KEY: Str = "$ref";
 const SCHEMA_FORMAT_KEY: Str = "schemaFormat";
 const JSON_SCHEMA_2020: Str = "application/schema+json;version=2020-12";
+const REPLY_KEY: Str = "reply";
+const TYPE_PLACEHOLDER: u8 = 36;
+const SINGLE_MESSAGE: u64 = 1;
+const REPLY_SUFFIX: Str = "Reply";
+const CORRELATION_IMPORT: Str = "use @vesper-codegen/schema-json::asyncapi_correlation::{parse_correlation_location, extract_correlation_id};\n";
+const REQUEST_LITERAL: Str = "\nconst REQUEST_CORRELATION: Str = ";
+const REPLY_LITERAL: Str = "\nconst REPLY_CORRELATION: Str = ";
+const HEX: Str = "0123456789abcdef";
+const NIBBLE_BITS: u32 = 4;
+const NIBBLE_MASK: u8 = 15;
+const HEX_ESCAPE: Str = "\\x";
+const QUOTE: Str = "\"";
+const END_LITERAL: Str = "\";\n";
+const EXCHANGE_SOURCE: Str = "\npub linear struct Exchange$AwaitingReply {\n    correlation: ChunkSeq[u8],\n    pub request: Schema$,\n}\n\npub copy enum Exchange$ReplyError {\n    Exchange$MissingCorrelation,\n    Exchange$MismatchedCorrelation,\n    Exchange$InvalidReply,\n}\n\npub linear struct Exchange$RejectedReply {\n    pub reason: Exchange$ReplyError,\n    pub pending: Exchange$AwaitingReply,\n}\n\npub fn begin_exchange_$(in headers: Slice[u8], in payload: Slice[u8], budget: JsonBudget, max_fields: u64, max_declaration_bytes: u64, max_reference_bytes: u64, max_pointer_steps: u64) -> Option[Exchange$AwaitingReply] {\n    let request = decode_$(in payload, budget, max_fields, max_declaration_bytes)?;\n    let location = parse_correlation_location(in REQUEST_CORRELATION.as_bytes(), max_reference_bytes)?;\n    let correlation = extract_correlation_id(in location, in headers, in payload, budget, max_reference_bytes, max_pointer_steps)?;\n    if correlation.len() == 0 { return Option::None; }\n    Option::Some(Exchange$AwaitingReply { correlation: correlation, request: request })\n}\n\npub fn accept_reply_$(sink pending: Exchange$AwaitingReply, in headers: Slice[u8], in payload: Slice[u8], budget: JsonBudget, max_fields: u64, max_declaration_bytes: u64, max_reference_bytes: u64, max_pointer_steps: u64) -> Result[Schema$Reply, Exchange$RejectedReply] {\n    let reply_id = match parse_correlation_location(in REPLY_CORRELATION.as_bytes(), max_reference_bytes) {\n        Option::Some(location) => extract_correlation_id(in location, in headers, in payload, budget, max_reference_bytes, max_pointer_steps),\n        Option::None => Option::None,\n    };\n    let reply_id = match reply_id {\n        Option::Some(value) => value,\n        Option::None => return Result::Err(Exchange$RejectedReply { reason: Exchange$ReplyError::Exchange$MissingCorrelation, pending: pending }),\n    };\n    if !reply_id.as_slice().eq(in pending.correlation.as_slice()) {\n        return Result::Err(Exchange$RejectedReply { reason: Exchange$ReplyError::Exchange$MismatchedCorrelation, pending: pending });\n    }\n    let reply = match decode_$Reply(in payload, budget, max_fields, max_declaration_bytes) {\n        Option::Some(value) => value,\n        Option::None => return Result::Err(Exchange$RejectedReply { reason: Exchange$ReplyError::Exchange$InvalidReply, pending: pending }),\n    };\n    let Exchange$AwaitingReply { correlation: _, request: _ } = pending;\n    Result::Ok(reply)\n}\n\npub fn cancel_exchange_$(sink pending: Exchange$AwaitingReply) {\n    let Exchange$AwaitingReply { correlation: _, request: _ } = pending;\n}\n";
+
+pub copy struct ReceiveProtocolLimits {
+    pub max_channels: u64,
+    pub max_operations: u64,
+    pub max_messages: u64,
+    pub max_fields: u64,
+    pub max_reference_bytes: u64,
+    pub max_pointer_steps: u64,
+    pub max_output_bytes: u64,
+}
+
+// The consumer returns a decision with the original delivery identity. Its
+// host adapter applies that decision to its broker.
+const CONSUMER_SOURCE: Str = "\npub linear struct Delivery$Lease {\n    partition: u32,\n    offset: u64,\n}\n\npub struct Delivery$Envelope {\n    pub partition: u32,\n    pub offset: u64,\n    pub payload: Schema$,\n}\n\npub enum Delivery$Choice {\n    Delivery$Ack,\n    Delivery$Retry(u64),\n    Delivery$DeadLetter(ChunkSeq[u8]),\n}\n\npub struct Delivery$Settlement {\n    pub partition: u32,\n    pub offset: u64,\n    pub choice: Delivery$Choice,\n}\n\npub trait Delivery$Consumer {\n    fn consume(in self, in envelope: Delivery$Envelope, sink lease: Delivery$Lease) -> Delivery$Settlement;\n}\n\npub fn begin_delivery_$(partition: u32, offset: u64) -> Delivery$Lease {\n    Delivery$Lease { partition: partition, offset: offset }\n}\n\nimpl Delivery$Lease {\n    pub fn ack(sink self) -> Delivery$Settlement {\n        let Delivery$Lease { partition, offset } = self;\n        Delivery$Settlement { partition: partition, offset: offset, choice: Delivery$Choice::Delivery$Ack }\n    }\n\n    pub fn nack_retry(sink self, backoff_ms: u64) -> Delivery$Settlement {\n        let Delivery$Lease { partition, offset } = self;\n        Delivery$Settlement { partition: partition, offset: offset, choice: Delivery$Choice::Delivery$Retry(backoff_ms) }\n    }\n\n    pub fn dead_letter(sink self, sink reason: ChunkSeq[u8]) -> Delivery$Settlement {\n        let Delivery$Lease { partition, offset } = self;\n        Delivery$Settlement { partition: partition, offset: offset, choice: Delivery$Choice::Delivery$DeadLetter(reason) }\n    }\n}\n";
+
+fn append_consumer(inout output: ChunkSeq[u8], in name: Slice[u8], limit: u64) -> bool {
+    append_template(inout output, in CONSUMER_SOURCE.as_bytes(), in name, limit)
+}
+
+fn append_template(
+    inout output: ChunkSeq[u8],
+    in template: Slice[u8],
+    in name: Slice[u8],
+    limit: u64
+) -> bool {
+    let mut start = 0;
+    for position in 0..template.len() {
+        if template.try_get(position) == Option::Some(TYPE_PLACEHOLDER) {
+            if !append_source(inout output, in template[start..position], limit)
+                || !append_source(inout output, in name, limit)
+            {
+                return false;
+            }
+            start = wrapping_add(position, 1);
+        }
+    }
+    append_source(inout output, in template[start..template.len()], limit)
+}
+
+fn append_correlation(
+    inout output: ChunkSeq[u8],
+    in prefix: Str,
+    in expression: Slice[u8],
+    limit: u64
+) -> bool {
+    if !append_source(inout output, in prefix.as_bytes(), limit)
+        || !append_source(inout output, in QUOTE.as_bytes(), limit)
+    {
+        return false;
+    }
+    let digits = HEX.as_bytes();
+    for byte in expression {
+        let high = digits.try_get(widen_u64(wrapping_shr_u8(byte, NIBBLE_BITS))).unwrap_or(0);
+        let low = digits.try_get(widen_u64(byte & NIBBLE_MASK)).unwrap_or(0);
+        if !append_source(inout output, in HEX_ESCAPE.as_bytes(), limit)
+            || wrapping_sub(limit, output.len()) < 2
+        {
+            return false;
+        }
+        output.push(high);
+        output.push(low);
+    }
+    append_source(inout output, in END_LITERAL.as_bytes(), limit)
+}
+
+fn append_source(inout output: ChunkSeq[u8], in bytes: Slice[u8], limit: u64) -> bool {
+    if output.len() > limit || bytes.len() > wrapping_sub(limit, output.len()) {
+        return false;
+    }
+    output.extend(in bytes);
+    true
+}
+
+fn receive_operation(
+    in input: Slice[u8],
+    in pointer: Slice[u8],
+    budget: JsonBudget,
+    limits: ReceiveProtocolLimits
+) -> Option[SourceRange] {
+    let (operation, selection) = selected_operation(
+        in input,
+        in pointer,
+        budget,
+        limits.max_channels,
+        limits.max_operations,
+        limits.max_reference_bytes,
+        limits.max_pointer_steps
+    )?;
+    if operation.action != AsyncAction::Receive {
+        return Option::None;
+    }
+    let mut doc = doc_new();
+    let body = input[selection.start..selection.end];
+    if !parsed(inout doc, in body, self::parser_limits(budget)) {
+        return Option::None;
+    }
+    let (checked, reply) = lookup_checked(
+        in doc,
+        in body,
+        ROOT,
+        in REPLY_KEY.as_bytes(),
+        budget.max_work
+    );
+    if !checked {
+        return Option::None;
+    }
+    match reply {
+        Option::Some(_) => return Option::None,
+        Option::None => (),
+    }
+    let message = single_message(
+        in input,
+        operation.channel,
+        operation.message_selection,
+        budget,
+        limits
+    )?;
+    payload_schema(
+        in input,
+        message,
+        budget,
+        limits.max_reference_bytes,
+        limits.max_pointer_steps,
+        true
+    )
+}
+
+fn single_message(
+    in input: Slice[u8],
+    channel: SourceRange,
+    selection: Option[SourceRange],
+    budget: JsonBudget,
+    limits: ReceiveProtocolLimits
+) -> Option[SourceRange] {
+    let messages = channel_message_entries(in input, channel, budget, limits.max_messages)?;
+    for message in messages.as_slice() {
+        let selected = match selection {
+            Option::Some(value) =>
+                message_selected(
+                    in input,
+                    value,
+                    in messages.as_slice(),
+                    message.object,
+                    budget,
+                    SINGLE_MESSAGE,
+                    limits.max_reference_bytes,
+                    limits.max_pointer_steps
+                ),
+            Option::None => messages.len() == SINGLE_MESSAGE,
+        };
+        if selected {
+            return Option::Some(message.object);
+        }
+    }
+    Option::None
+}
+
+// Compile a correlated initiating send and its expected reply. A failed
+// reply returns the still-live state, so the caller can retry or cancel.
+pub fn emit_request_reply_protocol(
+    in input: Slice[u8],
+    in pointer: Slice[u8],
+    in name: Slice[u8],
+    budget: JsonBudget,
+    limits: ReceiveProtocolLimits
+) -> Option[ChunkSeq[u8]] {
+    if !identifier(in name) {
+        return Option::None;
+    }
+    let (operation, _) = selected_operation(
+        in input,
+        in pointer,
+        budget,
+        limits.max_channels,
+        limits.max_operations,
+        limits.max_reference_bytes,
+        limits.max_pointer_steps
+    )?;
+    if operation.action != AsyncAction::Send {
+        return Option::None;
+    }
+    let start = wrapping_add(operation.operation_name.start, 1);
+    let end = wrapping_sub(operation.operation_name.end, 1);
+    let mut operation_name = ChunkSeq::new[u8]();
+    operation_name.resize(wrapping_sub(end, start), 0);
+    let written = string_decode(
+        in input[start..end],
+        inout operation_name[0..operation_name.len()]
+    );
+    operation_name.truncate(written);
+    let reply = operation_reply(
+        in input,
+        in operation_name.as_slice(),
+        budget,
+        limits.max_channels,
+        limits.max_reference_bytes,
+        limits.max_pointer_steps
+    )?;
+    // Dynamic reply addresses require a transport adapter.
+    match reply.address {
+        Option::Some(_) => return Option::None,
+        Option::None => (),
+    }
+    let request_message = single_message(
+        in input,
+        operation.channel,
+        operation.message_selection,
+        budget,
+        limits
+    )?;
+    let reply_message = single_message(
+        in input,
+        reply.channel,
+        reply.message_selection,
+        budget,
+        limits
+    )?;
+    let request_correlation = read_correlation_location(
+        in input,
+        request_message,
+        budget,
+        limits.max_reference_bytes,
+        limits.max_pointer_steps
+    )?;
+    let reply_correlation = read_correlation_location(
+        in input,
+        reply_message,
+        budget,
+        limits.max_reference_bytes,
+        limits.max_pointer_steps
+    )?;
+    let request_schema = payload_schema(
+        in input,
+        request_message,
+        budget,
+        limits.max_reference_bytes,
+        limits.max_pointer_steps,
+        false
+    )?;
+    let reply_schema = payload_schema(
+        in input,
+        reply_message,
+        budget,
+        limits.max_reference_bytes,
+        limits.max_pointer_steps,
+        false
+    )?;
+    let mut reply_name = ChunkSeq::new[u8]();
+    reply_name.extend(in name);
+    reply_name.extend(in REPLY_SUFFIX.as_bytes());
+    let request_type = emit_boolean_record_decoder(
+        in input,
+        request_schema,
+        in name,
+        budget,
+        limits.max_fields,
+        limits.max_output_bytes
+    )?;
+    let reply_type = emit_boolean_record_decoder_body(
+        in input,
+        reply_schema,
+        in reply_name.as_slice(),
+        budget,
+        limits.max_fields,
+        limits.max_output_bytes
+    )?;
+    let request_expression = correlation_expression(in request_correlation);
+    let reply_expression = correlation_expression(in reply_correlation);
+    let max_bytes = limits.max_output_bytes;
+    let mut source = ChunkSeq::new[u8]();
+    if !append_source(inout source, in CORRELATION_IMPORT.as_bytes(), max_bytes)
+        || !append_source(inout source, in request_type.as_slice(), max_bytes)
+        || !append_source(inout source, in reply_type.as_slice(), max_bytes)
+        || !append_correlation(
+            inout source,
+            in REQUEST_LITERAL,
+            in request_expression.as_slice(),
+            max_bytes
+        )
+        || !append_correlation(
+            inout source,
+            in REPLY_LITERAL,
+            in reply_expression.as_slice(),
+            max_bytes
+        )
+        || !append_template(inout source, in EXCHANGE_SOURCE.as_bytes(), in name, max_bytes)
+    {
+        return Option::None;
+    }
+    Option::Some(source)
+}
+
+// Lower one receive operation with one selectable JSON record and no reply.
+// The transport obtains a lease with its delivery identity and the consumer
+// exhausts the lease by returning an ack, retry, or dead-letter decision.
+pub fn emit_receive_protocol(
+    in input: Slice[u8],
+    in pointer: Slice[u8],
+    in name: Slice[u8],
+    budget: JsonBudget,
+    limits: ReceiveProtocolLimits
+) -> Option[ChunkSeq[u8]] {
+    if !identifier(in name) {
+        return Option::None;
+    }
+    let schema = receive_operation(in input, in pointer, budget, limits)?;
+    let mut output = emit_boolean_record_codec(
+        in input,
+        schema,
+        in name,
+        budget,
+        limits.max_fields,
+        limits.max_output_bytes
+    )?;
+    if !append_consumer(inout output, in name, limits.max_output_bytes) {
+        return Option::None;
+    }
+    Option::Some(output)
+}
 
 copy enum SettlementChoice {
     Ack,
@@ -629,6 +966,80 @@ fn emit_message_typed(
 test {
     use @vesper/serde::Error;
     use @vesper/serde::json::{JsonWrite, json};
+
+    fn test_receive_protocol_selects_the_declared_message() -> bool {
+        handle Fail[Error] in {
+            let omitted = json {
+                "schemaFormat": "unsupported"
+            };
+            let accepted = json {
+                "schemaFormat": "application/schema+json;version=2020-12",
+                "payload": {
+                    "type": "object",
+                    "properties": {
+                        "ready": {
+                            "type": "boolean"
+                        }
+                    },
+                    "required": ["ready"]
+                }
+            };
+            let document = json {
+                "asyncapi": "3.0.0",
+                "channels": {
+                    "events": {
+                        "messages": {
+                            "Unselected": omitted,
+                            "Selected": accepted
+                        }
+                    }
+                },
+                "operations": {
+                    "subscribe": {
+                        "action": "receive",
+                        "channel": {
+                            "$ref": "#/channels/events"
+                        },
+                        "messages": [
+                            {
+                                "$ref": "#/channels/events/messages/Selected"
+                            }
+                        ]
+                    }
+                }
+            };
+            let mut bytes = ChunkSeq::new[u8]();
+            document.write_json(inout bytes);
+            let limits = ReceiveProtocolLimits {
+                max_channels: 1,
+                max_operations: 1,
+                max_messages: 2,
+                max_fields: 1,
+                max_reference_bytes: 96,
+                max_pointer_steps: 8,
+                max_output_bytes: 8192,
+            };
+            let pointer = "#/operations/subscribe";
+            let schema = match receive_operation(
+                in bytes.as_slice(),
+                in pointer.as_bytes(),
+                budget(),
+                limits
+            ) {
+                Option::Some(value) => value,
+                Option::None => return false,
+            };
+            contains(in bytes[schema.start..schema.end], in "ready".as_bytes())
+        } with {
+            return result => result,
+            raise(_error, _continuation) => false,
+        }
+    }
+
+    fn test_receive_lease_template_respects_its_output_limit() -> bool {
+        let mut output = ChunkSeq::new[u8]();
+        !append_consumer(inout output, in "Event".as_bytes(), 8) && output.len() <= 8
+    }
 
     fn reply_specification(in selected: Str) -> ChunkSeq[u8] eff [Fail[Error]] {
         let message = json {
