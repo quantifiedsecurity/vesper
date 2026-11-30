@@ -411,7 +411,7 @@ fn reference_canonical(doc: &[u8]) -> Result<Vec<u8>, CanonicalJsonError> {
     Ok(buf)
 }
 
-const MUTATION_BYTES: &[u8] = b"{}[],:\\\" 0-e.";
+const MUTATION_BYTES: &[u8] = b"{}[],:\\\" 0-e.\xff\xc3\xa9\x80";
 
 struct Xorshift(u64);
 
@@ -429,8 +429,51 @@ impl Xorshift {
 
 fn random_string(rng: &mut Xorshift) -> String {
     const ALPHABET: &[&str] = &[
-        "a", "b", "z", "A", "0", " ", "!", "\\\"", "\\\\", "\\/", "\\n", "\\t", "\\b", "\\f",
-        "\\r", "\\u0000", "\\u001f", "\\u007f", "\\u0041", "\\u0022", "\\u005c", "/", "~", "_",
+        "a",
+        "b",
+        "z",
+        "A",
+        "0",
+        " ",
+        "!",
+        "\\\"",
+        "\\\\",
+        "\\/",
+        "\\n",
+        "\\t",
+        "\\b",
+        "\\f",
+        "\\r",
+        "\\u0000",
+        "\\u001f",
+        "\\u007f",
+        "\\u0041",
+        "\\u0022",
+        "\\u005c",
+        "/",
+        "~",
+        "_",
+        "é",
+        "e\u{301}",
+        "\u{301}",
+        "\\u0301",
+        "\\u00e9",
+        "Å",
+        "\\u212b",
+        "ǆ",
+        "한",
+        "ᄒ",
+        "ᅡ",
+        "\\ud83d\\ude00",
+        "😀",
+        "\\ud800",
+        "\\ude00",
+        "\u{1e9b}\u{323}",
+        "\\u1e9b",
+        "\u{a0}",
+        "\u{ffff}",
+        "\u{2126}",
+        "\u{ac00}",
     ];
     let len = rng.below(5);
     (0..len)
@@ -530,6 +573,15 @@ fn canonical_json_matches_olpc_cjson() {
         "\"\\u00e9\"",
         "\"é\"",
         "{\"é\":1}",
+        "{\"e\\u0301\":1,\"é\":2}",
+        "{\"é\":2,\"e\\u0301\":1}",
+        "{\"e\\u0301\":1,\"é\":2,\"e\\u0301\":3}",
+        "\"e\\n\\u0301\"",
+        "\"\\\"\\u0301\"",
+        "\"\\ud83d\\ude00\"",
+        "\"\\ud83d\"",
+        "\"\\ude00\\ud83d\"",
+        "\"\\ud83dx\"",
         "\"\\ud800\"",
         "\"tab\there\"",
         "{\"signed\":{\"_type\":\"root\",\"keys\":{},\"version\":1},\"signatures\":[]}",
@@ -593,13 +645,8 @@ fn canonical_json_matches_olpc_cjson() {
         }
     }
     let mut compared = 0usize;
-    let mut skipped = 0usize;
     for doc in &docs {
         let got = canonical_json(doc);
-        if got == Err(CanonicalJsonError::NeedsNormalization) {
-            skipped += 1;
-            continue;
-        }
         let want = reference_canonical(doc);
         // serde_json parses floats with its own inexact multiply, so for a
         // float near the f64 limit it may say "out of range" (Invalid) where
@@ -611,7 +658,7 @@ fn canonical_json_matches_olpc_cjson() {
         }
         compared += 1;
     }
-    println!("canonical json compared {compared} skipped {skipped}");
+    println!("canonical json compared {compared}");
     assert!(compared > 3000);
 }
 
@@ -1228,9 +1275,7 @@ fn abba_role_quorum() {
     println!("flip-gate pairs role_quorum {}", pairs.join(" "));
 }
 
-#[test]
-#[ignore = "ABBA flip-gate benchmark; run through aspect ci flip-gate"]
-fn abba_canonical_json() {
+fn canonical_abba(workload: &str, unicode: bool) {
     let mut doc = String::from(
         "{\"signed\":{\"_type\":\"targets\",\"spec_version\":\"1.0.0\",\"version\":42,\"expires\":\"2030-01-01T00:00:00Z\",\"targets\":{",
     );
@@ -1239,7 +1284,8 @@ fn abba_canonical_json() {
             doc.push(',');
         }
         doc.push_str(&format!(
-            "\"pkg/item-{i}.tar.zst\":{{\"length\":{len},\"hashes\":{{\"sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}},\"custom\":{{\"z\":1,\"a\\n\":[1,2,3]}}}}",
+            "\"pkg/item-{i}{}.tar.zst\":{{\"length\":{len},\"hashes\":{{\"sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}},\"custom\":{{\"z\":1,\"a\\n\":[1,2,3]}}}}",
+            if unicode { "-e\u{301}\u{d55c}\u{e9}" } else { "" },
             len = 4096 + i * 17
         ));
     }
@@ -1277,5 +1323,17 @@ fn abba_canonical_json() {
         let a2 = t3.elapsed().as_nanos().max(1);
         pairs.push(format!("{}:{}", a1 + a2, b1 + b2));
     }
-    println!("flip-gate pairs canonical_json {}", pairs.join(" "));
+    println!("flip-gate pairs {workload} {}", pairs.join(" "));
+}
+
+#[test]
+#[ignore = "ABBA flip-gate benchmark; run through aspect ci flip-gate"]
+fn abba_canonical_json() {
+    canonical_abba("canonical_json", false);
+}
+
+#[test]
+#[ignore = "ABBA flip-gate benchmark; run through aspect ci flip-gate"]
+fn abba_canonical_json_unicode() {
+    canonical_abba("canonical_json_unicode", true);
 }

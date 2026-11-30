@@ -574,7 +574,10 @@ LOOM_CRATES = {
         struct(
             name = "port_package",
             directory = "vesper",
-            deps = ["//packages/vesper-crypto:package"],
+            deps = [
+                "//packages/vesper-crypto:package",
+                "//packages/vesper-std/unicode:package",
+            ],
         ),
     ],
     "crates/vesper-migrate": [

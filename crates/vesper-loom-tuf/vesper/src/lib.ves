@@ -4,6 +4,8 @@
 //
 // @export abi 4 options
 use self::checkpoint::parse_checkpoint_json as parse_checkpoint_json_impl;
+use @vesper-std/unicode::norm::nfc_into;
+use @vesper-std/unicode::utf8::{INVALID_BASE, byte_len, code_point, decode_at, encode_into};
 use @vesper/crypto::{
     CryptoError, EcdsaAlg, HashAlg, RsaAlg, ecdsa_verify, ed25519_verify, hash, rsa_verify
 };
@@ -1492,14 +1494,12 @@ pub fn tuf_encode_checkpoint_json(
 }
 
 // ---------------------------------------------------------------------------
-// Canonical JSON (olpc-cjson), ASCII documents. Strings that need Unicode NFC
-// normalization are reported as `CANON_NON_ASCII` so the caller can fall back
-// until the Unicode data package lands.
+// Canonical JSON (olpc-cjson): sorted keys, NFC-normalized string runs, only
+// the quote and backslash escaped, integers only.
 
 const CANON_OK: u64 = 0;
 const CANON_INVALID: u64 = 1;
 const CANON_FLOAT: u64 = 2;
-const CANON_NON_ASCII: u64 = 3;
 
 // serde_json's default recursion limit (128) rejects the 128th nested array
 // or object, so 127 levels are the most it accepts.
@@ -1511,6 +1511,15 @@ const ASCII_LIMIT: u8 = 128;
 const CANON_UNICODE_ESCAPE_DIGITS: u64 = 4;
 const HEX_SHIFT_BITS: u64 = 4;
 const HEX_ALPHA_OFFSET: u8 = 10;
+const SURROGATE_HIGH_MIN: u64 = 55296;
+const SURROGATE_HIGH_MAX: u64 = 56319;
+const SURROGATE_LOW_MIN: u64 = 56320;
+const SURROGATE_LOW_MAX: u64 = 57343;
+const SURROGATE_PAYLOAD_MASK: u64 = 1023;
+const SURROGATE_PAYLOAD_BITS: u64 = 10;
+const SUPPLEMENTARY_BASE: u64 = 65536;
+// A `\uXXXX` escape is six bytes.
+const ESCAPE_UNIT_BYTES: u64 = 6;
 const BYTE_BACKSPACE: u8 = 8;
 const BYTE_FORM_FEED: u8 = 12;
 const BYTE_PLUS_SIGN: u8 = 43;
@@ -1576,15 +1585,17 @@ fn canon_push_char(inout buf_out: ChunkSeq[u8], b: u8) {
     buf_out.push(b);
 }
 
-// `pos` is at the opening quote. Appends the quoted canonical string.
-fn canon_string(
+// `pos` is at the opening quote. Appends the string's decoded UTF-8 bytes
+// (escapes resolved, as serde_json hands them to the serializer) to `raw`.
+// Raises `CANON_INVALID` for a bad escape, a control character, a lone
+// surrogate or invalid UTF-8.
+fn canon_decode_string(
     in src: ChunkSeq[u8],
     pos: u64,
-    inout buf_out: ChunkSeq[u8],
+    inout raw: ChunkSeq[u8],
     inout err: u64
 ) -> u64 {
     let n = src.len();
-    buf_out.push(BYTE_QUOTE);
     let mut i = wrapping_add(pos, 1);
     loop {
         if i >= n {
@@ -1593,63 +1604,205 @@ fn canon_string(
         }
         let b = at_u8(in src, i);
         if b == BYTE_QUOTE {
-            buf_out.push(BYTE_QUOTE);
             return wrapping_add(i, 1);
-        }
-        if b >= ASCII_LIMIT {
-            canon_set_err(inout err, CANON_NON_ASCII);
-            i = wrapping_add(i, 1);
-            continue;
         }
         if b < BYTE_SPACE {
             canon_set_err(inout err, CANON_INVALID);
             return i;
         }
+        if b >= ASCII_LIMIT {
+            let d = decode_at(in src.as_slice(), i);
+            if code_point(d) >= INVALID_BASE {
+                canon_set_err(inout err, CANON_INVALID);
+                return i;
+            }
+            let len = byte_len(d);
+            let mut k: u64 = 0;
+            loop {
+                if k >= len {
+                    break;
+                }
+                raw.push(at_u8(in src, wrapping_add(i, k)));
+                k = wrapping_add(k, 1);
+            }
+            i = wrapping_add(i, len);
+            continue;
+        }
         if b != BYTE_BACKSLASH {
-            buf_out.push(b);
+            raw.push(b);
             i = wrapping_add(i, 1);
             continue;
         }
         let e = at_u8(in src, wrapping_add(i, 1));
         i = wrapping_add(i, 2);
         if e == BYTE_QUOTE || e == BYTE_BACKSLASH || e == BYTE_SLASH {
-            canon_push_char(inout buf_out, e);
+            raw.push(e);
         } else if e == BYTE_LOWER_B {
-            buf_out.push(BYTE_BACKSPACE);
+            raw.push(BYTE_BACKSPACE);
         } else if e == BYTE_LOWER_F {
-            buf_out.push(BYTE_FORM_FEED);
+            raw.push(BYTE_FORM_FEED);
         } else if e == BYTE_LOWER_N {
-            buf_out.push(BYTE_LF);
+            raw.push(BYTE_LF);
         } else if e == BYTE_LOWER_R {
-            buf_out.push(BYTE_CR);
+            raw.push(BYTE_CR);
         } else if e == BYTE_LOWER_T {
-            buf_out.push(BYTE_TAB);
+            raw.push(BYTE_TAB);
         } else if e == BYTE_LOWER_U {
-            let mut code: u64 = 0;
-            let mut d: u64 = 0;
-            loop {
-                if d >= CANON_UNICODE_ESCAPE_DIGITS {
-                    break;
-                }
-                let h = canon_hex_value(at_u8(in src, wrapping_add(i, d)));
-                if h == HEX_BAD {
+            let mut code = canon_hex4(in src, i);
+            if code == HEX_BAD {
+                canon_set_err(inout err, CANON_INVALID);
+                return i;
+            }
+            i = wrapping_add(i, CANON_UNICODE_ESCAPE_DIGITS);
+            if code >= SURROGATE_HIGH_MIN && code <= SURROGATE_LOW_MAX {
+                // A high surrogate must be followed by an escaped low one.
+                let paired = code <= SURROGATE_HIGH_MAX
+                    && at_u8(in src, i) == BYTE_BACKSLASH
+                    && at_u8(in src, wrapping_add(i, 1)) == BYTE_LOWER_U;
+                let low = if paired {
+                    canon_hex4(in src, wrapping_add(i, 2))
+                } else {
+                    HEX_BAD
+                };
+                if low < SURROGATE_LOW_MIN || low > SURROGATE_LOW_MAX {
                     canon_set_err(inout err, CANON_INVALID);
                     return i;
                 }
-                code = (code << HEX_SHIFT_BITS) | h;
-                d = wrapping_add(d, 1);
+                code = wrapping_add(
+                    SUPPLEMENTARY_BASE,
+                    ((code & SURROGATE_PAYLOAD_MASK) << SURROGATE_PAYLOAD_BITS)
+                        | (low & SURROGATE_PAYLOAD_MASK)
+                );
+                i = wrapping_add(i, ESCAPE_UNIT_BYTES);
             }
-            i = wrapping_add(i, CANON_UNICODE_ESCAPE_DIGITS);
-            if code >= widen_u64(ASCII_LIMIT) {
-                canon_set_err(inout err, CANON_NON_ASCII);
-            } else {
-                canon_push_char(inout buf_out, wrapping_u8(code));
-            }
+            encode_into(inout raw, code);
         } else {
             canon_set_err(inout err, CANON_INVALID);
             return i;
         }
     }
+}
+
+// The four hex digits at `at`, or `HEX_BAD`.
+fn canon_hex4(in src: ChunkSeq[u8], at: u64) -> u64 {
+    let mut code: u64 = 0;
+    let mut d: u64 = 0;
+    loop {
+        if d >= CANON_UNICODE_ESCAPE_DIGITS {
+            return code;
+        }
+        let h = canon_hex_value(at_u8(in src, wrapping_add(at, d)));
+        if h == HEX_BAD {
+            return HEX_BAD;
+        }
+        code = (code << HEX_SHIFT_BITS) | h;
+        d = wrapping_add(d, 1);
+    }
+}
+
+// Appends the NFC of `raw[from..to]`. ASCII outside the span between the
+// first and last non-ASCII character is copied as is: an ASCII character is
+// a starter that never composes backward, so only the ASCII character just
+// before the first non-ASCII one can combine with it.
+fn canon_flush_run(in raw: ChunkSeq[u8], from: u64, to: u64, inout buf_out: ChunkSeq[u8]) {
+    if to <= from {
+        return;
+    }
+    let mut first = to;
+    let mut last = from;
+    let mut i = from;
+    loop {
+        if i >= to {
+            break;
+        }
+        if at_u8(in raw, i) >= ASCII_LIMIT {
+            if first == to {
+                first = i;
+            }
+            last = i;
+        }
+        i = wrapping_add(i, 1);
+    }
+    if first == to {
+        buf_out.extend(in raw[from..to]);
+        return;
+    }
+    let mut mid = first;
+    if first > from {
+        mid = wrapping_sub(first, 1);
+    }
+    let mid_end = wrapping_add(last, 1);
+    buf_out.extend(in raw[from..mid]);
+    nfc_into(in raw[mid..mid_end], inout buf_out);
+    buf_out.extend(in raw[mid_end..to]);
+}
+
+// Appends the quoted canonical form of the decoded string `raw`: runs of
+// ordinary characters are NFC-normalized, the quote and backslash are
+// backslash-escaped, other control characters are written raw (olpc-cjson).
+fn canon_emit_string(in raw: ChunkSeq[u8], inout buf_out: ChunkSeq[u8]) {
+    buf_out.push(BYTE_QUOTE);
+    let n = raw.len();
+    let mut run: u64 = 0;
+    let mut i: u64 = 0;
+    loop {
+        if i >= n {
+            break;
+        }
+        let b = at_u8(in raw, i);
+        if b == BYTE_QUOTE || b == BYTE_BACKSLASH || b < BYTE_SPACE {
+            canon_flush_run(in raw, run, i, inout buf_out);
+            if b == BYTE_QUOTE || b == BYTE_BACKSLASH {
+                buf_out.push(BYTE_BACKSLASH);
+            }
+            buf_out.push(b);
+            run = wrapping_add(i, 1);
+        }
+        i = wrapping_add(i, 1);
+    }
+    canon_flush_run(in raw, run, n, inout buf_out);
+    buf_out.push(BYTE_QUOTE);
+}
+
+// If the string at `pos` is plain (ASCII, no escapes, no control characters)
+// returns the position of its closing quote, else 0.
+fn canon_plain_end(in src: ChunkSeq[u8], pos: u64) -> u64 {
+    let n = src.len();
+    let mut i = wrapping_add(pos, 1);
+    loop {
+        if i >= n {
+            return 0;
+        }
+        let b = at_u8(in src, i);
+        if b == BYTE_QUOTE {
+            return i;
+        }
+        if b < BYTE_SPACE || b >= ASCII_LIMIT || b == BYTE_BACKSLASH {
+            return 0;
+        }
+        i = wrapping_add(i, 1);
+    }
+}
+
+// `pos` is at the opening quote. Appends the quoted canonical string.
+fn canon_string(
+    in src: ChunkSeq[u8],
+    pos: u64,
+    inout buf_out: ChunkSeq[u8],
+    inout err: u64
+) -> u64 {
+    let plain = canon_plain_end(in src, pos);
+    if plain != 0 {
+        buf_out.extend(in src[pos..wrapping_add(plain, 1)]);
+        return wrapping_add(plain, 1);
+    }
+    let mut raw: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let end = canon_decode_string(in src, pos, inout raw, inout err);
+    if err == CANON_INVALID {
+        return end;
+    }
+    canon_emit_string(in raw, inout buf_out);
+    end
 }
 
 fn canon_is_digit(b: u8) -> bool {
@@ -1866,8 +2019,24 @@ fn canon_cmp(in blob: ChunkSeq[u8], a0: u64, a1: u64, b0: u64, b1: u64) -> u64 {
     CMP_EQUAL
 }
 
-// Entry `e` of `spans` is (key start, key end, value start, value end).
-const SPAN_WORDS: u64 = 4;
+// Entry `e` of `spans` is (encoded key start, end, decoded key start, end,
+// value start, end).
+const SPAN_WORDS: u64 = 6;
+const SPAN_RAW_KEY: u64 = 2;
+const SPAN_VALUE: u64 = 4;
+
+// Compares the decoded keys of two entries, as serde_json's map orders them.
+fn canon_raw_key_cmp(in blob: ChunkSeq[u8], in spans: ChunkSeq[u64], x: u64, y: u64) -> u64 {
+    let xo = wrapping_add(wrapping_mul(x, SPAN_WORDS), SPAN_RAW_KEY);
+    let yo = wrapping_add(wrapping_mul(y, SPAN_WORDS), SPAN_RAW_KEY);
+    canon_cmp(
+        in blob,
+        at_u64(in spans, xo),
+        at_u64(in spans, wrapping_add(xo, 1)),
+        at_u64(in spans, yo),
+        at_u64(in spans, wrapping_add(yo, 1))
+    )
+}
 
 fn canon_key_cmp(in blob: ChunkSeq[u8], in spans: ChunkSeq[u64], x: u64, y: u64) -> u64 {
     let xo = wrapping_mul(x, SPAN_WORDS);
@@ -1962,11 +2131,27 @@ fn canon_value(
                 return i;
             }
             let k0 = blob.len();
-            i = canon_string(in src, i, inout blob, inout err);
-            if err == CANON_INVALID {
-                return i;
+            let mut r0 = k0;
+            let mut r1 = k0;
+            let plain = canon_plain_end(in src, i);
+            if plain != 0 {
+                // A plain key is its own encoded and decoded form.
+                blob.extend(in src[i..wrapping_add(plain, 1)]);
+                r0 = wrapping_add(k0, 1);
+                r1 = wrapping_sub(blob.len(), 1);
+                i = wrapping_add(plain, 1);
+            } else {
+                let mut raw_key: ChunkSeq[u8] = ChunkSeq::new[u8]();
+                i = canon_decode_string(in src, i, inout raw_key, inout err);
+                if err == CANON_INVALID {
+                    return i;
+                }
+                canon_emit_string(in raw_key, inout blob);
+                r0 = blob.len();
+                blob.extend(in raw_key.as_slice());
+                r1 = blob.len();
             }
-            let k1 = blob.len();
+            let k1 = if plain != 0 { wrapping_add(r1, 1) } else { r0 };
             i = canon_skip_ws(in src, i);
             if at_u8(in src, i) != BYTE_COLON {
                 canon_set_err(inout err, CANON_INVALID);
@@ -1981,6 +2166,8 @@ fn canon_value(
             let v1 = blob.len();
             spans.push(k0);
             spans.push(k1);
+            spans.push(r0);
+            spans.push(r1);
             spans.push(v0);
             spans.push(v1);
             i = canon_skip_ws(in src, i);
@@ -1996,7 +2183,7 @@ fn canon_value(
             return i;
         }
         // Stable insertion sort of entry indices by encoded key.
-        let count = spans.len() >> 2;
+        let count = spans.len() / SPAN_WORDS;
         let mut order: ChunkSeq[u64] = ChunkSeq::new[u64]();
         let mut x: u64 = 0;
         loop {
@@ -2027,42 +2214,49 @@ fn canon_value(
             if r >= count {
                 break;
             }
-            let e = at_u64(in order, r);
-            let mut last_of_run = true;
-            if wrapping_add(r, 1) < count {
-                if canon_key_cmp(in blob, in spans, e, at_u64(in order, wrapping_add(r, 1)))
-                    == CMP_EQUAL
-                {
-                    last_of_run = false;
+            // Entries whose encoded keys are equal collapse to one: the one
+            // with the greatest decoded key, the later one on a tie (as
+            // serde_json's sorted map is walked by olpc-cjson's key map).
+            let mut best = at_u64(in order, r);
+            let mut s2 = wrapping_add(r, 1);
+            loop {
+                if s2 >= count {
+                    break;
                 }
+                let cand = at_u64(in order, s2);
+                if canon_key_cmp(in blob, in spans, best, cand) != CMP_EQUAL {
+                    break;
+                }
+                if canon_raw_key_cmp(in blob, in spans, best, cand) != CMP_GREATER {
+                    best = cand;
+                }
+                s2 = wrapping_add(s2, 1);
             }
-            if last_of_run {
-                if !first {
-                    buf_out.push(BYTE_COMMA);
-                }
-                first = false;
-                let o = wrapping_mul(e, SPAN_WORDS);
-                let mut k = at_u64(in spans, o);
-                let k_end = at_u64(in spans, wrapping_add(o, 1));
-                loop {
-                    if k >= k_end {
-                        break;
-                    }
-                    buf_out.push(at_u8(in blob, k));
-                    k = wrapping_add(k, 1);
-                }
-                buf_out.push(BYTE_COLON);
-                let mut v = at_u64(in spans, wrapping_add(o, 2));
-                let v_end = at_u64(in spans, wrapping_add(o, 3));
-                loop {
-                    if v >= v_end {
-                        break;
-                    }
-                    buf_out.push(at_u8(in blob, v));
-                    v = wrapping_add(v, 1);
-                }
+            r = s2;
+            if !first {
+                buf_out.push(BYTE_COMMA);
             }
-            r = wrapping_add(r, 1);
+            first = false;
+            let o = wrapping_mul(best, SPAN_WORDS);
+            let mut k = at_u64(in spans, o);
+            let k_end = at_u64(in spans, wrapping_add(o, 1));
+            loop {
+                if k >= k_end {
+                    break;
+                }
+                buf_out.push(at_u8(in blob, k));
+                k = wrapping_add(k, 1);
+            }
+            buf_out.push(BYTE_COLON);
+            let mut v = at_u64(in spans, wrapping_add(o, SPAN_VALUE));
+            let v_end = at_u64(in spans, wrapping_add(o, wrapping_add(SPAN_VALUE, 1)));
+            loop {
+                if v >= v_end {
+                    break;
+                }
+                buf_out.push(at_u8(in blob, v));
+                v = wrapping_add(v, 1);
+            }
         }
         buf_out.push(BYTE_RBRACE);
         return i;
