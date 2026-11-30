@@ -26,9 +26,44 @@ load("//tools/bazel:vesper_port.bzl", "VesperPackageInfo")
 # These are the only file kinds Stage 2 reads while building a component.
 _READ = [".ves", ".toml", ".vsys"]
 
+# Peak resident memory of one Stage 2 wasmtime run, measured 2026-11-30 on
+# main (a 4 CPU, 15 GB cloud container) and rounded up to 512 MiB. Bazel
+# assumes 250 MB per action unless told, so without these the scheduler ran a
+# 9.5 GB port builder step next to other actions and the kernel killed it.
+# Stage A (the seed building Stage 2): 3.9 GB.
+STAGE2_STAGE_A_MEMORY_MB = 4608
+
+# Stage B (Stage A building Stage 2): 5.6 GB.
+STAGE2_STAGE_B_MEMORY_MB = 6144
+
+# Stage B building a program with a 4 GiB heap (the CLI).
+STAGE2_NARROW_PROGRAM_MEMORY_MB = 6144
+
+# Stage B building a program with a 6 GiB or 64-bit heap (the port builder,
+# 9.5 GB; the exe builder, 9.7 GB at its worst).
+STAGE2_WIDE_PROGRAM_MEMORY_MB = 10240
+
+# The wasmtime run is single-threaded.
+STAGE2_RUN_CPUS = 1
+
+# A heap above this many pages (4 GiB) is wider than the default.
+STAGE2_DEFAULT_HEAP_PAGES = 65536
+
+def _stage_a_resources(_os_name, _input_count):
+    return {"memory": STAGE2_STAGE_A_MEMORY_MB, "cpu": STAGE2_RUN_CPUS}
+
+def _stage_b_resources(_os_name, _input_count):
+    return {"memory": STAGE2_STAGE_B_MEMORY_MB, "cpu": STAGE2_RUN_CPUS}
+
+def _narrow_program_resources(_os_name, _input_count):
+    return {"memory": STAGE2_NARROW_PROGRAM_MEMORY_MB, "cpu": STAGE2_RUN_CPUS}
+
+def _wide_program_resources(_os_name, _input_count):
+    return {"memory": STAGE2_WIDE_PROGRAM_MEMORY_MB, "cpu": STAGE2_RUN_CPUS}
+
 Stage2CompilerInfo = provider(fields = {"precompiled": "The Stage 2 compiler precompiled for the execution platform."})
 
-def _stage2_run(ctx, compiler, package, output, mnemonic, message, precompiled = False, heap_pages = 0):
+def _stage2_run(ctx, compiler, package, output, mnemonic, message, precompiled = False, heap_pages = 0, resource_set = None):
     files = [
         f
         for f in package.files.to_list()
@@ -56,6 +91,7 @@ def _stage2_run(ctx, compiler, package, output, mnemonic, message, precompiled =
         outputs = [output],
         mnemonic = mnemonic,
         progress_message = message,
+        resource_set = resource_set,
     )
 
 def _stage2_precompile(ctx, component, output):
@@ -80,8 +116,8 @@ def _stage2_bootstrap_impl(ctx):
     stage_b = ctx.actions.declare_file(ctx.label.name + "_stage2b.wasm")
     precompiled = ctx.actions.declare_file(ctx.label.name + "_stage2b.cwasm")
     heap_pages = ctx.attr.heap_pages
-    _stage2_run(ctx, ctx.file.seed, package, stage_a, "Stage2Self", "Building Stage 2 with the seed", heap_pages = heap_pages)
-    _stage2_run(ctx, stage_a, package, stage_b, "Stage2SelfB", "Building Stage 2 with itself", heap_pages = heap_pages)
+    _stage2_run(ctx, ctx.file.seed, package, stage_a, "Stage2Self", "Building Stage 2 with the seed", heap_pages = heap_pages, resource_set = _stage_a_resources)
+    _stage2_run(ctx, stage_a, package, stage_b, "Stage2SelfB", "Building Stage 2 with itself", heap_pages = heap_pages, resource_set = _stage_b_resources)
     _stage2_precompile(ctx, stage_b, precompiled)
     return [DefaultInfo(files = depset([stage_b])), Stage2CompilerInfo(precompiled = precompiled)]
 
@@ -122,6 +158,7 @@ def _stage2_port_builder_impl(ctx):
         "Building %s with Stage 2" % path,
         precompiled = True,
         heap_pages = ctx.attr.heap_pages,
+        resource_set = _wide_program_resources if ctx.attr.heap_pages > STAGE2_DEFAULT_HEAP_PAGES else _narrow_program_resources,
     )
     out = ctx.outputs.out
     plug = ctx.actions.args()
