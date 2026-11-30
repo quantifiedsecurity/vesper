@@ -10,6 +10,9 @@ const LOWER_Z: u8 = 122;
 const ZERO: u8 = 48;
 const NINE: u8 = 57;
 const UNDERSCORE: u8 = 95;
+const DECIMAL_BASE: u64 = 10;
+const MAX_U64_DIV_TEN: u64 = 1844674407370955161;
+const MAX_U64_LAST_DIGIT: u64 = 5;
 
 fn identifier(in text: Slice[u8]) -> bool {
     if text.len() == 0 {
@@ -80,6 +83,278 @@ pub fn required_property(
         pos = value.next;
     }
     Option::Some(found)
+}
+
+// This subset supports the JSON Schema boolean form only. The default is
+// true; schema-valued additionalProperties is rejected until supported.
+pub fn additional_properties_allowed(
+    in doc: Doc,
+    in input: Slice[u8],
+    budget: JsonBudget
+) -> Option[bool] {
+    let (checked, value) = object_member(
+        in doc,
+        in input,
+        ROOT,
+        in "additionalProperties".as_bytes(),
+        budget
+    );
+    if !checked {
+        return Option::None;
+    }
+    match value {
+        Option::None => Option::Some(true),
+        Option::Some(index) => {
+            let token = tok(in doc.tokens, index);
+            match token.kind {
+                Kind::Bool => {},
+                _ => return Option::None
+            };
+            if input[token.start..token.end].eq(in "true".as_bytes()) {
+                Option::Some(true)
+            } else if input[token.start..token.end].eq(in "false".as_bytes()) {
+                Option::Some(false)
+            } else {
+                Option::None
+            }
+        },
+    }
+}
+
+// Accept canonical nonnegative integer literals that fit u64. Other JSON
+// numeric spellings and larger values fail closed in this bounded subset.
+fn property_count(in doc: Doc, in input: Slice[u8], index: u64) -> Option[u64] {
+    let token = tok(in doc.tokens, index);
+    match token.kind {
+        Kind::Number => {},
+        _ => return Option::None
+    };
+    let mut result: u64 = 0;
+    for byte in input[token.start..token.end] {
+        if byte < ZERO || byte > NINE {
+            return Option::None;
+        }
+        let digit = widen_u64(wrapping_sub(byte, ZERO));
+        if result > MAX_U64_DIV_TEN || (result == MAX_U64_DIV_TEN && digit > MAX_U64_LAST_DIGIT) {
+            return Option::None;
+        }
+        result = wrapping_add(wrapping_mul(result, DECIMAL_BASE), digit);
+    }
+    Option::Some(result)
+}
+
+pub fn property_bounds(
+    in doc: Doc,
+    in input: Slice[u8],
+    budget: JsonBudget
+) -> Option[(Option[u64], Option[u64])] {
+    let (min_ok, min_index) = object_member(
+        in doc,
+        in input,
+        ROOT,
+        in "minProperties".as_bytes(),
+        budget
+    );
+    let (max_ok, max_index) = object_member(
+        in doc,
+        in input,
+        ROOT,
+        in "maxProperties".as_bytes(),
+        budget
+    );
+    if !min_ok || !max_ok {
+        return Option::None;
+    }
+    let min = match min_index {
+        Option::None => Option::None,
+        Option::Some(index) => match property_count(in doc, in input, index) {
+            Option::Some(value) => Option::Some(value),
+            Option::None => return Option::None,
+        },
+    };
+    let max = match max_index {
+        Option::None => Option::None,
+        Option::Some(index) => match property_count(in doc, in input, index) {
+            Option::Some(value) => Option::Some(value),
+            Option::None => return Option::None,
+        },
+    };
+    Option::Some((min, max))
+}
+
+fn bool_token(in doc: Doc, in input: Slice[u8], index: u64) -> Option[bool] {
+    let value = tok(in doc.tokens, index);
+    match value.kind {
+        Kind::Bool => {},
+        _ => return Option::None
+    };
+    if input[value.start..value.end].eq(in "true".as_bytes()) {
+        Option::Some(true)
+    } else if input[value.start..value.end].eq(in "false".as_bytes()) {
+        Option::Some(false)
+    } else {
+        Option::None
+    }
+}
+
+// Return permitted false/true/null values after intersecting supported
+// constraints. Other value types fail closed.
+pub fn boolean_domain(
+    in doc: Doc,
+    in input: Slice[u8],
+    property: u64,
+    budget: JsonBudget
+) -> Option[(bool, bool, bool)] {
+    let (const_ok, constant) = object_member(
+        in doc,
+        in input,
+        property,
+        in "const".as_bytes(),
+        budget
+    );
+    let (enum_ok, enumeration) = object_member(
+        in doc,
+        in input,
+        property,
+        in "enum".as_bytes(),
+        budget
+    );
+    if !const_ok || !enum_ok {
+        return Option::None;
+    }
+    let mut allow_false = true;
+    let mut allow_true = true;
+    let mut allow_null = true;
+    match constant {
+        Option::None => (),
+        Option::Some(index) => {
+            match tok(in doc.tokens, index).kind {
+                Kind::Null => {
+                    allow_false = false;
+                    allow_true = false;
+                },
+                Kind::Bool => {
+                    let value = match bool_token(in doc, in input, index) {
+                        Option::Some(v) => v,
+                        Option::None => return Option::None,
+                    };
+                    allow_false = !value;
+                    allow_true = value;
+                    allow_null = false;
+                },
+                _ => return Option::None,
+            }
+        },
+    }
+    match enumeration {
+        Option::None => (),
+        Option::Some(index) => {
+            let array = tok(in doc.tokens, index);
+            match array.kind {
+                Kind::Array => {},
+                _ => return Option::None
+            };
+            let mut pos = wrapping_add(index, 1);
+            let mut has_false = false;
+            let mut has_true = false;
+            let mut has_null = false;
+            loop {
+                if pos >= array.next {
+                    break;
+                }
+                match tok(in doc.tokens, pos).kind {
+                    Kind::Null => {
+                        if has_null {
+                            return Option::None;
+                        }
+                        has_null = true;
+                    },
+                    Kind::Bool => {
+                        let value = match bool_token(in doc, in input, pos) {
+                            Option::Some(v) => v,
+                            Option::None => return Option::None,
+                        };
+                        if value {
+                            if has_true {
+                                return Option::None;
+                            }
+                            has_true = true;
+                        } else {
+                            if has_false {
+                                return Option::None;
+                            }
+                            has_false = true;
+                        }
+                    },
+                    _ => return Option::None,
+                }
+                pos = tok(in doc.tokens, pos).next;
+            }
+            if !has_false && !has_true && !has_null {
+                return Option::None;
+            }
+            allow_false = allow_false && has_false;
+            allow_true = allow_true && has_true;
+            allow_null = allow_null && has_null;
+        },
+    }
+    Option::Some((allow_false, allow_true, allow_null))
+}
+
+// Called after the containing schema has been validated by emit_record.
+pub fn nullable_boolean_type(
+    in doc: Doc,
+    in input: Slice[u8],
+    property: u64,
+    budget: JsonBudget
+) -> Option[bool] {
+    let (checked, index) = object_member(in doc, in input, property, in "type".as_bytes(), budget);
+    if !checked {
+        return Option::None;
+    }
+    let index = match index {
+        Option::Some(value) => value,
+        Option::None => return Option::None
+    };
+    let token = tok(in doc.tokens, index);
+    match token.kind {
+        Kind::String => {
+            let name = match decoded_string(in doc, in input, index) {
+                Option::Some(value) => value,
+                Option::None => return Option::None
+            };
+            if name.as_slice().eq(in "boolean".as_bytes()) {
+                Option::Some(false)
+            } else {
+                Option::None
+            }
+        },
+        Kind::Array => {
+            let first_index = wrapping_add(index, 1);
+            let second_index = wrapping_add(first_index, 1);
+            if token.next != wrapping_add(second_index, 1) {
+                return Option::None;
+            }
+            let first = match decoded_string(in doc, in input, first_index) {
+                Option::Some(value) => value,
+                Option::None => return Option::None
+            };
+            let second = match decoded_string(in doc, in input, second_index) {
+                Option::Some(value) => value,
+                Option::None => return Option::None
+            };
+            if (first.as_slice().eq(in "boolean".as_bytes())
+                && second.as_slice().eq(in "null".as_bytes()))
+                || (first.as_slice().eq(in "null".as_bytes())
+                    && second.as_slice().eq(in "boolean".as_bytes()))
+            {
+                Option::Some(true)
+            } else {
+                Option::None
+            }
+        },
+        _ => Option::None,
+    }
 }
 
 // Emit a declaration for a small, conservative JSON Schema object subset:
@@ -155,10 +430,21 @@ fn emit_record_mode(
         if !key.as_slice().eq(in "type".as_bytes())
             && !key.as_slice().eq(in "properties".as_bytes())
             && !key.as_slice().eq(in "required".as_bytes())
+            && !key.as_slice().eq(in "additionalProperties".as_bytes())
+            && !key.as_slice().eq(in "minProperties".as_bytes())
+            && !key.as_slice().eq(in "maxProperties".as_bytes())
         {
             return Option::None;
         }
         root_member = tok(in doc.tokens, wrapping_add(root_member, 1)).next;
+    }
+    if additional_properties_allowed(in doc, in input[schema.start..schema.end], budget)
+        == Option::None
+    {
+        return Option::None;
+    }
+    if property_bounds(in doc, in input[schema.start..schema.end], budget) == Option::None {
+        return Option::None;
     }
     let (type_ok, type_index) = object_member(
         in doc,
@@ -241,19 +527,45 @@ fn emit_record_mode(
             Kind::Object => {},
             _ => return Option::None,
         }
-        // Exactly one key-value pair: `type`. This rejects all unsupported
-        // refinements and reference semantics instead of dropping them.
-        let key_index = wrapping_add(property_index, 1);
-        let type_token_index = wrapping_add(key_index, 1);
-        let type_token = tok(in doc.tokens, type_token_index);
-        if property.next != type_token.next {
+        // Reject unsupported refinements and reference semantics rather than
+        // silently dropping them. PATCH constraints remain unsupported.
+        let mut key_index = wrapping_add(property_index, 1);
+        loop {
+            if key_index >= property.next {
+                break;
+            }
+            let key = match decoded_string(in doc, in input[schema.start..schema.end], key_index) {
+                Option::Some(value) => value,
+                Option::None => return Option::None,
+            };
+            if !key.as_slice().eq(in "type".as_bytes())
+                && (patch
+                    || (!key.as_slice().eq(in "const".as_bytes())
+                        && !key.as_slice().eq(in "enum".as_bytes())))
+            {
+                return Option::None;
+            }
+            key_index = tok(in doc.tokens, wrapping_add(key_index, 1)).next;
+        }
+        let (type_checked, type_index) = object_member(
+            in doc,
+            in input[schema.start..schema.end],
+            property_index,
+            in "type".as_bytes(),
+            budget
+        );
+        if !type_checked {
             return Option::None;
         }
-        let key = match decoded_string(in doc, in input[schema.start..schema.end], key_index) {
+        let type_token_index = match type_index {
             Option::Some(value) => value,
-            Option::None => return Option::None,
+            Option::None => return Option::None
         };
-        if !key.as_slice().eq(in "type".as_bytes()) {
+        let type_token = tok(in doc.tokens, type_token_index);
+        if !patch
+            && boolean_domain(in doc, in input[schema.start..schema.end], property_index, budget)
+                == Option::None
+        {
             return Option::None;
         }
         let nullable = match type_token.kind {
@@ -272,9 +584,6 @@ fn emit_record_mode(
                 false
             },
             Kind::Array => {
-                if !patch {
-                    return Option::None;
-                }
                 let first_index = wrapping_add(type_token_index, 1);
                 let second_index = wrapping_add(first_index, 1);
                 if type_token.next != wrapping_add(second_index, 1) {
@@ -320,19 +629,25 @@ fn emit_record_mode(
         if is_required {
             required_found = wrapping_add(required_found, 1);
         }
-        if nullable && is_required {
+        if nullable && is_required && patch {
             return Option::None;
         }
         output.extend(in "    pub field_".as_bytes());
         output.extend(in name.as_slice());
         output.extend(in ": ".as_bytes());
-        if nullable {
+        if nullable && patch {
             output.extend(in "PatchField[".as_bytes());
+        } else if nullable && !is_required {
+            output.extend(in "Option[Option[".as_bytes());
+        } else if nullable {
+            output.extend(in "Option[".as_bytes());
         } else if !is_required {
             output.extend(in "Option[".as_bytes());
         }
         output.extend(in "bool".as_bytes());
-        if nullable || !is_required {
+        if nullable && !patch && !is_required {
+            output.extend(in "]]".as_bytes());
+        } else if nullable || !is_required {
             output.extend(in "]".as_bytes());
         }
         output.extend(in ",\n".as_bytes());
@@ -376,6 +691,31 @@ fn emit_record_mode(
 }
 
 test {
+    fn test_nullable_record_types() -> bool {
+        let schema = "{\"type\":\"object\",\"properties\":{\"required\":{\"type\":[\"boolean\",\"null\"]},\"optional\":{\"type\":[\"null\",\"boolean\"]}},\"required\":[\"required\"]}";
+        let range = SourceRange { start: 0, end: schema.len() };
+        let expected = "pub copy struct SchemaR {\n    pub field_required: Option[bool],\n    pub field_optional: Option[Option[bool]],\n}\n";
+        match emit_record(in schema.as_bytes(), range, in "R".as_bytes(), budget(), 2, 512) {
+            Option::Some(value) => value.as_slice().eq(in expected.as_bytes()),
+            Option::None => false,
+        }
+    }
+
+    fn test_nullable_constraints_are_accepted() -> bool {
+        let schema = "{\"type\":\"object\",\"properties\":{\"flag\":{\"type\":[\"boolean\",\"null\"],\"const\":true}}}";
+        let range = SourceRange { start: 0, end: schema.len() };
+        emit_record(in schema.as_bytes(), range, in "R".as_bytes(), budget(), 1, 512)
+            != Option::None
+    }
+    fn test_additional_properties_rejects_invalid_and_duplicate_values() -> bool {
+        let duplicate = "{\"type\":\"object\",\"properties\":{},\"additionalProperties\":true,\"additionalProperties\":false}";
+        let invalid = "{\"type\":\"object\",\"properties\":{},\"additionalProperties\":null}";
+        let a = SourceRange { start: 0, end: duplicate.len() };
+        let b = SourceRange { start: 0, end: invalid.len() };
+        emit_record(in duplicate.as_bytes(), a, in "R".as_bytes(), budget(), 1, 256) == Option::None
+            && emit_record(in invalid.as_bytes(), b, in "R".as_bytes(), budget(), 1, 256)
+                == Option::None
+    }
     fn budget() -> JsonBudget {
         JsonBudget {
             max_input_bytes: 2048,
@@ -448,7 +788,7 @@ test {
         };
         output.as_slice().eq(in expected.as_bytes())
             && emit_record(in input.as_bytes(), range, in "Update".as_bytes(), budget(), 1, 256)
-                == Option::None
+                != Option::None
     }
 
     fn test_patch_rejects_required_nullable_or_other_union() -> bool {

@@ -4,7 +4,7 @@ use self::paths::{source_under_mount};
 use self::tree::{Entry, source_tree_digest};
 use self::tree_proof::{Level, verify_file};
 use self::keys::{source_blob_digest};
-use @vesper-codegen/core::proto_message::{parse_message};
+use @vesper-codegen/core::proto_message::{parse_message, normalized_package};
 use @vesper-codegen/core::proto_plugin::{compile_explicit_presence, CompileLimits, CompileOutput};
 
 const PLUGIN: Str = "@vesper-codegen/protobuf";
@@ -395,6 +395,10 @@ pub fn compile_one(
         Option::Some(value) => value,
         Option::None => return Result::Err(PlanCompileError::CompileFailed),
     };
+    let package = match normalized_package(in schema, in parsed) {
+        Option::Some(value) => value,
+        Option::None => return Result::Err(PlanCompileError::CompileFailed),
+    };
     let mut bounded = limits;
     if step.max_output_bytes < bounded.max_total_output_bytes {
         bounded.max_total_output_bytes = step.max_output_bytes;
@@ -403,7 +407,7 @@ pub fn compile_one(
         in plan.text[option.value.start..option.value.end],
         in schema,
         in plan.text[source.start..source.end],
-        in schema[parsed.package_start..parsed.package_end],
+        in package.as_slice(),
         bounded
     ) {
         Result::Ok(value) => Result::Ok(value),
@@ -413,6 +417,57 @@ pub fn compile_one(
 
 test {
     use self::derivation::{Span};
+
+    fn test_output_verifier_rejects_untrusted_root() -> bool {
+        let text = manifest();
+        let plan = match read_plan(in text.as_bytes(), 1024, 1, 4, 1024) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let schema = "message M { bool flag = 1; }";
+        let limits = CompileLimits {
+            max_schema_bytes: 128,
+            max_fields: 1,
+            max_map_bytes: 512,
+            max_source_bytes: 8192,
+            max_total_output_bytes: 8704
+        };
+        let mut blob = ChunkSeq::new[u8]();
+        blob.resize(32, 0);
+        let mut ids = ChunkSeq::new[u8]();
+        ids.resize(PREPARED_PREFIX_BYTES, 0);
+        ids.push(SOURCE_DOMAIN);
+        ids.push(TREE_KIND);
+        for _ in 0..32 {
+            ids.push(0);
+        }
+        let prepared = PreparedInputs { ids: ids, invocation: ChunkSeq::new[u8]() };
+        let mut entries = ChunkSeq::new[Entry]();
+        entries.push(Entry {
+            name: Span { start: 0, end: 7 },
+            kind: FILE_KIND,
+            digest_offset: 0,
+            size: schema.len()
+        });
+        let mut levels = ChunkSeq::new[Level]();
+        levels.push(Level { entries_start: 0, entries_end: 1 });
+        !verify_output_with_path_proof(
+            in plan,
+            0,
+            in prepared,
+            in schema.as_bytes(),
+            in "a.proto".as_bytes(),
+            in entries.as_slice(),
+            in blob.as_slice(),
+            in levels.as_slice(),
+            in "source".as_bytes(),
+            in "map".as_bytes(),
+            limits,
+            1,
+            256,
+            1
+        )
+    }
 
     fn test_rejects_changed_output() -> bool {
         let mut source = ChunkSeq::new[u8]();
@@ -502,7 +557,7 @@ test {
             Option::Some(value) => value,
             Option::None => return false,
         };
-        let schema = "package acme; message M { repeated uint32 n = 1; }";
+        let schema = "package acme /* note */ . v1; message M { repeated uint32 n = 1; }";
         let limits = CompileLimits {
             max_schema_bytes: 128,
             max_fields: 1,

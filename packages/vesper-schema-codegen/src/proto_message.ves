@@ -2,6 +2,21 @@ use self::proto_lexer::{tokenize, ProtoToken, ProtoTokenKind};
 use self::{PROTO_MAX_FIELD_NUMBER};
 use self::proto_numbers::{parse_field_number, parse_unsigned};
 
+const DIRECTIVE_EQUALS_OFFSET: u64 = 1;
+const DIRECTIVE_VALUE_OFFSET: u64 = 2;
+const DIRECTIVE_SEMICOLON_OFFSET: u64 = 3;
+const DIRECTIVE_TOKEN_COUNT: u64 = 4;
+const MESSAGE_NAME_OFFSET: u64 = 1;
+const MESSAGE_OPEN_OFFSET: u64 = 2;
+const MESSAGE_BODY_OFFSET: u64 = 3;
+const MIN_MESSAGE_TOKENS: u64 = 4;
+const FIELD_NAME_OFFSET: u64 = 1;
+const FIELD_EQUALS_OFFSET: u64 = 2;
+const FIELD_NUMBER_OFFSET: u64 = 3;
+const FIELD_SEMICOLON_OFFSET: u64 = 4;
+const FIELD_TOKEN_COUNT: u64 = 5;
+const STRING_DELIMITER_BYTES: u64 = 2;
+
 // A narrow message syntax reader. Unrecognized declarations are rejected, not
 // skipped; the spans remain byte offsets into the caller's source buffer.
 pub copy struct Field {
@@ -21,6 +36,25 @@ pub struct Message {
     pub fields: ChunkSeq[Field],
     pub reserved_numbers: ChunkSeq[ReservedRange],
     pub reserved_names: ChunkSeq[ReservedName],
+}
+
+// Normalize a parsed package without changing identifier spelling. Tokenizing
+// its source span removes comments and whitespace between its components.
+pub fn normalized_package(in source: Slice[u8], in message: Message) -> Option[ChunkSeq[u8]] {
+    if message.package_start > message.package_end || message.package_end > source.len() {
+        return Option::None;
+    }
+    let tokens = match tokenize(in source[message.package_start..message.package_end]) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    let mut output = ChunkSeq::new[u8]();
+    for token in tokens.as_slice() {
+        let start = wrapping_add(message.package_start, token.start);
+        let end = wrapping_add(message.package_start, token.end);
+        output.extend(in source[start..end]);
+    }
+    Option::Some(output)
 }
 
 // Byte offsets exclude the surrounding quotes in the schema source.
@@ -190,7 +224,7 @@ fn reserved_names(
             Option::Some(value) => value,
             Option::None => return Option::None,
         };
-        if !is_string(token) || wrapping_sub(token.end, token.start) < 2 {
+        if !is_string(token) || wrapping_sub(token.end, token.start) < STRING_DELIMITER_BYTES {
             return Option::None;
         }
         let name = ReservedName {
@@ -239,34 +273,44 @@ fn message_start(in source: Slice[u8], in tokens: ChunkSeq[ProtoToken]) -> Optio
     let edition = token_is(in source, in tokens, pos, in "edition".as_bytes());
     let syntax = token_is(in source, in tokens, pos, in "syntax".as_bytes());
     if edition || syntax {
-        if !token_is(in source, in tokens, 1, in "=".as_bytes())
-            || !token_is(in source, in tokens, 3, in ";".as_bytes())
+        if !token_is(in source, in tokens, DIRECTIVE_EQUALS_OFFSET, in "=".as_bytes())
+            || !token_is(in source, in tokens, DIRECTIVE_SEMICOLON_OFFSET, in ";".as_bytes())
         {
             return Option::None;
         }
         let valid_edition = edition
-            && (token_is(in source, in tokens, 2, in "\"2023\"".as_bytes())
-                || token_is(in source, in tokens, 2, in "\"2024\"".as_bytes())
-                || token_is(in source, in tokens, 2, in "'2023'".as_bytes())
-                || token_is(in source, in tokens, 2, in "'2024'".as_bytes()));
+            && (token_is(in source, in tokens, DIRECTIVE_VALUE_OFFSET, in "\"2023\"".as_bytes())
+                || token_is(in source, in tokens, DIRECTIVE_VALUE_OFFSET, in "\"2024\"".as_bytes())
+                || token_is(in source, in tokens, DIRECTIVE_VALUE_OFFSET, in "'2023'".as_bytes())
+                || token_is(in source, in tokens, DIRECTIVE_VALUE_OFFSET, in "'2024'".as_bytes()));
         let valid_syntax = syntax
-            && (token_is(in source, in tokens, 2, in "\"proto2\"".as_bytes())
-                || token_is(in source, in tokens, 2, in "\"proto3\"".as_bytes())
-                || token_is(in source, in tokens, 2, in "'proto2'".as_bytes())
-                || token_is(in source, in tokens, 2, in "'proto3'".as_bytes()));
+            && (token_is(in source, in tokens, DIRECTIVE_VALUE_OFFSET, in "\"proto2\"".as_bytes())
+                || token_is(
+                    in source,
+                    in tokens,
+                    DIRECTIVE_VALUE_OFFSET,
+                    in "\"proto3\"".as_bytes()
+                )
+                || token_is(in source, in tokens, DIRECTIVE_VALUE_OFFSET, in "'proto2'".as_bytes())
+                || token_is(
+                    in source,
+                    in tokens,
+                    DIRECTIVE_VALUE_OFFSET,
+                    in "'proto3'".as_bytes()
+                ));
         if !valid_edition && !valid_syntax {
             return Option::None;
         }
         dialect = if edition {
             Syntax::Editions
-        } else if token_is(in source, in tokens, 2, in "\"proto2\"".as_bytes())
-            || token_is(in source, in tokens, 2, in "'proto2'".as_bytes())
+        } else if token_is(in source, in tokens, DIRECTIVE_VALUE_OFFSET, in "\"proto2\"".as_bytes())
+            || token_is(in source, in tokens, DIRECTIVE_VALUE_OFFSET, in "'proto2'".as_bytes())
         {
             Syntax::Proto2
         } else {
             Syntax::Proto3
         };
-        pos = 4;
+        pos = DIRECTIVE_TOKEN_COUNT;
     }
     if token_is(in source, in tokens, pos, in "package".as_bytes()) {
         pos = wrapping_add(pos, 1);
@@ -309,7 +353,7 @@ pub fn parse_message(in source: Slice[u8]) -> Option[Message] {
         Option::Some(value) => value,
         Option::None => return Option::None,
     };
-    if tokens.len() < 4 {
+    if tokens.len() < MIN_MESSAGE_TOKENS {
         return Option::None;
     }
     let header = match message_start(in source, in tokens) {
@@ -325,14 +369,14 @@ pub fn parse_message(in source: Slice[u8]) -> Option[Message] {
     if !text_is(in source, keyword, in message_word.as_bytes()) {
         return Option::None;
     }
-    let name = match at(in tokens, wrapping_add(start, 1)) {
+    let name = match at(in tokens, wrapping_add(start, MESSAGE_NAME_OFFSET)) {
         Option::Some(value) => value,
         Option::None => return Option::None,
     };
     if !is_identifier(name) {
         return Option::None;
     }
-    let open = match at(in tokens, wrapping_add(start, 2)) {
+    let open = match at(in tokens, wrapping_add(start, MESSAGE_OPEN_OFFSET)) {
         Option::Some(value) => value,
         Option::None => return Option::None,
     };
@@ -346,7 +390,7 @@ pub fn parse_message(in source: Slice[u8]) -> Option[Message] {
     let mut fields = ChunkSeq::new[Field]();
     let mut reserved_numbers = ChunkSeq::new[ReservedRange]();
     let mut reserved_field_names = ChunkSeq::new[ReservedName]();
-    let mut pos: u64 = wrapping_add(start, 3);
+    let mut pos: u64 = wrapping_add(start, MESSAGE_BODY_OFFSET);
     loop {
         let first = match at(in tokens, pos) {
             Option::Some(value) => value,
@@ -398,19 +442,19 @@ pub fn parse_message(in source: Slice[u8]) -> Option[Message] {
         if !is_identifier(field_type) || !is_scalar_type(in source, field_type) {
             return Option::None;
         }
-        let field_name = match at(in tokens, wrapping_add(pos, 1)) {
+        let field_name = match at(in tokens, wrapping_add(pos, FIELD_NAME_OFFSET)) {
             Option::Some(value) => value,
             Option::None => return Option::None,
         };
-        let equals = match at(in tokens, wrapping_add(pos, 2)) {
+        let equals = match at(in tokens, wrapping_add(pos, FIELD_EQUALS_OFFSET)) {
             Option::Some(value) => value,
             Option::None => return Option::None,
         };
-        let number_token = match at(in tokens, wrapping_add(pos, 3)) {
+        let number_token = match at(in tokens, wrapping_add(pos, FIELD_NUMBER_OFFSET)) {
             Option::Some(value) => value,
             Option::None => return Option::None,
         };
-        let semicolon = match at(in tokens, wrapping_add(pos, 4)) {
+        let semicolon = match at(in tokens, wrapping_add(pos, FIELD_SEMICOLON_OFFSET)) {
             Option::Some(value) => value,
             Option::None => return Option::None,
         };
@@ -441,7 +485,7 @@ pub fn parse_message(in source: Slice[u8]) -> Option[Message] {
             number: number,
             repeated: repeated,
         });
-        pos = wrapping_add(pos, 5);
+        pos = wrapping_add(pos, FIELD_TOKEN_COUNT);
     }
     for field in fields.as_slice() {
         for range in reserved_numbers.as_slice() {
