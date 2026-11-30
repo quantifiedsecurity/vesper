@@ -816,6 +816,11 @@ pub struct Loading<'a> {
 }
 
 impl Loading<'_> {
+    /// File diagnostics from discovery, parsing and sugar expansion, before assembly.
+    pub fn diagnostics(&self) -> &[PackageDiagnostic] {
+        &self.loader.diagnostics
+    }
+
     /// The fields of [`Assembled`] the assembly leaves alone, around
     /// `module`.
     fn finish(self, module: Module) -> Assembled {

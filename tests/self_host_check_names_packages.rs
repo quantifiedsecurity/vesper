@@ -906,15 +906,14 @@ fn diag_line(out: &mut String, file: Option<usize>, d: &Diagnostic) {
 /// Rust's text: `packages::load`'s assembler diagnostics (after the parse
 /// diagnostics, which the loader reports first), qualified names, public
 /// items and each module's slice of the assembled module.
-fn rust_text(g: &Graph, a: &packages::Assembled) -> String {
+fn rust_text(g: &Graph, a: &packages::Assembled, before_assembly: usize) -> String {
     let parsed: Vec<_> = g
         .modules
         .iter()
         .map(|m| parser::parse(&a.sources.files[m.file].text))
         .collect();
-    let skip: usize = parsed.iter().map(|p| p.diagnostics.len()).sum();
     let mut out = String::new();
-    for d in &a.diagnostics[skip..] {
+    for d in &a.diagnostics[before_assembly..] {
         diag_line(&mut out, d.file, &d.diagnostic);
     }
     for (k, v) in &a.sources.qualified {
@@ -975,10 +974,13 @@ fn assembler() -> &'static Entry {
 struct Loaded {
     graph: Graph,
     assembled: packages::Assembled,
+    before_assembly: usize,
 }
 
 fn load(dir: &Path) -> Option<Loaded> {
-    let assembled = packages::load(dir).ok()?;
+    let loading = packages::read_for_target(dir, None, false, false).ok()?;
+    let before_assembly = loading.diagnostics().len();
+    let assembled = loading.assemble();
     if !assembled.manifest_errors.is_empty() {
         return None;
     }
@@ -998,12 +1000,16 @@ fn load(dir: &Path) -> Option<Loaded> {
         graph.files,
         files.len()
     );
-    Some(Loaded { graph, assembled })
+    Some(Loaded {
+        graph,
+        assembled,
+        before_assembly,
+    })
 }
 
 /// The first difference between the two texts of a package, if any.
 fn compare(l: &Loaded) -> Option<String> {
-    let rust = normalize(&rust_text(&l.graph, &l.assembled));
+    let rust = normalize(&rust_text(&l.graph, &l.assembled, l.before_assembly));
     let vesper = normalize(&assembler().text(&encode(&l.graph, &l.assembled)));
     first_difference(&rust, &vesper)
 }
@@ -1542,6 +1548,7 @@ fn main() -> u64 {
         let input = loading
             .sugar_assembly_input()
             .unwrap_or_else(|| panic!("{label}: no sugar assembly input"));
+        let before_assembly = loading.diagnostics().len();
         let assembled = loading.assemble();
         assert!(
             !assembled.module.sugar_origins.is_empty(),
@@ -1560,7 +1567,7 @@ fn main() -> u64 {
         let mut g = Graph::default();
         g.package(&dir, &mut vec![])
             .unwrap_or_else(|| panic!("{label}: the mirror does not load"));
-        let rust = normalize(&rust_text(&g, &assembled));
+        let rust = normalize(&rust_text(&g, &assembled, before_assembly));
         let vesper = normalize(&assembler().text(&input));
         if let Some(d) = first_difference(&rust, &vesper) {
             bad.push(format!("{label}: {d}"));
