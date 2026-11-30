@@ -763,9 +763,9 @@ fn vesper_interface_json_matches_rust() {
 
 /// The driver of `@vesper/export-build` (bootstrap switch slice 1b, #2270):
 /// `driver <package> <library> <triple> <interface out> <binding out>
-/// [types path]` writes both files for target `triple` from Stage 2's front end and exits 0, or exits with
+/// [types path]` writes each requested file for target `triple` from Stage 2's front end and exits 0, or exits with
 /// the reason it declined (`DECLINE_*` in packages/vesper-export-build).
-const EXPORT_BUILD_DRIVER: &str = r#"use @vesper/export-build::{export_files_dir};
+const EXPORT_BUILD_DRIVER: &str = r#"use @vesper/export-build::{export_selected_files_dir};
 use @vesper-std/env::{arg_bytes, arg_count};
 use @vesper-std/fs::{IoError, write_path};
 
@@ -783,19 +783,32 @@ pub fn main() -> u64 eff [Ffi[StdFs], Ffi[StdEnv]] {
     let interface = arg(4);
     let binding = arg(5);
     let types = arg(6);
-    let files = export_files_dir(
+    let want_interface = interface.len() != 0;
+    let want_binding = binding.len() != 0;
+    let files = export_selected_files_dir(
         in root.as_slice(),
         in library.as_slice(),
         in triple.as_slice(),
         arg_count() > 6,
-        in types.as_slice()
+        in types.as_slice(),
+        want_interface,
+        want_binding
     );
     if files.declined != 0 {
         return widen_u64(files.declined);
     }
+    if files.native.len() == 0 || (!want_interface && files.interface.len() != 0)
+        || (!want_binding && files.binding.len() != 0)
+    {
+        return 255;
+    }
     handle Fail[IoError] in {
-        write_path(in interface.as_slice(), in files.interface.as_slice());
-        write_path(in binding.as_slice(), in files.binding.as_slice());
+        if want_interface {
+            write_path(in interface.as_slice(), in files.interface.as_slice());
+        }
+        if want_binding {
+            write_path(in binding.as_slice(), in files.binding.as_slice());
+        }
     } with {
         return v => v,
         raise(_e, _k) => {},
@@ -872,6 +885,7 @@ fn stage2_export_files_match_rust() {
     let (triple, _) = vesper::packages::vsys_target(None).unwrap();
     let (mut same, mut bad) = (0, 0);
     let mut declined: Vec<(&str, &str)> = vec![];
+    let mut checked_selections = [false; 2];
     for b in corpus() {
         let input = port_input(b.port, &repo(), &scratch).unwrap();
         let root = if input.is_dir() {
@@ -916,6 +930,40 @@ fn stage2_export_files_match_rust() {
         let vesper_binding = std::fs::read_to_string(&rs).unwrap();
         if vesper_json == b.json && vesper_binding == rust_binding {
             same += 1;
+            let kind = usize::from(b.rust_types.is_some());
+            if !checked_selections[kind] {
+                checked_selections[kind] = true;
+                for (want_json, want_binding) in [(true, false), (false, true), (false, false)] {
+                    let selected_json = scratch.join("selected.json");
+                    let selected_binding = scratch.join("selected.rs");
+                    let absent = Path::new("");
+                    let mut run = Command::new(&driver);
+                    run.arg(&root)
+                        .arg(b.library)
+                        .arg(triple)
+                        .arg(if want_json { &selected_json } else { absent })
+                        .arg(if want_binding {
+                            &selected_binding
+                        } else {
+                            absent
+                        });
+                    if let Some(types) = b.rust_types {
+                        run.arg(types);
+                    }
+                    assert!(run.status().unwrap().success());
+                    if want_json {
+                        assert_eq!(std::fs::read_to_string(&selected_json).unwrap(), b.json);
+                        std::fs::remove_file(selected_json).unwrap();
+                    }
+                    if want_binding {
+                        assert_eq!(
+                            std::fs::read_to_string(&selected_binding).unwrap(),
+                            rust_binding
+                        );
+                        std::fs::remove_file(selected_binding).unwrap();
+                    }
+                }
+            }
         } else {
             bad += 1;
             if bad <= 5 {
