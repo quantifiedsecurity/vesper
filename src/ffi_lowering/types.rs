@@ -696,6 +696,15 @@ impl Generated {
                     .is_some_and(|f| f.name == BUFFER_FIELD)
             })
     }
+    pub fn has_slice_parameters(&self) -> bool {
+        self.shapes.values().any(|functions| {
+            functions
+                .values()
+                .flatten()
+                .any(|shape| shape.slice_count() != 0)
+        })
+    }
+
     pub fn shape(&self, library: &str, f: &FunctionDescriptor) -> Result<&OpShape, String> {
         match self.shapes.get(library).and_then(|s| s.get(f.symbol())) {
             Some(Ok(s)) => Ok(s),

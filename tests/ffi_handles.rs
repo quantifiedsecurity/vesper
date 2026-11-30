@@ -682,7 +682,7 @@ fn export_libraries_keep_handles_inside() {
                 Some(s) => {
                     let mut s = s;
                     let code = Aead::aead_seal(inout s, inout p);
-                    Aead::aead_sealer_free(s);
+                    Aead::aead_sealer_free(sink s);
                     code
                 },
                 None => 1,

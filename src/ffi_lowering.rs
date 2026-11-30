@@ -1030,30 +1030,9 @@ pub fn check_module(module: &Module, imports: &Imports) -> Result<ForeignChecked
         module.items.extend(items);
         base = next;
     }
-    let module = &module;
-    // Pass 1: slice parameters open, to read each slice argument's tuple.
-    let mut first = module.clone();
-    let mut rewriter = Rewriter::new(imports, &generated, None);
-    rewriter.module(&mut first);
-    rewriter.finish()?;
-    let sites = rewriter.slice_sites;
-    let mut arities: BTreeMap<(usize, usize), Vec<usize>> = BTreeMap::new();
-    if !sites.is_empty() {
-        generated.append(&mut first, None);
-        let probe = check::check(&first);
-        for site in &sites {
-            let mut lengths = vec![];
-            for (span, element, nullable, in_place) in &site.slices {
-                let ty = probe.expression_types.get(&(span.start, span.end));
-                lengths.push(slice_length(ty, element, *nullable, *in_place, span)?);
-            }
-            arities.insert((site.call.start, site.call.end), lengths);
-        }
-    }
-    // Pass 2: one operation per distinct slice arity.
-    let mut second = module.clone();
+    let arities = slice_arities(&module, imports, &generated)?;
     let mut rewriter = Rewriter::new(imports, &generated, Some(&arities));
-    rewriter.module(&mut second);
+    rewriter.module(&mut module);
     rewriter.finish()?;
     let instances = rewriter.instances;
     let calls = rewriter.calls;
@@ -1077,8 +1056,8 @@ pub fn check_module(module: &Module, imports: &Imports) -> Result<ForeignChecked
             ));
         }
     }
-    generated.append(&mut second, Some(&instances));
-    let checked = check::check(&second);
+    generated.append(&mut module, Some(&instances));
+    let checked = check::check(&module);
     if !checked.diagnostics.is_empty() {
         let mut e = FfiError::new(
             FfiErrorKind::Check,
@@ -1111,7 +1090,7 @@ pub fn check_module(module: &Module, imports: &Imports) -> Result<ForeignChecked
             ));
         }
     }
-    buffers::check(&second, &checked.expression_types, &generated)?;
+    buffers::check(&module, &checked.expression_types, &generated)?;
     let mut plan = Plan::default();
     for (name, import) in &imports.libraries {
         plan.libraries.insert(
@@ -1128,6 +1107,37 @@ pub fn check_module(module: &Module, imports: &Imports) -> Result<ForeignChecked
         calls,
         plan,
     })
+}
+
+type SliceArities = BTreeMap<(usize, usize), Vec<usize>>;
+
+/// Resolve open slice arguments before choosing their concrete operations.
+fn slice_arities(
+    module: &Module,
+    imports: &Imports,
+    generated: &types::Generated,
+) -> Result<SliceArities, FfiError> {
+    let mut arities = SliceArities::new();
+    if !generated.has_slice_parameters() {
+        return Ok(arities);
+    }
+    let mut probe_module = module.clone();
+    let mut rewriter = Rewriter::new(imports, generated, None);
+    rewriter.module(&mut probe_module);
+    rewriter.finish()?;
+    if !rewriter.slice_sites.is_empty() {
+        generated.append(&mut probe_module, None);
+        let probe = check::check(&probe_module);
+        for site in rewriter.slice_sites {
+            let mut lengths = vec![];
+            for (span, element, nullable, in_place) in &site.slices {
+                let ty = probe.expression_types.get(&(span.start, span.end));
+                lengths.push(slice_length(ty, element, *nullable, *in_place, span)?);
+            }
+            arities.insert((site.call.start, site.call.end), lengths);
+        }
+    }
+    Ok(arities)
 }
 
 /// A `parallel_for` body may carry `Ffi[Lib]` only for a direct library
@@ -1249,7 +1259,7 @@ struct Rewriter<'a> {
     imports: &'a Imports,
     generated: &'a types::Generated,
     /// Pass 2 only: slice lengths by call span.
-    arities: Option<&'a BTreeMap<(usize, usize), Vec<usize>>>,
+    arities: Option<&'a SliceArities>,
     errors: Vec<FfiError>,
     slice_sites: Vec<SliceSite>,
     /// Pass 2: (library, symbol) -> slice-length vectors used.
@@ -1371,7 +1381,7 @@ impl<'a> Rewriter<'a> {
     fn new(
         imports: &'a Imports,
         generated: &'a types::Generated,
-        arities: Option<&'a BTreeMap<(usize, usize), Vec<usize>>>,
+        arities: Option<&'a SliceArities>,
     ) -> Self {
         Self {
             imports,
@@ -2241,7 +2251,7 @@ pub mod plan_probe {
     const PROBE_TARGET: &str = "x86_64-unknown-linux-gnu";
 
     /// Slice lengths by call span, as pass 2 reads them.
-    pub type Arities = BTreeMap<(usize, usize), Vec<usize>>;
+    pub type Arities = super::SliceArities;
     /// A pass-1 slice site: the call's span, then each slice argument's
     /// span, element type, nullability and whether it may be lent in place.
     pub type Site = (Span, Vec<(Span, Type, bool, bool)>);
