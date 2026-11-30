@@ -20,8 +20,8 @@ use @vesper/lsp::{
 };
 use @vesper/serde::{Doc, Kind};
 use @vesper/lsp::commands::{get, kind_is, int32};
-use @vesper/lsp-proof-run::source::{Lens, title};
-use @vesper/lsp-proof-run::source_documents::{Documents, documents, observe, forget, lookup};
+use @vesper/lsp-proof-run::source::{Lens, title, premise_title};
+use @vesper/lsp-proof-run::source_documents::{Documents, documents, observe, forget, lookup_lenses};
 use @vesper/driver-engines::{
     lsp_engine_deadline, lsp_engine_error_text, lsp_engine_exit, lsp_engine_frame, lsp_engine_start,
     lsp_engine_take, lsp_engine_tick
@@ -277,15 +277,15 @@ fn lens_string(inout words: ChunkSeq[u64], inout pool: ChunkSeq[u8], in value: S
     words.push(value.len());
     pool.extend(in value.as_bytes());
 }
-fn lens_position(inout words: ChunkSeq[u64], inout pool: ChunkSeq[u8], lens: Lens) {
+fn lens_position(inout words: ChunkSeq[u64], inout pool: ChunkSeq[u8], line: u32, character: u32) {
     words.push(TAG_OBJECT);
     words.push(POSITION_MEMBERS);
     lens_string(inout words, inout pool, in "character");
     words.push(TAG_U64);
-    words.push(widen_u64(lens.character));
+    words.push(widen_u64(character));
     lens_string(inout words, inout pool, in "line");
     words.push(TAG_U64);
-    words.push(widen_u64(lens.line));
+    words.push(widen_u64(line));
 }
 // A resolved, information-only lens. An empty command displays the proof
 // result without asking the editor to run another verification job.
@@ -295,7 +295,7 @@ fn answer_lens(
     in body: Slice[u8],
     env: Env,
     limits: Plimits,
-    lens: Lens
+    in lenses: ChunkSeq[Lens]
 ) -> Next {
     let mut words = ChunkSeq::new[u64]();
     let mut pool = ChunkSeq::new[u8]();
@@ -309,23 +309,30 @@ fn answer_lens(
     words.push(pool.len());
     words.push(PAYLOAD_RESULT);
     words.push(TAG_ARRAY);
-    words.push(1);
-    words.push(TAG_OBJECT);
-    words.push(LENS_MEMBERS);
-    lens_string(inout words, inout pool, in "command");
-    words.push(TAG_OBJECT);
-    words.push(COMMAND_MEMBERS);
-    lens_string(inout words, inout pool, in "command");
-    lens_string(inout words, inout pool, in "");
-    lens_string(inout words, inout pool, in "title");
-    lens_string(inout words, inout pool, in title(lens.status));
-    lens_string(inout words, inout pool, in "range");
-    words.push(TAG_OBJECT);
-    words.push(RANGE_MEMBERS);
-    lens_string(inout words, inout pool, in "end");
-    lens_position(inout words, inout pool, lens);
-    lens_string(inout words, inout pool, in "start");
-    lens_position(inout words, inout pool, lens);
+    words.push(lenses.len());
+    for lens in lenses {
+        words.push(TAG_OBJECT);
+        words.push(LENS_MEMBERS);
+        lens_string(inout words, inout pool, in "command");
+        words.push(TAG_OBJECT);
+        words.push(COMMAND_MEMBERS);
+        lens_string(inout words, inout pool, in "command");
+        lens_string(inout words, inout pool, in "");
+        lens_string(inout words, inout pool, in "title");
+        let label: Str = if lens.premise {
+            premise_title(lens.status)
+        } else {
+            title(lens.status)
+        };
+        lens_string(inout words, inout pool, in label);
+        lens_string(inout words, inout pool, in "range");
+        words.push(TAG_OBJECT);
+        words.push(RANGE_MEMBERS);
+        lens_string(inout words, inout pool, in "end");
+        lens_position(inout words, inout pool, lens.end_line, lens.end_character);
+        lens_string(inout words, inout pool, in "start");
+        lens_position(inout words, inout pool, lens.line, lens.character);
+    }
     if encode_step(in words.as_slice(), in pool.as_slice(), limits, inout s.r#out) {
         Next::NextGo
     } else {
@@ -494,9 +501,9 @@ fn frame(
             _ => return refuse_request(inout s, in doc, in body, env, r, limits),
         }
         if method_is(in s.method.as_slice(), in "textDocument/codeLens") {
-            match lookup(in s.snapshots, in doc, in body, env.params) {
+            match lookup_lenses(in s.snapshots, in doc, in body, env.params) {
                 Option::Some(lens) =>
-                    return answer_lens(inout s, in doc, in body, env, limits, lens),
+                    return answer_lens(inout s, in doc, in body, env, limits, in lens),
                 Option::None => {},
             }
         }

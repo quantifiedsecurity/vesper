@@ -441,6 +441,7 @@ struct Contract {
     rows: u64,
     pre: u64,
     posts: ChunkSeq[Postcondition],
+    requirements: ChunkSeq[Postcondition],
     ghost: Steps,
     body_start: u64,
     body_end: u64,
@@ -565,7 +566,12 @@ fn parse_logic(inout p: Parser, in src: Slice[u8]) -> bool {
     true
 }
 
-fn parse_contract(inout p: Parser, in src: Slice[u8], proof: bool) -> Option[Contract] {
+fn parse_contract(
+    inout p: Parser,
+    in src: Slice[u8],
+    proof: bool,
+    collect_premises: bool
+) -> Option[Contract] {
     let name = match signature(inout p, in src, proof, false) {
         Option::Some(v) => v,
         Option::None => return Option::None,
@@ -573,6 +579,7 @@ fn parse_contract(inout p: Parser, in src: Slice[u8], proof: bool) -> Option[Con
     let start = w32(in p.tokens.start, p.pos);
     let mut pre = p.domain;
     let mut posts = ChunkSeq::new[Postcondition]();
+    let mut requirements = ChunkSeq::new[Postcondition]();
     loop {
         let clause_start = w32(in p.tokens.start, p.pos);
         let is_post = take_word(inout p, in src, in ENSURES);
@@ -593,6 +600,10 @@ fn parse_contract(inout p: Parser, in src: Slice[u8], proof: bool) -> Option[Con
             posts.push(Postcondition { table: value, start: clause_start, end: p.last_end });
         } else {
             pre = pre & value;
+            if collect_premises {
+                requirements
+                    .push(Postcondition { table: value, start: clause_start, end: p.last_end });
+            }
         }
     }
     if posts.len() == 0 || kind(in p) != k_l_brace() {
@@ -627,6 +638,7 @@ fn parse_contract(inout p: Parser, in src: Slice[u8], proof: bool) -> Option[Con
         rows: p.rows,
         pre: pre,
         posts: posts,
+        requirements: requirements,
         ghost: ghost,
         body_start: body_start,
         body_end: p.pos,
@@ -638,11 +650,11 @@ fn parse_contract(inout p: Parser, in src: Slice[u8], proof: bool) -> Option[Con
 fn verify(
     in lowered: L,
     in contract: Contract,
+    pre: u64,
     post: u64,
     budget: u64,
     inout receipts: Receipts
 ) -> u64 {
-    let pre = contract.pre;
     let need_true = pre & (post ^ ALL);
     let need_false = pre & (wrapping_shr_u64(post, wrapping_u32(contract.rows)) ^ ALL);
     let required = need_true | need_false;
@@ -687,6 +699,44 @@ fn verify(
     )
 }
 
+fn explain_executable(
+    in lowered: L,
+    in contract: Contract,
+    post: u64,
+    budget: u64,
+    inout evidence: self::premise_core::Premises
+) {
+    if !evidence.enabled || contract.requirements.len() == 0 {
+        return;
+    }
+    let mut bad: u64 = 0;
+    let mut receipts = disabled();
+    for row in 0..contract.rows {
+        let mask = shl(1, row);
+        // The original proof already covers every valuation admitted by pre.
+        if (contract.pre & mask) != 0 {
+            continue;
+        }
+        let allow_false = (post & mask) != 0;
+        let allow_true = (wrapping_shr_u64(post, wrapping_u32(contract.rows)) & mask) != 0;
+        if allow_false && allow_true {
+            continue;
+        }
+        let outcome = verify(in lowered, in contract, mask, post, budget, inout receipts);
+        if outcome == REFUTED {
+            bad = bad | mask;
+        } else if outcome != VERIFIED {
+            return;
+        }
+    }
+    self::premise_core::explain_against(
+        in contract.requirements,
+        contract.rows,
+        bad,
+        budget,
+        inout evidence
+    );
+}
 fn same_name(in left: Str, in right: Str) -> bool {
     let a = left.as_bytes();
     let b = right.as_bytes();
@@ -708,7 +758,8 @@ fn check_file(
     budget: u64,
     emit: bool,
     inout output: ChunkSeq[u8],
-    inout receipts: Receipts
+    inout receipts: Receipts,
+    inout evidence: self::premise_core::Premises
 ) -> Report {
     let src = source.as_bytes();
     let mut d = diags_new();
@@ -754,7 +805,7 @@ fn check_file(
                     }
                     name
                 } else {
-                    let lemma = match parse_contract(inout p, in src, true) {
+                    let lemma = match parse_contract(inout p, in src, true, evidence.enabled) {
                         Option::Some(v) => v,
                         Option::None => return unlocated(INVALID),
                     };
@@ -778,12 +829,27 @@ fn check_file(
                                     inout receipts
                                 );
                                 if status != VERIFIED {
+                                    if status == VACUOUS {
+                                        self::premise_core::explain(
+                                            in lemma.requirements,
+                                            lemma.rows,
+                                            budget,
+                                            inout evidence
+                                        );
+                                    }
                                     return Report {
                                         status: status,
                                         start: goal.start,
                                         end: goal.end
                                     };
                                 }
+                                self::premise_core::explain_against(
+                                    in lemma.requirements,
+                                    lemma.rows,
+                                    goal.table ^ ALL,
+                                    budget,
+                                    inout evidence
+                                );
                             },
                             Option::None => return unlocated(INVALID),
                         }
@@ -803,7 +869,7 @@ fn check_file(
             erase_span(inout erased, start, p.last_end);
             continue;
         }
-        let contract = match parse_contract(inout p, in src, false) {
+        let contract = match parse_contract(inout p, in src, false, evidence.enabled) {
             Option::Some(value) => value,
             Option::None => return unlocated(INVALID),
         };
@@ -879,17 +945,33 @@ fn check_file(
                                 let status = verify(
                                     in lowered,
                                     in contract,
+                                    contract.pre,
                                     post.table,
                                     budget,
                                     inout receipts
                                 );
                                 if status != VERIFIED {
+                                    if status == VACUOUS {
+                                        self::premise_core::explain(
+                                            in contract.requirements,
+                                            contract.rows,
+                                            budget,
+                                            inout evidence
+                                        );
+                                    }
                                     return Report {
                                         status: status,
                                         start: post.start,
                                         end: post.end
                                     };
                                 }
+                                explain_executable(
+                                    in lowered,
+                                    in contract,
+                                    post.table,
+                                    budget,
+                                    inout evidence
+                                );
                             },
                             Option::None => return unlocated(INVALID),
                         }
@@ -909,7 +991,18 @@ fn check_file(
 pub fn check(in source: Str, in name: Str, budget: u64) -> u64 {
     let mut r#out = ChunkSeq::new[u8]();
     let mut receipts = disabled();
-    check_file(in source, in name, false, budget, false, inout r#out, inout receipts).status
+    let mut evidence = self::premise_core::premises(false);
+    check_file(
+        in source,
+        in name,
+        false,
+        budget,
+        false,
+        inout r#out,
+        inout receipts,
+        inout evidence
+    )
+        .status
 }
 
 pub fn check_all(in source: Str, budget: u64) -> u64 {
@@ -922,14 +1015,41 @@ pub fn file_report(in source: Str, budget: u64) -> Report {
 }
 pub fn file_report_with_receipts(in source: Str, budget: u64, inout receipts: Receipts) -> Report {
     let mut r#out = ChunkSeq::new[u8]();
-    check_file(in source, in "", true, budget, false, inout r#out, inout receipts)
+    let mut evidence = self::premise_core::premises(false);
+    check_file(in source, in "", true, budget, false, inout r#out, inout receipts, inout evidence)
+}
+pub fn file_premises(
+    in source: Str,
+    budget: u64,
+    inout evidence: self::premise_core::Premises
+) -> Report {
+    evidence.clauses.truncate(0);
+    evidence.vacuous = false;
+    let mut output = ChunkSeq::new[u8]();
+    let mut receipts = disabled();
+    let report = check_file(
+        in source,
+        in "",
+        true,
+        budget,
+        false,
+        inout output,
+        inout receipts,
+        inout evidence
+    );
+    if report.status != VERIFIED && !(report.status == VACUOUS && evidence.vacuous) {
+        evidence.clauses.truncate(0);
+    }
+    report
 }
 
 // Return only executable code after checking every definition and contract.
 pub fn erase_checked(in source: Str, budget: u64) -> Option[String] {
     let mut r#out = ChunkSeq::new[u8]();
     let mut receipts = disabled();
-    if check_file(in source, in "", true, budget, true, inout r#out, inout receipts).status
+    let mut evidence = self::premise_core::premises(false);
+    if check_file(in source, in "", true, budget, true, inout r#out, inout receipts, inout evidence)
+        .status
         != VERIFIED
     {
         return Option::None;
