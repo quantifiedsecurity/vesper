@@ -2949,8 +2949,7 @@ fn kd_raw_member(in src: ChunkSeq[u8], obj: u64, in name: Str, inout count: u64)
 
 // Whether the key object repeats `keytype`, `scheme`, `keyval` or
 // `keyval.public`.
-fn kd_has_repeated_field(in src: ChunkSeq[u8]) -> bool {
-    let root = canon_skip_ws(in src, 0);
+fn kd_key_repeats_field(in src: ChunkSeq[u8], root: u64) -> bool {
     let mut count: u64 = 0;
     let _t = kd_raw_member(in src, root, in "keytype", inout count);
     if count > 1 {
@@ -2968,22 +2967,13 @@ fn kd_has_repeated_field(in src: ChunkSeq[u8]) -> bool {
     count > 1
 }
 
-// Decodes one key object. On success returns its `KEY_KIND_*`, with the
-// public key bytes appended to `public` and the 32-byte key id to `keyid`;
-// otherwise `KEY_DECODE_INVALID` (not a key `tough` parses, or a canonical
-// form that does not exist because of a float).
-pub fn tuf_decode_key(
-    in key_json: ChunkSeq[u8],
+// `tuf_decode_key` for a key object already in canonical form (which is
+// not valid JSON input once a string holds a control character).
+fn kd_decode_canonical(
+    in canon: ChunkSeq[u8],
     inout public: ChunkSeq[u8],
     inout keyid: ChunkSeq[u8]
 ) -> u64 eff [Ffi[Crypto]] {
-    let mut canon: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    if tuf_canonical_json(in key_json, inout canon) != CANON_OK {
-        return KEY_DECODE_INVALID;
-    }
-    if kd_has_repeated_field(in key_json) {
-        return KEY_DECODE_INVALID;
-    }
     let mut decoded: ChunkSeq[u8] = ChunkSeq::new[u8]();
     let kind = kd_classify(in canon, inout decoded);
     if kind == KEY_DECODE_INVALID {
@@ -3001,4 +2991,424 @@ pub fn tuf_decode_key(
     public.extend(in decoded.as_slice());
     keyid.extend(in digest.as_slice());
     kind
+}
+
+// Decodes one key object. On success returns its `KEY_KIND_*`, with the
+// public key bytes appended to `public` and the 32-byte key id to `keyid`;
+// otherwise `KEY_DECODE_INVALID` (not a key `tough` parses, or a canonical
+// form that does not exist because of a float).
+pub fn tuf_decode_key(
+    in key_json: ChunkSeq[u8],
+    inout public: ChunkSeq[u8],
+    inout keyid: ChunkSeq[u8]
+) -> u64 eff [Ffi[Crypto]] {
+    let mut canon: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if tuf_canonical_json(in key_json, inout canon) != CANON_OK {
+        return KEY_DECODE_INVALID;
+    }
+    if kd_key_repeats_field(in key_json, canon_skip_ws(in key_json, 0)) {
+        return KEY_DECODE_INVALID;
+    }
+    kd_decode_canonical(in canon, inout public, inout keyid)
+}
+
+// ---------------------------------------------------------------------------
+// Root metadata: the `signed` part of a `root.json` as `tough::schema::Root`
+// reads it (`_type` is ignored, as `tough` does when parsing; `Signed<Root>`, with `signatures` required to be an array; each
+// signature is read by the caller). Everything except repeated-field checks
+// is read from the canonical form of the whole document, whose `signed`
+// member is also the canonical payload the signatures cover.
+
+const ROOT_OK: u64 = 0;
+const ROOT_INVALID: u64 = 1;
+
+const ROLE_ROOT: u64 = 1;
+const ROLE_SNAPSHOT: u64 = 2;
+const ROLE_TARGETS: u64 = 3;
+const ROLE_TIMESTAMP: u64 = 4;
+const ROLE_DELEGATED_TARGETS: u64 = 5;
+
+// Layout of the `nums` output of `tuf_parse_root`.
+const ROOT_NUM_VERSION: u64 = 0;
+const ROOT_NUM_CONSISTENT: u64 = 1;
+const ROOT_NUM_KEY_COUNT: u64 = 2;
+const ROOT_NUM_ROLE_COUNT: u64 = 3;
+const ROOT_NUM_PAYLOAD_LEN: u64 = 4;
+const ROOT_NUM_EXPIRES_LEN: u64 = 5;
+const ROOT_NUM_HEAD_WORDS: u64 = 6;
+
+const U64_DECIMAL_DIGITS_MAX: u64 = 20;
+const ROOT_ROLE_FIELDS: u64 = 3;
+
+fn rt_hex_id(in c: ChunkSeq[u8], pos: u64, inout id: ChunkSeq[u8]) -> bool {
+    if at_u8(in c, pos) != BYTE_QUOTE {
+        return false;
+    }
+    let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    kd_unescape(in c, pos, inout text);
+    kd_hex_decode(in text, inout id)
+}
+
+// One member of the canonical object whose key quote is at `i`: key span
+// `[ks, ke)`, value span `[vs, ve)`; the next key quote, or `KD_NONE` after
+// the last member.
+fn rt_entry(
+    in c: ChunkSeq[u8],
+    i: u64,
+    inout ks: u64,
+    inout ke: u64,
+    inout vs: u64,
+    inout ve: u64
+) -> u64 {
+    ks = wrapping_add(i, 1);
+    ke = wrapping_sub(kd_skip_string(in c, i), 1);
+    vs = wrapping_add(ke, 2);
+    ve = kd_skip_value(in c, vs);
+    if at_u8(in c, ve) == BYTE_COMMA {
+        return wrapping_add(ve, 1);
+    }
+    KD_NONE
+}
+
+// An integer `>= 1` that fits `u64`.
+fn rt_nonzero_u64(in c: ChunkSeq[u8], vs: u64, ve: u64, inout v: u64) -> bool {
+    let n = wrapping_sub(ve, vs);
+    if n == 0 || n > U64_DECIMAL_DIGITS_MAX {
+        return false;
+    }
+    let mut acc: u64 = 0;
+    let mut i = vs;
+    loop {
+        if i >= ve {
+            break;
+        }
+        let b = at_u8(in c, i);
+        if b < BYTE_ZERO || b > BYTE_NINE {
+            return false;
+        }
+        let d = widen_u64(wrapping_sub(b, BYTE_ZERO));
+        if acc > U64_MAX_DIV_10 || (acc == U64_MAX_DIV_10 && d > U64_MAX_LAST_DIGIT) {
+            return false;
+        }
+        acc = wrapping_add(wrapping_mul(acc, DECIMAL_BASE), d);
+        i = wrapping_add(i, 1);
+    }
+    v = acc;
+    acc != 0
+}
+
+fn rt_copy(in c: ChunkSeq[u8], from: u64, to: u64) -> ChunkSeq[u8] {
+    let mut v: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut i = from;
+    loop {
+        if i >= to {
+            return v;
+        }
+        v.push(at_u8(in c, i));
+        i = wrapping_add(i, 1);
+    }
+}
+
+fn rt_role_code(in c: ChunkSeq[u8], ks: u64, ke: u64) -> u64 {
+    if kd_lit_eq(in c, ks, ke, in "root") {
+        return ROLE_ROOT;
+    }
+    if kd_lit_eq(in c, ks, ke, in "snapshot") {
+        return ROLE_SNAPSHOT;
+    }
+    if kd_lit_eq(in c, ks, ke, in "targets") {
+        return ROLE_TARGETS;
+    }
+    if kd_lit_eq(in c, ks, ke, in "timestamp") {
+        return ROLE_TIMESTAMP;
+    }
+    if kd_lit_eq(in c, ks, ke, in "delegated-targets") {
+        return ROLE_DELEGATED_TARGETS;
+    }
+    0
+}
+
+// The next member of the raw object at `obj`'s iteration: key text in `key`,
+// value position in `vpos`; the next key position or `KD_NONE`.
+fn rt_raw_entry(in src: ChunkSeq[u8], i: u64, inout key: ChunkSeq[u8], inout vpos: u64) -> u64 {
+    let mut err: u64 = CANON_OK;
+    let key_end = canon_decode_string(in src, i, inout key, inout err);
+    vpos = canon_skip_ws(in src, wrapping_add(canon_skip_ws(in src, key_end), 1));
+    let after = canon_skip_ws(in src, kd_skip_value(in src, vpos));
+    if at_u8(in src, after) == BYTE_COMMA {
+        return canon_skip_ws(in src, wrapping_add(after, 1));
+    }
+    KD_NONE
+}
+
+// The first key position of the raw object at `obj`, `KD_NONE` if empty.
+fn rt_raw_first(in src: ChunkSeq[u8], obj: u64) -> u64 {
+    if at_u8(in src, obj) != BYTE_LBRACE {
+        return KD_NONE;
+    }
+    let i = canon_skip_ws(in src, wrapping_add(obj, 1));
+    if at_u8(in src, i) == BYTE_QUOTE {
+        return i;
+    }
+    KD_NONE
+}
+
+// Whether the raw document repeats a field `serde` refuses: of `Signed`,
+// `Root`, `RoleKeys`, a key, or a key id of `keys` (compared as decoded hex).
+fn rt_raw_repeats(in src: ChunkSeq[u8]) -> bool {
+    let top = canon_skip_ws(in src, 0);
+    let mut count: u64 = 0;
+    let signed = kd_raw_member(in src, top, in "signed", inout count);
+    if count > 1 {
+        return true;
+    }
+    let _sigs = kd_raw_member(in src, top, in "signatures", inout count);
+    if count > 1 {
+        return true;
+    }
+    let _b = kd_raw_member(in src, signed, in "spec_version", inout count);
+    if count > 1 {
+        return true;
+    }
+    let _c = kd_raw_member(in src, signed, in "consistent_snapshot", inout count);
+    if count > 1 {
+        return true;
+    }
+    let _d = kd_raw_member(in src, signed, in "version", inout count);
+    if count > 1 {
+        return true;
+    }
+    let _e = kd_raw_member(in src, signed, in "expires", inout count);
+    if count > 1 {
+        return true;
+    }
+    let keys = kd_raw_member(in src, signed, in "keys", inout count);
+    if count > 1 {
+        return true;
+    }
+    let roles = kd_raw_member(in src, signed, in "roles", inout count);
+    if count > 1 {
+        return true;
+    }
+    let mut ids: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut id_ends: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut i = rt_raw_first(in src, keys);
+    loop {
+        if i == KD_NONE {
+            break;
+        }
+        let mut key: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        let mut vpos: u64 = 0;
+        i = rt_raw_entry(in src, i, inout key, inout vpos);
+        if kd_key_repeats_field(in src, vpos) {
+            return true;
+        }
+        let start = ids.len();
+        if !kd_hex_decode(in key, inout ids) {
+            // Not hex: refused by the canonical pass.
+            continue;
+        }
+        let mut p: u64 = 0;
+        let mut p_start: u64 = 0;
+        loop {
+            if p >= id_ends.len() {
+                break;
+            }
+            let p_end = at_u64(in id_ends, p);
+            if wrapping_sub(p_end, p_start) == wrapping_sub(ids.len(), start)
+                && bytes_eq_at(in ids, p_start, in ids, start, wrapping_sub(p_end, p_start))
+            {
+                return true;
+            }
+            p_start = p_end;
+            p = wrapping_add(p, 1);
+        }
+        id_ends.push(ids.len());
+    }
+    let mut r = rt_raw_first(in src, roles);
+    loop {
+        if r == KD_NONE {
+            return false;
+        }
+        let mut key: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        let mut vpos: u64 = 0;
+        r = rt_raw_entry(in src, r, inout key, inout vpos);
+        let _k = kd_raw_member(in src, vpos, in "keyids", inout count);
+        if count > 1 {
+            return true;
+        }
+        let _t = kd_raw_member(in src, vpos, in "threshold", inout count);
+        if count > 1 {
+            return true;
+        }
+    }
+}
+
+// Parses the `signed` root of a `root.json`. On `ROOT_OK`: `nums` holds the
+// `ROOT_NUM_*` head words, then per key its kind and public-key length, then
+// per role its code, threshold and number of 32-byte key ids kept (ids of
+// other lengths name no key and are dropped); `blob` holds the canonical
+// `signed` payload, the `expires` text, each key's 32-byte id, the public
+// keys, and the role key ids, in that order.
+pub fn tuf_parse_root(
+    in doc: ChunkSeq[u8],
+    inout nums: ChunkSeq[u64],
+    inout blob: ChunkSeq[u8]
+) -> u64 eff [Ffi[Crypto]] {
+    if rt_raw_repeats(in doc) {
+        return ROOT_INVALID;
+    }
+    let mut c: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if tuf_canonical_json(in doc, inout c) != CANON_OK {
+        return ROOT_INVALID;
+    }
+    let signed = kd_member(in c, 0, in "signed");
+    let sigs = kd_member(in c, 0, in "signatures");
+    if signed == KD_NONE
+        || sigs == KD_NONE
+        || at_u8(in c, signed) != BYTE_LBRACE
+        || at_u8(in c, sigs) != BYTE_LBRACKET
+    {
+        return ROOT_INVALID;
+    }
+    let signed_end = kd_skip_value(in c, signed);
+    let spec = kd_member(in c, signed, in "spec_version");
+    let cs = kd_member(in c, signed, in "consistent_snapshot");
+    let ver = kd_member(in c, signed, in "version");
+    let exp = kd_member(in c, signed, in "expires");
+    let keys = kd_member(in c, signed, in "keys");
+    let roles = kd_member(in c, signed, in "roles");
+    if spec == KD_NONE
+        || cs == KD_NONE
+        || ver == KD_NONE
+        || exp == KD_NONE
+        || keys == KD_NONE
+        || roles == KD_NONE
+    {
+        return ROOT_INVALID;
+    }
+    if at_u8(in c, spec) != BYTE_QUOTE
+        || at_u8(in c, exp) != BYTE_QUOTE
+        || at_u8(in c, keys) != BYTE_LBRACE
+        || at_u8(in c, roles) != BYTE_LBRACE
+    {
+        return ROOT_INVALID;
+    }
+    let mut consistent: u64 = 0;
+    if kd_lit_eq(in c, cs, kd_skip_value(in c, cs), in "true") {
+        consistent = 1;
+    } else if !kd_lit_eq(in c, cs, kd_skip_value(in c, cs), in "false") {
+        return ROOT_INVALID;
+    }
+    let mut version: u64 = 0;
+    if !rt_nonzero_u64(in c, ver, kd_skip_value(in c, ver), inout version) {
+        return ROOT_INVALID;
+    }
+    let mut expires: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    kd_unescape(in c, exp, inout expires);
+
+    let mut key_kinds: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut key_lens: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut key_ids: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut key_public: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut i = wrapping_add(keys, 1);
+    if at_u8(in c, i) == BYTE_QUOTE {
+        loop {
+            if i == KD_NONE {
+                break;
+            }
+            let mut ks: u64 = 0;
+            let mut ke: u64 = 0;
+            let mut vs: u64 = 0;
+            let mut ve: u64 = 0;
+            i = rt_entry(in c, i, inout ks, inout ke, inout vs, inout ve);
+            let mut declared: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            if !rt_hex_id(in c, wrapping_sub(ks, 1), inout declared) {
+                return ROOT_INVALID;
+            }
+            let mut public: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            let mut computed: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            let kind = kd_decode_canonical(in rt_copy(in c, vs, ve), inout public, inout computed);
+            if kind == KEY_DECODE_INVALID
+                || declared.len() != computed.len()
+                || !bytes_eq_at(in declared, 0, in computed, 0, computed.len())
+            {
+                return ROOT_INVALID;
+            }
+            key_kinds.push(kind);
+            key_lens.push(public.len());
+            key_ids.extend(in computed.as_slice());
+            key_public.extend(in public.as_slice());
+        }
+    }
+
+    let mut role_nums: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut role_ids: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut r = wrapping_add(roles, 1);
+    if at_u8(in c, r) == BYTE_QUOTE {
+        loop {
+            if r == KD_NONE {
+                break;
+            }
+            let mut ks: u64 = 0;
+            let mut ke: u64 = 0;
+            let mut vs: u64 = 0;
+            let mut ve: u64 = 0;
+            r = rt_entry(in c, r, inout ks, inout ke, inout vs, inout ve);
+            let code = rt_role_code(in c, ks, ke);
+            if code == 0 || at_u8(in c, vs) != BYTE_LBRACE {
+                return ROOT_INVALID;
+            }
+            let ids = kd_member(in c, vs, in "keyids");
+            let th = kd_member(in c, vs, in "threshold");
+            let mut threshold: u64 = 0;
+            if ids == KD_NONE
+                || th == KD_NONE
+                || at_u8(in c, ids) != BYTE_LBRACKET
+                || !rt_nonzero_u64(in c, th, kd_skip_value(in c, th), inout threshold)
+            {
+                return ROOT_INVALID;
+            }
+            let ids_end = kd_skip_value(in c, ids);
+            let mut kept: u64 = 0;
+            let mut p = wrapping_add(ids, 1);
+            loop {
+                if p >= ids_end || at_u8(in c, p) == BYTE_RBRACKET {
+                    break;
+                }
+                let mut id: ChunkSeq[u8] = ChunkSeq::new[u8]();
+                if !rt_hex_id(in c, p, inout id) {
+                    return ROOT_INVALID;
+                }
+                if id.len() == KD_KEYID_BYTES {
+                    role_ids.extend(in id.as_slice());
+                    kept = wrapping_add(kept, 1);
+                }
+                p = kd_skip_string(in c, p);
+                if at_u8(in c, p) == BYTE_COMMA {
+                    p = wrapping_add(p, 1);
+                }
+            }
+            role_nums.push(code);
+            role_nums.push(threshold);
+            role_nums.push(kept);
+        }
+    }
+
+    let payload = rt_copy(in c, signed, signed_end);
+    nums.push(version);
+    nums.push(consistent);
+    nums.push(key_kinds.len());
+    nums.push(role_nums.len() / ROOT_ROLE_FIELDS);
+    nums.push(payload.len());
+    nums.push(expires.len());
+    nums.extend(in key_kinds.as_slice());
+    nums.extend(in key_lens.as_slice());
+    nums.extend(in role_nums.as_slice());
+    blob.extend(in payload.as_slice());
+    blob.extend(in expires.as_slice());
+    blob.extend(in key_ids.as_slice());
+    blob.extend(in key_public.as_slice());
+    blob.extend(in role_ids.as_slice());
+    ROOT_OK
 }

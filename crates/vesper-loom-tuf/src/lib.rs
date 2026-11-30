@@ -571,6 +571,134 @@ pub fn decode_key(key_json: &[u8]) -> Option<DecodedKey> {
     })
 }
 
+/// The role types of a root's `roles` map.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum RootRole {
+    Root,
+    Snapshot,
+    Targets,
+    Timestamp,
+    DelegatedTargets,
+}
+
+/// One role of a root: its threshold and the 32-byte key ids it names (ids
+/// of other lengths name no key and are dropped).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RootRoleKeys {
+    pub role: RootRole,
+    pub threshold: u64,
+    pub keyids: Vec<[u8; KEYID_LEN]>,
+}
+
+/// The `signed` part of a parsed `root.json`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ParsedRoot {
+    pub version: u64,
+    pub consistent_snapshot: bool,
+    pub expires: jiff::Timestamp,
+    /// The canonical bytes of `signed`, which the signatures cover.
+    pub payload: Vec<u8>,
+    pub keys: Vec<DecodedKey>,
+    pub roles: Vec<RootRoleKeys>,
+}
+
+const ROOT_OK: u64 = 0;
+const ROOT_HEAD_WORDS: usize = 6;
+const ROOT_ROLE_FIELDS: usize = 3;
+
+/// Parses a `root.json` (the `signed` root, `signatures` as an array) with
+/// `@vesper/loom-tuf`, as `tough` reads `Signed<Root>`: every key must be a
+/// key `tough` reads whose id is the one it is listed under, ids are
+/// unique, and role names, thresholds, version and the `_type` tag are
+/// checked. `expires` is parsed here with `jiff`. Each signature is the
+/// caller's to read.
+pub fn parse_root_document(doc: &[u8]) -> Result<ParsedRoot, TufError> {
+    let bad = || TufError("invalid root".into());
+    let mut nums = Vec::new();
+    let mut blob = Vec::new();
+    if binding::tuf_parse_root(doc, &mut nums, &mut blob) != ROOT_OK || nums.len() < ROOT_HEAD_WORDS
+    {
+        return Err(bad());
+    }
+    let take = |blob: &mut &[u8], n: usize| -> Result<Vec<u8>, TufError> {
+        if blob.len() < n {
+            return Err(bad());
+        }
+        let (head, rest) = blob.split_at(n);
+        *blob = rest;
+        Ok(head.to_vec())
+    };
+    let (version, consistent, key_count, role_count, payload_len, expires_len) = (
+        nums[0],
+        nums[1],
+        nums[2] as usize,
+        nums[3] as usize,
+        nums[4] as usize,
+        nums[5] as usize,
+    );
+    if nums.len() != ROOT_HEAD_WORDS + 2 * key_count + ROOT_ROLE_FIELDS * role_count {
+        return Err(bad());
+    }
+    let mut rest = blob.as_slice();
+    let payload = take(&mut rest, payload_len)?;
+    let expires = String::from_utf8(take(&mut rest, expires_len)?).map_err(|_| bad())?;
+    let expires: jiff::Timestamp = expires
+        .parse()
+        .map_err(|e| TufError(format!("invalid root expiry: {e}")))?;
+    let kinds = &nums[ROOT_HEAD_WORDS..ROOT_HEAD_WORDS + key_count];
+    let lens = &nums[ROOT_HEAD_WORDS + key_count..ROOT_HEAD_WORDS + 2 * key_count];
+    let mut ids = Vec::with_capacity(key_count);
+    for _ in 0..key_count {
+        let id: [u8; KEYID_LEN] = take(&mut rest, KEYID_LEN)?.try_into().map_err(|_| bad())?;
+        ids.push(id);
+    }
+    let mut keys = Vec::with_capacity(key_count);
+    for ((id, kind), len) in ids.into_iter().zip(kinds).zip(lens) {
+        let kind = match *kind {
+            KEY_KIND_ED25519 => RoleKeyKind::Ed25519,
+            KEY_KIND_ECDSA_P256 => RoleKeyKind::EcdsaP256,
+            KEY_KIND_RSA_PSS_SHA256 => RoleKeyKind::RsaPssSha256,
+            _ => return Err(bad()),
+        };
+        keys.push(DecodedKey {
+            id,
+            kind,
+            public: take(&mut rest, *len as usize)?,
+        });
+    }
+    let mut roles = Vec::with_capacity(role_count);
+    for fields in nums[ROOT_HEAD_WORDS + 2 * key_count..].chunks(ROOT_ROLE_FIELDS) {
+        let role = match fields[0] {
+            1 => RootRole::Root,
+            2 => RootRole::Snapshot,
+            3 => RootRole::Targets,
+            4 => RootRole::Timestamp,
+            5 => RootRole::DelegatedTargets,
+            _ => return Err(bad()),
+        };
+        let mut keyids = Vec::with_capacity(fields[2] as usize);
+        for _ in 0..fields[2] {
+            keyids.push(take(&mut rest, KEYID_LEN)?.try_into().map_err(|_| bad())?);
+        }
+        roles.push(RootRoleKeys {
+            role,
+            threshold: fields[1],
+            keyids,
+        });
+    }
+    if !rest.is_empty() {
+        return Err(bad());
+    }
+    Ok(ParsedRoot {
+        version,
+        consistent_snapshot: consistent != 0,
+        expires,
+        payload,
+        keys,
+        roles,
+    })
+}
+
 /// Validates JSON depth, node count, and collection bounds without building a DOM.
 pub fn validate_json_bounds(bytes: &[u8], limits: &Limits) -> Result<(), TufError> {
     bound_json_bytes(bytes, limits, "invalid metadata JSON")

@@ -1653,3 +1653,406 @@ fn abba_decode_key() {
     }
     println!("flip-gate pairs decode_key {}", pairs.join(" "));
 }
+
+// ---------------------------------------------------------------------------
+// Root parsing: `parse_root_document` against `tough`'s `Signed<Root>`.
+
+const ROOT_CASES: usize = 20000;
+const ROOT_SEED: u64 = 0xd1b5_4a32_d192_ed03;
+const NORMALIZED_EXPIRES: &str = "2030-01-01T00:00:00Z";
+
+type RootSummary = (
+    u64,
+    bool,
+    jiff::Timestamp,
+    BTreeMap<[u8; KEYID_LEN], (RoleKeyKind, Vec<u8>)>,
+    BTreeMap<u8, (u64, Vec<[u8; KEYID_LEN]>)>,
+);
+
+fn role_code(role: tough::schema::RoleType) -> u8 {
+    use tough::schema::RoleType as R;
+    match role {
+        R::Root => 1,
+        R::Snapshot => 2,
+        R::Targets => 3,
+        R::Timestamp => 4,
+        R::DelegatedTargets => 5,
+    }
+}
+
+fn reference_root(doc: &[u8]) -> Option<(RootSummary, Vec<u8>)> {
+    use tough::schema::{Role, Root, Signed, key::Key};
+    let signed: Signed<Root> = serde_json::from_slice(doc).ok()?;
+    let root = &signed.signed;
+    let mut keys = BTreeMap::new();
+    for (id, key) in &root.keys {
+        let (kind, public) = match key {
+            Key::Ed25519 { keyval, .. } => (RoleKeyKind::Ed25519, keyval.public.to_vec()),
+            Key::Ecdsa { keyval, .. } | Key::EcdsaOld { keyval, .. } => {
+                (RoleKeyKind::EcdsaP256, keyval.public.to_vec())
+            }
+            Key::Rsa { keyval, .. } => (RoleKeyKind::RsaPssSha256, keyval.public.to_vec()),
+        };
+        keys.insert(id.to_vec().try_into().ok()?, (kind, public));
+    }
+    let mut roles = BTreeMap::new();
+    for (role, role_keys) in &root.roles {
+        let ids: Vec<[u8; KEYID_LEN]> = role_keys
+            .keyids
+            .iter()
+            .filter_map(|id| id.to_vec().try_into().ok())
+            .collect();
+        roles.insert(role_code(*role), (role_keys.threshold.get(), ids));
+    }
+    let summary = (
+        root.version.get(),
+        root.consistent_snapshot,
+        root.expires,
+        keys,
+        roles,
+    );
+    Some((summary, root.canonical_form().ok()?))
+}
+
+fn port_root(doc: &[u8]) -> Option<(RootSummary, Vec<u8>)> {
+    use vesper_loom_tuf::RootRole as R;
+    let root = vesper_loom_tuf::parse_root_document(doc).ok()?;
+    let keys = root
+        .keys
+        .iter()
+        .map(|k| (k.id, (k.kind, k.public.clone())))
+        .collect();
+    let roles = root
+        .roles
+        .iter()
+        .map(|r| {
+            let code = match r.role {
+                R::Root => 1,
+                R::Snapshot => 2,
+                R::Targets => 3,
+                R::Timestamp => 4,
+                R::DelegatedTargets => 5,
+            };
+            (code, (r.threshold, r.keyids.clone()))
+        })
+        .collect();
+    Some((
+        (
+            root.version,
+            root.consistent_snapshot,
+            root.expires,
+            keys,
+            roles,
+        ),
+        root.payload,
+    ))
+}
+
+fn pick<'a>(rng: &mut Xorshift, items: &'a [&'a str]) -> &'a str {
+    items[rng.below(items.len() as u64) as usize]
+}
+
+fn root_case(rng: &mut Xorshift, key_docs: &[(String, String)]) -> (Vec<u8>, bool) {
+    let clean = rng.below(2) == 0;
+    let dice = |rng: &mut Xorshift, n: u64| if clean { n } else { rng.below(n) };
+    let mut keys = Vec::new();
+    let mut ids = Vec::new();
+    for _ in 0..rng.below(4) {
+        let (doc, id) = &key_docs[rng.below(key_docs.len() as u64) as usize];
+        let declared = match dice(rng, 12) {
+            0 => "00".repeat(32),
+            1 => id.to_uppercase(),
+            2 => id[2..].to_string(),
+            3 => format!("{id}zz"),
+            _ => id.clone(),
+        };
+        keys.push(format!("\"{declared}\":{doc}"));
+        ids.push(declared);
+    }
+    let role_names = [
+        "root",
+        "snapshot",
+        "targets",
+        "timestamp",
+        "delegated-targets",
+        "mirrors",
+    ];
+    let mut roles = Vec::new();
+    for name in role_names {
+        if rng.below(5) == 0 || (name == "mirrors" && (clean || rng.below(12) != 0)) {
+            continue;
+        }
+        let list: Vec<String> = (0..rng.below(4))
+            .map(|_| match dice(rng, 8) {
+                0 => "\"abcd\"".to_string(),
+                1 => "\"xyz\"".to_string(),
+                2 => "7".to_string(),
+                _ if !ids.is_empty() => {
+                    format!("\"{}\"", ids[rng.below(ids.len() as u64) as usize])
+                }
+                _ => "\"11\"".to_string(),
+            })
+            .collect();
+        let threshold = pick(
+            rng,
+            if clean {
+                &["1", "2"]
+            } else {
+                &[
+                    "1",
+                    "1",
+                    "2",
+                    "0",
+                    "18446744073709551615",
+                    "18446744073709551616",
+                    "-1",
+                    "1.0",
+                    "\"1\"",
+                ]
+            },
+        );
+        let extra = if !clean && rng.below(6) == 0 {
+            ",\"x\":[1]"
+        } else {
+            ""
+        };
+        let dup = if !clean && rng.below(25) == 0 {
+            ",\"threshold\":2"
+        } else {
+            ""
+        };
+        roles.push(format!(
+            "\"{name}\":{{\"keyids\":[{}],\"threshold\":{threshold}{dup}{extra}}}",
+            list.join(",")
+        ));
+    }
+    let expires = match dice(rng, 12) {
+        0 => "2030-01-01T00:00:00+00:00",
+        1 => "2030-01-01 00:00:00Z",
+        2 => "2030-01-01T00:00:00.5Z",
+        3 => "not a time",
+        _ => NORMALIZED_EXPIRES,
+    };
+    let version = pick(
+        rng,
+        if clean {
+            &["7"]
+        } else {
+            &[
+                "1",
+                "7",
+                "7",
+                "0",
+                "-3",
+                "1.5",
+                "\"2\"",
+                "18446744073709551615",
+            ]
+        },
+    );
+    let consistent = pick(
+        rng,
+        if clean {
+            &["true", "false"]
+        } else {
+            &["true", "false", "true", "\"true\"", "null"]
+        },
+    );
+    let ty = pick(
+        rng,
+        if clean {
+            &["\"root\""]
+        } else {
+            &["\"root\"", "\"root\"", "\"root\"", "\"targets\"", "5"]
+        },
+    );
+    let spec = pick(
+        rng,
+        if clean {
+            &["\"1.0.0\""]
+        } else {
+            &["\"1.0.0\"", "\"1.0.0\"", "1"]
+        },
+    );
+    let extra = match dice(rng, 8) {
+        0 => ",\"x\":{\"b\":2,\"a\":1}",
+        1 => ",\"version\":9",
+        2 => ",\"_type\":\"root\"",
+        3 => ",\"\u{e9}\":\"e\u{301}\"",
+        _ => "",
+    };
+    let sigs = pick(
+        rng,
+        if clean {
+            &["[]"]
+        } else {
+            &["[]", "[]", "[]", "{}", "1"]
+        },
+    );
+    let mut doc = format!(
+        "{{\"signed\":{{\"_type\":{ty},\"spec_version\":{spec},\"consistent_snapshot\":{consistent},\"version\":{version},\"expires\":\"{expires}\",\"keys\":{{{}}},\"roles\":{{{}}}{extra}}},\"signatures\":{sigs}}}",
+        keys.join(","),
+        roles.join(",")
+    );
+    match dice(rng, 14) {
+        0 => doc = doc.replacen("\"keys\"", "\"kays\"", 1),
+        1 => doc = doc.replacen("\"roles\"", "\"roles\":{},\"roles\"", 1),
+        2 => doc = doc.replacen("\"signatures\"", "\"signatures\":[],\"signatures\"", 1),
+        3 => doc = doc.replacen("\"version\"", "\"version\":1,\"version\"", 1),
+        4 => doc = doc.replacen("\"keyids\"", "\"keyids\":[],\"keyids\"", 1),
+        5 => doc = doc.replacen("\"keytype\"", "\"keytype\":\"rsa\",\"keytype\"", 1),
+        6 => {
+            let mut bytes = doc.into_bytes();
+            let i = rng.below(bytes.len() as u64) as usize;
+            bytes[i] = MUTATION_BYTES[rng.below(MUTATION_BYTES.len() as u64) as usize];
+            return (bytes, false);
+        }
+        _ => {}
+    }
+    (
+        doc.into_bytes(),
+        expires == NORMALIZED_EXPIRES && ty == "\"root\"",
+    )
+}
+
+#[test]
+fn parse_root_matches_tough() {
+    let rsa = RsaKeyPair::generate(KeySize::Rsa2048).unwrap();
+    let rsa_der = rsa.public_key().as_ref().to_vec();
+    let ec = EcdsaKeyPair::generate(&ECDSA_P256_SHA256_ASN1_SIGNING).unwrap();
+    let ec_point = ec.public_key().as_ref().to_vec();
+    let ed = Ed25519KeyPair::from_seed_unchecked(&[7; 32]).unwrap();
+    let ed_public = ed.public_key().as_ref().to_vec();
+    let mut key_rng = Xorshift(ROOT_SEED);
+    let mut key_docs = Vec::new();
+    while key_docs.len() < 12 {
+        let doc = key_case(&mut key_rng, &rsa_der, &ec_point, &ed_public);
+        if let Some((_, id, _)) = key_reference::decode(&doc) {
+            key_docs.push((String::from_utf8(doc).unwrap(), hex::encode(id)));
+        }
+    }
+    let mut rng = Xorshift(ROOT_SEED ^ 1);
+    let (mut accepted, mut diffs, mut payload_checked) = (0usize, 0usize, 0usize);
+    for case in 0..ROOT_CASES {
+        let (doc, normalized) = root_case(&mut rng, &key_docs);
+        let expected = reference_root(&doc);
+        let got = port_root(&doc);
+        let same = match (&expected, &got) {
+            (None, None) => true,
+            (Some((a, pa)), Some((b, pb))) => {
+                accepted += 1;
+                if normalized {
+                    payload_checked += 1;
+                    a == b && pa == pb
+                } else {
+                    a == b
+                }
+            }
+            _ => false,
+        };
+        if !same {
+            diffs += 1;
+            if diffs <= 5 {
+                eprintln!(
+                    "case {case}: {}\n  tough {:?}\n  port  {:?}",
+                    String::from_utf8_lossy(&doc),
+                    expected.as_ref().map(|e| &e.0),
+                    got.as_ref().map(|e| &e.0)
+                );
+            }
+        }
+    }
+    println!(
+        "parse_root cases {ROOT_CASES} accepted {accepted} payload-checked {payload_checked} diffs {diffs}"
+    );
+    assert_eq!(diffs, 0);
+    assert!(
+        accepted > ROOT_CASES / 20,
+        "too few accepted roots: {accepted}"
+    );
+}
+
+const ABBA_ROOT_OPS: usize = 4;
+
+#[test]
+#[ignore = "ABBA flip-gate benchmark; run through aspect ci flip-gate"]
+fn abba_parse_root() {
+    let rsa = RsaKeyPair::generate(KeySize::Rsa2048).unwrap();
+    let ec = EcdsaKeyPair::generate(&ECDSA_P256_SHA256_ASN1_SIGNING).unwrap();
+    let ed = Ed25519KeyPair::from_seed_unchecked(&[7; 32]).unwrap();
+    let key_docs = [
+        key_doc(
+            "rsa",
+            "rsassa-pss-sha256",
+            &pem(
+                "PUBLIC KEY",
+                &spki(OID_RSA_ENCRYPTION, None, rsa.public_key().as_ref(), 0),
+                "\n",
+                true,
+            ),
+        ),
+        key_doc(
+            "ecdsa",
+            "ecdsa-sha2-nistp256",
+            &hex::encode(ec.public_key().as_ref()),
+        ),
+        key_doc("ed25519", "ed25519", &hex::encode(ed.public_key().as_ref())),
+    ];
+    let ids: Vec<String> = key_docs
+        .iter()
+        .map(|d| hex::encode(key_reference::decode(d.as_bytes()).unwrap().1))
+        .collect();
+    let keys: Vec<String> = ids
+        .iter()
+        .zip(&key_docs)
+        .map(|(id, doc)| format!("\"{id}\":{doc}"))
+        .collect();
+    let id_list = ids
+        .iter()
+        .map(|id| format!("\"{id}\""))
+        .collect::<Vec<_>>()
+        .join(",");
+    let roles: Vec<String> = ["root", "snapshot", "targets", "timestamp"]
+        .iter()
+        .map(|r| format!("\"{r}\":{{\"keyids\":[{id_list}],\"threshold\":2}}"))
+        .collect();
+    let doc = format!(
+        "{{\"signed\":{{\"_type\":\"root\",\"spec_version\":\"1.0.0\",\"consistent_snapshot\":true,\"version\":3,\"expires\":\"{NORMALIZED_EXPIRES}\",\"keys\":{{{}}},\"roles\":{{{}}}}},\"signatures\":[]}}",
+        keys.join(","),
+        roles.join(",")
+    );
+    let bytes = doc.as_bytes();
+    let run_rust = || {
+        for _ in 0..ABBA_ROOT_OPS {
+            assert!(black_box(reference_root(black_box(bytes))).is_some());
+        }
+    };
+    let run_vesper = || {
+        for _ in 0..ABBA_ROOT_OPS {
+            assert!(black_box(vesper_loom_tuf::parse_root_document(black_box(bytes))).is_ok());
+        }
+    };
+    for _ in 0..ABBA_WARMUP_EPOCHS {
+        run_rust();
+        run_vesper();
+        run_vesper();
+        run_rust();
+    }
+    let mut pairs = Vec::with_capacity(ABBA_EPOCHS);
+    for _ in 0..ABBA_EPOCHS {
+        let t0 = Instant::now();
+        run_rust();
+        let a1 = t0.elapsed().as_nanos().max(1);
+        let t1 = Instant::now();
+        run_vesper();
+        let b1 = t1.elapsed().as_nanos().max(1);
+        let t2 = Instant::now();
+        run_vesper();
+        let b2 = t2.elapsed().as_nanos().max(1);
+        let t3 = Instant::now();
+        run_rust();
+        let a2 = t3.elapsed().as_nanos().max(1);
+        pairs.push(format!("{}:{}", a1 + a2, b1 + b2));
+    }
+    println!("flip-gate pairs parse_root {}", pairs.join(" "));
+}
