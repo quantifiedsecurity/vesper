@@ -356,6 +356,14 @@ def run : List M → Mach → Res Mach
   | [], m => .ok m
   | i :: is, m => (Mach.step i m).bind (run is)
 
+/-- Reloading the same register immediately after storing it to a frame
+slot leaves the machine in the state reached by the store alone. -/
+theorem adjacent_slot_reload (m : Mach) (r : Reg) (s : Nat) :
+    run [.st (.slot s) r, .ld r (.slot s)] m = run [.st (.slot s) r] m := by
+  simp [run, Mach.step, Res.bind, setReg, upd]
+  funext q
+  split <;> simp_all
+
 /-! ## The instruction-selection table -/
 
 def Kind.sign : Kind → Sign
@@ -884,6 +892,7 @@ def listing : String :=
 #print axioms Vesper.VerifiedCodegen.select_simulates
 #print axioms Vesper.VerifiedCodegen.select_branch
 #print axioms Vesper.VerifiedCodegen.select_control
+#print axioms Vesper.VerifiedCodegen.adjacent_slot_reload
 #print axioms Vesper.VerifiedCodegen.Res.bind_ok
 #print axioms Vesper.VerifiedCodegen.Res.bind_abort
 #print axioms Vesper.VerifiedCodegen.Res.bind_ite

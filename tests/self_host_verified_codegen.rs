@@ -445,7 +445,11 @@ fn x86_64_linux_executables_match_rust() {
     );
 }
 
-fn immediate_boundaries_match_rust(source: &str, targets: &[verified::Target]) {
+fn emitted_bytes_match_rust(
+    source: &str,
+    targets: &[verified::Target],
+    check: impl Fn(&verified::Artifact),
+) {
     let parsed = vesper::parser::parse(source);
     assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
     let checked = vesper::check::check(&parsed.module);
@@ -457,6 +461,7 @@ fn immediate_boundaries_match_rust(source: &str, targets: &[verified::Target]) {
             ..verified::Options::new(target)
         };
         let artifact = verified::compile(&checked.world, "main", &options).unwrap();
+        check(&artifact);
         let (status, bytes) = vesper_build(&build, &build_input(&options, &artifact));
         assert_eq!(status, 0, "{target:?}");
         assert_eq!(bytes, artifact.bytes, "{target:?}");
@@ -465,7 +470,7 @@ fn immediate_boundaries_match_rust(source: &str, targets: &[verified::Target]) {
 
 #[test]
 fn x86_64_immediate_boundaries_match_rust() {
-    immediate_boundaries_match_rust(
+    emitted_bytes_match_rust(
         "fn main() -> (u64, u64, u64, u64, u64, u64) {
             (0, 4294967295, 4294967296, 18446744071562067967,
                 18446744071562067968, 18446744073709551615)
@@ -474,12 +479,13 @@ fn x86_64_immediate_boundaries_match_rust() {
             verified::Target::X86_64_LINUX,
             verified::Target::X86_64_WINDOWS,
         ],
+        |_| {},
     );
 }
 
 #[test]
 fn aarch64_and_rv64_immediate_boundaries_match_rust() {
-    immediate_boundaries_match_rust(
+    emitted_bytes_match_rust(
         "fn main() -> (u64, u64, u64, u64, u64, u64, u64) {
             (0, 2047, 2048, 65535, 0x1234000000000001, 0xfffffffffffff800, 0xfffffffffffff7ff)
         }",
@@ -488,6 +494,31 @@ fn aarch64_and_rv64_immediate_boundaries_match_rust() {
             verified::Target::AARCH64_MACOS,
             verified::Target::RISCV64_LINUX,
         ],
+        |_| {},
+    );
+}
+
+#[test]
+fn adjacent_frame_slot_reloads_are_elided_on_every_target() {
+    emitted_bytes_match_rust(
+        "fn twice(x: u64) -> u64 { wrapping_add(x, x) }
+         fn main() -> u64 { twice(21) }",
+        &[
+            verified::Target::X86_64_LINUX,
+            verified::Target::X86_64_WINDOWS,
+            verified::Target::AARCH64_LINUX,
+            verified::Target::AARCH64_MACOS,
+            verified::Target::RISCV64_LINUX,
+        ],
+        |artifact| {
+            let selected: usize = artifact
+                .lir
+                .iter()
+                .flat_map(|(_, rows)| rows)
+                .map(|row| verified::select(row).len())
+                .sum();
+            assert!(artifact.machine_instructions < selected);
+        },
     );
 }
 
