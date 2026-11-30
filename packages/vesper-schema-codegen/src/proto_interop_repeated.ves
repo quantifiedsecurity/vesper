@@ -2,7 +2,11 @@ use self::{valid_proto_field_number};
 use self::proto_interop::{scan, read_varint};
 use self::proto_wire::{write_varint};
 use self::proto_message::{parse_message, Syntax};
-use self::proto_lexer::{tokenize};
+use self::proto_lexer::{tokenize, ProtoToken};
+use self::proto_numbers::{parse_field_number};
+use self::proto_compile::{compile_dynamic_schema};
+use self::proto_dynamic::{Field as DynamicField, Kind as DynamicKind};
+use self::proto_presence::{parse_presence_fields, ResolvedPresence};
 use self::proto_emit::{emit_decimal, Origin, EmittedMessage};
 
 const WIRE_VARINT: u64 = 0;
@@ -25,6 +29,24 @@ const MESSAGE_SCOPE: u64 = 1;
 const EDITION_HEADER_TOKENS: u64 = 4;
 const SPACE: u8 = 32;
 const NEWLINE: u8 = 10;
+const PRESENCE_FEATURE: Str = "field_presence";
+const OPTION: Str = "option";
+const FEATURE_WORD: Str = "features";
+const LEFT_BRACKET: Str = "[";
+const RIGHT_BRACKET: Str = "]";
+const LEFT_BRACE: Str = "{";
+const RIGHT_BRACE: Str = "}";
+const SEMICOLON: Str = ";";
+const DOT: Str = ".";
+const EQUALS: Str = "=";
+const EDITION: Str = "edition";
+const PACKING_FEATURE: Str = "repeated_field_encoding";
+const LEGACY_PACKED: Str = "packed";
+const PACKED_SETTING: Str = "PACKED";
+const EXPANDED_SETTING: Str = "EXPANDED";
+const TRUE_SETTING: Str = "true";
+const FALSE_SETTING: Str = "false";
+const UINT64_TYPE: Str = "uint64";
 
 pub copy enum RepeatedEncoding {
     PackedValues,
@@ -42,24 +64,42 @@ pub copy struct RepeatedU64Schema {
 
 struct NormalizedSchema {
     source: ChunkSeq[u8],
-    packed: Option[bool],
-    feature: bool,
+    overrides: ChunkSeq[PackedOverride],
     file_feature: Option[bool],
     message_feature: Option[bool],
+    has_presence: bool,
+}
+
+copy struct PackedOverride {
+    number: u64,
+    packed: bool,
+    feature: bool,
+}
+
+fn token_is(
+    in source: Slice[u8],
+    in tokens: ChunkSeq[ProtoToken],
+    index: u64,
+    in text: Slice[u8]
+) -> bool {
+    match tokens.try_get(index) {
+        Option::Some(token) => source[token.start..token.end].eq(in text),
+        Option::None => false,
+    }
 }
 
 // Replace supported option bytes with spaces before the message parser runs.
 // Keeping the source length unchanged preserves all later field-name offsets.
 // Require it immediately after a field number and before its semicolon;
-// every other bracketed option remains rejected.
-fn normalize_packed(in source: Slice[u8]) -> Option[NormalizedSchema] {
+// presence options can be left for the presence parser.
+fn normalize_packed(in source: Slice[u8], allow_presence: bool) -> Option[NormalizedSchema] {
     let tokens = match tokenize(in source) {
         Option::Some(value) => value,
         Option::None => return Option::None
     };
     let mut result = ChunkSeq::new[u8]();
-    let mut packed: Option[bool] = Option::None;
-    let mut feature = false;
+    let mut overrides = ChunkSeq::new[PackedOverride]();
+    let mut has_presence = false;
     let mut file_feature: Option[bool] = Option::None;
     let mut message_feature: Option[bool] = Option::None;
     let mut depth: u64 = 0;
@@ -78,12 +118,34 @@ fn normalize_packed(in source: Slice[u8]) -> Option[NormalizedSchema] {
         } else {
             match tokens.try_get(wrapping_sub(index, 1)) {
                 Option::Some(value) =>
-                    source[value.start..value.end].eq(in ";".as_bytes())
-                        || source[value.start..value.end].eq(in "{".as_bytes()),
+                    source[value.start..value.end].eq(in SEMICOLON.as_bytes())
+                        || source[value.start..value.end].eq(in LEFT_BRACE.as_bytes())
+                        || (depth == 0
+                            && source[value.start..value.end].eq(in RIGHT_BRACE.as_bytes())),
                 Option::None => false,
             }
         };
-        if prior_boundary && source[token.start..token.end].eq(in "option".as_bytes()) {
+        if allow_presence
+            && ((prior_boundary && source[token.start..token.end].eq(in OPTION.as_bytes()))
+                || source[token.start..token.end].eq(in LEFT_BRACKET.as_bytes()))
+            && token_is(
+                in source,
+                in tokens,
+                wrapping_add(index, OPTION_FEATURE_OFFSET),
+                in FEATURE_WORD.as_bytes()
+            )
+            && token_is(
+                in source,
+                in tokens,
+                wrapping_add(index, OPTION_NAME_OFFSET),
+                in PRESENCE_FEATURE.as_bytes()
+            )
+        {
+            has_presence = true;
+            index = wrapping_add(index, 1);
+            continue;
+        }
+        if prior_boundary && source[token.start..token.end].eq(in OPTION.as_bytes()) {
             if depth > MESSAGE_SCOPE {
                 return Option::None;
             }
@@ -93,7 +155,7 @@ fn normalize_packed(in source: Slice[u8]) -> Option[NormalizedSchema] {
                     Option::None => return Option::None
                 };
                 if index < EDITION_HEADER_TOKENS
-                    || !source[first.start..first.end].eq(in "edition".as_bytes())
+                    || !source[first.start..first.end].eq(in EDITION.as_bytes())
                 {
                     return Option::None;
                 }
@@ -122,17 +184,17 @@ fn normalize_packed(in source: Slice[u8]) -> Option[NormalizedSchema] {
                 Option::Some(value) => value,
                 Option::None => return Option::None
             };
-            if !source[name.start..name.end].eq(in "features".as_bytes())
-                || !source[dot.start..dot.end].eq(in ".".as_bytes())
-                || !source[member.start..member.end].eq(in "repeated_field_encoding".as_bytes())
-                || !source[equals.start..equals.end].eq(in "=".as_bytes())
-                || !source[end.start..end.end].eq(in ";".as_bytes())
+            if !source[name.start..name.end].eq(in FEATURE_WORD.as_bytes())
+                || !source[dot.start..dot.end].eq(in DOT.as_bytes())
+                || !source[member.start..member.end].eq(in PACKING_FEATURE.as_bytes())
+                || !source[equals.start..equals.end].eq(in EQUALS.as_bytes())
+                || !source[end.start..end.end].eq(in SEMICOLON.as_bytes())
             {
                 return Option::None;
             }
-            let setting = if source[value.start..value.end].eq(in "PACKED".as_bytes()) {
+            let setting = if source[value.start..value.end].eq(in PACKED_SETTING.as_bytes()) {
                 true
-            } else if source[value.start..value.end].eq(in "EXPANDED".as_bytes()) {
+            } else if source[value.start..value.end].eq(in EXPANDED_SETTING.as_bytes()) {
                 false
             } else {
                 return Option::None;
@@ -154,8 +216,8 @@ fn normalize_packed(in source: Slice[u8]) -> Option[NormalizedSchema] {
             }
             start = end.end;
             index = wrapping_add(index, OPTION_TOKEN_COUNT);
-        } else if source[token.start..token.end].eq(in "[".as_bytes()) {
-            if packed != Option::None || index < PACKED_EQUALS_OFFSET {
+        } else if source[token.start..token.end].eq(in LEFT_BRACKET.as_bytes()) {
+            if depth != MESSAGE_SCOPE || index < PACKED_EQUALS_OFFSET {
                 return Option::None;
             }
             let previous = match tokens.try_get(wrapping_sub(index, 1)) {
@@ -170,7 +232,7 @@ fn normalize_packed(in source: Slice[u8]) -> Option[NormalizedSchema] {
                 Option::Some(value) => value,
                 Option::None => return Option::None
             };
-            feature = source[key.start..key.end].eq(in "features".as_bytes());
+            let feature = source[key.start..key.end].eq(in FEATURE_WORD.as_bytes());
             let extra = if feature { FEATURE_EXTRA_TOKENS } else { 0 };
             if feature {
                 let dot = match tokens.try_get(wrapping_add(index, PACKED_EQUALS_OFFSET)) {
@@ -181,12 +243,12 @@ fn normalize_packed(in source: Slice[u8]) -> Option[NormalizedSchema] {
                     Option::Some(value) => value,
                     Option::None => return Option::None
                 };
-                if !source[dot.start..dot.end].eq(in ".".as_bytes())
-                    || !source[name.start..name.end].eq(in "repeated_field_encoding".as_bytes())
+                if !source[dot.start..dot.end].eq(in DOT.as_bytes())
+                    || !source[name.start..name.end].eq(in PACKING_FEATURE.as_bytes())
                 {
                     return Option::None;
                 }
-            } else if !source[key.start..key.end].eq(in "packed".as_bytes()) {
+            } else if !source[key.start..key.end].eq(in LEGACY_PACKED.as_bytes()) {
                 return Option::None;
             }
             let equals = match tokens
@@ -213,25 +275,36 @@ fn normalize_packed(in source: Slice[u8]) -> Option[NormalizedSchema] {
                 Option::Some(value) => value,
                 Option::None => return Option::None
             };
-            if !source[equals_before.start..equals_before.end].eq(in "=".as_bytes())
+            if !source[equals_before.start..equals_before.end].eq(in EQUALS.as_bytes())
                 || previous.start == previous.end
-                || !source[equals.start..equals.end].eq(in "=".as_bytes())
-                || !source[close.start..close.end].eq(in "]".as_bytes())
-                || !source[next.start..next.end].eq(in ";".as_bytes())
+                || !source[equals.start..equals.end].eq(in EQUALS.as_bytes())
+                || !source[close.start..close.end].eq(in RIGHT_BRACKET.as_bytes())
+                || !source[next.start..next.end].eq(in SEMICOLON.as_bytes())
             {
                 return Option::None;
             }
-            packed = if (!feature && source[value.start..value.end].eq(in "true".as_bytes()))
-                || (feature && source[value.start..value.end].eq(in "PACKED".as_bytes()))
+            let number = match parse_field_number(in source[previous.start..previous.end]) {
+                Option::Some(value) => value,
+                Option::None => return Option::None,
+            };
+            for prior in overrides.as_slice() {
+                if prior.number == number {
+                    return Option::None;
+                }
+            }
+            let packed = if (!feature
+                && source[value.start..value.end].eq(in TRUE_SETTING.as_bytes()))
+                || (feature && source[value.start..value.end].eq(in PACKED_SETTING.as_bytes()))
             {
-                Option::Some(true)
-            } else if (!feature && source[value.start..value.end].eq(in "false".as_bytes()))
-                || (feature && source[value.start..value.end].eq(in "EXPANDED".as_bytes()))
+                true
+            } else if (!feature && source[value.start..value.end].eq(in FALSE_SETTING.as_bytes()))
+                || (feature && source[value.start..value.end].eq(in EXPANDED_SETTING.as_bytes()))
             {
-                Option::Some(false)
+                false
             } else {
                 return Option::None;
             };
+            overrides.push(PackedOverride { number: number, packed: packed, feature: feature });
             result.extend(in source[start..token.start]);
             for _ in token.start..close.end {
                 result.push(SPACE);
@@ -239,9 +312,9 @@ fn normalize_packed(in source: Slice[u8]) -> Option[NormalizedSchema] {
             start = close.end;
             index = wrapping_add(wrapping_add(index, PACKED_NEXT_OFFSET), extra);
         } else {
-            if source[token.start..token.end].eq(in "{".as_bytes()) {
+            if source[token.start..token.end].eq(in LEFT_BRACE.as_bytes()) {
                 depth = wrapping_add(depth, 1);
-            } else if source[token.start..token.end].eq(in "}".as_bytes()) {
+            } else if source[token.start..token.end].eq(in RIGHT_BRACE.as_bytes()) {
                 if depth == 0 {
                     return Option::None;
                 }
@@ -253,98 +326,154 @@ fn normalize_packed(in source: Slice[u8]) -> Option[NormalizedSchema] {
     result.extend(in source[start..source.len()]);
     Option::Some(NormalizedSchema {
         source: result,
-        packed: packed,
-        feature: feature,
+        overrides: overrides,
         file_feature: file_feature,
-        message_feature: message_feature
+        message_feature: message_feature,
+        has_presence: has_presence,
     })
 }
 
 fn is_uint64(in source: Slice[u8], start: u64, end: u64) -> bool {
-    source[start..end].eq(in "uint64".as_bytes())
+    source[start..end].eq(in UINT64_TYPE.as_bytes())
 }
 
 // Preserve byte offsets while removing supported feature options for the
 // narrow shared message parser used by source-map metadata.
 pub fn normalized_source(in source: Slice[u8]) -> Option[ChunkSeq[u8]] {
-    match normalize_packed(in source) {
+    match normalize_packed(in source, false) {
         Option::Some(value) => Option::Some(value.source),
         Option::None => Option::None,
     }
 }
 
-// Derive the default wire encoding only for a complete, single-field schema.
-// Accept the standard packed option in proto2/proto3 and the Editions
-// repeated_field_encoding field feature; fragments remain unsupported.
-pub fn compile_schema(in source: Slice[u8], max_source_bytes: u64) -> Option[RepeatedU64Schema] {
+pub struct PackingLayout {
+    pub normalized: ChunkSeq[u8],
+    pub fields: ChunkSeq[DynamicField],
+    // Flags follow fields in tag order. True means packed on encode.
+    pub packed: ChunkSeq[bool],
+    pub presences: ChunkSeq[ResolvedPresence],
+}
+
+pub fn compile_repeated_layout(
+    in source: Slice[u8],
+    max_source_bytes: u64,
+    max_fields: u64
+) -> Option[PackingLayout] {
+    compile_packing(in source, max_source_bytes, max_fields, true)
+}
+
+fn compile_packing(
+    in source: Slice[u8],
+    max_source_bytes: u64,
+    max_fields: u64,
+    allow_presence: bool
+) -> Option[PackingLayout] {
     if source.len() > max_source_bytes {
         return Option::None;
     }
-    let normalized = match normalize_packed(in source) {
-        Option::Some(value) => value,
-        Option::None => return Option::None
-    };
-    let message = match parse_message(in normalized.source.as_slice()) {
+    let options = match normalize_packed(in source, allow_presence) {
         Option::Some(value) => value,
         Option::None => return Option::None,
     };
-    if message.fields.len() != 1 {
+    let mut presences = ChunkSeq::new[ResolvedPresence]();
+    let normalized = if options.has_presence {
+        match parse_presence_fields(
+            in options.source.as_slice(),
+            max_source_bytes,
+            max_fields,
+            true
+        ) {
+            Option::Some(value) => {
+                presences.extend(in value.fields.as_slice());
+                value.normalized
+            },
+            Option::None => return Option::None,
+        }
+    } else {
+        options.source
+    };
+    let message = match parse_message(in normalized.as_slice()) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    let editions = message.syntax == Syntax::Editions || message.syntax == Syntax::Editions2024;
+    if message.syntax == Syntax::Fragment
+        || (!editions
+            && (options.file_feature != Option::None || options.message_feature != Option::None))
+    {
         return Option::None;
     }
+    let mut default_packed = message.syntax != Syntax::Proto2;
+    match options.file_feature {
+        Option::Some(value) => default_packed = value,
+        Option::None => {}
+    }
+    match options.message_feature {
+        Option::Some(value) => default_packed = value,
+        Option::None => {}
+    }
+    let fields = match compile_dynamic_schema(
+        in normalized.as_slice(),
+        max_source_bytes,
+        max_fields
+    ) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    let mut flags = ChunkSeq::new[bool]();
+    let mut used: u64 = 0;
+    for field in fields.as_slice() {
+        let packable = field.repeated && match field.kind {
+            DynamicKind::Scalar(_) => true,
+            DynamicKind::Text | DynamicKind::Bytes => false,
+        };
+        let mut packed = packable && default_packed;
+        for override in options.overrides.as_slice() {
+            if override.number == field.number {
+                if !packable || override.feature != editions {
+                    return Option::None;
+                }
+                packed = override.packed;
+                used = wrapping_add(used, 1);
+                break;
+            }
+        }
+        flags.push(packed);
+    }
+    if used != options.overrides.len() {
+        return Option::None;
+    }
+    Option::Some(PackingLayout {
+        normalized: normalized,
+        fields: fields,
+        packed: flags,
+        presences: presences
+    })
+}
+
+// Derive the encoding for the existing single-field uint64 emitter.
+pub fn compile_schema(in source: Slice[u8], max_source_bytes: u64) -> Option[RepeatedU64Schema] {
+    let layout = match compile_packing(in source, max_source_bytes, 1, false) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    let message = match parse_message(in layout.normalized.as_slice()) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
     let field = match message.fields.try_get(0) {
         Option::Some(value) => value,
         Option::None => return Option::None,
     };
     if !field.repeated
-        || !is_uint64(in normalized.source.as_slice(), field.type_start, field.type_end)
+        || !is_uint64(in layout.normalized.as_slice(), field.type_start, field.type_end)
     {
         return Option::None;
     }
-    let encoding = match message.syntax {
-        Syntax::Proto2 => RepeatedEncoding::UnpackedValues,
-        Syntax::Proto3 | Syntax::Editions | Syntax::Editions2024 => RepeatedEncoding::PackedValues,
-        Syntax::Fragment => return Option::None,
-    };
-    if (normalized.file_feature != Option::None || normalized.message_feature != Option::None)
-        && message.syntax != Syntax::Editions
-        && message.syntax != Syntax::Editions2024
-    {
-        return Option::None;
-    }
-    let encoding = match normalized.file_feature {
-        Option::Some(value) => if value {
-            RepeatedEncoding::PackedValues
-        } else {
-            RepeatedEncoding::UnpackedValues
-        },
-        Option::None => encoding,
-    };
-    let encoding = match normalized.message_feature {
-        Option::Some(value) => if value {
-            RepeatedEncoding::PackedValues
-        } else {
-            RepeatedEncoding::UnpackedValues
-        },
-        Option::None => encoding,
-    };
-    let encoding = match normalized.packed {
-        Option::Some(value) => {
-            if (normalized.feature
-                && message.syntax != Syntax::Editions
-                && message.syntax != Syntax::Editions2024)
-                || (!normalized.feature
-                    && message.syntax != Syntax::Proto2
-                    && message.syntax != Syntax::Proto3)
-            {
-                return Option::None;
-            }
-            if value {
-                RepeatedEncoding::PackedValues
-            } else {
-                RepeatedEncoding::UnpackedValues
-            }
-        },
-        Option::None => encoding,
+    let encoding = if layout.packed.try_get(0) == Option::Some(true) {
+        RepeatedEncoding::PackedValues
+    } else {
+        RepeatedEncoding::UnpackedValues
     };
     Option::Some(RepeatedU64Schema {
         number: field.number,
@@ -352,7 +481,7 @@ pub fn compile_schema(in source: Slice[u8], max_source_bytes: u64) -> Option[Rep
         name_start: field.name_start,
         name_end: field.name_end,
         message_start: message.name_start,
-        message_end: message.name_end
+        message_end: message.name_end,
     })
 }
 
@@ -649,6 +778,37 @@ pub fn encode_u64(
 }
 
 test {
+    fn test_resolves_mixed_layout_in_tag_order() -> bool {
+        let schema = "edition = \"2024\"; option features.field_presence = IMPLICIT; message M { option features.repeated_field_encoding = EXPANDED; repeated sint32 high = 9 [features.repeated_field_encoding = PACKED]; string name = 2 [features.field_presence = EXPLICIT]; repeated fixed32 low = 1; repeated string labels = 3; } option features.repeated_field_encoding = PACKED;";
+        let layout = match compile_repeated_layout(in schema.as_bytes(), 512, 4) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        layout.normalized.len() == schema.len()
+            && layout.fields.len() == 4
+            && layout.presences.len() == 1
+            && layout.packed.try_get(0) == Option::Some(false)
+            && layout.packed.try_get(1) == Option::Some(false)
+            && layout.packed.try_get(2) == Option::Some(false)
+            && layout.packed.try_get(3) == Option::Some(true)
+    }
+
+    fn test_resolves_multiple_legacy_flags_and_rejects_inapplicable_overrides() -> bool {
+        let proto3 = "syntax = \"proto3\"; message M { repeated uint64 a = 1 [packed = false]; repeated fixed32 b = 2 [packed = true]; repeated bool c = 3; }";
+        let singular = "syntax = \"proto3\"; message M { uint64 a = 1 [packed = true]; repeated uint64 b = 2; }";
+        let text = "edition = \"2024\"; message M { repeated string a = 1 [features.repeated_field_encoding = EXPANDED]; }";
+        let presence = "edition = \"2024\"; message M { repeated uint64 a = 1 [features.field_presence = IMPLICIT]; }";
+        let layout = match compile_repeated_layout(in proto3.as_bytes(), 256, 3) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        layout.packed.try_get(0) == Option::Some(false)
+            && layout.packed.try_get(1) == Option::Some(true)
+            && layout.packed.try_get(2) == Option::Some(true)
+            && compile_repeated_layout(in singular.as_bytes(), 256, 3) == Option::None
+            && compile_repeated_layout(in text.as_bytes(), 256, 3) == Option::None
+            && compile_repeated_layout(in presence.as_bytes(), 256, 3) == Option::None
+    }
     fn test_emitted_origin_spans_track_original_schema() -> bool {
         let input = "edition = \"2024\";\noption features.repeated_field_encoding = EXPANDED;\nmessage M {\n repeated uint64 readings = 8 [features.repeated_field_encoding = PACKED];\n}";
         let emitted = match emit_codec_origins(in input.as_bytes(), 256, 4096) {
