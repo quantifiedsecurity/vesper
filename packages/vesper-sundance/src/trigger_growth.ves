@@ -1,0 +1,325 @@
+// Report potential growth in unary trigger pairs. This analysis is advisory.
+// Instantiation and certificate checking still use the original schemas.
+use @vesper/cert::quantified::{Schema, valid_schema};
+const BOUND_VARIABLE: u64 = 0;
+
+pub copy struct TriggerLoop {
+    pub first_axiom: u64,
+    pub second_axiom: u64,
+    pub first_term: u64,
+    pub second_term: u64
+}
+
+pub copy enum TriggerGrowth {
+    NoGrowingTriggerPair,
+    GrowingTriggerPair(TriggerLoop),
+    InvalidTriggerSchema,
+    TriggerAnalysisBudgetExceeded
+}
+
+copy struct Head {
+    symbol: u64,
+    output_sort: u64,
+    input_sort: u64
+}
+
+copy struct Emission {
+    head: Head,
+    term: u64,
+    grows: bool
+}
+
+copy struct TriggerSummary {
+    axiom: u64,
+    trigger: Head,
+    first: u64,
+    after: u64
+}
+
+fn same_head(a: Head, b: Head) -> bool {
+    a.symbol == b.symbol && a.output_sort == b.output_sort && a.input_sort == b.input_sort
+}
+
+fn spend(inout budget: u64, cost: u64) -> bool {
+    if cost > budget {
+        return false;
+    }
+    budget = wrapping_sub(budget, cost);
+    true
+}
+
+fn unary_child(in schema: Schema, term: u64) -> Option[u64] {
+    let start = schema.offsets.try_get(term).unwrap_or(0);
+    let end = schema.offsets.try_get(wrapping_add(term, 1)).unwrap_or(0);
+    if end != wrapping_add(start, 1) {
+        return Option::None;
+    }
+    schema.children.try_get(start)
+}
+
+fn head(in schema: Schema, term: u64, child: u64) -> Head {
+    Head {
+        symbol: schema.symbols.try_get(term).unwrap_or(0),
+        output_sort: schema.sorts.try_get(term).unwrap_or(0),
+        input_sort: schema.sorts.try_get(child).unwrap_or(0)
+    }
+}
+
+fn collect_emissions(
+    in schema: Schema,
+    inout budget: u64,
+    inout emissions: ChunkSeq[Emission]
+) -> bool {
+    let terms = schema.sorts.len();
+    if !spend(inout budget, terms) {
+        return false;
+    }
+    let mut depends = ChunkSeq::new[bool]();
+    depends.push(true);
+    for term in 1..terms {
+        let start = schema.offsets.try_get(term).unwrap_or(0);
+        let end = schema.offsets.try_get(wrapping_add(term, 1)).unwrap_or(0);
+        if !spend(inout budget, wrapping_sub(end, start)) {
+            return false;
+        }
+        let mut uses_variable = false;
+        for edge in start..end {
+            let child = schema.children.try_get(edge).unwrap_or(0);
+            uses_variable = uses_variable || depends.try_get(child).unwrap_or(false);
+        }
+        depends.push(uses_variable);
+    }
+
+    // Visit every subterm of the conclusion once, including shared terms.
+    if !spend(inout budget, terms) {
+        return false;
+    }
+    let mut reachable = ChunkSeq::new[bool]();
+    reachable.resize(terms, false);
+    let goal = wrapping_sub(schema.left.len(), 1);
+    let left = reachable.try_set(schema.left.try_get(goal).unwrap_or(0), true);
+    let right = reachable.try_set(schema.right.try_get(goal).unwrap_or(0), true);
+    let mut term = terms;
+    while term > schema.variables {
+        term = wrapping_sub(term, 1);
+        if !reachable.try_get(term).unwrap_or(false) {
+            continue;
+        }
+        let start = schema.offsets.try_get(term).unwrap_or(0);
+        let end = schema.offsets.try_get(wrapping_add(term, 1)).unwrap_or(0);
+        if !spend(inout budget, wrapping_sub(end, start)) {
+            return false;
+        }
+        for edge in start..end {
+            let child = schema.children.try_get(edge).unwrap_or(0);
+            let marked = reachable.try_set(child, true);
+        }
+        match unary_child(in schema, term) {
+            Option::Some(child) => if depends.try_get(child).unwrap_or(false) {
+                emissions.push(Emission {
+                    head: head(in schema, term, child),
+                    term: term,
+                    grows: child != BOUND_VARIABLE
+                });
+            },
+            Option::None => {},
+        }
+    }
+    true
+}
+
+fn emission(
+    in emissions: ChunkSeq[Emission],
+    summary: TriggerSummary,
+    target: Head,
+    inout budget: u64,
+    inout found: Option[Emission]
+) -> bool {
+    found = Option::None;
+    for i in summary.first..summary.after {
+        if !spend(inout budget, 1) {
+            return false;
+        }
+        let candidate = match emissions.try_get(i) {
+            Option::Some(v) => v,
+            Option::None => continue,
+        };
+        if same_head(candidate.head, target) {
+            found = Option::Some(candidate);
+            if candidate.grows {
+                break;
+            }
+        }
+    }
+    true
+}
+
+// Find a cycle of at most two unary triggers in which at least one edge
+// puts the old variable below an application. Each matching substitution
+// then grows the variable term. Whether those instances fire also depends
+// on the premises and the ground model.
+pub fn analyze(in schemas: ChunkSeq[Schema], budget: u64) -> TriggerGrowth {
+    let mut remaining = budget;
+    let mut summaries = ChunkSeq::new[TriggerSummary]();
+    let mut emissions = ChunkSeq::new[Emission]();
+    let mut axiom = 0u64;
+    for schema in schemas {
+        if !spend(inout remaining, schema.sorts.len())
+            || !spend(inout remaining, schema.children.len())
+            || !spend(inout remaining, schema.left.len())
+            || !spend(inout remaining, 1)
+        {
+            return TriggerGrowth::TriggerAnalysisBudgetExceeded;
+        }
+        if !valid_schema(in schema) {
+            return TriggerGrowth::InvalidTriggerSchema;
+        }
+        if schema.variables == 1
+            && unary_child(in schema, schema.trigger) == Option::Some(BOUND_VARIABLE)
+        {
+            let first = emissions.len();
+            if !collect_emissions(in schema, inout remaining, inout emissions) {
+                return TriggerGrowth::TriggerAnalysisBudgetExceeded;
+            }
+            summaries.push(TriggerSummary {
+                axiom: axiom,
+                trigger: head(in schema, schema.trigger, BOUND_VARIABLE),
+                first: first,
+                after: emissions.len()
+            });
+        }
+        axiom = wrapping_add(axiom, 1);
+    }
+    for i in 0..summaries.len() {
+        let first = match summaries.try_get(i) {
+            Option::Some(v) => v,
+            Option::None => continue,
+        };
+        for j in i..summaries.len() {
+            if !spend(inout remaining, 1) {
+                return TriggerGrowth::TriggerAnalysisBudgetExceeded;
+            }
+            let second = match summaries.try_get(j) {
+                Option::Some(v) => v,
+                Option::None => continue,
+            };
+            let mut forward: Option[Emission] = Option::None;
+            if !emission(in emissions, first, second.trigger, inout remaining, inout forward) {
+                return TriggerGrowth::TriggerAnalysisBudgetExceeded;
+            }
+            let forward = match forward {
+                Option::Some(v) => v,
+                Option::None => continue,
+            };
+            let mut backward: Option[Emission] = Option::None;
+            if !emission(in emissions, second, first.trigger, inout remaining, inout backward) {
+                return TriggerGrowth::TriggerAnalysisBudgetExceeded;
+            }
+            match backward {
+                Option::Some(backward) => if forward.grows || backward.grows {
+                    return TriggerGrowth::GrowingTriggerPair(TriggerLoop {
+                        first_axiom: first.axiom,
+                        second_axiom: second.axiom,
+                        first_term: forward.term,
+                        second_term: backward.term
+                    });
+                },
+                Option::None => {},
+            }
+        }
+    }
+    TriggerGrowth::NoGrowingTriggerPair
+}
+
+test {
+    // In all controls the trigger is t(x), and the conclusion is e(g(x)) = x
+    // or e(x) = x. An unreferenced application must not count as an emission.
+    fn schema(trigger: u64, output: u64, growth: bool, used: bool) -> Schema {
+        let mut symbols = ChunkSeq::new[u64]();
+        symbols.push(0);
+        symbols.push(trigger);
+        symbols.push(9);
+        symbols.push(output);
+        let mut sorts = ChunkSeq::new[u64]();
+        sorts.resize(symbols.len(), 0);
+        let mut offsets = ChunkSeq::new[u64]();
+        offsets.push(0);
+        offsets.push(0);
+        offsets.push(1);
+        offsets.push(2);
+        offsets.push(3);
+        let mut children = ChunkSeq::new[u64]();
+        children.push(0);
+        children.push(0);
+        children.push(if growth { 2 } else { 0 });
+        let mut left = ChunkSeq::new[u64]();
+        left.push(if used { 3 } else { 1 });
+        let mut right = ChunkSeq::new[u64]();
+        right.push(0);
+        Schema {
+            variables: 1,
+            symbols: symbols,
+            sorts: sorts,
+            offsets: offsets,
+            children: children,
+            left: left,
+            right: right,
+            trigger: 1
+        }
+    }
+
+    fn test_a_trigger_directly_grows_its_argument() -> bool {
+        let mut schemas = ChunkSeq::new[Schema]();
+        schemas.push(schema(1, 1, true, true));
+        match analyze(in schemas, 512) {
+            TriggerGrowth::GrowingTriggerPair(witness) =>
+                witness.first_axiom == 0
+                    && witness.second_axiom == 0
+                    && witness.first_term == 3
+                    && witness.second_term == 3,
+            _ => false,
+        }
+    }
+
+    fn test_two_triggers_form_a_growing_pair() -> bool {
+        let mut schemas = ChunkSeq::new[Schema]();
+        schemas.push(schema(1, 2, true, true));
+        schemas.push(schema(2, 1, false, true));
+        match analyze(in schemas, 512) {
+            TriggerGrowth::GrowingTriggerPair(witness) =>
+                witness.first_axiom == 0
+                    && witness.second_axiom == 1
+                    && witness.first_term == 3
+                    && witness.second_term == 3,
+            _ => false,
+        }
+    }
+
+    fn test_stationary_pair_is_clear() -> bool {
+        let mut schemas = ChunkSeq::new[Schema]();
+        schemas.push(schema(1, 2, false, true));
+        schemas.push(schema(2, 1, false, true));
+        match analyze(in schemas, 512) {
+            TriggerGrowth::NoGrowingTriggerPair => true,
+            _ => false,
+        }
+    }
+
+    fn test_unused_terms_do_not_create_growth() -> bool {
+        let mut schemas = ChunkSeq::new[Schema]();
+        schemas.push(schema(1, 1, true, false));
+        match analyze(in schemas, 512) {
+            TriggerGrowth::NoGrowingTriggerPair => true,
+            _ => false,
+        }
+    }
+
+    fn test_budget_is_reported_separately() -> bool {
+        let mut schemas = ChunkSeq::new[Schema]();
+        schemas.push(schema(1, 1, true, true));
+        match analyze(in schemas, 1) {
+            TriggerGrowth::TriggerAnalysisBudgetExceeded => true,
+            _ => false,
+        }
+    }
+}

@@ -5,12 +5,14 @@ use @vesper/cert::quantified::{Schema, Instance, valid_schema, valid_terms, chec
 use @vesper/cert::theory::{Terms, Refutation};
 use self::cdcl::{Session, begin, solve, assume_batch_member, SAT, UNSAT};
 use self::dpll::LITERAL_RADIX;
+use self::trigger_growth::{TriggerGrowth, analyze};
 
 use @vesper-std/collections::flat_table::{FlatTable, flat_table_new};
 const NO_TERM: u64 = 18446744073709551615;
 const MAX_INDEXED_TERMS: u64 = 262144;
 const SORT_MIX: u64 = 0x9e3779b97f4a7c15;
 const SYMBOL_MIX: u64 = 0xbf58476d1ce4e5b9;
+const MULTIPLICATIVE_INSTANCES: u64 = 5;
 copy struct Bucket {
     first: u64,
     last: u64
@@ -94,6 +96,33 @@ fn next_term(in index: GroundIndex, at: u64, reverse: bool) -> u64 {
 pub struct Witness {
     pub instances: ChunkSeq[Instance],
     pub proof: Refutation
+}
+pub struct QuantifierResult {
+    pub witness: Option[Witness],
+    pub trigger_growth: TriggerGrowth,
+    pub multiplicative_term: Option[u64]
+}
+struct MatchCounts {
+    enabled: bool,
+    counts: FlatTable[u64, u64],
+    multiplicative: Option[u64]
+}
+fn match_counts(enabled: bool) -> MatchCounts {
+    MatchCounts {
+        enabled: enabled,
+        counts: flat_table_new[u64, u64](),
+        multiplicative: Option::None
+    }
+}
+fn count_match(inout matches: MatchCounts, term: u64) {
+    if !matches.enabled || matches.multiplicative != Option::None {
+        return;
+    }
+    let count = wrapping_add(matches.counts.get(term).unwrap_or(0), 1);
+    let old = matches.counts.insert(term, count);
+    if count > MULTIPLICATIVE_INSTANCES {
+        matches.multiplicative = Option::Some(term);
+    }
 }
 
 fn at(in xs: ChunkSeq[u64], i: u64) -> u64 {
@@ -282,6 +311,7 @@ fn add_instances(
     inout remaining: u64,
     inout session: Session,
     inout instances: ChunkSeq[Instance],
+    inout matches: MatchCounts,
     limit: u64,
     batch_size: u64,
     reverse: bool
@@ -341,6 +371,7 @@ fn add_instances(
                             return false;
                         }
                         instances.push(sink instance);
+                        count_match(inout matches, g);
                         if instances.len() >= limit
                             || wrapping_sub(instances.len(), start) >= batch_size
                         {
@@ -390,6 +421,70 @@ pub fn refute_scheduled(
     search_budget: u64,
     batch_size: u64,
     reverse: bool
+) -> Option[Witness] {
+    let mut matches = match_counts(false);
+    refute_tracking(
+        in input,
+        in offsets,
+        in t,
+        in sorts,
+        in axioms,
+        instance_limit,
+        match_budget,
+        search_budget,
+        batch_size,
+        reverse,
+        inout matches
+    )
+}
+
+// Diagnose trigger shapes and count admitted instances independently of
+// the certificate. Warnings are returned alongside successful refutations.
+pub fn refute_diagnosed(
+    in input: ChunkSeq[u64],
+    in offsets: ChunkSeq[u64],
+    in t: Terms,
+    in sorts: ChunkSeq[u64],
+    in axioms: ChunkSeq[Schema],
+    instance_limit: u64,
+    match_budget: u64,
+    search_budget: u64,
+    analysis_budget: u64
+) -> QuantifierResult {
+    let trigger_growth = analyze(in axioms, analysis_budget);
+    let mut matches = match_counts(true);
+    let witness = refute_tracking(
+        in input,
+        in offsets,
+        in t,
+        in sorts,
+        in axioms,
+        instance_limit,
+        match_budget,
+        search_budget,
+        DEFAULT_BATCH_SIZE,
+        false,
+        inout matches
+    );
+    QuantifierResult {
+        witness: witness,
+        trigger_growth: trigger_growth,
+        multiplicative_term: matches.multiplicative
+    }
+}
+
+fn refute_tracking(
+    in input: ChunkSeq[u64],
+    in offsets: ChunkSeq[u64],
+    in t: Terms,
+    in sorts: ChunkSeq[u64],
+    in axioms: ChunkSeq[Schema],
+    instance_limit: u64,
+    match_budget: u64,
+    search_budget: u64,
+    batch_size: u64,
+    reverse: bool,
+    inout matches: MatchCounts
 ) -> Option[Witness] {
     if batch_size == 0 || !valid_terms(in t, in sorts) {
         return Option::None;
@@ -446,6 +541,7 @@ pub fn refute_scheduled(
             inout remaining,
             inout session,
             inout instances,
+            inout matches,
             instance_limit,
             batch_size,
             reverse
@@ -619,6 +715,62 @@ test {
         refute(in one(3), in ends, in t, in sorts, in axioms, 1, 0, 128) == Option::None
             && refute(in one(2), in ends, in t, in sorts, in axioms, 1, 128, 128) == Option::None
     }
+
+    fn test_multiplicative_warning_preserves_a_checked_refutation() -> bool {
+        let mut t = terms();
+        t.atom_left.clear();
+        t.atom_right.clear();
+        let mut sorts = two(1, 1);
+        let mut axioms = ChunkSeq::new[Schema]();
+        let mut input = ChunkSeq::new[u64]();
+        let mut ends = one(0);
+        for i in 0..6 {
+            let constant = wrapping_add(30, i);
+            let term = t.symbols.len();
+            t.symbols.push(constant);
+            t.offsets.push(1);
+            sorts.push(1);
+            t.atom_left.push(1);
+            t.atom_right.push(term);
+            let mut axiom = universal();
+            axiom.symbols.push(constant);
+            axiom.offsets.push(1);
+            axiom.sorts.push(1);
+            axiom.right = one(2);
+            axioms.push(sink axiom);
+            input.push(wrapping_add(wrapping_mul(wrapping_add(i, 1), LITERAL_RADIX), 1));
+            ends.push(input.len());
+        }
+        let result = refute_diagnosed(
+            in input,
+            in ends,
+            in t,
+            in sorts,
+            in axioms,
+            6,
+            4096,
+            256,
+            512
+        );
+        if result.multiplicative_term != Option::Some(1) {
+            return false;
+        }
+        match result.witness {
+            Option::Some(v) =>
+                v.instances.len() == 6
+                    && check(
+                        in input,
+                        in ends,
+                        in t,
+                        in sorts,
+                        in axioms,
+                        in v.instances,
+                        in v.proof
+                    ),
+            Option::None => false,
+        }
+    }
+
     fn test_batched_trigger_orders_replay_against_one_vc() -> bool {
         let mut t = terms();
         t.symbols.push(11);
