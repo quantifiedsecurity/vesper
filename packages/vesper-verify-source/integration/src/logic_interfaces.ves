@@ -1,27 +1,32 @@
-use @vesper/verify-source::boolean_contract::{checked_exports, file_report, Export};
-use @vesper/verify-source::logic_interface::{imports, declaration, assemble, original};
+use @vesper/verify-source::boolean_contract::{checked_exports, file_report, LogicExport};
+use @vesper/verify-source::logic_interface::{Linked, imports, declaration, assemble, original};
 use @vesper/coma::contract::{VERIFIED, REFUTED, INVALID};
 const BUDGET: u64 = 1024;
 const PRODUCER: Str = "@logic(closed) fn hidden(x:bool)->bool {!x} @logic(open) pub fn invert(x:bool)->bool {hidden(x)}";
-fn consume(in source: Str, status: u64) -> bool {
-    let exports = match checked_exports(in PRODUCER, BUDGET) {
+const ORDER_PRODUCER: Str = "@logic(open) pub fn sorted(in s:Seq[u64])->bool {forall(|i:Int,j:Int| #[trigger(s[i],s[j])] (0<=i && i<j && j<s.len()) ==> s[i]<=s[j])}";
+const INTEGER_ORDER_PRODUCER: Str = "@logic(open) pub fn sorted(in s:Seq[Int])->bool {forall(|i:Int,j:Int| #[trigger(s[i],s[j])] (0<=i && i<j && j<s.len()) ==> s[i]<=s[j])}";
+fn link_one(in producer: Str, in source: Str) -> Option[Linked] {
+    let exports = match checked_exports(in producer, BUDGET) {
         Option::Some(v) => v,
-        Option::None => return false,
+        Option::None => return Option::None,
     };
     let uses = match imports(in source.as_bytes(), in "lib.ves".as_bytes()) {
         Option::Some(v) => v,
-        Option::None => return false,
+        Option::None => return Option::None,
     };
     let mut definitions = ChunkSeq::new[u8]();
     match uses.bindings.try_get(0) {
         Option::Some(b) => match exports.try_get(0) {
             Option::Some(v) =>
                 declaration(in v, in b.alias.as_str(), in "digest", b.reexport, inout definitions),
-            Option::None => return false,
+            Option::None => return Option::None,
         },
-        Option::None => return false,
+        Option::None => return Option::None,
     }
-    let module = match assemble(in source.as_bytes(), in uses, in definitions.as_slice()) {
+    assemble(in source.as_bytes(), in uses, in definitions.as_slice())
+}
+fn consume(in source: Str, status: u64) -> bool {
+    let module = match link_one(in PRODUCER, in source) {
         Option::Some(v) => v,
         Option::None => return false,
     };
@@ -42,7 +47,9 @@ test {
         let src = "@logic(open) fn private()->bool{true} @logic(closed) pub fn hidden()->bool{false} @logic pub fn unspecified()->bool{true} @logic(open) pub fn visible()->bool{true}";
         match checked_exports(in src, BUDGET) {
             Option::Some(v) => v.len() == 1 && match v.try_get(0) {
-                Option::Some(d) => d.name.as_bytes().eq(in "visible".as_bytes()) && d.table == 1,
+                Option::Some(d) =>
+                    d.name.as_bytes().eq(in "visible".as_bytes())
+                        && d.definition == LogicExport::FiniteBooleanLogic(0, 1),
                 Option::None => false,
             },
             Option::None => false,
@@ -55,6 +62,43 @@ test {
         ) {
             Option::None => true,
             Option::Some(_) => false,
+        }
+    }
+    fn test_imported_order_law_preserves_word_sequence_type() -> bool {
+        let source = "use @acme/laws::sorted as ordered; @proof fn prefix(s:Seq[u64],k:Int) requires ordered(s) && 0<=k && k<=s.len() ensures ordered(s.subseq(0,k)) {}";
+        match link_one(in ORDER_PRODUCER, in source) {
+            Option::Some(v) => file_report(in v.source.as_str(), BUDGET).status == VERIFIED,
+            Option::None => false,
+        }
+    }
+    fn test_imported_order_law_preserves_integer_sequence_type() -> bool {
+        let source = "use @acme/laws::sorted as ordered; @proof fn first(s:Seq[Int]) requires ordered(s) && s.len()>1 ensures s[0]<=s[1] {}";
+        match link_one(in INTEGER_ORDER_PRODUCER, in source) {
+            Option::Some(v) => file_report(in v.source.as_str(), BUDGET).status == VERIFIED,
+            Option::None => false,
+        }
+    }
+    fn test_imported_order_law_does_not_change_element_type() -> bool {
+        let source = "use @acme/laws::sorted as ordered; @proof fn first(s:Seq[Int]) requires ordered(s) && s.len()>1 ensures s[0]<=s[1] {}";
+        match link_one(in ORDER_PRODUCER, in source) {
+            Option::Some(v) => file_report(in v.source.as_str(), BUDGET).status == INVALID,
+            Option::None => false,
+        }
+    }
+    fn test_reexport_keeps_order_law() -> bool {
+        let source = "pub use @acme/laws::sorted as ordered;";
+        let module = match link_one(in ORDER_PRODUCER, in source) {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
+        match checked_exports(in module.source.as_str(), BUDGET) {
+            Option::Some(exports) => exports.len() == 1 && match exports.try_get(0) {
+                Option::Some(v) =>
+                    v.name.as_bytes().eq(in "ordered".as_bytes())
+                        && v.definition == LogicExport::OrderedSequenceLogic(true),
+                Option::None => false,
+            },
+            Option::None => false,
         }
     }
     fn test_alias() -> bool {
