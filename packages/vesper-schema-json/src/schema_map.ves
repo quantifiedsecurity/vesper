@@ -1,4 +1,5 @@
 use self::schema_origins::{MappedRecord, valid_guest_path};
+use self::{valid_pointer_fragment};
 
 // VSJM/1 is distinct from the Protobuf-specific VSMP/1 format. Its records
 // contain generated start/length, source line/byte-column and a JSON Pointer.
@@ -8,8 +9,6 @@ const VARINT_CONTINUATION: u8 = 128;
 const VARINT_BITS: u32 = 7;
 const VARINT_LAST_INDEX: u64 = 9;
 const VARINT_LAST_MAX: u8 = 1;
-const HASH: u8 = 35;
-const SLASH: u8 = 47;
 
 pub copy struct Entry {
     pub generated_start: u64,
@@ -83,11 +82,6 @@ fn read_integer(in bytes: Slice[u8], inout pos: u64) -> Option[u64] {
     }
 }
 
-fn pointer(in value: Slice[u8]) -> bool {
-    value.try_get(0) == Option::Some(HASH)
-        && (value.len() == 1 || value.try_get(1) == Option::Some(SLASH))
-}
-
 // Serializes origins produced by emit_mapped_record. Decoding validates the
 // entire map; neither operation authenticates it against an input document.
 pub fn encode(in mapped: MappedRecord, max_bytes: u64) -> Option[ChunkSeq[u8]] {
@@ -115,7 +109,8 @@ pub fn encode(in mapped: MappedRecord, max_bytes: u64) -> Option[ChunkSeq[u8]] {
             return Option::None;
         }
         let length = wrapping_sub(origin.pointer_end, origin.pointer_start);
-        if !pointer(in mapped.pointers[origin.pointer_start..origin.pointer_end])
+        if length > wrapping_sub(max_bytes, output.len())
+            || !valid_pointer_fragment(in mapped.pointers[origin.pointer_start..origin.pointer_end])
             || !integer(inout output, origin.generated_start, max_bytes)
             || !integer(
                 inout output,
@@ -207,7 +202,7 @@ pub fn decode(
         }
         let end = wrapping_add(start, length);
         let pointer_end = wrapping_add(pos, pointer_len);
-        if !pointer(in bytes[pos..pointer_end]) {
+        if !valid_pointer_fragment(in bytes[pos..pointer_end]) {
             return Option::None;
         }
         entries.push(Entry {
@@ -256,10 +251,10 @@ test {
     }
 
     fn test_map_round_trip_and_navigation() -> bool {
-        let schema = "{\n\"type\":\"object\",\n\"properties\":{\"ok\":{\"type\":\"boolean\"}}}";
+        let schema = "{\"Item\":{\n\"type\":\"object\",\n\"properties\":{\"ok\":{\"type\":\"boolean\"}}}}";
         let record = match emit_mapped_record(
             in schema.as_bytes(),
-            in "#".as_bytes(),
+            in "#%2FItem".as_bytes(),
             in "/in/schema.json".as_bytes(),
             in "Item".as_bytes(),
             budget(),
@@ -285,7 +280,8 @@ test {
             Option::None => return false,
         };
         field.source_line == 3
-            && bytes[field.pointer_start..field.pointer_end].eq(in "#/properties/ok".as_bytes())
+            && bytes[field.pointer_start..field.pointer_end]
+                .eq(in "#%2FItem/properties/ok".as_bytes())
             && find(in decoded, field.generated_start) == Option::Some(field)
             && find(in decoded, field.generated_end) == Option::None
     }
@@ -328,5 +324,12 @@ test {
         let unsafe_path = "VSJM\x01\x08/in/../x\x01\x00\x01\x01\x01\x01#";
         decode(in noncanonical.as_bytes(), 1, 128, 1) == Option::None
             && decode(in unsafe_path.as_bytes(), 1, 128, 1) == Option::None
+    }
+
+    fn test_rejects_malformed_pointer_fragments() -> bool {
+        let bad_percent = "VSJM\x01\x05/in/a\x01\x00\x01\x01\x01\x04#%2x";
+        let bad_tilde = "VSJM\x01\x05/in/a\x01\x00\x01\x01\x01\x04#/~2";
+        decode(in bad_percent.as_bytes(), 1, 128, 1) == Option::None
+            && decode(in bad_tilde.as_bytes(), 1, 128, 1) == Option::None
     }
 }
