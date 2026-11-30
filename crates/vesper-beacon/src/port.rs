@@ -29,6 +29,8 @@ pub struct HistogramStats {
     pub sum_hi: u64,
     pub min: u64,
     pub max: u64,
+    pub buckets: [u64; crate::HISTOGRAM_BINS],
+    pub exemplars: [u64; crate::HISTOGRAM_BINS],
 }
 
 #[allow(dead_code)]

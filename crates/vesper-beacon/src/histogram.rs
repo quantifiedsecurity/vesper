@@ -28,22 +28,20 @@ impl BinRange {
 #[cfg(feature = "vesper-port")]
 #[derive(Debug)]
 pub struct FastLogHistogram {
-    buckets: [u64; HISTOGRAM_BINS],
-    exemplars: [u64; HISTOGRAM_BINS],
     stats: crate::port::repr::HistogramStats,
 }
 #[cfg(feature = "vesper-port")]
 impl Default for FastLogHistogram {
     fn default() -> Self {
         Self {
-            buckets: [0; HISTOGRAM_BINS],
-            exemplars: [0; HISTOGRAM_BINS],
             stats: crate::port::repr::HistogramStats {
                 total_count: 0,
                 sum_lo: 0,
                 sum_hi: 0,
                 min: u64::MAX,
                 max: 0,
+                buckets: [0; HISTOGRAM_BINS],
+                exemplars: [0; HISTOGRAM_BINS],
             },
         }
     }
@@ -63,13 +61,7 @@ impl FastLogHistogram {
         value: u64,
         span_id: core::num::NonZeroU64,
     ) -> Result<(), HistogramError> {
-        crate::port::histogram_record(
-            &mut self.buckets,
-            &mut self.exemplars,
-            &mut self.stats,
-            value,
-            span_id.get(),
-        )
+        crate::port::histogram_record(&mut self.stats, value, span_id.get())
     }
     /// Exact sum of all recorded values.
     pub const fn sum(&self) -> u128 {
@@ -95,10 +87,11 @@ impl FastLogHistogram {
         self.stats.total_count
     }
     pub fn count(&self, index: usize) -> Option<u64> {
-        self.buckets.get(index).copied()
+        self.stats.buckets.get(index).copied()
     }
     pub fn exemplar(&self, index: usize) -> Option<core::num::NonZeroU64> {
-        self.exemplars
+        self.stats
+            .exemplars
             .get(index)
             .copied()
             .and_then(core::num::NonZeroU64::new)
@@ -299,7 +292,7 @@ mod port_tests {
         assert_eq!(h.count(0), Some(0));
         assert_eq!(h.exemplar(0), None);
         h.stats.total_count = 0;
-        h.buckets[1] = u64::MAX;
+        h.stats.buckets[1] = u64::MAX;
         assert_eq!(
             h.record_with_exemplar(1, id),
             Err(HistogramError::BinOverflow { index: 1 })

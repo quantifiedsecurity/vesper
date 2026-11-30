@@ -78,16 +78,18 @@ impl Abi for crate::port::HistogramError {
 }
 
 impl Abi for crate::port::HistogramStats {
-    const WORDS: usize = 5;
+    const WORDS: usize = 997;
     fn put(&self, out: &mut [u64]) {
         Abi::put(&self.total_count, &mut out[0..]);
         Abi::put(&self.sum_lo, &mut out[1..]);
         Abi::put(&self.sum_hi, &mut out[2..]);
         Abi::put(&self.min, &mut out[3..]);
         Abi::put(&self.max, &mut out[4..]);
+        Abi::put(&self.buckets, &mut out[5..]);
+        Abi::put(&self.exemplars, &mut out[501..]);
     }
     fn get(words: &[u64]) -> Self {
-        crate::port::HistogramStats { total_count: Abi::get(&words[0..]), sum_lo: Abi::get(&words[1..]), sum_hi: Abi::get(&words[2..]), min: Abi::get(&words[3..]), max: Abi::get(&words[4..]) }
+        crate::port::HistogramStats { total_count: Abi::get(&words[0..]), sum_lo: Abi::get(&words[1..]), sum_hi: Abi::get(&words[2..]), min: Abi::get(&words[3..]), max: Abi::get(&words[4..]), buckets: Abi::get(&words[5..]), exemplars: Abi::get(&words[501..]) }
     }
 }
 
@@ -274,7 +276,7 @@ pub mod repr {
         pub max: u64,
     }
 
-    /// Mirror of the Vesper copy struct `HistogramStats` (5 words).
+    /// Mirror of the Vesper copy struct `HistogramStats` (997 words).
     #[repr(C)]
     #[derive(Clone, Copy, Debug, PartialEq)]
     pub struct HistogramStats {
@@ -283,6 +285,8 @@ pub mod repr {
         pub sum_hi: u64,
         pub min: u64,
         pub max: u64,
+        pub buckets: [u64; 496],
+        pub exemplars: [u64; 496],
     }
 
     /// Mirror of the Vesper copy struct `OpenSpan` (9 words).
@@ -406,25 +410,27 @@ impl repr::ExpState {
 
 // The mirror of `HistogramStats` has exactly the Vesper layout.
 const _: () = {
-    assert!(core::mem::size_of::<repr::HistogramStats>() == 5 * 8);
+    assert!(core::mem::size_of::<repr::HistogramStats>() == 997 * 8);
     assert!(core::mem::align_of::<repr::HistogramStats>() == 8);
     assert!(core::mem::offset_of!(repr::HistogramStats, total_count) == 0 * 8);
     assert!(core::mem::offset_of!(repr::HistogramStats, sum_lo) == 1 * 8);
     assert!(core::mem::offset_of!(repr::HistogramStats, sum_hi) == 2 * 8);
     assert!(core::mem::offset_of!(repr::HistogramStats, min) == 3 * 8);
     assert!(core::mem::offset_of!(repr::HistogramStats, max) == 4 * 8);
+    assert!(core::mem::offset_of!(repr::HistogramStats, buckets) == 5 * 8);
+    assert!(core::mem::offset_of!(repr::HistogramStats, exemplars) == 501 * 8);
 };
 
-// SAFETY: `repr::HistogramStats` is `#[repr(C)]`, 5 words, eight-byte aligned
+// SAFETY: `repr::HistogramStats` is `#[repr(C)]`, 997 words, eight-byte aligned
 // (asserted above), and every field is a word cell or a mirror.
 unsafe impl vesper_port_abi::Mirror for repr::HistogramStats {
-    const WORDS: usize = 5;
+    const WORDS: usize = 997;
 }
 
 impl repr::HistogramStats {
     /// The mirror of a Rust value.
     pub fn from_value(value: &crate::port::HistogramStats) -> Self {
-        let mut words = [0u64; 5];
+        let mut words = [0u64; 997];
         Abi::put(value, &mut words);
         vesper_port_abi::mirror_from_words(&words)
     }
@@ -596,7 +602,7 @@ const _: () = assert!(<crate::port::BinRange as Abi>::WORDS == 2);
 const _: () = assert!(<crate::port::ExpState as Abi>::WORDS == 9);
 const _: () = assert!(<crate::port::FinishError as Abi>::WORDS == 1);
 const _: () = assert!(<crate::port::HistogramError as Abi>::WORDS == 2);
-const _: () = assert!(<crate::port::HistogramStats as Abi>::WORDS == 5);
+const _: () = assert!(<crate::port::HistogramStats as Abi>::WORDS == 997);
 const _: () = assert!(<crate::port::OpenSpan as Abi>::WORDS == 9);
 const _: () = assert!(<crate::port::PoolState as Abi>::WORDS == 4);
 const _: () = assert!(<crate::port::RingState as Abi>::WORDS == 2);
@@ -618,7 +624,7 @@ unsafe extern "C" {
     fn vesper_beacon_exp_bucket_index(v: i64, scale: i64, fail: *mut u64) -> i64;
     fn vesper_beacon_exp_record(counts: *mut u64, st: *mut u64, value: i64, fail: *mut u64) -> i64;
     fn vesper_beacon_format_traceparent(context: *mut u64, out: *mut u64) -> i64;
-    fn vesper_beacon_histogram_record(buckets: *mut u64, exemplars: *mut u64, stats: *mut u64, value: i64, span_id: i64, fail: *mut u64) -> i64;
+    fn vesper_beacon_histogram_record(stats: *mut u64, value: i64, span_id: i64, fail: *mut u64) -> i64;
     fn vesper_beacon_parse_traceparent_55(result: *mut u64, raw: *mut u64, fail: *mut u64) -> i64;
     fn vesper_beacon_pool_new(result: *mut u64, trace_hi: i64, trace_lo: i64, first_span_id: i64, flags: i64, fail: *mut u64) -> i64;
     fn vesper_beacon_pool_start_span(result: *mut u64, pool: *mut u64, occupied: *mut u64, parent: *mut u64, schema: *mut u64, start_unix_ns: i64, start_mono_ns: i64, fail: *mut u64) -> i64;
@@ -706,12 +712,12 @@ pub fn format_traceparent(context: &repr::SpanContext, out: &mut [u8]) -> () {
 }
 
 /// Calls `histogram_record` of the Vesper library `beacon` (`vesper_beacon_histogram_record`).
-pub fn histogram_record(buckets: &mut [u64], exemplars: &mut [u64], stats: &mut repr::HistogramStats, value: u64, span_id: u64) -> Result<(), crate::port::HistogramError> {
+pub fn histogram_record(stats: &mut repr::HistogramStats, value: u64, span_id: u64) -> Result<(), crate::port::HistogramError> {
     let mut fail = [0u64; 3];
     // SAFETY: `vesper_beacon_histogram_record` has exactly this signature in the export ABI; every
     // pointer is a live, writable buffer of the size the ABI requires, and
     // every handle passed is owned or borrowed as its mode requires.
-    let raw = vesper_port_abi::with_slice_mut(buckets, |view_buckets| vesper_port_abi::with_slice_mut(exemplars, |view_exemplars| unsafe { vesper_beacon_histogram_record(view_buckets, view_exemplars, (stats as *mut repr::HistogramStats).cast::<u64>(), value as i64, span_id as i64, fail.as_mut_ptr()) }));
+    let raw = unsafe { vesper_beacon_histogram_record((stats as *mut repr::HistogramStats).cast::<u64>(), value as i64, span_id as i64, fail.as_mut_ptr()) };
     match fail[0] {
         0 => Ok({ let _ = raw; }),
         1 => Err(<crate::port::HistogramError as Abi>::get(&fail[1..])),

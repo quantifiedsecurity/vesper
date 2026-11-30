@@ -35,14 +35,17 @@ copy struct BinRange {
     upper: u64
 }
 
-// FastLogHistogram's scalar state; the 496 counters and exemplars are two
-// `[u64; 496]` arrays (exemplar 0 means none: IDs are nonzero).
+// FastLogHistogram's whole state, lent in place as one mirror: the scalars,
+// then the 496 counters and exemplars (exemplar 0 means none: IDs are
+// nonzero).
 copy struct HistogramStats {
     total_count: u64,
     sum_lo: u64,
     sum_hi: u64,
     min: u64,
-    max: u64
+    max: u64,
+    buckets: [u64; 496],
+    exemplars: [u64; 496]
 }
 
 // ExponentialHistogram's scalar state; the counts are a `[u64; 160]` array.
@@ -258,36 +261,37 @@ pub fn bin_range(index: usize) -> Option[BinRange] eff [Fail[ArithOverflow]] {
 }
 
 pub fn histogram_record(
-    inout buckets: Slice[u64],
-    inout exemplars: Slice[u64],
     inout stats: HistogramStats,
     value: u64,
     span_id: u64
 ) eff [Fail[HistogramError]] {
     let index = bucket_index(value);
-    let i = widen_u64(index);
-    let count = slot_u64(buckets, i);
-    if count == MAX_U64 {
-        Fail::raise(HistogramError::BinOverflow { index: index });
-    }
-    if stats.total_count == MAX_U64 {
-        Fail::raise(HistogramError::TotalOverflow);
-    }
-    buckets.try_set(i, wrapping_add(count, 1));
-    exemplars.try_set(i, span_id);
-    stats.total_count = wrapping_add(stats.total_count, 1);
-    // At most u64::MAX observations of at most u64::MAX each: the 128-bit
-    // sum cannot overflow.
-    let lo = wrapping_add(stats.sum_lo, value);
-    if lo < value {
-        stats.sum_hi = wrapping_add(stats.sum_hi, 1);
-    }
-    stats.sum_lo = lo;
-    if value < stats.min {
-        stats.min = value;
-    }
-    if value > stats.max {
-        stats.max = value;
+    // Every bin index is below 496; the comparison proves the array
+    // accesses in range.
+    if index < 496 {
+        let count = stats.buckets[index];
+        if count == MAX_U64 {
+            Fail::raise(HistogramError::BinOverflow { index: index });
+        }
+        if stats.total_count == MAX_U64 {
+            Fail::raise(HistogramError::TotalOverflow);
+        }
+        stats.buckets[index] = wrapping_add(count, 1);
+        stats.exemplars[index] = span_id;
+        stats.total_count = wrapping_add(stats.total_count, 1);
+        // At most u64::MAX observations of at most u64::MAX each: the
+        // 128-bit sum cannot overflow.
+        let lo = wrapping_add(stats.sum_lo, value);
+        if lo < value {
+            stats.sum_hi = wrapping_add(stats.sum_hi, 1);
+        }
+        stats.sum_lo = lo;
+        if value < stats.min {
+            stats.min = value;
+        }
+        if value > stats.max {
+            stats.max = value;
+        }
     }
 }
 
