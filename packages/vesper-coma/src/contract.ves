@@ -1,0 +1,102 @@
+// Propositional contract admission. The caller is responsible for supplying
+// the correctness formula for the function body; this module does not lower
+// source programs, infer state transitions, or prove termination.
+use self::{NOT, IMPLIES, negate_to_cnf};
+use self::discharge::{discharge, find_counterexample, PROVED, COUNTEREXAMPLE};
+use @vesper/sundance::dpll::SAT;
+
+pub const UNKNOWN: u64 = 0;
+pub const INVALID: u64 = 1;
+pub const VERIFIED: u64 = 2;
+pub const VACUOUS: u64 = 3;
+pub const REFUTED: u64 = 4;
+
+fn copy(in xs: ChunkSeq[u64]) -> ChunkSeq[u64] {
+    let mut result = ChunkSeq::new[u64]();
+    result.extend(in xs.as_slice());
+    result
+}
+
+// Requires a concrete model of `pre` before reporting VERIFIED. If no model
+// is found, VACUOUS is reported only if the negation of `pre` is proven by a
+// checked certificate; resource exhaustion otherwise yields UNKNOWN.
+pub fn check(
+    in tags: ChunkSeq[u64],
+    in a: ChunkSeq[u64],
+    in b: ChunkSeq[u64],
+    pre: u64,
+    correctness: u64,
+    budget: u64
+) -> u64 {
+    if tags.len() != a.len()
+        || tags.len() != b.len()
+        || pre >= tags.len()
+        || correctness >= tags.len()
+    {
+        return INVALID;
+    }
+    match negate_to_cnf(in tags, in a, in b, pre) {
+        Option::Some(cnf) => {},
+        Option::None => return INVALID,
+    }
+    let mut work_tags = copy(in tags);
+    let mut work_a = copy(in a);
+    let mut work_b = copy(in b);
+    let negated_pre = work_tags.len();
+    work_tags.push(NOT);
+    work_a.push(pre);
+    work_b.push(0);
+    let witness = find_counterexample(in work_tags, in work_a, in work_b, negated_pre, budget);
+    if witness.status != SAT {
+        let empty = discharge(in work_tags, in work_a, in work_b, negated_pre, budget);
+        if empty.status == PROVED {
+            return VACUOUS;
+        }
+        return UNKNOWN;
+    }
+    let goal = work_tags.len();
+    work_tags.push(IMPLIES);
+    work_a.push(pre);
+    work_b.push(correctness);
+    let result = discharge(in work_tags, in work_a, in work_b, goal, budget);
+    if result.status == PROVED {
+        VERIFIED
+    } else if result.status == COUNTEREXAMPLE {
+        REFUTED
+    } else {
+        UNKNOWN
+    }
+}
+
+test {
+    use self::{ATOM, AND};
+
+    fn test_admission_refutation_and_vacuity() -> bool {
+        let mut tags = ChunkSeq::new[u64]();
+        tags.push(ATOM);
+        tags.push(NOT);
+        tags.push(AND);
+        let mut a = ChunkSeq::new[u64]();
+        a.push(0);
+        a.push(0);
+        a.push(0);
+        let mut b = ChunkSeq::new[u64]();
+        b.push(0);
+        b.push(0);
+        b.push(1);
+        // p => p, with p inhabited.
+        if check(in tags, in a, in b, 0, 0, 64) != VERIFIED {
+            return false;
+        }
+        // p => !p is refuted by p=true.
+        if check(in tags, in a, in b, 0, 1, 64) != REFUTED {
+            return false;
+        }
+        // p && !p is not an admissible precondition.
+        if check(in tags, in a, in b, 2, 0, 64) != VACUOUS {
+            return false;
+        }
+        // Exhausting the search budget cannot admit the contract.
+        check(in tags, in a, in b, 0, 0, 0) == UNKNOWN
+    }
+}

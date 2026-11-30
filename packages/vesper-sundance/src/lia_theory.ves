@@ -1,0 +1,361 @@
+// Discover a conflict among positive unit inequality atoms, then produce a
+// Farkas lemma and a propositional refutation. The returned witness is replayed
+// by @vesper/cert. This does not implement general DPLL(T).
+use @vesper/cert::arith_theory::{Atoms, Lemma, IntegerLemma, check, check_integer};
+use @vesper/cert::theory::Refutation;
+use self::lia::{find_conflict, find_integer_conflict};
+use self::fourier::find_conflict as eliminate;
+use self::refute::prove;
+
+const MAX_COLUMNS: u64 = 256;
+const MAX_ATOMS: u64 = 4096;
+
+pub struct Witness {
+    pub lemma: Lemma,
+    pub refutation: Refutation,
+}
+
+pub struct IntegerWitness {
+    pub lemma: IntegerLemma,
+    pub refutation: Refutation,
+}
+
+struct Selected {
+    clause: ChunkSeq[u64],
+    coefficients: ChunkSeq[i64],
+    bounds: ChunkSeq[i64],
+}
+
+fn select_units(
+    in input: ChunkSeq[u64],
+    in offsets: ChunkSeq[u64],
+    in atoms: Atoms,
+    integer: bool
+) -> Option[Selected] {
+    if atoms.columns > MAX_COLUMNS
+        || atoms.bounds.len() > MAX_ATOMS
+        || atoms.coefficients.len() != wrapping_mul(atoms.columns, atoms.bounds.len())
+        || offsets.len() == 0
+        || offsets.try_get(0).unwrap_or(1) != 0
+    {
+        return Option::None;
+    }
+    let mut previous: u64 = 0;
+    for i in 0..offsets.len() {
+        let end = offsets.try_get(i).unwrap_or(0);
+        if end < previous || end > input.len() {
+            return Option::None;
+        }
+        previous = end;
+    }
+    if previous != input.len() {
+        return Option::None;
+    }
+    let mut clause = ChunkSeq::new[u64]();
+    let mut coefficients = ChunkSeq::new[i64]();
+    let mut bounds = ChunkSeq::new[i64]();
+    for i in 0..wrapping_sub(offsets.len(), 1) {
+        let start = offsets.try_get(i).unwrap_or(0);
+        let end = offsets.try_get(wrapping_add(i, 1)).unwrap_or(0);
+        if wrapping_sub(end, start) == 1 {
+            let lit = input.try_get(start).unwrap_or(0);
+            if lit >= 2 && (lit % 2 == 0 || integer) && lit / 2 <= atoms.bounds.len() {
+                if bounds.len() >= MAX_ATOMS {
+                    return Option::None;
+                }
+                let row = wrapping_sub(lit / 2, 1);
+                let negated = lit % 2 == 1;
+                clause.push(
+                    if negated {
+                        wrapping_sub(lit, 1)
+                    } else {
+                        wrapping_add(lit, 1)
+                    }
+                );
+                let bound = atoms.bounds.try_get(row).unwrap_or(0);
+                bounds.push(
+                    if negated {
+                        match checked_sub_i64(-1, bound) {
+                            Option::Some(value) => value,
+                            Option::None => return Option::None
+                        }
+                    } else {
+                        bound
+                    }
+                );
+                for column in 0..atoms.columns {
+                    let value = atoms
+                        .coefficients
+                        .try_get(wrapping_add(wrapping_mul(row, atoms.columns), column))
+                        .unwrap_or(0);
+                    coefficients.push(
+                        if negated {
+                            match checked_sub_i64(0, value) {
+                                Option::Some(v) => v,
+                                Option::None => return Option::None
+                            }
+                        } else {
+                            value
+                        }
+                    );
+                }
+            }
+        }
+    }
+    Option::Some(Selected { clause: clause, coefficients: coefficients, bounds: bounds })
+}
+
+fn propositional_refutation(
+    in input: ChunkSeq[u64],
+    in offsets: ChunkSeq[u64],
+    in clause: ChunkSeq[u64],
+    search_budget: u64
+) -> Option[Refutation] {
+    let mut extended = ChunkSeq::new[u64]();
+    extended.extend(in input.as_slice());
+    extended.extend(in clause.as_slice());
+    let mut extended_offsets = ChunkSeq::new[u64]();
+    extended_offsets.extend(in offsets.as_slice());
+    extended_offsets.push(extended.len());
+    let mut variables: u64 = 0;
+    for i in 0..extended.len() {
+        let variable = extended.try_get(i).unwrap_or(0) / 2;
+        if variable > variables {
+            variables = variable;
+        }
+    }
+    let prop = match prove(in extended, in extended_offsets, variables, search_budget) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    Option::Some(Refutation {
+        literals: prop.literals,
+        offsets: prop.offsets,
+        hints: prop.hints,
+        hint_offsets: prop.hint_offsets
+    })
+}
+
+pub fn refute_units(
+    in input: ChunkSeq[u64],
+    in offsets: ChunkSeq[u64],
+    in atoms: Atoms,
+    theory_budget: u64,
+    search_budget: u64
+) -> Option[Witness] {
+    let selected = match select_units(in input, in offsets, in atoms, false) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    let multipliers = match find_conflict(
+        atoms.columns,
+        in selected.coefficients,
+        in selected.bounds,
+        theory_budget
+    ) {
+        Option::Some(value) => value,
+        Option::None =>
+            match eliminate(
+                atoms.columns,
+                in selected.coefficients,
+                in selected.bounds,
+                theory_budget
+            )
+        {
+            Option::Some(value) => value,
+            Option::None => return Option::None,
+        },
+    };
+    let lemma = Lemma { clause: selected.clause, multipliers: multipliers };
+    let refutation = match propositional_refutation(
+        in input,
+        in offsets,
+        in lemma.clause,
+        search_budget
+    ) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    if !check(in input, in offsets, in atoms, in lemma, in refutation) {
+        return Option::None;
+    }
+    Option::Some(Witness { lemma: lemma, refutation: refutation })
+}
+
+// This entry assumes every arithmetic variable in the VC is an integer.
+pub fn refute_integer_units(
+    in input: ChunkSeq[u64],
+    in offsets: ChunkSeq[u64],
+    in atoms: Atoms,
+    theory_budget: u64,
+    search_budget: u64
+) -> Option[IntegerWitness] {
+    let selected = match select_units(in input, in offsets, in atoms, true) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    let arithmetic = match find_integer_conflict(
+        atoms.columns,
+        in selected.coefficients,
+        in selected.bounds,
+        theory_budget
+    ) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    let lemma = IntegerLemma {
+        clause: selected.clause,
+        divisors: arithmetic.divisors,
+        multipliers: arithmetic.multipliers
+    };
+    let refutation = match propositional_refutation(
+        in input,
+        in offsets,
+        in lemma.clause,
+        search_budget
+    ) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    if !check_integer(in input, in offsets, in atoms, in lemma, in refutation) {
+        return Option::None;
+    }
+    Option::Some(IntegerWitness { lemma: lemma, refutation: refutation })
+}
+
+test {
+    fn test_negated_integer_atom() -> bool {
+        // Two Boolean atoms both denote x <= 0. The first is true and the
+        // second false, so their selected integer inequalities conflict.
+        let mut input = ChunkSeq::new[u64]();
+        input.push(2);
+        input.push(5);
+        let mut offsets = ChunkSeq::new[u64]();
+        offsets.push(0);
+        offsets.push(1);
+        offsets.push(2);
+        let mut atoms = Atoms {
+            columns: 1,
+            coefficients: ChunkSeq::new[i64](),
+            bounds: ChunkSeq::new[i64]()
+        };
+        atoms.coefficients.push(1);
+        atoms.coefficients.push(1);
+        atoms.bounds.push(0);
+        atoms.bounds.push(0);
+        let witness = match refute_integer_units(in input, in offsets, in atoms, 8, 16) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        if !check_integer(in input, in offsets, in atoms, in witness.lemma, in witness.refutation) {
+            return false;
+        }
+        // x <= 0 and not (x <= -1) admit x=0.
+        let ok = atoms.bounds.try_set(1, -1);
+        if check_integer(in input, in offsets, in atoms, in witness.lemma, in witness.refutation) {
+            return false;
+        }
+        match refute_integer_units(in input, in offsets, in atoms, 8, 16) {
+            Option::Some(value) => false,
+            Option::None => true,
+        }
+    }
+
+    fn test_three_unit_conflict_with_elimination() -> bool {
+        let mut input = ChunkSeq::new[u64]();
+        input.push(2);
+        input.push(4);
+        input.push(6);
+        let mut offsets = ChunkSeq::new[u64]();
+        offsets.push(0);
+        offsets.push(1);
+        offsets.push(2);
+        offsets.push(3);
+        let mut atoms = Atoms {
+            columns: 2,
+            coefficients: ChunkSeq::new[i64](),
+            bounds: ChunkSeq::new[i64]()
+        };
+        atoms.coefficients.push(1);
+        atoms.coefficients.push(1);
+        atoms.coefficients.push(-1);
+        atoms.coefficients.push(0);
+        atoms.coefficients.push(0);
+        atoms.coefficients.push(-1);
+        atoms.bounds.push(0);
+        atoms.bounds.push(0);
+        atoms.bounds.push(-1);
+        let witness = match refute_units(in input, in offsets, in atoms, 16, 16) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        check(in input, in offsets, in atoms, in witness.lemma, in witness.refutation)
+    }
+
+    fn test_integer_only_unit_refutation() -> bool {
+        let mut input = ChunkSeq::new[u64]();
+        input.push(2);
+        input.push(4);
+        let mut offsets = ChunkSeq::new[u64]();
+        offsets.push(0);
+        offsets.push(1);
+        offsets.push(2);
+        let mut atoms = Atoms {
+            columns: 1,
+            coefficients: ChunkSeq::new[i64](),
+            bounds: ChunkSeq::new[i64]()
+        };
+        atoms.coefficients.push(2);
+        atoms.coefficients.push(-2);
+        atoms.bounds.push(1);
+        atoms.bounds.push(-1);
+        match refute_units(in input, in offsets, in atoms, 4, 16) {
+            Option::Some(value) => return false,
+            Option::None => {}
+        }
+        let witness = match refute_integer_units(in input, in offsets, in atoms, 4, 16) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        if !check_integer(in input, in offsets, in atoms, in witness.lemma, in witness.refutation) {
+            return false;
+        }
+        let ok = atoms.bounds.try_set(1, 0);
+        !check_integer(in input, in offsets, in atoms, in witness.lemma, in witness.refutation)
+    }
+
+    fn test_unit_inequality_refutation() -> bool {
+        // 2*x <= 0 and -x <= -1 conflict with multipliers 1 and 2.
+        let mut input = ChunkSeq::new[u64]();
+        input.push(2);
+        input.push(4);
+        let mut offsets = ChunkSeq::new[u64]();
+        offsets.push(0);
+        offsets.push(1);
+        offsets.push(2);
+        let mut atoms = Atoms {
+            columns: 1,
+            coefficients: ChunkSeq::new[i64](),
+            bounds: ChunkSeq::new[i64]()
+        };
+        atoms.coefficients.push(2);
+        atoms.coefficients.push(-1);
+        atoms.bounds.push(0);
+        atoms.bounds.push(-1);
+        let witness = match refute_units(in input, in offsets, in atoms, 2, 16) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        if !check(in input, in offsets, in atoms, in witness.lemma, in witness.refutation) {
+            return false;
+        }
+        let ok = atoms.bounds.try_set(1, 0);
+        if check(in input, in offsets, in atoms, in witness.lemma, in witness.refutation) {
+            return false;
+        }
+        match refute_units(in input, in offsets, in atoms, 8, 16) {
+            Option::Some(value) => false,
+            Option::None => true,
+        }
+    }
+}

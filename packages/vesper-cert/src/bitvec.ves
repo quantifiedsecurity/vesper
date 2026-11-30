@@ -1,0 +1,266 @@
+// Check the shape of a wrapping ripple-carry adder in an AIG. This validator
+// is separate from the untrusted builder and supports only nonempty widths
+// up to 64. AIG-to-CNF correspondence is checked by `aig::check_encoding`.
+const MAX_INPUTS: u64 = 1048576;
+const MAX_GATES: u64 = 1048576;
+const MAX_WIDTH: u64 = 64;
+pub const BIT_AND: u64 = 0;
+pub const BIT_OR: u64 = 1;
+pub const BIT_XOR: u64 = 2;
+
+fn at(in xs: ChunkSeq[u64], i: u64) -> u64 {
+    xs.try_get(i).unwrap_or(0)
+}
+fn negate(lit: u64) -> u64 {
+    if lit % 2 == 0 {
+        wrapping_add(lit, 1)
+    } else {
+        wrapping_sub(lit, 1)
+    }
+}
+
+// Returns zero if no matching gate exists. Either input order is accepted;
+// idempotent AND may be represented directly by its input.
+fn and_gate(inputs: u64, in left: ChunkSeq[u64], in right: ChunkSeq[u64], a: u64, b: u64) -> u64 {
+    if a < 2 || b < 2 {
+        return 0;
+    }
+    if a == b {
+        return a;
+    }
+    for i in 0..left.len() {
+        let l = at(in left, i);
+        let r = at(in right, i);
+        if (l == a && r == b) || (l == b && r == a) {
+            return wrapping_mul(wrapping_add(wrapping_add(inputs, i), 1), 2);
+        }
+    }
+    0
+}
+fn xor_gate(inputs: u64, in left: ChunkSeq[u64], in right: ChunkSeq[u64], a: u64, b: u64) -> u64 {
+    let x = and_gate(inputs, in left, in right, a, negate(b));
+    let y = and_gate(inputs, in left, in right, negate(a), b);
+    if x == 0 || y == 0 {
+        return 0;
+    }
+    let both_not = and_gate(inputs, in left, in right, negate(x), negate(y));
+    if both_not == 0 { 0 } else { negate(both_not) }
+}
+fn or_gate(inputs: u64, in left: ChunkSeq[u64], in right: ChunkSeq[u64], a: u64, b: u64) -> u64 {
+    let both_not = and_gate(inputs, in left, in right, negate(a), negate(b));
+    if both_not == 0 { 0 } else { negate(both_not) }
+}
+
+fn valid_words(
+    inputs: u64,
+    in left: ChunkSeq[u64],
+    in right: ChunkSeq[u64],
+    in a: ChunkSeq[u64],
+    in b: ChunkSeq[u64],
+    in output: ChunkSeq[u64]
+) -> bool {
+    let width = a.len();
+    if inputs > MAX_INPUTS
+        || left.len() > MAX_GATES
+        || left.len() != right.len()
+        || width == 0
+        || width > MAX_WIDTH
+        || width != b.len()
+        || width != output.len()
+    {
+        return false;
+    }
+    for i in 0..left.len() {
+        let l = at(in left, i);
+        let r = at(in right, i);
+        let variable = wrapping_add(wrapping_add(inputs, i), 1);
+        if l < 2 || r < 2 || l / 2 >= variable || r / 2 >= variable {
+            return false;
+        }
+    }
+    let max_var = wrapping_add(inputs, left.len());
+    for i in 0..width {
+        let x = at(in a, i);
+        let y = at(in b, i);
+        let z = at(in output, i);
+        if x < 2 || y < 2 || z < 2 || x / 2 > max_var || y / 2 > max_var || z / 2 > max_var {
+            return false;
+        }
+    }
+    true
+}
+
+// The entire graph is checked for forward references before reconstructing
+// every sum and carry bit. All words use least-significant-bit-first order.
+pub fn check_add(
+    inputs: u64,
+    in left: ChunkSeq[u64],
+    in right: ChunkSeq[u64],
+    in a: ChunkSeq[u64],
+    in b: ChunkSeq[u64],
+    in output: ChunkSeq[u64]
+) -> bool {
+    if !valid_words(inputs, in left, in right, in a, in b, in output) {
+        return false;
+    }
+    let width = a.len();
+    let first_a = at(in a, 0);
+    let first_b = at(in b, 0);
+    let first_sum = xor_gate(inputs, in left, in right, first_a, first_b);
+    let mut carry = and_gate(inputs, in left, in right, first_a, first_b);
+    if first_sum == 0 || carry == 0 || first_sum != at(in output, 0) {
+        return false;
+    }
+    for i in 1..width {
+        let x = at(in a, i);
+        let y = at(in b, i);
+        let partial = xor_gate(inputs, in left, in right, x, y);
+        if partial == 0 {
+            return false;
+        }
+        let sum = xor_gate(inputs, in left, in right, partial, carry);
+        let both = and_gate(inputs, in left, in right, x, y);
+        let propagated = and_gate(inputs, in left, in right, partial, carry);
+        if sum == 0 || both == 0 || propagated == 0 || sum != at(in output, i) {
+            return false;
+        }
+        carry = or_gate(inputs, in left, in right, both, propagated);
+        if carry == 0 {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn check_bitwise(
+    inputs: u64,
+    in left: ChunkSeq[u64],
+    in right: ChunkSeq[u64],
+    in a: ChunkSeq[u64],
+    in b: ChunkSeq[u64],
+    in output: ChunkSeq[u64],
+    op: u64
+) -> bool {
+    if op != BIT_AND && op != BIT_OR && op != BIT_XOR {
+        return false;
+    }
+    if !valid_words(inputs, in left, in right, in a, in b, in output) {
+        return false;
+    }
+    for i in 0..a.len() {
+        let x = at(in a, i);
+        let y = at(in b, i);
+        let bit = if op == BIT_AND {
+            and_gate(inputs, in left, in right, x, y)
+        } else if op == BIT_OR {
+            or_gate(inputs, in left, in right, x, y)
+        } else {
+            xor_gate(inputs, in left, in right, x, y)
+        };
+        if bit == 0 || bit != at(in output, i) {
+            return false;
+        }
+    }
+    true
+}
+
+// Check an unsigned comparison, where each more-significant unequal bit
+// overrides the result computed for less-significant bits.
+pub fn check_unsigned_less(
+    inputs: u64,
+    in left: ChunkSeq[u64],
+    in right: ChunkSeq[u64],
+    in a: ChunkSeq[u64],
+    in b: ChunkSeq[u64],
+    output: u64
+) -> bool {
+    if a.len() == 0 || a.len() > MAX_WIDTH || a.len() != b.len() {
+        return false;
+    }
+    let mut word = ChunkSeq::new[u64]();
+    word.extend(in a.as_slice());
+    if word.len() == 0
+        || !word.try_set(0, output)
+        || !valid_words(inputs, in left, in right, in a, in b, in word)
+    {
+        return false;
+    }
+    let mut less = and_gate(inputs, in left, in right, negate(at(in a, 0)), at(in b, 0));
+    if less == 0 {
+        return false;
+    }
+    for i in 1..a.len() {
+        let x = at(in a, i);
+        let y = at(in b, i);
+        let unequal = xor_gate(inputs, in left, in right, x, y);
+        let lower = and_gate(inputs, in left, in right, negate(x), y);
+        if unequal == 0 || lower == 0 {
+            return false;
+        }
+        let tied = and_gate(inputs, in left, in right, negate(unequal), less);
+        if tied == 0 {
+            return false;
+        }
+        less = or_gate(inputs, in left, in right, lower, tied);
+        if less == 0 {
+            return false;
+        }
+    }
+    less == output
+}
+
+// Flipping each sign bit maps two's-complement ordering to unsigned order.
+pub fn check_signed_less(
+    inputs: u64,
+    in left: ChunkSeq[u64],
+    in right: ChunkSeq[u64],
+    in a: ChunkSeq[u64],
+    in b: ChunkSeq[u64],
+    output: u64
+) -> bool {
+    if a.len() == 0 || a.len() > MAX_WIDTH || a.len() != b.len() {
+        return false;
+    }
+    let mut biased_a = ChunkSeq::new[u64]();
+    let mut biased_b = ChunkSeq::new[u64]();
+    biased_a.extend(in a.as_slice());
+    biased_b.extend(in b.as_slice());
+    let sign = wrapping_sub(a.len(), 1);
+    let ok_a = biased_a.try_set(sign, negate(at(in a, sign)));
+    let ok_b = biased_b.try_set(sign, negate(at(in b, sign)));
+    ok_a && ok_b && check_unsigned_less(inputs, in left, in right, in biased_a, in biased_b, output)
+}
+
+// Equality is the negation of the disjunction of bitwise differences.
+pub fn check_equal(
+    inputs: u64,
+    in left: ChunkSeq[u64],
+    in right: ChunkSeq[u64],
+    in a: ChunkSeq[u64],
+    in b: ChunkSeq[u64],
+    output: u64
+) -> bool {
+    if a.len() == 0 || a.len() > MAX_WIDTH || a.len() != b.len() {
+        return false;
+    }
+    let mut word = ChunkSeq::new[u64]();
+    word.extend(in a.as_slice());
+    if !word.try_set(0, output) || !valid_words(inputs, in left, in right, in a, in b, in word) {
+        return false;
+    }
+    let mut different = xor_gate(inputs, in left, in right, at(in a, 0), at(in b, 0));
+    if different == 0 {
+        return false;
+    }
+    for i in 1..a.len() {
+        let bit = xor_gate(inputs, in left, in right, at(in a, i), at(in b, i));
+        if bit == 0 {
+            return false;
+        }
+        different = or_gate(inputs, in left, in right, different, bit);
+        if different == 0 {
+            return false;
+        }
+    }
+    negate(different) == output
+}

@@ -1,0 +1,226 @@
+// Shared Boolean formula DAG and a linear-size Tseitin encoding of its
+// negated root. Node IDs are zero-based; child nodes must precede their user.
+// This is only the propositional foundation, not Coma recipe VC generation.
+
+pub const ATOM: u64 = 0;
+pub const NOT: u64 = 1;
+pub const AND: u64 = 2;
+pub const OR: u64 = 3;
+pub const IMPLIES: u64 = 4;
+const MAX_NODES: u64 = 9223372036854775806;
+
+pub struct Cnf {
+    pub literals: ChunkSeq[u64],
+    pub offsets: ChunkSeq[u64],
+    pub variables: u64,
+}
+
+fn positive(node: u64) -> u64 {
+    wrapping_mul(wrapping_add(node, 1), 2)
+}
+fn negative(node: u64) -> u64 {
+    wrapping_add(positive(node), 1)
+}
+
+fn clause2(inout cnf: Cnf, a: u64, b: u64) {
+    cnf.literals.push(a);
+    cnf.literals.push(b);
+    cnf.offsets.push(cnf.literals.len());
+}
+
+fn clause3(inout cnf: Cnf, a: u64, b: u64, c: u64) {
+    cnf.literals.push(a);
+    cnf.literals.push(b);
+    cnf.literals.push(c);
+    cnf.offsets.push(cnf.literals.len());
+}
+
+// `a` and `b` are node IDs for connectives; ATOM ignores both. Distinct
+// ATOM nodes are independent variables, so repeated uses must share a node.
+// A caller must bind this exact formula and encoding to any proof receipt.
+pub fn negate_to_cnf(
+    in tags: ChunkSeq[u64],
+    in a: ChunkSeq[u64],
+    in b: ChunkSeq[u64],
+    root: u64
+) -> Option[Cnf] {
+    if tags.len() != a.len() || tags.len() != b.len() || root >= tags.len() {
+        return Option::None;
+    }
+    // Literal encoding requires 2 * (node + 1) + 1 to fit in u64.
+    if tags.len() > MAX_NODES {
+        return Option::None;
+    }
+    let mut cnf = Cnf {
+        literals: ChunkSeq::new[u64](),
+        offsets: ChunkSeq::new[u64](),
+        variables: tags.len()
+    };
+    cnf.offsets.push(0);
+    for i in 0..tags.len() {
+        let tag = tags.try_get(i).unwrap_or(ATOM);
+        let x = a.try_get(i).unwrap_or(0);
+        let y = b.try_get(i).unwrap_or(0);
+        if tag == ATOM {
+            continue;
+        }
+        if x >= i {
+            return Option::None;
+        }
+        if tag == NOT {
+            clause2(inout cnf, negative(i), negative(x));
+            clause2(inout cnf, positive(i), positive(x));
+        } else if tag == AND {
+            if y >= i {
+                return Option::None;
+            }
+            clause2(inout cnf, negative(i), positive(x));
+            clause2(inout cnf, negative(i), positive(y));
+            clause3(inout cnf, positive(i), negative(x), negative(y));
+        } else if tag == OR || tag == IMPLIES {
+            if y >= i {
+                return Option::None;
+            }
+            let mut left_pos = positive(x);
+            let mut left_neg = negative(x);
+            if tag == IMPLIES {
+                left_pos = negative(x);
+                left_neg = positive(x);
+            }
+            clause2(inout cnf, positive(i), left_neg);
+            clause2(inout cnf, positive(i), negative(y));
+            clause3(inout cnf, negative(i), left_pos, positive(y));
+        } else {
+            return Option::None;
+        }
+    }
+    cnf.literals.push(negative(root));
+    cnf.offsets.push(cnf.literals.len());
+    Option::Some(cnf)
+}
+
+test {
+    use @vesper/sundance::{search, SAT};
+    use @vesper/sundance::enumerate::prove;
+    use @vesper/cert::check_refutation;
+
+    fn cnf_holds(in cnf: Cnf, x: bool, y: bool, z: bool) -> bool {
+        for clause in 0..wrapping_sub(cnf.offsets.len(), 1) {
+            let start = cnf.offsets.try_get(clause).unwrap_or(0);
+            let end = cnf.offsets.try_get(wrapping_add(clause, 1)).unwrap_or(0);
+            let mut satisfied = false;
+            for i in start..end {
+                let lit = cnf.literals.try_get(i).unwrap_or(0);
+                let var = lit / 2;
+                let mut value = z;
+                if var == 1 {
+                    value = x;
+                } else if var == 2 {
+                    value = y;
+                }
+                if value != (lit % 2 == 1) {
+                    satisfied = true;
+                }
+            }
+            if !satisfied {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn test_encodings_match_truth_tables() -> bool {
+        for tag in NOT..wrapping_add(IMPLIES, 1) {
+            let mut tags = ChunkSeq::new[u64]();
+            tags.push(ATOM);
+            tags.push(ATOM);
+            tags.push(tag);
+            let mut a = ChunkSeq::new[u64]();
+            a.push(0);
+            a.push(0);
+            a.push(0);
+            let mut b = ChunkSeq::new[u64]();
+            b.push(0);
+            b.push(0);
+            b.push(1);
+            let cnf = match negate_to_cnf(in tags, in a, in b, 2) {
+                Option::Some(value) => value,
+                Option::None => return false,
+            };
+            for assignment in 0..4 {
+                let x = assignment % 2 == 1;
+                let y = (assignment / 2) % 2 == 1;
+                let mut expected = !x;
+                if tag == AND {
+                    expected = x && y;
+                } else if tag == OR {
+                    expected = x || y;
+                } else if tag == IMPLIES {
+                    expected = !x || y;
+                }
+                if cnf_holds(in cnf, x, y, false) != !expected {
+                    return false;
+                }
+                if cnf_holds(in cnf, x, y, true) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    fn test_tautology_has_checked_refutation() -> bool {
+        let mut tags = ChunkSeq::new[u64]();
+        tags.push(ATOM);
+        tags.push(IMPLIES);
+        let mut a = ChunkSeq::new[u64]();
+        a.push(0);
+        a.push(0);
+        let mut b = ChunkSeq::new[u64]();
+        b.push(0);
+        b.push(0);
+        match negate_to_cnf(in tags, in a, in b, 1) {
+            Option::Some(cnf) => {
+                match prove(in cnf.literals, in cnf.offsets, cnf.variables) {
+                    Option::Some(proof) =>
+                        check_refutation(
+                            in cnf.literals,
+                            in cnf.offsets,
+                            in proof.literals,
+                            in proof.offsets,
+                            in proof.hints,
+                            in proof.hint_offsets
+                        ),
+                    Option::None => false,
+                }
+            },
+            Option::None => false,
+        }
+    }
+
+    fn test_non_tautology_and_invalid_graph() -> bool {
+        let mut tags = ChunkSeq::new[u64]();
+        tags.push(ATOM);
+        tags.push(NOT);
+        let mut a = ChunkSeq::new[u64]();
+        a.push(0);
+        a.push(0);
+        let mut b = ChunkSeq::new[u64]();
+        b.push(0);
+        b.push(0);
+        match negate_to_cnf(in tags, in a, in b, 1) {
+            Option::Some(cnf) => {
+                let found = search(in cnf.literals, in cnf.offsets, cnf.variables, 4);
+                if found.status != SAT {
+                    return false;
+                }
+            },
+            Option::None => return false,
+        }
+        let ok = a.try_set(1, 1);
+        match negate_to_cnf(in tags, in a, in b, 1) {
+            Option::Some(cnf) => false,
+            Option::None => true,
+        }
+    }
+}

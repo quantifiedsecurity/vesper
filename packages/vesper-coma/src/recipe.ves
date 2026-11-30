@@ -1,0 +1,376 @@
+// Propositional predicate transformers over a shared formula DAG. These
+// constructors do not yet lower Place IR, loops, calls, or effects.
+use self::{ATOM, NOT, AND, IMPLIES};
+
+pub struct Formula {
+    pub tags: ChunkSeq[u64],
+    pub a: ChunkSeq[u64],
+    pub b: ChunkSeq[u64],
+}
+
+// The caller supplies a transition relation and the post-state invariant.
+// These obligations do not infer frame conditions, havoc, or termination.
+pub struct LoopObligations {
+    pub initialization: u64,
+    pub preservation: u64,
+    pub exit: u64,
+}
+
+pub struct TraitObligations {
+    pub precondition: u64,
+    pub postcondition: u64,
+}
+
+pub struct TerminationObligations {
+    pub nonnegative: u64,
+    pub decreases: u64,
+}
+
+pub fn formula_new() -> Formula {
+    Formula { tags: ChunkSeq::new[u64](), a: ChunkSeq::new[u64](), b: ChunkSeq::new[u64]() }
+}
+
+fn well_shaped(in formula: Formula) -> bool {
+    formula.tags.len() == formula.a.len() && formula.tags.len() == formula.b.len()
+}
+
+fn append(inout formula: Formula, tag: u64, a: u64, b: u64) -> u64 {
+    let id = formula.tags.len();
+    formula.tags.push(tag);
+    formula.a.push(a);
+    formula.b.push(b);
+    id
+}
+
+pub fn atom(inout formula: Formula) -> Option[u64] {
+    if !well_shaped(in formula) {
+        return Option::None;
+    }
+    Option::Some(append(inout formula, ATOM, 0, 0))
+}
+
+// wp(assert p, k) = p and k.
+pub fn assertion(inout formula: Formula, condition: u64, continuation: u64) -> Option[u64] {
+    if !well_shaped(in formula)
+        || condition >= formula.tags.len()
+        || continuation >= formula.tags.len()
+    {
+        return Option::None;
+    }
+    Option::Some(append(inout formula, AND, condition, continuation))
+}
+
+// wp(assume p, k) = p implies k.
+pub fn assume(inout formula: Formula, condition: u64, continuation: u64) -> Option[u64] {
+    if !well_shaped(in formula)
+        || condition >= formula.tags.len()
+        || continuation >= formula.tags.len()
+    {
+        return Option::None;
+    }
+    Option::Some(append(inout formula, IMPLIES, condition, continuation))
+}
+
+// wp(if c then t else e) = (c implies t) and (!c implies e). The two
+// continuations are referenced by ID, so diamond joins are not copied.
+pub fn branch(inout formula: Formula, condition: u64, then_wp: u64, else_wp: u64) -> Option[u64] {
+    if !well_shaped(in formula)
+        || condition >= formula.tags.len()
+        || then_wp >= formula.tags.len()
+        || else_wp >= formula.tags.len()
+    {
+        return Option::None;
+    }
+    let not_condition = append(inout formula, NOT, condition, 0);
+    let then_case = append(inout formula, IMPLIES, condition, then_wp);
+    let else_case = append(inout formula, IMPLIES, not_condition, else_wp);
+    Option::Some(append(inout formula, AND, then_case, else_case))
+}
+
+// pre => inv; (inv && guard && transition) => inv_after;
+// (inv && !guard) => post. Inputs reference existing formula nodes.
+pub fn loop_obligations(
+    inout formula: Formula,
+    pre: u64,
+    invariant: u64,
+    guard: u64,
+    transition: u64,
+    invariant_after: u64,
+    post: u64
+) -> Option[LoopObligations] {
+    if !well_shaped(in formula) {
+        return Option::None;
+    }
+    let len = formula.tags.len();
+    if pre >= len
+        || invariant >= len
+        || guard >= len
+        || transition >= len
+        || invariant_after >= len
+        || post >= len
+    {
+        return Option::None;
+    }
+    let initialization = append(inout formula, IMPLIES, pre, invariant);
+    let in_loop = append(inout formula, AND, invariant, guard);
+    let stepped = append(inout formula, AND, in_loop, transition);
+    let preservation = append(inout formula, IMPLIES, stepped, invariant_after);
+    let stopped = append(inout formula, NOT, guard, 0);
+    let exit_state = append(inout formula, AND, invariant, stopped);
+    let exit = append(inout formula, IMPLIES, exit_state, post);
+    Option::Some(LoopObligations {
+        initialization: initialization,
+        preservation: preservation,
+        exit: exit
+    })
+}
+
+// The caller supplies arithmetic predicates for the measure at the loop
+// head and for strict decrease across the transition. The transition must
+// describe the same pre- and post-state as the decrease predicate.
+pub fn loop_termination(
+    inout formula: Formula,
+    invariant: u64,
+    guard: u64,
+    transition: u64,
+    measure_nonnegative: u64,
+    measure_decreased: u64
+) -> Option[TerminationObligations] {
+    if !well_shaped(in formula) {
+        return Option::None;
+    }
+    let len = formula.tags.len();
+    if invariant >= len
+        || guard >= len
+        || transition >= len
+        || measure_nonnegative >= len
+        || measure_decreased >= len
+    {
+        return Option::None;
+    }
+    let active = append(inout formula, AND, invariant, guard);
+    let nonnegative = append(inout formula, IMPLIES, active, measure_nonnegative);
+    let stepped = append(inout formula, AND, active, transition);
+    let decreases = append(inout formula, IMPLIES, stepped, measure_decreased);
+    Option::Some(TerminationObligations { nonnegative: nonnegative, decreases: decreases })
+}
+
+// Behavioral subtyping: the implementation may weaken the trait's
+// precondition and must strengthen its postcondition. Inputs must already be
+// instantiated in the same symbolic pre/post state by the caller.
+pub fn trait_refinement(
+    inout formula: Formula,
+    trait_pre: u64,
+    implementation_pre: u64,
+    trait_post: u64,
+    implementation_post: u64
+) -> Option[TraitObligations] {
+    if !well_shaped(in formula) {
+        return Option::None;
+    }
+    let len = formula.tags.len();
+    if trait_pre >= len
+        || implementation_pre >= len
+        || trait_post >= len
+        || implementation_post >= len
+    {
+        return Option::None;
+    }
+    let precondition = append(inout formula, IMPLIES, trait_pre, implementation_pre);
+    let assumptions = append(inout formula, AND, trait_pre, implementation_post);
+    let postcondition = append(inout formula, IMPLIES, assumptions, trait_post);
+    Option::Some(TraitObligations { precondition: precondition, postcondition: postcondition })
+}
+
+test {
+    use self::negate_to_cnf;
+    use @vesper/sundance::enumerate::prove;
+    use self::discharge::{discharge, find_counterexample, PROVED};
+    use @vesper/sundance::dpll::SAT as MODEL_FOUND;
+
+    fn test_termination_obligations_and_invalid_inputs() -> bool {
+        let mut formula = formula_new();
+        let p = match atom(inout formula) {
+            Option::Some(id) => id,
+            Option::None => return false
+        };
+        let q = match atom(inout formula) {
+            Option::Some(id) => id,
+            Option::None => return false
+        };
+        let obligations = match loop_termination(inout formula, p, p, p, p, q) {
+            Option::Some(value) => value,
+            Option::None => return false
+        };
+        let nonnegative = discharge(
+            in formula.tags,
+            in formula.a,
+            in formula.b,
+            obligations.nonnegative,
+            128
+        );
+        let decreases = find_counterexample(
+            in formula.tags,
+            in formula.a,
+            in formula.b,
+            obligations.decreases,
+            128
+        );
+        if nonnegative.status != PROVED || decreases.status != MODEL_FOUND {
+            return false;
+        }
+        let before = formula.tags.len();
+        match loop_termination(inout formula, p, p, p, p, before) {
+            Option::Some(value) => false,
+            Option::None => formula.tags.len() == before
+        }
+    }
+
+    fn test_trait_refinement_obligations() -> bool {
+        let mut formula = formula_new();
+        let p = match atom(inout formula) {
+            Option::Some(id) => id,
+            Option::None => return false
+        };
+        let q = match atom(inout formula) {
+            Option::Some(id) => id,
+            Option::None => return false
+        };
+        let obligations = match trait_refinement(inout formula, p, q, p, p) {
+            Option::Some(value) => value,
+            Option::None => return false
+        };
+        let bad_pre = find_counterexample(
+            in formula.tags,
+            in formula.a,
+            in formula.b,
+            obligations.precondition,
+            128
+        );
+        if bad_pre.status != MODEL_FOUND {
+            return false;
+        }
+        let good_post = discharge(
+            in formula.tags,
+            in formula.a,
+            in formula.b,
+            obligations.postcondition,
+            128
+        );
+        good_post.status == PROVED
+    }
+
+    fn test_loop_preservation_counterexample() -> bool {
+        let mut formula = formula_new();
+        let p = match atom(inout formula) {
+            Option::Some(id) => id,
+            Option::None => return false
+        };
+        let q = match atom(inout formula) {
+            Option::Some(id) => id,
+            Option::None => return false
+        };
+        let obligations = match loop_obligations(inout formula, p, p, p, p, q, p) {
+            Option::Some(value) => value,
+            Option::None => return false
+        };
+        let model = find_counterexample(
+            in formula.tags,
+            in formula.a,
+            in formula.b,
+            obligations.preservation,
+            128
+        );
+        model.status == MODEL_FOUND
+            && model.model.try_get(0).unwrap_or(0) == 1
+            && model.model.try_get(1).unwrap_or(1) == 0
+    }
+
+    fn test_isolated_loop_obligations() -> bool {
+        let mut formula = formula_new();
+        let p = match atom(inout formula) {
+            Option::Some(id) => id,
+            Option::None => return false
+        };
+        let obligations = match loop_obligations(inout formula, p, p, p, p, p, p) {
+            Option::Some(value) => value,
+            Option::None => return false
+        };
+        let init = discharge(
+            in formula.tags,
+            in formula.a,
+            in formula.b,
+            obligations.initialization,
+            32
+        );
+        let preserve = discharge(
+            in formula.tags,
+            in formula.a,
+            in formula.b,
+            obligations.preservation,
+            32
+        );
+        let exit = discharge(in formula.tags, in formula.a, in formula.b, obligations.exit, 32);
+        init.status == PROVED && preserve.status == PROVED && exit.status == PROVED
+    }
+
+    fn test_assume_assert_obligation() -> bool {
+        let mut formula = formula_new();
+        let p = match atom(inout formula) {
+            Option::Some(id) => id,
+            Option::None => return false
+        };
+        let post = match assertion(inout formula, p, p) {
+            Option::Some(id) => id,
+            Option::None => return false
+        };
+        let root = match assume(inout formula, p, post) {
+            Option::Some(id) => id,
+            Option::None => return false
+        };
+        let cnf = match negate_to_cnf(in formula.tags, in formula.a, in formula.b, root) {
+            Option::Some(value) => value,
+            Option::None => return false
+        };
+        match prove(in cnf.literals, in cnf.offsets, cnf.variables) {
+            Option::Some(proof) => true,
+            Option::None => false,
+        }
+    }
+
+    fn test_branch_shares_continuations_and_rejects_bad_ids() -> bool {
+        let mut formula = formula_new();
+        let p = match atom(inout formula) {
+            Option::Some(id) => id,
+            Option::None => return false
+        };
+        let root = match branch(inout formula, p, p, p) {
+            Option::Some(id) => id,
+            Option::None => return false
+        };
+        if root != 4 || formula.tags.len() != 5 {
+            return false;
+        }
+        match assertion(inout formula, 5, p) {
+            Option::Some(id) => false,
+            Option::None => formula.tags.len() == 5,
+        }
+    }
+
+    fn test_repeated_diamonds_are_linear() -> bool {
+        let mut formula = formula_new();
+        let p = match atom(inout formula) {
+            Option::Some(id) => id,
+            Option::None => return false
+        };
+        let mut root = p;
+        for i in 0..100 {
+            root = match branch(inout formula, p, root, root) {
+                Option::Some(id) => id,
+                Option::None => return false
+            };
+        }
+        // Each diamond adds a negation, two implications and a conjunction.
+        formula.tags.len() == 401 && root == 400
+    }
+}

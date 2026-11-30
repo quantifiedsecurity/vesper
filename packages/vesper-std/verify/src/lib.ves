@@ -1,0 +1,609 @@
+// Mathematical integers for the future verification surface. This module
+// implements finite representations of arbitrary integers; the compiler does
+// not yet enforce ghost-only use or erase these values from runtime code.
+// Magnitudes are normalized little-endian base-2^32 limbs; zero is nonnegative.
+pub use self::seq::{Seq, seq_new, seq_from_slice, seq_concat, seq_equal};
+pub use self::map::{Map, map_new, map_equal};
+pub use self::set::{Set, set_new, set_equal};
+
+const BASE: u64 = 4294967296;
+const I64_MAX_MAGNITUDE: u64 = 9223372036854775807;
+const I64_MIN_MAGNITUDE: u64 = 9223372036854775808;
+const LIMB_BITS: u64 = 32;
+const DECIMAL_BASE: u64 = 10;
+const ASCII_ZERO: u8 = 48;
+const ASCII_NINE: u8 = 57;
+const ASCII_MINUS: u8 = 45;
+
+pub struct Int {
+    negative: bool,
+    limbs: ChunkSeq[u32],
+}
+
+impl Eq for Int {
+    fn eq(in self, in other: Int) -> bool {
+        compare(in self, in other) == 0
+    }
+}
+
+impl Ord for Int {
+    fn cmp(in self, in other: Int) -> Ordering {
+        let order = compare(in self, in other);
+        if order < 0 {
+            Ordering::Less
+        } else if order > 0 {
+            Ordering::Greater
+        } else {
+            Ordering::Equal
+        }
+    }
+}
+
+pub fn zero() -> Int {
+    Int { negative: false, limbs: ChunkSeq::new[u32]() }
+}
+
+// The limb count lets proof kernels bound work without exposing representation.
+pub fn limb_count(in value: Int) -> u64 {
+    value.limbs.len()
+}
+
+pub fn copy_int(in value: Int) -> Int {
+    let mut result = Int { negative: value.negative, limbs: ChunkSeq::new[u32]() };
+    result.limbs.extend(in value.limbs.as_slice());
+    result
+}
+
+pub fn absolute(in value: Int) -> Int {
+    let mut result = copy_int(in value);
+    result.negative = false;
+    result
+}
+
+pub fn from_i64(value: i64) -> Int {
+    let negative = value < 0;
+    let mut magnitude = if negative {
+        wrapping_sub(0, wrapping_u64(value))
+    } else {
+        wrapping_u64(value)
+    };
+    let mut limbs = ChunkSeq::new[u32]();
+    while magnitude != 0 {
+        limbs.push(wrapping_u32(magnitude % BASE));
+        magnitude = magnitude / BASE;
+    }
+    Int { negative: negative, limbs: limbs }
+}
+
+pub fn from_u64(value: u64) -> Int {
+    let mut magnitude = value;
+    let mut limbs = ChunkSeq::new[u32]();
+    while magnitude != 0 {
+        limbs.push(wrapping_u32(magnitude % BASE));
+        magnitude = magnitude / BASE;
+    }
+    Int { negative: false, limbs: limbs }
+}
+
+// Parse an optional minus sign followed by decimal digits. This does not
+// accept whitespace or a plus sign. All results use the canonical zero.
+pub fn from_decimal(in bytes: Slice[u8]) -> Option[Int] {
+    if bytes.len() == 0 {
+        return Option::None;
+    }
+    let mut position: u64 = 0;
+    let negative = bytes.try_get(0).unwrap_or(0) == ASCII_MINUS;
+    if negative {
+        position = 1;
+    }
+    if position == bytes.len() {
+        return Option::None;
+    }
+    let mut result = zero();
+    while position < bytes.len() {
+        let digit = bytes.try_get(position).unwrap_or(0);
+        if digit < ASCII_ZERO || digit > ASCII_NINE {
+            return Option::None;
+        }
+        let mut carry = widen_u64(wrapping_sub(digit, ASCII_ZERO));
+        for i in 0..result.limbs.len() {
+            let product = wrapping_add(wrapping_mul(limb(in result, i), DECIMAL_BASE), carry);
+            let ok = result.limbs.try_set(i, wrapping_u32(product % BASE));
+            carry = product / BASE;
+        }
+        if carry != 0 {
+            result.limbs.push(wrapping_u32(carry));
+        }
+        position = wrapping_add(position, 1);
+    }
+    result.negative = negative;
+    normalize(inout result);
+    Option::Some(result)
+}
+
+fn divide_by_ten(in value: Int) -> (Int, u64) {
+    let mut quotient = zero();
+    for i in 0..value.limbs.len() {
+        quotient.limbs.push(0);
+    }
+    let mut remainder: u64 = 0;
+    let mut i = value.limbs.len();
+    while i > 0 {
+        i = wrapping_sub(i, 1);
+        let current = wrapping_add(wrapping_mul(remainder, BASE), limb(in value, i));
+        let ok = quotient.limbs.try_set(i, wrapping_u32(current / DECIMAL_BASE));
+        remainder = current % DECIMAL_BASE;
+    }
+    normalize(inout quotient);
+    (quotient, remainder)
+}
+
+// Return the canonical signed decimal rendering as ASCII bytes.
+pub fn decimal_bytes(in value: Int) -> ChunkSeq[u8] {
+    let mut reverse = ChunkSeq::new[u8]();
+    let mut magnitude = absolute(in value);
+    if magnitude.limbs.len() == 0 {
+        reverse.push(ASCII_ZERO);
+    }
+    while magnitude.limbs.len() != 0 {
+        let (quotient, digit) = divide_by_ten(in magnitude);
+        reverse.push(wrapping_u8(wrapping_add(widen_u64(ASCII_ZERO), digit)));
+        magnitude = quotient;
+    }
+    let mut result = ChunkSeq::new[u8]();
+    if value.negative {
+        result.push(ASCII_MINUS);
+    }
+    let mut i = reverse.len();
+    while i > 0 {
+        i = wrapping_sub(i, 1);
+        result.push(reverse.try_get(i).unwrap_or(ASCII_ZERO));
+    }
+    result
+}
+
+fn limb(in n: Int, i: u64) -> u64 {
+    widen_u64(n.limbs.try_get(i).unwrap_or(0))
+}
+
+fn magnitude_compare(in a: Int, in b: Int) -> i64 {
+    if a.limbs.len() < b.limbs.len() {
+        return -1;
+    }
+    if a.limbs.len() > b.limbs.len() {
+        return 1;
+    }
+    let mut i = a.limbs.len();
+    while i > 0 {
+        i = wrapping_sub(i, 1);
+        if limb(in a, i) < limb(in b, i) {
+            return -1;
+        }
+        if limb(in a, i) > limb(in b, i) {
+            return 1;
+        }
+    }
+    0
+}
+
+pub fn compare(in a: Int, in b: Int) -> i64 {
+    if a.negative != b.negative {
+        return if a.negative { -1 } else { 1 };
+    }
+    let order = magnitude_compare(in a, in b);
+    if a.negative {
+        wrapping_sub(0, order)
+    } else {
+        order
+    }
+}
+
+fn normalize(inout value: Int) {
+    while value.limbs.len() > 0
+        && value.limbs.try_get(wrapping_sub(value.limbs.len(), 1)).unwrap_or(0) == 0
+    {
+        let removed = value.limbs.pop();
+    }
+    if value.limbs.len() == 0 {
+        value.negative = false;
+    }
+}
+
+fn magnitude_add(in a: Int, in b: Int, negative: bool) -> Int {
+    let mut out = Int { negative: negative, limbs: ChunkSeq::new[u32]() };
+    let n = if a.limbs.len() > b.limbs.len() {
+        a.limbs.len()
+    } else {
+        b.limbs.len()
+    };
+    let mut carry: u64 = 0;
+    for i in 0..n {
+        let sum = wrapping_add(wrapping_add(limb(in a, i), limb(in b, i)), carry);
+        out.limbs.push(wrapping_u32(sum % BASE));
+        carry = sum / BASE;
+    }
+    if carry != 0 {
+        out.limbs.push(wrapping_u32(carry));
+    }
+    normalize(inout out);
+    out
+}
+
+// Requires |a| >= |b|. Every intermediate fits in u64.
+fn magnitude_sub(in a: Int, in b: Int, negative: bool) -> Int {
+    let mut out = Int { negative: negative, limbs: ChunkSeq::new[u32]() };
+    let mut borrow: u64 = 0;
+    for i in 0..a.limbs.len() {
+        let x = limb(in a, i);
+        let y = wrapping_add(limb(in b, i), borrow);
+        if x >= y {
+            out.limbs.push(wrapping_u32(wrapping_sub(x, y)));
+            borrow = 0;
+        } else {
+            out.limbs.push(wrapping_u32(wrapping_sub(wrapping_add(BASE, x), y)));
+            borrow = 1;
+        }
+    }
+    normalize(inout out);
+    out
+}
+
+pub fn add(in a: Int, in b: Int) -> Int {
+    if a.negative == b.negative {
+        return magnitude_add(in a, in b, a.negative);
+    }
+    if magnitude_compare(in a, in b) >= 0 {
+        magnitude_sub(in a, in b, a.negative)
+    } else {
+        magnitude_sub(in b, in a, b.negative)
+    }
+}
+
+pub fn subtract(in a: Int, in b: Int) -> Int {
+    let mut flipped = Int { negative: !b.negative, limbs: ChunkSeq::new[u32]() };
+    flipped.limbs.extend(in b.limbs.as_slice());
+    normalize(inout flipped);
+    add(in a, in flipped)
+}
+
+pub fn multiply(in a: Int, in b: Int) -> Int {
+    let mut out = Int { negative: a.negative != b.negative, limbs: ChunkSeq::new[u32]() };
+    for i in 0..wrapping_add(a.limbs.len(), b.limbs.len()) {
+        out.limbs.push(0);
+    }
+    for i in 0..a.limbs.len() {
+        let mut carry: u64 = 0;
+        for j in 0..b.limbs.len() {
+            let index = wrapping_add(i, j);
+            // A product plus the existing limb and carry is at most u64::MAX.
+            let product = wrapping_add(
+                wrapping_add(
+                    wrapping_mul(limb(in a, i), limb(in b, j)),
+                    widen_u64(out.limbs.try_get(index).unwrap_or(0))
+                ),
+                carry
+            );
+            let ok = out.limbs.try_set(index, wrapping_u32(product % BASE));
+            carry = product / BASE;
+        }
+        let ok = out.limbs.try_set(wrapping_add(i, b.limbs.len()), wrapping_u32(carry));
+    }
+    normalize(inout out);
+    out
+}
+
+fn magnitude_copy(in value: Int) -> Int {
+    let mut result = zero();
+    result.limbs.extend(in value.limbs.as_slice());
+    result
+}
+
+// Euclidean division: a = b*q + r, with 0 <= r < |b|. Division by zero
+// returns None. The binary long-division implementation is intentionally
+// simple and is not yet optimized for large mathematical values.
+pub fn div_rem(in dividend: Int, in divisor: Int) -> Option[(Int, Int)] {
+    if divisor.limbs.len() == 0 {
+        return Option::None;
+    }
+    let bits = match checked_mul_u64(dividend.limbs.len(), LIMB_BITS) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    let divisor_magnitude = magnitude_copy(in divisor);
+    let one = from_i64(1);
+    let mut quotient = zero();
+    let mut remainder = zero();
+    let mut position = bits;
+    while position > 0 {
+        position = wrapping_sub(position, 1);
+        quotient = magnitude_add(in quotient, in quotient, false);
+        remainder = magnitude_add(in remainder, in remainder, false);
+        let mut source = limb(in dividend, position / LIMB_BITS);
+        for i in 0..(position % LIMB_BITS) {
+            source = source / 2;
+        }
+        if source % 2 == 1 {
+            remainder = magnitude_add(in remainder, in one, false);
+        }
+        if magnitude_compare(in remainder, in divisor_magnitude) >= 0 {
+            remainder = magnitude_sub(in remainder, in divisor_magnitude, false);
+            quotient = magnitude_add(in quotient, in one, false);
+        }
+    }
+    if dividend.negative && remainder.limbs.len() != 0 {
+        quotient = magnitude_add(in quotient, in one, false);
+        remainder = magnitude_sub(in divisor_magnitude, in remainder, false);
+    }
+    quotient.negative = dividend.negative != divisor.negative;
+    normalize(inout quotient);
+    Option::Some((quotient, remainder))
+}
+
+pub fn to_i64(in value: Int) -> Option[i64] {
+    if value.limbs.len() > 2 {
+        return Option::None;
+    }
+    let magnitude = wrapping_add(limb(in value, 0), wrapping_mul(limb(in value, 1), BASE));
+    if value.negative {
+        if magnitude > I64_MIN_MAGNITUDE {
+            return Option::None;
+        }
+        Option::Some(wrapping_i64(wrapping_sub(0, magnitude)))
+    } else {
+        if magnitude > I64_MAX_MAGNITUDE {
+            return Option::None;
+        }
+        Option::Some(wrapping_i64(magnitude))
+    }
+}
+
+pub fn to_u64(in value: Int) -> Option[u64] {
+    if value.negative || value.limbs.len() > 2 {
+        return Option::None;
+    }
+    Option::Some(wrapping_add(limb(in value, 0), wrapping_mul(limb(in value, 1), BASE)))
+}
+
+test {
+    fn same_bytes(in a: ChunkSeq[u8], in b: Slice[u8]) -> bool {
+        if a.len() != b.len() {
+            return false;
+        }
+        for i in 0..a.len() {
+            if a.try_get(i) != b.try_get(i) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn test_decimal_roundtrip_and_invalid_input() -> bool {
+        let text = "-1844674407370955161618446744073709551615".as_bytes();
+        let number = match from_decimal(in text) {
+            Option::Some(value) => value,
+            Option::None => return false
+        };
+        let printed = decimal_bytes(in number);
+        if !same_bytes(in printed, in text) {
+            return false;
+        }
+        let zero_text = "-0000".as_bytes();
+        let z = match from_decimal(in zero_text) {
+            Option::Some(value) => value,
+            Option::None => return false
+        };
+        let rendered_zero = decimal_bytes(in z);
+        if !same_bytes(in rendered_zero, in "0".as_bytes()) {
+            return false;
+        }
+        match from_decimal(in "12x".as_bytes()) {
+            Option::Some(value) => return false,
+            Option::None => {}
+        }
+        match from_decimal(in "-".as_bytes()) {
+            Option::Some(value) => false,
+            Option::None => true
+        }
+    }
+
+    fn test_decimal_product_above_u128() -> bool {
+        // (2^64)^2 is one above the largest u128 value.
+        let value = match from_decimal(in "18446744073709551616".as_bytes()) {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
+        let product = multiply(in value, in value);
+        let rendered = decimal_bytes(in product);
+        same_bytes(in rendered, in "340282366920938463463374607431768211456".as_bytes())
+    }
+
+    fn test_absolute_value() -> bool {
+        let negative = from_i64(-7);
+        let positive = from_i64(7);
+        let z = zero();
+        let a = absolute(in negative);
+        let b = absolute(in positive);
+        let c = absolute(in z);
+        to_i64(in a) == Option::Some(7)
+            && a.eq(in b)
+            && negative.cmp(in positive) == Ordering::Less
+            && compare(in c, in z) == 0
+            && to_i64(in negative) == Option::Some(-7)
+    }
+
+    fn test_unsigned_view_boundaries() -> bool {
+        let maximum = from_u64(18446744073709551615);
+        if to_u64(in maximum) != Option::Some(18446744073709551615) {
+            return false;
+        }
+        match to_i64(in maximum) {
+            Option::Some(value) => return false,
+            Option::None => {}
+        }
+        let one = from_u64(1);
+        let too_large = add(in maximum, in one);
+        match to_u64(in too_large) {
+            Option::Some(value) => return false,
+            Option::None => {}
+        }
+        let negative = from_i64(-1);
+        match to_u64(in negative) {
+            Option::Some(value) => false,
+            Option::None => true
+        }
+    }
+
+    fn test_euclidean_division_signs_and_zero() -> bool {
+        let zero_value = zero();
+        let positive = from_i64(7);
+        let negative = from_i64(-7);
+        let three = from_i64(3);
+        let minus_three = from_i64(-3);
+        let five = from_i64(5);
+        let (q5, r5) = match div_rem(in five, in three) {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
+        if to_i64(in q5) != Option::Some(1) || to_i64(in r5) != Option::Some(2) {
+            return false;
+        }
+        match div_rem(in positive, in zero_value) {
+            Option::Some(value) => return false,
+            Option::None => {}
+        }
+        let (q1, r1) = match div_rem(in positive, in three) {
+            Option::Some(v) => v,
+            Option::None => return false
+        };
+        let (q2, r2) = match div_rem(in negative, in three) {
+            Option::Some(v) => v,
+            Option::None => return false
+        };
+        let (q3, r3) = match div_rem(in positive, in minus_three) {
+            Option::Some(v) => v,
+            Option::None => return false
+        };
+        let (q4, r4) = match div_rem(in negative, in minus_three) {
+            Option::Some(v) => v,
+            Option::None => return false
+        };
+        to_i64(in q1) == Option::Some(2)
+            && to_i64(in r1) == Option::Some(1)
+            && to_i64(in q2) == Option::Some(-3)
+            && to_i64(in r2) == Option::Some(2)
+            && to_i64(in q3) == Option::Some(-2)
+            && to_i64(in r3) == Option::Some(1)
+            && to_i64(in q4) == Option::Some(3)
+            && to_i64(in r4) == Option::Some(2)
+    }
+
+    fn test_division_beyond_i64() -> bool {
+        let max = from_i64(9223372036854775807);
+        let one = from_i64(1);
+        let large = add(in max, in one);
+        let three = from_i64(3);
+        let (q, r) = match div_rem(in large, in three) {
+            Option::Some(v) => v,
+            Option::None => return false
+        };
+        let product = multiply(in q, in three);
+        let reconstructed = add(in product, in r);
+        if compare(in reconstructed, in large) != 0 || to_i64(in r) != Option::Some(2) {
+            return false;
+        }
+        let min = from_i64(-9223372036854775808);
+        let minus_one = from_i64(-1);
+        let (quotient, remainder) = match div_rem(in min, in minus_one) {
+            Option::Some(v) => v,
+            Option::None => return false
+        };
+        compare(in quotient, in large) == 0 && to_i64(in remainder) == Option::Some(0)
+    }
+
+    fn test_small_integer_arithmetic() -> bool {
+        for i in 0..11 {
+            let x = wrapping_sub(wrapping_i64(i), 5);
+            for j in 0..11 {
+                let y = wrapping_sub(wrapping_i64(j), 5);
+                let a = from_i64(x);
+                let b = from_i64(y);
+                let sum = add(in a, in b);
+                let difference = subtract(in a, in b);
+                let product = multiply(in a, in b);
+                if to_i64(in sum) != Option::Some(wrapping_add(x, y))
+                    || to_i64(in difference) != Option::Some(wrapping_sub(x, y))
+                    || to_i64(in product) != Option::Some(wrapping_mul(x, y))
+                {
+                    return false;
+                }
+                let expected = if x < y {
+                    -1
+                } else if x > y {
+                    1
+                } else {
+                    0
+                };
+                if compare(in a, in b) != expected {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    fn test_boundaries_and_canonical_zero() -> bool {
+        let min = from_i64(-9223372036854775808);
+        let max = from_i64(9223372036854775807);
+        if to_i64(in min) != Option::Some(-9223372036854775808)
+            || to_i64(in max) != Option::Some(9223372036854775807)
+        {
+            return false;
+        }
+        let sum = add(in min, in max);
+        if to_i64(in sum) != Option::Some(-1) {
+            return false;
+        }
+        let difference = subtract(in min, in min);
+        let z = zero();
+        let from_zero = from_i64(0);
+        compare(in from_zero, in z) == 0
+            && compare(in difference, in z) == 0
+            && to_i64(in difference) == Option::Some(0)
+    }
+
+    fn test_unbounded_arithmetic_and_signs() -> bool {
+        let max = from_i64(9223372036854775807);
+        let one = from_i64(1);
+        let outside = add(in max, in one);
+        match to_i64(in outside) {
+            Option::Some(value) => return false,
+            Option::None => {}
+        }
+        let round_trip = subtract(in outside, in one);
+        if compare(in round_trip, in max) != 0 {
+            return false;
+        }
+        let minus = from_i64(-3);
+        let seven = from_i64(7);
+        let product = multiply(in minus, in seven);
+        if to_i64(in product) != Option::Some(-21) {
+            return false;
+        }
+        let square = multiply(in outside, in outside);
+        let restored = add(in square, in product);
+        let undone = subtract(in restored, in product);
+        compare(in undone, in square) == 0
+    }
+
+    fn test_cross_limb_multiplication() -> bool {
+        let x = from_i64(4294967295);
+        let product = multiply(in x, in x);
+        let base = from_i64(4294967296);
+        let base_square = multiply(in base, in base);
+        let twice_base = add(in base, in base);
+        let expected_without_one = subtract(in base_square, in twice_base);
+        let one = from_i64(1);
+        let expected = add(in expected_without_one, in one);
+        compare(in product, in expected) == 0
+    }
+}

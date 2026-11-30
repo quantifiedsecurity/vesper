@@ -1,0 +1,444 @@
+// Bounded search for directly or proportionally opposing exact-integer
+// inequalities. Every result is replayed by the arbitrary-precision Farkas
+// kernel. Failure is inconclusive; multi-row conflicts are not searched here.
+use @vesper-std/verify::{
+    Int, zero, from_i64, add, compare, limb_count, absolute, copy_int, div_rem
+};
+use @vesper/cert::big_farkas::{check_conflict, check_rounded_conflict};
+
+const MAX_ROWS: u64 = 256;
+const MAX_COLUMNS: u64 = 64;
+const MAX_INPUT_LIMBS: u64 = 128;
+const MAX_RATIO_LIMBS: u64 = 8;
+const MAX_GCD_STEPS: u64 = 512;
+
+pub struct IntegerWitness {
+    pub divisors: ChunkSeq[Int],
+    pub weights: ChunkSeq[Int]
+}
+
+fn spend(inout remaining: u64) -> bool {
+    if remaining == 0 {
+        return false;
+    }
+    remaining = wrapping_sub(remaining, 1);
+    true
+}
+
+// A conservative integer-cut search: use the first nonzero coefficient as
+// divisor when it divides the whole row, otherwise retain divisor one.
+// Normalization is bounded separately by a number of division operations and
+// by MAX_RATIO_LIMBS. The complete result is replayed against the originals.
+pub fn find_integer_conflict(
+    columns: u64,
+    in coefficients: ChunkSeq[Int],
+    in bounds: ChunkSeq[Int],
+    normalization_budget: u64,
+    pair_budget: u64,
+    kernel_budget: u64
+) -> Option[IntegerWitness] {
+    if columns > MAX_COLUMNS
+        || bounds.len() == 0
+        || bounds.len() > MAX_ROWS
+        || coefficients.len() != wrapping_mul(columns, bounds.len())
+    {
+        return Option::None;
+    }
+    let z = zero();
+    let one = from_i64(1);
+    let mut remaining = normalization_budget;
+    let mut reduced = ChunkSeq::new[Int]();
+    let mut reduced_bounds = ChunkSeq::new[Int]();
+    let mut divisors = ChunkSeq::new[Int]();
+    for row in 0..bounds.len() {
+        let mut d = copy_int(in one);
+        let mut found = false;
+        for column in 0..columns {
+            let index = wrapping_add(wrapping_mul(row, columns), column);
+            match coefficients.try_get(index) {
+                Option::Some(value) => {
+                    if limb_count(in value) > MAX_RATIO_LIMBS {
+                        return Option::None;
+                    }
+                    if !found && compare(in value, in z) != 0 {
+                        d = absolute(in value);
+                        found = true;
+                    }
+                },
+                Option::None => return Option::None,
+            }
+        }
+        for column in 0..columns {
+            let index = wrapping_add(wrapping_mul(row, columns), column);
+            match coefficients.try_get(index) {
+                Option::Some(value) => {
+                    if !spend(inout remaining) {
+                        return Option::None;
+                    }
+                    let (q, r) = match div_rem(in value, in d) {
+                        Option::Some(pair) => pair,
+                        Option::None => return Option::None
+                    };
+                    if compare(in r, in z) != 0 {
+                        d = copy_int(in one);
+                        break;
+                    }
+                },
+                Option::None => return Option::None,
+            }
+        }
+        for column in 0..columns {
+            let index = wrapping_add(wrapping_mul(row, columns), column);
+            match coefficients.try_get(index) {
+                Option::Some(value) => {
+                    if !spend(inout remaining) {
+                        return Option::None;
+                    }
+                    let (q, r) = match div_rem(in value, in d) {
+                        Option::Some(pair) => pair,
+                        Option::None => return Option::None
+                    };
+                    if compare(in r, in z) != 0 {
+                        return Option::None;
+                    }
+                    reduced.push(q);
+                },
+                Option::None => return Option::None,
+            }
+        }
+        match bounds.try_get(row) {
+            Option::Some(value) => {
+                if limb_count(in value) > MAX_RATIO_LIMBS || !spend(inout remaining) {
+                    return Option::None;
+                }
+                let (q, r) = match div_rem(in value, in d) {
+                    Option::Some(pair) => pair,
+                    Option::None => return Option::None
+                };
+                reduced_bounds.push(q);
+            },
+            Option::None => return Option::None,
+        }
+        divisors.push(d);
+    }
+    let weights = match find_conflict(
+        columns,
+        in reduced,
+        in reduced_bounds,
+        pair_budget,
+        kernel_budget
+    ) {
+        Option::Some(value) => value,
+        Option::None =>
+            match find_proportional(
+                columns,
+                in reduced,
+                in reduced_bounds,
+                pair_budget,
+                kernel_budget
+            )
+        {
+            Option::Some(value) => value,
+            Option::None => return Option::None,
+        },
+    };
+    if !check_rounded_conflict(
+        columns,
+        in coefficients,
+        in bounds,
+        in divisors,
+        in weights,
+        kernel_budget
+    ) {
+        return Option::None;
+    }
+    Option::Some(IntegerWitness { divisors: divisors, weights: weights })
+}
+
+fn factors(in a: Int, in b: Int) -> Option[(Int, Int)] {
+    let z = zero();
+    let ca = compare(in a, in z);
+    let cb = compare(in b, in z);
+    if ca == 0
+        || cb == 0
+        || ca == cb
+        || limb_count(in a) > MAX_RATIO_LIMBS
+        || limb_count(in b) > MAX_RATIO_LIMBS
+    {
+        return Option::None;
+    }
+    let abs_a = absolute(in a);
+    let abs_b = absolute(in b);
+    let mut x = copy_int(in abs_a);
+    let mut y = copy_int(in abs_b);
+    let mut steps: u64 = 0;
+    while compare(in y, in z) != 0 {
+        if steps >= MAX_GCD_STEPS {
+            return Option::None;
+        }
+        steps = wrapping_add(steps, 1);
+        let (quotient, remainder) = match div_rem(in x, in y) {
+            Option::Some(value) => value,
+            Option::None => return Option::None,
+        };
+        let previous = replace(inout y, remainder);
+        x = previous;
+    }
+    let (wa, ra) = match div_rem(in abs_b, in x) {
+        Option::Some(value) => value,
+        Option::None => return Option::None
+    };
+    let (wb, rb) = match div_rem(in abs_a, in x) {
+        Option::Some(value) => value,
+        Option::None => return Option::None
+    };
+    if compare(in ra, in z) != 0 || compare(in rb, in z) != 0 {
+        return Option::None;
+    }
+    Option::Some((wa, wb))
+}
+
+// Discover proportional opposing rows with exact-integer multipliers. GCD
+// search is capped separately from pair count and kernel replay budgets.
+pub fn find_proportional(
+    columns: u64,
+    in coefficients: ChunkSeq[Int],
+    in bounds: ChunkSeq[Int],
+    pair_budget: u64,
+    kernel_budget: u64
+) -> Option[ChunkSeq[Int]] {
+    if columns > MAX_COLUMNS
+        || bounds.len() == 0
+        || bounds.len() > MAX_ROWS
+        || coefficients.len() != wrapping_mul(columns, bounds.len())
+    {
+        return Option::None;
+    }
+    let z = zero();
+    let mut remaining = pair_budget;
+    for first in 0..bounds.len() {
+        for second in wrapping_add(first, 1)..bounds.len() {
+            if remaining == 0 {
+                return Option::None;
+            }
+            remaining = wrapping_sub(remaining, 1);
+            for column in 0..columns {
+                let ai = wrapping_add(wrapping_mul(first, columns), column);
+                let bi = wrapping_add(wrapping_mul(second, columns), column);
+                match coefficients.try_get(ai) {
+                    Option::Some(a) => match coefficients.try_get(bi) {
+                        Option::Some(b) => if compare(in a, in z) != 0 || compare(in b, in z) != 0 {
+                            let (wa, wb) = match factors(in a, in b) {
+                                Option::Some(value) => value,
+                                Option::None => break,
+                            };
+                            let mut weights = ChunkSeq::new[Int]();
+                            for row in 0..bounds.len() {
+                                if row == first {
+                                    weights.push(copy_int(in wa));
+                                } else if row == second {
+                                    weights.push(copy_int(in wb));
+                                } else {
+                                    weights.push(zero());
+                                }
+                            }
+                            if check_conflict(
+                                columns,
+                                in coefficients,
+                                in bounds,
+                                in weights,
+                                kernel_budget
+                            ) {
+                                return Option::Some(weights);
+                            }
+                            // Any later nonzero coefficient must have the same ratio.
+                            break;
+                        },
+                        Option::None => return Option::None,
+                    },
+                    Option::None => return Option::None,
+                }
+            }
+        }
+    }
+    Option::None
+}
+
+fn weights(rows: u64, a: u64, b: u64) -> ChunkSeq[Int] {
+    let mut out = ChunkSeq::new[Int]();
+    for i in 0..rows {
+        out.push(from_i64(if i == a || i == b { 1 } else { 0 }));
+    }
+    out
+}
+
+// The pair budget bounds search; kernel_budget separately bounds replay work.
+pub fn find_conflict(
+    columns: u64,
+    in coefficients: ChunkSeq[Int],
+    in bounds: ChunkSeq[Int],
+    budget: u64,
+    kernel_budget: u64
+) -> Option[ChunkSeq[Int]] {
+    if columns > MAX_COLUMNS
+        || bounds.len() == 0
+        || bounds.len() > MAX_ROWS
+        || coefficients.len() != wrapping_mul(columns, bounds.len())
+    {
+        return Option::None;
+    }
+    // Bound operand sizes before performing untrusted-search arithmetic.
+    for i in 0..coefficients.len() {
+        match coefficients.try_get(i) {
+            Option::Some(value) => if limb_count(in value) > MAX_INPUT_LIMBS {
+                return Option::None;
+            },
+            Option::None => return Option::None,
+        }
+    }
+    for i in 0..bounds.len() {
+        match bounds.try_get(i) {
+            Option::Some(value) => if limb_count(in value) > MAX_INPUT_LIMBS {
+                return Option::None;
+            },
+            Option::None => return Option::None,
+        }
+    }
+    let z = zero();
+    let mut remaining = budget;
+    for first in 0..bounds.len() {
+        if remaining == 0 {
+            return Option::None;
+        }
+        remaining = wrapping_sub(remaining, 1);
+        let mut row_zero = true;
+        for column in 0..columns {
+            match coefficients.try_get(wrapping_add(wrapping_mul(first, columns), column)) {
+                Option::Some(value) => if compare(in value, in z) != 0 {
+                    row_zero = false;
+                },
+                Option::None => return Option::None,
+            }
+        }
+        if row_zero {
+            let candidate = weights(bounds.len(), first, first);
+            if check_conflict(columns, in coefficients, in bounds, in candidate, kernel_budget) {
+                return Option::Some(candidate);
+            }
+        }
+        for second in wrapping_add(first, 1)..bounds.len() {
+            if remaining == 0 {
+                return Option::None;
+            }
+            remaining = wrapping_sub(remaining, 1);
+            let mut opposite = true;
+            for column in 0..columns {
+                let ai = wrapping_add(wrapping_mul(first, columns), column);
+                let bi = wrapping_add(wrapping_mul(second, columns), column);
+                match coefficients.try_get(ai) {
+                    Option::Some(a) => match coefficients.try_get(bi) {
+                        Option::Some(b) => {
+                            let sum = add(in a, in b);
+                            if compare(in sum, in z) != 0 {
+                                opposite = false;
+                            }
+                        },
+                        Option::None => return Option::None,
+                    },
+                    Option::None => return Option::None,
+                }
+            }
+            if opposite {
+                let candidate = weights(bounds.len(), first, second);
+                if check_conflict(
+                    columns,
+                    in coefficients,
+                    in bounds,
+                    in candidate,
+                    kernel_budget
+                ) {
+                    return Option::Some(candidate);
+                }
+            }
+        }
+    }
+    Option::None
+}
+
+test {
+    use @vesper-std/verify::{subtract, from_decimal};
+
+    fn test_big_integer_cut_search() -> bool {
+        let large = match from_decimal(in "18446744073709551616".as_bytes()) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let z = zero();
+        let negative = subtract(in z, in large);
+        let mut coefficients = ChunkSeq::new[Int]();
+        coefficients.push(large);
+        coefficients.push(negative);
+        let mut bounds = ChunkSeq::new[Int]();
+        bounds.push(from_i64(1));
+        bounds.push(from_i64(-1));
+        match find_integer_conflict(1, in coefficients, in bounds, 5, 2, 1000000) {
+            Option::Some(value) => return false,
+            Option::None => {}
+        }
+        let witness = match find_integer_conflict(1, in coefficients, in bounds, 6, 2, 1000000) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        check_rounded_conflict(
+            1,
+            in coefficients,
+            in bounds,
+            in witness.divisors,
+            in witness.weights,
+            1000000
+        )
+    }
+    fn test_proportional_large_coefficients() -> bool {
+        let max = from_i64(9223372036854775807);
+        let one = from_i64(1);
+        let z = zero();
+        let large = add(in max, in one);
+        let twice = add(in large, in large);
+        let negative = subtract(in z, in twice);
+        let mut coefficients = ChunkSeq::new[Int]();
+        coefficients.push(large);
+        coefficients.push(negative);
+        let mut bounds = ChunkSeq::new[Int]();
+        bounds.push(zero());
+        bounds.push(from_i64(-1));
+        let proof = match find_proportional(1, in coefficients, in bounds, 1, 1000) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        check_conflict(1, in coefficients, in bounds, in proof, 1000)
+    }
+    fn test_find_large_conflict() -> bool {
+        let max = from_i64(9223372036854775807);
+        let one = from_i64(1);
+        let z = zero();
+        let large = add(in max, in one);
+        let negative = subtract(in z, in large);
+        let mut coefficients = ChunkSeq::new[Int]();
+        coefficients.push(large);
+        coefficients.push(negative);
+        let mut bounds = ChunkSeq::new[Int]();
+        bounds.push(zero());
+        bounds.push(from_i64(-1));
+        let proof = match find_conflict(1, in coefficients, in bounds, 2, 1000) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        if !check_conflict(1, in coefficients, in bounds, in proof, 1000) {
+            return false;
+        }
+        match find_conflict(1, in coefficients, in bounds, 1, 1000) {
+            Option::Some(value) => false,
+            Option::None => true,
+        }
+    }
+}

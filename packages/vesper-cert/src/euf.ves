@@ -1,0 +1,460 @@
+// Equality proof checking for an explicitly supplied ground term DAG.
+// Term IDs index `symbols`; children occupy the corresponding offset range.
+// Children must precede their parent. Symbol IDs must encode signatures in the
+// trusted problem representation (including arity and sorts).
+//
+// The caller supplies the exact equalities available in the current theory
+// context. This checker does not turn an arbitrary equality into an axiom.
+
+pub const REFL: u64 = 0;
+pub const ASSUME: u64 = 1;
+pub const SYMM: u64 = 2;
+pub const TRANS: u64 = 3;
+pub const CONG: u64 = 4;
+
+fn at(in xs: ChunkSeq[u64], i: u64) -> u64 {
+    xs.try_get(i).unwrap_or(0)
+}
+
+fn earlier_equal(
+    in left: ChunkSeq[u64],
+    in right: ChunkSeq[u64],
+    limit: u64,
+    a: u64,
+    b: u64
+) -> bool {
+    for i in 0..limit {
+        if (at(in left, i) == a && at(in right, i) == b)
+            || (at(in left, i) == b && at(in right, i) == a)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+// Each step proves left[i] = right[i]. ASSUME uses ref_a as an index into
+// premise_left/right; SYMM uses one prior step; TRANS uses two prior steps;
+// CONG uses previously checked equalities for each pair of child terms.
+// Success requires a nonempty proof ending in the requested ordered equality.
+pub fn check_equality(
+    in symbols: ChunkSeq[u64],
+    in offsets: ChunkSeq[u64],
+    in children: ChunkSeq[u64],
+    in premise_left: ChunkSeq[u64],
+    in premise_right: ChunkSeq[u64],
+    in rules: ChunkSeq[u64],
+    in left: ChunkSeq[u64],
+    in right: ChunkSeq[u64],
+    in ref_a: ChunkSeq[u64],
+    in ref_b: ChunkSeq[u64],
+    goal_left: u64,
+    goal_right: u64
+) -> bool {
+    if offsets.len() == 0
+        || wrapping_sub(offsets.len(), 1) != symbols.len()
+        || premise_left.len() != premise_right.len()
+        || rules.len() == 0
+        || rules.len() != left.len()
+        || rules.len() != right.len()
+        || rules.len() != ref_a.len()
+        || rules.len() != ref_b.len()
+    {
+        return false;
+    }
+    if at(in offsets, 0) != 0 || at(in offsets, symbols.len()) != children.len() {
+        return false;
+    }
+    for term in 0..symbols.len() {
+        let start = at(in offsets, term);
+        let end = at(in offsets, wrapping_add(term, 1));
+        if end < start || end > children.len() {
+            return false;
+        }
+        for i in start..end {
+            if at(in children, i) >= term {
+                return false;
+            }
+        }
+    }
+    for i in 0..premise_left.len() {
+        if at(in premise_left, i) >= symbols.len() || at(in premise_right, i) >= symbols.len() {
+            return false;
+        }
+    }
+    for i in 0..rules.len() {
+        let a = at(in left, i);
+        let b = at(in right, i);
+        let x = at(in ref_a, i);
+        let y = at(in ref_b, i);
+        if a >= symbols.len() || b >= symbols.len() {
+            return false;
+        }
+        let rule = at(in rules, i);
+        if rule == REFL {
+            if a != b {
+                return false;
+            }
+        } else if rule == ASSUME {
+            if x >= premise_left.len()
+                || a != at(in premise_left, x)
+                || b != at(in premise_right, x)
+            {
+                return false;
+            }
+        } else if rule == SYMM {
+            if x >= i {
+                return false;
+            }
+            if a != at(in right, x) || b != at(in left, x) {
+                return false;
+            }
+        } else if rule == TRANS {
+            if x >= i || y >= i {
+                return false;
+            }
+            if a != at(in left, x) || at(in right, x) != at(in left, y) || b != at(in right, y) {
+                return false;
+            }
+        } else if rule == CONG {
+            if at(in symbols, a) != at(in symbols, b) {
+                return false;
+            }
+            let a_start = at(in offsets, a);
+            let a_end = at(in offsets, wrapping_add(a, 1));
+            let b_start = at(in offsets, b);
+            let b_end = at(in offsets, wrapping_add(b, 1));
+            if wrapping_sub(a_end, a_start) != wrapping_sub(b_end, b_start) {
+                return false;
+            }
+            for j in 0..wrapping_sub(a_end, a_start) {
+                let ac = at(in children, wrapping_add(a_start, j));
+                let bc = at(in children, wrapping_add(b_start, j));
+                if ac != bc && !earlier_equal(in left, in right, i, ac, bc) {
+                    return false;
+                }
+            }
+        } else {
+            return false;
+        }
+    }
+    let last = wrapping_sub(rules.len(), 1);
+    at(in left, last) == goal_left && at(in right, last) == goal_right
+}
+
+// Check a Horn equality lemma (not its addition to a propositional proof).
+// Atom variable i+1 denotes atom_left[i] = atom_right[i] in the caller's
+// trusted VC encoding. Negated equality literals become assumptions and the
+// single positive equality is the goal. General EUF clauses and disequality
+// conflicts are outside this entry point.
+pub fn check_horn_lemma(
+    in symbols: ChunkSeq[u64],
+    in offsets: ChunkSeq[u64],
+    in children: ChunkSeq[u64],
+    in atom_left: ChunkSeq[u64],
+    in atom_right: ChunkSeq[u64],
+    in clause: ChunkSeq[u64],
+    in rules: ChunkSeq[u64],
+    in left: ChunkSeq[u64],
+    in right: ChunkSeq[u64],
+    in ref_a: ChunkSeq[u64],
+    in ref_b: ChunkSeq[u64]
+) -> bool {
+    if atom_left.len() != atom_right.len() {
+        return false;
+    }
+    let mut premises_left = ChunkSeq::new[u64]();
+    let mut premises_right = ChunkSeq::new[u64]();
+    let mut has_goal = false;
+    let mut goal_left: u64 = 0;
+    let mut goal_right: u64 = 0;
+    for i in 0..atom_left.len() {
+        if at(in atom_left, i) >= symbols.len() || at(in atom_right, i) >= symbols.len() {
+            return false;
+        }
+    }
+    for i in 0..clause.len() {
+        let lit = at(in clause, i);
+        if lit < 2 || lit / 2 > atom_left.len() {
+            return false;
+        }
+        let index = wrapping_sub(lit / 2, 1);
+        let l = at(in atom_left, index);
+        let r = at(in atom_right, index);
+        if lit % 2 == 1 {
+            premises_left.push(l);
+            premises_right.push(r);
+        } else {
+            if has_goal {
+                return false;
+            }
+            has_goal = true;
+            goal_left = l;
+            goal_right = r;
+        }
+    }
+    if !has_goal {
+        return false;
+    }
+    check_equality(
+        in symbols,
+        in offsets,
+        in children,
+        in premises_left,
+        in premises_right,
+        in rules,
+        in left,
+        in right,
+        in ref_a,
+        in ref_b,
+        goal_left,
+        goal_right
+    )
+}
+
+test {
+    fn test_symmetry_transitivity_and_forward_reference() -> bool {
+        let mut symbols = ChunkSeq::new[u64]();
+        symbols.push(10);
+        symbols.push(11);
+        symbols.push(12);
+        let mut offsets = ChunkSeq::new[u64]();
+        offsets.push(0);
+        offsets.push(0);
+        offsets.push(0);
+        offsets.push(0);
+        let children = ChunkSeq::new[u64]();
+        let mut premise_left = ChunkSeq::new[u64]();
+        premise_left.push(0);
+        premise_left.push(1);
+        let mut premise_right = ChunkSeq::new[u64]();
+        premise_right.push(1);
+        premise_right.push(2);
+        let mut rules = ChunkSeq::new[u64]();
+        rules.push(ASSUME);
+        rules.push(ASSUME);
+        rules.push(TRANS);
+        rules.push(SYMM);
+        rules.push(REFL);
+        let mut left = ChunkSeq::new[u64]();
+        left.push(0);
+        left.push(1);
+        left.push(0);
+        left.push(2);
+        left.push(2);
+        let mut right = ChunkSeq::new[u64]();
+        right.push(1);
+        right.push(2);
+        right.push(2);
+        right.push(0);
+        right.push(2);
+        let mut ref_a = ChunkSeq::new[u64]();
+        ref_a.push(0);
+        ref_a.push(1);
+        ref_a.push(0);
+        ref_a.push(2);
+        ref_a.push(0);
+        let mut ref_b = ChunkSeq::new[u64]();
+        ref_b.push(0);
+        ref_b.push(0);
+        ref_b.push(1);
+        ref_b.push(0);
+        ref_b.push(0);
+        if !check_equality(
+            in symbols,
+            in offsets,
+            in children,
+            in premise_left,
+            in premise_right,
+            in rules,
+            in left,
+            in right,
+            in ref_a,
+            in ref_b,
+            2,
+            2
+        ) {
+            return false;
+        }
+        let ok = ref_a.try_set(2, 2);
+        !check_equality(
+            in symbols,
+            in offsets,
+            in children,
+            in premise_left,
+            in premise_right,
+            in rules,
+            in left,
+            in right,
+            in ref_a,
+            in ref_b,
+            2,
+            2
+        )
+    }
+
+    fn test_congruence_and_rejections() -> bool {
+        // Terms: a, b, f(a), f(b). The only hypothesis is a = b.
+        let mut symbols = ChunkSeq::new[u64]();
+        symbols.push(10);
+        symbols.push(11);
+        symbols.push(12);
+        symbols.push(12);
+        let mut offsets = ChunkSeq::new[u64]();
+        offsets.push(0);
+        offsets.push(0);
+        offsets.push(0);
+        offsets.push(1);
+        offsets.push(2);
+        let mut children = ChunkSeq::new[u64]();
+        children.push(0);
+        children.push(1);
+        let mut premise_left = ChunkSeq::new[u64]();
+        premise_left.push(0);
+        let mut premise_right = ChunkSeq::new[u64]();
+        premise_right.push(1);
+        let mut rules = ChunkSeq::new[u64]();
+        rules.push(ASSUME);
+        rules.push(CONG);
+        let mut left = ChunkSeq::new[u64]();
+        left.push(0);
+        left.push(2);
+        let mut right = ChunkSeq::new[u64]();
+        right.push(1);
+        right.push(3);
+        let mut ref_a = ChunkSeq::new[u64]();
+        ref_a.push(0);
+        ref_a.push(0);
+        let mut ref_b = ChunkSeq::new[u64]();
+        ref_b.push(0);
+        ref_b.push(0);
+        if !check_equality(
+            in symbols,
+            in offsets,
+            in children,
+            in premise_left,
+            in premise_right,
+            in rules,
+            in left,
+            in right,
+            in ref_a,
+            in ref_b,
+            2,
+            3
+        ) {
+            return false;
+        }
+        let ok = symbols.try_set(3, 13);
+        if check_equality(
+            in symbols,
+            in offsets,
+            in children,
+            in premise_left,
+            in premise_right,
+            in rules,
+            in left,
+            in right,
+            in ref_a,
+            in ref_b,
+            2,
+            3
+        ) {
+            return false;
+        }
+        let ok = symbols.try_set(3, 12);
+        // Congruence accepts a previously proved equality in reverse order.
+        let ok = premise_left.try_set(0, 1);
+        let ok = premise_right.try_set(0, 0);
+        let ok = left.try_set(0, 1);
+        let ok = right.try_set(0, 0);
+        if !check_equality(
+            in symbols,
+            in offsets,
+            in children,
+            in premise_left,
+            in premise_right,
+            in rules,
+            in left,
+            in right,
+            in ref_a,
+            in ref_b,
+            2,
+            3
+        ) {
+            return false;
+        }
+        // An unrelated reflexive equality is not enough for congruence.
+        let ok = rules.try_set(0, REFL);
+        let ok = right.try_set(0, 1);
+        if check_equality(
+            in symbols,
+            in offsets,
+            in children,
+            in premise_left,
+            in premise_right,
+            in rules,
+            in left,
+            in right,
+            in ref_a,
+            in ref_b,
+            2,
+            3
+        ) {
+            return false;
+        }
+        let ok = rules.try_set(0, ASSUME);
+        let ok = premise_left.try_set(0, 0);
+        let ok = premise_right.try_set(0, 1);
+        let ok = left.try_set(0, 0);
+        let ok = right.try_set(0, 1);
+        if check_equality(
+            in symbols,
+            in offsets,
+            in children,
+            in premise_left,
+            in premise_right,
+            in rules,
+            in left,
+            in right,
+            in ref_a,
+            in ref_b,
+            3,
+            2
+        ) {
+            return false;
+        }
+        let ok = premise_right.try_set(0, 0);
+        if check_equality(
+            in symbols,
+            in offsets,
+            in children,
+            in premise_left,
+            in premise_right,
+            in rules,
+            in left,
+            in right,
+            in ref_a,
+            in ref_b,
+            2,
+            3
+        ) {
+            return false;
+        }
+        let ok = premise_right.try_set(0, 1);
+        let ok = children.try_set(1, 3);
+        !check_equality(
+            in symbols,
+            in offsets,
+            in children,
+            in premise_left,
+            in premise_right,
+            in rules,
+            in left,
+            in right,
+            in ref_a,
+            in ref_b,
+            2,
+            3
+        )
+    }
+}

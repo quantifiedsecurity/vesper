@@ -1,0 +1,189 @@
+// A bounded proof-producing baseline for small propositional problems.
+// It constructs RUP leaves from falsified input clauses, then resolves
+// adjacent assignment cubes. This is exponential and is not the CDCL engine.
+use @vesper/cert::check_refutation;
+use self::{search, UNKNOWN};
+
+pub const MAX_PROOF_VARIABLES: u64 = 8;
+
+pub struct Proof {
+    pub literals: ChunkSeq[u64],
+    pub offsets: ChunkSeq[u64],
+    pub hints: ChunkSeq[u64],
+    pub hint_offsets: ChunkSeq[u64],
+}
+
+fn bit(value: u64, index: u64) -> bool {
+    let mut shifted = value;
+    for i in 0..index {
+        shifted = shifted / 2;
+    }
+    shifted % 2 == 1
+}
+
+fn literal(variable: u64, value: bool) -> u64 {
+    let positive = wrapping_mul(variable, 2);
+    if value {
+        wrapping_add(positive, 1)
+    } else {
+        positive
+    }
+}
+
+// Returns a kernel-checked refutation only. SAT, invalid, unsupported and
+// too-large inputs return None. This is deliberately not an UNSAT oracle.
+pub fn prove(
+    in input: ChunkSeq[u64],
+    in input_offsets: ChunkSeq[u64],
+    variables: u64
+) -> Option[Proof] {
+    if variables > MAX_PROOF_VARIABLES {
+        return Option::None;
+    }
+    let mut total: u64 = 1;
+    for i in 0..variables {
+        total = wrapping_mul(total, 2);
+    }
+    let outcome = search(in input, in input_offsets, variables, total);
+    if outcome.status != UNKNOWN || outcome.checked != total {
+        return Option::None;
+    }
+    let mut proof = Proof {
+        literals: ChunkSeq::new[u64](),
+        offsets: ChunkSeq::new[u64](),
+        hints: ChunkSeq::new[u64](),
+        hint_offsets: ChunkSeq::new[u64]()
+    };
+    proof.offsets.push(0);
+    proof.hint_offsets.push(0);
+    let input_count = wrapping_sub(input_offsets.len(), 1);
+    for assignment in 0..total {
+        for v in 0..variables {
+            proof.literals.push(literal(wrapping_add(v, 1), bit(assignment, v)));
+        }
+        proof.offsets.push(proof.literals.len());
+        let mut found = false;
+        for clause in 0..input_count {
+            let start = input_offsets.try_get(clause).unwrap_or(0);
+            let end = input_offsets.try_get(wrapping_add(clause, 1)).unwrap_or(0);
+            let mut satisfied = false;
+            for i in start..end {
+                let lit = input.try_get(i).unwrap_or(0);
+                let value = bit(assignment, wrapping_sub(lit / 2, 1));
+                if value != (lit % 2 == 1) {
+                    satisfied = true;
+                }
+            }
+            if !satisfied {
+                proof.hints.push(clause);
+                found = true;
+                break;
+            }
+        }
+        if !found {
+            return Option::None;
+        }
+        proof.hint_offsets.push(proof.hints.len());
+    }
+    let mut level_count = total;
+    let mut level_start: u64 = 0;
+    let mut removed: u64 = 0;
+    while level_count > 1 {
+        let next_count = level_count / 2;
+        for pair in 0..next_count {
+            let first = wrapping_add(level_start, wrapping_mul(pair, 2));
+            proof.hints.push(wrapping_add(input_count, first));
+            proof.hints.push(wrapping_add(input_count, wrapping_add(first, 1)));
+            proof.hint_offsets.push(proof.hints.len());
+            for v in wrapping_add(removed, 1)..variables {
+                proof.literals.push(literal(
+                    wrapping_add(v, 1),
+                    bit(pair, wrapping_sub(v, wrapping_add(removed, 1)))
+                ));
+            }
+            proof.offsets.push(proof.literals.len());
+        }
+        level_start = wrapping_add(level_start, level_count);
+        level_count = next_count;
+        removed = wrapping_add(removed, 1);
+    }
+    if !check_refutation(
+        in input,
+        in input_offsets,
+        in proof.literals,
+        in proof.offsets,
+        in proof.hints,
+        in proof.hint_offsets
+    ) {
+        return Option::None;
+    }
+    Option::Some(proof)
+}
+
+test {
+    fn test_empty_clause_refutation() -> bool {
+        let input = ChunkSeq::new[u64]();
+        let mut offsets = ChunkSeq::new[u64]();
+        offsets.push(0);
+        offsets.push(0);
+        match prove(in input, in offsets, 0) {
+            Option::Some(proof) =>
+                check_refutation(
+                    in input,
+                    in offsets,
+                    in proof.literals,
+                    in proof.offsets,
+                    in proof.hints,
+                    in proof.hint_offsets
+                ),
+            Option::None => false,
+        }
+    }
+
+    fn test_prove_requires_branching() -> bool {
+        // All four binary clauses over x and y cannot hold together.
+        let mut input = ChunkSeq::new[u64]();
+        input.push(2);
+        input.push(4);
+        input.push(2);
+        input.push(5);
+        input.push(3);
+        input.push(4);
+        input.push(3);
+        input.push(5);
+        let mut offsets = ChunkSeq::new[u64]();
+        offsets.push(0);
+        offsets.push(2);
+        offsets.push(4);
+        offsets.push(6);
+        offsets.push(8);
+        match prove(in input, in offsets, 2) {
+            Option::Some(proof) =>
+                check_refutation(
+                    in input,
+                    in offsets,
+                    in proof.literals,
+                    in proof.offsets,
+                    in proof.hints,
+                    in proof.hint_offsets
+                ),
+            Option::None => false,
+        }
+    }
+
+    fn test_prove_rejects_sat_and_large_inputs() -> bool {
+        let mut input = ChunkSeq::new[u64]();
+        input.push(2);
+        let mut offsets = ChunkSeq::new[u64]();
+        offsets.push(0);
+        offsets.push(1);
+        match prove(in input, in offsets, 1) {
+            Option::Some(proof) => return false,
+            Option::None => {}
+        }
+        match prove(in input, in offsets, 9) {
+            Option::Some(proof) => false,
+            Option::None => true,
+        }
+    }
+}

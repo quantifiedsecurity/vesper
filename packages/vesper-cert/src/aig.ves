@@ -1,0 +1,128 @@
+// Check a deterministic Tseitin encoding of an AIG with two-input AND gates.
+// Literals use 2*variable+sign; input variables are numbered 1..inputs and
+// gate i produces variable inputs+i+1. Inversion is the literal sign bit.
+// The final unit clause asserts the negation of `goal`. Constants and
+// word-level bit-blasting correspondence are not covered by this interface.
+
+const FIRST_LITERAL: u64 = 2;
+const MAX_INPUTS: u64 = 1048576;
+const MAX_GATES: u64 = 1048576;
+const CLAUSES_PER_GATE: u64 = 3;
+
+fn at(in values: ChunkSeq[u64], i: u64) -> u64 {
+    values.try_get(i).unwrap_or(0)
+}
+fn negate(lit: u64) -> u64 {
+    if lit % 2 == 0 {
+        wrapping_add(lit, 1)
+    } else {
+        wrapping_sub(lit, 1)
+    }
+}
+
+// Exact canonical clause order for each gate is (!v or a), (!v or b),
+// (v or !a or !b), followed by one unit clause (!goal).
+pub fn check_encoding(
+    inputs: u64,
+    in left: ChunkSeq[u64],
+    in right: ChunkSeq[u64],
+    goal: u64,
+    in clauses: ChunkSeq[u64],
+    in offsets: ChunkSeq[u64]
+) -> bool {
+    if inputs > MAX_INPUTS || left.len() > MAX_GATES || left.len() != right.len() {
+        return false;
+    }
+    let gates = left.len();
+    let variables = wrapping_add(inputs, gates);
+    if goal < FIRST_LITERAL || goal / 2 > variables {
+        return false;
+    }
+    // Each AND contributes seven literals, then the goal unit adds one.
+    let literal_count = wrapping_add(wrapping_mul(gates, 7), 1);
+    let offset_count = wrapping_add(wrapping_mul(gates, CLAUSES_PER_GATE), 2);
+    if clauses.len() != literal_count || offsets.len() != offset_count || at(in offsets, 0) != 0 {
+        return false;
+    }
+    let mut literal_pos: u64 = 0;
+    let mut offset_pos: u64 = 1;
+    for i in 0..gates {
+        let a = at(in left, i);
+        let b = at(in right, i);
+        let output = wrapping_add(wrapping_add(inputs, i), 1);
+        if a < FIRST_LITERAL || b < FIRST_LITERAL || a / 2 >= output || b / 2 >= output {
+            return false;
+        }
+        let positive = wrapping_mul(output, 2);
+        if at(in clauses, literal_pos) != negate(positive)
+            || at(in clauses, wrapping_add(literal_pos, 1)) != a
+        {
+            return false;
+        }
+        literal_pos = wrapping_add(literal_pos, 2);
+        if at(in offsets, offset_pos) != literal_pos {
+            return false;
+        }
+        offset_pos = wrapping_add(offset_pos, 1);
+        if at(in clauses, literal_pos) != negate(positive)
+            || at(in clauses, wrapping_add(literal_pos, 1)) != b
+        {
+            return false;
+        }
+        literal_pos = wrapping_add(literal_pos, 2);
+        if at(in offsets, offset_pos) != literal_pos {
+            return false;
+        }
+        offset_pos = wrapping_add(offset_pos, 1);
+        if at(in clauses, literal_pos) != positive
+            || at(in clauses, wrapping_add(literal_pos, 1)) != negate(a)
+            || at(in clauses, wrapping_add(literal_pos, 2)) != negate(b)
+        {
+            return false;
+        }
+        literal_pos = wrapping_add(literal_pos, 3);
+        if at(in offsets, offset_pos) != literal_pos {
+            return false;
+        }
+        offset_pos = wrapping_add(offset_pos, 1);
+    }
+    if at(in clauses, literal_pos) != negate(goal) {
+        return false;
+    }
+    literal_pos = wrapping_add(literal_pos, 1);
+    at(in offsets, offset_pos) == literal_pos
+}
+
+test {
+    fn test_and_gate_encoding_and_corruption() -> bool {
+        let mut left = ChunkSeq::new[u64]();
+        left.push(2);
+        let mut right = ChunkSeq::new[u64]();
+        right.push(5);
+        let mut clauses = ChunkSeq::new[u64]();
+        clauses.push(7);
+        clauses.push(2);
+        clauses.push(7);
+        clauses.push(5);
+        clauses.push(6);
+        clauses.push(3);
+        clauses.push(4);
+        clauses.push(7);
+        let mut offsets = ChunkSeq::new[u64]();
+        offsets.push(0);
+        offsets.push(2);
+        offsets.push(4);
+        offsets.push(7);
+        offsets.push(8);
+        if !check_encoding(2, in left, in right, 6, in clauses, in offsets) {
+            return false;
+        }
+        let ok = clauses.try_set(6, 5);
+        if check_encoding(2, in left, in right, 6, in clauses, in offsets) {
+            return false;
+        }
+        let ok = clauses.try_set(6, 4);
+        let ok = left.try_set(0, 6);
+        !check_encoding(2, in left, in right, 6, in clauses, in offsets)
+    }
+}

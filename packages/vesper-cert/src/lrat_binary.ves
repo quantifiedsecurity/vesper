@@ -1,0 +1,360 @@
+// Binary LRAT RUP-addition decoder (CaDiCaL-compatible `a` records).
+// Signed integers use little-endian base-128 varints of 2*abs(n)+(n<0),
+// and zero terminates the literal and hint lists. Deletions are tracked;
+// negative RAT hints are rejected. The caller supplies the original CNF.
+use self::check_lrat_rup;
+
+const MAX_BYTES: u64 = 16777216;
+const MAX_STEPS: u64 = 1048576;
+const RECORD_ADD: u8 = 97;
+const RECORD_DELETE: u8 = 100;
+const VARINT_RADIX: u64 = 128;
+const MAX_VARINT_BYTES: u64 = 10;
+
+struct Decoded {
+    value: u64,
+    next: u64
+}
+fn byte(in input: Slice[u8], pos: u64) -> u8 {
+    input.try_get(pos).unwrap_or(0)
+}
+
+fn read_varint(in input: Slice[u8], start: u64) -> Option[Decoded] {
+    let mut pos = start;
+    let mut value: u64 = 0;
+    let mut scale: u64 = 1;
+    let mut count: u64 = 0;
+    while pos < input.len() && count < MAX_VARINT_BYTES {
+        let b = widen_u64(byte(in input, pos));
+        let digit = b % VARINT_RADIX;
+        let contribution = match checked_mul_u64(digit, scale) {
+            Option::Some(v) => v,
+            Option::None => return Option::None
+        };
+        value = match checked_add_u64(value, contribution) {
+            Option::Some(v) => v,
+            Option::None => return Option::None
+        };
+        pos = wrapping_add(pos, 1);
+        count = wrapping_add(count, 1);
+        if b < VARINT_RADIX {
+            // Reject overlong encodings, including noncanonical zero.
+            if count > 1 && digit == 0 {
+                return Option::None;
+            }
+            return Option::Some(Decoded { value: value, next: pos });
+        }
+        scale = match checked_mul_u64(scale, VARINT_RADIX) {
+            Option::Some(v) => v,
+            Option::None => return Option::None
+        };
+    }
+    Option::None
+}
+
+fn find(in ids: ChunkSeq[u64], target: u64) -> u64 {
+    let mut low: u64 = 0;
+    let mut high = ids.len();
+    while low < high {
+        let mid = wrapping_add(low, wrapping_sub(high, low) / 2);
+        if ids.try_get(mid).unwrap_or(0) < target {
+            low = wrapping_add(mid, 1);
+        } else {
+            high = mid;
+        }
+    }
+    if low < ids.len() && ids.try_get(low).unwrap_or(0) == target {
+        low
+    } else {
+        ids.len()
+    }
+}
+
+pub fn check(
+    in input_literals: ChunkSeq[u64],
+    in input_offsets: ChunkSeq[u64],
+    in input: Slice[u8]
+) -> bool {
+    if input.len() > MAX_BYTES || input_offsets.len() == 0 {
+        return false;
+    }
+    let mut proof = ChunkSeq::new[u64]();
+    let mut proof_offsets = ChunkSeq::new[u64]();
+    let mut ids = ChunkSeq::new[u64]();
+    let mut hints = ChunkSeq::new[u64]();
+    let mut hint_offsets = ChunkSeq::new[u64]();
+    let mut known = ChunkSeq::new[u64]();
+    let mut active = ChunkSeq::new[bool]();
+    let original_count = wrapping_sub(input_offsets.len(), 1);
+    for i in 0..original_count {
+        known.push(wrapping_add(i, 1));
+        active.push(true);
+    }
+    let mut previous = original_count;
+    proof_offsets.push(0);
+    hint_offsets.push(0);
+    let mut pos: u64 = 0;
+    while pos < input.len() {
+        let record = byte(in input, pos);
+        pos = wrapping_add(pos, 1);
+        if record == RECORD_DELETE {
+            loop {
+                let id = match read_varint(in input, pos) {
+                    Option::Some(v) => v,
+                    Option::None => return false
+                };
+                pos = id.next;
+                if id.value == 0 {
+                    break;
+                }
+                if id.value % 2 != 0 {
+                    return false;
+                }
+                let index = find(in known, id.value / 2);
+                if index == known.len() || !active.try_get(index).unwrap_or(false) {
+                    return false;
+                }
+                let ok = active.try_set(index, false);
+            }
+            continue;
+        }
+        if record != RECORD_ADD || ids.len() >= MAX_STEPS {
+            return false;
+        }
+        let id = match read_varint(in input, pos) {
+            Option::Some(v) => v,
+            Option::None => return false
+        };
+        if id.value == 0 || id.value % 2 != 0 {
+            return false;
+        }
+        let decoded_id = id.value / 2;
+        if decoded_id <= previous {
+            return false;
+        }
+        pos = id.next;
+        loop {
+            let lit = match read_varint(in input, pos) {
+                Option::Some(v) => v,
+                Option::None => return false
+            };
+            pos = lit.next;
+            if lit.value == 0 {
+                break;
+            }
+            if lit.value < 2 {
+                return false;
+            }
+            // The internal literal representation uses the same signed code.
+            proof.push(lit.value);
+        }
+        proof_offsets.push(proof.len());
+        loop {
+            let hint = match read_varint(in input, pos) {
+                Option::Some(v) => v,
+                Option::None => return false
+            };
+            pos = hint.next;
+            if hint.value == 0 {
+                break;
+            }
+            if hint.value % 2 != 0 {
+                return false;
+            }
+            let hint_id = hint.value / 2;
+            let index = find(in known, hint_id);
+            if index == known.len() || !active.try_get(index).unwrap_or(false) {
+                return false;
+            }
+            hints.push(hint_id);
+        }
+        hint_offsets.push(hints.len());
+        ids.push(decoded_id);
+        known.push(decoded_id);
+        active.push(true);
+        previous = decoded_id;
+    }
+    check_lrat_rup(
+        in input_literals,
+        in input_offsets,
+        in proof,
+        in proof_offsets,
+        in ids,
+        in hints,
+        in hint_offsets
+    )
+}
+
+test {
+    fn test_rejects_malformed_records() -> bool {
+        let mut literals = ChunkSeq::new[u64]();
+        literals.push(2);
+        literals.push(3);
+        let mut offsets = ChunkSeq::new[u64]();
+        offsets.push(0);
+        offsets.push(1);
+        offsets.push(2);
+        let mut bytes = ChunkSeq::new[u8]();
+        bytes.push(97);
+        bytes.push(6);
+        bytes.push(0);
+        bytes.push(2);
+        bytes.push(4);
+        bytes.push(0);
+        if !check(in literals, in offsets, in bytes.as_slice()) {
+            return false;
+        }
+        let ok = bytes.try_set(0, 99);
+        if check(in literals, in offsets, in bytes.as_slice()) {
+            return false;
+        }
+        let ok = bytes.try_set(0, 97);
+        let ok = bytes.try_set(1, 5);
+        if check(in literals, in offsets, in bytes.as_slice()) {
+            return false;
+        }
+        let ok = bytes.try_set(1, 6);
+        let ok = bytes.try_set(2, 1);
+        if check(in literals, in offsets, in bytes.as_slice()) {
+            return false;
+        }
+        let ok = bytes.try_set(2, 0);
+        let ok = bytes.try_set(3, 3);
+        if check(in literals, in offsets, in bytes.as_slice()) {
+            return false;
+        }
+        let ok = bytes.try_set(3, 8);
+        if check(in literals, in offsets, in bytes.as_slice()) {
+            return false;
+        }
+        let mut truncated = ChunkSeq::new[u8]();
+        truncated.push(97);
+        truncated.push(6);
+        truncated.push(0);
+        truncated.push(2);
+        if check(in literals, in offsets, in truncated.as_slice()) {
+            return false;
+        }
+        let mut bad_deletion = ChunkSeq::new[u8]();
+        bad_deletion.push(100);
+        bad_deletion.push(8);
+        bad_deletion.push(0);
+        !check(in literals, in offsets, in bad_deletion.as_slice())
+    }
+
+    fn test_deletion_liveness() -> bool {
+        let mut literals = ChunkSeq::new[u64]();
+        literals.push(2);
+        literals.push(4);
+        literals.push(3);
+        literals.push(5);
+        let mut offsets = ChunkSeq::new[u64]();
+        offsets.push(0);
+        offsets.push(2);
+        offsets.push(3);
+        offsets.push(4);
+        let mut bytes = ChunkSeq::new[u8]();
+        bytes.push(97);
+        bytes.push(20);
+        bytes.push(4);
+        bytes.push(0);
+        bytes.push(2);
+        bytes.push(4);
+        bytes.push(0);
+        // Delete input clause 2 after deriving clause 10.
+        bytes.push(100);
+        bytes.push(4);
+        bytes.push(0);
+        bytes.push(97);
+        bytes.push(40);
+        bytes.push(0);
+        bytes.push(20);
+        bytes.push(6);
+        bytes.push(0);
+        if !check(in literals, in offsets, in bytes.as_slice()) {
+            return false;
+        }
+        // Deleting clause 10 makes the later reference invalid.
+        let ok = bytes.try_set(8, 20);
+        !check(in literals, in offsets, in bytes.as_slice())
+    }
+
+    fn test_binary_refutation_and_rejection() -> bool {
+        // (x or y), (!x), (!y). Add clause 10: y; then clause 20: empty.
+        let mut literals = ChunkSeq::new[u64]();
+        literals.push(2);
+        literals.push(4);
+        literals.push(3);
+        literals.push(5);
+        let mut offsets = ChunkSeq::new[u64]();
+        offsets.push(0);
+        offsets.push(2);
+        offsets.push(3);
+        offsets.push(4);
+        let mut encoded = ChunkSeq::new[u8]();
+        encoded.push(97);
+        encoded.push(20);
+        encoded.push(4);
+        encoded.push(0);
+        encoded.push(2);
+        encoded.push(4);
+        encoded.push(0);
+        encoded.push(97);
+        encoded.push(40);
+        encoded.push(0);
+        encoded.push(20);
+        encoded.push(6);
+        encoded.push(0);
+        if !check(in literals, in offsets, in encoded.as_slice()) {
+            return false;
+        }
+        // The first hint may not refer to its own clause.
+        let ok = encoded.try_set(4, 20);
+        if check(in literals, in offsets, in encoded.as_slice()) {
+            return false;
+        }
+        let ok = encoded.try_set(4, 2);
+        // An odd hint is a RAT hint, outside the supported subset.
+        let ok = encoded.try_set(10, 21);
+        !check(in literals, in offsets, in encoded.as_slice())
+    }
+
+    fn test_varint_bounds_and_canonicality() -> bool {
+        let mut bytes = ChunkSeq::new[u8]();
+        bytes.push(128);
+        bytes.push(1);
+        match read_varint(in bytes.as_slice(), 0) {
+            Option::Some(n) => if n.value != 128 || n.next != 2 {
+                return false;
+            },
+            Option::None => return false,
+        }
+        let ok = bytes.try_set(1, 0);
+        match read_varint(in bytes.as_slice(), 0) {
+            Option::Some(n) => return false,
+            Option::None => {}
+        }
+        let mut truncated = ChunkSeq::new[u8]();
+        truncated.push(128);
+        match read_varint(in truncated.as_slice(), 0) {
+            Option::Some(n) => return false,
+            Option::None => {}
+        }
+        let mut largest = ChunkSeq::new[u8]();
+        for i in 0..9 {
+            largest.push(255);
+        }
+        largest.push(1);
+        match read_varint(in largest.as_slice(), 0) {
+            Option::Some(n) => if n.value != 18446744073709551615 {
+                return false;
+            },
+            Option::None => return false,
+        }
+        let ok = largest.try_set(9, 2);
+        match read_varint(in largest.as_slice(), 0) {
+            Option::Some(n) => false,
+            Option::None => true,
+        }
+    }
+}

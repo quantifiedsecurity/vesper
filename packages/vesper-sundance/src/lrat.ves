@@ -1,0 +1,106 @@
+// Encode checked RUP proofs as binary LRAT addition records. Original clause
+// IDs are 1..N and derived clause IDs are N+1 onward. No deletions or RAT
+// records are generated. The proof is rechecked against the input first.
+use @vesper/cert::check_refutation;
+use self::enumerate::Proof;
+
+const RECORD_ADD: u8 = 97;
+const VARINT_RADIX: u64 = 128;
+const MAX_SIGNED_ID: u64 = 9223372036854775807;
+const MAX_BYTES: u64 = 16777216;
+const MAX_STEPS: u64 = 1048576;
+
+fn varint(inout out: ChunkSeq[u8], value: u64) {
+    let mut left = value;
+    while left >= VARINT_RADIX {
+        out.push(wrapping_u8(wrapping_add(left % VARINT_RADIX, VARINT_RADIX)));
+        left = left / VARINT_RADIX;
+    }
+    out.push(wrapping_u8(left));
+}
+
+pub fn encode(
+    in input: ChunkSeq[u64],
+    in input_offsets: ChunkSeq[u64],
+    in proof: Proof
+) -> Option[ChunkSeq[u8]] {
+    if !check_refutation(
+        in input,
+        in input_offsets,
+        in proof.literals,
+        in proof.offsets,
+        in proof.hints,
+        in proof.hint_offsets
+    ) {
+        return Option::None;
+    }
+    let count = wrapping_sub(input_offsets.len(), 1);
+    let steps = wrapping_sub(proof.offsets.len(), 1);
+    if count > MAX_SIGNED_ID || steps > MAX_STEPS || steps > wrapping_sub(MAX_SIGNED_ID, count) {
+        return Option::None;
+    }
+    let mut out = ChunkSeq::new[u8]();
+    for step in 0..steps {
+        out.push(RECORD_ADD);
+        varint(inout out, wrapping_mul(wrapping_add(wrapping_add(count, step), 1), 2));
+        let start = proof.offsets.try_get(step).unwrap_or(0);
+        let end = proof.offsets.try_get(wrapping_add(step, 1)).unwrap_or(0);
+        for i in start..end {
+            varint(inout out, proof.literals.try_get(i).unwrap_or(0));
+        }
+        out.push(0);
+        if out.len() > MAX_BYTES {
+            return Option::None;
+        }
+        let hint_start = proof.hint_offsets.try_get(step).unwrap_or(0);
+        let hint_end = proof.hint_offsets.try_get(wrapping_add(step, 1)).unwrap_or(0);
+        for i in hint_start..hint_end {
+            let index = proof.hints.try_get(i).unwrap_or(0);
+            varint(inout out, wrapping_mul(wrapping_add(index, 1), 2));
+            if out.len() > MAX_BYTES {
+                return Option::None;
+            }
+        }
+        out.push(0);
+        if out.len() > MAX_BYTES {
+            return Option::None;
+        }
+    }
+    Option::Some(out)
+}
+
+test {
+    use self::refute::prove;
+    use @vesper/cert::lrat_binary::check;
+
+    fn test_solver_proof_binary_round_trip() -> bool {
+        let mut input = ChunkSeq::new[u64]();
+        input.push(2);
+        input.push(4);
+        input.push(2);
+        input.push(5);
+        input.push(3);
+        input.push(4);
+        input.push(3);
+        input.push(5);
+        let mut offsets = ChunkSeq::new[u64]();
+        offsets.push(0);
+        offsets.push(2);
+        offsets.push(4);
+        offsets.push(6);
+        offsets.push(8);
+        let proof = match prove(in input, in offsets, 2, 16) {
+            Option::Some(value) => value,
+            Option::None => return false
+        };
+        let bytes = match encode(in input, in offsets, in proof) {
+            Option::Some(value) => value,
+            Option::None => return false
+        };
+        if !check(in input, in offsets, in bytes.as_slice()) {
+            return false;
+        }
+        let ok = input.try_set(0, 3);
+        !check(in input, in offsets, in bytes.as_slice())
+    }
+}

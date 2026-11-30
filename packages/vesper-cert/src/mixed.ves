@@ -1,0 +1,171 @@
+// Complete refutation replay with RUP and RAT additions over caller-supplied
+// input clauses. IDs here are zero-based database indices; serialized LRAT
+// still uses the separate RUP-only decoder.
+use self::{check_rat, check_rup};
+
+pub struct Proof {
+    pub literals: ChunkSeq[u64],
+    pub offsets: ChunkSeq[u64],
+    // Zero means RUP; otherwise the encoded RAT pivot.
+    pub pivots: ChunkSeq[u64],
+    pub rup_hints: ChunkSeq[u64],
+    pub rup_offsets: ChunkSeq[u64],
+    pub targets: ChunkSeq[u64],
+    pub target_offsets: ChunkSeq[u64],
+    pub rat_hints: ChunkSeq[u64],
+    // One hint range for each entry in targets.
+    pub rat_offsets: ChunkSeq[u64],
+}
+
+fn at(in xs: ChunkSeq[u64], i: u64) -> u64 {
+    xs.try_get(i).unwrap_or(0)
+}
+fn valid_offsets(in offsets: ChunkSeq[u64], limit: u64) -> bool {
+    if offsets.len() == 0 || at(in offsets, 0) != 0 {
+        return false;
+    }
+    let mut last: u64 = 0;
+    for i in 0..offsets.len() {
+        let value = at(in offsets, i);
+        if value < last || value > limit {
+            return false;
+        }
+        last = value;
+    }
+    last == limit
+}
+fn range(in xs: ChunkSeq[u64], start: u64, end: u64) -> ChunkSeq[u64] {
+    let mut out = ChunkSeq::new[u64]();
+    for i in start..end {
+        out.push(at(in xs, i));
+    }
+    out
+}
+
+pub fn check(in input: ChunkSeq[u64], in input_offsets: ChunkSeq[u64], in proof: Proof) -> bool {
+    if !valid_offsets(in input_offsets, input.len())
+        || !valid_offsets(in proof.offsets, proof.literals.len())
+        || !valid_offsets(in proof.rup_offsets, proof.rup_hints.len())
+        || !valid_offsets(in proof.target_offsets, proof.targets.len())
+        || !valid_offsets(in proof.rat_offsets, proof.rat_hints.len())
+    {
+        return false;
+    }
+    if proof.offsets.len() < 2
+        || proof.pivots.len() != wrapping_sub(proof.offsets.len(), 1)
+        || proof.rup_offsets.len() != proof.offsets.len()
+        || proof.target_offsets.len() != proof.offsets.len()
+        || wrapping_sub(proof.rat_offsets.len(), 1) != proof.targets.len()
+    {
+        return false;
+    }
+    let mut database = ChunkSeq::new[u64]();
+    database.extend(in input.as_slice());
+    let mut offsets = ChunkSeq::new[u64]();
+    offsets.extend(in input_offsets.as_slice());
+    for step in 0..proof.pivots.len() {
+        let start = at(in proof.offsets, step);
+        let end = at(in proof.offsets, wrapping_add(step, 1));
+        let candidate = range(in proof.literals, start, end);
+        let rup_start = at(in proof.rup_offsets, step);
+        let rup_end = at(in proof.rup_offsets, wrapping_add(step, 1));
+        let target_start = at(in proof.target_offsets, step);
+        let target_end = at(in proof.target_offsets, wrapping_add(step, 1));
+        let pivot = at(in proof.pivots, step);
+        if pivot == 0 {
+            if target_start != target_end {
+                return false;
+            }
+            let hints = range(in proof.rup_hints, rup_start, rup_end);
+            if !check_rup(in database, in offsets, in candidate, in hints) {
+                return false;
+            }
+        } else {
+            if rup_start != rup_end {
+                return false;
+            }
+            let targets = range(in proof.targets, target_start, target_end);
+            let rat_start = at(in proof.rat_offsets, target_start);
+            let rat_end = at(in proof.rat_offsets, target_end);
+            let hints = range(in proof.rat_hints, rat_start, rat_end);
+            let mut local_offsets = ChunkSeq::new[u64]();
+            for i in target_start..wrapping_add(target_end, 1) {
+                local_offsets.push(wrapping_sub(at(in proof.rat_offsets, i), rat_start));
+            }
+            if !check_rat(
+                in database,
+                in offsets,
+                in candidate,
+                pivot,
+                in targets,
+                in local_offsets,
+                in hints
+            ) {
+                return false;
+            }
+        }
+        if wrapping_add(step, 1) == proof.pivots.len() && start != end {
+            return false;
+        }
+        database.extend(in candidate.as_slice());
+        offsets.push(database.len());
+    }
+    true
+}
+
+test {
+    fn test_mixed_refutation() -> bool {
+        // (!p or q), q, r, !r. Add p by RAT, then derive empty by RUP.
+        let mut input = ChunkSeq::new[u64]();
+        input.push(3);
+        input.push(4);
+        input.push(4);
+        input.push(6);
+        input.push(7);
+        let mut input_offsets = ChunkSeq::new[u64]();
+        input_offsets.push(0);
+        input_offsets.push(2);
+        input_offsets.push(3);
+        input_offsets.push(4);
+        input_offsets.push(5);
+        let mut proof = Proof {
+            literals: ChunkSeq::new[u64](),
+            offsets: ChunkSeq::new[u64](),
+            pivots: ChunkSeq::new[u64](),
+            rup_hints: ChunkSeq::new[u64](),
+            rup_offsets: ChunkSeq::new[u64](),
+            targets: ChunkSeq::new[u64](),
+            target_offsets: ChunkSeq::new[u64](),
+            rat_hints: ChunkSeq::new[u64](),
+            rat_offsets: ChunkSeq::new[u64]()
+        };
+        proof.literals.push(2);
+        proof.offsets.push(0);
+        proof.offsets.push(1);
+        proof.offsets.push(1);
+        proof.pivots.push(2);
+        proof.pivots.push(0);
+        proof.rup_hints.push(2);
+        proof.rup_hints.push(3);
+        proof.rup_offsets.push(0);
+        proof.rup_offsets.push(0);
+        proof.rup_offsets.push(2);
+        proof.targets.push(0);
+        proof.target_offsets.push(0);
+        proof.target_offsets.push(1);
+        proof.target_offsets.push(1);
+        proof.rat_hints.push(1);
+        proof.rat_offsets.push(0);
+        proof.rat_offsets.push(1);
+        if !check(in input, in input_offsets, in proof) {
+            return false;
+        }
+        let ok = proof.targets.try_set(0, 1);
+        if check(in input, in input_offsets, in proof) {
+            return false;
+        }
+        let ok = proof.targets.try_set(0, 0);
+        let ok = proof.rup_hints.try_set(1, 4);
+        !check(in input, in input_offsets, in proof)
+    }
+}

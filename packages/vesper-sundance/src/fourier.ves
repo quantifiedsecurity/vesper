@@ -1,0 +1,221 @@
+// Bounded Fourier-Motzkin elimination with Farkas provenance. Each derived
+// row is a nonnegative combination of the caller's inequalities. The result
+// is replayed by the Farkas kernel; no witness means unknown, not SAT.
+use @vesper/cert::farkas::check_conflict;
+
+const MAX_INPUT_ROWS: u64 = 32;
+const MAX_COLUMNS: u64 = 16;
+const MAX_LIVE_ROWS: u64 = 1024;
+
+struct Row {
+    coefficients: ChunkSeq[i64],
+    bound: i64,
+    weights: ChunkSeq[i64]
+}
+
+fn at(in xs: ChunkSeq[i64], i: u64) -> i64 {
+    xs.try_get(i).unwrap_or(0)
+}
+fn copy(in xs: ChunkSeq[i64]) -> ChunkSeq[i64] {
+    let mut result = ChunkSeq::new[i64]();
+    result.extend(in xs.as_slice());
+    result
+}
+fn clone_row(in row: Row) -> Row {
+    Row { coefficients: copy(in row.coefficients), bound: row.bound, weights: copy(in row.weights) }
+}
+fn gcd(a: u64, b: u64) -> u64 {
+    let mut x = a;
+    let mut y = b;
+    while y != 0 {
+        let r = x % y;
+        x = y;
+        y = r;
+    }
+    x
+}
+fn combine_value(a: i64, b: i64, wa: i64, wb: i64) -> Option[i64] {
+    let x = match checked_mul_i64(a, wa) {
+        Option::Some(v) => v,
+        Option::None => return Option::None
+    };
+    let y = match checked_mul_i64(b, wb) {
+        Option::Some(v) => v,
+        Option::None => return Option::None
+    };
+    checked_add_i64(x, y)
+}
+
+// Positive and negative coefficients at `column` cancel exactly.
+fn combine(in positive: Row, in negative: Row, column: u64) -> Option[Row] {
+    let a = at(in positive.coefficients, column);
+    let b = at(in negative.coefficients, column);
+    if a <= 0 || b >= 0 {
+        return Option::None;
+    }
+    let minus_b = match checked_sub_i64(0, b) {
+        Option::Some(v) => v,
+        Option::None => return Option::None
+    };
+    let common = gcd(wrapping_u64(a), wrapping_u64(minus_b));
+    if common == 0 {
+        return Option::None;
+    }
+    let wa = wrapping_i64(wrapping_u64(minus_b) / common);
+    let wb = wrapping_i64(wrapping_u64(a) / common);
+    let mut coefficients = ChunkSeq::new[i64]();
+    for i in 0..positive.coefficients.len() {
+        coefficients.push(
+            match combine_value(
+                at(in positive.coefficients, i),
+                at(in negative.coefficients, i),
+                wa,
+                wb
+            ) {
+                Option::Some(v) => v,
+                Option::None => return Option::None,
+            }
+        );
+    }
+    let bound = match combine_value(positive.bound, negative.bound, wa, wb) {
+        Option::Some(v) => v,
+        Option::None => return Option::None,
+    };
+    let mut weights = ChunkSeq::new[i64]();
+    for i in 0..positive.weights.len() {
+        weights.push(
+            match combine_value(at(in positive.weights, i), at(in negative.weights, i), wa, wb) {
+                Option::Some(v) => v,
+                Option::None => return Option::None,
+            }
+        );
+    }
+    Option::Some(Row { coefficients: coefficients, bound: bound, weights: weights })
+}
+
+fn conflict(in row: Row) -> bool {
+    if row.bound >= 0 {
+        return false;
+    }
+    for i in 0..row.coefficients.len() {
+        if at(in row.coefficients, i) != 0 {
+            return false;
+        }
+    }
+    true
+}
+
+// Budget counts tested positive/negative row pairs. Overflow, growth beyond
+// the limits, and exhausted work all return None.
+pub fn find_conflict(
+    columns: u64,
+    in coefficients: ChunkSeq[i64],
+    in bounds: ChunkSeq[i64],
+    budget: u64
+) -> Option[ChunkSeq[i64]] {
+    if columns > MAX_COLUMNS
+        || bounds.len() == 0
+        || bounds.len() > MAX_INPUT_ROWS
+        || coefficients.len() != wrapping_mul(columns, bounds.len())
+    {
+        return Option::None;
+    }
+    let mut rows = ChunkSeq::new[Row]();
+    for i in 0..bounds.len() {
+        let mut row = Row {
+            coefficients: ChunkSeq::new[i64](),
+            bound: at(in bounds, i),
+            weights: ChunkSeq::new[i64]()
+        };
+        for col in 0..columns {
+            row.coefficients.push(at(in coefficients, wrapping_add(wrapping_mul(i, columns), col)));
+        }
+        for j in 0..bounds.len() {
+            row.weights.push(if i == j { 1 } else { 0 });
+        }
+        if conflict(in row) && check_conflict(columns, in coefficients, in bounds, in row.weights) {
+            return Option::Some(row.weights);
+        }
+        rows.push(row);
+    }
+    let mut remaining = budget;
+    for column in 0..columns {
+        let mut next = ChunkSeq::new[Row]();
+        for i in 0..rows.len() {
+            match rows.try_get(i) {
+                Option::Some(row) => if at(in row.coefficients, column) == 0 {
+                    next.push(clone_row(in row));
+                },
+                Option::None => return Option::None,
+            }
+        }
+        for i in 0..rows.len() {
+            match rows.try_get(i) {
+                Option::Some(positive) => if at(in positive.coefficients, column) > 0 {
+                    for j in 0..rows.len() {
+                        match rows.try_get(j) {
+                            Option::Some(negative) => if at(in negative.coefficients, column) < 0 {
+                                if remaining == 0 || next.len() >= MAX_LIVE_ROWS {
+                                    return Option::None;
+                                }
+                                remaining = wrapping_sub(remaining, 1);
+                                let derived = match combine(in positive, in negative, column) {
+                                    Option::Some(value) => value,
+                                    Option::None => return Option::None,
+                                };
+                                if conflict(in derived)
+                                    && check_conflict(
+                                        columns,
+                                        in coefficients,
+                                        in bounds,
+                                        in derived.weights
+                                    )
+                                {
+                                    return Option::Some(derived.weights);
+                                }
+                                next.push(derived);
+                            },
+                            Option::None => return Option::None,
+                        }
+                    }
+                },
+                Option::None => return Option::None,
+            }
+        }
+        rows = next;
+    }
+    Option::None
+}
+
+test {
+    fn test_three_row_conflict_and_budget() -> bool {
+        // x+y <= 0, -x <= 0, -y <= -1.
+        let mut coefficients = ChunkSeq::new[i64]();
+        coefficients.push(1);
+        coefficients.push(1);
+        coefficients.push(-1);
+        coefficients.push(0);
+        coefficients.push(0);
+        coefficients.push(-1);
+        let mut bounds = ChunkSeq::new[i64]();
+        bounds.push(0);
+        bounds.push(0);
+        bounds.push(-1);
+        match find_conflict(2, in coefficients, in bounds, 0) {
+            Option::Some(value) => return false,
+            Option::None => {}
+        }
+        let weights = match find_conflict(2, in coefficients, in bounds, 16) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        if !check_conflict(2, in coefficients, in bounds, in weights) {
+            return false;
+        }
+        let ok = bounds.try_set(2, 0);
+        match find_conflict(2, in coefficients, in bounds, 16) {
+            Option::Some(value) => false,
+            Option::None => true,
+        }
+    }
+}

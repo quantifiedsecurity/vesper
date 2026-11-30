@@ -1,0 +1,406 @@
+// A fail-closed Place IR control-flow lowering. This first slice accepts only
+// forward branches, jumps without arguments, and returns in instruction-free
+// blocks. The caller must bind each branch value to its Boolean formula and
+// each return value to the corresponding instantiated postcondition. This is
+// not a source-to-VC verifier or a type checker.
+use @vesper/place-ir::{Program, Term, Tag};
+use self::recipe::{Formula, branch};
+
+const MAX_BLOCKS: u64 = 4096;
+const MAX_BINDINGS: u64 = 4096;
+const BLOCK_HEADER_WORDS: u64 = 4;
+const INCOMING_ENTRY_WORDS: u64 = 2;
+const BRANCH_WORDS: u64 = 3;
+const JUMP_WORDS: u64 = 2;
+const RETURN_WORDS: u64 = 1;
+const HEADER_INCOMING_OFFSET: u64 = 1;
+const HEADER_PARAMS_OFFSET: u64 = 3;
+const BRANCH_YES_OFFSET: u64 = 1;
+const BRANCH_NO_OFFSET: u64 = 2;
+
+fn at(in xs: ChunkSeq[u64], index: u64) -> u64 {
+    xs.try_get(index).unwrap_or(0)
+}
+
+fn lookup(in keys: ChunkSeq[u64], in nodes: ChunkSeq[u64], key: u64) -> Option[u64] {
+    for i in 0..keys.len() {
+        if at(in keys, i) == key {
+            return nodes.try_get(i);
+        }
+    }
+    Option::None
+}
+
+fn bindings_valid(in keys: ChunkSeq[u64], in nodes: ChunkSeq[u64], limit: u64) -> bool {
+    if keys.len() != nodes.len() || keys.len() > MAX_BINDINGS {
+        return false;
+    }
+    for i in 0..keys.len() {
+        if at(in nodes, i) >= limit {
+            return false;
+        }
+        for j in 0..i {
+            if at(in keys, i) == at(in keys, j) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+// Return None for malformed or unsupported IR. All validation precedes
+// mutation of the formula. Block indices are local to the selected function.
+pub fn lower(
+    in p: Program,
+    function: u64,
+    inout formula: Formula,
+    in conditions: ChunkSeq[u64],
+    in condition_nodes: ChunkSeq[u64],
+    in results: ChunkSeq[u64],
+    in result_posts: ChunkSeq[u64]
+) -> Option[u64] {
+    if function >= p.fn_count()
+        || formula.tags.len() != formula.a.len()
+        || formula.tags.len() != formula.b.len()
+        || !bindings_valid(in conditions, in condition_nodes, formula.tags.len())
+        || !bindings_valid(in results, in result_posts, formula.tags.len())
+    {
+        return Option::None;
+    }
+    let f = p.function(function);
+    let block_end = match checked_add_u64(f.b0, f.bc) {
+        Option::Some(end) => end,
+        Option::None => return Option::None,
+    };
+    let trailer_end = match checked_add_u64(f.ta, f.tn) {
+        Option::Some(end) => end,
+        Option::None => return Option::None,
+    };
+    if f.bc == 0
+        || f.bc > MAX_BLOCKS
+        || block_end > p.blocks.len()
+        || trailer_end > p.ops.len()
+        || !p.trailer_plain(f)
+    {
+        return Option::None;
+    }
+    for i in 0..f.bc {
+        let bk = p.block(wrapping_add(f.b0, i));
+        let header_end = match checked_add_u64(bk.ha, bk.hn) {
+            Option::Some(end) => end,
+            Option::None => return Option::None,
+        };
+        let term_end = match checked_add_u64(bk.ta, bk.tn) {
+            Option::Some(end) => end,
+            Option::None => return Option::None,
+        };
+        if bk.ic != 0
+            || bk.hn < BLOCK_HEADER_WORDS
+            || header_end > p.ops.len()
+            || header_end > p.tags.len()
+            || term_end > p.ops.len()
+            || term_end > p.tags.len()
+        {
+            return Option::None;
+        }
+        let incoming = p.op(wrapping_add(bk.ha, HEADER_INCOMING_OFFSET));
+        if incoming > f.bc {
+            return Option::None;
+        }
+        let extra = wrapping_mul(incoming, INCOMING_ENTRY_WORDS);
+        if bk.hn != wrapping_add(BLOCK_HEADER_WORDS, extra)
+            || p.op(wrapping_add(wrapping_add(bk.ha, HEADER_PARAMS_OFFSET), extra)) != 0
+            || p.tag(bk.ha) != Tag::Raw
+            || p.tag(wrapping_add(bk.ha, HEADER_INCOMING_OFFSET)) != Tag::Raw
+            || p.tag(wrapping_sub(header_end, 1)) != Tag::Raw
+            || p.tag(wrapping_sub(header_end, INCOMING_ENTRY_WORDS)) != Tag::Raw
+        {
+            return Option::None;
+        }
+        for edge in 0..incoming {
+            let pos = wrapping_add(
+                wrapping_add(bk.ha, INCOMING_ENTRY_WORDS),
+                wrapping_mul(edge, INCOMING_ENTRY_WORDS)
+            );
+            if p.tag(pos) != Tag::Block
+                || p.op(pos) >= f.bc
+                || p.tag(wrapping_add(pos, 1)) != Tag::Raw
+            {
+                return Option::None;
+            }
+        }
+        if bk.term == Term::Return {
+            if bk.tn != RETURN_WORDS || p.tag(bk.ta) != Tag::Value {
+                return Option::None;
+            }
+            match lookup(in results, in result_posts, p.op(bk.ta)) {
+                Option::None => return Option::None,
+                Option::Some(node) => {}
+            }
+        } else if bk.term == Term::Jump {
+            if bk.tn != JUMP_WORDS
+                || p.tag(bk.ta) != Tag::Block
+                || p.tag(wrapping_add(bk.ta, 1)) != Tag::Raw
+                || p.op(wrapping_add(bk.ta, 1)) != 0
+                || p.op(bk.ta) <= i
+                || p.op(bk.ta) >= f.bc
+            {
+                return Option::None;
+            }
+        } else if bk.term == Term::Branch {
+            if bk.tn != BRANCH_WORDS
+                || p.tag(bk.ta) != Tag::Value
+                || p.tag(wrapping_add(bk.ta, BRANCH_YES_OFFSET)) != Tag::Block
+                || p.tag(wrapping_add(bk.ta, BRANCH_NO_OFFSET)) != Tag::Block
+            {
+                return Option::None;
+            }
+            let yes = p.op(wrapping_add(bk.ta, BRANCH_YES_OFFSET));
+            let no = p.op(wrapping_add(bk.ta, BRANCH_NO_OFFSET));
+            if yes <= i || no <= i || yes >= f.bc || no >= f.bc {
+                return Option::None;
+            }
+            match lookup(in conditions, in condition_nodes, p.op(bk.ta)) {
+                Option::None => return Option::None,
+                Option::Some(node) => {}
+            }
+        } else {
+            return Option::None;
+        }
+    }
+    let mut roots = ChunkSeq::new[u64]();
+    roots.resize(f.bc, 0);
+    for reverse in 0..f.bc {
+        let i = wrapping_sub(wrapping_sub(f.bc, 1), reverse);
+        let bk = p.block(wrapping_add(f.b0, i));
+        let root = if bk.term == Term::Return {
+            lookup(in results, in result_posts, p.op(bk.ta)).unwrap_or(0)
+        } else if bk.term == Term::Jump {
+            at(in roots, p.op(bk.ta))
+        } else {
+            let condition = lookup(in conditions, in condition_nodes, p.op(bk.ta)).unwrap_or(0);
+            let yes = at(in roots, p.op(wrapping_add(bk.ta, BRANCH_YES_OFFSET)));
+            let no = at(in roots, p.op(wrapping_add(bk.ta, BRANCH_NO_OFFSET)));
+            match branch(inout formula, condition, yes, no) {
+                Option::Some(value) => value,
+                Option::None => return Option::None,
+            }
+        };
+        let ok = roots.try_set(i, root);
+    }
+    roots.try_get(0)
+}
+
+// Discharge this restricted control-flow obligation, including contract
+// admission. The caller's value and postcondition bindings remain trusted.
+pub fn check(
+    in p: Program,
+    function: u64,
+    inout formula: Formula,
+    in conditions: ChunkSeq[u64],
+    in condition_nodes: ChunkSeq[u64],
+    in results: ChunkSeq[u64],
+    in result_posts: ChunkSeq[u64],
+    precondition: u64,
+    budget: u64
+) -> u64 {
+    if precondition >= formula.tags.len() {
+        return self::contract::INVALID;
+    }
+    let root = match lower(
+        in p,
+        function,
+        inout formula,
+        in conditions,
+        in condition_nodes,
+        in results,
+        in result_posts
+    ) {
+        Option::Some(value) => value,
+        Option::None => return self::contract::INVALID,
+    };
+    self::contract::check(in formula.tags, in formula.a, in formula.b, precondition, root, budget)
+}
+
+test {
+    use @vesper/place-ir::{program_new, BlockRow, FnRow};
+    use self::{NOT};
+    use self::recipe::{formula_new, atom};
+    use self::discharge::{discharge, PROVED};
+    use self::contract::{VERIFIED, REFUTED};
+
+    fn block(inout p: Program, term: u8, x: u64, y: u64, z: u64) {
+        let ha = p.ops.len();
+        p.put(0, Tag::Raw);
+        if term == Term::Return {
+            p.put(1, Tag::Raw);
+            p.put(0, Tag::Block);
+            p.put(0, Tag::Raw);
+        } else {
+            p.put(0, Tag::Raw);
+        }
+        p.put(0, Tag::Raw);
+        p.put(0, Tag::Raw);
+        let ta = p.ops.len();
+        p.put(x, Tag::Value);
+        if term == Term::Branch {
+            p.put(y, Tag::Block);
+            p.put(z, Tag::Block);
+        }
+        p.blocks.push(BlockRow {
+            ha: ha,
+            hn: wrapping_sub(ta, ha),
+            i0: 0,
+            ic: 0,
+            term: term,
+            ta: ta,
+            tn: wrapping_sub(p.ops.len(), ta)
+        });
+    }
+
+    fn diamond() -> Program {
+        let mut p = program_new();
+        block(inout p, Term::Branch, 7, 1, 2);
+        block(inout p, Term::Return, 8, 0, 0);
+        block(inout p, Term::Return, 9, 0, 0);
+        let ta = p.ops.len();
+        for i in 0..5 {
+            p.put(0, Tag::Raw);
+        }
+        p.fns.push(FnRow { name: 0, ha: 0, hn: 0, b0: 0, bc: 3, ta: ta, tn: 5 });
+        p
+    }
+
+    fn test_diamond_and_reject_unsupported_control() -> bool {
+        let mut p = diamond();
+        let mut formula = formula_new();
+        let condition = match atom(inout formula) {
+            Option::Some(value) => value,
+            Option::None => return false
+        };
+        let negated = formula.tags.len();
+        formula.tags.push(NOT);
+        formula.a.push(condition);
+        formula.b.push(0);
+        let mut conditions = ChunkSeq::new[u64]();
+        let mut condition_nodes = ChunkSeq::new[u64]();
+        conditions.push(7);
+        condition_nodes.push(condition);
+        let mut results = ChunkSeq::new[u64]();
+        let mut posts = ChunkSeq::new[u64]();
+        results.push(8);
+        posts.push(condition);
+        results.push(9);
+        posts.push(negated);
+        let root = match lower(
+            in p,
+            0,
+            inout formula,
+            in conditions,
+            in condition_nodes,
+            in results,
+            in posts
+        ) {
+            Option::Some(value) => value,
+            Option::None => return false
+        };
+        if discharge(in formula.tags, in formula.a, in formula.b, root, 128).status != PROVED {
+            return false;
+        }
+        if check(
+            in p,
+            0,
+            inout formula,
+            in conditions,
+            in condition_nodes,
+            in results,
+            in posts,
+            condition,
+            128
+        )
+            != VERIFIED
+        {
+            return false;
+        }
+        let ok = posts.try_set(1, condition);
+        if check(
+            in p,
+            0,
+            inout formula,
+            in conditions,
+            in condition_nodes,
+            in results,
+            in posts,
+            negated,
+            128
+        )
+            != REFUTED
+        {
+            return false;
+        }
+        let ok = posts.try_set(1, negated);
+        let branch_row = p.block(0);
+        let yes_position = wrapping_add(branch_row.ta, BRANCH_YES_OFFSET);
+        let saved = p.op(yes_position);
+        let ok = p.ops.try_set(yes_position, 0);
+        let before = formula.tags.len();
+        match lower(
+            in p,
+            0,
+            inout formula,
+            in conditions,
+            in condition_nodes,
+            in results,
+            in posts
+        ) {
+            Option::Some(value) => return false,
+            Option::None => if formula.tags.len() != before {
+                return false;
+            }
+        }
+        let ok = p.ops.try_set(yes_position, saved);
+        let mut jump = branch_row;
+        jump.term = Term::Jump;
+        jump.tn = JUMP_WORDS;
+        let ok = p.blocks.try_set(0, jump);
+        let ok = p.ops.try_set(jump.ta, 1);
+        let ok = p.tags.try_set(jump.ta, Tag::Block);
+        let ok = p.ops.try_set(wrapping_add(jump.ta, 1), 0);
+        let ok = p.tags.try_set(wrapping_add(jump.ta, 1), Tag::Raw);
+        match lower(
+            in p,
+            0,
+            inout formula,
+            in conditions,
+            in condition_nodes,
+            in results,
+            in posts
+        ) {
+            Option::Some(value) => if value != condition {
+                return false;
+            },
+            Option::None => return false,
+        }
+        let ok = p.blocks.try_set(0, branch_row);
+        let ok = p.ops.try_set(branch_row.ta, 7);
+        let ok = p.tags.try_set(branch_row.ta, Tag::Value);
+        let ok = p.ops.try_set(yes_position, saved);
+        let ok = p.tags.try_set(yes_position, Tag::Block);
+        let mut bad = p.block(0);
+        bad.ic = 1;
+        let ok = p.blocks.try_set(0, bad);
+        let before = formula.tags.len();
+        match lower(
+            in p,
+            0,
+            inout formula,
+            in conditions,
+            in condition_nodes,
+            in results,
+            in posts
+        ) {
+            Option::Some(value) => false,
+            Option::None => formula.tags.len() == before,
+        }
+    }
+}

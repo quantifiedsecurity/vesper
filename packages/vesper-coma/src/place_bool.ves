@@ -1,0 +1,550 @@
+// Symbolically execute a single straight-line Place IR block over booleans.
+// Input SSA values and their Boolean formula nodes are supplied by the caller;
+// the caller must establish their types and correspondence to function inputs.
+// Unsupported operations, effects, control flow and malformed input fail
+// closed. A returned node is a value, not a proof of a source contract.
+use @vesper/place-ir::{Program, Op, Lit, Tag, Term};
+use @vesper/check-data::names::Names;
+use self::{ATOM, NOT, AND, OR, IMPLIES};
+use self::recipe::Formula;
+
+const MAX_INSTRUCTIONS: u64 = 4096;
+const MAX_INPUTS: u64 = 4096;
+const HEADER_WORDS: u64 = 4;
+const LITERAL_WORDS: u64 = 3;
+const UNARY_WORDS: u64 = 2;
+const BINARY_WORDS: u64 = 3;
+const INPUT_OFFSET: u64 = 1;
+const SECOND_INPUT_OFFSET: u64 = 2;
+const PARAM_COUNT_OFFSET: u64 = 3;
+
+fn at(in xs: ChunkSeq[u64], i: u64) -> u64 {
+    xs.try_get(i).unwrap_or(0)
+}
+
+fn find(in keys: ChunkSeq[u64], key: u64) -> u64 {
+    for i in 0..keys.len() {
+        if at(in keys, i) == key {
+            return i;
+        }
+    }
+    keys.len()
+}
+
+fn append(inout f: Formula, tag: u64, a: u64, b: u64) -> u64 {
+    let id = f.tags.len();
+    f.tags.push(tag);
+    f.a.push(a);
+    f.b.push(b);
+    id
+}
+
+fn copy(in values: ChunkSeq[u64]) -> ChunkSeq[u64] {
+    let mut out = ChunkSeq::new[u64]();
+    out.extend(in values.as_slice());
+    out
+}
+
+fn valid_formula(in f: Formula) -> bool {
+    if f.tags.len() != f.a.len() || f.tags.len() != f.b.len() {
+        return false;
+    }
+    for i in 0..f.tags.len() {
+        let tag = at(in f.tags, i);
+        if tag == ATOM {
+            continue;
+        }
+        if at(in f.a, i) >= i {
+            return false;
+        }
+        if tag == NOT {
+            continue;
+        }
+        if (tag != AND && tag != OR && tag != IMPLIES) || at(in f.b, i) >= i {
+            return false;
+        }
+    }
+    true
+}
+
+// The graph is updated only on success. Every destination must be fresh,
+// operands must already be defined, and the single terminator must return a
+// known Boolean value. Non-Boolean initial bindings are outside this API.
+pub fn lower(
+    in p: Program,
+    function: u64,
+    in names: Names,
+    inout formula: Formula,
+    in input_values: ChunkSeq[u64],
+    in input_nodes: ChunkSeq[u64]
+) -> Option[u64] {
+    if function >= p.fn_count()
+        || !valid_formula(in formula)
+        || input_values.len() != input_nodes.len()
+        || input_values.len() > MAX_INPUTS
+    {
+        return Option::None;
+    }
+    let mut keys = ChunkSeq::new[u64]();
+    let mut nodes = ChunkSeq::new[u64]();
+    for i in 0..input_values.len() {
+        let key = at(in input_values, i);
+        let node = at(in input_nodes, i);
+        if find(in keys, key) != keys.len() || node >= formula.tags.len() {
+            return Option::None;
+        }
+        keys.push(key);
+        nodes.push(node);
+    }
+    let f = p.function(function);
+    let end = match checked_add_u64(f.b0, f.bc) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    let trailer_end = match checked_add_u64(f.ta, f.tn) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    if f.bc != 1 || end > p.blocks.len() || trailer_end > p.ops.len() || !p.trailer_plain(f) {
+        return Option::None;
+    }
+    let block = p.block(f.b0);
+    let header_end = match checked_add_u64(block.ha, block.hn) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    let inst_end = match checked_add_u64(block.i0, block.ic) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    if block.hn != HEADER_WORDS
+        || header_end > p.ops.len()
+        || header_end > p.tags.len()
+        || p.op(wrapping_add(block.ha, INPUT_OFFSET)) != 0
+        || p.op(wrapping_add(block.ha, PARAM_COUNT_OFFSET)) != 0
+        || block.ic > MAX_INSTRUCTIONS
+        || inst_end > p.insts.len()
+        || block.term != Term::Return
+        || block.tn != 1
+        || block.ta >= p.ops.len()
+        || block.ta >= p.tags.len()
+        || p.tag(block.ta) != Tag::Value
+    {
+        return Option::None;
+    }
+    for i in block.ha..header_end {
+        if p.tag(i) != Tag::Raw {
+            return Option::None;
+        }
+    }
+    let mut work = Formula {
+        tags: copy(in formula.tags),
+        a: copy(in formula.a),
+        b: copy(in formula.b)
+    };
+    for position in block.i0..inst_end {
+        let inst = p.inst(position);
+        let dest = widen_u64(inst.dest);
+        let operand_end = match checked_add_u64(inst.a, inst.n) {
+            Option::Some(value) => value,
+            Option::None => return Option::None,
+        };
+        if find(in keys, dest) != keys.len()
+            || inst.has_token != 0
+            || inst.fallible != 0
+            || operand_end > p.ops.len()
+            || operand_end > p.tags.len()
+        {
+            return Option::None;
+        }
+        let value = if inst.op == Op::Const {
+            if inst.n != LITERAL_WORDS
+                || p.op(inst.a) != Lit::Bool
+                || p.tag(inst.a) != Tag::Raw
+                || p.tag(wrapping_add(inst.a, INPUT_OFFSET)) != Tag::Raw
+                || p.tag(wrapping_add(inst.a, SECOND_INPUT_OFFSET)) != Tag::Raw
+                || p.op(wrapping_add(inst.a, INPUT_OFFSET)) > 1
+                || p.op(wrapping_add(inst.a, SECOND_INPUT_OFFSET)) != 0
+            {
+                return Option::None;
+            }
+            let fresh = append(inout work, ATOM, 0, 0);
+            let truth = append(inout work, IMPLIES, fresh, fresh);
+            if p.op(wrapping_add(inst.a, INPUT_OFFSET)) == 1 {
+                truth
+            } else {
+                append(inout work, NOT, truth, 0)
+            }
+        } else if inst.op == Op::Unary || inst.op == Op::Binary {
+            let expected = if inst.op == Op::Unary {
+                UNARY_WORDS
+            } else {
+                BINARY_WORDS
+            };
+            if inst.n != expected
+                || p.tag(inst.a) != Tag::Name
+                || p.tag(wrapping_add(inst.a, INPUT_OFFSET)) != Tag::Value
+                || p.op(inst.a) >= names.len()
+            {
+                return Option::None;
+            }
+            let sym = wrapping_u32(p.op(inst.a));
+            let first = find(in keys, p.op(wrapping_add(inst.a, INPUT_OFFSET)));
+            if first == keys.len() {
+                return Option::None;
+            }
+            let a = at(in nodes, first);
+            if inst.op == Op::Unary {
+                if !names.spells(sym, in "!".as_bytes()) {
+                    return Option::None;
+                }
+                append(inout work, NOT, a, 0)
+            } else {
+                if p.tag(wrapping_add(inst.a, SECOND_INPUT_OFFSET)) != Tag::Value {
+                    return Option::None;
+                }
+                let second = find(in keys, p.op(wrapping_add(inst.a, SECOND_INPUT_OFFSET)));
+                if second == keys.len() {
+                    return Option::None;
+                }
+                let b = at(in nodes, second);
+                if names.spells(sym, in "&&".as_bytes()) {
+                    append(inout work, AND, a, b)
+                } else if names.spells(sym, in "||".as_bytes()) {
+                    append(inout work, OR, a, b)
+                } else if names.spells(sym, in "==".as_bytes())
+                    || names.spells(sym, in "!=".as_bytes())
+                {
+                    let ab = append(inout work, IMPLIES, a, b);
+                    let ba = append(inout work, IMPLIES, b, a);
+                    let equal = append(inout work, AND, ab, ba);
+                    if names.spells(sym, in "!=".as_bytes()) {
+                        append(inout work, NOT, equal, 0)
+                    } else {
+                        equal
+                    }
+                } else {
+                    return Option::None;
+                }
+            }
+        } else {
+            return Option::None;
+        };
+        keys.push(dest);
+        nodes.push(value);
+    }
+    let result = find(in keys, p.op(block.ta));
+    if result == keys.len() {
+        return Option::None;
+    }
+    let root = at(in nodes, result);
+    formula.tags = work.tags;
+    formula.a = work.a;
+    formula.b = work.b;
+    Option::Some(root)
+}
+
+// Verify an instantiated Boolean result specification, with the caller
+// supplying the precondition and expected result as formula nodes.
+pub fn check_result(
+    in p: Program,
+    function: u64,
+    in names: Names,
+    inout formula: Formula,
+    in input_values: ChunkSeq[u64],
+    in input_nodes: ChunkSeq[u64],
+    precondition: u64,
+    expected: u64,
+    budget: u64
+) -> u64 {
+    if precondition >= formula.tags.len() || expected >= formula.tags.len() {
+        return self::contract::INVALID;
+    }
+    let result = match lower(
+        in p,
+        function,
+        in names,
+        inout formula,
+        in input_values,
+        in input_nodes
+    ) {
+        Option::Some(value) => value,
+        Option::None => return self::contract::INVALID,
+    };
+    let forward = append(inout formula, IMPLIES, result, expected);
+    let backward = append(inout formula, IMPLIES, expected, result);
+    let obligation = append(inout formula, AND, forward, backward);
+    self::contract::check(
+        in formula.tags,
+        in formula.a,
+        in formula.b,
+        precondition,
+        obligation,
+        budget
+    )
+}
+
+test {
+    use @vesper/place-ir::{program_new, FnRow, BlockRow, InstRow};
+    use @vesper/check-data::names::names_new;
+    use self::recipe::{formula_new, atom};
+    use self::discharge::{discharge, PROVED};
+    use self::contract::{VERIFIED, REFUTED};
+
+    fn evaluate(in formula: Formula, root: u64, input: bool) -> bool {
+        let mut values = ChunkSeq::new[bool]();
+        for i in 0..formula.tags.len() {
+            let tag = at(in formula.tags, i);
+            let a = values.try_get(at(in formula.a, i)).unwrap_or(false);
+            let b = values.try_get(at(in formula.b, i)).unwrap_or(false);
+            let value = if tag == ATOM {
+                if i == 0 { input } else { false }
+            } else if tag == NOT {
+                !a
+            } else if tag == AND {
+                a && b
+            } else if tag == OR {
+                a || b
+            } else {
+                !a || b
+            };
+            values.push(value);
+        }
+        values.try_get(root).unwrap_or(false)
+    }
+
+    fn add_instruction(
+        inout p: Program,
+        dest: u32,
+        opcode: u8,
+        in operands: ChunkSeq[u64],
+        in tags: ChunkSeq[u8]
+    ) {
+        let a = p.ops.len();
+        for i in 0..operands.len() {
+            p.put(operands.try_get(i).unwrap_or(0), tags.try_get(i).unwrap_or(0));
+        }
+        p.insts.push(InstRow {
+            dest: dest,
+            ty: 0,
+            s0: 0,
+            s1: 0,
+            has_token: 0,
+            tin: 0,
+            tout: 0,
+            fallible: 0,
+            op: opcode,
+            a: a,
+            n: operands.len()
+        });
+    }
+
+    fn fixture(inout names: Names) -> Program {
+        let mut p = program_new();
+        let ha = p.ops.len();
+        for i in 0..HEADER_WORDS {
+            p.put(0, Tag::Raw);
+        }
+        let not = widen_u64(names.intern(in "!".as_bytes()));
+        let and = widen_u64(names.intern(in "&&".as_bytes()));
+        let mut operands = ChunkSeq::new[u64]();
+        let mut tags = ChunkSeq::new[u8]();
+        operands.push(not);
+        operands.push(1);
+        tags.push(Tag::Name);
+        tags.push(Tag::Value);
+        add_instruction(inout p, 2, Op::Unary, in operands, in tags);
+        let ok = operands.try_set(0, and);
+        let ok = operands.try_set(1, 1);
+        operands.push(2);
+        tags.push(Tag::Value);
+        add_instruction(inout p, 3, Op::Binary, in operands, in tags);
+        let ta = p.ops.len();
+        p.put(3, Tag::Value);
+        p.blocks.push(BlockRow {
+            ha: ha,
+            hn: HEADER_WORDS,
+            i0: 0,
+            ic: 2,
+            term: Term::Return,
+            ta: ta,
+            tn: 1
+        });
+        let trailer = p.ops.len();
+        for i in 0..5 {
+            p.put(0, Tag::Raw);
+        }
+        p.fns.push(FnRow { name: 0, ha: 0, hn: 0, b0: 0, bc: 1, ta: trailer, tn: 5 });
+        p
+    }
+
+    fn test_boolean_execution_and_failed_redefinition() -> bool {
+        let mut names = names_new();
+        let mut p = fixture(inout names);
+        let mut formula = formula_new();
+        let x = match atom(inout formula) {
+            Option::Some(node) => node,
+            Option::None => return false
+        };
+        let mut inputs = ChunkSeq::new[u64]();
+        let mut bindings = ChunkSeq::new[u64]();
+        inputs.push(1);
+        bindings.push(x);
+        let output = match lower(in p, 0, in names, inout formula, in inputs, in bindings) {
+            Option::Some(value) => value,
+            Option::None => return false
+        };
+        let goal = append(inout formula, NOT, output, 0);
+        if discharge(in formula.tags, in formula.a, in formula.b, goal, 128).status != PROVED {
+            return false;
+        }
+        let mut bad = p.inst(1);
+        bad.dest = 1;
+        let ok = p.insts.try_set(1, bad);
+        let before = formula.tags.len();
+        match lower(in p, 0, in names, inout formula, in inputs, in bindings) {
+            Option::Some(value) => false,
+            Option::None => formula.tags.len() == before
+        }
+    }
+
+    fn test_boolean_operators_against_complement() -> bool {
+        let mut names = names_new();
+        let mut p = fixture(inout names);
+        for op in 0..3 {
+            let name = if op == 0 {
+                names.intern(in "||".as_bytes())
+            } else if op == 1 {
+                names.intern(in "==".as_bytes())
+            } else {
+                names.intern(in "!=".as_bytes())
+            };
+            let second = p.inst(1);
+            let ok = p.ops.try_set(second.a, widen_u64(name));
+            let mut formula = formula_new();
+            let x = match atom(inout formula) {
+                Option::Some(value) => value,
+                Option::None => return false
+            };
+            let mut inputs = ChunkSeq::new[u64]();
+            let mut bindings = ChunkSeq::new[u64]();
+            inputs.push(1);
+            bindings.push(x);
+            let output = match lower(in p, 0, in names, inout formula, in inputs, in bindings) {
+                Option::Some(value) => value,
+                Option::None => return false
+            };
+            let goal = if op == 1 {
+                append(inout formula, NOT, output, 0)
+            } else {
+                output
+            };
+            if discharge(in formula.tags, in formula.a, in formula.b, goal, 256).status != PROVED {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn test_result_verification() -> bool {
+        let mut names = names_new();
+        let p = fixture(inout names);
+        let mut formula = formula_new();
+        let x = match atom(inout formula) {
+            Option::Some(value) => value,
+            Option::None => return false
+        };
+        let truth = append(inout formula, IMPLIES, x, x);
+        let false_node = append(inout formula, NOT, truth, 0);
+        let mut inputs = ChunkSeq::new[u64]();
+        let mut bindings = ChunkSeq::new[u64]();
+        inputs.push(1);
+        bindings.push(x);
+        check_result(in p, 0, in names, inout formula, in inputs, in bindings, x, false_node, 128)
+            == VERIFIED
+    }
+
+    fn test_rejects_unknown_operator_and_undefined_operand() -> bool {
+        let mut names = names_new();
+        let mut p = fixture(inout names);
+        let mut formula = formula_new();
+        let x = match atom(inout formula) {
+            Option::Some(value) => value,
+            Option::None => return false
+        };
+        let mut inputs = ChunkSeq::new[u64]();
+        let mut bindings = ChunkSeq::new[u64]();
+        inputs.push(1);
+        bindings.push(x);
+        let binary = p.inst(1);
+        let before = formula.tags.len();
+        let original = p.op(binary.a);
+        let unknown = names.intern(in "+".as_bytes());
+        let ok = p.ops.try_set(binary.a, widen_u64(unknown));
+        match lower(in p, 0, in names, inout formula, in inputs, in bindings) {
+            Option::Some(value) => return false,
+            Option::None => if formula.tags.len() != before {
+                return false;
+            }
+        }
+        let ok = p.ops.try_set(binary.a, original);
+        let ok = p.ops.try_set(wrapping_add(binary.a, SECOND_INPUT_OFFSET), 99);
+        match lower(in p, 0, in names, inout formula, in inputs, in bindings) {
+            Option::Some(value) => false,
+            Option::None => formula.tags.len() == before
+        }
+    }
+
+    fn test_result_refutation() -> bool {
+        let mut names = names_new();
+        let p = fixture(inout names);
+        let mut formula = formula_new();
+        let x = match atom(inout formula) {
+            Option::Some(value) => value,
+            Option::None => return false
+        };
+        let mut inputs = ChunkSeq::new[u64]();
+        let mut bindings = ChunkSeq::new[u64]();
+        inputs.push(1);
+        bindings.push(x);
+        check_result(in p, 0, in names, inout formula, in inputs, in bindings, x, x, 128) == REFUTED
+    }
+
+    fn test_boolean_constants() -> bool {
+        let mut names = names_new();
+        let mut p = fixture(inout names);
+        let equality = names.intern(in "==".as_bytes());
+        let binary = p.inst(1);
+        let ok = p.ops.try_set(binary.a, widen_u64(equality));
+        let mut constant = p.inst(0);
+        constant.op = Op::Const;
+        constant.a = p.ops.len();
+        constant.n = LITERAL_WORDS;
+        p.put(Lit::Bool, Tag::Raw);
+        p.put(0, Tag::Raw);
+        p.put(0, Tag::Raw);
+        let ok = p.insts.try_set(0, constant);
+        for bit in 0..2 {
+            let ok = p.ops.try_set(wrapping_add(constant.a, INPUT_OFFSET), bit);
+            let mut formula = formula_new();
+            let x = match atom(inout formula) {
+                Option::Some(value) => value,
+                Option::None => return false
+            };
+            let mut inputs = ChunkSeq::new[u64]();
+            let mut bindings = ChunkSeq::new[u64]();
+            inputs.push(1);
+            bindings.push(x);
+            let output = match lower(in p, 0, in names, inout formula, in inputs, in bindings) {
+                Option::Some(value) => value,
+                Option::None => return false
+            };
+            for input in 0..2 {
+                if evaluate(in formula, output, input == 1) != (input == bit) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+}
