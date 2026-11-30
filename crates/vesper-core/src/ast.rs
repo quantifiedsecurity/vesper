@@ -644,6 +644,8 @@ pub struct Clause {
 }
 /// Unspellable method name used to elaborate checked sequence indexing.
 pub const CHECKED_INDEX: &str = "$checked_index";
+/// Unspellable constructor encoding alternatives in a source match pattern.
+pub const OR_PATTERN: &str = "$or_pattern";
 /// Unspellable marker for the trailing rest of a named-field pattern.
 pub const PATTERN_REST: &str = "$pattern_rest";
 /// Unspellable final field of a functional struct update.
@@ -764,6 +766,23 @@ pub struct Pattern {
     pub float_kind: Option<crate::numeric::FloatKind>,
 }
 impl Pattern {
+    pub fn alternatives(&self) -> Option<&[(String, Pattern)]> {
+        match &self.kind {
+            PatternKind::Constructor { name, fields, .. } if name == OR_PATTERN => Some(fields),
+            _ => None,
+        }
+    }
+
+    pub fn has_alternatives(&self) -> bool {
+        match &self.kind {
+            PatternKind::Tuple(children) => children.iter().any(Self::has_alternatives),
+            PatternKind::Constructor { name, fields, .. } => {
+                name == OR_PATTERN || fields.iter().any(|(_, child)| child.has_alternatives())
+            }
+            _ => false,
+        }
+    }
+
     /// The exact integer value of a literal pattern.
     pub fn integer_value(&self) -> Option<crate::numeric::wide::Exact> {
         use crate::numeric::{IntegerKind, wide::Exact};

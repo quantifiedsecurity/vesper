@@ -79,7 +79,7 @@ fn a_shared_body_reports_each_diagnostic_once() {
 #[test]
 fn bodies_with_moves_and_effects_run_once_per_match() {
     // The body moves an owned value and performs an effect; each
-    // alternative's copy is a separate branch, so neither is doubled.
+    // alternatives join before either operation takes place.
     let source = r#"
 enum K { A, B, C }
 fn pick(sink k: K, sink s: ChunkSeq[u64]) -> u64 {
@@ -116,32 +116,70 @@ fn malformed_alternatives_are_syntax_errors() {
 }
 
 #[test]
-fn nested_alternatives_cannot_expand_exponentially() {
-    // Each level doubles the copies of everything below it; the parser's
-    // expansion budget refuses the source instead of building 2^40 bodies.
+fn nested_matches_keep_each_arm_body_once() {
     let depth = 40;
     let source = format!(
-        "fn main() -> u64 {{ {}0{} }}",
+        "fn main() -> u64 {{ {}7{} }}",
         "match true { true | false => ".repeat(depth),
         " }".repeat(depth)
     );
-    let started = std::time::Instant::now();
-    let p = vesper::parser::parse(&source);
-    assert!(
-        p.diagnostics.iter().any(|d| d
-            .message
-            .contains("or-pattern alternatives copy too much code")),
-        "{:?}",
-        p.diagnostics
+    let ir = vesper::ir::lower(&accepted(&source));
+    let blocks = &ir.functions["main"].blocks;
+    assert!(blocks.len() < 10 * depth, "{}", blocks.len());
+    let bodies = blocks
+        .iter()
+        .flat_map(|b| &b.instructions)
+        .filter(|i| matches!(i.op, vesper::ir::Op::Constant(vesper::ast::Literal::Int(7))))
+        .count();
+    assert_eq!(bodies, 1);
+}
+
+#[test]
+fn nested_choices_cover_and_share_their_guard() {
+    let source = r#"
+enum Shade { Light, Dark }
+fn classify(x: Option[(Shade, u64, u64)]) -> u64 {
+    match x {
+        Option::Some((Shade::Light | Shade::Dark, value, _))
+        | Option::Some((Shade::Light | Shade::Dark, _, value))
+            if value == 42 => 1,
+        Option::Some((_, _, second)) => second,
+        Option::None => 0,
+    }
+}
+
+fn main() -> u64 {
+    classify(Option::Some((Shade::Dark, 1, 42)))
+}
+"#;
+    assert_eq!(agree("nested_or_patterns", source), 42);
+    rejects(
+        "fn main() -> u64 { match (1u64, 2u64) { (x | y, _) => 1 } }",
+        "E0214",
     );
-    assert!(started.elapsed() < std::time::Duration::from_secs(20));
-    // A few levels stay well inside the budget.
-    let small = format!(
-        "fn main() -> u64 {{ {}7{} }}",
-        "match true { true | false => ".repeat(6),
-        " }".repeat(6)
+}
+
+#[test]
+fn alternatives_cannot_open_secrets_outside_const_time() {
+    rejects(
+        "copy struct Secret[T] { value: T } fn f(s: Option[Secret[u64]]) -> u64 {
+            match s {
+                Option::Some(Secret { value }) | Option::Some(Secret { value }) => value,
+                Option::None => 0,
+            }
+        }",
+        "E0707",
     );
-    assert_eq!(agree("nested_or_patterns", &small), 7);
+}
+
+#[test]
+fn nested_pattern_products_have_a_budget() {
+    let parts = vec!["0 | 1"; 20].join(", ");
+    let values = vec!["0"; 20].join(", ");
+    rejects(
+        &format!("fn main() -> u64 {{ match ({values}) {{ ({parts}) => 7, _ => 0 }} }}"),
+        "E0214",
+    );
 }
 
 #[test]

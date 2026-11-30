@@ -5,7 +5,9 @@ use @vesper/ast::{
     ArgNode, Ast as SurfAst, ClauseNode, EffectNode, ExprNode, Lit as SurfLit, ParamNode, PatNode,
     StmtNode, list_at, list_len, none as ast_none, pat_at, LIT_BYTE_STRING, LIT_WIDE_INT, PAT_RANGE
 };
-use @vesper/check-data::names::{Names, CHECKED_INDEX, CHECKED_INDEX_MUT, PATTERN_REST, STRUCT_BASE};
+use @vesper/check-data::names::{
+    Names, CHECKED_INDEX, CHECKED_INDEX_MUT, OR_PATTERN, PATTERN_REST, STRUCT_BASE
+};
 use @vesper/check-data::types::{EffNode, TyKind, TyMode, Types, Vars, substitute, vars_new};
 use @vesper/check-data::util::{n32, push_decimal, u32_at, u64_at, w};
 use @vesper/check-data::world::{
@@ -14,7 +16,7 @@ use @vesper/check-data::world::{
 use @vesper/check-names-packages::{AssembledModule};
 use @vesper/place-ir::codes::{Lit, Pat};
 use @vesper/place-ir-lower::ast::{
-    Ast as IrAst, Cl, Ef, Eop, Ex, FnR, Gn, Hd, PathR, Pm, Pt, hd_lit_tys
+    Ast as IrAst, Cl, Ef, Eop, Ex, FnR, Gn, Hd, PathR, Pm, Pt, MATCH_OR_LIMIT, hd_lit_tys
 };
 use @vesper/place-ir-lower::lower::{wrapping_op};
 use @vesper-std/arena::{idx_from_raw};
@@ -524,6 +526,171 @@ fn lower_pat(inout lc: LowerCtx, in ast: SurfAst, mod_idx: u64, pat_id: u32) -> 
         n: n
     });
     idx
+}
+
+// Bound the Cartesian products before allocating any dispatch rows.
+const OR_PATTERN_BUDGET: u64 = 262144;
+
+copy struct PatternCost {
+    choices: u64,
+    nodes: u64,
+    has_or: bool
+}
+
+fn pattern_has_fields(p: Pt) -> bool {
+    p.kind == Pat::Tuple || p.kind == Pat::Constructor
+}
+
+fn or_pattern(in lc: LowerCtx, p: Pt) -> bool {
+    p.kind == Pat::Constructor && lc.names.spells(n32(p.a), in OR_PATTERN.as_bytes())
+}
+
+fn pattern_child(in lc: LowerCtx, p: Pt, index: u64) -> u64 {
+    let at = if p.kind == Pat::Constructor {
+        wrapping_add(wrapping_mul(index, PATTERN_FIELD_WORDS), 1)
+    } else {
+        index
+    };
+    lc.ir.px(wrapping_add(p.b, at))
+}
+
+fn capped_pattern_size(value: u64) -> u64 {
+    if value > OR_PATTERN_BUDGET {
+        wrapping_add(OR_PATTERN_BUDGET, 1)
+    } else {
+        value
+    }
+}
+
+fn pattern_cost(in lc: LowerCtx, p: Pt) -> PatternCost {
+    if !pattern_has_fields(p) {
+        return PatternCost { choices: 1, nodes: 1, has_or: false };
+    }
+    let choice = or_pattern(in lc, p);
+    let mut count: u64 = if choice { 0 } else { 1 };
+    let mut nodes: u64 = 0;
+    let mut has_or = choice;
+    for i in 0..p.n {
+        let child = pattern_cost(in lc, lc.ir.pt(pattern_child(in lc, p, i)));
+        has_or = has_or || child.has_or;
+        if choice {
+            count = capped_pattern_size(wrapping_add(count, child.choices));
+            nodes = capped_pattern_size(wrapping_add(nodes, child.nodes));
+        } else {
+            nodes = capped_pattern_size(wrapping_add(
+                wrapping_mul(nodes, child.choices),
+                wrapping_mul(child.nodes, count)
+            ));
+            count = capped_pattern_size(wrapping_mul(count, child.choices));
+        }
+    }
+    if !choice {
+        nodes = capped_pattern_size(wrapping_add(nodes, count));
+    }
+    PatternCost { choices: count, nodes: nodes, has_or: has_or }
+}
+
+copy struct PatternChoice {
+    pattern: u64,
+    first_child: u64,
+    choices: u64
+}
+
+copy struct ChoiceChild {
+    node: u64,
+    end: u64
+}
+
+fn pattern_choice(in plan: ChoicePlan, node: u64) -> PatternChoice {
+    plan.nodes.try_get(node).unwrap_or(PatternChoice { pattern: 0, first_child: 0, choices: 1 })
+}
+
+fn choice_child(in plan: ChoicePlan, child: u64) -> ChoiceChild {
+    plan.children.try_get(child).unwrap_or(ChoiceChild { node: 0, end: 0 })
+}
+
+struct ChoicePlan {
+    nodes: ChunkSeq[PatternChoice],
+    children: ChunkSeq[ChoiceChild]
+}
+
+// The cost pass has already bounded this arm. Record each child's width
+// once and the cumulative boundaries of each disjunction.
+fn plan_pattern(in lc: LowerCtx, inout plan: ChoicePlan, id: u64) -> u64 {
+    let p = lc.ir.pt(id);
+    let choice = or_pattern(in lc, p);
+    let mut choices: u64 = if choice { 0 } else { 1 };
+    let first = plan.children.len();
+    if pattern_has_fields(p) {
+        for _ in 0..p.n {
+            plan.children.push(ChoiceChild { node: 0, end: 0 });
+        }
+        for i in 0..p.n {
+            let child = plan_pattern(in lc, inout plan, pattern_child(in lc, p, i));
+            let width = pattern_choice(in plan, child).choices;
+            choices = if choice {
+                choices +% width
+            } else {
+                choices *% width
+            };
+            let stored = plan.children
+                .try_set(first +% i, ChoiceChild { node: child, end: choices });
+        }
+    }
+    let node = plan.nodes.len();
+    plan.nodes.push(PatternChoice { pattern: id, first_child: first, choices: choices });
+    node
+}
+
+// Select one choice in source order. The suffix's width is the radix
+// for the current child, so later children vary fastest.
+fn select_pattern(inout lc: LowerCtx, in plan: ChoicePlan, node: u64, index: u64) -> u64 {
+    let choice = pattern_choice(in plan, node);
+    if choice.choices <= 1 {
+        return choice.pattern;
+    }
+    let mut p = lc.ir.pt(choice.pattern);
+    let first = choice.first_child;
+    let mut index = index;
+    if or_pattern(in lc, p) {
+        let mut low = 0u64;
+        let mut high = p.n;
+        while low < high {
+            let mid = low +% ((high -% low) / 2);
+            if index < choice_child(in plan, first +% mid).end {
+                high = mid;
+            } else {
+                low = mid +% 1;
+            }
+        }
+        let begin = if low == 0 {
+            0
+        } else {
+            choice_child(in plan, first +% (low -% 1)).end
+        };
+        let child = choice_child(in plan, first +% low);
+        return select_pattern(inout lc, in plan, child.node, index -% begin);
+    }
+    let mut children = ChunkSeq::new[u64]();
+    let mut suffix = choice.choices;
+    for i in 0..p.n {
+        let child = choice_child(in plan, first +% i).node;
+        suffix = suffix / pattern_choice(in plan, child).choices;
+        let selected = select_pattern(inout lc, in plan, child, index / suffix);
+        index = index % suffix;
+        if p.kind == Pat::Constructor {
+            let label = wrapping_add(p.b, wrapping_mul(i, PATTERN_FIELD_WORDS));
+            children.push(lc.ir.px(label));
+        }
+        children.push(selected);
+    }
+    p.b = lc.ir.pxs.len();
+    for i in 0..children.len() {
+        lc.ir.pxs.push(u64_at(in children, i));
+    }
+    let result = lc.ir.pts.len();
+    lc.ir.pts.push(p);
+    result
 }
 
 // `Pt.b` of a binding pattern a `let mut` binds (else 0).
@@ -1247,6 +1414,8 @@ fn lower_expr(inout lc: LowerCtx, in ast: SurfAst, mod_idx: u64, expr_id: u32) -
         let val = lower_expr(inout lc, in ast, mod_idx, e.a);
         let n = list_len(in ast, e.b) / 2;
         let mut arms = ChunkSeq::new[u64]();
+        let mut remaining = OR_PATTERN_BUDGET;
+        let mut fault: u64 = 0;
         for i in 0..n {
             let pt = lower_pat(inout lc, in ast, mod_idx, list_at(in ast, e.b, wrapping_mul(i, 2)));
             let body = lower_expr(
@@ -1255,12 +1424,48 @@ fn lower_expr(inout lc: LowerCtx, in ast: SurfAst, mod_idx: u64, expr_id: u32) -
                 mod_idx,
                 list_at(in ast, e.b, wrapping_add(wrapping_mul(i, 2), 1))
             );
-            arms.push(pt);
-            arms.push(body);
+            let cost = pattern_cost(in lc, lc.ir.pt(pt));
+            if cost.has_or {
+                if cost.nodes > remaining {
+                    fault = MATCH_OR_LIMIT;
+                    continue;
+                }
+                remaining = wrapping_sub(remaining, cost.nodes);
+            }
+            let pattern = lc.ir.pt(pt);
+            if !cost.has_or {
+                arms.push(pt);
+                arms.push(body);
+            } else if or_pattern(in lc, pattern) && cost.choices == pattern.n {
+                for i in 0..pattern.n {
+                    arms.push(pattern_child(in lc, pattern, i));
+                    arms.push(body);
+                }
+            } else {
+                let mut plan = ChoicePlan {
+                    nodes: ChunkSeq::new[PatternChoice](),
+                    children: ChunkSeq::new[ChoiceChild]()
+                };
+                let root = plan_pattern(in lc, inout plan, pt);
+                for choice in 0..cost.choices {
+                    arms.push(select_pattern(inout lc, in plan, root, choice));
+                    arms.push(body);
+                }
+            }
         }
         let b0 = push_xs(inout lc, in arms);
         let idx = lc.ir.exs.len();
-        lc.ir.exs.push(Ex { kind: X_MATCH, s0: s0, s1: s1, a: val, b: b0, c: 0, n: n, m: 0, x: 0 });
+        lc.ir.exs.push(Ex {
+            kind: X_MATCH,
+            s0: s0,
+            s1: s1,
+            a: val,
+            b: b0,
+            c: fault,
+            n: arms.len() / 2,
+            m: 0,
+            x: 0
+        });
         return idx;
     }
     if e.kind == 16 {

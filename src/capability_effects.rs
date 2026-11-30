@@ -1214,6 +1214,12 @@ impl<'w> Walker<'w> {
         if self.has(Capability::ConstTime) || !self.secret_type(t) {
             return;
         }
+        if let Some(alternatives) = p.alternatives() {
+            for (_, alternative) in alternatives {
+                self.secret_access_pattern(alternative, t);
+            }
+            return;
+        }
         // Recurse into the subpatterns with their component types.
         match (&p.kind, t) {
             (PatternKind::Tuple(ps), Type::Tuple(ts)) => {

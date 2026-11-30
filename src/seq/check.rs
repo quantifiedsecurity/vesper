@@ -669,7 +669,7 @@ impl Checker<'_> {
     pub(super) fn element_view_scrutinee(
         &mut self,
         value: &Expr,
-        arms: &[(Pattern, Expr)],
+        arms: &[crate::check::or_patterns::Arm<'_>],
         env: &Env,
     ) -> Option<(Pass, Place)> {
         let ExprKind::Call { callee, args, .. } = &value.kind else {

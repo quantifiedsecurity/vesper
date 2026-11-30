@@ -2735,12 +2735,6 @@ fn if_expr(inout p: P) -> Ex {
     record(inout p, e)
 }
 
-// `OR_PATTERN_EXPANSION`: the total token weight of the match-arm bodies
-// that or-pattern alternatives may copy in one parse.
-fn or_pattern_expansion() -> u64 {
-    262144
-}
-
 fn match_expr(inout p: P) -> Ex {
     let start = cur_start(in p);
     expect(inout p, k_match());
@@ -2753,42 +2747,20 @@ fn match_expr(inout p: P) -> Ex {
         }
         let before = p.pos;
         let mark = p.binds.len();
+        let previous = p.allow_or_pattern;
+        p.allow_or_pattern = true;
         pattern(inout p);
-        let mut alternatives: u64 = 1;
-        loop {
-            if !eat(inout p, k_pipe()) {
-                break;
-            }
-            pattern(inout p);
-            alternatives = inc(alternatives);
-        }
+        p.allow_or_pattern = previous;
         let outer = p.vals_trail.len();
         bind_values(inout p, mark);
-        let guard_start = p.pos;
-        let expanded = p.expansion;
         if eat(inout p, k_if()) {
             let guard = restricted(inout p);
             h = hmax(h, guard.h);
         }
-        let guard_tokens = wrapping_sub(p.pos, guard_start);
         expect(inout p, k_fat_arrow());
-        let body_start = p.pos;
         let body = expr(inout p);
         vals_restore(inout p, outer);
         h = hmax(h, body.h);
-        // A body's weight is its tokens plus the copies nested in it; each
-        // extra alternative copies it (the AST's or-pattern arms).
-        let weight = saturating_add_u64(
-            saturating_add_u64(guard_tokens, wrapping_sub(p.pos, body_start)),
-            wrapping_sub(p.expansion, expanded)
-        );
-        p.expansion = saturating_add_u64(
-            p.expansion,
-            saturating_mul_u64(weight, wrapping_sub(alternatives, 1))
-        );
-        if p.expansion > or_pattern_expansion() {
-            err(inout p, in "or-pattern alternatives copy too much code; split the match");
-        }
         let block_body = body.k == x_block();
         if !eat(inout p, k_comma()) && !at(in p, k_r_brace()) && !(block_body && p.pos > before) {
             err(inout p, in "expected ',' between match arms");
@@ -3563,13 +3535,20 @@ fn pattern(inout p: P) {
 
 fn pattern_inner(inout p: P) {
     start_node(inout p, NodeKind::Pattern);
+    pattern_range(inout p);
+    while p.allow_or_pattern && eat(inout p, k_pipe()) {
+        pattern_range(inout p);
+    }
+    finish_node(inout p);
+}
+
+fn pattern_range(inout p: P) {
     let bindings = p.binds.len();
     pattern_atom(inout p);
     if eat(inout p, k_dot_dot_eq()) {
         pattern_atom(inout p);
         p.binds.truncate(bindings);
     }
-    finish_node(inout p);
 }
 
 fn pattern_atom(inout p: P) {
@@ -3811,7 +3790,7 @@ fn parse_tokens_new(
         hdr: ChunkSeq::new[u64](),
         hdr_syms: ChunkSeq::new[u32](),
         item_start: 0,
-        expansion: 0,
+        allow_or_pattern: false,
         surface: false,
         template_scopes: false,
         before_handler_in: false,

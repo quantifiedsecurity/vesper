@@ -27,7 +27,7 @@ use @vesper/check-data::world::{
 };
 use @vesper/place-ir::codes::{Lit, Pat};
 use @vesper/wasm-backend::ir::{CallRow, Pair};
-use @vesper/place-ir-lower::ast::{Ast, Ef, Eop, Ex, FnR, Hd, Pm, Pt};
+use @vesper/place-ir-lower::ast::{Ast, Ef, Eop, Ex, FnR, Hd, Pm, Pt, MATCH_OR_LIMIT};
 use self::float_math::{FloatMath, NEAREST_PREFIX, SATURATING_PREFIX, math_op};
 use self::ffi::{OPEN_TYPE};
 use self::facts::{LOOP_BREAKS, LOOP_NEVER_BREAKS, loop_break_values, loop_breaks};
@@ -122,6 +122,12 @@ copy struct UnaryFault {
     require_bool: bool,
 }
 
+copy struct OrPatternFault {
+    start: u64,
+    end: u64,
+    limit: bool
+}
+
 struct Tc {
     names: Names,
     types: Types,
@@ -159,6 +165,7 @@ struct Tc {
     update_fault: Option[UpdateFault],
     guard_fault: Option[GuardFault],
     unary_fault: Option[UnaryFault],
+    or_pattern_fault: Option[OrPatternFault],
     sugar_generic_start: u64,
     sugar_generic_count: u64,
     // The trait frontend (traits.ves): its tables, the function being
@@ -236,6 +243,7 @@ fn tc_new(sink names: Names, sink types: Types, sink world: World, sink sugar: P
         update_fault: Option::None,
         guard_fault: Option::None,
         unary_fault: Option::None,
+        or_pattern_fault: Option::None,
         sugar_generic_start: 0,
         sugar_generic_count: 0,
         tr: trait_info_new(false),
@@ -273,6 +281,32 @@ fn pop_scope(inout tc: Tc) {
         }
         tc.marks.truncate(top);
     }
+}
+
+fn match_bindings_agree(in tc: Tc, base: u64, in first: ChunkSeq[Binding]) -> bool {
+    if wrapping_sub(tc.env.len(), base) != first.len() {
+        return false;
+    }
+    for i in base..tc.env.len() {
+        if let Option::Some(binding) = tc.env.try_get(i) {
+            let mut found = false;
+            for j in 0..first.len() {
+                if let Option::Some(expected) = first.try_get(j) {
+                    if binding.name == expected.name
+                        && binding.ty == expected.ty
+                        && binding.pass == expected.pass
+                    {
+                        found = true;
+                        break;
+                    }
+                }
+            }
+            if !found {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 fn bind_var(inout tc: Tc, name: u32, ty: u32) {
@@ -2338,8 +2372,9 @@ fn constrain_literals(inout tc: Tc, in a: Ast, eid: u64, target: u32) {
         }
     } else if e.kind == X_MATCH {
         for i in 0..e.n {
-            let body = u64_at(in a.xs, wrapping_add(e.b, wrapping_add(wrapping_mul(i, 2), 1)));
-            constrain_literals(inout tc, in a, body, target);
+            if a.first_match_row(e, i) {
+                constrain_literals(inout tc, in a, a.match_body(e, i), target);
+            }
         }
     }
     // A block, `if` or `match` whose branches settled to `target` takes it
@@ -2408,8 +2443,7 @@ fn settle_join(inout tc: Tc, in a: Ast, eid: u64, target: u32) -> bool {
     } else if e.kind == X_MATCH && e.n > 0 {
         let mut all = true;
         for i in 0..e.n {
-            let body = u64_at(in a.xs, wrapping_add(e.b, wrapping_add(wrapping_mul(i, 2), 1)));
-            if !settle_join(inout tc, in a, body, target) {
+            if a.first_match_row(e, i) && !settle_join(inout tc, in a, a.match_body(e, i), target) {
                 all = false;
             }
         }
@@ -2746,10 +2780,10 @@ fn is_int_lit_expr(in tc: Tc, in a: Ast, eid: u64) -> bool {
                 let mut all = ex.n > 0;
                 let mut any = false;
                 for i in 0..ex.n {
-                    let body = u64_at(
-                        in a.xs,
-                        wrapping_add(ex.b, wrapping_add(wrapping_mul(i, 2), 1))
-                    );
+                    if !a.first_match_row(ex, i) {
+                        continue;
+                    }
+                    let body = a.match_body(ex, i);
                     if is_int_lit_expr(in tc, in a, body) {
                         any = true;
                     } else if !diverges_expr(in tc, in a, body) {
@@ -3638,6 +3672,14 @@ fn check_expr(inout tc: Tc, in a: Ast, eid: u64, expected: u32) -> u32 {
             result
         }
     } else if e.kind == X_MATCH {
+        if e.c == MATCH_OR_LIMIT {
+            tc.or_pattern_fault = Option::Some(OrPatternFault {
+                start: e.s0,
+                end: e.s1,
+                limit: true
+            });
+            return tc.infer_ty;
+        }
         let vt = check_expr(inout tc, in a, e.a, tc.infer_ty);
         if tc.sugar.policies.regions.len() != 0 {
             let borrowed = borrowed_match_place(in tc, in a, e.a);
@@ -3656,11 +3698,35 @@ fn check_expr(inout tc: Tc, in a: Ast, eid: u64, expected: u32) -> u32 {
         let mut bodies = ChunkSeq::new[u64]();
         let mut tys = ChunkSeq::new[u32]();
         let mut res_arm: u64 = NONE64;
+        let mut bindings = ChunkSeq::new[Binding]();
         for i in 0..e.n {
-            let pt = u64_at(in a.xs, wrapping_add(e.b, wrapping_mul(i, 2)));
-            let body = u64_at(in a.xs, wrapping_add(e.b, wrapping_add(wrapping_mul(i, 2), 1)));
+            let pt = a.match_pattern(e, i);
+            let body = a.match_body(e, i);
+            let base = tc.env.len();
             push_scope(inout tc);
             bind_pat(inout tc, in a, pt, vt);
+            if !a.first_match_row(e, i) {
+                if tc.or_pattern_fault.is_none()
+                    && !match_bindings_agree(in tc, base, in bindings)
+                {
+                    let pattern = a.pt(pt);
+                    tc.or_pattern_fault = Option::Some(OrPatternFault {
+                        start: pattern.s0,
+                        end: pattern.s1,
+                        limit: false
+                    });
+                }
+                pop_scope(inout tc);
+                continue;
+            }
+            bindings.clear();
+            if wrapping_add(i, 1) < e.n && a.match_body(e, wrapping_add(i, 1)) == body {
+                for j in base..tc.env.len() {
+                    if let Option::Some(binding) = tc.env.try_get(j) {
+                        bindings.push(binding);
+                    }
+                }
+            }
             let body = if a.guarded_arm(body) {
                 let guard = a.ex(body);
                 let kind = check_owned_expr(inout tc, in a, guard.a, tc.bool_ty);
@@ -3688,11 +3754,11 @@ fn check_expr(inout tc: Tc, in a: Ast, eid: u64, expected: u32) -> u32 {
             if res == tc.never_ty || (tc.types.kind(res) == TyKind::Infer && bt != tc.never_ty) {
                 res = bt;
                 res_lit = body_lit;
-                res_arm = i;
+                res_arm = wrapping_sub(bodies.len(), 1);
             } else if res_lit && !body_lit && is_int_ty(in tc, bt) {
                 res = bt;
                 res_lit = false;
-                res_arm = i;
+                res_arm = wrapping_sub(bodies.len(), 1);
             }
             pop_scope(inout tc);
         }
@@ -3702,9 +3768,8 @@ fn check_expr(inout tc: Tc, in a: Ast, eid: u64, expected: u32) -> u32 {
         if tc.types.kind(res) == TyKind::Infer {
             res = expected;
         }
-        for i in 0..e.n {
-            let body = u64_at(in a.xs, wrapping_add(e.b, wrapping_add(wrapping_mul(i, 2), 1)));
-            constrain_literals(inout tc, in a, body, res);
+        for i in 0..bodies.len() {
+            constrain_literals(inout tc, in a, u64_at(in bodies, i), res);
         }
         res
     } else if e.kind == X_LOOP {
@@ -4703,6 +4768,7 @@ fn check_fn_with_literal_typing(
     let update_fault = tc.update_fault;
     let guard_fault = tc.guard_fault;
     let unary_fault = tc.unary_fault;
+    let or_pattern_fault = tc.or_pattern_fault;
     // The trait calls the run records, dropped with its spans on a rerun.
     let n_tcalls = (
         tc.trait_calls.calls.len(),
@@ -4726,6 +4792,7 @@ fn check_fn_with_literal_typing(
         tc.update_fault = update_fault;
         tc.guard_fault = guard_fault;
         tc.unary_fault = unary_fault;
+        tc.or_pattern_fault = or_pattern_fault;
         check_fn_body(inout tc, in a, f);
         if !settle_lit_hints(inout tc) {
             break;
@@ -4742,6 +4809,7 @@ fn check_fn_with_literal_typing(
     tc.update_fault = update_fault;
     tc.guard_fault = guard_fault;
     tc.unary_fault = unary_fault;
+    tc.or_pattern_fault = or_pattern_fault;
     check_fn_body(inout tc, in a, f);
     tc.lit_hints.clear();
 }
@@ -4787,6 +4855,7 @@ fn dummy_tc(k: Known) -> Tc {
         update_fault: Option::None,
         guard_fault: Option::None,
         unary_fault: Option::None,
+        or_pattern_fault: Option::None,
         sugar_generic_start: 0,
         sugar_generic_count: 0,
         tr: trait_info_new(false),
@@ -4853,6 +4922,7 @@ fn rebuild_tc(
         update_fault: tc_update_fault,
         guard_fault: tc_guard_fault,
         unary_fault: tc_unary_fault,
+        or_pattern_fault: tc_or_pattern_fault,
         sugar_generic_start: tc_sugar_generic_start,
         sugar_generic_count: tc_sugar_generic_count,
         tr: tc_tr,
@@ -4962,6 +5032,7 @@ fn rebuild_tc(
         update_fault: tc_update_fault,
         guard_fault: tc_guard_fault,
         unary_fault: tc_unary_fault,
+        or_pattern_fault: tc_or_pattern_fault,
         sugar_generic_start: tc_sugar_generic_start,
         sugar_generic_count: tc_sugar_generic_count,
         tr: tc_tr,
@@ -5091,6 +5162,7 @@ pub fn typecheck_ast_traits(
             || tc.update_fault.is_some()
             || tc.guard_fault.is_some()
             || tc.unary_fault.is_some()
+            || tc.or_pattern_fault.is_some()
         {
             // The diagnostic payload was allocated during this function.
             // Keep it until the error is rendered below.
@@ -5190,6 +5262,18 @@ pub fn typecheck_ast_traits(
     if let Option::Some(fault) = tc.constant_type_fault {
         region_errors
             .extend(in "E0200 fixed literal kind differs from the constant's type at ".as_bytes());
+        push_decimal(inout region_errors, fault.start);
+        region_errors.extend(in "..".as_bytes());
+        push_decimal(inout region_errors, fault.end);
+        region_errors.push(10);
+    }
+    if let Option::Some(fault) = tc.or_pattern_fault {
+        let message = if fault.limit {
+            "E0214 or-pattern choices expand to too many pattern rows at "
+        } else {
+            "E0214 or-pattern alternatives must bind the same names, types, and modes at "
+        };
+        region_errors.extend(in message.as_bytes());
         push_decimal(inout region_errors, fault.start);
         region_errors.extend(in "..".as_bytes());
         push_decimal(inout region_errors, fault.end);
