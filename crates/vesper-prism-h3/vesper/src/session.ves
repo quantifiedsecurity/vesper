@@ -352,7 +352,7 @@ pub fn drop_held_for(
 pub fn end_session(
     inout st: SessionTable,
     inout pool: BytePool,
-    inout out: OutMap,
+    inout r#out: OutMap,
     inout cmd: CmdBuf,
     inout sev: SevBuf,
     inout unparsed: ChunkSeq[u64],
@@ -388,7 +388,7 @@ pub fn end_session(
             if (wflags & WT_FLAG_RECV_DONE) == 0 {
                 push_cmd(inout cmd, CMD_STOP_SENDING, wid, CODE_WT_SESSION_GONE);
             }
-            out_discard(inout out, inout pool, wid);
+            out_discard(inout r#out, inout pool, wid);
         } else {
             if keep_w != i {
                 let _a = st.w_id.try_set(keep_w, wid);
@@ -468,7 +468,7 @@ pub copy struct SessionDataRes {
 pub fn session_data(
     inout st: SessionTable,
     inout pool: BytePool,
-    inout out: OutMap,
+    inout r#out: OutMap,
     inout cmd: CmdBuf,
     inout sev: SevBuf,
     inout unparsed: ChunkSeq[u64],
@@ -559,7 +559,7 @@ pub fn session_data(
                 end_session(
                     inout st,
                     inout pool,
-                    inout out,
+                    inout r#out,
                     inout cmd,
                     inout sev,
                     inout unparsed,
@@ -662,7 +662,7 @@ pub fn live_session(
 pub fn send_datagram_prepare(
     inout st: SessionTable,
     inout pool: BytePool,
-    inout out: OutMap,
+    inout r#out: OutMap,
     inout scratch: ChunkSeq[u8],
     err: Option[ConnectionError],
     sent: Settings,
@@ -700,14 +700,14 @@ pub fn send_datagram_prepare(
     }
     let mut cap = ChunkSeq::new[u8]();
     let _ok1 = put_record(inout cap, datagram_type(), in payload);
-    if wrapping_add(wrapping_add(out_queued(in out, in pool, session), cap.len()), 9)
+    if wrapping_add(wrapping_add(out_queued(in r#out, in pool, session), cap.len()), 9)
         > cfg_max_stream_buffer
     {
         return Result::Err(SessionError::TooLarge);
     }
     scratch.clear();
     let _ok2 = put_record(inout scratch, data_type(), in cap.as_slice());
-    out_queue(inout out, inout pool, session, in scratch.as_slice());
+    out_queue(inout r#out, inout pool, session, in scratch.as_slice());
     st.stats.datagrams_sent = inc(st.stats.datagrams_sent);
     Result::Ok(DgramSendPlan::SentCapsule)
 }
@@ -715,7 +715,7 @@ pub fn send_datagram_prepare(
 pub fn queue_session_close(
     in st: SessionTable,
     inout pool: BytePool,
-    inout out: OutMap,
+    inout r#out: OutMap,
     session: u64,
     code: u32,
     in reason: Slice[u8],
@@ -732,10 +732,10 @@ pub fn queue_session_close(
             let _ok1 = capsule_write_close(inout c, code, in reason);
             let mut fbuf = ChunkSeq::new[u8]();
             let _ok2 = put_record(inout fbuf, data_type(), in c.as_slice());
-            out_queue(inout out, inout pool, session, in fbuf.as_slice());
+            out_queue(inout r#out, inout pool, session, in fbuf.as_slice());
         }
     }
-    out_queue_fin(inout out, session);
+    out_queue_fin(inout r#out, session);
     Result::Ok(())
 }
 
@@ -757,7 +757,7 @@ pub fn wt_can_open(
 pub fn wt_register_opened(
     inout st: SessionTable,
     inout pool: BytePool,
-    inout out: OutMap,
+    inout r#out: OutMap,
     id: u64,
     session: u64,
     bidi: bool,
@@ -770,7 +770,7 @@ pub fn wt_register_opened(
     };
     let _ok1 = vput(inout hdr, tag);
     let _ok2 = vput(inout hdr, session);
-    out_queue(inout out, inout pool, id, in hdr.as_slice());
+    out_queue(inout r#out, inout pool, id, in hdr.as_slice());
 
     let flags = if !bidi { WT_FLAG_RECV_DONE } else { 0 };
     let f = bsearch_u64(in st.w_id.as_slice(), id);
@@ -818,7 +818,7 @@ fn retire_wt_by_id(inout st: SessionTable, in pool: BytePool, id: u64) {
 
 pub fn wt_can_write(
     in st: SessionTable,
-    in out: OutMap,
+    in r#out: OutMap,
     in pool: BytePool,
     id: u64
 ) -> Result[bool, SessionError] {
@@ -830,7 +830,7 @@ pub fn wt_can_write(
     if (flags & WT_FLAG_SEND_DONE) != 0 {
         return Result::Err(SessionError::UnknownStream);
     }
-    Result::Ok(out_queued(in out, in pool, id) > 0)
+    Result::Ok(out_queued(in r#out, in pool, id) > 0)
 }
 
 pub fn wt_on_write_reset(
@@ -852,7 +852,7 @@ pub fn wt_on_write_reset(
 pub fn wt_finish_prepare(
     inout st: SessionTable,
     in pool: BytePool,
-    inout out: OutMap,
+    inout r#out: OutMap,
     id: u64,
 ) -> Result[bool, SessionError] {
     let f = bsearch_u64(in st.w_id.as_slice(), id);
@@ -864,8 +864,8 @@ pub fn wt_finish_prepare(
         return Result::Err(SessionError::UnknownStream);
     }
     let _s = st.w_flags.try_set(f.idx, flags | WT_FLAG_SEND_DONE);
-    let need_flush = if out_queued(in out, in pool, id) > 0 {
-        out_queue_fin(inout out, id);
+    let need_flush = if out_queued(in r#out, in pool, id) > 0 {
+        out_queue_fin(inout r#out, id);
         true
     } else {
         false
@@ -919,7 +919,7 @@ pub fn wt_on_read_fin(inout st: SessionTable, in pool: BytePool, id: u64) -> boo
 pub fn wt_reset(
     inout st: SessionTable,
     inout pool: BytePool,
-    inout out: OutMap,
+    inout r#out: OutMap,
     inout cmd: CmdBuf,
     id: u64,
     code: u32,
@@ -933,7 +933,7 @@ pub fn wt_reset(
         let _s = st.w_flags.try_set(f.idx, flags | WT_FLAG_SEND_DONE);
         push_cmd(inout cmd, CMD_RESET, id, wt_code(code));
     }
-    out_discard(inout out, inout pool, id);
+    out_discard(inout r#out, inout pool, id);
     retire_wt(inout st, in pool, f.idx);
     Result::Ok(())
 }

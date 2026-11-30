@@ -186,7 +186,7 @@ fn main() -> i64 { pair(sink (18, 2)) +% array(sink [3, 20]) +% scalar(sink -1) 
         ),
         "42"
     );
-    for word in ["sink", "inout", "in"] {
+    for word in ["sink", "inout", "out", "in"] {
         let source = format!("fn invalid({word}: u64) {{}}");
         let parsed = parser::parse(&source);
         assert!(!parsed.diagnostics.is_empty(), "{source}");

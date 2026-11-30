@@ -240,7 +240,7 @@ fn malformed(inout s: ServerCore, inout dec: DecoderCore, id: u64, code: u64) {
     push_cmd(inout s.conn.cmd, CMD_STOP_SENDING, id, code);
     push_cmd(inout s.conn.cmd, CMD_RESET, id, code);
     s.conn.stats.resets_sent = inc(s.conn.stats.resets_sent);
-    out_discard(inout s.conn.out, inout s.conn.pool, id);
+    out_discard(inout s.conn.r#out, inout s.conn.pool, id);
     drop_held_for(
         inout s.conn.sess,
         inout s.conn.pool,
@@ -257,7 +257,7 @@ fn malformed(inout s: ServerCore, inout dec: DecoderCore, id: u64, code: u64) {
             end_session(
                 inout s.conn.sess,
                 inout s.conn.pool,
-                inout s.conn.out,
+                inout s.conn.r#out,
                 inout s.conn.cmd,
                 inout s.conn.sev,
                 inout s.conn.unparsed,
@@ -847,7 +847,7 @@ fn request_fin(
         end_session(
             inout s.conn.sess,
             inout s.conn.pool,
-            inout s.conn.out,
+            inout s.conn.r#out,
             inout s.conn.cmd,
             inout s.conn.sev,
             inout s.conn.unparsed,
@@ -1037,7 +1037,7 @@ fn request_frames(
                 let sd = session_data(
                     inout s.conn.sess,
                     inout s.conn.pool,
-                    inout s.conn.out,
+                    inout s.conn.r#out,
                     inout s.conn.cmd,
                     inout s.conn.sev,
                     inout s.conn.unparsed,
@@ -1251,7 +1251,7 @@ pub fn server_on_peer_reset(inout s: ServerCore, inout dec: DecoderCore, id: u64
         end_session(
             inout s.conn.sess,
             inout s.conn.pool,
-            inout s.conn.out,
+            inout s.conn.r#out,
             inout s.conn.cmd,
             inout s.conn.sev,
             inout s.conn.unparsed,
@@ -1272,7 +1272,7 @@ pub fn server_on_peer_reset(inout s: ServerCore, inout dec: DecoderCore, id: u64
         let reply = word(in s.r_reply.as_slice(), f.idx);
         if reply != REPLY_FINISHED {
             let _sr = s.r_reply.try_set(f.idx, REPLY_GONE);
-            out_discard(inout s.conn.out, inout s.conn.pool, id);
+            out_discard(inout s.conn.r#out, inout s.conn.pool, id);
             push_cmd(inout s.conn.cmd, CMD_RESET, id, CODE_REQUEST_CANCELLED);
             push_hev_2(inout s, HEV_RESPONSE_ABANDONED, id, code);
         }
@@ -1337,7 +1337,7 @@ pub fn server_on_write_failures(inout s: ServerCore) {
                     end_session(
                         inout s.conn.sess,
                         inout s.conn.pool,
-                        inout s.conn.out,
+                        inout s.conn.r#out,
                         inout s.conn.cmd,
                         inout s.conn.sev,
                         inout s.conn.unparsed,
@@ -1373,7 +1373,7 @@ pub fn server_retire(inout s: ServerCore) {
         let reply = word(in s.r_reply.as_slice(), i);
         let fin = (flags & RF_FIN) != 0;
         let rdone = reply == REPLY_FINISHED || reply == REPLY_GONE;
-        if fin && rdone && out_queued(in s.conn.out, in s.conn.pool, id) == 0 {
+        if fin && rdone && out_queued(in s.conn.r#out, in s.conn.pool, id) == 0 {
             remove_request_at(inout s, i);
             forget_session(inout s.conn.sess, inout s.conn.pool, id);
             core_forget_priority(inout s.conn, id);
@@ -1551,7 +1551,7 @@ fn build_and_encode_response(
     let bound = headers_frame_bound_meta(in fmeta.as_slice(), fmeta.len() / 3);
     let budget = sat_sub(
         s.conn.cfg.max_stream_buffer,
-        out_queued(in s.conn.out, in s.conn.pool, id),
+        out_queued(in s.conn.r#out, in s.conn.pool, id),
     );
     if wrapping_add(bound, reserve) > budget {
         return Result::Err(SendError::BufferFull);
@@ -1559,7 +1559,7 @@ fn build_and_encode_response(
     let block = enc_encode(inout enc, in h, id, in fbytes.as_slice(), in fmeta.as_slice());
     s.conn.scratch.clear();
     let _ok = put_record(inout s.conn.scratch, headers_type(), in block.as_slice());
-    out_queue(inout s.conn.out, inout s.conn.pool, id, in s.conn.scratch.as_slice());
+    out_queue(inout s.conn.r#out, inout s.conn.pool, id, in s.conn.scratch.as_slice());
     Result::Ok(())
 }
 
@@ -1691,7 +1691,7 @@ pub fn server_send_data(
     }
     let budget = sat_sub(
         s.conn.cfg.max_stream_buffer,
-        out_queued(in s.conn.out, in s.conn.pool, id),
+        out_queued(in s.conn.r#out, in s.conn.pool, id),
     );
     if wrapping_add(data.len(), 9) > budget {
         return Result::Err(SendError::BufferFull);
@@ -1699,7 +1699,7 @@ pub fn server_send_data(
     let _ss = s.r_reply_sent.try_set(idx, total);
     s.conn.scratch.clear();
     let _ok = put_record(inout s.conn.scratch, data_type(), in data);
-    out_queue(inout s.conn.out, inout s.conn.pool, id, in s.conn.scratch.as_slice());
+    out_queue(inout s.conn.r#out, inout s.conn.pool, id, in s.conn.scratch.as_slice());
     Result::Ok(())
 }
 
@@ -1738,7 +1738,7 @@ pub fn server_finish_response(
         let block = enc_encode(inout enc, in h, id, in trl_bytes, in trl_meta);
         s.conn.scratch.clear();
         let _ok = put_record(inout s.conn.scratch, headers_type(), in block.as_slice());
-        out_queue(inout s.conn.out, inout s.conn.pool, id, in s.conn.scratch.as_slice());
+        out_queue(inout s.conn.r#out, inout s.conn.pool, id, in s.conn.scratch.as_slice());
     }
     let _sr = s.r_reply.try_set(idx, REPLY_FINISHED);
     let phase = word(in s.r_phase.as_slice(), idx);
@@ -1756,7 +1756,7 @@ pub fn server_finish_response(
         end_session(
             inout s.conn.sess,
             inout s.conn.pool,
-            inout s.conn.out,
+            inout s.conn.r#out,
             inout s.conn.cmd,
             inout s.conn.sev,
             inout s.conn.unparsed,
@@ -1774,7 +1774,7 @@ pub fn server_finish_response(
             let _sf2 = s.r_flags.try_set(idx2.idx, f2 | RF_FIN);
         }
     }
-    out_queue_fin(inout s.conn.out, id);
+    out_queue_fin(inout s.conn.r#out, id);
     s.conn.stats.responses = inc(s.conn.stats.responses);
     Result::Ok(())
 }
@@ -1899,7 +1899,7 @@ pub fn server_close_session(
         end_session(
             inout s.conn.sess,
             inout s.conn.pool,
-            inout s.conn.out,
+            inout s.conn.r#out,
             inout s.conn.cmd,
             inout s.conn.sev,
             inout s.conn.unparsed,
@@ -1915,7 +1915,7 @@ pub fn server_close_session(
     match queue_session_close(
         in s.conn.sess,
         inout s.conn.pool,
-        inout s.conn.out,
+        inout s.conn.r#out,
         id,
         code,
         in reason
@@ -1926,7 +1926,7 @@ pub fn server_close_session(
     end_session(
         inout s.conn.sess,
         inout s.conn.pool,
-        inout s.conn.out,
+        inout s.conn.r#out,
         inout s.conn.cmd,
         inout s.conn.sev,
         inout s.conn.unparsed,
@@ -1944,7 +1944,7 @@ pub fn server_close_session(
 }
 
 pub fn server_reset_request(inout s: ServerCore, inout dec: DecoderCore, id: u64, code: u64) {
-    out_discard(inout s.conn.out, inout s.conn.pool, id);
+    out_discard(inout s.conn.r#out, inout s.conn.pool, id);
     let f = bsearch_u64(in s.r_id.as_slice(), id);
     if f.found {
         let reply = word(in s.r_reply.as_slice(), f.idx);
@@ -1967,7 +1967,7 @@ pub fn server_reset_request(inout s: ServerCore, inout dec: DecoderCore, id: u64
             end_session(
                 inout s.conn.sess,
                 inout s.conn.pool,
-                inout s.conn.out,
+                inout s.conn.r#out,
                 inout s.conn.cmd,
                 inout s.conn.sev,
                 inout s.conn.unparsed,

@@ -258,7 +258,7 @@ impl Default for ParseLimits {
 /// complete source. Explicit callers should use parse_with_limits for preflight.
 /// Keyword tokens that are names wherever a name is expected (manuscript
 /// "Contextual names"): `state`, `linear`, `with`, `eff`, `effect`,
-/// `handle`, `sink` and `inout`. `handle` is a name only where it does not
+/// and `handle`. `handle` is a name only where it does not
 /// start a handle expression (`Parser::handle_starts`).
 /// The magnitude of `i128::MIN`: the one literal above `i128::MAX` that may
 /// be negated.
@@ -272,6 +272,7 @@ fn reserved_kind(k: K) -> bool {
         K::Mod
             | K::In
             | K::Inout
+            | K::Out
             | K::Sink
             | K::Return
             | K::Match

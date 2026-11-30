@@ -37,7 +37,7 @@ fn incomplete_expression_path_is_diagnosed_and_lossless() {
 
 #[test]
 fn escaped_lower_names_keep_their_source_spelling_and_semantic_name() {
-    let source = "fn f(r#out: u64) -> u64 { let r#in = out; self::r#inout::r#sink(r#in) }";
+    let source = "fn f(r#out: u64) -> u64 { let r#in = r#out; self::r#inout::r#sink(r#in) }";
     let parsed = parser::parse(source);
     assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
     assert_eq!(parsed.syntax().text().to_string(), source);

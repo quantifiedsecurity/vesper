@@ -236,6 +236,8 @@ token_kinds! {
     Coalesce,
     #[token("!?")]
     RequireSome,
+    #[token("out")]
+    Out,
 }
 
 fn raw_string(lex: &mut logos::Lexer<TokenKind>) -> bool {

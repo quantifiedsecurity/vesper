@@ -102,6 +102,7 @@ impl Parser<'_> {
             | K::Else
             | K::In
             | K::Inout
+            | K::Out
             | K::Sink
             | K::With
             | K::State
@@ -288,7 +289,7 @@ impl Parser<'_> {
                         });
                     }
                 }
-                kind if matches!(kind, K::In | K::Inout | K::Sink) || self.at_word(0, "out") => {
+                K::In | K::Inout | K::Out | K::Sink => {
                     self.bump();
                     let old = self.no_struct;
                     self.no_struct = true;

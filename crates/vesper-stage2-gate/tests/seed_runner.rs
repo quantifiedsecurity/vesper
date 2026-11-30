@@ -1070,6 +1070,9 @@ fn main() -> u64 { (pair(sink (18, 2)) +% array(sink [3, 20]) +% scalar(sink -1)
         );
         let invalid = "fn invalid(sink: u64) -> u64 { 42 } fn main() -> u64 { invalid(42) }";
         assert!(build(&compiler, &dir, "reserved-sink-name", invalid).is_err());
+        let unescaped = source.replace("r#out", "out");
+        let error = build(&compiler, &dir, "reserved-out-name", &unescaped).unwrap_err();
+        assert!(error.contains("E0002"), "{error}");
     });
 }
 

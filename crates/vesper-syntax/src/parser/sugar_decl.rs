@@ -119,7 +119,7 @@ impl Parser<'_> {
                 }
                 K::Dollar if pattern => self.sugar_hole(false, tag),
                 _ if pattern
-                    && (matches!(kind, K::In | K::Inout | K::Sink) || self.at_word(0, "out"))
+                    && matches!(kind, K::In | K::Inout | K::Out | K::Sink)
                     && self.nth(1) == K::Dollar =>
                 {
                     self.sugar_hole(true, tag)
