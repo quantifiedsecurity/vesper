@@ -10,6 +10,8 @@ const FALSE: u64 = 1;
 const TRUE: u64 = 2;
 const MAX_VARIABLES: u64 = 256;
 const FIRST_LITERAL: u64 = 2;
+const LITERAL_RADIX: u64 = 2;
+const WATCHES_PER_CLAUSE: u64 = 2;
 
 pub struct Result {
     pub status: u64,
@@ -28,6 +30,158 @@ fn copy(in values: ChunkSeq[u64]) -> ChunkSeq[u64] {
     out
 }
 
+// Watch records are indexed as two consecutive entries per clause. A unit
+// clause has only its first record; `none` is outside the record arena.
+// Rebuilding the lists for each recursive branch keeps branch state isolated.
+fn propagate(
+    in literals: ChunkSeq[u64],
+    in offsets: ChunkSeq[u64],
+    inout values: ChunkSeq[u64]
+) -> bool {
+    let clauses = wrapping_sub(offsets.len(), 1);
+    let none = match checked_mul_u64(clauses, WATCHES_PER_CLAUSE) {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    let mut heads = ChunkSeq::new[u64]();
+    heads.resize(wrapping_add(wrapping_mul(values.len(), LITERAL_RADIX), FIRST_LITERAL), none);
+    let mut next = ChunkSeq::new[u64]();
+    next.resize(none, none);
+    let mut positions = ChunkSeq::new[u64]();
+    positions.resize(none, literals.len());
+    let mut trail = ChunkSeq::new[u64]();
+    for variable in 0..values.len() {
+        let value = at(in values, variable);
+        if value != UNASSIGNED {
+            let positive = wrapping_mul(wrapping_add(variable, 1), LITERAL_RADIX);
+            trail.push(
+                if value == TRUE {
+                    positive
+                } else {
+                    wrapping_add(positive, 1)
+                }
+            );
+        }
+    }
+    for clause in 0..clauses {
+        let start = at(in offsets, clause);
+        let end = at(in offsets, wrapping_add(clause, 1));
+        if start == end {
+            return false;
+        }
+        let first = at(in literals, start);
+        let record = wrapping_mul(clause, WATCHES_PER_CLAUSE);
+        let ok = positions.try_set(record, start);
+        let ok = next.try_set(record, at(in heads, first));
+        let ok = heads.try_set(first, record);
+        let mut second = end;
+        for i in wrapping_add(start, 1)..end {
+            if at(in literals, i) != first {
+                second = i;
+                break;
+            }
+        }
+        if second == end {
+            let variable = wrapping_sub(first / LITERAL_RADIX, 1);
+            let wanted = if first % LITERAL_RADIX == 0 {
+                TRUE
+            } else {
+                FALSE
+            };
+            let existing = at(in values, variable);
+            if existing != UNASSIGNED && existing != wanted {
+                return false;
+            }
+            if existing == UNASSIGNED {
+                let ok = values.try_set(variable, wanted);
+                trail.push(first);
+            }
+        } else {
+            let second_record = wrapping_add(record, 1);
+            let lit = at(in literals, second);
+            let ok = positions.try_set(second_record, second);
+            let ok = next.try_set(second_record, at(in heads, lit));
+            let ok = heads.try_set(lit, second_record);
+        }
+    }
+    let mut cursor: u64 = 0;
+    while cursor < trail.len() {
+        let assigned = at(in trail, cursor);
+        cursor = wrapping_add(cursor, 1);
+        let falsified = if assigned % LITERAL_RADIX == 0 {
+            wrapping_add(assigned, 1)
+        } else {
+            wrapping_sub(assigned, 1)
+        };
+        let mut previous = none;
+        let mut record = at(in heads, falsified);
+        while record != none {
+            let following = at(in next, record);
+            let clause = record / WATCHES_PER_CLAUSE;
+            let other_record = if record % WATCHES_PER_CLAUSE == 0 {
+                wrapping_add(record, 1)
+            } else {
+                wrapping_sub(record, 1)
+            };
+            let start = at(in offsets, clause);
+            let end = at(in offsets, wrapping_add(clause, 1));
+            // A repeated-literal unit has no second watcher.
+            let other_pos = at(in positions, other_record);
+            if other_pos < start || other_pos >= end || other_pos == at(in positions, record) {
+                return false;
+            }
+            let other = at(in literals, other_pos);
+            let other_value = at(in values, wrapping_sub(other / LITERAL_RADIX, 1));
+            let other_true = other_value != UNASSIGNED
+                && (other_value == TRUE) != (other % LITERAL_RADIX == 1);
+            if other_true {
+                previous = record;
+                record = following;
+                continue;
+            }
+            let mut replacement = end;
+            for i in start..end {
+                let lit = at(in literals, i);
+                let value = at(in values, wrapping_sub(lit / LITERAL_RADIX, 1));
+                if lit != other
+                    && (value == UNASSIGNED || (value == TRUE) != (lit % LITERAL_RADIX == 1))
+                {
+                    replacement = i;
+                    break;
+                }
+            }
+            if replacement != end {
+                if previous == none {
+                    let ok = heads.try_set(falsified, following);
+                } else {
+                    let ok = next.try_set(previous, following);
+                }
+                let lit = at(in literals, replacement);
+                let ok = positions.try_set(record, replacement);
+                let ok = next.try_set(record, at(in heads, lit));
+                let ok = heads.try_set(lit, record);
+            } else {
+                if other_value != UNASSIGNED {
+                    return false;
+                }
+                let variable = wrapping_sub(other / LITERAL_RADIX, 1);
+                let ok = values.try_set(
+                    variable,
+                    if other % LITERAL_RADIX == 0 {
+                        TRUE
+                    } else {
+                        FALSE
+                    }
+                );
+                trail.push(other);
+                previous = record;
+            }
+            record = following;
+        }
+    }
+    true
+}
+
 fn walk(
     in literals: ChunkSeq[u64],
     in offsets: ChunkSeq[u64],
@@ -35,41 +189,8 @@ fn walk(
     sink values: ChunkSeq[u64]
 ) -> Option[ChunkSeq[u64]] {
     let mut values = values;
-    loop {
-        let mut progressed = false;
-        for clause in 0..wrapping_sub(offsets.len(), 1) {
-            let mut satisfied = false;
-            let mut multiple = false;
-            let mut unit: u64 = 0;
-            for i in at(in offsets, clause)..at(in offsets, wrapping_add(clause, 1)) {
-                let lit = at(in literals, i);
-                let index = wrapping_sub(lit / 2, 1);
-                let value = at(in values, index);
-                if value == UNASSIGNED {
-                    // Opposite occurrences of one variable make the clause
-                    // tautological and must not become a false unit.
-                    if unit != 0 && unit != lit {
-                        multiple = true;
-                    }
-                    unit = lit;
-                } else if (value == TRUE) != (lit % 2 == 1) {
-                    satisfied = true;
-                }
-            }
-            if !satisfied && !multiple {
-                if unit == 0 {
-                    return Option::None;
-                }
-                let index = wrapping_sub(unit / 2, 1);
-                let wanted = if unit % 2 == 0 { TRUE } else { FALSE };
-                let ok = values.try_set(index, wanted);
-                progressed = true;
-                break;
-            }
-        }
-        if !progressed {
-            break;
-        }
+    if !propagate(in literals, in offsets, inout values) {
+        return Option::None;
     }
     // Branch on a variable in an unsatisfied clause, not on unrelated gaps
     // in variable numbering. If all clauses are already satisfied, complete
@@ -179,6 +300,106 @@ pub fn search(
 }
 
 test {
+    fn test_mixed_clauses_against_exhaustive_search() -> bool {
+        // All subsets of four units and two binary clauses over x and y.
+        for mask in 0..64 {
+            let mut literals = ChunkSeq::new[u64]();
+            let mut offsets = ChunkSeq::new[u64]();
+            offsets.push(0);
+            let mut bits = mask;
+            for clause in 0..6 {
+                if bits % 2 == 1 {
+                    if clause == 0 {
+                        literals.push(2);
+                    }
+                    if clause == 1 {
+                        literals.push(3);
+                    }
+                    if clause == 2 {
+                        literals.push(4);
+                    }
+                    if clause == 3 {
+                        literals.push(5);
+                    }
+                    if clause == 4 {
+                        literals.push(2);
+                        literals.push(4);
+                    }
+                    if clause == 5 {
+                        literals.push(3);
+                        literals.push(5);
+                    }
+                    offsets.push(literals.len());
+                }
+                bits = bits / 2;
+            }
+            let actual = search(in literals, in offsets, 2, 8);
+            let reference = exhaustive_search(in literals, in offsets, 2, 4);
+            if (actual.status == SAT) != (reference.status == EXHAUSTIVE_SAT) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn test_watch_move_forces_remaining_literal() -> bool {
+        // With x true and y false, !x or y or z forces z true.
+        let mut literals = ChunkSeq::new[u64]();
+        literals.push(3);
+        literals.push(4);
+        literals.push(6);
+        let mut offsets = ChunkSeq::new[u64]();
+        offsets.push(0);
+        offsets.push(3);
+        let mut values = ChunkSeq::new[u64]();
+        values.push(TRUE);
+        values.push(FALSE);
+        values.push(UNASSIGNED);
+        propagate(in literals, in offsets, inout values) && at(in values, 2) == TRUE
+    }
+
+    fn test_watches_detect_conflict() -> bool {
+        // x; !x or y or z; !y; !z are inconsistent.
+        let mut literals = ChunkSeq::new[u64]();
+        literals.push(2);
+        literals.push(3);
+        literals.push(4);
+        literals.push(6);
+        literals.push(5);
+        literals.push(7);
+        let mut offsets = ChunkSeq::new[u64]();
+        offsets.push(0);
+        offsets.push(1);
+        offsets.push(4);
+        offsets.push(5);
+        offsets.push(6);
+        let mut values = ChunkSeq::new[u64]();
+        values.resize(3, UNASSIGNED);
+        !propagate(in literals, in offsets, inout values)
+    }
+
+    fn test_watches_handle_duplicates_and_tautology() -> bool {
+        // (x or x), (!x or y or y), (y or !y).
+        let mut literals = ChunkSeq::new[u64]();
+        literals.push(2);
+        literals.push(2);
+        literals.push(3);
+        literals.push(4);
+        literals.push(4);
+        literals.push(4);
+        literals.push(5);
+        let mut offsets = ChunkSeq::new[u64]();
+        offsets.push(0);
+        offsets.push(2);
+        offsets.push(5);
+        offsets.push(7);
+        let mut values = ChunkSeq::new[u64]();
+        values.resize(2, UNASSIGNED);
+        propagate(in literals, in offsets, inout values)
+            && at(in values, 0) == TRUE
+            && at(in values, 1) == TRUE
+    }
+
     fn test_initial_decision_prefers_true() -> bool {
         // One decision suffices when x is tried true: x or y.
         let mut literals = ChunkSeq::new[u64]();
