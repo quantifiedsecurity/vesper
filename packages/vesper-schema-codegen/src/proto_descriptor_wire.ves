@@ -7,6 +7,7 @@ use self::proto_wire::{read_key};
 
 copy enum FieldEncoding {
     CanonicalScalar(ScalarKind),
+    CanonicalPacked(ScalarKind),
     CanonicalBytes(bool),
     CanonicalChild(u32),
 }
@@ -24,14 +25,13 @@ struct WireSchema {
 }
 
 fn field_encoding(field: RecordFieldLayout) -> Option[FieldEncoding] {
-    if field.field.cardinality == DescriptorCardinality::RepeatedElements
-        || field.field.oneof_index != Option::None
-    {
+    if field.field.oneof_index != Option::None {
         return Option::None;
     }
+    let repeated = field.field.cardinality == DescriptorCardinality::RepeatedElements;
     match field.message {
         Option::Some(message) => {
-            if message.storage != MessageStorage::InlineMessage {
+            if repeated || message.storage != MessageStorage::InlineMessage {
                 return Option::None;
             }
             return Option::Some(FieldEncoding::CanonicalChild(message.target));
@@ -50,11 +50,21 @@ fn field_encoding(field: RecordFieldLayout) -> Option[FieldEncoding] {
         DescriptorTypeCode::Fixed64 | DescriptorTypeCode::Double => ScalarKind::Fixed64,
         DescriptorTypeCode::Sfixed32 => ScalarKind::SFixed32,
         DescriptorTypeCode::Sfixed64 => ScalarKind::SFixed64,
-        DescriptorTypeCode::String => return Option::Some(FieldEncoding::CanonicalBytes(true)),
-        DescriptorTypeCode::Bytes => return Option::Some(FieldEncoding::CanonicalBytes(false)),
+        DescriptorTypeCode::String | DescriptorTypeCode::Bytes => {
+            if repeated {
+                return Option::None;
+            }
+            return Option::Some(FieldEncoding::CanonicalBytes(
+                field.field.kind == DescriptorTypeCode::String
+            ));
+        },
         _ => return Option::None,
     };
-    Option::Some(FieldEncoding::CanonicalScalar(kind))
+    if repeated {
+        Option::Some(FieldEncoding::CanonicalPacked(kind))
+    } else {
+        Option::Some(FieldEncoding::CanonicalScalar(kind))
+    }
 }
 
 copy struct Remaining {
@@ -78,6 +88,20 @@ fn find_field(
         }
     }
     Option::None
+}
+
+fn valid_packed(kind: ScalarKind, in bytes: Slice[u8]) -> bool {
+    if bytes.len() == 0 {
+        return false;
+    }
+    let mut offset: u64 = 0;
+    while offset < bytes.len() {
+        offset = match read_scalar(kind, in bytes, offset) {
+            Option::Some(value) => value.next,
+            Option::None => return false,
+        };
+    }
+    true
 }
 
 fn visit(
@@ -136,6 +160,19 @@ fn visit(
                 };
                 pos = value.next;
             },
+            FieldEncoding::CanonicalPacked(kind) => {
+                if key.wire_type != LENGTH_WIRE_TYPE {
+                    return false;
+                }
+                let value = match read_delimited(in bytes, key.next, limits.max_bytes, false) {
+                    Option::Some(value) => value,
+                    Option::None => return false,
+                };
+                if !valid_packed(kind, in bytes[value.start..value.end]) {
+                    return false;
+                }
+                pos = value.end;
+            },
             FieldEncoding::CanonicalBytes(text) => {
                 if key.wire_type != LENGTH_WIRE_TYPE {
                     return false;
@@ -173,7 +210,9 @@ fn visit(
 
 // Check an unframed explicit-presence/1 payload against a layout produced by
 // plan_descriptor_records. This subset supports singular primitive and inline
-// message fields. Limits cover the whole tree, including the root at depth one.
+// message fields and one nonempty packed segment per repeated scalar field.
+// Limits cover the whole tree, including the root at depth one. A packed
+// segment uses one wire occurrence, and its elements are bounded by its bytes.
 pub fn validate_descriptor_message(
     in layout: DescriptorRecordLayout,
     root: u32,
@@ -251,6 +290,58 @@ pub fn validate_descriptor_frame(
 test {
     use self::proto_descriptor_graph::{DescriptorLimits};
     use self::proto_descriptor_layout::{plan_descriptor_records};
+
+    fn test_validates_one_nonempty_packed_segment_per_field() -> bool {
+        let descriptor = "\x0a\x1f\x22\x1d\x0a\x01\x52\x12\x0b\x0a\x03\x66\x6c\x67\x18\x01\x20\x03\x28\x08\x12\x0b\x0a\x03\x62\x69\x74\x18\x02\x20\x03\x28\x07";
+        let limits = DescriptorLimits {
+            max_bytes: 64,
+            max_fields_per_record: 4,
+            max_messages: 1,
+            max_message_depth: 1,
+            max_references: 0,
+            max_name_bytes: 8,
+            max_name_lookups: 4,
+        };
+        let layout = match plan_descriptor_records(in descriptor.as_bytes(), limits, 2, 1) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let mut wire = NestedWireLimits {
+            max_bytes: 10,
+            max_depth: 1,
+            max_occurrences: 2,
+            max_reference_work: 5,
+        };
+        let packed = "\x0a\x02\x00\x01\x12\x04\x00\x00\x00\x00";
+        let framed = "\x0a\x0a\x02\x00\x01\x12\x04\x00\x00\x00\x00tail";
+        if !validate_descriptor_message(in layout, 0, in packed.as_bytes(), wire)
+            || !validate_descriptor_message(in layout, 0, in "".as_bytes(), wire)
+            || validate_descriptor_frame(in layout, 0, in framed.as_bytes(), wire)
+                != Option::Some(11)
+        {
+            return false;
+        }
+        let empty = "\x0a\x00";
+        let unpacked = "\x08\x00";
+        let duplicate = "\x0a\x01\x00\x0a\x01\x01";
+        let invalid_bool = "\x0a\x01\x02";
+        let truncated_fixed = "\x12\x03\x00\x00\x00";
+        let mut overlong = ChunkSeq::new[u8]();
+        overlong.extend(in "\x0a\x02".as_bytes());
+        overlong.push(128);
+        overlong.push(0);
+        if validate_descriptor_message(in layout, 0, in empty.as_bytes(), wire)
+            || validate_descriptor_message(in layout, 0, in unpacked.as_bytes(), wire)
+            || validate_descriptor_message(in layout, 0, in duplicate.as_bytes(), wire)
+            || validate_descriptor_message(in layout, 0, in invalid_bool.as_bytes(), wire)
+            || validate_descriptor_message(in layout, 0, in truncated_fixed.as_bytes(), wire)
+            || validate_descriptor_message(in layout, 0, in overlong.as_slice(), wire)
+        {
+            return false;
+        }
+        wire.max_occurrences = 1;
+        !validate_descriptor_message(in layout, 0, in packed.as_bytes(), wire)
+    }
 
     fn test_requires_fields_at_each_visited_message() -> bool {
         let descriptor = "\x0a\x37\x22\x1d\x0a\x04\x52\x6f\x6f\x74\x12\x15\x0a\x05\x63\x68\x69\x6c\x64\x18\x01\x20\x02\x28\x0b\x32\x06\x2e\x43\x68\x69\x6c\x64\x22\x16\x0a\x05\x43\x68\x69\x6c\x64\x12\x0d\x0a\x05\x76\x61\x6c\x69\x64\x18\x01\x20\x02\x28\x08";
