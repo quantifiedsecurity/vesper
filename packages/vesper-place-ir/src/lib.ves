@@ -1185,6 +1185,101 @@ pub fn put_program(in p: Program, in t: Types, in names: Names, inout o: ChunkSe
 // The program section alone, as `read_program` reads it after a context
 // (a calls input writes the world between, #2659).
 pub fn put_program_section(in p: Program, inout o: ChunkSeq[u64]) {
+    let mut order: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](p.fn_count());
+    for fi in 0..p.fn_count() {
+        order.push(fi);
+    }
+    put_program_section_ordered(in p, in order, inout o);
+}
+
+// `put_program_section` with the functions in name order, as the Rust
+// compiler's `Program::functions` (a `BTreeMap` over `String`) holds them:
+// the inliner's call graph and growth budgets depend on that order.
+pub fn put_program_section_by_name(in p: Program, in names: Names, inout o: ChunkSeq[u64]) {
+    let order = functions_by_name(in p, in names);
+    put_program_section_ordered(in p, in order, inout o);
+}
+
+// Function indexes in the byte order of their names (a stable bottom-up
+// merge sort).
+fn functions_by_name(in p: Program, in names: Names) -> ChunkSeq[u64] {
+    let n = p.fn_count();
+    let mut from: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](n);
+    for fi in 0..n {
+        from.push(fi);
+    }
+    let mut to: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](n);
+    for _ in 0..n {
+        to.push(0);
+    }
+    let mut width: u64 = 1;
+    loop {
+        if width >= n {
+            break;
+        }
+        let mut lo: u64 = 0;
+        loop {
+            if lo >= n {
+                break;
+            }
+            let mid = if add(lo, width) < n {
+                add(lo, width)
+            } else {
+                n
+            };
+            let hi = if add(mid, width) < n {
+                add(mid, width)
+            } else {
+                n
+            };
+            let mut i = lo;
+            let mut j = mid;
+            for k in lo..hi {
+                let take_left = if i >= mid {
+                    false
+                } else if j >= hi {
+                    true
+                } else {
+                    !name_before(
+                        in names,
+                        p.function(u64_at(in from, j)).name,
+                        p.function(u64_at(in from, i)).name
+                    )
+                };
+                if take_left {
+                    let _ = to.try_set(k, u64_at(in from, i));
+                    i = inc(i);
+                } else {
+                    let _ = to.try_set(k, u64_at(in from, j));
+                    j = inc(j);
+                }
+            }
+            lo = hi;
+        }
+        for k in 0..n {
+            let _ = from.try_set(k, u64_at(in to, k));
+        }
+        width = add(width, width);
+    }
+    from
+}
+
+// Whether name `x` sorts before name `y` by bytes.
+fn name_before(in names: Names, x: u32, y: u32) -> bool {
+    let nx = names.size(x);
+    let ny = names.size(y);
+    let n = if nx < ny { nx } else { ny };
+    for i in 0..n {
+        let a = names.byte(x, i);
+        let b = names.byte(y, i);
+        if a != b {
+            return a < b;
+        }
+    }
+    nx < ny
+}
+
+fn put_program_section_ordered(in p: Program, in order: ChunkSeq[u64], inout o: ChunkSeq[u64]) {
     o.push(p.pool.len());
     for i in 0..p.pool.len() {
         let row = p.pool_row(i);
@@ -1200,8 +1295,8 @@ pub fn put_program_section(in p: Program, inout o: ChunkSeq[u64]) {
         }
     }
     o.push(p.fn_count());
-    for fi in 0..p.fn_count() {
-        let f = p.function(fi);
+    for at in 0..p.fn_count() {
+        let f = p.function(u64_at(in order, at));
         o.push(w(f.name));
         put_words(inout o, in p, f.ha, f.hn);
         o.push(f.bc);
