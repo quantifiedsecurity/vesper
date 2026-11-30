@@ -928,12 +928,14 @@ pub(super) fn refine_wide_tuples(program: &mut crate::ir::Program) {
     }
 }
 
-fn refine_function(f: &mut crate::ir::FunctionIr) {
+/// Whether any checked type in the body was refined.
+pub(super) fn refine_function(f: &mut crate::ir::FunctionIr) -> bool {
     use crate::ir::{Op, Terminator};
     // Cheap exit: nothing to refine without a 128-bit value.
     if !f.values.values().chain(f.locals.values()).any(holds_wide) {
-        return;
+        return false;
     }
+    let mut refined = false;
     loop {
         let mut changed = false;
         for b in 0..f.blocks.len() {
@@ -993,8 +995,9 @@ fn refine_function(f: &mut crate::ir::FunctionIr) {
             }
         }
         if !changed {
-            return;
+            return refined;
         }
+        refined = true;
     }
 }
 

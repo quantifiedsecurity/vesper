@@ -490,43 +490,55 @@ pub(crate) fn lower_bit_builtin_calls(
     world: &crate::check::World,
     program: &mut crate::ir::Program,
 ) {
-    use crate::ir::Op;
     for f in program.functions.values_mut() {
-        let mut operands = std::collections::BTreeSet::new();
-        for inst in f.blocks.iter_mut().flat_map(|b| &mut b.instructions) {
-            let Op::Call { callee, args, .. } = &inst.op else {
-                continue;
-            };
-            let Some((op, _)) = bit_builtin(callee) else {
-                continue;
-            };
-            if !world.functions.contains_key(callee)
-                || args.len() != op.arity()
-                || args.iter().any(|a| a.pass != Pass::In)
-            {
-                continue;
-            }
-            inst.op = match args.as_slice() {
-                [a] => Op::Unary(callee.clone(), a.value),
-                [a, n] => Op::Binary(callee.clone(), a.value, n.value),
-                _ => continue,
-            };
-            operands.extend(crate::ir_inline::operands(&inst.op));
+        lower_function_bit_calls(world, f);
+    }
+}
+
+/// Rewrite the function's bit calls and report whether its checked IR changed.
+pub(crate) fn lower_function_bit_calls(
+    world: &crate::check::World,
+    f: &mut crate::ir::FunctionIr,
+) -> bool {
+    use crate::ir::Op;
+    let mut operands = BTreeSet::new();
+    for inst in f.blocks.iter_mut().flat_map(|b| &mut b.instructions) {
+        let Op::Call { callee, args, .. } = &inst.op else {
+            continue;
+        };
+        let Some((op, _)) = bit_builtin(callee) else {
+            continue;
+        };
+        if !world.functions.contains_key(callee)
+            || args.len() != op.arity()
+            || args.iter().any(|a| a.pass != Pass::In)
+        {
+            continue;
         }
-        // A call argument is an `in` read whose loan the call releases; an
-        // operator consumes its operands and releases nothing, so the shared
-        // loan of `let mut x; x = wrapping_shl_u32(x, 16)` would outlive the
-        // operation and overlap the write of `x` (E0410). The operands are
-        // integers (copy), so read them by value as every other operator does.
-        for inst in f.blocks.iter_mut().flat_map(|b| &mut b.instructions) {
-            if let Op::Read { pass, .. } = &mut inst.op
-                && *pass == Pass::In
-                && operands.contains(&inst.dest)
-            {
-                *pass = Pass::Sink;
-            }
+        inst.op = match args.as_slice() {
+            [a] => Op::Unary(callee.clone(), a.value),
+            [a, n] => Op::Binary(callee.clone(), a.value, n.value),
+            _ => continue,
+        };
+        operands.extend(crate::ir_inline::operands(&inst.op));
+    }
+    if operands.is_empty() {
+        return false;
+    }
+    // A call argument is an `in` read whose loan the call releases; an
+    // operator consumes its operands and releases nothing, so the shared
+    // loan of `let mut x; x = wrapping_shl_u32(x, 16)` would outlive the
+    // operation and overlap the write of `x` (E0410). The operands are
+    // integers (copy), so read them by value as every other operator does.
+    for inst in f.blocks.iter_mut().flat_map(|b| &mut b.instructions) {
+        if let Op::Read { pass, .. } = &mut inst.op
+            && *pass == Pass::In
+            && operands.contains(&inst.dest)
+        {
+            *pass = Pass::Sink;
         }
     }
+    true
 }
 
 #[cfg(test)]

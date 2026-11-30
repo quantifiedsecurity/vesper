@@ -795,20 +795,21 @@ pub struct CheckedCompilation {
 }
 
 /// Only the check that owns both values can attach a validated body.
-pub(crate) struct IrInput<'a> {
+pub struct IrInput<'a> {
     world: &'a World,
     retained: Option<crate::ir::Program>,
 }
 
 impl<'a> IrInput<'a> {
-    pub(crate) fn from_world(world: &'a World) -> Self {
+    /// Lower and validate this world through the backend's ordinary path.
+    pub fn from_world(world: &'a World) -> Self {
         Self {
             world,
             retained: None,
         }
     }
 
-    pub(crate) fn world(&self) -> &'a World {
+    pub fn world(&self) -> &'a World {
         self.world
     }
 
@@ -836,7 +837,8 @@ impl CheckedCompilation {
         crate::ir_opt_policy::prepare(self.ir_input(), optimize)
     }
 
-    pub(crate) fn ir_input(&mut self) -> IrInput<'_> {
+    /// Take the lowering once, paired with the immutable world that validated it.
+    pub fn ir_input(&mut self) -> IrInput<'_> {
         IrInput {
             world: &self.checked.world,
             retained: self.ir.take(),

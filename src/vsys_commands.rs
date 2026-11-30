@@ -415,7 +415,7 @@ pub(crate) fn build(
     let (bytes, _) = checked
         .with_lowering(c.target, |world| {
             crate::native_code(
-                world,
+                vesper::check::IrInput::from_world(world),
                 "main",
                 c.target,
                 (c.optimize, crate::NativeArtifact::Executable),

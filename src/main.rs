@@ -464,8 +464,8 @@ fn cli() -> Result<(), String> {
                 || codegen.is_some(),
         });
     }
-    let retain_ir = command == "emit" && format == "ir"
-        || command == "build" && target.as_deref() == Some(vesper::wasm_backend::TARGET);
+    let retain_ir = command == "emit" && matches!(format.as_str(), "ir" | "object" | "clif")
+        || command == "build" && codegen.is_none() && !lib.enabled && !lib.any_option();
     let mut checked = check::CheckedCompilation::new(&parsed.module, retain_ir);
     // A library with `.vsys` imports checks only through the Bridge
     // lowering, which the export path below runs.
@@ -659,7 +659,7 @@ fn cli() -> Result<(), String> {
             let path = output.unwrap_or_else(|| PathBuf::from("a.out"));
             let object = path.with_extension("vesper.o");
             let (bytes, _) = native_code(
-                &checked.world,
+                checked.ir_input(),
                 &entry,
                 target.as_deref(),
                 (opt, NativeArtifact::Executable),
@@ -713,7 +713,7 @@ fn cli() -> Result<(), String> {
             "object" => {
                 let path = output.ok_or("object output requires -o <path>")?;
                 let (bytes, _) = native_code(
-                    &checked.world,
+                    checked.ir_input(),
                     &entry,
                     target.as_deref(),
                     (opt, NativeArtifact::Object),
@@ -725,7 +725,7 @@ fn cli() -> Result<(), String> {
             }
             "clif" => {
                 let (_, clif) = native_code(
-                    &checked.world,
+                    checked.ir_input(),
                     &entry,
                     target.as_deref(),
                     (opt, NativeArtifact::Clif),
@@ -750,7 +750,7 @@ enum NativeArtifact {
 /// Object bytes and optional CLIF for `entry`, with native verification
 /// when requested by the command or by capability effects.
 fn native_code(
-    world: &vesper::check::World,
+    input: check::IrInput<'_>,
     entry: &str,
     target: Option<&str>,
     (opt, artifact): (bool, NativeArtifact),
@@ -765,8 +765,9 @@ fn native_code(
         function_sections: matches!(artifact, NativeArtifact::Executable),
         ..Default::default()
     };
+    let world = input.world();
     if verifiers.is_empty() && vesper::native_verifiers::capability_verifiers(world).is_empty() {
-        return native::object_with_codegen_options(world, entry, target, opt, None, None, options);
+        return native::object_from_input(input, entry, target, opt, None, None, options);
     }
     let policy = match policy {
         Some(path) => vesper::native_verifiers::NativeVerifierPolicy::parse(

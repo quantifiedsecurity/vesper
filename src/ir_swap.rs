@@ -68,13 +68,40 @@ pub fn lower(world: &World) -> Program {
     }
 }
 
+/// Reuse the checked lowering only when the native lowering hook agrees.
+/// A module with generated drop functions must validate its native drop edits.
+pub(crate) fn lower_input(input: crate::check::IrInput<'_>) -> (Program, bool) {
+    let (world, retained) = input.into_parts();
+    if installed().lower.is_none()
+        && let Some(mut program) = retained
+    {
+        let has_drops = world
+            .functions
+            .keys()
+            .any(|name| name.starts_with(crate::ffi_lowering::drops::DROP_PREFIX));
+        if has_drops {
+            crate::ffi_lowering::drops::insert_drops(world, &mut program);
+        }
+        return (program, !has_drops);
+    }
+    (lower(world), false)
+}
+
 /// The native path's `ir_opt::optimize`. With no hook installed it runs
 /// the unchanged pass through the native optimizer policy
 /// (`ir_opt_policy`, #1279), which gives the same program.
 pub fn optimize(world: &World, program: &mut Program) -> Result<usize, String> {
+    optimize_after_preparation(world, program, None)
+}
+
+pub(crate) fn optimize_after_preparation(
+    world: &World,
+    program: &mut Program,
+    changed: Option<&std::collections::BTreeSet<String>>,
+) -> Result<usize, String> {
     match installed().opt {
         Some(f) => f(world, program),
-        None => crate::ir_opt_policy::optimize(world, program),
+        None => crate::ir_opt_policy::optimize_changed(world, program, changed),
     }
 }
 

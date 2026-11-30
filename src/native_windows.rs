@@ -21,7 +21,6 @@
 //! running need a Windows host or an `lld-link` with the MSVC libraries.
 
 use super::{CodegenOptions, EmittedFunction, Instrument};
-use crate::check::World;
 use cranelift_codegen::{
     CodegenError, Context,
     control::ControlPlane,
@@ -374,7 +373,7 @@ fn write_unwind_tables(
 /// ([`super::object_isa_optimized`]); the observer and instrument hooks behave
 /// exactly as in [`super::object_instrumented`].
 pub(super) fn object(
-    world: &World,
+    input: crate::check::IrInput<'_>,
     entry: &str,
     isa: Arc<dyn TargetIsa>,
     optimize: bool,
@@ -384,7 +383,7 @@ pub(super) fn object(
 ) -> Result<(Vec<u8>, String), String> {
     emit_with(isa, "vesper", |m| {
         m.use_machine = observer.is_none() && instrument.is_none();
-        Ok(super::compile(m, world, entry, optimize, observer, instrument, options)?.1)
+        Ok(super::compile(m, input, entry, optimize, observer, instrument, options)?.1)
     })
 }
 

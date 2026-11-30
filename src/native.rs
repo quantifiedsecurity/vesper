@@ -879,9 +879,16 @@ fn prepare_walk_program(
     instances: &InstanceMap,
     optimize: bool,
     program: &mut crate::ir::Program,
+    certified: bool,
 ) -> Result<BTreeMap<String, BTreeSet<String>>, String> {
-    crate::integer_widths::lower_bit_builtin_calls(world, program);
-    wide_native::refine_wide_tuples(program);
+    let mut changed = BTreeSet::new();
+    for (name, body) in &mut program.functions {
+        let lowered = crate::integer_widths::lower_function_bit_calls(world, body);
+        let refined = wide_native::refine_function(body);
+        if certified && (lowered || refined) {
+            changed.insert(name.clone());
+        }
+    }
     let mut inlined_into = BTreeMap::new();
     if optimize {
         // Only the graphs this entry reaches are optimized and inlined
@@ -890,7 +897,11 @@ fn prepare_walk_program(
         // functions spent them first (an unused `@vesper/fmt` halved
         // `@vesper/verify` discovery's speed, #2167).
         let unreached = set_aside_unreached(world, program, entry, instances);
-        let optimized = crate::ir_swap::optimize(world, program);
+        let optimized = crate::ir_swap::optimize_after_preparation(
+            world,
+            program,
+            certified.then_some(&changed),
+        );
         if optimized.is_ok() {
             // Executable objects inline too (#959). The decision depends
             // only on the world, never on the observer or instrument hooks,
@@ -921,7 +932,7 @@ pub fn entry_walk_program(
 ) -> Result<crate::ir::Program, String> {
     let instances = instances_for_entry(world, entry, false)?;
     let mut program = crate::ir_swap::lower(world);
-    prepare_walk_program(world, entry, &instances, optimize, &mut program)?;
+    prepare_walk_program(world, entry, &instances, optimize, &mut program, false)?;
     Ok(program)
 }
 /// Moves out of `program` the graphs that `entry` and its `instances`
@@ -1155,7 +1166,7 @@ enum EntryEffects {
 }
 fn compile<M: Module>(
     m: &mut M,
-    world: &World,
+    input: crate::check::IrInput<'_>,
     entry: &str,
     optimize: bool,
     observer: Option<&mut dyn FnMut(EmittedFunction)>,
@@ -1164,7 +1175,7 @@ fn compile<M: Module>(
 ) -> Result<(BTreeMap<String, FuncId>, String), String> {
     compile_entry(
         m,
-        world,
+        input,
         entry,
         optimize,
         observer,
@@ -1186,7 +1197,7 @@ fn compile_jit(
 ) -> Result<(BTreeMap<String, FuncId>, String), String> {
     compile_entry(
         m,
-        world,
+        crate::check::IrInput::from_world(world),
         entry,
         optimize,
         observer,
@@ -1205,7 +1216,7 @@ fn compile_jit(
 #[allow(clippy::too_many_arguments)]
 fn compile_entry<M: Module>(
     m: &mut M,
-    world: &World,
+    input: crate::check::IrInput<'_>,
     entry: &str,
     optimize: bool,
     observer: Option<&mut dyn FnMut(EmittedFunction)>,
@@ -1215,6 +1226,7 @@ fn compile_entry<M: Module>(
     linkage: DefinitionLinkage,
     imports: &BTreeMap<String, String>,
 ) -> Result<(BTreeMap<String, FuncId>, String), String> {
+    let world = input.world();
     // One encode-once swap input per compilation (SH4 lane 2, #1276).
     let _inputs = crate::swap_input::open(world);
     let entry_fn = world.functions.get(entry).ok_or("unknown entry")?;
@@ -1260,22 +1272,24 @@ fn compile_entry<M: Module>(
     let hook = crate::codegen_swap::installed()
         .entry_plans
         .filter(|_| imports.is_empty());
-    let (mut instances, mut program, plans) = match hook {
+    let (mut instances, mut program, certified, plans) = match hook {
         Some(hook) => {
-            let program = crate::ir_swap::lower(world);
+            let (program, certified) = crate::ir_swap::lower_input(input);
             let plans = hook(world, &program, entry, optimize, trace_ok);
             let instances = match plans.as_ref().filter(|p| !p.instances.is_empty()) {
                 Some(p) => p.instances.clone(),
                 None => instances_for_entry(world, entry, trace_ok)?,
             };
-            (instances, program, plans)
+            (instances, program, certified, plans)
         }
         None => {
             let instances = instances_for_entry(world, entry, trace_ok)?;
-            (instances, crate::ir_swap::lower(world), None)
+            let (program, certified) = crate::ir_swap::lower_input(input);
+            (instances, program, certified, None)
         }
     };
-    let inlined_into = prepare_walk_program(world, entry, &instances, optimize, &mut program)?;
+    let inlined_into =
+        prepare_walk_program(world, entry, &instances, optimize, &mut program, certified)?;
     // The hook's conventions stand in for `NativeAbi::plan` when it planned
     // exactly the instances Rust discovered.
     let abi = match &plans {
@@ -2323,7 +2337,7 @@ impl WordFunction {
         let mut m = JITModule::new(builder);
         let (ids, _) = compile_entry(
             &mut m,
-            world,
+            crate::check::IrInput::from_world(world),
             entry,
             optimize,
             None,
@@ -2512,7 +2526,7 @@ fn jit_run_entry(
     let mut m = JITModule::new(builder);
     let (ids, _) = compile_entry(
         &mut m,
-        world,
+        crate::check::IrInput::from_world(world),
         entry,
         optimize,
         None,
@@ -2629,7 +2643,7 @@ pub fn script_caller_object(
     ) -> Result<String, String> {
         compile_entry(
             m,
-            world,
+            crate::check::IrInput::from_world(world),
             entry,
             true,
             None,
@@ -2855,7 +2869,7 @@ fn object_for_isa_inner(
     }
     let (_, clif) = compile_entry(
         &mut m,
-        world,
+        crate::check::IrInput::from_world(world),
         entry,
         optimize,
         observer,
@@ -2883,7 +2897,7 @@ pub fn object_traced_with_options(
     let mut m = ObjectModule::new(builder);
     let (_, clif) = compile_entry(
         &mut m,
-        world,
+        crate::check::IrInput::from_world(world),
         entry,
         optimize,
         None,
@@ -2912,7 +2926,7 @@ pub fn emit_capability_entry(
     let mut m = ObjectModule::new(builder);
     let _ = compile_entry(
         &mut m,
-        world,
+        crate::check::IrInput::from_world(world),
         entry,
         optimize,
         Some(observer),
@@ -2957,14 +2971,35 @@ pub fn object_with_codegen_options(
     instrument: Option<Instrument<'_>>,
     options: CodegenOptions,
 ) -> Result<(Vec<u8>, String), String> {
-    let isa = object_isa_optimized(world, target, optimize)?;
+    object_from_input(
+        crate::check::IrInput::from_world(world),
+        entry,
+        target,
+        optimize,
+        observer,
+        instrument,
+        options,
+    )
+}
+
+/// Emit a hosted object from the checker's matching world and lowering.
+pub fn object_from_input(
+    input: crate::check::IrInput<'_>,
+    entry: &str,
+    target: Option<&str>,
+    optimize: bool,
+    observer: Option<&mut dyn FnMut(EmittedFunction)>,
+    instrument: Option<Instrument<'_>>,
+    options: CodegenOptions,
+) -> Result<(Vec<u8>, String), String> {
+    let isa = object_isa_optimized(input.world(), target, optimize)?;
     if windows::is_windows(isa.triple()) {
-        return windows::object(world, entry, isa, optimize, observer, instrument, options);
+        return windows::object(input, entry, isa, optimize, observer, instrument, options);
     }
     let capture_elf = observer.is_none() && instrument.is_none() && elf::enabled(isa.triple());
     let mut m = elf::ObjectModule::new(isa, capture_elf, options.function_sections)?;
     let (_, clif) = compile(
-        &mut m, world, entry, optimize, observer, instrument, options,
+        &mut m, input, entry, optimize, observer, instrument, options,
     )?;
     let bytes = m.emit().map_err(|e| e.to_string())?;
     Ok((bytes, clif))
@@ -11781,7 +11816,7 @@ mod far_call_tests {
             // behavior: Export/Local make direct calls assume colocation.
             let (ids, _) = compile(
                 &mut old,
-                &world,
+                crate::check::IrInput::from_world(&world),
                 "main",
                 false,
                 Some(&mut |function| relocations(&isa, function, &mut near)),
