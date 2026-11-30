@@ -75,7 +75,7 @@ impl Checker<'_> {
         };
         let arity = match op {
             "checkpoint" | "used" => 0,
-            "box" | "get" | "take" | "rewind" | "commit" => 1,
+            "box" | "get" | crate::regions::TAKE_OPERATION | "rewind" | "commit" => 1,
             "set" => 2,
             _ => usize::MAX,
         };
@@ -133,14 +133,14 @@ impl Checker<'_> {
                 }
                 regions::box_type(&cap, payload)
             }
-            "get" | "set" | "take" => {
-                let usage = if op == "take" {
+            "get" | "set" | crate::regions::TAKE_OPERATION => {
+                let usage = if op == crate::regions::TAKE_OPERATION {
                     Usage::Own
                 } else {
                     Usage::Borrow(Pass::In)
                 };
                 let boxed = self.expr(&args[0].expr, env, usage);
-                if op == "take" && !args[0].explicit {
+                if op == crate::regions::TAKE_OPERATION && !args[0].explicit {
                     self.record_place_marker(&args[0].expr, &span, Pass::Sink, &boxed);
                 }
                 let Some((label, payload)) = regions::box_parts(&boxed) else {
@@ -189,7 +189,7 @@ impl Checker<'_> {
                             .with_help("move an affine or linear payload out with take"),
                         );
                     }
-                    "take" if mode == Mode::Copy => {
+                    crate::regions::TAKE_OPERATION if mode == Mode::Copy => {
                         self.diagnostics.push(
                             Diagnostic::new(
                                 "E0794",

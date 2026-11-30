@@ -86,12 +86,14 @@ pub const BOX_TYPE: &str = "RegionBox";
 pub const WATERMARK_TYPE: &str = "Watermark";
 /// Bound of a `region r { ... }` block without an explicit capacity.
 pub const DEFAULT_CAPACITY: usize = 1 << 20;
+pub(crate) const TAKE_OPERATION: &str = "take";
+
 /// Region operations, in declaration order.
 pub const OPERATIONS: [&str; 8] = [
     "box",
     "get",
     "set",
-    "take",
+    TAKE_OPERATION,
     "checkpoint",
     "rewind",
     "commit",

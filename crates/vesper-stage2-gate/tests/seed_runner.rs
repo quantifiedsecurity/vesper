@@ -635,8 +635,8 @@ fn main() -> u64 {
     let mut ticket = Ticket { n: 38 };
     let mut values = ChunkSeq[u64]::new();
     (inout values).push(3);
-    let sink: u64 = 0;
-    (inout ticket).bump((in values).len() +% (sink | 3));
+    let r#sink: u64 = 0;
+    (inout ticket).bump((in values).len() +% (r#sink | 3));
     (sink ticket).finish()
 }
 "#;
@@ -683,6 +683,40 @@ fn main() -> u64 {
         ] {
             let error = build(&compiler, &dir, name, &wrong).unwrap_err();
             assert!(error.contains("E0308 receiver mode"), "{error}");
+        }
+    });
+}
+
+#[test]
+fn stage2_checks_explicit_argument_modes() {
+    with_large_stack(|| {
+        let dir = fresh("argument-modes");
+        let compiler = stage_a(&dir);
+        let source = r#"
+fn read(value: u64) -> u64 { value }
+fn read_generic[T: copy](value: T) -> T { value }
+fn main() -> u64 {
+    let mut value: u64 = 42;
+    let callback: copy fn(u64) -> u64 = |x| x;
+    read(value)
+}
+"#;
+        for (label, expression) in [
+            ("direct", "read(inout value)"),
+            ("generic", "read_generic(sink value)"),
+            ("indirect", "callback(inout value)"),
+        ] {
+            let invalid = source.replace("read(value)", expression);
+            let error = build(&compiler, &dir, label, &invalid).unwrap_err();
+            assert!(error.contains("E0308 argument mode"), "{error}");
+        }
+        for (label, expression) in [("implicit", "read(value)"), ("explicit", "read(in value)")] {
+            let valid = source.replace("read(value)", expression);
+            let component = build(&compiler, &dir, label, &valid).unwrap();
+            assert_eq!(
+                support::run(&component, &support::Ctx::default()).unwrap(),
+                42
+            );
         }
     });
 }

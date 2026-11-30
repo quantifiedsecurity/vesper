@@ -94,7 +94,7 @@ impl Runtime<'_> {
                 self.regions.set(id, index, payload).map_err(fault)?;
                 Value::Tuple(vec![])
             }
-            "take" => {
+            crate::regions::TAKE_OPERATION => {
                 let index = handle_index(&arg(0)?, BOX_TYPE, id)?;
                 self.regions
                     .take(id, index)

@@ -189,11 +189,11 @@ impl<M: Module> Codegen<'_, '_, M> {
                 self.region_store_payload(id, handle, &layout, value)?;
                 Ok(handle)
             }
-            "get" | "take" => {
+            "get" | crate::regions::TAKE_OPERATION => {
                 let ty = payload_of(self, &args[0].expr)?;
                 let handle = self.expr(&args[0].expr)?;
                 if let Some(p) = self.region_payload_words(&ty) {
-                    let kind = if op == "take" {
+                    let kind = if op == crate::regions::TAKE_OPERATION {
                         n::REGION_TAKE
                     } else {
                         n::REGION_GET
@@ -204,7 +204,7 @@ impl<M: Module> Codegen<'_, '_, M> {
                     }
                 }
                 let value = self.region_load_payload(id, handle, &ty)?;
-                if op == "take" {
+                if op == crate::regions::TAKE_OPERATION {
                     self.region_call("vesper_region_release", &[id, handle])?;
                 }
                 Ok(value)

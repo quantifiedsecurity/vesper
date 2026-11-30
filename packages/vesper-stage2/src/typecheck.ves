@@ -31,8 +31,8 @@ use @vesper/check-data::world::{
 use @vesper/place-ir::codes::{Lit, Pat};
 use @vesper/wasm-backend::ir::{CallRow, Pair};
 use @vesper/place-ir-lower::ast::{
-    BLOCK_STATEMENT_PATTERN_OFFSET, BLOCK_STATEMENT_VALUE_OFFSET, BLOCK_STATEMENT_WORDS, Ast, Ef,
-    Eop, Ex, FnR, Hd, PathR, Pm, Pt, MATCH_OR_LIMIT
+    Ast, BLOCK_STATEMENT_PATTERN_OFFSET, BLOCK_STATEMENT_VALUE_OFFSET, BLOCK_STATEMENT_WORDS, Ef,
+    Eop, Ex, FnR, Hd, PathR, Pm, Pt, MATCH_OR_LIMIT, call_arg_mode_explicit
 };
 use @vesper/place-ir-lower::ops::{resolve_seq_call, resolve_tiled};
 use @vesper/ast::{EXPLICIT_PASS_BASE};
@@ -191,7 +191,7 @@ struct Tc {
     guard_fault: Option[GuardFault],
     unary_fault: Option[UnaryFault],
     or_pattern_fault: Option[OrPatternFault],
-    receiver_mode_fault: Option[Ex],
+    passing_mode_fault: Option[(Ex, bool)],
     callable_fault: Option[Ex],
     projection_fault: Option[ProjectionFault],
     projection_child: u64,
@@ -274,7 +274,7 @@ fn tc_new(sink names: Names, sink types: Types, sink world: World, sink sugar: P
         guard_fault: Option::None,
         unary_fault: Option::None,
         or_pattern_fault: Option::None,
-        receiver_mode_fault: Option::None,
+        passing_mode_fault: Option::None,
         callable_fault: Option::None,
         projection_fault: Option::None,
         projection_child: NONE64,
@@ -1958,6 +1958,7 @@ fn check_value_call(inout tc: Tc, in a: Ast, callable: u32, e: Ex) -> u32 {
                 }
             }
             let pass = tc.types.param_pass(callable, i);
+            check_argument_mode(inout tc, in a, e, i, pass);
             check_projected_value_argument(inout tc, in a, arg, pass, actual);
         }
     }
@@ -2675,8 +2676,8 @@ fn check_fn_call(
     if ce.kind == X_FIELD && ce.c != 0 {
         if receiver != NONE64 && f.param_count != 0 {
             check_receiver_mode(inout tc, ce, a.param(f.param_start).pass);
-        } else if tc.receiver_mode_fault.is_none() {
-            tc.receiver_mode_fault = Option::Some(ce);
+        } else if tc.passing_mode_fault.is_none() {
+            tc.passing_mode_fault = Option::Some((ce, true));
         }
     }
     check_region_call_row(inout tc, f.effects, e);
@@ -2699,6 +2700,7 @@ fn check_fn_call(
             let pi = wrapping_add(ai, p_off);
             if pi < f.param_count {
                 let pm = a.param(wrapping_add(f.param_start, pi));
+                check_argument_mode(inout tc, in a, e, ai, pm.pass);
                 let at = check_projected_argument(inout tc, in a, av, pm.ty, pm);
                 if check_projections {
                     arg_types.push(at);
@@ -2753,6 +2755,7 @@ fn check_fn_call(
             match a.pms.try_get(wrapping_add(f.param_start, pi)) {
                 Option::Some(pm) => {
                     pt = substitute(inout tc.types, pm.ty, in vars);
+                    check_argument_mode(inout tc, in a, e, ai, pm.pass);
                     let at = check_projected_argument(inout tc, in a, av, pt, pm);
                     if check_projections {
                         arg_types.push(at);
@@ -2828,15 +2831,20 @@ fn receiver_mode_matches(expr: Ex, pass: u8) -> bool {
 }
 
 fn check_receiver_mode(inout tc: Tc, ce: Ex, expected: u8) {
-    if !receiver_mode_matches(ce, expected) && tc.receiver_mode_fault.is_none() {
-        tc.receiver_mode_fault = Option::Some(ce);
+    if !receiver_mode_matches(ce, expected) && tc.passing_mode_fault.is_none() {
+        tc.passing_mode_fault = Option::Some((ce, true));
     }
 }
 
 const RECEIVER_DIAGNOSTIC_NEWLINE: u8 = b'\n';
 
-fn write_receiver_mode_fault(fault: Ex, inout output: ChunkSeq[u8]) {
-    output.extend(in "E0308 receiver mode does not match the method parameter at ".as_bytes());
+fn write_passing_mode_fault(fault: Ex, receiver: bool, inout output: ChunkSeq[u8]) {
+    let message = if receiver {
+        "E0308 receiver mode does not match the method parameter at "
+    } else {
+        "E0308 argument mode does not match the parameter at "
+    };
+    output.extend(message.as_bytes());
     push_decimal(inout output, fault.s0);
     output.extend(in "..".as_bytes());
     push_decimal(inout output, fault.s1);
@@ -2864,12 +2872,12 @@ fn check_primitive_receiver_modes(inout context: Ctx, in a: Ast, inout output: C
                 primitive.receiver_pass
             };
             if !receiver_mode_matches(callee, pass) {
-                write_receiver_mode_fault(callee, inout output);
+                write_passing_mode_fault(callee, true, inout output);
             }
         } else {
             let tiled = resolve_tiled(inout context, in a, call, method, callee.a);
             if tiled.matched && !receiver_mode_matches(callee, tiled.receiver_pass) {
-                write_receiver_mode_fault(callee, inout output);
+                write_passing_mode_fault(callee, true, inout output);
             }
         }
     }
@@ -2880,8 +2888,22 @@ fn call_arg_expr(in a: Ast, e: Ex, ai: u64) -> u64 {
     u64_at(in a.xs, wrapping_add(e.b, wrapping_add(wrapping_mul(ai, CALL_ARG_STRIDE), 1)))
 }
 
+fn call_arg_mode(in a: Ast, e: Ex, ai: u64) -> u64 {
+    a.x(wrapping_add(e.b, wrapping_mul(ai, CALL_ARG_STRIDE)))
+}
+
 fn call_arg_is_shared(in a: Ast, e: Ex, ai: u64) -> bool {
-    u64_at(in a.xs, wrapping_add(e.b, wrapping_mul(ai, CALL_ARG_STRIDE))) == widen_u64(TyPass::In)
+    wrapping_u8(call_arg_mode(in a, e, ai)) == TyPass::In
+}
+
+fn check_argument_mode(inout tc: Tc, in a: Ast, call: Ex, ai: u64, pass: u8) {
+    let written = call_arg_mode(in a, call, ai);
+    if tc.passing_mode_fault.is_none()
+        && call_arg_mode_explicit(written)
+        && wrapping_u8(written) != pass
+    {
+        tc.passing_mode_fault = Option::Some((a.ex(call_arg_expr(in a, call, ai)), false));
+    }
 }
 
 // The name a call `e` calls when it is a plain name not bound as a local
@@ -3977,8 +3999,8 @@ fn check_expr(inout tc: Tc, in a: Ast, eid: u64, expected: u32) -> u32 {
             tc.types.named0(nm)
         }
     } else if e.kind == X_FIELD {
-        if e.c != 0 && tc.receiver_mode_fault.is_none() {
-            tc.receiver_mode_fault = Option::Some(e);
+        if e.c != 0 && tc.passing_mode_fault.is_none() {
+            tc.passing_mode_fault = Option::Some((e, true));
         }
         let bt = check_projection_prefix(inout tc, in a, e.a, tc.infer_ty);
         let ft = field_step(inout tc.types, inout tc.names, in tc.world, bt, n32(e.b), false);
@@ -4849,7 +4871,7 @@ fn check_expr(inout tc: Tc, in a: Ast, eid: u64, expected: u32) -> u32 {
                                         e.b,
                                         wrapping_mul(ai, CALL_ARG_STRIDE)
                                     ));
-                                    if raw_pass == widen_u64(TyPass::Inout) {
+                                    if wrapping_u8(raw_pass) == TyPass::Inout {
                                         check_projection_access(inout tc, in a, av, TyPass::Inout);
                                     }
                                     let consumes = adt != NONE32
@@ -5657,7 +5679,7 @@ fn check_fn_with_literal_typing(
     let guard_fault = tc.guard_fault;
     let unary_fault = tc.unary_fault;
     let or_pattern_fault = tc.or_pattern_fault;
-    let receiver_mode_fault = tc.receiver_mode_fault;
+    let passing_mode_fault = tc.passing_mode_fault;
     let callable_fault = tc.callable_fault;
     let projection_fault = tc.projection_fault;
     // The trait calls the run records, dropped with its spans on a rerun.
@@ -5684,7 +5706,7 @@ fn check_fn_with_literal_typing(
         tc.guard_fault = guard_fault;
         tc.unary_fault = unary_fault;
         tc.or_pattern_fault = or_pattern_fault;
-        tc.receiver_mode_fault = receiver_mode_fault;
+        tc.passing_mode_fault = passing_mode_fault;
         tc.callable_fault = callable_fault;
         tc.projection_fault = projection_fault;
         check_fn_body(inout tc, in a, f);
@@ -5704,7 +5726,7 @@ fn check_fn_with_literal_typing(
     tc.guard_fault = guard_fault;
     tc.unary_fault = unary_fault;
     tc.or_pattern_fault = or_pattern_fault;
-    tc.receiver_mode_fault = receiver_mode_fault;
+    tc.passing_mode_fault = passing_mode_fault;
     tc.callable_fault = callable_fault;
     tc.projection_fault = projection_fault;
     check_fn_body(inout tc, in a, f);
@@ -5753,7 +5775,7 @@ fn dummy_tc(k: Known) -> Tc {
         guard_fault: Option::None,
         unary_fault: Option::None,
         or_pattern_fault: Option::None,
-        receiver_mode_fault: Option::None,
+        passing_mode_fault: Option::None,
         callable_fault: Option::None,
         projection_fault: Option::None,
         projection_child: NONE64,
@@ -5825,7 +5847,7 @@ fn rebuild_tc(
         guard_fault: tc_guard_fault,
         unary_fault: tc_unary_fault,
         or_pattern_fault: tc_or_pattern_fault,
-        receiver_mode_fault: tc_receiver_mode_fault,
+        passing_mode_fault: tc_passing_mode_fault,
         callable_fault: tc_callable_fault,
         projection_fault: tc_projection_fault,
         projection_child: tc_projection_child,
@@ -5940,7 +5962,7 @@ fn rebuild_tc(
         guard_fault: tc_guard_fault,
         unary_fault: tc_unary_fault,
         or_pattern_fault: tc_or_pattern_fault,
-        receiver_mode_fault: tc_receiver_mode_fault,
+        passing_mode_fault: tc_passing_mode_fault,
         callable_fault: tc_callable_fault,
         projection_fault: tc_projection_fault,
         projection_child: tc_projection_child,
@@ -6104,7 +6126,7 @@ pub fn typecheck_ast_traits(
             || tc.guard_fault.is_some()
             || tc.unary_fault.is_some()
             || tc.or_pattern_fault.is_some()
-            || tc.receiver_mode_fault.is_some()
+            || tc.passing_mode_fault.is_some()
             || tc.callable_fault.is_some()
             || tc.projection_fault.is_some()
         {
@@ -6278,8 +6300,8 @@ pub fn typecheck_ast_traits(
         push_decimal(inout region_errors, fault.s1);
         region_errors.push(10);
     }
-    if let Option::Some(fault) = tc.receiver_mode_fault {
-        write_receiver_mode_fault(fault, inout region_errors);
+    if let Option::Some((site, receiver)) = tc.passing_mode_fault {
+        write_passing_mode_fault(site, receiver, inout region_errors);
     } else {
         check_primitive_receiver_modes(inout context, in a, inout region_errors);
     }
