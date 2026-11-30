@@ -1,14 +1,19 @@
 // Enumerate acyclic typed paths. Fail::raise records its state at the call.
-use self::affine_state::{Arena, Inequality, combine, negate, contradiction};
+use self::affine_state::{Arena, Inequality, combine, literal, negate, contradiction};
 use self::record_layout::{Layout, Name, NO_FIELD, append};
 use self::boolean_contract::{Report, unlocated};
 use @vesper/coma::contract::{INVALID, UNKNOWN, VERIFIED};
-use @vesper/place-ir::{Op, Term};
+use @vesper/place-ir::{Op, Term, Lit, Pat, Tag};
 use @vesper/place-ir-lower::lower::L;
 const MAX_VISITS: u64 = 64;
 const RIGHT: u64 = 2;
 const READ_WORDS: u64 = 4;
+const BIND_WORDS: u64 = 5;
+const BIND_NAME: u64 = 4;
 const BINARY_WORDS: u64 = 3;
+const LITERAL_WORDS: u64 = 3;
+const UNARY_WORDS: u64 = 2;
+const WIDEN_U64: Str = "widen_u64";
 const CALL_WORDS: u64 = 8;
 const CALL_ARG: u64 = 3;
 const BLOCK_HEADER: u64 = 4;
@@ -22,7 +27,12 @@ copy enum Value {
     Unit,
     Missing
 }
+copy struct Local {
+    symbol: u64,
+    term: u64
+}
 struct Frame {
+    locals: ChunkSeq[Local],
     slots: ChunkSeq[u64],
     guard: ChunkSeq[Inequality],
     keys: ChunkSeq[u64],
@@ -31,7 +41,8 @@ struct Frame {
 pub struct Exit {
     pub slots: ChunkSeq[u64],
     pub guard: ChunkSeq[Inequality],
-    pub raised: bool
+    pub raised: bool,
+    pub error: Option[u64]
 }
 struct Context {
     visits: u64,
@@ -58,7 +69,9 @@ fn fork(in f: Frame) -> Frame {
     keys.extend(in f.keys.as_slice());
     let mut regs = ChunkSeq::new[Value]();
     regs.extend(in f.regs.as_slice());
-    Frame { slots: slots, guard: guard, keys: keys, regs: regs }
+    let mut locals = ChunkSeq::new[Local]();
+    locals.extend(in f.locals.as_slice());
+    Frame { locals: locals, slots: slots, guard: guard, keys: keys, regs: regs }
 }
 fn named(in l: L, sym: u64, in src: Slice[u8], n: Name) -> bool {
     let mut b = ChunkSeq::new[u8]();
@@ -129,6 +142,32 @@ fn walk(
         if inst.fallible != 0 && inst.op != Op::Binary {
             return unlocated(INVALID);
         }
+        if inst.op == Op::Bind {
+            let name_at = wrapping_add(at, BIND_NAME);
+            if inst.n != BIND_WORDS
+                || l.program.tag(at) != Tag::Value
+                || l.program.op(first) != Pat::Bind
+                || l.program.tag(name_at) != Tag::Name
+            {
+                return unlocated(INVALID);
+            }
+            let symbol = l.program.op(name_at);
+            for slot in layout.slots {
+                if named(in l, symbol, in src, slot.root) {
+                    return unlocated(INVALID);
+                }
+            }
+            for local in state.locals {
+                if local.symbol == symbol {
+                    return unlocated(INVALID);
+                }
+            }
+            match register(in state, root) {
+                Value::Word(term) => state.locals.push(Local { symbol: symbol, term: term }),
+                _ => return unlocated(INVALID),
+            }
+            continue;
+        }
         let value = if inst.op == Op::Read
             && inst.n == READ_WORDS
             && l.program.op(wrapping_add(at, CALL_ARG)) == 0
@@ -137,7 +176,23 @@ fn walk(
             let slot = index(in l, in layout, in src, root, l.program.op(first), false);
             match state.slots.try_get(slot) {
                 Option::Some(v) => Value::Word(v),
-                Option::None => return unlocated(INVALID),
+                Option::None => {
+                    let path = l.program.op(first);
+                    if path >= l.program.path_count() || l.program.path(path).n != 0 {
+                        return unlocated(INVALID);
+                    }
+                    let mut term = Value::Missing;
+                    for local in state.locals {
+                        if local.symbol == root {
+                            term = Value::Word(local.term);
+                            break;
+                        }
+                    }
+                    match term {
+                        Value::Word(value) => Value::Word(value),
+                        _ => return unlocated(INVALID),
+                    }
+                },
             }
         } else if inst.op == Op::Write
             && inst.n == BINARY_WORDS
@@ -194,7 +249,25 @@ fn walk(
                 }
                 Value::Word(v)
             }
+        } else if inst.op == Op::Unary
+            && inst.n == UNARY_WORDS
+            && l.ctx.names.spells(wrapping_u32(root), in WIDEN_U64.as_bytes())
+            && self::place_word::typed_width(in l, widen_u64(inst.ty)) == WORD_BITS
+        {
+            // A word suffix can leave an identity conversion in Place IR.
+            match register(in state, l.program.op(first)) {
+                Value::Word(term) => Value::Word(term),
+                _ => return unlocated(INVALID),
+            }
+        } else if inst.op == Op::Const
+            && inst.n == LITERAL_WORDS
+            && (root == Lit::Int || root == Lit::WideInt)
+            && l.program.op(second) == 0
+            && self::place_word::typed_width(in l, widen_u64(inst.ty)) == WORD_BITS
+        {
+            Value::Word(literal(inout a, l.program.op(first)))
         } else if inst.op == Op::Data
+            && !layout.scalar_error
             && inst.n == RIGHT
             && l.program.op(first) == 0
             && named(in l, root, in src, layout.marker)
@@ -205,11 +278,20 @@ fn walk(
             && l.ctx.names.spells(wrapping_u32(root), in "Fail::raise".as_bytes())
             && l.program.op(first) == 1
         {
-            match register(in state, l.program.op(wrapping_add(at, CALL_ARG))) {
-                Value::Marker => {},
+            let error = match register(in state, l.program.op(wrapping_add(at, CALL_ARG))) {
+                Value::Marker => if layout.scalar_error {
+                    return unlocated(INVALID);
+                } else {
+                    Option::None
+                },
+                Value::Word(term) => if layout.scalar_error {
+                    Option::Some(term)
+                } else {
+                    return unlocated(INVALID);
+                },
                 _ => return unlocated(INVALID),
-            }
-            exits.push(Exit { slots: state.slots, guard: state.guard, raised: true });
+            };
+            exits.push(Exit { slots: state.slots, guard: state.guard, raised: true, error: error });
             return unlocated(VERIFIED);
         } else if inst.op == Op::Unit && inst.n == 0 {
             Value::Unit
@@ -225,7 +307,12 @@ fn walk(
             Value::Unit => {},
             _ => return unlocated(INVALID),
         }
-        exits.push(Exit { slots: state.slots, guard: state.guard, raised: false });
+        exits.push(Exit {
+            slots: state.slots,
+            guard: state.guard,
+            raised: false,
+            error: Option::None
+        });
         return unlocated(VERIFIED);
     }
     if block.term == Term::Branch && block.tn == BINARY_WORDS {
@@ -313,6 +400,7 @@ pub fn check(
     let mut slots = ChunkSeq::new[u64]();
     slots.extend(in entry.as_slice());
     let f = Frame {
+        locals: ChunkSeq::new[Local](),
         slots: slots,
         guard: ChunkSeq::new[Inequality](),
         keys: ChunkSeq::new[u64](),

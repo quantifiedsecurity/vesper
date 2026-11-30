@@ -6,9 +6,10 @@ use self::affine_state::{
     Arena, Inequality, new, variable, literal, combine, contradiction, negate, WORD_MAX
 };
 use self::record_place::Exit;
-use @vesper/front::lex::token_sym;
-use @vesper/front::kinds::{k_lower, k_upper, k_eof};
-use @vesper/front::util::w32;
+use @vesper/front::lex::{token_sym, token_end};
+use @vesper/front::kinds::{k_lower, k_upper, k_eof, k_int, k_suffixed_int};
+use @vesper/front::util::{w32, integer_suffix_start};
+use @vesper/front::parse::integer_word;
 use @vesper/coma::contract::{INVALID, VERIFIED, UNKNOWN, VACUOUS, REFUTED};
 use @vesper/check-lower-input::lowered_from_source;
 copy struct Expr {
@@ -18,6 +19,10 @@ copy struct Expr {
     math: bool,
     shape: u64
 }
+copy struct ErrorBinding {
+    symbol: u32,
+    value: u64
+}
 fn atom(
     inout p: Parser,
     in src: Slice[u8],
@@ -25,7 +30,9 @@ fn atom(
     in entry: ChunkSeq[u64],
     in current: ChunkSeq[u64],
     post: bool,
-    top: u64
+    error: Option[ErrorBinding],
+    top: u64,
+    inout arena: Arena
 ) -> Option[Expr] {
     let old = take_word(inout p, in src, in "old");
     if old && (!post || !take_word(inout p, in src, in "(")) {
@@ -39,12 +46,54 @@ fn atom(
             return Option::None;
         }
         term = top;
+    } else if !old && (kind(in p) == k_int() || kind(in p) == k_suffixed_int()) {
+        let start = w32(in p.tokens.start, p.pos);
+        let end = token_end(in p.tokens, p.pos);
+        let digits = if kind(in p) == k_suffixed_int() {
+            let suffix = integer_suffix_start(in src, start, end);
+            if !src[suffix..end].eq(in "u64".as_bytes()) {
+                return Option::None;
+            }
+            suffix
+        } else {
+            end
+        };
+        let (ok, value) = integer_word(in src, start, digits);
+        if !ok {
+            return Option::None;
+        }
+        term = literal(inout arena, value);
+        advance(inout p);
     } else {
         let n = match name(inout p, k_lower()) {
             Option::Some(v) => v,
             Option::None => return Option::None,
         };
         root = n.sym;
+        match error {
+            Option::Some(binding) => if binding.symbol == root {
+                if old {
+                    return Option::None;
+                }
+                let math = take_word(inout p, in src, in ".");
+                if math
+                    && !(take_word(inout p, in src, in "view")
+                        && take_word(inout p, in src, in "(")
+                        && take_word(inout p, in src, in ")"))
+                {
+                    return Option::None;
+                }
+                return Option::Some(Expr {
+                    value: binding.value,
+                    root: root,
+                    old: false,
+                    math: math,
+                    shape: NO_FIELD
+                });
+            },
+            Option::None => {},
+        }
+
         let pos = p.pos;
         let end = p.last_end;
         let field = if take_word(inout p, in src, in ".") && !spells(in p, in src, in "view") {
@@ -98,10 +147,21 @@ fn expr(
     in entry: ChunkSeq[u64],
     in current: ChunkSeq[u64],
     post: bool,
+    error: Option[ErrorBinding],
     top: u64,
     inout a: Arena
 ) -> Option[Expr] {
-    let mut x = match atom(inout p, in src, in layout, in entry, in current, post, top) {
+    let mut x = match atom(
+        inout p,
+        in src,
+        in layout,
+        in entry,
+        in current,
+        post,
+        error,
+        top,
+        inout a
+    ) {
         Option::Some(v) => v,
         Option::None => return Option::None,
     };
@@ -110,7 +170,17 @@ fn expr(
         if !minus && !take_word(inout p, in src, in "+") {
             break;
         }
-        let y = match atom(inout p, in src, in layout, in entry, in current, post, top) {
+        let y = match atom(
+            inout p,
+            in src,
+            in layout,
+            in entry,
+            in current,
+            post,
+            error,
+            top,
+            inout a
+        ) {
             Option::Some(v) => v,
             Option::None => return Option::None,
         };
@@ -152,12 +222,23 @@ fn formula(
     in entry: ChunkSeq[u64],
     in current: ChunkSeq[u64],
     post: bool,
+    error: Option[ErrorBinding],
     top: u64,
     inout a: Arena,
     inout goals: ChunkSeq[Inequality]
 ) -> bool {
     loop {
-        let x = match expr(inout p, in src, in layout, in entry, in current, post, top, inout a) {
+        let x = match expr(
+            inout p,
+            in src,
+            in layout,
+            in entry,
+            in current,
+            post,
+            error,
+            top,
+            inout a
+        ) {
             Option::Some(v) => v,
             Option::None => return false,
         };
@@ -166,7 +247,17 @@ fn formula(
         if !equal && !strict && !take_word(inout p, in src, in "<=") {
             return false;
         }
-        let y = match expr(inout p, in src, in layout, in entry, in current, post, top, inout a) {
+        let y = match expr(
+            inout p,
+            in src,
+            in layout,
+            in entry,
+            in current,
+            post,
+            error,
+            top,
+            inout a
+        ) {
             Option::Some(v) => v,
             Option::None => return false,
         };
@@ -205,7 +296,8 @@ copy struct Clause {
     end_pos: u64,
     start: u64,
     end: u64,
-    raised: bool
+    raised: bool,
+    binder: Option[u32]
 }
 pub fn verify(
     inout p: Parser,
@@ -258,27 +350,44 @@ pub fn verify(
         let at = w32(in p.tokens.start, p.pos);
         let req = take_word(inout p, in src, in "requires");
         let raised = !req && take_word(inout p, in src, in "try_ensures");
+        let mut binder: Option[u32] = Option::None;
         if raised {
             if !take_word(inout p, in src, in "Fail")
                 || !take_word(inout p, in src, in "[")
-                || kind(in p) != k_upper()
                 || token_sym(in p.tokens, p.pos) != layout.marker.sym
             {
                 return unlocated(INVALID);
             }
             advance(inout p);
-            if !take_word(inout p, in src, in "]")
-                || !take_word(inout p, in src, in "(")
-                || !take_word(inout p, in src, in "_")
-                || !take_word(inout p, in src, in ")")
-                || !take_word(inout p, in src, in "=>")
-            {
+            if !take_word(inout p, in src, in "]") || !take_word(inout p, in src, in "(") {
+                return unlocated(INVALID);
+            }
+            if !take_word(inout p, in src, in "_") {
+                if !layout.scalar_error {
+                    return unlocated(INVALID);
+                }
+                let param = match name(inout p, k_lower()) {
+                    Option::Some(v) => v,
+                    Option::None => return unlocated(INVALID),
+                };
+                for slot in layout.slots {
+                    if slot.root.sym == param.sym {
+                        return unlocated(INVALID);
+                    }
+                }
+                binder = Option::Some(param.sym);
+            }
+            if !take_word(inout p, in src, in ")") || !take_word(inout p, in src, in "=>") {
                 return unlocated(INVALID);
             }
         } else if !req && !take_word(inout p, in src, in "ensures") {
             return unlocated(INVALID);
         }
         let pos = p.pos;
+        let placeholder = match binder {
+            Option::Some(symbol) => Option::Some(ErrorBinding { symbol: symbol, value: zero }),
+            Option::None => Option::None,
+        };
         let mut goals = ChunkSeq::new[Inequality]();
         if !formula(
             inout p,
@@ -287,6 +396,7 @@ pub fn verify(
             in entry,
             in entry,
             !req,
+            placeholder,
             top,
             inout a,
             inout goals
@@ -301,7 +411,8 @@ pub fn verify(
                 end_pos: p.pos,
                 start: at,
                 end: p.last_end,
-                raised: raised
+                raised: raised,
+                binder: binder
             });
         }
     }
@@ -380,6 +491,14 @@ pub fn verify(
             if clause.raised == exit.raised {
                 p.pos = clause.pos;
                 let mut goals = ChunkSeq::new[Inequality]();
+                let error = match clause.binder {
+                    Option::Some(symbol) => match exit.error {
+                        Option::Some(value) =>
+                            Option::Some(ErrorBinding { symbol: symbol, value: value }),
+                        Option::None => return unlocated(INVALID),
+                    },
+                    Option::None => Option::None,
+                };
                 if !formula(
                     inout p,
                     in src,
@@ -387,6 +506,7 @@ pub fn verify(
                     in entry,
                     in exit.slots,
                     true,
+                    error,
                     top,
                     inout a,
                     inout goals
