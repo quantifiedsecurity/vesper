@@ -1,0 +1,386 @@
+use self::{valid_proto_field_number};
+use self::proto_bytes::{LENGTH_WIRE_TYPE, valid_utf8, write_field};
+use self::proto_dynamic::{Field, Kind, Value};
+use self::proto_interop::{FIELD_NUMBER_SHIFT, MAX_WIRE_BYTES, RawField, read_varint, scan};
+use self::proto_scalar_codec::{
+    ScalarKind, read_scalar, wire_type, write_scalar, zigzag32_decode, zigzag64_decode
+};
+use self::proto_wire::{write_varint};
+
+const VARINT_WIRE_TYPE: u64 = 0;
+const BISECTION_DIVISOR: u64 = 2;
+
+pub copy struct MixedLimits {
+    pub max_bytes: u64,
+    pub max_occurrences: u64,
+    pub max_fields: u64,
+    pub max_value_bytes: u64,
+    pub max_unknown_bytes: u64,
+}
+
+pub struct DecodedMixed {
+    // One slot per schema field, including absent fields.
+    pub values: ChunkSeq[Option[Value]],
+    pub unknown: ChunkSeq[u8],
+}
+
+fn descriptor(in schema: Slice[Field], limits: MixedLimits) -> Option[ChunkSeq[u64]] {
+    if schema.len() > limits.max_fields {
+        return Option::None;
+    }
+    let mut result = ChunkSeq::new[u64]();
+    let mut previous: u64 = 0;
+    for field in schema {
+        if field.repeated || field.number <= previous || !valid_proto_field_number(field.number) {
+            return Option::None;
+        }
+        result.push(field.number);
+        previous = field.number;
+    }
+    Option::Some(result)
+}
+
+fn expected_wire(kind: Kind) -> u64 {
+    match kind {
+        Kind::Scalar(value) => wire_type(value),
+        Kind::Text | Kind::Bytes => LENGTH_WIRE_TYPE,
+    }
+}
+
+fn matching_slot(in schema: Slice[Field], field: RawField) -> Option[u64] {
+    if !field.known {
+        return Option::None;
+    }
+    let mut low: u64 = 0;
+    let mut high = schema.len();
+    while low < high {
+        let mid = wrapping_add(low, wrapping_sub(high, low) / BISECTION_DIVISOR);
+        let item = match schema.try_get(mid) {
+            Option::Some(value) => value,
+            Option::None => return Option::None,
+        };
+        if item.number < field.number {
+            low = wrapping_add(mid, 1);
+        } else if item.number > field.number {
+            high = mid;
+        } else if expected_wire(item.kind) == field.wire_type {
+            return Option::Some(mid);
+        } else {
+            return Option::None;
+        }
+    }
+    Option::None
+}
+
+fn scalar_bits(kind: ScalarKind, raw: u64) -> u64 {
+    match kind {
+        ScalarKind::Bool => if raw == 0 { 0 } else { 1 },
+        ScalarKind::U32 | ScalarKind::I32 => widen_u64(wrapping_u32(raw)),
+        ScalarKind::S32 => widen_u64(wrapping_u32(zigzag32_decode(raw))),
+        ScalarKind::S64 => wrapping_u64(zigzag64_decode(raw)),
+        _ => raw,
+    }
+}
+
+fn read_value(
+    in bytes: Slice[u8],
+    kind: Kind,
+    field: RawField,
+    max_value_bytes: u64
+) -> Option[Value] {
+    let key = match read_varint(in bytes, field.start) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    match kind {
+        Kind::Scalar(scalar) => {
+            let decoded = if field.wire_type == VARINT_WIRE_TYPE {
+                read_varint(in bytes, key.next)
+            } else {
+                read_scalar(scalar, in bytes, key.next)
+            };
+            let decoded = match decoded {
+                Option::Some(value) => value,
+                Option::None => return Option::None,
+            };
+            if decoded.next != field.end {
+                return Option::None;
+            }
+            Option::Some(Value {
+                number: field.number,
+                scalar: scalar_bits(scalar, decoded.value),
+                start: 0,
+                end: 0,
+                is_bytes: false,
+            })
+        },
+        Kind::Text | Kind::Bytes => {
+            let length = match read_varint(in bytes, key.next) {
+                Option::Some(value) => value,
+                Option::None => return Option::None,
+            };
+            if length.next > field.end
+                || length.value > max_value_bytes
+                || length.value != wrapping_sub(field.end, length.next)
+                || (kind == Kind::Text && !valid_utf8(in bytes[length.next..field.end]))
+            {
+                return Option::None;
+            }
+            Option::Some(Value {
+                number: field.number,
+                scalar: 0,
+                start: length.next,
+                end: field.end,
+                is_bytes: true,
+            })
+        },
+    }
+}
+
+// Decode mixed singular fields with last-value semantics. Byte ranges index
+// the original input. Unknown fields retain order and exact wire bytes.
+pub fn decode(
+    in schema: Slice[Field],
+    in bytes: Slice[u8],
+    limits: MixedLimits
+) -> Option[DecodedMixed] {
+    let numbers = match descriptor(in schema, limits) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    let fields = match scan(
+        in bytes,
+        in numbers.as_slice(),
+        limits.max_bytes,
+        limits.max_occurrences,
+        limits.max_fields
+    ) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    let mut values = ChunkSeq::new[Option[Value]]();
+    values.resize(schema.len(), Option::None);
+    let mut unknown = ChunkSeq::new[u8]();
+    for field in fields.as_slice() {
+        match matching_slot(in schema, field) {
+            Option::Some(index) => {
+                let item = match schema.try_get(index) {
+                    Option::Some(value) => value,
+                    Option::None => return Option::None,
+                };
+                let value = match read_value(in bytes, item.kind, field, limits.max_value_bytes) {
+                    Option::Some(value) => value,
+                    Option::None => return Option::None,
+                };
+                values.try_set(index, Option::Some(value));
+            },
+            Option::None => {
+                if wrapping_sub(field.end, field.start)
+                    > wrapping_sub(limits.max_unknown_bytes, unknown.len())
+                {
+                    return Option::None;
+                }
+                unknown.extend(in bytes[field.start..field.end]);
+            },
+        }
+    }
+    Option::Some(DecodedMixed { values: values, unknown: unknown })
+}
+
+fn append_value(
+    inout out: ChunkSeq[u8],
+    in data: Slice[u8],
+    field: Field,
+    value: Value,
+    remaining: u64,
+    max_value_bytes: u64
+) -> bool {
+    if value.number != field.number {
+        return false;
+    }
+    match field.kind {
+        Kind::Scalar(kind) => {
+            if value.is_bytes {
+                return false;
+            }
+            let key = write_varint(
+                wrapping_shl_u64(field.number, FIELD_NUMBER_SHIFT) | wire_type(kind)
+            );
+            let body = match write_scalar(kind, value.scalar) {
+                Option::Some(item) => item,
+                Option::None => return false,
+            };
+            if key.len() > remaining || body.len() > wrapping_sub(remaining, key.len()) {
+                return false;
+            }
+            out.extend(in key.as_slice());
+            out.extend(in body.as_slice());
+        },
+        Kind::Text | Kind::Bytes => {
+            if !value.is_bytes
+                || value.start > value.end
+                || value.end > data.len()
+                || wrapping_sub(value.end, value.start) > max_value_bytes
+            {
+                return false;
+            }
+            let encoded = match write_field(
+                field.number,
+                in data[value.start..value.end],
+                remaining,
+                field.kind == Kind::Text
+            ) {
+                Option::Some(item) => item,
+                Option::None => return false,
+            };
+            out.extend(in encoded.as_slice());
+        },
+    }
+    true
+}
+
+// Encode known slots in descriptor order, followed by preserved unknown
+// bytes. Reject an unknown occurrence matching a known number and wire type.
+pub fn encode(
+    in schema: Slice[Field],
+    in values: Slice[Option[Value]],
+    in data: Slice[u8],
+    in unknown: Slice[u8],
+    limits: MixedLimits
+) -> Option[ChunkSeq[u8]] {
+    if values.len() != schema.len() || unknown.len() > limits.max_unknown_bytes {
+        return Option::None;
+    }
+    let numbers = match descriptor(in schema, limits) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    let limit = if limits.max_bytes < MAX_WIRE_BYTES {
+        limits.max_bytes
+    } else {
+        MAX_WIRE_BYTES
+    };
+    let mut out = ChunkSeq::new[u8]();
+    let mut count: u64 = 0;
+    for index in 0..schema.len() {
+        let field = match schema.try_get(index) {
+            Option::Some(value) => value,
+            Option::None => return Option::None,
+        };
+        match values.try_get(index) {
+            Option::Some(Option::Some(value)) => {
+                let remaining = wrapping_sub(limit, out.len());
+                if count >= limits.max_occurrences
+                    || !append_value(
+                        inout out,
+                        in data,
+                        field,
+                        value,
+                        remaining,
+                        limits.max_value_bytes
+                    )
+                {
+                    return Option::None;
+                }
+                count = wrapping_add(count, 1);
+            },
+            Option::Some(Option::None) => {},
+            Option::None => return Option::None,
+        }
+    }
+    let preserved = match scan(
+        in unknown,
+        in numbers.as_slice(),
+        wrapping_sub(limit, out.len()),
+        wrapping_sub(limits.max_occurrences, count),
+        limits.max_fields
+    ) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    for field in preserved.as_slice() {
+        if matching_slot(in schema, field) != Option::None {
+            return Option::None;
+        }
+    }
+    out.extend(in unknown);
+    Option::Some(out)
+}
+
+test {
+    fn sample_schema() -> ChunkSeq[Field] {
+        let mut schema = ChunkSeq::new[Field]();
+        schema.push(Field { number: 1, kind: Kind::Scalar(ScalarKind::Bool), repeated: false });
+        schema.push(Field { number: 2, kind: Kind::Scalar(ScalarKind::Fixed32), repeated: false });
+        schema.push(Field { number: 3, kind: Kind::Text, repeated: false });
+        schema
+    }
+
+    fn budget() -> MixedLimits {
+        MixedLimits {
+            max_bytes: 128,
+            max_occurrences: 8,
+            max_fields: 3,
+            max_value_bytes: 16,
+            max_unknown_bytes: 16,
+        }
+    }
+
+    fn test_mixed_round_trip_preserves_original_unknown_bytes() -> bool {
+        let schema = sample_schema();
+        let mut input = ChunkSeq::new[u8]();
+        input.extend(in "\x1a\x01a\x08\x00\x10".as_bytes());
+        input.push(129);
+        input.extend(in "\x00\x15\x04\x03\x02\x01\x08\x02\x1a".as_bytes());
+        input.push(129);
+        input.extend(in "\x00b".as_bytes());
+        let decoded = match decode(in schema.as_slice(), in input.as_slice(), budget()) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let text = match decoded.values.try_get(2) {
+            Option::Some(Option::Some(value)) => value,
+            _ => return false,
+        };
+        if text.start != 18 || text.end != 19 || !text.is_bytes {
+            return false;
+        }
+        let encoded = match encode(
+            in schema.as_slice(),
+            in decoded.values.as_slice(),
+            in input.as_slice(),
+            in decoded.unknown.as_slice(),
+            budget()
+        ) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let mut expected = ChunkSeq::new[u8]();
+        expected.extend(in "\x08\x01\x15\x04\x03\x02\x01\x1a\x01b\x10".as_bytes());
+        expected.push(129);
+        expected.push(0);
+        encoded.as_slice().eq(in expected.as_slice())
+    }
+
+    fn test_rejects_unknown_overrides_and_invalid_text() -> bool {
+        let schema = sample_schema();
+        let mut values = ChunkSeq::new[Option[Value]]();
+        values.resize(schema.len(), Option::None);
+        let shadow = "\x1a\x01a";
+        let mut invalid = ChunkSeq::new[u8]();
+        invalid.extend(in "\x1a\x01".as_bytes());
+        invalid.push(255);
+        let mut limits = budget();
+        limits.max_unknown_bytes = 1;
+        encode(
+            in schema.as_slice(),
+            in values.as_slice(),
+            in "".as_bytes(),
+            in shadow.as_bytes(),
+            budget()
+        )
+            == Option::None
+            && decode(in schema.as_slice(), in invalid.as_slice(), budget()) == Option::None
+            && decode(in schema.as_slice(), in "\x10\x01".as_bytes(), limits) == Option::None
+    }
+}
