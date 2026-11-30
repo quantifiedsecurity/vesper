@@ -1,4 +1,4 @@
-// Replay a CNF refutation with one exact-integer Farkas lemma. The atom rows
+// Replay a CNF refutation with exact-integer Farkas lemmas. The atom rows
 // must come from the trusted VC encoding; solver-provided mappings are not
 // accepted as authority by this interface.
 use @vesper-std/verify::Int;
@@ -101,8 +101,120 @@ pub fn check_integer(
     replay(in input, in input_offsets, in lemma.clause, in proof)
 }
 
+// Every lemma is checked against the original atom mapping using its own
+// work budget before its clause enters the ordered refutation database.
+pub fn check_integer_many(
+    in input: ChunkSeq[u64],
+    in input_offsets: ChunkSeq[u64],
+    in atoms: Atoms,
+    in lemmas: ChunkSeq[IntegerLemma],
+    in proof: Refutation,
+    work_budget: u64
+) -> bool {
+    if input_offsets.len() == 0 || input_offsets.try_get(0).unwrap_or(1) != 0 {
+        return false;
+    }
+    let mut previous: u64 = 0;
+    for i in 0..input_offsets.len() {
+        let end = input_offsets.try_get(i).unwrap_or(0);
+        if end < previous || end > input.len() {
+            return false;
+        }
+        previous = end;
+    }
+    if previous != input.len() {
+        return false;
+    }
+    let mut literals = ChunkSeq::new[u64]();
+    literals.extend(in input.as_slice());
+    let mut offsets = ChunkSeq::new[u64]();
+    offsets.extend(in input_offsets.as_slice());
+    for i in 0..lemmas.len() {
+        match lemmas.try_get(i) {
+            Option::Some(lemma) => {
+                if !check_rounded_lemma(
+                    atoms.columns,
+                    in atoms.coefficients,
+                    in atoms.bounds,
+                    in lemma.clause,
+                    in lemma.divisors,
+                    in lemma.weights,
+                    work_budget
+                ) {
+                    return false;
+                }
+                literals.extend(in lemma.clause.as_slice());
+                offsets.push(literals.len());
+            },
+            Option::None => return false,
+        }
+    }
+    check_refutation(
+        in literals,
+        in offsets,
+        in proof.literals,
+        in proof.offsets,
+        in proof.hints,
+        in proof.hint_offsets
+    )
+}
+
 test {
     use @vesper-std/verify::{zero, from_i64, from_decimal, copy_int, add, subtract};
+
+    fn unit_lemma(lit: u64) -> IntegerLemma {
+        let mut clause = ChunkSeq::new[u64]();
+        clause.push(lit);
+        let mut divisors = ChunkSeq::new[Int]();
+        divisors.push(from_i64(1));
+        let mut weights = ChunkSeq::new[Int]();
+        weights.push(from_i64(1));
+        IntegerLemma { clause: clause, divisors: divisors, weights: weights }
+    }
+
+    fn test_multiple_integer_lemmas_are_bound() -> bool {
+        let mut input = ChunkSeq::new[u64]();
+        input.push(3);
+        input.push(5);
+        let mut offsets = ChunkSeq::new[u64]();
+        offsets.push(0);
+        offsets.push(2);
+        let mut atoms = Atoms {
+            columns: 1,
+            coefficients: ChunkSeq::new[Int](),
+            bounds: ChunkSeq::new[Int]()
+        };
+        atoms.coefficients.push(zero());
+        atoms.coefficients.push(zero());
+        atoms.bounds.push(zero());
+        atoms.bounds.push(zero());
+        let mut lemmas = ChunkSeq::new[IntegerLemma]();
+        lemmas.push(unit_lemma(2));
+        lemmas.push(unit_lemma(4));
+        let mut proof = Refutation {
+            literals: ChunkSeq::new[u64](),
+            offsets: ChunkSeq::new[u64](),
+            hints: ChunkSeq::new[u64](),
+            hint_offsets: ChunkSeq::new[u64]()
+        };
+        proof.offsets.push(0);
+        proof.offsets.push(0);
+        proof.hints.push(1);
+        proof.hints.push(2);
+        proof.hints.push(0);
+        proof.hint_offsets.push(0);
+        proof.hint_offsets.push(3);
+        if !check_integer_many(in input, in offsets, in atoms, in lemmas, in proof, 4096) {
+            return false;
+        }
+        let ok = atoms.bounds.try_set(1, from_i64(-1));
+        if check_integer_many(in input, in offsets, in atoms, in lemmas, in proof, 4096) {
+            return false;
+        }
+        let ok = atoms.bounds.try_set(1, zero());
+        lemmas.truncate(1);
+        !check_integer_many(in input, in offsets, in atoms, in lemmas, in proof, 4096)
+    }
 
     fn test_big_integer_cut_refutation() -> bool {
         let mut input = ChunkSeq::new[u64]();

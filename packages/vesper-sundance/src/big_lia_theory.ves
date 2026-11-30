@@ -4,13 +4,11 @@
 use @vesper-std/verify::{Int, zero, from_i64, subtract, copy_int, limb_count};
 use @vesper/cert::big_arith_theory::{Atoms, Lemma, IntegerLemma, check, check_integer};
 use @vesper/cert::theory::Refutation;
-use self::big_lia::{find_conflict, find_proportional, find_integer_conflict};
+use self::big_lia::{
+    find_conflict, find_proportional, find_integer_conflict, MAX_ROWS, MAX_COLUMNS, MAX_INPUT_LIMBS
+};
 use self::refute::prove;
 use self::dpll::LITERAL_RADIX;
-
-const MAX_COLUMNS: u64 = 64;
-const MAX_ATOMS: u64 = 256;
-const MAX_INPUT_LIMBS: u64 = 128;
 
 pub struct Witness {
     pub lemma: Lemma,
@@ -34,7 +32,7 @@ fn select_units(
     integer: bool
 ) -> Option[Selected] {
     if atoms.columns > MAX_COLUMNS
-        || atoms.bounds.len() > MAX_ATOMS
+        || atoms.bounds.len() > MAX_ROWS
         || atoms.coefficients.len() != wrapping_mul(atoms.columns, atoms.bounds.len())
         || offsets.len() == 0
         || offsets.try_get(0).unwrap_or(1) != 0
@@ -63,7 +61,7 @@ fn select_units(
         if wrapping_sub(end, start) == 1 {
             let lit = input.try_get(start).unwrap_or(0);
             if lit >= 2 && (lit % 2 == 0 || integer) && lit / 2 <= atoms.bounds.len() {
-                if bounds.len() >= MAX_ATOMS {
+                if bounds.len() >= MAX_ROWS {
                     return Option::None;
                 }
                 let row = wrapping_sub(lit / 2, 1);
@@ -232,21 +230,15 @@ fn refute_integer_selected(
     kernel_budget: u64,
     search_budget: u64
 ) -> Option[IntegerWitness] {
-    let arithmetic = match find_integer_conflict(
-        atoms.columns,
-        in selected.coefficients,
-        in selected.bounds,
+    let lemma = match derive_integer_lemma(
+        in atoms,
+        selected,
         normalization_budget,
         pair_budget,
         kernel_budget
     ) {
         Option::Some(value) => value,
         Option::None => return Option::None,
-    };
-    let lemma = IntegerLemma {
-        clause: selected.clause,
-        divisors: arithmetic.divisors,
-        weights: arithmetic.weights
     };
     let refutation = match propositional_refutation(
         in input,
@@ -263,6 +255,32 @@ fn refute_integer_selected(
     Option::Some(IntegerWitness { lemma: lemma, refutation: refutation })
 }
 
+fn derive_integer_lemma(
+    in atoms: Atoms,
+    sink selected: Selected,
+    normalization_budget: u64,
+    pair_budget: u64,
+    kernel_budget: u64
+) -> Option[IntegerLemma] {
+    let arithmetic = match find_integer_conflict(
+        atoms.columns,
+        in selected.coefficients,
+        in selected.bounds,
+        normalization_budget,
+        pair_budget,
+        kernel_budget
+    ) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    let lemma = IntegerLemma {
+        clause: selected.clause,
+        divisors: arithmetic.divisors,
+        weights: arithmetic.weights
+    };
+    Option::Some(lemma)
+}
+
 // Select signed integer atoms from a checked Boolean model. The helper
 // returns a witness only after replaying the exact-integer lemma and full
 // propositional refutation against the original input and atom mapping.
@@ -276,7 +294,7 @@ pub fn refute_integer_model(
     search_budget: u64
 ) -> Option[IntegerWitness] {
     if atoms.columns > MAX_COLUMNS
-        || atoms.bounds.len() > MAX_ATOMS
+        || atoms.bounds.len() > MAX_ROWS
         || atoms.coefficients.len() != wrapping_mul(atoms.columns, atoms.bounds.len())
     {
         return Option::None;
@@ -292,11 +310,28 @@ pub fn refute_integer_model(
     if model.status != self::cdcl::SAT {
         return Option::None;
     }
+    let selected = match select_model(in atoms, in model.model) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    refute_integer_selected(
+        in input,
+        in offsets,
+        in atoms,
+        selected,
+        normalization_budget,
+        pair_budget,
+        kernel_budget,
+        search_budget
+    )
+}
+
+fn select_model(in atoms: Atoms, in model: ChunkSeq[u64]) -> Option[Selected] {
     let mut units = ChunkSeq::new[u64]();
     let mut unit_offsets = ChunkSeq::new[u64]();
     unit_offsets.push(0);
     for atom in 0..atoms.bounds.len() {
-        match model.model.try_get(atom) {
+        match model.try_get(atom) {
             Option::Some(v) => {
                 let positive = wrapping_mul(wrapping_add(atom, 1), LITERAL_RADIX);
                 units.push(
@@ -311,20 +346,21 @@ pub fn refute_integer_model(
             Option::None => {},
         }
     }
-    let selected = match select_units(in units, in unit_offsets, in atoms, true) {
+    select_units(in units, in unit_offsets, in atoms, true)
+}
+
+pub fn integer_model_lemma(
+    in atoms: Atoms,
+    in model: ChunkSeq[u64],
+    normalization_budget: u64,
+    pair_budget: u64,
+    kernel_budget: u64
+) -> Option[IntegerLemma] {
+    let selected = match select_model(in atoms, in model) {
         Option::Some(value) => value,
         Option::None => return Option::None,
     };
-    refute_integer_selected(
-        in input,
-        in offsets,
-        in atoms,
-        selected,
-        normalization_budget,
-        pair_budget,
-        kernel_budget,
-        search_budget
-    )
+    derive_integer_lemma(in atoms, selected, normalization_budget, pair_budget, kernel_budget)
 }
 
 test {
