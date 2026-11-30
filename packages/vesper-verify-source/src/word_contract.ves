@@ -9,7 +9,7 @@ use @vesper/front::util::{w32, integer_suffix_start};
 use @vesper/front::kinds::{
     k_eof, k_colon, k_lower, k_l_brace, k_r_brace, k_l_paren, k_r_paren, k_eq_eq, k_ne, k_lt, k_le,
     k_gt, k_ge, k_int, k_suffixed_int, k_amp, k_pipe, k_caret, k_wrap_add, k_and, k_comma, k_dot,
-    k_l_bracket, k_r_bracket, k_or, k_minus
+    k_l_bracket, k_r_bracket, k_or, k_minus, k_arrow
 };
 use @vesper/front::parse::{precedence, integer_word};
 use @vesper/sundance::bitvec::{Builder, new};
@@ -85,6 +85,29 @@ fn preceding(in tokens: @vesper/front::Tokens, index: u64) -> u64 {
     }
     tokens.kind.len()
 }
+fn following(in tokens: @vesper/front::Tokens, index: u64) -> u64 {
+    let mut next = wrapping_add(index, 1);
+    while next < tokens.kind.len() && trivia_kind(tokens.kind.try_get(next).unwrap_or(k_eof())) {
+        next = wrapping_add(next, 1);
+    }
+    next
+}
+fn return_word(in tokens: @vesper/front::Tokens, in src: Slice[u8], arrow: u64) -> WordType {
+    let missing = WordType { width: 0, signed: false };
+    let mut ty = following(in tokens, arrow);
+    if self::boolean_contract::token_spells(in tokens, ty, in src, in self::word_option::OPTION) {
+        let bracket = following(in tokens, ty);
+        if tokens.kind.try_get(bracket) != Option::Some(k_l_bracket()) {
+            return missing;
+        }
+        ty = following(in tokens, bracket);
+    }
+    if ty >= tokens.kind.len() {
+        return missing;
+    }
+    let spelling = src[w32(in tokens.start, ty)..token_end(in tokens, ty)];
+    WordType { width: word_width(in spelling), signed: spelling.eq(in SIGNED_TYPE.as_bytes()) }
+}
 // A loader sees contracts before it has a typed module. Recognize the end
 // of the word return type, optionally followed by a complete effect row.
 pub fn after_word_type(in tokens: @vesper/front::Tokens, in src: Slice[u8], previous: u64) -> bool {
@@ -151,17 +174,39 @@ fn signature_word(in p: Parser, in src: Slice[u8]) -> WordType {
     let mut slice = false;
     let mut width: u64 = 0;
     let mut signed = false;
+    let mut zero_arg_result = missing;
+    let mut has_contract = false;
     let mut i = p.pos;
     while i < p.tokens.kind.len() {
         let k = p.tokens.kind.try_get(i).unwrap_or(k_eof());
         if k == k_l_brace() {
-            return WordType { width: width, signed: signed };
+            return if width == 0 && has_contract {
+                zero_arg_result
+            } else {
+                WordType { width: width, signed: signed }
+            };
         }
         // A logical view denotes an unbounded integer, even for a word receiver.
         if k == k_dot() && !slice {
             return missing;
         }
         if !trivia_kind(k) {
+            if k == k_arrow() && width == 0 {
+                let close = preceding(in p.tokens, i);
+                if close < i
+                    && p.tokens.kind.try_get(close) == Option::Some(k_r_paren())
+                    && p.tokens.kind.try_get(preceding(in p.tokens, close))
+                        == Option::Some(k_l_paren())
+                {
+                    zero_arg_result = return_word(in p.tokens, in src, i);
+                }
+            }
+            if zero_arg_result.width != 0
+                && (self::boolean_contract::token_spells(in p.tokens, i, in src, in PRE)
+                    || self::boolean_contract::token_spells(in p.tokens, i, in src, in POST))
+            {
+                has_contract = true;
+            }
             if colon {
                 let spelling = src[w32(in p.tokens.start, i)..token_end(in p.tokens, i)];
                 let next = if spelling.eq(in self::slice_word::SLICE.as_bytes()) {
@@ -648,10 +693,11 @@ pub copy struct Goal {
     end: u64
 }
 fn fresh_graph(width: u64, bits: u64, signed: bool) -> Option[WordGraph] {
-    if bits == 0 || bits > MAX_WORD_INPUT_BITS {
+    if bits > MAX_WORD_INPUT_BITS {
         return Option::None;
     }
-    let mut g = match new(bits) {
+    // The constant wire x & !x requires a wire even when there are no parameters.
+    let mut g = match new(if bits == 0 { 1 } else { bits }) {
         Option::Some(v) => v,
         Option::None => return Option::None,
     };
