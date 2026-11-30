@@ -2,8 +2,70 @@ use @vesper-std/env::{arg};
 use @vesper-std/hash::blake3::{digest_hex};
 use @vesper-std/fs::{IoError, replace};
 use @vesper-test/anvil-snapshot::{
-    seal, close, ImageKey, clone_memory, close_clone, persist, restore
+    ForkAuthority, ImageKey, Snapshot, clone_memory, close, close_clone, fork_guest, new_authority,
+    persist, read_page, restore, retire_authority, seal
 };
+
+fn generation_records(
+    in snapshot: Snapshot,
+    inout authority: ForkAuthority
+) -> bool eff [Ffi[SnapshotMem]] {
+    // Last complete Aether generation record on the second RAM page.
+    let offset: u64 = 4072;
+    let address: u64 = 8168;
+    match fork_guest(in snapshot, inout authority, 1, wrapping_add(offset, 1)) {
+        Option::Some(clone) => {
+            close_clone(sink clone);
+            return false;
+        },
+        Option::None => {},
+    }
+    let first = match fork_guest(in snapshot, inout authority, 1, offset) {
+        Option::Some(clone) => clone,
+        Option::None => return false,
+    };
+    let second = match fork_guest(in snapshot, inout authority, 1, offset) {
+        Option::Some(clone) => clone,
+        Option::None => {
+            close_clone(sink first);
+            return false;
+        },
+    };
+    let checked = {
+        let a = first.data.as_slice();
+        let b = second.data.as_slice();
+        let mut valid = a.try_get(address) == Option::Some(1)
+            && b.try_get(address) == Option::Some(2);
+        for i in 1..8 {
+            valid = valid
+                && a.try_get(wrapping_add(address, i)) == Option::Some(0)
+                && b.try_get(wrapping_add(address, i)) == Option::Some(0);
+        }
+        for i in 8..16 {
+            valid = valid
+                && a.try_get(wrapping_add(address, i)) == b.try_get(wrapping_add(address, i));
+        }
+        for i in 16..24 {
+            valid = valid
+                && a.try_get(wrapping_add(address, i)) == Option::Some(91)
+                && b.try_get(wrapping_add(address, i)) == Option::Some(91);
+        }
+        valid
+    };
+    close_clone(sink first);
+    close_clone(sink second);
+    let mut original = ChunkSeq::new[u8]();
+    original.resize(4096, 0);
+    if !read_page(in snapshot, 1, inout original[0..4096]) {
+        return false;
+    }
+    for i in offset..4096 {
+        if original.try_get(i) != Option::Some(91) {
+            return false;
+        }
+    }
+    checked
+}
 
 fn sibling_isolation(in directory: Str) -> bool eff [Ffi[SnapshotMem], Ffi[StdFs]] {
     let mut source = ChunkSeq::new[u8]();
@@ -30,6 +92,19 @@ fn sibling_isolation(in directory: Str) -> bool eff [Ffi[SnapshotMem], Ffi[StdFs
         Option::Some(snapshot) => snapshot,
         Option::None => return false,
     };
+    let mut authority = match new_authority() {
+        Option::Some(authority) => authority,
+        Option::None => {
+            close(sink snapshot);
+            return false;
+        },
+    };
+    let generations = generation_records(in snapshot, inout authority);
+    retire_authority(sink authority);
+    if !generations {
+        close(sink snapshot);
+        return false;
+    }
     let mut first = match clone_memory(in snapshot) {
         Option::Some(mapping) => mapping,
         Option::None => {

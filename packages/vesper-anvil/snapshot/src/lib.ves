@@ -218,6 +218,75 @@ pub fn clone_memory(in snapshot: Snapshot) -> Option[CloneMemory] eff [Ffi[Snaps
     mapping
 }
 
+const GENID_WORD_BYTES: u64 = 8;
+const GENID_RECORD_BYTES: u64 = 24;
+const BITS_PER_BYTE: u64 = 8;
+
+/// The Aether generation record uses a little-endian epoch followed by an authority ID.
+pub linear struct ForkAuthority {
+    instance: u64,
+    next_epoch: u64,
+}
+
+pub fn new_authority() -> Option[ForkAuthority] eff [Ffi[SnapshotMem]] {
+    let mut instance: u64 = 0;
+    loop {
+        let (count, error) = SnapshotMem::getrandom(inout instance, GENID_WORD_BYTES, 0);
+        if count == wrapping_i64(GENID_WORD_BYTES) && instance != 0 {
+            return Option::Some(ForkAuthority { instance: instance, next_epoch: 1 });
+        }
+        if count >= 0 || error != EINTR {
+            return Option::None;
+        }
+    }
+}
+
+pub fn retire_authority(sink authority: ForkAuthority) {
+    let ForkAuthority { instance, next_epoch } = authority;
+}
+
+/// Install a fresh VM generation in one private mapping before handing it to the guest.
+pub fn fork_guest(
+    in snapshot: Snapshot,
+    inout authority: ForkAuthority,
+    page: u64,
+    offset: u64
+) -> Option[CloneMemory] eff [Ffi[SnapshotMem]] {
+    if page >= snapshot.pages
+        || offset > wrapping_sub(PAGE_BYTES, GENID_RECORD_BYTES)
+        || authority.next_epoch == 0
+    {
+        return Option::None;
+    }
+    let mut clone = match clone_memory(in snapshot) {
+        Option::Some(mapping) => mapping,
+        Option::None => return Option::None,
+    };
+    let epoch = authority.next_epoch;
+    authority.next_epoch = wrapping_add(epoch, 1);
+    let start = wrapping_add(wrapping_mul(page, PAGE_BYTES), offset);
+    let mut differs = false;
+    for i in 0..GENID_WORD_BYTES {
+        let low = wrapping_add(start, i);
+        let high = wrapping_add(low, GENID_WORD_BYTES);
+        let shift = wrapping_u32(wrapping_mul(i, BITS_PER_BYTE));
+        let epoch_byte = wrapping_u8(wrapping_shr_u64(epoch, shift));
+        let host_byte = wrapping_u8(wrapping_shr_u64(authority.instance, shift));
+        differs = differs
+            || clone.data.as_slice().try_get(low) != Option::Some(epoch_byte)
+            || clone.data.as_slice().try_get(high) != Option::Some(host_byte);
+        if !clone.data.try_set(low, epoch_byte) || !clone.data.try_set(high, host_byte) {
+            close_clone(sink clone);
+            return Option::None;
+        }
+    }
+    if !differs {
+        close_clone(sink clone);
+        return Option::None;
+    }
+    Option::Some(clone)
+}
+
 pub fn close_clone(sink memory: CloneMemory) eff [Ffi[SnapshotMem]] {
     let _ = SnapshotMem::munmap(memory);
 }
