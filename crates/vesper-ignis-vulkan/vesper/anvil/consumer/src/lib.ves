@@ -1,0 +1,88 @@
+use @vesper-std/env::{current_dir, var};
+use @vesper-std/fs::{IoError, read_string, write_stderr};
+use @vesper-test/blackbox::{Completion, Limits, discard, prepare, run, set_env};
+
+const BINDING: Str = "ANVIL_ARTIFACT_vulkan";
+const DEADLINE_MS: u64 = 30000;
+const DIAGNOSTIC_BYTES: u64 = 65536;
+const SUCCESS_MARKER: Str = "Vulkan transfer and readback passed\n";
+const VALIDATION_ERROR: Str = "Validation Error";
+const VULKAN_USAGE_ERROR: Str = "VUID-";
+
+fn contains(in bytes: Slice[u8], in text: Str) -> bool {
+    let needle = text.as_bytes();
+    if bytes.len() < needle.len() {
+        return false;
+    }
+    let positions = wrapping_add(wrapping_sub(bytes.len(), needle.len()), 1);
+    for start in 0..positions {
+        let end = wrapping_add(start, needle.len());
+        if bytes[start..end].eq(in needle) {
+            return true;
+        }
+    }
+    false
+}
+
+fn clean(in bytes: Slice[u8]) -> bool {
+    !contains(in bytes, in VALIDATION_ERROR) && !contains(in bytes, in VULKAN_USAGE_ERROR)
+}
+
+fn verify_transfer() -> bool eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let executable = match var(in BINDING) {
+        Option::Some(executable) => executable,
+        Option::None => {
+            write_stderr(in "Anvil Vulkan probe artifact is missing\n".as_bytes());
+            return false;
+        },
+    };
+    let driver = read_string(in "driver-path");
+    let layers = read_string(in "layer-path");
+    let loader = read_string(in "loader-path");
+    let directory = current_dir();
+    let limits = Limits { timeout_ms: DEADLINE_MS, capture_bytes_per_stream: DIAGNOSTIC_BYTES };
+    let mut spec = match prepare(in executable.as_str(), in directory.as_str(), limits) {
+        Result::Ok(spec) => spec,
+        Result::Err(_) => return false,
+    };
+    if driver.as_bytes().len() == 0
+        || set_env(inout spec, in "VK_DRIVER_FILES", in driver.as_str()) != Result::Ok(())
+        || (layers.as_bytes().len() != 0
+            && set_env(inout spec, in "VK_LAYER_PATH", in layers.as_str()) != Result::Ok(()))
+        || (loader.as_bytes().len() != 0
+            && set_env(inout spec, in "LD_LIBRARY_PATH", in loader.as_str()) != Result::Ok(()))
+    {
+        discard(sink spec);
+        return false;
+    }
+    let result = match run(sink spec) {
+        Result::Ok(output) => output,
+        Result::Err(_) => return false,
+    };
+    let passed = match result.completion {
+        Completion::Exited(status) =>
+            status.exited
+                && status.code == 0
+                && !result.truncated
+                && clean(in result.stderr_bytes.as_slice())
+                && clean(in result.stdout_bytes.as_slice())
+                && contains(in result.stdout_bytes.as_slice(), in SUCCESS_MARKER),
+        _ => false,
+    };
+    if !passed {
+        write_stderr(in result.stdout_bytes.as_slice());
+        write_stderr(in result.stderr_bytes.as_slice());
+    }
+    passed
+}
+
+test {
+    fn test_lavapipe_transfer_readback() -> bool eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+        handle Fail[IoError] in {
+            verify_transfer()
+        } with {
+            return verdict => verdict,
+            raise(_, _) => false,
+        }
+    }
+}

@@ -1,0 +1,201 @@
+use @vesper-std/fs::{IoError, write_stderr, write_stdout};
+
+const NULL: u64 = 0;
+const CHECKBOX_ROLE: i32 = 6;
+const WINDOW_WIDTH: i32 = 192;
+const WINDOW_HEIGHT: i32 = 64;
+const VIEW_WIDTH_BITS: u32 = 0x43400000;
+const VIEW_HEIGHT_BITS: u32 = 0x42800000;
+const SNAPSHOT_WIDTH: f64 = 192.0;
+const SNAPSHOT_HEIGHT: f64 = 64.0;
+const BYTES_PER_PIXEL: u64 = 4;
+const EVENT_POLLS: u64 = 100;
+const EVENT_POLL_MICROS: u64 = 10000;
+
+copy struct Pixels {
+    address: u64,
+    bytes: u64,
+}
+
+fn failure(in detail: Str) -> bool eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        write_stderr(in detail.as_bytes());
+        write_stderr(in "\n".as_bytes());
+    } with {
+        return _ => (),
+        raise(_, _) => (),
+    };
+    false
+}
+
+fn pump() eff [Ffi[GtkProbeGlib]] {
+    let _ = GtkProbeGlib::g_main_context_iteration(NULL, 0);
+    GtkProbeGlib::g_usleep(EVENT_POLL_MICROS);
+}
+
+fn download(texture: u64) -> Option[Pixels] eff [Ffi[GtkProbe], Ffi[GtkProbeHost]] {
+    if GtkProbe::gdk_texture_get_width(texture) != WINDOW_WIDTH
+        || GtkProbe::gdk_texture_get_height(texture) != WINDOW_HEIGHT
+    {
+        return Option::None;
+    }
+    let stride = wrapping_mul(wrapping_u64(WINDOW_WIDTH), BYTES_PER_PIXEL);
+    let bytes = wrapping_mul(stride, wrapping_u64(WINDOW_HEIGHT));
+    let address = GtkProbeHost::malloc(bytes);
+    if address == NULL {
+        return Option::None;
+    }
+    GtkProbe::gdk_texture_download(texture, address, stride);
+    Option::Some(Pixels { address: address, bytes: bytes })
+}
+
+fn snapshot(
+    renderer: u64,
+    paintable: u64
+) -> Option[Pixels] eff [Ffi[GtkProbe], Ffi[GtkProbeHost], Ffi[GtkProbeObject]] {
+    let snapshot = GtkProbe::gtk_snapshot_new();
+    GtkProbe::gdk_paintable_snapshot(paintable, snapshot, SNAPSHOT_WIDTH, SNAPSHOT_HEIGHT);
+    let node = GtkProbe::gtk_snapshot_free_to_node(snapshot);
+    if node == NULL {
+        return Option::None;
+    }
+    let viewport = ProbeViewport { x: 0, y: 0, width: VIEW_WIDTH_BITS, height: VIEW_HEIGHT_BITS };
+    let texture = GtkProbe::gsk_renderer_render_texture(renderer, node, in viewport);
+    GtkProbe::gsk_render_node_unref(node);
+    if texture == NULL {
+        return Option::None;
+    }
+    let pixels = download(texture);
+    GtkProbeObject::g_object_unref(texture);
+    pixels
+}
+
+fn first_frame(
+    renderer: u64,
+    paintable: u64
+) -> Option[Pixels] eff [Ffi[GtkProbe], Ffi[GtkProbeGlib], Ffi[GtkProbeHost], Ffi[GtkProbeObject]] {
+    for _ in 0..EVENT_POLLS {
+        pump();
+        if let Option::Some(pixels) = snapshot(renderer, paintable) {
+            return Option::Some(pixels);
+        }
+    }
+    Option::None
+}
+
+fn updated_frame(
+    renderer: u64,
+    paintable: u64,
+    before: Pixels
+) -> bool eff [Ffi[GtkProbe], Ffi[GtkProbeGlib], Ffi[GtkProbeHost], Ffi[GtkProbeObject]] {
+    for _ in 0..EVENT_POLLS {
+        pump();
+        if let Option::Some(after) = snapshot(renderer, paintable) {
+            let changed = after.bytes == before.bytes
+                && GtkProbeHost::memcmp(before.address, after.address, before.bytes) != 0;
+            GtkProbeHost::free(after.address);
+            if changed {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn check_snapshot(
+    window: u64,
+    button: u64
+) -> bool eff [
+    Ffi[GtkProbe],
+    Ffi[GtkProbeGlib],
+    Ffi[GtkProbeHost],
+    Ffi[GtkProbeObject],
+    Ffi[StdFs]
+] {
+    GtkProbe::gtk_window_present(window);
+    for _ in 0..EVENT_POLLS {
+        if GtkProbe::gtk_widget_get_mapped(button) != 0 {
+            break;
+        }
+        pump();
+    }
+    if GtkProbe::gtk_widget_get_mapped(button) == 0 {
+        return failure(in "GTK did not map the checkbox");
+    }
+    let renderer = GtkProbe::gtk_native_get_renderer(window);
+    if renderer == NULL {
+        return failure(in "GTK did not create a renderer");
+    }
+    let paintable = GtkProbe::gtk_widget_paintable_new(button);
+    let passed = match first_frame(renderer, paintable) {
+        Option::Some(before) => {
+            let activated = GtkProbe::gtk_widget_activate(button) != 0
+                && GtkProbe::gtk_check_button_get_active(button) != 0;
+            let changed = activated && updated_frame(renderer, paintable, before);
+            GtkProbeHost::free(before.address);
+            if !activated {
+                failure(in "GTK activation did not check the checkbox")
+            } else if !changed {
+                failure(in "GTK did not render the checked state")
+            } else {
+                true
+            }
+        },
+        Option::None => failure(in "GTK did not render the initial checkbox"),
+    };
+    GtkProbeObject::g_object_unref(paintable);
+    passed
+}
+
+fn verify_window(
+    window: u64
+) -> bool eff [
+    Ffi[GtkProbe],
+    Ffi[GtkProbeGlib],
+    Ffi[GtkProbeHost],
+    Ffi[GtkProbeObject],
+    Ffi[StdFs]
+] {
+    let button = match GtkProbe::gtk_check_button_new_with_label(in "Anvil checkbox".as_bytes()) {
+        Result::Ok(button) => button,
+        Result::Err(_) => return failure(in "GTK did not accept the checkbox label"),
+    };
+    if button == NULL {
+        return failure(in "GTK did not create the checkbox");
+    }
+    GtkProbe::gtk_window_set_default_size(window, WINDOW_WIDTH, WINDOW_HEIGHT);
+    GtkProbe::gtk_window_set_child(window, button);
+    if GtkProbe::gtk_accessible_get_accessible_role(button) != CHECKBOX_ROLE
+        || GtkProbe::gtk_check_button_get_active(button) != 0
+    {
+        return failure(in "GTK did not expose an unchecked accessible checkbox");
+    }
+    check_snapshot(window, button)
+}
+
+fn main()
+    -> i64 eff [
+        Ffi[GtkProbe],
+        Ffi[GtkProbeGlib],
+        Ffi[GtkProbeHost],
+        Ffi[GtkProbeObject],
+        Ffi[StdFs]
+    ] {
+    if GtkProbe::gtk_init_check() == 0 {
+        let _ = failure(in "GTK could not open the X11 display");
+        return 1;
+    }
+    let window = GtkProbe::gtk_window_new();
+    let passed = verify_window(window);
+    GtkProbe::gtk_window_destroy(window);
+    if !passed {
+        return 1;
+    }
+    handle Fail[IoError] in {
+        write_stdout(in "GTK checkbox activation and rendering passed\n".as_bytes());
+        0
+    } with {
+        return status => status,
+        raise(_, _) => 1,
+    }
+}

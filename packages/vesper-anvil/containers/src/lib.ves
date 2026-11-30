@@ -1,7 +1,7 @@
 use @vesper-test/anvil::{ConfigError, image_digest_offset};
 use @vesper-test/anvil::oci::{verify_manifest};
 use @vesper-test/blackbox::{Limits, Captured, Completion, prepare, add_arg, discard, run, set_env};
-use @vesper-std/fs::{IoError, read_path_limit, write};
+use @vesper-std/fs::{IoError, create_new, not_found, read_nofollow_limit, read_path_limit, write};
 use @vesper-std/toml::{put_u64};
 use self::recovery::{Scope, stale_runner, untracked};
 
@@ -13,6 +13,8 @@ const NUL: u8 = 0;
 const CAPTURE_BYTES: u64 = 65536;
 const LOG_TIMEOUT_MS: u64 = 5000;
 const PROJECT_LOG_LIMIT: u64 = 1048576;
+pub const NATIVE_LOG_ENV: Str = "ANVIL_POD_CAPTURE_LOG";
+const NATIVE_LOG_FILE: Str = "/native-service.log";
 const LOG_TRUNCATED: Str = "\n[Anvil project container log limit reached]\n";
 const CONTAINER_ID_BYTES: u64 = 64;
 const UUID_BYTES: u64 = 36;
@@ -144,6 +146,46 @@ pub fn save_logs(in logs: ContainerLogs, in path: Str) eff [Ffi[StdFs], Fail[IoE
     }
 }
 
+pub fn logs_requested(in logs: ContainerLogs) -> bool {
+    logs.enabled && logs.data.len() < PROJECT_LOG_LIMIT
+}
+
+fn native_log_path(in workspace: Str) -> String {
+    let mut path = String::new();
+    path.push_str(in workspace);
+    path.push_str(in NATIVE_LOG_FILE);
+    path
+}
+
+pub fn save_native_logs(in logs: ContainerLogs, in workspace: Str) eff [Ffi[StdFs], Fail[IoError]] {
+    if logs.data.len() > 0 {
+        let path = native_log_path(in workspace);
+        create_new(in path.as_str(), in logs.data.as_slice());
+    }
+}
+
+pub fn append_native_logs(inout logs: ContainerLogs, in workspace: Str) -> bool eff [Ffi[StdFs]] {
+    if !logs_requested(in logs) {
+        return true;
+    }
+    let path = native_log_path(in workspace);
+    handle Fail[IoError] in {
+        let file = read_nofollow_limit(in path.as_bytes(), wrapping_add(PROJECT_LOG_LIMIT, 1));
+        if file.id.regular
+            && file.id.size <= PROJECT_LOG_LIMIT
+            && file.id.size == file.bytes.len()
+        {
+            log_bytes(inout logs, in file.bytes.as_slice());
+            true
+        } else {
+            false
+        }
+    } with {
+        return appended => appended,
+        raise(error, _) => error.kind == not_found(),
+    }
+}
+
 fn log_bytes(inout logs: ContainerLogs, in bytes: Slice[u8]) {
     let marker = LOG_TRUNCATED.as_bytes();
     let limit = wrapping_sub(PROJECT_LOG_LIMIT, marker.len());
@@ -161,6 +203,22 @@ fn log_bytes(inout logs: ContainerLogs, in bytes: Slice[u8]) {
 
 fn log_text(inout logs: ContainerLogs, in value: Str) {
     log_bytes(inout logs, in value.as_bytes());
+}
+
+pub fn record_native_output(inout logs: ContainerLogs, in service: Str, in output: Captured) {
+    if !logs_requested(in logs) {
+        return;
+    }
+    log_text(inout logs, in "=== native service ");
+    log_text(inout logs, in service);
+    log_text(inout logs, in " ===\n");
+    log_bytes(inout logs, in output.stdout_bytes.as_slice());
+    log_text(inout logs, in "\n");
+    log_bytes(inout logs, in output.stderr_bytes.as_slice());
+    log_text(inout logs, in "\n");
+    if output.truncated {
+        log_text(inout logs, in "[Anvil container output truncated]\n");
+    }
 }
 
 fn log_start_failure(inout logs: ContainerLogs, in service: Str, in captured: Captured) {
@@ -414,6 +472,14 @@ pub fn rootless(in runtime: Podman) -> bool eff [Ffi[StdProcess]] {
         Option::Some(value) => same(in value.as_str(), in "true"),
         Option::None => false,
     }
+}
+
+pub fn graph_root(in runtime: Podman) -> Option[String] eff [Ffi[StdProcess]] {
+    let mut args = ChunkSeq::new[String]();
+    push(inout args, in "info");
+    push(inout args, in "--format");
+    push(inout args, in "{{.Store.GraphRoot}}");
+    output(in runtime, in args, COMMAND_TIMEOUT_MS)
 }
 
 fn cached_image_matches(

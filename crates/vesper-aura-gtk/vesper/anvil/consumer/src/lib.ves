@@ -1,0 +1,67 @@
+use @vesper-std/env::{current_dir, var};
+use @vesper-std/fs::{IoError, read_string, write_stderr};
+use @vesper-test/blackbox::{Completion, Limits, discard, prepare, run, set_env};
+
+const BINDING: Str = "ANVIL_ARTIFACT_gtk";
+const DEADLINE_MS: u64 = 30000;
+const DIAGNOSTIC_BYTES: u64 = 65536;
+const SUCCESS_MARKER: Str = "GTK checkbox activation and rendering passed\n";
+
+fn verify_checkbox() -> bool eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let executable = match var(in BINDING) {
+        Option::Some(executable) => executable,
+        Option::None => {
+            write_stderr(in "Anvil GTK probe artifact is missing\n".as_bytes());
+            return false;
+        },
+    };
+    let display = read_string(in "display");
+    let authority = read_string(in "xauthority");
+    let bus = read_string(in "dbus-address");
+    let loader = read_string(in "loader-path");
+    let directory = current_dir();
+    let limits = Limits { timeout_ms: DEADLINE_MS, capture_bytes_per_stream: DIAGNOSTIC_BYTES };
+    let mut spec = match prepare(in executable.as_str(), in directory.as_str(), limits) {
+        Result::Ok(spec) => spec,
+        Result::Err(_) => return false,
+    };
+    if set_env(inout spec, in "DISPLAY", in display.as_str()) != Result::Ok(())
+        || set_env(inout spec, in "XAUTHORITY", in authority.as_str()) != Result::Ok(())
+        || set_env(inout spec, in "DBUS_SESSION_BUS_ADDRESS", in bus.as_str()) != Result::Ok(())
+        || set_env(inout spec, in "GDK_BACKEND", in "x11") != Result::Ok(())
+        || set_env(inout spec, in "GSK_RENDERER", in "cairo") != Result::Ok(())
+        || set_env(inout spec, in "G_DEBUG", in "fatal-criticals") != Result::Ok(())
+        || set_env(inout spec, in "XDG_CACHE_HOME", in directory.as_str()) != Result::Ok(())
+        || (loader.as_bytes().len() != 0
+            && set_env(inout spec, in "LD_LIBRARY_PATH", in loader.as_str()) != Result::Ok(()))
+    {
+        discard(sink spec);
+        return false;
+    }
+    match run(sink spec) {
+        Result::Ok(output) => {
+            write_stderr(in output.stderr_bytes.as_slice());
+            match output.completion {
+                Completion::Exited(status) =>
+                    status.exited
+                        && status.code == 0
+                        && !output.truncated
+                        && output.stdout_bytes.as_slice().eq(in SUCCESS_MARKER.as_bytes()),
+                _ => false,
+            }
+        },
+        Result::Err(_) => false,
+    }
+}
+
+test {
+    fn test_gtk_checkbox_activation_and_rendering()
+        -> bool eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+        handle Fail[IoError] in {
+            verify_checkbox()
+        } with {
+            return verdict => verdict,
+            raise(_, _) => false,
+        }
+    }
+}

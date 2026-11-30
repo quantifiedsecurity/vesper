@@ -1,0 +1,299 @@
+use @vesper-std/fs::{
+    IoError, kind_dir, other, read_nofollow_limit, remove_dir, remove_file, rename
+};
+use @vesper-std/fs::sys::{os_close, os_open_nofollow};
+use @vesper-std/fs::walk::{
+    entry_count, entry_end, entry_join, entry_kind, entry_start, list_dir_path
+};
+use @vesper-test/anvil::{
+    POD_LEASE_FILE, POD_LEASE_LIMIT, POD_PENDING_LEASE_FILE, POD_WORKSPACE_ROOT
+};
+use @vesper-test/anvil-containers::recovery::{local_scope, owner_exited, read_owner};
+use @vesper-test/anvil-oci-bundle::{remove_workspace};
+use @vesper-test/anvil-oci-bundle::cgroup::{recover, valid_suite};
+
+const LOCK_EXCLUSIVE_NONBLOCK: i32 = 6;
+const PRIVATE_DIRECTORY_MODE: u16 = 0x41c0;
+const AT_EMPTY_PATH: i32 = 0x1000;
+const STATX_TYPE_MODE_UID_INODE: u32 = 0x10b;
+const NEWLINE: u8 = 10;
+
+copy struct Identity {
+    dev: u64,
+    ino: u64,
+}
+
+fn private_identity(fd: i32) -> Option[Identity] eff [Ffi[AnvilBundle]] {
+    let mut st = WorkspaceStat {
+        mask: 0,
+        block_size: 0,
+        attributes: 0,
+        links: 0,
+        uid: 0,
+        gid: 0,
+        mode: 0,
+        reserved: 0,
+        inode: 0,
+        w5: 0,
+        w6: 0,
+        w7: 0,
+        w8: 0,
+        w9: 0,
+        w10: 0,
+        w11: 0,
+        w12: 0,
+        w13: 0,
+        w14: 0,
+        w15: 0,
+        w16: 0,
+        device: 0,
+        w18: 0,
+        w19: 0,
+        w20: 0,
+        w21: 0,
+        w22: 0,
+        w23: 0,
+        w24: 0,
+        w25: 0,
+        w26: 0,
+        w27: 0,
+        w28: 0,
+        w29: 0,
+        w30: 0,
+        w31: 0,
+    };
+    match AnvilBundle::statx(
+        fd,
+        in "".as_bytes(),
+        AT_EMPTY_PATH,
+        STATX_TYPE_MODE_UID_INODE,
+        inout st
+    ) {
+        Result::Ok((0, _)) => {
+            if st.mask & STATX_TYPE_MODE_UID_INODE == STATX_TYPE_MODE_UID_INODE
+                && st.mode == PRIVATE_DIRECTORY_MODE
+                && st.uid == AnvilBundle::geteuid()
+            {
+                Option::Some(Identity { dev: st.device, ino: st.inode })
+            } else {
+                Option::None
+            }
+        },
+        _ => Option::None,
+    }
+}
+
+fn matches_path(in workspace: Str, identity: Identity) -> bool eff [Ffi[StdFs], Ffi[AnvilBundle]] {
+    let mut error: u64 = 0;
+    let current = os_open_nofollow(in workspace.as_bytes(), inout error);
+    if current < 0 {
+        return false;
+    }
+    let actual = private_identity(current);
+    os_close(current);
+    match actual {
+        Option::Some(actual) => actual.ino == identity.ino && actual.dev == identity.dev,
+        Option::None => false,
+    }
+}
+
+/// Lock the workspace inode itself. Recheck the path after locking so an
+/// old descriptor cannot authorize actions on a newly reserved directory.
+pub fn lock(in workspace: Str) -> Option[i32] eff [Ffi[StdFs], Ffi[AnvilBundle]] {
+    let mut error: u64 = 0;
+    let fd = os_open_nofollow(in workspace.as_bytes(), inout error);
+    if fd < 0 {
+        return Option::None;
+    }
+    if let Option::Some(identity) = private_identity(fd) {
+        let (status, _) = AnvilBundle::flock(fd, LOCK_EXCLUSIVE_NONBLOCK);
+        if status == 0 && matches_path(in workspace, identity) {
+            return Option::Some(fd);
+        }
+    }
+    os_close(fd);
+    Option::None
+}
+
+fn marker(in workspace: Str, in leaf: Str) -> String {
+    let mut path = String::new();
+    path.push_str(in workspace);
+    path.push_str(in leaf);
+    path
+}
+
+fn read_lease(in path: Str) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        let opened = read_nofollow_limit(in path.as_bytes(), POD_LEASE_LIMIT);
+        if opened.id.regular
+            && opened.id.size < POD_LEASE_LIMIT
+            && opened.id.size == opened.bytes.len()
+        {
+            Option::Some(opened.bytes)
+        } else {
+            Option::None
+        }
+    } with {
+        return lease => lease,
+        raise(_, _) => Option::None,
+    }
+}
+
+fn lease_fields(in lease: Slice[u8]) -> Option[(u64, u64)] {
+    let project_end = match lease.find_byte(NEWLINE) {
+        Option::Some(end) => end,
+        Option::None => return Option::None,
+    };
+    let owner_start = wrapping_add(project_end, 1);
+    match lease[owner_start..lease.len()].find_byte(NEWLINE) {
+        Option::Some(length) => Option::Some((project_end, wrapping_add(owner_start, length))),
+        Option::None => Option::None,
+    }
+}
+
+pub fn activate(
+    in workspace: Str,
+    in expected: Str,
+    in cgroup_root: Str
+) -> bool eff [Ffi[StdFs], Fail[IoError]] {
+    let pending = marker(in workspace, in POD_PENDING_LEASE_FILE);
+    if let Option::Some(lease) = read_lease(in pending.as_str()) {
+        let bytes = lease.as_slice();
+        if let Option::Some((project_end, owner_end)) = lease_fields(in bytes) {
+            let token = bytes[wrapping_add(project_end, 1)..owner_end];
+            if token.eq(in expected.as_bytes())
+                && bytes[wrapping_add(owner_end, 1)..bytes.len()].eq(in cgroup_root.as_bytes())
+            {
+                if let Option::Some(owner) = read_owner(in token) {
+                    if !owner_exited(owner) {
+                        // Only a supervisor that took the kernel lock can publish
+                        // a lease. Older supervisors never produce this marker.
+                        let active = marker(in workspace, in POD_LEASE_FILE);
+                        rename(in pending.as_str(), in active.as_str());
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+fn is_abandoned(in workspace: Str, in tag: Str, in cgroup_root: Str) -> bool eff [Ffi[StdFs]] {
+    let active = marker(in workspace, in POD_LEASE_FILE);
+    if let Option::Some(lease) = read_lease(in active.as_str()) {
+        let bytes = lease.as_slice();
+        if let Option::Some((project_end, owner_end)) = lease_fields(in bytes) {
+            if bytes[0..project_end].eq(in tag.as_bytes())
+                && bytes[wrapping_add(owner_end, 1)..bytes.len()].eq(in cgroup_root.as_bytes())
+            {
+                if let Option::Some(owner) = read_owner(
+                    in bytes[wrapping_add(project_end, 1)..owner_end]
+                ) {
+                    return owner_exited(owner);
+                }
+            }
+        }
+    }
+    false
+}
+
+fn remove_locked(
+    in workspace: Str,
+    in cgroup_root: Str
+) -> bool eff [Ffi[StdFs], Ffi[AnvilBundle]] {
+    if cgroup_root.as_bytes().len() != 0 && !recover(in cgroup_root, in workspace) {
+        return false;
+    }
+    handle Fail[IoError] in {
+        let root = workspace.as_bytes();
+        let entries = list_dir_path(in root);
+        let lease_name = POD_LEASE_FILE.as_bytes();
+        let mut lease: Option[String] = Option::None;
+        for index in 0..entry_count(in entries) {
+            let path = entry_join(in root, in entries, index);
+            let path = match String::from_utf8(in path.as_slice()) {
+                Option::Some(path) => path,
+                Option::None => return Fail::raise(IoError { kind: other(), os: 0 }),
+            };
+            let start = entry_start(in entries, index);
+            let end = entry_end(in entries, index);
+            if entries.bytes[start..end].eq(in lease_name[1..lease_name.len()]) {
+                lease = Option::Some(path);
+            } else if entry_kind(in entries, index) == kind_dir() {
+                remove_workspace(in path.as_str());
+            } else {
+                remove_file(in path.as_str());
+            }
+        }
+        // Record ownership until every payload entry has been removed. If
+        // removal fails partway through, a later sweep can recognize the lease.
+        if let Option::Some(path) = lease {
+            remove_file(in path.as_str());
+        }
+        remove_dir(in workspace);
+        true
+    } with {
+        return removed => removed,
+        raise(_, _) => false,
+    }
+}
+
+pub fn cleanup(in workspace: Str, in cgroup_root: Str) -> bool eff [Ffi[StdFs], Ffi[AnvilBundle]] {
+    match lock(in workspace) {
+        Option::Some(fd) => {
+            let removed = remove_locked(in workspace, in cgroup_root);
+            os_close(fd);
+            removed
+        },
+        Option::None => false,
+    }
+}
+
+fn reap_one(
+    in workspace: Str,
+    in tag: Str,
+    in cgroup_root: Str
+) -> bool eff [Ffi[StdFs], Ffi[AnvilBundle]] {
+    if !is_abandoned(in workspace, in tag, in cgroup_root) {
+        return true;
+    }
+    let fd = match lock(in workspace) {
+        Option::Some(fd) => fd,
+        Option::None => return true,
+    };
+    let removed = !is_abandoned(in workspace, in tag, in cgroup_root)
+        || remove_locked(in workspace, in cgroup_root);
+    os_close(fd);
+    removed
+}
+
+pub fn reclaim(
+    in project: Str,
+    in cgroup_root: Str
+) -> bool eff [Ffi[StdFs], Ffi[AnvilBundle], Fail[IoError]] {
+    if AnvilBundle::geteuid() == 0 {
+        return false;
+    }
+    let scope = local_scope(in project);
+    if scope.tag.as_bytes().len() == 0 {
+        return false;
+    }
+    let root = POD_WORKSPACE_ROOT.as_bytes();
+    let entries = list_dir_path(in root);
+    let mut removed = true;
+    for index in 0..entry_count(in entries) {
+        let start = entry_start(in entries, index);
+        let end = entry_end(in entries, index);
+        if entry_kind(in entries, index) != kind_dir()
+            || !valid_suite(in entries.bytes[start..end])
+        {
+            continue;
+        }
+        let path = entry_join(in root, in entries, index);
+        if let Option::Some(path) = String::from_utf8(in path.as_slice()) {
+            removed = reap_one(in path.as_str(), in scope.tag.as_str(), in cgroup_root) && removed;
+        }
+    }
+    removed
+}

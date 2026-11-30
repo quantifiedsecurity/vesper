@@ -1,0 +1,152 @@
+use @vesper-std/env::{arg, arg_count};
+use @vesper-std/fmt::text::{parse_u64_str};
+use @vesper-std/fs::{IoError, canonicalize, write_stdout};
+use self::report::{SuiteResult};
+use self::suite::{project_plan};
+
+pub const SELECT_SHARD_FLAG: Str = "--select-shard";
+const ORDINAL_ARG: u64 = 2;
+const COUNT_ARG: u64 = 3;
+const FIRST_PROJECT_ARG: u64 = 4;
+const PATH_SEPARATOR: u8 = 0;
+
+struct ProjectWeight {
+    path: String,
+    weight: u64,
+}
+
+fn number(index: u64) -> u64 eff [Ffi[StdEnv]] {
+    match arg(index) {
+        Option::Some(value) => match parse_u64_str(in value.as_str()) {
+            Result::Ok(number) => number,
+            Result::Err(_) => 0,
+        },
+        Option::None => 0,
+    }
+}
+
+fn preceding_path(in left: Slice[u8], in right: Slice[u8]) -> bool {
+    let limit = if left.len() < right.len() {
+        left.len()
+    } else {
+        right.len()
+    };
+    for index in 0..limit {
+        let a = left.try_get(index).unwrap_or(0);
+        let b = right.try_get(index).unwrap_or(0);
+        if a != b {
+            return a < b;
+        }
+    }
+    left.len() < right.len()
+}
+
+fn next_project(
+    in projects: ChunkSeq[ProjectWeight],
+    in assigned: ChunkSeq[bool]
+) -> (u64, u64, String) {
+    let mut next = projects.len();
+    let mut weight: u64 = 0;
+    let mut path = String::new();
+    let mut index: u64 = 0;
+    for candidate in projects {
+        if assigned.try_get(index) == Option::Some(false)
+            && (next == projects.len()
+                || candidate.weight > weight
+                || (candidate.weight == weight
+                    && preceding_path(in candidate.path.as_bytes(), in path.as_bytes())))
+        {
+            next = index;
+            weight = candidate.weight;
+            replace(inout path, String::new());
+            path.push_str(in candidate.path.as_str());
+        }
+        index = wrapping_add(index, 1);
+    }
+    (next, weight, path)
+}
+
+fn lightest(in weights: ChunkSeq[u64]) -> u64 {
+    let mut shard: u64 = 0;
+    let mut weight = weights.try_get(0).unwrap_or(0);
+    for index in 1..weights.len() {
+        let candidate = weights.try_get(index).unwrap_or(0);
+        if candidate < weight {
+            shard = index;
+            weight = candidate;
+        }
+    }
+    shard
+}
+
+fn selected_paths(in projects: ChunkSeq[ProjectWeight], ordinal: u64, count: u64) -> ChunkSeq[u8] {
+    let width = if count < projects.len() {
+        count
+    } else {
+        projects.len()
+    };
+    let mut result = ChunkSeq::new[u8]();
+    if ordinal > width {
+        return result;
+    }
+    let mut weights = ChunkSeq::new[u64]();
+    weights.resize(width, 0);
+    let mut assigned = ChunkSeq::new[bool]();
+    assigned.resize(projects.len(), false);
+    for _ in 0..projects.len() {
+        let (next, weight, path) = next_project(in projects, in assigned);
+        let shard = lightest(in weights);
+        assigned.try_set(next, true);
+        let load = weights.try_get(shard).unwrap_or(0);
+        weights.try_set(shard, wrapping_add(load, weight));
+        if wrapping_add(shard, 1) == ordinal {
+            result.extend(in path.as_bytes());
+            result.push(PATH_SEPARATOR);
+        }
+    }
+    result
+}
+
+pub fn print_shard() -> SuiteResult eff [Ffi[StdEnv], Ffi[StdFs], Fail[IoError]] {
+    let ordinal = number(ORDINAL_ARG);
+    let count = number(COUNT_ARG);
+    if ordinal == 0 || ordinal > count || arg_count() <= FIRST_PROJECT_ARG {
+        return SuiteResult::InvalidShard;
+    }
+    let mut projects = ChunkSeq::new[ProjectWeight]();
+    for index in FIRST_PROJECT_ARG..arg_count() {
+        let raw = match arg(index) {
+            Option::Some(path) => path,
+            Option::None => {
+                return SuiteResult::InvalidShard;
+            },
+        };
+        let canonical = canonicalize(in raw.as_str());
+        let path = match String::from_utf8(in canonical.as_slice()) {
+            Option::Some(path) => path,
+            Option::None => {
+                return SuiteResult::InvalidShard;
+            },
+        };
+        let mut duplicate = false;
+        for project in projects {
+            if path.as_bytes().eq(in project.path.as_bytes()) {
+                duplicate = true;
+                break;
+            }
+        }
+        if duplicate {
+            continue;
+        }
+        let plan = match project_plan(in path.as_str()) {
+            Result::Ok(plan) => plan,
+            Result::Err(error) => {
+                return error;
+            },
+        };
+        projects.push(ProjectWeight { path: path, weight: widen_u64(plan.resources.memory_mib()) });
+    }
+    let paths = selected_paths(in projects, ordinal, count);
+    write_stdout(in paths.as_slice());
+    SuiteResult::AllPassed
+}

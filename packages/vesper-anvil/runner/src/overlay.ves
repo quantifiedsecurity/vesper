@@ -1,5 +1,6 @@
 use self::filesystem::{FS_INPUTS};
 use @vesper-test/anvil::{CapabilitySet, NetworkPolicy, capability_set, verify_capability_isolation};
+use @vesper-test/anvil::manifest::{HARDWARE_PMU_FIELD, REQUIRE_KVM_FIELD, REQUIRE_PMU_FIELD};
 use @vesper-std/toml::{Doc, parse};
 
 const CONSUMER_NAME: Str = "@vesper-test/anvil-consumer";
@@ -150,6 +151,55 @@ fn read_ceiling(in doc: Doc, field: u32) -> Option[CapabilitySet] {
     Option::Some(capabilities)
 }
 
+pub fn inline_configuration(in source: Str) -> Result[bool, OverlayError] {
+    let doc = parse(in source.as_bytes());
+    let root = match doc.root_id() {
+        Option::Some(root) => root,
+        Option::None => return Result::Err(OverlayError::InvalidProductionManifest),
+    };
+    let fields = match doc.table_fields(root) {
+        Option::Some(fields) => fields,
+        Option::None => return Result::Err(OverlayError::InvalidProductionManifest),
+    };
+    let mut configured = false;
+    for field in fields {
+        let name = field.name.as_slice();
+        if name.eq(in "dev-dependencies".as_bytes())
+            || name.eq(in "test-sandbox".as_bytes())
+            || name.eq(in "test-containers".as_bytes())
+            || name.eq(in "test-artifacts".as_bytes())
+        {
+            if !doc.is_table(field.value) {
+                return Result::Err(OverlayError::InvalidTestManifest);
+            }
+            configured = true;
+        }
+    }
+    Result::Ok(configured)
+}
+
+fn supported_sandbox(in doc: Doc, sandbox: u32) -> bool {
+    let fields = match doc.table_fields(sandbox) {
+        Option::Some(values) => values,
+        Option::None => return false,
+    };
+    for field in fields {
+        let name = field.name.as_slice();
+        if !same(in name, in TEST_CEILING)
+            && !same(in name, in "ci_missing_service")
+            && !same(in name, in "network_policy")
+            && !same(in name, in "scratch_quota_mib")
+            && !same(in name, in HARDWARE_PMU_FIELD)
+            && !same(in name, in REQUIRE_KVM_FIELD)
+            && !same(in name, in REQUIRE_PMU_FIELD)
+            && !same(in name, in FS_INPUTS)
+        {
+            return false;
+        }
+    }
+    true
+}
+
 pub fn configured_test_ceiling(
     in source: Slice[u8]
 ) -> Result[Option[CapabilitySet], OverlayError] {
@@ -166,7 +216,7 @@ pub fn configured_test_ceiling(
             return Result::Ok(Option::None);
         },
     };
-    if !doc.is_table(sandbox) {
+    if !supported_sandbox(in doc, sandbox) {
         return Result::Err(OverlayError::InvalidTestManifest);
     }
     match doc.field(sandbox, in TEST_CEILING) {
@@ -223,22 +273,8 @@ fn ceiling(
     put(inout out, in "capability_ceiling = ");
     match config.field(root, in "test-sandbox") {
         Option::Some(sandbox) => {
-            let fields = match config.table_fields(sandbox) {
-                Option::Some(values) => values,
-                Option::None => {
-                    return false;
-                },
-            };
-            for field in fields {
-                let name = field.name.as_slice();
-                if !same(in name, in TEST_CEILING)
-                    && !same(in name, in "ci_missing_service")
-                    && !same(in name, in "network_policy")
-                    && !same(in name, in "scratch_quota_mib")
-                    && !same(in name, in FS_INPUTS)
-                {
-                    return false;
-                }
+            if !supported_sandbox(in config, sandbox) {
+                return false;
             }
             match config.field(sandbox, in TEST_CEILING) {
                 Option::Some(id) => {
@@ -357,7 +393,8 @@ fn dev_dependencies(
 // directly inside the project. Dev paths in Anvil.toml are project-relative.
 pub fn consumer_manifest(
     in production: Slice[u8],
-    in overlay: Slice[u8]
+    in settings: Slice[u8],
+    inline_config: bool
 ) -> Result[ChunkSeq[u8], OverlayError] {
     let prod = parse(in production);
     let root = match prod.root_id() {
@@ -390,27 +427,27 @@ pub fn consumer_manifest(
             return Result::Err(OverlayError::InvalidProductionManifest);
         },
     };
-    let config = parse(in overlay);
+    let config = parse(in settings);
     let cfg = match config.root_id() {
         Option::Some(id) => id,
         Option::None => {
             return Result::Err(OverlayError::InvalidTestManifest);
         },
     };
-    let tables = match config.table_fields(cfg) {
-        Option::Some(values) => values,
-        Option::None => {
-            return Result::Err(OverlayError::InvalidTestManifest);
-        },
-    };
-    for table in tables {
-        let name = table.name.as_slice();
-        if !same(in name, in "dev-dependencies")
-            && !same(in name, in "test-sandbox")
-            && !same(in name, in "test-containers")
-            && !same(in name, in "test-artifacts")
-        {
-            return Result::Err(OverlayError::InvalidTestManifest);
+    if !inline_config {
+        let tables = match config.table_fields(cfg) {
+            Option::Some(values) => values,
+            Option::None => return Result::Err(OverlayError::InvalidTestManifest),
+        };
+        for table in tables {
+            let name = table.name.as_slice();
+            if !same(in name, in "dev-dependencies")
+                && !same(in name, in "test-sandbox")
+                && !same(in name, in "test-containers")
+                && !same(in name, in "test-artifacts")
+            {
+                return Result::Err(OverlayError::InvalidTestManifest);
+            }
         }
     }
     let mut out = ChunkSeq::new[u8]();
@@ -452,7 +489,7 @@ test {
 
     fn test_owned_package_cannot_be_replaced_by_development_dependency() -> bool {
         let test_config = "[dev-dependencies]\n'@vesper-test/library' = { version = '^0.1', path = '../other' }\n";
-        match consumer_manifest(in LIBRARY.as_bytes(), in test_config.as_bytes()) {
+        match consumer_manifest(in LIBRARY.as_bytes(), in test_config.as_bytes(), false) {
             Result::Err(OverlayError::InvalidDevelopmentDependency) => true,
             _ => false,
         }
@@ -460,8 +497,34 @@ test {
 
     fn test_unsupported_sandbox_constraint_is_rejected() -> bool {
         let test_config = "[test-sandbox]\nreuse_scope = 128\n";
-        match consumer_manifest(in LIBRARY.as_bytes(), in test_config.as_bytes()) {
-            Result::Err(OverlayError::InvalidTestCeiling) => true,
+        match (
+            consumer_manifest(in LIBRARY.as_bytes(), in test_config.as_bytes(), false),
+            configured_test_ceiling(in test_config.as_bytes())
+        ) {
+            (
+                Result::Err(OverlayError::InvalidTestCeiling),
+                Result::Err(OverlayError::InvalidTestManifest)
+            ) =>
+                true,
+            _ => false,
+        }
+    }
+
+    fn test_inline_settings_generate_the_same_loose_consumer_as_overlay() -> bool {
+        let config = "[test-sandbox]\ntest_capability_ceiling = ['Fail', 'Alloc']\n[dev-dependencies]\n'@vesper-test/dev' = { version = '^0.1', path = '../dev' }\n";
+        let mut inline_source = ChunkSeq::new[u8]();
+        inline_source.extend(in LIBRARY.as_bytes());
+        inline_source.extend(
+            in "[dependencies]\n'@vesper-test/prod' = { version = '^0.1', path = '../prod' }\n"
+                .as_bytes()
+        );
+        inline_source.extend(in config.as_bytes());
+        match (
+            consumer_manifest(in LIBRARY.as_bytes(), in config.as_bytes(), false),
+            consumer_manifest(in inline_source.as_slice(), in inline_source.as_slice(), true)
+        ) {
+            (Result::Ok(overlay), Result::Ok(inline)) =>
+                overlay.as_slice().eq(in inline.as_slice()),
             _ => false,
         }
     }

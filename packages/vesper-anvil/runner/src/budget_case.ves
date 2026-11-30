@@ -1,0 +1,262 @@
+use @vesper-std/env::{arg, arg_count, var};
+use @vesper-std/fmt::text::{parse_u64_str};
+use @vesper-std/fs::{
+    IoError, kind_file, read_nofollow_limit, remove_dir_all, symlink_metadata, write, write_stderr
+};
+use @vesper-std/process::{ProcCommand, arg as process_arg, command, release, spawn, wait};
+use @vesper-std/toml::{put_u64};
+use @vesper-test/anvil::{
+    ALLOCATION_CASE_FLAG, MAX_STACK_BYTES, STACK_CASE_FLAG, STACK_CASE_PREFIX_ARGS
+};
+use @vesper-test/anvil::artifact::{COMPILER_BINDING};
+use @vesper-test/blackbox::{CommandSpec, add_arg, absolute_path};
+use @vesper-test/blackbox::scratch::{reserve_directory};
+use self::stack_entry::{symbol};
+use self::allocation_case::{verify as verify_allocation};
+
+const ENTRY_ARG: u64 = 2;
+const BUDGET_ARG: u64 = 3;
+const TEST_ARG: u64 = 4;
+const PACKAGE_ARG: u64 = 5;
+const STACK_ERROR: Str = "Anvil native stack verification failed\n";
+const ENTRY_ERROR: Str = "Anvil could not identify a unique native entry for the selected test\n";
+const HIR_LIMIT_BYTES: u64 = 16777216;
+pub const STACK_ENTRY_MARKER_PREFIX: Str = "@";
+
+enum Ascii: _ {
+    Zero = 48,
+    Nine = 57,
+    UpperA = 65,
+    UpperZ = 90,
+    Underscore = 95,
+    LowerA = 97,
+    LowerZ = 122,
+}
+
+pub struct CaseBudgets {
+    pub entry: String,
+    pub stack_bytes: u64,
+    pub zero_alloc: bool,
+}
+
+pub fn prepend(
+    inout spec: CommandSpec,
+    in stack: Option[CaseBudgets]
+) -> bool eff [Ffi[StdProcess]] {
+    match stack {
+        Option::None => true,
+        Option::Some(case) => {
+            let flag = if case.zero_alloc {
+                ALLOCATION_CASE_FLAG
+            } else {
+                STACK_CASE_FLAG
+            };
+            let mut digits = ChunkSeq::new[u8]();
+            put_u64(inout digits, case.stack_bytes);
+            match String::from_utf8(in digits.as_slice()) {
+                Option::Some(text) =>
+                    add_arg(inout spec, in flag) == Result::Ok(())
+                        && add_arg(inout spec, in case.entry.as_str()) == Result::Ok(())
+                        && add_arg(inout spec, in text.as_str()) == Result::Ok(()),
+                Option::None => false,
+            }
+        },
+    }
+}
+
+fn identifier(in name: Slice[u8]) -> bool {
+    // The names admitted by fresh discovery are identifiers. Check the exact
+    // bytes again before writing a JSON member name in the internal command.
+    for byte in name {
+        if !(byte >= Ascii::LowerA && byte <= Ascii::LowerZ
+            || byte >= Ascii::UpperA && byte <= Ascii::UpperZ
+            || byte >= Ascii::Zero && byte <= Ascii::Nine
+            || byte == Ascii::Underscore)
+        {
+            return false;
+        }
+    }
+    name.len() != 0
+}
+
+fn child_status(sink spec: ProcCommand) -> i64 eff [Ffi[StdProcess]] {
+    match spawn(sink spec) {
+        Result::Err(_) => 1,
+        Result::Ok(child) => {
+            let mut child = child;
+            let result = wait(inout child);
+            release(sink child);
+            match result {
+                Result::Ok(status) => if status.exited {
+                    widen_i64(status.code)
+                } else {
+                    1
+                },
+                Result::Err(_) => 1,
+            }
+        },
+    }
+}
+
+fn resolve_entry(
+    in compiler: Str,
+    in package: Str,
+    in entry: Slice[u8],
+    in scratch: Str
+) -> Option[String] eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let prefix = STACK_ENTRY_MARKER_PREFIX.as_bytes();
+    if entry.len() < prefix.len() || !entry[0..prefix.len()].eq(in prefix) {
+        return String::from_utf8(in entry);
+    }
+    let marker = entry[prefix.len()..entry.len()];
+    if !identifier(in marker) {
+        return Option::None;
+    }
+    let mut hir = String::new();
+    hir.push_str(in scratch);
+    hir.push_str(in "/hir.json");
+    let mut cmd = command(in compiler);
+    process_arg(inout cmd, in "emit");
+    process_arg(inout cmd, in package);
+    for token in ["--emit", "hir", "-o"] {
+        process_arg(inout cmd, in token);
+    }
+    process_arg(inout cmd, in hir.as_str());
+    if child_status(sink cmd) != 0 {
+        return Option::None;
+    }
+    let opened = read_nofollow_limit(in hir.as_bytes(), wrapping_add(HIR_LIMIT_BYTES, 1));
+    if !opened.id.regular
+        || opened.id.size > HIR_LIMIT_BYTES
+        || opened.bytes.len() > HIR_LIMIT_BYTES
+    {
+        return Option::None;
+    }
+    symbol(in opened.bytes.as_slice(), in marker)
+}
+
+fn verified(
+    in compiler: Str,
+    in package: Str,
+    in entry: Str,
+    bytes: u64,
+    in scratch: Str
+) -> bool eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let mut policy = String::new();
+    policy.push_str(in scratch);
+    policy.push_str(in "/policy.json");
+    let mut object = String::new();
+    object.push_str(in scratch);
+    object.push_str(in "/case.o");
+    let mut json = ChunkSeq::new[u8]();
+    json.extend(in "{\"schema\":\"vesper.native-verifiers/1\",\"stack\":{\"roots\":{\"".as_bytes());
+    json.extend(in entry.as_bytes());
+    json.extend(in "\":".as_bytes());
+    put_u64(inout json, bytes);
+    json.extend(in "}}}\n".as_bytes());
+    write(in policy.as_str(), in json.as_slice());
+    let mut cmd = command(in compiler);
+    process_arg(inout cmd, in "emit");
+    process_arg(inout cmd, in package);
+    process_arg(inout cmd, in "--entry");
+    process_arg(inout cmd, in entry);
+    for token in ["--emit", "object", "--verify-stack", "--verify-policy"] {
+        process_arg(inout cmd, in token);
+    }
+    process_arg(inout cmd, in policy.as_str());
+    process_arg(inout cmd, in "-o");
+    process_arg(inout cmd, in object.as_str());
+    child_status(sink cmd) == 0 && symlink_metadata(in object.as_str()).kind == kind_file()
+}
+
+pub fn run_case(
+    zero_alloc: bool
+) -> i64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let (compiler, temp, entry, requested, verb, package) = match (
+        var(in COMPILER_BINDING),
+        var(in "TMPDIR"),
+        arg(ENTRY_ARG),
+        arg(BUDGET_ARG),
+        arg(TEST_ARG),
+        arg(PACKAGE_ARG)
+    ) {
+        (
+            Option::Some(c),
+            Option::Some(t),
+            Option::Some(e),
+            Option::Some(b),
+            Option::Some(v),
+            Option::Some(p)
+        ) =>
+            (c, t, e, b, v, p),
+        _ => return 1,
+    };
+    let bytes = match parse_u64_str(in requested.as_str()) {
+        Result::Ok(bytes) => bytes,
+        Result::Err(_) => return 1,
+    };
+    if (bytes == 0 && !zero_alloc)
+        || bytes > MAX_STACK_BYTES
+        || !verb.as_bytes().eq(in "test".as_bytes())
+        || !absolute_path(in compiler.as_bytes())
+        || !absolute_path(in temp.as_bytes())
+    {
+        return 1;
+    }
+    let scratch = match reserve_directory(in temp.as_bytes(), in ".anvil-stack-") {
+        Option::Some(scratch) => scratch,
+        Option::None => return 1,
+    };
+    let accepted = handle Fail[IoError] in {
+        let resolved = resolve_entry(
+            in compiler.as_str(),
+            in package.as_str(),
+            in entry.as_bytes(),
+            in scratch.as_str()
+        );
+        match resolved {
+            Option::Some(name) => {
+                if !identifier(in name.as_bytes()) {
+                    false
+                } else if bytes != 0
+                    && !verified(
+                        in compiler.as_str(),
+                        in package.as_str(),
+                        in name.as_str(),
+                        bytes,
+                        in scratch.as_str()
+                    )
+                {
+                    write_stderr(in STACK_ERROR.as_bytes());
+                    false
+                } else {
+                    !zero_alloc
+                        || verify_allocation(
+                            in compiler.as_str(),
+                            in package.as_str(),
+                            in name.as_str(),
+                            in scratch.as_str()
+                        )
+                }
+            },
+            Option::None => {
+                write_stderr(in ENTRY_ERROR.as_bytes());
+                false
+            },
+        }
+    } with {
+        return accepted => accepted,
+        raise(_, _) => false,
+    };
+    remove_dir_all(in scratch.as_str());
+    if !accepted {
+        return 1;
+    }
+    let mut test = command(in compiler.as_str());
+    for index in wrapping_add(1, STACK_CASE_PREFIX_ARGS)..arg_count() {
+        if let Option::Some(value) = arg(index) {
+            process_arg(inout test, in value.as_str());
+        }
+    }
+    child_status(sink test)
+}

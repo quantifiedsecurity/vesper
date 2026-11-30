@@ -5,12 +5,17 @@ use self::{
 };
 
 const MAX_MEMORY_MIB: i64 = 4294967295;
+pub const HARDWARE_PMU_FIELD: Str = "hardware_pmu";
+pub const REQUIRE_KVM_FIELD: Str = "require_kvm";
+pub const REQUIRE_PMU_FIELD: Str = "require_pmu";
 
 pub copy struct ManifestPlan {
     pub resources: IntegrationPlan,
     pub service_count: u64,
     pub scratch_quota_mib: u32,
     pub missing_service: MissingServicePolicy,
+    pub requires_kvm: bool,
+    pub requires_pmu: bool,
 }
 
 pub copy enum ManifestError {
@@ -18,6 +23,9 @@ pub copy enum ManifestError {
     InvalidSandbox,
     InvalidMissingPolicy,
     InvalidScratchQuota,
+    InvalidHardwarePmu,
+    InvalidKvmRequirement,
+    InvalidPmuRequirement,
     ScratchMemoryOverflow,
     InvalidServices,
     InvalidProductionCeiling,
@@ -52,7 +60,34 @@ pub fn plan_manifest(
             return Result::Err(error);
         },
     };
-    let mut resources = plan(network, hardware_pmu);
+    let declared_pmu = match sandbox_flag(
+        in doc,
+        root,
+        in HARDWARE_PMU_FIELD,
+        ManifestError::InvalidHardwarePmu
+    ) {
+        Result::Ok(enabled) => enabled,
+        Result::Err(error) => return Result::Err(error),
+    };
+    let requires_kvm = match sandbox_flag(
+        in doc,
+        root,
+        in REQUIRE_KVM_FIELD,
+        ManifestError::InvalidKvmRequirement
+    ) {
+        Result::Ok(enabled) => enabled,
+        Result::Err(error) => return Result::Err(error),
+    };
+    let requires_pmu = match sandbox_flag(
+        in doc,
+        root,
+        in REQUIRE_PMU_FIELD,
+        ManifestError::InvalidPmuRequirement
+    ) {
+        Result::Ok(enabled) => enabled,
+        Result::Err(error) => return Result::Err(error),
+    };
+    let mut resources = plan(network, hardware_pmu || declared_pmu || requires_kvm || requires_pmu);
     if resources.reserve_memory(quota) != Result::Ok(()) {
         return Result::Err(ManifestError::ScratchMemoryOverflow);
     }
@@ -81,8 +116,29 @@ pub fn plan_manifest(
         resources: resources,
         service_count: service_count,
         scratch_quota_mib: quota,
-        missing_service: missing
+        missing_service: missing,
+        requires_kvm: requires_kvm,
+        requires_pmu: requires_pmu
     })
+}
+
+fn sandbox_flag(
+    in doc: Doc,
+    root: u32,
+    in key: Str,
+    invalid: ManifestError
+) -> Result[bool, ManifestError] {
+    let sandbox = match doc.field(root, in "test-sandbox") {
+        Option::Some(id) => id,
+        Option::None => return Result::Ok(false),
+    };
+    match doc.field(sandbox, in key) {
+        Option::Some(field) => match doc.boolean(field) {
+            Option::Some(enabled) => Result::Ok(enabled),
+            Option::None => Result::Err(invalid),
+        },
+        Option::None => Result::Ok(false),
+    }
 }
 
 // Read only the explicit production ceiling, even when a sandbox grants
@@ -229,10 +285,11 @@ test {
     fn test_manifest_reserves_all_services() -> bool {
         let source = "[package]\nname = 'library'\n[test-sandbox]\nci_missing_service = 'skip_local'\n[test-containers.one]\noci_image = 'org/one@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef'\nmemory_limit_mib = 32\n[test-containers.two]\noci_image = 'org/two@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef'\nmemory_limit_mib = 64\n";
         match plan_manifest(in source.as_bytes(), NetworkPolicy::IsolatedNetwork, false) {
-            Result::Ok(receipt) => receipt.service_count == 2
-                && receipt.resources.memory_mib() == 352
-                && receipt.resources.cache_eligible()
-                && receipt.missing_service == MissingServicePolicy::ReportUnsupported,
+            Result::Ok(receipt) =>
+                receipt.service_count == 2
+                    && receipt.resources.memory_mib() == 352
+                    && receipt.resources.cache_eligible()
+                    && receipt.missing_service == MissingServicePolicy::ReportUnsupported,
             Result::Err(_) => false,
         }
     }
@@ -241,6 +298,22 @@ test {
         let source = "[test-containers.service]\noci_image = 'org/service:latest'\nmemory_limit_mib = 64\n";
         plan_manifest(in source.as_bytes(), NetworkPolicy::HostLoopback, false)
             == Result::Err(ManifestError::ServiceConfig(0, ConfigError::UnpinnedImage))
+    }
+
+    // @case enabled("[test-sandbox]\nhardware_pmu = true", false, false)
+    // @case disabled("[test-sandbox]\nhardware_pmu = false", false, true)
+    // @case caller_requires_pmu("[test-sandbox]\nhardware_pmu = false", true, false)
+    // @case kvm("[test-sandbox]\nrequire_kvm = true", false, false)
+    // @case pmu_required("[test-sandbox]\nrequire_pmu = true", false, false)
+    fn test_host_hardware_cache_policy(
+        in source: Str,
+        caller_pmu: bool,
+        cache_eligible: bool
+    ) -> bool {
+        match plan_manifest(in source.as_bytes(), NetworkPolicy::IsolatedNetwork, caller_pmu) {
+            Result::Ok(receipt) => receipt.resources.cache_eligible() == cache_eligible,
+            Result::Err(_) => false,
+        }
     }
 
     fn test_sandbox_capabilities_do_not_enter_published_ceiling() -> bool {
@@ -266,8 +339,9 @@ test {
             NetworkPolicy::HostLoopback,
             false
         ) {
-            Result::Ok(receipt) => receipt.resources.memory_mib() == 256
-                && receipt.missing_service == MissingServicePolicy::FailClosed,
+            Result::Ok(receipt) =>
+                receipt.resources.memory_mib() == 256
+                    && receipt.missing_service == MissingServicePolicy::FailClosed,
             Result::Err(_) => false,
         }
     }

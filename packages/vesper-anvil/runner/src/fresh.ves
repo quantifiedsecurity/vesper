@@ -1,9 +1,10 @@
-use @vesper-test/anvil::{FRESH_CASE_PREFIX};
+use @vesper-std/fmt::{parse_u64};
+use @vesper-test/anvil::{FRESH_CASE_PREFIX, MAX_STACK_BYTES};
 use @vesper/front::diag::{diags_new};
 use @vesper/front::lex::{lex, token_end};
 use @vesper/front::kinds::{
     k_whitespace, k_comment, k_block_comment, k_fn, k_lower, k_l_paren, k_r_paren, k_l_bracket,
-    k_r_bracket, k_l_brace, k_r_brace, k_at, k_mod, k_semi, k_slash, k_eof
+    k_r_bracket, k_l_brace, k_r_brace, k_at, k_mod, k_semi, k_slash, k_eof, k_comma, k_eq, k_int
 };
 
 copy struct FreshToken {
@@ -155,6 +156,10 @@ pub struct FreshEntry {
     signature_start: u64,
     signature_end: u64,
     row: Option[Label],
+    pub timeout_ms: u64,
+    pub stack_limit: Option[u64],
+    pub resolve_stack_symbol: bool,
+    pub zero_alloc: bool,
 }
 
 pub struct FreshPlan {
@@ -163,6 +168,7 @@ pub struct FreshPlan {
 }
 
 pub const FILTER_ATTEMPTS: u64 = 64;
+pub const SUITE_TIMEOUT_MS: u64 = 120000;
 
 fn signature_end(in tokens: ChunkSeq[FreshToken], name_index: u64) -> Option[u64] {
     let params = wrapping_add(name_index, 1);
@@ -307,6 +313,10 @@ fn row_entry(in source: Slice[u8], in name: Slice[u8], row: Label) -> Option[Fre
                 signature_start: 0,
                 signature_end: 0,
                 row: Option::Some(row),
+                timeout_ms: SUITE_TIMEOUT_MS,
+                stack_limit: Option::None,
+                resolve_stack_symbol: false,
+                zero_alloc: false,
             }),
         Option::None => Option::None,
     }
@@ -323,7 +333,18 @@ pub fn wrap(in source: Slice[u8], in entry: FreshEntry, in filter: Str) -> Chunk
         staged.extend(in source[row.end..source.len()]);
         return staged;
     }
-    staged.extend(in source);
+    if entry.resolve_stack_symbol {
+        // This zero-width local lets the runner recover the compiler's exact
+        // name for the selected definition after package resolution.
+        let body = wrapping_add(entry.signature_end, 1);
+        staged.extend(in source[0..body]);
+        staged.extend(in " let ".as_bytes());
+        staged.extend(in filter.as_bytes());
+        staged.extend(in " = (); ".as_bytes());
+        staged.extend(in source[body..source.len()]);
+    } else {
+        staged.extend(in source);
+    }
     staged.extend(in "\ntest { fn ".as_bytes());
     staged.extend(in filter.as_bytes());
     staged.extend(in source[entry.signature_start..entry.signature_end]);
@@ -335,7 +356,7 @@ pub fn wrap(in source: Slice[u8], in entry: FreshEntry, in filter: Str) -> Chunk
 
 /// Discover ordinary nullary tests and named case rows in a loose source file.
 pub fn entries(in source: Slice[u8]) -> Option[FreshPlan] {
-    let found = match discover(in source, false) {
+    let found = match discover(in source, SourceKind::Loose) {
         Option::Some(found) => found,
         Option::None => {
             return Option::None;
@@ -350,11 +371,109 @@ pub fn entries(in source: Slice[u8]) -> Option[FreshPlan] {
     }
 }
 
-pub fn package_entries(in source: Slice[u8]) -> Option[ChunkSeq[FreshEntry]] {
-    discover(in source, true)
+pub fn package_entries(in source: Slice[u8], root_module: bool) -> Option[ChunkSeq[FreshEntry]] {
+    let kind = if root_module {
+        SourceKind::PackageRoot
+    } else {
+        SourceKind::PackageModule
+    };
+    discover(in source, kind)
 }
 
-fn discover(in source: Slice[u8], packaged: bool) -> Option[ChunkSeq[FreshEntry]] {
+copy enum SourceKind {
+    Loose,
+    PackageRoot,
+    PackageModule
+}
+
+// Only options with an execution path in the fresh runner are admitted.
+fn marker_options(
+    in source: Slice[u8],
+    in tokens: ChunkSeq[FreshToken],
+    index: u64
+) -> Option[(u64, u64, Option[u64], bool)] {
+    if at(in tokens, index).kind != k_l_paren() {
+        return Option::Some((index, SUITE_TIMEOUT_MS, Option::None, false));
+    }
+    let mut timeout: Option[u64] = Option::None;
+    let mut stack: Option[u64] = Option::None;
+    let mut allocation: Option[bool] = Option::None;
+    let mut cursor = wrapping_add(index, 1);
+    loop {
+        let key = at(in tokens, cursor);
+        if key.kind == k_r_paren() {
+            let deadline = match timeout {
+                Option::Some(ms) => ms,
+                Option::None => SUITE_TIMEOUT_MS,
+            };
+            return Option::Some(
+                (wrapping_add(cursor, 1), deadline, stack, allocation == Option::Some(true))
+            );
+        }
+        let value = at(in tokens, wrapping_add(cursor, 2));
+        if at(in tokens, wrapping_add(cursor, 1)).kind != k_eq() {
+            return Option::None;
+        }
+        let option = source[key.start..key.end];
+        let literal = source[value.start..value.end];
+        if option.eq(in "zero_alloc".as_bytes()) && allocation.is_none() {
+            if literal.eq(in "true".as_bytes()) {
+                allocation = Option::Some(true);
+            } else if literal.eq(in "false".as_bytes()) {
+                allocation = Option::Some(false);
+            } else {
+                return Option::None;
+            }
+        } else {
+            if value.kind != k_int() {
+                return Option::None;
+            }
+            let limit = match positive_integer(in literal) {
+                Option::Some(limit) => limit,
+                Option::None => return Option::None,
+            };
+            if option.eq(in "timeout_ms".as_bytes())
+                && timeout.is_none()
+                && limit <= SUITE_TIMEOUT_MS
+            {
+                timeout = Option::Some(limit);
+            } else if option.eq(in "max_stack".as_bytes())
+                && stack.is_none()
+                && limit <= MAX_STACK_BYTES
+            {
+                stack = Option::Some(limit);
+            } else {
+                return Option::None;
+            }
+        }
+        cursor = wrapping_add(cursor, 3);
+        let separator = at(in tokens, cursor).kind;
+        if separator == k_comma() {
+            cursor = wrapping_add(cursor, 1);
+        } else if separator != k_r_paren() {
+            return Option::None;
+        }
+    }
+}
+
+fn positive_integer(in literal: Slice[u8]) -> Option[u64] {
+    let mut digits = ChunkSeq::new[u8]();
+    for byte in literal {
+        if byte != RowByte::Underscore {
+            digits.push(byte);
+        }
+    }
+    match parse_u64(in digits.as_slice()) {
+        Result::Ok(limit) => if limit == 0 {
+            Option::None
+        } else {
+            Option::Some(limit)
+        },
+        Result::Err(_) => Option::None,
+    }
+}
+
+fn discover(in source: Slice[u8], kind: SourceKind) -> Option[ChunkSeq[FreshEntry]] {
     let tokens = match tokenize(in source) {
         Option::Some(tokens) => tokens,
         Option::None => {
@@ -365,6 +484,9 @@ fn discover(in source: Slice[u8], packaged: bool) -> Option[ChunkSeq[FreshEntry]
     let mut depth: u64 = 0;
     let mut test_block = false;
     let mut explicit_test = false;
+    let mut timeout_ms = SUITE_TIMEOUT_MS;
+    let mut stack_limit: Option[u64] = Option::None;
+    let mut zero_alloc = false;
     let mut labels = ChunkSeq::new[Label]();
     let mut skip_until: u64 = 0;
     for index in 0..tokens.len() {
@@ -408,12 +530,21 @@ fn discover(in source: Slice[u8], packaged: bool) -> Option[ChunkSeq[FreshEntry]
             if !declaration || explicit_test || labels.len() != 0 {
                 return Option::None;
             }
-            skip_until = wrapping_add(index, 2);
-            if after == k_l_paren() {
-                if at(in tokens, wrapping_add(index, 3)).kind != k_r_paren() {
+            match marker_options(in source, in tokens, wrapping_add(index, 2)) {
+                Option::Some((after_marker, requested_ms, stack, allocation)) => {
+                    if (stack.is_some() || allocation) && depth != 0
+                        || allocation && kind != SourceKind::Loose
+                    {
+                        return Option::None;
+                    }
+                    skip_until = after_marker;
+                    timeout_ms = requested_ms;
+                    stack_limit = stack;
+                    zero_alloc = allocation;
+                },
+                Option::None => {
                     return Option::None;
-                }
-                skip_until = wrapping_add(index, 4);
+                },
             }
             explicit_test = true;
             continue;
@@ -449,7 +580,7 @@ fn discover(in source: Slice[u8], packaged: bool) -> Option[ChunkSeq[FreshEntry]
         if depth == 0
             && next.kind == k_lower()
             && ((token.kind == k_mod()
-                && (after == k_l_brace() || (!packaged && after == k_semi())))
+                && (after == k_l_brace() || (kind == SourceKind::Loose && after == k_semi())))
                 || source[token.start..token.end].eq(in "macro".as_bytes()))
         {
             return Option::None;
@@ -502,12 +633,20 @@ fn discover(in source: Slice[u8], packaged: bool) -> Option[ChunkSeq[FreshEntry]
                             signature_start: next.end,
                             signature_end: end,
                             row: Option::None,
+                            timeout_ms: timeout_ms,
+                            stack_limit: stack_limit,
+                            resolve_stack_symbol: stack_limit.is_some()
+                                && kind == SourceKind::PackageModule,
+                            zero_alloc: zero_alloc,
                         }),
                     Option::None => {
                         return Option::None;
                     },
                 }
                 explicit_test = false;
+                timeout_ms = SUITE_TIMEOUT_MS;
+                stack_limit = Option::None;
+                zero_alloc = false;
             }
         }
         if token.kind == k_l_brace() {
@@ -551,6 +690,42 @@ test {
         let invalid = "test { fn test_broker(value: u64) -> u64 { value } }";
         let duplicate = "// @case same(1)\n@case(same(2))\nfn run_case(value: u64) -> bool { value == 1 }";
         rejects(in attributed) && rejects(in rows) && rejects(in invalid) && rejects(in duplicate)
+    }
+
+    fn test_explicit_timeout_accepts_vesper_digit_separators() -> bool {
+        let source = "@test(timeout_ms = 30_000) fn documented_case() -> bool { true }";
+        let invalid = "@test(timeout_ms = 120_001) fn too_long() -> bool { true }";
+        match entries(in source.as_bytes()) {
+            Option::Some(plan) => {
+                let mut cases = plan.entries;
+                match cases.pop() {
+                    Option::Some(entry) =>
+                        entry.timeout_ms == 30000 && cases.len() == 0 && rejects(in invalid),
+                    Option::None => false,
+                }
+            },
+            Option::None => false,
+        }
+    }
+
+    fn test_stack_and_deadline_options_keep_both_limits() -> bool {
+        let source = "@test(max_stack = 4_096, timeout_ms = 30_000,) fn bounded() -> bool { true }";
+        let duplicate = "@test(timeout_ms = 1, timeout_ms = 2) fn bounded() -> bool { true }";
+        let missing_comma = "@test(timeout_ms = 1 max_stack = 2) fn bounded() -> bool { true }";
+        match entries(in source.as_bytes()) {
+            Option::Some(plan) => {
+                let mut cases = plan.entries;
+                match cases.pop() {
+                    Option::Some(entry) =>
+                        entry.timeout_ms == 30000
+                            && entry.stack_limit == Option::Some(4096)
+                            && rejects(in duplicate)
+                            && rejects(in missing_comma),
+                    Option::None => false,
+                }
+            },
+            Option::None => false,
+        }
     }
 
     fn test_explicit_test_markers_require_an_attached_nullary_function() -> bool {

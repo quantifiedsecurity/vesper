@@ -524,6 +524,75 @@ def _automation_entry_points(h):
                 if words:
                     _absent(words[0].rsplit("/", 1)[-1], ["bash", "sh", "zsh", "ksh", "dash", "python", "python2", "python3"], location)
 
+def _interop_workflows_select_after_merge_gate(h):
+    condition = "github.event_name != 'pull_request' || steps.route.outputs.selected == 'true'"
+    for workflow, job, lane in [
+        ("flux-kafka.yml", "kafka", "kafka_kraft"),
+        ("ignis-vulkan.yml", "lavapipe", "lavapipe_vulkan"),
+        ("aura-gtk.yml", "gtk4-xvfb", "gtk4_headless"),
+    ]:
+        definition = h.workflow(workflow)
+        _equal(definition["on"]["pull_request"]["paths-ignore"], ["Cargo.lock"])
+        steps = definition["jobs"][job]["steps"]
+        gate = _unique([i for i, step in enumerate(steps) if step.get("uses") == "./.gate/.github/actions/merge-gate"])
+        captured = _unique([i for i, step in enumerate(steps) if step.get("run") == "aspect ci interop-changes"])
+        selected = _unique([i for i, step in enumerate(steps) if step.get("id") == "route"])
+        _lower(gate, captured)
+        _lower(captured, selected)
+        _equal(steps[captured]["working-directory"], ".gate")
+        _equal(steps[selected]["run"], "aspect ci interop-affected -- " + lane)
+        _equal(steps[selected]["env"]["INTEROP_CHANGED_PATHS"], steps[captured]["env"]["INTEROP_CHANGED_PATHS"])
+        for step in steps[selected + 1:]:
+            if step.get("uses") != "actions/upload-artifact@v4":
+                _equal(step.get("if"), condition)
+        if lane == "kafka_kraft":
+            install = _unique([i for i, step in enumerate(steps) if step.get("run") == "aspect ci install-kafka"])
+            tools = _unique([i for i, step in enumerate(steps) if step.get("run") == "aspect ci install-kafka-oci-tools"])
+            suite = _unique([i for i, step in enumerate(steps) if step.get("run", "").startswith("aspect ci test-kafka-anvil-oci ")])
+            diagnostics = _unique([i for i, step in enumerate(steps) if step.get("with", {}).get("name") == "kafka-anvil"])
+            _lower(selected, install)
+            _lower(install, suite)
+            _lower(selected, tools)
+            _lower(tools, suite)
+            _lower(suite, diagnostics)
+            _equal(steps[diagnostics]["if"], "failure()")
+        if lane == "lavapipe_vulkan":
+            install = _unique([i for i, step in enumerate(steps) if step.get("run") == "aspect ci install-desktop-vulkan"])
+            suite = _unique([i for i, step in enumerate(steps) if step.get("run", "").startswith("aspect ci test-vulkan-anvil ")])
+            report = _unique([i for i, step in enumerate(steps) if step.get("with", {}).get("name") == "vulkan-anvil"])
+            _lower(selected, install)
+            _lower(install, suite)
+            _lower(suite, report)
+            _equal(steps[report]["if"], "failure()")
+        if lane == "gtk4_headless":
+            install = _unique([i for i, step in enumerate(steps) if step.get("name") == "Install GTK 4, Xvfb and at-spi2-core"])
+            suite = _unique([i for i, step in enumerate(steps) if "aspect ci test-gtk-anvil " in step.get("run", "")])
+            report = _unique([i for i, step in enumerate(steps) if step.get("with", {}).get("name") == "gtk-anvil"])
+            _lower(selected, install)
+            _lower(install, suite)
+            _lower(suite, report)
+            _require(steps[suite]["run"].startswith("dbus-run-session -- xvfb-run "))
+            _equal(steps[report]["if"], "failure()")
+
+def _anvil_workflow_requires_live_oci(h):
+    workflow = h.workflow("anvil.yml")
+    pull_paths = workflow["on"]["pull_request"]["paths"]
+    _equal(pull_paths, workflow["on"]["push"]["paths"])
+    _contains("crates/vesper-bench-pmu/vesper/**", pull_paths)
+    _contains("crates/vesper-serde/vesper/**", pull_paths)
+    steps = workflow["jobs"]["anvil"]["steps"]
+    gate = _unique([i for i, step in enumerate(steps) if step.get("name") == "Merge gate"])
+    refresh = _unique([i for i, step in enumerate(steps) if step.get("run") == "aspect ci apt-update"])
+    install = _unique([i for i, step in enumerate(steps) if step.get("name") == "Install native OCI fixture tools"])
+    regression = _unique([i for i, step in enumerate(steps) if step.get("run", "").startswith("aspect ci tests anvil ")])
+    _lower(gate, refresh)
+    _lower(refresh, install)
+    _lower(install, regression)
+    packages = steps[install]["run"].split()
+    for tool in ["bubblewrap", "busybox-static", "umoci"]:
+        _contains(tool, packages)
+    _equal(steps[regression]["env"]["ANVIL_BUSYBOX_STATIC"], "/usr/bin/busybox")
+
 def _run(ctx):
     root = ctx.std.env.aspect_root_dir()
     yq = ctx.std.process.which("yq")
@@ -548,7 +617,7 @@ def _run(ctx):
 
     h = struct(ctx = ctx, root = root, read = read, yaml = yaml, workflow = workflow, run = run,
                platforms = workflow("platforms.yml"), release = workflow("platform-release.yml"))
-    for suite in ["test-plan", "lean-replay-scope"]:
+    for suite in ["test-plan", "lean-replay-scope", "interop-routing"]:
         check(ctx, ctx.std.env.current_exe(), ["ci", "tests", suite], root)
     if ctx.std.process.which("cargo"):
         for suite in ["port-selection", "port-divergent-features"]:
@@ -568,6 +637,8 @@ def _run(ctx):
         _hybrid_and_ports_skip_pull_requests,
         _main_runs_of_pr_skipped_jobs_are_never_cancelled,
         _merge_gate_is_the_first_step_of_every_pull_request_job,
+        _anvil_workflow_requires_live_oci,
+        _interop_workflows_select_after_merge_gate,
         _self_host_differentials_run_as_their_own_buildbuddy_check,
         _native_checks_start_only_after_the_gate_and_buildbuddy,
         _dedup_retains_distinct_features_and_moves_stdio_checks,

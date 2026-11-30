@@ -1,0 +1,581 @@
+use @vesper/flux::{
+    KwErr, kw_req_add_partitions, kw_req_api_versions, kw_req_create_topic, kw_req_end_txn,
+    kw_req_fetch, kw_req_find_coordinator, kw_req_init_producer, kw_req_produce,
+    kw_req_sasl_authenticate, kw_req_sasl_handshake, kw_resp_add_partitions, kw_resp_api_versions,
+    kw_resp_code, kw_resp_create_topic, kw_resp_fetch, kw_resp_find_coordinator, kw_resp_header,
+    kw_resp_init_producer, kw_resp_lead_code, kw_resp_produce, kw_resp_sasl_authenticate
+};
+use @vesper-std/env::{current_dir};
+use @vesper-std/fs::{IoError, write_stderr};
+use @vesper-test/blackbox::{
+    BlackBoxProc, Limits, add_arg, discard, poll, prepare, read_bytes_timeout, start_piped, stop,
+    write_bytes
+};
+use self::batch::{RECORD_COUNT, check_batches, frame, payload, word};
+
+const DEADLINE_MS: u64 = 10000;
+const TRANSACTION_TIMEOUT_MS: i64 = 30000;
+const CAPTURE_BYTES: u64 = 65536;
+const FRAME_PREFIX_BYTES: u64 = 4;
+const FIRST_CORRELATION_ID: i64 = 1;
+const BROKER: Str = "127.0.0.1:29392";
+const CERTIFICATE: Str = "test-ca.pem";
+const CLIENT: Str = "vesper-anvil";
+const TOPIC: Str = "anvil-fence";
+const TRANSACTION: Str = "anvil-fencing-producer";
+const TRANSACTION_COORDINATOR: i64 = 1;
+const PARTITION: i64 = 0;
+const COORDINATOR_LOADING: i64 = 14;
+const COORDINATOR_UNAVAILABLE: i64 = 15;
+const NOT_COORDINATOR: i64 = 16;
+const CONCURRENT_TRANSACTIONS: i64 = 51;
+const INVALID_PRODUCER_EPOCH: i64 = 47;
+const PRODUCER_FENCED: i64 = 90;
+const INIT_RETRIES: u64 = 20;
+const COORDINATOR_RETRY_MS: u64 = 250;
+const API_VERSIONS_VERSION: i64 = 0;
+const SASL_HANDSHAKE_VERSION: i64 = 1;
+const SASL_AUTHENTICATE_VERSION: i64 = 1;
+const CREATE_TOPICS_VERSION: i64 = 4;
+const FIND_COORDINATOR_VERSION: i64 = 2;
+const INIT_PRODUCER_VERSION: i64 = 1;
+const ADD_PARTITIONS_VERSION: i64 = 2;
+const END_TXN_VERSION: i64 = 2;
+const PRODUCE_VERSION: i64 = 8;
+const FETCH_VERSION: i64 = 11;
+const FETCH_BYTES: i64 = 8192;
+
+enum ProduceWord: _ {
+    Found = 0,
+    Code = 1,
+    Offset = 2,
+}
+
+enum FetchWord: _ {
+    Found = 0,
+    StableOffset = 2,
+    RecordsStart = 4,
+    RecordsLength = 5,
+    AbortedCount = 6,
+    FirstAbortedProducer = 7,
+    FirstAbortedOffset = 8,
+}
+
+pub copy enum InteropError {
+    OpenTls,
+    SendKafkaFrame,
+    ReadKafkaFrame,
+    MissingApiVersions,
+    InvalidProducerIdentity,
+    CoordinatorDidNotBecomeReady,
+    ProducerWasNotFenced,
+    AppendFailed,
+    FetchFailed,
+    OpenTransactionVisible,
+    UnexpectedCommittedRecords,
+    CloseTls,
+    Kafka(KwErr),
+}
+
+copy struct Producer {
+    id: i64,
+    epoch: i64,
+}
+
+linear struct Connection {
+    child: BlackBoxProc,
+    correlation: i64,
+}
+
+fn open(in directory: Str) -> Connection eff [Ffi[StdProcess], Fail[InteropError]] {
+    let limits = Limits { timeout_ms: DEADLINE_MS, capture_bytes_per_stream: CAPTURE_BYTES };
+    let mut spec = match prepare(in "/usr/bin/openssl", in directory, limits) {
+        Result::Ok(spec) => spec,
+        Result::Err(_) => return Fail::raise(InteropError::OpenTls),
+    };
+    if add_arg(inout spec, in "s_client") != Result::Ok(())
+        || add_arg(inout spec, in "-quiet") != Result::Ok(())
+        || add_arg(inout spec, in "-connect") != Result::Ok(())
+        || add_arg(inout spec, in BROKER) != Result::Ok(())
+        || add_arg(inout spec, in "-verify_return_error") != Result::Ok(())
+        || add_arg(inout spec, in "-verify_hostname") != Result::Ok(())
+        || add_arg(inout spec, in "localhost") != Result::Ok(())
+        || add_arg(inout spec, in "-CAfile") != Result::Ok(())
+        || add_arg(inout spec, in CERTIFICATE) != Result::Ok(())
+    {
+        discard(sink spec);
+        return Fail::raise(InteropError::OpenTls);
+    }
+    match start_piped(sink spec) {
+        Result::Ok(child) => Connection { child: child, correlation: FIRST_CORRELATION_ID },
+        Result::Err(_) => Fail::raise(InteropError::OpenTls),
+    }
+}
+
+fn request_id(inout connection: Connection) -> i64 {
+    let id = connection.correlation;
+    connection.correlation = wrapping_add(id, 1);
+    id
+}
+
+fn reply(
+    inout connection: Connection,
+    in request: Slice[u8],
+    id: i64
+) -> ChunkSeq[u8] eff [Ffi[StdProcess], Fail[KwErr], Fail[InteropError]] {
+    if write_bytes(inout connection.child, in request, DEADLINE_MS) != Result::Ok(()) {
+        return Fail::raise(InteropError::SendKafkaFrame);
+    }
+    let length = match read_bytes_timeout(inout connection.child, FRAME_PREFIX_BYTES, DEADLINE_MS) {
+        Result::Ok(bytes) => bytes,
+        Result::Err(_) => return Fail::raise(InteropError::ReadKafkaFrame),
+    };
+    let mut size: u64 = 0;
+    for byte in length.as_slice() {
+        size = (size << 8) | widen_u64(byte);
+    }
+    if size < FRAME_PREFIX_BYTES || size > CAPTURE_BYTES {
+        return Fail::raise(InteropError::ReadKafkaFrame);
+    }
+    let response = match read_bytes_timeout(inout connection.child, size, DEADLINE_MS) {
+        Result::Ok(bytes) => bytes,
+        Result::Err(_) => return Fail::raise(InteropError::ReadKafkaFrame),
+    };
+    let at = kw_resp_header(in response.as_slice(), id, false);
+    let mut body = ChunkSeq::new[u8]();
+    body.extend(in response[at..response.len()]);
+    body
+}
+
+fn authenticate(
+    inout connection: Connection
+) eff [Ffi[StdProcess], Fail[KwErr], Fail[InteropError]] {
+    let id = request_id(inout connection);
+    let request = kw_req_api_versions(API_VERSIONS_VERSION, id, in CLIENT.as_bytes());
+    let body = reply(inout connection, in request.as_slice(), id);
+    let versions = kw_resp_api_versions(in body.as_slice());
+    if versions.len() == 0 {
+        return Fail::raise(InteropError::MissingApiVersions);
+    }
+    let id = request_id(inout connection);
+    let request = kw_req_sasl_handshake(
+        SASL_HANDSHAKE_VERSION,
+        id,
+        in CLIENT.as_bytes(),
+        in "PLAIN".as_bytes()
+    );
+    let body = reply(inout connection, in request.as_slice(), id);
+    kw_resp_lead_code(in body.as_slice());
+
+    let mut credentials = ChunkSeq::new[u8]();
+    credentials.push(0);
+    credentials.extend(in "anvil".as_bytes());
+    credentials.push(0);
+    credentials.extend(in "anvil-fixture-secret".as_bytes());
+    let id = request_id(inout connection);
+    let request = kw_req_sasl_authenticate(
+        SASL_AUTHENTICATE_VERSION,
+        id,
+        in CLIENT.as_bytes(),
+        in credentials.as_slice()
+    );
+    let body = reply(inout connection, in request.as_slice(), id);
+    let _ = kw_resp_sasl_authenticate(in body.as_slice());
+}
+
+fn create_topic(
+    inout connection: Connection
+) eff [Ffi[StdProcess], Fail[KwErr], Fail[InteropError]] {
+    let id = request_id(inout connection);
+    let request = kw_req_create_topic(
+        CREATE_TOPICS_VERSION,
+        id,
+        in CLIENT.as_bytes(),
+        in TOPIC.as_bytes(),
+        1
+    );
+    let body = reply(inout connection, in request.as_slice(), id);
+    kw_resp_create_topic(in body.as_slice())
+}
+
+fn initialize(
+    inout connection: Connection
+) -> Producer eff [Ffi[StdProcess], Fail[KwErr], Fail[InteropError]] {
+    for _ in 0..INIT_RETRIES {
+        let result: Result[ChunkSeq[i64], KwErr] = handle Fail[KwErr] in {
+            let id = request_id(inout connection);
+            let request = kw_req_find_coordinator(
+                FIND_COORDINATOR_VERSION,
+                id,
+                in CLIENT.as_bytes(),
+                in TRANSACTION.as_bytes(),
+                TRANSACTION_COORDINATOR
+            );
+            let body = reply(inout connection, in request.as_slice(), id);
+            let _ = kw_resp_find_coordinator(in body.as_slice());
+            let id = request_id(inout connection);
+            let request = kw_req_init_producer(
+                INIT_PRODUCER_VERSION,
+                id,
+                in CLIENT.as_bytes(),
+                true,
+                in TRANSACTION.as_bytes(),
+                TRANSACTION_TIMEOUT_MS
+            );
+            let body = reply(inout connection, in request.as_slice(), id);
+            kw_resp_init_producer(in body.as_slice())
+        } with {
+            return response => Result::Ok(response),
+            raise(error, _) => Result::Err(error),
+        };
+        match result {
+            Result::Ok(identity) => {
+                if let (Option::Some(id), Option::Some(epoch)) = (
+                    identity.try_get(0),
+                    identity.try_get(1)
+                ) {
+                    if id >= 0 && epoch >= 0 {
+                        return Producer { id: id, epoch: epoch };
+                    }
+                }
+                return Fail::raise(InteropError::InvalidProducerIdentity);
+            },
+            Result::Err(KwErr::Code { code, at, len }) => {
+                if code != COORDINATOR_LOADING
+                    && code != COORDINATOR_UNAVAILABLE
+                    && code != NOT_COORDINATOR
+                    && code != CONCURRENT_TRANSACTIONS
+                {
+                    return Fail::raise(InteropError::Kafka(KwErr::Code {
+                        code: code,
+                        at: at,
+                        len: len
+                    }));
+                }
+            },
+            Result::Err(error) => return Fail::raise(InteropError::Kafka(error)),
+        }
+        if poll(inout connection.child, COORDINATOR_RETRY_MS) != Result::Ok(Option::None) {
+            return Fail::raise(InteropError::ReadKafkaFrame);
+        }
+    }
+    Fail::raise(InteropError::CoordinatorDidNotBecomeReady)
+}
+
+fn begin(
+    inout connection: Connection,
+    producer: Producer
+) eff [Ffi[StdProcess], Fail[KwErr], Fail[InteropError]] {
+    let id = request_id(inout connection);
+    let request = kw_req_add_partitions(
+        ADD_PARTITIONS_VERSION,
+        id,
+        in CLIENT.as_bytes(),
+        in TRANSACTION.as_bytes(),
+        producer.id,
+        producer.epoch,
+        in TOPIC.as_bytes(),
+        PARTITION
+    );
+    let body = reply(inout connection, in request.as_slice(), id);
+    kw_resp_add_partitions(in body.as_slice());
+}
+
+fn commit(
+    inout connection: Connection,
+    producer: Producer
+) eff [Ffi[StdProcess], Fail[KwErr], Fail[InteropError]] {
+    let id = request_id(inout connection);
+    let request = kw_req_end_txn(
+        END_TXN_VERSION,
+        id,
+        in CLIENT.as_bytes(),
+        in TRANSACTION.as_bytes(),
+        producer.id,
+        producer.epoch,
+        true
+    );
+    let body = reply(inout connection, in request.as_slice(), id);
+    kw_resp_code(in body.as_slice());
+}
+
+fn check_fenced(
+    inout connection: Connection,
+    producer: Producer
+) eff [Ffi[StdProcess], Fail[InteropError]] {
+    let error: Option[KwErr] = handle Fail[KwErr] in {
+        commit(inout connection, producer)
+    } with {
+        return _ => Option::None,
+        raise(error, _) => Option::Some(error),
+    };
+    if let Option::Some(KwErr::Code { code, at: _, len: _ }) = error {
+        if code == INVALID_PRODUCER_EPOCH || code == PRODUCER_FENCED {
+            return;
+        }
+    }
+    Fail::raise(InteropError::ProducerWasNotFenced)
+}
+
+fn append(
+    inout connection: Connection,
+    producer: Producer,
+    in records: Slice[u8]
+) -> i64 eff [Ffi[StdProcess], Fail[KwErr], Fail[InteropError]] {
+    let batch = frame(in records, producer.id, producer.epoch);
+    let id = request_id(inout connection);
+    let request = kw_req_produce(
+        PRODUCE_VERSION,
+        id,
+        in CLIENT.as_bytes(),
+        true,
+        in TRANSACTION.as_bytes(),
+        in TOPIC.as_bytes(),
+        PARTITION,
+        in batch.as_slice()
+    );
+    let body = reply(inout connection, in request.as_slice(), id);
+    let result = kw_resp_produce(in body.as_slice(), PARTITION);
+    let offset = word(in result, ProduceWord::Offset);
+    if word(in result, ProduceWord::Found) != 1
+        || word(in result, ProduceWord::Code) != 0
+        || offset < 0
+    {
+        return Fail::raise(InteropError::AppendFailed);
+    }
+    offset
+}
+
+fn fetch(
+    inout connection: Connection,
+    offset: i64
+) -> ChunkSeq[u8] eff [Ffi[StdProcess], Fail[KwErr], Fail[InteropError]] {
+    let id = request_id(inout connection);
+    let request = kw_req_fetch(
+        FETCH_VERSION,
+        id,
+        in CLIENT.as_bytes(),
+        in TOPIC.as_bytes(),
+        PARTITION,
+        offset,
+        FETCH_BYTES,
+        true
+    );
+    reply(inout connection, in request.as_slice(), id)
+}
+
+fn valid_fetch(in fields: ChunkSeq[i64]) -> bool {
+    fields.len() > FetchWord::AbortedCount
+        && word(in fields, FetchWord::Found) == 1
+        && word(in fields, wrapping_sub(fields.len(), 1)) == 0
+}
+
+fn verify_open_transaction(
+    inout connection: Connection,
+    offset: i64
+) eff [Ffi[StdProcess], Fail[KwErr], Fail[InteropError]] {
+    let response = fetch(inout connection, offset);
+    let fields = kw_resp_fetch(in response.as_slice(), PARTITION);
+    if !valid_fetch(in fields) {
+        return Fail::raise(InteropError::FetchFailed);
+    }
+    if word(in fields, FetchWord::StableOffset) != offset
+        || word(in fields, FetchWord::RecordsLength) != 0
+    {
+        return Fail::raise(InteropError::OpenTransactionVisible);
+    }
+}
+
+fn verify_committed(
+    inout connection: Connection,
+    aborted_id: i64,
+    aborted_offset: i64,
+    committed_offset: i64,
+    in aborted: Slice[u8],
+    in committed: Slice[u8]
+) eff [Ffi[StdProcess], Fail[KwErr], Fail[InteropError]] {
+    let expected_stable = wrapping_add(committed_offset, wrapping_i64(RECORD_COUNT));
+    for _ in 0..INIT_RETRIES {
+        let response = fetch(inout connection, aborted_offset);
+        let fields = kw_resp_fetch(in response.as_slice(), PARTITION);
+        if !valid_fetch(in fields) {
+            return Fail::raise(InteropError::FetchFailed);
+        }
+        if word(in fields, FetchWord::StableOffset) >= expected_stable {
+            let start = word(in fields, FetchWord::RecordsStart);
+            let length = word(in fields, FetchWord::RecordsLength);
+            if start < 0
+                || length < 0
+                || word(in fields, FetchWord::AbortedCount) != 1
+                || word(in fields, FetchWord::FirstAbortedProducer) != aborted_id
+                || word(in fields, FetchWord::FirstAbortedOffset) != aborted_offset
+            {
+                return Fail::raise(InteropError::UnexpectedCommittedRecords);
+            }
+            let first = wrapping_u64(start);
+            let end = wrapping_add(first, wrapping_u64(length));
+            if end > response.len() {
+                return Fail::raise(InteropError::UnexpectedCommittedRecords);
+            }
+            let mut batches = ChunkSeq::new[u8]();
+            batches.extend(in response[first..end]);
+            if check_batches(
+                in batches.as_slice(),
+                aborted_offset,
+                committed_offset,
+                in aborted,
+                in committed
+            ) {
+                return;
+            }
+            // The broker can end a fetch at a segment boundary after the
+            // aborted batch. Fetch the successor's segment by its append offset.
+            let response = fetch(inout connection, committed_offset);
+            let fields = kw_resp_fetch(in response.as_slice(), PARTITION);
+            let start = word(in fields, FetchWord::RecordsStart);
+            let length = word(in fields, FetchWord::RecordsLength);
+            if !valid_fetch(in fields)
+                || start < 0
+                || length < 0
+                || word(in fields, FetchWord::AbortedCount) != 0
+            {
+                return Fail::raise(InteropError::UnexpectedCommittedRecords);
+            }
+            let first = wrapping_u64(start);
+            let end = wrapping_add(first, wrapping_u64(length));
+            if end <= response.len() {
+                batches.extend(in response[first..end]);
+                if check_batches(
+                    in batches.as_slice(),
+                    aborted_offset,
+                    committed_offset,
+                    in aborted,
+                    in committed
+                ) {
+                    return;
+                }
+            }
+            return Fail::raise(InteropError::UnexpectedCommittedRecords);
+        }
+    }
+    Fail::raise(InteropError::UnexpectedCommittedRecords)
+}
+
+fn producer_fencing(
+    inout old: Connection,
+    inout next: Connection
+) eff [Ffi[StdProcess], Fail[KwErr], Fail[InteropError]] {
+    authenticate(inout old);
+    authenticate(inout next);
+    create_topic(inout old);
+    let previous = initialize(inout old);
+    begin(inout old, previous);
+    let aborted = payload(in "old".as_bytes());
+    let aborted_offset = append(inout old, previous, in aborted.as_slice());
+    verify_open_transaction(inout next, aborted_offset);
+    let replacement = initialize(inout next);
+    if replacement.id == previous.id && replacement.epoch <= previous.epoch {
+        return Fail::raise(InteropError::InvalidProducerIdentity);
+    }
+    check_fenced(inout old, previous);
+    begin(inout next, replacement);
+    let committed = payload(in "new".as_bytes());
+    let committed_offset = append(inout next, replacement, in committed.as_slice());
+    commit(inout next, replacement);
+    verify_committed(
+        inout next,
+        previous.id,
+        aborted_offset,
+        committed_offset,
+        in aborted.as_slice(),
+        in committed.as_slice()
+    );
+}
+
+fn close(sink connection: Connection) -> bool eff [Ffi[StdProcess]] {
+    let Connection { child, correlation: _ } = connection;
+    match stop(sink child) {
+        Result::Ok(_) => true,
+        Result::Err(_) => false,
+    }
+}
+
+fn run(in directory: Str) -> Result[Unit, InteropError] eff [Ffi[StdProcess]] {
+    let first: Result[Connection, InteropError] = handle Fail[InteropError] in {
+        open(in directory)
+    } with {
+        return connection => Result::Ok(sink connection),
+        raise(error, _) => Result::Err(error),
+    };
+    let mut old = match first {
+        Result::Ok(connection) => connection,
+        Result::Err(error) => return Result::Err(error),
+    };
+    let second: Result[Connection, InteropError] = handle Fail[InteropError] in {
+        open(in directory)
+    } with {
+        return connection => Result::Ok(sink connection),
+        raise(error, _) => Result::Err(error),
+    };
+    let mut next = match second {
+        Result::Ok(connection) => connection,
+        Result::Err(error) => {
+            let _ = close(sink old);
+            return Result::Err(error);
+        },
+    };
+    let result: Result[Unit, InteropError] = handle Fail[InteropError] in {
+        handle Fail[KwErr] in {
+            producer_fencing(inout old, inout next)
+        } with {
+            return _ => (),
+            raise(error, _) => Fail::raise(InteropError::Kafka(error)),
+        }
+    } with {
+        return _ => Result::Ok(()),
+        raise(error, _) => Result::Err(error),
+    };
+    let next_closed = close(sink next);
+    let old_closed = close(sink old);
+    if result == Result::Ok(()) && (!next_closed || !old_closed) {
+        return Result::Err(InteropError::CloseTls);
+    }
+    result
+}
+
+fn describe(error: InteropError) -> Str {
+    match error {
+        InteropError::OpenTls => "could not open the OpenSSL process",
+        InteropError::SendKafkaFrame => "could not send a Kafka frame",
+        InteropError::ReadKafkaFrame => "could not read a Kafka frame",
+        InteropError::MissingApiVersions => "the broker did not advertise Kafka APIs",
+        InteropError::InvalidProducerIdentity => "the broker did not issue a valid producer epoch",
+        InteropError::CoordinatorDidNotBecomeReady =>
+            "the Kafka transaction coordinator did not become ready",
+        InteropError::ProducerWasNotFenced => "the old producer epoch was not rejected",
+        InteropError::AppendFailed => "the broker rejected a transactional record batch",
+        InteropError::FetchFailed => "the broker rejected a read-committed fetch",
+        InteropError::OpenTransactionVisible => "read-committed fetch exposed an open transaction",
+        InteropError::UnexpectedCommittedRecords =>
+            "read-committed fetch did not yield the expected 128 records",
+        InteropError::CloseTls => "could not stop the OpenSSL process",
+        InteropError::Kafka(_) => "the broker returned an unexpected Kafka error",
+    }
+}
+
+fn main() -> i64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    handle Fail[IoError] in {
+        let directory = current_dir();
+        match run(in directory.as_str()) {
+            Result::Ok(_) => 0,
+            Result::Err(error) => {
+                write_stderr(in describe(error).as_bytes());
+                write_stderr(in "\n".as_bytes());
+                1
+            },
+        }
+    } with {
+        return status => status,
+        raise(_, _) => 1,
+    }
+}

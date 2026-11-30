@@ -1,0 +1,45 @@
+use @vesper-std/env::{current_dir, var};
+use @vesper-std/fs::{IoError, write_stderr};
+use @vesper-test/blackbox::{Completion, Limits, prepare, run};
+
+const CLIENT_BINDING: Str = "ANVIL_ARTIFACT_kafka";
+const TEST_TIMEOUT_MS: u64 = 60000;
+const DIAGNOSTIC_BYTES: u64 = 65536;
+
+fn assert_fencing() -> bool eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let client = match var(in CLIENT_BINDING) {
+        Option::Some(path) => path,
+        Option::None => {
+            write_stderr(in "Anvil Kafka client artifact is missing\n".as_bytes());
+            return false;
+        },
+    };
+    let directory = current_dir();
+    let limits = Limits { timeout_ms: TEST_TIMEOUT_MS, capture_bytes_per_stream: DIAGNOSTIC_BYTES };
+    let spec = match prepare(in client.as_str(), in directory.as_str(), limits) {
+        Result::Ok(spec) => spec,
+        Result::Err(_) => return false,
+    };
+    match run(sink spec) {
+        Result::Ok(output) => {
+            write_stderr(in output.stderr_bytes.as_slice());
+            match output.completion {
+                Completion::Exited(status) =>
+                    status.exited && status.code == 0 && !output.truncated,
+                _ => false,
+            }
+        },
+        Result::Err(_) => false,
+    }
+}
+
+test {
+    fn test_sasl_tls_transaction_fencing() -> bool eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+        handle Fail[IoError] in {
+            assert_fencing()
+        } with {
+            return verdict => verdict,
+            raise(_, _) => false,
+        }
+    }
+}

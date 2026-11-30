@@ -1,0 +1,73 @@
+use @vesper/lsp-proof-run::json::{
+    ARRAY, Doc, STRING, failed, item, items, kind, parse, put_str_of, root, str_is, unique_field
+};
+
+fn marked(in doc: Doc, function: u64, in marker: Slice[u8]) -> bool {
+    let body = unique_field(in doc, function, in "body");
+    let form = unique_field(in doc, body, in "kind");
+    let block = unique_field(in doc, form, in "Block");
+    let statements = unique_field(in doc, block, in "statements");
+    if kind(in doc, statements) != ARRAY {
+        return false;
+    }
+    let declaration = unique_field(in doc, item(in doc, statements, 0), in "Let");
+    let pattern = unique_field(in doc, declaration, in "pat");
+    let pattern_form = unique_field(in doc, pattern, in "kind");
+    let binding = unique_field(in doc, pattern_form, in "Bind");
+    str_is(in doc, binding, in marker)
+}
+
+/// Resolve a marked definition to the name selected by the compiler.
+pub fn symbol(in input: Slice[u8], in marker: Slice[u8]) -> Option[String] {
+    let doc = parse(in input);
+    if failed(in doc) {
+        return Option::None;
+    }
+    let declarations = unique_field(in doc, root(in doc), in "items");
+    if kind(in doc, declarations) != ARRAY {
+        return Option::None;
+    }
+    let mut found = ChunkSeq::new[u8]();
+    for index in 0..items(in doc, declarations) {
+        let function = unique_field(in doc, item(in doc, declarations, index), in "Function");
+        if !marked(in doc, function, in marker) {
+            continue;
+        }
+        let name = unique_field(in doc, function, in "name");
+        if found.len() != 0 || kind(in doc, name) != STRING {
+            return Option::None;
+        }
+        put_str_of(inout found, in doc, name);
+        if found.len() == 0 {
+            return Option::None;
+        }
+    }
+    if found.len() == 0 {
+        return Option::None;
+    }
+    String::from_utf8(in found.as_slice())
+}
+
+test {
+    fn test_missing_and_ambiguous_markers_are_rejected() -> bool {
+        let tagged = "{\"Function\":{\"name\":\"alias\",\"body\":{\"kind\":{\"Block\":{\"statements\":[{\"Let\":{\"pat\":{\"kind\":{\"Bind\":\"marker\"}}}}]}}}}}";
+        let mut duplicate = String::new();
+        duplicate.push_str(in "{\"items\":[");
+        duplicate.push_str(in tagged);
+        let mut single = String::new();
+        single.push_str(in duplicate.as_str());
+        single.push_str(in "]}");
+        duplicate.push_str(in ",");
+        duplicate.push_str(in tagged);
+        duplicate.push_str(in "]}");
+        match (
+            symbol(in single.as_bytes(), in "marker".as_bytes()),
+            symbol(in duplicate.as_bytes(), in "marker".as_bytes()),
+            symbol(in "{\"items\":[]}".as_bytes(), in "marker".as_bytes())
+        ) {
+            (Option::Some(name), Option::None, Option::None) =>
+                name.as_bytes().eq(in "alias".as_bytes()),
+            _ => false,
+        }
+    }
+}

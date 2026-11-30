@@ -1,11 +1,17 @@
 use @vesper-std/env::{arg, arg_count};
-use @vesper-std/fs::{IoError, canonicalize, write_stderr, write_stdout};
+use @vesper-std/fs::{
+    IoError, arch, arch_aarch64, arch_x86_64, canonicalize, write_stderr, write_stdout
+};
 use @vesper-std/fs::sys::{os_close, os_file_id, os_open};
 use @vesper-std/fmt::{write_u64};
 use @vesper-std/fmt::text::{parse_u64_str};
 use @vesper-std/process::{
     ProcCommand, arg_bytes, command, env, inherit, release, spawn, stderr_stream, stdio,
     stdout_stream, wait
+};
+use @vesper-test/anvil::{KVM_PROBE_FLAG, KVM_PROBE_READY, PMU_PROBE_FLAG, PMU_PROBE_READY};
+use @vesper/bench-pmu::{
+    perf_group_open, perf_group_enable, perf_group_disable_and_read, perf_group_close
 };
 
 const INNER: Str = "--inside";
@@ -39,6 +45,59 @@ const USER_NAMESPACE: Str = "/proc/self/ns/user";
 const MOUNT_NAMESPACE: Str = "/proc/self/ns/mnt";
 const FAILED_SETUP: i64 = 125;
 const FAILED_COMMAND: i64 = 1;
+const KVM_DEVICE: Str = "/dev/kvm";
+const OPEN_RDWR: i32 = 2;
+const OPEN_CLOEXEC: i32 = 524288;
+const KVM_GET_API_VERSION: u64 = 0xae00;
+const KVM_CREATE_VM: u64 = 0xae01;
+const KVM_API_VERSION: i32 = 12;
+const KVM_DEFAULT_VM: u64 = 0;
+const PERF_EVENT_OPEN_X86_64: i64 = 298;
+const PERF_EVENT_OPEN_AARCH64: i64 = 241;
+
+fn probe_kvm() -> bool eff [Ffi[AnvilNetns], Ffi[StdFs]] {
+    let fd = match AnvilNetns::open(in KVM_DEVICE.as_bytes(), OPEN_RDWR | OPEN_CLOEXEC, 0) {
+        Result::Ok((fd, _)) => fd,
+        Result::Err(_) => return false,
+    };
+    if fd < 0 {
+        return false;
+    }
+    let vm = if AnvilNetns::ioctl(fd, KVM_GET_API_VERSION, 0) == KVM_API_VERSION {
+        AnvilNetns::ioctl(fd, KVM_CREATE_VM, KVM_DEFAULT_VM)
+    } else {
+        -1
+    };
+    os_close(fd);
+    if vm < 0 {
+        return false;
+    }
+    os_close(vm);
+    ready(in KVM_PROBE_READY)
+}
+
+fn probe_pmu() -> bool eff [Ffi[PerfSys], Ffi[StdFs]] {
+    let host = arch();
+    let syscall = if host == arch_x86_64() {
+        PERF_EVENT_OPEN_X86_64
+    } else if host == arch_aarch64() {
+        PERF_EVENT_OPEN_AARCH64
+    } else {
+        return false;
+    };
+    let counters = match perf_group_open(syscall) {
+        Option::Some(group) => group,
+        Option::None => return false,
+    };
+    let usable = if perf_group_enable(in counters) {
+        let sample = perf_group_disable_and_read(in counters);
+        sample.ok && sample.time_running > 0 && sample.count0 > 0 && sample.count1 > 0
+    } else {
+        false
+    };
+    perf_group_close(counters);
+    usable && ready(in PMU_PROBE_READY)
+}
 
 fn argument(inout command: ProcCommand, in value: Str) eff [Ffi[StdProcess]] {
     arg_bytes(inout command, in value.as_bytes());
@@ -332,7 +391,21 @@ fn inside_mount(in marker: Str) -> i64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProc
     run(sink cmd)
 }
 
-fn main() -> i64 eff [Ffi[AnvilNetns], Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+fn main() -> i64 eff [Ffi[AnvilNetns], Ffi[PerfSys], Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    if argument_is(1, in KVM_PROBE_FLAG) {
+        return if arg_count() == 2 && probe_kvm() {
+            0
+        } else {
+            FAILED_COMMAND
+        };
+    }
+    if argument_is(1, in PMU_PROBE_FLAG) {
+        return if arg_count() == 2 && probe_pmu() {
+            0
+        } else {
+            FAILED_COMMAND
+        };
+    }
     let status = if argument_is(1, in "--inside-filesystem") {
         inside_mount(in "Anvil Linux filesystem sandbox ready\n")
     } else if argument_is(1, in "--inside-scratch") {

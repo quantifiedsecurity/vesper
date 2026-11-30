@@ -1,0 +1,213 @@
+use @vesper-std/env::{var};
+use @vesper-std/fs::{IoError, replace};
+use @vesper-std/toml::{put_u64};
+use self::report::{SuiteResult};
+
+pub const INVALID_OPTIONS: Str = "ANVIL_BEP_FILE requires ANVIL_BEP_LABEL in //package:target form and ANVIL_BEP_INVOCATION_ID as a UUID";
+const CONFIGURATION: Str = "{\"id\":\"anvil\"}";
+
+const UUID_LENGTH: u64 = 36;
+const UUID_FIRST_SEPARATOR: u64 = 8;
+const UUID_SECOND_SEPARATOR: u64 = 13;
+const UUID_THIRD_SEPARATOR: u64 = 18;
+const UUID_FOURTH_SEPARATOR: u64 = 23;
+
+enum Ascii: _ {
+    Plus = 43,
+    Hyphen = 45,
+    Dot = 46,
+    Slash = 47,
+    DigitZero = 48,
+    DigitNine = 57,
+    Colon = 58,
+    UpperA = 65,
+    UpperF = 70,
+    UpperZ = 90,
+    Underscore = 95,
+    LowerA = 97,
+    LowerF = 102,
+    LowerZ = 122,
+}
+
+pub struct BuildEvents {
+    path: String,
+    label: String,
+    invocation_id: String,
+}
+
+fn digits_or_letters(byte: u8) -> bool {
+    (byte >= Ascii::DigitZero && byte <= Ascii::DigitNine)
+        || (byte >= Ascii::UpperA && byte <= Ascii::UpperZ)
+        || (byte >= Ascii::LowerA && byte <= Ascii::LowerZ)
+}
+
+fn valid_segment(in segment: Slice[u8]) -> bool {
+    segment.len() > 0
+        && !(segment.len() == 1 && segment.try_get(0) == Option::Some(Ascii::Dot))
+        && !(segment.len() == 2
+            && segment.try_get(0) == Option::Some(Ascii::Dot)
+            && segment.try_get(1) == Option::Some(Ascii::Dot))
+}
+
+fn valid_label(in value: Str) -> bool {
+    let bytes = value.as_bytes();
+    if bytes.try_get(0) != Option::Some(Ascii::Slash)
+        || bytes.try_get(1) != Option::Some(Ascii::Slash)
+    {
+        return false;
+    }
+    let mut after_separator = false;
+    let mut segment_start: u64 = 2;
+    for index in 2..bytes.len() {
+        match bytes.try_get(index) {
+            Option::Some(Ascii::Colon) => {
+                if after_separator
+                    || (index != 2 && !valid_segment(in bytes[segment_start..index]))
+                {
+                    return false;
+                }
+                after_separator = true;
+                segment_start = wrapping_add(index, 1);
+            },
+            Option::Some(Ascii::Slash) => {
+                if !valid_segment(in bytes[segment_start..index]) {
+                    return false;
+                }
+                segment_start = wrapping_add(index, 1);
+            },
+            Option::Some(byte) => {
+                if !(digits_or_letters(byte)
+                    || byte == Ascii::Hyphen
+                    || byte == Ascii::Dot
+                    || byte == Ascii::Underscore
+                    || byte == Ascii::Plus)
+                {
+                    return false;
+                }
+            },
+            Option::None => return false,
+        }
+    }
+    after_separator && valid_segment(in bytes[segment_start..bytes.len()])
+}
+
+fn valid_uuid(in value: Str) -> bool {
+    let bytes = value.as_bytes();
+    if bytes.len() != UUID_LENGTH {
+        return false;
+    }
+    for index in 0..bytes.len() {
+        match bytes.try_get(index) {
+            Option::Some(byte) => {
+                let valid = if index == UUID_FIRST_SEPARATOR
+                    || index == UUID_SECOND_SEPARATOR
+                    || index == UUID_THIRD_SEPARATOR
+                    || index == UUID_FOURTH_SEPARATOR
+                {
+                    byte == Ascii::Hyphen
+                } else {
+                    (byte >= Ascii::DigitZero && byte <= Ascii::DigitNine)
+                        || (byte >= Ascii::UpperA && byte <= Ascii::UpperF)
+                        || (byte >= Ascii::LowerA && byte <= Ascii::LowerF)
+                };
+                if !valid {
+                    return false;
+                }
+            },
+            Option::None => return false,
+        }
+    }
+    true
+}
+
+pub fn options() -> Result[Option[BuildEvents], ()] eff [Ffi[StdEnv]] {
+    match var(in "ANVIL_BEP_FILE") {
+        Option::Some(path) => {
+            if path.as_bytes().len() == 0 {
+                return Result::Ok(Option::None);
+            }
+            match (var(in "ANVIL_BEP_LABEL"), var(in "ANVIL_BEP_INVOCATION_ID")) {
+                (Option::Some(label), Option::Some(invocation_id)) => {
+                    if valid_label(in label.as_str()) && valid_uuid(in invocation_id.as_str()) {
+                        return Result::Ok(Option::Some(BuildEvents {
+                            path: path,
+                            label: label,
+                            invocation_id: invocation_id,
+                        }));
+                    }
+                },
+                _ => {},
+            }
+            Result::Err(())
+        },
+        Option::None => Result::Ok(Option::None),
+    }
+}
+
+fn put(inout output: ChunkSeq[u8], in value: Str) {
+    output.extend(in value.as_bytes());
+}
+
+// The label and invocation ID contain only validated ASCII and need no JSON escaping.
+fn put_test_id(inout output: ChunkSeq[u8], in field: Str, in label: Str, individual: bool) {
+    put(inout output, in "{\"");
+    put(inout output, in field);
+    put(inout output, in "\":{\"label\":\"");
+    put(inout output, in label);
+    put(inout output, in "\",\"configuration\":");
+    put(inout output, in CONFIGURATION);
+    if individual {
+        put(inout output, in ",\"run\":1,\"shard\":1,\"attempt\":1");
+    }
+    put(inout output, in "}}");
+}
+
+pub fn save(
+    in config: BuildEvents,
+    outcome: SuiteResult,
+    exit_code: u64
+) eff [Ffi[StdFs], Fail[IoError]] {
+    let (status, exit_name) = match outcome {
+        SuiteResult::AllPassed => ("PASSED", "SUCCESS"),
+        SuiteResult::SuiteFailed => ("FAILED", "ANVIL_TESTS_FAILED"),
+        SuiteResult::UnsupportedServices | SuiteResult::UnsupportedKvm
+        | SuiteResult::UnsupportedPmu =>
+            ("INCOMPLETE", "ANVIL_UNSUPPORTED"),
+        _ => ("INCOMPLETE", "ANVIL_ERROR"),
+    };
+    let mut json = ChunkSeq::new[u8]();
+    put(inout json, in "{\"id\":{\"started\":{}},\"children\":[{\"configuration\":");
+    put(inout json, in CONFIGURATION);
+    put(inout json, in "},");
+    put_test_id(inout json, in "testResult", in config.label.as_str(), true);
+    put(inout json, in ",");
+    put_test_id(inout json, in "testSummary", in config.label.as_str(), false);
+    put(inout json, in ",{\"buildFinished\":{}}],\"started\":{\"uuid\":\"");
+    put(inout json, in config.invocation_id.as_str());
+    put(inout json, in "\",\"command\":\"test\",\"buildToolVersion\":\"vesper-anvil\"}}\n");
+    put(inout json, in "{\"id\":{\"configuration\":");
+    put(inout json, in CONFIGURATION);
+    put(inout json, in "},\"configuration\":{\"mnemonic\":\"anvil\"}}\n");
+    put(inout json, in "{\"id\":");
+    put_test_id(inout json, in "testResult", in config.label.as_str(), true);
+    put(inout json, in ",\"testResult\":{\"status\":\"");
+    put(inout json, in status);
+    put(inout json, in "\"}}\n");
+    put(inout json, in "{\"id\":");
+    put_test_id(inout json, in "testSummary", in config.label.as_str(), false);
+    put(inout json, in ",\"testSummary\":{\"overallStatus\":\"");
+    put(inout json, in status);
+    put(
+        inout json,
+        in "\",\"totalRunCount\":1,\"runCount\":1,\"shardCount\":1,\"attemptCount\":1}}\n"
+    );
+    put(
+        inout json,
+        in "{\"id\":{\"buildFinished\":{}},\"lastMessage\":true,\"finished\":{\"exitCode\":{\"name\":\""
+    );
+    put(inout json, in exit_name);
+    put(inout json, in "\",\"code\":");
+    put_u64(inout json, exit_code);
+    put(inout json, in "}}}\n");
+    replace(in config.path.as_str(), in json.as_slice());
+}

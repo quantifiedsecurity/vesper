@@ -23,21 +23,17 @@ on:
       - 'crates/vesper-quarry/**'
       - 'crates/vesper-loom-cas/**'
       - 'crates/vesper-simpulse/**'
+      - 'crates/vesper-bench-pmu/vesper/**'
+      - 'packages/vesper-anvil/**'
+      - 'packages/vesper-lsp/**'
+      - 'packages/vesper-std/**'
       - '.github/workflows/flux-kafka.yml'
+      - '.aspect/anvil.axl'
       - '.aspect/hardware-ci.axl'
       - 'Cargo.toml'
       - 'Cargo.lock'
   pull_request:
-    # Cargo.toml/Cargo.lock are left out here on purpose (#1321): nearly every
-    # PR touches the lock file, and these integration lanes then queued behind
-    # the account's job limit. Pushes to main still run on those changes.
-    paths:
-      - 'crates/vesper-flux/**'
-      - 'crates/vesper-quarry/**'
-      - 'crates/vesper-loom-cas/**'
-      - 'crates/vesper-simpulse/**'
-      - '.github/workflows/flux-kafka.yml'
-      - '.aspect/hardware-ci.axl'
+    paths-ignore: ['Cargo.lock']
 
 permissions:
   contents: read
@@ -92,19 +88,52 @@ jobs:
           number: ${{ github.event.pull_request.number }}
           base-ref: ${{ github.event.pull_request.base.ref }}
           head-sha: ${{ github.event.pull_request.head.sha }}
+      - name: Capture pull-request changes
+        if: github.event_name == 'pull_request'
+        working-directory: .gate
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          INTEROP_CHANGED_PATHS: ${{ runner.temp }}/interop-changes.json
+        run: aspect ci interop-changes
       - uses: actions/checkout@v4
       - uses: ./.github/actions/aspect
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Select affected interoperability lane
+        id: route
+        if: github.event_name == 'pull_request'
+        env:
+          INTEROP_CHANGED_PATHS: ${{ runner.temp }}/interop-changes.json
+        run: aspect ci interop-affected -- kafka_kraft
       - uses: actions/setup-java@v4
+        if: github.event_name != 'pull_request' || steps.route.outputs.selected == 'true'
         with:
           distribution: temurin
           java-version: '21'
-      - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+        if: github.event_name != 'pull_request' || steps.route.outputs.selected == 'true'
       - name: Download Apache Kafka
+        if: github.event_name != 'pull_request' || steps.route.outputs.selected == 'true'
         run: aspect ci install-kafka
       - name: Show the broker version
+        if: github.event_name != 'pull_request' || steps.route.outputs.selected == 'true'
         run: aspect ci report-kafka
+      - name: Install rootless OCI tools for Anvil Kafka
+        if: github.event_name != 'pull_request' || steps.route.outputs.selected == 'true'
+        run: aspect ci install-kafka-oci-tools
+      - name: Run Vesper Anvil SASL/TLS fencing in OCI
+        if: github.event_name != 'pull_request' || steps.route.outputs.selected == 'true'
+        run: aspect ci test-kafka-anvil-oci -- --junit-dir "${{ runner.temp }}/kafka-anvil"
+      - name: Upload Vesper Anvil Kafka diagnostics
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: kafka-anvil
+          path: ${{ runner.temp }}/kafka-anvil/
+          if-no-files-found: ignore
       - name: Interop tests against the broker
+        if: github.event_name != 'pull_request' || steps.route.outputs.selected == 'true'
         run: cargo test --locked --release -p vesper-flux --test kafka -- --nocapture --test-threads=2
       - name: Unit tests (wire codec, record batches, compression)
+        if: github.event_name != 'pull_request' || steps.route.outputs.selected == 'true'
         run: cargo test --locked --release -p vesper-flux --lib

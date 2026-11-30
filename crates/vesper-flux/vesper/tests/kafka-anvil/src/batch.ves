@@ -1,0 +1,141 @@
+use @vesper/flux::{KwErr, kw_batch_frame, kw_batch_head, kw_encode_records};
+
+pub const RECORD_COUNT: u64 = 128;
+const META_WORDS_PER_RECORD: u64 = 4;
+const RECORD_OVERHEAD_BYTES: u64 = 61;
+const INITIAL_TIMESTAMP: i64 = 0;
+const FIRST_SEQUENCE: i64 = 0;
+const TRANSACTIONAL: i64 = 16;
+const CONTROL: i64 = 32;
+const CRC_OFFSET: u64 = 17;
+const ATTRIBUTES_OFFSET: u64 = 21;
+const BODY_ATTRIBUTES_OFFSET: u64 = 9;
+const BODY_RECORDS_OFFSET: u64 = 49;
+const CRC_POLYNOMIAL: u32 = 0x82f63b78;
+const CRC_MASK: u32 = 0xffffffff;
+
+enum BatchWord: _ {
+    Kind = 0,
+    Offset = 1,
+    Body = 2,
+    End = 3,
+    Crc = 4,
+    Attributes = 5,
+    Count = 9,
+    Error = 10,
+}
+
+pub fn word(in words: ChunkSeq[i64], index: u64) -> i64 {
+    match words.try_get(index) {
+        Option::Some(value) => value,
+        Option::None => -1,
+    }
+}
+
+fn crc32c(in bytes: Slice[u8]) -> u32 {
+    let mut crc = CRC_MASK;
+    for byte in bytes {
+        crc = crc ^ widen_u32(byte);
+        for _ in 0..8 {
+            let mask = wrapping_sub(0u32, crc & 1);
+            crc = (crc >> 1) ^ (CRC_POLYNOMIAL & mask);
+        }
+    }
+    crc ^ CRC_MASK
+}
+
+pub fn payload(in value: Slice[u8]) -> ChunkSeq[u8] eff [Fail[KwErr]] {
+    let mut data = ChunkSeq::new[u8]();
+    let mut meta = ChunkSeq::with_capacity[i64](wrapping_mul(RECORD_COUNT, META_WORDS_PER_RECORD));
+    for _ in 0..RECORD_COUNT {
+        data.extend(in value);
+        meta.push(INITIAL_TIMESTAMP);
+        meta.push(-1);
+        meta.push(wrapping_i64(value.len()));
+        meta.push(0);
+    }
+    let header = ChunkSeq::new[i64]();
+    let bound = wrapping_add(wrapping_mul(RECORD_COUNT, RECORD_OVERHEAD_BYTES), data.len());
+    let mut encoded = ChunkSeq::new[u8]();
+    encoded.resize(bound, 0);
+    let length = kw_encode_records(
+        in data.as_slice(),
+        in meta.as_slice(),
+        in header.as_slice(),
+        RECORD_COUNT,
+        INITIAL_TIMESTAMP,
+        inout encoded.as_slice_mut()
+    );
+    if length == 0 || length > bound {
+        return Fail::raise(KwErr::Malformed);
+    }
+    encoded.truncate(length);
+    encoded
+}
+
+pub fn frame(in payload: Slice[u8], id: i64, epoch: i64) -> ChunkSeq[u8] eff [Fail[KwErr]] {
+    let mut batch = kw_batch_frame(
+        in payload,
+        TRANSACTIONAL,
+        wrapping_i64(RECORD_COUNT),
+        INITIAL_TIMESTAMP,
+        INITIAL_TIMESTAMP,
+        id,
+        epoch,
+        FIRST_SEQUENCE
+    );
+    let attributes = ATTRIBUTES_OFFSET;
+    let end = batch.len();
+    let crc = crc32c(in batch[attributes..end]);
+    let _ = batch.try_write_u32_be(CRC_OFFSET, crc);
+    batch
+}
+
+// The caller checks the aborted-transaction index before passing these batches.
+// Both data batches must be present and no other data batch may be visible.
+pub fn check_batches(
+    in batches: Slice[u8],
+    aborted_offset: i64,
+    committed_offset: i64,
+    in aborted: Slice[u8],
+    in committed: Slice[u8]
+) -> bool {
+    let mut at: u64 = 0;
+    let mut saw_aborted = false;
+    let mut saw_committed = false;
+    while at < batches.len() {
+        let head = kw_batch_head(in batches, at);
+        if word(in head, BatchWord::Kind) != 1 || word(in head, BatchWord::Error) != 0 {
+            return false;
+        }
+        let start = wrapping_u64(word(in head, BatchWord::Body));
+        let end = wrapping_u64(word(in head, BatchWord::End));
+        let attributes = word(in head, BatchWord::Attributes);
+        if end > batches.len() || start <= at || wrapping_add(start, BODY_RECORDS_OFFSET) > end {
+            return false;
+        }
+        if crc32c(in batches[wrapping_add(start, BODY_ATTRIBUTES_OFFSET)..end])
+            != wrapping_u32(word(in head, BatchWord::Crc))
+        {
+            return false;
+        }
+        if (attributes & CONTROL) == 0 {
+            if (attributes & TRANSACTIONAL) == 0
+                || word(in head, BatchWord::Count) != wrapping_i64(RECORD_COUNT)
+            {
+                return false;
+            }
+            let offset = word(in head, BatchWord::Offset);
+            let records = batches[wrapping_add(start, BODY_RECORDS_OFFSET)..end];
+            if offset == aborted_offset && !saw_aborted && records.eq(in aborted) {
+                saw_aborted = true;
+            } else if offset == committed_offset && !saw_committed && records.eq(in committed) {
+                saw_committed = true;
+            } else {
+                return false;
+            }
+        }
+        at = end;
+    }
+    saw_aborted && saw_committed
+}

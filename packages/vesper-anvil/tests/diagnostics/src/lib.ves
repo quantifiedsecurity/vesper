@@ -1,0 +1,79 @@
+use @vesper-std/env::{var};
+use @vesper-test/blackbox::{Completion, Limits, add_arg, discard, prepare, run};
+use @vesper-test/blackbox::golden::{GoldenVerdict, match_output};
+use @vesper-test/blackbox::scratch::{ScratchDir, close, open, path, write_file};
+
+const COMPILER: Str = "ANVIL_ARTIFACT_vesper";
+const TEMP_DIRECTORY: Str = "TMPDIR";
+const REJECTED_SOURCE: Str = "linear struct Tx { id: u64 }\nfn bad() { let t = Tx { id: 1 }; }\n";
+const EXPECTED_HEADER: Str = "[E0302] Error: linear value 't' must be consumed exactly once; destructure it or pass it to a sink parameter\n   ╭─[ $SCRATCH/leak.ves:2:10 ]\n";
+const CHECK_FAILED: i64 = 1;
+const LINE_FEED: u8 = 10;
+const DIAGNOSTIC_HEADER_LINES: u64 = 2;
+const LIMITS: Limits = Limits { timeout_ms: 10000, capture_bytes_per_stream: 65536 };
+
+fn check_diagnostic(
+    in scratch: ScratchDir,
+    in compiler: Str
+) -> bool eff [Ffi[StdFs], Ffi[StdProcess]] {
+    let file = match write_file(in scratch, in "leak.ves", in REJECTED_SOURCE.as_bytes()) {
+        Result::Ok(file) => file,
+        Result::Err(_) => return false,
+    };
+    let directory = path(in scratch);
+    let mut command = match prepare(in compiler, in directory.as_str(), LIMITS) {
+        Result::Ok(command) => command,
+        Result::Err(_) => return false,
+    };
+    if add_arg(inout command, in "check") != Result::Ok(())
+        || add_arg(inout command, in file.as_str()) != Result::Ok(())
+    {
+        discard(sink command);
+        return false;
+    }
+    let output = match run(sink command) {
+        Result::Ok(output) => output,
+        Result::Err(_) => return false,
+    };
+    if let Completion::Exited(status) = output.completion {
+        let stderr = output.stderr_bytes.as_slice();
+        let mut lines: u64 = 0;
+        for index in 0..stderr.len() {
+            if stderr.try_get(index) == Option::Some(LINE_FEED) {
+                lines = wrapping_add(lines, 1);
+                if lines == DIAGNOSTIC_HEADER_LINES {
+                    return status.exited
+                        && status.code == CHECK_FAILED
+                        && output.stdout_bytes.len() == 0
+                        && match_output(
+                            in stderr[0..wrapping_add(index, 1)],
+                            in EXPECTED_HEADER.as_bytes(),
+                            in directory.as_str(),
+                            output.truncated
+                        )
+                            == GoldenVerdict::Matches;
+                }
+            }
+        }
+    }
+    false
+}
+
+test {
+    fn test_compiler_reports_unconsumed_linear_binding()
+        -> bool eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+        match (var(in COMPILER), var(in TEMP_DIRECTORY)) {
+            (Option::Some(compiler), Option::Some(parent)) => {
+                match open(in parent.as_str()) {
+                    Result::Ok(scratch) => {
+                        let valid = check_diagnostic(in scratch, in compiler.as_str());
+                        let cleanup = close(sink scratch);
+                        valid && cleanup == Result::Ok(())
+                    },
+                    Result::Err(_) => false,
+                }
+            },
+            _ => false,
+        }
+    }
+}
