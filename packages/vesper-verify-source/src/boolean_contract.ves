@@ -904,6 +904,86 @@ pub fn verify_relation(
     )
 }
 
+const MAX_BRANCH_PROBES: u64 = 8;
+const MAX_BRANCH_PROBE_BUDGET: u64 = 1024;
+fn explain_guards(
+    in lowered: L,
+    in contract: Contract,
+    post: u64,
+    budget: u64,
+    inout evidence: self::premise_core::Premises
+) {
+    if !evidence.enabled || contract.mutable_params != 0 {
+        return;
+    }
+    let need_true = contract.pre & (post ^ ALL);
+    let need_false = contract.pre & (wrapping_shr_u64(post, wrapping_u32(contract.rows)) ^ ALL);
+    let required = need_true | need_false;
+    if required == 0 {
+        return;
+    }
+    let mut remaining = MAX_BRANCH_PROBES;
+    let probe_budget = if budget < MAX_BRANCH_PROBE_BUDGET {
+        budget
+    } else {
+        MAX_BRANCH_PROBE_BUDGET
+    };
+    for i in 0..lowered.program.fn_count() {
+        let f = lowered.program.function(i);
+        if !lowered.ctx.names.spells(f.name, in contract.name.as_bytes()) {
+            continue;
+        }
+        for branch in 0..f.bc {
+            let block = lowered.program.block(wrapping_add(f.b0, branch));
+            if block.term != @vesper/place-ir::Term::Branch || block.ic == 0 {
+                continue;
+            }
+            if remaining == 0 {
+                return;
+            }
+            remaining = wrapping_sub(remaining, 1);
+            let condition = lowered.program.op(block.ta);
+            for j in block.i0..wrapping_add(block.i0, block.ic) {
+                let inst = lowered.program.inst(j);
+                if widen_u64(inst.dest) != condition || inst.s0 >= inst.s1 {
+                    continue;
+                }
+                let status = self::check_branch_relaxed(
+                    in lowered,
+                    in contract.name.as_str(),
+                    contract.arity,
+                    need_true,
+                    required,
+                    probe_budget,
+                    branch
+                );
+                let overlap = need_true & need_false;
+                if status == REFUTED
+                    || (overlap != 0
+                        && self::check_branch_relaxed(
+                            in lowered,
+                            in contract.name.as_str(),
+                            contract.arity,
+                            0,
+                            overlap,
+                            probe_budget,
+                            branch
+                        )
+                            == REFUTED)
+                {
+                    let span = self::premise_core::GuardSpan {
+                        start: widen_u64(inst.s0),
+                        end: widen_u64(inst.s1)
+                    };
+                    self::premise_core::guard(inout evidence, span);
+                }
+                break;
+            }
+        }
+        return;
+    }
+}
+
 fn explain_executable(
     in lowered: L,
     in contract: Contract,
@@ -911,6 +991,7 @@ fn explain_executable(
     budget: u64,
     inout evidence: self::premise_core::Premises
 ) {
+    explain_guards(in lowered, in contract, post, budget, inout evidence);
     if !evidence.enabled || contract.requirements.len() == 0 {
         return;
     }
@@ -1677,6 +1758,7 @@ pub fn file_premises(
     inout evidence: self::premise_core::Premises
 ) -> Report {
     evidence.clauses.truncate(0);
+    evidence.guards.truncate(0);
     evidence.vacuous = false;
     let mut output = ChunkSeq::new[u8]();
     let mut receipts = disabled();
@@ -1692,6 +1774,9 @@ pub fn file_premises(
         inout capture,
         inout evidence
     );
+    if report.status != VERIFIED {
+        evidence.guards.truncate(0);
+    }
     if report.status != VERIFIED && !(report.status == VACUOUS && evidence.vacuous) {
         evidence.clauses.truncate(0);
     }
