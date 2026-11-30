@@ -61,6 +61,7 @@ const PORTED: &[(&str, u64)] = &[
     ("cse_dom_pure", 39),
     ("if_convert_pure_diamonds", 40),
     ("dense_icmp_chains_to_br_table", 41),
+    ("forward_error_records", 42),
 ];
 
 /// The package's answer word for a step it ran.

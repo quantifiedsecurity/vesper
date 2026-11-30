@@ -1,0 +1,325 @@
+// forward_error_records of src/native_clif_opt.rs in Vesper (#4179).
+//
+// A `fail_only` function that raises through a helper writes the error
+// payload to a scratch slot and copies it to its own failure record in a
+// cold block. The callee may write that record directly, so the slot, the
+// loads and the stores go and the slot's address becomes the record.
+//
+// The Rust step reads `uses`, `preds` and the instruction list once, before
+// it rewrites anything, and so does this one.
+
+use @vesper/clif::{Func, inc, n32, u32_at, w};
+use @vesper/clif::codes::{
+    CC_EQ, NONE, OP_BRIF, OP_CALL, OP_ICMP_IMM, OP_ICONST, OP_LOAD, OP_RETURN, OP_RETURN_CALL,
+    OP_STACK_ADDR, OP_STORE, S_EXPLICIT
+};
+use super::{layout_insts};
+use super::branches::{values_of};
+
+// The failure record's first word is the status; the payload follows.
+const ERROR_PAYLOAD_OFFSET: u64 = 8;
+// The payload is copied word by word.
+const RECORD_WORD_BYTES: u64 = 8;
+// A failing call returns its result and its status.
+const FAILING_CALL_RESULTS: u64 = 2;
+// The status is the call's second result.
+const STATUS_RESULT: u64 = 1;
+// A store's stored value and address arguments, a load's address argument.
+const STORE_VALUE_ARG: u64 = 0;
+const STORE_ADDR_ARG: u64 = 1;
+const LOAD_ADDR_ARG: u64 = 0;
+// A brif's condition argument and its taken destination.
+const BRIF_CONDITION_ARG: u64 = 0;
+const BRIF_TAKEN_DEST: u64 = 0;
+// The record is the first result of its stack_addr.
+const ADDR_RESULT: u64 = 0;
+// Memory offsets are 32-bit signed; a larger word is a negative one.
+const OFFSET_LIMIT: u64 = 2147483648;
+// No entry in a use list.
+const NO_USE: u64 = 18446744073709551615;
+
+fn g32(in s: ChunkSeq[u32], i: u64) -> u32 {
+    s.try_get(i).unwrap_or(NONE)
+}
+
+fn g64(in s: ChunkSeq[u64], i: u64) -> u64 {
+    s.try_get(i).unwrap_or(0)
+}
+
+// Every use of every value, in layout order: entry `e` of `use_inst` is
+// the instruction, `next_use` the next entry of the same value.
+struct Uses {
+    head: ChunkSeq[u64],
+    tail: ChunkSeq[u64],
+    next_use: ChunkSeq[u64],
+    use_inst: ChunkSeq[u32],
+}
+
+fn uses_of(in f: Func, in all: ChunkSeq[u32]) -> Uses {
+    let mut u = Uses {
+        head: ChunkSeq::new[u64](),
+        tail: ChunkSeq::new[u64](),
+        next_use: ChunkSeq::new[u64](),
+        use_inst: ChunkSeq::new[u32]()
+    };
+    u.head.resize(f.nvalues(), NO_USE);
+    u.tail.resize(f.nvalues(), NO_USE);
+    for q in 0..all.len() {
+        let inst = u32_at(in all, q);
+        let vals = values_of(in f, inst);
+        for k in 0..vals.len() {
+            let v = w(u32_at(in vals, k));
+            let e = u.use_inst.len();
+            u.use_inst.push(inst);
+            u.next_use.push(NO_USE);
+            let last = g64(in u.tail, v);
+            if last == NO_USE {
+                let ok = u.head.try_set(v, e);
+            } else {
+                let ok = u.next_use.try_set(last, e);
+            }
+            let ok2 = u.tail.try_set(v, e);
+        }
+    }
+    u
+}
+
+// The instructions that use `v`, with one entry per occurrence.
+fn users(in u: Uses, v: u32) -> ChunkSeq[u32] {
+    let mut r = ChunkSeq::new[u32]();
+    let mut e = g64(in u.head, w(v));
+    loop {
+        if e == NO_USE {
+            break;
+        }
+        r.push(u32_at(in u.use_inst, e));
+        e = g64(in u.next_use, e);
+    }
+    r
+}
+
+fn contains(in s: ChunkSeq[u32], x: u32) -> bool {
+    for k in 0..s.len() {
+        if u32_at(in s, k) == x {
+            return true;
+        }
+    }
+    false
+}
+
+// Whether the return `ret` returns, last, an iconst of `failing`, with as
+// many values as `results`.
+fn returns_status(in f: Func, ret: u32, results: u64, failing: u64) -> bool {
+    let n = f.nargs(ret);
+    if n != results || n == 0 {
+        return false;
+    }
+    let d = f.def_inst(f.arg(ret, wrapping_sub(n, 1)));
+    d != NONE && f.op(d) == OP_ICONST && f.inst(w(d)).imm == failing
+}
+
+// `forward_error_records`.
+pub fn forward_error_records(inout f: Func) {
+    let entry = f.first_block();
+    if entry == NONE {
+        return;
+    }
+    let all = layout_insts(in f);
+    let uses = uses_of(in f, in all);
+    let mut preds = ChunkSeq::new[u64]();
+    preds.resize(f.nblocks(), 0);
+    let mut block_of = ChunkSeq::new[u32]();
+    block_of.resize(f.ninsts(), NONE);
+    for q in 0..all.len() {
+        let inst = u32_at(in all, q);
+        let ok = block_of.try_set(w(inst), f.inst(w(inst)).block);
+        for d in 0..f.ndests(inst) {
+            let to = w(f.dest_block(inst, d));
+            let ok2 = preds.try_set(to, inc(g64(in preds, to)));
+        }
+    }
+    for q in 0..all.len() {
+        let addr = u32_at(in all, q);
+        let call_block = g32(in block_of, w(addr));
+        if f.op(addr) != OP_STACK_ADDR || f.inst(w(addr)).block == NONE {
+            continue;
+        }
+        let row = f.inst(w(addr));
+        let slot = f.slot(row.imm);
+        if slot.kind != S_EXPLICIT || slot.size < ERROR_PAYLOAD_OFFSET {
+            continue;
+        }
+        let size = slot.size;
+        let record = f.result(addr, ADDR_RESULT);
+        let all_users = users(in uses, record);
+        let mut calls = ChunkSeq::new[u32]();
+        let mut loads = ChunkSeq::new[u32]();
+        for k in 0..all_users.len() {
+            let user = u32_at(in all_users, k);
+            let op = f.op(user);
+            if op == OP_CALL || op == OP_RETURN_CALL {
+                calls.push(user);
+            } else if op == OP_LOAD
+                && f.resolve(f.arg(user, LOAD_ADDR_ARG)) == record
+                && f.inst(w(user)).off >= ERROR_PAYLOAD_OFFSET
+                && f.inst(w(user)).off < OFFSET_LIMIT
+            {
+                loads.push(user);
+            }
+        }
+        if calls.len() != 1 {
+            continue;
+        }
+        let call = u32_at(in calls, 0);
+        if row.off != 0
+            || wrapping_add(calls.len(), loads.len()) != all_users.len()
+            || loads.len() == 0
+        {
+            continue;
+        }
+        // The call passes the record once.
+        let call_vals = values_of(in f, call);
+        let mut passed: u64 = 0;
+        for k in 0..call_vals.len() {
+            if u32_at(in call_vals, k) == record {
+                passed = inc(passed);
+            }
+        }
+        if passed != 1 {
+            continue;
+        }
+        let error_block = g32(in block_of, w(u32_at(in loads, 0)));
+        if error_block == NONE
+            || error_block == entry
+            || g64(in preds, w(error_block)) != 1
+            || f.nparams(error_block) != 0
+            || f.inst(w(call)).block != call_block
+        {
+            continue;
+        }
+        // A register-status failure call returns (result, status), and its
+        // block branches to the error block when the status equals `k`,
+        // then returns that same `k`.
+        if f.nresults(call) != FAILING_CALL_RESULTS {
+            continue;
+        }
+        let results = f.nresults(call);
+        let status = f.result(call, STATUS_RESULT);
+        let term = f.last_inst(call_block);
+        if term == NONE || f.op(term) != OP_BRIF {
+            continue;
+        }
+        if f.dest_block(term, BRIF_TAKEN_DEST) != error_block {
+            continue;
+        }
+        let test = f.def_inst(f.arg(term, BRIF_CONDITION_ARG));
+        if test == NONE || f.op(test) != OP_ICMP_IMM {
+            continue;
+        }
+        let test_row = f.inst(w(test));
+        if test_row.cond != CC_EQ || f.resolve(f.arg(test, 0)) != status {
+            continue;
+        }
+        let failing = test_row.imm;
+        // The loads, their stores and constants, then a return.
+        let mut own = NONE;
+        let mut copied = ChunkSeq::new[u64]();
+        let mut remove = ChunkSeq::new[u32]();
+        let mut loaded_value = ChunkSeq::new[u32]();
+        let mut loaded_offset = ChunkSeq::new[u64]();
+        let mut ok = true;
+        let mut returns = false;
+        let mut i = f.first_inst(error_block);
+        loop {
+            if i == NONE {
+                break;
+            }
+            let op = f.op(i);
+            if op == OP_LOAD && f.resolve(f.arg(i, LOAD_ADDR_ARG)) == record {
+                loaded_value.push(f.result(i, 0));
+                loaded_offset.push(f.inst(w(i)).off);
+                remove.push(i);
+            } else if op == OP_STORE {
+                let value = f.resolve(f.arg(i, STORE_VALUE_ARG));
+                let to = f.resolve(f.arg(i, STORE_ADDR_ARG));
+                let offset = f.inst(w(i)).off;
+                let mut matched = false;
+                for k in 0..loaded_value.len() {
+                    if u32_at(in loaded_value, k) == value && g64(in loaded_offset, k) == offset {
+                        matched = true;
+                    }
+                }
+                let mut is_param = false;
+                for k in 0..f.nparams(entry) {
+                    if f.param(entry, k) == to {
+                        is_param = true;
+                    }
+                }
+                if !matched || !is_param || (own != NONE && own != to) {
+                    ok = false;
+                    break;
+                }
+                own = to;
+                copied.push(offset);
+                remove.push(i);
+            } else if op == OP_RETURN {
+                returns = returns_status(in f, i, results, failing);
+            } else if op != OP_ICONST {
+                ok = false;
+                break;
+            }
+            i = f.next_inst(i);
+        }
+        if own == NONE || !ok || !returns {
+            continue;
+        }
+        // The whole payload, word by word, and nothing else read from it.
+        let words = wrapping_sub(size, ERROR_PAYLOAD_OFFSET) / RECORD_WORD_BYTES;
+        if copied.len() != words {
+            continue;
+        }
+        let mut seen = ChunkSeq::new[u8]();
+        seen.resize(words, 0);
+        let mut whole = true;
+        for k in 0..copied.len() {
+            let off = g64(in copied, k);
+            let at = (wrapping_sub(off, ERROR_PAYLOAD_OFFSET)) / RECORD_WORD_BYTES;
+            if off < ERROR_PAYLOAD_OFFSET
+                || wrapping_sub(off, ERROR_PAYLOAD_OFFSET) % RECORD_WORD_BYTES != 0
+                || at >= words
+                || seen.try_get(at).unwrap_or(1) != 0
+            {
+                whole = false;
+                break;
+            }
+            let ok2 = seen.try_set(at, 1);
+        }
+        if !whole || loads.len() != remove.len() / 2 {
+            continue;
+        }
+        // Only the copied words may be read from the record: every use of
+        // a loaded value is one of the removed instructions.
+        let mut stray = false;
+        for k in 0..loaded_value.len() {
+            let v = u32_at(in loaded_value, k);
+            let uses_of_v = users(in uses, v);
+            if uses_of_v.len() == 0 {
+                stray = true;
+            }
+            for j in 0..uses_of_v.len() {
+                if !contains(in remove, u32_at(in uses_of_v, j)) {
+                    stray = true;
+                }
+            }
+        }
+        if stray {
+            continue;
+        }
+        for k in 0..remove.len() {
+            f.remove_inst(u32_at(in remove, k));
+        }
+        f.detach_results(addr);
+        f.remove_inst(addr);
+        f.alias(record, own);
+    }
+}
