@@ -32,6 +32,32 @@ fn actual_shared_module_union_and_repeated_results_match_evaluator() {
     assert_eq!(batch.stats().runs, 40);
 }
 #[test]
+fn unrelated_functions_do_not_count_toward_the_batch() {
+    use std::fmt::Write as _;
+
+    let cap = BatchLimits::default().max_functions;
+    let mut source = "fn helper() -> u64 { 42 } fn test_entry() -> u64 { helper() }".to_string();
+    for n in 0..cap {
+        writeln!(source, "fn unused_{n}() -> u64 {{ 0 }}").unwrap();
+    }
+    let w = world(&source);
+    let mut batch = NativeBatch::compile(&w, &["test_entry"], BatchLimits::default()).unwrap();
+    assert_eq!(batch.stats().defined_functions, 2);
+    assert_eq!(batch.run("test_entry").unwrap().to_string(), "42");
+    let error = NativeBatch::compile(
+        &w,
+        &["test_entry"],
+        BatchLimits {
+            max_functions: 1,
+            ..BatchLimits::default()
+        },
+    )
+    .err()
+    .unwrap();
+    assert!(error.contains("reachable function limit"), "{error}");
+}
+
+#[test]
 fn scalar_abis_are_cached_and_results_survive_module_drop() {
     let w = world(
         "fn signed() -> i64 { -7 } fn byte() -> u8 { 255 } fn wide() -> u64 { 18446744073709551615 } fn yes() -> bool { true } fn real() -> f64 { 3.5 } fn unit() {} ",

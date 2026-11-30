@@ -247,10 +247,18 @@ pub fn lower(checked: &Checked) -> Program {
     lower_world(&checked.world)
 }
 pub fn lower_world(world: &World) -> Program {
+    lower_functions(world, world.functions.values())
+}
+
+/// Lower the selected top-level bodies and the nested functions they create.
+/// Name and type lookup still uses the original checked world.
+pub(crate) fn lower_functions<'a>(
+    world: &World,
+    functions: impl IntoIterator<Item = &'a Function>,
+) -> Program {
     let mut program = Program::default();
-    let mut pending = world
-        .functions
-        .values()
+    let mut pending = functions
+        .into_iter()
         .cloned()
         .map(|f| {
             let caps = f
