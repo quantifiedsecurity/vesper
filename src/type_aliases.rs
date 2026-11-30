@@ -508,7 +508,7 @@ pub(crate) fn expand(module: &Module) -> Result<Module, Diagnostic> {
     for item in &mut expanded.items {
         expander.item(item)?;
     }
-    let scopes = crate::packages::generic_scopes(&expanded.items);
+    let scopes = generic_scopes(&expanded.items);
     for bound in &mut expanded.trait_bounds {
         let locals = scopes.get(&bound.owner).map_or(&[][..], Vec::as_slice);
         let bindings = bind_names(locals);
@@ -520,4 +520,36 @@ pub(crate) fn expand(module: &Module) -> Result<Module, Diagnostic> {
         expander.effects(&mut region.emits, &Bindings::new(), &region.expanded, 0)?;
     }
     Ok(expanded)
+}
+
+/// The generic parameters in scope for each trait-bound owner of a module,
+/// keyed as the parser writes `TraitBoundSyntax::owner`: a function `f`, an
+/// inherent method `Type::m` (the impl's parameters, then the method's) or a
+/// type `Type`.
+pub(crate) fn generic_scopes(items: &[Item]) -> BTreeMap<String, Vec<String>> {
+    let names = |gs: &[Generic]| gs.iter().map(|g| g.name.clone()).collect::<Vec<_>>();
+    let mut out = BTreeMap::new();
+    for item in items {
+        match item {
+            Item::Function(f) => {
+                out.insert(f.name.clone(), names(&f.generics));
+            }
+            Item::Adt(a) => {
+                out.insert(a.name.clone(), names(&a.generics));
+            }
+            Item::Impl {
+                ty,
+                generics,
+                methods,
+            } => {
+                for m in methods {
+                    let mut params = names(generics);
+                    params.extend(names(&m.generics));
+                    out.insert(format!("{}::{}", ty.name(), m.name), params);
+                }
+            }
+            Item::Effect(_) | Item::Trait(_) | Item::Conformance(_) => {}
+        }
+    }
+    out
 }

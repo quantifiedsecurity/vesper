@@ -2039,7 +2039,7 @@ impl Loader<'_> {
                 // Trait bounds and `use model` scopes are side tables keyed by
                 // owner name and span: rename the owner and shift the spans.
                 // A bound's arguments see its owner's generic parameters.
-                let scopes = generic_scopes(&m.parsed.items);
+                let scopes = crate::type_aliases::generic_scopes(&m.parsed.items);
                 for b in &m.parsed.trait_bounds {
                     let mut b = b.clone();
                     let mark = renamer.types.len();
@@ -2826,38 +2826,6 @@ impl<'a> Resolver<'a> {
 /// A qualified path written in source: `self::..`, `super::..`, `@scope/name::..`.
 fn is_qualified(name: &str) -> bool {
     name.starts_with("self::") || name.starts_with("super::") || name.starts_with('@')
-}
-
-/// The generic parameters in scope for each trait-bound owner of a module,
-/// keyed as the parser writes `TraitBoundSyntax::owner`: a function `f`, an
-/// inherent method `Type::m` (the impl's parameters, then the method's) or a
-/// type `Type`.
-pub(crate) fn generic_scopes(items: &[Item]) -> BTreeMap<String, Vec<String>> {
-    let names = |gs: &[Generic]| gs.iter().map(|g| g.name.clone()).collect::<Vec<_>>();
-    let mut out = BTreeMap::new();
-    for item in items {
-        match item {
-            Item::Function(f) => {
-                out.insert(f.name.clone(), names(&f.generics));
-            }
-            Item::Adt(a) => {
-                out.insert(a.name.clone(), names(&a.generics));
-            }
-            Item::Impl {
-                ty,
-                generics,
-                methods,
-            } => {
-                for m in methods {
-                    let mut params = names(generics);
-                    params.extend(names(&m.generics));
-                    out.insert(format!("{}::{}", ty.name(), m.name), params);
-                }
-            }
-            Item::Effect(_) | Item::Trait(_) | Item::Conformance(_) => {}
-        }
-    }
-    out
 }
 
 /// Enum variants and effect operations: names that stay global.

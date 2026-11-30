@@ -856,6 +856,7 @@ impl CheckedCompilation {
         Self { checked, ir }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn take_ir(&mut self, optimize: bool) -> Result<crate::ir::Program, String> {
         crate::ir_opt_policy::prepare(self.ir_input(), optimize)
     }

@@ -1,6 +1,7 @@
 //! Lower typed process pipelines and implicit borrowed views.
 use super::World;
 use crate::ast::{Arg, Expr, ExprKind, Function, Item, Module, OS_STR_VIEW_TYPE, Pass, Type};
+#[cfg(not(target_arch = "wasm32"))]
 use crate::packages::script::PROCESS_PACKAGE;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -8,11 +9,15 @@ use std::{
 };
 
 pub(super) const PIPE_OPERATOR: &str = "|";
+/// The browser build has no package loader, so it has no process builders.
 const PIPE_BUILDERS: [&str; 2] = ["pipe_commands", "pipe_command"];
 
+#[cfg(not(target_arch = "wasm32"))]
 static BUILDERS: LazyLock<[String; PIPE_BUILDERS.len()]> = LazyLock::new(|| {
     PIPE_BUILDERS.map(|name| crate::packages::mangled(PROCESS_PACKAGE, &[], name))
 });
+#[cfg(target_arch = "wasm32")]
+static BUILDERS: LazyLock<[String; 0]> = LazyLock::new(|| []);
 
 pub(super) fn pipe_function<'a>(world: &'a World, left: &Type) -> Option<&'a Function> {
     BUILDERS.iter().find_map(|name| {
