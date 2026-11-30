@@ -17,6 +17,11 @@ const TEN: u64 = 10;
 const MAX_STATUS_EXCLUSIVE: u64 = 600;
 const EXTENSION_X: u8 = 120;
 const EXTENSION_DASH: u8 = 45;
+const PARAMETER_QUERY: Str = "query";
+const PARAMETER_HEADER: Str = "header";
+const PARAMETER_PATH: Str = "path";
+const PARAMETER_COOKIE: Str = "cookie";
+const JSON_TRUE: Str = "true";
 
 pub copy enum StatusPattern {
     Exact(u64),
@@ -48,6 +53,207 @@ pub copy struct Operation {
     pub path: SourceRange,
     pub operation_id: SourceRange,
     pub responses: SourceRange,
+}
+
+pub copy enum ParameterLocation {
+    Query,
+    Header,
+    Path,
+    Cookie,
+}
+
+// Name and schema spans point into the original document. This is an
+// operation-level reader; callers must still merge path-level parameters and
+// validate each schema before generating an HTTP handler.
+pub copy struct OperationParameter {
+    pub name: SourceRange,
+    pub location: ParameterLocation,
+    pub required: bool,
+    pub schema: SourceRange,
+}
+
+pub fn operation_parameters(
+    in input: Slice[u8],
+    operation: SourceRange,
+    budget: JsonBudget,
+    max_parameters: u64
+) -> Option[ChunkSeq[OperationParameter]] {
+    if operation.start > operation.end || operation.end > input.len() {
+        return Option::None;
+    }
+    let source = input[operation.start..operation.end];
+    let limits = Limits {
+        max_input_bytes: budget.max_input_bytes,
+        max_depth: budget.max_depth,
+        max_tokens: budget.max_tokens,
+        max_string_bytes: budget.max_string_bytes,
+        max_total_string_bytes: budget.max_total_string_bytes,
+        max_work: budget.max_work,
+        max_index_bytes: budget.max_index_bytes
+    };
+    let mut doc = doc_new();
+    if !parsed(inout doc, in source, limits) {
+        return Option::None;
+    }
+    match tok(in doc.tokens, ROOT_INDEX).kind {
+        Kind::Object => {},
+        _ => return Option::None
+    }
+    let (checked, parameters) = lookup_checked(
+        in doc,
+        in source,
+        ROOT_INDEX,
+        in "parameters".as_bytes(),
+        budget.max_work
+    );
+    if !checked {
+        return Option::None;
+    }
+    let mut result = ChunkSeq::new[OperationParameter]();
+    let parameters = match parameters {
+        Option::Some(value) => value,
+        Option::None => return Option::Some(result)
+    };
+    let array = tok(in doc.tokens, parameters);
+    match array.kind {
+        Kind::Array => {},
+        _ => return Option::None
+    }
+    let mut index = wrapping_add(parameters, 1);
+    loop {
+        if index >= array.next {
+            break;
+        }
+        if result.len() >= max_parameters {
+            return Option::None;
+        }
+        let item = tok(in doc.tokens, index);
+        match item.kind {
+            Kind::Object => {},
+            _ => return Option::None
+        }
+        let (ref_checked, reference) = lookup_checked(
+            in doc,
+            in source,
+            index,
+            in "$ref".as_bytes(),
+            budget.max_work
+        );
+        let (content_checked, content) = lookup_checked(
+            in doc,
+            in source,
+            index,
+            in "content".as_bytes(),
+            budget.max_work
+        );
+        if !ref_checked
+            || reference != Option::None
+            || !content_checked
+            || content != Option::None
+        {
+            return Option::None;
+        }
+        let name_index = match lookup(
+            in doc,
+            in source,
+            index,
+            in "name".as_bytes(),
+            budget.max_work
+        ) {
+            Option::Some(value) => value,
+            Option::None => return Option::None
+        };
+        let name = match decoded_string(in doc, in source, name_index) {
+            Option::Some(value) => value,
+            Option::None => return Option::None
+        };
+        if name.len() == 0 {
+            return Option::None;
+        }
+        let in_index = match lookup(in doc, in source, index, in "in".as_bytes(), budget.max_work) {
+            Option::Some(value) => value,
+            Option::None => return Option::None
+        };
+        let location = match decoded_string(in doc, in source, in_index) {
+            Option::Some(value) => value,
+            Option::None => return Option::None
+        };
+        let location = if location.as_slice().eq(in PARAMETER_QUERY.as_bytes()) {
+            ParameterLocation::Query
+        } else if location.as_slice().eq(in PARAMETER_HEADER.as_bytes()) {
+            ParameterLocation::Header
+        } else if location.as_slice().eq(in PARAMETER_PATH.as_bytes()) {
+            ParameterLocation::Path
+        } else if location.as_slice().eq(in PARAMETER_COOKIE.as_bytes()) {
+            ParameterLocation::Cookie
+        } else {
+            return Option::None;
+        };
+        for prior in result.as_slice() {
+            if prior.location == location
+                && string_equals(
+                    in input[wrapping_add(prior.name.start, 1)..wrapping_sub(prior.name.end, 1)],
+                    in name.as_slice()
+                )
+            {
+                return Option::None;
+            }
+        }
+        let (required_checked, required_index) = lookup_checked(
+            in doc,
+            in source,
+            index,
+            in "required".as_bytes(),
+            budget.max_work
+        );
+        if !required_checked {
+            return Option::None;
+        }
+        let required = match required_index {
+            Option::Some(value) => {
+                let token = tok(in doc.tokens, value);
+                match token.kind {
+                    Kind::Bool => {},
+                    _ => return Option::None
+                }
+                source[token.start..token.end].eq(in JSON_TRUE.as_bytes())
+            },
+            Option::None => false,
+        };
+        if location == ParameterLocation::Path && !required {
+            return Option::None;
+        }
+        let schema_index = match lookup(
+            in doc,
+            in source,
+            index,
+            in "schema".as_bytes(),
+            budget.max_work
+        ) {
+            Option::Some(value) => value,
+            Option::None => return Option::None
+        };
+        let schema = tok(in doc.tokens, schema_index);
+        match schema.kind {
+            Kind::Object | Kind::Bool => {},
+            _ => return Option::None
+        }
+        let name_token = tok(in doc.tokens, name_index);
+        result.push(OperationParameter {
+            name: SourceRange {
+                start: wrapping_add(operation.start, name_token.start),
+                end: wrapping_add(operation.start, name_token.end)
+            },
+            location: location,
+            required: required,
+            schema: SourceRange {
+                start: wrapping_add(operation.start, schema.start),
+                end: wrapping_add(operation.start, schema.end)
+            }
+        });
+        index = item.next;
+    }
+    Option::Some(result)
 }
 
 fn method(in text: Slice[u8]) -> Option[HttpMethod] {
@@ -514,6 +720,83 @@ pub fn operations(
 }
 
 test {
+    fn test_parameters_from_document_operation() -> bool {
+        let input = "{\"openapi\":\"3.1.0\",\"paths\":{\"/x/{id}\":{\"get\":{\"operationId\":\"read\",\"parameters\":[{\"name\":\"id\",\"in\":\"path\",\"required\":true,\"schema\":{\"type\":\"string\"}}],\"responses\":{\"200\":{}}}}}}";
+        let ops = match operations(in input.as_bytes(), budget(), 1, 1, 1) {
+            Option::Some(value) => value,
+            Option::None => return false
+        };
+        let op = match ops.try_get(0) {
+            Option::Some(value) => value,
+            Option::None => return false
+        };
+        let params = match operation_parameters(in input.as_bytes(), op.object, budget(), 1) {
+            Option::Some(value) => value,
+            Option::None => return false
+        };
+        let param = match params.try_get(0) {
+            Option::Some(value) => value,
+            Option::None => return false
+        };
+        let bytes = input.as_bytes();
+        param.required
+            && param.location == ParameterLocation::Path
+            && bytes[param.name.start..param.name.end].eq(in "\"id\"".as_bytes())
+            && bytes[param.schema.start..param.schema.end].eq(in "{\"type\":\"string\"}".as_bytes())
+    }
+    fn test_parameters_reject_ambiguous_and_unsupported_cases() -> bool {
+        let duplicate = "{\"parameters\":[{\"name\":\"id\",\"in\":\"query\",\"schema\":{}},{\"name\":\"\\u0069d\",\"in\":\"query\",\"schema\":{}}]}";
+        let optional_path = "{\"parameters\":[{\"name\":\"id\",\"in\":\"path\",\"schema\":{}}]}";
+        let reference = "{\"parameters\":[{\"$ref\":\"#/components/parameters/id\"}]}";
+        let limit = "{\"parameters\":[{\"name\":\"id\",\"in\":\"query\",\"schema\":{}}]}";
+        operation_parameters(
+            in duplicate.as_bytes(),
+            SourceRange { start: 0, end: duplicate.len() },
+            budget(),
+            2
+        )
+            == Option::None
+            && operation_parameters(
+                in optional_path.as_bytes(),
+                SourceRange { start: 0, end: optional_path.len() },
+                budget(),
+                1
+            )
+                == Option::None
+            && operation_parameters(
+                in reference.as_bytes(),
+                SourceRange { start: 0, end: reference.len() },
+                budget(),
+                1
+            )
+                == Option::None
+            && operation_parameters(
+                in limit.as_bytes(),
+                SourceRange { start: 0, end: limit.len() },
+                budget(),
+                0
+            )
+                == Option::None
+    }
+    fn test_reads_operation_parameters_with_original_spans() -> bool {
+        let input = "{\"async\":false,\"parameters\":[{\"name\":\"id\",\"in\":\"path\",\"required\":true,\"schema\":{\"type\":\"string\"}},{\"name\":\"limit\",\"in\":\"query\",\"schema\":true}]}";
+        let bytes = input.as_bytes();
+        let range = SourceRange { start: 0, end: input.len() };
+        let result = match operation_parameters(in input.as_bytes(), range, budget(), 2) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        match (result.try_get(0), result.try_get(1)) {
+            (Option::Some(path), Option::Some(query)) =>
+                path.location == ParameterLocation::Path
+                    && path.required
+                    && query.location == ParameterLocation::Query
+                    && !query.required
+                    && bytes[path.name.start..path.name.end].eq(in "\"id\"".as_bytes())
+                    && bytes[query.schema.start..query.schema.end].eq(in "true".as_bytes()),
+            _ => false,
+        }
+    }
     fn test_response_audit_preserves_keys_and_decoded_identity() -> bool {
         let old = "{\"openapi\":\"3.1.0\",\"paths\":{\"/a\":{\"get\":{\"operationId\":\"read\",\"responses\":{\"200\":{},\"2XX\":{},\"default\":{}}}}}}";
         let compatible = "{\"openapi\":\"3.1.0\",\"paths\":{\"/\\u0061\":{\"get\":{\"operationId\":\"r\\u0065ad\",\"responses\":{\"default\":{},\"2XX\":{},\"201\":{},\"200\":{}}}}}}";
