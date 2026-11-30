@@ -1,10 +1,32 @@
 use self::proto_message::{parse_message, Message, Field};
 use self::proto_lexer::{tokenize};
+use self::proto_presence::{
+    parse_presence, resolve_scalar_presence, FieldPresence, ResolvedPresence
+};
 
 // Conservative compatibility check for the currently supported single flat
 // message subset. It is not a complete descriptor or source SemVer audit:
-// nested declarations, services and Editions features still require resolution
-// by a complete schema compiler.
+// nested declarations, services and other Editions features still require
+// resolution by a complete schema compiler.
+
+fn effective_presence(
+    in fields: Slice[ResolvedPresence],
+    in message: Message,
+    field: Field
+) -> Option[FieldPresence] {
+    for item in fields {
+        if item.number == field.number {
+            return Option::Some(item.presence);
+        }
+    }
+    resolve_scalar_presence(
+        message.syntax,
+        field.optional,
+        Option::None,
+        Option::None,
+        Option::None
+    )
+}
 fn same_package(in old: Slice[u8], in a: Message, in new: Slice[u8], in b: Message) -> bool {
     let old_tokens = match tokenize(in old[a.package_start..a.package_end]) {
         Option::Some(value) => value,
@@ -96,11 +118,29 @@ pub fn compatible(
     if old_source.len() > max_source_bytes || new_source.len() > max_source_bytes {
         return false;
     }
-    let old = match parse_message(in old_source) {
+    let mut old_normalized = ChunkSeq::new[u8]();
+    let mut old_presence = ChunkSeq::new[ResolvedPresence]();
+    match parse_presence(in old_source, max_source_bytes, max_items) {
+        Option::Some(value) => {
+            old_normalized.extend(in value.normalized.as_slice());
+            old_presence.extend(in value.fields.as_slice());
+        },
+        Option::None => old_normalized.extend(in old_source),
+    }
+    let mut new_normalized = ChunkSeq::new[u8]();
+    let mut new_presence = ChunkSeq::new[ResolvedPresence]();
+    match parse_presence(in new_source, max_source_bytes, max_items) {
+        Option::Some(value) => {
+            new_normalized.extend(in value.normalized.as_slice());
+            new_presence.extend(in value.fields.as_slice());
+        },
+        Option::None => new_normalized.extend(in new_source),
+    }
+    let old = match parse_message(in old_normalized.as_slice()) {
         Option::Some(value) => value,
         Option::None => return false,
     };
-    let new = match parse_message(in new_source) {
+    let new = match parse_message(in new_normalized.as_slice()) {
         Option::Some(value) => value,
         Option::None => return false,
     };
@@ -142,6 +182,9 @@ pub fn compatible(
                 if !same_name(in old_source, field, in new_source, candidate)
                     || field.repeated != candidate.repeated
                     || field.optional != candidate.optional
+                    || (old_presence.len() > 0 || new_presence.len() > 0)
+                        && effective_presence(in old_presence.as_slice(), in old, field)
+                            != effective_presence(in new_presence.as_slice(), in new, candidate)
                     || !old_source[field.type_start..field.type_end]
                         .eq(in new_source[candidate.type_start..candidate.type_end])
                 {
@@ -162,6 +205,27 @@ pub fn compatible(
 }
 
 test {
+    fn test_editions_presence_compatibility() -> bool {
+        let explicit = "edition = \"2024\"; message M { uint64 a = 1; }";
+        let implicit = "edition = \"2024\"; option features.field_presence = IMPLICIT; message M { uint64 a = 1; }";
+        let overridden = "edition = \"2024\"; option features.field_presence = IMPLICIT; message M { uint64 a = 1 [features.field_presence = EXPLICIT]; }";
+        let required = "edition = \"2024\"; message M { uint64 a = 1 [features.field_presence = LEGACY_REQUIRED]; }";
+        compatible(in explicit.as_bytes(), in overridden.as_bytes(), 256, 1)
+            && !compatible(in explicit.as_bytes(), in implicit.as_bytes(), 256, 1)
+            && !compatible(in implicit.as_bytes(), in explicit.as_bytes(), 256, 1)
+            && !compatible(in explicit.as_bytes(), in required.as_bytes(), 256, 1)
+    }
+
+    fn test_editions_scoped_presence_and_removal() -> bool {
+        let old = "edition = \"2023\"; message M { option features.field_presence = IMPLICIT; uint64 a = 1; uint64 b = 2 [features.field_presence = EXPLICIT]; }";
+        let same = "edition = \"2023\"; option features.field_presence = IMPLICIT; message M { uint64 a = 1; uint64 b = 2 [features.field_presence = EXPLICIT]; }";
+        let removed = "edition = \"2023\"; option features.field_presence = IMPLICIT; message M { reserved 2; reserved \"b\"; uint64 a = 1; }";
+        let changed = "edition = \"2023\"; option features.field_presence = IMPLICIT; message M { uint64 a = 1; uint64 b = 2; }";
+        compatible(in old.as_bytes(), in same.as_bytes(), 256, 2)
+            && compatible(in old.as_bytes(), in removed.as_bytes(), 256, 2)
+            && !compatible(in old.as_bytes(), in changed.as_bytes(), 256, 2)
+            && !compatible(in old.as_bytes(), in same.as_bytes(), 256, 1)
+    }
     fn test_rejects_presence_and_dialect_changes() -> bool {
         let explicit = "syntax = \"proto3\"; message M { optional bool flag = 1; }";
         let implicit = "syntax = \"proto3\"; message M { bool flag = 1; }";
