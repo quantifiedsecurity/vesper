@@ -1809,10 +1809,16 @@ const SOURCE: Board = {
     Board { row, low }
 };
 const ROW: [u64; 2] = {
-    let word = 0x0123_4567_89ab_cdefu64;
+    let row = ORIGINAL.row;
+    let word = row[1];
     let first = word;
-    let word = 0xfedc_ba98_7654_323bu64;
+    let word = SECOND;
     [first, word]
+};
+const SECOND: u64 = ORIGINAL.row[0];
+const ORIGINAL: Board = Board {
+    row: [0xfedc_ba98_7654_323bu64, 0x0123_4567_89ab_cdefu64],
+    low: 0
 };
 fn main() -> u64 {
     let mut local = ALIAS;

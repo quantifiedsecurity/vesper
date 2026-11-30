@@ -8,7 +8,7 @@
 // its scalar type (an integer that fits a kind narrower than 128 bits,
 // `bool`, `f64`, or the negation of such a literal), a tuple, array or
 // struct of such values, or a call of another such constant. Checked
-// lexical lets over encodable values are substituted first.
+// lexical lets and projections over encodable values are resolved first.
 
 use @vesper/check-data::names::{Names};
 use @vesper/check-data::types::{TyKind, Types};
@@ -29,6 +29,7 @@ const X_LITERAL: u8 = 1;
 const X_NAME: u8 = 2;
 const X_TUPLE: u8 = 3;
 const X_STRUCT: u8 = 4;
+const X_INDEX: u8 = 6;
 const X_UNARY: u8 = 7;
 const X_BLOCK: u8 = 10;
 const X_CALL: u8 = 11;
@@ -299,6 +300,23 @@ copy struct ConstantBinding {
     value: u64,
 }
 
+// Follow already-normalized aliases without expanding the whole aggregate.
+fn constant_tree(in a: Ast, in names: Names, id: u64, depth: u64) -> u64 {
+    let mut current = id;
+    for _ in depth..MAX_CONST_DEPTH {
+        let value = a.ex(current);
+        if value.kind != X_CALL || value.n != 0 {
+            return current;
+        }
+        let callee = a.ex(value.a);
+        if callee.kind != X_NAME || !is_const_function(in names, n32(callee.a)) {
+            return current;
+        }
+        current = body_of(in a, n32(callee.a));
+    }
+    NONE64
+}
+
 struct ConstantNormalizer {
     bindings: ChunkSeq[ConstantBinding],
     first_binding: u64,
@@ -382,6 +400,8 @@ impl ConstantNormalizer {
                     return NONE64;
                 }
             }
+        } else if e.kind == X_FIELD || e.kind == X_INDEX {
+            return self.projection(inout a, in names, in types, in world, e, next);
         } else if e.kind == X_TUPLE || e.kind == X_STRUCT {
             let tuple = e.kind == X_TUPLE;
             let mut children = ChunkSeq::new[u64]();
@@ -449,6 +469,39 @@ impl ConstantNormalizer {
         id
     }
 
+    fn projection(
+        inout self,
+        inout a: Ast,
+        in names: Names,
+        in types: Types,
+        in world: World,
+        e: Ex,
+        depth: u64
+    ) -> u64 {
+        let base = self.expression(inout a, in names, in types, in world, e.a, depth);
+        let base = constant_tree(in a, in names, base, depth);
+        if base == NONE64 {
+            return NONE64;
+        }
+        let tree = a.ex(base);
+        if e.kind == X_FIELD && tree.kind == X_STRUCT {
+            for i in 0..tree.n {
+                let at = tree.b +% i *% CONSTANT_FIELD_WORDS;
+                if xs(in a, at) == e.b {
+                    return xs(in a, at +% CONSTANT_FIELD_VALUE_OFFSET);
+                }
+            }
+        } else if e.kind == X_INDEX && tree.kind == X_TUPLE {
+            let index = self.expression(inout a, in names, in types, in world, e.b, depth);
+            let index = constant_tree(in a, in names, index, depth);
+            let value = a.ex(index);
+            if value.kind == X_LITERAL && value.a == Lit::Int && value.c == 0 && value.b < tree.n {
+                return xs(in a, tree.a +% value.b);
+            }
+        }
+        NONE64
+    }
+
     fn block(
         inout self,
         inout a: Ast,
@@ -498,8 +551,8 @@ pub fn lower_table_reads(inout a: Ast, inout names: Names, in types: Types, in w
         if !f.has_body || f.param_count != 0 || !is_const_function(in names, f.name) {
             continue;
         }
-        if !aggregate(in types, in world, f.result)
-            || !normalizer.normalize(inout a, in names, in types, in world, fi, 0)
+        if !normalizer.normalize(inout a, in names, in types, in world, fi, 0)
+            || !aggregate(in types, in world, f.result)
         {
             continue;
         }
