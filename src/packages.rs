@@ -511,6 +511,20 @@ pub fn load(dir: &Path) -> Result<Assembled, String> {
     load_for_target(dir, None, false)
 }
 
+/// Check a replacement for one package source without writing the file.
+pub fn load_with_source(dir: &Path, path: &Path, source: &str) -> Result<Assembled, String> {
+    let path = normalize(path);
+    load_with_parser(
+        dir,
+        None,
+        Some((&path, source)),
+        true,
+        None,
+        false,
+        std::env::consts::OS,
+    )
+}
+
 /// Include test-only declarations in the root package. Dependencies are
 /// loaded in ordinary mode.
 pub fn load_for_tests(dir: &Path) -> Result<Assembled, String> {

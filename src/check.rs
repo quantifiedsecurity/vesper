@@ -49,6 +49,9 @@ mod try_option;
 mod world_mode;
 pub use world_mode::AdtTable;
 
+#[path = "check/call_markers.rs"]
+pub mod call_markers;
+
 const TRY_OPERAND: &str = "'?' requires Result[T, E], or Option[T] in a function returning Option";
 #[path = "seq/check.rs"]
 mod seq_rules;
@@ -3468,6 +3471,15 @@ impl Checker<'_> {
             inner_expected.clone()
         };
         let actual = self.expr_expected(&arg.expr, env, Usage::Own, &value_expected);
+        if !arg.explicit {
+            self.record_call_marker(
+                &arg.expr,
+                &span,
+                Pass::Sink,
+                &actual,
+                Place::from_expr(&arg.expr).is_some(),
+            );
+        }
         if boxing_object {
             // A boxed trait object (§7.3): the box holds the concrete value,
             // whose conformance the frontend selects at this call.
@@ -3884,7 +3896,7 @@ impl Checker<'_> {
                 .collect::<Vec<_>>(),
             env,
         );
-        for ((expr, explicit), param) in actuals.into_iter().zip(&f.params) {
+        for (index, ((expr, explicit), param)) in actuals.into_iter().zip(&f.params).enumerate() {
             let pass = match param.pass {
                 Pass::In => SugarPass::In,
                 Pass::Inout => SugarPass::Inout,
@@ -4051,6 +4063,9 @@ impl Checker<'_> {
                     self.expr_expected(expr, env, usage, &target)
                 }
             };
+            if explicit.is_none() && (receiver.is_none() || index != 0) {
+                self.record_call_marker(expr, &span, param.pass, &actual, place.is_some());
+            }
             if lent_closure {
                 self.lent_closures.remove(&(expr.span.start, expr.span.end));
                 let captured = self.lent_captures.split_off(captures_base);

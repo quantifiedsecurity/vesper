@@ -94,6 +94,9 @@ impl Checker<'_> {
                     );
                 }
                 let t = self.expr(&a.expr, env, Usage::Own);
+                if !a.explicit {
+                    self.record_place_marker(&a.expr, &span, Pass::Sink, &t);
+                }
                 if !is_seq_type(&t) && t != Type::Infer {
                     self.error(
                         "E1525",
@@ -166,6 +169,9 @@ impl Checker<'_> {
                     );
                 }
                 let t = self.expr_expected(&a.expr, env, Usage::Own, &first);
+                if !a.explicit {
+                    self.record_place_marker(&a.expr, &span, Pass::Sink, &t);
+                }
                 self.expect_type(&first, &t, span);
                 continue;
             }
@@ -624,6 +630,14 @@ impl Checker<'_> {
                 }
             } else if i < arity {
                 let t = self.expr_expected(&a.expr, env, Usage::Own, &elem_ty);
+                if !a.explicit
+                    && matches!(
+                        op,
+                        SeqOp::Push | SeqOp::Set | SeqOp::SliceSet | SeqOp::TrySet
+                    )
+                {
+                    self.record_place_marker(&a.expr, &span, Pass::Sink, &t);
+                }
                 self.expect_type(&elem_ty, &t, a.expr.span.clone());
             } else {
                 self.expr(&a.expr, env, Usage::Own);

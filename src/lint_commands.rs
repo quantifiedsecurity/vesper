@@ -15,7 +15,7 @@ pub use vesper::tooling::lint::{
 use vesper_lint::policy::{Policy, PolicyLimits};
 const MAX_BYTES: usize = 262144;
 pub const HELP: &str = "Usage: vesper lint [FILE|DIR] [--json] [--fix] [--semver-safe] [--config PATH]\n\nCheck actual resolved effects and supported inout field accesses.\nUnused effects (L0102) may be removed only after complete candidate reparse/recheck.\nProjection narrowing (L0101) is diagnostic-only: caller/signature changes need review.\nWith no path (or a directory), lint every .ves source of the package: the nearest\nLoom.toml at or above the directory (else the directory itself); hidden, target/, bazel-*\nand nested-package directories are skipped, symlinks are not followed and any failed file fails.\n--semver-safe requires --fix and validates exported supported interface compatibility.\nHandlers, closures, indirect/open-row/recursive calls remain conservative.\nInputs: regular UTF-8 files <=256 KiB; token/nesting/work budgets also apply.\nThe nearest package Loom.toml supplies policy; --config overrides discovery.\nAllow suppresses diagnostics and fixes; warn succeeds; remaining deny exits nonzero.\nFuture warn/allow lints are reported unavailable; future deny/plugins fail closed.\nNo arena escape, mode-relaxation, FIP, secret/Cancel or plugin-pack analysis.\n";
-fn read_source(path: &Path) -> Result<(String, fs::Permissions), String> {
+pub(crate) fn read_source(path: &Path) -> Result<(String, fs::Permissions), String> {
     let metadata = fs::symlink_metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
     if !metadata.is_file() {
         return Err("lint input must be a regular file without final symlinks".into());
@@ -121,7 +121,7 @@ impl Drop for Staging {
         }
     }
 }
-fn replace_source(
+pub(crate) fn replace_source(
     path: &Path,
     original: &str,
     candidate: &str,
