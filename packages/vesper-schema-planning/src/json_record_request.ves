@@ -15,6 +15,8 @@ const PROBLEM_OPTION: Str = "problem_details";
 const TYPE_OUTPUT: Str = "types";
 const PRISM_OUTPUT: Str = "types,prism-server";
 const CONSUMER_OUTPUT: Str = "types,consumer";
+const FLUX_OUTPUT: Str = "types,consumer,flux-source";
+const REPLY_OUTPUT: Str = "types,request-reply";
 const LINEAR_DELIVERY: Str = "linear-lease";
 const PROBLEM_FORMAT: Str = "rfc9457";
 const OPENAPI_OPERATION_PREFIX: Str = "#/paths/";
@@ -112,9 +114,14 @@ fn select_pointer(in text: Slice[u8], options: JsonOptions, family: JsonCompiler
                 && (options.problem == Option::None
                     || option_is(in text, options.problem, in PROBLEM_FORMAT)),
         JsonCompiler::AsyncApi =>
-            option_is(in text, options.emit, in CONSUMER_OUTPUT)
-                && options.problem == Option::None
-                && option_is(in text, options.delivery, in LINEAR_DELIVERY),
+            options.problem == Option::None && if option_is(in text, options.emit, in REPLY_OUTPUT)
+        {
+            options.delivery == Option::None
+        } else {
+            (option_is(in text, options.emit, in CONSUMER_OUTPUT)
+                || option_is(in text, options.emit, in FLUX_OUTPUT))
+                && option_is(in text, options.delivery, in LINEAR_DELIVERY)
+        },
     };
     if supported {
         Option::Some(operation)
@@ -125,6 +132,7 @@ fn select_pointer(in text: Slice[u8], options: JsonOptions, family: JsonCompiler
 
 // The lifted ABI orders these arguments as source, selected JSON pointer,
 // and record name. The selector identifies either a schema or an operation.
+// Flux ingestion and request-reply add a fourth mode argument.
 pub fn record_arguments(in plan: Plan, index: u64) -> Option[ChunkSeq[Span]] {
     let step = plan.steps.try_get(index)?;
     let text = plan.text.as_slice();
@@ -179,6 +187,19 @@ pub fn record_arguments(in plan: Plan, index: u64) -> Option[ChunkSeq[Span]] {
     args.push(source);
     args.push(select_pointer(in text, options, family)?);
     args.push(options.record?);
+    let prefix = if option_is(in text, options.emit, in FLUX_OUTPUT) {
+        CONSUMER_OUTPUT.len()
+    } else if option_is(in text, options.emit, in REPLY_OUTPUT) {
+        TYPE_OUTPUT.len()
+    } else {
+        0
+    };
+    if prefix != 0 {
+        let emit = options.emit?;
+        // Skip the preceding output names and their trailing comma.
+        let offset = wrapping_add(prefix, 1);
+        args.push(Span { start: wrapping_add(emit.start, offset), end: emit.end });
+    }
     Option::Some(args)
 }
 
@@ -256,6 +277,38 @@ test {
             in "#/operations/onItem",
             in "OnItem"
         )
+    }
+
+    fn test_asyncapi_flux_request_carries_the_optional_mode() -> bool {
+        let manifest = "[package]\ncapability_ceiling=[]\n[build-dependencies]\n\"@vesper-codegen/asyncapi\"={version=\"1\",wasm_step=true}\n[[codegen]]\nname=\"x\"\nplugin=\"@vesper-codegen/asyncapi\"\nentry=\"compile-asyncapi30\"\nmount_module=\"gen::x\"\nfuel_limit=1\nmax_output_bytes=1\ninputs=[{host=\"a\",guest=\"/in/a\"}]\nsources=[\"/in/a/e\"]\nemits_effects=[]\noptions={emit=\"types,consumer,flux-source\",operation=\"#/operations/e\",record=\"E\",delivery=\"linear-lease\"}\n";
+        let plan = match read_plan(in manifest.as_bytes(), manifest.len(), 1, 8, 1024) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let args = match record_arguments(in plan, 0) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        args.len() == 4
+            && argument_is(in plan, in args, JSON_SOURCE_ARG, in "/in/a/e")
+            && argument_is(in plan, in args, JSON_POINTER_ARG, in "#/operations/e")
+            && argument_is(in plan, in args, 2, in "E")
+            && argument_is(in plan, in args, 3, in "flux-source")
+    }
+
+    fn test_asyncapi_reply_request_carries_the_optional_mode() -> bool {
+        let manifest = "[package]\ncapability_ceiling=[]\n[build-dependencies]\n\"@vesper-codegen/asyncapi\"={version=\"1\",wasm_step=true}\n[[codegen]]\nname=\"x\"\nplugin=\"@vesper-codegen/asyncapi\"\nentry=\"compile-asyncapi30\"\nmount_module=\"gen::x\"\nfuel_limit=1\nmax_output_bytes=1\ninputs=[{host=\"a\",guest=\"/in/a\"}]\nsources=[\"/in/a/e\"]\nemits_effects=[]\noptions={emit=\"types,request-reply\",operation=\"#/operations/e\",record=\"E\"}\n";
+        let plan = match read_plan(in manifest.as_bytes(), manifest.len(), 1, 8, 1024) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let args = match record_arguments(in plan, 0) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        args.len() == 4
+            && argument_is(in plan, in args, JSON_POINTER_ARG, in "#/operations/e")
+            && argument_is(in plan, in args, 3, in "request-reply")
     }
 
     fn test_json_record_arguments_follow_the_guest_abi() -> bool {
