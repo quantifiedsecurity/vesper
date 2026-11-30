@@ -1990,9 +1990,18 @@ const TOTAL: f64 = 40.5 + 1.5;
 const NUMBERS: [f64; 2] = [TOTAL, TOTAL / 2.0];
 const NAME: Str = LABEL;
 const LABEL: Str = "ok";
+const WORDS: [u64; 2] = {
+    let value: u64 = 0x1234_5678_9abc_def0;
+    [value +% 1, ~value]
+};
+const TRUTH: bool = {
+    let x: bool = true;
+    !x || x
+};
 fn main() -> u64 {
     if FLAT == 0.0f32 && NEGATIVE_ZERO.to_bits() == 0x8000_0000u32
-        && NUMBERS[0] == 42.0 && NUMBERS[1] == 21.0 && NAME.len() == 2 {
+        && NUMBERS[0] == 42.0 && NUMBERS[1] == 21.0 && NAME.len() == 2
+        && TRUTH && WORDS[0] +% WORDS[1] == 0 {
         42
     } else {
         0
@@ -2006,6 +2015,9 @@ fn main() -> u64 {
         );
         let core = vwasm::first_core_module(&component).expect("core module");
         let values = [42.0f64.to_le_bytes(), 21.0f64.to_le_bytes()].concat();
+        assert!(core.windows(values.len()).any(|bytes| bytes == values));
+        let word = 0x1234_5678_9abc_def0u64;
+        let values = [(word + 1).to_le_bytes(), (!word).to_le_bytes()].concat();
         assert!(core.windows(values.len()).any(|bytes| bytes == values));
     });
 }

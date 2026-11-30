@@ -9,6 +9,12 @@
 // constructor of such values, or a call of another such constant. Checked
 // lexical lets and projections over encodable values are resolved first.
 
+use @vesper/ast::lower::{
+    FOLD_ADD, FOLD_BOOL_NOT, FOLD_COMPLEMENT, FOLD_DIV, FOLD_MUL, FOLD_REM, FOLD_SUB, FOLD_UNKNOWN,
+    FOLD_WRAP_ADD, FOLD_WRAP_MUL, FOLD_WRAP_SUB, IntegerFoldBounds, fold_boolean_op,
+    fold_integer_op, fold_integer_operand, fold_integer_unary, fold_operator_spelling,
+    integer_fold_bounds_for_width
+};
 use @vesper/check-data::names::{Names};
 use @vesper/check-data::types::{TyKind, Types};
 use @vesper/check-data::util::{n32, u32_at, u64_at, w};
@@ -17,6 +23,9 @@ use @vesper/place-ir::codes::{Lit, Pat};
 use @vesper/place-ir-lower::ast::{
     Ast, BLOCK_STATEMENT_PATTERN_OFFSET, BLOCK_STATEMENT_VALUE_OFFSET, BLOCK_STATEMENT_WORDS,
     CALL_ARG_VALUE_OFFSET, CALL_ARG_WORDS, Ex, X_CALL
+};
+use @vesper/place-ir-lower::lower::{
+    WRAPPING_ADD_OPERATOR, WRAPPING_MUL_OPERATOR, WRAPPING_SUB_OPERATOR
 };
 use self::ast_lower::{SEQ_EQ_PASS_SHIFT};
 
@@ -46,53 +55,62 @@ const FLOAT_LITERAL_PREFIX: Str = "nearest_";
 // `arrays::MAX_CONST_DEPTH`.
 const MAX_CONST_DEPTH: u64 = 64;
 
-const ADD_FLOAT: Str = "+";
-const MULTIPLY_FLOAT: Str = "*";
-const DIVIDE_FLOAT: Str = "/";
-const REMAINDER_FLOAT: Str = "%";
 const FLOAT64_EXPONENT_MASK: u64 = 0x7ff0_0000_0000_0000;
 
 enum FloatConstantOp {
-    Add,
-    Subtract,
-    Multiply,
-    Divide,
-    Remainder,
+    FloatAdd,
+    FloatSubtract,
+    FloatMultiply,
+    FloatDivide,
+    FloatRemainder,
 }
 
-fn float_constant_op(in names: Names, sym: u32) -> Option[FloatConstantOp] {
-    if names.spells(sym, in ADD_FLOAT.as_bytes()) {
-        Option::Some(FloatConstantOp::Add)
-    } else if names.spells(sym, in NEGATE.as_bytes()) {
-        Option::Some(FloatConstantOp::Subtract)
-    } else if names.spells(sym, in MULTIPLY_FLOAT.as_bytes()) {
-        Option::Some(FloatConstantOp::Multiply)
-    } else if names.spells(sym, in DIVIDE_FLOAT.as_bytes()) {
-        Option::Some(FloatConstantOp::Divide)
-    } else if names.spells(sym, in REMAINDER_FLOAT.as_bytes()) {
-        Option::Some(FloatConstantOp::Remainder)
-    } else {
-        Option::None
+fn constant_operator(in names: Names, sym: u32) -> u64 {
+    if names.spells(sym, WRAPPING_ADD_OPERATOR.as_bytes()) {
+        return FOLD_WRAP_ADD;
+    }
+    if names.spells(sym, WRAPPING_SUB_OPERATOR.as_bytes()) {
+        return FOLD_WRAP_SUB;
+    }
+    if names.spells(sym, WRAPPING_MUL_OPERATOR.as_bytes()) {
+        return FOLD_WRAP_MUL;
+    }
+    for op in 0..FOLD_UNKNOWN {
+        if names.spells(sym, fold_operator_spelling(op).as_bytes()) {
+            return op;
+        }
+    }
+    FOLD_UNKNOWN
+}
+
+fn float_constant_op(op: u64) -> Option[FloatConstantOp] {
+    match op {
+        FOLD_ADD => Option::Some(FloatConstantOp::FloatAdd),
+        FOLD_SUB => Option::Some(FloatConstantOp::FloatSubtract),
+        FOLD_MUL => Option::Some(FloatConstantOp::FloatMultiply),
+        FOLD_DIV => Option::Some(FloatConstantOp::FloatDivide),
+        FOLD_REM => Option::Some(FloatConstantOp::FloatRemainder),
+        _ => Option::None,
     }
 }
 
 fn fold_f64(op: FloatConstantOp, a: f64, b: f64) -> f64 {
     match op {
-        FloatConstantOp::Add => a + b,
-        FloatConstantOp::Subtract => a - b,
-        FloatConstantOp::Multiply => a * b,
-        FloatConstantOp::Divide => a / b,
-        FloatConstantOp::Remainder => a % b,
+        FloatConstantOp::FloatAdd => a + b,
+        FloatConstantOp::FloatSubtract => a - b,
+        FloatConstantOp::FloatMultiply => a * b,
+        FloatConstantOp::FloatDivide => a / b,
+        FloatConstantOp::FloatRemainder => a % b,
     }
 }
 
 fn fold_f32(op: FloatConstantOp, a: f32, b: f32) -> f32 {
     match op {
-        FloatConstantOp::Add => a + b,
-        FloatConstantOp::Subtract => a - b,
-        FloatConstantOp::Multiply => a * b,
-        FloatConstantOp::Divide => a / b,
-        FloatConstantOp::Remainder => a % b,
+        FloatConstantOp::FloatAdd => a + b,
+        FloatConstantOp::FloatSubtract => a - b,
+        FloatConstantOp::FloatMultiply => a * b,
+        FloatConstantOp::FloatDivide => a / b,
+        FloatConstantOp::FloatRemainder => a % b,
     }
 }
 
@@ -130,7 +148,7 @@ fn fold_float_binary(
         return Option::None;
     }
     let ty = types.name(world.expr_type(site.s0, site.s1));
-    let op = match float_constant_op(in names, n32(site.a)) {
+    let op = match float_constant_op(constant_operator(in names, n32(site.a))) {
         Option::Some(op) => op,
         Option::None => return Option::None,
     };
@@ -140,6 +158,97 @@ fn fold_float_binary(
         float_literal(site, widen_f64(fold_f32(op, nearest_f32(a), nearest_f32(b))))
     } else if ty == world.k.f64_ {
         float_literal(site, fold_f64(op, a, b))
+    } else {
+        Option::None
+    }
+}
+
+fn integer_operand(value: Ex, bounds: IntegerFoldBounds) -> Option[u64] {
+    if value.c != 0 && value.c != NONE64 {
+        return Option::None;
+    }
+    let negative = value.c == NONE64;
+    let magnitude = if negative { 0 -% value.b } else { value.b };
+    let (fits, bits) = fold_integer_operand(negative, magnitude, bounds);
+    if fits {
+        Option::Some(bits)
+    } else {
+        Option::None
+    }
+}
+
+fn word_literal(site: Ex, kind: u64, value: u64, signed: bool) -> Ex {
+    let high = if signed && wrapping_i64(value) < 0 {
+        NONE64
+    } else {
+        0
+    };
+    Ex { kind: X_LITERAL, s0: site.s0, s1: site.s1, a: kind, b: value, c: high, n: 0, m: 0, x: 0 }
+}
+
+fn fold_scalar_binary(
+    in names: Names,
+    in types: Types,
+    in world: World,
+    site: Ex,
+    left: Ex,
+    right: Ex
+) -> Option[Ex] {
+    if left.kind != X_LITERAL || right.kind != X_LITERAL || left.a != right.a {
+        return Option::None;
+    }
+    if left.a == Lit::Float {
+        return fold_float_binary(in names, in types, in world, site, left, right);
+    }
+    let op = constant_operator(in names, n32(site.a));
+    if left.a == Lit::Bool {
+        let value = fold_boolean_op(op, left.b, right.b)?;
+        return Option::Some(word_literal(site, Lit::Bool, value, false));
+    }
+    let (width, signed) = int_kind(in types, in world, world.expr_type(site.s0, site.s1));
+    if left.a != Lit::Int || width == 0 {
+        return Option::None;
+    }
+    let bounds = integer_fold_bounds_for_width(width, signed);
+    let a = integer_operand(left, bounds)?;
+    let b = integer_operand(right, bounds)?;
+    let (fits, value) = fold_integer_op(op, a, b, bounds);
+    if fits {
+        Option::Some(word_literal(site, Lit::Int, value, signed))
+    } else {
+        Option::None
+    }
+}
+
+fn fold_scalar_unary(
+    in names: Names,
+    in types: Types,
+    in world: World,
+    site: Ex,
+    value: Ex
+) -> Option[Ex] {
+    if value.kind != X_LITERAL {
+        return Option::None;
+    }
+    let op = constant_operator(in names, n32(site.a));
+    if value.a == Lit::Float && op == FOLD_SUB {
+        return float_literal(site, -from_bits_f64(value.b));
+    }
+    if value.a == Lit::Bool && op == FOLD_BOOL_NOT {
+        return Option::Some(word_literal(site, Lit::Bool, value.b ^ 1, false));
+    }
+    let (width, signed) = int_kind(in types, in world, world.expr_type(site.s0, site.s1));
+    if value.a != Lit::Int || width == 0 {
+        return Option::None;
+    }
+    let bounds = integer_fold_bounds_for_width(width, signed);
+    let bits = integer_operand(value, bounds)?;
+    if !signed && op == FOLD_COMPLEMENT {
+        return Option::Some(word_literal(site, Lit::Int, ~bits & bounds.maximum, false));
+    }
+    let (fits, result) = fold_integer_unary(op, bits, bounds);
+    if fits {
+        Option::Some(word_literal(site, Lit::Int, result, signed))
     } else {
         Option::None
     }
@@ -590,7 +699,7 @@ impl ConstantNormalizer {
             let left = self.expression(inout a, in names, in types, in world, e.b, next);
             let right = self.expression(inout a, in names, in types, in world, e.c, next);
             if left != NONE64 && right != NONE64 {
-                if let Option::Some(literal) = fold_float_binary(
+                if let Option::Some(literal) = fold_scalar_binary(
                     in names,
                     in types,
                     in world,
@@ -670,16 +779,16 @@ impl ConstantNormalizer {
             if folded == NONE64 {
                 return NONE64;
             }
-            let value = a.ex(folded);
-            if value.kind == X_LITERAL
-                && value.a == Lit::Float
-                && names.spells(n32(e.a), in NEGATE.as_bytes())
-            {
-                if let Option::Some(literal) = float_literal(e, -from_bits_f64(value.b)) {
-                    let replacement = a.exs.len();
-                    a.exs.push(literal);
-                    return replacement;
-                }
+            if let Option::Some(literal) = fold_scalar_unary(
+                in names,
+                in types,
+                in world,
+                e,
+                a.ex(folded)
+            ) {
+                let replacement = a.exs.len();
+                a.exs.push(literal);
+                return replacement;
             }
             if folded != e.b {
                 e.b = folded;
