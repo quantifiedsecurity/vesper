@@ -784,13 +784,70 @@ pub struct Checked {
 /// [`crate::pact_frontend`] into ordinary core functions and calls first;
 /// the returned World then contains only the existing core schema.
 pub fn check(module: &Module) -> Checked {
-    call_markers::require(|| check_module(module))
+    call_markers::require(|| check_module(module, None))
 }
 
-fn check_module(module: &Module) -> Checked {
+/// A check result and, when available, the Place IR validated against this world.
+/// The world is immutable for the lifetime of the retained IR.
+pub struct CheckedCompilation {
+    checked: Checked,
+    ir: Option<crate::ir::Program>,
+}
+
+/// Only the check that owns both values can attach a validated body.
+pub(crate) struct IrInput<'a> {
+    world: &'a World,
+    retained: Option<crate::ir::Program>,
+}
+
+impl<'a> IrInput<'a> {
+    pub(crate) fn from_world(world: &'a World) -> Self {
+        Self {
+            world,
+            retained: None,
+        }
+    }
+
+    pub(crate) fn world(&self) -> &'a World {
+        self.world
+    }
+
+    pub(crate) fn into_parts(self) -> (&'a World, Option<crate::ir::Program>) {
+        (self.world, self.retained)
+    }
+}
+
+impl std::ops::Deref for CheckedCompilation {
+    type Target = Checked;
+
+    fn deref(&self) -> &Checked {
+        &self.checked
+    }
+}
+
+impl CheckedCompilation {
+    pub fn new(module: &Module, retain_ir: bool) -> Self {
+        let mut ir = None;
+        let checked = call_markers::require(|| check_module(module, retain_ir.then_some(&mut ir)));
+        Self { checked, ir }
+    }
+
+    pub fn take_ir(&mut self, optimize: bool) -> Result<crate::ir::Program, String> {
+        crate::ir_opt_policy::prepare(self.ir_input(), optimize)
+    }
+
+    pub(crate) fn ir_input(&mut self) -> IrInput<'_> {
+        IrInput {
+            world: &self.checked.world,
+            retained: self.ir.take(),
+        }
+    }
+}
+
+fn check_module(module: &Module, retained: Option<&mut Option<crate::ir::Program>>) -> Checked {
     if module.symbolic_array_lengths || !module.type_aliases.is_empty() {
         return match crate::type_aliases::expand(module) {
-            Ok(expanded) => check(&expanded),
+            Ok(expanded) => check_module(&expanded, retained),
             Err(diagnostic) => Checked {
                 world: World::default(),
                 diagnostics: vec![diagnostic],
@@ -800,7 +857,7 @@ fn check_module(module: &Module) -> Checked {
     }
     // Untyped value enum members are literals at every use (§2.2).
     if let Some((module, diagnostics)) = crate::arrays::untyped_members(module) {
-        let mut checked = check(&module);
+        let mut checked = check_module(&module, retained);
         checked.diagnostics.extend(diagnostics);
         return checked;
     }
@@ -810,7 +867,7 @@ fn check_module(module: &Module) -> Checked {
         return checked;
     }
     let beacon = crate::trace_effects::with_prelude(module);
-    let mut checked = crate::pact_frontend::check_module(beacon.module());
+    let mut checked = crate::pact_frontend::check_source_module(beacon.module(), retained);
     beacon.check(&mut checked);
     // `use` imports resolve only through the package loader (lane F0).
     for u in &module.uses {
@@ -907,6 +964,14 @@ fn extract_receiver_modes(function: &mut Function, modes: &mut BTreeMap<(usize, 
 pub(crate) fn check_core(
     module: &Module,
     traits: Option<&dyn TraitCalls>,
+) -> (Checked, BTreeMap<(usize, usize), String>) {
+    check_core_with_ir(module, traits, None)
+}
+
+pub(crate) fn check_core_with_ir(
+    module: &Module,
+    traits: Option<&dyn TraitCalls>,
+    retained: Option<&mut Option<crate::ir::Program>>,
 ) -> (Checked, BTreeMap<(usize, usize), String>) {
     // Module constants (§2.2): every use is a call of the constant.
     let with_consts = crate::arrays::lower_consts(module);
@@ -1052,13 +1117,17 @@ pub(crate) fn check_core(
             .max()
             .unwrap_or(0)
             + 1;
-        return check_core(&for_sequences::desugar(module, &for_plans, after), traits);
+        return check_core_with_ir(
+            &for_sequences::desugar(module, &for_plans, after),
+            traits,
+            retained,
+        );
     }
     if let Some(module) = script_pipes
         .as_ref()
         .and_then(|sites| script_ops::lower_pipes(module, sites))
     {
-        return check_core(&module, traits);
+        return check_core_with_ir(&module, traits, retained);
     }
     if !view_args.is_empty() {
         let after = world
@@ -1070,7 +1139,7 @@ pub(crate) fn check_core(
             .unwrap_or(0)
             + 1;
         if let Some(module) = script_ops::lower_view_args(module, &view_args, after) {
-            return check_core(&module, traits);
+            return check_core_with_ir(&module, traits, retained);
         }
     }
     if !early_tries.is_empty() {
@@ -1083,7 +1152,11 @@ pub(crate) fn check_core(
             .max()
             .unwrap_or(0)
             + 1;
-        return check_core(&try_option::desugar(module, &early_tries, after), traits);
+        return check_core_with_ir(
+            &try_option::desugar(module, &early_tries, after),
+            traits,
+            retained,
+        );
     }
     // Field paths through sequence elements and calls that borrow two
     // elements of one sequence mean element views (§13): check those
@@ -1098,7 +1171,7 @@ pub(crate) fn check_core(
         + 1;
     if struct_updates && diagnostics.is_empty() {
         match struct_updates::desugar(module, &world, after) {
-            Ok(Some(rewritten)) => return check_core(&rewritten, traits),
+            Ok(Some(rewritten)) => return check_core_with_ir(&rewritten, traits, retained),
             Ok(None) => diagnostics.push(Diagnostic::new(
                 "E0204",
                 "struct update could not be lowered",
@@ -1109,7 +1182,7 @@ pub(crate) fn check_core(
     }
     if let Some(rewritten) = crate::seq::element_paths::desugar(module, &world, &world.types, after)
     {
-        return check_core(&rewritten, traits);
+        return check_core_with_ir(&rewritten, traits, retained);
     }
     if traits.is_none() {
         {
@@ -1136,6 +1209,11 @@ pub(crate) fn check_core(
             let program = crate::ir::lower_world(&world);
             diagnostics.extend(crate::ir_check::validate(&world, &program));
             diagnostics.extend(crate::atomics::check_program(&world, &program));
+            if diagnostics.is_empty()
+                && let Some(slot) = retained
+            {
+                *slot = Some(program);
+            }
         }
     }
     (finish_check(world, diagnostics), resolved)

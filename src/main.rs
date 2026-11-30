@@ -28,8 +28,7 @@ use std::{
     process::{self, Command},
 };
 use vesper::{
-    ast::Diagnostic, check, ir, lean, lsp, native, optimize, parser, proof_commands,
-    runtime::Runtime,
+    ast::Diagnostic, check, lean, lsp, native, optimize, parser, proof_commands, runtime::Runtime,
 };
 
 const HELP: &str = "Vesper — modal ownership and lexical effects\n\nUsage: vesper <command> [FILE|DIR] [options]   (most commands take one .ves file; check/run/jit/build/emit also take a package directory with a Loom.toml; see vesper <command> --help)\n\nCommands:\n  forge   Check and expand explicit source Expr macros (forge --help)\n  grammar Validate canonical protocol bytes and Arrow IPC\n  verify  Kernel-check formatter document models (--format), or refute a contract (--refute)\n  fuzz    Crucible fuzzing of a source function (fuzz --help)\n  migrate Lift C/Rust signatures or insert Vesper call markers (--call-modes)\n  replay  Verify and replay a Chrono .vchrono bundle (replay --help)\n  ebpf    Pre-flight verify an eBPF program (ebpf check --help)\n  fmt     Format supported source without changing tokens/comments\n  highlight  Chroma semantic highlighting: --html, --ansi, --json, --css (highlight --help)\n  shot    Render an SVG or 1x-4x PNG code card (shot --help)\n  lint    Analyze checked source and validate supported fixes\n  doc     Generate checked API docs, heatmaps and a search bundle (doc --help)\n  test    Run unit tests, or run doctests with --doc\n  bench   Measure finite scalar source kernels (bench --help)\n  check   Check types, effects, ownership, and places\n  run     Execute with the one-shot effect stack machine\n  jit     Execute native code with Cranelift\n  build   Compile and link a native executable (-o <path>), or a C-ABI library (--lib)\n  emit    Emit cst, hir, ir, clif, object, lean, or interface (--emit <kind>)\n  resolve Resolve or validate a locked local Loom catalog\n  graph   Inspect a solution snapshot (see graph --help)\n  sbom    Emit a CycloneDX snapshot inventory (see sbom --help)\n  audit   Audit declared dependencies against local policies (see audit --help)\n  top     Inspect Pulse fiber telemetry and linear obligations (top --help)\n  publish Run offline release gates and publish to a local CAS (publish --help)\n  json    Validate bounded JSON documents (see json --help)\n  traceparent  Validate W3C TraceContext v00 (see traceparent --help)\n  simd    Run the native byte scanner (see simd --help)\n  proof-audit  Kernel-replay local Lean artifacts (see proof-audit --help)\n  attest  Verify and import configured-key signed artifacts (see attest --help)\n  cas     Ingest, verify and materialize local content (see cas --help)\n  semver  Compare baseline and candidate interface JSON files\n  lsp     Serve incremental diagnostics over stdio\n\nOptions:\n  -o <path>       Output file (stdout for textual output by default)\n  --emit <kind>   Output format (default: ir)\n  --package <id>  Interface namespace (@org/name or std/name)\n  --entry <name>  Entry function (default: main)\n  --include-tests  check/run/jit: enable test-only declarations\n  --fuel <steps>  Evaluation step limit (default: 10000000)\n  --target <triple>  Object/executable target (default: host)\n  --target-features <list>  With --target: CPU features to use, as Rust's names (ssse3,avx2,...; cargo's CARGO_CFG_TARGET_FEATURE)\n  --linker <path>    Linker for build (default: cc)\n  --link-search <dir>  build: a directory the linker searches for .vsys libraries (repeatable)\n  --codegen verified  build: direct verified code generator (scalar subset, no Cranelift)\n  --no-opt       Disable equality saturation (both optimizers)\n  --no-ast-opt   run/jit/emit: disable only the AST optimizer\n  --no-ir-opt    run/jit/emit: disable only the IR optimizer\n  --verify=<list>    Run Stage-5 verifiers on emitted Cranelift (const-time,stack,realtime,detfloat,all)\n  --verify-<name>    One verifier (--verify-const-time, --verify-stack, ...)\n  --verify-policy <file>  Verifier policy JSON (vesper.native-verifiers/1)\n  --lib          build: a C-ABI library object (--lib-name, --interface, --rust-binding, --rust-types, --instance f[T])\n  --tee          build: write the TDX RTMR / CCA REM measurement of the executable\n  --json         Machine-readable diagnostics\n  -h, --help     Show help\n  -V, --version  Show version\n";
@@ -465,7 +464,9 @@ fn cli() -> Result<(), String> {
                 || codegen.is_some(),
         });
     }
-    let mut checked = check::check(&parsed.module);
+    let retain_ir = command == "emit" && format == "ir"
+        || command == "build" && target.as_deref() == Some(vesper::wasm_backend::TARGET);
+    let mut checked = check::CheckedCompilation::new(&parsed.module, retain_ir);
     // A library with `.vsys` imports checks only through the Bridge
     // lowering, which the export path below runs.
     let sugar_rejection = checked
@@ -567,7 +568,7 @@ fn cli() -> Result<(), String> {
         };
     }
     if ast_opt && optimize::optimize(&mut parsed.module, &checked.expression_types) {
-        checked = check::check(&parsed.module);
+        checked = check::CheckedCompilation::new(&parsed.module, retain_ir);
         if !checked.diagnostics.is_empty() {
             return Err(format!(
                 "optimizer validation failed: {:?}",
@@ -628,7 +629,7 @@ fn cli() -> Result<(), String> {
                 optimize: opt,
                 ..Default::default()
             };
-            let artifact = vesper::wasm_backend::compile(&checked.world, &entry, &options)
+            let artifact = vesper::wasm_backend::compile_checked(&mut checked, &entry, &options)
                 .map_err(|e| e.to_string())?;
             let path = output.unwrap_or_else(|| PathBuf::from("a.wasm"));
             artifact.write_component(&path, opt)?;
@@ -704,15 +705,9 @@ fn cli() -> Result<(), String> {
             )?,
             "ir" => write(
                 output,
-                serde_json::to_string_pretty(&{
-                    let mut program = ir::lower(&checked);
-                    if opt {
-                        vesper::ir_opt_policy::optimize(&checked.world, &mut program)?;
-                    }
-                    program
-                })
-                .map_err(|e| e.to_string())?
-                .as_bytes(),
+                serde_json::to_string_pretty(&checked.take_ir(opt)?)
+                    .map_err(|e| e.to_string())?
+                    .as_bytes(),
             )?,
             "lean" => write(output, lean::extract(&checked.world)?.as_bytes())?,
             "object" => {

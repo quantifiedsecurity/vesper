@@ -339,6 +339,24 @@ pub fn compile(
     entry: &str,
     options: &WasmOptions,
 ) -> Result<WasmArtifact, WasmError> {
+    compile_with_ir(crate::check::IrInput::from_world(world), entry, options)
+}
+
+/// Compile using the frontend's previously validated lowering when available.
+pub fn compile_checked(
+    checked: &mut crate::check::CheckedCompilation,
+    entry: &str,
+    options: &WasmOptions,
+) -> Result<WasmArtifact, WasmError> {
+    compile_with_ir(checked.ir_input(), entry, options)
+}
+
+fn compile_with_ir(
+    input: crate::check::IrInput<'_>,
+    entry: &str,
+    options: &WasmOptions,
+) -> Result<WasmArtifact, WasmError> {
+    let world = input.world();
     // SH4 swap point (#1275): the `wasm` hook may compile the component.
     if let Some(hook) = crate::codegen_swap::installed().wasm
         && let Some(r) = hook(world, entry, options)
@@ -354,10 +372,8 @@ pub fn compile(
         .functions
         .get(entry)
         .ok_or_else(|| WasmError::Entry(format!("unknown entry function '{entry}'")))?;
-    let mut program = crate::ir::lower_world(world);
-    if options.optimize {
-        crate::ir_opt_policy::optimize(world, &mut program).map_err(WasmError::Invalid)?;
-    }
+    let program =
+        crate::ir_opt_policy::prepare(input, options.optimize).map_err(WasmError::Invalid)?;
     let stack_switching = options.effects == EffectLowering::StackSwitching;
     let plan = analysis::plan(
         world,

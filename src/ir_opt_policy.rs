@@ -23,9 +23,9 @@
 //! - **Cache (opt-in).** With `VESPER_OPT_POLICY_CACHE=on` (or
 //!   [`set_cache`]), a function whose content hash was saturated earlier in
 //!   this process takes the saturated body from the cache.
-//! - **The rest of the pass.** Every function then gets the passes
-//!   `ir_opt::optimize` runs after saturation, unchanged: `fip_reuse_pass`,
-//!   `ir::thread_tokens` and `ir_check::validate`.
+//! - **The rest of the pass.** FIP slot assignment, token threading and
+//!   ownership validation run on the resulting IR. With a retained frontend
+//!   check, untouched non-FIP bodies already have validated canonical tokens.
 //!
 //! The output program and the returned count are the same as
 //! `ir_opt::optimize` on the whole program; `tests/optimizer_budget.rs`
@@ -60,6 +60,8 @@ pub struct Stats {
     pub saturated: usize,
     /// Saturated functions that lost at least one read.
     pub improved: usize,
+    /// Bodies passed to the post-optimization ownership validator.
+    pub validated: usize,
     /// Blocks in all functions, and blocks that pass the screen.
     pub blocks: usize,
     pub candidate_blocks: usize,
@@ -67,7 +69,7 @@ pub struct Stats {
     pub eliminated: usize,
     /// Wall time of the phases, in microseconds: screening and hashing,
     /// saturating the surrogates, then `fip_reuse_pass`, `thread_tokens`
-    /// and `validate` over every function.
+    /// and `validate` on the remaining bodies.
     pub screen_micros: u128,
     pub saturate_micros: u128,
     pub fip_micros: u128,
@@ -141,11 +143,54 @@ fn cache() -> &'static Mutex<HashMap<u128, Cached>> {
 
 /// The policy itself, with what it did.
 pub fn optimize_with_stats(world: &World, program: &mut ir::Program) -> Result<Stats, String> {
+    optimize_program(world, program, false)
+}
+
+/// Prepare IR for a backend. Retained IR comes only from the frontend's
+/// immutable check result. Callers supplying a world alone get full validation.
+pub(crate) fn prepare(
+    input: crate::check::IrInput<'_>,
+    optimize_ir: bool,
+) -> Result<ir::Program, String> {
+    let (world, retained) = input.into_parts();
+    let certified = retained.is_some() && crate::ir_check::installed_validator().is_none();
+    let mut program = retained.unwrap_or_else(|| ir::lower_world(world));
+    if optimize_ir {
+        if certified && enabled() {
+            optimize_program(world, &mut program, true)?;
+        } else {
+            optimize(world, &mut program)?;
+        }
+    }
+    Ok(program)
+}
+
+fn optimize_program(
+    world: &World,
+    program: &mut ir::Program,
+    certified: bool,
+) -> Result<Stats, String> {
     let mut stats = Stats {
         functions: program.functions.len(),
         ..Stats::default()
     };
     let mut rest = ir::Program::default();
+    let mut clean = ir::Program::default();
+    let mut keep = |rest: &mut ir::Program, name: String, f: FunctionIr, changed: bool| {
+        // FIP can assign slots even when saturation found no replacements.
+        // All other unchanged bodies retain their original canonical tokens.
+        if certified
+            && !changed
+            && !world
+                .functions
+                .get(&f.name)
+                .is_some_and(|source| source.fip)
+        {
+            clean.functions.insert(name, f);
+        } else {
+            rest.functions.insert(name, f);
+        }
+    };
     let mut saturated = vec![];
     let mut cached_count = 0usize;
     let caching = cache_enabled();
@@ -157,7 +202,7 @@ pub fn optimize_with_stats(world: &World, program: &mut ir::Program) -> Result<S
         stats.candidate_blocks += candidates.len();
         if candidates.is_empty() {
             stats.screened_out += 1;
-            rest.functions.insert(name, f);
+            keep(&mut rest, name, f, false);
             continue;
         }
         let key = if caching { content_hash(&f) } else { 0 };
@@ -169,7 +214,7 @@ pub fn optimize_with_stats(world: &World, program: &mut ir::Program) -> Result<S
         match hit {
             Some(Cached::Unchanged) => {
                 stats.cached += 1;
-                rest.functions.insert(name, f);
+                keep(&mut rest, name, f, false);
             }
             Some(Cached::Saturated(done, n)) => {
                 stats.cached += 1;
@@ -243,7 +288,7 @@ pub fn optimize_with_stats(world: &World, program: &mut ir::Program) -> Result<S
                 };
                 learned.push((key, result));
             }
-            rest.functions.insert(name, out);
+            keep(&mut rest, name, out, n != 0);
         }
     }
     if !learned.is_empty() && cache_enabled() {
@@ -254,8 +299,7 @@ pub fn optimize_with_stats(world: &World, program: &mut ir::Program) -> Result<S
         c.extend(learned);
     }
     stats.saturate_micros = clock.elapsed().as_micros();
-    // The passes `ir_opt::optimize` runs after saturation, for every
-    // function.
+    // The remaining passes work on each body independently.
     let clock = std::time::Instant::now();
     stats.eliminated += cached_count + crate::ir_opt::fip_reuse_pass(world, &mut rest)?;
     stats.fip_micros = clock.elapsed().as_micros();
@@ -265,6 +309,8 @@ pub fn optimize_with_stats(world: &World, program: &mut ir::Program) -> Result<S
     let clock = std::time::Instant::now();
     let diagnostics = if let Some(validator) = crate::ir_check::installed_validator() {
         // Swap-in validators require the program container.
+        rest.functions.append(&mut clean.functions);
+        stats.validated = rest.functions.len();
         let mut parts = split(std::mem::take(&mut rest), workers());
         let diagnostics = in_parallel(&mut parts, |p| (validator.validate)(world, p));
         for mut p in parts {
@@ -273,6 +319,7 @@ pub fn optimize_with_stats(world: &World, program: &mut ir::Program) -> Result<S
         diagnostics
     } else {
         let functions: Vec<_> = rest.functions.values().collect();
+        stats.validated = functions.len();
         let mut parts = borrowed_parts(&functions, workers());
         in_parallel(&mut parts, |part| {
             crate::ir_check::rust_validate_functions(world, part.iter().copied(), !canonical_tokens)
@@ -288,6 +335,7 @@ pub fn optimize_with_stats(world: &World, program: &mut ir::Program) -> Result<S
     if !errors.is_empty() {
         return Err(format!("{VALIDATION_ERROR}{errors:?}"));
     }
+    rest.functions.append(&mut clean.functions);
     program.functions = rest.functions;
     Ok(stats)
 }
@@ -914,4 +962,47 @@ pub fn block_can_improve(f: &FunctionIr, block: &ir::Block) -> bool {
         }
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{check::CheckedCompilation, parser};
+
+    #[test]
+    fn unchanged_checked_ir_keeps_its_validation() {
+        let source = "fn main() -> u64 { 42 }";
+        let parsed = parser::parse(source);
+        let mut checked = CheckedCompilation::new(&parsed.module, true);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        let (world, retained) = checked.ir_input().into_parts();
+        let mut fast = retained.expect("plain frontend retained the validated program");
+        let mut full = ir::lower_world(world);
+        let original = optimize_with_stats(world, &mut full).unwrap();
+        let stats = optimize_program(world, &mut fast, true).unwrap();
+        assert_eq!(original.validated, full.functions.len());
+        assert_eq!(stats.validated, 0);
+        assert_eq!(
+            serde_json::to_vec(&fast).unwrap(),
+            serde_json::to_vec(&full).unwrap()
+        );
+    }
+
+    #[test]
+    fn fip_candidates_are_rechecked_with_the_certified_input() {
+        let parsed =
+            parser::parse("@fip fn keep(x:i64) -> i64 eff [] { x } fn main() -> i64 { keep(42) }");
+        let mut checked = CheckedCompilation::new(&parsed.module, true);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        let (world, retained) = checked.ir_input().into_parts();
+        let mut fast = retained.unwrap();
+        let mut full = ir::lower_world(world);
+        let stats = optimize_program(world, &mut fast, true).unwrap();
+        optimize_with_stats(world, &mut full).unwrap();
+        assert!(stats.validated > 0 && stats.validated < stats.functions);
+        assert_eq!(
+            serde_json::to_vec(&fast).unwrap(),
+            serde_json::to_vec(&full).unwrap()
+        );
+    }
 }

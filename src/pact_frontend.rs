@@ -122,15 +122,18 @@ pub struct FrontendChecked {
 
 /// [`check::check`]: elaborate under [`DEFAULT_PACKAGE`].
 pub fn check_module(module: &Module) -> Checked {
-    check::call_markers::require(|| check_source_module(module))
+    check::call_markers::require(|| check_source_module(module, None))
 }
 
-fn check_source_module(module: &Module) -> Checked {
+pub(crate) fn check_source_module(
+    module: &Module,
+    retained: Option<&mut Option<crate::ir::Program>>,
+) -> Checked {
     if !has_frontend_syntax(module)
         && !builtin_traits::wanted(module)
         && !crate::dyn_fn::uses_fn_objects(module)
     {
-        return check::check_core(module, None).0;
+        return check::check_core_with_ir(module, None, retained).0;
     }
     let options = FrontendOptions {
         checked_only: true,
