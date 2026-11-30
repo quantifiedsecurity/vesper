@@ -1,4 +1,4 @@
-use self::proto_enum_decl::{parse, EnumDeclaration};
+use self::proto_enum_decl::{parse_with_enum_feature, EnumDeclaration};
 use self::proto_lexer::{tokenize, ProtoToken};
 use self::proto_message::{Syntax};
 
@@ -114,6 +114,13 @@ pub fn parse_edition(
         } else {
             word(in source, in tokens, wrapping_sub(index, 1), in SEMICOLON.as_bytes())
                 || word(in source, in tokens, wrapping_sub(index, 1), in OPEN_BRACE.as_bytes())
+                || (depth == 0
+                    && word(
+                        in source,
+                        in tokens,
+                        wrapping_sub(index, 1),
+                        in CLOSE_BRACE.as_bytes()
+                    ))
         };
         let feature = boundary
             && word(in source, in tokens, index, in OPTION.as_bytes())
@@ -199,11 +206,16 @@ pub fn parse_edition(
         }
     }
     normalized.extend(in source[start..source.len()]);
-    let parsed = match parse(in normalized.as_slice(), max_members) {
+    // Editions 2023 and 2024 share the enum_type default and precedence.
+    let enum_type = match resolve(Syntax::Editions, file, declaration) {
         Option::Some(value) => value,
         Option::None => return Option::None,
     };
-    let enum_type = match resolve(parsed.syntax, file, declaration) {
+    let parsed = match parse_with_enum_feature(
+        in normalized.as_slice(),
+        max_members,
+        enum_type == EnumType::ClosedEnum
+    ) {
         Option::Some(value) => value,
         Option::None => return Option::None,
     };
@@ -211,6 +223,29 @@ pub fn parse_edition(
 }
 
 test {
+    fn selected(in source: Str) -> Option[EnumType] {
+        match parse_edition(in source.as_bytes(), source.len(), 1) {
+            Option::Some(value) => Option::Some(value.enum_type),
+            Option::None => Option::None,
+        }
+    }
+
+    fn test_first_value_follows_resolved_enum_type() -> bool {
+        let local = "edition = \"2023\"; enum E { option features.enum_type = CLOSED; A = 1; }";
+        let inherited = "edition = \"2024\"; option features.enum_type = CLOSED; enum E { A = 1; }";
+        let reopened = "edition = \"2024\"; option features.enum_type = CLOSED; enum E { option features.enum_type = OPEN; A = 1; }";
+        selected(in local) == Option::Some(EnumType::ClosedEnum)
+            && selected(in inherited) == Option::Some(EnumType::ClosedEnum)
+            && selected(in reopened) == Option::None
+    }
+
+    fn test_file_option_after_enum() -> bool {
+        let trailing = "edition = \"2023\"; enum E { A = 1; } option features.enum_type = CLOSED;";
+        let semicolon = "edition = \"2023\"; enum E { A = 1; }; option features.enum_type = CLOSED;";
+        selected(in trailing) == Option::Some(EnumType::ClosedEnum)
+            && selected(in semicolon) == Option::Some(EnumType::ClosedEnum)
+    }
+
     fn test_defaults_and_overrides() -> bool {
         resolve(Syntax::Proto2, Option::None, Option::None) == Option::Some(EnumType::ClosedEnum)
             && resolve(Syntax::Proto3, Option::None, Option::None)
