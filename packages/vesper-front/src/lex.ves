@@ -16,7 +16,7 @@ use self::kinds::{
     k_backtick, k_bom, k_shebang, k_eof, k_self_kw, k_state, k_linear, k_with, k_shl_eq, k_shr_eq,
     k_wrap_add, k_wrap_sub, k_wrap_mul, k_sat_add, k_sat_sub, k_sat_mul, k_wrap_shl, k_wrap_shr,
     k_cast_widen, k_cast_wrap, k_cast_check, k_cast_saturating, k_character, k_byte, k_suffixed_int,
-    k_suffixed_float, k_byte_string, k_coalesce, k_require_some
+    k_suffixed_float, k_byte_string, k_coalesce, k_require_some, k_spec_hash
 };
 use self::util::{
     inc, add, byte, u8_at, u32_at, u64_at, w32, word_at, narrow, shl, integer_radix,
@@ -823,12 +823,12 @@ pub fn max_diagnostics() -> u64 {
 // byte budget. A token or diagnostic overflow ends the stream with one
 // opaque Error tail and E0003 and sets `limited`.
 pub fn lex_raw(in b: Slice[u8], inout d: Diags) -> Tokens {
-    lex_tokens(in b, inout d, false, false, max_tokens(), max_diagnostics())
+    lex_tokens(in b, inout d, false, PROFILE_SOURCE, max_tokens(), max_diagnostics())
 }
 
 // `lex_raw` with each identifier's contextual word and symbol.
 pub fn lex(in b: Slice[u8], inout d: Diags) -> Tokens {
-    lex_tokens(in b, inout d, true, false, max_tokens(), max_diagnostics())
+    lex_tokens(in b, inout d, true, PROFILE_SOURCE, max_tokens(), max_diagnostics())
 }
 
 // Hard ceilings of `LexLimits` (`HARD_SOURCE_BYTES`, `HARD_TOKENS`,
@@ -885,6 +885,29 @@ pub fn lex_with_limits(
     max_tok: u64,
     max_diag: u64
 ) -> Tokens {
+    bounded_tokens(in b, inout d, true, PROFILE_SOURCE, max_source_bytes, max_tok, max_diag)
+}
+const PROFILE_SOURCE: u8 = 0;
+const PROFILE_SUGAR: u8 = 1;
+const PROFILE_SPEC: u8 = 2;
+pub fn lex_spec_with_limits(
+    in b: Slice[u8],
+    inout d: Diags,
+    max_source_bytes: u64,
+    max_tok: u64,
+    max_diag: u64
+) -> Tokens {
+    bounded_tokens(in b, inout d, true, PROFILE_SPEC, max_source_bytes, max_tok, max_diag)
+}
+fn bounded_tokens(
+    in b: Slice[u8],
+    inout d: Diags,
+    classify: bool,
+    profile: u8,
+    max_source_bytes: u64,
+    max_tok: u64,
+    max_diag: u64
+) -> Tokens {
     let mut m = ChunkSeq::new[u8]();
     if lex_preflight(inout m, b.len(), max_source_bytes, max_tok, max_diag) != 0 {
         diag_push(inout d, 3, 0, 0, in m.as_slice());
@@ -892,7 +915,7 @@ pub fn lex_with_limits(
         t.rejected = true;
         return t;
     }
-    lex_tokens(in b, inout d, true, false, max_tok, max_diag)
+    lex_tokens(in b, inout d, classify, profile, max_tok, max_diag)
 }
 
 // `lex_with_limits` in the sugar surface profile (`sugar_lex_with_limits`):
@@ -911,7 +934,7 @@ pub fn lex_sugar_with_limits(
         t.rejected = true;
         return t;
     }
-    lex_tokens(in b, inout d, true, true, max_tok, max_diag)
+    lex_tokens(in b, inout d, true, PROFILE_SUGAR, max_tok, max_diag)
 }
 
 // `lex_sugar_with_limits` without symbols (`sym` stays empty), for
@@ -930,7 +953,7 @@ pub fn lex_sugar_raw_with_limits(
         t.rejected = true;
         return t;
     }
-    lex_tokens(in b, inout d, false, true, max_tok, max_diag)
+    lex_tokens(in b, inout d, false, PROFILE_SUGAR, max_tok, max_diag)
 }
 
 // Identifier kinds that get a symbol: Upper, Lower and the keywords the
@@ -945,7 +968,7 @@ fn lex_tokens(
     in b: Slice[u8],
     inout d: Diags,
     classify: bool,
-    sugar: bool,
+    profile: u8,
     max_tok: u64,
     max_diag: u64
 ) -> Tokens {
@@ -1087,8 +1110,10 @@ fn lex_tokens(
         } else {
             next_token_rest(in b, at, w, info)
         };
-        let kind = if sugar && scanned == k_error() && (w & 255) == 96 {
+        let kind = if profile == PROFILE_SUGAR && scanned == k_error() && (w & 255) == 96 {
             k_backtick()
+        } else if profile == PROFILE_SPEC && scanned == k_error() && byte_of(w, 0) == ASCII_HASH {
+            k_spec_hash()
         } else {
             scanned
         };

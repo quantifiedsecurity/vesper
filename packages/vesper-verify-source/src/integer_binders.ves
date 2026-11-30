@@ -1,0 +1,128 @@
+use self::boolean_contract::{Parser, kind, take, take_word, advance, spells};
+use @vesper/front::lex::token_sym;
+use @vesper/front::kinds::{
+    k_eof, k_l_brace, k_pipe, k_colon, k_lower, k_comma, k_spec_hash, k_l_paren, k_r_paren,
+    k_l_bracket, k_r_bracket
+};
+use self::integer_contract::INT_TYPE;
+
+pub const UNIVERSAL: Str = "forall";
+const TRIGGER: Str = "trigger";
+const RESULT: Str = "result";
+
+// Reserve the widest simultaneous binder list before assigning the zero
+// column and interning read columns. Independent goals reuse these slots.
+pub fn columns(in p: Parser) -> u64 {
+    let mut inside = false;
+    let mut largest: u64 = 0;
+    let mut count: u64 = 0;
+    for i in p.pos..p.tokens.kind.len() {
+        let k = p.tokens.kind.try_get(i).unwrap_or(k_eof());
+        if k == k_eof() || k == k_l_brace() {
+            break;
+        }
+        if largest == 0 && k == @vesper/front::kinds::k_tilde() {
+            largest = 1;
+        }
+        if largest < self::ordered_sequence::ORDER_VARIABLES
+            && self::ordered_sequence::lookup(in p, i) != Option::None
+        {
+            largest = self::ordered_sequence::ORDER_VARIABLES;
+        }
+        if k == k_pipe() {
+            inside = !inside;
+            count = 0;
+        } else if inside && k == k_colon() {
+            count = wrapping_add(count, 1);
+            if count > largest {
+                largest = count;
+            }
+        }
+    }
+    wrapping_add(p.params.len(), largest)
+}
+fn trigger(inout p: Parser, in src: Slice[u8], base: u64) -> bool {
+    if !take(inout p, k_spec_hash()) {
+        return true;
+    }
+    if !take(inout p, k_l_bracket())
+        || !take_word(inout p, in src, in TRIGGER)
+        || !take(inout p, k_l_paren())
+    {
+        return false;
+    }
+    let mut covered = ChunkSeq::new[bool]();
+    covered.resize(wrapping_sub(p.params.len(), base), false);
+    loop {
+        if kind(in p) != k_lower() {
+            return false;
+        }
+        let symbol = token_sym(in p.tokens, p.pos);
+        let mut seq = false;
+        for i in 0..base {
+            if p.params.try_get(i) == Option::Some(symbol)
+                && p.sequence_params.try_get(i).unwrap_or(false)
+            {
+                seq = true;
+                break;
+            }
+        }
+        advance(inout p);
+        if !seq || !take(inout p, k_l_bracket()) || kind(in p) != k_lower() {
+            return false;
+        }
+        let index = token_sym(in p.tokens, p.pos);
+        let mut found = false;
+        for i in base..p.params.len() {
+            if p.params.try_get(i) == Option::Some(index) {
+                found = covered.try_set(wrapping_sub(i, base), true);
+                break;
+            }
+        }
+        advance(inout p);
+        if !found || !take(inout p, k_r_bracket()) {
+            return false;
+        }
+        if !take(inout p, k_comma()) {
+            break;
+        }
+    }
+    for present in covered {
+        if !present {
+            return false;
+        }
+    }
+    take(inout p, k_r_paren()) && take(inout p, k_r_bracket())
+}
+pub fn bind(inout p: Parser, in src: Slice[u8]) -> bool {
+    let base = p.params.len();
+    if !take(inout p, k_l_paren()) || !take(inout p, k_pipe()) {
+        return false;
+    }
+    loop {
+        if p.params.len() >= p.integer_origin
+            || kind(in p) != k_lower()
+            || spells(in p, in src, in RESULT)
+        {
+            return false;
+        }
+        let symbol = token_sym(in p.tokens, p.pos);
+        for name in p.params {
+            if name == symbol {
+                return false;
+            }
+        }
+        p.params.push(symbol);
+        p.sequence_params.push(false);
+        p.word_elements.push(false);
+        p.integer_domains.push(sink self::scalar_view::ScalarDomain::MathematicalInteger);
+        advance(inout p);
+        if !take(inout p, k_colon()) || !take_word(inout p, in src, in INT_TYPE) {
+            return false;
+        }
+        if !take(inout p, k_comma()) {
+            break;
+        }
+    }
+    take(inout p, k_pipe()) && trigger(inout p, in src, base)
+}

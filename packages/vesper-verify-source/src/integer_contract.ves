@@ -7,20 +7,52 @@ use @vesper/front::lex::{token_sym, token_end, trivia_kind};
 use @vesper/front::util::{w32};
 use @vesper/front::kinds::{
     k_eof, k_l_brace, k_r_brace, k_r_paren, k_l_paren, k_lower, k_int, k_plus, k_minus, k_lt, k_le,
-    k_star, k_gt, k_ge, k_eq_eq, k_and, k_colon, k_dot, k_at
+    k_star, k_gt, k_ge, k_eq_eq, k_and, k_colon, k_comma, k_dot, k_at, k_l_bracket, k_r_bracket
 };
 use @vesper/coma::contract::{VERIFIED, REFUTED, VACUOUS, UNKNOWN, INVALID};
+use @vesper/sundance::big_lia::MAX_COLUMNS;
 use @vesper/sundance::difference::{Edge, copy_edge};
-use @vesper/sundance::product_difference::{Product, Status, intern, classify};
+use @vesper/sundance::product_difference::{Product, Status, intern};
+use self::sequence_reads::{Endpoint, observe, at_most, less, element_bounds, decide};
 use @vesper-std/verify::{Int, zero, from_decimal, from_i64, subtract, add as add_int};
 
 const MAX_NESTING: u64 = 32;
 const MAX_CONSTRAINTS: u64 = 256;
 // Bound decimal conversion before allocating a mathematical integer.
 const MAX_LITERAL_DIGITS: u64 = 1234;
+pub const INT_TYPE: Str = "Int";
+const SEQ_TYPE: Str = "Seq";
+const WORD_TYPE: Str = "u64";
+const SUBSEQ: Str = "subseq";
+const LENGTH: Str = "len";
 const VIEW: Str = "view";
+const DECREASES: Str = "decreases";
+const EXTENSIONAL_EQUALITY: Str = "=~=";
 
-pub fn take_domain(inout p: Parser, in src: Slice[u8]) -> bool {
+pub fn parameter_type(inout p: Parser, in src: Slice[u8]) -> bool {
+    let sequence = take_word(inout p, in src, in SEQ_TYPE);
+    if sequence {
+        if !take(inout p, k_l_bracket()) {
+            return false;
+        }
+        let word = take_word(inout p, in src, in WORD_TYPE);
+        if (!word && !take_word(inout p, in src, in INT_TYPE)) || !take(inout p, k_r_bracket()) {
+            return false;
+        }
+        p.sequence_params.push(true);
+        p.word_elements.push(word);
+        p.integer_domains.push(sink ScalarDomain::MathematicalInteger);
+        return true;
+    }
+    if !take_domain(inout p, in src) {
+        return false;
+    }
+    p.sequence_params.push(false);
+    p.word_elements.push(false);
+    true
+}
+
+fn take_domain(inout p: Parser, in src: Slice[u8]) -> bool {
     match domain(in src[w32(in p.tokens.start, p.pos)..token_end(in p.tokens, p.pos)]) {
         Option::Some(value) => {
             p.integer_domains.push(sink value);
@@ -36,12 +68,16 @@ pub fn has_integer(in p: Parser, in src: Slice[u8]) -> bool {
     let mut i = p.pos;
     while i < p.tokens.kind.len() {
         let k = p.tokens.kind.try_get(i).unwrap_or(k_eof());
-        if k == k_r_paren() || k == k_l_brace() {
+        if k == k_l_brace() {
             return false;
         }
         if !trivia_kind(k) {
             if colon {
-                match domain(in src[w32(in p.tokens.start, i)..token_end(in p.tokens, i)]) {
+                let word = src[w32(in p.tokens.start, i)..token_end(in p.tokens, i)];
+                if word.eq(in SEQ_TYPE.as_bytes()) {
+                    return true;
+                }
+                match domain(in word) {
                     Option::Some(_) => return true,
                     Option::None => {},
                 }
@@ -85,11 +121,133 @@ fn parameter(inout p: Parser, in src: Slice[u8]) -> Option[u64] {
     }
     Option::None
 }
+enum Term {
+    Column(u64),
+    SpanLength(Endpoint, Endpoint)
+}
+
+fn endpoint(inout p: Parser, in src: Slice[u8]) -> Option[Endpoint] {
+    if kind(in p) == k_lower() {
+        let i = match parameter(inout p, in src) {
+            Option::Some(v) => v,
+            Option::None => return Option::None
+        };
+        if p.sequence_params.try_get(i).unwrap_or(false)
+            && !(take(inout p, k_dot()) && length_call(inout p, in src))
+        {
+            return Option::None;
+        }
+        return Option::Some(Endpoint { column: i, offset: zero() });
+    }
+    let negative = take(inout p, k_minus());
+    if kind(in p) != k_int() {
+        return Option::None;
+    }
+    let start = w32(in p.tokens.start, p.pos);
+    let end = token_end(in p.tokens, p.pos);
+    if wrapping_sub(end, start) > MAX_LITERAL_DIGITS {
+        return Option::None;
+    }
+    let value = match from_decimal(in src[start..end]) {
+        Option::Some(v) => v,
+        Option::None => return Option::None,
+    };
+    advance(inout p);
+    let offset = if negative {
+        subtract(in zero(), in value)
+    } else {
+        value
+    };
+    Option::Some(Endpoint { column: p.integer_origin, offset: offset })
+}
+fn length_call(inout p: Parser, in src: Slice[u8]) -> bool {
+    take_word(inout p, in src, in LENGTH)
+        && take(inout p, k_l_paren())
+        && take(inout p, k_r_paren())
+}
+fn term(inout p: Parser, in src: Slice[u8], inout guards: ChunkSeq[Edge]) -> Option[Term] {
+    let receiver = match parameter(inout p, in src) {
+        Option::Some(v) => v,
+        Option::None => return Option::None
+    };
+    if !p.sequence_params.try_get(receiver).unwrap_or(false) {
+        return Option::Some(Term::Column(receiver));
+    }
+    if take(inout p, k_l_bracket()) {
+        let index = match endpoint(inout p, in src) {
+            Option::Some(v) => v,
+            Option::None => return Option::None,
+        };
+        if !take(inout p, k_r_bracket()) {
+            return Option::None;
+        }
+        let origin = p.integer_origin;
+        let word = p.word_elements.try_get(receiver).unwrap_or(false);
+        if word
+            && (!take(inout p, k_dot())
+                || !(take(inout p, k_at())
+                    || (take_word(inout p, in src, in VIEW)
+                        && take(inout p, k_l_paren())
+                        && take(inout p, k_r_paren()))))
+        {
+            return Option::None;
+        }
+        guards.push(at_most(in Endpoint { column: origin, offset: zero() }, in index));
+        guards.push(less(in index, in Endpoint { column: receiver, offset: zero() }));
+        return match observe(inout p.observed_reads, origin, receiver, sink index, word) {
+            Option::Some(column) => Option::Some(Term::Column(column)),
+            Option::None => Option::None,
+        };
+    }
+    if !take(inout p, k_dot()) {
+        return Option::None;
+    }
+    if !take_word(inout p, in src, in SUBSEQ) {
+        return if length_call(inout p, in src) {
+            Option::Some(Term::Column(receiver))
+        } else {
+            Option::None
+        };
+    }
+    if !take(inout p, k_l_paren()) {
+        return Option::None;
+    }
+    let start = match endpoint(inout p, in src) {
+        Option::Some(v) => v,
+        Option::None => return Option::None
+    };
+    if !take(inout p, k_comma()) {
+        return Option::None;
+    }
+    let end = match endpoint(inout p, in src) {
+        Option::Some(v) => v,
+        Option::None => return Option::None
+    };
+    if !take(inout p, k_r_paren()) || !take(inout p, k_dot()) || !length_call(inout p, in src) {
+        return Option::None;
+    }
+    let origin = Endpoint { column: p.integer_origin, offset: zero() };
+    let length = Endpoint { column: receiver, offset: zero() };
+    guards.push(at_most(in origin, in start));
+    guards.push(at_most(in start, in end));
+    guards.push(at_most(in end, in length));
+    Option::Some(Term::SpanLength(start, end))
+}
+fn coefficient(inout expr: Affine, column: u64, factor: i64) -> bool {
+    if column >= expr.coeff.len() {
+        expr.coeff.resize(wrapping_add(column, 1), 0);
+    }
+    match checked_add_i64(expr.coeff.try_get(column).unwrap_or(0), factor) {
+        Option::Some(v) => expr.coeff.try_set(column, v),
+        Option::None => false,
+    }
+}
 fn add(
     inout p: Parser,
     in src: Slice[u8],
     inout expr: Affine,
     inout products: ChunkSeq[Product],
+    inout guards: ChunkSeq[Edge],
     sign: i64,
     depth: u64
 ) -> bool {
@@ -102,36 +260,58 @@ fn add(
             factor = wrapping_sub(0, factor);
         }
         if take(inout p, k_l_paren()) {
-            if !add(inout p, in src, inout expr, inout products, factor, wrapping_add(depth, 1))
+            if !add(
+                inout p,
+                in src,
+                inout expr,
+                inout products,
+                inout guards,
+                factor,
+                wrapping_add(depth, 1)
+            )
                 || !take(inout p, k_r_paren())
             {
                 return false;
             }
         } else if kind(in p) == k_lower() {
-            let x = match parameter(inout p, in src) {
-                Option::Some(v) => v,
+            match term(inout p, in src, inout guards) {
+                Option::Some(Term::Column(x)) => {
+                    let column = if take(inout p, k_star()) {
+                        let y = match term(inout p, in src, inout guards) {
+                            Option::Some(Term::Column(v)) => v,
+                            _ => return false
+                        };
+                        match intern(inout products, p.integer_origin, x, y) {
+                            Option::Some(v) => v,
+                            Option::None => return false
+                        }
+                    } else {
+                        x
+                    };
+                    if !coefficient(inout expr, column, factor) {
+                        return false;
+                    }
+                },
+                Option::Some(Term::SpanLength(lo, hi)) => {
+                    if lo.column != p.integer_origin
+                        && !coefficient(inout expr, lo.column, wrapping_sub(0, factor))
+                    {
+                        return false;
+                    }
+                    if hi.column != p.integer_origin
+                        && !coefficient(inout expr, hi.column, factor)
+                    {
+                        return false;
+                    }
+                    let delta = subtract(in hi.offset, in lo.offset);
+                    expr.value = if factor == 1 {
+                        add_int(in expr.value, in delta)
+                    } else {
+                        subtract(in expr.value, in delta)
+                    };
+                },
                 Option::None => return false,
-            };
-            let column = if take(inout p, k_star()) {
-                let y = match parameter(inout p, in src) {
-                    Option::Some(v) => v,
-                    Option::None => return false,
-                };
-                match intern(inout products, p.params.len(), x, y) {
-                    Option::Some(v) => v,
-                    Option::None => return false,
-                }
-            } else {
-                x
-            };
-            if column >= expr.coeff.len() {
-                expr.coeff.resize(wrapping_add(column, 1), 0);
             }
-            let value = match checked_add_i64(expr.coeff.try_get(column).unwrap_or(0), factor) {
-                Option::Some(v) => v,
-                Option::None => return false,
-            };
-            let ok = expr.coeff.try_set(column, value);
         } else if kind(in p) == k_int() {
             let start = w32(in p.tokens.start, p.pos);
             let end = token_end(in p.tokens, p.pos);
@@ -163,12 +343,13 @@ fn add(
 fn comparison(
     inout p: Parser,
     in src: Slice[u8],
+    inout guards: ChunkSeq[Edge],
     inout rows: ChunkSeq[Edge],
     inout products: ChunkSeq[Product]
 ) -> bool {
     let mut expr = Affine { coeff: ChunkSeq::new[i64](), value: zero() };
-    expr.coeff.resize(p.params.len(), 0);
-    if !add(inout p, in src, inout expr, inout products, 1, 0) {
+    expr.coeff.resize(p.integer_origin, 0);
+    if !add(inout p, in src, inout expr, inout products, inout guards, 1, 0) {
         return false;
     }
     let op = kind(in p);
@@ -176,16 +357,16 @@ fn comparison(
         return false;
     }
     advance(inout p);
-    if !add(inout p, in src, inout expr, inout products, -1, 0) {
+    if !add(inout p, in src, inout expr, inout products, inout guards, -1, 0) {
         return false;
     }
-    let mut plus = p.params.len();
-    let mut minus = p.params.len();
+    let mut plus = p.integer_origin;
+    let mut minus = p.integer_origin;
     for i in 0..expr.coeff.len() {
         let a = expr.coeff.try_get(i).unwrap_or(0);
-        if a == 1 && plus == p.params.len() {
+        if a == 1 && plus == p.integer_origin {
             plus = i;
-        } else if a == -1 && minus == p.params.len() {
+        } else if a == -1 && minus == p.integer_origin {
             minus = i;
         } else if a != 0 {
             return false;
@@ -210,7 +391,217 @@ fn comparison(
 struct Clause {
     start: u64,
     end: u64,
+    condition_start: u64,
+    condition_end: u64,
     edge: Edge
+}
+fn unconditional(start: u64, end: u64, sink edge: Edge) -> Clause {
+    Clause { start: start, end: end, condition_start: 0, condition_end: 0, edge: edge }
+}
+fn starts_extensional(in p: Parser) -> bool {
+    if kind(in p) != k_lower() {
+        return false;
+    }
+    let mut i = wrapping_add(p.pos, 1);
+    while trivia_kind(p.tokens.kind.try_get(i).unwrap_or(k_eof())) {
+        i = wrapping_add(i, 1);
+    }
+    p.tokens.kind.try_get(i) == Option::Some(@vesper/front::kinds::k_eq())
+}
+fn extensional(
+    inout p: Parser,
+    in src: Slice[u8],
+    post: bool,
+    start: u64,
+    inout rows: ChunkSeq[Edge],
+    inout conditions: ChunkSeq[Edge],
+    inout goals: ChunkSeq[Clause]
+) -> bool {
+    let a = match parameter(inout p, in src) {
+        Option::Some(v) => v,
+        Option::None => return false,
+    };
+    let symbol = w32(in p.tokens.start, p.pos);
+    if !take(inout p, @vesper/front::kinds::k_eq())
+        || !take(inout p, @vesper/front::kinds::k_tilde())
+        || !take(inout p, @vesper/front::kinds::k_eq())
+        || !src[symbol..p.last_end].eq(in EXTENSIONAL_EQUALITY.as_bytes())
+    {
+        return false;
+    }
+    let b = match parameter(inout p, in src) {
+        Option::Some(v) => v,
+        Option::None => return false,
+    };
+    if !p.sequence_params.try_get(a).unwrap_or(false)
+        || !p.sequence_params.try_get(b).unwrap_or(false)
+        || p.word_elements.try_get(a) != p.word_elements.try_get(b)
+    {
+        return false;
+    }
+    for edge in equality_edges(a, b) {
+        if post {
+            goals.push(unconditional(start, p.last_end, copy_edge(in edge)));
+        } else {
+            rows.push(copy_edge(in edge));
+        }
+    }
+    if !post {
+        let old = p.sequence_aliases.try_get(b).unwrap_or(b);
+        let group = p.sequence_aliases.try_get(a).unwrap_or(a);
+        for i in 0..p.sequence_aliases.len() {
+            if p.sequence_aliases.try_get(i) == Option::Some(old) {
+                let ok = p.sequence_aliases.try_set(i, group);
+            }
+        }
+        return true;
+    }
+    let index = p.params.len();
+    if index >= p.integer_origin {
+        return false;
+    }
+    let position = conditions.len();
+    conditions.push(Edge { lhs: p.integer_origin, rhs: index, bound: zero() });
+    conditions.push(Edge { lhs: index, rhs: a, bound: from_i64(-1) });
+    let word = p.word_elements.try_get(a).unwrap_or(false);
+    let left_index = Endpoint { column: index, offset: zero() };
+    let right_index = Endpoint { column: index, offset: zero() };
+    let x = match observe(inout p.observed_reads, p.integer_origin, a, sink left_index, word) {
+        Option::Some(v) => v,
+        Option::None => return false,
+    };
+    let y = match observe(inout p.observed_reads, p.integer_origin, b, sink right_index, word) {
+        Option::Some(v) => v,
+        Option::None => return false,
+    };
+    for edge in equality_edges(x, y) {
+        goals.push(Clause {
+            start: start,
+            end: p.last_end,
+            condition_start: position,
+            condition_end: conditions.len(),
+            edge: copy_edge(in edge)
+        });
+    }
+    true
+}
+fn equality_edges(x: u64, y: u64) -> ChunkSeq[Edge] {
+    let mut edges = ChunkSeq::new[Edge]();
+    edges.push(Edge { lhs: x, rhs: y, bound: zero() });
+    edges.push(Edge { lhs: y, rhs: x, bound: zero() });
+    edges
+}
+fn order_call(
+    inout p: Parser,
+    in src: Slice[u8],
+    law: self::ordered_sequence::OrderLaw,
+    post: bool,
+    start: u64,
+    inout conditions: ChunkSeq[Edge],
+    inout goals: ChunkSeq[Clause]
+) -> bool {
+    for name in p.params {
+        if name == law.symbol {
+            return false;
+        }
+    }
+    advance(inout p);
+    if !take(inout p, k_l_paren()) {
+        return false;
+    }
+    let receiver = match parameter(inout p, in src) {
+        Option::Some(v) => v,
+        Option::None => return false,
+    };
+    if !p.sequence_params.try_get(receiver).unwrap_or(false)
+        || p.word_elements.try_get(receiver) != Option::Some(law.word)
+    {
+        return false;
+    }
+    let origin = Endpoint { column: p.integer_origin, offset: zero() };
+    let length = Endpoint { column: receiver, offset: zero() };
+    let mut lo = Endpoint { column: p.integer_origin, offset: zero() };
+    let mut hi = Endpoint { column: receiver, offset: zero() };
+    if post && take(inout p, k_dot()) {
+        if !take_word(inout p, in src, in SUBSEQ) || !take(inout p, k_l_paren()) {
+            return false;
+        }
+        lo = match endpoint(inout p, in src) {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
+        if !take(inout p, k_comma()) {
+            return false;
+        }
+        hi = match endpoint(inout p, in src) {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
+        if !take(inout p, k_r_paren()) {
+            return false;
+        }
+        goals.push(unconditional(start, p.last_end, at_most(in origin, in lo)));
+        goals.push(unconditional(start, p.last_end, at_most(in lo, in hi)));
+        goals.push(unconditional(start, p.last_end, at_most(in hi, in length)));
+    }
+    if !take(inout p, k_r_paren()) {
+        return false;
+    }
+    if !post {
+        return p.ordered.try_set(receiver, true);
+    }
+    let position = conditions.len();
+    let i = Endpoint { column: p.params.len(), offset: zero() };
+    let j = Endpoint { column: wrapping_add(p.params.len(), 1), offset: zero() };
+    if j.column >= p.integer_origin {
+        return false;
+    }
+    conditions.push(at_most(in lo, in i));
+    conditions.push(less(in i, in j));
+    conditions.push(less(in j, in hi));
+    let x = match observe(inout p.observed_reads, p.integer_origin, receiver, sink i, law.word) {
+        Option::Some(v) => v,
+        Option::None => return false,
+    };
+    let y = match observe(inout p.observed_reads, p.integer_origin, receiver, sink j, law.word) {
+        Option::Some(v) => v,
+        Option::None => return false,
+    };
+    goals.push(Clause {
+        start: start,
+        end: p.last_end,
+        condition_start: position,
+        condition_end: conditions.len(),
+        edge: Edge { lhs: x, rhs: y, bound: zero() }
+    });
+    true
+}
+fn obligation(
+    in p: Parser,
+    in products: ChunkSeq[Product],
+    inout required: ChunkSeq[Edge],
+    in e: Edge,
+    budget: u64
+) -> u64 {
+    let count = required.len();
+    // For integers, the negation of x-y <= b is y-x <= -1-b.
+    let opposite = subtract(in from_i64(-1), in e.bound);
+    required.push(Edge { lhs: e.rhs, rhs: e.lhs, bound: opposite });
+    let status = match decide(
+        p.integer_origin,
+        in products,
+        in p.observed_reads,
+        in p.ordered,
+        in p.sequence_aliases,
+        inout required,
+        budget
+    ) {
+        Status::ProductModel => REFUTED,
+        Status::ProductConflict => VERIFIED,
+        Status::ProductUnknown => UNKNOWN,
+    };
+    required.truncate(count);
+    status
 }
 pub fn check(inout p: Parser, in src: Slice[u8], budget: u64) -> (String, Report) {
     let invalid = unlocated(INVALID);
@@ -218,62 +609,221 @@ pub fn check(inout p: Parser, in src: Slice[u8], budget: u64) -> (String, Report
         Option::Some(v) => v,
         Option::None => return (String::new(), invalid),
     };
+    p.integer_origin = self::integer_binders::columns(in p);
+    if p.integer_origin >= MAX_COLUMNS {
+        return (name, invalid);
+    }
+    let base = p.params.len();
+    p.ordered.resize(base, false);
+    for i in 0..base {
+        p.sequence_aliases.push(i);
+    }
     let mut required = ChunkSeq::new[Edge]();
-    bounds(in p.integer_domains, inout required);
+    // The length image of finite integer sequences is exactly the nonnegative
+    // integers, since each such length is realized by an all-zero sequence.
+    for i in 0..p.sequence_params.len() {
+        if p.sequence_params.try_get(i).unwrap_or(false) {
+            required.push(Edge { lhs: p.integer_origin, rhs: i, bound: zero() });
+        }
+    }
+    bounds(in p.integer_domains, p.integer_origin, inout required);
     let mut goals = ChunkSeq::new[Clause]();
     let mut products = ChunkSeq::new[Product]();
+    let mut conditions = ChunkSeq::new[Edge]();
     loop {
         let start = w32(in p.tokens.start, p.pos);
         let post = take_word(inout p, in src, in "ensures");
         if !post && !take_word(inout p, in src, in "requires") {
+            if take_word(inout p, in src, in DECREASES) {
+                if goals.len() == 0 {
+                    return (name, invalid);
+                }
+                let measure = match endpoint(inout p, in src) {
+                    Option::Some(v) => v,
+                    Option::None => return (name, invalid),
+                };
+                goals.push(unconditional(
+                    start,
+                    p.last_end,
+                    at_most(in Endpoint { column: p.integer_origin, offset: zero() }, in measure)
+                ));
+            }
             break;
         }
         let mut edges = ChunkSeq::new[Edge]();
+        let condition_start = conditions.len();
+        let quantified = post && take_word(inout p, in src, in self::integer_binders::UNIVERSAL);
+        if quantified {
+            if !self::integer_binders::bind(inout p, in src) {
+                return (name, invalid);
+            }
+            if take(inout p, k_l_paren()) {
+                loop {
+                    let mut defined = ChunkSeq::new[Edge]();
+                    if !comparison(inout p, in src, inout defined, inout conditions, inout products)
+                        || defined.len() != 0
+                        || conditions.len() > MAX_CONSTRAINTS
+                    {
+                        return (name, invalid);
+                    }
+                    if !take(inout p, k_and()) {
+                        break;
+                    }
+                }
+                if !take(inout p, k_r_paren())
+                    || kind(in p) != k_eq_eq()
+                    || p.tokens.kind.try_get(wrapping_add(p.pos, 1)) != Option::Some(k_gt())
+                {
+                    return (name, invalid);
+                }
+                advance(inout p);
+                advance(inout p);
+            }
+        }
         loop {
-            if !comparison(inout p, in src, inout edges, inout products)
-                || wrapping_add(wrapping_add(required.len(), goals.len()), edges.len())
+            let mut guards = ChunkSeq::new[Edge]();
+            if starts_extensional(in p) {
+                if quantified
+                    || !extensional(
+                        inout p,
+                        in src,
+                        post,
+                        start,
+                        inout required,
+                        inout conditions,
+                        inout goals
+                    )
+                    || wrapping_add(required.len(), goals.len()) > MAX_CONSTRAINTS
+                {
+                    return (name, invalid);
+                }
+                if take(inout p, k_and()) {
+                    continue;
+                }
+                break;
+            }
+            match self::ordered_sequence::lookup(in p, p.pos) {
+                Option::Some(law) => {
+                    if quantified
+                        || !order_call(
+                            inout p,
+                            in src,
+                            law,
+                            post,
+                            start,
+                            inout conditions,
+                            inout goals
+                        )
+                        || goals.len() > MAX_CONSTRAINTS
+                        || conditions.len() > MAX_CONSTRAINTS
+                    {
+                        return (name, invalid);
+                    }
+                    if !post && take(inout p, k_and()) {
+                        continue;
+                    }
+                    break;
+                },
+                Option::None => {},
+            }
+            if !comparison(inout p, in src, inout guards, inout edges, inout products)
+                || wrapping_add(
+                    wrapping_add(required.len(), goals.len()),
+                    wrapping_add(edges.len(), guards.len())
+                )
                     > MAX_CONSTRAINTS
             {
                 return (name, invalid);
+            }
+            if post {
+                for guard in guards {
+                    edges.push(copy_edge(in guard));
+                }
+            } else {
+                let count = required.len();
+                if guards.len() != 0 {
+                    element_bounds(in p.observed_reads, p.integer_origin, inout required);
+                    for guard in guards {
+                        let status = obligation(
+                            in p,
+                            in products,
+                            inout required,
+                            in guard,
+                            budget
+                        );
+                        if status == UNKNOWN {
+                            return (name, unlocated(UNKNOWN));
+                        }
+                        if status != VERIFIED {
+                            return (name, invalid);
+                        }
+                    }
+                    required.truncate(count);
+                }
+                for e in edges {
+                    required.push(copy_edge(in e));
+                }
+                edges.truncate(0);
             }
             if !take(inout p, k_and()) {
                 break;
             }
         }
         if post {
-            for e in edges {
-                goals.push(Clause { start: start, end: p.last_end, edge: copy_edge(in e) });
+            if quantified {
+                if !take(inout p, k_r_paren()) {
+                    return (name, invalid);
+                }
+                p.params.truncate(base);
+                p.sequence_params.truncate(base);
+                p.word_elements.truncate(base);
+                p.integer_domains.truncate(base);
             }
-        } else {
             for e in edges {
-                required.push(copy_edge(in e));
+                goals.push(Clause {
+                    start: start,
+                    end: p.last_end,
+                    condition_start: condition_start,
+                    condition_end: if quantified {
+                        conditions.len()
+                    } else {
+                        condition_start
+                    },
+                    edge: copy_edge(in e)
+                });
             }
         }
     }
     if goals.len() == 0 || !take(inout p, k_l_brace()) || !take(inout p, k_r_brace()) {
         return (name, invalid);
     }
-    match classify(p.params.len(), in products, in required, budget) {
+    element_bounds(in p.observed_reads, p.integer_origin, inout required);
+    match decide(
+        p.integer_origin,
+        in products,
+        in p.observed_reads,
+        in p.ordered,
+        in p.sequence_aliases,
+        inout required,
+        budget
+    ) {
         Status::ProductModel => {},
         Status::ProductConflict => return (name, unlocated(VACUOUS)),
         Status::ProductUnknown => return (name, unlocated(UNKNOWN)),
     }
-    let count = required.len();
     for g in goals {
-        let e = copy_edge(in g.edge);
-        // For integers, the negation of x-y <= b is y-x <= -1-b.
-        let minus_one = from_i64(-1);
-        let opposite = subtract(in minus_one, in e.bound);
-        required.push(Edge { lhs: e.rhs, rhs: e.lhs, bound: opposite });
-        let status = match classify(p.params.len(), in products, in required, budget) {
-            Status::ProductModel => REFUTED,
-            Status::ProductConflict => VERIFIED,
-            Status::ProductUnknown => UNKNOWN,
-        };
+        let original = required.len();
+        for i in g.condition_start..g.condition_end {
+            match conditions.try_get(i) {
+                Option::Some(e) => required.push(copy_edge(in e)),
+                Option::None => return (name, invalid),
+            }
+        }
+        let status = obligation(in p, in products, inout required, in g.edge, budget);
+        required.truncate(original);
         if status != VERIFIED {
             return (name, Report { status: status, start: g.start, end: g.end });
         }
-        required.truncate(count);
     }
     (name, unlocated(VERIFIED))
 }

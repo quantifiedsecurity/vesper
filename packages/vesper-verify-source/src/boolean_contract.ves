@@ -9,8 +9,8 @@ use @vesper/front::Tokens;
 use @vesper/front::parse::{parse_surface_tokens, hard_depth};
 use @vesper-std/bytes::views::find;
 use @vesper/front::lex::{
-    lex_with_limits, max_source_bytes, max_tokens, max_diagnostics, token_end, token_sym,
-    trivia_kind
+    lex_with_limits, lex_spec_with_limits, max_source_bytes, max_tokens, max_diagnostics, token_end,
+    token_sym, trivia_kind
 };
 use @vesper/front::diag::diags_new;
 use @vesper/front::util::{byte, w32, shl as shift};
@@ -62,6 +62,13 @@ pub struct Parser {
     pos: u64,
     last_end: u64,
     params: ChunkSeq[u32],
+    sequence_params: ChunkSeq[bool],
+    word_elements: ChunkSeq[bool],
+    observed_reads: ChunkSeq[self::sequence_reads::Read],
+    integer_origin: u64,
+    ordered: ChunkSeq[bool],
+    sequence_aliases: ChunkSeq[u64],
+    order_laws: ChunkSeq[self::ordered_sequence::OrderLaw],
     integer_domains: ChunkSeq[self::scalar_view::ScalarDomain],
     declared: ChunkSeq[u32],
     imports: ChunkSeq[u32],
@@ -462,6 +469,11 @@ pub fn typed_signature(
     width: u64
 ) -> Option[String] {
     p.params.truncate(0);
+    p.sequence_params.truncate(0);
+    p.word_elements.truncate(0);
+    p.observed_reads.truncate(0);
+    p.ordered.truncate(0);
+    p.sequence_aliases.truncate(0);
     p.integer_domains.truncate(0);
     let public = take_word(inout p, in src, in "pub");
     if !take(inout p, k_fn()) || kind(in p) != k_lower() {
@@ -527,7 +539,7 @@ pub fn typed_signature(
             let typed = if width != 0 {
                 self::word_contract::take_type(inout p, in src, width)
             } else if integer {
-                self::integer_contract::take_domain(inout p, in src)
+                self::integer_contract::parameter_type(inout p, in src)
             } else {
                 take_word(inout p, in src, in "bool")
             };
@@ -574,6 +586,9 @@ fn parse_logic(inout p: Parser, in src: Slice[u8]) -> bool {
         {
             return false;
         }
+    }
+    if self::integer_contract::has_integer(in p, in src) {
+        return self::ordered_sequence::define(inout p, in src);
     }
     match signature(inout p, in src, false, false) {
         Option::Some(name) => {},
@@ -792,7 +807,7 @@ fn check_file(
 ) -> Report {
     let src = source.as_bytes();
     let mut d = diags_new();
-    let tokens = lex_with_limits(
+    let tokens = lex_spec_with_limits(
         in src,
         inout d,
         max_source_bytes(),
@@ -807,6 +822,13 @@ fn check_file(
         pos: 0,
         last_end: 0,
         params: ChunkSeq::new[u32](),
+        sequence_params: ChunkSeq::new[bool](),
+        word_elements: ChunkSeq::new[bool](),
+        observed_reads: ChunkSeq::new[self::sequence_reads::Read](),
+        integer_origin: 0,
+        ordered: ChunkSeq::new[bool](),
+        sequence_aliases: ChunkSeq::new[u64](),
+        order_laws: ChunkSeq::new[self::ordered_sequence::OrderLaw](),
         integer_domains: ChunkSeq::new[self::scalar_view::ScalarDomain](),
         declared: ChunkSeq::new[u32](),
         imports: ChunkSeq::new[u32](),
@@ -954,7 +976,7 @@ fn check_file(
             output.extend(in erased.as_slice());
         }
         return unlocated(
-            if proved || (all && p.logic.len() > 0) {
+            if proved || (all && (p.logic.len() > 0 || p.order_laws.len() > 0)) {
                 VERIFIED
             } else {
                 INVALID
@@ -1179,7 +1201,7 @@ pub fn has_contract(in bytes: Slice[u8]) -> bool {
         return false;
     }
     let mut diagnostics = diags_new();
-    let tokens = lex_with_limits(
+    let tokens = lex_spec_with_limits(
         in bytes,
         inout diagnostics,
         max_source_bytes(),
