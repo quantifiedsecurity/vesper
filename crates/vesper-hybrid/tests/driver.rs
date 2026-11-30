@@ -950,6 +950,21 @@ fn wasm_build_matches_the_rust_pass() {
                 let v = driver("v.wasm");
                 (rust_pass("r.wasm"), v)
             };
+            if matches!(
+                relative.as_str(),
+                "tests/fixtures/integer_widths/kinds.ves"
+                    | "tests/fixtures/lockstep/accept_continuation_alias.ves"
+                    | "tests/fixtures/self_host_check/empty_constructor.ves"
+            ) {
+                let stats = String::from_utf8_lossy(&v.output.stderr);
+                assert!(
+                    stats.lines().any(|line| {
+                        line.starts_with("vesper-hybrid: driver built ")
+                            && line.ends_with("wasm components in Vesper (0 fell back to Rust)")
+                    }),
+                    "{tag}: Wasm refusal fell back to Rust: {stats}"
+                );
+            }
             rust_time += r.time;
             vesper_time += v.time;
             let (n, stderr) = stat(
