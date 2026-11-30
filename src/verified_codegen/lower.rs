@@ -2926,6 +2926,95 @@ fn compact_frame(rows: &mut [Lir], slots: Slot) -> Slot {
     next
 }
 
+/// Lower one planned function to slot IR.
+pub fn function(
+    world: &World,
+    program: &Program,
+    plan: &Plan,
+    index: usize,
+    next_label: &mut Label,
+    max_rows: usize,
+) -> Result<Lowered, VerifiedError> {
+    lower_function(world, program, plan, index, next_label, max_rows, None)
+}
+
+/// Lower one planned function in coverage mode: every refusal in the body
+/// is recorded in `refusals` and lowering continues past it; an error it
+/// cannot continue past is recorded too. The rows are meaningless when
+/// anything was recorded.
+pub fn function_refusals(
+    world: &World,
+    program: &Program,
+    plan: &Plan,
+    index: usize,
+    next_label: &mut Label,
+    refusals: &mut Vec<VerifiedError>,
+) -> Option<Lowered> {
+    match lower_function(
+        world,
+        program,
+        plan,
+        index,
+        next_label,
+        usize::MAX,
+        Some(&mut *refusals),
+    ) {
+        Ok(l) => Some(l),
+        Err(e) => {
+            if !(matches!(e, VerifiedError::Invalid(_)) && !refusals.is_empty())
+                && !refusals.contains(&e)
+            {
+                refusals.push(e);
+            }
+            None
+        }
+    }
+}
+
+fn lower_function(
+    world: &World,
+    program: &Program,
+    plan: &Plan,
+    index: usize,
+    next_label: &mut Label,
+    max_rows: usize,
+    refusals: Option<&mut Vec<VerifiedError>>,
+) -> Result<Lowered, VerifiedError> {
+    let me = &plan.functions[index];
+    let f = &program.functions[&me.name];
+    let block_labels = (0..f.blocks.len())
+        .map(|_| {
+            let l = *next_label;
+            *next_label += 1;
+            l
+        })
+        .collect();
+    FnLower {
+        world,
+        program,
+        plan,
+        me,
+        f,
+        rows: vec![],
+        next_slot: 0,
+        compare_scratch: None,
+        values: BTreeMap::new(),
+        types: BTreeMap::new(),
+        block: 0,
+        arm_values: BTreeMap::new(),
+        locals: BTreeMap::new(),
+        block_labels,
+        out_words: 0,
+        next_label,
+        max_rows,
+        stubs: vec![],
+        refusals,
+        caps: BTreeMap::new(),
+        open_regions: vec![],
+    }
+    .function()
+}
+
 #[cfg(test)]
 mod frame_tests {
     use super::{FIRST_FREE_LABEL, Lir, TrapKind, compact_frame};
@@ -3021,93 +3110,4 @@ mod frame_tests {
         assert_eq!(rows[3], Lir::StoreIn { src: 0, index: 0 });
         assert_eq!(rows[10], Lir::StoreIn { src: 0, index: 1 });
     }
-}
-
-/// Lower one planned function to slot IR.
-pub fn function(
-    world: &World,
-    program: &Program,
-    plan: &Plan,
-    index: usize,
-    next_label: &mut Label,
-    max_rows: usize,
-) -> Result<Lowered, VerifiedError> {
-    lower_function(world, program, plan, index, next_label, max_rows, None)
-}
-
-/// Lower one planned function in coverage mode: every refusal in the body
-/// is recorded in `refusals` and lowering continues past it; an error it
-/// cannot continue past is recorded too. The rows are meaningless when
-/// anything was recorded.
-pub fn function_refusals(
-    world: &World,
-    program: &Program,
-    plan: &Plan,
-    index: usize,
-    next_label: &mut Label,
-    refusals: &mut Vec<VerifiedError>,
-) -> Option<Lowered> {
-    match lower_function(
-        world,
-        program,
-        plan,
-        index,
-        next_label,
-        usize::MAX,
-        Some(&mut *refusals),
-    ) {
-        Ok(l) => Some(l),
-        Err(e) => {
-            if !(matches!(e, VerifiedError::Invalid(_)) && !refusals.is_empty())
-                && !refusals.contains(&e)
-            {
-                refusals.push(e);
-            }
-            None
-        }
-    }
-}
-
-fn lower_function(
-    world: &World,
-    program: &Program,
-    plan: &Plan,
-    index: usize,
-    next_label: &mut Label,
-    max_rows: usize,
-    refusals: Option<&mut Vec<VerifiedError>>,
-) -> Result<Lowered, VerifiedError> {
-    let me = &plan.functions[index];
-    let f = &program.functions[&me.name];
-    let block_labels = (0..f.blocks.len())
-        .map(|_| {
-            let l = *next_label;
-            *next_label += 1;
-            l
-        })
-        .collect();
-    FnLower {
-        world,
-        program,
-        plan,
-        me,
-        f,
-        rows: vec![],
-        next_slot: 0,
-        compare_scratch: None,
-        values: BTreeMap::new(),
-        types: BTreeMap::new(),
-        block: 0,
-        arm_values: BTreeMap::new(),
-        locals: BTreeMap::new(),
-        block_labels,
-        out_words: 0,
-        next_label,
-        max_rows,
-        stubs: vec![],
-        refusals,
-        caps: BTreeMap::new(),
-        open_regions: vec![],
-    }
-    .function()
 }
