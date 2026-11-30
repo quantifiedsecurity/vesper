@@ -1230,6 +1230,46 @@ fn lowering_matches_rust_on_the_corpus() {
     assert_eq!(bad, 0);
 }
 
+#[test]
+fn lexical_region_capabilities_match_rust() {
+    let lower = package().entry("lowering_text", false);
+    for path in [
+        "tests/fixtures/regions/aggregates.ves",
+        "tests/fixtures/verified_codegen/region_fail.ves",
+        "tests/fixtures/verified_codegen/syntax_pages.ves",
+    ] {
+        let source = std::fs::read_to_string(repo().join(path)).unwrap();
+        let parsed = vesper::parser::parse(&source);
+        assert!(
+            parsed.diagnostics.is_empty(),
+            "{path}: {:?}",
+            parsed.diagnostics
+        );
+        let checked = vesper::check::check(&parsed.module);
+        assert!(
+            checked.diagnostics.is_empty(),
+            "{path}: {:?}",
+            checked.diagnostics
+        );
+        for optimize in [true, false] {
+            let mut options = verified::Options::new(verified::Target::X86_64_LINUX);
+            options.optimize = optimize;
+            let (program, sites, lowered) =
+                verified::lowering_for_test(&checked.world, "main", &options).unwrap();
+            assert!(!sites, "{path}");
+            assert!(lowered.is_ok(), "{path}: {lowered:?}");
+            let input = lowering_input(&checked.world, &program, "main", &options).unwrap();
+            let rust = rust_lowering_text(&lowered);
+            let vesper = lower.text(&input);
+            assert_eq!(
+                first_difference(&rust, &vesper),
+                None,
+                "{path}, optimize={optimize}"
+            );
+        }
+    }
+}
+
 /// ABBA timing of the lowering (`CHECK_HARNESS_SPEED=1`): the Rust plan,
 /// lowering and text against the package's decode, plan, lowering and
 /// text, over the corpus programs the package lowers.
