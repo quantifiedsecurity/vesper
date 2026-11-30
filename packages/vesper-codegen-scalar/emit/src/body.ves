@@ -61,7 +61,7 @@ use @vesper/cranelift::{
 use @vesper/codegen-seq-emit::{RUNTIME_ARGS, define_seq_runtime};
 use @vesper/codegen-seq-emit::seq_ops::{sub_slice};
 use @vesper/codegen-seq-emit::hoist::{bounds_guard};
-use @vesper/codegen-seq-emit::strings::{str_append};
+use @vesper/codegen-seq-emit::strings::{str_append, str_push_char};
 use @vesper/codegen-seq-emit::bytes::{
     compare_bytes, find_bytes, seq_fill_elems, seq_move_overlapping
 };
@@ -273,6 +273,9 @@ const SEQ_STR_RESERVE: u64 = 40;
 const BYTE_STRIDE: i64 = 1;
 // A `String`'s `push_str` of a `Str` (#2653): `str_append` of its bytes.
 const SEQ_STR_PUSH_STR: u64 = 53;
+// A `String`'s `push_char` (#3407): `str_push_char`'s UTF-8 bytes appended,
+// its result whether the scalar was valid.
+const SEQ_STR_PUSH_CHAR: u64 = 61;
 // `copy_from` and `try_copy_from` (#2653): `seq_fits`, then the source's
 // elements moved in (`seq_move`), behind a raise or a branch on the fit.
 const SEQ_COPY_FROM: u64 = 54;
@@ -306,6 +309,9 @@ const SEQ_FIND: u64 = 47;
 // `ChunkSeq::clear` of one-word elements: the length set to 0 when it
 // was not (`seq_set_len_if`).
 const SEQ_CLEAR: u64 = 48;
+// `ChunkSeq::truncate` of elements with nothing to drop: the length
+// lowered to the shorter of itself and the operand (`seq_set_len_if`).
+const SEQ_TRUNCATE: u64 = 60;
 // `eq`, `eq_ignore_ascii_case` or `cmp` of two byte slices or sequences
 // (#2653): the form, whether each is a `ChunkSeq`, whether folding case,
 // whether `cmp`.
@@ -2890,6 +2896,10 @@ impl Body {
             str_append(inout b, inout m, x, data, n);
             return ins_iconst(inout b, ty_i64(), 0);
         }
+        if form == SEQ_STR_PUSH_CHAR {
+            self.ensure_runtime(inout b, inout m);
+            return str_push_char(inout b, inout m, x, y);
+        }
         if hoisted
             && (form == SEQ_SET
                 || form == SEQ_SLICE_SET
@@ -2997,6 +3007,14 @@ impl Body {
             let some = ins_icmp_imm(inout b, cc_ne(), len, 0);
             seq_set_len_if(inout b, x, some, zero);
             return zero;
+        }
+        if form == SEQ_TRUNCATE {
+            let len = self.seq_word(inout b, x, HEADER_LEN);
+            let shorter = ins_icmp(inout b, cc_ult(), y, len);
+            let next = ins_select(inout b, shorter, y, len);
+            let _removed = ins_isub(inout b, len, next);
+            seq_set_len_if(inout b, x, shorter, next);
+            return ins_iconst(inout b, ty_i64(), 0);
         }
         if form == SEQ_BOUNDS_GUARD {
             return self.seq_bounds_guard(inout b, inout w, in ops, x, y, z);
@@ -3436,6 +3454,11 @@ impl Body {
         stride: u64,
         kind: u64
     ) eff [Ffi[Cranelift]] {
+        if kind == PUSH_KIND_PRODUCT {
+            // A struct element: its words copied (`seq_store_elem`).
+            self.copy_words(inout b, v, addr, stride);
+            return;
+        }
         let value = body_coerce(inout b, v, kind, self.optimize);
         if stride == STRIDE_BYTE {
             ins_istore8(inout b, PLAIN, value, addr, 0);
@@ -3471,7 +3494,9 @@ impl Body {
             self.chunk_view(inout b, x)
         };
         let valid = ins_icmp(inout b, cc_ult(), y, len);
-        if self.optimize {
+        // A struct element (`elem_is_agg`) is stored behind the test even
+        // on the optimize path.
+        if self.optimize && kind != PUSH_KIND_PRODUCT {
             if self.discard == invalid() {
                 self.discard = create_stack_slot(inout b, DISCARD_BYTES, SLOT_ALIGN_SHIFT).id;
             }

@@ -6904,6 +6904,149 @@ fn vesper_push_str_matches() {
 /// settings, both comparisons of a JIT-running host.
 const MIN_PUSH_STR_EMITTED: u64 = 8;
 
+/// `push_char` onto a `String` (#3407, `String::from_utf8`): scalars of
+/// every encoded width, a surrogate and a value past the last scalar
+/// (neither appended), onto a local and onto a `String` lent `inout`.
+const PUSH_CHAR: &str = "
+fn add(inout s: String, c: u32) {
+    s.push_char(c);
+}
+
+fn build(n: u64) -> u64 {
+    let mut s = String::with_capacity(2);
+    for i in 0..n {
+        s.push_char(65);
+        s.push_char(233);
+        s.push_char(8364);
+        s.push_char(128512);
+        s.push_char(55296);
+        s.push_char(1114112);
+    }
+    s.len()
+}
+
+fn main() -> i64 {
+    let mut g = String::new();
+    for i in 0..9 {
+        add(inout g, 97);
+        add(inout g, 955);
+    }
+    wrapping_i64(g.len() ^ build(5))
+}
+";
+
+#[test]
+fn vesper_push_char_matches() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(PUSH_CHAR);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        let before = EMITTED_HERE.with(std::cell::Cell::get);
+        let total = both("push_char", &checked.world, true);
+        let emitted = EMITTED_HERE.with(std::cell::Cell::get) - before;
+        eprintln!(
+            "push_char: {}; {emitted} functions emitted from Vesper",
+            total.summary()
+        );
+        let ran = if cross() { 0 } else { 2 };
+        assert_eq!((total.worlds, total.ran), (2, ran), "{}", total.summary());
+        let min_emitted = if cross() {
+            MIN_PUSH_CHAR_EMITTED / 2
+        } else {
+            MIN_PUSH_CHAR_EMITTED
+        };
+        assert!(
+            emitted >= min_emitted,
+            "only {emitted} push_char functions came from Vesper (expected {min_emitted})"
+        );
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
+
+/// `PUSH_CHAR`'s functions emitted from Vesper on this test's thread, both
+/// settings, both comparisons of a JIT-running host.
+const MIN_PUSH_CHAR_EMITTED: u64 = 4;
+
+/// `try_set` of a struct element with nothing to drop (#3407, ignis's
+/// `assemble`): into a `ChunkSeq` lent `inout` and a local, in
+/// and past bounds.
+const TRY_SET_STRUCTS: &str = "
+struct Cell {
+    a: u64,
+    b: u64,
+}
+
+fn put(inout s: ChunkSeq[Cell], at: u64, a: u64) -> bool {
+    s.try_set(at, Cell { a: a, b: 7 })
+}
+
+fn local(n: u64) -> u64 {
+    let mut s: ChunkSeq[Cell] = ChunkSeq::new[Cell]();
+    for i in 0..n {
+        s.push(Cell { a: i, b: 1 });
+    }
+    let mut hits: u64 = 0;
+    for i in 0..wrapping_add(n, 2) {
+        let c = Cell { a: wrapping_add(i, 100), b: 2 };
+        if s.try_set(i, c) {
+            hits = wrapping_add(hits, 1);
+        }
+    }
+    hits
+}
+
+fn main() -> i64 {
+    let mut s: ChunkSeq[Cell] = ChunkSeq::new[Cell]();
+    s.push(Cell { a: 1, b: 2 });
+    s.push(Cell { a: 3, b: 4 });
+    let mut hits: u64 = local(4);
+    if put(inout s, 1, 5) {
+        hits = wrapping_add(hits, 1);
+    }
+    if put(inout s, 2, 6) {
+        hits = wrapping_add(hits, 10);
+    }
+    if put(inout s, 0, 8) {
+        hits = wrapping_add(hits, 100);
+    }
+    wrapping_i64(hits)
+}
+";
+
+#[test]
+fn vesper_try_set_structs_match() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(TRY_SET_STRUCTS);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        let before = EMITTED_HERE.with(std::cell::Cell::get);
+        let total = both("try_set_structs", &checked.world, true);
+        let emitted = EMITTED_HERE.with(std::cell::Cell::get) - before;
+        eprintln!(
+            "try_set_structs: {}; {emitted} functions emitted from Vesper",
+            total.summary()
+        );
+        let ran = if cross() { 0 } else { 2 };
+        assert_eq!((total.worlds, total.ran), (2, ran), "{}", total.summary());
+        let min_emitted = if cross() {
+            MIN_TRY_SET_STRUCTS_EMITTED / 2
+        } else {
+            MIN_TRY_SET_STRUCTS_EMITTED
+        };
+        assert!(
+            emitted >= min_emitted,
+            "only {emitted} struct try_set functions came from Vesper (expected {min_emitted})"
+        );
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
+
+/// `TRY_SET_STRUCTS`' functions emitted from Vesper on this test's thread,
+/// both settings, both comparisons of a JIT-running host.
+const MIN_TRY_SET_STRUCTS_EMITTED: u64 = 4;
+
 /// `copy_from` and `try_copy_from` (#2653): resonance's `p_copy` (into a
 /// slice lent `inout`, raising `IndexOutOfBounds` when it does not fit),
 /// aegis's `sig_structure` (`try_copy_from` of a literal's bytes and of a
@@ -7994,6 +8137,78 @@ fn vesper_clear_seqs_match() {
 /// both settings, both comparisons of a JIT-running host (7 locally,
 /// none before `SEQ_CLEAR`).
 const MIN_CLEAR_SEQS_EMITTED: u64 = 6;
+
+/// `ChunkSeq::truncate` of elements with nothing to drop (#3407): of an
+/// `inout` parameter (forge's `fg_resolve`), of a local and of a struct
+/// field, with a length that shortens and one that does not.
+const TRUNCATE_SEQS: &str = "
+struct Stack {
+    items: ChunkSeq[u64],
+}
+
+fn cut(inout s: ChunkSeq[u64], keep: u64) -> u64 {
+    s.truncate(keep);
+    s.len()
+}
+
+fn local_cut(n: u64, keep: u32) -> u64 {
+    let mut s: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    for i in 0..n {
+        s.push(7);
+    }
+    s.truncate(widen_u64(keep));
+    s.len()
+}
+
+fn field_cut(inout st: Stack, keep: u64) -> u64 {
+    st.items.truncate(keep);
+    st.items.len()
+}
+
+fn main() -> i64 {
+    let mut s: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    s.push(3);
+    s.push(4);
+    s.push(5);
+    let mut st = Stack { items: ChunkSeq::new[u64]() };
+    st.items.push(1);
+    st.items.push(2);
+    wrapping_i64(cut(inout s, 2) ^ cut(inout s, 9) ^ local_cut(5, 3) ^ field_cut(inout st, 1))
+}
+";
+
+#[test]
+fn vesper_truncate_seqs_match() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(TRUNCATE_SEQS);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        let before = EMITTED_HERE.with(std::cell::Cell::get);
+        let total = both("truncate_seqs", &checked.world, true);
+        let emitted = EMITTED_HERE.with(std::cell::Cell::get) - before;
+        eprintln!(
+            "truncate_seqs: {}; {emitted} functions emitted from Vesper",
+            total.summary()
+        );
+        let ran = if cross() { 0 } else { 2 };
+        assert_eq!((total.worlds, total.ran), (2, ran), "{}", total.summary());
+        let min_emitted = if cross() {
+            MIN_TRUNCATE_SEQS_EMITTED / 2
+        } else {
+            MIN_TRUNCATE_SEQS_EMITTED
+        };
+        assert!(
+            emitted >= min_emitted,
+            "only {emitted} truncating functions came from Vesper (expected {min_emitted})"
+        );
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
+
+/// `TRUNCATE_SEQS`' functions emitted from Vesper on this test's thread,
+/// both settings, both comparisons of a JIT-running host.
+const MIN_TRUNCATE_SEQS_EMITTED: u64 = 6;
 
 /// Product locals, narrow field reads and bound continuations in a
 /// handler's graphs (#2829): a struct local lent `inout` in the handled
