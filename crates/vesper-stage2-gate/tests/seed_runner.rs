@@ -1962,6 +1962,27 @@ fn main() -> u64 {
         ]
         .concat();
         assert!(core.windows(words.len()).any(|bytes| bytes == words));
+        let enums = r#"
+copy enum Reading { Missing, Sample(u128, f32) }
+const READING: Reading = Reading::Sample(340282366920938463463374607431768211455, -1.5);
+const MISSING: Reading = Reading::Missing;
+const OPT: Option[u64] = Option::Some(42);
+fn main() -> u64 {
+    match (READING, MISSING, OPT) {
+        (Reading::Sample(n, x), Reading::Missing, Option::Some(value)) =>
+            if n == 340282366920938463463374607431768211455 && x == -1.5f32 { value } else { 0 },
+        _ => 0,
+    }
+}
+"#;
+        let component = build(&compiler, &dir, "static-enum-tables", enums).unwrap();
+        assert_eq!(
+            support::run(&component, &support::Ctx::default()).unwrap(),
+            42
+        );
+        let core = vwasm::first_core_module(&component).expect("core module");
+        let payload = u64::from((-1.5f32).to_bits()).to_le_bytes();
+        assert!(core.windows(payload.len()).any(|bytes| bytes == payload));
     });
 }
 

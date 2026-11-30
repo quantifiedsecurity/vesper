@@ -5,9 +5,8 @@
 // routes run the pass before lowering to Place IR.
 //
 // A constant's value encodes (`constant_bytes`) when it is a literal of
-// its scalar type (an integer that fits a kind narrower than 128 bits,
-// `bool`, `f64`, or the negation of such a literal), a tuple, array or
-// struct of such values, or a call of another such constant. Checked
+// its scalar type (integer, Boolean or float), a tuple, array or
+// constructor of such values, or a call of another such constant. Checked
 // lexical lets and projections over encodable values are resolved first.
 
 use @vesper/check-data::names::{Names};
@@ -16,7 +15,8 @@ use @vesper/check-data::util::{n32, u32_at, u64_at, w};
 use @vesper/check-data::world::{World};
 use @vesper/place-ir::codes::{Lit, Pat};
 use @vesper/place-ir-lower::ast::{
-    Ast, BLOCK_STATEMENT_PATTERN_OFFSET, BLOCK_STATEMENT_VALUE_OFFSET, BLOCK_STATEMENT_WORDS, Ex
+    Ast, BLOCK_STATEMENT_PATTERN_OFFSET, BLOCK_STATEMENT_VALUE_OFFSET, BLOCK_STATEMENT_WORDS,
+    CALL_ARG_VALUE_OFFSET, CALL_ARG_WORDS, Ex, X_CALL
 };
 use self::ast_lower::{SEQ_EQ_PASS_SHIFT};
 
@@ -32,7 +32,6 @@ const X_STRUCT: u8 = 4;
 const X_INDEX: u8 = 6;
 const X_UNARY: u8 = 7;
 const X_BLOCK: u8 = 10;
-const X_CALL: u8 = 11;
 
 const CONSTANT_FIELD_WORDS: u64 = 2;
 const CONSTANT_FIELD_VALUE_OFFSET: u64 = 1;
@@ -161,7 +160,10 @@ fn scalar_encodes(in types: Types, in world: World, e: Ex, negative: bool, ty: u
         return name == k.bool_ && !negative;
     }
     if e.a == Lit::Float {
-        return name == k.f64_;
+        return name == k.f64_ || name == k.f32_;
+    }
+    if !negative && name == k.u128_ {
+        return e.a == Lit::Int || e.a == Lit::WideInt;
     }
     if e.a == Lit::Int {
         let (bits, signed) = int_kind(in types, in world, ty);
@@ -192,18 +194,37 @@ fn encodes(
         return e.n == 0 && encodes(in a, in names, in types, in world, e.b, ty, next);
     }
     if e.kind == X_CALL {
-        if e.n != 0 {
-            return false;
-        }
         let callee = match ex(in a, e.a) {
             Option::Some(c) => c,
             Option::None => return false,
         };
-        if callee.kind != X_NAME || !is_const_function(in names, n32(callee.a)) {
+        if callee.kind != X_NAME {
             return false;
         }
-        let body = body_of(in a, n32(callee.a));
-        return body != NONE64 && encodes(in a, in names, in types, in world, body, ty, next);
+        if is_const_function(in names, n32(callee.a)) {
+            let body = body_of(in a, n32(callee.a));
+            return e.n == 0
+                && body != NONE64
+                && encodes(in a, in names, in types, in world, body, ty, next);
+        }
+        let variant = constant_variant(in names, in types, in world, ty, n32(callee.a));
+        if variant == NONE64 || w(world.variant(variant).fc) != e.n {
+            return false;
+        }
+        let fields = w(world.variant(variant).fa);
+        for i in 0..e.n {
+            let operand = xs(in a, e.b +% i *% CALL_ARG_WORDS +% CALL_ARG_VALUE_OFFSET);
+            let field = world.field(fields +% i);
+            let field_ty = constant_field_type(in types, in world, ty, field.ty);
+            if !encodes(in a, in names, in types, in world, operand, field_ty, next) {
+                return false;
+            }
+        }
+        return true;
+    }
+    if e.kind == X_NAME {
+        let variant = constant_variant(in names, in types, in world, ty, n32(e.a));
+        return variant != NONE64 && world.variant(variant).fc == 0;
     }
     if e.kind == X_TUPLE {
         if types.kind(ty) != TyKind::Tuple || types.arity(ty) != e.n || e.n == 0 {
@@ -236,8 +257,68 @@ fn encodes(
     false
 }
 
-// A struct literal row `e` of struct type `ty`: every field of the
-// struct's layout, by name.
+const PATH_SEPARATOR: u8 = b':';
+const PATH_SEPARATOR_BYTES: u64 = 2;
+
+// A name may spell the variant alone or qualify it with the checked type.
+fn spells_variant(in names: Names, name: u32, owner: u32, variant: u32) -> bool {
+    if name == variant {
+        return true;
+    }
+    let prefix = names.size(owner);
+    let suffix = names.size(variant);
+    let start = prefix +% PATH_SEPARATOR_BYTES;
+    if names.size(name) != start +% suffix
+        || names.byte(name, prefix) != PATH_SEPARATOR
+        || names.byte(name, prefix +% 1) != PATH_SEPARATOR
+    {
+        return false;
+    }
+    for i in 0..prefix {
+        if names.byte(name, i) != names.byte(owner, i) {
+            return false;
+        }
+    }
+    for i in 0..suffix {
+        if names.byte(name, start +% i) != names.byte(variant, i) {
+            return false;
+        }
+    }
+    true
+}
+
+fn constant_variant(in names: Names, in types: Types, in world: World, ty: u32, name: u32) -> u64 {
+    if types.kind(ty) != TyKind::Named {
+        return NONE64;
+    }
+    let owner = types.name(ty);
+    let index = world.lookup(owner);
+    if index == NONE32 {
+        return NONE64;
+    }
+    let adt = world.adt(index);
+    for i in 0..w(adt.vn) {
+        let variant = w(adt.va) +% i;
+        if spells_variant(in names, name, owner, world.variant(variant).name) {
+            return variant;
+        }
+    }
+    NONE64
+}
+
+fn constant_field_type(in types: Types, in world: World, owner: u32, field: u32) -> u32 {
+    let adt = world.adt(world.lookup(types.name(owner)));
+    if types.kind(field) == TyKind::Named && types.arity(field) == 0 {
+        for i in 0..w(adt.gn) {
+            if world.generic(w(adt.ga) +% i).name == types.name(field) {
+                return types.arg(owner, i);
+            }
+        }
+    }
+    field
+}
+
+// A named constructor carries one value for each field of its variant.
 fn struct_encodes(
     in a: Ast,
     in names: Names,
@@ -247,18 +328,11 @@ fn struct_encodes(
     ty: u32,
     depth: u64
 ) -> bool {
-    if types.kind(ty) != TyKind::Named || types.arity(ty) != 0 {
+    let index = constant_variant(in names, in types, in world, ty, n32(e.a));
+    if index == NONE64 {
         return false;
     }
-    let adt_index = world.lookup(types.name(ty));
-    if adt_index == NONE32 {
-        return false;
-    }
-    let adt = world.adt(adt_index);
-    if adt.is_enum || adt.gn != 0 || adt.vn != 1 {
-        return false;
-    }
-    let variant = world.variant(w(adt.va));
+    let variant = world.variant(index);
     if w(variant.fc) != e.n {
         return false;
     }
@@ -272,7 +346,8 @@ fn struct_encodes(
                 break;
             }
         }
-        if value == NONE64 || !encodes(in a, in names, in types, in world, value, field.ty, depth) {
+        let field_ty = constant_field_type(in types, in world, ty, field.ty);
+        if value == NONE64 || !encodes(in a, in names, in types, in world, value, field_ty, depth) {
             return false;
         }
     }
@@ -280,7 +355,7 @@ fn struct_encodes(
 }
 
 // Whether `ty` lays out as an aggregate (`Layout::aggregate`): a tuple
-// or a struct.
+// or a declared data type.
 fn aggregate(in types: Types, in world: World, ty: u32) -> bool {
     if ty == NONE32 || w(ty) >= types.nodes.len() {
         return false;
@@ -292,7 +367,7 @@ fn aggregate(in types: Types, in world: World, ty: u32) -> bool {
         return false;
     }
     let adt_index = world.lookup(types.name(ty));
-    adt_index != NONE32 && !world.adt(adt_index).is_enum
+    adt_index != NONE32
 }
 
 copy struct ConstantBinding {
@@ -402,7 +477,7 @@ impl ConstantNormalizer {
             }
         } else if e.kind == X_FIELD || e.kind == X_INDEX {
             return self.projection(inout a, in names, in types, in world, e, next);
-        } else if e.kind == X_TUPLE || e.kind == X_STRUCT {
+        } else if e.kind == X_TUPLE || e.kind == X_STRUCT || e.kind == X_CALL {
             let tuple = e.kind == X_TUPLE;
             let mut children = ChunkSeq::new[u64]();
             let mut changed = false;
@@ -410,9 +485,19 @@ impl ConstantNormalizer {
                 let value_at = if tuple {
                     e.a +% i
                 } else {
-                    let field = e.b +% i *% CONSTANT_FIELD_WORDS;
+                    let words = if e.kind == X_CALL {
+                        CALL_ARG_WORDS
+                    } else {
+                        CONSTANT_FIELD_WORDS
+                    };
+                    let offset = if e.kind == X_CALL {
+                        CALL_ARG_VALUE_OFFSET
+                    } else {
+                        CONSTANT_FIELD_VALUE_OFFSET
+                    };
+                    let field = e.b +% i *% words;
                     children.push(xs(in a, field));
-                    field +% CONSTANT_FIELD_VALUE_OFFSET
+                    field +% offset
                 };
                 let value = xs(in a, value_at);
                 let folded = self.expression(inout a, in names, in types, in world, value, next);
