@@ -608,7 +608,7 @@ impl Expr {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub enum Literal {
     Int(i128),
-    Float(f64),
+    Float(#[serde(with = "float_literal_serde")] f64),
     Bool(bool),
     String(String),
     /// An integer literal above `i128::MAX` (at most `u128::MAX`): only
@@ -617,6 +617,41 @@ pub enum Literal {
     WideInt(u128),
     /// A read-only slice of exact bytes held in static storage.
     ByteString(Vec<u8>),
+}
+
+mod float_literal_serde {
+    use serde::{Deserialize, Deserializer, Serializer, de::Error};
+
+    pub(super) fn serialize<S: Serializer>(value: &f64, serializer: S) -> Result<S::Ok, S::Error> {
+        if serializer.is_human_readable() && !value.is_finite() {
+            serializer.serialize_str(&format!("0x{:016x}", value.to_bits()))
+        } else {
+            serializer.serialize_f64(*value)
+        }
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<f64, D::Error> {
+        if !deserializer.is_human_readable() {
+            return f64::deserialize(deserializer);
+        }
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Float {
+            Number(f64),
+            Bits(String),
+        }
+        match Float::deserialize(deserializer)? {
+            Float::Number(number) => Ok(number),
+            Float::Bits(encoded) => {
+                let bits = encoded
+                    .strip_prefix("0x")
+                    .filter(|hex| hex.len() == (u64::BITS / 4) as usize)
+                    .and_then(|hex| u64::from_str_radix(hex, 16).ok())
+                    .ok_or_else(|| D::Error::custom("invalid floating-point bit pattern"))?;
+                Ok(f64::from_bits(bits))
+            }
+        }
+    }
 }
 impl Literal {
     /// The literal for magnitude `n`: an [`Literal::Int`] up to `i128::MAX`,

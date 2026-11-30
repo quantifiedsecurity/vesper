@@ -55,7 +55,7 @@ const FLOAT_LITERAL_PREFIX: Str = "nearest_";
 // `arrays::MAX_CONST_DEPTH`.
 const MAX_CONST_DEPTH: u64 = 64;
 
-const FLOAT64_EXPONENT_MASK: u64 = 0x7ff0_0000_0000_0000;
+const FLOAT64_CANONICAL_NAN: u64 = 0x7ff8_0000_0000_0000;
 
 enum FloatConstantOp {
     FloatAdd,
@@ -114,22 +114,13 @@ fn fold_f32(op: FloatConstantOp, a: f32, b: f32) -> f32 {
     }
 }
 
-fn float_literal(site: Ex, value: f64) -> Option[Ex] {
-    let bits = to_bits_f64(value);
-    if bits & FLOAT64_EXPONENT_MASK == FLOAT64_EXPONENT_MASK {
-        return Option::None;
-    }
-    Option::Some(Ex {
-        kind: X_LITERAL,
-        s0: site.s0,
-        s1: site.s1,
-        a: Lit::Float,
-        b: bits,
-        c: 0,
-        n: 0,
-        m: 0,
-        x: 0
-    })
+fn float_literal(site: Ex, value: f64, canonical: bool) -> Ex {
+    let bits = if canonical && value != value {
+        FLOAT64_CANONICAL_NAN
+    } else {
+        to_bits_f64(value)
+    };
+    Ex { kind: X_LITERAL, s0: site.s0, s1: site.s1, a: Lit::Float, b: bits, c: 0, n: 0, m: 0, x: 0 }
 }
 
 fn fold_float_binary(
@@ -154,10 +145,15 @@ fn fold_float_binary(
     };
     let a = from_bits_f64(left.b);
     let b = from_bits_f64(right.b);
+    let canonical = match op {
+        FloatConstantOp::FloatRemainder => false,
+        _ => true,
+    };
     if ty == world.k.f32_ {
-        float_literal(site, widen_f64(fold_f32(op, nearest_f32(a), nearest_f32(b))))
+        let value = widen_f64(fold_f32(op, nearest_f32(a), nearest_f32(b)));
+        Option::Some(float_literal(site, value, canonical))
     } else if ty == world.k.f64_ {
-        float_literal(site, fold_f64(op, a, b))
+        Option::Some(float_literal(site, fold_f64(op, a, b), canonical))
     } else {
         Option::None
     }
@@ -232,7 +228,7 @@ fn fold_scalar_unary(
     }
     let op = constant_operator(in names, n32(site.a));
     if value.a == Lit::Float && op == FOLD_SUB {
-        return float_literal(site, -from_bits_f64(value.b));
+        return Option::Some(float_literal(site, -from_bits_f64(value.b), false));
     }
     if value.a == Lit::Bool && op == FOLD_BOOL_NOT {
         return Option::Some(word_literal(site, Lit::Bool, value.b ^ 1, false));
@@ -375,6 +371,9 @@ fn scalar_encodes(in types: Types, in world: World, e: Ex, negative: bool, ty: u
     }
     if e.a == Lit::Int {
         let (bits, signed) = int_kind(in types, in world, ty);
+        if signed && e.c == NONE64 && e.b != 0 {
+            return int_fits(0 -% e.b, 0, !negative, bits, signed);
+        }
         return bits != 0 && int_fits(e.b, e.c, negative, bits, signed);
     }
     false

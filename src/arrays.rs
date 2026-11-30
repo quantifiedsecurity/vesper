@@ -268,15 +268,26 @@ fn const_call(e: &Expr) -> Option<&str> {
 /// Rewrites the checked array operations of every function into the forms
 /// Place IR carries (see the module docs). Runs before IR lowering.
 pub fn lower_world(world: &mut World) {
+    let mut evaluator = ConstantEvaluator::new(world);
+    let scalars = world
+        .functions
+        .keys()
+        .filter(|name| is_const_function(name))
+        .filter_map(|name| Some((name.clone(), evaluator.named_literal(name, 0)?)))
+        .collect::<BTreeMap<_, _>>();
     // Constant aggregates natively read from read-only data.
-    world.constant_tables = world
+    let tables = world
         .functions
         .iter()
         .filter_map(|(name, f)| {
-            if !is_const_function(name) || !Layout::of(world, &f.result).ok()?.aggregate() {
+            if !is_const_function(name) || scalars.contains_key(name) {
                 return None;
             }
-            let bytes = constant_bytes(world, f).ok()??;
+            let layout = Layout::of(world, &f.result).ok()?;
+            if !layout.aggregate() {
+                return None;
+            }
+            let bytes = evaluator.bytes(f, &layout).ok()??;
             Some((
                 name.clone(),
                 StaticConstant {
@@ -287,18 +298,7 @@ pub fn lower_world(world: &mut World) {
             ))
         })
         .collect();
-    let scalars = world
-        .functions
-        .iter()
-        .filter_map(|(name, f)| {
-            if !is_const_function(name) {
-                return None;
-            }
-            let literal =
-                ConstantEvaluator::new(world).literal(ConstantValue::new(f.body.as_ref()?), 0)?;
-            Some((name.clone(), literal))
-        })
-        .collect::<BTreeMap<_, _>>();
+    world.constant_tables = tables;
     let mut functions = std::mem::take(&mut world.functions);
     for f in functions.values_mut() {
         if let Some(body) = &mut f.body {
@@ -609,13 +609,7 @@ fn non_constant<'a>(
 /// native layout, when its checked initializer can be encoded.
 pub fn constant_bytes(world: &World, f: &Function) -> Result<Option<Vec<u8>>, String> {
     let layout = Layout::of(world, &f.result)?;
-    let mut out = vec![0u8; layout.size as usize];
-    let Some(body) = &f.body else {
-        return Ok(None);
-    };
-    let ok =
-        ConstantEvaluator::new(world).encode(ConstantValue::new(body), &layout, &mut out, 0, 0)?;
-    Ok(ok.then_some(out))
+    ConstantEvaluator::new(world).bytes(f, &layout)
 }
 
 const MAX_CONST_DEPTH: usize = 64;
@@ -650,6 +644,7 @@ struct ConstantBinding<'a> {
 struct ConstantEvaluator<'a> {
     world: &'a World,
     bindings: Vec<ConstantBinding<'a>>,
+    literals: BTreeMap<&'a str, Literal>,
 }
 
 impl<'a> ConstantEvaluator<'a> {
@@ -657,13 +652,38 @@ impl<'a> ConstantEvaluator<'a> {
         Self {
             world,
             bindings: Vec::new(),
+            literals: BTreeMap::new(),
         }
+    }
+
+    fn bytes(
+        &mut self,
+        function: &'a Function,
+        layout: &Layout,
+    ) -> Result<Option<Vec<u8>>, String> {
+        let Some(body) = &function.body else {
+            return Ok(None);
+        };
+        let mut out = vec![0; layout.size as usize];
+        let ok = self.encode(ConstantValue::new(body), layout, &mut out, 0, 0)?;
+        Ok(ok.then_some(out))
+    }
+
+    fn named_literal(&mut self, name: &'a str, depth: usize) -> Option<Literal> {
+        if let Some(value) = self.literals.get(name) {
+            return Some(value.clone());
+        }
+        let body = self.world.functions.get(name)?.body.as_ref()?;
+        let literal = self.literal(ConstantValue::new(body), depth)?;
+        self.literals.insert(name, literal.clone());
+        Some(literal)
     }
 
     fn resolve(
         &mut self,
         mut value: ConstantValue<'a>,
         mut depth: usize,
+        resolve_named_constants: bool,
     ) -> Option<ConstantValue<'a>> {
         loop {
             if depth > MAX_CONST_DEPTH {
@@ -717,10 +737,13 @@ impl<'a> ConstantEvaluator<'a> {
                     if !is_const_function(name) {
                         return self.world.constructor(name).map(|_| value);
                     }
+                    if !resolve_named_constants {
+                        return Some(value);
+                    }
                     ConstantValue::new(self.world.functions.get(name)?.body.as_ref()?)
                 }
                 ExprKind::Field(base, field) => {
-                    let base = self.resolve(value.child(base), depth)?;
+                    let base = self.resolve(value.child(base), depth, true)?;
                     let ExprKind::Struct { fields, .. } = &base.expr.kind else {
                         return None;
                     };
@@ -730,7 +753,7 @@ impl<'a> ConstantEvaluator<'a> {
                     let Literal::Int(index) = self.literal(value.child(index), depth)? else {
                         return None;
                     };
-                    let base = self.resolve(value.child(base), depth)?;
+                    let base = self.resolve(value.child(base), depth, true)?;
                     let ExprKind::Tuple(entries) = &base.expr.kind else {
                         return None;
                     };
@@ -742,7 +765,10 @@ impl<'a> ConstantEvaluator<'a> {
     }
 
     fn literal(&mut self, value: ConstantValue<'a>, depth: usize) -> Option<Literal> {
-        let value = self.resolve(value, depth)?;
+        let value = self.resolve(value, depth, false)?;
+        if let Some(name) = const_call(value.expr) {
+            return self.named_literal(name, depth + 1);
+        }
         let next = depth + 1;
         match &value.expr.kind {
             ExprKind::Literal(literal) => Some(literal.clone()),
@@ -775,9 +801,6 @@ impl<'a> ConstantEvaluator<'a> {
         at: usize,
         depth: usize,
     ) -> Result<bool, String> {
-        let Some(value) = self.resolve(value, depth) else {
-            return Ok(false);
-        };
         // Table bytes contain inline values only. These types carry native
         // pointers that cannot be reconstructed from an initializer's bits.
         if crate::strings::is_text(&layout.ty)
@@ -785,6 +808,22 @@ impl<'a> ConstantEvaluator<'a> {
         {
             return Ok(false);
         }
+        if matches!(layout.kind, LayoutKind::Scalar) {
+            let Some(bits) = self
+                .literal(value, depth)
+                .and_then(|literal| scalar_bits(&literal, &layout.ty))
+            else {
+                return Ok(false);
+            };
+            put_word(out, at, bits as u64);
+            if layout.size as usize == size_of::<u128>() {
+                put_word(out, at + size_of::<u64>(), (bits >> u64::BITS) as u64);
+            }
+            return Ok(true);
+        }
+        let Some(value) = self.resolve(value, depth, true) else {
+            return Ok(false);
+        };
         match &value.expr.kind {
             ExprKind::Tuple(es) => {
                 let LayoutKind::Product(fields) = &layout.kind else {
@@ -868,20 +907,6 @@ impl<'a> ConstantEvaluator<'a> {
                     return Ok(false);
                 }
                 write_tag(layout, out, at, tag);
-                Ok(true)
-            }
-            ExprKind::Literal(_) | ExprKind::Unary(..) | ExprKind::Binary(..) => {
-                let Some(bits) = self
-                    .literal(value, depth)
-                    .and_then(|literal| scalar_bits(&literal, &layout.ty))
-                else {
-                    return Ok(false);
-                };
-                let size = layout.size as usize;
-                put_word(out, at, bits as u64);
-                if size == size_of::<u128>() {
-                    put_word(out, at + size_of::<u64>(), (bits >> u64::BITS) as u64);
-                }
                 Ok(true)
             }
             _ => Ok(false),

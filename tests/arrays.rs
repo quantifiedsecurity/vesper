@@ -371,6 +371,64 @@ fn main() -> u64 {
 }
 
 #[test]
+fn checked_float_constants_keep_nonfinite_bits_in_serialized_ir() {
+    let source = "
+const NAN: f64 = 0.0 / 0.0;
+const INF: f32 = 1.0 / 0.0;
+const NEGATIVE: f64 = -NAN;
+fn deterministic() eff [DetFloat] {}
+fn main() -> u64 {
+    if NAN.to_bits() == 0x7ff8_0000_0000_0000u64
+        && NEGATIVE.to_bits() == 0xfff8_0000_0000_0000u64
+        && INF.to_bits() == 0x7f80_0000u32 {
+        42
+    } else {
+        0
+    }
+}
+";
+    let world = accepted(source).world;
+    let program = vesper::ir::lower_world(&world);
+    for name in ["NAN", "NEGATIVE", "INF"] {
+        assert!(!program.functions.contains_key(&format!("const${name}")));
+    }
+    let source_bits = serde_json::to_string(&program).unwrap();
+    assert!(source_bits.contains("0xfff8000000000000"));
+    let restored: Literal = serde_json::from_str(r#"{"Float":"0xfff8000000000000"}"#).unwrap();
+    let Literal::Float(restored) = restored else {
+        panic!("expected floating-point literal");
+    };
+    assert_eq!(restored.to_bits(), 0xfff8_0000_0000_0000);
+    differential("constant-nonfinite-values", source, 42);
+}
+
+#[test]
+fn shared_constant_dependencies_are_evaluated_once() {
+    use std::fmt::Write;
+
+    let mut source = String::from("const C0: f64 = 1.0;\n");
+    for index in 1..=36 {
+        let previous = index - 1;
+        writeln!(source, "const C{index}: f64 = C{previous} + C{previous};").unwrap();
+    }
+    source.push_str(
+        "const PAIR: [f64; 2] = [C35, C36];\n\
+         fn main() -> u64 { if PAIR[1] == 68_719_476_736.0 { 42 } else { 0 } }",
+    );
+    let world = accepted(&source).world;
+    let program = vesper::ir::lower_world(&world);
+    assert!(!program.functions.contains_key("const$C36"));
+    assert!(!program.functions.contains_key("const$PAIR"));
+    assert_eq!(
+        Runtime::new(&world)
+            .run("main", vec![])
+            .unwrap()
+            .to_string(),
+        "42"
+    );
+}
+
+#[test]
 fn native_constant_tables_share_storage_and_keep_mutable_copies() {
     use object::{Object, ObjectSection};
 

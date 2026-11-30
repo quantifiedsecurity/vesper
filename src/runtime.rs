@@ -3779,7 +3779,7 @@ fn literal_value(literal: Literal, ty: &Type) -> Value {
 }
 
 /// Fold a checked scalar operation using the evaluator's width and
-/// rounding rules. Nonfinite floats retain their existing IR representation.
+/// rounding rules. Arithmetic produces a canonical NaN when permitted.
 pub(crate) fn constant_operation(
     op: &str,
     left: (Literal, &Type),
@@ -3787,12 +3787,16 @@ pub(crate) fn constant_operation(
 ) -> Option<Literal> {
     let (literal, ty) = left;
     let left = coerce_value(literal_value(literal, ty), ty);
+    let mode = FloatMode {
+        flush: false,
+        canonical: true,
+    };
     let result = match right {
         Some((literal, ty)) => {
             let right = coerce_value(literal_value(literal, ty), ty);
-            binary(op, left, right)
+            binary_at(mode, op, left, right)
         }
-        None => unary(op, left),
+        None => unary_at(mode, op, left),
     }
     .ok()?;
     match result {
@@ -3803,8 +3807,8 @@ pub(crate) fn constant_operation(
         } else {
             Literal::int(pattern)
         }),
-        Value::Float(n) if n.is_finite() => Some(Literal::Float(n)),
-        Value::Float32(n) if n.is_finite() => Some(Literal::Float(n.into())),
+        Value::Float(n) => Some(Literal::Float(n)),
+        Value::Float32(n) => Some(Literal::Float(n.into())),
         Value::Bool(b) => Some(Literal::Bool(b)),
         _ => None,
     }
