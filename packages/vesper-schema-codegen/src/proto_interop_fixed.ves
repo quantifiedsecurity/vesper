@@ -1,0 +1,313 @@
+use self::{valid_proto_field_number};
+use self::proto_interop::{
+    scan, read_varint, MAX_WIRE_BYTES, FIELD_NUMBER_SHIFT, WIRE_FIXED32, WIRE_FIXED64
+};
+use self::proto_scalar_codec::{read_scalar, write_scalar, ScalarKind};
+use self::proto_wire::{write_varint};
+
+pub copy enum FixedKind {
+    FixedWidth32,
+    FixedWidth64
+}
+
+pub copy struct FixedField {
+    pub number: u64,
+    pub kind: FixedKind,
+}
+
+pub struct DecodedFixed {
+    pub values: ChunkSeq[Option[u64]],
+    pub unknown: ChunkSeq[u8],
+}
+
+fn wire(kind: FixedKind) -> u64 {
+    match kind {
+        FixedKind::FixedWidth32 => WIRE_FIXED32,
+        FixedKind::FixedWidth64 => WIRE_FIXED64
+    }
+}
+
+fn scalar(kind: FixedKind) -> ScalarKind {
+    match kind {
+        FixedKind::FixedWidth32 => ScalarKind::Fixed32,
+        FixedKind::FixedWidth64 => ScalarKind::Fixed64
+    }
+}
+
+fn numbers(in schema: Slice[FixedField], max_known: u64) -> Option[ChunkSeq[u64]] {
+    if schema.len() > max_known {
+        return Option::None;
+    }
+    let mut result = ChunkSeq::new[u64]();
+    let mut prior: u64 = 0;
+    for item in schema {
+        if item.number <= prior || !valid_proto_field_number(item.number) {
+            return Option::None;
+        }
+        prior = item.number;
+        result.push(item.number);
+    }
+    Option::Some(result)
+}
+
+// Decode fixed-width scalar occurrences with last-value semantics. Unknown
+// fields and known tags carrying a different wire type are retained verbatim.
+pub fn decode(
+    in bytes: Slice[u8],
+    in schema: Slice[FixedField],
+    max_bytes: u64,
+    max_fields: u64,
+    max_known: u64,
+    max_unknown_bytes: u64
+) -> Option[DecodedFixed] {
+    let descriptor = match numbers(in schema, max_known) {
+        Option::Some(value) => value,
+        Option::None => return Option::None
+    };
+    let fields = match scan(in bytes, in descriptor.as_slice(), max_bytes, max_fields, max_known) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    let mut values = ChunkSeq::new[Option[u64]]();
+    values.resize(schema.len(), Option::None);
+    let mut unknown = ChunkSeq::new[u8]();
+    for field in fields.as_slice() {
+        let mut handled = false;
+        for index in 0..schema.len() {
+            let item = match schema.try_get(index) {
+                Option::Some(value) => value,
+                Option::None => return Option::None
+            };
+            if item.number == field.number && field.wire_type == wire(item.kind) {
+                let key = match read_varint(in bytes, field.start) {
+                    Option::Some(value) => value,
+                    Option::None => return Option::None
+                };
+                let value = match read_scalar(scalar(item.kind), in bytes, key.next) {
+                    Option::Some(value) => value,
+                    Option::None => return Option::None
+                };
+                if value.next != field.end || !values.try_set(index, Option::Some(value.value)) {
+                    return Option::None;
+                }
+                handled = true;
+                break;
+            }
+        }
+        if !handled {
+            let size = wrapping_sub(field.end, field.start);
+            if unknown.len() > max_unknown_bytes
+                || size > wrapping_sub(max_unknown_bytes, unknown.len())
+            {
+                return Option::None;
+            }
+            unknown.extend(in bytes[field.start..field.end]);
+        }
+    }
+    Option::Some(DecodedFixed { values: values, unknown: unknown })
+}
+
+// Encode in descriptor order and reject unknown payloads that could overwrite
+// a known field with its expected wire type. Mismatched types remain unknown.
+pub fn encode(
+    in schema: Slice[FixedField],
+    in values: Slice[Option[u64]],
+    in unknown: Slice[u8],
+    max_bytes: u64,
+    max_fields: u64,
+    max_known: u64
+) -> Option[ChunkSeq[u8]] {
+    if values.len() != schema.len() {
+        return Option::None;
+    }
+    let descriptor = match numbers(in schema, max_known) {
+        Option::Some(value) => value,
+        Option::None => return Option::None
+    };
+    let mut output = ChunkSeq::new[u8]();
+    let mut count: u64 = 0;
+    for index in 0..schema.len() {
+        let item = match schema.try_get(index) {
+            Option::Some(value) => value,
+            Option::None => return Option::None
+        };
+        let value = match values.try_get(index) {
+            Option::Some(value) => value,
+            Option::None => return Option::None
+        };
+        match value {
+            Option::Some(value) => {
+                if count >= max_fields {
+                    return Option::None;
+                }
+                count = wrapping_add(count, 1);
+                let key = write_varint(
+                    wrapping_shl_u64(item.number, FIELD_NUMBER_SHIFT) | wire(item.kind)
+                );
+                let payload = match write_scalar(scalar(item.kind), value) {
+                    Option::Some(value) => value,
+                    Option::None => return Option::None
+                };
+                if output.len() > max_bytes || key.len() > wrapping_sub(max_bytes, output.len()) {
+                    return Option::None;
+                }
+                output.extend(in key.as_slice());
+                if payload.len() > wrapping_sub(max_bytes, output.len()) {
+                    return Option::None;
+                }
+                output.extend(in payload.as_slice());
+            },
+            Option::None => {},
+        }
+    }
+    if output.len() > MAX_WIRE_BYTES
+        || unknown.len() > wrapping_sub(MAX_WIRE_BYTES, output.len())
+        || unknown.len() > wrapping_sub(max_bytes, output.len())
+    {
+        return Option::None;
+    }
+    let fields = match scan(
+        in unknown,
+        in descriptor.as_slice(),
+        max_bytes,
+        wrapping_sub(max_fields, count),
+        max_known
+    ) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    for field in fields.as_slice() {
+        for item in schema {
+            if item.number == field.number && field.wire_type == wire(item.kind) {
+                return Option::None;
+            }
+        }
+    }
+    output.extend(in unknown);
+    Option::Some(output)
+}
+
+test {
+    fn test_fixed32_range_and_descriptor_limits() -> bool {
+        let mut schema = ChunkSeq::new[FixedField]();
+        schema.push(FixedField { number: 1, kind: FixedKind::FixedWidth32 });
+        let mut values = ChunkSeq::new[Option[u64]]();
+        values.push(Option::Some(4294967295));
+        let empty = ChunkSeq::new[u8]();
+        let wire = match encode(
+            in schema.as_slice(),
+            in values.as_slice(),
+            in empty.as_slice(),
+            5,
+            1,
+            1
+        ) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let decoded = match decode(in wire.as_slice(), in schema.as_slice(), 5, 1, 1, 0) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        if decoded.values.try_get(0) != Option::Some(Option::Some(4294967295)) {
+            return false;
+        }
+        if !values.try_set(0, Option::Some(4294967296)) {
+            return false;
+        }
+        if encode(in schema.as_slice(), in values.as_slice(), in empty.as_slice(), 5, 1, 1)
+            != Option::None
+        {
+            return false;
+        }
+        schema.push(FixedField { number: 1, kind: FixedKind::FixedWidth64 });
+        decode(in empty.as_slice(), in schema.as_slice(), 0, 0, 2, 0) == Option::None
+    }
+    fn test_fixed_roundtrip_and_wrong_wire_preservation() -> bool {
+        let mut schema = ChunkSeq::new[FixedField]();
+        schema.push(FixedField { number: 1, kind: FixedKind::FixedWidth32 });
+        schema.push(FixedField { number: 2, kind: FixedKind::FixedWidth64 });
+        let mut wire = ChunkSeq::new[u8]();
+        wire.push(8);
+        wire.push(7); // mismatched field 1 varint
+        wire.push(21);
+        wire.push(4);
+        wire.push(3);
+        wire.push(2);
+        wire.push(1); // unknown field 2 fixed32
+        wire.push(13);
+        wire.push(1);
+        wire.push(2);
+        wire.push(3);
+        wire.push(4);
+        wire.push(13);
+        wire.push(5);
+        wire.push(6);
+        wire.push(7);
+        wire.push(8); // last field 1 wins
+        let decoded = match decode(in wire.as_slice(), in schema.as_slice(), 32, 4, 2, 7) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        if decoded.values.try_get(0) != Option::Some(Option::Some(134678021))
+            || decoded.values.try_get(1) != Option::Some(Option::None)
+            || decoded.unknown.len() != 7
+        {
+            return false;
+        }
+        let encoded = match encode(
+            in schema.as_slice(),
+            in decoded.values.as_slice(),
+            in decoded.unknown.as_slice(),
+            32,
+            3,
+            2
+        ) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let again = match decode(in encoded.as_slice(), in schema.as_slice(), 32, 3, 2, 7) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        again.values.try_get(0) == Option::Some(Option::Some(134678021))
+            && again.unknown.as_slice().eq(in decoded.unknown.as_slice())
+    }
+
+    fn test_fixed64_and_malformed_or_smuggled_data() -> bool {
+        let mut schema = ChunkSeq::new[FixedField]();
+        schema.push(FixedField { number: 2, kind: FixedKind::FixedWidth64 });
+        let mut values = ChunkSeq::new[Option[u64]]();
+        values.push(Option::Some(72623859790382856));
+        let empty = ChunkSeq::new[u8]();
+        let wire = match encode(
+            in schema.as_slice(),
+            in values.as_slice(),
+            in empty.as_slice(),
+            9,
+            1,
+            1
+        ) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        if wire.len() != 9
+            || wire.try_get(0) != Option::Some(17)
+            || wire.try_get(1) != Option::Some(8)
+            || wire.try_get(8) != Option::Some(1)
+        {
+            return false;
+        }
+        let decoded = match decode(in wire.as_slice(), in schema.as_slice(), 9, 1, 1, 0) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let bytes = wire.as_slice();
+        decoded.values.try_get(0) == Option::Some(Option::Some(72623859790382856))
+            && decode(in bytes[0..8], in schema.as_slice(), 9, 1, 1, 0) == Option::None
+            && encode(in schema.as_slice(), in values.as_slice(), in wire.as_slice(), 18, 2, 1)
+                == Option::None
+            && encode(in schema.as_slice(), in values.as_slice(), in empty.as_slice(), 8, 1, 1)
+                == Option::None
+    }
+}
