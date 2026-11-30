@@ -1,0 +1,336 @@
+// Each bit of a word is a separate candidate input tape. A traversal of
+// the formula DAG evaluates all 64 tapes, including every combination of
+// its first six atoms. Larger inputs use Crucible's reproducible draws.
+use self::{Cnf, ATOM, NOT, AND, OR, IMPLIES};
+use @vesper/crucible::{Rng, rng_next};
+use @vesper/cert::check_model;
+const MAX_SAMPLE_NODES: u64 = 2048;
+const ALL_LANES: u64 = 18446744073709551615;
+const ALL_TRUE_INPUT: u64 = 0x8000000000000000;
+const ALL_FALSE_INPUT: u64 = 1;
+const HIGH_HALF: u64 = 0xffffffff00000000;
+const QUARTER_WORD: u32 = 16;
+// Zero and one are concrete Boolean values. UNASSIGNED is local to the
+// proposed path and is never submitted as a certificate assignment.
+const UNASSIGNED: u64 = 2;
+const GUIDED_PASSES: u64 = 3;
+fn compute(tag: u64, x: u64, y: u64) -> u64 {
+    if tag == NOT {
+        ALL_LANES ^ x
+    } else if tag == AND {
+        x & y
+    } else if tag == OR {
+        x | y
+    } else {
+        (ALL_LANES ^ x) | y
+    }
+}
+fn require_value(inout goals: ChunkSeq[u64], id: u64, value: u64) -> bool {
+    let present = goals.try_get(id).unwrap_or(UNASSIGNED);
+    if present == UNASSIGNED {
+        return goals.try_set(id, value);
+    }
+    present == value
+}
+// Follow one falsifying path back through the shared DAG. Required values
+// from different parents must agree. At a choice prefer the side already
+// satisfied by the sampled execution; replay every node on the new inputs.
+fn guided(
+    in tags: ChunkSeq[u64],
+    in a: ChunkSeq[u64],
+    in b: ChunkSeq[u64],
+    root: u64,
+    in columns: ChunkSeq[u64]
+) -> Option[ChunkSeq[u64]] {
+    let mut goals = ChunkSeq::new[u64]();
+    goals.resize(tags.len(), UNASSIGNED);
+    let ok = goals.try_set(root, 0);
+    let mut i = wrapping_add(root, 1);
+    while i != 0 {
+        i = wrapping_sub(i, 1);
+        let goal = goals.try_get(i).unwrap_or(UNASSIGNED);
+        let tag = tags.try_get(i).unwrap_or(ATOM);
+        if goal == UNASSIGNED || tag == ATOM {
+            continue;
+        }
+        let x = a.try_get(i).unwrap_or(i);
+        let y = b.try_get(i).unwrap_or(i);
+        if tag == NOT {
+            if !require_value(inout goals, x, 1 ^ goal) {
+                return Option::None;
+            }
+            continue;
+        }
+        let left = if tag == IMPLIES { 1 ^ goal } else { goal };
+        let both = if tag == AND { goal == 1 } else { goal == 0 };
+        if both {
+            if !require_value(inout goals, x, left) || !require_value(inout goals, y, goal) {
+                return Option::None;
+            }
+        } else {
+            let fixed_x = goals.try_get(x).unwrap_or(UNASSIGNED);
+            let fixed_y = goals.try_get(y).unwrap_or(UNASSIGNED);
+            if fixed_x == left || fixed_y == goal {
+                continue;
+            }
+            let use_left = fixed_x == UNASSIGNED
+                && (fixed_y != UNASSIGNED
+                    || (columns.try_get(x).unwrap_or(0) & 1) == left
+                    || (columns.try_get(y).unwrap_or(0) & 1) != goal);
+            if use_left {
+                let ok = goals.try_set(x, left);
+            } else if !require_value(inout goals, y, goal) {
+                return Option::None;
+            }
+        }
+    }
+    let mut model = ChunkSeq::with_capacity[u64](tags.len());
+    for j in 0..tags.len() {
+        let tag = tags.try_get(j).unwrap_or(ATOM);
+        let value = if tag == ATOM {
+            let forced = goals.try_get(j).unwrap_or(UNASSIGNED);
+            if forced == UNASSIGNED {
+                columns.try_get(j).unwrap_or(0) & 1
+            } else {
+                forced
+            }
+        } else {
+            let x = model.try_get(a.try_get(j).unwrap_or(j)).unwrap_or(0);
+            let y = model.try_get(b.try_get(j).unwrap_or(j)).unwrap_or(0);
+            compute(tag, x, y) & 1
+        };
+        model.push(value);
+    }
+    Option::Some(model)
+}
+pub fn candidate(
+    in tags: ChunkSeq[u64],
+    in a: ChunkSeq[u64],
+    in b: ChunkSeq[u64],
+    root: u64,
+    in cnf: Cnf,
+    budget: u64,
+    seed: u64
+) -> Option[ChunkSeq[u64]] {
+    if tags.len() > MAX_SAMPLE_NODES
+        || tags.len() > budget
+        || tags.len() != cnf.variables
+        || root >= tags.len()
+    {
+        return Option::None;
+    }
+    let mut columns = ChunkSeq::with_capacity[u64](tags.len());
+    let mut rng = Rng { word: seed };
+    let mut pattern = HIGH_HALF;
+    let mut step = QUARTER_WORD;
+    let mut systematic = true;
+    for i in 0..tags.len() {
+        let tag = tags.try_get(i).unwrap_or(ATOM);
+        let value = if tag == ATOM {
+            if systematic {
+                let mask = pattern;
+                if step == 0 {
+                    systematic = false;
+                } else {
+                    pattern = pattern ^ wrapping_shr_u64(pattern, step);
+                    step = step / 2;
+                }
+                mask
+            } else {
+                (rng_next(inout rng) | ALL_TRUE_INPUT) & (ALL_LANES ^ ALL_FALSE_INPUT)
+            }
+        } else {
+            let x = match columns.try_get(a.try_get(i).unwrap_or(i)) {
+                Option::Some(v) => v,
+                Option::None => return Option::None,
+            };
+            if tag != NOT && tag != AND && tag != OR && tag != IMPLIES {
+                return Option::None;
+            }
+            let y = if tag == NOT {
+                0
+            } else {
+                match columns.try_get(b.try_get(i).unwrap_or(i)) {
+                    Option::Some(v) => v,
+                    Option::None => return Option::None,
+                }
+            };
+            compute(tag, x, y)
+        };
+        columns.push(value);
+    }
+    let failures = ALL_LANES ^ columns.try_get(root).unwrap_or(ALL_LANES);
+    let model = if failures == 0 {
+        if systematic || budget < wrapping_mul(GUIDED_PASSES, tags.len()) {
+            return Option::None;
+        }
+        match guided(in tags, in a, in b, root, in columns) {
+            Option::Some(v) => v,
+            Option::None => return Option::None,
+        }
+    } else {
+        let lane = failures & wrapping_sub(0, failures);
+        let mut values = ChunkSeq::with_capacity[u64](columns.len());
+        for c in columns {
+            values.push(if (c & lane) != 0 { 1 } else { 0 });
+        }
+        values
+    };
+    if check_model(in cnf.literals, in cnf.offsets, in model) {
+        Option::Some(model)
+    } else {
+        Option::None
+    }
+}
+
+test {
+    use self::negate_to_cnf;
+    use self::discharge::{find_counterexample, discharge, COUNTEREXAMPLE};
+    use @vesper/sundance::dpll::SAT;
+    fn node(
+        inout tags: ChunkSeq[u64],
+        inout a: ChunkSeq[u64],
+        inout b: ChunkSeq[u64],
+        op: u64,
+        x: u64,
+        y: u64
+    ) -> u64 {
+        let i = tags.len();
+        tags.push(op);
+        a.push(x);
+        b.push(y);
+        i
+    }
+    fn exact(target: u64) -> bool {
+        let mut tags = ChunkSeq::new[u64]();
+        let mut a = ChunkSeq::new[u64]();
+        let mut b = ChunkSeq::new[u64]();
+        let mut conjunction = 0u64;
+        for i in 0..6 {
+            let x = node(inout tags, inout a, inout b, ATOM, 0, 0);
+            let literal = if (wrapping_shr_u64(target, wrapping_u32(i)) & 1) != 0 {
+                x
+            } else {
+                node(inout tags, inout a, inout b, NOT, x, 0)
+            };
+            if i == 0 {
+                conjunction = literal;
+            } else {
+                conjunction = node(inout tags, inout a, inout b, AND, conjunction, literal);
+            }
+        }
+        let root = node(inout tags, inout a, inout b, NOT, conjunction, 0);
+        let result = find_counterexample(in tags, in a, in b, root, tags.len());
+        if result.status != SAT || result.decisions != 0 {
+            return false;
+        }
+        let mut atom = 0u64;
+        for i in 0..tags.len() {
+            if tags.try_get(i) == Option::Some(ATOM) {
+                if result.model.try_get(i)
+                    != Option::Some(wrapping_shr_u64(target, wrapping_u32(atom)) & 1)
+                {
+                    return false;
+                }
+                atom = wrapping_add(atom, 1);
+            }
+        }
+        true
+    }
+    fn test_cover_six_atoms() -> bool {
+        for target in 0..64 {
+            if !exact(target) {
+                return false;
+            }
+        }
+        true
+    }
+    fn test_candidate_checked_against_cnf() -> bool {
+        let mut tags = ChunkSeq::new[u64]();
+        let mut a = ChunkSeq::new[u64]();
+        let mut b = ChunkSeq::new[u64]();
+        let x = node(inout tags, inout a, inout b, ATOM, 0, 0);
+        let tautology = node(inout tags, inout a, inout b, IMPLIES, x, x);
+        let cnf = match negate_to_cnf(in tags, in a, in b, tautology) {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
+        match candidate(in tags, in a, in b, x, in cnf, 64, 0) {
+            Option::Some(_) => false,
+            Option::None => true,
+        }
+    }
+    fn test_inconclusive_tautology_and_budget() -> bool {
+        let mut tags = ChunkSeq::new[u64]();
+        let mut a = ChunkSeq::new[u64]();
+        let mut b = ChunkSeq::new[u64]();
+        let x = node(inout tags, inout a, inout b, ATOM, 0, 0);
+        let opposite = node(inout tags, inout a, inout b, NOT, x, 0);
+        let total = node(inout tags, inout a, inout b, OR, x, opposite);
+        let cnf = match negate_to_cnf(in tags, in a, in b, total) {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
+        match candidate(in tags, in a, in b, total, in cnf, 64, 0) {
+            Option::Some(_) => return false,
+            Option::None => {},
+        }
+        let single = match negate_to_cnf(in tags, in a, in b, x) {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
+        match candidate(in tags, in a, in b, x, in single, 0, 0) {
+            Option::Some(_) => false,
+            Option::None => true,
+        }
+    }
+    fn test_guided_mixed_input() -> bool {
+        let mut tags = ChunkSeq::new[u64]();
+        let mut a = ChunkSeq::new[u64]();
+        let mut b = ChunkSeq::new[u64]();
+        let mut all = node(inout tags, inout a, inout b, ATOM, 0, 0);
+        for i in 1..48 {
+            let x = node(inout tags, inout a, inout b, ATOM, 0, 0);
+            let wanted = if i % 2 == 0 {
+                x
+            } else {
+                node(inout tags, inout a, inout b, NOT, x, 0)
+            };
+            all = node(inout tags, inout a, inout b, AND, all, wanted);
+        }
+        let root = node(inout tags, inout a, inout b, NOT, all, 0);
+        let cnf = match negate_to_cnf(in tags, in a, in b, root) {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
+        match candidate(in tags, in a, in b, root, in cnf, tags.len(), 0) {
+            Option::Some(_) => return false,
+            Option::None => {},
+        }
+        match candidate(
+            in tags,
+            in a,
+            in b,
+            root,
+            in cnf,
+            wrapping_mul(GUIDED_PASSES, tags.len()),
+            0
+        ) {
+            Option::Some(model) => check_model(in cnf.literals, in cnf.offsets, in model),
+            Option::None => false,
+        }
+    }
+    fn test_large_uniform_tape() -> bool {
+        let mut tags = ChunkSeq::new[u64]();
+        let mut a = ChunkSeq::new[u64]();
+        let mut b = ChunkSeq::new[u64]();
+        let mut all = node(inout tags, inout a, inout b, ATOM, 0, 0);
+        for i in 1..80 {
+            let x = node(inout tags, inout a, inout b, ATOM, 0, 0);
+            all = node(inout tags, inout a, inout b, AND, all, x);
+        }
+        let root = node(inout tags, inout a, inout b, NOT, all, 0);
+        let model = discharge(in tags, in a, in b, root, tags.len());
+        model.status == COUNTEREXAMPLE && model.model.try_get(all) == Option::Some(1)
+    }
+}
