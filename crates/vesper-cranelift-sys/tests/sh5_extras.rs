@@ -27,6 +27,7 @@ fn serial() -> std::sync::MutexGuard<'static, ()> {
 /// Fixed targets, so every CI host checks the same bytes.
 const TRIPLES: [&str; 2] = ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"];
 const FLAGS: &str = "is_pic=true";
+const TRAP_DEFINITION_READBACK: &str = "vesper_definition_readback=traps";
 const NAME: &str = "sh5";
 
 fn rust_module(triple: &str) -> ObjectModule {
@@ -41,13 +42,17 @@ fn rust_module(triple: &str) -> ObjectModule {
 
 /// A shim object module for `triple`.
 fn shim_module(triple: &str) -> *mut vesper_cranelift_sys::Module {
+    shim_module_with_flags(triple, FLAGS)
+}
+
+fn shim_module_with_flags(triple: &str, flags: &str) -> *mut vesper_cranelift_sys::Module {
     // SAFETY: valid (ptr, len) pairs.
     let m = unsafe {
         vcl_module_new(
             triple.as_ptr(),
             triple.len(),
-            FLAGS.as_ptr(),
-            FLAGS.len(),
+            flags.as_ptr(),
+            flags.len(),
             NAME.as_ptr(),
             NAME.len(),
         )
@@ -711,6 +716,42 @@ fn vesper_reaches_every_new_call() {
     let _serial = serial();
     let (_, rust) = rust_readback(TRIPLES[0], true);
     assert_eq!(shim, rust, "the Vesper-built object differs from Rust's");
+}
+
+#[test]
+fn trap_only_definitions_keep_the_object_and_trap_records() {
+    let _serial = serial();
+    for triple in TRIPLES {
+        let mut results = Vec::new();
+        for (flags, full) in [
+            (FLAGS.to_owned(), true),
+            (format!("{FLAGS};{TRAP_DEFINITION_READBACK}"), false),
+        ] {
+            let m = shim_module_with_flags(triple, &flags);
+            // SAFETY: the builder and signatures belong to this live module.
+            unsafe {
+                let sig = vcl_sig_new(m, 0);
+                let f = decl(m, "trap", Linkage::Export, sig);
+                let b = vcl_builder_new(m, sig);
+                let block = vcl_create_block(b);
+                vcl_switch_to_block(b, block);
+                vcl_trap(b, 1);
+                vcl_seal_all_blocks(b);
+                assert_eq!(vcl_define_function(m, f, b), 0, "{}", module_error(m));
+                let code = bytes_of(|out, len| vcl_module_last_code(m, 0, out, len));
+                assert_eq!(code.is_empty(), !full);
+                let traps = words(|out, len| vcl_module_last_traps(m, out, len));
+                assert!(!traps.is_empty());
+                let size = vcl_module_code_bytes(m);
+                assert_ne!(size, 0);
+                results.push((traps, size, finish(m)));
+            }
+        }
+        assert!(
+            results[0] == results[1],
+            "{triple}: trap-only output differs"
+        );
+    }
 }
 
 #[test]
