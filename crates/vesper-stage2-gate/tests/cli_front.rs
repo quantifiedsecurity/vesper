@@ -68,6 +68,13 @@ const OPTION_CASES: &[&[&str]] = &[
 ];
 /// The directories whose single-file sources are cases.
 const CORPUS_ROOTS: &[&str] = &["examples", "tests/fixtures"];
+/// The directories whose package subdirectories are cases of the package
+/// load (#4224): `check` loads the package first, and the driver reports a
+/// manifest or I/O error of the load in Vesper.
+const PACKAGE_ROOTS: &[&str] = &[
+    "tests/fixtures/packages/reject",
+    "tests/fixtures/packages/accept",
+];
 /// Sources past this size are left out (the front end's display profile
 /// prints them raw, which the syntax cases already cover).
 const MAX_SOURCE_BYTES: u64 = 256 * 1024;
@@ -82,9 +89,10 @@ const SYNTAX_ERROR: &str = "\nfn broken( {\n";
 /// and self_host_check/linear_temporary.ves (all under tests/fixtures). It is
 /// 5150 since error-free programs answer `check` (#3934) and `emit hir
 /// --no-ast-opt`, and 7141 since `emit --emit ir` answers (#4084). The AST
+/// 7272 since the package load answers its manifest and I/O errors (#4224). The AST
 /// optimizer in Vesper (`emit hir` with it on) answers more (711 of the
 /// 1,008 sources' cases, measured before #4084).
-const MIN_ANSWERED: usize = 7141;
+const MIN_ANSWERED: usize = 7272;
 /// Sources whose `emit --emit hir` the AST optimizer in Vesper rewrites to an
 /// equal-cost term other than the shipped compiler's (the `egg` extraction
 /// order between equal-cost terms, which the Vesper search does not emulate;
@@ -172,6 +180,42 @@ fn corpus(repo: &Path) -> Vec<String> {
         .collect()
 }
 
+/// The arguments of each case over one package directory.
+fn package_commands(path: &str) -> Vec<Vec<String>> {
+    let s = |v: &[&str]| v.iter().map(|a| a.to_string()).collect();
+    vec![
+        s(&["check", path]),
+        s(&["check", path, "--json"]),
+        s(&["check", path, "--include-tests"]),
+        s(&["emit", path, "--emit", "cst"]),
+    ]
+}
+
+/// Every package directory directly under the package roots, relative to
+/// `repo`, in path order.
+fn package_dirs(repo: &Path) -> Vec<String> {
+    let mut dirs = Vec::new();
+    for root in PACKAGE_ROOTS {
+        let Ok(entries) = std::fs::read_dir(repo.join(root)) else {
+            continue;
+        };
+        dirs.extend(
+            entries
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.join("Loom.toml").is_file()),
+        );
+    }
+    dirs.sort();
+    dirs.into_iter()
+        .filter_map(|p| {
+            p.strip_prefix(repo)
+                .ok()
+                .map(|r| r.to_string_lossy().into_owned())
+        })
+        .collect()
+}
+
 fn reference(exe: &Path, args: &[String], cwd: &Path) -> Answer {
     let out = Command::new(exe)
         .args(args)
@@ -226,6 +270,8 @@ fn cli_front_answers_as_the_shipped_compiler() {
         let (mut answered, mut declined, mut differ) = (0usize, 0usize, Vec::new());
         let mut by_command: BTreeMap<String, (usize, usize)> = BTreeMap::new();
         let mut cases: Vec<Vec<String>> = sources.iter().flat_map(|s| commands(s)).collect();
+        let packages = package_dirs(&repo);
+        cases.extend(packages.iter().flat_map(|p| package_commands(p)));
         cases.extend(
             OPTION_CASES
                 .iter()
@@ -240,7 +286,7 @@ fn cli_front_answers_as_the_shipped_compiler() {
                 .unwrap_or_else(|e| panic!("vesper {args:?} trapped: {e}"));
             let key = args
                 .iter()
-                .filter(|a| a.starts_with('-') || !a.contains(".ves"))
+                .filter(|a| a.starts_with('-') || !(a.contains(".ves") || packages.contains(a)))
                 .cloned()
                 .collect::<Vec<_>>()
                 .join(" ");
