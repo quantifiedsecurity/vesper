@@ -248,28 +248,7 @@ fn parse_resolved(
         parse(&expanded.source, include_tests)
     };
     if !parsed.diagnostics.is_empty() && has_macro_declaration(&expanded.source) {
-        let input = macro_test_input(&expanded.source, include_tests);
-        let artifact = compile_macros(
-            &input,
-            &CompileConfig::default(),
-            CompileLimits::default(),
-            Some(&expanded),
-            original,
-        )
-        .map_err(|failure| {
-            let mut d = failure
-                .diagnostics
-                .into_iter()
-                .next()
-                .unwrap_or_else(|| Diagnostic::new("FORGE_EXPAND", failure.message, 0..0));
-            if !matches!(d.code.as_str(), "E0143" | "E0144") {
-                d.span = match failure.origins.first().and_then(|o| o.as_ref()) {
-                    Some(o) => o.original.start..o.original.end,
-                    None => expanded.original_span(d.span),
-                };
-            }
-            d
-        })?;
+        let artifact = compile_forge_quotes(&expanded, include_tests, original)?;
         let source = artifact.expanded_source().to_owned();
         let checked = artifact.checked().parsed();
         let parsed = if package {
@@ -297,6 +276,50 @@ fn parse_resolved(
         })
         .collect();
     Ok((expanded.source, parsed, map))
+}
+
+/// Run the typed Forge quotation engine on a sugar expansion the compiler
+/// has already parsed and found to contain legacy macro declarations.
+pub fn expand_forge_quotes(
+    expanded: &ExpandedSugar,
+    include_tests: bool,
+    original: Option<&str>,
+) -> Result<(String, parser::Parse, Vec<SourceMapSegment>), Diagnostic> {
+    let artifact = compile_forge_quotes(expanded, include_tests, original)?;
+    Ok((
+        artifact.expanded_source().to_owned(),
+        artifact.checked().parsed().clone(),
+        artifact.map,
+    ))
+}
+
+fn compile_forge_quotes(
+    expanded: &ExpandedSugar,
+    include_tests: bool,
+    original: Option<&str>,
+) -> Result<ExpandedChecked, Diagnostic> {
+    let input = macro_test_input(&expanded.source, include_tests);
+    compile_macros(
+        &input,
+        &CompileConfig::default(),
+        CompileLimits::default(),
+        Some(expanded),
+        original,
+    )
+    .map_err(|failure| {
+        let mut d = failure
+            .diagnostics
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| Diagnostic::new("FORGE_EXPAND", failure.message, 0..0));
+        if !matches!(d.code.as_str(), "E0143" | "E0144") {
+            d.span = match failure.origins.first().and_then(|o| o.as_ref()) {
+                Some(o) => o.original.start..o.original.end,
+                None => expanded.original_span(d.span),
+            };
+        }
+        d
+    })
 }
 
 /// Project a range in the macro input onto its emitted bytes. Copied pieces

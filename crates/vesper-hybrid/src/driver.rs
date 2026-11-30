@@ -346,12 +346,10 @@ enum Step {
     // (#1893), and 15 (`VerifiedBuild`) into the Vesper driver's verified
     // build (#1895), and 5 (`EmitCst`) and 6 (`ReportSyntax`) to the
     // Vesper driver's own parse and syntax report (#1893), and 3
-    // (`EbpfBuild`) to the Vesper eBPF driver (#1895); numbers are not
-    // reused.
+    // (`EbpfBuild`) to the Vesper eBPF driver (#1895). The Vesper front
+    // end calls Forge directly with its expansion for 4 (`Parse`).
+    // Numbers are never reused.
     Load = 2,
-    /// A standalone source the Vesper driver declines: one whose sugar
-    /// expansion declares Forge `macro`s.
-    Parse = 4,
     PackageVsys = 7,
     VsysRun = 8,
     Check = 9,
@@ -390,9 +388,8 @@ enum Step {
     HirInput = 82,
 }
 
-const STEPS: [Step; 30] = [
+const STEPS: [Step; 29] = [
     Step::Load,
-    Step::Parse,
     Step::PackageVsys,
     Step::VsysRun,
     Step::Check,
@@ -427,6 +424,8 @@ const STEPS: [Step; 30] = [
 const FAIL: i64 = -1;
 /// A pass panicked (the panic hook already printed it).
 const PANIC: i64 = -2;
+/// A Forge diagnostic was encoded in the session text.
+const FORGE_DIAGNOSTIC: i64 = -4;
 
 impl Session {
     fn parsed(&self) -> Result<&parser::Parse, String> {
@@ -526,8 +525,7 @@ impl Session {
                 })?;
                 Ok(0)
             }
-            Step::Parse
-            | Step::Check
+            Step::Check
             | Step::CheckUntyped
             | Step::CheckTensor
             | Step::CheckFrontend
@@ -743,7 +741,9 @@ pub mod host {
     /// of its expanded text, which has no diagnostics. As
     /// `parse_compiler_input`'s `parse_resolved`: the module keeps the
     /// expansion's effect regions and the session compiles the expanded text
-    /// under its source map. 0, or `FAIL` when `expansion` expands nothing.
+    /// under its source map. An empty `words` stream requests typed Forge
+    /// quotation expansion of the same sugar output. `-4` carries a Forge
+    /// diagnostic in the session text. `FAIL` means there is no expansion.
     ///
     /// # Safety
     /// `words` and `expansion` are lent word slices.
@@ -764,6 +764,27 @@ pub mod host {
                     s.text = b"driver: the sugar expansion expands nothing".to_vec();
                     return FAIL;
                 };
+                if words.is_empty() {
+                    return match vesper::forge_frontend::expand_forge_quotes(
+                        &expanded,
+                        s.o.include_tests,
+                        Some(&s.original),
+                    ) {
+                        Ok((source, parsed, map)) => {
+                            let n = count(parsed.diagnostics.len());
+                            s.source = source;
+                            s.source_map = map;
+                            s.parsed = Some(parsed);
+                            n
+                        }
+                        Err(diagnostic) => {
+                            let mut text = 1u64.to_le_bytes().to_vec();
+                            front::push_diag_fields(&mut text, &diagnostic);
+                            s.text = text;
+                            FORGE_DIAGNOSTIC
+                        }
+                    };
+                }
                 let mut parsed = crate::vesper_hybrid::driver_parse(&expanded.source, words);
                 let n = count(parsed.diagnostics.len());
                 parsed.module.sugar_origins = expanded.regions;

@@ -122,7 +122,7 @@ fn encode_package_diagnostics_text_stream(
     out
 }
 
-fn push_diag_fields(out: &mut Vec<u8>, d: &vesper::ast::Diagnostic) {
+pub(super) fn push_diag_fields(out: &mut Vec<u8>, d: &vesper::ast::Diagnostic) {
     let push_u64 = |buf: &mut Vec<u8>, v: u64| buf.extend_from_slice(&v.to_le_bytes());
     let push_str = |buf: &mut Vec<u8>, s: &str| {
         buf.extend_from_slice(&(s.len() as u64).to_le_bytes());
@@ -216,39 +216,9 @@ fn encode_package_diagnostics_json_stream(
 }
 
 /// `Parse` left one Forge diagnostic's fields in the session text.
-const FORGE_DIAGNOSTIC: i64 = -4;
-
 impl Session {
     pub(super) fn front_step(&mut self, step: Step, _arg: &[u8]) -> Result<i64, String> {
-        let o = &self.o;
         match step {
-            Step::Parse => {
-                let parsed = match &self.loaded {
-                    // A package's load parses it (`package_loaded`).
-                    Some(_) => return Err("driver: a package is parsed by its load".into()),
-                    None => {
-                        let (source, parsed, map) =
-                            match vesper::forge_frontend::parse_compiler_input(
-                                &self.original,
-                                o.include_tests,
-                            ) {
-                                Ok(expansion) => expansion,
-                                Err(diagnostic) => {
-                                    let mut text = 1u64.to_le_bytes().to_vec();
-                                    push_diag_fields(&mut text, &diagnostic);
-                                    self.text = text;
-                                    return Ok(FORGE_DIAGNOSTIC);
-                                }
-                            };
-                        self.source = source.into_owned();
-                        self.source_map = map;
-                        parsed
-                    }
-                };
-                let n = count(parsed.diagnostics.len());
-                self.parsed = Some(parsed);
-                Ok(n)
-            }
             Step::Check => {
                 let checked = check::check(&self.parsed()?.module);
                 self.checked = Some(checked);
