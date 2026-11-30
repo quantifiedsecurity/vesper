@@ -1,16 +1,122 @@
-use @vesper/serde::{Kind, Limits, doc_new, string_equals};
+use @vesper/serde::{Kind, Limits, doc_new, string_equals, string_decode};
 use @vesper/serde::index::{tok};
 use self::{
     JsonBudget, SourceRange, parsed, lookup, lookup_checked, decoded_string, resolve_fragment
 };
-use self::asyncapi::{operations, channel_messages, ChannelMessage};
-use self::schema_emit::{emit_record};
+use self::asyncapi::{operations, channel_messages, ChannelMessage, AsyncAction};
+use self::schema_emit::{emit_record, identifier};
 use self::typed_emit::{emit_typed_decoder};
 use self::typed_codec::{emit_typed_codec};
 
 const ROOT: u64 = 0;
 const REF_OBJECT_TOKENS: u64 = 3;
 const JSON_SCHEMA_2020: Str = "application/schema+json;version=2020-12";
+
+copy enum SettlementChoice {
+    Ack,
+    Retry,
+    DeadLetter
+}
+
+// Generate a linear settlement decision for a receive operation. This is an
+// in-memory building block: it does not acquire a broker lease or send an
+// acknowledgement, and callers must connect the decision to their broker.
+pub fn emit_receive_settlement(
+    in input: Slice[u8],
+    budget: JsonBudget,
+    operation_index: u64,
+    max_channels: u64,
+    max_operations: u64,
+    max_reference_bytes: u64,
+    max_pointer_steps: u64,
+    max_output_bytes: u64
+) -> Option[ChunkSeq[u8]] {
+    let ops = match operations(
+        in input,
+        budget,
+        max_channels,
+        max_operations,
+        max_reference_bytes,
+        max_pointer_steps
+    ) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    let operation = match ops.try_get(operation_index) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    if operation.action != AsyncAction::Receive {
+        return Option::None;
+    }
+    let start = wrapping_add(operation.operation_name.start, 1);
+    let end = wrapping_sub(operation.operation_name.end, 1);
+    let mut name = ChunkSeq::new[u8]();
+    name.resize(wrapping_sub(end, start), 0);
+    let written = string_decode(in input[start..end], inout name[0..name.len()]);
+    name.truncate(written);
+    if !identifier(in name.as_slice()) {
+        return Option::None;
+    }
+    let mut output = ChunkSeq::new[u8]();
+    output.extend(in "pub linear struct Delivery".as_bytes());
+    output.extend(in name.as_slice());
+    output.extend(in "Pending { marker: u8 }\n\npub enum Delivery".as_bytes());
+    output.extend(in name.as_slice());
+    output.extend(in "Decision { Delivery".as_bytes());
+    output.extend(in name.as_slice());
+    output.extend(in "_Ack, Delivery".as_bytes());
+    output.extend(in name.as_slice());
+    output.extend(in "_Retry(u64), Delivery".as_bytes());
+    output.extend(in name.as_slice());
+    output.extend(in "_DeadLetter(ChunkSeq[u8]) }\n\npub fn delivery_".as_bytes());
+    output.extend(in name.as_slice());
+    output.extend(in "_pending() -> Delivery".as_bytes());
+    output.extend(in name.as_slice());
+    output.extend(in "Pending { Delivery".as_bytes());
+    output.extend(in name.as_slice());
+    output.extend(in "Pending { marker: 0 } }\n".as_bytes());
+    let actions = [SettlementChoice::Ack, SettlementChoice::Retry, SettlementChoice::DeadLetter];
+    for action in actions {
+        output.extend(in "\npub fn delivery_".as_bytes());
+        output.extend(in name.as_slice());
+        output.extend(in "_".as_bytes());
+        if action == SettlementChoice::Ack {
+            output.extend(in "ack".as_bytes());
+        } else if action == SettlementChoice::Retry {
+            output.extend(in "nack_retry".as_bytes());
+        } else {
+            output.extend(in "dead_letter".as_bytes());
+        }
+        output.extend(in "(sink pending: Delivery".as_bytes());
+        output.extend(in name.as_slice());
+        output.extend(in "Pending".as_bytes());
+        if action == SettlementChoice::Retry {
+            output.extend(in ", backoff_ms: u64".as_bytes());
+        } else if action == SettlementChoice::DeadLetter {
+            output.extend(in ", sink reason: ChunkSeq[u8]".as_bytes());
+        }
+        output.extend(in ") -> Delivery".as_bytes());
+        output.extend(in name.as_slice());
+        output.extend(in "Decision { let Delivery".as_bytes());
+        output.extend(in name.as_slice());
+        output.extend(in "Pending { marker: _ } = pending; Delivery".as_bytes());
+        output.extend(in name.as_slice());
+        output.extend(in "Decision::Delivery".as_bytes());
+        output.extend(in name.as_slice());
+        if action == SettlementChoice::Ack {
+            output.extend(in "_Ack }\n".as_bytes());
+        } else if action == SettlementChoice::Retry {
+            output.extend(in "_Retry(backoff_ms) }\n".as_bytes());
+        } else {
+            output.extend(in "_DeadLetter(reason) }\n".as_bytes());
+        }
+        if output.len() > max_output_bytes {
+            return Option::None;
+        }
+    }
+    Option::Some(output)
+}
 
 enum TypedOutput {
     MessageDecoder,
@@ -432,6 +538,35 @@ fn emit_message_typed(
 }
 
 test {
+    fn test_receive_settlement_emits_linear_choices() -> bool {
+        let input = "{\"asyncapi\":\"3.0.0\",\"channels\":{\"a\":{}},\"operations\":{\"handle\":{\"action\":\"receive\",\"channel\":{\"$ref\":\"#/channels/a\"}}}}";
+        let output = match emit_receive_settlement(
+            in input.as_bytes(),
+            budget(),
+            0,
+            1,
+            1,
+            64,
+            4,
+            2048
+        ) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let expected = "pub linear struct DeliveryhandlePending { marker: u8 }\n\npub enum DeliveryhandleDecision { Deliveryhandle_Ack, Deliveryhandle_Retry(u64), Deliveryhandle_DeadLetter(ChunkSeq[u8]) }\n\npub fn delivery_handle_pending() -> DeliveryhandlePending { DeliveryhandlePending { marker: 0 } }\n\npub fn delivery_handle_ack(sink pending: DeliveryhandlePending) -> DeliveryhandleDecision { let DeliveryhandlePending { marker: _ } = pending; DeliveryhandleDecision::Deliveryhandle_Ack }\n\npub fn delivery_handle_nack_retry(sink pending: DeliveryhandlePending, backoff_ms: u64) -> DeliveryhandleDecision { let DeliveryhandlePending { marker: _ } = pending; DeliveryhandleDecision::Deliveryhandle_Retry(backoff_ms) }\n\npub fn delivery_handle_dead_letter(sink pending: DeliveryhandlePending, sink reason: ChunkSeq[u8]) -> DeliveryhandleDecision { let DeliveryhandlePending { marker: _ } = pending; DeliveryhandleDecision::Deliveryhandle_DeadLetter(reason) }\n";
+        output.as_slice().eq(in expected.as_bytes())
+    }
+
+    fn test_settlement_rejects_send_invalid_name_and_limit() -> bool {
+        let send = "{\"asyncapi\":\"3.0.0\",\"channels\":{\"a\":{}},\"operations\":{\"x\":{\"action\":\"send\",\"channel\":{\"$ref\":\"#/channels/a\"}}}}";
+        let bad = "{\"asyncapi\":\"3.0.0\",\"channels\":{\"a\":{}},\"operations\":{\"bad-name\":{\"action\":\"receive\",\"channel\":{\"$ref\":\"#/channels/a\"}}}}";
+        let good = "{\"asyncapi\":\"3.0.0\",\"channels\":{\"a\":{}},\"operations\":{\"x\":{\"action\":\"receive\",\"channel\":{\"$ref\":\"#/channels/a\"}}}}";
+        emit_receive_settlement(in send.as_bytes(), budget(), 0, 1, 1, 64, 4, 2048) == Option::None
+            && emit_receive_settlement(in bad.as_bytes(), budget(), 0, 1, 1, 64, 4, 2048)
+                == Option::None
+            && emit_receive_settlement(in good.as_bytes(), budget(), 0, 1, 1, 64, 4, 16)
+                == Option::None
+    }
     fn contains(in text: Slice[u8], in fragment: Slice[u8]) -> bool {
         if fragment.len() > text.len() {
             return false;
