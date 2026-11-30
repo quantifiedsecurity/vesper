@@ -32,6 +32,47 @@ const IF: Str = "if";
 const MAX_RECURSIVE_CALLS: u64 = 32;
 const EXTENSIONAL_EQUALITY: Str = "=~=";
 
+pub struct IntPredicate {
+    symbol: u32,
+    arity: u64,
+    rows: ChunkSeq[Edge],
+}
+
+pub fn define_predicate(inout p: Parser, in src: Slice[u8]) -> bool {
+    if p.mutable_params != 0 || !take(inout p, k_l_brace()) {
+        return false;
+    }
+    for domain in p.integer_domains {
+        if domain != ScalarDomain::MathematicalInteger {
+            return false;
+        }
+    }
+    let arity = p.params.len();
+    p.integer_origin = arity;
+    let mut rows = ChunkSeq::new[Edge]();
+    let mut guards = ChunkSeq::new[Edge]();
+    let mut products = ChunkSeq::new[Product]();
+    loop {
+        if !comparison(inout p, in src, inout guards, inout rows, inout products)
+            || guards.len() != 0
+            || products.len() != 0
+            || rows.len() > MAX_CONSTRAINTS
+        {
+            return false;
+        }
+        if !take(inout p, k_and()) {
+            break;
+        }
+    }
+    if !take(inout p, k_r_brace()) {
+        return false;
+    }
+    let symbol = p.declared.try_get(wrapping_sub(p.declared.len(), 1)).unwrap_or(0);
+    p.ghost_names.push(symbol);
+    p.int_predicates.push(IntPredicate { symbol: symbol, arity: arity, rows: rows });
+    true
+}
+
 pub fn parameter_type(inout p: Parser, in src: Slice[u8]) -> bool {
     let sequence = take_word(inout p, in src, in SEQ_TYPE);
     if sequence {
@@ -338,6 +379,9 @@ fn comparison(
     inout rows: ChunkSeq[Edge],
     inout products: ChunkSeq[Product]
 ) -> bool {
+    if let Option::Some(id) = integer_predicate(in p) {
+        return expand_predicate(inout p, in src, id, inout rows);
+    }
     let mut expr = Affine { coeff: ChunkSeq::new[i64](), value: zero() };
     expr.coeff.resize(p.integer_origin, 0);
     if !add(inout p, in src, inout expr, inout products, inout guards, 1, 0) {
@@ -688,7 +732,7 @@ struct Measure {
 
 // The difference fragment represents an actual argument as a parameter plus
 // an integer constant. A constant argument uses the zero column.
-fn recursive_argument(inout p: Parser, in src: Slice[u8]) -> Option[Endpoint] {
+fn affine_argument(inout p: Parser, in src: Slice[u8]) -> Option[Endpoint] {
     let mut expr = Affine { coeff: ChunkSeq::new[i64](), value: zero() };
     let mut products = ChunkSeq::new[Product]();
     let mut guards = ChunkSeq::new[Edge]();
@@ -710,14 +754,35 @@ fn recursive_argument(inout p: Parser, in src: Slice[u8]) -> Option[Endpoint] {
     Option::Some(Endpoint { column: column, offset: expr.value })
 }
 
+fn call_arguments(inout p: Parser, in src: Slice[u8], arity: u64) -> Option[ChunkSeq[Endpoint]] {
+    if !take(inout p, k_l_paren()) {
+        return Option::None;
+    }
+    let mut arguments = ChunkSeq::new[Endpoint]();
+    for i in 0..arity {
+        if i != 0 && !take(inout p, k_comma()) {
+            return Option::None;
+        }
+        match affine_argument(inout p, in src) {
+            Option::Some(v) => arguments.push(sink v),
+            Option::None => return Option::None,
+        }
+    }
+    if !take(inout p, k_r_paren()) {
+        return Option::None;
+    }
+    Option::Some(arguments)
+}
+
 fn substitute_endpoint(
     in args: ChunkSeq[Endpoint],
-    origin: u64,
+    formal_origin: u64,
+    actual_origin: u64,
     column: u64,
     in offset: Int
 ) -> Option[Endpoint] {
-    if column == origin {
-        return Option::Some(Endpoint { column: origin, offset: copy_int(in offset) });
+    if column == formal_origin {
+        return Option::Some(Endpoint { column: actual_origin, offset: copy_int(in offset) });
     }
     match args.try_get(column) {
         Option::Some(arg) =>
@@ -727,6 +792,84 @@ fn substitute_endpoint(
             }),
         Option::None => Option::None,
     }
+}
+
+// Rebase lhs - rhs <= bound by moving the bound onto the left endpoint.
+fn substitute_edge(
+    in args: ChunkSeq[Endpoint],
+    formal_origin: u64,
+    actual_origin: u64,
+    in row: Edge
+) -> Option[Edge] {
+    let neg_bound = subtract(in zero(), in row.bound);
+    let lhs = match substitute_endpoint(
+        in args,
+        formal_origin,
+        actual_origin,
+        row.lhs,
+        in neg_bound
+    ) {
+        Option::Some(v) => v,
+        Option::None => return Option::None,
+    };
+    let rhs = match substitute_endpoint(in args, formal_origin, actual_origin, row.rhs, in zero()) {
+        Option::Some(v) => v,
+        Option::None => return Option::None,
+    };
+    Option::Some(at_most(in lhs, in rhs))
+}
+
+fn integer_predicate(in p: Parser) -> Option[u64] {
+    if kind(in p) != k_lower() {
+        return Option::None;
+    }
+    let symbol = token_sym(in p.tokens, p.pos);
+    for name in p.params {
+        if name == symbol {
+            return Option::None;
+        }
+    }
+    for i in 0..p.int_predicates.len() {
+        match p.int_predicates.try_get(i) {
+            Option::Some(v) => if v.symbol == symbol {
+                return Option::Some(i);
+            },
+            Option::None => {},
+        }
+    }
+    Option::None
+}
+
+fn expand_predicate(
+    inout p: Parser,
+    in src: Slice[u8],
+    id: u64,
+    inout rows: ChunkSeq[Edge]
+) -> bool {
+    let arity = match p.int_predicates.try_get(id) {
+        Option::Some(v) => v.arity,
+        Option::None => return false,
+    };
+    advance(inout p);
+    let arguments = match call_arguments(inout p, in src, arity) {
+        Option::Some(v) => v,
+        Option::None => return false,
+    };
+    match p.int_predicates.try_get(id) {
+        Option::Some(predicate) => {
+            if wrapping_add(rows.len(), predicate.rows.len()) > MAX_CONSTRAINTS {
+                return false;
+            }
+            for row in predicate.rows {
+                match substitute_edge(in arguments, arity, p.integer_origin, in row) {
+                    Option::Some(v) => rows.push(sink v),
+                    Option::None => return false,
+                }
+            }
+        },
+        Option::None => return false,
+    }
+    true
 }
 
 fn measure_status(status: u64) -> u64 {
@@ -772,20 +915,11 @@ fn guarded_call(
     }
     let start = w32(in p.tokens.start, p.pos);
     advance(inout p);
-    if !take(inout p, k_l_paren()) {
-        return invalid;
-    }
-    let mut arguments = ChunkSeq::new[Endpoint]();
-    for i in 0..p.params.len() {
-        if i != 0 && !take(inout p, k_comma()) {
-            return invalid;
-        }
-        match recursive_argument(inout p, in src) {
-            Option::Some(v) => arguments.push(sink v),
-            Option::None => return invalid,
-        }
-    }
-    if !take(inout p, k_r_paren()) || !take_word(inout p, in src, in ";") {
+    let arguments = match call_arguments(inout p, in src, p.params.len()) {
+        Option::Some(v) => v,
+        Option::None => return invalid,
+    };
+    if !take_word(inout p, in src, in ";") {
         return invalid;
     }
     let end = p.last_end;
@@ -796,6 +930,7 @@ fn guarded_call(
     let origin = p.integer_origin;
     let next = match substitute_endpoint(
         in arguments,
+        origin,
         origin,
         measure.term.column,
         in measure.term.offset
@@ -814,19 +949,11 @@ fn guarded_call(
     if decreasing != VERIFIED {
         return Report { status: measure_status(decreasing), start: start, end: end };
     }
-    // Rebase lhs - rhs <= bound at the call. Substituting the left endpoint
-    // with offset -bound yields the same inequality against the right one.
     for e in required {
-        let neg_bound = subtract(in zero(), in e.bound);
-        let lhs = match substitute_endpoint(in arguments, origin, e.lhs, in neg_bound) {
+        let req = match substitute_edge(in arguments, origin, origin, in e) {
             Option::Some(v) => v,
             Option::None => return invalid,
         };
-        let rhs = match substitute_endpoint(in arguments, origin, e.rhs, in zero()) {
-            Option::Some(v) => v,
-            Option::None => return invalid,
-        };
-        let req = at_most(in lhs, in rhs);
         let status = obligation(in p, in products, inout local, in req, budget);
         if status != VERIFIED {
             return Report { status: status, start: start, end: end };
