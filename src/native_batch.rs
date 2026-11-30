@@ -5,6 +5,7 @@ use super::*;
 #[derive(Clone, Copy, Debug)]
 pub struct BatchLimits {
     pub max_entries: usize,
+    /// Top-level functions reached from the selected entries.
     pub max_functions: usize,
     pub max_ast_nodes: usize,
     pub max_ast_depth: usize,
@@ -251,15 +252,15 @@ impl BatchPlan {
         if unique.len() != entries.len() {
             return Err("native batch duplicate entry".into());
         }
-        preflight_ast(world, limits)?;
-        let mut program = crate::ir::lower_world(world);
-        let (reachable, max_work) = preflight_ir(world, &program, entries, limits)?;
-        crate::ir_opt::fip_reuse_pass(world, &mut program)?;
-        crate::fip::elaborate_non_fip_drops(world, &mut program);
-        let instances: InstanceMap = reachable
-            .iter()
+        preflight_world(world, limits)?;
+        let (mut program, max_work) = lower_batch(world, entries, limits)?;
+        let instances: InstanceMap = program
+            .functions
+            .keys()
             .map(|name| (name.clone(), (name.clone(), BTreeMap::new())))
             .collect();
+        crate::ir_opt::fip_reuse_pass(world, &mut program)?;
+        crate::fip::elaborate_non_fip_drops(world, &mut program);
         Ok(Self {
             program,
             instances,
@@ -535,29 +536,29 @@ const MAX_FUNCTION_PARAMS: usize = 64;
 /// The most generic parameters one batch function may take.
 const MAX_FUNCTION_GENERICS: usize = 32;
 
-/// Iterative source-tree guard before the existing recursive lowering helpers.
-fn preflight_ast(world: &World, limits: BatchLimits) -> Result<(), String> {
-    if world.functions.len() > limits.max_functions
-        || world.adts.len() > MAX_WORLD_ADTS
+fn preflight_world(world: &World, limits: BatchLimits) -> Result<(), String> {
+    if world.adts.len() > MAX_WORLD_ADTS
         || world.effects.len() > MAX_WORLD_EFFECTS
         || world.types.len() > limits.max_ast_nodes
         || world.calls.len() > limits.max_ast_nodes
     {
         return Err("native batch world limit".into());
     }
-    let mut todo = Vec::new();
-    for f in world.functions.values() {
-        if f.params.len() > MAX_FUNCTION_PARAMS || f.generics.len() > MAX_FUNCTION_GENERICS {
-            return Err("native batch signature limit".into());
-        }
-        if let Some(body) = &f.body {
-            todo.push((body, 1usize));
-        }
+    Ok(())
+}
+
+/// Iterative source-tree guard before the existing recursive lowering helpers.
+fn preflight_ast(f: &Function, limits: BatchLimits, count: &mut usize) -> Result<(), String> {
+    if f.params.len() > MAX_FUNCTION_PARAMS || f.generics.len() > MAX_FUNCTION_GENERICS {
+        return Err("native batch signature limit".into());
     }
-    let mut count = 0usize;
+    let mut todo = Vec::new();
+    if let Some(body) = &f.body {
+        todo.push((body, 1usize));
+    }
     while let Some((expr, depth)) = todo.pop() {
-        count = count.checked_add(1).ok_or("native batch AST overflow")?;
-        if count > limits.max_ast_nodes || depth > limits.max_ast_depth {
+        *count = count.checked_add(1).ok_or("native batch AST overflow")?;
+        if *count > limits.max_ast_nodes || depth > limits.max_ast_depth {
             return Err("native batch AST limit".into());
         }
         let child_depth = depth
@@ -638,35 +639,25 @@ fn preflight_ast(world: &World, limits: BatchLimits) -> Result<(), String> {
     }
     Ok(())
 }
-fn preflight_ir(
+fn lower_batch(
     world: &World,
-    program: &crate::ir::Program,
     entries: &[&str],
     limits: BatchLimits,
-) -> Result<(BTreeSet<String>, usize), String> {
+) -> Result<(crate::ir::Program, usize), String> {
     use crate::ir::{Op, Terminator};
+    let mut program = crate::ir::Program::default();
+    let mut ast_nodes = 0;
     let mut total_instructions = 0usize;
     let mut total_blocks = 0usize;
-    for f in program.functions.values() {
-        total_blocks = total_blocks
-            .checked_add(f.blocks.len())
-            .ok_or("IR block overflow")?;
-        for b in &f.blocks {
-            total_instructions = total_instructions
-                .checked_add(b.instructions.len())
-                .ok_or("IR instruction overflow")?;
-        }
-    }
-    if total_instructions > limits.max_ir_instructions || total_blocks > limits.max_ir_blocks {
-        return Err("native batch IR volume limit".into());
-    }
     let mut todo: Vec<String> = entries.iter().map(|e| (*e).to_string()).collect();
-    let mut reachable = BTreeSet::new();
     let mut calls = BTreeMap::new();
     let mut own_cost = BTreeMap::new();
     while let Some(name) = todo.pop() {
-        if !reachable.insert(name.clone()) {
+        if program.functions.contains_key(&name) {
             continue;
+        }
+        if program.functions.len() == limits.max_functions {
+            return Err("native batch reachable function limit".into());
         }
         let f = world
             .functions
@@ -699,9 +690,24 @@ fn preflight_ir(
                 return Err("native batch inout parameters unsupported".into());
             }
         }
-        let ir = program
+        preflight_ast(f, limits, &mut ast_nodes)?;
+        let mut lowered = crate::ir::lower_functions(world, [f]);
+        for body in lowered.functions.values() {
+            total_blocks = total_blocks
+                .checked_add(body.blocks.len())
+                .ok_or("IR block overflow")?;
+            for b in &body.blocks {
+                total_instructions = total_instructions
+                    .checked_add(b.instructions.len())
+                    .ok_or("IR instruction overflow")?;
+            }
+        }
+        if total_instructions > limits.max_ir_instructions || total_blocks > limits.max_ir_blocks {
+            return Err("native batch IR volume limit".into());
+        }
+        let ir = lowered
             .functions
-            .get(&name)
+            .remove(&name)
             .ok_or("missing native batch IR")?;
         if ir
             .values
@@ -786,12 +792,13 @@ fn preflight_ir(
         }
         acyclic(&edges)?;
         own_cost.insert(name.clone(), cost);
-        calls.insert(name, local_calls);
+        calls.insert(name.clone(), local_calls);
+        program.functions.insert(name, ir);
     }
     let mut costs = BTreeMap::<String, (usize, usize)>::new();
-    while costs.len() < reachable.len() {
+    while costs.len() < program.functions.len() {
         let before = costs.len();
-        for name in &reachable {
+        for name in program.functions.keys() {
             if costs.contains_key(name) || calls[name].iter().any(|c| !costs.contains_key(c)) {
                 continue;
             }
@@ -817,7 +824,7 @@ fn preflight_ir(
         }
     }
     let maximum = entries.iter().map(|e| costs[*e].0).max().unwrap_or(0);
-    Ok((reachable, maximum))
+    Ok((program, maximum))
 }
 fn acyclic(edges: &[Vec<usize>]) -> Result<(), String> {
     let mut indegree = vec![0usize; edges.len()];
