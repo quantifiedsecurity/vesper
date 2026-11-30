@@ -1,0 +1,167 @@
+// Shrink a checked RUP refutation to a subset-minimal set of input clauses.
+// Proof dependencies seed the deletion pass. UNKNOWN never counts as proof
+// that a clause can be removed or that the resulting core is minimal.
+use @vesper/cert::check_refutation;
+use @vesper/cert::core::{Core, select, check_minimal};
+use @vesper/cert::theory::Refutation;
+use self::cdcl::{search, SAT, UNSAT};
+use self::dpll::LITERAL_RADIX;
+use self::enumerate::Proof;
+
+fn at(in xs: ChunkSeq[u64], i: u64) -> u64 {
+    xs.try_get(i).unwrap_or(0)
+}
+
+// Walk backward from the empty clause, ignoring learned clauses that do
+// not contribute to its derivation. The caller validates the proof first.
+fn dependencies(inputs: u64, in proof: Proof) -> ChunkSeq[u64] {
+    let steps = wrapping_sub(proof.offsets.len(), 1);
+    let mut needed = ChunkSeq::new[bool]();
+    needed.resize(wrapping_add(inputs, steps), false);
+    let marked = needed.try_set(wrapping_sub(needed.len(), 1), true);
+    let mut step = steps;
+    while step > 0 {
+        step = wrapping_sub(step, 1);
+        if !needed.try_get(wrapping_add(inputs, step)).unwrap_or(false) {
+            continue;
+        }
+        for j in at(in proof.hint_offsets, step)..at(in proof.hint_offsets, wrapping_add(step, 1)) {
+            let marked = needed.try_set(at(in proof.hints, j), true);
+        }
+    }
+    let mut ids = ChunkSeq::new[u64]();
+    for i in 0..inputs {
+        if needed.try_get(i).unwrap_or(false) {
+            ids.push(i);
+        }
+    }
+    ids
+}
+
+pub fn minimize(
+    in input: ChunkSeq[u64],
+    in offsets: ChunkSeq[u64],
+    in initial: Proof,
+    solve_limit: u64,
+    search_budget: u64
+) -> Option[Core] {
+    if !check_refutation(
+        in input,
+        in offsets,
+        in initial.literals,
+        in initial.offsets,
+        in initial.hints,
+        in initial.hint_offsets
+    ) {
+        return Option::None;
+    }
+    let mut ids = dependencies(wrapping_sub(offsets.len(), 1), in initial);
+    // One trial per candidate and a final proof on the selected clauses.
+    if ids.len() >= solve_limit {
+        return Option::None;
+    }
+    let mut variables: u64 = 0;
+    for i in 0..input.len() {
+        let var = at(in input, i) / LITERAL_RADIX;
+        if var > variables {
+            variables = var;
+        }
+    }
+    let mut models = ChunkSeq::new[ChunkSeq[u64]]();
+    let mut i: u64 = 0;
+    while i < ids.len() {
+        let reduced = match select(in input, in offsets, in ids, Option::Some(i)) {
+            Option::Some(v) => v,
+            Option::None => return Option::None,
+        };
+        let trial = search(in reduced.literals, in reduced.offsets, variables, search_budget);
+        if trial.status == SAT {
+            // Future removals preserve this model for this clause's omission.
+            models.push(trial.model);
+            i = wrapping_add(i, 1);
+        } else if trial.status == UNSAT {
+            for j in wrapping_add(i, 1)..ids.len() {
+                let next = at(in ids, j);
+                let moved = ids.try_set(wrapping_sub(j, 1), next);
+            }
+            ids.truncate(wrapping_sub(ids.len(), 1));
+        } else {
+            return Option::None;
+        }
+    }
+    let selected = match select(in input, in offsets, in ids, Option::None) {
+        Option::Some(v) => v,
+        Option::None => return Option::None,
+    };
+    let final_result = search(in selected.literals, in selected.offsets, variables, search_budget);
+    if final_result.status != UNSAT {
+        return Option::None;
+    }
+    let proof = match final_result.proof {
+        Option::Some(v) => v,
+        Option::None => return Option::None,
+    };
+    let out = Core {
+        clauses: ids,
+        omission_models: models,
+        refutation: Refutation {
+            literals: proof.literals,
+            offsets: proof.offsets,
+            hints: proof.hints,
+            hint_offsets: proof.hint_offsets
+        }
+    };
+    if check_minimal(in input, in offsets, in out) {
+        Option::Some(out)
+    } else {
+        Option::None
+    }
+}
+
+test {
+    fn test_core_drops_redundant_input_and_checks_necessity() -> bool {
+        // x, y, !x. Propagation hints may visit y before the conflict.
+        let mut input = ChunkSeq::new[u64]();
+        input.push(2);
+        input.push(4);
+        input.push(3);
+        let mut offsets = ChunkSeq::new[u64]();
+        offsets.push(0);
+        offsets.push(1);
+        offsets.push(2);
+        offsets.push(3);
+        let mut proof = Proof {
+            literals: ChunkSeq::new[u64](),
+            offsets: ChunkSeq::new[u64](),
+            hints: ChunkSeq::new[u64](),
+            hint_offsets: ChunkSeq::new[u64]()
+        };
+        proof.offsets.push(0);
+        proof.offsets.push(0);
+        proof.hints.push(0);
+        proof.hints.push(1);
+        proof.hints.push(2);
+        proof.hint_offsets.push(0);
+        proof.hint_offsets.push(3);
+        if minimize(in input, in offsets, in proof, 1, 128) != Option::None {
+            return false;
+        }
+        let mut core = match minimize(in input, in offsets, in proof, 4, 128) {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
+        if core.clauses.len() != 2 || at(in core.clauses, 0) != 0 || at(in core.clauses, 1) != 2 {
+            return false;
+        }
+        let invalidated = input.try_set(1, 0);
+        if check_minimal(in input, in offsets, in core) {
+            return false;
+        }
+        let restored = input.try_set(1, 4);
+        let mut invalid = ChunkSeq::new[u64]();
+        invalid.push(1);
+        invalid.push(1);
+        let changed = core.omission_models.try_set(0, invalid);
+        !check_minimal(in input, in offsets, in core)
+    }
+}

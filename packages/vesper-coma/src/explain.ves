@@ -1,0 +1,85 @@
+// Trace a checked propositional VC receipt to a subset-minimal set of
+// encoded clauses and the formula nodes that emitted them. Multiple core
+// clauses can belong to one source node.
+use self::negate_to_cnf;
+use @vesper/cert::core::Core;
+use @vesper/sundance::core::minimize;
+use @vesper/sundance::enumerate::Proof;
+use @vesper/sundance::dpll::{LITERAL_RADIX, FIRST_LITERAL};
+
+pub struct Explanation {
+    pub core: Core,
+    pub nodes: ChunkSeq[u64]
+}
+
+pub fn explain(
+    in tags: ChunkSeq[u64],
+    in a: ChunkSeq[u64],
+    in b: ChunkSeq[u64],
+    root: u64,
+    in proof: Proof,
+    solve_limit: u64,
+    search_budget: u64
+) -> Option[Explanation] {
+    let cnf = match negate_to_cnf(in tags, in a, in b, root) {
+        Option::Some(v) => v,
+        Option::None => return Option::None,
+    };
+    let core = match minimize(
+        in cnf.literals,
+        in cnf.offsets,
+        in proof,
+        solve_limit,
+        search_budget
+    ) {
+        Option::Some(v) => v,
+        Option::None => return Option::None,
+    };
+    let mut used = ChunkSeq::new[bool]();
+    used.resize(tags.len(), false);
+    for i in 0..core.clauses.len() {
+        let id = core.clauses.try_get(i).unwrap_or(cnf.offsets.len());
+        let start = cnf.offsets.try_get(id).unwrap_or(cnf.literals.len());
+        // The encoder puts the defined node's literal first in each
+        // Tseitin clause and emits the negated root as the final unit.
+        let lit = cnf.literals.try_get(start).unwrap_or(0);
+        if lit < FIRST_LITERAL {
+            return Option::None;
+        }
+        let marked = used.try_set(wrapping_sub(lit / LITERAL_RADIX, 1), true);
+        if !marked {
+            return Option::None;
+        }
+    }
+    let mut nodes = ChunkSeq::new[u64]();
+    for i in 0..used.len() {
+        if used.try_get(i).unwrap_or(false) {
+            nodes.push(i);
+        }
+    }
+    Option::Some(Explanation { core: core, nodes: nodes })
+}
+
+test {
+    use self::{ATOM, NOT, IMPLIES};
+    fn test_explain_ignores_unrelated_connective() -> bool {
+        let mut tags = ChunkSeq::new[u64]();
+        tags.push(ATOM);
+        tags.push(NOT);
+        tags.push(IMPLIES);
+        let mut a = ChunkSeq::new[u64]();
+        a.resize(3, 0);
+        let mut b = ChunkSeq::new[u64]();
+        b.resize(3, 0);
+        let result = self::discharge::discharge(in tags, in a, in b, 2, 512);
+        let proof = match result.proof {
+            Option::Some(p) => p,
+            Option::None => return false,
+        };
+        let explanation = match explain(in tags, in a, in b, 2, in proof, 16, 512) {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
+        explanation.nodes.len() == 1 && explanation.nodes.try_get(0) == Option::Some(2)
+    }
+}
