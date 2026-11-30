@@ -66,6 +66,41 @@ fn or(inout graph: Builder, a: u64, b: u64) -> u64 {
     negate(gate(inout graph, negate(a), negate(b)))
 }
 
+const GATES_PER_WORD_CHOICE: u64 = 3;
+// Choose one vector under a shared selector. The kernel checks each bit.
+pub fn select_word(
+    inout graph: Builder,
+    choice: u64,
+    in yes: ChunkSeq[u64],
+    in no: ChunkSeq[u64]
+) -> Option[ChunkSeq[u64]] {
+    let width = yes.len();
+    let needed = wrapping_mul(width, GATES_PER_WORD_CHOICE);
+    if width == 0
+        || width > MAX_WIDTH
+        || width != no.len()
+        || graph.left.len() > wrapping_sub(MAX_GATES, needed)
+        || !valid(in graph, choice)
+    {
+        return Option::None;
+    }
+    let mut output = ChunkSeq::new[u64]();
+    for i in 0..width {
+        let y = yes.try_get(i).unwrap_or(0);
+        let n = no.try_get(i).unwrap_or(0);
+        if !valid(in graph, y) || !valid(in graph, n) {
+            return Option::None;
+        }
+        if y == n {
+            output.push(y);
+        } else {
+            let selected = gate(inout graph, choice, y);
+            let otherwise = gate(inout graph, negate(choice), n);
+            output.push(or(inout graph, selected, otherwise));
+        }
+    }
+    Option::Some(output)
+}
 // Append a ripple-carry adder, returning one literal per output bit. Rejected
 // inputs leave the graph unchanged. The final carry is intentionally dropped.
 pub fn add_wrapping(
@@ -622,5 +657,40 @@ test {
             in proof.hints,
             in proof.hint_offsets
         )
+    }
+}
+
+test {
+    fn test_rewired_selector_fails_replay() -> bool {
+        let mut g = match new(3) {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
+        let mut yes = ChunkSeq::new[u64]();
+        yes.push(4);
+        let mut no = ChunkSeq::new[u64]();
+        no.push(6);
+        let selected = match select_word(inout g, 2, in yes, in no) {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
+        @vesper/cert::bitvec::check_select(
+            g.inputs,
+            in g.left,
+            in g.right,
+            2,
+            in yes,
+            in no,
+            in selected
+        )
+            && !@vesper/cert::bitvec::check_select(
+                g.inputs,
+                in g.left,
+                in g.right,
+                3,
+                in yes,
+                in no,
+                in selected
+            )
     }
 }
