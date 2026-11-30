@@ -37,6 +37,10 @@
 //!   `abba-reference` feature, which runs the round on the Rust codecs the
 //!   port replaced.
 //!
+//! - `circuit_plan`: [`PLAN_ROUNDS`] rounds of differentiating and
+//!   cluster-planning one seeded circuit of about 1500 operators. The Vesper
+//!   arm is this example built with the `vesper-planner` feature.
+//!
 //! The two arms are two builds of this example, in separate worker
 //! processes: before #1069 replaced the Rust kernels they were the Rust
 //! build and the `vesper-port` build (docs/parallel-results/port-p3b-flux.md);
@@ -47,8 +51,8 @@
 //! both builds agree.
 //!
 //! ```text
-//! abba worker <join|example|resume|ingest|log|image|durable|kafka_encode|kafka_wire>                 # one arm
-//! abba drive <join|example|resume|ingest|log|image|durable|kafka_encode|kafka_wire> <rust-worker> <vesper-worker>
+//! abba worker <join|example|resume|ingest|log|image|durable|kafka_encode|kafka_wire|circuit_plan>                 # one arm
+//! abba drive <join|example|resume|ingest|log|image|durable|kafka_encode|kafka_wire|circuit_plan> <rust-worker> <vesper-worker>
 //! ```
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
@@ -79,6 +83,9 @@ const KAFKA_BATCHES: u64 = 64;
 const KAFKA_RECORDS: u64 = 500;
 /// `kafka_wire`: rounds of a member's traffic per request.
 const KAFKA_ROUNDS: u64 = 2000;
+/// `circuit_plan`: rounds of differentiating and planning one large circuit
+/// per request.
+const PLAN_ROUNDS: u64 = 20;
 
 fn fnv(mut h: u64, bytes: &[u8]) -> u64 {
     for &b in bytes {
@@ -541,6 +548,7 @@ fn worker(workload: &str) {
             "durable" => durable_batch(image.as_ref().expect("image state"), n),
             "kafka_encode" => kafka_encode_batch(&kafka),
             "kafka_wire" => vesper_flux::kafka_wire_rounds(KAFKA_ROUNDS),
+            "circuit_plan" => vesper_flux::circuit_plan_rounds(PLAN_ROUNDS),
             other => panic!("unknown workload {other}"),
         };
         writeln!(out, "{digest}").expect("answer");
@@ -610,6 +618,7 @@ fn drive(workload: &str, rust: &str, vesper: &str) {
         "durable" => (4, IMAGE_ROUNDS),
         "kafka_encode" => (4, KAFKA_BATCHES),
         "kafka_wire" => (4, KAFKA_ROUNDS),
+        "circuit_plan" => (4, PLAN_ROUNDS),
         other => panic!("unknown workload {other}"),
     };
     let config = RunConfig {
@@ -689,7 +698,7 @@ fn main() {
         ["drive", workload, rust, vesper] => drive(workload, rust, vesper),
         _ => {
             eprintln!(
-                "usage: abba worker <join|example|resume|ingest|log|image|durable|kafka_encode|kafka_wire>| abba drive <join|example|resume|ingest|log|image|durable|kafka_encode|kafka_wire> <rust-worker> <vesper-worker>"
+                "usage: abba worker <join|example|resume|ingest|log|image|durable|kafka_encode|kafka_wire|circuit_plan>| abba drive <join|example|resume|ingest|log|image|durable|kafka_encode|kafka_wire|circuit_plan> <rust-worker> <vesper-worker>"
             );
             std::process::exit(2);
         }

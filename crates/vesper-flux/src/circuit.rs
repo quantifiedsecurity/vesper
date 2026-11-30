@@ -2,6 +2,11 @@
 mod cdc;
 #[path = "checkpoint.rs"]
 mod checkpoint;
+#[cfg(test)]
+#[path = "circuit_differential.rs"]
+mod differential_tests;
+#[path = "circuit_reference.rs"]
+mod reference;
 pub use cdc::{CdcHeader, CdcPolicy, Ingested, SourceBinding, WeightPolicy};
 pub use checkpoint::CheckpointLimits;
 pub use checkpoint::durable::{
@@ -242,25 +247,136 @@ struct DNode {
     op: DOp,
     depth: usize,
 }
-fn emit(diff: &mut Vec<DNode>, op: DOp, limits: Limits) -> Result<usize, Error> {
-    if diff.len() >= limits.max_nodes {
-        return Err(Error::Limit("differentiated nodes"));
-    }
-    let parent_depth = match &op {
-        DOp::Delta(_) | DOp::Previous(_) => 0,
-        DOp::Apply(Op::Filter(a, _) | Op::Map(a, _) | Op::Exchange { a, .. }) => diff[*a].depth,
-        DOp::Apply(Op::Union(a, b) | Op::Join { a, b, .. }) => diff[*a].depth.max(diff[*b].depth),
-        DOp::Sum3(a, b, c) => diff[*a].depth.max(diff[*b].depth).max(diff[*c].depth),
-        DOp::Apply(Op::Input(_)) => return Err(Error::InvalidNode),
-    };
-    let depth = parent_depth.checked_add(1).ok_or(Error::Overflow)?;
-    if depth > limits.max_depth {
-        return Err(Error::Limit("differentiated depth"));
-    }
-    let id = diff.len();
-    diff.push(DNode { op, depth });
-    Ok(id)
+// The flat word encoding shared with `circuit.ves`: a node is
+// `tag, width, args`, a differentiated node `depth, tag, args` (an applied
+// operator's tag is its node tag plus `D_APPLY_OFFSET`), a planned node
+// `key, depth, tag, width, args`. Integers and constants are one word each.
+const TAG_INPUT: u64 = 0;
+const TAG_FILTER: u64 = 1;
+const TAG_MAP: u64 = 2;
+const TAG_UNION: u64 = 3;
+const TAG_JOIN: u64 = 4;
+const TAG_EXCHANGE: u64 = 5;
+const D_DELTA: u64 = 0;
+const D_PREVIOUS: u64 = 1;
+const D_SUM3: u64 = 2;
+const D_APPLY_OFFSET: u64 = 2;
+const PREDICATE_EQUAL: u64 = 0;
+const PREDICATE_AT_LEAST: u64 = 1;
+const FIELD_COLUMN: u64 = 0;
+const FIELD_CONSTANT: u64 = 1;
+/// A planned key word is the column plus this; 0 is no key.
+const KEY_OFFSET: u64 = 1;
+
+fn word(x: usize) -> u64 {
+    x as u64
 }
+fn encode_nodes(nodes: &[Node]) -> Vec<u64> {
+    let mut words = Vec::new();
+    for n in nodes {
+        let width = word(n.width);
+        match &n.op {
+            Op::Input(slot) => words.extend([TAG_INPUT, width, word(*slot)]),
+            Op::Filter(a, p) => {
+                let (kind, column, value) = match *p {
+                    Predicate::Equal { column, value } => (PREDICATE_EQUAL, column, value),
+                    Predicate::AtLeast { column, value } => (PREDICATE_AT_LEAST, column, value),
+                };
+                words.extend([
+                    TAG_FILTER,
+                    width,
+                    word(*a),
+                    kind,
+                    word(column),
+                    value as u64,
+                ]);
+            }
+            Op::Map(a, fields) => {
+                words.extend([TAG_MAP, width, word(*a), word(fields.len())]);
+                for f in fields {
+                    match f {
+                        Field::Column(c) => words.extend([FIELD_COLUMN, word(*c)]),
+                        Field::Constant(v) => words.extend([FIELD_CONSTANT, *v as u64]),
+                    }
+                }
+            }
+            Op::Union(a, b) => words.extend([TAG_UNION, width, word(*a), word(*b)]),
+            Op::Join { a, b, ka, kb } => {
+                words.extend([TAG_JOIN, width, word(*a), word(*b), word(*ka), word(*kb)])
+            }
+            Op::Exchange { a, key } => words.extend([TAG_EXCHANGE, width, word(*a), word(*key)]),
+        }
+    }
+    words
+}
+/// A cursor over words returned by the Vesper planner.
+struct Reader<'a> {
+    words: &'a [u64],
+}
+impl<'a> Reader<'a> {
+    fn new(words: &'a [u64]) -> Self {
+        Self { words }
+    }
+    fn done(&self) -> bool {
+        self.words.is_empty()
+    }
+    fn word(&mut self) -> Result<u64, Error> {
+        let (first, rest) = self.words.split_first().ok_or(Error::InvalidNode)?;
+        self.words = rest;
+        Ok(*first)
+    }
+    fn usize(&mut self) -> Result<usize, Error> {
+        Ok(self.word()? as usize)
+    }
+    /// The operator of node tag `tag`, from its arguments.
+    fn op(&mut self, tag: u64) -> Result<Op, Error> {
+        Ok(match tag {
+            TAG_INPUT => Op::Input(self.usize()?),
+            TAG_FILTER => {
+                let a = self.usize()?;
+                let kind = self.word()?;
+                let column = self.usize()?;
+                let value = self.word()? as i64;
+                Op::Filter(
+                    a,
+                    if kind == PREDICATE_AT_LEAST {
+                        Predicate::AtLeast { column, value }
+                    } else {
+                        Predicate::Equal { column, value }
+                    },
+                )
+            }
+            TAG_MAP => {
+                let a = self.usize()?;
+                let count = self.usize()?;
+                let mut fields = Vec::new();
+                for _ in 0..count {
+                    let kind = self.word()?;
+                    let value = self.word()?;
+                    fields.push(if kind == FIELD_CONSTANT {
+                        Field::Constant(value as i64)
+                    } else {
+                        Field::Column(value as usize)
+                    });
+                }
+                Op::Map(a, fields)
+            }
+            TAG_UNION => Op::Union(self.usize()?, self.usize()?),
+            TAG_JOIN => Op::Join {
+                a: self.usize()?,
+                b: self.usize()?,
+                ka: self.usize()?,
+                kb: self.usize()?,
+            },
+            TAG_EXCHANGE => Op::Exchange {
+                a: self.usize()?,
+                key: self.usize()?,
+            },
+            _ => return Err(Error::InvalidNode),
+        })
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Circuit {
     nodes: Vec<Node>,
@@ -272,79 +388,50 @@ pub struct Circuit {
 }
 impl Circuit {
     /// Differentiate an append-only node list (shared by the builder and the
-    /// cluster planner).
+    /// cluster planner). The Rust planner is the default until the Vesper
+    /// one (`circuit.ves`) clears the flip gate (feature `vesper-planner`).
     fn assemble(
         nodes: Vec<Node>,
         inputs: Vec<usize>,
         output: usize,
         limits: Limits,
     ) -> Result<Self, Error> {
+        if cfg!(feature = "vesper-planner") {
+            Self::assemble_vesper(nodes, inputs, output, limits)
+        } else {
+            Self::assemble_ref(nodes, inputs, output, limits)
+        }
+    }
+
+    /// `assemble` in Vesper (`circuit.ves`).
+    fn assemble_vesper(
+        nodes: Vec<Node>,
+        inputs: Vec<usize>,
+        output: usize,
+        limits: Limits,
+    ) -> Result<Self, Error> {
+        let words = encode_nodes(&nodes);
+        let out = crate::port::circuit_assemble(&words, nodes.len(), limits)?;
+        let (delta, records) = out
+            .split_at_checked(nodes.len())
+            .ok_or(Error::InvalidNode)?;
+        let delta = delta.iter().map(|d| *d as usize).collect();
+        let mut reader = Reader::new(records);
         let mut diff = Vec::new();
-        let mut delta: Vec<usize> = Vec::new();
-        for node in &nodes {
-            let id = match &node.op {
-                Op::Input(slot) => emit(&mut diff, DOp::Delta(*slot), limits)?,
-                Op::Filter(a, p) => emit(
-                    &mut diff,
-                    DOp::Apply(Op::Filter(delta[*a], p.clone())),
-                    limits,
-                )?,
-                Op::Map(a, f) => {
-                    emit(&mut diff, DOp::Apply(Op::Map(delta[*a], f.clone())), limits)?
-                }
-                Op::Union(a, b) => emit(
-                    &mut diff,
-                    DOp::Apply(Op::Union(delta[*a], delta[*b])),
-                    limits,
-                )?,
-                // D(exchange) = exchange(D): it is linear.
-                Op::Exchange { a, key } => emit(
-                    &mut diff,
-                    DOp::Apply(Op::Exchange {
-                        a: delta[*a],
-                        key: *key,
-                    }),
-                    limits,
-                )?,
-                Op::Join { a, b, ka, kb } => {
-                    // D(join) = join(dA,prevB) + join(prevA,dB) + join(dA,dB).
-                    // References share dA/dB even in deeply nested/shared joins.
-                    let pa = emit(&mut diff, DOp::Previous(*a), limits)?;
-                    let pb = emit(&mut diff, DOp::Previous(*b), limits)?;
-                    let t1 = emit(
-                        &mut diff,
-                        DOp::Apply(Op::Join {
-                            a: delta[*a],
-                            b: pb,
-                            ka: *ka,
-                            kb: *kb,
-                        }),
-                        limits,
-                    )?;
-                    let t2 = emit(
-                        &mut diff,
-                        DOp::Apply(Op::Join {
-                            a: pa,
-                            b: delta[*b],
-                            ka: *ka,
-                            kb: *kb,
-                        }),
-                        limits,
-                    )?;
-                    let t3 = emit(
-                        &mut diff,
-                        DOp::Apply(Op::Join {
-                            a: delta[*a],
-                            b: delta[*b],
-                            ka: *ka,
-                            kb: *kb,
-                        }),
-                        limits,
-                    )?;
-                    emit(&mut diff, DOp::Sum3(t1, t2, t3), limits)?
-                }
+        while !reader.done() {
+            let depth = reader.usize()?;
+            let op = match reader.word()? {
+                D_DELTA => DOp::Delta(reader.usize()?),
+                D_PREVIOUS => DOp::Previous(reader.usize()?),
+                D_SUM3 => DOp::Sum3(reader.usize()?, reader.usize()?, reader.usize()?),
+                tag => DOp::Apply(
+                    reader.op(tag
+                        .checked_sub(D_APPLY_OFFSET)
+                        .filter(|t| *t != TAG_INPUT)
+                        .ok_or(Error::InvalidNode)?)?,
+                ),
             };
-            delta.push(id);
+            diff.push(DNode { op, depth });
         }
         Ok(Circuit {
             nodes,
@@ -360,122 +447,46 @@ impl Circuit {
     /// per input): propagate partition keys and insert an [`Op::Exchange`]
     /// before every join input whose key is not its join key. Returns the
     /// planned circuit and every planned node's partition key (`None` when
-    /// rows are not placed by any column).
+    /// rows are not placed by any column). Rust by default, like `assemble`.
     pub(crate) fn plan(&self, cols: &[usize]) -> Result<(Circuit, Vec<Option<usize>>), Error> {
-        if cols.len() != self.inputs.len() {
-            return Err(Error::Partition("partition column count"));
+        if cfg!(feature = "vesper-planner") {
+            self.plan_vesper(cols)
+        } else {
+            self.plan_ref(cols)
         }
-        for (col, width) in cols.iter().zip(&self.inputs) {
-            if col >= width {
-                return Err(Error::Partition("partition column out of range"));
-            }
+    }
+
+    /// `plan` in Vesper (`circuit.ves`).
+    fn plan_vesper(&self, cols: &[usize]) -> Result<(Circuit, Vec<Option<usize>>), Error> {
+        let words = encode_nodes(&self.nodes);
+        let widths: Vec<u64> = self.inputs.iter().map(|w| word(*w)).collect();
+        let cols: Vec<u64> = cols.iter().map(|c| word(*c)).collect();
+        let out = crate::port::circuit_plan(
+            &words,
+            self.nodes.len(),
+            &widths,
+            &cols,
+            word(self.output),
+            self.limits,
+        )?;
+        let (output, records) = out.split_last().ok_or(Error::InvalidNode)?;
+        let mut reader = Reader::new(records);
+        let mut nodes = Vec::new();
+        let mut keys = Vec::new();
+        while !reader.done() {
+            let key = reader.word()?;
+            keys.push(key.checked_sub(KEY_OFFSET).map(|k| k as usize));
+            let depth = reader.usize()?;
+            let tag = reader.word()?;
+            let width = reader.usize()?;
+            nodes.push(Node {
+                op: reader.op(tag)?,
+                width,
+                depth,
+            });
         }
-        let mut nodes: Vec<Node> = Vec::with_capacity(self.nodes.len());
-        let mut keys: Vec<Option<usize>> = Vec::with_capacity(self.nodes.len());
-        let mut map: Vec<usize> = Vec::with_capacity(self.nodes.len());
-        let limits = self.limits;
-        fn push(
-            nodes: &mut Vec<Node>,
-            keys: &mut Vec<Option<usize>>,
-            limits: Limits,
-            op: Op,
-            width: usize,
-            key: Option<usize>,
-        ) -> Result<usize, Error> {
-            if nodes.len() >= limits.max_nodes {
-                return Err(Error::Limit("nodes"));
-            }
-            let depth = match &op {
-                Op::Input(_) => 0,
-                Op::Filter(a, _) | Op::Map(a, _) | Op::Exchange { a, .. } => nodes[*a].depth,
-                Op::Union(a, b) | Op::Join { a, b, .. } => nodes[*a].depth.max(nodes[*b].depth),
-            }
-            .checked_add(1)
-            .ok_or(Error::Overflow)?;
-            if depth > limits.max_depth {
-                return Err(Error::Limit("depth"));
-            }
-            nodes.push(Node { op, width, depth });
-            keys.push(key);
-            Ok(nodes.len() - 1)
-        }
-        for n in &self.nodes {
-            let id = match &n.op {
-                Op::Input(slot) => push(
-                    &mut nodes,
-                    &mut keys,
-                    limits,
-                    Op::Input(*slot),
-                    n.width,
-                    Some(cols[*slot]),
-                )?,
-                Op::Filter(a, p) => {
-                    let key = keys[map[*a]];
-                    push(
-                        &mut nodes,
-                        &mut keys,
-                        limits,
-                        Op::Filter(map[*a], p.clone()),
-                        n.width,
-                        key,
-                    )?
-                }
-                Op::Map(a, fields) => {
-                    let key = keys[map[*a]].and_then(|k| {
-                        fields
-                            .iter()
-                            .position(|f| matches!(f, Field::Column(c) if *c == k))
-                    });
-                    push(
-                        &mut nodes,
-                        &mut keys,
-                        limits,
-                        Op::Map(map[*a], fields.clone()),
-                        n.width,
-                        key,
-                    )?
-                }
-                Op::Union(a, b) => {
-                    let (a, b) = (map[*a], map[*b]);
-                    let key = keys[a].filter(|k| keys[b] == Some(*k));
-                    push(&mut nodes, &mut keys, limits, Op::Union(a, b), n.width, key)?
-                }
-                Op::Exchange { .. } => return Err(Error::InvalidNode),
-                Op::Join { a, b, ka, kb } => {
-                    let mut side = |side: usize, k: usize| -> Result<usize, Error> {
-                        if keys[side] == Some(k) {
-                            return Ok(side);
-                        }
-                        let width = nodes[side].width;
-                        push(
-                            &mut nodes,
-                            &mut keys,
-                            limits,
-                            Op::Exchange { a: side, key: k },
-                            width,
-                            Some(k),
-                        )
-                    };
-                    let a = side(map[*a], *ka)?;
-                    let b = side(map[*b], *kb)?;
-                    push(
-                        &mut nodes,
-                        &mut keys,
-                        limits,
-                        Op::Join {
-                            a,
-                            b,
-                            ka: *ka,
-                            kb: *kb,
-                        },
-                        n.width,
-                        Some(*ka),
-                    )?
-                }
-            };
-            map.push(id);
-        }
-        let planned = Circuit::assemble(nodes, self.inputs.clone(), map[self.output], limits)?;
+        let planned =
+            Circuit::assemble_vesper(nodes, self.inputs.clone(), *output as usize, self.limits)?;
         Ok((planned, keys))
     }
 
@@ -761,4 +772,96 @@ fn apply(op: &Op, values: &[ZSet], limits: Limits, budget: &mut Budget) -> Resul
             crate::port::join(&values[*a], &values[*b], *ka, *kb, limits, budget)
         }
     }
+}
+
+/// Nodes in the `circuit_plan_rounds` benchmark circuit.
+const BENCH_STEPS: u64 = 1500;
+/// Inputs of the benchmark circuit, and each input's width.
+const BENCH_INPUTS: usize = 4;
+const BENCH_WIDTH: usize = 3;
+/// Limits of the benchmark circuit.
+const BENCH_MAX_NODES: usize = 4096;
+const BENCH_MAX_DEPTH: usize = 512;
+/// LCG constants of the benchmark's seeded builder.
+const BENCH_LCG_MUL: u64 = 6_364_136_223_846_793_005;
+const BENCH_LCG_ADD: u64 = 1_442_695_040_888_963_407;
+const BENCH_LCG_SHIFT: u32 = 33;
+/// FNV-1a constants of the benchmark digest.
+const BENCH_FNV_PRIME: u64 = 0x100_0000_01b3;
+
+/// `rounds` rounds of differentiating and cluster-planning one large seeded
+/// circuit (the ABBA benchmark's `circuit_plan` workload); a digest of the
+/// results. The planner is Rust unless the `vesper-planner` feature is on.
+#[doc(hidden)]
+pub fn circuit_plan_rounds(rounds: u64) -> u64 {
+    let limits = Limits {
+        max_nodes: BENCH_MAX_NODES,
+        max_depth: BENCH_MAX_DEPTH,
+        ..Limits::default()
+    };
+    let mut seed: u64 = 1;
+    let mut next = |n: u64| {
+        seed = seed.wrapping_mul(BENCH_LCG_MUL).wrapping_add(BENCH_LCG_ADD);
+        (seed >> BENCH_LCG_SHIFT) % n
+    };
+    let mut b = CircuitBuilder::new(limits).expect("builder");
+    let mut ids: Vec<(NodeId, usize)> = (0..BENCH_INPUTS)
+        .map(|_| (b.input(BENCH_WIDTH).expect("input"), BENCH_WIDTH))
+        .collect();
+    for _ in 0..BENCH_STEPS {
+        let (a, wa) = ids[next(ids.len() as u64) as usize];
+        let (c, wc) = ids[next(ids.len() as u64) as usize];
+        let made = match next(4) {
+            0 => b
+                .filter(
+                    a,
+                    Predicate::AtLeast {
+                        column: next(wa as u64) as usize,
+                        value: next(8) as i64,
+                    },
+                )
+                .map(|n| (n, wa)),
+            1 => b
+                .map(
+                    a,
+                    vec![Field::Column(next(wa as u64) as usize); BENCH_WIDTH],
+                )
+                .map(|n| (n, BENCH_WIDTH)),
+            2 if wa == wc => b.union(a, c).map(|n| (n, wa)),
+            _ => b
+                .equijoin(a, c, next(wa as u64) as usize, next(wc as u64) as usize)
+                .map(|n| (n, wa + wc)),
+        };
+        if let Ok(n) = made {
+            ids.push(n);
+        }
+    }
+    let output = ids[ids.len() - 1].0.index;
+    let (nodes, inputs) = (b.nodes.clone(), b.inputs.clone());
+    let mut h: u64 = 0;
+    let mut mix = |x: u64| h = (h ^ x).wrapping_mul(BENCH_FNV_PRIME);
+    for round in 0..rounds {
+        #[cfg(feature = "vesper-planner")]
+        let c = Circuit::assemble(nodes.clone(), inputs.clone(), output, limits);
+        #[cfg(not(feature = "vesper-planner"))]
+        let c = Circuit::assemble_ref(nodes.clone(), inputs.clone(), output, limits);
+        let Ok(c) = c else {
+            mix(u64::MAX);
+            continue;
+        };
+        let cols: Vec<usize> = inputs.iter().map(|w| (round as usize) % *w).collect();
+        #[cfg(feature = "vesper-planner")]
+        let planned = c.plan(&cols);
+        #[cfg(not(feature = "vesper-planner"))]
+        let planned = c.plan_ref(&cols);
+        mix(c.diff.len() as u64);
+        mix(c.delta.iter().map(|d| *d as u64).sum());
+        mix(c.diff.iter().map(|d| d.depth as u64).sum());
+        if let Ok((p, keys)) = planned {
+            mix(p.nodes.len() as u64);
+            mix(p.diff.len() as u64);
+            mix(keys.iter().map(|k| k.map_or(0, |k| k as u64 + 1)).sum());
+        }
+    }
+    h
 }

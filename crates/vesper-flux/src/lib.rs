@@ -33,7 +33,7 @@ pub use circuit::{
     read_kafka_output, run_cluster, run_cluster_with,
 };
 #[doc(hidden)]
-pub use circuit::{kafka_encode_batch, kafka_wire_rounds};
+pub use circuit::{circuit_plan_rounds, kafka_encode_batch, kafka_wire_rounds};
 pub use frontier::{Frontier, FrontierTicket, TicketError};
 
 /// Live allocations of the Vesper port's runtime, for leak tests

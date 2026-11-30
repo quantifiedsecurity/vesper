@@ -112,4 +112,11 @@ const DIVERGENT: &[(&str, &str, &str)] = &[
         "        if n > I16_MAX {\n",
         "        if n > I32_MAX {\n",
     ),
+    // circuit (vesper/src/circuit.ves): a planned join is keyed by its
+    // right column.
+    (
+        "circuit",
+        "                width,\n                wrapping_add(ka, 1),\n",
+        "                width,\n                wrapping_add(kb, 1),\n",
+    ),
 ];

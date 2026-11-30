@@ -78,6 +78,63 @@ impl Abi for CdcErr {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
+pub enum CircErr {
+    DiffNodes,
+    DiffDepth,
+    Overflow,
+    InvalidNode,
+    PartitionCount,
+    PartitionRange,
+    Nodes,
+    Depth,
+}
+
+impl Abi for CircErr {
+    const WORDS: usize = 1;
+    fn put(&self, out: &mut [u64]) {
+        match self {
+            CircErr::DiffNodes => {
+                out[0] = 0;
+            }
+            CircErr::DiffDepth => {
+                out[0] = 1;
+            }
+            CircErr::Overflow => {
+                out[0] = 2;
+            }
+            CircErr::InvalidNode => {
+                out[0] = 3;
+            }
+            CircErr::PartitionCount => {
+                out[0] = 4;
+            }
+            CircErr::PartitionRange => {
+                out[0] = 5;
+            }
+            CircErr::Nodes => {
+                out[0] = 6;
+            }
+            CircErr::Depth => {
+                out[0] = 7;
+            }
+        }
+    }
+    fn get(words: &[u64]) -> Self {
+        match words[0] {
+            0 => CircErr::DiffNodes,
+            1 => CircErr::DiffDepth,
+            2 => CircErr::Overflow,
+            3 => CircErr::InvalidNode,
+            4 => CircErr::PartitionCount,
+            5 => CircErr::PartitionRange,
+            6 => CircErr::Nodes,
+            7 => CircErr::Depth,
+            tag => panic!("invalid CircErr tag {tag} from Vesper"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum CpErr {
     Work,
     Overflow,
@@ -492,6 +549,7 @@ pub mod repr {
 
 const _: () = assert!(<() as Abi>::WORDS == 1);
 const _: () = assert!(<CdcErr as Abi>::WORDS == 1);
+const _: () = assert!(<CircErr as Abi>::WORDS == 1);
 const _: () = assert!(<CpErr as Abi>::WORDS == 1);
 const _: () = assert!(<FrErr as Abi>::WORDS == 1);
 const _: () = assert!(<KwErr as Abi>::WORDS == 4);
@@ -506,6 +564,8 @@ unsafe extern "C" {
     fn vesper_flux_live_allocations() -> i64;
     fn vesper_flux_ZAcc_drop(value: *mut u64) -> i64;
     fn vesper_flux_cdc_ingest(a: *mut u64, bytes: *mut u64, parts: *mut u64, binds: *mut u64, next: *mut u64, max_records: i64, budget: *mut u64, stats: *mut u64, fail: *mut u64) -> i64;
+    fn vesper_flux_ci_assemble(nodes: *mut u64, n: i64, max_nodes: i64, max_depth: i64, fail: *mut u64) -> i64;
+    fn vesper_flux_ci_plan(nodes: *mut u64, n: i64, inputs: *mut u64, cols: *mut u64, output: i64, max_nodes: i64, max_depth: i64, fail: *mut u64) -> i64;
     fn vesper_flux_cp_check(image: *mut u64, fail: *mut u64) -> i64;
     fn vesper_flux_cp_head(body: *mut u64, expected: *mut u64, max_sources: i64, budget: *mut u64, fail: *mut u64) -> i64;
     fn vesper_flux_cp_identity(words: *mut u64, budget: *mut u64, fail: *mut u64) -> i64;
@@ -607,6 +667,34 @@ pub fn cdc_ingest(a: &mut ZAcc, bytes: &[u8], parts: &[u64], binds: &[u64], next
         0 => Ok({ let _ = raw; }),
         1 => Err(<CdcErr as Abi>::get(&fail[1..])),
         status => panic!("invalid failure status {status} from vesper_flux_cdc_ingest"),
+    }
+}
+
+/// Calls `ci_assemble` of the Vesper library `flux` (`vesper_flux_ci_assemble`).
+pub fn ci_assemble(nodes: &[u64], n: u64, max_nodes: u64, max_depth: u64) -> Result<Vec<u64>, CircErr> {
+    let mut fail = [0u64; 2];
+    // SAFETY: `vesper_flux_ci_assemble` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(nodes, |view_nodes| unsafe { vesper_flux_ci_assemble(view_nodes, n as i64, max_nodes as i64, max_depth as i64, fail.as_mut_ptr()) });
+    match fail[0] {
+        0 => Ok(unsafe { vesper_port_abi::seq_take::<u64>(RUNTIME, raw as u64) }),
+        1 => Err(<CircErr as Abi>::get(&fail[1..])),
+        status => panic!("invalid failure status {status} from vesper_flux_ci_assemble"),
+    }
+}
+
+/// Calls `ci_plan` of the Vesper library `flux` (`vesper_flux_ci_plan`).
+pub fn ci_plan(nodes: &[u64], n: u64, inputs: &[u64], cols: &[u64], output: u64, max_nodes: u64, max_depth: u64) -> Result<Vec<u64>, CircErr> {
+    let mut fail = [0u64; 2];
+    // SAFETY: `vesper_flux_ci_plan` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(nodes, |view_nodes| vesper_port_abi::with_slice(inputs, |view_inputs| vesper_port_abi::with_slice(cols, |view_cols| unsafe { vesper_flux_ci_plan(view_nodes, n as i64, view_inputs, view_cols, output as i64, max_nodes as i64, max_depth as i64, fail.as_mut_ptr()) })));
+    match fail[0] {
+        0 => Ok(unsafe { vesper_port_abi::seq_take::<u64>(RUNTIME, raw as u64) }),
+        1 => Err(<CircErr as Abi>::get(&fail[1..])),
+        status => panic!("invalid failure status {status} from vesper_flux_ci_plan"),
     }
 }
 

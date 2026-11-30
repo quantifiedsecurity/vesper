@@ -14,7 +14,7 @@ use crate::{Budget, Error, Limits};
 #[path = "../port/binding.rs"]
 pub(crate) mod binding;
 
-use binding::{CdcErr, CpErr, FrErr, LogErr, ZErr};
+use binding::{CdcErr, CircErr, CpErr, FrErr, LogErr, ZErr};
 
 fn zset_error(e: ZErr) -> Error {
     match e {
@@ -611,4 +611,46 @@ pub(crate) fn dur_nodes(
 /// Live allocations of the port's runtime (leak checks).
 pub(crate) fn live_allocations() -> i64 {
     binding::live_allocations()
+}
+
+fn circuit_error(e: CircErr) -> Error {
+    match e {
+        CircErr::DiffNodes => Error::Limit("differentiated nodes"),
+        CircErr::DiffDepth => Error::Limit("differentiated depth"),
+        CircErr::Overflow => Error::Overflow,
+        CircErr::InvalidNode => Error::InvalidNode,
+        CircErr::PartitionCount => Error::Partition("partition column count"),
+        CircErr::PartitionRange => Error::Partition("partition column out of range"),
+        CircErr::Nodes => Error::Limit("nodes"),
+        CircErr::Depth => Error::Limit("depth"),
+    }
+}
+
+/// Differentiates `n` flattened node records (`vesper/src/circuit.ves`): each
+/// node's differentiated index, then the differentiated node records.
+pub(crate) fn circuit_assemble(nodes: &[u64], n: usize, limits: Limits) -> Result<Vec<u64>, Error> {
+    binding::ci_assemble(nodes, w(n), w(limits.max_nodes), w(limits.max_depth))
+        .map_err(circuit_error)
+}
+
+/// The cluster plan of `n` flattened node records: each planned node's
+/// record, then the planned index of the circuit's output.
+pub(crate) fn circuit_plan(
+    nodes: &[u64],
+    n: usize,
+    inputs: &[u64],
+    cols: &[u64],
+    output: u64,
+    limits: Limits,
+) -> Result<Vec<u64>, Error> {
+    binding::ci_plan(
+        nodes,
+        w(n),
+        inputs,
+        cols,
+        output,
+        w(limits.max_nodes),
+        w(limits.max_depth),
+    )
+    .map_err(circuit_error)
 }
