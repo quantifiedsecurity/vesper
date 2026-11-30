@@ -1,0 +1,395 @@
+// Partition erased ownership declarations before ordinary contract checking.
+// The ghost module is independently typed and passed through the same Place
+// IR ownership validation used for executable code.
+use @vesper/front::Tokens;
+use @vesper/front::diag::diags_new;
+use @vesper/front::lex::{
+    lex_spec_with_limits, max_source_bytes, max_tokens, max_diagnostics, token_sym, token_end,
+    trivia_kind
+};
+use @vesper/front::kinds::{k_l_brace, k_r_brace, k_lower, k_upper, k_eof};
+use @vesper/front::util::w32;
+use @vesper/check-lower-input::{ir_check_from_source, lowered_from_source};
+use @vesper/place-ir::{Op, Term, Tag};
+use @vesper/place-ir-lower::lower::L;
+use self::boolean_contract::{erase_span, token_spells};
+const GHOST: Str = "ghost";
+const LINEAR: Str = "linear";
+const OWNERSHIP_PRODUCED: u64 = 1;
+const CLEAN_DIAGNOSTIC_WORDS: u64 = 2;
+const NO_TOKEN: u64 = 18446744073709551615;
+const MAX_FUNCTIONS: u64 = 128;
+copy struct Span {
+    from: u64,
+    to: u64,
+    body: u64,
+}
+pub enum Module {
+    Ordinary,
+    Invalid,
+    Erased(ChunkSeq[u8], bool)
+}
+fn next(in t: Tokens, i: u64) -> u64 {
+    let mut j = wrapping_add(i, 1);
+    while trivia_kind(t.kind.try_get(j).unwrap_or(k_eof())) {
+        j = wrapping_add(j, 1);
+    }
+    j
+}
+fn has(in seq: ChunkSeq[u32], sym: u32) -> bool {
+    for x in seq {
+        if x == sym {
+            return true;
+        }
+    }
+    false
+}
+pub fn marker(in t: Tokens, in src: Slice[u8], i: u64) -> bool {
+    token_spells(in t, i, in src, in GHOST) && token_spells(in t, next(in t, i), in src, in LINEAR)
+}
+fn close(in t: Tokens, open: u64) -> u64 {
+    let mut depth = 1u64;
+    let mut pos = next(in t, open);
+    while pos < t.kind.len() {
+        let k = t.kind.try_get(pos).unwrap_or(k_eof());
+        if k == k_l_brace() {
+            depth = wrapping_add(depth, 1);
+        }
+        if k == k_r_brace() {
+            depth = wrapping_sub(depth, 1);
+            if depth == 0 {
+                return pos;
+            }
+        }
+        pos = next(in t, pos);
+    }
+    NO_TOKEN
+}
+fn clean(in src: Str) -> bool {
+    let words = ir_check_from_source(in src);
+    words.len() == CLEAN_DIAGNOSTIC_WORDS
+        && words.try_get(0) == Option::Some(OWNERSHIP_PRODUCED)
+        && words.try_get(1) == Option::Some(0)
+}
+pub fn ordinary_checked(in source: Str) -> bool {
+    clean(in source)
+}
+fn terminating(in l: L) -> bool {
+    let count = l.program.fn_count();
+    if count > MAX_FUNCTIONS {
+        return false;
+    }
+    let mut calls = ChunkSeq::new[bool]();
+    calls.resize(wrapping_mul(count, count), false);
+    for i in 0..count {
+        let f = l.program.function(i);
+        if f.bc == 0 {
+            return false;
+        }
+        for j in 0..f.bc {
+            let block = l.program.block(wrapping_add(f.b0, j));
+            if block.term != Term::Return
+                && block.term != Term::Branch
+                && block.term != Term::Jump
+            {
+                return false;
+            }
+            for pos in block.ta..wrapping_add(block.ta, block.tn) {
+                if l.program.tag(pos) == Tag::Block
+                    && (l.program.op(pos) <= j || l.program.op(pos) >= f.bc)
+                {
+                    return false;
+                }
+            }
+            for index in block.i0..wrapping_add(block.i0, block.ic) {
+                let inst = l.program.inst(index);
+                if inst.fallible != 0 {
+                    return false;
+                }
+                if inst.op == Op::Call {
+                    let callee = l.program.op(inst.a);
+                    let mut found = false;
+                    for k in 0..count {
+                        if widen_u64(l.program.function(k).name) == callee {
+                            let set = calls.try_set(wrapping_add(wrapping_mul(i, count), k), true);
+                            found = true;
+                            break;
+                        }
+                    }
+                    if !found {
+                        return false;
+                    }
+                } else if inst.op != Op::Unit
+                    && inst.op != Op::Read
+                    && inst.op != Op::Bind
+                    && inst.op != Op::Data
+                    && inst.op != Op::Const
+                    && inst.op != Op::Tuple
+                    && inst.op != Op::Project
+                {
+                    return false;
+                }
+            }
+        }
+    }
+    // Remove leaves until every function is known to terminate.
+    let mut done = ChunkSeq::new[bool]();
+    done.resize(count, false);
+    let mut remaining = count;
+    while remaining > 0 {
+        let before = remaining;
+        for i in 0..count {
+            if !done.try_get(i).unwrap_or(false) {
+                let mut ready = true;
+                for j in 0..count {
+                    if calls.try_get(wrapping_add(wrapping_mul(i, count), j)).unwrap_or(true)
+                        && !done.try_get(j).unwrap_or(false)
+                    {
+                        ready = false;
+                        break;
+                    }
+                }
+                if ready {
+                    let set = done.try_set(i, true);
+                    remaining = wrapping_sub(remaining, 1);
+                }
+            }
+        }
+        if before == remaining {
+            return false;
+        }
+    }
+    true
+}
+pub fn split(in src: Slice[u8], in requested: Str, all: bool) -> Module {
+    let mut diagnostics = diags_new();
+    let t = lex_spec_with_limits(
+        in src,
+        inout diagnostics,
+        max_source_bytes(),
+        max_tokens(),
+        max_diagnostics()
+    );
+    if t.rejected || t.limited || diagnostics.code.len() != 0 {
+        return Module::Invalid;
+    }
+    let mut types = ChunkSeq::new[u32]();
+    let mut proofs = ChunkSeq::new[u32]();
+    let mut spans = ChunkSeq::new[Span]();
+    let mut pos = 0u64;
+    // Braces of other items are skipped, so declarations cannot escape a nested scope.
+    while pos < t.kind.len() {
+        if marker(in t, in src, pos) {
+            let linear = next(in t, pos);
+            let item = next(in t, linear);
+            let n = next(in t, item);
+            if !token_spells(in t, item, in src, in "struct")
+                || t.kind.try_get(n) != Option::Some(k_upper())
+            {
+                return Module::Invalid;
+            }
+            let mut open = next(in t, n);
+            if t.kind.try_get(open) == Option::Some(@vesper/front::kinds::k_l_bracket()) {
+                loop {
+                    let param = next(in t, open);
+                    if t.kind.try_get(param) != Option::Some(k_upper()) {
+                        return Module::Invalid;
+                    }
+                    open = next(in t, param);
+                    if t.kind.try_get(open) == Option::Some(@vesper/front::kinds::k_r_bracket()) {
+                        open = next(in t, open);
+                        break;
+                    }
+                    if t.kind.try_get(open) != Option::Some(@vesper/front::kinds::k_comma()) {
+                        return Module::Invalid;
+                    }
+                }
+            }
+            if t.kind.try_get(open) != Option::Some(k_l_brace()) {
+                return Module::Invalid;
+            }
+            let end = close(in t, open);
+            if end == NO_TOKEN {
+                return Module::Invalid;
+            }
+            let sym = token_sym(in t, n);
+            if has(in types, sym) {
+                return Module::Invalid;
+            }
+            types.push(sym);
+            spans.push(Span { from: pos, to: end, body: linear });
+            pos = next(in t, end);
+        } else if t.kind.try_get(pos) == Option::Some(k_l_brace()) {
+            let end = close(in t, pos);
+            if end == NO_TOKEN {
+                return Module::Invalid;
+            }
+            pos = next(in t, end);
+        } else {
+            pos = next(in t, pos);
+        }
+    }
+    if types.len() == 0 {
+        return Module::Ordinary;
+    }
+    let mut selected = all;
+    pos = 0;
+    while pos < t.kind.len() {
+        let attr = next(in t, pos);
+        if token_spells(in t, pos, in src, in "@") && token_spells(in t, attr, in src, in "proof") {
+            let mut item = next(in t, attr);
+            if token_spells(in t, item, in src, in "pub") {
+                item = next(in t, item);
+            }
+            if !token_spells(in t, item, in src, in "fn") {
+                return Module::Invalid;
+            }
+            let n = next(in t, item);
+            if t.kind.try_get(n) != Option::Some(k_lower()) {
+                return Module::Invalid;
+            }
+            let mut open = next(in t, n);
+            let mut owns = false;
+            while open < t.kind.len() && t.kind.try_get(open) != Option::Some(k_l_brace()) {
+                if t.kind.try_get(open) == Option::Some(k_upper())
+                    && has(in types, token_sym(in t, open))
+                {
+                    owns = true;
+                }
+                open = next(in t, open);
+            }
+            if open >= t.kind.len() {
+                return Module::Invalid;
+            }
+            let end = close(in t, open);
+            if end == NO_TOKEN {
+                return Module::Invalid;
+            }
+            if owns {
+                let sym = token_sym(in t, n);
+                if has(in proofs, sym) {
+                    return Module::Invalid;
+                }
+                proofs.push(sym);
+                if token_spells(in t, n, in src, in requested) {
+                    selected = true;
+                }
+                spans.push(Span { from: pos, to: end, body: item });
+            }
+            pos = next(in t, end);
+        } else if t.kind.try_get(pos) == Option::Some(k_l_brace()) {
+            let end = close(in t, pos);
+            if end == NO_TOKEN {
+                return Module::Invalid;
+            }
+            pos = next(in t, end);
+        } else {
+            pos = next(in t, pos);
+        }
+    }
+    // A closed linear ghost block has no runtime captures. The standalone
+    // ghost function gives its tokens an ordinary local ownership scope.
+    let mut exec = ChunkSeq::new[u8]();
+    exec.extend(in src);
+    let mut ghost = ChunkSeq::new[u8]();
+    for s in spans {
+        let start = w32(in t.start, s.from);
+        let end = token_end(in t, s.to);
+        ghost.extend(in src[w32(in t.start, s.body)..end]);
+        ghost.extend(in "\n".as_bytes());
+        erase_span(inout exec, start, end);
+    }
+    let mut previous = NO_TOKEN;
+    pos = 0;
+    while pos < t.kind.len() {
+        let mut skipped = false;
+        for s in spans {
+            if pos == s.from {
+                previous = s.to;
+                pos = next(in t, s.to);
+                skipped = true;
+                break;
+            }
+        }
+        if skipped {
+            continue;
+        }
+        let open = next(in t, pos);
+        if token_spells(in t, pos, in src, in GHOST)
+            && t.kind.try_get(open) == Option::Some(k_l_brace())
+        {
+            let end = close(in t, open);
+            if end == NO_TOKEN {
+                return Module::Invalid;
+            }
+            let mut uses_token = false;
+            let mut i = next(in t, open);
+            while i < end {
+                let sym = token_sym(in t, i);
+                if has(in types, sym) || has(in proofs, sym) {
+                    uses_token = true;
+                    break;
+                }
+                i = next(in t, i);
+            }
+            if uses_token {
+                if t.kind.try_get(previous) != Option::Some(k_l_brace())
+                    && t.kind.try_get(previous) != Option::Some(@vesper/front::kinds::k_semi())
+                {
+                    return Module::Invalid;
+                }
+                let mut last = end;
+                if t.kind.try_get(next(in t, end)) == Option::Some(@vesper/front::kinds::k_semi()) {
+                    last = next(in t, end);
+                }
+                ghost.extend(in "fn vesper_erased_ownership_block_".as_bytes());
+                @vesper/check-data::util::push_decimal(inout ghost, pos);
+                ghost.extend(in "() -> Unit ".as_bytes());
+                ghost.extend(in src[w32(in t.start, open)..token_end(in t, end)]);
+                ghost.extend(in "\n".as_bytes());
+                erase_span(inout exec, w32(in t.start, pos), token_end(in t, last));
+                spans.push(Span { from: pos, to: last, body: open });
+                previous = last;
+                pos = next(in t, last);
+                continue;
+            }
+        }
+        previous = pos;
+        pos = open;
+    }
+    // Any surviving reference to an erased declaration is a presence error.
+    pos = 0;
+    while pos < t.kind.len() {
+        let mut skipped = false;
+        for s in spans {
+            if pos == s.from {
+                pos = next(in t, s.to);
+                skipped = true;
+                break;
+            }
+        }
+        if !skipped {
+            let k = t.kind.try_get(pos).unwrap_or(k_eof());
+            let sym = token_sym(in t, pos);
+            if (k == k_lower() && has(in proofs, sym)) || (k == k_upper() && has(in types, sym)) {
+                return Module::Invalid;
+            }
+            pos = next(in t, pos);
+        }
+    }
+    let text = match String::from_utf8(in ghost.as_slice()) {
+        Option::Some(s) => s,
+        Option::None => return Module::Invalid,
+    };
+    if !clean(in text.as_str()) {
+        return Module::Invalid;
+    }
+    let mut code = 0u64;
+    match lowered_from_source(in text.as_str(), inout code) {
+        Option::Some(l) => if !terminating(in l) {
+            return Module::Invalid;
+        },
+        Option::None => return Module::Invalid,
+    }
+    Module::Erased(exec, selected)
+}

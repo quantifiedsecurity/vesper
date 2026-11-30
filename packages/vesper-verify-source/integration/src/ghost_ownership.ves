@@ -1,0 +1,79 @@
+use @vesper/verify-source::boolean_contract::{file_report, prepare, Preparation};
+use @vesper/coma::contract::{VERIFIED, INVALID};
+const SPACE: u8 = 32;
+const BUDGET: u64 = 4096;
+const TICKET: Str = "ghost linear struct Ticket {} @proof fn release(sink t:Ticket){let Ticket {}=t;} ";
+fn check_tail(in tail: Str) -> u64 {
+    let mut b = ChunkSeq::new[u8]();
+    b.extend(in TICKET.as_bytes());
+    b.extend(in tail.as_bytes());
+    match String::from_utf8(in b.as_slice()) {
+        Option::Some(s) => file_report(in s.as_str(), BUDGET).status,
+        Option::None => INVALID,
+    }
+}
+fn exactly_runtime(in source: Str) -> bool {
+    let bytes = source.as_bytes();
+    let mut compact = ChunkSeq::new[u8]();
+    for b in bytes {
+        if b != SPACE {
+            compact.push(b);
+        }
+    }
+    compact.as_slice().eq(in "fnmain()->bool{true}".as_bytes())
+}
+test {
+    fn test_both_paths_consume() -> bool {
+        check_tail(
+            in "@proof fn choose(sink t:Ticket,b:bool){if b {release(sink t);} else {release(sink t);}}"
+        )
+            == VERIFIED
+    }
+    fn test_double_move() -> bool {
+        check_tail(in "@proof fn twice(sink t:Ticket){release(sink t);release(sink t);}") == INVALID
+    }
+    fn test_leak_at_join() -> bool {
+        check_tail(in "@proof fn lose(sink t:Ticket,b:bool){if b {release(sink t);}}") == INVALID
+    }
+    fn test_recursive_token_function() -> bool {
+        check_tail(in "@proof fn forever(sink t:Ticket){forever(sink t);}") == INVALID
+    }
+    fn test_runtime_constructor() -> bool {
+        check_tail(in "fn runtime(){let t=Ticket {}; release(sink t);}") == INVALID
+    }
+    fn test_local_token_block() -> bool {
+        check_tail(in "fn main()->bool {ghost {let t=Ticket {};release(sink t);};true}") == VERIFIED
+    }
+    fn test_erased_local_token_leak() -> bool {
+        check_tail(in "fn main()->bool {ghost {let t=Ticket {};};true}") == INVALID
+    }
+    fn test_erased_cannot_capture_owned_runtime_value() -> bool {
+        check_tail(
+            in "fn main(b:bool)->bool {ghost {if b {let t=Ticket {};release(sink t);}};true}"
+        )
+            == INVALID
+    }
+    fn test_generic_ghost_token_with_field() -> bool {
+        file_report(
+            in "ghost linear struct PointsTo[T] {value:T} @proof fn release(sink token:PointsTo[bool]) {let PointsTo {value}=token;}",
+            BUDGET
+        )
+            .status
+            == VERIFIED
+    }
+    fn test_ghost_cannot_perform_effect() -> bool {
+        check_tail(
+            in "@proof fn stop(sink t:Ticket) eff [Fail[ArithOverflow]] { release(sink t); Fail::raise(ArithOverflow {}); }"
+        )
+            == INVALID
+    }
+    fn test_zero_runtime_footprint() -> bool {
+        let source = "ghost linear struct Ticket {} @proof fn release(sink t:Ticket){let Ticket {}=t;} fn main()->bool {ghost {let t=Ticket {};release(sink t);};true}";
+        match prepare(in source.as_bytes(), BUDGET) {
+            Preparation::CheckedExecutable(s) => {
+                exactly_runtime(in s.as_str())
+            },
+            _ => false,
+        }
+    }
+}
