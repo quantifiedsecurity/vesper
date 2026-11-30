@@ -1,0 +1,468 @@
+// Restricted lowering for a Boolean if-expression whose arms each produce a
+// literal and jump to one Boolean block parameter. All other shapes decline.
+// Root bindings must denote immutable Boolean inputs, as in place_bool.
+use @vesper/place-ir::{Program, BlockRow, Op, Lit, Tag, Term};
+use @vesper/check-data::names::Names;
+use self::{ATOM, NOT, AND, IMPLIES};
+
+const BLOCKS: u64 = 4;
+const YES_BLOCK: u64 = 1;
+const NO_BLOCK: u64 = 2;
+const JOIN_BLOCK: u64 = 3;
+const BRANCH_WORDS: u64 = 3;
+const JUMP_WORDS: u64 = 3;
+const CONSTANT_WORDS: u64 = 3;
+const HEADER_BASE: u64 = 4;
+const INCOMING_WORDS: u64 = 2;
+const JOIN_INCOMING: u64 = 2;
+const PARAM_VALUE_OFFSET: u64 = 2;
+const YES_OFFSET: u64 = 1;
+const NO_OFFSET: u64 = 2;
+const JUMP_VALUE_OFFSET: u64 = 2;
+const LITERAL_VALUE_OFFSET: u64 = 1;
+const LITERAL_HIGH_OFFSET: u64 = 2;
+
+fn range(start: u64, count: u64, limit: u64) -> bool {
+    match checked_add_u64(start, count) {
+        Option::Some(end) => end <= limit,
+        Option::None => false,
+    }
+}
+
+fn lookup(in keys: ChunkSeq[u64], in values: ChunkSeq[u64], key: u64) -> Option[u64] {
+    for i in 0..keys.len() {
+        if keys.try_get(i).unwrap_or(0) == key {
+            return values.try_get(i);
+        }
+    }
+    Option::None
+}
+
+// Validate token metadata and recover a sole block parameter if present.
+fn header(in p: Program, block: BlockRow, incoming: u64, params: u64) -> bool {
+    let size = wrapping_add(
+        wrapping_add(HEADER_BASE, wrapping_mul(incoming, INCOMING_WORDS)),
+        params
+    );
+    if block.hn != size
+        || !range(block.ha, size, p.ops.len())
+        || !range(block.ha, size, p.tags.len())
+        || p.tag(block.ha) != Tag::Raw
+        || p.tag(wrapping_add(block.ha, 1)) != Tag::Raw
+        || p.op(wrapping_add(block.ha, 1)) != incoming
+    {
+        return false;
+    }
+    for i in 0..incoming {
+        let at = wrapping_add(
+            wrapping_add(block.ha, INCOMING_WORDS),
+            wrapping_mul(i, INCOMING_WORDS)
+        );
+        if p.tag(at) != Tag::Block || p.op(at) >= BLOCKS || p.tag(wrapping_add(at, 1)) != Tag::Raw {
+            return false;
+        }
+    }
+    let out = wrapping_add(
+        wrapping_add(block.ha, INCOMING_WORDS),
+        wrapping_mul(incoming, INCOMING_WORDS)
+    );
+    if p.tag(out) != Tag::Raw
+        || p.tag(wrapping_add(out, 1)) != Tag::Raw
+        || p.op(wrapping_add(out, 1)) != params
+    {
+        return false;
+    }
+    if params == 1 && p.tag(wrapping_add(out, PARAM_VALUE_OFFSET)) != Tag::Value {
+        return false;
+    }
+    true
+}
+
+fn arm(in p: Program, block: BlockRow) -> Option[bool] {
+    if !header(in p, block, 1, 0)
+        || block.ic != 1
+        || !range(block.i0, 1, p.insts.len())
+        || block.term != Term::Jump
+        || block.tn != JUMP_WORDS
+        || !range(block.ta, block.tn, p.ops.len())
+        || !range(block.ta, block.tn, p.tags.len())
+        || p.tag(block.ta) != Tag::Block
+        || p.op(block.ta) != JOIN_BLOCK
+        || p.tag(wrapping_add(block.ta, 1)) != Tag::Raw
+        || p.op(wrapping_add(block.ta, 1)) != 1
+        || p.tag(wrapping_add(block.ta, JUMP_VALUE_OFFSET)) != Tag::Value
+    {
+        return Option::None;
+    }
+    let inst = p.inst(block.i0);
+    if inst.op != Op::Const
+        || inst.has_token != 0
+        || inst.fallible != 0
+        || inst.n != CONSTANT_WORDS
+        || !range(inst.a, inst.n, p.ops.len())
+        || !range(inst.a, inst.n, p.tags.len())
+        || p.op(wrapping_add(block.ta, JUMP_VALUE_OFFSET)) != widen_u64(inst.dest)
+        || p.tag(inst.a) != Tag::Raw
+        || p.op(inst.a) != Lit::Bool
+        || p.tag(wrapping_add(inst.a, LITERAL_VALUE_OFFSET)) != Tag::Raw
+        || p.tag(wrapping_add(inst.a, LITERAL_HIGH_OFFSET)) != Tag::Raw
+        || p.op(wrapping_add(inst.a, LITERAL_VALUE_OFFSET)) > 1
+        || p.op(wrapping_add(inst.a, LITERAL_HIGH_OFFSET)) != 0
+    {
+        return Option::None;
+    }
+    Option::Some(p.op(wrapping_add(inst.a, LITERAL_VALUE_OFFSET)) == 1)
+}
+
+pub fn check(
+    in p: Program,
+    function: u64,
+    in names: Names,
+    inout formula: self::recipe::Formula,
+    in root_names: ChunkSeq[u64],
+    in root_nodes: ChunkSeq[u64],
+    precondition: u64,
+    expected: u64,
+    budget: u64
+) -> u64 {
+    if function >= p.fn_count()
+        || precondition >= formula.tags.len()
+        || expected >= formula.tags.len()
+    {
+        return self::contract::INVALID;
+    }
+    let f = p.function(function);
+    if f.bc != BLOCKS || !range(f.b0, f.bc, p.blocks.len()) {
+        return self::contract::INVALID;
+    }
+    let initial = p.block(f.b0);
+    if !header(in p, initial, 0, 0)
+        || initial.term != Term::Branch
+        || initial.tn != BRANCH_WORDS
+        || !range(initial.ta, initial.tn, p.ops.len())
+        || !range(initial.ta, initial.tn, p.tags.len())
+        || p.tag(initial.ta) != Tag::Value
+        || p.tag(wrapping_add(initial.ta, YES_OFFSET)) != Tag::Block
+        || p.tag(wrapping_add(initial.ta, NO_OFFSET)) != Tag::Block
+        || p.op(wrapping_add(initial.ta, YES_OFFSET)) != YES_BLOCK
+        || p.op(wrapping_add(initial.ta, NO_OFFSET)) != NO_BLOCK
+    {
+        return self::contract::INVALID;
+    }
+    let yes = match arm(in p, p.block(wrapping_add(f.b0, YES_BLOCK))) {
+        Option::Some(value) => value,
+        Option::None => return self::contract::INVALID,
+    };
+    let no = match arm(in p, p.block(wrapping_add(f.b0, NO_BLOCK))) {
+        Option::Some(value) => value,
+        Option::None => return self::contract::INVALID,
+    };
+    let join = p.block(wrapping_add(f.b0, JOIN_BLOCK));
+    if !header(in p, join, JOIN_INCOMING, 1)
+        || join.ic != 0
+        || join.term != Term::Return
+        || join.tn != 1
+        || !range(join.ta, join.tn, p.ops.len())
+        || !range(join.ta, join.tn, p.tags.len())
+        || p.tag(join.ta) != Tag::Value
+    {
+        return self::contract::INVALID;
+    }
+    let parameter_offset = wrapping_add(HEADER_BASE, wrapping_mul(JOIN_INCOMING, INCOMING_WORDS));
+    let parameter = p.op(wrapping_add(join.ha, parameter_offset));
+    let first_arm = p.block(wrapping_add(f.b0, YES_BLOCK));
+    let second_arm = p.block(wrapping_add(f.b0, NO_BLOCK));
+    let first_dest = widen_u64(p.inst(first_arm.i0).dest);
+    let second_dest = widen_u64(p.inst(second_arm.i0).dest);
+    let join_first = p.op(wrapping_add(join.ha, INCOMING_WORDS));
+    let join_second = p.op(wrapping_add(join.ha, wrapping_mul(INCOMING_WORDS, JOIN_INCOMING)));
+    if p.op(join.ta) != parameter
+        || first_dest == second_dest
+        || first_dest == parameter
+        || second_dest == parameter
+        || p.op(wrapping_add(first_arm.ha, INCOMING_WORDS)) != 0
+        || p.op(wrapping_add(second_arm.ha, INCOMING_WORDS)) != 0
+        || !((join_first == YES_BLOCK && join_second == NO_BLOCK)
+            || (join_first == NO_BLOCK && join_second == YES_BLOCK))
+    {
+        return self::contract::INVALID;
+    }
+    let empty = ChunkSeq::new[u64]();
+    let mut entry = match self::place_bool::entry_with_roots(
+        in p,
+        function,
+        in names,
+        in formula,
+        in empty,
+        in empty,
+        in root_names,
+        in root_nodes
+    ) {
+        Option::Some(value) => value,
+        Option::None => return self::contract::INVALID,
+    };
+    let condition = match lookup(in entry.values, in entry.nodes, p.op(initial.ta)) {
+        Option::Some(value) => value,
+        Option::None => return self::contract::INVALID,
+    };
+    match lookup(in entry.values, in entry.nodes, parameter) {
+        Option::Some(value) => return self::contract::INVALID,
+        Option::None => {}
+    }
+    match lookup(in entry.values, in entry.nodes, first_dest) {
+        Option::Some(value) => return self::contract::INVALID,
+        Option::None => {}
+    }
+    match lookup(in entry.values, in entry.nodes, second_dest) {
+        Option::Some(value) => return self::contract::INVALID,
+        Option::None => {}
+    }
+    let atom = entry.formula.tags.len();
+    entry.formula.tags.push(ATOM);
+    entry.formula.a.push(0);
+    entry.formula.b.push(0);
+    let truth = entry.formula.tags.len();
+    entry.formula.tags.push(IMPLIES);
+    entry.formula.a.push(atom);
+    entry.formula.b.push(atom);
+    let falsity = entry.formula.tags.len();
+    entry.formula.tags.push(NOT);
+    entry.formula.a.push(truth);
+    entry.formula.b.push(0);
+    let actual = if yes == no {
+        if yes { truth } else { falsity }
+    } else if yes {
+        condition
+    } else {
+        let node = entry.formula.tags.len();
+        entry.formula.tags.push(NOT);
+        entry.formula.a.push(condition);
+        entry.formula.b.push(0);
+        node
+    };
+    let forward = entry.formula.tags.len();
+    entry.formula.tags.push(IMPLIES);
+    entry.formula.a.push(actual);
+    entry.formula.b.push(expected);
+    let backward = entry.formula.tags.len();
+    entry.formula.tags.push(IMPLIES);
+    entry.formula.a.push(expected);
+    entry.formula.b.push(actual);
+    let goal = entry.formula.tags.len();
+    entry.formula.tags.push(AND);
+    entry.formula.a.push(forward);
+    entry.formula.b.push(backward);
+    let result = self::contract::check(
+        in entry.formula.tags,
+        in entry.formula.a,
+        in entry.formula.b,
+        precondition,
+        goal,
+        budget
+    );
+    formula.tags = entry.formula.tags;
+    formula.a = entry.formula.a;
+    formula.b = entry.formula.b;
+    result
+}
+
+test {
+    use @vesper/place-ir::{program_new, FnRow, InstRow, PathRow};
+    use @vesper/check-data::names::names_new;
+    use self::recipe::{Formula, formula_new, atom};
+    use self::contract::{VERIFIED, REFUTED, INVALID};
+
+    fn arm_block(inout p: Program, id: u64, value: bool, dest: u32) {
+        let ha = p.ops.len();
+        p.put(id, Tag::Raw);
+        p.put(1, Tag::Raw);
+        p.put(0, Tag::Block);
+        p.put(0, Tag::Raw);
+        p.put(id, Tag::Raw);
+        p.put(0, Tag::Raw);
+        let operand = p.ops.len();
+        p.put(Lit::Bool, Tag::Raw);
+        p.put(if value { 1 } else { 0 }, Tag::Raw);
+        p.put(0, Tag::Raw);
+        let index = p.insts.len();
+        p.insts.push(InstRow {
+            dest: dest,
+            ty: 0,
+            s0: 0,
+            s1: 0,
+            has_token: 0,
+            tin: 0,
+            tout: 0,
+            fallible: 0,
+            op: Op::Const,
+            a: operand,
+            n: CONSTANT_WORDS
+        });
+        let ta = p.ops.len();
+        p.put(JOIN_BLOCK, Tag::Block);
+        p.put(1, Tag::Raw);
+        p.put(widen_u64(dest), Tag::Value);
+        p.blocks.push(BlockRow {
+            ha: ha,
+            hn: 6,
+            i0: index,
+            ic: 1,
+            term: Term::Jump,
+            ta: ta,
+            tn: JUMP_WORDS
+        });
+    }
+
+    fn fixture(inout names: Names, inout root: u64) -> Program {
+        let mut p = program_new();
+        root = widen_u64(names.intern(in "x".as_bytes()));
+        p.paths.push(PathRow { a: 0, n: 0 });
+        let ha = p.ops.len();
+        for i in 0..HEADER_BASE {
+            p.put(0, Tag::Raw);
+        }
+        let operand = p.ops.len();
+        p.put(root, Tag::Name);
+        p.put(0, Tag::Path);
+        p.put(2, Tag::Raw);
+        p.put(0, Tag::Raw);
+        p.insts.push(InstRow {
+            dest: 0,
+            ty: 0,
+            s0: 0,
+            s1: 0,
+            has_token: 1,
+            tin: 0,
+            tout: 0,
+            fallible: 0,
+            op: Op::Read,
+            a: operand,
+            n: 4
+        });
+        let ta = p.ops.len();
+        p.put(0, Tag::Value);
+        p.put(YES_BLOCK, Tag::Block);
+        p.put(NO_BLOCK, Tag::Block);
+        p.blocks.push(BlockRow {
+            ha: ha,
+            hn: HEADER_BASE,
+            i0: 0,
+            ic: 1,
+            term: Term::Branch,
+            ta: ta,
+            tn: BRANCH_WORDS
+        });
+        arm_block(inout p, YES_BLOCK, true, 2);
+        arm_block(inout p, NO_BLOCK, false, 3);
+        let join_header = p.ops.len();
+        p.put(JOIN_BLOCK, Tag::Raw);
+        p.put(2, Tag::Raw);
+        p.put(YES_BLOCK, Tag::Block);
+        p.put(YES_BLOCK, Tag::Raw);
+        p.put(NO_BLOCK, Tag::Block);
+        p.put(NO_BLOCK, Tag::Raw);
+        p.put(JOIN_BLOCK, Tag::Raw);
+        p.put(1, Tag::Raw);
+        p.put(1, Tag::Value);
+        let join_term = p.ops.len();
+        p.put(1, Tag::Value);
+        p.blocks.push(BlockRow {
+            ha: join_header,
+            hn: 9,
+            i0: 3,
+            ic: 0,
+            term: Term::Return,
+            ta: join_term,
+            tn: 1
+        });
+        let trailer = p.ops.len();
+        for i in 0..5 {
+            p.put(0, Tag::Raw);
+        }
+        p.fns.push(FnRow { name: 0, ha: 0, hn: 0, b0: 0, bc: BLOCKS, ta: trailer, tn: 5 });
+        p
+    }
+
+    fn proof_case(wrong: bool) -> bool {
+        let mut names = names_new();
+        let mut root: u64 = 0;
+        let p = fixture(inout names, inout root);
+        let mut formula = formula_new();
+        let x = match atom(inout formula) {
+            Option::Some(value) => value,
+            Option::None => return false
+        };
+        let truth = formula.tags.len();
+        formula.tags.push(IMPLIES);
+        formula.a.push(x);
+        formula.b.push(x);
+        let expected = if wrong { truth } else { x };
+        let mut roots = ChunkSeq::new[u64]();
+        let mut nodes = ChunkSeq::new[u64]();
+        roots.push(root);
+        nodes.push(x);
+        let status = check(
+            in p,
+            0,
+            in names,
+            inout formula,
+            in roots,
+            in nodes,
+            truth,
+            expected,
+            256
+        );
+        status == if wrong { REFUTED } else { VERIFIED }
+    }
+
+    fn test_diamond_verification() -> bool {
+        proof_case(false)
+    }
+    fn test_diamond_counterexample() -> bool {
+        proof_case(true)
+    }
+
+    fn test_reversed_arms() -> bool {
+        let mut names = names_new();
+        let mut root: u64 = 0;
+        let mut p = fixture(inout names, inout root);
+        let yes = p.inst(1);
+        let no = p.inst(2);
+        let ok = p.ops.try_set(wrapping_add(yes.a, LITERAL_VALUE_OFFSET), 0);
+        let ok = p.ops.try_set(wrapping_add(no.a, LITERAL_VALUE_OFFSET), 1);
+        let mut formula = formula_new();
+        let x = match atom(inout formula) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let not_x = formula.tags.len();
+        formula.tags.push(NOT);
+        formula.a.push(x);
+        formula.b.push(0);
+        let mut roots = ChunkSeq::new[u64]();
+        let mut nodes = ChunkSeq::new[u64]();
+        roots.push(root);
+        nodes.push(x);
+        check(in p, 0, in names, inout formula, in roots, in nodes, x, not_x, 256) == VERIFIED
+    }
+
+    fn test_rejects_bad_phi_edge() -> bool {
+        let mut names = names_new();
+        let mut root: u64 = 0;
+        let mut p = fixture(inout names, inout root);
+        let arm = p.block(YES_BLOCK);
+        let ok = p.ops.try_set(wrapping_add(arm.ta, JUMP_VALUE_OFFSET), 3);
+        let mut formula = formula_new();
+        let x = match atom(inout formula) {
+            Option::Some(value) => value,
+            Option::None => return false
+        };
+        let mut roots = ChunkSeq::new[u64]();
+        let mut nodes = ChunkSeq::new[u64]();
+        roots.push(root);
+        nodes.push(x);
+        let before = formula.tags.len();
+        check(in p, 0, in names, inout formula, in roots, in nodes, x, x, 128) == INVALID
+            && formula.tags.len() == before
+    }
+}

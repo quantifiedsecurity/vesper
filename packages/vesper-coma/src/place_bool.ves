@@ -5,6 +5,7 @@
 // closed. A returned node is a value, not a proof of a source contract.
 use @vesper/place-ir::{Program, Op, Lit, Tag, Term};
 use @vesper/check-data::names::Names;
+use @vesper/check-data::types::TyPass;
 use self::{ATOM, NOT, AND, OR, IMPLIES};
 use self::recipe::Formula;
 
@@ -17,6 +18,9 @@ const BINARY_WORDS: u64 = 3;
 const INPUT_OFFSET: u64 = 1;
 const SECOND_INPUT_OFFSET: u64 = 2;
 const PARAM_COUNT_OFFSET: u64 = 3;
+const READ_WORDS: u64 = 4;
+const READ_PASS_OFFSET: u64 = 2;
+const READ_PROJECTIONS_OFFSET: u64 = 3;
 
 fn at(in xs: ChunkSeq[u64], i: u64) -> u64 {
     xs.try_get(i).unwrap_or(0)
@@ -73,21 +77,25 @@ pub struct Entry {
     pub nodes: ChunkSeq[u64],
 }
 
-// Evaluate the entry block without mutating the caller's formula. This is a
-// building block for CFG lowering; callers must validate the terminator and
-// the rest of the function before treating the result as a program meaning.
-pub fn entry(
+// Evaluate the entry block without mutating the caller's formula. Root
+// bindings must denote immutable Boolean inputs. Callers must validate the
+// terminator and remaining blocks before treating this as a program meaning.
+pub fn entry_with_roots(
     in p: Program,
     function: u64,
     in names: Names,
     in formula: Formula,
     in input_values: ChunkSeq[u64],
-    in input_nodes: ChunkSeq[u64]
+    in input_nodes: ChunkSeq[u64],
+    in root_names: ChunkSeq[u64],
+    in root_nodes: ChunkSeq[u64]
 ) -> Option[Entry] {
     if function >= p.fn_count()
         || !valid_formula(in formula)
         || input_values.len() != input_nodes.len()
         || input_values.len() > MAX_INPUTS
+        || root_names.len() != root_nodes.len()
+        || root_names.len() > MAX_INPUTS
     {
         return Option::None;
     }
@@ -101,6 +109,16 @@ pub fn entry(
         }
         keys.push(key);
         nodes.push(node);
+    }
+    for i in 0..root_names.len() {
+        if at(in root_nodes, i) >= formula.tags.len() {
+            return Option::None;
+        }
+        for j in 0..i {
+            if at(in root_names, i) == at(in root_names, j) {
+                return Option::None;
+            }
+        }
     }
     let f = p.function(function);
     let end = match checked_add_u64(f.b0, f.bc) {
@@ -151,7 +169,8 @@ pub fn entry(
             Option::None => return Option::None,
         };
         if find(in keys, dest) != keys.len()
-            || inst.has_token != 0
+            || (inst.has_token != 0
+                && !(inst.op == Op::Read && inst.has_token == 1 && inst.tin == inst.tout))
             || inst.fallible != 0
             || operand_end > p.ops.len()
             || operand_end > p.tags.len()
@@ -176,6 +195,27 @@ pub fn entry(
             } else {
                 append(inout work, NOT, truth, 0)
             }
+        } else if inst.op == Op::Read {
+            if inst.n != READ_WORDS
+                || p.tag(inst.a) != Tag::Name
+                || p.tag(wrapping_add(inst.a, INPUT_OFFSET)) != Tag::Path
+                || p.tag(wrapping_add(inst.a, READ_PASS_OFFSET)) != Tag::Raw
+                || p.tag(wrapping_add(inst.a, READ_PROJECTIONS_OFFSET)) != Tag::Raw
+                || (p.op(wrapping_add(inst.a, READ_PASS_OFFSET)) != TyPass::In
+                    && p.op(wrapping_add(inst.a, READ_PASS_OFFSET)) != TyPass::Sink)
+                || p.op(wrapping_add(inst.a, READ_PROJECTIONS_OFFSET)) != 0
+            {
+                return Option::None;
+            }
+            let path = p.op(wrapping_add(inst.a, INPUT_OFFSET));
+            if path >= p.path_count() || p.path(path).n != 0 {
+                return Option::None;
+            }
+            let root = find(in root_names, p.op(inst.a));
+            if root == root_names.len() {
+                return Option::None;
+            }
+            at(in root_nodes, root)
         } else if inst.op == Op::Unary || inst.op == Op::Binary {
             let expected = if inst.op == Op::Unary {
                 UNARY_WORDS
@@ -235,6 +275,28 @@ pub fn entry(
         nodes.push(value);
     }
     Option::Some(Entry { formula: work, values: keys, nodes: nodes })
+}
+
+pub fn entry(
+    in p: Program,
+    function: u64,
+    in names: Names,
+    in formula: Formula,
+    in input_values: ChunkSeq[u64],
+    in input_nodes: ChunkSeq[u64]
+) -> Option[Entry] {
+    let roots = ChunkSeq::new[u64]();
+    let nodes = ChunkSeq::new[u64]();
+    entry_with_roots(
+        in p,
+        function,
+        in names,
+        in formula,
+        in input_values,
+        in input_nodes,
+        in roots,
+        in nodes
+    )
 }
 
 // The graph is updated only on success. Every destination must be fresh,
@@ -327,7 +389,7 @@ pub fn check_result(
 }
 
 test {
-    use @vesper/place-ir::{program_new, FnRow, BlockRow, InstRow};
+    use @vesper/place-ir::{program_new, FnRow, BlockRow, InstRow, PathRow};
     use @vesper/check-data::names::names_new;
     use self::recipe::{formula_new, atom};
     use self::discharge::{discharge, PROVED};
@@ -447,6 +509,71 @@ test {
         match lower(in p, 0, in names, inout formula, in inputs, in bindings) {
             Option::Some(value) => false,
             Option::None => formula.tags.len() == before
+        }
+    }
+
+    fn test_read_boolean_parameter_and_reject_projection() -> bool {
+        let mut names = names_new();
+        let mut p = fixture(inout names);
+        let root = names.intern(in "x".as_bytes());
+        p.paths.push(PathRow { a: 0, n: 0 });
+        let operand = p.ops.len();
+        p.put(widen_u64(root), Tag::Name);
+        p.put(0, Tag::Path);
+        p.put(TyPass::Sink, Tag::Raw);
+        p.put(0, Tag::Raw);
+        let mut inst = p.inst(0);
+        inst.op = Op::Read;
+        inst.a = operand;
+        inst.n = READ_WORDS;
+        inst.has_token = 1;
+        inst.tin = 0;
+        inst.tout = 0;
+        let ok = p.insts.try_set(0, inst);
+        let mut formula = formula_new();
+        let x = match atom(inout formula) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let mut inputs = ChunkSeq::new[u64]();
+        let mut nodes = ChunkSeq::new[u64]();
+        let mut roots = ChunkSeq::new[u64]();
+        let mut root_nodes = ChunkSeq::new[u64]();
+        inputs.push(1);
+        nodes.push(x);
+        roots.push(widen_u64(root));
+        root_nodes.push(x);
+        let entry = match entry_with_roots(
+            in p,
+            0,
+            in names,
+            in formula,
+            in inputs,
+            in nodes,
+            in roots,
+            in root_nodes
+        ) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        if entry.nodes.try_get(1).unwrap_or(1) != x {
+            return false;
+        }
+        let mut path = p.path(0);
+        path.n = 1;
+        let ok = p.paths.try_set(0, path);
+        match entry_with_roots(
+            in p,
+            0,
+            in names,
+            in formula,
+            in inputs,
+            in nodes,
+            in roots,
+            in root_nodes
+        ) {
+            Option::Some(value) => false,
+            Option::None => true,
         }
     }
 
