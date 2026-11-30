@@ -325,6 +325,7 @@ fn comparison(inout p: Parser, in src: Slice[u8], inout w: WordGraph) -> Option[
     }
 }
 pub copy struct Goal {
+    failure: u64,
     wire: u64,
     // Sufficient on every path, even if this goal is path guarded.
     unconditional_wire: u64,
@@ -358,7 +359,7 @@ pub fn verify(
         Option::None => return (name, invalid),
     };
     let first = input_bit(0);
-    let falsity = match conjunction(inout g, first, opposite(first)) {
+    let mut falsity = match conjunction(inout g, first, opposite(first)) {
         Option::Some(v) => v,
         Option::None => return (name, invalid),
     };
@@ -372,6 +373,7 @@ pub fn verify(
     let mut after_body = p.pos;
     let mut end_byte = p.last_end;
     let mut goals = ChunkSeq::new[Goal]();
+    let mut returns = opposite(falsity);
     if !proof {
         let overflow_effect = take_word(inout p, in src, in EFFECT_ROW);
         if overflow_effect {
@@ -397,6 +399,9 @@ pub fn verify(
         }
         let mut depth: u64 = 1;
         let mut mutable_bindings = ChunkSeq::new[u64]();
+        let mut spec = self::word_loop::absent();
+        let mut symbols = ChunkSeq::new[u32]();
+        let mut ambiguous = false;
         while depth != 0 {
             if kind(in p) == k_eof() {
                 return (name, invalid);
@@ -407,14 +412,54 @@ pub fn verify(
             if kind(in p) == k_r_brace() {
                 depth = wrapping_sub(depth, 1);
             }
+            if self::boolean_contract::spells(in p, in src, in self::word_loop::LOOP_WORD) {
+                if mutable_bindings.len() == 0 || spec.invariants.len() != 0 {
+                    return (name, invalid);
+                }
+                spec = match self::word_loop::parse(inout p, in src, in symbols, inout erased) {
+                    Option::Some(v) => v,
+                    Option::None => return (name, invalid),
+                };
+                continue;
+            }
             if kind(in p) == @vesper/front::kinds::k_let() {
                 advance(inout p);
                 if take_word(inout p, in src, in "mut") && kind(in p) == k_lower() {
+                    let symbol = token_sym(in p.tokens, p.pos);
+                    for known in symbols {
+                        if known == symbol {
+                            ambiguous = true;
+                        }
+                    }
+                    for param in p.params {
+                        if param == symbol {
+                            ambiguous = true;
+                        }
+                    }
+                    if spec.invariants.len() != 0 {
+                        ambiguous = true;
+                    }
+                    symbols.push(symbol);
                     mutable_bindings.push(w32(in p.tokens.start, p.pos));
                 }
                 continue;
             }
             advance(inout p);
+        }
+        if spec.invariants.len() != 0 {
+            let inputs = wrapping_add(bits, wrapping_mul(width, symbols.len()));
+            if ambiguous || inputs > MAX_WORD_INPUT_BITS {
+                return (name, invalid);
+            }
+            w.g = match new(inputs) {
+                Option::Some(v) => v,
+                Option::None => return (name, invalid),
+            };
+            falsity = match conjunction(inout w.g, first, opposite(first)) {
+                Option::Some(v) => v,
+                Option::None => return (name, invalid),
+            };
+            w.falsity = falsity;
         }
         end_byte = p.last_end;
         after_body = p.pos;
@@ -438,6 +483,8 @@ pub fn verify(
             function_start,
             overflow_effect,
             sink mutable_bindings,
+            sink spec,
+            inout returns,
             inout goals
         ) {
             Option::Some(v) => v,
@@ -468,7 +515,15 @@ pub fn verify(
             };
             if post {
                 goals.push(Goal {
-                    wire: wire,
+                    failure: REFUTED,
+                    wire: if returns == opposite(falsity) {
+                        wire
+                    } else {
+                        match conjunction(inout w.g, returns, opposite(wire)) {
+                            Option::Some(v) => opposite(v),
+                            Option::None => return (name, invalid),
+                        }
+                    },
                     unconditional_wire: wire,
                     start: start,
                     end: p.last_end
@@ -526,7 +581,7 @@ pub fn verify(
             return (
                 name,
                 Report {
-                    status: if result == SAT { REFUTED } else { UNKNOWN },
+                    status: if result == SAT { goal.failure } else { UNKNOWN },
                     start: goal.start,
                     end: goal.end
                 }

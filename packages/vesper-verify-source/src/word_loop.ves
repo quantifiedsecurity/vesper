@@ -1,0 +1,259 @@
+// Each descriptor belongs to the while instruction at the original byte offset.
+// Its mutable operand is resolved against the checked Bind by declaration span.
+use self::boolean_contract::{Parser, advance, kind, take, take_word, spells};
+use @vesper/front::kinds::{
+    k_minus, k_dot, k_l_paren, k_r_paren, k_and, k_lower, k_int, k_eof, k_l_brace, k_le, k_lt, k_ge,
+    k_gt, k_eq_eq, k_ne
+};
+use @vesper/front::lex::{token_sym, token_end};
+use @vesper/front::util::w32;
+use @vesper/front::parse::integer_word;
+use @vesper/sundance::bitvec::Builder;
+use @vesper/sundance::word_proof::{input_bit, opposite, predicate, combine, Operator};
+
+pub const LOOP_WORD: Str = "while";
+const INVARIANT: Str = "invariant";
+const DECREASES: Str = "decreases";
+pub copy enum Source {
+    MutableWord,
+    FormalWord,
+    Natural
+}
+pub copy struct Operand {
+    pub from: Source,
+    pub n: u64
+}
+pub copy struct Clause {
+    pub a: Operand,
+    pub b: Operand,
+    pub op: u8,
+    pub start: u64,
+    pub end: u64
+}
+pub struct Spec {
+    pub header: u64,
+    pub invariants: ChunkSeq[Clause],
+    pub rank: Operand,
+    pub subtrahend: Option[Operand],
+    pub rank_start: u64,
+    pub rank_end: u64
+}
+
+pub fn absent() -> Spec {
+    Spec {
+        header: 0,
+        invariants: ChunkSeq::new[Clause](),
+        rank: Operand { from: Source::Natural, n: 0 },
+        subtrahend: Option::None,
+        rank_start: 0,
+        rank_end: 0
+    }
+}
+fn operand(inout p: Parser, in src: Slice[u8], in symbols: ChunkSeq[u32]) -> Option[Operand] {
+    if kind(in p) == k_int() {
+        let (ok, n) = integer_word(
+            in src,
+            w32(in p.tokens.start, p.pos),
+            token_end(in p.tokens, p.pos)
+        );
+        if !ok {
+            return Option::None;
+        }
+        advance(inout p);
+        return Option::Some(Operand { from: Source::Natural, n: n });
+    }
+    if kind(in p) != k_lower() {
+        return Option::None;
+    }
+    let name = token_sym(in p.tokens, p.pos);
+    advance(inout p);
+    if take(inout p, k_dot())
+        && !(take_word(inout p, in src, in "view")
+            && take(inout p, k_l_paren())
+            && take(inout p, k_r_paren()))
+    {
+        return Option::None;
+    }
+    for i in 0..symbols.len() {
+        if symbols.try_get(i) == Option::Some(name) {
+            return Option::Some(Operand { from: Source::MutableWord, n: i });
+        }
+    }
+    for i in 0..p.params.len() {
+        if p.params.try_get(i) == Option::Some(name) {
+            return Option::Some(Operand { from: Source::FormalWord, n: i });
+        }
+    }
+    Option::None
+}
+pub fn parse(
+    inout p: Parser,
+    in src: Slice[u8],
+    in symbols: ChunkSeq[u32],
+    inout erased: ChunkSeq[u8]
+) -> Option[Spec] {
+    let header = w32(in p.tokens.start, p.pos);
+    advance(inout p);
+    while spells(in p, in src, in INVARIANT) == false {
+        if kind(in p) == k_l_brace() || kind(in p) == k_eof() {
+            return Option::None;
+        }
+        advance(inout p);
+    }
+    let start = w32(in p.tokens.start, p.pos);
+    let mut invariants = ChunkSeq::new[Clause]();
+    while spells(in p, in src, in INVARIANT) || kind(in p) == k_and() {
+        let clause = w32(in p.tokens.start, p.pos);
+        advance(inout p);
+        let a = match operand(inout p, in src, in symbols) {
+            Option::Some(v) => v,
+            Option::None => return Option::None,
+        };
+        let op = kind(in p);
+        if op != k_le()
+            && op != k_lt()
+            && op != k_ge()
+            && op != k_gt()
+            && op != k_eq_eq()
+            && op != k_ne()
+        {
+            return Option::None;
+        }
+        advance(inout p);
+        let b = match operand(inout p, in src, in symbols) {
+            Option::Some(v) => v,
+            Option::None => return Option::None,
+        };
+        invariants.push(Clause { a: a, b: b, op: op, start: clause, end: p.last_end });
+    }
+    let rank_start = w32(in p.tokens.start, p.pos);
+    if !take_word(inout p, in src, in DECREASES) {
+        return Option::None;
+    }
+    let rank = match operand(inout p, in src, in symbols) {
+        Option::Some(v) => v,
+        Option::None => return Option::None,
+    };
+    let subtrahend = if take(inout p, k_minus()) {
+        match operand(inout p, in src, in symbols) {
+            Option::Some(v) => Option::Some(v),
+            Option::None => return Option::None,
+        }
+    } else {
+        Option::None
+    };
+    if kind(in p) != k_l_brace() {
+        return Option::None;
+    }
+    self::boolean_contract::erase_span(inout erased, start, p.last_end);
+    Option::Some(Spec {
+        header: header,
+        invariants: invariants,
+        rank: rank,
+        subtrahend: subtrahend,
+        rank_start: rank_start,
+        rank_end: p.last_end
+    })
+}
+pub fn word(
+    operand: Operand,
+    in current: ChunkSeq[u64],
+    width: u64,
+    zero: u64
+) -> Option[ChunkSeq[u64]] {
+    let mut bits = ChunkSeq::new[u64]();
+    let mut value = operand.n;
+    for bit in 0..width {
+        let wire = match operand.from {
+            Source::FormalWord => input_bit(wrapping_add(wrapping_mul(operand.n, width), bit)),
+            Source::MutableWord =>
+                match current.try_get(wrapping_add(wrapping_mul(operand.n, width), bit))
+            {
+                Option::Some(v) => v,
+                Option::None => return Option::None,
+            },
+            Source::Natural => if value & 1 == 0 { zero } else { opposite(zero) },
+        };
+        bits.push(wire);
+        value = wrapping_shr_u64(value, 1);
+    }
+    if operand.from == Source::Natural && value != 0 {
+        return Option::None;
+    }
+    Option::Some(bits)
+}
+pub fn invariant(
+    inout g: Builder,
+    c: Clause,
+    in current: ChunkSeq[u64],
+    width: u64,
+    zero: u64
+) -> Option[u64] {
+    let a = match word(c.a, in current, width, zero) {
+        Option::Some(v) => v,
+        Option::None => return Option::None,
+    };
+    let b = match word(c.b, in current, width, zero) {
+        Option::Some(v) => v,
+        Option::None => return Option::None,
+    };
+    let wire = if c.op == k_gt() || c.op == k_le() {
+        predicate(inout g, in b, in a, true)
+    } else {
+        predicate(inout g, in a, in b, c.op != k_ne() && c.op != k_eq_eq())
+    };
+    match wire {
+        Option::Some(v) =>
+            Option::Some(
+                if c.op == k_ge() || c.op == k_le() || c.op == k_ne() {
+                    opposite(v)
+                } else {
+                    v
+                }
+            ),
+        Option::None => Option::None,
+    }
+}
+
+pub struct Rank {
+    pub bits: ChunkSeq[u64],
+    pub negative: u64
+}
+pub fn measure(
+    inout g: Builder,
+    in spec: Spec,
+    in current: ChunkSeq[u64],
+    width: u64,
+    zero: u64
+) -> Option[Rank] {
+    let a = match word(spec.rank, in current, width, zero) {
+        Option::Some(v) => v,
+        Option::None => return Option::None,
+    };
+    let term = match spec.subtrahend {
+        Option::Some(v) => v,
+        Option::None => return Option::Some(Rank { bits: a, negative: zero }),
+    };
+    let b = match word(term, in current, width, zero) {
+        Option::Some(v) => v,
+        Option::None => return Option::None,
+    };
+    let mut is_zero = true;
+    for bit in b {
+        if bit != zero {
+            is_zero = false;
+            break;
+        }
+    }
+    if is_zero {
+        return Option::Some(Rank { bits: a, negative: zero });
+    }
+    let negative = match predicate(inout g, in a, in b, true) {
+        Option::Some(v) => v,
+        Option::None => return Option::None,
+    };
+    match combine(inout g, in a, in b, Operator::WordSub) {
+        Option::Some(v) => Option::Some(Rank { bits: v, negative: negative }),
+        Option::None => Option::None,
+    }
+}
