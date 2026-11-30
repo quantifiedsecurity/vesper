@@ -541,10 +541,11 @@ fn stage2_checks_independent_projection_modes() {
 copy struct Limit { maximum: u64 }
 copy struct Budget { work: u64, cap: Limit }
 fn take(sink cap: Limit) -> u64 { cap.maximum }
+fn take_cap(sink budget.cap: Budget) -> u64 { take(budget.cap) }
 fn observe[T: copy](sink value: T) -> T { value }
 fn read(budget.cap: Budget) -> u64 {
     let _ = observe(budget.cap.maximum);
-    take(budget.cap)
+    take_cap(sink budget)
 }
 fn advance(budget.{inout work, cap}: Budget, same_cap: Limit) -> u64 {
     budget.work = budget.work +% 1;
@@ -588,12 +589,20 @@ fn main() -> u64 {
     illegal(inout p);
     p.cap
 }"#;
+        let moved = r#"struct Budget { cap: ChunkSeq[u64] }
+fn take(sink p.cap: Budget) -> u64 { let moved = p.cap; moved.len() }
+fn read(p.cap: Budget) -> u64 { take(sink p) }
+fn main() -> u64 {
+    let p = Budget { cap: ChunkSeq[u64]::new() };
+    read(p)
+}"#;
         for (name, invalid, code) in [
             ("shared-write", write.as_str(), "E0307"),
             ("exclusive-overlap", overlap.as_str(), "E0301"),
             ("shared-method", method, "E0307"),
             ("shared-indirect", indirect, "E0307"),
             ("shared-erased-param", erased, "E0307"),
+            ("shared-move", moved, "E0305"),
         ] {
             let error = build(&compiler, &dir, name, invalid).unwrap_err();
             assert!(error.contains(code), "{name}: {error}");
