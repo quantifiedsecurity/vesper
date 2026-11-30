@@ -28,6 +28,9 @@ through `@vesper/cranelift`, in the sub-package `runtime/`
 differential is
 `crates/vesper-codegen-swap-test/tests/self_host_freestanding_runtime.rs`
 (the shim's crate graph keeps it out of the root package's tests).
+The runtime request accepts an optional little-endian word after the trap
+entries. A value of `1` requests formatted Cranelift IR. The length-prefixed
+CLIF field in the response is empty by default.
 
 Not yet ported: the floating-point check and Silicon's stack and interrupt
 analysis (`checks.rs`, which read Cranelift `ir::Function`s), the entry's

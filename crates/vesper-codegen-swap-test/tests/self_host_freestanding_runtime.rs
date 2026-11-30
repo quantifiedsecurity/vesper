@@ -27,6 +27,7 @@ use vesper::{check, parser};
 use vesper_codegen_swap_test::foreign_package;
 
 const PACKAGE: &str = "packages/vesper-codegen-freestanding/runtime";
+const REQUEST_CLIF: u64 = 1;
 const CHECKED_SUM: &str = include_str!("../../../tests/fixtures/freestanding/checked_sum.ves");
 const ABORT: &str = include_str!("../../../tests/fixtures/freestanding/abort.ves");
 
@@ -197,8 +198,12 @@ fn request(spec: &runtime::RuntimeSpec) -> Vec<u8> {
     r.0
 }
 
-fn vesper_runtime(spec: &runtime::RuntimeSpec) -> Result<Built, String> {
-    let out = call(&request(spec));
+fn vesper_runtime(spec: &runtime::RuntimeSpec, emit_clif: bool) -> Result<Built, String> {
+    let mut request = request(spec);
+    if emit_clif {
+        request.extend_from_slice(&REQUEST_CLIF.to_le_bytes());
+    }
+    let out = call(&request);
     let mut w = Words { b: &out, at: 0 };
     if w.word() != 0 {
         return Err(w.string());
@@ -289,7 +294,7 @@ fn rust_runtime(spec: &runtime::RuntimeSpec) -> Result<Built, String> {
 
 fn compare(label: &str, spec: &runtime::RuntimeSpec) {
     let rust = rust_runtime(spec).unwrap_or_else(|e| panic!("{label}: Rust: {e}"));
-    let mut vesper = vesper_runtime(spec).unwrap_or_else(|e| panic!("{label}: Vesper: {e}"));
+    let mut vesper = vesper_runtime(spec, true).unwrap_or_else(|e| panic!("{label}: Vesper: {e}"));
     vesper.clif = silicon_names(&vesper.clif, spec.entry_func_id);
     if rust.clif != vesper.clif {
         let first = rust
@@ -311,6 +316,10 @@ fn compare(label: &str, spec: &runtime::RuntimeSpec) {
         rust.object.len(),
         vesper.object.len()
     );
+    vesper.clif.clear();
+    let default = vesper_runtime(spec, false).unwrap_or_else(|e| panic!("{label}: Vesper: {e}"));
+    assert!(default.clif.is_empty(), "{label}: CLIF requires opt-in");
+    assert!(default == vesper, "{label}: CLIF mode changed the runtime");
 }
 
 fn spec(
@@ -512,10 +521,14 @@ fn image_runtimes_are_byte_identical() {
 
 #[test]
 fn malformed_request_is_an_error() {
-    let out = call(&[1, 2, 3]);
-    let mut w = Words { b: &out, at: 0 };
-    assert_eq!(w.word(), 1);
-    assert_eq!(w.string(), "malformed runtime request");
+    let mut truncated_flags = request(&matrix()[0].1);
+    truncated_flags.push(REQUEST_CLIF as u8);
+    for input in [&[1, 2, 3][..], &truncated_flags] {
+        let out = call(input);
+        let mut w = Words { b: &out, at: 0 };
+        assert_eq!(w.word(), 1);
+        assert_eq!(w.string(), "malformed runtime request");
+    }
 }
 
 /// Rust `runtime::build` against the Vesper emission over the matrix,

@@ -53,6 +53,7 @@ const KIND_BOOL: u64 = 2;
 const UART_NS16550: u64 = 0;
 // Targets: 0 is riscv64imac, 1 is aarch64.
 const TARGET_RISCV: u64 = 0;
+const REQUEST_CLIF: u64 = 1;
 
 // ---------------------------------------------------------------------------
 // Requests and results.
@@ -960,16 +961,22 @@ fn isa_flags(target: u64) -> ChunkSeq[u8] {
     flags
 }
 
-// `runtime::build`. Result: status 0, the object, the CLIF text, the
+// `runtime::build`. Result: status 0, the object, optional CLIF text, the
 // function count and per function its symbol and `(offset, code)` trap
 // pairs, then Silicon's names of main, trap and exit; or status 1 and the
 // error.
 pub fn freestanding_runtime(in req: Slice[u8]) -> ChunkSeq[u8] eff [Ffi[Cranelift]] {
     let mut cursor = Reader { pos: 0, bad: false };
     let spec = read_spec(in req, inout cursor);
+    let request_flags = if cursor.pos < req.len() {
+        cursor.word(in req)
+    } else {
+        0
+    };
     if cursor.bad {
         return failure(in "malformed runtime request".as_bytes());
     }
+    let emit_clif = request_flags == REQUEST_CLIF;
     let triple = if spec.target == TARGET_RISCV {
         "riscv64"
     } else {
@@ -987,7 +994,9 @@ pub fn freestanding_runtime(in req: Slice[u8]) -> ChunkSeq[u8] eff [Ffi[Cranelif
             return failure(in message.as_slice());
         }
     };
-    module_keep_clif(inout module, true);
+    if emit_clif {
+        module_keep_clif(inout module, true);
+    }
     let mut traps: ChunkSeq[u8] = ChunkSeq::new[u8]();
     if !emit(inout module, in req, in spec, inout traps) {
         let message = module_error_text(in module);
@@ -997,7 +1006,11 @@ pub fn freestanding_runtime(in req: Slice[u8]) -> ChunkSeq[u8] eff [Ffi[Cranelif
         }
         return failure(in message.as_slice());
     }
-    let clif = module_clif(in module);
+    let clif = if emit_clif {
+        module_clif(in module)
+    } else {
+        ChunkSeq::new[u8]()
+    };
     let object = match module_finish(module) {
         Option::Some(product) => object_bytes(product),
         Option::None => {
