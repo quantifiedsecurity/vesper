@@ -407,12 +407,12 @@ fn main() -> i64 eff [Ffi[StdProcess]] {
     more.push(os_text(in "three"));
     let mut command = cmd"/usr/bin/printf '<%s>' {value} --label={value} *{more.as_slice()} '' {{tag}} {count}";
     stdio(inout command, stdout_stream(), capture());
-    match spawn(command) {
+    match spawn(sink command) {
         Result::Ok(child) => {
             let mut child = child;
             let _ = wait(inout child);
             let bytes = stdout(in child);
-            release(child);
+            release(sink child);
             match String::from_utf8(in bytes.as_slice()) {
                 Option::Some(text) => {
                     if text == "<;two words|><--label=;two words|><one two><three><><{tag}><7>" {
@@ -528,7 +528,7 @@ fn main() -> i64 eff [Ffi[StdProcess]] {
     }
 
     let fails = cmd"/usr/bin/false" | cmd"/usr/bin/sleep 30";
-    match run_checked_timeout(fails, Option::Some(1000)) {
+    match run_checked_timeout(sink fails, Option::Some(1000)) {
         Result::Err(PipelineError::PipelineStageFailed(stage, status)) => {
             if stage != 0 || status.code != 1 { return 11; }
         },
@@ -537,14 +537,14 @@ fn main() -> i64 eff [Ffi[StdProcess]] {
 
     let mut missing = pipeline(cmd"/vesper-no-such-pipeline-executable");
     pipe_append(inout missing, cmd"/usr/bin/sleep 30");
-    match run_checked(missing) {
+    match run_checked(sink missing) {
         Result::Err(PipelineError::PipelineSpawnFailed(stage, _)) => { if stage != 0 { return 13; } },
         _ => return 14,
     }
 
     let mut times_out = pipeline(cmd"/usr/bin/sleep 30");
     pipe_append(inout times_out, cmd"/usr/bin/cat");
-    match run_checked_timeout(times_out, Option::Some(20)) {
+    match run_checked_timeout(sink times_out, Option::Some(20)) {
         Result::Err(PipelineError::PipelineTimedOut) => 0,
         _ => 15,
     }
