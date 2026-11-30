@@ -203,6 +203,8 @@ The cycle-budget parser regression selected the maximum among four complete sing
 
 `aspect ci verify-anvil-service-gate` extracts the Vesper service gate used by the runner and checks four theorems with Lean 4.35.0. They cover service readiness, missing services in CI under either local policy, and the two developer outcomes. The hosted Anvil workflow checks the gate before its OCI regression. The capability-projection and host lease correspondence proofs remain open. This Chapter 26 validation update is flagged for manuscript owner review.
 
+`aspect ci verify-anvil-capability-bytes` checks the extracted comparator that Anvil uses to match published capability names. The Lean model accepts only identical byte arrays and accepts identical arrays with sufficient fuel, for lengths that fit in 64 bits. The Vesper comparator splits ranges to bound native recursion depth. The hosted Anvil workflow checks both theorems. The proof covers byte equality. The published capability projection and the full set check still need correspondence proofs. This Chapter 26 validation update is flagged for manuscript owner review.
+
 ## Tempest insertion: 28 November 2026
 
 Chapter 25 adds Tempest to Part IV, including the Nightmare Mode storage model in Section 25.6. The original code listings and anchors remain in place. Typst 0.15.1 produced a 265-page PDF with 43 chapters, 329 bookmarks, 670 links, and 182 preserved code blocks. The verifier reported no layout errors. The HTML reference and all 45 guide pages also generated successfully with existing guide URLs and PDF destinations preserved.
