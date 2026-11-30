@@ -535,6 +535,8 @@ fn cli() -> Result<(), String> {
         return Err(format!("{} semantic error(s)", checked.diagnostics.len()));
     }
     if lib.enabled || lib.any_option() {
+        // Export checks its own module with the native ABI directives.
+        drop(checked);
         // Exports are the root module's `pub` functions. Items of package
         // submodules and dependencies are renamed (`SourceMap::qualified`)
         // and stay internal for now. The module is compiled again by the
