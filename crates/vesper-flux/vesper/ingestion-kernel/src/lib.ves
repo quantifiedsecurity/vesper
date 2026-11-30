@@ -1,0 +1,245 @@
+use self::kernels::{FluxFrontierError, FluxZSetError, frontier_advance, consolidate_core};
+
+const FRONTIER_SLOT: u64 = 0;
+const LIVE_HOLD: u8 = 1;
+const INITIAL_GENERATION: u64 = 1;
+
+// A ticket owns its single-partition table, binding operations to the source.
+pub linear struct FrontierTicket {
+    partition: u32,
+    watermark: i64,
+    generations: ChunkSeq[u64],
+    holds: ChunkSeq[i64],
+    live: ChunkSeq[u8],
+}
+
+pub linear struct FrontierRejection {
+    pub reason: FluxFrontierError,
+    pub ticket: FrontierTicket,
+}
+
+pub copy struct IngestionLimits {
+    pub max_columns: u64,
+    pub max_entries: u64,
+    pub max_rows: u64,
+}
+
+pub copy enum IngestionError {
+    FluxIngestionPartitionMismatch,
+    FluxIngestionInvalidShape,
+    FluxIngestionLateEvent,
+    FluxIngestionZSetError(FluxZSetError),
+}
+
+pub fn begin_ingestion(partition: u32, watermark: i64) -> FrontierTicket {
+    let mut generations = ChunkSeq::new[u64]();
+    generations.push(INITIAL_GENERATION);
+    let mut holds = ChunkSeq::new[i64]();
+    holds.push(watermark);
+    let mut live = ChunkSeq::new[u8]();
+    live.push(LIVE_HOLD);
+    FrontierTicket {
+        partition: partition,
+        watermark: watermark,
+        generations: generations,
+        holds: holds,
+        live: live,
+    }
+}
+
+pub fn partition(in ticket: FrontierTicket) -> u32 {
+    ticket.partition
+}
+
+pub fn watermark(in ticket: FrontierTicket) -> i64 {
+    ticket.watermark
+}
+
+pub fn advance_watermark(
+    sink ticket: FrontierTicket,
+    next: i64
+) -> Result[FrontierTicket, FrontierRejection] {
+    let mut current = ticket;
+    let generation = current.generations.try_get(FRONTIER_SLOT).unwrap_or(0);
+    let timestamp = current.watermark;
+    let advanced: Result[u64, FluxFrontierError] = handle Fail[FluxFrontierError] in {
+        frontier_advance(
+            inout current.generations,
+            inout current.holds,
+            in current.live,
+            inout current.watermark,
+            FRONTIER_SLOT,
+            generation,
+            timestamp,
+            next
+        )
+    } with {
+        return value => Result::Ok(value),
+        raise(error, _) => Result::Err(error),
+    };
+    match advanced {
+        Result::Ok(_) => Result::Ok(current),
+        Result::Err(reason) => Result::Err(FrontierRejection { reason: reason, ticket: current }),
+    }
+}
+
+// Discharge the local hold and return its final watermark.
+pub fn retire_frontier(sink ticket: FrontierTicket) -> i64 {
+    let FrontierTicket { partition: _, watermark, generations: _, holds: _, live: _ } = ticket;
+    watermark
+}
+
+// Each input entry starts with event time, followed by any projected data
+// columns and then its signed multiplicity. Width includes the event time.
+// The output is a canonical Flux Z-set. Borrowing the ticket leaves progress
+// unchanged so the caller can advance only after accepting the output.
+pub fn ingest_batch(
+    in ticket: FrontierTicket,
+    partition: u32,
+    width: u64,
+    in cells: Slice[i64],
+    limits: IngestionLimits,
+    inout budget: u64
+) -> Result[ChunkSeq[i64], IngestionError] {
+    if partition != ticket.partition {
+        return Result::Err(IngestionError::FluxIngestionPartitionMismatch);
+    }
+    let stride = wrapping_add(width, 1);
+    if width == 0 || stride == 0 {
+        return Result::Err(IngestionError::FluxIngestionInvalidShape);
+    }
+    if width > limits.max_columns {
+        return Result::Err(IngestionError::FluxIngestionZSetError(FluxZSetError::FluxZSetColumns));
+    }
+    let row_count = handle Fail[RuntimeError] in {
+        cells.len() / stride
+    } with {
+        return value => Option::Some(value),
+        raise(_, _) => Option::None,
+    };
+    let entries = match row_count {
+        Option::Some(value) => value,
+        Option::None => return Result::Err(IngestionError::FluxIngestionInvalidShape),
+    };
+    if wrapping_mul(entries, stride) != cells.len() {
+        return Result::Err(IngestionError::FluxIngestionInvalidShape);
+    }
+    if entries > limits.max_entries {
+        return Result::Err(IngestionError::FluxIngestionZSetError(
+            FluxZSetError::FluxZSetInputEntries
+        ));
+    }
+    // The kernel charges one unit per input cell. Reject oversized input
+    // before scanning event times or allocating its sort order.
+    if cells.len() > budget {
+        return Result::Err(IngestionError::FluxIngestionZSetError(FluxZSetError::FluxZSetWork));
+    }
+    for index in 0..entries {
+        match cells.try_get(wrapping_mul(index, stride)) {
+            Option::Some(time) if time >= ticket.watermark => (),
+            Option::Some(_) => return Result::Err(IngestionError::FluxIngestionLateEvent),
+            Option::None => return Result::Err(IngestionError::FluxIngestionInvalidShape),
+        };
+    }
+    handle Fail[FluxZSetError] in {
+        consolidate_core(width, in cells, entries, stride, limits.max_rows, inout budget)
+    } with {
+        return value => Result::Ok(value),
+        raise(error, _) => Result::Err(IngestionError::FluxIngestionZSetError(error)),
+    }
+}
+
+test {
+    fn test_ingestion_consolidates_each_timestamp_separately() -> bool {
+        let ticket = begin_ingestion(2, 10);
+        let fixture = [12i64, 7, 1, 10, 7, 1, 11, 9, 2, 11, 9, -2];
+        let mut cells = ChunkSeq::new[i64]();
+        for value in fixture {
+            cells.push(value);
+        }
+        let limits = IngestionLimits { max_columns: 2, max_entries: 4, max_rows: 3 };
+        let mut budget: u64 = 12;
+        let result = ingest_batch(in ticket, 2, 2, in cells.as_slice(), limits, inout budget);
+        let bound = retire_frontier(sink ticket);
+        match result {
+            Result::Ok(output) =>
+                output.len() == 6
+                    && output.try_get(0) == Option::Some(10)
+                    && output.try_get(1) == Option::Some(7)
+                    && output.try_get(2) == Option::Some(1)
+                    && output.try_get(3) == Option::Some(12)
+                    && output.try_get(4) == Option::Some(7)
+                    && output.try_get(5) == Option::Some(1)
+                    && budget == 0
+                    && bound == 10,
+            Result::Err(_) => false,
+        }
+    }
+
+    fn test_late_or_foreign_input_keeps_budget_and_ticket() -> bool {
+        let ticket = begin_ingestion(3, 10);
+        let mut cells = ChunkSeq::new[i64]();
+        cells.push(9);
+        cells.push(1);
+        let limits = IngestionLimits { max_columns: 1, max_entries: 1, max_rows: 1 };
+        let mut budget: u64 = 2;
+        let foreign = ingest_batch(in ticket, 4, 1, in cells.as_slice(), limits, inout budget);
+        let late = ingest_batch(in ticket, 3, 1, in cells.as_slice(), limits, inout budget);
+        let bound = retire_frontier(sink ticket);
+        let wrong_partition = match foreign {
+            Result::Err(IngestionError::FluxIngestionPartitionMismatch) => true,
+            _ => false,
+        };
+        let too_old = match late {
+            Result::Err(IngestionError::FluxIngestionLateEvent) => true,
+            _ => false,
+        };
+        wrong_partition && too_old && budget == 2 && bound == 10
+    }
+
+    fn test_regression_returns_the_live_frontier() -> bool {
+        let ticket = begin_ingestion(2, 10);
+        match advance_watermark(sink ticket, 9) {
+            Result::Ok(impossible) => {
+                let _bound = retire_frontier(sink impossible);
+                false
+            },
+            Result::Err(rejected) => {
+                let FrontierRejection { reason, ticket } = rejected;
+                let same = reason == FluxFrontierError::FluxFrontierRegression
+                    && partition(in ticket) == 2
+                    && watermark(in ticket) == 10;
+                match advance_watermark(sink ticket, 11) {
+                    Result::Ok(advanced) => retire_frontier(sink advanced) == 11 && same,
+                    Result::Err(failed) => {
+                        let FrontierRejection { reason: _, ticket } = failed;
+                        let _bound = retire_frontier(sink ticket);
+                        false
+                    },
+                }
+            },
+        }
+    }
+
+    fn test_shape_and_work_limits_preserve_budget() -> bool {
+        let ticket = begin_ingestion(2, 10);
+        let mut cells = ChunkSeq::new[i64]();
+        cells.push(10);
+        let limits = IngestionLimits { max_columns: 1, max_entries: 1, max_rows: 1 };
+        let mut budget: u64 = 1;
+        let malformed = ingest_batch(in ticket, 2, 1, in cells.as_slice(), limits, inout budget);
+        cells.push(1);
+        let exhausted = ingest_batch(in ticket, 2, 1, in cells.as_slice(), limits, inout budget);
+        let bound = retire_frontier(sink ticket);
+        let invalid_shape = match malformed {
+            Result::Err(IngestionError::FluxIngestionInvalidShape) => true,
+            _ => false,
+        };
+        let work_limit = match exhausted {
+            Result::Err(IngestionError::FluxIngestionZSetError(FluxZSetError::FluxZSetWork)) =>
+                true,
+            _ => false,
+        };
+        invalid_shape && work_limit && budget == 1 && bound == 10
+    }
+}
