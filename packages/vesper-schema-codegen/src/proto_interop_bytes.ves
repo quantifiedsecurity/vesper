@@ -5,7 +5,7 @@ use self::proto_message::{parse_message};
 use self::proto_presence::{
     parse_presence, has_presence_feature, field_presence, resolve_scalar_presence, FieldPresence
 };
-use self::proto_emit::{emit_decimal};
+use self::proto_emit::{emit_decimal, EmittedMessage, Origin, origin, start_position};
 
 const STRING_TYPE: Str = "string";
 const BYTES_TYPE: Str = "bytes";
@@ -105,14 +105,25 @@ pub fn compile_schema(
     Option::Some(result)
 }
 
-// Generated ranges are relative to the supplied input/data buffer. This is a
-// standalone in-memory emitter; source maps and component I/O remain separate.
+// Generated ranges are relative to the supplied input/data buffer.
 pub fn emit_codec(
     in source: Slice[u8],
     max_source_bytes: u64,
     max_fields: u64,
     max_output_bytes: u64
 ) -> Option[ChunkSeq[u8]] {
+    match emit_codec_origins(in source, max_source_bytes, max_fields, max_output_bytes) {
+        Option::Some(value) => Option::Some(value.source),
+        Option::None => Option::None,
+    }
+}
+
+pub fn emit_codec_origins(
+    in source: Slice[u8],
+    max_source_bytes: u64,
+    max_fields: u64,
+    max_output_bytes: u64
+) -> Option[EmittedMessage] {
     let schema = match compile_schema(in source, max_source_bytes, max_fields) {
         Option::Some(value) => value,
         Option::None => return Option::None
@@ -138,11 +149,24 @@ pub fn emit_codec(
         Option::None => return Option::None
     };
     let mut output = ChunkSeq::new[u8]();
+    let mut origins = ChunkSeq::new[Origin]();
+    let mut position = start_position();
     output.extend(
-        in "use @vesper-codegen/core::proto_bytes::{ByteRange};\nuse @vesper-codegen/core::proto_interop_bytes::{decode, encode, ByteField, ByteKind};\n\npub copy struct Proto"
+        in "use @vesper-codegen/core::proto_bytes::{ByteRange};\nuse @vesper-codegen/core::proto_interop_bytes::{decode, encode, ByteField, ByteKind};\n\npub copy struct "
             .as_bytes()
     );
+    let message_start = output.len();
+    output.extend(in "Proto".as_bytes());
     output.extend(in source[message.name_start..message.name_end]);
+    origins.push(origin(
+        in source,
+        inout position,
+        message.name_start,
+        message.name_end,
+        message_start,
+        output.len(),
+        0
+    ));
     output.extend(in " {\n".as_bytes());
     for field in message.fields.as_slice() {
         let resolved = if has_presence {
@@ -160,8 +184,19 @@ pub fn emit_codec(
             Option::Some(value) => value,
             Option::None => return Option::None
         };
-        output.extend(in "    pub pb_".as_bytes());
+        output.extend(in "    pub ".as_bytes());
+        let field_start = output.len();
+        output.extend(in "pb_".as_bytes());
         output.extend(in source[field.name_start..field.name_end]);
+        origins.push(origin(
+            in source,
+            inout position,
+            field.name_start,
+            field.name_end,
+            field_start,
+            output.len(),
+            field.number
+        ));
         if presence == FieldPresence::ImplicitPresence {
             output.extend(in ": ByteRange,\n".as_bytes());
         } else {
@@ -309,7 +344,7 @@ pub fn emit_codec(
     if output.len() > max_output_bytes {
         return Option::None;
     }
-    Option::Some(output)
+    Option::Some(EmittedMessage { source: output, origins: origins })
 }
 
 // Accept interoperable non-minimal key and length varints. A later matching
