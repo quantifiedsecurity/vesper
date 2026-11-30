@@ -345,7 +345,7 @@ fn cli() -> Result<(), String> {
     // path dependencies are assembled into one module (`vesper::packages`).
     let input_path = std::path::Path::new(&input);
     let mut script_source = None;
-    let loaded = if vesper::packages::is_package(input_path) {
+    let mut loaded = if vesper::packages::is_package(input_path) {
         if command == "emit" && format == "cst" {
             return Err("--emit cst takes one source file, not a package".into());
         }
@@ -404,14 +404,10 @@ fn cli() -> Result<(), String> {
         print!("{summary}");
         return Ok(());
     }
-    let (source, mut parsed, source_map) = match &loaded {
+    let (source, mut module, source_map) = match &mut loaded {
         Some(p) => (
             std::borrow::Cow::Borrowed(original.as_str()),
-            parser::Parse {
-                module: p.module.clone(),
-                green: parser::parse("").green,
-                diagnostics: vec![],
-            },
+            std::mem::take(&mut p.module),
             Vec::new(),
         ),
         None if command == "emit" && format == "cst" => {
@@ -429,17 +425,21 @@ fn cli() -> Result<(), String> {
             };
             return write(output, format!("{syntax:#?}\n").as_bytes());
         }
-        None => vesper::forge_frontend::parse_compiler_ast(&original, include_tests).map_err(
-            |diagnostic| {
-                diagnostics(&input, &original, std::slice::from_ref(&diagnostic), json);
-                format!("{}: {}", diagnostic.code, diagnostic.message)
-            },
-        )?,
+        None => {
+            let (source, parsed, source_map) =
+                vesper::forge_frontend::parse_compiler_ast(&original, include_tests).map_err(
+                    |diagnostic| {
+                        diagnostics(&input, &original, std::slice::from_ref(&diagnostic), json);
+                        format!("{}: {}", diagnostic.code, diagnostic.message)
+                    },
+                )?;
+            if !parsed.diagnostics.is_empty() {
+                compiler_diagnostics(&input, &original, &parsed.diagnostics, &source_map, json);
+                return Err(format!("{} syntax error(s)", parsed.diagnostics.len()));
+            }
+            (source, parsed.module, source_map)
+        }
     };
-    if !parsed.diagnostics.is_empty() {
-        compiler_diagnostics(&input, &original, &parsed.diagnostics, &source_map, json);
-        return Err(format!("{} syntax error(s)", parsed.diagnostics.len()));
-    }
     // `.vsys` libraries the loaded packages carry (`[package] vsys`).
     let package_vsys = loaded.as_ref().map_or(&[][..], |p| &p.vsys[..]);
     if !package_vsys.is_empty() && !(lib.enabled || lib.any_option()) {
@@ -450,7 +450,7 @@ fn cli() -> Result<(), String> {
             command: &command,
             format: &format,
             package: p,
-            module: &parsed.module,
+            module: &module,
             entry: &entry,
             output,
             target: target.as_deref(),
@@ -466,7 +466,7 @@ fn cli() -> Result<(), String> {
     }
     let retain_ir = command == "emit" && matches!(format.as_str(), "ir" | "object" | "clif")
         || command == "build" && codegen.is_none() && !lib.enabled && !lib.any_option();
-    let mut checked = check::CheckedCompilation::new(&parsed.module, retain_ir);
+    let mut checked = check::CheckedCompilation::new(&module, retain_ir);
     // A library with `.vsys` imports checks only through the Bridge
     // lowering, which the export path below runs.
     let sugar_rejection = checked
@@ -497,8 +497,7 @@ fn cli() -> Result<(), String> {
         // and stay internal for now. The module is compiled again by the
         // export path, which adds generic-instance wrappers and checks
         // `.vsys` imports through the Bridge lowering (export ABI v2, #898).
-        let public = parsed
-            .module
+        let public = module
             .public_items
             .iter()
             .filter(|n| {
@@ -518,10 +517,10 @@ fn cli() -> Result<(), String> {
             None => source.to_string(),
         };
         let foreign = loaded.is_some() && lib.needs_module(&source, !package_vsys.is_empty());
-        let module = foreign.then(|| parsed.module.clone());
+        let diagnostic_module = foreign.then(|| module.clone());
         let built = lib.build(
             &command,
-            parsed.module,
+            module,
             &public,
             &input,
             &directives_source,
@@ -537,7 +536,7 @@ fn cli() -> Result<(), String> {
         // failure, check it again through the Bridge lowering to report each
         // diagnostic at its own file and line.
         if built.is_err()
-            && let (Some(p), Some(module)) = (&loaded, module)
+            && let (Some(p), Some(module)) = (&loaded, diagnostic_module)
             && let Some(ds) =
                 foreign_package_diagnostics(p, &module, &directives_source, target.as_deref())
         {
@@ -567,8 +566,8 @@ fn cli() -> Result<(), String> {
             write(None, &bytes)
         };
     }
-    if ast_opt && optimize::optimize(&mut parsed.module, &checked.expression_types) {
-        checked = check::CheckedCompilation::new(&parsed.module, retain_ir);
+    if ast_opt && optimize::optimize(&mut module, &checked.expression_types) {
+        checked = check::CheckedCompilation::new(&module, retain_ir);
         if !checked.diagnostics.is_empty() {
             return Err(format!(
                 "optimizer validation failed: {:?}",
@@ -699,7 +698,7 @@ fn cli() -> Result<(), String> {
         "emit" => match format.as_str() {
             "hir" => write(
                 output,
-                serde_json::to_string_pretty(&parsed.module)
+                serde_json::to_string_pretty(&module)
                     .map_err(|e| e.to_string())?
                     .as_bytes(),
             )?,
