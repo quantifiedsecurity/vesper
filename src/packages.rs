@@ -1929,7 +1929,7 @@ impl Loader<'_> {
                                 renamer.diagnostics.push(Diagnostic::new(
                                     AMBIGUOUS,
                                     format!(
-                                        "'{name}' is also declared in {owner}; enum variants, effect operations, traits and models share one namespace"
+                                        "'{name}' is also declared in {owner}; enum variants and effect operations share one namespace"
                                     ),
                                     span.start - base..span.end - base,
                                 ));
@@ -1945,7 +1945,6 @@ impl Loader<'_> {
                 }
                 // Trait bounds and `use model` scopes are side tables keyed by
                 // owner name and span: rename the owner and shift the spans.
-                // Trait and model names stay global, like enum variants.
                 // A bound's arguments see its owner's generic parameters.
                 let scopes = generic_scopes(&m.parsed.items);
                 for b in &m.parsed.trait_bounds {
@@ -1962,6 +1961,7 @@ impl Loader<'_> {
                 }
                 for u in &m.parsed.model_uses {
                     let mut u = u.clone();
+                    renamer.scoped_name(&mut u.model, &u.span, Kind::Model);
                     renamer.span(&mut u.span);
                     renamer.span(&mut u.scope);
                     out.model_uses.push(u);
@@ -2000,6 +2000,9 @@ enum Kind {
     Value,
     Type,
     Both,
+    Trait,
+    Model,
+    Associated,
 }
 impl Kind {
     fn of(item: &Item) -> Option<(String, Kind)> {
@@ -2007,11 +2010,19 @@ impl Kind {
             Item::Adt(a) => Some((a.name.clone(), Kind::Both)),
             Item::Function(f) => Some((f.name.clone(), Kind::Value)),
             Item::Effect(e) => Some((e.name.clone(), Kind::Type)),
-            Item::Impl { .. } | Item::Trait(_) | Item::Conformance(_) => None,
+            Item::Trait(t) => Some((t.name.clone(), Kind::Trait)),
+            Item::Conformance(Conformance {
+                kind: ConformanceKind::Model { name, .. },
+                ..
+            }) => Some((name.clone(), Kind::Model)),
+            Item::Impl { .. } | Item::Conformance(_) => None,
         }
     }
     fn has(self, ns: Kind) -> bool {
-        self == Kind::Both || self == ns
+        self == ns
+            || (self == Kind::Both && matches!(ns, Kind::Type | Kind::Value))
+            || (ns == Kind::Associated
+                && matches!(self, Kind::Type | Kind::Both | Kind::Trait | Kind::Model))
     }
 }
 
@@ -2083,6 +2094,14 @@ impl<'a> Resolver<'a> {
                             .public_items
                             .iter()
                             .cloned()
+                            .chain(m.parsed.items.iter().filter_map(|item| match item {
+                                Item::Trait(t) if t.public => Some(t.name.clone()),
+                                Item::Conformance(Conformance {
+                                    kind: ConformanceKind::Model { name, public: true },
+                                    ..
+                                }) => Some(name.clone()),
+                                _ => None,
+                            }))
                             .chain(
                                 m.sugar
                                     .declarations
@@ -2730,12 +2749,6 @@ fn global_names(item: &Item) -> Vec<(String, Span)> {
             .iter()
             .map(|o| (o.name.clone(), o.span.clone()))
             .collect(),
-        Item::Trait(t) => vec![(t.name.clone(), t.span.clone())],
-        Item::Conformance(Conformance {
-            kind: ConformanceKind::Model { name, .. },
-            span,
-            ..
-        }) => vec![(name.clone(), span.clone())],
         _ => vec![],
     }
 }
@@ -2846,7 +2859,7 @@ impl Renamer<'_> {
         }
         // Variants are values: a type such as `String` is never one, even
         // when some package's enum has a variant of that spelling.
-        if ns != Kind::Type
+        if ns == Kind::Value
             && let Some((owner, shown)) = self.variants.get(n)
             && !self.names.values().any(|(t, _)| t == owner)
         {
@@ -2888,8 +2901,33 @@ impl Renamer<'_> {
             Err(d) => self.diagnostics.push(d),
         }
     }
+    fn scoped_name(&mut self, name: &mut String, span: &Span, kind: Kind) -> bool {
+        let (package, module) = self
+            .definition(span)
+            .map_or((self.package, self.module), |(p, path)| {
+                (*p, path.as_slice())
+            });
+        if is_qualified(name)
+            || name.split_once("::").is_some_and(|(head, _)| {
+                self.resolver.module_alias(package, module, head).is_some()
+            })
+        {
+            self.qualified(name, span);
+            return true;
+        }
+        if let Some(target) = self.resolve(name, span, kind) {
+            *name = target;
+            return true;
+        }
+        false
+    }
+
     /// A path name `Head::rest` or plain type/effect name.
     fn type_name(&mut self, n: &mut String, span: &Span) {
+        self.type_path(n, span, Kind::Type);
+    }
+
+    fn type_path(&mut self, n: &mut String, span: &Span, namespace: Kind) {
         // A value enum member `E::M` (own `const$E::M` or imported).
         if n.contains("::")
             && self.definition(span).is_none()
@@ -2920,7 +2958,7 @@ impl Renamer<'_> {
         if self.definition(span).is_none() && self.types.contains(&head) {
             return;
         }
-        if let Some(t) = self.resolve(&head, span, Kind::Type) {
+        if let Some(t) = self.resolve(&head, span, namespace) {
             *n = match rest {
                 Some(r) => format!("{t}::{r}"),
                 None => t,
@@ -2951,7 +2989,7 @@ impl Renamer<'_> {
 
     fn value_name(&mut self, n: &mut String, span: &Span) {
         if n.contains("::") {
-            self.type_name(n, span);
+            self.type_path(n, span, Kind::Associated);
         } else if (self.definition(span).is_some() || !self.values.contains(n))
             && let Some(t) = self.resolve(n, span, Kind::Value)
         {
@@ -3021,6 +3059,25 @@ impl Renamer<'_> {
                         span.clone(),
                     ));
                     *t = Type::Infer;
+                }
+            }
+            Type::Named(n, args) if n == PROJECTION_TYPE && args.len() == 3 => {
+                self.ty(&mut args[0], span);
+                if let Type::Named(trait_name, trait_args) = &mut args[1] {
+                    if trait_name != PROJECTION_ANY_TRAIT {
+                        self.scoped_name(trait_name, span, Kind::Trait);
+                    }
+                    for arg in trait_args {
+                        self.ty(arg, span);
+                    }
+                }
+            }
+            Type::Named(n, args) if n == DYN_TYPE && args.len() == 1 => {
+                if let Type::Named(trait_name, trait_args) = &mut args[0] {
+                    self.scoped_name(trait_name, span, Kind::Trait);
+                    for arg in trait_args {
+                        self.ty(arg, span);
+                    }
                 }
             }
             Type::Named(n, args) => {
@@ -3132,9 +3189,10 @@ impl Renamer<'_> {
                 }
                 self.types.truncate(mark);
             }
-            // Trait and model names are global; their signatures, heads and
-            // method bodies refer to items like any other code.
             Item::Trait(t) => {
+                if let Some((name, _)) = self.names.get(&t.name) {
+                    t.name = name.clone();
+                }
                 let mark = self.types.len();
                 self.types.push("Self".into());
                 self.generics(&t.generics);
@@ -3149,6 +3207,11 @@ impl Renamer<'_> {
                 self.span(&mut t.span);
             }
             Item::Conformance(c) => {
+                if let ConformanceKind::Model { name, .. } = &mut c.kind
+                    && let Some((internal, _)) = self.names.get(name)
+                {
+                    *name = internal.clone();
+                }
                 let mark = self.types.len();
                 self.types.push("Self".into());
                 self.generics(&c.generics);
@@ -3172,9 +3235,18 @@ impl Renamer<'_> {
             }
         }
     }
-    /// A trait reference: the trait name is global, its arguments are types.
+    /// Resolve a trait reference in the scope of the occurrence.
     fn trait_ref(&mut self, t: &mut TraitRef) {
         let span = t.span.clone();
+        if let Some(package) = &t.package {
+            let mut path = format!("{package}::{}", t.name);
+            if self.scoped_name(&mut path, &span, Kind::Trait) {
+                t.name = path;
+                t.package = None;
+            }
+        } else {
+            self.scoped_name(&mut t.name, &span, Kind::Trait);
+        }
         for a in &mut t.args {
             self.ty(a, &span);
         }

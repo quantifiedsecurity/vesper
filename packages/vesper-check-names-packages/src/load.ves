@@ -31,18 +31,20 @@
 // Package 0 is the root package.
 
 use @vesper/ast::{
-    Ast, AdtNode, EffectDeclNode, FnNode, ItemNode, UseNameNode, UseNode, VariantNode, list_at,
-    list_len, none as ast_none
+    Ast, AdtNode, EffectDeclNode, FnNode, ItemNode, TraitNode, UseNameNode, UseNode, VariantNode,
+    list_at, list_len, none as ast_none
 };
 use @vesper/check-data::util::{stage2_heap_mark, stage2_heap_reset, stage2_heap_swap};
 use @vesper/ast::lower::{L, lower_source, lower_source_perm, lower_source_tests};
 use @vesper-std/arena::{idx_from_raw};
 use @vesper-std/intern::{symbol_from_id};
 use self::constants::{collect_constants};
+use self::rename::{conf_at};
+use self::resolve::{is_generated};
 use self::state::{
     SourceSegment, St, at32, at8, const_prefix, intern_str, sym_byte, sym_len, sym_slice,
-    sym_starts, find_module, inc, kind_both, kind_sugar, kind_type, kind_value, mod_hash, n32,
-    no_help, none, pair, w
+    sym_starts, find_module, inc, kind_both, kind_model, kind_sugar, kind_trait, kind_type,
+    kind_value, mod_hash, n32, no_help, none, pair, w
 };
 
 fn rd(in bytes: Slice[u8], inout pos: u64) -> u64 {
@@ -416,6 +418,13 @@ pub fn variant_name(in ast: Ast, variant_id: u32) -> u32 {
 }
 
 // `Kind::of`: an item's name and kind, or (none, 0).
+fn trait_public(in ast: Ast, id: u32) -> bool {
+    match ast.traits.get(idx_from_raw[TraitNode](id)) {
+        Option::Some(node) => node.public,
+        Option::None => false,
+    }
+}
+
 pub fn item_name(in ast: Ast, item: ItemNode) -> (u32, u8) {
     if item.kind == 1 {
         (adt_at(in ast, item.node).name, kind_both())
@@ -423,6 +432,18 @@ pub fn item_name(in ast: Ast, item: ItemNode) -> (u32, u8) {
         (fn_at(in ast, item.node).name, kind_value())
     } else if item.kind == 3 {
         (effect_decl_at(in ast, item.node).name, kind_type())
+    } else if item.kind == 5 {
+        match ast.traits.get(idx_from_raw[TraitNode](item.node)) {
+            Option::Some(node) => (node.name, kind_trait()),
+            Option::None => (ast_none(), 0),
+        }
+    } else if item.kind == 6 {
+        let model = conf_at(in ast, item.node).model;
+        if model == ast_none() {
+            (ast_none(), 0)
+        } else {
+            (model, kind_model())
+        }
     } else {
         (ast_none(), 0)
     }
@@ -436,13 +457,18 @@ pub fn collect(inout loader: St, in ast: Ast, module: u32) {
     for i in 0..ast.m_items.len() {
         let item_row = item_at(in ast, at32(in ast.m_items, i));
         let (name, kind) = item_name(in ast, item_row);
-        if kind != 0 {
+        if kind != 0 && (kind != kind_trait() || !is_generated(in loader, module)) {
             let global_name = tr(inout loader, in ast, name);
             match loader.item_kind.insert(pair(module, global_name), kind) {
                 Option::Some(_) => {},
                 Option::None => index_constant(inout loader, module, global_name),
             }
             loader.item_list.push(global_name);
+            if (kind == kind_trait() && trait_public(in ast, item_row.node))
+                || (kind == kind_model() && conf_at(in ast, item_row.node).public)
+            {
+                loader.public.insert(pair(module, global_name), 1);
+            }
         }
         if item_row.kind == 1 {
             let adt = adt_at(in ast, item_row.node);

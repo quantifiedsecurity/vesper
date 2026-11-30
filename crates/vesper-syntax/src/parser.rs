@@ -1170,7 +1170,7 @@ impl<'a> Parser<'a> {
                     // Trait bounds and an optional usage bound share one list.
                     let mut saw_mode = false;
                     loop {
-                        if self.at(K::Upper) {
+                        if self.at(K::Upper) || self.at_path_root() {
                             let start = self.start();
                             let trait_ref = self.trait_ref();
                             self.pending_bounds.push(TraitBoundSyntax {
@@ -2213,7 +2213,7 @@ impl<'a> Parser<'a> {
         let mut after_as = false;
         for token in self.tokens[self.pos..].iter().filter(|t| !t.kind.trivia()) {
             let k = token.kind;
-            if after_as && k == K::Upper {
+            if after_as && matches!(k, K::Upper | K::Lower | K::At) {
                 return BracketType::Projection;
             }
             after_as =
@@ -2322,7 +2322,7 @@ impl<'a> Parser<'a> {
             } else {
                 self.error("expected 'as' in a qualified projection");
             }
-            let trait_name = self.upper();
+            let trait_name = self.scoped_item_name();
             let trait_args = self.type_args();
             self.expect(end);
             self.expect(K::ColonColon);
@@ -2341,10 +2341,12 @@ impl<'a> Parser<'a> {
             }
             self.expect(K::RBracket);
             Type::Named(SHAPE_TYPE.into(), dims)
-        } else if self.at_word(0, DYN_TYPE) && self.nth(1) == K::Upper {
+        } else if self.at_word(0, DYN_TYPE)
+            && (matches!(self.nth(1), K::Upper | K::At) || self.nth(2) == K::ColonColon)
+        {
             // `dyn Trait[args]` (manuscript §5 `DynType`, §7.1).
             self.bump_token();
-            let name = self.upper();
+            let name = self.scoped_item_name();
             if matches!(name.as_str(), "Fn" | "FnMut" | "FnOnce") && self.at(K::LParen) {
                 // A function object `dyn FnMut(A) -> R eff [E]` (§7.3).
                 let signature = self.function_signature(Mode::Affine);
@@ -2504,17 +2506,29 @@ impl<'a> Parser<'a> {
             span: start..self.end(),
         }
     }
+    fn scoped_item_name(&mut self) -> String {
+        if self.at_path_root() {
+            self.qualified_path()
+        } else {
+            self.upper()
+        }
+    }
+
     fn trait_ref(&mut self) -> TraitRef {
         let start = self.start();
-        let package = if self.at(K::At) {
-            // `@scope/name::Trait`: a dependency package's trait.
-            let package = self.package_name();
-            self.expect(K::ColonColon);
-            Some(package)
+        let (package, name) = if self.at_path_root() {
+            let path = self.qualified_path();
+            if path.starts_with('@') {
+                match path.split_once("::") {
+                    Some((package, name)) => (Some(package.to_owned()), name.to_owned()),
+                    None => (None, path),
+                }
+            } else {
+                (None, path)
+            }
         } else {
-            None
+            (None, self.upper())
         };
-        let name = self.upper();
         let args = self.type_args();
         TraitRef {
             package,
@@ -2548,7 +2562,7 @@ impl<'a> Parser<'a> {
         let start = self.start();
         self.bump_token();
         self.bump_token();
-        let model = self.upper();
+        let model = self.scoped_item_name();
         self.expect(K::Semi);
         self.model_uses.push(ModelUse {
             model,
@@ -3184,7 +3198,7 @@ impl<'a> Parser<'a> {
         let start = self.start();
         self.bump_token();
         self.bump_token();
-        let model = self.upper();
+        let model = self.scoped_item_name();
         let body_start = self.start();
         self.model_uses.push(ModelUse {
             model,

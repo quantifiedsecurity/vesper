@@ -13,15 +13,15 @@ use @vesper/ast::{
     ListRef, LIT_INT, LIT_UNRESOLVED, StmtNode, TraitNode, TraitRefNode, TypeAliasNode, TypeNode,
     VariantNode, WhereNode, expr_at, list_at, list_len, lit_at, none as ast_none, pat_at, type_at,
     TYPE_INT_LITERAL, TYPE_NAMED, TYPE_TUPLE, TYPE_FUNCTION, TYPE_ROW, FUNCTION_PARAM_WORDS,
-    FUNCTION_PARAM_TYPE, PAT_RANGE
+    FUNCTION_PARAM_TYPE, PAT_RANGE, PROJECTION_TYPE_NAME, DYN_TYPE_NAME
 };
 use @vesper/ast::lower::{type_leaves};
 use @vesper/check-data::names::{ARRAY_LENGTH_MARKER};
 use @vesper-std/arena::{idx_from_raw};
 use self::state::{
-    St, at32, at64, at8, const_flags, const_of, emit, err, hi, inc, intern_str, kind_has, kind_type,
-    kind_value, lo, n32, none, pair, push_sym, sym_byte, sym_len, sym_path_split, sym_slice,
-    sym_starts, w
+    St, at32, at64, at8, const_flags, const_of, emit, err, hi, inc, intern_str, kind_has,
+    kind_associated, kind_type, kind_trait, kind_value, lo, n32, none, pair, push_sym, sym_byte,
+    sym_len, sym_path_split, sym_slice, sym_starts, w
 };
 use self::load::{adt_at, back, effect_decl_at, fn_at, tr};
 use self::resolve::{qualified, sugar_name, unknown_import};
@@ -228,7 +228,7 @@ fn resolve(inout loader: St, name: u32, start: u32, end: u32, ns: u8) -> u32 {
     // some package's enum has a variant of that spelling.
     match loader.variant_owner.get(name) {
         Option::Some(owner) => {
-            if ns != kind_type() && !loader.targets.contains_key(owner) {
+            if ns == kind_value() && !loader.targets.contains_key(owner) {
                 err(inout loader, unknown_import(), start, end);
                 let shown = match loader.variant_shown.get(name) {
                     Option::Some(x) => x,
@@ -279,11 +279,19 @@ fn resolve(inout loader: St, name: u32, start: u32, end: u32, ns: u8) -> u32 {
 // `Renamer::type_name`: a path name `Head::rest` or a plain type or
 // effect name. Returns the new name (or `name`).
 fn type_name(inout loader: St, name: u32, start: u32, end: u32) -> u32 {
+    scoped_path(inout loader, name, start, end, kind_type())
+}
+
+pub fn scoped_name(inout loader: St, name: u32, start: u32, end: u32, ns: u8) -> u32 {
+    scoped_path(inout loader, name, start, end, ns)
+}
+
+fn scoped_path(inout loader: St, name: u32, start: u32, end: u32, ns: u8) -> u32 {
     let len = sym_len(in loader, name);
     let cut = sym_path_split(in loader, name);
     let scope = definition(in loader, start, end);
     // A value enum member `E::M` (own `const$E::M` or imported).
-    if cut < len && scope == none() {
+    if cut < len && scope == none() && (ns == kind_type() || ns == kind_associated()) {
         match loader.names.get(name) {
             Option::Some(binding) => {
                 return lo(binding);
@@ -311,10 +319,13 @@ fn type_name(inout loader: St, name: u32, start: u32, end: u32) -> u32 {
         }
         return resolved;
     }
-    if scope == none() && has(in loader.types, head) {
+    if (ns == kind_type() || ns == kind_associated())
+        && scope == none()
+        && has(in loader.types, head)
+    {
         return name;
     }
-    let target = resolve(inout loader, head, start, end, kind_type());
+    let target = resolve(inout loader, head, start, end, ns);
     if target == none() {
         return name;
     }
@@ -331,7 +342,7 @@ fn type_name(inout loader: St, name: u32, start: u32, end: u32) -> u32 {
 
 fn value_name(inout loader: St, name: u32, start: u32, end: u32) -> u32 {
     if sym_path_split(in loader, name) < sym_len(in loader, name) {
-        return type_name(inout loader, name, start, end);
+        return scoped_path(inout loader, name, start, end, kind_associated());
     }
     if has(in loader.values, name) && definition(in loader, start, end) == none() {
         return name;
@@ -467,6 +478,22 @@ fn resolve_array_type(
     ast.types.set(idx_from_raw[TypeNode](ty_id), updated);
 }
 
+fn trait_type(inout loader: St, inout ast: Ast, id: u32, start: u32, end: u32) {
+    let mut node = type_at(in ast, id);
+    if node.kind != TYPE_NAMED {
+        return;
+    }
+    let name = tr(inout loader, in ast, node.a);
+    let target = scoped_name(inout loader, name, start, end, kind_trait());
+    if name != target {
+        node.a = back(inout loader, inout ast, target);
+        ast.types.set(idx_from_raw[TypeNode](id), node);
+    }
+    for i in 0..list_len(in ast, node.b) {
+        ty(inout loader, inout ast, list_at(in ast, node.b, i), start, end);
+    }
+}
+
 fn ty(inout loader: St, inout ast: Ast, ty_id: u32, start: u32, end: u32) {
     if ty_id == ast_none() {
         return;
@@ -479,6 +506,21 @@ fn ty(inout loader: St, inout ast: Ast, ty_id: u32, start: u32, end: u32) {
             && sym_starts(in loader, name, in ARRAY_LENGTH_MARKER)
         {
             resolve_array_type(inout loader, inout ast, ty_id, node, start, end);
+            return;
+        }
+        if list_len(in ast, node.b) == 3
+            && sym_starts(in loader, name, in PROJECTION_TYPE_NAME)
+            && sym_len(in loader, name) == PROJECTION_TYPE_NAME.len()
+        {
+            ty(inout loader, inout ast, list_at(in ast, node.b, 0), start, end);
+            trait_type(inout loader, inout ast, list_at(in ast, node.b, 1), start, end);
+            return;
+        }
+        if list_len(in ast, node.b) == 1
+            && sym_starts(in loader, name, in DYN_TYPE_NAME)
+            && sym_len(in loader, name) == DYN_TYPE_NAME.len()
+        {
+            trait_type(inout loader, inout ast, list_at(in ast, node.b, 0), start, end);
             return;
         }
         if list_len(in ast, node.b) == 0
@@ -985,6 +1027,22 @@ pub fn trait_ref(inout loader: St, inout ast: Ast, tref_id: u32) {
         node.start = wrapping_sub(node.start, loader.shift);
         node.end = wrapping_sub(node.end, loader.shift);
     }
+    let name = tr(inout loader, in ast, node.name);
+    let path = if node.package == ast_none() {
+        name
+    } else {
+        let package = tr(inout loader, in ast, node.package);
+        let mut qualified_name = String::new();
+        push_sym(in loader, package, inout qualified_name);
+        qualified_name.push_str(in "::");
+        push_sym(in loader, name, inout qualified_name);
+        intern_str(inout loader, in qualified_name)
+    };
+    let target = scoped_name(inout loader, path, node.start, node.end, kind_trait());
+    if target != path {
+        node.name = back(inout loader, inout ast, target);
+        node.package = ast_none();
+    }
     for i in 0..list_len(in ast, node.args) {
         let arg_ty = list_at(in ast, node.args, i);
         ty(inout loader, inout ast, arg_ty, node.start, node.end);
@@ -1110,6 +1168,7 @@ pub fn item(inout loader: St, inout ast: Ast, kind: u8, node: u32) {
                 end: 0
             }
         );
+        trait_node.name = own_name(inout loader, inout ast, trait_node.name);
         let mark = loader.types.len();
         loader.types.push(loader.self_ty_sym);
         generics(inout loader, in ast, trait_node.generics);
@@ -1132,6 +1191,9 @@ pub fn item(inout loader: St, inout ast: Ast, kind: u8, node: u32) {
         ast.traits.set(idx_from_raw[TraitNode](node), trait_node);
     } else if kind == 6 {
         let mut conf = conf_at(in ast, node);
+        if conf.model != ast_none() {
+            conf.model = own_name(inout loader, inout ast, conf.model);
+        }
         let mark = loader.types.len();
         loader.types.push(loader.self_ty_sym);
         generics(inout loader, in ast, conf.generics);
