@@ -224,4 +224,47 @@ fn main() -> u64 {
         assert!(candidate.contains("close(/* owned */ sink (one)) +% close(Ticket { id: 21 })"));
         assert_eq!(rewrite(&candidate, checked).unwrap(), candidate);
     }
+
+    #[test]
+    fn leaves_trait_receivers_unmarked() {
+        let source = "
+linear struct Ticket { id: u64 }
+trait Redeem {
+    fn redeem(sink self) -> u64;
+}
+impl Redeem for Ticket {
+    fn redeem(sink self) -> u64 {
+        let Ticket { id } = self;
+        id
+    }
+}
+fn main() -> u64 {
+    let ticket = Ticket { id: 42 };
+    ticket.redeem()
+}";
+        assert_eq!(rewrite(source, checked).unwrap(), source);
+    }
+
+    #[test]
+    fn marks_owned_arguments_of_region_operations() {
+        let source = "
+linear struct Ticket { id: u64 }
+fn main() -> u64 {
+    region r {
+        let checkpoint = r.checkpoint();
+        r.commit(checkpoint);
+        let old = r.checkpoint();
+        r.rewind(old);
+        let ticket = Ticket { id: 42 };
+        let boxed = r.box(ticket);
+        let Ticket { id } = r.take(boxed);
+        id
+    }
+}";
+        let candidate = rewrite(source, checked).unwrap();
+        assert!(candidate.contains("r.commit(sink checkpoint);"));
+        assert!(candidate.contains("r.rewind(sink old);"));
+        assert!(candidate.contains("r.box(sink ticket);"));
+        assert!(candidate.contains("r.take(sink boxed);"));
+    }
 }

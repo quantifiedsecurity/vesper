@@ -113,6 +113,9 @@ impl Checker<'_> {
                     .map(|(_, p)| p.clone())
                     .unwrap_or(Type::Infer);
                 let actual = self.expr_expected(&args[0].expr, env, Usage::Own, &hint);
+                if !args[0].explicit {
+                    self.record_place_marker(&args[0].expr, &span, Pass::Sink, &actual);
+                }
                 if hint != Type::Infer {
                     self.expect_type(&hint, &actual, args[0].expr.span.clone());
                 }
@@ -137,6 +140,9 @@ impl Checker<'_> {
                     Usage::Borrow(Pass::In)
                 };
                 let boxed = self.expr(&args[0].expr, env, usage);
+                if op == "take" && !args[0].explicit {
+                    self.record_place_marker(&args[0].expr, &span, Pass::Sink, &boxed);
+                }
                 let Some((label, payload)) = regions::box_parts(&boxed) else {
                     if boxed != Type::Infer {
                         self.error(
@@ -210,6 +216,9 @@ impl Checker<'_> {
             "checkpoint" => regions::watermark_type(&cap),
             "rewind" | "commit" => {
                 let mark = self.expr(&args[0].expr, env, Usage::Own);
+                if !args[0].explicit {
+                    self.record_place_marker(&args[0].expr, &span, Pass::Sink, &mark);
+                }
                 match regions::watermark_label(&mark) {
                     Some(l) if l == cap => {}
                     Some(l) => self.diagnostics.push(Diagnostic::new(

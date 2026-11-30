@@ -3469,6 +3469,7 @@ fn rewrite_expr(
                         }
                         _ => (default_pass, false, &**base),
                     };
+                    crate::check::call_markers::exclude_receiver(key, &operand.span);
                     args.insert(
                         0,
                         Arg {

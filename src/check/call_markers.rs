@@ -43,6 +43,15 @@ pub fn collect<R>(check: impl FnOnce() -> R) -> (R, Vec<MissingMarker>) {
     (result, markers)
 }
 
+// Pact lowers a dot receiver into the first argument of a direct call.
+pub(crate) fn exclude_receiver(call: (usize, usize), receiver: &Span) {
+    MARKERS.with(|slot| {
+        if let Some(markers) = slot.borrow_mut().as_mut() {
+            markers.insert((receiver.start, receiver.end, call.0, call.1), None);
+        }
+    });
+}
+
 impl Checker<'_> {
     pub(super) fn record_place_marker(&self, expr: &Expr, call: &Span, pass: Pass, ty: &Type) {
         self.record_call_marker(expr, call, pass, ty, Place::from_expr(expr).is_some());
