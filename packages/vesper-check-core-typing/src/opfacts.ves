@@ -1571,26 +1571,41 @@ fn overflow_failure(inout fw: Fw, e: Ex) {
 // ----- joins -----------------------------------------------------------------
 
 // `merge`: each binding of the environment joins its two branch states.
+const JOIN_IF: u8 = 0;
+const JOIN_CURRENT_LEFT: u8 = 1;
+const JOIN_CURRENT_RIGHT: u8 = 2;
+
+// A current-side join reads the destination row before overwriting it.
+// Only the other input sequence is consulted in that mode.
 fn merge(
     in ck: Ck,
     inout fw: Fw,
     in x_env: ChunkSeq[FB],
     x_start: u64,
     in y_env: ChunkSeq[FB],
-    y_start: u64
+    y_start: u64,
+    mode: u8
 ) {
     for i in 0..fw.env.len() {
         let b = match fw.env.try_get(i) {
             Option::Some(b) => b,
             Option::None => continue,
         };
-        let x = match x_env.try_get(wrapping_add(x_start, i)) {
-            Option::Some(x) => x,
-            Option::None => missing_binding(),
+        let x = if mode == JOIN_CURRENT_LEFT {
+            b
+        } else {
+            match x_env.try_get(wrapping_add(x_start, i)) {
+                Option::Some(x) => x,
+                Option::None => missing_binding(),
+            }
         };
-        let y = match y_env.try_get(wrapping_add(y_start, i)) {
-            Option::Some(y) => y,
-            Option::None => missing_binding(),
+        let y = if mode == JOIN_CURRENT_RIGHT {
+            b
+        } else {
+            match y_env.try_get(wrapping_add(y_start, i)) {
+                Option::Some(y) => y,
+                Option::None => missing_binding(),
+            }
         };
         let mut nb = b;
         if x.name != b.name || y.name != b.name {
@@ -1614,6 +1629,17 @@ fn merge(
             }
             nb.has_int = x.has_int && y.has_int && v_eq(x.int, y.int);
             nb.int = x.int;
+            if mode == JOIN_IF
+                && !nb.has_int
+                && b.name != NONE32
+                && x.id == b.id
+                && y.id == b.id
+                && x.mutation == b.mutation
+                && y.mutation == b.mutation
+            {
+                nb.has_int = b.has_int;
+                nb.int = b.int;
+            }
             nb.nonzero = x.nonzero && y.nonzero;
         }
         put_binding(inout fw, i, nb);
@@ -2035,9 +2061,8 @@ fn loop_body(
         fw.env.clear();
         push_rows(inout fw.env, in rows, exit_start, entry_len);
         for xi in 1..count {
-            let prev = copy_env(in fw.env);
             let at = wrapping_add(exit_start, wrapping_mul(xi, entry_len));
-            merge(in ck, inout fw, in prev, 0, in rows, at);
+            merge(in ck, inout fw, in rows, 0, in rows, at, JOIN_CURRENT_LEFT);
         }
     }
     fw.exits.truncate(exit_start);
@@ -2250,8 +2275,7 @@ fn ev_binary(in ck: Ck, inout fw: Fw, id: u32, e: Ex) {
             fw.dead = wrapping_sub(fw.dead, 1);
             set_env(inout fw, sink before);
         } else {
-            let after = copy_env(in fw.env);
-            merge(in ck, inout fw, in before, 0, in after, 0);
+            merge(in ck, inout fw, in before, 0, in before, 0, JOIN_CURRENT_RIGHT);
         }
         return;
     }
@@ -2527,41 +2551,8 @@ fn ev_if(in ck: Ck, inout fw: Fw, e: Ex) -> bool {
     } else if else_never {
         set_env(inout fw, sink left);
     } else {
-        set_env(inout fw, sink copy_env(in original));
-        merge(in ck, inout fw, in left, 0, in right, 0);
-        for i in 0..fw.env.len() {
-            let b = match fw.env.try_get(i) {
-                Option::Some(b) => b,
-                Option::None => continue,
-            };
-            if b.has_int {
-                continue;
-            }
-            let o = match original.try_get(i) {
-                Option::Some(o) => o,
-                Option::None => missing_binding(),
-            };
-            let x = match left.try_get(i) {
-                Option::Some(x) => x,
-                Option::None => missing_binding(),
-            };
-            let y = match right.try_get(i) {
-                Option::Some(y) => y,
-                Option::None => missing_binding(),
-            };
-            if o.name != NONE32
-                && b.id == o.id
-                && x.id == o.id
-                && y.id == o.id
-                && o.mutation == x.mutation
-                && o.mutation == y.mutation
-            {
-                let mut nb = b;
-                nb.has_int = o.has_int;
-                nb.int = o.int;
-                put_binding(inout fw, i, nb);
-            }
-        }
+        set_env(inout fw, sink original);
+        merge(in ck, inout fw, in left, 0, in right, 0, JOIN_IF);
     }
     then_never && else_never
 }
@@ -2585,18 +2576,22 @@ fn ev_match(in ck: Ck, inout fw: Fw, e: Ex) -> bool {
             count = wrapping_add(count, 1);
         }
     }
-    set_env(inout fw, sink copy_env(in original));
-    if count == 0 {
-        return true;
-    }
-    if len == 0 {
-        return false;
+    if count == 0 || len == 0 {
+        set_env(inout fw, sink original);
+        return count == 0;
     }
     fw.env.clear();
     push_rows(inout fw.env, in branches, 0, len);
     for bi in 1..count {
-        let prev = copy_env(in fw.env);
-        merge(in ck, inout fw, in prev, 0, in branches, wrapping_mul(bi, len));
+        merge(
+            in ck,
+            inout fw,
+            in branches,
+            0,
+            in branches,
+            wrapping_mul(bi, len),
+            JOIN_CURRENT_LEFT
+        );
     }
     false
 }
