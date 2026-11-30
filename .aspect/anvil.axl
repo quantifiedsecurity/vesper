@@ -68,6 +68,37 @@ def _require(condition, message):
     if not condition:
         fail(message)
 
+def _prepare_anvil_userns(ctx):
+    root = ctx.std.env.aspect_root_dir()
+    unshare = "/usr/bin/unshare"
+    probe = ["--user", "--map-root-user", "--net", "--", "/usr/bin/true"]
+    initial = command(ctx, unshare, probe, root).stderr("piped").spawn().wait_with_output()
+    if initial.status.success:
+        return 0
+    restriction = "/proc/sys/kernel/apparmor_restrict_unprivileged_userns"
+    _require(ctx.std.env.var("RUNNER_ENVIRONMENT") == "github-hosted"
+             and ctx.std.fs.exists(restriction)
+             and ctx.std.fs.read_to_string(restriction).strip() == "1",
+             "Anvil could not create a rootless user and network namespace: " + initial.stderr)
+    parser = ctx.std.process.which("apparmor_parser")
+    _require(parser, "Install the AppArmor policy parser before running the native Anvil fixture")
+    profile = scratch_dir(ctx, "vesper-anvil-apparmor-") + "/unshare"
+    ctx.std.fs.write(profile, """abi <abi/4.0>,
+profile vesper-anvil-unshare /usr/bin/unshare flags=(unconfined) {
+  userns,
+}
+""")
+    check(ctx, "sudo", [parser, "--skip-cache", "--add", profile], root)
+    check(ctx, unshare, probe, root)
+    return 0
+
+prepare_anvil_userns = task(
+    kind = "prepare-anvil-userns",
+    group = ["ci"],
+    summary = "Prepare rootless user namespaces for hosted Anvil checks",
+    implementation = _prepare_anvil_userns,
+)
+
 def _execution_flags(values, usage):
     execution = []
     flags = {}
