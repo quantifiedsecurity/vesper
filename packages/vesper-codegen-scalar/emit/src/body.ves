@@ -613,6 +613,8 @@ const KIND_WIDE_I128: u64 = 11;
 pub const KIND_WIDE_U128: u64 = 12;
 
 const NO_LOCAL: u64 = 18446744073709551615;
+// `FUSED_SPLIT_LOCAL`: a fused bind of a split local.
+const FUSED_SPLIT_LOCAL: u64 = 18446744073709551614;
 // `codegen_swap::body::NO_CALLEE`.
 const NO_CALLEE: u64 = 18446744073709551615;
 const TERM_RETURN: u64 = 0;
@@ -4307,15 +4309,20 @@ impl Body {
                     id: wrapping_u32(at64(in self.fused, wrapping_add(at, FUSED_ADDR)))
                 };
                 let addr = use_var(inout b, addr_var);
-                // A struct or tuple element is copied (`seq_load_elem`).
-                let element = if lane == LANE_PRODUCT {
-                    let copy = self.storage(inout b, in m, stride);
-                    self.copy_words(inout b, addr, copy, stride);
-                    copy
+                if local == FUSED_SPLIT_LOCAL {
+                    // A split local loads its words from the element itself.
+                    self.load_leaves(inout b, inout w, addr);
                 } else {
-                    load_elem(inout b, addr, stride, lane)
-                };
-                self.def_local(inout b, local, element);
+                    // A struct or tuple element is copied (`seq_load_elem`).
+                    let element = if lane == LANE_PRODUCT {
+                        let copy = self.storage(inout b, in m, stride);
+                        self.copy_words(inout b, addr, copy, stride);
+                        copy
+                    } else {
+                        load_elem(inout b, addr, stride, lane)
+                    };
+                    self.def_local(inout b, local, element);
+                }
             }
             ins_iconst(inout b, ty_i64(), 0)
         } else if kind == INST_BIND_FIELDS {
@@ -4692,7 +4699,7 @@ impl Body {
             let size = w.next();
             let words_call = (word & WORDS_CALL) != 0;
             let sret_call = (word & SRET_CALL) != 0;
-            if (size != 0) != (words_call || sret_call) || (size != 0 && fails) {
+            if (size != 0) != (words_call || sret_call) || (words_call && fails) {
                 return false;
             }
             let mut result = Value { id: invalid() };
@@ -4708,7 +4715,27 @@ impl Body {
                 with_out.extend(in args.as_slice());
                 args = with_out;
                 let fun = import_function(inout b, inout m, callee);
-                let _ = ins_call(inout b, fun, in args.as_slice());
+                if fails {
+                    // A `fail_only` callee with a struct or enum result
+                    // (#2873 for `INST_FAIL_CALL`): the storage first, then
+                    // the arguments and the record, whose failure is raised
+                    // again before the restores.
+                    let status_call = (word & STATUS_CALL) != 0;
+                    let record_size = w.next();
+                    let record = self.alloc_record(inout b, in m, record_size, status_call);
+                    args.push(record.id);
+                    let _ = ins_call(inout b, fun, in args.as_slice());
+                    let tag = if status_call {
+                        inst_result(inout b, 1)
+                    } else {
+                        ins_load(inout b, ty_i64(), PLAIN, record, 0)
+                    };
+                    if !self.reraise(inout b, inout m, inout w, record, tag) {
+                        return false;
+                    }
+                } else {
+                    let _ = ins_call(inout b, fun, in args.as_slice());
+                }
             } else if words_call {
                 let fun = import_function(inout b, inout m, callee);
                 let _ = ins_call(inout b, fun, in args.as_slice());

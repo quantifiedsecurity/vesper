@@ -6334,6 +6334,131 @@ fn vesper_inout_result_calls_match() {
     });
 }
 
+/// A `fail_only` callee that borrows a struct `inout` and returns a struct
+/// (the failure record follows the result storage and the arguments), called
+/// from a function that raises its failure again.
+const FAIL_INOUT_RESULTS: &str = "
+copy enum Oops {
+    Big,
+    Other
+}
+copy struct Pair {
+    a: u64,
+    b: u64
+}
+copy struct Counter {
+    n: u64,
+    total: u64
+}
+fn take(inout c: Counter, k: u64) -> Pair eff [Fail[Oops]] {
+    if k > 100 {
+        Fail::raise(Oops::Big);
+    }
+    c.n = wrapping_add(c.n, 1);
+    Pair { a: c.n, b: k }
+}
+fn relay(n: u64) -> u64 eff [Fail[Oops]] {
+    let mut c = Counter { n: n, total: 1 };
+    let p = take(inout c, n);
+    let q = take(inout c, 5);
+    wrapping_add(wrapping_add(p.a, p.b), wrapping_add(q.a, c.n))
+}
+fn main() -> u64 {
+    handle Fail[Oops] in {
+        wrapping_add(relay(3), relay(7))
+    } with {
+        return value => value,
+        raise(error, resume) => 9,
+    }
+}
+";
+
+/// Fail-only inout calls with struct results are emitted from Vesper.
+const MIN_FAIL_INOUT_RESULTS_EMITTED: u64 = 12;
+
+#[test]
+fn vesper_fail_inout_result_calls_match() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(FAIL_INOUT_RESULTS);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        let before = EMITTED_HERE.with(std::cell::Cell::get);
+        let total = both("fail_inout_results", &checked.world, true);
+        let emitted = EMITTED_HERE.with(std::cell::Cell::get) - before;
+        eprintln!(
+            "fail_inout_results: {}; {emitted} functions emitted from Vesper",
+            total.summary()
+        );
+        let ran = if cross() { 0 } else { 2 };
+        assert_eq!((total.worlds, total.ran), (2, ran), "{}", total.summary());
+        assert!(
+            emitted >= MIN_FAIL_INOUT_RESULTS_EMITTED,
+            "only {emitted} fail-only inout result-call functions came from Vesper"
+        );
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
+
+/// A `Some(r)` arm over a sequence's struct element, where `r` is a split
+/// local whose fields are read one by one: its words load from the element.
+const SPLIT_ELEMENT_BIND: &str = "
+copy struct Rec {
+    a: u64,
+    b: u64
+}
+fn sum_recs(in xs: ChunkSeq[Rec]) -> u64 {
+    let mut s: u64 = 0;
+    for k in 0..xs.len() {
+        match xs.try_get(k) {
+            Option::Some(r) => s = wrapping_add(s, wrapping_add(r.a, r.b)),
+            Option::None => {},
+        }
+    }
+    s
+}
+fn first_b(in xs: ChunkSeq[Rec]) -> u64 {
+    match xs.try_get(0) {
+        Option::Some(r) => r.b,
+        Option::None => 0,
+    }
+}
+fn main() -> u64 {
+    let mut xs: ChunkSeq[Rec] = ChunkSeq::new[Rec]();
+    for i in 0..5 {
+        xs.push(Rec { a: i, b: wrapping_add(i, 7) });
+    }
+    wrapping_add(sum_recs(in xs), first_b(in xs))
+}
+";
+
+/// Fused element binds into split locals emitted from Vesper.
+const MIN_SPLIT_ELEMENT_BIND_EMITTED: u64 = 10;
+
+#[test]
+fn vesper_split_element_bind_matches() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(SPLIT_ELEMENT_BIND);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        let before = EMITTED_HERE.with(std::cell::Cell::get);
+        let total = both("split_element_bind", &checked.world, true);
+        let emitted = EMITTED_HERE.with(std::cell::Cell::get) - before;
+        eprintln!(
+            "split_element_bind: {}; {emitted} functions emitted from Vesper",
+            total.summary()
+        );
+        let ran = if cross() { 0 } else { 2 };
+        assert_eq!((total.worlds, total.ran), (2, ran), "{}", total.summary());
+        assert!(
+            emitted >= MIN_SPLIT_ELEMENT_BIND_EMITTED,
+            "only {emitted} split element bind functions came from Vesper"
+        );
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
+
 /// A `Fail::raise` whose `Never` result stands in a struct-typed `if`
 /// (#2962, prism's `decoder_core_new`): one branch raises, the other
 /// builds the struct, which holds sequences and is returned through the

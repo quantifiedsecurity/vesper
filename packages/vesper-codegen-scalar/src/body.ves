@@ -732,6 +732,9 @@ pub const ARG_VIEW: u64 = 3;
 
 // A `Bind` of the wildcard pattern binds no local.
 pub const NO_LOCAL: u64 = 18446744073709551615;
+// A fused bind's local that is a split one: its live words follow the
+// stride and lane (`INST_BIND_FUSED`).
+pub const FUSED_SPLIT_LOCAL: u64 = 18446744073709551614;
 
 const NONE32: u32 = 4294967295;
 const NONE64: u64 = 18446744073709551615;
@@ -3646,6 +3649,7 @@ impl Gen {
                 kind = INST_BIND_FUSED;
                 let mut next: u64 = 0;
                 let mut bound: u64 = 0;
+                let mut split_bound: u64 = NONE64;
                 let stride = u64_at(in self.fused, add(fused, FUSED_STRIDE));
                 if self.body_fused_pattern(inc(i.a), inout next, inout bound) == NONE64
                     || stride == 0
@@ -3656,18 +3660,31 @@ impl Gen {
                     extra.push(NO_LOCAL);
                 } else {
                     let k = self.body_local(in h, bound);
-                    // A split local loads its words from the element
-                    // (`split_write`), not yet planned.
-                    if k == NONE64
-                        || (u64_at(in self.fused, add(fused, FUSED_LANE)) == LANE_PRODUCT
-                            && self.split_of(k) != NONE64)
-                    {
+                    if k == NONE64 {
                         return false;
                     }
-                    extra.push(k);
+                    // A split local loads its words from the element itself,
+                    // not from a copy (`split_write` of the read's address):
+                    // the words some use reads follow the lane.
+                    if u64_at(in self.fused, add(fused, FUSED_LANE)) == LANE_PRODUCT
+                        && self.split_of(k) != NONE64
+                    {
+                        split_bound = self.split_of(k);
+                        extra.push(FUSED_SPLIT_LOCAL);
+                    } else {
+                        extra.push(k);
+                    }
                 }
                 extra.push(stride);
                 extra.push(u64_at(in self.fused, add(fused, FUSED_LANE)));
+                if split_bound != NONE64 {
+                    self.split_live(
+                        u64_at(in self.sp.first, split_bound),
+                        u64_at(in self.sp.count, split_bound),
+                        0,
+                        inout extra
+                    );
+                }
             } else if pat == Pat::Wild {
                 extra.push(NO_LOCAL);
             } else if pat == Pat::Literal {
@@ -3843,9 +3860,10 @@ impl Gen {
                         // a scalar result).
                         let fails = kind == INST_FAIL_CALL;
                         let product = self.body_lane(i.ty) == LANE_PRODUCT;
-                        if kind == INST_WORDS_CALL || (product && fails) {
+                        if kind == INST_WORDS_CALL {
                             return false;
                         }
+
                         kind = INST_INOUT_CALL;
                         if !self.body_inout_args(in h, i, n, inout ops, inout extra) {
                             return false;
