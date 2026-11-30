@@ -29,6 +29,7 @@ const BIND_START: u64 = 2;
 const ASSIGN: Str = "=";
 const WRITE_WORDS: u64 = 3;
 const BINARY_WORDS: u64 = 3;
+const TRY_WORDS: u64 = 1;
 const LITERAL_WORDS: u64 = 3;
 const RIGHT_OPERAND: u64 = 2;
 const READ_MODE: u64 = 2;
@@ -352,6 +353,10 @@ fn return_value(inout state: State, enabled: u64, key: u64) -> Option[bool] {
         Option::Some(v) => v,
         Option::None => return Option::None,
     };
+    record_return(inout state, enabled, sink value)
+}
+
+fn record_return(inout state: State, enabled: u64, sink value: ChunkSeq[u64]) -> Option[bool] {
     if value.len() != state.result_width {
         return Option::None;
     }
@@ -430,6 +435,7 @@ fn path(
                 && !checked
                 && !dividing
                 && inst.op != Op::Seq
+                && inst.op != Op::Try
                 && inst.op != Op::Bind
                 && inst.op != Op::Write
                 && !(inst.op == Op::Read && inst.has_token == 1 && inst.tin == inst.tout))
@@ -440,6 +446,33 @@ fn path(
         let at = inst.a;
         let first = wrapping_add(at, 1);
         let mut bits = ChunkSeq::new[u64]();
+        if inst.op == Op::Try {
+            if state.result_width == state.width
+                || inst.n != TRY_WORDS
+                || l.program.tag(at) != Tag::Value
+                || typed_width(in l, widen_u64(inst.ty)) != state.width
+            {
+                return Option::None;
+            }
+            let mut option = match ssa(in state.keys, in state.words, l.program.op(at)) {
+                Option::Some(v) => v,
+                Option::None => return Option::None,
+            };
+            if option.len() != state.result_width {
+                return Option::None;
+            }
+            let tag = option.try_get(state.width);
+            if tag == Option::Some(state.falsity) {
+                return record_return(inout state, enabled, sink option);
+            }
+            if tag != Option::Some(opposite(state.falsity)) {
+                return Option::None;
+            }
+            option.truncate(state.width);
+            state.keys.push(widen_u64(inst.dest));
+            state.words.push(sink option);
+            continue;
+        }
         if inst.op == Op::Data && state.result_width != state.width {
             let present = match self::word_option::constructor(in l, inst, state.width) {
                 Option::Some(v) => v,
@@ -581,6 +614,14 @@ fn path(
                 Option::Some(v) => v,
                 Option::None => return Option::None,
             };
+            if state.result_width != state.width && bits.len() == state.result_width {
+                if !self::word_option::typed_option(in l, inst.ty, state.width) {
+                    return Option::None;
+                }
+                state.keys.push(widen_u64(inst.dest));
+                state.words.push(sink bits);
+                continue;
+            }
         } else if inst.op == Op::Seq {
             let get = inst.n == self::slice_word::GET_WORDS;
             if (!get && (inst.n != self::slice_word::LENGTH_WORDS || inst.fallible != 0))
