@@ -4,8 +4,12 @@
 use self::enc::{Code, code_new};
 use self::err::{
     WErr, E_MISSING_ENTRY, E_GENERIC_ENTRY, E_INOUT_ENTRY, E_OPEN_ENTRY_ROW,
-    E_INVALID_HOST_CAPABILITY, E_UNHANDLED_ENTRY_EFFECT, werr, werr_syms
+    E_INVALID_HOST_CAPABILITY, E_UNHANDLED_ENTRY_EFFECT, K_UNSUPPORTED, U_EXPORT_TYPE,
+    U_FIRST_CLASS_CONTINUATION, E_EMPTY_EXPORT_STRUCT, E_CONTINUATION_PROJECTION,
+    E_CONTINUATION_ARGUMENT, E_CONTINUATION_CAPTURE, E_CONTINUATION_OPERAND,
+    E_CONTINUATION_TERMINATOR, werr, werr_syms
 };
+use self::err::{E_NARROW_EXPORT_INTEGER, U_INTEGER_WIDTH};
 use @vesper/check-data::util::{push_decimal, w};
 use self::module::{Builder, builder_new};
 use self::ir::{Facts, read_facts, ir_new};
@@ -288,6 +292,7 @@ pub enum WasmModuleResult {
     WasmOpenEntryRow,
     WasmInvalidHostCapability(ChunkSeq[u8], String),
     WasmUnhandledEntryEffect(ChunkSeq[u8]),
+    WasmRefusal(ChunkSeq[u8]),
     WasmDeclined,
 }
 
@@ -311,6 +316,9 @@ pub fn wasm_backend_module(
     if e.kind == no_error {
         return WasmModuleResult::WasmModule;
     }
+    if e.kind == K_UNSUPPORTED {
+        return backend_refusal(in input, e);
+    }
     if e.kind == K_ENTRY {
         match e.site {
             E_MISSING_ENTRY => WasmModuleResult::WasmMissingEntry,
@@ -332,10 +340,7 @@ pub fn wasm_backend_module(
                 WasmModuleResult::WasmInvalidHostCapability(name, signature)
             },
             E_UNHANDLED_ENTRY_EFFECT => {
-                WasmModuleResult::WasmUnhandledEntryEffect(entry_effect_name(
-                    in input,
-                    e.detail_sym
-                ))
+                WasmModuleResult::WasmUnhandledEntryEffect(input_name(in input, e.detail_sym))
             },
             _ => WasmModuleResult::WasmDeclined,
         }
@@ -344,7 +349,34 @@ pub fn wasm_backend_module(
     }
 }
 
-fn entry_effect_name(in input: Slice[u8], effect: u32) -> ChunkSeq[u8] {
+fn backend_refusal(in input: Slice[u8], e: WErr) -> WasmModuleResult {
+    let mut text = ChunkSeq::new[u8]();
+    if e.construct == U_INTEGER_WIDTH && e.site == E_NARROW_EXPORT_INTEGER {
+        text.extend(in "wasm32-wasip2: unsupported IntegerWidth: integer kind ".as_bytes());
+        let name = input_name(in input, e.detail_sym);
+        text.extend(in name.as_slice());
+    } else if e.construct == U_EXPORT_TYPE && e.site == E_EMPTY_EXPORT_STRUCT && e.detail_sym != 0 {
+        text.extend(in "wasm32-wasip2: unsupported ExportType: empty struct ".as_bytes());
+        let name = input_name(in input, e.detail_sym);
+        text.extend(in name.as_slice());
+    } else if e.construct == U_FIRST_CLASS_CONTINUATION
+        && (e.site == E_CONTINUATION_PROJECTION
+            || e.site == E_CONTINUATION_ARGUMENT
+            || e.site == E_CONTINUATION_CAPTURE
+            || e.site == E_CONTINUATION_OPERAND
+            || e.site == E_CONTINUATION_TERMINATOR)
+    {
+        text.extend(in "wasm32-wasip2: unsupported FirstClassContinuation in '".as_bytes());
+        let name = input_name(in input, e.fn_sym);
+        text.extend(in name.as_slice());
+        text.extend(in "': the continuation may only be called directly".as_bytes());
+    } else {
+        return WasmModuleResult::WasmDeclined;
+    }
+    WasmModuleResult::WasmRefusal(text)
+}
+
+fn input_name(in input: Slice[u8], effect: u32) -> ChunkSeq[u8] {
     let mut reader = Reader { pos: 0 };
     let ctx = read_ctx(inout reader, in input);
     let mut name = ChunkSeq::new[u8]();
