@@ -10,15 +10,9 @@ const RECORD_ADD: u8 = 97;
 const RECORD_DELETE: u8 = 100;
 const VARINT_RADIX: u64 = 128;
 const MAX_VARINT_BYTES: u64 = 10;
-const DECIMAL_RADIX: u64 = 10;
-const ASCII_ZERO: u8 = 48;
-const ASCII_ONE: u8 = 49;
-const ASCII_MINUS: u8 = 45;
-const ASCII_SPACE: u8 = 32;
-const ASCII_DELETE: u8 = 100;
-const MAX_TEXT_BYTES: u64 = 16777216;
-const MAX_DECIMAL_TOKEN_BYTES: u64 = 22;
-const ADD_RECORD_LISTS: u64 = 2;
+const SIGN_RADIX: u64 = 2;
+const NEGATIVE_ZERO: u64 = 1;
+use self::live::{records_new, hint_assembly, hint, delete_record, add_record};
 
 struct Decoded {
     value: u64,
@@ -204,40 +198,8 @@ pub fn check(
         || check_mixed(in input_literals, in input_offsets, in input)
 }
 
-// Convert one binary signed integer to a bounded decimal token. This keeps
-// the mixed RAT checker shared with the textual decoder; it never invokes an
-// external tool. A negative zero is not a valid LRAT number.
-fn decimal(inout r#out: ChunkSeq[u8], encoded: u64) -> bool {
-    if r#out.len() > wrapping_sub(MAX_TEXT_BYTES, MAX_DECIMAL_TOKEN_BYTES) {
-        return false;
-    }
-    let negative = encoded % 2 == 1;
-    let mut value = encoded / 2;
-    if negative && value == 0 {
-        return false;
-    }
-    let mut digits = ChunkSeq::new[u8]();
-    loop {
-        digits.push(wrapping_add(ASCII_ZERO, wrapping_u8(value % DECIMAL_RADIX)));
-        value = value / DECIMAL_RADIX;
-        if value == 0 {
-            break;
-        }
-    }
-    if negative {
-        r#out.push(ASCII_MINUS);
-    }
-    for i in 0..digits.len() {
-        r#out.push(
-            digits.try_get(wrapping_sub(wrapping_sub(digits.len(), 1), i)).unwrap_or(ASCII_ZERO)
-        );
-    }
-    r#out.push(ASCII_SPACE);
-    true
-}
-
-// Decode `a` and `d` records to the same checked mixed replay as text LRAT.
-// Nonempty additions without target markers may be pure-pivot RAT steps.
+// Decode mixed records directly. The textual reader builds the same
+// records and the live checker still decides every addition and deletion.
 pub fn check_mixed(
     in input_literals: ChunkSeq[u64],
     in input_offsets: ChunkSeq[u64],
@@ -246,57 +208,82 @@ pub fn check_mixed(
     if input.len() > MAX_BYTES {
         return false;
     }
-    let mut text = ChunkSeq::new[u8]();
-    let mut pos: u64 = 0;
-    let mut steps: u64 = 0;
+    let mut records = records_new();
+    let mut pos = 0u64;
     while pos < input.len() {
-        if steps >= MAX_STEPS
-            || text.len() > wrapping_sub(MAX_TEXT_BYTES, MAX_DECIMAL_TOKEN_BYTES)
-        {
+        if records.kinds.len() >= MAX_STEPS {
             return false;
         }
-        steps = wrapping_add(steps, 1);
-        let record = byte(in input, pos);
+        let kind = byte(in input, pos);
         pos = wrapping_add(pos, 1);
-        if record == RECORD_DELETE {
-            text.push(ASCII_ONE);
-            text.push(ASCII_SPACE);
-            text.push(ASCII_DELETE);
-            text.push(ASCII_SPACE);
-        } else if record == RECORD_ADD {
-            let id = match read_varint(in input, pos) {
-                Option::Some(value) => value,
-                Option::None => return false,
-            };
-            if id.value == 0 || id.value % 2 != 0 || !decimal(inout text, id.value) {
-                return false;
-            }
-            pos = id.next;
-        } else {
-            return false;
-        }
-        let lists = if record == RECORD_ADD {
-            ADD_RECORD_LISTS
-        } else {
-            1
-        };
-        for list in 0..lists {
+        if kind == RECORD_DELETE {
             loop {
                 let item = match read_varint(in input, pos) {
-                    Option::Some(value) => value,
+                    Option::Some(v) => v,
                     Option::None => return false,
                 };
                 pos = item.next;
-                if !decimal(inout text, item.value) {
-                    return false;
-                }
                 if item.value == 0 {
                     break;
                 }
+                if item.value % SIGN_RADIX != 0 {
+                    return false;
+                }
+                records.clauses.push(item.value / SIGN_RADIX);
+            }
+            delete_record(inout records);
+            continue;
+        }
+        if kind != RECORD_ADD {
+            return false;
+        }
+        let id = match read_varint(in input, pos) {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
+        if id.value == 0 || id.value % SIGN_RADIX != 0 {
+            return false;
+        }
+        pos = id.next;
+        let start = records.clauses.len();
+        loop {
+            let literal = match read_varint(in input, pos) {
+                Option::Some(v) => v,
+                Option::None => return false,
+            };
+            pos = literal.next;
+            if literal.value == 0 {
+                break;
+            }
+            if literal.value == NEGATIVE_ZERO {
+                return false;
+            }
+            records.clauses.push(literal.value);
+        }
+        let mut hints = hint_assembly();
+        loop {
+            let entry = match read_varint(in input, pos) {
+                Option::Some(v) => v,
+                Option::None => return false,
+            };
+            pos = entry.next;
+            if entry.value == 0 {
+                break;
+            }
+            if !hint(
+                inout records,
+                inout hints,
+                entry.value / SIGN_RADIX,
+                entry.value % SIGN_RADIX != 0
+            ) {
+                return false;
             }
         }
+        if !add_record(inout records, in hints, id.value / SIGN_RADIX, start) {
+            return false;
+        }
     }
-    self::lrat_text::check_mixed(in input_literals, in input_offsets, in text.as_slice())
+    self::live::check(in input_literals, in input_offsets, in records)
 }
 
 test {
@@ -364,6 +351,10 @@ test {
         bytes.push(6);
         bytes.push(8);
         bytes.push(0);
+        let textual = "5 1 0 -1 2 0\n5 d 1 0\n6 0 3 4 0";
+        if !self::lrat_text::check_mixed(in input, in offsets, in textual.as_bytes()) {
+            return false;
+        }
         if !check(in input, in offsets, in bytes.as_slice()) {
             return false;
         }
@@ -378,6 +369,11 @@ test {
         }
         let ok = bytes.try_set(4, 3);
         let ok = bytes.try_set(15, 1);
+        if check_mixed(in input, in offsets, in bytes.as_slice()) {
+            return false;
+        }
+        let ok = bytes.try_set(15, 0);
+        bytes.push(RECORD_ADD);
         !check_mixed(in input, in offsets, in bytes.as_slice())
     }
 

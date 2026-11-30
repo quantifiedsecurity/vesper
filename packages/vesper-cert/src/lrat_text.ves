@@ -5,12 +5,11 @@
 // enforced while reading hints; the final RUP replay may retain deleted
 // clauses because each addition was justified using only live premises.
 use self::check_lrat_rup;
-use self::live::{Records, RUP, RAT, DELETE, RUP_OR_PURE_RAT};
+use self::live::{records_new, hint_assembly, hint, delete_record, add_record};
 
 const MAX_BYTES: u64 = 16777216;
 const MAX_STEPS: u64 = 1048576;
 const MAX_LITERAL_VARIABLE: u64 = 9223372036854775807;
-const MAX_EXPANDED_HINTS: u64 = 16777216;
 const ASCII_ZERO: u8 = 48;
 const ASCII_NINE: u8 = 57;
 const ASCII_MINUS: u8 = 45;
@@ -255,23 +254,7 @@ pub fn check_mixed(
     if text.len() > MAX_BYTES {
         return false;
     }
-    let mut records = Records {
-        kinds: ChunkSeq::new[u64](),
-        ids: ChunkSeq::new[u64](),
-        pivots: ChunkSeq::new[u64](),
-        clauses: ChunkSeq::new[u64](),
-        clause_offsets: ChunkSeq::new[u64](),
-        targets: ChunkSeq::new[u64](),
-        target_offsets: ChunkSeq::new[u64](),
-        rup_hints: ChunkSeq::new[u64](),
-        rup_offsets: ChunkSeq::new[u64](),
-        rat_hints: ChunkSeq::new[u64](),
-        rat_offsets: ChunkSeq::new[u64]()
-    };
-    records.clause_offsets.push(0);
-    records.target_offsets.push(0);
-    records.rup_offsets.push(0);
-    records.rat_offsets.push(0);
+    let mut records = records_new();
     let mut pos: u64 = 0;
     loop {
         pos = skip_records(in text, pos);
@@ -309,12 +292,7 @@ pub fn check_mixed(
                 }
                 records.clauses.push(deleted.value);
             }
-            records.kinds.push(DELETE);
-            records.ids.push(0);
-            records.pivots.push(0);
-            records.clause_offsets.push(records.clauses.len());
-            records.target_offsets.push(records.targets.len());
-            records.rup_offsets.push(records.rup_hints.len());
+            delete_record(inout records);
             continue;
         }
         let clause_start = records.clauses.len();
@@ -342,63 +320,26 @@ pub fn check_mixed(
                 }
             );
         }
-        records.clause_offsets.push(records.clauses.len());
-        let mut prefix = ChunkSeq::new[u64]();
-        let mut is_rat = false;
+        let mut hints = hint_assembly();
         loop {
-            let hint = match token(in text, pos) {
-                Option::Some(value) => value,
+            let entry = match token(in text, pos) {
+                Option::Some(v) => v,
                 Option::None => return false,
             };
-            pos = hint.next;
-            if hint.value == 0 {
-                if hint.negative {
+            pos = entry.next;
+            if entry.value == 0 {
+                if entry.negative {
                     return false;
                 }
                 break;
             }
-            if hint.negative {
-                if is_rat {
-                    records.rat_offsets.push(records.rat_hints.len());
-                }
-                is_rat = true;
-                records.targets.push(hint.value);
-                let expanded = match checked_add_u64(records.rat_hints.len(), prefix.len()) {
-                    Option::Some(value) => value,
-                    Option::None => return false,
-                };
-                if expanded > MAX_EXPANDED_HINTS {
-                    return false;
-                }
-                records.rat_hints.extend(in prefix.as_slice());
-            } else if is_rat {
-                if records.rat_hints.len() >= MAX_EXPANDED_HINTS {
-                    return false;
-                }
-                records.rat_hints.push(hint.value);
-            } else {
-                prefix.push(hint.value);
-            }
-        }
-        if is_rat {
-            if clause_start == records.clauses.len() {
+            if !hint(inout records, inout hints, entry.value, entry.negative) {
                 return false;
             }
-            records.kinds.push(RAT);
-            records.pivots.push(records.clauses.try_get(clause_start).unwrap_or(0));
-            records.rat_offsets.push(records.rat_hints.len());
-        } else if clause_start != records.clauses.len() {
-            records.kinds.push(RUP_OR_PURE_RAT);
-            records.pivots.push(records.clauses.try_get(clause_start).unwrap_or(0));
-            records.rup_hints.extend(in prefix.as_slice());
-        } else {
-            records.kinds.push(RUP);
-            records.pivots.push(0);
-            records.rup_hints.extend(in prefix.as_slice());
         }
-        records.ids.push(id.value);
-        records.target_offsets.push(records.targets.len());
-        records.rup_offsets.push(records.rup_hints.len());
+        if !add_record(inout records, in hints, id.value, clause_start) {
+            return false;
+        }
     }
     self::live::check(in input_literals, in input_offsets, in records)
 }
