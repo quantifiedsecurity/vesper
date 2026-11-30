@@ -45,14 +45,14 @@ pub fn cases() -> &'static [WasmCase] {
                 });
             }
         }
-        for c in corpus() {
+        for_each_corpus_case(|_, c| {
             if c.world.functions.contains_key("main") {
                 out.push(WasmCase {
-                    name: c.name.clone(),
-                    world: c.world.clone(),
+                    name: c.name,
+                    world: c.world,
                 });
             }
-        }
+        });
         out
     })
 }
