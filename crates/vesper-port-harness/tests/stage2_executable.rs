@@ -592,6 +592,7 @@ fn rust_free_vesper_build_matches_rust() {
         "byte_literal_surface",
         "option_required_surface",
         "option_required_effect",
+        "projected_borrow_surface",
     ] {
         match cli_executable(&wasmtime, &cli, name, &scratch).and_then(|(_, exe)| outcome(&exe)) {
             Ok((Some(42), output)) if output.is_empty() => {}

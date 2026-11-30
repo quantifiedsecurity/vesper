@@ -748,8 +748,9 @@ const CALL_ARG_PATH_OFFSET: u64 = 3;
 pub const PASS_IN: u64 = 0;
 pub const PASS_INOUT: u64 = 1;
 pub const PASS_SINK: u64 = 2;
-// The word of a Read record that holds its passing mode.
+// Read operand offsets following the root and path.
 pub const READ_PASS: u64 = 2;
+const READ_PROJECTIONS: u64 = 3;
 // How deep `body_pattern_end` reads nested patterns.
 const MAX_PATTERN_DEPTH: u64 = 512;
 // `INST_INOUT_CALL`'s argument tags.
@@ -3581,9 +3582,16 @@ impl Gen {
         // An empty tuple `()` is the unit value, as `Codegen::data_into`
         // makes of a layout with no words (bbr `ack_check`, #2873).
         let unit = i.op == Op::Unit || (i.op == Op::Tuple && self.program.op(i.a) == 0);
-        if i.op == Op::Const || unit || i.op == Op::Loop {
+        // Inlining can leave an unused borrow of a record whose fields
+        // now live in registers. This read neither copies nor moves it.
+        let dead_projected_borrow = i.op == Op::Read
+            && self.program.op(add(i.a, READ_PROJECTIONS)) != 0
+            && self.program.op(add(i.a, READ_PASS)) != PASS_SINK
+            && self.body_value_dead(widen_u64(i.dest));
+        let zero_value = unit || dead_projected_borrow;
+        if i.op == Op::Const || zero_value || i.op == Op::Loop {
             if planned == NONE64 {
-                if unit || i.op == Op::Loop {
+                if zero_value || i.op == Op::Loop {
                     kind = INST_ICONST;
                     extra.push(0);
                 } else if i.op != Op::Const {
@@ -3698,27 +3706,35 @@ impl Gen {
             let root = self.program.op(i.a);
             let path_id = self.program.op(inc(i.a));
             let path = self.program.path(path_id);
-            let nproj = self.program.op(add(i.a, 3));
+            let nproj = self.program.op(add(i.a, READ_PROJECTIONS));
+            let pass = self.program.op(add(i.a, READ_PASS));
+            // Checked projected borrows lend the same aggregate address as
+            // a whole-place borrow. The callee accesses its checked fields.
+            let projected_call = nproj != 0
+                && (pass == PASS_IN || pass == PASS_INOUT)
+                && self.body_lane(i.ty) == LANE_PRODUCT
+                && self.body_call_lends(widen_u64(i.dest), pass);
             let k = self.body_local(in h, root);
             let split = k != NONE64 && self.split_of(k) != NONE64;
+            if k == NONE64 || (nproj != 0 && !projected_call) {
+                return false;
+            }
             if split {
                 // A split local's read (splits.ves, #2924).
                 if !self.body_read_split(in h, i, k, inout kind, inout extra) {
                     return false;
                 }
-            } else if k == NONE64 || nproj != 0 {
-                return false;
             } else if path.n == 0 {
                 let local_ty = self.body_local_type(in h, k);
                 if self.body_lane(local_ty) == LANE_PRODUCT {
-                    let pass = self.program.op(add(i.a, READ_PASS));
                     if pass == PASS_IN || pass == PASS_INOUT {
                         // An `inout` read lends the storage itself, as an
                         // `in` one does (a foreign handle argument, #2751).
                         if pass == PASS_INOUT
+                            && !projected_call
                             && !self.body_foreign_lends(widen_u64(i.dest))
                             && !self.body_seq_lends(widen_u64(i.dest))
-                            && !self.body_call_lends(widen_u64(i.dest))
+                            && !self.body_call_lends(widen_u64(i.dest), PASS_INOUT)
                         {
                             return false;
                         }
@@ -3787,7 +3803,7 @@ impl Gen {
                     && (field_pass == PASS_IN
                         || (field_pass == PASS_SINK && self.split_source(widen_u64(i.dest)))
                         || (field_pass == PASS_INOUT
-                            && (self.body_call_lends(widen_u64(i.dest))
+                            && (self.body_call_lends(widen_u64(i.dest), PASS_INOUT)
                                 || self.body_seq_lends(widen_u64(i.dest)))));
                 // A struct field read by value is copied out of its place
                 // (#2811, fnptrs `pick`).
@@ -4202,9 +4218,10 @@ impl Gen {
             // A unit made after a `return` or `raise` statement ends a block
             // takes the block's type, a product when the block's value is
             // (`begin`'s `None => return None`): it is the walk's zero, or
-            // its plan's own request, whatever the lane.
+            // its plan's own request, whatever the lane. An early return
+            // also yields a word zero (Codegen::exit_to).
             if self.body_lane(i.ty) == LANE_PRODUCT
-                && !(unit && (kind == INST_ICONST || kind == INST_PLANNED))
+                && !(zero_value && (kind == INST_ICONST || kind == INST_PLANNED))
                 && kind != INST_READ
                 && kind != INST_READ_COPY
                 && kind != INST_READ_COPY_MOVED
@@ -4223,8 +4240,6 @@ impl Gen {
                 && kind != INST_SPLIT_READ
                 && kind != INST_SPLIT_COPY
                 && kind != INST_RAISE
-                // An early `return` is a word zero whatever type its
-                // expression takes (`Codegen::exit_to`'s `self.zero()`).
                 && kind != INST_EXIT
                 && kind != INST_HANDLE
             {
@@ -5080,10 +5095,10 @@ impl Gen {
     }
 
     // Whether value `v` is an argument a direct call of a program function
-    // borrows `inout` (#2829): a struct or slice place, lent its address.
+    // borrows with `pass` (#2829): a struct or slice place, lent its address.
     // A value nothing uses is lent to no one: the inliner substitutes the
     // callee's `inout` parameter with the place and leaves its read dead.
-    fn body_call_lends(in self, v: u64) -> bool {
+    fn body_call_lends(in self, v: u64, pass: u64) -> bool {
         if self.body_value_dead(v) {
             return true;
         }
@@ -5097,7 +5112,7 @@ impl Gen {
                 }
                 for k in 0..self.program.op(inc(i.a)) {
                     let at = add(add(i.a, CALL_ARGS), wrapping_mul(k, CALL_ARG_WORDS));
-                    if self.program.op(at) == PASS_INOUT && self.program.op(inc(at)) == v {
+                    if self.program.op(at) == pass && self.program.op(inc(at)) == v {
                         return true;
                     }
                 }
