@@ -1,6 +1,6 @@
 use self::proto_map::{
     emit_mapped_framed_codec, emit_mapped_repeated_codec, emit_mapped_u64_codec,
-    emit_mapped_fixed_codec, emit_mapped_bytes_codec
+    emit_mapped_fixed_codec, emit_mapped_bytes_codec, emit_mapped_mixed_singular_codec
 };
 use self::proto_interop_repeated::{normalized_source};
 use self::proto_message::{parse_message, Syntax};
@@ -143,7 +143,20 @@ pub fn compile_editions_wire(
                     )
                 {
                     Option::Some(value) => value,
-                    Option::None => return Result::Err(CompileError::InvalidSchemaPathOrLimit),
+                    Option::None =>
+                        match emit_mapped_mixed_singular_codec(
+                            in schema,
+                            in guest_path,
+                            in package,
+                            limits.max_schema_bytes,
+                            limits.max_fields,
+                            limits.max_map_bytes,
+                            limits.max_source_bytes
+                        )
+                    {
+                        Option::Some(value) => value,
+                        Option::None => return Result::Err(CompileError::InvalidSchemaPathOrLimit),
+                    },
                 },
             },
         },
@@ -157,6 +170,41 @@ pub fn compile_editions_wire(
 }
 
 test {
+    fn test_compiles_mixed_singular_codec_with_sorted_slots_and_map() -> bool {
+        let schema = "edition = \"2024\";\npackage acme;\nmessage M {\nstring title = 9;\nfixed32 id = 2 [features.field_presence = IMPLICIT];\n}";
+        let output = match compile_editions_wire(
+            in EDITIONS_WIRE_PROFILE.as_bytes(),
+            in schema.as_bytes(),
+            in "/in/a.proto".as_bytes(),
+            in "acme".as_bytes(),
+            limits()
+        ) {
+            Result::Ok(value) => value,
+            Result::Err(_) => return false,
+        };
+        let map = match decode_map(in output.source_map.as_slice(), output.source.len(), 512, 3) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let field = match map.entries.try_get(2) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        field.field_number == 2
+            && field.source_line == 5
+            && output
+                .source[field.generated_start..field.generated_end]
+                .eq(in "proto_M_mixed_slot_id".as_bytes())
+            && contains(
+                in output.source.as_slice(),
+                in "proto_M_mixed_slot_title() -> u64 { 1 }".as_bytes()
+            )
+            && contains(
+                in output.source.as_slice(),
+                in "proto_M_mixed_slot_id() -> u64 { 0 }".as_bytes()
+            )
+    }
+
     fn test_compiles_bytes_with_original_edition_spans() -> bool {
         let schema = "edition = \"2024\";\npackage acme;\nmessage M {\noption features.field_presence = IMPLICIT;\nstring title = 5;\nbytes data = 2 [features.field_presence = EXPLICIT];\n}";
         let mut budget = limits();

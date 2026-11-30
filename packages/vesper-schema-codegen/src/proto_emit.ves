@@ -4,7 +4,7 @@ use self::proto_presence::{
 };
 use self::proto_compile::{compile_scalar_schema, compile_mixed_schema, compile_dynamic_schema};
 use self::proto_dynamic::{Kind as DynamicKind};
-use self::proto_scalar_codec::{ScalarKind, ScalarField, ScalarValue, encode, decode};
+use self::proto_scalar_codec::{ScalarKind, ScalarField, ScalarValue, encode, decode, wire_type};
 
 const NEWLINE: u8 = 10;
 const DECIMAL_BASE: u64 = 10;
@@ -60,6 +60,19 @@ fn scalar_variant(kind: ScalarKind) -> String {
         ScalarKind::S64 => "S64",
         ScalarKind::SFixed32 => "SFixed32",
         ScalarKind::SFixed64 => "SFixed64",
+    }
+}
+
+fn emit_dynamic_kind(inout output: ChunkSeq[u8], kind: DynamicKind) {
+    match kind {
+        DynamicKind::Bytes => output.extend(in "Kind::Bytes".as_bytes()),
+        DynamicKind::Text => output.extend(in "Kind::Text".as_bytes()),
+        DynamicKind::Scalar(kind) => {
+            output.extend(in "Kind::Scalar(ScalarKind::".as_bytes());
+            let variant = scalar_variant(kind);
+            output.extend(in variant.as_bytes());
+            output.extend(in ")".as_bytes());
+        },
     }
 }
 
@@ -222,16 +235,7 @@ pub fn emit_dynamic_codec(
         output.extend(in "    fields.push(Field { number: ".as_bytes());
         emit_decimal(inout output, field.number);
         output.extend(in ", kind: ".as_bytes());
-        match field.kind {
-            DynamicKind::Bytes => output.extend(in "Kind::Bytes".as_bytes()),
-            DynamicKind::Text => output.extend(in "Kind::Text".as_bytes()),
-            DynamicKind::Scalar(kind) => {
-                output.extend(in "Kind::Scalar(ScalarKind::".as_bytes());
-                let variant = scalar_variant(kind);
-                output.extend(in variant.as_bytes());
-                output.extend(in ")".as_bytes());
-            },
-        }
+        emit_dynamic_kind(inout output, field.kind);
         if field.repeated {
             output.extend(in ", repeated: true });\n".as_bytes());
         } else {
@@ -263,6 +267,153 @@ pub fn emit_dynamic_codec(
         return Option::None;
     }
     Option::Some(output)
+}
+
+copy enum EditionsWireFamily {
+    EditionsVarint,
+    EditionsFixed,
+    EditionsDelimited,
+}
+
+const EDITIONS_VARINT_WIRE: u64 = 0;
+
+fn editions_family(kind: DynamicKind) -> EditionsWireFamily {
+    match kind {
+        DynamicKind::Scalar(scalar) => if wire_type(scalar) == EDITIONS_VARINT_WIRE {
+            EditionsWireFamily::EditionsVarint
+        } else {
+            EditionsWireFamily::EditionsFixed
+        },
+        DynamicKind::Text | DynamicKind::Bytes => EditionsWireFamily::EditionsDelimited,
+    }
+}
+
+// Generate a slot-based Editions codec for mixed singular fields. Slots
+// keep wire presence, and byte ranges refer to the supplied data buffer.
+pub fn emit_editions_mixed_origins(
+    in source: Slice[u8],
+    in normalized: Slice[u8],
+    max_source_bytes: u64,
+    max_fields: u64,
+    max_output_bytes: u64
+) -> Option[EmittedMessage] {
+    if source.len() != normalized.len() {
+        return Option::None;
+    }
+    let schema = match compile_dynamic_schema(in normalized, max_source_bytes, max_fields) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    let message = match parse_message(in normalized) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    let first_family = match schema.try_get(0) {
+        Option::Some(value) => editions_family(value.kind),
+        Option::None => return Option::None,
+    };
+    let mut mixed = false;
+    for field in schema.as_slice() {
+        if field.repeated {
+            return Option::None;
+        }
+        if editions_family(field.kind) != first_family {
+            mixed = true;
+        }
+    }
+    if !mixed {
+        return Option::None;
+    }
+    let mut output = ChunkSeq::new[u8]();
+    output.extend(
+        in "use @vesper-codegen/core::proto_scalar_codec::{ScalarKind};\nuse @vesper-codegen/core::proto_dynamic::{Field, Kind, Value};\nuse @vesper-codegen/core::proto_interop_mixed::{DecodedMixed, MixedLimits, decode, encode};\n\npub fn "
+            .as_bytes()
+    );
+    let name = normalized[message.name_start..message.name_end];
+    let mut position = start_position();
+    let mut origins = ChunkSeq::new[Origin]();
+    let generated_start = output.len();
+    output.extend(in "proto_".as_bytes());
+    output.extend(in name);
+    output.extend(in "_mixed_schema".as_bytes());
+    origins.push(origin(
+        in source,
+        inout position,
+        message.name_start,
+        message.name_end,
+        generated_start,
+        output.len(),
+        0
+    ));
+    output.extend(
+        in "() -> ChunkSeq[Field] {\n    let mut fields = ChunkSeq::new[Field]();\n".as_bytes()
+    );
+    for field in schema.as_slice() {
+        output.extend(in "    fields.push(Field { number: ".as_bytes());
+        emit_decimal(inout output, field.number);
+        output.extend(in ", kind: ".as_bytes());
+        emit_dynamic_kind(inout output, field.kind);
+        output.extend(in ", repeated: false });\n".as_bytes());
+        if output.len() > max_output_bytes {
+            return Option::None;
+        }
+    }
+    output.extend(in "    fields\n}\n".as_bytes());
+    for field in message.fields.as_slice() {
+        let mut slot: u64 = 0;
+        for item in schema.as_slice() {
+            if item.number == field.number {
+                break;
+            }
+            slot = wrapping_add(slot, 1);
+        }
+        output.extend(in "\npub fn ".as_bytes());
+        let start = output.len();
+        output.extend(in "proto_".as_bytes());
+        output.extend(in name);
+        output.extend(in "_mixed_slot_".as_bytes());
+        output.extend(in normalized[field.name_start..field.name_end]);
+        origins.push(origin(
+            in source,
+            inout position,
+            field.name_start,
+            field.name_end,
+            start,
+            output.len(),
+            field.number
+        ));
+        output.extend(in "() -> u64 { ".as_bytes());
+        emit_decimal(inout output, slot);
+        output.extend(in " }\n".as_bytes());
+        if output.len() > max_output_bytes {
+            return Option::None;
+        }
+    }
+    output.extend(in "\npub fn proto_".as_bytes());
+    output.extend(in name);
+    output.extend(
+        in "_mixed_decode(in bytes: Slice[u8], limits: MixedLimits) -> Option[DecodedMixed] {\n    let fields = proto_"
+            .as_bytes()
+    );
+    output.extend(in name);
+    output.extend(
+        in "_mixed_schema();\n    decode(in fields.as_slice(), in bytes, limits)\n}\n\npub fn proto_"
+            .as_bytes()
+    );
+    output.extend(in name);
+    output.extend(
+        in "_mixed_encode(in values: Slice[Option[Value]], in data: Slice[u8], in unknown: Slice[u8], limits: MixedLimits) -> Option[ChunkSeq[u8]] {\n    let fields = proto_"
+            .as_bytes()
+    );
+    output.extend(in name);
+    output.extend(
+        in "_mixed_schema();\n    encode(in fields.as_slice(), in values, in data, in unknown, limits)\n}\n"
+            .as_bytes()
+    );
+    if output.len() > max_output_bytes {
+        return Option::None;
+    }
+    Option::Some(EmittedMessage { source: output, origins: origins })
 }
 
 // Generated framed values retain absolute ranges into the original input.
