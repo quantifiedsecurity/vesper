@@ -329,14 +329,7 @@ fn stage2_builds_the_rust_free_vesper() {
         return;
     }
     let exe = scratch.join("vesper");
-    checked(
-        Command::new(LINKER)
-            .arg(&object)
-            .arg("-o")
-            .arg(&exe)
-            .arg("-lm"),
-    )
-    .unwrap();
+    link(&object, &built.link, &scratch, &exe).unwrap();
     for args in CLI_ANSWERS {
         let ours = run(Command::new(&exe).args(*args)).unwrap();
         let theirs = run(Command::new(&compiler).args(*args)).unwrap();
