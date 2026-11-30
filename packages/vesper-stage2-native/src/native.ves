@@ -1,3 +1,8 @@
+use self::patterns::{
+    EnumPatternField, enum_pattern_fields, nested_match_covers, is_test_pattern, match_arm,
+    pattern_payload, LITERAL_WORDS, PATTERN_HEADER_WORDS, NAMED_FIELD_HEADER_WORDS,
+    LITERAL_PATTERN_WORDS, RANGE_PATTERN_WORDS, CONSTRUCTOR_PATTERN_NAME, CONSTRUCTOR_PATTERN_COUNT
+};
 use @vesper/hybrid-native-backend::coff::{coff_unwind};
 use @vesper/hybrid-native-backend::scalar::{
     encode_windows_function, WINDOWS_ABI, FLOAT_STACK_ARGUMENT
@@ -13,8 +18,8 @@ use self::call_graph::{
 };
 use self::abi::{ScalarKind, abi_width, is_aggregate, is_float, is_integer, is_signed, scalar_kind};
 use self::abi::{
-    ENUM_TAG_CELLS, EnumVariant, enum_cells, enum_field_kind, enum_variant, instantiated_field_type,
-    product_adt, product_count, product_field_type, struct_variant
+    ENUM_TAG_CELLS, EnumVariant, enum_cells, enum_variant, instantiated_field_type, product_adt,
+    product_count, product_field_type, struct_variant
 };
 use @vesper/check-data::types::{TyKind, TyPass};
 use @vesper/check-data::util::{add, inc, n32, push_decimal, u32_at, w};
@@ -66,7 +71,6 @@ use @vesper/stage2::float_math::{
     UNARY_FLOAT_ARGUMENTS, math_arity, math_op
 };
 
-const LITERAL_WORDS: u64 = 3;
 const BINARY_WORDS: u64 = 3;
 const UNARY_WORDS: u64 = 2;
 const EMPTY_TUPLE_WORDS: u64 = 1;
@@ -87,15 +91,6 @@ const READ_PATH: u64 = 1;
 const READ_PASS: u64 = 2;
 const READ_PROJECTIONS: u64 = 3;
 const BIND_PATTERN: u64 = 1;
-const PATTERN_HEADER_WORDS: u64 = 3;
-const NAMED_FIELD_HEADER_WORDS: u64 = 1 + PATTERN_HEADER_WORDS;
-const LITERAL_PATTERN_WORDS: u64 = PATTERN_HEADER_WORDS + LITERAL_WORDS;
-const RANGE_PATTERN_WORDS: u64 = PATTERN_HEADER_WORDS
-    + LITERAL_PATTERN_WORDS
-    + LITERAL_PATTERN_WORDS;
-const CONSTRUCTOR_PATTERN_NAME: u64 = PATTERN_HEADER_WORDS;
-const CONSTRUCTOR_PATTERN_COUNT: u64 = 5;
-const CONSTRUCTOR_PATTERN_FIELDS: u64 = 6;
 const BIND_NAME: u64 = BIND_PATTERN + PATTERN_HEADER_WORDS;
 const RESULT_VARIANTS: u32 = 2;
 const RESULT_TYPE_ARGUMENTS: u64 = 2;
@@ -806,8 +801,18 @@ fn enum_data_variant(in low: L, inst: InstRow, in m: Function) -> Option[EnumVar
     for i in 0..count {
         let field = low.ctx.world.field(add(w(shape.variant.fa), i));
         let value = struct_member(in low, inst, field.name);
-        if value == NO_VALUE || m.kind(value) != enum_field_kind(in low, inst.ty, field.ty) {
+        let ty = instantiated_field_type(in low, inst.ty, field.ty);
+        let kind = scalar_kind(in low, ty);
+        if value == NO_VALUE || m.kind(value) != kind {
             return Option::None;
+        }
+        if kind == ScalarKind::Enum {
+            match m.product(add(m.arguments, value)) {
+                Option::Some(product) => if product.ty != ty {
+                    return Option::None;
+                },
+                Option::None => return Option::None,
+            };
         }
     }
     Option::Some(shape)
@@ -1925,137 +1930,6 @@ fn block_parameter(in low: L, b: BlockRow) -> u64 {
     }
 }
 
-fn is_test_pattern(kind: u64) -> bool {
-    kind == Pat::Literal || kind == Pat::Range
-}
-
-fn pattern_payload(in low: L, at: u64, end: u64) -> u64 {
-    if end < at || wrapping_sub(end, at) < PATTERN_HEADER_WORDS {
-        return NO_VALUE;
-    }
-    let extra = match low.program.op(at) {
-        Pat::Wild => 0,
-        Pat::Bind | Pat::Tuple => 1,
-        Pat::Literal => LITERAL_WORDS,
-        Pat::Range => {
-            let first = add(at, PATTERN_HEADER_WORDS);
-            let last = add(first, LITERAL_PATTERN_WORDS);
-            if wrapping_sub(end, at) < RANGE_PATTERN_WORDS
-                || low.program.op(first) != Pat::Literal
-                || low.program.op(last) != Pat::Literal
-            {
-                return NO_VALUE;
-            }
-            add(LITERAL_PATTERN_WORDS, LITERAL_PATTERN_WORDS)
-        },
-        Pat::Constructor => wrapping_sub(CONSTRUCTOR_PATTERN_FIELDS, PATTERN_HEADER_WORDS),
-        _ => return NO_VALUE,
-    };
-    let next = add(add(at, PATTERN_HEADER_WORDS), extra);
-    if next > end { NO_VALUE } else { next }
-}
-
-copy struct MatchArm {
-    target: u64,
-    tests: u64,
-}
-
-fn enum_pattern_child(in low: L, field: u64, end: u64) -> u64 {
-    if field >= end || low.program.tag(field) != Tag::Name {
-        return NO_VALUE;
-    }
-    let at = inc(field);
-    let next = pattern_payload(in low, at, end);
-    if next == NO_VALUE {
-        return NO_VALUE;
-    }
-    let kind = low.program.op(at);
-    if kind == Pat::Constructor
-        || (kind == Pat::Tuple && low.program.op(add(at, PATTERN_HEADER_WORDS)) != 0)
-    {
-        NO_VALUE
-    } else {
-        next
-    }
-}
-
-fn enum_match_arm(in low: L, pattern: u64, end: u64) -> MatchArm {
-    let invalid = MatchArm { target: NO_VALUE, tests: 0 };
-    let mut field = pattern_payload(in low, pattern, end);
-    if field == NO_VALUE {
-        return invalid;
-    }
-    let count = low.program.op(add(pattern, CONSTRUCTOR_PATTERN_COUNT));
-    let mut tests: u64 = 1;
-    for _ in 0..count {
-        let next = enum_pattern_child(in low, field, end);
-        if next == NO_VALUE {
-            return invalid;
-        }
-        if is_test_pattern(low.program.op(inc(field))) {
-            tests = inc(tests);
-        }
-        field = next;
-    }
-    if field >= end || low.program.tag(field) != Tag::Block {
-        invalid
-    } else {
-        MatchArm { target: field, tests: tests }
-    }
-}
-
-fn match_arm(in low: L, pattern: u64, end: u64, tagged: bool) -> MatchArm {
-    let invalid = MatchArm { target: NO_VALUE, tests: 0 };
-    if tagged && pattern < end && low.program.op(pattern) == Pat::Constructor {
-        return enum_match_arm(in low, pattern, end);
-    }
-    let mut at = pattern;
-    let mut fields = ChunkSeq::new[bool]();
-    fields.push(false);
-    let mut tests: u64 = 0;
-    loop {
-        let named = match fields.pop() {
-            Option::Some(named) => named,
-            Option::None => break,
-        };
-        if named {
-            if at >= end || low.program.tag(at) != Tag::Name {
-                return invalid;
-            }
-            at = inc(at);
-        }
-        let next = pattern_payload(in low, at, end);
-        if next == NO_VALUE {
-            return invalid;
-        }
-        let kind = low.program.op(at);
-        if kind == Pat::Tuple || kind == Pat::Constructor {
-            let named_children = kind == Pat::Constructor;
-            let count_at = if named_children {
-                CONSTRUCTOR_PATTERN_COUNT
-            } else {
-                PATTERN_HEADER_WORDS
-            };
-            let count = low.program.op(add(at, count_at));
-            if count > wrapping_sub(end, next) / PATTERN_HEADER_WORDS {
-                return invalid;
-            }
-            for _ in 0..count {
-                fields.push(named_children);
-            }
-        }
-        if is_test_pattern(kind) {
-            tests = inc(tests);
-        }
-        at = next;
-    }
-    if at >= end || low.program.tag(at) != Tag::Block {
-        invalid
-    } else {
-        MatchArm { target: at, tests: tests }
-    }
-}
-
 copy struct PatternLeaf {
     value: u64,
     operand: u64,
@@ -2065,60 +1939,6 @@ copy struct PatternLeaf {
 copy struct PatternValue {
     value: u64,
     named_field: bool,
-}
-
-copy struct EnumPatternField {
-    value: u64,
-    kind: u8,
-    pattern: u64,
-}
-
-fn enum_pattern_fields(
-    in low: L,
-    product: Product,
-    pattern: u64,
-    end: u64,
-    inout children: ChunkSeq[EnumPatternField]
-) -> Option[u64] {
-    if scalar_kind(in low, product.ty) != ScalarKind::Enum
-        || low.program.op(pattern) != Pat::Constructor
-    {
-        return Option::None;
-    }
-    let constructor = n32(low.program.op(add(pattern, CONSTRUCTOR_PATTERN_NAME)));
-    let shape = match enum_variant(in low, product.ty, constructor) {
-        Option::Some(shape) => shape,
-        Option::None => return Option::None,
-    };
-    let mut field = pattern_payload(in low, pattern, end);
-    let count = low.program.op(add(pattern, CONSTRUCTOR_PATTERN_COUNT));
-    if field == NO_VALUE || count > w(shape.variant.fc) {
-        return Option::None;
-    }
-    for _ in 0..count {
-        let next = enum_pattern_child(in low, field, end);
-        if next == NO_VALUE {
-            return Option::None;
-        }
-        let index = low.ctx.world.find_field(shape.variant, n32(low.program.op(field)));
-        let position = wrapping_sub(w(index), w(shape.variant.fa));
-        if position >= w(shape.variant.fc) {
-            return Option::None;
-        }
-        let kind = enum_field_kind(in low, product.ty, low.ctx.world.field(w(index)).ty);
-        let child = inc(field);
-        if low.program.op(child) == Pat::Tuple && kind != ScalarKind::Unit {
-            return Option::None;
-        }
-        let value = add(add(product.first_child, ENUM_TAG_CELLS), position);
-        children.push(EnumPatternField { value: value, kind: kind, pattern: child });
-        field = next;
-    }
-    if field == end {
-        Option::Some(shape.ordinal)
-    } else {
-        Option::None
-    }
 }
 
 fn pattern_leaves(
@@ -2624,7 +2444,8 @@ fn enum_binding_fields(
     };
     enum_pattern_fields(
         in low,
-        product,
+        product.ty,
+        product.first_child,
         add(inst.a, BIND_PATTERN),
         add(inst.a, inst.n),
         inout fields
@@ -2659,7 +2480,7 @@ fn plan_enum_binding(
             Option::None => return false,
         };
         let pattern = low.program.op(field.pattern);
-        if !matched && is_test_pattern(pattern) {
+        if !matched && (is_test_pattern(pattern) || pattern == Pat::Constructor) {
             return false;
         }
         if pattern == Pat::Bind {
@@ -2670,7 +2491,7 @@ fn plan_enum_binding(
             let name = n32(low.program.op(at));
             if !record_binding(name, m.values.len(), inout m) {
                 let old = wrapping_sub(w(u32_at(in m.bindings, w(name))), 1);
-                if !matched || m.value_kind(old) != field.kind {
+                if !matched || field.kind == ScalarKind::Enum || m.value_kind(old) != field.kind {
                     return false;
                 }
                 if field.kind != ScalarKind::Unit {
@@ -2680,7 +2501,16 @@ fn plan_enum_binding(
             }
             m.kinds.push(field.kind);
             m.values.push(value_new(block));
-            m.product_indices.push(NO_VALUE);
+            if field.kind == ScalarKind::Enum {
+                m.product_indices.push(m.products.len());
+                m.products.push(Product {
+                    ty: field.ty,
+                    instruction: NO_VALUE,
+                    first_child: field.value
+                });
+            } else {
+                m.product_indices.push(NO_VALUE);
+            }
         }
     }
     true
@@ -2696,7 +2526,10 @@ fn lower_enum_binding(in low: L, inst: InstRow, block: u64, inout m: Function) -
             Option::Some(field) => field,
             Option::None => return false,
         };
-        if low.program.op(field.pattern) != Pat::Bind || field.kind == ScalarKind::Unit {
+        if low.program.op(field.pattern) != Pat::Bind
+            || field.kind == ScalarKind::Unit
+            || field.kind == ScalarKind::Enum
+        {
             continue;
         }
         let name = n32(low.program.op(add(field.pattern, PATTERN_HEADER_WORDS)));
@@ -3121,7 +2954,8 @@ fn enum_target_for_tag(in low: L, b: BlockRow, product: Product, tag: u64) -> u6
         }
         let ordinal = match enum_pattern_fields(
             in low,
-            product,
+            product.ty,
+            product.first_child,
             pattern,
             shape.target,
             inout fields
@@ -3171,7 +3005,8 @@ fn plan_enum_match(in low: L, b: BlockRow, source: u64, block: u64, inout m: Fun
         let mut fields = ChunkSeq::new[EnumPatternField]();
         let ordinal = match enum_pattern_fields(
             in low,
-            product,
+            product.ty,
+            product.first_child,
             pattern,
             shape.target,
             inout fields
@@ -3190,7 +3025,8 @@ fn plan_enum_match(in low: L, b: BlockRow, source: u64, block: u64, inout m: Fun
                 Option::Some(field) => field,
                 Option::None => return false,
             };
-            if is_test_pattern(low.program.op(field.pattern))
+            let pat = low.program.op(field.pattern);
+            if (is_test_pattern(pat) || pat == Pat::Constructor)
                 && !plan_match_operand(inout m, field.value, arm, block)
             {
                 return false;
@@ -3406,6 +3242,7 @@ fn plan_homes(in low: L, f: FnR, row: FnRow, inout m: Function) -> bool {
                     };
                     if low.program.op(field.pattern) == Pat::Bind
                         && field.kind != ScalarKind::Unit
+                        && field.kind != ScalarKind::Enum
                         && !m.use_in(field.value, block)
                     {
                         return false;
@@ -3454,7 +3291,7 @@ fn plan_homes(in low: L, f: FnR, row: FnRow, inout m: Function) -> bool {
                     let field = low.ctx.world.field(add(w(shape.variant.fa), i));
                     let value = struct_member(in low, inst, field.name);
                     if m.kind(value) != ScalarKind::Unit
-                        && !m.use_in(add(m.arguments, value), block)
+                        && !plan_value(in low, value, block, inout m)
                     {
                         return false;
                     }
@@ -4630,18 +4467,29 @@ fn lower_enum_data(in low: L, inst: InstRow, block: u64, inout m: Function) -> b
         return false;
     }
     let count = enum_cells(in low, product.ty);
-    for i in ENUM_TAG_CELLS..count {
-        let position = wrapping_sub(i, ENUM_TAG_CELLS);
-        let raw = if position >= w(shape.variant.fc) {
-            m.record(CONSTANT, 0, 0, 0)
+    let mut cell = ENUM_TAG_CELLS;
+    for position in 0..w(shape.variant.fc) {
+        let field = low.ctx.world.field(add(w(shape.variant.fa), position));
+        let source = struct_member(in low, inst, field.name);
+        let kind = m.kind(source);
+        let value = add(m.arguments, source);
+        if kind == ScalarKind::Enum {
+            let mut fields = ChunkSeq::new[u64]();
+            if !product_cells(in low, value, in m, inout fields) {
+                return false;
+            }
+            for i in 0..fields.len() {
+                let raw = m.read(fields.try_get(i).unwrap_or(NO_VALUE), block);
+                if raw == NO_VALUE || !m.define(add(product.first_child, cell), block, raw) {
+                    return false;
+                }
+                cell = inc(cell);
+            }
         } else {
-            let field = low.ctx.world.field(add(w(shape.variant.fa), position));
-            let source = struct_member(in low, inst, field.name);
-            let kind = m.kind(source);
-            if kind == ScalarKind::Unit {
+            let raw = if kind == ScalarKind::Unit {
                 m.record(CONSTANT, 0, 0, 0)
             } else {
-                let value = m.read(add(m.arguments, source), block);
+                let value = m.read(value, block);
                 if value == NO_VALUE {
                     return false;
                 }
@@ -4653,9 +4501,16 @@ fn lower_enum_data(in low: L, inst: InstRow, block: u64, inout m: Function) -> b
                 } else {
                     value
                 }
+            };
+            if !m.define(add(product.first_child, cell), block, raw) {
+                return false;
             }
-        };
-        if !m.define(add(product.first_child, i), block, raw) {
+            cell = inc(cell);
+        }
+    }
+    for i in cell..count {
+        let zero = m.record(CONSTANT, 0, 0, 0);
+        if !m.define(add(product.first_child, i), block, zero) {
             return false;
         }
     }
@@ -6380,6 +6235,7 @@ fn lower_enum_match(
     let end = add(b.ta, b.tn);
     let count = low.program.op(add(b.ta, MATCH_ARM_COUNT));
     let mut pattern = add(b.ta, MATCH_FIRST_ARM);
+    let mut nested = false;
     for arm in 0..count {
         let shape = match_arm(in low, pattern, end, true);
         if shape.target == NO_VALUE {
@@ -6397,7 +6253,8 @@ fn lower_enum_match(
         let mut fields = ChunkSeq::new[EnumPatternField]();
         let ordinal = match enum_pattern_fields(
             in low,
-            product,
+            product.ty,
+            product.first_child,
             pattern,
             shape.target,
             inout fields
@@ -6408,9 +6265,6 @@ fn lower_enum_match(
         if coverage.excludes_rest(ordinal, shape.tests) {
             let _ = m.record(JUMP_LABEL, label, 0, 0);
             return true;
-        }
-        if inc(arm) == count {
-            return false;
         }
         let tag = match_value(inout m, product.first_child, arm, block);
         if tag == NO_VALUE {
@@ -6423,6 +6277,21 @@ fn lower_enum_match(
                 Option::None => return false,
             };
             let pat = low.program.op(field.pattern);
+            if pat == Pat::Constructor {
+                let name = n32(low.program.op(add(field.pattern, CONSTRUCTOR_PATTERN_NAME)));
+                let shape = match enum_variant(in low, field.ty, name) {
+                    Option::Some(shape) => shape,
+                    Option::None => return false,
+                };
+                let raw = match_value(inout m, field.value, arm, block);
+                if raw == NO_VALUE {
+                    return false;
+                }
+                let test = m.record(COMPARE_IMMEDIATE, raw, shape.ordinal, NOT_EQUAL);
+                condition = m.record(OR, condition, test, BYTE_BITS);
+                nested = true;
+                continue;
+            }
             if pat == Pat::Range {
                 let raw = match_value(inout m, field.value, arm, block);
                 let test = range_mismatch(in low, field.pattern, field.kind, raw, inout m);
@@ -6453,6 +6322,11 @@ fn lower_enum_match(
         }
         match_branch(condition, label, inout m);
         pattern = inc(shape.target);
+    }
+    if nested && nested_match_covers(in low, product.ty, add(b.ta, MATCH_FIRST_ARM), end, count) {
+        // An invalid tag from a foreign caller cannot select a branch.
+        let _ = m.record(BLOCK_RETURN, TRAP_VALUE, 0, 0);
+        return true;
     }
     false
 }

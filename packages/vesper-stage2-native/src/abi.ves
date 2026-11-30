@@ -187,6 +187,8 @@ pub fn is_aggregate(kind: u8) -> bool {
 }
 
 pub const ENUM_TAG_CELLS: u64 = 1;
+const MAX_ENUM_NESTING: u64 = 32;
+const MAX_ENUM_LAYOUT_NODES: u64 = 4096;
 const PATH_SEPARATOR: u8 = 58;
 const PATH_SEPARATOR_BYTES: u64 = 2;
 
@@ -255,28 +257,57 @@ pub fn instantiated_field_type(in low: L, ty: u32, field: u32) -> u32 {
     field
 }
 
-pub fn enum_field_kind(in low: L, ty: u32, field: u32) -> u8 {
-    scalar_kind(in low, instantiated_field_type(in low, ty, field))
-}
-
 // The native enum layout is one tag word and enough cells for its largest payload.
 pub fn enum_cells(in low: L, ty: u32) -> u64 {
+    let mut budget = MAX_ENUM_LAYOUT_NODES;
+    nested_enum_cells(in low, ty, MAX_ENUM_NESTING, inout budget)
+}
+
+pub fn enum_field_cells(in low: L, ty: u32) -> u64 {
+    let mut budget = MAX_ENUM_LAYOUT_NODES;
+    nested_field_cells(in low, ty, MAX_ENUM_NESTING, inout budget)
+}
+
+fn nested_field_cells(in low: L, ty: u32, depth: u64, inout budget: u64) -> u64 {
+    let kind = scalar_kind(in low, ty);
+    if kind == ScalarKind::Enum {
+        nested_enum_cells(in low, ty, depth, inout budget)
+    } else if abi_width(kind) != 0 || kind == ScalarKind::Unit {
+        1
+    } else {
+        0
+    }
+}
+
+fn nested_enum_cells(in low: L, ty: u32, depth: u64, inout budget: u64) -> u64 {
+    if depth == 0 || budget == 0 {
+        return 0;
+    }
+    budget = wrapping_sub(budget, 1);
     let adt = product_adt(in low, ty);
     let mut payload: u64 = 0;
     for i in 0..w(adt.vn) {
         let variant = low.ctx.world.variant(add(w(adt.va), i));
+        let mut cells: u64 = 0;
         for field in 0..w(variant.fc) {
-            let kind = enum_field_kind(
+            let field_type = instantiated_field_type(
                 in low,
                 ty,
                 low.ctx.world.field(add(w(variant.fa), field)).ty
             );
-            if abi_width(kind) == 0 && kind != ScalarKind::Unit {
+            let width = nested_field_cells(
+                in low,
+                field_type,
+                wrapping_sub(depth, 1),
+                inout budget
+            );
+            if width == 0 {
                 return 0;
             }
+            cells = add(cells, width);
         }
-        if w(variant.fc) > payload {
-            payload = w(variant.fc);
+        if cells > payload {
+            payload = cells;
         }
     }
     add(ENUM_TAG_CELLS, payload)
