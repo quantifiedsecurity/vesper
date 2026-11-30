@@ -4061,6 +4061,12 @@ const FFI_VSYS: &str = r#"sys library Probe (
 "#;
 
 const FFI_SOURCE: &str = "
+copy struct Tag {
+    id: u32
+}
+fn tagged(t: Tag, b: u64) -> u32 eff [Ffi[Probe]] {
+    Probe::probe_sum(t.id, b)
+}
 fn sum(a: u32, b: u64) -> u32 eff [Ffi[Probe]] {
     Probe::probe_sum(a, b)
 }
@@ -4088,7 +4094,7 @@ fn peek(in c: Ctx) -> u64 eff [Ffi[Probe]] {
     Probe::probe_peek(in c)
 }
 fn close(sink c: Ctx) -> u64 eff [Ffi[Probe]] {
-    Probe::probe_free(c);
+    Probe::probe_free(sink c);
     0
 }
 fn blen(in b: Slice[u8]) -> u64 eff [Ffi[Probe]] {
@@ -4106,7 +4112,7 @@ fn fill(inout b: Slice[u8]) eff [Ffi[Probe]] {
 fn opened() -> bool eff [Ffi[Probe]] {
     match Probe::probe_new() {
         Some(c) => {
-            Probe::probe_free(c);
+            Probe::probe_free(sink c);
             true
         },
         None => false,
@@ -4176,6 +4182,7 @@ fn put_once(fd: i32, in data: Slice[u8]) -> i64 eff [Ffi[Probe]] {
 }
 fn main() -> u64 eff [Ffi[Probe]] {
     let _pt = put_once(2, in \"xy\".as_bytes());
+    let _tg = tagged(Tag { id: 7 }, 8);
     let _sa = stat_of(5);
     let _lk = looked();
     let _va = varied(1, 2);
@@ -4204,7 +4211,7 @@ fn main() -> u64 eff [Ffi[Probe]] {
             let mut c = c;
             let k = use_ctx(inout c, s);
             let p = peek(in c);
-            let _z = close(c);
+            let _z = close(sink c);
             wrapping_add(wrapping_add(t, u), wrapping_add(wrapping_add(p, l), widen_u64(wrapping_add(k, n))))
         },
         None => 0,
@@ -4501,7 +4508,7 @@ const MIN_FNPTRS_BODIES: u64 = 14;
 /// (a struct in its C layout lent `inout` and `in` to a pointer) and
 /// `put_once` (a sub-slice lent to C after the bounds check's branch, every
 /// argument read again before the call), at both optimizer settings.
-const MIN_FOREIGN_BODIES: u64 = 54;
+const MIN_FOREIGN_BODIES: u64 = 58;
 
 // #2654 slice 3: the `Option` results of `try_byte_at` and a slice's
 // `try_get`, kept as words or built in memory (`seq_option`).
