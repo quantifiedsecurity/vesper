@@ -11,17 +11,64 @@ const MESSAGE_NAME: u64 = 1;
 const MESSAGE_FIELD: u64 = 2;
 const MESSAGE_NESTED: u64 = 3;
 const MESSAGE_EXTENSION: u64 = 6;
+const MESSAGE_ONEOF: u64 = 8;
+const FIELD_NAME: u64 = 1;
 const FIELD_NUMBER: u64 = 3;
 const FIELD_LABEL: u64 = 4;
 const FIELD_TYPE: u64 = 5;
 const FIELD_TYPE_NAME: u64 = 6;
-const TYPE_GROUP: u64 = 10;
-const TYPE_MESSAGE: u64 = 11;
-const TYPE_MAX: u64 = 18;
-const LABEL_REPEATED: u64 = 3;
+const FIELD_ONEOF_INDEX: u64 = 9;
+const FIELD_PROTO3_OPTIONAL: u64 = 17;
+const MAX_ONEOF_INDEX: u64 = 2147483647;
 const WIRE_VARINT: u64 = 0;
 const DOT: u8 = 46;
 pub const HARD_DEPTH: u64 = 64;
+
+pub enum DescriptorTypeCode: u64 {
+    Double = 1,
+    Float = 2,
+    Int64 = 3,
+    Uint64 = 4,
+    Int32 = 5,
+    Fixed64 = 6,
+    Fixed32 = 7,
+    Bool = 8,
+    String = 9,
+    Group = 10,
+    Message = 11,
+    Bytes = 12,
+    Uint32 = 13,
+    Enum = 14,
+    Sfixed32 = 15,
+    Sfixed64 = 16,
+    Sint32 = 17,
+    Sint64 = 18,
+}
+
+enum DescriptorLabel: u64 {
+    Optional = 1,
+    Required = 2,
+    Repeated = 3,
+}
+
+pub copy enum DescriptorCardinality {
+    SingularOptional,
+    SingularRequired,
+    RepeatedElements,
+}
+
+pub copy struct DescriptorField {
+    pub parent: u32,
+    pub number: u64,
+    pub kind: u64,
+    pub cardinality: DescriptorCardinality,
+    // Ranges index the binary descriptor set passed to the reader.
+    pub name: ByteRange,
+    pub type_name: Option[ByteRange],
+    pub descriptor: ByteRange,
+    pub oneof_index: Option[u64],
+    pub proto3_optional: bool,
+}
 
 pub copy struct DescriptorLimits {
     pub max_bytes: u64,
@@ -260,6 +307,109 @@ fn add_file(
     true
 }
 
+copy struct FieldParts {
+    name: Option[ByteRange],
+    type_name: Option[ByteRange],
+    number: u64,
+    label: u64,
+    kind: u64,
+    oneof_index: Option[u64],
+    proto3_optional: bool,
+}
+
+fn field_parts(
+    in data: Slice[u8],
+    range: ByteRange,
+    limits: DescriptorLimits
+) -> Option[FieldParts] {
+    let bytes = data[range.start..range.end];
+    let record = match fields(in bytes, limits) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    let mut number: Option[u64] = Option::None;
+    let mut label: Option[u64] = Option::None;
+    let mut kind: Option[u64] = Option::None;
+    let mut name: Option[ByteRange] = Option::None;
+    let mut type_name: Option[ByteRange] = Option::None;
+    let mut oneof_index: Option[u64] = Option::None;
+    let mut proto3_optional: Option[u64] = Option::None;
+    for field in record.as_slice() {
+        if field.number == FIELD_NAME || field.number == FIELD_TYPE_NAME {
+            let value = match payload(in bytes, field, range.start) {
+                Option::Some(value) => Option::Some(value),
+                Option::None => return Option::None,
+            };
+            if field.number == FIELD_NAME && name == Option::None {
+                name = value;
+            } else if field.number == FIELD_TYPE_NAME && type_name == Option::None {
+                type_name = value;
+            } else {
+                return Option::None;
+            }
+        } else if field.number == FIELD_NUMBER
+            || field.number == FIELD_LABEL
+            || field.number == FIELD_TYPE
+            || field.number == FIELD_ONEOF_INDEX
+            || field.number == FIELD_PROTO3_OPTIONAL
+        {
+            let value = match scalar(in bytes, field) {
+                Option::Some(value) => value,
+                Option::None => return Option::None,
+            };
+            if field.number == FIELD_NUMBER && number == Option::None {
+                number = Option::Some(value);
+            } else if field.number == FIELD_LABEL && label == Option::None {
+                label = Option::Some(value);
+            } else if field.number == FIELD_TYPE && kind == Option::None {
+                kind = Option::Some(value);
+            } else if field.number == FIELD_ONEOF_INDEX
+                && oneof_index == Option::None
+                && value <= MAX_ONEOF_INDEX
+            {
+                oneof_index = Option::Some(value);
+            } else if field.number == FIELD_PROTO3_OPTIONAL
+                && proto3_optional == Option::None
+                && value <= 1
+            {
+                proto3_optional = Option::Some(value);
+            } else {
+                return Option::None;
+            }
+        }
+    }
+    let number = match number {
+        Option::Some(value) => value,
+        Option::None => return Option::None
+    };
+    let label = match label {
+        Option::Some(value) => value,
+        Option::None => return Option::None
+    };
+    let kind = match kind {
+        Option::Some(value) => value,
+        Option::None => return Option::None
+    };
+    if !valid_proto_field_number(number)
+        || label < DescriptorLabel::Optional
+        || label > DescriptorLabel::Repeated
+        || kind < DescriptorTypeCode::Double
+        || kind > DescriptorTypeCode::Sint64
+        || kind == DescriptorTypeCode::Group
+    {
+        return Option::None;
+    }
+    Option::Some(FieldParts {
+        name: name,
+        type_name: type_name,
+        number: number,
+        label: label,
+        kind: kind,
+        oneof_index: oneof_index,
+        proto3_optional: proto3_optional == Option::Some(1),
+    })
+}
+
 fn add_reference(
     in data: Slice[u8],
     field_range: ByteRange,
@@ -268,70 +418,17 @@ fn add_reference(
     limits: DescriptorLimits,
     inout work: u64
 ) -> bool {
-    let record = match fields(in data[field_range.start..field_range.end], limits) {
+    let field = match field_parts(in data, field_range, limits) {
         Option::Some(value) => value,
         Option::None => return false,
     };
-    let mut number: Option[u64] = Option::None;
-    let mut label: Option[u64] = Option::None;
-    let mut kind: Option[u64] = Option::None;
-    let mut name: Option[ByteRange] = Option::None;
-    for field in record.as_slice() {
-        if field.number == FIELD_TYPE_NAME {
-            if name != Option::None {
-                return false;
-            }
-            name = payload(in data[field_range.start..field_range.end], field, field_range.start);
-            if name == Option::None {
-                return false;
-            }
-        } else if field.number == FIELD_NUMBER
-            || field.number == FIELD_LABEL
-            || field.number == FIELD_TYPE
-        {
-            let value = match scalar(in data[field_range.start..field_range.end], field) {
-                Option::Some(value) => Option::Some(value),
-                Option::None => return false,
-            };
-            if field.number == FIELD_NUMBER && number == Option::None {
-                number = value;
-            } else if field.number == FIELD_LABEL && label == Option::None {
-                label = value;
-            } else if field.number == FIELD_TYPE && kind == Option::None {
-                kind = value;
-            } else {
-                return false;
-            }
-        }
-    }
-    let field_number = match number {
-        Option::Some(value) => value,
-        Option::None => return false,
-    };
-    let field_label = match label {
-        Option::Some(value) => value,
-        Option::None => return false,
-    };
-    let field_type = match kind {
-        Option::Some(value) => value,
-        Option::None => return false,
-    };
-    if !valid_proto_field_number(field_number)
-        || field_label == 0
-        || field_label > LABEL_REPEATED
-        || field_type == 0
-        || field_type > TYPE_MAX
-        || field_type == TYPE_GROUP
-    {
-        return false;
-    }
-    if field_type != TYPE_MESSAGE {
+    if field.kind != DescriptorTypeCode::Message {
         return true;
     }
     if graph.references.len() >= limits.max_references {
         return false;
     }
-    let name = match name {
+    let name = match field.type_name {
         Option::Some(value) => value,
         Option::None => return false,
     };
@@ -342,8 +439,8 @@ fn add_reference(
     graph.references.push(DescriptorReference {
         parent: parent,
         child: child,
-        field_number: field_number,
-        repeated: field_label == LABEL_REPEATED,
+        field_number: field.number,
+        repeated: field.label == DescriptorLabel::Repeated,
     });
     true
 }
@@ -412,6 +509,138 @@ pub fn read_descriptor_graph(
     Option::Some(graph)
 }
 
+fn named_field(
+    in data: Slice[u8],
+    range: ByteRange,
+    parent: u32,
+    oneofs: u64,
+    limits: DescriptorLimits
+) -> Option[DescriptorField] {
+    let parts = match field_parts(in data, range, limits) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    let name = match parts.name {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    if !valid_name(in data[name.start..name.end], false) {
+        return Option::None;
+    }
+    match parts.type_name {
+        Option::Some(value) => {
+            if (parts.kind != DescriptorTypeCode::Message && parts.kind != DescriptorTypeCode::Enum)
+                || value.start >= value.end
+                || data.try_get(value.start) != Option::Some(DOT)
+                || !valid_name(in data[wrapping_add(value.start, 1)..value.end], true)
+            {
+                return Option::None;
+            }
+        },
+        Option::None =>
+            if parts.kind == DescriptorTypeCode::Message || parts.kind == DescriptorTypeCode::Enum
+        {
+            return Option::None;
+        },
+    }
+    match parts.oneof_index {
+        Option::Some(value) => if value >= oneofs || parts.label != DescriptorLabel::Optional {
+            return Option::None;
+        },
+        Option::None => if parts.proto3_optional {
+            return Option::None;
+        },
+    }
+    let cardinality = match parts.label {
+        DescriptorLabel::Repeated => DescriptorCardinality::RepeatedElements,
+        DescriptorLabel::Required => DescriptorCardinality::SingularRequired,
+        _ => DescriptorCardinality::SingularOptional,
+    };
+    Option::Some(DescriptorField {
+        parent: parent,
+        number: parts.number,
+        kind: parts.kind,
+        cardinality: cardinality,
+        name: name,
+        type_name: parts.type_name,
+        descriptor: range,
+        oneof_index: parts.oneof_index,
+        proto3_optional: parts.proto3_optional,
+    })
+}
+
+// Read named field metadata in the order of the graph's messages and their
+// fields. The graph must come from the same descriptor bytes. This projection
+// retains raw descriptor spans so later stages can read feature options.
+pub fn read_descriptor_fields(
+    in data: Slice[u8],
+    in graph: DescriptorGraph,
+    limits: DescriptorLimits,
+    max_fields: u64
+) -> Option[ChunkSeq[DescriptorField]] {
+    if data.len() > limits.max_bytes || graph.messages.len() > widen_u64(limits.max_messages) {
+        return Option::None;
+    }
+    let mut result = ChunkSeq::new[DescriptorField]();
+    let mut work = limits.max_name_lookups;
+    let mut parent: u32 = 0;
+    for message in graph.messages.as_slice() {
+        let range = message.descriptor;
+        if range.start > range.end || range.end > data.len() {
+            return Option::None;
+        }
+        let bytes = data[range.start..range.end];
+        let record = match fields(in bytes, limits) {
+            Option::Some(value) => value,
+            Option::None => return Option::None,
+        };
+        let mut oneofs: u64 = 0;
+        for item in record.as_slice() {
+            if item.number == MESSAGE_ONEOF {
+                if item.wire_type != LENGTH_WIRE_TYPE {
+                    return Option::None;
+                }
+                oneofs = wrapping_add(oneofs, 1);
+            }
+        }
+        let start = result.len();
+        for item in record.as_slice() {
+            if item.number == MESSAGE_FIELD {
+                if result.len() >= max_fields {
+                    return Option::None;
+                }
+                let sub = match payload(in bytes, item, range.start) {
+                    Option::Some(value) => value,
+                    Option::None => return Option::None,
+                };
+                let field = match named_field(in data, sub, parent, oneofs, limits) {
+                    Option::Some(value) => value,
+                    Option::None => return Option::None,
+                };
+                for index in start..result.len() {
+                    if work == 0 {
+                        return Option::None;
+                    }
+                    work = wrapping_sub(work, 1);
+                    let prior = match result.try_get(index) {
+                        Option::Some(value) => value,
+                        Option::None => return Option::None,
+                    };
+                    if prior.number == field.number
+                        || data[prior.name.start..prior.name.end]
+                            .eq(in data[field.name.start..field.name.end])
+                    {
+                        return Option::None;
+                    }
+                }
+                result.push(field);
+            }
+        }
+        parent = wrapping_add(parent, 1);
+    }
+    Option::Some(result)
+}
+
 test {
     use self::proto_bytes::{write_field};
 
@@ -425,6 +654,60 @@ test {
             max_name_bytes: 32,
             max_name_lookups: 8,
         }
+    }
+
+    fn project_fields(in data: Slice[u8], limit: u64) -> Option[ChunkSeq[DescriptorField]] {
+        let graph = match read_descriptor_graph(in data, budget()) {
+            Option::Some(value) => value,
+            Option::None => return Option::None,
+        };
+        read_descriptor_fields(in data, in graph, budget(), limit)
+    }
+
+    fn test_projects_descriptor_fields_and_oneof_membership() -> bool {
+        let source = "\x0a\x36\x22\x34\x0a\x01\x4d\x12\x0c\x0a\x02\x69\x64\x18\x01\x20\x01\x28\x05\x48\x00\x12\x14\x0a\x08\x63\x68\x69\x6c\x64\x72\x65\x6e\x18\x02\x20\x03\x28\x0b\x32\x02\x2e\x4d\x42\x0b\x0a\x09\x73\x65\x6c\x65\x63\x74\x69\x6f\x6e";
+        let data = source.as_bytes();
+        let fields = match project_fields(in data, 2) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let id = match fields.try_get(0) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let children = match fields.try_get(1) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let target = match children.type_name {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        fields.len() == 2
+            && id.parent == 0
+            && id.number == 1
+            && id.kind == DescriptorTypeCode::Int32
+            && id.cardinality == DescriptorCardinality::SingularOptional
+            && id.oneof_index == Option::Some(0)
+            && !id.proto3_optional
+            && data[id.name.start..id.name.end].eq(in "id".as_bytes())
+            && children.parent == 0
+            && children.number == 2
+            && children.kind == DescriptorTypeCode::Message
+            && children.cardinality == DescriptorCardinality::RepeatedElements
+            && children.oneof_index == Option::None
+            && data[children.name.start..children.name.end].eq(in "children".as_bytes())
+            && data[target.start..target.end].eq(in ".M".as_bytes())
+            && project_fields(in data, 1) == Option::None
+    }
+
+    fn test_rejects_duplicate_descriptor_fields_and_invalid_oneof_membership() -> bool {
+        let duplicate_number = "\x0a\x36\x22\x34\x0a\x01\x4d\x12\x0c\x0a\x02\x69\x64\x18\x01\x20\x01\x28\x05\x48\x00\x12\x14\x0a\x08\x63\x68\x69\x6c\x64\x72\x65\x6e\x18\x01\x20\x03\x28\x0b\x32\x02\x2e\x4d\x42\x0b\x0a\x09\x73\x65\x6c\x65\x63\x74\x69\x6f\x6e";
+        let duplicate_name = "\x0a\x30\x22\x2e\x0a\x01\x4d\x12\x0c\x0a\x02\x69\x64\x18\x01\x20\x01\x28\x05\x48\x00\x12\x0e\x0a\x02\x69\x64\x18\x02\x20\x03\x28\x0b\x32\x02\x2e\x4d\x42\x0b\x0a\x09\x73\x65\x6c\x65\x63\x74\x69\x6f\x6e";
+        let unknown_oneof = "\x0a\x36\x22\x34\x0a\x01\x4d\x12\x0c\x0a\x02\x69\x64\x18\x01\x20\x01\x28\x05\x48\x01\x12\x14\x0a\x08\x63\x68\x69\x6c\x64\x72\x65\x6e\x18\x02\x20\x03\x28\x0b\x32\x02\x2e\x4d\x42\x0b\x0a\x09\x73\x65\x6c\x65\x63\x74\x69\x6f\x6e";
+        project_fields(in duplicate_number.as_bytes(), 2) == Option::None
+            && project_fields(in duplicate_name.as_bytes(), 2) == Option::None
+            && project_fields(in unknown_oneof.as_bytes(), 2) == Option::None
     }
 
     fn test_resolves_cross_file_references_in_descriptor_order() -> bool {
