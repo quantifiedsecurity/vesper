@@ -1076,7 +1076,7 @@ fn collect_mod_files(
             Option::Some(sub) => {
                 let mut rel1 = ChunkSeq::new[u8]();
                 rel1.extend(in sub.as_slice());
-                rel1.extend(in ".ves".as_bytes());
+                rel1.extend(in SOURCE_SUFFIX.as_bytes());
                 let p1 = join_path(in src_dir, in rel1.as_slice());
                 let mut next_segs = ChunkSeq::new[ChunkSeq[u8]]();
                 for j in 0..segs.len() {
@@ -1140,7 +1140,7 @@ fn collect_mod_files(
             Option::Some(sup) => {
                 let mut rel1 = ChunkSeq::new[u8]();
                 rel1.extend(in sup.as_slice());
-                rel1.extend(in ".ves".as_bytes());
+                rel1.extend(in SOURCE_SUFFIX.as_bytes());
                 let p1 = join_path(in src_dir, in rel1.as_slice());
                 let mut next_segs = ChunkSeq::new[ChunkSeq[u8]]();
                 let keep = wrapping_sub(segs.len(), 1);
@@ -1219,14 +1219,23 @@ fn find_pkg_by_name(in pkgs: ChunkSeq[PkgNode], in nm: Slice[u8]) -> u64 {
     pkgs.len()
 }
 
+struct ImportedSubmodule {
+    pkg: u64,
+    name: ChunkSeq[u8],
+    path: ChunkSeq[u8],
+}
+
+const SOURCE_SUFFIX: Str = ".ves";
+
+// Collect only missing imports while the caller borrows the module text.
+// The caller can then append modules without copying the source being scanned.
 fn scan_pkg_submods(
     in src: Slice[u8],
     in pkgs: ChunkSeq[PkgNode],
-    inout base_off: u64,
-    inout files: ChunkSeq[FileEntry],
-    inout mods: ChunkSeq[ModEntry],
-    in os: Slice[u8]
-) eff [Ffi[StdFs]] {
+    in dirs: ChunkSeq[ChunkSeq[u8]],
+    in files: ChunkSeq[FileEntry]
+) -> ChunkSeq[ImportedSubmodule] {
+    let mut imports = ChunkSeq::new[ImportedSubmodule]();
     let mut pos: u64 = 0;
     loop {
         if pos >= src.len() {
@@ -1274,46 +1283,72 @@ fn scan_pkg_submods(
                             && byte_at(in src, m1) == 58
                             && byte_at(in src, wrapping_add(m1, 1)) == 58
                         {
-                            let pdir = match pkgs.try_get(pi) {
-                                Option::Some(p) => {
-                                    let mut d = ChunkSeq::new[u8]();
-                                    d.extend(in p.dir.as_slice());
-                                    d
+                            match dirs.try_get(pi) {
+                                Option::Some(dir) => {
+                                    let mut rel = ChunkSeq::new[u8]();
+                                    rel.extend(in src[m0..m1]);
+                                    rel.extend(in SOURCE_SUFFIX.as_bytes());
+                                    let path = join_path(in dir.as_slice(), in rel.as_slice());
+                                    if !has_file(in files, in path.as_slice()) {
+                                        let mut name = ChunkSeq::new[u8]();
+                                        name.extend(in src[m0..m1]);
+                                        imports.push(sink ImportedSubmodule {
+                                            pkg: pi,
+                                            name: name,
+                                            path: path
+                                        });
+                                    }
                                 },
-                                Option::None => ChunkSeq::new[u8](),
-                            };
-                            let sdir = pkg_src_dir(in pdir.as_slice(), in os);
-                            let mut rel = ChunkSeq::new[u8]();
-                            rel.extend(in src[m0..m1]);
-                            rel.extend(in ".ves".as_bytes());
-                            let fpath = join_path(in sdir.as_slice(), in rel.as_slice());
-                            if !has_file(in files, in fpath.as_slice()) {
-                                match try_read_file(in fpath.as_slice()) {
-                                    Option::Some(sub_text) => {
-                                        let mut segs = ChunkSeq::new[ChunkSeq[u8]]();
-                                        let mut sn = ChunkSeq::new[u8]();
-                                        sn.extend(in src[m0..m1]);
-                                        segs.push(sink sn);
-                                        collect_mod_files(
-                                            pi,
-                                            in pdir.as_slice(),
-                                            in sdir.as_slice(),
-                                            in segs,
-                                            in fpath.as_slice(),
-                                            sink sub_text,
-                                            inout base_off,
-                                            inout files,
-                                            inout mods
-                                        );
-                                    },
-                                    Option::None => {},
-                                }
+                                Option::None => {},
                             }
                         }
                     }
                 }
             }
         }
+    }
+    imports
+}
+
+fn load_imported_submodule(
+    in sub: ImportedSubmodule,
+    in pkgs: ChunkSeq[PkgNode],
+    in dirs: ChunkSeq[ChunkSeq[u8]],
+    inout base_off: u64,
+    inout files: ChunkSeq[FileEntry],
+    inout mods: ChunkSeq[ModEntry]
+) eff [Ffi[StdFs]] {
+    // An earlier import can have added this file and its submodules.
+    if has_file(in files, in sub.path.as_slice()) {
+        return;
+    }
+    let text = match try_read_file(in sub.path.as_slice()) {
+        Option::Some(t) => t,
+        Option::None => return,
+    };
+    let mut segs = ChunkSeq::new[ChunkSeq[u8]]();
+    let mut name = ChunkSeq::new[u8]();
+    name.extend(in sub.name.as_slice());
+    segs.push(sink name);
+    match pkgs.try_get(sub.pkg) {
+        Option::Some(pkg) => {
+            match dirs.try_get(sub.pkg) {
+                Option::Some(dir) =>
+                    collect_mod_files(
+                        sub.pkg,
+                        in pkg.dir.as_slice(),
+                        in dir.as_slice(),
+                        in segs,
+                        in sub.path.as_slice(),
+                        sink text,
+                        inout base_off,
+                        inout files,
+                        inout mods
+                    ),
+                Option::None => {},
+            }
+        },
+        Option::None => {},
     }
 }
 
@@ -2795,6 +2830,7 @@ pub fn encode_discovered_graph(
 ) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
     let mut files = ChunkSeq::new[FileEntry]();
     let mut mods = ChunkSeq::new[ModEntry]();
+    let mut source_dirs = ChunkSeq::new[ChunkSeq[u8]]();
     let mut base_off: u64 = 0;
     for pi in 0..graph.packages.len() {
         let dir = match graph.packages.try_get(pi) {
@@ -2871,28 +2907,32 @@ pub fn encode_discovered_graph(
             inout files,
             inout mods
         );
+        source_dirs.push(sink src_dir);
     }
     let mut scan_idx: u64 = 0;
     loop {
         if scan_idx >= mods.len() {
             break;
         }
-        let mtext = match mods.try_get(scan_idx) {
-            Option::Some(m) => {
-                let mut c = ChunkSeq::new[u8]();
-                c.extend(in m.text.as_slice());
-                c
-            },
-            Option::None => ChunkSeq::new[u8](),
+        let imports = match mods.try_get(scan_idx) {
+            Option::Some(m) =>
+                scan_pkg_submods(in m.text.as_slice(), in graph.packages, in source_dirs, in files),
+            Option::None => ChunkSeq::new[ImportedSubmodule](),
         };
-        scan_pkg_submods(
-            in mtext.as_slice(),
-            in graph.packages,
-            inout base_off,
-            inout files,
-            inout mods,
-            in os
-        );
+        for i in 0..imports.len() {
+            match imports.try_get(i) {
+                Option::Some(sub) =>
+                    load_imported_submodule(
+                        in sub,
+                        in graph.packages,
+                        in source_dirs,
+                        inout base_off,
+                        inout files,
+                        inout mods
+                    ),
+                Option::None => {},
+            }
+        }
         scan_idx = wrapping_add(scan_idx, 1);
     }
     let mut sp_segs = ChunkSeq::new[ChunkSeq[u8]]();
