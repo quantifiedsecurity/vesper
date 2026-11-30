@@ -1,0 +1,234 @@
+use @vesper/serde::ascii::Ascii;
+use @vesper/serde::json::{quote_json};
+use self::{JsonBudget};
+use self::openapi::{Operation, response_for_status, response_statuses_with_references};
+use self::openapi_payload::{resolve_payload_schema};
+
+pub const PROBLEM_MEDIA_TYPE: Str = "application/problem+json";
+
+const DECIMAL_RADIX: u64 = 10;
+const HUNDREDS_PLACE: u64 = DECIMAL_RADIX * DECIMAL_RADIX;
+const QUOTE_BYTES: u64 = 2;
+const SHORT_ESCAPE_BYTES: u64 = 2;
+const CONTROL_ESCAPE_BYTES: u64 = 6;
+
+pub struct ProblemDetails {
+    // type_uri and instance contain caller-validated URI references.
+    pub type_uri: Option[String],
+    pub title: Option[String],
+    pub detail: Option[String],
+    pub instance: Option[String],
+}
+
+pub copy struct ProblemLimits {
+    pub max_responses: u64,
+    pub max_reference_bytes: u64,
+    pub max_pointer_steps: u64,
+    pub max_output_bytes: u64,
+}
+
+fn append(inout output: ChunkSeq[u8], in bytes: Slice[u8], limit: u64) -> bool {
+    if bytes.len() > wrapping_sub(limit, output.len()) {
+        return false;
+    }
+    output.extend(in bytes);
+    true
+}
+
+fn append_quoted(inout output: ChunkSeq[u8], in text: Slice[u8], limit: u64) -> bool {
+    let available = wrapping_sub(limit, output.len());
+    if available < QUOTE_BYTES || text.len() > wrapping_sub(available, QUOTE_BYTES) {
+        return false;
+    }
+    let mut remaining = wrapping_sub(available, QUOTE_BYTES);
+    for byte in text {
+        let width = if byte == Ascii::Quote || byte == Ascii::Backslash {
+            SHORT_ESCAPE_BYTES
+        } else if byte < Ascii::Space {
+            CONTROL_ESCAPE_BYTES
+        } else {
+            1
+        };
+        if width > remaining {
+            return false;
+        }
+        remaining = wrapping_sub(remaining, width);
+    }
+    quote_json(inout output, in text);
+    true
+}
+
+fn append_member(
+    inout output: ChunkSeq[u8],
+    in prefix: Slice[u8],
+    in value: Option[String],
+    limit: u64
+) -> bool {
+    match value {
+        Option::Some(text) =>
+            append(inout output, in prefix, limit)
+                && append_quoted(inout output, in text.as_bytes(), limit),
+        Option::None => true,
+    }
+}
+
+// Encode the standard RFC 9457 members for a response that declares a problem
+// JSON schema. Status selection follows OpenAPI's exact, class, and default
+// precedence. The body status comes from the same status used for selection.
+// Callers still validate custom constraints on the selected problem schema.
+pub fn encode_operation_problem(
+    in input: Slice[u8],
+    operation: Operation,
+    status: u64,
+    in problem: ProblemDetails,
+    budget: JsonBudget,
+    limits: ProblemLimits
+) -> Option[ChunkSeq[u8]] {
+    let responses = match response_statuses_with_references(
+        in input,
+        operation.responses,
+        budget,
+        limits.max_responses
+    ) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    let response = match response_for_status(in responses.as_slice(), status) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    if resolve_payload_schema(
+        in input,
+        response,
+        in PROBLEM_MEDIA_TYPE.as_bytes(),
+        budget,
+        limits.max_reference_bytes,
+        limits.max_pointer_steps
+    )
+        == Option::None
+    {
+        return Option::None;
+    }
+    let mut digits = ChunkSeq::new[u8]();
+    digits.push(wrapping_add(Ascii::Zero, wrapping_u8(status / HUNDREDS_PLACE)));
+    digits.push(wrapping_add(Ascii::Zero, wrapping_u8((status / DECIMAL_RADIX) % DECIMAL_RADIX)));
+    digits.push(wrapping_add(Ascii::Zero, wrapping_u8(status % DECIMAL_RADIX)));
+    let limit = limits.max_output_bytes;
+    let mut output = ChunkSeq::new[u8]();
+    if !append(inout output, in "{\"status\":".as_bytes(), limit)
+        || !append(inout output, in digits.as_slice(), limit)
+        || !append_member(inout output, in ",\"type\":".as_bytes(), in problem.type_uri, limit)
+        || !append_member(inout output, in ",\"title\":".as_bytes(), in problem.title, limit)
+        || !append_member(inout output, in ",\"detail\":".as_bytes(), in problem.detail, limit)
+        || !append_member(inout output, in ",\"instance\":".as_bytes(), in problem.instance, limit)
+        || !append(inout output, in "}".as_bytes(), limit)
+    {
+        return Option::None;
+    }
+    Option::Some(output)
+}
+
+test {
+    use @vesper/serde::Error;
+    use @vesper/serde::json::{JsonWrite, json};
+    use self::openapi::{operations};
+
+    fn budget() -> JsonBudget {
+        JsonBudget {
+            max_input_bytes: 2048,
+            max_depth: 32,
+            max_tokens: 256,
+            max_string_bytes: 1024,
+            max_total_string_bytes: 2048,
+            max_work: 50000,
+            max_index_bytes: 32768,
+        }
+    }
+
+    fn test_encodes_problem_members_and_respects_status_precedence() -> bool {
+        handle Fail[Error] in {
+            let responses = json {
+                "400": {
+                    "content": {
+                        "application/json": {
+                            "schema": {}
+                        }
+                    }
+                },
+                "4XX": {
+                    "content": {
+                        "application/problem+json": {
+                            "schema": {}
+                        }
+                    }
+                }
+            };
+            let document = json {
+                "openapi": "3.1.0",
+                "paths": {
+                    "/orders": {
+                        "post": {
+                            "operationId": "order",
+                            "responses": responses
+                        }
+                    }
+                }
+            };
+            let mut schema = ChunkSeq::new[u8]();
+            document.write_json(inout schema);
+            let input = schema.as_slice();
+            let operations = match operations(in input, budget(), 1, 1, 1) {
+                Option::Some(value) => value,
+                Option::None => return false,
+            };
+            let operation = match operations.try_get(0) {
+                Option::Some(value) => value,
+                Option::None => return false,
+            };
+            let problem = ProblemDetails {
+                type_uri: Option::None,
+                title: Option::Some("Invalid"),
+                detail: Option::Some("bad \"value\"\n"),
+                instance: Option::Some("/orders/1"),
+            };
+            let expected = "{\"status\":422,\"title\":\"Invalid\",\"detail\":\"bad \\\"value\\\"\\u000a\",\"instance\":\"/orders/1\"}"; // json-literal-allow: exact response escaping
+            let mut limits = ProblemLimits {
+                max_responses: 2,
+                max_reference_bytes: 64,
+                max_pointer_steps: 6,
+                max_output_bytes: expected.len(),
+            };
+            let body = match encode_operation_problem(
+                in input,
+                operation,
+                422,
+                in problem,
+                budget(),
+                limits
+            ) {
+                Option::Some(value) => value,
+                Option::None => return false,
+            };
+            limits.max_output_bytes = wrapping_sub(expected.len(), 1);
+            let one_byte_short = encode_operation_problem(
+                in input,
+                operation,
+                422,
+                in problem,
+                budget(),
+                limits
+            )
+                == Option::None;
+            limits.max_output_bytes = expected.len();
+            body.as_slice().eq(in expected.as_bytes())
+                && one_byte_short
+                && encode_operation_problem(in input, operation, 400, in problem, budget(), limits)
+                    == Option::None
+                && encode_operation_problem(in input, operation, 500, in problem, budget(), limits)
+                    == Option::None
+        } with {
+            return result => result,
+            raise(_error, _continuation) => false,
+        }
+    }
+}
