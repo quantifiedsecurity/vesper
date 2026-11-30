@@ -1,0 +1,209 @@
+use self::proto_bytes::{ByteRange};
+use self::proto_descriptor_layout::{DescriptorRecordLayout};
+use self::proto_descriptor_wire::{validate_descriptor_message};
+use self::proto_nested_wire::{NestedWireLimits};
+use self::proto_tail::{UnconsumedTail, make_tail};
+
+const UNCOMPRESSED: u8 = 0;
+const LENGTH_BYTES: u64 = 4;
+const HEADER_BYTES: u64 = 1 + LENGTH_BYTES;
+const BITS_PER_BYTE: u32 = 8;
+const MAX_PAYLOAD_BYTES: u64 = 4294967295;
+
+// Frame an uncompressed gRPC payload with its big-endian length. The limit
+// counts both the header and the payload.
+pub fn encode_grpc_frame(in payload: Slice[u8], max_frame_bytes: u64) -> Option[ChunkSeq[u8]] {
+    if max_frame_bytes < HEADER_BYTES
+        || payload.len() > MAX_PAYLOAD_BYTES
+        || payload.len() > wrapping_sub(max_frame_bytes, HEADER_BYTES)
+    {
+        return Option::None;
+    }
+    let mut output = ChunkSeq::new[u8]();
+    output.push(UNCOMPRESSED);
+    for index in 0..LENGTH_BYTES {
+        let remaining = wrapping_sub(LENGTH_BYTES, wrapping_add(index, 1));
+        let shift = wrapping_mul(wrapping_u32(remaining), BITS_PER_BYTE);
+        output.push(wrapping_u8(wrapping_shr_u64(payload.len(), shift)));
+    }
+    output.extend(in payload);
+    Option::Some(output)
+}
+
+fn frame_payload(in bytes: Slice[u8], start: u64, max_frame_bytes: u64) -> Option[ByteRange] {
+    if start > bytes.len()
+        || max_frame_bytes < HEADER_BYTES
+        || HEADER_BYTES > wrapping_sub(bytes.len(), start)
+        || bytes.try_get(start) != Option::Some(UNCOMPRESSED)
+    {
+        return Option::None;
+    }
+    let payload_start = wrapping_add(start, HEADER_BYTES);
+    let mut length: u64 = 0;
+    for byte in bytes[wrapping_add(start, 1)..payload_start] {
+        length = wrapping_shl_u64(length, BITS_PER_BYTE) | widen_u64(byte);
+    }
+    if length > wrapping_sub(bytes.len(), payload_start)
+        || length > wrapping_sub(max_frame_bytes, HEADER_BYTES)
+    {
+        return Option::None;
+    }
+    Option::Some(ByteRange { start: payload_start, end: wrapping_add(payload_start, length) })
+}
+
+fn frame_with_tail(payload: ByteRange, total: u64) -> Option[(ByteRange, UnconsumedTail)] {
+    let tail = match make_tail(payload.end, total) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    Option::Some((payload, tail))
+}
+
+// Decode one uncompressed frame at start. The absolute range and tail
+// refer to the original buffer. Compressed frames need a transport codec.
+pub fn decode_grpc_frame(
+    in bytes: Slice[u8],
+    start: u64,
+    max_frame_bytes: u64
+) -> Option[(ByteRange, UnconsumedTail)] {
+    let payload = match frame_payload(in bytes, start, max_frame_bytes) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    frame_with_tail(payload, bytes.len())
+}
+
+// Check the framed payload against an explicit-presence descriptor layout
+// before returning it. The frame limit includes the header. Wire limits apply
+// only to the payload, including its nested fields.
+pub fn decode_grpc_descriptor_frame(
+    in layout: DescriptorRecordLayout,
+    root: u32,
+    in bytes: Slice[u8],
+    start: u64,
+    max_frame_bytes: u64,
+    limits: NestedWireLimits
+) -> Option[(ByteRange, UnconsumedTail)] {
+    let payload = match frame_payload(in bytes, start, max_frame_bytes) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    if !validate_descriptor_message(in layout, root, in bytes[payload.start..payload.end], limits) {
+        return Option::None;
+    }
+    frame_with_tail(payload, bytes.len())
+}
+
+test {
+    use self::proto_descriptor_graph::{DescriptorLimits};
+    use self::proto_descriptor_layout::{plan_descriptor_records};
+    use self::proto_tail::{advance_stream_cursor, assert_exact_eof};
+
+    fn rejected(in bytes: Slice[u8], start: u64, limit: u64) -> bool {
+        match decode_grpc_frame(in bytes, start, limit) {
+            Option::Some((_, tail)) => {
+                let _ = assert_exact_eof(sink tail);
+                false
+            },
+            Option::None => true,
+        }
+    }
+
+    fn test_round_trip_and_linear_tail_between_frames() -> bool {
+        let wire = "\x7f\x00\x00\x00\x00\x02\x08\x00\x00\x00\x00\x00\x00";
+        let bytes = wire.as_bytes();
+        let (payload, tail) = match decode_grpc_frame(in bytes, 1, 7) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let (next, total) = advance_stream_cursor(sink tail);
+        let (empty, final_tail) = match decode_grpc_frame(in bytes, next, 5) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let exact = assert_exact_eof(sink final_tail) == Result::Ok(());
+        let encoded = match encode_grpc_frame(in bytes[payload.start..payload.end], 7) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        exact
+            && next == 8
+            && total == bytes.len()
+            && empty == ByteRange { start: 13, end: 13 }
+            && encoded.as_slice().eq(in bytes[1..8])
+            && encode_grpc_frame(in bytes[payload.start..payload.end], 6) == Option::None
+    }
+
+    fn test_uses_big_endian_length_and_rejects_bad_headers() -> bool {
+        let mut payload = ChunkSeq::new[u8]();
+        payload.resize(256, 1);
+        let encoded = match encode_grpc_frame(in payload.as_slice(), 261) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        encoded[0..5].eq(in "\x00\x00\x00\x01\x00".as_bytes())
+            && rejected(in "\x01\x00\x00\x00\x00".as_bytes(), 0, 5)
+            && rejected(in "\x02\x00\x00\x00\x00".as_bytes(), 0, 5)
+            && rejected(in "\x00\x00\x00\x00".as_bytes(), 0, 5)
+            && rejected(in "\x00\x00\x00\x00\x01".as_bytes(), 0, 6)
+            && rejected(in encoded.as_slice(), 0, 260)
+    }
+
+    fn test_descriptor_validation_precedes_tail_token() -> bool {
+        let descriptor = "\x0a\x10\x22\x0e\x0a\x01\x4d\x12\x09\x0a\x01\x78\x18\x01\x20\x02\x28\x08";
+        let descriptor_limits = DescriptorLimits {
+            max_bytes: 32,
+            max_fields_per_record: 4,
+            max_messages: 1,
+            max_message_depth: 1,
+            max_references: 0,
+            max_name_bytes: 8,
+            max_name_lookups: 8,
+        };
+        let layout = match plan_descriptor_records(
+            in descriptor.as_bytes(),
+            descriptor_limits,
+            1,
+            1
+        ) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let limits = NestedWireLimits {
+            max_bytes: 2,
+            max_depth: 1,
+            max_occurrences: 1,
+            max_reference_work: 3,
+        };
+        let framed = "\x00\x00\x00\x00\x02\x08\x00";
+        let (range, tail) = match decode_grpc_descriptor_frame(
+            in layout,
+            0,
+            in framed.as_bytes(),
+            0,
+            7,
+            limits
+        ) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let valid = assert_exact_eof(sink tail) == Result::Ok(())
+            && range == ByteRange { start: 5, end: 7 };
+        let missing = "\x00\x00\x00\x00\x00";
+        let rejected = match decode_grpc_descriptor_frame(
+            in layout,
+            0,
+            in missing.as_bytes(),
+            0,
+            7,
+            limits
+        ) {
+            Option::Some((_, tail)) => {
+                let _ = assert_exact_eof(sink tail);
+                false
+            },
+            Option::None => true,
+        };
+        valid && rejected
+    }
+}
