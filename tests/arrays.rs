@@ -166,6 +166,36 @@ fn main() -> u64 { second([1, 42]) }
 }
 
 #[test]
+fn typed_constant_lengths_and_patterns_use_integer_operator_semantics() {
+    let world = accepted(
+        "
+const WIDTH: u64 = (1u64 <<% 65) +| 0;
+const TAG: u8 = 255u8 << 1;
+const CEILING: u8 = 64u8 *| 4;
+const COMPLEMENT: u8 = ~0u8;
+const FLOOR: i8 = -120i8 -| 30;
+const PRODUCT: i8 = -80i8 *| 2;
+const SIGN: i8 = -4i8 >>% -7i8;
+fn main() -> u64 {
+    let pair: [u64; WIDTH] = [1, 42];
+    match (254u8, 255u8, 255u8, -128i8, -128i8, -2i8) {
+        (TAG, CEILING, COMPLEMENT, FLOOR, PRODUCT, SIGN) => pair[1],
+        _ => 0
+    }
+}
+",
+    )
+    .world;
+    assert_eq!(
+        Runtime::new(&world)
+            .run("main", vec![])
+            .unwrap()
+            .to_string(),
+        "42"
+    );
+}
+
+#[test]
 fn package_array_types_resolve_local_value_enum_members() {
     let temp = Temp::new();
     fs::write(

@@ -1944,7 +1944,26 @@ const FOLD_BOOL_OR: u64 = 15;
 const FOLD_BOOL_EQ: u64 = 16;
 const FOLD_BOOL_NE: u64 = 17;
 pub const FOLD_COMPLEMENT: u64 = 18;
-pub const FOLD_UNKNOWN: u64 = 19;
+const FOLD_SAT_ADD: u64 = 19;
+const FOLD_SAT_SUB: u64 = 20;
+const FOLD_SAT_MUL: u64 = 21;
+const FOLD_WRAP_SHL: u64 = 22;
+const FOLD_WRAP_SHR: u64 = 23;
+pub const FOLD_UNKNOWN: u64 = 24;
+const INTEGER_LITERAL_PREFIX: Str = "widen_";
+
+// A suffix fixes the kind of a parser-generated literal. Source casts
+// use the same operator with the original nonempty operand span.
+pub fn fold_integer_literal_suffix(in ast: Ast, op: u32, kind: u32, operand: u32) -> bool {
+    let value = expr_at(in ast, operand);
+    if kind == none() || value.kind != EX_LITERAL || value.start != value.end {
+        return false;
+    }
+    let mut spelling = String::new();
+    spelling.push_str(INTEGER_LITERAL_PREFIX);
+    let _ = ast.names.resolve_into(symbol_from_id(kind), inout spelling);
+    ast.names.symbol_eq(symbol_from_id(op), spelling.as_str())
+}
 
 pub fn fold_operator_spelling(op: u64) -> Str {
     match op {
@@ -1967,6 +1986,11 @@ pub fn fold_operator_spelling(op: u64) -> Str {
         FOLD_BOOL_EQ => "==",
         FOLD_BOOL_NE => "!=",
         FOLD_COMPLEMENT => "~",
+        FOLD_SAT_ADD => "+|",
+        FOLD_SAT_SUB => "-|",
+        FOLD_SAT_MUL => "*|",
+        FOLD_WRAP_SHL => "<<%",
+        FOLD_WRAP_SHR => ">>%",
         _ => "",
     }
 }
@@ -2055,9 +2079,12 @@ fn fold_member(
     if x.kind == EX_BLOCK && x.a == 0 && x.b != none() {
         return fold_member(in l, x.b, in ops, in known, bounds, kind);
     }
-    if x.kind == EX_UNARY && bounds.signed {
+    if x.kind == EX_UNARY && bounds.wrapping {
         let (ok, value) = fold_member(in l, x.b, in ops, in known, bounds, kind);
         if ok {
+            if fold_integer_literal_suffix(in l.ast, x.a, kind, x.b) {
+                return (true, value);
+            }
             return fold_integer_unary(fold_operator(in ops, x.a), value, bounds);
         }
     }
@@ -2101,36 +2128,32 @@ pub fn fold_integer_op(op: u64, a: u64, b: u64, bounds: IntegerFoldBounds) -> (b
         Some(a | b)
     } else if op == FOLD_XOR {
         Some(a ^ b)
-    } else if op == FOLD_SHL {
-        if b < 64 && b < bounds.width {
-            let amount = wrapping_u32(b);
-            let shifted = wrapping_shl_u64(a, amount);
-            if wrapping_shr_u64(shifted, amount) == a {
-                Some(shifted)
-            } else {
-                None
+    } else if op == FOLD_SHL && b < bounds.width {
+        let amount = wrapping_u32(b);
+        let shifted = wrapping_shl_u64(a, amount);
+        if bounds.wrapping || wrapping_shr_u64(shifted, amount) == a {
+            Some(shifted & bounds.maximum)
+        } else {
+            None
+        }
+    } else if op == FOLD_SHR && b < bounds.width {
+        Some(wrapping_shr_u64(a, wrapping_u32(b)))
+    } else if bounds.wrapping {
+        let cap = bounds.maximum;
+        let amount = wrapping_u32(b & (bounds.width -% 1));
+        match op {
+            FOLD_WRAP_ADD => Some((a +% b) & cap),
+            FOLD_WRAP_SUB => Some((a -% b) & cap),
+            FOLD_WRAP_MUL => Some((a *% b) & cap),
+            FOLD_WRAP_SHL => Some(wrapping_shl_u64(a, amount) & cap),
+            FOLD_WRAP_SHR => Some(wrapping_shr_u64(a, amount)),
+            FOLD_SAT_ADD | FOLD_SAT_MUL => {
+                let wide = if op == FOLD_SAT_ADD { a +| b } else { a *| b };
+                Some(if wide > cap { cap } else { wide })
             }
-        } else {
-            None
+            FOLD_SAT_SUB => Some(a -| b),
+            _ => None,
         }
-    } else if op == FOLD_SHR {
-        if b < 64 && b < bounds.width {
-            Some(wrapping_shr_u64(a, wrapping_u32(b)))
-        } else {
-            None
-        }
-    } else if bounds.wrapping
-        && (op == FOLD_WRAP_ADD || op == FOLD_WRAP_SUB || op == FOLD_WRAP_MUL)
-    {
-        let value = if op == FOLD_WRAP_ADD {
-            wrapping_add(a, b)
-        } else if op == FOLD_WRAP_SUB {
-            wrapping_sub(a, b)
-        } else {
-            wrapping_mul(a, b)
-        };
-        let mask = wrapping_shr_u64(MAX_U64, wrapping_u32(wrapping_sub(64, bounds.width)));
-        Some(value & mask)
     } else {
         None
     };
@@ -2157,13 +2180,17 @@ pub fn folded_integer_negative(value: u64, bounds: IntegerFoldBounds) -> bool {
 }
 
 pub fn fold_integer_unary(op: u64, value: u64, bounds: IntegerFoldBounds) -> (bool, u64) {
-    if !bounds.signed {
-        return (false, 0);
+    if op == FOLD_COMPLEMENT && bounds.wrapping {
+        return (
+            true,
+            if bounds.signed {
+                ~value
+            } else {
+                value ^ bounds.maximum
+            }
+        );
     }
-    if op == FOLD_COMPLEMENT {
-        return (true, ~value);
-    }
-    if op == FOLD_SUB && value != ~bounds.maximum {
+    if op == FOLD_SUB && (value == 0 || bounds.signed && value != ~bounds.maximum) {
         return (true, wrapping_sub(0, value));
     }
     (false, 0)
@@ -2198,18 +2225,38 @@ fn fold_signed_integer_op(op: u64, a: i64, b: i64, bounds: IntegerFoldBounds) ->
         Some(a ^ b)
     } else if op == FOLD_SHR && b >= 0 && wrapping_u64(b) < bounds.width {
         Some(wrapping_shr_i64(a, wrapping_u32(b)))
+    } else if op == FOLD_SAT_ADD || op == FOLD_SAT_SUB || op == FOLD_SAT_MUL {
+        let value = if op == FOLD_SAT_ADD {
+            a +| b
+        } else if op == FOLD_SAT_SUB {
+            a -| b
+        } else {
+            a *| b
+        };
+        return (
+            true,
+            wrapping_u64(
+                if value < min {
+                    min
+                } else if value > max {
+                    max
+                } else {
+                    value
+                }
+            )
+        );
     } else {
         let shift = wrapping_u32(wrapping_sub(64, bounds.width));
-        let value = if op == FOLD_WRAP_ADD {
-            wrapping_add(a, b)
-        } else if op == FOLD_WRAP_SUB {
-            wrapping_sub(a, b)
-        } else if op == FOLD_WRAP_MUL {
-            wrapping_mul(a, b)
-        } else if op == FOLD_SHL && b >= 0 && wrapping_u64(b) < bounds.width {
-            wrapping_shl_i64(a, wrapping_u32(b))
-        } else {
-            return (false, 0);
+        let amount = wrapping_u32(wrapping_u64(b) & (bounds.width -% 1));
+        let value = match op {
+            FOLD_WRAP_ADD => a +% b,
+            FOLD_WRAP_SUB => a -% b,
+            FOLD_WRAP_MUL => a *% b,
+            FOLD_WRAP_SHL => wrapping_shl_i64(a, amount),
+            FOLD_WRAP_SHR => wrapping_shr_i64(a, amount),
+            FOLD_SHL if b >= 0 && wrapping_u64(b) < bounds.width =>
+                wrapping_shl_i64(a, wrapping_u32(b)),
+            _ => return (false, 0),
         };
         return (true, wrapping_u64(wrapping_shr_i64(wrapping_shl_i64(value, shift), shift)));
     };
@@ -4547,15 +4594,11 @@ fn primary(inout l: L) -> u32 {
             };
             let kind = intern_text(inout l, suffix, end);
             l.buf.clear();
-            l.buf.push_str(
-                in (
-                    if token_kind == k_suffixed_int() {
-                        "widen_"
-                    } else {
-                        "nearest_"
-                    }
-                )
-            );
+            if token_kind == k_suffixed_int() {
+                l.buf.push_str(INTEGER_LITERAL_PREFIX);
+            } else {
+                l.buf.push_str("nearest_");
+            }
             push_name(inout l, kind);
             let op = intern_buf(inout l);
             let operand = mk(inout l, 1, start, start, li, none(), none());

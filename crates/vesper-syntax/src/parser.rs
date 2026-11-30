@@ -1985,15 +1985,13 @@ impl<'a> Parser<'a> {
                 let member = n.strip_prefix(name)?.strip_prefix("::")?;
                 u64::try_from(*known.get(member)?).ok()
             };
-            let value =
-                match fold_nonnegative_integer(&value, u64::MAX, u64::BITS, false, &earlier_member)
-                {
-                    Some(n) => Expr {
-                        kind: ExprKind::Literal(Literal::Int(i128::from(n))),
-                        span: value.span.clone(),
-                    },
-                    None => value,
-                };
+            let value = match fold_untyped_integer(&value, &earlier_member) {
+                Some(n) => Expr {
+                    kind: ExprKind::Literal(Literal::Int(i128::from(n))),
+                    span: value.span.clone(),
+                },
+                None => value,
+            };
             let n = int_value(&value);
             if let Some(n) = n {
                 known.insert(member.clone(), n);
@@ -5052,15 +5050,9 @@ pub(crate) fn contextual_item_names(
 
 /// A nonnegative integer expression whose operands and intermediate results
 /// fit the specified bound, with shifts within the specified width.
-fn fold_nonnegative_integer(
-    e: &Expr,
-    maximum: u64,
-    width: u32,
-    wrapping: bool,
-    name_value: &impl Fn(&str, &Span) -> Option<u64>,
-) -> Option<u64> {
-    let fold = |e: &Expr| fold_nonnegative_integer(e, maximum, width, wrapping, name_value);
-    let value = match &e.kind {
+fn fold_untyped_integer(e: &Expr, name_value: &impl Fn(&str, &Span) -> Option<u64>) -> Option<u64> {
+    let fold = |e: &Expr| fold_untyped_integer(e, name_value);
+    match &e.kind {
         ExprKind::Literal(Literal::Int(n)) => u64::try_from(*n).ok(),
         ExprKind::Name(n) => name_value(n, &e.span),
         ExprKind::Call {
@@ -5085,25 +5077,21 @@ fn fold_nonnegative_integer(
                 "+" => a.checked_add(b),
                 "-" => a.checked_sub(b),
                 "*" => a.checked_mul(b),
-                "+%" if wrapping => Some(a.wrapping_add(b) & (u64::MAX >> (u64::BITS - width))),
-                "-%" if wrapping => Some(a.wrapping_sub(b) & (u64::MAX >> (u64::BITS - width))),
-                "*%" if wrapping => Some(a.wrapping_mul(b) & (u64::MAX >> (u64::BITS - width))),
                 "/" => a.checked_div(b),
                 "%" => a.checked_rem(b),
                 "&" => Some(a & b),
                 "|" => Some(a | b),
                 "^" => Some(a ^ b),
-                "<<" if b < u64::from(width) && (a << b) >> b == a => Some(a << b),
-                ">>" if b < u64::from(width) => Some(a >> b),
+                "<<" if b < u64::from(u64::BITS) && (a << b) >> b == a => Some(a << b),
+                ">>" if b < u64::from(u64::BITS) => Some(a >> b),
                 _ => None,
             }
         }
         _ => None,
-    }?;
-    (value <= maximum).then_some(value)
+    }
 }
 
-fn fold_signed_integer(
+fn fold_typed_integer(
     expr: &Expr,
     kind: vesper_core::numeric::IntegerKind,
     lookup: &(impl Fn(&str, &Span) -> Option<Literal> + ?Sized),
@@ -5114,7 +5102,7 @@ fn fold_signed_integer(
         Literal::Int(value) => kind.fits(value).then_some(value),
         _ => None,
     };
-    let fold = |operand: &Expr| fold_signed_integer(operand, kind, lookup);
+    let fold = |operand: &Expr| fold_typed_integer(operand, kind, lookup);
     match &expr.kind {
         ExprKind::Literal(Literal::Int(value)) => kind.fits(*value).then_some(*value),
         ExprKind::Name(name) => reference(name),
@@ -5231,30 +5219,19 @@ fn const_literal_with(
         return const_literal_with(declared_type, tail, &scoped);
     }
     if let Some(kind) = vesper_core::numeric::IntegerKind::from_type(declared_type)
-        && kind.signed()
+        && (kind.signed() || !kind.wide())
     {
-        return fold_signed_integer(body, kind, lookup).map(Literal::Int);
+        return fold_typed_integer(body, kind, lookup).map(Literal::Int);
     }
     if let Some(n) = int_value(body) {
         return Some(Literal::Int(n));
     }
-    // Untyped enum expressions use the early enum fold's nonnegative
-    // 64-bit arithmetic. Wrapping requires a declared representation.
-    let bounds = if *declared_type == Type::Infer {
-        Some((u64::MAX, u64::BITS, false))
-    } else {
-        vesper_core::numeric::IntegerKind::from_type(declared_type)
-            .filter(|kind| !kind.wide())
-            .and_then(|kind| Some((u64::try_from(kind.max()).ok()?, kind.bits(), true)))
-    };
-    let lookup_int = |name: &str, span: &Span| match lookup(name, span)? {
-        Literal::Int(n) => u64::try_from(n).ok(),
-        _ => None,
-    };
-    if let Some((maximum, width, wrapping)) = bounds
-        && let Some(n) = fold_nonnegative_integer(body, maximum, width, wrapping, &lookup_int)
-    {
-        return Some(Literal::Int(i128::from(n)));
+    if *declared_type == Type::Infer {
+        let lookup_int = |name: &str, span: &Span| match lookup(name, span)? {
+            Literal::Int(n) => u64::try_from(n).ok(),
+            _ => None,
+        };
+        return fold_untyped_integer(body, &lookup_int).map(|n| Literal::Int(i128::from(n)));
     }
     if declared_type.name() == "bool" {
         return constant_boolean(body, lookup).map(Literal::Bool);

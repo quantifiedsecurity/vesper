@@ -1627,6 +1627,26 @@ fn main() -> u64 {
             support::run(&component, &support::Ctx::default()).unwrap(),
             42
         );
+        let arithmetic = r#"
+const WIDTH: u64 = (1u64 <<% 65) +| 0;
+const TAG: u8 = 255u8 << 1;
+const CEILING: u8 = 64u8 *| 4;
+const COMPLEMENT: u8 = ~0u8;
+const FLOOR: i8 = -120i8 -| 30;
+const PRODUCT: i8 = -80i8 *| 2;
+const SIGN: i8 = -4i8 >>% -7i8;
+fn main() -> u64 {
+    let pair: [u64; WIDTH] = [1, 42];
+    match (254u8, 255u8, 255u8, -128i8, -128i8, -2i8) {
+        (TAG, CEILING, COMPLEMENT, FLOOR, PRODUCT, SIGN) => pair[1],
+        _ => 0
+    }
+}"#;
+        let component = build(&compiler, &dir, "typed-integer-folds", arithmetic).unwrap();
+        assert_eq!(
+            support::run(&component, &support::Ctx::default()).unwrap(),
+            42
+        );
         for (label, source) in [
             (
                 "unknown-length",
