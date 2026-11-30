@@ -226,6 +226,48 @@ fn main() -> u64 {
 }
 
 #[test]
+fn stage2_resolves_trait_and_model_names_in_their_modules() {
+    with_large_stack(|| {
+        let dir = fresh("trait-model-namespaces");
+        let compiler = stage_a(&dir);
+        let package = dir.join("wrap");
+        write_probe(
+            &package,
+            &manifest("trait-model-namespaces"),
+            r#"use self::left::{Point as LPoint, Score as LeftScore, Selected as LeftModel};
+use self::right as rhs;
+
+fn left_value(in point: LPoint) -> [LPoint as LeftScore]::Out {
+    with model LeftModel { LeftScore::score(point) }
+}
+
+fn main() -> u64 {
+    let a = LPoint { n: 10 };
+    let b = rhs::Point { n: 11 };
+    let right_value: [rhs::Point as rhs::Score]::Out = with model rhs::Selected { rhs::Score::score(b) };
+    left_value(a) +% right_value
+}
+"#,
+        );
+        let module = r#"pub copy struct Point { n: u64 }
+pub trait Score { type Out: mod copy; fn score(in self) -> Self::Out; }
+impl Score for Point { type Out = u64; fn score(in self) -> u64 { self.n } }
+pub model Selected: Score for Point {
+    type Out = u64;
+    fn score(in self) -> u64 { self.n *% 2 }
+}
+"#;
+        std::fs::write(package.join("src/left.ves"), module).unwrap();
+        std::fs::write(package.join("src/right.ves"), module).unwrap();
+        let component = build_compiler_package_probe(&compiler, &dir).unwrap();
+        assert_eq!(
+            support::run(&component, &support::Ctx::default()).unwrap(),
+            42
+        );
+    });
+}
+
+#[test]
 fn stage2_wasm_uses_the_projected_integer_width() {
     with_large_stack(|| {
         let dir = fresh("wasm-associated-type-width");

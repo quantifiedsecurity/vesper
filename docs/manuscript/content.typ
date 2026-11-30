@@ -670,7 +670,7 @@ The checked `field_shorthand` lint (L0104) changes `{ field: field }` to `{ fiel
 
 Represent every constant declaration directly in a scoped item table. The current compilers fold supported integer initializer dependencies and use the resulting values in patterns, symbolic array lengths and ordinary reads. The proposed representation extends that table to other initializer forms and removes the internal functions from name resolution.
 
-Parenthesize an uppercase constant index before a call, as in `handlers[(DEFAULT)](x)`. Resolve traits and models in their declaring modules.
+Parenthesize an uppercase constant index before a call, as in `handlers[(DEFAULT)](x)`.
 
 Give hygienic `sugar` a call form for `name!(...)` and an explicit syntax-capture hole whose caller expression is evaluated at the template's use site. Keep ordinary expression holes evaluate-once. Type-check the expanded control flow, including each possible exit, and preserve call-site spans and the distinction between caller and expansion bindings. Migrate restricted expression macros to call sugar.
 
@@ -3318,7 +3318,11 @@ use @demo::geometry::shapes::{Shape, area as shape_area};
 use self::util::clamp;
 ```
 
-Only `Vis`-marked (`pub`) functions, types, effects, constants and value enums can be imported; every other item is private to its file. Importing a constant `NAME` binds it as a value, and importing a value enum `E` binds each of its members as `E::M` (§2.2, value enums). Importing an enum or effect makes its variants or operations usable; variant and operation names share one namespace per program, so two modules may not declare the same one. Trait and named-model names are global in the same way and are never imported: a `trait`, a canonical `impl Trait for Type`, a `model`, a trait bound and a `use model` scope may each appear in any module, and a conformance applies wherever its type is visible. Inherent `impl` blocks for one type may be split across the modules that import the type. Importing a name that is also declared or already imported in the module is an ambiguity error, and an unimported item of another module is not in scope. A `UseDecl` or a qualified path in a file checked on its own (outside a package) is an error (`E0110`).
+Public (`pub`) functions, types, effects, constants, value enums, traits and named models can be imported. A declaration without `pub` is private to its module. Importing a constant `NAME` binds it as a value, and importing a value enum `E` binds each of its members as `E::M` (§2.2, value enums). Importing an enum or effect makes its variants or operations usable. Variant and operation names share one namespace per program, so two modules may not declare the same one.
+
+Trait and model names are scoped to their declaring modules. Import a public trait or model to refer to it by its short name, or use a qualified path. A model imported under an alias may be selected with `with model Alias { ... }`. Canonical conformances and inherent implementations remain associated with the types and traits they implement. Inherent `impl` blocks for one type may be split across modules that import the type.
+
+Importing a name that is also declared or already imported in the module is an ambiguity error, and an unimported declaration of another module is out of scope. A `UseDecl` or a qualified path in a file checked on its own (outside a package) is an error (`E0110`).
 
 A private import with `as` can name a submodule when lookup finds no item with that name. For example, `use @vesper-std::collections::flat_table as ft;` binds `ft` as a path root in the importing module. Use `ft::FlatTable` to refer to the public type. An alias uses a lower-case name, and binding it to two different modules is an ambiguity error (`E0113`). Items reached through an alias follow the ordinary visibility rules.
 

@@ -240,8 +240,22 @@ fn traits_models_and_bounds_work_across_modules() {
     assert_rejects(
         "ambiguous_trait",
         packages::AMBIGUOUS,
-        "ambiguous_trait/src/other.ves",
-        "'Score' is also declared in",
+        "ambiguous_trait/src/main.ves",
+        "'Score' is both declared in this module and imported",
+    );
+}
+
+#[test]
+fn traits_and_models_with_the_same_name_can_live_in_separate_modules() {
+    let checked = world("tests/fixtures/packages/accept/trait_model_namespaces");
+    let interpreted = Runtime::new(&checked.world)
+        .run("main", vec![])
+        .unwrap()
+        .to_string();
+    assert_eq!(interpreted, "42");
+    assert_eq!(
+        native::jit(&checked.world, "main").unwrap().to_string(),
+        interpreted
     );
 }
 
