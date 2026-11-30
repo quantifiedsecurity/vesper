@@ -454,7 +454,8 @@ ModelScopeExpr ::= 'with' 'model' UpperIdent Block ;
 ReturnClause   ::= 'return' Pat '=>' Expr ;
 OpClause       ::= LowerIdent '(' PatList? ')' '=>' Expr ','? ;
 
-MatchExpr      ::= 'match' HeaderExpr '{' ( Pat ( '|' Pat )* '=>' Expr ','? )* '}' ;
+MatchExpr      ::= 'match' HeaderExpr '{' MatchArm* '}' ;
+MatchArm       ::= Pat ( '|' Pat )* ( 'if' HeaderExpr )? '=>' Expr ','? ;
 IfExpr         ::= 'if' CondHead Block ( 'else' ( IfExpr | Block ) )? ;
 CondHead       ::= HeaderExpr | 'let' Pat '=' HeaderExpr ;
 LoopExpr       ::= 'loop' Block ;
@@ -631,6 +632,8 @@ Standalone Stage 2 resolves projections in function types and local annotations 
 
 *Transparent type aliases.* Declare `type Pair[T] = (T, T);` at module scope and use `Pair[u64]` wherever the corresponding tuple type is accepted. An alias can name other aliases. Its parameters are local to its right-hand side, and each use supplies one type argument per parameter. Alias expansion rejects cycles, including unused cycles. A declaration is private to its module unless it begins with `pub`.
 
+*Match guards.* In `Pat if condition => result`, the condition runs after the pattern matches and must have type `bool`. It can read the bindings from the pattern and surrounding scope. Moving or mutating those bindings in the condition is rejected. When the condition is false, matching continues at the next arm without consuming the matched value. If an arm has several alternatives, the first matching alternative supplies the bindings and the condition runs once. Only unguarded arms count toward exhaustiveness.
+
 *Named-field pattern rests.* `Packet { header, .. }` binds `header` and supplies a wildcard for each omitted field. Use `Packet { .. }` to test the constructor without naming any fields. For an owned match, a wildcard may discard a copy or affine value and is rejected for a linear field. In a borrowed match, omitted fields remain with the original value. Standalone Stage 2 accepts owned rests when omitted fields are known to be copy. A match arm on an `in` or `inout` parameter or one of its fields can omit other fields when the pattern reads only copy fields.
 
 *Struct updates.* `Foo { updated: v, ..base }` constructs a named struct of the same instantiated type as `base`. It evaluates explicit fields in their written order, then evaluates `base` once. Unmentioned fields come from `base`. Copy fields are copied and owned fields move into the result. A replacement discards the old field, so replacing a linear field is rejected. The base must be the final operand.
@@ -659,7 +662,7 @@ A handler with a comma-separated head lists the effects it discharges in that sc
 
 ==== Control flow, patterns and updates
 
-Extend the integer interval syntax with an exclusive upper bound written `..`. Guards run after a pattern matches and do not establish exhaustiveness. A failed guard continues to the next arm. Or-patterns can be nested and their alternatives must agree on binding names, types and modes. Lower alternatives into a shared guard and body with one set of incoming bindings, preserving first-match order and ownership across failed tests.
+Extend the integer interval syntax with an exclusive upper bound written `..`. Or-patterns can be nested and their alternatives must agree on binding names, types and modes. Lower alternatives into a shared guard and body with one set of incoming bindings, preserving first-match order and ownership across failed tests.
 
 The checked `field_shorthand` lint (L0104) changes `{ field: field }` to `{ field }` for a local of the same name. The fix preserves intervening comments by leaving those expressions intact.
 

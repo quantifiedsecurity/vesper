@@ -3498,17 +3498,38 @@ impl<'a> Parser<'a> {
             while self.eat(K::Pipe) {
                 alternatives.push(self.pattern());
             }
-            self.expect(K::FatArrow);
             let outer_values = self.bound_values.mark();
             for pat in &alternatives {
                 pattern_bindings(pat, &mut self.bound_values);
             }
-            let (body_start, expanded) = (self.pos, self.expansion);
+            let (guard_start, expanded) = (self.pos, self.expansion);
+            let guard = self.eat(K::If).then(|| self.restricted());
+            let guard_tokens = self.pos - guard_start;
+            self.expect(K::FatArrow);
+            let body_start = self.pos;
             let body = self.expr();
             let block_body = matches!(body.kind, ExprKind::Block { .. });
+            let body = match guard {
+                Some(condition) => {
+                    let span = condition.span.start..body.span.end;
+                    let fallback = Expr {
+                        kind: ExprKind::Tuple(vec![]),
+                        span: span.start..span.start,
+                    };
+                    Expr {
+                        kind: ExprKind::If {
+                            condition: Box::new(condition),
+                            then: Box::new(body),
+                            otherwise: Some(Box::new(fallback)),
+                        },
+                        span,
+                    }
+                }
+                None => body,
+            };
             self.bound_values.restore(outer_values);
             // A body's weight is its tokens plus the copies nested in it.
-            let weight = (self.pos - body_start) + (self.expansion - expanded);
+            let weight = guard_tokens + (self.pos - body_start) + (self.expansion - expanded);
             let copies = weight.saturating_mul(alternatives.len() - 1);
             self.expansion = self.expansion.saturating_add(copies);
             if self.expansion > OR_PATTERN_EXPANSION {

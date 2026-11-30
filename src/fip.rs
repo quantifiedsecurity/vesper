@@ -1660,7 +1660,9 @@ pub fn borrowed_scrutinees(f: &crate::ir::FunctionIr) -> BTreeSet<ValueId> {
         let before = (names.len(), out.len());
         for i in f.blocks.iter().flat_map(|b| &b.instructions) {
             match &i.op {
-                Op::Read { root, .. } if matched.contains(&i.dest) && names.contains(root) => {
+                Op::Read { root, pass, .. }
+                    if matched.contains(&i.dest) && (*pass == Pass::In || names.contains(root)) =>
+                {
                     out.insert(i.dest);
                 }
                 // An element view (`match s.try_get(i)`, §13) binds the

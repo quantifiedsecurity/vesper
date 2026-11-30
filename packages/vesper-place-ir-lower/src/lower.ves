@@ -1274,7 +1274,113 @@ fn bind_try_payload(
     read(inout l, local, 0, TyPass::Sink, 0, 0, ex.s0, ex.s1)
 }
 
+fn guard_match_read(inout l: L, slot: u32, value: u32, pass: u8, source: Ex) -> u32 {
+    if slot == NONE32 {
+        value
+    } else {
+        read(inout l, slot, 0, pass, 0, 0, source.s0, source.s1)
+    }
+}
+
+fn guard_match_bind(inout l: L, pat: u64, value: u32, ty: u32, span: Ex) {
+    let ops = l.operands.len();
+    put(inout l, w(value), Tag::Value);
+    pattern(inout l, pat, ty, true);
+    let _bind = emit(inout l, Op::Bind, ops, span.s0, span.s1);
+}
+
+fn lower_guarded_match(inout l: L, ex: Ex) -> u32 {
+    let source = l.ast.ex(ex.a);
+    let mut path = ChunkSeq::new[u32]();
+    let root = place(in l, ex.a, inout path);
+    let param = permission(in l, root);
+    let borrowed = param != NONE64 && l.ast.param(param).pass != TyPass::Sink;
+    let value = expr(inout l, ex.a);
+    let value_ty = val_ty(in l, value);
+    let slot = if borrowed {
+        NONE32
+    } else {
+        let id = fresh(inout l);
+        let slot = slot_name(inout l, "$match", id, NONE32, "");
+        set_local(inout l, slot, value_ty);
+        let unit_ty = l.ctx.types.unit;
+        bind_slot(inout l, slot, value, source.s0, unit_ty);
+        slot
+    };
+    let join = new_block(inout l);
+    let result = fresh(inout l);
+    let out_ty = type_at(inout l, ex.s0, ex.s1);
+    set_val(inout l, result, out_ty);
+    set_param(inout l, join, result);
+    let mark = l.alias_trail.len();
+
+    let mut start: u64 = 0;
+    while start < ex.n {
+        let first = l.ast.ex(l.ast.x(add(ex.b, inc(wrapping_mul(start, 2)))));
+        let mut end = inc(start);
+        while end < ex.n {
+            let next = l.ast.ex(l.ast.x(add(ex.b, inc(wrapping_mul(end, 2)))));
+            if next.s0 != first.s0 || next.s1 != first.s1 {
+                break;
+            }
+            end = inc(end);
+        }
+        let next_group = new_block(inout l);
+        let probe = guard_match_read(inout l, slot, value, TyPass::In, source);
+        let first_arm = l.blocks.len();
+        for i in start..end {
+            let _arm = new_block(inout l);
+        }
+        let ops = l.operands.len();
+        put(inout l, w(probe), Tag::Value);
+        put(inout l, inc(wrapping_sub(end, start)), Tag::Raw);
+        for i in start..end {
+            pattern(inout l, l.ast.x(add(ex.b, wrapping_mul(i, 2))), 0, false);
+            put(inout l, add(first_arm, wrapping_sub(i, start)), Tag::Block);
+        }
+        put(inout l, w(Pat::Wild), Tag::Raw);
+        put(inout l, ex.s0, Tag::Raw);
+        put(inout l, ex.s1, Tag::Raw);
+        put(inout l, next_group, Tag::Block);
+        set_term(inout l, l.cur_block, Term::Match, ops);
+
+        for i in start..end {
+            l.cur_block = add(first_arm, wrapping_sub(i, start));
+            restore(inout l, mark);
+            let row = add(ex.b, wrapping_mul(i, 2));
+            let pat = l.ast.x(row);
+            let body = l.ast.x(inc(row));
+            let arm = l.ast.ex(body);
+            let body = if l.ast.guarded_arm(body) {
+                guard_match_bind(inout l, pat, probe, value_ty, arm);
+                let condition = expr(inout l, arm.a);
+                let accepted = new_block(inout l);
+                branch(inout l, l.cur_block, condition, accepted, next_group);
+                l.cur_block = accepted;
+                restore(inout l, mark);
+                arm.b
+            } else {
+                body
+            };
+            let owned = guard_match_read(inout l, slot, value, TyPass::Sink, source);
+            guard_match_bind(inout l, pat, owned, value_ty, l.ast.ex(body));
+            let output = expr(inout l, body);
+            jump(inout l, l.cur_block, join, output);
+        }
+        l.cur_block = next_group;
+        restore(inout l, mark);
+        start = end;
+    }
+    l.cur_block = join;
+    result
+}
+
 fn lower_match(inout l: L, ex: Ex) -> u32 {
+    for i in 0..ex.n {
+        if l.ast.guarded_arm(l.ast.x(add(ex.b, inc(wrapping_mul(i, 2))))) {
+            return lower_guarded_match(inout l, ex);
+        }
+    }
     let value = expr(inout l, ex.a);
     let join = new_block(inout l);
     let result = fresh(inout l);

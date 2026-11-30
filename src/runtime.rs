@@ -323,6 +323,17 @@ enum Frame {
     Match {
         arms: Vec<(Pattern, Expr)>,
         env: Env,
+        borrowed: bool,
+    },
+    MatchGuard {
+        original: Value,
+        next: std::vec::IntoIter<(Pattern, Expr)>,
+        checked_arm: Span,
+        pattern: Pattern,
+        body: Expr,
+        env: Env,
+        borrowed: bool,
+        local: Env,
     },
     Callee {
         args: Vec<Arg>,
@@ -536,6 +547,44 @@ impl<'a> Runtime<'a> {
             resource_identity,
         })
     }
+    fn match_arm(
+        &mut self,
+        original: Value,
+        mut arms: std::vec::IntoIter<(Pattern, Expr)>,
+        env: Env,
+        borrowed: bool,
+    ) -> Result<Control, String> {
+        while let Some((pattern, arm)) = arms.next() {
+            let mut local = env.clone();
+            if let Some((condition, body)) = arm.match_guard() {
+                if !bind_pattern(&pattern, &original, &mut local) {
+                    continue;
+                }
+                let condition = condition.clone();
+                self.stack.push(Frame::MatchGuard {
+                    original,
+                    next: arms,
+                    checked_arm: arm.span.clone(),
+                    pattern,
+                    body: body.clone(),
+                    env,
+                    borrowed,
+                    local: local.clone(),
+                });
+                return Ok(Control::Eval(condition, local));
+            }
+            let matched = if borrowed {
+                bind_pattern(&pattern, &original, &mut local)
+            } else {
+                self.bind_owned_pattern(&pattern, &original, &mut local)?
+            };
+            if matched {
+                return Ok(Control::Eval(arm, local));
+            }
+        }
+        Err("non-exhaustive match at runtime".into())
+    }
+
     fn bind_owned_pattern(
         &mut self,
         pattern: &Pattern,
@@ -1248,8 +1297,16 @@ impl<'a> Runtime<'a> {
                 Value::Tuple(vec![])
             }
             Op::Bind { pattern, value } => {
+                let borrowed = self.resource_trace.is_some()
+                    && crate::fip::borrowed_scrutinees(&self.program.functions[&state.function])
+                        .contains(&value);
                 let value = get(value)?;
-                if !self.bind_owned_pattern(&pattern, &value, &mut state.env)? {
+                let matched = if borrowed {
+                    bind_pattern(&pattern, &value, &mut state.env)
+                } else {
+                    self.bind_owned_pattern(&pattern, &value, &mut state.env)?
+                };
+                if !matched {
                     return Err("IR binding pattern mismatch".into());
                 }
                 Value::Tuple(vec![])
@@ -1841,6 +1898,10 @@ impl<'a> Runtime<'a> {
                             self.stack.push(Frame::Match {
                                 arms,
                                 env: env.clone(),
+                                borrowed: self
+                                    .world
+                                    .guarded_borrows
+                                    .contains(&(e.span.start, e.span.end)),
                             });
                             Control::Eval(*value, env)
                         }
@@ -2136,17 +2197,39 @@ impl<'a> Runtime<'a> {
                             }
                             _ => return Err("condition requires bool".into()),
                         },
-                        Frame::Match { arms, env } => {
-                            let mut selected = None;
-                            for (p, body) in arms {
-                                let mut local = env.clone();
-                                if self.bind_owned_pattern(&p, &value, &mut local)? {
-                                    selected = Some(Control::Eval(body, local));
-                                    break;
+                        Frame::Match {
+                            arms,
+                            env,
+                            borrowed,
+                        } => self.match_arm(value, arms.into_iter(), env, borrowed)?,
+                        Frame::MatchGuard {
+                            original,
+                            mut next,
+                            checked_arm,
+                            pattern,
+                            body,
+                            env,
+                            borrowed,
+                            local,
+                        } => match value {
+                            Value::Bool(true) => {
+                                if !borrowed {
+                                    self.consume_owned_patterns(&[(&pattern, &original)])?;
                                 }
+                                Control::Eval(body, local)
                             }
-                            selected.ok_or("non-exhaustive match at runtime")?
-                        }
+                            Value::Bool(false) => {
+                                while next
+                                    .as_slice()
+                                    .first()
+                                    .is_some_and(|(_, body)| body.span == checked_arm)
+                                {
+                                    next.next();
+                                }
+                                self.match_arm(original, next, env, borrowed)?
+                            }
+                            _ => return Err("match guard requires bool".into()),
+                        },
                         Frame::Callee { args, env } => {
                             self.arguments(value, vec![], vec![], args, env)?
                         }

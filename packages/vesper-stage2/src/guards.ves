@@ -1,0 +1,76 @@
+// Reuse the coverage matrix for the unguarded rows of a guarded match.
+use @vesper/check-core-typing::patterns::{
+    Pats, P_WILD, P_BIND, P_TRUE, P_FALSE, P_LIT, P_TUPLE, P_CTOR, arms_cover, pats_new
+};
+use @vesper/check-data::names::{Names};
+use @vesper/check-data::types::{Types};
+use @vesper/check-data::util::{add, inc, n32, w};
+use @vesper/check-data::world::{World};
+use @vesper/place-ir::codes::{Pat, Lit};
+use @vesper/place-ir-lower::ast::{Ast, Ex};
+use self::typecheck::{split_last_colon};
+
+const ARM_WORDS: u64 = 2;
+const FIELD_WORDS: u64 = 2;
+
+fn coverage_pattern(in a: Ast, inout names: Names, inout pats: Pats, id: u64) -> u32 {
+    let p = a.pt(id);
+    let mut kids = ChunkSeq::new[u32]();
+    let mut fields = ChunkSeq::new[u32]();
+    if p.kind == Pat::Tuple || p.kind == Pat::Constructor {
+        for i in 0..p.n {
+            let (field, child) = if p.kind == Pat::Tuple {
+                (0, a.px(add(p.b, i)))
+            } else {
+                let at = add(p.b, wrapping_mul(i, FIELD_WORDS));
+                (n32(a.px(at)), a.px(inc(at)))
+            };
+            fields.push(field);
+            kids.push(coverage_pattern(in a, inout names, inout pats, child));
+        }
+    }
+    let (kind, name) = if p.kind == Pat::Wild {
+        (P_WILD, 0u32)
+    } else if p.kind == Pat::Bind {
+        (P_BIND, 0u32)
+    } else if p.kind == Pat::Tuple {
+        (P_TUPLE, 0u32)
+    } else if p.kind == Pat::Constructor {
+        let (_, short) = split_last_colon(inout names, n32(p.a));
+        (P_CTOR, short)
+    } else if p.kind == Pat::Literal && p.a == Lit::Bool {
+        (if p.b == 0 { P_FALSE } else { P_TRUE }, 0u32)
+    } else {
+        (P_LIT, 0u32)
+    };
+    pats.add(kind, name, in kids, in fields)
+}
+
+pub fn guarded_arms_cover(
+    in a: Ast,
+    e: Ex,
+    inout names: Names,
+    inout types: Types,
+    in world: World,
+    ty: u32
+) -> bool {
+    let mut guarded = false;
+    for i in 0..e.n {
+        if a.guarded_arm(a.x(inc(add(e.b, wrapping_mul(i, ARM_WORDS))))) {
+            guarded = true;
+            break;
+        }
+    }
+    if !guarded {
+        return true;
+    }
+    let mut pats = pats_new(inout names);
+    let mut rows = ChunkSeq::new[u32]();
+    for i in 0..e.n {
+        let at = add(e.b, wrapping_mul(i, ARM_WORDS));
+        if !a.guarded_arm(a.x(inc(at))) {
+            rows.push(coverage_pattern(in a, inout names, inout pats, a.x(at)));
+        }
+    }
+    arms_cover(inout types, inout names, in world, inout pats, in rows, ty)
+}

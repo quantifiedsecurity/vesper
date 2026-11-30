@@ -4,6 +4,7 @@
 
 use @vesper/wasm-backend::tables::{stage2_heap_mark, stage2_heap_reset, stage2_heap_swap};
 use self::region_flow::{builtin_region};
+use self::guards::{guarded_arms_cover};
 use self::region_signatures::{RegionFault, RegionProblem, has_region, write_region_fault};
 use self::handler_facts::{region_block};
 use @vesper/check-core-typing::ints::{Lit as IntegerLit, fits as integer_fits, int_unsigned};
@@ -109,6 +110,12 @@ copy struct UpdateFault {
     end: u64
 }
 
+copy struct GuardFault {
+    start: u64,
+    end: u64,
+    coverage: bool
+}
+
 struct Tc {
     names: Names,
     types: Types,
@@ -144,6 +151,7 @@ struct Tc {
     sequence_view_fault: Option[SequenceViewFault],
     constant_type_fault: Option[ConstantTypeFault],
     update_fault: Option[UpdateFault],
+    guard_fault: Option[GuardFault],
     sugar_generic_start: u64,
     sugar_generic_count: u64,
     // The trait frontend (traits.ves): its tables, the function being
@@ -219,6 +227,7 @@ fn tc_new(sink names: Names, sink types: Types, sink world: World, sink sugar: P
         sequence_view_fault: Option::None,
         constant_type_fault: Option::None,
         update_fault: Option::None,
+        guard_fault: Option::None,
         sugar_generic_start: 0,
         sugar_generic_count: 0,
         tr: trait_info_new(false),
@@ -3601,6 +3610,11 @@ fn check_expr(inout tc: Tc, in a: Ast, eid: u64, expected: u32) -> u32 {
             let borrowed = borrowed_match_place(in tc, in a, e.a);
             check_value_place(inout tc, in a, e.a, vt, !borrowed);
         }
+        if tc.guard_fault.is_none()
+            && !guarded_arms_cover(in a, e, inout tc.names, inout tc.types, in tc.world, vt)
+        {
+            tc.guard_fault = Option::Some(GuardFault { start: e.s0, end: e.s1, coverage: true });
+        }
         // Rust's match type: `Never` joined with each arm's.
         let mut res = tc.never_ty;
         // Whether `res` is a literal arm's, which a typed arm overrides.
@@ -3614,6 +3628,21 @@ fn check_expr(inout tc: Tc, in a: Ast, eid: u64, expected: u32) -> u32 {
             let body = u64_at(in a.xs, wrapping_add(e.b, wrapping_add(wrapping_mul(i, 2), 1)));
             push_scope(inout tc);
             bind_pat(inout tc, in a, pt, vt);
+            let body = if a.guarded_arm(body) {
+                let guard = a.ex(body);
+                let kind = check_owned_expr(inout tc, in a, guard.a, tc.bool_ty);
+                if kind != tc.bool_ty && kind != tc.never_ty && tc.guard_fault.is_none() {
+                    let condition = a.ex(guard.a);
+                    tc.guard_fault = Option::Some(GuardFault {
+                        start: condition.s0,
+                        end: condition.s1,
+                        coverage: false
+                    });
+                }
+                guard.b
+            } else {
+                body
+            };
             let exp_b = if res == tc.never_ty || res_lit {
                 expected
             } else {
@@ -4639,6 +4668,7 @@ fn check_fn_with_literal_typing(
     let sequence_view_fault = tc.sequence_view_fault;
     let constant_type_fault = tc.constant_type_fault;
     let update_fault = tc.update_fault;
+    let guard_fault = tc.guard_fault;
     // The trait calls the run records, dropped with its spans on a rerun.
     let n_tcalls = (
         tc.trait_calls.calls.len(),
@@ -4660,6 +4690,7 @@ fn check_fn_with_literal_typing(
         tc.sequence_view_fault = sequence_view_fault;
         tc.constant_type_fault = constant_type_fault;
         tc.update_fault = update_fault;
+        tc.guard_fault = guard_fault;
         check_fn_body(inout tc, in a, f);
         if !settle_lit_hints(inout tc) {
             break;
@@ -4674,6 +4705,7 @@ fn check_fn_with_literal_typing(
     tc.sequence_view_fault = sequence_view_fault;
     tc.constant_type_fault = constant_type_fault;
     tc.update_fault = update_fault;
+    tc.guard_fault = guard_fault;
     check_fn_body(inout tc, in a, f);
     tc.lit_hints.clear();
 }
@@ -4717,6 +4749,7 @@ fn dummy_tc(k: Known) -> Tc {
         sequence_view_fault: Option::None,
         constant_type_fault: Option::None,
         update_fault: Option::None,
+        guard_fault: Option::None,
         sugar_generic_start: 0,
         sugar_generic_count: 0,
         tr: trait_info_new(false),
@@ -4781,6 +4814,7 @@ fn rebuild_tc(
         sequence_view_fault: tc_sequence_view_fault,
         constant_type_fault: tc_constant_type_fault,
         update_fault: tc_update_fault,
+        guard_fault: tc_guard_fault,
         sugar_generic_start: tc_sugar_generic_start,
         sugar_generic_count: tc_sugar_generic_count,
         tr: tc_tr,
@@ -4888,6 +4922,7 @@ fn rebuild_tc(
         sequence_view_fault: tc_sequence_view_fault,
         constant_type_fault: tc_constant_type_fault,
         update_fault: tc_update_fault,
+        guard_fault: tc_guard_fault,
         sugar_generic_start: tc_sugar_generic_start,
         sugar_generic_count: tc_sugar_generic_count,
         tr: tc_tr,
@@ -5015,6 +5050,7 @@ pub fn typecheck_ast_traits(
             || tc.range_fault.is_some()
             || tc.constant_type_fault.is_some()
             || tc.update_fault.is_some()
+            || tc.guard_fault.is_some()
         {
             // The diagnostic payload was allocated during this function.
             // Keep it until the error is rendered below.
@@ -5114,6 +5150,18 @@ pub fn typecheck_ast_traits(
     if let Option::Some(fault) = tc.constant_type_fault {
         region_errors
             .extend(in "E0200 fixed literal kind differs from the constant's type at ".as_bytes());
+        push_decimal(inout region_errors, fault.start);
+        region_errors.extend(in "..".as_bytes());
+        push_decimal(inout region_errors, fault.end);
+        region_errors.push(10);
+    }
+    if let Option::Some(fault) = tc.guard_fault {
+        let message = if fault.coverage {
+            "E0212 guarded arms do not make a match exhaustive at "
+        } else {
+            "E0200 match guard requires bool at "
+        };
+        region_errors.extend(in message.as_bytes());
         push_decimal(inout region_errors, fault.start);
         region_errors.extend(in "..".as_bytes());
         push_decimal(inout region_errors, fault.end);

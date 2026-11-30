@@ -887,6 +887,72 @@ fn main() -> u64 {
 }
 
 #[test]
+fn stage2_falls_through_failed_match_guards() {
+    with_large_stack(|| {
+        let dir = fresh("match-guards");
+        let compiler = stage_a(&dir);
+        let linear = r#"
+linear struct Ticket { value: u64 }
+fn inspect(in ticket: Ticket) -> u64 {
+    match ticket {
+        Ticket { value } if value < 10 => 0,
+        Ticket { value } if value == 42 => value,
+        Ticket { value } => value,
+    }
+}
+fn main() -> u64 {
+    let ticket = Ticket { value: 42 };
+    let result = inspect(ticket);
+    match ticket {
+        Ticket { value } if result != value => 0,
+        Ticket { value } if value == 42 => value,
+        Ticket { value } => value,
+    }
+}
+"#;
+        let alternatives = r#"
+fn main() -> u64 {
+    match (1u64, 42u64) {
+        (value, _) | (_, value) if value == 42 => 0,
+        _ => 42,
+    }
+}
+"#;
+        for (label, source) in [
+            ("linear-guard", linear),
+            ("guard-alternatives", alternatives),
+        ] {
+            let wasm = build(&compiler, &dir, label, source).unwrap();
+            assert_eq!(support::run(&wasm, &support::Ctx::default()).unwrap(), 42);
+        }
+        for (label, source, code) in [
+            (
+                "guard-only-coverage",
+                "fn main() -> u64 { match true { true if true => 42, false => 0 } }",
+                "E0212",
+            ),
+            (
+                "non-boolean-guard",
+                "fn main() -> u64 { match true { true if 42 => 42, _ => 0 } }",
+                "E0200",
+            ),
+            (
+                "mutating-guard",
+                "fn tick(inout n: u64) -> bool { n = 42; true }
+                 fn main() -> u64 {
+                     let mut n = 0u64;
+                     match true { true if tick(inout n) => n, _ => 0 }
+                 }",
+                "E0215",
+            ),
+        ] {
+            let error = build(&compiler, &dir, label, source).unwrap_err();
+            assert!(error.contains(code), "{label}: {error}");
+        }
+    });
+}
+
+#[test]
 fn vwasm_matches_wasmtime_on_the_corpus() {
     with_large_stack(|| {
         let dir = fresh("vwasm-corpus");
