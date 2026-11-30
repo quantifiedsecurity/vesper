@@ -1,10 +1,245 @@
-use self::proto_message::{Syntax};
+use self::proto_message::{Syntax, parse_message};
+use self::proto_lexer::{tokenize, ProtoToken};
+use self::proto_numbers::{parse_field_number};
+
+const FEATURE_OFFSET: u64 = 1;
+const DOT_OFFSET: u64 = 2;
+const MEMBER_OFFSET: u64 = 3;
+const EQUALS_OFFSET: u64 = 4;
+const VALUE_OFFSET: u64 = 5;
+const END_OFFSET: u64 = 6;
+const TOKEN_COUNT: u64 = 7;
+const PREVIOUS_EQUALS_OFFSET: u64 = 2;
+const EDITION_HEADER_TOKENS: u64 = 4;
+const MESSAGE_DEPTH: u64 = 1;
+const SPACE: u8 = 32;
 
 // LEGACY_REQUIRED needs initialization and merge checks not yet implemented;
 // callers must reject it rather than treating it as ordinary explicit presence.
 pub copy enum FieldPresence {
     ExplicitPresence,
     ImplicitPresence,
+}
+
+pub copy struct ResolvedPresence {
+    pub number: u64,
+    pub presence: FieldPresence,
+}
+
+pub struct PresenceDocument {
+    pub normalized: ChunkSeq[u8],
+    pub fields: ChunkSeq[ResolvedPresence],
+}
+
+fn word(
+    in source: Slice[u8],
+    in tokens: ChunkSeq[ProtoToken],
+    index: u64,
+    in expected: Slice[u8]
+) -> bool {
+    match tokens.try_get(index) {
+        Option::Some(token) => source[token.start..token.end].eq(in expected),
+        Option::None => false,
+    }
+}
+
+// Parse one flat Editions message with scalar presence overrides. All other
+// options and required-presence semantics fail closed. Masking the option
+// bytes retains original offsets for diagnostics and generated source maps.
+pub fn parse_presence(
+    in source: Slice[u8],
+    max_source_bytes: u64,
+    max_fields: u64
+) -> Option[PresenceDocument] {
+    if source.len() > max_source_bytes {
+        return Option::None;
+    }
+    let tokens = match tokenize(in source) {
+        Option::Some(value) => value,
+        Option::None => return Option::None
+    };
+    let mut output = ChunkSeq::new[u8]();
+    let mut file: Option[FieldPresence] = Option::None;
+    let mut message: Option[FieldPresence] = Option::None;
+    let mut overrides = ChunkSeq::new[ResolvedPresence]();
+    let mut depth: u64 = 0;
+    let mut index: u64 = 0;
+    let mut start: u64 = 0;
+    loop {
+        if index >= tokens.len() {
+            break;
+        }
+        let token = match tokens.try_get(index) {
+            Option::Some(value) => value,
+            Option::None => return Option::None
+        };
+        let bracket = word(in source, in tokens, index, in "[".as_bytes());
+        let boundary = if index == 0 {
+            false
+        } else {
+            word(in source, in tokens, wrapping_sub(index, 1), in ";".as_bytes())
+                || word(in source, in tokens, wrapping_sub(index, 1), in "{".as_bytes())
+        };
+        let option = boundary && word(in source, in tokens, index, in "option".as_bytes());
+        if option || bracket {
+            if depth > MESSAGE_DEPTH
+                || (bracket && (depth != MESSAGE_DEPTH || index < PREVIOUS_EQUALS_OFFSET))
+            {
+                return Option::None;
+            }
+            if option
+                && depth == 0
+                && (index < EDITION_HEADER_TOKENS
+                    || !word(in source, in tokens, 0, in "edition".as_bytes()))
+            {
+                return Option::None;
+            }
+            if !word(
+                in source,
+                in tokens,
+                wrapping_add(index, FEATURE_OFFSET),
+                in "features".as_bytes()
+            )
+                || !word(in source, in tokens, wrapping_add(index, DOT_OFFSET), in ".".as_bytes())
+                || !word(
+                    in source,
+                    in tokens,
+                    wrapping_add(index, MEMBER_OFFSET),
+                    in "field_presence".as_bytes()
+                )
+                || !word(
+                    in source,
+                    in tokens,
+                    wrapping_add(index, EQUALS_OFFSET),
+                    in "=".as_bytes()
+                )
+            {
+                return Option::None;
+            }
+            let presence = if word(
+                in source,
+                in tokens,
+                wrapping_add(index, VALUE_OFFSET),
+                in "EXPLICIT".as_bytes()
+            ) {
+                FieldPresence::ExplicitPresence
+            } else if word(
+                in source,
+                in tokens,
+                wrapping_add(index, VALUE_OFFSET),
+                in "IMPLICIT".as_bytes()
+            ) {
+                FieldPresence::ImplicitPresence
+            } else {
+                return Option::None;
+            };
+            let end_index = wrapping_add(index, END_OFFSET);
+            let end = match tokens.try_get(end_index) {
+                Option::Some(value) => value,
+                Option::None => return Option::None
+            };
+            if bracket {
+                if !word(in source, in tokens, end_index, in "]".as_bytes())
+                    || !word(in source, in tokens, wrapping_add(end_index, 1), in ";".as_bytes())
+                    || !word(
+                        in source,
+                        in tokens,
+                        wrapping_sub(index, PREVIOUS_EQUALS_OFFSET),
+                        in "=".as_bytes()
+                    )
+                {
+                    return Option::None;
+                }
+                let number = match tokens.try_get(wrapping_sub(index, 1)) {
+                    Option::Some(value) => value,
+                    Option::None => return Option::None
+                };
+                let number = match parse_field_number(in source[number.start..number.end]) {
+                    Option::Some(value) => value,
+                    Option::None => return Option::None
+                };
+                if overrides.len() >= max_fields {
+                    return Option::None;
+                }
+                for prior in overrides.as_slice() {
+                    if prior.number == number {
+                        return Option::None;
+                    }
+                }
+                overrides.push(ResolvedPresence { number: number, presence: presence });
+            } else {
+                if !word(in source, in tokens, end_index, in ";".as_bytes()) {
+                    return Option::None;
+                }
+                if depth == 0 {
+                    if file != Option::None {
+                        return Option::None;
+                    }
+                    file = Option::Some(presence);
+                } else {
+                    if message != Option::None {
+                        return Option::None;
+                    }
+                    message = Option::Some(presence);
+                }
+            }
+            output.extend(in source[start..token.start]);
+            for _ in token.start..end.end {
+                output.push(SPACE);
+            }
+            start = end.end;
+            index = wrapping_add(index, TOKEN_COUNT);
+        } else {
+            if word(in source, in tokens, index, in "{".as_bytes()) {
+                depth = wrapping_add(depth, 1);
+            } else if word(in source, in tokens, index, in "}".as_bytes()) {
+                if depth == 0 {
+                    return Option::None;
+                }
+                depth = wrapping_sub(depth, 1);
+            }
+            index = wrapping_add(index, 1);
+        }
+    }
+    output.extend(in source[start..source.len()]);
+    let parsed = match parse_message(in output.as_slice()) {
+        Option::Some(value) => value,
+        Option::None => return Option::None
+    };
+    if parsed.syntax != Syntax::Editions && parsed.syntax != Syntax::Editions2024 {
+        return Option::None;
+    }
+    if parsed.fields.len() > max_fields {
+        return Option::None;
+    }
+    let mut fields = ChunkSeq::new[ResolvedPresence]();
+    for field in parsed.fields.as_slice() {
+        if field.repeated {
+            return Option::None;
+        }
+        let mut selected: Option[FieldPresence] = Option::None;
+        for item in overrides.as_slice() {
+            if item.number == field.number {
+                selected = Option::Some(item.presence);
+                break;
+            }
+        }
+        let presence = match resolve_scalar_presence(
+            parsed.syntax,
+            field.optional,
+            file,
+            message,
+            selected
+        ) {
+            Option::Some(value) => value,
+            Option::None => return Option::None
+        };
+        fields.push(ResolvedPresence { number: field.number, presence: presence });
+    }
+    if overrides.len() > fields.len() {
+        return Option::None;
+    }
+    Option::Some(PresenceDocument { normalized: output, fields: fields })
 }
 
 // Resolve the supported scalar presence feature. Editions settings inherit
@@ -58,6 +293,47 @@ pub fn resolve_scalar_presence(
 }
 
 test {
+    fn test_parse_presence_inheritance_and_offsets() -> bool {
+        let schema = "edition = \"2024\"; option features.field_presence = IMPLICIT; message M { option features.field_presence = EXPLICIT; uint64 a = 1; uint64 b = 2 [features.field_presence = IMPLICIT]; }";
+        let result = match parse_presence(in schema.as_bytes(), 256, 2) {
+            Option::Some(value) => value,
+            Option::None => return false
+        };
+        let a = match result.fields.try_get(0) {
+            Option::Some(value) => value,
+            Option::None => return false
+        };
+        let b = match result.fields.try_get(1) {
+            Option::Some(value) => value,
+            Option::None => return false
+        };
+        let parsed = match parse_message(in result.normalized.as_slice()) {
+            Option::Some(value) => value,
+            Option::None => return false
+        };
+        let field = match parsed.fields.try_get(1) {
+            Option::Some(value) => value,
+            Option::None => return false
+        };
+        result.normalized.len() == schema.len()
+            && a.number == 1
+            && a.presence == FieldPresence::ExplicitPresence
+            && b.number == 2
+            && b.presence == FieldPresence::ImplicitPresence
+            && schema.as_bytes().try_get(field.name_start) == Option::Some(98)
+    }
+
+    fn test_parse_presence_rejects_invalid_settings() -> bool {
+        let required = "edition = \"2024\"; message M { uint64 a = 1 [features.field_presence = LEGACY_REQUIRED]; }";
+        let wrong = "syntax = \"proto3\"; message M { uint64 a = 1 [features.field_presence = EXPLICIT]; }";
+        let duplicate = "edition = \"2024\"; option features.field_presence = IMPLICIT; option features.field_presence = EXPLICIT; message M { uint64 a = 1; }";
+        let repeated = "edition = \"2024\"; message M { repeated uint64 a = 1 [features.field_presence = IMPLICIT]; }";
+        parse_presence(in required.as_bytes(), 256, 1) == Option::None
+            && parse_presence(in wrong.as_bytes(), 256, 1) == Option::None
+            && parse_presence(in duplicate.as_bytes(), 256, 1) == Option::None
+            && parse_presence(in repeated.as_bytes(), 256, 1) == Option::None
+            && parse_presence(in required.as_bytes(), 1, 1) == Option::None
+    }
     fn test_dialect_defaults_and_invalid_overrides() -> bool {
         let none: Option[FieldPresence] = Option::None;
         let implicit = Option::Some(FieldPresence::ImplicitPresence);
