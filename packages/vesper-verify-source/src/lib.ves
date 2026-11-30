@@ -8,8 +8,8 @@ use @vesper/place-ir::Tag;
 use @vesper/check-data::types::{TyKind, TyPass};
 use @vesper/coma::{ATOM, NOT, AND, OR, IMPLIES};
 use @vesper/coma::recipe::formula_new;
+use @vesper/coma::recipe::Formula;
 use @vesper/coma::contract::INVALID;
-use @vesper/coma::place_control::check_boolean_result;
 use @vesper/coma::place_control::check_boolean_result_with_roots;
 use @vesper/coma::place_diamond::check as check_diamond;
 use @vesper/coma::place_diamond::check_general as check_general_diamond;
@@ -24,63 +24,7 @@ const PARAM_TYPE_OFFSET: u64 = 3;
 const BOOLEAN_VALUES: u64 = 2;
 
 pub fn check_zero_argument(in source: Str, in name: Str, expected: bool, budget: u64) -> u64 {
-    let mut code: u64 = 0;
-    let lowered = match lowered_from_source(in source, inout code) {
-        Option::Some(value) => value,
-        Option::None => return INVALID,
-    };
-    let mut found = lowered.program.fn_count();
-    for i in 0..lowered.program.fn_count() {
-        let function = lowered.program.function(i);
-        if lowered.ctx.names.spells(function.name, in name.as_bytes()) {
-            if found != lowered.program.fn_count() {
-                return INVALID;
-            }
-            found = i;
-        }
-    }
-    if found == lowered.program.fn_count() {
-        return INVALID;
-    }
-    let function = lowered.program.function(found);
-    if function.hn == 0
-        || function.ha >= lowered.program.ops.len()
-        || function.ha >= lowered.program.tags.len()
-        || lowered.program.tag(function.ha) != Tag::Raw
-        || lowered.program.op(function.ha) != 0
-    {
-        return INVALID;
-    }
-    let mut formula = formula_new();
-    formula.tags.push(ATOM);
-    formula.a.push(0);
-    formula.b.push(0);
-    let precondition = formula.tags.len();
-    formula.tags.push(IMPLIES);
-    formula.a.push(0);
-    formula.b.push(0);
-    let result = if expected {
-        precondition
-    } else {
-        let node = formula.tags.len();
-        formula.tags.push(NOT);
-        formula.a.push(precondition);
-        formula.b.push(0);
-        node
-    };
-    let inputs = ChunkSeq::new[u64]();
-    let bindings = ChunkSeq::new[u64]();
-    check_boolean_result(
-        in lowered.program,
-        found,
-        in lowered.ctx.names,
-        inout formula,
-        in inputs,
-        in bindings,
-        precondition,
-        result,
-        budget
-    )
+    check_boolean_table(in source, in name, 0, if expected { 1 } else { 0 }, budget)
 }
 
 // Check a Boolean function against a caller-supplied truth table. Parameter 0
@@ -92,6 +36,32 @@ pub fn check_boolean_table(
     in name: Str,
     arity: u64,
     table: u64,
+    budget: u64
+) -> u64 {
+    check_boolean_table_internal(in source, in name, arity, table, 0, false, budget)
+}
+
+// The precondition table uses the same parameter-bit ordering as the result
+// table. The contract checker reports VACUOUS only when it proves the
+// precondition impossible; an exhausted search never counts as a proof.
+pub fn check_boolean_table_under(
+    in source: Str,
+    in name: Str,
+    arity: u64,
+    table: u64,
+    precondition_table: u64,
+    budget: u64
+) -> u64 {
+    check_boolean_table_internal(in source, in name, arity, table, precondition_table, true, budget)
+}
+
+fn check_boolean_table_internal(
+    in source: Str,
+    in name: Str,
+    arity: u64,
+    table: u64,
+    precondition_table: u64,
+    has_precondition: bool,
     budget: u64
 ) -> u64 {
     if arity > MAX_BOOLEAN_PARAMETERS {
@@ -174,8 +144,86 @@ pub fn check_boolean_table(
     formula.tags.push(NOT);
     formula.a.push(truth);
     formula.b.push(0);
+    let expected = match table_formula(inout formula, in root_nodes, table, truth, falsity) {
+        Option::Some(value) => value,
+        Option::None => return INVALID,
+    };
+    let precondition = if has_precondition {
+        match table_formula(inout formula, in root_nodes, precondition_table, truth, falsity) {
+            Option::Some(value) => value,
+            Option::None => return INVALID,
+        }
+    } else {
+        truth
+    };
+    let inputs = ChunkSeq::new[u64]();
+    let input_nodes = ChunkSeq::new[u64]();
+    let status = check_boolean_result_with_roots(
+        in lowered.program,
+        found,
+        in lowered.ctx.names,
+        inout formula,
+        in inputs,
+        in input_nodes,
+        in roots,
+        in root_nodes,
+        precondition,
+        expected,
+        budget
+    );
+    if status != INVALID {
+        return status;
+    }
+    let status = check_diamond(
+        in lowered.program,
+        found,
+        in lowered.ctx.names,
+        inout formula,
+        in roots,
+        in root_nodes,
+        precondition,
+        expected,
+        budget
+    );
+    if status != INVALID {
+        return status;
+    }
+    let status = check_general_diamond(
+        in lowered.program,
+        found,
+        in lowered.ctx.names,
+        inout formula,
+        in roots,
+        in root_nodes,
+        precondition,
+        expected,
+        budget
+    );
+    if status != INVALID {
+        return status;
+    }
+    check_dag(
+        in lowered.program,
+        found,
+        in lowered.ctx.names,
+        inout formula,
+        in roots,
+        in root_nodes,
+        precondition,
+        expected,
+        budget
+    )
+}
+
+fn table_formula(
+    inout formula: Formula,
+    in root_nodes: ChunkSeq[u64],
+    table: u64,
+    truth: u64,
+    falsity: u64
+) -> Option[u64] {
     let mut count: u64 = 1;
-    for i in 0..arity {
+    for i in 0..root_nodes.len() {
         count = wrapping_mul(count, BOOLEAN_VALUES);
     }
     let mut choices = ChunkSeq::new[u64]();
@@ -188,7 +236,7 @@ pub fn check_boolean_table(
             }
         );
     }
-    for i in 0..arity {
+    for i in 0..root_nodes.len() {
         let mut next = ChunkSeq::new[u64]();
         for j in 0..(choices.len() / BOOLEAN_VALUES) {
             let left = choices.try_get(wrapping_mul(j, BOOLEAN_VALUES)).unwrap_or(0);
@@ -215,69 +263,12 @@ pub fn check_boolean_table(
             } else {
                 match branch(inout formula, condition, right, left) {
                     Option::Some(value) => value,
-                    Option::None => return INVALID,
+                    Option::None => return Option::None,
                 }
             };
             next.push(node);
         }
         choices = next;
     }
-    let expected = choices.try_get(0).unwrap_or(0);
-    let inputs = ChunkSeq::new[u64]();
-    let input_nodes = ChunkSeq::new[u64]();
-    let status = check_boolean_result_with_roots(
-        in lowered.program,
-        found,
-        in lowered.ctx.names,
-        inout formula,
-        in inputs,
-        in input_nodes,
-        in roots,
-        in root_nodes,
-        truth,
-        expected,
-        budget
-    );
-    if status != INVALID {
-        return status;
-    }
-    let status = check_diamond(
-        in lowered.program,
-        found,
-        in lowered.ctx.names,
-        inout formula,
-        in roots,
-        in root_nodes,
-        truth,
-        expected,
-        budget
-    );
-    if status != INVALID {
-        return status;
-    }
-    let status = check_general_diamond(
-        in lowered.program,
-        found,
-        in lowered.ctx.names,
-        inout formula,
-        in roots,
-        in root_nodes,
-        truth,
-        expected,
-        budget
-    );
-    if status != INVALID {
-        return status;
-    }
-    check_dag(
-        in lowered.program,
-        found,
-        in lowered.ctx.names,
-        inout formula,
-        in roots,
-        in root_nodes,
-        truth,
-        expected,
-        budget
-    )
+    choices.try_get(0)
 }
