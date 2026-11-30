@@ -1,9 +1,9 @@
-//! ABBA comparison of the Rust build (baseline) and the Vesper port
-//! (candidate). The two builds cannot share a binary (the `vesper-port`
-//! feature swaps the engine behind one `RenderGraph`), so this example is
-//! built twice and, in `compare` mode, runs the two executables as separate
-//! processes in Rust, port, port, Rust order per epoch, then analyzes the
-//! paired totals with vesper-bench. Run `aspect crate ignis bench-abba`.
+//! ABBA comparison of the last Rust build (baseline) and the Vesper port
+//! (candidate). The Rust engine was deleted when the port flipped (#4274), so
+//! the baseline executable is this example built at the last Rust commit
+//! (`main` at `71ce0cb`); `compare` mode runs the
+//! two executables as separate processes in Rust, port, port, Rust order per
+//! epoch, then analyzes the paired totals with vesper-bench.
 //!
 //! `abba measure <ops>` warms each workload up and prints its total
 //! nanoseconds over `<ops>` operations; `abba profile <workload> <passes>

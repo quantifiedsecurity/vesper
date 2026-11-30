@@ -1,31 +1,25 @@
-//! Under `vesper-port`, link the Vesper port in vesper/ and set
-//! cfg(vesper_port); see "Crates the compiler links" in
-//! docs/maintenance/porting-a-crate.md. Without it this package builds the
-//! Rust code, like the seed package (seed/), which has no build script.
+//! Link the Vesper port in vesper/ and set cfg(vesper_port); see "Crates the
+//! compiler links" in docs/maintenance/porting-a-crate.md. The seed package
+//! (seed/) is the Rust build and has no build script.
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
-    // The harness sets the cfg under `vesper-port`; declare it either way.
-    println!("cargo:rustc-check-cfg=cfg({})", vesper_port_harness::CFG);
-    #[cfg(feature = "vesper-port")]
-    {
-        let port = vesper_port_harness::Port::new("bench", "vesper")
-            .binding("port/binding.rs")
-            .rust_types("crate::port");
-        // The divergent build applies the edit of one module, picked by
-        // VESPER_BENCH_DIVERGE (port/check.sh runs each).
-        #[cfg(feature = "vesper-port-divergent")]
-        let port = {
-            println!("cargo:rerun-if-env-changed=VESPER_BENCH_DIVERGE");
-            let module = std::env::var("VESPER_BENCH_DIVERGE")
-                .expect("vesper-port-divergent needs VESPER_BENCH_DIVERGE=<module>");
-            let (_, from, to) = EDITS
-                .iter()
-                .find(|(name, _, _)| *name == module)
-                .unwrap_or_else(|| panic!("no divergent edit for module {module}"));
-            port.edit(from, to)
-        };
-        port.build();
-    }
+    let port = vesper_port_harness::Port::new("bench", "vesper")
+        .binding("port/binding.rs")
+        .rust_types("crate::port");
+    // The divergent build applies the edit of one module, picked by
+    // VESPER_BENCH_DIVERGE (port/check.sh runs each).
+    #[cfg(feature = "vesper-port-divergent")]
+    let port = {
+        println!("cargo:rerun-if-env-changed=VESPER_BENCH_DIVERGE");
+        let module = std::env::var("VESPER_BENCH_DIVERGE")
+            .expect("vesper-port-divergent needs VESPER_BENCH_DIVERGE=<module>");
+        let (_, from, to) = EDITS
+            .iter()
+            .find(|(name, _, _)| *name == module)
+            .unwrap_or_else(|| panic!("no divergent edit for module {module}"));
+        port.edit(from, to)
+    };
+    port.build();
 }
 
 /// The divergence checks, one per ported module (mirrored in BUILD.bazel

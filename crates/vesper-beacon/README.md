@@ -88,12 +88,12 @@ sources. The compiler and every crate in its dependency closure link
 `vesper-beacon-seed` (`seed/`), the frozen Rust build, under the same library
 name. See "Crates the compiler links" in `docs/maintenance/porting-a-crate.md`.
 
-`vesper-beacon` builds the same Rust by default. Its `vesper-port` feature
-links the Vesper port in `vesper/` (lane 4, #901), and every public function
-forwards to it: both histograms, the traceparent parser and formatter, the
-span pool and the telemetry ring. The crate keeps all state in its own
-fixed-size arrays and lends them to Vesper in place (export ABI v3), so the
-port allocates nothing either. `vesper-beacon-arrow --features vesper-port`
-runs the adapter on the port. The port is not the default anywhere until it
-reaches performance parity with the Rust build; the measurements are in
-`docs/parallel-results/port-p1-beacon.md`.
+`vesper-beacon` links the Vesper port in `vesper/` (lane 4, #901) in every
+build, and every public function forwards to it: both histograms, the
+traceparent parser and formatter, the span pool and the telemetry ring. The
+crate keeps all state in its own fixed-size arrays and lends them to Vesper in
+place (export ABI v3), so the port allocates nothing either. The `vesper-port`
+feature is a no-op kept for dependents. The Rust histograms moved to the seed
+(`seed/src/engine/`) when they flipped, with the speed bar waived (histogram
+2.81x and exponential 1.84x of Rust, issue #4274); speed work continues in
+#4210.

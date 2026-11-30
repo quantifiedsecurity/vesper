@@ -49,17 +49,10 @@ pub mod multi_backend;
 mod plan;
 pub mod recording;
 
-// The logic behind the shared types above comes from one of two engines:
-// the Rust implementation, or the Vesper port in `vesper/src/lib.ves`
-// called through its generated binding (`--features vesper-port`).
-#[cfg(not(feature = "vesper-port"))]
-mod reference;
-#[cfg(not(feature = "vesper-port"))]
-use reference as engine;
-
-#[cfg(feature = "vesper-port")]
+// The logic behind the shared types above is the Vesper port in
+// `vesper/src/`, called through its generated binding. The Rust engine it
+// replaced was deleted when the port flipped (#4274).
 mod port;
-#[cfg(feature = "vesper-port")]
 use port as engine;
 
 pub use d3d12::{Access, Layout, QueueKind, Sync};

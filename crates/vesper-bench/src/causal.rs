@@ -282,14 +282,9 @@ impl CausalReport {
 
 /// The delay one visit of the selected region charges: `elapsed * pct / 100`.
 fn region_delay(elapsed: u64, pct: u32) -> u64 {
-    #[cfg(vesper_port)]
-    return crate::port::region_delay(elapsed, pct);
+    crate::port::region_delay(elapsed, pct)
     // pct <= 100, so the product of a u64 and 100 fits u128 and the
     // quotient fits u64.
-    #[cfg(not(vesper_port))]
-    {
-        (u128::from(elapsed) * u128::from(pct) / 100) as u64
-    }
 }
 
 /// One experiment's effective time: its elapsed time minus the inserted
@@ -299,72 +294,25 @@ fn experiment_run<E>(
     delay: u64,
     progress: u64,
 ) -> Result<ExperimentRun, CausalError<E>> {
-    #[cfg(vesper_port)]
-    return crate::port::experiment_run(elapsed, delay, progress).map_err(|e| match e {
+    crate::port::experiment_run(elapsed, delay, progress).map_err(|e| match e {
         crate::port::CausalErr::EmptyEvidence => CausalError::Harness(Error::EmptyEvidence),
         crate::port::CausalErr::DelayExceedsElapsed { elapsed, delay } => {
             CausalError::DelayExceedsElapsed { elapsed, delay }
         }
-    });
-    #[cfg(not(vesper_port))]
-    {
-        if progress == 0 {
-            return Err(CausalError::Harness(Error::EmptyEvidence));
-        }
-        let effective = elapsed
-            .checked_sub(delay)
-            .filter(|e| *e > 0)
-            .ok_or(CausalError::DelayExceedsElapsed { elapsed, delay })?;
-        Ok(ExperimentRun {
-            elapsed_ns: elapsed,
-            global_delay_ns: delay,
-            effective_ns: effective,
-            progress,
-        })
-    }
+    })
 }
 
 /// The median of the repetitions' predictions.
 fn median_prediction(predictions: Vec<i64>) -> i64 {
-    #[cfg(vesper_port)]
-    return crate::port::median_i64(&predictions);
-    #[cfg(not(vesper_port))]
-    {
-        let mut predictions = predictions;
-        predictions.sort_unstable();
-        predictions[predictions.len() / 2]
-    }
+    crate::port::median_i64(&predictions)
 }
 
-/// Compares periods effective/progress exactly: a < b.
-fn period_cmp(a: ExperimentRun, b: ExperimentRun) -> std::cmp::Ordering {
-    (u128::from(a.effective_ns) * u128::from(b.progress))
-        .cmp(&(u128::from(b.effective_ns) * u128::from(a.progress)))
-}
 fn median(runs: Vec<ExperimentRun>) -> ExperimentRun {
-    #[cfg(vesper_port)]
-    return crate::port::median_run(&runs);
-    #[cfg(not(vesper_port))]
-    {
-        let mut runs = runs;
-        runs.sort_by(|a, b| period_cmp(*a, *b));
-        runs[runs.len() / 2]
-    }
+    crate::port::median_run(&runs)
 }
 /// 10000 * (1 - period_s / period_0), floored.
 fn predicted_bp(baseline: ExperimentRun, run: ExperimentRun) -> Result<i64, Error> {
-    #[cfg(vesper_port)]
-    return crate::port::predicted_bp(baseline, run).map_err(crate::port::error);
-    #[cfg(not(vesper_port))]
-    {
-        let num = i128::from(run.effective_ns) * i128::from(baseline.progress) * 10_000;
-        let den = i128::from(run.progress) * i128::from(baseline.effective_ns);
-        if den == 0 {
-            return Err(Error::EmptyEvidence);
-        }
-        i64::try_from(10_000 - num.div_euclid(den) - i128::from(num.rem_euclid(den) != 0))
-            .map_err(|_| Error::ArithmeticOverflow)
-    }
+    crate::port::predicted_bp(baseline, run).map_err(crate::port::error)
 }
 
 /// Runs every experiment: `repetitions` baseline runs with no region selected,

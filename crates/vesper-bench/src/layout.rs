@@ -14,11 +14,7 @@
 //! (Stabilizer also re-randomizes code and globals at runtime), and the
 //! allocator's own placement policy decides how much a held block shifts later
 //! allocations. Inference treats layouts as independent random draws.
-use crate::{
-    Analysis, BenchCase, Decision, Error, PairedSample, RunConfig, RunError, RunReport,
-    analyze_pairs, run_abba,
-};
-use std::cmp::Ordering;
+use crate::{Analysis, BenchCase, Error, PairedSample, RunConfig, RunError, RunReport, run_abba};
 
 /// Largest number of randomized layouts one survival test accepts.
 pub const MAX_LAYOUT_RUNS: usize = 64;
@@ -45,36 +41,10 @@ pub struct LayoutPlan {
     pub run_seed: u64,
 }
 
-fn splitmix64(state: &mut u64) -> u64 {
-    *state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
-    let mut z = *state;
-    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-    z ^ (z >> 31)
-}
-
 /// Draws the layout for `run` under `seed` (SplitMix64, an explicit modular
 /// generator; wrapping is its definition).
 pub fn layout_plan(seed: u64, run: u32) -> LayoutPlan {
-    #[cfg(vesper_port)]
-    return crate::port::layout_plan(seed, run);
-    #[cfg(not(vesper_port))]
-    {
-        let mut state = seed ^ (u64::from(run) << 32 | u64::from(run));
-        // Mix the run index in again so neighbouring runs decorrelate.
-        let _ = splitmix64(&mut state);
-        let heap = (splitmix64(&mut state) % u64::from(4096 / HEAP_OFFSET_STEP)) as u32;
-        let stack = (splitmix64(&mut state) % u64::from(4096 / STACK_FRAME_BYTES)) as u32;
-        let env = (splitmix64(&mut state) % u64::from(MAX_ENV_PADDING)) as u32;
-        LayoutPlan {
-            seed,
-            run,
-            heap_offset_bytes: heap * HEAP_OFFSET_STEP,
-            stack_padding_bytes: stack * STACK_FRAME_BYTES,
-            env_padding_bytes: env,
-            run_seed: splitmix64(&mut state),
-        }
-    }
+    crate::port::layout_plan(seed, run)
 }
 
 #[inline(never)]
@@ -165,28 +135,9 @@ pub fn env_padding_value(bytes: u32) -> String {
 
 /// Sums every measured epoch of one run into one paired sample.
 pub fn layout_sample(report: &RunReport) -> Result<PairedSample, Error> {
-    #[cfg(vesper_port)]
-    return crate::port::layout_sample(&crate::port::samples(report.pairs()))
+    crate::port::layout_sample(&crate::port::samples(report.pairs()))
         .map(crate::port::paired)
-        .map_err(crate::port::error);
-    #[cfg(not(vesper_port))]
-    {
-        let mut baseline = 0u64;
-        let mut candidate = 0u64;
-        let mut operations = 0u64;
-        for pair in report.pairs() {
-            baseline = baseline
-                .checked_add(pair.baseline_total())
-                .ok_or(Error::ArithmeticOverflow)?;
-            candidate = candidate
-                .checked_add(pair.candidate_total())
-                .ok_or(Error::ArithmeticOverflow)?;
-            operations = operations
-                .checked_add(pair.operations_per_arm())
-                .ok_or(Error::ArithmeticOverflow)?;
-        }
-        PairedSample::new(baseline, candidate, operations)
-    }
+        .map_err(crate::port::error)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -225,38 +176,9 @@ pub struct LayoutSurvival {
 /// Exact two-sided >=95% median-ratio interval over per-layout samples, tested
 /// against ratio 1. Assumes the layouts are independent draws.
 pub fn layout_survival(per_layout: &[PairedSample]) -> Result<LayoutSurvival, Error> {
-    #[cfg(vesper_port)]
-    return crate::port::layout_survival(&crate::port::samples(per_layout))
+    crate::port::layout_survival(&crate::port::samples(per_layout))
         .map(|s| crate::port::survival(s, per_layout.len()))
-        .map_err(crate::port::error);
-    #[cfg(not(vesper_port))]
-    {
-        if per_layout.len() > MAX_LAYOUT_RUNS {
-            return Err(Error::Limit("layouts"));
-        }
-        let analysis = analyze_pairs(per_layout, 0)?;
-        let verdict = match (&analysis.interval, analysis.decision) {
-            (None, _) => LayoutVerdict::InsufficientLayouts,
-            (Some(_), Decision::Regression) => LayoutVerdict::CandidateSlower,
-            // Both arms of a sample run the same operation count, so the ratio is
-            // below one exactly when the candidate total is below the baseline's.
-            (Some(interval), _)
-                if interval
-                    .upper
-                    .candidate_total()
-                    .cmp(&interval.upper.baseline_total())
-                    == Ordering::Less =>
-            {
-                LayoutVerdict::CandidateFaster
-            }
-            (Some(_), _) => LayoutVerdict::DoesNotSurvive,
-        };
-        Ok(LayoutSurvival {
-            verdict,
-            analysis,
-            layouts: per_layout.len(),
-        })
-    }
+        .map_err(crate::port::error)
 }
 
 /// One measured layout of an in-process randomized comparison.

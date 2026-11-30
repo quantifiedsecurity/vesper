@@ -3,9 +3,9 @@
 //! Frozen Rust seed copy of `vesper-beacon` for the compiler's own dependency
 //! closure (`cargo tree -p vesper`) and `vesper-beacon` ABBA tests.
 
-#[path = "../../src/exponential.rs"]
+#[path = "engine/exponential.rs"]
 mod exponential;
-#[path = "../../src/histogram.rs"]
+#[path = "engine/histogram.rs"]
 mod histogram;
 #[path = "../../src/redaction.rs"]
 mod redaction;

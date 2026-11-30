@@ -1,4 +1,4 @@
-use crate::{Error, MAX_EPOCHS, PairedSample, layout_offset_bytes};
+use crate::{Error, PairedSample, layout_offset_bytes};
 use std::{fmt, time::Instant};
 
 pub const MAX_OPERATIONS_PER_WINDOW: usize = 65_536;
@@ -51,47 +51,14 @@ impl Default for RunConfig {
 }
 impl RunConfig {
     fn validate(self) -> Result<usize, Error> {
-        #[cfg(vesper_port)]
-        return crate::port::validate_config(
+        crate::port::validate_config(
             self.epochs,
             self.warmup_epochs,
             self.operations_per_window,
             self.max_total_calls,
             self.max_elapsed_nanos,
         )
-        .map_err(crate::port::error);
-        #[cfg(not(vesper_port))]
-        self.validate_rust()
-    }
-    fn validate_rust(self) -> Result<usize, Error> {
-        if self.epochs == 0 || self.epochs > MAX_EPOCHS {
-            return Err(Error::InvalidConfig("epochs must be 1..=64"));
-        }
-        if self.warmup_epochs > MAX_EPOCHS {
-            return Err(Error::InvalidConfig("warmup epochs exceed 64"));
-        }
-        if self.operations_per_window == 0 || self.operations_per_window > MAX_OPERATIONS_PER_WINDOW
-        {
-            return Err(Error::InvalidConfig("operations must be 1..=65536"));
-        }
-        if self.max_total_calls == 0 || self.max_total_calls > MAX_TOTAL_CALLS {
-            return Err(Error::InvalidConfig(
-                "total call budget must be 1..=10000000",
-            ));
-        }
-        if self.max_elapsed_nanos == 0 || self.max_elapsed_nanos > 600_000_000_000 {
-            return Err(Error::InvalidConfig("elapsed budget must be 1ns..=600s"));
-        }
-        let calls = self
-            .epochs
-            .checked_add(self.warmup_epochs)
-            .and_then(|n| n.checked_mul(4))
-            .and_then(|n| n.checked_mul(self.operations_per_window))
-            .ok_or(Error::ArithmeticOverflow)?;
-        if calls > self.max_total_calls {
-            return Err(Error::Limit("body calls"));
-        }
-        Ok(calls)
+        .map_err(crate::port::error)
     }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -545,8 +512,7 @@ fn execute_window<C: BenchCase, T: WindowClock>(
 /// One measured A/B/B/A epoch as a paired sample: A is windows 0 and 3,
 /// B is windows 1 and 2, over twice the window's operation count.
 fn fold_epoch(windows: &[WindowSample; 4], operations: u64) -> Result<PairedSample, Error> {
-    #[cfg(vesper_port)]
-    return crate::port::fold_epoch(
+    crate::port::fold_epoch(
         windows[0].elapsed_nanos,
         windows[1].elapsed_nanos,
         windows[2].elapsed_nanos,
@@ -554,23 +520,7 @@ fn fold_epoch(windows: &[WindowSample; 4], operations: u64) -> Result<PairedSamp
         operations,
     )
     .map(crate::port::paired)
-    .map_err(crate::port::error);
-    #[cfg(not(vesper_port))]
-    {
-        let a = windows[0]
-            .elapsed_nanos
-            .checked_add(windows[3].elapsed_nanos)
-            .ok_or(Error::ArithmeticOverflow)?;
-        let b = windows[1]
-            .elapsed_nanos
-            .checked_add(windows[2].elapsed_nanos)
-            .ok_or(Error::ArithmeticOverflow)?;
-        PairedSample::new(
-            a,
-            b,
-            operations.checked_mul(2).ok_or(Error::ArithmeticOverflow)?,
-        )
-    }
+    .map_err(crate::port::error)
 }
 
 fn elapsed_run(start: Instant) -> Result<u64, Error> {

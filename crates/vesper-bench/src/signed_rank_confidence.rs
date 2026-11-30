@@ -9,11 +9,6 @@ use std::{cmp::Ordering, fmt};
 
 /// The inversion visits at most 1057 open intervals and breakpoint atoms.
 pub const MAX_SIGNED_RANK_CONFIDENCE_PAIRS: usize = 32;
-const MAX_BREAKPOINTS: usize =
-    MAX_SIGNED_RANK_CONFIDENCE_PAIRS * (MAX_SIGNED_RANK_CONFIDENCE_PAIRS + 1) / 2;
-const MAX_RANK_SUM: usize =
-    MAX_SIGNED_RANK_CONFIDENCE_PAIRS * (MAX_SIGNED_RANK_CONFIDENCE_PAIRS + 1);
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SignedRankConfidenceError {
     EmptyEvidence,
@@ -115,25 +110,13 @@ pub fn gate_paired_sample_confidence(
 // is compared as a sign and u128 magnitude rather than rounded or saturated.
 #[doc(hidden)]
 pub fn compare_paired_endpoint(endpoint: i128, operations: u64, max_difference: i64) -> Ordering {
-    #[cfg(vesper_port)]
-    return crate::port::compare_endpoint(
+    crate::port::compare_endpoint(
         (endpoint as u128 >> 64) as u64,
         endpoint as u64,
         operations,
         max_difference,
     )
-    .cmp(&0);
-    #[cfg(not(vesper_port))]
-    {
-        // |i64::MIN| * u64::MAX * 2 is below 2^128, so this product fits u128.
-        let threshold = u128::from(max_difference.unsigned_abs()) * u128::from(operations) * 2;
-        match (endpoint < 0, max_difference < 0) {
-            (true, false) => Ordering::Less,
-            (false, true) => Ordering::Greater,
-            (false, false) => endpoint.unsigned_abs().cmp(&threshold),
-            (true, true) => threshold.cmp(&endpoint.unsigned_abs()),
-        }
-    }
+    .cmp(&0)
 }
 
 #[doc(hidden)]
@@ -142,8 +125,7 @@ pub fn classify_paired_sample_set(
     operations: u64,
     max_difference: i64,
 ) -> (Decision, Option<PairedSampleGateInconclusive>) {
-    #[cfg(vesper_port)]
-    return crate::port::gate_outcome(
+    crate::port::gate_outcome(
         crate::port::classify_samples(
             &crate::port::segments_in(segments),
             operations,
@@ -151,31 +133,7 @@ pub fn classify_paired_sample_set(
         ),
         PairedSampleGateInconclusive::EmptyConfidenceSet,
         PairedSampleGateInconclusive::ThresholdNotSeparated,
-    );
-    #[cfg(not(vesper_port))]
-    {
-        let (Some(first), Some(last)) = (segments.first(), segments.last()) else {
-            return (
-                Decision::Inconclusive,
-                Some(PairedSampleGateInconclusive::EmptyConfidenceSet),
-            );
-        };
-        if last.upper_times_two.is_some_and(|upper| {
-            compare_paired_endpoint(upper, operations, max_difference) != Ordering::Greater
-        }) {
-            (Decision::Pass, None)
-        } else if first.lower_times_two.is_some_and(|lower| {
-            let order = compare_paired_endpoint(lower, operations, max_difference);
-            order == Ordering::Greater || (order == Ordering::Equal && !first.lower_inclusive)
-        }) {
-            (Decision::Regression, None)
-        } else {
-            (
-                Decision::Inconclusive,
-                Some(PairedSampleGateInconclusive::ThresholdNotSeparated),
-            )
-        }
-    }
+    )
 }
 
 /// Build an exact per-operation confidence set from paired totals with the same
@@ -188,38 +146,12 @@ pub fn classify_paired_sample_set(
 pub fn paired_samples_confidence_set(
     samples: &[PairedSample],
 ) -> Result<PairedSampleConfidenceSet, PairedSampleConfidenceError> {
-    #[cfg(vesper_port)]
-    return crate::port::paired_samples_confidence_set(&crate::port::samples(samples))
+    crate::port::paired_samples_confidence_set(&crate::port::samples(samples))
         .map(|segments| PairedSampleConfidenceSet {
             operations_per_arm: samples[0].operations_per_arm(),
             segments: crate::port::segments_out(segments),
         })
-        .map_err(crate::port::paired_conf_error);
-    #[cfg(not(vesper_port))]
-    {
-        if samples.is_empty() {
-            return Err(PairedSampleConfidenceError::EmptyEvidence);
-        }
-        if samples.len() > MAX_SIGNED_RANK_CONFIDENCE_PAIRS {
-            return Err(PairedSampleConfidenceError::TooManySamples);
-        }
-        let operations = samples[0].operations_per_arm();
-        let mut differences = [0i64; MAX_SIGNED_RANK_CONFIDENCE_PAIRS];
-        for (index, sample) in samples.iter().enumerate() {
-            if sample.operations_per_arm() != operations {
-                return Err(PairedSampleConfidenceError::OperationsMismatch { index });
-            }
-            let delta = i128::from(sample.candidate_total()) - i128::from(sample.baseline_total());
-            differences[index] = i64::try_from(delta)
-                .map_err(|_| PairedSampleConfidenceError::DifferenceOutOfRange { index })?;
-        }
-        let segments = signed_rank_confidence_set(&differences[..samples.len()])
-            .map_err(PairedSampleConfidenceError::Inversion)?;
-        Ok(PairedSampleConfidenceSet {
-            operations_per_arm: operations,
-            segments,
-        })
-    }
+        .map_err(crate::port::paired_conf_error)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -261,34 +193,11 @@ pub fn classify_signed_rank_set(
     segments: &[SignedRankConfidenceSegment],
     max_difference: i64,
 ) -> (Decision, Option<SignedRankGateInconclusive>) {
-    #[cfg(vesper_port)]
-    return crate::port::gate_outcome(
+    crate::port::gate_outcome(
         crate::port::classify_differences(&crate::port::segments_in(segments), max_difference),
         SignedRankGateInconclusive::EmptyConfidenceSet,
         SignedRankGateInconclusive::ThresholdNotSeparated,
-    );
-    #[cfg(not(vesper_port))]
-    {
-        let (Some(first), Some(last)) = (segments.first(), segments.last()) else {
-            return (
-                Decision::Inconclusive,
-                Some(SignedRankGateInconclusive::EmptyConfidenceSet),
-            );
-        };
-        let threshold = 2 * i128::from(max_difference);
-        if last.upper_times_two.is_some_and(|upper| upper <= threshold) {
-            (Decision::Pass, None)
-        } else if first.lower_times_two.is_some_and(|lower| {
-            lower > threshold || (lower == threshold && !first.lower_inclusive)
-        }) {
-            (Decision::Regression, None)
-        } else {
-            (
-                Decision::Inconclusive,
-                Some(SignedRankGateInconclusive::ThresholdNotSeparated),
-            )
-        }
-    }
+    )
 }
 
 /// Exact non-rejection set for a two-sided 5% Wilcoxon signed-rank test,
@@ -304,136 +213,5 @@ pub fn classify_signed_rank_set(
 pub fn signed_rank_confidence_set(
     differences: &[i64],
 ) -> Result<Vec<SignedRankConfidenceSegment>, SignedRankConfidenceError> {
-    #[cfg(vesper_port)]
-    return crate::port::signed_rank_confidence_set(differences).map(crate::port::segments_out);
-    #[cfg(not(vesper_port))]
-    {
-        let n = differences.len();
-        if n == 0 {
-            return Err(SignedRankConfidenceError::EmptyEvidence);
-        }
-        if n > MAX_SIGNED_RANK_CONFIDENCE_PAIRS {
-            return Err(SignedRankConfidenceError::TooManyPairs);
-        }
-        let mut breakpoints = [0i128; MAX_BREAKPOINTS];
-        let mut count = 0;
-        for i in 0..n {
-            for j in i..n {
-                breakpoints[count] = i128::from(differences[i]) + i128::from(differences[j]);
-                count += 1;
-            }
-        }
-        breakpoints[..count].sort_unstable();
-        let mut unique = 0;
-        for i in 0..count {
-            if unique == 0 || breakpoints[i] != breakpoints[unique - 1] {
-                breakpoints[unique] = breakpoints[i];
-                unique += 1;
-            }
-        }
-        let mut result = Vec::new();
-        result
-            .try_reserve_exact(2 * unique + 1)
-            .map_err(|_| SignedRankConfidenceError::AllocationFailed)?;
-        let mut left = None;
-        for &right in &breakpoints[..unique] {
-            // Locations are represented by four times their value for probes.
-            // Consecutive breakpoints are in twice-location units; their sum is
-            // the exact midpoint in four-times-location units.
-            let probe = left.map_or(2 * right - 1, |l| l + right);
-            if accepts(differences, probe) {
-                append(
-                    &mut result,
-                    SignedRankConfidenceSegment {
-                        lower_times_two: left,
-                        lower_inclusive: false,
-                        upper_times_two: Some(right),
-                        upper_inclusive: false,
-                    },
-                );
-            }
-            if accepts(differences, 2 * right) {
-                append(
-                    &mut result,
-                    SignedRankConfidenceSegment {
-                        lower_times_two: Some(right),
-                        lower_inclusive: true,
-                        upper_times_two: Some(right),
-                        upper_inclusive: true,
-                    },
-                );
-            }
-            left = Some(right);
-        }
-        // Nonempty inputs always produce at least one breakpoint.
-        if accepts(differences, 2 * breakpoints[unique - 1] + 1) {
-            append(
-                &mut result,
-                SignedRankConfidenceSegment {
-                    lower_times_two: left,
-                    lower_inclusive: false,
-                    upper_times_two: None,
-                    upper_inclusive: false,
-                },
-            );
-        }
-        Ok(result)
-    }
-}
-
-fn append(result: &mut Vec<SignedRankConfidenceSegment>, next: SignedRankConfidenceSegment) {
-    if let Some(last) = result.last_mut()
-        && last.upper_times_two == next.lower_times_two
-        && (last.upper_inclusive || next.lower_inclusive)
-    {
-        last.upper_times_two = next.upper_times_two;
-        last.upper_inclusive = next.upper_inclusive;
-    } else {
-        result.push(next);
-    }
-}
-
-/// Whether the exact two-sided p-value is strictly greater than 0.05.
-fn accepts(differences: &[i64], location_times_four: i128) -> bool {
-    let mut observations = [(0u128, false); MAX_SIGNED_RANK_CONFIDENCE_PAIRS];
-    let mut n = 0;
-    for &difference in differences {
-        let centered = 4 * i128::from(difference) - location_times_four;
-        if centered != 0 {
-            observations[n] = (centered.unsigned_abs(), centered > 0);
-            n += 1;
-        }
-    }
-    if n == 0 {
-        return true;
-    }
-    observations[..n].sort_unstable_by_key(|value| value.0);
-    let mut distribution = [0u64; MAX_RANK_SUM + 1];
-    distribution[0] = 1;
-    let mut total_rank = 0usize;
-    let mut positive_rank = 0usize;
-    let mut start = 0;
-    while start < n {
-        let mut end = start + 1;
-        while end < n && observations[end].0 == observations[start].0 {
-            end += 1;
-        }
-        let rank = start + 1 + end;
-        for &(_, positive) in &observations[start..end] {
-            if positive {
-                positive_rank += rank;
-            }
-            for sum in (0..=total_rank).rev() {
-                distribution[sum + rank] += distribution[sum];
-            }
-            total_rank += rank;
-        }
-        start = end;
-    }
-    let tail_limit = positive_rank.min(total_rank - positive_rank);
-    let tail: u64 = distribution[..=tail_limit].iter().sum();
-    let total = 1u64 << n;
-    // 2*tail / total > 1/20, equivalently 40*tail > total. With at most
-    // 32 nonzero observations, both the subset counts and 40*tail fit u64.
-    40 * tail > total
+    crate::port::signed_rank_confidence_set(differences).map(crate::port::segments_out)
 }

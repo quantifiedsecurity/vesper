@@ -5,7 +5,7 @@
 //! provenance, confidence interval, or regression-gate decision is inferred.
 
 use crate::PairedSample;
-use std::{cmp::Ordering, fmt};
+use std::fmt;
 
 /// Maximum number of paired differences, including zeros, accepted at once.
 pub const MAX_SIGNED_RANK_PAIRS: usize = 32;
@@ -45,25 +45,7 @@ pub struct SignedRankProbability {
 /// do not automatically establish those assumptions. This function does not
 /// produce a confidence interval or change the existing regression gate.
 pub fn signed_rank_exact(differences: &[i64]) -> Result<SignedRankProbability, SignedRankError> {
-    #[cfg(vesper_port)]
-    return crate::port::signed_rank_exact(differences);
-    #[cfg(not(vesper_port))]
-    {
-        validate_len(differences.len())?;
-        let mut observations = [Observation::EMPTY; MAX_SIGNED_RANK_PAIRS];
-        let mut n = 0;
-        for &difference in differences {
-            if difference != 0 {
-                observations[n] = Observation {
-                    magnitude: difference.unsigned_abs(),
-                    denominator: 1,
-                    positive: difference > 0,
-                };
-                n += 1;
-            }
-        }
-        rank_observations(&mut observations, n, differences.len())
-    }
+    crate::port::signed_rank_exact(differences)
 }
 
 /// Exact signed-rank probability for per-operation candidate-minus-baseline
@@ -76,103 +58,5 @@ pub fn signed_rank_exact(differences: &[i64]) -> Result<SignedRankProbability, S
 pub fn signed_rank_exact_paired_samples(
     samples: &[PairedSample],
 ) -> Result<SignedRankProbability, SignedRankError> {
-    #[cfg(vesper_port)]
-    return crate::port::signed_rank_exact_paired_samples(&crate::port::samples(samples));
-    #[cfg(not(vesper_port))]
-    {
-        validate_len(samples.len())?;
-        let mut observations = [Observation::EMPTY; MAX_SIGNED_RANK_PAIRS];
-        let mut n = 0;
-        for &sample in samples {
-            let baseline = sample.baseline_total();
-            let candidate = sample.candidate_total();
-            if baseline != candidate {
-                observations[n] = Observation {
-                    magnitude: candidate.abs_diff(baseline),
-                    denominator: sample.operations_per_arm(),
-                    positive: candidate > baseline,
-                };
-                n += 1;
-            }
-        }
-        rank_observations(&mut observations, n, samples.len())
-    }
-}
-
-fn validate_len(len: usize) -> Result<(), SignedRankError> {
-    if len == 0 {
-        Err(SignedRankError::EmptyEvidence)
-    } else if len > MAX_SIGNED_RANK_PAIRS {
-        Err(SignedRankError::TooManyPairs)
-    } else {
-        Ok(())
-    }
-}
-
-#[derive(Clone, Copy)]
-struct Observation {
-    magnitude: u64,
-    denominator: u64,
-    positive: bool,
-}
-impl Observation {
-    const EMPTY: Self = Self {
-        magnitude: 0,
-        denominator: 1,
-        positive: false,
-    };
-    fn magnitude_cmp(self, other: Self) -> Ordering {
-        // Each factor is u64, so both products fit in u128 exactly.
-        (u128::from(self.magnitude) * u128::from(other.denominator))
-            .cmp(&(u128::from(other.magnitude) * u128::from(self.denominator)))
-    }
-}
-
-fn rank_observations(
-    observations: &mut [Observation; MAX_SIGNED_RANK_PAIRS],
-    n: usize,
-    input_len: usize,
-) -> Result<SignedRankProbability, SignedRankError> {
-    if n == 0 {
-        return Err(SignedRankError::NoNonzeroDifferences);
-    }
-    observations[..n].sort_unstable_by(|a, b| a.magnitude_cmp(*b));
-    // Doubled ranks sum to n*(n+1), at most 1056. Counts are bounded by 2^32.
-    let mut distribution = [0u64; MAX_SIGNED_RANK_PAIRS * (MAX_SIGNED_RANK_PAIRS + 1) + 1];
-    distribution[0] = 1;
-    let mut max_sum = 0usize;
-    let mut positive_sum = 0usize;
-    let mut tied_groups = 0usize;
-    let mut start = 0;
-    while start < n {
-        let mut end = start + 1;
-        while end < n && observations[end].magnitude_cmp(observations[start]) == Ordering::Equal {
-            end += 1;
-        }
-        if end - start > 1 {
-            tied_groups += 1;
-        }
-        let doubled_rank = start + 1 + end;
-        for observation in &observations[start..end] {
-            if observation.positive {
-                positive_sum += doubled_rank;
-            }
-            for sum in (0..=max_sum).rev() {
-                distribution[sum + doubled_rank] += distribution[sum];
-            }
-            max_sum += doubled_rank;
-        }
-        start = end;
-    }
-    let total = 1u64 << n;
-    let tail_limit = positive_sum.min(max_sum - positive_sum);
-    let tail: u64 = distribution[..=tail_limit].iter().sum();
-    Ok(SignedRankProbability {
-        nonzero_pairs: n,
-        discarded_zero_pairs: input_len - n,
-        tied_magnitude_groups: tied_groups,
-        twice_w_positive: positive_sum as u64,
-        numerator: (2 * tail).min(total),
-        denominator: total,
-    })
+    crate::port::signed_rank_exact_paired_samples(&crate::port::samples(samples))
 }

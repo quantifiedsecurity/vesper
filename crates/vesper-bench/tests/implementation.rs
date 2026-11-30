@@ -1,17 +1,19 @@
 //! Which build ran the other tests, and that the port leaks nothing: the
-//! port-backed build under `vesper-port`, the Rust build otherwise (the
-//! default, and the seed package `vesper-bench-seed`).
+//! port-backed package `vesper-bench` says "vesper", the seed package
+//! `vesper-bench-seed` says "rust".
 use vesper_bench::{
     IMPLEMENTATION, PairedSample, analyze_pairs, hodges_lehmann_paired, port_live_allocations,
     signed_rank_confidence_set,
 };
 
-// The seed package has no `vesper-port` feature; there the check is off.
-#[allow(unexpected_cfgs)]
+// The port-backed package says "vesper"; the seed package, the frozen Rust
+// build, says "rust" and has no sequences to leak.
 #[test]
-fn the_feature_selects_the_build() {
-    let port = cfg!(feature = "vesper-port");
-    assert_eq!(IMPLEMENTATION, if port { "vesper" } else { "rust" });
+fn the_package_names_its_build() {
+    assert!(matches!(IMPLEMENTATION, "vesper" | "rust"));
+    if IMPLEMENTATION == "rust" {
+        assert_eq!(port_live_allocations(), 0);
+    }
 }
 
 #[test]
