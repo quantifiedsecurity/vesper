@@ -478,6 +478,23 @@ fn cli() -> Result<(), String> {
                 || codegen.is_some(),
         });
     }
+    let report_success = || {
+        if json {
+            println!("[]");
+        } else {
+            println!("checked {input}");
+        }
+        Ok(())
+    };
+    let check_cache = if command == "check" && loaded.is_some() && !lib.enabled && !lib.any_option()
+    {
+        script_commands::PackageCheck::open(&module, target.as_deref(), target_features.as_deref())
+    } else {
+        None
+    };
+    if check_cache.as_ref().is_some_and(|cache| cache.hit()) {
+        return report_success();
+    }
     let retain_ir = command == "emit" && matches!(format.as_str(), "ir" | "object" | "clif")
         || command == "build" && codegen.is_none() && !lib.enabled && !lib.any_option();
     let mut checked = check::CheckedCompilation::new(&module, retain_ir);
@@ -560,12 +577,10 @@ fn cli() -> Result<(), String> {
         return built;
     }
     if command == "check" {
-        if json {
-            println!("[]");
-        } else {
-            println!("checked {input}");
+        if let Some(cache) = check_cache {
+            cache.record();
         }
-        return Ok(());
+        return report_success();
     }
     if command == "emit" && format == "interface" {
         // A package directory exports under its manifest name by default.

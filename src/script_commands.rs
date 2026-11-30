@@ -862,6 +862,64 @@ impl ArtifactCache {
     }
 }
 
+/// A successful ordinary package check, keyed by the compiler and its exact
+/// assembled AST (including visibility, import resolution and source spans).
+pub(crate) struct PackageCheck {
+    cache: ArtifactCache,
+    inputs: DerivationInputs,
+    digest: blake3::Hash,
+}
+
+impl PackageCheck {
+    pub(crate) fn open(
+        module: &vesper::ast::Module,
+        target: Option<&str>,
+        features: Option<&str>,
+    ) -> Option<Self> {
+        const CACHE_DIR: &str = "checks";
+        const BUILDER: &str = "vesper.package.check.v1";
+        // A swap may record differential results or use a different checker.
+        if vesper::swap_input::enabled() || env::var_os("VESPER_HYBRID_SCOPES").is_some() {
+            return None;
+        }
+        let root = vesper::native::code_cache_root()?.join(CACHE_DIR);
+        let cache = ArtifactCache::open(root).ok()?;
+        let mut hasher = blake3::Hasher::new();
+        let mut writer = io::BufWriter::new(&mut hasher);
+        ciborium::into_writer(module, &mut writer).ok()?;
+        writer.into_inner().ok()?;
+        let digest = hasher.finalize();
+        let inputs = DerivationInputs::new(Domain::Artifact, BUILDER, &cache.compiler)
+            .with_target(target.unwrap_or(cache.host))
+            .with_option("features", features.unwrap_or_default())
+            .with_input("module", blob_id(Domain::Source, digest.as_bytes()));
+        Some(Self {
+            cache,
+            inputs,
+            digest,
+        })
+    }
+
+    pub(crate) fn hit(&self) -> bool {
+        self.cache
+            .cas
+            .lookup_derivation(&self.inputs)
+            .ok()
+            .flatten()
+            .and_then(|id| self.cache.cas.read_blob(&id).ok())
+            .is_some_and(|bytes| bytes == self.digest.as_bytes())
+    }
+
+    pub(crate) fn record(self) {
+        let digest = self.digest.as_bytes();
+        if self.cache.input(digest).is_ok()
+            && let Ok(output) = self.cache.cas.put_blob(Domain::Artifact, digest)
+        {
+            let _ = self.cache.cas.publish_derivation(&self.inputs, output.id);
+        }
+    }
+}
+
 /// Objects staged for a single native link. Dropping the owner removes the directory.
 pub(crate) struct PackageLinkObjects {
     _scratch: Scratch,
