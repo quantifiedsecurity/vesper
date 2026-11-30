@@ -1882,6 +1882,28 @@ pub const START: i8 = 0 - 4;",
             42
         );
 
+        let imported = r#"
+use @vesper/cranelift::{Ty};
+use @vesper/cranelift::codes::{TyCode};
+fn main() -> u64 {
+    let ty = Ty { code: 5 };
+    if ty.code == TyCode::I128 && ty.code == @vesper/cranelift::codes::TyCode::I128 {
+        42
+    } else { 0 }
+}"#;
+        let manifest = support::packages::source_probe_manifest(
+            "imported-value-enum",
+            "@vesper/cranelift",
+            "packages/vesper-cranelift",
+            imported,
+        );
+        write_probe(&package, &manifest, imported);
+        let component = build_compiler_package_probe(&compiler, &dir).unwrap();
+        assert_eq!(
+            support::run(&component, &support::Ctx::default()).unwrap(),
+            42
+        );
+
         use std::fmt::Write;
         let mut chain = String::new();
         let length = 1024;
