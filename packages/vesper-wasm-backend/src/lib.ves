@@ -11,7 +11,9 @@ use self::err::{
 };
 use self::err::{E_NARROW_EXPORT_INTEGER, U_INTEGER_WIDTH};
 use self::err::{E_NO_LOWERED_BODY, E_UNRESOLVED_EXTERNAL_CALL, U_EXTERNAL_FUNCTION};
+use self::err::{E_REGION_BOX_SCALAR, U_GENERIC_OPERATION};
 use @vesper/check-data::util::{push_decimal, w};
+use @vesper/check-data::types::{display};
 use self::module::{Builder, builder_new};
 use self::ir::{Facts, read_facts, ir_new};
 use self::plan::{Cx, Plan, cx_new, plan};
@@ -21,6 +23,7 @@ use self::tables::{dummy_l, rebuild_l, stage2_heap_mark, stage2_heap_reset, stag
 use @vesper/check-data::pack_text;
 use @vesper/check-data::input::{Ctx, Reader, read_ctx};
 use @vesper/place-ir::{Program, read_program};
+use @vesper/place-ir::codes::{Op};
 
 const K_ENTRY: u8 = 1;
 const K_LIMIT: u8 = 2;
@@ -389,6 +392,31 @@ fn backend_refusal(in input: Slice[u8], e: WErr) -> WasmModuleResult {
         text.extend(in "': call to '".as_bytes());
         ctx.names.write(e.detail_sym, inout text);
         text.extend(in "'".as_bytes());
+    } else if e.construct == U_GENERIC_OPERATION && e.site == E_REGION_BOX_SCALAR {
+        let mut reader = Reader { pos: 0 };
+        let ctx = read_ctx(inout reader, in input);
+        let ty = e.detail_sym;
+        if !ctx.names.spells(ctx.types.name(ty), in "RegionBox".as_bytes()) {
+            return WasmModuleResult::WasmDeclined;
+        }
+        // Rust can refuse an earlier loop or exit before reaching this
+        // instruction. Keep its diagnosis in that case.
+        let program = read_program(inout reader, in input, in ctx);
+        for i in 0..program.insts.len() {
+            let op = program.inst(i).op;
+            if op == Op::Loop || op == Op::Exit {
+                return WasmModuleResult::WasmDeclined;
+            }
+        }
+        let mut name = ChunkSeq::new[u8]();
+        ctx.names.write(e.fn_sym, inout name);
+        if name.len() == 0 {
+            return WasmModuleResult::WasmDeclined;
+        }
+        text.extend(in "wasm32-wasip2: unsupported GenericOperation in '".as_bytes());
+        text.extend(in name.as_slice());
+        text.extend(in "': primitive operation on ".as_bytes());
+        display(in ctx.types, in ctx.names, ty, inout text);
     } else if e.construct == U_FIRST_CLASS_CONTINUATION
         && (e.site == E_CONTINUATION_PROJECTION
             || e.site == E_CONTINUATION_ARGUMENT

@@ -1172,6 +1172,7 @@ fn wasm_build_matches_the_rust_pass() {
                     "tests/fixtures/integer_widths/kinds.ves"
                         | "tests/fixtures/lockstep/accept_continuation_alias.ves"
                         | "tests/fixtures/self_host_check/empty_constructor.ves"
+                        | "tests/fixtures/verified_codegen/region_unit.ves"
                 )
             {
                 let stats = String::from_utf8_lossy(&v.output.stderr);
