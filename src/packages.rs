@@ -861,8 +861,7 @@ impl Loading<'_> {
     /// [`Loading::assembly_input`] for a graph whose sugar the Rust loader
     /// expanded: it also carries every module's `sugar` declarations and
     /// the regions suffix (each expanded region with the module defining
-    /// its rule, for the definition-site renaming). A graph with a module
-    /// Forge audited is refused (`None`).
+    /// its rule, for the definition-site renaming).
     pub fn sugar_assembly_input(&self) -> Option<Vec<u8>> {
         self.encode_input(true)
     }
@@ -879,11 +878,7 @@ impl Loading<'_> {
             })
             || l.packages.iter().any(|p| {
                 p.modules.iter().any(|m| {
-                    if sugar {
-                        m.sugar.audited.is_some()
-                    } else {
-                        !m.sugar.is_plain() || !m.parsed.sugar_origins.is_empty()
-                    }
+                    !sugar && (!m.sugar.is_plain() || !m.parsed.sugar_origins.is_empty())
                 })
             })
         {
@@ -1874,7 +1869,6 @@ impl Loader<'_> {
                     sugar: &m.sugar,
                     regions: &m.parsed.sugar_origins,
                     effect_scope: None,
-                    auditing: false,
                     own,
 
                     shift: base,
@@ -1921,11 +1915,6 @@ impl Loader<'_> {
                 }
                 for item in &m.parsed.items {
                     let mut item = item.clone();
-                    renamer.auditing =
-                        m.sugar.audited.as_ref().is_some_and(|audited| match &item {
-                            Item::Function(f) => audited.contains(&f.name),
-                            _ => true,
-                        });
                     renamer.item(&mut item);
                     for (name, span) in global_names(&item) {
                         if let Some((owner, other_file, _)) = globals.get(&name) {
@@ -2779,7 +2768,6 @@ struct Renamer<'a> {
     sugar: &'a sugar::ModuleSugar,
     regions: &'a [SugarEffectRegion],
     effect_scope: Option<&'a ModuleKey>,
-    auditing: bool,
     own: &'a BTreeMap<String, Kind>,
     /// Value bindings in scope.
     values: Vec<String>,
@@ -2819,19 +2807,12 @@ impl Renamer<'_> {
     fn span(&self, s: &mut Span) {
         *s = s.start + self.shift..s.end + self.shift;
     }
-    fn audit_package_reference(&mut self, n: &str, span: &Span) {
-        if self.auditing {
-            self.diagnostics.push(Diagnostic::new("FORGE_AUTHORITY",
-                format!("the closed macro authority graph cannot resolve the external package binding '{n}'"),span.clone()));
-        }
-    }
     /// A free name in namespace `ns`: imported/own item, else left for the
     /// checker. A root module item reached without an import is reported
     /// (local span).
     fn resolve(&mut self, n: &str, span: &Span, ns: Kind) -> Option<String> {
         if let Some(scope) = self.definition(span) {
             if let Some(target) = self.resolver.sugar_name(scope, n, ns) {
-                self.audit_package_reference(n, span);
                 return Some(target);
             }
             if !n.starts_with(&self.sugar.fresh_prefix)
@@ -2855,11 +2836,7 @@ impl Renamer<'_> {
         if let Some((t, kind)) = self.names.get(n)
             && kind.has(ns)
         {
-            let target = t.clone();
-            if !self.own.contains_key(n) {
-                self.audit_package_reference(n, span);
-            }
-            return Some(target);
+            return Some(t.clone());
         }
         // Variants are values: a type such as `String` is never one, even
         // when some package's enum has a variant of that spelling.
@@ -2896,7 +2873,6 @@ impl Renamer<'_> {
     }
     /// A qualified path, resolved to its internal name (or reported).
     fn qualified(&mut self, n: &mut String, span: &Span) {
-        self.audit_package_reference(n, span);
         let (package, module) = self
             .definition(span)
             .map_or((self.package, self.module), |(p, m)| (*p, m.as_slice()));
@@ -2937,11 +2913,7 @@ impl Renamer<'_> {
             && self.definition(span).is_none()
             && let Some((t, _)) = self.names.get(n.as_str())
         {
-            let target = t.clone();
-            if !self.own.contains_key(n.as_str()) {
-                self.audit_package_reference(n, span);
-            }
-            *n = target;
+            *n = t.clone();
             return;
         }
         let (package, module) = self
@@ -2974,21 +2946,11 @@ impl Renamer<'_> {
             return None;
         }
         let synthetic = format!("{CONST_PREFIX}{name}");
-        let (target, imported) = if let Some(scope) = self.definition(span) {
-            (
-                self.resolver.sugar_name(scope, &synthetic, Kind::Value)?,
-                true,
-            )
+        if let Some(scope) = self.definition(span) {
+            self.resolver.sugar_name(scope, &synthetic, Kind::Value)
         } else {
-            (
-                self.names.get(&synthetic)?.0.clone(),
-                !self.own.contains_key(&synthetic),
-            )
-        };
-        if imported {
-            self.audit_package_reference(name, span);
+            self.names.get(&synthetic).map(|(target, _)| target.clone())
         }
-        Some(target)
     }
 
     fn value_name(&mut self, n: &mut String, span: &Span) {
@@ -3327,9 +3289,6 @@ impl Renamer<'_> {
                         .map(|(target, _)| target.clone()),
                 };
                 if let Some(t) = local.filter(|t| crate::arrays::is_const_function(t)) {
-                    if foreign.is_some() || !self.own.contains_key(name.as_str()) {
-                        self.audit_package_reference(name, &span);
-                    }
                     *name = t;
                 } else {
                     self.type_name(name, &span);

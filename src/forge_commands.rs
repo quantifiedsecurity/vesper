@@ -378,11 +378,36 @@ pub fn run(arguments: Vec<String>) -> Result<(), String> {
 }
 
 fn migrate_declarations(artifact: &ExpandedChecked) -> Result<String, String> {
-    use vesper_syntax::{lexer::TokenKind, macro_source};
+    use vesper_syntax::{
+        lexer::{TokenKind, lex},
+        macro_source,
+        parser::{self, SURFACE_MACRO_ARG, SURFACE_MACRO_CALL, SURFACE_MACRO_DECL},
+    };
 
     let source = artifact.original_source();
-    let parsed =
-        macro_source::parse(source, macro_source::Limits::default()).map_err(|e| e.to_string())?;
+    let surface = parser::parse_surface_with_limits(source, Default::default())
+        .map_err(|error| error.to_string())?;
+    let tree = surface.syntax();
+    // Keep the original offsets while letting the legacy parser read only
+    // declaration syntax. Other sugar and its argument expressions remain
+    // in the lossless surface tree.
+    let mut declarations = vec![b' '; source.len()];
+    for node in tree
+        .descendants()
+        .filter(|node| node.kind() == SURFACE_MACRO_DECL)
+    {
+        let range = node.text_range();
+        let span = usize::from(range.start())..usize::from(range.end());
+        declarations[span.clone()].copy_from_slice(&source.as_bytes()[span]);
+    }
+    let declarations = String::from_utf8(declarations).map_err(|error| error.to_string())?;
+    let parsed = macro_source::parse(&declarations, macro_source::Limits::default())
+        .map_err(|error| error.to_string())?;
+    let definition_by_name: BTreeMap<_, _> = parsed
+        .definitions()
+        .iter()
+        .map(|definition| (&source[definition.name_span.clone()], definition.id.index()))
+        .collect();
     // A migration can make the consumption of a caller place explicit only
     // when the checked legacy expansion actually moved that source argument.
     let mut moves = BTreeSet::new();
@@ -406,7 +431,7 @@ fn migrate_declarations(artifact: &ExpandedChecked) -> Result<String, String> {
     }
     let mut variants: BTreeMap<_, BTreeSet<_>> = BTreeMap::new();
     let mut insertions = BTreeSet::new();
-    let tokens = parsed.tokens();
+    let (tokens, _) = lex(source);
     let is_consumed = |span: &vesper::ast::Span| {
         let start = tokens.partition_point(|token| token.span.start < span.start);
         let end = tokens.partition_point(|token| token.span.end <= span.end);
@@ -424,22 +449,30 @@ fn migrate_declarations(artifact: &ExpandedChecked) -> Result<String, String> {
         }
         false
     };
-    for invocation in parsed.invocations() {
+    for invocation in tree
+        .descendants()
+        .filter(|node| node.kind() == SURFACE_MACRO_CALL)
+    {
+        let Some(name) = invocation.first_token() else {
+            continue;
+        };
+        let Some(&definition) = definition_by_name.get(name.text()) else {
+            continue;
+        };
         let consuming: Vec<_> = invocation
-            .arguments
-            .iter()
-            .map(|span| {
-                let consumes = is_consumed(span);
+            .children()
+            .filter(|node| node.kind() == SURFACE_MACRO_ARG)
+            .map(|node| {
+                let range = node.text_range();
+                let span = usize::from(range.start())..usize::from(range.end());
+                let consumes = is_consumed(&span);
                 if consumes {
                     insertions.insert(span.start);
                 }
                 consumes
             })
             .collect();
-        variants
-            .entry(invocation.definition.index())
-            .or_default()
-            .insert(consuming);
+        variants.entry(definition).or_default().insert(consuming);
     }
     let mut output = String::with_capacity(source.len());
     let mut start = 0;

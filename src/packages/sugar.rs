@@ -1,22 +1,15 @@
 //! Resolve sugar imports over the package graph before parsing executable bodies.
-mod forge;
 use super::*;
 use crate::parser;
 use std::sync::Arc;
-use vesper_syntax::{
-    lexer::TokenKind as K,
-    sugar_expand::{ExpandedSugar, expand_sugar_with_scopes_for_execution},
-};
+use vesper_syntax::{lexer::TokenKind as K, sugar_expand::expand_sugar_with_scopes_for_execution};
 
 #[derive(Default)]
 pub(super) struct ModuleSugar {
     pub fresh_prefix: String,
-    /// Functions validated inside Forge's closed authority graph.
-    pub audited: Option<BTreeSet<String>>,
     pub declarations: BTreeMap<String, Declaration>,
     surface: bool,
     tests: bool,
-    imports: Vec<Span>,
     /// For each expanded region, the module and original declaration span.
     pub origins: Vec<(ModuleKey, Span)>,
     /// Original text, kept separately when executable bytes change.
@@ -32,13 +25,12 @@ pub(super) struct Declaration {
 
 impl ModuleSugar {
     /// Whether the module has no sugar at all: no surface syntax, no
-    /// declarations, no expanded regions and no Forge audit.
+    /// declarations or expanded regions.
     pub fn is_plain(&self) -> bool {
         !self.surface
             && self.declarations.is_empty()
             && self.origins.is_empty()
             && self.original.is_none()
-            && self.audited.is_none()
     }
 
     pub fn discover(text: &str, core: &mut parser::Parse, tests: bool) -> Self {
@@ -60,10 +52,14 @@ impl ModuleSugar {
         ) else {
             return result;
         };
+        let tree = surface.syntax();
+        if let Some(diagnostic) = crate::forge_frontend::legacy_macro_diagnostic(&tree) {
+            core.diagnostics = vec![diagnostic];
+            return result;
+        }
         if !surface.diagnostics.is_empty() {
             return result;
         }
-        let tree = surface.syntax();
         result.surface = tree
             .descendants()
             .any(|n| parser::is_sugar_node(n.kind()) || n.kind() == parser::SURFACE_MACRO_CALL);
@@ -116,7 +112,6 @@ impl ModuleSugar {
             }
             let start: usize = item.text_range().start().into();
             let end: usize = item.text_range().end().into();
-            result.imports.push(start..end);
             for mut import in parser::parse(&text[start..end]).module.uses {
                 import.span = start + import.span.start..start + import.span.end;
                 for n in &mut import.names {
@@ -253,7 +248,7 @@ impl Plan {
             .iter()
             .map(|i| (i.alias.as_str(), i.decl.text.as_ref()))
             .collect();
-        let Some(mut expanded) = expand_sugar_with_scopes_for_execution(
+        let Some(expanded) = expand_sugar_with_scopes_for_execution(
             source,
             &bindings,
             &scopes,
@@ -268,14 +263,12 @@ impl Plan {
             ));
         };
         m.sugar.fresh_prefix = expanded.fresh_prefix.clone();
-        // Save definition coordinates before a mixed macro can project
-        // regions. Map by definition and call span rather than index.
-        let origin_map: Vec<_> = expanded
+        m.sugar.origins = expanded
             .regions
             .iter()
             .zip(&expanded.import_origins)
             .map(|(r, idx)| {
-                let (key, span) = if let Some(i) = idx {
+                if let Some(i) = idx {
                     let origin = &imports[*i];
                     (
                         origin.module.clone(),
@@ -283,72 +276,13 @@ impl Plan {
                     )
                 } else {
                     ((pkg, m.path.clone()), r.rule.clone())
-                };
-                ((r.call.clone(), r.rule.clone()), (key, span))
+                }
             })
             .collect();
-        let mixed_imports = mask_macro_imports(&mut expanded, &m.sugar.imports);
-        let (text, mut parsed) = if mixed_imports {
-            forge::parse(expanded, m.sugar.tests, &mut m.sugar.audited)?
-        } else {
-            let (text, parsed, _) =
-                crate::forge_frontend::parse_package_sugar(expanded, m.sugar.tests)?;
-            (text, parsed)
-        };
-        if mixed_imports {
-            parsed.module.uses = m.parsed.uses.clone();
-        }
-        let mut origins = origin_map.into_iter();
-        for r in &parsed.module.sugar_origins {
-            // Macro projection may discard regions. The surviving
-            // origins retain their source order.
-            let (_, origin) = origins
-                .find(|((call, rule), _)| *call == r.call && *rule == r.rule)
-                .ok_or_else(|| {
-                    Diagnostic::new(
-                        "E0141",
-                        "cannot locate the definition of an expanded package sugar",
-                        r.call.clone(),
-                    )
-                })?;
-            m.sugar.origins.push(origin);
-        }
+        let (text, parsed, _) =
+            crate::forge_frontend::parse_package_sugar(expanded, m.sugar.tests)?;
         Ok((text, parsed))
     }
-}
-
-fn mask_macro_imports(expanded: &mut ExpandedSugar, imports: &[Span]) -> bool {
-    // Forge accepts a closed module. Its parser need not see
-    // package directives that the resolver has already handled.
-    let mixed_imports = !imports.is_empty()
-        && expanded.source.contains("macro")
-        && crate::lexer::lex(&expanded.source)
-            .0
-            .iter()
-            .any(|t| t.kind == K::Lower && &expanded.source[t.span.clone()] == "macro");
-    if mixed_imports {
-        for mapping in expanded.mappings.iter().filter(|m| m.copied) {
-            let first = imports.partition_point(|span| span.end <= mapping.original.start);
-            for import in imports[first..]
-                .iter()
-                .take_while(|span| span.start < mapping.original.end)
-            {
-                let lo = import.start.max(mapping.original.start);
-                let hi = import.end.min(mapping.original.end);
-                if lo >= hi {
-                    continue;
-                }
-                let start = mapping.expanded.start + (lo - mapping.original.start);
-                let span = start..start + (hi - lo);
-                let blank: String = expanded.source[span.clone()]
-                    .bytes()
-                    .map(|b| if b == b'\n' { '\n' } else { ' ' })
-                    .collect();
-                expanded.source.replace_range(span, &blank);
-            }
-        }
-    }
-    mixed_imports
 }
 
 impl Loader<'_> {
@@ -401,6 +335,13 @@ impl Loader<'_> {
                 if pkg == root
                     && let Some(prepare) = prepare.as_deref_mut()
                 {
+                    if self
+                        .diagnostics
+                        .iter()
+                        .any(|d| d.file == Some(m.file) && d.diagnostic.code == "E0145")
+                    {
+                        continue;
+                    }
                     let mut prepared = prepare(&m.disk_path, &mut file.text)?;
                     if !m.parsed.sugar_origins.is_empty() {
                         // Test discovery may parse the prepared source before

@@ -155,6 +155,44 @@ fn main() -> u64 { wrapping_add(finish(transfer(Ticket {})), read(2)) }
 }
 
 #[test]
+fn forge_migrates_legacy_macros_in_mixed_sugar_source() {
+    let fixture = Fixture::new(
+        r#"
+sugar twice: call { rule (twice!($x:expr_syntax)) => { wrapping_add($x, $x) } }
+macro keep($x:expr) -> expr { quote { $x } }
+fn main() -> u64 { keep!(twice!(21)) }
+"#,
+    );
+    let rejected = output(Command::new(binary()).arg("check").arg(&fixture.path));
+    assert!(!rejected.status.success());
+    let diagnostic = String::from_utf8_lossy(&rejected.stderr);
+    assert!(diagnostic.contains("E0145"), "{diagnostic}");
+    assert!(diagnostic.contains("vesper forge migrate"), "{diagnostic}");
+    let migrated = output(
+        Command::new(binary())
+            .args(["forge", "migrate"])
+            .arg(&fixture.path),
+    );
+    assert!(
+        migrated.status.success(),
+        "{}",
+        String::from_utf8_lossy(&migrated.stderr)
+    );
+    let migrated = String::from_utf8(migrated.stdout).unwrap();
+    assert!(migrated.contains("sugar twice: call"));
+    assert!(migrated.contains("sugar keep: call"));
+    assert!(migrated.contains("keep!(twice!(21))"));
+    let fixture = Fixture::new(&migrated);
+    let evaluated = output(Command::new(binary()).arg("run").arg(&fixture.path));
+    assert!(
+        evaluated.status.success(),
+        "{}",
+        String::from_utf8_lossy(&evaluated.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&evaluated.stdout).trim(), "42");
+}
+
+#[test]
 fn source_sugar_runs_and_builds_through_the_normal_compiler() {
     let source = "sugar take_right: infix(`.+`, additive, left) { rule ($a:expr .+ $b:expr) => { $b } }\nfn main() -> i64 { 1 .+ 42 }";
     let snapshot =

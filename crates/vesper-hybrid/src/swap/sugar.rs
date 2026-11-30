@@ -83,13 +83,6 @@ pub(super) fn register(_r: &mut Registry) {
                 String::from_utf8(bytes).expect("Forge preprocessing preserves UTF-8")
             },
         ));
-        must(vesper::forge_frontend::install_macro_word_probe(|source| {
-            match sugar_binding::macro_word(source) {
-                0 => Some(false),
-                1 => Some(true),
-                _ => None,
-            }
-        }));
     }
 }
 

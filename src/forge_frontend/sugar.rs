@@ -1,27 +1,28 @@
-//! Lower source sugar before the normal checker. Expression macros in its
-//! output still require Forge's hygiene, checking and authority pipeline.
+//! Lower source sugar before the normal checker.
 use super::*;
 use crate::{ast::SugarEffectRegion, parser};
 use vesper_syntax::sugar_expand::{ExpandedSugar, expand_sugar_for_execution};
 
-type MacroWordProbe = fn(&str) -> Option<bool>;
-static MACRO_WORD_PROBE: std::sync::OnceLock<MacroWordProbe> = std::sync::OnceLock::new();
-
-/// Install the hybrid's lexical Forge probe before compiling any source.
-pub fn install_macro_word_probe(probe: MacroWordProbe) -> Result<(), MacroWordProbe> {
-    MACRO_WORD_PROBE.set(probe)
+pub(crate) fn legacy_macro_diagnostic(tree: &parser::SyntaxNode) -> Option<Diagnostic> {
+    let declaration = tree
+        .descendants()
+        .find(|node| node.kind() == parser::SURFACE_MACRO_DECL)?;
+    let keyword = declaration.first_token()?;
+    let span = keyword.text_range();
+    Some(Diagnostic::new(
+        "E0145",
+        "legacy expression macros require migration to call sugar with `vesper forge migrate`",
+        usize::from(span.start())..usize::from(span.end()),
+    ))
 }
 
-fn has_macro_declaration(source: &str) -> bool {
+fn legacy_macro_in_source(source: &str, include_tests: bool) -> Option<Diagnostic> {
     if !source.contains("macro") {
-        return false;
+        return None;
     }
-    if let Some(found) = MACRO_WORD_PROBE.get().and_then(|probe| probe(source)) {
-        return found;
-    }
-    crate::lexer::lex(source).0.iter().any(|token| {
-        token.kind == crate::lexer::TokenKind::Lower && &source[token.span.clone()] == "macro"
-    })
+    let surface =
+        parser::parse_surface_with_test_mode(source, Default::default(), include_tests).ok()?;
+    legacy_macro_diagnostic(&surface.syntax())
 }
 
 fn parse(source: &str, include_tests: bool) -> parser::Parse {
@@ -32,8 +33,7 @@ fn parse(source: &str, include_tests: bool) -> parser::Parse {
     }
 }
 
-/// Parse a source module for execution. Ordinary macros retain their explicit
-/// Forge entry point; macros composed with sugar go through the same checks.
+/// Parse a source module for execution. Legacy quotations use explicit Forge commands.
 pub fn parse_compiler_source(
     source: &str,
     include_tests: bool,
@@ -76,10 +76,12 @@ fn finish_compiler_input(
     if parsed.diagnostics.is_empty() {
         return Ok((source.into(), parsed, Vec::new()));
     }
+    if let Some(diagnostic) = legacy_macro_in_source(source, include_tests) {
+        return Err(diagnostic);
+    }
     match expand_sugar_for_execution(source, include_tests)? {
         Some(expanded) => {
-            let (bytes, parsed, map) =
-                parse_resolved(expanded, include_tests, Some(source), false)?;
+            let (bytes, parsed, map) = parse_resolved(expanded, include_tests, false)?;
             Ok((bytes.into(), parsed, map))
         }
         None => Ok((source.into(), parsed, Vec::new())),
@@ -142,7 +144,7 @@ pub fn parse_expanded_sugar(
     expanded: ExpandedSugar,
     include_tests: bool,
 ) -> Result<(String, parser::Parse), Diagnostic> {
-    let (source, parsed, _) = parse_resolved(expanded, include_tests, None, false)?;
+    let (source, parsed, _) = parse_resolved(expanded, include_tests, false)?;
     Ok((source, parsed))
 }
 
@@ -233,13 +235,12 @@ pub(crate) fn parse_package_sugar(
     expanded: ExpandedSugar,
     include_tests: bool,
 ) -> Result<(String, parser::Parse, Vec<SourceMapSegment>), Diagnostic> {
-    parse_resolved(expanded, include_tests, None, true)
+    parse_resolved(expanded, include_tests, true)
 }
 
 fn parse_resolved(
     expanded: ExpandedSugar,
     include_tests: bool,
-    original: Option<&str>,
     package: bool,
 ) -> Result<(String, parser::Parse, Vec<SourceMapSegment>), Diagnostic> {
     let mut parsed = if package {
@@ -247,18 +248,11 @@ fn parse_resolved(
     } else {
         parse(&expanded.source, include_tests)
     };
-    if !parsed.diagnostics.is_empty() && has_macro_declaration(&expanded.source) {
-        let artifact = compile_forge_quotes(&expanded, include_tests, original)?;
-        let source = artifact.expanded_source().to_owned();
-        let checked = artifact.checked().parsed();
-        let parsed = if package {
-            let mut parsed = parser::parse_expanded_package(&source, include_tests);
-            parsed.module.sugar_origins = checked.module.sugar_origins.clone();
-            parsed
-        } else {
-            checked.clone()
-        };
-        return Ok((source, parsed, artifact.map));
+    if !parsed.diagnostics.is_empty()
+        && let Some(mut diagnostic) = legacy_macro_in_source(&expanded.source, include_tests)
+    {
+        diagnostic.span = expanded.original_span(diagnostic.span);
+        return Err(diagnostic);
     }
     parsed.module.sugar_origins = expanded.regions;
     let map = expanded
@@ -276,50 +270,6 @@ fn parse_resolved(
         })
         .collect();
     Ok((expanded.source, parsed, map))
-}
-
-/// Run the typed Forge quotation engine on a sugar expansion the compiler
-/// has already parsed and found to contain legacy macro declarations.
-pub fn expand_forge_quotes(
-    expanded: &ExpandedSugar,
-    include_tests: bool,
-    original: Option<&str>,
-) -> Result<(String, parser::Parse, Vec<SourceMapSegment>), Diagnostic> {
-    let artifact = compile_forge_quotes(expanded, include_tests, original)?;
-    Ok((
-        artifact.expanded_source().to_owned(),
-        artifact.checked().parsed().clone(),
-        artifact.map,
-    ))
-}
-
-fn compile_forge_quotes(
-    expanded: &ExpandedSugar,
-    include_tests: bool,
-    original: Option<&str>,
-) -> Result<ExpandedChecked, Diagnostic> {
-    let input = macro_test_input(&expanded.source, include_tests);
-    compile_macros(
-        &input,
-        &CompileConfig::default(),
-        CompileLimits::default(),
-        Some(expanded),
-        original,
-    )
-    .map_err(|failure| {
-        let mut d = failure
-            .diagnostics
-            .into_iter()
-            .next()
-            .unwrap_or_else(|| Diagnostic::new("FORGE_EXPAND", failure.message, 0..0));
-        if !matches!(d.code.as_str(), "E0143" | "E0144") {
-            d.span = match failure.origins.first().and_then(|o| o.as_ref()) {
-                Some(o) => o.original.start..o.original.end,
-                None => expanded.original_span(d.span),
-            };
-        }
-        d
-    })
 }
 
 /// Project a range in the macro input onto its emitted bytes. Copied pieces

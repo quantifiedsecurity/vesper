@@ -237,13 +237,12 @@ fn imported_call_sugar_preserves_lazy_and_evaluate_once_arguments() {
 }
 
 #[test]
-fn imported_call_sugar_expands_inside_legacy_macro_arguments() {
-    let checked = world("tests/fixtures/packages/accept/call_sugar_in_legacy");
-    let interpreted = Runtime::new(&checked.world).run("main", vec![]).unwrap();
-    assert_eq!(interpreted.to_string(), "42");
-    assert_eq!(
-        native::jit(&checked.world, "main").unwrap().to_string(),
-        "42"
+fn imported_call_sugar_requires_legacy_macro_migration() {
+    assert_rejects(
+        "legacy_macro_with_sugar",
+        "E0145",
+        "legacy_macro_with_sugar/src/main.ves",
+        "vesper forge migrate",
     );
 }
 

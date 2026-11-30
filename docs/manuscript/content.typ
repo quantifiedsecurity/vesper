@@ -684,7 +684,7 @@ The checked `field_shorthand` lint (L0104) changes `{ field: field }` to `{ fiel
 
 Represent every constant declaration directly in a scoped item table. The current compilers fold supported integer initializer dependencies and use the resulting values in patterns, symbolic array lengths and ordinary reads. The proposed representation extends that table to other initializer forms and removes the internal functions from name resolution.
 
-Migrate restricted `macro` and `quote` declarations to call sugar.
+Use call sugar for hygienic expression expansion. Legacy `macro` and `quote` declarations in compiler input require conversion with `vesper forge migrate`.
 
 The runner accepts `@case(edge(42))` on a test function and type-checks the generated call in its module. Named cases run in source order, including legacy `// @case edge(42)` rows, and labels must be unique within the function.
 
@@ -1661,7 +1661,7 @@ fn main() -> i64 {
 ```
 ]
 
-Use `vesper forge migrate SOURCE` to convert a checked legacy expression-macro file to call sugar. Ordinary arguments use `expr_syntax` captures to preserve use-site evaluation. When checking the original expansion proves that an argument moves a non-copy caller place, the conversion writes `sink` before that argument and selects a rule with a `sink $name:place` capture. A declaration used with both kinds of argument receives both rule forms. The command writes the converted source to standard output after checking it.
+Use `vesper forge migrate SOURCE` to convert a checked legacy expression-macro file to call sugar. The command preserves existing sugar declarations and their invocations in mixed source. Ordinary arguments use `expr_syntax` captures to preserve use-site evaluation. When checking the original expansion proves that an argument moves a non-copy caller place, the conversion writes `sink` before that argument and selects a rule with a `sink $name:place` capture. A declaration used with both kinds of argument receives both rule forms. The command writes the converted source to standard output after checking it.
 
 The checker for legacy expression macros resolves a closed set of functions. In a package, functions that contain a macro invocation and the functions they call must resolve within that set. Other functions in the file can use package imports normally. The rule expander also diagnoses templates whose opaque token-tree headers leave the scope or evaluation count of a substitution ambiguous.
 

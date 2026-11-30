@@ -75,7 +75,7 @@ fn default_compiler() -> PathBuf {
 /// sugar) and source sugar (the session's expansion).
 const PROGRAMS: &[(&str, &str)] = &[
     (
-        "forge_tests.ves",
+        "legacy_macro_migration.ves",
         r#"sugar take_right: infix(`.+`, additive, left) { rule ($a:expr .+ $b:expr) => { $b } }
 copy struct Marker { value: i64 }
 fn plain(in value: i64) -> i64 { value }

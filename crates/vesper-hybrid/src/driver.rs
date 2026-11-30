@@ -424,8 +424,6 @@ const STEPS: [Step; 29] = [
 const FAIL: i64 = -1;
 /// A pass panicked (the panic hook already printed it).
 const PANIC: i64 = -2;
-/// A Forge diagnostic was encoded in the session text.
-const FORGE_DIAGNOSTIC: i64 = -4;
 
 impl Session {
     fn parsed(&self) -> Result<&parser::Parse, String> {
@@ -764,27 +762,6 @@ pub mod host {
                     s.text = b"driver: the sugar expansion expands nothing".to_vec();
                     return FAIL;
                 };
-                if words.is_empty() {
-                    return match vesper::forge_frontend::expand_forge_quotes(
-                        &expanded,
-                        s.o.include_tests,
-                        Some(&s.original),
-                    ) {
-                        Ok((source, parsed, map)) => {
-                            let n = count(parsed.diagnostics.len());
-                            s.source = source;
-                            s.source_map = map;
-                            s.parsed = Some(parsed);
-                            n
-                        }
-                        Err(diagnostic) => {
-                            let mut text = 1u64.to_le_bytes().to_vec();
-                            front::push_diag_fields(&mut text, &diagnostic);
-                            s.text = text;
-                            FORGE_DIAGNOSTIC
-                        }
-                    };
-                }
                 let mut parsed = crate::vesper_hybrid::driver_parse(&expanded.source, words);
                 let n = count(parsed.diagnostics.len());
                 parsed.module.sugar_origins = expanded.regions;

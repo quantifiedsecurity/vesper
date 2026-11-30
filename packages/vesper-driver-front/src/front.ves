@@ -4,16 +4,15 @@
 // the hybrid's `parse_words` stream (modules/parse) for the passes that
 // still run there, and reports every syntax error itself (`parse_front`),
 // raw when the diagnostics port refuses the source. A package's load
-// parses it; only a source whose sugar expansion declares Forge `macro`s
-// goes to the session's `Parse` (crates/vesper-hybrid/src/driver.rs).
+// parses its modules.
 use @vesper/hybrid-parse::{parse_words, parse_words_tests};
 use @vesper/ast::lower::{lower_source};
 use @vesper/front::{Tokens};
 use @vesper/front::diag::{diags_new};
 use @vesper/front::lex::{
-    lex, lex_sugar_with_limits, max_diagnostics, max_source_bytes, max_tokens, token_end
+    lex_sugar_with_limits, max_diagnostics, max_source_bytes, max_tokens, token_end
 };
-use @vesper/front::parse::{hard_depth};
+use @vesper/front::parse::{hard_depth, parse_surface_tokens};
 use @vesper/front::source_macro::{macro_limits_default, parse_macro_surface_tokens};
 use @vesper-std/fmt::{fmt, write_str, write_u64};
 use @vesper-std/toml::debug::{put_debug_str};
@@ -281,8 +280,6 @@ pub enum FrontParse {
     // The sugar expansion's diagnostic: its report, for `emit_report`, and
     // the `Parse` pass's error message (`<code>: <message>`).
     ExpansionError(ChunkSeq[u8], ChunkSeq[u8]),
-    // An already expanded source that needs typed Forge quotations.
-    ParsedForge(ChunkSeq[u64]),
     // A generated expansion was invalid for the driver's word protocol.
     ParseInvalid
 }
@@ -290,8 +287,7 @@ pub enum FrontParse {
 // `parse_compiler_input(source, false)` of src/forge_frontend/sugar.rs
 // for a standalone source, with `compiler_diagnostics()`' report when the
 // parse has diagnostics and `diagnostics()`' when the sugar expansion
-// fails (src/main.rs). The driver sends legacy macro declarations to the
-// typed quotation engine with the expansion it already computed.
+// fails (src/main.rs).
 pub fn parse_front(
     in source: ChunkSeq[u8],
     in file: Slice[u8],
@@ -309,6 +305,10 @@ pub fn parse_front(
     let count = diagnostic_count(in words);
     if count == 0 {
         return FrontParse::ParsedClean(words);
+    }
+    if let Option::Some(start) = macro_start(in bytes, include_tests) {
+        let map = ChunkSeq::new[u64]();
+        return macro_error(in text, in file, start, in map, json);
     }
     // `expand_sugar_for_execution(source, false)`: `Ok(None)` keeps the
     // parse's own diagnostics, `Ok(Some)` parses the expansion and `Err`
@@ -332,8 +332,7 @@ pub fn parse_front(
 
 // `parse_resolved` of src/forge_frontend/sugar.rs over the expansion of
 // `text`: the parse of the expanded text, reported under the expansion's
-// source map when it has diagnostics. An expanded text that declares
-// `macro`s goes to Forge in the session instead (`declares_macro`).
+// source map when it has diagnostics.
 fn parse_expansion(
     in text: Str,
     in file: Slice[u8],
@@ -353,10 +352,10 @@ fn parse_expansion(
     if count == 0 {
         return FrontParse::ParsedSugar(words, expanded);
     }
-    if declares_macro(in source.as_slice()) {
-        return FrontParse::ParsedForge(expanded);
-    }
     let map = expansion_map(in expanded);
+    if let Option::Some(start) = macro_start(in source.as_slice(), include_tests) {
+        return macro_error(in text, in file, start, in map, json);
+    }
     let fields = syntax_fields(in words);
     if json {
         let mut report: ChunkSeq[u8] = ChunkSeq::new[u8]();
@@ -374,29 +373,71 @@ fn parse_expansion(
 }
 
 const MACRO_KEYWORD: Str = "macro";
-// `TokenKind::Lower`, a lower-case identifier.
-const LOWER_TOKEN_KIND: u64 = 4;
+const SURFACE_MACRO_KIND: u64 = 224;
+const SURFACE_MACRO_EVENT: u64 = NODE_START + SURFACE_MACRO_KIND;
+const MACRO_CODE: Str = "E0145";
+const MACRO_MESSAGE: Str = "legacy expression macros require migration to call sugar with `vesper forge migrate`";
 
-// `has_macro_declaration` of src/forge_frontend/sugar.rs: the core lexer
-// gives a lower-case identifier token `macro`.
-fn declares_macro(in source: Slice[u8]) -> bool {
+fn macro_start(in source: Slice[u8], include_tests: bool) -> Option[u64] {
     if !has_bytes(in source, in MACRO_KEYWORD.as_bytes()) {
-        return false;
+        return Option::None;
     }
-    let mut d = diags_new();
-    let t = lex(in source, inout d);
-    for i in 0..t.kind.len() {
-        if u8_at(in t.kind, i) == LOWER_TOKEN_KIND {
-            let start = u32_at(in t.start, i);
-            let end = token_end(in t, i);
-            if wrapping_sub(end, start) == MACRO_KEYWORD.len()
-                && has_bytes(in source[start..end], in MACRO_KEYWORD.as_bytes())
-            {
-                return true;
-            }
+    let mut diags = diags_new();
+    let tokens = lex_sugar_with_limits(
+        in source,
+        inout diags,
+        max_source_bytes(),
+        max_tokens(),
+        max_diagnostics()
+    );
+    if tokens.rejected {
+        return Option::None;
+    }
+    let p = parse_surface_tokens(
+        in source,
+        tokens,
+        diags,
+        max_diagnostics(),
+        hard_depth(),
+        include_tests
+    );
+    for i in 0..p.ev.len() {
+        if u32_at(in p.ev, i) == SURFACE_MACRO_EVENT {
+            let keyword = u32_at(in p.ev, wrapping_add(i, 1));
+            return Option::Some(u32_at(in p.t.start, keyword));
         }
     }
-    false
+    Option::None
+}
+
+fn macro_error(
+    in text: Str,
+    in file: Slice[u8],
+    start: u64,
+    in map: ChunkSeq[u64],
+    json: bool
+) -> FrontParse {
+    let mut fields = ChunkSeq::new[u8]();
+    put_u64_le(inout fields, 1);
+    put_u64_le(inout fields, MACRO_CODE.len());
+    fields.extend(in MACRO_CODE.as_bytes());
+    put_u64_le(inout fields, MACRO_MESSAGE.len());
+    fields.extend(in MACRO_MESSAGE.as_bytes());
+    let message = {
+        let bytes = fields.as_slice();
+        let code_start = WORD_BYTES;
+        expansion_diagnostic_message(in bytes[code_start..])
+    };
+    put_u64_le(inout fields, start);
+    put_u64_le(inout fields, wrapping_add(start, MACRO_KEYWORD.len()));
+    put_u64_le(inout fields, 0);
+    put_u64_le(inout fields, 0);
+    let mapped = if map.len() == 0 {
+        fields
+    } else {
+        remap_diagnostics_stream(in map.as_slice(), in fields.as_slice())
+    };
+    FrontParse::ExpansionError(report_of(in text, in file, in mapped, json), message)
 }
 
 // Whether `needle` occurs in `hay`.
@@ -781,7 +822,7 @@ fn expansion_message(in w: ChunkSeq[u64]) -> ChunkSeq[u8] {
 }
 
 // A length-prefixed code and message, followed by optional diagnostic data.
-pub fn expansion_diagnostic_message(in b: Slice[u8]) -> ChunkSeq[u8] {
+fn expansion_diagnostic_message(in b: Slice[u8]) -> ChunkSeq[u8] {
     let code_at = WORD_BYTES;
     let code_len = b.try_read_u64_le(0).unwrap_or(0);
     let message_at = wrapping_add(code_at, code_len);
