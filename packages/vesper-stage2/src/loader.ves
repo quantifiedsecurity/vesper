@@ -470,6 +470,23 @@ struct PkgNode {
     vsys_paths: ChunkSeq[ChunkSeq[u8]],
 }
 
+pub struct PackageGraph {
+    root: ChunkSeq[u8],
+    packages: ChunkSeq[PkgNode],
+}
+
+pub fn discover_package_graph(in root_dir: Slice[u8]) -> Option[PackageGraph] eff [Ffi[StdFs]] {
+    let mut packages = ChunkSeq::new[PkgNode]();
+    match load_pkg_graph(in root_dir, inout packages) {
+        Option::Some(_) =>
+            Option::Some(PackageGraph {
+                root: normalize_dir(in ".".as_bytes(), in root_dir),
+                packages: packages,
+            }),
+        Option::None => Option::None,
+    }
+}
+
 // `path` with `@TARGET@`, `@OS@` and `@ARCH@` replaced for wasm32-wasip2,
 // the one target Stage 2 builds for (Rust `expand_vsys_path`).
 fn expand_vsys_path_wasip2(in path: Slice[u8]) -> ChunkSeq[u8] {
@@ -2628,16 +2645,16 @@ fn scan_dir_mods(
 pub fn package_graph_vsys_paths(
     in root_dir: Slice[u8]
 ) -> Option[ChunkSeq[ChunkSeq[u8]]] eff [Ffi[StdFs]] {
-    let mut pkgs = ChunkSeq::new[PkgNode]();
-    match load_pkg_graph(in root_dir, inout pkgs) {
-        Option::Some(_) => {},
-        Option::None => {
-            return Option::None;
-        },
+    match discover_package_graph(in root_dir) {
+        Option::Some(graph) => Option::Some(discovered_vsys_paths(in graph)),
+        Option::None => Option::None,
     }
+}
+
+pub fn discovered_vsys_paths(in graph: PackageGraph) -> ChunkSeq[ChunkSeq[u8]] {
     let mut out = ChunkSeq::new[ChunkSeq[u8]]();
-    for pi in 0..pkgs.len() {
-        match pkgs.try_get(pi) {
+    for pi in 0..graph.packages.len() {
+        match graph.packages.try_get(pi) {
             Option::Some(p) => {
                 for vi in 0..p.vsys_paths.len() {
                     match p.vsys_paths.try_get(vi) {
@@ -2653,7 +2670,7 @@ pub fn package_graph_vsys_paths(
             Option::None => {},
         }
     }
-    Option::Some(out)
+    out
 }
 
 pub fn load_package_graph_bytes(in root_dir: Slice[u8]) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
@@ -2764,18 +2781,23 @@ pub fn load_package_graph_bytes_full(
     in root_extra: Slice[u8],
     traits: bool
 ) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
-    let mut pkgs = ChunkSeq::new[PkgNode]();
-    match load_pkg_graph(in root_dir, inout pkgs) {
-        Option::Some(_) => {},
-        Option::None => {
-            return Option::None;
-        },
+    match discover_package_graph(in root_dir) {
+        Option::Some(graph) => encode_discovered_graph(in graph, in os, in root_extra, traits),
+        Option::None => Option::None,
     }
+}
+
+pub fn encode_discovered_graph(
+    in graph: PackageGraph,
+    in os: Slice[u8],
+    in root_extra: Slice[u8],
+    traits: bool
+) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
     let mut files = ChunkSeq::new[FileEntry]();
     let mut mods = ChunkSeq::new[ModEntry]();
     let mut base_off: u64 = 0;
-    for pi in 0..pkgs.len() {
-        let dir = match pkgs.try_get(pi) {
+    for pi in 0..graph.packages.len() {
+        let dir = match graph.packages.try_get(pi) {
             Option::Some(p) => {
                 let mut d = ChunkSeq::new[u8]();
                 d.extend(in p.dir.as_slice());
@@ -2784,12 +2806,11 @@ pub fn load_package_graph_bytes_full(
             Option::None => ChunkSeq::new[u8](),
         };
         if pi != 0 {
-            match pkgs.try_get(pi) {
+            match graph.packages.try_get(pi) {
                 Option::Some(p) => {
-                    let root = normalize_dir(in ".".as_bytes(), in root_dir);
                     collect_overrides(
                         pi,
-                        in root.as_slice(),
+                        in graph.root.as_slice(),
                         in p,
                         inout base_off,
                         inout files,
@@ -2866,7 +2887,7 @@ pub fn load_package_graph_bytes_full(
         };
         scan_pkg_submods(
             in mtext.as_slice(),
-            in pkgs,
+            in graph.packages,
             inout base_off,
             inout files,
             inout mods,
@@ -2902,7 +2923,7 @@ pub fn load_package_graph_bytes_full(
         inout files,
         inout mods
     );
-    prepare_sugar_graph(in pkgs, inout files, inout mods)
+    prepare_sugar_graph(in graph.packages, inout files, inout mods)
 }
 
 // When a module names a builtin trait (`builtin_traits_wanted`), appends
