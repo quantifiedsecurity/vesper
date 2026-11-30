@@ -1837,7 +1837,7 @@ impl<'a> Lowerer<'a> {
     }
 
     fn finish_fn(code: Vec<I<'static>>, locals: Vec<ValType>) -> Function {
-        let mut f = Function::new(locals.into_iter().map(|t| (1, t)));
+        let mut f = Function::new_with_locals_types(locals);
         for ins in &code {
             f.instruction(ins);
         }
@@ -2538,7 +2538,7 @@ impl<'l, 'a> Emit<'l, 'a> {
         }
         e.body()?;
         e.finish_cps();
-        let mut func = Function::new(e.locals.iter().map(|t| (1, *t)));
+        let mut func = Function::new_with_locals_types(e.locals);
         e.l.instructions += e.code.len();
         if e.l.instructions > e.l.max_instructions {
             return Err(WasmError::Limit(format!(

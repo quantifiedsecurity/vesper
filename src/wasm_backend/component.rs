@@ -860,7 +860,7 @@ pub(crate) fn exports(
     };
     let wrapper =
         l.b.declare(&format!("$export:{entry}"), &core_params, &core_result);
-    let mut func = Function::new(locals.into_iter().map(|t| (1, t)));
+    let mut func = Function::new_with_locals_types(locals);
     for ins in &code {
         func.instruction(ins);
     }
