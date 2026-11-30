@@ -483,6 +483,23 @@ pub const NO_RAISE: u64 = 18446744073709551615;
 const NO_TAG: u64 = 18446744073709551614;
 pub const INST_ICONST: u64 = 16;
 pub const INST_F64CONST: u64 = 17;
+// `Isa::supported[P]` (`Op::Vector` `IsaSupported`): `iconst.i64` of whether the
+// module's ISA runs profile P (src/native_vector.rs `vector_op`), #3985.
+pub const INST_ISA_SUPPORTED: u64 = 18;
+// `vector::Profile` codes in `Profile::ALL` order, as `vcl_isa_profile_enabled`
+// takes them.
+const PROFILE_BASELINE128: u64 = 0;
+const PROFILE_AVX2: u64 = 1;
+const PROFILE_AVX512: u64 = 2;
+const PROFILE_SVE2: u64 = 3;
+const PROFILE_RVV1: u64 = 4;
+// The pool labels of `Isa::supported[P]` (`IsaSupported(P)`, the `Debug` of
+// `VectorOp`), by profile.
+const LABEL_ISA_BASELINE128: Str = "IsaSupported(Baseline128)";
+const LABEL_ISA_AVX2: Str = "IsaSupported(Avx2)";
+const LABEL_ISA_AVX512: Str = "IsaSupported(Avx512)";
+const LABEL_ISA_SVE2: Str = "IsaSupported(Sve2)";
+const LABEL_ISA_RVV1: Str = "IsaSupported(Rvv1)";
 // A struct or tuple built from scalar fields (`Op::Data`, `Op::Tuple`;
 // `Codegen::data_into`), #2411.
 pub const INST_DATA: u64 = 32;
@@ -2541,6 +2558,24 @@ impl Gen {
         true
     }
 
+    // The `vcl_isa_profile_enabled` code of the `IsaSupported(P)` operation
+    // `label` spells, or NONE64 for any other vector operation.
+    fn vector_profile(inout self, label: u32) -> u64 {
+        if self.ctx.names.spells(label, in LABEL_ISA_BASELINE128.as_bytes()) {
+            PROFILE_BASELINE128
+        } else if self.ctx.names.spells(label, in LABEL_ISA_AVX2.as_bytes()) {
+            PROFILE_AVX2
+        } else if self.ctx.names.spells(label, in LABEL_ISA_AVX512.as_bytes()) {
+            PROFILE_AVX512
+        } else if self.ctx.names.spells(label, in LABEL_ISA_SVE2.as_bytes()) {
+            PROFILE_SVE2
+        } else if self.ctx.names.spells(label, in LABEL_ISA_RVV1.as_bytes()) {
+            PROFILE_RVV1
+        } else {
+            NONE64
+        }
+    }
+
     // Whether the function being planned has a struct or enum it knows
     // nothing of the words of (#2654): a call's result, or one joined at a
     // block parameter. The walk coerces a narrow field projected out of
@@ -3822,12 +3857,22 @@ impl Gen {
             if !found {
                 return false;
             }
-            if res_lane != LANE_I128 && self.body_kind(i.ty) != 0 && self.body_opaque_products(in h) {
-                return false;
-            }
             kind = INST_PROJECT;
             extra.push(off);
             extra.push(res_lane);
+        } else if i.op == Op::Vector {
+            // `Isa::supported[P]` is the module's answer, an `iconst`; every
+            // other vector operation stays the walk's (#3985).
+            let row = self.program.pool_row(self.program.op(i.a));
+            if row.kind != PoolKind::Vector && row.kind != PoolKind::MakeVector {
+                return false;
+            }
+            let profile = self.vector_profile(row.label);
+            if profile == NONE64 || self.program.op(inc(i.a)) != 0 {
+                return false;
+            }
+            kind = INST_ISA_SUPPORTED;
+            extra.push(profile);
         } else if i.op == Op::Seq {
             kind = INST_SEQ;
             if !self.body_seq(in h, i, dest, kept, inout ops, inout extra) {

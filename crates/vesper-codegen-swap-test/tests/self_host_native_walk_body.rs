@@ -9583,3 +9583,118 @@ fn vesper_fused_reads_around_handler_match() {
         assert!(total.is_clean(), "{}", total.summary());
     });
 }
+
+/// A narrow field projected out of a call's struct result (lint `act_path`,
+/// #3985): the walk coerces it once more where it is used, so the Vesper
+/// plan does too, with 0 CLIF/object/run differences.
+const NARROW_CALL_PROJECT: &str = "
+struct Row {
+    kind: u8,
+    a: u32,
+    b: u32,
+}
+fn row_at(i: u64) -> Row {
+    Row { kind: 1, a: 7, b: 9 }
+}
+fn row_path(first: u64, k: u32) -> u32 {
+    row_at(wrapping_add(first, widen_u64(k))).b
+}
+fn main() -> i64 {
+    widen_i64(row_path(3, 4))
+}
+";
+
+#[test]
+fn vesper_narrow_call_result_projections_match() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(NARROW_CALL_PROJECT);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        if let Err(e) = build(&checked.world, "main", true) {
+            panic!("the narrow call projection program does not build: {e}");
+        }
+        EMITTED_NAMES.with(|n| n.borrow_mut().clear());
+        EMITTED_OPTIMIZED.with(|n| n.borrow_mut().clear());
+        let before = EMITTED.load(Ordering::Relaxed);
+        let total = both("narrow_call_project", &checked.world, true);
+        let emitted = EMITTED.load(Ordering::Relaxed) - before;
+        eprintln!(
+            "narrow_call_project: {}; {emitted} functions emitted from Vesper",
+            total.summary()
+        );
+        let ran = if cross() { 0 } else { 2 };
+        assert_eq!((total.worlds, total.ran), (2, ran), "{}", total.summary());
+        let names = EMITTED_NAMES.with(|n| n.take());
+        let optimized = EMITTED_OPTIMIZED.with(|n| n.take());
+        for list in [&names, &optimized] {
+            assert!(
+                list.iter().any(|f| f == "row_path"),
+                "row_path should come from Vesper: {list:?}"
+            );
+        }
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
+
+/// `Isa::supported` of every profile (resonance `ramp_tick`, #3985): the
+/// body hook plans the operation as the module's answer, with 0
+/// CLIF/object/run differences.
+const ISA_SUPPORTED_PROFILES: &str = "
+fn pick(lanes: u64) -> u64 {
+    if lanes == 8 {
+        if Isa::supported[Avx2]() {
+            return 80;
+        }
+    }
+    if Isa::supported[Baseline128]() {
+        return 40;
+    }
+    if Isa::supported[Avx512]() {
+        return 50;
+    }
+    if Isa::supported[Sve2]() {
+        return 60;
+    }
+    if Isa::supported[Rvv1]() {
+        return 70;
+    }
+    0
+}
+fn main() -> u64 {
+    wrapping_add(pick(8), pick(4))
+}
+";
+
+#[test]
+fn vesper_isa_supported_bodies_match() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(ISA_SUPPORTED_PROFILES);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        if let Err(e) = build(&checked.world, "main", true) {
+            panic!("the Isa::supported program does not build: {e}");
+        }
+        EMITTED_NAMES.with(|n| n.borrow_mut().clear());
+        EMITTED_OPTIMIZED.with(|n| n.borrow_mut().clear());
+        let before = EMITTED.load(Ordering::Relaxed);
+        let total = both("isa_supported", &checked.world, true);
+        let emitted = EMITTED.load(Ordering::Relaxed) - before;
+        eprintln!(
+            "isa_supported: {}; {emitted} functions emitted from Vesper",
+            total.summary()
+        );
+        let ran = if cross() { 0 } else { 2 };
+        assert_eq!((total.worlds, total.ran), (2, ran), "{}", total.summary());
+        let names = EMITTED_NAMES.with(|n| n.take());
+        let optimized = EMITTED_OPTIMIZED.with(|n| n.take());
+        for list in [&names, &optimized] {
+            assert!(
+                list.iter().any(|f| f == "pick"),
+                "pick should come from Vesper: {list:?}"
+            );
+        }
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}

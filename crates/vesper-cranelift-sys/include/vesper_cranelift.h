@@ -201,6 +201,7 @@ void vcl_call_memset(vcl_builder *b, const vcl_module *m, uint32_t dst, uint32_t
 void vcl_call_memmove(vcl_builder *b, const vcl_module *m, uint32_t dst, uint32_t src, uint32_t count);
 uint32_t vcl_isa_triple_arch(const vcl_module *m);
 uint32_t vcl_has_x86_pshufb_lowering(const vcl_module *m);
+uint32_t vcl_isa_profile_enabled(const vcl_module *m, uint32_t profile);
 
 /* The CLIF seam (#2606): a finalized builder's function as the words of
    clif_words.rs, and edit scripts replayed on it. Flags: 1 simd, 2 shapes. */

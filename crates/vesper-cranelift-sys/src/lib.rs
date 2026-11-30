@@ -70,7 +70,7 @@ pub use seam::{
 };
 pub use seq_extras::{
     vcl_call_memmove, vcl_call_memset, vcl_declare_anonymous_data, vcl_has_x86_pshufb_lowering,
-    vcl_isa_triple_arch,
+    vcl_isa_profile_enabled, vcl_isa_triple_arch,
 };
 
 use cranelift_codegen::ir::{
@@ -3652,5 +3652,6 @@ pub fn symbols() -> Vec<(&'static str, *const u8)> {
         vcl_take_cold_helper,
         vcl_cold_helper_func,
         vcl_define_with_cold_helpers,
+        vcl_isa_profile_enabled,
     ]
 }

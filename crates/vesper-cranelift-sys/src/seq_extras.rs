@@ -105,3 +105,47 @@ pub unsafe extern "C" fn vcl_has_x86_pshufb_lowering(m: *const Module) -> u32 {
         u32::from(m.get().isa().has_x86_pshufb_lowering())
     })
 }
+
+/// The `vector::Profile` codes `vcl_isa_profile_enabled` takes, in
+/// `Profile::ALL` order.
+pub const PROFILE_BASELINE128: u32 = 0;
+pub const PROFILE_AVX2: u32 = 1;
+pub const PROFILE_AVX512: u32 = 2;
+
+/// The Cranelift ISA flags a profile needs beyond its architecture.
+const AVX2_FLAGS: [&str; 2] = ["has_avx2", "has_fma"];
+const AVX512_FLAGS: [&str; 2] = ["has_avx512f", "has_avx512vl"];
+
+/// Whether the module's ISA runs a vector profile (`vector::isa_enabled`,
+/// what `Isa::supported` answers): 1 or 0 (`INVALID` for a null handle).
+/// `Baseline128` needs x86-64 or AArch64; `Avx2` and `Avx512` need x86-64
+/// and their flags; the other profiles have no code generation.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vcl_isa_profile_enabled(m: *const Module, profile: u32) -> u32 {
+    use target_lexicon::Architecture;
+    // SAFETY: a live handle.
+    unsafe { m.as_ref() }.map_or(INVALID, |m| {
+        let isa = m.get().isa();
+        let architecture = isa.triple().architecture;
+        let (x86_only, flags): (bool, &[&str]) = match profile {
+            PROFILE_BASELINE128 => (false, &[]),
+            PROFILE_AVX2 => (true, &AVX2_FLAGS),
+            PROFILE_AVX512 => (true, &AVX512_FLAGS),
+            _ => return 0,
+        };
+        let arch_ok = match architecture {
+            Architecture::X86_64 => true,
+            Architecture::Aarch64(_) => !x86_only,
+            _ => false,
+        };
+        let enabled = isa.isa_flags();
+        u32::from(
+            arch_ok
+                && flags.iter().all(|flag| {
+                    enabled
+                        .iter()
+                        .any(|v| v.name == *flag && v.as_bool() == Some(true))
+                }),
+        )
+    })
+}
