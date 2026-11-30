@@ -174,7 +174,7 @@ pub struct Script {
 }
 
 /// Export names and independently compilable native leaf packages in a loaded graph.
-#[derive(Default)]
+#[derive(Default, Serialize)]
 pub struct NativeDependencies {
     dependency_exports: BTreeMap<String, BTreeSet<String>>,
     separate_leaves: BTreeMap<String, BTreeSet<String>>,
@@ -807,6 +807,10 @@ impl NativeDependencies {
             dependency_exports,
             separate_leaves,
         }
+    }
+
+    pub fn has_separate_packages(&self) -> bool {
+        !self.separate_leaves.is_empty()
     }
 
     /// Recheck the caller with leaf implementations hidden. This keeps body

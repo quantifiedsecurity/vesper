@@ -326,14 +326,39 @@ fn transitive_package_objects_reuse_the_importing_library_after_a_private_edit()
     };
     build(6);
     let store = vesper_loom_cas::Store::open(cache.join("packages/cas")).unwrap();
-    assert_eq!(store.verify_all().unwrap().verified_derivations, 3);
+    assert_eq!(store.verify_all().unwrap().verified_derivations, 4);
+    // A warm build relinks to the requested destination. Removing the receipt
+    // tree forces the normal path to restore it from the checked objects.
+    fs::remove_file(&output).unwrap();
+    let missing_linker = scratch.0.join("missing-linker");
+    let failed = scratch
+        .vesper()
+        .env("VESPER_NATIVE_CODE_CACHE", &cache)
+        .arg("build")
+        .arg(scratch.0.join("app"))
+        .arg("--linker")
+        .arg(&missing_linker)
+        .arg("-o")
+        .arg(&output)
+        .output()
+        .unwrap();
+    assert!(!failed.status.success());
+    assert!(!output.exists());
+    build(6);
+    let trees = cache.join("packages/cas/objects/v1/artifact/tree");
+    let shard = fs::read_dir(trees).unwrap().next().unwrap().unwrap().path();
+    let receipt = fs::read_dir(shard).unwrap().next().unwrap().unwrap().path();
+    fs::remove_file(&receipt).unwrap();
+    build(6);
+    assert!(receipt.is_file());
+    assert_eq!(store.verify_all().unwrap().verified_derivations, 4);
     write_leaf("pub fn value(x: i64) -> i64 { x +% 4 }");
     build(9);
-    assert_eq!(store.verify_all().unwrap().verified_derivations, 4);
+    assert_eq!(store.verify_all().unwrap().verified_derivations, 6);
     // A public header change invalidates the importing library and caller.
     write_leaf("pub fn value(next: i64) -> i64 { next +% 4 }");
     build(9);
-    assert_eq!(store.verify_all().unwrap().verified_derivations, 7);
+    assert_eq!(store.verify_all().unwrap().verified_derivations, 10);
 }
 
 #[cfg(target_os = "linux")]
@@ -462,7 +487,7 @@ fn main() -> i64 { wrapping_add(left(), right()) }
     };
     assert_code(build(&cache), 2);
     let package_store = vesper_loom_cas::Store::open(cache.join("packages/cas")).unwrap();
-    assert_eq!(package_store.verify_all().unwrap().verified_derivations, 3);
+    assert_eq!(package_store.verify_all().unwrap().verified_derivations, 4);
 
     fs::write(
         scratch.0.join("left/src/lib.ves"),
@@ -478,7 +503,7 @@ fn main() -> i64 { wrapping_add(left(), right()) }
     assert_code(build(&cache), 6);
     let report = package_store.verify_all().unwrap();
     assert!(report.is_clean());
-    assert_eq!(report.verified_derivations, 4);
+    assert_eq!(report.verified_derivations, 6);
 
     let unavailable = scratch.0.join("not-a-directory");
     fs::write(&unavailable, "").unwrap();

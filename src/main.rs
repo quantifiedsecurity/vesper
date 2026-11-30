@@ -478,6 +478,18 @@ fn cli() -> Result<(), String> {
                 || codegen.is_some(),
         });
     }
+    let previous_build = native_dependencies.as_ref().and_then(|deps| {
+        if entry != "main" {
+            return None;
+        }
+        script_commands::PackageBuild::open(&module, loaded.as_ref()?, deps)
+    });
+    if let Some(objects) = previous_build.as_ref().and_then(|build| build.load()) {
+        let path = output.unwrap_or_else(|| PathBuf::from("a.out"));
+        link_native_executable(&objects.paths, &path, &linker, None)?;
+        println!("built {}", path.display());
+        return Ok(());
+    }
     let report_success = || {
         if json {
             println!("[]");
@@ -693,10 +705,9 @@ fn cli() -> Result<(), String> {
                     &Default::default(),
                 )
             });
-            if let Some(objects) = partition
-                .as_ref()
-                .and_then(|p| script_commands::package_link_objects(p, &checked.world))
-            {
+            if let Some(objects) = partition.as_ref().and_then(|p| {
+                script_commands::package_link_objects(p, &checked.world, previous_build.as_ref())
+            }) {
                 link_native_executable(&objects.paths, &path, &linker, None)?;
             } else {
                 let object = path.with_extension("vesper.o");
