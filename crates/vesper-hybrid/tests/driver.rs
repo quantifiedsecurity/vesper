@@ -845,6 +845,37 @@ fn wasm_driver_reports_output_path_and_rename_errors() {
     }
     assert_eq!(std::fs::read(&marker).unwrap(), b"preserve me");
     assert_eq!(std::fs::read_dir(&scratch).unwrap().count(), 2);
+    #[cfg(windows)]
+    {
+        // A relative file exercises GetFullPathNameW. Replacing a read-only
+        // file also exercises the FileRenameInfoEx retry.
+        let path = "read-only.wasm";
+        let output = scratch.join(path);
+        let seed = || {
+            std::fs::write(&output, b"old").unwrap();
+            let mut permissions = std::fs::metadata(&output).unwrap().permissions();
+            permissions.set_readonly(true);
+            std::fs::set_permissions(&output, permissions).unwrap();
+        };
+        seed();
+        let rust = run(&default, path, "0");
+        assert!(rust.status.success(), "{rust:?}");
+        let expected = std::fs::read(&output).unwrap();
+        seed();
+        let vesper = run(&hybrid, path, "1");
+        assert!(vesper.status.success(), "{vesper:?}");
+        assert!(
+            String::from_utf8_lossy(&vesper.stderr)
+                .lines()
+                .any(|line| line.starts_with(WASM_STATS_PREFIX)
+                    && line.ends_with(WASM_STATS_NO_FALLBACK)),
+            "{vesper:?}"
+        );
+        let (_, stderr) = stat(&vesper.stderr, WASM_STATS_PREFIX, WASM_STATS_COMPONENTS);
+        assert_eq!(vesper.stdout, rust.stdout);
+        assert_eq!(stderr, rust.stderr);
+        assert_eq!(std::fs::read(&output).unwrap(), expected);
+    }
     std::fs::remove_dir_all(scratch).unwrap();
 }
 
