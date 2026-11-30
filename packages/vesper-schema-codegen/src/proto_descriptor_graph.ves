@@ -1,0 +1,539 @@
+use self::{valid_proto_field_number};
+use self::proto_lexer::{valid_name};
+use self::proto_bytes::{ByteRange, LENGTH_WIRE_TYPE};
+use self::proto_interop::{scan, read_varint, RawField};
+
+const SET_FILE: u64 = 1;
+const FILE_PACKAGE: u64 = 2;
+const FILE_MESSAGE: u64 = 4;
+const FILE_EXTENSION: u64 = 7;
+const MESSAGE_NAME: u64 = 1;
+const MESSAGE_FIELD: u64 = 2;
+const MESSAGE_NESTED: u64 = 3;
+const MESSAGE_EXTENSION: u64 = 6;
+const FIELD_NUMBER: u64 = 3;
+const FIELD_LABEL: u64 = 4;
+const FIELD_TYPE: u64 = 5;
+const FIELD_TYPE_NAME: u64 = 6;
+const TYPE_GROUP: u64 = 10;
+const TYPE_MESSAGE: u64 = 11;
+const TYPE_MAX: u64 = 18;
+const LABEL_REPEATED: u64 = 3;
+const WIRE_VARINT: u64 = 0;
+const DOT: u8 = 46;
+pub const HARD_DEPTH: u64 = 64;
+
+pub copy struct DescriptorLimits {
+    pub max_bytes: u64,
+    pub max_fields_per_record: u64,
+    pub max_messages: u32,
+    pub max_message_depth: u64,
+    pub max_references: u64,
+    pub max_name_bytes: u64,
+    pub max_name_lookups: u64,
+}
+
+pub copy struct DescriptorMessage {
+    pub name: ByteRange,
+    pub descriptor: ByteRange,
+}
+
+pub copy struct DescriptorReference {
+    pub parent: u32,
+    pub child: u32,
+    pub field_number: u64,
+    pub repeated: bool,
+}
+
+pub struct DescriptorGraph {
+    // Message names are absolute and their ranges index this buffer.
+    pub names: ChunkSeq[u8],
+    pub messages: ChunkSeq[DescriptorMessage],
+    pub references: ChunkSeq[DescriptorReference],
+}
+
+copy struct MessageScope {
+    package: ByteRange,
+    parent_name: Option[ByteRange],
+    depth: u64,
+}
+
+fn fields(in data: Slice[u8], limits: DescriptorLimits) -> Option[ChunkSeq[RawField]] {
+    let none = ChunkSeq::new[u64]();
+    scan(in data, in none.as_slice(), limits.max_bytes, limits.max_fields_per_record, 0)
+}
+
+// Fields come from scan, which has already checked lengths and end offsets.
+fn payload(in data: Slice[u8], field: RawField, base: u64) -> Option[ByteRange] {
+    if field.wire_type != LENGTH_WIRE_TYPE {
+        return Option::None;
+    }
+    let key = match read_varint(in data, field.start) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    match read_varint(in data, key.next) {
+        Option::Some(length) =>
+            Option::Some(ByteRange {
+                start: wrapping_add(base, length.next),
+                end: wrapping_add(base, field.end),
+            }),
+        Option::None => Option::None,
+    }
+}
+
+fn scalar(in data: Slice[u8], field: RawField) -> Option[u64] {
+    if field.wire_type != WIRE_VARINT {
+        return Option::None;
+    }
+    let key = match read_varint(in data, field.start) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    match read_varint(in data, key.next) {
+        Option::Some(value) => Option::Some(value.value),
+        Option::None => Option::None,
+    }
+}
+
+// The outer option distinguishes a budget failure from an unmatched name.
+fn lookup(in graph: DescriptorGraph, in name: Slice[u8], inout work: u64) -> Option[Option[u32]] {
+    let mut id: u32 = 0;
+    for item in graph.messages.as_slice() {
+        if work == 0 {
+            return Option::None;
+        }
+        work = wrapping_sub(work, 1);
+        if graph.names[item.name.start..item.name.end].eq(in name) {
+            return Option::Some(Option::Some(id));
+        }
+        id = wrapping_add(id, 1);
+    }
+    Option::Some(Option::None)
+}
+
+fn add_message(
+    in data: Slice[u8],
+    descriptor: ByteRange,
+    scope: MessageScope,
+    inout graph: DescriptorGraph,
+    limits: DescriptorLimits,
+    inout work: u64
+) -> bool {
+    if scope.depth > HARD_DEPTH
+        || scope.depth > limits.max_message_depth
+        || graph.messages.len() >= widen_u64(limits.max_messages)
+    {
+        return false;
+    }
+    let record = match fields(in data[descriptor.start..descriptor.end], limits) {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    let mut name: Option[ByteRange] = Option::None;
+    for field in record.as_slice() {
+        if field.number == MESSAGE_EXTENSION {
+            return false;
+        }
+        if field.number == MESSAGE_NAME {
+            if name != Option::None {
+                return false;
+            }
+            name = payload(in data[descriptor.start..descriptor.end], field, descriptor.start);
+            if name == Option::None {
+                return false;
+            }
+        }
+    }
+    let name = match name {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    if !valid_name(in data[name.start..name.end], false) {
+        return false;
+    }
+    let name_bytes = wrapping_sub(name.end, name.start);
+    let package_bytes = wrapping_sub(scope.package.end, scope.package.start);
+    let prefix_bytes = match scope.parent_name {
+        Option::Some(parent) => wrapping_sub(parent.end, parent.start),
+        Option::None => if package_bytes == 0 {
+            0
+        } else {
+            wrapping_add(package_bytes, 1)
+        },
+    };
+    let full_bytes = wrapping_add(wrapping_add(prefix_bytes, name_bytes), 1);
+    if full_bytes > wrapping_sub(limits.max_name_bytes, graph.names.len()) {
+        return false;
+    }
+    let mut full = ChunkSeq::new[u8]();
+    match scope.parent_name {
+        Option::Some(parent) => full.extend(in graph.names[parent.start..parent.end]),
+        Option::None => {
+            if package_bytes > 0 {
+                full.push(DOT);
+                full.extend(in data[scope.package.start..scope.package.end]);
+            }
+        },
+    }
+    full.push(DOT);
+    full.extend(in data[name.start..name.end]);
+    if lookup(in graph, in full.as_slice(), inout work) != Option::Some(Option::None) {
+        return false;
+    }
+    let start = graph.names.len();
+    graph.names.extend(in full.as_slice());
+    let full_name = ByteRange { start: start, end: graph.names.len() };
+    graph.messages.push(DescriptorMessage {
+        name: full_name,
+        descriptor: descriptor,
+    });
+    let nested_scope = MessageScope {
+        package: scope.package,
+        parent_name: Option::Some(full_name),
+        depth: wrapping_add(scope.depth, 1),
+    };
+    for field in record.as_slice() {
+        if field.number == MESSAGE_NESTED {
+            let nested = match payload(
+                in data[descriptor.start..descriptor.end],
+                field,
+                descriptor.start
+            ) {
+                Option::Some(value) => value,
+                Option::None => return false,
+            };
+            if !add_message(in data, nested, nested_scope, inout graph, limits, inout work) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn add_file(
+    in data: Slice[u8],
+    file: ByteRange,
+    inout graph: DescriptorGraph,
+    limits: DescriptorLimits,
+    inout work: u64
+) -> bool {
+    let record = match fields(in data[file.start..file.end], limits) {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    let mut package: Option[ByteRange] = Option::None;
+    for field in record.as_slice() {
+        if field.number == FILE_EXTENSION {
+            return false;
+        }
+        if field.number == FILE_PACKAGE {
+            if package != Option::None {
+                return false;
+            }
+            let range = match payload(in data[file.start..file.end], field, file.start) {
+                Option::Some(value) => value,
+                Option::None => return false,
+            };
+            if range.start != range.end && !valid_name(in data[range.start..range.end], true) {
+                return false;
+            }
+            package = Option::Some(range);
+        }
+    }
+    let package_range = match package {
+        Option::Some(value) => value,
+        Option::None => ByteRange { start: 0, end: 0 },
+    };
+    let scope = MessageScope { package: package_range, parent_name: Option::None, depth: 1 };
+    for field in record.as_slice() {
+        if field.number == FILE_MESSAGE {
+            let message = match payload(in data[file.start..file.end], field, file.start) {
+                Option::Some(value) => value,
+                Option::None => return false,
+            };
+            if !add_message(in data, message, scope, inout graph, limits, inout work) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn add_reference(
+    in data: Slice[u8],
+    field_range: ByteRange,
+    parent: u32,
+    inout graph: DescriptorGraph,
+    limits: DescriptorLimits,
+    inout work: u64
+) -> bool {
+    let record = match fields(in data[field_range.start..field_range.end], limits) {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    let mut number: Option[u64] = Option::None;
+    let mut label: Option[u64] = Option::None;
+    let mut kind: Option[u64] = Option::None;
+    let mut name: Option[ByteRange] = Option::None;
+    for field in record.as_slice() {
+        if field.number == FIELD_TYPE_NAME {
+            if name != Option::None {
+                return false;
+            }
+            name = payload(in data[field_range.start..field_range.end], field, field_range.start);
+            if name == Option::None {
+                return false;
+            }
+        } else if field.number == FIELD_NUMBER
+            || field.number == FIELD_LABEL
+            || field.number == FIELD_TYPE
+        {
+            let value = match scalar(in data[field_range.start..field_range.end], field) {
+                Option::Some(value) => Option::Some(value),
+                Option::None => return false,
+            };
+            if field.number == FIELD_NUMBER && number == Option::None {
+                number = value;
+            } else if field.number == FIELD_LABEL && label == Option::None {
+                label = value;
+            } else if field.number == FIELD_TYPE && kind == Option::None {
+                kind = value;
+            } else {
+                return false;
+            }
+        }
+    }
+    let field_number = match number {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    let field_label = match label {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    let field_type = match kind {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    if !valid_proto_field_number(field_number)
+        || field_label == 0
+        || field_label > LABEL_REPEATED
+        || field_type == 0
+        || field_type > TYPE_MAX
+        || field_type == TYPE_GROUP
+    {
+        return false;
+    }
+    if field_type != TYPE_MESSAGE {
+        return true;
+    }
+    if graph.references.len() >= limits.max_references {
+        return false;
+    }
+    let name = match name {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    let child = match lookup(in graph, in data[name.start..name.end], inout work) {
+        Option::Some(Option::Some(value)) => value,
+        _ => return false,
+    };
+    graph.references.push(DescriptorReference {
+        parent: parent,
+        child: child,
+        field_number: field_number,
+        repeated: field_label == LABEL_REPEATED,
+    });
+    true
+}
+
+// Project message graph metadata from a FileDescriptorSet. Inputs must
+// include every referenced message. Groups and extensions fail closed.
+// Files and fields keep descriptor order. Nested messages follow their
+// parents in depth-first declaration order.
+pub fn read_descriptor_graph(
+    in data: Slice[u8],
+    limits: DescriptorLimits
+) -> Option[DescriptorGraph] {
+    let set = match fields(in data, limits) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    let mut graph = DescriptorGraph {
+        names: ChunkSeq::new[u8](),
+        messages: ChunkSeq::new[DescriptorMessage](),
+        references: ChunkSeq::new[DescriptorReference](),
+    };
+    let mut work = limits.max_name_lookups;
+    for field in set.as_slice() {
+        if field.number == SET_FILE {
+            let file = match payload(in data, field, 0) {
+                Option::Some(value) => value,
+                Option::None => return Option::None,
+            };
+            if !add_file(in data, file, inout graph, limits, inout work) {
+                return Option::None;
+            }
+        }
+    }
+    for index in 0..graph.messages.len() {
+        let message = match graph.messages.try_get(index) {
+            Option::Some(value) => value.descriptor,
+            Option::None => return Option::None,
+        };
+        let record = match fields(in data[message.start..message.end], limits) {
+            Option::Some(value) => value,
+            Option::None => return Option::None,
+        };
+        for field in record.as_slice() {
+            if field.number == MESSAGE_FIELD {
+                let range = match payload(
+                    in data[message.start..message.end],
+                    field,
+                    message.start
+                ) {
+                    Option::Some(value) => value,
+                    Option::None => return Option::None,
+                };
+                if !add_reference(
+                    in data,
+                    range,
+                    wrapping_u32(index),
+                    inout graph,
+                    limits,
+                    inout work
+                ) {
+                    return Option::None;
+                }
+            }
+        }
+    }
+    Option::Some(graph)
+}
+
+test {
+    use self::proto_bytes::{write_field};
+
+    fn budget() -> DescriptorLimits {
+        DescriptorLimits {
+            max_bytes: 128,
+            max_fields_per_record: 8,
+            max_messages: 2,
+            max_message_depth: HARD_DEPTH,
+            max_references: 2,
+            max_name_bytes: 32,
+            max_name_lookups: 8,
+        }
+    }
+
+    fn test_resolves_cross_file_references_in_descriptor_order() -> bool {
+        let bytes = "\x0a\x16\x12\x01\x70\x22\x11\x0a\x01\x41\x12\x0c\x18\x07\x20\x01\x28\x0b\x32\x04\x2e\x71\x2e\x42\x0a\x16\x12\x01\x71\x22\x11\x0a\x01\x42\x12\x0c\x18\x02\x20\x03\x28\x0b\x32\x04\x2e\x70\x2e\x41";
+        let graph = match read_descriptor_graph(in bytes.as_bytes(), budget()) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        graph.messages.len() == 2
+            && graph.names.as_slice().eq(in ".p.A.q.B".as_bytes())
+            && graph.references.try_get(0)
+                == Option::Some(
+                    DescriptorReference {
+                        parent: 0,
+                        child: 1,
+                        field_number: 7,
+                        repeated: false,
+                    }
+                )
+            && graph.references.try_get(1)
+                == Option::Some(
+                    DescriptorReference {
+                        parent: 1,
+                        child: 0,
+                        field_number: 2,
+                        repeated: true,
+                    }
+                )
+    }
+
+    fn test_rejects_missing_or_duplicate_messages_and_name_budget() -> bool {
+        let single = "\x0a\x08\x12\x01p\x22\x03\x0a\x01A";
+        let missing = "\x0a\x16\x12\x01\x70\x22\x11\x0a\x01\x41\x12\x0c\x18\x07\x20\x01\x28\x0b\x32\x04\x2e\x71\x2e\x42";
+        let duplicate = "\x0a\x08\x12\x01\x70\x22\x03\x0a\x01\x41\x0a\x08\x12\x01\x70\x22\x03\x0a\x01\x41";
+        let mut limits = budget();
+        limits.max_name_bytes = 2;
+        read_descriptor_graph(in missing.as_bytes(), budget()) == Option::None
+            && read_descriptor_graph(in duplicate.as_bytes(), budget()) == Option::None
+            && read_descriptor_graph(in single.as_bytes(), budget()) != Option::None
+            && read_descriptor_graph(in single.as_bytes(), limits) == Option::None
+    }
+
+    fn test_nested_messages_use_enclosing_names_and_depth_budget() -> bool {
+        let bytes = "\x0a\x2b\x12\x01\x70\x22\x26\x0a\x01\x41\x12\x0e\x18\x07\x20\x01\x28\x0b\x32\x06\x2e\x70\x2e\x41\x2e\x42\x1a\x11\x0a\x01\x42\x12\x0c\x18\x02\x20\x01\x28\x0b\x32\x04\x2e\x70\x2e\x41";
+        let graph = match read_descriptor_graph(in bytes.as_bytes(), budget()) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let mut shallow = budget();
+        shallow.max_message_depth = 1;
+        graph.messages.len() == 2
+            && graph.names.as_slice().eq(in ".p.A.p.A.B".as_bytes())
+            && graph.references.try_get(0)
+                == Option::Some(
+                    DescriptorReference {
+                        parent: 0,
+                        child: 1,
+                        field_number: 7,
+                        repeated: false,
+                    }
+                )
+            && graph.references.try_get(1)
+                == Option::Some(
+                    DescriptorReference {
+                        parent: 1,
+                        child: 0,
+                        field_number: 2,
+                        repeated: false,
+                    }
+                )
+            && read_descriptor_graph(in bytes.as_bytes(), shallow) == Option::None
+    }
+
+    fn nested_fixture(depth: u64, max_bytes: u64) -> Option[ChunkSeq[u8]] {
+        let name = "\x0a\x01A";
+        let mut message = ChunkSeq::new[u8]();
+        message.extend(in name.as_bytes());
+        for _ in 1..depth {
+            let child = match write_field(MESSAGE_NESTED, in message.as_slice(), max_bytes, false) {
+                Option::Some(value) => value,
+                Option::None => return Option::None,
+            };
+            message.resize(0, 0);
+            message.extend(in name.as_bytes());
+            message.extend(in child.as_slice());
+        }
+        let file = match write_field(FILE_MESSAGE, in message.as_slice(), max_bytes, false) {
+            Option::Some(value) => value,
+            Option::None => return Option::None,
+        };
+        write_field(SET_FILE, in file.as_slice(), max_bytes, false)
+    }
+
+    fn test_hard_depth_cannot_be_raised_by_the_caller() -> bool {
+        let mut limits = budget();
+        limits.max_bytes = 1024;
+        limits.max_messages = 65;
+        limits.max_message_depth = 65;
+        limits.max_name_bytes = 8192;
+        limits.max_name_lookups = 4096;
+        let accepted = match nested_fixture(64, limits.max_bytes) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let rejected = match nested_fixture(65, limits.max_bytes) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        read_descriptor_graph(in accepted.as_slice(), limits) != Option::None
+            && read_descriptor_graph(in rejected.as_slice(), limits) == Option::None
+    }
+}
