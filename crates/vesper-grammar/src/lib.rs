@@ -29,9 +29,9 @@ mod port_binding;
 mod port;
 
 /// Which build this is: `"vesper"` when the Vesper port runs (package
-/// `vesper-grammar` with the `vesper-port` feature), and `"rust"` otherwise
-/// (the default build, and the seed copy `vesper-grammar-seed` that the
-/// compiler links).
+/// `vesper-grammar`, the default build), and `"rust"` otherwise (the seed
+/// copy `vesper-grammar-seed` that the compiler links, or this package with
+/// `--no-default-features`).
 pub const IMPLEMENTATION: &str = if cfg!(vesper_port) { "vesper" } else { "rust" };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
