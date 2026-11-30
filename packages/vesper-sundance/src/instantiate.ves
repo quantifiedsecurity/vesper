@@ -6,6 +6,91 @@ use @vesper/cert::theory::{Terms, Refutation};
 use self::cdcl::{Session, begin, solve, assume_batch_member, SAT, UNSAT};
 use self::dpll::LITERAL_RADIX;
 
+use @vesper-std/collections::flat_table::{FlatTable, flat_table_new};
+const NO_TERM: u64 = 18446744073709551615;
+const MAX_INDEXED_TERMS: u64 = 262144;
+const SORT_MIX: u64 = 0x9e3779b97f4a7c15;
+const SYMBOL_MIX: u64 = 0xbf58476d1ce4e5b9;
+copy struct Bucket {
+    first: u64,
+    last: u64
+}
+struct GroundIndex {
+    len: u64,
+    indexed: bool,
+    heads: FlatTable[u64, Bucket],
+    forward: ChunkSeq[u64],
+    backward: ChunkSeq[u64]
+}
+fn key(sort: u64, symbol: u64, arity: u64) -> u64 {
+    wrapping_mul(sort, SORT_MIX) ^ wrapping_mul(symbol, SYMBOL_MIX) ^ arity
+}
+fn arity_at(in offsets: ChunkSeq[u64], i: u64) -> u64 {
+    wrapping_sub(at(in offsets, wrapping_add(i, 1)), at(in offsets, i))
+}
+fn pattern_key(in s: Schema, i: u64) -> u64 {
+    key(at(in s.sorts, i), at(in s.symbols, i), arity_at(in s.offsets, i))
+}
+fn empty_index(len: u64, indexed: bool) -> GroundIndex {
+    GroundIndex {
+        len: len,
+        indexed: indexed,
+        heads: flat_table_new[u64, Bucket](),
+        forward: ChunkSeq::new[u64](),
+        backward: ChunkSeq::new[u64]()
+    }
+}
+fn ground_index(in t: Terms, in sorts: ChunkSeq[u64]) -> GroundIndex {
+    let mut index = empty_index(sorts.len(), sorts.len() <= MAX_INDEXED_TERMS);
+    if !index.indexed {
+        return index;
+    }
+    for i in 0..sorts.len() {
+        let head = key(at(in sorts, i), at(in t.symbols, i), arity_at(in t.offsets, i));
+        index.forward.push(NO_TERM);
+        let first = match index.heads.get(head) {
+            Option::Some(b) => {
+                let ok = index.forward.try_set(b.last, i);
+                index.backward.push(b.last);
+                b.first
+            },
+            Option::None => {
+                index.backward.push(NO_TERM);
+                i
+            },
+        };
+        let old = index.heads.insert(head, Bucket { first: first, last: i });
+    }
+    index
+}
+fn first_term(in index: GroundIndex, head: u64, reverse: bool) -> u64 {
+    if !index.indexed {
+        return if reverse {
+            wrapping_sub(index.len, 1)
+        } else {
+            0
+        };
+    }
+    match index.heads.get(head) {
+        Option::Some(b) => if reverse { b.last } else { b.first },
+        Option::None => NO_TERM,
+    }
+}
+fn next_term(in index: GroundIndex, at: u64, reverse: bool) -> u64 {
+    if !index.indexed {
+        let next = if reverse {
+            wrapping_sub(at, 1)
+        } else {
+            wrapping_add(at, 1)
+        };
+        return if next < index.len { next } else { NO_TERM };
+    }
+    if reverse {
+        index.backward.try_get(at).unwrap_or(NO_TERM)
+    } else {
+        index.forward.try_get(at).unwrap_or(NO_TERM)
+    }
+}
 pub struct Witness {
     pub instances: ChunkSeq[Instance],
     pub proof: Refutation
@@ -33,6 +118,7 @@ fn ground_image(
     in t: Terms,
     in sorts: ChunkSeq[u64],
     in s: Schema,
+    in index: GroundIndex,
     ground: u64,
     inout remaining: u64
 ) -> Option[ChunkSeq[u64]] {
@@ -93,7 +179,10 @@ fn ground_image(
         if p < s.variables {
             return Option::None;
         }
-        for g in 0..sorts.len() {
+        let mut candidate = first_term(in index, pattern_key(in s, p), false);
+        while candidate != NO_TERM {
+            let g = candidate;
+            candidate = next_term(in index, g, false);
             if !spend(inout remaining) {
                 return Option::None;
             }
@@ -189,6 +278,7 @@ fn add_instances(
     in sorts: ChunkSeq[u64],
     in axioms: ChunkSeq[Schema],
     in model: ChunkSeq[u64],
+    in index: GroundIndex,
     inout remaining: u64,
     inout session: Session,
     inout instances: ChunkSeq[Instance],
@@ -201,12 +291,24 @@ fn add_instances(
         let i = ordered_index(k, axioms.len(), reverse);
         match axioms.try_get(i) {
             Option::Some(s) => {
-                for j in 0..sorts.len() {
+                if !spend(inout remaining) {
+                    return instances.len() > start;
+                }
+                let mut candidate = first_term(in index, pattern_key(in s, s.trigger), reverse);
+                while candidate != NO_TERM {
                     if !spend(inout remaining) {
                         return instances.len() > start;
                     }
-                    let g = ordered_index(j, sorts.len(), reverse);
-                    let image = match ground_image(in t, in sorts, in s, g, inout remaining) {
+                    let g = candidate;
+                    candidate = next_term(in index, g, reverse);
+                    let image = match ground_image(
+                        in t,
+                        in sorts,
+                        in s,
+                        in index,
+                        g,
+                        inout remaining
+                    ) {
                         Option::Some(v) => v,
                         Option::None => continue,
                     };
@@ -305,6 +407,7 @@ pub fn refute_scheduled(
         Option::None => return Option::None,
     };
     let mut instances = ChunkSeq::new[Instance]();
+    let mut index = empty_index(0, false);
     let mut remaining = match_budget;
     loop {
         let r#out = solve(inout session, search_budget);
@@ -324,21 +427,30 @@ pub fn refute_scheduled(
             }
             return Option::Some(Witness { instances: instances, proof: proof });
         }
-        if r#out.status != SAT || instance_limit <= instances.len() {
+        if r#out.status != SAT
+            || instance_limit <= instances.len()
+            || axioms.len() == 0
+            || remaining == 0
+        {
             return Option::None;
         }
-        if !add_instances(
+        if instances.len() == 0 {
+            index = ground_index(in t, in sorts);
+        }
+        let applied = add_instances(
             in t,
             in sorts,
             in axioms,
             in r#out.model,
+            in index,
             inout remaining,
             inout session,
             inout instances,
             instance_limit,
             batch_size,
             reverse
-        ) {
+        );
+        if !applied {
             return Option::None;
         }
     }
@@ -379,6 +491,43 @@ test {
             left: one(1),
             right: one(0),
             trigger: 1
+        }
+    }
+    fn test_application_bucket_skips_unrelated_terms() -> bool {
+        let mut t = terms();
+        let mut sorts = two(1, 1);
+        for i in 0..100 {
+            t.symbols.push(20);
+            t.offsets.push(1);
+            sorts.push(if i % 2 == 0 { 2 } else { 1 });
+        }
+        let mut axioms = ChunkSeq::new[Schema]();
+        axioms.push(universal());
+        let input = one(3);
+        let ends = two(0, 1);
+        for reverse in 0..2 {
+            let witness = refute_scheduled(
+                in input,
+                in ends,
+                in t,
+                in sorts,
+                in axioms,
+                1,
+                16,
+                128,
+                1,
+                reverse != 0
+            );
+            match witness {
+                Option::Some(v) => if v.instances.len() != 1 {
+                    return false;
+                },
+                Option::None => return false,
+            }
+        }
+        match refute(in input, in ends, in t, in sorts, in axioms, 1, 0, 128) {
+            Option::Some(_) => false,
+            Option::None => true,
         }
     }
     fn test_checked_trigger_refutes_negated_instance() -> bool {
