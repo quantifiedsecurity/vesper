@@ -5133,7 +5133,8 @@ fn recovery_gate_speed() {
 /// Programs whose headers reach each part of `SemanticHeaders`: generics,
 /// effects and their operations, function and row types, field modes,
 /// traits (unsupported), and sources that fail to check.
-const SIGNATURE_PROGRAMS: [&str; 10] = [
+const SIGNATURE_PROGRAMS: [&str; 11] = [
+    "tiled(8) copy struct Pair { hot x: u64, hot y: u64 } fn step(p.{x,inout y}:Pair){} @fip fn id(x:i64)->i64{x}",
     "fn main() -> u64 { 1 }",
     "struct Pair[T] { left: T, right: T }\nfn swap[T](sink p: Pair[T]) -> Pair[T] { Pair { left: p.right, right: p.left } }",
     "linear struct Tx { slot: u64 }\nenum Shape { Dot, Square(u64), Rect { w: u64, h: u64 } }\nfn area(s: Shape) -> u64 { match s { Shape::Dot => 0, Shape::Square(n) => n, Shape::Rect { w, h } => w } }",

@@ -150,6 +150,15 @@ fn typed_headers_preserve_semantic_names_passes_selectors_modes_and_effects() {
             "copy struct Record{body:u64,span:bool}",
         ),
         ("copy struct Token{}", "affine struct Token{}"),
+        (
+            "tiled(16) copy struct P{hot x:u64}",
+            "tiled(8) copy struct P{hot x:u64}",
+        ),
+        ("fn id(x:i64)->i64{x}", "@fip fn id(x:i64)->i64{x}"),
+        (
+            "copy struct Pair{x:u64,y:u64} fn step(p.{inout x,y}:Pair){}",
+            "copy struct Pair{x:u64,y:u64} fn step(p.{x,inout y}:Pair){}",
+        ),
         ("fn use_value(in x:u64){}", "fn use_value(sink x:u64){}"),
         (
             "copy struct Pair{a:u64,b:u64} fn update(inout p.{a}:Pair){p.a=1;}",

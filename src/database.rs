@@ -136,7 +136,7 @@ pub fn guarded_analysis(db: &dyn salsa::Database, file: SourceFile) -> AnalysisS
 /// The semantic signature schema is deliberately separate from ABI/cache
 /// certificates. Completeness applies only to the supported headers described
 /// here, never to generated code, current ownership, positions, or body proofs.
-pub const SIGNATURE_SCHEMA: &str = "vesper.editor.checked-signature/1";
+pub const SIGNATURE_SCHEMA: &str = "vesper.editor.checked-signature/2";
 pub const MAX_SIGNATURE_BYTES: usize = 1024 * 1024;
 const MAX_HEADER_DECLARATIONS: usize = 4096;
 
@@ -243,11 +243,13 @@ struct ParameterHeader<'a> {
     name: &'a str,
     pass: ast::Pass,
     projections: &'a [Vec<String>],
+    projection_passes: Vec<ast::Pass>,
     ty: &'a ast::Type,
 }
 #[derive(Serialize)]
 struct FunctionHeader<'a> {
     name: &'a str,
+    fip: bool,
     generics: &'a [ast::Generic],
     parameters: Vec<ParameterHeader<'a>>,
     declared_result: &'a ast::Type,
@@ -258,6 +260,7 @@ impl<'a> From<&'a ast::Function> for FunctionHeader<'a> {
     fn from(function: &'a ast::Function) -> Self {
         Self {
             name: &function.name,
+            fip: function.fip,
             generics: &function.generics,
             parameters: function
                 .params
@@ -266,6 +269,9 @@ impl<'a> From<&'a ast::Function> for FunctionHeader<'a> {
                     name: &p.name,
                     pass: p.pass,
                     projections: &p.projections,
+                    projection_passes: (0..p.projections.len())
+                        .map(|i| p.projection_pass(i))
+                        .collect(),
                     ty: &p.ty,
                 })
                 .collect(),
@@ -282,6 +288,7 @@ struct AdtHeader<'a> {
     generics: &'a [ast::Generic],
     variants: &'a [ast::Variant],
     is_enum: bool,
+    tile_width: Option<u32>,
 }
 #[derive(Serialize)]
 struct EffectHeader<'a> {
@@ -376,6 +383,7 @@ fn extract_signature(checked: &CheckedSource) -> Result<(Vec<u8>, Vec<String>), 
                         generics: &a.generics,
                         variants: &a.variants,
                         is_enum: a.is_enum,
+                        tile_width: a.tile_width,
                     },
                 )
             })
@@ -658,6 +666,7 @@ impl SignatureWords {
     fn function(&mut self, key: &str, f: &ast::Function) {
         self.text(key);
         self.text(&f.name);
+        self.flag(f.fip);
         self.generics(&f.generics);
         self.word(f.params.len() as u64);
         for p in &f.params {
@@ -667,6 +676,9 @@ impl SignatureWords {
             for projection in &p.projections {
                 self.word(projection.len() as u64);
                 projection.iter().for_each(|s| self.text(s));
+            }
+            for i in 0..p.projections.len() {
+                self.pass(p.projection_pass(i));
             }
             self.ty(&p.ty);
         }
@@ -742,6 +754,10 @@ pub fn signature_words(checked: Option<&CheckedSource>, port_digest: bool, round
                 w.flag(v.named);
             }
             w.flag(a.is_enum);
+            w.flag(a.tile_width.is_some());
+            if let Some(width) = a.tile_width {
+                w.word(u64::from(width));
+            }
         }
     });
     w.section(|w| {
