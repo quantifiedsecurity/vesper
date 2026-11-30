@@ -20,14 +20,23 @@
 //! `//:vesper-port-builder.wasm`), the wasmtime CLI ([`stage2::wasmtime`])
 //! and [`vesper_port_harness::COMPILER_ENV`] (the Rust compiler). Bazel
 //! passes all three. Without the builder or the compiler, the test says so
-//! and passes, unless it runs under Bazel. `STAGE2_BUILDER_PORTS` limits it
-//! to a comma-separated list of library names.
+//! and passes, unless it runs under Bazel. [`ONLY_ENV`] (`VESPER_PORT_ONLY`,
+//! or the older `STAGE2_BUILDER_PORTS`) limits it to a comma-separated list
+//! of library names.
+//!
+//! To fit a ~15 GB container, each library's scratch directory is deleted as
+//! soon as it is compared, and the Rust compiler's three outputs are cached
+//! ([`CACHE_ENV`], by default `target/stage2-builder-reference`; off under
+//! Bazel) under a key of the compiler binary, every file under `packages/`,
+//! the input and the build flags, so a rerun only builds with the Stage 2
+//! builder.
 #[allow(dead_code)]
 #[path = "../../../tests/self_host_codegen_export/ports.rs"]
 mod ports;
 
 use ports::{PORTS, Port, port_input};
 use std::collections::BTreeMap;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use vesper_port_harness::stage2;
@@ -36,6 +45,21 @@ use vesper_port_harness::stage2;
 const MIN_EXPORTS: usize = 86;
 /// Libraries whose object must be identical.
 const MIN_OBJECTS: usize = 5;
+/// Limits the run to a comma-separated list of library names.
+const ONLY_ENV: &str = "VESPER_PORT_ONLY";
+/// The older name of [`ONLY_ENV`].
+const ONLY_ENV_LEGACY: &str = "STAGE2_BUILDER_PORTS";
+/// A directory for the Rust compiler's cached outputs; `off` disables it.
+const CACHE_ENV: &str = "VESPER_PORT_REFERENCE_CACHE";
+const CACHE_OFF: &str = "off";
+/// The cache directory under the repository when [`CACHE_ENV`] is unset.
+const CACHE_DEFAULT: &str = "target/stage2-builder-reference";
+/// The tree every package a port depends on lives in.
+const PACKAGES_DIR: &str = "packages";
+/// The tree holding the other crates' Vesper packages.
+const CRATES_DIR: &str = "crates";
+/// The extensions of a package's inputs under [`CRATES_DIR`].
+const SOURCE_EXTENSIONS: &[&str] = &["ves", "toml", "vsys"];
 /// The `.vsys` target every library is built for (an explicit triple with
 /// no extra CPU features, so objects do not depend on the machine).
 const TRIPLE: &str = "x86_64-unknown-linux-gnu";
@@ -116,10 +140,83 @@ fn all_ports(repo: &Path) -> Vec<Port> {
 }
 
 fn selected(library: &str) -> bool {
-    match std::env::var("STAGE2_BUILDER_PORTS") {
-        Ok(list) if !list.is_empty() => list.split(',').any(|l| l.trim() == library),
-        _ => true,
+    for name in [ONLY_ENV, ONLY_ENV_LEGACY] {
+        if let Ok(list) = std::env::var(name)
+            && !list.is_empty()
+        {
+            return list.split(',').any(|l| l.trim() == library);
+        }
     }
+    true
+}
+
+/// Where the Rust compiler's outputs are cached, if they are.
+fn cache_dir(repo: &Path) -> Option<PathBuf> {
+    match std::env::var_os(CACHE_ENV) {
+        Some(v) if v == CACHE_OFF => None,
+        Some(v) if !v.is_empty() => Some(PathBuf::from(v)),
+        _ if bazel() => None,
+        _ => Some(repo.join(CACHE_DEFAULT)),
+    }
+}
+
+/// Feeds a file's name and bytes, or a directory's files in name order,
+/// to `hasher`. With `only`, files whose extension is not listed are skipped.
+fn hash_tree(hasher: &mut blake3::Hasher, path: &Path, only: Option<&[&str]>) {
+    if path.is_dir() {
+        let mut entries: Vec<_> = std::fs::read_dir(path)
+            .map(|d| d.filter_map(|e| e.ok()).map(|e| e.path()).collect())
+            .unwrap_or_default();
+        entries.sort();
+        for entry in entries {
+            hasher.update(entry.file_name().unwrap_or_default().as_encoded_bytes());
+            hash_tree(hasher, &entry, only);
+        }
+    } else if only.is_some_and(|exts| {
+        !exts
+            .iter()
+            .any(|e| path.extension().is_some_and(|x| x == *e))
+    }) {
+    } else if let Ok(mut file) = std::fs::File::open(path) {
+        let mut chunk = vec![0u8; HASH_CHUNK];
+        while let Ok(n) = file.read(&mut chunk) {
+            if n == 0 {
+                break;
+            }
+            hasher.update(&chunk[..n]);
+        }
+    }
+}
+
+/// Bytes read per step when hashing a file.
+const HASH_CHUNK: usize = 1 << 20;
+
+/// Copies `from` into a temporary directory next to `entry`'s, then renames
+/// it into place, so a copy cut short (a full disk) never leaves a partial
+/// entry that a later run would take for a hit.
+fn publish_cache(from: &Outputs, entry: &Outputs, library: &str) -> std::io::Result<()> {
+    let final_dir = entry.object.parent().unwrap();
+    let temp = final_dir.with_extension(format!("tmp{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&temp);
+    let result = std::fs::create_dir_all(&temp)
+        .and_then(|()| copy_outputs(from, &Outputs::under(&temp, library)))
+        .and_then(|()| std::fs::rename(&temp, final_dir));
+    if result.is_err() {
+        let _ = std::fs::remove_dir_all(&temp);
+    }
+    result
+}
+
+/// Copies the three outputs of `from` to `to` (both under a library).
+fn copy_outputs(from: &Outputs, to: &Outputs) -> std::io::Result<()> {
+    for (a, b) in [
+        (&from.object, &to.object),
+        (&from.interface, &to.interface),
+        (&from.binding, &to.binding),
+    ] {
+        std::fs::copy(a, b)?;
+    }
+    Ok(())
 }
 
 fn bazel() -> bool {
@@ -245,6 +342,16 @@ fn stage2_port_builder_matches_rust() {
     let _ = std::fs::remove_dir_all(&scratch);
     let (mut interface, mut binding, mut object) =
         (Tally::default(), Tally::default(), Tally::default());
+    let cache = cache_dir(&repo);
+    // The part of the cache key every library shares.
+    let shared_key = cache.as_ref().map(|_| {
+        let mut hasher = blake3::Hasher::new();
+        hash_tree(&mut hasher, &compiler, None);
+        hash_tree(&mut hasher, &repo.join(PACKAGES_DIR), None);
+        // A port's dependencies can live in other crates' Vesper sources.
+        hash_tree(&mut hasher, &repo.join(CRATES_DIR), Some(SOURCE_EXTENSIONS));
+        hasher
+    });
     let all = all_ports(&repo);
     let ports: Vec<&Port> = all.iter().filter(|p| selected(p.1)).collect();
     // Each declined object's first error line, so each refusal can go to
@@ -261,8 +368,28 @@ fn stage2_port_builder_matches_rust() {
         for d in [dir.join("rust"), dir.join("stage2")] {
             std::fs::create_dir_all(d).unwrap();
         }
-        rust_build(&compiler, port, &input, &rust)
-            .unwrap_or_else(|e| panic!("{library}: the Rust compiler failed: {e}"));
+        let cached = cache
+            .as_ref()
+            .zip(shared_key.as_ref())
+            .map(|(root, shared)| {
+                let mut hasher = shared.clone();
+                hasher.update(library.as_bytes());
+                hasher.update(TRIPLE.as_bytes());
+                hasher.update(rust_types.unwrap_or("").as_bytes());
+                hash_tree(&mut hasher, &input, None);
+                Outputs::under(&root.join(hasher.finalize().to_hex().as_str()), library)
+            });
+        let hit = cached
+            .as_ref()
+            .is_some_and(|c| copy_outputs(c, &rust).is_ok());
+        if !hit {
+            rust_build(&compiler, port, &input, &rust)
+                .unwrap_or_else(|e| panic!("{library}: the Rust compiler failed: {e}"));
+            if let Some(c) = &cached {
+                // A cache that cannot be written only costs a rebuild.
+                let _ = publish_cache(&rust, c, library);
+            }
+        }
         let request = stage2::Request {
             builder: &builder,
             wasmtime: &wasmtime,
@@ -303,6 +430,8 @@ fn stage2_port_builder_matches_rust() {
                 refusals.push((library, first.to_string()));
             }
         }
+        // Free this library's scratch (inputs, requests, outputs) now.
+        let _ = std::fs::remove_dir_all(&dir);
     }
     let _ = std::fs::remove_dir_all(&scratch);
     interface.report("interfaces", ports.len());
