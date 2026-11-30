@@ -1425,6 +1425,7 @@ unsafe extern "C" {
     fn vesper_silicon_fabric_vs_csr_write(f: *mut u64, hart: i64, isel: i64, v: i64, fail: *mut u64) -> i64;
     fn vesper_silicon_fabric_vstopei(f: *mut u64, hart: i64, fail: *mut u64) -> i64;
     fn vesper_silicon_fabric_write32(f: *mut u64, addr: i64, v: i64, fail: *mut u64) -> i64;
+    fn vesper_silicon_hazard_check(regs: *mut u64, fields: *mut u64, ops: *mut u64) -> i64;
     fn vesper_silicon_imsic_asserted(f: *mut u64) -> i64;
     fn vesper_silicon_imsic_claim(f: *mut u64) -> i64;
     fn vesper_silicon_imsic_clone(result: *mut u64, f: *mut u64) -> i64;
@@ -2196,6 +2197,15 @@ pub fn fabric_write32(f: &mut Fabric, addr: u64, v: u64) -> Result<(), IntcFault
         1 => Err(<IntcFault as Abi>::get(&fail[1..])),
         status => panic!("invalid failure status {status} from vesper_silicon_fabric_write32"),
     }
+}
+
+/// Calls `hazard_check` of the Vesper library `silicon` (`vesper_silicon_hazard_check`).
+pub fn hazard_check(regs: &[u64], fields: &[u64], ops: &[u64]) -> Vec<u64> {
+    // SAFETY: `vesper_silicon_hazard_check` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(regs, |view_regs| vesper_port_abi::with_slice(fields, |view_fields| vesper_port_abi::with_slice(ops, |view_ops| unsafe { vesper_silicon_hazard_check(view_regs, view_fields, view_ops) })));
+    unsafe { vesper_port_abi::seq_take::<u64>(RUNTIME, raw as u64) }
 }
 
 /// Calls `imsic_asserted` of the Vesper library `silicon` (`vesper_silicon_imsic_asserted`).

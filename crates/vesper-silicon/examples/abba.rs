@@ -22,6 +22,8 @@
 //!   every source configured, then 256 rounds of wire changes and claims.
 //! - `imsic`: a 2,047-identity IMSIC file: every identity enabled, then
 //!   256 rounds of MSIs and claims.
+//! - `hazard-ops`: `check_ops` over a 256-operation trace of reads, consumes,
+//!   writes and modifies of the vendor RP2040 registers.
 
 use std::time::Instant;
 use vesper_bench::{PairedSample, analyze_pairs};
@@ -29,15 +31,23 @@ use vesper_bench::{PairedSample, analyze_pairs};
 const JH7110: &[u8] = include_bytes!("../fixtures/dtb/jh7110-starfive-visionfive-2-v1.3b.dtb");
 const IMSIC: &[u8] = include_bytes!("../fixtures/dtb/qemu-riscv64-virt-aplic-imsic.dtb");
 const UART: &str = "/soc/serial@10000000";
+const RP2040: &str = include_str!("../fixtures/rp2040/RP2040.svd");
+/// Operations in one `hazard-ops` trace.
+const HAZARD_OPS: usize = 256;
+/// Operand values are 32-bit words.
+const LOW_WORD: u64 = 0xffff_ffff;
 
 macro_rules! workloads {
     ($m:ident, $s:ident) => {
         mod $m {
-            use super::{IMSIC, JH7110, UART};
+            use super::{HAZARD_OPS, IMSIC, JH7110, LOW_WORD, RP2040, UART};
+            use std::sync::OnceLock;
             use $s::aia::{AplicDomain, ISEL_EIE0, ImsicFile};
             use $s::dtb::{DeviceTree, MemRange, Platform};
+            use $s::hazard::{MmioOp, check_ops};
             use $s::intc::{Ctl, Privilege, RiscvIntc};
             use $s::ledger::Ledger;
+            use $s::svd::DeviceModel;
 
             pub fn dtb_parse(_: u64) -> u64 {
                 let t = DeviceTree::parse(JH7110).unwrap();
@@ -101,6 +111,43 @@ macro_rules! workloads {
                 acc
             }
 
+            pub fn hazard_ops(seed: u64) -> u64 {
+                static MODEL: OnceLock<(DeviceModel, Vec<String>)> = OnceLock::new();
+                let (model, paths) = MODEL.get_or_init(|| {
+                    let m = DeviceModel::from_svd(RP2040).unwrap();
+                    let paths = m
+                        .peripherals
+                        .iter()
+                        .flat_map(|p| p.registers.iter().map(|r| r.path.clone()))
+                        .collect();
+                    (m, paths)
+                });
+                let mut x = seed | 1;
+                let mut ops = Vec::with_capacity(HAZARD_OPS);
+                for _ in 0..HAZARD_OPS {
+                    x ^= x << 13;
+                    x ^= x >> 7;
+                    x ^= x << 17;
+                    let reg = paths[(x >> 8) as usize % paths.len()].clone();
+                    let (a, b) = (x >> 20, x >> 11);
+                    ops.push(match x & 3 {
+                        0 => MmioOp::Read { reg },
+                        1 => MmioOp::Consume { reg },
+                        2 => MmioOp::Write {
+                            reg,
+                            value: a & LOW_WORD,
+                        },
+                        _ => MmioOp::Modify {
+                            reg,
+                            clear: a & LOW_WORD,
+                            set: b & LOW_WORD,
+                        },
+                    });
+                }
+                let f = check_ops(model, "drv", &ops);
+                f.len() as u64 + f.iter().map(|f| f.message.len() as u64).sum::<u64>()
+            }
+
             pub fn imsic(seed: u64) -> u64 {
                 let mut f = ImsicFile::new(2047).unwrap();
                 f.csr_write(0x70, 1).unwrap();
@@ -131,7 +178,7 @@ workloads!(port_build, vesper_silicon);
 
 type Work = fn(u64) -> u64;
 
-const WORKLOADS: [(&str, Work, Work); 5] = [
+const WORKLOADS: [(&str, Work, Work); 6] = [
     ("dtb-parse", rust_build::dtb_parse, port_build::dtb_parse),
     (
         "dtb-platform",
@@ -145,6 +192,7 @@ const WORKLOADS: [(&str, Work, Work); 5] = [
         port_build::aplic_direct,
     ),
     ("imsic", rust_build::imsic, port_build::imsic),
+    ("hazard-ops", rust_build::hazard_ops, port_build::hazard_ops),
 ];
 
 /// Total nanoseconds for `ops` timed runs after `ops / 4` warm-up ones.

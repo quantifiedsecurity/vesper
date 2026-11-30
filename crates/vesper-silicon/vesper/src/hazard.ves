@@ -1,0 +1,261 @@
+// Module hazard of @vesper/silicon (see lib.ves): the register-operation
+// trace checker of `hazard::check_ops` in src/hazard.rs.
+//
+// The Rust wrapper (src/hazard/port.rs) flattens the device model into word
+// tables and resolves each operation's `PERIPHERAL.REGISTER` path to a
+// register index, then formats the findings this module returns. All of the
+// decisions are made here, in the Rust build's order.
+//
+// Tables (all u64 words):
+// - registers, `REG_STRIDE` words each: size in bits, first field, field
+//   count. An unknown path is the index `unknown_register()`.
+// - fields, `FIELD_STRIDE` words each: bit offset, width, access code (the
+//   `FieldAccess` variant index of src/svd.rs).
+// - operations, `OP_STRIDE` words each: kind, register index, then `a` and
+//   `b` (Write: a = value; Modify: a = clear, b = set).
+// - findings, `FINDING_STRIDE` words each: operation index, rule, detail
+//   (the number of the check inside the rule) and the mask it names.
+
+const REG_STRIDE: u64 = 3;
+const FIELD_STRIDE: u64 = 3;
+const OP_STRIDE: u64 = 4;
+const FINDING_STRIDE: u64 = 4;
+
+// Operation kinds (the MmioOp variants).
+const OP_READ: u64 = 0;
+const OP_CONSUME: u64 = 1;
+const OP_WRITE: u64 = 2;
+const OP_MODIFY: u64 = 3;
+
+// Access codes (the FieldAccess variants).
+const ACCESS_READ_ONLY: u64 = 1;
+const ACCESS_WRITE_ONLY: u64 = 2;
+const ACCESS_WRITE_1_TO_CLEAR: u64 = 3;
+const ACCESS_READ_TO_CLEAR: u64 = 4;
+const ACCESS_WRITE_1_TO_TOGGLE: u64 = 6;
+const ACCESS_WRITE_0_TO_CLEAR: u64 = 7;
+const ACCESS_READ_SIDE_EFFECT: u64 = 8;
+const ACCESS_READ_SIDE_EFFECT_WRITE: u64 = 9;
+
+// Rule codes of a finding.
+const RULE_UNKNOWN: u64 = 0;
+const RULE_RMW_W1C: u64 = 1;
+const RULE_RC_READ: u64 = 2;
+const RULE_WRITE_RO: u64 = 3;
+const RULE_READ_WO: u64 = 4;
+const RULE_RANGE: u64 = 5;
+
+// Detail codes: RULE_WRITE_RO and RULE_RANGE each have more than one check.
+const DETAIL_NONE: u64 = 0;
+const DETAIL_WRITE_REGISTER: u64 = 1;
+const DETAIL_WRITE_BITS: u64 = 2;
+const DETAIL_MODIFY_BITS: u64 = 3;
+const DETAIL_RANGE_VALUE: u64 = 4;
+const DETAIL_RANGE_MASK: u64 = 5;
+
+// What `any_field` looks for.
+const QUERY_WRITABLE: u64 = 0;
+const QUERY_RMW_HAZARD: u64 = 1;
+const QUERY_CONSUMING_READ: u64 = 2;
+
+const WORD_BITS: u64 = 64;
+
+fn unknown_register() -> u64 {
+    18446744073709551615
+}
+
+fn word(in s: Slice[u64], i: u64) -> u64 {
+    match s.try_get(i) {
+        Option::Some(v) => v,
+        Option::None => 0,
+    }
+}
+
+fn writable(access: u64) -> bool {
+    access != ACCESS_READ_ONLY
+        && access != ACCESS_READ_TO_CLEAR
+        && access != ACCESS_READ_SIDE_EFFECT
+}
+
+fn consuming_read(access: u64) -> bool {
+    access == ACCESS_READ_TO_CLEAR
+        || access == ACCESS_READ_SIDE_EFFECT
+        || access == ACCESS_READ_SIDE_EFFECT_WRITE
+}
+
+fn rmw_hazard(access: u64) -> bool {
+    access == ACCESS_WRITE_1_TO_CLEAR
+        || access == ACCESS_WRITE_1_TO_TOGGLE
+        || access == ACCESS_WRITE_0_TO_CLEAR
+}
+
+// FieldModel::mask of the field `f` (an index into the field table).
+fn field_mask(in fields: Slice[u64], f: u64) -> u64 {
+    let at = wrapping_mul(f, FIELD_STRIDE);
+    let offset = word(in fields, at);
+    let width = word(in fields, wrapping_add(at, QUERY_RMW_HAZARD));
+    let ones = if width >= WORD_BITS {
+        18446744073709551615
+    } else {
+        wrapping_sub(wrapping_shl_u64(1, wrapping_u32(width)), 1)
+    };
+    wrapping_shl_u64(ones, wrapping_u32(offset))
+}
+
+fn field_access(in fields: Slice[u64], f: u64) -> u64 {
+    word(in fields, wrapping_add(wrapping_mul(f, FIELD_STRIDE), 2))
+}
+
+// RegisterModel::width_mask of the register at word `at`.
+fn width_mask(in regs: Slice[u64], at: u64) -> u64 {
+    let size = word(in regs, at);
+    if size >= WORD_BITS {
+        18446744073709551615
+    } else {
+        wrapping_sub(wrapping_shl_u64(1, wrapping_u32(size)), 1)
+    }
+}
+
+// RegisterModel::mask_where over the fields of the register at `at`, for
+// the fields that are not writable.
+fn ro_mask(in regs: Slice[u64], in fields: Slice[u64], at: u64) -> u64 {
+    let first = word(in regs, wrapping_add(at, QUERY_RMW_HAZARD));
+    let count = word(in regs, wrapping_add(at, QUERY_CONSUMING_READ));
+    let mut mask: u64 = 0;
+    for i in 0..count {
+        let f = wrapping_add(first, i);
+        if !writable(field_access(in fields, f)) {
+            mask = mask | field_mask(in fields, f);
+        }
+    }
+    mask
+}
+
+fn any_field(in regs: Slice[u64], in fields: Slice[u64], at: u64, kind: u64) -> bool {
+    let first = word(in regs, wrapping_add(at, QUERY_RMW_HAZARD));
+    let count = word(in regs, wrapping_add(at, QUERY_CONSUMING_READ));
+    for i in 0..count {
+        let access = field_access(in fields, wrapping_add(first, i));
+        if kind == QUERY_WRITABLE && writable(access) {
+            return true;
+        }
+        if kind == QUERY_RMW_HAZARD && rmw_hazard(access) {
+            return true;
+        }
+        if kind == QUERY_CONSUMING_READ && consuming_read(access) {
+            return true;
+        }
+    }
+    false
+}
+
+// RegisterModel::class() == WriteOnly: at least one field (no fields reads
+// as ReadOnly) and every field write-only.
+fn is_write_only(in regs: Slice[u64], in fields: Slice[u64], at: u64) -> bool {
+    let first = word(in regs, wrapping_add(at, QUERY_RMW_HAZARD));
+    let count = word(in regs, wrapping_add(at, QUERY_CONSUMING_READ));
+    if count == 0 {
+        return false;
+    }
+    for i in 0..count {
+        if field_access(in fields, wrapping_add(first, i)) != ACCESS_WRITE_ONLY {
+            return false;
+        }
+    }
+    true
+}
+
+fn report(inout acc: ChunkSeq[u64], op: u64, rule: u64, detail: u64, mask: u64) {
+    acc.push(op);
+    acc.push(rule);
+    acc.push(detail);
+    acc.push(mask);
+}
+
+fn read_findings(
+    in regs: Slice[u64],
+    in fields: Slice[u64],
+    at: u64,
+    consume: bool,
+    op: u64,
+    inout acc: ChunkSeq[u64]
+) {
+    if is_write_only(in regs, in fields, at) {
+        report(inout acc, op, RULE_READ_WO, DETAIL_NONE, 0);
+    }
+    if !consume && any_field(in regs, in fields, at, QUERY_CONSUMING_READ) {
+        report(inout acc, op, RULE_RC_READ, DETAIL_NONE, 0);
+    }
+}
+
+fn write_findings(
+    in regs: Slice[u64],
+    in fields: Slice[u64],
+    at: u64,
+    value: u64,
+    op: u64,
+    inout acc: ChunkSeq[u64]
+) {
+    if (value & ~width_mask(in regs, at)) != 0 {
+        report(inout acc, op, RULE_RANGE, DETAIL_RANGE_VALUE, 0);
+    }
+    let ro = ro_mask(in regs, in fields, at);
+    if !any_field(in regs, in fields, at, QUERY_WRITABLE) {
+        report(inout acc, op, RULE_WRITE_RO, DETAIL_WRITE_REGISTER, 0);
+    } else if (value & ro) != 0 {
+        report(inout acc, op, RULE_WRITE_RO, DETAIL_WRITE_BITS, value & ro);
+    }
+}
+
+fn modify_findings(
+    in regs: Slice[u64],
+    in fields: Slice[u64],
+    at: u64,
+    clear: u64,
+    set: u64,
+    op: u64,
+    inout acc: ChunkSeq[u64]
+) {
+    read_findings(in regs, in fields, at, false, op, inout acc);
+    if any_field(in regs, in fields, at, QUERY_RMW_HAZARD) {
+        report(inout acc, op, RULE_RMW_W1C, DETAIL_NONE, 0);
+    }
+    if ((clear | set) & ~width_mask(in regs, at)) != 0 {
+        report(inout acc, op, RULE_RANGE, DETAIL_RANGE_MASK, 0);
+    }
+    if (set & ro_mask(in regs, in fields, at)) != 0 {
+        report(inout acc, op, RULE_WRITE_RO, DETAIL_MODIFY_BITS, 0);
+    }
+}
+
+// check_ops: every finding of the trace `ops`, in operation order.
+pub fn m_check_trace(
+    in regs: Slice[u64],
+    in fields: Slice[u64],
+    in ops: Slice[u64]
+) -> ChunkSeq[u64] {
+    let mut acc: ChunkSeq[u64] = ChunkSeq::new();
+    let n = ops.len() / OP_STRIDE;
+    for i in 0..n {
+        let base = wrapping_mul(i, OP_STRIDE);
+        let kind = word(in ops, base);
+        let reg = word(in ops, wrapping_add(base, 1));
+        let a = word(in ops, wrapping_add(base, 2));
+        let b = word(in ops, wrapping_add(base, 3));
+        if reg == unknown_register() {
+            report(inout acc, i, RULE_UNKNOWN, DETAIL_NONE, 0);
+        } else {
+            let at = wrapping_mul(reg, REG_STRIDE);
+            if kind == OP_READ {
+                read_findings(in regs, in fields, at, false, i, inout acc);
+            } else if kind == OP_CONSUME {
+                read_findings(in regs, in fields, at, true, i, inout acc);
+            } else if kind == OP_WRITE {
+                write_findings(in regs, in fields, at, a, i, inout acc);
+            } else if kind == OP_MODIFY {
+                modify_findings(in regs, in fields, at, a, b, i, inout acc);
+            }
+        }
+    }
+    acc
+}

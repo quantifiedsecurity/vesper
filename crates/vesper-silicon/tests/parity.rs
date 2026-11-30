@@ -819,3 +819,92 @@ fn interrupt_fabrics_match() {
         "only {external} of {riscv} runs delivered"
     );
 }
+
+// -------------------------------------------------------------------- hazard
+
+const SVDS: &[&str] = &[
+    include_str!("../fixtures/vsim32.svd"),
+    include_str!("../fixtures/rp2040/RP2040.svd"),
+];
+/// Random operation traces per device model.
+const HAZARD_TRACES: u64 = 400;
+/// Most operations in one random trace.
+const HAZARD_TRACE_LEN: u64 = 12;
+/// One trace in this many names a register the model does not have.
+const HAZARD_UNKNOWN_ONE_IN: u64 = 16;
+
+/// A value with a mix of wide, narrow and field-shaped bit patterns.
+fn hazard_value(seed: &mut u64, width: u32) -> u64 {
+    let r = rng(seed);
+    match r % 4 {
+        0 => r >> 4,
+        1 => r & (u64::MAX >> (64 - width.min(64))),
+        2 => 1 << ((r >> 8) % u64::from(width.min(63))),
+        _ => u64::MAX,
+    }
+}
+
+#[test]
+fn hazard_traces_match() {
+    let mut seed = 0x5111_c0de_u64;
+    let mut total = 0;
+    for svd in SVDS {
+        let pm = port::svd::DeviceModel::from_svd(svd).unwrap();
+        let rm = rust::svd::DeviceModel::from_svd(svd).unwrap();
+        let paths: Vec<(String, u32)> = pm
+            .peripherals
+            .iter()
+            .flat_map(|p| p.registers.iter())
+            .map(|r| (r.path.clone(), r.size_bits))
+            .collect();
+        for _ in 0..HAZARD_TRACES {
+            let len = 1 + rng(&mut seed) % HAZARD_TRACE_LEN;
+            let mut pops = Vec::new();
+            let mut rops = Vec::new();
+            for _ in 0..len {
+                let (path, bits) = if rng(&mut seed).is_multiple_of(HAZARD_UNKNOWN_ONE_IN) {
+                    ("NOPE.REG".to_string(), 32)
+                } else {
+                    paths[(rng(&mut seed) % paths.len() as u64) as usize].clone()
+                };
+                let (a, b) = (hazard_value(&mut seed, bits), hazard_value(&mut seed, bits));
+                let reg = path.clone();
+                match rng(&mut seed) % 4 {
+                    0 => {
+                        pops.push(port::hazard::MmioOp::Read { reg });
+                        rops.push(rust::hazard::MmioOp::Read { reg: path });
+                    }
+                    1 => {
+                        pops.push(port::hazard::MmioOp::Consume { reg });
+                        rops.push(rust::hazard::MmioOp::Consume { reg: path });
+                    }
+                    2 => {
+                        pops.push(port::hazard::MmioOp::Write { reg, value: a });
+                        rops.push(rust::hazard::MmioOp::Write {
+                            reg: path,
+                            value: a,
+                        });
+                    }
+                    _ => {
+                        pops.push(port::hazard::MmioOp::Modify {
+                            reg,
+                            clear: a,
+                            set: b,
+                        });
+                        rops.push(rust::hazard::MmioOp::Modify {
+                            reg: path,
+                            clear: a,
+                            set: b,
+                        });
+                    }
+                }
+            }
+            let p = port::hazard::check_ops(&pm, "drv", &pops);
+            let r = rust::hazard::check_ops(&rm, "drv", &rops);
+            assert_eq!(format!("{p:?}"), format!("{r:?}"), "trace {rops:?}");
+            total += r.len();
+        }
+    }
+    eprintln!("{total} hazard findings compared");
+    assert!(total > 500, "only {total} findings");
+}

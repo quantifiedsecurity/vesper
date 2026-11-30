@@ -22,6 +22,11 @@ use cranelift_codegen::ir::{Block, BlockArg, Function, InstructionData, Opcode, 
 use crate::VerifierFinding;
 use crate::svd::{DeviceModel, RegisterClass, RegisterModel};
 
+// The port-backed build of check_ops (hazard.ves).
+#[cfg(vesper_port)]
+#[path = "hazard/port.rs"]
+mod port;
+
 pub const RULE_RMW_W1C: &str = "silicon.mmio.rmw_of_write_clear_register";
 pub const RULE_RC_READ: &str = "silicon.mmio.read_to_clear_outside_consume";
 pub const RULE_WRITE_RO: &str = "silicon.mmio.write_to_read_only";
@@ -55,27 +60,54 @@ fn ro_mask(r: &RegisterModel) -> u64 {
     r.mask_where(|a| !a.writable())
 }
 
+fn msg_value_range(r: &RegisterModel, value: u64) -> String {
+    format!("value {value:#x} wider than {}-bit {}", r.size_bits, r.path)
+}
+
+fn msg_write_register(r: &RegisterModel) -> String {
+    format!("write to read-only register {}", r.path)
+}
+
+fn msg_write_bits(r: &RegisterModel, bits: u64) -> String {
+    format!("write sets read-only bits {bits:#x} of {}", r.path)
+}
+
+fn msg_modify_bits(r: &RegisterModel) -> String {
+    format!("modify sets read-only bits of {}", r.path)
+}
+
+fn msg_mask_range(r: &RegisterModel) -> String {
+    format!("mask wider than {}", r.path)
+}
+
+fn msg_read_wo(r: &RegisterModel) -> String {
+    format!("read of write-only register {}", r.path)
+}
+
+fn msg_rc_read(r: &RegisterModel) -> Option<String> {
+    let consuming: Vec<&str> = r
+        .fields
+        .iter()
+        .filter(|f| f.access.consuming_read())
+        .map(|f| f.name.as_str())
+        .collect();
+    (!consuming.is_empty()).then(|| {
+        format!(
+            "plain read of {} whose read has a side effect on field(s) {}; use an explicit consume",
+            r.path,
+            consuming.join(", ")
+        )
+    })
+}
+
 fn write_findings(r: &RegisterModel, value: u64, out: &mut Vec<(&'static str, String)>) {
     if value & !r.width_mask() != 0 {
-        out.push((
-            RULE_RANGE,
-            format!("value {value:#x} wider than {}-bit {}", r.size_bits, r.path),
-        ));
+        out.push((RULE_RANGE, msg_value_range(r, value)));
     }
     if !r.fields.iter().any(|f| f.access.writable()) {
-        out.push((
-            RULE_WRITE_RO,
-            format!("write to read-only register {}", r.path),
-        ));
+        out.push((RULE_WRITE_RO, msg_write_register(r)));
     } else if value & ro_mask(r) != 0 {
-        out.push((
-            RULE_WRITE_RO,
-            format!(
-                "write sets read-only bits {:#x} of {}",
-                value & ro_mask(r),
-                r.path
-            ),
-        ));
+        out.push((RULE_WRITE_RO, msg_write_bits(r, value & ro_mask(r))));
     }
 }
 
@@ -100,33 +132,27 @@ fn rmw_finding(r: &RegisterModel) -> Option<(&'static str, String)> {
 
 fn read_findings(r: &RegisterModel, consume: bool, out: &mut Vec<(&'static str, String)>) {
     if r.class() == RegisterClass::WriteOnly {
-        out.push((
-            RULE_READ_WO,
-            format!("read of write-only register {}", r.path),
-        ));
+        out.push((RULE_READ_WO, msg_read_wo(r)));
     }
-    if !consume {
-        let consuming: Vec<&str> = r
-            .fields
-            .iter()
-            .filter(|f| f.access.consuming_read())
-            .map(|f| f.name.as_str())
-            .collect();
-        if !consuming.is_empty() {
-            out.push((
-                RULE_RC_READ,
-                format!(
-                    "plain read of {} whose read has a side effect on field(s) {}; use an explicit consume",
-                    r.path,
-                    consuming.join(", ")
-                ),
-            ));
-        }
+    if !consume && let Some(message) = msg_rc_read(r) {
+        out.push((RULE_RC_READ, message));
     }
 }
 
 /// Checks a register-operation trace. `inst` in findings is the op index.
 pub fn check_ops(model: &DeviceModel, function: &str, ops: &[MmioOp]) -> Vec<VerifierFinding> {
+    #[cfg(vesper_port)]
+    {
+        port::check_ops(model, function, ops)
+    }
+    #[cfg(not(vesper_port))]
+    {
+        check_ops_rust(model, function, ops)
+    }
+}
+
+#[cfg(not(vesper_port))]
+fn check_ops_rust(model: &DeviceModel, function: &str, ops: &[MmioOp]) -> Vec<VerifierFinding> {
     let mut findings = Vec::new();
     for (i, op) in ops.iter().enumerate() {
         let reg = match op {
@@ -146,13 +172,10 @@ pub fn check_ops(model: &DeviceModel, function: &str, ops: &[MmioOp]) -> Vec<Ver
                     read_findings(r, false, &mut out);
                     out.extend(rmw_finding(r));
                     if (clear | set) & !r.width_mask() != 0 {
-                        out.push((RULE_RANGE, format!("mask wider than {}", r.path)));
+                        out.push((RULE_RANGE, msg_mask_range(r)));
                     }
                     if set & ro_mask(r) != 0 {
-                        out.push((
-                            RULE_WRITE_RO,
-                            format!("modify sets read-only bits of {}", r.path),
-                        ));
+                        out.push((RULE_WRITE_RO, msg_modify_bits(r)));
                     }
                 }
             },
