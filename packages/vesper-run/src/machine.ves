@@ -274,6 +274,12 @@ copy struct Kt {
     below: Fr,
     serial: u64,
     taken: bool,
+    // The serial of the continuation whose snapshot holds this one's clause
+    // frames (captured while that clause ran), or 0 when they are on the stack.
+    host: u64,
+    // The stack depth of the handler when captured: the coordinate of the
+    // frames in the snapshot, which `depth` (kept current) can leave behind.
+    snap_depth: u64,
 }
 
 pub struct M {
@@ -1214,6 +1220,8 @@ fn perform(inout machine: M, effect: u32, op_name: u32, key: u64, label: u64) {
         handler,
         site_fn(in machine, site_word(in machine, add(clause, CL_FN)))
     );
+    // The clause frame names its continuation (`clause_running`).
+    machine.frame.serial = machine.k_serial;
     for j in 0..pat_count {
         let pat = site_word(in machine, add(add(clause, CL_PATS), j));
         if pat != PAT_WILD {
@@ -1310,7 +1318,9 @@ fn kt_at(in machine: M, index: u64) -> Kt {
                 depth: 0,
                 below: fr_zero(),
                 serial: 0,
-                taken: false
+                taken: false,
+                host: 0,
+                snap_depth: 0
             },
     }
 }
@@ -1328,9 +1338,22 @@ fn capture(inout machine: M, found: u64) -> Val {
         if count == 0 || kt_at(in machine, wrapping_sub(count, 1)).depth < found {
             break;
         }
+        // A clause still running (a nested handler's clause performing to
+        // an outer handler) resumes its continuation later.
+        if clause_running(in machine, kt_at(in machine, wrapping_sub(count, 1)).serial) {
+            break;
+        }
         drop_last(inout machine);
     }
     machine.k_serial = inc(machine.k_serial);
+    // The continuations whose clauses run above the handler are in this snapshot.
+    for j in 0..machine.conts.len() {
+        let mut held = kt_at(in machine, j);
+        if held.host == 0 && held.depth >= found {
+            held.host = machine.k_serial;
+            let ok = machine.conts.try_set(j, held);
+        }
+    }
     let below = if found == 0 {
         fr_zero()
     } else {
@@ -1352,7 +1375,9 @@ fn capture(inout machine: M, found: u64) -> Val {
         depth: found,
         below: below,
         serial: machine.k_serial,
-        taken: false
+        taken: false,
+        host: 0,
+        snap_depth: found
     });
     for i in found..machine.stack.len() {
         machine.k_frames.push(stack_at(in machine, i));
@@ -1417,9 +1442,11 @@ fn resume_cont(inout machine: M, cont: Val) {
     }
     // A continuation resumed outside its handler's activation would see
     // other places below it.
-    if k.depth > machine.stack.len()
-        || (k.depth != 0 && !same_frame(stack_at(in machine, wrapping_sub(k.depth, 1)), k.below))
-    {
+    if k.depth > machine.stack.len() {
+        decline(inout machine, "an escaped continuation", NONE32);
+        return;
+    }
+    if k.depth != 0 && !same_frame(stack_at(in machine, wrapping_sub(k.depth, 1)), k.below) {
         decline(inout machine, "an escaped continuation", NONE32);
         return;
     }
@@ -1484,6 +1511,41 @@ fn resume_cont(inout machine: M, cont: Val) {
             env_entry.seg_start = add(env_entry.seg_start, seg_delta);
         }
         machine.env.push(env_entry);
+    }
+    // Continuations captured inside this one's frames (a nested handler's
+    // clause that performed to this handler) have live positions that moved
+    // with them: the stack depth of their handler, the frame below it and the
+    // aliases into the moved arenas. Their snapshots and recorded bases stay
+    // in the coordinates they were captured in, which is what `resume_cont`
+    // relocates from.
+    let depth_delta = wrapping_sub(machine.stack.len(), k.snap_depth);
+    for j in 0..machine.conts.len() {
+        let mut inner = kt_at(in machine, j);
+        if j == index || inner.host != k.serial {
+            continue;
+        }
+        inner.host = 0;
+        let env_stop = if inc(j) == machine.conts.len() {
+            machine.k_env.len()
+        } else {
+            kt_at(in machine, inc(j)).env_start
+        };
+        for e in inner.env_start..env_stop {
+            let mut env_entry = en_at(in machine.k_env, e);
+            if env_entry.cell < inner.cell_base && env_entry.cell >= k.cell_base {
+                env_entry.cell = add(env_entry.cell, cell_delta);
+                let ok = machine.k_env.try_set(e, env_entry);
+            }
+        }
+        inner.depth = add(inner.depth, depth_delta);
+        inner.below.val_base = add(inner.below.val_base, val_delta);
+        inner.below.env_base = add(inner.below.env_base, env_delta);
+        inner.below.cell_base = add(inner.below.cell_base, cell_delta);
+        inner.below.seg_base = add(inner.below.seg_base, seg_delta);
+        if inner.below.kind == FR_HANDLER {
+            inner.below.block = add(inner.below.block, hcap_delta);
+        }
+        let ok = machine.conts.try_set(j, inner);
     }
     for i in k.frame_start..frame_end {
         let mut frame = fr_at(in machine.k_frames, i);
@@ -5398,6 +5460,22 @@ fn ev_provides(in machine: M, ev: Ev, key: u64, effect: u32) -> bool {
         return site_word(in machine, add(ev.site, HS_EFFECT)) == w(effect);
     }
     ev.effect == effect
+}
+
+// Whether the clause of the continuation with serial `serial` is running:
+// its frame (marked with the serial by `perform`) is the current frame or
+// on the stack.
+fn clause_running(in machine: M, serial: u64) -> bool {
+    if machine.frame.kind == FR_IR && machine.frame.serial == serial {
+        return true;
+    }
+    for i in 0..machine.stack.len() {
+        let frame = stack_at(in machine, i);
+        if frame.kind == FR_IR && frame.serial == serial {
+            return true;
+        }
+    }
+    false
 }
 
 // The stack index of the live handler with serial `serial`, or NONE64.

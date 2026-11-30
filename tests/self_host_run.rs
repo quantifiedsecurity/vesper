@@ -284,6 +284,15 @@ const PROGRAMS: &[(&str, &str)] = &[
          d.swap(true, MemoryOrder::SeqCst)), hit, miss) }",
     ),
     (
+        // A nested handler's clause performs to the outer handler, then
+        // resumes its own continuation (three levels, twice).
+        "nested_clause_resumes",
+        "linear effect Ask { fn ask() -> i64; } fn main() -> i64 { handle Ask in { handle Ask in { \
+         handle Ask in { Ask::ask() } with { return v => wrapping_add(v, 1000), \
+         ask(k) => k(Ask::ask()), } } with { return v => wrapping_add(v, 100), \
+         ask(k) => k(Ask::ask()), } } with { return v => v, ask(k) => k(7), } }",
+    ),
+    (
         "aborting_operation",
         "effect Stop { fn stop() -> i64; } fn main() -> i64 { let mut x = 0; \
          let r = handle Stop in { x += 5; Stop::stop(); x += 100; 1 } \
