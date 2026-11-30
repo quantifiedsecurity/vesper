@@ -379,6 +379,7 @@ pub const EXE_LINK_SUFFIX: &str = ".link";
 const LINK_LIBRARY: &str = "lib ";
 const LINK_OBJECT: &str = "obj ";
 const LINK_STATIC: &str = "s";
+const LINK_DYNAMIC: &str = "d";
 
 /// The link plan of the exe builder, with the object paths it names under
 /// [`GUEST_ROOT`] mapped back to `base`.
@@ -389,9 +390,14 @@ fn parse_link_plan(text: &str, base: &Path) -> Result<Vec<ExeLinkInput>, String>
             let (name, mode) = rest
                 .rsplit_once(' ')
                 .ok_or_else(|| format!("malformed link plan line {line:?}"))?;
+            let statically = match mode {
+                LINK_STATIC => true,
+                LINK_DYNAMIC => false,
+                _ => return Err(format!("malformed link plan line {line:?}")),
+            };
             plan.push(ExeLinkInput::Library {
                 name: name.to_string(),
-                statically: mode == LINK_STATIC,
+                statically,
             });
         } else if let Some(path) = line.strip_prefix(LINK_OBJECT) {
             let guest = Path::new(path)
@@ -403,6 +409,15 @@ fn parse_link_plan(text: &str, base: &Path) -> Result<Vec<ExeLinkInput>, String>
         }
     }
     Ok(plan)
+}
+
+/// Missing link sidecars are valid for objects with no recorded link inputs.
+fn read_link_plan(path: &Path, base: &Path) -> Result<Vec<ExeLinkInput>, String> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => parse_link_plan(&text, base).map_err(|e| format!("{}: {e}", path.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) => Err(format!("{}: {e}", path.display())),
+    }
 }
 
 /// Run the exe builder on one package: one run, and when that run traps
@@ -494,9 +509,7 @@ fn run_exe_builder(r: &ExeRequest<'_>, phase: Option<&str>) -> Result<ExeOutcome
     // it leaves it as it was.
     let mut plan_path = r.object.as_os_str().to_owned();
     plan_path.push(EXE_LINK_SUFFIX);
-    if let Ok(plan) = std::fs::read_to_string(&plan_path) {
-        outcome.link = parse_link_plan(&plan, &base)?;
-    }
+    outcome.link = read_link_plan(Path::new(&plan_path), &base)?;
     Ok(outcome)
 }
 
@@ -606,6 +619,38 @@ pub fn build_shipped(
 #[cfg(test)]
 mod link_tests {
     use super::*;
+
+    #[test]
+    fn validates_link_plan_library_modes() {
+        let base = Path::new(".");
+        assert_eq!(
+            parse_link_plan("lib alpha s\nlib beta d\n", base).unwrap(),
+            [
+                ExeLinkInput::Library {
+                    name: "alpha".to_string(),
+                    statically: true,
+                },
+                ExeLinkInput::Library {
+                    name: "beta".to_string(),
+                    statically: false,
+                },
+            ]
+        );
+        assert_eq!(
+            parse_link_plan("lib alpha x\n", base).unwrap_err(),
+            "malformed link plan line \"lib alpha x\""
+        );
+    }
+
+    #[test]
+    fn distinguishes_missing_and_unreadable_link_plans() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("out.o.link");
+        assert!(read_link_plan(&path, dir.path()).unwrap().is_empty());
+        std::fs::write(&path, [0xff]).unwrap();
+        let error = read_link_plan(&path, dir.path()).unwrap_err();
+        assert!(error.starts_with(&format!("{}: ", path.display())));
+    }
 
     const MAIN_C: &str = "int answer(void);\nint main(void) { return answer() == 42 ? 0 : 1; }\n";
     const ANSWER_C: &str = "int answer(void) { return 42; }\n";
