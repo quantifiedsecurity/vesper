@@ -4417,11 +4417,16 @@ impl<'a> Parser<'a> {
             span,
         })
     }
-    /// `Name { field: value, field }` at `{`.
+    /// `Name { field: value, field, ..base }` at `{`.
     fn struct_literal(&mut self, name: String) -> ExprKind {
         self.bump_token();
         let mut fields = vec![];
         while !self.at(K::RBrace) && !self.at(K::Eof) {
+            if self.eat(K::DotDot) {
+                fields.push((STRUCT_BASE.into(), self.expr()));
+                self.eat(K::Comma);
+                break;
+            }
             let start = self.start();
             let field = self.lower();
             let value = if self.eat(K::Colon) {

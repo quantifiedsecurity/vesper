@@ -501,6 +501,8 @@ Arg            ::= GhostMod? PassMode? Expr ;
 PrimaryExpr    ::= Literal | TaggedDelimExpr | LowerIdent | FloatBitPath | '(' ExprList? ')'
                  | ArrayExpr | Block | IfExpr | MatchExpr | RegionExpr
                  | Path ( '{' FieldInitList? '}' )? ;
+FieldInitList  ::= '..' Expr ','?
+                 | LowerIdent ( ':' Expr )? ( ',' FieldInitList? )? ;
 ArrayExpr      ::= '[' ( ExprList | Expr ';' IntLit )? ']' ;   (* [a, b, c] or [x; N] *)
 TaggedDelimExpr ::= TagIdent ( StringLit | '{' SugarToken* '}' ) ;
 TagIdent       ::= LowerIdent ;   (* two leading ASCII letters, adjacent delimiter *)
@@ -631,6 +633,8 @@ Standalone Stage 2 resolves projections in function types and local annotations 
 
 *Named-field pattern rests.* `Packet { header, .. }` binds `header` and supplies a wildcard for each omitted field. Use `Packet { .. }` to test the constructor without naming any fields. For an owned match, a wildcard may discard a copy or affine value and is rejected for a linear field. In a borrowed match, omitted fields remain with the original value. Standalone Stage 2 accepts owned rests when omitted fields are known to be copy. A match arm on an `in` or `inout` parameter or one of its fields can omit other fields when the pattern reads only copy fields.
 
+*Struct updates.* `Foo { updated: v, ..base }` constructs a named struct of the same instantiated type as `base`. It evaluates explicit fields in their written order, then evaluates `base` once. Unmentioned fields come from `base`. Copy fields are copied and owned fields move into the result. A replacement discards the old field, so replacing a linear field is rejected. The base must be the final operand.
+
 *Script entry headers.* A standalone script file (`.ves`) may begin with a UTF-8 byte-order mark (`EF BB BF`), a single shebang at the start of the file or immediately after the mark, and a contiguous block of file-level `//!` inner doc comments. The block may contain one fenced `loom` manifest (#link(<ch-10-6>)[Section 11.6]).
 
 ```ebnf
@@ -658,8 +662,6 @@ A handler with a comma-separated head lists the effects it discharges in that sc
 Extend the integer interval syntax with an exclusive upper bound written `..`. Guards run after a pattern matches and do not establish exhaustiveness. A failed guard continues to the next arm. Or-patterns can be nested and their alternatives must agree on binding names, types and modes. Lower alternatives into a shared guard and body with one set of incoming bindings, preserving first-match order and ownership across failed tests.
 
 The checked `field_shorthand` lint (L0104) changes `{ field: field }` to `{ field }` for a local of the same name. The fix preserves intervening comments by leaving those expressions intact.
-
-In `Foo { updated: v, ..base }`, evaluate the explicit field operands in order, evaluate `base` once and take its remaining fields. Check the disposal of replaced fields, including rejection if a linear field would be discarded.
 
 ==== Names, generics, macros and FFI
 

@@ -620,6 +620,8 @@ pub struct Clause {
 pub const CHECKED_INDEX: &str = "$checked_index";
 /// Unspellable marker for the trailing rest of a named-field pattern.
 pub const PATTERN_REST: &str = "$pattern_rest";
+/// Unspellable final field of a functional struct update.
+pub const STRUCT_BASE: &str = "$struct_base";
 
 /// Mutable element loan used for the in-bounds branch of a checked write.
 pub const CHECKED_INDEX_MUT: &str = "$checked_index_mut";

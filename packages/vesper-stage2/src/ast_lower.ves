@@ -5,9 +5,9 @@ use @vesper/ast::{
     ArgNode, Ast as SurfAst, ClauseNode, EffectNode, ExprNode, Lit as SurfLit, ParamNode, PatNode,
     StmtNode, list_at, list_len, none as ast_none, pat_at, LIT_BYTE_STRING, LIT_WIDE_INT, PAT_RANGE
 };
-use @vesper/check-data::names::{Names, CHECKED_INDEX, CHECKED_INDEX_MUT, PATTERN_REST};
+use @vesper/check-data::names::{Names, CHECKED_INDEX, CHECKED_INDEX_MUT, PATTERN_REST, STRUCT_BASE};
 use @vesper/check-data::types::{EffNode, TyKind, TyMode, Types, Vars, substitute, vars_new};
-use @vesper/check-data::util::{n32, u32_at, w};
+use @vesper/check-data::util::{n32, push_decimal, u32_at, u64_at, w};
 use @vesper/check-data::world::{
     Bounds, Generic, Variant, World, bounds_new, constructor, set_by_symbol
 };
@@ -154,7 +154,7 @@ fn rest_type_copy(
 
 // The wildcard lowering can discard Copy fields. A borrowed match can
 // leave other omitted fields untouched if it only reads Copy fields.
-fn expand_pattern_rests(inout lc: LowerCtx, in world: World) {
+fn expand_pattern_rests(inout lc: LowerCtx) {
     if !contains_pattern_rests(in lc.ir, in lc.names) {
         return;
     }
@@ -167,11 +167,11 @@ fn expand_pattern_rests(inout lc: LowerCtx, in world: World) {
             continue;
         }
         let (qualifier, name) = split_last_colon(inout lc.names, n32(p.a));
-        let ctor = constructor(in world, qualifier, name);
+        let ctor = constructor(in lc.world, qualifier, name);
         if ctor == NONE64 {
             continue;
         }
-        let variant = world.variant(ctor & CONSTRUCTOR_VARIANT_MASK);
+        let variant = lc.world.variant(ctor & CONSTRUCTOR_VARIANT_MASK);
         let fields = w(variant.fc);
         let cost = match checked_mul_u64(fields, p.n) {
             Option::Some(cost) => cost,
@@ -186,7 +186,7 @@ fn expand_pattern_rests(inout lc: LowerCtx, in world: World) {
         let mut valid = true;
         for j in 0..wrapping_sub(p.n, 1) {
             let at = wrapping_add(p.b, wrapping_mul(j, PATTERN_FIELD_WORDS));
-            let field = world.find_field(variant, n32(lc.ir.px(at)));
+            let field = lc.world.find_field(variant, n32(lc.ir.px(at)));
             if field == NONE32 {
                 valid = false;
                 break;
@@ -204,11 +204,11 @@ fn expand_pattern_rests(inout lc: LowerCtx, in world: World) {
         let bounds = bounds_new();
         for j in 0..fields {
             if present.try_get(j).unwrap_or(1) == 0 {
-                let field = world.field(wrapping_add(w(variant.fa), j));
+                let field = lc.world.field(wrapping_add(w(variant.fa), j));
                 if field.modality > COPY_FIELD_FLOOR
                     || !rest_type_copy(
                         in lc.types,
-                        in world,
+                        in lc.world,
                         field.ty,
                         in bounds,
                         0,
@@ -224,7 +224,7 @@ fn expand_pattern_rests(inout lc: LowerCtx, in world: World) {
             if borrowed.try_get(i).unwrap_or(false)
                 && copy_pattern_reads(
                     in lc,
-                    in world,
+                    in lc.world,
                     variant,
                     p.b,
                     rest,
@@ -245,7 +245,7 @@ fn expand_pattern_rests(inout lc: LowerCtx, in world: World) {
         }
         for j in 0..fields {
             if present.try_get(j).unwrap_or(1) == 0 {
-                let field = world.field(wrapping_add(w(variant.fa), j));
+                let field = lc.world.field(wrapping_add(w(variant.fa), j));
                 lc.ir.pxs.push(w(field.name));
                 lc.ir.pxs.push(wildcard);
             }
@@ -305,11 +305,16 @@ const X_CLOSURE: u8 = 21;
 const X_HANDLE: u8 = 22;
 // The surface kind of a field expression (@vesper/ast `ExprNode`).
 const SURF_FIELD: u8 = 7;
+const SYNTHETIC_UPDATE_SPAN: u64 = 9223372036854775808;
+const STRUCT_UPDATE_FIELD_LIMIT: u64 = 1048576;
 
 struct LowerCtx {
     ir: IrAst,
     names: Names,
     types: Types,
+    world: World,
+    generated_span: u64,
+    update_budget: u64,
     tmp: String,
     caches: ChunkSeq[ChunkSeq[u32]],
     // The trait frontend's second pass (traits.ves): the instances and the
@@ -651,6 +656,137 @@ fn push_xs(inout lc: LowerCtx, in vals: ChunkSeq[u64]) -> u64 {
     a
 }
 
+fn update_symbol(inout lc: LowerCtx) -> (u32, u64) {
+    let span = lc.generated_span;
+    lc.generated_span = wrapping_add(span, 1);
+    let mut name = ChunkSeq::new[u8]();
+    name.extend(in "$update".as_bytes());
+    push_decimal(inout name, span);
+    (lc.names.intern(in name.as_slice()), span)
+}
+
+// Expand each field operand to a binding, then destructure the base once.
+// The block carries the original fields for contextual type checking.
+fn lower_struct_update(
+    inout lc: LowerCtx,
+    name: u32,
+    s0: u64,
+    s1: u64,
+    in pairs: ChunkSeq[u64]
+) -> Option[u64] {
+    let owner = lc.world.lookup(name);
+    if owner == NONE32 {
+        return Option::None;
+    }
+    let adt = lc.world.adt(owner);
+    if adt.is_enum || adt.vn != 1 {
+        return Option::None;
+    }
+    let variant = lc.world.variant(w(adt.va));
+    if !variant.named || w(variant.fc) > lc.update_budget {
+        return Option::None;
+    }
+    let explicit = wrapping_sub(pairs.len() / PATTERN_FIELD_WORDS, 1);
+    let mut names = ChunkSeq::new[u32]();
+    names.resize(w(variant.fc), NONE32);
+    let mut stmts = ChunkSeq::new[u64]();
+    for i in 0..explicit {
+        let index = wrapping_mul(i, PATTERN_FIELD_WORDS);
+        let field = lc.world.find_field(variant, n32(u64_at(in pairs, index)));
+        if field == NONE32 {
+            return Option::None;
+        }
+        let offset = wrapping_sub(w(field), w(variant.fa));
+        if u32_at(in names, offset) != NONE32 {
+            return Option::None;
+        }
+        let (binding, span) = update_symbol(inout lc);
+        names.try_set(offset, binding);
+        let pat = lc.ir.pts.len();
+        lc.ir.pts.push(Pt { kind: Pat::Bind, s0: span, s1: span, a: w(binding), b: 0, c: 0, n: 0 });
+        stmts.push(1);
+        stmts.push(pat);
+        stmts.push(u64_at(in pairs, wrapping_add(index, 1)));
+    }
+
+    lc.update_budget = wrapping_sub(lc.update_budget, w(variant.fc));
+    let pat_fields = lc.ir.pxs.len();
+    let mut result_fields = ChunkSeq::new[u64]();
+    for i in 0..w(variant.fc) {
+        let field = lc.world.field(wrapping_add(w(variant.fa), i)).name;
+        let explicit_name = u32_at(in names, i);
+        let (fresh, span) = update_symbol(inout lc);
+        let pat = lc.ir.pts.len();
+        let (kind, binding) = if explicit_name == NONE32 {
+            (Pat::Bind, fresh)
+        } else {
+            (Pat::Wild, explicit_name)
+        };
+        lc.ir.pts.push(Pt { kind: kind, s0: span, s1: span, a: w(binding), b: 0, c: 0, n: 0 });
+        lc.ir.pxs.push(w(field));
+        lc.ir.pxs.push(pat);
+        let value = lc.ir.exs.len();
+        lc.ir.exs.push(Ex {
+            kind: X_NAME,
+            s0: span,
+            s1: wrapping_add(span, 1),
+            a: w(binding),
+            b: 0,
+            c: 0,
+            n: 0,
+            m: 0,
+            x: 0
+        });
+        result_fields.push(w(field));
+        result_fields.push(value);
+    }
+    let base = u64_at(in pairs, wrapping_sub(pairs.len(), 1));
+    let value = lc.ir.ex(base);
+    let pattern = lc.ir.pts.len();
+    lc.ir.pts.push(Pt {
+        kind: Pat::Constructor,
+        s0: value.s0,
+        s1: value.s1,
+        a: w(name),
+        b: pat_fields,
+        c: 1,
+        n: w(variant.fc)
+    });
+    stmts.push(1);
+    stmts.push(pattern);
+    stmts.push(base);
+
+    let result = push_xs(inout lc, in result_fields);
+    let (_, tail_span) = update_symbol(inout lc);
+    let tail = lc.ir.exs.len();
+    lc.ir.exs.push(Ex {
+        kind: X_STRUCT,
+        s0: tail_span,
+        s1: tail_span,
+        a: w(name),
+        b: result,
+        c: 0,
+        n: w(variant.fc),
+        m: 0,
+        x: 0
+    });
+    let statements = push_xs(inout lc, in stmts);
+    let fields = push_xs(inout lc, in pairs);
+    let block = lc.ir.exs.len();
+    lc.ir.exs.push(Ex {
+        kind: X_BLOCK,
+        s0: s0,
+        s1: s1,
+        a: statements,
+        b: tail,
+        c: wrapping_add(w(name), 1),
+        n: wrapping_add(explicit, 1),
+        m: base,
+        x: fields
+    });
+    Option::Some(block)
+}
+
 fn lower_expr(inout lc: LowerCtx, in ast: SurfAst, mod_idx: u64, expr_id: u32) -> u64 {
     if expr_id == ast_none() {
         return NONE64;
@@ -757,6 +893,17 @@ fn lower_expr(inout lc: LowerCtx, in ast: SurfAst, mod_idx: u64, expr_id: u32) -
             );
             pairs.push(widen_u64(fnm));
             pairs.push(fv);
+        }
+        if n > 0
+            && lc.names
+                .spells(
+                    n32(u64_at(in pairs, wrapping_sub(pairs.len(), 2))),
+                    in STRUCT_BASE.as_bytes()
+                )
+        {
+            if let Option::Some(result) = lower_struct_update(inout lc, sname, s0, s1, in pairs) {
+                return result;
+            }
         }
         let b0 = push_xs(inout lc, in pairs);
         let idx = lc.ir.exs.len();
@@ -1632,6 +1779,9 @@ pub fn build_ir_ast_traits(
         ir: ir0,
         names: prog_names,
         types: prog_types,
+        world: prog_world,
+        generated_span: SYNTHETIC_UPDATE_SPAN,
+        update_budget: STRUCT_UPDATE_FIELD_LIMIT,
         tmp: String::new(),
         caches: caches,
         mono: prog_mono,
@@ -1715,7 +1865,7 @@ pub fn build_ir_ast_traits(
         let mut cap_count: u64 = 0;
         for i in 0..w(effects.n) {
             let effect = lc.types.effect_at(wrapping_add(w(effects.a), i));
-            if effect.label != 0 && effect.name == prog_world.k.region {
+            if effect.label != 0 && effect.name == lc.world.k.region {
                 lc.ir.add_cap(wrapping_sub(effect.label, 1), effect.name);
                 cap_count = wrapping_add(cap_count, 1);
             }
@@ -1898,6 +2048,6 @@ pub fn build_ir_ast_traits(
             }
         }
     }
-    expand_pattern_rests(inout lc, in prog_world);
-    (lc.ir, lc.names, lc.types, prog_world, lc.traits, lc.alias_error)
+    expand_pattern_rests(inout lc);
+    (lc.ir, lc.names, lc.types, lc.world, lc.traits, lc.alias_error)
 }
