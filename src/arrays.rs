@@ -69,6 +69,31 @@ pub fn const_name(function: &str) -> &str {
         .map_or(function, |(_, name)| name)
 }
 
+/// A checked scalar constant can be read as its value during lowering.
+/// Aggregates retain the existing static-data read or initializer.
+pub(crate) fn scalar_constant(function: &Function) -> Option<&Literal> {
+    if !is_const_function(&function.name) {
+        return None;
+    }
+    let mut body = function.body.as_ref()?;
+    while let ExprKind::Block {
+        statements,
+        tail: Some(tail),
+    } = &body.kind
+    {
+        if !statements.is_empty() {
+            return None;
+        }
+        body = tail;
+    }
+    match &body.kind {
+        ExprKind::Literal(
+            value @ (Literal::Int(_) | Literal::WideInt(_) | Literal::Float(_) | Literal::Bool(_)),
+        ) => Some(value),
+        _ => None,
+    }
+}
+
 /// The module with every use of a constant turned into a call of its
 /// function, or `None` when the module declares no constant. The parser
 /// already does this ([`crate::parser::lower_const_uses`]); this covers
@@ -247,18 +272,31 @@ pub fn lower_world(world: &mut World) {
         })
         .map(|(name, _)| name.clone())
         .collect::<BTreeSet<_>>();
+    let scalars = world
+        .functions
+        .iter()
+        .filter_map(|(name, f)| Some((name.clone(), scalar_constant(f)?.clone())))
+        .collect::<BTreeMap<_, _>>();
     let mut functions = std::mem::take(&mut world.functions);
     for f in functions.values_mut() {
         if let Some(body) = &mut f.body {
             let types = &mut world.types;
             walk(body, &mut |e| {
                 lower_expr(e, types);
-                if let ExprKind::Call { callee, args, .. } = &mut e.kind
+                if let ExprKind::Call {
+                    callee,
+                    args,
+                    types,
+                } = &mut e.kind
                     && args.is_empty()
+                    && types.is_empty()
                     && let ExprKind::Name(n) = &mut callee.kind
-                    && tables.contains(n.as_str())
                 {
-                    *n = format!("{TABLE_PREFIX}{n}");
+                    if let Some(literal) = scalars.get(n.as_str()) {
+                        e.kind = ExprKind::Literal(literal.clone());
+                    } else if tables.contains(n.as_str()) {
+                        *n = format!("{TABLE_PREFIX}{n}");
+                    }
                 }
             });
         }

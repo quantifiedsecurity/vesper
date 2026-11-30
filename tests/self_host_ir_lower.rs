@@ -154,6 +154,27 @@ fn vesper_lower(entry: &Entry, w: &World, reference: &Program) -> Option<(Progra
 }
 
 #[test]
+fn scalar_constant_reads_lower_as_typed_literals() {
+    let parsed = vesper::parser::parse(
+        "const LIMIT: u64 = 40;
+         const ACTIVE: bool = true;
+         fn main() -> u64 { if ACTIVE { LIMIT +% 2 } else { 0 } }",
+    );
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let checked = vesper::check::check(&parsed.module);
+    assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+    let world = &checked.world;
+    let rust = vesper::ir::lower_world(world);
+    let entry = package().entry("ir_lower_words", false);
+    let (port, _, _) = vesper_lower(&entry, world, &rust).expect("lower scalar constants");
+    assert_eq!(rust.functions.keys().collect::<Vec<_>>(), ["main"]);
+    assert_eq!(port.functions.keys().collect::<Vec<_>>(), ["main"]);
+    let expected = format!("{:#?}", rust.functions["main"]);
+    let actual = format!("{:#?}", port.functions["main"]);
+    assert_eq!(first_difference(&expected, &actual), None);
+}
+
+#[test]
 fn floating_bit_method_lowering_matches_rust() {
     let parsed = vesper::parser::parse(
         "fn a(x: u32) -> u32 { f32::from_bits(x).to_bits() }

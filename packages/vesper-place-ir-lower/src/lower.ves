@@ -540,6 +540,26 @@ fn is_fn(in l: L, sym: u32) -> bool {
     l.ast.fn_index(sym) != NONE64
 }
 
+fn scalar_constant(in l: L, func: FnR) -> Option[Ex] {
+    if !func.has_body || !l.ctx.names.is_constant(func.name) {
+        return Option::None;
+    }
+    let mut value = l.ast.ex(func.body);
+    while value.kind == X_BLOCK && value.n == 0 && value.b != NONE64 {
+        value = l.ast.ex(value.b);
+    }
+    if value.kind == X_LITERAL
+        && (value.a == Lit::Int
+            || value.a == Lit::WideInt
+            || value.a == Lit::Float
+            || value.a == Lit::Bool)
+    {
+        Option::Some(value)
+    } else {
+        Option::None
+    }
+}
+
 // ----- emitting -------------------------------------------------------------------
 
 fn state_action(in l: L, op: u8, ops_start: u64, fallible: bool) -> bool {
@@ -1760,6 +1780,16 @@ fn call(inout l: L, ex: Ex) -> u32 {
     }
     if name == NONE32 {
         return indirect(inout l, ex, callee);
+    }
+    if receiver == NONE64 && ex.n == 0 && ex.m == 0 {
+        let row = l.ast.fn_index(name);
+        if row != NONE64 {
+            if let Option::Some(value) = scalar_constant(in l, l.ast.function(row)) {
+                let ops_start = l.operands.len();
+                put_literal(inout l, value.a, value.b, value.c);
+                return emit(inout l, Op::Const, ops_start, ex.s0, ex.s1);
+            }
+        }
     }
     let tiled_res = resolve_tiled(inout l.ctx, in l.ast, ex, name, receiver);
     if tiled_res.matched {
@@ -3408,7 +3438,7 @@ pub fn lower_all(inout l: L) {
             break;
         }
         let func = l.ast.function(func_index);
-        if func.has_body {
+        if func.has_body && scalar_constant(in l, func).is_none() {
             lower_fn(inout l, func_index);
             if (func_index & 1023) == 1023 {
                 if l.program.fns.len() < max_fns

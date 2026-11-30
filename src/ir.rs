@@ -262,6 +262,7 @@ pub(crate) fn lower_functions<'a>(
     let mut program = Program::default();
     let mut pending = functions
         .into_iter()
+        .filter(|function| crate::arrays::scalar_constant(function).is_none())
         .cloned()
         .map(|f| {
             let caps = f
@@ -1362,6 +1363,17 @@ impl Lower<'_> {
                     _ => None,
                 };
                 if let Some(name) = name {
+                    if receiver.is_none()
+                        && args.is_empty()
+                        && types.is_empty()
+                        && let Some(literal) = self
+                            .world
+                            .functions
+                            .get(&name)
+                            .and_then(crate::arrays::scalar_constant)
+                    {
+                        return self.emit(Op::Constant(literal.clone()), e, false);
+                    }
                     if let Some((tiled_op, cap)) = crate::tiled::resolve_ir_call(
                         self.world,
                         self.types,
