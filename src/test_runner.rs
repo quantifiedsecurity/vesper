@@ -8,7 +8,7 @@ use std::{
     path::{Path, PathBuf},
 };
 use vesper::{
-    anvil_hash::{FunctionGraph, VerdictCache},
+    anvil_hash::{FunctionGraph, VerdictCache, property_declarations_hash},
     anvil_sim::{
         format_value_literal, run_property_test, run_simpulse_test_on_world, write_vchrono_capsule,
     },
@@ -1265,6 +1265,7 @@ fn run_unit_suite(opts: &Options) -> Result<(bool, Vec<FileUnitTests>, Option<Ev
                 cache,
                 module: &program.module,
                 graph: OnceCell::new(),
+                declarations: OnceCell::new(),
                 source_hash: OnceCell::new(),
             });
         let execution = TestExecution {
@@ -1299,7 +1300,8 @@ fn run_unit_suite(opts: &Options) -> Result<(bool, Vec<FileUnitTests>, Option<Ev
 struct VerdictInputs<'a> {
     cache: &'a VerdictCache,
     module: &'a Module,
-    graph: OnceCell<(FunctionGraph, bool)>,
+    graph: OnceCell<FunctionGraph>,
+    declarations: OnceCell<Option<blake3::Hash>>,
     source_hash: OnceCell<blake3::Hash>,
 }
 
@@ -1317,23 +1319,24 @@ impl VerdictInputs<'_> {
         {
             return None;
         }
-        let (graph, only_functions) = self.graph.get_or_init(|| {
-            (
-                FunctionGraph::from_module(self.module),
-                only_function_definitions(self.module),
-            )
-        });
+        let graph = self
+            .graph
+            .get_or_init(|| FunctionGraph::from_module(self.module));
         let mut digest = graph.transitive_fn_blake3(&test.func.name)?;
-        // Diagnostic text can depend on source spelling. Types, models and effect
-        // declarations can change execution without appearing in a syntactic call graph.
-        if test.plan.primary_mode == TestMode::ExpectError || !only_functions {
-            digest.push_str(
-                &self
-                    .source_hash
-                    .get_or_init(|| blake3::hash(source().as_bytes()))
-                    .to_hex(),
-            );
-        }
+        let declarations = if test.plan.primary_mode == TestMode::Property {
+            *self
+                .declarations
+                .get_or_init(|| property_declarations_hash(self.module))
+        } else {
+            None
+        };
+        // Exact diagnostic text and dispatch outside the graph require source identity.
+        let context = declarations.unwrap_or_else(|| {
+            *self
+                .source_hash
+                .get_or_init(|| blake3::hash(source().as_bytes()))
+        });
+        digest.push_str(&context.to_hex());
         Some(VerdictKey {
             fn_blake3: test_fingerprint(&digest, test, fuel),
             sim_seed: test.plan.seed,
@@ -1341,19 +1344,6 @@ impl VerdictInputs<'_> {
             harness_version: vesper_test::HARNESS_VERSION,
         })
     }
-}
-
-fn only_function_definitions(module: &Module) -> bool {
-    module.type_aliases.is_empty()
-        && !module.symbolic_array_lengths
-        && module.sugar_origins.is_empty()
-        && module.trait_bounds.is_empty()
-        && module.model_uses.is_empty()
-        && module.uses.is_empty()
-        && module
-            .items
-            .iter()
-            .all(|item| matches!(item, Item::Function(_)))
 }
 
 struct TestExecution<'a> {

@@ -166,6 +166,67 @@ pub fn hash_function(canonical_name: &str, func: &Function) -> String {
     hasher.finalize().to_hex().to_string()
 }
 
+/// Context for property verdicts whose callable dependencies are represented
+/// by the function graph. Keep declaration order, field layouts, and aliases,
+/// but exclude source positions and unrelated function bodies.
+pub fn property_declarations_hash(module: &Module) -> Option<blake3::Hash> {
+    if module.symbolic_array_lengths
+        || !module.sugar_origins.is_empty()
+        || !module.trait_bounds.is_empty()
+        || !module.model_uses.is_empty()
+        || !module.uses.is_empty()
+    {
+        return None;
+    }
+    const DOMAIN: &[u8] = b"vesper.anvil.property-declarations.v1\0";
+    let mut h = blake3::Hasher::new();
+    h.update(DOMAIN);
+    for alias in &module.type_aliases {
+        hash_str(&mut h, "alias");
+        hash_str(&mut h, &alias.name);
+        hash_u64(&mut h, alias.params.len() as u64);
+        for param in &alias.params {
+            hash_str(&mut h, param);
+        }
+        hash_type(&mut h, &alias.ty);
+    }
+    for item in &module.items {
+        match item {
+            Item::Function(_) => {}
+            Item::Adt(adt) => {
+                hash_str(&mut h, "adt");
+                let crate::ast::Adt {
+                    name,
+                    mode,
+                    generics,
+                    variants,
+                    is_enum,
+                    tile_width,
+                    span: _,
+                } = adt;
+                // Both lists serialize in declaration order and contain no spans.
+                serde_json::to_writer(
+                    &mut h,
+                    &(name, mode, generics, variants, is_enum, tile_width),
+                )
+                .ok()?;
+            }
+            Item::Effect(effect) if effect.ops.iter().all(|op| op.body.is_none()) => {
+                hash_str(&mut h, "effect");
+                hash_str(&mut h, &effect.name);
+                hash_bool(&mut h, effect.linear);
+                hash_generics(&mut h, &effect.generics);
+                hash_u64(&mut h, effect.ops.len() as u64);
+                for op in &effect.ops {
+                    hash_str(&mut h, &hash_function(&op.name, op));
+                }
+            }
+            _ => return None,
+        }
+    }
+    Some(h.finalize())
+}
+
 /// Content-addressed test verdict cache backed by [`vesper_loom_cas::Store`].
 ///
 /// Payloads are stored as verified `Domain::Artifact` blobs in the CAS and

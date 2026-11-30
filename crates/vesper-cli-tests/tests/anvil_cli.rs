@@ -140,6 +140,9 @@ fn anvil_unifies_unit_property_simpulse_and_expect_error_via_cli() {
 fn property_cache_tracks_reachable_functions_in_packages() {
     let manifest = "[package]\nname = \"@test/cache\"\nversion = \"0.1.0\"\nedition = \"2026\"\n";
     let source = r#"
+type Count = i64;
+copy struct Entry { n: Count }
+linear effect Ask { fn ask() -> i64; }
 fn unused() -> bool { true }
 fn helper() -> bool { true }
 test {
@@ -162,6 +165,19 @@ test {
     let edited = source.replace("unused() -> bool { true", "unused() -> bool { false");
     fs::write(temp.path("src/lib.ves"), &edited).unwrap();
     assert_eq!(run()["engine"], "cache");
+    // Source offsets move, while the declarations keep their meaning.
+    let edited = format!("\n{edited}");
+    fs::write(temp.path("src/lib.ves"), &edited).unwrap();
+    assert_eq!(run()["engine"], "cache");
+    for (from, to) in [
+        ("n: Count", "m: Count"),
+        ("type Count = i64", "type Count = u64"),
+        ("ask() -> i64", "ask() -> u64"),
+    ] {
+        fs::write(temp.path("src/lib.ves"), edited.replace(from, to)).unwrap();
+        assert_eq!(run()["engine"], "crucible", "{from}");
+        assert_eq!(run()["engine"], "cache", "{from}");
+    }
     fs::write(
         temp.path("src/lib.ves"),
         edited.replace("helper() -> bool { true", "helper() -> bool { false"),
