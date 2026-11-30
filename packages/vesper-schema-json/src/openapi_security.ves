@@ -14,6 +14,7 @@ const SCHEME_KEY: Str = "scheme";
 const DESCRIPTION_KEY: Str = "description";
 const BEARER_FORMAT_KEY: Str = "bearerFormat";
 const HTTP_TYPE: Str = "http";
+const MUTUAL_TLS_TYPE: Str = "mutualTLS";
 const BEARER_SCHEME: Str = "bearer";
 const ASCII_UPPER_A: u8 = 65;
 const ASCII_UPPER_Z: u8 = 90;
@@ -21,11 +22,17 @@ const ASCII_CASE_OFFSET: u8 = 32;
 const EXTENSION_X: u8 = 120;
 const EXTENSION_DASH: u8 = 45;
 
-// `Bearer` points to the security requirement's quoted scheme name in the
-// input document; it is not a runtime authorization capability.
+// Authenticated variants point to the quoted scheme name in the security
+// requirement, with byte offsets into the OpenAPI input document.
 pub copy enum SecurityRequirement {
     AnonymousAccess,
-    Bearer(SourceRange)
+    Bearer(SourceRange),
+}
+
+pub copy enum OperationSecurity {
+    AnonymousAccess,
+    Bearer(SourceRange),
+    MutualTls(SourceRange),
 }
 
 fn limits(budget: JsonBudget) -> Limits {
@@ -73,14 +80,28 @@ fn object_field(
     found
 }
 
-// Read one supported security requirement. Multiple alternatives, combined
-// schemes, scopes, external references and non-bearer schemes fail closed.
-// The caller must supply an Operation returned by `openapi::operations`.
 pub fn bearer_requirement(
     in input: Slice[u8],
     operation: Operation,
     budget: JsonBudget
 ) -> Option[SecurityRequirement] {
+    match security_requirement(in input, operation, budget) {
+        Option::Some(OperationSecurity::AnonymousAccess) =>
+            Option::Some(SecurityRequirement::AnonymousAccess),
+        Option::Some(OperationSecurity::Bearer(range)) =>
+            Option::Some(SecurityRequirement::Bearer(range)),
+        _ => Option::None,
+    }
+}
+
+// Resolve a single bearer or mutual TLS requirement. Operation requirements
+// override document defaults. Alternatives, combined schemes, scopes and
+// references fail closed. Use an operation returned by openapi::operations.
+pub fn security_requirement(
+    in input: Slice[u8],
+    operation: Operation,
+    budget: JsonBudget
+) -> Option[OperationSecurity] {
     if operation.object.start > operation.object.end || operation.object.end > input.len() {
         return Option::None;
     }
@@ -139,7 +160,7 @@ pub fn bearer_requirement(
     };
     let selected = match selected {
         Option::Some(value) => value,
-        Option::None => return Option::Some(SecurityRequirement::AnonymousAccess)
+        Option::None => return Option::Some(OperationSecurity::AnonymousAccess)
     };
     let security = input[selected.start..selected.end];
     let mut doc = doc_new();
@@ -152,7 +173,7 @@ pub fn bearer_requirement(
         _ => return Option::None
     }
     if array.next == 1 {
-        return Option::Some(SecurityRequirement::AnonymousAccess);
+        return Option::Some(OperationSecurity::AnonymousAccess);
     }
     let requirement = tok(in doc.tokens, 1);
     match requirement.kind {
@@ -163,7 +184,7 @@ pub fn bearer_requirement(
         return Option::None;
     }
     if requirement.next == REQUIREMENT_NAME_INDEX {
-        return Option::Some(SecurityRequirement::AnonymousAccess);
+        return Option::Some(OperationSecurity::AnonymousAccess);
     }
     let name_index = REQUIREMENT_NAME_INDEX;
     let scopes_index = wrapping_add(name_index, 1);
@@ -226,6 +247,25 @@ pub fn bearer_requirement(
         Kind::Object => {},
         _ => return Option::None
     }
+    let kind = match object_field(
+        in root_doc,
+        in input,
+        scheme_index,
+        in TYPE_KEY.as_bytes(),
+        budget
+    ) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    let kind = match decoded_string(in root_doc, in input, kind) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    let http = kind.as_slice().eq(in HTTP_TYPE.as_bytes());
+    let mutual_tls = kind.as_slice().eq(in MUTUAL_TLS_TYPE.as_bytes());
+    if !http && !mutual_tls {
+        return Option::None;
+    }
     let mut member = wrapping_add(scheme_index, 1);
     loop {
         if member >= scheme.next {
@@ -240,30 +280,21 @@ pub fn bearer_requirement(
             && key.try_get(1) == Option::Some(EXTENSION_DASH);
         if !extension
             && !key.as_slice().eq(in TYPE_KEY.as_bytes())
-            && !key.as_slice().eq(in SCHEME_KEY.as_bytes())
             && !key.as_slice().eq(in DESCRIPTION_KEY.as_bytes())
-            && !key.as_slice().eq(in BEARER_FORMAT_KEY.as_bytes())
+            && !(http
+                && (key.as_slice().eq(in SCHEME_KEY.as_bytes())
+                    || key.as_slice().eq(in BEARER_FORMAT_KEY.as_bytes())))
         {
             return Option::None;
         }
         member = tok(in root_doc.tokens, wrapping_add(member, 1)).next;
     }
-    let kind = match object_field(
-        in root_doc,
-        in input,
-        scheme_index,
-        in TYPE_KEY.as_bytes(),
-        budget
-    ) {
-        Option::Some(value) => value,
-        Option::None => return Option::None
+    let range = SourceRange {
+        start: wrapping_add(selected.start, name_token.start),
+        end: wrapping_add(selected.start, name_token.end)
     };
-    let kind = match decoded_string(in root_doc, in input, kind) {
-        Option::Some(value) => value,
-        Option::None => return Option::None
-    };
-    if !kind.as_slice().eq(in HTTP_TYPE.as_bytes()) {
-        return Option::None;
+    if mutual_tls {
+        return Option::Some(OperationSecurity::MutualTls(range));
     }
     let scheme_name = match object_field(
         in root_doc,
@@ -282,10 +313,7 @@ pub fn bearer_requirement(
     if !equals_ascii_fold(in scheme_name.as_slice(), in BEARER_SCHEME.as_bytes()) {
         return Option::None;
     }
-    Option::Some(SecurityRequirement::Bearer(SourceRange {
-        start: wrapping_add(selected.start, name_token.start),
-        end: wrapping_add(selected.start, name_token.end)
-    }))
+    Option::Some(OperationSecurity::Bearer(range))
 }
 
 test {
@@ -311,16 +339,82 @@ test {
         }
     }
 
-    fn inspect(in input: Slice[u8]) -> Option[SecurityRequirement] {
+    fn first_operation(in input: Slice[u8]) -> Option[Operation] {
         let ops = match operations(in input, budget(), 1, 1, 1) {
             Option::Some(value) => value,
             Option::None => return Option::None
         };
-        let op = match ops.try_get(0) {
+        ops.try_get(0)
+    }
+
+    fn inspect(in input: Slice[u8]) -> Option[SecurityRequirement] {
+        let op = match first_operation(in input) {
             Option::Some(value) => value,
             Option::None => return Option::None
         };
         bearer_requirement(in input, op, budget())
+    }
+
+    fn certificate_specification(in scheme: Value) -> ChunkSeq[u8] eff [Fail[Error]] {
+        let document = json {
+            "openapi": "3.1.0",
+            "components": {
+                "securitySchemes": {
+                    "certificate": scheme
+                }
+            },
+            "security": [
+                {
+                    "certificate": []
+                }
+            ],
+            "paths": {
+                "/a": {
+                    "get": {
+                        "operationId": "read",
+                        "responses": {
+                            "200": {}
+                        }
+                    }
+                }
+            }
+        };
+        bytes(in document)
+    }
+
+    fn test_resolves_mutual_tls_without_changing_bearer_api() -> bool {
+        handle Fail[Error] in {
+            let scheme = json {
+                "type": "mutualTLS",
+                "description": "Client certificate"
+            };
+            let invalid_scheme = json {
+                "type": "mutualTLS",
+                "scheme": "bearer"
+            };
+            let spec = certificate_specification(in scheme);
+            let invalid_spec = certificate_specification(in invalid_scheme);
+            let input = spec.as_slice();
+            let invalid = invalid_spec.as_slice();
+            let op = match first_operation(in input) {
+                Option::Some(value) => value,
+                Option::None => return false,
+            };
+            let invalid_op = match first_operation(in invalid) {
+                Option::Some(value) => value,
+                Option::None => return false,
+            };
+            let range = match security_requirement(in input, op, budget()) {
+                Option::Some(OperationSecurity::MutualTls(value)) => value,
+                _ => return false,
+            };
+            input[range.start..range.end].eq(in "\"certificate\"".as_bytes())
+                && bearer_requirement(in input, op, budget()) == Option::None
+                && security_requirement(in invalid, invalid_op, budget()) == Option::None
+        } with {
+            return result => result,
+            raise(_error, _continuation) => false,
+        }
     }
 
     fn test_root_bearer_and_operation_override() -> bool {
