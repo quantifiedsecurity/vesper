@@ -5,9 +5,9 @@ use self::proto_presence::{
 };
 use self::proto_interop_repeated::{compile_schema as compile_repeated_schema, normalized_source};
 use self::proto_descriptor_graph::{
-    DescriptorGraph, DescriptorField, DescriptorLimits, DescriptorCardinality,
+    DescriptorGraph, DescriptorField, DescriptorLimits, DescriptorCardinality, DescriptorOneof,
     DescriptorReservation, DescriptorReservationKind, read_descriptor_reservations,
-    read_descriptor_graph, read_descriptor_fields
+    read_descriptor_graph, read_descriptor_fields, read_descriptor_oneofs
 };
 use self::proto_bytes::{ByteRange};
 use self::proto_service_compat::{preserves_service_graphs};
@@ -66,7 +66,6 @@ fn unchanged_field(
 ) -> bool {
     if previous.kind != current.kind
         || previous.cardinality != current.cardinality
-        || previous.oneof_index != current.oneof_index
         || previous.proto3_optional != current.proto3_optional
         || !descriptor_names_equal(in old, previous.name, in new, current.name)
     {
@@ -75,6 +74,51 @@ fn unchanged_field(
     match (previous.type_name, current.type_name) {
         (Option::Some(a), Option::Some(b)) => descriptor_names_equal(in old, a, in new, b),
         (Option::None, Option::None) => true,
+        _ => false,
+    }
+}
+
+fn field_oneof(
+    field: DescriptorField,
+    index: u64,
+    in groups: Slice[DescriptorOneof],
+    inout work: u64
+) -> Option[DescriptorOneof] {
+    for group in groups {
+        if work == 0 {
+            return Option::None;
+        }
+        work = wrapping_sub(work, 1);
+        if group.parent == field.parent && group.index == index {
+            return Option::Some(group);
+        }
+    }
+    Option::None
+}
+
+fn same_oneof(
+    in old: Slice[u8],
+    previous: DescriptorField,
+    in old_groups: Slice[DescriptorOneof],
+    in new: Slice[u8],
+    current: DescriptorField,
+    in new_groups: Slice[DescriptorOneof],
+    inout work: u64
+) -> bool {
+    match (previous.oneof_index, current.oneof_index) {
+        (Option::None, Option::None) => true,
+        (Option::Some(a), Option::Some(b)) =>
+            match (
+                field_oneof(previous, a, in old_groups, inout work),
+                field_oneof(current, b, in new_groups, inout work)
+            )
+        {
+            (Option::Some(left), Option::Some(right)) =>
+                left.synthetic == right.synthetic
+                    && (left.synthetic
+                        || descriptor_names_equal(in old, left.name, in new, right.name)),
+            _ => false,
+        },
         _ => false,
     }
 }
@@ -285,6 +329,28 @@ fn audit_field_graphs(
         Option::Some(value) => value,
         Option::None => return false,
     };
+    // Each group occupies bytes in the descriptor, so the byte limit also
+    // bounds the number of group records. The reader applies its own name budget.
+    let old_groups = match read_descriptor_oneofs(
+        in old,
+        in old_graph,
+        limits,
+        max_fields,
+        limits.max_bytes
+    ) {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    let new_groups = match read_descriptor_oneofs(
+        in new,
+        in new_graph,
+        limits,
+        max_fields,
+        limits.max_bytes
+    ) {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
     let old_reserved = match audit_reservations(
         in old,
         in old_graph,
@@ -323,7 +389,17 @@ fn audit_field_graphs(
             }
             match matching_field(in new_fields.as_slice(), replacement, field.number, inout work) {
                 Option::Some(Option::Some(value)) => {
-                    if !unchanged_field(in old, field, in new, value) {
+                    if !unchanged_field(in old, field, in new, value)
+                        || !same_oneof(
+                            in old,
+                            field,
+                            in old_groups.as_slice(),
+                            in new,
+                            value,
+                            in new_groups.as_slice(),
+                            inout work
+                        )
+                    {
                         return false;
                     }
                 },
@@ -619,6 +695,34 @@ pub fn compatible(
 }
 
 test {
+    fn test_descriptor_audit_preserves_oneof_identity_after_reordering() -> bool {
+        let old = "\x0a\x30\x22\x2e\x0a\x01\x52\x12\x0b\x0a\x01\x78\x18\x01\x20\x01\x28\x08\x48\x00\x12\x0b\x0a\x01\x79\x18\x02\x20\x01\x28\x08\x48\x01\x42\x07\x0a\x05\x61\x6c\x70\x68\x61\x42\x06\x0a\x04\x62\x65\x74\x61";
+        let reordered = "\x0a\x30\x22\x2e\x0a\x01\x52\x12\x0b\x0a\x01\x78\x18\x01\x20\x01\x28\x08\x48\x01\x12\x0b\x0a\x01\x79\x18\x02\x20\x01\x28\x08\x48\x00\x42\x06\x0a\x04\x62\x65\x74\x61\x42\x07\x0a\x05\x61\x6c\x70\x68\x61";
+        let moved = "\x0a\x30\x22\x2e\x0a\x01\x52\x12\x0b\x0a\x01\x78\x18\x01\x20\x01\x28\x08\x48\x01\x12\x0b\x0a\x01\x79\x18\x02\x20\x01\x28\x08\x48\x00\x42\x07\x0a\x05\x61\x6c\x70\x68\x61\x42\x06\x0a\x04\x62\x65\x74\x61";
+        let budgets = descriptor_limits();
+        preserves_descriptor_fields(in old.as_bytes(), in reordered.as_bytes(), budgets, 2, 64)
+            && compatible_descriptor_fields(
+                in old.as_bytes(),
+                in reordered.as_bytes(),
+                budgets,
+                2,
+                0,
+                64
+            )
+            && !preserves_descriptor_fields(in old.as_bytes(), in moved.as_bytes(), budgets, 2, 64)
+    }
+
+    fn test_descriptor_audit_rejects_missing_oneof_declarations() -> bool {
+        let malformed = "\x0a\x28\x22\x26\x0a\x01\x52\x12\x0b\x0a\x01\x78\x18\x01\x20\x01\x28\x08\x48\x00\x12\x0b\x0a\x01\x79\x18\x02\x20\x01\x28\x08\x48\x01\x42\x07\x0a\x05\x61\x6c\x70\x68\x61";
+        !preserves_descriptor_fields(
+            in malformed.as_bytes(),
+            in malformed.as_bytes(),
+            descriptor_limits(),
+            2,
+            64
+        )
+    }
+
     fn test_binary_audit_accepts_reserved_removal_and_split_history() -> bool {
         let old = "\x0a\x23\x22\x21\x0a\x01\x52\x12\x0f\x0a\x07\x72\x65\x74\x69\x72\x65\x64\x18\x01\x20\x01\x28\x08\x4a\x04\x08\x0a\x10\x0d\x52\x05\x6f\x6c\x64\x65\x72";
         let reserved = "\x0a\x27\x22\x25\x0a\x01\x52\x4a\x04\x08\x0b\x10\x0d\x4a\x04\x08\x01\x10\x02\x4a\x04\x08\x0a\x10\x0b\x52\x07\x72\x65\x74\x69\x72\x65\x64\x52\x05\x6f\x6c\x64\x65\x72";
