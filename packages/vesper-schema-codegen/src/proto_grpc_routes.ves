@@ -1,0 +1,158 @@
+use self::proto_bytes::{ByteRange};
+use self::proto_descriptor_graph::{
+    DescriptorGraph, DescriptorLimits, DescriptorRpcMode, read_descriptor_graph,
+    read_descriptor_services
+};
+
+const DOT: Str = ".";
+const SLASH: Str = "/";
+
+pub copy struct GrpcRoute {
+    // Path indexes GrpcRouteTable.paths. Message IDs index its graph.
+    pub path: ByteRange,
+    pub input_message: u32,
+    pub output_message: u32,
+    pub mode: DescriptorRpcMode,
+}
+
+pub struct GrpcRouteTable {
+    pub graph: DescriptorGraph,
+    pub paths: ChunkSeq[u8],
+    pub routes: ChunkSeq[GrpcRoute],
+}
+
+fn append(inout paths: ChunkSeq[u8], in text: Slice[u8], max_path_bytes: u64) -> bool {
+    if text.len() > wrapping_sub(max_path_bytes, paths.len()) {
+        return false;
+    }
+    paths.extend(in text);
+    true
+}
+
+// Project a closed descriptor set into exact, case-sensitive gRPC method
+// paths in descriptor order. Method message types can come from other files
+// in the set. max_path_bytes bounds the whole path buffer.
+pub fn grpc_routes(
+    in descriptors: Slice[u8],
+    limits: DescriptorLimits,
+    max_services: u64,
+    max_methods: u64,
+    max_path_bytes: u64
+) -> Option[GrpcRouteTable] {
+    let graph = match read_descriptor_graph(in descriptors, limits) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    let services = match read_descriptor_services(
+        in descriptors,
+        in graph,
+        limits,
+        max_services,
+        max_methods
+    ) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    let mut paths = ChunkSeq::new[u8]();
+    let mut routes = ChunkSeq::new[GrpcRoute]();
+    for service in services {
+        let package = descriptors[service.package.start..service.package.end];
+        let name = descriptors[service.name.start..service.name.end];
+        for method in service.methods.as_slice() {
+            let start = paths.len();
+            if !append(inout paths, in SLASH.as_bytes(), max_path_bytes)
+                || (package.len() != 0
+                    && (!append(inout paths, in package, max_path_bytes)
+                        || !append(inout paths, in DOT.as_bytes(), max_path_bytes)))
+                || !append(inout paths, in name, max_path_bytes)
+                || !append(inout paths, in SLASH.as_bytes(), max_path_bytes)
+                || !append(
+                    inout paths,
+                    in descriptors[method.name.start..method.name.end],
+                    max_path_bytes
+                )
+            {
+                return Option::None;
+            }
+            routes.push(GrpcRoute {
+                path: ByteRange { start: start, end: paths.len() },
+                input_message: method.input_message,
+                output_message: method.output_message,
+                mode: method.mode,
+            });
+        }
+    }
+    Option::Some(GrpcRouteTable { graph: graph, paths: paths, routes: routes })
+}
+
+pub fn find_grpc_route(
+    in table: GrpcRouteTable,
+    in path: Slice[u8],
+    max_comparisons: u64
+) -> Option[GrpcRoute] {
+    let mut remaining = max_comparisons;
+    for route in table.routes.as_slice() {
+        if remaining == 0
+            || route.path.start > route.path.end
+            || route.path.end > table.paths.len()
+        {
+            return Option::None;
+        }
+        remaining = wrapping_sub(remaining, 1);
+        if table.paths[route.path.start..route.path.end].eq(in path) {
+            return Option::Some(route);
+        }
+    }
+    Option::None
+}
+
+test {
+    fn descriptor() -> Str {
+        "\x0a\x1f\x12\x01\x70\x22\x03\x0a\x01\x41\x32\x15\x0a\x01\x53\x12\x10\x0a\x04\x43\x61\x6c\x6c\x12\x04\x2e\x70\x2e\x41\x1a\x02\x2e\x42\x0a\x20\x22\x03\x0a\x01\x42\x32\x19\x0a\x01\x53\x12\x14\x0a\x04\x43\x61\x6c\x6c\x12\x02\x2e\x42\x1a\x04\x2e\x70\x2e\x41\x28\x01\x30\x01"
+    }
+
+    fn limits() -> DescriptorLimits {
+        DescriptorLimits {
+            max_bytes: 128,
+            max_fields_per_record: 8,
+            max_messages: 2,
+            max_message_depth: 2,
+            max_references: 0,
+            max_name_bytes: 16,
+            max_name_lookups: 32,
+        }
+    }
+
+    fn test_projects_qualified_paths_and_streaming_modes() -> bool {
+        let input = descriptor();
+        let table = match grpc_routes(in input.as_bytes(), limits(), 2, 2, 16) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let first = match find_grpc_route(in table, in "/p.S/Call".as_bytes(), 1) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let second = match find_grpc_route(in table, in "/S/Call".as_bytes(), 2) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        table.routes.len() == 2
+            && table.paths.len() == 16
+            && first.mode == DescriptorRpcMode::Unary
+            && second.mode == DescriptorRpcMode::BidirectionalStreaming
+            && first.input_message == 0
+            && first.output_message == 1
+            && second.input_message == 1
+            && second.output_message == 0
+            && find_grpc_route(in table, in "/S/Call".as_bytes(), 1) == Option::None
+            && find_grpc_route(in table, in "/p.S/call".as_bytes(), 2) == Option::None
+    }
+
+    fn test_rejects_excess_route_counts_and_path_bytes() -> bool {
+        let input = descriptor();
+        grpc_routes(in input.as_bytes(), limits(), 1, 2, 16) == Option::None
+            && grpc_routes(in input.as_bytes(), limits(), 2, 1, 16) == Option::None
+            && grpc_routes(in input.as_bytes(), limits(), 2, 2, 15) == Option::None
+    }
+}
