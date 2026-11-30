@@ -1,0 +1,255 @@
+// Module elf of @vesper/ebpf (see lib.ves): the `.BTF` writer for a
+// program's `.maps` section (src/elf.rs `maps_btf`). Port of the L5 lane
+// (#3915); the ELF container itself is still written by Rust.
+
+const BTF_MAGIC_LO: u8 = 159;
+const BTF_MAGIC_HI: u8 = 235;
+const BTF_VERSION: u8 = 1;
+const BTF_HEADER_LEN: u64 = 24;
+const BTF_KIND_SHIFT: u64 = 24;
+const BTF_VLEN_MASK: u64 = 65535;
+const KIND_INT: u64 = 1;
+const KIND_PTR: u64 = 2;
+const KIND_ARRAY: u64 = 3;
+const KIND_STRUCT: u64 = 4;
+const KIND_VAR: u64 = 14;
+const KIND_DATASEC: u64 = 15;
+const BTF_INT_SIGNED: u64 = 1;
+const INT_BITS: u64 = 32;
+const INT_BYTES: u64 = 4;
+const VAR_GLOBAL_ALLOCATED: u64 = 1;
+const MEMBER_BYTES: u64 = 8;
+const MEMBER_BITS: u64 = 64;
+const U32_MASK: u64 = 4294967295;
+
+// Words per map in the `maps` input: name offset and length in `names`,
+// then the fields in emission order (kernel type, key size, value size,
+// max entries, flags) and the ring buffer flag, which drops key and value
+// size (flags is emitted only when nonzero).
+const MAP_WORDS: u64 = 8;
+const MAP_NAME_AT: u64 = 0;
+const MAP_NAME_LEN: u64 = 1;
+const MAP_TYPE: u64 = 2;
+const MAP_KEY: u64 = 3;
+const MAP_VALUE: u64 = 4;
+const MAP_MAX: u64 = 5;
+const MAP_FLAGS: u64 = 6;
+const MAP_RINGBUF: u64 = 7;
+
+pub struct BtfOut {
+    types: ChunkSeq[u8],
+    strs: ChunkSeq[u8],
+    // `(offset, len)` of each interned string, in `strs`.
+    ents: ChunkSeq[u64],
+    count: u64,
+}
+
+fn word_at(in s: Slice[u64], i: u64) -> u64 {
+    match s.try_get(i) {
+        Option::Some(v) => v,
+        Option::None => 0,
+    }
+}
+
+fn byte_of(in s: Slice[u8], i: u64) -> u8 {
+    match s.try_get(i) {
+        Option::Some(v) => v,
+        Option::None => 0,
+    }
+}
+
+fn bytes_of(in s: Str) -> ChunkSeq[u8] {
+    let mut m: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    m.extend(in s.as_bytes());
+    m
+}
+
+fn new_out() -> BtfOut {
+    let mut strs = ChunkSeq::new[u8]();
+    strs.push(0);
+    BtfOut {
+        types: ChunkSeq::new[u8](),
+        strs: strs,
+        ents: ChunkSeq::new[u64](),
+        count: 0,
+    }
+}
+
+fn put_u32(inout b: BtfOut, v: u64) {
+    b.types.push(wrapping_u8(v));
+    b.types.push(wrapping_u8(v >> 8));
+    b.types.push(wrapping_u8(v >> 16));
+    b.types.push(wrapping_u8(v >> 24));
+}
+
+fn same_bytes(in strs: Slice[u8], at: u64, in want: Slice[u8]) -> bool {
+    for i in 0..want.len() {
+        if byte_of(in strs, wrapping_add(at, i)) != byte_of(in want, i) {
+            return false;
+        }
+    }
+    true
+}
+
+// The offset of `want` in the string table, adding it when it is new; the
+// empty string is offset 0.
+fn intern(inout b: BtfOut, in want: Slice[u8]) -> u64 {
+    if want.len() == 0 {
+        return 0;
+    }
+    let n = b.ents.len() / 2;
+    for i in 0..n {
+        let at = word_at(in b.ents.as_slice(), wrapping_mul(i, 2));
+        let len = word_at(in b.ents.as_slice(), wrapping_add(wrapping_mul(i, 2), 1));
+        if len == want.len() && same_bytes(in b.strs.as_slice(), at, in want) {
+            return at;
+        }
+    }
+    let at = b.strs.len();
+    b.strs.extend(in want);
+    b.strs.push(0);
+    b.ents.push(at);
+    b.ents.push(want.len());
+    at
+}
+
+fn header(inout b: BtfOut, name: u64, kind: u64, vlen: u64, size_or_type: u64) -> u64 {
+    put_u32(inout b, name);
+    put_u32(inout b, (kind << BTF_KIND_SHIFT) | (vlen & BTF_VLEN_MASK));
+    put_u32(inout b, size_or_type);
+    b.count = wrapping_add(b.count, 1);
+    b.count
+}
+
+fn push_u32_le(inout r#out: ChunkSeq[u8], v: u64) {
+    r#out.push(wrapping_u8(v));
+    r#out.push(wrapping_u8(v >> 8));
+    r#out.push(wrapping_u8(v >> 16));
+    r#out.push(wrapping_u8(v >> 24));
+}
+
+fn finish(in b: BtfOut) -> ChunkSeq[u8] {
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    r#out.push(BTF_MAGIC_LO);
+    r#out.push(BTF_MAGIC_HI);
+    r#out.push(BTF_VERSION);
+    r#out.push(0);
+    push_u32_le(inout r#out, BTF_HEADER_LEN);
+    push_u32_le(inout r#out, 0);
+    push_u32_le(inout r#out, b.types.len());
+    push_u32_le(inout r#out, b.types.len());
+    push_u32_le(inout r#out, b.strs.len());
+    r#out.extend(in b.types.as_slice());
+    r#out.extend(in b.strs.as_slice());
+    r#out
+}
+
+// `elf::maps_btf`: the `.BTF` blob for `maps` (`MAP_WORDS` words each) whose
+// names are the byte ranges of `names`.
+pub fn maps_btf(in maps: Slice[u64], in names: Slice[u8]) -> ChunkSeq[u8] {
+    let mut b = new_out();
+    let int_name = bytes_of("int");
+    let int_off = intern(inout b, in int_name.as_slice());
+    let int = header(inout b, int_off, KIND_INT, 0, INT_BYTES);
+    put_u32(inout b, (BTF_INT_SIGNED << BTF_KIND_SHIFT) | INT_BITS);
+    // `(value, pointer type)` pairs.
+    let mut ptr_for: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut vars: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut at: u64 = 0;
+    let count = maps.len() / MAP_WORDS;
+    let n_type = bytes_of("type");
+    let n_key = bytes_of("key_size");
+    let n_value = bytes_of("value_size");
+    let n_max = bytes_of("max_entries");
+    let n_flags = bytes_of("map_flags");
+    for m in 0..count {
+        let base = wrapping_mul(m, MAP_WORDS);
+        let ringbuf = word_at(in maps, wrapping_add(base, MAP_RINGBUF)) != 0;
+        let flags = word_at(in maps, wrapping_add(base, MAP_FLAGS));
+        // Field values in emission order, with a name index per value.
+        let mut values: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        let mut kinds: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        values.push(word_at(in maps, wrapping_add(base, MAP_TYPE)));
+        kinds.push(0);
+        if !ringbuf {
+            values.push(word_at(in maps, wrapping_add(base, MAP_KEY)));
+            kinds.push(1);
+            values.push(word_at(in maps, wrapping_add(base, MAP_VALUE)));
+            kinds.push(2);
+        }
+        values.push(word_at(in maps, wrapping_add(base, MAP_MAX)));
+        kinds.push(3);
+        if flags != 0 {
+            values.push(flags);
+            kinds.push(4);
+        }
+        let nf = values.len();
+        let mut member_types: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        for f in 0..nf {
+            let v = word_at(in values.as_slice(), f);
+            let mut found: u64 = 0;
+            let np = ptr_for.len() / 2;
+            for p in 0..np {
+                if word_at(in ptr_for.as_slice(), wrapping_mul(p, 2)) == v {
+                    found = word_at(in ptr_for.as_slice(), wrapping_add(wrapping_mul(p, 2), 1));
+                }
+            }
+            if found == 0 {
+                let arr = header(inout b, 0, KIND_ARRAY, 0, 0);
+                put_u32(inout b, int);
+                put_u32(inout b, int);
+                put_u32(inout b, v);
+                let ptr = header(inout b, 0, KIND_PTR, 0, arr);
+                ptr_for.push(v);
+                ptr_for.push(ptr);
+                found = ptr;
+            }
+            member_types.push(found);
+        }
+        let size = wrapping_mul(MEMBER_BYTES, nf);
+        let mut name_offs: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        for f in 0..nf {
+            let k = word_at(in kinds.as_slice(), f);
+            let off = if k == 0 {
+                intern(inout b, in n_type.as_slice())
+            } else if k == 1 {
+                intern(inout b, in n_key.as_slice())
+            } else if k == 2 {
+                intern(inout b, in n_value.as_slice())
+            } else if k == 3 {
+                intern(inout b, in n_max.as_slice())
+            } else {
+                intern(inout b, in n_flags.as_slice())
+            };
+            name_offs.push(off);
+        }
+        let st = header(inout b, 0, KIND_STRUCT, nf, size);
+        for f in 0..nf {
+            put_u32(inout b, word_at(in name_offs.as_slice(), f));
+            put_u32(inout b, word_at(in member_types.as_slice(), f));
+            put_u32(inout b, wrapping_mul(f, MEMBER_BITS));
+        }
+        let name_at = word_at(in maps, wrapping_add(base, MAP_NAME_AT));
+        let name_len = word_at(in maps, wrapping_add(base, MAP_NAME_LEN));
+        let name_end = wrapping_add(name_at, name_len);
+        let vname = intern(inout b, in names[name_at..name_end]);
+        let var = header(inout b, vname, KIND_VAR, 0, st);
+        put_u32(inout b, VAR_GLOBAL_ALLOCATED);
+        vars.push(var);
+        vars.push(at);
+        vars.push(size);
+        at = wrapping_add(at, size);
+    }
+    if vars.len() != 0 {
+        let maps_name = bytes_of(".maps");
+        let sname = intern(inout b, in maps_name.as_slice());
+        header(inout b, sname, KIND_DATASEC, vars.len() / 3, at & U32_MASK);
+        for i in 0..vars.len() / 3 {
+            let j = wrapping_mul(i, 3);
+            put_u32(inout b, word_at(in vars.as_slice(), j));
+            put_u32(inout b, word_at(in vars.as_slice(), wrapping_add(j, 1)) & U32_MASK);
+            put_u32(inout b, word_at(in vars.as_slice(), wrapping_add(j, 2)));
+        }
+    }
+    finish(in b)
+}

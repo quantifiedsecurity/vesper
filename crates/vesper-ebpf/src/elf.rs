@@ -177,9 +177,51 @@ impl BtfBuilder {
     }
 }
 
-/// Minimal `.BTF` for the program's `.maps` section. Returns the blob and
-/// each map's byte offset in `.maps` and the section size.
+/// Words per map in the Vesper writer's input (`vesper/src/elf.ves`):
+/// name offset and length in the concatenated names, kernel type, key
+/// size, value size, max entries, flags and the ring buffer flag.
+#[cfg(vesper_port)]
+const MAP_WORDS: usize = 8;
+
+/// Minimal `.BTF` for the program's `.maps` section: the Rust writer, still
+/// the default. The Vesper writer is [`maps_btf_vesper`]; it flips here at 0
+/// differences and an ABBA 95% upper bound of at most 1.50x (measured 1.45x
+/// median, 0.96 to 1.72 range).
 pub fn maps_btf(maps: &[MapDef]) -> (Vec<u8>, Vec<u64>, u64) {
+    maps_btf_reference(maps)
+}
+
+/// The Vesper `.maps` BTF writer (`vesper/src/elf.ves`), for the
+/// differential test and the ABBA run.
+#[cfg(vesper_port)]
+#[doc(hidden)]
+pub fn maps_btf_vesper(maps: &[MapDef]) -> (Vec<u8>, Vec<u64>, u64) {
+    let mut words = Vec::with_capacity(maps.len() * MAP_WORDS);
+    let mut names = Vec::new();
+    let mut offsets = Vec::with_capacity(maps.len());
+    let mut at = 0u64;
+    for m in maps {
+        words.extend_from_slice(&[
+            names.len() as u64,
+            m.name.len() as u64,
+            u64::from(m.kind.kernel_type()),
+            u64::from(m.key_size),
+            u64::from(m.value_size),
+            u64::from(m.max_entries),
+            u64::from(m.flags),
+            u64::from(m.kind == MapKind::RingBuf),
+        ]);
+        names.extend_from_slice(m.name.as_bytes());
+        offsets.push(at);
+        at += 8 * map_fields(m).len() as u64;
+    }
+    let blob = crate::port::ffi::elf_maps_btf(&words, &names);
+    (blob, offsets, at)
+}
+
+/// The Rust `.maps` BTF writer.
+#[doc(hidden)]
+pub fn maps_btf_reference(maps: &[MapDef]) -> (Vec<u8>, Vec<u64>, u64) {
     let mut b = BtfBuilder::new();
     let int_name = b.str("int");
     let int = b.header(int_name, KIND_INT, 0, 4);
