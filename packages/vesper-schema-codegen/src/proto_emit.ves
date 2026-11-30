@@ -1,4 +1,4 @@
-use self::proto_message::{parse_message};
+use self::proto_message::{parse_message, Message};
 use self::proto_presence::{
     resolve_scalar_presence, field_presence, FieldPresence, ResolvedPresence
 };
@@ -288,11 +288,318 @@ fn editions_family(kind: DynamicKind) -> EditionsWireFamily {
     }
 }
 
-// Generate a slot-based Editions codec for mixed singular fields. Slots
-// keep wire presence, and byte ranges refer to the supplied data buffer.
+struct TypedSlot {
+    ty: String,
+    read: String,
+    bits: String,
+    fallback: String,
+    bytes: bool,
+}
+
+const FLOAT_TYPE: Str = "float";
+const DOUBLE_TYPE: Str = "double";
+
+fn typed_slot(kind: DynamicKind, in spelling: Slice[u8]) -> TypedSlot {
+    match kind {
+        DynamicKind::Text | DynamicKind::Bytes =>
+            TypedSlot {
+                ty: "ByteRange",
+                read: "ByteRange { start: item.start, end: item.end }",
+                bits: "0",
+                fallback: "ByteRange { start: 0, end: 0 }",
+                bytes: true,
+            },
+        DynamicKind::Scalar(scalar) => match scalar {
+            ScalarKind::Bool =>
+                TypedSlot {
+                    ty: "bool",
+                    read: "item.scalar != 0",
+                    bits: "if value { 1 } else { 0 }",
+                    fallback: "false",
+                    bytes: false
+                },
+            ScalarKind::I32 | ScalarKind::S32 | ScalarKind::SFixed32 =>
+                TypedSlot {
+                    ty: "i32",
+                    read: "wrapping_i32(item.scalar)",
+                    bits: "widen_u64(wrapping_u32(value))",
+                    fallback: "0",
+                    bytes: false
+                },
+            ScalarKind::I64 | ScalarKind::S64 | ScalarKind::SFixed64 =>
+                TypedSlot {
+                    ty: "i64",
+                    read: "wrapping_i64(item.scalar)",
+                    bits: "wrapping_u64(value)",
+                    fallback: "0",
+                    bytes: false
+                },
+            ScalarKind::Fixed32 | ScalarKind::U32 => if spelling.eq(in FLOAT_TYPE.as_bytes()) {
+                TypedSlot {
+                    ty: "f32",
+                    read: "from_bits_f32(wrapping_u32(item.scalar))",
+                    bits: "widen_u64(to_bits_f32(value))",
+                    fallback: "from_bits_f32(0)",
+                    bytes: false
+                }
+            } else {
+                TypedSlot {
+                    ty: "u32",
+                    read: "wrapping_u32(item.scalar)",
+                    bits: "widen_u64(value)",
+                    fallback: "0",
+                    bytes: false
+                }
+            },
+            ScalarKind::Fixed64 | ScalarKind::U64 => if spelling.eq(in DOUBLE_TYPE.as_bytes()) {
+                TypedSlot {
+                    ty: "f64",
+                    read: "from_bits_f64(item.scalar)",
+                    bits: "to_bits_f64(value)",
+                    fallback: "from_bits_f64(0)",
+                    bytes: false
+                }
+            } else {
+                TypedSlot {
+                    ty: "u64",
+                    read: "item.scalar",
+                    bits: "value",
+                    fallback: "0",
+                    bytes: false
+                }
+            },
+        },
+    }
+}
+
+struct MixedRecordField {
+    start: u64,
+    end: u64,
+    number: u64,
+    slot: u64,
+    implicit: bool,
+    shape: TypedSlot,
+}
+
+fn emit_mixed_record(
+    inout output: ChunkSeq[u8],
+    in source: Slice[u8],
+    in normalized: Slice[u8],
+    in message: Message,
+    in schema: Slice[self::proto_dynamic::Field],
+    in presences: Slice[ResolvedPresence],
+    max_output_bytes: u64
+) -> Option[ChunkSeq[Origin]] {
+    let name = normalized[message.name_start..message.name_end];
+    let mut origins = ChunkSeq::new[Origin]();
+    let mut position = start_position();
+    let mut record = ChunkSeq::new[MixedRecordField]();
+    output.extend(in "\npub copy struct ".as_bytes());
+    let start = output.len();
+    output.extend(in "Proto".as_bytes());
+    output.extend(in name);
+    origins.push(origin(
+        in source,
+        inout position,
+        message.name_start,
+        message.name_end,
+        start,
+        output.len(),
+        0
+    ));
+    output.extend(in " {\n".as_bytes());
+    for field in message.fields.as_slice() {
+        let mut slot: u64 = 0;
+        for item in schema {
+            if item.number == field.number {
+                break;
+            }
+            slot = wrapping_add(slot, 1);
+        }
+        let item = match schema.try_get(slot) {
+            Option::Some(value) => value,
+            Option::None => return Option::None
+        };
+        let presence = if presences.len() > 0 {
+            field_presence(in presences, field.number)
+        } else {
+            resolve_scalar_presence(
+                message.syntax,
+                field.optional,
+                Option::None,
+                Option::None,
+                Option::None
+            )
+        };
+        let implicit = match presence {
+            Option::Some(value) => value == FieldPresence::ImplicitPresence,
+            Option::None => return Option::None,
+        };
+        let shape = typed_slot(item.kind, in normalized[field.type_start..field.type_end]);
+        output.extend(in "    pub ".as_bytes());
+        let generated = output.len();
+        output.extend(in "pb_".as_bytes());
+        output.extend(in normalized[field.name_start..field.name_end]);
+        origins.push(origin(
+            in source,
+            inout position,
+            field.name_start,
+            field.name_end,
+            generated,
+            output.len(),
+            field.number
+        ));
+        output.extend(in ": ".as_bytes());
+        if !implicit {
+            output.extend(in "Option[".as_bytes());
+        }
+        output.extend(in shape.ty.as_bytes());
+        if !implicit {
+            output.extend(in "]".as_bytes());
+        }
+        output.extend(in ",\n".as_bytes());
+        record.push(MixedRecordField {
+            start: field.name_start,
+            end: field.name_end,
+            number: field.number,
+            slot: slot,
+            implicit: implicit,
+            shape: shape
+        });
+        if output.len() > max_output_bytes {
+            return Option::None;
+        }
+    }
+    output.extend(in "}\n\npub struct Proto".as_bytes());
+    output.extend(in name);
+    output.extend(in "MixedDecoded { pub message: Proto".as_bytes());
+    output.extend(in name);
+    output.extend(in ", pub unknown: ChunkSeq[u8] }\n\npub fn proto_".as_bytes());
+    output.extend(in name);
+    output.extend(
+        in "_mixed_decode_typed(in bytes: Slice[u8], limits: MixedLimits) -> Option[Proto"
+            .as_bytes()
+    );
+    output.extend(in name);
+    output.extend(in "MixedDecoded] {\n    let decoded = match proto_".as_bytes());
+    output.extend(in name);
+    output.extend(
+        in "_mixed_decode(in bytes, limits) { Option::Some(value) => value, Option::None => return Option::None };\n    let message = Proto"
+            .as_bytes()
+    );
+    output.extend(in name);
+    output.extend(in " {\n".as_bytes());
+    for field in record {
+        output.extend(in "        pb_".as_bytes());
+        output.extend(in normalized[field.start..field.end]);
+        output.extend(in ": match decoded.values.try_get(".as_bytes());
+        emit_decimal(inout output, field.slot);
+        output.extend(in ") { Option::Some(Option::Some(item)) => ".as_bytes());
+        if !field.implicit {
+            output.extend(in "Option::Some(".as_bytes());
+        }
+        output.extend(in field.shape.read.as_bytes());
+        if !field.implicit {
+            output.extend(in ")".as_bytes());
+        }
+        output.extend(in ", _ => ".as_bytes());
+        if field.implicit {
+            output.extend(in field.shape.fallback.as_bytes());
+        } else {
+            output.extend(in "Option::None".as_bytes());
+        }
+        output.extend(in " },\n".as_bytes());
+        if output.len() > max_output_bytes {
+            return Option::None;
+        }
+    }
+    output.extend(in "    };\n    Option::Some(Proto".as_bytes());
+    output.extend(in name);
+    output.extend(
+        in "MixedDecoded { message: message, unknown: decoded.unknown })\n}\n\npub fn proto_"
+            .as_bytes()
+    );
+    output.extend(in name);
+    output.extend(in "_mixed_encode_typed(in message: Proto".as_bytes());
+    output.extend(in name);
+    output.extend(
+        in ", in data: Slice[u8], in unknown: Slice[u8], limits: MixedLimits) -> Option[ChunkSeq[u8]] {\n    let mut values = ChunkSeq::new[Option[Value]]();\n    values.resize("
+            .as_bytes()
+    );
+    emit_decimal(inout output, schema.len());
+    output.extend(in ", Option::None);\n".as_bytes());
+    for field in record {
+        emit_mixed_slot_assignment(inout output, in normalized, in field);
+        if output.len() > max_output_bytes {
+            return Option::None;
+        }
+    }
+    output.extend(in "    proto_".as_bytes());
+    output.extend(in name);
+    output.extend(
+        in "_mixed_encode(in values.as_slice(), in data, in unknown, limits)\n}\n".as_bytes()
+    );
+    if output.len() > max_output_bytes {
+        return Option::None;
+    }
+    Option::Some(origins)
+}
+
+fn emit_mixed_slot_assignment(
+    inout output: ChunkSeq[u8],
+    in source: Slice[u8],
+    in field: MixedRecordField
+) {
+    if field.implicit {
+        output.extend(in "    { let value = message.pb_".as_bytes());
+    } else {
+        output.extend(in "    match message.pb_".as_bytes());
+    }
+    output.extend(in source[field.start..field.end]);
+    if field.implicit {
+        output.extend(in ";\n".as_bytes());
+    } else {
+        output.extend(in " { Option::Some(value) => {\n".as_bytes());
+    }
+    if field.shape.bytes {
+        output.extend(
+            in "        if value.start > value.end || value.end > data.len() { return Option::None; }\n"
+                .as_bytes()
+        );
+        if field.implicit {
+            output.extend(in "        if value.start != value.end {\n".as_bytes());
+        }
+    } else {
+        output.extend(in "        let bits: u64 = ".as_bytes());
+        output.extend(in field.shape.bits.as_bytes());
+        output.extend(in ";\n".as_bytes());
+        if field.implicit {
+            output.extend(in "        if bits != 0 {\n".as_bytes());
+        }
+    }
+    output.extend(in "        values.try_set(".as_bytes());
+    emit_decimal(inout output, field.slot);
+    output.extend(in ", Option::Some(Value { number: ".as_bytes());
+    emit_decimal(inout output, field.number);
+    if field.shape.bytes {
+        output.extend(
+            in ", scalar: 0, start: value.start, end: value.end, is_bytes: true }));\n".as_bytes()
+        );
+    } else {
+        output.extend(in ", scalar: bits, start: 0, end: 0, is_bytes: false }));\n".as_bytes());
+    }
+    if field.implicit {
+        output.extend(in "        }\n    };\n".as_bytes());
+    } else {
+        output.extend(in "    }, Option::None => {} };\n".as_bytes());
+    }
+}
+
+// Emit both raw slots and typed records for mixed singular Editions fields.
 pub fn emit_editions_mixed_origins(
     in source: Slice[u8],
     in normalized: Slice[u8],
+    in presences: Slice[ResolvedPresence],
     max_source_bytes: u64,
     max_fields: u64,
     max_output_bytes: u64
@@ -326,25 +633,13 @@ pub fn emit_editions_mixed_origins(
     }
     let mut output = ChunkSeq::new[u8]();
     output.extend(
-        in "use @vesper-codegen/core::proto_scalar_codec::{ScalarKind};\nuse @vesper-codegen/core::proto_dynamic::{Field, Kind, Value};\nuse @vesper-codegen/core::proto_interop_mixed::{DecodedMixed, MixedLimits, decode, encode};\n\npub fn "
+        in "use @vesper-codegen/core::proto_scalar_codec::{ScalarKind};\nuse @vesper-codegen/core::proto_dynamic::{Field, Kind, Value};\nuse @vesper-codegen/core::proto_interop_mixed::{DecodedMixed, MixedLimits, decode, encode};\nuse @vesper-codegen/core::proto_bytes::{ByteRange};\n\npub fn "
             .as_bytes()
     );
     let name = normalized[message.name_start..message.name_end];
-    let mut position = start_position();
-    let mut origins = ChunkSeq::new[Origin]();
-    let generated_start = output.len();
     output.extend(in "proto_".as_bytes());
     output.extend(in name);
     output.extend(in "_mixed_schema".as_bytes());
-    origins.push(origin(
-        in source,
-        inout position,
-        message.name_start,
-        message.name_end,
-        generated_start,
-        output.len(),
-        0
-    ));
     output.extend(
         in "() -> ChunkSeq[Field] {\n    let mut fields = ChunkSeq::new[Field]();\n".as_bytes()
     );
@@ -368,20 +663,10 @@ pub fn emit_editions_mixed_origins(
             slot = wrapping_add(slot, 1);
         }
         output.extend(in "\npub fn ".as_bytes());
-        let start = output.len();
         output.extend(in "proto_".as_bytes());
         output.extend(in name);
         output.extend(in "_mixed_slot_".as_bytes());
         output.extend(in normalized[field.name_start..field.name_end]);
-        origins.push(origin(
-            in source,
-            inout position,
-            field.name_start,
-            field.name_end,
-            start,
-            output.len(),
-            field.number
-        ));
         output.extend(in "() -> u64 { ".as_bytes());
         emit_decimal(inout output, slot);
         output.extend(in " }\n".as_bytes());
@@ -410,9 +695,18 @@ pub fn emit_editions_mixed_origins(
         in "_mixed_schema();\n    encode(in fields.as_slice(), in values, in data, in unknown, limits)\n}\n"
             .as_bytes()
     );
-    if output.len() > max_output_bytes {
-        return Option::None;
-    }
+    let origins = match emit_mixed_record(
+        inout output,
+        in source,
+        in normalized,
+        in message,
+        in schema.as_slice(),
+        in presences,
+        max_output_bytes
+    ) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
     Option::Some(EmittedMessage { source: output, origins: origins })
 }
 
