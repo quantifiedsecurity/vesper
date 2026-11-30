@@ -39,7 +39,7 @@ pub(crate) struct Builder {
     type_index: BTreeMap<TypeDef, u32>,
     funcs: Vec<FuncDef>,
     pub(crate) func_names: Vec<String>,
-    globals: Vec<i64>,
+    globals: Vec<(ValType, i64)>,
     table: Vec<u32>,
     declared: Vec<u32>,
     tags: Vec<u32>,
@@ -108,7 +108,12 @@ impl Builder {
     }
     /// A mutable `i64` global with the given initial value.
     pub(crate) fn global(&mut self, init: i64) -> u32 {
-        self.globals.push(init);
+        self.globals.push((ValType::I64, init));
+        (self.globals.len() - 1) as u32
+    }
+    /// A mutable `i32` global with the given initial value.
+    pub(crate) fn global_i32(&mut self, init: i32) -> u32 {
+        self.globals.push((ValType::I32, i64::from(init)));
         (self.globals.len() - 1) as u32
     }
     /// Place `func` in the function table and return its slot.
@@ -192,19 +197,24 @@ impl Builder {
             module.section(&tags);
         }
         let mut globals = GlobalSection::new();
-        for (i, init) in self.globals.iter().enumerate() {
+        for (i, &(val_type, init)) in self.globals.iter().enumerate() {
             let init = if self.heap_global == Some(i as u32) {
-                &(heap_start as i64)
+                heap_start as i64
             } else {
                 init
             };
+            let expr = if val_type == ValType::I32 {
+                ConstExpr::i32_const(init as i32)
+            } else {
+                ConstExpr::i64_const(init)
+            };
             globals.global(
                 GlobalType {
-                    val_type: ValType::I64,
+                    val_type,
                     mutable: true,
                     shared: false,
                 },
-                &ConstExpr::i64_const(*init),
+                &expr,
             );
         }
         module.section(&globals);

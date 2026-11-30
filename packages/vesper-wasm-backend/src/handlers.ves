@@ -24,6 +24,7 @@ const M_ABORT: u8 = 0;
 const M_STACK_SWITCHING: u8 = 2;
 const M_CPS: u8 = 3;
 const OP_I32_EQZ: u8 = 69;
+const OP_I32_EQ: u8 = 70;
 const OP_I64_EQZ: u8 = 80;
 const CPS_HIDDEN_PARAMS: u64 = 3;
 const CPS_ABORT_RESULT: i64 = -1;
@@ -31,11 +32,27 @@ const RECORD_NEXT: u64 = 0;
 const RECORD_OP: u64 = 16;
 const OP_BLOCK: u8 = 2;
 const OP_LOOP: u8 = 3;
-const OP_I64_NE: u8 = 82;
 const DISPATCH_HEAD: u64 = 2;
 const F_STATE: u64 = 8;
 const F_ABORT_OP: u64 = 16;
 const F_ARGS: u64 = 24;
+
+// Push the pending-abort condition using the heap's pointer width.
+pub fn abort_pending(inout code: Code, abort: u32) {
+    code.global_get(abort);
+    if code.is_wide() {
+        code.op(OP_I64_EQZ);
+        code.op(OP_I32_EQZ);
+    }
+}
+
+pub fn abort_matches(inout code: Code, abort: u32, frame: u32) {
+    code.global_get(abort);
+    code.get(frame);
+    code.addr();
+    let compare = if code.is_wide() { OP_I64_EQ } else { OP_I32_EQ };
+    code.op(compare);
+}
 
 pub copy struct FxTypes {
     ct: u32,
@@ -333,6 +350,7 @@ impl L {
                     code.store(add(F_ARGS, wrapping_mul(8, j)));
                 }
                 code.get(frame);
+                code.addr();
                 code.global_set(self.abort);
                 code.i64_const(0);
                 code.op(OP_RETURN);
@@ -478,18 +496,14 @@ impl L {
         code.resume_on_label(self.fx.ct, self.fx.tag, 0);
         code.set(result);
         self.restore_env_frame(inout code, frame, id);
-        code.global_get(self.abort);
-        code.get(frame);
-        code.op(OP_I64_EQ);
+        abort_matches(inout code, self.abort, frame);
         code.open(OP_IF);
-        code.i64_const(0);
+        code.addr_const(0);
         code.global_set(self.abort);
         code.get(frame);
         code.return_call(fns.abort);
         code.op(OP_END);
-        code.global_get(self.abort);
-        code.i64_const(0);
-        code.op(OP_I64_NE);
+        abort_pending(inout code, self.abort);
         code.open(OP_IF);
         code.i64_const(0);
         code.op(OP_RETURN);
@@ -621,9 +635,7 @@ impl L {
         code.op(OP_RETURN);
         code.op(OP_END);
 
-        code.global_get(self.abort);
-        code.op(OP_I64_EQZ);
-        code.op(OP_I32_EQZ);
+        abort_pending(inout code, self.abort);
         code.open(OP_IF);
         code.i64_const(0);
         code.op(OP_RETURN);
@@ -638,6 +650,7 @@ impl L {
         code.get(result);
         code.store(F_ARGS);
         code.get(frame);
+        code.addr();
         code.global_set(self.abort);
         code.i64_const(0);
         code.op(OP_RETURN);
@@ -688,9 +701,7 @@ pub fn emit_pending_resumes(
 ) {
     code.open(OP_BLOCK);
     code.open(OP_LOOP);
-    code.global_get(abort);
-    code.op(OP_I64_EQZ);
-    code.op(OP_I32_EQZ);
+    abort_pending(inout code, abort);
     code.br_if(1);
     code.get(frame);
     code.addr();

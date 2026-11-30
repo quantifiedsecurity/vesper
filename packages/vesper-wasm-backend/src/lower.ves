@@ -11,7 +11,7 @@ use @vesper/check-data::names::{function_region_name};
 use @vesper/check-data::types::{TyKind, TyPass, Vars, vars_new};
 use self::enc::{Code, ValTy, code_for, function_bytes, vt};
 use self::cps::{CpsPoint, CpsEmit, cps_emit_new, prepare_cps};
-use self::handlers::{FxTypes, emit_pending_resumes, fx_types};
+use self::handlers::{FxTypes, abort_matches, abort_pending, emit_pending_resumes, fx_types};
 use self::err::{WErr, werr, werr_syms};
 use self::region_ops::{REGION_STATE_BYTES};
 use self::ir::{FnInfo, pattern_end};
@@ -522,10 +522,11 @@ pub fn lowerer_new(sink ctx: Cx, sink plan: Plan, max_instructions: u64) -> L ef
     let cps_points = prepare_cps(inout ctx.ir, in plan);
     let mut builder = builder_new();
     // Imports precede every declared function.
-    let host = host_new(inout builder, in plan.host, wide_heap(ctx.facts.max_pages));
+    let wide = wide_heap(ctx.facts.max_pages);
+    let host = host_new(inout builder, in plan.host, wide);
     let heap = builder.global(0);
     builder.set_heap_global(heap);
-    let abort = builder.global(0);
+    let abort = builder.address_global(wide);
     let cps = builder.global(0);
     let tail_mark = builder.global(0);
     let mut region_free = NONE32;
@@ -1894,9 +1895,7 @@ impl L {
         if !self.may_abort {
             return;
         }
-        self.cur_fn.code.global_get(self.abort);
-        self.cur_fn.code.i64_const(0);
-        self.cur_fn.code.op(OP_I64_NE);
+        abort_pending(inout self.cur_fn.code, self.abort);
         self.cur_fn.code.open(OP_IF);
         self.cur_fn.code.i64_const(0);
         self.cur_fn.code.op(OP_RETURN);
@@ -4372,18 +4371,14 @@ impl L {
             self.cur_fn.code.global_set(u32_at(in self.env_globals, n));
         }
         self.writeback_handler_cells(in cells, in cell_slots);
-        self.cur_fn.code.global_get(self.abort);
-        self.cur_fn.code.get(frame);
-        self.cur_fn.code.op(OP_I64_EQ);
+        abort_matches(inout self.cur_fn.code, self.abort, frame);
         self.cur_fn.code.open_result(OP_IF, vt(VT_I64));
-        self.cur_fn.code.i64_const(0);
+        self.cur_fn.code.addr_const(0);
         self.cur_fn.code.global_set(self.abort);
         self.cur_fn.code.get(frame);
         self.cur_fn.code.call(hfns.abort);
         self.cur_fn.code.op(OP_ELSE);
-        self.cur_fn.code.global_get(self.abort);
-        self.cur_fn.code.i64_const(0);
-        self.cur_fn.code.op(OP_I64_NE);
+        abort_pending(inout self.cur_fn.code, self.abort);
         self.cur_fn.code.open(OP_IF);
         self.cur_fn.code.i64_const(0);
         self.cur_fn.code.op(OP_RETURN);

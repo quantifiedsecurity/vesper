@@ -545,8 +545,6 @@ fn call_polls_require_a_reachable_aborting_handler() {
     let mut poll = Vec::new();
     for inst in [
         Instruction::GlobalGet(ABORT_GLOBAL),
-        Instruction::I64Const(0),
-        Instruction::I64Ne,
         Instruction::If(BlockType::Empty),
         Instruction::I64Const(0),
         Instruction::Return,
