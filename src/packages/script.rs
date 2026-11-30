@@ -238,6 +238,11 @@ fn separate_leaf(package: &Package) -> Option<BTreeSet<String>> {
     let mut exports = 0;
     for module in &package.modules {
         for item in &module.parsed.items {
+            if let Item::Adt(adt) = item
+                && !module.parsed.public_items.contains(&adt.name)
+            {
+                continue;
+            }
             let Item::Function(function) = item else {
                 return None;
             };
@@ -844,7 +849,14 @@ impl NativeDependencies {
         let mut declarations = BTreeMap::new();
         let mut leaf_items = Vec::new();
         for mut item in std::mem::take(&mut caller_module.items) {
-            if let Item::Function(f) = &mut item
+            if let Item::Adt(adt) = &item
+                && sources
+                    .file_at(adt.span.start)
+                    .and_then(|file| sources.files[file].id.as_ref())
+                    .is_some_and(|id| self.separate_leaves.contains_key(&id.package))
+            {
+                leaf_items.push(item);
+            } else if let Item::Function(f) = &mut item
                 && private_and_public.contains(&f.name)
             {
                 if public.contains(&f.name) {
@@ -905,17 +917,21 @@ impl NativeDependencies {
         }
         let mut modules = BTreeMap::<String, NativePackageUnit>::new();
         for mut item in items {
-            let Item::Function(f) = &mut item else {
-                return None;
+            let start = match &item {
+                Item::Adt(adt) => adt.span.start,
+                Item::Function(f) => f.span.start,
+                _ => return None,
             };
-            let file = &sources.files[sources.file_at(f.span.start)?];
+            let file = &sources.files[sources.file_at(start)?];
             let id = file.id.as_ref()?;
-            if !self.separate_leaves.get(&id.package)?.contains(&f.name) {
+            if let Item::Function(f) = &item
+                && !self.separate_leaves.get(&id.package)?.contains(&f.name)
+            {
                 return None;
             }
             let base = *bases.get(&id.package)?;
             let mut valid = true;
-            f.visit_spans(&mut |span| {
+            item.visit_spans(&mut |span| {
                 if file.local_span(span).is_some() {
                     *span = span.start - base..span.end - base;
                 } else {
@@ -926,7 +942,9 @@ impl NativeDependencies {
                 return None;
             }
             let module = &mut modules.entry(id.package.clone()).or_default().module;
-            if self.dependency_exports[&id.package].contains(&f.name) {
+            if let Item::Function(f) = &item
+                && self.dependency_exports[&id.package].contains(&f.name)
+            {
                 module.public_items.push(f.name.clone());
             }
             module.items.push(item);

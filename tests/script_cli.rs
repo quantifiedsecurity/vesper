@@ -466,7 +466,9 @@ fn main() -> i64 { wrapping_add(left(), right()) }
 
     fs::write(
         scratch.0.join("left/src/lib.ves"),
-        "fn private() -> i64 { 5 }\npub fn left() -> i64 { private() }\n",
+        "copy struct Pair { x: i64, y: i64 }\ncopy enum Choice { One, Two }\n\
+         fn private(p: Pair, c: Choice) -> i64 { match c { Choice::One => p.x, Choice::Two => p.y } }\n\
+         pub fn left() -> i64 { private(Pair { x: 3, y: 5 }, Choice::Two) }\n",
     )
     .unwrap();
     assert_code(invoke(), 6);
