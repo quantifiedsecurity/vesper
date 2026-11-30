@@ -679,7 +679,7 @@ fn compare_output(
                 }
             }
             (ExprKind::Binary(actual, left, right), TermNode::Checked { op, children }) => {
-                budget.metadata(actual.capacity())?;
+                budget.metadata(actual.len())?;
                 if checked_op(actual) != Some(op) {
                     return Err(WitnessError::OutputMismatch);
                 }
@@ -834,11 +834,7 @@ pub(super) fn build_candidate(
                         args,
                     }
                 } else {
-                    ExprKind::Binary(
-                        op_name(op, false).to_owned(),
-                        Box::new(left),
-                        Box::new(right),
-                    )
+                    ExprKind::Binary(op_name(op, false).into(), Box::new(left), Box::new(right))
                 }
             }
         };

@@ -5,6 +5,9 @@ use std::{collections::BTreeSet, ops::Range};
 mod spans;
 pub use spans::VisitSpans;
 
+/// Ordinary infix operators fit inline. Longer user-defined spellings share their text.
+pub type InfixOperator = smol_str::SmolStr;
+
 pub type Span = Range<usize>;
 pub type TypeMap = std::collections::BTreeMap<(usize, usize), Type>;
 /// A supplied secondary source label. Its range and causal meaning are
@@ -776,8 +779,8 @@ pub enum ExprKind {
     Index(Box<Expr>, Box<Expr>),
     Try(Box<Expr>),
     Unary(String, Box<Expr>),
-    Binary(String, Box<Expr>, Box<Expr>),
-    Assign(String, Box<Expr>, Box<Expr>),
+    Binary(InfixOperator, Box<Expr>, Box<Expr>),
+    Assign(InfixOperator, Box<Expr>, Box<Expr>),
     If {
         condition: Box<Expr>,
         then: Box<Expr>,
@@ -969,4 +972,23 @@ pub fn substitute_effects(e: &Effects, vars: &std::collections::BTreeMap<String,
         ))
     });
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ExprKind;
+    use serde_json::json;
+
+    #[test]
+    fn infix_operator_spellings_round_trip_as_strings() {
+        let operand = json!({"kind": {"Name": "x"}, "span": {"start": 0, "end": 1}});
+        for (variant, spelling) in [
+            ("Assign", "+="),
+            ("Binary", ".+-------------------------------"),
+        ] {
+            let wire = json!({(variant): [spelling, operand, operand]});
+            let kind: ExprKind = serde_json::from_value(wire.clone()).unwrap();
+            assert_eq!(serde_json::to_value(kind).unwrap(), wire);
+        }
+    }
 }

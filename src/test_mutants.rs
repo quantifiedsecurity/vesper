@@ -148,7 +148,7 @@ fn collect_mutants_in_fn(
                             function: func.name.clone(),
                             start,
                             end,
-                            original: op.clone(),
+                            original: op.to_string(),
                             replacement: (*rep).to_string(),
                         });
                     }
@@ -170,7 +170,7 @@ fn collect_mutants_in_fn(
                         function: func.name.clone(),
                         start,
                         end,
-                        original: op.clone(),
+                        original: op.to_string(),
                         replacement: rep.to_string(),
                     });
                 }

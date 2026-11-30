@@ -117,7 +117,7 @@ pub fn sugar_operator(tokens: &[Token], start: usize) -> Option<(u8, usize)> {
     Some((core_operator(base)?.0, end))
 }
 
-impl Parser<'_> {
+impl<'a> Parser<'a> {
     // A brace inside a call argument, tuple or index cannot close an outer
     // header. Restore header mode at the delimiter so the following block
     // still belongs to the surrounding if, match, for or phrase.
@@ -137,15 +137,15 @@ impl Parser<'_> {
             .flatten()
     }
 
-    pub(super) fn consume_sugar_operator(&mut self, end: usize) -> String {
+    pub(super) fn consume_sugar_operator(&mut self, end: usize) -> &'a str {
         self.trivia();
         let start = self.start();
         self.builder.start_node(SUGAR_OPERATOR);
         while self.pos < end {
-            self.bump();
+            self.bump_token();
         }
         self.builder.finish_node();
-        self.source[start..self.end()].to_owned()
+        &self.source[start..self.end()]
     }
 
     pub(super) fn at_tagged_literal(&self) -> bool {

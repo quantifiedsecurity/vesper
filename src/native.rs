@@ -5794,7 +5794,7 @@ impl<M: Module> Codegen<'_, '_, M> {
                         } else {
                             let right = self.ir_temp(*value, &values, &f.values)?;
                             self.expr(&make(ExprKind::Assign(
-                                op.clone(),
+                                op.as_str().into(),
                                 Box::new(left),
                                 Box::new(right),
                             )))?
@@ -5808,7 +5808,7 @@ impl<M: Module> Codegen<'_, '_, M> {
                         let a = self.ir_temp(*a, &values, &f.values)?;
                         let b = self.ir_temp(*b, &values, &f.values)?;
                         self.expr(&make(ExprKind::Binary(
-                            op.clone(),
+                            op.as_str().into(),
                             Box::new(a),
                             Box::new(b),
                         )))?

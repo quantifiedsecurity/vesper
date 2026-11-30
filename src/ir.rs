@@ -1278,7 +1278,7 @@ impl Lower<'_> {
                 self.emit(
                     Op::Write {
                         place,
-                        op: op.clone(),
+                        op: op.to_string(),
                         value,
                     },
                     e,

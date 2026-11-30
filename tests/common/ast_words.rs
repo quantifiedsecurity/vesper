@@ -359,7 +359,8 @@ impl<'m> Writer<'m> {
         let at = self.exprs.reserve();
         if let Some(caps) = &mut self.expression_caps {
             caps.push(match &e.kind {
-                ExprKind::Name(name) | ExprKind::Binary(name, ..) => [name.capacity() as u64, 0],
+                ExprKind::Name(name) => [name.capacity() as u64, 0],
+                ExprKind::Binary(op, ..) => [op.len() as u64, 0],
                 ExprKind::Call { types, args, .. } => {
                     [types.capacity() as u64, args.capacity() as u64]
                 }

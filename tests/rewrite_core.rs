@@ -762,7 +762,7 @@ fn candidate_retained_strings_and_empty_or_live_vectors_are_metered() {
         let extra = limits.max_metadata_bytes + 1;
         match (&mut candidate.kind, field) {
             (ExprKind::Name(name), 0) => name.try_reserve_exact(extra).unwrap(),
-            (ExprKind::Binary(op, _, _), 1) => op.try_reserve_exact(extra).unwrap(),
+            (ExprKind::Binary(op, _, _), 1) => *op = op.repeat(extra).into(),
             (ExprKind::Call { callee, .. }, 2) => {
                 let ExprKind::Name(name) = &mut callee.kind else {
                     unreachable!()

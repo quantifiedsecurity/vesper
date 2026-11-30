@@ -292,20 +292,20 @@ enum Frame {
     /// the evidence environment.
     Unary(String, FloatMode, Env),
     BinaryLeft {
-        op: String,
+        op: InfixOperator,
         flush: FloatMode,
         right: Expr,
         env: Env,
     },
     BinaryRight {
-        op: String,
+        op: InfixOperator,
         flush: FloatMode,
         left: Value,
         evidence: Env,
     },
     Assign {
         slot: Slot,
-        op: String,
+        op: InfixOperator,
         flush: FloatMode,
         evidence: Env,
     },

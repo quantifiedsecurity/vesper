@@ -263,8 +263,7 @@ fn retained_candidate_string_capacity_counts_even_with_short_contents() {
             let ExprKind::Binary(operator, ..) = &mut candidate.kind else {
                 panic!("simplified checked addition")
             };
-            operator.reserve_exact(cap);
-            assert!(operator.capacity() > cap);
+            *operator = "+".repeat(cap + 1).into();
         },
     );
     oversized_candidate(

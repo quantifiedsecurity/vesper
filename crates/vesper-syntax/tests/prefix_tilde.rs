@@ -26,6 +26,7 @@ fn tilde_is_lossless_and_binds_before_binary_operators() {
         panic!()
     };
     assert_eq!(op, "+");
+    assert!(!op.is_heap_allocated());
     assert!(
         matches!(&left.kind, ExprKind::Unary(op, operand) if op == "~" && matches!(&operand.kind, ExprKind::Name(name) if name == "x"))
     );

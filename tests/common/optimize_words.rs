@@ -124,7 +124,7 @@ impl Words {
             ExprKind::Binary(op, a, b) => {
                 let x = self.expr(a);
                 let y = self.expr(b);
-                w.extend([self.name(op), op.capacity() as u64, x, y]);
+                w.extend([self.name(op), op.len() as u64, x, y]);
                 11
             }
             k => kind_number(k),
