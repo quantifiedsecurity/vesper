@@ -1,46 +1,156 @@
 use @vesper/verify-source::logic_interface::{is_root, Linked, imports, assemble, declaration};
 use @vesper/verify-source::boolean_contract::{Export, Report, checked_exports};
 use @vesper/verify-source::max_contract_source_bytes;
-use @vesper-std/fs::{kind_file};
-use @vesper-std/fs::walk::{Entries, entry_count, entry_kind, entry_start, entry_end, entry_join};
+use @vesper-std/fs::{IoError, is_dir_path, kind_dir, kind_file};
+use @vesper-std/fs::walk::{
+    Entries, walk_path, entry_count, entry_kind, entry_start, entry_end, entry_join
+};
 use @vesper-std/hash::blake3::{Digest, blake3, digest_hex};
-use self::verify::regular_text;
+use @vesper/loom-calculus::loader::{
+    LoadedManifest, parse_manifest, version_matches, DEP_WORDS, DEP_NAME_START, DEP_NAME_END,
+    DEP_REQ_START, DEP_REQ_END, DEP_OPTIONAL, DEP_HAS_PATH, DEP_PATH_START, DEP_PATH_END
+};
+use self::{Ascii, is_separator, join};
+use self::verify::{regular_text, path_kind};
 
 const MAX_OPEN_MODULES: u64 = 128;
 const MAX_IMPORT_DEPTH: u64 = 32;
 const MAX_INTERFACE_BYTES: u64 = 16777216;
+pub const PACKAGE_MANIFEST: Str = "Loom.toml";
+const FALLBACK_SOURCE: Str = "src";
+struct Snapshot {
+    file: ChunkSeq[u8],
+    digest: Digest
+}
 struct Interface {
-    entry: u64,
+    file: ChunkSeq[u8],
     exports: ChunkSeq[Export],
     stamp: String
 }
 pub struct Library {
-    observed: ChunkSeq[Option[Digest]],
+    observed: ChunkSeq[Snapshot],
     compiled: ChunkSeq[Interface],
-    active: ChunkSeq[u64],
-    bytes: u64
+    active: ChunkSeq[ChunkSeq[u8]],
+    bytes: u64,
+    windows: bool,
+    preferred: ChunkSeq[u8]
 }
-pub fn library() -> Library {
+pub struct Scope {
+    pub package: ChunkSeq[u8],
+    pub source: ChunkSeq[u8],
+    pub entries: Entries,
+    pub manifest: LoadedManifest
+}
+pub fn library(windows: bool, sink preferred: ChunkSeq[u8]) -> Library {
     Library {
-        observed: ChunkSeq::new[Option[Digest]](),
+        observed: ChunkSeq::new[Snapshot](),
         compiled: ChunkSeq::new[Interface](),
-        active: ChunkSeq::new[u64](),
-        bytes: 0
+        active: ChunkSeq::new[ChunkSeq[u8]](),
+        bytes: 0,
+        windows: windows,
+        preferred: preferred
     }
 }
 // A dependency can be encountered both during the directory walk and while
 // linking another module. Both reads must describe the same source bytes.
-pub fn observe(inout lib: Library, entry: u64, in source: Str) -> bool {
-    if entry >= lib.observed.len() {
-        lib.observed.resize(wrapping_add(entry, 1), Option::None);
-    }
+pub fn observe(inout lib: Library, in file: Slice[u8], in source: Str) -> bool {
     let digest = blake3(in source.as_bytes());
-    match lib.observed.try_get(entry) {
-        Option::Some(previous) => match previous {
-            Option::Some(v) => v == digest,
-            Option::None => lib.observed.try_set(entry, Option::Some(digest)),
-        },
-        Option::None => false,
+    for previous in lib.observed {
+        if previous.file.as_slice().eq(in file) {
+            return previous.digest == digest;
+        }
+    }
+    let mut saved = ChunkSeq::new[u8]();
+    saved.extend(in file);
+    lib.observed.push(Snapshot { file: saved, digest: digest });
+    true
+}
+
+pub fn source_dir(
+    in root: Slice[u8],
+    in preferred: Slice[u8],
+    windows: bool
+) -> ChunkSeq[u8] eff [Ffi[StdFs]] {
+    let specific = join(in root, in preferred, windows);
+    if is_dir_path(in specific.as_slice()) {
+        return specific;
+    }
+    join(in root, in FALLBACK_SOURCE.as_bytes(), windows)
+}
+
+fn dependency(
+    in owner: Slice[u8],
+    in manifest: LoadedManifest,
+    in name: Slice[u8],
+    inout lib: Library
+) -> Option[Scope] eff [Ffi[StdFs]] {
+    let pool = manifest.pool.as_slice();
+    let mut row = 0u64;
+    while row < manifest.deps.len() {
+        let start = manifest.deps.try_get(wrapping_add(row, DEP_NAME_START)).unwrap_or(0);
+        let end = manifest.deps.try_get(wrapping_add(row, DEP_NAME_END)).unwrap_or(0);
+        if pool[start..end].eq(in name) {
+            break;
+        }
+        row = wrapping_add(row, DEP_WORDS);
+    }
+    if row == manifest.deps.len()
+        || manifest.deps.try_get(wrapping_add(row, DEP_HAS_PATH)) != Option::Some(1)
+        || manifest.deps.try_get(wrapping_add(row, DEP_OPTIONAL)) != Option::Some(0)
+    {
+        return Option::None;
+    }
+    let path_start = manifest.deps.try_get(wrapping_add(row, DEP_PATH_START)).unwrap_or(0);
+    let path_end = manifest.deps.try_get(wrapping_add(row, DEP_PATH_END)).unwrap_or(0);
+    let path = pool[path_start..path_end];
+    let first = path.try_get(0).unwrap_or(0);
+    if path.len() == 0
+        || is_separator(first, lib.windows)
+        || (lib.windows && path.try_get(1) == Option::Some(Ascii::Colon))
+    {
+        return Option::None;
+    }
+    let root = join(in owner, in path, lib.windows);
+    if path_kind(in root.as_slice()) != kind_dir() {
+        return Option::None;
+    }
+    let manifest_file = join(in root.as_slice(), in PACKAGE_MANIFEST.as_bytes(), lib.windows);
+    let text = match regular_text(in manifest_file.as_slice()) {
+        Option::Some(v) => v,
+        Option::None => return Option::None,
+    };
+    if !observe(inout lib, in manifest_file.as_slice(), in text.as_str()) {
+        return Option::None;
+    }
+    let actual = parse_manifest(in text.as_bytes());
+    {
+        let actual_pool = actual.pool.as_slice();
+        if !actual.ok || !actual_pool[actual.name_start..actual.name_end].eq(in name) {
+            return Option::None;
+        }
+        let req_start = manifest.deps.try_get(wrapping_add(row, DEP_REQ_START)).unwrap_or(0);
+        let req_end = manifest.deps.try_get(wrapping_add(row, DEP_REQ_END)).unwrap_or(0);
+        if !version_matches(
+            in pool[req_start..req_end],
+            in actual_pool[actual.version_start..actual.version_end]
+        ) {
+            return Option::None;
+        }
+    };
+    let src = source_dir(in root.as_slice(), in lib.preferred.as_slice(), lib.windows);
+    if path_kind(in src.as_slice()) != kind_dir() {
+        return Option::None;
+    }
+    let listing = handle Fail[IoError] in {
+        Option::Some(walk_path(in src.as_slice()))
+    } with {
+        return v => v,
+        raise(_, _) => Option::None,
+    };
+    match listing {
+        Option::Some(entries) =>
+            Option::Some(Scope { package: root, source: src, entries: entries, manifest: actual }),
+        Option::None => Option::None,
     }
 }
 fn find(in entries: Entries, in path: Slice[u8]) -> Option[u64] {
@@ -67,15 +177,15 @@ fn find(in entries: Entries, in path: Slice[u8]) -> Option[u64] {
     root
 }
 fn resolve(
-    in root: Slice[u8],
-    in entries: Entries,
+    in scope: Scope,
     entry: u64,
     budget: u64,
     inout lib: Library
 ) -> Option[u64] eff [Ffi[StdFs]] {
+    let path = entry_join(in scope.source.as_slice(), in scope.entries, entry);
     for i in 0..lib.compiled.len() {
         match lib.compiled.try_get(i) {
-            Option::Some(v) => if v.entry == entry {
+            Option::Some(v) => if v.file.as_slice().eq(in path.as_slice()) {
                 return Option::Some(i);
             },
             Option::None => return Option::None,
@@ -85,16 +195,15 @@ fn resolve(
         return Option::None;
     }
     for ancestor in lib.active {
-        if ancestor == entry {
+        if ancestor.as_slice().eq(in path.as_slice()) {
             return Option::None;
         }
     }
-    let path = entry_join(in root, in entries, entry);
     let src = match regular_text(in path.as_slice()) {
         Option::Some(v) => v,
         Option::None => return Option::None,
     };
-    if !observe(inout lib, entry, in src.as_str()) {
+    if !observe(inout lib, in path.as_slice(), in src.as_str()) {
         return Option::None;
     }
     if src.len() > wrapping_sub(MAX_INTERFACE_BYTES, lib.bytes) {
@@ -103,9 +212,15 @@ fn resolve(
     lib.bytes = wrapping_add(lib.bytes, src.len());
     let mut error = Report { status: 0, start: 0, end: 0 };
     let depth = lib.active.len();
-    lib.active.push(entry);
-    let linked = link(in root, in entries, entry, in src.as_str(), budget, inout lib, inout error);
-    lib.active.truncate(depth);
+    lib.active.push(sink path);
+    let linked = link(in scope, entry, in src.as_str(), budget, inout lib, inout error);
+    let file = match lib.active.pop() {
+        Option::Some(v) => v,
+        Option::None => return Option::None,
+    };
+    if lib.active.len() != depth {
+        return Option::None;
+    }
     let module = match linked {
         Option::Some(v) => v,
         Option::None => return Option::None,
@@ -117,21 +232,48 @@ fn resolve(
     let mut stamp = String::new();
     digest_hex(blake3(in module.source.as_bytes()), inout stamp);
     let index = lib.compiled.len();
-    lib.compiled.push(Interface { entry: entry, exports: exports, stamp: stamp });
+    lib.compiled.push(Interface { file: file, exports: exports, stamp: stamp });
     Option::Some(index)
 }
+fn imported(
+    in scope: Scope,
+    in binding: @vesper/verify-source::logic_interface::Binding,
+    budget: u64,
+    inout lib: Library
+) -> Option[u64] eff [Ffi[StdFs]] {
+    if binding.package.len() == 0 {
+        let entry = match find(in scope.entries, in binding.path.as_slice()) {
+            Option::Some(v) => v,
+            Option::None => return Option::None,
+        };
+        return resolve(in scope, entry, budget, inout lib);
+    }
+    let target = match dependency(
+        in scope.package.as_slice(),
+        in scope.manifest,
+        in binding.package.as_bytes(),
+        inout lib
+    ) {
+        Option::Some(v) => v,
+        Option::None => return Option::None,
+    };
+    let entry = match find(in target.entries, in binding.path.as_slice()) {
+        Option::Some(v) => v,
+        Option::None => return Option::None,
+    };
+    resolve(in target, entry, budget, inout lib)
+}
 pub fn link(
-    in root: Slice[u8],
-    in entries: Entries,
+    in scope: Scope,
     entry: u64,
     in source: Str,
     budget: u64,
     inout lib: Library,
     inout failure: Report
 ) -> Option[Linked] eff [Ffi[StdFs]] {
-    let a = entry_start(in entries, entry);
-    let b = entry_end(in entries, entry);
-    let uses = match imports(in source.as_bytes(), in entries.bytes[a..b]) {
+    let a = entry_start(in scope.entries, entry);
+    let b = entry_end(in scope.entries, entry);
+    let uses = match imports(in source.as_bytes(), in scope.entries.bytes[a..b]) {
         Option::Some(v) => v,
         Option::None => return Option::None,
     };
@@ -139,11 +281,7 @@ pub fn link(
     for binding in uses.bindings {
         failure.start = binding.start;
         failure.end = binding.end;
-        let producer = match find(in entries, in binding.path.as_slice()) {
-            Option::Some(v) => v,
-            Option::None => return Option::None,
-        };
-        let index = match resolve(in root, in entries, producer, budget, inout lib) {
+        let index = match imported(in scope, in binding, budget, inout lib) {
             Option::Some(v) => v,
             Option::None => return Option::None,
         };

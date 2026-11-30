@@ -8,7 +8,10 @@ use @vesper/front::util::w32;
 use @vesper/front::lex::{
     lex_spec_with_limits, max_source_bytes, max_tokens, max_diagnostics, trivia_kind, token_end
 };
-use @vesper/front::kinds::{k_eof, k_lower, k_semi, k_l_brace, k_r_brace, k_comma, k_colon_colon};
+use @vesper/front::kinds::{
+    k_at, k_eof, k_int, k_lower, k_minus, k_semi, k_slash, k_l_brace, k_r_brace, k_comma,
+    k_colon_colon
+};
 const MAX_IMPORTS: u64 = 128;
 const FIRST_PARAMETER: u8 = 97;
 const SLASH: u8 = 47;
@@ -19,6 +22,7 @@ const PARENT: Str = "super";
 const ALIAS: Str = "as";
 pub struct Binding {
     pub reexport: bool,
+    pub package: String,
     pub path: ChunkSeq[u8],
     pub name: String,
     pub alias: String,
@@ -51,6 +55,33 @@ fn word(in t: Tokens, in src: Slice[u8], inout pos: u64) -> Option[String] {
     advance(in t, inout pos);
     String::from_utf8(in src[s..e])
 }
+fn package(in t: Tokens, in src: Slice[u8], inout pos: u64) -> Option[String] {
+    let start = w32(in t.start, pos);
+    let mut end = token_end(in t, pos);
+    advance(in t, inout pos);
+    let mut slash = false;
+    let mut segment = false;
+    while w32(in t.start, pos) == end {
+        let k = kind(in t, pos);
+        if k == k_slash() {
+            if !segment || slash {
+                return Option::None;
+            }
+            slash = true;
+            segment = false;
+        } else if k == k_lower() || k == k_int() || k == k_minus() {
+            segment = true;
+        } else {
+            break;
+        }
+        end = token_end(in t, pos);
+        advance(in t, inout pos);
+    }
+    if !slash || !segment {
+        return Option::None;
+    }
+    String::from_utf8(in src[start..end])
+}
 fn append_name(inout path: ChunkSeq[u8], in name: Str) {
     if path.len() != 0 {
         path.push(SLASH);
@@ -78,6 +109,7 @@ fn binding(
     in t: Tokens,
     in src: Slice[u8],
     inout pos: u64,
+    in origin: Str,
     in path: ChunkSeq[u8],
     sink name: String,
     start: u64,
@@ -103,8 +135,11 @@ fn binding(
         file.extend(in path.as_slice());
         file.extend(in ".ves".as_bytes());
     }
+    let mut package_name = String::new();
+    package_name.push_str(in origin);
     imports.bindings.push(Binding {
         reexport: reexport,
+        package: package_name,
         path: file,
         name: name,
         alias: alias,
@@ -140,9 +175,12 @@ pub fn imports(in src: Slice[u8], in relative: Slice[u8]) -> Option[Imports] {
         advance(in t, inout pos);
         let first = result.bindings.len();
         let mut path = ChunkSeq::new[u8]();
-        if token_spells(in t, pos, in src, in ROOT) {
+        let mut origin = String::new();
+        let own = token_spells(in t, pos, in src, in ROOT);
+        let ancestor = token_spells(in t, pos, in src, in PARENT);
+        if own {
             advance(in t, inout pos);
-        } else if token_spells(in t, pos, in src, in PARENT) {
+        } else if ancestor {
             path.extend(in relative);
             if !parent(inout path) || is_root(in relative) {
                 return Option::None;
@@ -160,7 +198,17 @@ pub fn imports(in src: Slice[u8], in relative: Slice[u8]) -> Option[Imports] {
                 pos = peek;
                 advance(in t, inout pos);
             }
-        } else {
+        } else if kind(in t, pos) == k_at() {
+            origin = match package(in t, in src, inout pos) {
+                Option::Some(v) => v,
+                Option::None => return Option::None,
+            };
+        }
+        if !own
+            && !ancestor
+            && (origin.len() == 0
+                || origin.as_bytes().eq(in self::standard_import::STANDARD_PACKAGE.as_bytes()))
+        {
             while kind(in t, pos) != k_semi() {
                 if kind(in t, pos) == k_eof() {
                     return Option::None;
@@ -187,6 +235,7 @@ pub fn imports(in src: Slice[u8], in relative: Slice[u8]) -> Option[Imports] {
                         in t,
                         in src,
                         inout pos,
+                        in origin.as_str(),
                         in path,
                         sink name,
                         start,
@@ -222,6 +271,7 @@ pub fn imports(in src: Slice[u8], in relative: Slice[u8]) -> Option[Imports] {
                 in t,
                 in src,
                 inout pos,
+                in origin.as_str(),
                 in path,
                 sink name,
                 start,
