@@ -3,7 +3,7 @@
 Native lowering of the numeric and memory families in Vesper: self-hosting
 wave SH4, lane 11 (#1285). The Rust lowering stays the default compiler; this
 package is compared with it by
-`crates/vesper-codegen-numeric-test/tests/self_host_codegen_numeric.rs`.
+`crates/vesper-cranelift-sys/tests/numeric_runtime.rs`.
 
 | File | Ports | Compared by |
 |---|---|---|
