@@ -1066,6 +1066,15 @@ impl<'a> Parser<'a> {
     }
     /// At the root of a qualified path: `self::`, `super::` or
     /// `@scope/name::` (manuscript ch 11.3, "Qualified paths").
+    fn at_dyn_type(&self, at: usize) -> bool {
+        self.at_word(at, DYN_TYPE)
+            && match self.nth(at + 1) {
+                K::Upper | K::At => true,
+                K::Lower | K::SelfKw => self.nth(at + 2) == K::ColonColon,
+                _ => false,
+            }
+    }
+
     fn at_path_root(&self) -> bool {
         match self.kind() {
             K::SelfKw => self.nth(1) == K::ColonColon,
@@ -2213,7 +2222,7 @@ impl<'a> Parser<'a> {
         let mut after_as = false;
         for token in self.tokens[self.pos..].iter().filter(|t| !t.kind.trivia()) {
             let k = token.kind;
-            if after_as && matches!(k, K::Upper | K::Lower | K::At) {
+            if after_as && matches!(k, K::Upper | K::Lower | K::At | K::SelfKw) {
                 return BracketType::Projection;
             }
             after_as =
@@ -2341,9 +2350,7 @@ impl<'a> Parser<'a> {
             }
             self.expect(K::RBracket);
             Type::Named(SHAPE_TYPE.into(), dims)
-        } else if self.at_word(0, DYN_TYPE)
-            && (matches!(self.nth(1), K::Upper | K::At) || self.nth(2) == K::ColonColon)
-        {
+        } else if self.at_dyn_type(0) {
             // `dyn Trait[args]` (manuscript §5 `DynType`, §7.1).
             self.bump_token();
             let name = self.scoped_item_name();
@@ -2760,7 +2767,7 @@ impl<'a> Parser<'a> {
                 } else if self.at(K::Lower)
                     && !self.primitive()
                     && !self.at_path_root()
-                    && !(self.at_word(0, DYN_TYPE) && self.nth(1) == K::Upper)
+                    && !self.at_dyn_type(0)
                 {
                     let label = self.bump();
                     if self.eat(K::Colon) {
@@ -4021,7 +4028,7 @@ impl<'a> Parser<'a> {
                             text == "fn"
                                 || (text == "super" && self.nth(2) == K::ColonColon)
                                 // `Box::new[dyn Trait](x)` (§7.3)
-                                || (text == DYN_TYPE && self.nth(2) == K::Upper)
+                                || self.at_dyn_type(1)
                                 || (vesper_core::numeric::is_scalar_name(text)
                                     && !matches!(text, "Unit" | "Never"))
                         };

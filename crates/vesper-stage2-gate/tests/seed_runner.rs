@@ -231,13 +231,10 @@ fn stage2_resolves_trait_and_model_names_in_their_modules() {
         let dir = fresh("trait-model-namespaces");
         let compiler = stage_a(&dir);
         let package = dir.join("wrap");
-        write_probe(
-            &package,
-            &manifest("trait-model-namespaces"),
-            r#"use self::left::{Point as LPoint, Score as LeftScore, Selected as LeftModel};
+        let source = r#"use self::left::{Point as LPoint, Score as LeftScore, Selected as LeftModel};
 use self::right as rhs;
 
-fn left_value(in point: LPoint) -> [LPoint as LeftScore]::Out {
+fn left_value(in point: LPoint) -> [LPoint as self::left::Score]::Out {
     with model LeftModel { LeftScore::score(point) }
 }
 
@@ -247,8 +244,8 @@ fn main() -> u64 {
     let right_value: [rhs::Point as rhs::Score]::Out = with model rhs::Selected { rhs::Score::score(b) };
     left_value(a) +% right_value
 }
-"#,
-        );
+"#;
+        write_probe(&package, &manifest("trait-model-namespaces"), source);
         let module = r#"pub copy struct Point { n: u64 }
 pub trait Score { type Out: mod copy; fn score(in self) -> Self::Out; }
 impl Score for Point { type Out = u64; fn score(in self) -> u64 { self.n } }
@@ -256,6 +253,8 @@ pub model Selected: Score for Point {
     type Out = u64;
     fn score(in self) -> u64 { self.n *% 2 }
 }
+pub trait Read { fn read(in self) -> u64; }
+impl Read for Point { fn read(in self) -> u64 { self.n } }
 "#;
         std::fs::write(package.join("src/left.ves"), module).unwrap();
         std::fs::write(package.join("src/right.ves"), module).unwrap();
@@ -263,6 +262,18 @@ pub model Selected: Score for Point {
         assert_eq!(
             support::run(&component, &support::Ctx::default()).unwrap(),
             42
+        );
+
+        let boxed = source.replace(
+            "left_value(a) +% right_value",
+            r#"let boxed: Box[dyn rhs::Read] = Box::new[dyn self::right::Read](b);
+    if boxed.read() == 11 { left_value(a) +% right_value } else { 0 }"#,
+        );
+        std::fs::write(package.join("src/lib.ves"), boxed).unwrap();
+        let error = build_compiler_package_probe(&compiler, &dir).unwrap_err();
+        assert!(
+            error.contains("boxed trait objects require a backend with vtable support"),
+            "{error}"
         );
     });
 }

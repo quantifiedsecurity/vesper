@@ -3061,9 +3061,9 @@ impl Renamer<'_> {
                     *t = Type::Infer;
                 }
             }
-            Type::Named(n, args) if n == PROJECTION_TYPE && args.len() == 3 => {
-                self.ty(&mut args[0], span);
-                if let Type::Named(trait_name, trait_args) = &mut args[1] {
+            Type::Named(n, args) if n == PROJECTION_TYPE && args.len() == PROJECTION_ARITY => {
+                self.ty(&mut args[PROJECTION_SUBJECT], span);
+                if let Type::Named(trait_name, trait_args) = &mut args[PROJECTION_TRAIT] {
                     if trait_name != PROJECTION_ANY_TRAIT {
                         self.scoped_name(trait_name, span, Kind::Trait);
                     }
