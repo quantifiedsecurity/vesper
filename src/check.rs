@@ -704,26 +704,21 @@ struct Binding {
     /// rejected (E0313).
     frozen: bool,
 }
-impl Binding {
-    fn remember_move(&mut self, path: &[String], span: Span) {
-        if self.move_causes.len() >= MAX_MOVE_CAUSES
-            || path.len() > 64
-            || path
-                .iter()
-                .try_fold(0usize, |n, p| n.checked_add(p.len()))
-                .is_none_or(|n| n > 1024)
-            || self
-                .move_causes
-                .iter()
-                .any(|c| c.path == path && c.span == span)
-        {
-            return;
-        }
-        self.move_causes.push(MoveCause {
-            path: path.to_vec(),
-            span,
-        });
+fn remember_move(causes: &mut Vec<MoveCause>, path: &[String], span: Span) {
+    if causes.len() >= MAX_MOVE_CAUSES
+        || path.len() > 64
+        || path
+            .iter()
+            .try_fold(0usize, |n, p| n.checked_add(p.len()))
+            .is_none_or(|n| n > 1024)
+        || causes.iter().any(|c| c.path == path && c.span == span)
+    {
+        return;
     }
+    causes.push(MoveCause {
+        path: path.to_vec(),
+        span,
+    });
 }
 #[derive(Debug, Clone)]
 struct HandlerFrame {
@@ -734,6 +729,11 @@ struct HandlerFrame {
 #[derive(Debug, Clone, Default)]
 struct Env {
     bindings: BTreeMap<String, Binding>,
+}
+enum BranchJoin<'a> {
+    If { then: &'a Env, otherwise: &'a Env },
+    ShortCircuit { skipped: &'a Env },
+    AnotherExit { exit: &'a Env },
 }
 // Forked environments share stamps until their bindings are reassigned.
 fn mutation_stamp() -> u64 {
@@ -1893,7 +1893,7 @@ impl Checker<'_> {
                     // Keep error recovery unchanged, but failed move attempts
                     // are not witnesses of a preceding ownership transfer.
                     if transfer_allowed {
-                        b.remember_move(&p.path, span.clone());
+                        remember_move(&mut b.move_causes, &p.path, span.clone());
                     }
                 }
             }
@@ -2141,7 +2141,11 @@ impl Checker<'_> {
                 }
             }
             ExprKind::Block { statements, tail } => {
-                let original = env.clone();
+                let incoming: BTreeMap<_, _> = env
+                    .bindings
+                    .iter()
+                    .map(|(name, binding)| (name.clone(), binding.span.clone()))
+                    .collect();
                 self.shadowed.push(BTreeMap::new());
                 let mut result = Type::unit();
                 for s in statements {
@@ -2196,8 +2200,8 @@ impl Checker<'_> {
                             }
                             for n in pattern_names(pat) {
                                 if let (Some(before), Some(current)) =
-                                    (original.bindings.get(&n), env.bindings.get(&n))
-                                    && before.span == current.span
+                                    (incoming.get(&n), env.bindings.get(&n))
+                                    && *before == current.span
                                     && let Some(shadowed) = self.shadowed.last_mut()
                                 {
                                     shadowed.insert(n, current.clone());
@@ -2223,11 +2227,10 @@ impl Checker<'_> {
                             }
                             if !self.view_sources.is_empty() {
                                 for n in pattern_names(pat) {
-                                    let outer = original
-                                        .bindings
+                                    let outer = incoming
                                         .get(&n)
                                         .zip(env.bindings.get(&n))
-                                        .is_some_and(|(a, b)| a.span == b.span);
+                                        .is_some_and(|(a, b)| *a == b.span);
                                     if env.bindings.contains_key(&n) && !outer {
                                         let p = Place {
                                             root: n,
@@ -2286,12 +2289,7 @@ impl Checker<'_> {
                 let locals = env
                     .bindings
                     .iter()
-                    .filter(|(n, b)| {
-                        original
-                            .bindings
-                            .get(*n)
-                            .is_none_or(|old| old.span != b.span)
-                    })
+                    .filter(|(n, b)| incoming.get(*n).is_none_or(|old| *old != b.span))
                     .map(|(n, _)| n.clone())
                     .collect::<Vec<_>>();
                 self.exhaust(env, locals.clone(), e.span.clone());
@@ -2414,11 +2412,14 @@ impl Checker<'_> {
                     self.dead += usize::from(dead);
                     let b = self.expr_expected(r, env, Usage::Own, &right_goal);
                     self.dead -= usize::from(dead);
-                    let after = env.clone();
                     if dead {
                         *env = before;
                     } else {
-                        self.merge(env, &before, &after, e.span.clone());
+                        self.merge(
+                            env,
+                            BranchJoin::ShortCircuit { skipped: &before },
+                            e.span.clone(),
+                        );
                     }
                     b
                 } else if matches!(op.as_str(), "/" | "%") {
@@ -2626,7 +2627,6 @@ impl Checker<'_> {
             } => {
                 let t = self.expr(condition, env, Usage::Own);
                 self.expect_type(&Type::named("bool"), &t, condition.span.clone());
-                let original = env.clone();
                 let mut left = env.clone();
                 self.refine_condition(condition, &mut left, true);
                 let a = self.expr_expected(then, &mut left, Usage::Own, expected);
@@ -2648,23 +2648,14 @@ impl Checker<'_> {
                 } else if b.name() == "Never" {
                     *env = left;
                 } else {
-                    self.merge(env, &left, &right, e.span.clone());
-                    for (name, binding) in &mut env.bindings {
-                        if binding.integer.is_none()
-                            && let (Some(before), Some(a), Some(b)) = (
-                                original.bindings.get(name),
-                                left.bindings.get(name),
-                                right.bindings.get(name),
-                            )
-                            && binding.span == before.span
-                            && a.span == before.span
-                            && b.span == before.span
-                            && before.mutation == a.mutation
-                            && before.mutation == b.mutation
-                        {
-                            binding.integer = before.integer;
-                        }
-                    }
+                    self.merge(
+                        env,
+                        BranchJoin::If {
+                            then: &left,
+                            otherwise: &right,
+                        },
+                        e.span.clone(),
+                    );
                 }
                 result
             }
@@ -2712,7 +2703,7 @@ impl Checker<'_> {
                         }
                     }
                 }
-                let original = env.clone();
+                let original = &*env;
                 let mut branches = vec![];
                 let mut result = Type::named("Never");
                 let bindings = |env: &Env| {
@@ -2729,12 +2720,12 @@ impl Checker<'_> {
                 };
                 for group in rows.chunk_by(|a, b| a.1.span == b.1.span) {
                     let (pat, body) = &group[0];
-                    let mut arm = original.clone();
+                    let mut arm = (*original).clone();
                     let pass = borrowed.unwrap_or(Pass::Sink);
                     self.bind_mode(pat, &t, &mut arm, pass);
                     let typed = bindings(&arm);
                     for (alternative, _) in &group[1..] {
-                        let mut alt = original.clone();
+                        let mut alt = (*original).clone();
                         self.bind_mode(alternative, &t, &mut alt, pass);
                         if bindings(&alt) != typed {
                             self.error(
@@ -2809,11 +2800,15 @@ impl Checker<'_> {
                         &result,
                     );
                 }
-                if let Some(first) = branches.first() {
-                    *env = first.clone();
-                    for branch in branches.iter().skip(1) {
-                        let prev = env.clone();
-                        self.merge(env, &prev, branch, e.span.clone());
+                let mut branches = branches.into_iter();
+                if let Some(first) = branches.next() {
+                    *env = first;
+                    for branch in branches {
+                        self.merge(
+                            env,
+                            BranchJoin::AnotherExit { exit: &branch },
+                            e.span.clone(),
+                        );
                     }
                 }
                 result
@@ -4576,9 +4571,16 @@ impl Checker<'_> {
             }
         }
     }
-    fn merge(&mut self, env: &mut Env, a: &Env, b: &Env, span: Span) {
+    fn merge(&mut self, env: &mut Env, branches: BranchJoin<'_>, span: Span) {
         for (n, binding) in &mut env.bindings {
-            if let (Some(x), Some(y)) = (a.bindings.get(n), b.bindings.get(n)) {
+            let (left, right) = match branches {
+                BranchJoin::If { then, otherwise } => {
+                    (then.bindings.get(n), otherwise.bindings.get(n))
+                }
+                BranchJoin::ShortCircuit { skipped } => (skipped.bindings.get(n), Some(&*binding)),
+                BranchJoin::AnotherExit { exit } => (Some(&*binding), exit.bindings.get(n)),
+            };
+            if let (Some(x), Some(y)) = (left, right) {
                 if self.mode(&binding.ty) == Mode::Linear && x.moved != y.moved {
                     self.error(
                         "E0309",
@@ -4606,18 +4608,18 @@ impl Checker<'_> {
                         "Returning control-flow paths must agree on linear ownership state; borrowed parameters do not transfer ownership.",
                     );
                 }
-                binding.moved = x.moved.iter().chain(&y.moved).cloned().collect();
-                binding.moved.sort();
-                binding.moved.dedup();
-                binding.move_causes.clear();
+                let mut moved: Vec<_> = x.moved.iter().chain(&y.moved).cloned().collect();
+                moved.sort();
+                moved.dedup();
+                let mut move_causes = Vec::new();
                 for branch in [x, y] {
                     if branch.span == binding.span {
                         for cause in &branch.move_causes {
-                            binding.remember_move(&cause.path, cause.span.clone());
+                            remember_move(&mut move_causes, &cause.path, cause.span.clone());
                         }
                     }
                 }
-                binding.mutation = if x.span == y.span && x.mutation == y.mutation {
+                let mutation = if x.span == y.span && x.mutation == y.mutation {
                     x.mutation
                 } else {
                     mutation_stamp()
@@ -4625,17 +4627,37 @@ impl Checker<'_> {
                 // Each branch's bounds hold where it ends, so their hull
                 // holds after the join, under the joined identity.
                 let looped = Self::loop_range(x) && Self::loop_range(y);
-                binding.range = (x.span == y.span)
+                let range = (x.span == y.span)
                     .then(|| Self::binding_bounds(x).zip(Self::binding_bounds(y)))
                     .flatten()
                     .map(|((a, b), (c, d))| IntRange {
                         lo: a.min(c),
                         hi: b.max(d),
-                        at: binding.mutation,
+                        at: mutation,
                         looped,
                     });
-                binding.integer = x.integer.filter(|n| Some(*n) == y.integer);
-                binding.nonzero = x.nonzero && y.nonzero;
+                let integer = x.integer.filter(|n| Some(*n) == y.integer).or_else(|| {
+                    // The destination of an if join is still the incoming
+                    // environment. Pure branch refinements may disagree even
+                    // though both paths kept the same actual integer value.
+                    if matches!(branches, BranchJoin::If { .. })
+                        && x.span == binding.span
+                        && y.span == binding.span
+                        && x.mutation == binding.mutation
+                        && y.mutation == binding.mutation
+                    {
+                        binding.integer
+                    } else {
+                        None
+                    }
+                });
+                let nonzero = x.nonzero && y.nonzero;
+                binding.moved = moved;
+                binding.move_causes = move_causes;
+                binding.mutation = mutation;
+                binding.range = range;
+                binding.integer = integer;
+                binding.nonzero = nonzero;
             } else {
                 // A missing branch binding cannot certify an unchanged value.
                 binding.mutation = mutation_stamp();

@@ -17,7 +17,7 @@
 //!   `return` may leave a handled body (abandoning its handler) but not a
 //!   handler clause or a `region` block, and not a handler with linear state
 //!   or an active `inout` argument loan (E0402).
-use super::{Binding, Checker, Env, Usage, compatible, unresolved};
+use super::{Binding, BranchJoin, Checker, Env, Usage, compatible, unresolved};
 use crate::ast::*;
 use std::collections::BTreeMap;
 
@@ -266,8 +266,7 @@ impl Checker<'_> {
         if let Some(first) = exits.next() {
             *env = first;
             for exit in exits {
-                let previous = env.clone();
-                self.merge(env, &previous, &exit, span.clone());
+                self.merge(env, BranchJoin::AnotherExit { exit: &exit }, span.clone());
             }
             if value { result } else { Type::unit() }
         } else {
