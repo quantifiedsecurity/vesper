@@ -317,7 +317,7 @@ impl Checker<'_> {
             Some(p) if store && !view => {
                 let t = self.place(&p, env, Usage::Borrow(Pass::Inout), s.expr.span.clone());
                 self.types.insert(key, t.clone());
-                if let Some(b) = env.bindings.get_mut(&p.root) {
+                if let Some(b) = env.binding_mut(&p.root) {
                     b.mutation = super::mutation_stamp();
                     b.integer = None;
                 }

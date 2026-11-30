@@ -285,7 +285,7 @@ impl Checker<'_> {
                 self.primitive_failure(env, at.clone());
             }
         }
-        if let Some(binding) = env.bindings.get_mut(&p.root) {
+        if let Some(binding) = env.binding_mut(&p.root) {
             binding.mutation = super::mutation_stamp();
             binding.integer = None;
             binding.nonzero = false;

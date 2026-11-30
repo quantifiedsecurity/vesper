@@ -260,7 +260,7 @@ impl Checker<'_> {
         // The places now hold other values: forget their facts, as an
         // `inout` argument of a call does.
         for (place, _) in &places {
-            if let Some(binding) = env.bindings.get_mut(&place.root) {
+            if let Some(binding) = env.binding_mut(&place.root) {
                 binding.mutation = super::mutation_stamp();
                 binding.integer = None;
                 binding.nonzero = false;
@@ -776,7 +776,7 @@ impl Checker<'_> {
             };
             let t = self.place(&p, env, Usage::Borrow(Pass::Inout), base.span.clone());
             self.types.insert((base.span.start, base.span.end), t);
-            if let Some(b) = env.bindings.get_mut(&p.root) {
+            if let Some(b) = env.binding_mut(&p.root) {
                 b.mutation = super::mutation_stamp();
             }
         } else {

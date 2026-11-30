@@ -158,13 +158,14 @@ impl Checker<'_> {
         // that names it (closures capture by value, handler clauses capture
         // snapshots), so a local the body names nowhere as a written place
         // keeps its facts. A borrowed `inout` parameter stays conservative.
-        for (name, b) in &mut env.bindings {
-            if written.contains(name) || (calls && b.pass == Pass::Inout) {
+        env.edit_where(
+            |name, b| written.contains(name) || (calls && b.pass == Pass::Inout),
+            |b| {
                 b.mutation = super::mutation_stamp();
                 b.integer = None;
                 b.nonzero = false;
-            }
-        }
+            },
+        );
     }
 
     /// Checks a loop body as a [`LoopFrame`]. `bind` introduces a `for`
@@ -201,7 +202,7 @@ impl Checker<'_> {
             }
             self.bind(pat, ty, env);
             if let PatternKind::Bind(n) = &pat.kind
-                && let Some(b) = env.bindings.get_mut(n)
+                && let Some(b) = env.binding_mut(n)
             {
                 b.nonzero = nonzero;
                 // The index stays in its range (which proves array indices
@@ -226,7 +227,9 @@ impl Checker<'_> {
         for n in names {
             env.bindings.remove(&n);
         }
-        env.bindings.extend(shadowed.clone());
+        for (name, binding) in &shadowed {
+            env.bindings.insert(name.clone(), binding.clone());
+        }
         if t.name() != "Never" {
             self.back_edge(&entry, env, &span);
         }
@@ -250,9 +253,9 @@ impl Checker<'_> {
             .into_iter()
             .map(|mut exit| {
                 for (name, old) in &shadowed {
-                    exit.bindings
-                        .entry(name.clone())
-                        .or_insert_with(|| old.clone());
+                    if !exit.bindings.contains_key(name) {
+                        exit.bindings.insert(name.clone(), old.clone());
+                    }
                 }
                 exit
             })
@@ -277,7 +280,7 @@ impl Checker<'_> {
     /// The environment reaching the next iteration must not have moved a
     /// binding that was live at loop entry.
     fn back_edge(&mut self, entry: &Env, env: &Env, span: &Span) {
-        for (name, before) in &entry.bindings {
+        for (name, before) in entry.bindings.iter() {
             let Some(after) = env.bindings.get(name) else {
                 continue;
             };
@@ -560,7 +563,12 @@ impl Checker<'_> {
                 exit.bindings.insert(n.clone(), b.clone());
             }
         }
-        exit.bindings.retain(|n, b| !local(&entry, n, b));
+        let snapshot = exit.bindings.clone();
+        for (name, binding) in snapshot.iter() {
+            if local(&entry, name, binding) {
+                exit.bindings.remove(name);
+            }
+        }
         exit
     }
 
