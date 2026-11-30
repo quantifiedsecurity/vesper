@@ -1,0 +1,135 @@
+// Build an entry-state VC from the post-state of each disjoint Boolean root.
+// Parameter modes and types must agree with the compiler's checked IR.
+use self::{
+    MAX_BOOLEAN_PARAMETERS, PARAMETER_WORDS, PARAM_PASS_OFFSET, PARAM_PROJECTIONS_OFFSET,
+    PARAM_TYPE_OFFSET, check_boolean_lemma_with_receipts
+};
+use @vesper/place-ir-lower::lower::L;
+use @vesper/place-ir::Tag;
+use @vesper/check-data::types::{TyPass, TyKind};
+use @vesper/coma::place_state::execute;
+use @vesper/coma::loop_state::{Clause, Failure, bound_to_ir};
+use @vesper/coma::contract::{INVALID, UNKNOWN};
+use @vesper/coma::receipt_stream::Receipts;
+use @vesper/front::util::shl;
+
+pub fn post_index(arity: u64, masks: u64, parameter: u64) -> u64 {
+    let mut i = arity;
+    for j in 0..parameter {
+        if (masks & shl(1, wrapping_u32(j))) != 0 {
+            i = wrapping_add(i, 1);
+        }
+    }
+    i
+}
+
+pub fn check(
+    in lowered: L,
+    in name: Str,
+    arity: u64,
+    masks: u64,
+    unit: bool,
+    pre: u64,
+    post: u64,
+    in clauses: ChunkSeq[Clause],
+    inout failure: Option[Failure],
+    budget: u64,
+    inout receipts: Receipts
+) -> u64 {
+    let mut function = lowered.program.fn_count();
+    for i in 0..lowered.program.fn_count() {
+        if lowered.ctx.names.spells(lowered.program.function(i).name, in name.as_bytes()) {
+            if function != lowered.program.fn_count() {
+                return INVALID;
+            }
+            function = i;
+        }
+    }
+    if function == lowered.program.fn_count() || arity > MAX_BOOLEAN_PARAMETERS {
+        return INVALID;
+    }
+    if !bound_to_ir(in lowered.program, function, in clauses) {
+        return INVALID;
+    }
+    let width = post_index(arity, masks, arity);
+    if width > MAX_BOOLEAN_PARAMETERS {
+        return INVALID;
+    }
+    let f = lowered.program.function(function);
+    let mut roots = ChunkSeq::new[u64]();
+    let rows = shl(1, wrapping_u32(arity));
+    let domain = wrapping_sub(shl(1, wrapping_u32(rows)), 1);
+    if f.hn < wrapping_add(1, wrapping_mul(PARAMETER_WORDS, arity))
+        || lowered.program.op(f.ha) != arity
+    {
+        return INVALID;
+    }
+    for i in 0..arity {
+        let off = wrapping_add(wrapping_add(f.ha, 1), wrapping_mul(i, PARAMETER_WORDS));
+        let pass = if (masks & shl(1, wrapping_u32(i))) != 0 {
+            TyPass::Inout
+        } else {
+            TyPass::In
+        };
+        let t = lowered.program.op(wrapping_add(off, PARAM_TYPE_OFFSET));
+        if lowered.program.tag(off) != Tag::Name
+            || lowered.program.op(wrapping_add(off, PARAM_PASS_OFFSET)) != pass
+            || lowered.program.op(wrapping_add(off, PARAM_PROJECTIONS_OFFSET)) != 0
+            || t >= lowered.ctx.types.nodes.len()
+        {
+            return INVALID;
+        }
+        let ty = lowered.ctx.types.node(wrapping_u32(t));
+        if ty.kind != TyKind::Named
+            || ty.n != 0
+            || !lowered.ctx.names.spells(ty.name, in "bool".as_bytes())
+        {
+            return INVALID;
+        }
+        roots.push(lowered.program.op(off));
+    }
+    let mut goal: u64 = 0;
+    let mut fuel = budget;
+    for row in 0..rows {
+        let bit = shl(1, wrapping_u32(row));
+        if (pre & bit) == 0 {
+            continue;
+        }
+        let mut initial = ChunkSeq::new[u64]();
+        for i in 0..arity {
+            initial.push(wrapping_shr_u64(row, wrapping_u32(i)) & 1);
+        }
+        let mut exhausted = false;
+        let state = match execute(
+            in lowered.program,
+            function,
+            in lowered.ctx.names,
+            in roots,
+            in initial,
+            masks,
+            inout fuel,
+            inout exhausted,
+            in clauses,
+            inout failure
+        ) {
+            Option::Some(v) => v,
+            Option::None => return if exhausted { UNKNOWN } else { INVALID },
+        };
+        if state.result.unit != unit {
+            return INVALID;
+        }
+        let mut index = row;
+        for i in 0..arity {
+            if (masks & shl(1, wrapping_u32(i))) != 0 && state.slots.try_get(i).unwrap_or(0) != 0 {
+                index = index | shl(1, wrapping_u32(post_index(arity, masks, i)));
+            }
+        }
+        if state.result.bits != 0 {
+            index = index | shl(1, wrapping_u32(width));
+        }
+        if (post & shl(1, wrapping_u32(index))) != 0 {
+            goal = goal | bit;
+        }
+    }
+    check_boolean_lemma_with_receipts(arity, pre & domain, goal, budget, inout receipts)
+}

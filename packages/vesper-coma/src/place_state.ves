@@ -1,0 +1,306 @@
+// Replay one admitted Boolean input through checked Place IR. Registers
+// snapshot reads, disjoint roots carry writes, and jump arguments transfer
+// simultaneously. Each visited block and instruction consumes work.
+use self::loop_state::{Clause, Failure, check_header};
+use @vesper/place-ir::{Program, Op, Term, Lit, Tag, Pat};
+use @vesper/check-data::names::Names;
+use @vesper/check-data::types::TyPass;
+
+const MAX_INSTRUCTIONS: u64 = 4096;
+const HEADER_WORDS: u64 = 4;
+const HEADER_PREFIX: u64 = 2;
+const INCOMING_WORDS: u64 = 2;
+const JUMP_PREFIX: u64 = 2;
+const BRANCH_WORDS: u64 = 3;
+const NO_BRANCH: u64 = 2;
+const TRUE_BIT: u64 = 1;
+const READ_WORDS: u64 = 4;
+const BIND_WORDS: u64 = 5;
+const WRITE_WORDS: u64 = 3;
+const BINARY_WORDS: u64 = 3;
+const UNARY_WORDS: u64 = 2;
+const CONST_WORDS: u64 = 3;
+const SOURCE_VALUE: u64 = 2;
+const BIND_NAME: u64 = 4;
+const NO_SLOT: u64 = 18446744073709551615;
+pub copy struct Value {
+    pub bits: u64,
+    pub unit: bool
+}
+pub struct ExitState {
+    pub slots: ChunkSeq[u64],
+    pub result: Value
+}
+
+fn slot(in names: ChunkSeq[u64], key: u64) -> u64 {
+    for i in 0..names.len() {
+        if names.try_get(i) == Option::Some(key) {
+            return i;
+        }
+    }
+    NO_SLOT
+}
+
+fn set_register(inout ids: ChunkSeq[u64], inout regs: ChunkSeq[Value], id: u64, v: Value) {
+    let index = slot(in ids, id);
+    if index == NO_SLOT {
+        ids.push(id);
+        regs.push(v);
+    } else {
+        let ok = regs.try_set(index, v);
+    }
+}
+pub fn execute(
+    in p: Program,
+    function: u64,
+    in names: Names,
+    in roots: ChunkSeq[u64],
+    in initial: ChunkSeq[u64],
+    writable: u64,
+    inout fuel: u64,
+    inout exhausted: bool,
+    in clauses: ChunkSeq[Clause],
+    inout failure: Option[Failure]
+) -> Option[ExitState] {
+    if function >= p.fn_count() || roots.len() != initial.len() {
+        return Option::None;
+    }
+    let f = p.function(function);
+    if f.bc == 0
+        || f.b0 >= p.blocks.len()
+        || f.bc > wrapping_sub(p.blocks.len(), f.b0)
+        || !p.trailer_plain(f)
+    {
+        return Option::None;
+    }
+    let mut slots = ChunkSeq::new[u64]();
+    slots.extend(in roots.as_slice());
+    let mut values = ChunkSeq::new[u64]();
+    values.extend(in initial.as_slice());
+    let mut ids = ChunkSeq::new[u64]();
+    let mut regs = ChunkSeq::new[Value]();
+    let unit = Value { bits: 0, unit: true };
+    let domain = TRUE_BIT;
+    let mut seen = ChunkSeq::new[bool]();
+    seen.resize(clauses.len(), false);
+    let mut ranks = ChunkSeq::new[i64]();
+    ranks.resize(clauses.len(), 0);
+    let mut pc: u64 = 0;
+    let mut args = ChunkSeq::new[Value]();
+    loop {
+        if pc >= f.bc {
+            return Option::None;
+        }
+        let b = p.block(wrapping_add(f.b0, pc));
+        if b.hn < HEADER_WORDS || b.ic > MAX_INSTRUCTIONS {
+            return Option::None;
+        }
+        let cost = wrapping_add(b.ic, 1);
+        if fuel < cost {
+            exhausted = true;
+            return Option::None;
+        }
+        fuel = wrapping_sub(fuel, cost);
+        let incoming = p.op(wrapping_add(b.ha, 1));
+        if incoming > f.bc {
+            return Option::None;
+        }
+        let params = wrapping_add(wrapping_mul(incoming, INCOMING_WORDS), HEADER_WORDS);
+        if params > b.hn || wrapping_sub(b.hn, params) != args.len() {
+            return Option::None;
+        }
+        let start = wrapping_add(b.ha, params);
+        if p.op(wrapping_sub(start, 1)) != args.len() {
+            return Option::None;
+        }
+        for i in 0..args.len() {
+            let pos = wrapping_add(start, i);
+            if p.tag(pos) != Tag::Value {
+                return Option::None;
+            }
+            match args.try_get(i) {
+                Option::Some(v) => set_register(inout ids, inout regs, p.op(pos), v),
+                Option::None => return Option::None,
+            }
+        }
+        args.truncate(0);
+        for k in 0..b.ic {
+            let inst = p.inst(wrapping_add(b.i0, k));
+            if inst.op == Op::Loop && clauses.len() != 0 {
+                match check_header(
+                    inst.s0,
+                    in clauses,
+                    in initial,
+                    in values,
+                    writable,
+                    inout seen,
+                    inout ranks
+                ) {
+                    Option::Some(v) => {
+                        failure = Option::Some(v);
+                        return Option::None;
+                    },
+                    Option::None => {},
+                }
+            }
+            let a = inst.a;
+            let second = wrapping_add(a, 1);
+            let third = wrapping_add(a, SOURCE_VALUE);
+            if inst.fallible != 0 {
+                return Option::None;
+            }
+            let result = if (inst.op == Op::Unit || inst.op == Op::Loop) && inst.n == 0 {
+                unit
+            } else if inst.op == Op::Const
+                && inst.n == CONST_WORDS
+                && p.op(a) == Lit::Bool
+                && p.op(second) <= 1
+                && p.op(third) == 0
+            {
+                Value { bits: if p.op(second) == 1 { domain } else { 0 }, unit: false }
+            } else if inst.op == Op::Read
+                && inst.n == READ_WORDS
+                && p.tag(a) == Tag::Name
+                && p.tag(second) == Tag::Path
+                && p.op(second) < p.path_count()
+                && p.path(p.op(second)).n == 0
+                && p.op(wrapping_sub(wrapping_add(a, READ_WORDS), 1)) == 0
+                && (p.op(third) == TyPass::In || p.op(third) == TyPass::Sink)
+            {
+                let i = slot(in slots, p.op(a));
+                match values.try_get(i) {
+                    Option::Some(v) => Value { bits: v, unit: false },
+                    Option::None => return Option::None,
+                }
+            } else if inst.op == Op::Bind
+                && inst.n == BIND_WORDS
+                && p.op(second) == Pat::Bind
+                && p.tag(a) == Tag::Value
+            {
+                let name = p.op(wrapping_add(a, BIND_NAME));
+                let existing = slot(in slots, name);
+                if existing < roots.len() {
+                    return Option::None;
+                }
+                let v = match regs.try_get(slot(in ids, p.op(a))) {
+                    Option::Some(v) => v,
+                    Option::None => return Option::None,
+                };
+                if v.unit {
+                    return Option::None;
+                }
+                if existing == NO_SLOT {
+                    slots.push(name);
+                    values.push(v.bits);
+                } else {
+                    let ok = values.try_set(existing, v.bits);
+                }
+                unit
+            } else if inst.op == Op::Write
+                && inst.n == WRITE_WORDS
+                && p.tag(a) == Tag::Name
+                && p.tag(second) == Tag::Name
+                && p.tag(third) == Tag::Value
+                && names.spells(wrapping_u32(p.op(second)), in "=".as_bytes())
+            {
+                let i = slot(in slots, p.op(a));
+                if i == NO_SLOT
+                    || (i < roots.len() && (wrapping_shr_u64(writable, wrapping_u32(i)) & 1) == 0)
+                {
+                    return Option::None;
+                }
+                let v = match regs.try_get(slot(in ids, p.op(third))) {
+                    Option::Some(v) => v,
+                    Option::None => return Option::None,
+                };
+                if v.unit || !values.try_set(i, v.bits) {
+                    return Option::None;
+                }
+                unit
+            } else if inst.op == Op::Unary || inst.op == Op::Binary {
+                let lhs = match regs.try_get(slot(in ids, p.op(second))) {
+                    Option::Some(v) => v,
+                    Option::None => return Option::None,
+                };
+                if lhs.unit || p.tag(a) != Tag::Name || p.tag(second) != Tag::Value {
+                    return Option::None;
+                }
+                let op = wrapping_u32(p.op(a));
+                let bits = if inst.op == Op::Unary
+                    && inst.n == UNARY_WORDS
+                    && names.spells(op, in "!".as_bytes())
+                {
+                    domain ^ lhs.bits
+                } else if inst.op == Op::Binary
+                    && inst.n == BINARY_WORDS
+                    && p.tag(third) == Tag::Value
+                {
+                    let rhs = match regs.try_get(slot(in ids, p.op(third))) {
+                        Option::Some(v) => v,
+                        Option::None => return Option::None,
+                    };
+                    if rhs.unit {
+                        return Option::None;
+                    }
+                    if names.spells(op, in "&&".as_bytes()) {
+                        lhs.bits & rhs.bits
+                    } else if names.spells(op, in "||".as_bytes()) {
+                        lhs.bits | rhs.bits
+                    } else if names.spells(op, in "==".as_bytes()) {
+                        domain ^ (lhs.bits ^ rhs.bits)
+                    } else if names.spells(op, in "!=".as_bytes()) {
+                        lhs.bits ^ rhs.bits
+                    } else {
+                        return Option::None;
+                    }
+                } else {
+                    return Option::None;
+                };
+                Value { bits: bits, unit: false }
+            } else {
+                return Option::None;
+            };
+            set_register(inout ids, inout regs, widen_u64(inst.dest), result);
+        }
+        if b.term == Term::Return && b.tn == 1 && p.tag(b.ta) == Tag::Value {
+            let result = match regs.try_get(slot(in ids, p.op(b.ta))) {
+                Option::Some(v) => v,
+                Option::None => return Option::None,
+            };
+            values.truncate(roots.len());
+            return Option::Some(ExitState { slots: values, result: result });
+        }
+        if b.term == Term::Jump && b.tn >= JUMP_PREFIX && p.tag(b.ta) == Tag::Block {
+            let n = p.op(wrapping_add(b.ta, 1));
+            if n != wrapping_sub(b.tn, JUMP_PREFIX) {
+                return Option::None;
+            }
+            for i in 0..n {
+                let pos = wrapping_add(wrapping_add(b.ta, JUMP_PREFIX), i);
+                if p.tag(pos) != Tag::Value {
+                    return Option::None;
+                }
+                match regs.try_get(slot(in ids, p.op(pos))) {
+                    Option::Some(v) => args.push(v),
+                    Option::None => return Option::None,
+                }
+            }
+            pc = p.op(b.ta);
+        } else if b.term == Term::Branch && b.tn == BRANCH_WORDS && p.tag(b.ta) == Tag::Value {
+            let cond = match regs.try_get(slot(in ids, p.op(b.ta))) {
+                Option::Some(v) => v,
+                Option::None => return Option::None,
+            };
+            if cond.unit {
+                return Option::None;
+            }
+            let pos = wrapping_add(b.ta, if cond.bits == 0 { NO_BRANCH } else { 1 });
+            if p.tag(pos) != Tag::Block {
+                return Option::None;
+            }
+            pc = p.op(pos);
+        } else {
+            return Option::None;
+        }
+    }
+}

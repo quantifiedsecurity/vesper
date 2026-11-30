@@ -1,0 +1,158 @@
+use self::boolean_contract::{
+    Parser, take, take_word, kind, advance, expression, IMPLICATION_PRECEDENCE
+};
+use @vesper/coma::loop_state::{Clause, Condition};
+use @vesper/front::util::w32;
+use @vesper/front::lex::{token_end, token_sym, trivia_kind};
+use self::boolean_contract::token_spells;
+use @vesper/front::kinds::{k_lower, k_let, k_match, k_fn};
+use @vesper-std/verify::{from_decimal, to_i64};
+use @vesper/front::kinds::{k_l_brace, k_r_brace, k_minus, k_int, k_if, k_else, k_eof};
+
+const INVARIANT: Str = "invariant";
+const DECREASES: Str = "decreases";
+const MAX_CLAUSES: u64 = 64;
+
+fn integer(inout p: Parser, in src: Slice[u8]) -> Option[i64] {
+    let start = w32(in p.tokens.start, p.pos);
+    let minus = take(inout p, k_minus());
+    if kind(in p) != k_int() {
+        return Option::None;
+    }
+    let end = token_end(in p.tokens, p.pos);
+    advance(inout p);
+    match from_decimal(in src[start..end]) {
+        Option::Some(v) => to_i64(in v),
+        Option::None => Option::None,
+    }
+}
+
+// On ordinary loops leave the complete guard to the executable parser.
+pub fn annotations(inout p: Parser, in src: Slice[u8], inout clauses: ChunkSeq[Clause]) -> bool {
+    let header = w32(in p.tokens.start, p.pos);
+    advance(inout p);
+    let mut found = false;
+    for i in p.pos..p.tokens.kind.len() {
+        let k = p.tokens.kind.try_get(i).unwrap_or(k_eof());
+        if k == k_l_brace() || k == k_eof() {
+            break;
+        }
+        let start = w32(in p.tokens.start, i);
+        let end = token_end(in p.tokens, i);
+        if src[start..end].eq(in INVARIANT.as_bytes())
+            || src[start..end].eq(in DECREASES.as_bytes())
+        {
+            found = true;
+            break;
+        }
+    }
+    if !found {
+        return true;
+    }
+    // The result cannot be mentioned before returning.
+    let unit = p.unit_result;
+    p.unit_result = true;
+    let guard = match expression(inout p, in src, true, IMPLICATION_PRECEDENCE, 0) {
+        Option::Some(v) => v,
+        Option::None => return false,
+    };
+    loop {
+        let start = w32(in p.tokens.start, p.pos);
+        let inv = take_word(inout p, in src, in INVARIANT);
+        if !inv && !take_word(inout p, in src, in DECREASES) {
+            break;
+        }
+        if clauses.len() >= MAX_CLAUSES {
+            return false;
+        }
+        let mut yes: i64 = 0;
+        let mut no: i64 = 0;
+        let table = if inv {
+            match expression(inout p, in src, true, IMPLICATION_PRECEDENCE, 0) {
+                Option::Some(v) => v,
+                Option::None => return false,
+            }
+        } else if take(inout p, k_if()) {
+            let pred = match expression(inout p, in src, true, IMPLICATION_PRECEDENCE, 0) {
+                Option::Some(v) => v,
+                Option::None => return false,
+            };
+            if !take(inout p, k_l_brace()) {
+                return false;
+            }
+            yes = match integer(inout p, in src) {
+                Option::Some(v) => v,
+                Option::None => return false,
+            };
+            if !take(inout p, k_r_brace())
+                || !take(inout p, k_else())
+                || !take(inout p, k_l_brace())
+            {
+                return false;
+            }
+            no = match integer(inout p, in src) {
+                Option::Some(v) => v,
+                Option::None => return false,
+            };
+            if !take(inout p, k_r_brace()) {
+                return false;
+            }
+            pred
+        } else {
+            no = match integer(inout p, in src) {
+                Option::Some(v) => v,
+                Option::None => return false,
+            };
+            0
+        };
+        clauses.push(Clause {
+            kind: if inv {
+                Condition::Invariant
+            } else {
+                Condition::Decreases
+            },
+            header: header,
+            guard: guard,
+            table: table,
+            yes: yes,
+            no: no,
+            start: start,
+            end: p.last_end
+        });
+    }
+    p.unit_result = unit;
+    kind(in p) == k_l_brace()
+}
+
+// The finite-state predicate environment binds formal parameters. Refuse
+// an annotated body whose local bindings could hide one of those names.
+pub fn unshadowed(in p: Parser, in src: Slice[u8], start: u64, end: u64) -> bool {
+    for i in start..end {
+        let k = p.tokens.kind.try_get(i).unwrap_or(k_eof());
+        if k == k_match() || k == k_fn() || token_spells(in p.tokens, i, in src, in "for") {
+            return false;
+        }
+        if k == k_let() {
+            let mut j = wrapping_add(i, 1);
+            while j < end && trivia_kind(p.tokens.kind.try_get(j).unwrap_or(k_eof())) {
+                j = wrapping_add(j, 1);
+            }
+            if token_spells(in p.tokens, j, in src, in "mut") {
+                j = wrapping_add(j, 1);
+                while j < end && trivia_kind(p.tokens.kind.try_get(j).unwrap_or(k_eof())) {
+                    j = wrapping_add(j, 1);
+                }
+            }
+            if j >= end || p.tokens.kind.try_get(j) != Option::Some(k_lower()) {
+                return false;
+            }
+            let sym = token_sym(in p.tokens, j);
+            for name in p.params {
+                if name == sym {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}

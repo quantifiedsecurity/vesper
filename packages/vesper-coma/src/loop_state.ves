@@ -1,0 +1,110 @@
+// Source obligations at checked IR loop headers. The entry bits are
+// immutable. Post-state bits use the same order as the contract parser.
+use @vesper/place-ir::{Program, Op};
+use self::contract::{INVARIANT_REFUTED, DECREASES_REFUTED};
+
+pub copy enum Condition {
+    Invariant,
+    Decreases
+}
+pub copy struct Clause {
+    pub kind: Condition,
+    pub header: u64,
+    pub table: u64,
+    pub guard: u64,
+    pub yes: i64,
+    pub no: i64,
+    pub start: u64,
+    pub end: u64
+}
+pub copy struct Failure {
+    pub status: u64,
+    pub start: u64,
+    pub end: u64
+}
+
+pub fn bound_to_ir(in p: Program, function: u64, in clauses: ChunkSeq[Clause]) -> bool {
+    if clauses.len() == 0 {
+        return true;
+    }
+    let f = p.function(function);
+    for c in clauses {
+        let mut matches: u64 = 0;
+        let mut loops: u64 = 0;
+        for i in 0..f.bc {
+            let b = p.block(wrapping_add(f.b0, i));
+            for j in 0..b.ic {
+                let inst = p.inst(wrapping_add(b.i0, j));
+                if inst.op == Op::Loop {
+                    loops = wrapping_add(loops, 1);
+                    if inst.s0 == c.header {
+                        matches = wrapping_add(matches, 1);
+                    }
+                }
+            }
+        }
+        // One loop per ranked function makes successive visits correspond
+        // exactly to iterations of the same invocation.
+        if matches != 1 || (c.kind == Condition::Decreases && loops != 1) {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn check_header(
+    header: u64,
+    in clauses: ChunkSeq[Clause],
+    in initial: ChunkSeq[u64],
+    in current: ChunkSeq[u64],
+    masks: u64,
+    inout seen: ChunkSeq[bool],
+    inout ranks: ChunkSeq[i64]
+) -> Option[Failure] {
+    let mut index: u64 = 0;
+    let mut next = initial.len();
+    for i in 0..initial.len() {
+        if initial.try_get(i) == Option::Some(1) {
+            index = index | wrapping_shl_u64(1, wrapping_u32(i));
+        }
+        if (masks & wrapping_shl_u64(1, wrapping_u32(i))) != 0 {
+            if current.try_get(i) == Option::Some(1) {
+                index = index | wrapping_shl_u64(1, wrapping_u32(next));
+            }
+            next = wrapping_add(next, 1);
+        }
+    }
+    for i in 0..clauses.len() {
+        match clauses.try_get(i) {
+            Option::Some(c) => if c.header == header {
+                let yes = (c.table & wrapping_shl_u64(1, wrapping_u32(index))) != 0;
+                if c.kind == Condition::Invariant {
+                    if !yes {
+                        return Option::Some(Failure {
+                            status: INVARIANT_REFUTED,
+                            start: c.start,
+                            end: c.end
+                        });
+                    }
+                } else {
+                    let rank = if yes { c.yes } else { c.no };
+                    let active = (c.guard & wrapping_shl_u64(1, wrapping_u32(index))) != 0;
+                    if (active && rank < 0)
+                        || (seen.try_get(i).unwrap_or(false)
+                            && rank >= ranks.try_get(i).unwrap_or(0))
+                    {
+                        return Option::Some(Failure {
+                            status: DECREASES_REFUTED,
+                            start: c.start,
+                            end: c.end
+                        });
+                    }
+                    let ok = seen.try_set(i, active);
+                    let ok = ranks.try_set(i, rank);
+                }
+            },
+            Option::None => {},
+        }
+    }
+    Option::None
+}
