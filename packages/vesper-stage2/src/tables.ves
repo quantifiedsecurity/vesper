@@ -46,6 +46,105 @@ const FLOAT_LITERAL_PREFIX: Str = "nearest_";
 // `arrays::MAX_CONST_DEPTH`.
 const MAX_CONST_DEPTH: u64 = 64;
 
+const ADD_FLOAT: Str = "+";
+const MULTIPLY_FLOAT: Str = "*";
+const DIVIDE_FLOAT: Str = "/";
+const REMAINDER_FLOAT: Str = "%";
+const FLOAT64_EXPONENT_MASK: u64 = 0x7ff0_0000_0000_0000;
+
+enum FloatConstantOp {
+    Add,
+    Subtract,
+    Multiply,
+    Divide,
+    Remainder,
+}
+
+fn float_constant_op(in names: Names, sym: u32) -> Option[FloatConstantOp] {
+    if names.spells(sym, in ADD_FLOAT.as_bytes()) {
+        Option::Some(FloatConstantOp::Add)
+    } else if names.spells(sym, in NEGATE.as_bytes()) {
+        Option::Some(FloatConstantOp::Subtract)
+    } else if names.spells(sym, in MULTIPLY_FLOAT.as_bytes()) {
+        Option::Some(FloatConstantOp::Multiply)
+    } else if names.spells(sym, in DIVIDE_FLOAT.as_bytes()) {
+        Option::Some(FloatConstantOp::Divide)
+    } else if names.spells(sym, in REMAINDER_FLOAT.as_bytes()) {
+        Option::Some(FloatConstantOp::Remainder)
+    } else {
+        Option::None
+    }
+}
+
+fn fold_f64(op: FloatConstantOp, a: f64, b: f64) -> f64 {
+    match op {
+        FloatConstantOp::Add => a + b,
+        FloatConstantOp::Subtract => a - b,
+        FloatConstantOp::Multiply => a * b,
+        FloatConstantOp::Divide => a / b,
+        FloatConstantOp::Remainder => a % b,
+    }
+}
+
+fn fold_f32(op: FloatConstantOp, a: f32, b: f32) -> f32 {
+    match op {
+        FloatConstantOp::Add => a + b,
+        FloatConstantOp::Subtract => a - b,
+        FloatConstantOp::Multiply => a * b,
+        FloatConstantOp::Divide => a / b,
+        FloatConstantOp::Remainder => a % b,
+    }
+}
+
+fn float_literal(site: Ex, value: f64) -> Option[Ex] {
+    let bits = to_bits_f64(value);
+    if bits & FLOAT64_EXPONENT_MASK == FLOAT64_EXPONENT_MASK {
+        return Option::None;
+    }
+    Option::Some(Ex {
+        kind: X_LITERAL,
+        s0: site.s0,
+        s1: site.s1,
+        a: Lit::Float,
+        b: bits,
+        c: 0,
+        n: 0,
+        m: 0,
+        x: 0
+    })
+}
+
+fn fold_float_binary(
+    in names: Names,
+    in types: Types,
+    in world: World,
+    site: Ex,
+    left: Ex,
+    right: Ex
+) -> Option[Ex] {
+    if left.kind != X_LITERAL
+        || left.a != Lit::Float
+        || right.kind != X_LITERAL
+        || right.a != Lit::Float
+    {
+        return Option::None;
+    }
+    let ty = types.name(world.expr_type(site.s0, site.s1));
+    let op = match float_constant_op(in names, n32(site.a)) {
+        Option::Some(op) => op,
+        Option::None => return Option::None,
+    };
+    let a = from_bits_f64(left.b);
+    let b = from_bits_f64(right.b);
+    if ty == world.k.f32_ {
+        float_literal(site, widen_f64(fold_f32(op, nearest_f32(a), nearest_f32(b))))
+    } else if ty == world.k.f64_ {
+        float_literal(site, fold_f64(op, a, b))
+    } else {
+        Option::None
+    }
+}
+
 fn ex(in a: Ast, id: u64) -> Option[Ex] {
     if id == NONE64 {
         return Option::None;
@@ -422,7 +521,13 @@ impl ConstantNormalizer {
         let body = self.expression(inout a, in names, in types, in world, f.body, depth);
         self.bindings.truncate(mark);
         self.first_binding = previous;
-        if body == NONE64 || !encodes(in a, in names, in types, in world, body, f.result, depth) {
+        if body == NONE64 {
+            return false;
+        }
+        let value = a.ex(body);
+        let text_literal = value.kind == X_LITERAL
+            && (value.a == Lit::String || value.a == Lit::ByteString);
+        if !text_literal && !encodes(in a, in names, in types, in world, body, f.result, depth) {
             return false;
         }
         if body != f.body {
@@ -474,9 +579,30 @@ impl ConstantNormalizer {
                 {
                     return NONE64;
                 }
+                let body = a.function(declaration).body;
+                if a.ex(body).kind == X_LITERAL {
+                    return body;
+                }
             }
         } else if e.kind == X_FIELD || e.kind == X_INDEX {
             return self.projection(inout a, in names, in types, in world, e, next);
+        } else if e.kind == X_BINARY {
+            let left = self.expression(inout a, in names, in types, in world, e.b, next);
+            let right = self.expression(inout a, in names, in types, in world, e.c, next);
+            if left != NONE64 && right != NONE64 {
+                if let Option::Some(literal) = fold_float_binary(
+                    in names,
+                    in types,
+                    in world,
+                    e,
+                    a.ex(left),
+                    a.ex(right)
+                ) {
+                    let replacement = a.exs.len();
+                    a.exs.push(literal);
+                    return replacement;
+                }
+            }
         } else if e.kind == X_TUPLE || e.kind == X_STRUCT || e.kind == X_CALL {
             let tuple = e.kind == X_TUPLE;
             let mut children = ChunkSeq::new[u64]();
@@ -543,6 +669,17 @@ impl ConstantNormalizer {
             let folded = self.expression(inout a, in names, in types, in world, e.b, next);
             if folded == NONE64 {
                 return NONE64;
+            }
+            let value = a.ex(folded);
+            if value.kind == X_LITERAL
+                && value.a == Lit::Float
+                && names.spells(n32(e.a), in NEGATE.as_bytes())
+            {
+                if let Option::Some(literal) = float_literal(e, -from_bits_f64(value.b)) {
+                    let replacement = a.exs.len();
+                    a.exs.push(literal);
+                    return replacement;
+                }
             }
             if folded != e.b {
                 e.b = folded;
@@ -638,6 +775,7 @@ pub fn lower_table_reads(inout a: Ast, inout names: Names, in types: Types, in w
         }
         if !normalizer.normalize(inout a, in names, in types, in world, fi, 0)
             || !aggregate(in types, in world, f.result)
+            || a.ex(a.function(fi).body).kind == X_LITERAL
         {
             continue;
         }

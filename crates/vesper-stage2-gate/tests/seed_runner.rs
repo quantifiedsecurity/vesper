@@ -1983,6 +1983,30 @@ fn main() -> u64 {
         let core = vwasm::first_core_module(&component).expect("core module");
         let payload = u64::from((-1.5f32).to_bits()).to_le_bytes();
         assert!(core.windows(payload.len()).any(|bytes| bytes == payload));
+        let scalars = r#"
+const FLAT: f32 = (16_777_216.0 + 1.0) - 16_777_216.0;
+const NEGATIVE_ZERO: f32 = -0.0;
+const TOTAL: f64 = 40.5 + 1.5;
+const NUMBERS: [f64; 2] = [TOTAL, TOTAL / 2.0];
+const NAME: Str = LABEL;
+const LABEL: Str = "ok";
+fn main() -> u64 {
+    if FLAT == 0.0f32 && NEGATIVE_ZERO.to_bits() == 0x8000_0000u32
+        && NUMBERS[0] == 42.0 && NUMBERS[1] == 21.0 && NAME.len() == 2 {
+        42
+    } else {
+        0
+    }
+}
+"#;
+        let component = build(&compiler, &dir, "checked-scalar-tables", scalars).unwrap();
+        assert_eq!(
+            support::run(&component, &support::Ctx::default()).unwrap(),
+            42
+        );
+        let core = vwasm::first_core_module(&component).expect("core module");
+        let values = [42.0f64.to_le_bytes(), 21.0f64.to_le_bytes()].concat();
+        assert!(core.windows(values.len()).any(|bytes| bytes == values));
     });
 }
 
