@@ -77,12 +77,13 @@ pub struct Entry {
     pub nodes: ChunkSeq[u64],
 }
 
-// Evaluate the entry block without mutating the caller's formula. Root
-// bindings must denote immutable Boolean inputs. Callers must validate the
-// terminator and remaining blocks before treating this as a program meaning.
-pub fn entry_with_roots(
+// Evaluate a block's Boolean instructions without mutating the caller's
+// formula. Root bindings must denote immutable Boolean inputs. Callers must
+// validate the block header, terminator, dominance, and remaining CFG.
+pub fn block_with_roots(
     in p: Program,
     function: u64,
+    block_index: u64,
     in names: Names,
     in formula: Formula,
     in input_values: ChunkSeq[u64],
@@ -129,32 +130,21 @@ pub fn entry_with_roots(
         Option::Some(value) => value,
         Option::None => return Option::None,
     };
-    if f.bc == 0 || end > p.blocks.len() || trailer_end > p.ops.len() || !p.trailer_plain(f) {
+    if f.bc == 0
+        || block_index >= f.bc
+        || end > p.blocks.len()
+        || trailer_end > p.ops.len()
+        || !p.trailer_plain(f)
+    {
         return Option::None;
     }
-    let block = p.block(f.b0);
-    let header_end = match checked_add_u64(block.ha, block.hn) {
-        Option::Some(value) => value,
-        Option::None => return Option::None,
-    };
+    let block = p.block(wrapping_add(f.b0, block_index));
     let inst_end = match checked_add_u64(block.i0, block.ic) {
         Option::Some(value) => value,
         Option::None => return Option::None,
     };
-    if block.hn != HEADER_WORDS
-        || header_end > p.ops.len()
-        || header_end > p.tags.len()
-        || p.op(wrapping_add(block.ha, INPUT_OFFSET)) != 0
-        || p.op(wrapping_add(block.ha, PARAM_COUNT_OFFSET)) != 0
-        || block.ic > MAX_INSTRUCTIONS
-        || inst_end > p.insts.len()
-    {
+    if block.ic > MAX_INSTRUCTIONS || inst_end > p.insts.len() {
         return Option::None;
-    }
-    for i in block.ha..header_end {
-        if p.tag(i) != Tag::Raw {
-            return Option::None;
-        }
     }
     let mut work = Formula {
         tags: copy(in formula.tags),
@@ -275,6 +265,55 @@ pub fn entry_with_roots(
         nodes.push(value);
     }
     Option::Some(Entry { formula: work, values: keys, nodes: nodes })
+}
+
+// Entry-specific metadata validation for callers that lower an entire CFG.
+pub fn entry_with_roots(
+    in p: Program,
+    function: u64,
+    in names: Names,
+    in formula: Formula,
+    in input_values: ChunkSeq[u64],
+    in input_nodes: ChunkSeq[u64],
+    in root_names: ChunkSeq[u64],
+    in root_nodes: ChunkSeq[u64]
+) -> Option[Entry] {
+    if function >= p.fn_count() {
+        return Option::None;
+    }
+    let f = p.function(function);
+    if f.bc == 0 || f.b0 >= p.blocks.len() {
+        return Option::None;
+    }
+    let block = p.block(f.b0);
+    let end = match checked_add_u64(block.ha, block.hn) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    if block.hn != HEADER_WORDS
+        || end > p.ops.len()
+        || end > p.tags.len()
+        || p.op(wrapping_add(block.ha, INPUT_OFFSET)) != 0
+        || p.op(wrapping_add(block.ha, PARAM_COUNT_OFFSET)) != 0
+    {
+        return Option::None;
+    }
+    for i in block.ha..end {
+        if p.tag(i) != Tag::Raw {
+            return Option::None;
+        }
+    }
+    block_with_roots(
+        in p,
+        function,
+        0,
+        in names,
+        in formula,
+        in input_values,
+        in input_nodes,
+        in root_names,
+        in root_nodes
+    )
 }
 
 pub fn entry(
