@@ -42,7 +42,7 @@ use @vesper/vsys::{parse_and_encode};
 use @vesper/vsys::lexer::{VsysError};
 use @vesper/stage2::{ForeignSource, foreign_source, sugar_policy_exports_valid};
 use @vesper/stage2::loader::{
-    discover_package_graph, discovered_vsys_paths, encode_discovered_graph, package_graph_vsys_paths
+    PackageGraph, discover_package_graph, discovered_vsys_paths, encode_discovered_graph
 };
 use @vesper-std/fs::{IoError, read_path};
 use @vesper-std/intern::{symbol_from_id};
@@ -1518,8 +1518,10 @@ fn add_instance(
         if !is_plain(in cp.types, ty, true) {
             return false;
         }
-        cp.params
-            .push(ParamInfo { name: p.name, pass: p.pass, ty: ty, start: p.start, end: p.end });
+        let mut wrapper_param = p;
+        wrapper_param.ty = ty;
+        wrapper_param.surface_index = NONE32;
+        cp.params.push(wrapper_param);
     }
     let result = substitute(inout cp.types, f.result, in vars);
     if !is_plain(in cp.types, result, true) {
@@ -1666,10 +1668,20 @@ pub fn foreign_sources(
     in root_dir: Slice[u8],
     in os: Slice[u8]
 ) -> Option[ChunkSeq[ForeignSource]] eff [Ffi[StdFs]] {
+    match foreign_inputs(in root_dir, in os) {
+        Option::Some((sources, _)) => Option::Some(sources),
+        Option::None => Option::None,
+    }
+}
+
+pub fn foreign_inputs(
+    in root_dir: Slice[u8],
+    in os: Slice[u8]
+) -> Option[(ChunkSeq[ForeignSource], Option[PackageGraph])] eff [Ffi[StdFs]] {
     let mut out = ChunkSeq::new[ForeignSource]();
     let target = match host_target_of(in os) {
         Option::Some(t) => t,
-        Option::None => return Option::Some(out),
+        Option::None => return Option::Some((out, Option::None)),
     };
     let mut root_path = ChunkSeq::new[u8]();
     root_path.extend(in root_dir);
@@ -1696,10 +1708,11 @@ pub fn foreign_sources(
             Option::None => {},
         }
     }
-    let vsys_paths = match package_graph_vsys_paths(in root_dir) {
-        Option::Some(v) => v,
+    let graph = match discover_package_graph(in root_dir) {
+        Option::Some(graph) => graph,
         Option::None => return Option::None,
     };
+    let vsys_paths = discovered_vsys_paths(in graph);
     for vi in 0..vsys_paths.len() {
         let path = expand_path(in token(in vsys_paths, vi), in target);
         let text = match read_file(in path.as_slice()) {
@@ -1725,7 +1738,7 @@ pub fn foreign_sources(
         }
         out.push(foreign_source(tier_of(handler), in filled));
     }
-    Option::Some(out)
+    Option::Some((out, Option::Some(graph)))
 }
 
 // `plan_input(world, public, library, directives)` for the package at
@@ -2020,7 +2033,15 @@ pub fn export_plan_input(
         for pi in 0..w(f.pn) {
             let p = match params.try_get(add(w(f.pa), pi)) {
                 Option::Some(p) => p,
-                Option::None => ParamInfo { name: NONE32, pass: 0, ty: 0, start: 0, end: 0 },
+                Option::None =>
+                    ParamInfo {
+                        name: NONE32,
+                        pass: 0,
+                        ty: 0,
+                        surface_index: NONE32,
+                        start: 0,
+                        end: 0
+                    },
             };
             e.put_name(p.name, inout funcs);
             funcs.push(widen_u64(p.pass));

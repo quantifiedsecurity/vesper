@@ -43,7 +43,7 @@ use self::ffi::{
     Foreign, add_foreign_decls, close_foreign_ops, define_foreign_consts, foreign_none,
     foreign_read, rename_foreign_calls
 };
-use self::loader::{load_package_graph_bytes_full};
+use self::loader::{PackageGraph, encode_discovered_graph, load_package_graph_bytes_full};
 use self::sugar_policy::{
     PolicyFailure, PolicyFailureKind, PolicyInputs, copy_inputs, empty_inputs,
     explicit_access_valid, has_failure, policy_inputs, resolve_rows
@@ -322,27 +322,41 @@ fn load_graph_compact(
     in os: Slice[u8],
     traits: bool
 ) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
-    load_graph_compact_with(in root_dir, in os, in NO_ROOT_EXTRA.as_bytes(), traits)
+    let discovered: Option[PackageGraph] = Option::None;
+    load_graph_compact_with(in root_dir, in os, in NO_ROOT_EXTRA.as_bytes(), traits, in discovered)
 }
 
 // No source appended to the root module.
 const NO_ROOT_EXTRA: Str = "";
 
-// `load_graph_compact` over `load_package_graph_bytes_with`.
+fn graph_bytes(
+    in root_dir: Slice[u8],
+    in os: Slice[u8],
+    in root_extra: Slice[u8],
+    traits: bool,
+    in discovered: Option[PackageGraph]
+) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
+    match discovered {
+        Option::Some(graph) => encode_discovered_graph(in graph, in os, in root_extra, traits),
+        Option::None => load_package_graph_bytes_full(in root_dir, in os, in root_extra, traits),
+    }
+}
+
 fn load_graph_compact_with(
     in root_dir: Slice[u8],
     in os: Slice[u8],
     in root_extra: Slice[u8],
-    traits: bool
+    traits: bool,
+    in discovered: Option[PackageGraph]
 ) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
     if stage2_heap_mark() == 0 {
-        return load_package_graph_bytes_full(in root_dir, in os, in root_extra, traits);
+        return graph_bytes(in root_dir, in os, in root_extra, traits, in discovered);
     }
     let mut hole = ChunkSeq::new[u8]();
     hole.reserve(LOAD_KEEP_BYTES);
     let scratch = stage2_heap_mark();
     let keep = wrapping_sub(scratch, LOAD_KEEP_BYTES);
-    let encoded = match load_package_graph_bytes_full(in root_dir, in os, in root_extra, traits) {
+    let encoded = match graph_bytes(in root_dir, in os, in root_extra, traits, in discovered) {
         Option::Some(b) => b,
         Option::None => {
             return Option::None;
@@ -482,6 +496,26 @@ pub fn stage2_lower_dir_with(
     in root_extra: Slice[u8],
     inout err: ChunkSeq[u8]
 ) -> Option[Lowered] eff [Ffi[StdFs]] {
+    let discovered: Option[PackageGraph] = Option::None;
+    stage2_lower_dir_with_discovery(
+        in root_dir,
+        in os,
+        in foreign_sources,
+        in root_extra,
+        in discovered,
+        inout err
+    )
+}
+
+// The native request can supply the graph already used to load its .vsys files.
+pub fn stage2_lower_dir_with_discovery(
+    in root_dir: Slice[u8],
+    in os: Slice[u8],
+    in foreign_sources: ChunkSeq[ForeignSource],
+    in root_extra: Slice[u8],
+    in discovered: Option[PackageGraph],
+    inout err: ChunkSeq[u8]
+) -> Option[Lowered] eff [Ffi[StdFs]] {
     // The `.vsys` imports (ffi.ves), as `ffi_lowering::check_module` reads them.
     let mut foreign = if foreign_sources.len() == 0 {
         foreign_none()
@@ -494,7 +528,13 @@ pub fn stage2_lower_dir_with(
             },
         }
     };
-    let encoded = match load_graph_compact_with(in root_dir, in os, in root_extra, true) {
+    let encoded = match load_graph_compact_with(
+        in root_dir,
+        in os,
+        in root_extra,
+        true,
+        in discovered
+    ) {
         Option::Some(b) => b,
         Option::None => {
             err.extend(in "load_package_graph".as_bytes());
