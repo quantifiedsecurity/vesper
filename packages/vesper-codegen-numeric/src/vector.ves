@@ -31,12 +31,23 @@ const BYTE_TAIL_BYTE: u32 = 5;
 const BYTE_TAIL_NARROW: u32 = 6;
 const BYTE_TAIL_INSTRUCTIONS: u32 = 8;
 
+// Result indices for available-lane bounds and their optional vector clamp.
+const AVAILABLE_INSIDE: u32 = 0;
+const AVAILABLE_SUBTRACT: u32 = 1;
+const AVAILABLE_ZERO: u32 = 2;
+const AVAILABLE_BOUND: u32 = 3;
+const ACTIVE_LANE_COUNT: u32 = 4;
+const ACTIVE_IN_RANGE: u32 = 5;
+const ACTIVE_CLAMPED: u32 = 6;
+const ACTIVE_AFTER_CLAMP: u32 = 7;
+
 use @vesper/cranelift::{
     Ty,
     Value,
     batch_binary,
     batch_binary_imm,
     batch_convert,
+    batch_icmp,
     batch_icmp_imm,
     batch_iconst,
     batch_ref,
@@ -558,18 +569,38 @@ fn vx_bitmask(
         acc = next;
         next = wrapping_add(next, 1);
     }
-    let mut results = ChunkSeq::with_capacity[u32](widen_u64(next));
-    results.resize(widen_u64(next), 0);
-    let _emitted = emit(inout builder, in batch.as_slice(), inout results[..]);
-    vx_chunk(in results.as_slice(), widen_u64(acc))
+    vx_batch_result(inout builder, in batch.as_slice(), acc)
 }
 
-// Lanes available from `offset` below `len`: `len - offset`, or 0.
+fn vx_batch_result(
+    inout builder: Builder,
+    in batch: Slice[u64],
+    index: u32
+) -> Value eff [Ffi[Cranelift]] {
+    let count = wrapping_add(widen_u64(index), 1);
+    let mut results = ChunkSeq::with_capacity[u32](count);
+    results.resize(count, 0);
+    let _emitted = emit(inout builder, in batch, inout results[..]);
+    vx_chunk(in results.as_slice(), widen_u64(index))
+}
+
+// The first four batch results compute `len - offset` when it is positive.
+fn vx_available_batch(inout batch: ChunkSeq[u64], offset: Value, len: Value) {
+    batch_icmp(inout batch, IntCc::Ult, batch_value(offset), batch_value(len));
+    batch_binary(inout batch, Bin::Isub, batch_value(len), batch_value(offset));
+    batch_iconst(inout batch, vx_i64(), 0);
+    batch_select(
+        inout batch,
+        batch_ref(AVAILABLE_INSIDE),
+        batch_ref(AVAILABLE_SUBTRACT),
+        batch_ref(AVAILABLE_ZERO)
+    );
+}
+
 fn vx_available(inout builder: Builder, offset: Value, len: Value) -> Value eff [Ffi[Cranelift]] {
-    let inside = ins_icmp(inout builder, IntCc::Ult, offset, len);
-    let rest = ins_binary(inout builder, Bin::Isub, len, offset);
-    let zero = ins_iconst(inout builder, vx_i64(), 0);
-    ins_select(inout builder, inside, rest, zero)
+    let mut batch = ChunkSeq::new[u64]();
+    vx_available_batch(inout batch, offset, len);
+    vx_batch_result(inout builder, in batch.as_slice(), AVAILABLE_BOUND)
 }
 
 // The mask of lanes `i` with `offset + i < len`.
@@ -581,19 +612,26 @@ fn vx_active(
     elem: u32,
     lanes: u32
 ) -> Value eff [Ffi[Cranelift]] {
-    let available = vx_available(inout builder, offset, len);
+    let mut batch = ChunkSeq::new[u64]();
+    vx_available_batch(inout batch, offset, len);
     // Clamp to the lane count so the bound fits every lane type.
-    let lane_count = ins_iconst(inout builder, vx_i64(), widen_i64(lanes));
-    let small = ins_icmp(inout builder, IntCc::Ult, available, lane_count);
-    let bound = ins_select(inout builder, small, available, lane_count);
+    let available = batch_ref(AVAILABLE_BOUND);
+    let lane_count = batch_ref(ACTIVE_LANE_COUNT);
+    batch_iconst(inout batch, vx_i64(), widen_i64(lanes));
+    batch_icmp(inout batch, IntCc::Ult, available, lane_count);
+    batch_select(inout batch, batch_ref(ACTIVE_IN_RANGE), available, lane_count);
     let ty = mask_chunk_ty(elem);
     let lane_code = ty & 255;
-    let lane = if lane_code == TyCode::I8 || lane_code == TyCode::I32 {
-        ins_convert(inout builder, Cv::Ireduce, vty(lane_code), bound)
+    let bound = batch_ref(ACTIVE_CLAMPED);
+    let splat_at = if lane_code == TyCode::I8 || lane_code == TyCode::I32 {
+        batch_convert(inout batch, Cv::Ireduce, vty(lane_code), bound);
+        batch_convert(inout batch, Cv::Splat, vty(ty), batch_ref(ACTIVE_AFTER_CLAMP));
+        wrapping_add(ACTIVE_AFTER_CLAMP, 1)
     } else {
-        bound
+        batch_convert(inout batch, Cv::Splat, vty(ty), bound);
+        ACTIVE_AFTER_CLAMP
     };
-    let bounds = ins_convert(inout builder, Cv::Splat, vty(ty), lane);
+    let bounds = vx_batch_result(inout builder, in batch.as_slice(), splat_at);
     let width = widen_u64(elem_bits(elem_bits_elem(elem)) >> 3);
     let per = widen_u64(lanes_per_chunk(elem));
     let n_chunks = widen_u64(shape_chunks(elem, lanes));
