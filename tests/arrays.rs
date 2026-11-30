@@ -137,6 +137,24 @@ fn array_type_lengths_resolve_local_constants_before_checking() {
          }",
         42,
     );
+    let scoped = "
+const WIDTH: u64 = {
+    let value: u64 = START;
+    let value: u64 = value +% 1;
+    value
+};
+const START: u64 = 1;
+fn second(values: [u64; WIDTH]) -> u64 { values[1] }
+fn main() -> u64 { second([1, 42]) }
+";
+    let world = accepted(scoped).world;
+    assert_eq!(
+        vesper::runtime::Runtime::new(&world)
+            .run("main", vec![])
+            .unwrap()
+            .to_string(),
+        "42"
+    );
     for source in [
         "fn f(in xs: [u8; MISSING]) {}",
         "const BAD: bool = true; fn f(in xs: [u8; BAD]) {}",

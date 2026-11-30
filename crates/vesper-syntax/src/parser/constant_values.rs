@@ -1,7 +1,8 @@
 //! Literal values of constant declarations with known dependencies.
 
 use super::{
-    CONST_PREFIX, Expr, ExprKind, Function, Item, Literal, Span, Type, const_literal_with,
+    CONST_PREFIX, Expr, ExprKind, Function, Item, Literal, Pattern, PatternKind, Span, Statement,
+    Type, const_literal_with,
 };
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -62,7 +63,7 @@ pub fn constant_values(
     let mut dependents: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
     for (name, definition) in definitions {
         let mut references = Vec::new();
-        dependencies(definition.initializer, &mut references);
+        dependencies(definition.initializer, &BTreeSet::new(), &mut references);
         let edges: BTreeSet<_> = references
             .into_iter()
             .filter_map(|(reference, span)| {
@@ -112,9 +113,13 @@ pub fn constant_values(
     values
 }
 
-fn dependencies<'a>(expr: &'a Expr, names: &mut Vec<(&'a str, &'a Span)>) {
+fn dependencies<'a>(
+    expr: &'a Expr,
+    bound: &BTreeSet<&'a str>,
+    names: &mut Vec<(&'a str, &'a Span)>,
+) {
     match &expr.kind {
-        ExprKind::Name(n) => {
+        ExprKind::Name(n) if !bound.contains(n.as_str()) => {
             names.push((n, &expr.span));
         }
         ExprKind::Call {
@@ -129,16 +134,33 @@ fn dependencies<'a>(expr: &'a Expr, names: &mut Vec<(&'a str, &'a Span)>) {
         {
             names.push((n, &expr.span));
         }
-        ExprKind::Unary(_, value) => dependencies(value, names),
+        ExprKind::Unary(_, value) => dependencies(value, bound, names),
         ExprKind::Binary(_, left, right) => {
-            dependencies(left, names);
-            dependencies(right, names);
+            dependencies(left, bound, names);
+            dependencies(right, bound, names);
         }
         ExprKind::Block {
             statements,
             tail: Some(tail),
-        } if statements.is_empty() => {
-            dependencies(tail, names);
+        } => {
+            let mut bound = bound.clone();
+            for statement in statements {
+                let Statement::Let {
+                    pat:
+                        Pattern {
+                            kind: PatternKind::Bind(name),
+                            ..
+                        },
+                    value,
+                    ..
+                } = statement
+                else {
+                    return;
+                };
+                dependencies(value, &bound, names);
+                bound.insert(name);
+            }
+            dependencies(tail, &bound, names);
         }
         _ => {}
     }

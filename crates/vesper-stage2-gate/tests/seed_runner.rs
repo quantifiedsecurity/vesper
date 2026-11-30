@@ -1790,16 +1790,22 @@ fn main() -> u64 {
     let pair: [u64; WIDTH] = [20, 22];
     let (a, b) = pair;
     let signed: (i8, i8, i8) = (-6, -128, 31);
-    match (a +% b, true, signed) { (RESULT, ENABLED, (LOW, WRAPPED, MASK)) => RESULT, _ => 0 }
+    match (a +% b, true, signed, 2u64) {
+        (RESULT, ENABLED, (LOW, WRAPPED, MASK), WIDTH) => RESULT,
+        _ => 0
+    }
 }
-#[test]
 "#,
         );
         std::fs::write(
             package.join("src/numbers.ves"),
             "use self::raw::VALUE as seed;
 pub const BITS: u64 = (seed << 5) | 4;
-pub const N: u64 = seed +% 1;
+pub const N: u64 = {
+    let width: u64 = seed;
+    let width: u64 = width +% 1;
+    width
+};
 pub const DISABLED: bool = false;
 pub const START: i8 = 0 - 4;",
         )

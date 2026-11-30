@@ -3,9 +3,10 @@
 // values to patterns and symbolic array types before modules are renamed.
 
 use @vesper/ast::{
-    Ast, Lit, LIT_INT, LIT_BOOL, LIT_UNRESOLVED, expr_at, lit_at, list_len, type_name, EX_LITERAL,
-    EX_NAME, EX_BLOCK, EX_CALL, EX_UNARY, EX_BINARY
+    Ast, Lit, StmtNode, LIT_INT, LIT_BOOL, LIT_UNRESOLVED, expr_at, lit_at, list_len, list_at,
+    pat_at, type_name, EX_LITERAL, EX_NAME, EX_BLOCK, EX_CALL, EX_UNARY, EX_BINARY
 };
+use @vesper-std/arena::{idx_from_raw};
 use @vesper/ast::lower::{
     FOLD_UNKNOWN, FOLD_BOOL_NOT, IntegerFoldBounds, L, fold_boolean_op, fold_integer_op,
     fold_integer_operand, fold_integer_unary, fold_operator, fold_operators,
@@ -24,6 +25,10 @@ const STEP_LITERAL: u8 = 1;
 const STEP_REFERENCE: u8 = 2;
 const STEP_BINARY: u8 = 3;
 const STEP_UNARY: u8 = 4;
+const STEP_BIND: u8 = 5;
+const STEP_LOCAL: u8 = 6;
+const STMT_LET: u8 = 1;
+const PAT_BIND: u8 = 2;
 
 pub copy struct ConstantPlan {
     module: u32,
@@ -45,6 +50,17 @@ copy struct Dependent {
     next: u32
 }
 
+copy struct LocalConstant {
+    name: u32,
+    slot: u64
+}
+
+struct ConstantScope {
+    ty: u32,
+    names: ChunkSeq[LocalConstant],
+    slots: u64
+}
+
 // Encode supported constant operations as a postfix expression. Only
 // parser-generated constant calls count as references, never user calls.
 fn expression(
@@ -54,7 +70,8 @@ fn expression(
     in ops: ChunkSeq[u32],
     bounds: IntegerFoldBounds,
     literal_kind: u8,
-    module: u32
+    module: u32,
+    inout scope: ConstantScope
 ) -> bool {
     let node = expr_at(in ast, id);
     if node.kind == EX_LITERAL {
@@ -71,14 +88,66 @@ fn expression(
             .push(ConstantStep { kind: STEP_LITERAL, value: value, definition: none() });
         return true;
     }
-    if node.kind == EX_BLOCK && list_len(in ast, node.a) == 0 && node.b != none() {
-        return expression(inout loader, in ast, node.b, in ops, bounds, literal_kind, module);
+    if node.kind == EX_BLOCK && node.b != none() {
+        let mark = scope.names.len();
+        for i in 0..list_len(in ast, node.a) {
+            let id = list_at(in ast, node.a, i);
+            let statement = match ast.stmts.get(idx_from_raw[StmtNode](id)) {
+                Option::Some(value) => value,
+                Option::None => return false,
+            };
+            let pat = pat_at(in ast, statement.pat);
+            if statement.kind != STMT_LET
+                || statement.mutable
+                || pat.kind != PAT_BIND
+                || scope.ty == none()
+                || type_name(in ast, statement.ty) != scope.ty
+                || !expression(
+                    inout loader,
+                    in ast,
+                    statement.value,
+                    in ops,
+                    bounds,
+                    literal_kind,
+                    module,
+                    inout scope
+                )
+            {
+                return false;
+            }
+            loader
+                .constant_steps
+                .push(ConstantStep { kind: STEP_BIND, value: scope.slots, definition: none() });
+            scope.names.push(LocalConstant { name: pat.a, slot: scope.slots });
+            scope.slots = inc(scope.slots);
+        }
+        let ok = expression(
+            inout loader,
+            in ast,
+            node.b,
+            in ops,
+            bounds,
+            literal_kind,
+            module,
+            inout scope
+        );
+        scope.names.truncate(mark);
+        return ok;
     }
     if node.kind == EX_UNARY {
         let name = tr(inout loader, in ast, node.a);
         let op = fold_operator(in ops, name);
         if op == FOLD_UNKNOWN
-            || !expression(inout loader, in ast, node.b, in ops, bounds, literal_kind, module)
+            || !expression(
+                inout loader,
+                in ast,
+                node.b,
+                in ops,
+                bounds,
+                literal_kind,
+                module,
+                inout scope
+            )
         {
             return false;
         }
@@ -91,8 +160,26 @@ fn expression(
         let name = tr(inout loader, in ast, node.a);
         let op = fold_operator(in ops, name);
         if op == FOLD_UNKNOWN
-            || !expression(inout loader, in ast, node.b, in ops, bounds, literal_kind, module)
-            || !expression(inout loader, in ast, node.c, in ops, bounds, literal_kind, module)
+            || !expression(
+                inout loader,
+                in ast,
+                node.b,
+                in ops,
+                bounds,
+                literal_kind,
+                module,
+                inout scope
+            )
+            || !expression(
+                inout loader,
+                in ast,
+                node.c,
+                in ops,
+                bounds,
+                literal_kind,
+                module,
+                inout scope
+            )
         {
             return false;
         }
@@ -100,6 +187,22 @@ fn expression(
             .constant_steps
             .push(ConstantStep { kind: STEP_BINARY, value: op, definition: none() });
         return true;
+    }
+    if node.kind == EX_NAME {
+        let mut i = scope.names.len();
+        while i > 0 {
+            i = i -% 1;
+            if let Option::Some(binding) = scope.names.try_get(i) {
+                if binding.name == node.a {
+                    loader.constant_steps.push(ConstantStep {
+                        kind: STEP_LOCAL,
+                        value: binding.slot,
+                        definition: none()
+                    });
+                    return true;
+                }
+            }
+        }
     }
     let mut name = if node.kind == EX_NAME {
         tr(inout loader, in ast, node.a)
@@ -173,6 +276,11 @@ pub fn collect_constants(inout loader: St, in lowered: L, module: u32) {
                 operators = fold_operators(inout loader.interner);
             }
             let first = loader.constant_steps.len();
+            let mut scope = ConstantScope {
+                ty: local_ty,
+                names: ChunkSeq::new[LocalConstant](),
+                slots: 0
+            };
             if !expression(
                 inout loader,
                 in lowered.ast,
@@ -180,7 +288,8 @@ pub fn collect_constants(inout loader: St, in lowered: L, module: u32) {
                 in operators,
                 bounds,
                 literal_kind,
-                module
+                module,
+                inout scope
             ) {
                 loader.constant_steps.resize(
                     first,
@@ -253,6 +362,7 @@ fn reference(inout loader: St, module: u32, name: u32, definition: u32) -> u32 {
 
 fn evaluate(in loader: St, plan: ConstantPlan, inout stack: ChunkSeq[u64]) -> Option[u64] {
     stack.clear();
+    let mut locals = ChunkSeq::new[u64]();
     for i in plan.first..plan.end {
         let step = match loader.constant_steps.try_get(i) {
             Option::Some(step) => step,
@@ -260,6 +370,10 @@ fn evaluate(in loader: St, plan: ConstantPlan, inout stack: ChunkSeq[u64]) -> Op
         };
         if step.kind == STEP_LITERAL {
             stack.push(step.value);
+        } else if step.kind == STEP_BIND {
+            locals.push(stack.pop()?);
+        } else if step.kind == STEP_LOCAL {
+            stack.push(locals.try_get(step.value)?);
         } else if step.kind == STEP_REFERENCE {
             let row = step.value;
             if at8(in loader.lit_kind, row) != plan.literal_kind

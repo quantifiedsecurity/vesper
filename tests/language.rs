@@ -32,6 +32,27 @@ fn rejects(source: &str, code: &str) {
 }
 
 #[test]
+fn generic_updates_get_field_types_from_block_and_call_bases() {
+    let source = r#"
+copy struct Cell[T] { value: T, kept: u64 }
+fn replacement(inout state: u64) -> f32 { state = 1; 1.0 }
+fn source(inout state: u64) -> Cell[f32] {
+    let kept = state;
+    state = 2;
+    Cell { value: 0.0f32, kept }
+}
+fn main() -> u64 {
+    let base: Cell[f32] = Cell { value: 0.0, kept: 1 };
+    let block = Cell { value: 1.0, ..{ base } };
+    let mut state = 0u64;
+    let call = Cell { value: replacement(inout state), ..source(inout state) };
+    if block.value == 1.0f32 && call.kept == 1 && state == 2 { 42 } else { 0 }
+}
+"#;
+    assert_eq!(run(source), "42");
+}
+
+#[test]
 fn resolved_calls_require_mutation_and_move_markers() {
     let source = r#"
 affine struct Payload { amount: u64 }

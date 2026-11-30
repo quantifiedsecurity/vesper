@@ -5106,7 +5106,7 @@ fn fold_nonnegative_integer(
 fn fold_signed_integer(
     expr: &Expr,
     kind: vesper_core::numeric::IntegerKind,
-    lookup: &impl Fn(&str, &Span) -> Option<Literal>,
+    lookup: &(impl Fn(&str, &Span) -> Option<Literal> + ?Sized),
 ) -> Option<i128> {
     use vesper_core::numeric::{Conversion, conversion};
 
@@ -5191,8 +5191,45 @@ pub fn const_literal(f: &Function) -> Option<Literal> {
 fn const_literal_with(
     declared_type: &Type,
     body: &Expr,
-    lookup: &impl Fn(&str, &Span) -> Option<Literal>,
+    lookup: &dyn Fn(&str, &Span) -> Option<Literal>,
 ) -> Option<Literal> {
+    if let ExprKind::Block {
+        statements,
+        tail: Some(tail),
+    } = &body.kind
+    {
+        if statements.is_empty() {
+            return const_literal_with(declared_type, tail, lookup);
+        }
+        let mut bindings = std::collections::BTreeMap::<&str, Literal>::new();
+        for statement in statements {
+            let Statement::Let {
+                pat:
+                    Pattern {
+                        kind: PatternKind::Bind(name),
+                        ..
+                    },
+                ty,
+                value,
+                mutable: false,
+            } = statement
+            else {
+                return None;
+            };
+            // Keep the pre-checker's type context for each binding explicit.
+            if ty != declared_type {
+                return None;
+            }
+            let scoped = |name: &str, span: &Span| {
+                bindings.get(name).cloned().or_else(|| lookup(name, span))
+            };
+            let literal = const_literal_with(ty, value, &scoped)?;
+            bindings.insert(name.as_str(), literal);
+        }
+        let scoped =
+            |name: &str, span: &Span| bindings.get(name).cloned().or_else(|| lookup(name, span));
+        return const_literal_with(declared_type, tail, &scoped);
+    }
     if let Some(kind) = vesper_core::numeric::IntegerKind::from_type(declared_type)
         && kind.signed()
     {
@@ -5223,18 +5260,15 @@ fn const_literal_with(
         return constant_boolean(body, lookup).map(Literal::Bool);
     }
     match &body.kind {
-        ExprKind::Block {
-            statements,
-            tail: Some(t),
-        } if statements.is_empty() => match &t.kind {
-            ExprKind::Literal(l @ (Literal::Bool(_) | Literal::WideInt(_))) => Some(l.clone()),
-            _ => None,
-        },
+        ExprKind::Literal(l @ (Literal::Bool(_) | Literal::WideInt(_))) => Some(l.clone()),
         _ => None,
     }
 }
 
-fn constant_boolean(expr: &Expr, lookup: &impl Fn(&str, &Span) -> Option<Literal>) -> Option<bool> {
+fn constant_boolean(
+    expr: &Expr,
+    lookup: &(impl Fn(&str, &Span) -> Option<Literal> + ?Sized),
+) -> Option<bool> {
     match &expr.kind {
         ExprKind::Literal(Literal::Bool(value)) => Some(*value),
         ExprKind::Name(name) => match lookup(name, &expr.span) {
