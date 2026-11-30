@@ -642,6 +642,8 @@ Standalone Stage 2 resolves projections in function types and local annotations 
 
 *Type-prefixed calls and explicit effect arguments.* `ChunkSeq[u8]::with_capacity(n)` supplies the owner type arguments at the type name. Any arguments written after the member follow them, as in `Buffer[16]::make[u8](x)`. A generic call can mark a row argument explicitly with `f[eff r](x)` or `f[eff [Log | r]](x)`. A value argument uses `@` with an integer or a symbolic name, for example `Vec[u8, @16]` or `tiles.col_get[@weight](i)`. Existing member-suffix type arguments and labeled effect rows remain accepted. A bare lowercase index is always an index even when an effect row has that name. Use `eff r` to pass the effect row.
 
+*Indexed callable values.* If an indexed element has a function type, the following argument list invokes that value. Parenthesize an uppercase constant index before a call, as in `handlers[(DEFAULT)](x)`, to distinguish it from a type argument. An array annotation such as `[fn(u64) -> u64; 2]` supplies the element type for closures in the array literal.
+
 *Transparent type aliases.* Declare `type Pair[T] = (T, T);` at module scope and use `Pair[u64]` wherever the corresponding tuple type is accepted. An alias can name other aliases. Its parameters are local to its right-hand side, and each use supplies one type argument per parameter. Alias expansion rejects cycles, including unused cycles. A declaration is private to its module unless it begins with `pub`.
 
 *Match guards.* In `Pat if condition => result`, the condition runs after the pattern matches and must have type `bool`. It can read the bindings from the pattern and surrounding scope. Moving or mutating those bindings in the condition is rejected. When the condition is false, matching continues at the next arm without consuming the matched value. If an arm has several alternatives, the first matching alternative supplies the bindings and the condition runs once. Only unguarded arms count toward exhaustiveness.
@@ -679,8 +681,6 @@ The checked `field_shorthand` lint (L0104) changes `{ field: field }` to `{ fiel
 ==== Names, generics, macros and FFI
 
 Represent every constant declaration directly in a scoped item table. The current compilers fold supported integer initializer dependencies and use the resulting values in patterns, symbolic array lengths and ordinary reads. The proposed representation extends that table to other initializer forms and removes the internal functions from name resolution.
-
-Parenthesize an uppercase constant index before a call, as in `handlers[(DEFAULT)](x)`.
 
 Migrate restricted `macro` and `quote` declarations to call sugar.
 

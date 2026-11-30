@@ -1091,6 +1091,35 @@ fn main() -> u64 {
 }
 
 #[test]
+fn stage2_calls_an_indexed_callable() {
+    with_large_stack(|| {
+        let dir = fresh("indexed-callable");
+        let compiler = stage_a(&dir);
+        let source = r#"
+const SELECT: u64 = 1;
+fn main() -> u64 {
+    let callbacks: [fn(u64) -> u64; 2] = [|n| n, |n| n +% 1];
+    callbacks[(SELECT)](41)
+}
+"#;
+        let component = build(&compiler, &dir, "call-by-constant-index", source).unwrap();
+        assert_eq!(
+            support::run(&component, &support::Ctx::default()).unwrap(),
+            42
+        );
+        for (name, invalid) in [
+            ("wrong-result", source.replace("n +% 1", "true")),
+            ("wrong-return", source.replace("n +% 1", "{ return true; }")),
+            ("wrong-argument", source.replace("](41)", "](true)")),
+            ("wrong-arity", source.replace("](41)", "]()")),
+        ] {
+            let error = build(&compiler, &dir, name, &invalid).unwrap_err();
+            assert!(error.contains("E0200"), "{name}: {error}");
+        }
+    });
+}
+
+#[test]
 fn stage2_folds_constant_dependencies_across_modules() {
     with_large_stack(|| {
         let dir = fresh("constant-dependencies");

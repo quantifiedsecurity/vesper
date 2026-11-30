@@ -189,6 +189,7 @@ struct Tc {
     unary_fault: Option[UnaryFault],
     or_pattern_fault: Option[OrPatternFault],
     receiver_mode_fault: Option[Ex],
+    callable_fault: Option[Ex],
     projection_fault: Option[ProjectionFault],
     projection_child: u64,
     projected_methods: ChunkSeq[bool],
@@ -271,6 +272,7 @@ fn tc_new(sink names: Names, sink types: Types, sink world: World, sink sugar: P
         unary_fault: Option::None,
         or_pattern_fault: Option::None,
         receiver_mode_fault: Option::None,
+        callable_fault: Option::None,
         projection_fault: Option::None,
         projection_child: NONE64,
         projected_methods: ChunkSeq::new[bool](),
@@ -1327,6 +1329,9 @@ fn observe_region_call(inout tc: Tc, row_id: u32, resolved: bool) {
 }
 
 fn type_region_closure(inout tc: Tc, in a: Ast, e: Ex, expected: u32) -> u32 {
+    let ordinary_signature = !tc.region_active && tc.types.kind(expected) == TyKind::Fn;
+    let signature = tc.types.node(expected);
+    let mut signature_fault = ordinary_signature && e.n != w(signature.n);
     let outer_closure = tc.region_closure;
     let outer_region_in_body = tc.region_in_closure_body;
     let outer_observed = tc.region_observed;
@@ -1339,16 +1344,23 @@ fn type_region_closure(inout tc: Tc, in a: Ast, e: Ex, expected: u32) -> u32 {
     let mut passes = ChunkSeq::new[u8]();
     for i in 0..e.n {
         let pm = a.param(wrapping_add(e.b, i));
-        let ty = if pm.ty == 0
+        let annotation = region_annotation(inout tc, pm.ty);
+        let ty = if tc.types.kind(annotation) == TyKind::Infer
             && tc.types.kind(expected) == TyKind::Fn
             && i < tc.types.arity(expected)
         {
             tc.types.arg(expected, i)
         } else {
-            region_annotation(inout tc, pm.ty)
+            annotation
         };
         params.push(ty);
         passes.push(pm.pass);
+        if ordinary_signature && i < w(signature.n) {
+            let param = tc.types.arg(expected, i);
+            signature_fault = signature_fault
+                || pm.pass != tc.types.param_pass(expected, i)
+                || !compatible(in tc.types, tc.world.k, ty, param);
+        }
         tc.env.push(Binding {
             name: pm.name,
             ty: ty,
@@ -1358,8 +1370,21 @@ fn type_region_closure(inout tc: Tc, in a: Ast, e: Ex, expected: u32) -> u32 {
         });
     }
     let result = region_annotation(inout tc, n32(a.x(e.x)));
-    tc.ret_ty = result;
-    let body = check_owned_expr(inout tc, in a, e.c, result);
+    let goal = if ordinary_signature && tc.types.kind(result) == TyKind::Infer {
+        signature.r
+    } else {
+        result
+    };
+    tc.ret_ty = goal;
+    let body = check_owned_expr(inout tc, in a, e.c, goal);
+    if ordinary_signature {
+        signature_fault = signature_fault
+            || !compatible(in tc.types, tc.world.k, signature.r, result)
+            || !compatible(in tc.types, tc.world.k, signature.r, body);
+        if signature_fault {
+            note_callable_fault(inout tc, e);
+        }
+    }
     let result = if tc.types.kind(result) == TyKind::Infer {
         default_type(inout tc.types, body)
     } else {
@@ -1896,8 +1921,22 @@ fn check_sugar_call_access(
 // function type still specifies the actual row and parameter passes.
 // A call of a local function value: the callee reads as the function and
 // the call has its signature's result (`apply` of a value callee).
+fn note_callable_fault(inout tc: Tc, site: Ex) {
+    if tc.callable_fault.is_none() {
+        tc.callable_fault = Option::Some(site);
+    }
+}
+
 fn check_value_call(inout tc: Tc, in a: Ast, callable: u32, e: Ex) -> u32 {
     let signature = tc.types.node(callable);
+    let indexed = a.ex(e.a).kind == X_INDEX;
+    if indexed {
+        observe_region_call(inout tc, signature.r2, true);
+        check_region_call_row(inout tc, signature.r2, e);
+        if e.n != w(signature.n) {
+            note_callable_fault(inout tc, e);
+        }
+    }
     let _ct = check_expr(inout tc, in a, e.a, callable);
     for i in 0..e.n {
         let arg = call_arg_expr(in a, e, i);
@@ -1908,6 +1947,9 @@ fn check_value_call(inout tc: Tc, in a: Ast, callable: u32, e: Ex) -> u32 {
         };
         let actual = check_expr(inout tc, in a, arg, want);
         if i < w(signature.n) {
+            if indexed && !compatible(in tc.types, tc.world.k, want, actual) {
+                note_callable_fault(inout tc, a.ex(arg));
+            }
             let pass = tc.types.param_pass(callable, i);
             check_projected_value_argument(inout tc, in a, arg, pass, actual);
         }
@@ -3867,7 +3909,11 @@ fn check_expr(inout tc: Tc, in a: Ast, eid: u64, expected: u32) -> u32 {
                 let bare_ctor = a.ex(sub).kind == X_NAME
                     && tc.types.kind(et) == TyKind::Named
                     && tc.types.arity(et) > 0;
-                if float || tc.types.kind(et) == TyKind::Tuple || bare_ctor {
+                if float
+                    || tc.types.kind(et) == TyKind::Tuple
+                    || tc.types.kind(et) == TyKind::Fn
+                    || bare_ctor
+                {
                     et
                 } else {
                     tc.infer_ty
@@ -4465,7 +4511,13 @@ fn check_expr(inout tc: Tc, in a: Ast, eid: u64, expected: u32) -> u32 {
         tc.never_ty
     } else if e.kind == X_RETURN {
         if e.a != NONE64 {
-            let _vt = check_owned_expr(inout tc, in a, e.a, tc.ret_ty);
+            let vt = check_owned_expr(inout tc, in a, e.a, tc.ret_ty);
+            if tc.region_closure
+                && !tc.region_active
+                && !compatible(in tc.types, tc.world.k, tc.ret_ty, vt)
+            {
+                note_callable_fault(inout tc, e);
+            }
             // `return_expr`: the value's literals take the result type.
             if tc.types.kind(tc.ret_ty) != TyKind::Infer {
                 constrain_literals(inout tc, in a, e.a, tc.ret_ty);
@@ -4474,7 +4526,7 @@ fn check_expr(inout tc: Tc, in a: Ast, eid: u64, expected: u32) -> u32 {
         tc.never_ty
     } else if e.kind == X_CONTINUE {
         tc.never_ty
-    } else if e.kind == X_CLOSURE && tc.region_active {
+    } else if e.kind == X_CLOSURE && (tc.region_active || tc.types.kind(expected) == TyKind::Fn) {
         type_region_closure(inout tc, in a, e, expected)
     } else if e.kind == X_HANDLE {
         match a.hds.try_get(e.a) {
@@ -5075,13 +5127,18 @@ fn check_expr(inout tc: Tc, in a: Ast, eid: u64, expected: u32) -> u32 {
                             return rty;
                         },
                     }
-                } else if sugar_applies(inout tc, e) {
+                } else if ce.kind == X_INDEX || sugar_applies(inout tc, e) {
                     let callable = check_expr(inout tc, in a, e.a, tc.infer_ty);
                     if tc.types.kind(callable) == TyKind::Fn {
-                        certify_sugar_call(inout tc, eid);
-                        return check_sugar_value_call(inout tc, in a, callable, e, ce);
+                        if sugar_applies(inout tc, e) {
+                            certify_sugar_call(inout tc, eid);
+                            return check_sugar_value_call(inout tc, in a, callable, e, ce);
+                        }
+                        return check_value_call(inout tc, in a, callable, e);
                     }
-                    note_sugar_violation(inout tc, POLICY_BAD_METADATA);
+                    if sugar_applies(inout tc, e) {
+                        note_sugar_violation(inout tc, POLICY_BAD_METADATA);
+                    }
                 }
             },
             Option::None => {},
@@ -5380,6 +5437,7 @@ fn check_fn_with_literal_typing(
     let unary_fault = tc.unary_fault;
     let or_pattern_fault = tc.or_pattern_fault;
     let receiver_mode_fault = tc.receiver_mode_fault;
+    let callable_fault = tc.callable_fault;
     let projection_fault = tc.projection_fault;
     // The trait calls the run records, dropped with its spans on a rerun.
     let n_tcalls = (
@@ -5406,6 +5464,7 @@ fn check_fn_with_literal_typing(
         tc.unary_fault = unary_fault;
         tc.or_pattern_fault = or_pattern_fault;
         tc.receiver_mode_fault = receiver_mode_fault;
+        tc.callable_fault = callable_fault;
         tc.projection_fault = projection_fault;
         check_fn_body(inout tc, in a, f);
         if !settle_lit_hints(inout tc) {
@@ -5425,6 +5484,7 @@ fn check_fn_with_literal_typing(
     tc.unary_fault = unary_fault;
     tc.or_pattern_fault = or_pattern_fault;
     tc.receiver_mode_fault = receiver_mode_fault;
+    tc.callable_fault = callable_fault;
     tc.projection_fault = projection_fault;
     check_fn_body(inout tc, in a, f);
     tc.lit_hints.clear();
@@ -5473,6 +5533,7 @@ fn dummy_tc(k: Known) -> Tc {
         unary_fault: Option::None,
         or_pattern_fault: Option::None,
         receiver_mode_fault: Option::None,
+        callable_fault: Option::None,
         projection_fault: Option::None,
         projection_child: NONE64,
         projected_methods: ChunkSeq::new[bool](),
@@ -5544,6 +5605,7 @@ fn rebuild_tc(
         unary_fault: tc_unary_fault,
         or_pattern_fault: tc_or_pattern_fault,
         receiver_mode_fault: tc_receiver_mode_fault,
+        callable_fault: tc_callable_fault,
         projection_fault: tc_projection_fault,
         projection_child: tc_projection_child,
         projected_methods: tc_projected_methods,
@@ -5658,6 +5720,7 @@ fn rebuild_tc(
         unary_fault: tc_unary_fault,
         or_pattern_fault: tc_or_pattern_fault,
         receiver_mode_fault: tc_receiver_mode_fault,
+        callable_fault: tc_callable_fault,
         projection_fault: tc_projection_fault,
         projection_child: tc_projection_child,
         projected_methods: tc_projected_methods,
@@ -5820,6 +5883,7 @@ pub fn typecheck_ast_traits(
             || tc.unary_fault.is_some()
             || tc.or_pattern_fault.is_some()
             || tc.receiver_mode_fault.is_some()
+            || tc.callable_fault.is_some()
             || tc.projection_fault.is_some()
         {
             // The diagnostic payload was allocated during this function.
@@ -5982,6 +6046,14 @@ pub fn typecheck_ast_traits(
         push_decimal(inout region_errors, fault.start);
         region_errors.extend(in "..".as_bytes());
         push_decimal(inout region_errors, fault.end);
+        region_errors.push(10);
+    }
+    if let Option::Some(fault) = tc.callable_fault {
+        region_errors
+            .extend(in "E0200 expression does not match the callable signature at ".as_bytes());
+        push_decimal(inout region_errors, fault.s0);
+        region_errors.extend(in "..".as_bytes());
+        push_decimal(inout region_errors, fault.s1);
         region_errors.push(10);
     }
     if let Option::Some(fault) = tc.receiver_mode_fault {
