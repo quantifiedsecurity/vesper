@@ -1376,8 +1376,9 @@ fn type_region_closure(inout tc: Tc, in a: Ast, e: Ex, expected: u32) -> u32 {
         result
     };
     tc.ret_ty = goal;
-    let body = check_owned_expr(inout tc, in a, e.c, goal);
+    let mut body = check_owned_expr(inout tc, in a, e.c, goal);
     if ordinary_signature {
+        body = contextual_callable_type(inout tc, in a, e.c, goal, body);
         signature_fault = signature_fault
             || !compatible(in tc.types, tc.world.k, signature.r, result)
             || !compatible(in tc.types, tc.world.k, signature.r, body);
@@ -1945,10 +1946,13 @@ fn check_value_call(inout tc: Tc, in a: Ast, callable: u32, e: Ex) -> u32 {
         } else {
             tc.infer_ty
         };
-        let actual = check_expr(inout tc, in a, arg, want);
+        let mut actual = check_expr(inout tc, in a, arg, want);
         if i < w(signature.n) {
-            if indexed && !compatible(in tc.types, tc.world.k, want, actual) {
-                note_callable_fault(inout tc, a.ex(arg));
+            if indexed {
+                actual = contextual_callable_type(inout tc, in a, arg, want, actual);
+                if !compatible(in tc.types, tc.world.k, want, actual) {
+                    note_callable_fault(inout tc, a.ex(arg));
+                }
             }
             let pass = tc.types.param_pass(callable, i);
             check_projected_value_argument(inout tc, in a, arg, pass, actual);
@@ -2987,6 +2991,18 @@ fn constrain_literals(inout tc: Tc, in a: Ast, eid: u64, target: u32) {
     {
         retype_span(inout tc, e.s0, e.s1, target);
     }
+}
+
+// Callable type checks interpret compound literals after their component
+// types take the signature's context.
+fn contextual_callable_type(inout tc: Tc, in a: Ast, id: u64, target: u32, actual: u32) -> u32 {
+    if tc.types.kind(target) != TyKind::Tuple {
+        return actual;
+    }
+    constrain_literals(inout tc, in a, id, target);
+    let expr = a.ex(id);
+    let settled = span_ty(in tc, expr.s0, expr.s1);
+    if settled == NONE32 { actual } else { settled }
 }
 
 // Whether each branch of the block, `if` or `match` `e` (its tail, both
@@ -4512,11 +4528,12 @@ fn check_expr(inout tc: Tc, in a: Ast, eid: u64, expected: u32) -> u32 {
     } else if e.kind == X_RETURN {
         if e.a != NONE64 {
             let vt = check_owned_expr(inout tc, in a, e.a, tc.ret_ty);
-            if tc.region_closure
-                && !tc.region_active
-                && !compatible(in tc.types, tc.world.k, tc.ret_ty, vt)
-            {
-                note_callable_fault(inout tc, e);
+            if tc.region_closure && !tc.region_active {
+                let goal = tc.ret_ty;
+                let result = contextual_callable_type(inout tc, in a, e.a, goal, vt);
+                if !compatible(in tc.types, tc.world.k, goal, result) {
+                    note_callable_fault(inout tc, e);
+                }
             }
             // `return_expr`: the value's literals take the result type.
             if tc.types.kind(tc.ret_ty) != TyKind::Infer {
@@ -4782,6 +4799,8 @@ fn check_expr(inout tc: Tc, in a: Ast, eid: u64, expected: u32) -> u32 {
                                 let av0 = call_arg_expr(in a, e, 0);
                                 arg0_ty = check_expr(inout tc, in a, av0, at1);
                             } else {
+                                let finish = is_op(in tc, cname, in "ChunkSeq::finish");
+                                let replace = is_op(in tc, cname, in "replace");
                                 for ai in 0..e.n {
                                     let av = call_arg_expr(in a, e, ai);
                                     let mut pt = tc.infer_ty;
@@ -4831,8 +4850,8 @@ fn check_expr(inout tc: Tc, in a: Ast, eid: u64, expected: u32) -> u32 {
                                         check_projection_access(inout tc, in a, av, TyPass::Inout);
                                     }
                                     let consumes = adt != NONE32
-                                        || (ai == REPLACE_VALUE_ARG
-                                            && is_op(in tc, cname, in "replace"));
+                                        || (finish && ai == 0)
+                                        || (replace && ai == REPLACE_VALUE_ARG);
                                     let at = if consumes {
                                         check_owned_expr(inout tc, in a, av, pt)
                                     } else {

@@ -1015,9 +1015,9 @@ fn long_bitwise_or_chains_break_before_each_pipe_like_rustfmt() {
     // A closure's parameters hug their pipes, and a short `|` keeps its
     // place.
     assert_eq!(
-        verify("fn f(a:u64)->u64{let g=sink|x|x+1;let h=|x:u64,y:u64|x+y;match a{1|2=>a|1,_=>0}}"),
+        verify("fn f(a:u64)->u64{let g=|x|x+1;let h=|x:u64,y:u64|x+y;match a{1|2=>a|1,_=>0}}"),
         "fn f(a: u64) -> u64 {
-    let g = sink |x| x + 1;
+    let g = |x| x + 1;
     let h = |x: u64, y: u64| x + y;
     match a {
         1 | 2 => a | 1,

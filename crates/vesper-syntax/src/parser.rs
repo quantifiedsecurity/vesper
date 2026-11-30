@@ -1055,7 +1055,7 @@ impl<'a> Parser<'a> {
         {
             self.bump_token();
             path.push_str("::");
-            path.push_str(self.bump_token());
+            path.push_str(&self.bump());
         }
         path
     }
