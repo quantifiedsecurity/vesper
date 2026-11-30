@@ -5197,6 +5197,120 @@ fn vesper_fail_exit_drops_match() {
 /// both settings, both comparisons of a JIT-running host.
 const MIN_FAIL_EXIT_DROPS_EMITTED: u64 = 18;
 
+/// Failures that leave a function with sequence drop slots from inside a
+/// handler's graph (#4077, bench `exact_paired_differences` inlines a
+/// `div` that handles `RuntimeError`): a `Fail` of the function's own row
+/// raised in the handled body or in the `raise` clause, and a `return`
+/// from the body, free every slot (`seq_drop_exit(0)`); a failure the
+/// handler takes frees nothing of the function's.
+const HANDLED_FAIL_DROPS: &str = "
+struct Esc {
+    v: u64,
+}
+enum Small {
+    Tiny(u8),
+}
+fn fresh(n: u64) -> ChunkSeq[u64] {
+    // Recursive, so the optimizer keeps the calls to it.
+    if n > 1000 {
+        return fresh(wrapping_sub(n, 1000));
+    }
+    let mut s: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    s.push(n);
+    s
+}
+fn escape(n: u64) eff [Fail[Esc]] {
+    // A callee that raises, so the failure leaves the handled body through
+    // a call.
+    if n > 1000000 {
+        escape(wrapping_sub(n, 1));
+    }
+    Fail::raise(Esc { v: n });
+}
+fn guarded(n: u64) -> u64 eff [Fail[Esc]] {
+    let s = fresh(n);
+    let t = fresh(wrapping_add(n, 1));
+    let r = handle Fail[u8] in {
+        if n > 80 {
+            escape(n);
+        }
+        if n > 50 {
+            Fail::raise(wrapping_u8(n));
+        }
+        wrapping_add(s.len(), t.len())
+    } with {
+        return v => v,
+        raise(e, k) => {
+            if n == 51 {
+                Fail::raise(Esc { v: wrapping_add(n, 7) });
+            }
+            widen_u64(e)
+        },
+    };
+    wrapping_add(r, s.len())
+}
+fn leaves(n: u64) -> u64 eff [Fail[Esc]] {
+    let s = fresh(n);
+    let r = handle Fail[u8] in {
+        if n > 60 {
+            return wrapping_add(s.len(), 100);
+        }
+        if n > 30 {
+            Fail::raise(wrapping_u8(n));
+        }
+        s.len()
+    } with {
+        return v => v,
+        raise(e, k) => widen_u64(e),
+    };
+    wrapping_add(r, 1)
+}
+fn score(n: u64) -> u64 {
+    handle Fail[Esc] in {
+        wrapping_add(guarded(n), leaves(n))
+    } with {
+        return value => value,
+        raise(error, resume) => wrapping_add(error.v, 1000),
+    }
+}
+fn main() -> i64 {
+    wrapping_i64(score(3) ^ score(40) ^ score(51) ^ score(55) ^ score(70) ^ score(95))
+}
+";
+
+#[test]
+fn vesper_handled_fail_drops_match() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(HANDLED_FAIL_DROPS);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        let before = EMITTED_HERE.with(std::cell::Cell::get);
+        let total = both("handled_fail_drops", &checked.world, true);
+        let emitted = EMITTED_HERE.with(std::cell::Cell::get) - before;
+        eprintln!(
+            "handled_fail_drops: {}; {emitted} functions emitted from Vesper",
+            total.summary()
+        );
+        let ran = if cross() { 0 } else { 2 };
+        assert_eq!((total.worlds, total.ran), (2, ran), "{}", total.summary());
+        let min_emitted = if cross() {
+            MIN_HANDLED_FAIL_DROPS_EMITTED / 2
+        } else {
+            MIN_HANDLED_FAIL_DROPS_EMITTED
+        };
+        assert!(
+            emitted >= min_emitted,
+            "only {emitted} handled fail drop functions came from Vesper (expected {min_emitted})"
+        );
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
+
+/// `HANDLED_FAIL_DROPS`' functions emitted from Vesper on this test's
+/// thread, both settings, both comparisons of a JIT-running host.
+const MIN_HANDLED_FAIL_DROPS_EMITTED: u64 = 18;
+
 /// `sink` sequence parameters as drop slots (#2909, the hybrid doc
 /// module's `divergent`): the parameter's variable is the slot, freed at
 /// each return unless a move out left it empty.
@@ -10104,10 +10218,11 @@ fn vesper_handlers_with_drop_slots_match() {
         let ran = if cross() { 0 } else { 2 };
         assert_eq!((total.worlds, total.ran), (2, ran), "{}", total.summary());
         // `leaves` fails out of the function from inside the handler's
-        // graph, whose frees the hook does not match yet: the walk keeps it.
+        // graph, which frees the function's slots as the walk's
+        // `seq_drop_exit(0)` does (#4291).
         assert!(
-            names.iter().any(|n| n == "guarded") && !names.iter().any(|n| n == "leaves"),
-            "guarded alone should come from Vesper: {names:?}"
+            names.iter().any(|n| n == "guarded") && names.iter().any(|n| n == "leaves"),
+            "guarded and leaves should come from Vesper: {names:?}"
         );
         assert!(total.is_clean(), "{}", total.summary());
     });

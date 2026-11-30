@@ -1288,6 +1288,11 @@ pub struct Body {
     // local index -> its variable, the kind its stores coerce to, and its
     // slot's address variable (invalid on the optimize path)
     locals: ChunkSeq[u32],
+    // The function's own graph's `locals` and `addresses` while a nested
+    // graph is emitted: the drop slots a failure or `return` from inside it
+    // frees are the function's (`seq_drop_exit(0)`).
+    fn_locals: ChunkSeq[u32],
+    fn_addresses: ChunkSeq[u32],
     kinds: ChunkSeq[u64],
     addresses: ChunkSeq[u32],
     // value index -> its register variable, its block parameter (if
@@ -1416,7 +1421,7 @@ impl Body {
     // `vesper_seq_free`.
     fn drop_free(inout self, inout b: Builder, inout m: Module, local: u64) eff [Ffi[Cranelift]] {
         self.ensure_runtime(inout b, inout m);
-        let value = self.use_local(inout b, local);
+        let value = self.slot_value(inout b, local);
         let at = self.field_slot(local);
         if at != NO_LOCAL {
             // `DROP_FREE_GUARD` of a struct slot: its drop tree unless it
@@ -1484,6 +1489,31 @@ impl Body {
     fn ensure_runtime(inout self, inout b: Builder, inout m: Module) eff [Ffi[Cranelift]] {
         if module_kind(in m) != module_jit() && !has_runtime(inout m) {
             let _ = define_seq_runtime(inout m, in self.runtime.as_slice());
+        }
+    }
+
+    // The value of the function's drop slot `local`, read in its own graph
+    // or in a nested one (a handled body or clause), whose `locals` are its
+    // own.
+    fn slot_value(inout self, inout b: Builder, local: u64) -> Value eff [Ffi[Cranelift]] {
+        if self.join == invalid() {
+            return self.use_local(inout b, local);
+        }
+        let raw = use_var(inout b, var_at(in self.fn_locals, local));
+        let address = at32(in self.fn_addresses, local);
+        if address == invalid() {
+            return raw;
+        }
+        let pointer = use_var(inout b, Var { id: address });
+        let ty = value_type(inout b, raw);
+        ins_load(inout b, ty, PLAIN, pointer, 0)
+    }
+
+    // `seq_drop_exit(0)`: a failure or `return` leaving the function frees
+    // its drop slots from the function's own graph or a nested one.
+    fn drop_all(inout self, inout b: Builder, inout m: Module) eff [Ffi[Cranelift]] {
+        for k in 0..self.drops.len() {
+            self.drop_free(inout b, inout m, at64(in self.drops, k));
         }
     }
 
@@ -2472,7 +2502,7 @@ impl Body {
             ins_store(inout b, PLAIN, word, payload, wrapping_i32(offset));
             offset = wrapping_add(offset, widen_u64(WORD_BYTES));
         }
-        self.drop_exit(inout b, inout m);
+        self.drop_all(inout b, inout m);
         self.fail_return(inout b, tag)
     }
 
@@ -2490,7 +2520,7 @@ impl Body {
         let payload = ins_iadd_imm(inout b, self.record, RECORD_PAYLOAD);
         let value = coerce(inout b, error, kind, self.optimize);
         ins_store(inout b, PLAIN, value, payload, 0);
-        self.drop_exit(inout b, inout m);
+        self.drop_all(inout b, inout m);
         self.fail_return(inout b, tag)
     }
 
@@ -5368,7 +5398,7 @@ impl Body {
             body_coerce(inout b, zero, stated, self.optimize)
         } else if kind == INST_EXIT {
             // `exit_to`: the drop slots freed, then the value returned.
-            self.drop_exit(inout b, inout m);
+            self.drop_all(inout b, inout m);
             let default_lane = w.next();
             let out_val = if default_lane != 0 {
                 zero_of(inout b, default_lane)
@@ -5381,7 +5411,7 @@ impl Body {
             ins_iconst(inout b, ty_i64(), 0)
         } else if kind == INST_EXIT_SRET {
             // `exit_to` of a struct result, then a block nothing reaches.
-            self.drop_exit(inout b, inout m);
+            self.drop_all(inout b, inout m);
             let size = w.next();
             if !self.return_sret(inout b, at64(in ops, 0), size) {
                 return false;
@@ -5404,14 +5434,14 @@ impl Body {
                 return false;
             }
             // `exit_to` frees the drop slots before it reads the words.
-            self.drop_exit(inout b, inout m);
+            self.drop_all(inout b, inout m);
             self.return_shape_words(inout b, x, in offsets);
             let dead = create_block(inout b);
             switch_to_block(inout b, dead);
             ins_iconst(inout b, ty_i64(), 0)
         } else if kind == INST_EXIT_WORDS {
             // `exit_to` of a small enum's words (`return_words`).
-            self.drop_exit(inout b, inout m);
+            self.drop_all(inout b, inout m);
             let nw = w.next();
             self.return_words(inout b, inout w, nw);
             let dead = create_block(inout b);
@@ -6272,6 +6302,15 @@ impl Body {
         swap(inout phomes, inout self.phomes);
         let refresh_all = self.refresh_all;
         let outer_join = self.join;
+        if outer_join == invalid() {
+            // `locals` and `addresses` now hold the function's own graph's.
+            self.fn_locals = ChunkSeq::new[u32]();
+            self.fn_addresses = ChunkSeq::new[u32]();
+            for k in 0..locals.len() {
+                self.fn_locals.push(at32(in locals, k));
+                self.fn_addresses.push(at32(in addresses, k));
+            }
+        }
         self.join = join.id;
         let no_args: ChunkSeq[u32] = ChunkSeq::new[u32]();
         let entry = create_block(inout b);
@@ -7026,6 +7065,8 @@ pub fn emit_body_words(
         refresh_all: false,
         blocks: ChunkSeq::new[u32](),
         locals: ChunkSeq::new[u32](),
+        fn_locals: ChunkSeq::new[u32](),
+        fn_addresses: ChunkSeq::new[u32](),
         kinds: ChunkSeq::new[u64](),
         addresses: ChunkSeq::new[u32](),
         registers: ChunkSeq::new[u32](),
