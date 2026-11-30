@@ -8,7 +8,7 @@ use std::{
     path::{Path, PathBuf},
 };
 use vesper::{
-    anvil_hash::{FunctionGraph, VerdictCache, property_declarations_hash},
+    anvil_hash::{FunctionGraph, VerdictCache, checked_property_declarations_hash},
     anvil_sim::{
         format_value_literal, run_property_test, run_simpulse_test_on_world, write_vchrono_capsule,
     },
@@ -1328,7 +1328,7 @@ impl VerdictInputs<'_> {
         let declarations = if test.plan.primary_mode == TestMode::Property {
             *self
                 .declarations
-                .get_or_init(|| property_declarations_hash(self.module))
+                .get_or_init(|| checked_property_declarations_hash(self.module, self.world))
         } else {
             None
         };

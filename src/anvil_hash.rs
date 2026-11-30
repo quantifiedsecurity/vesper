@@ -44,45 +44,56 @@ impl FunctionGraph {
         Self::build(module, None)
     }
 
-    /// Resolve inherent calls on typed receivers in the checked module.
+    /// Follow typed inherent calls and statically elaborated trait or model calls.
     pub fn from_checked_module(module: &Module, world: &crate::check::World) -> Self {
         Self::build(module, Some(world))
     }
 
     fn build(module: &Module, world: Option<&crate::check::World>) -> Self {
         let mut graph = Self::default();
-        let mut functions: Vec<(String, &Function)> = Vec::new();
+        let mut functions = BTreeMap::new();
         let mut method_index: BTreeMap<String, Vec<String>> = BTreeMap::new();
-
         for item in &module.items {
             match item {
-                Item::Function(func) => {
-                    let key = func.name.clone();
-                    graph
-                        .fn_blake3
-                        .insert(key.clone(), hash_function(&key, func));
-                    graph.callees.entry(key.clone()).or_default();
-                    graph.callers.entry(key.clone()).or_default();
-                    functions.push((key, func.as_ref()));
+                Item::Function(f) => {
+                    functions.insert(f.name.clone(), f.as_ref());
                 }
                 Item::Impl { ty, methods, .. } => {
                     let owner = impl_type_key(ty);
                     for method in methods {
                         let key = format!("{owner}::{}", method.name);
-                        graph
-                            .fn_blake3
-                            .insert(key.clone(), hash_function(&key, method));
-                        graph.callees.entry(key.clone()).or_default();
-                        graph.callers.entry(key.clone()).or_default();
                         method_index
                             .entry(method.name.clone())
                             .or_default()
                             .push(key.clone());
-                        functions.push((key, method));
+                        functions.insert(key, method);
                     }
                 }
                 _ => {}
             }
+        }
+        let elaborated = world.filter(|w| static_trait_dispatch(w));
+        if let Some(w) = elaborated {
+            // The checked bodies name the selected implementations and any
+            // specialized functions. Keep source-only entries for negative tests.
+            method_index.clear();
+            for (name, f) in &w.functions {
+                functions.insert(name.clone(), f);
+                if let Some((_, method)) = name.rsplit_once("::") {
+                    method_index
+                        .entry(method.into())
+                        .or_default()
+                        .push(name.clone());
+                }
+            }
+        }
+        for (name, f) in &functions {
+            let digest = match elaborated.filter(|w| w.functions.contains_key(name)) {
+                Some(w) => checked_function_hash(name, f, w),
+                None => hash_function(name, f),
+            };
+            graph.fn_blake3.insert(name.clone(), digest);
+            graph.callers.entry(name.clone()).or_default();
         }
 
         let known_fns: BTreeSet<String> = graph.fn_blake3.keys().cloned().collect();
@@ -183,14 +194,65 @@ pub fn hash_function(canonical_name: &str, func: &Function) -> String {
     hasher.finalize().to_hex().to_string()
 }
 
+fn static_trait_dispatch(world: &crate::check::World) -> bool {
+    !world.elaboration.traits.is_empty()
+        && world.dyn_objects.params.is_empty()
+        && world.dyn_objects.stubs.is_empty()
+        && world.dyn_objects.vtables.is_empty()
+}
+
+fn checked_function_hash(name: &str, f: &Function, world: &crate::check::World) -> String {
+    const DOMAIN: &[u8] = b"vesper.anvil.elaborated-function.v1\0";
+    let mut h = blake3::Hasher::new();
+    h.update(DOMAIN);
+    hash_str(&mut h, &hash_function(name, f));
+    if let Some(result) = world.function_results.get(name) {
+        hash_type(&mut h, result);
+    }
+    if let Some(body) = &f.body {
+        crate::regions::visit_expr(body, &mut |expr| {
+            let span = (expr.span.start, expr.span.end);
+            let ty = world.types.get(&span);
+            hash_bool(&mut h, ty.is_some());
+            if let Some(ty) = ty {
+                hash_type(&mut h, ty);
+            }
+            let substitutions = world.calls.get(&span);
+            hash_u64(&mut h, substitutions.map_or(0, BTreeMap::len) as u64);
+            if let Some(substitutions) = substitutions {
+                for (param, ty) in substitutions {
+                    hash_str(&mut h, param);
+                    hash_type(&mut h, ty);
+                }
+            }
+        });
+    }
+    h.finalize().to_hex().to_string()
+}
+
 /// Context for property verdicts whose callable dependencies are represented
 /// by the function graph. Keep declaration order, field layouts, and aliases,
 /// but exclude source positions and unrelated function bodies.
 pub fn property_declarations_hash(module: &Module) -> Option<blake3::Hash> {
+    declarations_hash(module, None)
+}
+
+/// Hash the normalized ADTs and effects that the checked property uses.
+pub fn checked_property_declarations_hash(
+    module: &Module,
+    world: &crate::check::World,
+) -> Option<blake3::Hash> {
+    declarations_hash(module, static_trait_dispatch(world).then_some(world))
+}
+
+fn declarations_hash(
+    module: &Module,
+    elaborated: Option<&crate::check::World>,
+) -> Option<blake3::Hash> {
     if module.symbolic_array_lengths
         || !module.sugar_origins.is_empty()
-        || !module.trait_bounds.is_empty()
-        || !module.model_uses.is_empty()
+        || (elaborated.is_none()
+            && (!module.trait_bounds.is_empty() || !module.model_uses.is_empty()))
         || !module.uses.is_empty()
     {
         return None;
@@ -219,7 +281,12 @@ pub fn property_declarations_hash(module: &Module) -> Option<blake3::Hash> {
                 hash_type(&mut h, ty);
                 hash_generics(&mut h, generics);
             }
+            Item::Trait(_) | Item::Conformance(_) if elaborated.is_some() => {}
             Item::Adt(adt) => {
+                let adt = match elaborated {
+                    Some(w) => w.adts.get(&adt.name)?,
+                    None => adt,
+                };
                 hash_str(&mut h, "adt");
                 let crate::ast::Adt {
                     name,
@@ -238,6 +305,10 @@ pub fn property_declarations_hash(module: &Module) -> Option<blake3::Hash> {
                 .ok()?;
             }
             Item::Effect(effect) if effect.ops.iter().all(|op| op.body.is_none()) => {
+                let effect = match elaborated {
+                    Some(w) => w.effects.get(&effect.name)?,
+                    None => effect,
+                };
                 hash_str(&mut h, "effect");
                 hash_str(&mut h, &effect.name);
                 hash_bool(&mut h, effect.linear);

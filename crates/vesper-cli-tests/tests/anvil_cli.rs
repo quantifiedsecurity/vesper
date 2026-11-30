@@ -136,6 +136,58 @@ fn anvil_unifies_unit_property_simpulse_and_expect_error_via_cli() {
     assert_eq!(tests[3]["passed"], true);
 }
 
+fn property_result(temp: &TempDir) -> Value {
+    let output = support::vesper()
+        .env("HOME", &temp.0)
+        .current_dir(&temp.0)
+        .args(["test", ".", "--json"])
+        .output()
+        .unwrap();
+    let report = parse_json(&output);
+    report["files"][0]["tests"][0].clone()
+}
+
+#[test]
+fn property_cache_follows_the_selected_model() {
+    let manifest =
+        "[package]\nname = \"@test/model-cache\"\nversion = \"0.1.0\"\nedition = \"2026\"\n";
+    let source = r#"
+copy struct Pair { n: i64 }
+trait Check { fn valid(in self) -> bool; }
+impl Check for Pair { fn valid(in self) -> bool { false } }
+model Strict: Check for Pair { fn valid(in self) -> bool { predicate(self.n) } }
+fn predicate(n: i64) -> bool { n == n }
+fn unrelated() -> bool { true }
+fn helper(n: i64) -> bool {
+    let p = Pair { n: n };
+    use model Strict;
+    p.valid()
+}
+test { @test(cases = 4) fn prop_model(n: i64) -> bool { helper(n) } }
+"#;
+    let temp = TempDir::new(&[("Loom.toml", manifest), ("src/lib.ves", source)]);
+    let run = || property_result(&temp);
+    assert_eq!(run()["engine"], "crucible");
+    let unrelated = source
+        .replace("unrelated() -> bool { true", "unrelated() -> bool { false")
+        .replace(
+            "valid(in self) -> bool { false",
+            "valid(in self) -> bool { 1 == 2",
+        );
+    fs::write(temp.path("src/lib.ves"), &unrelated).unwrap();
+    assert_eq!(run()["engine"], "cache");
+    for (from, to) in [
+        ("n == n", "n != n"),
+        ("predicate(self.n)", "false"),
+        ("use model Strict;", ""),
+    ] {
+        fs::write(temp.path("src/lib.ves"), unrelated.replace(from, to)).unwrap();
+        let changed = run();
+        assert_eq!(changed["engine"], "crucible", "{from}");
+        assert_eq!(changed["passed"], false, "{from}: {changed}");
+    }
+}
+
 #[test]
 fn property_cache_tracks_reachable_functions_in_packages() {
     let manifest = "[package]\nname = \"@test/cache\"\nversion = \"0.1.0\"\nedition = \"2026\"\n";
@@ -155,16 +207,7 @@ test {
 }
 "#;
     let temp = TempDir::new(&[("Loom.toml", manifest), ("src/lib.ves", source)]);
-    let run = || {
-        let output = support::vesper()
-            .env("HOME", &temp.0)
-            .current_dir(&temp.0)
-            .args(["test", ".", "--json"])
-            .output()
-            .unwrap();
-        let report = parse_json(&output);
-        report["files"][0]["tests"][0].clone()
-    };
+    let run = || property_result(&temp);
     assert_eq!(run()["engine"], "crucible");
     let edited = source
         .replace("unused() -> bool { true", "unused() -> bool { false")
