@@ -3548,10 +3548,20 @@ fn rewrite_expr(
 /// part of it: evidence selects declarations, not their behaviour.
 pub fn declaration_fingerprint(module: &Module) -> String {
     fn sig(f: &Function) -> serde_json::Value {
+        let params = f.params.iter().map(|p| {
+            let modes: Vec<_> = (0..p.projections.len())
+                .map(|index| p.projection_pass(index))
+                .collect();
+            if modes.iter().any(|mode| *mode != p.pass) {
+                serde_json::json!([p.name, p.pass, p.projections, p.ty, modes])
+            } else {
+                serde_json::json!([p.name, p.pass, p.projections, p.ty])
+            }
+        });
         serde_json::json!({
             "name": f.name,
             "generics": f.generics,
-            "params": f.params.iter().map(|p| (&p.name, p.pass, &p.projections, &p.ty)).collect::<Vec<_>>(),
+            "params": params.collect::<Vec<_>>(),
             "result": f.result,
             "effects": f.effects,
         })

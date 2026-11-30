@@ -2074,24 +2074,58 @@ fn sequence_place(in a: Ast, id: u64, indexed: bool, inout fields: ChunkSeq[u32]
     }
 }
 
-fn sequence_place_overlaps(in a: Ast, id: u64, root: u32, in fields: ChunkSeq[u32]) -> bool {
-    let mut other = ChunkSeq::new[u32]();
-    if sequence_place(in a, id, true, inout other) != root {
-        return false;
-    }
-    let count = if fields.len() < other.len() {
+fn sequence_paths_overlap(
+    in a: Ast,
+    in fields: ChunkSeq[u32],
+    in other: ChunkSeq[u32],
+    suffix: PathR
+) -> bool {
+    let other_len = wrapping_add(other.len(), suffix.n);
+    let count = if fields.len() < other_len {
         fields.len()
     } else {
-        other.len()
+        other_len
     };
     for i in 0..count {
         let left = wrapping_sub(wrapping_sub(fields.len(), 1), i);
-        let right = wrapping_sub(wrapping_sub(other.len(), 1), i);
-        if u32_at(in fields, left) != u32_at(in other, right) {
+        let field = if i < other.len() {
+            u32_at(in other, wrapping_sub(wrapping_sub(other.len(), 1), i))
+        } else {
+            a.psym(wrapping_add(suffix.a, wrapping_sub(i, other.len())))
+        };
+        if u32_at(in fields, left) != field {
             return false;
         }
     }
     true
+}
+
+fn sequence_view_overlaps(
+    in a: Ast,
+    id: u64,
+    param: Pm,
+    shared_arg: bool,
+    root: u32,
+    in fields: ChunkSeq[u32]
+) -> bool {
+    let mut other = ChunkSeq::new[u32]();
+    if sequence_place(in a, id, true, inout other) != root {
+        return false;
+    }
+    if param.proj_count == 0 {
+        return (param.pass != TyPass::In || !shared_arg)
+            && sequence_paths_overlap(in a, in fields, in other, PathR { a: 0, n: 0 });
+    }
+    for i in 0..param.proj_count {
+        let branch = wrapping_add(param.proj_start, i);
+        let suffix = a.path(a.proj(branch));
+        if a.projection_pass(branch, param.pass) != TyPass::In
+            && sequence_paths_overlap(in a, in fields, in other, suffix)
+        {
+            return true;
+        }
+    }
+    false
 }
 
 // The first lexical binding named root determines whether it is a
@@ -2518,15 +2552,27 @@ fn check_sequence_view(
     } else {
         let offset: u64 = if receiver == NONE64 { 0 } else { 1 };
         let mut overlap = receiver != NONE64
-            && a.param(f.param_start).pass != TyPass::In
-            && sequence_place_overlaps(in a, receiver, root, in fields);
+            && f.param_count != 0
+            && sequence_view_overlaps(
+                in a,
+                receiver,
+                a.param(f.param_start),
+                true,
+                root,
+                in fields
+            );
         for i in 0..e.n {
             let index = wrapping_add(i, offset);
             if i != ai && index < f.param_count {
                 let other = a.param(wrapping_add(f.param_start, index));
-                if (other.pass != TyPass::In || !call_arg_is_shared(in a, e, i))
-                    && sequence_place_overlaps(in a, call_arg_expr(in a, e, i), root, in fields)
-                {
+                if sequence_view_overlaps(
+                    in a,
+                    call_arg_expr(in a, e, i),
+                    other,
+                    call_arg_is_shared(in a, e, i),
+                    root,
+                    in fields
+                ) {
                     overlap = true;
                     break;
                 }
@@ -4731,7 +4777,7 @@ fn check_expr(inout tc: Tc, in a: Ast, eid: u64, expected: u32) -> u32 {
                                     if raw_pass == widen_u64(TyPass::Inout) {
                                         check_projection_access(inout tc, in a, av, TyPass::Inout);
                                     }
-                                    let at = check_expr(inout tc, in a, av, pt);
+                                    let at = check_owned_expr(inout tc, in a, av, pt);
                                     if ai == 0 {
                                         arg0_ty = at;
                                     }

@@ -562,6 +562,30 @@ fn main() -> u64 {
             42
         );
 
+        let sequence = r#"struct Budget { work: u64, cap: ChunkSeq[u64] }
+impl Budget {
+    fn advance(self.{inout work, cap}, same_cap: Slice[u64]) -> u64 {
+        self.work = self.work +% 1;
+        self.work +% self.cap.len() +% same_cap.len()
+    }
+}
+fn advance(p.{inout work, cap}: Budget, same_cap: Slice[u64]) -> u64 {
+    p.work = p.work +% 1;
+    p.work +% same_cap.len()
+}
+fn main() -> u64 {
+    let mut budget = Budget { work: 37, cap: ChunkSeq[u64]::new() };
+    budget.cap.push(1);
+    let _ = advance(inout budget, budget.cap);
+    budget.advance(budget.cap) +% 1
+}"#;
+        let component = build(&compiler, &dir, "shared-projected-views", sequence).unwrap();
+        assert_eq!(
+            support::run(&component, &support::Ctx::default()).unwrap(),
+            42
+        );
+        let exclusive_view = sequence.replace("inout work, cap", "inout work, inout cap");
+
         let write = source.replace("budget.work = budget.work +% 1", "budget.cap.maximum = 1");
         let overlap = source.replace("inout work, cap", "inout work, inout cap");
         let method = r#"struct Budget { work: u64, idle: ChunkSeq[u64] }
@@ -596,6 +620,13 @@ fn main() -> u64 {
     let p = Budget { cap: ChunkSeq[u64]::new() };
     read(p)
 }"#;
+        let constructor = r#"struct Budget { work: u64, cap: String }
+fn leak(p.{inout work, cap}: Budget) -> Option[String] { Option::Some(sink p.cap) }
+fn main() -> u64 {
+    let mut budget = Budget { work: 1, cap: String::new() };
+    let _ = leak(inout budget);
+    42
+}"#;
         for (name, invalid, code) in [
             ("shared-write", write.as_str(), "E0307"),
             ("exclusive-overlap", overlap.as_str(), "E0301"),
@@ -603,6 +634,8 @@ fn main() -> u64 {
             ("shared-indirect", indirect, "E0307"),
             ("shared-erased-param", erased, "E0307"),
             ("shared-move", moved, "E0305"),
+            ("shared-constructor-payload", constructor, "E0305"),
+            ("exclusive-projected-view", exclusive_view.as_str(), "E0301"),
         ] {
             let error = build(&compiler, &dir, name, invalid).unwrap_err();
             assert!(error.contains(code), "{name}: {error}");

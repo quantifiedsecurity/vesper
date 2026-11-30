@@ -175,6 +175,24 @@ fn main() -> u64 {
 }
 
 #[test]
+fn declaration_fingerprints_distinguish_effective_projection_modes() {
+    let fingerprint = |params: &str| {
+        let source = format!("copy struct Pair {{ x: u64, y: u64 }} fn step({params}) {{}}");
+        let parsed = parser::parse(&source);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        vesper::pact_frontend::declaration_fingerprint(&parsed.module)
+    };
+    assert_ne!(
+        fingerprint("p.{inout x, y}: Pair"),
+        fingerprint("p.{x, inout y}: Pair"),
+    );
+    assert_eq!(
+        fingerprint("inout p.{x, y}: Pair"),
+        fingerprint("p.{inout x, inout y}: Pair"),
+    );
+}
+
+#[test]
 fn projection_overlap() {
     rejects(
         // A scalar copy of `p.left` may read the reserved loan (two-phase
