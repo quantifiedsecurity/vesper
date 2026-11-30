@@ -19,9 +19,9 @@
 // The port-backed build (src/port.rs) replaces some Rust bodies, leaving
 // their helpers unused there.
 #![cfg_attr(feature = "vesper-port", allow(dead_code, unused_imports))]
+use crate::Error;
 #[cfg(not(feature = "vesper-port"))]
 use crate::ops::{argmax, softmax};
-use crate::Error;
 
 /// The xorshift64* output multiplier (Vigna, "An experimental exploration of
 /// Marsaglia's xorshift generators", 2016), as in `run.c`.
@@ -110,7 +110,7 @@ impl Sampler {
             #[cfg(not(feature = "vesper-port"))]
             candidates: Vec::with_capacity(vocab),
             #[cfg(feature = "vesper-port")]
-            candidates: vec![0; vocab],
+            candidates: vec![0; top_p_scratch_words(vocab)],
         })
     }
     pub fn config(&self) -> SamplerConfig {
@@ -194,6 +194,18 @@ pub fn sample_mult(probs: &[f32], coin: f32) -> u32 {
     )) as u32
 }
 
+/// Words of byte counts the port's radix sort keeps after its two copies of
+/// the candidates (`RADIX_BUCKETS` in vesper/src/sampling.ves).
+#[cfg(feature = "vesper-port")]
+const TOP_P_SORT_COUNT_WORDS: usize = 2048;
+
+/// The port's top-p scratch for a vocabulary of `vocab` tokens: two copies of
+/// the candidates and the sort's byte counts.
+#[cfg(feature = "vesper-port")]
+fn top_p_scratch_words(vocab: usize) -> usize {
+    2 * vocab + TOP_P_SORT_COUNT_WORDS
+}
+
 /// `run.c` `sample_topp` with a deterministic tie order. `scratch` is reused.
 #[cfg(not(feature = "vesper-port"))]
 pub fn sample_top_p(probs: &[f32], top_p: f32, coin: f32, scratch: &mut Vec<(f32, u32)>) -> u32 {
@@ -253,14 +265,15 @@ pub fn sample_top_p(probs: &[f32], top_p: f32, coin: f32, scratch: &mut Vec<(f32
     scratch.clear();
     WORDS.with(|words| {
         let mut words = words.borrow_mut();
-        if words.len() < probs.len() {
-            words.resize(probs.len(), 0);
+        let need = top_p_scratch_words(probs.len());
+        if words.len() < need {
+            words.resize(need, 0);
         }
         crate::port::must(crate::port::binding::sample_top_p(
             crate::port::bits(probs),
             top_p.to_bits(),
             coin.to_bits(),
-            &mut words[..probs.len()],
+            &mut words[..need],
         )) as u32
     })
 }

@@ -65,54 +65,52 @@ pub fn sample_mult(
     probs.len() - 1
 }
 
-// Sift `s[root]` down a max-heap of `s[0..n]`.
-fn sift(inout s: Slice[u64], root: u64, n: u64) eff [Fail[ArithOverflow], Fail[RuntimeError]] {
-    let mut r = root;
-    loop {
-        let c = 2 * r + 1;
-        if c >= n {
-            break;
-        }
-        let mut m = c;
-        if c + 1 < n && s[c + 1] > s[c] {
-            m = c + 1;
-        }
-        let a = s[r];
-        let b = s[m];
-        if a >= b {
-            break;
-        }
-        s.set(r, b);
-        s.set(m, a);
-        r = m;
-    }
-}
+// The candidates are sorted by their top word, the inverted probability, in
+// four stable passes over its bytes: ids are already ascending in the input,
+// so equal probabilities keep ascending ids.
+const RADIX_BUCKETS: u64 = 2048;
+const RADIX_MASK: u64 = 2047;
+const RADIX_PASSES: u64 = 3;
+const RADIX_BITS: u64 = 11;
+// The probability word's offset in a candidate.
+const KEY_SHIFT: u64 = 32;
 
-// Ascending heapsort of `s[0..n]`.
-fn sort_prefix(inout s: Slice[u64], n: u64) eff [Fail[ArithOverflow], Fail[RuntimeError]] {
-    if n < 2 {
-        return;
-    }
-    let mut i = n / 2;
-    loop {
-        if i == 0 {
-            break;
+// Ascending sort of `s[0..k]` by radix over the high word. `s` has `2 * k + 2048`
+// words: the candidates, a second copy, then the digit counts. Returns where
+// the sorted candidates are: the second copy, after an odd number of passes.
+fn sort_prefix(inout s: Slice[u64], k: u64) -> u64 eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    let counts = 2 * k;
+    for pass in u64_zero()..RADIX_PASSES {
+        let shift = KEY_SHIFT + RADIX_BITS * pass;
+        let mut from: u64 = 0;
+        let mut to = k;
+        if pass % 2 == 1 {
+            from = k;
+            to = 0;
         }
-        i = i - 1;
-        sift(inout s, i, n);
-    }
-    let mut end = n;
-    loop {
-        if end < 2 {
-            break;
+        for d in u64_zero()..RADIX_BUCKETS {
+            s.set(counts + d, 0);
         }
-        end = end - 1;
-        let a = s[0];
-        let b = s[end];
-        s.set(0, b);
-        s.set(end, a);
-        sift(inout s, 0, end);
+        for i in u64_zero()..k {
+            let d = (s[from + i] >> shift) & RADIX_MASK;
+            let n = s[counts + d] + 1;
+            s.set(counts + d, n);
+        }
+        let mut sum: u64 = 0;
+        for d in u64_zero()..RADIX_BUCKETS {
+            let c = s[counts + d];
+            s.set(counts + d, sum);
+            sum = sum + c;
+        }
+        for i in u64_zero()..k {
+            let v = s[from + i];
+            let d = (v >> shift) & RADIX_MASK;
+            let at = s[counts + d];
+            s.set(to + at, v);
+            s.set(counts + d, at + 1);
+        }
     }
+    k
 }
 
 // `run.c` `sample_topp` with ties by ascending id. A candidate is the word
@@ -147,11 +145,11 @@ pub fn sample_top_p(
         }
         return best;
     }
-    sort_prefix(inout scratch, k);
+    let base = sort_prefix(inout scratch, k);
     let mut cumulative: f32 = 0.0;
     let mut last = k - 1;
     for i in 0..k {
-        cumulative = cumulative + from_bits_f32(~wrapping_u32(scratch[i] >> 32));
+        cumulative = cumulative + from_bits_f32(~wrapping_u32(scratch[base + i] >> 32));
         if cumulative > top_p {
             last = i;
             break;
@@ -160,13 +158,13 @@ pub fn sample_top_p(
     let r = coin * cumulative;
     let mut cdf: f32 = 0.0;
     for i in u64_zero()..last + 1 {
-        let c = scratch[i];
+        let c = scratch[base + i];
         cdf = cdf + from_bits_f32(~wrapping_u32(c >> 32));
         if r < cdf {
             return c & LOW_32;
         }
     }
-    scratch[last] & LOW_32
+    scratch[base + last] & LOW_32
 }
 
 pub fn rms_norm(
