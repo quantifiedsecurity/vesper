@@ -2827,22 +2827,6 @@ impl Gen {
         false
     }
 
-    // Whether value `v` of the current function is made by a constructor
-    // or a tuple.
-    fn body_built(in self, v: u64) -> bool {
-        let f = self.program.function(self.fi);
-        for bi in 0..f.bc {
-            let row = self.program.block(add(f.b0, bi));
-            for ii in 0..row.ic {
-                let i = self.program.inst(add(row.i0, ii));
-                if widen_u64(i.dest) == v && (i.op == Op::Data || i.op == Op::Tuple) {
-                    return true;
-                }
-            }
-        }
-        false
-    }
-
     // The symbols of dotted place name `place` (`place.split('.')`) into
     // `out`; false when a part is no known name.
     fn body_place_parts(in self, place: u32, inout r#out: ChunkSeq[u64]) -> bool {
@@ -2901,15 +2885,18 @@ impl Gen {
         if field_ty == NONE32 {
             return false;
         }
+        // A place that owns something frees what it replaces first
+        // (`drop_replaced`), which the plan does not emit; a whole drop
+        // slot is freed by the write itself (`seq_drop_overwrite`).
+        let whole_slot = fields.len() == 0 && self.body_drop_bit(u64_at(in parts, 0)) != 0;
+        let owned_ty = default_type(inout self.ctx.types, field_ty);
+        if !whole_slot && type_needs_drop(inout self.ctx, owned_ty) {
+            return false;
+        }
         let val_ty = default_type(inout self.ctx.types, n32(u64_at(in h.vty, u64_at(in ops, 0))));
         let lane = self.body_lane(field_ty);
         let stated = self.body_expr_kind(i.s0, i.s1);
         if lane == 0 || self.body_lane(val_ty) != lane || stated == NONE64 {
-            return false;
-        }
-        // The optimize path may build a constructed struct in the field
-        // itself (`aggregates::placed`), which the plan does not model.
-        if lane == LANE_PRODUCT && self.body_built(self.program.op(add(i.a, WRITE_VALUE))) {
             return false;
         }
         let store = if lane == LANE_PRODUCT {
@@ -2976,6 +2963,14 @@ impl Gen {
             return self.body_write_field(in h, i, inout ops, inout kind, inout extra);
         }
         let k = self.body_local(in h, place);
+        // A whole struct assigned to a local kept in memory is stored like
+        // a field at no offset (`Codegen::expr`'s `Assign` of a name).
+        if k != NONE64
+            && assign == self.ops.assign
+            && self.body_lane(self.body_local_type(in h, k)) == LANE_PRODUCT
+        {
+            return self.body_write_field(in h, i, inout ops, inout kind, inout extra);
+        }
         if k == NONE64 || !self.body_operand(in h, add(i.a, WRITE_VALUE), inout ops) {
             return false;
         }
@@ -5506,11 +5501,15 @@ impl Gen {
                         // A field of a struct slot frees what it replaces only
                         // when the field owns something (`drop_replaced`,
                         // #2909), so a write of a value that owns nothing
-                        // needs no free. A whole slot (`seq_drop_overwrite`)
-                        // and an owning field stay with the walk.
+                        // needs no free. A whole slot frees what it held
+                        // first (`seq_drop_overwrite`, which the emitter's
+                        // write does as a binding does); an owning field
+                        // stays with the walk.
                         let place = n32(self.program.op(i.a));
                         let mut plain = false;
-                        if self.body_has_dot(place) {
+                        if !self.body_has_dot(place) {
+                            plain = n32(self.program.op(inc(i.a))) == self.ops.assign;
+                        } else {
                             let written = self.body_value(
                                 in h,
                                 self.program.op(add(i.a, WRITE_VALUE))

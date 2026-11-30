@@ -32,7 +32,9 @@ use @vesper/check-data::util::{add, inc, n32, u64_at};
 use @vesper/check-data::types::{default_type};
 use @vesper/place-ir::{FnRow, InstRow};
 use @vesper/place-ir::codes::{Op, Pat};
-use @vesper/codegen-aggregates::homes::{FIELD_HOME_WORDS, SPLIT_LEAF_WORDS, SPLIT_LOCAL_WORDS};
+use @vesper/codegen-aggregates::homes::{
+    FIELD_HOME_WORDS, PLACE_HOME_WORDS, SPLIT_LEAF_WORDS, SPLIT_LOCAL_WORDS
+};
 use super::{Gen};
 use super::body::{
     CALL_ARGS, CALL_ARG_ROOT_OFFSET, CALL_ARG_WORDS, Header, INST_ICONST, LANE_F32, LANE_F64,
@@ -77,6 +79,9 @@ pub struct Splits {
     early: ChunkSeq[u64],
     // the field homes: value, parent, offset, parent type
     fh: ChunkSeq[u64],
+    // the values built inside a write's destination (`Home::Place`):
+    // value, place name
+    placed: ChunkSeq[u64],
 }
 
 pub fn splits_new() -> Splits {
@@ -94,6 +99,7 @@ pub fn splits_new() -> Splits {
         sources: ChunkSeq::new[u64](),
         early: ChunkSeq::new[u64](),
         fh: ChunkSeq::new[u64](),
+        placed: ChunkSeq::new[u64](),
     }
 }
 
@@ -174,6 +180,11 @@ impl Gen {
         for j in 0..wrapping_mul(nf, FIELD_HOME_WORDS) {
             self.sp.fh.push(u64_at(in self.splits, add(inc(at), j)));
         }
+        at = add(inc(at), wrapping_mul(nf, FIELD_HOME_WORDS));
+        let np = u64_at(in self.splits, at);
+        for j in 0..wrapping_mul(np, PLACE_HOME_WORDS) {
+            self.sp.placed.push(u64_at(in self.splits, add(inc(at), j)));
+        }
         n == 0 || self.body_split_uses_ok(f, in h)
     }
 
@@ -204,6 +215,44 @@ impl Gen {
             }
             o.push(size);
         }
+        // The values built inside a write's destination: the value, the
+        // destination's root local and its field offsets, which
+        // `resolve_home` addresses (`Home::Place`).
+        let placed_at = o.len();
+        o.push(0);
+        let mut placed: u64 = 0;
+        for j in 0..self.sp.placed.len() / PLACE_HOME_WORDS {
+            let at = wrapping_mul(j, PLACE_HOME_WORDS);
+            let v = u64_at(in self.sp.placed, at);
+            let value = self.body_value(in h, v);
+            let mut parts: ChunkSeq[u64] = ChunkSeq::new[u64]();
+            if value == NONE64
+                || !self.body_made(f, v)
+                || !self.body_place_parts(n32(u64_at(in self.sp.placed, inc(at))), inout parts)
+            {
+                return false;
+            }
+            let k = self.body_local(in h, u64_at(in parts, 0));
+            if k == NONE64 || self.split_of(k) != NONE64 {
+                return false;
+            }
+            let mut fields: ChunkSeq[u64] = ChunkSeq::new[u64]();
+            for s in 1..parts.len() {
+                fields.push(u64_at(in parts, s));
+            }
+            let mut offs: ChunkSeq[u64] = ChunkSeq::new[u64]();
+            if self.body_field_offsets(self.body_local_type(in h, k), in fields, inout offs)
+                == NONE32
+            {
+                return false;
+            }
+            o.push(value);
+            o.push(k);
+            o.push(offs.len());
+            o.extend(in offs.as_slice());
+            placed = inc(placed);
+        }
+        let ok = o.try_set(placed_at, placed);
         true
     }
 
@@ -226,6 +275,8 @@ impl Gen {
         true
     }
 
+    // Whether value `v` is built inside the destination of a write
+    // (`aggregates::placed`): the walk emits nothing for that write.
     // Whether read value `v` is one a split local's binding loads from
     // (`split_sources`).
     fn split_source(in self, v: u64) -> bool {

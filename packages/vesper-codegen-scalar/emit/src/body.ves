@@ -1259,6 +1259,9 @@ pub struct Body {
     // FIELD_HOME_WORDS each, the parents given a stack slot, and the values
     // built in their homes.
     fhomes: ChunkSeq[u64],
+    // The values built inside a write's destination: value, root local,
+    // field offset count and the offsets, each.
+    phomes: ChunkSeq[u64],
     hslot_values: ChunkSeq[u64],
     hslots: ChunkSeq[u64],
     placed: ChunkSeq[u64],
@@ -4337,6 +4340,11 @@ impl Body {
             let local = w.next();
             let temp_kind = w.next();
             let stated = w.next();
+            // Assigning a whole drop slot frees what it held
+            // (`seq_drop_overwrite`).
+            if self.is_drop_slot(local) {
+                self.drop_free(inout b, inout m, local);
+            }
             let t = temp(inout b, x);
             let value = body_operand(inout b, t, temp_kind, self.optimize);
             self.def_local(inout b, local, value);
@@ -4355,30 +4363,41 @@ impl Body {
             let temp_kind = w.next();
             let stated = w.next();
             let nsteps = w.next();
-            let value = if store >= STORE_AGGREGATE && self.optimize {
-                x
-            } else {
-                let t = temp(inout b, x);
-                let read = body_operand(inout b, t, temp_kind, self.optimize);
-                if store >= STORE_AGGREGATE {
-                    let size = wrapping_sub(store, STORE_AGGREGATE);
-                    let copy = self.zeroed(inout b, in m, size);
-                    self.copy_words(inout b, read, copy, size);
-                    copy
-                } else {
-                    read
+            // A value built in the destination (`aggregates::placed`)
+            // makes the write itself nothing.
+            if store >= STORE_AGGREGATE && self.is_placed(at64(in ops, 0)) {
+                for _ in 0..nsteps {
+                    let skipped = w.next();
                 }
-            };
-            let mut field = self.use_local(inout b, local);
-            for _ in 0..nsteps {
-                let off = w.next();
-                field = ins_iadd_imm(inout b, field, wrapping_i64(off));
-            }
-            if store >= STORE_AGGREGATE {
-                self.copy_words(inout b, value, field, wrapping_sub(store, STORE_AGGREGATE));
             } else {
-                let stored = body_coerce(inout b, value, store, self.optimize);
-                ins_store(inout b, PLAIN, stored, field, 0);
+                if nsteps == 0 && self.is_drop_slot(local) {
+                    self.drop_free(inout b, inout m, local);
+                }
+                let value = if store >= STORE_AGGREGATE && self.optimize {
+                    x
+                } else {
+                    let t = temp(inout b, x);
+                    let read = body_operand(inout b, t, temp_kind, self.optimize);
+                    if store >= STORE_AGGREGATE {
+                        let size = wrapping_sub(store, STORE_AGGREGATE);
+                        let copy = self.zeroed(inout b, in m, size);
+                        self.copy_words(inout b, read, copy, size);
+                        copy
+                    } else {
+                        read
+                    }
+                };
+                let mut field = self.use_local(inout b, local);
+                for _ in 0..nsteps {
+                    let off = w.next();
+                    field = ins_iadd_imm(inout b, field, wrapping_i64(off));
+                }
+                if store >= STORE_AGGREGATE {
+                    self.copy_words(inout b, value, field, wrapping_sub(store, STORE_AGGREGATE));
+                } else {
+                    let stored = body_coerce(inout b, value, store, self.optimize);
+                    ins_store(inout b, PLAIN, stored, field, 0);
+                }
             }
             let zero = ins_iconst(inout b, ty_i64(), 0);
             body_coerce(inout b, zero, stated, self.optimize)
@@ -5965,6 +5984,7 @@ impl Body {
         // So do its homes: the nested graph builds none.
         let mut homes: ChunkSeq[u64] = ChunkSeq::new[u64]();
         let mut fhomes: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        let mut phomes: ChunkSeq[u64] = ChunkSeq::new[u64]();
         swap(inout entry_reads, inout self.entry_reads);
         swap(inout header_words, inout self.header_words);
         swap(inout blocks, inout self.blocks);
@@ -5976,6 +5996,7 @@ impl Body {
         swap(inout values, inout self.values);
         swap(inout homes, inout self.homes);
         swap(inout fhomes, inout self.fhomes);
+        swap(inout phomes, inout self.phomes);
         let refresh_all = self.refresh_all;
         let outer_join = self.join;
         self.join = join.id;
@@ -6025,6 +6046,7 @@ impl Body {
         swap(inout values, inout self.values);
         swap(inout homes, inout self.homes);
         swap(inout fhomes, inout self.fhomes);
+        swap(inout phomes, inout self.phomes);
         self.refresh_all = refresh_all;
         self.join = outer_join;
         if self.locations {
@@ -6663,6 +6685,21 @@ pub fn emit_body_words(
         }
         fhomes.push(word);
     }
+    // The values built inside a write's destination.
+    let mut phomes: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let nplace = w.next();
+    for _ in 0..nplace {
+        let value = w.next();
+        let local = w.next();
+        let nsteps = w.next();
+        homes.push(value);
+        phomes.push(value);
+        phomes.push(local);
+        phomes.push(nsteps);
+        for _ in 0..nsteps {
+            phomes.push(w.next());
+        }
+    }
     let jit = module_kind(in m) == module_jit();
     if (runtime & RUNTIME_EMPTY_HEADER) != 0 && jit {
         return DECLINED;
@@ -6717,6 +6754,7 @@ pub fn emit_body_words(
         homes: homes,
         result_words: result_words,
         fhomes: fhomes,
+        phomes: phomes,
         hslot_values: ChunkSeq::new[u64](),
         hslots: ChunkSeq::new[u64](),
         placed: ChunkSeq::new[u64](),
