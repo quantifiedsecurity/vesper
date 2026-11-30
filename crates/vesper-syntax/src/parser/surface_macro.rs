@@ -45,6 +45,7 @@ impl Parser<'_> {
         while !self.at(K::RParen) && !self.at(K::Eof) {
             self.trivia();
             self.builder.start_node(SURFACE_MACRO_ARG);
+            self.pass();
             args.push(self.delimited_expr());
             self.builder.finish_node();
             if !self.eat(K::Comma) {

@@ -599,6 +599,20 @@ pub sugar twice : call {
         .unwrap();
         let wasm = build_compiler_package_probe(&compiler, &dir).unwrap();
         assert_eq!(support::run(&wasm, &support::Ctx::default()).unwrap(), 42);
+        let source = r#"
+linear struct Ticket { id: u64 }
+sugar keep: call {
+    rule (keep!(sink $value:place)) => { $value }
+    rule (keep!($value:expr_syntax)) => { $value }
+}
+fn transfer(sink ticket: Ticket) -> Ticket { keep!(sink (ticket)) }
+fn finish(sink ticket: Ticket) -> u64 { let Ticket { id } = ticket; id }
+fn main() -> u64 {
+    finish(sink transfer(sink Ticket { id: 40 })) +% keep!(2)
+}
+"#;
+        let wasm = build(&compiler, &dir, "consuming-call-sugar", source).unwrap();
+        assert_eq!(support::run(&wasm, &support::Ctx::default()).unwrap(), 42);
     });
 }
 

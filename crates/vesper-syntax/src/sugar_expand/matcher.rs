@@ -318,14 +318,22 @@ fn valid_fragment(
                 ));
         }
         "place" => {
+            let mut place = r.clone();
+            while place.len() > 2
+                && t.kind(place.start) == K::LParen
+                && t.end[place.start] == place.end
+            {
+                place.start += 1;
+                place.end -= 1;
+            }
             if !matches!(
-                t.kind(r.start),
+                t.kind(place.start),
                 K::Lower | K::SelfKw | K::State | K::With | K::Linear | K::Eff
             ) {
                 return Ok(false);
             }
-            let mut i = r.start + 1;
-            while i < r.end {
+            let mut i = place.start + 1;
+            while i < place.end {
                 match t.kind(i) {
                     K::Dot
                         if matches!(
@@ -335,11 +343,11 @@ fn valid_fragment(
                     {
                         i += 2
                     }
-                    K::LBracket if t.end[i] <= r.end && t.end[i] > i + 2 => i = t.end[i],
+                    K::LBracket if t.end[i] <= place.end && t.end[i] > i + 2 => i = t.end[i],
                     _ => return Ok(false),
                 }
             }
-            if i != r.end {
+            if i != place.end {
                 return Ok(false);
             }
         }

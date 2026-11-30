@@ -120,6 +120,41 @@ fn main() -> u64 { twice!(21) }";
 }
 
 #[test]
+fn forge_migrates_consuming_macro_argument_places() {
+    let source = r#"
+linear struct Ticket {}
+macro keep($x:expr) -> expr { quote { $x } }
+fn transfer(sink ticket: Ticket) -> Ticket { keep!((/* ownership */ ticket)) }
+fn finish(sink ticket: Ticket) -> u64 { let Ticket {} = ticket; 40 }
+fn read(n: u64) -> u64 { keep!(n) }
+fn main() -> u64 { wrapping_add(finish(transfer(Ticket {})), read(2)) }
+"#;
+    let original = Fixture::new(source);
+    let migrated = output(
+        Command::new(binary())
+            .args(["forge", "migrate"])
+            .arg(&original.path),
+    );
+    assert!(
+        migrated.status.success(),
+        "{}",
+        String::from_utf8_lossy(&migrated.stderr)
+    );
+    let text = String::from_utf8(migrated.stdout).unwrap();
+    assert!(text.contains("rule (keep!(sink $x:place))"));
+    assert!(text.contains("keep!(sink (/* ownership */ ticket))"));
+    assert!(text.contains("keep!(n)"));
+    let fixture = Fixture::new(&text);
+    let evaluated = output(Command::new(binary()).arg("run").arg(&fixture.path));
+    assert!(
+        evaluated.status.success(),
+        "{}",
+        String::from_utf8_lossy(&evaluated.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&evaluated.stdout).trim(), "42");
+}
+
+#[test]
 fn source_sugar_runs_and_builds_through_the_normal_compiler() {
     let source = "sugar take_right: infix(`.+`, additive, left) { rule ($a:expr .+ $b:expr) => { $b } }\nfn main() -> i64 { 1 .+ 42 }";
     let snapshot =

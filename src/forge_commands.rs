@@ -1,15 +1,17 @@
 //! Explicit bounded Tier1 commands. Never executes native code or components.
 use serde::Serialize;
 use std::{
+    collections::{BTreeMap, BTreeSet},
     fs::{self, OpenOptions},
     io::{self, Read, Write},
     path::{Path, PathBuf},
 };
 use vesper::{
-    ast::Diagnostic,
+    ast::{Diagnostic, Mode, Pass},
     forge_frontend::{
-        self as forge, CompileConfig, CompileLimits, ExpandedChecked, PolicyConfig, Stage,
+        self as forge, CompileConfig, CompileLimits, ExpandedChecked, MapKind, PolicyConfig, Stage,
     },
+    ir::Op,
 };
 
 const HELP: &str = "Usage: vesper forge <check|expand|lean|migrate> SOURCE [--package @local/source] [--policy FILE] [--json] [--provenance FILE]\n\nCheck declarative Expr macros using whole-body hygiene, the ordinary checker and actual compiler-derived authority.\ncheck returns bounded JSON with the source map and per-function macro provenance; expand writes exactly the fully checked expanded source.\nmigrate writes checked source with legacy Expr macro declarations converted to hygienic call sugar.\nlean writes the Lean extraction of the expanded program with `$macro_provenance` marker constants; --provenance FILE (lean only) writes the provenance manifest that `vesper proof-audit --macro-provenance` requires for theorems about expanded code.\nMacro-bearing functions must be top-level and nongeneric, with at most eight plain named parameters.\nProjected parameters, source Tier2, attributes, derives, recursive/nested macros and other categories are unsupported.\nNo native code or WASI component is executed. Existing check/LSP behavior is unchanged.\n";
@@ -330,7 +332,7 @@ pub fn run(arguments: Vec<String>) -> Result<(), String> {
     match forge::expand_source(&source, &config, limits) {
         Ok(artifact) => {
             if args.action == Action::Migrate {
-                let migrated = migrate_declarations(&source)?;
+                let migrated = migrate_declarations(&artifact)?;
                 forge::expand_source(&migrated, &config, limits).map_err(|failure| {
                     let details = failure
                         .diagnostics()
@@ -375,16 +377,82 @@ pub fn run(arguments: Vec<String>) -> Result<(), String> {
     }
 }
 
-fn migrate_declarations(source: &str) -> Result<String, String> {
+fn migrate_declarations(artifact: &ExpandedChecked) -> Result<String, String> {
     use vesper_syntax::{lexer::TokenKind, macro_source};
 
+    let source = artifact.original_source();
     let parsed =
         macro_source::parse(source, macro_source::Limits::default()).map_err(|e| e.to_string())?;
+    // A migration can make the consumption of a caller place explicit only
+    // when the checked legacy expansion actually moved that source argument.
+    let mut moves = BTreeSet::new();
+    let world = artifact.checked().world();
+    for function in artifact.ir().functions.values() {
+        for instruction in function.blocks.iter().flat_map(|block| &block.instructions) {
+            if matches!(
+                instruction.op,
+                Op::Read {
+                    pass: Pass::Sink,
+                    ..
+                }
+            ) && world.mode(&instruction.ty, &function.bounds) != Mode::Copy
+                && let Some(origin) =
+                    forge::provenance::origin_of(artifact.source_map(), &instruction.span)
+                && origin.kind == MapKind::Source
+            {
+                moves.insert((origin.original.start, origin.original.end));
+            }
+        }
+    }
+    let mut variants: BTreeMap<_, BTreeSet<_>> = BTreeMap::new();
+    let mut insertions = BTreeSet::new();
+    let tokens = parsed.tokens();
+    let is_consumed = |span: &vesper::ast::Span| {
+        let start = tokens.partition_point(|token| token.span.start < span.start);
+        let end = tokens.partition_point(|token| token.span.end <= span.end);
+        let mut significant = tokens[start..end]
+            .iter()
+            .filter(|token| !token.kind.trivia());
+        while let Some(first) = significant.next() {
+            let last = significant.next_back().unwrap_or(first);
+            if moves.contains(&(first.span.start, last.span.end)) {
+                return true;
+            }
+            if first.kind != TokenKind::LParen || last.kind != TokenKind::RParen {
+                return false;
+            }
+        }
+        false
+    };
+    for invocation in parsed.invocations() {
+        let consuming: Vec<_> = invocation
+            .arguments
+            .iter()
+            .map(|span| {
+                let consumes = is_consumed(span);
+                if consumes {
+                    insertions.insert(span.start);
+                }
+                consumes
+            })
+            .collect();
+        variants
+            .entry(invocation.definition.index())
+            .or_default()
+            .insert(consuming);
+    }
     let mut output = String::with_capacity(source.len());
     let mut start = 0;
-    let tokens = parsed.tokens();
+    let append_source = |out: &mut String, mut start, end| {
+        for &at in insertions.range(start..end) {
+            out.push_str(&source[start..at]);
+            out.push_str("sink ");
+            start = at;
+        }
+        out.push_str(&source[start..end]);
+    };
     for definition in parsed.definitions() {
-        output.push_str(&source[start..definition.span.start]);
+        append_source(&mut output, start, definition.span.start);
         let name = &source[definition.name_span.clone()];
         let first = tokens.partition_point(|tok| tok.span.start < definition.span.start);
         let last = tokens.partition_point(|tok| tok.span.end <= definition.span.end);
@@ -398,17 +466,29 @@ fn migrate_declarations(source: &str) -> Result<String, String> {
             output.push_str(&source[comment.span.clone()]);
             output.push('\n');
         }
-        output.push_str(&format!("sugar {name}: call {{\n    rule ({name}!("));
-        for (index, parameter) in definition.parameters.iter().enumerate() {
-            if index != 0 {
-                output.push_str(", ");
+        output.push_str(&format!("sugar {name}: call {{\n"));
+        let rules = variants.entry(definition.id.index()).or_default();
+        rules.insert(vec![false; definition.parameters.len()]);
+        // Put explicitly marked place rules before the unmarked expression
+        // rule, which preserves lazy and non-place arguments.
+        for consuming in rules.iter().rev() {
+            output.push_str(&format!("    rule ({name}!("));
+            for (index, parameter) in definition.parameters.iter().enumerate() {
+                if index != 0 {
+                    output.push_str(", ");
+                }
+                let parameter = &source[parameter.name_span.clone()];
+                if consuming[index] {
+                    output.push_str(&format!("sink ${parameter}:place"));
+                } else {
+                    output.push_str(&format!("${parameter}:expr_syntax"));
+                }
             }
-            let parameter = &source[parameter.name_span.clone()];
-            output.push_str(&format!("${parameter}:expr_syntax"));
+            output.push_str(")) => {");
+            output.push_str(&source[definition.quote_span.clone()]);
+            output.push_str("}\n");
         }
-        output.push_str(")) => {");
-        output.push_str(&source[definition.quote_span.clone()]);
-        output.push_str("}\n}");
+        output.push('}');
         for comment in comments.filter(|tok| tok.span.start >= definition.quote_span.end) {
             output.push('\n');
             output.push_str(&source[comment.span.clone()]);
@@ -416,7 +496,7 @@ fn migrate_declarations(source: &str) -> Result<String, String> {
         }
         start = definition.span.end;
     }
-    output.push_str(&source[start..]);
+    append_source(&mut output, start, source.len());
     Ok(output)
 }
 
