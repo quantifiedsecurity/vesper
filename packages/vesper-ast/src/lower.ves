@@ -1871,7 +1871,7 @@ fn const_pattern_lit(
         Option::Some(bounds) => bounds,
         Option::None => return none(),
     };
-    let (ok, n) = fold_member(in l, value, in ops, in known, bounds, name);
+    let (ok, n) = fold_member(in l.ast, value, in ops, in known, bounds, name);
     if ok {
         let negative = folded_integer_negative(n, bounds);
         lit(inout l, LIT_INT, negative, if negative { wrapping_sub(0, n) } else { n })
@@ -1930,11 +1930,11 @@ pub const FOLD_SUB: u64 = 1;
 pub const FOLD_MUL: u64 = 2;
 pub const FOLD_DIV: u64 = 3;
 pub const FOLD_REM: u64 = 4;
-const FOLD_AND: u64 = 5;
-const FOLD_OR: u64 = 6;
-const FOLD_XOR: u64 = 7;
-const FOLD_SHL: u64 = 8;
-const FOLD_SHR: u64 = 9;
+pub const FOLD_AND: u64 = 5;
+pub const FOLD_OR: u64 = 6;
+pub const FOLD_XOR: u64 = 7;
+pub const FOLD_SHL: u64 = 8;
+pub const FOLD_SHR: u64 = 9;
 pub const FOLD_WRAP_ADD: u64 = 10;
 pub const FOLD_WRAP_SUB: u64 = 11;
 pub const FOLD_WRAP_MUL: u64 = 12;
@@ -1944,11 +1944,11 @@ const FOLD_BOOL_OR: u64 = 15;
 const FOLD_BOOL_EQ: u64 = 16;
 const FOLD_BOOL_NE: u64 = 17;
 pub const FOLD_COMPLEMENT: u64 = 18;
-const FOLD_SAT_ADD: u64 = 19;
-const FOLD_SAT_SUB: u64 = 20;
-const FOLD_SAT_MUL: u64 = 21;
-const FOLD_WRAP_SHL: u64 = 22;
-const FOLD_WRAP_SHR: u64 = 23;
+pub const FOLD_SAT_ADD: u64 = 19;
+pub const FOLD_SAT_SUB: u64 = 20;
+pub const FOLD_SAT_MUL: u64 = 21;
+pub const FOLD_WRAP_SHL: u64 = 22;
+pub const FOLD_WRAP_SHR: u64 = 23;
 pub const FOLD_UNKNOWN: u64 = 24;
 const INTEGER_LITERAL_PREFIX: Str = "widen_";
 
@@ -2052,16 +2052,16 @@ fn fold_boolean(
 
 // Evaluate typed integer operands and the earlier members of a value enum.
 fn fold_member(
-    in l: L,
+    in ast: Ast,
     e: u32,
     in ops: ChunkSeq[u32],
     in known: ChunkSeq[ConstantOperand],
     bounds: IntegerFoldBounds,
     kind: u32
 ) -> (bool, u64) {
-    let x = ex(in l, e);
+    let x = expr_at(in ast, e);
     if x.kind == EX_LITERAL {
-        let v = lit_at(in l.ast, x.a);
+        let v = lit_at(in ast, x.a);
         if v.kind != LIT_INT || v.hi != 0 {
             return (false, 0);
         }
@@ -2077,12 +2077,12 @@ fn fold_member(
         return (false, 0);
     }
     if x.kind == EX_BLOCK && x.a == 0 && x.b != none() {
-        return fold_member(in l, x.b, in ops, in known, bounds, kind);
+        return fold_member(in ast, x.b, in ops, in known, bounds, kind);
     }
     if x.kind == EX_UNARY && bounds.wrapping {
-        let (ok, value) = fold_member(in l, x.b, in ops, in known, bounds, kind);
+        let (ok, value) = fold_member(in ast, x.b, in ops, in known, bounds, kind);
         if ok {
-            if fold_integer_literal_suffix(in l.ast, x.a, kind, x.b) {
+            if fold_integer_literal_suffix(in ast, x.a, kind, x.b) {
                 return (true, value);
             }
             return fold_integer_unary(fold_operator(in ops, x.a), value, bounds);
@@ -2091,12 +2091,17 @@ fn fold_member(
     if x.kind != EX_BINARY {
         return (false, 0);
     }
-    let (oka, a) = fold_member(in l, x.b, in ops, in known, bounds, kind);
-    let (okb, b) = fold_member(in l, x.c, in ops, in known, bounds, kind);
+    let op = fold_operator(in ops, x.a);
+    let (oka, a) = fold_member(in ast, x.b, in ops, in known, bounds, kind);
+    let (okb, b) = if bounds.wrapping && fold_is_shift(op) && expr_at(in ast, x.c).kind != EX_NAME {
+        fold_shift_literal(in ast, x.c, in ops)
+    } else {
+        fold_member(in ast, x.c, in ops, in known, bounds, kind)
+    };
     if !oka || !okb {
         return (false, 0);
     }
-    fold_integer_op(fold_operator(in ops, x.a), a, b, bounds)
+    fold_integer_op(op, a, b, bounds)
 }
 
 pub fn fold_operator(in ops: ChunkSeq[u32], name: u32) -> u64 {
@@ -2106,6 +2111,104 @@ pub fn fold_operator(in ops: ChunkSeq[u32], name: u32) -> u64 {
         }
     }
     FOLD_UNKNOWN
+}
+
+pub fn fold_is_shift(op: u64) -> bool {
+    op == FOLD_SHL || op == FOLD_SHR || op == FOLD_WRAP_SHL || op == FOLD_WRAP_SHR
+}
+
+// Each package AST owns its symbol ids. Unlike the package resolver's
+// interner, this table only needs the operators present in that AST.
+pub fn ast_fold_operators(in ast: Ast) -> ChunkSeq[u32] {
+    let mut ops = ChunkSeq::with_capacity[u32](FOLD_UNKNOWN);
+    for op in 0..FOLD_UNKNOWN {
+        let symbol = match ast.names.lookup(fold_operator_spelling(op)) {
+            Option::Some(name) => name.id(),
+            Option::None => none(),
+        };
+        ops.push(symbol);
+    }
+    ops
+}
+
+fn integer_literal_node(in ast: Ast, id: u32) -> u32 {
+    let mut node = expr_at(in ast, id);
+    while node.kind == EX_BLOCK && node.a == 0 && node.b != none() {
+        node = expr_at(in ast, node.b);
+    }
+    if node.kind == EX_LITERAL && lit_at(in ast, node.a).kind == LIT_INT {
+        node.a
+    } else {
+        none()
+    }
+}
+
+// Infer a one-word kind for literal arithmetic without an expected type.
+// References are left to the package plan or the checked constant pass.
+fn shift_literal_kind(
+    in ast: Ast,
+    id: u32,
+    in ops: ChunkSeq[u32]
+) -> Option[(IntegerFoldBounds, u32)] {
+    let node = expr_at(in ast, id);
+    if node.kind == EX_BLOCK && node.a == 0 && node.b != none() {
+        return shift_literal_kind(in ast, node.b, in ops);
+    }
+    if node.kind == EX_LITERAL {
+        let lit = lit_at(in ast, node.a);
+        if lit.kind != LIT_INT || lit.hi != 0 {
+            return Option::None;
+        }
+        let signed = lit.neg || lit.bits <= (MAX_U64 >>% 1);
+        return Option::Some((integer_fold_bounds_for_width(64, signed), none()));
+    }
+    if node.kind == EX_UNARY {
+        let op = fold_operator(in ops, node.a);
+        if op == FOLD_SUB || op == FOLD_COMPLEMENT {
+            return shift_literal_kind(in ast, node.b, in ops);
+        }
+        let sym = symbol_from_id(node.a);
+        let (start, end) = ast.names.span(sym);
+        let length = end -% start;
+        let suffix = ast.names.lookup_span(sym, INTEGER_LITERAL_PREFIX.len(), length)?;
+        if !fold_integer_literal_suffix(in ast, node.a, suffix.id(), node.b) {
+            return Option::None;
+        }
+        let mut kind_name = String::new();
+        let _ = ast.names.resolve_into(suffix, inout kind_name);
+        let bounds = integer_fold_bounds(kind_name.as_str())?;
+        return Option::Some((bounds, suffix.id()));
+    }
+    if node.kind == EX_BINARY {
+        let op = fold_operator(in ops, node.a);
+        let operand = if !fold_is_shift(op)
+            && integer_literal_node(in ast, node.b) != none()
+            && integer_literal_node(in ast, node.c) == none()
+        {
+            node.c
+        } else {
+            node.b
+        };
+        return shift_literal_kind(in ast, operand, in ops);
+    }
+    Option::None
+}
+
+pub fn fold_shift_literal(in ast: Ast, id: u32, in ops: ChunkSeq[u32]) -> (bool, u64) {
+    let bare = integer_literal_node(in ast, id);
+    if bare != none() {
+        let lit = lit_at(in ast, bare);
+        if lit.hi != 0 {
+            return (false, 0);
+        }
+        return fold_integer_operand(lit.neg, lit.bits, integer_fold_bounds_for_width(32, false));
+    }
+    let (bounds, kind) = match shift_literal_kind(in ast, id, in ops) {
+        Option::Some(value) => value,
+        Option::None => return (false, 0),
+    };
+    let known = ChunkSeq::new[ConstantOperand]();
+    fold_member(in ast, id, in ops, in known, bounds, kind)
 }
 
 pub fn fold_integer_op(op: u64, a: u64, b: u64, bounds: IntegerFoldBounds) -> (bool, u64) {
@@ -2327,7 +2430,7 @@ fn value_enum(inout l: L, name: u32) -> u32 {
                 mk(inout l, 11, start, end, plus, pn, on)
             }
         };
-        let (folds, v) = fold_member(in l, raw, in ops, in earlier, bounds, none());
+        let (folds, v) = fold_member(in l.ast, raw, in ops, in earlier, bounds, none());
         let value = if folds {
             let li = lit(inout l, 1, false, v);
             let vs = espan_start(in l, raw);

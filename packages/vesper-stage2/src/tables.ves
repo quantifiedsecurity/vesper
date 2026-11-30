@@ -10,10 +10,11 @@
 // lexical lets and projections over encodable values are resolved first.
 
 use @vesper/ast::lower::{
-    FOLD_ADD, FOLD_BOOL_NOT, FOLD_COMPLEMENT, FOLD_DIV, FOLD_MUL, FOLD_REM, FOLD_SUB, FOLD_UNKNOWN,
-    FOLD_WRAP_ADD, FOLD_WRAP_MUL, FOLD_WRAP_SUB, IntegerFoldBounds, fold_boolean_op,
-    fold_integer_op, fold_integer_operand, fold_integer_unary, fold_operator_spelling,
-    integer_fold_bounds_for_width
+    FOLD_ADD, FOLD_AND, FOLD_BOOL_NOT, FOLD_COMPLEMENT, FOLD_DIV, FOLD_MUL, FOLD_OR, FOLD_REM,
+    FOLD_SAT_ADD, FOLD_SAT_MUL, FOLD_SAT_SUB, FOLD_SHL, FOLD_SHR, FOLD_SUB, FOLD_UNKNOWN, FOLD_XOR,
+    FOLD_WRAP_ADD, FOLD_WRAP_MUL, FOLD_WRAP_SHL, FOLD_WRAP_SHR, FOLD_WRAP_SUB, IntegerFoldBounds,
+    fold_boolean_op, fold_integer_op, fold_integer_operand, fold_integer_unary, fold_is_shift,
+    fold_operator_spelling, integer_fold_bounds_for_width
 };
 use @vesper/check-data::names::{Names};
 use @vesper/check-data::types::{TyKind, Types};
@@ -27,12 +28,13 @@ use @vesper/place-ir-lower::ast::{
 use @vesper/place-ir-lower::lower::{
     WRAPPING_ADD_OPERATOR, WRAPPING_MUL_OPERATOR, WRAPPING_SUB_OPERATOR
 };
-use self::ast_lower::{SEQ_EQ_PASS_SHIFT};
+use self::ast_lower::{I128_SIGN_WORD, SEQ_EQ_PASS_SHIFT};
 
 const NONE32: u32 = 4294967295;
 const NONE64: u64 = 18446744073709551615;
 const U64_MAX: u64 = 18446744073709551615;
 const WORD_BITS: u64 = 64;
+const WIDE_BITS: u128 = 128;
 
 const X_LITERAL: u8 = 1;
 const X_NAME: u8 = 2;
@@ -182,6 +184,113 @@ fn word_literal(site: Ex, kind: u64, value: u64, signed: bool) -> Ex {
     Ex { kind: X_LITERAL, s0: site.s0, s1: site.s1, a: kind, b: value, c: high, n: 0, m: 0, x: 0 }
 }
 
+fn wide_integer_literal(value: Ex) -> bool {
+    value.a == Lit::Int || value.a == Lit::WideInt
+}
+
+fn wide_literal_bits(value: Ex) -> u128 {
+    ((value.c :> u128) << WORD_BITS) | (value.b :> u128)
+}
+
+fn wide_literal(site: Ex, value: u128, signed: bool) -> Ex {
+    let hi = (value >> WORD_BITS) as% u64;
+    let kind = if !signed && hi >= I128_SIGN_WORD {
+        Lit::WideInt
+    } else {
+        Lit::Int
+    };
+    Ex {
+        kind: X_LITERAL,
+        s0: site.s0,
+        s1: site.s1,
+        a: kind,
+        b: value as% u64,
+        c: hi,
+        n: 0,
+        m: 0,
+        x: 0
+    }
+}
+
+fn fold_unsigned_wide(op: u64, a: u128, b: u128) -> Option[u128] {
+    handle Fail[ArithOverflow] in {
+        match op {
+            FOLD_ADD => Some(a + b),
+            FOLD_SUB => Some(a - b),
+            FOLD_MUL => Some(a * b),
+            FOLD_DIV => Some(a / b),
+            FOLD_REM => Some(a % b),
+            FOLD_SAT_ADD => Some(a +| b),
+            FOLD_SAT_SUB => Some(a -| b),
+            FOLD_SAT_MUL => Some(a *| b),
+            _ => None,
+        }
+    } with {
+        raise(_error, _resume) => None,
+    }
+}
+
+fn fold_signed_wide(op: u64, a: i128, b: i128) -> Option[u128] {
+    handle Fail[ArithOverflow] in {
+        match op {
+            FOLD_ADD => Some((a + b) as% u128),
+            FOLD_SUB => Some((a - b) as% u128),
+            FOLD_MUL => Some((a * b) as% u128),
+            FOLD_DIV => Some((a / b) as% u128),
+            FOLD_REM => Some((a % b) as% u128),
+            FOLD_SAT_ADD => Some((a +| b) as% u128),
+            FOLD_SAT_SUB => Some((a -| b) as% u128),
+            FOLD_SAT_MUL => Some((a *| b) as% u128),
+            _ => None,
+        }
+    } with {
+        raise(_error, _resume) => None,
+    }
+}
+
+fn fold_wide_binary(op: u64, a: u128, b: u128, signed: bool) -> Option[u128] {
+    match op {
+        FOLD_AND => Some(a & b),
+        FOLD_OR => Some(a | b),
+        FOLD_XOR => Some(a ^ b),
+        FOLD_WRAP_ADD => Some(a +% b),
+        FOLD_WRAP_SUB => Some(a -% b),
+        FOLD_WRAP_MUL => Some(a *% b),
+        FOLD_SHL | FOLD_SHR if b >= WIDE_BITS => None,
+        FOLD_SHL | FOLD_WRAP_SHL => Some(a <<% b),
+        FOLD_SHR | FOLD_WRAP_SHR =>
+            Some(
+                if signed {
+                    ((a as% i128) >>% b) as% u128
+                } else {
+                    a >>% b
+                }
+            ),
+        _ => if signed {
+            fold_signed_wide(op, a as% i128, b as% i128)
+        } else {
+            fold_unsigned_wide(op, a, b)
+        },
+    }
+}
+
+fn fold_wide_unary(op: u64, value: u128, signed: bool) -> Option[u128] {
+    if op == FOLD_COMPLEMENT {
+        return Some(~value);
+    }
+    if op != FOLD_SUB {
+        return None;
+    }
+    if !signed {
+        return if value == 0 { Some(0) } else { None };
+    }
+    handle Fail[ArithOverflow] in {
+        Some((-(value as% i128)) as% u128)
+    } with {
+        raise(_error, _resume) => None,
+    }
+}
+
 fn fold_scalar_binary(
     in names: Names,
     in types: Types,
@@ -190,7 +299,26 @@ fn fold_scalar_binary(
     left: Ex,
     right: Ex
 ) -> Option[Ex] {
-    if left.kind != X_LITERAL || right.kind != X_LITERAL || left.a != right.a {
+    if left.kind != X_LITERAL || right.kind != X_LITERAL {
+        return Option::None;
+    }
+    let ty = world.expr_type(site.s0, site.s1);
+    let name = types.name(ty);
+    let signed_wide = name == world.k.i128_;
+    if signed_wide || name == world.k.u128_ {
+        if !wide_integer_literal(left) || !wide_integer_literal(right) {
+            return Option::None;
+        }
+        let op = constant_operator(in names, n32(site.a));
+        let value = fold_wide_binary(
+            op,
+            wide_literal_bits(left),
+            wide_literal_bits(right),
+            signed_wide
+        )?;
+        return Some(wide_literal(site, value, signed_wide));
+    }
+    if left.a != right.a {
         return Option::None;
     }
     if left.a == Lit::Float {
@@ -201,13 +329,20 @@ fn fold_scalar_binary(
         let value = fold_boolean_op(op, left.b, right.b)?;
         return Option::Some(word_literal(site, Lit::Bool, value, false));
     }
-    let (width, signed) = int_kind(in types, in world, world.expr_type(site.s0, site.s1));
+    let (width, signed) = int_kind(in types, in world, ty);
     if left.a != Lit::Int || width == 0 {
         return Option::None;
     }
     let bounds = integer_fold_bounds_for_width(width, signed);
     let a = integer_operand(left, bounds)?;
-    let b = integer_operand(right, bounds)?;
+    let b = if fold_is_shift(op) {
+        if right.c != 0 && right.c != NONE64 {
+            return Option::None;
+        }
+        right.b
+    } else {
+        integer_operand(right, bounds)?
+    };
     let (fits, value) = fold_integer_op(op, a, b, bounds);
     if fits {
         Option::Some(word_literal(site, Lit::Int, value, signed))
@@ -233,7 +368,17 @@ fn fold_scalar_unary(
     if value.a == Lit::Bool && op == FOLD_BOOL_NOT {
         return Option::Some(word_literal(site, Lit::Bool, value.b ^ 1, false));
     }
-    let (width, signed) = int_kind(in types, in world, world.expr_type(site.s0, site.s1));
+    let ty = world.expr_type(site.s0, site.s1);
+    let name = types.name(ty);
+    let signed_wide = name == world.k.i128_;
+    if signed_wide || name == world.k.u128_ {
+        if !wide_integer_literal(value) {
+            return Option::None;
+        }
+        let value = fold_wide_unary(op, wide_literal_bits(value), signed_wide)?;
+        return Some(wide_literal(site, value, signed_wide));
+    }
+    let (width, signed) = int_kind(in types, in world, ty);
     if value.a != Lit::Int || width == 0 {
         return Option::None;
     }
@@ -367,7 +512,10 @@ fn scalar_encodes(in types: Types, in world: World, e: Ex, negative: bool, ty: u
         return name == k.f64_ || name == k.f32_;
     }
     if !negative && name == k.u128_ {
-        return e.a == Lit::Int || e.a == Lit::WideInt;
+        return wide_integer_literal(e);
+    }
+    if !negative && name == k.i128_ {
+        return e.a == Lit::Int;
     }
     if e.a == Lit::Int {
         let (bits, signed) = int_kind(in types, in world, ty);
@@ -758,9 +906,9 @@ impl ConstantNormalizer {
             // around a zero-width operand. Its checked type is available at
             // the wrapper's full source span.
             let mut literal = a.ex(e.b);
-            if literal.kind == X_LITERAL && literal.s0 == e.s0 && literal.s0 == literal.s1 {
+            if literal.kind == X_LITERAL && literal.s0 == literal.s1 {
                 let op = n32(e.a);
-                let fixed_integer = literal.a == Lit::Int
+                let fixed_integer = wide_integer_literal(literal)
                     && names.has_prefix(op, WIDEN_LITERAL_PREFIX.as_bytes());
                 let fixed_float = literal.a == Lit::Float
                     && names.has_prefix(op, FLOAT_LITERAL_PREFIX.as_bytes());
@@ -768,6 +916,7 @@ impl ConstantNormalizer {
                 if (fixed_integer || fixed_float)
                     && scalar_encodes(in types, in world, literal, false, ty)
                 {
+                    literal.s0 = e.s0;
                     literal.s1 = e.s1;
                     let replacement = a.exs.len();
                     a.exs.push(literal);

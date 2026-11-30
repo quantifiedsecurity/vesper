@@ -1647,6 +1647,26 @@ fn main() -> u64 {
             support::run(&component, &support::Ctx::default()).unwrap(),
             42
         );
+        let shift_count = r#"
+const WIDTH: u32 = b'\x02' :> u32;
+const TAG: u8 = 1 <<% (255 +| 2);
+const NARROW: u8 = 1 <<% (255u8 +| 2);
+const NEGATIVE: u8 = 1 <<% -7i16;
+const BY_NAME: u8 = 1 <<% COUNT;
+const COUNT: u8 = 1;
+fn dynamic() -> u8 { 1 <<% (255 +| 2) }
+fn main() -> u64 {
+    let items: [u64; WIDTH] = [0, 42];
+    match (2u8, 128u8, 2u8, 2u8, dynamic()) {
+        (TAG, NARROW, NEGATIVE, BY_NAME, TAG) => items[1],
+        _ => 0
+    }
+}"#;
+        let component = build(&compiler, &dir, "constant-shift-counts", shift_count).unwrap();
+        assert_eq!(
+            support::run(&component, &support::Ctx::default()).unwrap(),
+            42
+        );
         for (label, source) in [
             (
                 "unknown-length",
@@ -2051,6 +2071,31 @@ fn main() -> u64 {
         ]
         .concat();
         assert!(core.windows(words.len()).any(|bytes| bytes == words));
+        let wide = r#"
+copy struct WideTable { first: u128, second: i128 }
+const FIRST: u128 = 0x1133557799bbddff0123456789abc001u128 +% 41u128;
+const SECOND: i128 = -0x00112233445566778899aabbccddeeffi128 -% 22i128;
+const TABLE: WideTable = WideTable { first: FIRST, second: SECOND };
+fn main() -> u64 {
+    let mut local = TABLE;
+    local.first = 0;
+    if local.first == 0u128 && TABLE.first == 0x1133557799bbddff0123456789abc02au128
+        && TABLE.second == -0x00112233445566778899aabbccddef15i128
+    { 42 } else { 0 }
+}
+"#;
+        let component = build(&compiler, &dir, "wide-static-tables", wide).unwrap();
+        assert_eq!(
+            support::run(&component, &support::Ctx::default()).unwrap(),
+            42
+        );
+        let core = vwasm::first_core_module(&component).expect("core module");
+        for value in [
+            0x1133_5577_99bb_ddff_0123_4567_89ab_c02au128.to_le_bytes(),
+            (-0x0011_2233_4455_6677_8899_aabb_ccdd_ef15i128).to_le_bytes(),
+        ] {
+            assert!(core.windows(value.len()).any(|bytes| bytes == value));
+        }
         let enums = r#"
 copy enum Reading { Missing, Sample(u128, f32) }
 const READING: Reading = Reading::Sample(340282366920938463463374607431768211455, -1.5);

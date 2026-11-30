@@ -3021,7 +3021,31 @@ impl Checker<'_> {
                 let mut probe = self.clone();
                 let mut probe_env = env.clone();
                 ty = call_markers::collect(|| {
-                    probe.expr_expected(base, &mut probe_env, Usage::Own, expected)
+                    let base_ty = probe.expr_expected(base, &mut probe_env, Usage::Own, expected);
+                    if let Type::Named(owner, args) = &base_ty
+                        && owner == &a.name
+                    {
+                        let mut context_vars = vars.clone();
+                        for (generic, ty) in a.generics.iter().zip(args) {
+                            context_vars
+                                .entry(generic.name.clone())
+                                .or_insert_with(|| ty.clone());
+                        }
+                        probe_env = env.clone();
+                        let before = probe.diagnostics.len();
+                        for (name, expr) in &fields {
+                            if let Some(field) = v.fields.iter().find(|field| field.name == *name) {
+                                let target = substitute(&field.ty, &context_vars);
+                                probe.expr_expected(expr, &mut probe_env, Usage::Own, &target);
+                            }
+                        }
+                        if probe.diagnostics.len() != before {
+                            // An unconstrained base can default its generic arguments.
+                            // Let incompatible replacements contextualize that base.
+                            return Type::Infer;
+                        }
+                    }
+                    base_ty
                 })
                 .0;
             }

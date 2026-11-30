@@ -8,10 +8,10 @@ use @vesper/ast::{
 };
 use @vesper-std/arena::{idx_from_raw};
 use @vesper/ast::lower::{
-    FOLD_UNKNOWN, FOLD_BOOL_NOT, IntegerFoldBounds, L, fold_boolean_op, fold_integer_op,
-    fold_integer_operand, fold_integer_unary, fold_operator, fold_operators,
-    fold_integer_literal_suffix, folded_integer_negative, integer_fold_bounds,
-    untyped_integer_bounds
+    FOLD_UNKNOWN, FOLD_BOOL_NOT, IntegerFoldBounds, L, ast_fold_operators, fold_boolean_op,
+    fold_integer_op, fold_integer_operand, fold_integer_unary, fold_operator, fold_operators,
+    fold_integer_literal_suffix, fold_is_shift, fold_shift_literal, folded_integer_negative,
+    integer_fold_bounds, untyped_integer_bounds
 };
 use self::{bind};
 use self::load::{fn_at, tr};
@@ -59,6 +59,7 @@ copy struct LocalConstant {
 struct ConstantScope {
     ty: u32,
     names: ChunkSeq[LocalConstant],
+    shift_operators: ChunkSeq[u32],
     slots: u64
 }
 
@@ -185,17 +186,35 @@ fn expression(
                 module,
                 inout scope
             )
-            || !expression(
-                inout loader,
-                in ast,
-                node.c,
-                in ops,
-                bounds,
-                literal_kind,
-                module,
-                inout scope
-            )
         {
+            return false;
+        }
+        let amount = expr_at(in ast, node.c);
+        if bounds.wrapping
+            && fold_is_shift(op)
+            && amount.kind != EX_NAME
+            && amount.kind != EX_CALL
+        {
+            if scope.shift_operators.len() == 0 {
+                scope.shift_operators = ast_fold_operators(in ast);
+            }
+            let (ok, value) = fold_shift_literal(in ast, node.c, in scope.shift_operators);
+            if !ok {
+                return false;
+            }
+            loader
+                .constant_steps
+                .push(ConstantStep { kind: STEP_LITERAL, value: value, definition: none() });
+        } else if !expression(
+            inout loader,
+            in ast,
+            node.c,
+            in ops,
+            bounds,
+            literal_kind,
+            module,
+            inout scope
+        ) {
             return false;
         }
         loader
@@ -294,6 +313,7 @@ pub fn collect_constants(inout loader: St, in lowered: L, module: u32) {
             let mut scope = ConstantScope {
                 ty: local_ty,
                 names: ChunkSeq::new[LocalConstant](),
+                shift_operators: ChunkSeq::new[u32](),
                 slots: 0
             };
             if !expression(

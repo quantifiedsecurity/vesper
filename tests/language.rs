@@ -53,6 +53,18 @@ fn main() -> u64 {
 }
 
 #[test]
+fn generic_update_replacements_contextualize_untyped_base_fields() {
+    let source = r#"
+copy struct Cell[T] { value: T }
+fn main() -> u64 {
+    let updated = Cell { value: 1.0f32, ..{ Cell { value: 0.0 } } };
+    if updated.value == 1.0f32 { 42 } else { 0 }
+}
+"#;
+    assert_eq!(run(source), "42");
+}
+
+#[test]
 fn resolved_calls_require_mutation_and_move_markers() {
     let source = r#"
 affine struct Payload { amount: u64 }

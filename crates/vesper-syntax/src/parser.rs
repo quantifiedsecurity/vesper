@@ -5094,9 +5094,9 @@ fn fold_untyped_integer(e: &Expr, name_value: &impl Fn(&str, &Span) -> Option<u6
 fn fold_typed_integer(
     expr: &Expr,
     kind: vesper_core::numeric::IntegerKind,
-    lookup: &(impl Fn(&str, &Span) -> Option<Literal> + ?Sized),
+    lookup: &dyn Fn(&str, &Span) -> Option<Literal>,
 ) -> Option<i128> {
-    use vesper_core::numeric::{Conversion, conversion};
+    use vesper_core::numeric::{Conversion, conversion, is_shift, wrapping_shift};
 
     let reference = |name: &str| match lookup(name, &expr.span)? {
         Literal::Int(value) => kind.fits(value).then_some(value),
@@ -5118,28 +5118,105 @@ fn fold_typed_integer(
         {
             reference(name)
         }
-        ExprKind::Block {
-            statements,
-            tail: Some(tail),
-        } if statements.is_empty() => fold(tail),
+        ExprKind::Block { .. } => {
+            match const_literal_with(&Type::named(kind.name()), expr, lookup)? {
+                Literal::Int(value) => Some(value),
+                _ => None,
+            }
+        }
         ExprKind::Unary(op, operand) => match op.as_str() {
             "-" => kind.checked_neg(fold(operand)?),
             "~" => Some(kind.not(fold(operand)?)),
-            _ if operand.span.is_empty() && conversion(op) == Some((Conversion::Widen, kind)) => {
-                fold(operand)
+            _ if conversion(op) == Some((Conversion::Widen, kind)) => {
+                if operand.span.is_empty() {
+                    fold(operand)
+                } else {
+                    int_value(expr)
+                }
             }
             _ => None,
         },
         ExprKind::Binary(op, left, right) => {
             let left = fold(left)?;
+            if is_shift(op) || wrapping_shift(op).is_some() {
+                let right = fold_integer_shift_amount(right, kind, lookup)?;
+                return kind.shift(op, left, right).ok();
+            }
             let right = fold(right)?;
             match op.as_str() {
                 "+" | "-" | "*" | "/" | "%" => kind.checked(op, left, right).ok(),
                 "+%" | "-%" | "*%" => Some(kind.wrapping(&op[..1], left, right)),
                 "+|" | "-|" | "*|" => kind.saturating(&op[..1], left, right),
                 "&" | "|" | "^" => kind.bit(op, left, right),
-                "<<" | ">>" | "<<%" | ">>%" => kind.shift(op, left, right).ok(),
                 _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+// Shift counts receive no contextual kind from their left operand. Unsuffixed
+// literal counts use u32, while an arithmetic expression computes at its own
+// inferred width. Known references come from the enclosing constant's scope.
+fn fold_integer_shift_amount(
+    expr: &Expr,
+    enclosing: vesper_core::numeric::IntegerKind,
+    lookup: &dyn Fn(&str, &Span) -> Option<Literal>,
+) -> Option<i128> {
+    use vesper_core::numeric::IntegerKind;
+
+    if let Some(n) = plain_integer_literal(expr) {
+        return IntegerKind::U32.fits(n).then_some(n);
+    }
+    let kind = inferred_constant_integer_kind(expr, enclosing)?;
+    let reference = |name: &str, span: &Span| {
+        if kind == enclosing {
+            lookup(name, span)
+        } else {
+            None
+        }
+    };
+    fold_typed_integer(expr, kind, &reference)
+}
+
+fn plain_integer_literal(expr: &Expr) -> Option<i128> {
+    match &expr.kind {
+        ExprKind::Literal(Literal::Int(n)) => Some(*n),
+        ExprKind::Block { statements, tail } if statements.is_empty() => {
+            plain_integer_literal(tail.as_deref()?)
+        }
+        _ => None,
+    }
+}
+
+fn inferred_constant_integer_kind(
+    expr: &Expr,
+    enclosing: vesper_core::numeric::IntegerKind,
+) -> Option<vesper_core::numeric::IntegerKind> {
+    use vesper_core::numeric::{Conversion, IntegerKind, conversion, is_shift, wrapping_shift};
+
+    match &expr.kind {
+        ExprKind::Literal(Literal::Int(n)) => Some(IntegerKind::default_for(*n)),
+        ExprKind::Name(_) | ExprKind::Call { .. } => Some(enclosing),
+        ExprKind::Block { statements, tail } if statements.is_empty() => {
+            inferred_constant_integer_kind(tail.as_deref()?, enclosing)
+        }
+        ExprKind::Unary(op, operand) if matches!(op.as_str(), "-" | "~") => {
+            inferred_constant_integer_kind(operand, enclosing)
+        }
+        ExprKind::Unary(op, _) => match conversion(op)? {
+            (Conversion::Widen, kind) => Some(kind),
+            _ => None,
+        },
+        ExprKind::Binary(op, left, right) => {
+            if !is_shift(op)
+                && wrapping_shift(op).is_none()
+                && plain_integer_literal(left).is_some()
+                && plain_integer_literal(right).is_none()
+            {
+                inferred_constant_integer_kind(right, enclosing)
+            } else {
+                inferred_constant_integer_kind(left, enclosing)
             }
         }
         _ => None,
@@ -5181,11 +5258,8 @@ fn const_literal_with(
     body: &Expr,
     lookup: &dyn Fn(&str, &Span) -> Option<Literal>,
 ) -> Option<Literal> {
-    if let ExprKind::Block {
-        statements,
-        tail: Some(tail),
-    } = &body.kind
-    {
+    if let ExprKind::Block { statements, tail } = &body.kind {
+        let tail = tail.as_deref()?;
         if statements.is_empty() {
             return const_literal_with(declared_type, tail, lookup);
         }
@@ -5242,10 +5316,7 @@ fn const_literal_with(
     }
 }
 
-fn constant_boolean(
-    expr: &Expr,
-    lookup: &(impl Fn(&str, &Span) -> Option<Literal> + ?Sized),
-) -> Option<bool> {
+fn constant_boolean(expr: &Expr, lookup: &dyn Fn(&str, &Span) -> Option<Literal>) -> Option<bool> {
     match &expr.kind {
         ExprKind::Literal(Literal::Bool(value)) => Some(*value),
         ExprKind::Name(name) => match lookup(name, &expr.span) {
@@ -5266,6 +5337,10 @@ fn constant_boolean(
                 _ => None,
             }
         }
+        ExprKind::Block { .. } => match const_literal_with(&Type::named("bool"), expr, lookup)? {
+            Literal::Bool(value) => Some(value),
+            _ => None,
+        },
         ExprKind::Unary(op, value) if op == "!" => Some(!constant_boolean(value, lookup)?),
         ExprKind::Binary(op, left, right) => {
             // Fold only valid constant operands, even if the result is known
@@ -5280,10 +5355,6 @@ fn constant_boolean(
                 _ => None,
             }
         }
-        ExprKind::Block {
-            statements,
-            tail: Some(tail),
-        } if statements.is_empty() => constant_boolean(tail, lookup),
         _ => None,
     }
 }
@@ -5463,8 +5534,22 @@ pub fn fold_constant_body(f: &mut Function, literal: &Literal) {
     };
     let signed =
         vesper_core::numeric::IntegerKind::from_type(&f.result).is_some_and(|kind| kind.signed());
-    if statements.is_empty() && computed_constant(tail, signed) {
+    if statements.is_empty() && computed_constant(tail, signed) && !has_constant_bindings(tail) {
         tail.kind = ExprKind::Literal(literal.clone());
+    }
+}
+
+// Keep nested lexical bindings available to the ordinary type checker.
+fn has_constant_bindings(expr: &Expr) -> bool {
+    match &expr.kind {
+        ExprKind::Block { statements, tail } => {
+            !statements.is_empty() || tail.as_deref().is_some_and(has_constant_bindings)
+        }
+        ExprKind::Unary(_, operand) => has_constant_bindings(operand),
+        ExprKind::Binary(_, left, right) => {
+            has_constant_bindings(left) || has_constant_bindings(right)
+        }
+        _ => false,
     }
 }
 
