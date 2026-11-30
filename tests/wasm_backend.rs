@@ -406,6 +406,32 @@ fn let_else_returns_when_the_pattern_does_not_match() {
 // ---- aggregates ----------------------------------------------------------
 
 #[test]
+fn constant_enum_tables_keep_nested_value_copies() {
+    differential(
+        "
+copy struct Pair { first: i64, second: i64 }
+copy enum Cell { Empty, Full(Pair) }
+const VALUE: Cell = Cell::Full(Pair { first: 41, second: 1 });
+const EMPTY: Cell = Cell::Empty;
+fn main() -> i64 {
+    let changed = match VALUE {
+        Cell::Full(pair) => {
+            let mut local = pair;
+            local.first = 0;
+            local.first
+        },
+        Cell::Empty => 1,
+    };
+    match (VALUE, EMPTY) {
+        (Cell::Full(pair), Cell::Empty) => pair.first +% pair.second +% changed,
+        _ => 0,
+    }
+}
+",
+    );
+}
+
+#[test]
 fn aggregates() {
     differential("copy struct Pair { x: i64, y: i64 } fn main() -> Pair { Pair { y: 2, x: 1 } }");
     differential(

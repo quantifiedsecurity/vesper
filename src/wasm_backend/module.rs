@@ -99,6 +99,17 @@ impl Builder {
         self.data.extend_from_slice(bytes);
         at
     }
+    /// Append an aligned block of immutable aggregate slots.
+    pub(crate) fn word_data(&mut self, words: &[u64]) -> u64 {
+        if words.is_empty() {
+            return 0;
+        }
+        self.data
+            .resize(self.data.len().next_multiple_of(DATA_ALIGN), 0);
+        let at = DATA_START + self.data.len() as u64;
+        self.data.extend(words.iter().flat_map(|w| w.to_le_bytes()));
+        at
+    }
     /// Mark `global` as the heap pointer (initialised past the data).
     pub(crate) fn set_heap_global(&mut self, global: u32) {
         self.heap_global = Some(global);

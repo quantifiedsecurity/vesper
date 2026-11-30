@@ -239,6 +239,8 @@ pub(crate) struct Lowerer<'a> {
     helpers: BTreeMap<&'static str, u32>,
     /// Static address of each interned string literal.
     strings: BTreeMap<String, u64>,
+    /// Static address of each checked aggregate constant.
+    constant_tables: BTreeMap<String, u64>,
     /// `$copy<T>` evacuation helpers by type.
     copies: BTreeMap<String, u32>,
     pub arity: usize,
@@ -475,6 +477,7 @@ impl<'a> Lowerer<'a> {
             eq_pending: vec![],
             helpers: BTreeMap::new(),
             strings: BTreeMap::new(),
+            constant_tables: BTreeMap::new(),
             copies: BTreeMap::new(),
             arity,
             instructions: 0,
@@ -1474,6 +1477,67 @@ impl<'a> Lowerer<'a> {
         let at = self.b.packed_data(&bytes);
         self.strings.insert(text.to_owned(), at);
         at
+    }
+
+    fn constant_table(&mut self, name: &str) -> Result<u64, WasmError> {
+        if let Some(address) = self.constant_tables.get(name) {
+            return Ok(*address);
+        }
+        let world = self.world;
+        let table = world
+            .constant_tables
+            .get(name)
+            .ok_or_else(|| WasmError::Invalid(format!("unknown constant table '{name}'")))?;
+        let value = crate::layout::decode_constant(world, &table.ty, &table.bytes)
+            .map_err(WasmError::Invalid)?;
+        let address = self.constant_word(&table.ty, value)?;
+        self.constant_tables.insert(name.to_owned(), address);
+        Ok(address)
+    }
+
+    fn constant_word(&mut self, ty: &Type, value: crate::runtime::Value) -> Result<u64, WasmError> {
+        use crate::runtime::Value;
+        Ok(match (layout::shape(self.world, ty)?, value) {
+            (Shape::Scalar(Scalar::I64), Value::Int(n)) => n as u64,
+            (Shape::Scalar(Scalar::U8 | Scalar::U32 | Scalar::U64), Value::UInt(n, _)) => n,
+            (Shape::Scalar(Scalar::Bool), Value::Bool(b)) => u64::from(b),
+            (Shape::Scalar(Scalar::F64), Value::Float(n)) => n.to_bits(),
+            (Shape::Scalar(Scalar::Unit), Value::Tuple(values)) if values.is_empty() => 0,
+            (Shape::Tuple(types), Value::Tuple(values)) => {
+                let words = types
+                    .iter()
+                    .zip(values)
+                    .map(|(ty, value)| self.constant_word(ty, value))
+                    .collect::<Result<Vec<_>, _>>()?;
+                self.b.word_data(&words)
+            }
+            (
+                Shape::Struct { .. } | Shape::Enum { .. },
+                Value::Data {
+                    constructor,
+                    mut fields,
+                    ..
+                },
+            ) => {
+                let (tag, variant, is_enum) = layout::variant(self.world, ty, &constructor)?;
+                let mut words = Vec::new();
+                if is_enum {
+                    words.push(tag as u64);
+                }
+                for (name, ty) in variant.fields {
+                    let value = fields.remove(&name).ok_or_else(|| {
+                        WasmError::Invalid(format!("missing constant field '{name}'"))
+                    })?;
+                    words.push(self.constant_word(&ty, value)?);
+                }
+                self.b.word_data(&words)
+            }
+            _ => {
+                return Err(WasmError::Invalid(format!(
+                    "invalid constant value of type {ty}"
+                )));
+            }
+        })
     }
 
     fn helper(
@@ -3492,7 +3556,12 @@ impl<'l, 'a> Emit<'l, 'a> {
                 types,
                 capability,
             } => {
-                if self.l.program.functions.contains_key(callee) {
+                if let Some(name) = crate::arrays::table_function(callee) {
+                    let address = self.l.constant_table(&name).map_err(|e| e.at(&self.name))?;
+                    let dest = self.dest(inst.dest);
+                    self.code
+                        .extend([I::I64Const(address as i64), I::LocalSet(dest)]);
+                } else if self.l.program.functions.contains_key(callee) {
                     let key = self.callee_key(inst.dest)?;
                     self.direct_call(inst.dest, &key, args)?;
                 } else if let Some((effect, op)) = callee.split_once("::")
