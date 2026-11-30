@@ -85,7 +85,7 @@ fn write_u16(bytes: &mut [u8], offset: usize, value: u16) {
 
 const CRC_RANGE: Range<usize> = 16..20;
 
-const CRC_TABLE: [u32; 256] = {
+pub(crate) const CRC_TABLE: [u32; 256] = {
     let mut table = [0u32; 256];
     let mut i = 0;
     while i < 256 {
@@ -99,6 +99,30 @@ const CRC_TABLE: [u32; 256] = {
         i += 1;
     }
     table
+};
+
+/// Number of byte tables of the slicing-by-8 CRC the Vesper WAL frame walk
+/// reads: table `k` holds the CRC state of a byte followed by `k` zero bytes.
+pub(crate) const CRC_SLICES: usize = 8;
+
+pub(crate) const CRC_TABLES: [u32; 256 * CRC_SLICES] = {
+    let mut tables = [0u32; 256 * CRC_SLICES];
+    let mut i = 0;
+    while i < 256 {
+        tables[i] = CRC_TABLE[i];
+        i += 1;
+    }
+    let mut k = 1;
+    while k < CRC_SLICES {
+        let mut i = 0;
+        while i < 256 {
+            let prev = tables[(k - 1) * 256 + i];
+            tables[k * 256 + i] = (prev >> 8) ^ CRC_TABLE[(prev & 0xff) as usize];
+            i += 1;
+        }
+        k += 1;
+    }
+    tables
 };
 
 /// Castagnoli CRC32C (reflected 0x82f63b78, init/final XOR all ones).

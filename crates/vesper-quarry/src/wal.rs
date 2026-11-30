@@ -19,7 +19,9 @@
 //! log ends at the first torn, mismatching or out-of-sequence frame.
 use crate::device::{Device, FileId};
 use crate::durable::{DbError, DbErrorKind};
-use crate::page::{crc32c, crc32c_update, PAGE_SIZE};
+#[cfg(test)]
+use crate::page::crc32c_update;
+use crate::page::{crc32c, CRC_TABLES, PAGE_SIZE};
 
 pub const HEADER_BYTES: u64 = 64;
 const MAGIC: &[u8; 8] = b"QRYWAL01";
@@ -234,11 +236,57 @@ fn decode_header(h: &[u8]) -> Option<(u64, u64)> {
     }
     Some((out[0], out[1]))
 }
+#[cfg(test)]
 fn frame_crc(seq: u64, len: u32, lsn: u64, payload: &[u8]) -> u32 {
     let mut c = crc32c_update(!0, &seq.to_le_bytes());
     c = crc32c_update(c, &len.to_le_bytes());
     c = crc32c_update(c, &lsn.to_le_bytes());
     !crc32c_update(c, payload)
+}
+
+/// Words `scan_frames` of the Vesper build reports before its frame list
+/// (end offset, tail code, frame count); each frame then takes two words.
+const SCAN_FRAMES: usize = 3;
+const SCAN_FRAME_WORDS: usize = 2;
+/// `scan_frames` tail codes (0 is a clean end) and the one that reports an
+/// exhausted LSN counter.
+const TAIL_LSN_EXHAUSTED: u64 = 6;
+const TAILS: [TailDefect; 5] = [
+    TailDefect::TornHeader,
+    TailDefect::TornPayload,
+    TailDefect::Oversize,
+    TailDefect::BadChecksum,
+    TailDefect::OutOfSequence,
+];
+
+type Frames = (Vec<(u64, LogRecord)>, usize, Option<TailDefect>);
+
+/// Walks the frames of `file` after the two headers in Vesper, then decodes
+/// the payloads it found.
+fn scan_frames(file: &[u8], seq: u64, base_lsn: u64) -> Result<Frames, DbError> {
+    let mut out = vec![0u64; SCAN_FRAMES + SCAN_FRAME_WORDS * (file.len() / FRAME_HEADER + 1)];
+    let count = crate::port::binding::wal_scan_frames(
+        file,
+        HEADER_BYTES,
+        seq,
+        base_lsn,
+        &CRC_TABLES,
+        &mut out,
+    ) as usize;
+    let mut records = Vec::with_capacity(count);
+    for i in 0..count {
+        let frame = &out[SCAN_FRAMES + i * SCAN_FRAME_WORDS..][..SCAN_FRAME_WORDS];
+        let start = frame[0] as usize;
+        // A checked frame that does not decode is corruption, not a torn tail.
+        let record = LogRecord::decode(&file[start..start + frame[1] as usize])?;
+        records.push((base_lsn + i as u64, record));
+    }
+    let tail = out[1];
+    if tail == TAIL_LSN_EXHAUSTED {
+        return Err(DbError::new(DbErrorKind::Overflow, "LSN exhausted"));
+    }
+    let tail = (tail != 0).then(|| TAILS[tail as usize - 1]);
+    Ok((records, out[0] as usize, tail))
 }
 
 /// Reads the active header and all valid frames. `Ok(None)` means there is
@@ -258,42 +306,7 @@ pub(crate) fn scan(dev: &mut impl Device, max_bytes: u64) -> Result<Option<Scan>
     let Some((seq, base_lsn)) = headers.into_iter().flatten().max_by_key(|h| h.0) else {
         return Ok(None);
     };
-    let mut at = HEADER_BYTES as usize;
-    let mut expected = base_lsn;
-    let mut records = Vec::new();
-    let mut tail = None;
-    while at < file.len() {
-        let Some(h) = file.get(at..at + FRAME_HEADER) else {
-            tail = Some(TailDefect::TornHeader);
-            break;
-        };
-        let len = u32::from_le_bytes(h[..4].try_into().expect("4"));
-        let lsn = u64::from_le_bytes(h[4..12].try_into().expect("8"));
-        let crc = u32::from_le_bytes(h[12..16].try_into().expect("4"));
-        if len as usize > MAX_PAYLOAD {
-            tail = Some(TailDefect::Oversize);
-            break;
-        }
-        let start = at + FRAME_HEADER;
-        let Some(payload) = file.get(start..start + len as usize) else {
-            tail = Some(TailDefect::TornPayload);
-            break;
-        };
-        if frame_crc(seq, len, lsn, payload) != crc {
-            tail = Some(TailDefect::BadChecksum);
-            break;
-        }
-        if lsn != expected {
-            tail = Some(TailDefect::OutOfSequence);
-            break;
-        }
-        // A checked frame that does not decode is corruption, not a torn tail.
-        records.push((lsn, LogRecord::decode(payload)?));
-        expected = expected
-            .checked_add(1)
-            .ok_or_else(|| DbError::new(DbErrorKind::Overflow, "LSN exhausted"))?;
-        at = start + len as usize;
-    }
+    let (records, at, tail) = scan_frames(&file, seq, base_lsn)?;
     Ok(Some(Scan {
         seq,
         base_lsn,
@@ -387,11 +400,9 @@ impl Wal {
         let next = lsn
             .checked_add(1)
             .ok_or_else(|| DbError::new(DbErrorKind::Overflow, "LSN exhausted"))?;
-        let len = payload.len() as u32;
-        self.buffer.extend_from_slice(&len.to_le_bytes());
-        self.buffer.extend_from_slice(&lsn.to_le_bytes());
-        self.buffer
-            .extend_from_slice(&frame_crc(self.seq, len, lsn, &payload).to_le_bytes());
+        let mut header = [0u8; FRAME_HEADER];
+        crate::port::binding::wal_frame_header(self.seq, lsn, &payload, &CRC_TABLES, &mut header);
+        self.buffer.extend_from_slice(&header);
         self.buffer.extend_from_slice(&payload);
         self.next_lsn = next;
         Ok(lsn)
@@ -435,5 +446,196 @@ impl Wal {
         self.end_offset = HEADER_BYTES;
         self.durable_lsn = self.next_lsn - 1;
         Ok(())
+    }
+}
+
+const BENCH_PAGE_BYTES: usize = 200;
+const BENCH_HASH_SEED: u64 = 0xcbf2_9ce4_8422_2325;
+const BENCH_HASH_PRIME: u64 = 0x100_0000_01b3;
+
+/// A log of `frames` insert records on a simulated device: the bytes of the
+/// log file. Hook of the `wal_abba` example.
+#[doc(hidden)]
+pub fn bench_wal_image(frames: u64) -> Vec<u8> {
+    let mut dev = crate::device::SimDevice::new();
+    let mut wal = Wal::create(&mut dev, u64::MAX / 4).expect("create");
+    for page in 0..frames {
+        let record = LogRecord::Insert {
+            txn: 1,
+            prev: 0,
+            page,
+            slot: 1,
+            after: vec![page as u8; BENCH_PAGE_BYTES],
+        };
+        wal.append(&record).expect("append");
+    }
+    wal.flush(&mut dev).expect("flush");
+    let len = dev.len(FileId::Wal).expect("len");
+    let mut file = vec![0u8; len as usize];
+    dev.read_at(FileId::Wal, 0, &mut file).expect("read");
+    file
+}
+
+/// Scan a log from [`bench_wal_image`]; a digest of its records.
+#[doc(hidden)]
+pub fn bench_wal_scan(image: &[u8]) -> u64 {
+    let mut dev = crate::device::SimDevice::new();
+    dev.write_at(FileId::Wal, 0, image).expect("write");
+    let scan = scan(&mut dev, u64::MAX / 4).expect("scan").expect("header");
+    let mut h = BENCH_HASH_SEED;
+    for (lsn, record) in &scan.records {
+        h = (h ^ lsn ^ record.page().unwrap_or(0)).wrapping_mul(BENCH_HASH_PRIME);
+    }
+    h ^ scan.valid_end
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The frame walk as the Rust build ran it before it moved to Vesper.
+    fn scan_frames_reference(file: &[u8], seq: u64, base_lsn: u64) -> Result<Frames, DbError> {
+        let mut at = HEADER_BYTES as usize;
+        let mut expected = base_lsn;
+        let mut records = Vec::new();
+        let mut tail = None;
+        while at < file.len() {
+            let Some(h) = file.get(at..at + FRAME_HEADER) else {
+                tail = Some(TailDefect::TornHeader);
+                break;
+            };
+            let len = u32::from_le_bytes(h[..4].try_into().expect("4"));
+            let lsn = u64::from_le_bytes(h[4..12].try_into().expect("8"));
+            let crc = u32::from_le_bytes(h[12..16].try_into().expect("4"));
+            if len as usize > MAX_PAYLOAD {
+                tail = Some(TailDefect::Oversize);
+                break;
+            }
+            let start = at + FRAME_HEADER;
+            let Some(payload) = file.get(start..start + len as usize) else {
+                tail = Some(TailDefect::TornPayload);
+                break;
+            };
+            if frame_crc(seq, len, lsn, payload) != crc {
+                tail = Some(TailDefect::BadChecksum);
+                break;
+            }
+            if lsn != expected {
+                tail = Some(TailDefect::OutOfSequence);
+                break;
+            }
+            records.push((lsn, LogRecord::decode(payload)?));
+            expected = expected
+                .checked_add(1)
+                .ok_or_else(|| DbError::new(DbErrorKind::Overflow, "LSN exhausted"))?;
+            at = start + len as usize;
+        }
+        Ok((records, at, tail))
+    }
+
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+        fn below(&mut self, n: u64) -> u64 {
+            self.next() % n
+        }
+    }
+
+    const CASES: u64 = 3000;
+    const MAX_RECORDS: u64 = 8;
+    const MAX_IMAGE: u64 = 300;
+    const SEQ: u64 = 3;
+
+    fn record(rng: &mut Rng) -> LogRecord {
+        let image = |rng: &mut Rng| {
+            let len = rng.below(MAX_IMAGE) as usize;
+            (0..len).map(|_| rng.next() as u8).collect::<Vec<u8>>()
+        };
+        let (txn, prev, page, slot) = (rng.next(), rng.next(), rng.next(), rng.next() as u16);
+        match rng.below(5) {
+            0 => LogRecord::Insert {
+                txn,
+                prev,
+                page,
+                slot,
+                after: image(rng),
+            },
+            1 => LogRecord::Update {
+                txn,
+                prev,
+                page,
+                slot,
+                before: image(rng),
+                after: image(rng),
+            },
+            2 => LogRecord::Compensation {
+                txn,
+                prev,
+                page,
+                slot,
+                image: image(rng),
+                undo_next: rng.next(),
+            },
+            3 => LogRecord::Commit { txn, prev },
+            _ => LogRecord::End { txn, prev },
+        }
+    }
+
+    fn frame(file: &mut Vec<u8>, lsn: u64, payload: &[u8]) {
+        let len = payload.len() as u32;
+        file.extend_from_slice(&len.to_le_bytes());
+        file.extend_from_slice(&lsn.to_le_bytes());
+        file.extend_from_slice(&frame_crc(SEQ, len, lsn, payload).to_le_bytes());
+        file.extend_from_slice(payload);
+    }
+
+    #[test]
+    fn vesper_frame_walk_matches_the_rust_walk() {
+        let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
+        for case in 0..CASES {
+            let base = if case % 7 == 0 {
+                u64::MAX - rng.below(3)
+            } else {
+                1 + rng.below(1000)
+            };
+            let mut file = vec![0u8; HEADER_BYTES as usize];
+            let mut lsn = base;
+            for _ in 0..rng.below(MAX_RECORDS) {
+                let payload = record(&mut rng).encode();
+                // Some frames carry the wrong LSN, an oversize length or a
+                // payload that is not a record.
+                match rng.below(12) {
+                    0 => frame(&mut file, lsn.wrapping_add(1), &payload),
+                    1 => frame(&mut file, lsn, &vec![0xff; MAX_PAYLOAD + 1]),
+                    2 => frame(&mut file, lsn, &[0xee, 1, 2]),
+                    _ => frame(&mut file, lsn, &payload),
+                }
+                lsn = lsn.wrapping_add(1);
+            }
+            match rng.below(6) {
+                0 if !file.is_empty() => {
+                    let cut =
+                        HEADER_BYTES as usize + rng.below(file.len() as u64) as usize % file.len();
+                    file.truncate(cut.min(file.len()));
+                }
+                1 if file.len() > HEADER_BYTES as usize => {
+                    let at = rng.below(file.len() as u64) as usize;
+                    file[at] ^= 1 << rng.below(8);
+                }
+                _ => {}
+            }
+            let want = scan_frames_reference(&file, SEQ, base);
+            let got = scan_frames(&file, SEQ, base);
+            match (want, got) {
+                (Ok(w), Ok(g)) => assert_eq!(format!("{w:?}"), format!("{g:?}"), "case {case}"),
+                (Err(w), Err(g)) => assert_eq!(w, g, "case {case}"),
+                (w, g) => panic!("case {case}: {w:?} vs {g:?}"),
+            }
+        }
     }
 }

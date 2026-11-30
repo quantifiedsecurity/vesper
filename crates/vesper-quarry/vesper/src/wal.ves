@@ -291,3 +291,186 @@ pub fn decode_header(in h: Slice[u8], inout r#out: Slice[u64]) -> u64 {
     set_u64(inout r#out, 1, base);
     1
 }
+
+// ---- Frame codec (`scan` and `Wal::append` in src/wal.rs) ----
+//
+// A frame is `[len u32][lsn u64][crc u32][payload; len]`; the CRC32C covers
+// the log generation, `len`, `lsn` and the payload.
+const FRAME_HEADER: u64 = 16;
+const FRAME_LSN_OFF: u64 = 4;
+const FRAME_CRC_OFF: u64 = 12;
+const MASK_32: u64 = 4294967295;
+const U64_MAX: u64 = 18446744073709551615;
+const U64_BYTES: u64 = 8;
+const U32_BYTES: u64 = 4;
+const BYTE_BITS: u64 = 8;
+const BYTE_MASK: u64 = 255;
+const TABLE_ENTRIES: u64 = 256;
+// Payload bytes one slicing-by-8 step takes.
+const SLICE_BYTES: u64 = 8;
+
+// Why a scan stopped before the end of the file (`TailDefect`, 0 = none).
+const TAIL_NONE: u64 = 0;
+const TAIL_TORN_HEADER: u64 = 1;
+const TAIL_TORN_PAYLOAD: u64 = 2;
+const TAIL_OVERSIZE: u64 = 3;
+const TAIL_BAD_CHECKSUM: u64 = 4;
+const TAIL_OUT_OF_SEQUENCE: u64 = 5;
+// The last frame used LSN `u64::MAX`; the caller reports the overflow after
+// decoding the frames before it.
+const TAIL_LSN_EXHAUSTED: u64 = 6;
+
+// `scan_frames` output words: end offset, tail code, frame count, then one
+// (payload offset, payload length) pair per frame.
+const SCAN_END: u64 = 0;
+const SCAN_TAIL: u64 = 1;
+const SCAN_COUNT: u64 = 2;
+const SCAN_FRAMES: u64 = 3;
+const SCAN_FRAME_WORDS: u64 = 2;
+
+// One CRC32C byte step through the 256-entry table the caller lends (the
+// Rust build's `CRC_TABLE`).
+fn table_word(in table: Slice[u32], idx: u64) -> u64 {
+    match table.try_get(idx) {
+        Option::Some(v) => widen_u64(v),
+        Option::None => 0,
+    }
+}
+
+// Entry `idx` of byte table `k` of the slicing-by-8 tables (256 entries each).
+fn slice_word(in table: Slice[u32], k: u64, idx: u64) -> u64 {
+    table_word(in table, wrapping_add(wrapping_mul(k, TABLE_ENTRIES), idx))
+}
+
+fn crc_step_byte(crc_in: u64, byte: u64, in table: Slice[u32]) -> u64 {
+    (crc_in >> BYTE_BITS) ^ table_word(in table, (crc_in ^ byte) & BYTE_MASK)
+}
+
+// Feeds the `width` low bytes of `v`, little endian.
+fn crc_word(crc_in: u64, v: u64, width: u64, in table: Slice[u32]) -> u64 {
+    let mut crc = crc_in;
+    let mut rest = v;
+    let mut i: u64 = 0;
+    loop {
+        if i >= width {
+            break;
+        }
+        crc = crc_step_byte(crc, rest & BYTE_MASK, in table);
+        rest = rest >> BYTE_BITS;
+        i = wrapping_add(i, 1);
+    }
+    crc
+}
+
+// CRC32C of one frame: generation, length, LSN, then `payload[start..end]`.
+fn frame_crc(
+    seq: u64,
+    len: u64,
+    lsn: u64,
+    in b: Slice[u8],
+    start: u64,
+    end: u64,
+    in table: Slice[u32]
+) -> u64 {
+    let mut crc = crc_word(MASK_32, seq, U64_BYTES, in table);
+    crc = crc_word(crc, len, U32_BYTES, in table);
+    crc = crc_word(crc, lsn, U64_BYTES, in table);
+    let mut at: u64 = start;
+    loop {
+        if wrapping_add(at, SLICE_BYTES) > end {
+            break;
+        }
+        let lo = (crc ^ rd_u32(in b, at)) & MASK_32;
+        let hi = rd_u32(in b, wrapping_add(at, U32_BYTES));
+        crc = slice_word(in table, 7, lo & BYTE_MASK)
+            ^ slice_word(in table, 6, (lo >> BYTE_BITS) & BYTE_MASK)
+            ^ slice_word(in table, 5, (lo >> 16) & BYTE_MASK)
+            ^ slice_word(in table, 4, lo >> 24)
+            ^ slice_word(in table, 3, hi & BYTE_MASK)
+            ^ slice_word(in table, 2, (hi >> BYTE_BITS) & BYTE_MASK)
+            ^ slice_word(in table, 1, (hi >> 16) & BYTE_MASK)
+            ^ slice_word(in table, 0, hi >> 24);
+        at = wrapping_add(at, SLICE_BYTES);
+    }
+    for i in at..end {
+        crc = crc_step_byte(crc, get_u8(in b, i), in table);
+    }
+    (crc ^ MASK_32) & MASK_32
+}
+
+// Writes the 16-byte frame header for `payload` into `out[0..16]`.
+pub fn frame_header(
+    seq: u64,
+    lsn: u64,
+    in payload: Slice[u8],
+    in table: Slice[u32],
+    inout r#out: Slice[u8]
+) {
+    let len = payload.len();
+    wr_u32(inout r#out, 0, len);
+    wr_u64(inout r#out, FRAME_LSN_OFF, lsn);
+    wr_u32(inout r#out, FRAME_CRC_OFF, frame_crc(seq, len, lsn, in payload, 0, len, in table));
+}
+
+// Walks the frames of `file` from `start`, expecting consecutive LSNs from
+// `expected`, and stops at the first torn, oversize, mismatching or
+// out-of-sequence frame. Returns the frame count. `r#out` must hold
+// `SCAN_FRAMES + SCAN_FRAME_WORDS * (file.len() / FRAME_HEADER + 1)` words.
+pub fn scan_frames(
+    in file: Slice[u8],
+    start: u64,
+    seq: u64,
+    expected: u64,
+    in table: Slice[u32],
+    inout r#out: Slice[u64]
+) -> u64 {
+    let total = file.len();
+    let mut at: u64 = start;
+    let mut lsn_expected: u64 = expected;
+    let mut count: u64 = 0;
+    let mut tail: u64 = TAIL_NONE;
+    loop {
+        if at >= total {
+            break;
+        }
+        let body = wrapping_add(at, FRAME_HEADER);
+        if body > total {
+            tail = TAIL_TORN_HEADER;
+            break;
+        }
+        let len = rd_u32(in file, at);
+        let lsn = rd_u64(in file, wrapping_add(at, FRAME_LSN_OFF));
+        let crc = rd_u32(in file, wrapping_add(at, FRAME_CRC_OFF));
+        if len > MAX_PAYLOAD {
+            tail = TAIL_OVERSIZE;
+            break;
+        }
+        let next = wrapping_add(body, len);
+        if next > total {
+            tail = TAIL_TORN_PAYLOAD;
+            break;
+        }
+        if frame_crc(seq, len, lsn, in file, body, next, in table) != crc {
+            tail = TAIL_BAD_CHECKSUM;
+            break;
+        }
+        if lsn != lsn_expected {
+            tail = TAIL_OUT_OF_SEQUENCE;
+            break;
+        }
+        let slot = wrapping_add(SCAN_FRAMES, wrapping_mul(count, SCAN_FRAME_WORDS));
+        set_u64(inout r#out, slot, body);
+        set_u64(inout r#out, wrapping_add(slot, 1), len);
+        count = wrapping_add(count, 1);
+        at = next;
+        if lsn_expected == U64_MAX {
+            tail = TAIL_LSN_EXHAUSTED;
+            break;
+        }
+        lsn_expected = wrapping_add(lsn_expected, 1);
+    }
+    set_u64(inout r#out, SCAN_END, at);
+    set_u64(inout r#out, SCAN_TAIL, tail);
+    set_u64(inout r#out, SCAN_COUNT, count);
+    count
+}
