@@ -1,0 +1,144 @@
+use @vesper/verify-source::boolean_contract::{file_report, prepare, Preparation};
+use @vesper/coma::contract::{VERIFIED, REFUTED, VACUOUS, INVALID, WEAK_CALLEE};
+const BUDGET: u64 = 4096;
+const GATE: Str = "trait Gate {fn allow(in self,flag:bool)->bool requires flag ensures result;}";
+fn checked(in implementation: Str) -> u64 {
+    let mut src = ChunkSeq::new[u8]();
+    src.extend(in GATE.as_bytes());
+    src.extend(in implementation.as_bytes());
+    match String::from_utf8(in src.as_slice()) {
+        Option::Some(s) => file_report(in s.as_str(), BUDGET).status,
+        Option::None => INVALID,
+    }
+}
+const SELECTION: Str = "trait Gate {fn allow(in self,b:bool)->bool ensures true;} impl Gate for bool {fn allow(in self,b:bool)->bool ensures result==b {b}} model Opposite:Gate for bool {fn allow(in self,b:bool)->bool ensures result!=b {!b}} ";
+fn caller(in tail: Str) -> u64 {
+    let mut bytes = ChunkSeq::new[u8]();
+    bytes.extend(in SELECTION.as_bytes());
+    bytes.extend(in tail.as_bytes());
+    match String::from_utf8(in bytes.as_slice()) {
+        Option::Some(v) => file_report(in v.as_str(), BUDGET).status,
+        Option::None => INVALID,
+    }
+}
+const ORDER: Str = "trait Order {fn le(in self,b:bool)->bool ensures true; @logic fn total(in self,b:bool)->bool {self.le(b) || b.le(self)} @logic(open) fn transitive(in self,b:bool,c:bool)->bool {(self.le(b) && b.le(c)) ==> self.le(c)} }";
+fn law_status(in implementation: Str) -> u64 {
+    let mut bytes = ChunkSeq::new[u8]();
+    bytes.extend(in ORDER.as_bytes());
+    bytes.extend(in implementation.as_bytes());
+    match String::from_utf8(in bytes.as_slice()) {
+        Option::Some(v) => file_report(in v.as_str(), BUDGET).status,
+        Option::None => INVALID,
+    }
+}
+test {
+    fn test_weaker_pre_and_stronger_post() -> bool {
+        checked(
+            in "impl Gate for bool {fn allow(in self,enabled:bool)->bool requires true ensures result==enabled {enabled}}"
+        )
+            == VERIFIED
+    }
+    fn test_stronger_pre_rejected() -> bool {
+        checked(
+            in "impl Gate for bool {fn allow(in self,enabled:bool)->bool requires self && enabled ensures result {true}}"
+        )
+            == REFUTED
+    }
+    fn test_weaker_post_rejected() -> bool {
+        checked(
+            in "impl Gate for bool {fn allow(in self,enabled:bool)->bool requires true ensures true {true}}"
+        )
+            == REFUTED
+    }
+    fn test_valid_refinement_still_checks_body() -> bool {
+        checked(
+            in "impl Gate for bool {fn allow(in self,enabled:bool)->bool requires true ensures result==enabled {!enabled}}"
+        )
+            == REFUTED
+    }
+    fn test_inherited_contract() -> bool {
+        checked(in "impl Gate for bool {fn allow(in self,enabled:bool)->bool {enabled}}")
+            == VERIFIED
+    }
+    fn test_model_has_same_obligations() -> bool {
+        checked(
+            in "model Named:Gate for bool {fn allow(in self,enabled:bool)->bool requires self ensures result {true}}"
+        )
+            == REFUTED
+    }
+    fn test_trait_precondition_must_be_inhabited() -> bool {
+        file_report(
+            in "trait Empty {fn allow(in self)->bool requires false ensures result;}",
+            BUDGET
+        )
+            .status
+            == VACUOUS
+    }
+    fn test_trait_must_admit_a_result_for_each_input() -> bool {
+        file_report(in "trait Empty {fn allow(in self,b:bool)->bool ensures b && result;}", BUDGET)
+            .status
+            == REFUTED
+    }
+    fn test_missing_method() -> bool {
+        file_report(
+            in "trait Pair {fn one(in self)->bool ensures result;fn two(in self)->bool ensures !result;} impl Pair for bool {fn one(in self)->bool {true}}",
+            BUDGET
+        )
+            .status
+            == INVALID
+    }
+    fn test_concrete_summary() -> bool {
+        caller(in "fn use_gate(x:bool,b:bool)->bool ensures result==b {x.allow(b)}") == VERIFIED
+    }
+    fn test_generic_uses_trait_summary() -> bool {
+        caller(in "fn use_gate[T:mod copy+Gate](x:T,b:bool)->bool ensures result==b {x.allow(b)}")
+            == WEAK_CALLEE
+    }
+    fn test_named_model_summary() -> bool {
+        caller(
+            in "fn use_gate(x:bool,b:bool)->bool ensures result!=b {with model Opposite {Gate::allow(x,b)}}"
+        )
+            == VERIFIED
+    }
+    fn test_default_does_not_use_named_model() -> bool {
+        caller(in "fn use_gate(x:bool,b:bool)->bool ensures result!=b {Gate::allow(x,b)}")
+            == REFUTED
+    }
+    fn test_abstract_failure_separated_from_runtime_bug() -> bool {
+        let s = "trait Weak {fn f(in self)->bool ensures true;} impl Weak for bool {fn f(in self)->bool ensures true {true}} fn g(x:bool)->bool ensures result {x.f()}";
+        let r = file_report(in s, BUDGET);
+        r.status == WEAK_CALLEE && s.as_bytes()[r.start..r.end].eq(in "x.f()".as_bytes())
+    }
+    fn test_generic_checks_precondition() -> bool {
+        checked(in "fn bounded[T:mod copy+Gate](x:T,b:bool)->bool ensures result {x.allow(b)}")
+            == REFUTED
+    }
+    fn test_generic_receives_abstract_post() -> bool {
+        checked(
+            in "fn bounded[T:mod copy+Gate](x:T,b:bool)->bool requires b ensures result {x.allow(b)}"
+        )
+            == VERIFIED
+    }
+    fn test_substitutes_literal_argument() -> bool {
+        caller(in "fn constant(x:bool)->bool ensures result {x.allow(true)}") == VERIFIED
+    }
+    fn test_total_transitive_laws() -> bool {
+        law_status(in "impl Order for bool {fn le(in self,b:bool)->bool {!self || b}}") == VERIFIED
+    }
+    fn test_law_rejects_non_total_implementation() -> bool {
+        law_status(in "impl Order for bool {fn le(in self,b:bool)->bool {self==b}}") == REFUTED
+    }
+    fn test_law_checks_model_independently() -> bool {
+        law_status(
+            in "impl Order for bool {fn le(in self,b:bool)->bool {true}} model Alt:Order for bool {fn le(in self,b:bool)->bool {false}}"
+        )
+            == REFUTED
+    }
+    fn test_erase_trait_and_impl_clauses() -> bool {
+        let src = "trait Gate {fn allow(in self)->bool ensures result;} impl Gate for bool {fn allow(in self)->bool ensures result {true}}";
+        match prepare(in src.as_bytes(), BUDGET) {
+            Preparation::CheckedExecutable(_) => true,
+            _ => false,
+        }
+    }
+}

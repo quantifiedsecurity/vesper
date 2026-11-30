@@ -1,0 +1,410 @@
+use self::boolean_contract::{
+    Parser, Report, advance, kind, take, take_word, spells, expression, unlocated, erase_span,
+    IMPLICATION_PRECEDENCE
+};
+use @vesper/front::kinds::{k_lower, k_upper, k_l_brace, k_r_brace, k_eof};
+use @vesper/front::lex::token_sym;
+use @vesper/front::util::{w32, shl};
+use @vesper/check-pact::refinement::{Contract, obligations, feasible_post, ALL};
+use @vesper/coma::contract::{VERIFIED, INVALID};
+use self::pact_law::Law;
+use self::boolean_contract::Logic;
+use @vesper/coma::receipt_stream::Receipts;
+use self::{check_boolean_lemma_with_receipts, MAX_BOOLEAN_PARAMETERS};
+use @vesper/check-lower-input::lowered_from_source;
+pub const SELF_SYMBOL: u32 = 4294967295;
+const RECEIVER: Str = "vesper_pact_receiver";
+pub const BODY: Str = "vesper_pact_body";
+pub copy struct Method {
+    owner: u32,
+    name: u32,
+    arity: u64,
+    passes: u64,
+    c: Contract,
+    body: Option[u64]
+}
+pub struct Items {
+    owners: ChunkSeq[u32],
+    methods: ChunkSeq[Method],
+    impls: ChunkSeq[u32],
+    models: ChunkSeq[u32],
+    concrete: ChunkSeq[Method],
+    bodies: ChunkSeq[String],
+    laws: ChunkSeq[Law],
+    selections: ChunkSeq[Option[u32]]
+}
+pub fn items() -> Items {
+    Items {
+        owners: ChunkSeq::new[u32](),
+        methods: ChunkSeq::new[Method](),
+        impls: ChunkSeq::new[u32](),
+        models: ChunkSeq::new[u32](),
+        concrete: ChunkSeq::new[Method](),
+        bodies: ChunkSeq::new[String](),
+        laws: ChunkSeq::new[Law](),
+        selections: ChunkSeq::new[Option[u32]]()
+    }
+}
+pub fn known(in names: ChunkSeq[u32], key: u32) -> bool {
+    for n in names {
+        if n == key {
+            return true;
+        }
+    }
+    false
+}
+pub fn starts(inout p: Parser, in src: Slice[u8]) -> bool {
+    let pos = p.pos;
+    let end = p.last_end;
+    let public = take_word(inout p, in src, in "pub");
+    let yes = spells(in p, in src, in "trait")
+        || spells(in p, in src, in "impl")
+        || spells(in p, in src, in "model");
+    p.pos = pos;
+    p.last_end = end;
+    yes
+}
+pub fn symbol(inout p: Parser, k: u8) -> Option[u32] {
+    if kind(in p) != k {
+        return Option::None;
+    }
+    let s = token_sym(in p.tokens, p.pos);
+    advance(inout p);
+    Option::Some(s)
+}
+pub fn find_method(in book: Items, owner: u32, n: u32) -> Option[Method] {
+    for m in book.methods {
+        if m.owner == owner && m.name == n {
+            return Option::Some(m);
+        }
+    }
+    Option::None
+}
+pub fn read(
+    inout p: Parser,
+    in src: Slice[u8],
+    inout book: Items,
+    budget: u64,
+    inout erased: ChunkSeq[u8],
+    inout receipts: Receipts
+) -> Report {
+    let bad = unlocated(INVALID);
+    let public = take_word(inout p, in src, in "pub");
+    let trait_item = take_word(inout p, in src, in "trait");
+    let model = !trait_item && take_word(inout p, in src, in "model");
+    if !model && !trait_item && !take_word(inout p, in src, in "impl") {
+        return bad;
+    }
+    let mut selection: Option[u32] = Option::None;
+    if model {
+        let n = match symbol(inout p, k_upper()) {
+            Option::Some(v) => v,
+            Option::None => return bad,
+        };
+        if known(in book.models, n) || !take_word(inout p, in src, in ":") {
+            return bad;
+        }
+        book.models.push(n);
+        selection = Option::Some(n);
+    }
+    let owner = match symbol(inout p, k_upper()) {
+        Option::Some(v) => v,
+        Option::None => return bad,
+    };
+    if trait_item {
+        if known(in book.owners, owner) {
+            return bad;
+        }
+        book.owners.push(owner);
+    } else {
+        if !known(in book.owners, owner)
+            || !take_word(inout p, in src, in "for")
+            || !take_word(inout p, in src, in "bool")
+        {
+            return bad;
+        }
+        if !model {
+            if known(in book.impls, owner) {
+                return bad;
+            }
+            book.impls.push(owner);
+        }
+    }
+    if !take_word(inout p, in src, in "{") {
+        return bad;
+    }
+    let mut seen = ChunkSeq::new[u32]();
+    let mut interpretations = ChunkSeq::new[Logic]();
+    loop {
+        if take_word(inout p, in src, in "}") {
+            break;
+        }
+        let start = w32(in p.tokens.start, p.pos);
+        if trait_item && spells(in p, in src, in "@") {
+            let law = match self::pact_law::read(inout p, in src, owner, in book.methods) {
+                Option::Some(v) => v,
+                Option::None => return bad,
+            };
+            for other in book.laws {
+                if other.owner == owner && other.name == law.name {
+                    return bad;
+                }
+            }
+            match find_method(in book, owner, law.name) {
+                Option::Some(_) => return bad,
+                Option::None => {},
+            }
+            book.laws.push(sink law);
+            erase_span(inout erased, start, p.last_end);
+            continue;
+        }
+        if !take_word(inout p, in src, in "fn") {
+            return bad;
+        }
+        let n = match symbol(inout p, k_lower()) {
+            Option::Some(v) => v,
+            Option::None => return bad,
+        };
+        if known(in seen, n) {
+            return bad;
+        }
+        seen.push(n);
+        if !take_word(inout p, in src, in "(")
+            || !take_word(inout p, in src, in "in")
+            || !take_word(inout p, in src, in "self")
+        {
+            return bad;
+        }
+        let receiver_end = p.last_end;
+        p.params.truncate(0);
+        p.params.push(SELF_SYMBOL);
+        p.unit_result = false;
+        p.mutable_params = 0;
+        let mut passes = 0u64;
+        while take_word(inout p, in src, in ",") {
+            let borrowed = take_word(inout p, in src, in "in");
+            if p.params.len() >= wrapping_sub(MAX_BOOLEAN_PARAMETERS, 1)
+                || spells(in p, in src, in RECEIVER)
+                || spells(in p, in src, in "result")
+            {
+                return bad;
+            }
+            let param = match symbol(inout p, k_lower()) {
+                Option::Some(v) => v,
+                Option::None => return bad,
+            };
+            if known(in p.params, param)
+                || !take_word(inout p, in src, in ":")
+                || !take_word(inout p, in src, in "bool")
+            {
+                return bad;
+            }
+            if borrowed {
+                passes = passes | shl(1, wrapping_u32(p.params.len()));
+            }
+            p.params.push(param);
+        }
+        if !take_word(inout p, in src, in ")")
+            || !take_word(inout p, in src, in "->")
+            || !take_word(inout p, in src, in "bool")
+        {
+            return bad;
+        }
+        let signature_end = p.last_end;
+        let arity = p.params.len();
+        p.rows = shl(1, wrapping_u32(arity));
+        p.domain = wrapping_sub(shl(1, wrapping_u32(p.rows)), 1);
+        let mut c = Contract { pre: p.domain, post: ALL };
+        let mut has_pre = false;
+        let mut has_post = false;
+        let mut pre_at = start;
+        let mut post_at = start;
+        let mut pre_end = signature_end;
+        let mut post_end = signature_end;
+        p.pact_receiver = !trait_item;
+        loop {
+            let at = w32(in p.tokens.start, p.pos);
+            let post = take_word(inout p, in src, in "ensures");
+            if !post && !take_word(inout p, in src, in "requires") {
+                break;
+            }
+            let pred = match expression(inout p, in src, post, IMPLICATION_PRECEDENCE, 0) {
+                Option::Some(v) => v,
+                Option::None => return bad,
+            };
+            if post {
+                has_post = true;
+                c.post = c.post & pred;
+                post_at = at;
+                post_end = p.last_end;
+            } else {
+                has_pre = true;
+                c.pre = c.pre & pred;
+                pre_at = at;
+                pre_end = p.last_end;
+            }
+        }
+        p.pact_receiver = false;
+        erase_span(inout erased, signature_end, p.last_end);
+        if trait_item {
+            if !take_word(inout p, in src, in ";") {
+                return bad;
+            }
+            let status = check_boolean_lemma_with_receipts(
+                arity,
+                c.pre,
+                feasible_post(c, p.rows),
+                budget,
+                inout receipts
+            );
+            if status != VERIFIED {
+                return Report { status: status, start: start, end: p.last_end };
+            }
+            book.methods.push(Method {
+                owner: owner,
+                name: n,
+                arity: arity,
+                passes: passes,
+                c: c,
+                body: Option::None
+            });
+            continue;
+        }
+        let base = match find_method(in book, owner, n) {
+            Option::Some(v) => v,
+            Option::None => return bad,
+        };
+        if base.arity != arity || base.passes != passes {
+            return bad;
+        }
+        if !has_pre {
+            c.pre = base.c.pre;
+        }
+        if !has_post {
+            c.post = base.c.post;
+        }
+        let vc = obligations(base.c, c, p.rows);
+        let weaker = check_boolean_lemma_with_receipts(
+            arity,
+            vc.weakens.premise,
+            vc.weakens.conclusion,
+            budget,
+            inout receipts
+        );
+        if weaker != VERIFIED {
+            return Report { status: weaker, start: pre_at, end: pre_end };
+        }
+        let stronger = check_boolean_lemma_with_receipts(
+            wrapping_add(arity, 1),
+            vc.strengthens.premise,
+            vc.strengthens.conclusion,
+            budget,
+            inout receipts
+        );
+        if stronger != VERIFIED {
+            return Report { status: stronger, start: post_at, end: post_end };
+        }
+        let body_start = w32(in p.tokens.start, p.pos);
+        if !take_word(inout p, in src, in "{") {
+            return bad;
+        }
+        let mut projected = ChunkSeq::new[u8]();
+        projected.extend(in "fn vesper_pact_body(in vesper_pact_receiver:bool".as_bytes());
+        projected.extend(in src[receiver_end..signature_end]);
+        let mut last = body_start;
+        let mut depth = 1u64;
+        while depth > 0 {
+            if kind(in p) == k_eof()
+                || spells(in p, in src, in RECEIVER)
+                || spells(in p, in src, in BODY)
+            {
+                return bad;
+            }
+            if spells(in p, in src, in "self") {
+                projected.extend(in src[last..w32(in p.tokens.start, p.pos)]);
+                projected.extend(in RECEIVER.as_bytes());
+                advance(inout p);
+                last = p.last_end;
+                continue;
+            }
+            if kind(in p) == k_l_brace() {
+                depth = wrapping_add(depth, 1);
+            }
+            if kind(in p) == k_r_brace() {
+                depth = wrapping_sub(depth, 1);
+            }
+            advance(inout p);
+        }
+        projected.extend(in src[last..p.last_end]);
+        let source = match String::from_utf8(in projected.as_slice()) {
+            Option::Some(v) => v,
+            Option::None => return bad,
+        };
+        let mut code = 0u64;
+        let l = match lowered_from_source(in source.as_str(), inout code) {
+            Option::Some(v) => v,
+            Option::None => return bad,
+        };
+        let result = self::boolean_contract::verify_relation(
+            in l,
+            in BODY,
+            arity,
+            p.rows,
+            c.pre,
+            c.post,
+            budget,
+            inout receipts
+        );
+        if result != VERIFIED {
+            return Report { status: result, start: body_start, end: p.last_end };
+        }
+        if self::pact_law::has(in book.laws, owner) && c.pre == p.domain {
+            let table = match self::pact_law::interpret(
+                in l,
+                in BODY,
+                arity,
+                p.rows,
+                c.pre,
+                budget,
+                inout receipts
+            ) {
+                Option::Some(v) => v,
+                Option::None => return unlocated(@vesper/coma::contract::UNKNOWN),
+            };
+            interpretations.push(Logic { symbol: n, arity: arity, table: table });
+        }
+        book.concrete.push(Method {
+            owner: owner,
+            name: n,
+            arity: arity,
+            passes: passes,
+            c: c,
+            body: Option::Some(book.bodies.len())
+        });
+        book.bodies.push(sink source);
+        book.selections.push(selection);
+    }
+    if seen.len() == 0 {
+        return bad;
+    }
+    if !trait_item {
+        let result = self::pact_law::check(
+            inout p,
+            in src,
+            in book.laws,
+            owner,
+            in interpretations,
+            budget,
+            inout receipts
+        );
+        if result.status != VERIFIED {
+            return result;
+        }
+        for m in book.methods {
+            if m.owner == owner && !known(in seen, m.name) {
+                return bad;
+            }
+        }
+    }
+    unlocated(VERIFIED)
+}

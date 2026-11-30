@@ -1,0 +1,207 @@
+// Re-evaluate a trait law against each concrete implementation or model.
+// Its callable methods must be total on every Boolean input.
+use self::boolean_contract::{
+    Parser, Logic, Report, expression, IMPLICATION_PRECEDENCE, kind, take_word, unlocated
+};
+use self::pact_contract::{Method, SELF_SYMBOL, known, symbol};
+use self::{
+    MAX_BOOLEAN_PARAMETERS, check_lowered_table_with_receipts, check_boolean_lemma_with_receipts
+};
+use @vesper/front::kinds::{k_lower, k_upper};
+use @vesper/front::util::{w32, shl};
+use @vesper/coma::contract::{VERIFIED, REFUTED, INVALID};
+use @vesper/coma::receipt_stream::Receipts;
+use @vesper/place-ir-lower::lower::L;
+pub struct Law {
+    pub owner: u32,
+    pub name: u32,
+    params: ChunkSeq[u32],
+    start: u64,
+    end: u64,
+    pos: u64,
+    after: u64
+}
+pub fn has(in laws: ChunkSeq[Law], owner: u32) -> bool {
+    for law in laws {
+        if law.owner == owner {
+            return true;
+        }
+    }
+    false
+}
+fn context(inout p: Parser, in params: ChunkSeq[u32], in methods: ChunkSeq[Logic]) {
+    p.params.truncate(0);
+    p.params.extend(in params.as_slice());
+    p.rows = shl(1, wrapping_u32(params.len()));
+    p.domain = wrapping_sub(shl(1, wrapping_u32(p.rows)), 1);
+    p.mutable_params = 0;
+    p.unit_result = false;
+    p.pact_receiver = true;
+    p.law_methods.truncate(0);
+    p.law_methods.extend(in methods.as_slice());
+}
+pub fn read(
+    inout p: Parser,
+    in src: Slice[u8],
+    owner: u32,
+    in methods: ChunkSeq[Method]
+) -> Option[Law] {
+    let start = w32(in p.tokens.start, p.pos);
+    if !take_word(inout p, in src, in "@") || !take_word(inout p, in src, in "logic") {
+        return Option::None;
+    }
+    if take_word(inout p, in src, in "(") {
+        if !take_word(inout p, in src, in "open") || !take_word(inout p, in src, in ")") {
+            return Option::None;
+        }
+    }
+    if !take_word(inout p, in src, in "fn") {
+        return Option::None;
+    }
+    let name = match symbol(inout p, k_lower()) {
+        Option::Some(v) => v,
+        Option::None => return Option::None,
+    };
+    if !take_word(inout p, in src, in "(")
+        || !take_word(inout p, in src, in "in")
+        || !take_word(inout p, in src, in "self")
+    {
+        return Option::None;
+    }
+    let mut params = ChunkSeq::new[u32]();
+    params.push(SELF_SYMBOL);
+    while take_word(inout p, in src, in ",") {
+        let borrowed = take_word(inout p, in src, in "in");
+        let n = match symbol(inout p, k_lower()) {
+            Option::Some(v) => v,
+            Option::None => return Option::None,
+        };
+        if params.len() >= MAX_BOOLEAN_PARAMETERS
+            || known(in params, n)
+            || !take_word(inout p, in src, in ":")
+            || !take_word(inout p, in src, in "bool")
+        {
+            return Option::None;
+        }
+        params.push(n);
+    }
+    if !take_word(inout p, in src, in ")")
+        || !take_word(inout p, in src, in "->")
+        || !take_word(inout p, in src, in "bool")
+        || !take_word(inout p, in src, in "{")
+    {
+        return Option::None;
+    }
+    let pos = p.pos;
+    let mut signatures = ChunkSeq::new[Logic]();
+    for m in methods {
+        if m.owner == owner {
+            signatures.push(Logic { symbol: m.name, arity: m.arity, table: 0 });
+        }
+    }
+    context(inout p, in params, in signatures);
+    match expression(inout p, in src, false, IMPLICATION_PRECEDENCE, 0) {
+        Option::Some(_) => {},
+        Option::None => return Option::None,
+    }
+    let after = p.pos;
+    if !take_word(inout p, in src, in "}") {
+        return Option::None;
+    }
+    p.pact_receiver = false;
+    p.law_methods.truncate(0);
+    Option::Some(Law {
+        owner: owner,
+        name: name,
+        params: params,
+        start: start,
+        end: p.last_end,
+        pos: pos,
+        after: after
+    })
+}
+pub fn interpret(
+    in l: L,
+    in name: Str,
+    arity: u64,
+    rows: u64,
+    admitted: u64,
+    budget: u64,
+    inout receipts: Receipts
+) -> Option[u64] {
+    let mut table = 0u64;
+    for row in 0..rows {
+        let bit = shl(1, wrapping_u32(row));
+        if (admitted & bit) == 0 {
+            continue;
+        }
+        let possible = check_lowered_table_with_receipts(
+            in l,
+            in name,
+            arity,
+            bit,
+            bit,
+            true,
+            budget,
+            inout receipts
+        );
+        if possible == VERIFIED {
+            table = table | bit;
+        } else if possible != REFUTED
+            || check_lowered_table_with_receipts(
+                in l,
+                in name,
+                arity,
+                0,
+                bit,
+                true,
+                budget,
+                inout receipts
+            )
+                != VERIFIED
+        {
+            return Option::None;
+        }
+    }
+    Option::Some(table)
+}
+pub fn check(
+    inout p: Parser,
+    in src: Slice[u8],
+    in laws: ChunkSeq[Law],
+    owner: u32,
+    in methods: ChunkSeq[Logic],
+    budget: u64,
+    inout receipts: Receipts
+) -> Report {
+    let end = p.last_end;
+    let pos = p.pos;
+    for law in laws {
+        if law.owner == owner {
+            context(inout p, in law.params, in methods);
+            p.pos = law.pos;
+            let goal = match expression(inout p, in src, false, IMPLICATION_PRECEDENCE, 0) {
+                Option::Some(v) => v,
+                Option::None => return unlocated(INVALID),
+            };
+            if p.pos != law.after {
+                return unlocated(INVALID);
+            }
+            let status = check_boolean_lemma_with_receipts(
+                law.params.len(),
+                p.domain,
+                goal,
+                budget,
+                inout receipts
+            );
+            if status != VERIFIED {
+                return Report { status: status, start: law.start, end: law.end };
+            }
+        }
+    }
+    p.last_end = end;
+    p.pos = pos;
+    p.pact_receiver = false;
+    p.law_methods.truncate(0);
+    unlocated(VERIFIED)
+}

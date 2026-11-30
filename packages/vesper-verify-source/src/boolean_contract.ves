@@ -67,6 +67,8 @@ pub struct Parser {
     params: ChunkSeq[u32],
     mutable_params: u64,
     option_result: bool,
+    pact_receiver: bool,
+    law_methods: ChunkSeq[Logic],
     unit_result: bool,
     sequence_params: ChunkSeq[bool],
     word_elements: ChunkSeq[bool],
@@ -183,15 +185,56 @@ pub fn expression(
     } else if post && !p.unit_result && take_word(inout p, in src, in RESULT) {
         shl(p.domain, p.rows)
     } else {
-        if kind(in p) != k_lower() {
+        let receiver = p.pact_receiver && kind(in p) == @vesper/front::kinds::k_self_kw();
+        if kind(in p) != k_lower() && !receiver {
             return Option::None;
         }
-        let sym = token_sym(in p.tokens, p.pos);
+        let sym = if receiver {
+            self::pact_contract::SELF_SYMBOL
+        } else {
+            token_sym(in p.tokens, p.pos)
+        };
         let universal = spells(in p, in src, in UNIVERSAL);
         let existential = spells(in p, in src, in EXISTENTIAL);
         let old = spells(in p, in src, in PRE_STATE);
         advance(inout p);
-        if take(inout p, k_l_paren()) {
+        if take(inout p, @vesper/front::kinds::k_dot()) {
+            let method = match self::pact_contract::symbol(inout p, k_lower()) {
+                Option::Some(v) => v,
+                Option::None => return Option::None,
+            };
+            let mut index = p.params.len();
+            for i in 0..p.params.len() {
+                if p.params.try_get(i) == Option::Some(sym) {
+                    index = i;
+                    break;
+                }
+            }
+            if index >= p.params.len() || !take(inout p, k_l_paren()) {
+                return Option::None;
+            }
+            let mut bits = 0u64;
+            for row in 0..wrapping_mul(p.rows, 2) {
+                if (row & shl(1, index)) != 0 {
+                    bits = bits | shl(1, row);
+                }
+            }
+            let mut target: Option[Logic] = Option::None;
+            for d in p.law_methods {
+                if d.symbol == method {
+                    target = Option::Some(d);
+                    break;
+                }
+            }
+            let def = match target {
+                Option::Some(v) => v,
+                Option::None => return Option::None,
+            };
+            match apply_with_receiver(inout p, in src, post, next, def, Option::Some(bits)) {
+                Option::Some(v) => v,
+                Option::None => return Option::None,
+            }
+        } else if take(inout p, k_l_paren()) {
             for i in 0..p.params.len() {
                 if p.params.try_get(i) == Option::Some(sym) {
                     return Option::None;
@@ -410,9 +453,24 @@ pub fn apply_table(
     depth: u64,
     def: Logic
 ) -> Option[u64] {
+    apply_with_receiver(inout p, in src, post, depth, def, Option::None)
+}
+fn apply_with_receiver(
+    inout p: Parser,
+    in src: Slice[u8],
+    post: bool,
+    depth: u64,
+    def: Logic,
+    receiver: Option[u64]
+) -> Option[u64] {
     let mut args = ChunkSeq::new[u64]();
-    for i in 0..def.arity {
-        if i > 0 && !take(inout p, k_comma()) {
+    match receiver {
+        Option::Some(v) => args.push(v),
+        Option::None => {},
+    }
+    let first = args.len();
+    for i in first..def.arity {
+        if i > first && !take(inout p, k_comma()) {
             return Option::None;
         }
         match expression(inout p, in src, post, IMPLICATION_PRECEDENCE, depth) {
@@ -781,13 +839,34 @@ fn verify(
             inout receipts
         );
     }
-    let need_true = pre & (post ^ ALL);
-    let need_false = pre & (wrapping_shr_u64(post, wrapping_u32(contract.rows)) ^ ALL);
-    let required = need_true | need_false;
-    let primary = check_lowered_table_with_receipts(
+    verify_relation(
         in lowered,
         in contract.name.as_str(),
         contract.arity,
+        contract.rows,
+        pre,
+        post,
+        budget,
+        inout receipts
+    )
+}
+pub fn verify_relation(
+    in lowered: L,
+    in name: Str,
+    arity: u64,
+    rows: u64,
+    pre: u64,
+    post: u64,
+    budget: u64,
+    inout receipts: Receipts
+) -> u64 {
+    let need_true = pre & (post ^ ALL);
+    let need_false = pre & (wrapping_shr_u64(post, wrapping_u32(rows)) ^ ALL);
+    let required = need_true | need_false;
+    let primary = check_lowered_table_with_receipts(
+        in lowered,
+        in name,
+        arity,
         need_true,
         required,
         true,
@@ -815,8 +894,8 @@ fn verify(
     }
     check_lowered_table_with_receipts(
         in lowered,
-        in contract.name.as_str(),
-        contract.arity,
+        in name,
+        arity,
         0,
         overlap,
         true,
@@ -999,6 +1078,8 @@ fn check_file_components(
         params: ChunkSeq::new[u32](),
         mutable_params: 0,
         option_result: false,
+        pact_receiver: false,
+        law_methods: ChunkSeq::new[Logic](),
         unit_result: false,
         sequence_params: ChunkSeq::new[bool](),
         word_elements: ChunkSeq::new[bool](),
@@ -1046,6 +1127,7 @@ fn check_file_components(
             inout receipts
         );
     }
+    let mut pact = self::pact_contract::items();
     let mut contracts = ChunkSeq::new[Contract]();
     let mut bodies = ChunkSeq::new[ExecutableBody]();
     let mut erased = ChunkSeq::new[u8]();
@@ -1053,6 +1135,42 @@ fn check_file_components(
     let mut proved = false;
     while kind(in p) != k_eof() {
         let start = w32(in p.tokens.start, p.pos);
+        if self::pact_contract::starts(inout p, in src) {
+            let report = self::pact_contract::read(
+                inout p,
+                in src,
+                inout pact,
+                budget,
+                inout erased,
+                inout receipts
+            );
+            if report.status != VERIFIED {
+                return report;
+            }
+            if all {
+                proved = true;
+            }
+            continue;
+        }
+        if self::pact_call::starts(inout p, in src, in pact) {
+            let mut spelling = ChunkSeq::new[u8]();
+            let outcome = self::pact_call::read(
+                inout p,
+                in src,
+                in pact,
+                budget,
+                inout erased,
+                inout receipts,
+                inout spelling
+            );
+            if outcome.status != VERIFIED {
+                return outcome;
+            }
+            if all || spelling.as_slice().eq(in name.as_bytes()) {
+                proved = true;
+            }
+            continue;
+        }
         if take_word(inout p, in src, in "use") {
             if !self::standard_import::read(inout p, in src) {
                 return unlocated(INVALID);
@@ -1187,6 +1305,14 @@ fn check_file_components(
         contracts.push(sink contract);
     }
     if bodies.len() == 0 {
+        if pact.owners.len() > 0 {
+            match String::from_utf8(in erased.as_slice()) {
+                Option::Some(v) => if !ordinary_module(in v.as_str()) {
+                    return unlocated(INVALID);
+                },
+                Option::None => return unlocated(INVALID),
+            }
+        }
         if emit {
             output.extend(in erased.as_slice());
         }

@@ -1,0 +1,393 @@
+// Apply the most specific checked method contract at a forwarding call.
+// A receiver known only through its bound contributes no concrete facts.
+use self::boolean_contract::{
+    Parser, Report, take_word, spells, kind, advance, expression, erase_span,
+    IMPLICATION_PRECEDENCE, unlocated
+};
+use self::pact_contract::{Items, Method, SELF_SYMBOL, known, symbol, find_method};
+use @vesper/front::kinds::{k_lower, k_upper, k_eof, k_l_brace};
+use @vesper/front::util::{w32, shl};
+use @vesper/front::lex::token_sym;
+use @vesper/check-pact::refinement::{Contract, ALL};
+use @vesper/coma::contract::{INVALID, VERIFIED, REFUTED, WEAK_CALLEE, UNKNOWN};
+use @vesper/coma::receipt_stream::Receipts;
+use self::{MAX_BOOLEAN_PARAMETERS, check_boolean_lemma_with_receipts};
+pub fn starts(inout p: Parser, in src: Slice[u8], in book: Items) -> bool {
+    if book.owners.len() == 0 {
+        return false;
+    }
+    let pos = p.pos;
+    let end = p.last_end;
+    let public = take_word(inout p, in src, in "pub");
+    let mut yes = false;
+    if take_word(inout p, in src, in "fn") {
+        while kind(in p) != k_eof() && kind(in p) != k_l_brace() {
+            advance(inout p);
+        }
+        if take_word(inout p, in src, in "{") {
+            if spells(in p, in src, in "with") {
+                yes = true;
+            } else {
+                advance(inout p);
+                yes = spells(in p, in src, in ".") || spells(in p, in src, in "::");
+            }
+        }
+    }
+    p.pos = pos;
+    p.last_end = end;
+    yes
+}
+fn select(in book: Items, owner: Option[u32], model: Option[u32], method: u32) -> Option[Method] {
+    let mut picked: Option[Method] = Option::None;
+    let mut seen = false;
+    for i in 0..book.concrete.len() {
+        match book.concrete.try_get(i) {
+            Option::Some(m) => {
+                if m.name == method
+                    && (owner == Option::None || owner == Option::Some(m.owner))
+                    && book.selections.try_get(i) == Option::Some(model)
+                {
+                    if seen {
+                        return Option::None;
+                    }
+                    seen = true;
+                    picked = Option::Some(m);
+                }
+            },
+            Option::None => return Option::None,
+        }
+    }
+    picked
+}
+copy enum Argument {
+    CallerParameter(u64),
+    CallerLiteral(bool)
+}
+fn input(inout p: Parser, in src: Slice[u8]) -> Option[Argument] {
+    if take_word(inout p, in src, in "true") {
+        return Option::Some(Argument::CallerLiteral(true));
+    }
+    if take_word(inout p, in src, in "false") {
+        return Option::Some(Argument::CallerLiteral(false));
+    }
+    let n = match symbol(inout p, k_lower()) {
+        Option::Some(v) => v,
+        Option::None => return Option::None,
+    };
+    for i in 0..p.params.len() {
+        if p.params.try_get(i) == Option::Some(n) {
+            return Option::Some(Argument::CallerParameter(i));
+        }
+    }
+    Option::None
+}
+fn instantiate(c: Contract, in args: ChunkSeq[Argument], rows: u64) -> Contract {
+    let mut pre = 0u64;
+    let mut post = 0u64;
+    let callee_rows = shl(1, wrapping_u32(args.len()));
+    for row in 0..rows {
+        let mut valuation = 0u64;
+        for j in 0..args.len() {
+            match args.try_get(j) {
+                Option::Some(arg) => {
+                    let on = match arg {
+                        Argument::CallerParameter(i) => (row & shl(1, wrapping_u32(i))) != 0,
+                        Argument::CallerLiteral(b) => b,
+                    };
+                    if on {
+                        valuation = valuation | shl(1, wrapping_u32(j));
+                    }
+                },
+                Option::None => {},
+            }
+        }
+        let bit = shl(1, wrapping_u32(row));
+        let target = shl(1, wrapping_u32(valuation));
+        if (c.pre & target) != 0 {
+            pre = pre | bit;
+        }
+        if (c.post & target) != 0 {
+            post = post | bit;
+        }
+        if (c.post & shl(target, wrapping_u32(callee_rows))) != 0 {
+            post = post | shl(bit, wrapping_u32(rows));
+        }
+    }
+    Contract { pre: pre, post: post }
+}
+pub fn read(
+    inout p: Parser,
+    in src: Slice[u8],
+    in book: Items,
+    budget: u64,
+    inout erased: ChunkSeq[u8],
+    inout receipts: Receipts,
+    inout spelling: ChunkSeq[u8]
+) -> Report {
+    let bad = unlocated(INVALID);
+    let public = take_word(inout p, in src, in "pub");
+    if !take_word(inout p, in src, in "fn") {
+        return bad;
+    }
+    let name_start = w32(in p.tokens.start, p.pos);
+    let fn_name = match symbol(inout p, k_lower()) {
+        Option::Some(v) => v,
+        Option::None => return bad,
+    };
+    if known(in p.declared, fn_name) {
+        return bad;
+    }
+    p.declared.push(fn_name);
+    spelling.extend(in src[name_start..p.last_end]);
+    let mut bound: Option[u32] = Option::None;
+    let mut ty: Option[u32] = Option::None;
+    if take_word(inout p, in src, in "[") {
+        ty = symbol(inout p, k_upper());
+        if ty == Option::None || !take_word(inout p, in src, in ":") {
+            return bad;
+        }
+        if take_word(inout p, in src, in "mod") {
+            if !take_word(inout p, in src, in "copy") || !take_word(inout p, in src, in "+") {
+                return bad;
+            }
+        }
+        let owner = match symbol(inout p, k_upper()) {
+            Option::Some(v) => v,
+            Option::None => return bad,
+        };
+        if !known(in book.owners, owner) || !take_word(inout p, in src, in "]") {
+            return bad;
+        }
+        bound = Option::Some(owner);
+    }
+    if !take_word(inout p, in src, in "(") {
+        return bad;
+    }
+    let borrowed = take_word(inout p, in src, in "in");
+    if spells(in p, in src, in "result") {
+        return bad;
+    }
+    let recv = match symbol(inout p, k_lower()) {
+        Option::Some(v) => v,
+        Option::None => return bad,
+    };
+    if !take_word(inout p, in src, in ":") {
+        return bad;
+    }
+    p.params.truncate(0);
+    p.unit_result = false;
+    p.mutable_params = 0;
+    if ty != Option::None {
+        if symbol(inout p, k_upper()) != ty {
+            return bad;
+        }
+        p.params.push(SELF_SYMBOL);
+    } else {
+        if !take_word(inout p, in src, in "bool") {
+            return bad;
+        }
+        p.params.push(recv);
+    }
+    while take_word(inout p, in src, in ",") {
+        let borrowed = take_word(inout p, in src, in "in");
+        if p.params.len() >= wrapping_sub(MAX_BOOLEAN_PARAMETERS, 1)
+            || spells(in p, in src, in "result")
+        {
+            return bad;
+        }
+        let n = match symbol(inout p, k_lower()) {
+            Option::Some(v) => v,
+            Option::None => return bad,
+        };
+        if n == recv
+            || known(in p.params, n)
+            || !take_word(inout p, in src, in ":")
+            || !take_word(inout p, in src, in "bool")
+        {
+            return bad;
+        }
+        p.params.push(n);
+    }
+    if !take_word(inout p, in src, in ")")
+        || !take_word(inout p, in src, in "->")
+        || !take_word(inout p, in src, in "bool")
+    {
+        return bad;
+    }
+    let signature_end = p.last_end;
+    let arity = p.params.len();
+    p.rows = shl(1, wrapping_u32(arity));
+    p.domain = wrapping_sub(shl(1, wrapping_u32(p.rows)), 1);
+    let mut pre = p.domain;
+    let mut posts = ChunkSeq::new[self::boolean_contract::Postcondition]();
+    loop {
+        let at = w32(in p.tokens.start, p.pos);
+        let post = take_word(inout p, in src, in "ensures");
+        if !post && !take_word(inout p, in src, in "requires") {
+            break;
+        }
+        let bits = match expression(inout p, in src, post, IMPLICATION_PRECEDENCE, 0) {
+            Option::Some(v) => v,
+            Option::None => return bad,
+        };
+        if post {
+            posts.push(
+                self::boolean_contract::Postcondition { table: bits, start: at, end: p.last_end }
+            );
+        } else {
+            pre = pre & bits;
+        }
+    }
+    if posts.len() == 0 {
+        return bad;
+    }
+    erase_span(inout erased, signature_end, p.last_end);
+    if !take_word(inout p, in src, in "{") {
+        return bad;
+    }
+    let call = w32(in p.tokens.start, p.pos);
+    let mut model: Option[u32] = Option::None;
+    if take_word(inout p, in src, in "with") {
+        if ty != Option::None || !take_word(inout p, in src, in "model") {
+            return bad;
+        }
+        model = symbol(inout p, k_upper());
+        if model == Option::None || !take_word(inout p, in src, in "{") {
+            return bad;
+        }
+    }
+    let mut owner = bound;
+    let qualified = kind(in p) == k_upper();
+    let mut args = ChunkSeq::new[Argument]();
+    if qualified {
+        let named = symbol(inout p, k_upper());
+        if (bound != Option::None && bound != named) || !take_word(inout p, in src, in "::") {
+            return bad;
+        }
+        owner = named;
+    } else if symbol(inout p, k_lower()) != Option::Some(recv)
+        || !take_word(inout p, in src, in ".")
+    {
+        return bad;
+    }
+    let method = match symbol(inout p, k_lower()) {
+        Option::Some(v) => v,
+        Option::None => return bad,
+    };
+    let actual = if ty != Option::None {
+        find_method(in book, bound.unwrap_or(0), method)
+    } else {
+        select(in book, owner, model, method)
+    };
+    let m = match actual {
+        Option::Some(v) => v,
+        Option::None => return bad,
+    };
+    if !take_word(inout p, in src, in "(") {
+        return bad;
+    }
+    args.push(Argument::CallerParameter(0));
+    if qualified {
+        let borrowed = take_word(inout p, in src, in "in");
+        if symbol(inout p, k_lower()) != Option::Some(recv) {
+            return bad;
+        }
+    }
+    for i in 1..m.arity {
+        if (qualified || i != 1) && !take_word(inout p, in src, in ",") {
+            return bad;
+        }
+        let mode = take_word(inout p, in src, in "in");
+        if mode && (m.passes & shl(1, wrapping_u32(i))) == 0 {
+            return bad;
+        }
+        match input(inout p, in src) {
+            Option::Some(v) => args.push(v),
+            Option::None => return bad,
+        }
+    }
+    if !take_word(inout p, in src, in ")") {
+        return bad;
+    }
+    let call_end = p.last_end;
+    if model != Option::None && !take_word(inout p, in src, in "}") {
+        return bad;
+    }
+    if !take_word(inout p, in src, in "}") {
+        return bad;
+    }
+    let summary = instantiate(m.c, in args, p.rows);
+    let admissible = check_boolean_lemma_with_receipts(
+        arity,
+        pre,
+        summary.pre,
+        budget,
+        inout receipts
+    );
+    if admissible != VERIFIED {
+        return Report { status: admissible, start: call, end: call_end };
+    }
+    let premise = (pre | shl(pre, wrapping_u32(p.rows))) & summary.post;
+    for post in posts {
+        let status = check_boolean_lemma_with_receipts(
+            wrapping_add(arity, 1),
+            premise,
+            post.table,
+            budget,
+            inout receipts
+        );
+        if status == REFUTED {
+            let id = match m.body {
+                Option::Some(v) => v,
+                Option::None => return Report { status: WEAK_CALLEE, start: call, end: call_end },
+            };
+            let mut code = 0u64;
+            let l = match book.bodies.try_get(id) {
+                Option::Some(body) =>
+                    match @vesper/check-lower-input::lowered_from_source(
+                        in body.as_str(),
+                        inout code
+                    )
+                {
+                    Option::Some(v) => v,
+                    Option::None => return bad,
+                },
+                Option::None => return bad,
+            };
+            let rows = shl(1, wrapping_u32(m.arity));
+            let table = match self::pact_law::interpret(
+                in l,
+                in self::pact_contract::BODY,
+                m.arity,
+                rows,
+                m.c.pre,
+                budget,
+                inout receipts
+            ) {
+                Option::Some(v) => v,
+                Option::None => return unlocated(UNKNOWN),
+            };
+            let exact = Contract {
+                pre: m.c.pre,
+                post: (m.c.pre & (ALL ^ table)) | shl(table, wrapping_u32(rows))
+            };
+            let concrete = instantiate(exact, in args, p.rows);
+            let allowed = (pre | shl(pre, wrapping_u32(p.rows))) & concrete.post;
+            let real = check_boolean_lemma_with_receipts(
+                wrapping_add(arity, 1),
+                allowed,
+                post.table,
+                budget,
+                inout receipts
+            );
+            if real == VERIFIED {
+                return Report { status: WEAK_CALLEE, start: call, end: call_end };
+            }
+            return Report { status: real, start: post.start, end: post.end };
+        }
+        if status != VERIFIED {
+            return Report { status: status, start: post.start, end: post.end };
+        }
+    }
+    unlocated(VERIFIED)
+}
