@@ -852,6 +852,87 @@ fn wasm_diff(a: &WasmRun, b: &WasmRun) -> Vec<&'static str> {
     diff
 }
 
+// The default Wasm backend emits trapping components for these lexical-region
+// programs. Use the Rust evaluator as the runtime reference for this set.
+const WASM_REGION_EVALUATOR_CASES: &[(&str, Option<&str>)] = &[
+    ("tests/fixtures/regions/accounting.ves", None),
+    ("tests/fixtures/regions/aggregates.ves", None),
+    ("tests/fixtures/regions/commit_reclaim.ves", None),
+    (
+        "tests/fixtures/regions/fault_bound.ves",
+        Some("vesper: region bound exhausted:"),
+    ),
+    (
+        "tests/fixtures/regions/fault_stale.ves",
+        Some("vesper: region handle is stale"),
+    ),
+    ("tests/fixtures/regions/linear_take.ves", None),
+    ("tests/fixtures/regions/nested_functions.ves", None),
+    ("tests/fixtures/regions/recursion.ves", None),
+    (
+        "tests/fixtures/verified_codegen/region_exhausted.ves",
+        Some("vesper: region bound exhausted:"),
+    ),
+    ("tests/fixtures/verified_codegen/region_fail.ves", None),
+    ("tests/fixtures/verified_codegen/regions.ves", None),
+    ("tests/fixtures/verified_codegen/syntax_pages.ves", None),
+];
+
+fn check_wasm_region_execution(
+    default: &Path,
+    input: &Path,
+    result: &WasmRun,
+    fault: Option<&str>,
+    tag: &str,
+) {
+    assert!(result.output.status.success(), "{tag}: {:?}", result.output);
+    let evaluator = Command::new(default)
+        .arg("run")
+        .arg(input)
+        .output()
+        .unwrap();
+    let wasmtime = std::env::var_os("WASMTIME_BIN").unwrap_or_else(|| "wasmtime".into());
+    let bytes = result
+        .written
+        .as_ref()
+        .expect("region component was not written");
+    std::fs::write(&result.out, bytes).unwrap();
+    let run = Command::new(wasmtime)
+        .args(["run", "--invoke", "main()"])
+        .arg(&result.out)
+        .output();
+    std::fs::remove_file(&result.out).unwrap();
+    let run =
+        run.expect("Wasmtime is required for region parity. Set WASMTIME_BIN or add it to PATH.");
+    if let Some(fault) = fault {
+        let diagnostic = String::from_utf8_lossy(&evaluator.stderr);
+        assert!(
+            !evaluator.status.success() && diagnostic.starts_with(fault),
+            "{tag}: {evaluator:?}"
+        );
+        let trap = String::from_utf8_lossy(&run.stderr);
+        assert!(
+            !run.status.success() && trap.contains("wasm `unreachable` instruction executed"),
+            "{tag}: {run:?}"
+        );
+        assert_eq!(run.stdout, evaluator.stdout, "{tag}: output before fault");
+    } else {
+        assert!(evaluator.status.success(), "{tag}: {evaluator:?}");
+        assert!(
+            run.status.success() && run.stderr.is_empty(),
+            "{tag}: {run:?}"
+        );
+        let expected = String::from_utf8_lossy(&evaluator.stdout);
+        // Wasmtime prints WAVE records without the Vesper constructor name.
+        let expected = expected.replace("Point { x: 11, y: 2 }", "{x: 11, y: 2}");
+        assert_eq!(
+            String::from_utf8_lossy(&run.stdout).trim_end(),
+            expected.trim_end(),
+            "{tag}"
+        );
+    }
+}
+
 /// `vesper build --target wasm32-wasip2` (#1895): the Vesper driver encodes
 /// the checked world through the session, builds the component with
 /// @vesper/wasm-backend and @vesper/wit-component and writes it itself.
@@ -862,10 +943,11 @@ fn wasm_diff(a: &WasmRun, b: &WasmRun) -> Vec<&'static str> {
 ///   component) with itself on the Rust pass (`VESPER_HYBRID_DRIVER_WASM=0`,
 ///   the `wasm` swap inside `wasm_backend::compile`), which is what the
 ///   driver replaces;
-/// - against the default compiler, the only differences are the two the
+/// - against the default compiler, the allowed differences are the two the
 ///   wasm swap already has: programs the port lowers and Rust refuses
 ///   (loops, wide integers; tests/self_host_wasm_backend.rs runs them) and
-///   the optimizer's accepted equal-cost ties.
+///   the optimizer's accepted equal-cost ties. Selected region components
+///   also check execution against the Rust evaluator.
 #[test]
 fn wasm_build_matches_the_rust_pass() {
     let root = repository();
@@ -910,6 +992,7 @@ fn wasm_build_matches_the_rust_pass() {
         files.push(path);
     }
     let (mut runs, mut built, mut in_vesper, mut extensions, mut ties) = (0, 0, 0, 0, 0);
+    let mut region_runs = 0;
     let (mut rust_time, mut vesper_time) = (Duration::ZERO, Duration::ZERO);
     let mut mismatches = vec![];
     for (i, input) in files.iter().enumerate() {
@@ -988,6 +1071,16 @@ fn wasm_build_matches_the_rust_pass() {
                 ));
             }
             let diff = wasm_diff(&d, &v);
+            if let Some(&(_, fault)) = WASM_REGION_EVALUATOR_CASES
+                .iter()
+                .find(|&&(path, _)| path == relative)
+            {
+                check_wasm_region_execution(&default, input, &v, fault, &tag);
+                region_runs += 1;
+                if diff == ["component bytes"] {
+                    continue;
+                }
+            }
             if diff.is_empty() {
                 continue;
             }
@@ -1015,7 +1108,7 @@ fn wasm_build_matches_the_rust_pass() {
     let _ = std::fs::remove_dir_all(&scratch);
     eprintln!(
         "wasm build differential: {} programs, {runs} runs, {built} components, {in_vesper} built in the Vesper driver; \
-         vs default: {extensions} port extensions, {ties} optimizer ties; \
+         vs default: {extensions} port extensions, {ties} optimizer ties, {region_runs} region executions checked against the evaluator; \
          Rust pass {:.2} s, Vesper driver {:.2} s ({:.3}x); {} differ",
         files.len(),
         rust_time.as_secs_f64(),
