@@ -4987,6 +4987,123 @@ fn vesper_exit_drops_match() {
 /// settings, both comparisons of a JIT-running host.
 const MIN_EXIT_DROPS_EMITTED: u64 = 14;
 
+/// Exits and failures of a function with sequence drop slots that returns
+/// a small enum's words (fmt `capture`, #4077): each `return` and each
+/// `fail` frees every slot before the words go back (`exit_to`'s
+/// `seq_drop_exit`, then `enum_words`; `fail_exit`'s drops).
+const FAIL_EXIT_DROPS: &str = "
+enum Sign {
+    Neg,
+    Zero,
+    Pos(u8),
+}
+fn fresh(n: u64) -> ChunkSeq[u64] {
+    // Recursive, so the optimizer keeps the calls to it.
+    if n > 1000 {
+        return fresh(wrapping_sub(n, 1000));
+    }
+    let mut s: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    s.push(n);
+    s
+}
+fn quiet(n: u64) -> Option[u64] {
+    let s = fresh(n);
+    let t = fresh(wrapping_add(n, 1));
+    if n > 5 {
+        return Option::Some(wrapping_add(s.len(), t.len()));
+    }
+    if n == 0 {
+        return Option::None;
+    }
+    Option::Some(s.len())
+}
+fn probe(n: u64) -> Option[u64] eff [Fail[u64]] {
+    let s = fresh(n);
+    if n > 50 {
+        Fail::raise(n);
+    }
+    if n > 5 {
+        return Option::Some(s.len());
+    }
+    let t = fresh(wrapping_add(n, 1));
+    if n == 0 {
+        return Option::None;
+    }
+    Option::Some(wrapping_add(s.len(), t.len()))
+}
+fn settle(n: u64) -> Sign eff [Fail[u64]] {
+    let s = fresh(n);
+    let t = fresh(wrapping_add(n, 2));
+    if n > 90 {
+        Fail::raise(wrapping_add(n, s.len()));
+    }
+    if n > 40 {
+        return Sign::Neg;
+    }
+    if n > 20 {
+        return Sign::Pos(wrapping_u8(wrapping_add(t.len(), s.len())));
+    }
+    Sign::Zero
+}
+fn score(n: u64) -> u64 {
+    handle Fail[u64] in {
+        let a = match probe(n) {
+            Option::Some(v) => v,
+            Option::None => 7,
+        };
+        let b = match settle(n) {
+            Sign::Neg => 11,
+            Sign::Zero => 12,
+            Sign::Pos(x) => widen_u64(x),
+        };
+        let c = match quiet(n) {
+            Option::Some(v) => v,
+            Option::None => 13,
+        };
+        wrapping_add(wrapping_add(a, b), c)
+    } with {
+        return value => value,
+        raise(error, resume) => wrapping_add(error, 1000),
+    }
+}
+fn main() -> i64 {
+    wrapping_i64(score(0) ^ score(3) ^ score(8) ^ score(25) ^ score(45) ^ score(60) ^ score(95))
+}
+";
+
+#[test]
+fn vesper_fail_exit_drops_match() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(FAIL_EXIT_DROPS);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        let before = EMITTED_HERE.with(std::cell::Cell::get);
+        let total = both("fail_exit_drops", &checked.world, true);
+        let emitted = EMITTED_HERE.with(std::cell::Cell::get) - before;
+        eprintln!(
+            "fail_exit_drops: {}; {emitted} functions emitted from Vesper",
+            total.summary()
+        );
+        let ran = if cross() { 0 } else { 2 };
+        assert_eq!((total.worlds, total.ran), (2, ran), "{}", total.summary());
+        let min_emitted = if cross() {
+            MIN_FAIL_EXIT_DROPS_EMITTED / 2
+        } else {
+            MIN_FAIL_EXIT_DROPS_EMITTED
+        };
+        assert!(
+            emitted >= min_emitted,
+            "only {emitted} fail-exit drop functions came from Vesper (expected {min_emitted})"
+        );
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
+
+/// `FAIL_EXIT_DROPS`' functions emitted from Vesper on this test's thread,
+/// both settings, both comparisons of a JIT-running host.
+const MIN_FAIL_EXIT_DROPS_EMITTED: u64 = 18;
+
 /// `sink` sequence parameters as drop slots (#2909, the hybrid doc
 /// module's `divergent`): the parameter's variable is the slot, freed at
 /// each return unless a move out left it empty.
