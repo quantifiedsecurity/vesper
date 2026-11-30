@@ -96,6 +96,38 @@ fn decoder_scalar(kind: u64) -> (String, String) {
     }
 }
 
+fn append_packed_decoder(
+    inout source: ChunkSeq[u8],
+    field: RecordFieldLayout,
+    in name: Slice[u8],
+    limit: u64
+) -> bool {
+    let (kind, value) = decoder_scalar(field.field.kind);
+    kind.len() != 0
+        && append(
+            inout source,
+            in "                if key.wire_type != LENGTH_WIRE_TYPE { return Option::None; }\n                let segment = match read_delimited(in bytes, key.next, max_bytes, false) { Option::Some(value) => value, Option::None => return Option::None };\n                if segment.start == segment.end { return Option::None; }\n                let payload = bytes[segment.start..segment.end];\n                let mut cursor: u64 = 0;\n                while cursor < payload.len() {\n                    let item = match read_scalar(ScalarKind::"
+                .as_bytes(),
+            limit
+        )
+        && append(inout source, in kind.as_bytes(), limit)
+        && append(
+            inout source,
+            in ", in payload, cursor) { Option::Some(value) => value, Option::None => return Option::None };\n                    record.field_"
+                .as_bytes(),
+            limit
+        )
+        && append(inout source, in name, limit)
+        && append(inout source, in ".push(".as_bytes(), limit)
+        && append(inout source, in value.as_bytes(), limit)
+        && append(
+            inout source,
+            in ");\n                    cursor = item.next;\n                }\n                offset = segment.end;\n            },\n"
+                .as_bytes(),
+            limit
+        )
+}
+
 fn append_decode_case(
     inout source: ChunkSeq[u8],
     in descriptors: Slice[u8],
@@ -110,6 +142,15 @@ fn append_decode_case(
         || !append(inout source, in " => {\n".as_bytes(), limit)
     {
         return false;
+    }
+    let name = field.field.name;
+    if field.field.cardinality == DescriptorCardinality::RepeatedElements {
+        return append_packed_decoder(
+            inout source,
+            field,
+            in descriptors[name.start..name.end],
+            limit
+        );
     }
     match field.message {
         Option::Some(child) => {
@@ -156,7 +197,6 @@ fn append_decode_case(
             }
         },
     }
-    let name = field.field.name;
     append(inout source, in "                record.field_".as_bytes(), limit)
         && append(inout source, in descriptors[name.start..name.end], limit)
         && append(inout source, in " = Option::Some(value);\n            },\n".as_bytes(), limit)
@@ -250,6 +290,7 @@ fn append_decoders(
     inout source: ChunkSeq[u8],
     in descriptors: Slice[u8],
     in layout: DescriptorRecordLayout,
+    has_packed: bool,
     max_output_bytes: u64
 ) -> bool {
     let mut first: u64 = 0;
@@ -270,8 +311,17 @@ fn append_decoders(
             let name = field.field.name;
             if !append(inout source, in "        field_".as_bytes(), max_output_bytes)
                 || !append(inout source, in descriptors[name.start..name.end], max_output_bytes)
-                || !append(inout source, in ": Option::None,\n".as_bytes(), max_output_bytes)
             {
+                return false;
+            }
+            if field.field.cardinality == DescriptorCardinality::RepeatedElements {
+                if !append(inout source, in ": ChunkSeq::new[".as_bytes(), max_output_bytes)
+                    || !append_type(inout source, in layout.graph, field, max_output_bytes)
+                    || !append(inout source, in "](),\n".as_bytes(), max_output_bytes)
+                {
+                    return false;
+                }
+            } else if !append(inout source, in ": Option::None,\n".as_bytes(), max_output_bytes) {
                 return false;
             }
             end = wrapping_add(end, 1);
@@ -312,14 +362,18 @@ fn append_decoders(
                 Option::None => return false,
             };
             let name = field.field.name;
+            let (prefix, suffix) = if has_packed {
+                (
+                    "    if !descriptor_field_present(in record.field_",
+                    ") { return Option::None; }\n"
+                )
+            } else {
+                ("    if record.field_", " == Option::None { return Option::None; }\n")
+            };
             if field.field.cardinality == DescriptorCardinality::SingularRequired
-                && (!append(inout source, in "    if record.field_".as_bytes(), max_output_bytes)
+                && (!append(inout source, in prefix.as_bytes(), max_output_bytes)
                     || !append(inout source, in descriptors[name.start..name.end], max_output_bytes)
-                    || !append(
-                        inout source,
-                        in " == Option::None { return Option::None; }\n".as_bytes(),
-                        max_output_bytes
-                    ))
+                    || !append(inout source, in suffix.as_bytes(), max_output_bytes))
             {
                 return false;
             }
@@ -332,10 +386,9 @@ fn append_decoders(
     true
 }
 
-// Emit copy record declarations for the explicit-presence profile's
-// singular primitive and inline message fields. The schema must be closed
-// over its message references. Layouts requiring boxing, oneofs, sequences,
-// enum resolution or region-backed strings and bytes are rejected.
+// Emit records for singular primitives, inline messages, and packed scalars.
+// Layouts requiring boxing, oneofs, repeated messages, enum resolution, or
+// region-backed strings and bytes are rejected.
 pub fn emit_descriptor_records(
     in descriptors: Slice[u8],
     descriptor_limits: DescriptorLimits,
@@ -352,19 +405,34 @@ pub fn emit_descriptor_records(
         Option::Some(value) => value,
         Option::None => return Option::None,
     };
-    records_for_layout(in descriptors, in layout, max_output_bytes)
+    records_for_layout(in descriptors, in layout, has_repeated_fields(in layout), max_output_bytes)
+}
+
+fn has_repeated_fields(in layout: DescriptorRecordLayout) -> bool {
+    for field in layout.fields.as_slice() {
+        if field.field.cardinality == DescriptorCardinality::RepeatedElements {
+            return true;
+        }
+    }
+    false
 }
 
 fn records_for_layout(
     in descriptors: Slice[u8],
     in layout: DescriptorRecordLayout,
+    has_packed: bool,
     max_output_bytes: u64
 ) -> Option[ChunkSeq[u8]] {
     let mut source = ChunkSeq::new[u8]();
     let mut field_index: u64 = 0;
+    let keyword = if has_packed {
+        "pub struct "
+    } else {
+        "pub copy struct "
+    };
     for ordinal in 0..layout.graph.messages.len() {
         let id = wrapping_u32(ordinal);
-        if !append(inout source, in "pub copy struct ".as_bytes(), max_output_bytes)
+        if !append(inout source, in keyword.as_bytes(), max_output_bytes)
             || !append_name(inout source, in layout.graph, id, max_output_bytes)
             || !append(inout source, in " {\n".as_bytes(), max_output_bytes)
         {
@@ -379,11 +447,13 @@ fn records_for_layout(
                 break;
             }
             let name = field.field.name;
-            if field.field.cardinality == DescriptorCardinality::RepeatedElements
+            let repeated = field.field.cardinality == DescriptorCardinality::RepeatedElements;
+            let container = if repeated { ": ChunkSeq[" } else { ": Option[" };
+            if (repeated && field.message != Option::None)
                 || field.field.oneof_index != Option::None
                 || !append(inout source, in "    pub field_".as_bytes(), max_output_bytes)
                 || !append(inout source, in descriptors[name.start..name.end], max_output_bytes)
-                || !append(inout source, in ": Option[".as_bytes(), max_output_bytes)
+                || !append(inout source, in container.as_bytes(), max_output_bytes)
                 || !append_type(inout source, in layout.graph, field, max_output_bytes)
                 || !append(inout source, in "],\n".as_bytes(), max_output_bytes)
             {
@@ -417,6 +487,38 @@ fn scalar_arguments(kind: u64) -> Str {
     }
 }
 
+fn append_packed_field_encoder(
+    inout source: ChunkSeq[u8],
+    in name: Slice[u8],
+    in number: Slice[u8],
+    in arguments: Str,
+    limit: u64
+) -> bool {
+    arguments.len() != 0
+        && append(inout source, in "    {\n        let values = record.field_".as_bytes(), limit)
+        && append(inout source, in name, limit)
+        && append(
+            inout source,
+            in ".as_slice();\n        if values.len() != 0 {\n            let remaining = wrapping_sub(max_bytes, output.len());\n            let mut packed = ChunkSeq::new[u8]();\n            for value in values {\n                let item = match write_scalar("
+                .as_bytes(),
+            limit
+        )
+        && append(inout source, in arguments.as_bytes(), limit)
+        && append(
+            inout source,
+            in ") { Option::Some(value) => value, Option::None => return Option::None };\n                if item.len() > wrapping_sub(remaining, packed.len()) { return Option::None; }\n                packed.extend(in item.as_slice());\n            }\n            let field = match write_field("
+                .as_bytes(),
+            limit
+        )
+        && append(inout source, in number, limit)
+        && append(
+            inout source,
+            in ", in packed.as_slice(), remaining, false) { Option::Some(value) => value, Option::None => return Option::None };\n            output.extend(in field.as_slice());\n        }\n    };\n"
+                .as_bytes(),
+            limit
+        )
+}
+
 fn append_field_encoder(
     inout source: ChunkSeq[u8],
     in descriptors: Slice[u8],
@@ -427,6 +529,15 @@ fn append_field_encoder(
     let name = field.field.name;
     let mut number = ChunkSeq::new[u8]();
     emit_decimal(inout number, field.field.number);
+    if field.field.cardinality == DescriptorCardinality::RepeatedElements {
+        return append_packed_field_encoder(
+            inout source,
+            in descriptors[name.start..name.end],
+            in number.as_slice(),
+            in scalar_arguments(field.field.kind),
+            limit
+        );
+    }
     let absent = if field.field.cardinality == DescriptorCardinality::SingularRequired {
         "return Option::None"
     } else {
@@ -490,8 +601,8 @@ fn append_field_encoder(
     append(inout source, in "        },\n    }\n".as_bytes(), limit)
 }
 
-// Emit the declarations and bounded canonical encoders for the same
-// singular subset. Ordering comparisons have a separate generation budget.
+// Emit the declarations and bounded canonical encoders for the same subset.
+// Ordering comparisons have a separate generation budget.
 pub fn emit_descriptor_encoders(
     in descriptors: Slice[u8],
     descriptor_limits: DescriptorLimits,
@@ -556,7 +667,13 @@ fn emit_descriptor_module(
         Option::Some(value) => value,
         Option::None => return Option::None,
     };
-    let records = match records_for_layout(in descriptors, in layout, max_output_bytes) {
+    let has_packed = has_repeated_fields(in layout);
+    let records = match records_for_layout(
+        in descriptors,
+        in layout,
+        has_packed,
+        max_output_bytes
+    ) {
         Option::Some(value) => value,
         Option::None => return Option::None,
     };
@@ -570,7 +687,22 @@ fn emit_descriptor_module(
     };
     let mut source = ChunkSeq::new[u8]();
     if !append(inout source, in imports.as_bytes(), max_output_bytes)
+        || (has_packed
+            && mode != CodecOutput::DescriptorDecoder
+            && !append(
+                inout source,
+                in "use @vesper-codegen/core::proto_scalar_codec::{write_scalar};\n\n".as_bytes(),
+                max_output_bytes
+            ))
         || !append(inout source, in records.as_slice(), max_output_bytes)
+        || (has_packed
+            && mode != CodecOutput::DescriptorEncoder
+            && !append(
+                inout source,
+                in "\nfn descriptor_field_present[T](in field: Option[T]) -> bool {\n    match field {\n        Option::Some(_) => true,\n        Option::None => false,\n    }\n}\n"
+                    .as_bytes(),
+                max_output_bytes
+            ))
         || (mode != CodecOutput::DescriptorDecoder
             && !append_encoders(
                 inout source,
@@ -580,7 +712,13 @@ fn emit_descriptor_module(
                 max_output_bytes
             ))
         || (mode != CodecOutput::DescriptorEncoder
-            && !append_decoders(inout source, in descriptors, in layout, max_output_bytes))
+            && !append_decoders(
+                inout source,
+                in descriptors,
+                in layout,
+                has_packed,
+                max_output_bytes
+            ))
     {
         return Option::None;
     }
@@ -801,9 +939,35 @@ test {
                 == Option::None
     }
 
-    fn test_rejects_boxed_and_repeated_layouts() -> bool {
+    fn test_emits_typed_packed_child_and_required_presence_check() -> bool {
+        let descriptor = "\x0a\x37\x22\x1d\x0a\x04\x52\x6f\x6f\x74\x12\x15\x0a\x05\x63\x68\x69\x6c\x64\x18\x01\x20\x02\x28\x0b\x32\x06\x2e\x43\x68\x69\x6c\x64\x22\x16\x0a\x05\x43\x68\x69\x6c\x64\x12\x0d\x0a\x05\x69\x74\x65\x6d\x73\x18\x01\x20\x03\x28\x11";
+        let source = match emit_descriptor_codec(
+            in descriptor.as_bytes(),
+            limits(),
+            2,
+            8,
+            2,
+            8192
+        ) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let bytes = source.as_slice();
+        contains_decoder_text(in bytes, in "pub field_items: ChunkSeq[i32]".as_bytes())
+            && contains_decoder_text(in bytes, in "write_scalar(ScalarKind::S32".as_bytes())
+            && contains_decoder_text(
+                in bytes,
+                in "record.field_items.push(wrapping_i32(item.value))".as_bytes()
+            )
+            && contains_decoder_text(
+                in bytes,
+                in "descriptor_field_present(in record.field_child)".as_bytes()
+            )
+    }
+
+    fn test_rejects_boxed_and_repeated_string_layouts() -> bool {
         let recursive = "\x0a\x23\x12\x01\x70\x22\x1e\x0a\x04\x52\x6f\x6f\x74\x12\x16\x0a\x05\x63\x68\x69\x6c\x64\x18\x01\x20\x01\x28\x0b\x32\x07\x2e\x70\x2e\x52\x6f\x6f\x74";
-        let repeated = "\x0a\x1a\x12\x01\x70\x22\x15\x0a\x04\x52\x6f\x6f\x74\x12\x0d\x0a\x05\x69\x74\x65\x6d\x73\x18\x01\x20\x03\x28\x05";
+        let repeated = "\x0a\x1a\x12\x01\x70\x22\x15\x0a\x04\x52\x6f\x6f\x74\x12\x0d\x0a\x05\x69\x74\x65\x6d\x73\x18\x01\x20\x03\x28\x09";
         emit_descriptor_records(in recursive.as_bytes(), limits(), 4, 16, 256) == Option::None
             && emit_descriptor_records(in repeated.as_bytes(), limits(), 4, 16, 256) == Option::None
     }
