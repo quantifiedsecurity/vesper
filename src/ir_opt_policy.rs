@@ -263,17 +263,27 @@ pub fn optimize_with_stats(world: &World, program: &mut ir::Program) -> Result<S
     ir::thread_tokens(&mut rest);
     stats.tokens_micros = clock.elapsed().as_micros();
     let clock = std::time::Instant::now();
-    let mut parts = split(rest, workers());
+    let diagnostics = if let Some(validator) = crate::ir_check::installed_validator() {
+        // Swap-in validators require the program container.
+        let mut parts = split(std::mem::take(&mut rest), workers());
+        let diagnostics = in_parallel(&mut parts, |p| (validator.validate)(world, p));
+        for mut p in parts {
+            rest.functions.append(&mut p.functions);
+        }
+        diagnostics
+    } else {
+        let functions: Vec<_> = rest.functions.values().collect();
+        let mut parts = borrowed_parts(&functions, workers());
+        in_parallel(&mut parts, |part| {
+            crate::ir_check::rust_validate_functions(world, part.iter().copied())
+        })
+    };
     let mut seen = BTreeSet::new();
-    let errors: Vec<_> = in_parallel(&mut parts, |p| crate::ir_check::validate(world, p))
+    let errors: Vec<_> = diagnostics
         .into_iter()
         .flatten()
         .filter(|d| seen.insert((d.code.clone(), d.span.start, d.span.end, d.message.clone())))
         .collect();
-    let mut rest = ir::Program::default();
-    for mut p in parts {
-        rest.functions.append(&mut p.functions);
-    }
     stats.validate_micros = clock.elapsed().as_micros();
     if !errors.is_empty() {
         return Err(format!("{VALIDATION_ERROR}{errors:?}"));
@@ -296,27 +306,52 @@ fn workers() -> usize {
     })
 }
 
-/// Splits a program into at most `n` parts of contiguous names with about
-/// the same number of instructions each.
-fn split(program: ir::Program, n: usize) -> Vec<ir::Program> {
-    let weight = |f: &FunctionIr| {
-        1 + f
-            .blocks
-            .iter()
-            .map(|b| 1 + b.instructions.len())
-            .sum::<usize>()
-    };
-    let total: usize = program.functions.values().map(weight).sum();
+fn function_weight(f: &FunctionIr) -> usize {
+    1 + f
+        .blocks
+        .iter()
+        .map(|b| 1 + b.instructions.len())
+        .sum::<usize>()
+}
+
+/// Part boundaries preserve name order and balance work by instruction count.
+fn part_starts<'a>(
+    functions: impl Iterator<Item = &'a FunctionIr> + Clone,
+    n: usize,
+) -> Vec<usize> {
+    let total: usize = functions.clone().map(function_weight).sum();
     let share = total.div_ceil(n.max(1)).max(1);
-    let mut parts = vec![ir::Program::default()];
+    let mut starts = vec![0];
     let mut filled = 0;
-    for (name, f) in program.functions {
-        let w = weight(&f);
-        if filled >= share && parts.len() < n {
-            parts.push(ir::Program::default());
+    for (index, f) in functions.enumerate() {
+        if filled >= share && starts.len() < n {
+            starts.push(index);
             filled = 0;
         }
-        filled += w;
+        filled += function_weight(f);
+    }
+    starts
+}
+
+fn borrowed_parts<'a, 'f>(functions: &'a [&'f FunctionIr], n: usize) -> Vec<&'a [&'f FunctionIr]> {
+    let mut boundaries = part_starts(functions.iter().copied(), n);
+    boundaries.push(functions.len());
+    boundaries
+        .windows(2)
+        .map(|range| &functions[range[0]..range[1]])
+        .collect()
+}
+
+fn split(program: ir::Program, n: usize) -> Vec<ir::Program> {
+    let mut starts = part_starts(program.functions.values(), n)
+        .into_iter()
+        .skip(1)
+        .peekable();
+    let mut parts = vec![ir::Program::default()];
+    for (index, (name, f)) in program.functions.into_iter().enumerate() {
+        if starts.next_if_eq(&index).is_some() {
+            parts.push(ir::Program::default());
+        }
         parts
             .last_mut()
             .expect("one part")
@@ -332,10 +367,7 @@ const WORKER_STACK_BYTES: usize = 64 << 20;
 
 /// Runs `job` on every part, on scoped threads when there is more than one,
 /// and returns the results in part order.
-fn in_parallel<T: Send>(
-    parts: &mut [ir::Program],
-    job: impl Fn(&mut ir::Program) -> T + Sync,
-) -> Vec<T> {
+fn in_parallel<P: Send, T: Send>(parts: &mut [P], job: impl Fn(&mut P) -> T + Sync) -> Vec<T> {
     if parts.len() <= 1 {
         return parts.iter_mut().map(&job).collect();
     }

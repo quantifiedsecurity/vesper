@@ -235,8 +235,19 @@ pub fn install_ir_check(table: IrCheckTable) -> Result<(), IrCheckTable> {
 
 /// [`validate`] by the Rust IR check, whatever table is installed.
 pub fn rust_validate(world: &World, program: &ir::Program) -> Vec<Diagnostic> {
-    let mut diagnostics = evidence(program);
-    for f in program.functions.values() {
+    rust_validate_functions(world, program.functions.values())
+}
+
+pub(crate) fn installed_validator() -> Option<IrCheckTable> {
+    IR_CHECK_TABLE.get().copied()
+}
+
+pub(crate) fn rust_validate_functions<'a>(
+    world: &World,
+    functions: impl Iterator<Item = &'a FunctionIr> + Clone,
+) -> Vec<Diagnostic> {
+    let mut diagnostics = function_evidence(functions.clone());
+    for f in functions {
         let mut checker = Flow {
             world,
             bounds: &f.bounds,
@@ -287,8 +298,12 @@ impl TokenDefinitions {
 /// supplied to each successor's token phi; no token from a sibling path can be
 /// used as if it were the current state.
 pub fn evidence(program: &ir::Program) -> Vec<Diagnostic> {
+    function_evidence(program.functions.values())
+}
+
+fn function_evidence<'a>(functions: impl Iterator<Item = &'a FunctionIr>) -> Vec<Diagnostic> {
     let mut errors = vec![];
-    for f in program.functions.values() {
+    for f in functions {
         let mut definitions = TokenDefinitions::default();
         let mut matched = vec![Some(0); f.blocks.len()];
         let mut outgoing = Vec::with_capacity(f.blocks.len());
