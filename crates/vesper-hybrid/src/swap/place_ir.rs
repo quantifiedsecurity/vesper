@@ -5,6 +5,7 @@
 // run their pass and then this round trip; this file fills `lower`.
 
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use vesper::ast::FloatLiteralPayload;
 
 #[rustfmt::skip]
 #[allow(clippy::all)]
@@ -76,7 +77,7 @@ pub(crate) fn driver_ir_lower_input(world: &vesper::check::World) -> Option<Vec<
     }
     tail.push(floats.len() as u64);
     for bits in floats {
-        let json = serde_json::to_string(&f64::from_bits(bits)).ok()?;
+        let json = serde_json::to_string(&FloatLiteralPayload(f64::from_bits(bits))).ok()?;
         tail.extend([bits, enc.name(&json)]);
     }
     let world_words = enc.world(world);

@@ -622,12 +622,22 @@ pub enum Literal {
     ByteString(Vec<u8>),
 }
 
+/// Serializes the payload of `Literal::Float` without the variant wrapper.
+/// JSON sidecars use this to supply the payload to other IR emitters.
+#[derive(Serialize)]
+#[serde(transparent)]
+pub struct FloatLiteralPayload(#[serde(serialize_with = "float_literal_serde::serialize")] pub f64);
+
 mod float_literal_serde {
     use serde::{Deserialize, Deserializer, Serializer, de::Error};
 
+    const HEX_PREFIX: &str = "0x";
+    const HEX_RADIX: u32 = 16;
+    const HEX_DIGITS: usize = (u64::BITS / HEX_RADIX.ilog2()) as usize;
+
     pub(super) fn serialize<S: Serializer>(value: &f64, serializer: S) -> Result<S::Ok, S::Error> {
         if serializer.is_human_readable() && !value.is_finite() {
-            serializer.serialize_str(&format!("0x{:016x}", value.to_bits()))
+            serializer.serialize_str(&format!("{HEX_PREFIX}{:0HEX_DIGITS$x}", value.to_bits()))
         } else {
             serializer.serialize_f64(*value)
         }
@@ -647,9 +657,9 @@ mod float_literal_serde {
             Float::Number(number) => Ok(number),
             Float::Bits(encoded) => {
                 let bits = encoded
-                    .strip_prefix("0x")
-                    .filter(|hex| hex.len() == (u64::BITS / 4) as usize)
-                    .and_then(|hex| u64::from_str_radix(hex, 16).ok())
+                    .strip_prefix(HEX_PREFIX)
+                    .filter(|hex| hex.len() == HEX_DIGITS)
+                    .and_then(|hex| u64::from_str_radix(hex, HEX_RADIX).ok())
                     .ok_or_else(|| D::Error::custom("invalid floating-point bit pattern"))?;
                 Ok(f64::from_bits(bits))
             }

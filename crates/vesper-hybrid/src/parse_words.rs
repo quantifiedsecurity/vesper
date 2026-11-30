@@ -572,8 +572,8 @@ impl<'a> Ast<'a> {
             8 => ExprKind::Index(self.boxed(a), self.boxed(b)),
             9 => ExprKind::Try(self.boxed(a)),
             10 => ExprKind::Unary(self.name(a), self.boxed(b)),
-            11 => ExprKind::Binary(self.name(a), self.boxed(b), self.boxed(c)),
-            12 => ExprKind::Assign(self.name(a), self.boxed(b), self.boxed(c)),
+            11 => ExprKind::Binary(self.name(a).into(), self.boxed(b), self.boxed(c)),
+            12 => ExprKind::Assign(self.name(a).into(), self.boxed(b), self.boxed(c)),
             13 => ExprKind::If {
                 condition: self.boxed(a),
                 then: self.boxed(b),

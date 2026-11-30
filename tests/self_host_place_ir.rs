@@ -243,7 +243,7 @@ fn json_input(program: &Program) -> Option<Vec<u8>> {
     ir_words::program_json_input(
         program,
         |e| serde_json::to_string_pretty(e).ok(),
-        |x| serde_json::to_string(&x).ok(),
+        |x| serde_json::to_string(&vesper::ast::FloatLiteralPayload(x)).ok(),
     )
 }
 
@@ -268,6 +268,41 @@ fn vesper_json_matches_rust() {
         r.bad, r.skipped, r.amount
     );
     assert_eq!(r.bad, 0);
+}
+
+#[test]
+fn vesper_json_preserves_nonfinite_bits_with_and_without_sidecars() {
+    let json = package().entry("place_ir_json", true);
+    let source = "const NOT_A_NUMBER: f64 = 0.0 / 0.0;\n\
+                  const INFINITY: f64 = -1.0 / 0.0;\n\
+                  fn main() -> (f64, f64) { (NOT_A_NUMBER, INFINITY) }";
+    let parsed = vesper::parser::parse(source);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let checked = vesper::check::check(&parsed.module);
+    assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+    let program = vesper::ir::lower(&checked);
+    let expected = serde_json::to_string_pretty(&program).unwrap();
+    assert!(expected.contains("0x7ff8000000000000"));
+    assert!(expected.contains("0xfff0000000000000"));
+    let sidecar = json_input(&program).unwrap();
+    assert_eq!(json.text(&sidecar), expected);
+    let (bare, _) = ir_words::program_only_input(&program).unwrap();
+    assert_eq!(json.text(&bare), expected);
+    let decoded: serde_json::Value = serde_json::from_str(&json.text(&bare)).unwrap();
+    let mut bits = Vec::new();
+    for block in decoded["functions"]["main"]["blocks"].as_array().unwrap() {
+        for inst in block["instructions"].as_array().unwrap() {
+            if let Some(constant) = inst["op"].get("Constant") {
+                let vesper::ast::Literal::Float(value) =
+                    serde_json::from_value(constant.clone()).unwrap()
+                else {
+                    continue;
+                };
+                bits.push(value.to_bits());
+            }
+        }
+    }
+    assert_eq!(bits, [0x7ff8_0000_0000_0000, f64::NEG_INFINITY.to_bits()]);
 }
 
 #[test]

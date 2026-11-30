@@ -6,6 +6,7 @@
 
 use super::*;
 use std::sync::atomic::Ordering::Relaxed;
+use vesper::ast::FloatLiteralPayload;
 
 /// `EmitIr`'s flag bits (`emit_*` in packages/vesper-driver-passes/src/lib.ves): run the
 /// IR optimizer; hand the Vesper driver the lowering input instead of a
@@ -135,7 +136,7 @@ impl Session {
                 if let Some(encoded) = crate::vesper_hybrid::ir_words::program_json_input(
                     &program,
                     |e| serde_json::to_string_pretty(e).ok(),
-                    |x| serde_json::to_string(&x).ok(),
+                    |x| serde_json::to_string(&FloatLiteralPayload(x)).ok(),
                 ) {
                     self.text = encoded;
                     return Ok(EMIT_IR_ENCODED);
