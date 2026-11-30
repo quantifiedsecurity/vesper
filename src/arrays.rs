@@ -96,9 +96,7 @@ pub(crate) fn scalar_constant(function: &Function) -> Option<&Literal> {
         body = tail;
     }
     match &body.kind {
-        ExprKind::Literal(
-            value @ (Literal::Int(_) | Literal::WideInt(_) | Literal::Float(_) | Literal::Bool(_)),
-        ) => Some(value),
+        ExprKind::Literal(value) => Some(value),
         _ => None,
     }
 }
@@ -296,18 +294,9 @@ pub fn lower_world(world: &mut World) {
             if !is_const_function(name) {
                 return None;
             }
-            let value =
-                ConstantEvaluator::new(world).resolve(ConstantValue::new(f.body.as_ref()?), 0)?;
-            let ExprKind::Literal(
-                literal @ (Literal::Int(_)
-                | Literal::WideInt(_)
-                | Literal::Float(_)
-                | Literal::Bool(_)),
-            ) = &value.expr.kind
-            else {
-                return None;
-            };
-            Some((name.clone(), literal.clone()))
+            let literal =
+                ConstantEvaluator::new(world).literal(ConstantValue::new(f.body.as_ref()?), 0)?;
+            Some((name.clone(), literal))
         })
         .collect::<BTreeMap<_, _>>();
     let mut functions = std::mem::take(&mut world.functions);
@@ -738,8 +727,7 @@ impl<'a> ConstantEvaluator<'a> {
                     base.child(&fields.iter().find(|(name, _)| name == field)?.1)
                 }
                 ExprKind::Index(base, index) => {
-                    let index = self.resolve(value.child(index), depth)?;
-                    let ExprKind::Literal(Literal::Int(index)) = index.expr.kind else {
+                    let Literal::Int(index) = self.literal(value.child(index), depth)? else {
                         return None;
                     };
                     let base = self.resolve(value.child(base), depth)?;
@@ -750,6 +738,32 @@ impl<'a> ConstantEvaluator<'a> {
                 }
                 _ => return Some(value),
             };
+        }
+    }
+
+    fn literal(&mut self, value: ConstantValue<'a>, depth: usize) -> Option<Literal> {
+        let value = self.resolve(value, depth)?;
+        let next = depth + 1;
+        match &value.expr.kind {
+            ExprKind::Literal(literal) => Some(literal.clone()),
+            ExprKind::Unary(op, operand) => {
+                let ty = type_at(&self.world.types, operand)?;
+                let literal = self.literal(value.child(operand), next)?;
+                crate::runtime::constant_operation(op, (literal, ty), None)
+            }
+            ExprKind::Binary(op, left, right) => {
+                let left_ty = type_at(&self.world.types, left)?;
+                let lhs = self.literal(value.child(left), next)?;
+                if (op == "&&" && lhs == Literal::Bool(false))
+                    || (op == "||" && lhs == Literal::Bool(true))
+                {
+                    return Some(lhs);
+                }
+                let right_ty = type_at(&self.world.types, right)?;
+                let rhs = self.literal(value.child(right), next)?;
+                crate::runtime::constant_operation(op, (lhs, left_ty), Some((rhs, right_ty)))
+            }
+            _ => None,
         }
     }
 
@@ -856,8 +870,11 @@ impl<'a> ConstantEvaluator<'a> {
                 write_tag(layout, out, at, tag);
                 Ok(true)
             }
-            ExprKind::Literal(_) | ExprKind::Unary(..) => {
-                let Some(bits) = scalar_bits(value.expr, &layout.ty) else {
+            ExprKind::Literal(_) | ExprKind::Unary(..) | ExprKind::Binary(..) => {
+                let Some(bits) = self
+                    .literal(value, depth)
+                    .and_then(|literal| scalar_bits(&literal, &layout.ty))
+                else {
                     return Ok(false);
                 };
                 let size = layout.size as usize;
@@ -883,26 +900,15 @@ fn write_tag(layout: &Layout, out: &mut [u8], at: usize, tag: usize) {
 }
 
 /// Integers are sign- or zero-extended, floats retain their declared width.
-fn scalar_bits(e: &Expr, ty: &Type) -> Option<u128> {
-    let (negative, literal) = match &e.kind {
-        ExprKind::Literal(l) => (false, l),
-        ExprKind::Unary(op, v) if op == "-" => match &v.kind {
-            ExprKind::Literal(l) => (true, l),
-            _ => return None,
-        },
-        _ => return None,
-    };
+fn scalar_bits(literal: &Literal, ty: &Type) -> Option<u128> {
     match (literal, ty.name()) {
-        (Literal::Bool(b), "bool") if !negative => Some(u128::from(*b)),
-        (Literal::Float(x), "f64") => Some(u128::from(if negative { -*x } else { *x }.to_bits())),
-        (Literal::Float(x), "f32") => Some(u128::from(
-            (if negative { -*x } else { *x } as f32).to_bits(),
-        )),
-        (Literal::WideInt(n), "u128") if !negative => Some(*n),
+        (Literal::Bool(b), "bool") => Some(u128::from(*b)),
+        (Literal::Float(x), "f64") => Some(u128::from(x.to_bits())),
+        (Literal::Float(x), "f32") => Some(u128::from((*x as f32).to_bits())),
+        (Literal::WideInt(n), "u128") => Some(*n),
         (Literal::Int(n), name) => {
             let kind = crate::numeric::IntegerKind::from_name(name)?;
-            let n = if negative { n.checked_neg()? } else { *n };
-            kind.fits(n).then_some(n as u128)
+            kind.fits(*n).then_some(*n as u128)
         }
         _ => None,
     }

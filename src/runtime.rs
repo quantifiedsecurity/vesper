@@ -1266,19 +1266,7 @@ impl<'a> Runtime<'a> {
                 let value = get(value)?;
                 return self.exit_to(&state.function, &owner, value);
             }
-            Op::Constant(l) => match l {
-                // A 128-bit constant takes the kind of its type, so `i128`
-                // and `u128` literals keep their signedness.
-                Literal::Int(n) => match crate::numeric::IntegerKind::from_type(&instruction.ty) {
-                    Some(kind) if kind.wide() => integer_value(kind, n),
-                    _ => int_literal_value(n),
-                },
-                Literal::WideInt(n) => wide_value(crate::numeric::IntegerKind::U128, n),
-                Literal::Float(n) => Value::Float(n),
-                Literal::Bool(b) => Value::Bool(b),
-                Literal::String(s) => Value::String(s),
-                Literal::ByteString(bytes) => seq::byte_string(&bytes),
-            },
+            Op::Constant(l) => literal_value(l, &instruction.ty),
             Op::Unit => Value::Tuple(vec![]),
             Op::Read { root, path, .. } => {
                 if path.is_empty()
@@ -3771,6 +3759,54 @@ fn coerce_value(v: Value, t: &Type) -> Value {
     match value_kind(&v) {
         Some((_, n)) => integer_value(kind, kind.wrap(n)),
         None => v,
+    }
+}
+
+fn literal_value(literal: Literal, ty: &Type) -> Value {
+    match literal {
+        // A 128-bit constant takes the kind of its type, so i128 and
+        // u128 literals keep their signedness.
+        Literal::Int(n) => match crate::numeric::IntegerKind::from_type(ty) {
+            Some(kind) if kind.wide() => integer_value(kind, n),
+            _ => int_literal_value(n),
+        },
+        Literal::WideInt(n) => wide_value(crate::numeric::IntegerKind::U128, n),
+        Literal::Float(n) => Value::Float(n),
+        Literal::Bool(b) => Value::Bool(b),
+        Literal::String(s) => Value::String(s),
+        Literal::ByteString(bytes) => seq::byte_string(&bytes),
+    }
+}
+
+/// Fold a checked scalar operation using the evaluator's width and
+/// rounding rules. Nonfinite floats retain their existing IR representation.
+pub(crate) fn constant_operation(
+    op: &str,
+    left: (Literal, &Type),
+    right: Option<(Literal, &Type)>,
+) -> Option<Literal> {
+    let (literal, ty) = left;
+    let left = coerce_value(literal_value(literal, ty), ty);
+    let result = match right {
+        Some((literal, ty)) => {
+            let right = coerce_value(literal_value(literal, ty), ty);
+            binary(op, left, right)
+        }
+        None => unary(op, left),
+    }
+    .ok()?;
+    match result {
+        Value::Int(n) | Value::SInt(n, _) => Some(Literal::Int(n.into())),
+        Value::UInt(n, _) => Some(Literal::Int(n.into())),
+        Value::Wide { pattern, signed } => Some(if signed {
+            Literal::Int(pattern as i128)
+        } else {
+            Literal::int(pattern)
+        }),
+        Value::Float(n) if n.is_finite() => Some(Literal::Float(n)),
+        Value::Float32(n) if n.is_finite() => Some(Literal::Float(n.into())),
+        Value::Bool(b) => Some(Literal::Bool(b)),
+        _ => None,
     }
 }
 

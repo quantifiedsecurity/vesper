@@ -345,6 +345,32 @@ fn main() -> u64 {
 }
 
 #[test]
+fn checked_scalar_constants_fold_typed_arithmetic_and_text() {
+    let source = r#"
+const FLAT: f32 = (16_777_216.0 + 1.0) - 16_777_216.0;
+const NEGATIVE_ZERO: f32 = -0.0;
+const TOTAL: f64 = 40.5 + 1.5;
+const NUMBERS: [f64; 2] = [TOTAL, TOTAL / 2.0];
+const NAME: Str = LABEL;
+const LABEL: Str = "ok";
+fn main() -> u64 {
+    if FLAT == 0.0f32 && NEGATIVE_ZERO.to_bits() == 0x8000_0000u32
+        && NUMBERS[0] == 42.0 && NUMBERS[1] == 21.0 && NAME.len() == 2 {
+        42
+    } else {
+        0
+    }
+}
+"#;
+    let world = accepted(source).world;
+    let program = vesper::ir::lower_world(&world);
+    for name in ["FLAT", "NEGATIVE_ZERO", "TOTAL", "NUMBERS", "NAME", "LABEL"] {
+        assert!(!program.functions.contains_key(&format!("const${name}")));
+    }
+    differential("constant-scalar-values", source, 42);
+}
+
+#[test]
 fn native_constant_tables_share_storage_and_keep_mutable_copies() {
     use object::{Object, ObjectSection};
 
