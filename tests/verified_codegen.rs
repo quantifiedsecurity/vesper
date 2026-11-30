@@ -590,6 +590,41 @@ fn dynamic_tuple_indexing() {
 }
 
 #[test]
+fn pattern_and_tuple_comparisons_share_frame_scratch() {
+    let source = "\
+        fn pick(i: i64) -> i64 eff [Fail[RuntimeError]] {\n\
+            let at: i64 = match i { 7 => 0, 8 => 1, _ => 2 };\n\
+            (13, 17, 19)[at]\n\
+        }\n\
+        fn main() -> (i64, i64, i64) eff [Fail[RuntimeError]] {\n\
+            (pick(7), pick(8), pick(9))\n\
+        }";
+    let mut options = Options::new(Target::X86_64_LINUX);
+    options.optimize = false;
+    let artifact = vc::compile(&world(source), "main", &options).unwrap();
+    let rows = &artifact
+        .lir
+        .iter()
+        .find(|(name, _)| name == "pick")
+        .unwrap()
+        .1;
+    let scratch: Vec<_> = rows
+        .windows(3)
+        .filter_map(|rows| match rows {
+            [
+                vc::Lir::Const { dst, .. },
+                vc::Lir::Compare { dst: result, b, .. },
+                vc::Lir::BranchZero { cond, .. },
+            ] if dst == b && result == cond => Some((*dst, *result)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(scratch.len(), 5);
+    assert!(scratch.windows(2).all(|pair| pair[0] == pair[1]));
+    assert_eq!(differential(source), "(13, 17, 19)");
+}
+
+#[test]
 fn entry_and_target_errors() {
     let w = world("fn f(x: i64) -> i64 { x } fn main() -> i64 { f(1) }");
     assert!(matches!(

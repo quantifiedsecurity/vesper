@@ -49,6 +49,7 @@ const NO_ADT: u32 = 4294967295;
 
 // `MAX_FRAME_WORDS` and the type nesting limit of lower.rs.
 const MAX_FRAME_WORDS: u64 = 4000;
+const COMPARE_SCRATCH_WORDS: u64 = 2;
 const MAX_DEPTH: u64 = 32;
 // `machine::FIRST_FREE_LABEL`: labels below it are the shared abort exits.
 pub const FIRST_FREE_LABEL: u64 = 4;
@@ -2317,6 +2318,7 @@ pub struct Fl {
     f: Fn,
     rows: ChunkSeq[Lir],
     next_slot: u64,
+    compare_scratch: u64,
     // per value id: slot (NONE when undefined), shape, defaulted type
     vslot: ChunkSeq[u64],
     vsa: ChunkSeq[u64],
@@ -2380,6 +2382,15 @@ fn alloc(in lw: Lw, inout fl: Fl, words: u64) -> u64 eff [Fail[VErr]] {
     }
     fl.next_slot = n;
     s
+}
+
+// A comparison's constant and result are dead on both edges of its branch.
+fn compare_scratch(in lw: Lw, inout fl: Fl) -> u64 eff [Fail[VErr]] {
+    if fl.compare_scratch == NONE {
+        let slot = alloc(in lw, inout fl, COMPARE_SCRATCH_WORDS);
+        fl.compare_scratch = slot;
+    }
+    fl.compare_scratch
 }
 
 // `value_of`: the slot and shape of value `v`, given its words on first use.
@@ -2823,7 +2834,7 @@ fn bind(inout lw: Lw, inout fl: Fl, at: u64, src: u64, ty: u32, tested: bool) ef
 }
 
 fn check_word(in lw: Lw, inout fl: Fl, kind: u8, word: u64, src: u64, fail: u64) eff [Fail[VErr]] {
-    let tmp = alloc(in lw, inout fl, 2);
+    let tmp = compare_scratch(in lw, inout fl);
     push(inout fl, lir(LIR_CONST, 0, 0, tmp, word, 0));
     push(inout fl, lir(LIR_COMPARE, C_EQ, kind, inc(tmp), src, tmp));
     push(inout fl, lir(LIR_BRANCH_ZERO, 0, 0, inc(tmp), fail, 0));
@@ -3570,7 +3581,7 @@ fn try_(inout lw: Lw, inout fl: Fl, in plan: Plan, v: u64, ins: InstRow) eff [Fa
         lw.put_ty(error, inout d);
         Fail::raise(err(E_INVALID, d));
     }
-    let tmp = alloc(in lw, inout fl, 2);
+    let tmp = compare_scratch(in lw, inout fl);
     let is_ok = fresh(inout fl);
     status_is(inout fl, src, err_tag, tmp, is_ok);
     let ewords = words_of(inout lw, error, fl.f.name);
@@ -3623,7 +3634,7 @@ fn index_op(
             Fail::raise(ufail(in fl, U_INDEX, d));
         }
     }
-    let tmp = alloc(in lw, inout fl, 2);
+    let tmp = compare_scratch(in lw, inout fl);
     let done = fresh(inout fl);
     for k in 0..n {
         let next = fresh(inout fl);
@@ -4158,6 +4169,7 @@ fn fl_for(
         f: f,
         rows: ChunkSeq::new[Lir](),
         next_slot: 0,
+        compare_scratch: NONE,
         vslot: ChunkSeq::new[u64](),
         vsa: ChunkSeq::new[u64](),
         vsn: ChunkSeq::new[u64](),
