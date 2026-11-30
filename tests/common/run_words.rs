@@ -11,6 +11,7 @@
 #![allow(dead_code)]
 
 use super::ir_words::{Tables, encodable};
+use std::collections::BTreeSet;
 use vesper::check::World;
 use vesper::ir::Program;
 
@@ -49,7 +50,32 @@ pub fn program(world: &World, optimize: bool) -> Result<Program, String> {
     if optimize {
         vesper::ir_opt::optimize(world, &mut program)?;
     }
+    call_constant_functions(world, &mut program);
     Ok(program)
+}
+
+/// A read of a constant table is a call of `$table$` + the constant
+/// function, which `Runtime` answers from the world's table bytes (a copy
+/// table) or by calling the function. The machine calls the function: its
+/// lowered body joins the program, and each such call names it directly.
+fn call_constant_functions(world: &World, program: &mut Program) {
+    use vesper::ir::Op;
+    vesper::ir::include_wasm_table_initializers(world, program);
+    let present: BTreeSet<String> = program.functions.keys().cloned().collect();
+    for function in program.functions.values_mut() {
+        for block in &mut function.blocks {
+            for instruction in &mut block.instructions {
+                let Op::Call { callee, .. } = &mut instruction.op else {
+                    continue;
+                };
+                if let Some(constant) = vesper::arrays::table_function(callee)
+                    && present.contains(&constant)
+                {
+                    *callee = constant;
+                }
+            }
+        }
+    }
 }
 
 /// The package's input, or `None` when the world or the program has a
