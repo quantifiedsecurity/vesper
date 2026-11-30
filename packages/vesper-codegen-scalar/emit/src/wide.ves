@@ -10,7 +10,7 @@ use @vesper/cranelift::{
     ins_bxor, ins_clz, ins_ctz, ins_iadd, ins_icmp, ins_icmp_imm, ins_iconcat, ins_iconst, ins_imul,
     ins_ineg, ins_ireduce, ins_ishl, ins_ishl_imm, ins_isplit, ins_isub, ins_jump, ins_popcnt,
     ins_umulhi, ins_select, ins_sextend, ins_sshr, ins_sshr_imm, ins_udiv, ins_uextend, ins_ushr,
-    ins_ushr_imm, inst_result, invalid, is_invalid, switch_to_block, ty_i128, ty_i64, vals2
+    ins_ushr_imm, inst_result, invalid, is_invalid, switch_to_block, ty_i128, ty_i64, ty_i8, vals2
 };
 use super::body::{
     BIT_OP_CLZ, BIT_OP_CTZ, BIT_OP_POPCNT, BIT_OP_WRAPPING_NEG, DIGIT_BASE, DIGIT_BITS, DIGIT_MASK,
@@ -20,12 +20,68 @@ use super::body::{
     WBIN_WRAP_USHR, WBIN_WRAP_SSHR, WBIN_SAT_ADD, WBIN_SAT_SUB, WBIN_SAT_MUL, WORD_BITS,
     WORD_TOP_BIT, WUN_BIT, WUN_BNOT, WUN_CONVERT, WUN_INEG, is_wide_kind, wide_const
 };
-use super::{coerce, kind_unsigned};
+use super::{coerce, kind_min_imm, kind_max_imm, kind_unsigned};
 
 const WIDE_SHIFT_MASK: i64 = 127;
 const ALL_WORD_BITS: u64 = 18446744073709551615;
 const SIGNED_MIN_HIGH: u64 = 9223372036854775808;
 const SIGNED_MAX_HIGH: u64 = 9223372036854775807;
+
+// Compare extended values with the target bounds before truncating them.
+pub fn integer_range_cast(
+    inout b: Builder,
+    src: Value,
+    from: u64,
+    to: u64,
+    checked: bool
+) -> (Value, Value) eff [Ffi[Cranelift]] {
+    let from_unsigned = from == KIND_WIDE_U128 || kind_unsigned(from);
+    let to_unsigned = to == KIND_WIDE_U128 || kind_unsigned(to);
+    let wide = if is_wide_kind(from) {
+        src
+    } else if from_unsigned {
+        ins_uextend(inout b, ty_i128(), src)
+    } else {
+        ins_sextend(inout b, ty_i128(), src)
+    };
+    let min = if to_unsigned {
+        wide_const(inout b, 0, 0)
+    } else if is_wide_kind(to) {
+        wide_const(inout b, 0, SIGNED_MIN_HIGH)
+    } else {
+        wide_const(inout b, wrapping_u64(kind_min_imm(to)), ALL_WORD_BITS)
+    };
+    let max = if to == KIND_WIDE_U128 {
+        wide_const(inout b, ALL_WORD_BITS, ALL_WORD_BITS)
+    } else if is_wide_kind(to) {
+        wide_const(inout b, ALL_WORD_BITS, SIGNED_MAX_HIGH)
+    } else {
+        wide_const(inout b, wrapping_u64(kind_max_imm(to)), 0)
+    };
+    let no = ins_iconst(inout b, ty_i8(), 0);
+    let below = if from_unsigned {
+        no
+    } else {
+        ins_icmp(inout b, cc_slt(), wide, min)
+    };
+    let above = if to == KIND_WIDE_U128 {
+        no
+    } else {
+        let cmp = if from_unsigned { cc_ugt() } else { cc_sgt() };
+        ins_icmp(inout b, cmp, wide, max)
+    };
+    let (result, overflow) = if checked {
+        (wide, ins_bor(inout b, below, above))
+    } else {
+        let floor = wide_select(inout b, below, min, wide);
+        (wide_select(inout b, above, max, floor), no)
+    };
+    if is_wide_kind(to) {
+        (result, overflow)
+    } else {
+        (ins_ireduce(inout b, ty_i64(), result), overflow)
+    }
+}
 
 // Cranelift can rewrite a wide select as an unsupported wide min/max.
 fn wide_select(inout b: Builder, cond: Value, yes: Value, no: Value) -> Value eff [Ffi[Cranelift]] {

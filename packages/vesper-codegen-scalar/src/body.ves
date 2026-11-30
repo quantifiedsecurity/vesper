@@ -44,7 +44,8 @@ use @vesper/codegen-aggregates::{AT_ENTRY, short_name, type_needs_drop};
 use @vesper/place-ir::{FnRow, InstRow, Program};
 use @vesper/place-ir::codes::{Lit, Op, Pat, PoolKind, Term};
 use super::{
-    CONV_NARROW, FOP_ABS, FOP_CEIL, FOP_FLOOR, FOP_FMA, FOP_FROM_BITS_F32, FOP_FROM_BITS_F64,
+    CONV_NARROW, CONV_SATURATING, FOP_ABS, FOP_CEIL, FOP_FLOOR, FOP_FMA, FOP_FROM_BITS_F32,
+    FOP_FROM_BITS_F64,
     FOP_MAX, FOP_MIN, FOP_NEAREST_F32, FOP_NEAREST_F64, FOP_ROUND, FOP_SAT_BASE, FOP_SQRT,
     FOP_TO_BITS_F32, FOP_TO_BITS_F64, FOP_TRUNC, FOP_WIDEN_F32, FOP_WIDEN_F64, Gen, get, kind_bits,
     kind_unsigned
@@ -520,6 +521,9 @@ pub const INST_READ_FIELD_COPY: u64 = 36;
 // A struct field of a parameter or local assigned (#2811, #2895): the
 // value stored at the field's address, a struct's words copied.
 pub const INST_WRITE_FIELD: u64 = 37;
+// Numeric cast: source kind (0 for float), target kind, checked flag and
+// operand kind, followed by the raise descriptor when checked.
+pub const INST_RANGE_CAST: u64 = 38;
 // The byte between the parts of a dotted place name.
 const PLACE_DOT: u8 = 46;
 
@@ -612,6 +616,7 @@ const CB_WIDE_CONVERT: u64 = 8;
 const CB_WIDEN_U64: u64 = 9;
 const CB_WORD_CONVERT: u64 = 10;
 const CB_WRAPPING_BIN: u64 = 11;
+const CB_RANGE_CAST: u64 = 12;
 
 const BIT_INTR_AND: u32 = 1;
 const BIT_INTR_OR: u32 = 2;
@@ -1720,6 +1725,22 @@ impl Gen {
         if op_kind == NONE64 || res_kind == NONE64 {
             return false;
         }
+        let conv = get(in self.tables.conversions, op);
+        let checked = (conv >> TABLE_OP_SHIFT) == CONV_NARROW
+            && self.ctx.world.may_overflow(i.s0, i.s1);
+        if (conv >> TABLE_OP_SHIFT) == CONV_SATURATING || checked {
+            let to = conv & TABLE_KIND_MASK;
+            let from = self.range_cast_source(op_def, op_lane, to);
+            if from == NONE64 {
+                return false;
+            }
+            kind = INST_RANGE_CAST;
+            extra.push(from);
+            extra.push(widen_u64(to));
+            extra.push(if checked { 1 } else { 0 });
+            extra.push(op_kind);
+            return !checked || self.body_raise(in h, self.ops.arith_overflow, 0, inout extra);
+        }
         let mut meta: u64 = 0;
         let fun = self.body_float_unary_op(op, op_def, op_lane, i.s0, i.s1, inout meta);
         if fun != 0 {
@@ -1788,7 +1809,6 @@ impl Gen {
             extra.push(res_kind);
             return true;
         }
-        let conv = get(in self.tables.conversions, op);
         if conv != 0 && (op_lane == LANE_I128 || op_lane == LANE_I64) {
             let to_ik = conv & TABLE_KIND_MASK;
             let from_ik = self.kind_of(op_def);
@@ -1862,6 +1882,18 @@ impl Gen {
             }
         }
         false
+    }
+
+    fn range_cast_source(in self, ty: u32, lane: u64, to: u32) -> u64 {
+        if lane == LANE_I64 || lane == LANE_I128 {
+            let from = self.kind_of(ty);
+            if from != 0 {
+                return widen_u64(from);
+            }
+        } else if (lane == LANE_F32 || lane == LANE_F64) && !kind_wide(to) {
+            return 0;
+        }
+        NONE64
     }
 
     fn body_binary(
@@ -3319,6 +3351,29 @@ impl Gen {
         let conv = get(in self.tables.conversions, callee);
         if conv != 0 && nargs == 1 {
             let l0 = u64_at(in arg_lanes, 0);
+            let checked = (conv >> TABLE_OP_SHIFT) == CONV_NARROW
+                && self.ctx.world.may_overflow(i.s0, i.s1);
+            if (conv >> TABLE_OP_SHIFT) == CONV_SATURATING || checked {
+                let op_def = arg_defs.try_get(0).unwrap_or(NONE32);
+                let to = conv & TABLE_KIND_MASK;
+                let from = self.range_cast_source(op_def, l0, to);
+                if from == NONE64 {
+                    return false;
+                }
+                let mut raise = ChunkSeq::new[u64]();
+                if checked && !self.body_raise(in h, self.ops.arith_overflow, 0, inout raise) {
+                    return false;
+                }
+                kind = INST_CALL_BUILTIN;
+                builtin_calls.push(call);
+                extra.push(CB_RANGE_CAST);
+                extra.push(from);
+                extra.push(widen_u64(to));
+                extra.push(if checked { 1 } else { 0 });
+                extra.push(u64_at(in arg_kinds, 0));
+                extra.extend(in raise.as_slice());
+                return true;
+            }
             if l0 == LANE_I128 || l0 == LANE_I64 {
                 let op_def = match arg_defs.try_get(0) {
                     Option::Some(d) => d,

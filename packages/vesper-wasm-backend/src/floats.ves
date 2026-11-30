@@ -6,14 +6,13 @@
 // %`, negation and comparisons, `f32` literals, `widen_f32`, `widen_f64`,
 // `nearest_f32` and `nearest_f64` (from either float kind or a 64-bit or
 // narrower integer, rounding once to nearest, ties to even), and
-// `to_bits_<f>`/`from_bits_<f>`. The math intrinsics, `saturating_k` and
-// `narrow_k` of a float are still refused (they fall through to the
-// unsupported sites).
+// `to_bits_<f>`/`from_bits_<f>`, and saturating and checked conversions
+// from either float kind to a one-word integer kind.
 
 use @vesper/check-data::types::{TyKind};
-use self::enc::{Code};
+use self::enc::{Code, OP_I32_AND, OP_I32_EQZ};
 use self::err::{WErr, werr};
-use self::lower::{L};
+use self::lower::{L, ik_bits, ik_min, ik_signed};
 
 // Consts do not cross modules: src/err.ves, src/lower.ves, src/plan.ves.
 const K_UNSUPPORTED: u8 = 0;
@@ -42,6 +41,9 @@ const OP_F64_LT: u8 = 99;
 const OP_F64_GT: u8 = 100;
 const OP_F64_LE: u8 = 101;
 const OP_F64_GE: u8 = 102;
+const OP_F64_TRUNC: u8 = 157;
+const WORD_BITS: u64 = 64;
+const U64_FLOAT_LIMIT: f64 = 18446744073709551616.0;
 const OP_F32_ADD: u8 = 146;
 const OP_F32_SUB: u8 = 147;
 const OP_F32_MUL: u8 = 148;
@@ -221,6 +223,41 @@ impl L {
             }
         };
         self.cur_fn.code.op_u(OP_PREFIX_FC, opcode);
+    }
+
+    // Push whether truncation toward zero would leave the integer range.
+    // Promoting f32 to f64 is exact, as are the power-of-two range bounds.
+    pub fn float_narrow_out_of_range(inout self, word: u32, from: u8, to: u8) {
+        let _ = self.push_to_float(word, from, SC_F64);
+        self.cur_fn.code.op(OP_F64_REINTERPRET_I64);
+        self.cur_fn.code.op(OP_F64_TRUNC);
+        self.cur_fn.code.op(OP_I64_REINTERPRET_F64);
+        let truncated = self.local();
+        self.cur_fn.code.set(truncated);
+
+        let signed = ik_signed(to);
+        let width = ik_bits(to);
+        let exponent = if signed {
+            wrapping_sub(width, 1)
+        } else {
+            width
+        };
+        let lower = if signed { nearest_f64(ik_min(to)) } else { 0.0 };
+        let upper = if exponent == WORD_BITS {
+            U64_FLOAT_LIMIT
+        } else {
+            nearest_f64(wrapping_shl_u64(1, wrapping_u32(exponent)))
+        };
+        self.cur_fn.code.get(truncated);
+        self.cur_fn.code.op(OP_F64_REINTERPRET_I64);
+        self.cur_fn.code.f64_const(to_bits_f64(lower));
+        self.cur_fn.code.op(OP_F64_GE);
+        self.cur_fn.code.get(truncated);
+        self.cur_fn.code.op(OP_F64_REINTERPRET_I64);
+        self.cur_fn.code.f64_const(to_bits_f64(upper));
+        self.cur_fn.code.op(OP_F64_LT);
+        self.cur_fn.code.op(OP_I32_AND);
+        self.cur_fn.code.op(OP_I32_EQZ);
     }
 
     // `-x` of the `f32` in `operand`: flip the sign bit.

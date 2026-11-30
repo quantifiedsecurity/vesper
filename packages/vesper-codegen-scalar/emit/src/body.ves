@@ -71,7 +71,7 @@ use @vesper/codegen-seq-emit::common::{
     zero
 };
 use @vesper/codegen-seq-emit::drops::{emit_drop_tree_words};
-use super::wide::{emit_wide_binary, emit_wide_surface, emit_wide_unary};
+use super::wide::{emit_wide_binary, emit_wide_surface, emit_wide_unary, integer_range_cast};
 use super::{
     BODY_ERROR, DECLINED, HANDLED, coerce, emit_overflow_test, kind_max_imm, kind_min_imm,
     kind_unsigned, narrow_type, operand, planned, temp
@@ -433,6 +433,7 @@ const INST_READ_COPY: u64 = 35;
 const INST_READ_COPY_MOVED: u64 = 128;
 const INST_READ_FIELD_COPY: u64 = 36;
 const INST_WRITE_FIELD: u64 = 37;
+const INST_RANGE_CAST: u64 = 38;
 // Split struct locals (@vesper/codegen-scalar splits.ves, #2924).
 const INST_SPLIT_WORD: u64 = 38;
 const INST_SPLIT_READ: u64 = 39;
@@ -532,6 +533,7 @@ const CB_WIDE_CONVERT: u64 = 8;
 const CB_WIDEN_U64: u64 = 9;
 const CB_WORD_CONVERT: u64 = 10;
 const CB_WRAPPING_BIN: u64 = 11;
+const CB_RANGE_CAST: u64 = 12;
 
 // Bit builtin and bitwise intrinsic codes.
 pub const BIT_OP_CLZ: u64 = 1;
@@ -1144,6 +1146,41 @@ fn emit_float_unary(
         }
     }
     Value { id: invalid() }
+}
+
+const U64_FLOAT_LIMIT: f64 = 18446744073709551616.0;
+
+// Check the truncated float against [min, max + 1). A NaN fails both
+// ordered comparisons. The exclusive endpoint is an exact power of two.
+fn float_cast_overflow(inout b: Builder, src: Value, to: u64) -> Value eff [Ffi[Cranelift]] {
+    let single = value_type(inout b, src).code == TyCode::F32;
+    let width = word_kind_bits(to);
+    let exponent = if kind_unsigned(to) {
+        width
+    } else {
+        wrapping_sub(width, 1)
+    };
+    let lower = nearest_f64(kind_min_imm(to));
+    let upper = if exponent == WORD_BITS {
+        U64_FLOAT_LIMIT
+    } else {
+        nearest_f64(wrapping_shl_u64(1, wrapping_u32(exponent)))
+    };
+    let lo = if single {
+        ins_f32const(inout b, to_bits_f32(nearest_f32(lower)))
+    } else {
+        ins_f64const(inout b, to_bits_f64(lower))
+    };
+    let hi = if single {
+        ins_f32const(inout b, to_bits_f32(nearest_f32(upper)))
+    } else {
+        ins_f64const(inout b, to_bits_f64(upper))
+    };
+    let truncated = ins_unary(inout b, Un::Trunc, src);
+    let above = ins_fcmp(inout b, FloatCc::Ge, truncated, lo);
+    let below = ins_fcmp(inout b, FloatCc::Lt, truncated, hi);
+    let fits = ins_band(inout b, above, below);
+    ins_icmp_imm(inout b, cc_eq(), fits, 0)
 }
 
 fn emit_float_binary(
@@ -2607,6 +2644,37 @@ impl Body {
         ins_jump(inout b, good, in no_args.as_slice());
         switch_to_block(inout b, good);
         true
+    }
+
+    fn range_cast(
+        inout self,
+        inout b: Builder,
+        inout m: Module,
+        inout w: Words,
+        src: Value,
+        from: u64,
+        to: u64,
+        checked: bool
+    ) -> Value eff [Ffi[Cranelift]] {
+        let (result, overflow) = if from == 0 {
+            let overflow = if checked {
+                float_cast_overflow(inout b, src, to)
+            } else {
+                Value { id: invalid() }
+            };
+            (emit_float_unary(inout b, FUN_SAT_TO_INT, to, src), overflow)
+        } else {
+            integer_range_cast(inout b, src, from, to, checked)
+        };
+        if checked {
+            let index = w.next();
+            let size = w.next();
+            let tag = w.next();
+            if !self.raising(inout b, inout m, inout w, overflow, true, index, size, tag) {
+                return Value { id: invalid() };
+            }
+        }
+        result
     }
 
     // `Codegen::shift`'s range test of a checked `<<` or `>>` amount:
@@ -5275,6 +5343,12 @@ impl Body {
                 a0
             } else if cb == CB_WORD_CONVERT {
                 coerce(inout b, a0, sub, self.optimize)
+            } else if cb == CB_RANGE_CAST {
+                let raw = self.range_cast(inout b, inout m, inout w, a0, sub, meta, site_kind != 0);
+                if is_invalid(raw) {
+                    return false;
+                }
+                raw
             } else if cb == CB_WRAPPING_BIN {
                 emit_wide_binary(inout b, sub, a0, a1)
             } else if cb == CB_FMA {
@@ -5292,6 +5366,18 @@ impl Body {
             } else {
                 return false;
             }
+        } else if kind == INST_RANGE_CAST {
+            let from = w.next();
+            let to = w.next();
+            let checked = w.next() != 0;
+            let operand_kind = w.next();
+            let var = temp(inout b, x);
+            let src = body_operand(inout b, var, operand_kind, self.optimize);
+            let raw = self.range_cast(inout b, inout m, inout w, src, from, to, checked);
+            if is_invalid(raw) {
+                return false;
+            }
+            raw
         } else if kind == INST_WIDE_CONST {
             let lo = w.next();
             let hi = w.next();
