@@ -1613,6 +1613,41 @@ fn main() -> u64 { 42 }
 }
 
 #[test]
+fn stage2_reads_aggregate_constants_from_static_data() {
+    with_large_stack(|| {
+        let dir = fresh("static-aggregate-constants");
+        let compiler = stage_a(&dir);
+        let source = r#"
+copy struct Board { row: [u64; 2], low: i64 }
+const ROW: [u64; 2] = [0x0123_4567_89ab_cdef, 0xfedc_ba98_7654_323b];
+const SOURCE: Board = Board { row: ROW, low: -4 };
+const ALIAS: Board = SOURCE;
+fn main() -> u64 {
+    let mut local = ALIAS;
+    local.row[0] = 0;
+    if local.row[0] == 0 && ALIAS.low == -4i64 {
+        ALIAS.row[0] +% ALIAS.row[1]
+    } else {
+        0
+    }
+}
+"#;
+        let component = build(&compiler, &dir, "nested-static-tables", source).unwrap();
+        assert_eq!(
+            support::run(&component, &support::Ctx::default()).unwrap(),
+            42
+        );
+        let core = vwasm::first_core_module(&component).expect("core module");
+        let words = [
+            0x0123_4567_89ab_cdefu64.to_le_bytes(),
+            0xfedc_ba98_7654_323bu64.to_le_bytes(),
+        ]
+        .concat();
+        assert!(core.windows(words.len()).any(|bytes| bytes == words));
+    });
+}
+
+#[test]
 fn stage2_shares_nested_or_pattern_arms() {
     with_large_stack(|| {
         let dir = fresh("nested-or-patterns");

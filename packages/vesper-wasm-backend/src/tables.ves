@@ -5,8 +5,8 @@ use @vesper/check-data::names::{Names};
 pub use @vesper/check-data::util::{stage2_heap_mark, stage2_heap_reset, stage2_heap_swap};
 use @vesper/check-data::types::{TyKind, TyMode};
 use @vesper/check-data::world::{Bounds, Known, mode_of};
-use @vesper/place-ir::codes::{Lit, Op};
-use @vesper/check-data::util::{add, inc, n32, u64_at, u8_at, w};
+use @vesper/place-ir::codes::{Lit, Op, Term};
+use @vesper/check-data::util::{add, inc, n32, u64_at, w};
 use self::host::{
     HOST_CLOCK, HOST_STDOUT, HOST_TRACE, HOST_ENV, HOST_FS, HOST_PROC, HOST_VCL, HOST_BLAKE3,
     HOST_HYBRID_COMMANDS
@@ -37,6 +37,8 @@ const WORD_BITS: i64 = 64;
 // `enc::VIEW_LEN_SHIFT` and `enc::WIDE_VIEW_LEN_SHIFT`.
 const VIEW_LEN_SHIFT: i64 = 32;
 const WIDE_VIEW_LEN_SHIFT: i64 = 34;
+const TABLE_PREFIX: Str = "$table$";
+const F64_SIGN_BIT: u64 = 9223372036854775808;
 
 fn lookup_word(
     in dests: ChunkSeq[u64],
@@ -53,40 +55,32 @@ fn lookup_word(
 }
 
 impl L {
-    // A use of a constant aggregate (`$table$NAME`, src/arrays.rs): the
-    // constant function `NAME` builds a tuple of literals, which becomes
-    // read-only static data of 8-byte words, the layout of a tuple value.
-    // Uses only read it (`TABLE[i]`), as natively.
+    // Constant aggregate reads use a shared data segment. Aggregate writes
+    // copy their place before updating it.
     pub fn table_call(inout self, dest_val: u64, callee: u32) -> bool eff [Fail[WErr]] {
-        let n = self.ctx.names.size(callee);
-        let mut prefix = ChunkSeq::new[u8]();
-        prefix.extend(in "$table$".as_bytes());
-        if n <= prefix.len() {
+        if !self.ctx.names.has_prefix(callee, in TABLE_PREFIX.as_bytes()) {
             return false;
         }
-        for i in 0..prefix.len() {
-            if self.ctx.names.byte(callee, i) != u8_at(in prefix, i) {
-                return false;
-            }
-        }
-        let cached = u64_at(in self.tables, w(callee));
-        let addr = if cached != 0 {
-            wrapping_sub(cached, 1)
-        } else {
-            let mut rest = ChunkSeq::new[u8]();
-            for i in prefix.len()..n {
-                rest.push(self.ctx.names.byte(callee, i));
-            }
-            let name = self.ctx.intern(in rest);
-            let words = self.table_words(name);
-            let words_addr = self.static_words(in words);
-            set64(inout self.tables, callee, inc(words_addr));
-            words_addr
-        };
+        let addr = self.table_address(callee);
         let dest = self.dest(dest_val);
         self.cur_fn.code.u64_const(addr);
         self.cur_fn.code.set(dest);
         true
+    }
+
+    fn table_address(inout self, callee: u32) -> u64 eff [Fail[WErr]] {
+        let cached = u64_at(in self.tables, w(callee));
+        if cached != 0 {
+            return wrapping_sub(cached, 1);
+        }
+        let mut rest = ChunkSeq::new[u8]();
+        for i in TABLE_PREFIX.len()..self.ctx.names.size(callee) {
+            rest.push(self.ctx.names.byte(callee, i));
+        }
+        let name = self.ctx.intern(in rest);
+        let addr = self.constant_value(name);
+        set64(inout self.tables, callee, inc(addr));
+        addr
     }
 
     fn static_words(inout self, in words: ChunkSeq[u64]) -> u64 {
@@ -105,11 +99,9 @@ impl L {
         self.builder.data(in bytes)
     }
 
-    // The words of the aggregate that constant function `name` returns:
-    // one block of constants, tuples, and data constructors, else refused (site 246).
-    // If `name` is a 0-arg constant function returning a scalar, return its
-    // 64-bit word; otherwise Fail(246).
-    fn const_scalar(inout self, name: u32) -> u64 eff [Fail[WErr]] {
+    // Evaluate the straight-line initializer into the Wasm layout. An
+    // aggregate word is the address of its immutable data.
+    fn constant_value(inout self, name: u32) -> u64 eff [Fail[WErr]] {
         let found_fn = self.ctx.ir.find(name);
         if found_fn == 0 {
             Fail::raise(werr(K_UNSUPPORTED, U_EXTERNAL_FUNCTION, 246));
@@ -121,67 +113,23 @@ impl L {
         let blk = self.ctx.ir.program.block(row.b0);
         let mut dests = ChunkSeq::new[u64]();
         let mut vals = ChunkSeq::new[u64]();
-        let mut last: u64 = 0;
-        let mut has_last = false;
+        let mut result = if blk.term == Term::Return {
+            self.ctx.ir.word(blk.ta)
+        } else {
+            NONE64
+        };
         for j in 0..blk.ic {
             let instr = self.ctx.ir.program.inst(add(blk.i0, j));
             let args_at = instr.a;
-            if instr.op == Op::Const {
-                let lit_kind = self.ctx.ir.word(args_at);
-                let lo = self.ctx.ir.word(inc(args_at));
-                let hi = self.ctx.ir.word(add(args_at, 2));
-                let word_val = if lit_kind == Lit::String {
-                    let text = n32(lo);
-                    let addr = self.string_literal(text);
-                    self.literal_view(add(addr, 8), self.ctx.names.size(text))
-                } else {
-                    wrapping_u64(self.constant_bits(lit_kind, lo, hi, instr.ty))
-                };
-                dests.push(widen_u64(instr.dest));
-                vals.push(word_val);
-                last = word_val;
-                has_last = true;
-            } else if instr.op == Op::Unit {
-                dests.push(widen_u64(instr.dest));
-                vals.push(0);
-                last = 0;
-                has_last = true;
-            } else if instr.op == Op::Exit {
-                last = lookup_word(in dests, in vals, self.ctx.ir.word(inc(args_at)));
-                has_last = true;
-            } else {
-                Fail::raise(werr(K_UNSUPPORTED, U_OPERATION, 246));
+            if instr.op == Op::Exit {
+                result = self.ctx.ir.word(inc(args_at));
+                continue;
             }
-        }
-        if !has_last {
-            Fail::raise(werr(K_UNSUPPORTED, U_OPERATION, 246));
-        }
-        last
-    }
-
-    fn table_words(inout self, name: u32) -> ChunkSeq[u64] eff [Fail[WErr]] {
-        let found_fn = self.ctx.ir.find(name);
-        if found_fn == 0 {
-            Fail::raise(werr(K_UNSUPPORTED, U_EXTERNAL_FUNCTION, 246));
-        }
-        let row = self.ctx.ir.program.function(wrapping_sub(found_fn, 1));
-        if row.bc != 1 {
-            Fail::raise(werr(K_UNSUPPORTED, U_OPERATION, 246));
-        }
-        let blk = self.ctx.ir.program.block(row.b0);
-        // (dest, value) of each instruction, and the last aggregate's words
-        let mut dests = ChunkSeq::new[u64]();
-        let mut vals = ChunkSeq::new[u64]();
-        let mut out = ChunkSeq::new[u64]();
-        let mut has_out = false;
-        for j in 0..blk.ic {
-            let instr = self.ctx.ir.program.inst(add(blk.i0, j));
-            let args_at = instr.a;
-            if instr.op == Op::Const {
+            let word_val = if instr.op == Op::Const {
                 let lit_kind = self.ctx.ir.word(args_at);
                 let lo = self.ctx.ir.word(inc(args_at));
                 let hi = self.ctx.ir.word(add(args_at, 2));
-                let word_val = if lit_kind == Lit::String {
+                if lit_kind == Lit::String {
                     let text = n32(lo);
                     let addr = self.string_literal(text);
                     self.literal_view(add(addr, 8), self.ctx.names.size(text))
@@ -192,72 +140,64 @@ impl L {
                     self.static_words(in wide_words)
                 } else {
                     wrapping_u64(self.constant_bits(lit_kind, lo, hi, instr.ty))
-                };
-                dests.push(widen_u64(instr.dest));
-                vals.push(word_val);
-            } else if instr.op == Op::Unit {
-                dests.push(widen_u64(instr.dest));
-                vals.push(0);
-            } else if instr.op == Op::Call {
-                let callee = n32(self.ctx.ir.word(args_at));
-                let nargs = self.ctx.ir.word(inc(args_at));
-                if nargs != 0 {
-                    Fail::raise(werr(K_UNSUPPORTED, U_OPERATION, 246));
                 }
-                let word_val = self.const_scalar(callee);
-                dests.push(widen_u64(instr.dest));
-                vals.push(word_val);
-            } else if instr.op == Op::Exit {
-                // Constant functions end with `Op::Exit` returning the aggregate.
+            } else if instr.op == Op::Unit {
+                0
+            } else if instr.op == Op::Unary
+                && self.ctx.names.spells(n32(self.ctx.ir.word(args_at)), in "-".as_bytes())
+                && !self.is_u128(instr.ty)
+            {
+                let value = lookup_word(in dests, in vals, self.ctx.ir.word(inc(args_at)));
+                if self.ctx.types.name(instr.ty) == self.ctx.known.f64_ {
+                    value ^ F64_SIGN_BIT
+                } else {
+                    wrapping_sub(0, value)
+                }
+            } else if instr.op == Op::Call && self.ctx.ir.word(inc(args_at)) == 0 {
+                let callee = n32(self.ctx.ir.word(args_at));
+                if self.ctx.names.has_prefix(callee, in TABLE_PREFIX.as_bytes()) {
+                    self.table_address(callee)
+                } else {
+                    self.constant_value(callee)
+                }
             } else if instr.op == Op::Tuple {
-                out.clear();
+                let mut words = ChunkSeq::new[u64]();
                 let n_elems = self.ctx.ir.word(args_at);
                 for i in 0..n_elems {
                     let elem_val = self.ctx.ir.word(add(inc(args_at), i));
-                    out.push(lookup_word(in dests, in vals, elem_val));
+                    words.push(lookup_word(in dests, in vals, elem_val));
                 }
-                has_out = true;
-                let addr = self.static_words(in out);
-                dests.push(widen_u64(instr.dest));
-                vals.push(addr);
+                self.static_words(in words)
             } else if instr.op == Op::Data {
                 let cname = n32(self.ctx.ir.word(args_at));
                 let (index, is_enum, shape) = self.ctx.variant_of(instr.ty, cname);
                 let n_fields = self.ctx.field_count(shape, index);
                 let base: u64 = if is_enum { 1 } else { 0 };
-                let slots = add(n_fields, base);
-                out.clear();
-                for _i in 0..slots {
-                    out.push(0);
-                }
+                let mut words = ChunkSeq::new[u64]();
+                words.resize(add(n_fields, base), 0);
                 if is_enum {
-                    set64(inout out, 0, index);
+                    set64(inout words, 0, index);
                 }
                 let n = self.ctx.ir.word(inc(args_at));
-                for init_index in 0..n {
-                    let fname = n32(
-                        self.ctx.ir.word(add(add(args_at, 2), wrapping_mul(init_index, 2)))
-                    );
-                    let vid = self.ctx.ir.word(add(add(args_at, 3), wrapping_mul(init_index, 2)));
+                for i in 0..n {
+                    let fname = n32(self.ctx.ir.word(add(add(args_at, 2), wrapping_mul(i, 2))));
+                    let vid = self.ctx.ir.word(add(add(args_at, 3), wrapping_mul(i, 2)));
                     let slot = self.ctx.field_index(shape, index, fname);
                     if slot == NONE64 {
                         Fail::raise(werr(K_INVALID, 0, 195));
                     }
                     let field_word = lookup_word(in dests, in vals, vid);
-                    set64(inout out, wrapping_u32(add(slot, base)), field_word);
+                    set64(inout words, wrapping_u32(add(slot, base)), field_word);
                 }
-                has_out = true;
-                let addr = self.static_words(in out);
-                dests.push(widen_u64(instr.dest));
-                vals.push(addr);
+                self.static_words(in words)
             } else {
                 Fail::raise(werr(K_UNSUPPORTED, U_OPERATION, 246));
-            }
+                0
+            };
+            dests.push(w(instr.dest));
+            vals.push(word_val);
         }
-        if !has_out {
-            Fail::raise(werr(K_UNSUPPORTED, U_OPERATION, 246));
-        }
-        out
+        lookup_word(in dests, in vals, result)
     }
 
     // A host capability of the plan (`plan.host`): the WASI libraries
