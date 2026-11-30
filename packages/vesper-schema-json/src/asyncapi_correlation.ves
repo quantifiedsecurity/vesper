@@ -1,0 +1,350 @@
+use @vesper/serde::{Doc, Kind, Limits, doc_new, string_decode};
+use @vesper/serde::index::{tok};
+use self::{
+    JsonBudget, SourceRange, parsed, lookup, lookup_checked, decoded_string, resolve_fragment,
+    valid_pointer_fragment
+};
+
+const ROOT: u64 = 0;
+const CORRELATION_KEY: Str = "correlationId";
+const LOCATION_KEY: Str = "location";
+const REFERENCE_KEY: Str = "$ref";
+const REFERENCE_TOKENS: u64 = 3;
+const HEADER_PREFIX: Str = "$message.header";
+const PAYLOAD_PREFIX: Str = "$message.payload";
+const JSON_QUOTE: u8 = 34;
+
+pub copy enum CorrelationSource {
+    CorrelationHeader,
+    CorrelationPayload,
+}
+
+pub struct CorrelationLocation {
+    pub source: CorrelationSource,
+    fragment: ChunkSeq[u8],
+}
+
+fn limits(budget: JsonBudget) -> Limits {
+    Limits {
+        max_input_bytes: budget.max_input_bytes,
+        max_depth: budget.max_depth,
+        max_tokens: budget.max_tokens,
+        max_string_bytes: budget.max_string_bytes,
+        max_total_string_bytes: budget.max_total_string_bytes,
+        max_work: budget.max_work,
+        max_index_bytes: budget.max_index_bytes
+    }
+}
+
+fn location(in text: Slice[u8], max_reference_bytes: u64) -> Option[CorrelationLocation] {
+    let (source, prefix) = if text.len() > HEADER_PREFIX.len()
+        && text[0..HEADER_PREFIX.len()].eq(in HEADER_PREFIX.as_bytes())
+    {
+        (CorrelationSource::CorrelationHeader, HEADER_PREFIX.len())
+    } else if text.len() > PAYLOAD_PREFIX.len()
+        && text[0..PAYLOAD_PREFIX.len()].eq(in PAYLOAD_PREFIX.as_bytes())
+    {
+        (CorrelationSource::CorrelationPayload, PAYLOAD_PREFIX.len())
+    } else {
+        return Option::None;
+    };
+    let fragment = text[prefix..text.len()];
+    if fragment.len() > max_reference_bytes || !valid_pointer_fragment(in fragment) {
+        return Option::None;
+    }
+    let mut bytes = ChunkSeq::new[u8]();
+    bytes.extend(in fragment);
+    Option::Some(CorrelationLocation { source: source, fragment: bytes })
+}
+
+fn read_location(
+    in doc: Doc,
+    in input: Slice[u8],
+    object: u64,
+    budget: JsonBudget,
+    max_reference_bytes: u64
+) -> Option[CorrelationLocation] {
+    let (checked, reference) = lookup_checked(
+        in doc,
+        in input,
+        object,
+        in REFERENCE_KEY.as_bytes(),
+        budget.max_work
+    );
+    if !checked || reference != Option::None {
+        return Option::None;
+    }
+    let index = match lookup(
+        in doc,
+        in input,
+        object,
+        in LOCATION_KEY.as_bytes(),
+        budget.max_work
+    ) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    let text = match decoded_string(in doc, in input, index) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    location(in text.as_slice(), max_reference_bytes)
+}
+
+// Read the correlation location of an inline message object. A correlation
+// object may be inline or a single local component reference.
+pub fn read_correlation_location(
+    in specification: Slice[u8],
+    message: SourceRange,
+    budget: JsonBudget,
+    max_reference_bytes: u64,
+    max_pointer_steps: u64
+) -> Option[CorrelationLocation] {
+    if message.start > message.end || message.end > specification.len() {
+        return Option::None;
+    }
+    let input = specification[message.start..message.end];
+    let mut doc = doc_new();
+    if !parsed(inout doc, in input, limits(budget)) {
+        return Option::None;
+    }
+    let object = match lookup(
+        in doc,
+        in input,
+        ROOT,
+        in CORRELATION_KEY.as_bytes(),
+        budget.max_work
+    ) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    let token = tok(in doc.tokens, object);
+    match token.kind {
+        Kind::Object => {},
+        _ => return Option::None,
+    }
+    let (checked, reference) = lookup_checked(
+        in doc,
+        in input,
+        object,
+        in REFERENCE_KEY.as_bytes(),
+        budget.max_work
+    );
+    if !checked {
+        return Option::None;
+    }
+    match reference {
+        Option::None => read_location(in doc, in input, object, budget, max_reference_bytes),
+        Option::Some(index) => {
+            if token.next != wrapping_add(object, REFERENCE_TOKENS) {
+                return Option::None;
+            }
+            let reference = match decoded_string(in doc, in input, index) {
+                Option::Some(value) => value,
+                Option::None => return Option::None,
+            };
+            let range = match resolve_fragment(
+                in specification,
+                in reference.as_slice(),
+                budget,
+                max_reference_bytes,
+                max_pointer_steps
+            ) {
+                Option::Some(value) => value,
+                Option::None => return Option::None,
+            };
+            let target = specification[range.start..range.end];
+            let mut target_doc = doc_new();
+            if !parsed(inout target_doc, in target, limits(budget)) {
+                return Option::None;
+            }
+            read_location(in target_doc, in target, ROOT, budget, max_reference_bytes)
+        },
+    }
+}
+
+// Return the decoded UTF-8 bytes of the selected JSON string.
+pub fn extract_correlation_id(
+    in location: CorrelationLocation,
+    in headers: Slice[u8],
+    in payload: Slice[u8],
+    budget: JsonBudget,
+    max_reference_bytes: u64,
+    max_pointer_steps: u64
+) -> Option[ChunkSeq[u8]] {
+    match location.source {
+        CorrelationSource::CorrelationHeader =>
+            extract_string(in location, in headers, budget, max_reference_bytes, max_pointer_steps),
+        CorrelationSource::CorrelationPayload =>
+            extract_string(in location, in payload, budget, max_reference_bytes, max_pointer_steps),
+    }
+}
+
+fn extract_string(
+    in location: CorrelationLocation,
+    in input: Slice[u8],
+    budget: JsonBudget,
+    max_reference_bytes: u64,
+    max_pointer_steps: u64
+) -> Option[ChunkSeq[u8]] {
+    let range = match resolve_fragment(
+        in input,
+        in location.fragment.as_slice(),
+        budget,
+        max_reference_bytes,
+        max_pointer_steps
+    ) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    if input.try_get(range.start) != Option::Some(JSON_QUOTE) {
+        return Option::None;
+    }
+    let start = wrapping_add(range.start, 1);
+    let end = wrapping_sub(range.end, 1);
+    let mut decoded = ChunkSeq::new[u8]();
+    decoded.resize(wrapping_sub(end, start), 0);
+    let written = string_decode(in input[start..end], inout decoded[0..decoded.len()]);
+    decoded.truncate(written);
+    Option::Some(decoded)
+}
+
+test {
+    use @vesper/serde::Error;
+    use @vesper/serde::json::{JsonWrite, Value, json};
+
+    fn budget() -> JsonBudget {
+        JsonBudget {
+            max_input_bytes: 2048,
+            max_depth: 24,
+            max_tokens: 128,
+            max_string_bytes: 512,
+            max_total_string_bytes: 2048,
+            max_work: 50000,
+            max_index_bytes: 16384,
+        }
+    }
+
+    fn bytes(in value: Value) -> ChunkSeq[u8] eff [Fail[Error]] {
+        let mut out = ChunkSeq::new[u8]();
+        value.write_json(inout out);
+        out
+    }
+
+    fn test_reads_inline_header_location_and_decodes_value() -> bool {
+        handle Fail[Error] in {
+            let schema = json {
+                "correlationId": {
+                    "location": "$message.header#/X~1Request"
+                }
+            };
+            let message = bytes(in schema);
+            let range = SourceRange { start: 0, end: message.len() };
+            let location = match read_correlation_location(
+                in message.as_slice(),
+                range,
+                budget(),
+                64,
+                4
+            ) {
+                Option::Some(value) => value,
+                Option::None => return false,
+            };
+            let headers = "{\"X/Request\":\"a\\u0062\"}"; // json-literal-allow: exact escaped correlation value
+            let id = match extract_correlation_id(
+                in location,
+                in headers.as_bytes(),
+                in "".as_bytes(),
+                budget(),
+                64,
+                4
+            ) {
+                Option::Some(value) => value,
+                Option::None => return false,
+            };
+            location.source == CorrelationSource::CorrelationHeader
+                && id.as_slice().eq(in "ab".as_bytes())
+                && extract_correlation_id(
+                    in location,
+                    in headers.as_bytes(),
+                    in "".as_bytes(),
+                    budget(),
+                    64,
+                    0
+                )
+                    == Option::None
+        } with {
+            return result => result,
+            raise(_error, _continuation) => false,
+        }
+    }
+
+    fn test_resolves_component_payload_location() -> bool {
+        handle Fail[Error] in {
+            let schema = json {
+                "message": {
+                    "correlationId": {
+                        "$ref": "#/components/correlationIds/Trace"
+                    }
+                },
+                "components": {
+                    "correlationIds": {
+                        "Trace": {
+                            "location": "$message.payload#/ids/1"
+                        }
+                    }
+                }
+            };
+            let document = bytes(in schema);
+            let input = document.as_slice();
+            let message = match resolve_fragment(
+                in input,
+                in "#/message".as_bytes(),
+                budget(),
+                64,
+                4
+            ) {
+                Option::Some(value) => value,
+                Option::None => return false,
+            };
+            let location = match read_correlation_location(in input, message, budget(), 64, 4) {
+                Option::Some(value) => value,
+                Option::None => return false,
+            };
+            let payload_value = json {
+                "ids": [12, "chosen", 14]
+            };
+            let non_string_value = json {
+                "ids": [12, 13]
+            };
+            let payload = bytes(in payload_value);
+            let non_string = bytes(in non_string_value);
+            let id = match extract_correlation_id(
+                in location,
+                in "".as_bytes(),
+                in payload.as_slice(),
+                budget(),
+                64,
+                4
+            ) {
+                Option::Some(value) => value,
+                Option::None => return false,
+            };
+            location.source == CorrelationSource::CorrelationPayload
+                && id.as_slice().eq(in "chosen".as_bytes())
+                && extract_correlation_id(
+                    in location,
+                    in "".as_bytes(),
+                    in non_string.as_slice(),
+                    budget(),
+                    64,
+                    4
+                )
+                    == Option::None
+                && read_correlation_location(in input, message, budget(), 64, 2) == Option::None
+        } with {
+            return result => result,
+            raise(_error, _continuation) => false,
+        }
+    }
+}
