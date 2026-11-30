@@ -1268,6 +1268,10 @@ fn wasm_build_matches_the_rust_pass() {
     for (name, source) in [
         ("missing-entry.ves", "fn other() -> i64 { 42 }"),
         (
+            "colliding-wit-fields.ves",
+            "struct Thing { aB: i64, a_b: i64 } fn main(x: Thing) -> i64 { 42 }",
+        ),
+        (
             "generic-empty-export.ves",
             "struct Holder[T] {} fn main(x: Holder[i64]) -> i64 { 42 }",
         ),
@@ -1387,6 +1391,7 @@ fn wasm_build_matches_the_rust_pass() {
                 || relative.ends_with("/generic-empty-export.ves")
                 || relative.ends_with("/function-export.ves")
                 || relative.ends_with("/slice-export.ves")
+                || relative.ends_with("/colliding-wit-fields.ves")
             {
                 let stats = String::from_utf8_lossy(&v.output.stderr);
                 assert!(
