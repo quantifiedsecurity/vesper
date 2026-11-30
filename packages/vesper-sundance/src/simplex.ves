@@ -1,0 +1,273 @@
+// Exact dual-simplex feasibility search for unrestricted rational variables.
+// Each dictionary row has a positive coefficient on its basic variable.
+// Splitting x into x+ - x- makes all dictionary variables nonnegative.
+use @vesper-std/verify::{Int, zero, from_i64, copy_int, compare, multiply, subtract, limb_count};
+use @vesper/cert::big_farkas::check_conflict;
+
+const MAX_ROWS: u64 = 48;
+const MAX_COLUMNS: u64 = 32;
+const MAX_LIMBS: u64 = 32;
+const SIGNED_PARTS: u64 = 2;
+
+struct Tableau {
+    cells: ChunkSeq[Int],
+    basis: ChunkSeq[u64],
+    width: u64,
+    slacks: u64,
+    rhs: u64
+}
+
+fn pos(in t: Tableau, row: u64, col: u64) -> u64 {
+    wrapping_add(wrapping_mul(row, t.width), col)
+}
+fn cell(in t: Tableau, row: u64, col: u64) -> Int {
+    match t.cells.try_get(pos(in t, row, col)) {
+        Option::Some(v) => copy_int(in v),
+        Option::None => zero(),
+    }
+}
+fn spend(inout remaining: u64, cost: u64) -> bool {
+    if remaining < cost {
+        return false;
+    }
+    remaining = wrapping_sub(remaining, cost);
+    true
+}
+fn tableau(
+    columns: u64,
+    in coefficients: ChunkSeq[Int],
+    in bounds: ChunkSeq[Int],
+    inout remaining: u64
+) -> Option[Tableau] {
+    if columns > MAX_COLUMNS
+        || bounds.len() == 0
+        || bounds.len() > MAX_ROWS
+        || coefficients.len() != wrapping_mul(columns, bounds.len())
+    {
+        return Option::None;
+    }
+    let slacks = wrapping_mul(columns, SIGNED_PARTS);
+    let rhs = wrapping_add(slacks, bounds.len());
+    let width = wrapping_add(rhs, 1);
+    if !spend(inout remaining, wrapping_mul(width, bounds.len())) {
+        return Option::None;
+    }
+    let mut t = Tableau {
+        cells: ChunkSeq::new[Int](),
+        basis: ChunkSeq::new[u64](),
+        width: width,
+        slacks: slacks,
+        rhs: rhs
+    };
+    let z = zero();
+    for r in 0..bounds.len() {
+        for j in 0..columns {
+            match coefficients.try_get(wrapping_add(wrapping_mul(r, columns), j)) {
+                Option::Some(v) => {
+                    if limb_count(in v) > MAX_LIMBS {
+                        return Option::None;
+                    }
+                    t.cells.push(copy_int(in v));
+                    t.cells.push(subtract(in z, in v));
+                },
+                Option::None => return Option::None,
+            }
+        }
+        for j in 0..bounds.len() {
+            t.cells.push(from_i64(if j == r { 1 } else { 0 }));
+        }
+        match bounds.try_get(r) {
+            Option::Some(v) => {
+                if limb_count(in v) > MAX_LIMBS {
+                    return Option::None;
+                }
+                t.cells.push(copy_int(in v));
+            },
+            Option::None => return Option::None,
+        }
+        t.basis.push(wrapping_add(slacks, r));
+    }
+    Option::Some(t)
+}
+
+// Negate the leaving row, then eliminate the entering column from all other
+// rows using positive row scaling. Keep original slack columns as provenance.
+fn pivot(inout t: Tableau, leaving: u64, entering: u64, inout remaining: u64) -> bool {
+    let z = zero();
+    for j in 0..t.width {
+        if !spend(inout remaining, 1) {
+            return false;
+        }
+        let index = pos(in t, leaving, j);
+        let old = cell(in t, leaving, j);
+        let ok = t.cells.try_set(index, subtract(in z, in old));
+    }
+    let denominator = cell(in t, leaving, entering);
+    for r in 0..t.basis.len() {
+        if r == leaving {
+            continue;
+        }
+        let factor = cell(in t, r, entering);
+        if compare(in factor, in z) == 0 {
+            continue;
+        }
+        for j in 0..t.width {
+            if !spend(inout remaining, 1) {
+                return false;
+            }
+            let v = cell(in t, r, j);
+            let w = cell(in t, leaving, j);
+            let left = multiply(in denominator, in v);
+            let right = multiply(in factor, in w);
+            let result = subtract(in left, in right);
+            if limb_count(in result) > MAX_LIMBS {
+                return false;
+            }
+            let index = pos(in t, r, j);
+            let ok = t.cells.try_set(index, sink result);
+        }
+    }
+    t.basis.try_set(leaving, entering)
+}
+
+pub fn find_conflict(
+    columns: u64,
+    in coefficients: ChunkSeq[Int],
+    in bounds: ChunkSeq[Int],
+    work_budget: u64,
+    kernel_budget: u64
+) -> Option[ChunkSeq[Int]] {
+    let mut remaining = work_budget;
+    let mut t = match tableau(columns, in coefficients, in bounds, inout remaining) {
+        Option::Some(v) => v,
+        Option::None => return Option::None,
+    };
+    let z = zero();
+    loop {
+        // Bland's rule breaks ties by the variable ID, including slacks.
+        let mut leaving = t.basis.len();
+        let mut first = t.rhs;
+        for r in 0..t.basis.len() {
+            if !spend(inout remaining, 1) {
+                return Option::None;
+            }
+            let basic = t.basis.try_get(r).unwrap_or(t.rhs);
+            let bound = cell(in t, r, t.rhs);
+            if basic < first && compare(in bound, in z) < 0 {
+                first = basic;
+                leaving = r;
+            }
+        }
+        if leaving == t.basis.len() {
+            return Option::None;
+        }
+        let mut entering = t.rhs;
+        for j in 0..t.rhs {
+            if !spend(inout remaining, 1) {
+                return Option::None;
+            }
+            let v = cell(in t, leaving, j);
+            if compare(in v, in z) < 0 {
+                entering = j;
+                break;
+            }
+        }
+        if entering == t.rhs {
+            let mut weights = ChunkSeq::new[Int]();
+            for j in t.slacks..t.rhs {
+                weights.push(cell(in t, leaving, j));
+            }
+            if check_conflict(columns, in coefficients, in bounds, in weights, kernel_budget) {
+                return Option::Some(weights);
+            }
+            return Option::None;
+        }
+        if !pivot(inout t, leaving, entering, inout remaining) {
+            return Option::None;
+        }
+    }
+}
+
+test {
+    fn append(inout xs: ChunkSeq[Int], a: i64, b: i64) {
+        xs.push(from_i64(a));
+        xs.push(from_i64(b));
+    }
+    fn test_fraction_free_multirow_pivots() -> bool {
+        // 2x+y <= -2, x+3y <= -3, -3x-4y <= 4.
+        // Adding all three rows gives 0 <= -1.
+        let mut coeff = ChunkSeq::new[Int]();
+        append(inout coeff, 2, 1);
+        append(inout coeff, 1, 3);
+        append(inout coeff, -3, -4);
+        let mut bounds = ChunkSeq::new[Int]();
+        bounds.push(from_i64(-2));
+        bounds.push(from_i64(-3));
+        bounds.push(from_i64(4));
+        let weights = match find_conflict(2, in coeff, in bounds, 1024, 100000) {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
+        if !check_conflict(2, in coeff, in bounds, in weights, 100000)
+            || find_conflict(2, in coeff, in bounds, 1, 100000) != Option::None
+            || find_conflict(2, in coeff, in bounds, 1024, 0) != Option::None
+        {
+            return false;
+        }
+        let ok = bounds.try_set(2, from_i64(5));
+        !check_conflict(2, in coeff, in bounds, in weights, 100000)
+            && find_conflict(2, in coeff, in bounds, 1024, 100000) == Option::None
+    }
+    fn test_contradictory_constant_row() -> bool {
+        let coeff = ChunkSeq::new[Int]();
+        let mut bounds = ChunkSeq::new[Int]();
+        bounds.push(from_i64(-1));
+        find_conflict(0, in coeff, in bounds, 64, 1024) != Option::None
+            && find_conflict(1, in coeff, in bounds, 64, 1024) == Option::None
+    }
+    fn test_replay_inside_integer_cdcl() -> bool {
+        let mut coeff = ChunkSeq::new[Int]();
+        append(inout coeff, 1, 0);
+        append(inout coeff, 0, 1);
+        append(inout coeff, -1, -1);
+        let mut bounds = ChunkSeq::new[Int]();
+        bounds.push(zero());
+        bounds.push(zero());
+        bounds.push(from_i64(-1));
+        let mut atoms = @vesper/cert::big_arith_theory::Atoms {
+            columns: 2,
+            coefficients: coeff,
+            bounds: bounds
+        };
+        let mut input = ChunkSeq::new[u64]();
+        input.push(2);
+        input.push(4);
+        input.push(6);
+        let mut offsets = ChunkSeq::new[u64]();
+        for i in 0..4 {
+            offsets.push(i);
+        }
+        let receipt = match self::big_lia_search::refute(
+            in input,
+            in offsets,
+            in atoms,
+            4,
+            1024,
+            4096,
+            100000,
+            4096
+        ) {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
+        let ok = atoms.bounds.try_set(2, zero());
+        !@vesper/cert::big_arith_theory::check_integer_many(
+            in input,
+            in offsets,
+            in atoms,
+            in receipt.lemmas,
+            in receipt.refutation,
+            100000
+        )
+    }
+}
