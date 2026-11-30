@@ -1,0 +1,640 @@
+use @vesper/serde::{
+    Doc, Error, Kind, Limits, doc_new, doc_i64, doc_u64, string_decode, string_equals
+};
+use @vesper/serde::index::{tok};
+use self::{JsonBudget, SourceRange, decoded_string, lookup_checked, parsed};
+use self::asyncapi::{AsyncChannel, channels};
+
+const ROOT: u64 = 0;
+const BINDINGS_KEY: Str = "bindings";
+const KAFKA_KEY: Str = "kafka";
+const TOPIC_KEY: Str = "topic";
+const PARTITIONS_KEY: Str = "partitions";
+const REPLICAS_KEY: Str = "replicas";
+const VERSION_KEY: Str = "bindingVersion";
+const CONFIGURATION_KEY: Str = "topicConfiguration";
+const CLEANUP_KEY: Str = "cleanup.policy";
+const RETENTION_MS_KEY: Str = "retention.ms";
+const RETENTION_BYTES_KEY: Str = "retention.bytes";
+const DELETE_RETENTION_KEY: Str = "delete.retention.ms";
+const MAX_MESSAGE_BYTES_KEY: Str = "max.message.bytes";
+const KEY_VALIDATION_KEY: Str = "confluent.key.schema.validation";
+const VALUE_VALIDATION_KEY: Str = "confluent.value.schema.validation";
+const KEY_STRATEGY_KEY: Str = "confluent.key.subject.name.strategy";
+const VALUE_STRATEGY_KEY: Str = "confluent.value.subject.name.strategy";
+const COMPACT_POLICY: Str = "compact";
+const DELETE_POLICY: Str = "delete";
+const TRUE_LITERAL: Str = "true";
+const UNLIMITED_RETENTION: i64 = -1;
+const MAX_MESSAGE_CONFIG: i64 = 2147483647;
+
+copy struct CleanupPolicy {
+    compact: bool,
+    delete: bool,
+}
+
+copy struct TopicConfiguration {
+    cleanup: Option[CleanupPolicy],
+    retention_ms: Option[i64],
+    retention_bytes: Option[i64],
+    delete_retention_ms: Option[i64],
+    max_message_bytes: Option[i64],
+    key_validation: Option[bool],
+    value_validation: Option[bool],
+    key_strategy: Option[SourceRange],
+    value_strategy: Option[SourceRange],
+}
+
+copy struct KafkaBinding {
+    topic: Option[SourceRange],
+    partitions: Option[u64],
+    replicas: Option[u64],
+    version: Option[SourceRange],
+    configuration: Option[TopicConfiguration],
+}
+
+// Preserve channel identity and address and require identical inline Kafka
+// channel settings on existing channels. New channels are permitted. This
+// audit covers topic, partitions, replicas, bindingVersion, and the Kafka
+// topic configuration fields defined by the binding specification.
+pub fn preserves_kafka_channel_bindings(
+    in baseline: Slice[u8],
+    in candidate: Slice[u8],
+    budget: JsonBudget,
+    max_channels: u64
+) -> bool {
+    let old = match channels(in baseline, budget, max_channels) {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    let new = match channels(in candidate, budget, max_channels) {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    for channel in old.as_slice() {
+        let name = decode_range(in baseline, channel.name);
+        let mut replacement: Option[AsyncChannel] = Option::None;
+        for next in new.as_slice() {
+            if string_matches(in candidate, next.name, in name.as_slice()) {
+                replacement = Option::Some(next);
+                break;
+            }
+        }
+        let next = match replacement {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        if !same_optional_string(in baseline, channel.address, in candidate, next.address)
+            || !same_binding(
+                in baseline[channel.object.start..channel.object.end],
+                in candidate[next.object.start..next.object.end],
+                budget
+            )
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn same_binding(in baseline: Slice[u8], in candidate: Slice[u8], budget: JsonBudget) -> bool {
+    match (channel_binding(in baseline, budget), channel_binding(in candidate, budget)) {
+        (Option::Some(Option::None), Option::Some(Option::None)) => true,
+        (Option::Some(Option::Some(old)), Option::Some(Option::Some(new))) =>
+            old.partitions == new.partitions
+                && old.replicas == new.replicas
+                && same_optional_string(in baseline, old.topic, in candidate, new.topic)
+                && same_optional_string(in baseline, old.version, in candidate, new.version)
+                && same_topic_configuration(
+                    in baseline,
+                    old.configuration,
+                    in candidate,
+                    new.configuration
+                ),
+        _ => false,
+    }
+}
+
+fn same_topic_configuration(
+    in baseline: Slice[u8],
+    old: Option[TopicConfiguration],
+    in candidate: Slice[u8],
+    new: Option[TopicConfiguration]
+) -> bool {
+    match (old, new) {
+        (Option::None, Option::None) => true,
+        (Option::Some(a), Option::Some(b)) =>
+            a.cleanup == b.cleanup
+                && a.retention_ms == b.retention_ms
+                && a.retention_bytes == b.retention_bytes
+                && a.delete_retention_ms == b.delete_retention_ms
+                && a.max_message_bytes == b.max_message_bytes
+                && a.key_validation == b.key_validation
+                && a.value_validation == b.value_validation
+                && same_optional_string(in baseline, a.key_strategy, in candidate, b.key_strategy)
+                && same_optional_string(
+                    in baseline,
+                    a.value_strategy,
+                    in candidate,
+                    b.value_strategy
+                ),
+        _ => false,
+    }
+}
+
+fn same_optional_string(
+    in baseline: Slice[u8],
+    old: Option[SourceRange],
+    in candidate: Slice[u8],
+    new: Option[SourceRange]
+) -> bool {
+    match (old, new) {
+        (Option::None, Option::None) => true,
+        (Option::Some(a), Option::Some(b)) => same_string(in baseline, a, in candidate, b),
+        _ => false,
+    }
+}
+
+// The ranges are validated JSON string tokens from the channel reader.
+fn same_string(
+    in baseline: Slice[u8],
+    a: SourceRange,
+    in candidate: Slice[u8],
+    b: SourceRange
+) -> bool {
+    let decoded = decode_range(in candidate, b);
+    string_matches(in baseline, a, in decoded.as_slice())
+}
+
+fn decode_range(in input: Slice[u8], range: SourceRange) -> ChunkSeq[u8] {
+    let start = wrapping_add(range.start, 1);
+    let end = wrapping_sub(range.end, 1);
+    let mut decoded = ChunkSeq::new[u8]();
+    decoded.resize(wrapping_sub(end, start), 0);
+    let len = string_decode(in input[start..end], inout decoded[0..decoded.len()]);
+    decoded.truncate(len);
+    decoded
+}
+
+fn string_matches(in input: Slice[u8], range: SourceRange, in decoded: Slice[u8]) -> bool {
+    string_equals(in input[wrapping_add(range.start, 1)..wrapping_sub(range.end, 1)], in decoded)
+}
+
+fn parser_limits(budget: JsonBudget) -> Limits {
+    Limits {
+        max_input_bytes: budget.max_input_bytes,
+        max_depth: budget.max_depth,
+        max_tokens: budget.max_tokens,
+        max_string_bytes: budget.max_string_bytes,
+        max_total_string_bytes: budget.max_total_string_bytes,
+        max_work: budget.max_work,
+        max_index_bytes: budget.max_index_bytes
+    }
+}
+
+fn channel_binding(in input: Slice[u8], budget: JsonBudget) -> Option[Option[KafkaBinding]] {
+    let mut doc = doc_new();
+    if !parsed(inout doc, in input, parser_limits(budget)) {
+        return Option::None;
+    }
+    let (checked, bindings) = lookup_checked(
+        in doc,
+        in input,
+        ROOT,
+        in BINDINGS_KEY.as_bytes(),
+        budget.max_work
+    );
+    if !checked {
+        return Option::None;
+    }
+    let bindings = match bindings {
+        Option::Some(value) => value,
+        Option::None => return Option::Some(Option::None),
+    };
+    let binding_object = tok(in doc.tokens, bindings);
+    if binding_object.kind != Kind::Object {
+        return Option::None;
+    }
+    let key_index = wrapping_add(bindings, 1);
+    if key_index == binding_object.next {
+        return Option::Some(Option::None);
+    }
+    let key = match decoded_string(in doc, in input, key_index) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    let value = wrapping_add(key_index, 1);
+    if !key.as_slice().eq(in KAFKA_KEY.as_bytes())
+        || tok(in doc.tokens, value).next != binding_object.next
+    {
+        return Option::None;
+    }
+    match kafka_binding(in doc, in input, value) {
+        Option::Some(binding) => Option::Some(Option::Some(binding)),
+        Option::None => Option::None,
+    }
+}
+
+fn kafka_binding(in doc: Doc, in input: Slice[u8], index: u64) -> Option[KafkaBinding] {
+    let object = tok(in doc.tokens, index);
+    if object.kind != Kind::Object {
+        return Option::None;
+    }
+    let mut result = KafkaBinding {
+        topic: Option::None,
+        partitions: Option::None,
+        replicas: Option::None,
+        version: Option::None,
+        configuration: Option::None
+    };
+    let mut key = wrapping_add(index, 1);
+    while key < object.next {
+        let name = match decoded_string(in doc, in input, key) {
+            Option::Some(value) => value,
+            Option::None => return Option::None,
+        };
+        let field = wrapping_add(key, 1);
+        let value = tok(in doc.tokens, field);
+        let topic = name.as_slice().eq(in TOPIC_KEY.as_bytes());
+        let version = name.as_slice().eq(in VERSION_KEY.as_bytes());
+        if topic || version {
+            if value.kind != Kind::String || value.decoded_len == 0 {
+                return Option::None;
+            }
+            let span = Option::Some(SourceRange { start: value.start, end: value.end });
+            if topic {
+                result.topic = span;
+            } else {
+                result.version = span;
+            }
+        } else if name.as_slice().eq(in CONFIGURATION_KEY.as_bytes()) {
+            result.configuration = match topic_configuration(in doc, in input, field) {
+                Option::Some(value) => Option::Some(value),
+                Option::None => return Option::None,
+            };
+        } else {
+            let number = match positive_integer(in doc, in input, field) {
+                Option::Some(value) => Option::Some(value),
+                Option::None => return Option::None,
+            };
+            if name.as_slice().eq(in PARTITIONS_KEY.as_bytes()) {
+                result.partitions = number;
+            } else if name.as_slice().eq(in REPLICAS_KEY.as_bytes()) {
+                result.replicas = number;
+            } else {
+                return Option::None;
+            }
+        }
+        key = value.next;
+    }
+    Option::Some(result)
+}
+
+fn topic_configuration(in doc: Doc, in input: Slice[u8], index: u64) -> Option[TopicConfiguration] {
+    let object = tok(in doc.tokens, index);
+    if object.kind != Kind::Object {
+        return Option::None;
+    }
+    let mut configuration = TopicConfiguration {
+        cleanup: Option::None,
+        retention_ms: Option::None,
+        retention_bytes: Option::None,
+        delete_retention_ms: Option::None,
+        max_message_bytes: Option::None,
+        key_validation: Option::None,
+        value_validation: Option::None,
+        key_strategy: Option::None,
+        value_strategy: Option::None
+    };
+    let mut member = wrapping_add(index, 1);
+    while member < object.next {
+        let key = match decoded_string(in doc, in input, member) {
+            Option::Some(value) => value,
+            Option::None => return Option::None,
+        };
+        let name = key.as_slice();
+        let field = wrapping_add(member, 1);
+        let value = tok(in doc.tokens, field);
+        if name.eq(in CLEANUP_KEY.as_bytes()) {
+            configuration.cleanup = match cleanup_policy(in doc, in input, field) {
+                Option::Some(value) => Option::Some(value),
+                Option::None => return Option::None,
+            };
+        } else if name.eq(in KEY_VALIDATION_KEY.as_bytes())
+            || name.eq(in VALUE_VALIDATION_KEY.as_bytes())
+        {
+            if value.kind != Kind::Bool {
+                return Option::None;
+            }
+            let enabled = Option::Some(
+                input[value.start..value.end].eq(in TRUE_LITERAL.as_bytes())
+            );
+            if name.eq(in KEY_VALIDATION_KEY.as_bytes()) {
+                configuration.key_validation = enabled;
+            } else {
+                configuration.value_validation = enabled;
+            }
+        } else if name.eq(in KEY_STRATEGY_KEY.as_bytes())
+            || name.eq(in VALUE_STRATEGY_KEY.as_bytes())
+        {
+            if value.kind != Kind::String || value.decoded_len == 0 {
+                return Option::None;
+            }
+            let strategy = Option::Some(SourceRange { start: value.start, end: value.end });
+            if name.eq(in KEY_STRATEGY_KEY.as_bytes()) {
+                configuration.key_strategy = strategy;
+            } else {
+                configuration.value_strategy = strategy;
+            }
+        } else {
+            let number = match signed_integer(in doc, in input, field) {
+                Option::Some(value) => value,
+                Option::None => return Option::None,
+            };
+            if name.eq(in RETENTION_MS_KEY.as_bytes()) && number >= UNLIMITED_RETENTION {
+                configuration.retention_ms = Option::Some(number);
+            } else if name.eq(in RETENTION_BYTES_KEY.as_bytes()) && number >= UNLIMITED_RETENTION {
+                configuration.retention_bytes = Option::Some(number);
+            } else if name.eq(in DELETE_RETENTION_KEY.as_bytes()) && number >= 0 {
+                configuration.delete_retention_ms = Option::Some(number);
+            } else if name.eq(in MAX_MESSAGE_BYTES_KEY.as_bytes())
+                && number >= 0
+                && number <= MAX_MESSAGE_CONFIG
+            {
+                configuration.max_message_bytes = Option::Some(number);
+            } else {
+                return Option::None;
+            }
+        }
+        member = value.next;
+    }
+    Option::Some(configuration)
+}
+
+fn cleanup_policy(in doc: Doc, in input: Slice[u8], index: u64) -> Option[CleanupPolicy] {
+    let array = tok(in doc.tokens, index);
+    let mut member = wrapping_add(index, 1);
+    if array.kind != Kind::Array || member == array.next {
+        return Option::None;
+    }
+    let mut policy = CleanupPolicy { compact: false, delete: false };
+    while member < array.next {
+        let name = match decoded_string(in doc, in input, member) {
+            Option::Some(value) => value,
+            Option::None => return Option::None,
+        };
+        if name.as_slice().eq(in COMPACT_POLICY.as_bytes()) && !policy.compact {
+            policy.compact = true;
+        } else if name.as_slice().eq(in DELETE_POLICY.as_bytes()) && !policy.delete {
+            policy.delete = true;
+        } else {
+            return Option::None;
+        }
+        member = tok(in doc.tokens, member).next;
+    }
+    Option::Some(policy)
+}
+
+fn signed_integer(in doc: Doc, in input: Slice[u8], index: u64) -> Option[i64] {
+    handle Fail[Error] in {
+        Option::Some(doc_i64(in doc, in input, index))
+    } with {
+        return result => result,
+        raise(_, _) => Option::None,
+    }
+}
+
+fn positive_integer(in doc: Doc, in input: Slice[u8], index: u64) -> Option[u64] {
+    handle Fail[Error] in {
+        let value = doc_u64(in doc, in input, index);
+        if value > 0 {
+            Option::Some(value)
+        } else {
+            Option::None
+        }
+    } with {
+        return result => result,
+        raise(_, _) => Option::None,
+    }
+}
+
+test {
+    use @vesper/serde::json::{JsonWrite, Value, json};
+
+    fn test_kafka_audit_matches_decoded_channel_addresses_and_topics() -> bool {
+        handle Fail[Error] in {
+            let binding = json {
+                "topic": "events",
+                "partitions": 4,
+                "replicas": 3,
+                "bindingVersion": "0.5.0"
+            };
+            let old = document(in binding);
+            let new = "{\"asyncapi\":\"3.0.0\",\"channels\":{\"added\":{\"address\":\"other\"},\"\\u0065vents\":{\"address\":\"\\u0065vents\",\"bindings\":{\"kafka\":{\"bindingVersion\":\"0.5.0\",\"replicas\":3,\"partitions\":4,\"topic\":\"eve\\u006ets\"}}}}}"; // json-literal-allow: compare decoded channel, address, and topic spellings
+            preserves_kafka_channel_bindings(in old.as_slice(), in new.as_bytes(), budget(), 2)
+                && !preserves_kafka_channel_bindings(
+                    in old.as_slice(),
+                    in new.as_bytes(),
+                    budget(),
+                    1
+                )
+        } with {
+            return result => result,
+            raise(_, _) => false,
+        }
+    }
+
+    fn test_kafka_audit_rejects_narrowed_partitions() -> bool {
+        handle Fail[Error] in {
+            let old = document(
+                in json {
+                    "partitions": 4
+                }
+            );
+            let narrower = document(
+                in json {
+                    "partitions": 3
+                }
+            );
+            !preserves_kafka_channel_bindings(
+                in old.as_slice(),
+                in narrower.as_slice(),
+                budget(),
+                1
+            )
+        } with {
+            return result => result,
+            raise(_, _) => false,
+        }
+    }
+
+    fn test_kafka_audit_rejects_unsupported_bindings() -> bool {
+        handle Fail[Error] in {
+            let reference = bytes(
+                in json {
+                    "bindings": {
+                        "$ref": "#/components/channelBindings/Events"
+                    }
+                }
+            );
+            let configuration = bytes(
+                in json {
+                    "bindings": {
+                        "kafka": {
+                            "topicConfiguration": {
+                                "vendor.custom": true
+                            }
+                        }
+                    }
+                }
+            );
+            let invalid = bytes(
+                in json {
+                    "bindings": {
+                        "kafka": {
+                            "replicas": 0
+                        }
+                    }
+                }
+            );
+            channel_binding(in reference.as_slice(), budget()) == Option::None
+                && channel_binding(in configuration.as_slice(), budget()) == Option::None
+                && channel_binding(in invalid.as_slice(), budget()) == Option::None
+        } with {
+            return result => result,
+            raise(_, _) => false,
+        }
+    }
+
+    fn test_kafka_topic_configuration_preserves_cleanup_policy_set() -> bool {
+        handle Fail[Error] in {
+            let old_configuration = json {
+                "cleanup.policy": ["delete", "compact"],
+                "retention.ms": -1,
+                "confluent.key.schema.validation": true,
+                "confluent.value.subject.name.strategy": "RecordNameStrategy"
+            };
+            let new_configuration = json {
+                "confluent.value.subject.name.strategy": "RecordNameStrategy",
+                "confluent.key.schema.validation": true,
+                "retention.ms": -1,
+                "cleanup.policy": ["compact", "delete"]
+            };
+            let old = document(
+                in json {
+                    "topicConfiguration": old_configuration
+                }
+            );
+            let new = document(
+                in json {
+                    "topicConfiguration": new_configuration
+                }
+            );
+            preserves_kafka_channel_bindings(in old.as_slice(), in new.as_slice(), budget(), 1)
+        } with {
+            return result => result,
+            raise(_, _) => false,
+        }
+    }
+
+    fn test_kafka_topic_configuration_rejects_shorter_retention() -> bool {
+        handle Fail[Error] in {
+            let unlimited = json {
+                "retention.ms": -1
+            };
+            let limited = json {
+                "retention.ms": 1000
+            };
+            let old = document(
+                in json {
+                    "topicConfiguration": unlimited
+                }
+            );
+            let new = document(
+                in json {
+                    "topicConfiguration": limited
+                }
+            );
+            !preserves_kafka_channel_bindings(in old.as_slice(), in new.as_slice(), budget(), 1)
+        } with {
+            return result => result,
+            raise(_, _) => false,
+        }
+    }
+
+    fn test_kafka_topic_configuration_rejects_malformed_values() -> bool {
+        handle Fail[Error] in {
+            let invalid = bytes(
+                in json {
+                    "duplicatePolicy": {
+                        "cleanup.policy": ["delete", "delete"]
+                    },
+                    "invalidPolicy": {
+                        "cleanup.policy": ["truncate"]
+                    },
+                    "invalidRetention": {
+                        "retention.bytes": -2
+                    },
+                    "invalidValidation": {
+                        "confluent.key.schema.validation": "true"
+                    },
+                    "messageSizeOverflow": {
+                        "max.message.bytes": 2147483648
+                    }
+                }
+            );
+            let mut doc = doc_new();
+            if !parsed(inout doc, in invalid.as_slice(), parser_limits(budget())) {
+                return false;
+            }
+            let mut member = wrapping_add(ROOT, 1);
+            let end = tok(in doc.tokens, ROOT).next;
+            while member < end {
+                let value = wrapping_add(member, 1);
+                if topic_configuration(in doc, in invalid.as_slice(), value) != Option::None {
+                    return false;
+                }
+                member = tok(in doc.tokens, value).next;
+            }
+            true
+        } with {
+            return result => result,
+            raise(_, _) => false,
+        }
+    }
+
+    fn document(in kafka: Value) -> ChunkSeq[u8] eff [Fail[Error]] {
+        let channel = json {
+            "address": "events",
+            "bindings": {
+                "kafka": kafka
+            }
+        };
+        bytes(
+            in json {
+                "asyncapi": "3.0.0",
+                "channels": {
+                    "events": channel
+                }
+            }
+        )
+    }
+
+    fn bytes(in value: Value) -> ChunkSeq[u8] eff [Fail[Error]] {
+        let mut result = ChunkSeq::new[u8]();
+        value.write_json(inout result);
+        result
+    }
+
+    fn budget() -> JsonBudget {
+        JsonBudget {
+            max_input_bytes: 2048,
+            max_depth: 32,
+            max_tokens: 256,
+            max_string_bytes: 1024,
+            max_total_string_bytes: 2048,
+            max_work: 50000,
+            max_index_bytes: 32768
+        }
+    }
+}
