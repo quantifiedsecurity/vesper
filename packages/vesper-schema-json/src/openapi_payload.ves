@@ -4,19 +4,13 @@ use self::{
     JsonBudget, SourceRange, parsed, lookup, lookup_checked, decoded_string, resolve_fragment
 };
 use self::openapi::{operations, response_statuses_with_references, response_for_status};
-use self::schema_emit::{emit_record};
-use self::typed_emit::{emit_typed_decoder};
+use self::schema_all_of::{AllOfReferenceLimits, PayloadOutput, emit_payload};
 use self::typed_codec::{emit_typed_codec};
 
 const ROOT: u64 = 0;
 const REF_OBJECT_TOKENS: u64 = 3;
 const REFERENCE_KEY: Str = "$ref";
 const JSON_MEDIA_TYPE: Str = "application/json";
-
-enum ResponseTypedOutput {
-    ResponseDecoder,
-    ResponseCodec
-}
 
 // Resolve a payload component and its selected media schema. Each level
 // follows at most one local reference. Reference siblings fail closed.
@@ -236,7 +230,16 @@ pub fn emit_response_record(
         Option::Some(value) => value,
         Option::None => return Option::None,
     };
-    emit_record(in input, schema, in record_name, budget, max_fields, max_output_bytes)
+    emit_payload(
+        in input,
+        schema,
+        in record_name,
+        budget,
+        max_fields,
+        max_output_bytes,
+        PayloadOutput::PayloadRecord,
+        AllOfReferenceLimits { max_bytes: max_reference_bytes, max_steps: max_pointer_steps }
+    )
 }
 
 // The corresponding typed decoder uses the same partial response/schema
@@ -270,7 +273,7 @@ pub fn emit_response_decoder(
         max_reference_bytes,
         max_pointer_steps,
         max_output_bytes,
-        ResponseTypedOutput::ResponseDecoder
+        PayloadOutput::PayloadDecoder
     )
 }
 
@@ -304,7 +307,7 @@ pub fn emit_response_codec(
         max_reference_bytes,
         max_pointer_steps,
         max_output_bytes,
-        ResponseTypedOutput::ResponseCodec
+        PayloadOutput::PayloadCodec
     )
 }
 
@@ -322,7 +325,7 @@ fn emit_response_typed(
     max_reference_bytes: u64,
     max_pointer_steps: u64,
     max_output_bytes: u64,
-    output: ResponseTypedOutput
+    output: PayloadOutput
 ) -> Option[ChunkSeq[u8]] {
     let found = match operations(in input, budget, max_paths, max_members, max_operations) {
         Option::Some(value) => value,
@@ -356,26 +359,16 @@ fn emit_response_typed(
         Option::Some(value) => value,
         Option::None => return Option::None,
     };
-    match output {
-        ResponseTypedOutput::ResponseDecoder =>
-            emit_typed_decoder(
-                in input,
-                schema,
-                in record_name,
-                budget,
-                max_fields,
-                max_output_bytes
-            ),
-        ResponseTypedOutput::ResponseCodec =>
-            emit_typed_codec(
-                in input,
-                schema,
-                in record_name,
-                budget,
-                max_fields,
-                max_output_bytes
-            ),
-    }
+    emit_payload(
+        in input,
+        schema,
+        in record_name,
+        budget,
+        max_fields,
+        max_output_bytes,
+        output,
+        AllOfReferenceLimits { max_bytes: max_reference_bytes, max_steps: max_pointer_steps }
+    )
 }
 
 test {
@@ -707,5 +700,92 @@ test {
                 256
             )
                 == Option::None
+    }
+
+    fn test_response_codec_emits_composed_record() -> bool {
+        handle Fail[Error] in {
+            let field = json {
+                "type": "boolean",
+                "enum": [false]
+            };
+            let branch = json {
+                "type": "object",
+                "properties": {
+                    "flag": field
+                },
+                "required": ["flag"]
+            };
+            let schema = json {
+                "allOf": [
+                    {
+                        "$ref": "#/components/schemas/Flag"
+                    }
+                ]
+            };
+            let paths = response_paths(in schema);
+            let document = json {
+                "openapi": "3.1.0",
+                "components": {
+                    "schemas": {
+                        "Flag": branch
+                    }
+                },
+                "paths": paths
+            };
+            let mut input = ChunkSeq::new[u8]();
+            document.write_json(inout input);
+            let mut flat = ChunkSeq::new[u8]();
+            branch.write_json(inout flat);
+            let range = SourceRange { start: 0, end: flat.len() };
+            let expected = match emit_typed_codec(
+                in flat.as_slice(),
+                range,
+                in "Flag".as_bytes(),
+                budget(),
+                1,
+                8192
+            ) {
+                Option::Some(value) => value,
+                Option::None => return false,
+            };
+            let actual = match emit_response_codec(
+                in input.as_slice(),
+                in "Flag".as_bytes(),
+                budget(),
+                0,
+                200,
+                1,
+                1,
+                1,
+                1,
+                1,
+                64,
+                4,
+                8192
+            ) {
+                Option::Some(value) => value,
+                Option::None => return false,
+            };
+            actual.as_slice().eq(in expected.as_slice())
+                && emit_response_codec(
+                    in input.as_slice(),
+                    in "Flag".as_bytes(),
+                    budget(),
+                    0,
+                    200,
+                    1,
+                    1,
+                    1,
+                    1,
+                    1,
+                    64,
+                    2,
+                    8192
+                )
+                    == Option::None
+        } with {
+            return result => result,
+            raise(_error, _continuation) => false,
+        }
     }
 }
