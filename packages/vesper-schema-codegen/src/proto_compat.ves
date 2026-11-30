@@ -4,6 +4,154 @@ use self::proto_presence::{
     parse_presence, resolve_scalar_presence, FieldPresence, ResolvedPresence
 };
 use self::proto_interop_repeated::{compile_schema as compile_repeated_schema, normalized_source};
+use self::proto_descriptor_graph::{
+    DescriptorGraph, DescriptorField, DescriptorLimits, DescriptorCardinality,
+    read_descriptor_graph, read_descriptor_fields
+};
+use self::proto_bytes::{ByteRange};
+
+fn descriptor_names_equal(
+    in old: Slice[u8],
+    a: ByteRange,
+    in new: Slice[u8],
+    b: ByteRange
+) -> bool {
+    old[a.start..a.end].eq(in new[b.start..b.end])
+}
+
+fn matching_message(
+    in old_name: Slice[u8],
+    in graph: DescriptorGraph,
+    inout work: u64
+) -> Option[u32] {
+    let mut index: u32 = 0;
+    for message in graph.messages.as_slice() {
+        if work == 0 {
+            return Option::None;
+        }
+        work = wrapping_sub(work, 1);
+        if graph.names[message.name.start..message.name.end].eq(in old_name) {
+            return Option::Some(index);
+        }
+        index = wrapping_add(index, 1);
+    }
+    Option::None
+}
+
+fn matching_field(
+    in fields: Slice[DescriptorField],
+    parent: u32,
+    number: u64,
+    inout work: u64
+) -> Option[Option[DescriptorField]] {
+    for field in fields {
+        if work == 0 {
+            return Option::None;
+        }
+        work = wrapping_sub(work, 1);
+        if field.parent == parent && field.number == number {
+            return Option::Some(Option::Some(field));
+        }
+    }
+    Option::Some(Option::None)
+}
+
+fn unchanged_field(
+    in old: Slice[u8],
+    previous: DescriptorField,
+    in new: Slice[u8],
+    current: DescriptorField
+) -> bool {
+    if previous.kind != current.kind
+        || previous.cardinality != current.cardinality
+        || previous.oneof_index != current.oneof_index
+        || previous.proto3_optional != current.proto3_optional
+        || !descriptor_names_equal(in old, previous.name, in new, current.name)
+    {
+        return false;
+    }
+    match (previous.type_name, current.type_name) {
+        (Option::Some(a), Option::Some(b)) => descriptor_names_equal(in old, a, in new, b),
+        (Option::None, Option::None) => true,
+        _ => false,
+    }
+}
+
+// Conservative structural audit of named messages and field descriptors.
+// Add optional or repeated fields outside oneofs in retained messages, or
+// add new messages. Every prior message and field must still be present.
+// File features, reservations, enum definitions and APIs are audited separately.
+pub fn preserves_descriptor_fields(
+    in old: Slice[u8],
+    in new: Slice[u8],
+    limits: DescriptorLimits,
+    max_fields: u64,
+    max_comparisons: u64
+) -> bool {
+    let old_graph = match read_descriptor_graph(in old, limits) {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    let new_graph = match read_descriptor_graph(in new, limits) {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    let old_fields = match read_descriptor_fields(in old, in old_graph, limits, max_fields) {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    let new_fields = match read_descriptor_fields(in new, in new_graph, limits, max_fields) {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    let mut work = max_comparisons;
+    let mut parent: u32 = 0;
+    for message in old_graph.messages.as_slice() {
+        let name = old_graph.names[message.name.start..message.name.end];
+        let replacement = match matching_message(in name, in new_graph, inout work) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        for field in old_fields.as_slice() {
+            if work == 0 {
+                return false;
+            }
+            work = wrapping_sub(work, 1);
+            if field.parent != parent {
+                continue;
+            }
+            let current = match matching_field(
+                in new_fields.as_slice(),
+                replacement,
+                field.number,
+                inout work
+            ) {
+                Option::Some(Option::Some(value)) => value,
+                _ => return false,
+            };
+            if !unchanged_field(in old, field, in new, current) {
+                return false;
+            }
+        }
+        for field in new_fields.as_slice() {
+            if work == 0 {
+                return false;
+            }
+            work = wrapping_sub(work, 1);
+            if field.parent == replacement
+                && (field.oneof_index != Option::None
+                    || field.cardinality == DescriptorCardinality::SingularRequired)
+            {
+                match matching_field(in old_fields.as_slice(), parent, field.number, inout work) {
+                    Option::Some(Option::Some(_)) => (),
+                    _ => return false,
+                }
+            }
+        }
+        parent = wrapping_add(parent, 1);
+    }
+    true
+}
 
 // Conservative compatibility check for the currently supported single flat
 // message subset. It is not a complete descriptor or source SemVer audit:
@@ -222,6 +370,73 @@ pub fn compatible(
 }
 
 test {
+    fn descriptor_limits() -> DescriptorLimits {
+        DescriptorLimits {
+            max_bytes: 128,
+            max_fields_per_record: 8,
+            max_messages: 4,
+            max_message_depth: 4,
+            max_references: 4,
+            max_name_bytes: 64,
+            max_name_lookups: 32,
+        }
+    }
+
+    fn test_descriptor_audit_resolves_qualified_names_after_reordering() -> bool {
+        let old = "\x0a\x2f\x12\x01\x70\x22\x0f\x0a\x01\x41\x12\x0a\x0a\x02\x69\x64\x18\x01\x20\x01\x28\x05\x22\x19\x0a\x01\x42\x12\x14\x0a\x06\x70\x61\x72\x65\x6e\x74\x18\x01\x20\x01\x28\x0b\x32\x04\x2e\x70\x2e\x41";
+        let extended = "\x0a\x43\x12\x01\x70\x22\x19\x0a\x01\x42\x12\x14\x0a\x06\x70\x61\x72\x65\x6e\x74\x18\x01\x20\x01\x28\x0b\x32\x04\x2e\x70\x2e\x41\x22\x1e\x0a\x01\x41\x12\x0d\x0a\x05\x61\x64\x64\x65\x64\x18\x02\x20\x01\x28\x08\x12\x0a\x0a\x02\x69\x64\x18\x01\x20\x01\x28\x05\x22\x03\x0a\x01\x43";
+        let changed_target = "\x0a\x34\x12\x01\x70\x22\x0f\x0a\x01\x41\x12\x0a\x0a\x02\x69\x64\x18\x01\x20\x01\x28\x05\x22\x19\x0a\x01\x42\x12\x14\x0a\x06\x70\x61\x72\x65\x6e\x74\x18\x01\x20\x01\x28\x0b\x32\x04\x2e\x70\x2e\x43\x22\x03\x0a\x01\x43";
+        preserves_descriptor_fields(
+            in old.as_bytes(),
+            in extended.as_bytes(),
+            descriptor_limits(),
+            4,
+            64
+        )
+            && !preserves_descriptor_fields(
+                in old.as_bytes(),
+                in extended.as_bytes(),
+                descriptor_limits(),
+                4,
+                1
+            )
+            && !preserves_descriptor_fields(
+                in old.as_bytes(),
+                in changed_target.as_bytes(),
+                descriptor_limits(),
+                4,
+                64
+            )
+    }
+
+    fn test_descriptor_audit_rejects_wire_changes() -> bool {
+        let old = "\x0a\x2f\x12\x01\x70\x22\x0f\x0a\x01\x41\x12\x0a\x0a\x02\x69\x64\x18\x01\x20\x01\x28\x05\x22\x19\x0a\x01\x42\x12\x14\x0a\x06\x70\x61\x72\x65\x6e\x74\x18\x01\x20\x01\x28\x0b\x32\x04\x2e\x70\x2e\x41";
+        let renumbered = "\x0a\x2f\x12\x01\x70\x22\x0f\x0a\x01\x41\x12\x0a\x0a\x02\x69\x64\x18\x02\x20\x01\x28\x05\x22\x19\x0a\x01\x42\x12\x14\x0a\x06\x70\x61\x72\x65\x6e\x74\x18\x01\x20\x01\x28\x0b\x32\x04\x2e\x70\x2e\x41";
+        let changed_kind = "\x0a\x2f\x12\x01\x70\x22\x0f\x0a\x01\x41\x12\x0a\x0a\x02\x69\x64\x18\x01\x20\x01\x28\x07\x22\x19\x0a\x01\x42\x12\x14\x0a\x06\x70\x61\x72\x65\x6e\x74\x18\x01\x20\x01\x28\x0b\x32\x04\x2e\x70\x2e\x41";
+        let required_added = "\x0a\x3e\x12\x01\x70\x22\x1e\x0a\x01\x41\x12\x0a\x0a\x02\x69\x64\x18\x01\x20\x01\x28\x05\x12\x0d\x0a\x05\x61\x64\x64\x65\x64\x18\x02\x20\x02\x28\x08\x22\x19\x0a\x01\x42\x12\x14\x0a\x06\x70\x61\x72\x65\x6e\x74\x18\x01\x20\x01\x28\x0b\x32\x04\x2e\x70\x2e\x41";
+        !preserves_descriptor_fields(
+            in old.as_bytes(),
+            in renumbered.as_bytes(),
+            descriptor_limits(),
+            4,
+            64
+        )
+            && !preserves_descriptor_fields(
+                in old.as_bytes(),
+                in changed_kind.as_bytes(),
+                descriptor_limits(),
+                4,
+                64
+            )
+            && !preserves_descriptor_fields(
+                in old.as_bytes(),
+                in required_added.as_bytes(),
+                descriptor_limits(),
+                4,
+                64
+            )
+    }
+
     fn test_repeated_uint64_encoding_changes_remain_wire_compatible() -> bool {
         let packed = "syntax = \"proto3\"; message M { repeated uint64 a = 1 [packed = true]; }";
         let expanded = "syntax = \"proto3\"; message M { repeated uint64 a = 1 [packed = false]; }";
