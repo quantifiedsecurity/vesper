@@ -1,6 +1,11 @@
 use crate::ast::{Diagnostic, Span};
 use logos::Logos;
 
+/// Semantic name of a lower-case identifier. The token span retains its spelling.
+pub(crate) fn lower_name(text: &str) -> &str {
+    text.strip_prefix("r#").unwrap_or(text)
+}
+
 // Keep the decoder's table in declaration order, which is also the
 // discriminant layout used by the Vesper front end.
 macro_rules! token_kinds {
@@ -24,7 +29,7 @@ token_kinds! {
     BlockComment,
     #[regex(r"[A-Z][A-Za-z0-9_]*")]
     Upper,
-    #[regex(r"[a-z_][A-Za-z0-9_]*")]
+    #[regex(r"(r#)?[a-z_][A-Za-z0-9_]*")]
     Lower,
     #[regex(
         r"[0-9][0-9_]*\.[0-9][0-9_]*([eE][+-]?[0-9][0-9_]*)?|[0-9][0-9_]*[eE][+-]?[0-9][0-9_]*"

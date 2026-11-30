@@ -70,30 +70,36 @@ fn chains_past_the_parser_limit_are_still_refused() {
     assert!(format_source(&source, Limits::default()).is_err());
 }
 
-/// `effect (`, `handle (`, `sink (` and `inout (` are calls of values named
-/// so (#1244), glued like `eff (`.
+/// Contextual and escaped names glue their call parentheses.
 #[test]
 fn contextual_names_glue_their_call_parentheses() {
     let out = formats(
-        "fn effect ( ) -> u64 { 1 } fn handle (x: u64) -> u64 { x } fn f(sink: u64) -> u64 { sink (1) + handle (sink) + effect () }",
+        "fn effect ( ) -> u64 { 1 } fn handle (x: u64) -> u64 { x } fn f(r#sink: u64) -> u64 { r#sink (1) + handle (r#sink) + effect () }",
     );
     assert!(out.contains("fn effect() -> u64"), "{out}");
     assert!(out.contains("fn handle(x: u64)"), "{out}");
-    assert!(out.contains("sink(1) + handle(sink) + effect()"), "{out}");
+    assert!(
+        out.contains("r#sink(1) + handle(r#sink) + effect()"),
+        "{out}"
+    );
     // A pass mode keeps its space before an operand.
     let out = formats("fn f(sink s: S, inout t: T) { g(sink s, inout t.a); }");
     assert!(out.contains("g(sink s, inout t.a)"), "{out}");
+    let out = formats("fn f() { g(sink (1, 2), sink [3, 4], sink -5); }");
+    assert!(
+        out.contains("g(sink (1, 2), sink [3, 4], sink -5)"),
+        "{out}"
+    );
 }
 
-/// The four words used as names keep a name's spacing before `-`, `[` and
-/// `?` (#1244).
+/// Contextual and escaped names keep ordinary operator spacing.
 #[test]
 fn contextual_names_space_like_names() {
     let out = formats(
-        "fn f(sink: u64, v: S) -> u64 { let a = sink - 1; let b = v.sink[0]; let c = v.handle - a; g(sink - 1, inout x) }",
+        "fn f(r#sink: u64, v: S) -> u64 { let a = r#sink - 1; let b = v.r#sink[0]; let c = v.handle - a; g(r#sink - 1, inout x) }",
     );
-    assert!(out.contains("let a = sink - 1;"), "{out}");
-    assert!(out.contains("let b = v.sink[0];"), "{out}");
+    assert!(out.contains("let a = r#sink - 1;"), "{out}");
+    assert!(out.contains("let b = v.r#sink[0];"), "{out}");
     assert!(out.contains("let c = v.handle - a;"), "{out}");
-    assert!(out.contains("g(sink - 1, inout x)"), "{out}");
+    assert!(out.contains("g(r#sink - 1, inout x)"), "{out}");
 }

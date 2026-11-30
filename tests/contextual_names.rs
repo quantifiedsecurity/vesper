@@ -1,10 +1,4 @@
-//! `effect`, `handle`, `sink` and `inout` are contextual (self-hosting SH3
-//! lane 5, #1244). `effect` starts only an item; `handle` starts a handle
-//! expression only before its effect (`handle E`, `handle l: E`,
-//! `handle self::m::E`); `sink` and `inout` are pass modes in a parameter
-//! list only before the parameter's name, and in an argument list only before
-//! a token that starts an operand and cannot continue a value named `sink`.
-//! Everywhere else a name is expected they are names.
+//! Contextual effect names and escaped pass keywords in executable programs.
 use vesper::{check, native, parser, runtime::Runtime};
 
 fn accepted(source: &str) -> check::World {
@@ -45,8 +39,8 @@ fn main() -> u64 {
     let mut ticket = Ticket { n: 38 };
     let mut values = ChunkSeq[u64]::new();
     (inout values).push(3);
-    let sink: u64 = 0;
-    (inout ticket).bump((in values).len() +% (sink | 3));
+    let r#sink: u64 = 0;
+    (inout ticket).bump((in values).len() +% (r#sink | 3));
     (sink ticket).finish()
 }",
         ),
@@ -105,8 +99,8 @@ fn lane_repros() {
     assert_eq!(both("fn main() -> u64 { let effect = 1; effect }"), "1");
     assert_eq!(
         both(
-            "struct S { sink: u64, inout: u8 }
-fn main() -> u64 { let s = S { sink: 3, inout: 4 }; wrapping_add(s.sink, widen_u64(s.inout)) }"
+            "struct S { r#sink: u64, r#inout: u8 }
+fn main() -> u64 { let s = S { r#sink: 3, r#inout: 4 }; wrapping_add(s.r#sink, widen_u64(s.r#inout)) }"
         ),
         "7"
     );
@@ -117,54 +111,51 @@ fn pass_words_as_parameter_names_and_modes() {
     assert_eq!(
         both(
             "struct Box2 { v: u64 }
-fn take(sink sink: Box2) -> u64 { sink.v }
-fn bump(inout inout: u64) { inout = wrapping_add(inout, 1); }
-fn pair(sink: u64, inout: u64) -> u64 { wrapping_add(sink, inout) }
+fn take(sink r#sink: Box2) -> u64 { r#sink.v }
+fn bump(inout r#inout: u64) { r#inout = wrapping_add(r#inout, 1); }
+fn pair(r#sink: u64, r#inout: u64) -> u64 { wrapping_add(r#sink, r#inout) }
 fn main() -> u64 {
-    let mut sink: u64 = 10;
-    bump(inout sink);
-    let inout = pair(sink, 20);
+    let mut r#sink: u64 = 10;
+    bump(inout r#sink);
+    let r#inout = pair(r#sink, 20);
     let b = Box2 { v: 9 };
-    wrapping_add(inout, take(sink b))
+    wrapping_add(r#inout, take(sink b))
 }"
         ),
         "40"
     );
 }
 
-/// In an argument list `sink` before `,`, `)`, `.`, `(`, `[` or an operator
-/// is a value named `sink`, not a pass mode.
+/// Escaped names work as arguments, fields and function names.
 #[test]
 fn pass_words_as_argument_values() {
     assert_eq!(
         both(
-            "copy struct P { sink: u64 }
+            "copy struct P { r#sink: u64 }
 fn id(x: u64) -> u64 { x }
-fn sink(x: u64) -> u64 { wrapping_add(x, 100) }
+fn r#sink(x: u64) -> u64 { wrapping_add(x, 100) }
 fn main() -> u64 {
-    let inout: u64 = 1;
-    let p = P { sink: 2 };
-    let a = id(inout);
-    let b = id(p.sink);
-    let c = id(wrapping_add(inout, 3));
-    let d = id(sink(4));
+    let r#inout: u64 = 1;
+    let p = P { r#sink: 2 };
+    let a = id(r#inout);
+    let b = id(p.r#sink);
+    let c = id(wrapping_add(r#inout, 3));
+    let d = id(r#sink(4));
     wrapping_add(wrapping_add(a, b), wrapping_add(c, d))
 }"
         ),
         "111"
     );
-    // `sink` followed by an operator is the value.
     assert_eq!(
         both(
             "fn id(x: u64) -> u64 { x }
-fn main() -> u64 { let sink: u64 = 5; id(sink - 1) }"
+fn main() -> u64 { let r#sink: u64 = 5; id(r#sink - 1) }"
         ),
         "4"
     );
 }
 
-/// Before a closure's `|` or `||` the word is a mode: closures are passed by
-/// `sink` far more often than a value named `sink` is or-ed.
+/// A sink parameter accepts both closure forms.
 #[test]
 fn pass_words_before_closures_are_modes() {
     assert_eq!(
@@ -177,9 +168,29 @@ fn main() -> u64 { wrapping_add(call(sink || 40), apply(sink |x: u64| x)) }"
     );
     // A value named `sink` is or-ed in parentheses.
     assert_eq!(
-        both("fn id(x: u64) -> u64 { x }\nfn main() -> u64 { let sink: u64 = 40; id((sink) | 2) }"),
+        both(
+            "fn id(x: u64) -> u64 { x }\nfn main() -> u64 { let r#sink: u64 = 40; id((r#sink) | 2) }"
+        ),
         "42"
     );
+}
+
+#[test]
+fn pass_markers_accept_grouped_and_prefix_operands() {
+    assert_eq!(
+        both(
+            "fn pair(sink p: (i64, i64)) -> i64 { let (a, b) = p; a +% b }
+fn array(sink a: [i64; 2]) -> i64 { a[0] +% a[1] }
+fn scalar(sink n: i64) -> i64 { n }
+fn main() -> i64 { pair(sink (18, 2)) +% array(sink [3, 20]) +% scalar(sink -1) }"
+        ),
+        "42"
+    );
+    for word in ["sink", "inout", "in"] {
+        let source = format!("fn invalid({word}: u64) {{}}");
+        let parsed = parser::parse(&source);
+        assert!(!parsed.diagnostics.is_empty(), "{source}");
+    }
 }
 
 #[test]
@@ -226,7 +237,7 @@ fn for_patterns_and_paths() {
 impl Row { fn handle(n: u64) -> Row { Row { n } } }
 fn main() -> u64 {
     let mut total: u64 = 0;
-    for sink in 0..4 { total = wrapping_add(total, sink); }
+    for r#sink in 0..4 { total = wrapping_add(total, r#sink); }
     for effect in 0..2 { total = wrapping_add(total, effect); }
     wrapping_add(total, Row::handle(35).n)
 }"

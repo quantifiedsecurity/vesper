@@ -586,6 +586,31 @@ fn main() -> u64 {
         );
         let exclusive_view = sequence.replace("inout work, cap", "inout work, inout cap");
 
+        let replace = r#"struct Budget { cap: String }
+fn reset(inout budget.cap: Budget) -> u64 {
+    let old = replace(inout budget.cap, String::new());
+    old.len() +% budget.cap.len()
+}
+fn main() -> u64 {
+    let mut budget = Budget { cap: String::new() };
+    budget.cap.push_str("abcd");
+    38 +% reset(inout budget)
+}"#;
+        let component = build(&compiler, &dir, "replace-projected-field", replace).unwrap();
+        assert_eq!(
+            support::run(&component, &support::Ctx::default()).unwrap(),
+            42
+        );
+        let replace_shared_value = r#"struct Budget { work: String, cap: String }
+fn illegal(budget.{inout work, cap}: Budget) -> u64 {
+    let old = replace(inout budget.work, sink budget.cap);
+    old.len()
+}
+fn main() -> u64 {
+    let mut budget = Budget { work: String::new(), cap: String::new() };
+    illegal(inout budget)
+}"#;
+
         let write = source.replace("budget.work = budget.work +% 1", "budget.cap.maximum = 1");
         let overlap = source.replace("inout work, cap", "inout work, inout cap");
         let method = r#"struct Budget { work: u64, idle: ChunkSeq[u64] }
@@ -636,10 +661,45 @@ fn main() -> u64 {
             ("shared-move", moved, "E0305"),
             ("shared-constructor-payload", constructor, "E0305"),
             ("exclusive-projected-view", exclusive_view.as_str(), "E0301"),
+            ("replace-shared-value", replace_shared_value, "E0305"),
         ] {
             let error = build(&compiler, &dir, name, invalid).unwrap_err();
             assert!(error.contains(code), "{name}: {error}");
         }
+    });
+}
+
+#[test]
+fn stage2_resolves_escaped_lower_names() {
+    with_large_stack(|| {
+        let dir = fresh("raw-identifiers");
+        let compiler = stage_a(&dir);
+        let source = r#"
+struct Record { r#out: u64 }
+fn read(r#in: Record) -> u64 { r#in.r#out }
+fn main() -> u64 {
+    let record = Record { r#out: 42 };
+    read(record)
+}
+"#;
+        let component = build(&compiler, &dir, "raw-identifiers", source).unwrap();
+        assert_eq!(
+            support::run(&component, &support::Ctx::default()).unwrap(),
+            42
+        );
+        let grouped = r#"
+fn pair(sink p: (i64, i64)) -> i64 { let (a, b) = p; a +% b }
+fn array(sink a: [i64; 2]) -> i64 { a[0] +% a[1] }
+fn scalar(sink n: i64) -> i64 { n }
+fn main() -> u64 { (pair(sink (18, 2)) +% array(sink [3, 20]) +% scalar(sink -1)) as% u64 }
+"#;
+        let component = build(&compiler, &dir, "grouped-sink-operands", grouped).unwrap();
+        assert_eq!(
+            support::run(&component, &support::Ctx::default()).unwrap(),
+            42
+        );
+        let invalid = "fn invalid(sink: u64) -> u64 { 42 } fn main() -> u64 { invalid(42) }";
+        assert!(build(&compiler, &dir, "reserved-sink-name", invalid).is_err());
     });
 }
 

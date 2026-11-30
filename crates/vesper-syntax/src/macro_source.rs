@@ -731,7 +731,8 @@ impl<'a> SourceParser<'a> {
             if !matches!(token.kind, K::Lower | K::SelfKw)
                 || token.span.start < param.span.start
                 || token.span.end > param.span.end
-                || self.source.get(token.span.clone()) != Some(param.name.as_str())
+                || self.source.get(token.span.clone()).map(lexer::lower_name)
+                    != Some(param.name.as_str())
             {
                 return Err(Error::new(ErrorKind::Syntax, Some(param.span.clone())));
             }

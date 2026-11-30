@@ -1000,29 +1000,20 @@ fn gap(previous: Piece<'_>, current: Piece<'_>, block: bool, after_block: bool) 
     {
         return Gap::None;
     }
-    // `eff (` never starts an effect row, so `eff` is a name there
-    // (`fn eff(..)`, `r.eff()`; contextual `eff`, #1175). `effect (`,
-    // `handle (`, `sink (` and `inout (` are calls of a value of that name
-    // too (#1244).
-    if current.kind == K::LParen
-        && matches!(
-            previous.kind,
-            K::Eff | K::Effect | K::Handle | K::Sink | K::Inout
-        )
-    {
+    // These contextual words are names before a call's parentheses.
+    if current.kind == K::LParen && matches!(previous.kind, K::Eff | K::Effect | K::Handle) {
         return Gap::None;
     }
     Gap::Soft
 }
-/// Whether `effect`, `handle`, `sink`, `inout`, `copy` or `affine` is a name
-/// for spacing: after `.`, `fn` or `let`, or before an infix operator or `?`
-/// (a pass mode or keyword is never followed by one), so `s.sink[0]` and
-/// `sink - 1` keep their usual spacing (#1244). `copy (` and `affine (` are
+/// Whether `effect`, `handle`, `copy` or `affine` is a name for spacing
+/// after `.`, `fn` or `let`, or before an infix operator or `?`.
+/// `copy (` and `affine (` are
 /// calls of a value of that name except after `@` (`fn @copy (u64)`), and
 /// `copy [` indexes one (#1327).
 fn word_used_as_name(previous: Option<K>, current: K, next: Option<K>) -> bool {
     let modal = matches!(current, K::Copy | K::Affine);
-    (matches!(current, K::Effect | K::Handle | K::Sink | K::Inout) || modal)
+    (matches!(current, K::Effect | K::Handle) || modal)
         && (matches!(previous, Some(K::Dot | K::Fn | K::Let))
             || next.is_some_and(|n| is_binary_operator(n) || n == K::Question)
             || (modal

@@ -34,3 +34,22 @@ fn incomplete_expression_path_is_diagnosed_and_lossless() {
     assert!(!parsed.diagnostics.is_empty());
     assert_eq!(parsed.syntax().text().to_string(), source);
 }
+
+#[test]
+fn escaped_lower_names_keep_their_source_spelling_and_semantic_name() {
+    let source = "fn f(r#out: u64) -> u64 { let r#in = out; r#in }";
+    let parsed = parser::parse(source);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    assert_eq!(parsed.syntax().text().to_string(), source);
+    let Item::Function(function) = &parsed.module.items[0] else {
+        panic!()
+    };
+    assert_eq!(function.params[0].name, "out");
+    let ExprKind::Block { statements, .. } = &function.body.as_ref().unwrap().kind else {
+        panic!()
+    };
+    let Statement::Let { value, .. } = &statements[0] else {
+        panic!()
+    };
+    assert!(matches!(&value.kind, ExprKind::Name(name) if name == "out"));
+}

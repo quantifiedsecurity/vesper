@@ -323,13 +323,12 @@ const CONTEXTUAL_DECL: [&str; 9] = [
     "pub", "use", "trait", "model", "wire", "type", "where", "region", "dim",
 ];
 
-/// Whether a contextual keyword token (`effect`, `handle`, `sink`, `inout`)
+/// Whether a contextual keyword token (`effect` or `handle`)
 /// is a name: right after `fn`, `.` or `let`, or right before a token that
 /// follows a name (`:`, `(`, `,`, `)`, `.`, `=`, `;`, `}`). Before an
-/// upper-case name, a name or an operand it is the keyword (`effect E`,
-/// `handle E in`, `sink x`, `inout x.{a}`).
+/// upper-case name it is the keyword (`effect E` or `handle E in`).
 fn contextual_name_at(kind: K, before: Option<K>, after: Option<K>) -> bool {
-    matches!(kind, K::Effect | K::Handle | K::Sink | K::Inout)
+    matches!(kind, K::Effect | K::Handle)
         && (matches!(before, Some(K::Fn | K::Dot | K::Let))
             || matches!(
                 after,
