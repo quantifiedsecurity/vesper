@@ -4,6 +4,16 @@ use self::proto_interop::{
 };
 use self::proto_scalar_codec::{read_scalar, write_scalar, ScalarKind};
 use self::proto_wire::{write_varint};
+use self::proto_message::{parse_message};
+use self::proto_presence::{
+    parse_presence, has_presence_feature, field_presence, resolve_scalar_presence, FieldPresence
+};
+use self::proto_emit::{
+    emit_editions_origins, emit_editions_presence_origins, emit_decimal, EmittedMessage, Origin
+};
+
+const FIXED32_TYPE: Str = "fixed32";
+const FIXED64_TYPE: Str = "fixed64";
 
 pub copy enum FixedKind {
     FixedWidth32,
@@ -48,6 +58,282 @@ fn numbers(in schema: Slice[FixedField], max_known: u64) -> Option[ChunkSeq[u64]
         result.push(item.number);
     }
     Option::Some(result)
+}
+
+// Compile the flat singular fixed32/fixed64 subset, ordered by wire number.
+pub fn compile_schema(
+    in source: Slice[u8],
+    max_source_bytes: u64,
+    max_fields: u64
+) -> Option[ChunkSeq[FixedField]] {
+    if source.len() > max_source_bytes {
+        return Option::None;
+    }
+    let mut normalized = ChunkSeq::new[u8]();
+    let presence = if has_presence_feature(in source) {
+        parse_presence(in source, max_source_bytes, max_fields)
+    } else {
+        Option::None
+    };
+    match presence {
+        Option::Some(value) => normalized.extend(in value.normalized.as_slice()),
+        Option::None => normalized.extend(in source)
+    }
+    let message = match parse_message(in normalized.as_slice()) {
+        Option::Some(value) => value,
+        Option::None => return Option::None
+    };
+    if message.fields.len() > max_fields {
+        return Option::None;
+    }
+    let mut result = ChunkSeq::new[FixedField]();
+    for field in message.fields.as_slice() {
+        if field.repeated {
+            return Option::None;
+        }
+        let spelling = source[field.type_start..field.type_end];
+        let kind = if spelling.eq(in FIXED32_TYPE.as_bytes()) {
+            FixedKind::FixedWidth32
+        } else if spelling.eq(in FIXED64_TYPE.as_bytes()) {
+            FixedKind::FixedWidth64
+        } else {
+            return Option::None;
+        };
+        let item = FixedField { number: field.number, kind: kind };
+        result.push(item);
+        let mut index = wrapping_sub(result.len(), 1);
+        loop {
+            if index == 0 {
+                break;
+            }
+            let prior = wrapping_sub(index, 1);
+            let previous = match result.try_get(prior) {
+                Option::Some(value) => value,
+                Option::None => return Option::None
+            };
+            if previous.number < item.number {
+                break;
+            }
+            if !result.try_set(index, previous) || !result.try_set(prior, item) {
+                return Option::None;
+            }
+            index = prior;
+        }
+    }
+    Option::Some(result)
+}
+
+// Emit typed fixed-width codecs and declaration origins. Unsupported mixed
+// wire kinds and repeated fields fail rather than producing partial output.
+pub fn emit_codec_origins(
+    in source: Slice[u8],
+    max_source_bytes: u64,
+    max_fields: u64,
+    max_output_bytes: u64
+) -> Option[EmittedMessage] {
+    let schema = match compile_schema(in source, max_source_bytes, max_fields) {
+        Option::Some(value) => value,
+        Option::None => return Option::None
+    };
+    let presence = if has_presence_feature(in source) {
+        parse_presence(in source, max_source_bytes, max_fields)
+    } else {
+        Option::None
+    };
+    let mut normalized = ChunkSeq::new[u8]();
+    let mut presences = ChunkSeq::new[self::proto_presence::ResolvedPresence]();
+    let mut has_presence = false;
+    match presence {
+        Option::Some(value) => {
+            has_presence = true;
+            normalized.extend(in value.normalized.as_slice());
+            presences.extend(in value.fields.as_slice());
+        },
+        Option::None => normalized.extend(in source),
+    }
+    let message = match parse_message(in normalized.as_slice()) {
+        Option::Some(value) => value,
+        Option::None => return Option::None
+    };
+    let declaration = match if has_presence {
+        emit_editions_presence_origins(
+            in source,
+            in normalized.as_slice(),
+            in presences.as_slice(),
+            max_source_bytes,
+            max_fields
+        )
+    } else {
+        emit_editions_origins(in source, max_source_bytes, max_fields)
+    }
+    {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    let mut output = ChunkSeq::new[u8]();
+    output.extend(
+        in "use @vesper-codegen/core::proto_interop_fixed::{decode, encode, FixedField, FixedKind};\n\n"
+            .as_bytes()
+    );
+    let base = output.len();
+    output.extend(in declaration.source.as_slice());
+    let mut origins = ChunkSeq::new[Origin]();
+    for original in declaration.origins.as_slice() {
+        let mut adjusted = original;
+        adjusted.generated_start = wrapping_add(adjusted.generated_start, base);
+        adjusted.generated_end = wrapping_add(adjusted.generated_end, base);
+        origins.push(adjusted);
+    }
+    output.extend(in "\nfn proto_".as_bytes());
+    output.extend(in source[message.name_start..message.name_end]);
+    output.extend(
+        in "_fixed_schema() -> ChunkSeq[FixedField] {\n    let mut fields = ChunkSeq::new[FixedField]();\n"
+            .as_bytes()
+    );
+    for item in schema.as_slice() {
+        output.extend(in "    fields.push(FixedField { number: ".as_bytes());
+        emit_decimal(inout output, item.number);
+        if item.kind == FixedKind::FixedWidth32 {
+            output.extend(in ", kind: FixedKind::FixedWidth32 });\n".as_bytes());
+        } else {
+            output.extend(in ", kind: FixedKind::FixedWidth64 });\n".as_bytes());
+        }
+    }
+    output.extend(in "    fields\n}\n\npub struct Proto".as_bytes());
+    output.extend(in source[message.name_start..message.name_end]);
+    output.extend(in "FixedDecoded { pub message: Proto".as_bytes());
+    output.extend(in source[message.name_start..message.name_end]);
+    output.extend(in ", pub unknown: ChunkSeq[u8] }\n\npub fn proto_".as_bytes());
+    output.extend(in source[message.name_start..message.name_end]);
+    output.extend(
+        in "_fixed_decode(in bytes: Slice[u8], max_bytes: u64, max_fields: u64, max_known: u64, max_unknown_bytes: u64) -> Option[Proto"
+            .as_bytes()
+    );
+    output.extend(in source[message.name_start..message.name_end]);
+    output.extend(in "FixedDecoded] {\n    let fields = proto_".as_bytes());
+    output.extend(in source[message.name_start..message.name_end]);
+    output.extend(
+        in "_fixed_schema();\n    let decoded = match decode(in bytes, in fields.as_slice(), max_bytes, max_fields, max_known, max_unknown_bytes) { Option::Some(value) => value, Option::None => return Option::None };\n    Option::Some(Proto"
+            .as_bytes()
+    );
+    output.extend(in source[message.name_start..message.name_end]);
+    output.extend(in "FixedDecoded { message: Proto".as_bytes());
+    output.extend(in source[message.name_start..message.name_end]);
+    output.extend(in " {\n".as_bytes());
+    for field in message.fields.as_slice() {
+        let mut slot: u64 = 0;
+        for item in schema.as_slice() {
+            if item.number == field.number {
+                break;
+            }
+            slot = wrapping_add(slot, 1);
+        }
+        if slot >= schema.len() {
+            return Option::None;
+        }
+        let resolved = if has_presence {
+            field_presence(in presences.as_slice(), field.number)
+        } else {
+            resolve_scalar_presence(
+                message.syntax,
+                field.optional,
+                Option::None,
+                Option::None,
+                Option::None
+            )
+        };
+        let presence = match resolved {
+            Option::Some(value) => value,
+            Option::None => return Option::None
+        };
+        let fixed32 = source[field.type_start..field.type_end].eq(in FIXED32_TYPE.as_bytes());
+        output.extend(in "        pb_".as_bytes());
+        output.extend(in source[field.name_start..field.name_end]);
+        output.extend(in ": match decoded.values.try_get(".as_bytes());
+        emit_decimal(inout output, slot);
+        output.extend(in ") { Option::Some(Option::Some(value)) => ".as_bytes());
+        if presence != FieldPresence::ImplicitPresence {
+            output.extend(in "Option::Some(".as_bytes());
+        }
+        if fixed32 {
+            output.extend(in "wrapping_u32(value)".as_bytes());
+        } else {
+            output.extend(in "value".as_bytes());
+        }
+        if presence == FieldPresence::ImplicitPresence {
+            output.extend(in ", Option::Some(Option::None) => 0".as_bytes());
+        } else {
+            output.extend(in "), Option::Some(Option::None) => Option::None".as_bytes());
+        }
+        output.extend(in ", Option::None => return Option::None },\n".as_bytes());
+    }
+    output.extend(in "    }, unknown: decoded.unknown })\n}\n\npub fn proto_".as_bytes());
+    output.extend(in source[message.name_start..message.name_end]);
+    output.extend(in "_fixed_encode(in message: Proto".as_bytes());
+    output.extend(in source[message.name_start..message.name_end]);
+    output.extend(
+        in ", in unknown: Slice[u8], max_bytes: u64, max_fields: u64, max_known: u64) -> Option[ChunkSeq[u8]] {\n    let mut values = ChunkSeq::new[Option[u64]]();\n"
+            .as_bytes()
+    );
+    for item in schema.as_slice() {
+        for field in message.fields.as_slice() {
+            if item.number != field.number {
+                continue;
+            }
+            let resolved = if has_presence {
+                field_presence(in presences.as_slice(), field.number)
+            } else {
+                resolve_scalar_presence(
+                    message.syntax,
+                    field.optional,
+                    Option::None,
+                    Option::None,
+                    Option::None
+                )
+            };
+            let presence = match resolved {
+                Option::Some(value) => value,
+                Option::None => return Option::None
+            };
+            output.extend(in "    values.push(".as_bytes());
+            if presence == FieldPresence::ImplicitPresence {
+                output.extend(in "if message.pb_".as_bytes());
+                output.extend(in source[field.name_start..field.name_end]);
+                output.extend(in " == 0 { Option::None } else { Option::Some(".as_bytes());
+                if item.kind == FixedKind::FixedWidth32 {
+                    output.extend(in "widen_u64(".as_bytes());
+                }
+                output.extend(in "message.pb_".as_bytes());
+                output.extend(in source[field.name_start..field.name_end]);
+                if item.kind == FixedKind::FixedWidth32 {
+                    output.extend(in ")".as_bytes());
+                }
+                output.extend(in ") }".as_bytes());
+            } else if item.kind == FixedKind::FixedWidth32 {
+                output.extend(in "match message.pb_".as_bytes());
+                output.extend(in source[field.name_start..field.name_end]);
+                output.extend(
+                    in " { Option::Some(value) => Option::Some(widen_u64(value)), Option::None => Option::None }"
+                        .as_bytes()
+                );
+            } else {
+                output.extend(in "message.pb_".as_bytes());
+                output.extend(in source[field.name_start..field.name_end]);
+            }
+            output.extend(in ");\n".as_bytes());
+            break;
+        }
+    }
+    output.extend(in "    let fields = proto_".as_bytes());
+    output.extend(in source[message.name_start..message.name_end]);
+    output.extend(
+        in "_fixed_schema();\n    encode(in fields.as_slice(), in values.as_slice(), in unknown, max_bytes, max_fields, max_known)\n}\n"
+            .as_bytes()
+    );
+    if output.len() > max_output_bytes {
+        return Option::None;
+    }
+    Option::Some(EmittedMessage { source: output, origins: origins })
 }
 
 // Decode fixed-width scalar occurrences with last-value semantics. Unknown
@@ -188,6 +474,27 @@ pub fn encode(
 }
 
 test {
+    fn test_fixed_feature_overrides_and_unsupported_types() -> bool {
+        let source = "edition = \"2024\"; option features.field_presence = IMPLICIT; message M { fixed32 a = 1; fixed64 b = 2 [features.field_presence = EXPLICIT]; }";
+        let mixed = "syntax = \"proto3\"; message M { fixed32 a = 1; uint64 b = 2; }";
+        emit_codec_origins(in source.as_bytes(), 256, 2, 8192) != Option::None
+            && compile_schema(in mixed.as_bytes(), 128, 2) == Option::None
+    }
+    fn test_compiles_fixed_schema_in_tag_order() -> bool {
+        let source = "syntax = \"proto3\"; message M { fixed64 b = 3; optional fixed32 a = 1; }";
+        let schema = match compile_schema(in source.as_bytes(), 128, 2) {
+            Option::Some(value) => value,
+            Option::None => return false
+        };
+        match (schema.try_get(0), schema.try_get(1)) {
+            (Option::Some(a), Option::Some(b)) =>
+                a.number == 1
+                    && a.kind == FixedKind::FixedWidth32
+                    && b.number == 3
+                    && b.kind == FixedKind::FixedWidth64,
+            _ => false,
+        }
+    }
     fn test_fixed32_range_and_descriptor_limits() -> bool {
         let mut schema = ChunkSeq::new[FixedField]();
         schema.push(FixedField { number: 1, kind: FixedKind::FixedWidth32 });

@@ -1,4 +1,7 @@
-use self::proto_map::{emit_mapped_framed_codec, emit_mapped_repeated_codec, emit_mapped_u64_codec};
+use self::proto_map::{
+    emit_mapped_framed_codec, emit_mapped_repeated_codec, emit_mapped_u64_codec,
+    emit_mapped_fixed_codec
+};
 use self::proto_interop_repeated::{normalized_source};
 use self::proto_message::{parse_message, Syntax};
 use self::proto_presence::{parse_presence};
@@ -61,7 +64,7 @@ pub fn compile_explicit_presence(
     Result::Ok(CompileOutput { source: generated.source, source_map: generated.map })
 }
 
-// In-memory Editions plugin subset for a single repeated uint64 field.
+// In-memory Editions plugin for supported repeated, varint and fixed subsets.
 // The caller still supplies verified input and persists the returned files;
 // this is not itself a WASI component or the full Editions compiler.
 pub fn compile_editions_wire(
@@ -116,7 +119,20 @@ pub fn compile_editions_wire(
             )
         {
             Option::Some(value) => value,
-            Option::None => return Result::Err(CompileError::InvalidSchemaPathOrLimit),
+            Option::None =>
+                match emit_mapped_fixed_codec(
+                    in schema,
+                    in guest_path,
+                    in package,
+                    limits.max_schema_bytes,
+                    limits.max_fields,
+                    limits.max_map_bytes,
+                    limits.max_source_bytes
+                )
+            {
+                Option::Some(value) => value,
+                Option::None => return Result::Err(CompileError::InvalidSchemaPathOrLimit),
+            },
         },
     };
     if generated.source.len() > limits.max_total_output_bytes
@@ -128,6 +144,26 @@ pub fn compile_editions_wire(
 }
 
 test {
+    fn test_compiles_fixed_fields_with_map() -> bool {
+        let schema = "syntax = \"proto3\"; package acme; message M { fixed64 b = 3; optional fixed32 a = 1; }";
+        let output = match compile_editions_wire(
+            in EDITIONS_WIRE_PROFILE.as_bytes(),
+            in schema.as_bytes(),
+            in "/in/a.proto".as_bytes(),
+            in "acme".as_bytes(),
+            limits()
+        ) {
+            Result::Ok(value) => value,
+            Result::Err(_) => return false,
+        };
+        let map = match decode_map(in output.source_map.as_slice(), output.source.len(), 512, 3) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        map.entries.len() == 3
+            && contains(in output.source.as_slice(), in "pub pb_b: u64".as_bytes())
+            && contains(in output.source.as_slice(), in "pub pb_a: Option[u32]".as_bytes())
+    }
     use self::proto_map::{decode_map};
 
     fn contains(in text: Slice[u8], in fragment: Slice[u8]) -> bool {
