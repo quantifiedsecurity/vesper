@@ -3412,3 +3412,99 @@ pub fn tuf_parse_root(
     blob.extend(in role_ids.as_slice());
     ROOT_OK
 }
+
+// ---------------------------------------------------------------------------
+// Signatures: the `signatures` array of any signed metadata document, as
+// `Vec<tough::schema::Signature>` reads it. Each entry is an object with a
+// hex `keyid` and a hex `sig` (any length; other fields are ignored). A
+// repeated `keyid` or `sig` field in an entry, or a repeated `signatures`
+// field, is refused as `serde` refuses it.
+
+const SIGS_OK: u64 = 0;
+const SIGS_INVALID: u64 = 1;
+
+// Whether an entry of the raw `signatures` array at `pos` repeats a field,
+// or is not an object.
+fn sg_raw_bad(in src: ChunkSeq[u8], pos: u64) -> bool {
+    if at_u8(in src, pos) != BYTE_LBRACKET {
+        return true;
+    }
+    let mut i = canon_skip_ws(in src, wrapping_add(pos, 1));
+    if at_u8(in src, i) == BYTE_RBRACKET {
+        return false;
+    }
+    loop {
+        if at_u8(in src, i) != BYTE_LBRACE {
+            return true;
+        }
+        let mut count: u64 = 0;
+        let _k = kd_raw_member(in src, i, in "keyid", inout count);
+        if count > 1 {
+            return true;
+        }
+        let _s = kd_raw_member(in src, i, in "sig", inout count);
+        if count > 1 {
+            return true;
+        }
+        let after = canon_skip_ws(in src, kd_skip_value(in src, i));
+        if at_u8(in src, after) != BYTE_COMMA {
+            return false;
+        }
+        i = canon_skip_ws(in src, wrapping_add(after, 1));
+    }
+}
+
+// Parses `signatures`. On `SIGS_OK`: `nums` holds the entry count, then per
+// entry the length of its key id and of its signature; `blob` holds each
+// entry's key id bytes then signature bytes, in order.
+pub fn tuf_parse_signatures(
+    in doc: ChunkSeq[u8],
+    inout nums: ChunkSeq[u64],
+    inout blob: ChunkSeq[u8]
+) -> u64 {
+    let top = canon_skip_ws(in doc, 0);
+    let mut count: u64 = 0;
+    let raw = kd_raw_member(in doc, top, in "signatures", inout count);
+    if raw == KD_NONE || count != 1 || sg_raw_bad(in doc, raw) {
+        return SIGS_INVALID;
+    }
+    let mut c: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if tuf_canonical_json(in doc, inout c) != CANON_OK {
+        return SIGS_INVALID;
+    }
+    let sigs = kd_member(in c, 0, in "signatures");
+    if sigs == KD_NONE || at_u8(in c, sigs) != BYTE_LBRACKET {
+        return SIGS_INVALID;
+    }
+    let mut lens: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut bytes: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut i = wrapping_add(sigs, 1);
+    if at_u8(in c, i) != BYTE_RBRACKET {
+        loop {
+            let keyid = kd_member(in c, i, in "keyid");
+            let sig = kd_member(in c, i, in "sig");
+            if keyid == KD_NONE || sig == KD_NONE {
+                return SIGS_INVALID;
+            }
+            let before = bytes.len();
+            if !rt_hex_id(in c, keyid, inout bytes) {
+                return SIGS_INVALID;
+            }
+            let id_len = wrapping_sub(bytes.len(), before);
+            if !rt_hex_id(in c, sig, inout bytes) {
+                return SIGS_INVALID;
+            }
+            lens.push(id_len);
+            lens.push(wrapping_sub(wrapping_sub(bytes.len(), before), id_len));
+            let end = kd_skip_value(in c, i);
+            if at_u8(in c, end) != BYTE_COMMA {
+                break;
+            }
+            i = wrapping_add(end, 1);
+        }
+    }
+    nums.push(lens.len() / 2);
+    nums.extend(in lens.as_slice());
+    blob.extend(in bytes.as_slice());
+    SIGS_OK
+}

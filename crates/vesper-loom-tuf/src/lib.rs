@@ -699,6 +699,123 @@ pub fn parse_root_document(doc: &[u8]) -> Result<ParsedRoot, TufError> {
     })
 }
 
+/// One entry of a document's `signatures` array.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ParsedSignature {
+    /// Hex-decoded `keyid`, of any length.
+    pub keyid: Vec<u8>,
+    pub sig: Vec<u8>,
+}
+
+const SIGS_OK: u64 = 0;
+
+/// Reads the `signatures` array of a signed metadata document with
+/// `@vesper/loom-tuf`, as `tough` reads `Vec<Signature>`.
+pub fn parse_signatures(doc: &[u8]) -> Result<Vec<ParsedSignature>, TufError> {
+    let bad = || TufError("invalid signatures".into());
+    let mut nums = Vec::new();
+    let mut blob = Vec::new();
+    if binding::tuf_parse_signatures(doc, &mut nums, &mut blob) != SIGS_OK || nums.is_empty() {
+        return Err(bad());
+    }
+    let count = nums[0] as usize;
+    if nums.len() != 1 + 2 * count {
+        return Err(bad());
+    }
+    let mut rest = blob.as_slice();
+    let mut sigs = Vec::with_capacity(count);
+    for lens in nums[1..].chunks(2) {
+        let (id_len, sig_len) = (lens[0] as usize, lens[1] as usize);
+        if rest.len() < id_len + sig_len {
+            return Err(bad());
+        }
+        let (id, tail) = rest.split_at(id_len);
+        let (sig, tail) = tail.split_at(sig_len);
+        sigs.push(ParsedSignature {
+            keyid: id.to_vec(),
+            sig: sig.to_vec(),
+        });
+        rest = tail;
+    }
+    if rest.is_empty() {
+        Ok(sigs)
+    } else {
+        Err(bad())
+    }
+}
+
+/// Checks `signatures` over `payload` against a root's keys and the entry
+/// for `role`, as `Root::verify_role`: the role must exist, a repeated
+/// signature key id of any length is an error, and enough signatures must
+/// verify.
+pub fn verify_role_signatures(
+    payload: &[u8],
+    role: Option<&RootRoleKeys>,
+    keys: &[DecodedKey],
+    signatures: &[ParsedSignature],
+) -> Result<(), TufError> {
+    let role = role.ok_or_else(|| TufError("missing role".into()))?;
+    for (i, sig) in signatures.iter().enumerate() {
+        if signatures[..i].iter().any(|prev| prev.keyid == sig.keyid) {
+            return fail("duplicate signature keyid");
+        }
+    }
+    let role_keys: Vec<RoleKey<'_>> = keys
+        .iter()
+        .map(|k| RoleKey {
+            id: k.id,
+            kind: k.kind,
+            public: &k.public,
+        })
+        .collect();
+    // A key id of another length names no key, so its signature cannot count.
+    let sigs: Vec<RoleSignature<'_>> = signatures
+        .iter()
+        .filter_map(|s| {
+            Some(RoleSignature {
+                keyid: s.keyid.as_slice().try_into().ok()?,
+                sig: &s.sig,
+            })
+        })
+        .collect();
+    verify_role_quorum(payload, &role.keyids, role.threshold, &role_keys, &sigs)
+}
+
+impl ParsedRoot {
+    /// The entry of the `roles` map for `role`.
+    pub fn role(&self, role: RootRole) -> Option<&RootRoleKeys> {
+        self.roles.iter().find(|r| r.role == role)
+    }
+}
+
+/// Checks a trusted root's own signatures, as `tough` does for the root it
+/// starts from.
+pub fn verify_trusted_root(doc: &[u8]) -> Result<ParsedRoot, TufError> {
+    let root = parse_root_document(doc)?;
+    let sigs = parse_signatures(doc)?;
+    verify_role_signatures(&root.payload, root.role(RootRole::Root), &root.keys, &sigs)?;
+    Ok(root)
+}
+
+/// One step of the root chain: `new_doc` must be signed by the current
+/// root's root keys and by its own, and its version must be the current
+/// version plus one, as `tough`'s `load_root`.
+pub fn verify_root_update(current: &ParsedRoot, new_doc: &[u8]) -> Result<ParsedRoot, TufError> {
+    let new = parse_root_document(new_doc)?;
+    let sigs = parse_signatures(new_doc)?;
+    verify_role_signatures(
+        &new.payload,
+        current.role(RootRole::Root),
+        &current.keys,
+        &sigs,
+    )?;
+    verify_role_signatures(&new.payload, new.role(RootRole::Root), &new.keys, &sigs)?;
+    if current.version.checked_add(1) != Some(new.version) {
+        return fail("root version is not the next version");
+    }
+    Ok(new)
+}
+
 /// Validates JSON depth, node count, and collection bounds without building a DOM.
 pub fn validate_json_bounds(bytes: &[u8], limits: &Limits) -> Result<(), TufError> {
     bound_json_bytes(bytes, limits, "invalid metadata JSON")

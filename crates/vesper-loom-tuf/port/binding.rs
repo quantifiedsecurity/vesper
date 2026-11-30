@@ -28,6 +28,7 @@ unsafe extern "C" {
     fn vesper_loom_tuf_tuf_encode_checkpoint_json(schema_version: i64, timestamp_version: i64, snapshot_version: i64, repo_id: *mut u64, bootstrap_sha256: *mut u64, verified_at: *mut u64, checksum: *mut u64, roots_flat: *mut u64, root_lens: *mut u64, role_names_flat: *mut u64, role_name_lens: *mut u64, role_versions: *mut u64) -> i64;
     fn vesper_loom_tuf_tuf_parse_checkpoint_json(b: *mut u64, out: *mut u64, roots_flat: *mut u64, root_lens: *mut u64, role_spans: *mut u64, role_vers: *mut u64) -> i64;
     fn vesper_loom_tuf_tuf_parse_root(doc: i64, nums: *mut u64, blob: *mut u64) -> i64;
+    fn vesper_loom_tuf_tuf_parse_signatures(doc: i64, nums: *mut u64, blob: *mut u64) -> i64;
     fn vesper_loom_tuf_tuf_percent_decode_role(encoded: *mut u64) -> i64;
     fn vesper_loom_tuf_tuf_percent_encode_role(name: *mut u64) -> i64;
     fn vesper_loom_tuf_tuf_safe_component(part: *mut u64) -> i64;
@@ -120,6 +121,15 @@ pub fn tuf_parse_root(doc: &[u8], nums: &mut Vec<u64>, blob: &mut Vec<u8>) -> u6
     // pointer is a live, writable buffer of the size the ABI requires, and
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_seq(doc, |seq_doc| vesper_port_abi::with_seq_mut(RUNTIME, nums, |seq_nums| vesper_port_abi::with_seq_mut(RUNTIME, blob, |seq_blob| unsafe { vesper_loom_tuf_tuf_parse_root(seq_doc as i64, seq_nums, seq_blob) })));
+    raw as u64
+}
+
+/// Calls `tuf_parse_signatures` of the Vesper library `loom_tuf` (`vesper_loom_tuf_tuf_parse_signatures`).
+pub fn tuf_parse_signatures(doc: &[u8], nums: &mut Vec<u64>, blob: &mut Vec<u8>) -> u64 {
+    // SAFETY: `vesper_loom_tuf_tuf_parse_signatures` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_seq(doc, |seq_doc| vesper_port_abi::with_seq_mut(RUNTIME, nums, |seq_nums| vesper_port_abi::with_seq_mut(RUNTIME, blob, |seq_blob| unsafe { vesper_loom_tuf_tuf_parse_signatures(seq_doc as i64, seq_nums, seq_blob) })));
     raw as u64
 }
 

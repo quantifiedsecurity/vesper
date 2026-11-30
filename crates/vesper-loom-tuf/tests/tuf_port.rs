@@ -2056,3 +2056,332 @@ fn abba_parse_root() {
     }
     println!("flip-gate pairs parse_root {}", pairs.join(" "));
 }
+
+// ---------------------------------------------------------------------------
+// Signatures and the root chain step against `tough`.
+
+const CHAIN_CASES: usize = 1500;
+const CHAIN_SEED: u64 = 0x2545_f491_4f6c_dd1d;
+
+struct SignKey {
+    doc: String,
+    id: String,
+    sign: SignFn,
+}
+
+fn sign_keys() -> Vec<SignKey> {
+    let rng = SystemRandom::new();
+    let mut keys = Vec::new();
+    let mut push = |doc: String, sign: SignFn| {
+        let id = hex::encode(key_reference::decode(doc.as_bytes()).unwrap().1);
+        keys.push(SignKey { doc, id, sign });
+    };
+    for seed in [21u8, 22, 23] {
+        let kp = Ed25519KeyPair::from_seed_unchecked(&[seed; 32]).unwrap();
+        push(
+            key_doc("ed25519", "ed25519", &hex::encode(kp.public_key().as_ref())),
+            Box::new(move |m| kp.sign(m).as_ref().to_vec()),
+        );
+    }
+    let kp = EcdsaKeyPair::generate(&ECDSA_P256_SHA256_ASN1_SIGNING).unwrap();
+    let ec_rng = SystemRandom::new();
+    push(
+        key_doc(
+            "ecdsa",
+            "ecdsa-sha2-nistp256",
+            &pem(
+                "PUBLIC KEY",
+                &spki(
+                    OID_EC_PUBLIC_KEY,
+                    Some(OID_SECP256R1),
+                    kp.public_key().as_ref(),
+                    0,
+                ),
+                "\n",
+                true,
+            ),
+        ),
+        Box::new(move |m| kp.sign(&ec_rng, m).unwrap().as_ref().to_vec()),
+    );
+    let kp = RsaKeyPair::generate(KeySize::Rsa2048).unwrap();
+    push(
+        key_doc(
+            "rsa",
+            "rsassa-pss-sha256",
+            &pem(
+                "PUBLIC KEY",
+                &spki(OID_RSA_ENCRYPTION, None, kp.public_key().as_ref(), 0),
+                "\n",
+                true,
+            ),
+        ),
+        Box::new(move |m| {
+            let mut sig = vec![0u8; kp.public_modulus_len()];
+            kp.sign(&RSA_PSS_SHA256, &rng, m, &mut sig).unwrap();
+            sig
+        }),
+    );
+    keys
+}
+
+fn signed_root_text(
+    version: u64,
+    key_idx: &[usize],
+    root_idx: &[usize],
+    threshold: u64,
+    pool: &[SignKey],
+) -> String {
+    let keys: Vec<String> = key_idx
+        .iter()
+        .map(|&i| format!("\"{}\":{}", pool[i].id, pool[i].doc))
+        .collect();
+    let ids = |idx: &[usize]| {
+        idx.iter()
+            .map(|&i| format!("\"{}\"", pool[i].id))
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    format!(
+        "{{\"_type\":\"root\",\"spec_version\":\"1.0.0\",\"consistent_snapshot\":true,\"version\":{version},\"expires\":\"{NORMALIZED_EXPIRES}\",\"keys\":{{{}}},\"roles\":{{\"root\":{{\"keyids\":[{}],\"threshold\":{threshold}}},\"snapshot\":{{\"keyids\":[{}],\"threshold\":1}},\"targets\":{{\"keyids\":[{}],\"threshold\":1}},\"timestamp\":{{\"keyids\":[{}],\"threshold\":1}}}}}}",
+        keys.join(","),
+        ids(root_idx),
+        ids(&key_idx[..1]),
+        ids(&key_idx[..1]),
+        ids(&key_idx[..1]),
+    )
+}
+
+fn signature_texts(
+    rng: &mut Xorshift,
+    clean: bool,
+    signed: &str,
+    signers: &[usize],
+    pool: &[SignKey],
+) -> Vec<String> {
+    use tough::schema::{Role, Root, Signed};
+    let probe = format!("{{\"signed\":{signed},\"signatures\":[]}}");
+    let parsed: Signed<Root> = serde_json::from_str(&probe).unwrap();
+    let payload = parsed.signed.canonical_form().unwrap();
+    let mut out = Vec::new();
+    for &i in signers {
+        let mut sig = (pool[i].sign)(&payload);
+        let mut id = pool[i].id.clone();
+        match if clean { 99 } else { rng.below(14) } {
+            0 => {
+                let n = rng.below(sig.len() as u64) as usize;
+                sig[n] ^= 1;
+            }
+            1 => sig.truncate(sig.len() / 2),
+            2 => id = id.to_uppercase(),
+            3 => id.truncate(id.len() - 2),
+            4 => {
+                id.pop();
+            }
+            5 => out.push(format!(
+                "{{\"keyid\":\"{id}\",\"sig\":\"{}\"}}",
+                hex::encode(&sig)
+            )),
+            _ => {}
+        }
+        let mut text = format!("{{\"keyid\":\"{id}\",\"sig\":\"{}\"", hex::encode(&sig));
+        match if clean { 99 } else { rng.below(12) } {
+            0 => text.push_str(",\"extra\":[1,{\"a\":null}]"),
+            1 => text.push_str(",\"sig\":\"00\""),
+            2 => text.push_str(",\"keyid\":\"00\""),
+            _ => {}
+        }
+        text.push('}');
+        out.push(text);
+    }
+    if !clean && rng.below(8) == 0 {
+        out.push("{\"keyid\":\"abcd\",\"sig\":\"00\"}".into());
+    }
+    if !clean && rng.below(10) == 0 {
+        out.push("{\"keyid\":\"zz\",\"sig\":\"00\"}".into());
+    }
+    if !clean && rng.below(12) == 0 {
+        out.push("7".into());
+    }
+    out
+}
+
+fn subset(rng: &mut Xorshift, n: usize, min: usize) -> Vec<usize> {
+    loop {
+        let s: Vec<usize> = (0..n).filter(|_| rng.below(2) == 0).collect();
+        if s.len() >= min {
+            return s;
+        }
+    }
+}
+
+#[test]
+fn root_chain_step_matches_tough() {
+    use tough::schema::{Root, Signed};
+    let pool = sign_keys();
+    let mut rng = Xorshift(CHAIN_SEED);
+    let (mut accepted, mut diffs, mut sig_checked) = (0usize, 0usize, 0usize);
+    for case in 0..CHAIN_CASES {
+        let cur_keys = subset(&mut rng, pool.len(), 1);
+        let cur_root = subset(&mut rng, cur_keys.len(), 1)
+            .into_iter()
+            .map(|i| cur_keys[i])
+            .collect::<Vec<_>>();
+        let cur_threshold = 1 + rng.below(cur_root.len() as u64);
+        let version = 1 + rng.below(5);
+        let cur_signed = signed_root_text(version, &cur_keys, &cur_root, cur_threshold, &pool);
+        let clean = rng.below(2) == 0;
+        let cur_sigs = signature_texts(&mut rng, clean, &cur_signed, &cur_root, &pool);
+        let cur_doc = format!(
+            "{{\"signed\":{cur_signed},\"signatures\":[{}]}}",
+            cur_sigs.join(",")
+        );
+
+        let new_keys = subset(&mut rng, pool.len(), 1);
+        let new_root = subset(&mut rng, new_keys.len(), 1)
+            .into_iter()
+            .map(|i| new_keys[i])
+            .collect::<Vec<_>>();
+        let new_threshold = 1 + rng.below(new_root.len() as u64);
+        let new_version = match if clean { 9 } else { rng.below(10) } {
+            0 => version,
+            1 => version + 2,
+            _ => version + 1,
+        };
+        let new_signed = signed_root_text(new_version, &new_keys, &new_root, new_threshold, &pool);
+        // Signers: some of the new root keys and some of the current ones.
+        let mut signers: Vec<usize> = new_root
+            .iter()
+            .chain(&cur_root)
+            .copied()
+            .filter(|_| clean || rng.below(4) != 0)
+            .collect();
+        if clean || rng.below(6) != 0 {
+            signers.sort_unstable();
+            signers.dedup();
+        }
+        let new_sigs = signature_texts(&mut rng, clean, &new_signed, &signers, &pool);
+        let mut sigs_text = format!("[{}]", new_sigs.join(","));
+        if rng.below(30) == 0 {
+            sigs_text = format!("{sigs_text},\"signatures\":[]");
+        }
+        let new_doc = format!("{{\"signed\":{new_signed},\"signatures\":{sigs_text}}}");
+
+        let expected = (|| {
+            let cur: Signed<Root> = serde_json::from_str(&cur_doc).ok()?;
+            let new: Signed<Root> = serde_json::from_str(&new_doc).ok()?;
+            cur.signed.verify_role(&cur).ok()?;
+            cur.signed.verify_role(&new).ok()?;
+            new.signed.verify_role(&new).ok()?;
+            (cur.signed.version.get() + 1 == new.signed.version.get()).then_some(())
+        })()
+        .is_some();
+        let got = (|| {
+            let cur = vesper_loom_tuf::verify_trusted_root(cur_doc.as_bytes()).ok()?;
+            vesper_loom_tuf::verify_root_update(&cur, new_doc.as_bytes()).ok()
+        })()
+        .is_some();
+        // Signature arrays parse alike.
+        let reference_sigs: Option<Vec<(Vec<u8>, Vec<u8>)>> = {
+            #[derive(serde::Deserialize)]
+            struct Sigs {
+                signatures: Vec<tough::schema::Signature>,
+            }
+            serde_json::from_str::<Sigs>(&new_doc).ok().map(|s| {
+                s.signatures
+                    .iter()
+                    .map(|g| (g.keyid.to_vec(), g.sig.to_vec()))
+                    .collect()
+            })
+        };
+        let port_sigs = vesper_loom_tuf::parse_signatures(new_doc.as_bytes())
+            .ok()
+            .map(|v| v.into_iter().map(|g| (g.keyid, g.sig)).collect::<Vec<_>>());
+        sig_checked += usize::from(reference_sigs.is_some());
+        if expected {
+            accepted += 1;
+        }
+        if expected != got || reference_sigs != port_sigs {
+            diffs += 1;
+            if diffs <= 5 {
+                eprintln!(
+                    "case {case}: tough {expected} port {got}\n  sigs tough {:?}\n  sigs port  {:?}\n  new {new_doc}",
+                    reference_sigs.as_ref().map(Vec::len),
+                    port_sigs.as_ref().map(Vec::len)
+                );
+            }
+        }
+    }
+    println!(
+        "root chain cases {CHAIN_CASES} accepted {accepted} signature arrays {sig_checked} diffs {diffs}"
+    );
+    assert_eq!(diffs, 0);
+    assert!(accepted > CHAIN_CASES / 20, "too few accepted: {accepted}");
+}
+
+const ABBA_CHAIN_OPS: usize = 2;
+
+#[test]
+#[ignore = "ABBA flip-gate benchmark; run through aspect ci flip-gate"]
+fn abba_root_chain_step() {
+    use tough::schema::{Root, Signed};
+    let pool = sign_keys();
+    let all = [0usize, 1, 3, 4];
+    let root_keys = [0usize, 1, 3];
+    let mut rng = Xorshift(CHAIN_SEED);
+    let doc_for = |version: u64, rng: &mut Xorshift| {
+        let signed = signed_root_text(version, &all, &root_keys, 2, &pool);
+        let sigs = signature_texts(rng, true, &signed, &root_keys, &pool);
+        format!(
+            "{{\"signed\":{signed},\"signatures\":[{}]}}",
+            sigs.join(",")
+        )
+    };
+    let cur_doc = doc_for(1, &mut rng);
+    let new_doc = doc_for(2, &mut rng);
+    let run_rust = || {
+        for _ in 0..ABBA_CHAIN_OPS {
+            let ok = (|| {
+                let cur: Signed<Root> = serde_json::from_str(black_box(&cur_doc)).ok()?;
+                let new: Signed<Root> = serde_json::from_str(black_box(&new_doc)).ok()?;
+                cur.signed.verify_role(&cur).ok()?;
+                cur.signed.verify_role(&new).ok()?;
+                new.signed.verify_role(&new).ok()?;
+                (cur.signed.version.get() + 1 == new.signed.version.get()).then_some(())
+            })();
+            assert!(black_box(ok).is_some());
+        }
+    };
+    let run_vesper = || {
+        for _ in 0..ABBA_CHAIN_OPS {
+            let ok = (|| {
+                let cur =
+                    vesper_loom_tuf::verify_trusted_root(black_box(cur_doc.as_bytes())).ok()?;
+                vesper_loom_tuf::verify_root_update(&cur, black_box(new_doc.as_bytes())).ok()
+            })();
+            assert!(black_box(ok).is_some());
+        }
+    };
+    for _ in 0..ABBA_WARMUP_EPOCHS {
+        run_rust();
+        run_vesper();
+        run_vesper();
+        run_rust();
+    }
+    let mut pairs = Vec::with_capacity(ABBA_EPOCHS);
+    for _ in 0..ABBA_EPOCHS {
+        let t0 = Instant::now();
+        run_rust();
+        let a1 = t0.elapsed().as_nanos().max(1);
+        let t1 = Instant::now();
+        run_vesper();
+        let b1 = t1.elapsed().as_nanos().max(1);
+        let t2 = Instant::now();
+        run_vesper();
+        let b2 = t2.elapsed().as_nanos().max(1);
+        let t3 = Instant::now();
+        run_rust();
+        let a2 = t3.elapsed().as_nanos().max(1);
+        pairs.push(format!("{}:{}", a1 + a2, b1 + b2));
+    }
+    println!("flip-gate pairs root_chain_step {}", pairs.join(" "));
+}
