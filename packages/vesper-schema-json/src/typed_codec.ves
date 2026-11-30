@@ -1,8 +1,8 @@
 use @vesper/serde::{Kind, Limits, doc_new};
 use @vesper/serde::index::{tok};
-use self::{JsonBudget, SourceRange, parsed, lookup_checked, decoded_string};
+use self::{JsonBudget, SourceRange, parsed, lookup_checked, decoded_string, parser_limits};
 use self::schema_emit::{required_property, nullable_boolean_type};
-use self::typed_emit::{emit_typed_decoder, emit_typed_patch_decoder};
+use self::typed_emit::{emit_tagged_record_decoder, emit_typed_decoder, emit_typed_patch_decoder};
 use self::schema_bound::{boolean_record_size_bound};
 
 const ROOT: u64 = 0;
@@ -15,6 +15,8 @@ const FIRST_PRINTABLE: u8 = 32;
 const DECIMAL_BASE: u64 = 10;
 const DIGIT_ZERO: u8 = 48;
 const SIZE_BOUND_PREFIX: Str = "JSON_SIZE_BOUND_";
+const OBJECT_BRACES: u64 = 2;
+const MEMBER_SEPARATOR_BYTES: u64 = 1;
 
 fn put_decimal(inout output: ChunkSeq[u8], number: u64) {
     let mut digits = ChunkSeq::new[u8]();
@@ -130,6 +132,34 @@ fn emit_codec(
         max_work: budget.max_work,
         max_index_bytes: budget.max_index_bytes
     };
+    emit_codec_source(
+        in input,
+        schema,
+        in record_name,
+        budget,
+        max_fields,
+        max_output_bytes,
+        patch,
+        false,
+        limits,
+        in decoder.as_slice(),
+        size_bound
+    )
+}
+
+fn emit_codec_source(
+    in input: Slice[u8],
+    schema: SourceRange,
+    in record_name: Slice[u8],
+    budget: JsonBudget,
+    max_fields: u64,
+    max_output_bytes: u64,
+    patch: bool,
+    tagged: bool,
+    limits: Limits,
+    in decoder: Slice[u8],
+    size_bound: u64
+) -> Option[ChunkSeq[u8]] {
     let mut doc = doc_new();
     if !parsed(inout doc, in input[schema.start..schema.end], limits) {
         return Option::None;
@@ -164,23 +194,38 @@ fn emit_codec(
         return Option::None;
     }
     let mut output = ChunkSeq::new[u8]();
-    output.extend(
-        in "use @vesper-codegen/schema-json::schema_encode::{BooleanValue, encode_boolean_record};\n"
-            .as_bytes()
-    );
-    output.extend(in decoder.as_slice());
+    let encoder = if tagged {
+        "encode_tagged_boolean_record"
+    } else {
+        "encode_boolean_record"
+    };
+    output.extend(in "use @vesper-codegen/schema-json::schema_encode::{BooleanValue, ".as_bytes());
+    output.extend(in encoder.as_bytes());
+    output.extend(in "};\n".as_bytes());
+    output.extend(in decoder);
     output.extend(in "\npub const ".as_bytes());
     output.extend(in SIZE_BOUND_PREFIX.as_bytes());
     output.extend(in record_name);
     output.extend(in ": u64 = ".as_bytes());
     put_decimal(inout output, size_bound);
     output.extend(in ";\n".as_bytes());
-    output.extend(in "\npub fn encode_".as_bytes());
+    if tagged {
+        output.extend(in "\nfn encode_".as_bytes());
+    } else {
+        output.extend(in "\npub fn encode_".as_bytes());
+    }
     output.extend(in record_name);
     output.extend(in "(in record: Schema".as_bytes());
     output.extend(in record_name);
     output.extend(
-        in ", budget: JsonBudget, max_fields: u64, max_declaration_bytes: u64, max_output_bytes: u64) -> Option[ChunkSeq[u8]] {\n    let mut values = ChunkSeq::new[BooleanValue]();\n"
+        in ", budget: JsonBudget, max_fields: u64, max_declaration_bytes: u64, max_output_bytes: u64"
+            .as_bytes()
+    );
+    if tagged {
+        output.extend(in ", in tag_name: Slice[u8], in quoted_tag: Slice[u8]".as_bytes());
+    }
+    output.extend(
+        in ") -> Option[ChunkSeq[u8]] {\n    let mut values = ChunkSeq::new[BooleanValue]();\n"
             .as_bytes()
     );
     let mut index = wrapping_add(props_index, 1);
@@ -261,13 +306,80 @@ fn emit_codec(
     output.extend(in SIZE_BOUND_PREFIX.as_bytes());
     output.extend(in record_name);
     output.extend(
-        in ";\n    let limit = if max_output_bytes < size_bound { max_output_bytes } else { size_bound };\n    encode_boolean_record(in schema.as_bytes(), range, in values.as_slice(), budget, max_fields, max_declaration_bytes, limit)\n}\n"
+        in ";\n    let limit = if max_output_bytes < size_bound { max_output_bytes } else { size_bound };\n    "
             .as_bytes()
     );
+    output.extend(in encoder.as_bytes());
+    output.extend(
+        in "(in schema.as_bytes(), range, in values.as_slice(), budget, max_fields, max_declaration_bytes, limit"
+            .as_bytes()
+    );
+    if tagged {
+        output.extend(in ", in tag_name, in quoted_tag".as_bytes());
+    }
+    output.extend(in ")\n}\n".as_bytes());
     if output.len() > max_output_bytes {
         return Option::None;
     }
     Option::Some(output)
+}
+
+pub fn emit_tagged_record_codec(
+    in input: Slice[u8],
+    schema: SourceRange,
+    in record_name: Slice[u8],
+    budget: JsonBudget,
+    max_fields: u64,
+    max_output_bytes: u64,
+    tag_pair_bytes: u64
+) -> Option[(ChunkSeq[u8], u64)] {
+    let decoder = match emit_tagged_record_decoder(
+        in input,
+        schema,
+        in record_name,
+        budget,
+        max_fields,
+        max_output_bytes
+    ) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    let payload_bound = match boolean_record_size_bound(
+        in input,
+        schema,
+        budget,
+        max_fields,
+        max_output_bytes
+    ) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    let separator = if payload_bound > OBJECT_BRACES {
+        MEMBER_SEPARATOR_BYTES
+    } else {
+        0
+    };
+    let extra = wrapping_add(tag_pair_bytes, separator);
+    let bound = wrapping_add(payload_bound, extra);
+    if extra < tag_pair_bytes || bound < payload_bound {
+        return Option::None;
+    }
+    match emit_codec_source(
+        in input,
+        schema,
+        in record_name,
+        budget,
+        max_fields,
+        max_output_bytes,
+        false,
+        true,
+        parser_limits(budget),
+        in decoder.as_slice(),
+        bound
+    ) {
+        Option::Some(value) => Option::Some((value, bound)),
+        Option::None => Option::None,
+    }
 }
 
 test {

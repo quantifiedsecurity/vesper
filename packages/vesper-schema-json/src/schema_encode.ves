@@ -1,8 +1,9 @@
 use @vesper/serde::{Kind, Limits, doc_new};
-use @vesper/serde::index::{tok};
-use self::{JsonBudget, SourceRange, parsed, lookup_checked};
+use @vesper/serde::index::{tok, utf8_valid_up_to};
+use @vesper/serde::json::{quote_json};
+use self::{JsonBudget, SourceRange, decoded_string, parsed, lookup_checked};
 use self::schema_emit::{emit_record};
-use self::schema_decode::{decode_boolean_record};
+use self::schema_decode::{decode_boolean_record, decode_tagged_boolean_record};
 
 const ROOT: u64 = 0;
 const VALIDATION_RECORD_NAME: Str = "Validation";
@@ -36,7 +37,70 @@ pub fn encode_boolean_record(
     max_declaration_bytes: u64,
     max_output_bytes: u64
 ) -> Option[ChunkSeq[u8]] {
-    if values.len() > max_fields || schema.start > schema.end || schema.end > schema_input.len() {
+    encode_boolean_record_mode(
+        in schema_input,
+        schema,
+        in values,
+        budget,
+        max_fields,
+        max_declaration_bytes,
+        max_output_bytes,
+        in "".as_bytes(),
+        in "".as_bytes()
+    )
+}
+
+// Write a string discriminator before the Boolean fields of the projected schema.
+pub fn encode_tagged_boolean_record(
+    in schema_input: Slice[u8],
+    schema: SourceRange,
+    in values: Slice[BooleanValue],
+    budget: JsonBudget,
+    max_fields: u64,
+    max_declaration_bytes: u64,
+    max_output_bytes: u64,
+    in tag_name: Slice[u8],
+    in quoted_tag: Slice[u8]
+) -> Option[ChunkSeq[u8]] {
+    if tag_name.len() == 0
+        || max_fields == 0
+        || tag_name.len() > budget.max_string_bytes
+        || tag_name.len() > max_output_bytes
+        || utf8_valid_up_to(in tag_name, 0, tag_name.len()) != tag_name.len()
+    {
+        return Option::None;
+    }
+    encode_boolean_record_mode(
+        in schema_input,
+        schema,
+        in values,
+        budget,
+        max_fields,
+        max_declaration_bytes,
+        max_output_bytes,
+        in tag_name,
+        in quoted_tag
+    )
+}
+
+fn encode_boolean_record_mode(
+    in schema_input: Slice[u8],
+    schema: SourceRange,
+    in values: Slice[BooleanValue],
+    budget: JsonBudget,
+    max_fields: u64,
+    max_declaration_bytes: u64,
+    max_output_bytes: u64,
+    in tag_name: Slice[u8],
+    in quoted_tag: Slice[u8]
+) -> Option[ChunkSeq[u8]] {
+    let tagged = tag_name.len() != 0;
+    let field_limit = if tagged {
+        wrapping_sub(max_fields, 1)
+    } else {
+        max_fields
+    };
+    if values.len() > field_limit || schema.start > schema.end || schema.end > schema_input.len() {
         return Option::None;
     }
     if emit_record(
@@ -44,7 +108,7 @@ pub fn encode_boolean_record(
         schema,
         in VALIDATION_RECORD_NAME.as_bytes(),
         budget,
-        max_fields,
+        field_limit,
         max_declaration_bytes
     )
         == Option::None
@@ -95,6 +159,26 @@ pub fn encode_boolean_record(
     let mut index = wrapping_add(properties, 1);
     let mut ordinal: u64 = 0;
     let mut first = true;
+    let mut tag = ChunkSeq::new[u8]();
+    if tagged {
+        let mut tag_doc = doc_new();
+        if !parsed(inout tag_doc, in quoted_tag, limits) {
+            return Option::None;
+        }
+        tag = match decoded_string(in tag_doc, in quoted_tag, ROOT) {
+            Option::Some(value) => value,
+            Option::None => return Option::None,
+        };
+        let mut quoted_name = ChunkSeq::new[u8]();
+        quote_json(inout quoted_name, in tag_name);
+        if !append(inout output, in quoted_name.as_slice(), limit)
+            || !append(inout output, in ":".as_bytes(), limit)
+            || !append(inout output, in quoted_tag, limit)
+        {
+            return Option::None;
+        }
+        first = false;
+    }
     loop {
         if index >= object.next {
             break;
@@ -136,16 +220,28 @@ pub fn encode_boolean_record(
     if ordinal != values.len() || !append(inout output, in "}".as_bytes(), limit) {
         return Option::None;
     }
-    if decode_boolean_record(
-        in schema_input,
-        schema,
-        in output.as_slice(),
-        budget,
-        max_fields,
-        max_declaration_bytes
-    )
-        == Option::None
-    {
+    let checked = if tagged {
+        decode_tagged_boolean_record(
+            in schema_input,
+            schema,
+            in output.as_slice(),
+            budget,
+            max_fields,
+            max_declaration_bytes,
+            in tag_name,
+            in tag.as_slice()
+        )
+    } else {
+        decode_boolean_record(
+            in schema_input,
+            schema,
+            in output.as_slice(),
+            budget,
+            max_fields,
+            max_declaration_bytes
+        )
+    };
+    if checked == Option::None {
         return Option::None;
     }
     Option::Some(output)

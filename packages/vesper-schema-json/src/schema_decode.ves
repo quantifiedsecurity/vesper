@@ -1,4 +1,4 @@
-use @vesper/serde::{Kind, Limits, doc_new};
+use @vesper/serde::{Kind, Limits, doc_new, string_equals};
 use @vesper/serde::index::{tok};
 use self::{JsonBudget, SourceRange, parsed, lookup_checked, decoded_string};
 use self::schema_emit::{
@@ -28,6 +28,55 @@ pub fn decode_boolean_record(
     budget: JsonBudget,
     max_fields: u64,
     max_declaration_bytes: u64
+) -> Option[ChunkSeq[BooleanMember]] {
+    decode_boolean_record_mode(
+        in schema_input,
+        schema,
+        in data,
+        budget,
+        max_fields,
+        max_declaration_bytes,
+        in "".as_bytes(),
+        in "".as_bytes()
+    )
+}
+
+// The schema describes the Boolean fields. The required string tag is checked
+// against the original input and counts toward object cardinality.
+pub fn decode_tagged_boolean_record(
+    in schema_input: Slice[u8],
+    schema: SourceRange,
+    in data: Slice[u8],
+    budget: JsonBudget,
+    max_fields: u64,
+    max_declaration_bytes: u64,
+    in tag_name: Slice[u8],
+    in tag: Slice[u8]
+) -> Option[ChunkSeq[BooleanMember]] {
+    if tag_name.len() == 0 || max_fields == 0 {
+        return Option::None;
+    }
+    decode_boolean_record_mode(
+        in schema_input,
+        schema,
+        in data,
+        budget,
+        wrapping_sub(max_fields, 1),
+        max_declaration_bytes,
+        in tag_name,
+        in tag
+    )
+}
+
+fn decode_boolean_record_mode(
+    in schema_input: Slice[u8],
+    schema: SourceRange,
+    in data: Slice[u8],
+    budget: JsonBudget,
+    max_fields: u64,
+    max_declaration_bytes: u64,
+    in tag_name: Slice[u8],
+    in tag: Slice[u8]
 ) -> Option[ChunkSeq[BooleanMember]] {
     // Reuse the declaration validator so unsupported keywords and malformed
     // required lists fail before any data is accepted.
@@ -62,6 +111,27 @@ pub fn decode_boolean_record(
     match tok(in data_doc.tokens, ROOT).kind {
         Kind::Object => {},
         _ => return Option::None,
+    }
+    if tag_name.len() != 0 {
+        let (checked, index) = lookup_checked(
+            in data_doc,
+            in data,
+            ROOT,
+            in tag_name,
+            budget.max_work
+        );
+        let token = match index {
+            Option::Some(value) if checked => tok(in data_doc.tokens, value),
+            _ => return Option::None,
+        };
+        if token.kind != Kind::String
+            || !string_equals(
+                in data[wrapping_add(token.start, 1)..wrapping_sub(token.end, 1)],
+                in tag
+            )
+        {
+            return Option::None;
+        }
     }
     let (props_checked, props_index) = lookup_checked(
         in schema_doc,
@@ -117,7 +187,7 @@ pub fn decode_boolean_record(
             if !unique {
                 return Option::None;
             }
-            if !allow_extra {
+            if !allow_extra && !(tag_name.len() != 0 && name.as_slice().eq(in tag_name)) {
                 let (checked, found) = lookup_checked(
                     in schema_doc,
                     in schema_input[schema.start..schema.end],
