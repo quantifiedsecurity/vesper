@@ -4,11 +4,24 @@ use super::*;
 use crate::{ast::SugarEffectRegion, parser};
 use vesper_syntax::sugar_expand::{ExpandedSugar, expand_sugar_for_execution};
 
+type MacroWordProbe = fn(&str) -> Option<bool>;
+static MACRO_WORD_PROBE: std::sync::OnceLock<MacroWordProbe> = std::sync::OnceLock::new();
+
+/// Install the hybrid's lexical Forge probe before compiling any source.
+pub fn install_macro_word_probe(probe: MacroWordProbe) -> Result<(), MacroWordProbe> {
+    MACRO_WORD_PROBE.set(probe)
+}
+
 fn has_macro_declaration(source: &str) -> bool {
-    source.contains("macro")
-        && crate::lexer::lex(source).0.iter().any(|token| {
-            token.kind == crate::lexer::TokenKind::Lower && &source[token.span.clone()] == "macro"
-        })
+    if !source.contains("macro") {
+        return false;
+    }
+    if let Some(found) = MACRO_WORD_PROBE.get().and_then(|probe| probe(source)) {
+        return found;
+    }
+    crate::lexer::lex(source).0.iter().any(|token| {
+        token.kind == crate::lexer::TokenKind::Lower && &source[token.span.clone()] == "macro"
+    })
 }
 
 fn parse(source: &str, include_tests: bool) -> parser::Parse {
