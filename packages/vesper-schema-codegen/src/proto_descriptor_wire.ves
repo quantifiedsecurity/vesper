@@ -15,6 +15,12 @@ copy struct WireField {
     parent: u32,
     number: u64,
     encoding: FieldEncoding,
+    required: bool,
+}
+
+struct WireSchema {
+    fields: ChunkSeq[WireField],
+    required_counts: ChunkSeq[u64],
 }
 
 fn field_encoding(field: RecordFieldLayout) -> Option[FieldEncoding] {
@@ -61,21 +67,21 @@ fn find_field(
     parent: u32,
     number: u64,
     inout remaining: Remaining
-) -> Option[FieldEncoding] {
+) -> Option[WireField] {
     for field in schema {
         if remaining.lookups == 0 {
             return Option::None;
         }
         remaining.lookups = wrapping_sub(remaining.lookups, 1);
         if field.parent == parent && field.number == number {
-            return Option::Some(field.encoding);
+            return Option::Some(field);
         }
     }
     Option::None
 }
 
 fn visit(
-    in schema: Slice[WireField],
+    in schema: WireSchema,
     message: u32,
     in bytes: Slice[u8],
     depth: u64,
@@ -84,6 +90,13 @@ fn visit(
 ) -> bool {
     if depth > limits.max_depth || depth > HARD_DEPTH {
         return false;
+    }
+    let mut required_left: u64 = 0;
+    if schema.required_counts.len() != 0 {
+        required_left = match schema.required_counts.try_get(widen_u64(message)) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
     }
     let mut pos: u64 = 0;
     let mut previous: u64 = 0;
@@ -100,11 +113,19 @@ fn visit(
             return false;
         }
         previous = key.number;
-        let encoding = match find_field(in schema, message, key.number, inout remaining) {
+        let field = match find_field(
+            in schema.fields.as_slice(),
+            message,
+            key.number,
+            inout remaining
+        ) {
             Option::Some(value) => value,
             Option::None => return false,
         };
-        match encoding {
+        if field.required {
+            required_left = wrapping_sub(required_left, 1);
+        }
+        match field.encoding {
             FieldEncoding::CanonicalScalar(kind) => {
                 if key.wire_type != wire_type(kind) {
                     return false;
@@ -147,7 +168,7 @@ fn visit(
             },
         }
     }
-    true
+    required_left == 0
 }
 
 // Check an unframed explicit-presence/1 payload against a layout produced by
@@ -166,23 +187,47 @@ pub fn validate_descriptor_message(
     {
         return false;
     }
-    let mut schema = ChunkSeq::new[WireField]();
+    let mut schema = WireSchema {
+        fields: ChunkSeq::new[WireField](),
+        required_counts: ChunkSeq::new[u64](),
+    };
+    let mut lookup_budget = wrapping_sub(limits.max_reference_work, layout.fields.len());
     for field in layout.fields.as_slice() {
         let encoding = match field_encoding(field) {
             Option::Some(value) => value,
             Option::None => return false,
         };
-        schema.push(WireField {
+        let required = field.field.cardinality == DescriptorCardinality::SingularRequired;
+        if required {
+            if schema.required_counts.len() == 0 {
+                let messages = layout.graph.messages.len();
+                if messages > lookup_budget {
+                    return false;
+                }
+                lookup_budget = wrapping_sub(lookup_budget, messages);
+                schema.required_counts.resize(messages, 0);
+            }
+            let parent = widen_u64(field.field.parent);
+            let count = match schema.required_counts.try_get(parent) {
+                Option::Some(value) => value,
+                Option::None => return false,
+            };
+            if !schema.required_counts.try_set(parent, wrapping_add(count, 1)) {
+                return false;
+            }
+        }
+        schema.fields.push(WireField {
             parent: field.field.parent,
             number: field.field.number,
-            encoding: encoding
+            encoding: encoding,
+            required: required,
         });
     }
     let mut remaining = Remaining {
         fields: limits.max_occurrences,
-        lookups: wrapping_sub(limits.max_reference_work, schema.len()),
+        lookups: lookup_budget,
     };
-    visit(in schema.as_slice(), root, in bytes, 1, limits, inout remaining)
+    visit(in schema, root, in bytes, 1, limits, inout remaining)
 }
 
 // Return the first byte after one validated length-delimited frame. The
@@ -206,6 +251,29 @@ pub fn validate_descriptor_frame(
 test {
     use self::proto_descriptor_graph::{DescriptorLimits};
     use self::proto_descriptor_layout::{plan_descriptor_records};
+
+    fn test_requires_fields_at_each_visited_message() -> bool {
+        let descriptor = "\x0a\x37\x22\x1d\x0a\x04\x52\x6f\x6f\x74\x12\x15\x0a\x05\x63\x68\x69\x6c\x64\x18\x01\x20\x02\x28\x0b\x32\x06\x2e\x43\x68\x69\x6c\x64\x22\x16\x0a\x05\x43\x68\x69\x6c\x64\x12\x0d\x0a\x05\x76\x61\x6c\x69\x64\x18\x01\x20\x02\x28\x08";
+        let limits = DescriptorLimits {
+            max_bytes: 128,
+            max_fields_per_record: 8,
+            max_messages: 2,
+            max_message_depth: 2,
+            max_references: 1,
+            max_name_bytes: 16,
+            max_name_lookups: 16,
+        };
+        let layout = match plan_descriptor_records(in descriptor.as_bytes(), limits, 2, 8) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let wire = wire_limits();
+        let present = "\x0a\x02\x08\x00";
+        let empty_child = "\x0a\x00";
+        validate_descriptor_message(in layout, 0, in present.as_bytes(), wire)
+            && !validate_descriptor_message(in layout, 0, in "".as_bytes(), wire)
+            && !validate_descriptor_message(in layout, 0, in empty_child.as_bytes(), wire)
+    }
 
     fn layout() -> Option[DescriptorRecordLayout] {
         let descriptor = "\x0a\x46\x22\x25\x0a\x01\x52\x12\x0d\x0a\x05\x63\x6f\x75\x6e\x74\x18\x02\x20\x01\x28\x0d\x12\x11\x0a\x05\x63\x68\x69\x6c\x64\x18\x01\x20\x01\x28\x0b\x32\x02\x2e\x43\x22\x1d\x0a\x01\x43\x12\x0a\x0a\x02\x6f\x6b\x18\x01\x20\x01\x28\x08\x12\x0c\x0a\x04\x74\x65\x78\x74\x18\x02\x20\x01\x28\x09";

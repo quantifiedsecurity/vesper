@@ -306,13 +306,33 @@ pub fn emit_descriptor_decoders(
                 return Option::None;
             }
         }
-        first = end;
         if !append(
             inout source,
-            in "            _ => return Option::None,\n        }\n    }\n    Option::Some(record)\n}\n"
-                .as_bytes(),
+            in "            _ => return Option::None,\n        }\n    }\n".as_bytes(),
             max_output_bytes
         ) {
+            return Option::None;
+        }
+        for index in first..end {
+            let field = match layout.fields.try_get(index) {
+                Option::Some(value) => value,
+                Option::None => return Option::None,
+            };
+            let name = field.field.name;
+            if field.field.cardinality == DescriptorCardinality::SingularRequired
+                && (!append(inout source, in "    if record.field_".as_bytes(), max_output_bytes)
+                    || !append(inout source, in descriptors[name.start..name.end], max_output_bytes)
+                    || !append(
+                        inout source,
+                        in " == Option::None { return Option::None; }\n".as_bytes(),
+                        max_output_bytes
+                    ))
+            {
+                return Option::None;
+            }
+        }
+        first = end;
+        if !append(inout source, in "    Option::Some(record)\n}\n".as_bytes(), max_output_bytes) {
             return Option::None;
         }
     }
@@ -414,13 +434,16 @@ fn append_field_encoder(
     let name = field.field.name;
     let mut number = ChunkSeq::new[u8]();
     emit_decimal(inout number, field.field.number);
+    let absent = if field.field.cardinality == DescriptorCardinality::SingularRequired {
+        "return Option::None"
+    } else {
+        "()"
+    };
     if !append(inout source, in "    match record.field_".as_bytes(), limit)
         || !append(inout source, in descriptors[name.start..name.end], limit)
-        || !append(
-            inout source,
-            in " {\n        Option::None => (),\n        Option::Some(value) => {\n".as_bytes(),
-            limit
-        )
+        || !append(inout source, in " {\n        Option::None => ".as_bytes(), limit)
+        || !append(inout source, in absent.as_bytes(), limit)
+        || !append(inout source, in ",\n        Option::Some(value) => {\n".as_bytes(), limit)
     {
         return false;
     }
@@ -595,6 +618,31 @@ pub fn emit_descriptor_encoders(
 }
 
 test {
+    fn test_required_fields_emit_presence_checks() -> bool {
+        let descriptor = "\x0a\x37\x22\x1d\x0a\x04\x52\x6f\x6f\x74\x12\x15\x0a\x05\x63\x68\x69\x6c\x64\x18\x01\x20\x02\x28\x0b\x32\x06\x2e\x43\x68\x69\x6c\x64\x22\x16\x0a\x05\x43\x68\x69\x6c\x64\x12\x0d\x0a\x05\x76\x61\x6c\x69\x64\x18\x01\x20\x02\x28\x08";
+        let input = descriptor.as_bytes();
+        let encoder = match emit_descriptor_encoders(in input, limits(), 2, 16, 2, 8192) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let decoder = match emit_descriptor_decoders(in input, limits(), 2, 16, 8192) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        contains_decoder_text(
+            in encoder.as_slice(),
+            in "Option::None => return Option::None,".as_bytes()
+        )
+            && contains_decoder_text(
+                in decoder.as_slice(),
+                in "if record.field_child == Option::None".as_bytes()
+            )
+            && contains_decoder_text(
+                in decoder.as_slice(),
+                in "if record.field_valid == Option::None".as_bytes()
+            )
+    }
+
     fn position(in source: Slice[u8], in needle: Slice[u8]) -> Option[u64] {
         if needle.len() > source.len() {
             return Option::None;
