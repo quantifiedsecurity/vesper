@@ -8,9 +8,18 @@
 use @vesper/driver::{Args, args_count, eq};
 use @vesper/verify::{run_format};
 use @vesper/verify-source::{DEFAULT_SEARCH_BUDGET, max_contract_source_bytes};
+use @vesper-std/env::{os, os_windows, os_name};
+use @vesper-std/fs::{kind_dir, kind_file, kind_symlink, symlink_metadata_path, is_dir_path};
+use @vesper-std/fs::walk::{
+    Entries, entry_count, entry_join, entry_end, entry_start, entry_kind, walk_path
+};
+use @vesper/loom-calculus::loader::parse_manifest;
+use @vesper/verify-source::boolean_contract::{Report, has_contract, ordinary_module};
+use super::join;
+use super::fmt::ves_name;
 use super::verification_store::verify_source;
-use @vesper/coma::contract::{VERIFIED, VACUOUS, REFUTED, UNKNOWN};
-use @vesper-std/fs::{IoError, Opened, read_nofollow_limit, error_text};
+use @vesper/coma::contract::{VERIFIED, VACUOUS, REFUTED, UNKNOWN, INVALID};
+use @vesper-std/fs::{IoError, read_nofollow_limit};
 use @vesper/proof-audit::json::{put_string};
 use super::{Ascii, PrintFailed, arg, byte_at, delegate, print, fail, stdout_stream, push_decimal};
 use super::proof_audit::{name_valid, forbidden_axiom, audit_args};
@@ -54,7 +63,7 @@ fn print_json_rejection(
 fn print_verify_help() eff [Ffi[StdFs], Fail[PrintFailed]] {
     print(
         stdout_stream(),
-        in "Usage: vesper verify SOURCE [--json]\n       vesper verify SOURCE --format [--json | --emit-lean] [--lean PATH] [--timeout SECONDS]\n       vesper verify SOURCE --extract [--proofs FILE.lean] [--theorem Name ...] [--contract-proof Function=Theorem --contract-witness Function=Theorem ...] [--allow-axiom Name ...] [--olean-store DIR|default] [--json | --emit-lean] [--lean PATH] [--timeout SECONDS]\n\nThe default mode checks Boolean functions with in-source requires and ensures clauses. Every declaration must be supported and verified. Native verification replays checked receipts from ~/.vesper/store/verification-v1 when available.\n--format: Kernel-check a formatter document-algebra comment-conservation model with Lean 4.35.0.\n--extract: Extract a Lean 4 proof model from checked .ves source, compile and replay through the Lean 4.35.0 kernel, and audit axioms (sorryAx is always forbidden). Total fuel companions are noncomputable; original recursive executable definitions and their callers are omitted and listed in JSON.\n--proofs joins an explicit Lean proof script containing theorem proofs for the extracted model.\n--theorem selects theorem names to audit (default: theorems discovered in --proofs, or an internal model-compilation witness).\n--contract-proof binds an emitted function contract to a theorem; when used, every emitted contract must be covered. Each binding requires --contract-witness for the generated existential input precondition. This checks model partial correctness and inhabited input preconditions, not termination or native-code correspondence. Explicit contract admission permits only the three standard Lean axioms.\n--allow-axiom permits named axioms such as propext, Quot.sound, or Classical.choice.\n--olean-store stores audited .olean artifacts and compares cache hits with a fresh compilation in a Loom CAS directory (`default` is ~/.vesper/store).\n--emit-lean prints the generated Lean source only after compilation and kernel replay.\n--timeout bounds each Lean process (1 to 300 seconds; default 30).\nThe selected Lean toolchain and artifact parser remain trusted.\n"
+        in "Usage: vesper verify SOURCE_OR_PACKAGE [--json]\n       vesper verify SOURCE --format [--json | --emit-lean] [--lean PATH] [--timeout SECONDS]\n       vesper verify SOURCE --extract [--proofs FILE.lean] [--theorem Name ...] [--contract-proof Function=Theorem --contract-witness Function=Theorem ...] [--allow-axiom Name ...] [--olean-store DIR|default] [--json | --emit-lean] [--lean PATH] [--timeout SECONDS]\n\nThe default mode checks in-source contracts in a file or the active source directory of a Loom package. Every declaration must be supported and verified. Native verification replays checked receipts from ~/.vesper/store/verification-v1 when available.\n--format: Kernel-check a formatter document-algebra comment-conservation model with Lean 4.35.0.\n--extract: Extract a Lean 4 proof model from checked .ves source, compile and replay through the Lean 4.35.0 kernel, and audit axioms (sorryAx is always forbidden). Total fuel companions are noncomputable; original recursive executable definitions and their callers are omitted and listed in JSON.\n--proofs joins an explicit Lean proof script containing theorem proofs for the extracted model.\n--theorem selects theorem names to audit (default: theorems discovered in --proofs, or an internal model-compilation witness).\n--contract-proof binds an emitted function contract to a theorem; when used, every emitted contract must be covered. Each binding requires --contract-witness for the generated existential input precondition. This checks model partial correctness and inhabited input preconditions, not termination or native-code correspondence. Explicit contract admission permits only the three standard Lean axioms.\n--allow-axiom permits named axioms such as propext, Quot.sound, or Classical.choice.\n--olean-store stores audited .olean artifacts and compares cache hits with a fresh compilation in a Loom CAS directory (`default` is ~/.vesper/store).\n--emit-lean prints the generated Lean source only after compilation and kernel replay.\n--timeout bounds each Lean process (1 to 300 seconds; default 30).\nThe selected Lean toolchain and artifact parser remain trusted.\n"
             .as_bytes()
     );
 }
@@ -162,32 +171,170 @@ fn run_format_check(
     0
 }
 
+fn regular_text(in path: Slice[u8]) -> Option[String] eff [Ffi[StdFs]] {
+    let limit = max_contract_source_bytes();
+    handle Fail[IoError] in {
+        let f = read_nofollow_limit(in path, wrapping_add(limit, 1));
+        if f.id.regular && f.id.size <= limit && f.id.size == f.bytes.len() {
+            String::from_utf8(in f.bytes.as_slice())
+        } else {
+            Option::None
+        }
+    } with {
+        return v => v,
+        raise(_, _) => Option::None,
+    }
+}
+
+fn path_kind(in path: Slice[u8]) -> u32 eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        symlink_metadata_path(in path).kind
+    } with {
+        return v => v,
+        raise(_, _) => 0,
+    }
+}
+
+const PACKAGE_MANIFEST: Str = "Loom.toml";
+const WASI_HOST: Str = "wasi";
+const WASI_SOURCE: Str = "src-wasip2";
+
+fn package_error(
+    in location: Slice[u8],
+    json: bool,
+    in message: Str
+) -> i64 eff [Ffi[StdFs], Fail[PrintFailed]] {
+    if json {
+        let invalid = Report { status: INVALID, start: 0, end: 0 };
+        return print_outcome(in invalid, in location, true);
+    }
+    let mut report = ChunkSeq::new[u8]();
+    report.extend(in location);
+    report.extend(in ": ".as_bytes());
+    report.extend(in message.as_bytes());
+    fail(in report.as_slice())
+}
+
+fn package_check(
+    in path: Slice[u8],
+    json: bool
+) -> i64 eff [Ffi[StdFs], Ffi[StdEnv], Fail[PrintFailed]] {
+    let windows = os() == os_windows();
+    let manifest = join(in path, in PACKAGE_MANIFEST.as_bytes(), windows);
+    let config = match regular_text(in manifest.as_slice()) {
+        Option::Some(v) => v,
+        Option::None =>
+            return package_error(in manifest.as_slice(), json, in "cannot read package Loom.toml"),
+    };
+    if !parse_manifest(in config.as_bytes()).ok {
+        return package_error(in manifest.as_slice(), json, in "invalid package Loom.toml");
+    }
+    let mut target = ChunkSeq::new[u8]();
+    if eq(in os_name().as_bytes(), in WASI_HOST) {
+        target.extend(in WASI_SOURCE.as_bytes());
+    } else {
+        target.extend(in "src-".as_bytes());
+        target.extend(in os_name().as_bytes());
+    }
+    let specific = join(in path, in target.as_slice(), windows);
+    let src = if is_dir_path(in specific.as_slice()) {
+        specific
+    } else {
+        join(in path, in "src".as_bytes(), windows)
+    };
+    if path_kind(in src.as_slice()) != kind_dir() {
+        return package_error(
+            in src.as_slice(),
+            json,
+            in "missing or linked package source directory"
+        );
+    }
+    let listing: Option[Entries] = handle Fail[IoError] in {
+        Option::Some(walk_path(in src.as_slice()))
+    } with {
+        return v => v,
+        raise(_, _) => Option::None,
+    };
+    let entries = match listing {
+        Option::Some(v) => v,
+        Option::None =>
+            return package_error(
+                in src.as_slice(),
+                json,
+                in "cannot enumerate package source directory"
+            ),
+    };
+    let mut found = false;
+    for i in 0..entry_count(in entries) {
+        let kind = entry_kind(in entries, i);
+        let module = entry_join(in src.as_slice(), in entries, i);
+        if kind == kind_symlink() {
+            return package_error(
+                in module.as_slice(),
+                json,
+                in "symbolic link in package source directory"
+            );
+        }
+        let start = entry_start(in entries, i);
+        let end = entry_end(in entries, i);
+        if !ves_name(in entries.bytes[start..end]) {
+            continue;
+        }
+        if kind != kind_file() {
+            return package_error(
+                in module.as_slice(),
+                json,
+                in "package module must be a regular file"
+            );
+        }
+        let source = match regular_text(in module.as_slice()) {
+            Option::Some(v) => v,
+            Option::None =>
+                return package_error(
+                    in module.as_slice(),
+                    json,
+                    in "cannot read package source module"
+                ),
+        };
+        if has_contract(in source.as_bytes()) {
+            found = true;
+            let outcome = verify_source(in source.as_str(), DEFAULT_SEARCH_BUDGET);
+            if outcome.status != VERIFIED {
+                return print_outcome(in outcome, in module.as_slice(), json);
+            }
+        } else if !ordinary_module(in source.as_str()) {
+            let invalid = Report { status: INVALID, start: 0, end: 0 };
+            return print_outcome(in invalid, in module.as_slice(), json);
+        }
+    }
+    if !found {
+        return package_error(in path, json, in "package has no source contracts");
+    }
+    let success = Report { status: VERIFIED, start: 0, end: 0 };
+    print_outcome(in success, in path, json)
+}
+
 fn run_native_check(
     in path: Slice[u8],
     json: bool
 ) -> i64 eff [Ffi[StdFs], Ffi[StdEnv], Fail[PrintFailed]] {
-    let limit = max_contract_source_bytes();
-    let opened: Result[Opened, IoError] = handle Fail[IoError] in {
-        read_nofollow_limit(in path, wrapping_add(limit, 1))
-    } with {
-        return v => Result::Ok(v),
-        raise(e, _) => Result::Err(e),
-    };
-    let source = match opened {
-        Result::Ok(v) => v,
-        Result::Err(e) => {
-            let msg = error_text(e);
-            return fail(in msg.as_slice());
-        },
-    };
-    if !source.id.regular || source.id.size > limit || source.bytes.len() != source.id.size {
-        return fail(in "verification requires a bounded regular source file".as_bytes());
+    if path_kind(in path) == kind_dir() {
+        return package_check(in path, json);
     }
-    let text = match String::from_utf8(in source.bytes.as_slice()) {
+    let source = match regular_text(in path) {
         Option::Some(v) => v,
-        Option::None => return fail(in "source is not UTF-8".as_bytes()),
+        Option::None =>
+            return fail(in "verification requires a bounded regular UTF-8 source file".as_bytes()),
     };
-    let outcome = verify_source(in text.as_str(), DEFAULT_SEARCH_BUDGET);
+    let outcome = verify_source(in source.as_str(), DEFAULT_SEARCH_BUDGET);
+    print_outcome(in outcome, in "".as_bytes(), json)
+}
+
+fn print_outcome(
+    in outcome: Report,
+    in location: Slice[u8],
+    json: bool
+) -> i64 eff [Ffi[StdFs], Fail[PrintFailed]] {
     let status = outcome.status;
     let label = if status == VERIFIED {
         "verified"
@@ -204,6 +351,10 @@ fn run_native_check(
     if json {
         report.extend(in "{\"schema\":\"vesper.native-verification/1\",\"status\":".as_bytes());
         put_string(inout report, in label.as_bytes());
+        if location.len() != 0 {
+            report.extend(in ",\"path\":".as_bytes());
+            put_string(inout report, in location);
+        }
         if status == REFUTED {
             report.extend(in ",\"code\":\"E0701\",\"start\":".as_bytes());
             push_decimal(inout report, outcome.start);
@@ -212,6 +363,10 @@ fn run_native_check(
         }
         report.extend(in "}\n".as_bytes());
     } else {
+        if location.len() != 0 {
+            report.extend(in location);
+            report.extend(in ": ".as_bytes());
+        }
         if status == REFUTED {
             report.extend(in "E0701 postcondition may not hold at bytes ".as_bytes());
             push_decimal(inout report, outcome.start);
