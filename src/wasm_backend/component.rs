@@ -303,7 +303,7 @@ fn m(offset: u64, align: u32) -> MemArg {
 }
 
 /// Emit stores of uniform value `v` (local) of type `ty` into the canonical
-/// layout at `base + offset` (`base` is an i64 local).
+/// layout at `base + offset` (`base` is an i32 local).
 #[allow(clippy::too_many_arguments)]
 fn store(
     l: &Lowerer<'_>,
@@ -330,7 +330,7 @@ fn store(
     };
     match layout::shape(world, ty)? {
         Shape::Scalar(s) => {
-            code.extend([I::LocalGet(base), I::I32WrapI64, I::LocalGet(v)]);
+            code.extend([I::LocalGet(base), I::LocalGet(v)]);
             code.push(match s {
                 Scalar::Bool | Scalar::U8 => I::I64Store8(m(offset, 0)),
                 Scalar::U32 => I::I64Store32(m(offset, layout::ALIGN_4_LOG2)),
@@ -341,13 +341,11 @@ fn store(
             // (pointer to the bytes, byte length), both i32.
             code.extend([
                 I::LocalGet(base),
-                I::I32WrapI64,
                 I::LocalGet(v),
                 I::I64Const(layout::STR_HEADER_BYTES_I64),
                 I::I64Add,
                 I::I64Store32(m(offset, layout::ALIGN_4_LOG2)),
                 I::LocalGet(base),
-                I::I32WrapI64,
                 I::LocalGet(v),
                 I::I32WrapI64,
                 I::I64Load(m(0, layout::ALIGN_8_LOG2)),
@@ -377,7 +375,7 @@ fn store(
             let payload = align_to(disc, align);
             let tag = temp(locals);
             field(code, v, 0, tag);
-            code.extend([I::LocalGet(base), I::I32WrapI64, I::LocalGet(tag)]);
+            code.extend([I::LocalGet(base), I::LocalGet(tag)]);
             code.push(match disc {
                 1 => I::I64Store8(m(offset, disc_align)),
                 2 => I::I64Store16(m(offset, disc_align)),
@@ -771,6 +769,11 @@ pub(crate) fn exports(
     // Wrapper: canonical parameters -> uniform values -> entry -> result.
     let nparams = core_params.len() as u32;
     let mut locals = vec![];
+    // Put the canonical pointer first so the uniform i64 temporaries form one run.
+    let area = nparams;
+    if flat != 0 && !matches!(shape, Shape::Scalar(_)) {
+        locals.push(ValType::I32);
+    }
     let mut code = vec![];
     // Host capability frames: an operation dispatches to the WASI import.
     for (c, slot) in l.host_slots.clone() {
@@ -839,15 +842,14 @@ pub(crate) fn exports(
         }
         _ => {
             let (size, _) = size_align(l.world, &result)?;
-            let area = nparams + locals.len() as u32;
-            locals.push(ValType::I64);
             code.extend([
                 I::I64Const(size as i64),
                 I::Call(l.alloc),
+                I::I32WrapI64,
                 I::LocalSet(area),
             ]);
             store(l, &mut code, &mut locals, nparams, area, 0, r, &result)?;
-            code.extend([I::LocalGet(area), I::I32WrapI64]);
+            code.push(I::LocalGet(area));
             if flat == 1 {
                 code.push(single_leaf(l.world, &result)?.0);
             }
