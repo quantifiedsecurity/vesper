@@ -5,18 +5,21 @@
 // wit-parser) stays in Rust: the harness wraps this port's core module and
 // WIT text with it.
 
-use @vesper/check-data::types::{TyKind, TyPass};
+use @vesper/check-data::types::{TyKind, TyPass, display};
 use @vesper/check-data::util::{add, inc, w};
 use self::enc::{ABI_MEMORY, HEAP_MEMORY, Code, ValTy, code_for, code_new, function_bytes, vt};
 use self::err::{
-    WErr, E_GENERIC_ENTRY, E_INOUT_ENTRY, E_EMPTY_EXPORT_STRUCT, E_NARROW_EXPORT_INTEGER,
-    E_FLOAT32_EXPORT, E_UNIT_EXPORT, E_NEVER_EXPORT, U_FLOAT32, U_INTEGER_WIDTH, werr, werr_syms
+    WErr, E_GENERIC_ENTRY, E_INOUT_ENTRY, E_EMPTY_EXPORT_STRUCT, E_NO_WIT_TYPE,
+    E_NARROW_EXPORT_INTEGER, E_FLOAT32_EXPORT, E_UNIT_EXPORT, E_NEVER_EXPORT, U_FLOAT32,
+    U_INTEGER_WIDTH, werr, werr_syms
 };
 use self::handlers::{abort_pending};
 use self::lower::{L, body_each, get32};
 use self::host::{CLOCK_INTERFACE, STDOUT_INTERFACE, abi_wide, active, wit_imports};
 use self::trace_host::{TRACE_INTERFACE};
-use self::plan::{Shape, SC_F32, SC_I8, SC_I16, SC_I32, SC_U16, prefixed_key};
+use self::plan::{
+    Shape, SH_FUNCTION, SH_OPAQUE, SC_F32, SC_I8, SC_I16, SC_I32, SC_U16, prefixed_key
+};
 
 const NONE32: u32 = 4294967295;
 const K_UNSUPPORTED: u8 = 0;
@@ -266,7 +269,8 @@ impl Wit {
         inout self,
         inout lowerer: L,
         raw_ty: u32,
-        inout r#out: ChunkSeq[u8]
+        inout r#out: ChunkSeq[u8],
+        inout refusal: ChunkSeq[u8]
     ) eff [Fail[WErr]] {
         let resolved = lowerer.ctx.default_ty(raw_ty);
         let key = display_key(inout lowerer, resolved);
@@ -326,29 +330,20 @@ impl Wit {
                     text(inout r#out, in ", ".as_bytes());
                 }
                 let elem_ty = lowerer.ctx.tuple_elem(shape.ty, i);
-                self.ty(inout lowerer, elem_ty, inout r#out);
+                self.ty(inout lowerer, elem_ty, inout r#out, inout refusal);
             }
             r#out.push(62);
         } else if shape.kind == SH_STRUCT {
             if lowerer.ctx.field_count(shape, 0) == 0 {
-                let name = lowerer.ctx.types.name(resolved);
-                let detail = if lowerer.ctx.types.arity(resolved) == 0 {
-                    name
-                } else {
-                    0
-                };
-                Fail::raise(werr_syms(
-                    K_UNSUPPORTED,
-                    U_EXPORT_TYPE,
-                    E_EMPTY_EXPORT_STRUCT,
-                    0,
-                    detail
-                ));
+                refusal
+                    .extend(in "wasm32-wasip2: unsupported ExportType: empty struct ".as_bytes());
+                display(in lowerer.ctx.types, in lowerer.ctx.names, resolved, inout refusal);
+                Fail::raise(export_err(E_EMPTY_EXPORT_STRUCT));
             }
             let mut name = ChunkSeq::new[u8]();
             mangle(in lowerer, resolved, inout name);
             let mut body = ChunkSeq::new[u8]();
-            self.fields(inout lowerer, shape, 0, inout body);
+            self.fields(inout lowerer, shape, 0, inout body, inout refusal);
             let mut def_text = ChunkSeq::new[u8]();
             text(inout def_text, in "record %".as_bytes());
             text(inout def_text, in name.as_slice());
@@ -384,7 +379,7 @@ impl Wit {
                     rec.push(45);
                     text(inout rec, in case.as_slice());
                     let mut body = ChunkSeq::new[u8]();
-                    self.fields(inout lowerer, shape, case_index, inout body);
+                    self.fields(inout lowerer, shape, case_index, inout body, inout refusal);
                     let mut def_text = ChunkSeq::new[u8]();
                     text(inout def_text, in "record %".as_bytes());
                     text(inout def_text, in rec.as_slice());
@@ -398,7 +393,7 @@ impl Wit {
                 } else if n_fields == 1 {
                     let (_, field_ty) = lowerer.ctx.variant_field(shape, case_index, 0);
                     cases.push(40);
-                    self.ty(inout lowerer, field_ty, inout cases);
+                    self.ty(inout lowerer, field_ty, inout cases, inout refusal);
                     cases.push(41);
                 } else {
                     text(inout cases, in "(tuple<".as_bytes());
@@ -407,7 +402,7 @@ impl Wit {
                             text(inout cases, in ", ".as_bytes());
                         }
                         let (_, field_ty) = lowerer.ctx.variant_field(shape, case_index, i);
-                        self.ty(inout lowerer, field_ty, inout cases);
+                        self.ty(inout lowerer, field_ty, inout cases, inout refusal);
                     }
                     text(inout cases, in ">)".as_bytes());
                 }
@@ -424,7 +419,18 @@ impl Wit {
             r#out.push(37);
             text(inout r#out, in name.as_slice());
         } else {
-            Fail::raise(export_err(4));
+            if shape.kind == SH_FUNCTION
+                || (shape.kind == SH_OPAQUE
+                    && lowerer
+                        .ctx
+                        .names
+                        .spells(lowerer.ctx.types.name(resolved), in "Slice".as_bytes()))
+            {
+                refusal.extend(in "wasm32-wasip2: unsupported ExportType: ".as_bytes());
+                display(in lowerer.ctx.types, in lowerer.ctx.names, resolved, inout refusal);
+                refusal.extend(in " has no WIT type".as_bytes());
+            }
+            Fail::raise(export_err(E_NO_WIT_TYPE));
         }
         self.deactivate(key);
     }
@@ -435,7 +441,8 @@ impl Wit {
         inout lowerer: L,
         shape: Shape,
         variant: u64,
-        inout r#out: ChunkSeq[u8]
+        inout r#out: ChunkSeq[u8],
+        inout refusal: ChunkSeq[u8]
     ) eff [Fail[WErr]] {
         let mut seen = ChunkSeq::new[u32]();
         let n = lowerer.ctx.field_count(shape, variant);
@@ -461,7 +468,7 @@ impl Wit {
             r#out.push(37);
             text(inout r#out, in field_ident.as_slice());
             text(inout r#out, in ": ".as_bytes());
-            self.ty(inout lowerer, field_ty, inout r#out);
+            self.ty(inout lowerer, field_ty, inout r#out, inout refusal);
         }
     }
 }
@@ -1152,7 +1159,7 @@ fn host_frame(
 
 // `component::exports`: add the export wrappers for the entry and return
 // the WIT source.
-pub fn exports(inout lowerer: L) -> ChunkSeq[u8] eff [Fail[WErr]] {
+pub fn exports(inout lowerer: L, inout refusal: ChunkSeq[u8]) -> ChunkSeq[u8] eff [Fail[WErr]] {
     let entry = lowerer.ctx.facts.entry;
     let plugin = lowerer.ctx.facts.plugin;
     let sig = lowerer.ctx.sig(entry);
@@ -1174,7 +1181,7 @@ pub fn exports(inout lowerer: L) -> ChunkSeq[u8] eff [Fail[WErr]] {
         params.push(37);
         ident_sym(in lowerer, param.name, inout params);
         text(inout params, in ": ".as_bytes());
-        wit.ty(inout lowerer, param.ty, inout params);
+        wit.ty(inout lowerer, param.ty, inout params, inout refusal);
         handle Fail[WErr] in {
             flatten(inout lowerer, param.ty, inout core_params)
         } with {
@@ -1202,7 +1209,7 @@ pub fn exports(inout lowerer: L) -> ChunkSeq[u8] eff [Fail[WErr]] {
     let unit = shape.kind == SH_SCALAR && (shape.scalar == SC_UNIT || shape.scalar == SC_NEVER);
     let mut wit_result = ChunkSeq::new[u8]();
     if !unit {
-        wit.ty(inout lowerer, result, inout wit_result);
+        wit.ty(inout lowerer, result, inout wit_result, inout refusal);
     }
     let mut flat: u64 = 0;
     if !unit {
