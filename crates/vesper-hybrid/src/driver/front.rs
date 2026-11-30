@@ -317,10 +317,8 @@ impl Session {
                 self.lib_build()?;
                 Ok(0)
             }
-            Step::EmitHir => {
-                self.text = serde_json::to_string_pretty(&self.parsed()?.module)
-                    .map_err(|e| e.to_string())?
-                    .into_bytes();
+            Step::HirInput => {
+                self.text = crate::vesper_hybrid::hir_module_input(&self.parsed()?.module);
                 Ok(0)
             }
             _ => Err(format!("driver: step {} is not a front step", step as u32)),

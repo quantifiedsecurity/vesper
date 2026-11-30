@@ -915,3 +915,37 @@ pub fn module_words(m: &Module) -> Vec<u64> {
     put_module(&mut out, m);
     out
 }
+
+/// The HIR module's normal AST section followed by sugar origins.
+pub fn hir_module_input(m: &Module) -> Vec<u8> {
+    let mut writer = Writer::new();
+    let lists = writer.module(m);
+    let mut origins = vec![m.sugar_origins.len() as u64];
+    let put_span = |out: &mut Vec<u64>, span: &Span| {
+        out.extend([span.start as u64, span.end as u64]);
+    };
+    for origin in &m.sugar_origins {
+        put_span(&mut origins, &origin.expanded);
+        origins.push(origin.holes.len() as u64);
+        for hole in &origin.holes {
+            put_span(&mut origins, hole);
+        }
+        origins.push(origin.places.len() as u64);
+        for (span, pass) in &origin.places {
+            put_span(&mut origins, span);
+            origins.push(match pass {
+                SugarPass::In => 0,
+                SugarPass::Inout => 1,
+                SugarPass::Out => 2,
+                SugarPass::Sink => 3,
+            });
+        }
+        origins.push(writer.effects(&origin.emits));
+        put_span(&mut origins, &origin.call);
+        put_span(&mut origins, &origin.rule);
+    }
+    let mut words = Vec::new();
+    write_module(&mut words, &writer, &lists);
+    words.extend(origins);
+    words.into_iter().flat_map(u64::to_le_bytes).collect()
+}

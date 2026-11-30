@@ -1,0 +1,1423 @@
+// Serialize the AST word schema as the pretty JSON emitted by Rust's HIR
+// command. The containers follow serde_json's two-space indentation.
+use @vesper/ast::{
+    ArgNode, ClauseNode, ExprNode, ParamNode, StmtNode, expr_at, Ast, EffectNode, EffectsNode,
+    list_at, list_len, lit_at, none, pat_at, type_at
+};
+use @vesper/ast::{
+    GenericNode, FieldNode, VariantNode, AdtNode, FnNode, EffectDeclNode, ImplNode, TraitNode,
+    AssocDeclNode, TraitRefNode, WhereNode, AssocBindNode, ConfNode, TypeAliasNode, ModelUseNode,
+    BoundNode, UseNode, UseNameNode, ItemNode
+};
+use @vesper/ast::words::{WordReader, read_ast_words, word_reader};
+use @vesper/serde::json_float::{json_f64};
+use @vesper-std/arena::{idx_from_raw};
+use @vesper-std/intern::{symbol_from_id};
+
+struct Json {
+    out: ChunkSeq[u8],
+    populated: ChunkSeq[u8],
+    complete: bool
+}
+
+fn newline(inout j: Json) {
+    j.out.push(10);
+    let padding = "                                                                ".as_bytes();
+    let mut spaces = wrapping_mul(2, j.populated.len());
+    while spaces >= padding.len() {
+        j.out.extend(in padding);
+        spaces = wrapping_sub(spaces, padding.len());
+    }
+    if spaces != 0 {
+        j.out.extend(in padding[0..spaces]);
+    }
+}
+
+fn begin(inout j: Json, token: u8) {
+    j.out.push(token);
+    j.populated.push(0);
+}
+
+fn end(inout j: Json, token: u8) {
+    let top = wrapping_sub(j.populated.len(), 1);
+    let populated = j.populated.try_get(top).unwrap_or(0);
+    j.populated.truncate(top);
+    if populated != 0 {
+        newline(inout j);
+    }
+    j.out.push(token);
+}
+
+fn next(inout j: Json) {
+    let top = wrapping_sub(j.populated.len(), 1);
+    if j.populated.try_get(top).unwrap_or(0) != 0 {
+        j.out.push(44);
+    }
+    j.populated.try_set(top, 1);
+    newline(inout j);
+}
+
+fn key(inout j: Json, in name: Str) {
+    next(inout j);
+    tag(inout j, in name);
+    j.out.extend(in ": ".as_bytes());
+}
+
+fn tag(inout j: Json, in text: Str) {
+    j.out.push(34);
+    j.out.extend(in text.as_bytes());
+    j.out.push(34);
+}
+
+fn hex(c: u8) -> u8 {
+    if c < 10 {
+        wrapping_add(c, 48)
+    } else {
+        wrapping_add(c, 87)
+    }
+}
+
+fn name(inout j: Json, in a: Ast, id: u32) {
+    if id == none() {
+        j.out.extend(in "null".as_bytes());
+        return;
+    }
+    let (start, end_at) = a.names.span(symbol_from_id(id));
+    j.out.push(34);
+    for i in start..end_at {
+        let c = a.names.text_byte(i).unwrap_or(0);
+        match c {
+            34 | 92 => {
+                j.out.push(92);
+                j.out.push(c);
+            },
+            8 => j.out.extend(in "\\b".as_bytes()),
+            9 => j.out.extend(in "\\t".as_bytes()),
+            10 => j.out.extend(in "\\n".as_bytes()),
+            12 => j.out.extend(in "\\f".as_bytes()),
+            13 => j.out.extend(in "\\r".as_bytes()),
+            _ => {
+                if c < 32 {
+                    j.out.extend(in "\\u00".as_bytes());
+                    j.out.push(hex(c >> 4));
+                    j.out.push(hex(c & 15));
+                } else {
+                    j.out.push(c);
+                }
+            },
+        };
+    }
+    j.out.push(34);
+}
+
+fn decimal(inout j: Json, number: u128) {
+    if number <= 18446744073709551615 {
+        decimal_u64(inout j, wrapping_u64(number));
+        return;
+    }
+    decimal(inout j, number / 10);
+    j.out.push(wrapping_u8(wrapping_add(number % 10, 48)));
+}
+
+fn decimal_u64(inout j: Json, number: u64) {
+    if number > 9 {
+        decimal_u64(inout j, number / 10);
+    }
+    j.out.push(wrapping_u8(wrapping_add(number % 10, 48)));
+}
+
+fn pass(inout j: Json, value: u32) {
+    match value {
+        0 => tag(inout j, in "In"),
+        1 => tag(inout j, in "Inout"),
+        _ => tag(inout j, in "Sink"),
+    };
+}
+
+fn mode(inout j: Json, value: u32) {
+    match value {
+        0 => tag(inout j, in "Copy"),
+        1 => tag(inout j, in "Affine"),
+        _ => tag(inout j, in "Linear"),
+    };
+}
+
+fn types(inout j: Json, in a: Ast, list: u32) {
+    begin(inout j, 91);
+    for i in 0..list_len(in a, list) {
+        next(inout j);
+        ty(inout j, in a, list_at(in a, list, i));
+    }
+    end(inout j, 93);
+}
+
+fn effects(inout j: Json, in a: Ast, id: u32) {
+    let row = a.effects
+        .get_or(idx_from_raw[EffectsNode](id), EffectsNode { instances: 0, tail: none() });
+    begin(inout j, 123);
+    key(inout j, in "instances");
+    begin(inout j, 91);
+    for i in 0..list_len(in a, row.instances) {
+        let effect = list_at(in a, row.instances, i);
+        next(inout j);
+        effect_json(inout j, in a, effect);
+    }
+    end(inout j, 93);
+    key(inout j, in "tail");
+    name(inout j, in a, row.tail);
+    end(inout j, 125);
+}
+
+fn effect_json(inout j: Json, in a: Ast, effect: u32) {
+    let item = a.effect_nodes.get_or(
+        idx_from_raw[EffectNode](effect),
+        EffectNode { label: none(), name: none(), args: 0 }
+    );
+    begin(inout j, 123);
+    key(inout j, in "label");
+    name(inout j, in a, item.label);
+    key(inout j, in "name");
+    name(inout j, in a, item.name);
+    key(inout j, in "args");
+    types(inout j, in a, item.args);
+    end(inout j, 125);
+}
+
+fn ty(inout j: Json, in a: Ast, id: u32) {
+    let t = type_at(in a, id);
+    if t.kind == 5 {
+        tag(inout j, in "Infer");
+        return;
+    }
+    begin(inout j, 123);
+    match t.kind {
+        1 => {
+            key(inout j, in "Named");
+            begin(inout j, 91);
+            next(inout j);
+            name(inout j, in a, t.a);
+            next(inout j);
+            types(inout j, in a, t.b);
+            end(inout j, 93);
+        },
+        2 => {
+            key(inout j, in "Tuple");
+            types(inout j, in a, t.a);
+        },
+        3 => {
+            key(inout j, in "Function");
+            begin(inout j, 123);
+            key(inout j, in "params");
+            begin(inout j, 91);
+            for i in 0..(list_len(in a, t.a) / 2) {
+                let pair = wrapping_mul(i, 2);
+                next(inout j);
+                begin(inout j, 91);
+                next(inout j);
+                pass(inout j, list_at(in a, t.a, pair));
+                next(inout j);
+                ty(inout j, in a, list_at(in a, t.a, wrapping_add(pair, 1)));
+                end(inout j, 93);
+            }
+            end(inout j, 93);
+            key(inout j, in "result");
+            ty(inout j, in a, t.b);
+            key(inout j, in "effects");
+            effects(inout j, in a, t.c);
+            key(inout j, in "mode");
+            mode(inout j, t.d);
+            end(inout j, 125);
+        },
+        4 => {
+            key(inout j, in "Row");
+            effects(inout j, in a, t.a);
+        },
+        _ => {
+            key(inout j, in "IntLiteral");
+            let n = lit_at(in a, t.a);
+            if n.neg {
+                j.out.push(45);
+            }
+            decimal(inout j, (widen_u128(n.hi) << 64) | widen_u128(n.bits));
+        },
+    };
+    end(inout j, 125);
+}
+
+fn span(inout j: Json, start: u32, finish: u32) {
+    begin(inout j, 123);
+    key(inout j, in "start");
+    decimal_u64(inout j, widen_u64(start));
+    key(inout j, in "end");
+    decimal_u64(inout j, widen_u64(finish));
+    end(inout j, 125);
+}
+
+fn boolean(inout j: Json, value: bool) {
+    if value {
+        j.out.extend(in "true".as_bytes());
+    } else {
+        j.out.extend(in "false".as_bytes());
+    }
+}
+
+fn byte_string(inout j: Json, in a: Ast, id: u32) {
+    // The AST interns each original byte as a Unicode scalar of the same
+    // value, so UTF-8 uses at most two bytes per scalar here.
+    let (start, finish) = a.names.span(symbol_from_id(id));
+    begin(inout j, 91);
+    let mut at = start;
+    while at < finish {
+        let first = a.names.text_byte(at).unwrap_or(0);
+        at = wrapping_add(at, 1);
+        let value = if first < 128 {
+            first
+        } else {
+            let second = a.names.text_byte(at).unwrap_or(0);
+            at = wrapping_add(at, 1);
+            ((first & 3) << 6) | (second & 63)
+        };
+        next(inout j);
+        decimal_u64(inout j, widen_u64(value));
+    }
+    end(inout j, 93);
+}
+
+fn literal(inout j: Json, in a: Ast, id: u32) {
+    let v = lit_at(in a, id);
+    begin(inout j, 123);
+    match v.kind {
+        1 | 5 => {
+            if v.kind == 1 {
+                key(inout j, in "Int");
+            } else {
+                key(inout j, in "WideInt");
+            }
+            if v.neg {
+                j.out.push(45);
+            }
+            decimal(inout j, (widen_u128(v.hi) << 64) | widen_u128(v.bits));
+        },
+        2 => {
+            key(inout j, in "Float");
+            let number = json_f64(v.bits);
+            j.out.extend(in number.as_slice());
+        },
+        3 => {
+            key(inout j, in "Bool");
+            boolean(inout j, v.bits == 1);
+        },
+        6 => {
+            key(inout j, in "ByteString");
+            byte_string(inout j, in a, wrapping_u32(v.bits));
+        },
+        _ => {
+            key(inout j, in "String");
+            name(inout j, in a, wrapping_u32(v.bits));
+        },
+    };
+    end(inout j, 125);
+}
+
+fn pattern(inout j: Json, in a: Ast, id: u32) {
+    let n = pat_at(in a, id);
+    begin(inout j, 123);
+    key(inout j, in "kind");
+    if n.kind == 1 {
+        tag(inout j, in "Wild");
+    } else {
+        begin(inout j, 123);
+        match n.kind {
+            2 => {
+                key(inout j, in "Bind");
+                name(inout j, in a, n.a);
+            },
+            3 => {
+                key(inout j, in "Literal");
+                literal(inout j, in a, n.a);
+            },
+            4 => {
+                key(inout j, in "Tuple");
+                patterns(inout j, in a, n.a);
+            },
+            _ => {
+                key(inout j, in "Constructor");
+                begin(inout j, 123);
+                key(inout j, in "name");
+                name(inout j, in a, n.a);
+                key(inout j, in "fields");
+                begin(inout j, 91);
+                for i in 0..(list_len(in a, n.b) / 2) {
+                    let at = wrapping_mul(i, 2);
+                    next(inout j);
+                    begin(inout j, 91);
+                    next(inout j);
+                    name(inout j, in a, list_at(in a, n.b, at));
+                    next(inout j);
+                    pattern(inout j, in a, list_at(in a, n.b, wrapping_add(at, 1)));
+                    end(inout j, 93);
+                }
+                end(inout j, 93);
+                key(inout j, in "named");
+                boolean(inout j, n.c == 1);
+                end(inout j, 125);
+            },
+        };
+        end(inout j, 125);
+    }
+    key(inout j, in "span");
+    span(inout j, n.start, n.end);
+    if n.kind == 3 && n.b != none() {
+        let sym = symbol_from_id(n.b);
+        if a.names.symbol_eq(sym, in "f32") {
+            key(inout j, in "float_kind");
+            tag(inout j, in "F32");
+        } else if a.names.symbol_eq(sym, in "f64") {
+            key(inout j, in "float_kind");
+            tag(inout j, in "F64");
+        } else {
+            key(inout j, in "integer_kind");
+            name(inout j, in a, n.b);
+        }
+    }
+    end(inout j, 125);
+}
+
+fn patterns(inout j: Json, in a: Ast, list: u32) {
+    begin(inout j, 91);
+    for i in 0..list_len(in a, list) {
+        next(inout j);
+        pattern(inout j, in a, list_at(in a, list, i));
+    }
+    end(inout j, 93);
+}
+
+fn expression_kind(inout j: Json, in a: Ast, n: ExprNode) {
+    if n.kind == 22 {
+        tag(inout j, in "Continue");
+        return;
+    }
+    begin(inout j, 123);
+    match n.kind {
+        1 => {
+            key(inout j, in "Literal");
+            literal(inout j, in a, n.a);
+        },
+        2 => {
+            key(inout j, in "Name");
+            name(inout j, in a, n.a);
+        },
+        3 => {
+            key(inout j, in "Tuple");
+            exprs(inout j, in a, n.a);
+        },
+        4 => {
+            key(inout j, in "Struct");
+            begin(inout j, 123);
+            key(inout j, in "name");
+            name(inout j, in a, n.a);
+            key(inout j, in "fields");
+            pairs(inout j, in a, n.b, false);
+            end(inout j, 125);
+        },
+        5 => {
+            key(inout j, in "Block");
+            begin(inout j, 123);
+            key(inout j, in "statements");
+            statements(inout j, in a, n.a);
+            key(inout j, in "tail");
+            expr(inout j, in a, n.b);
+            end(inout j, 125);
+        },
+        6 => {
+            key(inout j, in "Call");
+            begin(inout j, 123);
+            key(inout j, in "callee");
+            expr(inout j, in a, n.a);
+            key(inout j, in "types");
+            types(inout j, in a, n.b);
+            key(inout j, in "args");
+            args(inout j, in a, n.c);
+            end(inout j, 125);
+        },
+        7 => {
+            key(inout j, in "Field");
+            begin(inout j, 91);
+            next(inout j);
+            expr(inout j, in a, n.a);
+            next(inout j);
+            name(inout j, in a, n.b);
+            end(inout j, 93);
+        },
+        8 => {
+            key(inout j, in "Index");
+            begin(inout j, 91);
+            next(inout j);
+            expr(inout j, in a, n.a);
+            next(inout j);
+            expr(inout j, in a, n.b);
+            end(inout j, 93);
+        },
+        9 => {
+            key(inout j, in "Try");
+            expr(inout j, in a, n.a);
+        },
+        10 => {
+            key(inout j, in "Unary");
+            begin(inout j, 91);
+            next(inout j);
+            name(inout j, in a, n.a);
+            next(inout j);
+            expr(inout j, in a, n.b);
+            end(inout j, 93);
+        },
+        11 => {
+            key(inout j, in "Binary");
+            begin(inout j, 91);
+            next(inout j);
+            name(inout j, in a, n.a);
+            next(inout j);
+            expr(inout j, in a, n.b);
+            next(inout j);
+            expr(inout j, in a, n.c);
+            end(inout j, 93);
+        },
+        12 => {
+            key(inout j, in "Assign");
+            begin(inout j, 91);
+            next(inout j);
+            name(inout j, in a, n.a);
+            next(inout j);
+            expr(inout j, in a, n.b);
+            next(inout j);
+            expr(inout j, in a, n.c);
+            end(inout j, 93);
+        },
+        13 => {
+            key(inout j, in "If");
+            begin(inout j, 123);
+            key(inout j, in "condition");
+            expr(inout j, in a, n.a);
+            key(inout j, in "then");
+            expr(inout j, in a, n.b);
+            key(inout j, in "otherwise");
+            expr(inout j, in a, n.c);
+            end(inout j, 125);
+        },
+        14 => {
+            key(inout j, in "Match");
+            begin(inout j, 123);
+            key(inout j, in "value");
+            expr(inout j, in a, n.a);
+            key(inout j, in "arms");
+            pairs(inout j, in a, n.b, true);
+            end(inout j, 125);
+        },
+        15 => {
+            key(inout j, in "Closure");
+            begin(inout j, 123);
+            key(inout j, in "params");
+            params(inout j, in a, n.a);
+            key(inout j, in "mode");
+            if (n.b & 255) == 3 {
+                j.out.extend(in "null".as_bytes());
+            } else {
+                mode(inout j, n.b & 255);
+            }
+            key(inout j, in "result");
+            ty(inout j, in a, n.c);
+            key(inout j, in "effects");
+            effects(inout j, in a, n.d);
+            key(inout j, in "infer_effects");
+            boolean(inout j, n.b >= 256);
+            key(inout j, in "body");
+            expr(inout j, in a, n.e);
+            end(inout j, 125);
+        },
+        16 => {
+            key(inout j, in "Handle");
+            begin(inout j, 123);
+            key(inout j, in "effect");
+            effect_json(inout j, in a, n.a);
+            key(inout j, in "state");
+            if n.b == none() {
+                j.out.extend(in "null".as_bytes());
+            } else {
+                begin(inout j, 91);
+                next(inout j);
+                pattern(inout j, in a, n.b);
+                next(inout j);
+                expr(inout j, in a, n.c);
+                end(inout j, 93);
+            }
+            key(inout j, in "body");
+            expr(inout j, in a, n.d);
+            key(inout j, in "ret");
+            clause(inout j, in a, list_at(in a, n.e, 0));
+            key(inout j, in "ops");
+            begin(inout j, 91);
+            for i in 1..list_len(in a, n.e) {
+                next(inout j);
+                clause(inout j, in a, list_at(in a, n.e, i));
+            }
+            end(inout j, 93);
+            end(inout j, 125);
+        },
+        17 => {
+            key(inout j, in "Loop");
+            expr(inout j, in a, n.a);
+        },
+        18 => {
+            key(inout j, in "For");
+            begin(inout j, 123);
+            key(inout j, in "pat");
+            pattern(inout j, in a, n.a);
+            key(inout j, in "iter");
+            expr(inout j, in a, n.b);
+            key(inout j, in "body");
+            expr(inout j, in a, n.c);
+            end(inout j, 125);
+        },
+        19 => {
+            key(inout j, in "Range");
+            begin(inout j, 123);
+            key(inout j, in "start");
+            expr(inout j, in a, n.a);
+            key(inout j, in "end");
+            expr(inout j, in a, n.b);
+            key(inout j, in "inclusive");
+            boolean(inout j, n.c == 1);
+            end(inout j, 125);
+        },
+        20 => {
+            key(inout j, in "Break");
+            expr(inout j, in a, n.a);
+        },
+        21 => {
+            key(inout j, in "Return");
+            expr(inout j, in a, n.a);
+        },
+        _ => {
+            j.complete = false;
+        },
+    };
+    end(inout j, 125);
+}
+
+fn expr(inout j: Json, in a: Ast, id: u32) {
+    if id == none() {
+        j.out.extend(in "null".as_bytes());
+        return;
+    }
+    let n = expr_at(in a, id);
+    begin(inout j, 123);
+    key(inout j, in "kind");
+    expression_kind(inout j, in a, n);
+    key(inout j, in "span");
+    span(inout j, n.start, n.end);
+    end(inout j, 125);
+}
+
+fn pairs(inout j: Json, in a: Ast, list: u32, patterns_first: bool) {
+    begin(inout j, 91);
+    for i in 0..(list_len(in a, list) / 2) {
+        let index = wrapping_mul(i, 2);
+        let first = list_at(in a, list, index);
+        next(inout j);
+        begin(inout j, 91);
+        next(inout j);
+        if patterns_first {
+            pattern(inout j, in a, first);
+        } else {
+            name(inout j, in a, first);
+        }
+        next(inout j);
+        expr(inout j, in a, list_at(in a, list, wrapping_add(index, 1)));
+        end(inout j, 93);
+    }
+    end(inout j, 93);
+}
+
+fn statement(inout j: Json, in a: Ast, id: u32) {
+    let n = match a.stmts.get(idx_from_raw[StmtNode](id)) {
+        Option::Some(n) => n,
+        Option::None => {
+            j.complete = false;
+            return;
+        },
+    };
+    begin(inout j, 123);
+    if n.kind == 1 {
+        key(inout j, in "Let");
+        begin(inout j, 123);
+        key(inout j, in "pat");
+        pattern(inout j, in a, n.pat);
+        key(inout j, in "ty");
+        ty(inout j, in a, n.ty);
+        key(inout j, in "value");
+        expr(inout j, in a, n.value);
+        if n.mutable {
+            key(inout j, in "mutable");
+            boolean(inout j, true);
+        }
+        end(inout j, 125);
+    } else {
+        key(inout j, in "Expr");
+        expr(inout j, in a, n.value);
+    }
+    end(inout j, 125);
+}
+
+fn arg(inout j: Json, in a: Ast, id: u32) {
+    let n = match a.args.get(idx_from_raw[ArgNode](id)) {
+        Option::Some(n) => n,
+        Option::None => {
+            j.complete = false;
+            return;
+        },
+    };
+    begin(inout j, 123);
+    key(inout j, in "pass");
+    pass(inout j, widen_u32(n.pass));
+    key(inout j, in "explicit");
+    boolean(inout j, n.explicit);
+    key(inout j, in "expr");
+    expr(inout j, in a, n.expr);
+    end(inout j, 125);
+}
+
+fn names(inout j: Json, in a: Ast, list: u32) {
+    begin(inout j, 91);
+    for i in 0..list_len(in a, list) {
+        next(inout j);
+        name(inout j, in a, list_at(in a, list, i));
+    }
+    end(inout j, 93);
+}
+
+fn param(inout j: Json, in a: Ast, id: u32) {
+    let n = match a.params.get(idx_from_raw[ParamNode](id)) {
+        Option::Some(n) => n,
+        Option::None => {
+            j.complete = false;
+            return;
+        },
+    };
+    begin(inout j, 123);
+    key(inout j, in "name");
+    name(inout j, in a, n.name);
+    key(inout j, in "pass");
+    pass(inout j, widen_u32(n.pass));
+    key(inout j, in "projections");
+    begin(inout j, 91);
+    for i in 0..list_len(in a, n.projections) {
+        next(inout j);
+        names(inout j, in a, list_at(in a, n.projections, i));
+    }
+    end(inout j, 93);
+    key(inout j, in "ty");
+    ty(inout j, in a, n.ty);
+    key(inout j, in "span");
+    span(inout j, n.start, n.end);
+    end(inout j, 125);
+}
+
+fn clause(inout j: Json, in a: Ast, id: u32) {
+    let n = match a.clauses.get(idx_from_raw[ClauseNode](id)) {
+        Option::Some(n) => n,
+        Option::None => {
+            j.complete = false;
+            return;
+        },
+    };
+    begin(inout j, 123);
+    key(inout j, in "name");
+    name(inout j, in a, n.name);
+    key(inout j, in "pats");
+    patterns(inout j, in a, n.pats);
+    key(inout j, in "body");
+    expr(inout j, in a, n.body);
+    end(inout j, 125);
+}
+
+fn exprs(inout j: Json, in a: Ast, list: u32) {
+    begin(inout j, 91);
+    for i in 0..list_len(in a, list) {
+        next(inout j);
+        expr(inout j, in a, list_at(in a, list, i));
+    }
+    end(inout j, 93);
+}
+
+fn args(inout j: Json, in a: Ast, list: u32) {
+    begin(inout j, 91);
+    for i in 0..list_len(in a, list) {
+        next(inout j);
+        arg(inout j, in a, list_at(in a, list, i));
+    }
+    end(inout j, 93);
+}
+
+fn params(inout j: Json, in a: Ast, list: u32) {
+    begin(inout j, 91);
+    for i in 0..list_len(in a, list) {
+        next(inout j);
+        param(inout j, in a, list_at(in a, list, i));
+    }
+    end(inout j, 93);
+}
+
+fn statements(inout j: Json, in a: Ast, list: u32) {
+    begin(inout j, 91);
+    for i in 0..list_len(in a, list) {
+        next(inout j);
+        statement(inout j, in a, list_at(in a, list, i));
+    }
+    end(inout j, 93);
+}
+
+fn generic(inout j: Json, in a: Ast, id: u32) {
+    let n = match a.generics.get(idx_from_raw[GenericNode](id)) {
+        Option::Some(n) => n,
+        Option::None => {
+            j.complete = false;
+            return;
+        },
+    };
+    begin(inout j, 123);
+    key(inout j, in "name");
+    name(inout j, in a, n.name);
+    key(inout j, in "bound");
+    mode(inout j, widen_u32(n.bound));
+    key(inout j, in "row");
+    boolean(inout j, n.row);
+    end(inout j, 125);
+}
+
+fn field(inout j: Json, in a: Ast, id: u32) {
+    let n = match a.fields.get(idx_from_raw[FieldNode](id)) {
+        Option::Some(n) => n,
+        Option::None => {
+            j.complete = false;
+            return;
+        },
+    };
+    begin(inout j, 123);
+    key(inout j, in "name");
+    name(inout j, in a, n.name);
+    key(inout j, in "ty");
+    ty(inout j, in a, n.ty);
+    if n.modality != 3 {
+        key(inout j, in "modality");
+        mode(inout j, widen_u32(n.modality));
+    }
+    if n.temperature != 0 {
+        key(inout j, in "temperature");
+        if n.temperature == 1 {
+            tag(inout j, in "Hot");
+        } else {
+            tag(inout j, in "Cold");
+        }
+    }
+    end(inout j, 125);
+}
+
+fn variant(inout j: Json, in a: Ast, id: u32) {
+    let n = match a.variants.get(idx_from_raw[VariantNode](id)) {
+        Option::Some(n) => n,
+        Option::None => {
+            j.complete = false;
+            return;
+        },
+    };
+    begin(inout j, 123);
+    key(inout j, in "name");
+    name(inout j, in a, n.name);
+    key(inout j, in "fields");
+    fields(inout j, in a, n.fields);
+    key(inout j, in "named");
+    boolean(inout j, n.named);
+    end(inout j, 125);
+}
+
+fn adt(inout j: Json, in a: Ast, id: u32) {
+    let n = match a.adts.get(idx_from_raw[AdtNode](id)) {
+        Option::Some(n) => n,
+        Option::None => {
+            j.complete = false;
+            return;
+        },
+    };
+    begin(inout j, 123);
+    key(inout j, in "name");
+    name(inout j, in a, n.name);
+    key(inout j, in "mode");
+    mode(inout j, widen_u32(n.mode));
+    key(inout j, in "generics");
+    generics(inout j, in a, n.generics);
+    key(inout j, in "variants");
+    variants(inout j, in a, n.variants);
+    key(inout j, in "is_enum");
+    boolean(inout j, n.is_enum);
+    if n.tiled {
+        key(inout j, in "tile_width");
+        decimal_u64(inout j, widen_u64(n.tile_width));
+    }
+    key(inout j, in "span");
+    span(inout j, n.start, n.end);
+    end(inout j, 125);
+}
+
+fn function(inout j: Json, in a: Ast, id: u32) {
+    let n = match a.fns.get(idx_from_raw[FnNode](id)) {
+        Option::Some(n) => n,
+        Option::None => {
+            j.complete = false;
+            return;
+        },
+    };
+    begin(inout j, 123);
+    key(inout j, in "name");
+    name(inout j, in a, n.name);
+    if n.fip {
+        key(inout j, in "fip");
+        boolean(inout j, n.fip);
+    }
+    key(inout j, in "generics");
+    generics(inout j, in a, n.generics);
+    key(inout j, in "params");
+    params(inout j, in a, n.params);
+    key(inout j, in "result");
+    ty(inout j, in a, n.result);
+    key(inout j, in "effects");
+    effects(inout j, in a, n.effects);
+    key(inout j, in "body");
+    expr(inout j, in a, n.body);
+    key(inout j, in "span");
+    span(inout j, n.start, n.end);
+    end(inout j, 125);
+}
+
+fn effect_decl(inout j: Json, in a: Ast, id: u32) {
+    let n = match a.effect_decls.get(idx_from_raw[EffectDeclNode](id)) {
+        Option::Some(n) => n,
+        Option::None => {
+            j.complete = false;
+            return;
+        },
+    };
+    begin(inout j, 123);
+    key(inout j, in "name");
+    name(inout j, in a, n.name);
+    key(inout j, in "linear");
+    boolean(inout j, n.linear);
+    key(inout j, in "generics");
+    generics(inout j, in a, n.generics);
+    key(inout j, in "ops");
+    functions(inout j, in a, n.ops);
+    key(inout j, in "span");
+    span(inout j, n.start, n.end);
+    end(inout j, 125);
+}
+
+fn implementation(inout j: Json, in a: Ast, id: u32) {
+    let n = match a.impls.get(idx_from_raw[ImplNode](id)) {
+        Option::Some(n) => n,
+        Option::None => {
+            j.complete = false;
+            return;
+        },
+    };
+    begin(inout j, 123);
+    key(inout j, in "ty");
+    ty(inout j, in a, n.ty);
+    key(inout j, in "generics");
+    generics(inout j, in a, n.generics);
+    key(inout j, in "methods");
+    functions(inout j, in a, n.methods);
+    end(inout j, 125);
+}
+
+fn trait_decl(inout j: Json, in a: Ast, id: u32) {
+    let n = match a.traits.get(idx_from_raw[TraitNode](id)) {
+        Option::Some(n) => n,
+        Option::None => {
+            j.complete = false;
+            return;
+        },
+    };
+    begin(inout j, 123);
+    key(inout j, in "name");
+    name(inout j, in a, n.name);
+    key(inout j, in "public");
+    boolean(inout j, n.public);
+    key(inout j, in "generics");
+    generics(inout j, in a, n.generics);
+    key(inout j, in "assoc");
+    assoc_decls(inout j, in a, n.assoc);
+    key(inout j, in "methods");
+    functions(inout j, in a, n.methods);
+    key(inout j, in "span");
+    span(inout j, n.start, n.end);
+    end(inout j, 125);
+}
+
+fn assoc_decl(inout j: Json, in a: Ast, id: u32) {
+    let n = match a.assoc_decls.get(idx_from_raw[AssocDeclNode](id)) {
+        Option::Some(n) => n,
+        Option::None => {
+            j.complete = false;
+            return;
+        },
+    };
+    begin(inout j, 123);
+    key(inout j, in "name");
+    name(inout j, in a, n.name);
+    key(inout j, in "bound");
+    mode(inout j, widen_u32(n.bound));
+    key(inout j, in "span");
+    span(inout j, n.start, n.end);
+    end(inout j, 125);
+}
+
+fn trait_ref(inout j: Json, in a: Ast, id: u32) {
+    let n = match a.trait_refs.get(idx_from_raw[TraitRefNode](id)) {
+        Option::Some(n) => n,
+        Option::None => {
+            j.complete = false;
+            return;
+        },
+    };
+    begin(inout j, 123);
+    key(inout j, in "package");
+    name(inout j, in a, n.package);
+    key(inout j, in "name");
+    name(inout j, in a, n.name);
+    key(inout j, in "args");
+    types(inout j, in a, n.args);
+    key(inout j, in "span");
+    span(inout j, n.start, n.end);
+    end(inout j, 125);
+}
+
+fn where_clause(inout j: Json, in a: Ast, id: u32) {
+    let n = match a.wheres.get(idx_from_raw[WhereNode](id)) {
+        Option::Some(n) => n,
+        Option::None => {
+            j.complete = false;
+            return;
+        },
+    };
+    begin(inout j, 123);
+    key(inout j, in "ty");
+    ty(inout j, in a, n.ty);
+    key(inout j, in "trait_ref");
+    trait_ref(inout j, in a, n.trait_ref);
+    key(inout j, in "span");
+    span(inout j, n.start, n.end);
+    end(inout j, 125);
+}
+
+fn assoc_binding(inout j: Json, in a: Ast, id: u32) {
+    let n = match a.assoc_binds.get(idx_from_raw[AssocBindNode](id)) {
+        Option::Some(n) => n,
+        Option::None => {
+            j.complete = false;
+            return;
+        },
+    };
+    begin(inout j, 123);
+    key(inout j, in "name");
+    name(inout j, in a, n.name);
+    key(inout j, in "ty");
+    ty(inout j, in a, n.ty);
+    key(inout j, in "span");
+    span(inout j, n.start, n.end);
+    end(inout j, 125);
+}
+
+fn conformance(inout j: Json, in a: Ast, id: u32) {
+    let n = match a.confs.get(idx_from_raw[ConfNode](id)) {
+        Option::Some(n) => n,
+        Option::None => {
+            j.complete = false;
+            return;
+        },
+    };
+    begin(inout j, 123);
+    key(inout j, in "kind");
+    conformance_kind(inout j, in a, n.model, n.public);
+    key(inout j, in "generics");
+    generics(inout j, in a, n.generics);
+    key(inout j, in "trait_ref");
+    trait_ref(inout j, in a, n.trait_ref);
+    key(inout j, in "self_ty");
+    ty(inout j, in a, n.self_ty);
+    key(inout j, in "where_clauses");
+    where_clauses(inout j, in a, n.wheres);
+    key(inout j, in "assoc");
+    assoc_bindings(inout j, in a, n.assoc);
+    key(inout j, in "methods");
+    functions(inout j, in a, n.methods);
+    key(inout j, in "span");
+    span(inout j, n.start, n.end);
+    end(inout j, 125);
+}
+
+fn type_alias(inout j: Json, in a: Ast, id: u32) {
+    let n = match a.type_aliases.get(idx_from_raw[TypeAliasNode](id)) {
+        Option::Some(n) => n,
+        Option::None => {
+            j.complete = false;
+            return;
+        },
+    };
+    begin(inout j, 123);
+    key(inout j, in "name");
+    name(inout j, in a, n.name);
+    key(inout j, in "params");
+    names(inout j, in a, n.params);
+    key(inout j, in "ty");
+    ty(inout j, in a, n.ty);
+    key(inout j, in "span");
+    span(inout j, n.start, n.end);
+    end(inout j, 125);
+}
+
+fn model_use(inout j: Json, in a: Ast, id: u32) {
+    let n = match a.model_uses.get(idx_from_raw[ModelUseNode](id)) {
+        Option::Some(n) => n,
+        Option::None => {
+            j.complete = false;
+            return;
+        },
+    };
+    begin(inout j, 123);
+    key(inout j, in "model");
+    name(inout j, in a, n.model);
+    key(inout j, in "span");
+    span(inout j, n.start, n.end);
+    key(inout j, in "scope");
+    span(inout j, n.scope_start, n.scope_end);
+    end(inout j, 125);
+}
+
+fn bound(inout j: Json, in a: Ast, id: u32) {
+    let n = match a.bounds.get(idx_from_raw[BoundNode](id)) {
+        Option::Some(n) => n,
+        Option::None => {
+            j.complete = false;
+            return;
+        },
+    };
+    begin(inout j, 123);
+    key(inout j, in "param");
+    name(inout j, in a, n.param);
+    key(inout j, in "trait_ref");
+    trait_ref(inout j, in a, n.trait_ref);
+    key(inout j, in "span");
+    span(inout j, n.start, n.end);
+    key(inout j, in "owner");
+    name(inout j, in a, n.owner);
+    end(inout j, 125);
+}
+
+fn use_decl(inout j: Json, in a: Ast, id: u32) {
+    let n = match a.uses.get(idx_from_raw[UseNode](id)) {
+        Option::Some(n) => n,
+        Option::None => {
+            j.complete = false;
+            return;
+        },
+    };
+    begin(inout j, 123);
+    key(inout j, in "package");
+    name(inout j, in a, n.package);
+    if n.supers != 0 {
+        key(inout j, in "supers");
+        decimal_u64(inout j, widen_u64(n.supers));
+    }
+    key(inout j, in "path");
+    names(inout j, in a, n.path);
+    key(inout j, in "names");
+    use_names(inout j, in a, n.names);
+    if n.public {
+        key(inout j, in "public");
+        boolean(inout j, n.public);
+    }
+    key(inout j, in "span");
+    span(inout j, n.start, n.end);
+    end(inout j, 125);
+}
+
+fn use_name(inout j: Json, in a: Ast, id: u32) {
+    let n = match a.use_names.get(idx_from_raw[UseNameNode](id)) {
+        Option::Some(n) => n,
+        Option::None => {
+            j.complete = false;
+            return;
+        },
+    };
+    begin(inout j, 123);
+    key(inout j, in "name");
+    name(inout j, in a, n.name);
+    key(inout j, in "alias");
+    name(inout j, in a, n.alias);
+    key(inout j, in "span");
+    span(inout j, n.start, n.end);
+    end(inout j, 125);
+}
+
+fn generics(inout j: Json, in a: Ast, list: u32) {
+    begin(inout j, 91);
+    for i in 0..list_len(in a, list) {
+        next(inout j);
+        generic(inout j, in a, list_at(in a, list, i));
+    }
+    end(inout j, 93);
+}
+
+fn fields(inout j: Json, in a: Ast, list: u32) {
+    begin(inout j, 91);
+    for i in 0..list_len(in a, list) {
+        next(inout j);
+        field(inout j, in a, list_at(in a, list, i));
+    }
+    end(inout j, 93);
+}
+
+fn variants(inout j: Json, in a: Ast, list: u32) {
+    begin(inout j, 91);
+    for i in 0..list_len(in a, list) {
+        next(inout j);
+        variant(inout j, in a, list_at(in a, list, i));
+    }
+    end(inout j, 93);
+}
+
+fn functions(inout j: Json, in a: Ast, list: u32) {
+    begin(inout j, 91);
+    for i in 0..list_len(in a, list) {
+        next(inout j);
+        function(inout j, in a, list_at(in a, list, i));
+    }
+    end(inout j, 93);
+}
+
+fn assoc_decls(inout j: Json, in a: Ast, list: u32) {
+    begin(inout j, 91);
+    for i in 0..list_len(in a, list) {
+        next(inout j);
+        assoc_decl(inout j, in a, list_at(in a, list, i));
+    }
+    end(inout j, 93);
+}
+
+fn where_clauses(inout j: Json, in a: Ast, list: u32) {
+    begin(inout j, 91);
+    for i in 0..list_len(in a, list) {
+        next(inout j);
+        where_clause(inout j, in a, list_at(in a, list, i));
+    }
+    end(inout j, 93);
+}
+
+fn assoc_bindings(inout j: Json, in a: Ast, list: u32) {
+    begin(inout j, 91);
+    for i in 0..list_len(in a, list) {
+        next(inout j);
+        assoc_binding(inout j, in a, list_at(in a, list, i));
+    }
+    end(inout j, 93);
+}
+
+fn use_names(inout j: Json, in a: Ast, list: u32) {
+    begin(inout j, 91);
+    for i in 0..list_len(in a, list) {
+        next(inout j);
+        use_name(inout j, in a, list_at(in a, list, i));
+    }
+    end(inout j, 93);
+}
+
+fn conformance_kind(inout j: Json, in a: Ast, model: u32, public: bool) {
+    if model == none() {
+        tag(inout j, in "Canonical");
+        return;
+    }
+    begin(inout j, 123);
+    key(inout j, in "Model");
+    begin(inout j, 123);
+    key(inout j, in "name");
+    name(inout j, in a, model);
+    key(inout j, in "public");
+    boolean(inout j, public);
+    end(inout j, 125);
+    end(inout j, 125);
+}
+
+fn item(inout j: Json, in a: Ast, id: u32) {
+    let n = match a.items.get(idx_from_raw[ItemNode](id)) {
+        Option::Some(n) => n,
+        Option::None => {
+            j.complete = false;
+            return;
+        },
+    };
+    begin(inout j, 123);
+    match n.kind {
+        1 => {
+            key(inout j, in "Adt");
+            adt(inout j, in a, n.node);
+        },
+        2 => {
+            key(inout j, in "Function");
+            function(inout j, in a, n.node);
+        },
+        3 => {
+            key(inout j, in "Effect");
+            effect_decl(inout j, in a, n.node);
+        },
+        4 => {
+            key(inout j, in "Impl");
+            implementation(inout j, in a, n.node);
+        },
+        5 => {
+            key(inout j, in "Trait");
+            trait_decl(inout j, in a, n.node);
+        },
+        6 => {
+            key(inout j, in "Conformance");
+            conformance(inout j, in a, n.node);
+        },
+        _ => {
+            j.complete = false;
+        },
+    };
+    end(inout j, 125);
+}
+
+fn module(inout j: Json, in a: Ast, inout r: WordReader, in bytes: Slice[u8]) {
+    begin(inout j, 123);
+    key(inout j, in "items");
+    begin(inout j, 91);
+    for i in 0..a.m_items.len() {
+        next(inout j);
+        item(inout j, in a, a.m_items.try_get(i).unwrap_or(none()));
+    }
+    end(inout j, 93);
+    if a.type_aliases.len() != 0 {
+        key(inout j, in "type_aliases");
+        begin(inout j, 91);
+        for i in 0..a.type_aliases.len() {
+            next(inout j);
+            type_alias(inout j, in a, wrapping_u32(i));
+        }
+        end(inout j, 93);
+    }
+    sugar_origins(inout j, in a, inout r, in bytes);
+    if a.m_model_uses.len() != 0 {
+        key(inout j, in "model_uses");
+        begin(inout j, 91);
+        for i in 0..a.m_model_uses.len() {
+            next(inout j);
+            model_use(inout j, in a, a.m_model_uses.try_get(i).unwrap_or(none()));
+        }
+        end(inout j, 93);
+    }
+    if a.m_bounds.len() != 0 {
+        key(inout j, in "trait_bounds");
+        begin(inout j, 91);
+        for i in 0..a.m_bounds.len() {
+            next(inout j);
+            bound(inout j, in a, a.m_bounds.try_get(i).unwrap_or(none()));
+        }
+        end(inout j, 93);
+    }
+    if a.m_uses.len() != 0 {
+        key(inout j, in "uses");
+        begin(inout j, 91);
+        for i in 0..a.m_uses.len() {
+            next(inout j);
+            use_decl(inout j, in a, a.m_uses.try_get(i).unwrap_or(none()));
+        }
+        end(inout j, 93);
+    }
+    if a.m_public.len() != 0 {
+        key(inout j, in "public_items");
+        begin(inout j, 91);
+        for i in 0..a.m_public.len() {
+            next(inout j);
+            name(inout j, in a, a.m_public.try_get(i).unwrap_or(none()));
+        }
+        end(inout j, 93);
+    }
+    end(inout j, 125);
+}
+
+fn read_span(inout j: Json, inout r: WordReader, in bytes: Slice[u8]) {
+    let start = wrapping_u32(r.word(in bytes));
+    let finish = wrapping_u32(r.word(in bytes));
+    span(inout j, start, finish);
+}
+
+fn sugar_origins(inout j: Json, in a: Ast, inout r: WordReader, in bytes: Slice[u8]) {
+    let count = r.word(in bytes);
+    if count == 0 {
+        return;
+    }
+    key(inout j, in "sugar_origins");
+    begin(inout j, 91);
+    for _ in 0..count {
+        next(inout j);
+        begin(inout j, 123);
+        key(inout j, in "expanded");
+        read_span(inout j, inout r, in bytes);
+        key(inout j, in "holes");
+        begin(inout j, 91);
+        let holes = r.word(in bytes);
+        for _ in 0..holes {
+            next(inout j);
+            read_span(inout j, inout r, in bytes);
+        }
+        end(inout j, 93);
+        key(inout j, in "places");
+        begin(inout j, 91);
+        let places = r.word(in bytes);
+        for _ in 0..places {
+            next(inout j);
+            begin(inout j, 91);
+            next(inout j);
+            read_span(inout j, inout r, in bytes);
+            next(inout j);
+            match r.word(in bytes) {
+                2 => tag(inout j, in "Out"),
+                3 => tag(inout j, in "Sink"),
+                pass_word => pass(inout j, wrapping_u32(pass_word)),
+            };
+            end(inout j, 93);
+        }
+        end(inout j, 93);
+        key(inout j, in "emits");
+        let emits = wrapping_u32(r.word(in bytes));
+        effects(inout j, in a, emits);
+        key(inout j, in "call");
+        read_span(inout j, inout r, in bytes);
+        key(inout j, in "rule");
+        read_span(inout j, inout r, in bytes);
+        end(inout j, 125);
+    }
+    end(inout j, 93);
+}
+
+pub fn module_json_words(in bytes: Slice[u8]) -> Option[ChunkSeq[u8]] {
+    let mut r = word_reader();
+    let a = read_ast_words(inout r, in bytes);
+    let mut j = Json { out: ChunkSeq::new[u8](), populated: ChunkSeq::new[u8](), complete: true };
+    module(inout j, in a, inout r, in bytes);
+    if j.complete {
+        Option::Some(j.out)
+    } else {
+        Option::None
+    }
+}

@@ -362,7 +362,6 @@ enum Step {
     WasmBuild = 16,
     NativeObject = 18,
     WindowsLink = 20,
-    EmitHir = 22,
     EmitIr = 23,
     EmitLean = 24,
     EmitClif = 26,
@@ -388,6 +387,7 @@ enum Step {
     /// 1 when the Vesper driver collects the declarations itself (the
     /// world swap, #2024 slice 2c), else 0.
     WorldBegin = 81,
+    HirInput = 82,
 }
 
 const STEPS: [Step; 30] = [
@@ -403,7 +403,7 @@ const STEPS: [Step; 30] = [
     Step::WasmBuild,
     Step::NativeObject,
     Step::WindowsLink,
-    Step::EmitHir,
+    Step::HirInput,
     Step::EmitIr,
     Step::EmitLean,
     Step::EmitClif,
@@ -534,7 +534,7 @@ impl Session {
             | Step::CheckUses
             | Step::CheckFinish
             | Step::CheckReport
-            | Step::EmitHir
+            | Step::HirInput
             | Step::LibBuild => self.front_step(step, arg),
             Step::Optimize
             | Step::EmitIr
