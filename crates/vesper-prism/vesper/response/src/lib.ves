@@ -1,4 +1,8 @@
 use self::ascii::{Ascii};
+use @vesper/prism-response-wire::{
+    NO_CONTENT, NOT_MODIFIED, RESET_CONTENT, UPGRADE_REQUIRED, assemble_fixed, carries_length,
+    final_status, plan_head_length, wire_body_length
+};
 use @vesper/prism-bytes::{first_control, first_not_token};
 // Vesper port of the fixed-length HTTP/1.1 response encoder of
 // crates/vesper-prism (`ResponseBuilder` in src/response.rs, port wave P1
@@ -136,140 +140,9 @@ fn add(a: u64, b: u64) -> Option[u64] {
     if s < a { Option::None } else { Option::Some(s) }
 }
 
-// Status codes this module treats specially (RFC 9110 §15), and the final
-// statuses a response may carry (1xx are rejected).
-const NO_CONTENT: u64 = 204;
-const RESET_CONTENT: u64 = 205;
-const NOT_MODIFIED: u64 = 304;
-const UPGRADE_REQUIRED: u64 = 426;
-const MIN_STATUS: u64 = 200;
-const MAX_STATUS: u64 = 599;
-// Fixed bytes of the head: `HTTP/1.1 NNN ` and CRLF; `Content-Length: `
-// and CRLF; `Connection: `, CRLF and the final empty line.
-const STATUS_LINE_FIXED_LEN: u64 = 15;
-const CONTENT_LENGTH_FIXED_LEN: u64 = 18;
-const CONNECTION_FIXED_LEN: u64 = 16;
-
+// Keep the port's body policy here for its deliberate divergence check.
 fn body_forbidden(status: u64) -> bool {
     status == NO_CONTENT || status == RESET_CONTENT || status == NOT_MODIFIED
-}
-
-fn carries_length(status: u64) -> bool {
-    status != NO_CONTENT && status != NOT_MODIFIED
-}
-
-fn decimal_length(value: u64) -> u64 {
-    let mut v = value;
-    let mut n: u64 = 1;
-    loop {
-        if v < 10 {
-            break;
-        }
-        v = v / 10;
-        n = wrapping_add(n, 1);
-    }
-    n
-}
-
-fn policy_length(close: bool) -> u64 {
-    if close { 5 } else { 10 }
-}
-
-fn push_text(inout r#out: ChunkSeq[u8], in text: Str) {
-    r#out.extend(in text.as_bytes());
-}
-
-// The digits are written in place, last first, so nothing is allocated.
-fn push_decimal(inout r#out: ChunkSeq[u8], value: u64) {
-    let start = r#out.len();
-    let mut i = wrapping_add(start, decimal_length(value));
-    r#out.resize(i, Ascii::Digit0);
-    let mut rest = value;
-    loop {
-        i = wrapping_sub(i, 1);
-        let digit = wrapping_u8(wrapping_add(rest % 10, widen_u64(Ascii::Digit0)));
-        if !r#out.try_set(i, digit) {
-            break;
-        }
-        rest = rest / 10;
-        if rest == 0 {
-            break;
-        }
-    }
-}
-
-// The fixed standard reason phrase, appended to `out`; unknown codes add
-// nothing.
-fn push_reason(inout r#out: ChunkSeq[u8], status: u64) {
-    match status {
-        200 => push_text(inout r#out, "OK"),
-        201 => push_text(inout r#out, "Created"),
-        202 => push_text(inout r#out, "Accepted"),
-        203 => push_text(inout r#out, "Non-Authoritative Information"),
-        204 => push_text(inout r#out, "No Content"),
-        205 => push_text(inout r#out, "Reset Content"),
-        206 => push_text(inout r#out, "Partial Content"),
-        207 => push_text(inout r#out, "Multi-Status"),
-        208 => push_text(inout r#out, "Already Reported"),
-        226 => push_text(inout r#out, "IM Used"),
-        300 => push_text(inout r#out, "Multiple Choices"),
-        301 => push_text(inout r#out, "Moved Permanently"),
-        302 => push_text(inout r#out, "Found"),
-        303 => push_text(inout r#out, "See Other"),
-        304 => push_text(inout r#out, "Not Modified"),
-        305 => push_text(inout r#out, "Use Proxy"),
-        307 => push_text(inout r#out, "Temporary Redirect"),
-        308 => push_text(inout r#out, "Permanent Redirect"),
-        400 => push_text(inout r#out, "Bad Request"),
-        401 => push_text(inout r#out, "Unauthorized"),
-        402 => push_text(inout r#out, "Payment Required"),
-        403 => push_text(inout r#out, "Forbidden"),
-        404 => push_text(inout r#out, "Not Found"),
-        405 => push_text(inout r#out, "Method Not Allowed"),
-        406 => push_text(inout r#out, "Not Acceptable"),
-        407 => push_text(inout r#out, "Proxy Authentication Required"),
-        408 => push_text(inout r#out, "Request Timeout"),
-        409 => push_text(inout r#out, "Conflict"),
-        410 => push_text(inout r#out, "Gone"),
-        411 => push_text(inout r#out, "Length Required"),
-        412 => push_text(inout r#out, "Precondition Failed"),
-        413 => push_text(inout r#out, "Content Too Large"),
-        414 => push_text(inout r#out, "URI Too Long"),
-        415 => push_text(inout r#out, "Unsupported Media Type"),
-        416 => push_text(inout r#out, "Range Not Satisfiable"),
-        417 => push_text(inout r#out, "Expectation Failed"),
-        421 => push_text(inout r#out, "Misdirected Request"),
-        422 => push_text(inout r#out, "Unprocessable Content"),
-        423 => push_text(inout r#out, "Locked"),
-        424 => push_text(inout r#out, "Failed Dependency"),
-        425 => push_text(inout r#out, "Too Early"),
-        428 => push_text(inout r#out, "Precondition Required"),
-        429 => push_text(inout r#out, "Too Many Requests"),
-        431 => push_text(inout r#out, "Request Header Fields Too Large"),
-        451 => push_text(inout r#out, "Unavailable For Legal Reasons"),
-        500 => push_text(inout r#out, "Internal Server Error"),
-        501 => push_text(inout r#out, "Not Implemented"),
-        502 => push_text(inout r#out, "Bad Gateway"),
-        503 => push_text(inout r#out, "Service Unavailable"),
-        504 => push_text(inout r#out, "Gateway Timeout"),
-        505 => push_text(inout r#out, "HTTP Version Not Supported"),
-        506 => push_text(inout r#out, "Variant Also Negotiates"),
-        507 => push_text(inout r#out, "Insufficient Storage"),
-        508 => push_text(inout r#out, "Loop Detected"),
-        510 => push_text(inout r#out, "Not Extended"),
-        511 => push_text(inout r#out, "Network Authentication Required"),
-        _ => (),
-    }
-}
-
-fn reason_length(status: u64) -> u64 {
-    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    push_reason(inout r#out, status);
-    r#out.len()
-}
-
-fn wire_body_length(head: bool, representation_length: u64) -> u64 {
-    if head { 0 } else { representation_length }
 }
 
 fn check_sizes(
@@ -295,20 +168,6 @@ fn check_sizes(
     }
 }
 
-fn plan_head_length(status: u64, close: bool, representation_length: u64) -> u64 {
-    // Status line, the Content-Length field when carried, the Connection
-    // field and the final empty line. These stay far below 2^64 because the
-    // representation length is bounded by the body limit first.
-    let mut n = wrapping_add(STATUS_LINE_FIXED_LEN, reason_length(status));
-    if carries_length(status) {
-        n = wrapping_add(
-            n,
-            wrapping_add(CONTENT_LENGTH_FIXED_LEN, decimal_length(representation_length))
-        );
-    }
-    wrapping_add(n, wrapping_add(CONNECTION_FIXED_LEN, policy_length(close)))
-}
-
 // `ResponseBuilder::new`.
 pub fn response_plan_new(
     status: u64,
@@ -317,7 +176,7 @@ pub fn response_plan_new(
     representation_length: u64,
     limits: ResponseLimits
 ) -> ResponsePlan eff [Fail[ResponseError]] {
-    if status < MIN_STATUS || status > MAX_STATUS {
+    if !final_status(status) {
         Fail::raise(ResponseError::UnsupportedStatus);
     }
     // A valid 426 requires Upgrade, which this fixed-length subset cannot
@@ -446,31 +305,109 @@ pub fn response_plan_finish(
         Option::Some(e) => Fail::raise(e),
         Option::None => (),
     }
-    let body_length = wire_body_length(p.head, p.representation_length);
-    let mut r#out: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](wrapping_add(
-        p.head_length,
-        body_length
-    ));
-    push_text(inout r#out, "HTTP/1.1 ");
-    push_decimal(inout r#out, p.status);
-    r#out.push(Ascii::Space);
-    push_reason(inout r#out, p.status);
-    push_text(inout r#out, "\r\n");
-    r#out.extend(in p.fields.as_slice());
-    if carries_length(p.status) {
-        push_text(inout r#out, "Content-Length: ");
-        push_decimal(inout r#out, p.representation_length);
-        push_text(inout r#out, "\r\n");
+    let capacity = wrapping_add(p.head_length, wire_body_length(p.head, p.representation_length));
+    assemble_fixed(p.status, p.head, p.close, in p.fields.as_slice(), in body, capacity)
+}
+
+test {
+    use @vesper/prism-response-wire::{FixedReplyLimits, FixedReplyMedia, encode_fixed_reply};
+
+    fn matches_wire(
+        status: u64,
+        context: ResponseContext,
+        connection: ConnectionPolicy,
+        media: FixedReplyMedia,
+        in media_text: Str,
+        in body: Str,
+        in expected: Str
+    ) -> bool {
+        let limits = ResponseLimits {
+            max_head_bytes: 128,
+            max_headers: 3,
+            max_body_bytes: 16,
+            max_total_bytes: 128
+        };
+        let wire_limits = FixedReplyLimits {
+            max_head_bytes: limits.max_head_bytes,
+            max_headers: limits.max_headers,
+            max_body_bytes: limits.max_body_bytes,
+            max_total_bytes: limits.max_total_bytes
+        };
+        let wire = match encode_fixed_reply(
+            status,
+            context == ResponseContext::Head,
+            connection == ConnectionPolicy::Close,
+            media,
+            in body.as_bytes(),
+            wire_limits
+        ) {
+            Option::Some(bytes) => bytes,
+            Option::None => return false,
+        };
+        handle Fail[ResponseError] in {
+            let mut plan = response_plan_new(status, context, connection, body.len(), limits);
+            let header_ok = media_text.len() == 0
+                || response_plan_header(
+                    inout plan,
+                    in "Content-Type".as_bytes(),
+                    in media_text.as_bytes()
+                )
+                    == Option::None;
+            let legacy = response_plan_finish(in plan, in body.as_bytes());
+            header_ok
+                && legacy.as_slice().eq(in wire.as_slice())
+                && wire.as_slice().eq(in expected.as_bytes())
+        } with {
+            return result => result,
+            raise(_error, _continuation) => false,
+        }
     }
-    push_text(inout r#out, "Connection: ");
-    if p.close {
-        push_text(inout r#out, "close");
-    } else {
-        push_text(inout r#out, "keep-alive");
+
+    fn test_fixed_reply_matches_prism_wire_bytes() -> bool {
+        matches_wire(
+            200,
+            ResponseContext::Ordinary,
+            ConnectionPolicy::KeepAlive,
+            FixedReplyMedia::FixedReplyJson,
+            "application/json",
+            "{\"v\":true}", // json-literal-allow: exact HTTP body and length fixture
+            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\nContent-Length: 10\r\nConnection: keep-alive\r\n\r\n{\"v\":true}"
+        )
+            && matches_wire(
+                409,
+                ResponseContext::Head,
+                ConnectionPolicy::Close,
+                FixedReplyMedia::FixedReplyProblemJson,
+                "application/problem+json",
+                "{}", // json-literal-allow: exact HEAD representation length fixture
+                "HTTP/1.1 409 Conflict\r\ncontent-type: application/problem+json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n"
+            )
+            && matches_wire(
+                204,
+                ResponseContext::Ordinary,
+                ConnectionPolicy::KeepAlive,
+                FixedReplyMedia::FixedReplyNoMedia,
+                "",
+                "",
+                "HTTP/1.1 204 No Content\r\nConnection: keep-alive\r\n\r\n"
+            )
+            && matches_wire(
+                205,
+                ResponseContext::Ordinary,
+                ConnectionPolicy::Close,
+                FixedReplyMedia::FixedReplyNoMedia,
+                "",
+                "",
+                "HTTP/1.1 205 Reset Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            )
+            && matches_wire(
+                304,
+                ResponseContext::Ordinary,
+                ConnectionPolicy::Close,
+                FixedReplyMedia::FixedReplyNoMedia,
+                "",
+                "",
+                "HTTP/1.1 304 Not Modified\r\nConnection: close\r\n\r\n"
+            )
     }
-    push_text(inout r#out, "\r\n\r\n");
-    if !p.head {
-        r#out.extend(in body);
-    }
-    r#out
 }

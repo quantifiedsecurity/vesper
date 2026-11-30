@@ -641,7 +641,14 @@ LOOM_CRATES = {
         struct(
             name = "response_package",
             directory = "vesper/response",
-            deps = ["//crates/vesper-prism:bytes_package"],
+            deps = [
+                "//crates/vesper-prism:bytes_package",
+                "//crates/vesper-prism:response-wire_package",
+            ],
+        ),
+        struct(
+            name = "response-wire_package",
+            directory = "vesper/response-wire",
         ),
         struct(
             name = "router_package",
