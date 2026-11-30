@@ -133,11 +133,23 @@ pub fn parse_expanded_sugar(
     Ok((source, parsed))
 }
 
+/// Test-block preprocessing supplied by the Vesper Forge front end.
+pub type MacroTestInput = fn(&str, bool) -> String;
+static MACRO_TEST_INPUT: std::sync::OnceLock<MacroTestInput> = std::sync::OnceLock::new();
+
+/// Install the hybrid preprocessor before compiling any source.
+pub fn install_macro_test_input(preprocess: MacroTestInput) -> Result<(), MacroTestInput> {
+    MACRO_TEST_INPUT.set(preprocess)
+}
+
 /// Forge validates a module of core declarations after expansion. Keep its
 /// byte coordinates when exposing or dropping the declarations of a test block.
 pub(super) fn macro_test_input(source: &str, include_tests: bool) -> std::borrow::Cow<'_, str> {
     if !source.contains("test") {
         return source.into();
+    }
+    if let Some(preprocess) = MACRO_TEST_INPUT.get() {
+        return preprocess(source, include_tests).into();
     }
     let Ok(surface) =
         parser::parse_surface_with_test_mode(source, Default::default(), include_tests)

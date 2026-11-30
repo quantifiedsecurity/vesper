@@ -388,7 +388,10 @@ LOOM_CRATES = {
         struct(
             name = "hybrid_sugar_package",
             directory = "modules/sugar",
-            deps = ["//packages/vesper-sugar:package"],
+            deps = [
+                "//packages/vesper-front:package",
+                "//packages/vesper-sugar:package",
+            ],
         ),
         struct(
             name = "hybrid_tensor_types_package",
