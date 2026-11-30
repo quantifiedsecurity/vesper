@@ -22,10 +22,10 @@
 use @vesper/check-data::input::{Ctx};
 use @vesper/check-data::names::{Names};
 use @vesper/check-data::types::{TyKind, TyMode, TyPass, Types};
-use @vesper/check-data::util::{add, inc, n32, push_decimal, u32_at, w};
+use @vesper/check-data::util::{add, copy_seq, inc, n32, push_decimal, u32_at, w};
 use @vesper/check-data::world::{Bounds, World, bounds_new, constructor, mode_of};
-use @vesper/place-ir::codes::{Pat};
-use @vesper/place-ir-lower::ast::{Ast, Ex, FnR, Hd};
+use @vesper/place-ir::codes::{Lit, Pat};
+use @vesper/place-ir-lower::ast::{Ast, Cl, Ex, FnR, Hd};
 use @vesper/place-ir-lower::ops::{resolve_seq_call};
 use @vesper/check-regions-seqs::regions::{box_label, watermark_label};
 use self::facts::{children};
@@ -67,6 +67,7 @@ const PAIR_WORDS: u64 = 2;
 // `::` in a path, and the bytes it takes.
 const COLON: u8 = 58;
 const PATH_SEPARATOR_BYTES: u64 = 2;
+const INDEX_WRITE_PREFIX: Str = "[]";
 // A parameter range packs its start into the high half of a word.
 const HALF_WORD_BITS: u32 = 32;
 const HALF_WORD_MASK: u64 = 4294967295;
@@ -147,9 +148,21 @@ copy struct ArgumentLoan {
     count: u64,
 }
 
+enum LoanStepKind: _ {
+    Field = 0,
+    Interval = 1,
+    UnknownIndex = 2,
+}
+
+copy struct LoanStep {
+    kind: u8,
+    start: u64,
+    end: u64,
+}
+
 copy struct CatchFrame {
     handler: Hd,
-    can_return: bool,
+    first_clause: u64,
 }
 
 struct Lc {
@@ -168,9 +181,10 @@ struct Lc {
     track_option_exits: bool,
     guard_limit: u64,
     loans: ChunkSeq[ArgumentLoan],
-    loan_fields: ChunkSeq[u32],
+    loan_steps: ChunkSeq[LoanStep],
     locating_projection: u64,
     catches: ChunkSeq[CatchFrame],
+    reached_clauses: ChunkSeq[bool],
 }
 
 fn no_fault() -> LinearFault {
@@ -512,50 +526,104 @@ fn place_root(in a: Ast, id: u64) -> u32 {
     }
 }
 
-fn argument_place(in a: Ast, id: u64, inout path: ChunkSeq[u32]) -> u32 {
+fn loan_field(symbol: u32) -> LoanStep {
+    LoanStep { kind: LoanStepKind::Field, start: w(symbol), end: 0 }
+}
+
+fn literal_index(value: Ex) -> u64 {
+    if value.kind == X_LITERAL && value.a == Lit::Int && value.c == 0 {
+        value.b
+    } else {
+        NONE64
+    }
+}
+
+fn loan_index(in names: Names, in a: Ast, value: Ex) -> LoanStep {
+    if value.kind == X_BINARY && names.spells(n32(value.a), in "..".as_bytes()) {
+        let start = literal_index(a.ex(value.b));
+        let end = literal_index(a.ex(value.c));
+        if start < end && end != NONE64 {
+            return LoanStep { kind: LoanStepKind::Interval, start: start, end: end };
+        }
+    } else {
+        let index = literal_index(value);
+        if index != NONE64 {
+            return LoanStep { kind: LoanStepKind::Interval, start: index, end: inc(index) };
+        }
+    }
+    LoanStep { kind: LoanStepKind::UnknownIndex, start: 0, end: 0 }
+}
+
+fn argument_place(in names: Names, in a: Ast, id: u64, inout path: ChunkSeq[LoanStep]) -> u32 {
     let expr = a.ex(id);
     if expr.kind == X_NAME {
         return n32(expr.a);
     }
-    if expr.kind == X_FIELD {
-        let root = argument_place(in a, expr.a, inout path);
-        path.push(n32(expr.b));
+    if expr.kind == X_FIELD || expr.kind == X_INDEX {
+        let root = argument_place(in names, in a, expr.a, inout path);
+        let step = if expr.kind == X_FIELD {
+            loan_field(n32(expr.b))
+        } else {
+            loan_index(in names, in a, a.ex(expr.b))
+        };
+        path.push(step);
         return root;
     }
     NONE32
 }
 
-fn check_argument_write(inout lc: Lc, in a: Ast, id: u64) {
+fn check_argument_write(in names: Names, inout lc: Lc, in a: Ast, id: u64, write_index: u64) {
     if lc.loans.len() == 0 {
         return;
     }
-    let mut fields = ChunkSeq::new[u32]();
-    let root = argument_place(in a, id, inout fields);
+    let mut path = ChunkSeq::new[LoanStep]();
+    let root = argument_place(in names, in a, id, inout path);
     let index = find(in lc, root);
     if index != NONE64 {
-        check_argument_path(inout lc, index, in fields, a.ex(id));
+        if write_index != NONE64 {
+            path.push(loan_index(in names, in a, a.ex(write_index)));
+        }
+        check_argument_path(inout lc, index, in path, a.ex(id));
     }
 }
 
-fn check_argument_path(inout lc: Lc, index: u64, in fields: ChunkSeq[u32], expr: Ex) {
-    for i in 0..lc.loans.len() {
-        if let Option::Some(loan) = lc.loans.try_get(i) {
-            if loan.binding != index {
-                continue;
+fn loan_paths_overlap(in lc: Lc, loan: ArgumentLoan, in path: ChunkSeq[LoanStep]) -> bool {
+    let count = if path.len() < loan.count {
+        path.len()
+    } else {
+        loan.count
+    };
+    for i in 0..count {
+        if let (Option::Some(left), Option::Some(right)) = (
+            path.try_get(i),
+            lc.loan_steps.try_get(add(loan.start, i))
+        ) {
+            if left.kind != right.kind || left.kind == LoanStepKind::UnknownIndex {
+                return true;
             }
-            let count = if fields.len() < loan.count {
-                fields.len()
+            if left.kind == LoanStepKind::Field {
+                if left.start != right.start {
+                    return false;
+                }
             } else {
-                loan.count
-            };
-            let mut overlaps = true;
-            for j in 0..count {
-                if u32_at(in fields, j) != u32_at(in lc.loan_fields, add(loan.start, j)) {
-                    overlaps = false;
-                    break;
+                if left.end <= right.start || right.end <= left.start {
+                    return false;
+                }
+                // Overlapping slices with different origins may index the
+                // same element at different offsets further down the path.
+                if left.start != right.start || left.end != right.end {
+                    return true;
                 }
             }
-            if overlaps {
+        }
+    }
+    true
+}
+
+fn check_argument_path(inout lc: Lc, index: u64, in path: ChunkSeq[LoanStep], expr: Ex) {
+    for i in 0..lc.loans.len() {
+        if let Option::Some(loan) = lc.loans.try_get(i) {
+            if loan.binding == index && loan_paths_overlap(in lc, loan, in path) {
                 let mut entry = binding(in lc, index);
                 entry.s0 = expr.s0;
                 entry.s1 = expr.s1;
@@ -566,28 +634,38 @@ fn check_argument_path(inout lc: Lc, index: u64, in fields: ChunkSeq[u32], expr:
     }
 }
 
-fn add_argument_loan(inout lc: Lc, index: u64, in fields: ChunkSeq[u32]) {
-    let start = lc.loan_fields.len();
-    lc.loan_fields.extend(in fields.as_slice());
-    lc.loans.push(ArgumentLoan { binding: index, start: start, count: fields.len() });
+fn add_argument_loan(inout lc: Lc, index: u64, in path: ChunkSeq[LoanStep]) {
+    let start = lc.loan_steps.len();
+    lc.loan_steps.extend(in path.as_slice());
+    lc.loans.push(ArgumentLoan { binding: index, start: start, count: path.len() });
 }
 
-fn reserve_place(inout lc: Lc, in a: Ast, id: u64) {
-    let mut fields = ChunkSeq::new[u32]();
-    let root = argument_place(in a, id, inout fields);
+fn reserve_place(in names: Names, inout lc: Lc, in a: Ast, id: u64) {
+    let mut path = ChunkSeq::new[LoanStep]();
+    let root = argument_place(in names, in a, id, inout path);
     let index = find(in lc, root);
     if index != NONE64 {
-        add_argument_loan(inout lc, index, in fields);
+        add_argument_loan(inout lc, index, in path);
     }
 }
 
-fn reserve_argument(inout lc: Lc, in a: Ast, id: u64, param: u64) {
+fn is_scalar_argument(in c: Ctx, expr: Ex) -> bool {
+    let ty = c.world.expr_type(expr.s0, expr.s1);
+    c.types.kind(ty) == TyKind::Named && c.world.k.is_scalar(c.types.name(ty))
+}
+
+fn reserve_argument(in c: Ctx, inout lc: Lc, in a: Ast, id: u64, param: u64) {
     if lc.dead {
         return;
     }
     let pm = a.param(param);
-    let mut prefix = ChunkSeq::new[u32]();
-    let root = argument_place(in a, id, inout prefix);
+    if pm.pass == TyPass::In && pm.proj_count == 0 && is_scalar_argument(in c, a.ex(id)) {
+        // The value is copied during evaluation, so no shared address is
+        // held while the following arguments are evaluated.
+        return;
+    }
+    let mut prefix = ChunkSeq::new[LoanStep]();
+    let root = argument_place(in c.names, in a, id, inout prefix);
     let index = find(in lc, root);
     if index == NONE64 {
         return;
@@ -602,9 +680,9 @@ fn reserve_argument(inout lc: Lc, in a: Ast, id: u64, param: u64) {
         let branch = add(pm.proj_start, i);
         let pass = a.projection_pass(branch, pm.pass);
         let suffix = a.path(a.proj(branch));
-        let mut fields = copy_u32s(in prefix);
+        let mut fields = copy_seq[LoanStep](in prefix);
         for j in 0..suffix.n {
-            fields.push(a.psym(add(suffix.a, j)));
+            fields.push(loan_field(a.psym(add(suffix.a, j))));
         }
         if pass == TyPass::Inout {
             check_argument_path(inout lc, index, in fields, a.ex(id));
@@ -613,6 +691,24 @@ fn reserve_argument(inout lc: Lc, in a: Ast, id: u64, param: u64) {
             add_argument_loan(inout lc, index, in fields);
         }
     }
+}
+
+fn reserve_mutating_receiver(in c: Ctx, inout lc: Lc, in a: Ast, call: Ex, callee: Ex) {
+    let mut path = ChunkSeq::new[LoanStep]();
+    let root = argument_place(in c.names, in a, callee.a, inout path);
+    let index = find(in lc, root);
+    if index == NONE64 {
+        return;
+    }
+    let name = n32(callee.b);
+    if call.n == 2
+        && (c.names.spells(name, in "set".as_bytes())
+            || c.names.spells(name, in "try_set".as_bytes()))
+    {
+        path.push(loan_index(in c.names, in a, a.ex(a.x(inc(call.b)))));
+    }
+    check_argument_path(inout lc, index, in path, a.ex(callee.a));
+    add_argument_loan(inout lc, index, in path);
 }
 
 // Whether the value of expression `id` is owned: a temporary, or a place
@@ -727,14 +823,14 @@ fn walk(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64, moving: bool) {
     }
     let e = a.ex(id);
     let k = e.kind;
-    if moving && (k == X_NAME || k == X_FIELD) {
+    if moving && (k == X_NAME || k == X_FIELD || k == X_INDEX) {
         guard_access(inout c, inout lc, in a, id, false);
         if lc.loans.len() != 0 && id != lc.locating_projection {
             let ty = c.world.expr_type(e.s0, e.s1);
             if ty != NONE32
                 && mode_of(inout c.types, in c.names, in c.world, ty, in lc.bounds) != TyMode::Copy
             {
-                check_argument_write(inout lc, in a, id);
+                check_argument_write(in c.names, inout lc, in a, id, NONE64);
             }
         }
     }
@@ -767,7 +863,12 @@ fn walk(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64, moving: bool) {
         walk(inout c, inout lc, in a, e.c, false);
     } else if k == X_ASSIGN {
         guard_access(inout c, inout lc, in a, e.b, true);
-        check_argument_write(inout lc, in a, e.b);
+        let write_index = if c.names.has_prefix(n32(e.a), in INDEX_WRITE_PREFIX.as_bytes()) {
+            a.x(a.ex(e.c).a)
+        } else {
+            NONE64
+        };
+        check_argument_write(in c.names, inout lc, in a, e.b, write_index);
         walk(inout c, inout lc, in a, e.c, true);
         let target = a.ex(e.b);
         if target.kind == X_NAME {
@@ -908,19 +1009,7 @@ fn walk(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64, moving: bool) {
                 walk(inout c, inout lc, in a, handler.state_expr, true);
             }
             if !lc.dead {
-                lc.catches.push(CatchFrame { handler: handler, can_return: false });
-                walk(inout c, inout lc, in a, handler.body, true);
-                let returns = match lc.catches.pop() {
-                    Option::Some(frame) => frame.can_return,
-                    Option::None => false,
-                };
-                if lc.dead && returns && c.world.expr_type(e.s0, e.s1) != lc.never_ty {
-                    lc.dead = false;
-                    for i in 0..handler.op_count {
-                        let clause = a.clause(add(inc(handler.return_clause), i));
-                        forget(inout lc, in a, clause.body);
-                    }
-                }
+                walk_handled_body(inout c, inout lc, in a, handler, e);
             }
         } else {
             forget(inout lc, in a, id);
@@ -928,6 +1017,58 @@ fn walk(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64, moving: bool) {
     } else if k != X_LITERAL {
         forget(inout lc, in a, id);
     }
+}
+
+// Walk a clause for its outgoing effects. The bindings and ownership state
+// of the handled body are independent of the clause's execution.
+fn observe_clause(inout c: Ctx, inout lc: Lc, in a: Ast, clause: Cl) -> bool {
+    let mark = lc.env.len();
+    let saved = snapshot(in lc, mark);
+    let fault = lc.fault;
+    let dead = lc.dead;
+    let mut loops = ChunkSeq::new[Lp]();
+    swap(inout lc.loops, inout loops);
+    lc.dead = false;
+    for i in 0..clause.pattern_count {
+        bind_pattern(inout c, inout lc, in a, a.x(add(clause.pattern_start, i)), false);
+    }
+    walk(inout c, inout lc, in a, clause.body, false);
+    let finishes = !lc.dead;
+    lc.env.truncate(mark);
+    restore(inout lc, in saved);
+    lc.fault = fault;
+    lc.dead = dead;
+    swap(inout lc.loops, inout loops);
+    finishes
+}
+
+fn walk_handled_body(inout c: Ctx, inout lc: Lc, in a: Ast, handler: Hd, expr: Ex) {
+    let first = lc.reached_clauses.len();
+    lc.reached_clauses.resize(add(first, handler.op_count), false);
+    lc.catches.push(CatchFrame { handler: handler, first_clause: first });
+    walk(inout c, inout lc, in a, handler.body, true);
+    let _ = lc.catches.pop();
+    if !lc.dead && lc.catches.len() != 0 {
+        let _ = observe_clause(inout c, inout lc, in a, a.clause(handler.return_clause));
+    }
+    let mut returns = false;
+    for i in 0..handler.op_count {
+        if lc.reached_clauses.try_get(add(first, i)).unwrap_or(false) {
+            let clause = a.clause(add(inc(handler.return_clause), i));
+            if observe_clause(inout c, inout lc, in a, clause) {
+                returns = true;
+            }
+        }
+    }
+    if lc.dead && returns && c.world.expr_type(expr.s0, expr.s1) != lc.never_ty {
+        lc.dead = false;
+        for i in 0..handler.op_count {
+            if lc.reached_clauses.try_get(add(first, i)).unwrap_or(false) {
+                forget(inout lc, in a, a.clause(add(inc(handler.return_clause), i)).body);
+            }
+        }
+    }
+    lc.reached_clauses.truncate(first);
 }
 
 // `Qual::short` as (qual, short) symbols, or (NONE32, sym) for a name with
@@ -1005,14 +1146,7 @@ fn is_constructor(in c: Ctx, name: u32) -> bool {
     short != NONE32 && constructor(in c.world, qual, short) != NONE64
 }
 
-fn record_caught_operation(
-    in c: Ctx,
-    inout lc: Lc,
-    in a: Ast,
-    effect: u32,
-    label: u32,
-    operation: u32
-) {
+fn record_caught_operation(inout lc: Lc, in a: Ast, effect: u32, label: u32, operation: u32) {
     let mut i = lc.catches.len();
     while i > 0 {
         i = wrapping_sub(i, 1);
@@ -1023,13 +1157,8 @@ fn record_caught_operation(
             }
             for j in 0..handler.op_count {
                 let clause = a.clause(add(inc(handler.return_clause), j));
-                let body = a.ex(clause.body);
-                if (operation == NONE32 || clause.name == operation)
-                    && c.world.expr_type(body.s0, body.s1) != lc.never_ty
-                {
-                    let _ = lc.catches
-                        .try_set(i, CatchFrame { handler: handler, can_return: true });
-                    return;
+                if operation == NONE32 || clause.name == operation {
+                    let _ = lc.reached_clauses.try_set(add(frame.first_clause, j), true);
                 }
             }
             return;
@@ -1052,13 +1181,13 @@ fn record_call_effects(in c: Ctx, inout lc: Lc, in a: Ast, callee: Ex, name: u32
         if name != NONE32 {
             let (effect, op) = split_path(in c.names, name);
             if effect != NONE32 && a.effect_index(effect) != NONE64 {
-                record_caught_operation(in c, inout lc, in a, effect, 0, op);
+                record_caught_operation(inout lc, in a, effect, 0, op);
             }
         } else if callee.kind == X_FIELD {
             let receiver = a.ex(callee.a);
             if receiver.kind == X_NAME && find(in lc, n32(receiver.a)) == NONE64 {
                 let label = wrapping_add(n32(receiver.a), 1);
-                record_caught_operation(in c, inout lc, in a, NONE32, label, n32(callee.b));
+                record_caught_operation(inout lc, in a, NONE32, label, n32(callee.b));
             }
         }
         let ty = c.world.expr_type(callee.s0, callee.s1);
@@ -1070,7 +1199,7 @@ fn record_call_effects(in c: Ctx, inout lc: Lc, in a: Ast, callee: Ex, name: u32
     let row = c.types.row(row);
     for i in 0..w(row.n) {
         let effect = c.types.effect_at(add(w(row.a), i));
-        record_caught_operation(in c, inout lc, in a, effect.name, effect.label, NONE32);
+        record_caught_operation(inout lc, in a, effect.name, effect.label, NONE32);
     }
 }
 
@@ -1093,7 +1222,7 @@ fn region_call(inout c: Ctx, inout lc: Lc, in a: Ast, e: Ex, callee: Ex) -> bool
         let arg = a.x(add(e.b, inc(wrapping_mul(i, PAIR_WORDS))));
         if i == 0 && c.names.spells(operation, in "set".as_bytes()) {
             guard_access(inout c, inout lc, in a, arg, true);
-            check_argument_write(inout lc, in a, arg);
+            check_argument_write(in c.names, inout lc, in a, arg, NONE64);
         }
         walk(inout c, inout lc, in a, arg, !borrowing || i != 0);
     }
@@ -1164,7 +1293,7 @@ fn walk_call(inout c: Ctx, inout lc: Lc, in a: Ast, e: Ex) {
     let value_type = c.world.expr_type(callee.s0, callee.s1);
     let value_call = name == NONE32 && c.types.kind(value_type) == TyKind::Fn;
     let loan_mark = lc.loans.len();
-    let field_mark = lc.loan_fields.len();
+    let step_mark = lc.loan_steps.len();
     let mut i: u64 = 0;
     if receiver != NONE64 {
         if param_count > 0 {
@@ -1178,11 +1307,10 @@ fn walk_call(inout c: Ctx, inout lc: Lc, in a: Ast, e: Ex) {
             && intrinsic_writes_receiver(inout c, in a, e, callee);
         if writes {
             guard_access(inout c, inout lc, in a, callee.a, true);
-            check_argument_write(inout lc, in a, callee.a);
         }
         walk(inout c, inout lc, in a, callee.a, false);
-        if writes {
-            reserve_place(inout lc, in a, callee.a);
+        if writes && !lc.dead {
+            reserve_mutating_receiver(in c, inout lc, in a, e, callee);
         }
     } else if name == NONE32 {
         walk(inout c, inout lc, in a, e.a, false);
@@ -1205,14 +1333,17 @@ fn walk_call(inout c: Ctx, inout lc: Lc, in a: Ast, e: Ex) {
             walk_parameter(inout c, inout lc, in a, value, add(param_start, i));
         } else {
             walk_arg(inout c, inout lc, in a, value, pass);
-            if !lc.dead && (pass == TyPass::In || pass == TyPass::Inout) {
-                reserve_place(inout lc, in a, value);
+            if !lc.dead
+                && (pass == TyPass::Inout
+                    || (pass == TyPass::In && !is_scalar_argument(in c, a.ex(value))))
+            {
+                reserve_place(in c.names, inout lc, in a, value);
             }
         }
         i = inc(i);
     }
     lc.loans.truncate(loan_mark);
-    lc.loan_fields.truncate(field_mark);
+    lc.loan_steps.truncate(step_mark);
     record_call_effects(in c, inout lc, in a, callee, name);
 }
 
@@ -1252,7 +1383,7 @@ fn walk_parameter(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64, param: u64) {
         walk(inout c, inout lc, in a, id, pm.pass == TyPass::Sink);
         lc.locating_projection = previous;
     }
-    reserve_argument(inout lc, in a, id, param);
+    reserve_argument(in c, inout lc, in a, id, param);
 }
 
 fn walk_arg(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64, pass: u8) {
@@ -1261,7 +1392,7 @@ fn walk_arg(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64, pass: u8) {
     }
     if pass == TyPass::Inout {
         guard_access(inout c, inout lc, in a, id, true);
-        check_argument_write(inout lc, in a, id);
+        check_argument_write(in c.names, inout lc, in a, id, NONE64);
     }
     if pass == PASS_UNRESOLVED {
         walk(inout c, inout lc, in a, id, false);
@@ -1424,9 +1555,10 @@ fn ownership_context(
         track_option_exits: track_option_exits,
         guard_limit: NONE64,
         loans: ChunkSeq::new[ArgumentLoan](),
-        loan_fields: ChunkSeq::new[u32](),
+        loan_steps: ChunkSeq::new[LoanStep](),
         locating_projection: NONE64,
         catches: ChunkSeq::new[CatchFrame](),
+        reached_clauses: ChunkSeq::new[bool](),
     };
     if region_active {
         let row = c.types.row(func.effects);

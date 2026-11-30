@@ -463,6 +463,33 @@ fn main() -> u64 { answer(Option::Some(1)).unwrap_or(0) }
         );
         let error = build(&compiler, &dir, "live-linear-after-handler", &invalid).unwrap_err();
         assert!(error.contains("E0302"), "{error}");
+        let relay = |source: &str| {
+            source
+                .replace(
+                    "effect Stop { fn stop() -> Never; }",
+                    "effect Stop { fn stop() -> Never; }\neffect Relay { fn relay() -> Never; }",
+                )
+                .replace(
+                    "Stop::stop();",
+                    "handle Relay in { Relay::relay() } with {
+                        return _ => (),
+                        relay(k) => Stop::stop(),
+                    };",
+                )
+        };
+        let component = build(&compiler, &dir, "nested-abort-returns", &relay(aborting)).unwrap();
+        assert_eq!(
+            support::run(&component, &support::Ctx::default()).unwrap(),
+            42
+        );
+        let error = build(
+            &compiler,
+            &dir,
+            "live-linear-after-nested-handler",
+            &relay(&invalid),
+        )
+        .unwrap_err();
+        assert!(error.contains("E0302"), "{error}");
         let lexical_return = invalid.replace("Stop::stop();", "return Option::Some(42);");
         let component = build(
             &compiler,
@@ -941,6 +968,74 @@ fn main() -> u64 { read(Item::Value(42)) }
             support::run(&program, &support::Ctx::default()).unwrap(),
             42
         );
+    });
+}
+
+#[test]
+fn stage2_tracks_indexed_loans_while_evaluating_arguments() {
+    with_large_stack(|| {
+        let dir = fresh("slice-argument-loans");
+        let compiler = stage_a(&dir);
+        let source = r#"
+fn read(head: Slice[u64], n: u64) -> u64 { n +% head.len() }
+fn probe() -> u64 eff [Fail[RuntimeError]] {
+    let mut values = ChunkSeq::new[u64]();
+    values.push(21);
+    values.push(0);
+    read(values[0..1], { let _ = values.try_set(1, 0); 41 })
+}
+fn main() -> u64 {
+    handle Fail[RuntimeError] in { probe() } with {
+        return n => n,
+        raise(e, k) => 0,
+    }
+}
+"#;
+        let program = build(&compiler, &dir, "write-outside-reserved-slice", source).unwrap();
+        assert_eq!(
+            support::run(&program, &support::Ctx::default()).unwrap(),
+            42
+        );
+        let invalid = source.replace("try_set(1, 0)", "try_set(0, 0)");
+        let error = build(&compiler, &dir, "write-inside-reserved-slice", &invalid).unwrap_err();
+        assert!(error.contains("E0301"), "{error}");
+        let unknown = source
+            .replace("fn probe()", "fn probe(index: u64)")
+            .replace("try_set(1, 0)", "try_set(index, 0)")
+            .replace("in { probe() }", "in { probe(1) }");
+        let error = build(&compiler, &dir, "unknown-index-may-overlap", &unknown).unwrap_err();
+        assert!(error.contains("E0301"), "{error}");
+
+        let scalar = r#"
+fn add(x: u64, y: u64) -> u64 { x +% y }
+fn main() -> u64 {
+    let mut values: [u64; 2] = [21, 0];
+    add(values[0], { values[0] = 42; 21 })
+}
+"#;
+        let program = build(&compiler, &dir, "copied-indexed-argument", scalar).unwrap();
+        assert_eq!(
+            support::run(&program, &support::Ctx::default()).unwrap(),
+            42
+        );
+
+        let exclusive = r#"
+fn add(inout x: u64, y: u64) -> u64 { x = x +% y; x }
+fn main() -> u64 {
+    let mut values: [u64; 2] = [21, 0];
+    let result = add(inout values[0], { values[1] = 1; values[0] });
+    if values[0] == result && values[1] == 1 { result } else { 0 }
+}
+"#;
+        let program = build(&compiler, &dir, "exclusive-fixed-array-element", exclusive).unwrap();
+        assert_eq!(
+            support::run(&program, &support::Ctx::default()).unwrap(),
+            42
+        );
+        let invalid = exclusive.replace("values[1] = 1", "values[0] = 1");
+        let error =
+            build(&compiler, &dir, "overlapping-fixed-array-element", &invalid).unwrap_err();
+        assert!(error.contains("E0301"), "{error}");
     });
 }
 

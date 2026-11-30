@@ -825,13 +825,31 @@ fn pattern_with_slots(inout l: L, pattern_id: u64, ty: u32, rename: bool, reuse:
 // `Place::from_expr(e)` with its root renamed: the root slot (NONE32 when
 // `ex` is not a place or its root is not a local), and the field path in
 // `path`.
-fn place(in l: L, id: u64, inout path: ChunkSeq[u32]) -> u32 {
+fn place(inout l: L, id: u64, inout path: ChunkSeq[u32], allow_index: bool) -> u32 {
     let mut fields: ChunkSeq[u32] = ChunkSeq::new[u32]();
     let mut cur_id = id;
     loop {
         let ex = l.ast.ex(cur_id);
         if ex.kind == X_FIELD {
             fields.push(n32(ex.b));
+            cur_id = ex.a;
+        } else if allow_index && ex.kind == X_INDEX {
+            let base = l.ast.ex(ex.a);
+            let ty = span_type(in l, base.s0, base.s1);
+            let index = l.ast.ex(ex.b);
+            if l.ctx.types.kind(ty) != TyKind::Tuple
+                || index.kind != X_LITERAL
+                || index.a != Lit::Int
+                || index.c != 0
+                || index.b >= l.ctx.types.arity(ty)
+            {
+                return NONE32;
+            }
+            // A fixed-array element has the same layout as the numbered
+            // field of its homogeneous tuple representation.
+            let mut digits = ChunkSeq::new[u8]();
+            push_decimal(inout digits, index.b);
+            fields.push(intern_bytes(inout l, in digits));
             cur_id = ex.a;
         } else if ex.kind == X_NAME {
             let root = alias_of(in l, n32(ex.a));
@@ -858,7 +876,7 @@ fn argument_with(
     proj_field: u32
 ) -> Arg {
     let mut syms: ChunkSeq[u32] = ChunkSeq::new[u32]();
-    let root = place(in l, id, inout syms);
+    let root = place(inout l, id, inout syms, pass == TyPass::Inout);
     if root != NONE32 {
         let path = l.program.add_path(in syms);
         let ex = l.ast.ex(id);
@@ -966,7 +984,7 @@ pub fn expr(inout l: L, id: u64) -> u32 {
     }
     if kind == X_FIELD {
         let mut syms: ChunkSeq[u32] = ChunkSeq::new[u32]();
-        let root = place(in l, id, inout syms);
+        let root = place(inout l, id, inout syms, false);
         if root != NONE32 {
             let path = l.program.add_path(in syms);
             return read(inout l, root, path, TyPass::Sink, 0, 0, ex.s0, ex.s1);
@@ -1065,7 +1083,7 @@ pub fn expr(inout l: L, id: u64) -> u32 {
     if kind == X_ASSIGN {
         let value = expr(inout l, ex.c);
         let mut syms: ChunkSeq[u32] = ChunkSeq::new[u32]();
-        let root = place(in l, ex.b, inout syms);
+        let root = place(inout l, ex.b, inout syms, false);
         let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
         if root != NONE32 {
             name_bytes(in l, root, inout text);
@@ -1146,7 +1164,7 @@ fn array_set(inout l: L, ex: Ex, callee: Ex) -> u32 {
     put(inout l, w(value), Tag::Value);
     let pair = emit(inout l, Op::Tuple, pair_start, callee.s0, callee.s1);
     let mut syms: ChunkSeq[u32] = ChunkSeq::new[u32]();
-    let root = place(in l, callee.a, inout syms);
+    let root = place(inout l, callee.a, inout syms, false);
     let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
     if root != NONE32 {
         name_bytes(in l, root, inout text);
@@ -1369,7 +1387,7 @@ fn match_group_dispatch(
 fn lower_guarded_match(inout l: L, ex: Ex) -> u32 {
     let source = l.ast.ex(ex.a);
     let mut path = ChunkSeq::new[u32]();
-    let root = place(in l, ex.a, inout path);
+    let root = place(inout l, ex.a, inout path, false);
     let param = permission(in l, root);
     let borrowed = param != NONE64 && l.ast.param(param).pass != TyPass::Sink;
     let value = expr(inout l, ex.a);
@@ -2188,7 +2206,7 @@ fn lower_for_elements(inout l: L, ex: Ex, iter: Ex) -> u32 {
     let bool_ty = bool_type(inout l);
     let pos = iter.s0;
     let mut path: ChunkSeq[u32] = ChunkSeq::new[u32]();
-    let in_place = source != ForSource::Array && place(in l, ex.b, inout path) != NONE32;
+    let in_place = source != ForSource::Array && place(inout l, ex.b, inout path, false) != NONE32;
     let seq_slot = if in_place {
         NONE32
     } else {
