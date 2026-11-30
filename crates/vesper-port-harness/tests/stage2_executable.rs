@@ -40,10 +40,6 @@ const FOREIGN_FIXTURES: &[(&str, bool)] = &[("vsys_argc", true), ("vsys_blake3",
 const TRIPLE: &str = "x86_64-unknown-linux-gnu";
 /// `vesper build`'s linker on this target.
 const LINKER: &str = "cc";
-/// The extensions of a package object that needs no compiling, and of a C
-/// source (`-O2`).
-const PREBUILT_OBJECT: &str = "o";
-const C_SOURCE: &str = "c";
 /// Why @vesper/exe-builder declines the object (`OBJECT_*`).
 const OBJECT_DECLINES: &[&str] = &[
     "",
@@ -105,47 +101,9 @@ fn outcome(exe: &Path) -> Result<(Option<i32>, Vec<u8>), String> {
 }
 
 /// `vesper build`'s link of `object` and the link plan's inputs
-/// (`vsys_commands::link_executable`): the package objects compiled first
-/// (`-O2` for C), then `-l<name>` for each library, `-lpthread -ldl` when
-/// there is one, and `-lm`.
+/// ([`stage2::link_executable`], which `//:vesper_shipped_stage2` uses too).
 fn link(object: &Path, plan: &[ExeLinkInput], dir: &Path, exe: &Path) -> Result<(), String> {
-    let mut objects = Vec::new();
-    for (index, input) in plan.iter().enumerate() {
-        let ExeLinkInput::Object(file) = input else {
-            continue;
-        };
-        if matches!(
-            file.extension().and_then(|e| e.to_str()),
-            Some(PREBUILT_OBJECT)
-        ) {
-            objects.push(file.clone());
-            continue;
-        }
-        let compiled = dir.join(format!("package-object-{index}.o"));
-        let mut command = Command::new(LINKER);
-        if file.extension().and_then(|e| e.to_str()) == Some(C_SOURCE) {
-            command.arg("-O2");
-        }
-        checked(command.arg("-c").arg(file).arg("-o").arg(&compiled))?;
-        objects.push(compiled);
-    }
-    let mut command = Command::new(LINKER);
-    command.arg(object).args(&objects).arg("-o").arg(exe);
-    let mut libraries = false;
-    for input in plan {
-        if let ExeLinkInput::Library { name, statically } = input {
-            libraries = true;
-            if *statically {
-                command.args(["-Wl,-Bstatic", &format!("-l{name}"), "-Wl,-Bdynamic"]);
-            } else {
-                command.arg(format!("-l{name}"));
-            }
-        }
-    }
-    if libraries {
-        command.args(["-lpthread", "-ldl"]);
-    }
-    checked(command.arg("-lm"))
+    stage2::link_executable(object, plan, dir, exe)
 }
 
 /// Builds one fixture with both compilers; `Err` names what differed.

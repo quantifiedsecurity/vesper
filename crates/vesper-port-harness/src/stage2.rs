@@ -510,3 +510,131 @@ pub fn parse_exe_status(text: &str) -> Option<ExeOutcome> {
         link: Vec::new(),
     })
 }
+
+/// `vesper build`'s linker on the host.
+const LINKER: &str = "cc";
+/// The extension of a package object that needs no compiling, and of a C
+/// source (`-O2`).
+const PREBUILT_OBJECT: &str = "o";
+const C_SOURCE: &str = "c";
+
+fn linked(command: &mut Command) -> Result<(), String> {
+    crate::run(command, Path::new(LINKER))
+}
+
+/// `vesper build`'s link of `object` and the exe builder's link plan
+/// (`vsys_commands::link_executable`): the package objects compiled first
+/// (`-O2` for C) into `dir`, then `-l<name>` for each library (between
+/// `-Bstatic` and `-Bdynamic` for a static one), `-lpthread -ldl` when
+/// there is one, and `-lm`.
+pub fn link_executable(
+    object: &Path,
+    plan: &[ExeLinkInput],
+    dir: &Path,
+    exe: &Path,
+) -> Result<(), String> {
+    let extension = |file: &Path| file.extension().and_then(|e| e.to_str()).map(str::to_owned);
+    let mut objects = Vec::new();
+    for (index, input) in plan.iter().enumerate() {
+        let ExeLinkInput::Object(file) = input else {
+            continue;
+        };
+        if extension(file).as_deref() == Some(PREBUILT_OBJECT) {
+            objects.push(file.clone());
+            continue;
+        }
+        let compiled = dir.join(format!("package-object-{index}.o"));
+        let mut command = Command::new(LINKER);
+        if extension(file).as_deref() == Some(C_SOURCE) {
+            command.arg("-O2");
+        }
+        linked(command.arg("-c").arg(file).arg("-o").arg(&compiled))?;
+        objects.push(compiled);
+    }
+    let mut command = Command::new(LINKER);
+    command.arg(object).args(&objects).arg("-o").arg(exe);
+    let mut libraries = false;
+    for input in plan {
+        if let ExeLinkInput::Library { name, statically } = input {
+            libraries = true;
+            if *statically {
+                command.args(["-Wl,-Bstatic", &format!("-l{name}"), "-Wl,-Bdynamic"]);
+            } else {
+                command.arg(format!("-l{name}"));
+            }
+        }
+    }
+    if libraries {
+        command.args(["-lpthread", "-ldl"]);
+    }
+    linked(command.arg("-lm"))
+}
+
+/// Builds `package` (a directory of regular files holding the declared
+/// package files and their dependencies) into the native executable `exe`: the exe
+/// builder's object (phased, see [`build_executable`]), then
+/// [`link_executable`]. `Err` says why no executable was made, including the
+/// exe builder's decline (#2931 front-end trap, native-lib refusals, #2918).
+pub fn build_shipped(
+    builder: &Path,
+    wasmtime: &Path,
+    package: &Path,
+    target: &str,
+    exe: &Path,
+    scratch: &Path,
+) -> Result<(), String> {
+    let object = scratch.join("shipped.o");
+    let built = build_executable(&ExeRequest {
+        builder,
+        wasmtime,
+        package,
+        target,
+        object: &object,
+        scratch: &scratch.join("scratch"),
+    })?;
+    if built.object != BUILT {
+        return Err(format!(
+            "the exe builder declined {} (object reason {}): {}",
+            package.display(),
+            built.object,
+            built.error
+        ));
+    }
+    link_executable(&object, &built.link, scratch, exe)
+}
+
+#[cfg(test)]
+mod link_tests {
+    use super::*;
+
+    const MAIN_C: &str = "int answer(void);\nint main(void) { return answer() == 42 ? 0 : 1; }\n";
+    const ANSWER_C: &str = "int answer(void) { return 42; }\n";
+
+    #[test]
+    fn links_an_object_with_a_c_package_object() {
+        let dir = std::env::temp_dir().join(format!("vesper-link-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (main_c, answer_c) = (dir.join("main.c"), dir.join("answer.c"));
+        std::fs::write(&main_c, MAIN_C).unwrap();
+        std::fs::write(&answer_c, ANSWER_C).unwrap();
+        let object = dir.join("main.o");
+        if linked(
+            Command::new(LINKER)
+                .arg("-c")
+                .arg(&main_c)
+                .arg("-o")
+                .arg(&object),
+        )
+        .is_err()
+        {
+            // No C compiler on this machine.
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+        let exe = dir.join("exe");
+        link_executable(&object, &[ExeLinkInput::Object(answer_c)], &dir, &exe).unwrap();
+        let status = Command::new(&exe).status().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(status.success());
+    }
+}

@@ -29,6 +29,7 @@ const STAGE2_BUILD_PRECOMPILED: &str = "--stage2-build-precompiled";
 // Stage 2's heap size for the program it builds (packages/vesper-stage2).
 const HEAP_PAGES_ENV: &str = "VESPER_STAGE2_HEAP_PAGES";
 const STAGE2_PRECOMPILE: &str = "--stage2-precompile";
+const STAGE2_EXE: &str = "--stage2-exe";
 
 #[derive(Default)]
 struct Args {
@@ -83,6 +84,16 @@ fn scratch(object: &Path) -> PathBuf {
     object.with_file_name(name)
 }
 
+fn host_target() -> Result<String, String> {
+    let vendor_os = match std::env::consts::OS {
+        "linux" => "unknown-linux-gnu",
+        "macos" => "apple-darwin",
+        "windows" => "pc-windows-msvc",
+        os => return Err(format!("no pinned Wasmtime target for {os}")),
+    };
+    Ok(format!("{}-{vendor_os}", std::env::consts::ARCH))
+}
+
 fn stage2_precompile(args: &[std::ffi::OsString]) -> Result<(), String> {
     let [wasmtime, component, output] = args else {
         return Err(format!(
@@ -92,13 +103,7 @@ fn stage2_precompile(args: &[std::ffi::OsString]) -> Result<(), String> {
     // An explicit target keeps Wasmtime from enabling CPU features from the
     // current worker. Bazel can reuse the result on other workers of this
     // execution platform.
-    let vendor_os = match std::env::consts::OS {
-        "linux" => "unknown-linux-gnu",
-        "macos" => "apple-darwin",
-        "windows" => "pc-windows-msvc",
-        os => return Err(format!("no pinned Wasmtime target for {os}")),
-    };
-    let target = format!("{}-{vendor_os}", std::env::consts::ARCH);
+    let target = host_target()?;
     let status = Command::new(wasmtime)
         .args(["compile", "-C", "cache=n", "--target", &target, "-o"])
         .arg(output)
@@ -114,11 +119,42 @@ fn stage2_precompile(args: &[std::ffi::OsString]) -> Result<(), String> {
     Ok(())
 }
 
+// Copy the files a tab-separated source list (`<path>\t<short path>`) names
+// into `stage` as regular files, at their short paths.
+fn materialize(sources: &Path, stage: &Path) -> Result<(), String> {
+    use std::path::Component;
+
+    let names =
+        std::fs::read_to_string(sources).map_err(|e| format!("{}: {e}", sources.display()))?;
+    for line in names.lines() {
+        let (source, relative) = line
+            .split_once('\t')
+            .ok_or("invalid Stage 2 source entry")?;
+        let relative = Path::new(relative);
+        // Some Loom dependencies, such as the formatter, live under crates/.
+        if !(relative.starts_with("packages") || relative.starts_with("crates"))
+            || relative
+                .components()
+                .any(|part| !matches!(part, Component::Normal(_)))
+        {
+            return Err(format!(
+                "invalid Stage 2 source path {}",
+                relative.display()
+            ));
+        }
+        let destination = stage.join(relative);
+        if let Some(parent) = destination.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+        }
+        std::fs::copy(source, &destination)
+            .map_err(|e| format!("{source} -> {}: {e}", destination.display()))?;
+    }
+    Ok(())
+}
+
 // Bazel's per-file symlinks cannot be followed from a WASI preopen.
 // Materialize precisely the action inputs as regular files in its sandbox.
 fn stage2_build(args: &[std::ffi::OsString], precompiled: bool) -> Result<(), String> {
-    use std::path::Component;
-
     // An optional last argument sets the built program's heap pages
     // (`VESPER_STAGE2_HEAP_PAGES`; above 65536 a 64-bit heap, #3008).
     let (wasmtime, compiler, package, output, sources, heap_pages) = match args {
@@ -144,32 +180,7 @@ fn stage2_build(args: &[std::ffi::OsString], precompiled: bool) -> Result<(), St
     let stage = scratch(output);
     std::fs::create_dir(&stage).map_err(|e| format!("{}: {e}", stage.display()))?;
     let result = (|| {
-        let names = std::fs::read_to_string(sources)
-            .map_err(|e| format!("{}: {e}", Path::new(sources).display()))?;
-        for line in names.lines() {
-            let (source, relative) = line
-                .split_once('\t')
-                .ok_or("invalid Stage 2 source entry")?;
-            let relative = Path::new(relative);
-            // Some Loom dependencies, such as the formatter, live under crates/.
-            if !(relative.starts_with("packages") || relative.starts_with("crates"))
-                || relative
-                    .components()
-                    .any(|part| !matches!(part, Component::Normal(_)))
-            {
-                return Err(format!(
-                    "invalid Stage 2 source path {}",
-                    relative.display()
-                ));
-            }
-            let destination = stage.join(relative);
-            if let Some(parent) = destination.parent() {
-                std::fs::create_dir_all(parent)
-                    .map_err(|e| format!("{}: {e}", parent.display()))?;
-            }
-            std::fs::copy(source, &destination)
-                .map_err(|e| format!("{source} -> {}: {e}", destination.display()))?;
-        }
+        materialize(Path::new(sources), &stage)?;
         let mut command = Command::new(wasmtime);
         // Bazel's sandbox cannot write to Wasmtime's per-user cache.
         command.args(["run", "-C", "cache=n"]);
@@ -209,11 +220,45 @@ fn stage2_build(args: &[std::ffi::OsString], precompiled: bool) -> Result<(), St
     result
 }
 
+// `//:vesper_shipped_stage2`: the exe builder builds the package's object
+// (phased, #2931) from the declared sources, and the host linker links it.
+fn stage2_exe(args: &[std::ffi::OsString]) -> Result<(), String> {
+    let [wasmtime, builder, package, output, sources] = args else {
+        return Err(format!(
+            "{STAGE2_EXE} needs Wasmtime, the exe builder, a package, an output and a source list"
+        ));
+    };
+    let output = absolute(output)?;
+    let stage = scratch(&output);
+    std::fs::create_dir(&stage).map_err(|e| format!("{}: {e}", stage.display()))?;
+    let result = (|| {
+        let root = stage.join("root");
+        materialize(Path::new(sources), &root)?;
+        let work = stage.join("work");
+        std::fs::create_dir(&work).map_err(|e| format!("{}: {e}", work.display()))?;
+        stage2::build_shipped(
+            &absolute(builder)?,
+            &absolute(wasmtime)?,
+            &root.join(package),
+            &host_target()?,
+            &output,
+            &work,
+        )
+    })();
+    let _ = std::fs::remove_dir_all(stage);
+    result
+}
+
+fn absolute(path: &std::ffi::OsStr) -> Result<PathBuf, String> {
+    std::path::absolute(path).map_err(|e| format!("{}: {e}", Path::new(path).display()))
+}
+
 fn main_inner() -> Result<(), String> {
     let mut args = std::env::args_os().skip(1);
     match args.next().as_deref().and_then(std::ffi::OsStr::to_str) {
         Some(STAGE2_BUILD) => return stage2_build(&args.collect::<Vec<_>>(), false),
         Some(STAGE2_BUILD_PRECOMPILED) => return stage2_build(&args.collect::<Vec<_>>(), true),
+        Some(STAGE2_EXE) => return stage2_exe(&args.collect::<Vec<_>>()),
         Some(STAGE2_PRECOMPILE) => return stage2_precompile(&args.collect::<Vec<_>>()),
         _ => (),
     }

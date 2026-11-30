@@ -1,34 +1,78 @@
 """`stage2_shipped`: the Stage 2-built `vesper` that will ship as `//:vesper_shipped` (E5, #3912).
 
-The real rule builds packages/vesper-cli into a native executable through
-//:exe_builder (the phased build of `stage2::build_executable`, #2931) and
-links the object with `cc -lm` and the kept shims. That build does not reach
-a linkable object yet: the exe builder traps on the compiler-sized program
-(#2931), native-lib refuses definitions (MAX_CLI_REFUSED in
-crates/vesper-port-harness/tests/stage2_executable.rs) and `.vsys`
-operations are not linked (#2918).
+Builds packages/vesper-cli into a native executable the way `vesper build`
+does, with no Rust compiler in the loop:
 
-Until it does the rule fails when the target is built, with that state, so
-scripts/ci/flip-gate/vesper-shipped.json and the E5 swap name a target that
-exists and says why it cannot run. Replace `_pending_impl` with the real
-action when the meter in stage2_executable.rs reaches 0.
+1. `vesper-port-build --stage2-exe` copies the package's declared sources
+   (all of them, including package C sources, headers and objects) into
+   the action's sandbox as regular files, for the WASI preopen.
+2. The Stage 2 exe builder (//:exe_builder, @vesper/exe-builder) writes the
+   package's object under the pinned wasmtime CLI in the phases of
+   `stage2::build_executable` (#2931), and parks its link plan (`.vsys`
+   libraries and package objects, #2918) beside it.
+3. The host linker (`cc`, as `vesper build` runs it) links the object, the
+   plan's inputs and `-lm` into the executable.
+
+The action fails with the exe builder's own reason while it declines the
+program (the front-end trap #2931, native-lib refusals counted by
+MAX_CLI_REFUSED in crates/vesper-port-harness/tests/stage2_executable.rs,
+`.vsys` operations), so the target is the E5 meter: it builds the day the
+exe builder links @vesper/cli. Nothing builds it by default (`manual`).
 """
 
-PENDING = (
-    "//:vesper_shipped_stage2 is not buildable yet: the Stage 2 exe builder does not produce " +
-    "a linkable @vesper/cli object (#2931 front-end trap, native-lib refusals, #2918 .vsys " +
-    "linking). See stage2-deletion/e5-e6-blockers-2026-11-30.md and issue #3912."
-)
+load("//tools/bazel:vesper_port.bzl", "VesperPackageInfo")
 
-def _pending_impl(ctx):
-    fail(PENDING)
+def _stage2_shipped_impl(ctx):
+    package = ctx.attr.package[VesperPackageInfo]
+    # Every declared package file, not only the sources Stage 2 reads: the
+    # link plan names package objects (the BLAKE3 C wrappers of
+    # @vesper-std/hash-sys) and their headers, which the link needs.
+    files = package.files.to_list()
+    manifest = ctx.actions.declare_file(ctx.label.name + ".sources")
+    ctx.actions.write(
+        manifest,
+        "".join(["%s\t%s\n" % (f.path, f.short_path) for f in files]),
+    )
+    builder = ctx.file.exe_builder
+    args = ctx.actions.args()
+    args.add("--stage2-exe")
+    args.add(ctx.executable._wasmtime)
+    args.add(builder)
+    args.add(package.manifest.short_path.rsplit("/", 1)[0])
+    args.add(ctx.outputs.out)
+    args.add(manifest)
+    ctx.actions.run(
+        executable = ctx.executable._port_tool,
+        tools = [ctx.executable._wasmtime],
+        arguments = [args],
+        inputs = files + [builder, manifest],
+        outputs = [ctx.outputs.out],
+        mnemonic = "Stage2Shipped",
+        progress_message = "Building %s with the Stage 2 exe builder" % ctx.attr.package.label,
+        use_default_shell_env = True,
+    )
+    return [DefaultInfo(files = depset([ctx.outputs.out]), executable = ctx.outputs.out)]
 
 stage2_shipped = rule(
-    implementation = _pending_impl,
-    doc = "The Stage 2-built shipped vesper; fails with the blockers until the native link works.",
+    implementation = _stage2_shipped_impl,
+    doc = "packages/vesper-cli built into a native executable by the Stage 2 exe builder and linked with cc.",
     attrs = {
         "out": attr.output(mandatory = True, doc = "The executable (`shipped-stage2/vesper`)."),
-        "package": attr.label(mandatory = True, doc = "//packages/vesper-cli:package."),
-        "exe_builder": attr.label(mandatory = True, doc = "//:exe_builder."),
+        "package": attr.label(providers = [VesperPackageInfo], mandatory = True, doc = "//packages/vesper-cli:package."),
+        "exe_builder": attr.label(
+            allow_single_file = [".wasm"],
+            mandatory = True,
+            doc = "//:exe_builder, the composed exe builder component.",
+        ),
+        "_port_tool": attr.label(
+            default = "//crates/vesper-port-harness:bin/vesper-port-build",
+            executable = True,
+            cfg = "exec",
+        ),
+        "_wasmtime": attr.label(
+            default = "@wasmtime//:wasmtime",
+            executable = True,
+            cfg = "exec",
+        ),
     },
 )
