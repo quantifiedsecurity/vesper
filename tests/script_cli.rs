@@ -286,6 +286,63 @@ fn package_check_reuses_only_successful_assembled_inputs() {
 }
 
 #[test]
+fn native_package_recheck_retains_full_world_diagnostics_at_moved_locations() {
+    let scratch = Scratch::new();
+    let cache = scratch.0.join("recheck-cache");
+    let app = scratch.0.join("app");
+    let leaf = scratch.0.join("leaf");
+    for dir in [&app, &leaf] {
+        fs::create_dir_all(dir.join("src")).unwrap();
+    }
+    fs::write(app.join("Loom.toml"), "[package]\nname='@test/app'\nversion='1.0.0'\nedition='2026'\n[dependencies.'@test/leaf']\nversion='1'\npath='../leaf'").unwrap();
+    fs::write(
+        leaf.join("Loom.toml"),
+        "[package]\nname='@test/leaf'\nversion='1.0.0'\nedition='2026'",
+    )
+    .unwrap();
+    fs::write(
+        app.join("src/main.ves"),
+        "use @test/leaf::value;\nfn main() -> i64 { value() }",
+    )
+    .unwrap();
+    let source = leaf.join("src/lib.ves");
+    let write_leaf = |body| {
+        fs::write(
+            &source,
+            format!("{body}\npub fn value() -> i64 {{ private() }}\n"),
+        )
+        .unwrap();
+    };
+    let output = scratch
+        .0
+        .join(format!("program{}", std::env::consts::EXE_SUFFIX));
+    let build = |cache: &std::path::Path| {
+        scratch
+            .vesper()
+            .env("VESPER_NATIVE_CODE_CACHE", cache)
+            .arg("build")
+            .arg(&app)
+            .arg("--json")
+            .arg("-o")
+            .arg(&output)
+            .output()
+            .unwrap()
+    };
+    write_leaf("fn private() -> i64 { 1 }");
+    assert_code(build(&cache), 0);
+    write_leaf("// Move the diagnostic to a new line.\n\nfn private() -> i64 { true }");
+    let warm = build(&cache);
+    let cold = build(&scratch.0.join("empty-cache"));
+    assert!(!warm.status.success());
+    assert_eq!(warm.status, cold.status);
+    assert_eq!(warm.stdout, cold.stdout);
+    assert_eq!(warm.stderr, cold.stderr);
+    let stdout = String::from_utf8(warm.stdout).unwrap();
+    assert!(stdout.contains("E0200"), "{stdout}");
+    assert!(stdout.contains("lib.ves"), "{stdout}");
+}
+
+#[test]
 fn transitive_package_objects_reuse_the_importing_library_after_a_private_edit() {
     let scratch = Scratch::new();
     let write_package = |name: &str, dependency: Option<&str>, source: &str| {

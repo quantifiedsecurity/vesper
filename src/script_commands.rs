@@ -1,4 +1,7 @@
 //! Single-file script CLI and execution tiers.
+#[cfg(test)]
+mod recheck_tests;
+
 use crate::{DEFAULT_FUEL, package_diagnostics, tool_commands, vsys_commands};
 use std::{
     collections::BTreeSet,
@@ -673,25 +676,21 @@ impl ArtifactCache {
         dependency_inputs: &std::collections::BTreeMap<String, [u8; 32]>,
         partition: &script::AotPartition,
     ) -> Result<Vec<u8>, String> {
-        let isa = vesper::native::object_isa_optimized(partition.caller.world(), None, true)?;
-        let id = self.input(&partition.caller_input)?;
-        let mut inputs = DerivationInputs::new(Domain::Artifact, CALLER_DERIVATION, &self.compiler)
-            .with_target(self.host)
-            .with_input("caller", id);
-        for flag in isa.flags().iter().chain(isa.isa_flags()) {
-            inputs = inputs.with_option(flag.name, flag.value_string());
-        }
-        for (name, header) in &partition.interfaces {
-            let id = self
-                .cas
+        let inputs = self.caller_inputs(
+            partition.caller.world(),
+            &partition.caller_input,
+            &partition.interfaces,
+            dependency_inputs,
+        )?;
+        self.input(&partition.caller_input)?;
+        for header in partition.interfaces.values() {
+            self.cas
                 .put_blob(Domain::Interface, header)
-                .map_err(|e| e.to_string())?
-                .id;
-            inputs = inputs.with_input(name, id);
+                .map_err(|e| e.to_string())?;
         }
         for (name, digest) in dependency_inputs {
             if !partition.interfaces.contains_key(name) {
-                inputs = inputs.with_input(name, self.input(digest)?);
+                self.input(digest)?;
             }
         }
         let (_, bytes) = self.artifact(&inputs, CALLER_OBJECT_SUFFIX, |_| {
@@ -706,17 +705,55 @@ impl ArtifactCache {
         Ok(bytes)
     }
 
+    fn caller_inputs(
+        &self,
+        world: &vesper::check::World,
+        caller_input: &[u8],
+        interfaces: &std::collections::BTreeMap<String, Vec<u8>>,
+        dependency_inputs: &std::collections::BTreeMap<String, [u8; 32]>,
+    ) -> Result<DerivationInputs, String> {
+        let isa = vesper::native::object_isa_optimized(world, None, true)?;
+        let mut inputs = DerivationInputs::new(Domain::Artifact, CALLER_DERIVATION, &self.compiler)
+            .with_target(self.host)
+            .with_input("caller", blob_id(Domain::Source, caller_input));
+        for flag in isa.flags().iter().chain(isa.isa_flags()) {
+            inputs = inputs.with_option(flag.name, flag.value_string());
+        }
+        for (name, header) in interfaces {
+            inputs = inputs.with_input(name, blob_id(Domain::Interface, header));
+        }
+        for (name, digest) in dependency_inputs {
+            if !interfaces.contains_key(name) {
+                inputs = inputs.with_input(name, blob_id(Domain::Source, digest));
+            }
+        }
+        Ok(inputs)
+    }
+
     fn library_objects(
         &self,
         partition: &script::AotPartition,
         context: &vesper::check::World,
     ) -> Result<Option<Vec<LibraryObject>>, String> {
-        use vesper::native::export;
         let Some(modules) = &partition.leaf_modules else {
             return Ok(None);
         };
-        let interfaces = &partition.interfaces;
-        let libraries = &partition.libraries;
+        self.library_objects_for_units(
+            &partition.interfaces,
+            &partition.libraries,
+            modules,
+            context,
+        )
+    }
+
+    fn library_objects_for_units(
+        &self,
+        interfaces: &std::collections::BTreeMap<String, Vec<u8>>,
+        libraries: &vesper::native::export::LibraryInterface,
+        modules: &std::collections::BTreeMap<String, script::NativePackageUnit>,
+        context: &vesper::check::World,
+    ) -> Result<Option<Vec<LibraryObject>>, String> {
+        use vesper::native::export;
         // The module input fixes the leaf's NaN policy. Bind the host ISA flags
         // as well, including any additional requirements of the linked program.
         let isa = vesper::native::object_isa_optimized(context, None, true)?;
@@ -947,7 +984,6 @@ impl PackageBuild {
         pkg: &vesper::packages::Assembled,
         deps: &script::NativeDependencies,
     ) -> Option<Self> {
-        const BUILDER: &str = "vesper.native.package-link.v1";
         // Explicit optimization modes and pass diagnostics require the normal pipeline.
         const OVERRIDES: &[&str] = &[
             "VESPER_CLIF_OPT",
@@ -966,6 +1002,16 @@ impl PackageBuild {
         }
         let root = vesper::native::code_cache_root()?.join(PACKAGE_CACHE_DIR);
         let cache = ArtifactCache::open(root).ok()?;
+        Self::with_cache(module, pkg, deps, cache)
+    }
+
+    fn with_cache(
+        module: &vesper::ast::Module,
+        pkg: &vesper::packages::Assembled,
+        deps: &script::NativeDependencies,
+        cache: ArtifactCache,
+    ) -> Option<Self> {
+        const BUILDER: &str = "vesper.native.package-link.v1";
         let files: Vec<_> = pkg
             .sources
             .files
@@ -1043,6 +1089,39 @@ impl PackageBuild {
             paths,
         })
     }
+
+    pub(crate) fn load_rechecked(
+        &self,
+        module: &vesper::ast::Module,
+        pkg: &vesper::packages::Assembled,
+        deps: &script::NativeDependencies,
+    ) -> Option<PackageLinkObjects> {
+        let plan = deps.recheck_plan(module, &pkg.sources)?;
+        let inputs = self
+            .cache
+            .caller_inputs(
+                &plan.context,
+                &plan.caller_input,
+                &plan.interfaces,
+                &Default::default(),
+            )
+            .ok()?;
+        // A caller object is a positive receipt from the ordinary full-world
+        // path. There is no early cold start, even when all signatures fit.
+        let id = self.cache.cas.lookup_derivation(&inputs).ok()??;
+        let caller = self.cache.cas.read_blob(&id).ok()?;
+        let libraries = self
+            .cache
+            .library_objects_for_units(
+                &plan.interfaces,
+                &plan.libraries,
+                &plan.leaf_modules,
+                &plan.context,
+            )
+            .ok()??;
+        self.record(&caller, &libraries);
+        package_link_inputs(&self.cache, &caller, &libraries)
+    }
 }
 
 pub(crate) fn package_link_objects(
@@ -1063,9 +1142,17 @@ pub(crate) fn package_link_objects(
     if let Some(build) = build {
         build.record(&caller, &libraries);
     }
+    package_link_inputs(cache, &caller, &libraries)
+}
+
+fn package_link_inputs(
+    cache: &ArtifactCache,
+    caller: &[u8],
+    libraries: &[LibraryObject],
+) -> Option<PackageLinkObjects> {
     let scratch = Scratch::new(&cache.root).ok()?;
     let mut paths = Vec::with_capacity(1 + libraries.len());
-    for (index, bytes) in std::iter::once(caller.as_slice())
+    for (index, bytes) in std::iter::once(caller)
         .chain(libraries.iter().map(LibraryObject::payload))
         .enumerate()
     {

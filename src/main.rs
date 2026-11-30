@@ -484,7 +484,11 @@ fn cli() -> Result<(), String> {
         }
         script_commands::PackageBuild::open(&module, loaded.as_ref()?, deps)
     });
-    if let Some(objects) = previous_build.as_ref().and_then(|build| build.load()) {
+    if let Some(objects) = previous_build.as_ref().and_then(|build| {
+        build.load().or_else(|| {
+            build.load_rechecked(&module, loaded.as_ref()?, native_dependencies.as_ref()?)
+        })
+    }) {
         let path = output.unwrap_or_else(|| PathBuf::from("a.out"));
         link_native_executable(&objects.paths, &path, &linker, None)?;
         println!("built {}", path.display());

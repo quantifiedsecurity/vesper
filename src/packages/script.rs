@@ -1,6 +1,9 @@
 //! Loom package synthesis for one source file. The root module stays in memory.
 mod cli;
 mod command;
+mod recheck;
+
+pub use recheck::NativeRecheck;
 
 use super::*;
 use serde::{Deserialize, Serialize};
@@ -936,11 +939,11 @@ impl NativeDependencies {
         .ok()?;
         let caller_input = caller_fingerprint_input(&mut caller_module)?;
         let interfaces = self.leaf_headers(world, &libraries)?;
+        let graph = crate::anvil_hash::FunctionGraph::from_checked_module(module, world);
         let leaf_modules = self.leaf_modules(
-            module,
             sources,
             leaf_items,
-            world,
+            &graph.callees,
             &symbols,
             &caller.world().functions,
         );
@@ -956,14 +959,12 @@ impl NativeDependencies {
 
     fn leaf_modules(
         &self,
-        module: &Module,
         sources: &SourceMap,
         items: Vec<Item>,
-        world: &crate::check::World,
+        callees: &BTreeMap<String, BTreeSet<String>>,
         symbols: &BTreeMap<String, String>,
         declarations: &BTreeMap<String, Function>,
     ) -> Option<BTreeMap<String, NativePackageUnit>> {
-        let graph = crate::anvil_hash::FunctionGraph::from_checked_module(module, world);
         let mut bases = BTreeMap::new();
         for file in &sources.files {
             if let Some(id) = &file.id
@@ -1048,7 +1049,7 @@ impl NativeDependencies {
             let local = &leaf.functions;
             let mut imports = BTreeSet::new();
             for name in local {
-                imports.extend(graph.callees.get(name)?.difference(local));
+                imports.extend(callees.get(name)?.difference(local));
             }
             for name in imports {
                 let symbol = symbols.get(name)?;
