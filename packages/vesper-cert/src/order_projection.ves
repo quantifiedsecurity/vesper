@@ -1,0 +1,168 @@
+// Each edge has the concrete meaning (literal implies a <= b or a < b).
+// A cycle with a strict edge excludes the conjunction of its literals.
+use self::word_range::{Operation, RangeOp, same, checked_less};
+use self::aig_projection::{Projection, mapped};
+use self::bitvec::{check_equal, reflexive_predicate, check_add, false_wire};
+copy struct Edge {
+    a: u64,
+    b: u64,
+    strict: bool,
+    wire: u64
+}
+const MAX_EDGES: u64 = 96;
+fn term(inout terms: ChunkSeq[ChunkSeq[u64]], in bits: ChunkSeq[u64]) -> u64 {
+    for i in 0..terms.len() {
+        match terms.try_get(i) {
+            Option::Some(v) => if same(in v, in bits) {
+                return i;
+            },
+            Option::None => {},
+        }
+    }
+    let id = terms.len();
+    let mut copy = ChunkSeq::new[u64]();
+    copy.extend(in bits.as_slice());
+    terms.push(sink copy);
+    id
+}
+fn append(inout edges: ChunkSeq[Edge], a: u64, b: u64, strict: bool, wire: u64) {
+    edges.push(Edge { a: a, b: b, strict: strict, wire: wire });
+}
+// No unsigned word lies strictly between x and its wrapping successor.
+fn adjacent(
+    inputs: u64,
+    in left: ChunkSeq[u64],
+    in right: ChunkSeq[u64],
+    in ops: ChunkSeq[Operation],
+    in terms: ChunkSeq[ChunkSeq[u64]],
+    in edges: ChunkSeq[Edge],
+    inout p: Projection
+) {
+    let zero = match false_wire(inputs, in left, in right) {
+        Option::Some(v) => v,
+        Option::None => return,
+    };
+    for sum in ops {
+        if sum.kind != RangeOp::Sum || sum.a.len() == 0 {
+            continue;
+        }
+        let mut unit = ChunkSeq::new[u64]();
+        unit.push(zero ^ 1);
+        unit.resize(sum.a.len(), zero);
+        if !same(in sum.b, in unit)
+            || !check_add(inputs, in left, in right, in sum.a, in unit, in sum.result)
+        {
+            continue;
+        }
+        let mut lo = terms.len();
+        let mut hi = terms.len();
+        for i in 0..terms.len() {
+            match terms.try_get(i) {
+                Option::Some(v) => {
+                    if same(in v, in sum.a) {
+                        lo = i;
+                    }
+                    if same(in v, in sum.result) {
+                        hi = i;
+                    }
+                },
+                Option::None => {},
+            }
+        }
+        for before in edges {
+            if before.a == lo && before.strict {
+                for after in edges {
+                    if after.b == hi && after.a == before.b && after.strict {
+                        p.literals.push(before.wire ^ 1);
+                        p.literals.push(after.wire ^ 1);
+                        p.offsets.push(p.literals.len());
+                    }
+                }
+            }
+        }
+    }
+}
+pub fn strengthen(
+    inputs: u64,
+    in left: ChunkSeq[u64],
+    in right: ChunkSeq[u64],
+    in ops: ChunkSeq[Operation],
+    inout p: Projection,
+    budget: u64
+) {
+    let mut terms = ChunkSeq::new[ChunkSeq[u64]]();
+    let mut edges = ChunkSeq::new[Edge]();
+    let mut different = ChunkSeq::new[Edge]();
+    for op in ops {
+        if op.result.len() != 1 || edges.len() >= MAX_EDGES {
+            continue;
+        }
+        let output = op.result.try_get(0).unwrap_or(0);
+        let wire = match mapped(in p, output) {
+            Option::Some(v) => v,
+            Option::None => continue,
+        };
+        if op.kind == RangeOp::UnsignedLess {
+            if !checked_less(inputs, in left, in right, in op) {
+                continue;
+            }
+            let a = term(inout terms, in op.a);
+            let b = term(inout terms, in op.b);
+            append(inout edges, a, b, true, wire);
+            append(inout edges, b, a, false, wire ^ 1);
+        } else if op.kind == RangeOp::WordEquality
+            && (check_equal(inputs, in left, in right, in op.a, in op.b, output)
+                || reflexive_predicate(inputs, in left, in right, in op.a, in op.b, false)
+                    == Option::Some(output))
+        {
+            let a = term(inout terms, in op.a);
+            let b = term(inout terms, in op.b);
+            append(inout edges, a, b, false, wire);
+            append(inout edges, b, a, false, wire);
+            append(inout different, a, b, false, wire ^ 1);
+        }
+    }
+    adjacent(inputs, in left, in right, in ops, in terms, in edges, inout p);
+    let mut remaining = budget;
+    for x in edges {
+        for y in edges {
+            if x.b != y.a || x.wire == (y.wire ^ 1) {
+                continue;
+            }
+            if remaining == 0 {
+                return;
+            }
+            remaining = wrapping_sub(remaining, 1);
+            if x.a == y.b && x.wire <= y.wire && (x.strict || y.strict) {
+                p.literals.push(x.wire ^ 1);
+                p.literals.push(y.wire ^ 1);
+                p.offsets.push(p.literals.len());
+            }
+            for z in edges {
+                if x.a == z.b
+                    && y.b == z.a
+                    && x.wire <= y.wire
+                    && x.wire <= z.wire
+                    && z.wire != (x.wire ^ 1)
+                    && z.wire != (y.wire ^ 1)
+                    && (x.strict || y.strict || z.strict)
+                {
+                    p.literals.push(x.wire ^ 1);
+                    p.literals.push(y.wire ^ 1);
+                    p.literals.push(z.wire ^ 1);
+                    p.offsets.push(p.literals.len());
+                }
+            }
+            if x.a == y.b {
+                for d in different {
+                    if x.a == d.a && x.b == d.b {
+                        p.literals.push(x.wire ^ 1);
+                        p.literals.push(y.wire ^ 1);
+                        p.literals.push(d.wire ^ 1);
+                        p.offsets.push(p.literals.len());
+                    }
+                }
+            }
+        }
+    }
+}

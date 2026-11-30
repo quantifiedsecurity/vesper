@@ -52,6 +52,15 @@ pub fn record(
     in b: ChunkSeq[u64],
     in output: ChunkSeq[u64]
 ) {
+    for existing in g.operations {
+        if existing.kind == kind
+            && same(in existing.result, in output)
+            && same(in existing.a, in a)
+            && same(in existing.b, in b)
+        {
+            return;
+        }
+    }
     if g.operations.len() < MAX_OPERATIONS {
         g.operations.push(Operation {
             kind: kind,
@@ -222,39 +231,29 @@ struct Intermediate {
 }
 // An index or successor computed from a midpoint can need a comparison
 // with the upper endpoint that was never written in the source.
-fn upper_candidate(
-    in g: Builder,
-    guard: u64,
-    index: u64,
-    in requirements: ChunkSeq[u64]
-) -> Option[Intermediate] {
+fn required_guard(in g: Builder, index: u64, in requirements: ChunkSeq[u64]) -> bool {
+    match g.operations.try_get(index) {
+        Option::Some(op) => if op.kind == RangeOp::UnsignedLess {
+            for wire in requirements {
+                if op.result.try_get(0) == Option::Some(wire) {
+                    return true;
+                }
+            }
+        },
+        Option::None => {},
+    }
+    false
+}
+fn upper_candidate(in g: Builder, guard: u64, index: u64) -> Option[Intermediate] {
     match g.operations.try_get(guard) {
         Option::Some(premise) => match g.operations.try_get(index) {
-            Option::Some(sum) => upper_pair(in g, in premise, in sum, in requirements),
+            Option::Some(sum) => upper_pair(in g, in premise, in sum),
             Option::None => Option::None,
         },
         Option::None => Option::None,
     }
 }
-fn upper_pair(
-    in g: Builder,
-    in premise: Operation,
-    in sum: Operation,
-    in requirements: ChunkSeq[u64]
-) -> Option[Intermediate] {
-    if premise.kind != RangeOp::UnsignedLess {
-        return Option::None;
-    }
-    let mut required = false;
-    for wire in requirements {
-        if premise.result.try_get(0) == Option::Some(wire) {
-            required = true;
-            break;
-        }
-    }
-    if !required {
-        return Option::None;
-    }
+fn upper_pair(in g: Builder, in premise: Operation, in sum: Operation) -> Option[Intermediate] {
     if sum.kind != RangeOp::Sum || !(same(in sum.a, in premise.a) || same(in sum.b, in premise.a)) {
         return Option::None;
     }
@@ -279,6 +278,9 @@ pub fn derive_bounds(
     let count = g.operations.len();
     let mut remaining = budget;
     for guard in 0..count {
+        if !required_guard(in g, guard, in requirements) {
+            continue;
+        }
         for index in 0..count {
             if remaining == 0
                 || g.left.len() >= gate_limit
@@ -287,7 +289,7 @@ pub fn derive_bounds(
                 return;
             }
             remaining = wrapping_sub(remaining, 1);
-            let pair = match upper_candidate(in g, guard, index, in requirements) {
+            let pair = match upper_candidate(in g, guard, index) {
                 Option::Some(v) => v,
                 Option::None => continue,
             };
@@ -301,15 +303,17 @@ pub fn derive_bounds(
             let mut out_bit = ChunkSeq::new[u64]();
             out_bit.push(high);
             record(inout g, RangeOp::UnsignedLess, in pair.mid, in pair.hi, in out_bit);
-            let last = wrapping_sub(g.operations.len(), 1);
+            let goal = Operation {
+                kind: RangeOp::UnsignedLess,
+                a: pair.mid,
+                b: pair.hi,
+                result: out_bit
+            };
             match g.operations.try_get(guard) {
-                Option::Some(premise) => match g.operations.try_get(last) {
-                    Option::Some(goal) =>
-                        if consequence(in g, in premise, in goal, true, inout remaining)
-                    {
-                        requirements.push(high);
-                    },
-                    Option::None => {},
+                Option::Some(premise) =>
+                    if consequence(in g, in premise, in goal, true, inout remaining)
+                {
+                    requirements.push(high);
                 },
                 Option::None => {},
             }

@@ -1,0 +1,164 @@
+// A word payload followed by a discriminator represents an Option word in
+// the symbolic register file. Only checked constructors introduce a tag.
+use self::word_contract::{comparison, WordGraph, RESULT_NAME};
+use self::boolean_contract::{Parser, advance, kind, take, take_word};
+use @vesper/front::lex::token_sym;
+use @vesper/front::kinds::{k_l_paren, k_r_paren, k_lower, k_l_brace, k_r_brace, k_and, k_comma};
+use @vesper/sundance::word_proof::{opposite, conjunction};
+use @vesper/place-ir::{Tag, InstRow};
+use @vesper/place-ir-lower::lower::L;
+use @vesper/check-data::types::TyKind;
+pub const OPTION: Str = "Option";
+pub const SOME: Str = "Some";
+pub const NONE: Str = "None";
+const SOME_CTOR: Str = "Option::Some";
+const NONE_CTOR: Str = "Option::None";
+const PAYLOAD_FIELD: Str = "0";
+const EMPTY_WORDS: u64 = 2;
+const PAYLOAD_WORDS: u64 = 4;
+const FIELD_OFFSET: u64 = 2;
+pub const VALUE_OFFSET: u64 = 3;
+
+pub fn constructor(in l: L, inst: InstRow, width: u64) -> Option[bool] {
+    if widen_u64(inst.ty) >= l.ctx.types.nodes.len() {
+        return Option::None;
+    }
+    let ty = l.ctx.types.node(inst.ty);
+    if ty.kind != TyKind::Named || ty.n != 1 || !l.ctx.names.spells(ty.name, in OPTION.as_bytes()) {
+        return Option::None;
+    }
+    match l.ctx.types.items.try_get(widen_u64(ty.a)) {
+        Option::Some(v) => if self::place_word::typed_width(in l, widen_u64(v)) != width {
+            return Option::None;
+        },
+        Option::None => return Option::None,
+    }
+    let at = inst.a;
+    let count = wrapping_add(at, 1);
+    if l.program.tag(at) != Tag::Name || l.program.tag(count) != Tag::Raw {
+        return Option::None;
+    }
+    let name = wrapping_u32(l.program.op(at));
+    if inst.n == EMPTY_WORDS
+        && l.program.op(count) == 0
+        && l.ctx.names.spells(name, in NONE_CTOR.as_bytes())
+    {
+        return Option::Some(false);
+    }
+    let field = wrapping_add(at, FIELD_OFFSET);
+    if inst.n == PAYLOAD_WORDS
+        && l.program.op(count) == 1
+        && l.ctx.names.spells(name, in SOME_CTOR.as_bytes())
+        && l.program.tag(field) == Tag::Name
+        && l.ctx.names.spells(wrapping_u32(l.program.op(field)), in PAYLOAD_FIELD.as_bytes())
+        && l.program.tag(wrapping_add(at, VALUE_OFFSET)) == Tag::Value
+    {
+        return Option::Some(true);
+    }
+    Option::None
+}
+
+pub fn postcondition(inout p: Parser, in src: Slice[u8], inout w: WordGraph) -> Option[u64] {
+    if !take(inout p, @vesper/front::kinds::k_match())
+        || !take_word(inout p, in src, in RESULT_NAME)
+        || !take(inout p, k_l_brace())
+    {
+        return Option::None;
+    }
+    let tag = match w.result_bits.try_get(w.width) {
+        Option::Some(v) => v,
+        Option::None => return Option::None,
+    };
+    let returning = w.bound_guard;
+    let mut some = false;
+    let mut none = false;
+    let mut all = opposite(w.falsity);
+    loop {
+        if some && none {
+            break;
+        }
+        if !take_word(inout p, in src, in OPTION)
+            || !take(inout p, @vesper/front::kinds::k_colon_colon())
+        {
+            return Option::None;
+        }
+        let guard = if !some && take_word(inout p, in src, in SOME) {
+            if !take(inout p, k_l_paren()) || kind(in p) != k_lower() {
+                return Option::None;
+            }
+            w.payload_name = Option::Some(token_sym(in p.tokens, p.pos));
+            advance(inout p);
+            if !take(inout p, k_r_paren()) {
+                return Option::None;
+            }
+            some = true;
+            tag
+        } else if !none && take_word(inout p, in src, in NONE) {
+            none = true;
+            opposite(tag)
+        } else {
+            return Option::None;
+        };
+        if !take(inout p, @vesper/front::kinds::k_fat_arrow()) {
+            return Option::None;
+        }
+        w.bound_guard = match conjunction(inout w.g, returning, guard) {
+            Option::Some(v) => v,
+            Option::None => return Option::None,
+        };
+        loop {
+            let property = if w.payload_name == Option::None
+                && self::boolean_contract::spells(in p, in src, in self::integer_binders::UNIVERSAL)
+            {
+                let locals = ChunkSeq::new[u32]();
+                let current = ChunkSeq::new[u64]();
+                let clause = match self::quantified_read::parse(inout p, in src, in locals) {
+                    Option::Some(v) => v,
+                    Option::None => return Option::None,
+                };
+                match self::quantified_read::formula(
+                    inout w.g,
+                    inout w.memory,
+                    clause,
+                    in current,
+                    w.width,
+                    w.falsity,
+                    w.bound_index
+                ) {
+                    Option::Some(v) => v,
+                    Option::None => return Option::None,
+                }
+            } else if take_word(inout p, in src, in "true") {
+                opposite(w.falsity)
+            } else if take_word(inout p, in src, in "false") {
+                w.falsity
+            } else {
+                match comparison(inout p, in src, inout w) {
+                    Option::Some(v) => v,
+                    Option::None => return Option::None,
+                }
+            };
+            let bad = match conjunction(inout w.g, guard, opposite(property)) {
+                Option::Some(v) => v,
+                Option::None => return Option::None,
+            };
+            all = match conjunction(inout w.g, all, opposite(bad)) {
+                Option::Some(v) => v,
+                Option::None => return Option::None,
+            };
+            if !take(inout p, k_and()) {
+                break;
+            }
+        }
+        w.payload_name = Option::None;
+        w.bound_guard = returning;
+        if !take(inout p, k_comma()) && !(some && none) {
+            return Option::None;
+        }
+    }
+    if take(inout p, k_r_brace()) {
+        Option::Some(all)
+    } else {
+        Option::None
+    }
+}

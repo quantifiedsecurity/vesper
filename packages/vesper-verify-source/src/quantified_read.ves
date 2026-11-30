@@ -1,0 +1,230 @@
+// A guarded integer index lies between two unsigned words. Every satisfying
+// integer in that interval therefore has a unique unsigned representation.
+use self::boolean_contract::{Parser, advance, take, take_word, kind};
+use self::word_loop::{Operand, Source, word};
+use @vesper/front::lex::token_sym;
+use @vesper/front::kinds::{
+    k_l_paren, k_r_paren, k_l_bracket, k_r_bracket, k_pipe, k_lower, k_colon, k_spec_hash, k_le,
+    k_lt, k_ne, k_eq_eq, k_gt, k_and
+};
+use @vesper/sundance::bitvec::Builder;
+use @vesper/sundance::word_proof::{input_bit, predicate, opposite, conjunction};
+use self::word_memory::Memory;
+
+pub copy struct RangeRead {
+    root: u64,
+    lower: Operand,
+    upper: Operand,
+    limit: Operand,
+    relation: u8,
+    value_first: bool
+}
+fn binder(inout p: Parser, sym: u32) -> bool {
+    if kind(in p) != k_lower() || token_sym(in p.tokens, p.pos) != sym {
+        return false;
+    }
+    advance(inout p);
+    true
+}
+fn index(inout p: Parser, in src: Slice[u8], sym: u32) -> Option[u64] {
+    if kind(in p) != k_lower() {
+        return Option::None;
+    }
+    let receiver = token_sym(in p.tokens, p.pos);
+    advance(inout p);
+    if !self::slice_word::index_start(inout p, in src)
+        || !binder(inout p, sym)
+        || !take(inout p, k_r_bracket())
+    {
+        return Option::None;
+    }
+    for i in 0..p.params.len() {
+        if p.params.try_get(i) == Option::Some(receiver)
+            && p.sequence_params.try_get(i) == Option::Some(true)
+        {
+            return Option::Some(i);
+        }
+    }
+    Option::None
+}
+pub fn parse(inout p: Parser, in src: Slice[u8], in locals: ChunkSeq[u32]) -> Option[RangeRead] {
+    if !take_word(inout p, in src, in self::integer_binders::UNIVERSAL)
+        || !take(inout p, k_l_paren())
+        || !take(inout p, k_pipe())
+        || kind(in p) != k_lower()
+    {
+        return Option::None;
+    }
+    let sym = token_sym(in p.tokens, p.pos);
+    for name in p.params {
+        if sym == name {
+            return Option::None;
+        }
+    }
+    for name in locals {
+        if sym == name {
+            return Option::None;
+        }
+    }
+    advance(inout p);
+    if !take(inout p, k_colon())
+        || !take_word(inout p, in src, in self::integer_contract::INT_TYPE)
+        || !take(inout p, k_pipe())
+        || !take(inout p, k_spec_hash())
+        || !take(inout p, k_l_bracket())
+        || !take_word(inout p, in src, in self::integer_binders::TRIGGER)
+        || !take(inout p, k_l_paren())
+    {
+        return Option::None;
+    }
+    let root = match index(inout p, in src, sym) {
+        Option::Some(v) => v,
+        Option::None => return Option::None,
+    };
+    if !take(inout p, k_r_paren()) || !take(inout p, k_r_bracket()) {
+        return Option::None;
+    }
+    let grouped = take(inout p, k_l_paren());
+    let lower = match self::word_loop::operand(inout p, in src, in locals) {
+        Option::Some(v) => v,
+        Option::None => return Option::None,
+    };
+    if !take(inout p, k_le())
+        || !binder(inout p, sym)
+        || !take(inout p, k_and())
+        || !binder(inout p, sym)
+        || !take(inout p, k_lt())
+    {
+        return Option::None;
+    }
+    let upper = match self::word_loop::operand(inout p, in src, in locals) {
+        Option::Some(v) => v,
+        Option::None => return Option::None,
+    };
+    if (grouped && !take(inout p, k_r_paren()))
+        || !take(inout p, k_eq_eq())
+        || !take(inout p, k_gt())
+    {
+        return Option::None;
+    }
+    let pos = p.pos;
+    let end = p.last_end;
+    let value_first = index(inout p, in src, sym) == Option::Some(root);
+    let mut limit = Operand { from: Source::Natural, n: 0 };
+    if !value_first {
+        p.pos = pos;
+        p.last_end = end;
+        limit = match self::word_loop::operand(inout p, in src, in locals) {
+            Option::Some(v) => v,
+            Option::None => return Option::None,
+        };
+    }
+    let relation = kind(in p);
+    if relation != k_lt() && relation != k_ne() && relation != k_eq_eq() && relation != k_le() {
+        return Option::None;
+    }
+    advance(inout p);
+    if value_first {
+        limit = match self::word_loop::operand(inout p, in src, in locals) {
+            Option::Some(v) => v,
+            Option::None => return Option::None,
+        };
+    } else if index(inout p, in src, sym) != Option::Some(root) {
+        return Option::None;
+    }
+    if !take(inout p, k_r_paren()) {
+        return Option::None;
+    }
+    Option::Some(RangeRead {
+        root: root,
+        lower: lower,
+        upper: upper,
+        limit: limit,
+        relation: relation,
+        value_first: value_first
+    })
+}
+pub fn formula(
+    inout g: Builder,
+    inout memory: Memory,
+    clause: RangeRead,
+    in current: ChunkSeq[u64],
+    width: u64,
+    zero: u64,
+    first: u64
+) -> Option[u64] {
+    let mut k = ChunkSeq::new[u64]();
+    for i in 0..width {
+        k.push(input_bit(wrapping_add(first, i)));
+    }
+    let low = match word(clause.lower, in current, width, zero) {
+        Option::Some(v) => v,
+        Option::None => return Option::None,
+    };
+    let high = match word(clause.upper, in current, width, zero) {
+        Option::Some(v) => v,
+        Option::None => return Option::None,
+    };
+    let limit = match word(clause.limit, in current, width, zero) {
+        Option::Some(v) => v,
+        Option::None => return Option::None,
+    };
+    let receiver = Operand { from: Source::FormalWord, n: clause.root };
+    let len = match word(receiver, in current, width, zero) {
+        Option::Some(v) => v,
+        Option::None => return Option::None,
+    };
+    let below = match predicate(inout g, in k, in low, true) {
+        Option::Some(v) => v,
+        Option::None => return Option::None,
+    };
+    let under = match predicate(inout g, in k, in high, true) {
+        Option::Some(v) => v,
+        Option::None => return Option::None,
+    };
+    let inside = match conjunction(inout g, opposite(below), under) {
+        Option::Some(v) => v,
+        Option::None => return Option::None,
+    };
+    // low <= k < high entails low < high. Keep this shared comparison so
+    // empty intervals can be discharged without searching for an index.
+    let nonempty = match predicate(inout g, in low, in high, true) {
+        Option::Some(v) => v,
+        Option::None => return Option::None,
+    };
+    let active = match conjunction(inout g, nonempty, inside) {
+        Option::Some(v) => v,
+        Option::None => return Option::None,
+    };
+    let bounded = match predicate(inout g, in k, in len, true) {
+        Option::Some(v) => v,
+        Option::None => return Option::None,
+    };
+    let value = match self::word_memory::observe(inout memory, inout g, clause.root, in k) {
+        Option::Some(v) => v,
+        Option::None => return Option::None,
+    };
+    let less = clause.relation == k_lt() || clause.relation == k_le();
+    let straight = clause.value_first != (clause.relation == k_le());
+    let test = if straight {
+        predicate(inout g, in value, in limit, less)
+    } else {
+        predicate(inout g, in limit, in value, less)
+    };
+    let cmp = match test {
+        Option::Some(v) => if clause.relation == k_ne() || clause.relation == k_le() {
+            opposite(v)
+        } else {
+            v
+        },
+        Option::None => return Option::None,
+    };
+    let holds = match conjunction(inout g, bounded, cmp) {
+        Option::Some(v) => v,
+        Option::None => return Option::None,
+    };
+    match conjunction(inout g, active, opposite(holds)) {
+        Option::Some(v) => Option::Some(opposite(v)),
+        Option::None => Option::None,
+    }
+}

@@ -23,10 +23,17 @@ pub copy struct Operand {
     pub from: Source,
     pub n: u64
 }
-pub copy struct Clause {
+pub copy struct Comparison {
     pub a: Operand,
     pub b: Operand,
-    pub op: u8,
+    pub op: u8
+}
+pub copy enum Condition {
+    Words(Comparison),
+    Indexed(self::quantified_read::RangeRead)
+}
+pub copy struct Clause {
+    pub condition: Condition,
     pub start: u64,
     pub end: u64
 }
@@ -49,7 +56,7 @@ pub fn absent() -> Spec {
         rank_end: 0
     }
 }
-fn operand(inout p: Parser, in src: Slice[u8], in symbols: ChunkSeq[u32]) -> Option[Operand] {
+pub fn operand(inout p: Parser, in src: Slice[u8], in symbols: ChunkSeq[u32]) -> Option[Operand] {
     if kind(in p) == k_int() {
         let (ok, n) = integer_word(
             in src,
@@ -115,6 +122,18 @@ pub fn parse(
     while spells(in p, in src, in INVARIANT) || kind(in p) == k_and() {
         let clause = w32(in p.tokens.start, p.pos);
         advance(inout p);
+        if spells(in p, in src, in self::integer_binders::UNIVERSAL) {
+            let read = match self::quantified_read::parse(inout p, in src, in symbols) {
+                Option::Some(v) => v,
+                Option::None => return Option::None,
+            };
+            invariants.push(Clause {
+                condition: Condition::Indexed(read),
+                start: clause,
+                end: p.last_end
+            });
+            continue;
+        }
         let a = match operand(inout p, in src, in symbols) {
             Option::Some(v) => v,
             Option::None => return Option::None,
@@ -134,7 +153,11 @@ pub fn parse(
             Option::Some(v) => v,
             Option::None => return Option::None,
         };
-        invariants.push(Clause { a: a, b: b, op: op, start: clause, end: p.last_end });
+        invariants.push(Clause {
+            condition: Condition::Words(Comparison { a: a, b: b, op: op }),
+            start: clause,
+            end: p.last_end
+        });
     }
     let rank_start = w32(in p.tokens.start, p.pos);
     if !take_word(inout p, in src, in DECREASES) {
@@ -194,11 +217,26 @@ pub fn word(
 }
 pub fn invariant(
     inout g: Builder,
-    c: Clause,
+    clause: Clause,
+    inout memory: self::word_memory::Memory,
+    bound_index: u64,
     in current: ChunkSeq[u64],
     width: u64,
     zero: u64
 ) -> Option[u64] {
+    let c = match clause.condition {
+        Condition::Words(v) => v,
+        Condition::Indexed(v) =>
+            return self::quantified_read::formula(
+                inout g,
+                inout memory,
+                v,
+                in current,
+                width,
+                zero,
+                bound_index
+            ),
+    };
     let a = match word(c.a, in current, width, zero) {
         Option::Some(v) => v,
         Option::None => return Option::None,
@@ -265,5 +303,44 @@ pub fn measure(
     match combine(inout g, in a, in b, Operator::WordSub) {
         Option::Some(v) => Option::Some(Rank { bits: v, negative: negative }),
         Option::None => Option::None,
+    }
+}
+
+// Subtracting a shared endpoint preserves (or reverses) strict order over
+// mathematical integers, including when the resulting difference is negative.
+pub fn same_endpoint_descent(
+    inout g: Builder,
+    in spec: Spec,
+    in head: ChunkSeq[u64],
+    in current: ChunkSeq[u64],
+    width: u64,
+    zero: u64
+) -> Option[u64] {
+    let sub = match spec.subtrahend {
+        Option::Some(v) => v,
+        Option::None => return Option::None,
+    };
+    let old_a = match word(spec.rank, in head, width, zero) {
+        Option::Some(v) => v,
+        Option::None => return Option::None,
+    };
+    let new_a = match word(spec.rank, in current, width, zero) {
+        Option::Some(v) => v,
+        Option::None => return Option::None,
+    };
+    let old_b = match word(sub, in head, width, zero) {
+        Option::Some(v) => v,
+        Option::None => return Option::None,
+    };
+    let new_b = match word(sub, in current, width, zero) {
+        Option::Some(v) => v,
+        Option::None => return Option::None,
+    };
+    if self::word_memory::same_word(in old_a, in new_a) {
+        predicate(inout g, in old_b, in new_b, true)
+    } else if self::word_memory::same_word(in old_b, in new_b) {
+        predicate(inout g, in new_a, in old_a, true)
+    } else {
+        Option::None
     }
 }
