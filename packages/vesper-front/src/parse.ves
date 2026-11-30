@@ -833,7 +833,8 @@ fn handle_starts(in p: P) -> bool {
     if n1 == k_upper() || n1 == k_self_kw() || n1 == k_at() {
         return true;
     }
-    (n1 == k_lower() || contextual_name(n1)) && nth(in p, 2) == k_colon()
+    (n1 == k_lower() || contextual_name(n1))
+        && (nth(in p, 2) == k_colon() || nth(in p, 2) == k_colon_colon())
 }
 
 // `Parser::pass_word_is_mode`: whether `sink` or `inout` is a pass mode in a
@@ -2797,10 +2798,8 @@ fn closure(inout p: P) -> Ex {
     ex(x_closure(), start, last_end(in p), body.h)
 }
 
-fn handle_expr(inout p: P) -> Ex {
-    let start = cur_start(in p);
-    expect(inout p, k_handle());
-    if at(in p, k_lower()) || at_contextual_name(in p) {
+fn handler_head(inout p: P, start: u64) -> (u64, u32) {
+    if (at(in p, k_lower()) || at_contextual_name(in p)) && nth(in p, 1) == k_colon() {
         lower(inout p);
         expect(inout p, k_colon());
     }
@@ -2825,6 +2824,27 @@ fn handle_expr(inout p: P) -> Ex {
         p.before_handler_in = outer;
         h = s.h;
     }
+    (handler, h)
+}
+
+fn handle_expr(inout p: P) -> Ex {
+    let start = cur_start(in p);
+    expect(inout p, k_handle());
+    let depth = p.depth;
+    let mut handlers = ChunkSeq::new[u64]();
+    let (record, height) = handler_head(inout p, start);
+    handlers.push(record);
+    let mut h = height;
+    while eat(inout p, k_comma()) {
+        if !enter(inout p) {
+            p.depth = depth;
+            return placeholder(in p);
+        }
+        let head_start = cur_start(in p);
+        let (record, height) = handler_head(inout p, head_start);
+        handlers.push(record);
+        h = hmax(h, height);
+    }
     expect(inout p, k_in());
     let body = block(inout p);
     h = hmax(h, body.h);
@@ -2845,7 +2865,17 @@ fn handle_expr(inout p: P) -> Ex {
         if at(in p, k_r_brace()) || at(in p, k_eof()) {
             break;
         }
-        lower(inout p);
+        if at_path_root(in p) {
+            qualified_path(inout p);
+        } else if (at(in p, k_upper()) || at_contextual_name(in p))
+            && nth(in p, 1) == k_colon_colon()
+        {
+            bump(inout p);
+            expect(inout p, k_colon_colon());
+            lower(inout p);
+        } else {
+            lower(inout p);
+        }
         expect(inout p, k_l_paren());
         let m = p.binds.len();
         pattern_list(inout p, k_r_paren());
@@ -2859,7 +2889,13 @@ fn handle_expr(inout p: P) -> Ex {
         eat(inout p, k_comma());
     }
     expect(inout p, k_r_brace());
-    alias_patch(inout p, handler, ALIAS_END_WORD, last_end(in p));
+    for i in 0..handlers.len() {
+        if let Option::Some(handler) = handlers.try_get(i) {
+            alias_patch(inout p, handler, ALIAS_END_WORD, last_end(in p));
+        }
+    }
+    p.depth = depth;
+    h = wrapping_add(h, narrow(wrapping_sub(handlers.len(), 1)));
     ex(x_handle(), start, last_end(in p), h)
 }
 

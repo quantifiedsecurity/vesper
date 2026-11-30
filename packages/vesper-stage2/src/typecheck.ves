@@ -3,6 +3,9 @@
 // `@vesper/check-data` and `@vesper/check-core-typing`.
 
 use @vesper/wasm-backend::tables::{stage2_heap_mark, stage2_heap_reset, stage2_heap_swap};
+use self::ast_lower::{
+    HANDLER_GROUP_UNKNOWN, HANDLER_GROUP_AMBIGUOUS, HANDLER_GROUP_DUPLICATE_LABEL
+};
 use self::region_flow::{builtin_region};
 use self::guards::{guarded_arms_cover};
 use self::region_signatures::{RegionFault, RegionProblem, has_region, write_region_fault};
@@ -1152,7 +1155,7 @@ fn push_effect_args(in types: Types, effect: EffNode, inout args: ChunkSeq[u32])
 // restored on exit so there is no separately allocated lexical stack.
 fn policy_handler_row(inout tc: Tc, in a: Ast, handler: Hd) -> u32 {
     let previous = tc.sugar_handler_row;
-    if tc.sugar.policies.regions.len() == 0 && (!tc.region_active || handler.label == 0) {
+    if tc.sugar.policies.regions.len() == 0 && handler.label == 0 {
         return previous;
     }
     let row = tc.types.row(previous);
@@ -1652,21 +1655,23 @@ fn check_sugar_effect_operation(
         let actual = check_expr(inout tc, in a, call_arg_expr(in a, e, i), wanted);
         infer(inout tc.types, tc.world.k, param, actual, in generics, inout inferred);
     }
-    let mut args = ChunkSeq::new[u32]();
-    for i in 0..generics.len() {
-        let ty = inferred.get(u32_at(in generics, i));
-        args.push(
-            if ty == NONE32 {
-                tc.infer_ty
-            } else {
-                default_type(inout tc.types, ty)
-            }
-        );
+    if tc.sugar.policies.regions.len() != 0 {
+        let mut args = ChunkSeq::new[u32]();
+        for i in 0..generics.len() {
+            let ty = inferred.get(u32_at(in generics, i));
+            args.push(
+                if ty == NONE32 {
+                    tc.infer_ty
+                } else {
+                    default_type(inout tc.types, ty)
+                }
+            );
+        }
+        let mut effects = ChunkSeq::new[EffNode]();
+        effects.push(EffNode { label: label, name: ef.name, a: 0, n: n32(args.len()) });
+        let row = tc.types.mk_row(in effects, in args, 0);
+        check_sugar_call_row(inout tc, e, row);
     }
-    let mut effects = ChunkSeq::new[EffNode]();
-    effects.push(EffNode { label: label, name: ef.name, a: 0, n: n32(args.len()) });
-    let row = tc.types.mk_row(in effects, in args, 0);
-    check_sugar_call_row(inout tc, e, row);
     let result = substitute(inout tc.types, op.result, in inferred);
     record_span(inout tc, ce.s0, ce.s1, result);
     record_span(inout tc, e.s0, e.s1, result);
@@ -1682,12 +1687,9 @@ fn check_direct_effect(inout tc: Tc, in a: Ast, ef: Ef, op: Eop, e: Ex, ce: Ex) 
     check_sugar_effect_operation(inout tc, in a, ef, op, e, ce, context, 0)
 }
 
-fn check_labeled_sugar_effect(inout tc: Tc, in a: Ast, e: Ex, ce: Ex) -> Option[u32] {
+fn check_labeled_effect(inout tc: Tc, in a: Ast, e: Ex, ce: Ex) -> Option[u32] {
     let receiver = a.ex(ce.a);
-    if receiver.kind != X_NAME
-        || lookup_var(in tc, n32(receiver.a)) != NONE32
-        || !sugar_applies(inout tc, e)
-    {
+    if receiver.kind != X_NAME || lookup_var(in tc, n32(receiver.a)) != NONE32 {
         return Option::None;
     }
     let label = wrapping_add(n32(receiver.a), 1);
@@ -1706,7 +1708,7 @@ fn check_labeled_sugar_effect(inout tc: Tc, in a: Ast, e: Ex, ce: Ex) -> Option[
     // An active handler's lexical alias names a fresh capability, not a
     // user-spellable label. Its nominal effect can still be authorized
     // by an unlabeled declaration. This marker is only used in the audit.
-    let actual_label = if handled {
+    let actual_label = if handled && tc.sugar.policies.regions.len() != 0 {
         wrapping_add(tc.names.intern(in "$stage2_handled_cap".as_bytes()), 1)
     } else {
         label
@@ -4348,15 +4350,15 @@ fn check_expr(inout tc: Tc, in a: Ast, eid: u64, expected: u32) -> u32 {
                         },
                     }
                 } else if ce.kind == X_FIELD {
-                    match check_labeled_sugar_effect(inout tc, in a, e, ce) {
+                    match check_region_method(inout tc, in a, e, ce, expected) {
+                        Option::Some(result) => return result,
+                        Option::None => {},
+                    }
+                    match check_labeled_effect(inout tc, in a, e, ce) {
                         Option::Some(result) => {
                             certify_sugar_call(inout tc, eid);
                             return result;
                         },
-                        Option::None => {},
-                    }
-                    match check_region_method(inout tc, in a, e, ce, expected) {
-                        Option::Some(result) => return result,
                         Option::None => {},
                     }
                     let bt = check_expr(inout tc, in a, ce.a, tc.infer_ty);
@@ -5163,6 +5165,29 @@ pub fn typecheck_ast(
 
 // `typecheck_ast` with the trait frontend's tables `tr`: trait calls are
 // resolved and, with the generic calls, returned for its plan.
+fn check_handler_groups(in a: Ast, inout errors: ChunkSeq[u8]) {
+    for i in 0..a.exs.len() {
+        let e = a.ex(i);
+        if e.kind != X_HANDLE || e.c == 0 {
+            continue;
+        }
+        let message = if e.c == HANDLER_GROUP_AMBIGUOUS {
+            "E0400 ambiguous handler operation; qualify it with a head's name or label at "
+        } else if e.c == HANDLER_GROUP_UNKNOWN {
+            "E0400 no selected handler head declares the operation at "
+        } else if e.c == HANDLER_GROUP_DUPLICATE_LABEL {
+            "E0400 duplicate label in handler head at "
+        } else {
+            continue;
+        };
+        errors.extend(in message.as_bytes());
+        push_decimal(inout errors, e.s0);
+        errors.extend(in "..".as_bytes());
+        push_decimal(inout errors, e.s1);
+        errors.push(b'\n');
+    }
+}
+
 pub fn typecheck_ast_traits(
     in a: Ast,
     sink names: Names,
@@ -5181,6 +5206,7 @@ pub fn typecheck_ast_traits(
     TraitCalls,
     TraitInfo
 ) {
+    check_handler_groups(in a, inout region_errors);
     let mut tc = tc_new(sink names, sink types, sink world, sink sugar);
     tc.tr = tr;
     tc.region_active = builtin_region(in a, in tc.names, tc.world.k.region);

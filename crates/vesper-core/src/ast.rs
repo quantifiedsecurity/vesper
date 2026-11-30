@@ -656,6 +656,47 @@ pub struct Clause {
     pub pats: Vec<Pattern>,
     pub body: Expr,
 }
+impl Clause {
+    pub fn identity_handler_return(binder: String, body_end: usize, stateful: bool) -> Self {
+        // Give the synthetic binding and its use the closing brace's span.
+        let at = body_end.saturating_sub(1)..body_end;
+        let value = Pattern {
+            integer_kind: None,
+            float_kind: None,
+            kind: PatternKind::Bind(binder.clone()),
+            span: at.clone(),
+        };
+        let pat = if stateful {
+            let state = Pattern {
+                integer_kind: None,
+                float_kind: None,
+                kind: PatternKind::Wild,
+                span: at.clone(),
+            };
+            Pattern {
+                integer_kind: None,
+                float_kind: None,
+                kind: PatternKind::Tuple(vec![value, state]),
+                span: at.clone(),
+            }
+        } else {
+            value
+        };
+        Clause {
+            name: "return".into(),
+            pats: vec![pat],
+            body: Expr {
+                kind: ExprKind::Name(binder),
+                span: at,
+            },
+        }
+    }
+}
+/// Marks an inner handler head until operation clauses are assigned to it.
+pub const HANDLER_HEAD: &str = "$handler_head";
+/// Prefix of an operation name selected by a qualified clause.
+pub const HANDLER_SELECTION: &str = "$handler_selection";
+
 /// Unspellable method name used to elaborate checked sequence indexing.
 pub const CHECKED_INDEX: &str = "$checked_index";
 /// Unspellable constructor encoding alternatives in a source match pattern.

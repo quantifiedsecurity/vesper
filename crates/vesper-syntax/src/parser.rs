@@ -1008,7 +1008,10 @@ impl<'a> Parser<'a> {
     fn handle_starts(&self) -> bool {
         match self.nth(1) {
             K::Upper | K::SelfKw | K::At => true,
-            k => (k == K::Lower || contextual_kind(k)) && self.nth(2) == K::Colon,
+            k => {
+                (k == K::Lower || contextual_kind(k))
+                    && matches!(self.nth(2), K::Colon | K::ColonColon)
+            }
         }
     }
     /// Whether the `sink` or `inout` at the cursor is a pass mode. In an
@@ -3589,13 +3592,12 @@ impl<'a> Parser<'a> {
             span: start..self.end(),
         }
     }
-    fn handle(&mut self) -> Expr {
+    fn handler_head(&mut self) -> (usize, Effect, Option<(Pattern, Box<Expr>)>) {
         let start = self.start();
-        self.expect(K::Handle);
-        let label = if self.at(K::Lower) || self.at_contextual_name() {
-            let l = self.lower();
+        let label = if (self.at(K::Lower) || self.at_contextual_name()) && self.nth(1) == K::Colon {
+            let name = self.lower();
             self.expect(K::Colon);
-            Some(l)
+            Some(name)
         } else {
             None
         };
@@ -3616,8 +3618,23 @@ impl<'a> Parser<'a> {
         } else {
             None
         };
+        (start, Effect { label, name, args }, state)
+    }
+
+    fn handle(&mut self) -> Expr {
+        let start = self.start();
+        self.expect(K::Handle);
+        let depth = self.depth;
+        let mut heads = vec![self.handler_head()];
+        while self.eat(K::Comma) {
+            if !self.enter() {
+                self.depth = depth;
+                return self.placeholder_expr();
+            }
+            heads.push(self.handler_head());
+        }
         self.expect(K::In);
-        let body = Box::new(self.block());
+        let mut body = Box::new(self.block());
         self.expect(K::With);
         self.expect(K::LBrace);
         let ret = if self.eat(K::Return) {
@@ -3634,11 +3651,38 @@ impl<'a> Parser<'a> {
             self.eat(K::Comma);
             ret
         } else {
-            Self::identity_return("$handler_return".into(), &body, state.is_some())
+            Clause::identity_handler_return(
+                "$handler_return".into(),
+                body.span.end,
+                heads.last().is_some_and(|(_, _, state)| state.is_some()),
+            )
         };
         let mut ops = vec![];
         while !self.at(K::RBrace) && !self.at(K::Eof) {
-            let name = self.lower();
+            let name = if self.at_path_root() {
+                self.qualified_path()
+            } else if (self.at(K::Upper) || self.at_contextual_name())
+                && self.nth(1) == K::ColonColon
+            {
+                let owner = self.bump();
+                self.expect(K::ColonColon);
+                format!("{owner}::{}", self.lower())
+            } else {
+                self.lower()
+            };
+            let name = if let Some((selector, op)) = name.rsplit_once("::") {
+                let mut matching = heads.iter().enumerate().filter(|(_, (_, head, _))| {
+                    head.label.as_deref() == Some(selector) || head.name == selector
+                });
+                let first = matching.next();
+                if first.is_none() || matching.next().is_some() {
+                    self.error("handler clause qualifier must name exactly one head");
+                }
+                let index = first.map_or(0, |(index, _)| index);
+                format!("{HANDLER_SELECTION}{index}::{op}")
+            } else {
+                name
+            };
             self.expect(K::LParen);
             let pats = self.pattern_list(K::RParen);
             self.expect(K::RParen);
@@ -3653,50 +3697,36 @@ impl<'a> Parser<'a> {
             self.eat(K::Comma);
         }
         self.expect(K::RBrace);
+        let end = self.end();
+        self.depth = depth;
+        for (head_start, effect, state) in heads.drain(1..).rev() {
+            let mut identity = Clause::identity_handler_return(
+                "$handler_return".into(),
+                head_start.saturating_add(1),
+                state.is_some(),
+            );
+            identity.name = HANDLER_HEAD.into();
+            body = Box::new(self.record_expr(Expr {
+                kind: ExprKind::Handle {
+                    effect,
+                    state,
+                    body,
+                    ret: Box::new(identity),
+                    ops: vec![],
+                },
+                span: head_start..end,
+            }));
+        }
+        let (_, effect, state) = heads.pop().expect("one handler head");
         Expr {
             kind: ExprKind::Handle {
-                effect: Effect { label, name, args },
+                effect,
                 state,
                 body,
                 ret: Box::new(ret),
                 ops,
             },
-            span: start..self.end(),
-        }
-    }
-
-    fn identity_return(binder: String, body: &Expr, stateful: bool) -> Clause {
-        // Give the synthetic binding and its use the closing brace's span.
-        let at = body.span.end.saturating_sub(1)..body.span.end;
-        let value = Pattern {
-            integer_kind: None,
-            float_kind: None,
-            kind: PatternKind::Bind(binder.clone()),
-            span: at.clone(),
-        };
-        let pat = if stateful {
-            let state = Pattern {
-                integer_kind: None,
-                float_kind: None,
-                kind: PatternKind::Wild,
-                span: at.clone(),
-            };
-            Pattern {
-                integer_kind: None,
-                float_kind: None,
-                kind: PatternKind::Tuple(vec![value, state]),
-                span: at.clone(),
-            }
-        } else {
-            value
-        };
-        Clause {
-            name: "return".into(),
-            pats: vec![pat],
-            body: Expr {
-                kind: ExprKind::Name(binder),
-                span: at,
-            },
+            span: start..end,
         }
     }
 
@@ -3730,7 +3760,11 @@ impl<'a> Parser<'a> {
         }
         let body = Box::new(self.block());
         let span = start..self.end();
-        let ret = Box::new(Self::identity_return(marker, &body, false));
+        let ret = Box::new(Clause::identity_handler_return(
+            marker,
+            body.span.end,
+            false,
+        ));
         Expr {
             kind: ExprKind::Handle {
                 effect: Effect {

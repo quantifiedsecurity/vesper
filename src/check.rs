@@ -31,6 +31,8 @@ mod array_rules;
 mod call_facts;
 #[path = "loops/for_sequences.rs"]
 mod for_sequences;
+#[path = "check/handler_groups.rs"]
+mod handler_groups;
 #[path = "check/layered.rs"]
 mod layered;
 #[path = "integer_widths/literal_typing.rs"]
@@ -289,6 +291,7 @@ impl World {
                 f.result = crate::regions::normalize(&f.result, &labels);
             }
         }
+        handler_groups::expand(&mut w, &mut errors);
         (w, errors)
     }
     pub fn constructor(&self, name: &str) -> Option<(&Adt, &Variant)> {
