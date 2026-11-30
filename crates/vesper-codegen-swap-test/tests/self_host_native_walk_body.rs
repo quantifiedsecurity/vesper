@@ -6726,6 +6726,56 @@ fn vesper_destructure_drop_slots_match() {
     });
 }
 
+/// An early `return` in a `match` arm whose value is a struct: the `return`
+/// is typed as the struct the arm stands for (`aggregate_hook`'s
+/// `None => return DECLINED` over a lent handle).
+const EXIT_TYPED_PRODUCT: &str = "
+copy struct Rec {
+    a: u64,
+    b: u64
+}
+fn first_sum(in xs: ChunkSeq[Rec]) -> u64 {
+    let r = match xs.try_get(0) {
+        Option::Some(r) => r,
+        Option::None => return 7,
+    };
+    wrapping_add(r.a, r.b)
+}
+fn main() -> u64 {
+    let mut xs: ChunkSeq[Rec] = ChunkSeq::new[Rec]();
+    let empty = first_sum(in xs);
+    xs.push(Rec { a: 3, b: 4 });
+    wrapping_add(empty, first_sum(in xs))
+}
+";
+
+/// Early returns typed as structs emitted from Vesper.
+const MIN_EXIT_TYPED_PRODUCT_EMITTED: u64 = 6;
+
+#[test]
+fn vesper_exit_typed_as_struct_matches() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(EXIT_TYPED_PRODUCT);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        let before = EMITTED_HERE.with(std::cell::Cell::get);
+        let total = both("exit_typed_product", &checked.world, true);
+        let emitted = EMITTED_HERE.with(std::cell::Cell::get) - before;
+        eprintln!(
+            "exit_typed_product: {}; {emitted} functions emitted from Vesper",
+            total.summary()
+        );
+        let ran = if cross() { 0 } else { 2 };
+        assert_eq!((total.worlds, total.ran), (2, ran), "{}", total.summary());
+        assert!(
+            emitted >= MIN_EXIT_TYPED_PRODUCT_EMITTED,
+            "only {emitted} struct-typed early return functions came from Vesper"
+        );
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
+
 /// A `Fail::raise` whose `Never` result stands in a struct-typed `if`
 /// (#2962, prism's `decoder_core_new`): one branch raises, the other
 /// builds the struct, which holds sequences and is returned through the
