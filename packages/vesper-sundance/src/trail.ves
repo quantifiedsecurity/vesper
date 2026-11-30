@@ -1,0 +1,221 @@
+// Assignment trail for a future conflict-driven search. Clause references
+// are stored as clause index plus one; zero denotes a decision or root fact.
+// This module makes no satisfiability or proof claims.
+use self::dpll::{FIRST_LITERAL, LITERAL_RADIX, MAX_VARIABLES};
+const UNASSIGNED: u64 = 0;
+const FALSE: u64 = 1;
+const TRUE: u64 = 2;
+
+pub struct Trail {
+    values: ChunkSeq[u64],
+    literals: ChunkSeq[u64],
+    reasons: ChunkSeq[u64],
+    levels: ChunkSeq[u64],
+    limits: ChunkSeq[u64],
+}
+
+fn at(in xs: ChunkSeq[u64], index: u64) -> u64 {
+    xs.try_get(index).unwrap_or(0)
+}
+
+pub fn new(variables: u64) -> Option[Trail] {
+    if variables > MAX_VARIABLES {
+        return Option::None;
+    }
+    let mut values = ChunkSeq::new[u64]();
+    values.resize(variables, UNASSIGNED);
+    Option::Some(Trail {
+        values: values,
+        literals: ChunkSeq::new[u64](),
+        reasons: ChunkSeq::new[u64](),
+        levels: ChunkSeq::new[u64](),
+        limits: ChunkSeq::new[u64]()
+    })
+}
+
+pub fn level(in trail: Trail) -> u64 {
+    trail.limits.len()
+}
+pub fn len(in trail: Trail) -> u64 {
+    trail.literals.len()
+}
+
+// Returns None for an invalid variable or an unassigned one. Literals and
+// reasons are read by trail index to support later conflict analysis.
+pub fn value(in trail: Trail, variable: u64) -> Option[bool] {
+    if variable == 0 || variable > trail.values.len() {
+        return Option::None;
+    }
+    let assigned = at(in trail.values, wrapping_sub(variable, 1));
+    if assigned == UNASSIGNED {
+        Option::None
+    } else {
+        Option::Some(assigned == TRUE)
+    }
+}
+
+pub fn literal(in trail: Trail, index: u64) -> Option[u64] {
+    trail.literals.try_get(index)
+}
+
+pub fn reason(in trail: Trail, index: u64) -> Option[u64] {
+    if index >= trail.reasons.len() {
+        return Option::None;
+    }
+    let encoded = at(in trail.reasons, index);
+    if encoded == 0 {
+        Option::None
+    } else {
+        Option::Some(wrapping_sub(encoded, 1))
+    }
+}
+
+pub fn assignment_level(in trail: Trail, index: u64) -> Option[u64] {
+    trail.levels.try_get(index)
+}
+
+fn valid(in trail: Trail, lit: u64) -> bool {
+    lit >= FIRST_LITERAL && lit / LITERAL_RADIX <= trail.values.len()
+}
+
+fn append(inout trail: Trail, lit: u64, encoded_reason: u64) {
+    let variable = wrapping_sub(lit / LITERAL_RADIX, 1);
+    let ok = trail.values.try_set(
+        variable,
+        if lit % LITERAL_RADIX == 0 {
+            TRUE
+        } else {
+            FALSE
+        }
+    );
+    trail.literals.push(lit);
+    trail.reasons.push(encoded_reason);
+    trail.levels.push(trail.limits.len());
+}
+
+// A decision must assign a previously unassigned variable; failed decisions
+// leave the trail and decision level unchanged.
+pub fn decide(inout trail: Trail, lit: u64) -> bool {
+    if !valid(in trail, lit)
+        || at(in trail.values, wrapping_sub(lit / LITERAL_RADIX, 1)) != UNASSIGNED
+    {
+        return false;
+    }
+    trail.limits.push(trail.literals.len());
+    append(inout trail, lit, 0);
+    true
+}
+
+// Repeated consistent implications are no-ops; conflicting or malformed
+// inputs fail without modifying the trail. The caller must justify the
+// reason clause and eventually check any resulting proof independently.
+pub fn imply(inout trail: Trail, lit: u64, clause: u64) -> bool {
+    if !valid(in trail, lit) {
+        return false;
+    }
+    let encoded = match checked_add_u64(clause, 1) {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    let assigned = at(in trail.values, wrapping_sub(lit / LITERAL_RADIX, 1));
+    let wanted = if lit % LITERAL_RADIX == 0 {
+        TRUE
+    } else {
+        FALSE
+    };
+    if assigned != UNASSIGNED {
+        return assigned == wanted;
+    }
+    append(inout trail, lit, encoded);
+    true
+}
+
+// Keep root facts and assignments through `target`, discarding later levels.
+// Invalid targets fail without modifying the trail.
+pub fn backtrack(inout trail: Trail, target: u64) -> bool {
+    if target > trail.limits.len() {
+        return false;
+    }
+    if target == trail.limits.len() {
+        return true;
+    }
+    let keep = at(in trail.limits, target);
+    for i in keep..trail.literals.len() {
+        let variable = wrapping_sub(at(in trail.literals, i) / LITERAL_RADIX, 1);
+        let ok = trail.values.try_set(variable, UNASSIGNED);
+    }
+    trail.literals.truncate(keep);
+    trail.reasons.truncate(keep);
+    trail.levels.truncate(keep);
+    trail.limits.truncate(target);
+    true
+}
+
+test {
+    fn test_decisions_implications_and_backtracking() -> bool {
+        let mut trail = match new(3) {
+            Option::Some(t) => t,
+            Option::None => return false
+        };
+        if !imply(inout trail, 2, 0) || !decide(inout trail, 5) || !imply(inout trail, 6, 4) {
+            return false;
+        }
+        if level(in trail) != 1
+            || len(in trail) != 3
+            || reason(in trail, 2) != Option::Some(4)
+            || assignment_level(in trail, 0) != Option::Some(0)
+            || assignment_level(in trail, 2) != Option::Some(1)
+        {
+            return false;
+        }
+        if !backtrack(inout trail, 0) {
+            return false;
+        }
+        value(in trail, 1) == Option::Some(true)
+            && value(in trail, 2) == Option::None
+            && value(in trail, 3) == Option::None
+            && len(in trail) == 1
+            && level(in trail) == 0
+    }
+
+    fn test_conflict_and_invalid_operations_preserve_state() -> bool {
+        let mut trail = match new(2) {
+            Option::Some(t) => t,
+            Option::None => return false
+        };
+        if !decide(inout trail, 2) || !imply(inout trail, 2, 0) {
+            return false;
+        }
+        if imply(inout trail, 3, 0)
+            || decide(inout trail, 2)
+            || decide(inout trail, 6)
+            || backtrack(inout trail, 2)
+        {
+            return false;
+        }
+        len(in trail) == 1
+            && level(in trail) == 1
+            && value(in trail, 1) == Option::Some(true)
+            && reason(in trail, 0) == Option::None
+    }
+
+    fn test_multiple_levels_and_reassignment() -> bool {
+        let mut trail = match new(2) {
+            Option::Some(t) => t,
+            Option::None => return false
+        };
+        if !decide(inout trail, 2) || !decide(inout trail, 4) || !backtrack(inout trail, 1) {
+            return false;
+        }
+        if value(in trail, 1) != Option::Some(true) || value(in trail, 2) != Option::None {
+            return false;
+        }
+        if !decide(inout trail, 5) || !backtrack(inout trail, 0) {
+            return false;
+        }
+        len(in trail) == 0
+            && level(in trail) == 0
+            && value(in trail, 1) == Option::None
+            && value(in trail, 2) == Option::None
+    }
+}
