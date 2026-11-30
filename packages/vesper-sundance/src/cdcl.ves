@@ -2,7 +2,7 @@
 // SAT models and complete UNSAT proof streams are checked by @vesper/cert.
 // Theory combination and quantifiers are not implemented here.
 use @vesper/cert::{check_model, check_refutation};
-use self::dpll::{search as validate, INVALID as INVALID_INPUT, LITERAL_RADIX, FIRST_LITERAL};
+use self::dpll::{valid_formula, LITERAL_RADIX, FIRST_LITERAL};
 use self::enumerate::Proof;
 use self::cdcl_watch::Watches;
 use self::trail::{Trail, new, level, value, decide, backtrack};
@@ -64,7 +64,9 @@ pub fn begin(
     in input_offsets: ChunkSeq[u64],
     variables: u64
 ) -> Option[Session] {
-    if validate(in input, in input_offsets, variables, 0).status == INVALID_INPUT {
+    if variables > self::trail::MAX_WATCHED_VARIABLES
+        || !valid_formula(in input, in input_offsets, variables)
+    {
         return Option::None;
     }
     let mut trail = match new(variables) {
@@ -236,9 +238,9 @@ pub fn solve(inout session: Session, budget: u64) -> Result {
             let conflict = propagated.conflict.unwrap_or(0);
             if level(in session.trail) == 0 {
                 let final_clause = ChunkSeq::new[u64]();
-                let hints = match rup_hints(
-                    in session.literals,
-                    in session.offsets,
+                let hints = match root_hints(
+                    in session,
+                    conflict,
                     in final_clause,
                     inout remaining
                 ) {
@@ -341,6 +343,39 @@ pub fn solve(inout session: Session, budget: u64) -> Result {
             return empty(UNKNOWN);
         }
     }
+}
+
+// At level zero each trail entry was forced by a clause already unit at
+// that prefix. Replay those reasons in assignment order, followed by the
+// conflicting clause. This avoids rescanning the gate database per wire.
+fn root_hints(
+    in session: Session,
+    conflict: u64,
+    in empty_clause: ChunkSeq[u64],
+    inout remaining: u64
+) -> Option[ChunkSeq[u64]] {
+    let count = self::trail::len(in session.trail);
+    let cost = wrapping_add(count, 1);
+    if remaining >= cost {
+        let mut hints = ChunkSeq::new[u64]();
+        for i in 0..count {
+            match self::trail::reason(in session.trail, i) {
+                Option::Some(clause) => hints.push(clause),
+                Option::None => break,
+            }
+        }
+        remaining = wrapping_sub(remaining, cost);
+        hints.push(conflict);
+        if @vesper/cert::check_rup(
+            in session.literals,
+            in session.offsets,
+            in empty_clause,
+            in hints
+        ) {
+            return Option::Some(hints);
+        }
+    }
+    rup_hints(in session.literals, in session.offsets, in empty_clause, inout remaining)
 }
 
 test {

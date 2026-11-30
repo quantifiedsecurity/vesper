@@ -7,6 +7,9 @@ const MAX_WIDTH: u64 = 64;
 pub const BIT_AND: u64 = 0;
 pub const BIT_OR: u64 = 1;
 pub const BIT_XOR: u64 = 2;
+const SMALL_INPUT_LIMIT: u64 = 8;
+const TABLE_LANES: u64 = 64;
+const ALL_LANES: u64 = 18446744073709551615;
 
 fn at(in xs: ChunkSeq[u64], i: u64) -> u64 {
     xs.try_get(i).unwrap_or(0)
@@ -19,6 +22,16 @@ fn negate(lit: u64) -> u64 {
     }
 }
 
+// A topologically ordered gate cannot precede either operand.
+pub fn first_consumer(inputs: u64, a: u64, b: u64) -> u64 {
+    let newest = (if a > b { a } else { b }) / 2;
+    if newest > inputs {
+        wrapping_sub(newest, inputs)
+    } else {
+        0
+    }
+}
+
 // Returns zero if no matching gate exists. Either input order is accepted;
 // idempotent AND may be represented directly by its input.
 fn and_gate(inputs: u64, in left: ChunkSeq[u64], in right: ChunkSeq[u64], a: u64, b: u64) -> u64 {
@@ -28,7 +41,7 @@ fn and_gate(inputs: u64, in left: ChunkSeq[u64], in right: ChunkSeq[u64], a: u64
     if a == b {
         return a;
     }
-    for i in 0..left.len() {
+    for i in first_consumer(inputs, a, b)..left.len() {
         let l = at(in left, i);
         let r = at(in right, i);
         if (l == a && r == b) || (l == b && r == a) {
@@ -263,4 +276,311 @@ pub fn check_equal(
         }
     }
     negate(different) == output
+}
+
+// A complementary pair at the first AND gate supplies a checked constant.
+pub fn false_wire(inputs: u64, in left: ChunkSeq[u64], in right: ChunkSeq[u64]) -> Option[u64] {
+    if left.len() == 0 || (at(in left, 0) ^ 1) != at(in right, 0) {
+        return Option::None;
+    }
+    Option::Some(wrapping_mul(wrapping_add(inputs, 1), self::quantified::LITERAL_RADIX))
+}
+fn table_wire(in values: ChunkSeq[u64], literal: u64) -> Option[u64] {
+    if literal < 2 {
+        return Option::None;
+    }
+    match values.try_get(literal / 2) {
+        Option::Some(v) => Option::Some(if literal & 1 == 0 { v } else { v ^ ALL_LANES }),
+        Option::None => Option::None,
+    }
+}
+// Prove a constant-root rewrite by evaluating every possible assignment.
+// Each u64 evaluates 64 assignments in parallel. Small tables repeat lanes.
+pub fn small_constant(
+    inputs: u64,
+    in left: ChunkSeq[u64],
+    in right: ChunkSeq[u64],
+    root: u64,
+    budget: u64
+) -> Option[u64] {
+    if inputs == 0 || inputs > SMALL_INPUT_LIMIT || left.len() != right.len() {
+        return Option::None;
+    }
+    let zero = match false_wire(inputs, in left, in right) {
+        Option::Some(v) => v,
+        Option::None => return Option::None,
+    };
+    let assignments = wrapping_shl_u64(1, wrapping_u32(inputs));
+    let blocks = wrapping_add(assignments, wrapping_sub(TABLE_LANES, 1)) / TABLE_LANES;
+    if left.len() > MAX_GATES || wrapping_mul(left.len(), blocks) > budget {
+        return Option::None;
+    }
+    let mut ever: u64 = 0;
+    let mut always = ALL_LANES;
+    for block in 0..blocks {
+        let mut values = ChunkSeq::new[u64]();
+        values.push(0);
+        for input in 0..inputs {
+            let mut bits: u64 = 0;
+            for lane in 0..TABLE_LANES {
+                let assignment = wrapping_add(wrapping_mul(block, TABLE_LANES), lane);
+                let value = wrapping_shr_u64(assignment, wrapping_u32(input)) & 1;
+                bits = bits | wrapping_shl_u64(value, wrapping_u32(lane));
+            }
+            values.push(bits);
+        }
+        for i in 0..left.len() {
+            let a = match table_wire(in values, at(in left, i)) {
+                Option::Some(v) => v,
+                Option::None => return Option::None,
+            };
+            let b = match table_wire(in values, at(in right, i)) {
+                Option::Some(v) => v,
+                Option::None => return Option::None,
+            };
+            values.push(a & b);
+        }
+        let output = match table_wire(in values, root) {
+            Option::Some(v) => v,
+            Option::None => return Option::None,
+        };
+        ever = ever | output;
+        always = always & output;
+        if ever != 0 && always != ALL_LANES {
+            return Option::None;
+        }
+    }
+    Option::Some(if ever == 0 { zero } else { negate(zero) })
+}
+// Dividing an unsigned word by exactly 2^k drops k low bits.
+pub fn power_two_quotient(
+    inputs: u64,
+    in left: ChunkSeq[u64],
+    in right: ChunkSeq[u64],
+    in numerator: ChunkSeq[u64],
+    in divisor: ChunkSeq[u64]
+) -> Option[ChunkSeq[u64]] {
+    if !valid_words(inputs, in left, in right, in numerator, in divisor, in numerator) {
+        return Option::None;
+    }
+    let zero = match false_wire(inputs, in left, in right) {
+        Option::Some(v) => v,
+        Option::None => return Option::None,
+    };
+    let width = numerator.len();
+    let mut shift = width;
+    for i in 0..width {
+        let wire = at(in divisor, i);
+        if wire != zero {
+            if wire != negate(zero) || shift != width {
+                return Option::None;
+            }
+            shift = i;
+        }
+    }
+    if shift == width {
+        return Option::None;
+    }
+    let mut output = ChunkSeq::new[u64]();
+    for i in 0..width {
+        let bit = wrapping_add(i, shift);
+        output.push(
+            if bit < width {
+                at(in numerator, bit)
+            } else {
+                zero
+            }
+        );
+    }
+    Option::Some(output)
+}
+pub fn reflexive_predicate(
+    inputs: u64,
+    in left: ChunkSeq[u64],
+    in right: ChunkSeq[u64],
+    in a: ChunkSeq[u64],
+    in b: ChunkSeq[u64],
+    less: bool
+) -> Option[u64] {
+    if !valid_words(inputs, in left, in right, in a, in b, in a) {
+        return Option::None;
+    }
+    for i in 0..a.len() {
+        if at(in a, i) != at(in b, i) {
+            return Option::None;
+        }
+    }
+    match false_wire(inputs, in left, in right) {
+        Option::Some(z) => Option::Some(if less { z } else { negate(z) }),
+        Option::None => Option::None,
+    }
+}
+pub struct BoundaryTest {
+    pub choose_left: bool,
+    pub endpoint: u64,
+    pub inverted: bool,
+}
+fn uniform(in bits: ChunkSeq[u64], wire: u64) -> bool {
+    for bit in bits {
+        if bit != wire {
+            return false;
+        }
+    }
+    true
+}
+fn complemented(in bits: ChunkSeq[u64]) -> ChunkSeq[u64] {
+    let mut flipped = ChunkSeq::new[u64]();
+    for bit in bits {
+        flipped.push(negate(bit));
+    }
+    flipped
+}
+// A nonempty unsigned word increases under +1 except at MAX, and decreases
+// under -1 except at zero. Recognize the actual adder before using either law.
+pub fn order_boundary(
+    inputs: u64,
+    in left: ChunkSeq[u64],
+    in right: ChunkSeq[u64],
+    in a: ChunkSeq[u64],
+    in b: ChunkSeq[u64]
+) -> Option[BoundaryTest] {
+    if !valid_words(inputs, in left, in right, in a, in b, in a) {
+        return Option::None;
+    }
+    let zero = match false_wire(inputs, in left, in right) {
+        Option::Some(v) => v,
+        Option::None => return Option::None,
+    };
+    let one = negate(zero);
+    if uniform(in b, one) {
+        return Option::Some(BoundaryTest { choose_left: true, endpoint: one, inverted: true });
+    }
+    if uniform(in a, zero) {
+        return Option::Some(BoundaryTest { choose_left: false, endpoint: zero, inverted: true });
+    }
+    let mut unit = ChunkSeq::new[u64]();
+    unit.push(one);
+    unit.resize(a.len(), zero);
+    if check_add(inputs, in left, in right, in b, in unit, in a) {
+        return Option::Some(BoundaryTest { choose_left: false, endpoint: one, inverted: false });
+    }
+    if check_add(inputs, in left, in right, in a, in unit, in b) {
+        return Option::Some(BoundaryTest { choose_left: true, endpoint: one, inverted: true });
+    }
+    let inverse_a = complemented(in a);
+    let inverse_b = complemented(in b);
+    if check_add(inputs, in left, in right, in inverse_b, in unit, in inverse_a) {
+        return Option::Some(BoundaryTest { choose_left: false, endpoint: zero, inverted: true });
+    }
+    if check_add(inputs, in left, in right, in inverse_a, in unit, in inverse_b) {
+        return Option::Some(BoundaryTest { choose_left: true, endpoint: zero, inverted: false });
+    }
+    Option::None
+}
+// Return existing wires only when the Boolean identity holds at every bit.
+pub fn rewrite_bitwise(
+    inputs: u64,
+    in left: ChunkSeq[u64],
+    in right: ChunkSeq[u64],
+    in a: ChunkSeq[u64],
+    in b: ChunkSeq[u64],
+    op: u64
+) -> Option[ChunkSeq[u64]] {
+    if !valid_words(inputs, in left, in right, in a, in b, in a) {
+        return Option::None;
+    }
+    let z = match false_wire(inputs, in left, in right) {
+        Option::Some(v) => v,
+        Option::None => return Option::None,
+    };
+    let mut bits = ChunkSeq::new[u64]();
+    for i in 0..a.len() {
+        let x = at(in a, i);
+        let y = at(in b, i);
+        if x == y && (op == BIT_AND || op == BIT_OR) {
+            bits.push(x);
+        } else if x == y && op == BIT_XOR {
+            bits.push(z);
+        } else if x == z || y == z {
+            if op == BIT_AND {
+                bits.push(z);
+            } else if op == BIT_OR || op == BIT_XOR {
+                bits.push(if x == z { y } else { x });
+            } else {
+                return Option::None;
+            }
+        } else {
+            return Option::None;
+        }
+    }
+    Option::Some(bits)
+}
+
+test {
+    fn test_small_table_rewrites_cover_every_input_block() -> bool {
+        let mut left = ChunkSeq::new[u64]();
+        let mut right = ChunkSeq::new[u64]();
+        left.push(2);
+        right.push(3);
+        // Signal 20 is true only in the final block of 64 assignments.
+        left.push(14);
+        right.push(16);
+        if small_constant(8, in left, in right, 20, 100) != Option::None
+            || small_constant(8, in left, in right, 18, 100) != Option::Some(18)
+            || small_constant(8, in left, in right, 19, 100) != Option::Some(19)
+        {
+            return false;
+        }
+        let changed = right.try_set(1, 20);
+        small_constant(8, in left, in right, 18, 100) == Option::None
+    }
+    fn test_constant_quotient_requires_single_literal_one() -> bool {
+        let mut left = ChunkSeq::new[u64]();
+        let mut right = ChunkSeq::new[u64]();
+        left.push(2);
+        right.push(3);
+        let mut word = ChunkSeq::new[u64]();
+        word.push(2);
+        word.push(3);
+        let mut divisor = ChunkSeq::new[u64]();
+        divisor.push(4);
+        divisor.push(5);
+        match power_two_quotient(1, in left, in right, in word, in divisor) {
+            Option::Some(v) =>
+                if v.try_get(0) != Option::Some(3) || v.try_get(1) != Option::Some(4)
+            {
+                return false;
+            },
+            Option::None => return false,
+        }
+        for bit in [2u64, 3u64, 5u64] {
+            let set = divisor.try_set(0, bit);
+            if power_two_quotient(1, in left, in right, in word, in divisor) != Option::None {
+                return false;
+            }
+        }
+        let low = divisor.try_set(0, 4);
+        let high = divisor.try_set(1, 4);
+        power_two_quotient(1, in left, in right, in word, in divisor) == Option::None
+    }
+    fn test_rewrites_require_an_actual_false_wire() -> bool {
+        let mut left = ChunkSeq::new[u64]();
+        let mut right = ChunkSeq::new[u64]();
+        let mut word = ChunkSeq::new[u64]();
+        left.push(2);
+        right.push(3);
+        word.push(2);
+        if reflexive_predicate(1, in left, in right, in word, in word, false) != Option::Some(5) {
+            return false;
+        }
+        match rewrite_bitwise(1, in left, in right, in word, in word, BIT_XOR) {
+            Option::Some(bits) => if bits.try_get(0) != Option::Some(4) {
+                return false;
+            },
+            Option::None => return false,
+        }
+        let ok = right.try_set(0, 2);
+        reflexive_predicate(1, in left, in right, in word, in word, false) == Option::None
+            && rewrite_bitwise(1, in left, in right, in word, in word, BIT_XOR) == Option::None
+    }
 }

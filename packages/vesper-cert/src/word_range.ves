@@ -1,0 +1,184 @@
+use self::bitvec::{
+    check_add, check_unsigned_less, check_equal, order_boundary, reflexive_predicate,
+    power_two_quotient, false_wire
+};
+
+pub copy enum RangeOp {
+    Difference,
+    Quotient,
+    Sum,
+    UnsignedLess
+}
+pub struct Operation {
+    pub kind: RangeOp,
+    pub a: ChunkSeq[u64],
+    pub b: ChunkSeq[u64],
+    pub result: ChunkSeq[u64],
+}
+pub fn same(in a: ChunkSeq[u64], in b: ChunkSeq[u64]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if a.try_get(i) != b.try_get(i) {
+            return false;
+        }
+    }
+    true
+}
+fn invert(in a: ChunkSeq[u64]) -> ChunkSeq[u64] {
+    let mut bits = ChunkSeq::new[u64]();
+    for wire in a {
+        bits.push(wire ^ 1);
+    }
+    bits
+}
+pub fn checked_less(
+    inputs: u64,
+    in left: ChunkSeq[u64],
+    in right: ChunkSeq[u64],
+    in op: Operation
+) -> bool {
+    if op.kind != RangeOp::UnsignedLess || op.result.len() != 1 {
+        return false;
+    }
+    let out_wire = op.result.try_get(0).unwrap_or(0);
+    if check_unsigned_less(inputs, in left, in right, in op.a, in op.b, out_wire) {
+        return true;
+    }
+    let edge = match order_boundary(inputs, in left, in right, in op.a, in op.b) {
+        Option::Some(v) => v,
+        Option::None => return false,
+    };
+    let mut bound = ChunkSeq::new[u64]();
+    bound.resize(op.a.len(), edge.endpoint);
+    let equality = if edge.inverted {
+        out_wire ^ 1
+    } else {
+        out_wire
+    };
+    if edge.choose_left {
+        reflexive_predicate(inputs, in left, in right, in op.a, in bound, false)
+            == Option::Some(equality)
+            || check_equal(inputs, in left, in right, in op.a, in bound, equality)
+    } else {
+        reflexive_predicate(inputs, in left, in right, in op.b, in bound, false)
+            == Option::Some(equality)
+            || check_equal(inputs, in left, in right, in op.b, in bound, equality)
+    }
+}
+pub fn excludes_reverse(
+    inputs: u64,
+    in left: ChunkSeq[u64],
+    in right: ChunkSeq[u64],
+    in guard: Operation,
+    in goal: Operation
+) -> bool {
+    same(in guard.a, in goal.b)
+        && same(in guard.b, in goal.a)
+        && checked_less(inputs, in left, in right, in guard)
+        && checked_less(inputs, in left, in right, in goal)
+}
+// For unsigned x < hi, x + 1 is representable and x < x + 1 <= hi.
+pub fn successor_bound(
+    inputs: u64,
+    in left: ChunkSeq[u64],
+    in right: ChunkSeq[u64],
+    in guard: Operation,
+    in goal: Operation,
+    positive: bool
+) -> bool {
+    let next_on_right = if positive {
+        if !same(in goal.a, in guard.a) {
+            return false;
+        }
+        true
+    } else if same(in goal.b, in guard.a) {
+        false
+    } else if same(in goal.a, in guard.b) {
+        true
+    } else {
+        return false;
+    };
+    if !checked_less(inputs, in left, in right, in guard) {
+        return false;
+    }
+    let zero = match false_wire(inputs, in left, in right) {
+        Option::Some(v) => v,
+        Option::None => return false,
+    };
+    let mut unit = ChunkSeq::new[u64]();
+    unit.push(zero ^ 1);
+    unit.resize(guard.a.len(), zero);
+    let added = if next_on_right {
+        check_add(inputs, in left, in right, in guard.a, in unit, in goal.b)
+    } else {
+        check_add(inputs, in left, in right, in guard.a, in unit, in goal.a)
+    };
+    added && checked_less(inputs, in left, in right, in goal)
+}
+// Under lo < hi the modular difference represents the positive integer
+// hi-lo. For divisor >= 2 its unsigned quotient lies in [0,hi-lo). Adding
+// lo therefore cannot wrap and places the result in [lo,hi).
+pub fn interpolation(
+    inputs: u64,
+    in left: ChunkSeq[u64],
+    in right: ChunkSeq[u64],
+    in guard: Operation,
+    in comparison: Operation,
+    positive: bool,
+    in difference: Operation,
+    in quotient: Operation,
+    in sum: Operation
+) -> bool {
+    if difference.kind != RangeOp::Difference
+        || quotient.kind != RangeOp::Quotient
+        || sum.kind != RangeOp::Sum
+        || !same(in guard.a, in difference.b)
+        || !same(in guard.b, in difference.a)
+        || !same(in difference.result, in quotient.a)
+        || !((same(in sum.a, in guard.a) && same(in sum.b, in quotient.result))
+            || (same(in sum.b, in guard.a) && same(in sum.a, in quotient.result)))
+    {
+        return false;
+    }
+    let conclusion = if positive {
+        same(in comparison.a, in sum.result) && same(in comparison.b, in guard.b)
+    } else {
+        (same(in comparison.a, in sum.result) && same(in comparison.b, in guard.a))
+            || (same(in comparison.a, in guard.b) && same(in comparison.b, in sum.result))
+    };
+    if !conclusion
+        || !checked_less(inputs, in left, in right, in guard)
+        || !checked_less(inputs, in left, in right, in comparison)
+    {
+        return false;
+    }
+    let zero = match false_wire(inputs, in left, in right) {
+        Option::Some(v) => v,
+        Option::None => return false,
+    };
+    if quotient.b.try_get(0) != Option::Some(zero) {
+        return false;
+    }
+    let divided = match power_two_quotient(
+        inputs,
+        in left,
+        in right,
+        in quotient.a,
+        in quotient.b
+    ) {
+        Option::Some(v) => v,
+        Option::None => return false,
+    };
+    same(in divided, in quotient.result)
+        && check_add(
+            inputs,
+            in left,
+            in right,
+            in invert(in difference.a),
+            in difference.b,
+            in invert(in difference.result)
+        )
+        && check_add(inputs, in left, in right, in sum.a, in sum.b, in sum.result)
+}

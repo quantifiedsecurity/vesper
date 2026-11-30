@@ -39,7 +39,7 @@ const SPACE: u8 = 32;
 const CR: u8 = 13;
 const LF: u8 = 10;
 
-fn erase_span(inout bytes: ChunkSeq[u8], start: u64, end: u64) {
+pub fn erase_span(inout bytes: ChunkSeq[u8], start: u64, end: u64) {
     for i in start..end {
         let current = bytes.try_get(i).unwrap_or(SPACE);
         if current != CR && current != LF {
@@ -452,6 +452,15 @@ struct Contract {
 }
 
 pub fn signature(inout p: Parser, in src: Slice[u8], proof: bool, integer: bool) -> Option[String] {
+    typed_signature(inout p, in src, proof, integer, 0)
+}
+pub fn typed_signature(
+    inout p: Parser,
+    in src: Slice[u8],
+    proof: bool,
+    integer: bool,
+    width: u64
+) -> Option[String] {
     p.params.truncate(0);
     p.integer_domains.truncate(0);
     let public = take_word(inout p, in src, in "pub");
@@ -461,6 +470,8 @@ pub fn signature(inout p: Parser, in src: Slice[u8], proof: bool, integer: bool)
     if spells(in p, in src, in UNIVERSAL)
         || spells(in p, in src, in EXISTENTIAL)
         || spells(in p, in src, in PRE_STATE)
+        || spells(in p, in src, in self::word_contract::WRAPPING_ADD)
+        || spells(in p, in src, in self::word_contract::WRAPPING_SUB)
     {
         return Option::None;
     }
@@ -488,7 +499,7 @@ pub fn signature(inout p: Parser, in src: Slice[u8], proof: bool, integer: bool)
     if !take(inout p, k_l_paren()) {
         return Option::None;
     }
-    let max_params = if integer {
+    let max_params = if integer || width != 0 {
         wrapping_sub(MAX_COLUMNS, 1)
     } else {
         MAX_BOOLEAN_PARAMETERS
@@ -513,7 +524,9 @@ pub fn signature(inout p: Parser, in src: Slice[u8], proof: bool, integer: bool)
             if !take(inout p, k_colon()) {
                 return Option::None;
             }
-            let typed = if integer {
+            let typed = if width != 0 {
+                self::word_contract::take_type(inout p, in src, width)
+            } else if integer {
                 self::integer_contract::take_domain(inout p, in src)
             } else {
                 take_word(inout p, in src, in "bool")
@@ -533,10 +546,18 @@ pub fn signature(inout p: Parser, in src: Slice[u8], proof: bool, integer: bool)
         if take(inout p, k_arrow()) && !take_word(inout p, in src, in "Unit") {
             return Option::None;
         }
-    } else if !take(inout p, k_arrow()) || !take_word(inout p, in src, in "bool") {
+    } else if !take(inout p, k_arrow())
+        || !(
+            if width != 0 {
+                self::word_contract::take_type(inout p, in src, width)
+            } else {
+                take_word(inout p, in src, in "bool")
+            }
+        )
+    {
         return Option::None;
     }
-    if !integer {
+    if !integer && width == 0 {
         p.rows = shl(1, p.params.len());
         p.domain = wrapping_sub(shl(1, p.rows), 1);
     }
@@ -815,7 +836,19 @@ fn check_file(
         }
         if take_word(inout p, in src, in "@") {
             if take_word(inout p, in src, in "proof") {
-                let lemma_name = if self::integer_contract::has_integer(in p, in src) {
+                let width = self::word_contract::signature_width(in p, in src);
+                let lemma_name = if width != 0 {
+                    let (name, outcome) = self::word_contract::check(
+                        inout p,
+                        in src,
+                        width,
+                        budget
+                    );
+                    if outcome.status != VERIFIED {
+                        return outcome;
+                    }
+                    name
+                } else if self::integer_contract::has_integer(in p, in src) {
                     let (name, outcome) = self::integer_contract::check(inout p, in src, budget);
                     if outcome.status != VERIFIED {
                         return outcome;
@@ -884,6 +917,24 @@ fn check_file(
                 return unlocated(INVALID);
             }
             erase_span(inout erased, start, p.last_end);
+            continue;
+        }
+        let width = self::word_contract::signature_width(in p, in src);
+        if width != 0 {
+            let (function_name, report) = self::word_contract::verify(
+                inout p,
+                in src,
+                width,
+                budget,
+                false,
+                inout erased
+            );
+            if report.status != VERIFIED {
+                return report;
+            }
+            if all || same_name(in function_name.as_str(), in name) {
+                proved = true;
+            }
             continue;
         }
         let contract = match parse_contract(inout p, in src, false, evidence.enabled) {
@@ -1151,11 +1202,13 @@ pub fn has_contract(in bytes: Slice[u8]) -> bool {
                 && token_spells(in tokens, previous, in bytes, in "@")
                 && (token_spells(in tokens, i, in bytes, in "proof")
                     || token_spells(in tokens, i, in bytes, in "logic"));
-            let contract = earlier < tokens.kind.len()
-                && tokens.kind.try_get(earlier) == Option::Some(k_arrow())
-                && token_spells(in tokens, previous, in bytes, in "bool")
-                && (token_spells(in tokens, i, in bytes, in REQUIRES)
-                    || token_spells(in tokens, i, in bytes, in ENSURES));
+            let clause = token_spells(in tokens, i, in bytes, in REQUIRES)
+                || token_spells(in tokens, i, in bytes, in ENSURES);
+            let contract = clause
+                && ((earlier < tokens.kind.len()
+                    && tokens.kind.try_get(earlier) == Option::Some(k_arrow())
+                    && token_spells(in tokens, previous, in bytes, in "bool"))
+                    || self::word_contract::after_word_type(in tokens, in bytes, previous));
             if attribute || contract {
                 marked = true;
                 break;

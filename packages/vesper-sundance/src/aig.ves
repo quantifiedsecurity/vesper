@@ -1,6 +1,80 @@
 // Build an AIG's canonical Tseitin CNF and verify the result with @vesper/cert.
 // This operates on bit-level AND/inversion graphs, not word-level operators.
 use @vesper/cert::aig::check_encoding;
+use @vesper/cert::aig::{renamed, check_slice};
+use self::dpll::LITERAL_RADIX;
+
+pub struct Cone {
+    pub left: ChunkSeq[u64],
+    pub right: ChunkSeq[u64],
+    pub root: u64
+}
+pub fn cone(
+    inputs: u64,
+    in left: ChunkSeq[u64],
+    in right: ChunkSeq[u64],
+    root: u64
+) -> Option[Cone] {
+    if left.len() != right.len() {
+        return Option::None;
+    }
+    let mut needed = ChunkSeq::new[bool]();
+    needed.resize(left.len(), false);
+    let var = root / LITERAL_RADIX;
+    if var > inputs && !needed.try_set(wrapping_sub(wrapping_sub(var, inputs), 1), true) {
+        return Option::None;
+    }
+    let mut i = left.len();
+    while i != 0 {
+        i = wrapping_sub(i, 1);
+        if needed.try_get(i).unwrap_or(false) {
+            let a = left.try_get(i).unwrap_or(0) / LITERAL_RADIX;
+            let b = right.try_get(i).unwrap_or(0) / LITERAL_RADIX;
+            if a > inputs && !needed.try_set(wrapping_sub(wrapping_sub(a, inputs), 1), true) {
+                return Option::None;
+            }
+            if b > inputs && !needed.try_set(wrapping_sub(wrapping_sub(b, inputs), 1), true) {
+                return Option::None;
+            }
+        }
+    }
+    let mut mapping = ChunkSeq::new[u64]();
+    let mut result = Cone { left: ChunkSeq::new[u64](), right: ChunkSeq::new[u64](), root: 0 };
+    for k in 0..left.len() {
+        if needed.try_get(k).unwrap_or(false) {
+            let a = match renamed(inputs, in mapping, left.try_get(k).unwrap_or(0)) {
+                Option::Some(v) => v,
+                Option::None => return Option::None,
+            };
+            let b = match renamed(inputs, in mapping, right.try_get(k).unwrap_or(0)) {
+                Option::Some(v) => v,
+                Option::None => return Option::None,
+            };
+            result.left.push(a);
+            result.right.push(b);
+            mapping.push(wrapping_add(inputs, result.left.len()));
+        } else {
+            mapping.push(0);
+        }
+    }
+    result.root = match renamed(inputs, in mapping, root) {
+        Option::Some(v) => v,
+        Option::None => return Option::None,
+    };
+    if !check_slice(
+        inputs,
+        in left,
+        in right,
+        root,
+        in mapping,
+        in result.left,
+        in result.right,
+        result.root
+    ) {
+        return Option::None;
+    }
+    Option::Some(result)
+}
 
 pub struct Cnf {
     pub literals: ChunkSeq[u64],
@@ -59,6 +133,33 @@ pub fn encode(
 }
 
 test {
+    fn test_root_cone_drops_unrelated_gates_and_preserves_inversion() -> bool {
+        let mut left = ChunkSeq::new[u64]();
+        let mut right = ChunkSeq::new[u64]();
+        left.push(2);
+        right.push(3);
+        left.push(2);
+        right.push(4);
+        left.push(9);
+        right.push(4);
+        let sliced = match cone(2, in left, in right, 11) {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
+        if sliced.root != 9 || sliced.left.len() != 2 || sliced.left.try_get(1) != Option::Some(7) {
+            return false;
+        }
+        let mut map = ChunkSeq::new[u64]();
+        map.push(0);
+        map.push(3);
+        map.push(4);
+        let flipped = sliced.root ^ 1;
+        if check_slice(2, in left, in right, 11, in map, in sliced.left, in sliced.right, flipped) {
+            return false;
+        }
+        let lost = map.try_set(1, 0);
+        !check_slice(2, in left, in right, 11, in map, in sliced.left, in sliced.right, sliced.root)
+    }
     use self::refute::prove;
     use @vesper/cert::check_refutation;
     fn test_and_implies_operand() -> bool {

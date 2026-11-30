@@ -1,0 +1,214 @@
+use self::bitvec::{Builder, unsigned_less, GATE_ALLOWANCE_PER_BIT};
+use @vesper/cert::word_range::{
+    RangeOp, Operation, same, excludes_reverse, successor_bound, interpolation
+};
+const MAX_OPERATIONS: u64 = 128;
+fn copied(in bits: ChunkSeq[u64]) -> ChunkSeq[u64] {
+    let mut bits_copy = ChunkSeq::new[u64]();
+    bits_copy.extend(in bits.as_slice());
+    bits_copy
+}
+pub fn record(
+    inout g: Builder,
+    kind: RangeOp,
+    in a: ChunkSeq[u64],
+    in b: ChunkSeq[u64],
+    in output: ChunkSeq[u64]
+) {
+    if g.operations.len() < MAX_OPERATIONS {
+        g.operations.push(Operation {
+            kind: kind,
+            a: copied(in a),
+            b: copied(in b),
+            result: copied(in output)
+        });
+    }
+}
+fn consequence(
+    in g: Builder,
+    in guard: Operation,
+    in goal: Operation,
+    positive: bool,
+    inout remaining: u64
+) -> bool {
+    if !positive && excludes_reverse(g.inputs, in g.left, in g.right, in guard, in goal) {
+        return true;
+    }
+    if successor_bound(g.inputs, in g.left, in g.right, in guard, in goal, positive) {
+        return true;
+    }
+    for diff in g.operations {
+        if remaining == 0 {
+            return false;
+        }
+        remaining = wrapping_sub(remaining, 1);
+        if diff.kind != RangeOp::Difference
+            || !same(in guard.a, in diff.b)
+            || !same(in guard.b, in diff.a)
+        {
+            continue;
+        }
+        for div in g.operations {
+            if remaining == 0 {
+                return false;
+            }
+            remaining = wrapping_sub(remaining, 1);
+            if div.kind != RangeOp::Quotient || !same(in diff.result, in div.a) {
+                continue;
+            }
+            for sum in g.operations {
+                if remaining == 0 {
+                    return false;
+                }
+                remaining = wrapping_sub(remaining, 1);
+                if sum.kind == RangeOp::Sum
+                    && interpolation(
+                        g.inputs,
+                        in g.left,
+                        in g.right,
+                        in guard,
+                        in goal,
+                        positive,
+                        in diff,
+                        in div,
+                        in sum
+                    )
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+pub fn implied(in g: Builder, in requirements: ChunkSeq[u64], goal: u64, budget: u64) -> bool {
+    let mut remaining = budget;
+    for compared in g.operations {
+        if compared.kind != RangeOp::UnsignedLess {
+            continue;
+        }
+        let wire = compared.result.try_get(0).unwrap_or(0);
+        if wire != goal && (wire ^ 1) != goal {
+            continue;
+        }
+        for guard in g.operations {
+            if guard.kind != RangeOp::UnsignedLess {
+                continue;
+            }
+            let premise = guard.result.try_get(0).unwrap_or(0);
+            for required in requirements {
+                if remaining == 0 {
+                    return false;
+                }
+                if premise == required
+                    && consequence(in g, in guard, in compared, wire == goal, inout remaining)
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+struct Intermediate {
+    mid: ChunkSeq[u64],
+    hi: ChunkSeq[u64]
+}
+// An intermediate sum feeding a second sum can need a comparison never
+// written in the source. Candidate selection is purely heuristic. Only the
+// checker may discharge that comparison under an original requirement.
+fn upper_candidate(
+    in g: Builder,
+    guard: u64,
+    index: u64,
+    in requirements: ChunkSeq[u64]
+) -> Option[Intermediate] {
+    match g.operations.try_get(guard) {
+        Option::Some(premise) => match g.operations.try_get(index) {
+            Option::Some(sum) => upper_pair(in g, in premise, in sum, in requirements),
+            Option::None => Option::None,
+        },
+        Option::None => Option::None,
+    }
+}
+fn upper_pair(
+    in g: Builder,
+    in premise: Operation,
+    in sum: Operation,
+    in requirements: ChunkSeq[u64]
+) -> Option[Intermediate] {
+    if premise.kind != RangeOp::UnsignedLess {
+        return Option::None;
+    }
+    let mut required = false;
+    for wire in requirements {
+        if premise.result.try_get(0) == Option::Some(wire) {
+            required = true;
+            break;
+        }
+    }
+    if !required {
+        return Option::None;
+    }
+    if sum.kind != RangeOp::Sum || !(same(in sum.a, in premise.a) || same(in sum.b, in premise.a)) {
+        return Option::None;
+    }
+    for next in g.operations {
+        if next.kind == RangeOp::Sum
+            && (same(in sum.result, in next.a) || same(in sum.result, in next.b))
+        {
+            return Option::Some(Intermediate {
+                mid: copied(in sum.result),
+                hi: copied(in premise.b)
+            });
+        }
+    }
+    Option::None
+}
+pub fn derive_bounds(
+    inout g: Builder,
+    inout requirements: ChunkSeq[u64],
+    budget: u64,
+    gate_limit: u64
+) {
+    let count = g.operations.len();
+    let mut remaining = budget;
+    for guard in 0..count {
+        for index in 0..count {
+            if remaining == 0
+                || g.left.len() >= gate_limit
+                || g.operations.len() >= MAX_OPERATIONS
+            {
+                return;
+            }
+            remaining = wrapping_sub(remaining, 1);
+            let pair = match upper_candidate(in g, guard, index, in requirements) {
+                Option::Some(v) => v,
+                Option::None => continue,
+            };
+            if pair.mid.len() > wrapping_sub(gate_limit, g.left.len()) / GATE_ALLOWANCE_PER_BIT {
+                continue;
+            }
+            let high = match unsigned_less(inout g, in pair.mid, in pair.hi) {
+                Option::Some(wire) => wire,
+                Option::None => continue,
+            };
+            let mut out_bit = ChunkSeq::new[u64]();
+            out_bit.push(high);
+            record(inout g, RangeOp::UnsignedLess, in pair.mid, in pair.hi, in out_bit);
+            let last = wrapping_sub(g.operations.len(), 1);
+            match g.operations.try_get(guard) {
+                Option::Some(premise) => match g.operations.try_get(last) {
+                    Option::Some(goal) =>
+                        if consequence(in g, in premise, in goal, true, inout remaining)
+                    {
+                        requirements.push(high);
+                    },
+                    Option::None => {},
+                },
+                Option::None => {},
+            }
+        }
+    }
+}

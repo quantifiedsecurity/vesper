@@ -1,0 +1,501 @@
+// Interpret the immutable word instructions of a checked, isolated function.
+// Each SSA entry holds a little-endian word of checked Boolean circuit wires.
+use @vesper/place-ir::{Op, Lit, Pat, Tag, Term};
+use @vesper/check-data::types::{TyKind, TyPass};
+use @vesper/place-ir-lower::lower::L;
+use @vesper/sundance::bitvec::Builder;
+use @vesper/sundance::word_proof::{combine, Operator, input_bit, opposite, predicate, conjunction};
+use self::{PARAMETER_WORDS, PARAM_PASS_OFFSET, PARAM_PROJECTIONS_OFFSET, PARAM_TYPE_OFFSET};
+use self::word_contract::{type_width, Goal, MAX_SOURCE_GATES, WRAPPING_ADD, WRAPPING_SUB};
+
+const CHECKED_ADD: Str = "+";
+const CHECKED_SUB: Str = "-";
+const DIVIDE: Str = "/";
+const LESS: Str = "<";
+const AT_LEAST: Str = ">=";
+const GREATER: Str = ">";
+const AT_MOST: Str = "<=";
+const UNEQUAL: Str = "!=";
+const EQUAL: Str = "==";
+
+const READ_WORDS: u64 = 4;
+const BIND_WORDS: u64 = 5;
+const BIND_NAME: u64 = 4;
+const BIND_START: u64 = 2;
+const ASSIGN: Str = "=";
+const WRITE_WORDS: u64 = 3;
+const BINARY_WORDS: u64 = 3;
+const LITERAL_WORDS: u64 = 3;
+const RIGHT_OPERAND: u64 = 2;
+const READ_MODE: u64 = 2;
+const READ_PROJECTIONS: u64 = 3;
+const HIGH_WORD: u64 = 2;
+const MAX_BODY_INSTRUCTIONS: u64 = 256;
+const MAX_BLOCK_VISITS: u64 = 64;
+const HEADER_WORDS: u64 = 4;
+const INCOMING_WORDS: u64 = 2;
+const BRANCH_WORDS: u64 = 3;
+const NO_TARGET: u64 = 2;
+const JUMP_PREFIX: u64 = 2;
+struct State {
+    mutable_bindings: ChunkSeq[u64],
+    writable: ChunkSeq[bool],
+    roots: ChunkSeq[u64],
+    slots: ChunkSeq[ChunkSeq[u64]],
+    keys: ChunkSeq[u64],
+    words: ChunkSeq[ChunkSeq[u64]],
+    width: u64,
+    falsity: u64,
+    base: u64,
+    overflow_effect: bool,
+    visits: u64
+}
+fn typed_width(in l: L, ty: u64) -> u64 {
+    if ty >= l.ctx.types.nodes.len() {
+        return 0;
+    }
+    let node = l.ctx.types.node(wrapping_u32(ty));
+    if node.kind != TyKind::Named || node.n != 0 {
+        return 0;
+    }
+    type_width(in l.ctx.names, node.name)
+}
+fn ssa(
+    in keys: ChunkSeq[u64],
+    in words: ChunkSeq[ChunkSeq[u64]],
+    key: u64
+) -> Option[ChunkSeq[u64]] {
+    let mut i = keys.len();
+    while i > 0 {
+        i = wrapping_sub(i, 1);
+        if keys.try_get(i) == Option::Some(key) {
+            match words.try_get(i) {
+                Option::Some(v) => {
+                    let mut bits = ChunkSeq::new[u64]();
+                    bits.extend(in v.as_slice());
+                    return Option::Some(bits);
+                },
+                Option::None => return Option::None,
+            }
+        }
+    }
+    Option::None
+}
+pub fn result_word(
+    in l: L,
+    in name: Str,
+    arity: u64,
+    width: u64,
+    falsity: u64,
+    inout g: Builder,
+    base: u64,
+    overflow_effect: bool,
+    sink mutable_bindings: ChunkSeq[u64],
+    inout safety: ChunkSeq[Goal]
+) -> Option[ChunkSeq[u64]] {
+    if l.program.fn_count() != 1 {
+        return Option::None;
+    }
+    let f = l.program.function(0);
+    if !l.ctx.names.spells(f.name, in name.as_bytes())
+        || f.bc == 0
+        || f.bc > MAX_BLOCK_VISITS
+        || !l.program.trailer_plain(f)
+        || f.hn < wrapping_add(1, wrapping_mul(arity, PARAMETER_WORDS))
+        || l.program.op(f.ha) != arity
+    {
+        return Option::None;
+    }
+    let mut roots = ChunkSeq::new[u64]();
+    let mut slots = ChunkSeq::new[ChunkSeq[u64]]();
+    for i in 0..arity {
+        let at = wrapping_add(wrapping_add(f.ha, 1), wrapping_mul(i, PARAMETER_WORDS));
+        if l.program.tag(at) != Tag::Name
+            || l.program.op(wrapping_add(at, PARAM_PASS_OFFSET)) != TyPass::In
+            || l.program.op(wrapping_add(at, PARAM_PROJECTIONS_OFFSET)) != 0
+            || typed_width(in l, l.program.op(wrapping_add(at, PARAM_TYPE_OFFSET))) != width
+        {
+            return Option::None;
+        }
+        roots.push(l.program.op(at));
+        let mut argument = ChunkSeq::new[u64]();
+        for b in 0..width {
+            argument.push(input_bit(wrapping_add(wrapping_mul(i, width), b)));
+        }
+        slots.push(sink argument);
+    }
+    let mut writable = ChunkSeq::new[bool]();
+    writable.resize(arity, false);
+    let mut state = State {
+        mutable_bindings: mutable_bindings,
+        writable: writable,
+        roots: roots,
+        slots: slots,
+        keys: ChunkSeq::new[u64](),
+        words: ChunkSeq::new[ChunkSeq[u64]](),
+        width: width,
+        falsity: falsity,
+        base: base,
+        overflow_effect: overflow_effect,
+        visits: 0
+    };
+    path(in l, inout state, inout g, inout safety, 0, opposite(falsity))
+}
+fn path(
+    in l: L,
+    inout state: State,
+    inout g: Builder,
+    inout safety: ChunkSeq[Goal],
+    id: u64,
+    enabled: u64
+) -> Option[ChunkSeq[u64]] {
+    let f = l.program.function(0);
+    if id >= f.bc || state.visits >= MAX_BLOCK_VISITS {
+        return Option::None;
+    }
+    state.visits = wrapping_add(state.visits, 1);
+    let block = l.program.block(wrapping_add(f.b0, id));
+    if block.ic > MAX_BODY_INSTRUCTIONS {
+        return Option::None;
+    }
+    for i in block.i0..wrapping_add(block.i0, block.ic) {
+        let inst = l.program.inst(i);
+        let binary = inst.op == Op::Binary
+            && inst.n == BINARY_WORDS
+            && l.program.tag(inst.a) == Tag::Name;
+        let symbol = wrapping_u32(l.program.op(inst.a));
+        let adding = binary && l.ctx.names.spells(symbol, in CHECKED_ADD.as_bytes());
+        let subtracting = binary && l.ctx.names.spells(symbol, in CHECKED_SUB.as_bytes());
+        let checked = adding || subtracting;
+        let dividing = binary && l.ctx.names.spells(symbol, in DIVIDE.as_bytes());
+        if (checked && !state.overflow_effect)
+            || (inst.fallible != 0 && !checked && !dividing)
+            || (inst.has_token != 0
+                && !checked
+                && !dividing
+                && inst.op != Op::Bind
+                && inst.op != Op::Write
+                && !(inst.op == Op::Read && inst.has_token == 1 && inst.tin == inst.tout))
+            || g.left.len() > MAX_SOURCE_GATES
+        {
+            return Option::None;
+        }
+        let at = inst.a;
+        let first = wrapping_add(at, 1);
+        let mut bits = ChunkSeq::new[u64]();
+        if inst.op == Op::Unit && inst.n == 0 {
+            state.keys.push(widen_u64(inst.dest));
+            state.words.push(sink bits);
+            continue;
+        }
+        if inst.op == Op::Write {
+            let source = wrapping_add(at, RIGHT_OPERAND);
+            if inst.n != WRITE_WORDS
+                || l.program.tag(at) != Tag::Name
+                || l.program.tag(first) != Tag::Name
+                || l.program.tag(source) != Tag::Value
+                || !l.ctx.names.spells(wrapping_u32(l.program.op(first)), in ASSIGN.as_bytes())
+            {
+                return Option::None;
+            }
+            let root = l.program.op(at);
+            let mut writable = false;
+            for j in 0.. state.roots.len() {
+                if state.roots.try_get(j) == Option::Some(root) {
+                    writable = state.writable.try_get(j).unwrap_or(false);
+                    break;
+                }
+            }
+            if !writable {
+                return Option::None;
+            }
+            let value = match ssa(in state.keys, in state.words, l.program.op(source)) {
+                Option::Some(v) => v,
+                Option::None => return Option::None,
+            };
+            if value.len() != state.width {
+                return Option::None;
+            }
+            state.roots.push(root);
+            state.writable.push(true);
+            state.slots.push(sink value);
+            state.keys.push(widen_u64(inst.dest));
+            state.words.push(sink bits);
+            continue;
+        }
+        if inst.op == Op::Bind {
+            let slot = wrapping_add(at, BIND_NAME);
+            if inst.n != BIND_WORDS
+                || l.program.tag(at) != Tag::Value
+                || l.program.op(first) != Pat::Bind
+                || l.program.tag(slot) != Tag::Name
+            {
+                return Option::None;
+            }
+            let root = l.program.op(slot);
+            for previous in state.roots {
+                if previous == root {
+                    return Option::None;
+                }
+            }
+            let value = match ssa(in state.keys, in state.words, l.program.op(at)) {
+                Option::Some(v) => v,
+                Option::None => return Option::None,
+            };
+            state.roots.push(root);
+            let start = wrapping_add(state.base, l.program.op(wrapping_add(at, BIND_START)));
+            let mut writable = false;
+            for position in state.mutable_bindings {
+                if position == start {
+                    writable = true;
+                    break;
+                }
+            }
+            state.writable.push(writable);
+            state.slots.push(sink value);
+            continue;
+        } else if inst.op == Op::Read {
+            if inst.n != READ_WORDS
+                || l.program.tag(at) != Tag::Name
+                || l.program.tag(first) != Tag::Path
+                || l.program.path(l.program.op(first)).n != 0
+                || l.program.op(wrapping_add(at, READ_PROJECTIONS)) != 0
+            {
+                return Option::None;
+            }
+            let mode = l.program.op(wrapping_add(at, READ_MODE));
+            if mode != TyPass::In && mode != TyPass::Sink {
+                return Option::None;
+            }
+            bits = match ssa(in state.roots, in state.slots, l.program.op(at)) {
+                Option::Some(v) => v,
+                Option::None => return Option::None,
+            };
+        } else if inst.op == Op::Const {
+            if inst.n != LITERAL_WORDS
+                || (l.program.op(at) != Lit::Int && l.program.op(at) != Lit::WideInt)
+                || l.program.op(wrapping_add(at, HIGH_WORD)) != 0
+            {
+                return Option::None;
+            }
+            let mut value = l.program.op(first);
+            for b in 0.. state.width {
+                bits.push(
+                    if value & 1 == 0 {
+                        state.falsity
+                    } else {
+                        opposite(state.falsity)
+                    }
+                );
+                value = wrapping_shr_u64(value, 1);
+            }
+            if value != 0 {
+                return Option::None;
+            }
+        } else if inst.op == Op::Binary {
+            let second = wrapping_add(at, RIGHT_OPERAND);
+            if inst.n != BINARY_WORDS
+                || l.program.tag(at) != Tag::Name
+                || l.program.tag(first) != Tag::Value
+                || l.program.tag(second) != Tag::Value
+            {
+                return Option::None;
+            }
+            let sym = wrapping_u32(l.program.op(at));
+            let a = match ssa(in state.keys, in state.words, l.program.op(first)) {
+                Option::Some(v) => v,
+                Option::None => return Option::None,
+            };
+            let b = match ssa(in state.keys, in state.words, l.program.op(second)) {
+                Option::Some(v) => v,
+                Option::None => return Option::None,
+            };
+            if a.len() != state.width || b.len() != state.width {
+                return Option::None;
+            }
+            match comparison_wire(in l, sym, inout g, in a, in b) {
+                Option::Some(wire) => {
+                    bits.push(wire);
+                    state.keys.push(widen_u64(inst.dest));
+                    state.words.push(sink bits);
+                    continue;
+                },
+                Option::None => {},
+            }
+            let op = if l.ctx.names.spells(sym, in "&".as_bytes()) {
+                Operator::WordAnd
+            } else if l.ctx.names.spells(sym, in "|".as_bytes()) {
+                Operator::WordOr
+            } else if l.ctx.names.spells(sym, in "^".as_bytes()) {
+                Operator::WordXor
+            } else if adding || l.ctx.names.spells(sym, in WRAPPING_ADD.as_bytes()) {
+                Operator::WordAdd
+            } else if subtracting || l.ctx.names.spells(sym, in WRAPPING_SUB.as_bytes()) {
+                Operator::WordSub
+            } else if dividing {
+                Operator::WordDiv
+            } else {
+                return Option::None;
+            };
+            bits = match combine(inout g, in a, in b, op) {
+                Option::Some(v) => v,
+                Option::None => return Option::None,
+            };
+            if checked {
+                let fails = if subtracting {
+                    predicate(inout g, in a, in b, true)
+                } else {
+                    predicate(inout g, in bits, in a, true)
+                };
+                let overflow = match fails {
+                    Option::Some(v) => v,
+                    Option::None => return Option::None,
+                };
+                let active = match conjunction(inout g, enabled, overflow) {
+                    Option::Some(v) => v,
+                    Option::None => return Option::None,
+                };
+                safety.push(Goal {
+                    wire: opposite(active),
+                    unconditional_wire: opposite(overflow),
+                    start: wrapping_add(state.base, inst.s0),
+                    end: wrapping_add(state.base, inst.s1)
+                });
+            }
+        } else {
+            return Option::None;
+        }
+        if bits.len() != state.width {
+            return Option::None;
+        }
+        state.keys.push(widen_u64(inst.dest));
+        state.words.push(sink bits);
+    }
+    if block.term == Term::Return && block.tn == 1 && l.program.tag(block.ta) == Tag::Value {
+        let value = match ssa(in state.keys, in state.words, l.program.op(block.ta)) {
+            Option::Some(v) => v,
+            Option::None => return Option::None,
+        };
+        return if value.len() == state.width {
+            Option::Some(value)
+        } else {
+            Option::None
+        };
+    }
+    if block.term == Term::Jump
+        && block.tn >= JUMP_PREFIX
+        && l.program.tag(block.ta) == Tag::Block
+    {
+        let target = l.program.op(block.ta);
+        let count = l.program.op(wrapping_add(block.ta, 1));
+        if count > 1 || block.tn != wrapping_add(JUMP_PREFIX, count) || target >= f.bc {
+            return Option::None;
+        }
+        let next = l.program.block(wrapping_add(f.b0, target));
+        let incoming = l.program.op(wrapping_add(next.ha, 1));
+        let header = wrapping_add(HEADER_WORDS, wrapping_mul(incoming, INCOMING_WORDS));
+        if next.hn != wrapping_add(header, count)
+            || l.program.op(wrapping_sub(wrapping_add(next.ha, header), 1)) != count
+        {
+            return Option::None;
+        }
+        if count == 1 {
+            let arg = wrapping_add(block.ta, JUMP_PREFIX);
+            let param = wrapping_add(next.ha, header);
+            if l.program.tag(arg) != Tag::Value || l.program.tag(param) != Tag::Value {
+                return Option::None;
+            }
+            let bits = match ssa(in state.keys, in state.words, l.program.op(arg)) {
+                Option::Some(v) => v,
+                Option::None => return Option::None,
+            };
+            state.keys.push(l.program.op(param));
+            state.words.push(sink bits);
+        }
+        return path(in l, inout state, inout g, inout safety, target, enabled);
+    }
+    if block.term != Term::Branch
+        || block.tn != BRANCH_WORDS
+        || l.program.tag(block.ta) != Tag::Value
+    {
+        return Option::None;
+    }
+    let condition = match ssa(in state.keys, in state.words, l.program.op(block.ta)) {
+        Option::Some(v) => if v.len() == 1 {
+            v.try_get(0).unwrap_or(0)
+        } else {
+            return Option::None;
+        },
+        Option::None => return Option::None,
+    };
+    let yes_at = wrapping_add(block.ta, 1);
+    let no_at = wrapping_add(block.ta, NO_TARGET);
+    if l.program.tag(yes_at) != Tag::Block || l.program.tag(no_at) != Tag::Block {
+        return Option::None;
+    }
+    let yes_path = match conjunction(inout g, enabled, condition) {
+        Option::Some(v) => v,
+        Option::None => return Option::None,
+    };
+    let no_path = match conjunction(inout g, enabled, opposite(condition)) {
+        Option::Some(v) => v,
+        Option::None => return Option::None,
+    };
+    let registers = state.keys.len();
+    let locals = state.roots.len();
+    let yes = match path(in l, inout state, inout g, inout safety, l.program.op(yes_at), yes_path) {
+        Option::Some(v) => v,
+        Option::None => return Option::None,
+    };
+    state.keys.truncate(registers);
+    state.words.truncate(registers);
+    state.roots.truncate(locals);
+    state.writable.truncate(locals);
+    state.slots.truncate(locals);
+    let no = match path(in l, inout state, inout g, inout safety, l.program.op(no_at), no_path) {
+        Option::Some(v) => v,
+        Option::None => return Option::None,
+    };
+    let mut result = ChunkSeq::new[u64]();
+    for i in 0.. state.width {
+        let y = match conjunction(inout g, condition, yes.try_get(i).unwrap_or(0)) {
+            Option::Some(v) => v,
+            Option::None => return Option::None,
+        };
+        let n = match conjunction(inout g, opposite(condition), no.try_get(i).unwrap_or(0)) {
+            Option::Some(v) => v,
+            Option::None => return Option::None,
+        };
+        match conjunction(inout g, opposite(y), opposite(n)) {
+            Option::Some(v) => result.push(opposite(v)),
+            Option::None => return Option::None,
+        }
+    }
+    Option::Some(result)
+}
+fn comparison_wire(
+    in l: L,
+    sym: u32,
+    inout g: Builder,
+    in a: ChunkSeq[u64],
+    in b: ChunkSeq[u64]
+) -> Option[u64] {
+    let lt = l.ctx.names.spells(sym, in LESS.as_bytes());
+    let ge = l.ctx.names.spells(sym, in AT_LEAST.as_bytes());
+    let gt = l.ctx.names.spells(sym, in GREATER.as_bytes());
+    let le = l.ctx.names.spells(sym, in AT_MOST.as_bytes());
+    let ne = l.ctx.names.spells(sym, in UNEQUAL.as_bytes());
+    let value = if lt || ge {
+        predicate(inout g, in a, in b, true)
+    } else if gt || le {
+        predicate(inout g, in b, in a, true)
+    } else if ne || l.ctx.names.spells(sym, in EQUAL.as_bytes()) {
+        predicate(inout g, in a, in b, false)
+    } else {
+        return Option::None;
+    };
+    match value {
+        Option::Some(v) => Option::Some(if ge || le || ne { opposite(v) } else { v }),
+        Option::None => Option::None,
+    }
+}

@@ -1,0 +1,276 @@
+// Word builders are untrusted. Replay the chosen word operation against the
+// input wires before exposing the result to the source verifier.
+use self::bitvec::{Builder, add_wrapping, bitwise, equal, unsigned_less};
+use @vesper/cert::bitvec::{
+    check_add, check_bitwise, check_equal, check_unsigned_less, BIT_AND, BIT_OR, BIT_XOR
+};
+use self::cdcl::{SAT, UNSAT, UNKNOWN, search};
+use @vesper/cert::{check_model, check_refutation, check_rup};
+use self::dpll::LITERAL_RADIX;
+
+pub copy enum Operator {
+    WordAdd,
+    WordSub,
+    WordDiv,
+    WordAnd,
+    WordOr,
+    WordXor
+}
+fn complement(in bits: ChunkSeq[u64]) -> ChunkSeq[u64] {
+    let mut result = ChunkSeq::new[u64]();
+    for wire in bits {
+        result.push(opposite(wire));
+    }
+    result
+}
+pub fn combine(
+    inout g: Builder,
+    in a: ChunkSeq[u64],
+    in b: ChunkSeq[u64],
+    op: Operator
+) -> Option[ChunkSeq[u64]] {
+    let bits = match build_word(inout g, in a, in b, op) {
+        Option::Some(v) => v,
+        Option::None => return Option::None,
+    };
+    match op {
+        Operator::WordAdd =>
+            self::word_range::record(
+                inout g,
+                @vesper/cert::word_range::RangeOp::Sum,
+                in a,
+                in b,
+                in bits
+            ),
+        Operator::WordSub =>
+            self::word_range::record(
+                inout g,
+                @vesper/cert::word_range::RangeOp::Difference,
+                in a,
+                in b,
+                in bits
+            ),
+        Operator::WordDiv =>
+            self::word_range::record(
+                inout g,
+                @vesper/cert::word_range::RangeOp::Quotient,
+                in a,
+                in b,
+                in bits
+            ),
+        _ => {},
+    }
+    Option::Some(bits)
+}
+fn build_word(
+    inout g: Builder,
+    in a: ChunkSeq[u64],
+    in b: ChunkSeq[u64],
+    op: Operator
+) -> Option[ChunkSeq[u64]] {
+    if op == Operator::WordDiv {
+        return @vesper/cert::bitvec::power_two_quotient(
+            g.inputs,
+            in g.left,
+            in g.right,
+            in a,
+            in b
+        );
+    }
+    if op == Operator::WordAdd || op == Operator::WordSub {
+        // At every fixed width, a - b = ~(~a + b).
+        let mut lhs = ChunkSeq::new[u64]();
+        if op == Operator::WordSub {
+            lhs = complement(in a);
+        } else {
+            lhs.extend(in a.as_slice());
+        }
+        let v = match add_wrapping(inout g, in lhs, in b) {
+            Option::Some(v) => v,
+            Option::None => return Option::None,
+        };
+        if check_add(g.inputs, in g.left, in g.right, in lhs, in b, in v) {
+            if op == Operator::WordSub {
+                return Option::Some(complement(in v));
+            }
+            return Option::Some(v);
+        }
+        return Option::None;
+    }
+    let code = match op {
+        Operator::WordAnd => BIT_AND,
+        Operator::WordOr => BIT_OR,
+        Operator::WordXor => BIT_XOR,
+        Operator::WordAdd => return Option::None,
+        Operator::WordSub => return Option::None,
+        Operator::WordDiv => return Option::None,
+    };
+    match @vesper/cert::bitvec::rewrite_bitwise(g.inputs, in g.left, in g.right, in a, in b, code) {
+        Option::Some(v) => return Option::Some(v),
+        Option::None => {},
+    }
+    let v = match bitwise(inout g, in a, in b, code) {
+        Option::Some(v) => v,
+        Option::None => return Option::None,
+    };
+    if check_bitwise(g.inputs, in g.left, in g.right, in a, in b, in v, code) {
+        Option::Some(v)
+    } else {
+        Option::None
+    }
+}
+pub fn predicate(
+    inout g: Builder,
+    in a: ChunkSeq[u64],
+    in b: ChunkSeq[u64],
+    less: bool
+) -> Option[u64] {
+    let wire = match reduced_predicate(inout g, in a, in b, less) {
+        Option::Some(v) => v,
+        Option::None => return Option::None,
+    };
+    if less {
+        let mut result = ChunkSeq::new[u64]();
+        result.push(wire);
+        self::word_range::record(
+            inout g,
+            @vesper/cert::word_range::RangeOp::UnsignedLess,
+            in a,
+            in b,
+            in result
+        );
+    }
+    Option::Some(wire)
+}
+fn reduced_predicate(
+    inout g: Builder,
+    in a: ChunkSeq[u64],
+    in b: ChunkSeq[u64],
+    less: bool
+) -> Option[u64] {
+    if less {
+        match @vesper/cert::bitvec::order_boundary(g.inputs, in g.left, in g.right, in a, in b) {
+            Option::Some(test) => {
+                let mut bound = ChunkSeq::new[u64]();
+                bound.resize(a.len(), test.endpoint);
+                let equal = if test.choose_left {
+                    raw_predicate(inout g, in a, in bound, false)
+                } else {
+                    raw_predicate(inout g, in b, in bound, false)
+                };
+                return match equal {
+                    Option::Some(v) => Option::Some(if test.inverted { opposite(v) } else { v }),
+                    Option::None => Option::None,
+                };
+            },
+            Option::None => {},
+        }
+    }
+    raw_predicate(inout g, in a, in b, less)
+}
+fn raw_predicate(
+    inout g: Builder,
+    in a: ChunkSeq[u64],
+    in b: ChunkSeq[u64],
+    less: bool
+) -> Option[u64] {
+    match @vesper/cert::bitvec::reflexive_predicate(
+        g.inputs,
+        in g.left,
+        in g.right,
+        in a,
+        in b,
+        less
+    ) {
+        Option::Some(v) => return Option::Some(v),
+        Option::None => {},
+    }
+    let output = if less {
+        unsigned_less(inout g, in a, in b)
+    } else {
+        equal(inout g, in a, in b)
+    };
+    let v = match output {
+        Option::Some(v) => v,
+        Option::None => return Option::None,
+    };
+    let ok = if less {
+        check_unsigned_less(g.inputs, in g.left, in g.right, in a, in b, v)
+    } else {
+        check_equal(g.inputs, in g.left, in g.right, in a, in b, v)
+    };
+    if ok { Option::Some(v) } else { Option::None }
+}
+pub fn conjunction(inout g: Builder, a: u64, b: u64) -> Option[u64] {
+    let mut xs = ChunkSeq::new[u64]();
+    let mut ys = ChunkSeq::new[u64]();
+    xs.push(a);
+    ys.push(b);
+    match combine(inout g, in xs, in ys, Operator::WordAnd) {
+        Option::Some(v) => v.try_get(0),
+        Option::None => Option::None,
+    }
+}
+pub fn input_bit(index: u64) -> u64 {
+    wrapping_mul(wrapping_add(index, 1), LITERAL_RADIX)
+}
+pub fn opposite(lit: u64) -> u64 {
+    lit ^ 1
+}
+// Encode the complement as the goal so that the asserted Tseitin unit is lit.
+pub fn satisfiable(in g: Builder, lit: u64, budget: u64) -> u64 {
+    let root = @vesper/cert::bitvec::small_constant(g.inputs, in g.left, in g.right, lit, budget)
+        .unwrap_or(lit);
+    let cone = match self::aig::cone(g.inputs, in g.left, in g.right, root) {
+        Option::Some(v) => v,
+        Option::None => return UNKNOWN,
+    };
+    let mut cnf = match self::aig::encode(
+        g.inputs,
+        in cone.left,
+        in cone.right,
+        opposite(cone.root)
+    ) {
+        Option::Some(c) => c,
+        Option::None => return UNKNOWN,
+    };
+    // Source literals share a false wire x & !x, built before other gates.
+    // Its two forward Tseitin clauses refute the positive gate literal.
+    // Propagating this checked unit lets the adder simplify constant bits.
+    if cone.left.len() > 0
+        && cone.right.try_get(0) == Option::Some(opposite(cone.left.try_get(0).unwrap_or(0)))
+    {
+        let mut unit = ChunkSeq::new[u64]();
+        unit.push(opposite(input_bit(g.inputs)));
+        let mut hints = ChunkSeq::new[u64]();
+        hints.push(0);
+        hints.push(1);
+        if !check_rup(in cnf.literals, in cnf.offsets, in unit, in hints) {
+            return UNKNOWN;
+        }
+        cnf.literals.extend(in unit.as_slice());
+        cnf.offsets.push(cnf.literals.len());
+    }
+    let result = search(in cnf.literals, in cnf.offsets, cnf.variables, budget);
+    if result.status == SAT && check_model(in cnf.literals, in cnf.offsets, in result.model) {
+        return SAT;
+    }
+    if result.status == UNSAT {
+        match result.proof {
+            Option::Some(p) =>
+                if check_refutation(
+                    in cnf.literals,
+                    in cnf.offsets,
+                    in p.literals,
+                    in p.offsets,
+                    in p.hints,
+                    in p.hint_offsets
+                )
+            {
+                return UNSAT;
+            },
+            Option::None => {},
+        }
+    }
+    UNKNOWN
+}
