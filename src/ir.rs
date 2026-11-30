@@ -262,7 +262,13 @@ pub(crate) fn lower_functions<'a>(
     let mut program = Program::default();
     let mut pending = functions
         .into_iter()
-        .filter(|function| crate::arrays::scalar_constant(function).is_none())
+        .filter(|function| {
+            crate::arrays::scalar_constant(function).is_none()
+                && !world
+                    .constant_tables
+                    .get(&function.name)
+                    .is_some_and(|table| table.copy)
+        })
         .cloned()
         .map(|f| {
             let caps = f

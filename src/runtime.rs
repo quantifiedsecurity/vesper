@@ -1615,7 +1615,18 @@ impl<'a> Runtime<'a> {
                     self.call_site = Some((instruction.span.start, instruction.span.end));
                     Value::Function(callee)
                 } else if let Some(constant) = crate::arrays::table_function(&callee) {
-                    // A constant table read (§2.2): the constant's function.
+                    let table = self
+                        .world
+                        .constant_tables
+                        .get(&constant)
+                        .ok_or("unknown constant table")?;
+                    if table.copy {
+                        let value =
+                            crate::layout::decode_constant(self.world, &table.ty, &table.bytes)?;
+                        state.values.insert(instruction.dest, value);
+                        return Ok(Control::Ir(Box::new(state)));
+                    }
+                    // Construct owned values with the normal resource accounting.
                     self.call_site = Some((instruction.span.start, instruction.span.end));
                     Value::Function(constant)
                 } else if let Some(op) = crate::numeric::float::math_intrinsic(&callee) {

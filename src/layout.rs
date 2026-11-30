@@ -321,6 +321,23 @@ fn words() -> &'static WordLayout {
 }
 
 pub fn decode(world: &World, ty: &Type, bytes: &[u8]) -> Result<crate::runtime::Value, String> {
+    decode_value(world, ty, bytes, true)
+}
+
+pub(crate) fn decode_constant(
+    world: &World,
+    ty: &Type,
+    bytes: &[u8],
+) -> Result<crate::runtime::Value, String> {
+    decode_value(world, ty, bytes, false)
+}
+
+fn decode_value(
+    world: &World,
+    ty: &Type,
+    bytes: &[u8],
+    allow_native_pointers: bool,
+) -> Result<crate::runtime::Value, String> {
     use crate::runtime::Value;
     let layout = Layout::of(world, ty)?;
     if bytes.len() < layout.size as usize {
@@ -328,6 +345,9 @@ pub fn decode(world: &World, ty: &Type, bytes: &[u8]) -> Result<crate::runtime::
     }
     let word = || u64::from_ne_bytes(bytes[..8].try_into().unwrap());
     if let Some(inner_ty) = crate::fip::box_inner(world, ty) {
+        if !allow_native_pointers {
+            return Err("constant data cannot contain a native Box pointer".into());
+        }
         let ptr = word() as *const u8;
         if ptr.is_null() {
             return Err("null native Box pointer".into());
@@ -348,6 +368,9 @@ pub fn decode(world: &World, ty: &Type, bytes: &[u8]) -> Result<crate::runtime::
         return Ok(value);
     }
     if crate::strings::is_text(ty) {
+        if !allow_native_pointers {
+            return Err("constant data cannot contain a native string pointer".into());
+        }
         let length = usize::try_from(word()).map_err(|_| "invalid native string length")?;
         let data = u64::from_ne_bytes(bytes[16..24].try_into().unwrap()) as *const u8;
         if length == 0 {
@@ -402,7 +425,12 @@ pub fn decode(world: &World, ty: &Type, bytes: &[u8]) -> Result<crate::runtime::
             for f in fields {
                 values.insert(
                     f.name.clone(),
-                    decode(world, &f.ty, &bytes[f.offset as usize..])?,
+                    decode_value(
+                        world,
+                        &f.ty,
+                        &bytes[f.offset as usize..],
+                        allow_native_pointers,
+                    )?,
                 );
             }
             Ok(if matches!(ty, Type::Tuple(_)) {
@@ -429,7 +457,12 @@ pub fn decode(world: &World, ty: &Type, bytes: &[u8]) -> Result<crate::runtime::
             for f in &v.fields {
                 fields.insert(
                     f.name.clone(),
-                    decode(world, &f.ty, &bytes[f.offset as usize..])?,
+                    decode_value(
+                        world,
+                        &f.ty,
+                        &bytes[f.offset as usize..],
+                        allow_native_pointers,
+                    )?,
                 );
             }
             Ok(Value::Data {

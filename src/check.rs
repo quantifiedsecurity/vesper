@@ -62,6 +62,8 @@ mod string_rules;
 pub struct World {
     pub adts: AdtTable,
     pub functions: BTreeMap<String, Function>,
+    /// Checked constant aggregates laid out as immutable native data.
+    pub constant_tables: BTreeMap<String, crate::arrays::StaticConstant>,
     pub effects: BTreeMap<String, EffectDecl>,
     pub types: TypeMap,
     pub moves: BTreeMap<(usize, usize), Vec<Place>>,

@@ -202,17 +202,16 @@ impl<M: Module> Codegen<'_, '_, M> {
         let Some(name) = crate::arrays::table_function(callee) else {
             return Ok(None);
         };
-        let f = self
+        let bytes = &self
             .world
-            .functions
+            .constant_tables
             .get(&name)
-            .ok_or("unknown native constant table")?;
-        let bytes =
-            crate::arrays::constant_bytes(self.world, f)?.ok_or("non-constant native table")?;
+            .ok_or("unknown native constant table")?
+            .bytes;
         let size = bytes.len() as u32;
         /// The alignment of a native constant table's bytes.
         const TABLE_ALIGNMENT: u64 = 8;
-        let id = crate::codegen_swap::intern_readonly_data(self.m, &bytes, TABLE_ALIGNMENT)?;
+        let id = crate::codegen_swap::intern_readonly_data(self.m, bytes, TABLE_ALIGNMENT)?;
         let global = self.m.declare_data_in_func(id, self.b.func);
         let pointer = self.m.target_config().pointer_type();
         let table = self.b.ins().symbol_value(pointer, global);

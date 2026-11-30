@@ -316,7 +316,32 @@ fn main() -> u64 {
     );
     let scalar = world.functions["const$SECOND"].body.as_ref().unwrap();
     assert!(matches!(scalar.kind, ExprKind::Literal(Literal::Int(41))));
+    let program = vesper::ir::lower_world(&world);
+    for name in ["const$RESULT", "const$ORIGINAL", "const$SECOND"] {
+        assert!(!program.functions.contains_key(name), "{name} has a getter");
+    }
     differential("constant-projections", source, 42);
+}
+
+#[test]
+fn checked_constant_tables_skip_copy_enum_initializers() {
+    let source = "
+copy enum Reading { Missing, Sample(u128, f32) }
+const READING: Reading = Reading::Sample(340282366920938463463374607431768211455, 1.5);
+const MISSING: Reading = Reading::Missing;
+fn main() -> u64 {
+    match (READING, MISSING) {
+        (Reading::Sample(n, x), Reading::Missing) =>
+            if n == 340282366920938463463374607431768211455 && x == 1.5f32 { 42 } else { 0 },
+        _ => 0,
+    }
+}
+";
+    let world = accepted(source).world;
+    let program = vesper::ir::lower_world(&world);
+    assert!(!program.functions.contains_key("const$READING"));
+    assert!(!program.functions.contains_key("const$MISSING"));
+    differential("constant-enum-table", source, 42);
 }
 
 #[test]
