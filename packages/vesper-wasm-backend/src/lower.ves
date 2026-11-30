@@ -369,6 +369,8 @@ pub struct L {
     abort: u32,
     may_abort: bool,
     non_aborting: ChunkSeq[u8],
+    exit_owner: u32,
+    exit_value: u32,
     cps: u32,
     tail_mark: u32,
     region_free: u32,
@@ -530,6 +532,17 @@ pub fn lowerer_new(sink ctx: Cx, sink plan: Plan, max_instructions: u64) -> L ef
     let abort = builder.address_global(wide);
     let cps = builder.address_global(wide);
     let tail_mark = builder.global(0);
+    let has_nonlocal_return = plan.has_nonlocal_return(in ctx.ir);
+    let exit_owner = if has_nonlocal_return {
+        builder.global(0)
+    } else {
+        NONE32
+    };
+    let exit_value = if has_nonlocal_return {
+        builder.global(0)
+    } else {
+        NONE32
+    };
     let mut region_free = NONE32;
     for i in 0..plan.handlers.len() {
         if plan.handler(i).region_identity != NONE32 {
@@ -565,6 +578,8 @@ pub fn lowerer_new(sink ctx: Cx, sink plan: Plan, max_instructions: u64) -> L ef
         abort: abort,
         may_abort: may_abort,
         non_aborting: non_aborting,
+        exit_owner: exit_owner,
+        exit_value: exit_value,
         cps: cps,
         tail_mark: tail_mark,
         region_free: region_free,
@@ -2594,17 +2609,7 @@ impl L {
                 self.cur_fn.code.set(dest);
             }
         } else if op == Op::Exit {
-            // `return value` from this function (`Op::Exit`); one that
-            // leaves an enclosing function from a handled body is not
-            // lowered here yet.
-            let row = self.ctx.ir.program.function(self.cur_fn.inst.fn_index);
-            if n32(self.ctx.ir.word(inc(operands))) != row.name {
-                Fail::raise(werr(K_UNSUPPORTED, U_OPERATION, 151));
-            }
-            let ret_val = self.value(self.ctx.ir.word(operands));
-            self.emit_scalar_return_rewind();
-            self.cur_fn.code.get(ret_val);
-            self.cur_fn.code.op(OP_RETURN);
+            self.return_to(n32(self.ctx.ir.word(inc(operands))), self.ctx.ir.word(operands));
         } else if op == Op::Unit {
             let dest = self.dest(dest_val);
             self.cur_fn.code.i64_const(0);
@@ -4188,6 +4193,7 @@ impl L {
             self.cur_fn.code.global_set(u32_at(in self.env_globals, n));
         }
         self.writeback_handler_cells(in cells, in cell_slots);
+        self.check_nonlocal_return();
         abort_matches(inout self.cur_fn.code, self.abort, frame);
         self.cur_fn.code.open_result(OP_IF, vt(VT_I64));
         self.cur_fn.code.addr_const(0);

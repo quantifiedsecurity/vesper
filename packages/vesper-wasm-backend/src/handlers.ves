@@ -21,6 +21,9 @@ const OP_I64_EQ: u8 = 81;
 const NONE32: u32 = 4294967295;
 const NONE64: u64 = 18446744073709551615;
 const K_INVALID: u8 = 3;
+const K_UNSUPPORTED: u8 = 0;
+const U_OPERATION: u8 = 13;
+const R_HANDLER_BODY: u8 = 1;
 const M_ABORT: u8 = 0;
 const M_STACK_SWITCHING: u8 = 2;
 const M_CPS: u8 = 3;
@@ -83,6 +86,67 @@ pub fn fx_types(inout builder: Builder, in plan: Plan, arity: u64, dispatch_ty: 
 }
 
 impl L {
+    pub fn return_to(inout self, owner: u32, value: u64) eff [Fail[WErr]] {
+        let result = self.value(value);
+        let current = self.cur_fn.inst;
+        if current.base == owner {
+            self.emit_scalar_return_rewind();
+            self.cur_fn.code.get(result);
+        } else {
+            // Only portable handler bodies use the lexical unwind below.
+            // Stack switching and CPS resumptions own suspended frames.
+            let mut enclosing = current;
+            loop {
+                if enclosing.role != R_HANDLER_BODY {
+                    Fail::raise(werr(K_UNSUPPORTED, U_OPERATION, 151));
+                }
+                let handler = self.plan.handler(enclosing.handler);
+                if handler.stack_switching || handler.cps {
+                    Fail::raise(werr(K_UNSUPPORTED, U_OPERATION, 151));
+                }
+                let parent = self.plan.find(handler.site);
+                if parent == 0 {
+                    Fail::raise(werr(K_UNSUPPORTED, U_OPERATION, 151));
+                }
+                enclosing = self.plan.inst(wrapping_sub(parent, 1));
+                if enclosing.base == owner {
+                    break;
+                }
+            }
+            self.cur_fn.code.get(result);
+            self.cur_fn.code.global_set(self.exit_value);
+            self.cur_fn.code.u64_const(inc(widen_u64(owner)));
+            self.cur_fn.code.global_set(self.exit_owner);
+            self.cur_fn.code.i64_const(0);
+        }
+        self.cur_fn.code.op(OP_RETURN);
+    }
+
+    // Called after the body returns and its handler has restored the
+    // environment and captured cells. A lexical exit skips the return clause.
+    pub fn check_nonlocal_return(inout self) eff [Fail[WErr]] {
+        if self.exit_owner == NONE32 {
+            return;
+        }
+        self.cur_fn.code.global_get(self.exit_owner);
+        self.cur_fn.code.op(OP_I64_EQZ);
+        self.cur_fn.code.op(OP_I32_EQZ);
+        self.cur_fn.code.open(OP_IF);
+        self.cur_fn.code.global_get(self.exit_owner);
+        self.cur_fn.code.u64_const(inc(widen_u64(self.cur_fn.inst.base)));
+        self.cur_fn.code.op(OP_I64_EQ);
+        self.cur_fn.code.open(OP_IF);
+        self.cur_fn.code.i64_const(0);
+        self.cur_fn.code.global_set(self.exit_owner);
+        self.emit_scalar_return_rewind();
+        self.cur_fn.code.global_get(self.exit_value);
+        self.cur_fn.code.op(OP_RETURN);
+        self.cur_fn.code.op(OP_END);
+        self.cur_fn.code.i64_const(0);
+        self.cur_fn.code.op(OP_RETURN);
+        self.cur_fn.code.op(OP_END);
+    }
+
     fn hop(in self, i: u64) -> u64 {
         u64_at(in self.ctx.facts.hops, i)
     }

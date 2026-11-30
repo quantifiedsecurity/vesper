@@ -1077,8 +1077,8 @@ fn check_wasm_execution(
 /// - against the default compiler, the allowed differences are the two the
 ///   wasm swap already has: programs the port lowers and Rust refuses
 ///   (loops, wide integers; tests/self_host_wasm_backend.rs runs them) and
-///   the optimizer's accepted equal-cost ties. Selected region and string
-///   components also check execution against the Rust evaluator.
+///   the optimizer's accepted equal-cost ties. Selected components also check
+///   execution against the Rust evaluator.
 #[test]
 fn wasm_build_matches_the_rust_pass() {
     let root = repository();
@@ -1209,7 +1209,10 @@ fn wasm_build_matches_the_rust_pass() {
                     continue;
                 }
             }
-            if relative == "tests/fixtures/strings/text.ves" {
+            if matches!(
+                relative.as_str(),
+                "tests/fixtures/loops/control.ves" | "tests/fixtures/strings/text.ves"
+            ) {
                 check_wasm_execution(&default, input, &v, None, &tag);
                 evaluator_runs += 1;
             }
