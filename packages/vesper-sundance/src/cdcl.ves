@@ -1,11 +1,10 @@
 // Bounded propositional conflict-driven search. The search is untrusted:
 // SAT models and complete UNSAT proof streams are checked by @vesper/cert.
-// Unit propagation currently scans clauses; persistent watched propagation,
-// theory combination, and quantifiers are not implemented here.
+// Theory combination and quantifiers are not implemented here.
 use @vesper/cert::{check_model, check_refutation};
 use self::dpll::{search as validate, INVALID as INVALID_INPUT, LITERAL_RADIX};
 use self::enumerate::Proof;
-use self::trail::{Trail, new, level, value, decide, imply, backtrack};
+use self::trail::{new, level, value, decide, backtrack};
 use self::conflict::{analyze, rup_hints};
 
 pub const UNKNOWN: u64 = 0;
@@ -17,11 +16,6 @@ pub struct Result {
     pub status: u64,
     pub model: ChunkSeq[u64],
     pub proof: Option[Proof],
-}
-
-struct Propagation {
-    conflict: u64,
-    exhausted: bool,
 }
 
 fn at(in xs: ChunkSeq[u64], index: u64) -> u64 {
@@ -38,58 +32,6 @@ fn empty(status: u64) -> Result {
     Result { status: status, model: ChunkSeq::new[u64](), proof: Option::None }
 }
 
-// Repeatedly identify unit clauses. The budget counts clause scans, and the
-// returned conflict index is offsets.len() when no clause is conflicting.
-fn propagate(
-    in literals: ChunkSeq[u64],
-    in offsets: ChunkSeq[u64],
-    inout trail: Trail,
-    inout remaining: u64
-) -> Propagation {
-    let none = offsets.len();
-    loop {
-        let mut progressed = false;
-        for clause in 0..wrapping_sub(offsets.len(), 1) {
-            if remaining == 0 {
-                return Propagation { conflict: none, exhausted: true };
-            }
-            remaining = wrapping_sub(remaining, 1);
-            let mut satisfied = false;
-            let mut multiple = false;
-            let mut unit: u64 = 0;
-            for i in at(in offsets, clause)..at(in offsets, wrapping_add(clause, 1)) {
-                let lit = at(in literals, i);
-                match value(in trail, lit / LITERAL_RADIX) {
-                    Option::Some(v) => {
-                        if v == (lit % LITERAL_RADIX == 0) {
-                            satisfied = true;
-                        }
-                    },
-                    Option::None => {
-                        if unit != 0 && unit != lit {
-                            multiple = true;
-                        }
-                        unit = lit;
-                    },
-                }
-            }
-            if !satisfied && !multiple {
-                if unit == 0 {
-                    return Propagation { conflict: clause, exhausted: false };
-                }
-                if !imply(inout trail, unit, clause) {
-                    return Propagation { conflict: none, exhausted: true };
-                }
-                progressed = true;
-                break;
-            }
-        }
-        if !progressed {
-            return Propagation { conflict: none, exhausted: false };
-        }
-    }
-}
-
 fn add_step(inout proof: Proof, in clause: ChunkSeq[u64], in hints: ChunkSeq[u64]) {
     proof.literals.extend(in clause.as_slice());
     proof.offsets.push(proof.literals.len());
@@ -97,7 +39,7 @@ fn add_step(inout proof: Proof, in clause: ChunkSeq[u64], in hints: ChunkSeq[u64
     proof.hint_offsets.push(proof.hints.len());
 }
 
-// Budget limits the main-loop clause scans and decisions; each conflict
+// Budget limits watch visits and decisions; each conflict
 // analysis is independently limited by the remaining budget. UNKNOWN covers
 // resource exhaustion and unsupported cases and never asserts unsatisfiability.
 pub fn search(
@@ -115,6 +57,14 @@ pub fn search(
     };
     let mut literals = copy(in input);
     let mut offsets = copy(in input_offsets);
+    let mut watches = self::cdcl_watch::new(variables);
+    let mut pending: Option[u64] = Option::None;
+    for clause in 0..wrapping_sub(offsets.len(), 1) {
+        if !self::cdcl_watch::attach(inout watches, in literals, in offsets, clause, inout trail) {
+            pending = Option::Some(clause);
+            break;
+        }
+    }
     let mut proof = Proof {
         literals: ChunkSeq::new[u64](),
         offsets: ChunkSeq::new[u64](),
@@ -125,11 +75,24 @@ pub fn search(
     proof.hint_offsets.push(0);
     let mut remaining = budget;
     loop {
-        let propagated = propagate(in literals, in offsets, inout trail, inout remaining);
+        let propagated = match pending {
+            Option::Some(clause) =>
+                self::cdcl_watch::Propagation { conflict: Option::Some(clause), exhausted: false },
+            Option::None =>
+                self::cdcl_watch::propagate(
+                    inout watches,
+                    in literals,
+                    in offsets,
+                    inout trail,
+                    inout remaining
+                ),
+        };
+        pending = Option::None;
         if propagated.exhausted {
             return empty(UNKNOWN);
         }
-        if propagated.conflict != offsets.len() {
+        if propagated.conflict != Option::None {
+            let conflict = propagated.conflict.unwrap_or(0);
             if level(in trail) == 0 {
                 let final_clause = ChunkSeq::new[u64]();
                 let hints = match rup_hints(
@@ -162,13 +125,7 @@ pub fn search(
                 return empty(UNKNOWN);
             }
             remaining = wrapping_sub(remaining, 1);
-            let learned = match analyze(
-                in literals,
-                in offsets,
-                in trail,
-                propagated.conflict,
-                remaining
-            ) {
+            let learned = match analyze(in literals, in offsets, in trail, conflict, remaining) {
                 Option::Some(c) => c,
                 Option::None => return empty(UNKNOWN),
             };
@@ -178,6 +135,17 @@ pub fn search(
             if !backtrack(inout trail, learned.backtrack) {
                 return empty(UNKNOWN);
             }
+            let clause = wrapping_sub(offsets.len(), 2);
+            if !self::cdcl_watch::attach(
+                inout watches,
+                in literals,
+                in offsets,
+                clause,
+                inout trail
+            ) {
+                pending = Option::Some(clause);
+            }
+            self::cdcl_watch::rewind(inout watches);
             continue;
         }
         let mut chosen: u64 = 0;
@@ -228,6 +196,43 @@ pub fn search(
 }
 
 test {
+    fn test_watched_units_and_tautology() -> bool {
+        let mut clauses = ChunkSeq::new[u64]();
+        clauses.push(2);
+        clauses.push(2);
+        clauses.push(3);
+        clauses.push(3);
+        let mut offsets = ChunkSeq::new[u64]();
+        offsets.push(0);
+        offsets.push(2);
+        offsets.push(4);
+        let result = search(in clauses, in offsets, 1, 128);
+        let proof = match result.proof {
+            Option::Some(p) => p,
+            Option::None => return false
+        };
+        if result.status != UNSAT
+            || !check_refutation(
+                in clauses,
+                in offsets,
+                in proof.literals,
+                in proof.offsets,
+                in proof.hints,
+                in proof.hint_offsets
+            )
+        {
+            return false;
+        }
+        let mut tautology = ChunkSeq::new[u64]();
+        tautology.push(2);
+        tautology.push(3);
+        let mut one = ChunkSeq::new[u64]();
+        one.push(0);
+        one.push(2);
+        let model = search(in tautology, in one, 1, 64);
+        model.status == SAT && check_model(in tautology, in one, in model.model)
+    }
+
     fn test_conflict_backtracks_to_a_model() -> bool {
         // x=true forces y and !y, so learning must make x=false.
         let mut clauses = ChunkSeq::new[u64]();

@@ -1,0 +1,233 @@
+// Persistent two-literal watches for the bounded CDCL search. The caller
+// validates the database and attaches clauses in database order. Zero in a
+// watch list denotes the end; nonzero entries are record indices plus one.
+use self::dpll::{LITERAL_RADIX, WATCHES_PER_CLAUSE};
+use self::trail::{Trail, len, literal, value, imply};
+
+pub struct Watches {
+    heads: ChunkSeq[u64],
+    next: ChunkSeq[u64],
+    positions: ChunkSeq[u64],
+    cursor: u64,
+}
+
+pub struct Propagation {
+    pub conflict: Option[u64],
+    pub exhausted: bool,
+}
+
+fn at(in xs: ChunkSeq[u64], i: u64) -> u64 {
+    xs.try_get(i).unwrap_or(0)
+}
+
+pub fn new(variables: u64) -> Watches {
+    let mut heads = ChunkSeq::new[u64]();
+    heads.resize(wrapping_add(wrapping_mul(variables, LITERAL_RADIX), LITERAL_RADIX), 0);
+    Watches { heads: heads, next: ChunkSeq::new[u64](), positions: ChunkSeq::new[u64](), cursor: 0 }
+}
+
+pub fn rewind(inout watches: Watches) {
+    watches.cursor = 0;
+}
+
+// False means this clause is already conflicting (or the internal record
+// limit is exceeded). A unit assignment records this clause as its reason.
+pub fn attach(
+    inout watches: Watches,
+    in literals: ChunkSeq[u64],
+    in offsets: ChunkSeq[u64],
+    clause: u64,
+    inout trail: Trail
+) -> bool {
+    let record = match checked_mul_u64(clause, WATCHES_PER_CLAUSE) {
+        Option::Some(v) => v,
+        Option::None => return false,
+    };
+    if record != watches.positions.len() || wrapping_add(clause, 1) >= offsets.len() {
+        return false;
+    }
+    let start = at(in offsets, clause);
+    let end = at(in offsets, wrapping_add(clause, 1));
+    if start >= end {
+        return false;
+    }
+    let first = at(in literals, start);
+    watches.positions.push(start);
+    watches.positions.push(literals.len());
+    watches.next.push(at(in watches.heads, first));
+    watches.next.push(0);
+    let ok = watches.heads.try_set(first, wrapping_add(record, 1));
+    let mut second = end;
+    for i in wrapping_add(start, 1)..end {
+        if at(in literals, i) != first {
+            second = i;
+            break;
+        }
+    }
+    if second == end {
+        return imply(inout trail, first, clause);
+    }
+    let other = wrapping_add(record, 1);
+    let lit = at(in literals, second);
+    let ok = watches.positions.try_set(other, second);
+    let ok = watches.next.try_set(other, at(in watches.heads, lit));
+    let ok = watches.heads.try_set(lit, wrapping_add(other, 1));
+    true
+}
+
+pub fn propagate(
+    inout watches: Watches,
+    in literals: ChunkSeq[u64],
+    in offsets: ChunkSeq[u64],
+    inout trail: Trail,
+    inout budget: u64
+) -> Propagation {
+    while watches.cursor < len(in trail) {
+        let assigned = literal(in trail, watches.cursor).unwrap_or(0);
+        watches.cursor = wrapping_add(watches.cursor, 1);
+        let falsified = if assigned % LITERAL_RADIX == 0 {
+            wrapping_add(assigned, 1)
+        } else {
+            wrapping_sub(assigned, 1)
+        };
+        let mut previous: u64 = 0;
+        let mut link = at(in watches.heads, falsified);
+        while link != 0 {
+            if budget == 0 {
+                return Propagation { conflict: Option::None, exhausted: true };
+            }
+            budget = wrapping_sub(budget, 1);
+            let record = wrapping_sub(link, 1);
+            let following = at(in watches.next, record);
+            let clause = record / WATCHES_PER_CLAUSE;
+            let other_record = if record % WATCHES_PER_CLAUSE == 0 {
+                wrapping_add(record, 1)
+            } else {
+                wrapping_sub(record, 1)
+            };
+            let start = at(in offsets, clause);
+            let end = at(in offsets, wrapping_add(clause, 1));
+            let other_pos = at(in watches.positions, other_record);
+            if other_pos < start || other_pos >= end {
+                return Propagation { conflict: Option::Some(clause), exhausted: false };
+            }
+            let other = at(in literals, other_pos);
+            let other_value = value(in trail, other / LITERAL_RADIX);
+            if other_value == Option::Some(other % LITERAL_RADIX == 0) {
+                previous = link;
+                link = following;
+                continue;
+            }
+            let mut replacement = end;
+            for i in start..end {
+                let lit = at(in literals, i);
+                let assigned_value = value(in trail, lit / LITERAL_RADIX);
+                if lit != other && assigned_value != Option::Some(lit % LITERAL_RADIX != 0) {
+                    replacement = i;
+                    break;
+                }
+            }
+            if replacement != end {
+                if previous == 0 {
+                    let ok = watches.heads.try_set(falsified, following);
+                } else {
+                    let ok = watches.next.try_set(wrapping_sub(previous, 1), following);
+                }
+                let lit = at(in literals, replacement);
+                let ok = watches.positions.try_set(record, replacement);
+                let ok = watches.next.try_set(record, at(in watches.heads, lit));
+                let ok = watches.heads.try_set(lit, link);
+            } else {
+                if other_value != Option::None {
+                    return Propagation { conflict: Option::Some(clause), exhausted: false };
+                }
+                if !imply(inout trail, other, clause) {
+                    return Propagation { conflict: Option::None, exhausted: true };
+                }
+                previous = link;
+            }
+            link = following;
+        }
+    }
+    Propagation { conflict: Option::None, exhausted: false }
+}
+
+test {
+    fn test_attach_clause_preserves_existing_trail() -> bool {
+        // Add !x or y or z while x=true and y=false are already decided.
+        let mut literals = ChunkSeq::new[u64]();
+        literals.push(3);
+        literals.push(4);
+        literals.push(6);
+        let mut offsets = ChunkSeq::new[u64]();
+        offsets.push(0);
+        offsets.push(3);
+        let mut trail = match self::trail::new(3) {
+            Option::Some(t) => t,
+            Option::None => return false,
+        };
+        if !self::trail::decide(inout trail, 2) || !self::trail::decide(inout trail, 5) {
+            return false;
+        }
+        let mut watches = new(3);
+        if !attach(inout watches, in literals, in offsets, 0, inout trail) {
+            return false;
+        }
+        rewind(inout watches);
+        let mut budget: u64 = 64;
+        let result = propagate(inout watches, in literals, in offsets, inout trail, inout budget);
+        !result.exhausted
+            && result.conflict == Option::None
+            && self::trail::level(in trail) == 2
+            && self::trail::value(in trail, 3) == Option::Some(true)
+    }
+
+    fn test_watch_movement_and_backtracking() -> bool {
+        // !x or y or z. First x=true and y=false force z; after rollback,
+        // x=false satisfies the same clause while its moved watch persists.
+        let mut literals = ChunkSeq::new[u64]();
+        literals.push(3);
+        literals.push(4);
+        literals.push(6);
+        let mut offsets = ChunkSeq::new[u64]();
+        offsets.push(0);
+        offsets.push(3);
+        let mut trail = match self::trail::new(3) {
+            Option::Some(t) => t,
+            Option::None => return false
+        };
+        let mut watches = new(3);
+        if !attach(inout watches, in literals, in offsets, 0, inout trail) {
+            return false;
+        }
+        let mut budget: u64 = 64;
+        if !self::trail::decide(inout trail, 2) {
+            return false;
+        }
+        let first = propagate(inout watches, in literals, in offsets, inout trail, inout budget);
+        if first.exhausted
+            || first.conflict != Option::None
+            || !self::trail::decide(inout trail, 5)
+        {
+            return false;
+        }
+        let second = propagate(inout watches, in literals, in offsets, inout trail, inout budget);
+        if second.exhausted
+            || second.conflict != Option::None
+            || self::trail::value(in trail, 3) != Option::Some(true)
+        {
+            return false;
+        }
+        if !self::trail::backtrack(inout trail, 0)
+            || !self::trail::decide(inout trail, 3)
+            || !self::trail::decide(inout trail, 5)
+        {
+            return false;
+        }
+        rewind(inout watches);
+        let last = propagate(inout watches, in literals, in offsets, inout trail, inout budget);
+        !last.exhausted
+            && last.conflict == Option::None
+            && self::trail::value(in trail, 3) == Option::None
+    }
+}
