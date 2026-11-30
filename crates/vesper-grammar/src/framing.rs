@@ -1,14 +1,12 @@
 //! Canonical unsigned LEB128 and bounded opaque length-prefixed frames.
 //! Prefix parsing explicitly returns a recoverable nonclone remainder owner.
 //! Rust still permits dropping/forgetting it: no source linearity is claimed.
-#[cfg(vesper_port)]
 use crate::port;
-use crate::{Error, ErrorKind, Result, add, bound, charge};
+use crate::{Error, ErrorKind, Result};
 
 /// Unsigned LEB128: seven payload bits per byte, bit 8 set while more bytes
 /// follow; a `u64` takes at most ten bytes, the last holding one bit.
 pub(crate) const LEB128_MAX_BYTES: usize = 10;
-pub(crate) const LEB128_PAYLOAD: u8 = 0x7f;
 pub(crate) const LEB128_MORE: u8 = 0x80;
 pub(crate) const LEB128_SHIFT: u32 = 7;
 
@@ -32,36 +30,9 @@ impl Default for Limits {
 
 /// Prefix decoder: at most ten bytes inspected; returns consumed length. This
 /// alone does not assert whole-input canonical uniqueness or exact EOF.
-#[cfg(not(vesper_port))]
-pub fn decode_canonical_u64_leb128(input: &[u8]) -> Result<(u64, usize)> {
-    let mut remaining = LEB128_MAX_BYTES;
-    decode(input, &mut remaining)
-}
-#[cfg(vesper_port)]
 pub fn decode_canonical_u64_leb128(input: &[u8]) -> Result<(u64, usize)> {
     let p = port::vesper::fr_decode(input, LEB128_MAX_BYTES as u64).map_err(port::error)?;
     Ok((p.a, p.b as usize))
-}
-pub(crate) fn decode(input: &[u8], remaining: &mut usize) -> Result<(u64, usize)> {
-    let mut value = 0;
-    const LAST: usize = LEB128_MAX_BYTES - 1;
-    for i in 0..LEB128_MAX_BYTES {
-        charge(remaining, 1)?;
-        let byte = *input
-            .get(i)
-            .ok_or(Error::new(ErrorKind::UnexpectedEof, i))?;
-        if i == LAST && byte > 1 {
-            return Err(Error::new(ErrorKind::Overflow, i));
-        }
-        value |= u64::from(byte & LEB128_PAYLOAD) << (i as u32 * LEB128_SHIFT);
-        if byte & LEB128_MORE == 0 {
-            if i != 0 && byte == 0 {
-                return Err(Error::new(ErrorKind::NonCanonical, i));
-            }
-            return Ok((value, i + 1));
-        }
-    }
-    Err(Error::new(ErrorKind::Overflow, LAST))
 }
 pub const fn encoded_u64_len(mut value: u64) -> usize {
     let mut count = 1;
@@ -71,32 +42,9 @@ pub const fn encoded_u64_len(mut value: u64) -> usize {
     }
     count
 }
-#[cfg(not(vesper_port))]
-pub fn encode_u64_into(value: u64, output: &mut [u8], limits: Limits) -> Result<usize> {
-    let len = encoded_u64_len(value);
-    bound(len, limits.max_output_bytes, ErrorKind::OutputLimit)?;
-    bound(len, limits.max_work, ErrorKind::WorkLimit)?;
-    if output.len() < len {
-        return Err(Error::new(ErrorKind::OutputTooSmall, 0));
-    }
-    write_u64(value, &mut output[..len]);
-    Ok(len)
-}
-#[cfg(vesper_port)]
 pub fn encode_u64_into(value: u64, output: &mut [u8], limits: Limits) -> Result<usize> {
     let lim = port::framing_limits(limits);
     Ok(port::vesper::fr_encode_u64_into(value, output, &lim).map_err(port::error)? as usize)
-}
-fn write_u64(mut value: u64, output: &mut [u8]) {
-    for byte in output {
-        *byte = (value as u8 & LEB128_PAYLOAD)
-            | if value >= u64::from(LEB128_MORE) {
-                LEB128_MORE
-            } else {
-                0
-            };
-        value >>= LEB128_SHIFT;
-    }
 }
 
 /// Explicit remainder owner; safe callers cannot clone the token.
@@ -173,21 +121,6 @@ pub struct Frame<'a> {
     pub payload: &'a [u8],
     pub tail: Remainder<'a>,
 }
-#[cfg(not(vesper_port))]
-fn frame_parts(input: &[u8], limits: Limits) -> Result<(&[u8], usize)> {
-    bound(input.len(), limits.max_input_bytes, ErrorKind::InputLimit)?;
-    let mut work = limits.max_work;
-    let (len, prefix) = decode(input, &mut work)?;
-    let len = usize::try_from(len).map_err(|_| Error::new(ErrorKind::Overflow, 0))?;
-    bound(len, limits.max_payload_bytes, ErrorKind::PayloadLimit)?;
-    let end = add(prefix, len)?;
-    let payload = input
-        .get(prefix..end)
-        .ok_or(Error::new(ErrorKind::UnexpectedEof, input.len()))?;
-    charge(&mut work, len)?;
-    Ok((payload, end))
-}
-#[cfg(vesper_port)]
 fn frame_parts(input: &[u8], limits: Limits) -> Result<(&[u8], usize)> {
     let lim = port::framing_limits(limits);
     let p = port::vesper::fr_frame_parts(input, &lim).map_err(port::error)?;
@@ -208,30 +141,7 @@ pub fn parse_frame_exact(input: &[u8], limits: Limits) -> Result<&[u8]> {
 
 /// Largest payload representable in a three-byte unsigned length.
 pub const MAX_U24_PAYLOAD: usize = 0x00ff_ffff;
-/// Bytes in a u24 frame's big-endian length prefix.
-pub(crate) const U24_HEADER_BYTES: usize = 3;
 
-#[cfg(not(vesper_port))]
-fn u24_frame_parts(input: &[u8], limits: Limits) -> Result<(&[u8], usize)> {
-    bound(input.len(), limits.max_input_bytes, ErrorKind::InputLimit)?;
-    let mut work = limits.max_work;
-    let mut len = 0usize;
-    for i in 0..U24_HEADER_BYTES {
-        charge(&mut work, 1)?;
-        let byte = *input
-            .get(i)
-            .ok_or(Error::new(ErrorKind::UnexpectedEof, i))?;
-        len = (len << 8) | usize::from(byte);
-    }
-    bound(len, limits.max_payload_bytes, ErrorKind::PayloadLimit)?;
-    let end = add(U24_HEADER_BYTES, len)?;
-    let payload = input
-        .get(U24_HEADER_BYTES..end)
-        .ok_or(Error::new(ErrorKind::UnexpectedEof, input.len()))?;
-    charge(&mut work, len)?;
-    Ok((payload, end))
-}
-#[cfg(vesper_port)]
 fn u24_frame_parts(input: &[u8], limits: Limits) -> Result<(&[u8], usize)> {
     let lim = port::framing_limits(limits);
     let p = port::vesper::fr_u24_frame_parts(input, &lim).map_err(port::error)?;
@@ -255,41 +165,11 @@ pub fn parse_u24_frame_exact(input: &[u8], limits: Limits) -> Result<&[u8]> {
 }
 
 /// Encode a frame transactionally, preserving the output on every error.
-#[cfg(not(vesper_port))]
-pub fn encode_u24_frame_into(payload: &[u8], output: &mut [u8], limits: Limits) -> Result<usize> {
-    if payload.len() > MAX_U24_PAYLOAD {
-        return Err(Error::new(ErrorKind::Overflow, 0));
-    }
-    bound(
-        payload.len(),
-        limits.max_payload_bytes,
-        ErrorKind::PayloadLimit,
-    )?;
-    let size = add(U24_HEADER_BYTES, payload.len())?;
-    bound(size, limits.max_output_bytes, ErrorKind::OutputLimit)?;
-    bound(size, limits.max_work, ErrorKind::WorkLimit)?;
-    if output.len() < size {
-        return Err(Error::new(ErrorKind::OutputTooSmall, 0));
-    }
-    let length = payload.len() as u32;
-    output[..U24_HEADER_BYTES].copy_from_slice(&length.to_be_bytes()[1..]);
-    output[U24_HEADER_BYTES..size].copy_from_slice(payload);
-    Ok(size)
-}
-#[cfg(vesper_port)]
 pub fn encode_u24_frame_into(payload: &[u8], output: &mut [u8], limits: Limits) -> Result<usize> {
     let lim = port::framing_limits(limits);
     let n = port::vesper::fr_encode_u24_frame_into(payload, output, &lim).map_err(port::error)?;
     Ok(n as usize)
 }
-#[cfg(not(vesper_port))]
-pub fn parse_u64(input: &[u8], limits: Limits) -> Result<(u64, Remainder<'_>)> {
-    bound(input.len(), limits.max_input_bytes, ErrorKind::InputLimit)?;
-    let mut work = limits.max_work;
-    let (value, count) = decode(input, &mut work)?;
-    Ok((value, Remainder::at(input, count)))
-}
-#[cfg(vesper_port)]
 pub fn parse_u64(input: &[u8], limits: Limits) -> Result<(u64, Remainder<'_>)> {
     let lim = port::framing_limits(limits);
     let p = port::vesper::fr_parse_u64(input, &lim).map_err(port::error)?;
@@ -300,37 +180,11 @@ pub fn parse_u64_exact(input: &[u8], limits: Limits) -> Result<u64> {
     tail.assert_exact_eof().map_err(|e| e.error)?;
     Ok(value)
 }
-#[cfg(not(vesper_port))]
-pub fn frame_encoded_len(payload: &[u8], limits: Limits) -> Result<usize> {
-    bound(
-        payload.len(),
-        limits.max_payload_bytes,
-        ErrorKind::PayloadLimit,
-    )?;
-    let len = u64::try_from(payload.len()).map_err(|_| Error::new(ErrorKind::Overflow, 0))?;
-    let size = add(encoded_u64_len(len), payload.len())?;
-    bound(size, limits.max_output_bytes, ErrorKind::OutputLimit)?;
-    bound(size, limits.max_work, ErrorKind::WorkLimit)?;
-    Ok(size)
-}
-#[cfg(vesper_port)]
 pub fn frame_encoded_len(payload: &[u8], limits: Limits) -> Result<usize> {
     let lim = port::framing_limits(limits);
     let n = port::vesper::fr_frame_encoded_len(payload.len() as u64, &lim).map_err(port::error)?;
     Ok(n as usize)
 }
-#[cfg(not(vesper_port))]
-pub fn encode_frame_into(payload: &[u8], output: &mut [u8], limits: Limits) -> Result<usize> {
-    let size = frame_encoded_len(payload, limits)?;
-    if output.len() < size {
-        return Err(Error::new(ErrorKind::OutputTooSmall, 0));
-    }
-    let prefix = size - payload.len();
-    write_u64(payload.len() as u64, &mut output[..prefix]);
-    output[prefix..size].copy_from_slice(payload);
-    Ok(size)
-}
-#[cfg(vesper_port)]
 pub fn encode_frame_into(payload: &[u8], output: &mut [u8], limits: Limits) -> Result<usize> {
     let lim = port::framing_limits(limits);
     let n = port::vesper::fr_encode_frame_into(payload, output, &lim).map_err(port::error)?;

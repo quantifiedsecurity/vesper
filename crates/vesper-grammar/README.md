@@ -1,11 +1,12 @@
 # vesper-grammar
 
 > **Port freeze (2026-11-18):** this crate is ported to Vesper (port wave P1
-> lane 9, [#906](https://github.com/robot-head/vesper/issues/906)). Its Rust
-> code takes bug fixes only, and the port is the default build (the 1.50x
-> speed bar was waived on 2026-11-30; speed follow-up
+> lane 9, [#906](https://github.com/robot-head/vesper/issues/906)). The port
+> is the default build (the 1.50x speed bar was waived on 2026-11-30; speed
+> follow-up [#4209](https://github.com/robot-head/vesper/issues/4209)). The
+> Rust implementation survives only in the frozen seed copy, `seed/`, which
+> the compiler links; it takes bug fixes only.
 
-> [#4209](https://github.com/robot-head/vesper/issues/4209)).
 Dependency-free, safe scalar host implementations of an explicit [manuscript §30](../../docs/manuscript/README.md) subset:
 canonical unsigned LEB128, dependent-length frames, validated primitive Arrow
 signed-i64 buffers, executable deterministic byte-FIRST grammars and canonical

@@ -1,4 +1,4 @@
-//! The port-backed build's glue (cfg(vesper_port)): converts limits to the
+//! The port glue: converts limits to the
 //! word slices and failure records of the Vesper library `grammar`
 //! (`vesper/src/lib.ves`), and back. The public functions of each module
 //! forward here; the Rust bodies they replace are the seed copy's.

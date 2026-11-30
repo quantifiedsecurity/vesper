@@ -1,12 +1,10 @@
 //! Executable scalar host subset of design §38. No source macros, general PEG,
 //! SIMD, constant-time parsing or source/extraction proof claims.
-// The seed build (the compiler's copy) stays safe. The port-backed build
-// links the Vesper port through the generated binding, which calls the C ABI;
-// every other module stays free of unsafe code.
-#![cfg_attr(not(vesper_port), forbid(unsafe_code))]
-#![cfg_attr(vesper_port, deny(unsafe_code))]
-// In the port-backed build the Rust bodies the port replaces are unused.
-#![cfg_attr(vesper_port, allow(dead_code, unused_imports))]
+// Every parser runs in the Vesper port, which this crate links through the
+// generated binding and calls over the C ABI; every other module stays free
+// of unsafe code. The Rust implementation lives only in the frozen seed copy,
+// seed/ (package vesper-grammar-seed), which the compiler links.
+#![deny(unsafe_code)]
 #![doc = include_str!("../README.md")]
 
 pub mod arrow;
@@ -20,19 +18,15 @@ pub mod protobuf;
 
 // Generated and committed, but kept outside src/ so formatters, which
 // check every file under src/, never reflow it (see the porting recipe).
-#[cfg(vesper_port)]
 #[allow(unsafe_code)]
 #[rustfmt::skip]
 #[path = "../port/binding.rs"]
 mod port_binding;
-#[cfg(vesper_port)]
 mod port;
 
-/// Which build this is: `"vesper"` when the Vesper port runs (package
-/// `vesper-grammar`, the default build), and `"rust"` otherwise (the seed
-/// copy `vesper-grammar-seed` that the compiler links, or this package with
-/// `--no-default-features`).
-pub const IMPLEMENTATION: &str = if cfg!(vesper_port) { "vesper" } else { "rust" };
+/// Which build this is: `"vesper"` here. The frozen Rust seed copy
+/// `vesper-grammar-seed`, which the compiler links, reports `"rust"`.
+pub const IMPLEMENTATION: &str = "vesper";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ErrorKind {
@@ -79,22 +73,3 @@ impl core::fmt::Display for Error {
 }
 impl std::error::Error for Error {}
 pub type Result<T> = core::result::Result<T, Error>;
-pub(crate) fn add(a: usize, b: usize) -> Result<usize> {
-    a.checked_add(b).ok_or(Error::new(ErrorKind::Overflow, 0))
-}
-pub(crate) fn mul(a: usize, b: usize) -> Result<usize> {
-    a.checked_mul(b).ok_or(Error::new(ErrorKind::Overflow, 0))
-}
-pub(crate) fn bound(n: usize, max: usize, kind: ErrorKind) -> Result<()> {
-    if n > max {
-        Err(Error::new(kind, 0))
-    } else {
-        Ok(())
-    }
-}
-pub(crate) fn charge(remaining: &mut usize, units: usize) -> Result<()> {
-    *remaining = remaining
-        .checked_sub(units)
-        .ok_or(Error::new(ErrorKind::WorkLimit, 0))?;
-    Ok(())
-}
