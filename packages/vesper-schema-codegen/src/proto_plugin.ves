@@ -1,6 +1,7 @@
 use self::proto_map::{emit_mapped_framed_codec, emit_mapped_repeated_codec, emit_mapped_u64_codec};
 use self::proto_interop_repeated::{normalized_source};
 use self::proto_message::{parse_message, Syntax};
+use self::proto_presence::{parse_presence};
 
 pub const EXPLICIT_PRESENCE_PROFILE: Str = "explicit-presence/1";
 pub const EDITIONS_WIRE_PROFILE: Str = "editions-wire/1";
@@ -78,7 +79,12 @@ pub fn compile_editions_wire(
     }
     let normalized = match normalized_source(in schema) {
         Option::Some(value) => value,
-        Option::None => return Result::Err(CompileError::InvalidSchemaPathOrLimit),
+        Option::None =>
+            match parse_presence(in schema, limits.max_schema_bytes, limits.max_fields)
+        {
+            Option::Some(value) => value.normalized,
+            Option::None => return Result::Err(CompileError::InvalidSchemaPathOrLimit),
+        },
     };
     let parsed = match parse_message(in normalized.as_slice()) {
         Option::Some(value) => value,
@@ -124,6 +130,18 @@ pub fn compile_editions_wire(
 test {
     use self::proto_map::{decode_map};
 
+    fn contains(in text: Slice[u8], in fragment: Slice[u8]) -> bool {
+        if text.len() < fragment.len() {
+            return false;
+        }
+        for index in 0..wrapping_add(wrapping_sub(text.len(), fragment.len()), 1) {
+            if text[index..wrapping_add(index, fragment.len())].eq(in fragment) {
+                return true;
+            }
+        }
+        false
+    }
+
     fn limits() -> CompileLimits {
         CompileLimits {
             max_schema_bytes: 128,
@@ -168,6 +186,40 @@ test {
             Option::Some(value) => value.entries.len() == 3,
             Option::None => false,
         }
+    }
+
+    fn test_compiles_presence_overrides_and_original_source_lines() -> bool {
+        let schema = "edition = \"2024\";\noption features.field_presence =\n IMPLICIT;\npackage acme;\nmessage M {\n uint64 a = 1;\n uint64 b = 2 [features.field_presence = EXPLICIT];\n}";
+        let mut bounded = limits();
+        bounded.max_schema_bytes = 256;
+        let output = match compile_editions_wire(
+            in EDITIONS_WIRE_PROFILE.as_bytes(),
+            in schema.as_bytes(),
+            in "/in/a.proto".as_bytes(),
+            in "acme".as_bytes(),
+            bounded
+        ) {
+            Result::Ok(value) => value,
+            Result::Err(_) => return false,
+        };
+        let map = match decode_map(
+            in output.source_map.as_slice(),
+            output.source.len(),
+            bounded.max_map_bytes,
+            3
+        ) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let field = match map.entries.try_get(2) {
+            Option::Some(value) => value,
+            Option::None => return false
+        };
+        field.source_line == 7
+            && contains(in output.source.as_slice(), in "pub pb_a: u64".as_bytes())
+            && contains(in output.source.as_slice(), in "pub pb_b: Option[u64]".as_bytes())
+            && contains(in output.source.as_slice(), in "if message.pb_a == 0".as_bytes())
+            && contains(in output.source.as_slice(), in "values.push(message.pb_b)".as_bytes())
     }
 
     fn test_editions_profile_and_limits_fail_closed() -> bool {

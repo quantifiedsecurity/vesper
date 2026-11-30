@@ -13,6 +13,7 @@ const PREVIOUS_EQUALS_OFFSET: u64 = 2;
 const EDITION_HEADER_TOKENS: u64 = 4;
 const MESSAGE_DEPTH: u64 = 1;
 const SPACE: u8 = 32;
+const PRESENCE_MEMBER: Str = "field_presence";
 
 // LEGACY_REQUIRED needs initialization and merge checks not yet implemented;
 // callers must reject it rather than treating it as ordinary explicit presence.
@@ -29,6 +30,29 @@ pub copy struct ResolvedPresence {
 pub struct PresenceDocument {
     pub normalized: ChunkSeq[u8],
     pub fields: ChunkSeq[ResolvedPresence],
+}
+
+// The common schemas without presence features need no normalization.
+pub fn has_presence_feature(in source: Slice[u8]) -> bool {
+    let member = PRESENCE_MEMBER.as_bytes();
+    if source.len() < member.len() {
+        return false;
+    }
+    for index in 0..wrapping_add(wrapping_sub(source.len(), member.len()), 1) {
+        if source[index..wrapping_add(index, member.len())].eq(in member) {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn field_presence(in fields: Slice[ResolvedPresence], number: u64) -> Option[FieldPresence] {
+    for field in fields {
+        if field.number == number {
+            return Option::Some(field.presence);
+        }
+    }
+    Option::None
 }
 
 fn word(
@@ -79,6 +103,8 @@ pub fn parse_presence(
         } else {
             word(in source, in tokens, wrapping_sub(index, 1), in ";".as_bytes())
                 || word(in source, in tokens, wrapping_sub(index, 1), in "{".as_bytes())
+                || (depth == 0
+                    && word(in source, in tokens, wrapping_sub(index, 1), in "}".as_bytes()))
         };
         let option = boundary && word(in source, in tokens, index, in "option".as_bytes());
         if option || bracket {
@@ -293,6 +319,19 @@ pub fn resolve_scalar_presence(
 }
 
 test {
+    fn test_file_presence_option_after_message() -> bool {
+        let schema = "edition = \"2024\"; message M { uint64 a = 1; } option features.field_presence = IMPLICIT;";
+        let parsed = match parse_presence(in schema.as_bytes(), 128, 1) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        match parsed.fields.try_get(0) {
+            Option::Some(field) =>
+                field.number == 1 && field.presence == FieldPresence::ImplicitPresence,
+            Option::None => false,
+        }
+    }
+
     fn test_parse_presence_inheritance_and_offsets() -> bool {
         let schema = "edition = \"2024\"; option features.field_presence = IMPLICIT; message M { option features.field_presence = EXPLICIT; uint64 a = 1; uint64 b = 2 [features.field_presence = IMPLICIT]; }";
         let result = match parse_presence(in schema.as_bytes(), 256, 2) {

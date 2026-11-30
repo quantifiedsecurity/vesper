@@ -1,5 +1,7 @@
 use self::proto_message::{parse_message};
-use self::proto_presence::{resolve_scalar_presence, FieldPresence};
+use self::proto_presence::{
+    resolve_scalar_presence, field_presence, FieldPresence, ResolvedPresence
+};
 use self::proto_compile::{compile_scalar_schema, compile_mixed_schema, compile_dynamic_schema};
 use self::proto_dynamic::{Kind as DynamicKind};
 use self::proto_scalar_codec::{ScalarKind, ScalarField, ScalarValue, encode, decode};
@@ -442,8 +444,11 @@ fn emit_typed_codec(
         Option::None => return Option::None,
     };
     output.extend(in "\n".as_bytes());
+    let presences = ChunkSeq::new[ResolvedPresence]();
     let declaration = match emit_record_origins(
         in source,
+        in source,
+        in presences.as_slice(),
         max_source_bytes,
         max_fields,
         mixed,
@@ -712,7 +717,16 @@ pub fn emit_with_origins(
     max_source_bytes: u64,
     max_fields: u64
 ) -> Option[EmittedMessage] {
-    emit_record_origins(in source, max_source_bytes, max_fields, false, false)
+    let fields = ChunkSeq::new[ResolvedPresence]();
+    emit_record_origins(
+        in source,
+        in source,
+        in fields.as_slice(),
+        max_source_bytes,
+        max_fields,
+        false,
+        false
+    )
 }
 
 pub fn emit_mixed_with_origins(
@@ -720,7 +734,16 @@ pub fn emit_mixed_with_origins(
     max_source_bytes: u64,
     max_fields: u64
 ) -> Option[EmittedMessage] {
-    emit_record_origins(in source, max_source_bytes, max_fields, true, false)
+    let fields = ChunkSeq::new[ResolvedPresence]();
+    emit_record_origins(
+        in source,
+        in source,
+        in fields.as_slice(),
+        max_source_bytes,
+        max_fields,
+        true,
+        false
+    )
 }
 
 // Editions declarations apply proto3's implicit presence default to
@@ -730,11 +753,43 @@ pub fn emit_editions_origins(
     max_source_bytes: u64,
     max_fields: u64
 ) -> Option[EmittedMessage] {
-    emit_record_origins(in source, max_source_bytes, max_fields, false, true)
+    let fields = ChunkSeq::new[ResolvedPresence]();
+    emit_record_origins(
+        in source,
+        in source,
+        in fields.as_slice(),
+        max_source_bytes,
+        max_fields,
+        false,
+        true
+    )
+}
+
+pub fn emit_editions_presence_origins(
+    in source: Slice[u8],
+    in normalized: Slice[u8],
+    in fields: Slice[ResolvedPresence],
+    max_source_bytes: u64,
+    max_fields: u64
+) -> Option[EmittedMessage] {
+    if source.len() != normalized.len() {
+        return Option::None;
+    }
+    emit_record_origins(
+        in source,
+        in normalized,
+        in fields,
+        max_source_bytes,
+        max_fields,
+        false,
+        true
+    )
 }
 
 fn emit_record_origins(
     in source: Slice[u8],
+    in normalized: Slice[u8],
+    in presences: Slice[ResolvedPresence],
     max_source_bytes: u64,
     max_fields: u64,
     mixed: bool,
@@ -743,7 +798,7 @@ fn emit_record_origins(
     if source.len() > max_source_bytes {
         return Option::None;
     }
-    let message = match parse_message(in source) {
+    let message = match parse_message(in normalized) {
         Option::Some(value) => value,
         Option::None => return Option::None,
     };
@@ -793,13 +848,18 @@ fn emit_record_origins(
             field.number
         ));
         let implicit = if editions {
-            match resolve_scalar_presence(
-                message.syntax,
-                field.optional,
-                Option::None,
-                Option::None,
-                Option::None
-            ) {
+            let resolved = if presences.len() > 0 {
+                field_presence(in presences, field.number)
+            } else {
+                resolve_scalar_presence(
+                    message.syntax,
+                    field.optional,
+                    Option::None,
+                    Option::None,
+                    Option::None
+                )
+            };
+            match resolved {
                 Option::Some(value) => value == FieldPresence::ImplicitPresence,
                 Option::None => return Option::None,
             }
