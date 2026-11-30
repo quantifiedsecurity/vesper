@@ -1154,6 +1154,7 @@ fn wasm_build_matches_the_rust_pass() {
         ("missing-entry.ves", "fn other() -> i64 { 42 }"),
         ("generic-entry.ves", "fn main[T](in x: T) -> i64 { 42 }"),
         ("inout-entry.ves", "fn main(inout x: i64) -> i64 { x }"),
+        ("float32-export.ves", "fn main(x: f32) -> f32 { x }"),
         (
             "open-entry-row.ves",
             "fn main[r: eff]() -> i64 eff [r] { 42 }",
@@ -1248,6 +1249,7 @@ fn wasm_build_matches_the_rust_pass() {
                 || relative.ends_with("-inout-effect-argument.ves")
                 || relative.ends_with("/generic-effect-handler.ves")
                 || relative.ends_with("/reachable-function-limit.ves")
+                || relative.ends_with("/float32-export.ves")
                 || matches!(
                     relative.as_str(),
                     "tests/fixtures/integer_widths/kinds.ves"
