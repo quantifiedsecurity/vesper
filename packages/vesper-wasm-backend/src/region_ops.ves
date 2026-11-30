@@ -7,9 +7,9 @@ use @vesper/check-fip::layout::{NO_SIZE, layout_size, sizes_new};
 use self::err::{K_NOT_PORTED, WErr, werr_syms};
 use self::lower::{
     F_STATE, L, OP_BLOCK, OP_ELSE, OP_END, OP_I64_ADD, OP_I64_EQ, OP_I64_EQZ, OP_I64_GT_U,
-    OP_I64_NE, OP_I64_SUB, OP_IF, OP_LOOP, OP_UNREACHABLE
+    OP_I64_LT_U, OP_I64_NE, OP_I64_SUB, OP_IF, OP_LOOP, OP_UNREACHABLE
 };
-use self::plan::{SH_SCALAR, prefixed_key};
+use self::plan::{SH_FUNCTION, SH_SCALAR, prefixed_key};
 
 const NONE32: u32 = 4294967295;
 const STATE_LIMIT: u64 = 0;
@@ -112,6 +112,39 @@ impl L {
         self.store(frame, F_STATE, zero);
     }
 
+    // The tail-call evacuation overwrites addresses at or above its mark.
+    // Keep recycled slots below the mark available for later region blocks.
+    pub fn prune_reclaimed_region_slots(inout self, mark: u32) {
+        if self.region_free == NONE32 {
+            return;
+        }
+        let retained = self.region_word(0);
+        let slot = self.local();
+        self.cur_fn.code.global_get(self.region_free);
+        self.cur_fn.code.set(slot);
+        self.cur_fn.code.open(OP_BLOCK);
+        self.cur_fn.code.open(OP_LOOP);
+        self.cur_fn.code.get(slot);
+        self.cur_fn.code.op(OP_I64_EQZ);
+        self.cur_fn.code.br_if(1);
+        let next = self.region_field(slot, SLOT_NEXT_OWNED);
+        self.cur_fn.code.get(slot);
+        self.cur_fn.code.get(mark);
+        self.cur_fn.code.op(OP_I64_LT_U);
+        self.cur_fn.code.open(OP_IF);
+        self.store(slot, SLOT_NEXT_OWNED, retained);
+        self.cur_fn.code.get(slot);
+        self.cur_fn.code.set(retained);
+        self.cur_fn.code.op(OP_END);
+        self.cur_fn.code.get(next);
+        self.cur_fn.code.set(slot);
+        self.cur_fn.code.br(0);
+        self.cur_fn.code.op(OP_END);
+        self.cur_fn.code.op(OP_END);
+        self.cur_fn.code.get(retained);
+        self.cur_fn.code.global_set(self.region_free);
+    }
+
     fn region_slot(inout self, state: u32, kind: u64, value: u32, charge: u32) -> u32 {
         let slot = self.local();
         self.cur_fn.code.global_get(self.region_free);
@@ -152,7 +185,7 @@ impl L {
             return value;
         }
         let shape = self.ctx.shape(ty);
-        if shape.kind == SH_SCALAR {
+        if shape.kind == SH_SCALAR || shape.kind == SH_FUNCTION {
             return value;
         }
         let copy = self.copy_fn(ty);

@@ -1003,7 +1003,7 @@ fn row_labels(inout ctx: Cx, inout out: ChunkSeq[u32], base: u32) {
         let effect = ctx.facts.eff(add(sig.eff_start, i));
         if effect.label != NONE32 && ctx.names.byte(effect.label, 0) != 36 {
             sorted_insert(in ctx.names, inout out, effect.label);
-            if effect.name == ctx.known.region {
+            if ctx.facts.builtin_region && effect.name == ctx.known.region {
                 let identity = function_region_name(inout ctx.names, base, i);
                 sorted_insert(in ctx.names, inout out, identity);
             }
@@ -1019,7 +1019,10 @@ fn region_row_keys(inout ctx: Cx, inout keys: ChunkSeq[u32]) {
             let row = ctx.facts.sig(wrapping_sub(sig, 1));
             for j in 0..row.eff_count {
                 let effect = ctx.facts.eff(add(row.eff_start, j));
-                if effect.name == ctx.known.region && effect.label != NONE32 {
+                if ctx.facts.builtin_region
+                    && effect.name == ctx.known.region
+                    && effect.label != NONE32
+                {
                     let identity = function_region_name(inout ctx.names, base, j);
                     let key = prefixed_key(inout ctx, true, identity);
                     sorted_insert(in ctx.names, inout keys, key);
@@ -2128,39 +2131,39 @@ const ASCII_ZERO: u8 = 48;
 const ASCII_NINE: u8 = 57;
 const DECIMAL_RADIX: u64 = 10;
 
-fn region_capacity(in ctx: Cx, pattern: u64) -> u64 {
+fn region_capacity(in ctx: Cx, pattern: u64) -> Option[u64] {
     if hop(in ctx, pattern) != widen_u64(Pat::Bind) {
-        return 0;
+        return Option::None;
     }
     let name = n32(hop(in ctx, add(pattern, PATTERN_BIND_SYM)));
     if ctx.names.spells(name, in REGION_MARKER.as_bytes()) {
-        return REGION_DEFAULT_CAPACITY;
+        return Option::Some(REGION_DEFAULT_CAPACITY);
     }
     let prefix = REGION_MARKER_CAPACITY.as_bytes();
     let count = ctx.names.size(name);
     if count <= prefix.len() {
-        return 0;
+        return Option::None;
     }
     for i in 0..prefix.len() {
         if ctx.names.byte(name, i) != prefix.try_get(i).unwrap_or(0) {
-            return 0;
+            return Option::None;
         }
     }
     let mut value: u64 = 0;
     for i in prefix.len()..count {
         let digit = ctx.names.byte(name, i);
         if digit < ASCII_ZERO || digit > ASCII_NINE {
-            return 0;
+            return Option::None;
         }
         value = wrapping_add(
             wrapping_mul(value, DECIMAL_RADIX),
             widen_u64(wrapping_sub(digit, ASCII_ZERO))
         );
         if value > REGION_MAX_CAPACITY {
-            return 0;
+            return Option::None;
         }
     }
-    value
+    Option::Some(value)
 }
 
 // `analysis::handler`: the handler of the `handle` instruction with
@@ -2373,7 +2376,12 @@ fn handler(
         let label_key = prefixed_key(inout ctx, true, label);
         p_hw.push(label_key);
     }
-    let identity = if label != NONE32 && effect_name == ctx.known.region {
+    let region = if ctx.facts.builtin_region && label != NONE32 && effect_name == ctx.known.region {
+        region_capacity(in ctx, ret_pat)
+    } else {
+        Option::None
+    };
+    let identity = if region.is_some() {
         let symbol = region_identity(inout ctx.names, start);
         p_hw.push(prefixed_key(inout ctx, true, symbol));
         symbol
@@ -2381,11 +2389,7 @@ fn handler(
         NONE32
     };
     let key_count = wrapping_sub(p_hw.len(), key_start);
-    let capacity = if identity == NONE32 {
-        0
-    } else {
-        region_capacity(in ctx, ret_pat)
-    };
+    let capacity = region.unwrap_or(0);
     let body_type = ctx.subst(ctx.ir.info(wrapping_sub(body_found, 1)).result, in outer_vars);
     let body = instance_name(inout ctx, body_fn, in vars);
     let ret = instance_name(inout ctx, ret_fn, in vars);
