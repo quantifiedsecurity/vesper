@@ -121,7 +121,28 @@ pub fn interner_with_capacity(n: u64) -> Interner {
     }
 }
 
+// Each scalar sequence owns its backing storage in the active heap.
+fn copy_index_words[T: mod copy](in words: ChunkSeq[T]) -> ChunkSeq[T] {
+    let mut copied = ChunkSeq::with_capacity[T](words.len());
+    copied.extend(in words.as_slice());
+    copied
+}
+
 impl Interner {
+    // Relocate an interner before the caller resets the heap that owns it.
+    // Copy the probe layout together with its mask to preserve every symbol id.
+    pub fn deep_clone_in_heap(in self) -> Interner {
+        let mut text = String::new();
+        text.push_str(in self.text.as_str());
+        Interner {
+            text: text,
+            starts: copy_index_words[u64](in self.starts),
+            hashes: copy_index_words[u64](in self.hashes),
+            slots: copy_index_words[u32](in self.slots),
+            mask: self.mask,
+        }
+    }
+
     // The number of distinct symbols.
     pub fn len(in self) -> u64 {
         self.hashes.len()
@@ -517,6 +538,30 @@ test {
             }
         }
         table.len() == len
+    }
+
+    // @case empty(0)
+    // @case grown(40)
+    fn test_relocated_index_is_independent(n: u64) -> bool {
+        let mut source = interner_new();
+        for i in 0..n {
+            let mut name = String::new();
+            name.push_char(wrapping_u32(wrapping_add(955, i)));
+            source.intern(in name);
+        }
+        let mut copied = source.deep_clone_in_heap();
+        for i in 0..n {
+            let mut name = String::new();
+            name.push_char(wrapping_u32(wrapping_add(955, i)));
+            let sym = symbol_from_id(wrapping_u32(i));
+            if copied.lookup(in name) != Option::Some(sym) || !copied.symbol_eq(sym, in name) {
+                return false;
+            }
+        }
+        copied.intern(in "copy").index() == n
+            && source.intern(in "source").index() == n
+            && copied.lookup(in "source") == Option::None
+            && source.lookup(in "copy") == Option::None
     }
 
     // The last `::` segment of an interned path is looked up in place,
