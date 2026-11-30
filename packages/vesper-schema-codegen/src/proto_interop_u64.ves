@@ -19,9 +19,11 @@ const VARINT_LAST_PAYLOAD_MAX: u8 = 1;
 const FIELD_KEY_SHIFT: u32 = 3;
 const UINT64_TYPE: Str = "uint64";
 const UINT32_TYPE: Str = "uint32";
+const SINT32_TYPE: Str = "sint32";
+const SINT64_TYPE: Str = "sint64";
 const BOOL_TYPE: Str = "bool";
 
-// Compile the supported flat singular unsigned integer and bool subset into the sorted
+// Compile the supported flat singular varint scalar subset into the sorted
 // numeric descriptor required by the interoperable codec. Unsupported types
 // and repeated fields fail closed instead of producing partial descriptors.
 pub fn compile_schema(
@@ -54,6 +56,8 @@ pub fn compile_schema(
         if field.repeated
             || (!source[field.type_start..field.type_end].eq(in UINT64_TYPE.as_bytes())
                 && !source[field.type_start..field.type_end].eq(in UINT32_TYPE.as_bytes())
+                && !source[field.type_start..field.type_end].eq(in SINT32_TYPE.as_bytes())
+                && !source[field.type_start..field.type_end].eq(in SINT64_TYPE.as_bytes())
                 && !source[field.type_start..field.type_end].eq(in BOOL_TYPE.as_bytes()))
         {
             return Option::None;
@@ -82,7 +86,7 @@ pub fn compile_schema(
 }
 
 // Generate a declaration and wire-presence codec for supported singular
-// unsigned integer and bool messages. Descriptor order is ascending field number; values retain
+// scalar messages. Descriptor order is ascending field number; values retain
 // wire presence and unknown fields for interoperable forwarding. The emitted
 // declaration and typed decoder apply proto3 defaults and supported Editions
 // feature overrides.
@@ -136,6 +140,16 @@ pub fn emit_codec_origins(
         in "use @vesper-codegen/core::proto_interop_u64::{decode, encode, DecodedU64};\n\n"
             .as_bytes()
     );
+    for field in message.fields.as_slice() {
+        let spelling = source[field.type_start..field.type_end];
+        if spelling.eq(in SINT32_TYPE.as_bytes()) || spelling.eq(in SINT64_TYPE.as_bytes()) {
+            output.extend(
+                in "use @vesper-codegen/core::proto_scalar_codec::{zigzag32_encode, zigzag32_decode, zigzag64_encode, zigzag64_decode};\n\n"
+                    .as_bytes()
+            );
+            break;
+        }
+    }
     let base = output.len();
     output.extend(in declaration.source.as_slice());
     let mut origins = ChunkSeq::new[Origin]();
@@ -242,6 +256,8 @@ pub fn emit_codec_origins(
         };
         let boolean = source[field.type_start..field.type_end].eq(in BOOL_TYPE.as_bytes());
         let uint32 = source[field.type_start..field.type_end].eq(in UINT32_TYPE.as_bytes());
+        let signed32 = source[field.type_start..field.type_end].eq(in SINT32_TYPE.as_bytes());
+        let signed64 = source[field.type_start..field.type_end].eq(in SINT64_TYPE.as_bytes());
         if boolean && presence == FieldPresence::ImplicitPresence {
             output.extend(
                 in "Option::Some(Option::Some(value)) => value != 0, Option::Some(Option::None) => false, Option::None => return Option::None },\n"
@@ -252,6 +268,29 @@ pub fn emit_codec_origins(
                 in "Option::Some(Option::Some(value)) => Option::Some(value != 0), Option::Some(Option::None) => Option::None, Option::None => return Option::None },\n"
                     .as_bytes()
             );
+        } else if signed32 || signed64 {
+            let conversion = if signed32 {
+                "zigzag32_decode"
+            } else {
+                "zigzag64_decode"
+            };
+            output.extend(in "Option::Some(Option::Some(value)) => ".as_bytes());
+            if presence != FieldPresence::ImplicitPresence {
+                output.extend(in "Option::Some(".as_bytes());
+            }
+            output.extend(in conversion.as_bytes());
+            output.extend(in "(value)".as_bytes());
+            if presence == FieldPresence::ImplicitPresence {
+                output.extend(
+                    in ", Option::Some(Option::None) => 0, Option::None => return Option::None },\n"
+                        .as_bytes()
+                );
+            } else {
+                output.extend(
+                    in "), Option::Some(Option::None) => Option::None, Option::None => return Option::None },\n"
+                        .as_bytes()
+                );
+            }
         } else if uint32 && presence == FieldPresence::ImplicitPresence {
             output.extend(
                 in "Option::Some(Option::Some(value)) => wrapping_u32(value), Option::Some(Option::None) => 0, Option::None => return Option::None },\n"
@@ -305,6 +344,10 @@ pub fn emit_codec_origins(
                 };
                 let boolean = source[field.type_start..field.type_end].eq(in BOOL_TYPE.as_bytes());
                 let uint32 = source[field.type_start..field.type_end].eq(in UINT32_TYPE.as_bytes());
+                let signed32 = source[field.type_start..field.type_end]
+                    .eq(in SINT32_TYPE.as_bytes());
+                let signed64 = source[field.type_start..field.type_end]
+                    .eq(in SINT64_TYPE.as_bytes());
                 if boolean && presence == FieldPresence::ImplicitPresence {
                     output.extend(in "if message.pb_".as_bytes());
                     output.extend(in source[field.name_start..field.name_end]);
@@ -316,6 +359,27 @@ pub fn emit_codec_origins(
                         in " { Option::Some(value) => Option::Some(if value { 1 } else { 0 }), Option::None => Option::None }"
                             .as_bytes()
                     );
+                } else if signed32 || signed64 {
+                    let conversion = if signed32 {
+                        "zigzag32_encode"
+                    } else {
+                        "zigzag64_encode"
+                    };
+                    if presence == FieldPresence::ImplicitPresence {
+                        output.extend(in "if message.pb_".as_bytes());
+                        output.extend(in source[field.name_start..field.name_end]);
+                        output.extend(in " == 0 { Option::None } else { Option::Some(".as_bytes());
+                        output.extend(in conversion.as_bytes());
+                        output.extend(in "(message.pb_".as_bytes());
+                        output.extend(in source[field.name_start..field.name_end]);
+                        output.extend(in ")) }".as_bytes());
+                    } else {
+                        output.extend(in "match message.pb_".as_bytes());
+                        output.extend(in source[field.name_start..field.name_end]);
+                        output.extend(in " { Option::Some(value) => Option::Some(".as_bytes());
+                        output.extend(in conversion.as_bytes());
+                        output.extend(in "(value)), Option::None => Option::None }".as_bytes());
+                    }
                 } else if uint32 && presence == FieldPresence::ImplicitPresence {
                     output.extend(in "if message.pb_".as_bytes());
                     output.extend(in source[field.name_start..field.name_end]);
@@ -528,6 +592,20 @@ pub fn encode(
 }
 
 test {
+    fn test_generates_signed_zigzag_codecs() -> bool {
+        let schema = "syntax = \"proto3\"; message M { sint32 a = 1; optional sint64 b = 2; }";
+        let emitted = match emit_codec_origins(in schema.as_bytes(), 128, 2, 8192) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        contains(in emitted.source.as_slice(), in "pub pb_a: i32".as_bytes())
+            && contains(in emitted.source.as_slice(), in "pub pb_b: Option[i64]".as_bytes())
+            && contains(in emitted.source.as_slice(), in "zigzag32_decode(value)".as_bytes())
+            && contains(
+                in emitted.source.as_slice(),
+                in "Option::Some(zigzag64_encode(value))".as_bytes()
+            )
+    }
     fn test_generates_uint32_presence_and_conversions() -> bool {
         let schema = "syntax = \"proto3\"; message M { uint32 a = 1; optional uint32 b = 2; bool c = 3; }";
         let emitted = match emit_codec_origins(in schema.as_bytes(), 128, 3, 8192) {
