@@ -1,0 +1,308 @@
+// A bounded pseudo-Boolean cutting-planes checker. Each row represents
+// sum(coeff[j] * literal[j]) >= bound over Boolean literals fixed by the
+// caller. Adjacent even/odd columns represent a literal and its complement;
+// their meaning must be the same in every row.
+// Input rows are trusted premises supplied by the caller; proof steps can only
+// use those rows or previously validated steps. Arithmetic overflow rejects.
+// This is a subset of VeriPB, not a VeriPB file parser or a big-int kernel.
+
+pub const ADD: u64 = 0;
+pub const MULTIPLY: u64 = 1;
+pub const DIVIDE: u64 = 2;
+pub const SATURATE: u64 = 3;
+pub const COMPLEMENT: u64 = 4;
+const MAX_COLUMNS: u64 = 256;
+const MAX_ROWS: u64 = 4096;
+
+fn at(in values: ChunkSeq[u64], index: u64) -> u64 {
+    values.try_get(index).unwrap_or(0)
+}
+
+fn ceiling_divide(value: u64, divisor: u64) -> u64 {
+    if divisor == 0 {
+        return 0;
+    }
+    let q = value / divisor;
+    let r = value % divisor;
+    if r == 0 { q } else { wrapping_add(q, 1) }
+}
+
+// `left` and `right` address the original rows followed by previous steps.
+// For MULTIPLY and DIVIDE, `right` is a nonzero scalar instead of a row ID.
+// The final derived row is accepted only if its maximum possible left side
+// is strictly smaller than its bound.
+pub fn check_conflict(
+    columns: u64,
+    in input_coefficients: ChunkSeq[u64],
+    in input_bounds: ChunkSeq[u64],
+    in rules: ChunkSeq[u64],
+    in left: ChunkSeq[u64],
+    in right: ChunkSeq[u64]
+) -> bool {
+    if columns > MAX_COLUMNS
+        || input_bounds.len() == 0
+        || input_bounds.len() > MAX_ROWS
+        || rules.len() > wrapping_sub(MAX_ROWS, input_bounds.len())
+        || rules.len() != left.len()
+        || rules.len() != right.len()
+        || input_coefficients.len() != wrapping_mul(columns, input_bounds.len())
+    {
+        return false;
+    }
+    let mut coeffs = ChunkSeq::new[u64]();
+    coeffs.extend(in input_coefficients.as_slice());
+    let mut bounds = ChunkSeq::new[u64]();
+    bounds.extend(in input_bounds.as_slice());
+    for step in 0..rules.len() {
+        let rule = at(in rules, step);
+        let x = at(in left, step);
+        let y = at(in right, step);
+        if x >= bounds.len() {
+            return false;
+        }
+        if rule == ADD {
+            if y >= bounds.len() {
+                return false;
+            }
+        } else if rule == MULTIPLY || rule == DIVIDE {
+            if y == 0 {
+                return false;
+            }
+        } else if rule == COMPLEMENT {
+            if columns % 2 != 0 {
+                return false;
+            }
+        } else if rule != SATURATE {
+            return false;
+        }
+        let bound = at(in bounds, x);
+        let mut output_bound = bound;
+        if rule == ADD {
+            output_bound = match checked_add_u64(bound, at(in bounds, y)) {
+                Option::Some(v) => v,
+                Option::None => return false
+            };
+        } else if rule == MULTIPLY {
+            output_bound = match checked_mul_u64(bound, y) {
+                Option::Some(v) => v,
+                Option::None => return false
+            };
+        } else if rule == DIVIDE {
+            output_bound = ceiling_divide(bound, y);
+        } else if rule == COMPLEMENT {
+            for pair in 0..(columns / 2) {
+                let first = wrapping_add(wrapping_mul(x, columns), wrapping_mul(pair, 2));
+                let a = at(in coeffs, first);
+                let b = at(in coeffs, wrapping_add(first, 1));
+                let common = if a < b { a } else { b };
+                if common >= output_bound {
+                    output_bound = 0;
+                } else {
+                    output_bound = wrapping_sub(output_bound, common);
+                }
+            }
+        }
+        for column in 0..columns {
+            let value = at(in coeffs, wrapping_add(wrapping_mul(x, columns), column));
+            let mut output = value;
+            if rule == ADD {
+                let other = at(in coeffs, wrapping_add(wrapping_mul(y, columns), column));
+                output = match checked_add_u64(value, other) {
+                    Option::Some(v) => v,
+                    Option::None => return false
+                };
+            } else if rule == MULTIPLY {
+                output = match checked_mul_u64(value, y) {
+                    Option::Some(v) => v,
+                    Option::None => return false
+                };
+            } else if rule == DIVIDE {
+                output = ceiling_divide(value, y);
+            } else if rule == COMPLEMENT {
+                let paired = if column % 2 == 0 {
+                    wrapping_add(column, 1)
+                } else {
+                    wrapping_sub(column, 1)
+                };
+                let other = at(in coeffs, wrapping_add(wrapping_mul(x, columns), paired));
+                let common = if value < other { value } else { other };
+                output = wrapping_sub(value, common);
+            } else if value > bound {
+                output = bound;
+            }
+            coeffs.push(output);
+        }
+        bounds.push(output_bound);
+    }
+    let last = wrapping_sub(bounds.len(), 1);
+    let mut maximum: u64 = 0;
+    for column in 0..columns {
+        maximum = match checked_add_u64(
+            maximum,
+            at(in coeffs, wrapping_add(wrapping_mul(last, columns), column))
+        ) {
+            Option::Some(v) => v,
+            Option::None => return false
+        };
+    }
+    maximum < at(in bounds, last)
+}
+
+test {
+    fn test_complement_elimination() -> bool {
+        // x >= 1 and !x >= 1 add to x + !x >= 2; eliminate
+        // the complementary pair to derive 0 >= 1.
+        let mut coeffs = ChunkSeq::new[u64]();
+        coeffs.push(1);
+        coeffs.push(0);
+        coeffs.push(0);
+        coeffs.push(1);
+        let mut bounds = ChunkSeq::new[u64]();
+        bounds.push(1);
+        bounds.push(1);
+        let mut rules = ChunkSeq::new[u64]();
+        rules.push(ADD);
+        rules.push(COMPLEMENT);
+        let mut left = ChunkSeq::new[u64]();
+        left.push(0);
+        left.push(2);
+        let mut right = ChunkSeq::new[u64]();
+        right.push(1);
+        right.push(0);
+        if !check_conflict(2, in coeffs, in bounds, in rules, in left, in right) {
+            return false;
+        }
+        let ok = bounds.try_set(1, 0);
+        !check_conflict(2, in coeffs, in bounds, in rules, in left, in right)
+    }
+
+    fn test_complement_preserves_small_models() -> bool {
+        for a in 0..4 {
+            for b in 0..4 {
+                for bound in 0..8 {
+                    let mut coefficients = ChunkSeq::new[u64]();
+                    coefficients.push(a);
+                    coefficients.push(b);
+                    let mut bounds = ChunkSeq::new[u64]();
+                    bounds.push(bound);
+                    let mut rules = ChunkSeq::new[u64]();
+                    rules.push(COMPLEMENT);
+                    let mut left = ChunkSeq::new[u64]();
+                    left.push(0);
+                    let mut right = ChunkSeq::new[u64]();
+                    right.push(0);
+                    let max = if a > b { a } else { b };
+                    if bound <= max
+                        && check_conflict(
+                            2,
+                            in coefficients,
+                            in bounds,
+                            in rules,
+                            in left,
+                            in right
+                        )
+                    {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    // With two independent Boolean literals, a row is satisfiable exactly
+    // when its bound is at most the sum of its coefficients. No supported
+    // unary rule may turn such a row into an accepted contradiction.
+    fn test_unary_rules_preserve_small_models() -> bool {
+        for x in 0..4 {
+            for y in 0..4 {
+                for bound in 0..8 {
+                    for rule in MULTIPLY..wrapping_add(SATURATE, 1) {
+                        for scalar in 1..4 {
+                            let mut coeffs = ChunkSeq::new[u64]();
+                            coeffs.push(x);
+                            coeffs.push(y);
+                            let mut bounds = ChunkSeq::new[u64]();
+                            bounds.push(bound);
+                            let mut rules = ChunkSeq::new[u64]();
+                            rules.push(rule);
+                            let mut left = ChunkSeq::new[u64]();
+                            left.push(0);
+                            let mut right = ChunkSeq::new[u64]();
+                            right.push(scalar);
+                            if bound <= wrapping_add(x, y)
+                                && check_conflict(
+                                    2,
+                                    in coeffs,
+                                    in bounds,
+                                    in rules,
+                                    in left,
+                                    in right
+                                )
+                            {
+                                return false;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    fn test_divide_conflict_and_satisfiable_control() -> bool {
+        let mut coeffs = ChunkSeq::new[u64]();
+        coeffs.push(2);
+        let mut bounds = ChunkSeq::new[u64]();
+        bounds.push(3);
+        let mut rules = ChunkSeq::new[u64]();
+        rules.push(DIVIDE);
+        let mut left = ChunkSeq::new[u64]();
+        left.push(0);
+        let mut right = ChunkSeq::new[u64]();
+        right.push(2);
+        if !check_conflict(1, in coeffs, in bounds, in rules, in left, in right) {
+            return false;
+        }
+        let ok = bounds.try_set(0, 2);
+        if check_conflict(1, in coeffs, in bounds, in rules, in left, in right) {
+            return false;
+        }
+        let ok = right.try_set(0, 0);
+        !check_conflict(1, in coeffs, in bounds, in rules, in left, in right)
+    }
+
+    fn test_add_and_reject_bad_reference() -> bool {
+        let mut coeffs = ChunkSeq::new[u64]();
+        coeffs.push(1);
+        coeffs.push(0);
+        let mut bounds = ChunkSeq::new[u64]();
+        bounds.push(1);
+        bounds.push(1);
+        let mut rules = ChunkSeq::new[u64]();
+        rules.push(ADD);
+        let mut left = ChunkSeq::new[u64]();
+        left.push(0);
+        let mut right = ChunkSeq::new[u64]();
+        right.push(1);
+        if !check_conflict(1, in coeffs, in bounds, in rules, in left, in right) {
+            return false;
+        }
+        let ok = right.try_set(0, 2);
+        !check_conflict(1, in coeffs, in bounds, in rules, in left, in right)
+    }
+
+    fn test_overflow_rejected() -> bool {
+        let mut coeffs = ChunkSeq::new[u64]();
+        coeffs.push(18446744073709551615);
+        let mut bounds = ChunkSeq::new[u64]();
+        bounds.push(1);
+        let mut rules = ChunkSeq::new[u64]();
+        rules.push(MULTIPLY);
+        let mut left = ChunkSeq::new[u64]();
+        left.push(0);
+        let mut right = ChunkSeq::new[u64]();
+        right.push(2);
+        !check_conflict(1, in coeffs, in bounds, in rules, in left, in right)
+    }
+}

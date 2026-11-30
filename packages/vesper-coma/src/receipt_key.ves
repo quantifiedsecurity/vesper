@@ -1,0 +1,167 @@
+// Domain-separated, length-framed cache key input for proof receipts. The
+// caller must provide canonical bytes for each complete transitive input and
+// must replay a cached certificate; a matching key alone is not a proof.
+use @vesper-std/hash::blake3::{blake3_derive_key, Digest};
+use self::negate_to_cnf;
+
+const CONTEXT: Str = "Vesper native verification receipt key v1";
+const U64_BYTES: u64 = 8;
+const BYTE_RADIX: u64 = 256;
+
+fn word(inout out: ChunkSeq[u8], value: u64) {
+    let mut n = value;
+    for i in 0..U64_BYTES {
+        out.push(wrapping_u8(n % BYTE_RADIX));
+        n = n / BYTE_RADIX;
+    }
+}
+
+fn frame(inout out: ChunkSeq[u8], in bytes: Slice[u8]) {
+    let mut size = bytes.len();
+    for i in 0..U64_BYTES {
+        out.push(wrapping_u8(size % BYTE_RADIX));
+        size = size / BYTE_RADIX;
+    }
+    out.extend(in bytes);
+}
+
+// Each field is independently framed so boundaries cannot be confused. The
+// formula is included before preprocessing; `solver_config` must include all
+// relevant flags, limits and versions. Open logic and trusted axioms must be
+// the complete transitive closures, in canonical order.
+pub fn key(
+    in formula: Slice[u8],
+    in scc_place_ir: Slice[u8],
+    in open_logic: Slice[u8],
+    in trusted_axioms: Slice[u8],
+    in solver_config: Slice[u8],
+    in kernel_version: Slice[u8]
+) -> Digest {
+    let mut material = ChunkSeq::new[u8]();
+    frame(inout material, in formula);
+    frame(inout material, in scc_place_ir);
+    frame(inout material, in open_logic);
+    frame(inout material, in trusted_axioms);
+    frame(inout material, in solver_config);
+    frame(inout material, in kernel_version);
+    blake3_derive_key(in CONTEXT, in material.as_slice())
+}
+
+// Serialize the actual pre-CNF formula graph, including root and every node,
+// in a fixed-width little-endian format before keying the receipt.
+pub fn formula_key(
+    in tags: ChunkSeq[u64],
+    in a: ChunkSeq[u64],
+    in b: ChunkSeq[u64],
+    root: u64,
+    in scc_place_ir: Slice[u8],
+    in open_logic: Slice[u8],
+    in trusted_axioms: Slice[u8],
+    in solver_config: Slice[u8],
+    in kernel_version: Slice[u8]
+) -> Option[Digest] {
+    match negate_to_cnf(in tags, in a, in b, root) {
+        Option::Some(cnf) => {},
+        Option::None => return Option::None,
+    }
+    let mut formula = ChunkSeq::new[u8]();
+    word(inout formula, root);
+    word(inout formula, tags.len());
+    for i in 0..tags.len() {
+        word(inout formula, tags.try_get(i).unwrap_or(0));
+        word(inout formula, a.try_get(i).unwrap_or(0));
+        word(inout formula, b.try_get(i).unwrap_or(0));
+    }
+    Option::Some(key(
+        in formula.as_slice(),
+        in scc_place_ir,
+        in open_logic,
+        in trusted_axioms,
+        in solver_config,
+        in kernel_version
+    ))
+}
+
+test {
+    use self::{ATOM, IMPLIES};
+
+    fn test_formula_graph_and_context_change_key() -> bool {
+        let mut tags = ChunkSeq::new[u64]();
+        tags.push(ATOM);
+        tags.push(ATOM);
+        tags.push(IMPLIES);
+        let mut a = ChunkSeq::new[u64]();
+        a.push(0);
+        a.push(0);
+        a.push(0);
+        let mut b = ChunkSeq::new[u64]();
+        b.push(0);
+        b.push(0);
+        b.push(0);
+        let first = match formula_key(
+            in tags,
+            in a,
+            in b,
+            2,
+            in "ir".as_bytes(),
+            in "logic".as_bytes(),
+            in "axioms".as_bytes(),
+            in "limits".as_bytes(),
+            in "kernel".as_bytes()
+        ) {
+            Option::Some(value) => value,
+            Option::None => return false
+        };
+        let ok = b.try_set(2, 1);
+        let changed = match formula_key(
+            in tags,
+            in a,
+            in b,
+            2,
+            in "ir".as_bytes(),
+            in "logic".as_bytes(),
+            in "axioms".as_bytes(),
+            in "limits".as_bytes(),
+            in "kernel".as_bytes()
+        ) {
+            Option::Some(value) => value,
+            Option::None => return false
+        };
+        first != changed
+    }
+    fn test_fields_and_boundaries_are_bound() -> bool {
+        let a = key(
+            in "a".as_bytes(),
+            in "bc".as_bytes(),
+            in "logic".as_bytes(),
+            in "axiom".as_bytes(),
+            in "limits".as_bytes(),
+            in "v1".as_bytes()
+        );
+        let same = key(
+            in "a".as_bytes(),
+            in "bc".as_bytes(),
+            in "logic".as_bytes(),
+            in "axiom".as_bytes(),
+            in "limits".as_bytes(),
+            in "v1".as_bytes()
+        );
+        let boundary = key(
+            in "ab".as_bytes(),
+            in "c".as_bytes(),
+            in "logic".as_bytes(),
+            in "axiom".as_bytes(),
+            in "limits".as_bytes(),
+            in "v1".as_bytes()
+        );
+        let changed = key(
+            in "a".as_bytes(),
+            in "bc".as_bytes(),
+            in "logic".as_bytes(),
+            in "axiom".as_bytes(),
+            in "other limits".as_bytes(),
+            in "v1".as_bytes()
+        );
+        a == same && a != boundary && a != changed
+    }
+}

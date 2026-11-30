@@ -1,0 +1,394 @@
+// Exact-integer Farkas checker with an explicit arithmetic work budget.
+// Each input row is sum(coefficients[row,j] * x_j) <= bounds[row].
+// The caller supplies the exact VC premises. A nonnegative weighted sum must
+// cancel every variable and produce a strictly negative bound.
+use @vesper-std/verify::{
+    Int, zero, from_i64, add, subtract, multiply, compare, limb_count, copy_int, div_rem
+};
+
+const MAX_ROWS: u64 = 256;
+const MAX_COLUMNS: u64 = 64;
+const MAX_INPUT_LIMBS: u64 = 128;
+const MAX_SUM_LIMBS: u64 = 264;
+const DIVISION_COST_FACTOR: u64 = 256;
+
+fn charge_input(in value: Int, inout budget: u64) -> bool {
+    let limbs = limb_count(in value);
+    if limbs > MAX_INPUT_LIMBS {
+        return false;
+    }
+    let cost = wrapping_mul(wrapping_add(limbs, 1), 2);
+    if cost > budget {
+        return false;
+    }
+    budget = wrapping_sub(budget, cost);
+    true
+}
+
+fn accumulate(inout total: Int, in coefficient: Int, in weight: Int, inout budget: u64) -> bool {
+    let a = limb_count(in coefficient);
+    let b = limb_count(in weight);
+    if a > MAX_INPUT_LIMBS || b > MAX_INPUT_LIMBS || limb_count(in total) > MAX_SUM_LIMBS {
+        return false;
+    }
+    // Account for schoolbook multiplication and the following limb addition.
+    let cost = wrapping_add(
+        wrapping_add(wrapping_mul(wrapping_add(a, 1), wrapping_add(b, 1)), limb_count(in total)),
+        wrapping_add(a, b)
+    );
+    if cost > budget {
+        return false;
+    }
+    budget = wrapping_sub(budget, cost);
+    let product = multiply(in coefficient, in weight);
+    total = add(in total, in product);
+    limb_count(in total) <= MAX_SUM_LIMBS
+}
+
+// Budget exhaustion and unsupported sizes return false, never a proof.
+pub fn check_conflict(
+    columns: u64,
+    in coefficients: ChunkSeq[Int],
+    in bounds: ChunkSeq[Int],
+    in weights: ChunkSeq[Int],
+    work_budget: u64
+) -> bool {
+    if columns > MAX_COLUMNS
+        || bounds.len() == 0
+        || bounds.len() > MAX_ROWS
+        || weights.len() != bounds.len()
+        || coefficients.len() != wrapping_mul(columns, bounds.len())
+    {
+        return false;
+    }
+    let z = zero();
+    for row in 0..weights.len() {
+        match weights.try_get(row) {
+            Option::Some(weight) =>
+                if limb_count(in weight) > MAX_INPUT_LIMBS || compare(in weight, in z) < 0
+            {
+                return false;
+            },
+            Option::None => return false,
+        }
+    }
+    let mut budget = work_budget;
+    for column in 0..columns {
+        let mut total = zero();
+        for row in 0..bounds.len() {
+            let index = wrapping_add(wrapping_mul(row, columns), column);
+            match coefficients.try_get(index) {
+                Option::Some(coefficient) => match weights.try_get(row) {
+                    Option::Some(weight) =>
+                        if !accumulate(inout total, in coefficient, in weight, inout budget)
+                    {
+                        return false;
+                    },
+                    Option::None => return false,
+                },
+                Option::None => return false,
+            }
+        }
+        if compare(in total, in z) != 0 {
+            return false;
+        }
+    }
+    let mut total = zero();
+    for row in 0..bounds.len() {
+        match bounds.try_get(row) {
+            Option::Some(bound) => match weights.try_get(row) {
+                Option::Some(weight) =>
+                    if !accumulate(inout total, in bound, in weight, inout budget)
+                {
+                    return false;
+                },
+                Option::None => return false,
+            },
+            Option::None => return false,
+        }
+    }
+    compare(in total, in z) < 0
+}
+
+// Charge a conservative bound for binary long division before executing it.
+fn charge_division(in value: Int, in divisor: Int, inout budget: u64) -> bool {
+    let a = limb_count(in value);
+    let b = limb_count(in divisor);
+    if a > MAX_INPUT_LIMBS || b > MAX_INPUT_LIMBS {
+        return false;
+    }
+    let cost = wrapping_mul(
+        wrapping_mul(wrapping_add(a, 1), wrapping_add(wrapping_add(a, b), 2)),
+        DIVISION_COST_FACTOR
+    );
+    if cost > budget {
+        return false;
+    }
+    budget = wrapping_sub(budget, cost);
+    true
+}
+
+// Integer-only Farkas checker with exact common-divisor rounding per row.
+// For positive d dividing every coefficient, a*x <= b entails
+// (a/d)*x <= floor(b/d). No such rounding is valid for real variables.
+pub fn check_rounded_conflict(
+    columns: u64,
+    in coefficients: ChunkSeq[Int],
+    in bounds: ChunkSeq[Int],
+    in divisors: ChunkSeq[Int],
+    in weights: ChunkSeq[Int],
+    work_budget: u64
+) -> bool {
+    if columns > MAX_COLUMNS
+        || bounds.len() == 0
+        || bounds.len() > MAX_ROWS
+        || coefficients.len() != wrapping_mul(columns, bounds.len())
+        || divisors.len() != bounds.len()
+        || weights.len() != bounds.len()
+    {
+        return false;
+    }
+    let z = zero();
+    let mut budget = work_budget;
+    let mut reduced = ChunkSeq::new[Int]();
+    let mut reduced_bounds = ChunkSeq::new[Int]();
+    for row in 0..bounds.len() {
+        match divisors.try_get(row) {
+            Option::Some(divisor) => {
+                if compare(in divisor, in z) <= 0 {
+                    return false;
+                }
+                for column in 0..columns {
+                    let index = wrapping_add(wrapping_mul(row, columns), column);
+                    match coefficients.try_get(index) {
+                        Option::Some(value) => {
+                            if !charge_division(in value, in divisor, inout budget) {
+                                return false;
+                            }
+                            let (q, r) = match div_rem(in value, in divisor) {
+                                Option::Some(pair) => pair,
+                                Option::None => return false,
+                            };
+                            if compare(in r, in z) != 0 {
+                                return false;
+                            }
+                            reduced.push(q);
+                        },
+                        Option::None => return false,
+                    }
+                }
+                match bounds.try_get(row) {
+                    Option::Some(bound) => {
+                        if !charge_division(in bound, in divisor, inout budget) {
+                            return false;
+                        }
+                        let (q, r) = match div_rem(in bound, in divisor) {
+                            Option::Some(pair) => pair,
+                            Option::None => return false,
+                        };
+                        reduced_bounds.push(q);
+                    },
+                    Option::None => return false,
+                }
+            },
+            Option::None => return false,
+        }
+    }
+    check_conflict(columns, in reduced, in reduced_bounds, in weights, budget)
+}
+
+// Check a clause consisting of negated inequality atoms. Boolean variable
+// i+1 denotes row i in the caller's trusted exact-integer atom mapping.
+pub fn check_lemma(
+    columns: u64,
+    in atom_coefficients: ChunkSeq[Int],
+    in atom_bounds: ChunkSeq[Int],
+    in clause: ChunkSeq[u64],
+    in weights: ChunkSeq[Int],
+    work_budget: u64
+) -> bool {
+    if columns > MAX_COLUMNS
+        || atom_bounds.len() == 0
+        || atom_bounds.len() > MAX_ROWS
+        || atom_coefficients.len() != wrapping_mul(columns, atom_bounds.len())
+        || clause.len() == 0
+        || clause.len() > MAX_ROWS
+        || weights.len() != clause.len()
+    {
+        return false;
+    }
+    let mut coefficients = ChunkSeq::new[Int]();
+    let mut bounds = ChunkSeq::new[Int]();
+    let mut remaining = work_budget;
+    for i in 0..clause.len() {
+        let lit = clause.try_get(i).unwrap_or(0);
+        if lit < 3 || lit % 2 == 0 || lit / 2 > atom_bounds.len() {
+            return false;
+        }
+        let row = wrapping_sub(lit / 2, 1);
+        match atom_bounds.try_get(row) {
+            Option::Some(value) => {
+                if !charge_input(in value, inout remaining) {
+                    return false;
+                }
+                bounds.push(copy_int(in value));
+            },
+            Option::None => return false,
+        }
+        for column in 0..columns {
+            let index = wrapping_add(wrapping_mul(row, columns), column);
+            match atom_coefficients.try_get(index) {
+                Option::Some(value) => {
+                    if !charge_input(in value, inout remaining) {
+                        return false;
+                    }
+                    coefficients.push(copy_int(in value));
+                },
+                Option::None => return false,
+            }
+        }
+    }
+    check_conflict(columns, in coefficients, in bounds, in weights, remaining)
+}
+
+// Integer-only clause checker with arbitrary-precision exact-divisor cuts.
+// Positive clause literals select the complement -a*x <= -b-1; negative
+// literals select the original atom. This interpretation assumes Int sorts.
+pub fn check_rounded_lemma(
+    columns: u64,
+    in atom_coefficients: ChunkSeq[Int],
+    in atom_bounds: ChunkSeq[Int],
+    in clause: ChunkSeq[u64],
+    in divisors: ChunkSeq[Int],
+    in weights: ChunkSeq[Int],
+    work_budget: u64
+) -> bool {
+    if columns > MAX_COLUMNS
+        || atom_bounds.len() == 0
+        || atom_bounds.len() > MAX_ROWS
+        || atom_coefficients.len() != wrapping_mul(columns, atom_bounds.len())
+        || clause.len() == 0
+        || clause.len() > MAX_ROWS
+        || weights.len() != clause.len()
+        || divisors.len() != clause.len()
+    {
+        return false;
+    }
+    let z = zero();
+    let minus_one = from_i64(-1);
+    let mut coefficients = ChunkSeq::new[Int]();
+    let mut bounds = ChunkSeq::new[Int]();
+    let mut remaining = work_budget;
+    for i in 0..clause.len() {
+        let lit = clause.try_get(i).unwrap_or(0);
+        if lit < 2 || lit / 2 > atom_bounds.len() {
+            return false;
+        }
+        let row = wrapping_sub(lit / 2, 1);
+        match atom_bounds.try_get(row) {
+            Option::Some(value) => {
+                if !charge_input(in value, inout remaining) {
+                    return false;
+                }
+                bounds.push(
+                    if lit % 2 == 0 {
+                        subtract(in minus_one, in value)
+                    } else {
+                        copy_int(in value)
+                    }
+                );
+            },
+            Option::None => return false,
+        }
+        for column in 0..columns {
+            let index = wrapping_add(wrapping_mul(row, columns), column);
+            match atom_coefficients.try_get(index) {
+                Option::Some(value) => {
+                    if !charge_input(in value, inout remaining) {
+                        return false;
+                    }
+                    coefficients.push(
+                        if lit % 2 == 0 {
+                            subtract(in z, in value)
+                        } else {
+                            copy_int(in value)
+                        }
+                    );
+                },
+                Option::None => return false,
+            }
+        }
+    }
+    check_rounded_conflict(columns, in coefficients, in bounds, in divisors, in weights, remaining)
+}
+
+test {
+    use @vesper-std/verify::{from_i64, from_decimal, subtract};
+
+    fn test_large_integer_rounding() -> bool {
+        let large = match from_decimal(in "18446744073709551616".as_bytes()) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let z = zero();
+        let negative = subtract(in z, in large);
+        let mut coefficients = ChunkSeq::new[Int]();
+        coefficients.push(copy_int(in large));
+        coefficients.push(negative);
+        let mut bounds = ChunkSeq::new[Int]();
+        bounds.push(from_i64(1));
+        bounds.push(from_i64(-1));
+        let mut divisors = ChunkSeq::new[Int]();
+        divisors.push(copy_int(in large));
+        divisors.push(copy_int(in large));
+        let mut weights = ChunkSeq::new[Int]();
+        weights.push(from_i64(1));
+        weights.push(from_i64(1));
+        if !check_rounded_conflict(
+            1,
+            in coefficients,
+            in bounds,
+            in divisors,
+            in weights,
+            1000000
+        ) {
+            return false;
+        }
+        if check_rounded_conflict(1, in coefficients, in bounds, in divisors, in weights, 0) {
+            return false;
+        }
+        match bounds.try_get_mut(1) {
+            Option::Some(slot) => {
+                let old = replace(inout slot, zero());
+            },
+            Option::None => return false,
+        }
+        ! check_rounded_conflict(1, in coefficients, in bounds, in divisors, in weights, 1000000)
+    }
+    fn test_big_coefficients_and_budget() -> bool {
+        let max = from_i64(9223372036854775807);
+        let one = from_i64(1);
+        let z = zero();
+        let large = add(in max, in one);
+        let negative = subtract(in z, in large);
+        let mut coefficients = ChunkSeq::new[Int]();
+        coefficients.push(large);
+        coefficients.push(negative);
+        let mut bounds = ChunkSeq::new[Int]();
+        bounds.push(zero());
+        bounds.push(from_i64(-1));
+        let mut weights = ChunkSeq::new[Int]();
+        weights.push(from_i64(1));
+        weights.push(from_i64(1));
+        if !check_conflict(1, in coefficients, in bounds, in weights, 1000) {
+            return false;
+        }
+        if check_conflict(1, in coefficients, in bounds, in weights, 0) {
+            return false;
+        }
+        let mut bad_weights = ChunkSeq::new[Int]();
+        bad_weights.push(from_i64(1));
+        bad_weights.push(from_i64(-1));
+        !check_conflict(1, in coefficients, in bounds, in bad_weights, 1000)
+    }
+}

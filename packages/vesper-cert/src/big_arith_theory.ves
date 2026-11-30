@@ -1,0 +1,211 @@
+// Replay a CNF refutation with one exact-integer Farkas lemma. The atom rows
+// must come from the trusted VC encoding; solver-provided mappings are not
+// accepted as authority by this interface.
+use @vesper-std/verify::Int;
+use self::big_farkas::{check_lemma, check_rounded_lemma};
+use self::check_refutation;
+use self::theory::Refutation;
+
+pub struct Atoms {
+    pub columns: u64,
+    pub coefficients: ChunkSeq[Int],
+    pub bounds: ChunkSeq[Int]
+}
+pub struct Lemma {
+    pub clause: ChunkSeq[u64],
+    pub weights: ChunkSeq[Int]
+}
+pub struct IntegerLemma {
+    pub clause: ChunkSeq[u64],
+    pub divisors: ChunkSeq[Int],
+    pub weights: ChunkSeq[Int]
+}
+
+fn replay(
+    in input: ChunkSeq[u64],
+    in input_offsets: ChunkSeq[u64],
+    in clause: ChunkSeq[u64],
+    in proof: Refutation
+) -> bool {
+    if input_offsets.len() == 0 || input_offsets.try_get(0).unwrap_or(1) != 0 {
+        return false;
+    }
+    let mut previous: u64 = 0;
+    for i in 0..input_offsets.len() {
+        let end = input_offsets.try_get(i).unwrap_or(0);
+        if end < previous || end > input.len() {
+            return false;
+        }
+        previous = end;
+    }
+    if previous != input.len() {
+        return false;
+    }
+    let mut extended = ChunkSeq::new[u64]();
+    extended.extend(in input.as_slice());
+    extended.extend(in clause.as_slice());
+    let mut offsets = ChunkSeq::new[u64]();
+    offsets.extend(in input_offsets.as_slice());
+    offsets.push(extended.len());
+    check_refutation(
+        in extended,
+        in offsets,
+        in proof.literals,
+        in proof.offsets,
+        in proof.hints,
+        in proof.hint_offsets
+    )
+}
+
+pub fn check(
+    in input: ChunkSeq[u64],
+    in input_offsets: ChunkSeq[u64],
+    in atoms: Atoms,
+    in lemma: Lemma,
+    in proof: Refutation,
+    work_budget: u64
+) -> bool {
+    if !check_lemma(
+        atoms.columns,
+        in atoms.coefficients,
+        in atoms.bounds,
+        in lemma.clause,
+        in lemma.weights,
+        work_budget
+    ) {
+        return false;
+    }
+    replay(in input, in input_offsets, in lemma.clause, in proof)
+}
+
+// Sound only when the caller binds every variable to mathematical Int.
+pub fn check_integer(
+    in input: ChunkSeq[u64],
+    in input_offsets: ChunkSeq[u64],
+    in atoms: Atoms,
+    in lemma: IntegerLemma,
+    in proof: Refutation,
+    work_budget: u64
+) -> bool {
+    if !check_rounded_lemma(
+        atoms.columns,
+        in atoms.coefficients,
+        in atoms.bounds,
+        in lemma.clause,
+        in lemma.divisors,
+        in lemma.weights,
+        work_budget
+    ) {
+        return false;
+    }
+    replay(in input, in input_offsets, in lemma.clause, in proof)
+}
+
+test {
+    use @vesper-std/verify::{zero, from_i64, from_decimal, copy_int, add, subtract};
+
+    fn test_big_integer_cut_refutation() -> bool {
+        let mut input = ChunkSeq::new[u64]();
+        input.push(2);
+        input.push(4);
+        let mut offsets = ChunkSeq::new[u64]();
+        offsets.push(0);
+        offsets.push(1);
+        offsets.push(2);
+        let big = match from_decimal(in "18446744073709551616".as_bytes()) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let z = zero();
+        let negative = subtract(in z, in big);
+        let mut atoms = Atoms {
+            columns: 1,
+            coefficients: ChunkSeq::new[Int](),
+            bounds: ChunkSeq::new[Int]()
+        };
+        atoms.coefficients.push(copy_int(in big));
+        atoms.coefficients.push(negative);
+        atoms.bounds.push(from_i64(1));
+        atoms.bounds.push(from_i64(-1));
+        let mut lemma = IntegerLemma {
+            clause: ChunkSeq::new[u64](),
+            divisors: ChunkSeq::new[Int](),
+            weights: ChunkSeq::new[Int]()
+        };
+        lemma.clause.push(3);
+        lemma.clause.push(5);
+        lemma.divisors.push(copy_int(in big));
+        lemma.divisors.push(copy_int(in big));
+        lemma.weights.push(from_i64(1));
+        lemma.weights.push(from_i64(1));
+        let mut proof = Refutation {
+            literals: ChunkSeq::new[u64](),
+            offsets: ChunkSeq::new[u64](),
+            hints: ChunkSeq::new[u64](),
+            hint_offsets: ChunkSeq::new[u64]()
+        };
+        proof.offsets.push(0);
+        proof.offsets.push(0);
+        proof.hints.push(0);
+        proof.hints.push(1);
+        proof.hints.push(2);
+        proof.hint_offsets.push(0);
+        proof.hint_offsets.push(3);
+        if !check_integer(in input, in offsets, in atoms, in lemma, in proof, 1000000) {
+            return false;
+        }
+        match atoms.bounds.try_get_mut(1) {
+            Option::Some(slot) => {
+                let old = replace(inout slot, zero());
+            },
+            Option::None => return false,
+        }
+        ! check_integer(in input, in offsets, in atoms, in lemma, in proof, 1000000)
+    }
+    fn test_exact_arithmetic_theory_refutation() -> bool {
+        let mut input = ChunkSeq::new[u64]();
+        input.push(2);
+        input.push(4);
+        let mut offsets = ChunkSeq::new[u64]();
+        offsets.push(0);
+        offsets.push(1);
+        offsets.push(2);
+        let max = from_i64(9223372036854775807);
+        let one = from_i64(1);
+        let z = zero();
+        let large = add(in max, in one);
+        let negative = subtract(in z, in large);
+        let mut atoms = Atoms {
+            columns: 1,
+            coefficients: ChunkSeq::new[Int](),
+            bounds: ChunkSeq::new[Int]()
+        };
+        atoms.coefficients.push(large);
+        atoms.coefficients.push(negative);
+        atoms.bounds.push(zero());
+        atoms.bounds.push(from_i64(-1));
+        let mut lemma = Lemma { clause: ChunkSeq::new[u64](), weights: ChunkSeq::new[Int]() };
+        lemma.clause.push(3);
+        lemma.clause.push(5);
+        lemma.weights.push(from_i64(1));
+        lemma.weights.push(from_i64(1));
+        let mut proof = Refutation {
+            literals: ChunkSeq::new[u64](),
+            offsets: ChunkSeq::new[u64](),
+            hints: ChunkSeq::new[u64](),
+            hint_offsets: ChunkSeq::new[u64]()
+        };
+        proof.offsets.push(0);
+        proof.offsets.push(0);
+        proof.hints.push(0);
+        proof.hints.push(1);
+        proof.hints.push(2);
+        proof.hint_offsets.push(0);
+        proof.hint_offsets.push(3);
+        if !check(in input, in offsets, in atoms, in lemma, in proof, 1000) {
+            return false;
+        }
+        let ok = lemma.clause.try_set(1, 4);
+        !check(in input, in offsets, in atoms, in lemma, in proof, 1000)
+    }
+}

@@ -1,0 +1,308 @@
+// Bounded discovery of simple linear conflicts. Every returned multiplier
+// vector is replayed by @vesper/cert's Farkas checker. This is not simplex,
+// CutSat, complete integer arithmetic, or an UNSAT oracle on failure.
+use @vesper/cert::farkas::{check_conflict, check_rounded_conflict, normalize_integer_row};
+use self::fourier::find_conflict as eliminate;
+
+const MAX_COLUMNS: u64 = 256;
+const MAX_ROWS: u64 = 4096;
+
+pub struct RoundedWitness {
+    pub divisors: ChunkSeq[i64],
+    pub multipliers: ChunkSeq[i64],
+}
+
+fn at(in values: ChunkSeq[i64], i: u64) -> i64 {
+    values.try_get(i).unwrap_or(0)
+}
+
+fn witness(
+    rows: u64,
+    first: u64,
+    second: u64,
+    first_weight: i64,
+    second_weight: i64
+) -> ChunkSeq[i64] {
+    let mut weights = ChunkSeq::new[i64]();
+    for row in 0..rows {
+        weights.push(
+            if row == first {
+                first_weight
+            } else if row == second {
+                second_weight
+            } else {
+                0
+            }
+        );
+    }
+    weights
+}
+
+// Positive multipliers that cancel a pair of nonzero opposite coefficients.
+// i64::MIN and any unrepresentable intermediate are conservatively rejected.
+fn factors(a: i64, b: i64) -> Option[(i64, i64)] {
+    if a == 0 || b == 0 || (a > 0) == (b > 0) {
+        return Option::None;
+    }
+    let aa = if a < 0 {
+        match checked_sub_i64(0, a) {
+            Option::Some(v) => v,
+            Option::None => return Option::None
+        }
+    } else {
+        a
+    };
+    let bb = if b < 0 {
+        match checked_sub_i64(0, b) {
+            Option::Some(v) => v,
+            Option::None => return Option::None
+        }
+    } else {
+        b
+    };
+    let mut x = wrapping_u64(aa);
+    let mut y = wrapping_u64(bb);
+    while y != 0 {
+        let remainder = x % y;
+        x = y;
+        y = remainder;
+    }
+    if x == 0 {
+        return Option::None;
+    }
+    Option::Some((wrapping_i64(wrapping_u64(bb) / x), wrapping_i64(wrapping_u64(aa) / x)))
+}
+
+fn gcd(a: u64, b: u64) -> u64 {
+    let mut x = a;
+    let mut y = b;
+    while y != 0 {
+        let r = x % y;
+        x = y;
+        y = r;
+    }
+    x
+}
+
+fn divisor(in row: ChunkSeq[i64]) -> i64 {
+    let mut common: u64 = 0;
+    for i in 0..row.len() {
+        let value = row.try_get(i).unwrap_or(0);
+        let magnitude = if value < 0 {
+            match checked_sub_i64(0, value) {
+                Option::Some(v) => v,
+                Option::None => return 1
+            }
+        } else {
+            value
+        };
+        common = gcd(common, wrapping_u64(magnitude));
+    }
+    if common == 0 { 1 } else { wrapping_i64(common) }
+}
+
+// Normalize each integer row by the gcd of its coefficients, search for a
+// conflict among the normalized rows, and recheck the complete witness.
+pub fn find_integer_conflict(
+    columns: u64,
+    in coefficients: ChunkSeq[i64],
+    in bounds: ChunkSeq[i64],
+    budget: u64
+) -> Option[RoundedWitness] {
+    if columns > MAX_COLUMNS
+        || bounds.len() == 0
+        || bounds.len() > MAX_ROWS
+        || coefficients.len() != wrapping_mul(columns, bounds.len())
+    {
+        return Option::None;
+    }
+    let mut reduced = ChunkSeq::new[i64]();
+    let mut reduced_bounds = ChunkSeq::new[i64]();
+    let mut divisors = ChunkSeq::new[i64]();
+    for row in 0..bounds.len() {
+        let mut values = ChunkSeq::new[i64]();
+        for column in 0..columns {
+            values.push(at(in coefficients, wrapping_add(wrapping_mul(row, columns), column)));
+        }
+        let d = divisor(in values);
+        let (normalized, rounded) = match normalize_integer_row(in values, at(in bounds, row), d) {
+            Option::Some(value) => value,
+            Option::None => return Option::None,
+        };
+        divisors.push(d);
+        reduced.extend(in normalized.as_slice());
+        reduced_bounds.push(rounded);
+    }
+    let multipliers = match find_conflict(columns, in reduced, in reduced_bounds, budget) {
+        Option::Some(value) => value,
+        Option::None => match eliminate(columns, in reduced, in reduced_bounds, budget) {
+            Option::Some(value) => value,
+            Option::None => return Option::None,
+        },
+    };
+    if !check_rounded_conflict(columns, in coefficients, in bounds, in divisors, in multipliers) {
+        return Option::None;
+    }
+    Option::Some(RoundedWitness { divisors: divisors, multipliers: multipliers })
+}
+
+// `budget` bounds the number of individual rows and pairs inspected.
+// None means invalid, exhausted or no supported contradiction was found.
+pub fn find_conflict(
+    columns: u64,
+    in coefficients: ChunkSeq[i64],
+    in bounds: ChunkSeq[i64],
+    budget: u64
+) -> Option[ChunkSeq[i64]] {
+    if columns > MAX_COLUMNS
+        || bounds.len() == 0
+        || bounds.len() > MAX_ROWS
+        || coefficients.len() != wrapping_mul(columns, bounds.len())
+    {
+        return Option::None;
+    }
+    let mut remaining = budget;
+    for first in 0..bounds.len() {
+        if remaining == 0 {
+            return Option::None;
+        }
+        remaining = wrapping_sub(remaining, 1);
+        // A constant negative bound is already contradictory.
+        let mut zero = true;
+        for column in 0..columns {
+            if at(in coefficients, wrapping_add(wrapping_mul(first, columns), column)) != 0 {
+                zero = false;
+            }
+        }
+        if zero && at(in bounds, first) < 0 {
+            let weights = witness(bounds.len(), first, first, 1, 0);
+            if check_conflict(columns, in coefficients, in bounds, in weights) {
+                return Option::Some(weights);
+            }
+            return Option::None;
+        }
+        for second in wrapping_add(first, 1)..bounds.len() {
+            if remaining == 0 {
+                return Option::None;
+            }
+            remaining = wrapping_sub(remaining, 1);
+            let mut first_weight: i64 = 0;
+            let mut second_weight: i64 = 0;
+            let mut opposite = true;
+            for column in 0..columns {
+                let a = at(in coefficients, wrapping_add(wrapping_mul(first, columns), column));
+                let b = at(in coefficients, wrapping_add(wrapping_mul(second, columns), column));
+                if a != 0 || b != 0 {
+                    let (wa, wb) = match factors(a, b) {
+                        Option::Some(value) => value,
+                        Option::None => {
+                            opposite = false;
+                            break;
+                        },
+                    };
+                    if first_weight == 0 {
+                        first_weight = wa;
+                        second_weight = wb;
+                    } else if wa != first_weight || wb != second_weight {
+                        opposite = false;
+                        break;
+                    }
+                }
+            }
+            if opposite && first_weight != 0 {
+                let weights = witness(bounds.len(), first, second, first_weight, second_weight);
+                if check_conflict(columns, in coefficients, in bounds, in weights) {
+                    return Option::Some(weights);
+                }
+            }
+        }
+    }
+    Option::None
+}
+
+test {
+    fn test_find_integer_only_conflict() -> bool {
+        let mut coefficients = ChunkSeq::new[i64]();
+        coefficients.push(2);
+        coefficients.push(-2);
+        let mut bounds = ChunkSeq::new[i64]();
+        bounds.push(1);
+        bounds.push(-1);
+        match find_conflict(1, in coefficients, in bounds, 4) {
+            Option::Some(value) => return false,
+            Option::None => {}
+        }
+        let witness = match find_integer_conflict(1, in coefficients, in bounds, 4) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        if !check_rounded_conflict(
+            1,
+            in coefficients,
+            in bounds,
+            in witness.divisors,
+            in witness.multipliers
+        ) {
+            return false;
+        }
+        let ok = bounds.try_set(1, 0);
+        !check_rounded_conflict(
+            1,
+            in coefficients,
+            in bounds,
+            in witness.divisors,
+            in witness.multipliers
+        )
+    }
+
+    fn test_proportional_multivariable_bounds() -> bool {
+        let mut coefficients = ChunkSeq::new[i64]();
+        coefficients.push(2);
+        coefficients.push(4);
+        coefficients.push(-3);
+        coefficients.push(-6);
+        let mut bounds = ChunkSeq::new[i64]();
+        bounds.push(0);
+        bounds.push(-1);
+        let weights = match find_conflict(2, in coefficients, in bounds, 2) {
+            Option::Some(value) => value,
+            Option::None => return false
+        };
+        if weights.try_get(0).unwrap_or(0) != 3
+            || weights.try_get(1).unwrap_or(0) != 2
+            || !check_conflict(2, in coefficients, in bounds, in weights)
+        {
+            return false;
+        }
+        let ok = coefficients.try_set(3, -5);
+        match find_conflict(2, in coefficients, in bounds, 8) {
+            Option::Some(value) => false,
+            Option::None => true,
+        }
+    }
+
+    fn test_find_checked_conflict_and_budget() -> bool {
+        let mut coefficients = ChunkSeq::new[i64]();
+        coefficients.push(1);
+        coefficients.push(-1);
+        let mut bounds = ChunkSeq::new[i64]();
+        bounds.push(0);
+        bounds.push(-1);
+        match find_conflict(1, in coefficients, in bounds, 1) {
+            Option::Some(weights) => return false,
+            Option::None => {}
+        }
+        let weights = match find_conflict(1, in coefficients, in bounds, 2) {
+            Option::Some(value) => value,
+            Option::None => return false
+        };
+        if !check_conflict(1, in coefficients, in bounds, in weights) {
+            return false;
+        }
+        let ok = bounds.try_set(1, 0);
+        match find_conflict(1, in coefficients, in bounds, 8) {
+            Option::Some(value) => false,
+            Option::None => true,
+        }
+    }
+}

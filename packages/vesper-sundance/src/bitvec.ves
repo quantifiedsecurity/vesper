@@ -1,0 +1,624 @@
+// Small AIG builders for bit-vector operations. Bits are least-significant
+// first, and arithmetic here is wrapping. This untrusted builder must be
+// checked against a word-level witness before it can certify source code.
+use @vesper/cert::bitvec::{BIT_AND, BIT_OR, BIT_XOR};
+const MAX_INPUTS: u64 = 1048576;
+const MAX_GATES: u64 = 1048576;
+const MAX_WIDTH: u64 = 64;
+const GATE_ALLOWANCE_PER_BIT: u64 = 10;
+
+pub struct Builder {
+    pub inputs: u64,
+    pub left: ChunkSeq[u64],
+    pub right: ChunkSeq[u64],
+}
+
+pub fn new(inputs: u64) -> Option[Builder] {
+    if inputs > MAX_INPUTS {
+        return Option::None;
+    }
+    Option::Some(Builder {
+        inputs: inputs,
+        left: ChunkSeq::new[u64](),
+        right: ChunkSeq::new[u64]()
+    })
+}
+
+fn negate(lit: u64) -> u64 {
+    if lit % 2 == 0 {
+        wrapping_add(lit, 1)
+    } else {
+        wrapping_sub(lit, 1)
+    }
+}
+fn valid(in graph: Builder, lit: u64) -> bool {
+    graph.left.len() == graph.right.len()
+        && lit >= 2
+        && lit / 2 <= wrapping_add(graph.inputs, graph.left.len())
+}
+fn gate(inout graph: Builder, a: u64, b: u64) -> u64 {
+    // AND is idempotent and commutative. Reuse existing gates so equivalent
+    // bit-vector operations do not duplicate entire AIG subgraphs.
+    if a == b {
+        return a;
+    }
+    let left = if a < b { a } else { b };
+    let right = if a < b { b } else { a };
+    for i in 0..graph.left.len() {
+        if graph.left.try_get(i).unwrap_or(0) == left
+            && graph.right.try_get(i).unwrap_or(0) == right
+        {
+            return wrapping_mul(wrapping_add(wrapping_add(graph.inputs, i), 1), 2);
+        }
+    }
+    graph.left.push(left);
+    graph.right.push(right);
+    wrapping_mul(wrapping_add(graph.inputs, graph.left.len()), 2)
+}
+fn xor(inout graph: Builder, a: u64, b: u64) -> u64 {
+    let a_only = gate(inout graph, a, negate(b));
+    let b_only = gate(inout graph, negate(a), b);
+    negate(gate(inout graph, negate(a_only), negate(b_only)))
+}
+fn or(inout graph: Builder, a: u64, b: u64) -> u64 {
+    negate(gate(inout graph, negate(a), negate(b)))
+}
+
+// Append a ripple-carry adder, returning one literal per output bit. Rejected
+// inputs leave the graph unchanged. The final carry is intentionally dropped.
+pub fn add_wrapping(
+    inout graph: Builder,
+    in a: ChunkSeq[u64],
+    in b: ChunkSeq[u64]
+) -> Option[ChunkSeq[u64]] {
+    let width = a.len();
+    if width == 0
+        || width > MAX_WIDTH
+        || width != b.len()
+        || graph.left.len() != graph.right.len()
+        || graph.inputs > MAX_INPUTS
+        || graph.left.len() > wrapping_sub(MAX_GATES, wrapping_mul(width, GATE_ALLOWANCE_PER_BIT))
+    {
+        return Option::None;
+    }
+    for i in 0..width {
+        if !valid(in graph, a.try_get(i).unwrap_or(0))
+            || !valid(in graph, b.try_get(i).unwrap_or(0))
+        {
+            return Option::None;
+        }
+    }
+    let mut out = ChunkSeq::new[u64]();
+    let first_a = a.try_get(0).unwrap_or(0);
+    let first_b = b.try_get(0).unwrap_or(0);
+    out.push(xor(inout graph, first_a, first_b));
+    let mut carry = gate(inout graph, first_a, first_b);
+    for i in 1..width {
+        let ai = a.try_get(i).unwrap_or(0);
+        let bi = b.try_get(i).unwrap_or(0);
+        let partial = xor(inout graph, ai, bi);
+        out.push(xor(inout graph, partial, carry));
+        let both = gate(inout graph, ai, bi);
+        let propagated = gate(inout graph, partial, carry);
+        carry = or(inout graph, both, propagated);
+    }
+    Option::Some(out)
+}
+
+// Build equality of two nonempty bit vectors with the same width.
+pub fn equal(inout graph: Builder, in a: ChunkSeq[u64], in b: ChunkSeq[u64]) -> Option[u64] {
+    let width = a.len();
+    if width == 0
+        || width > MAX_WIDTH
+        || width != b.len()
+        || graph.left.len() != graph.right.len()
+        || graph.inputs > MAX_INPUTS
+        || graph.left.len() > wrapping_sub(MAX_GATES, wrapping_mul(width, GATE_ALLOWANCE_PER_BIT))
+    {
+        return Option::None;
+    }
+    for i in 0..width {
+        if !valid(in graph, a.try_get(i).unwrap_or(0))
+            || !valid(in graph, b.try_get(i).unwrap_or(0))
+        {
+            return Option::None;
+        }
+    }
+    let mut different = xor(inout graph, a.try_get(0).unwrap_or(0), b.try_get(0).unwrap_or(0));
+    for i in 1..width {
+        let bit = xor(inout graph, a.try_get(i).unwrap_or(0), b.try_get(i).unwrap_or(0));
+        different = or(inout graph, different, bit);
+    }
+    Option::Some(negate(different))
+}
+
+// Unsigned less-than, with bits ordered from least to most significant.
+pub fn unsigned_less(
+    inout graph: Builder,
+    in a: ChunkSeq[u64],
+    in b: ChunkSeq[u64]
+) -> Option[u64] {
+    let width = a.len();
+    if width == 0
+        || width > MAX_WIDTH
+        || width != b.len()
+        || graph.left.len() != graph.right.len()
+        || graph.inputs > MAX_INPUTS
+        || graph.left.len() > wrapping_sub(MAX_GATES, wrapping_mul(width, GATE_ALLOWANCE_PER_BIT))
+    {
+        return Option::None;
+    }
+    for i in 0..width {
+        if !valid(in graph, a.try_get(i).unwrap_or(0))
+            || !valid(in graph, b.try_get(i).unwrap_or(0))
+        {
+            return Option::None;
+        }
+    }
+    let mut less = gate(inout graph, negate(a.try_get(0).unwrap_or(0)), b.try_get(0).unwrap_or(0));
+    for i in 1..width {
+        let x = a.try_get(i).unwrap_or(0);
+        let y = b.try_get(i).unwrap_or(0);
+        let unequal = xor(inout graph, x, y);
+        let lower = gate(inout graph, negate(x), y);
+        let tied = gate(inout graph, negate(unequal), less);
+        less = or(inout graph, lower, tied);
+    }
+    Option::Some(less)
+}
+
+// Two's-complement order is unsigned order after flipping the sign bits.
+pub fn signed_less(inout graph: Builder, in a: ChunkSeq[u64], in b: ChunkSeq[u64]) -> Option[u64] {
+    if a.len() == 0 || a.len() != b.len() || a.len() > MAX_WIDTH {
+        return Option::None;
+    }
+    let mut biased_a = ChunkSeq::new[u64]();
+    let mut biased_b = ChunkSeq::new[u64]();
+    biased_a.extend(in a.as_slice());
+    biased_b.extend(in b.as_slice());
+    let sign = wrapping_sub(a.len(), 1);
+    let ok_a = biased_a.try_set(sign, negate(a.try_get(sign).unwrap_or(0)));
+    let ok_b = biased_b.try_set(sign, negate(b.try_get(sign).unwrap_or(0)));
+    if !ok_a || !ok_b {
+        return Option::None;
+    }
+    unsigned_less(inout graph, in biased_a, in biased_b)
+}
+
+// Append bitwise AND, OR or XOR. Validation completes before graph mutation.
+pub fn bitwise(
+    inout graph: Builder,
+    in a: ChunkSeq[u64],
+    in b: ChunkSeq[u64],
+    op: u64
+) -> Option[ChunkSeq[u64]] {
+    let width = a.len();
+    if op != BIT_AND && op != BIT_OR && op != BIT_XOR {
+        return Option::None;
+    }
+    if width == 0
+        || width > MAX_WIDTH
+        || width != b.len()
+        || graph.left.len() != graph.right.len()
+        || graph.inputs > MAX_INPUTS
+        || graph.left.len() > wrapping_sub(MAX_GATES, wrapping_mul(width, GATE_ALLOWANCE_PER_BIT))
+    {
+        return Option::None;
+    }
+    for i in 0..width {
+        if !valid(in graph, a.try_get(i).unwrap_or(0))
+            || !valid(in graph, b.try_get(i).unwrap_or(0))
+        {
+            return Option::None;
+        }
+    }
+    let mut output = ChunkSeq::new[u64]();
+    for i in 0..width {
+        let x = a.try_get(i).unwrap_or(0);
+        let y = b.try_get(i).unwrap_or(0);
+        let bit = if op == BIT_AND {
+            gate(inout graph, x, y)
+        } else if op == BIT_OR {
+            or(inout graph, x, y)
+        } else {
+            xor(inout graph, x, y)
+        };
+        output.push(bit);
+    }
+    Option::Some(output)
+}
+
+test {
+    use self::aig::encode;
+    use self::refute::prove;
+    use @vesper/cert::check_refutation;
+    use @vesper/cert::bitvec::check_add;
+    use @vesper/cert::bitvec::check_bitwise;
+    use @vesper/cert::bitvec::check_unsigned_less;
+    use @vesper/cert::bitvec::check_signed_less;
+    use @vesper/cert::bitvec::check_equal;
+
+    fn test_equality_witness_and_truth_table() -> bool {
+        let mut graph = match new(4) {
+            Option::Some(value) => value,
+            Option::None => return false
+        };
+        let mut a = ChunkSeq::new[u64]();
+        a.push(2);
+        a.push(4);
+        let mut b = ChunkSeq::new[u64]();
+        b.push(6);
+        b.push(8);
+        let result = match equal(inout graph, in a, in b) {
+            Option::Some(value) => value,
+            Option::None => return false
+        };
+        if !check_equal(graph.inputs, in graph.left, in graph.right, in a, in b, result)
+            || check_equal(graph.inputs, in graph.left, in graph.right, in a, in b, negate(result))
+        {
+            return false;
+        }
+        for x in 0..4 {
+            for y in 0..4 {
+                let mut values = ChunkSeq::new[bool]();
+                values.push(x % 2 == 1);
+                values.push((x / 2) % 2 == 1);
+                values.push(y % 2 == 1);
+                values.push((y / 2) % 2 == 1);
+                for i in 0..graph.left.len() {
+                    let l = graph.left.try_get(i).unwrap_or(0);
+                    let r = graph.right.try_get(i).unwrap_or(0);
+                    let next = value(in values, l) && value(in values, r);
+                    values.push(next);
+                }
+                if value(in values, result) != (x == y) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    fn test_comparison_irreflexivity_checked_refutation() -> bool {
+        let mut graph = match new(1) {
+            Option::Some(value) => value,
+            Option::None => return false
+        };
+        let mut x = ChunkSeq::new[u64]();
+        x.push(2);
+        let goal = match unsigned_less(inout graph, in x, in x) {
+            Option::Some(value) => value,
+            Option::None => return false
+        };
+        if !check_unsigned_less(graph.inputs, in graph.left, in graph.right, in x, in x, goal) {
+            return false;
+        }
+        let cnf = match encode(graph.inputs, in graph.left, in graph.right, negate(goal)) {
+            Option::Some(value) => value,
+            Option::None => return false
+        };
+        let proof = match prove(in cnf.literals, in cnf.offsets, cnf.variables, 128) {
+            Option::Some(value) => value,
+            Option::None => return false
+        };
+        check_refutation(
+            in cnf.literals,
+            in cnf.offsets,
+            in proof.literals,
+            in proof.offsets,
+            in proof.hints,
+            in proof.hint_offsets
+        )
+    }
+
+    fn test_signed_comparison_truth_table_and_witness() -> bool {
+        let mut graph = match new(4) {
+            Option::Some(value) => value,
+            Option::None => return false
+        };
+        let mut a = ChunkSeq::new[u64]();
+        a.push(2);
+        a.push(4);
+        let mut b = ChunkSeq::new[u64]();
+        b.push(6);
+        b.push(8);
+        let result = match signed_less(inout graph, in a, in b) {
+            Option::Some(value) => value,
+            Option::None => return false
+        };
+        if !check_signed_less(graph.inputs, in graph.left, in graph.right, in a, in b, result)
+            || check_signed_less(
+                graph.inputs,
+                in graph.left,
+                in graph.right,
+                in a,
+                in b,
+                negate(result)
+            )
+        {
+            return false;
+        }
+        for x in 0..4 {
+            for y in 0..4 {
+                let mut values = ChunkSeq::new[bool]();
+                values.push(x % 2 == 1);
+                values.push((x / 2) % 2 == 1);
+                values.push(y % 2 == 1);
+                values.push((y / 2) % 2 == 1);
+                for i in 0..graph.left.len() {
+                    let l = graph.left.try_get(i).unwrap_or(0);
+                    let r = graph.right.try_get(i).unwrap_or(0);
+                    let next = value(in values, l) && value(in values, r);
+                    values.push(next);
+                }
+                let expected = if x / 2 != y / 2 { x / 2 > y / 2 } else { x < y };
+                if value(in values, result) != expected {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    fn test_unsigned_comparison_truth_table_and_witness() -> bool {
+        let mut graph = match new(4) {
+            Option::Some(value) => value,
+            Option::None => return false
+        };
+        let mut a = ChunkSeq::new[u64]();
+        a.push(2);
+        a.push(4);
+        let mut b = ChunkSeq::new[u64]();
+        b.push(6);
+        b.push(8);
+        let result = match unsigned_less(inout graph, in a, in b) {
+            Option::Some(value) => value,
+            Option::None => return false
+        };
+        if !check_unsigned_less(graph.inputs, in graph.left, in graph.right, in a, in b, result)
+            || check_unsigned_less(
+                graph.inputs,
+                in graph.left,
+                in graph.right,
+                in a,
+                in b,
+                negate(result)
+            )
+        {
+            return false;
+        }
+        for x in 0..4 {
+            for y in 0..4 {
+                let mut values = ChunkSeq::new[bool]();
+                values.push(x % 2 == 1);
+                values.push((x / 2) % 2 == 1);
+                values.push(y % 2 == 1);
+                values.push((y / 2) % 2 == 1);
+                for i in 0..graph.left.len() {
+                    let l = graph.left.try_get(i).unwrap_or(0);
+                    let r = graph.right.try_get(i).unwrap_or(0);
+                    let next = value(in values, l) && value(in values, r);
+                    values.push(next);
+                }
+                if value(in values, result) != (x < y) {
+                    return false;
+                }
+            }
+        }
+        let before = graph.left.len();
+        let mut invalid = ChunkSeq::new[u64]();
+        invalid.push(0);
+        invalid.push(4);
+        match unsigned_less(inout graph, in invalid, in b) {
+            Option::Some(value) => false,
+            Option::None => graph.left.len() == before,
+        }
+    }
+
+    fn test_bitwise_aliasing() -> bool {
+        let mut graph = match new(1) {
+            Option::Some(value) => value,
+            Option::None => return false
+        };
+        let mut x = ChunkSeq::new[u64]();
+        x.push(2);
+        let result = match bitwise(inout graph, in x, in x, BIT_XOR) {
+            Option::Some(value) => value,
+            Option::None => return false
+        };
+        if !check_bitwise(
+            graph.inputs,
+            in graph.left,
+            in graph.right,
+            in x,
+            in x,
+            in result,
+            BIT_XOR
+        ) {
+            return false;
+        }
+        for bit in 0..2 {
+            let mut values = ChunkSeq::new[bool]();
+            values.push(bit == 1);
+            for i in 0..graph.left.len() {
+                let l = graph.left.try_get(i).unwrap_or(0);
+                let r = graph.right.try_get(i).unwrap_or(0);
+                let next = value(in values, l) && value(in values, r);
+                values.push(next);
+            }
+            if value(in values, result.try_get(0).unwrap_or(0)) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn test_bitwise_truth_tables_and_witnesses() -> bool {
+        for op in BIT_AND..wrapping_add(BIT_XOR, 1) {
+            let mut graph = match new(2) {
+                Option::Some(value) => value,
+                Option::None => return false
+            };
+            let mut a = ChunkSeq::new[u64]();
+            a.push(2);
+            let mut b = ChunkSeq::new[u64]();
+            b.push(4);
+            let mut output = match bitwise(inout graph, in a, in b, op) {
+                Option::Some(value) => value,
+                Option::None => return false
+            };
+            if !check_bitwise(
+                graph.inputs,
+                in graph.left,
+                in graph.right,
+                in a,
+                in b,
+                in output,
+                op
+            ) {
+                return false;
+            }
+            for assignment in 0..4 {
+                let x = assignment % 2 == 1;
+                let y = (assignment / 2) % 2 == 1;
+                let mut values = ChunkSeq::new[bool]();
+                values.push(x);
+                values.push(y);
+                for i in 0..graph.left.len() {
+                    let l = graph.left.try_get(i).unwrap_or(0);
+                    let r = graph.right.try_get(i).unwrap_or(0);
+                    let next = value(in values, l) && value(in values, r);
+                    values.push(next);
+                }
+                let expected = if op == BIT_AND {
+                    x && y
+                } else if op == BIT_OR {
+                    x || y
+                } else {
+                    x != y
+                };
+                if value(in values, output.try_get(0).unwrap_or(0)) != expected {
+                    return false;
+                }
+            }
+            let ok = output.try_set(0, 2);
+            if check_bitwise(
+                graph.inputs,
+                in graph.left,
+                in graph.right,
+                in a,
+                in b,
+                in output,
+                op
+            ) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn value(in values: ChunkSeq[bool], lit: u64) -> bool {
+        values.try_get(wrapping_sub(lit / 2, 1)).unwrap_or(false) != (lit % 2 == 1)
+    }
+
+    fn test_two_bit_wrapping_add_truth_table() -> bool {
+        let mut graph = match new(4) {
+            Option::Some(value) => value,
+            Option::None => return false
+        };
+        let mut a = ChunkSeq::new[u64]();
+        a.push(2);
+        a.push(4);
+        let mut b = ChunkSeq::new[u64]();
+        b.push(6);
+        b.push(8);
+        let mut sum = match add_wrapping(inout graph, in a, in b) {
+            Option::Some(value) => value,
+            Option::None => return false
+        };
+        if !check_add(graph.inputs, in graph.left, in graph.right, in a, in b, in sum) {
+            return false;
+        }
+        for x in 0..4 {
+            for y in 0..4 {
+                let mut values = ChunkSeq::new[bool]();
+                values.push(x % 2 == 1);
+                values.push((x / 2) % 2 == 1);
+                values.push(y % 2 == 1);
+                values.push((y / 2) % 2 == 1);
+                for i in 0..graph.left.len() {
+                    let l = graph.left.try_get(i).unwrap_or(0);
+                    let r = graph.right.try_get(i).unwrap_or(0);
+                    let next = value(in values, l) && value(in values, r);
+                    values.push(next);
+                }
+                let expected = wrapping_add(x, y) % 4;
+                if value(in values, sum.try_get(0).unwrap_or(0)) != (expected % 2 == 1)
+                    || value(in values, sum.try_get(1).unwrap_or(0)) != ((expected / 2) % 2 == 1)
+                {
+                    return false;
+                }
+            }
+        }
+        let first_gate = graph.left.try_get(0).unwrap_or(0);
+        let ok = graph.left.try_set(0, 10);
+        if check_add(graph.inputs, in graph.left, in graph.right, in a, in b, in sum) {
+            return false;
+        }
+        let ok = graph.left.try_set(0, first_gate);
+        let ok = sum.try_set(0, 2);
+        !check_add(graph.inputs, in graph.left, in graph.right, in a, in b, in sum)
+    }
+
+    fn test_add_commutativity_shares_graph() -> bool {
+        let mut graph = match new(4) {
+            Option::Some(value) => value,
+            Option::None => return false
+        };
+        let mut a = ChunkSeq::new[u64]();
+        a.push(2);
+        a.push(4);
+        let mut b = ChunkSeq::new[u64]();
+        b.push(6);
+        b.push(8);
+        let ab = match add_wrapping(inout graph, in a, in b) {
+            Option::Some(value) => value,
+            Option::None => return false
+        };
+        let ba = match add_wrapping(inout graph, in b, in a) {
+            Option::Some(value) => value,
+            Option::None => return false
+        };
+        ab.try_get(0).unwrap_or(0) == ba.try_get(0).unwrap_or(1)
+            && ab.try_get(1).unwrap_or(0) == ba.try_get(1).unwrap_or(1)
+    }
+
+    fn test_equality_reflexivity_with_checked_refutation() -> bool {
+        let mut graph = match new(1) {
+            Option::Some(value) => value,
+            Option::None => return false
+        };
+        let mut a = ChunkSeq::new[u64]();
+        a.push(2);
+        let goal = match equal(inout graph, in a, in a) {
+            Option::Some(value) => value,
+            Option::None => return false
+        };
+        let cnf = match encode(graph.inputs, in graph.left, in graph.right, goal) {
+            Option::Some(value) => value,
+            Option::None => return false
+        };
+        let proof = match prove(in cnf.literals, in cnf.offsets, cnf.variables, 128) {
+            Option::Some(value) => value,
+            Option::None => return false
+        };
+        check_refutation(
+            in cnf.literals,
+            in cnf.offsets,
+            in proof.literals,
+            in proof.offsets,
+            in proof.hints,
+            in proof.hint_offsets
+        )
+    }
+}

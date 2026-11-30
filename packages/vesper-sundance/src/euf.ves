@@ -1,0 +1,474 @@
+// Bounded ground congruence-closure search. This untrusted search emits
+// equality steps and asks @vesper/cert to replay them before returning.
+use @vesper/cert::euf::{check_equality, check_horn_lemma, REFL, ASSUME, SYMM, TRANS, CONG};
+
+const MAX_TERMS: u64 = 64;
+const MAX_STEPS: u64 = 8192;
+
+pub struct Proof {
+    pub rules: ChunkSeq[u64],
+    pub left: ChunkSeq[u64],
+    pub right: ChunkSeq[u64],
+    pub ref_a: ChunkSeq[u64],
+    pub ref_b: ChunkSeq[u64],
+}
+
+struct State {
+    n: u64,
+    // Matrix stores proof index plus one, with zero meaning unknown.
+    matrix: ChunkSeq[u64],
+    proof: Proof,
+    remaining: u64,
+}
+
+fn at(in xs: ChunkSeq[u64], i: u64) -> u64 {
+    xs.try_get(i).unwrap_or(0)
+}
+fn cell(in state: State, a: u64, b: u64) -> u64 {
+    at(in state.matrix, wrapping_add(wrapping_mul(a, state.n), b))
+}
+
+fn raw_step(inout state: State, rule: u64, a: u64, b: u64, x: u64, y: u64) -> bool {
+    if state.proof.rules.len() >= MAX_STEPS {
+        return false;
+    }
+    state.proof.rules.push(rule);
+    state.proof.left.push(a);
+    state.proof.right.push(b);
+    state.proof.ref_a.push(x);
+    state.proof.ref_b.push(y);
+    true
+}
+
+fn add(inout state: State, rule: u64, a: u64, b: u64, x: u64, y: u64) -> bool {
+    if cell(in state, a, b) != 0 {
+        return true;
+    }
+    let index = state.proof.rules.len();
+    if !raw_step(inout state, rule, a, b, x, y) {
+        return false;
+    }
+    let ok = state
+        .matrix
+        .try_set(wrapping_add(wrapping_mul(a, state.n), b), wrapping_add(index, 1));
+    if a != b {
+        if !raw_step(inout state, SYMM, b, a, index, 0) {
+            return false;
+        }
+        let ok = state
+            .matrix
+            .try_set(wrapping_add(wrapping_mul(b, state.n), a), wrapping_add(index, 2));
+    }
+    true
+}
+
+fn congruent(
+    in state: State,
+    in symbols: ChunkSeq[u64],
+    in offsets: ChunkSeq[u64],
+    in children: ChunkSeq[u64],
+    a: u64,
+    b: u64
+) -> bool {
+    if at(in symbols, a) != at(in symbols, b) {
+        return false;
+    }
+    let a_start = at(in offsets, a);
+    let a_end = at(in offsets, wrapping_add(a, 1));
+    let b_start = at(in offsets, b);
+    let b_end = at(in offsets, wrapping_add(b, 1));
+    if wrapping_sub(a_end, a_start) != wrapping_sub(b_end, b_start) {
+        return false;
+    }
+    for i in 0..wrapping_sub(a_end, a_start) {
+        let x = at(in children, wrapping_add(a_start, i));
+        let y = at(in children, wrapping_add(b_start, i));
+        if cell(in state, x, y) == 0 {
+            return false;
+        }
+    }
+    true
+}
+
+// Budget limits pair/triple inspections. None means invalid, exhausted or
+// not established; it is not evidence that the equality is false.
+pub fn prove(
+    in symbols: ChunkSeq[u64],
+    in offsets: ChunkSeq[u64],
+    in children: ChunkSeq[u64],
+    in premise_left: ChunkSeq[u64],
+    in premise_right: ChunkSeq[u64],
+    goal_left: u64,
+    goal_right: u64,
+    budget: u64
+) -> Option[Proof] {
+    let n = symbols.len();
+    if n == 0
+        || n > MAX_TERMS
+        || offsets.len() != wrapping_add(n, 1)
+        || premise_left.len() != premise_right.len()
+        || goal_left >= n
+        || goal_right >= n
+        || at(in offsets, 0) != 0
+        || at(in offsets, n) != children.len()
+    {
+        return Option::None;
+    }
+    for term in 0..n {
+        let start = at(in offsets, term);
+        let end = at(in offsets, wrapping_add(term, 1));
+        if end < start || end > children.len() {
+            return Option::None;
+        }
+        for i in start..end {
+            if at(in children, i) >= term {
+                return Option::None;
+            }
+        }
+    }
+    let mut state = State {
+        n: n,
+        matrix: ChunkSeq::new[u64](),
+        remaining: budget,
+        proof: Proof {
+            rules: ChunkSeq::new[u64](),
+            left: ChunkSeq::new[u64](),
+            right: ChunkSeq::new[u64](),
+            ref_a: ChunkSeq::new[u64](),
+            ref_b: ChunkSeq::new[u64]()
+        }
+    };
+    for i in 0..wrapping_mul(n, n) {
+        state.matrix.push(0);
+    }
+    for i in 0..n {
+        if !add(inout state, REFL, i, i, 0, 0) {
+            return Option::None;
+        }
+    }
+    for i in 0..premise_left.len() {
+        let a = at(in premise_left, i);
+        let b = at(in premise_right, i);
+        if a >= n || b >= n || !add(inout state, ASSUME, a, b, i, 0) {
+            return Option::None;
+        }
+    }
+    loop {
+        if cell(in state, goal_left, goal_right) != 0 {
+            break;
+        }
+        let mut changed = false;
+        for a in 0..n {
+            if cell(in state, goal_left, goal_right) != 0 {
+                break;
+            }
+            for b in 0..n {
+                if cell(in state, goal_left, goal_right) != 0 {
+                    break;
+                }
+                if state.remaining == 0 {
+                    return Option::None;
+                }
+                state.remaining = wrapping_sub(state.remaining, 1);
+                if cell(in state, a, b) == 0
+                    && congruent(in state, in symbols, in offsets, in children, a, b)
+                {
+                    if !add(inout state, CONG, a, b, 0, 0) {
+                        return Option::None;
+                    }
+                    changed = true;
+                }
+                for c in 0..n {
+                    if cell(in state, goal_left, goal_right) != 0 {
+                        break;
+                    }
+                    if state.remaining == 0 {
+                        return Option::None;
+                    }
+                    state.remaining = wrapping_sub(state.remaining, 1);
+                    let ab = cell(in state, a, b);
+                    let bc = cell(in state, b, c);
+                    if ab != 0 && bc != 0 && cell(in state, a, c) == 0 {
+                        if !add(
+                            inout state,
+                            TRANS,
+                            a,
+                            c,
+                            wrapping_sub(ab, 1),
+                            wrapping_sub(bc, 1)
+                        ) {
+                            return Option::None;
+                        }
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if !changed {
+            return Option::None;
+        }
+    }
+    let reverse = cell(in state, goal_right, goal_left);
+    if reverse == 0
+        || !raw_step(inout state, SYMM, goal_left, goal_right, wrapping_sub(reverse, 1), 0)
+    {
+        return Option::None;
+    }
+    if !check_equality(
+        in symbols,
+        in offsets,
+        in children,
+        in premise_left,
+        in premise_right,
+        in state.proof.rules,
+        in state.proof.left,
+        in state.proof.right,
+        in state.proof.ref_a,
+        in state.proof.ref_b,
+        goal_left,
+        goal_right
+    ) {
+        return Option::None;
+    }
+    Option::Some(state.proof)
+}
+
+// Produce a checked proof of a Horn equality clause, where each Boolean atom
+// is mapped by the caller to an equality between term IDs.
+pub fn prove_horn(
+    in symbols: ChunkSeq[u64],
+    in offsets: ChunkSeq[u64],
+    in children: ChunkSeq[u64],
+    in atom_left: ChunkSeq[u64],
+    in atom_right: ChunkSeq[u64],
+    in clause: ChunkSeq[u64],
+    budget: u64
+) -> Option[Proof] {
+    if atom_left.len() != atom_right.len() {
+        return Option::None;
+    }
+    let mut premises_left = ChunkSeq::new[u64]();
+    let mut premises_right = ChunkSeq::new[u64]();
+    let mut has_goal = false;
+    let mut goal_left: u64 = 0;
+    let mut goal_right: u64 = 0;
+    for i in 0..clause.len() {
+        let lit = at(in clause, i);
+        if lit < 2 || lit / 2 > atom_left.len() {
+            return Option::None;
+        }
+        let index = wrapping_sub(lit / 2, 1);
+        let l = at(in atom_left, index);
+        let r = at(in atom_right, index);
+        if lit % 2 == 1 {
+            premises_left.push(l);
+            premises_right.push(r);
+        } else {
+            if has_goal {
+                return Option::None;
+            }
+            has_goal = true;
+            goal_left = l;
+            goal_right = r;
+        }
+    }
+    if !has_goal {
+        return Option::None;
+    }
+    let proof = match prove(
+        in symbols,
+        in offsets,
+        in children,
+        in premises_left,
+        in premises_right,
+        goal_left,
+        goal_right,
+        budget
+    ) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    if !check_horn_lemma(
+        in symbols,
+        in offsets,
+        in children,
+        in atom_left,
+        in atom_right,
+        in clause,
+        in proof.rules,
+        in proof.left,
+        in proof.right,
+        in proof.ref_a,
+        in proof.ref_b
+    ) {
+        return Option::None;
+    }
+    Option::Some(proof)
+}
+
+test {
+    fn test_equality_lemma_is_bound_to_atoms() -> bool {
+        let mut symbols = ChunkSeq::new[u64]();
+        symbols.push(10);
+        symbols.push(11);
+        symbols.push(12);
+        symbols.push(13);
+        symbols.push(13);
+        let mut offsets = ChunkSeq::new[u64]();
+        offsets.push(0);
+        offsets.push(0);
+        offsets.push(0);
+        offsets.push(0);
+        offsets.push(1);
+        offsets.push(2);
+        let mut children = ChunkSeq::new[u64]();
+        children.push(0);
+        children.push(2);
+        let mut premises_left = ChunkSeq::new[u64]();
+        premises_left.push(0);
+        premises_left.push(1);
+        let mut premises_right = ChunkSeq::new[u64]();
+        premises_right.push(1);
+        premises_right.push(2);
+        let proof = match prove(
+            in symbols,
+            in offsets,
+            in children,
+            in premises_left,
+            in premises_right,
+            3,
+            4,
+            1000
+        ) {
+            Option::Some(value) => value,
+            Option::None => return false
+        };
+        let mut atom_left = ChunkSeq::new[u64]();
+        atom_left.push(0);
+        atom_left.push(1);
+        atom_left.push(3);
+        let mut atom_right = ChunkSeq::new[u64]();
+        atom_right.push(1);
+        atom_right.push(2);
+        atom_right.push(4);
+        let mut clause = ChunkSeq::new[u64]();
+        clause.push(3);
+        clause.push(5);
+        clause.push(6);
+        match prove_horn(
+            in symbols,
+            in offsets,
+            in children,
+            in atom_left,
+            in atom_right,
+            in clause,
+            1000
+        ) {
+            Option::Some(horn) => {},
+            Option::None => return false,
+        }
+        if !check_horn_lemma(
+            in symbols,
+            in offsets,
+            in children,
+            in atom_left,
+            in atom_right,
+            in clause,
+            in proof.rules,
+            in proof.left,
+            in proof.right,
+            in proof.ref_a,
+            in proof.ref_b
+        ) {
+            return false;
+        }
+        let ok = clause.try_set(1, 7);
+        !check_horn_lemma(
+            in symbols,
+            in offsets,
+            in children,
+            in atom_left,
+            in atom_right,
+            in clause,
+            in proof.rules,
+            in proof.left,
+            in proof.right,
+            in proof.ref_a,
+            in proof.ref_b
+        )
+    }
+
+    fn test_transitivity_and_congruence_checked() -> bool {
+        // a, b, c, f(a), f(c), with a=b and b=c.
+        let mut symbols = ChunkSeq::new[u64]();
+        symbols.push(10);
+        symbols.push(11);
+        symbols.push(12);
+        symbols.push(13);
+        symbols.push(13);
+        let mut offsets = ChunkSeq::new[u64]();
+        offsets.push(0);
+        offsets.push(0);
+        offsets.push(0);
+        offsets.push(0);
+        offsets.push(1);
+        offsets.push(2);
+        let mut children = ChunkSeq::new[u64]();
+        children.push(0);
+        children.push(2);
+        let mut left = ChunkSeq::new[u64]();
+        left.push(0);
+        left.push(1);
+        let mut right = ChunkSeq::new[u64]();
+        right.push(1);
+        right.push(2);
+        let proof = match prove(
+            in symbols,
+            in offsets,
+            in children,
+            in left,
+            in right,
+            3,
+            4,
+            1000
+        ) {
+            Option::Some(value) => value,
+            Option::None => return false
+        };
+        if !check_equality(
+            in symbols,
+            in offsets,
+            in children,
+            in left,
+            in right,
+            in proof.rules,
+            in proof.left,
+            in proof.right,
+            in proof.ref_a,
+            in proof.ref_b,
+            3,
+            4
+        ) {
+            return false;
+        }
+        match prove(in symbols, in offsets, in children, in left, in right, 3, 4, 0) {
+            Option::Some(value) => false,
+            Option::None => true
+        }
+    }
+
+    fn test_unrelated_terms_not_proven() -> bool {
+        let mut symbols = ChunkSeq::new[u64]();
+        symbols.push(1);
+        symbols.push(2);
+        let mut offsets = ChunkSeq::new[u64]();
+        offsets.push(0);
+        offsets.push(0);
+        offsets.push(0);
+        let empty = ChunkSeq::new[u64]();
+        match prove(in symbols, in offsets, in empty, in empty, in empty, 0, 1, 100) {
+            Option::Some(value) => false,
+            Option::None => true
+        }
+    }
+}

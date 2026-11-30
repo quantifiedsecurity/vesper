@@ -1,0 +1,247 @@
+// Bounded propositional model search. This initial search engine is not CDCL
+// and does not establish UNSAT: exhausting the search still returns UNKNOWN.
+// Literal encoding agrees with @vesper/cert (2 * variable + polarity).
+
+use @vesper/cert::check_rup;
+
+pub const UNKNOWN: u64 = 0;
+pub const SAT: u64 = 1;
+pub const INVALID: u64 = 2;
+const FIRST_LITERAL: u64 = 2;
+const MAX_VARIABLES: u64 = 20;
+
+pub struct SearchResult {
+    pub status: u64,
+    // A SAT assignment is encoded with variable 1 in the least significant bit.
+    pub model: u64,
+    pub checked: u64,
+}
+
+fn result(status: u64, model: u64, checked: u64) -> SearchResult {
+    SearchResult { status: status, model: model, checked: checked }
+}
+
+fn bit(value: u64, index: u64) -> bool {
+    let mut shifted = value;
+    for i in 0..index {
+        shifted = shifted / 2;
+    }
+    shifted % 2 == 1
+}
+
+// `offsets` describes the clauses of the caller's CNF. A model is returned
+// only after checking every clause. `budget` caps candidate assignments.
+pub fn search(
+    in literals: ChunkSeq[u64],
+    in offsets: ChunkSeq[u64],
+    variables: u64,
+    budget: u64
+) -> SearchResult {
+    if variables > MAX_VARIABLES || offsets.len() == 0 || offsets.try_get(0).unwrap_or(1) != 0 {
+        return result(INVALID, 0, 0);
+    }
+    let mut previous: u64 = 0;
+    for i in 0..offsets.len() {
+        let end = offsets.try_get(i).unwrap_or(0);
+        if end < previous || end > literals.len() {
+            return result(INVALID, 0, 0);
+        }
+        previous = end;
+    }
+    if previous != literals.len() {
+        return result(INVALID, 0, 0);
+    }
+    for i in 0..literals.len() {
+        let lit = literals.try_get(i).unwrap_or(0);
+        if lit < FIRST_LITERAL || lit / 2 > variables {
+            return result(INVALID, 0, 0);
+        }
+    }
+    let mut total: u64 = 1;
+    for i in 0..variables {
+        total = wrapping_mul(total, 2);
+    }
+    let mut checked: u64 = 0;
+    while checked < total && checked < budget {
+        let mut all = true;
+        for clause in 0..wrapping_sub(offsets.len(), 1) {
+            let start = offsets.try_get(clause).unwrap_or(0);
+            let end = offsets.try_get(wrapping_add(clause, 1)).unwrap_or(0);
+            let mut satisfied = false;
+            for i in start..end {
+                let lit = literals.try_get(i).unwrap_or(0);
+                let value = bit(checked, wrapping_sub(lit / 2, 1));
+                if value != (lit % 2 == 1) {
+                    satisfied = true;
+                }
+            }
+            if !satisfied {
+                all = false;
+            }
+        }
+        if all {
+            return result(SAT, checked, wrapping_add(checked, 1));
+        }
+        checked = wrapping_add(checked, 1);
+    }
+    result(UNKNOWN, 0, checked)
+}
+
+fn contains(in values: ChunkSeq[u64], value: u64) -> bool {
+    for i in 0..values.len() {
+        if values.try_get(i).unwrap_or(0) == value {
+            return true;
+        }
+    }
+    false
+}
+
+fn negate(lit: u64) -> u64 {
+    if lit % 2 == 0 {
+        wrapping_add(lit, 1)
+    } else {
+        wrapping_sub(lit, 1)
+    }
+}
+
+// Search for a unit-propagation conflict. Nonempty output is an untrusted RUP
+// hint chain for the empty clause; callers must check it with @vesper/cert.
+// Empty output means no chain was found or the input is invalid, not SAT.
+pub fn unit_refutation(
+    in literals: ChunkSeq[u64],
+    in offsets: ChunkSeq[u64],
+    variables: u64
+) -> ChunkSeq[u64] {
+    let mut hints = ChunkSeq::new[u64]();
+    let valid = search(in literals, in offsets, variables, 0);
+    if valid.status == INVALID {
+        return hints;
+    }
+    let mut assigned = ChunkSeq::new[u64]();
+    loop {
+        let mut progressed = false;
+        for clause in 0..wrapping_sub(offsets.len(), 1) {
+            let start = offsets.try_get(clause).unwrap_or(0);
+            let end = offsets.try_get(wrapping_add(clause, 1)).unwrap_or(0);
+            let mut satisfied = false;
+            let mut multiple = false;
+            let mut unit: u64 = 0;
+            for j in start..end {
+                let lit = literals.try_get(j).unwrap_or(0);
+                if contains(in assigned, lit) {
+                    satisfied = true;
+                } else if !contains(in assigned, negate(lit)) {
+                    if unit != 0 && unit != lit {
+                        multiple = true;
+                    }
+                    unit = lit;
+                }
+            }
+            if !satisfied && !multiple {
+                hints.push(clause);
+                if unit == 0 {
+                    return hints;
+                }
+                assigned.push(unit);
+                progressed = true;
+                break;
+            }
+        }
+        if !progressed {
+            return ChunkSeq::new[u64]();
+        }
+    }
+}
+
+// Only return true when the kernel accepts a proof against these exact clauses.
+pub fn check_unit_unsat(
+    in literals: ChunkSeq[u64],
+    in offsets: ChunkSeq[u64],
+    variables: u64
+) -> bool {
+    let hints = unit_refutation(in literals, in offsets, variables);
+    let empty = ChunkSeq::new[u64]();
+    check_rup(in literals, in offsets, in empty, in hints)
+}
+
+test {
+    fn test_unit_refutation_checked_by_kernel() -> bool {
+        let mut literals = ChunkSeq::new[u64]();
+        literals.push(2);
+        literals.push(3);
+        literals.push(4);
+        literals.push(5);
+        let mut offsets = ChunkSeq::new[u64]();
+        offsets.push(0);
+        offsets.push(1);
+        offsets.push(3);
+        offsets.push(4);
+        let hints = unit_refutation(in literals, in offsets, 2);
+        let empty = ChunkSeq::new[u64]();
+        if !check_rup(in literals, in offsets, in empty, in hints) {
+            return false;
+        }
+        if !check_unit_unsat(in literals, in offsets, 2) {
+            return false;
+        }
+        let mut satisfiable = ChunkSeq::new[u64]();
+        satisfiable.push(2);
+        let mut sat_offsets = ChunkSeq::new[u64]();
+        sat_offsets.push(0);
+        sat_offsets.push(1);
+        let missing = unit_refutation(in satisfiable, in sat_offsets, 1);
+        missing.len() == 0 && !check_unit_unsat(in satisfiable, in sat_offsets, 1)
+    }
+
+    fn test_sat_and_budget() -> bool {
+        // (x or y) and (!x): only y is true in the first model.
+        let mut literals = ChunkSeq::new[u64]();
+        literals.push(2);
+        literals.push(4);
+        literals.push(3);
+        let mut offsets = ChunkSeq::new[u64]();
+        offsets.push(0);
+        offsets.push(2);
+        offsets.push(3);
+        let partial = search(in literals, in offsets, 2, 2);
+        if partial.status != UNKNOWN || partial.checked != 2 {
+            return false;
+        }
+        let found = search(in literals, in offsets, 2, 4);
+        found.status == SAT && found.model == 2 && found.checked == 3
+    }
+
+    fn test_unsat_is_unknown_and_invalid_rejected() -> bool {
+        let mut literals = ChunkSeq::new[u64]();
+        literals.push(2);
+        literals.push(3);
+        let mut offsets = ChunkSeq::new[u64]();
+        offsets.push(0);
+        offsets.push(1);
+        offsets.push(2);
+        let exhausted = search(in literals, in offsets, 1, 4);
+        if exhausted.status != UNKNOWN || exhausted.checked != 2 {
+            return false;
+        }
+        let invalid = search(in literals, in offsets, 0, 4);
+        if invalid.status != INVALID {
+            return false;
+        }
+        let ok = offsets.try_set(1, 3);
+        let malformed = search(in literals, in offsets, 1, 4);
+        malformed.status == INVALID
+    }
+
+    fn test_empty_cnf_and_empty_clause() -> bool {
+        let literals = ChunkSeq::new[u64]();
+        let mut offsets = ChunkSeq::new[u64]();
+        offsets.push(0);
+        let sat = search(in literals, in offsets, 0, 1);
+        if sat.status != SAT || sat.model != 0 {
+            return false;
+        }
+        offsets.push(0);
+        let empty_clause = search(in literals, in offsets, 0, 1);
+        empty_clause.status == UNKNOWN
+    }
+}

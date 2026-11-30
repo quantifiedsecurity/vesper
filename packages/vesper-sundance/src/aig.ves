@@ -1,0 +1,96 @@
+// Build an AIG's canonical Tseitin CNF and verify the result with @vesper/cert.
+// This operates on bit-level AND/inversion graphs, not word-level operators.
+use @vesper/cert::aig::check_encoding;
+
+pub struct Cnf {
+    pub literals: ChunkSeq[u64],
+    pub offsets: ChunkSeq[u64],
+    pub variables: u64
+}
+
+fn negate(lit: u64) -> u64 {
+    if lit % 2 == 0 {
+        wrapping_add(lit, 1)
+    } else {
+        wrapping_sub(lit, 1)
+    }
+}
+fn clause2(inout cnf: Cnf, a: u64, b: u64) {
+    cnf.literals.push(a);
+    cnf.literals.push(b);
+    cnf.offsets.push(cnf.literals.len());
+}
+fn clause3(inout cnf: Cnf, a: u64, b: u64, c: u64) {
+    cnf.literals.push(a);
+    cnf.literals.push(b);
+    cnf.literals.push(c);
+    cnf.offsets.push(cnf.literals.len());
+}
+
+pub fn encode(
+    inputs: u64,
+    in left: ChunkSeq[u64],
+    in right: ChunkSeq[u64],
+    goal: u64
+) -> Option[Cnf] {
+    if left.len() != right.len() {
+        return Option::None;
+    }
+    let mut cnf = Cnf {
+        literals: ChunkSeq::new[u64](),
+        offsets: ChunkSeq::new[u64](),
+        variables: wrapping_add(inputs, left.len())
+    };
+    cnf.offsets.push(0);
+    for i in 0..left.len() {
+        let a = left.try_get(i).unwrap_or(0);
+        let b = right.try_get(i).unwrap_or(0);
+        let output = wrapping_mul(wrapping_add(wrapping_add(inputs, i), 1), 2);
+        clause2(inout cnf, negate(output), a);
+        clause2(inout cnf, negate(output), b);
+        clause3(inout cnf, output, negate(a), negate(b));
+    }
+    cnf.literals.push(negate(goal));
+    cnf.offsets.push(cnf.literals.len());
+    if !check_encoding(inputs, in left, in right, goal, in cnf.literals, in cnf.offsets) {
+        return Option::None;
+    }
+    Option::Some(cnf)
+}
+
+test {
+    use self::refute::prove;
+    use @vesper/cert::check_refutation;
+    fn test_and_implies_operand() -> bool {
+        // z = x & y; bad = z & !x; goal = !bad.
+        let mut left = ChunkSeq::new[u64]();
+        left.push(2);
+        left.push(6);
+        let mut right = ChunkSeq::new[u64]();
+        right.push(4);
+        right.push(3);
+        let cnf = match encode(2, in left, in right, 9) {
+            Option::Some(value) => value,
+            Option::None => return false
+        };
+        let proof = match prove(in cnf.literals, in cnf.offsets, cnf.variables, 16) {
+            Option::Some(value) => value,
+            Option::None => return false
+        };
+        if !check_refutation(
+            in cnf.literals,
+            in cnf.offsets,
+            in proof.literals,
+            in proof.offsets,
+            in proof.hints,
+            in proof.hint_offsets
+        ) {
+            return false;
+        }
+        let ok = left.try_set(0, 6);
+        match encode(2, in left, in right, 9) {
+            Option::Some(value) => false,
+            Option::None => true,
+        }
+    }
+}

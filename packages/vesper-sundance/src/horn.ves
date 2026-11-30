@@ -1,0 +1,181 @@
+// Refute a CNF using one caller-selected Horn EUF lemma. Both the theory
+// lemma and propositional refutation are independently checked by @vesper/cert.
+// Lemma discovery, multiple lemmas, and general CDCL(T) are not implemented.
+use @vesper/cert::theory::{Terms, Lemma, Refutation, check};
+use self::euf::prove_horn;
+use self::refute::prove;
+
+pub struct Witness {
+    pub lemma: Lemma,
+    pub refutation: Refutation,
+}
+
+pub fn refute(
+    in input: ChunkSeq[u64],
+    in offsets: ChunkSeq[u64],
+    in terms: Terms,
+    in clause: ChunkSeq[u64],
+    theory_budget: u64,
+    search_budget: u64
+) -> Option[Witness] {
+    let equality = match prove_horn(
+        in terms.symbols,
+        in terms.offsets,
+        in terms.children,
+        in terms.atom_left,
+        in terms.atom_right,
+        in clause,
+        theory_budget
+    ) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    let mut lemma_clause = ChunkSeq::new[u64]();
+    lemma_clause.extend(in clause.as_slice());
+    let lemma = Lemma {
+        clause: lemma_clause,
+        rules: equality.rules,
+        left: equality.left,
+        right: equality.right,
+        ref_a: equality.ref_a,
+        ref_b: equality.ref_b
+    };
+    let mut extended = ChunkSeq::new[u64]();
+    extended.extend(in input.as_slice());
+    extended.extend(in clause.as_slice());
+    let mut extended_offsets = ChunkSeq::new[u64]();
+    extended_offsets.extend(in offsets.as_slice());
+    extended_offsets.push(extended.len());
+    let mut variables: u64 = 0;
+    for i in 0..extended.len() {
+        let variable = extended.try_get(i).unwrap_or(0) / 2;
+        if variable > variables {
+            variables = variable;
+        }
+    }
+    let prop = match prove(in extended, in extended_offsets, variables, search_budget) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    let refutation = Refutation {
+        literals: prop.literals,
+        offsets: prop.offsets,
+        hints: prop.hints,
+        hint_offsets: prop.hint_offsets
+    };
+    if !check(in input, in offsets, in terms, in lemma, in refutation) {
+        return Option::None;
+    }
+    Option::Some(Witness { lemma: lemma, refutation: refutation })
+}
+
+// Discover simple equality conflicts among unit clauses. Each positive unit
+// equality is a premise; each negative unit equality is tried as a goal.
+// General Boolean/theory propagation and non-Horn lemmas remain unsupported.
+pub fn refute_unit_equalities(
+    in input: ChunkSeq[u64],
+    in offsets: ChunkSeq[u64],
+    in terms: Terms,
+    theory_budget: u64,
+    search_budget: u64
+) -> Option[Witness] {
+    if offsets.len() == 0 || offsets.try_get(0).unwrap_or(1) != 0 {
+        return Option::None;
+    }
+    let mut previous: u64 = 0;
+    for i in 0..offsets.len() {
+        let end = offsets.try_get(i).unwrap_or(0);
+        if end < previous || end > input.len() {
+            return Option::None;
+        }
+        previous = end;
+    }
+    if previous != input.len() {
+        return Option::None;
+    }
+    let mut premises = ChunkSeq::new[u64]();
+    let mut goals = ChunkSeq::new[u64]();
+    for i in 0..wrapping_sub(offsets.len(), 1) {
+        let start = offsets.try_get(i).unwrap_or(0);
+        let end = offsets.try_get(wrapping_add(i, 1)).unwrap_or(0);
+        if wrapping_sub(end, start) == 1 {
+            let lit = input.try_get(start).unwrap_or(0);
+            if lit >= 2 && lit / 2 <= terms.atom_left.len() {
+                if lit % 2 == 0 {
+                    premises.push(wrapping_add(lit, 1));
+                } else {
+                    goals.push(wrapping_sub(lit, 1));
+                }
+            }
+        }
+    }
+    for i in 0..goals.len() {
+        let mut clause = ChunkSeq::new[u64]();
+        clause.extend(in premises.as_slice());
+        clause.push(goals.try_get(i).unwrap_or(0));
+        match refute(in input, in offsets, in terms, in clause, theory_budget, search_budget) {
+            Option::Some(witness) => return Option::Some(witness),
+            Option::None => {}
+        }
+    }
+    Option::None
+}
+
+test {
+    fn test_produces_checked_euf_conflict() -> bool {
+        let mut input = ChunkSeq::new[u64]();
+        input.push(2);
+        input.push(5);
+        let mut offsets = ChunkSeq::new[u64]();
+        offsets.push(0);
+        offsets.push(1);
+        offsets.push(2);
+        let mut terms = Terms {
+            symbols: ChunkSeq::new[u64](),
+            offsets: ChunkSeq::new[u64](),
+            children: ChunkSeq::new[u64](),
+            atom_left: ChunkSeq::new[u64](),
+            atom_right: ChunkSeq::new[u64]()
+        };
+        terms.symbols.push(10);
+        terms.symbols.push(11);
+        terms.symbols.push(12);
+        terms.symbols.push(12);
+        terms.offsets.push(0);
+        terms.offsets.push(0);
+        terms.offsets.push(0);
+        terms.offsets.push(1);
+        terms.offsets.push(2);
+        terms.children.push(0);
+        terms.children.push(1);
+        terms.atom_left.push(0);
+        terms.atom_left.push(2);
+        terms.atom_right.push(1);
+        terms.atom_right.push(3);
+        let mut clause = ChunkSeq::new[u64]();
+        clause.push(3);
+        clause.push(4);
+        let witness = match refute(in input, in offsets, in terms, in clause, 1000, 16) {
+            Option::Some(value) => value,
+            Option::None => return false
+        };
+        match refute_unit_equalities(in input, in offsets, in terms, 1000, 16) {
+            Option::Some(automatic) => {},
+            Option::None => return false,
+        }
+        if !check(in input, in offsets, in terms, in witness.lemma, in witness.refutation) {
+            return false;
+        }
+        // Changing a trusted atom mapping invalidates the original theory proof.
+        let ok = terms.atom_right.try_set(1, 2);
+        if check(in input, in offsets, in terms, in witness.lemma, in witness.refutation) {
+            return false;
+        }
+        // a=b does not imply f(a)=b for an uninterpreted f.
+        let ok = terms.atom_right.try_set(1, 1);
+        match refute_unit_equalities(in input, in offsets, in terms, 1000, 16) {
+            Option::Some(value) => false,
+            Option::None => true,
+        }
+    }
+}
