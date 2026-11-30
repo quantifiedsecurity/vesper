@@ -1,0 +1,417 @@
+use self::boolean_contract::{
+    Parser, Report, advance, kind, take_word, spells, unlocated, erase_span
+};
+use self::record_layout::{Layout, Name, Shape, NO_FIELD, name, append, signature};
+use self::affine_state::{
+    Arena, Inequality, new, variable, literal, combine, contradiction, negate, WORD_MAX
+};
+use self::record_place::Exit;
+use @vesper/front::lex::token_sym;
+use @vesper/front::kinds::{k_lower, k_upper, k_eof};
+use @vesper/front::util::w32;
+use @vesper/coma::contract::{INVALID, VERIFIED, UNKNOWN, VACUOUS, REFUTED};
+use @vesper/check-lower-input::lowered_from_source;
+copy struct Expr {
+    value: u64,
+    root: u32,
+    old: bool,
+    math: bool,
+    shape: u64
+}
+fn atom(
+    inout p: Parser,
+    in src: Slice[u8],
+    in layout: Layout,
+    in entry: ChunkSeq[u64],
+    in current: ChunkSeq[u64],
+    post: bool,
+    top: u64
+) -> Option[Expr] {
+    let old = take_word(inout p, in src, in "old");
+    if old && (!post || !take_word(inout p, in src, in "(")) {
+        return Option::None;
+    }
+    let mut term = NO_FIELD;
+    let mut shape = NO_FIELD;
+    let mut root = 0u32;
+    if !old && take_word(inout p, in src, in "u64") {
+        if !take_word(inout p, in src, in "::") || !take_word(inout p, in src, in "MAX") {
+            return Option::None;
+        }
+        term = top;
+    } else {
+        let n = match name(inout p, k_lower()) {
+            Option::Some(v) => v,
+            Option::None => return Option::None,
+        };
+        root = n.sym;
+        let pos = p.pos;
+        let end = p.last_end;
+        let field = if take_word(inout p, in src, in ".") && !spells(in p, in src, in "view") {
+            match name(inout p, k_lower()) {
+                Option::Some(f) => widen_u64(f.sym),
+                Option::None => return Option::None,
+            }
+        } else {
+            p.pos = pos;
+            p.last_end = end;
+            NO_FIELD
+        };
+        for i in 0..layout.slots.len() {
+            match layout.slots.try_get(i) {
+                Option::Some(s) => if s.root.sym == root {
+                    if field == NO_FIELD && s.shape != NO_FIELD {
+                        shape = s.shape;
+                        break;
+                    }
+                    if s.field == field {
+                        term = if old {
+                            entry.try_get(i).unwrap_or(NO_FIELD)
+                        } else {
+                            current.try_get(i).unwrap_or(NO_FIELD)
+                        };
+                        break;
+                    }
+                },
+                Option::None => return Option::None,
+            }
+        }
+    }
+    if (term == NO_FIELD && shape == NO_FIELD) || (old && !take_word(inout p, in src, in ")")) {
+        return Option::None;
+    }
+    let math = take_word(inout p, in src, in ".");
+    if math
+        && (shape != NO_FIELD
+            || !take_word(inout p, in src, in "view")
+            || !take_word(inout p, in src, in "(")
+            || !take_word(inout p, in src, in ")"))
+    {
+        return Option::None;
+    }
+    Option::Some(Expr { value: term, root: root, old: old, math: math, shape: shape })
+}
+fn expr(
+    inout p: Parser,
+    in src: Slice[u8],
+    in layout: Layout,
+    in entry: ChunkSeq[u64],
+    in current: ChunkSeq[u64],
+    post: bool,
+    top: u64,
+    inout a: Arena
+) -> Option[Expr] {
+    let mut x = match atom(inout p, in src, in layout, in entry, in current, post, top) {
+        Option::Some(v) => v,
+        Option::None => return Option::None,
+    };
+    loop {
+        let minus = take_word(inout p, in src, in "-");
+        if !minus && !take_word(inout p, in src, in "+") {
+            break;
+        }
+        let y = match atom(inout p, in src, in layout, in entry, in current, post, top) {
+            Option::Some(v) => v,
+            Option::None => return Option::None,
+        };
+        if !x.math || !y.math {
+            return Option::None;
+        }
+        x.value = match combine(inout a, x.value, y.value, minus) {
+            Option::Some(v) => v,
+            Option::None => return Option::None,
+        };
+    }
+    Option::Some(x)
+}
+fn field(
+    in layout: Layout,
+    in entry: ChunkSeq[u64],
+    in current: ChunkSeq[u64],
+    x: Expr,
+    member: u64
+) -> u64 {
+    for i in 0..layout.slots.len() {
+        match layout.slots.try_get(i) {
+            Option::Some(s) => if s.root.sym == x.root && s.field == member {
+                return if x.old {
+                    entry.try_get(i).unwrap_or(NO_FIELD)
+                } else {
+                    current.try_get(i).unwrap_or(NO_FIELD)
+                };
+            },
+            Option::None => {},
+        }
+    }
+    NO_FIELD
+}
+fn formula(
+    inout p: Parser,
+    in src: Slice[u8],
+    in layout: Layout,
+    in entry: ChunkSeq[u64],
+    in current: ChunkSeq[u64],
+    post: bool,
+    top: u64,
+    inout a: Arena,
+    inout goals: ChunkSeq[Inequality]
+) -> bool {
+    loop {
+        let x = match expr(inout p, in src, in layout, in entry, in current, post, top, inout a) {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
+        let equal = take_word(inout p, in src, in "==");
+        let strict = !equal && take_word(inout p, in src, in "<");
+        if !equal && !strict && !take_word(inout p, in src, in "<=") {
+            return false;
+        }
+        let y = match expr(inout p, in src, in layout, in entry, in current, post, top, inout a) {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
+        if x.shape != y.shape || x.math != y.math {
+            return false;
+        }
+        if x.shape != NO_FIELD {
+            if !equal {
+                return false;
+            }
+            for s in layout.slots {
+                if s.root.sym == x.root {
+                    let lhs = field(in layout, in entry, in current, x, s.field);
+                    let rhs = field(in layout, in entry, in current, y, s.field);
+                    if lhs == NO_FIELD || rhs == NO_FIELD {
+                        return false;
+                    }
+                    goals.push(Inequality { lhs: lhs, rhs: rhs, strict: false });
+                    goals.push(Inequality { lhs: rhs, rhs: lhs, strict: false });
+                }
+            }
+        } else {
+            goals.push(Inequality { lhs: x.value, rhs: y.value, strict: strict });
+            if equal {
+                goals.push(Inequality { lhs: y.value, rhs: x.value, strict: false });
+            }
+        }
+        if !take_word(inout p, in src, in "&&") {
+            break;
+        }
+    }
+    true
+}
+copy struct Clause {
+    pos: u64,
+    end_pos: u64,
+    start: u64,
+    end: u64,
+    raised: bool
+}
+pub fn verify(
+    inout p: Parser,
+    in src: Slice[u8],
+    in shapes: ChunkSeq[Shape],
+    budget: u64,
+    inout erased: ChunkSeq[u8],
+    inout fn_name: ChunkSeq[u8]
+) -> Report {
+    let start = w32(in p.tokens.start, p.pos);
+    let public = take_word(inout p, in src, in "pub");
+    if !take_word(inout p, in src, in "fn") {
+        return unlocated(INVALID);
+    }
+    let n = match name(inout p, k_lower()) {
+        Option::Some(v) => v,
+        Option::None => return unlocated(INVALID),
+    };
+    for prev in p.declared {
+        if prev == n.sym {
+            return unlocated(INVALID);
+        }
+    }
+    p.declared.push(n.sym);
+    append(inout fn_name, in src, n.start, n.end);
+    let layout = match signature(inout p, in src, in shapes) {
+        Option::Some(v) => v,
+        Option::None => return unlocated(INVALID),
+    };
+    let clauses_start = p.last_end;
+    let mut a = new(layout.slots.len());
+    let zero = literal(inout a, 0);
+    let top = literal(inout a, WORD_MAX);
+    let mut entry = ChunkSeq::new[u64]();
+    let mut pre = ChunkSeq::new[Inequality]();
+    for i in 0..layout.slots.len() {
+        let v = match variable(inout a, i) {
+            Option::Some(z) => z,
+            Option::None => return unlocated(INVALID),
+        };
+        entry.push(v);
+        pre.push(Inequality { lhs: zero, rhs: v, strict: false });
+        pre.push(Inequality { lhs: v, rhs: top, strict: false });
+    }
+    let mut clauses = ChunkSeq::new[Clause]();
+    loop {
+        if spells(in p, in src, in "{") {
+            break;
+        }
+        let at = w32(in p.tokens.start, p.pos);
+        let req = take_word(inout p, in src, in "requires");
+        let raised = !req && take_word(inout p, in src, in "try_ensures");
+        if raised {
+            if !take_word(inout p, in src, in "Fail")
+                || !take_word(inout p, in src, in "[")
+                || kind(in p) != k_upper()
+                || token_sym(in p.tokens, p.pos) != layout.marker.sym
+            {
+                return unlocated(INVALID);
+            }
+            advance(inout p);
+            if !take_word(inout p, in src, in "]")
+                || !take_word(inout p, in src, in "(")
+                || !take_word(inout p, in src, in "_")
+                || !take_word(inout p, in src, in ")")
+                || !take_word(inout p, in src, in "=>")
+            {
+                return unlocated(INVALID);
+            }
+        } else if !req && !take_word(inout p, in src, in "ensures") {
+            return unlocated(INVALID);
+        }
+        let pos = p.pos;
+        let mut goals = ChunkSeq::new[Inequality]();
+        if !formula(
+            inout p,
+            in src,
+            in layout,
+            in entry,
+            in entry,
+            !req,
+            top,
+            inout a,
+            inout goals
+        ) {
+            return unlocated(INVALID);
+        }
+        if req {
+            pre.extend(in goals.as_slice());
+        } else {
+            clauses.push(Clause {
+                pos: pos,
+                end_pos: p.pos,
+                start: at,
+                end: p.last_end,
+                raised: raised
+            });
+        }
+    }
+    if clauses.len() == 0 {
+        return unlocated(INVALID);
+    }
+    let body = w32(in p.tokens.start, p.pos);
+    let mut depth = 0u64;
+    loop {
+        if take_word(inout p, in src, in "{") {
+            depth = wrapping_add(depth, 1);
+        } else if take_word(inout p, in src, in "}") {
+            depth = wrapping_sub(depth, 1);
+            if depth == 0 {
+                break;
+            }
+        } else if kind(in p) == k_eof() {
+            return unlocated(INVALID);
+        } else {
+            advance(inout p);
+        }
+    }
+    let after = p.pos;
+    let end = p.last_end;
+    let mut typed = ChunkSeq::new[u8]();
+    for s in shapes {
+        append(inout typed, in src, s.start, s.end);
+        typed.extend(in "\n".as_bytes());
+    }
+    append(inout typed, in src, start, layout.signature_end);
+    typed.extend(in " eff [Fail[ArithOverflow],Fail[".as_bytes());
+    append(inout typed, in src, layout.marker.start, layout.marker.end);
+    typed.extend(in "]] ".as_bytes());
+    let base = typed.len();
+    append(inout typed, in src, body, end);
+    let source = match String::from_utf8(in typed.as_slice()) {
+        Option::Some(v) => v,
+        Option::None => return unlocated(INVALID),
+    };
+    let mut code = 0u64;
+    let lowered = match lowered_from_source(in source.as_str(), inout code) {
+        Option::Some(v) => v,
+        Option::None => return unlocated(INVALID),
+    };
+    let empty = ChunkSeq::new[Inequality]();
+    let feasible = contradiction(in a, in pre, in empty, Option::None, budget);
+    if feasible != REFUTED {
+        return unlocated(
+            if feasible == VERIFIED {
+                VACUOUS
+            } else {
+                UNKNOWN
+            }
+        );
+    }
+    let mut exits = ChunkSeq::new[Exit]();
+    let checked = self::record_place::check(
+        in lowered,
+        in src,
+        in layout,
+        inout a,
+        in pre,
+        in entry,
+        zero,
+        top,
+        budget,
+        base,
+        body,
+        inout exits
+    );
+    if checked.status != VERIFIED {
+        return checked;
+    }
+    for exit in exits {
+        for clause in clauses {
+            if clause.raised == exit.raised {
+                p.pos = clause.pos;
+                let mut goals = ChunkSeq::new[Inequality]();
+                if !formula(
+                    inout p,
+                    in src,
+                    in layout,
+                    in entry,
+                    in exit.slots,
+                    true,
+                    top,
+                    inout a,
+                    inout goals
+                )
+                    || p.pos != clause.end_pos
+                {
+                    return unlocated(INVALID);
+                }
+                for q in goals {
+                    let status = contradiction(
+                        in a,
+                        in pre,
+                        in exit.guard,
+                        Option::Some(negate(q)),
+                        budget
+                    );
+                    if status != VERIFIED {
+                        return Report { status: status, start: clause.start, end: clause.end };
+                    }
+                }
+            }
+        }
+    }
+    p.pos = after;
+    p.last_end = end;
+    erase_span(inout erased, clauses_start, body);
+    unlocated(VERIFIED)
+}

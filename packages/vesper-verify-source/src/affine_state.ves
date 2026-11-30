@@ -1,0 +1,197 @@
+// Exact mathematical interpretations of checked word computations. Terms
+// refer to entry-state scalar fields. Writes replace a field's term.
+use @vesper-std/verify::{Int, zero, from_u64, from_i64, copy_int, add, subtract, multiply, compare};
+use @vesper/coma::contract::{VERIFIED, REFUTED, UNKNOWN};
+use @vesper/sundance::big_lia::{find_linear_conflict, MAX_ROWS, MAX_COLUMNS};
+pub const WORD_MAX: u64 = 18446744073709551615;
+const MAX_TERMS: u64 = 1024;
+pub struct Form {
+    weights: ChunkSeq[Int],
+    constant: Int
+}
+pub struct Arena {
+    pub columns: u64,
+    terms: ChunkSeq[Form]
+}
+pub copy struct Inequality {
+    pub lhs: u64,
+    pub rhs: u64,
+    pub strict: bool
+}
+pub fn new(columns: u64) -> Arena {
+    Arena { columns: columns, terms: ChunkSeq::new[Form]() }
+}
+pub fn literal(inout a: Arena, v: u64) -> u64 {
+    let mut weights = ChunkSeq::new[Int]();
+    for _ in 0..a.columns {
+        weights.push(zero());
+    }
+    let id = a.terms.len();
+    a.terms.push(Form { weights: weights, constant: from_u64(v) });
+    id
+}
+pub fn variable(inout a: Arena, column: u64) -> Option[u64] {
+    let id = literal(inout a, 0);
+    match a.terms.try_get_mut(id) {
+        Option::Some(v) => if v.weights.try_set(column, from_i64(1)) {
+            Option::Some(id)
+        } else {
+            Option::None
+        },
+        Option::None => Option::None,
+    }
+}
+fn difference(in x: Form, in y: Form, minus: bool) -> Option[Form] {
+    let mut weights = ChunkSeq::new[Int]();
+    for i in 0..x.weights.len() {
+        match x.weights.try_get(i) {
+            Option::Some(l) => match y.weights.try_get(i) {
+                Option::Some(r) =>
+                    weights.push(
+                        if minus {
+                            subtract(in l, in r)
+                        } else {
+                            add(in l, in r)
+                        }
+                    ),
+                Option::None => return Option::None,
+            },
+            Option::None => return Option::None,
+        }
+    }
+    Option::Some(Form {
+        weights: weights,
+        constant: if minus {
+            subtract(in x.constant, in y.constant)
+        } else {
+            add(in x.constant, in y.constant)
+        }
+    })
+}
+fn binary(in a: Arena, x: u64, y: u64, minus: bool) -> Option[Form] {
+    match a.terms.try_get(x) {
+        Option::Some(l) => match a.terms.try_get(y) {
+            Option::Some(r) => difference(in l, in r, minus),
+            Option::None => Option::None,
+        },
+        Option::None => Option::None,
+    }
+}
+pub fn combine(inout a: Arena, x: u64, y: u64, minus: bool) -> Option[u64] {
+    let id = a.terms.len();
+    if id >= MAX_TERMS {
+        return Option::None;
+    }
+    match binary(in a, x, y, minus) {
+        Option::Some(v) => {
+            a.terms.push(sink v);
+            Option::Some(id)
+        },
+        Option::None => Option::None,
+    }
+}
+pub fn negate(q: Inequality) -> Inequality {
+    Inequality { lhs: q.rhs, rhs: q.lhs, strict: !q.strict }
+}
+struct System {
+    rows: ChunkSeq[Int],
+    bounds: ChunkSeq[Int]
+}
+fn row(in a: Arena, q: Inequality, inout s: System) -> bool {
+    match binary(in a, q.lhs, q.rhs, true) {
+        Option::Some(d) => {
+            for v in d.weights {
+                s.rows.push(copy_int(in v));
+            }
+            let shift = if q.strict { from_i64(-1) } else { zero() };
+            s.bounds.push(subtract(in shift, in d.constant));
+            true
+        },
+        Option::None => false,
+    }
+}
+fn model(in s: System, in values: ChunkSeq[u64]) -> bool {
+    let n = values.len();
+    for i in 0..s.bounds.len() {
+        let mut total = zero();
+        for j in 0..n {
+            match s.rows.try_get(wrapping_add(wrapping_mul(i, n), j)) {
+                Option::Some(v) => {
+                    let input = from_u64(values.try_get(j).unwrap_or(0));
+                    total = add(in total, in multiply(in v, in input));
+                },
+                Option::None => return false,
+            }
+        }
+        match s.bounds.try_get(i) {
+            Option::Some(b) => if compare(in total, in b) > 0 {
+                return false;
+            },
+            Option::None => return false,
+        }
+    }
+    true
+}
+fn witnessed(in s: System, n: u64) -> bool {
+    let mut values = ChunkSeq::new[u64]();
+    for base in 0..2 {
+        values.truncate(0);
+        values.resize(n, base);
+        if model(in s, in values) {
+            return true;
+        }
+        for i in 0..n {
+            let alternate = if base == 0 { 1 } else { 0 };
+            let set = values.try_set(i, alternate);
+            if model(in s, in values) {
+                return true;
+            }
+            let high = values.try_set(i, WORD_MAX);
+            if model(in s, in values) {
+                return true;
+            }
+            let reset = values.try_set(i, base);
+        }
+    }
+    false
+}
+// VERIFIED denotes an infeasible conjunction, REFUTED a checked witness.
+pub fn contradiction(
+    in a: Arena,
+    in pre: ChunkSeq[Inequality],
+    in path: ChunkSeq[Inequality],
+    extra: Option[Inequality],
+    budget: u64
+) -> u64 {
+    if budget == 0
+        || a.columns == 0
+        || a.columns > MAX_COLUMNS
+        || wrapping_add(pre.len(), wrapping_add(path.len(), 1)) > MAX_ROWS
+    {
+        return UNKNOWN;
+    }
+    let mut s = System { rows: ChunkSeq::new[Int](), bounds: ChunkSeq::new[Int]() };
+    for q in pre {
+        if !row(in a, q, inout s) {
+            return UNKNOWN;
+        }
+    }
+    for q in path {
+        if !row(in a, q, inout s) {
+            return UNKNOWN;
+        }
+    }
+    match extra {
+        Option::Some(q) => if !row(in a, q, inout s) {
+            return UNKNOWN;
+        },
+        Option::None => {},
+    }
+    if witnessed(in s, a.columns) {
+        return REFUTED;
+    }
+    match find_linear_conflict(a.columns, in s.rows, in s.bounds, budget, budget) {
+        Option::Some(proof) => VERIFIED,
+        Option::None => UNKNOWN,
+    }
+}

@@ -1,0 +1,323 @@
+// Enumerate acyclic typed paths. Fail::raise records its state at the call.
+use self::affine_state::{Arena, Inequality, combine, negate, contradiction};
+use self::record_layout::{Layout, Name, NO_FIELD, append};
+use self::boolean_contract::{Report, unlocated};
+use @vesper/coma::contract::{INVALID, UNKNOWN, VERIFIED};
+use @vesper/place-ir::{Op, Term};
+use @vesper/place-ir-lower::lower::L;
+const MAX_VISITS: u64 = 64;
+const RIGHT: u64 = 2;
+const READ_WORDS: u64 = 4;
+const BINARY_WORDS: u64 = 3;
+const CALL_WORDS: u64 = 8;
+const CALL_ARG: u64 = 3;
+const BLOCK_HEADER: u64 = 4;
+const EDGE_WORDS: u64 = 2;
+const WORD_BITS: u64 = 64;
+const DOT: u8 = 46;
+copy enum Value {
+    Word(u64),
+    Guard(Inequality),
+    Marker,
+    Unit,
+    Missing
+}
+struct Frame {
+    slots: ChunkSeq[u64],
+    guard: ChunkSeq[Inequality],
+    keys: ChunkSeq[u64],
+    regs: ChunkSeq[Value]
+}
+pub struct Exit {
+    pub slots: ChunkSeq[u64],
+    pub guard: ChunkSeq[Inequality],
+    pub raised: bool
+}
+struct Context {
+    visits: u64,
+    budget: u64,
+    zero: u64,
+    top: u64,
+    base: u64,
+    body: u64
+}
+fn register(in f: Frame, key: u64) -> Value {
+    for i in 0..f.keys.len() {
+        if f.keys.try_get(i) == Option::Some(key) {
+            return f.regs.try_get(i).unwrap_or(Value::Missing);
+        }
+    }
+    Value::Missing
+}
+fn fork(in f: Frame) -> Frame {
+    let mut slots = ChunkSeq::new[u64]();
+    slots.extend(in f.slots.as_slice());
+    let mut guard = ChunkSeq::new[Inequality]();
+    guard.extend(in f.guard.as_slice());
+    let mut keys = ChunkSeq::new[u64]();
+    keys.extend(in f.keys.as_slice());
+    let mut regs = ChunkSeq::new[Value]();
+    regs.extend(in f.regs.as_slice());
+    Frame { slots: slots, guard: guard, keys: keys, regs: regs }
+}
+fn named(in l: L, sym: u64, in src: Slice[u8], n: Name) -> bool {
+    let mut b = ChunkSeq::new[u8]();
+    append(inout b, in src, n.start, n.end);
+    l.ctx.names.spells(wrapping_u32(sym), in b.as_slice())
+}
+fn index(in l: L, in t: Layout, in src: Slice[u8], root: u64, path: u64, write: bool) -> u64 {
+    for i in 0..t.slots.len() {
+        match t.slots.try_get(i) {
+            Option::Some(s) => {
+                if write {
+                    if s.writable {
+                        let mut b = ChunkSeq::new[u8]();
+                        append(inout b, in src, s.root.start, s.root.end);
+                        if s.field != NO_FIELD {
+                            b.push(DOT);
+                            append(inout b, in src, s.member.start, s.member.end);
+                        }
+                        if l.ctx.names.spells(wrapping_u32(root), in b.as_slice()) {
+                            return i;
+                        }
+                    }
+                } else if path < l.program.path_count() && named(in l, root, in src, s.root) {
+                    let count = l.program.path(path).n;
+                    if (s.field == NO_FIELD && count == 0)
+                        || (s.field != NO_FIELD
+                            && count == 1
+                            && named(
+                                in l,
+                                widen_u64(l.program.path_name(path, 0)),
+                                in src,
+                                s.member
+                            ))
+                    {
+                        return i;
+                    }
+                }
+            },
+            Option::None => {},
+        }
+    }
+    NO_FIELD
+}
+fn walk(
+    in l: L,
+    in src: Slice[u8],
+    in layout: Layout,
+    inout a: Arena,
+    in pre: ChunkSeq[Inequality],
+    inout c: Context,
+    inout exits: ChunkSeq[Exit],
+    sink f: Frame,
+    id: u64
+) -> Report {
+    let fun = l.program.function(0);
+    if c.visits >= MAX_VISITS || id >= fun.bc {
+        return unlocated(UNKNOWN);
+    }
+    c.visits = wrapping_add(c.visits, 1);
+    let block = l.program.block(wrapping_add(fun.b0, id));
+    let mut state = f;
+    for j in block.i0..wrapping_add(block.i0, block.ic) {
+        let inst = l.program.inst(j);
+        let at = inst.a;
+        let first = wrapping_add(at, 1);
+        let second = wrapping_add(at, RIGHT);
+        let root = l.program.op(at);
+        if inst.fallible != 0 && inst.op != Op::Binary {
+            return unlocated(INVALID);
+        }
+        let value = if inst.op == Op::Read
+            && inst.n == READ_WORDS
+            && l.program.op(wrapping_add(at, CALL_ARG)) == 0
+            && self::place_word::typed_width(in l, widen_u64(inst.ty)) == WORD_BITS
+        {
+            let slot = index(in l, in layout, in src, root, l.program.op(first), false);
+            match state.slots.try_get(slot) {
+                Option::Some(v) => Value::Word(v),
+                Option::None => return unlocated(INVALID),
+            }
+        } else if inst.op == Op::Write
+            && inst.n == BINARY_WORDS
+            && l.ctx.names.spells(wrapping_u32(l.program.op(first)), in "=".as_bytes())
+        {
+            let slot = index(in l, in layout, in src, root, 0, true);
+            match register(in state, l.program.op(second)) {
+                Value::Word(v) => if !state.slots.try_set(slot, v) {
+                    return unlocated(INVALID);
+                },
+                _ => return unlocated(INVALID),
+            }
+            Value::Unit
+        } else if inst.op == Op::Binary && inst.n == BINARY_WORDS {
+            let x = match register(in state, l.program.op(first)) {
+                Value::Word(v) => v,
+                _ => return unlocated(INVALID),
+            };
+            let y = match register(in state, l.program.op(second)) {
+                Value::Word(v) => v,
+                _ => return unlocated(INVALID),
+            };
+            let op = wrapping_u32(root);
+            let less = l.ctx.names.spells(op, in "<".as_bytes());
+            if less || l.ctx.names.spells(op, in "<=".as_bytes()) {
+                Value::Guard(Inequality { lhs: x, rhs: y, strict: less })
+            } else {
+                let minus = l.ctx.names.spells(op, in "-".as_bytes());
+                if !minus && !l.ctx.names.spells(op, in "+".as_bytes()) {
+                    return unlocated(INVALID);
+                }
+                let v = match combine(inout a, x, y, minus) {
+                    Option::Some(term) => term,
+                    Option::None => return unlocated(UNKNOWN),
+                };
+                let bad = if minus {
+                    Inequality { lhs: v, rhs: c.zero, strict: true }
+                } else {
+                    Inequality { lhs: c.top, rhs: v, strict: true }
+                };
+                let status = contradiction(
+                    in a,
+                    in pre,
+                    in state.guard,
+                    Option::Some(bad),
+                    c.budget
+                );
+                if status != VERIFIED {
+                    return Report {
+                        status: status,
+                        start: wrapping_add(c.body, wrapping_sub(inst.s0, c.base)),
+                        end: wrapping_add(c.body, wrapping_sub(inst.s1, c.base))
+                    };
+                }
+                Value::Word(v)
+            }
+        } else if inst.op == Op::Data
+            && inst.n == RIGHT
+            && l.program.op(first) == 0
+            && named(in l, root, in src, layout.marker)
+        {
+            Value::Marker
+        } else if inst.op == Op::Call
+            && inst.n == CALL_WORDS
+            && l.ctx.names.spells(wrapping_u32(root), in "Fail::raise".as_bytes())
+            && l.program.op(first) == 1
+        {
+            match register(in state, l.program.op(wrapping_add(at, CALL_ARG))) {
+                Value::Marker => {},
+                _ => return unlocated(INVALID),
+            }
+            exits.push(Exit { slots: state.slots, guard: state.guard, raised: true });
+            return unlocated(VERIFIED);
+        } else if inst.op == Op::Unit && inst.n == 0 {
+            Value::Unit
+        } else {
+            return unlocated(INVALID);
+        };
+        state.keys.push(widen_u64(inst.dest));
+        state.regs.push(value);
+    }
+    let at = block.ta;
+    if block.term == Term::Return && block.tn == 1 {
+        match register(in state, l.program.op(at)) {
+            Value::Unit => {},
+            _ => return unlocated(INVALID),
+        }
+        exits.push(Exit { slots: state.slots, guard: state.guard, raised: false });
+        return unlocated(VERIFIED);
+    }
+    if block.term == Term::Branch && block.tn == BINARY_WORDS {
+        let q = match register(in state, l.program.op(at)) {
+            Value::Guard(g) => g,
+            _ => return unlocated(INVALID),
+        };
+        let mut yes = fork(in state);
+        yes.guard.push(q);
+        state.guard.push(negate(q));
+        let done = walk(
+            in l,
+            in src,
+            in layout,
+            inout a,
+            in pre,
+            inout c,
+            inout exits,
+            sink yes,
+            l.program.op(wrapping_add(at, 1))
+        );
+        if done.status != VERIFIED {
+            return done;
+        }
+        return walk(
+            in l,
+            in src,
+            in layout,
+            inout a,
+            in pre,
+            inout c,
+            inout exits,
+            sink state,
+            l.program.op(wrapping_add(at, RIGHT))
+        );
+    }
+    if block.term == Term::Jump && block.tn >= RIGHT {
+        let target = l.program.op(at);
+        let count = l.program.op(wrapping_add(at, 1));
+        if target >= fun.bc || count > 1 || block.tn != wrapping_add(RIGHT, count) {
+            return unlocated(INVALID);
+        }
+        if count == 1 {
+            let next = l.program.block(wrapping_add(fun.b0, target));
+            let incoming = l.program.op(wrapping_add(next.ha, 1));
+            let header = wrapping_add(BLOCK_HEADER, wrapping_mul(incoming, EDGE_WORDS));
+            if next.hn != wrapping_add(header, 1) {
+                return unlocated(INVALID);
+            }
+            let value = register(in state, l.program.op(wrapping_add(at, RIGHT)));
+            state.keys.push(l.program.op(wrapping_add(next.ha, header)));
+            state.regs.push(value);
+        }
+        return walk(
+            in l,
+            in src,
+            in layout,
+            inout a,
+            in pre,
+            inout c,
+            inout exits,
+            sink state,
+            target
+        );
+    }
+    unlocated(INVALID)
+}
+pub fn check(
+    in l: L,
+    in src: Slice[u8],
+    in layout: Layout,
+    inout a: Arena,
+    in pre: ChunkSeq[Inequality],
+    in entry: ChunkSeq[u64],
+    zero: u64,
+    top: u64,
+    budget: u64,
+    base: u64,
+    body: u64,
+    inout exits: ChunkSeq[Exit]
+) -> Report {
+    if l.program.fn_count() != 1 {
+        return unlocated(INVALID);
+    }
+    let mut slots = ChunkSeq::new[u64]();
+    slots.extend(in entry.as_slice());
+    let f = Frame {
+        slots: slots,
+        guard: ChunkSeq::new[Inequality](),
+        keys: ChunkSeq::new[u64](),
+        regs: ChunkSeq::new[Value]()
+    };
+    let mut c = Context { visits: 0, budget: budget, zero: zero, top: top, base: base, body: body };
+    walk(in l, in src, in layout, inout a, in pre, inout c, inout exits, sink f, 0)
+}

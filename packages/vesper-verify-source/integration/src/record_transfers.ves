@@ -1,0 +1,63 @@
+use @vesper/verify-source::boolean_contract::{file_report, Report};
+use @vesper/coma::contract::{VERIFIED, REFUTED, INVALID};
+const SEARCH_BUDGET: u64 = 4096;
+const DECLS: Str = "copy struct Account {balance:u64,id:u64} copy struct InsufficientFunds {} ";
+const SIGNATURE: Str = "pub fn transfer_checked(inout src:Account,inout dst:Account,amount:u64)->Unit eff [Fail[InsufficientFunds]] ";
+const CAPACITY: Str = "requires src.balance.view()+dst.balance.view()<=u64::MAX.view() ";
+const BALANCES: Str = "ensures src.balance.view()==old(src.balance).view()-amount.view() ensures dst.balance.view()==old(dst.balance).view()+amount.view() ensures src.id==old(src.id) && dst.id==old(dst.id) ";
+const FRAME: Str = "try_ensures Fail[InsufficientFunds](_) => src==old(src) && dst==old(dst) ";
+const RAISE: Str = "Fail::raise(InsufficientFunds {});";
+const UPDATES: Str = "src.balance=src.balance-amount;dst.balance=dst.balance+amount;";
+fn transfer(in pres: Str, in exceptional: Str, in before_raise: Str, in updates: Str) -> Report {
+    let mut b = ChunkSeq::new[u8]();
+    b.extend(in DECLS.as_bytes());
+    b.extend(in SIGNATURE.as_bytes());
+    b.extend(in pres.as_bytes());
+    b.extend(in BALANCES.as_bytes());
+    b.extend(in exceptional.as_bytes());
+    b.extend(in "{ if src.balance < amount {".as_bytes());
+    b.extend(in before_raise.as_bytes());
+    b.extend(in RAISE.as_bytes());
+    b.extend(in "} ".as_bytes());
+    b.extend(in updates.as_bytes());
+    b.extend(in "}".as_bytes());
+    match String::from_utf8(in b.as_slice()) {
+        Option::Some(s) => file_report(in s.as_str(), SEARCH_BUDGET),
+        Option::None => Report { status: INVALID, start: 0, end: 0 },
+    }
+}
+test {
+    fn test_transfer_normal_and_exceptional() -> bool {
+        transfer(in CAPACITY, in FRAME, in "", in UPDATES).status == VERIFIED
+    }
+    fn test_write_before_raise() -> bool {
+        transfer(in CAPACITY, in FRAME, in "dst.id=amount;", in UPDATES).status == REFUTED
+    }
+    fn test_missing_capacity() -> bool {
+        transfer(in "", in FRAME, in "", in UPDATES).status == REFUTED
+    }
+    fn test_missing_credit() -> bool {
+        transfer(in CAPACITY, in FRAME, in "", in "src.balance=src.balance-amount;").status
+            == REFUTED
+    }
+    fn test_wrong_error_type() -> bool {
+        transfer(
+            in CAPACITY,
+            in "try_ensures Fail[Account](_) => src==old(src) ",
+            in "",
+            in UPDATES
+        )
+            .status
+            == INVALID
+    }
+    fn test_unaffected_field_changes() -> bool {
+        transfer(
+            in CAPACITY,
+            in FRAME,
+            in "",
+            in "src.balance=src.balance-amount;dst.balance=dst.balance+amount;src.id=amount;"
+        )
+            .status
+            == REFUTED
+    }
+}

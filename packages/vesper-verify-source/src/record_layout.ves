@@ -1,0 +1,238 @@
+// Source names retain their byte ranges for the isolated typed module.
+use self::boolean_contract::{Parser, kind, take_word, advance};
+use @vesper/front::kinds::{k_upper, k_lower};
+use @vesper/front::lex::{token_end, token_sym};
+use @vesper/front::util::{byte, w32};
+use @vesper/sundance::big_lia::MAX_COLUMNS;
+pub const NO_FIELD: u64 = 18446744073709551615;
+pub copy struct Name {
+    pub sym: u32,
+    pub start: u64,
+    pub end: u64
+}
+pub struct Shape {
+    pub name: Name,
+    pub fields: ChunkSeq[Name],
+    pub start: u64,
+    pub end: u64
+}
+pub copy struct Slot {
+    pub root: Name,
+    pub member: Name,
+    pub field: u64,
+    pub shape: u64,
+    pub writable: bool
+}
+pub struct Layout {
+    pub slots: ChunkSeq[Slot],
+    pub marker: Name,
+    pub signature_end: u64
+}
+pub fn name(inout p: Parser, k: u8) -> Option[Name] {
+    if kind(in p) != k {
+        return Option::None;
+    }
+    let n = Name {
+        sym: token_sym(in p.tokens, p.pos),
+        start: w32(in p.tokens.start, p.pos),
+        end: token_end(in p.tokens, p.pos)
+    };
+    advance(inout p);
+    Option::Some(n)
+}
+pub fn append(inout output: ChunkSeq[u8], in src: Slice[u8], start: u64, end: u64) {
+    for i in start..end {
+        output.push(byte(in src, i));
+    }
+}
+pub fn shape_index(in shapes: ChunkSeq[Shape], sym: u32) -> u64 {
+    for i in 0..shapes.len() {
+        match shapes.try_get(i) {
+            Option::Some(s) => if s.name.sym == sym {
+                return i;
+            },
+            Option::None => {}
+        }
+    }
+    NO_FIELD
+}
+// Lookahead restores both token position and the last consumed byte.
+pub fn starts(inout p: Parser, in src: Slice[u8]) -> bool {
+    let pos = p.pos;
+    let end = p.last_end;
+    let public = take_word(inout p, in src, in "pub");
+    let copied = take_word(inout p, in src, in "copy");
+    let yes = take_word(inout p, in src, in "struct");
+    p.pos = pos;
+    p.last_end = end;
+    yes
+}
+pub fn declaration(inout p: Parser, in src: Slice[u8], inout shapes: ChunkSeq[Shape]) -> bool {
+    let start = w32(in p.tokens.start, p.pos);
+    let public = take_word(inout p, in src, in "pub");
+    let copied = take_word(inout p, in src, in "copy");
+    if !take_word(inout p, in src, in "struct") {
+        return false;
+    }
+    let n = match name(inout p, k_upper()) {
+        Option::Some(v) => v,
+        Option::None => return false,
+    };
+    if shape_index(in shapes, n.sym) != NO_FIELD || !take_word(inout p, in src, in "{") {
+        return false;
+    }
+    let mut fields = ChunkSeq::new[Name]();
+    loop {
+        if take_word(inout p, in src, in "}") {
+            break;
+        }
+        let visible = take_word(inout p, in src, in "pub");
+        let f = match name(inout p, k_lower()) {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
+        for existing in fields {
+            if existing.sym == f.sym {
+                return false;
+            }
+        }
+        if fields.len() >= MAX_COLUMNS
+            || !take_word(inout p, in src, in ":")
+            || !take_word(inout p, in src, in "u64")
+        {
+            return false;
+        }
+        fields.push(f);
+        if !take_word(inout p, in src, in ",") {
+            if !take_word(inout p, in src, in "}") {
+                return false;
+            }
+            break;
+        }
+    }
+    shapes.push(Shape { name: n, fields: fields, start: start, end: p.last_end });
+    true
+}
+pub fn signature(inout p: Parser, in src: Slice[u8], in shapes: ChunkSeq[Shape]) -> Option[Layout] {
+    let mut slots = ChunkSeq::new[Slot]();
+    if !take_word(inout p, in src, in "(") {
+        return Option::None;
+    }
+    loop {
+        let writable = take_word(inout p, in src, in "inout");
+        if !writable {
+            let borrowed = take_word(inout p, in src, in "in");
+        }
+        let root = match name(inout p, k_lower()) {
+            Option::Some(v) => v,
+            Option::None => return Option::None,
+        };
+        for s in slots {
+            if s.root.sym == root.sym {
+                return Option::None;
+            }
+        }
+        if !take_word(inout p, in src, in ":") {
+            return Option::None;
+        }
+        if take_word(inout p, in src, in "u64") {
+            slots.push(Slot {
+                root: root,
+                member: root,
+                field: NO_FIELD,
+                shape: NO_FIELD,
+                writable: writable
+            });
+        } else {
+            let ty = match name(inout p, k_upper()) {
+                Option::Some(v) => v,
+                Option::None => return Option::None,
+            };
+            let idx = shape_index(in shapes, ty.sym);
+            match shapes.try_get(idx) {
+                Option::Some(s) => {
+                    if s.fields.len() == 0 {
+                        return Option::None;
+                    }
+                    for f in s.fields {
+                        slots.push(Slot {
+                            root: root,
+                            member: f,
+                            field: widen_u64(f.sym),
+                            shape: idx,
+                            writable: writable
+                        });
+                    }
+                },
+                Option::None => return Option::None,
+            }
+        }
+        if slots.len() > MAX_COLUMNS {
+            return Option::None;
+        }
+        if !take_word(inout p, in src, in ",") {
+            break;
+        }
+    }
+    if !take_word(inout p, in src, in ")")
+        || !take_word(inout p, in src, in "->")
+        || !take_word(inout p, in src, in "Unit")
+    {
+        return Option::None;
+    }
+    let signature_end = p.last_end;
+    if !take_word(inout p, in src, in "eff")
+        || !take_word(inout p, in src, in "[")
+        || !take_word(inout p, in src, in "Fail")
+        || !take_word(inout p, in src, in "[")
+    {
+        return Option::None;
+    }
+    let marker = match name(inout p, k_upper()) {
+        Option::Some(v) => v,
+        Option::None => return Option::None,
+    };
+    match shapes.try_get(shape_index(in shapes, marker.sym)) {
+        Option::Some(s) => if s.fields.len() != 0 {
+            return Option::None;
+        },
+        Option::None => return Option::None,
+    }
+    if !take_word(inout p, in src, in "]") || !take_word(inout p, in src, in "]") {
+        return Option::None;
+    }
+    Option::Some(Layout { slots: slots, marker: marker, signature_end: signature_end })
+}
+
+// Dispatch only annotated functions whose formal parameter types include a record.
+pub fn has_contract(inout p: Parser, in src: Slice[u8], in shapes: ChunkSeq[Shape]) -> bool {
+    let start = p.pos;
+    let end = p.last_end;
+    let public = take_word(inout p, in src, in "pub");
+    let mut record = false;
+    let mut annotated = false;
+    if take_word(inout p, in src, in "fn") {
+        loop {
+            if kind(in p) == @vesper/front::kinds::k_eof() || take_word(inout p, in src, in "{") {
+                break;
+            }
+            if take_word(inout p, in src, in ":") {
+                if kind(in p) == k_upper()
+                    && shape_index(in shapes, token_sym(in p.tokens, p.pos)) != NO_FIELD
+                {
+                    record = true;
+                }
+            } else if take_word(inout p, in src, in "ensures")
+                || take_word(inout p, in src, in "try_ensures")
+            {
+                annotated = true;
+                break;
+            } else {
+                advance(inout p);
+            }
+        }
+    }
+    p.pos = start;
+    p.last_end = end;
+    record && annotated
+}
