@@ -43,29 +43,7 @@ impl Default for EncodeLimits {
 /// Checks all values, duplicate keys, limits and arithmetic without allocation.
 /// The deterministic work allowance covers both preflight and writing.
 pub fn encoded_size(value: &Value<'_>, limits: EncodeLimits) -> Result<usize, Error> {
-    #[cfg(vesper_port)]
-    {
-        crate::port::encoded_size(value, limits)
-    }
-    #[cfg(not(vesper_port))]
-    {
-        rust_encoded_size(value, limits)
-    }
-}
-#[cfg(not(vesper_port))]
-fn rust_encoded_size(value: &Value<'_>, limits: EncodeLimits) -> Result<usize, Error> {
-    let mut check = Check {
-        limits,
-        work: 0,
-        tokens: 0,
-        strings: 0,
-    };
-    let size = check.value(value, 0)?;
-    check.charge(size)?; // One additional unit per byte covers the write pass.
-    if size > limits.max_output_bytes {
-        return Err(err(ErrorKind::OutputLimit));
-    }
-    Ok(size)
+    crate::port::encoded_size(value, limits)
 }
 
 /// Performs one capacity check after complete preflight. Every error leaves all
@@ -76,32 +54,7 @@ pub fn encode_into(
     output: &mut [u8],
     limits: EncodeLimits,
 ) -> Result<usize, Error> {
-    #[cfg(vesper_port)]
-    {
-        crate::port::encode_into(value, output, limits)
-    }
-    #[cfg(not(vesper_port))]
-    {
-        rust_encode_into(value, output, limits)
-    }
-}
-#[cfg(not(vesper_port))]
-fn rust_encode_into(
-    value: &Value<'_>,
-    output: &mut [u8],
-    limits: EncodeLimits,
-) -> Result<usize, Error> {
-    let size = encoded_size(value, limits)?;
-    if output.len() < size {
-        return Err(err(ErrorKind::OutputTooSmall));
-    }
-    let mut writer = Writer {
-        out: &mut output[..size],
-        pos: 0,
-    };
-    writer.value(value);
-    debug_assert_eq!(writer.pos, size);
-    Ok(size)
+    crate::port::encode_into(value, output, limits)
 }
 fn err(kind: ErrorKind) -> Error {
     Error::new(kind, 0)

@@ -20,29 +20,7 @@ pub struct RelPtr32 {
 }
 impl RelPtr32 {
     pub fn between(field_offset: usize, target_offset: usize) -> Result<Self> {
-        #[cfg(vesper_port)]
-        {
-            crate::port::vspa_between(field_offset, target_offset)
-        }
-        #[cfg(not(vesper_port))]
-        {
-            Self::rust_between(field_offset, target_offset)
-        }
-    }
-    #[cfg(not(vesper_port))]
-    fn rust_between(field_offset: usize, target_offset: usize) -> Result<Self> {
-        let offset = if target_offset >= field_offset {
-            i32::try_from(target_offset - field_offset)
-                .map_err(|_| error(ErrorKind::Overflow, field_offset))?
-        } else {
-            let magnitude = field_offset - target_offset;
-            if magnitude == (i32::MAX as usize) + 1 {
-                i32::MIN
-            } else {
-                -i32::try_from(magnitude).map_err(|_| error(ErrorKind::Overflow, field_offset))?
-            }
-        };
-        Ok(Self { offset })
+        crate::port::vspa_between(field_offset, target_offset)
     }
     pub fn resolve(
         self,
@@ -51,39 +29,7 @@ impl RelPtr32 {
         alignment: usize,
         archive_len: usize,
     ) -> Result<Range<usize>> {
-        #[cfg(vesper_port)]
-        {
-            crate::port::vspa_resolve(self, field_offset, size, alignment, archive_len)
-        }
-        #[cfg(not(vesper_port))]
-        {
-            self.rust_resolve(field_offset, size, alignment, archive_len)
-        }
-    }
-    #[cfg(not(vesper_port))]
-    fn rust_resolve(
-        self,
-        field_offset: usize,
-        size: usize,
-        alignment: usize,
-        archive_len: usize,
-    ) -> Result<Range<usize>> {
-        field(field_offset, 4, archive_len)?;
-        alignment_valid(alignment)?;
-        let target = if self.offset < 0 {
-            field_offset.checked_sub(self.offset.unsigned_abs() as usize)
-        } else {
-            field_offset.checked_add(self.offset as usize)
-        }
-        .ok_or(error(ErrorKind::Offset, field_offset))?;
-        if target % alignment != 0 {
-            return Err(error(ErrorKind::Alignment, field_offset));
-        }
-        let end = add(target, size)?;
-        if end > archive_len {
-            return Err(error(ErrorKind::Offset, field_offset));
-        }
-        Ok(target..end)
+        crate::port::vspa_resolve(self, field_offset, size, alignment, archive_len)
     }
 }
 
@@ -101,43 +47,7 @@ impl RelSlice32 {
         alignment: usize,
         archive_len: usize,
     ) -> Result<Range<usize>> {
-        #[cfg(vesper_port)]
-        {
-            crate::port::vspa_resolve_slice(self, field_offset, item_size, alignment, archive_len)
-        }
-        #[cfg(not(vesper_port))]
-        {
-            self.rust_resolve(field_offset, item_size, alignment, archive_len)
-        }
-    }
-    #[cfg(not(vesper_port))]
-    fn rust_resolve(
-        self,
-        field_offset: usize,
-        item_size: usize,
-        alignment: usize,
-        archive_len: usize,
-    ) -> Result<Range<usize>> {
-        field(field_offset, 8, archive_len)?;
-        alignment_valid(alignment)?;
-        if item_size == 0 {
-            return Err(error(ErrorKind::Layout, field_offset));
-        }
-        if self.count == 0 {
-            if self.offset != 0 {
-                return Err(error(ErrorKind::Layout, field_offset));
-            }
-            return Ok(0..0);
-        }
-        RelPtr32 {
-            offset: self.offset,
-        }
-        .resolve(
-            field_offset,
-            mul(self.count as usize, item_size)?,
-            alignment,
-            archive_len,
-        )
+        crate::port::vspa_resolve_slice(self, field_offset, item_size, alignment, archive_len)
     }
 }
 fn alignment_valid(alignment: usize) -> Result<()> {
@@ -222,18 +132,7 @@ pub struct TreeNode<'a> {
 /// Requested metadata payload for encoding preflight or validation. This does
 /// not include allocator bookkeeping. No memory is allocated by this calculator.
 pub fn validation_bytes(count: usize) -> Result<usize> {
-    #[cfg(vesper_port)]
-    {
-        crate::port::vspa_validation_bytes(count)
-    }
-    #[cfg(not(vesper_port))]
-    {
-        rust_validation_bytes(count)
-    }
-}
-#[cfg(not(vesper_port))]
-fn rust_validation_bytes(count: usize) -> Result<usize> {
-    mul(count, size_of::<Meta>())
+    crate::port::vspa_validation_bytes(count)
 }
 
 #[derive(Clone, Copy, Default)]
@@ -323,84 +222,13 @@ impl Check {
 /// Full preflight, including schema/tree/limits; no caller buffer is modified.
 /// One bounded, fallible temporary metadata allocation is made and then dropped.
 pub fn encoded_size(nodes: &[TreeNode<'_>], limits: Limits) -> Result<usize> {
-    #[cfg(vesper_port)]
-    {
-        crate::port::vspa_size(nodes, limits)
-    }
-    #[cfg(not(vesper_port))]
-    {
-        rust_encoded_size(nodes, limits)
-    }
-}
-#[cfg(not(vesper_port))]
-fn rust_encoded_size(nodes: &[TreeNode<'_>], limits: Limits) -> Result<usize> {
-    let mut check = Check::new(nodes.len(), limits)?;
-    let mut cursor = node_offset(nodes.len())?;
-    check.size(cursor)?;
-    for (i, node) in nodes.iter().enumerate() {
-        check.node(i, node.children.len())?;
-        check.label(node.label.len())?;
-        cursor = aligned(add(cursor, node.label.len())?)?;
-        cursor = add(cursor, mul(node.children.len(), 4)?)?;
-        check.size(cursor)?;
-        for &child in node.children {
-            check.edge(i, child as usize)?;
-        }
-    }
-    // Both initialization and actual encoding touch at most two complete prefixes.
-    work(&mut check.remaining, mul(cursor, 2)?)?;
-    Ok(cursor)
+    crate::port::vspa_size(nodes, limits)
 }
 
 /// Writes the canonical V1/tree archive only after complete preflight and one
 /// output capacity check. All Result failures preserve every output byte.
 pub fn encode_into(nodes: &[TreeNode<'_>], output: &mut [u8], limits: Limits) -> Result<usize> {
-    #[cfg(vesper_port)]
-    {
-        crate::port::vspa_encode(nodes, output, limits)
-    }
-    #[cfg(not(vesper_port))]
-    {
-        rust_encode_into(nodes, output, limits)
-    }
-}
-#[cfg(not(vesper_port))]
-fn rust_encode_into(nodes: &[TreeNode<'_>], output: &mut [u8], limits: Limits) -> Result<usize> {
-    let size = encoded_size(nodes, limits)?;
-    if output.len() < size {
-        return Err(error(ErrorKind::OutputTooSmall, 0));
-    }
-    output[..size].fill(0);
-    output[..4].copy_from_slice(&MAGIC);
-    output[4..6].copy_from_slice(&VERSION.to_le_bytes());
-    output[6..8].copy_from_slice(&TREE_SCHEMA.to_le_bytes());
-    put_u32(output, 8, size as u32);
-    put_u32(output, 12, nodes.len() as u32);
-    put_i32(output, 16, (HEADER_LEN - 16) as i32);
-    put_i32(output, 20, (HEADER_LEN - 20) as i32);
-    put_u32(output, 24, nodes.len() as u32);
-    let mut cursor = HEADER_LEN + nodes.len() * NODE_LEN;
-    for (i, node) in nodes.iter().enumerate() {
-        let offset = HEADER_LEN + i * NODE_LEN;
-        put_u32(output, offset, node.value);
-        if !node.label.is_empty() {
-            put_relative(output, offset + 4, cursor);
-            put_u32(output, offset + 8, node.label.len() as u32);
-            output[cursor..cursor + node.label.len()].copy_from_slice(node.label.as_bytes());
-            cursor += node.label.len();
-        }
-        cursor = (cursor + 3) & !3;
-        if !node.children.is_empty() {
-            put_relative(output, offset + 12, cursor);
-            put_u32(output, offset + 16, node.children.len() as u32);
-            for &child in node.children {
-                put_relative(output, cursor, HEADER_LEN + child as usize * NODE_LEN);
-                cursor += 4;
-            }
-        }
-    }
-    debug_assert_eq!(cursor, size);
-    Ok(size)
+    crate::port::vspa_encode(nodes, output, limits)
 }
 fn put_u32(output: &mut [u8], offset: usize, value: u32) {
     output[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
@@ -427,117 +255,7 @@ pub struct Archive<'a> {
 }
 impl<'a> Archive<'a> {
     pub fn validate(bytes: &'a [u8], limits: Limits) -> Result<Self> {
-        #[cfg(vesper_port)]
-        {
-            crate::port::vspa_validate(bytes, limits)
-        }
-        #[cfg(not(vesper_port))]
-        {
-            Self::rust_validate(bytes, limits)
-        }
-    }
-    #[cfg(not(vesper_port))]
-    fn rust_validate(bytes: &'a [u8], limits: Limits) -> Result<Self> {
-        bound(bytes.len(), limits.max_archive_bytes, ErrorKind::ByteLimit)?;
-        bound(bytes.len(), i32::MAX as usize, ErrorKind::Overflow)?;
-        if bytes.len() < HEADER_LEN {
-            return Err(error(ErrorKind::Truncated, bytes.len()));
-        }
-        if bytes[..4] != MAGIC {
-            return Err(error(ErrorKind::Magic, 0));
-        }
-        if bytes[4..6] != VERSION.to_le_bytes() {
-            return Err(error(ErrorKind::Version, 4));
-        }
-        if bytes[6..8] != TREE_SCHEMA.to_le_bytes() {
-            return Err(error(ErrorKind::Schema, 6));
-        }
-        let total = get_u32(bytes, 8)? as usize;
-        if total > bytes.len() {
-            return Err(error(ErrorKind::Truncated, bytes.len()));
-        }
-        if total < bytes.len() {
-            return Err(error(ErrorKind::TrailingBytes, total));
-        }
-        if get_u32(bytes, 28)? != 0 {
-            return Err(error(ErrorKind::Layout, 28));
-        }
-        let count = get_u32(bytes, 12)? as usize;
-        bound(count, limits.max_nodes, ErrorKind::CountLimit)?;
-        let nodes = get_slice(bytes, 20)?;
-        if nodes.count as usize != count {
-            return Err(error(ErrorKind::Layout, 24));
-        }
-        let range = nodes.resolve(20, NODE_LEN, 4, bytes.len())?;
-        if range.start != HEADER_LEN {
-            return Err(error(ErrorKind::Layout, 20));
-        }
-        let root = RelPtr32 {
-            offset: get_i32(bytes, 16)?,
-        }
-        .resolve(16, NODE_LEN, 4, bytes.len())?;
-        if root.start != HEADER_LEN {
-            return Err(error(ErrorKind::Tree, 16));
-        }
-        // A hostile count must fit actual node bytes before any metadata
-        // allocation/initialization, even when caller-supplied limits are large.
-        let mut check = Check::new(count, limits)?;
-        check.size(bytes.len())?;
-        work(&mut check.remaining, bytes.len())?;
-        let mut cursor = range.end;
-        for i in 0..count {
-            let offset = node_offset(i)?;
-            for reserved in [20, 24, 28] {
-                if get_u32(bytes, offset + reserved)? != 0 {
-                    return Err(error(ErrorKind::Layout, offset + reserved));
-                }
-            }
-            let label = get_slice(bytes, offset + 4)?;
-            let children = get_slice(bytes, offset + 12)?;
-            check.node(i, children.count as usize)?;
-            check.label(label.count as usize)?;
-            let label_range = label.resolve(offset + 4, 1, 1, bytes.len())?;
-            if label.count != 0 {
-                if label_range.start != cursor {
-                    return Err(error(ErrorKind::Layout, offset + 4));
-                }
-                core::str::from_utf8(&bytes[label_range.clone()])
-                    .map_err(|e| error(ErrorKind::Utf8, label_range.start + e.valid_up_to()))?;
-                cursor = label_range.end;
-            }
-            let next = aligned(cursor)?;
-            let padding = bytes
-                .get(cursor..next)
-                .ok_or(error(ErrorKind::Truncated, cursor))?;
-            if padding.iter().any(|b| *b != 0) {
-                return Err(error(ErrorKind::Layout, cursor));
-            }
-            cursor = next;
-            let child_range = children.resolve(offset + 12, 4, 4, bytes.len())?;
-            if children.count != 0 {
-                if child_range.start != cursor {
-                    return Err(error(ErrorKind::Layout, offset + 12));
-                }
-                for entry in (child_range.start..child_range.end).step_by(4) {
-                    let target = RelPtr32 {
-                        offset: get_i32(bytes, entry)?,
-                    }
-                    .resolve(entry, NODE_LEN, 4, bytes.len())?;
-                    if target.start < HEADER_LEN
-                        || target.start >= range.end
-                        || !(target.start - HEADER_LEN).is_multiple_of(NODE_LEN)
-                    {
-                        return Err(error(ErrorKind::Tree, entry));
-                    }
-                    check.edge(i, (target.start - HEADER_LEN) / NODE_LEN)?;
-                }
-                cursor = child_range.end;
-            }
-        }
-        if cursor != bytes.len() {
-            return Err(error(ErrorKind::TrailingBytes, cursor));
-        }
-        Ok(Self { bytes, count })
+        crate::port::vspa_validate(bytes, limits)
     }
     pub fn as_bytes(self) -> &'a [u8] {
         self.bytes

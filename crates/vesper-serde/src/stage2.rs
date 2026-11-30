@@ -52,36 +52,7 @@ impl<'a> IndexedJson<'a> {
         isa: Isa,
         index: &mut StructuralIndex,
     ) -> Result<Self, Error> {
-        #[cfg(vesper_port)]
-        {
-            crate::port::parse_with_index(input, limits, isa, index)
-        }
-        #[cfg(not(vesper_port))]
-        {
-            Self::rust_parse_with_index(input, limits, isa, index)
-        }
-    }
-
-    #[cfg(not(vesper_port))]
-    fn rust_parse_with_index(
-        input: &'a [u8],
-        limits: Limits,
-        isa: Isa,
-        index: &mut StructuralIndex,
-    ) -> Result<Self, Error> {
-        let (plan, index_limits) = admit(input, &limits)?;
-        index.build(input, isa, index_limits)?;
-        let mut tokens = Vec::new();
-        tokens
-            .try_reserve_exact(plan.capacity)
-            .map_err(|_| Error::new(ErrorKind::AllocationFailed, 0))?;
-        let work_used = build(input, index, &limits, plan.capacity, &mut tokens)?;
-        Ok(Self {
-            input: whole_str(input)?,
-            tokens,
-            work_used,
-            index_entries: index.structurals().len() + index.escapes().len(),
-        })
+        crate::port::parse_with_index(input, limits, isa, index)
     }
 }
 
@@ -99,10 +70,7 @@ fn whole_str(input: &[u8]) -> Result<&str, Error> {
 pub struct SimdParser {
     isa: Isa,
     index: StructuralIndex,
-    #[cfg(not(vesper_port))]
-    tokens: Vec<Token>,
     /// The port's reusable tape (taken by each document, then returned).
-    #[cfg(vesper_port)]
     tokens: Option<crate::port::Tape>,
 }
 
@@ -131,9 +99,6 @@ impl SimdParser {
     }
     /// Retained structural-index and tape capacity in bytes.
     pub fn retained_bytes(&self) -> usize {
-        #[cfg(not(vesper_port))]
-        let tape = self.tokens.capacity();
-        #[cfg(vesper_port)]
         let tape = self.tokens.as_ref().map_or(0, |t| t.capacity());
         self.index.capacity_bytes() + tape * crate::index::TOKEN_BYTES
     }
@@ -146,58 +111,11 @@ impl SimdParser {
         limits: Limits,
         f: impl FnOnce(&IndexedJson<'a>) -> R,
     ) -> Result<R, Error> {
-        #[cfg(vesper_port)]
         {
             let (index_limits, tape) = (crate::port::admit(input, &limits)?, &mut self.tokens);
             self.index.build(input, self.isa, index_limits)?;
             crate::port::parse_reusing(input, limits, &self.index, tape, f)
         }
-        #[cfg(not(vesper_port))]
-        {
-            self.rust_parse(input, limits, f)
-        }
-    }
-
-    #[cfg(not(vesper_port))]
-    fn rust_parse<'a, R>(
-        &mut self,
-        input: &'a [u8],
-        limits: Limits,
-        f: impl FnOnce(&IndexedJson<'a>) -> R,
-    ) -> Result<R, Error> {
-        let (plan, index_limits) = admit(input, &limits)?;
-        self.index.build(input, self.isa, index_limits)?;
-        let mut tokens = core::mem::take(&mut self.tokens);
-        tokens.clear();
-        if tokens.capacity() < plan.capacity {
-            tokens
-                .try_reserve_exact(plan.capacity)
-                .map_err(|_| Error::new(ErrorKind::AllocationFailed, 0))?;
-        }
-        let built = build(input, &self.index, &limits, plan.capacity, &mut tokens);
-        let work_used = match built {
-            Ok(work) => work,
-            Err(e) => {
-                self.tokens = tokens;
-                return Err(e);
-            }
-        };
-        let text = match whole_str(input) {
-            Ok(text) => text,
-            Err(e) => {
-                self.tokens = tokens;
-                return Err(e);
-            }
-        };
-        let doc = IndexedJson {
-            input: text,
-            tokens,
-            work_used,
-            index_entries: self.index.structurals().len() + self.index.escapes().len(),
-        };
-        let result = f(&doc);
-        self.tokens = doc.tokens;
-        Ok(result)
     }
 }
 

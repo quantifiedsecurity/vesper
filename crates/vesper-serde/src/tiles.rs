@@ -323,19 +323,11 @@ impl SwarKey {
     /// check and two word compares.
     #[inline]
     pub fn matches_raw(self, raw: &[u8]) -> bool {
-        #[cfg(vesper_port)]
-        {
-            crate::port::key_raw(self.words, self.len, raw)
-        }
-        #[cfg(not(vesper_port))]
-        {
-            raw.len() == self.len as usize && pack(raw) == self.words
-        }
+        crate::port::key_raw(self.words, self.len, raw)
     }
     /// Whether a validated key is this key, decoding escaped spellings such
     /// as `"\\u0069d"` without allocating.
     pub fn matches(self, key: JsonString<'_>) -> bool {
-        #[cfg(vesper_port)]
         {
             crate::port::key_matches(
                 self.words,
@@ -343,17 +335,6 @@ impl SwarKey {
                 key.is_escaped(),
                 key.raw_content().as_bytes(),
             )
-        }
-        #[cfg(not(vesper_port))]
-        {
-            if key.is_escaped() {
-                let bytes = unpack(self.words);
-                let name =
-                    core::str::from_utf8(&bytes[..self.len as usize]).expect("compiled ASCII key");
-                key.equals(name)
-            } else {
-                self.matches_raw(key.raw_content().as_bytes())
-            }
         }
     }
 }
@@ -412,7 +393,6 @@ fn field_slot(name: JsonString<'_>) -> Option<usize> {
         .position(|k| k.len as usize == raw.len() && k.words == words)
 }
 
-#[cfg(vesper_port)]
 fn decode(root: Node<'_, '_>) -> Result<TelemetryPoint, TileErrorKind> {
     let field = |f: crate::port::Fault| FIELDS[f.detail as usize].1;
     let p = crate::port::tile_decode(root.doc, root.index).map_err(|f| match f.code {
@@ -432,56 +412,5 @@ fn decode(root: Node<'_, '_>) -> Result<TelemetryPoint, TileErrorKind> {
         status_code: p.status_code,
         flags: p.flags,
         trace_id_hex: InlineStr32::new(trace).expect("at most 32 bytes"),
-    })
-}
-
-#[cfg(not(vesper_port))]
-fn decode(root: Node<'_, '_>) -> Result<TelemetryPoint, TileErrorKind> {
-    let fields = root.fields().map_err(|_| TileErrorKind::NotObject)?;
-    let mut found: [Option<Node<'_, '_>>; 5] = [None; 5];
-    for (name, value) in fields {
-        // Parsing already rejected duplicate keys, so at most one match each.
-        if let Some(slot) = field_slot(name) {
-            found[slot] = Some(value);
-        }
-    }
-    let get = |i: usize| found[i].ok_or(TileErrorKind::MissingField(FIELDS[i].1));
-    let (ts, latency, status, flags, trace) = (get(0)?, get(1)?, get(2)?, get(3)?, get(4)?);
-    let int = |node: Node<'_, '_>, field| -> Result<i128, TileErrorKind> {
-        if node.kind() != Kind::Number {
-            return Err(TileErrorKind::FieldType(field));
-        }
-        node.as_i64()
-            .map(i128::from)
-            .or_else(|_| node.as_u64().map(i128::from))
-            .map_err(|_| TileErrorKind::FieldRange(field))
-    };
-    let narrow =
-        |value: i128, field| u32::try_from(value).map_err(|_| TileErrorKind::FieldRange(field));
-    let ts_unix_ms = i64::try_from(int(ts, TelemetryField::TsUnixMs)?)
-        .map_err(|_| TileErrorKind::FieldRange(TelemetryField::TsUnixMs))?;
-    let latency_us = narrow(
-        int(latency, TelemetryField::LatencyUs)?,
-        TelemetryField::LatencyUs,
-    )?;
-    let status_code = u16::try_from(int(status, TelemetryField::StatusCode)?)
-        .map_err(|_| TileErrorKind::FieldRange(TelemetryField::StatusCode))?;
-    let flags = u16::try_from(int(flags, TelemetryField::Flags)?)
-        .map_err(|_| TileErrorKind::FieldRange(TelemetryField::Flags))?;
-    let trace = trace
-        .string()
-        .map_err(|_| TileErrorKind::FieldType(TelemetryField::TraceIdHex))?;
-    let mut scratch = [0u8; 32];
-    let trace_id_hex = trace
-        .decode(&mut scratch)
-        .ok()
-        .and_then(|s| InlineStr32::new(s.as_str()))
-        .ok_or(TileErrorKind::FieldRange(TelemetryField::TraceIdHex))?;
-    Ok(TelemetryPoint {
-        ts_unix_ms,
-        latency_us,
-        status_code,
-        flags,
-        trace_id_hex,
     })
 }

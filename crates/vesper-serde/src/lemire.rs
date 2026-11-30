@@ -282,44 +282,5 @@ fn assemble(negative: bool, (power2, mantissa): (i32, u64)) -> f64 {
 /// infinite or a signed zero), reporting the path taken. `None` if `text`
 /// is not a JSON number.
 pub fn decode_f64(text: &str) -> Option<(f64, DecodePath)> {
-    #[cfg(vesper_port)]
-    {
-        crate::port::decode_f64(text)
-    }
-    #[cfg(not(vesper_port))]
-    {
-        rust_decode_f64(text)
-    }
-}
-
-#[cfg(not(vesper_port))]
-fn rust_decode_f64(text: &str) -> Option<(f64, DecodePath)> {
-    let d = decimal(text.as_bytes())?;
-    let sign = |x: f64| if d.negative { -x } else { x };
-    if d.w == 0 {
-        return Some((sign(0.0), DecodePath::Clinger));
-    }
-    if !d.truncated && d.w <= (1u64 << 53) && (-22..=22).contains(&d.q) {
-        let w = d.w as f64;
-        let value = if d.q < 0 {
-            w / POW10[(-d.q) as usize]
-        } else {
-            w * POW10[d.q as usize]
-        };
-        return Some((sign(value), DecodePath::Clinger));
-    }
-    let fast = eisel_lemire(d.q, d.w).and_then(|fp| {
-        if d.truncated {
-            // The true significand lies in (w, w + 1): both ends must agree.
-            let up = eisel_lemire(d.q, d.w + 1)?;
-            (up == fp).then_some(fp)
-        } else {
-            Some(fp)
-        }
-    });
-    if let Some(fp) = fast {
-        return Some((assemble(d.negative, fp), DecodePath::EiselLemire));
-    }
-    let value = text.parse::<f64>().ok()?;
-    Some((value, DecodePath::Fallback))
+    crate::port::decode_f64(text)
 }

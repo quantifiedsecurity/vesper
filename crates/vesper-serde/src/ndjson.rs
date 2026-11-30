@@ -124,41 +124,7 @@ impl BatchLimits {
         },
     };
     pub fn validate(self) -> Result<(), Error> {
-        #[cfg(vesper_port)]
-        {
-            crate::port::batch_validate(&self).map_err(fault)
-        }
-        #[cfg(not(vesper_port))]
-        {
-            self.rust_validate()
-        }
-    }
-    #[cfg(not(vesper_port))]
-    fn rust_validate(self) -> Result<(), Error> {
-        let hard = Self::HARD;
-        for (value, ceiling) in [
-            (self.max_input_bytes, hard.max_input_bytes),
-            (self.max_records, hard.max_records),
-            (self.max_tokens, hard.max_tokens),
-            (self.max_index_bytes, hard.max_index_bytes),
-            (self.max_metadata_bytes, hard.max_metadata_bytes),
-            (self.max_work, hard.max_work),
-            (self.record.max_input_bytes, hard.record.max_input_bytes),
-            (self.record.max_depth, hard.record.max_depth),
-            (self.record.max_tokens, hard.record.max_tokens),
-            (self.record.max_string_bytes, hard.record.max_string_bytes),
-            (
-                self.record.max_total_string_bytes,
-                hard.record.max_total_string_bytes,
-            ),
-            (self.record.max_work, hard.record.max_work),
-            (self.record.max_index_bytes, hard.record.max_index_bytes),
-        ] {
-            if value == 0 || value > ceiling {
-                return Err(initial(ErrorKind::InvalidLimits));
-            }
-        }
-        Ok(())
+        crate::port::batch_validate(&self).map_err(fault)
     }
 }
 
@@ -185,7 +151,6 @@ pub struct NdjsonBatch<'a> {
 }
 
 /// A port `Fault` in `ndjson::ErrorKind` terms (vesper/src/records.ves).
-#[cfg(vesper_port)]
 fn fault(f: crate::port::Fault) -> Error {
     let kind = match f.code {
         0 => ErrorKind::InvalidLimits,
@@ -234,19 +199,11 @@ impl<'a> NdjsonBatch<'a> {
     }
 
     pub fn parse_with(input: &'a [u8], limits: BatchLimits, engine: Engine) -> Result<Self, Error> {
-        #[cfg(vesper_port)]
-        {
-            Self::port_parse_with(input, limits, engine)
-        }
-        #[cfg(not(vesper_port))]
-        {
-            Self::rust_parse_with(input, limits, engine)
-        }
+        Self::port_parse_with(input, limits, engine)
     }
 
     /// The port's admission, framing and accounting around the per-record
     /// parse (itself the port's).
-    #[cfg(vesper_port)]
     fn port_parse_with(
         input: &'a [u8],
         limits: BatchLimits,
@@ -326,186 +283,6 @@ impl<'a> NdjsonBatch<'a> {
         })
     }
 
-    #[cfg(not(vesper_port))]
-    fn rust_parse_with(
-        input: &'a [u8],
-        limits: BatchLimits,
-        engine: Engine,
-    ) -> Result<Self, Error> {
-        limits.validate()?;
-        if let Engine::Simd(isa) = engine
-            && !isa.is_available()
-        {
-            return Err(initial(ErrorKind::Json(crate::ErrorKind::IsaUnavailable)));
-        }
-        let mut index = StructuralIndex::new();
-        if input.len() > limits.max_input_bytes {
-            return Err(initial(ErrorKind::InputLimit));
-        }
-        let mut work = input
-            .len()
-            .checked_mul(3)
-            .ok_or(initial(ErrorKind::Overflow))?;
-        if work > limits.max_work {
-            return Err(initial(ErrorKind::WorkLimit));
-        }
-        let mut newlines = 0usize;
-        for &byte in input {
-            if byte == b'\n' {
-                newlines = newlines
-                    .checked_add(1)
-                    .ok_or(initial(ErrorKind::Overflow))?;
-            }
-        }
-        let count = if input.is_empty() {
-            0
-        } else {
-            newlines
-                .checked_add(usize::from(input.last() != Some(&b'\n')))
-                .ok_or(initial(ErrorKind::Overflow))?
-        };
-        if count > limits.max_records {
-            return Err(initial(ErrorKind::RecordLimit));
-        }
-        let eof_line = newlines
-            .checked_add(1)
-            .ok_or(initial(ErrorKind::Overflow))?;
-        let metadata_bytes = count
-            .checked_mul(size_of::<Record<'a>>())
-            .ok_or(initial(ErrorKind::Overflow))?;
-        if metadata_bytes > limits.max_metadata_bytes {
-            return Err(initial(ErrorKind::MetadataLimit));
-        }
-        work = work
-            .checked_add(count.checked_mul(32).ok_or(initial(ErrorKind::Overflow))?)
-            .and_then(|n| n.checked_add(metadata_bytes))
-            .ok_or(initial(ErrorKind::Overflow))?;
-        if work > limits.max_work {
-            return Err(initial(ErrorKind::WorkLimit));
-        }
-        // Charge all requested record-vector payload before its sole reserve.
-        let mut records = Vec::new();
-        records
-            .try_reserve_exact(count)
-            .map_err(|_| initial(ErrorKind::AllocationFailed))?;
-        let mut stats = BatchStats {
-            metadata_bytes,
-            work,
-            ..Default::default()
-        };
-        let mut start = 0usize;
-        if !input.is_empty() {
-            for (ordinal, frame) in input.split_inclusive(|b| *b == b'\n').enumerate() {
-                let line = ordinal.checked_add(1).ok_or(initial(ErrorKind::Overflow))?;
-                let here = |kind| Error {
-                    kind,
-                    offset: start,
-                    record: ordinal,
-                    line,
-                };
-                let end = start
-                    .checked_add(frame.len())
-                    .ok_or_else(|| here(ErrorKind::Overflow))?;
-                let payload = if let Some(body) = frame.strip_suffix(b"\n") {
-                    body.strip_suffix(b"\r").unwrap_or(body)
-                } else {
-                    frame
-                };
-                let payload_end = start
-                    .checked_add(payload.len())
-                    .ok_or_else(|| here(ErrorKind::Overflow))?;
-                if payload.iter().all(|b| matches!(b, b' ' | b'\t' | b'\r')) {
-                    return Err(here(ErrorKind::BlankLine));
-                }
-                if payload.len() > limits.record.max_input_bytes {
-                    return Err(here(ErrorKind::InputLimit));
-                }
-                let remaining_tokens = limits
-                    .max_tokens
-                    .checked_sub(stats.tokens)
-                    .ok_or_else(|| here(ErrorKind::TokenLimit))?;
-                let remaining_index = limits
-                    .max_index_bytes
-                    .checked_sub(stats.index_bytes)
-                    .ok_or_else(|| here(ErrorKind::IndexLimit))?;
-                let remaining_work = limits
-                    .max_work
-                    .checked_sub(stats.work)
-                    .ok_or_else(|| here(ErrorKind::WorkLimit))?;
-                if remaining_tokens == 0 {
-                    return Err(here(ErrorKind::TokenLimit));
-                }
-                if remaining_index == 0 {
-                    return Err(here(ErrorKind::IndexLimit));
-                }
-                if payload.len() > remaining_work {
-                    return Err(here(ErrorKind::WorkLimit));
-                }
-                let record_limits = Limits {
-                    max_input_bytes: limits
-                        .record
-                        .max_input_bytes
-                        .min(limits.max_input_bytes)
-                        .min(payload.len()),
-                    max_tokens: limits.record.max_tokens.min(remaining_tokens),
-                    max_index_bytes: limits.record.max_index_bytes.min(remaining_index),
-                    max_work: limits.record.max_work.min(remaining_work),
-                    ..limits.record
-                };
-                let span = start..payload_end;
-                let json = match engine {
-                    Engine::Scalar => IndexedJson::parse(payload, record_limits),
-                    Engine::Simd(isa) => {
-                        IndexedJson::parse_with_index(payload, record_limits, isa, &mut index)
-                    }
-                }
-                .map_err(|error| relocate(error, &span, ordinal, line))?;
-                let tokens = json.token_count();
-                let index = json.index_bytes();
-                let parsed_work = json.work_used();
-                if tokens > remaining_tokens {
-                    return Err(here(ErrorKind::TokenLimit));
-                }
-                if index > remaining_index || index > record_limits.max_index_bytes {
-                    return Err(here(ErrorKind::IndexLimit));
-                }
-                if parsed_work > remaining_work {
-                    return Err(here(ErrorKind::WorkLimit));
-                }
-                stats.tokens = stats
-                    .tokens
-                    .checked_add(tokens)
-                    .ok_or_else(|| here(ErrorKind::Overflow))?;
-                stats.index_bytes = stats
-                    .index_bytes
-                    .checked_add(index)
-                    .ok_or_else(|| here(ErrorKind::Overflow))?;
-                stats.work = stats
-                    .work
-                    .checked_add(parsed_work)
-                    .ok_or_else(|| here(ErrorKind::Overflow))?;
-                if records.len() >= count {
-                    return Err(here(ErrorKind::Overflow));
-                }
-                records.push(Record {
-                    json,
-                    payload: span,
-                    line,
-                });
-                start = end;
-            }
-        }
-        if records.len() != count || start != input.len() {
-            return Err(initial(ErrorKind::Overflow));
-        }
-        stats.records = records.len();
-        Ok(Self {
-            records,
-            input_len: input.len(),
-            eof_line,
-            stats,
-        })
-    }
     pub fn len(&self) -> usize {
         self.records.len()
     }

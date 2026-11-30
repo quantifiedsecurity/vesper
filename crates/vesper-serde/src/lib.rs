@@ -12,7 +12,7 @@
 // in the port-backed build, the generated binding to the Vesper port.
 #![deny(unsafe_code)]
 // The port-backed build forwards to the port, which leaves Rust helpers unused.
-#![cfg_attr(vesper_port, allow(dead_code, unused_imports))]
+#![allow(dead_code, unused_imports)]
 #![doc = include_str!("../README.md")]
 
 pub mod archive;
@@ -35,40 +35,27 @@ mod lemire;
 mod pow5;
 mod stage2;
 
-// With the `vesper-port` feature (cfg(vesper_port), on by default),
 // `vesper-serde` forwards the scalar codecs to the Vesper port in vesper/
-// through `port`; the seed copy (`vesper-serde-seed`, which the compiler
-// links) and `--no-default-features` keep the Rust code.
-#[cfg(vesper_port)]
+// through `port`; the frozen Rust implementation lives in the seed copy
+// (`vesper-serde-seed`, which the compiler links).
 mod port;
 // Generated and committed, but kept outside src/ so formatters, which
 // check every file under src/, never reflow it (see the porting recipe).
-#[cfg(vesper_port)]
 #[allow(unsafe_code)]
 #[rustfmt::skip]
 #[path = "../port/binding.rs"]
 mod port_binding;
-#[cfg(vesper_port)]
 pub(crate) use port::types as port_types;
 
-/// Which build this is: `"vesper"` when the Vesper port runs (package
-/// `vesper-serde`, the default build), and `"rust"` otherwise
-/// (`--no-default-features`, and the seed copy `vesper-serde-seed` that the
-/// compiler links).
-pub const IMPLEMENTATION: &str = if cfg!(vesper_port) { "vesper" } else { "rust" };
+/// Which build this is: always `"vesper"` (the seed copy `vesper-serde-seed`
+/// reports `"rust"`).
+pub const IMPLEMENTATION: &str = "vesper";
 
-/// Live sequence allocations of the Vesper port (0 in the Rust build), for
+/// Live sequence allocations of the Vesper port, for
 /// leak tests.
 #[doc(hidden)]
 pub fn port_live_allocations() -> i64 {
-    #[cfg(vesper_port)]
-    {
-        port_binding::live_allocations()
-    }
-    #[cfg(not(vesper_port))]
-    {
-        0
-    }
+    port_binding::live_allocations()
 }
 
 pub use encode::{EncodeLimits, Value, encode_into, encoded_size};

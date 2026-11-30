@@ -108,7 +108,6 @@ impl<'d, 'a> Fields<'d, 'a> {
     }
 }
 
-#[cfg(vesper_port)]
 fn checked_event<'d, 'a>(
     record: RecordRef<'d, 'a>,
     work: &mut Work,
@@ -138,7 +137,6 @@ fn checked_event<'d, 'a>(
     Ok(event_row(root, row))
 }
 
-#[cfg(vesper_port)]
 fn event_row<'d, 'a>(root: Node<'d, 'a>, row: crate::port::EventRow) -> EventEnvelope<'d, 'a> {
     let node = |index| Node {
         doc: root.doc,
@@ -151,53 +149,6 @@ fn event_row<'d, 'a>(root: Node<'d, 'a>, row: crate::port::EventRow) -> EventEnv
     }
 }
 
-#[cfg(not(vesper_port))]
-fn checked_event<'d, 'a>(
-    record: RecordRef<'d, 'a>,
-    work: &mut Work,
-) -> Result<EventEnvelope<'d, 'a>, Error> {
-    work.charge(1, record)?;
-    let mut fields = Fields::default();
-    for (name, value) in record.root().fields().map_err(|e| record.json_error(e))? {
-        let comparisons = name
-            .raw_content()
-            .len()
-            .checked_add(1)
-            .and_then(|n| n.checked_mul(24))
-            .and_then(|n| n.checked_mul(3))
-            .and_then(|n| n.checked_add(1))
-            .ok_or_else(|| at(record, ErrorKind::Overflow))?;
-        work.charge(comparisons, record)?;
-        fields.insert(name, value);
-    }
-    // All required presence checks precede all conversions, in fixed order.
-    let id = fields
-        .id
-        .ok_or_else(|| at(record, ErrorKind::MissingField(EventField::Id)))?;
-    let topic = fields
-        .topic
-        .ok_or_else(|| at(record, ErrorKind::MissingField(EventField::Topic)))?;
-    let raw_meta = fields
-        .raw_meta
-        .ok_or_else(|| at(record, ErrorKind::MissingField(EventField::RawMeta)))?;
-    work.charge(
-        id.raw()
-            .len()
-            .checked_add(1)
-            .ok_or_else(|| at(record, ErrorKind::Overflow))?,
-        record,
-    )?;
-    let id = id.as_u64().map_err(|e| record.json_error(e))?;
-    work.charge(1, record)?;
-    let topic = topic.string().map_err(|e| record.json_error(e))?;
-    Ok(EventEnvelope {
-        id,
-        topic,
-        raw_meta,
-    })
-}
-
-#[cfg(vesper_port)]
 fn prepaid_event<'d, 'a>(record: RecordRef<'d, 'a>) -> EventEnvelope<'d, 'a> {
     // Zero passes: the preflight already paid both.
     let root = record.root();
@@ -205,31 +156,6 @@ fn prepaid_event<'d, 'a>(record: RecordRef<'d, 'a>) -> EventEnvelope<'d, 'a> {
     let row = crate::port::event_check(root.doc, root.index, &mut budget, 0)
         .expect("preflight checked the event schema");
     event_row(root, row)
-}
-
-#[cfg(not(vesper_port))]
-fn prepaid_event<'d, 'a>(record: RecordRef<'d, 'a>) -> EventEnvelope<'d, 'a> {
-    // Only project_into calls this after checking every immutable batch row and
-    // paying both schema passes. There are no callbacks, fresh quota checks or
-    // fallible returned results after the first output write.
-    let mut fields = Fields::default();
-    for (name, value) in record
-        .root()
-        .fields()
-        .expect("preflight checked event object")
-    {
-        fields.insert(name, value);
-    }
-    let id = fields.id.expect("preflight checked id presence");
-    let topic = fields.topic.expect("preflight checked topic presence");
-    let raw_meta = fields
-        .raw_meta
-        .expect("preflight checked raw_meta presence");
-    EventEnvelope {
-        id: id.as_u64().expect("preflight checked exact u64 id"),
-        topic: topic.string().expect("preflight checked topic string"),
-        raw_meta,
-    }
 }
 
 impl<'d, 'a> NdjsonCursor<'d, 'a> {

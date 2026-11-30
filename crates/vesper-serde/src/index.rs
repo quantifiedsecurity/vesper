@@ -91,9 +91,6 @@ pub struct IndexedJson<'a> {
     pub(crate) input: &'a str,
     /// The token tape: a `Vec` in the Rust build, the port's tape handle in
     /// the port-backed build (read through [`IndexedJson::token`]).
-    #[cfg(not(vesper_port))]
-    pub(crate) tokens: Vec<Token>,
-    #[cfg(vesper_port)]
     pub(crate) tokens: crate::port::Tape,
     pub(crate) work_used: usize,
     /// Stage 1 entries (structural and escape positions) the document has.
@@ -101,52 +98,7 @@ pub struct IndexedJson<'a> {
 }
 impl<'a> IndexedJson<'a> {
     pub fn parse(input: &'a [u8], limits: Limits) -> Result<Self, Error> {
-        #[cfg(vesper_port)]
-        {
-            crate::port::parse(input, limits)
-        }
-        #[cfg(not(vesper_port))]
-        {
-            Self::rust_parse(input, limits)
-        }
-    }
-    #[cfg(not(vesper_port))]
-    fn rust_parse(input: &'a [u8], limits: Limits) -> Result<Self, Error> {
-        if input.len() > limits.max_input_bytes {
-            return Err(Error::new(ErrorKind::InputLimit, 0));
-        }
-        if input.len() > limits.max_work {
-            return Err(Error::new(ErrorKind::WorkLimit, 0));
-        }
-        let text = core::str::from_utf8(input)
-            .map_err(|e| Error::new(ErrorKind::Utf8, e.valid_up_to()))?;
-        let IndexPlan { capacity, entries } = IndexPlan::new(input.len(), &limits);
-        let mut tokens = Vec::new();
-        tokens
-            .try_reserve_exact(capacity)
-            .map_err(|_| Error::new(ErrorKind::AllocationFailed, 0))?;
-        let mut parser = Parser {
-            text,
-            pos: 0,
-            tokens,
-            capacity,
-            limits,
-            work: input.len(),
-            string_bytes: 0,
-            entries_left: entries,
-        };
-        parser.ws()?;
-        parser.value(0)?;
-        parser.ws()?;
-        if parser.pos != input.len() {
-            return Err(parser.err(ErrorKind::Syntax));
-        }
-        Ok(Self {
-            input: text,
-            tokens: parser.tokens,
-            work_used: parser.work,
-            index_entries: entries - parser.entries_left,
-        })
+        crate::port::parse(input, limits)
     }
     pub fn root(&self) -> Node<'_, 'a> {
         Node {
@@ -166,14 +118,7 @@ impl<'a> IndexedJson<'a> {
     }
     /// Tape token `i` (in bounds).
     pub(crate) fn token(&self, i: usize) -> Token {
-        #[cfg(not(vesper_port))]
-        {
-            self.tokens[i]
-        }
-        #[cfg(vesper_port)]
-        {
-            self.tokens.get(i)
-        }
+        self.tokens.get(i)
     }
     /// Bytes reserved for the token tape.
     pub fn index_capacity_bytes(&self) -> usize {
@@ -242,42 +187,10 @@ impl<'d, 'a> Node<'d, 'a> {
         })
     }
     pub fn as_u64(self) -> Result<u64, Error> {
-        #[cfg(vesper_port)]
-        {
-            crate::port::node_u64(self.doc, self.index)
-        }
-        #[cfg(not(vesper_port))]
-        {
-            self.rust_as_u64()
-        }
-    }
-    #[cfg(not(vesper_port))]
-    fn rust_as_u64(self) -> Result<u64, Error> {
-        if self.kind() != Kind::Number {
-            return Err(Error::new(ErrorKind::Type, self.token().start));
-        }
-        self.raw()
-            .parse()
-            .map_err(|_| Error::new(ErrorKind::Number, self.token().start))
+        crate::port::node_u64(self.doc, self.index)
     }
     pub fn as_i64(self) -> Result<i64, Error> {
-        #[cfg(vesper_port)]
-        {
-            crate::port::node_i64(self.doc, self.index)
-        }
-        #[cfg(not(vesper_port))]
-        {
-            self.rust_as_i64()
-        }
-    }
-    #[cfg(not(vesper_port))]
-    fn rust_as_i64(self) -> Result<i64, Error> {
-        if self.kind() != Kind::Number {
-            return Err(Error::new(ErrorKind::Type, self.token().start));
-        }
-        self.raw()
-            .parse()
-            .map_err(|_| Error::new(ErrorKind::Number, self.token().start))
+        crate::port::node_i64(self.doc, self.index)
     }
     /// Convert an already validated JSON number to finite scalar binary64.
     ///
@@ -332,7 +245,6 @@ impl<'d, 'a> Node<'d, 'a> {
     /// Lookup has an explicit independent work allowance. Keys are compared in
     /// decoded Unicode form, with no allocation. Parsing already ruled out duplicates.
     pub fn field(self, key: &str, max_work: usize) -> Result<Option<Node<'d, 'a>>, Error> {
-        #[cfg(vesper_port)]
         {
             crate::port::field(self.doc, self.index, key, max_work).map(|found| {
                 found.map(|index| Node {
@@ -341,29 +253,6 @@ impl<'d, 'a> Node<'d, 'a> {
                 })
             })
         }
-        #[cfg(not(vesper_port))]
-        {
-            self.rust_field(key, max_work)
-        }
-    }
-    #[cfg(not(vesper_port))]
-    fn rust_field(self, key: &str, max_work: usize) -> Result<Option<Node<'d, 'a>>, Error> {
-        let mut work = max_work;
-        for (name, value) in self.fields()? {
-            let mut a = name.chars();
-            let mut b = key.chars();
-            loop {
-                work = work
-                    .checked_sub(24)
-                    .ok_or(Error::new(ErrorKind::WorkLimit, self.token().start))?;
-                match (a.next(), b.next()) {
-                    (None, None) => return Ok(Some(value)),
-                    (Some(x), Some(y)) if x == y => {}
-                    _ => break,
-                }
-            }
-        }
-        Ok(None)
     }
 }
 
@@ -462,14 +351,7 @@ impl<'a> JsonString<'a> {
         self.escaped
     }
     pub fn equals(self, text: &str) -> bool {
-        #[cfg(vesper_port)]
-        {
-            crate::port::string_equals(self.raw, text)
-        }
-        #[cfg(not(vesper_port))]
-        {
-            self.chars().eq(text.chars())
-        }
+        crate::port::string_equals(self.raw, text)
     }
     fn chars(self) -> DecodedChars<'a> {
         DecodedChars {
@@ -486,19 +368,7 @@ impl<'a> JsonString<'a> {
         if scratch.len() < self.decoded_len {
             return Err(Error::new(ErrorKind::ScratchTooSmall, 0));
         }
-        #[cfg(vesper_port)]
         let pos = crate::port::string_decode(self.raw, scratch);
-        #[cfg(not(vesper_port))]
-        let pos = {
-            let mut pos = 0;
-            for ch in self.chars() {
-                let mut bytes = [0; 4];
-                let n = ch.encode_utf8(&mut bytes).len();
-                scratch[pos..pos + n].copy_from_slice(&bytes[..n]);
-                pos += n;
-            }
-            pos
-        };
         Ok(JsonStr::Scratch(
             core::str::from_utf8(&scratch[..pos]).expect("validated Unicode scalars"),
         ))
