@@ -1,0 +1,352 @@
+// Fold scalar constant initializers in declaration dependency order. The
+// source ASTs keep their ordinary name and type checks. This index supplies
+// values to patterns and symbolic array types before modules are renamed.
+
+use @vesper/ast::{
+    Ast, Lit, LIT_INT, LIT_UNRESOLVED, expr_at, lit_at, list_len, type_name, EX_LITERAL, EX_NAME,
+    EX_BLOCK, EX_CALL, EX_BINARY
+};
+use @vesper/ast::lower::{
+    FOLD_UNKNOWN, IntegerFoldBounds, L, fold_integer_op, fold_operator, fold_operators,
+    integer_fold_bounds, untyped_integer_bounds
+};
+use self::{bind};
+use self::load::{fn_at, tr};
+use self::rename::{constant_definition};
+use self::resolve::{qualified, sugar_name};
+use self::state::{
+    St, at8, at32, at64, const_of, const_prefix, inc, kind_value, lo, n32, none, pair, push_sym,
+    sym_len, sym_path_split, sym_slice, sym_starts, w
+};
+
+const STEP_LITERAL: u8 = 1;
+const STEP_REFERENCE: u8 = 2;
+const STEP_BINARY: u8 = 3;
+
+pub copy struct ConstantPlan {
+    module: u32,
+    row: u32,
+    first: u64,
+    end: u64,
+    bounds: IntegerFoldBounds
+}
+
+pub copy struct ConstantStep {
+    kind: u8,
+    value: u64,
+    definition: u32
+}
+
+copy struct Dependent {
+    plan: u32,
+    next: u32
+}
+
+// Encode the supported arithmetic as a short postfix expression. Only
+// parser-generated constant calls count as references, never user calls.
+fn expression(
+    inout loader: St,
+    in ast: Ast,
+    id: u32,
+    in ops: ChunkSeq[u32],
+    bounds: IntegerFoldBounds,
+    module: u32
+) -> bool {
+    let node = expr_at(in ast, id);
+    if node.kind == EX_LITERAL {
+        let lit = lit_at(in ast, node.a);
+        if lit.kind != LIT_INT || lit.neg || lit.hi != 0 || lit.bits > bounds.maximum {
+            return false;
+        }
+        loader
+            .constant_steps
+            .push(ConstantStep { kind: STEP_LITERAL, value: lit.bits, definition: none() });
+        return true;
+    }
+    if node.kind == EX_BLOCK && list_len(in ast, node.a) == 0 && node.b != none() {
+        return expression(inout loader, in ast, node.b, in ops, bounds, module);
+    }
+    if node.kind == EX_BINARY {
+        let name = tr(inout loader, in ast, node.a);
+        let op = fold_operator(in ops, name);
+        if op == FOLD_UNKNOWN
+            || !expression(inout loader, in ast, node.b, in ops, bounds, module)
+            || !expression(inout loader, in ast, node.c, in ops, bounds, module)
+        {
+            return false;
+        }
+        loader
+            .constant_steps
+            .push(ConstantStep { kind: STEP_BINARY, value: op, definition: none() });
+        return true;
+    }
+    let mut name = if node.kind == EX_NAME {
+        tr(inout loader, in ast, node.a)
+    } else {
+        if node.kind != EX_CALL || list_len(in ast, node.b) != 0 || list_len(in ast, node.c) != 0 {
+            return false;
+        }
+        let callee = expr_at(in ast, node.a);
+        if callee.kind != EX_NAME || callee.start != callee.end {
+            return false;
+        }
+        tr(inout loader, in ast, callee.a)
+    };
+    if sym_starts(in loader, name, in const_prefix()) {
+        name = sym_slice(inout loader, name, const_prefix().len(), sym_len(in loader, name));
+    } else if node.kind == EX_CALL {
+        return false;
+    }
+    let definition = constant_definition(in loader, module, node.start, node.end);
+    loader
+        .constant_steps
+        .push(ConstantStep { kind: STEP_REFERENCE, value: w(name), definition: definition });
+    true
+}
+
+pub fn collect_constants(inout loader: St, in lowered: L, module: u32) {
+    if lowered.consts.len() == 0 {
+        return;
+    }
+    let mut operators = ChunkSeq::new[u32]();
+    let mut type_text = String::new();
+    for i in 0..lowered.consts.len() {
+        let f = fn_at(in lowered.ast, at32(in lowered.const_functions, i));
+        let name = tr(inout loader, in lowered.ast, f.name);
+        let ty = tr(inout loader, in lowered.ast, type_name(in lowered.ast, f.result));
+        let untyped = at8(in lowered.const_untyped, i);
+        let literal = at32(in lowered.const_lits, i);
+        let row = n32(loader.lit_module.len());
+        let lit = if literal != none() {
+            lit_at(in lowered.ast, literal)
+        } else {
+            let bounds = if ty == none() {
+                if untyped == 0 {
+                    continue;
+                }
+                untyped_integer_bounds()
+            } else {
+                type_text.clear();
+                push_sym(in loader, ty, inout type_text);
+                match integer_fold_bounds(in type_text.as_str()) {
+                    Option::Some(bounds) => bounds,
+                    Option::None => continue,
+                }
+            };
+            if operators.len() == 0 {
+                operators = fold_operators(inout loader.interner);
+            }
+            let first = loader.constant_steps.len();
+            if !expression(inout loader, in lowered.ast, f.body, in operators, bounds, module) {
+                loader.constant_steps.resize(
+                    first,
+                    ConstantStep { kind: STEP_LITERAL, value: 0, definition: none() }
+                );
+                continue;
+            }
+            loader.constant_plans.push(ConstantPlan {
+                module: module,
+                row: row,
+                first: first,
+                end: loader.constant_steps.len(),
+                bounds: bounds
+            });
+            Lit { kind: LIT_UNRESOLVED, neg: false, bits: 0, hi: 0 }
+        };
+        loader.lit_module.push(module);
+        loader.lit_func.push(name);
+        loader.lit_kind.push(lit.kind);
+        loader.lit_neg.push(if lit.neg { 1 } else { 0 });
+        loader.lit_bits.push(lit.bits);
+        loader.lit_hi.push(lit.hi);
+        loader.lit_untyped.push(untyped);
+        loader.lit_type.push(ty);
+    }
+}
+
+// Resolve in the same module scope used by the renamer.
+fn reference(inout loader: St, module: u32, name: u32, definition: u32) -> u32 {
+    let local = const_of(inout loader, name);
+    let scope = if definition == none() {
+        module
+    } else {
+        definition
+    };
+    if definition == none() {
+        match loader.names.get(local) {
+            Option::Some(binding) => return lo(binding),
+            Option::None => {},
+        }
+        match loader.names.get(name) {
+            Option::Some(binding) => return lo(binding),
+            Option::None => {},
+        }
+    } else {
+        let target = sugar_name(inout loader, scope, local, kind_value());
+        if target != none() {
+            return target;
+        }
+        let target = sugar_name(inout loader, scope, name, kind_value());
+        if target != none() {
+            return target;
+        }
+    }
+    let cut = sym_path_split(in loader, name);
+    if cut >= sym_len(in loader, name) {
+        return none();
+    }
+    let head = sym_slice(inout loader, name, 0, cut);
+    if loader.module_aliases.contains_key(pair(scope, head))
+        || sym_starts(in loader, name, in "self::")
+        || sym_starts(in loader, name, in "super::")
+        || sym_starts(in loader, name, in "@")
+    {
+        return qualified(inout loader, scope, name, 0, 0);
+    }
+    none()
+}
+
+fn evaluate(in loader: St, plan: ConstantPlan, inout stack: ChunkSeq[u64]) -> Option[u64] {
+    stack.clear();
+    for i in plan.first..plan.end {
+        let step = match loader.constant_steps.try_get(i) {
+            Option::Some(step) => step,
+            Option::None => return Option::None,
+        };
+        if step.kind == STEP_LITERAL {
+            stack.push(step.value);
+        } else if step.kind == STEP_REFERENCE {
+            let row = step.value;
+            if at8(in loader.lit_kind, row) != LIT_INT
+                || at8(in loader.lit_neg, row) != 0
+                || at64(in loader.lit_hi, row) != 0
+            {
+                return Option::None;
+            }
+            let value = at64(in loader.lit_bits, row);
+            if value > plan.bounds.maximum {
+                return Option::None;
+            }
+            stack.push(value);
+        } else {
+            let right = match stack.pop() {
+                Option::Some(value) => value,
+                Option::None => return Option::None,
+            };
+            let left = match stack.pop() {
+                Option::Some(value) => value,
+                Option::None => return Option::None,
+            };
+            let (ok, result) = fold_integer_op(step.value, left, right, plan.bounds);
+            if !ok {
+                return Option::None;
+            }
+            stack.push(result);
+        }
+    }
+    stack.pop()
+}
+
+pub fn fold_package_constants(inout loader: St) {
+    let count = loader.constant_plans.len();
+    if count == 0 {
+        return;
+    }
+    let mut plans_by_row = ChunkSeq::new[u32]();
+    plans_by_row.resize(loader.lit_module.len(), none());
+    for i in 0..count {
+        if let Option::Some(plan) = loader.constant_plans.try_get(i) {
+            plans_by_row.try_set(w(plan.row), n32(i));
+        }
+    }
+    let mut first_dependent = ChunkSeq::new[u32]();
+    first_dependent.resize(count, none());
+    let mut dependents = ChunkSeq::new[Dependent]();
+    let mut remaining = ChunkSeq::new[u32]();
+    let mut ready = ChunkSeq::new[u32]();
+    let mut module = none();
+    let mut unused_exports = ChunkSeq::new[u32]();
+    loader.report_binding_errors = false;
+    for i in 0..count {
+        let plan = match loader.constant_plans.try_get(i) {
+            Option::Some(plan) => plan,
+            Option::None => break,
+        };
+        if module != plan.module {
+            module = plan.module;
+            unused_exports.clear();
+            bind(inout loader, module, inout unused_exports);
+        }
+        let ty = at32(in loader.lit_type, w(plan.row));
+        let mut pending: u32 = 0;
+        for j in plan.first..plan.end {
+            if let Option::Some(step) = loader.constant_steps.try_get(j) {
+                if step.kind != STEP_REFERENCE {
+                    continue;
+                }
+                let target = reference(inout loader, module, n32(step.value), step.definition);
+                let row = match loader.lit_row.get(target) {
+                    Option::Some(row) => row,
+                    Option::None => none(),
+                };
+                let compatible = row != none()
+                    && (at32(in loader.lit_type, w(row)) == ty
+                        || at8(in loader.lit_untyped, w(row)) != 0);
+                loader.constant_steps.try_set(
+                    j,
+                    ConstantStep {
+                        kind: STEP_REFERENCE,
+                        value: w(if compatible { row } else { none() }),
+                        definition: none()
+                    }
+                );
+                if compatible {
+                    let dependency = at32(in plans_by_row, w(row));
+                    if dependency != none() {
+                        dependents.push(Dependent {
+                            plan: n32(i),
+                            next: at32(in first_dependent, w(dependency))
+                        });
+                        first_dependent
+                            .try_set(w(dependency), n32(wrapping_sub(dependents.len(), 1)));
+                        pending = wrapping_add(pending, 1);
+                    }
+                }
+            }
+        }
+        remaining.push(pending);
+        if pending == 0 {
+            ready.push(n32(i));
+        }
+    }
+    loader.report_binding_errors = true;
+    loader.err_code = 0;
+    let mut stack = ChunkSeq::new[u64]();
+    let mut cursor: u64 = 0;
+    while cursor < ready.len() {
+        let index = w(at32(in ready, cursor));
+        cursor = inc(cursor);
+        if let Option::Some(plan) = loader.constant_plans.try_get(index) {
+            if let Option::Some(value) = evaluate(in loader, plan, inout stack) {
+                loader.lit_kind.try_set(w(plan.row), LIT_INT);
+                loader.lit_bits.try_set(w(plan.row), value);
+            }
+        }
+        let mut edge = at32(in first_dependent, index);
+        while edge != none() {
+            let entry = match dependents.try_get(w(edge)) {
+                Option::Some(entry) => entry,
+                Option::None => break,
+            };
+            let dependent = w(entry.plan);
+            let count = wrapping_sub(at32(in remaining, dependent), 1);
+            remaining.try_set(dependent, count);
+            if count == 0 {
+                ready.push(entry.plan);
+            }
+            edge = entry.next;
+        }
+    }
+    loader.constant_steps.clear();
+    loader.constant_plans.clear();
+}

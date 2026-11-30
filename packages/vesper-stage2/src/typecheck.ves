@@ -28,7 +28,7 @@ use @vesper/place-ir-lower::ast::{Ast, Ef, Eop, Ex, FnR, Hd, Pm, Pt};
 use self::float_math::{FloatMath, NEAREST_PREFIX, SATURATING_PREFIX, math_op};
 use self::ffi::{OPEN_TYPE};
 use self::facts::{LOOP_BREAKS, LOOP_NEVER_BREAKS, loop_break_values, loop_breaks};
-use self::tables::{int_fits, int_kind};
+use self::tables::{int_fits, int_kind, is_const_function};
 use self::traits::{
     BoxCo, GenCall, TraitCall, TraitCalls, TraitInfo, boxed_object, boxed_trait, bound_stub,
     conf_fn, is_object, select_conf, stub_of, stub_trait, trait_calls_new, trait_index,
@@ -90,6 +90,11 @@ const LITERAL_RESERVE: u64 = 1024;
 // `fill(start, end, value)`, Rust's `FillRange`; `copy_within` takes as many.
 const SEQ_FILL_RANGE_ARGS: u64 = 3;
 
+copy struct ConstantTypeFault {
+    start: u64,
+    end: u64
+}
+
 struct Tc {
     names: Names,
     types: Types,
@@ -123,6 +128,7 @@ struct Tc {
     region_fault: Option[RegionFault],
     range_fault: Option[RangeFault],
     sequence_view_fault: Option[SequenceViewFault],
+    constant_type_fault: Option[ConstantTypeFault],
     sugar_generic_start: u64,
     sugar_generic_count: u64,
     // The trait frontend (traits.ves): its tables, the function being
@@ -196,6 +202,7 @@ fn tc_new(sink names: Names, sink types: Types, sink world: World, sink sugar: P
         region_fault: Option::None,
         range_fault: Option::None,
         sequence_view_fault: Option::None,
+        constant_type_fault: Option::None,
         sugar_generic_start: 0,
         sugar_generic_count: 0,
         tr: trait_info_new(false),
@@ -4394,6 +4401,29 @@ fn sort_calls(inout calls: ChunkSeq[CallRow]) {
     };
 }
 
+// Byte, character and suffixed integer literals retain the type of
+// their conversion wrapper when used as a constant initializer.
+fn check_fixed_constant_initializer(inout tc: Tc, in a: Ast, f: FnR, actual: u32) {
+    if tc.constant_type_fault.is_some()
+        || tc.ret_ty == actual
+        || tc.ret_ty == tc.infer_ty
+        || !is_const_function(in tc.names, f.name)
+        || !is_int_ty(in tc, actual)
+    {
+        return;
+    }
+    let mut value = a.ex(f.body);
+    while value.kind == X_BLOCK && value.n == 0 && value.b != NONE64 {
+        value = a.ex(value.b);
+    }
+    if value.kind == X_UNARY
+        && a.ex(value.b).kind == X_LITERAL
+        && conv_target_type(inout tc, n32(value.a)) == actual
+    {
+        tc.constant_type_fault = Option::Some(ConstantTypeFault { start: value.s0, end: value.s1 });
+    }
+}
+
 fn check_fn_body(inout tc: Tc, in a: Ast, f: FnR) {
     tc.lit_never.clear();
     push_scope(inout tc);
@@ -4411,7 +4441,8 @@ fn check_fn_body(inout tc: Tc, in a: Ast, f: FnR) {
     tc.sugar_ambient_row = f.effects;
     tc.sugar_generic_start = f.generic_start;
     tc.sugar_generic_count = f.generic_count;
-    let _rt = check_owned_expr(inout tc, in a, f.body, tc.ret_ty);
+    let rt = check_owned_expr(inout tc, in a, f.body, tc.ret_ty);
+    check_fixed_constant_initializer(inout tc, in a, f, rt);
     pop_scope(inout tc);
     let peak = max_u64(
         max_u64(max_u64(tc.lit_open.len(), tc.lit_uses.len()), tc.lit_hints.len()),
@@ -4461,6 +4492,7 @@ fn check_fn_with_literal_typing(
     let region_fault = tc.region_fault;
     let range_fault = tc.range_fault;
     let sequence_view_fault = tc.sequence_view_fault;
+    let constant_type_fault = tc.constant_type_fault;
     // The trait calls the run records, dropped with its spans on a rerun.
     let n_tcalls = (
         tc.trait_calls.calls.len(),
@@ -4480,6 +4512,7 @@ fn check_fn_with_literal_typing(
         tc.region_fault = region_fault;
         tc.range_fault = range_fault;
         tc.sequence_view_fault = sequence_view_fault;
+        tc.constant_type_fault = constant_type_fault;
         check_fn_body(inout tc, in a, f);
         if !settle_lit_hints(inout tc) {
             break;
@@ -4492,6 +4525,7 @@ fn check_fn_with_literal_typing(
     tc.region_fault = region_fault;
     tc.range_fault = range_fault;
     tc.sequence_view_fault = sequence_view_fault;
+    tc.constant_type_fault = constant_type_fault;
     check_fn_body(inout tc, in a, f);
     tc.lit_hints.clear();
 }
@@ -4533,6 +4567,7 @@ fn dummy_tc(k: Known) -> Tc {
         region_fault: Option::None,
         range_fault: Option::None,
         sequence_view_fault: Option::None,
+        constant_type_fault: Option::None,
         sugar_generic_start: 0,
         sugar_generic_count: 0,
         tr: trait_info_new(false),
@@ -4595,6 +4630,7 @@ fn rebuild_tc(
         region_fault: tc_region_fault,
         range_fault: tc_range_fault,
         sequence_view_fault: tc_sequence_view_fault,
+        constant_type_fault: tc_constant_type_fault,
         sugar_generic_start: tc_sugar_generic_start,
         sugar_generic_count: tc_sugar_generic_count,
         tr: tc_tr,
@@ -4700,6 +4736,7 @@ fn rebuild_tc(
         region_fault: tc_region_fault,
         range_fault: tc_range_fault,
         sequence_view_fault: tc_sequence_view_fault,
+        constant_type_fault: tc_constant_type_fault,
         sugar_generic_start: tc_sugar_generic_start,
         sugar_generic_count: tc_sugar_generic_count,
         tr: tc_tr,
@@ -4825,6 +4862,7 @@ pub fn typecheck_ast_traits(
         if tc.region_fault.is_some()
             || tc.sequence_view_fault.is_some()
             || tc.range_fault.is_some()
+            || tc.constant_type_fault.is_some()
         {
             // The diagnostic payload was allocated during this function.
             // Keep it until the error is rendered below.
@@ -4921,6 +4959,14 @@ pub fn typecheck_ast_traits(
         tmap: ChunkSeq::new[u32](),
         nmap: ChunkSeq::new[u32]()
     };
+    if let Option::Some(fault) = tc.constant_type_fault {
+        region_errors
+            .extend(in "E0200 fixed literal kind differs from the constant's type at ".as_bytes());
+        push_decimal(inout region_errors, fault.start);
+        region_errors.extend(in "..".as_bytes());
+        push_decimal(inout region_errors, fault.end);
+        region_errors.push(10);
+    }
     match tc.range_fault {
         Option::Some(fault) => {
             if fault.refutable_binding {

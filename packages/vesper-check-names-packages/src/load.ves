@@ -31,15 +31,16 @@
 // Package 0 is the root package.
 
 use @vesper/ast::{
-    Ast, lit_at, AdtNode, EffectDeclNode, FnNode, ItemNode, UseNameNode, UseNode, VariantNode,
-    list_at, list_len, none as ast_none
+    Ast, AdtNode, EffectDeclNode, FnNode, ItemNode, UseNameNode, UseNode, VariantNode, list_at,
+    list_len, none as ast_none
 };
 use @vesper/check-data::util::{stage2_heap_mark, stage2_heap_reset, stage2_heap_swap};
 use @vesper/ast::lower::{L, lower_source, lower_source_perm, lower_source_tests};
 use @vesper-std/arena::{idx_from_raw};
 use @vesper-std/intern::{symbol_from_id};
+use self::constants::{collect_constants};
 use self::state::{
-    SourceSegment, St, at32, at8, const_of, const_prefix, intern_str, sym_byte, sym_len, sym_slice,
+    SourceSegment, St, at32, at8, const_prefix, intern_str, sym_byte, sym_len, sym_slice,
     sym_starts, find_module, inc, kind_both, kind_sugar, kind_type, kind_value, mod_hash, n32,
     no_help, none, pair, w
 };
@@ -568,25 +569,6 @@ fn index_constant(inout loader: St, module: u32, name: u32) {
     loader.group_next.push(next);
 }
 
-// The constants of `module` with a literal value (`const_literal`).
-fn constants(inout loader: St, in lowered: L, module: u32) {
-    for i in 0..lowered.consts.len() {
-        let lit_id = at32(in lowered.const_lits, i);
-        if lit_id != ast_none() {
-            let global = tr(inout loader, in lowered.ast, at32(in lowered.consts, i));
-            let func = const_of(inout loader, global);
-            let lit = lit_at(in lowered.ast, lit_id);
-            loader.lit_module.push(module);
-            loader.lit_func.push(func);
-            loader.lit_kind.push(lit.kind);
-            loader.lit_neg.push(if lit.neg { 1 } else { 0 });
-            loader.lit_bits.push(lit.bits);
-            loader.lit_hi.push(lit.hi);
-            loader.lit_untyped.push(at8(in lowered.const_untyped, i));
-        }
-    }
-}
-
 // Parses every module and collects its tables.
 pub fn collect_all(inout loader: St, in input: Str) {
     collect_all_bytes(inout loader, in input.as_bytes());
@@ -616,13 +598,14 @@ pub fn collect_all_bytes(inout loader: St, in input: Slice[u8]) {
             },
             Option::None => (0, 0),
         };
+        let defer_constants = loader.sugar_row.contains_key(n32(module));
         let lowered = if at32(in loader.mod_pkg, module) == loader.tests_package {
             match String::from_utf8(in input[start..end]) {
-                Option::Some(text) => lower_source_tests(in text.as_str()),
+                Option::Some(text) => lower_source_tests(in text.as_str(), defer_constants),
                 Option::None => lower_source(in ""),
             }
         } else {
-            lower_source_perm(in input[start..end], inout ast_perm, ast_perm_end)
+            lower_source_perm(in input[start..end], inout ast_perm, ast_perm_end, defer_constants)
         };
         loader.parse_errors = wrapping_add(loader.parse_errors, lowered.p.d.code.len());
         if lowered.p.d.code.len() != 0 {
@@ -631,7 +614,7 @@ pub fn collect_all_bytes(inout loader: St, in input: Slice[u8]) {
         }
         begin_module(inout loader);
         collect(inout loader, in lowered.ast, n32(module));
-        constants(inout loader, in lowered, n32(module));
+        collect_constants(inout loader, in lowered, n32(module));
         loader.cached_lowerings.push(sink lowered);
     }
     let mut reversed = ChunkSeq::new[L]();

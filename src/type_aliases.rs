@@ -7,7 +7,7 @@ use crate::ast::{
 };
 use crate::check::{World, nominal_type_arity};
 use crate::parser::{
-    ARRAY_LENGTH_MARKER, CONST_PREFIX, MAX_ARRAY_LENGTH, const_literal, type_leaves,
+    ARRAY_LENGTH_MARKER, CONST_PREFIX, MAX_ARRAY_LENGTH, local_constant_values, type_leaves,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -21,7 +21,7 @@ type Bindings<'a> = BTreeMap<&'a str, Option<&'a Type>>;
 
 struct Expander<'a> {
     aliases: BTreeMap<&'a str, &'a TypeAlias>,
-    lengths: BTreeMap<&'a str, usize>,
+    lengths: BTreeMap<String, usize>,
     world: &'a World,
     active: BTreeSet<&'a str>,
     remaining: usize,
@@ -472,13 +472,11 @@ pub(crate) fn expand(module: &Module) -> Result<Module, Diagnostic> {
         }
     }
     let lengths = if module.symbolic_array_lengths {
-        module
-            .items
-            .iter()
-            .filter_map(|item| {
-                let Item::Function(f) = item else { return None };
-                let name = f.name.strip_prefix(CONST_PREFIX)?;
-                let Literal::Int(n) = const_literal(f)? else {
+        local_constant_values(&module.items)
+            .into_iter()
+            .filter_map(|(name, literal)| {
+                let name = name.strip_prefix(CONST_PREFIX)?.to_owned();
+                let Literal::Int(n) = literal else {
                     return None;
                 };
                 Some((name, usize::try_from(n).ok()?))

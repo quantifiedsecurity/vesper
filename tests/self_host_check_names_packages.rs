@@ -1492,7 +1492,7 @@ fn sugar_templates_resolve_at_their_definition() {
     let forms_files: &[(&str, &str)] = &[
         (
             "lib.ves",
-            "use self::util::{helper};\npub enum Mode { Fast, Slow }\nfn private_double(in x: u64) -> u64 { wrapping_add(x, x) }\npub fn fallback() -> u64 { 0 }\npub sugar twice : expr { rule (twice $x:expr {}) => { private_double(helper($x)) } }\npub sugar total : expr { rule (total $x:expr {}) => { { let acc = $x; acc } } }\npub sugar pick : expr { rule (pick $x:expr {}) => { match $x { Option::Some(v) => v, Option::None => self::fallback() } } }\npub sugar fast : expr { rule (fast $b:block) => { Mode::Fast } }\npub sugar stray : expr { rule (stray $b:block) => { unknown_helper() } }\n",
+            "use self::util::{helper};\npub enum Mode { Fast, Slow }\nfn private_double(in x: u64) -> u64 { wrapping_add(x, x) }\npub fn fallback() -> u64 { 0 }\npub sugar twice : expr { rule (twice $x:expr {}) => { private_double(helper($x)) } }\npub sugar total : expr { rule (total $x:expr {}) => { { let acc = $x; acc } } }\npub sugar pick : expr { rule (pick $x:expr {}) => { match $x { Option::Some(v) => v, Option::None => self::fallback() } } }\npub sugar fast : expr { rule (fast $b:block) => { Mode::Fast } }\nconst LIMIT: u64 = 7;\npub sugar builtin_limit: expr { rule (builtin_limit $body:block) => { LIMIT } }\npub sugar stray : expr { rule (stray $b:block) => { unknown_helper() } }\n",
         ),
         ("util.ves", "pub fn helper(in x: u64) -> u64 { x }\n"),
     ];
@@ -1504,6 +1504,19 @@ fn sugar_templates_resolve_at_their_definition() {
         (
             "free",
             "use @demo/forms::{twice, total, pick, fast};\nfn helper(in x: u64) -> u64 { wrapping_add(x, 1) }\nfn main() -> u64 { let acc = 5; let a = twice acc {}; let b = total helper(acc) {}; wrapping_add(a, b) }\nfn third(xs: [u64; 2]) -> u64 { pick xs.try_get(0) {} }\nfn mode() -> u64 { let m = fast {}; 1 }\n",
+            None,
+        ),
+        (
+            "constant-initializer",
+            r#"use @demo/forms::builtin_limit;
+const LIMIT: u64 = 99;
+const INITIAL: u64 = builtin_limit {};
+const ANSWER: u64 = INITIAL + 35;
+enum Flags: _ { A = 1, B = Flags::A | 2, C }
+fn main() -> u64 {
+    match (42u64, 4u64) { (ANSWER, Flags::C) => ANSWER, _ => LIMIT }
+}
+"#,
             None,
         ),
         (

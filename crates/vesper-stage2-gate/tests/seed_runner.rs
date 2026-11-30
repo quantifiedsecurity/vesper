@@ -723,6 +723,108 @@ fn main() -> u64 {
 }
 
 #[test]
+fn stage2_folds_constant_dependencies_across_modules() {
+    with_large_stack(|| {
+        let dir = fresh("constant-dependencies");
+        let compiler = stage_a(&dir);
+        let package = dir.join("wrap");
+        write_probe(
+            &package,
+            &manifest("constant-dependencies"),
+            r#"
+use self::numbers as numbers;
+const RESULT: u64 = numbers::BITS + 6;
+const WIDTH: u64 = numbers::N;
+fn main() -> u64 {
+    let pair: [u64; WIDTH] = [20, 22];
+    let (a, b) = pair;
+    match a +% b { RESULT => RESULT, _ => 0 }
+}
+"#,
+        );
+        std::fs::write(
+            package.join("src/numbers.ves"),
+            "use self::raw::VALUE as seed;
+pub const BITS: u64 = (seed << 5) | 4;
+pub const N: u64 = seed +% 1;",
+        )
+        .unwrap();
+        std::fs::write(
+            package.join("src/raw.ves"),
+            "pub const VALUE: u64 = INPUT; const INPUT: u64 = 1;",
+        )
+        .unwrap();
+        let component = build_compiler_package_probe(&compiler, &dir).unwrap();
+        assert_eq!(
+            support::run(&component, &support::Ctx::default()).unwrap(),
+            42
+        );
+
+        use std::fmt::Write;
+        let mut chain = String::new();
+        let length = 1024;
+        for i in 0..length {
+            writeln!(chain, "const C{i}: u64 = C{};", i + 1).unwrap();
+        }
+        writeln!(chain, "const C{length}: u64 = 42;").unwrap();
+        chain.push_str("fn main() -> u64 { match 42 { C0 => C0, _ => 0 } }");
+        let component = build(&compiler, &dir, "constant-chain", &chain).unwrap();
+        assert_eq!(
+            support::run(&component, &support::Ctx::default()).unwrap(),
+            42
+        );
+        let untyped = build(
+            &compiler,
+            &dir,
+            "untyped-enum-sugar",
+            r#"sugar twice: expr {
+    rule (twice $n:ident $b:block) => { { $b; wrapping_add($n, $n) } }
+}
+enum Flags: _ { A = 1, B = Flags::A | 2, C }
+fn main() -> u64 {
+    let x: u64 = 21;
+    match 4u64 { Flags::C => twice x {}, _ => 0 }
+}
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            support::run(&untyped, &support::Ctx::default()).unwrap(),
+            42
+        );
+        let wrapped = build(
+            &compiler,
+            &dir,
+            "narrow-value-enum-wrap",
+            "enum Opcode: u8 { Wrapped = 255 +% 1, Next }
+             fn main() -> u64 {
+                 if Opcode::Next == 1 {
+                     match 0u8 { Opcode::Wrapped => 42, _ => 0 }
+                 } else { 0 }
+             }",
+        )
+        .unwrap();
+        assert_eq!(
+            support::run(&wrapped, &support::Ctx::default()).unwrap(),
+            42
+        );
+        for (label, source) in [
+            (
+                "fixed-byte-literal",
+                "const X: u32 = b'a'; fn main() -> u32 { X }",
+            ),
+            (
+                "fixed-character-literal",
+                "const X: u8 = { 'a' }; fn main() -> u8 { X }",
+            ),
+        ] {
+            let error = build(&compiler, &dir, label, source).unwrap_err();
+            assert!(error.contains("E0200"), "{label}: {error}");
+        }
+    });
+}
+
+#[test]
 fn vwasm_matches_wasmtime_on_the_corpus() {
     with_large_stack(|| {
         let dir = fresh("vwasm-corpus");
