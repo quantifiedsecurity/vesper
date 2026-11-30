@@ -9,7 +9,7 @@ use @vesper/front::util::{w32, integer_suffix_start};
 use @vesper/front::kinds::{
     k_eof, k_colon, k_lower, k_l_brace, k_r_brace, k_l_paren, k_r_paren, k_eq_eq, k_ne, k_lt, k_le,
     k_gt, k_ge, k_int, k_suffixed_int, k_amp, k_pipe, k_caret, k_wrap_add, k_and, k_comma, k_dot,
-    k_l_bracket, k_r_bracket
+    k_l_bracket, k_r_bracket, k_or
 };
 use @vesper/front::parse::{precedence, integer_word};
 use @vesper/sundance::bitvec::{Builder, new};
@@ -421,6 +421,175 @@ pub fn comparison(inout p: Parser, in src: Slice[u8], inout w: WordGraph) -> Opt
         Option::None => Option::None,
     }
 }
+const LOGICAL_IMPLIES: u64 = 1;
+const LOGICAL_OR: u64 = 2;
+const LOGICAL_AND: u64 = 3;
+// A parenthesized word expression contains no comparison. In that case
+// leave the opening token for the word-expression parser.
+fn grouped_condition(in p: Parser) -> bool {
+    if kind(in p) != k_l_paren() {
+        return false;
+    }
+    let mut depth = 0u64;
+    for i in p.pos..p.tokens.kind.len() {
+        let token = p.tokens.kind.try_get(i).unwrap_or(k_eof());
+        if token == k_l_paren() {
+            depth = wrapping_add(depth, 1);
+        } else if token == k_r_paren() {
+            depth = wrapping_sub(depth, 1);
+            if depth == 0 {
+                return false;
+            }
+        } else if token == k_eq_eq()
+            || token == k_ne()
+            || token == k_lt()
+            || token == k_le()
+            || token == k_gt()
+            || token == k_ge()
+        {
+            return true;
+        } else if token == k_eof() || token == k_l_brace() || token == k_r_brace() {
+            return false;
+        }
+    }
+    false
+}
+// Ordered slice premises are handled individually by the source verifier.
+// Keep their existing conjunction path and require grouping when mixing
+// implications or disjunctions into such a premise.
+fn ordered_clause(in p: Parser, in src: Slice[u8]) -> bool {
+    for i in p.pos..p.tokens.kind.len() {
+        let k = p.tokens.kind.try_get(i).unwrap_or(k_eof());
+        if k == k_l_brace()
+            || k == k_eof()
+            || self::boolean_contract::token_spells(in p.tokens, i, in src, in PRE)
+            || self::boolean_contract::token_spells(in p.tokens, i, in src, in POST)
+        {
+            return false;
+        }
+        match self::ordered_sequence::lookup(in p, i) {
+            Option::Some(_) => return true,
+            Option::None => {},
+        }
+    }
+    false
+}
+// Keep independent conjuncts as individual obligations when no weaker
+// connective binds them together. Grouped conditions use the full parser.
+fn independent_conjuncts(in p: Parser, in src: Slice[u8]) -> bool {
+    let mut depth = 0u64;
+    for i in p.pos..p.tokens.kind.len() {
+        let token = p.tokens.kind.try_get(i).unwrap_or(k_eof());
+        if token == k_eof()
+            || token == k_l_brace()
+            || self::boolean_contract::token_spells(in p.tokens, i, in src, in PRE)
+            || self::boolean_contract::token_spells(in p.tokens, i, in src, in POST)
+        {
+            break;
+        }
+        if token == k_l_paren() {
+            depth = wrapping_add(depth, 1);
+        } else if token == k_r_paren() {
+            if depth == 0 {
+                break;
+            }
+            depth = wrapping_sub(depth, 1);
+        } else if depth == 0
+            && (token == k_or()
+                || (token == k_eq_eq()
+                    && p.tokens.kind.try_get(wrapping_add(i, 1)) == Option::Some(k_gt())))
+        {
+            return false;
+        }
+    }
+    true
+}
+fn condition(
+    inout p: Parser,
+    in src: Slice[u8],
+    inout w: WordGraph,
+    min: u64,
+    depth: u64,
+    split_and: bool
+) -> Option[u64] {
+    if depth >= MAX_DEPTH || w.g.left.len() > MAX_SOURCE_GATES {
+        return Option::None;
+    }
+    let nested = wrapping_add(depth, 1);
+    let first = if grouped_condition(in p) {
+        advance(inout p);
+        let value = condition(inout p, in src, inout w, LOGICAL_IMPLIES, nested, false);
+        if !take(inout p, k_r_paren()) {
+            return Option::None;
+        }
+        value
+    } else {
+        comparison(inout p, in src, inout w)
+    };
+    let mut left = match first {
+        Option::Some(v) => v,
+        Option::None => return Option::None,
+    };
+    loop {
+        let token = kind(in p);
+        let next = wrapping_add(p.pos, 1);
+        let rank = if token == k_eq_eq() && p.tokens.kind.try_get(next) == Option::Some(k_gt()) {
+            LOGICAL_IMPLIES
+        } else if token == k_or() {
+            LOGICAL_OR
+        } else if token == k_and() && !split_and {
+            LOGICAL_AND
+        } else {
+            return Option::Some(left);
+        };
+        if split_and {
+            return Option::None;
+        }
+        if rank < min {
+            return Option::Some(left);
+        }
+        advance(inout p);
+        if rank == LOGICAL_IMPLIES {
+            advance(inout p);
+        }
+        let activation = w.bound_guard;
+        let guard = if rank == LOGICAL_OR {
+            opposite(left)
+        } else {
+            left
+        };
+        w.bound_guard = match conjunction(inout w.g, activation, guard) {
+            Option::Some(v) => v,
+            Option::None => return Option::None,
+        };
+        let minimum = if rank == LOGICAL_IMPLIES {
+            rank
+        } else {
+            wrapping_add(rank, 1)
+        };
+        let rhs = condition(inout p, in src, inout w, minimum, nested, false);
+        w.bound_guard = activation;
+        let right = match rhs {
+            Option::Some(v) => v,
+            Option::None => return Option::None,
+        };
+        let combine_left = if rank == LOGICAL_OR {
+            opposite(left)
+        } else {
+            left
+        };
+        let combine_right = if rank == LOGICAL_AND {
+            right
+        } else {
+            opposite(right)
+        };
+        left = match conjunction(inout w.g, combine_left, combine_right) {
+            Option::Some(v) => if rank == LOGICAL_AND { v } else { opposite(v) },
+            Option::None => return Option::None,
+        };
+    }
+    Option::Some(left)
+}
 pub copy struct Goal {
     failure: u64,
     wire: u64,
@@ -775,6 +944,8 @@ pub fn verify(
             break;
         }
         w.allow_result = !proof && post;
+        let split_and = independent_conjuncts(in p, in src)
+            || (!post && ordered_clause(in p, in src));
         loop {
             if count >= MAX_CLAUSES {
                 return (name, invalid);
@@ -811,7 +982,7 @@ pub fn verify(
                     {
                         self::word_option::postcondition(inout p, in src, inout w)
                     } else {
-                        comparison(inout p, in src, inout w)
+                        condition(inout p, in src, inout w, LOGICAL_IMPLIES, 0, split_and)
                     };
                     let wire = match formula {
                         Option::Some(v) => v,
@@ -831,11 +1002,24 @@ pub fn verify(
                     });
                 }
             } else {
-                let wire = match comparison(inout p, in src, inout w) {
+                let wire = match condition(
+                    inout p,
+                    in src,
+                    inout w,
+                    LOGICAL_IMPLIES,
+                    0,
+                    split_and
+                ) {
                     Option::Some(v) => v,
                     Option::None => return (name, invalid),
                 };
                 requirements.push(wire);
+                @vesper/sundance::word_range::path_premises(
+                    in w.g,
+                    wire,
+                    MAX_SOURCE_GATES,
+                    inout requirements
+                );
                 pre = match conjunction(inout w.g, pre, wire) {
                     Option::Some(v) => v,
                     Option::None => return (name, invalid),
