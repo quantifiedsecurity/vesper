@@ -187,6 +187,10 @@ const MUTANTS: &[&str] = &[
     "fn mutant_value(x: u64) -> u64 { x }\nconst MUTANT_CALL: u64 = mutant_value(1);",
     "const MUTANT_LEFT: u64 = MUTANT_RIGHT;\nconst MUTANT_RIGHT: u64 = MUTANT_LEFT;",
     "struct MutantShared { x: u64 }\nconst MutantShared: u64 = 1;",
+    "fn mutant_vector_width(a: Vec[u32, 8]) -> u32 { Vec::reduce_add(a) }",
+    "fn mutant_vector_wide(a: Vec[u32, 8]) -> u32 eff [Isa[Avx2]] { Vec::reduce_add(a) }\nfn mutant_vector_call(a: Vec[u32, 8]) -> u32 eff [Isa[Baseline128]] { mutant_vector_wide(a) }",
+    "fn mutant_vector_compare(a: Vec[u32, 4], b: Vec[u32, 4]) -> bool { a == b }",
+    "struct Vec[T, U] { a: T, b: U }",
     "fn mutant_clean(x: u64) -> u64 { x }",
 ];
 
@@ -203,6 +207,41 @@ struct Tally {
 }
 
 impl Tally {
+    /// `compare` without the front-end gate, for sources the Vesper front end
+    /// declines on (vector types: "type-validity"): the post-checks are asked
+    /// directly, and held to Rust when its diagnostics are the vector rules' only.
+    fn compare_post(&mut self, name: &str, source: &str) {
+        let r = std::panic::catch_unwind(|| rust(source));
+        let Ok(Some(r)) = r else {
+            self.left_out += 1;
+            return;
+        };
+        if r.iter().any(|d| !d.code.starts_with(VECTOR_CODE_PREFIX)) {
+            self.left_out += 1;
+            eprintln!(
+                "left out {name}: {:?}",
+                r.iter().map(|d| d.code.clone()).collect::<Vec<_>>()
+            );
+            return;
+        }
+        match std::panic::catch_unwind(|| post(source)) {
+            Ok(Ok(fields)) if fields == hybrid_fields(&r) => {
+                self.matched += 1;
+                self.rows += r.len();
+                self.with_help += r.iter().filter(|d| d.help.is_some()).count();
+            }
+            Ok(Ok(_)) => {
+                let codes: Vec<_> = r
+                    .iter()
+                    .map(|d| format!("{} {}..{} {}", d.code, d.span.start, d.span.end, d.message))
+                    .collect();
+                self.differ.push(format!("{name}: rust {codes:?}"));
+            }
+            Ok(Err(reason)) => *self.declined.entry(reason).or_default() += 1,
+            Err(_) => self.differ.push(format!("{name}: the Vesper chain failed")),
+        }
+    }
+
     fn compare(&mut self, name: &str, source: &str) {
         let r = std::panic::catch_unwind(|| rust(source));
         let Ok(Some(r)) = r else {
@@ -267,6 +306,44 @@ fn small_sources_match_rust() {
         assert_eq!(front(source), Err(REASON_CLEAN.into()), "{source}");
         assert_eq!(post(source), Ok(hybrid_fields(&r)), "{source}");
     }
+}
+
+/// Sources for the vector rules (`vector::check_world`): dispatch, closures,
+/// function values, methods, widening, aggregates holding vectors and a
+/// reserved ADT name.
+/// The codes of the vector rules.
+const VECTOR_CODE_PREFIX: &str = "E140";
+
+const VECTOR_SOURCES: &[&str] = &[
+    "fn f(a: Vec[u32, 8]) -> u32 { if Isa::supported[Avx2]() { Vec::reduce_add(a) } else { 0 } }",
+    "fn f(a: Vec[u32, 8]) -> u32 eff [Isa[Avx2]] { let g = |v: Vec[u32, 8]| Vec::reduce_add(v); g(a) }",
+    "fn wide(a: Vec[u32, 8]) -> u32 eff [Isa[Avx2]] { Vec::reduce_add(a) }\nfn f(a: Vec[u32, 8]) -> u32 eff [Isa[Baseline128]] { wide(a) }",
+    "fn wide(a: Vec[u32, 8]) -> u32 eff [Isa[Avx512]] { Vec::reduce_add(a) }\nfn f(a: Vec[u32, 8], g: fn(Vec[u32, 8]) -> u32 eff [Isa[Avx2]]) -> u32 { g(a) }",
+    "struct P { v: Vec[u32, 4] }\nimpl P { fn sum(self) -> u32 eff [Isa[Avx2]] { Vec::reduce_add(self.v) } }\nfn f(p: P) -> u32 { p.sum() }",
+    "struct P[T] { v: T }\nfn f(a: P[Vec[u32, 4]], b: P[Vec[u32, 4]]) -> bool { a == b }",
+    "fn f(a: (Vec[u32, 4], u64), b: (Vec[u32, 4], u64)) -> bool { a != b }",
+    "fn f(a: Vec[f32, 4]) -> Vec[f64, 4] eff [Isa[Baseline128]] { Vec::widen_f64(a) }",
+    "fn f(a: Vec[u32, 16]) -> u32 eff [Isa[Avx2]] { Vec::extract(a, 3) }",
+    "struct Vec[T, U] { a: T, b: U }\nfn f() -> u64 { 0 }",
+    "fn f(a: Vec[u32, 8]) -> u32 eff [Isa[Sve2], Isa[Baseline128]] { Vec::reduce_add(a) }",
+    "fn f(a: Vec[u32, 8], b: bool) -> u32 { match b { true => Vec::reduce_add(a), false => 0 } }",
+    "fn f(a: Vec[u32, 8]) -> Vec[u32, 8] { Vec::add(a, a) }",
+    "fn f(a: Mask[u32, 8]) -> bool { Mask::any(a) }",
+];
+
+#[test]
+fn vector_sources_match_rust() {
+    let _quiet = quiet_panics();
+    let mut tally = Tally::default();
+    for (i, source) in VECTOR_SOURCES.iter().enumerate() {
+        tally.compare_post(&format!("vector source {i}"), source);
+    }
+    tally.report("vector sources");
+    assert_eq!(tally.differ.len(), 0);
+    assert!(
+        tally.matched > 0,
+        "no vector source reached the post-checks"
+    );
 }
 
 #[test]

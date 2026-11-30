@@ -60,7 +60,9 @@ use @vesper/check-diagnostics::{CheckedFields};
 use @vesper/check-effects::{check_effects_bytes};
 use @vesper/check-fip::{check_fip_bytes};
 use @vesper/check-loops-atomics::{check_atomics_bytes, check_atomics_split_bytes};
-use @vesper/check-regions-seqs::{post_world_bytes, regions_seqs_world_bytes};
+use @vesper/check-regions-seqs::{
+    post_world_bytes, regions_seqs_isa_bytes, regions_seqs_world_bytes
+};
 use @vesper/check-world::{typing_input_words};
 use @vesper/ir-check::{ir_check_task};
 use @vesper/place-ir::{Program, program_new, put_names, put_program, put_types};
@@ -73,6 +75,7 @@ use self::consts::{const_diagnostics};
 use self::effects::{effects_section};
 use self::fip::{fip_as_written, fip_mutant_count, fip_section};
 use self::ircheck::{ir_body, name_ranks};
+use self::isa::{isa_input};
 use self::regions::{
     regions_adt_mismatch, regions_as_written, regions_lined_up, regions_mutant_count,
     regions_section, regions_wide_tile
@@ -808,12 +811,49 @@ fn effects_check(inout t: Typed) -> ChunkSeq[u64] {
 // source may reach.
 const REASON_DECLINED_CODE: Str = "post-checks declined ";
 // `vector::check_world` only reports on a vector or mask type, an `Isa`
-// row or an ISA profile, which the source names.
+// row or an ISA profile, which the source names; a source that names none
+// is not walked.
 const REASON_VECTOR: Str = "post-checks vector isa";
+// `isa_text`' line for a function whose body its tree lacks.
+const ISA_MISSING_LINE: Str = "missing ";
+const ISA_LINE_END: u8 = 10;
 const VECTOR_WORDS: Str = " Vec Mask Isa Baseline128 Avx2 Avx512 Sve2 Rvv1 ";
 // `strings::check_world`'s rule for a function whose result is `Str`
 // reads its body.
 const REASON_STR_RESULT: Str = "post-checks Str result";
+
+// Whether the walk found no tree for a function body it was given.
+fn isa_lacks_body(in text: Slice[u8]) -> bool {
+    let prefix = ISA_MISSING_LINE.as_bytes();
+    let mut at: u64 = 0;
+    loop {
+        if at >= text.len() {
+            return false;
+        }
+        if starts_with_at(in text, at, in prefix) {
+            return true;
+        }
+        loop {
+            if at >= text.len() {
+                return false;
+            }
+            let b = text.try_get(at).unwrap_or(0);
+            at = wrapping_add(at, 1);
+            if b == ISA_LINE_END {
+                break;
+            }
+        }
+    }
+}
+
+fn starts_with_at(in text: Slice[u8], at: u64, in prefix: Slice[u8]) -> bool {
+    for i in 0..prefix.len() {
+        if text.try_get(wrapping_add(at, i)) != prefix.try_get(i) {
+            return false;
+        }
+    }
+    true
+}
 
 fn post_declined(in reason: Str) -> CheckedFields {
     let mut r#out = ChunkSeq::new[u8]();
@@ -853,9 +893,6 @@ fn packed_bytes(in words: ChunkSeq[u64], from: u64) -> ChunkSeq[u8] {
 // The caller (@vesper/cli's front end) asks only when the front end found
 // no diagnostics (`checked_fields`' "post-checks" decline).
 pub fn post_checks_from_source(in source: Str) -> CheckedFields {
-    if mentions_any(in source, VECTOR_WORDS) {
-        return post_declined(REASON_VECTOR);
-    }
     let mut code = PRODUCED;
     let mut t = match typed(in source, inout code) {
         Option::Some(t) => t,
@@ -869,6 +906,17 @@ pub fn post_checks_from_source(in source: Str) -> CheckedFields {
     }
     let effects_bytes = packed_bytes(in effects, 1);
     post.add_bin(in effects_bytes.as_slice());
+    if mentions_any(in source, VECTOR_WORDS) {
+        let walk = match isa_input(inout t.ck.ctx, in t.w) {
+            Option::Some(input) => input,
+            Option::None => return post_declined(REASON_VECTOR),
+        };
+        let text = regions_seqs_isa_bytes(in walk.as_slice(), in source);
+        if isa_lacks_body(in text.as_slice()) {
+            return post_declined(REASON_VECTOR);
+        }
+        post.add_isa_lines(in text.as_slice());
+    }
     let regions = regions_stream(inout t, regions_as_written());
     let first = word_at(in regions, 0);
     if first != PRODUCED {

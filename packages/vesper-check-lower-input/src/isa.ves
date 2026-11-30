@@ -1,0 +1,212 @@
+// The world facts of @vesper/check-regions-seqs' `Isa` walk (`input` of
+// `isa_text`; `input` of the `isa` module of
+// tests/self_host_check_regions_seqs.rs), written from the typed world:
+// the ADTs in world order (name, span, generic names, field types), the
+// functions of `world.functions` in key order (name, effect row, body
+// span) and the checker's expression types by span. Types are trees of
+// `TYPE_*` tags; a type the walk never looks into is `TYPE_OTHER`.
+//
+// ADT spans come from the collected declarations (regions.ves). A
+// function body is written only for the module's own functions: the
+// preludes' bodies hold no vector operation, and the walk would not find
+// them in the module's tree.
+
+use @vesper/ast::{Ast, expr_at, none};
+use @vesper/check-collect::{
+    Collected, Entry, Srcs, entry_at, key_text, shift_of, sorted_keys, word32
+};
+use @vesper/check-data::input::{Ctx};
+use @vesper/check-data::types::{TyKind};
+use @vesper/check-data::util::{add, n32, w};
+use self::regions::{adt_spans};
+use self::section::{fn_node, name_str, row_of};
+
+const WORD_BYTES: u64 = 8;
+const BYTE_BITS: u64 = 8;
+const BYTE_MASK: u64 = 255;
+
+// The tags of a type tree.
+const TYPE_OTHER: u64 = 0;
+const TYPE_NAMED: u64 = 1;
+const TYPE_TUPLE: u64 = 2;
+const TYPE_FN: u64 = 3;
+
+// World table sources (`Entry.src` of check-collect).
+const SRC_BASE: u8 = 0;
+const SRC_MODULE: u8 = 1;
+const SRC_STRINGS: u8 = 2;
+const SRC_WIDTH: u8 = 4;
+const SRC_ATOMICS: u8 = 6;
+const SRC_FLOATS: u8 = 7;
+const SRC_SECRET: u8 = 8;
+const SRC_REGION: u8 = 9;
+
+fn put_word(inout r#out: ChunkSeq[u8], value: u64) {
+    let mut word = value;
+    for k in 0..WORD_BYTES {
+        r#out.push(wrapping_u8(word & BYTE_MASK));
+        word = wrapping_shr_u64(word, wrapping_u32(BYTE_BITS));
+    }
+}
+
+// A symbol's text: its length, then its bytes padded to whole words.
+fn put_text(inout r#out: ChunkSeq[u8], in ctx: Ctx, sym: u32) {
+    let n = ctx.names.size(sym);
+    put_word(inout r#out, n);
+    for i in 0..n {
+        r#out.push(ctx.names.byte(sym, i));
+    }
+    loop {
+        if r#out.len() % WORD_BYTES == 0 {
+            break;
+        }
+        r#out.push(0);
+    }
+}
+
+fn put_row(inout r#out: ChunkSeq[u8], in ctx: Ctx, row_id: u32) {
+    let row = ctx.types.row(row_id);
+    put_word(inout r#out, widen_u64(row.n));
+    for i in 0..widen_u64(row.n) {
+        let eff = ctx.types.effect_at(add(widen_u64(row.a), i));
+        put_text(inout r#out, in ctx, eff.name);
+        put_word(inout r#out, widen_u64(eff.n));
+        for j in 0..widen_u64(eff.n) {
+            let arg = match ctx.types.items.try_get(add(widen_u64(eff.a), j)) {
+                Option::Some(v) => v,
+                Option::None => ctx.types.infer,
+            };
+            put_ty(inout r#out, in ctx, arg);
+        }
+    }
+}
+
+fn put_ty(inout r#out: ChunkSeq[u8], in ctx: Ctx, ty: u32) {
+    let node = ctx.types.node(ty);
+    if node.kind == TyKind::Named || node.kind == TyKind::Tuple {
+        if node.kind == TyKind::Named {
+            put_word(inout r#out, TYPE_NAMED);
+            put_text(inout r#out, in ctx, node.name);
+        } else {
+            put_word(inout r#out, TYPE_TUPLE);
+        }
+        put_word(inout r#out, widen_u64(node.n));
+        for i in 0..widen_u64(node.n) {
+            put_ty(inout r#out, in ctx, ctx.types.arg(ty, i));
+        }
+    } else if node.kind == TyKind::Fn {
+        put_word(inout r#out, TYPE_FN);
+        put_row(inout r#out, in ctx, node.r2);
+    } else {
+        put_word(inout r#out, TYPE_OTHER);
+    }
+}
+
+// One function: key, effect row, then whether it has a walked body and its
+// span.
+fn fn_facts(
+    inout ctx: Ctx,
+    in a: Ast,
+    x: Entry,
+    in key: String,
+    shift: u32,
+    walked: bool,
+    inout r#out: ChunkSeq[u8]
+) {
+    let n = fn_node(in a, x.node);
+    let sym = name_str(inout ctx, in key.as_str());
+    put_text(inout r#out, in ctx, sym);
+    let row = row_of(inout ctx, in a, n.effects);
+    put_row(inout r#out, in ctx, row);
+    if walked && n.body != none() {
+        let body = expr_at(in a, n.body);
+        put_word(inout r#out, 1);
+        put_word(inout r#out, widen_u64(wrapping_add(body.start, shift)));
+        put_word(inout r#out, widen_u64(wrapping_add(body.end, shift)));
+    } else {
+        put_word(inout r#out, 0);
+        put_word(inout r#out, 0);
+        put_word(inout r#out, 0);
+    }
+}
+
+fn fn_entry(inout ctx: Ctx, in s: Srcs, x: Entry, in key: String, inout r#out: ChunkSeq[u8]) {
+    let sh = shift_of(in s, x.src);
+    if x.src == SRC_BASE {
+        fn_facts(inout ctx, in s.base, x, in key, sh, false, inout r#out);
+    } else if x.src == SRC_MODULE {
+        fn_facts(inout ctx, in s.module, x, in key, sh, true, inout r#out);
+    } else if x.src == SRC_STRINGS {
+        fn_facts(inout ctx, in s.strings, x, in key, sh, false, inout r#out);
+    } else if x.src == SRC_WIDTH {
+        fn_facts(inout ctx, in s.width, x, in key, sh, false, inout r#out);
+    } else if x.src == SRC_ATOMICS {
+        fn_facts(inout ctx, in s.atomics, x, in key, sh, false, inout r#out);
+    } else if x.src == SRC_FLOATS {
+        fn_facts(inout ctx, in s.floats, x, in key, sh, false, inout r#out);
+    } else if x.src == SRC_SECRET {
+        fn_facts(inout ctx, in s.secret, x, in key, sh, false, inout r#out);
+    } else if x.src == SRC_REGION {
+        fn_facts(inout ctx, in s.region, x, in key, sh, false, inout r#out);
+    } else {
+        fn_facts(inout ctx, in s.option, x, in key, sh, false, inout r#out);
+    }
+}
+
+// The walk's input, or None when the context's ADTs do not line up with
+// the collected declarations.
+pub fn isa_input(inout ctx: Ctx, in col: Collected) -> Option[ChunkSeq[u8]] {
+    let spans = adt_spans(inout ctx, in col);
+    if !spans.lined_up {
+        return Option::None;
+    }
+    let world = ctx.world.deep_clone_in_heap();
+    let mut r#out = ChunkSeq::new[u8]();
+    put_word(inout r#out, world.adts.len());
+    for i in 0..world.adts.len() {
+        let adt = world.adt(n32(i));
+        put_text(inout r#out, in ctx, adt.name);
+        put_word(inout r#out, word_at(in spans.words, wrapping_mul(i, 2)));
+        put_word(inout r#out, word_at(in spans.words, wrapping_add(wrapping_mul(i, 2), 1)));
+        put_word(inout r#out, widen_u64(adt.gn));
+        for g in 0..widen_u64(adt.gn) {
+            put_text(inout r#out, in ctx, world.generic(add(widen_u64(adt.ga), g)).name);
+        }
+        let mut fields: u64 = 0;
+        for v in 0..widen_u64(adt.vn) {
+            fields = add(fields, widen_u64(world.variant(add(widen_u64(adt.va), v)).fc));
+        }
+        put_word(inout r#out, fields);
+        for v in 0..widen_u64(adt.vn) {
+            let variant = world.variant(add(widen_u64(adt.va), v));
+            for f in 0..widen_u64(variant.fc) {
+                put_ty(inout r#out, in ctx, world.field(add(widen_u64(variant.fa), f)).ty);
+            }
+        }
+    }
+    let functions = sorted_keys(in col.c.functions);
+    put_word(inout r#out, functions.len());
+    for i in 0..functions.len() {
+        let id = word32(in functions, i);
+        let key = key_text(in col.c.functions, id);
+        fn_entry(inout ctx, in col.s, entry_at(in col.c.functions, id), in key, inout r#out);
+    }
+    put_word(inout r#out, world.expr_types.len());
+    for i in 0..world.expr_types.len() {
+        let row = match world.expr_types.try_get(i) {
+            Option::Some(v) => v,
+            Option::None => continue,
+        };
+        put_word(inout r#out, row.start);
+        put_word(inout r#out, row.end);
+        put_ty(inout r#out, in ctx, row.ty);
+    }
+    Option::Some(r#out)
+}
+
+fn word_at(in s: ChunkSeq[u64], i: u64) -> u64 {
+    match s.try_get(i) {
+        Option::Some(v) => v,
+        Option::None => 0,
+    }
+}
