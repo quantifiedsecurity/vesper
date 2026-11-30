@@ -22,6 +22,7 @@ unsafe extern "C" {
     fn vesper_hybrid_sugar_format() -> i64;
     fn vesper_hybrid_sugar_macro_source_rows(source: *mut u64, limits: *mut u64) -> i64;
     fn vesper_hybrid_sugar_macro_test_input(source: *mut u64, include_tests: i64) -> i64;
+    fn vesper_hybrid_sugar_macro_word(source: *mut u64) -> i64;
 }
 
 /// The sequence runtime of the Vesper library `hybrid_sugar`.
@@ -70,4 +71,13 @@ pub fn macro_test_input(source: &str, include_tests: u64) -> Vec<u8> {
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_str(source, |view_source| unsafe { vesper_hybrid_sugar_macro_test_input(view_source, include_tests as i64) });
     unsafe { vesper_port_abi::seq_take::<u8>(RUNTIME, raw as u64) }
+}
+
+/// Calls `macro_word` of the Vesper library `hybrid_sugar` (`vesper_hybrid_sugar_macro_word`).
+pub fn macro_word(source: &str) -> u64 {
+    // SAFETY: `vesper_hybrid_sugar_macro_word` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_str(source, |view_source| unsafe { vesper_hybrid_sugar_macro_word(view_source) });
+    raw as u64
 }
