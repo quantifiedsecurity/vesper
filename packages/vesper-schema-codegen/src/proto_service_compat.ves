@@ -1,0 +1,227 @@
+use self::proto_bytes::{ByteRange};
+use self::proto_descriptor_graph::{
+    DescriptorGraph, DescriptorLimits, DescriptorRpcMethod, read_descriptor_graph,
+    read_descriptor_services
+};
+
+// Audit gRPC route and method signatures in binary Protobuf descriptor sets.
+// Services and methods may be added or reordered. Message field compatibility
+// is checked separately by the descriptor field audit.
+pub fn preserves_descriptor_services(
+    in baseline: Slice[u8],
+    in candidate: Slice[u8],
+    limits: DescriptorLimits,
+    max_services: u64,
+    max_methods: u64,
+    max_comparisons: u64
+) -> bool {
+    let old_graph = match read_descriptor_graph(in baseline, limits) {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    let new_graph = match read_descriptor_graph(in candidate, limits) {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    preserves_service_graphs(
+        in baseline,
+        in old_graph,
+        in candidate,
+        in new_graph,
+        limits,
+        max_services,
+        max_methods,
+        max_comparisons
+    )
+}
+
+// Both message graphs must come from their corresponding descriptor sets.
+pub fn preserves_service_graphs(
+    in baseline: Slice[u8],
+    in old_graph: DescriptorGraph,
+    in candidate: Slice[u8],
+    in new_graph: DescriptorGraph,
+    limits: DescriptorLimits,
+    max_services: u64,
+    max_methods: u64,
+    max_comparisons: u64
+) -> bool {
+    let old_services = match read_descriptor_services(
+        in baseline,
+        in old_graph,
+        limits,
+        max_services,
+        max_methods
+    ) {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    let new_services = match read_descriptor_services(
+        in candidate,
+        in new_graph,
+        limits,
+        max_services,
+        max_methods
+    ) {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    let mut remaining = max_comparisons;
+    for previous in old_services.as_slice() {
+        let mut matched = false;
+        for current in new_services.as_slice() {
+            if remaining == 0 {
+                return false;
+            }
+            remaining = wrapping_sub(remaining, 1);
+            if same_name(in baseline, previous.package, in candidate, current.package)
+                && same_name(in baseline, previous.name, in candidate, current.name)
+            {
+                if !preserves_methods(
+                    in baseline,
+                    in old_graph,
+                    in previous.methods.as_slice(),
+                    in candidate,
+                    in new_graph,
+                    in current.methods.as_slice(),
+                    inout remaining
+                ) {
+                    return false;
+                }
+                matched = true;
+                break;
+            }
+        }
+        if !matched {
+            return false;
+        }
+    }
+    true
+}
+
+fn preserves_methods(
+    in baseline: Slice[u8],
+    in old_graph: DescriptorGraph,
+    in old_methods: Slice[DescriptorRpcMethod],
+    in candidate: Slice[u8],
+    in new_graph: DescriptorGraph,
+    in new_methods: Slice[DescriptorRpcMethod],
+    inout remaining: u64
+) -> bool {
+    for previous in old_methods {
+        let mut matched = false;
+        for current in new_methods {
+            if remaining == 0 {
+                return false;
+            }
+            remaining = wrapping_sub(remaining, 1);
+            if same_name(in baseline, previous.name, in candidate, current.name) {
+                if previous.mode != current.mode
+                    || !same_message(
+                        in old_graph,
+                        previous.input_message,
+                        in new_graph,
+                        current.input_message
+                    )
+                    || !same_message(
+                        in old_graph,
+                        previous.output_message,
+                        in new_graph,
+                        current.output_message
+                    )
+                {
+                    return false;
+                }
+                matched = true;
+                break;
+            }
+        }
+        if !matched {
+            return false;
+        }
+    }
+    true
+}
+
+fn same_message(
+    in baseline: DescriptorGraph,
+    old: u32,
+    in candidate: DescriptorGraph,
+    new: u32
+) -> bool {
+    match (baseline.messages.try_get(widen_u64(old)), candidate.messages.try_get(widen_u64(new))) {
+        (Option::Some(a), Option::Some(b)) =>
+            same_name(in baseline.names.as_slice(), a.name, in candidate.names.as_slice(), b.name),
+        _ => false,
+    }
+}
+
+fn same_name(
+    in baseline: Slice[u8],
+    old: ByteRange,
+    in candidate: Slice[u8],
+    new: ByteRange
+) -> bool {
+    baseline[old.start..old.end].eq(in candidate[new.start..new.end])
+}
+
+test {
+    fn test_service_audit_accepts_additions_and_reordered_descriptors() -> bool {
+        let old = baseline();
+        let candidate = "\x0a\x52\x12\x01\x70\x22\x03\x0a\x01\x42\x22\x03\x0a\x01\x41\x32\x17\x0a\x01\x54\x12\x12\x0a\x04\x50\x69\x6e\x67\x12\x04\x2e\x70\x2e\x41\x1a\x04\x2e\x70\x2e\x42\x32\x2a\x0a\x01\x53\x12\x12\x0a\x04\x4c\x69\x73\x74\x12\x04\x2e\x70\x2e\x42\x1a\x04\x2e\x70\x2e\x41\x12\x11\x0a\x03\x47\x65\x74\x12\x04\x2e\x70\x2e\x41\x1a\x04\x2e\x70\x2e\x42";
+        let budget = limits();
+        preserves_descriptor_services(in old.as_bytes(), in candidate.as_bytes(), budget, 2, 3, 64)
+            && !preserves_descriptor_services(
+                in old.as_bytes(),
+                in candidate.as_bytes(),
+                budget,
+                2,
+                3,
+                1
+            )
+            && !preserves_descriptor_services(
+                in old.as_bytes(),
+                in candidate.as_bytes(),
+                budget,
+                2,
+                1,
+                64
+            )
+    }
+
+    fn test_service_audit_rejects_stream_and_message_changes() -> bool {
+        let streaming = "\x0a\x27\x12\x01\x70\x22\x03\x0a\x01\x41\x22\x03\x0a\x01\x42\x32\x18\x0a\x01\x53\x12\x13\x0a\x03\x47\x65\x74\x12\x04\x2e\x70\x2e\x41\x1a\x04\x2e\x70\x2e\x42\x30\x01";
+        let request = "\x0a\x25\x12\x01\x70\x22\x03\x0a\x01\x41\x22\x03\x0a\x01\x42\x32\x16\x0a\x01\x53\x12\x11\x0a\x03\x47\x65\x74\x12\x04\x2e\x70\x2e\x42\x1a\x04\x2e\x70\x2e\x42";
+        let response = "\x0a\x25\x12\x01\x70\x22\x03\x0a\x01\x41\x22\x03\x0a\x01\x42\x32\x16\x0a\x01\x53\x12\x11\x0a\x03\x47\x65\x74\x12\x04\x2e\x70\x2e\x41\x1a\x04\x2e\x70\x2e\x41";
+        !preserves(in streaming.as_bytes())
+            && !preserves(in request.as_bytes())
+            && !preserves(in response.as_bytes())
+    }
+
+    fn test_service_audit_rejects_removed_routes() -> bool {
+        let renamed_method = "\x0a\x2a\x12\x01\x70\x22\x03\x0a\x01\x41\x22\x03\x0a\x01\x42\x32\x1b\x0a\x01\x53\x12\x16\x0a\x08\x52\x65\x70\x6c\x61\x63\x65\x64\x12\x04\x2e\x70\x2e\x41\x1a\x04\x2e\x70\x2e\x42";
+        let renamed_service = "\x0a\x25\x12\x01\x70\x22\x03\x0a\x01\x41\x22\x03\x0a\x01\x42\x32\x16\x0a\x01\x54\x12\x11\x0a\x03\x47\x65\x74\x12\x04\x2e\x70\x2e\x41\x1a\x04\x2e\x70\x2e\x42";
+        !preserves(in renamed_method.as_bytes()) && !preserves(in renamed_service.as_bytes())
+    }
+
+    fn preserves(in candidate: Slice[u8]) -> bool {
+        let old = baseline();
+        preserves_descriptor_services(in old.as_bytes(), in candidate, limits(), 2, 3, 64)
+    }
+
+    fn baseline() -> String {
+        "\x0a\x25\x12\x01\x70\x22\x03\x0a\x01\x41\x22\x03\x0a\x01\x42\x32\x16\x0a\x01\x53\x12\x11\x0a\x03\x47\x65\x74\x12\x04\x2e\x70\x2e\x41\x1a\x04\x2e\x70\x2e\x42"
+    }
+
+    fn limits() -> DescriptorLimits {
+        DescriptorLimits {
+            max_bytes: 256,
+            max_fields_per_record: 16,
+            max_messages: 4,
+            max_message_depth: 4,
+            max_references: 4,
+            max_name_bytes: 64,
+            max_name_lookups: 64
+        }
+    }
+}

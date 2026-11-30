@@ -10,6 +10,7 @@ use self::proto_descriptor_graph::{
     read_descriptor_graph, read_descriptor_fields
 };
 use self::proto_bytes::{ByteRange};
+use self::proto_service_compat::{preserves_service_graphs};
 
 fn descriptor_names_equal(
     in old: Slice[u8],
@@ -113,6 +114,53 @@ pub fn compatible_descriptor_fields(
     )
 }
 
+pub copy struct DescriptorAuditLimits {
+    pub descriptor: DescriptorLimits,
+    pub max_fields: u64,
+    pub max_reservations: u64,
+    pub max_services: u64,
+    pub max_methods: u64,
+    pub max_field_comparisons: u64,
+    pub max_service_comparisons: u64,
+}
+
+// Run the field, reservation, and gRPC signature audits against the same
+// resolved message graphs. Enum definitions and file features are separate.
+pub fn compatible_descriptor_fields_and_services(
+    in old: Slice[u8],
+    in new: Slice[u8],
+    limits: DescriptorAuditLimits
+) -> bool {
+    let old_graph = match read_descriptor_graph(in old, limits.descriptor) {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    let new_graph = match read_descriptor_graph(in new, limits.descriptor) {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    audit_field_graphs(
+        in old,
+        in old_graph,
+        in new,
+        in new_graph,
+        limits.descriptor,
+        limits.max_fields,
+        Option::Some(limits.max_reservations),
+        limits.max_field_comparisons
+    )
+        && preserves_service_graphs(
+            in old,
+            in old_graph,
+            in new,
+            in new_graph,
+            limits.descriptor,
+            limits.max_services,
+            limits.max_methods,
+            limits.max_service_comparisons
+        )
+}
+
 fn audit_reservations(
     in data: Slice[u8],
     in graph: DescriptorGraph,
@@ -207,6 +255,28 @@ fn audit_descriptor_fields(
         Option::Some(value) => value,
         Option::None => return false,
     };
+    audit_field_graphs(
+        in old,
+        in old_graph,
+        in new,
+        in new_graph,
+        limits,
+        max_fields,
+        max_reservations,
+        max_comparisons
+    )
+}
+
+fn audit_field_graphs(
+    in old: Slice[u8],
+    in old_graph: DescriptorGraph,
+    in new: Slice[u8],
+    in new_graph: DescriptorGraph,
+    limits: DescriptorLimits,
+    max_fields: u64,
+    max_reservations: Option[u64],
+    max_comparisons: u64
+) -> bool {
     let old_fields = match read_descriptor_fields(in old, in old_graph, limits, max_fields) {
         Option::Some(value) => value,
         Option::None => return false,
@@ -765,5 +835,44 @@ test {
         !compatible(in old.as_bytes(), in old.as_bytes(), 1, 1)
             && !compatible(in old.as_bytes(), in old.as_bytes(), 128, 0)
             && !compatible(in old.as_bytes(), in unsupported.as_bytes(), 128, 2)
+    }
+
+    fn test_combined_descriptor_audit_allows_reserved_removal_with_unchanged_rpc() -> bool {
+        let old = "\x0a\x30\x12\x01\x70\x22\x0e\x0a\x01\x41\x12\x09\x0a\x01\x78\x18\x01\x20\x01\x28\x08\x22\x03\x0a\x01\x42\x32\x16\x0a\x01\x53\x12\x11\x0a\x03\x47\x65\x74\x12\x04\x2e\x70\x2e\x41\x1a\x04\x2e\x70\x2e\x42";
+        let reserved = "\x0a\x2e\x12\x01\x70\x22\x0c\x0a\x01\x41\x4a\x04\x08\x01\x10\x02\x52\x01\x78\x22\x03\x0a\x01\x42\x32\x16\x0a\x01\x53\x12\x11\x0a\x03\x47\x65\x74\x12\x04\x2e\x70\x2e\x41\x1a\x04\x2e\x70\x2e\x42";
+        compatible_descriptor_fields_and_services(
+            in old.as_bytes(),
+            in reserved.as_bytes(),
+            descriptor_audit_limits()
+        )
+    }
+
+    fn test_combined_descriptor_audit_rejects_field_or_rpc_change() -> bool {
+        let old = "\x0a\x30\x12\x01\x70\x22\x0e\x0a\x01\x41\x12\x09\x0a\x01\x78\x18\x01\x20\x01\x28\x08\x22\x03\x0a\x01\x42\x32\x16\x0a\x01\x53\x12\x11\x0a\x03\x47\x65\x74\x12\x04\x2e\x70\x2e\x41\x1a\x04\x2e\x70\x2e\x42";
+        let renumbered = "\x0a\x30\x12\x01\x70\x22\x0e\x0a\x01\x41\x12\x09\x0a\x01\x78\x18\x02\x20\x01\x28\x08\x22\x03\x0a\x01\x42\x32\x16\x0a\x01\x53\x12\x11\x0a\x03\x47\x65\x74\x12\x04\x2e\x70\x2e\x41\x1a\x04\x2e\x70\x2e\x42";
+        let streaming = "\x0a\x32\x12\x01\x70\x22\x0e\x0a\x01\x41\x12\x09\x0a\x01\x78\x18\x01\x20\x01\x28\x08\x22\x03\x0a\x01\x42\x32\x18\x0a\x01\x53\x12\x13\x0a\x03\x47\x65\x74\x12\x04\x2e\x70\x2e\x41\x1a\x04\x2e\x70\x2e\x42\x30\x01";
+        let limits = descriptor_audit_limits();
+        !compatible_descriptor_fields_and_services(
+            in old.as_bytes(),
+            in renumbered.as_bytes(),
+            limits
+        )
+            && !compatible_descriptor_fields_and_services(
+                in old.as_bytes(),
+                in streaming.as_bytes(),
+                limits
+            )
+    }
+
+    fn descriptor_audit_limits() -> DescriptorAuditLimits {
+        DescriptorAuditLimits {
+            descriptor: descriptor_limits(),
+            max_fields: 2,
+            max_reservations: 2,
+            max_services: 1,
+            max_methods: 1,
+            max_field_comparisons: 64,
+            max_service_comparisons: 64
+        }
     }
 }
