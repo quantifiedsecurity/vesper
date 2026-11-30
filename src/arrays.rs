@@ -275,12 +275,32 @@ pub fn lower_world(world: &mut World) {
     let scalars = world
         .functions
         .iter()
-        .filter_map(|(name, f)| Some((name.clone(), scalar_constant(f)?.clone())))
+        .filter_map(|(name, f)| {
+            if !is_const_function(name) {
+                return None;
+            }
+            let value =
+                ConstantEvaluator::new(world).resolve(ConstantValue::new(f.body.as_ref()?), 0)?;
+            let ExprKind::Literal(
+                literal @ (Literal::Int(_)
+                | Literal::WideInt(_)
+                | Literal::Float(_)
+                | Literal::Bool(_)),
+            ) = &value.expr.kind
+            else {
+                return None;
+            };
+            Some((name.clone(), literal.clone()))
+        })
         .collect::<BTreeMap<_, _>>();
     let mut functions = std::mem::take(&mut world.functions);
     for f in functions.values_mut() {
         if let Some(body) = &mut f.body {
             let types = &mut world.types;
+            if let Some(literal) = scalars.get(&f.name) {
+                body.kind = ExprKind::Literal(literal.clone());
+                types.insert((body.span.start, body.span.end), f.result.clone());
+            }
             walk(body, &mut |e| {
                 lower_expr(e, types);
                 if let ExprKind::Call {
@@ -589,142 +609,194 @@ pub fn constant_bytes(world: &World, f: &Function) -> Result<Option<Vec<u8>>, St
     let Some(body) = &f.body else {
         return Ok(None);
     };
-    let ok = encode(world, body, &layout, &mut out, 0, &BTreeMap::new(), 0)?;
+    let ok =
+        ConstantEvaluator::new(world).encode(ConstantValue::new(body), &layout, &mut out, 0, 0)?;
     Ok(ok.then_some(out))
 }
 
 const MAX_CONST_DEPTH: usize = 64;
 
-fn encode(
-    world: &World,
-    e: &Expr,
-    layout: &Layout,
-    out: &mut [u8],
-    at: usize,
-    env: &BTreeMap<String, Expr>,
-    depth: usize,
-) -> Result<bool, String> {
-    if depth > MAX_CONST_DEPTH {
-        return Ok(false);
+#[derive(Clone, Copy)]
+struct ConstantValue<'a> {
+    expr: &'a Expr,
+    binding: Option<usize>,
+}
+
+impl<'a> ConstantValue<'a> {
+    fn new(expr: &'a Expr) -> Self {
+        Self {
+            expr,
+            binding: None,
+        }
     }
-    let word = |out: &mut [u8], w: u64| {
-        out[at..at + 8].copy_from_slice(&w.to_ne_bytes());
-    };
-    match &e.kind {
-        ExprKind::Block { statements, tail } => {
-            let mut env = env.clone();
-            for s in statements {
-                match s {
-                    Statement::Let {
-                        pat:
-                            Pattern {
-                                kind: PatternKind::Bind(n),
-                                ..
-                            },
-                        value,
-                        ..
-                    } => {
-                        // Resolve the value in the environment it is bound
-                        // in, so a later binding of the same name does not
-                        // change it.
-                        let mut value = value.clone();
-                        let mut scoped = false;
-                        walk(&mut value, &mut |e| {
-                            scoped |= matches!(&e.kind, ExprKind::Block { statements, .. } if !statements.is_empty());
-                        });
-                        if scoped {
-                            // Inner bindings would capture the substitution;
-                            // the constant is then built at its uses.
-                            return Ok(false);
+
+    fn child(&self, expr: &'a Expr) -> Self {
+        Self {
+            expr,
+            binding: self.binding,
+        }
+    }
+}
+
+struct ConstantBinding<'a> {
+    name: &'a str,
+    value: ConstantValue<'a>,
+}
+
+struct ConstantEvaluator<'a> {
+    world: &'a World,
+    bindings: Vec<ConstantBinding<'a>>,
+}
+
+impl<'a> ConstantEvaluator<'a> {
+    fn new(world: &'a World) -> Self {
+        Self {
+            world,
+            bindings: Vec::new(),
+        }
+    }
+
+    fn resolve(
+        &mut self,
+        mut value: ConstantValue<'a>,
+        mut depth: usize,
+    ) -> Option<ConstantValue<'a>> {
+        loop {
+            if depth > MAX_CONST_DEPTH {
+                return None;
+            }
+            depth += 1;
+            value = match &value.expr.kind {
+                ExprKind::Name(name) => {
+                    let mut scope = value.binding;
+                    loop {
+                        let binding = self.bindings.get(scope?)?;
+                        if binding.name == name {
+                            break binding.value;
                         }
-                        walk(&mut value, &mut |e| {
-                            if let ExprKind::Name(n) = &e.kind
-                                && let Some(v) = env.get(n)
-                            {
-                                *e = v.clone();
-                            }
-                        });
-                        env.insert(n.clone(), value);
+                        scope = binding.value.binding;
                     }
-                    _ => return Ok(false),
                 }
-            }
-            match tail {
-                Some(t) => encode(world, t, layout, out, at, &env, depth + 1),
-                None => Ok(false),
-            }
-        }
-        ExprKind::Name(n) => match env.get(n) {
-            Some(v) => encode(world, v, layout, out, at, env, depth + 1),
-            None => Ok(false),
-        },
-        ExprKind::Call { callee, args, .. } if args.is_empty() => match &callee.kind {
-            ExprKind::Name(n) if is_const_function(n) || table_function(n).is_some() => match world
-                .functions
-                .get(&table_function(n).unwrap_or_else(|| n.clone()))
-            {
-                Some(Function { body: Some(b), .. }) => {
-                    encode(world, b, layout, out, at, &BTreeMap::new(), depth + 1)
+                ExprKind::Block { statements, tail } => {
+                    for stmt in statements {
+                        let Statement::Let {
+                            pat:
+                                Pattern {
+                                    kind: PatternKind::Bind(name),
+                                    ..
+                                },
+                            value: initializer,
+                            ..
+                        } = stmt
+                        else {
+                            return None;
+                        };
+                        let index = self.bindings.len();
+                        self.bindings.push(ConstantBinding {
+                            name,
+                            value: value.child(initializer),
+                        });
+                        value.binding = Some(index);
+                    }
+                    value.child(tail.as_deref()?)
                 }
-                _ => Ok(false),
-            },
-            _ => Ok(false),
-        },
-        ExprKind::Tuple(es) => {
-            let LayoutKind::Product(fields) = &layout.kind else {
-                return Ok(false);
+                ExprKind::Call { callee, args, .. } if args.is_empty() => {
+                    let ExprKind::Name(name) = &callee.kind else {
+                        return None;
+                    };
+                    let name = name.strip_prefix(TABLE_PREFIX).unwrap_or(name);
+                    if !is_const_function(name) {
+                        return None;
+                    }
+                    ConstantValue::new(self.world.functions.get(name)?.body.as_ref()?)
+                }
+                ExprKind::Field(base, field) => {
+                    let base = self.resolve(value.child(base), depth)?;
+                    let ExprKind::Struct { fields, .. } = &base.expr.kind else {
+                        return None;
+                    };
+                    base.child(&fields.iter().find(|(name, _)| name == field)?.1)
+                }
+                ExprKind::Index(base, index) => {
+                    let index = self.resolve(value.child(index), depth)?;
+                    let ExprKind::Literal(Literal::Int(index)) = index.expr.kind else {
+                        return None;
+                    };
+                    let base = self.resolve(value.child(base), depth)?;
+                    let ExprKind::Tuple(entries) = &base.expr.kind else {
+                        return None;
+                    };
+                    base.child(entries.get(usize::try_from(index).ok()?)?)
+                }
+                _ => return Some(value),
             };
-            if fields.len() != es.len() || !matches!(layout.ty, Type::Tuple(_)) {
-                return Ok(false);
-            }
-            for (f, e) in fields.iter().zip(es) {
-                if !encode(
-                    world,
-                    e,
-                    &f.layout,
-                    out,
-                    at + f.offset as usize,
-                    env,
-                    depth + 1,
-                )? {
-                    return Ok(false);
-                }
-            }
-            Ok(true)
         }
-        ExprKind::Struct { fields: values, .. } => {
-            let LayoutKind::Product(fields) = &layout.kind else {
-                return Ok(false);
-            };
-            if fields.len() != values.len() {
-                return Ok(false);
-            }
-            for f in fields {
-                let Some((_, e)) = values.iter().find(|(n, _)| *n == f.name) else {
+    }
+
+    fn encode(
+        &mut self,
+        value: ConstantValue<'a>,
+        layout: &Layout,
+        out: &mut [u8],
+        at: usize,
+        depth: usize,
+    ) -> Result<bool, String> {
+        let Some(value) = self.resolve(value, depth) else {
+            return Ok(false);
+        };
+        match &value.expr.kind {
+            ExprKind::Tuple(es) => {
+                let LayoutKind::Product(fields) = &layout.kind else {
                     return Ok(false);
                 };
-                if !encode(
-                    world,
-                    e,
-                    &f.layout,
-                    out,
-                    at + f.offset as usize,
-                    env,
-                    depth + 1,
-                )? {
+                if fields.len() != es.len() || !matches!(layout.ty, Type::Tuple(_)) {
                     return Ok(false);
                 }
+                for (f, e) in fields.iter().zip(es) {
+                    if !self.encode(
+                        value.child(e),
+                        &f.layout,
+                        out,
+                        at + f.offset as usize,
+                        depth + 1,
+                    )? {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
             }
-            Ok(true)
+            ExprKind::Struct { fields: values, .. } => {
+                let LayoutKind::Product(fields) = &layout.kind else {
+                    return Ok(false);
+                };
+                if fields.len() != values.len() {
+                    return Ok(false);
+                }
+                for f in fields {
+                    let Some((_, e)) = values.iter().find(|(n, _)| *n == f.name) else {
+                        return Ok(false);
+                    };
+                    if !self.encode(
+                        value.child(e),
+                        &f.layout,
+                        out,
+                        at + f.offset as usize,
+                        depth + 1,
+                    )? {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            }
+            ExprKind::Literal(_) | ExprKind::Unary(..) => {
+                let Some(w) = scalar_word(value.expr, &layout.ty) else {
+                    return Ok(false);
+                };
+                out[at..at + 8].copy_from_slice(&w.to_ne_bytes());
+                Ok(true)
+            }
+            _ => Ok(false),
         }
-        ExprKind::Literal(_) | ExprKind::Unary(..) => {
-            let Some(w) = scalar_word(e, &layout.ty) else {
-                return Ok(false);
-            };
-            word(out, w);
-            Ok(true)
-        }
-        _ => Ok(false),
     }
 }
 

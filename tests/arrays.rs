@@ -292,6 +292,34 @@ fn main() -> u64 {
 }
 
 #[test]
+fn native_constant_projections_encode_values_before_codegen() {
+    let source = r#"
+copy struct Board { row: [u64; 2] }
+const RESULT: [u64; 2] = {
+    let row = ORIGINAL.row;
+    let first = { let value = row[1]; value };
+    [first, SECOND]
+};
+const SECOND: u64 = ORIGINAL.row[0];
+const ORIGINAL: Board = Board { row: [41, 1] };
+fn main() -> u64 {
+    let mut local = RESULT;
+    local[0] = 0;
+    if local[0] == 0 { RESULT[0] +% RESULT[1] } else { 0 }
+}
+"#;
+    let world = accepted(source).world;
+    let result = &world.functions["const$RESULT"];
+    assert_eq!(
+        vesper::arrays::constant_bytes(&world, result).unwrap(),
+        Some([1u64.to_ne_bytes(), 41u64.to_ne_bytes()].concat())
+    );
+    let scalar = world.functions["const$SECOND"].body.as_ref().unwrap();
+    assert!(matches!(scalar.kind, ExprKind::Literal(Literal::Int(41))));
+    differential("constant-projections", source, 42);
+}
+
+#[test]
 fn native_constant_tables_share_storage_and_keep_mutable_copies() {
     use object::{Object, ObjectSection};
 
