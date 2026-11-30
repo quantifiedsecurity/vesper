@@ -1011,7 +1011,7 @@ const WASM_REGION_EVALUATOR_CASES: &[(&str, Option<&str>)] = &[
     ("tests/fixtures/verified_codegen/syntax_pages.ves", None),
 ];
 
-fn check_wasm_region_execution(
+fn check_wasm_execution(
     default: &Path,
     input: &Path,
     result: &WasmRun,
@@ -1025,18 +1025,16 @@ fn check_wasm_region_execution(
         .output()
         .unwrap();
     let wasmtime = std::env::var_os("WASMTIME_BIN").unwrap_or_else(|| "wasmtime".into());
-    let bytes = result
-        .written
-        .as_ref()
-        .expect("region component was not written");
+    let bytes = result.written.as_ref().expect("component was not written");
     std::fs::write(&result.out, bytes).unwrap();
     let run = Command::new(wasmtime)
         .args(["run", "--invoke", "main()"])
         .arg(&result.out)
         .output();
     std::fs::remove_file(&result.out).unwrap();
-    let run =
-        run.expect("Wasmtime is required for region parity. Set WASMTIME_BIN or add it to PATH.");
+    let run = run.expect(
+        "Wasmtime is required for Wasm execution parity. Set WASMTIME_BIN or add it to PATH.",
+    );
     if let Some(fault) = fault {
         let diagnostic = String::from_utf8_lossy(&evaluator.stderr);
         assert!(
@@ -1079,8 +1077,8 @@ fn check_wasm_region_execution(
 /// - against the default compiler, the allowed differences are the two the
 ///   wasm swap already has: programs the port lowers and Rust refuses
 ///   (loops, wide integers; tests/self_host_wasm_backend.rs runs them) and
-///   the optimizer's accepted equal-cost ties. Selected region components
-///   also check execution against the Rust evaluator.
+///   the optimizer's accepted equal-cost ties. Selected region and string
+///   components also check execution against the Rust evaluator.
 #[test]
 fn wasm_build_matches_the_rust_pass() {
     let root = repository();
@@ -1125,7 +1123,7 @@ fn wasm_build_matches_the_rust_pass() {
         files.push(path);
     }
     let (mut runs, mut built, mut in_vesper, mut extensions, mut ties) = (0, 0, 0, 0, 0);
-    let mut region_runs = 0;
+    let mut evaluator_runs = 0;
     let (mut rust_time, mut vesper_time) = (Duration::ZERO, Duration::ZERO);
     let mut mismatches = vec![];
     for (i, input) in files.iter().enumerate() {
@@ -1205,11 +1203,15 @@ fn wasm_build_matches_the_rust_pass() {
                 .iter()
                 .find(|&&(path, _)| path == relative)
             {
-                check_wasm_region_execution(&default, input, &v, fault, &tag);
-                region_runs += 1;
+                check_wasm_execution(&default, input, &v, fault, &tag);
+                evaluator_runs += 1;
                 if diff == ["component bytes"] {
                     continue;
                 }
+            }
+            if relative == "tests/fixtures/strings/text.ves" {
+                check_wasm_execution(&default, input, &v, None, &tag);
+                evaluator_runs += 1;
             }
             if diff.is_empty() {
                 continue;
@@ -1238,7 +1240,7 @@ fn wasm_build_matches_the_rust_pass() {
     let _ = std::fs::remove_dir_all(&scratch);
     eprintln!(
         "wasm build differential: {} programs, {runs} runs, {built} components, {in_vesper} built in the Vesper driver; \
-         vs default: {extensions} port extensions, {ties} optimizer ties, {region_runs} region executions checked against the evaluator; \
+         vs default: {extensions} port extensions, {ties} optimizer ties, {evaluator_runs} executions checked against the evaluator; \
          Rust pass {:.2} s, Vesper driver {:.2} s ({:.3}x); {} differ",
         files.len(),
         rust_time.as_secs_f64(),
