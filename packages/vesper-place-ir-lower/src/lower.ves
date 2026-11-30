@@ -30,7 +30,7 @@ use @vesper/check-data::input::{Ctx, ctx_new};
 use @vesper/place-ir::{BlockRow, FnRow, InstRow, PoolRow, Program, program_new};
 use self::ast::{
     Ast, Ex, FnR, Gn, Pm, Pt, ast_empty, handler_parameters, handler_return_input, hd_body_ty,
-    hd_out_ty
+    hd_out_ty, CALL_ARG_VALUE_OFFSET
 };
 use self::ops::{
     SeqRes, TiledRes, VecRes, is_seq_type, is_slice_type, resolve_seq_call,
@@ -137,6 +137,8 @@ pub struct L {
     ast: Ast,
     program: Program,
     verification_matches: bool,
+    // Qualified operation, checked result type, and argument to its continuation.
+    scalar_resume: Option[(u32, u32, u64)],
     // Symbols the rules compare against.
     and_sym: u32,
     or_sym: u32,
@@ -227,6 +229,7 @@ pub fn l_new(sink ctx: Ctx, sink ast: Ast) -> L {
     let empty_path = program.add_path(in empty);
     L {
         verification_matches: false,
+        scalar_resume: Option::None,
         and_sym: intern(inout ctx, "&&"),
         or_sym: intern(inout ctx, "||"),
         div_sym: intern(inout ctx, "/"),
@@ -941,10 +944,33 @@ fn put_args(inout l: L, in args: ChunkSeq[Arg]) {
 pub fn expr(inout l: L, id: u64) -> u32 {
     let ex = l.ast.ex(id);
     let kind = ex.kind;
+    if let Option::Some(_) = l.scalar_resume {
+        if kind == X_CLOSURE
+            || kind == X_HANDLE
+            || kind == X_RETURN
+            || kind == X_TRY
+            || kind == X_ASSIGN
+            || kind == X_LOOP
+            || kind == X_FOR
+            || kind == X_BREAK
+            || kind == X_CONTINUE
+        {
+            l.skip = true;
+            return unit(inout l, ex.s0, ex.s1);
+        }
+    }
     if kind == X_CLOSURE {
         return closure(inout l, ex);
     }
     if kind == X_HANDLE {
+        if l.verification_matches {
+            if let Option::Some(resume) = scalar_resume(in l, ex) {
+                l.scalar_resume = Option::Some(resume);
+                let result = expr(inout l, l.ast.handler(ex.a).body);
+                l.scalar_resume = Option::None;
+                return result;
+            }
+        }
         return handler(inout l, ex);
     }
     if kind == X_FOREIGN {
@@ -1906,6 +1932,19 @@ fn lower_vector_call(inout l: L, ex: Ex, vector_res: VecRes) -> u32 {
 fn call(inout l: L, ex: Ex) -> u32 {
     let callee = l.ast.ex(ex.a);
     let local_alias = callee.kind == X_NAME && has_alias(in l, n32(callee.a));
+    if let Option::Some((operation, ty, bits)) = l.scalar_resume {
+        if callee.kind == X_NAME
+            && n32(callee.a) == operation
+            && !local_alias
+            && ex.n == 0
+            && ex.m == 0
+            && !is_fn(in l, operation)
+        {
+            let ops_start = l.operands.len();
+            put_literal(inout l, Lit::Int, bits, 0);
+            return emit_at(inout l, Op::Const, ops_start, ex.s0, ex.s1, ty);
+        }
+    }
     let seq_res = resolve_seq_call(inout l.ctx, in l.ast, ex, callee, local_alias);
     if seq_res.matched {
         return lower_seq_call(inout l, ex, callee.a, seq_res);
@@ -3195,6 +3234,67 @@ fn closure(inout l: L, ex: Ex) -> u32 {
     emit(inout l, Op::Closure, ops_start, ex.s0, ex.s1)
 }
 
+// An identity return clause and a direct tail call to the sole linear
+// continuation turn each handled operation into the scalar passed to resume.
+fn scalar_resume(in l: L, ex: Ex) -> Option[(u32, u32, u64)] {
+    let h = l.ast.handler(ex.a);
+    let effect_index = l.ast.effect_index(h.eff_name);
+    if h.label != 0
+        || h.has_state
+        || h.move_count != 0
+        || h.arg_ty_count != 0
+        || h.op_count != 1
+        || effect_index == NONE64
+    {
+        return Option::None;
+    }
+    let effect = l.ast.effect_decl(effect_index);
+    if !effect.linear || effect.generic_count != 0 || effect.op_count != 1 {
+        return Option::None;
+    }
+    let op = l.ast.eop(effect.op_start);
+    if op.param_count != 0 || !is_named(in l, op.result, l.ctx.world.k.u64_) {
+        return Option::None;
+    }
+    let ret = l.ast.clause(h.return_clause);
+    let clause = l.ast.clause(inc(h.return_clause));
+    if ret.pattern_count != 1 || clause.pattern_count != 1 || clause.name != op.name {
+        return Option::None;
+    }
+    let binder = l.ast.pt(l.ast.x(ret.pattern_start));
+    let returned = l.ast.ex(ret.body);
+    let continuation = l.ast.pt(l.ast.x(clause.pattern_start));
+    let resume = l.ast.ex(clause.body);
+    if binder.kind != Pat::Bind
+        || returned.kind != X_NAME
+        || binder.a != returned.a
+        || continuation.kind != Pat::Bind
+        || resume.kind != X_CALL
+        || resume.n != 1
+        || resume.m != 0
+    {
+        return Option::None;
+    }
+    let callee = l.ast.ex(resume.a);
+    if callee.kind != X_NAME || callee.a != continuation.a {
+        return Option::None;
+    }
+    let mut argument = l.ast.ex(l.ast.x(add(resume.b, CALL_ARG_VALUE_OFFSET)));
+    if argument.kind == X_UNARY && l.ctx.names.spells(n32(argument.a), in "widen_u64".as_bytes()) {
+        argument = l.ast.ex(argument.b);
+    }
+    if argument.kind != X_LITERAL
+        || (argument.a != Lit::Int && argument.a != Lit::WideInt)
+        || argument.c != 0
+    {
+        return Option::None;
+    }
+    let mut qualified = ChunkSeq::new[u8]();
+    path_text(in l, effect.name, op.name, inout qualified);
+    let operation = l.ctx.names.lookup(in qualified.as_slice());
+    Option::Some((operation, op.result, argument.b))
+}
+
 fn handler(inout l: L, ex: Ex) -> u32 {
     prepare_handler(inout l, ex);
     let handler_row = l.ast.handler(ex.a);
@@ -3307,6 +3407,7 @@ fn dummy_low() -> L {
     let program = program_new();
     L {
         verification_matches: false,
+        scalar_resume: Option::None,
         and_sym: 0,
         or_sym: 0,
         div_sym: 0,
@@ -3378,6 +3479,7 @@ fn rebuild_low(
 ) -> (L, u64) {
     let L {
         verification_matches,
+        scalar_resume,
         and_sym,
         or_sym,
         div_sym,
@@ -3452,6 +3554,7 @@ fn rebuild_low(
     }
     let r#out = L {
         verification_matches: verification_matches,
+        scalar_resume: scalar_resume,
         and_sym: and_sym,
         or_sym: or_sym,
         div_sym: div_sym,
