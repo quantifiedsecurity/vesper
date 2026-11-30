@@ -22,6 +22,10 @@ const PARAMETER_HEADER: Str = "header";
 const PARAMETER_PATH: Str = "path";
 const PARAMETER_COOKIE: Str = "cookie";
 const JSON_TRUE: Str = "true";
+const OPEN_BRACE: u8 = 123;
+const CLOSE_BRACE: u8 = 125;
+const JSON_QUOTE: u8 = 34;
+const JSON_QUOTE_PAIR_BYTES: u64 = 2;
 
 pub copy enum StatusPattern {
     Exact(u64),
@@ -311,6 +315,118 @@ pub fn merged_operation_parameters(
         }
     }
     Option::Some(result)
+}
+
+// Validate the path template against merged path parameters. Operation must
+// come from `operations`; this does not validate parameter schemas or the
+// remaining URI template syntax.
+pub fn path_parameters_match(
+    in input: Slice[u8],
+    operation: Operation,
+    budget: JsonBudget,
+    max_parameters: u64
+) -> bool {
+    let path = operation.path;
+    if path.start >= path.end
+        || path.end > input.len()
+        || wrapping_sub(path.end, path.start) < JSON_QUOTE_PAIR_BYTES
+        || input.try_get(path.start) != Option::Some(JSON_QUOTE)
+        || input.try_get(wrapping_sub(path.end, 1)) != Option::Some(JSON_QUOTE)
+    {
+        return false;
+    }
+    let parameters = match merged_operation_parameters(
+        in input,
+        operation,
+        budget,
+        max_parameters
+    ) {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    let start = wrapping_add(path.start, 1);
+    let end = wrapping_sub(path.end, 1);
+    let mut decoded = ChunkSeq::new[u8]();
+    decoded.resize(wrapping_sub(end, start), 0);
+    let written = string_decode(in input[start..end], inout decoded[0..decoded.len()]);
+    decoded.truncate(written);
+    let mut matched = ChunkSeq::new[bool]();
+    matched.resize(parameters.len(), false);
+    let mut cursor: u64 = 0;
+    loop {
+        if cursor >= decoded.len() {
+            break;
+        }
+        let byte = match decoded.try_get(cursor) {
+            Option::Some(value) => value,
+            Option::None => return false
+        };
+        if byte == CLOSE_BRACE {
+            return false;
+        }
+        if byte != OPEN_BRACE {
+            cursor = wrapping_add(cursor, 1);
+            continue;
+        }
+        let first = wrapping_add(cursor, 1);
+        cursor = first;
+        loop {
+            if cursor >= decoded.len() {
+                return false;
+            }
+            let current = match decoded.try_get(cursor) {
+                Option::Some(value) => value,
+                Option::None => return false
+            };
+            if current == OPEN_BRACE {
+                return false;
+            }
+            if current == CLOSE_BRACE {
+                break;
+            }
+            cursor = wrapping_add(cursor, 1);
+        }
+        if first == cursor {
+            return false;
+        }
+        let mut found = false;
+        for index in 0..parameters.len() {
+            let parameter = match parameters.try_get(index) {
+                Option::Some(value) => value,
+                Option::None => return false
+            };
+            if parameter.location == ParameterLocation::Path
+                && string_equals(
+                    in input[
+                        wrapping_add(parameter.name.start, 1)..wrapping_sub(parameter.name.end, 1)
+                    ],
+                    in decoded[first..cursor]
+                )
+            {
+                if !matched.try_set(index, true) {
+                    return false;
+                }
+                found = true;
+                break;
+            }
+        }
+        if !found {
+            return false;
+        }
+        cursor = wrapping_add(cursor, 1);
+    }
+    for index in 0..parameters.len() {
+        let parameter = match parameters.try_get(index) {
+            Option::Some(value) => value,
+            Option::None => return false
+        };
+        if parameter.location == ParameterLocation::Path
+            && matched.try_get(index) != Option::Some(true)
+        {
+            return false;
+        }
+    }
+    true
 }
 
 fn method(in text: Slice[u8]) -> Option[HttpMethod] {
@@ -778,6 +894,35 @@ pub fn operations(
 }
 
 test {
+    fn path_valid(in input: Slice[u8]) -> bool {
+        let ops = match operations(in input, budget(), 1, 2, 1) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let op = match ops.try_get(0) {
+            Option::Some(value) => value,
+            Option::None => return false
+        };
+        path_parameters_match(in input, op, budget(), 2)
+    }
+
+    fn test_path_template_matches_merged_parameters() -> bool {
+        let good = "{\"openapi\":\"3.1.0\",\"paths\":{\"/a/\\u007bid}\":{\"parameters\":[{\"name\":\"\\u0069d\",\"in\":\"path\",\"required\":true,\"schema\":{}}],\"get\":{\"operationId\":\"read\",\"responses\":{\"200\":{}}}}}}";
+        let extra = "{\"openapi\":\"3.1.0\",\"paths\":{\"/a\":{\"get\":{\"operationId\":\"read\",\"parameters\":[{\"name\":\"id\",\"in\":\"path\",\"required\":true,\"schema\":{}}],\"responses\":{\"200\":{}}}}}}";
+        let missing = "{\"openapi\":\"3.1.0\",\"paths\":{\"/a/{id}\":{\"get\":{\"operationId\":\"read\",\"responses\":{\"200\":{}}}}}}";
+        path_valid(in good.as_bytes())
+            && !path_valid(in extra.as_bytes())
+            && !path_valid(in missing.as_bytes())
+    }
+
+    fn test_path_template_rejects_invalid_braces() -> bool {
+        let empty = "{\"openapi\":\"3.1.0\",\"paths\":{\"/a/{}\":{\"get\":{\"operationId\":\"read\",\"responses\":{\"200\":{}}}}}}";
+        let dangling = "{\"openapi\":\"3.1.0\",\"paths\":{\"/a/id}\":{\"get\":{\"operationId\":\"read\",\"responses\":{\"200\":{}}}}}}";
+        let nested = "{\"openapi\":\"3.1.0\",\"paths\":{\"/a/{{id}}\":{\"get\":{\"operationId\":\"read\",\"responses\":{\"200\":{}}}}}}";
+        !path_valid(in empty.as_bytes())
+            && !path_valid(in dangling.as_bytes())
+            && !path_valid(in nested.as_bytes())
+    }
     fn test_merges_path_and_operation_parameters() -> bool {
         let input = "{\"openapi\":\"3.1.0\",\"paths\":{\"/x/{id}\":{\"parameters\":[{\"name\":\"id\",\"in\":\"path\",\"required\":true,\"schema\":{\"type\":\"string\"}},{\"name\":\"n\",\"in\":\"query\",\"schema\":false}],\"get\":{\"operationId\":\"read\",\"parameters\":[{\"name\":\"\\u006e\",\"in\":\"query\",\"required\":true,\"schema\":true},{\"name\":\"n\",\"in\":\"header\",\"schema\":{}}],\"responses\":{\"200\":{}}}}}}";
         let ops = match operations(in input.as_bytes(), budget(), 1, 2, 1) {
