@@ -1,5 +1,8 @@
 use self::proto_cycles::{MessageReference, box_recursive_fields};
-use self::proto_descriptor_graph::{DescriptorGraph, DescriptorLimits, read_descriptor_graph};
+use self::proto_descriptor_graph::{
+    DescriptorField, DescriptorGraph, DescriptorLimits, DescriptorTypeCode, read_descriptor_fields,
+    read_descriptor_graph
+};
 
 pub copy enum MessageStorage {
     InlineMessage,
@@ -11,6 +14,71 @@ pub struct DescriptorLayout {
     pub graph: DescriptorGraph,
     // Storage decisions are indexed by graph.references in descriptor order.
     pub storage: ChunkSeq[MessageStorage],
+}
+
+pub copy struct MessageFieldLayout {
+    pub target: u32,
+    pub storage: MessageStorage,
+}
+
+pub copy struct RecordFieldLayout {
+    pub field: DescriptorField,
+    pub message: Option[MessageFieldLayout],
+}
+
+pub struct DescriptorRecordLayout {
+    pub graph: DescriptorGraph,
+    pub fields: ChunkSeq[RecordFieldLayout],
+}
+
+// Join the message storage decisions with the full named field list. Both
+// projections traverse the same descriptors in order, so no name lookup or
+// per-field search is needed here.
+pub fn plan_descriptor_records(
+    in descriptors: Slice[u8],
+    descriptor_limits: DescriptorLimits,
+    max_fields: u64,
+    max_cycle_work: u64
+) -> Option[DescriptorRecordLayout] {
+    let layout = match plan_descriptor_layout(in descriptors, descriptor_limits, max_cycle_work) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    let fields = match read_descriptor_fields(
+        in descriptors,
+        in layout.graph,
+        descriptor_limits,
+        max_fields
+    ) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    let mut result = ChunkSeq::new[RecordFieldLayout]();
+    let mut reference_index: u64 = 0;
+    for field in fields.as_slice() {
+        let message = if field.kind == DescriptorTypeCode::Message {
+            let reference = match layout.graph.references.try_get(reference_index) {
+                Option::Some(value) => value,
+                Option::None => return Option::None,
+            };
+            let storage = match layout.storage.try_get(reference_index) {
+                Option::Some(value) => value,
+                Option::None => return Option::None,
+            };
+            if reference.parent != field.parent || reference.field_number != field.number {
+                return Option::None;
+            }
+            reference_index = wrapping_add(reference_index, 1);
+            Option::Some(MessageFieldLayout { target: reference.child, storage: storage })
+        } else {
+            Option::None
+        };
+        result.push(RecordFieldLayout { field: field, message: message });
+    }
+    if reference_index != layout.graph.references.len() {
+        return Option::None;
+    }
+    Option::Some(DescriptorRecordLayout { graph: layout.graph, fields: result })
 }
 
 // Repeated fields already store their elements indirectly, so only singular
@@ -69,6 +137,40 @@ test {
             max_name_bytes: 64,
             max_name_lookups: 8,
         }
+    }
+
+    fn field_matches(
+        in plan: DescriptorRecordLayout,
+        in data: Slice[u8],
+        index: u64,
+        in name: Slice[u8],
+        target: Option[MessageFieldLayout]
+    ) -> bool {
+        let item = match plan.fields.try_get(index) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        data[item.field.name.start..item.field.name.end].eq(in name) && item.message == target
+    }
+
+    fn test_record_layout_aligns_interleaved_scalar_and_message_fields() -> bool {
+        let fixture = "\x0a\x55\x22\x3a\x0a\x01\x41\x12\x0c\x0a\x04\x66\x6c\x61\x67\x18\x01\x20\x01\x28\x08\x12\x11\x0a\x05\x63\x68\x69\x6c\x64\x18\x02\x20\x01\x28\x0b\x32\x02\x2e\x42\x12\x14\x0a\x08\x73\x69\x62\x6c\x69\x6e\x67\x73\x18\x03\x20\x03\x28\x0b\x32\x02\x2e\x41\x22\x17\x0a\x01\x42\x12\x12\x0a\x06\x70\x61\x72\x65\x6e\x74\x18\x01\x20\x01\x28\x0b\x32\x02\x2e\x41";
+        let data = fixture.as_bytes();
+        let plan = match plan_descriptor_records(in data, limits(), 4, 5) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let child = MessageFieldLayout { target: 1, storage: MessageStorage::InlineMessage };
+        let siblings = MessageFieldLayout { target: 0, storage: MessageStorage::RepeatedMessage };
+        let parent = MessageFieldLayout { target: 0, storage: MessageStorage::BoxedMessage };
+        plan.graph.messages.len() == 2
+            && plan.fields.len() == 4
+            && field_matches(in plan, in data, 0, in "flag".as_bytes(), Option::None)
+            && field_matches(in plan, in data, 1, in "child".as_bytes(), Option::Some(child))
+            && field_matches(in plan, in data, 2, in "siblings".as_bytes(), Option::Some(siblings))
+            && field_matches(in plan, in data, 3, in "parent".as_bytes(), Option::Some(parent))
+            && plan_descriptor_records(in data, limits(), 3, 5) == Option::None
+            && plan_descriptor_records(in data, limits(), 4, 4) == Option::None
     }
 
     fn test_layout_boxes_nested_cycle_in_descriptor_order() -> bool {
