@@ -14,18 +14,16 @@ on:
       - 'crates/vesper-aura-gtk/**'
       - 'crates/vesper-aura/**'
       - 'crates/vesper-pulse/**'
+      - 'crates/vesper-bench-pmu/vesper/**'
+      - 'packages/vesper-anvil/**'
+      - 'packages/vesper-lsp/**'
+      - 'packages/vesper-std/**'
       - '.github/workflows/aura-gtk.yml'
+      - '.aspect/anvil.axl'
       - 'Cargo.toml'
       - 'Cargo.lock'
   pull_request:
-    # Cargo.toml/Cargo.lock are left out here on purpose (#1321): nearly every
-    # PR touches the lock file, and these integration lanes then queued behind
-    # the account's job limit. Pushes to main still run on those changes.
-    paths:
-      - 'crates/vesper-aura-gtk/**'
-      - 'crates/vesper-aura/**'
-      - 'crates/vesper-pulse/**'
-      - '.github/workflows/aura-gtk.yml'
+    paths-ignore: ['Cargo.lock']
 
 concurrency:
   group: aura-gtk-${{ github.ref }}
@@ -79,22 +77,60 @@ jobs:
           number: ${{ github.event.pull_request.number }}
           base-ref: ${{ github.event.pull_request.base.ref }}
           head-sha: ${{ github.event.pull_request.head.sha }}
+      - name: Capture pull-request changes
+        if: github.event_name == 'pull_request'
+        working-directory: .gate
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          INTEROP_CHANGED_PATHS: ${{ runner.temp }}/interop-changes.json
+        run: aspect ci interop-changes
       - uses: actions/checkout@v4
-      - run: sudo apt-get update
-      - name: Install GTK 4, Xvfb and at-spi2-core
-        run: sudo apt-get install -y --no-install-recommends libgtk-4-dev xvfb xauth dbus-x11 dbus-daemon at-spi2-core
-      - run: pkg-config --modversion gtk4
-      - run: dpkg-query -W at-spi2-core
+      - uses: ./.github/actions/aspect
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
+      - name: Select affected interoperability lane
+        id: route
+        if: github.event_name == 'pull_request'
+        env:
+          INTEROP_CHANGED_PATHS: ${{ runner.temp }}/interop-changes.json
+        run: aspect ci interop-affected -- gtk4_headless
+      - name: Update apt package indexes
+        if: github.event_name != 'pull_request' || steps.route.outputs.selected == 'true'
+        run: sudo apt-get update
+      - name: Install GTK 4, Xvfb and at-spi2-core
+        if: github.event_name != 'pull_request' || steps.route.outputs.selected == 'true'
+        run: sudo apt-get install -y --no-install-recommends libgtk-4-dev xvfb xauth dbus-x11 dbus-daemon at-spi2-core
+      - name: Report installed GTK version
+        if: github.event_name != 'pull_request' || steps.route.outputs.selected == 'true'
+        run: pkg-config --modversion gtk4
+      - name: Report installed AT-SPI version
+        if: github.event_name != 'pull_request' || steps.route.outputs.selected == 'true'
+        run: dpkg-query -W at-spi2-core
       - uses: Swatinem/rust-cache@v2
+        if: github.event_name != 'pull_request' || steps.route.outputs.selected == 'true'
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - run: cargo fmt -p vesper-aura-gtk -- --check
-      - run: cargo clippy -p vesper-aura-gtk --features gtk --locked --all-targets -- -D warnings
+      - name: Check formatting
+        if: github.event_name != 'pull_request' || steps.route.outputs.selected == 'true'
+        run: cargo fmt -p vesper-aura-gtk -- --check
+      - name: Run Clippy
+        if: github.event_name != 'pull_request' || steps.route.outputs.selected == 'true'
+        run: cargo clippy -p vesper-aura-gtk --features gtk --locked --all-targets -- -D warnings
       - name: Test against GTK 4 under Xvfb with AT-SPI
+        if: github.event_name != 'pull_request' || steps.route.outputs.selected == 'true'
         run: dbus-run-session -- xvfb-run -a --server-args="-screen 0 1280x800x24" cargo test -p vesper-aura-gtk --features gtk --locked
+      - name: Run Vesper Anvil GTK activation and rendering
+        if: github.event_name != 'pull_request' || steps.route.outputs.selected == 'true'
+        run: dbus-run-session -- xvfb-run -a --server-args="-screen 0 1280x800x24" aspect ci test-gtk-anvil -- --junit-dir "${{ runner.temp }}/gtk-anvil"
+      - name: Upload the Vesper Anvil GTK report
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: gtk-anvil
+          path: ${{ runner.temp }}/gtk-anvil/
+          if-no-files-found: ignore
       - name: Upload screenshots that missed their goldens
         if: failure()
         uses: actions/upload-artifact@v4

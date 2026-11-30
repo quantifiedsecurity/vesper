@@ -1,0 +1,231 @@
+"""Route existing heavyweight interoperability tests after the merge gate."""
+
+load("./lib/process.axl", "capture", "command")
+
+_LANES = {
+    "kafka_kraft": struct(workflow = "flux-kafka", crates = ["vesper-flux"], hardware_setup = True),
+    "lavapipe_vulkan": struct(workflow = "ignis-vulkan", crates = ["vesper-ignis-vulkan", "vesper-ignis"], hardware_setup = True),
+    "gtk4_headless": struct(workflow = "aura-gtk", crates = ["vesper-aura-gtk"], hardware_setup = False),
+}
+_SHARED_FILES = [
+    "Cargo.toml",
+    "rust-toolchain",
+    "rust-toolchain.toml",
+    ".aspect/interop-ci.axl",
+    ".aspect/lib/process.axl",
+    ".aspect/merge-gate.axl",
+]
+_SHARED_DIRECTORIES = [".cargo/", ".github/actions/aspect/", ".github/actions/merge-gate/"]
+_ANVIL_DIRECTORIES = [
+    "crates/vesper-bench-pmu/vesper/",
+    "packages/vesper-anvil/",
+    "packages/vesper-lsp/",
+    "packages/vesper-std/",
+]
+_USAGE = "aspect ci interop-affected -- LANE [BASE HEAD]"
+
+def _relevant_paths(paths):
+    return [path for path in paths if path and path != "Cargo.lock"]
+
+def _shared_change(lane, paths):
+    workflow = ".github/workflows/" + lane.workflow + ".yml"
+    for path in paths:
+        if path in _SHARED_FILES or path == workflow or (lane.hardware_setup and path == ".aspect/hardware-ci.axl"):
+            return path
+        if any([path.startswith(directory) for directory in _SHARED_DIRECTORIES]):
+            return path
+        if lane.workflow in ["flux-kafka", "ignis-vulkan", "aura-gtk"] and (
+            path == ".aspect/anvil.axl" or any([path.startswith(directory) for directory in _ANVIL_DIRECTORIES])
+        ):
+            return path
+    return ""
+
+def _metadata(ctx, root):
+    cargo = ctx.std.process.which("cargo")
+    if cargo == None:
+        return None
+    result = command(ctx, cargo, [
+        "metadata", "--no-deps", "--locked", "--offline", "--format-version", "1",
+    ], root).stdout("piped").stderr("piped").spawn().wait_with_output()
+    if result.status.success:
+        return json.try_decode(result.stdout)
+    return None
+
+def _dependency_change(metadata, crate_names, paths):
+    # None means there was insufficient evidence to skip this lane.
+    # The empty string means every reachable package was checked.
+    if type(metadata) != "dict" or metadata.get("version") != 1:
+        return None
+    root = metadata.get("workspace_root")
+    entries = metadata.get("packages")
+    if type(root) != "string" or not root or type(entries) != "list":
+        return None
+    root = root.rstrip("/")
+    packages = {}
+    by_name = {}
+    for package in entries:
+        manifest = package.get("manifest_path", "")
+        name = package.get("name")
+        if not manifest.endswith("/Cargo.toml") or not name or name in by_name:
+            return None
+        directory = manifest.rpartition("/")[0]
+        packages[directory] = package
+        by_name[name] = directory
+    if any([name not in by_name for name in crate_names]):
+        return None
+    roots = {by_name[name]: True for name in crate_names}
+    pending = list(roots)
+    seen = dict(roots)
+    for index in range(len(packages)):
+        if index == len(pending):
+            break
+        directory = pending[index]
+        if directory == root:
+            return paths[0]
+        if not directory.startswith(root + "/"):
+            return None
+        relative = directory.removeprefix(root + "/")
+        for path in paths:
+            if path == relative or path.startswith(relative + "/"):
+                return path
+        for edge in packages[directory].get("dependencies", []):
+            # Cargo builds dev-dependencies for the suites' roots. A library
+            # pulled into one of those roots does not bring its own tests.
+            if edge.get("kind") == "dev" and directory not in roots:
+                continue
+            dependency = edge.get("path")
+            if dependency == None:
+                continue
+            if dependency not in packages:
+                return None
+            if dependency not in seen:
+                seen[dependency] = True
+                pending.append(dependency)
+    return ""
+
+def _changed(ctx, root, base, head):
+    refs = [capture(ctx, "git", ["rev-parse", "--verify", "--end-of-options", ref + "^{commit}"], root).strip()
+            for ref in [base, head]]
+    result = capture(ctx, "git", ["diff", "--name-only", "--no-renames", "-z", refs[0] + "..." + refs[1], "--"], root)
+    return _relevant_paths(result.split("\x00"))
+
+def _refs(ctx, argv):
+    if argv:
+        return argv
+    base = ctx.std.env.var("BASE_SHA")
+    head = ctx.std.env.var("HEAD_SHA")
+    if not base or not head:
+        ctx.std.process.exit(2, "Supply BASE and HEAD or set BASE_SHA and HEAD_SHA")
+    return [base, head]
+
+def _capture_changes(ctx):
+    output = ctx.std.env.var("INTEROP_CHANGED_PATHS")
+    if not output:
+        ctx.std.process.exit(2, "INTEROP_CHANGED_PATHS is required")
+    root = ctx.std.env.aspect_root_dir()
+    base, head = _refs(ctx, [])
+    ctx.std.fs.write(output, json.encode(_changed(ctx, root, base, head)) + "\n")
+    return 0
+
+interop_changes = task(
+    kind = "interop-changes",
+    group = ["ci"],
+    summary = "Capture interoperability change paths from the merge-gate checkout",
+    implementation = _capture_changes,
+)
+
+def _run(ctx):
+    argv = ctx.args.tool_args
+    if argv in [["--help"], ["-h"]]:
+        ctx.std.io.stdout.write(_USAGE + "\n")
+        return 0
+    if len(argv) not in [1, 3] or argv[0] not in _LANES:
+        ctx.std.process.exit(2, _USAGE)
+    root = ctx.std.env.aspect_root_dir()
+    captured = ctx.std.env.var("INTEROP_CHANGED_PATHS")
+    paths = []
+    if len(argv) == 1 and captured:
+        paths = _relevant_paths(json.decode(ctx.std.fs.read_to_string(captured)))
+    else:
+        base, head = _refs(ctx, argv[1:])
+        paths = _changed(ctx, root, base, head)
+    lane = _LANES[argv[0]]
+    reason = _shared_change(lane, paths)
+    if paths and not reason:
+        reason = _dependency_change(_metadata(ctx, root), lane.crates, paths)
+    selected = reason != ""
+    value = "true" if selected else "false"
+    if reason == None:
+        ctx.std.io.stdout.write(argv[0] + ": local Cargo graph unavailable, keeping lane eligible\n")
+    elif selected:
+        ctx.std.io.stdout.write(argv[0] + ": selected by " + json.encode(reason) + "\n")
+    else:
+        ctx.std.io.stdout.write(argv[0] + ": no affected local inputs\n")
+    output = ctx.std.env.var("GITHUB_OUTPUT")
+    if output and not ctx.std.fs.try_append(output, "selected=" + value + "\n"):
+        fail("Could not write interop selection to GITHUB_OUTPUT")
+    return 0
+
+interop_affected = task(
+    kind = "interop-affected",
+    group = ["ci"],
+    summary = "Select a heavyweight interoperability lane using local Cargo paths",
+    implementation = _run,
+    args = {"tool_args": args.trailing_var_args(description = _USAGE)},
+)
+
+def _metadata_fixture(path, name, dependencies):
+    return {"name": name, "manifest_path": "/workspace/" + path + "/Cargo.toml", "dependencies": dependencies}
+
+def _assert(expected, actual):
+    if actual != expected:
+        fail("Expected %s, got %s" % (json.encode(expected), json.encode(actual)))
+
+def _test(ctx):
+    metadata = {
+        "version": 1,
+        "workspace_root": "/workspace",
+        "packages": [
+            _metadata_fixture("crates/vesper-flux", "vesper-flux", [
+                {"name": "broker", "path": "/workspace/crates/broker"},
+                {"name": "runner", "path": "/workspace/crates/runner", "kind": "dev"},
+                {"name": "registry"},
+            ]),
+            _metadata_fixture("crates/broker", "broker", [
+                {"name": "codec", "path": "/workspace/crates/codec", "target": "cfg(target_os = \"linux\")", "kind": "build"},
+                {"name": "unused", "path": "/workspace/crates/unused", "kind": "dev"},
+            ]),
+            _metadata_fixture("crates/codec", "codec", []),
+            _metadata_fixture("crates/runner", "runner", []),
+        ],
+    }
+    kafka = _LANES["kafka_kraft"]
+    _assert([], _relevant_paths(["Cargo.lock", ""]))
+    _assert(["crates/codec/src/lib.rs"], _relevant_paths(["crates/codec/src/lib.rs", "Cargo.lock"]))
+    _assert("crates/codec/src/lib.rs", _dependency_change(metadata, kafka.crates, ["crates/codec/src/lib.rs"]))
+    _assert("crates/runner/src/lib.rs", _dependency_change(metadata, kafka.crates, ["crates/runner/src/lib.rs"]))
+    _assert("", _dependency_change(metadata, kafka.crates, ["crates/unused/src/lib.rs", "crates/codec-other/src/lib.rs"]))
+    _assert(None, _dependency_change(None, kafka.crates, ["docs/guide.md"]))
+    _assert(None, _dependency_change(metadata, _LANES["gtk4_headless"].crates, ["docs/guide.md"]))
+    metadata["packages"].pop()
+    _assert(None, _dependency_change(metadata, kafka.crates, ["docs/guide.md"]))
+
+    for lane in _LANES.values():
+        workflow = ".github/workflows/" + lane.workflow + ".yml"
+        _assert(workflow, _shared_change(lane, [workflow]))
+        _assert("Cargo.toml", _shared_change(lane, ["Cargo.toml"]))
+        _assert("", _shared_change(lane, ["docs/guide.md"]))
+    _assert(".aspect/hardware-ci.axl", _shared_change(kafka, [".aspect/hardware-ci.axl"]))
+    _assert("packages/vesper-anvil/blackbox/src/lib.ves", _shared_change(kafka, ["packages/vesper-anvil/blackbox/src/lib.ves"]))
+    _assert("packages/vesper-anvil/blackbox/src/lib.ves", _shared_change(_LANES["lavapipe_vulkan"], ["packages/vesper-anvil/blackbox/src/lib.ves"]))
+    _assert("packages/vesper-anvil/blackbox/src/lib.ves", _shared_change(_LANES["gtk4_headless"], ["packages/vesper-anvil/blackbox/src/lib.ves"]))
+    _assert("", _shared_change(_LANES["gtk4_headless"], [".aspect/hardware-ci.axl"]))
+    ctx.std.io.stdout.write("Verified heavyweight interoperability routing\n")
+    return 0
+
+interop_routing_tests = task(
+    kind = "interop-routing",
+    group = ["ci", "tests"],
+    summary = "Test affected-project routing for the heavyweight interoperability lanes",
+    implementation = _test,
+)

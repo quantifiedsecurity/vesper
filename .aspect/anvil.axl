@@ -10,7 +10,8 @@ _POD_RUNNER = _RUNNER + "/pod"
 _TCP_PROBE = _PACKAGE + "/containers/tcp-probe"
 _WATCHDOG = _PACKAGE + "/containers/watchdog"
 _MOCK = _PACKAGE + "/containers/tests/mock-podman"
-_USAGE = "aspect ci test-integration -- [--compiler COMPILER] [--junit-dir DIR] [--since REF] [--engines all|unit | --mutate [--mutate-dependency FILE] [--mutant-offset N] [--max-mutants N]] PROJECT..."
+_BAZEL_RULE = "tools/bazel/anvil_local_test.bzl"
+_USAGE = "aspect ci test-integration -- [--compiler COMPILER] [--junit-dir DIR] [--since REF] [--shard INDEX/COUNT] [--bazel] [--engines all|unit | --mutate [--mutate-dependency FILE] [--mutant-offset N] [--max-mutants N]] PROJECT..."
 _REGRESSION_USAGE = "aspect ci tests anvil -- [--compiler COMPILER] [--junit-dir DIR]"
 _STRICT = "--require-all-capabilities"
 _MANIFEST = "Loom.toml"
@@ -20,7 +21,9 @@ _FAILURE = 1
 _USAGE_ERROR = 2
 _CI_MEMORY_MIB = "18432"
 _MAX_MUTANTS = 2048
+_MAX_U32 = 4294967295
 _MAX_U64 = 18446744073709551615
+_KIB_PER_GIB = 1048576
 _PIN_BYTES = "hello"
 _PIN = "ghcr.io/org/service@sha256:2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
 _FIXTURE_PACKAGE = """[package]
@@ -115,22 +118,37 @@ def _options(ctx, usage, require_projects, integration_options = False):
         _require(len(values) >= 2 and values[1] and not values[1].startswith("-"), usage)
         since = values[1]
         values = values[2:]
+    shard = None
+    if integration_options and values and values[0] == "--shard":
+        _require(len(values) >= 2, usage)
+        parts = values[1].split("/")
+        _require(len(parts) == 2 and all([part.isdigit() for part in parts]), usage)
+        ordinal = int(parts[0])
+        count = int(parts[1])
+        _require(0 < ordinal and ordinal <= count and count <= _MAX_U64, usage)
+        shard = struct(ordinal = ordinal, count = count)
+        values = values[2:]
+    bazel = integration_options and bool(values) and values[0] == "--bazel"
+    if bazel:
+        values = values[1:]
     execution = []
     if integration_options:
         execution, values = _execution_flags(values, usage)
     _require(not any([item.startswith("-") for item in values]) and bool(values) == require_projects, usage)
-    return struct(compiler = compiler, junit_dir = junit_dir, since = since, execution = execution, projects = values)
+    return struct(compiler = compiler, junit_dir = junit_dir, since = since, shard = shard, bazel = bazel, execution = execution, projects = values)
 
 def _binary(ctx, name):
     return name + (".exe" if ctx.std.env.os() == "windows" else "")
+
+def _cargo_debug(ctx, root):
+    return root_path(root, ctx.std.env.var("CARGO_TARGET_DIR") or "target") + "/debug"
 
 def _compiler(ctx, root, explicit):
     selected = explicit or ctx.std.env.var("VESPER_BIN")
     if selected:
         selected = root_path(ctx.std.env.current_dir(), selected)
     else:
-        root_target = ctx.std.env.var("CARGO_TARGET_DIR") or "target"
-        selected = root_path(root, root_target) + "/debug/" + _binary(ctx, "vesper")
+        selected = _cargo_debug(ctx, root) + "/" + _binary(ctx, "vesper")
         if not ctx.std.fs.exists(selected):
             check(ctx, "cargo", ["build", "--locked", "--bin", "vesper"], root)
     _require(ctx.std.fs.exists(selected) and ctx.std.fs.metadata(selected).is_file,
@@ -140,18 +158,123 @@ def _compiler(ctx, root, explicit):
 def _build(ctx, root, compiler, package, output):
     check(ctx, compiler, ["build", package, "-o", output], root)
 
+def _replay_environment(ctx, compiler, root):
+    help_result = command(ctx, compiler, ["replay", "--help"], root).stdout("null").stderr("null").status()
+    if help_result.success:
+        return {}
+    directory = _cargo_debug(ctx, root)
+    companion = directory + "/" + _binary(ctx, "vesper-replay")
+    if not ctx.std.fs.exists(companion):
+        port_compiler = ctx.std.env.var("VESPER_PORT_COMPILER") or compiler
+        check(ctx, "cargo", ["build", "--locked", "-p", "vesper-tools", "--bin", "vesper-replay"], root, {
+            "VESPER_PORT_COMPILER": port_compiler,
+        })
+    path = ctx.std.env.var("PATH")
+    return {"PATH": directory + (":" + path if path else "")}
+
+def _allocation_bench(ctx, compiler, root):
+    name = _binary(ctx, "vesper-bench")
+    selected = ctx.std.env.var("ANVIL_TEST_BENCH")
+    adjacent = compiler.rpartition("/")[0] + "/" + name
+    if selected:
+        return root_path(ctx.std.env.current_dir(), selected)
+    if ctx.std.fs.exists(adjacent):
+        return adjacent
+    path = _cargo_debug(ctx, root) + "/" + name
+    if not ctx.std.fs.exists(path):
+        check(ctx, "cargo", ["build", "--locked", "-p", "vesper-tools", "--bin", "vesper-bench"], root, {
+            "VESPER_PORT_COMPILER": ctx.std.env.var("VESPER_PORT_COMPILER") or compiler,
+        })
+    return path
+
 def _changed_paths(ctx, root, since):
     base = capture(ctx, "git", ["rev-parse", "--verify", since + "^{commit}"], root).strip()
     diff = capture(ctx, "git", ["diff", "--name-only", "--no-renames", "-z", base + "...HEAD", "--"], root)
     return [path for path in diff.split("\x00") if path and path != "Cargo.lock"]
 
 def _affects_all(path):
-    return path in ["Cargo.toml", "Loom.lock", ".aspect/anvil.axl", ".aspect/lib/process.axl", ".github/workflows/anvil.yml"] or path.startswith("src/") or path.startswith(_PACKAGE + "/") or path.startswith("crates/vesper-loom-calculus/")
+    return path in ["Cargo.toml", "Loom.lock", ".aspect/anvil.axl", ".aspect/lib/process.axl", ".github/workflows/anvil.yml", _BAZEL_RULE] or path.startswith("src/") or path.startswith(_PACKAGE + "/") or path.startswith("crates/vesper-loom-calculus/")
 
 def _affected(ctx, root, runner, project, changes):
     verdict = capture(ctx, runner, ["--affected", root, project, changes], root).strip()
     _require(verdict in ["true", "false"], "Invalid Anvil affected-project result")
     return verdict == "true"
+
+def _select_affected_projects(ctx, root, runner, projects, changed, changes):
+    if any([_affects_all(path) for path in changed]):
+        return projects
+    ctx.std.fs.write(changes, "\x00".join(changed) + "\x00")
+    for package in [_RUNNER, _NETNS, _POD_RUNNER, _TCP_PROBE, _WATCHDOG]:
+        if _affected(ctx, root, runner, root + "/" + package, changes):
+            return projects
+    return [project for project in projects if _affected(ctx, root, runner, project, changes)]
+
+def _sharded_projects(ctx, root, runner, projects, shard):
+    selected = capture(ctx, runner, ["--select-shard", str(shard.ordinal), str(shard.count)] + projects, root)
+    return [path for path in selected.split("\x00") if path]
+
+def _bazel_argument(value):
+    # Bazel expands make variables and tokenizes each args string.
+    return "'" + value.replace("$", "$$").replace("'", "'\\''") + "'"
+
+def _run_bazel_integrations(ctx, root, scratch, runner, invocations, reports, budget):
+    bazel = ctx.std.process.which("bazel") or ctx.std.process.which("bazelisk")
+    _require(bazel != None, "--bazel requires Bazel or Bazelisk")
+    _require(budget.isdigit(), "ANVIL_MEMORY_BUDGET_MIB must be a positive 32-bit decimal integer")
+    available = int(budget)
+    _require(available > 0 and available <= _MAX_U32,
+             "ANVIL_MEMORY_BUDGET_MIB must be a positive 32-bit decimal integer")
+    targets = []
+    definitions = ['load(":anvil_local_test.bzl", "anvil_local_test")']
+    for index, invocation in enumerate(invocations):
+        plan = json.decode(capture(ctx, runner, ["--plan", invocation.project], root))
+        memory = plan["memory_mib"]
+        _require(memory <= available,
+                 "Anvil memory budget exceeded for %s. Required %d MiB, configured %s MiB" %
+                 (invocation.project, memory, budget))
+        name = "project_%d" % (index + 1)
+        targets.append("//:" + name)
+        env = dict(invocation.env)
+        # The test must still fit the exact reservation if its inputs change
+        # between planning and execution.
+        env["ANVIL_MEMORY_BUDGET_MIB"] = str(memory)
+        definitions.append("""anvil_local_test(
+    name = %s,
+    runner = %s,
+    args = %s,
+    tags = %s,
+    test_env = %s,
+    timeout = "eternal",
+)""" % (
+            json.encode(name),
+            json.encode(":" + runner.rpartition("/")[2]),
+            json.encode([_bazel_argument(value) for value in invocation.argv]),
+            json.encode(["local", "no-cache", plan["bazel_tag"]]),
+            json.encode(env),
+        ))
+    ctx.std.fs.write(scratch + "/.bazelversion", ctx.std.fs.read_to_string(root + "/.bazelversion"))
+    ctx.std.fs.write(scratch + "/MODULE.bazel", 'module(name = "vesper_anvil_ci")\n')
+    ctx.std.fs.write(scratch + "/BUILD.bazel", "\n\n".join(definitions) + "\n")
+    rule = ctx.std.fs.read_to_string(root + "/" + _BAZEL_RULE)
+    ctx.std.fs.write(scratch + "/anvil_local_test.bzl", rule)
+    args = [
+        "--nohome_rc",
+        "--batch",
+        "--output_base=" + scratch + "/bazel-output",
+        "test",
+        "--remote_executor=",
+        "--remote_cache=",
+        "--bes_backend=",
+        "--test_strategy=standalone",
+        "--local_test_jobs=0",
+        "--local_resources=memory=" + budget,
+        "--test_output=errors",
+        "--keep_going",
+        "--cache_test_results=no",
+    ]
+    if reports:
+        args.append("--build_event_json_file=" + reports + "/build-events.jsonl")
+    return exit_code(command(ctx, bazel, args + targets, scratch).status())
 
 def _run_integration(ctx):
     options = _options(ctx, _USAGE, True, integration_options = True)
@@ -169,13 +292,23 @@ def _run_integration(ctx):
     runner = scratch + "/" + _binary(ctx, "vesper-anvil")
     _build(ctx, root, compiler, _RUNNER, runner)
     projects = [root_path(ctx.std.env.current_dir(), project) for project in options.projects]
-    if changed != None and not any([_affects_all(path) for path in changed]):
-        changes = scratch + "/changed-paths"
-        ctx.std.fs.write(changes, "\x00".join(changed) + "\x00")
-        projects = [project for project in projects if _affected(ctx, root, runner, project, changes)]
+    if changed != None:
+        projects = _select_affected_projects(ctx, root, runner, projects, changed, scratch + "/changed-paths")
         if not projects:
             ctx.std.io.stdout.write("No affected Anvil projects\n")
             return 0
+    reports = options.junit_dir
+    if options.bazel:
+        _require(ctx.std.env.os() == "linux", "--bazel integration tests require a Linux host")
+        if not options.shard:
+            projects = _sharded_projects(ctx, root, runner, projects, struct(ordinal = 1, count = 1))
+    if options.shard:
+        projects = _sharded_projects(ctx, root, runner, projects, options.shard)
+        if not projects:
+            ctx.std.io.stdout.write("No Anvil projects in this CI shard\n")
+            return 0
+        if reports:
+            reports += "/shard-%d" % options.shard.ordinal
     probe = ctx.std.env.var("ANVIL_TCP_PROBE")
     if probe == None:
         probe = ""
@@ -198,14 +331,14 @@ def _run_integration(ctx):
     if not pod_runner and ctx.std.env.os() == "linux" and ctx.std.env.var("ANVIL_OCI_LAYOUT"):
         pod_runner = scratch + "/vesper-anvil-pod"
         _build(ctx, root, compiler, _POD_RUNNER, pod_runner)
-    if options.junit_dir:
-        ctx.std.fs.create_dir_all(options.junit_dir)
-    result = 0
+    if reports:
+        ctx.std.fs.create_dir_all(reports)
+    invocations = []
     budget = ctx.std.env.var("ANVIL_MEMORY_BUDGET_MIB")
     if budget == None:
         budget = _CI_MEMORY_MIB
     for index, path in enumerate(projects):
-        report = options.junit_dir + ("/project-%d.xml" % (index + 1)) if options.junit_dir else ""
+        report = reports + ("/project-%d.xml" % (index + 1)) if reports else ""
         log_file = report.removesuffix(".xml") + ".log" if report else ""
         trace_dir = report.removesuffix(".xml") + "-traces" if report else ""
         env = {
@@ -219,7 +352,12 @@ def _run_integration(ctx):
             "ANVIL_POD_RUNNER": pod_runner,
             "ANVIL_WATCHDOG": watchdog,
         }
-        status = command(ctx, runner, [_STRICT] + options.execution + [path, compiler], root, env).status()
+        invocations.append(struct(project = path, argv = [_STRICT] + options.execution + [path, compiler], env = env))
+    if options.bazel:
+        return _run_bazel_integrations(ctx, root, scratch, runner, invocations, reports, budget)
+    result = 0
+    for invocation in invocations:
+        status = command(ctx, runner, invocation.argv, root, invocation.env).status()
         if not status.success and result == 0:
             result = exit_code(status)
     return result
@@ -230,6 +368,355 @@ test_integration = task(
     summary = "Build Anvil and run integration projects with required services enforced",
     implementation = _run_integration,
     args = {"tool_args": args.trailing_var_args(description = _USAGE)},
+)
+
+_KAFKA_SOURCE = "crates/vesper-flux/vesper/tests/kafka-anvil"
+_KAFKA_USAGE = "aspect ci test-kafka-anvil -- [--compiler COMPILER] [--junit-dir DIR]"
+_KAFKA_NAMESPACE_STATE = "VESPER_ANVIL_KAFKA_STATE"
+_KAFKA_BROKER_PORT = 29392
+_KAFKA_CONTROLLER_PORT = 29393
+_KAFKA_REPLICATION_PORT = 29394
+_KAFKA_READY_POLLS = 120
+_KAFKA_POLL_MS = 250
+_KAFKA_CLUSTER_ID = "q1Sh-9_ISia_zwGINzRvyQ"
+_KAFKA_JVM_OPTIONS = "-Xmx256m"
+
+def _stage_native_consumer(ctx, root, work, source, suite, binding, executable):
+    project = work + "/project"
+    consumer = project + "/tests/" + suite
+    ctx.std.fs.create_dir_all(consumer + "/src")
+    ctx.std.fs.write(project + "/Loom.toml", _FIXTURE_PACKAGE)
+    ctx.std.fs.write(project + "/tests/Anvil.toml", "[test-artifacts]\n" + binding + " = " + json.encode("../" + executable) + "\n")
+    manifest = ctx.std.fs.read_to_string(root + "/" + source + "/Loom.toml")
+    packages = json.encode(root + "/packages/")[:-1]
+    manifest = manifest.replace('"' + "../" * len(source.split("/")) + "packages/", packages)
+    ctx.std.fs.write(consumer + "/Loom.toml", manifest)
+    ctx.std.fs.write(consumer + "/src/lib.ves", ctx.std.fs.read_to_string(
+        root + "/" + source + "/src/lib.ves",
+    ))
+    return struct(project = project, consumer = consumer)
+
+def _prepare_kafka_project(ctx, root, work):
+    stage = _stage_native_consumer(ctx, root, work, _KAFKA_SOURCE + "/consumer", "fencing", "kafka", "kafka-wire")
+    capture(ctx, "/usr/bin/openssl", [
+        "req", "-days", "1", "-newkey", "rsa:2048", "-noenc", "-x509", "-subj", "/CN=localhost",
+        "-addext", "subjectAltName=DNS:localhost", "-keyout", work + "/key.pem",
+        "-out", stage.consumer + "/test-ca.pem",
+    ], work)
+    ctx.std.fs.write(work + "/broker.pem",
+                     ctx.std.fs.read_to_string(work + "/key.pem") +
+                     ctx.std.fs.read_to_string(stage.consumer + "/test-ca.pem"))
+    return stage.project
+
+def _kafka_broker_config(work, data = None):
+    return """process.roles=broker,controller
+node.id=1
+controller.quorum.voters=1@127.0.0.1:{controller}
+listeners=PLAINTEXT://127.0.0.1:{replication},SASL_SSL://127.0.0.1:{broker},CONTROLLER://127.0.0.1:{controller}
+advertised.listeners=PLAINTEXT://127.0.0.1:{replication},SASL_SSL://localhost:{broker}
+controller.listener.names=CONTROLLER
+inter.broker.listener.name=PLAINTEXT
+listener.security.protocol.map=CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT,SASL_SSL:SASL_SSL
+ssl.keystore.type=PEM
+ssl.keystore.location={work}/broker.pem
+ssl.client.auth=none
+sasl.enabled.mechanisms=PLAIN
+listener.name.sasl_ssl.plain.sasl.jaas.config=org.apache.kafka.common.security.plain.PlainLoginModule required username="anvil" password="anvil-fixture-secret" user_anvil="anvil-fixture-secret";
+log.dirs={data}
+offsets.topic.replication.factor=1
+transaction.state.log.replication.factor=1
+transaction.state.log.min.isr=1
+transaction.state.log.num.partitions=3
+""".format(work = work, data = data or work + "/data", broker = _KAFKA_BROKER_PORT, controller = _KAFKA_CONTROLLER_PORT,
+           replication = _KAFKA_REPLICATION_PORT)
+
+def _stop_kafka(ctx, child, server_log, reports):
+    if child.try_wait() == None:
+        child.kill()
+        child.wait()
+    if reports and ctx.std.fs.exists(server_log):
+        ctx.std.fs.create_dir_all(reports)
+        ctx.std.fs.write(reports + "/kafka-broker.log", ctx.std.fs.read_to_string(server_log))
+
+def _run_kafka_namespace(ctx):
+    raw = ctx.std.env.var(_KAFKA_NAMESPACE_STATE)
+    _require(raw != None, "Run aspect ci test-kafka-anvil to prepare the Kafka namespace")
+    state = json.decode(raw)
+    work = state["work"]
+    home = ctx.std.env.var("VESPER_KAFKA_HOME")
+    _require(home != None, "Run aspect ci install-kafka before the Anvil Kafka suite")
+    properties = work + "/server.properties"
+    ctx.std.fs.write(properties, _kafka_broker_config(work))
+    broker_logs = work + "/logs"
+    ctx.std.fs.create_dir_all(broker_logs)
+    env = {"KAFKA_HEAP_OPTS": _KAFKA_JVM_OPTIONS, "LOG_DIR": broker_logs}
+    check(ctx, home + "/bin/kafka-storage.sh", ["format", "-t", _KAFKA_CLUSTER_ID, "-c", properties], work, env)
+    broker = command(ctx, home + "/bin/kafka-server-start.sh", [properties], work, env).stdout("null").stderr("null").spawn()
+    server_log = broker_logs + "/server.log"
+    ctx.defer(lambda: _stop_kafka(ctx, broker, server_log, state["reports"]))
+    for _ in range(_KAFKA_READY_POLLS):
+        if broker.try_wait(timeout_ms = _KAFKA_POLL_MS) != None:
+            fail("Kafka exited before readiness. See " + server_log)
+        if ctx.std.fs.exists(server_log) and "Kafka Server started" in ctx.std.fs.read_to_string(server_log):
+            report = state["reports"] + "/kafka-fencing.xml" if state["reports"] else ""
+            status = command(ctx, work + "/vesper-anvil", [_STRICT, state["project"], state["compiler"]], work, {
+                "ANVIL_JUNIT": report,
+                "ROLE": "CI",
+            }).status()
+            return exit_code(status)
+    fail("Kafka did not become ready. See " + server_log)
+
+kafka_anvil_namespace = task(
+    kind = "kafka-anvil-namespace",
+    group = ["ci"],
+    summary = "Run the prepared Kafka fixture inside Anvil's Linux namespace",
+    implementation = _run_kafka_namespace,
+)
+
+def _run_kafka_anvil(ctx):
+    options = _options(ctx, _KAFKA_USAGE, False)
+    if options == None:
+        return 0
+    _require(ctx.std.env.os() == "linux", "The Anvil Kafka fixture requires Linux")
+    _require(ctx.std.env.var("VESPER_KAFKA_HOME") != None, "Run aspect ci install-kafka before the Anvil Kafka suite")
+    aspect = ctx.std.process.which("aspect")
+    _require(aspect != None, "The Anvil Kafka fixture needs Aspect on PATH")
+    root = ctx.std.env.aspect_root_dir()
+    compiler = _compiler(ctx, root, options.compiler)
+    work = scratch_dir(ctx, "vesper-anvil-kafka-")
+    project = _prepare_kafka_project(ctx, root, work)
+    launcher = work + "/vesper-anvil-netns"
+    _build(ctx, root, compiler, _NETNS, launcher)
+    _build(ctx, root, compiler, _RUNNER, work + "/vesper-anvil")
+    _build(ctx, root, compiler, root + "/" + _KAFKA_SOURCE, work + "/kafka-wire")
+    ready = command(ctx, launcher, ["--pod", aspect, "ci", "kafka-anvil-namespace"], root, {
+        _KAFKA_NAMESPACE_STATE: json.encode({
+            "work": work,
+            "reports": options.junit_dir or "",
+            "project": project,
+            "compiler": compiler,
+        }),
+    }).status()
+    return exit_code(ready)
+
+test_kafka_anvil = task(
+    kind = "test-kafka-anvil",
+    group = ["ci"],
+    summary = "Run a Vesper Anvil fencing suite against the pinned Kafka broker",
+    implementation = _run_kafka_anvil,
+    args = {"tool_args": args.trailing_var_args(description = _KAFKA_USAGE)},
+)
+
+_KAFKA_OCI_USAGE = "aspect ci test-kafka-anvil-oci -- [--compiler COMPILER] [--junit-dir DIR]"
+_KAFKA_JRE = "docker.io/library/eclipse-temurin"
+# Platform manifests of Temurin 21 JRE on Ubuntu Noble. Pin the child
+# manifests so the layout contains directly verifiable image descriptors.
+_KAFKA_JRE_PINS = {
+    "x86_64": "sha256:63826d91ac2cba21f66b41f24b53198eeb5e2a79e305ea2752de39f80da4c0e8",
+    "aarch64": "sha256:5e730d47a69254d2350597902ad9e1face33ab3091c124286e86262c525e45de",
+}
+_KAFKA_OCI_MEMORY_MIB = 512
+_KAFKA_OCI_READY_MS = 30000
+
+def _kafka_oci_fixture(ctx, root, work, compiler, home, skopeo, base_digest):
+    layout = work + "/layout"
+    check(ctx, skopeo, ["copy", "--preserve-digests",
+                       "docker://" + _KAFKA_JRE + "@" + base_digest,
+                       "oci:" + layout + ":jre"], root)
+    blobs = layout + "/blobs/sha256"
+    manifest = json.decode(ctx.std.fs.read_to_string(blobs + "/" + base_digest.removeprefix("sha256:")))
+    config_path = blobs + "/" + manifest["config"]["digest"].removeprefix("sha256:")
+    config = json.decode(ctx.std.fs.read_to_string(config_path))
+
+    layer_root = work + "/layer"
+    layer = layer_root + "/anvil"
+    ctx.std.fs.create_dir_all(layer)
+    check(ctx, "/usr/bin/cp", ["-R", "--", home, layer + "/kafka"], root)
+    ctx.std.fs.write(layer + "/broker.pem", ctx.std.fs.read_to_string(work + "/broker.pem"))
+    ctx.std.fs.write(layer + "/server.properties", _kafka_broker_config("/anvil", data = "/tmp/kafka-data"))
+    _build(ctx, root, compiler, root + "/" + _KAFKA_SOURCE + "/broker", layer + "/broker")
+    archive = work + "/fixture.tar"
+    check(ctx, "/usr/bin/tar", ["--format=posix", "--sort=name", "--mtime=@0", "--owner=0", "--group=0",
+                               "-C", layer_root, "-cf", archive, "."], root)
+    digest = capture(ctx, "/usr/bin/sha256sum", [archive], root).split()[0]
+    size = int(capture(ctx, "/usr/bin/stat", ["-c", "%s", archive], root).strip())
+    check(ctx, "/usr/bin/mv", ["--", archive, blobs + "/" + digest], root)
+    layer_digest = "sha256:" + digest
+    config["rootfs"]["diff_ids"].append(layer_digest)
+    if "history" in config:
+        config["history"].append({"created_by": "Vesper Anvil Kafka fixture"})
+    # Omit upstream entrypoint hooks. Kafka writes only beneath the writable
+    # tmpfs that the native Anvil bundle mounts at /tmp.
+    config["config"] = {
+        "User": "0:0",
+        "WorkingDir": "/anvil",
+        "Entrypoint": ["/anvil/broker"],
+        "Env": [
+            "PATH=/opt/java/openjdk/bin:/usr/local/bin:/usr/bin:/bin",
+            "JAVA_HOME=/opt/java/openjdk",
+            "KAFKA_HEAP_OPTS=" + _KAFKA_JVM_OPTIONS,
+            "LOG_DIR=/tmp/kafka-logs",
+        ],
+    }
+    config_bytes = json.encode(config)
+    manifest["config"]["digest"] = _oci_digest(ctx, blobs, config_bytes)
+    manifest["config"]["size"] = len(config_bytes)
+    manifest["layers"].append({
+        "mediaType": "application/vnd.oci.image.layer.v1.tar",
+        "digest": layer_digest,
+        "size": size,
+    })
+    return struct(layout = layout, reference = "local/vesper-anvil-kafka@" + _oci_digest(ctx, blobs, json.encode(manifest)))
+
+def _run_kafka_oci(ctx):
+    options = _options(ctx, _KAFKA_OCI_USAGE, False)
+    if options == None:
+        return 0
+    base_digest = _KAFKA_JRE_PINS.get(ctx.std.env.arch())
+    _require(ctx.std.env.os() == "linux" and base_digest != None, "The Anvil Kafka OCI fixture requires Linux x86_64 or AArch64")
+    home = ctx.std.env.var("VESPER_KAFKA_HOME")
+    _require(home != None and ctx.std.fs.exists(home + "/bin/kafka-storage.sh"),
+             "Run aspect ci install-kafka before the Anvil Kafka OCI suite")
+    skopeo = ctx.std.process.which("skopeo")
+    umoci = ctx.std.env.var("ANVIL_UMOCI") or ctx.std.process.which("umoci")
+    bwrap = ctx.std.env.var("ANVIL_BWRAP") or ctx.std.process.which("bwrap")
+    _require(skopeo and umoci and bwrap, "The Anvil Kafka OCI suite requires Skopeo, Umoci, and Bubblewrap")
+    root = ctx.std.env.aspect_root_dir()
+    compiler = _compiler(ctx, root, options.compiler)
+    work = scratch_dir(ctx, "vesper-anvil-kafka-oci-")
+    project = _prepare_kafka_project(ctx, root, work)
+    fixture = _kafka_oci_fixture(ctx, root, work, compiler, home, skopeo, base_digest)
+    ctx.std.io.stdout.write("Anvil Kafka OCI image " + fixture.reference + "\n")
+    config_path = project + "/tests/Anvil.toml"
+    config = ctx.std.fs.read_to_string(config_path) + """
+[test-sandbox]
+network_policy = "hermetic_netns"
+
+[test-containers.kafka]
+oci_image = %s
+backend_preference = ["linux_netns"]
+memory_limit_mib = %d
+expose_ports = [{ name = "broker", container_port = %d }]
+readiness_probe = { kind = "tcp_banner", port = "broker", timeout_ms = %d }
+""" % (json.encode(fixture.reference), _KAFKA_OCI_MEMORY_MIB, _KAFKA_BROKER_PORT, _KAFKA_OCI_READY_MS)
+    ctx.std.fs.write(config_path, config)
+    _build(ctx, root, compiler, root + "/" + _KAFKA_SOURCE, work + "/kafka-wire")
+    _build(ctx, root, compiler, _RUNNER, work + "/vesper-anvil")
+    _build(ctx, root, compiler, _NETNS, work + "/vesper-anvil-netns")
+    _build(ctx, root, compiler, _POD_RUNNER, work + "/vesper-anvil-pod")
+    _build(ctx, root, compiler, _TCP_PROBE, work + "/vesper-anvil-tcp-probe")
+    reports = options.junit_dir or ""
+    if reports:
+        ctx.std.fs.create_dir_all(reports)
+    status = command(ctx, work + "/vesper-anvil", [_STRICT, project, compiler], root, {
+        "ROLE": "CI",
+        "ANVIL_OCI_LAYOUT": fixture.layout,
+        "ANVIL_NETNS": work + "/vesper-anvil-netns",
+        "ANVIL_POD_RUNNER": work + "/vesper-anvil-pod",
+        "ANVIL_TCP_PROBE": work + "/vesper-anvil-tcp-probe",
+        "ANVIL_UMOCI": umoci,
+        "ANVIL_BWRAP": bwrap,
+        "ANVIL_JUNIT": reports + "/kafka-fencing.xml" if reports else "",
+        "ANVIL_CONTAINER_LOG": reports + "/kafka-broker.log" if reports else "",
+    }).status()
+    return exit_code(status)
+
+test_kafka_anvil_oci = task(
+    kind = "test-kafka-anvil-oci",
+    group = ["ci"],
+    summary = "Run the Kafka fencing suite with a verified native OCI broker",
+    implementation = _run_kafka_oci,
+    args = {"tool_args": args.trailing_var_args(description = _KAFKA_OCI_USAGE)},
+)
+
+_VULKAN_SOURCE = "crates/vesper-ignis-vulkan/vesper/anvil"
+_VULKAN_USAGE = "aspect ci test-vulkan-anvil -- [--compiler COMPILER] [--junit-dir DIR]"
+_VULKAN_ICD_DIRECTORY = "/usr/share/vulkan/icd.d"
+
+def _lavapipe_icd(ctx):
+    explicit = ctx.std.env.var("VK_DRIVER_FILES")
+    if explicit:
+        path = root_path(ctx.std.env.current_dir(), explicit)
+        _require(ctx.std.fs.exists(path) and ctx.std.fs.metadata(path).is_file,
+                 "VK_DRIVER_FILES must point to one lavapipe ICD file")
+        return path
+    _require(ctx.std.fs.exists(_VULKAN_ICD_DIRECTORY),
+             "Install Mesa lavapipe before the Anvil Vulkan suite")
+    candidates = []
+    for entry in ctx.std.fs.read_dir(_VULKAN_ICD_DIRECTORY):
+        name = entry.path.rsplit("/", 1)[-1]
+        if name == "lvp_icd.json" or (name.startswith("lvp_icd.") and name.endswith(".json")):
+            candidates.append(entry.path)
+    _require(len(candidates) == 1, "Set VK_DRIVER_FILES to the installed lavapipe ICD")
+    return candidates[0]
+
+def _run_native_probe(ctx, root, compiler, work, stage, source, executable, report):
+    runner = work + "/vesper-anvil"
+    _build(ctx, root, compiler, _RUNNER, runner)
+    _build(ctx, root, compiler, root + "/" + source, work + "/" + executable)
+    if report:
+        ctx.std.fs.create_dir_all(report.rpartition("/")[0])
+    status = command(ctx, runner, [_STRICT, stage.project, compiler], work, {
+        "ANVIL_JUNIT": report,
+        "ROLE": "CI",
+    }).status()
+    return exit_code(status)
+
+def _run_vulkan_anvil(ctx):
+    options = _options(ctx, _VULKAN_USAGE, False)
+    if options == None:
+        return 0
+    _require(ctx.std.env.os() == "linux", "The Anvil Vulkan fixture requires Linux")
+    driver = _lavapipe_icd(ctx)
+    root = ctx.std.env.aspect_root_dir()
+    compiler = _compiler(ctx, root, options.compiler)
+    work = scratch_dir(ctx, "vesper-anvil-vulkan-")
+    stage = _stage_native_consumer(ctx, root, work, _VULKAN_SOURCE + "/consumer",
+                                  "transfer", "vulkan", "vulkan-probe")
+    ctx.std.fs.write(stage.consumer + "/driver-path", driver)
+    ctx.std.fs.write(stage.consumer + "/layer-path", ctx.std.env.var("VK_LAYER_PATH") or "")
+    ctx.std.fs.write(stage.consumer + "/loader-path", ctx.std.env.var("LD_LIBRARY_PATH") or "")
+    report = options.junit_dir + "/vulkan-transfer.xml" if options.junit_dir else ""
+    return _run_native_probe(ctx, root, compiler, work, stage, _VULKAN_SOURCE, "vulkan-probe", report)
+
+test_vulkan_anvil = task(
+    kind = "test-vulkan-anvil",
+    group = ["ci"],
+    summary = "Verify a Vulkan transfer and readback on Mesa lavapipe with Anvil",
+    implementation = _run_vulkan_anvil,
+    args = {"tool_args": args.trailing_var_args(description = _VULKAN_USAGE)},
+)
+
+_GTK_SOURCE = "crates/vesper-aura-gtk/vesper/anvil"
+_GTK_USAGE = "aspect ci test-gtk-anvil -- [--compiler COMPILER] [--junit-dir DIR]"
+
+def _run_gtk_anvil(ctx):
+    options = _options(ctx, _GTK_USAGE, False)
+    if options == None:
+        return 0
+    _require(ctx.std.env.os() == "linux", "The Anvil GTK fixture requires Linux")
+    display = ctx.std.env.var("DISPLAY")
+    authority = ctx.std.env.var("XAUTHORITY")
+    bus = ctx.std.env.var("DBUS_SESSION_BUS_ADDRESS")
+    _require(display and authority and bus,
+             "Run the Anvil GTK suite under dbus-run-session and xvfb-run")
+    root = ctx.std.env.aspect_root_dir()
+    compiler = _compiler(ctx, root, options.compiler)
+    work = scratch_dir(ctx, "vesper-anvil-gtk-")
+    stage = _stage_native_consumer(ctx, root, work, _GTK_SOURCE + "/consumer", "checkbox", "gtk", "gtk-probe")
+    ctx.std.fs.write(stage.consumer + "/display", display)
+    ctx.std.fs.write(stage.consumer + "/xauthority", root_path(ctx.std.env.current_dir(), authority))
+    ctx.std.fs.write(stage.consumer + "/dbus-address", bus)
+    ctx.std.fs.write(stage.consumer + "/loader-path", ctx.std.env.var("LD_LIBRARY_PATH") or "")
+    report = options.junit_dir + "/gtk-checkbox.xml" if options.junit_dir else ""
+    return _run_native_probe(ctx, root, compiler, work, stage, _GTK_SOURCE, "gtk-probe", report)
+
+test_gtk_anvil = task(
+    kind = "test-gtk-anvil",
+    group = ["ci"],
+    summary = "Verify GTK checkbox activation and rendered pixels under Xvfb with Anvil",
+    implementation = _run_gtk_anvil,
+    args = {"tool_args": args.trailing_var_args(description = _GTK_USAGE)},
 )
 
 _PLAN_USAGE = "aspect ci plan-integration -- [--compiler COMPILER] PROJECT"
@@ -289,6 +776,43 @@ prewarm_integration = task(
     args = {"tool_args": args.trailing_var_args(description = _PREWARM_USAGE)},
 )
 
+_RECLAIM_USAGE = "aspect ci reclaim-integration -- [--compiler COMPILER] PROJECT..."
+
+def _run_reclaim(ctx):
+    options = _options(ctx, _RECLAIM_USAGE, True)
+    if options == None:
+        return 0
+    _require(options.junit_dir == None, _RECLAIM_USAGE)
+    threshold = ctx.std.env.var("VESPER_CI_MIN_FREE_GB") or "20"
+    _require(threshold.isdigit() and int(threshold) > 0 and int(threshold) <= (_MAX_U64 // _KIB_PER_GIB),
+             "VESPER_CI_MIN_FREE_GB must be a positive disk threshold in GiB")
+    minimum_kib = str(int(threshold) * _KIB_PER_GIB)
+    root = ctx.std.env.aspect_root_dir()
+    compiler = _compiler(ctx, root, options.compiler)
+    scratch = scratch_dir(ctx, "vesper-anvil-reclaim-")
+    runner = scratch + "/" + _binary(ctx, "vesper-anvil")
+    _build(ctx, root, compiler, _RUNNER, runner)
+    environment = {}
+    if ctx.std.env.os() == "linux" and not ctx.std.env.var("ANVIL_POD_RUNNER"):
+        helper = scratch + "/vesper-anvil-pod"
+        _build(ctx, root, compiler, _POD_RUNNER, helper)
+        environment["ANVIL_POD_RUNNER"] = helper
+    result = 0
+    for project in options.projects:
+        path = root_path(ctx.std.env.current_dir(), project)
+        status = command(ctx, runner, ["--reclaim", path, minimum_kib], root, environment).status()
+        if not status.success and result == 0:
+            result = exit_code(status)
+    return result
+
+reclaim_integration = task(
+    kind = "reclaim-integration",
+    group = ["ci"],
+    summary = "Reclaim abandoned Anvil service storage for selected integration projects",
+    implementation = _run_reclaim,
+    args = {"tool_args": args.trailing_var_args(description = _RECLAIM_USAGE)},
+)
+
 def _fixture(ctx, work, root):
     ctx.std.fs.create_dir_all(work + "/src")
     ctx.std.fs.create_dir_all(work + "/tests")
@@ -316,7 +840,7 @@ readiness_probe = { kind = "healthcheck", timeout_ms = 1000 }
     ctx.std.fs.write(work + "/tests/endpoint.ves", _FIXTURE_SOURCE % "49152")
     ctx.std.fs.write(work + "/image-manifest.json", _PIN_BYTES)
 
-def _check_run(ctx, runner, compiler, work, runtime, expected, report, strict = False, memory_mib = _CI_MEMORY_MIB, tcp_probe = "", watchdog = "", trace_dir = "", execution = [], netns = "", bubblewrap = None):
+def _check_run(ctx, runner, compiler, work, runtime, expected, report, strict = False, memory_mib = _CI_MEMORY_MIB, tcp_probe = "", watchdog = "", trace_dir = "", execution = [], netns = "", bubblewrap = None, role = "developer"):
     ctx.std.fs.write(work + "/" + _RUNTIME_LOG, "")
     argv = ([_STRICT] if strict else []) + execution + [work, compiler]
     log_file = report.removesuffix(".xml") + ".log"
@@ -324,7 +848,7 @@ def _check_run(ctx, runner, compiler, work, runtime, expected, report, strict = 
         "ANVIL_PODMAN": runtime,
         "HOME": work,
         "XDG_RUNTIME_DIR": work,
-        "ROLE": "developer",
+        "ROLE": role,
         "ANVIL_JUNIT": report,
         "ANVIL_CONTAINER_LOG": log_file,
         "ANVIL_TRACE_DIR": trace_dir,
@@ -424,6 +948,210 @@ readiness_probe = { kind = "healthcheck", timeout_ms = 1000 }
     invalid = _prewarm_runtime(ctx, runner, work, mock, _FAILURE)
     _require(not invalid, "A later digest mismatch allowed a partial runtime prewarm")
 
+def _check_inline_manifest(ctx, runner, compiler, work, root, mock):
+    _fixture(ctx, work, root)
+    manifest = work + "/Loom.toml"
+    overlay = work + "/tests/Anvil.toml"
+    test_config = ctx.std.fs.read_to_string(overlay)
+    expected = json.decode(capture(ctx, runner, ["--plan", work], work))
+    interface_path = work + "/production-interface.json"
+    emit_interface = ["emit", work, "--emit", "interface", "-o", interface_path]
+    check(ctx, compiler, emit_interface, work)
+    production_interface = ctx.std.fs.read_to_string(interface_path)
+    ctx.std.fs.remove_file(overlay)
+    check(ctx, compiler, emit_interface, work)
+    _require(ctx.std.fs.read_to_string(interface_path) == production_interface,
+             "The Anvil overlay changed the published production interface")
+    ctx.std.fs.write(overlay, test_config)
+    inline = _FIXTURE_PACKAGE + "\n" + test_config
+    ctx.std.fs.write(manifest, inline)
+    conflict = command(ctx, runner, ["--plan", work], work).stdout("piped").stderr("piped").spawn().wait_with_output()
+    _require(exit_code(conflict.status) == _USAGE_ERROR and "both Loom.toml and tests/Anvil.toml" in conflict.stderr,
+             "Anvil accepted two sources of test settings")
+    ctx.std.fs.remove_file(overlay)
+    _require(json.decode(capture(ctx, runner, ["--plan", work], work)) == expected,
+             "Moving the overlay into Loom.toml changed the plan")
+    _require("pull" in _prewarm_runtime(ctx, runner, work, mock, 0),
+             "Inline pinned services did not reach prewarming")
+    ctx.std.fs.write(work + "/" + _RUNTIME_LOG, "")
+    compiler_check = command(ctx, compiler, ["check", work], work).stdout("piped").stderr("piped").spawn().wait_with_output()
+    result = command(ctx, runner, [_STRICT, work, compiler], work, {
+        "ANVIL_PODMAN": mock, "HOME": work, "XDG_RUNTIME_DIR": work,
+    }).stdout("piped").stderr("piped").spawn().wait_with_output()
+    log = ctx.std.fs.read_to_string(work + "/" + _RUNTIME_LOG).splitlines()
+    if compiler_check.status.success:
+        _require(result.status.success and "create" in log and "rm" in log,
+                 "A compatible compiler did not run the inline suite")
+        check(ctx, compiler, emit_interface, work)
+        _require(ctx.std.fs.read_to_string(interface_path) == production_interface,
+                 "Inline Anvil settings changed the published production interface")
+    else:
+        _require(exit_code(result.status) == _USAGE_ERROR and
+                 "inline test tables require a compiler" in result.stderr and not log,
+                 "An incompatible compiler reached service startup")
+    _require(ctx.std.fs.read_to_string(manifest) == inline and
+             not any([entry.path.rsplit("/", 1)[-1].startswith(".anvil-suite-") for entry in ctx.std.fs.read_dir(work)]),
+             "Anvil rewrote the inline manifest or left its capability probe")
+    ctx.std.fs.write(manifest, inline.replace('"@vesper-std/env" =', '"@vesper-test/anvil-ci-fixture" ='))
+    ctx.std.fs.write(work + "/" + _RUNTIME_LOG, "")
+    bad_dependency = command(ctx, runner, [_STRICT, work, compiler], work, {
+        "ANVIL_PODMAN": mock, "HOME": work, "XDG_RUNTIME_DIR": work,
+    }).stdout("piped").stderr("piped").spawn().wait_with_output()
+    _require(exit_code(bad_dependency.status) == _USAGE_ERROR and
+             "valid Loom manifest" in bad_dependency.stderr and
+             not ctx.std.fs.read_to_string(work + "/" + _RUNTIME_LOG),
+             "An invalid inline development dependency reached the compiler or service runtime")
+    ctx.std.fs.write(manifest, "test-sandbox = false\n" + _FIXTURE_PACKAGE)
+    invalid = command(ctx, runner, ["--plan", work], work).stdout("piped").stderr("piped").spawn().wait_with_output()
+    _require(exit_code(invalid.status) == _USAGE_ERROR, "Anvil accepted a scalar inline test table")
+
+def _check_reclaim(ctx, runner, work, root, mock):
+    _fixture(ctx, work, root)
+    stat = ctx.std.fs.read_to_string("/proc/self/stat")
+    pid = stat.split(" ", 1)[0]
+    start_time = stat.rpartition(") ")[2].split(" ")[19]
+    ctx.std.fs.write(work + "/recovery-active", pid + ":" + start_time)
+    ctx.std.fs.write(work + "/storage-root", work)
+    runtime_log = work + "/" + _RUNTIME_LOG
+    env = {"ANVIL_PODMAN": mock, "HOME": work, "XDG_RUNTIME_DIR": work}
+    config = work + "/tests/Anvil.toml"
+    overlay = ctx.std.fs.read_to_string(config)
+    ctx.std.fs.write(runtime_log, "")
+    for backend in ["linux_netns", "unknown"]:
+        ctx.std.fs.write(config, overlay.replace(
+            "[test-containers.demo]", '[test-containers.demo]\nbackend_preference = ["' + backend + '"]',
+        ))
+        blocked = command(ctx, runner, ["--reclaim", work, str(_MAX_U64)], work, env).status()
+        _require(not blocked.success and not ctx.std.fs.read_to_string(runtime_log),
+                 "Reclamation called Podman for a project without a usable OCI socket backend")
+    ctx.std.fs.write(config, overlay)
+    result = command(ctx, runner, ["--reclaim", work, str(_MAX_U64)], work, env).status()
+    _require(result.success, "Anvil could not reclaim Podman storage under disk pressure")
+    log = ctx.std.fs.read_to_string(runtime_log).splitlines()
+    _require("1" * 64 in log and "2" * 64 not in log and "3" * 64 not in log,
+             "Disk reclamation selected a live or foreign container or missed the stale container")
+    _require(not any([operation in log for operation in ["create", "start", "pull", "prune", "image"]]),
+             "Disk reclamation invoked a test or modified shared image storage")
+
+    ctx.std.fs.write(runtime_log, "")
+    result = command(ctx, runner, ["--reclaim", work, "1"], work, env).status()
+    _require(result.success and "ps" not in ctx.std.fs.read_to_string(runtime_log).splitlines(),
+             "Anvil reaped containers even though service storage had space")
+
+    ctx.std.fs.write(runtime_log, "")
+    ctx.std.fs.write(work + "/storage-root", work + "/missing")
+    result = command(ctx, runner, ["--reclaim", work, "20"], work, env).status()
+    _require(exit_code(result) == _FAILURE and "ps" not in ctx.std.fs.read_to_string(runtime_log).splitlines(),
+             "Anvil reaped containers without a disk pressure measurement")
+
+    ctx.std.fs.write(runtime_log, "")
+    ctx.std.fs.write(work + "/rootful", "")
+    result = command(ctx, runner, ["--reclaim", work, str(_MAX_U64)], work, env).status()
+    _require(exit_code(result) == _FAILURE and "ps" not in ctx.std.fs.read_to_string(runtime_log).splitlines(),
+             "Disk reclamation reached a rootful runtime")
+
+def _check_native_reclaim(ctx, runner, compiler, work, root, pod_runner):
+    if capture(ctx, "/usr/bin/id", ["-u"], root).strip() == "0":
+        return
+    project = work + "/project"
+    _fixture(ctx, project, root)
+    config = project + "/tests/Anvil.toml"
+    overlay = ctx.std.fs.read_to_string(config).replace(
+        "[test-sandbox]", '[test-sandbox]\nnetwork_policy = "hermetic_netns"',
+    ).replace(
+        "container_port = 9092",
+        'expose_ports = [{ name = "broker", container_port = 9092 }]',
+    ).replace(
+        'kind = "healthcheck", timeout_ms = 1000',
+        'kind = "tcp_banner", port = "broker", timeout_ms = 1000',
+    )
+    backend = "[test-containers.demo]\nbackend_preference = "
+    producer = work + "/scope"
+    ctx.std.fs.create_dir_all(producer + "/src")
+    ctx.std.fs.write(producer + "/Loom.toml", """[package]
+name = "@vesper-test/anvil-scope-fixture"
+version = "0.1.0"
+edition = "2026"
+capability_ceiling = ["Alloc", "Fail", "Ffi[StdEnv]", "Ffi[StdFs]"]
+
+[dependencies]
+"@vesper-test/anvil-containers" = { version = "^0.1", path = %s }
+"@vesper-std/env" = { version = "^0.1", path = %s }
+"@vesper-std/fs" = { version = "^0.1", path = %s }
+""" % tuple([json.encode(root + "/packages/" + path) for path in [
+        "vesper-anvil/containers", "vesper-std/env", "vesper-std/fs",
+    ]]))
+    ctx.std.fs.write(producer + "/src/main.ves", """use @vesper-std/env::{arg};
+use @vesper-std/fs::{IoError, write_stdout};
+use @vesper-test/anvil-containers::recovery::{local_scope};
+
+fn main() -> i64 eff [Ffi[StdEnv], Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        if let Option::Some(project) = arg(1) {
+            let scope = local_scope(in project.as_str());
+            write_stdout(in scope.tag.as_bytes());
+            return 0;
+        }
+        1
+    } with {
+        return status => status,
+        raise(_, _) => 1,
+    }
+}
+""")
+    scope_reader = work + "/read-scope"
+    _build(ctx, root, compiler, producer, scope_reader)
+    scope = capture(ctx, scope_reader, [project], root)
+    _require(len(scope) == 64, "Could not read the native recovery project scope")
+    stat = ctx.std.fs.read_to_string("/proc/self/stat")
+    live_pid = stat.split(" ", 1)[0]
+    start_time = stat.rpartition(") ")[2].split(" ")[19]
+    live_owner = live_pid + ":" + start_time
+    expired_owner = live_pid + ":" + str(int(start_time) + 1)
+    cases = {}
+    # Use an atomically generated sibling scratch directory as the nonce for
+    # all workspace names. The production reaper accepts decimal fields.
+    digest = sha256()
+    digest.update(bytes(work))
+    nonce = str(int(digest.hexdigest()[:14], 16))
+    for index, (label, tag, owner, cgroup_root) in enumerate([
+        ("stale", scope, expired_owner, ""),
+        ("live", scope, live_owner, ""),
+        ("foreign", "0" * 64, expired_owner, ""),
+        ("delegation", scope, expired_owner, "/unmatched-cgroup"),
+        ("locked", scope, expired_owner, ""),
+        ("pending", scope, expired_owner, ""),
+        ("legacy", "", "", ""),
+    ]):
+        path = "/tmp/.anvil-pod-" + nonce + "-" + str(index)
+        check(ctx, "/usr/bin/mkdir", ["-m", "700", "--", path], root)
+        ctx.defer(lambda target = path: ctx.std.fs.remove_dir_all(target) if ctx.std.fs.exists(target) else None)
+        if tag:
+            marker = "/runner-lease.pending" if label == "pending" else "/runner-lease"
+            ctx.std.fs.write(path + marker, tag + "\n" + owner + "\n" + cgroup_root)
+        ctx.std.fs.write(path + "/overlay", "owned fixture")
+        cases[label] = path
+
+    env = {"ANVIL_POD_RUNNER": pod_runner, "ANVIL_CGROUP_ROOT": ""}
+    ctx.std.fs.write(config, overlay.replace(
+        "[test-containers.demo]", backend + '["aether_microvm"]',
+    ))
+    blocked = command(ctx, runner, ["--reclaim", project, str(_MAX_U64)], root, env).status()
+    _require(not blocked.success and ctx.std.fs.exists(cases["stale"]),
+             "Reclamation removed a Linux workspace for an Aether-only project")
+    ctx.std.fs.write(config, overlay.replace(
+        "[test-containers.demo]", backend + '["linux_netns"]',
+    ))
+    check(ctx, runner, ["--reclaim", project, "1"], root, env)
+    _require(ctx.std.fs.exists(cases["stale"]), "The native reaper ran above the space threshold")
+    # Hold the same kernel lock as a running supervisor while invoking reclamation.
+    check(ctx, "/usr/bin/flock", ["-n", cases["locked"], runner, "--reclaim", project, str(_MAX_U64)], root, env)
+    _require(not ctx.std.fs.exists(cases["stale"]), "An abandoned native workspace survived")
+    for label in ["live", "foreign", "delegation", "locked", "pending", "legacy"]:
+        _require(ctx.std.fs.exists(cases[label] + "/overlay"), "Native reclamation removed " + label + " storage")
+    check(ctx, runner, ["--reclaim", project, str(_MAX_U64)], root, env)
+    _require(not ctx.std.fs.exists(cases["locked"]), "The unlocked abandoned workspace survived")
+
 def _check_fresh_podman(ctx, runner, compiler, work, root, reports, mock, watchdog):
     _fixture(ctx, work, root)
     config = work + "/tests/Anvil.toml"
@@ -439,7 +1167,7 @@ test {
 }
 """)
     fresh = _check_run(ctx, runner, compiler, work, mock, _FAILURE,
-                       reports + "/fresh-podman.xml", strict = True, watchdog = watchdog)
+                       reports + "/fresh-podman.xml", strict = True, watchdog = watchdog, execution = ["--engines", "all"])
     lease_events = [event for event in fresh.log if event in ["create", "start", "rm"]]
     _require(lease_events == ["create", "start", "rm"] * 3,
              "Podman did not release each container before starting the next test")
@@ -447,7 +1175,7 @@ test {
              and 'name="tests/endpoint.ves::test_endpoint"/>' in fresh.xml
              and 'name="tests/endpoint.ves::test_cleanup_continues"/>' in fresh.xml
              and 'name="tests/endpoint.ves::test_endpoint_extra"><failure' in fresh.xml
-             and "mock broker boot log" in fresh.service_log,
+             and "mock broker boot log" in fresh.service_log and "on every engine" not in fresh.output,
              "Per-test Podman leases lost verdicts, endpoint bindings, or failure logs")
 
     ctx.std.fs.write(work + "/remove-denied", "")
@@ -466,6 +1194,8 @@ test {
              "Podman started a fresh service before rejecting an unsupported test declaration")
     ctx.std.fs.remove_file(unsupported)
 
+    services = overlay[overlay.index("\n[test-containers.demo]"):]
+    ctx.std.fs.write(config, '[test-sandbox]\ntest_capability_ceiling = ["Fail", "Alloc"]\n' + services)
     ctx.std.fs.write(source, """// @case store(1)
 @case(store_extra(0))
 @case(nested((1 + 2)))
@@ -474,16 +1204,24 @@ fn test_rows(value: u64) -> bool { value > 0 }
 test {
     @case(store(1))
     fn rows(value: u64) -> bool { value > 0 }
+    fn test_parity() -> bool { true }
 }
 """)
     rows = _check_run(ctx, runner, compiler, work, mock, _FAILURE,
-                      reports + "/fresh-podman-rows.xml", strict = True, watchdog = watchdog)
-    _require([event for event in rows.log if event in ["create", "start", "rm"]] == ["create", "start", "rm"] * 4
-             and 'tests="4" failures="1"' in rows.xml
+                      reports + "/fresh-podman-rows.xml", strict = True, watchdog = watchdog, execution = ["--engines", "all"])
+    _require([event for event in rows.log if event in ["create", "start", "rm"]] == ["create", "start", "rm"] * 5
+             and 'tests="5" failures="1"' in rows.xml
+             and rows.output.count("on every engine") == 4
              and 'name="tests/endpoint.ves::test_rows::store"/>' in rows.xml
              and 'name="tests/endpoint.ves::test_rows::store_extra"><failure' in rows.xml
-             and 'name="tests/endpoint.ves::rows::store"/>' in rows.xml,
-             "Named cases did not keep separate service leases and compiler verdicts")
+             and 'name="tests/endpoint.ves::rows::store"/>' in rows.xml
+             and 'name="tests/endpoint.ves::test_parity"/>' in rows.xml,
+             "Fresh nullary and named cases did not preserve parity, service leases, and compiler verdicts: " + rows.output)
+    mutation = _check_run(ctx, runner, compiler, work, mock, _FAILURE,
+                          reports + "/fresh-podman-mutation.xml", strict = True, watchdog = watchdog, execution = ["--mutate"])
+    _require("requires a suite-wide run" in mutation.output and "create" not in mutation.log,
+             "Podman started a service for an unsupported fresh mutation run")
+    ctx.std.fs.write(config, overlay)
     ctx.std.fs.write(source, """// @case duplicate(1)
 @case(duplicate(2))
 fn test_rows(value: u64) -> bool { value > 0 }
@@ -517,6 +1255,148 @@ test {
                          reports + "/fresh-podman-marker-options.xml", strict = True, watchdog = watchdog)
     _require("requires ordinary nullary tests" in options.output and "create" not in options.log,
              "A test with options reached the ordinary fresh-case runner")
+
+def _check_stack_cases(ctx, runner, compiler, work, root, reports, mock, watchdog):
+    _fixture(ctx, work, root)
+    config = work + "/tests/Anvil.toml"
+    overlay = ctx.std.fs.read_to_string(config)
+    services = overlay[overlay.index("\n[test-containers.demo]"):].replace(
+        "[test-containers.demo]", '[test-containers.demo]\nbackend_preference = ["oci_socket"]\nreuse_scope = "per_test_fresh"',
+    )
+    ctx.std.fs.write(config, services)
+    source = work + "/tests/endpoint.ves"
+    ctx.std.fs.write(source, """@test(max_stack = 4_096, timeout_ms = 30_000)
+fn bounded() -> bool { true }
+
+@test(max_stack = 1)
+fn over_budget() -> bool { true }
+
+@test(timeout_ms = 30_000, max_stack = 4_096,)
+fn assertion_failed() -> bool { false }
+""")
+    checked = _check_run(ctx, runner, compiler, work, mock, _FAILURE,
+                         reports + "/fresh-stack.xml", strict = True, watchdog = watchdog)
+    _require([event for event in checked.log if event in ["create", "start", "rm"]] == ["create", "start", "rm"] * 3
+             and 'tests="3" failures="2"' in checked.xml
+             and 'name="tests/endpoint.ves::bounded"/>' in checked.xml
+             and 'name="tests/endpoint.ves::over_budget"><failure' in checked.xml
+             and 'name="tests/endpoint.ves::assertion_failed"><failure' in checked.xml
+             and "silicon.stack.budget_exceeded" in checked.output
+             and "test returned false" in checked.output,
+             "Fresh Podman stack budgets lost verifier or assertion failures: " + checked.output)
+
+    ctx.std.fs.write(source, "@test(timeout_ms = 1, max_stack = 4096) fn expires() -> bool { true }\n")
+    expired = _check_run(ctx, runner, compiler, work, mock, _FAILURE,
+                         reports + "/fresh-stack-timeout.xml", strict = True, watchdog = watchdog)
+    _require("Anvil suite timed out" in expired.output
+             and 'name="tests/endpoint.ves::expires"><failure' in expired.xml
+             and [event for event in expired.log if event in ["create", "start", "rm"]] == ["create", "start", "rm"],
+             "A stack-budgeted case exceeded its deadline without releasing the service")
+
+    for case in ["@test(max_stack = 4294967296) fn invalid() -> bool { true }",
+                 "@test(max_stack = 64, zero_alloc = 1) fn invalid() -> bool { true }",
+                 "@test(max_stack = 64, max_stack = 128) fn invalid() -> bool { true }",
+                 "test { @test(max_stack = 64) fn invalid() -> bool { true } }"]:
+        ctx.std.fs.write(source, case)
+        rejected = _check_run(ctx, runner, compiler, work, mock, _FAILURE,
+                              reports + "/fresh-stack-rejected.xml", strict = True, watchdog = watchdog)
+        _require("requires ordinary nullary tests" in rejected.output and "create" not in rejected.log,
+                 "An unsupported stack policy reached Podman")
+
+def _check_allocation_cases(ctx, runner, compiler, work, root, reports, mock, watchdog, bench):
+    _fixture(ctx, work, root)
+    overlay = work + "/tests/Anvil.toml"
+    config = ctx.std.fs.read_to_string(overlay)
+    config = config[config.index("\n[test-containers.demo]"):].replace(
+        "[test-containers.demo]", '[test-containers.demo]\nbackend_preference = ["oci_socket"]\nreuse_scope = "per_test_fresh"',
+    )
+    artifact = '\n[test-artifacts]\nvesper_bench = %s\n'
+    source = work + "/tests/endpoint.ves"
+    ctx.std.fs.write(overlay, config + artifact % json.encode(bench))
+    ctx.std.fs.write(source, """@test(max_stack = 4_096, zero_alloc = true, timeout_ms = 30_000)
+fn measured() -> bool { true }
+
+@test(zero_alloc = true)
+fn assertion_failed() -> bool { false }
+
+@test(zero_alloc = false)
+fn ordinary() -> bool { true }
+""")
+    measured = _check_run(ctx, runner, compiler, work, mock, _FAILURE,
+                          reports + "/fresh-allocation.xml", strict = True, watchdog = watchdog)
+    _require(measured.output.count("Anvil zero allocation verified in all measured windows") == 2
+             and "stack measured: worst case" in measured.output and "test returned false" in measured.output
+             and 'tests="3" failures="1"' in measured.xml
+             and 'name="tests/endpoint.ves::measured"/>' in measured.xml
+             and 'name="tests/endpoint.ves::assertion_failed"><failure' in measured.xml
+             and 'name="tests/endpoint.ves::ordinary"/>' in measured.xml,
+             "Allocation measurement did not compose with native stack and assertion verdicts: " + measured.output)
+
+    ctx.std.fs.write(source, "@test(zero_alloc = true) fn missing() -> bool { true }\n")
+    for binding, diagnostic, label in [("", "requires a vesper_bench test artifact", "missing"),
+                                       (artifact % json.encode("/usr/bin/true"), "did not obtain zero-allocation evidence", "silent")]:
+        ctx.std.fs.write(overlay, config + binding)
+        rejected = _check_run(ctx, runner, compiler, work, mock, _FAILURE,
+                              reports + "/fresh-allocation-" + label + ".xml", strict = True, watchdog = watchdog)
+        _require(diagnostic in rejected.output and "PASS" not in rejected.output
+                 and [event for event in rejected.log if event in ["create", "start", "rm"]] == ["create", "start", "rm"],
+                 "Missing allocation evidence passed or left a service lease")
+
+    ctx.std.fs.write(overlay, config + artifact % json.encode(bench))
+    ctx.std.fs.write(source, '''@test(zero_alloc = true)
+fn uses_text() -> bool { let text = "anvil"; text == "anvil" }
+''')
+    unsupported = _check_run(ctx, runner, compiler, work, mock, _FAILURE,
+                             reports + "/fresh-allocation-unsupported.xml", strict = True, watchdog = watchdog)
+    _require("bench string/aggregate expressions are unsupported" in unsupported.output
+             and "PASS" not in unsupported.output,
+             "An unsupported scalar profile passed without allocation evidence")
+
+def _check_case_deadline(ctx, runner, compiler, work, root, reports, mock, watchdog):
+    _fixture(ctx, work, root)
+    config = work + "/tests/Anvil.toml"
+    overlay = ctx.std.fs.read_to_string(config)
+    depth = len([segment for segment in work.split("/") if segment])
+    process_path = "../" * depth + root.lstrip("/") + "/packages/vesper-std/process"
+    overlay = overlay.replace('"Ffi[StdEnv]"]', '"Ffi[StdEnv]", "Ffi[StdProcess]"]', 1)
+    overlay = overlay.replace("[dev-dependencies]", """[dev-dependencies]
+"@vesper-std/process" = { version = "^0.1", path = %s, effects = ["Ffi[StdProcess]"] }""" % json.encode(process_path))
+    overlay = overlay.replace("[test-containers.demo]", '[test-containers.demo]\nreuse_scope = "per_test_fresh"')
+    ctx.std.fs.write(config, overlay)
+    source = work + "/tests/endpoint.ves"
+    ctx.std.fs.write(source, """use @vesper-std/process::{arg, command, release, spawn, wait};
+
+@test(timeout_ms = 1_000)
+fn expires() -> bool eff [Ffi[StdProcess]] {
+    let mut spec = command(in "/usr/bin/sleep");
+    arg(inout spec, in "2");
+    match spawn(sink spec) {
+        Result::Ok(child) => {
+            let mut child = child;
+            let _ = wait(inout child);
+            release(sink child);
+            true
+        },
+        Result::Err(_) => false,
+    }
+}
+
+@test
+fn after_expiry() -> bool { true }
+""")
+    timed = _check_run(ctx, runner, compiler, work, mock, _FAILURE,
+                       reports + "/fresh-timeout.xml", strict = True, watchdog = watchdog)
+    _require([event for event in timed.log if event in ["create", "start", "rm"]] == ["create", "start", "rm"] * 2
+             and "Anvil suite timed out" in timed.output
+             and 'name="tests/endpoint.ves::expires"><failure' in timed.xml
+             and 'name="tests/endpoint.ves::after_expiry"/>' in timed.xml,
+             "A fresh timeout did not report failure, release its service, and continue")
+    for invalid in [0, 120001]:
+        ctx.std.fs.write(source, "@test(timeout_ms = %d) fn invalid() -> bool { true }" % invalid)
+        rejected = _check_run(ctx, runner, compiler, work, mock, _FAILURE,
+                              reports + "/fresh-timeout-invalid-%d.xml" % invalid, strict = True, watchdog = watchdog)
+        _require("requires ordinary nullary tests" in rejected.output and "create" not in rejected.log,
+                 "An invalid timeout reached service startup")
 
 def _check_manifested_test_ceiling(ctx, runner, compiler, work, reports):
     ctx.std.fs.create_dir_all(work + "/src")
@@ -559,6 +1439,11 @@ def _check_manifested_test_ceiling(ctx, runner, compiler, work, reports):
     invalid = _check_run(ctx, runner, compiler, work, "", _USAGE_ERROR, reports + "/manifested-ceiling-invalid.xml", strict = True)
     _require("Anvil suite" not in invalid.output, "A malformed test ceiling reached a consumer suite")
 
+    ctx.std.fs.write(config, '[test-sandbox]\nnetwork_polciy = "hermetic_netns"\n')
+    unknown = _check_run(ctx, runner, compiler, work, "", _USAGE_ERROR, reports + "/manifested-sandbox-invalid.xml", strict = True)
+    _require("valid Loom manifest" in unknown.output and "Anvil suite" not in unknown.output,
+             "A misspelled sandbox setting let a manifested suite run")
+
 def _check_fresh_manifested(ctx, runner, compiler, work, root, reports, mock, watchdog):
     _fixture(ctx, work, root)
     tests = work + "/tests"
@@ -580,6 +1465,9 @@ def _check_fresh_manifested(ctx, runner, compiler, work, root, reports, mock, wa
 
 fn matches(in text: Str) -> bool { text == "fixture" }
 
+@test(max_stack = 4_096)
+fn root_budgeted() -> bool { helper() }
+
 test {
     fn test_dependency_and_asset() -> bool { helper() && matches(in include_str("data.txt")) }
     fn test_anvil_fresh_case() -> bool { true }
@@ -588,6 +1476,8 @@ test {
     ctx.std.fs.write(tests + "/src/rows.ves", """// @case pass(1)
 @case(fail(0))
 fn run_row(value: u64) -> bool { value > 0 }
+
+fn root_budgeted() -> bool { false }
 """)
     nested = manifest.replace("fresh-root", "fresh-nested") + """
 [dependencies]
@@ -596,18 +1486,23 @@ fn run_row(value: u64) -> bool { value > 0 }
     nested_path = tests + "/nested/Loom.toml"
     ctx.std.fs.write(nested_path, nested)
     ctx.std.fs.write(tests + "/nested/src/lib.ves", "test { fn test_inactive() -> bool { false } }\n")
-    ctx.std.fs.write(tests + "/nested/src-linux/lib.ves", """use @vesper-test/anvil-ci-fixture::{fixture};
-test { @test fn active() -> bool { fixture() } }
+    ctx.std.fs.write(tests + "/nested/src-linux/main.ves", """use @vesper-test/anvil-ci-fixture::{fixture};
+
+@test(max_stack = 4_096)
+fn active() -> bool { fixture() }
 """)
     result = _check_run(ctx, runner, compiler, work, mock, _FAILURE,
                         reports + "/fresh-manifested.xml", strict = True, watchdog = watchdog)
-    _require([event for event in result.log if event in ["create", "start", "rm"]] == ["create", "start", "rm"] * 6
-             and len([line for line in result.output.splitlines() if line == "tests: 1 passed, 0 failed (0 file error(s))"]) == 5
+    _require([event for event in result.log if event in ["create", "start", "rm"]] == ["create", "start", "rm"] * 7
+             and len([line for line in result.output.splitlines() if line == "tests: 1 passed, 0 failed (0 file error(s))"]) == 6
              and len([line for line in result.output.splitlines() if line == "tests: 0 passed, 1 failed (0 file error(s))"]) == 1
-             and 'tests="6" failures="1"' in result.xml
+             and 'tests="7" failures="1"' in result.xml
              and 'name="tests/src/lib.ves::test_dependency_and_asset"/>' in result.xml
              and 'name="tests/src/rows.ves::run_row::fail"><failure' in result.xml
-             and 'name="tests/nested/src-linux/lib.ves::active"/>' in result.xml
+             and 'name="tests/nested/src-linux/main.ves::active"/>' in result.xml
+             and 'name="tests/src/lib.ves::root_budgeted"/>' in result.xml
+             and "stack root_budgeted: worst case" in result.output
+             and "stack active: worst case" in result.output
              and 'name="tests/endpoint.ves::test_endpoint"/>' in result.xml,
              "Manifested cases did not preserve package-relative inputs, platform sources, and independent verdicts")
     _require(ctx.std.fs.read_to_string(nested_path) == nested
@@ -620,6 +1515,22 @@ test { @test fn active() -> bool { fixture() } }
              "A manifested case exceeded the project ceiling before service preflight")
     ctx.std.fs.write(nested_path, nested)
 
+    submodule = tests + "/src/submodule.ves"
+    root_source = tests + "/src/lib.ves"
+    original_source = ctx.std.fs.read_to_string(root_source)
+    ctx.std.fs.write(submodule, "@test(max_stack = 4096, timeout_ms = 30000) pub fn root_budgeted() -> bool { true }\n")
+    ctx.std.fs.write(root_source, original_source + "\npub use self::submodule::{root_budgeted as exported_budget};\n")
+    named = _check_run(ctx, runner, compiler, work, mock, _FAILURE,
+                       reports + "/fresh-manifested-submodule-stack.xml", strict = True, watchdog = watchdog)
+    _require([event for event in named.log if event in ["create", "start", "rm"]] == ["create", "start", "rm"] * 8
+             and 'tests="8" failures="1"' in named.xml
+             and 'name="tests/src/submodule.ves::root_budgeted"/>' in named.xml
+             and "stack exported_budget: worst case" in named.output
+             and "stack root_budgeted: worst case" in named.output,
+             "Named-module stack verification did not use the compiler's re-exported identity: " + named.output)
+    ctx.std.fs.remove_file(submodule)
+    ctx.std.fs.write(root_source, original_source)
+
     link = tests + "/linked.txt"
     check(ctx, "ln", ["-s", "data.txt", link], work)
     linked = _check_run(ctx, runner, compiler, work, mock, _FAILURE,
@@ -627,6 +1538,32 @@ test { @test fn active() -> bool { fixture() } }
     _require("could not stage the consumer suite" in linked.output and "create" not in linked.log,
              "A linked package input reached a fresh service")
     ctx.std.fs.remove_file(link)
+
+def _check_shards(ctx, runner, work):
+    for name, scratch in [("a", 1000), ("b space", 400), ("c", 300), ("d", 100), ("e", 100)]:
+        project = work + "/" + name
+        ctx.std.fs.create_dir_all(project + "/tests")
+        ctx.std.fs.write(project + "/Loom.toml", _FIXTURE_PACKAGE)
+        ctx.std.fs.write(project + "/tests/Anvil.toml", "[test-sandbox]\nscratch_quota_mib = %d\n" % scratch)
+    projects = [work + "/" + name for name in ["a", "b space", "c", "d", "e"]]
+    first = struct(ordinal = 1, count = 2)
+    second = struct(ordinal = 2, count = 2)
+    expected_first = [projects[0], projects[4]]
+    expected_second = projects[1:4]
+    _require(_sharded_projects(ctx, work, runner, projects, first) == expected_first
+             and _sharded_projects(ctx, work, runner, reversed(projects), second) == expected_second
+             and _sharded_projects(ctx, work, runner, projects + [projects[0] + "/."], first) == expected_first,
+             "Anvil shards did not balance memory, preserve paths, or deduplicate aliases deterministically")
+    excess = struct(ordinal = _MAX_U64, count = _MAX_U64)
+    _require(not _sharded_projects(ctx, work, runner, projects, excess),
+             "An empty Anvil shard selected projects")
+    invalid = command(ctx, runner, ["--select-shard", "0", "2"] + projects, work).stdout("piped").stderr("piped").spawn().wait_with_output()
+    _require(exit_code(invalid.status) == _USAGE_ERROR and not invalid.stdout and "one-based index" in invalid.stderr,
+             "An invalid Anvil shard produced assignments")
+    ctx.std.fs.write(projects[1] + "/tests/Anvil.toml", "[test-sandbox]\nscratch_quota_mib = -1\n")
+    malformed = command(ctx, runner, ["--select-shard", "1", "2"] + projects, work).stdout("piped").stderr("piped").spawn().wait_with_output()
+    _require(exit_code(malformed.status) == _USAGE_ERROR and not malformed.stdout,
+             "Anvil emitted assignments before validating every project plan")
 
 def _check_selection(ctx, runner, work):
     root_manifest = work + "/project/Loom.toml"
@@ -651,9 +1588,31 @@ def _check_selection(ctx, runner, work):
     _require(_affected(ctx, work, runner, work + "/project", changes),
              "A configured artifact with unknown build inputs caused a project to be skipped")
     ctx.std.fs.write(overlay, original)
+    production = ctx.std.fs.read_to_string(root_manifest)
+    ctx.std.fs.write(root_manifest, production + "\n" + original)
+    ctx.std.fs.remove_file(overlay)
+    ctx.std.fs.write(changes, "deps/dev/src/lib.ves\x00")
+    _require(_affected(ctx, work, runner, work + "/project", changes),
+             "Anvil did not follow an inline test-only dependency")
+    ctx.std.fs.write(changes, "other/readme.md\x00")
+    _require(not _affected(ctx, work, runner, work + "/project", changes),
+             "Inline test dependencies selected an unrelated change")
+    ctx.std.fs.write(root_manifest, production)
+    ctx.std.fs.write(overlay, original)
     ctx.std.fs.write(transitive, '[dependencies]\n"@example/unknown" = { version = "^1" }\n')
     _require(_affected(ctx, work, runner, work + "/project", changes),
              "An unresolved dependency caused a project to be skipped")
+
+def _check_harness_selection(ctx, runner, root, changes):
+    projects = [root + "/packages/vesper-std/test", root + "/packages/vesper-std/toml"]
+    for path, expected in [
+        ("crates/vesper-bench-pmu/vesper/src-linux/lib.ves", projects),
+        ("packages/vesper-std/fs/src/lib.ves", projects),
+        ("packages/vesper-std/test/src/lib.ves", projects[:1]),
+        ("docs/manuscript/content.typ", []),
+    ]:
+        selected = _select_affected_projects(ctx, root, runner, projects, [path], changes)
+        _require(selected == expected, "Unexpected Anvil harness selection for " + path)
 
 def _check_traces(ctx, runner, compiler, work, reports):
     _fixture(ctx, work, ctx.std.env.aspect_root_dir())
@@ -687,6 +1646,91 @@ def _check_traces(ctx, runner, compiler, work, reports):
     _check_run(ctx, runner, compiler, work, "", _FAILURE, reports + "/no-stale-trace.xml", trace_dir = stale_dir)
     _require(not ctx.std.fs.exists(stale_dir), "Anvil archived an unrelated stale trace")
 
+def _check_build_events(ctx, runner, compiler, work, reports):
+    _fixture(ctx, work, ctx.std.env.aspect_root_dir())
+    ctx.std.fs.write(work + "/tests/Anvil.toml", "")
+    test_path = work + "/tests/endpoint.ves"
+    path = reports + "/build-events.jsonl"
+    label = "//integration:consumer"
+    invocation_id = "72db0a51-6ee3-4f9f-b601-baf72c708dfa"
+    env = {
+        "ANVIL_BEP_FILE": path,
+        "ANVIL_BEP_LABEL": label,
+        "ANVIL_BEP_INVOCATION_ID": invocation_id,
+        "ROLE": "developer",
+    }
+    for (value, code, verdict) in [("true", 0, "PASSED"), ("false", 1, "FAILED"), (None, 2, "INCOMPLETE")]:
+        if value == None:
+            ctx.std.fs.write(work + "/tests/Anvil.toml", "[test-sandbox\n")
+        else:
+            ctx.std.fs.write(test_path, "test { fn test_bep() -> bool { " + value + " } }\n")
+        result = command(ctx, runner, [work, compiler], work, env).stdout("piped").stderr("piped").spawn().wait_with_output()
+        _require(exit_code(result.status) == code, result.stdout + result.stderr)
+        events = [json.decode(line) for line in ctx.std.fs.read_to_string(path).splitlines()]
+        _require(events[0]["started"]["uuid"] == invocation_id, "Anvil omitted the Build Event invocation ID")
+        _require(events[0]["children"] == [event["id"] for event in events[1:]], "Anvil emitted an incomplete Build Event graph")
+        _require(events[2]["id"]["testResult"]["label"] == label, "Anvil omitted the Build Event target label")
+        _require(events[2]["testResult"]["status"] == verdict and events[3]["testSummary"]["overallStatus"] == verdict,
+                 "Anvil emitted the wrong Build Event verdict")
+        _require(events[-1]["lastMessage"] and events[-1]["finished"]["exitCode"]["code"] == code,
+                 "Anvil emitted the wrong Build Event terminal exit status")
+    ctx.std.fs.remove_file(path)
+    env["ANVIL_BEP_LABEL"] = "//integration:.."
+    result = command(ctx, runner, [work, compiler], work, env).stdout("piped").stderr("piped").spawn().wait_with_output()
+    _require(exit_code(result.status) == 2 and "ANVIL_BEP_FILE requires" in result.stderr and not ctx.std.fs.exists(path),
+             "Anvil accepted an invalid Build Event target label")
+
+def _check_bazel_scheduling(ctx, runner, compiler, scratch, reports, root):
+    ctx.std.fs.create_dir_all(reports)
+    cases = []
+    for index, (name, answer) in enumerate([("project ' dollar $", "true"), ("failing project", "false")]):
+        path = scratch + "/" + name
+        report = reports + "/project-%d.xml" % (index + 1)
+        _fixture(ctx, path, root)
+        ctx.std.fs.write(path + "/tests/Anvil.toml", "")
+        ctx.std.fs.write(path + "/tests/endpoint.ves", "test { fn test_result() -> bool { " + answer + " } }\n")
+        cases.append(struct(project = path, argv = [_STRICT, path, compiler], env = {
+            "ROLE": "CI",
+            "ANVIL_JUNIT": report,
+        }))
+    rc = _run_bazel_integrations(ctx, root, scratch, runner, cases, reports, "256")
+    _require(rc == 3, "Bazel did not report the failing Anvil project")
+    build = ctx.std.fs.read_to_string(scratch + "/BUILD.bazel")
+    _require(build.count('"resources:memory:256"') == 2 and
+             build.count('"ANVIL_MEMORY_BUDGET_MIB":"256"') == 2,
+             "Bazel test reservations differ from Anvil runtime admission")
+    _require('failures="0"' in ctx.std.fs.read_to_string(reports + "/project-1.xml") and
+             'failures="1"' in ctx.std.fs.read_to_string(reports + "/project-2.xml"),
+             "Bazel did not preserve Anvil JUnit results")
+    events = [json.decode(line) for line in ctx.std.fs.read_to_string(reports + "/build-events.jsonl").splitlines()]
+    verdicts = {event["id"]["testSummary"]["label"]: event["testSummary"]["overallStatus"]
+                for event in events if "testSummary" in event}
+    _require(verdicts == {"//:project_1": "PASSED", "//:project_2": "FAILED"},
+             "Bazel did not report both Anvil project results")
+
+def _test_bazel(ctx):
+    usage = "aspect ci tests anvil-bazel -- [--compiler COMPILER] [--junit-dir DIR]"
+    options = _options(ctx, usage, False)
+    if options == None:
+        return 0
+    _require(ctx.std.env.os() == "linux", "Anvil Bazel scheduling tests require Linux")
+    root = ctx.std.env.aspect_root_dir()
+    compiler = _compiler(ctx, root, options.compiler)
+    scratch = scratch_dir(ctx, "vesper-anvil-bazel-regression-")
+    runner = scratch + "/vesper-anvil"
+    _build(ctx, root, compiler, _RUNNER, runner)
+    _check_bazel_scheduling(ctx, runner, compiler, scratch, options.junit_dir or scratch + "/reports", root)
+    ctx.std.io.stdout.write("Verified Bazel admission, Anvil JUnit and native Bazel build events\n")
+    return 0
+
+anvil_bazel_tests = task(
+    kind = "anvil-bazel",
+    group = ["ci", "tests"],
+    summary = "Test the host-local Bazel scheduler for Anvil integration",
+    implementation = _test_bazel,
+    args = {"tool_args": args.trailing_var_args(description = "Optional --compiler COMPILER and --junit-dir DIR.")},
+)
+
 def _check_execution_controls(ctx, runner, compiler, work, reports):
     _fixture(ctx, work, ctx.std.env.aspect_root_dir())
     ctx.std.fs.write(work + "/tests/Anvil.toml", "")
@@ -703,6 +1747,36 @@ test {
     ])
     _require("KILLED is_zero" in mutation.output and "1 killed, 0 survived" in mutation.output,
              "The consumer did not kill the selected production mutation")
+
+def _check_host_requirement(ctx, runner, compiler, work, reports, mock, netns, capability):
+    _fixture(ctx, work, ctx.std.env.aspect_root_dir())
+    overlay = work + "/tests/Anvil.toml"
+    setting = "require_" + capability
+    requirement = setting + " = true"
+    required = ctx.std.fs.read_to_string(overlay).replace("[test-sandbox]", "[test-sandbox]\n" + requirement)
+    report = reports + "/" + capability
+    diagnostic = capability.upper()
+    ctx.std.fs.write(overlay, required)
+    local = _check_run(ctx, runner, compiler, work, mock, _UNSUPPORTED, report + "-local.xml")
+    _require(not local.log and 'skipped="1"' in local.xml and diagnostic in local.xml,
+             "A missing " + diagnostic + " probe did not report a local skip")
+    strict = _check_run(ctx, runner, compiler, work, mock, _FAILURE, report + "-strict.xml",
+                        strict = True, netns = "/usr/bin/true")
+    _require(not strict.log and 'failures="1"' in strict.xml and diagnostic in strict.xml,
+             "A helper with no " + diagnostic + " confirmation allowed a strict run")
+    ci = _check_run(ctx, runner, compiler, work, mock, _FAILURE, report + "-ci.xml", role = "CI")
+    _require(not ci.log and 'failures="1"' in ci.xml and diagnostic in ci.xml,
+             "CI skipped a required " + diagnostic + " capability")
+    probe = command(ctx, netns, ["--probe-" + capability], work).stdout("null").stderr("null").status()
+    actual = _check_run(ctx, runner, compiler, work, mock, 0 if probe.success else _FAILURE,
+                        report + "-host.xml", strict = True, netns = netns)
+    _require(("PASS test_endpoint" in actual.output and "create" in actual.log) if probe.success else
+             (not actual.log and diagnostic in actual.xml),
+             "The runner disagreed with the Linux " + diagnostic + " probe")
+    ctx.std.fs.write(overlay, required.replace(requirement, setting + ' = "true"'))
+    invalid = _check_run(ctx, runner, compiler, work, mock, _USAGE_ERROR, report + "-invalid.xml")
+    _require(not invalid.log and "valid Loom manifest" in invalid.xml,
+             "A non-Boolean " + diagnostic + " requirement reached runtime execution")
 
 def _check_netns(ctx, runner, compiler, work, reports, mock, netns):
     _fixture(ctx, work, ctx.std.env.aspect_root_dir())
@@ -814,6 +1888,7 @@ capability_ceiling = ["Alloc", "Fail"]
     config_path = project + "/tests/Anvil.toml"
     config = """[test-sandbox]
 network_policy = "hermetic_netns"
+hardware_pmu = false
 test_capability_ceiling = ["Alloc", "Fail"]
 [dev-dependencies]
 "@vesper-test/cache-dependency" = { version = "^0.1", path = "../dependency" }
@@ -847,6 +1922,16 @@ test { fn test_runner_verdict() -> bool { fixture() } }
     ctx.std.fs.write(record, "corrupt")
     _require(suite in capture(ctx, runner, invocation, root, environment), "A damaged verdict skipped the suite")
     _require(hit in capture(ctx, runner, invocation, root, environment), "A repaired verdict was unavailable")
+    pmu_config = config.replace("hardware_pmu = false", "hardware_pmu = true")
+    ctx.std.fs.write(config_path, pmu_config)
+    for _ in [0, 1]:
+        result = capture(ctx, runner, invocation, root, environment)
+        _require(suite in result and hit not in result and len(ctx.std.fs.read_dir(directory)) == 1,
+                 "A PMU suite reused or published a verdict")
+    ctx.std.fs.write(config_path, pmu_config.replace("= true", '= "true"'))
+    invalid = command(ctx, runner, invocation, root, environment).stdout("piped").stderr("piped").spawn().wait_with_output()
+    _require(exit_code(invalid.status) == _USAGE_ERROR and suite not in invalid.stdout,
+             "A non-Boolean PMU declaration reached the consumer")
     ctx.std.fs.write(config_path, config.replace('["Alloc", "Fail"]', '["Alloc", "Fail", "Ffi[StdEnv]"]'))
     for _ in [0, 1]:
         _require(suite in capture(ctx, runner, invocation, root, environment)
@@ -957,8 +2042,8 @@ capability_ceiling = ["Alloc", "Fail", "Ffi[StdProcess]"]
 "@vesper-test/blackbox" = { version = "^0.1", path = %s }
 """ % json.encode(root + "/" + _PACKAGE + "/blackbox"))
     ctx.std.fs.write(work + "/src/main.ves", """use @vesper-test/blackbox::{
-    BlackBoxError, BlackBoxProc, Completion, Limits, add_arg, discard, finish, prepare,
-    read_frame_timeout, start_piped, stop, write_frame
+    BlackBoxError, BlackBoxProc, Completion, Limits, add_arg, discard, end_input, finish, prepare,
+    read_bytes_timeout, read_frame_timeout, start_piped, stop, write_bytes, write_frame
 };
 
 const COMPILER: Str = %s;
@@ -1055,12 +2140,77 @@ fn blocked_input(limits: Limits) -> bool eff [Ffi[StdProcess]] {
     }
 }
 
+fn expect_bytes(inout child: BlackBoxProc, in expected: Slice[u8]) -> bool eff [Ffi[StdProcess]] {
+    match read_bytes_timeout(inout child, expected.len(), REQUEST_TIMEOUT) {
+        Result::Ok(bytes) => bytes.as_slice().eq(in expected),
+        Result::Err(_) => false,
+    }
+}
+
+fn binary_exchange(inout child: BlackBoxProc) -> bool eff [Ffi[StdProcess]] {
+    let mut request = ChunkSeq::new[u8]();
+    request.push(0);
+    request.push(255);
+    request.push(13);
+    request.push(10);
+    if write_bytes(inout child, in request[0..2], REQUEST_TIMEOUT) != Result::Ok(()) {
+        return false;
+    }
+    if let Result::Err(BlackBoxError::FrameTimedOut) = read_bytes_timeout(inout child, 3, 20) {
+        ()
+    } else {
+        return false;
+    };
+    if write_bytes(inout child, in request[2..4], REQUEST_TIMEOUT) != Result::Ok(())
+        || !expect_bytes(inout child, in request[0..3])
+        || !expect_bytes(inout child, in request[3..4])
+    {
+        return false;
+    }
+    if let Result::Err(BlackBoxError::FrameLimitExceeded) = read_bytes_timeout(inout child, CAPTURE, 0) {
+        ()
+    } else {
+        return false;
+    };
+    end_input(inout child);
+    if let Result::Err(BlackBoxError::FrameEnded) = read_bytes_timeout(inout child, 1, REQUEST_TIMEOUT) {
+        true
+    } else {
+        false
+    }
+}
+
+fn binary_transport(limits: Limits) -> bool eff [Ffi[StdProcess]] {
+    let spec = match prepare(in "/usr/bin/cat", in WORK, limits) {
+        Result::Ok(spec) => spec,
+        Result::Err(_) => return false,
+    };
+    let mut child = match start_piped(sink spec) {
+        Result::Ok(child) => child,
+        Result::Err(_) => return false,
+    };
+    if !binary_exchange(inout child) {
+        let _ = stop(sink child);
+        return false;
+    }
+    match finish(sink child) {
+        Result::Ok(output) => match output.completion {
+            Completion::Exited(exit) => exit.exited && exit.code == 0 && !output.truncated,
+            _ => false,
+        },
+        Result::Err(_) => false,
+    }
+}
+
 fn main() -> i64 eff [Ffi[StdProcess]] {
     let limits = Limits { timeout_ms: REQUEST_TIMEOUT, capture_bytes_per_stream: CAPTURE };
     if !lsp(limits) {
         return 1;
     }
-    if blocked_input(limits) { 0 } else { 2 }
+    if !blocked_input(limits) {
+        return 2;
+    }
+    if binary_transport(limits) { 0 } else { 3 }
 }
 """ % (
         json.encode(compiler),
@@ -1126,6 +2276,7 @@ def _check_isolated_replay(ctx, runner, compiler, work, reports, netns, bubblewr
     if not supported.success:
         return
 
+    replay_environment = _replay_environment(ctx, compiler, ctx.std.env.aspect_root_dir())
     ctx.std.fs.remove_file(work + "/tests/endpoint.ves")
     suite = work + "/tests/replay-consumer"
     ctx.std.fs.create_dir_all(suite + "/src")
@@ -1154,7 +2305,7 @@ def _check_isolated_replay(ctx, runner, compiler, work, reports, netns, bubblewr
              not ctx.std.fs.exists(suite + "/target/anvil/prop_isolated_replay.vchrono") and
              ctx.std.fs.read_to_string(stale) == "VCHRONO1stale",
              "Isolated replay included stale output or changed the original suite directory")
-    check(ctx, compiler, ["replay", capsule, "--key-file", key], work)
+    check(ctx, compiler, ["replay", capsule, "--key-file", key], work, replay_environment)
 
 def _check_filesystem_sandbox(ctx, runner, compiler, work, reports, netns):
     root = ctx.std.env.aspect_root_dir()
@@ -1425,6 +2576,14 @@ test {
         _require("Anvil Linux " + label + " ready" in result and "PASS test_pod_mounts" in result,
                  "A native pod suite lost its service network or requested mount policy")
         _require(ctx.std.fs.read_to_string(allowed) == "declared", "A native pod suite changed its declared read-only fixture")
+    source_path = work + "/tests/endpoint.ves"
+    ctx.std.fs.write(source_path, ctx.std.fs.read_to_string(source_path).replace('"newnew"', '"unexpected"'))
+    failed = command(ctx, runner, command_line, root, environment).stdout("piped").stderr("piped").spawn().wait_with_output()
+    logs = ctx.std.fs.read_to_string(environment["ANVIL_CONTAINER_LOG"])
+    _require(exit_code(failed.status) == _FAILURE and "FAIL test_pod_mounts" in failed.stdout
+             and logs.count("=== native service ") == 2 and logs.count("url:/kept") == 2,
+             "The failing native pod suite did not preserve the real service output")
+    ctx.std.fs.remove_file(environment["ANVIL_CONTAINER_LOG"])
 
 def _check_native_pod_runner(ctx, runner, compiler, work, pins, layout, netns, probe, pod_runner, umoci, bubblewrap, busybox):
     root = ctx.std.env.aspect_root_dir()
@@ -1452,6 +2611,7 @@ readiness_probe = { kind = "tcp_banner", port = "http", timeout_ms = 5000 }
         "ANVIL_OCI_LAYOUT": layout, "ANVIL_NETNS": netns, "ANVIL_TCP_PROBE": probe,
         "ANVIL_POD_RUNNER": pod_runner, "ANVIL_UMOCI": umoci, "ANVIL_BWRAP": bubblewrap,
         "ANVIL_PODMAN": "/usr/bin/false", "ANVIL_JUNIT": work + "/native-pod.xml",
+        "ANVIL_CONTAINER_LOG": work + "/native-services.log",
         "ANVIL_CGROUP_ROOT": "",
     }
     command_line = [_STRICT, work, compiler]
@@ -1468,6 +2628,8 @@ readiness_probe = { kind = "tcp_banner", port = "http", timeout_ms = 5000 }
              "The runner did not run the suite on its native pod")
     _require('tests="1" failures="0"' in ctx.std.fs.read_to_string(environment["ANVIL_JUNIT"]),
              "The native suite did not report a passing JUnit test")
+    _require(not ctx.std.fs.exists(environment["ANVIL_CONTAINER_LOG"]),
+             "A passing native pod suite emitted service logs")
     ctx.std.fs.write(config_path, config.replace("per_suite_isolated_topic", "aether_snapshot_fork"))
     snapshot_plan = json.decode(capture(ctx, runner, ["--plan", work], root))
     _require(snapshot_plan["service_count"] == 2, "Snapshot fork scope prevented resource planning")
@@ -1506,6 +2668,10 @@ fn native_row(value: u64) -> bool { value > 0 }
              and 'name="tests/endpoint.ves::native_row::native_pass"/>' in case_report
              and 'name="tests/endpoint.ves::native_row::native_fail"><failure' in case_report,
              "Per-test Linux pods did not isolate overlapping names and preserve compiler verdicts")
+    fresh_logs = ctx.std.fs.read_to_string(environment["ANVIL_CONTAINER_LOG"])
+    _require(fresh_logs.count("=== native service ") == 6,
+             "The native log artifact did not include both services from all three failed cases")
+    ctx.std.fs.remove_file(environment["ANVIL_CONTAINER_LOG"])
     ineligible = work + "/tests/unsupported.ves"
     ctx.std.fs.write(ineligible, '// @case sample: 1\nfn test_parameter(value: u64) -> bool { value == 1 }\n')
     rejected = command(ctx, runner, command_line, root, environment).stdout("piped").stderr("piped").spawn().wait_with_output()
@@ -1525,6 +2691,25 @@ test_capability_ceiling = ["Alloc", "Fail"]
     _require("PASS test_pod_verdict" in fresh and "Anvil verdict cache hit" in reused
              and "PASS test_pod_verdict" not in reused,
              "A pure native pod suite did not reuse its verdict")
+    ctx.std.fs.write(config_path, pure_config.replace("per_suite_isolated_topic", "per_test_fresh"))
+    ctx.std.fs.write(work + "/tests/endpoint.ves", """@test(max_stack = 4_096, timeout_ms = 30_000)
+fn stack_checked() -> bool { true }
+
+test {
+    fn test_pure_pod() -> bool { true }
+    @case(positive(2))
+    fn pure_row(value: u64) -> bool { value > 0 }
+}
+""")
+    parity_run = command(ctx, runner, ["--engines", "all"] + command_line, root, environment).stdout("piped").stderr("piped").spawn().wait_with_output()
+    parity = parity_run.stdout + parity_run.stderr
+    _require(parity_run.status.success and parity.count("Anvil Linux pod network namespace ready") == 3
+             and parity.count("on every engine") == 3 and "Anvil verdict cache hit" not in parity
+             and "stack stack_checked: worst case" in parity
+             and 'tests="3" failures="0"' in ctx.std.fs.read_to_string(environment["ANVIL_JUNIT"]),
+             "Fresh native runs did not compare and budget cases on separate pods: " + parity)
+    ctx.std.fs.write(config_path, pure_config)
+    ctx.std.fs.write(work + "/tests/endpoint.ves", "test { fn test_pod_verdict() -> bool { true } }\n")
     blobs = layout + "/blobs/sha256/"
     pinned_manifest = json.decode(ctx.std.fs.read_to_string(blobs + pins[1].split("@sha256:")[1]))
     config_blob = blobs + pinned_manifest["config"]["digest"].removeprefix("sha256:")
@@ -1574,7 +2759,12 @@ test_capability_ceiling = ["Alloc", "Fail"]
 def _check_oci_bundle(ctx, compiler, work, root, netns, probe, runner, pod_runner):
     umoci = ctx.std.env.var("ANVIL_UMOCI") or "/usr/bin/umoci"
     bubblewrap = "/usr/bin/bwrap"
+    busybox = ctx.std.env.var("ANVIL_BUSYBOX_STATIC")
+    if busybox:
+        _require(ctx.std.fs.exists(busybox), "ANVIL_BUSYBOX_STATIC must name a static BusyBox executable")
     if not ctx.std.fs.exists(umoci) or not ctx.std.fs.exists(bubblewrap):
+        _require(not busybox, "The requested native Anvil regression requires Umoci and Bubblewrap")
+        ctx.std.io.stdout.write("Skipped native OCI bundle checks because Umoci or Bubblewrap is unavailable\n")
         return
     available = command(ctx, bubblewrap, [
         "--unshare-user", "--disable-userns", "--unshare-net", "--ro-bind", "/usr", "/usr",
@@ -1582,6 +2772,8 @@ def _check_oci_bundle(ctx, compiler, work, root, netns, probe, runner, pod_runne
         "--", "/usr/bin/true",
     ], root).stderr("null").status()
     if not available.success:
+        _require(not busybox, "The requested native Anvil regression requires Bubblewrap user and network namespaces")
+        ctx.std.io.stdout.write("Skipped native OCI bundle checks because Bubblewrap cannot create the namespaces\n")
         return
 
     first = work + "/first"
@@ -1591,10 +2783,8 @@ def _check_oci_bundle(ctx, compiler, work, root, netns, probe, runner, pod_runne
     outputs = work + "/outputs"
     for directory in [first + "/bucket", second + "/bucket", blobs, outputs, work + "/src"]:
         ctx.std.fs.create_dir_all(directory)
-    busybox = ctx.std.env.var("ANVIL_BUSYBOX_STATIC")
     process = {"Cmd": ["/bin/true"]}
     if busybox:
-        _require(ctx.std.fs.exists(busybox), "ANVIL_BUSYBOX_STATIC must name a static BusyBox executable")
         ctx.std.fs.create_dir_all(first + "/bin")
         ctx.std.fs.create_dir_all(first + "/app")
         data = ctx.std.fs.open(busybox).read()
@@ -1636,9 +2826,9 @@ def _check_oci_bundle(ctx, compiler, work, root, netns, probe, runner, pod_runne
     if busybox:
         process["Cmd"] = ["sleep", "30"]
         sleep_pin = _bundle_fixture_pin(ctx, blobs, layers, process)
-        process["Cmd"] = ["httpd", "-f", "-p", "127.0.0.1:18080", "-h", "/"]
+        process["Cmd"] = ["httpd", "-f", "-vv", "-p", "127.0.0.1:18080", "-h", "/"]
         server_pin = _bundle_fixture_pin(ctx, blobs, layers, process)
-        process["Cmd"] = ["httpd", "-f", "-p", "127.0.0.1:18081", "-h", "/"]
+        process["Cmd"] = ["httpd", "-f", "-vv", "-p", "127.0.0.1:18081", "-h", "/"]
         second_server_pin = _bundle_fixture_pin(ctx, blobs, layers, process)
         process["Cmd"] = ["wget", "-q", "-O", "-", "http://127.0.0.1:18080/kept"]
         client_pin = _bundle_fixture_pin(ctx, blobs, layers, process)
@@ -1926,11 +3116,20 @@ fn check_supervisor() -> bool eff [Ffi[AnvilBundle], Ffi[StdFs], Ffi[StdProcess]
     };
     let _old = services.pop();
     services.push(pod_service(in SECOND_SERVER_PIN, 18082, 100));
+    services.push(pod_service(in SERVER_PIN, 18083, 5000));
     let not_launched = match supervise(in options, in services, in requests.as_slice(), 5000) {
         Result::Err(PodError::PodReadinessFailed(PodReadinessError::ReadinessTimedOut)) => true,
         _ => false,
     };
-    success && timed_out && not_launched
+    let mut invalid = ChunkSeq::new[PodService]();
+    // The first service could start, but it would never become ready on this port.
+    invalid.push(pod_service(in SERVER_PIN, 18082, 100));
+    invalid.push(pod_service(in "local/missing@sha256:0000000000000000000000000000000000000000000000000000000000000000", 18081, 5000));
+    let rejected_before_start = match supervise(in options, in invalid, in requests.as_slice(), 5000) {
+        Result::Err(PodError::PodPreparationFailed(BundleError::Image(_))) => true,
+        _ => false,
+    };
+    success && timed_out && not_launched && rejected_before_start
 }
 
 fn path(in parent: Str, in suffix: Str) -> String {
@@ -1992,16 +3191,16 @@ fn main() -> i64 eff [Ffi[AnvilBundle], Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]
     _require(not ctx.std.fs.read_dir(outputs), "Rootless bundle release left its workspace")
     if busybox:
         pod = command(ctx, netns, ["--pod", "/usr/bin/true"], root).stdout("null").stderr("null").status()
-        if pod.success:
-            foreign_network = command(ctx, "/usr/bin/unshare", [
-                "--map-current-user", "--", verifier, "pod",
-            ], root).status()
-            _require(exit_code(foreign_network) == 8 and not ctx.std.fs.read_dir(outputs),
-                     "The bundle accepted a network namespace owned by another user namespace")
-            check(ctx, netns, ["--pod", verifier, "pod"], root)
-            _require(not ctx.std.fs.read_dir(outputs), "An OCI pod left its service workspaces")
-            _check_native_pod_runner(ctx, runner, compiler, work + "/integration", [server_pin, second_server_pin],
-                                     layout, netns, probe, pod_runner, umoci, bubblewrap, busybox)
+        _require(pod.success, "The requested native Anvil regression could not start a Linux namespace pod")
+        foreign_network = command(ctx, "/usr/bin/unshare", [
+            "--map-current-user", "--", verifier, "pod",
+        ], root).status()
+        _require(exit_code(foreign_network) == 8 and not ctx.std.fs.read_dir(outputs),
+                 "The bundle accepted a network namespace owned by another user namespace")
+        check(ctx, netns, ["--pod", verifier, "pod"], root)
+        _require(not ctx.std.fs.read_dir(outputs), "An OCI pod left its service workspaces")
+        _check_native_pod_runner(ctx, runner, compiler, work + "/integration", [server_pin, second_server_pin],
+                                 layout, netns, probe, pod_runner, umoci, bubblewrap, busybox)
     ctx.std.fs.write(blobs + "/" + layers[1]["digest"].removeprefix("sha256:"), "tampered")
     result = command(ctx, verifier, [], root).status()
     _require(exit_code(result) == 3 and not ctx.std.fs.read_dir(outputs),
@@ -2038,23 +3237,39 @@ def _test(ctx):
     })
     _build(ctx, root, compiler, _MOCK, mock)
     _check_prewarm_podman(ctx, runner, scratch + "/prewarm-podman", root, mock)
+    _check_inline_manifest(ctx, runner, compiler, scratch + "/inline-manifest", root, mock)
+    _check_reclaim(ctx, runner, scratch + "/reclaim-podman", root, mock)
+    _check_native_reclaim(ctx, runner, compiler, scratch + "/reclaim-native", root, pod_runner)
     watchdog = scratch + "/vesper-anvil-watchdog"
     _build(ctx, root, compiler, _WATCHDOG, watchdog)
     _check_fresh_podman(ctx, runner, compiler, scratch + "/fresh-podman", root, reports, mock, watchdog)
+    _check_stack_cases(ctx, runner, compiler, scratch + "/case-stack", root, reports, mock, watchdog)
+    _check_allocation_cases(ctx, runner, compiler, scratch + "/case-alloc", root, reports, mock, watchdog,
+                            _allocation_bench(ctx, compiler, root))
+    _check_case_deadline(ctx, runner, compiler, scratch + "/case-deadline", root, reports, mock, watchdog)
     _check_fresh_manifested(ctx, runner, compiler, scratch + "/fresh-manifested", root, reports, mock, watchdog)
     _check_manifested_test_ceiling(ctx, runner, compiler, scratch + "/manifested-ceiling", reports)
+    consumer_report = reports + "/consumer-suites.xml"
     check(ctx, runner, [_STRICT, root + "/" + _PACKAGE, compiler], root, {
-        "ANVIL_JUNIT": reports + "/consumer-suites.xml",
+        "ANVIL_JUNIT": consumer_report,
         "ANVIL_MEMORY_BUDGET_MIB": _CI_MEMORY_MIB,
     })
+    _require('name="tests/diagnostics"/>' in ctx.std.fs.read_to_string(consumer_report),
+             "Anvil did not discover and pass the real compiler diagnostic suite")
     _check_named_artifacts(ctx, runner, compiler, scratch + "/artifact-project", reports, mock)
     _check_netns(ctx, runner, compiler, scratch + "/netns-project", reports, mock, netns)
+    for capability in ["kvm", "pmu"]:
+        _check_host_requirement(ctx, runner, compiler, scratch + "/" + capability + "-project",
+                                reports, mock, netns, capability)
     _check_runner_verdict(ctx, runner, compiler, netns, scratch + "/runner-verdict", reports)
     _check_scratch_quota(ctx, runner, compiler, scratch + "/scratch-project", reports, netns)
     _check_filesystem_sandbox(ctx, runner, compiler, scratch + "/filesystem-project", reports, netns)
+    _check_build_events(ctx, runner, compiler, scratch + "/build-events", reports)
     _check_execution_controls(ctx, runner, compiler, scratch + "/controls-project", reports)
     _check_traces(ctx, runner, compiler, scratch + "/trace-project", reports)
     _check_selection(ctx, runner, scratch + "/selection")
+    _check_harness_selection(ctx, runner, root, scratch + "/harness-changed-paths")
+    _check_shards(ctx, runner, scratch + "/shards")
     _fixture(ctx, work, root)
 
     planning = command(ctx, runner, ["--plan", work], work, {
@@ -2175,6 +3390,25 @@ readiness_probe = { kind = "healthcheck", timeout_ms = 1000 }
     corrupt = _check_run(ctx, runner, compiler, work, mock, _FAILURE, reports + "/corrupt.xml", strict = True)
     _require("create" not in corrupt.log, "A mismatched manifest reached container creation")
     ctx.std.fs.write(work + "/image-manifest.json", _PIN_BYTES)
+
+    invalid_topology = overlay + """
+[test-containers.later]
+oci_image = "%s"
+manifest_file = "bad-manifest.json"
+memory_limit_mib = 64
+readiness_probe = { kind = "healthcheck", timeout_ms = 1000 }
+""" % _PIN
+    ctx.std.fs.write(work + "/bad-manifest.json", _PIN_BYTES + "\n")
+    for fresh in [False, True]:
+        config = invalid_topology
+        if fresh:
+            config = config.replace("[test-containers.later]", '[test-containers.later]\nreuse_scope = "per_test_fresh"')
+        ctx.std.fs.write(overlay_path, config)
+        rejected = _check_run(ctx, runner, compiler, work, mock, _FAILURE,
+                              reports + "/invalid-topology-%s.xml" % ("fresh" if fresh else "shared"), strict = True)
+        _require(not rejected.log and "Anvil suite" not in rejected.output and 'failures="1"' in rejected.xml,
+                 "A later mismatched pin reached the runtime or lost its project verdict")
+    ctx.std.fs.write(overlay_path, overlay)
 
     local = _check_run(ctx, runner, compiler, work, "", _UNSUPPORTED, reports + "/local.xml")
     strict = _check_run(ctx, runner, compiler, work, "", _FAILURE, reports + "/strict.xml", strict = True)

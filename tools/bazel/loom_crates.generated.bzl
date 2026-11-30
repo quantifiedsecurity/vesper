@@ -30,6 +30,28 @@ LOOM_CRATES = {
             directory = "vesper",
         ),
     ],
+    "crates/vesper-aura-gtk": [
+        struct(
+            name = "anvil_package",
+            directory = "vesper/anvil",
+            deps = ["//packages/vesper-std/fs:package"],
+            vsys = [
+                "glib-linux.vsys",
+                "gtk-linux.vsys",
+                "host-linux.vsys",
+                "object-linux.vsys",
+            ],
+        ),
+        struct(
+            name = "consumer_package",
+            directory = "vesper/anvil/consumer",
+            deps = [
+                "//packages/vesper-anvil/blackbox:package",
+                "//packages/vesper-std/env:package",
+                "//packages/vesper-std/fs:package",
+            ],
+        ),
+    ],
     "crates/vesper-aura": [
         struct(
             name = "port_package",
@@ -103,6 +125,30 @@ LOOM_CRATES = {
             deps = [
                 "//packages/vesper-std/hash/sys:package",
                 "//packages/vesper-std/hash:package",
+            ],
+        ),
+        struct(
+            name = "kafka-anvil_package",
+            directory = "vesper/tests/kafka-anvil",
+            deps = [
+                "//crates/vesper-flux:port_package",
+                "//packages/vesper-anvil/blackbox:package",
+                "//packages/vesper-std/env:package",
+                "//packages/vesper-std/fs:package",
+            ],
+        ),
+        struct(
+            name = "broker_package",
+            directory = "vesper/tests/kafka-anvil/broker",
+            deps = ["//packages/vesper-std/process:package"],
+        ),
+        struct(
+            name = "consumer_package",
+            directory = "vesper/tests/kafka-anvil/consumer",
+            deps = [
+                "//packages/vesper-anvil/blackbox:package",
+                "//packages/vesper-std/env:package",
+                "//packages/vesper-std/fs:package",
             ],
         ),
     ],
@@ -416,6 +462,26 @@ LOOM_CRATES = {
                 "//packages/vesper-place-ir:package",
                 "//packages/vesper-wasm-backend:package",
                 "//packages/vesper-wit-component:package",
+            ],
+        ),
+    ],
+    "crates/vesper-ignis-vulkan": [
+        struct(
+            name = "anvil_package",
+            directory = "vesper/anvil",
+            deps = ["//packages/vesper-std/fs:package"],
+            vsys = [
+                "host-linux.vsys",
+                "vulkan-linux.vsys",
+            ],
+        ),
+        struct(
+            name = "consumer_package",
+            directory = "vesper/anvil/consumer",
+            deps = [
+                "//packages/vesper-anvil/blackbox:package",
+                "//packages/vesper-std/env:package",
+                "//packages/vesper-std/fs:package",
             ],
         ),
     ],

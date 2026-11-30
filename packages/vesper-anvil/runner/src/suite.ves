@@ -1,8 +1,10 @@
-use @vesper-std/env::{os, os_linux, var};
+use @vesper-std/env::{current_exe_bytes, os, os_linux, var};
+use @vesper-std/fmt::{parse_u64};
 use @vesper-std/fmt::text::{parse_u64_str};
 use @vesper-test/anvil-containers::{
-    Podman, ContainerLogs, acquire_scoped, reap_stale, capture_lease_logs, published_named_port,
-    published_port, release, rootless, needs_tcp_probe, prewarm_image
+    Podman, ContainerLogs, acquire_scoped, reap_stale, capture_lease_logs, graph_root,
+    published_named_port, published_port, release, rootless, needs_tcp_probe, prewarm_image,
+    NATIVE_LOG_ENV, append_native_logs, logs_requested
 };
 use @vesper-test/anvil-containers::recovery::{Scope, local_scope};
 use @vesper-test/anvil-containers::config::{
@@ -11,14 +13,15 @@ use @vesper-test/anvil-containers::config::{
 };
 use @vesper-std/toml::{put_u64};
 use @vesper-test/blackbox::scratch::{reserve_directory};
-use self::fresh::{FreshEntry, entries as fresh_entries};
+use self::fresh::{FreshEntry, SUITE_TIMEOUT_MS, entries as fresh_entries};
 use self::fresh_package::{
     SOURCE_LIMIT_BYTES, STAGE_PREFIX, Snapshot as FreshSnapshot, SnapshotBudget,
     loose as fresh_loose, read_package as fresh_package, reserve_manifest, snapshot_budget,
     stage as stage_fresh
 };
 use self::overlay::{
-    OverlayError, check_suite_ceiling, configured_test_ceiling, consumer_manifest, network_policy
+    OverlayError, check_suite_ceiling, configured_test_ceiling, consumer_manifest,
+    inline_configuration, network_policy
 };
 use self::filesystem::{
     read_paths, resolve_inputs, configure as configure_filesystem, configure_pod_scratch
@@ -26,6 +29,7 @@ use self::filesystem::{
 use self::artifacts::{SuiteVariable, read_bindings, export_bindings, resolve_project_path};
 use @vesper-test/anvil::artifact::{COMPILER_BINDING};
 use self::execution::{Execution, append_options, ordinary_test};
+use self::budget_case::{CaseBudgets, STACK_ENTRY_MARKER_PREFIX, prepend as budget_arguments};
 use self::cache::{
     configure_probe, configured as configured_verdicts, current as current_verdict,
     distinct_network, namespace_id, prepare_verdict, remember, reused, STAT
@@ -35,10 +39,12 @@ use self::traces::{Snapshot, preserve, replay_directory, replay_scaffold, snapsh
 use self::report::{Report, SuiteResult, combine, record};
 use self::pod::{
     POD_READY, configure as configure_pod, read as read_pod, recover as recover_pod,
-    stage as stage_pod
+    stage as stage_pod, reclaim as reclaim_pods
 };
 use @vesper-test/anvil::{
-    CapabilitySet, NetworkPolicy, POD_WORKSPACE_PREFIX, RunEnvironment, ServiceGate, service_gate
+    CapabilitySet, KVM_PROBE_FLAG, KVM_PROBE_READY, NetworkPolicy, PMU_PROBE_FLAG, PMU_PROBE_READY,
+    POD_WORKSPACE_ROOT, POD_WORKSPACE_PREFIX, RunEnvironment, SUITE_TIMEOUT_MESSAGE, ServiceGate,
+    service_gate
 };
 use @vesper-test/anvil::oci::{OCI_MANIFEST_LIMIT_BYTES, VERIFY_IMAGES_FLAG, verify_manifest};
 use @vesper-test/anvil::manifest::{ManifestPlan, plan_manifest};
@@ -57,6 +63,8 @@ use @vesper-test/blackbox::{
 const MANIFEST: Str = "Loom.toml";
 const TEST_DIRECTORY: Str = "tests";
 const TEST_CONFIG: Str = "Anvil.toml";
+const INLINE_PROBE_MANIFEST: Str = "[package]\nname = '@vesper-test/anvil-inline-probe'\nversion = '0.1.0'\nedition = '2026'\n[dev-dependencies]\n[test-sandbox]\n[test-containers]\n[test-artifacts]\n";
+const INLINE_PROBE_SOURCE: Str = "pub fn check_inline_manifest() -> bool { true }\n";
 const BUBBLEWRAP: Str = "/usr/bin/bwrap";
 const FILESYSTEM_READY: Str = "Anvil Linux filesystem sandbox ready\n";
 const NETWORK_READY: Str = "Anvil Linux network namespace ready\n";
@@ -64,16 +72,18 @@ const SCRATCH_READY: Str = "Anvil Linux scratch quota ready\n";
 const NETWORK_SCRATCH_READY: Str = "Anvil Linux network namespace and scratch quota ready\n";
 const SOURCE_SUFFIX: Str = ".ves";
 const SCRATCH_PREFIX: Str = ".anvil-scratch-";
-const POD_WORKSPACE_ROOT: Str = "/tmp";
 const REPLAY_PREFIX: Str = ".pending-replay-";
 const PRIVATE_DIRECTORY_MODE: u32 = 448;
-const SUITE_TIMEOUT_MS: u64 = 120000;
+const DISK_PROBE_TIMEOUT_MS: u64 = 5000;
+const DISK_PROBE_CAPTURE_BYTES: u64 = 4096;
 const PREWARM_TIMEOUT_MS: u64 = 300000;
 const SUITE_CAPTURE_BYTES: u64 = 1048576;
 const MANIFEST_LIMIT_BYTES: u64 = 1048576;
 const MAX_MEMORY_MIB: u64 = 4294967295;
 
 enum NameByte: _ {
+    Newline = 10,
+    Space = 32,
     Slash = 47,
     Dot = 46,
 }
@@ -81,8 +91,9 @@ enum NameByte: _ {
 struct ProjectInputs {
     project: ChunkSeq[u8],
     tests: ChunkSeq[u8],
-    production: ChunkSeq[u8],
+    loose_manifest: ChunkSeq[u8],
     config: ChunkSeq[u8],
+    inline_config: bool,
     test_ceiling: Option[CapabilitySet],
     artifacts: ChunkSeq[SuiteVariable],
     filesystem: Option[ChunkSeq[String]],
@@ -238,7 +249,7 @@ fn configure_sandbox(
 enum SuiteCommand {
     Test,
     CheckPod,
-    FilteredCase(String),
+    FilteredCase(String, u64, Option[CaseBudgets]),
 }
 
 fn execute_suite(
@@ -248,16 +259,30 @@ fn execute_suite(
     in suite_env: ChunkSeq[SuiteVariable],
     in scratch: Str,
     in replay_staging: Str,
-    in command: SuiteCommand
+    in command: SuiteCommand,
+    in logs: ContainerLogs
 ) -> bool eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let timeout_ms = match command {
+        SuiteCommand::FilteredCase(_, deadline, _) => deadline,
+        _ => SUITE_TIMEOUT_MS,
+    };
     let limits = Limits {
-        timeout_ms: SUITE_TIMEOUT_MS,
+        timeout_ms: timeout_ms,
         capture_bytes_per_stream: SUITE_CAPTURE_BYTES,
     };
     let native = has_pod(in execution);
     let probe = match command {
         SuiteCommand::CheckPod => true,
         _ => false,
+    };
+    let program = match command {
+        SuiteCommand::FilteredCase(_, _, Option::Some(_)) =>
+            String::from_utf8(in execution.fresh_runner.as_bytes()),
+        _ => String::from_utf8(in compiler.as_bytes()),
+    };
+    let executable = match program {
+        Option::Some(path) => path,
+        Option::None => return false,
     };
     let host_namespace = if probe { namespace_id() } else { 0 };
     if probe && (!native || host_namespace == 0) {
@@ -278,7 +303,7 @@ fn execute_suite(
         } else if sandboxed {
             prepare(in execution.sandbox_helper.as_str(), in path.as_str(), limits)
         } else {
-            prepare(in compiler, in path.as_str(), limits)
+            prepare(in executable.as_str(), in path.as_str(), limits)
         },
     };
     let mut spec = match prepared {
@@ -290,11 +315,11 @@ fn execute_suite(
     };
     let prefixed = match execution.pod {
         Option::Some(pod) => if filesystem_sandbox || execution.scratch_quota_mib != 0 {
-            configure_pod(inout spec, in pod, in scratch, in "--suite-sandbox", SUITE_TIMEOUT_MS)
+            configure_pod(inout spec, in pod, in scratch, in "--suite-sandbox", timeout_ms)
         } else if probe {
-            configure_pod(inout spec, in pod, in scratch, in STAT, SUITE_TIMEOUT_MS)
+            configure_pod(inout spec, in pod, in scratch, in STAT, timeout_ms)
         } else {
-            configure_pod(inout spec, in pod, in scratch, in compiler, SUITE_TIMEOUT_MS)
+            configure_pod(inout spec, in pod, in scratch, in executable.as_str(), timeout_ms)
         },
         Option::None => true,
     };
@@ -304,6 +329,7 @@ fn execute_suite(
             in execution.project_root.as_str(),
             in path.as_str(),
             in compiler,
+            in executable.as_str(),
             in execution.sandbox_helper.as_str(),
             in execution.dependency.as_str(),
             in replay_staging,
@@ -319,13 +345,20 @@ fn execute_suite(
             in path.as_str(),
             in mount.as_str(),
             in execution.sandbox_helper.as_str(),
-            in compiler,
+            in executable.as_str(),
             execution.scratch_quota_mib
         )
     } else {
-        native || !sandboxed || configure_sandbox(inout spec, in execution, in scratch, in compiler)
+        native
+            || !sandboxed
+            || configure_sandbox(inout spec, in execution, in scratch, in executable.as_str())
     };
-    let configured = ready && match command {
+    let configured = ready
+        && (!native
+            || !logs_requested(in logs)
+            || set_env(inout spec, in NATIVE_LOG_ENV, in "1") == Result::Ok(()))
+        && match command
+    {
         SuiteCommand::CheckPod => configure_probe(inout spec),
         SuiteCommand::Test =>
             add_arg(inout spec, in "test") == Result::Ok(())
@@ -333,12 +366,14 @@ fn execute_suite(
                 && add_arg(inout spec, in "--no-cache") == Result::Ok(())
                 && append_options(inout spec, in execution)
                 && set_env(inout spec, in COMPILER_BINDING, in compiler) == Result::Ok(()),
-        SuiteCommand::FilteredCase(filter) =>
-            add_arg(inout spec, in "test") == Result::Ok(())
+        SuiteCommand::FilteredCase(filter, _, stack) =>
+            budget_arguments(inout spec, in stack)
+                && add_arg(inout spec, in "test") == Result::Ok(())
                 && add_arg(inout spec, in path.as_str()) == Result::Ok(())
                 && add_arg(inout spec, in "--no-cache") == Result::Ok(())
                 && add_arg(inout spec, in "--filter") == Result::Ok(())
                 && add_arg(inout spec, in filter.as_str()) == Result::Ok(())
+                && append_options(inout spec, in execution)
                 && set_env(inout spec, in COMPILER_BINDING, in compiler) == Result::Ok(()),
     };
     if !configured {
@@ -391,7 +426,7 @@ fn execute_suite(
                     true
                 },
                 Completion::TimedOut(_) => {
-                    fail_line(in "Anvil suite timed out");
+                    fail_line(in SUITE_TIMEOUT_MESSAGE);
                     false
                 },
                 Completion::Stopped(_) => {
@@ -413,7 +448,8 @@ fn execute_with_scratch(
     in execution: Execution,
     in suite_env: ChunkSeq[SuiteVariable],
     in replay_staging: Str,
-    in command: SuiteCommand
+    in command: SuiteCommand,
+    inout logs: ContainerLogs
 ) -> bool eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
     match execution.pod {
         Option::Some(pod) => {
@@ -439,28 +475,20 @@ fn execute_with_scratch(
                     in suite_env,
                     in workspace.as_str(),
                     in replay_staging,
-                    in command
+                    in command,
+                    in logs
                 )
             } with {
                 return passed => passed,
                 raise(_, _) => false,
             };
-            if !passed && pod.cgroup_root.as_bytes().len() != 0 {
-                if !recover_pod(in pod, in workspace.as_str(), in path.as_str()) {
-                    fail_line(in "Anvil could not recover the pod cgroups and workspace");
-                }
+            let logs_collected = passed || append_native_logs(inout logs, in workspace.as_str());
+            if !recover_pod(in pod, in workspace.as_str(), in path.as_str()) {
+                fail_line(in "Anvil could not remove the pod workspace or reap its cgroups");
                 return false;
             }
-            let removed = handle Fail[IoError] in {
-                remove_dir_all(in workspace.as_str());
-                true
-            } with {
-                return removed => removed,
-                raise(_, _) => false,
-            };
-            if !removed && !recover_pod(in pod, in workspace.as_str(), in path.as_str()) {
-                fail_line(in "Anvil could not remove the pod workspace");
-                return false;
+            if !logs_collected {
+                fail_line(in "Anvil could not collect native service logs");
             }
             return passed;
         },
@@ -474,7 +502,8 @@ fn execute_with_scratch(
             in suite_env,
             in "",
             in replay_staging,
-            in command
+            in command,
+            in logs
         );
     }
     let scratch = match reserve_directory(in path.as_bytes(), in SCRATCH_PREFIX) {
@@ -492,7 +521,8 @@ fn execute_with_scratch(
             in suite_env,
             in scratch.as_str(),
             in replay_staging,
-            in command
+            in command,
+            in logs
         )
     } with {
         return ok => ok,
@@ -512,7 +542,8 @@ fn run_with_isolated_replay(
     in execution: Execution,
     in suite_env: ChunkSeq[SuiteVariable],
     in trace_dir: Str,
-    in command: SuiteCommand
+    in command: SuiteCommand,
+    inout logs: ContainerLogs
 ) -> bool eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
     create_dir_all(in trace_dir);
     let archive = canonicalize(in trace_dir);
@@ -536,7 +567,8 @@ fn run_with_isolated_replay(
             in execution,
             in suite_env,
             in staging.as_str(),
-            in command
+            in command,
+            inout logs
         );
         if !passed {
             preserve(in staging.as_str(), in display, in trace_dir, in baseline);
@@ -559,7 +591,8 @@ fn run_suite(
     in display: Slice[u8],
     in execution: Execution,
     in suite_env: ChunkSeq[SuiteVariable],
-    in trace_dir: Str
+    in trace_dir: Str,
+    inout logs: ContainerLogs
 ) -> bool eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
     match execution.verdict {
         Option::Some(reuse) => {
@@ -579,7 +612,8 @@ fn run_suite(
                                 in execution,
                                 in suite_env,
                                 in "",
-                                in SuiteCommand::CheckPod
+                                in SuiteCommand::CheckPod,
+                                inout logs
                             )
                         {
                             return false;
@@ -596,7 +630,8 @@ fn run_suite(
                         in execution,
                         in suite_env,
                         in trace_dir,
-                        in SuiteCommand::Test
+                        in SuiteCommand::Test,
+                        inout logs
                     );
                     if passed {
                         remember(in reuse, candidate, in path.as_str());
@@ -615,7 +650,8 @@ fn run_suite(
         in execution,
         in suite_env,
         in trace_dir,
-        in SuiteCommand::Test
+        in SuiteCommand::Test,
+        inout logs
     )
 }
 
@@ -626,7 +662,8 @@ fn run_uncached_suite(
     in execution: Execution,
     in suite_env: ChunkSeq[SuiteVariable],
     in trace_dir: Str,
-    in command: SuiteCommand
+    in command: SuiteCommand,
+    inout logs: ContainerLogs
 ) -> bool eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
     if trace_dir.as_bytes().len() == 0 {
         return execute_with_scratch(
@@ -635,7 +672,8 @@ fn run_uncached_suite(
             in execution,
             in suite_env,
             in "",
-            in command
+            in command,
+            inout logs
         );
     }
     if execution.bubblewrap.as_bytes().len() != 0 {
@@ -646,7 +684,8 @@ fn run_uncached_suite(
             in execution,
             in suite_env,
             in trace_dir,
-            in command
+            in command,
+            inout logs
         );
     }
     let baseline: Option[Snapshot] = handle Fail[IoError] in {
@@ -661,7 +700,8 @@ fn run_uncached_suite(
         in execution,
         in suite_env,
         in "",
-        in command
+        in command,
+        inout logs
     );
     if !success {
         match baseline {
@@ -748,7 +788,7 @@ fn loose_file(in entries: Entries, index: u64) -> bool {
 fn read_overlay(
     in tests: Slice[u8],
     in entries: Entries
-) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs], Fail[IoError]] {
+) -> Result[Option[ChunkSeq[u8]], SuiteResult] eff [Ffi[StdFs], Fail[IoError]] {
     for index in 0..entry_count(in entries) {
         let first = entry_start(in entries, index);
         let last = entry_end(in entries, index);
@@ -756,7 +796,7 @@ fn read_overlay(
             continue;
         }
         if entry_kind(in entries, index) != kind_file() {
-            return Option::None;
+            return Result::Err(SuiteResult::InvalidManifest);
         }
         let path = child_path(in tests, in TEST_CONFIG);
         let opened = read_nofollow_limit(in path.as_slice(), wrapping_add(MANIFEST_LIMIT_BYTES, 1));
@@ -764,11 +804,11 @@ fn read_overlay(
             || opened.id.size > MANIFEST_LIMIT_BYTES
             || opened.bytes.len() > MANIFEST_LIMIT_BYTES
         {
-            return Option::None;
+            return Result::Err(SuiteResult::InvalidManifest);
         }
-        return Option::Some(opened.bytes);
+        return Result::Ok(Option::Some(opened.bytes));
     }
-    Option::Some(ChunkSeq::new[u8]())
+    Result::Ok(Option::None)
 }
 
 fn stage_sources(
@@ -791,7 +831,8 @@ fn run_loose(
     in manifest: Slice[u8],
     in execution: Execution,
     in suite_env: ChunkSeq[SuiteVariable],
-    in trace_dir: Str
+    in trace_dir: Str,
+    inout logs: ContainerLogs
 ) -> SuiteResult eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
     report_suite(in path);
     let opened = read_nofollow_limit(in path, wrapping_add(SOURCE_LIMIT_BYTES, 1));
@@ -810,7 +851,15 @@ fn run_loose(
     };
     let result = handle Fail[IoError] in {
         stage_sources(in stage.as_str(), in manifest, in opened.bytes.as_slice());
-        if run_suite(in compiler, in stage, in path, in execution, in suite_env, in trace_dir) {
+        if run_suite(
+            in compiler,
+            in stage,
+            in path,
+            in execution,
+            in suite_env,
+            in trace_dir,
+            inout logs
+        ) {
             SuiteResult::AllPassed
         } else {
             SuiteResult::SuiteFailed
@@ -826,7 +875,8 @@ fn run_loose(
 fn run_path(
     in project: ProjectSuites,
     in path: Slice[u8],
-    in suite_env: ChunkSeq[SuiteVariable]
+    in suite_env: ChunkSeq[SuiteVariable],
+    inout logs: ContainerLogs
 ) -> SuiteResult eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
     report_suite(in path);
     let readiness = preflight(in path, project.environment, in project.inputs.test_ceiling);
@@ -841,7 +891,8 @@ fn run_path(
                 in path,
                 in project.execution,
                 in suite_env,
-                in project.trace_dir.as_str()
+                in project.trace_dir.as_str(),
+                inout logs
             ) {
                 SuiteResult::AllPassed
             } else {
@@ -869,9 +920,22 @@ fn read_project(
         in production_file.as_slice(),
         wrapping_add(MANIFEST_LIMIT_BYTES, 1)
     );
-    let readiness = preflight_source(in production.as_slice(), environment);
-    if readiness != SuiteResult::AllPassed {
-        return Result::Err(readiness);
+    if production.len() > MANIFEST_LIMIT_BYTES {
+        return Result::Err(SuiteResult::InvalidManifest);
+    }
+    let config_source = match String::from_utf8(in production.as_slice()) {
+        Option::Some(source) => source,
+        Option::None => return Result::Err(SuiteResult::InvalidManifest),
+    };
+    let inline_config = match inline_configuration(in config_source.as_str()) {
+        Result::Ok(inline_config) => inline_config,
+        Result::Err(_) => return Result::Err(SuiteResult::InvalidManifest),
+    };
+    if !inline_config {
+        let readiness = preflight_source(in production.as_slice(), environment);
+        if readiness != SuiteResult::AllPassed {
+            return Result::Err(readiness);
+        }
     }
     let tests = child_path(in project.as_slice(), in TEST_DIRECTORY);
     let mut has_tests_dir = false;
@@ -891,10 +955,20 @@ fn read_project(
     }
     let entries = list_dir_path(in tests.as_slice());
     let config = match read_overlay(in tests.as_slice(), in entries) {
-        Option::Some(bytes) => bytes,
-        Option::None => {
-            return Result::Err(SuiteResult::InvalidManifest);
+        Result::Ok(Option::Some(bytes)) => {
+            if inline_config {
+                return Result::Err(SuiteResult::ConflictingTestConfiguration);
+            }
+            bytes
         },
+        Result::Ok(Option::None) => {
+            let mut source = ChunkSeq::new[u8]();
+            if inline_config {
+                source.extend(in production.as_slice());
+            }
+            source
+        },
+        Result::Err(error) => return Result::Err(error),
     };
     let ceiling = match configured_test_ceiling(in config.as_slice()) {
         Result::Ok(ceiling) => ceiling,
@@ -914,11 +988,26 @@ fn read_project(
             return Result::Err(error);
         },
     };
+    let mut loose_manifest = ChunkSeq::new[u8]();
+    for index in 0..entry_count(in entries) {
+        if loose_file(in entries, index) {
+            loose_manifest = match consumer_manifest(
+                in production.as_slice(),
+                in config.as_slice(),
+                inline_config
+            ) {
+                Result::Ok(manifest) => manifest,
+                Result::Err(_) => return Result::Err(SuiteResult::InvalidManifest),
+            };
+            break;
+        }
+    }
     Result::Ok(ProjectInputs {
         project: project,
         tests: tests,
-        production: production,
+        loose_manifest: loose_manifest,
         config: config,
+        inline_config: inline_config,
         test_ceiling: ceiling,
         artifacts: artifacts,
         filesystem: filesystem,
@@ -1008,6 +1097,146 @@ pub fn prewarm_project(
     }
 }
 
+pub fn reclaim_project(
+    in project: Str,
+    minimum_kib: u64
+) -> SuiteResult eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let inputs = match read_project(in project, RunEnvironment::ContinuousIntegration) {
+        Result::Ok(inputs) => inputs,
+        Result::Err(error) => {
+            return error;
+        },
+    };
+    let plan = match read_plan(in inputs.config.as_slice()) {
+        Result::Ok(plan) => plan,
+        Result::Err(error) => {
+            return error;
+        },
+    };
+    if plan.service_count == 0 || os() != os_linux() {
+        return SuiteResult::AllPassed;
+    }
+    let services = match read_services(in inputs.config.as_slice()) {
+        Result::Ok(services) => services,
+        Result::Err(_) => return SuiteResult::InvalidManifest,
+    };
+    let isolated = plan.resources.network_policy() == NetworkPolicy::IsolatedNetwork;
+    match configured_backend(in services, isolated, false) {
+        Option::Some(ServiceBackend::LinuxNamespace) =>
+            reclaim_native_storage(in inputs.project.as_slice(), minimum_kib),
+        Option::Some(ServiceBackend::OciSocket) =>
+            reclaim_podman_storage(in inputs.project.as_slice(), minimum_kib),
+        _ => SuiteResult::RequiredServicesUnavailable,
+    }
+}
+
+fn reclaim_native_storage(
+    in project: Slice[u8],
+    minimum_kib: u64
+) -> SuiteResult eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let work_dir = match String::from_utf8(in project) {
+        Option::Some(path) => path,
+        Option::None => return SuiteResult::DiskReclaimFailed,
+    };
+    match storage_available_kib(in POD_WORKSPACE_ROOT, in work_dir.as_str()) {
+        Option::Some(available) => {
+            if available >= minimum_kib || reclaim_pods(in work_dir.as_str()) {
+                SuiteResult::AllPassed
+            } else {
+                SuiteResult::DiskReclaimFailed
+            }
+        },
+        Option::None => SuiteResult::DiskReclaimFailed,
+    }
+}
+
+fn reclaim_podman_storage(
+    in project: Slice[u8],
+    minimum_kib: u64
+) -> SuiteResult eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let runtime = match read_runtime(in project) {
+        Option::Some(runtime) => runtime,
+        Option::None => return SuiteResult::RequiredServicesUnavailable,
+    };
+    if !rootless(in runtime) {
+        return SuiteResult::RequiredServicesUnavailable;
+    }
+    let root = match graph_root(in runtime) {
+        Option::Some(root) => root,
+        Option::None => return SuiteResult::DiskReclaimFailed,
+    };
+    match storage_available_kib(in root.as_str(), in runtime.work_dir.as_str()) {
+        Option::Some(available) => {
+            if available >= minimum_kib {
+                return SuiteResult::AllPassed;
+            }
+        },
+        Option::None => return SuiteResult::DiskReclaimFailed,
+    }
+    let scope = local_scope(in runtime.work_dir.as_str());
+    if scope.tag.as_bytes().len() != 0 && reap_stale(in runtime, in scope) {
+        SuiteResult::AllPassed
+    } else {
+        SuiteResult::DiskReclaimFailed
+    }
+}
+
+fn storage_available_kib(in root: Str, in cwd: Str) -> Option[u64] eff [Ffi[StdProcess]] {
+    if root.as_bytes().try_get(0) != Option::Some(NameByte::Slash)
+        || root.as_bytes().find_byte(NameByte::Newline).is_some()
+    {
+        return Option::None;
+    }
+    let limits = Limits {
+        timeout_ms: DISK_PROBE_TIMEOUT_MS,
+        capture_bytes_per_stream: DISK_PROBE_CAPTURE_BYTES
+    };
+    let mut command = match prepare(in "/usr/bin/df", in cwd, limits) {
+        Result::Ok(command) => command,
+        Result::Err(_) => return Option::None,
+    };
+    if add_arg(inout command, in "--output=avail") != Result::Ok(())
+        || add_arg(inout command, in "-k") != Result::Ok(())
+        || add_arg(inout command, in "--") != Result::Ok(())
+        || add_arg(inout command, in root) != Result::Ok(())
+    {
+        discard(sink command);
+        return Option::None;
+    }
+    let captured = match run(sink command) {
+        Result::Ok(output) => output,
+        Result::Err(_) => return Option::None,
+    };
+    if captured.truncated {
+        return Option::None;
+    }
+    if let Completion::Exited(status) = captured.completion {
+        if status.exited && status.code == 0 {
+            return available_column(in captured.stdout_bytes.as_slice());
+        }
+    }
+    Option::None
+}
+
+fn available_column(in output: Slice[u8]) -> Option[u64] {
+    let header = match output.find_byte(NameByte::Newline) {
+        Option::Some(end) => end,
+        Option::None => return Option::None,
+    };
+    let mut begin = wrapping_add(header, 1);
+    while output.try_get(begin) == Option::Some(NameByte::Space) {
+        begin = wrapping_add(begin, 1);
+    }
+    let end = wrapping_sub(output.len(), 1);
+    if begin >= end || output.try_get(end) != Option::Some(NameByte::Newline) {
+        return Option::None;
+    }
+    match parse_u64(in output[begin..end]) {
+        Result::Ok(available) => Option::Some(available),
+        Result::Err(_) => Option::None,
+    }
+}
+
 fn verify_native_layout(
     in root: Slice[u8],
     in services: ChunkSeq[Service]
@@ -1066,11 +1295,11 @@ fn verify_native_layout(
     }
 }
 
-fn prewarm_podman(
+fn verify_service_pins(
     in root: Slice[u8],
-    in services: ChunkSeq[Service]
-) -> SuiteResult eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
-    // Verify every manifest before making a registry request.
+    in services: ChunkSeq[Service],
+    mismatch: SuiteResult
+) -> SuiteResult eff [Ffi[StdFs], Fail[IoError]] {
     for service in services {
         let manifest = match read_service_manifest(in root, in service.manifest_file.as_str()) {
             Option::Some(manifest) => manifest,
@@ -1080,8 +1309,19 @@ fn prewarm_podman(
         };
         if verify_manifest(in service.image.as_str(), in manifest.as_slice()) != Result::Ok(()) {
             fail_line(in service.image.as_str());
-            return SuiteResult::ImagePrewarmFailed;
+            return mismatch;
         }
+    }
+    SuiteResult::AllPassed
+}
+
+fn prewarm_podman(
+    in root: Slice[u8],
+    in services: ChunkSeq[Service]
+) -> SuiteResult eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let verified = verify_service_pins(in root, in services, SuiteResult::ImagePrewarmFailed);
+    if verified != SuiteResult::AllPassed {
+        return verified;
     }
     let runtime = match read_runtime(in root) {
         Option::Some(runtime) => runtime,
@@ -1119,6 +1359,47 @@ fn unavailable_service(environment: RunEnvironment, in plan: ManifestPlan) -> Su
     match service_gate(false, environment, plan.missing_service) {
         ServiceGate::Unsupported => SuiteResult::UnsupportedServices,
         _ => SuiteResult::RequiredServicesUnavailable,
+    }
+}
+
+fn host_probe(
+    in project: Slice[u8],
+    in flag: Str,
+    in ready: Str
+) -> bool eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    if os() != os_linux() {
+        return false;
+    }
+    let helper = match var(in "ANVIL_NETNS") {
+        Option::Some(path) => path,
+        Option::None => return false,
+    };
+    if !linux_helper_available(in helper.as_str()) {
+        return false;
+    }
+    let cwd = match String::from_utf8(in project) {
+        Option::Some(cwd) => cwd,
+        Option::None => return false,
+    };
+    let limits = Limits { timeout_ms: 5000, capture_bytes_per_stream: 1024 };
+    let mut command = match prepare(in helper.as_str(), in cwd.as_str(), limits) {
+        Result::Ok(command) => command,
+        Result::Err(_) => return false,
+    };
+    if add_arg(inout command, in flag) != Result::Ok(()) {
+        discard(sink command);
+        return false;
+    }
+    match run(sink command) {
+        Result::Ok(output) => match output.completion {
+            Completion::Exited(status) =>
+                status.exited
+                    && status.code == 0
+                    && !output.truncated
+                    && output.stdout_bytes.as_slice().eq(in ready.as_bytes()),
+            _ => false,
+        },
+        Result::Err(_) => false,
     }
 }
 
@@ -1175,6 +1456,22 @@ pub fn run_project(
             return SuiteResult::InvalidManifest;
         },
     };
+    if plan.requires_kvm
+        && !host_probe(in inputs.project.as_slice(), in KVM_PROBE_FLAG, in KVM_PROBE_READY)
+    {
+        return match service_gate(false, environment, plan.missing_service) {
+            ServiceGate::Unsupported => SuiteResult::UnsupportedKvm,
+            _ => SuiteResult::RequiredKvmUnavailable,
+        };
+    }
+    if plan.requires_pmu
+        && !host_probe(in inputs.project.as_slice(), in PMU_PROBE_FLAG, in PMU_PROBE_READY)
+    {
+        return match service_gate(false, environment, plan.missing_service) {
+            ServiceGate::Unsupported => SuiteResult::UnsupportedPmu,
+            _ => SuiteResult::RequiredPmuUnavailable,
+        };
+    }
     if services.len() != 0
         && configured_backend(in services, execution.isolated_network, true).is_none()
     {
@@ -1189,12 +1486,33 @@ pub fn run_project(
             execution.fresh_test = true;
         }
     }
-    if execution.fresh_test && !ordinary_test(in execution) {
-        return SuiteResult::FreshCasesUnsupported;
+    if execution.fresh_test && execution.mutate {
+        return SuiteResult::FreshMutationUnsupported;
+    }
+    if execution.fresh_test {
+        let executable = handle Fail[IoError] in {
+            let path = current_exe_bytes();
+            String::from_utf8(in path.as_slice())
+        } with {
+            return path => path,
+            raise(_, _) => Option::None,
+        };
+        if let Option::Some(path) = executable {
+            replace(inout execution.fresh_runner, path);
+        }
     }
     let native = backend == Option::Some(ServiceBackend::LinuxNamespace);
     if native {
-        match read_pod(in inputs.config.as_slice(), in services, SUITE_TIMEOUT_MS) {
+        let work_dir = match String::from_utf8(in inputs.project.as_slice()) {
+            Option::Some(path) => path,
+            Option::None => return SuiteResult::InvalidManifest,
+        };
+        match read_pod(
+            in inputs.config.as_slice(),
+            in services,
+            in work_dir.as_str(),
+            SUITE_TIMEOUT_MS
+        ) {
             Option::Some(pod) => {
                 replace(inout execution.pod, Option::Some(pod));
             },
@@ -1341,6 +1659,64 @@ fn linux_helper_available(in path: Str) -> bool eff [Ffi[StdFs]] {
     bytes.try_get(0) == Option::Some(NameByte::Slash) && is_executable_path(in bytes)
 }
 
+fn compiler_accepts_inline(
+    in compiler: Str,
+    in project: Slice[u8]
+) -> bool eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let probe = match reserve_directory(in project, in STAGE_PREFIX) {
+        Option::Some(probe) => probe,
+        Option::None => return false,
+    };
+    let answer: Result[bool, IoError] = handle Fail[IoError] in {
+        stage_sources(
+            in probe.as_str(),
+            in INLINE_PROBE_MANIFEST.as_bytes(),
+            in INLINE_PROBE_SOURCE.as_bytes()
+        );
+        check_inline_probe(in compiler, in probe.as_str())
+    } with {
+        return accepted => Result::Ok(accepted),
+        raise(error, _) => Result::Err(error),
+    };
+    remove_dir_all(in probe.as_str());
+    match answer {
+        Result::Ok(accepted) => accepted,
+        Result::Err(error) => Fail::raise(error),
+    }
+}
+
+fn check_inline_probe(
+    in compiler: Str,
+    in probe: Str
+) -> bool eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let limits = Limits {
+        timeout_ms: SUITE_TIMEOUT_MS,
+        capture_bytes_per_stream: SUITE_CAPTURE_BYTES
+    };
+    let mut spec = match prepare(in compiler, in probe, limits) {
+        Result::Ok(spec) => spec,
+        Result::Err(_) => return false,
+    };
+    if add_arg(inout spec, in "check") != Result::Ok(())
+        || add_arg(inout spec, in probe) != Result::Ok(())
+    {
+        discard(sink spec);
+        return false;
+    }
+    match run(sink spec) {
+        Result::Ok(output) => {
+            if let Completion::Exited(status) = output.completion {
+                if status.exited && status.code == 0 && !output.truncated {
+                    return true;
+                }
+            }
+            write_stderr(in output.stderr_bytes.as_slice());
+            false
+        },
+        Result::Err(_) => false,
+    }
+}
+
 fn run_configured(
     in project: ProjectSuites,
     inout report: Report,
@@ -1351,6 +1727,14 @@ fn run_configured(
     let budget = admit_memory(plan.resources.memory_mib());
     if budget != SuiteResult::AllPassed {
         return budget;
+    }
+    if project.inputs.inline_config
+        && !compiler_accepts_inline(
+            in project.compiler.as_str(),
+            in project.inputs.project.as_slice()
+        )
+    {
+        return SuiteResult::InlineCompilerRejected;
     }
     let mut suite_env = match export_bindings(
         in project.inputs.project.as_slice(),
@@ -1365,7 +1749,7 @@ fn run_configured(
         return run_fresh(in project, in Option::None, inout suite_env, inout report, inout logs);
     }
     if plan.service_count == 0 || has_pod(in project.execution) {
-        return run_suites(in project, in suite_env, inout report);
+        return run_suites(in project, in suite_env, inout report, inout logs);
     }
     let services = match read_services(in source) {
         Result::Ok(services) => services,
@@ -1380,6 +1764,16 @@ fn run_configured(
         {
             return unavailable;
         }
+    }
+    // Check the complete topology before runtime calls. Each acquisition still
+    // verifies the bytes it reads, including on subsequent fresh cases.
+    let verified = verify_service_pins(
+        in project.inputs.project.as_slice(),
+        in services,
+        SuiteResult::ServiceFailed
+    );
+    if verified != SuiteResult::AllPassed {
+        return verified;
     }
     let runtime = match read_runtime(in project.inputs.project.as_slice()) {
         Option::Some(runtime) => runtime,
@@ -1475,8 +1869,8 @@ fn with_services(
     if index == podman.services.len() {
         return match selected {
             Option::Some(staged_case) =>
-                execute_fresh_case(in project, in staged_case, in suite_env),
-            Option::None => run_suites(in project, in suite_env, inout report),
+                execute_fresh_case(in project, in staged_case, in suite_env, inout logs),
+            Option::None => run_suites(in project, in suite_env, inout report, inout logs),
         };
     }
     let mut current: u64 = 0;
@@ -1762,10 +2156,30 @@ fn run_fresh_case(
         path.push_str(in stage.as_str());
         let mut label = ChunkSeq::new[u8]();
         label.extend(in display);
+        let stack = if entry.stack_limit.is_some() || entry.zero_alloc {
+            let bytes = match entry.stack_limit {
+                Option::Some(bytes) => bytes,
+                Option::None => 0,
+            };
+            let mut name = String::new();
+            if entry.resolve_stack_symbol {
+                name.push_str(in STACK_ENTRY_MARKER_PREFIX);
+                name.push_str(in filter.as_str());
+            } else {
+                name.push_str(in entry.name.as_str());
+            }
+            Option::Some(CaseBudgets {
+                entry: name,
+                stack_bytes: bytes,
+                zero_alloc: entry.zero_alloc
+            })
+        } else {
+            Option::None
+        };
         let staged_case = StagedCase {
             path: path,
             label: label,
-            command: SuiteCommand::FilteredCase(filter),
+            command: SuiteCommand::FilteredCase(filter, entry.timeout_ms, stack),
         };
         match podman {
             Option::Some(services) => {
@@ -1780,7 +2194,8 @@ fn run_fresh_case(
                     inout logs
                 )
             },
-            Option::None => execute_fresh_case(in project, in staged_case, in suite_env),
+            Option::None =>
+                execute_fresh_case(in project, in staged_case, in suite_env, inout logs),
         }
     } with {
         return outcome => outcome,
@@ -1793,7 +2208,8 @@ fn run_fresh_case(
 fn execute_fresh_case(
     in project: ProjectSuites,
     in target: StagedCase,
-    in suite_env: ChunkSeq[SuiteVariable]
+    in suite_env: ChunkSeq[SuiteVariable],
+    inout logs: ContainerLogs
 ) -> SuiteResult eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
     if run_uncached_suite(
         in project.compiler.as_str(),
@@ -1802,7 +2218,8 @@ fn execute_fresh_case(
         in project.execution,
         in suite_env,
         in project.trace_dir.as_str(),
-        in target.command
+        in target.command,
+        inout logs
     ) {
         SuiteResult::AllPassed
     } else {
@@ -1826,21 +2243,6 @@ fn run_fresh(
     if suites.len() == 0 {
         return SuiteResult::NoSuites;
     }
-    let mut loose_manifest = ChunkSeq::new[u8]();
-    for suite in suites {
-        if let Option::None = suite.manifest {
-            loose_manifest = match consumer_manifest(
-                in project.inputs.production.as_slice(),
-                in project.inputs.config.as_slice()
-            ) {
-                Result::Ok(manifest) => manifest,
-                Result::Err(_) => {
-                    return SuiteResult::InvalidManifest;
-                },
-            };
-            break;
-        }
-    }
     let mut result = SuiteResult::AllPassed;
     for suite in suites {
         let outcome = match suite.manifest {
@@ -1860,7 +2262,7 @@ fn run_fresh(
                     in project,
                     in podman,
                     in suite,
-                    in loose_manifest.as_slice(),
+                    in project.inputs.loose_manifest.as_slice(),
                     false,
                     inout suite_env,
                     inout report,
@@ -1924,32 +2326,26 @@ fn run_fresh_suite(
 fn run_suites(
     in project: ProjectSuites,
     in suite_env: ChunkSeq[SuiteVariable],
-    inout report: Report
+    inout report: Report,
+    inout logs: ContainerLogs
 ) -> SuiteResult eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
     let prefix = wrapping_add(project.inputs.project.len(), 1);
     let mut discovered = has_manifest(in project.inputs.entries);
     let mut result = if discovered {
-        let outcome = run_path(in project, in project.inputs.tests.as_slice(), in suite_env);
+        let outcome = run_path(
+            in project,
+            in project.inputs.tests.as_slice(),
+            in suite_env,
+            inout logs
+        );
         record(inout report, in TEST_DIRECTORY.as_bytes(), outcome);
         outcome
     } else {
         SuiteResult::AllPassed
     };
-    let mut consumer = ChunkSeq::new[u8]();
     for index in 0..entry_count(in project.inputs.entries) {
         if loose_file(in project.inputs.entries, index) {
             discovered = true;
-            if consumer.len() == 0 {
-                consumer = match consumer_manifest(
-                    in project.inputs.production.as_slice(),
-                    in project.inputs.config.as_slice()
-                ) {
-                    Result::Ok(prepared) => prepared,
-                    Result::Err(_) => {
-                        return combine(result, SuiteResult::InvalidManifest);
-                    },
-                };
-            }
             let child = entry_join(
                 in project.inputs.tests.as_slice(),
                 in project.inputs.entries,
@@ -1959,10 +2355,11 @@ fn run_suites(
                 in project.compiler.as_str(),
                 in project.inputs.project.as_slice(),
                 in child.as_slice(),
-                in consumer.as_slice(),
+                in project.inputs.loose_manifest.as_slice(),
                 in project.execution,
                 in suite_env,
-                in project.trace_dir.as_str()
+                in project.trace_dir.as_str(),
+                inout logs
             );
             record(inout report, in child[prefix..child.len()], outcome);
             result = combine(result, outcome);
@@ -1983,7 +2380,7 @@ fn run_suites(
         let child_entries = list_dir_path(in child.as_slice());
         if has_manifest(in child_entries) {
             discovered = true;
-            let outcome = run_path(in project, in child.as_slice(), in suite_env);
+            let outcome = run_path(in project, in child.as_slice(), in suite_env, inout logs);
             record(inout report, in child[prefix..child.len()], outcome);
             result = combine(result, outcome);
         }

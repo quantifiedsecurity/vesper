@@ -1,14 +1,21 @@
-use @vesper-test/anvil::{RunEnvironment};
+use @vesper-test/anvil::{ALLOCATION_CASE_FLAG, RunEnvironment, STACK_CASE_FLAG};
 use @vesper-test/anvil-containers::{container_logs, save_logs};
 use @vesper-std/env::{arg, arg_count, var};
+use @vesper-std/fmt::{parse_u64};
 use @vesper-std/fs::{IoError, error_text, write_stderr, write_stdout};
 use self::affected::{print_affected};
+use self::bep::{
+    INVALID_OPTIONS as INVALID_BUILD_EVENT_OPTIONS, options as build_event_options,
+    save as save_build_events
+};
 use self::execution::{parse};
 use self::report::{SuiteResult, memory_budget_detail, message, report, save};
 use @vesper-std/toml::{put_u64};
-use self::suite::{prewarm_project, project_plan, run_project};
+use self::suite::{prewarm_project, project_plan, reclaim_project, run_project};
+use self::shard::{SELECT_SHARD_FLAG, print_shard};
+use self::budget_case::{run_case as run_budget_case};
 
-const USAGE: Str = "Usage: vesper-anvil [--require-all-capabilities] [--engines all|unit | --mutate [--mutate-dependency FILE] [--mutant-offset N] [--max-mutants N]] <PROJECT> [COMPILER]\n       vesper-anvil --plan <PROJECT>\n       vesper-anvil --prewarm <PROJECT>\nRuns loose PROJECT/tests/*.ves files and explicitly manifested consumer packages.\nCOMPILER defaults to VESPER_COMPILER when launched as vesper anvil.\nSet ANVIL_JUNIT to a report file path to emit JUnit XML.\nSet ANVIL_CONTAINER_LOG to save container logs on failures.\nSet ANVIL_TRACE_DIR to preserve new replay capsules from failed suites.\nSet ANVIL_MEMORY_BUDGET_MIB to cap planned harness, scratch, and service memory.\nOn Linux, set ANVIL_TCP_PROBE, ANVIL_WATCHDOG, and ANVIL_NETNS to the corresponding helper executable paths. ANVIL_BWRAP overrides the Bubblewrap path for filesystem isolation.\n";
+const USAGE: Str = "Usage: vesper-anvil [--require-all-capabilities] [--engines all|unit | --mutate [--mutate-dependency FILE] [--mutant-offset N] [--max-mutants N]] <PROJECT> [COMPILER]\n       vesper-anvil --plan <PROJECT>\n       vesper-anvil --prewarm <PROJECT>\n       vesper-anvil --reclaim <PROJECT> <MIN_FREE_KIB>\nRuns loose PROJECT/tests/*.ves files and explicitly manifested consumer packages.\nCOMPILER defaults to VESPER_COMPILER when launched as vesper anvil.\nSet ANVIL_JUNIT to a report file path to emit JUnit XML.\nSet ANVIL_BEP_FILE, ANVIL_BEP_LABEL, and ANVIL_BEP_INVOCATION_ID to emit Bazel Build Event Protocol JSON.\nSet ANVIL_CONTAINER_LOG to save container logs on failures.\nSet ANVIL_TRACE_DIR to preserve new replay capsules from failed suites.\nSet ANVIL_MEMORY_BUDGET_MIB to cap planned harness, scratch, and service memory.\nOn Linux, set ANVIL_TCP_PROBE, ANVIL_WATCHDOG, and ANVIL_NETNS to the corresponding helper executable paths. ANVIL_BWRAP overrides the Bubblewrap path for filesystem isolation.\n";
 const FAILURE: i64 = 1;
 const UNSUPPORTED: i64 = 77;
 const PLAN_FLAG: Str = "--plan";
@@ -70,6 +77,12 @@ fn dispatch() -> i64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError
         write_stdout(in USAGE.as_bytes());
         return 0;
     }
+    if same(in first.as_str(), in STACK_CASE_FLAG) {
+        return run_budget_case(false);
+    }
+    if same(in first.as_str(), in ALLOCATION_CASE_FLAG) {
+        return run_budget_case(true);
+    }
     if same(in first.as_str(), in "--affected") {
         match (arg(2), arg(3), arg(4), arg(5)) {
             (
@@ -86,6 +99,42 @@ fn dispatch() -> i64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError
             },
         }
     }
+    if same(in first.as_str(), in SELECT_SHARD_FLAG) {
+        let outcome = print_shard();
+        if outcome == SuiteResult::AllPassed {
+            return 0;
+        }
+        print_error(in message(outcome));
+        return USAGE_ERROR;
+    }
+    if same(in first.as_str(), in "--reclaim") {
+        if let (Option::Some(project), Option::Some(value), Option::None) = (
+            arg(2),
+            arg(3),
+            arg(4)
+        ) {
+            let minimum_kib = match parse_u64(in value.as_bytes()) {
+                Result::Ok(number) => number,
+                Result::Err(_) => 0,
+            };
+            if minimum_kib > 0 {
+                let outcome = reclaim_project(in project.as_str(), minimum_kib);
+                if outcome == SuiteResult::AllPassed {
+                    return 0;
+                }
+                print_error(in message(outcome));
+                return if outcome == SuiteResult::InvalidManifest
+                    || outcome == SuiteResult::ConflictingTestConfiguration
+                {
+                    USAGE_ERROR
+                } else {
+                    FAILURE
+                };
+            }
+        }
+        write_stderr(in USAGE.as_bytes());
+        return USAGE_ERROR;
+    }
     let prewarm = same(in first.as_str(), in PREWARM_FLAG);
     if prewarm || same(in first.as_str(), in PLAN_FLAG) {
         if arg_count() == EXPECTED_ARG_COUNT_WITH_COMPILER {
@@ -99,7 +148,9 @@ fn dispatch() -> i64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError
                         return 0;
                     }
                     print_error(in message(outcome));
-                    return if outcome == SuiteResult::InvalidManifest {
+                    return if outcome == SuiteResult::InvalidManifest
+                        || outcome == SuiteResult::ConflictingTestConfiguration
+                    {
                         USAGE_ERROR
                     } else {
                         FAILURE
@@ -115,6 +166,13 @@ fn dispatch() -> i64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError
         Result::Ok(invocation) => invocation,
         Result::Err(detail) => {
             print_error(in detail.as_str());
+            return USAGE_ERROR;
+        },
+    };
+    let build_events = match build_event_options() {
+        Result::Ok(config) => config,
+        Result::Err(()) => {
+            print_error(in INVALID_BUILD_EVENT_OPTIONS);
             return USAGE_ERROR;
         },
     };
@@ -161,7 +219,7 @@ fn dispatch() -> i64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError
     if report_enabled {
         save(inout summary, in report_path.as_str(), in invocation.project.as_str(), outcome);
     }
-    match outcome {
+    let exit_code: i64 = match outcome {
         SuiteResult::AllPassed => 0,
         SuiteResult::SuiteFailed | SuiteResult::IoFailed => FAILURE,
         _ => {
@@ -172,14 +230,22 @@ fn dispatch() -> i64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError
             line.extend(in "\n".as_bytes());
             write_stderr(in line.as_slice());
             match outcome {
-                SuiteResult::InvalidManifest | SuiteResult::InvalidArtifactBinding
+                SuiteResult::InvalidManifest | SuiteResult::ConflictingTestConfiguration
+                | SuiteResult::InlineCompilerRejected | SuiteResult::InvalidArtifactBinding
                 | SuiteResult::InvalidCompiler | SuiteResult::InvalidMemoryBudget =>
                     USAGE_ERROR,
-                SuiteResult::UnsupportedServices => UNSUPPORTED,
+                SuiteResult::UnsupportedServices | SuiteResult::UnsupportedKvm
+                | SuiteResult::UnsupportedPmu =>
+                    UNSUPPORTED,
                 _ => FAILURE,
             }
         },
-    }
+    };
+    match build_events {
+        Option::Some(config) => save_build_events(in config, outcome, wrapping_u64(exit_code)),
+        Option::None => {},
+    };
+    exit_code
 }
 
 pub fn main() -> i64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {

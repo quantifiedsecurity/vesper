@@ -1,5 +1,7 @@
 use @vesper-std/env::{os, os_linux, var};
 use @vesper-std/fs::{IoError, is_executable_path, write_path};
+use @vesper-test/anvil::{POD_LEASE_ENV, POD_PENDING_LEASE_FILE, POD_RECLAIM_FLAG, POD_LEASE_LIMIT};
+use @vesper-test/anvil-containers::recovery::{Scope, local_scope};
 use @vesper-std/toml::{put_u64};
 use @vesper-test/anvil::oci::{OCI_UNPACK_TIMEOUT_MS};
 use @vesper-test/anvil-containers::config::{CGROUP_ROOT_ENV, Service};
@@ -7,6 +9,7 @@ use @vesper-test/blackbox::{
     CommandSpec, Completion, Limits, add_arg, discard, prepare, run, set_env
 };
 
+const NEWLINE: u8 = 10;
 const SLASH: u8 = 47;
 const CONFIG_FILE: Str = "/pod-config.toml";
 const CLEANUP_CAPTURE_BYTES: u64 = 1024;
@@ -21,6 +24,7 @@ pub struct PodLaunch {
     pub probe: String,
     pub cgroup_root: String,
     config: ChunkSeq[u8],
+    scope: Scope,
     pub deadline_ms: u64,
 }
 
@@ -46,6 +50,7 @@ fn executable(in value: Str) -> bool eff [Ffi[StdFs]] {
 pub fn read(
     in source: Slice[u8],
     in services: ChunkSeq[Service],
+    in project: Str,
     suite_ms: u64
 ) -> Option[PodLaunch] eff [Ffi[StdEnv], Ffi[StdFs]] {
     let launcher = configured(in "ANVIL_NETNS", in "");
@@ -55,7 +60,15 @@ pub fn read(
     let umoci = configured(in "ANVIL_UMOCI", in "/usr/bin/umoci");
     let probe = configured(in "ANVIL_TCP_PROBE", in "");
     let cgroup_root = configured(in CGROUP_ROOT_ENV, in "");
+    let scope = local_scope(in project);
     if os() != os_linux()
+        || scope.tag.as_bytes().len() == 0
+        || cgroup_root.as_bytes().find_byte(NEWLINE).is_some()
+        || wrapping_add(
+            wrapping_add(scope.tag.as_bytes().len(), scope.runner.as_bytes().len()),
+            wrapping_add(cgroup_root.as_bytes().len(), 2)
+        )
+            >= POD_LEASE_LIMIT
         || !absolute(in layout.as_str())
         || !executable(in launcher.as_str())
         || !executable(in supervisor.as_str())
@@ -89,6 +102,7 @@ pub fn read(
         probe: probe,
         cgroup_root: cgroup_root,
         config: config,
+        scope: scope,
         deadline_ms: deadline,
     })
 }
@@ -105,6 +119,16 @@ fn config_path(in workspace: Str) -> String {
 }
 
 pub fn stage(in pod: PodLaunch, in workspace: Str) eff [Ffi[StdFs], Fail[IoError]] {
+    let mut path = String::new();
+    path.push_str(in workspace);
+    path.push_str(in POD_PENDING_LEASE_FILE);
+    let mut lease = ChunkSeq::new[u8]();
+    lease.extend(in pod.scope.tag.as_bytes());
+    lease.push(NEWLINE);
+    lease.extend(in pod.scope.runner.as_bytes());
+    lease.push(NEWLINE);
+    lease.extend(in pod.cgroup_root.as_bytes());
+    write_path(in path.as_bytes(), in lease.as_slice());
     let config = config_path(in workspace);
     write_path(in config.as_bytes(), in pod.config.as_slice())
 }
@@ -126,6 +150,7 @@ pub fn configure(
         },
     };
     set_env(inout spec, in CGROUP_ROOT_ENV, in pod.cgroup_root.as_str()) == Result::Ok(())
+        && set_env(inout spec, in POD_LEASE_ENV, in pod.scope.runner.as_str()) == Result::Ok(())
         && add(inout spec, in "--pod")
         && add(inout spec, in pod.supervisor.as_str())
         && add(inout spec, in workspace)
@@ -139,19 +164,48 @@ pub fn configure(
 }
 
 pub fn recover(in pod: PodLaunch, in workspace: Str, in cwd: Str) -> bool eff [Ffi[StdProcess]] {
+    invoke_cleanup(
+        in pod.supervisor.as_str(),
+        in pod.cgroup_root.as_str(),
+        in cwd,
+        in "--cleanup",
+        in workspace
+    )
+}
+
+pub fn reclaim(in cwd: Str) -> bool eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let supervisor = configured(in "ANVIL_POD_RUNNER", in "");
+    let cgroup_root = configured(in CGROUP_ROOT_ENV, in "");
+    executable(in supervisor.as_str())
+        && invoke_cleanup(
+            in supervisor.as_str(),
+            in cgroup_root.as_str(),
+            in cwd,
+            in POD_RECLAIM_FLAG,
+            in cwd
+        )
+}
+
+fn invoke_cleanup(
+    in supervisor: Str,
+    in cgroup_root: Str,
+    in cwd: Str,
+    in flag: Str,
+    in operand: Str
+) -> bool eff [Ffi[StdProcess]] {
     let limits = Limits {
         timeout_ms: OCI_UNPACK_TIMEOUT_MS,
         capture_bytes_per_stream: CLEANUP_CAPTURE_BYTES
     };
-    let mut command = match prepare(in pod.supervisor.as_str(), in cwd, limits) {
+    let mut command = match prepare(in supervisor, in cwd, limits) {
         Result::Ok(command) => command,
         Result::Err(_) => {
             return false;
         },
     };
-    if set_env(inout command, in CGROUP_ROOT_ENV, in pod.cgroup_root.as_str()) != Result::Ok(())
-        || !add(inout command, in "--cleanup")
-        || !add(inout command, in workspace)
+    if set_env(inout command, in CGROUP_ROOT_ENV, in cgroup_root) != Result::Ok(())
+        || !add(inout command, in flag)
+        || !add(inout command, in operand)
     {
         discard(sink command);
         return false;

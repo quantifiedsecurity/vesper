@@ -7,13 +7,21 @@ pub copy enum SuiteResult {
     NoSuites,
     InvalidCompiler,
     InvalidManifest,
+    ConflictingTestConfiguration,
+    InlineCompilerRejected,
     SuiteCapabilityOutsideCeiling,
     InvalidArtifactBinding,
     ArtifactUnavailable,
     UnsupportedServices,
+    UnsupportedKvm,
+    UnsupportedPmu,
     FreshCasesUnsupported,
+    FreshMutationUnsupported,
     RequiredServicesUnavailable,
+    RequiredKvmUnavailable,
+    RequiredPmuUnavailable,
     ImagePrewarmFailed,
+    DiskReclaimFailed,
     NetworkIsolationUnavailable,
     ScratchQuotaUnavailable,
     FilesystemSandboxUnavailable,
@@ -21,11 +29,18 @@ pub copy enum SuiteResult {
     ServiceFailed,
     IoFailed,
     InvalidMemoryBudget,
+    InvalidShard,
     MemoryBudgetExceeded(u32, u32),
 }
 
+fn unsupported(result: SuiteResult) -> bool {
+    result == SuiteResult::UnsupportedServices
+        || result == SuiteResult::UnsupportedKvm
+        || result == SuiteResult::UnsupportedPmu
+}
+
 pub fn combine(previous: SuiteResult, current: SuiteResult) -> SuiteResult {
-    if previous != SuiteResult::AllPassed && previous != SuiteResult::UnsupportedServices {
+    if previous != SuiteResult::AllPassed && !unsupported(previous) {
         previous
     } else if current != SuiteResult::AllPassed {
         current
@@ -41,6 +56,10 @@ pub fn message(result: SuiteResult) -> Str {
         SuiteResult::NoSuites => "Anvil found no consumer suites",
         SuiteResult::InvalidCompiler => "Anvil requires an executable compiler",
         SuiteResult::InvalidManifest => "Anvil requires a valid Loom manifest",
+        SuiteResult::ConflictingTestConfiguration =>
+            "Anvil project defines test tables in both Loom.toml and tests/Anvil.toml",
+        SuiteResult::InlineCompilerRejected =>
+            "Anvil inline test tables require a compiler that accepts them in Loom.toml",
         SuiteResult::SuiteCapabilityOutsideCeiling =>
             "Anvil consumer capability ceiling exceeds test_capability_ceiling",
         SuiteResult::InvalidArtifactBinding =>
@@ -49,9 +68,21 @@ pub fn message(result: SuiteResult) -> Str {
             "Anvil could not resolve a configured test artifact as an executable file",
         SuiteResult::FreshCasesUnsupported =>
             "Anvil per_test_fresh requires ordinary nullary tests or named case rows in supported source modules",
+        SuiteResult::FreshMutationUnsupported =>
+            "Anvil --mutate requires a suite-wide run to aggregate all test verdicts for each mutant",
         SuiteResult::UnsupportedServices => "Anvil cannot run the configured services on this host",
+        SuiteResult::UnsupportedKvm =>
+            "Anvil skipped this project because the host KVM probe did not create a VM",
+        SuiteResult::UnsupportedPmu =>
+            "Anvil skipped this project because the host PMU probe could not read hardware counters",
         SuiteResult::RequiredServicesUnavailable => "Anvil requires services that are unavailable",
+        SuiteResult::RequiredKvmUnavailable =>
+            "Anvil requires a usable KVM host but the probe did not create a VM",
+        SuiteResult::RequiredPmuUnavailable =>
+            "Anvil requires usable PMU hardware counters but the probe could not read them",
         SuiteResult::ImagePrewarmFailed => "Anvil could not prepare all pinned service images",
+        SuiteResult::DiskReclaimFailed =>
+            "Anvil could not check service storage or reap stale leases",
         SuiteResult::NetworkIsolationUnavailable =>
             "Anvil hermetic network isolation requires a Linux launcher and a native pod or suite without containers",
         SuiteResult::ScratchQuotaUnavailable =>
@@ -63,6 +94,8 @@ pub fn message(result: SuiteResult) -> Str {
         SuiteResult::IoFailed => "Anvil could not read or write project input",
         SuiteResult::InvalidMemoryBudget =>
             "ANVIL_MEMORY_BUDGET_MIB must be a positive 32-bit decimal integer",
+        SuiteResult::InvalidShard =>
+            "Anvil shard must specify a one-based index within a positive shard count",
         SuiteResult::MemoryBudgetExceeded(_, _) => "Anvil memory budget exceeded",
     }
 }
@@ -142,7 +175,7 @@ pub fn record(inout summary: Report, in name: Slice[u8], outcome: SuiteResult) {
         put(inout summary.cases, in "\"/>\n");
         return;
     }
-    if outcome == SuiteResult::UnsupportedServices {
+    if unsupported(outcome) {
         summary.skipped = wrapping_add(summary.skipped, 1);
         put(inout summary.cases, in "\"><skipped message=\"");
     } else {

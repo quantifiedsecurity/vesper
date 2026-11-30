@@ -1,0 +1,441 @@
+use @vesper-std/fs::{IoError, write_stderr, write_stdout};
+
+const VALIDATION_LAYER: Str = "VK_LAYER_KHRONOS_validation";
+const NULL: u64 = 0;
+const VK_SUCCESS: i32 = 0;
+const PHYSICAL_DEVICE_CPU: u64 = 4;
+const INSTANCE_CREATE: u32 = 1;
+const DEVICE_QUEUE_CREATE: u32 = 2;
+const DEVICE_CREATE: u32 = 3;
+const SUBMIT: u32 = 4;
+const MEMORY_ALLOCATE: u32 = 5;
+const BUFFER_CREATE: u32 = 12;
+const COMMAND_POOL_CREATE: u32 = 39;
+const COMMAND_BUFFER_ALLOCATE: u32 = 40;
+const COMMAND_BUFFER_BEGIN: u32 = 42;
+const MEMORY_BARRIER: u32 = 46;
+
+const DEVICE_TYPE_OFFSET: u64 = 16;
+const PHYSICAL_PROPERTIES_BYTES: u64 = 1024;
+const QUEUE_PROPERTIES_BYTES: u64 = 24;
+const QUEUE_COUNT_OFFSET: u64 = 4;
+const DEVICE_QUEUE_INFO_BYTES: u64 = 40;
+const PRIORITY_ONE: u64 = 0x3f800000;
+const PRIORITY_BYTES: u64 = 4;
+const WORD_BYTES: u64 = 8;
+const U32_BYTES: u64 = 4;
+const MAX_QUEUE_FAMILIES: u32 = 64;
+const MEMORY_TYPE_BYTES: u64 = 8;
+const MAX_MEMORY_TYPES: u64 = 32;
+const HOST_VISIBLE_COHERENT: u64 = 6;
+const TRANSFER_CAPABLE_QUEUES: u64 = 7;
+const TRANSFER_DESTINATION: u32 = 2;
+const SHARING_EXCLUSIVE: u32 = 0;
+const COMMAND_PRIMARY: u32 = 0;
+const COMMAND_ONE_TIME: u32 = 1;
+const TRANSFER_STAGE: u32 = 0x1000;
+const HOST_STAGE: u32 = 0x4000;
+const TRANSFER_WRITE: u32 = 0x1000;
+const HOST_READ: u32 = 0x2000;
+const BUFFER_BYTES: u64 = 256;
+const FILL_PATTERN: u32 = 0x9b7341e2;
+
+fn failure(in detail: Str) -> bool eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        write_stderr(in detail.as_bytes());
+        write_stderr(in "\n".as_bytes());
+    } with {
+        return _ => (),
+        raise(_, _) => (),
+    };
+    false
+}
+
+fn read_at(address: u64, size: u64) -> u64 eff [Ffi[VulkanProbeHost]] {
+    let mut value: u64 = 0;
+    let _ = VulkanProbeHost::read_word(inout value, address, size);
+    value
+}
+
+fn memory_type(
+    physical: u64,
+    allowed: u32
+) -> Option[u32] eff [Ffi[VulkanProbe], Ffi[VulkanProbeHost]] {
+    let properties = VulkanProbeHost::malloc(PHYSICAL_PROPERTIES_BYTES);
+    if properties == NULL {
+        return Option::None;
+    }
+    VulkanProbe::vkGetPhysicalDeviceMemoryProperties(physical, properties);
+    let count = read_at(properties, U32_BYTES);
+    let mut index: u64 = 0;
+    let mut bit: u32 = 1;
+    let mut selected = Option::None[u32]();
+    while index < count && index < MAX_MEMORY_TYPES {
+        let at = wrapping_add(
+            properties,
+            wrapping_add(U32_BYTES, wrapping_mul(index, MEMORY_TYPE_BYTES))
+        );
+        let flags = read_at(at, U32_BYTES);
+        if (allowed & bit) != 0 && (flags & HOST_VISIBLE_COHERENT) == HOST_VISIBLE_COHERENT {
+            selected = Option::Some(wrapping_u32(index));
+            break;
+        }
+        index = wrapping_add(index, 1);
+        bit = wrapping_mul(bit, 2);
+    }
+    VulkanProbeHost::free(properties);
+    selected
+}
+
+fn queue_family(physical: u64) -> Option[u32] eff [Ffi[VulkanProbe], Ffi[VulkanProbeHost]] {
+    let mut count: u32 = 0;
+    VulkanProbe::vkGetPhysicalDeviceQueueFamilyProperties(physical, inout count, NULL);
+    if count == 0 || count > MAX_QUEUE_FAMILIES {
+        return Option::None;
+    }
+    let properties = VulkanProbeHost::malloc(wrapping_mul(
+        widen_u64(count),
+        QUEUE_PROPERTIES_BYTES
+    ));
+    if properties == NULL {
+        return Option::None;
+    }
+    VulkanProbe::vkGetPhysicalDeviceQueueFamilyProperties(physical, inout count, properties);
+    let mut family = Option::None[u32]();
+    for index in 0..widen_u64(count) {
+        let at = wrapping_add(properties, wrapping_mul(index, QUEUE_PROPERTIES_BYTES));
+        let flags = read_at(at, U32_BYTES);
+        let queues = read_at(wrapping_add(at, QUEUE_COUNT_OFFSET), U32_BYTES);
+        if (flags & TRANSFER_CAPABLE_QUEUES) != 0 && queues > 0 {
+            family = Option::Some(wrapping_u32(index));
+            break;
+        }
+    }
+    VulkanProbeHost::free(properties);
+    family
+}
+
+fn create_instance() -> Option[u64] eff [Ffi[VulkanProbe], Ffi[VulkanProbeHost]] {
+    let layer = match VulkanProbeHost::strdup(in VALIDATION_LAYER.as_bytes()) {
+        Result::Ok(pointer) => pointer,
+        Result::Err(_) => return Option::None,
+    };
+    if layer == NULL {
+        return Option::None;
+    }
+    let layers = VulkanProbeHost::malloc(WORD_BYTES);
+    if layers == NULL {
+        VulkanProbeHost::free(layer);
+        return Option::None;
+    }
+    let _ = VulkanProbeHost::write_word(layers, in layer, WORD_BYTES);
+    let info = InstanceInfo {
+        stype: INSTANCE_CREATE,
+        pad0: 0,
+        next: NULL,
+        flags: 0,
+        pad1: 0,
+        app: NULL,
+        layer_count: 1,
+        pad2: 0,
+        layers: layers,
+        extension_count: 0,
+        pad3: 0,
+        extensions: NULL,
+    };
+    let mut instance: u64 = NULL;
+    let result = VulkanProbe::vkCreateInstance(in info, NULL, inout instance);
+    VulkanProbeHost::free(layers);
+    VulkanProbeHost::free(layer);
+    if result == VK_SUCCESS {
+        Option::Some(instance)
+    } else {
+        Option::None
+    }
+}
+
+fn create_device(
+    physical: u64,
+    family: u32
+) -> Option[u64] eff [Ffi[VulkanProbe], Ffi[VulkanProbeHost]] {
+    let storage = VulkanProbeHost::malloc(wrapping_add(DEVICE_QUEUE_INFO_BYTES, PRIORITY_BYTES));
+    if storage == NULL {
+        return Option::None;
+    }
+    let priority = wrapping_add(storage, DEVICE_QUEUE_INFO_BYTES);
+    let one = PRIORITY_ONE;
+    let _ = VulkanProbeHost::write_word(priority, in one, PRIORITY_BYTES);
+    let queue = QueueInfo {
+        stype: DEVICE_QUEUE_CREATE,
+        pad0: 0,
+        next: NULL,
+        flags: 0,
+        family: family,
+        queue_count: 1,
+        pad1: 0,
+        priorities: priority,
+    };
+    let _ = VulkanProbeHost::write_queue(storage, in queue, DEVICE_QUEUE_INFO_BYTES);
+    let info = DeviceInfo {
+        stype: DEVICE_CREATE,
+        pad0: 0,
+        next: NULL,
+        flags: 0,
+        queue_count: 1,
+        queues: storage,
+        layer_count: 0,
+        pad1: 0,
+        layers: NULL,
+        extension_count: 0,
+        pad2: 0,
+        extensions: NULL,
+        features: NULL,
+    };
+    let mut device: u64 = NULL;
+    let result = VulkanProbe::vkCreateDevice(physical, in info, NULL, inout device);
+    VulkanProbeHost::free(storage);
+    if result == VK_SUCCESS {
+        Option::Some(device)
+    } else {
+        Option::None
+    }
+}
+
+fn fill_command(command: u64, buffer: u64) -> bool eff [Ffi[VulkanProbe]] {
+    let begin = BeginInfo {
+        stype: COMMAND_BUFFER_BEGIN,
+        pad0: 0,
+        next: NULL,
+        flags: COMMAND_ONE_TIME,
+        pad1: 0,
+        inheritance: NULL,
+    };
+    if VulkanProbe::vkBeginCommandBuffer(command, in begin) != VK_SUCCESS {
+        return false;
+    }
+    VulkanProbe::vkCmdFillBuffer(command, buffer, 0, BUFFER_BYTES, FILL_PATTERN);
+    let barrier = MemoryBarrier {
+        stype: MEMORY_BARRIER,
+        pad: 0,
+        next: NULL,
+        source_access: TRANSFER_WRITE,
+        destination_access: HOST_READ,
+    };
+    VulkanProbe::vkCmdPipelineBarrier(
+        command,
+        TRANSFER_STAGE,
+        HOST_STAGE,
+        0,
+        1,
+        in barrier,
+        0,
+        NULL,
+        0,
+        NULL
+    );
+    VulkanProbe::vkEndCommandBuffer(command) == VK_SUCCESS
+}
+
+fn submit_command(queue: u64, command: u64) -> bool eff [Ffi[VulkanProbe], Ffi[VulkanProbeHost]] {
+    let commands = VulkanProbeHost::malloc(WORD_BYTES);
+    if commands == NULL {
+        return false;
+    }
+    let _ = VulkanProbeHost::write_word(commands, in command, WORD_BYTES);
+    let submit = SubmitInfo {
+        stype: SUBMIT,
+        pad0: 0,
+        next: NULL,
+        wait_count: 0,
+        pad1: 0,
+        waits: NULL,
+        wait_stages: NULL,
+        command_count: 1,
+        pad2: 0,
+        commands: commands,
+        signal_count: 0,
+        pad3: 0,
+        signals: NULL,
+    };
+    let passed = VulkanProbe::vkQueueSubmit(queue, 1, in submit, NULL) == VK_SUCCESS
+        && VulkanProbe::vkQueueWaitIdle(queue) == VK_SUCCESS;
+    VulkanProbeHost::free(commands);
+    passed
+}
+
+fn fill(
+    device: u64,
+    family: u32,
+    buffer: u64
+) -> bool eff [Ffi[VulkanProbe], Ffi[VulkanProbeHost]] {
+    let mut queue: u64 = NULL;
+    VulkanProbe::vkGetDeviceQueue(device, family, 0, inout queue);
+    let pool_info = PoolInfo {
+        stype: COMMAND_POOL_CREATE,
+        pad: 0,
+        next: NULL,
+        flags: 0,
+        family: family
+    };
+    let mut pool: u64 = NULL;
+    if VulkanProbe::vkCreateCommandPool(device, in pool_info, NULL, inout pool) != VK_SUCCESS {
+        return false;
+    }
+    let info = CommandInfo {
+        stype: COMMAND_BUFFER_ALLOCATE,
+        pad: 0,
+        next: NULL,
+        pool: pool,
+        level: COMMAND_PRIMARY,
+        count: 1,
+    };
+    let mut command: u64 = NULL;
+    let passed = VulkanProbe::vkAllocateCommandBuffers(device, in info, inout command) == VK_SUCCESS
+        && fill_command(command, buffer)
+        && submit_command(queue, command);
+    VulkanProbe::vkDestroyCommandPool(device, pool, NULL);
+    passed
+}
+
+fn readback(device: u64, memory: u64) -> bool eff [Ffi[VulkanProbe], Ffi[VulkanProbeHost]] {
+    let mut address: u64 = NULL;
+    if VulkanProbe::vkMapMemory(device, memory, 0, BUFFER_BYTES, 0, inout address) != VK_SUCCESS {
+        return false;
+    }
+    let pattern = widen_u64(FILL_PATTERN);
+    let expected = (pattern << 32) | pattern;
+    let mut passed = true;
+    for index in 0..(BUFFER_BYTES / WORD_BYTES) {
+        let actual = read_at(wrapping_add(address, wrapping_mul(index, WORD_BYTES)), WORD_BYTES);
+        if actual != expected {
+            passed = false;
+            break;
+        }
+    }
+    VulkanProbe::vkUnmapMemory(device, memory);
+    passed
+}
+
+fn allocate(
+    physical: u64,
+    device: u64,
+    buffer: u64
+) -> Option[u64] eff [Ffi[VulkanProbe], Ffi[VulkanProbeHost]] {
+    let mut requirement = MemoryRequirements { size: 0, alignment: 0, types: 0, pad: 0 };
+    VulkanProbe::vkGetBufferMemoryRequirements(device, buffer, inout requirement);
+    let index = match memory_type(physical, requirement.types) {
+        Option::Some(index) => index,
+        Option::None => return Option::None,
+    };
+    let info = AllocationInfo {
+        stype: MEMORY_ALLOCATE,
+        pad0: 0,
+        next: NULL,
+        size: requirement.size,
+        index: index,
+        pad1: 0,
+    };
+    let mut memory: u64 = NULL;
+    if VulkanProbe::vkAllocateMemory(device, in info, NULL, inout memory) == VK_SUCCESS {
+        Option::Some(memory)
+    } else {
+        Option::None
+    }
+}
+
+fn transfer(
+    physical: u64,
+    device: u64,
+    family: u32
+) -> bool eff [Ffi[VulkanProbe], Ffi[VulkanProbeHost], Ffi[StdFs]] {
+    let info = BufferInfo {
+        stype: BUFFER_CREATE,
+        pad0: 0,
+        next: NULL,
+        flags: 0,
+        pad1: 0,
+        size: BUFFER_BYTES,
+        usage: TRANSFER_DESTINATION,
+        sharing: SHARING_EXCLUSIVE,
+        family_count: 0,
+        pad2: 0,
+        families: NULL,
+    };
+    let mut buffer: u64 = NULL;
+    if VulkanProbe::vkCreateBuffer(device, in info, NULL, inout buffer) != VK_SUCCESS {
+        return failure(in "Vulkan could not create the transfer buffer");
+    }
+    let memory = match allocate(physical, device, buffer) {
+        Option::Some(memory) => memory,
+        Option::None => {
+            VulkanProbe::vkDestroyBuffer(device, buffer, NULL);
+            return failure(in "Vulkan could not allocate coherent host-visible memory");
+        },
+    };
+    let passed = if VulkanProbe::vkBindBufferMemory(device, buffer, memory, 0) != VK_SUCCESS {
+        failure(in "Vulkan could not bind the transfer buffer")
+    } else if !fill(device, family, buffer) {
+        failure(in "Vulkan could not complete the buffer fill")
+    } else if !readback(device, memory) {
+        failure(in "Vulkan buffer readback did not match the submitted pattern")
+    } else {
+        true
+    };
+    VulkanProbe::vkDestroyBuffer(device, buffer, NULL);
+    VulkanProbe::vkFreeMemory(device, memory, NULL);
+    passed
+}
+
+fn check_device(instance: u64) -> bool eff [Ffi[VulkanProbe], Ffi[VulkanProbeHost], Ffi[StdFs]] {
+    let mut count: u32 = 1;
+    let mut physical: u64 = NULL;
+    if VulkanProbe::vkEnumeratePhysicalDevices(instance, inout count, inout physical) != VK_SUCCESS
+        || count != 1
+        || physical == NULL
+    {
+        return failure(in "Vulkan did not expose the selected software device");
+    }
+    let properties = VulkanProbeHost::malloc(PHYSICAL_PROPERTIES_BYTES);
+    if properties == NULL {
+        return false;
+    }
+    VulkanProbe::vkGetPhysicalDeviceProperties(physical, properties);
+    let kind = read_at(wrapping_add(properties, DEVICE_TYPE_OFFSET), U32_BYTES);
+    VulkanProbeHost::free(properties);
+    if kind != PHYSICAL_DEVICE_CPU {
+        return failure(in "Vulkan selected a non-CPU device");
+    }
+    let family = match queue_family(physical) {
+        Option::Some(family) => family,
+        Option::None => return failure(in "Vulkan did not expose a transfer-capable queue"),
+    };
+    let device = match create_device(physical, family) {
+        Option::Some(device) => device,
+        Option::None => return failure(in "Vulkan could not create a logical device"),
+    };
+    let passed = transfer(physical, device, family);
+    VulkanProbe::vkDestroyDevice(device, NULL);
+    passed
+}
+
+fn main() -> i64 eff [Ffi[VulkanProbe], Ffi[VulkanProbeHost], Ffi[StdFs]] {
+    let instance = match create_instance() {
+        Option::Some(instance) => instance,
+        Option::None => {
+            let _ = failure(in "Vulkan could not create an instance with Khronos validation");
+            return 1;
+        },
+    };
+    let passed = check_device(instance);
+    VulkanProbe::vkDestroyInstance(instance, NULL);
+    if !passed {
+        return 1;
+    }
+    handle Fail[IoError] in {
+        write_stdout(in "Vulkan transfer and readback passed\n".as_bytes());
+        0
+    } with {
+        return status => status,
+        raise(_, _) => 1,
+    }
+}

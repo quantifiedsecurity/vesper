@@ -1,0 +1,125 @@
+use @vesper/lsp-proof-run::json::{Doc, failed, parse, root, str_is, u64_value, unique_field};
+use @vesper-std/env::{var};
+use @vesper-std/fs::{IoError, read_nofollow_limit, write_stderr, write_stdout};
+use @vesper-std/hash::blake3::{blake3, digest_hex};
+use @vesper-std/process::{
+    arg, capture, capture_limit, command, env, release, spawn, stdio, stdout, stdout_stream,
+    success, truncated, wait
+};
+use @vesper-test/blackbox::{absolute_path};
+use self::fresh_package::{LOOSE_SOURCE};
+
+const BENCH_BINDING: Str = "ANVIL_ARTIFACT_vesper_bench";
+const FACTS_COMPILER_ENV: Str = "VESPER_COMPILER";
+const BENCH_SCHEMA: Str = "vesper.bench/1";
+const ZERO: Str = "0";
+const MEASURED_WINDOWS: u64 = 4;
+const MAX_SOURCE_BYTES: u64 = 262144;
+const MAX_REPORT_BYTES: u64 = 1048576;
+
+fn target(in doc: Doc, arm: u64, in entry: Str, in digest: Str) -> bool {
+    str_is(in doc, unique_field(in doc, arm, in "entry"), in entry.as_bytes())
+        && str_is(in doc, unique_field(in doc, arm, in "source_blake3"), in digest.as_bytes())
+}
+
+fn zero_evidence(in report: Slice[u8], in entry: Str, in digest: Str) -> bool {
+    let doc = parse(in report);
+    if failed(in doc) {
+        return false;
+    }
+    let top = root(in doc);
+    let config = unique_field(in doc, top, in "config");
+    let allocation = unique_field(in doc, top, in "allocation");
+    str_is(in doc, unique_field(in doc, top, in "schema"), in BENCH_SCHEMA.as_bytes())
+        && str_is(in doc, unique_field(in doc, top, in "status"), in "measured".as_bytes())
+        && target(in doc, unique_field(in doc, top, in "candidate"), in entry, in digest)
+        && target(in doc, unique_field(in doc, top, in "baseline"), in entry, in digest)
+        && u64_value(in doc, unique_field(in doc, config, in "epochs")) == Option::Some(1)
+        && u64_value(in doc, unique_field(in doc, config, in "warmup_epochs")) == Option::Some(0)
+        && u64_value(in doc, unique_field(in doc, config, in "operations_per_window"))
+            == Option::Some(1)
+        && str_is(in doc, unique_field(in doc, allocation, in "status"), in "zero".as_bytes())
+        && u64_value(in doc, unique_field(in doc, allocation, in "measured_windows"))
+            == Option::Some(MEASURED_WINDOWS)
+        && u64_value(in doc, unique_field(in doc, allocation, in "allocating_windows"))
+            == Option::Some(0)
+        && str_is(in doc, unique_field(in doc, allocation, in "allocations"), in ZERO.as_bytes())
+        && str_is(in doc, unique_field(in doc, allocation, in "reallocations"), in ZERO.as_bytes())
+}
+
+pub fn verify(
+    in compiler: Str,
+    in package: Str,
+    in entry: Str,
+    in scratch: Str
+) -> bool eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let bench = match var(in BENCH_BINDING) {
+        Option::Some(bench) => bench,
+        Option::None => {
+            write_stderr(in "Anvil zero_alloc requires a vesper_bench test artifact\n".as_bytes());
+            return false;
+        },
+    };
+    if !absolute_path(in bench.as_bytes()) {
+        return false;
+    }
+    let mut source = String::new();
+    source.push_str(in package);
+    source.push_str(in "/");
+    source.push_str(in LOOSE_SOURCE);
+    let opened = read_nofollow_limit(in source.as_bytes(), wrapping_add(MAX_SOURCE_BYTES, 1));
+    if !opened.id.regular
+        || opened.id.size > MAX_SOURCE_BYTES
+        || opened.bytes.len() > MAX_SOURCE_BYTES
+    {
+        return false;
+    }
+    let mut digest = String::new();
+    digest_hex(blake3(in opened.bytes.as_slice()), inout digest);
+    let mut cmd = command(in bench.as_str());
+    env(inout cmd, in FACTS_COMPILER_ENV, in compiler);
+    env(inout cmd, in "TMPDIR", in scratch);
+    env(inout cmd, in "TMP", in scratch);
+    env(inout cmd, in "TEMP", in scratch);
+    arg(inout cmd, in source.as_str());
+    arg(inout cmd, in "--entry");
+    arg(inout cmd, in entry);
+    for flag in [
+        "--samples",
+        "1",
+        "--warmup",
+        "0",
+        "--iterations",
+        "1",
+        "--expect-zero-alloc",
+        "--json"
+    ] {
+        arg(inout cmd, in flag);
+    }
+    stdio(inout cmd, stdout_stream(), capture());
+    capture_limit(inout cmd, MAX_REPORT_BYTES);
+    let mut child = match spawn(sink cmd) {
+        Result::Ok(child) => child,
+        Result::Err(_) => return false,
+    };
+    let status = wait(inout child);
+    let complete = !truncated(in child);
+    let report = stdout(in child);
+    release(sink child);
+    let passed = match status {
+        Result::Ok(status) =>
+            success(status)
+                && complete
+                && zero_evidence(in report.as_slice(), in entry, in digest.as_str()),
+        Result::Err(_) => false,
+    };
+    if passed {
+        write_stdout(in "Anvil zero allocation verified in all measured windows\n".as_bytes());
+    } else {
+        write_stderr(
+            in "Anvil did not obtain zero-allocation evidence for the selected test\n".as_bytes()
+        );
+        write_stderr(in report.as_slice());
+    }
+    passed
+}

@@ -1,27 +1,32 @@
 use @vesper-std/bytes::views::{starts_with};
 use @vesper-std/env::{arg, arg_count, current_dir, var, var_at_bytes, var_count};
 use @vesper-std/fmt::text::{parse_u64_str};
-use @vesper-std/fs::{
-    IoError, kind_dir, read_nofollow_limit, symlink_metadata, write_stderr, write_stdout
-};
+use @vesper-std/fs::{IoError, read_nofollow_limit, write_stderr, write_stdout};
+use @vesper-std/fs::sys::{os_close};
 use @vesper-std/toml::{put_u64};
-use @vesper-test/anvil::{FRESH_CASE_PREFIX, POD_WORKSPACE_PREFIX};
+use @vesper-test/anvil::{
+    ALLOCATION_CASE_FLAG, ALL_ENGINES, ENGINES_FLAG, FRESH_CASE_PREFIX, POD_LEASE_ENV,
+    POD_RECLAIM_FLAG, STACK_CASE_FLAG, STACK_CASE_PREFIX_ARGS, SUITE_TIMEOUT_MESSAGE
+};
 use @vesper-test/anvil::oci::{VERIFY_IMAGES_FLAG};
 use @vesper-test/anvil-oci-layout::{verify_image};
 use @vesper-std/process::{
     arg as process_arg, command, inherit, release, spawn, stderr_stream, stdio, stdout_stream, wait
 };
-use @vesper-test/anvil-containers::{readiness_banner};
+use @vesper-test/anvil-containers::{
+    NATIVE_LOG_ENV, container_logs, readiness_banner, save_native_logs
+};
 use @vesper-test/anvil-containers::config::{
     CGROUP_ROOT_ENV, Service, ServiceBackend, endpoint_name, read_services, supports_backend,
     tcp_readiness
 };
-use @vesper-test/anvil-oci-bundle::{remove_workspace};
-use @vesper-test/anvil-oci-bundle::cgroup::{CgroupLimits, JOIN_CGROUP, enter, recover};
+use @vesper-test/anvil-oci-bundle::cgroup::{CgroupLimits, JOIN_CGROUP, enter, valid_suite};
 use @vesper-test/anvil-oci-bundle::supervisor::{
-    PodError, PodOptions, PodService, run_limited_pod, run_pod
+    PodError, PodOptions, PodService, run_limited_pod_recording, run_pod_recording
 };
 use @vesper-test/blackbox::{CommandSpec, Completion, Limits, add_arg, discard, prepare, set_env};
+
+use self::lease::{activate, cleanup as cleanup_locked, lock, reclaim as reclaim_workspaces};
 
 const WORKSPACE: u64 = 1;
 const LAYOUT: u64 = 2;
@@ -34,6 +39,7 @@ const TIMEOUT: u64 = 7;
 const PROGRAM: u64 = 8;
 const FIRST_COMMAND_ARG: u64 = 9;
 const EXACT_CASE_ARGS: u64 = 5;
+const PARITY_OPTION_ARGS: u64 = 2;
 const WORKER_GROUP: u64 = 2;
 const WORKER_EXECUTABLE: u64 = 3;
 const WORKER_FIRST_ARG: u64 = 4;
@@ -168,13 +174,34 @@ fn configure_environment(
 }
 
 fn exact_case_command() -> bool eff [Ffi[StdEnv]] {
-    let count = arg_count();
-    if count < wrapping_add(FIRST_COMMAND_ARG, EXACT_CASE_ARGS) {
+    let mut end = arg_count();
+    let minimum = wrapping_add(FIRST_COMMAND_ARG, EXACT_CASE_ARGS);
+    if end >= wrapping_add(minimum, PARITY_OPTION_ARGS) {
+        let flag_position = wrapping_sub(end, PARITY_OPTION_ARGS);
+        let flag = argv(flag_position);
+        let value = argv(wrapping_add(flag_position, 1));
+        if flag.as_bytes().eq(in ENGINES_FLAG.as_bytes())
+            && value.as_bytes().eq(in ALL_ENGINES.as_bytes())
+        {
+            end = flag_position;
+        }
+    }
+    if end < minimum {
         return false;
     }
-    let start = wrapping_sub(count, EXACT_CASE_ARGS);
+    let start = wrapping_sub(end, EXACT_CASE_ARGS);
     let program = argv(PROGRAM);
-    if start != FIRST_COMMAND_ARG && !sandbox_command(in program.as_str()) {
+    let mut command_start = start;
+    if start >= wrapping_add(FIRST_COMMAND_ARG, STACK_CASE_PREFIX_ARGS) {
+        let prefix = wrapping_sub(start, STACK_CASE_PREFIX_ARGS);
+        let flag = argv(prefix);
+        if flag.as_bytes().eq(in STACK_CASE_FLAG.as_bytes())
+            || flag.as_bytes().eq(in ALLOCATION_CASE_FLAG.as_bytes())
+        {
+            command_start = prefix;
+        }
+    }
+    if command_start != FIRST_COMMAND_ARG && !sandbox_command(in program.as_str()) {
         return false;
     }
     let verb = argv(start);
@@ -285,6 +312,11 @@ fn run() -> i64 eff [Ffi[AnvilBundle], Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess],
         discard(sink suite);
         return POD_FAILED;
     }
+    let collect = match var(in NATIVE_LOG_ENV) {
+        Option::Some(_) => true,
+        Option::None => false,
+    };
+    let mut logs = container_logs(collect);
     let outcome = if controlled {
         let mut resources = ChunkSeq::new[CgroupLimits]();
         for service in definitions {
@@ -294,16 +326,23 @@ fn run() -> i64 eff [Ffi[AnvilBundle], Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess],
             });
         }
         let launcher = argv(0);
-        run_limited_pod(
+        run_limited_pod_recording(
             sink suite,
             in services,
             in options,
             in root.as_str(),
             in launcher.as_str(),
-            in resources
+            in resources,
+            inout logs
         )
     } else {
-        run_pod(sink suite, in services, in options)
+        run_pod_recording(sink suite, in services, in options, inout logs)
+    };
+    handle Fail[IoError] in {
+        save_native_logs(in logs, in options.workspace.as_str());
+    } with {
+        return saved => saved,
+        raise(_, _) => write_stderr(in "Anvil could not stage native service logs\n".as_bytes()),
     };
     match outcome {
         Result::Ok(output) => {
@@ -322,11 +361,40 @@ fn run() -> i64 eff [Ffi[AnvilBundle], Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess],
             write_stderr(in "Anvil could not establish the delegated pod cgroups\n".as_bytes());
             POD_FAILED
         },
+        Result::Err(PodError::PodSuiteTimedOut) => {
+            write_stderr(in SUITE_TIMEOUT_MESSAGE.as_bytes());
+            write_stderr(in "\n".as_bytes());
+            POD_FAILED
+        },
         Result::Err(_) => POD_FAILED,
     }
 }
 
-fn cleanup(in path: Str) -> i64 eff [Ffi[AnvilBundle], Ffi[StdEnv], Ffi[StdFs], Fail[IoError]] {
+// The lock spans configuration, startup, execution and supervisor cleanup.
+fn run_managed(
+    in owner: Str
+) -> i64 eff [Ffi[AnvilBundle], Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let workspace = argv(WORKSPACE);
+    let root = cgroup_root();
+    let fd = match lock(in workspace.as_str()) {
+        Option::Some(fd) => fd,
+        Option::None => return POD_FAILED,
+    };
+    let status = handle Fail[IoError] in {
+        if activate(in workspace.as_str(), in owner, in root.as_str()) {
+            run()
+        } else {
+            POD_FAILED
+        }
+    } with {
+        return status => status,
+        raise(_, _) => POD_FAILED,
+    };
+    os_close(fd);
+    status
+}
+
+fn cleanup(in path: Str) -> i64 eff [Ffi[AnvilBundle], Ffi[StdEnv], Ffi[StdFs]] {
     let bytes = path.as_bytes();
     let mut start: u64 = 0;
     for i in 0..bytes.len() {
@@ -334,18 +402,15 @@ fn cleanup(in path: Str) -> i64 eff [Ffi[AnvilBundle], Ffi[StdEnv], Ffi[StdFs], 
             start = wrapping_add(i, 1);
         }
     }
-    if bytes.try_get(0) != Option::Some(SLASH)
-        || !starts_with(in bytes[start..bytes.len()], in POD_WORKSPACE_PREFIX.as_bytes())
-        || symlink_metadata(in path).kind != kind_dir()
-    {
+    if bytes.try_get(0) != Option::Some(SLASH) || !valid_suite(in bytes[start..bytes.len()]) {
         return POD_FAILED;
     }
     let root = cgroup_root();
-    if root.as_bytes().len() != 0 && !recover(in root.as_str(), in path) {
-        return POD_FAILED;
+    if cleanup_locked(in path, in root.as_str()) {
+        0
+    } else {
+        POD_FAILED
     }
-    remove_workspace(in path);
-    0
 }
 
 fn cleanup_flag(in flag: Str) -> bool {
@@ -420,7 +485,19 @@ fn main() -> i64 eff [Ffi[AnvilBundle], Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]
             let path = argv(LAYOUT);
             return cleanup(in path.as_str());
         }
-        let status = run();
+        if arg_count() == 3 && flag.as_bytes().eq(in POD_RECLAIM_FLAG.as_bytes()) {
+            let project = argv(LAYOUT);
+            let root = cgroup_root();
+            return if reclaim_workspaces(in project.as_str(), in root.as_str()) {
+                0
+            } else {
+                POD_FAILED
+            };
+        }
+        let status = match var(in POD_LEASE_ENV) {
+            Option::Some(owner) => run_managed(in owner.as_str()),
+            Option::None => run(),
+        };
         if status == POD_FAILED {
             write_stderr(in "Anvil could not complete the native pod suite\n".as_bytes());
         }
