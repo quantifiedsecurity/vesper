@@ -561,12 +561,12 @@ fn rust_free_vesper_build_matches_rust() {
             Err(e) => failures.push(format!("{name}: {e}")),
         }
     }
-    match cli_executable(&wasmtime, &cli, "wide_surface", &scratch)
-        .and_then(|(_, exe)| outcome(&exe))
-    {
-        Ok((Some(42), output)) if output.is_empty() => {}
-        Ok(actual) => failures.push(format!("wide_surface: unexpected outcome {actual:?}")),
-        Err(error) => failures.push(format!("wide_surface: {error}")),
+    for name in ["wide_surface", "word_surface"] {
+        match cli_executable(&wasmtime, &cli, name, &scratch).and_then(|(_, exe)| outcome(&exe)) {
+            Ok((Some(42), output)) if output.is_empty() => {}
+            Ok(actual) => failures.push(format!("{name}: unexpected outcome {actual:?}")),
+            Err(error) => failures.push(format!("{name}: {error}")),
+        }
     }
     let _ = std::fs::remove_dir_all(&scratch);
     assert!(

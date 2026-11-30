@@ -476,6 +476,7 @@ const CK_REM: u64 = 5;
 // The sub word of an `IEX_SHL`, `IEX_USHR` or `IEX_SSHR` whose amount is
 // range-checked: the `Fail[ArithOverflow]` raise descriptor follows.
 const SHIFT_CHECKED: u64 = 1;
+const SHIFT_WRAPPING: u64 = 2;
 
 // A raise descriptor's absence, and the tag word of a product (no tag).
 pub const NO_RAISE: u64 = 18446744073709551615;
@@ -564,6 +565,7 @@ const IEX_WORD_BIN: u64 = 22;
 // A rotation (`Codegen::shift`): the sub word is 1 for `rotate_left` and
 // 2 for `rotate_right`.
 const IEX_ROTATE: u64 = 23;
+const IEX_SATURATING: u64 = 24;
 
 // Sub-operations of `INST_WRITE_OP`.
 const WOP_IADD: u64 = 1;
@@ -2008,6 +2010,32 @@ impl Gen {
             extra.push(rk);
             return true;
         }
+        if l0 == LANE_I64
+            && (l1 == LANE_I64 || l1 == LANE_I128)
+            && (op == ops_s.wrapping_shl || op == ops_s.wrapping_shr)
+        {
+            let lhs = default_type(inout self.ctx.types, t0);
+            let rhs = default_type(inout self.ctx.types, t1);
+            let ik = self.kind_of(lhs);
+            if ik == 0 || self.kind_of(rhs) == 0 {
+                return false;
+            }
+            let shift = if op == ops_s.wrapping_shl {
+                IEX_SHL
+            } else if kind_unsigned(ik) {
+                IEX_USHR
+            } else {
+                IEX_SSHR
+            };
+            kind = INST_INT_EXTRA;
+            extra.push(shift);
+            extra.push(SHIFT_WRAPPING);
+            extra.push(widen_u64(ik));
+            extra.push(self.body_kind(lhs));
+            extra.push(self.body_kind(rhs));
+            extra.push(self.body_expr_kind(i.s0, i.s1));
+            return true;
+        }
         if l0 != l1 {
             return false;
         }
@@ -2064,6 +2092,29 @@ impl Gen {
         let rk = self.body_expr_kind(i.s0, i.s1);
         if k0 == NONE64 || k1 == NONE64 || rk == NONE64 {
             return false;
+        }
+        let saturating = if op == ops_s.saturating_add {
+            CK_ADD
+        } else if op == ops_s.saturating_sub {
+            CK_SUB
+        } else if op == ops_s.saturating_mul {
+            CK_MUL
+        } else {
+            0
+        };
+        if saturating != 0 {
+            let ik = self.kind_of(d0);
+            if ik == 0 || ik != self.kind_of(d1) {
+                return false;
+            }
+            kind = INST_INT_EXTRA;
+            extra.push(IEX_SATURATING);
+            extra.push(saturating);
+            extra.push(widen_u64(ik));
+            extra.push(k0);
+            extra.push(k1);
+            extra.push(rk);
+            return true;
         }
         let bit_word = get(in self.tables.bit_builtins, op);
         if bit_word != 0 {

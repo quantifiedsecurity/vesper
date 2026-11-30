@@ -21,8 +21,9 @@ use @vesper/cranelift::{
     cc_slt, cc_uge, cc_ugt, cc_ule, cc_ult, declare_var, def_var, ins_band, ins_band_imm, ins_bnot,
     ins_bor, ins_bxor, ins_f64const, ins_iadd, ins_icmp, ins_icmp_imm, ins_iconst, ins_imul,
     ins_ineg, ins_ireduce, ins_ishl, ins_ishl_imm, ins_rotl, ins_rotr, ins_isub, ins_sextend,
-    ins_sshr, ins_srem, ins_smulhi, ins_sshr_imm, ins_udiv, ins_uextend, ins_urem, ins_umulhi,
-    ins_ushr, ty_i16, ty_i32, ty_i64, ty_i8, use_var, value_of_word, value_type, invalid, is_invalid
+    ins_select, ins_sshr, ins_srem, ins_smulhi, ins_sshr_imm, ins_udiv, ins_uextend, ins_urem,
+    ins_umulhi, ins_ushr, ty_i16, ty_i32, ty_i64, ty_i8, use_var, value_of_word, value_type,
+    invalid, is_invalid
 };
 use self::body::{emit_body};
 
@@ -428,6 +429,36 @@ pub fn kind_min_imm(kind: u64) -> i64 {
     } else {
         -9223372036854775807 - 1
     }
+}
+
+// Saturating arithmetic on canonical one-word integer operands.
+pub fn emit_saturating_arith(
+    inout builder: Builder,
+    op: u64,
+    kind: u64,
+    lhs: Value,
+    rhs: Value
+) -> Value eff [Ffi[Cranelift]] {
+    let overflowed = emit_overflow_test(inout builder, op, kind, lhs, rhs);
+    let result = arith(inout builder, op, lhs, rhs);
+    let max = ins_iconst(inout builder, ty_i64(), kind_max_imm(kind));
+    let bound = if kind_unsigned(kind) {
+        if op == T_SUB {
+            ins_iconst(inout builder, ty_i64(), 0)
+        } else {
+            max
+        }
+    } else {
+        let sign = if op == T_MUL {
+            ins_bxor(inout builder, lhs, rhs)
+        } else {
+            lhs
+        };
+        let negative = ins_icmp_imm(inout builder, cc_slt(), sign, 0);
+        let min = ins_iconst(inout builder, ty_i64(), kind_min_imm(kind));
+        ins_select(inout builder, negative, min, max)
+    };
+    ins_select(inout builder, overflowed, bound, result)
 }
 
 // The maximum of `kind` as an unsigned magnitude, for comparing kinds.

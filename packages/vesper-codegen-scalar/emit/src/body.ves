@@ -144,6 +144,7 @@ const CK_REM: u64 = 5;
 // The sub word of an `IEX_SHL`, `IEX_USHR` or `IEX_SSHR` whose amount is
 // range-checked: the `Fail[ArithOverflow]` raise descriptor follows.
 const SHIFT_CHECKED: u64 = 1;
+const SHIFT_WRAPPING: u64 = 2;
 
 // A raise descriptor's absence, and the tag word of a product.
 const NO_RAISE: u64 = 18446744073709551615;
@@ -498,6 +499,7 @@ const IEX_BXOR: u64 = 21;
 const IEX_WORD_BIN: u64 = 22;
 // A rotation: the sub word is `ROTATE_LEFT` or `ROTATE_RIGHT`.
 const IEX_ROTATE: u64 = 23;
+const IEX_SATURATING: u64 = 24;
 const ROTATE_LEFT: u64 = 1;
 
 // Sub-operations of `INST_WRITE_OP`.
@@ -5021,36 +5023,39 @@ impl Body {
                 let rhs = operand(inout b, rv, k1, self.optimize);
                 let raw = ins_urem(inout b, lhs, rhs);
                 coerce(inout b, raw, rk, self.optimize)
-            } else if iex == IEX_SHL {
+            } else if iex == IEX_SHL || iex == IEX_USHR || iex == IEX_SSHR {
+                let lv = temp(inout b, x);
+                let rv = temp(inout b, y);
+                let lhs = operand(inout b, lv, k0, self.optimize);
+                let rhs = if sub == SHIFT_WRAPPING && is_wide_kind(k1) {
+                    let wide_count = use_var(inout b, rv);
+                    ins_ireduce(inout b, ty_i64(), wide_count)
+                } else {
+                    operand(inout b, rv, k1, self.optimize)
+                };
+                if sub == SHIFT_CHECKED && !self.shift_range(inout b, inout m, inout w, ik, rhs) {
+                    return false;
+                }
+                let count = if sub == SHIFT_WRAPPING {
+                    let mask = wrapping_i64(wrapping_sub(word_kind_bits(ik), 1));
+                    ins_band_imm(inout b, rhs, mask)
+                } else {
+                    rhs
+                };
+                let raw = if iex == IEX_SHL {
+                    ins_ishl(inout b, lhs, count)
+                } else if iex == IEX_USHR {
+                    ins_ushr(inout b, lhs, count)
+                } else {
+                    ins_sshr(inout b, lhs, count)
+                };
+                coerce(inout b, raw, rk, self.optimize)
+            } else if iex == IEX_SATURATING {
                 let lv = temp(inout b, x);
                 let rv = temp(inout b, y);
                 let lhs = operand(inout b, lv, k0, self.optimize);
                 let rhs = operand(inout b, rv, k1, self.optimize);
-                if sub == SHIFT_CHECKED && !self.shift_range(inout b, inout m, inout w, ik, rhs) {
-                    return false;
-                }
-                let raw = ins_ishl(inout b, lhs, rhs);
-                coerce(inout b, raw, rk, self.optimize)
-            } else if iex == IEX_USHR {
-                let lv = temp(inout b, x);
-                let rv = temp(inout b, y);
-                let lhs = operand(inout b, lv, k0, self.optimize);
-                let rhs = operand(inout b, rv, k1, self.optimize);
-                if sub == SHIFT_CHECKED && !self.shift_range(inout b, inout m, inout w, ik, rhs) {
-                    return false;
-                }
-                let raw = ins_ushr(inout b, lhs, rhs);
-                coerce(inout b, raw, rk, self.optimize)
-            } else if iex == IEX_SSHR {
-                let lv = temp(inout b, x);
-                let rv = temp(inout b, y);
-                let lhs = operand(inout b, lv, k0, self.optimize);
-                let rhs = operand(inout b, rv, k1, self.optimize);
-                if sub == SHIFT_CHECKED && !self.shift_range(inout b, inout m, inout w, ik, rhs) {
-                    return false;
-                }
-                let raw = ins_sshr(inout b, lhs, rhs);
-                coerce(inout b, raw, rk, self.optimize)
+                super::emit_saturating_arith(inout b, sub, ik, lhs, rhs)
             } else if iex == IEX_ROTATE {
                 // `Codegen::shift`'s rotation, in the kind's own width: a
                 // narrow kind is reduced, rotated and extended again.
