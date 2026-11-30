@@ -3719,6 +3719,39 @@ fn float_unary(inout machine: M, code: u64, value: Val) -> Val {
     Val { tag: T_F64, payload: value.payload }
 }
 
+// `float_to_integer_checked`: the float truncated toward zero, or an
+// overflow when it is NaN or outside the kind's range.
+fn float_to_integer_checked(inout machine: M, kind: u8, value: Val, inout failure: u8) -> Val {
+    let f = if value.tag == T_F32 {
+        widen_f64(f32_of(value))
+    } else {
+        f64_of(value)
+    };
+    // The truncation's bounds, as the floats `lowest <= t < highest + 1`
+    // (`truncation_bounds`).
+    let lowest = if is_signed(kind) {
+        nearest_f64(wrapping_i64(min_of(kind)))
+    } else {
+        0.0
+    };
+    let above = nearest_f64(wrapping_u64(max_of(kind))) + 1.0;
+    // For 64 bits `lowest - 1.0` rounds back to `lowest`: compare inclusively.
+    let below = lowest - 1.0;
+    let in_low = if below == lowest {
+        f >= lowest
+    } else {
+        f > below
+    };
+    if f != f || !in_low || !(f < above) {
+        failure = F_OVERFLOW;
+        return undef();
+    }
+    if is_signed(kind) {
+        return int_val(kind, widen_i128(saturating_i64(f)));
+    }
+    int_val(kind, widen_i128(saturating_u64(f)))
+}
+
 // `unary`.
 fn unary(inout machine: M, code: u64, value: Val, inout failure: u8) -> Val {
     if code == U_NOT {
@@ -3739,8 +3772,12 @@ fn unary(inout machine: M, code: u64, value: Val, inout failure: u8) -> Val {
     }
     if code >= U_CONV && is_float(value) && wrapping_sub(code, U_CONV) / CONV_STRIDE == C_NARROW {
         // A checked float-to-integer conversion (`float_to_integer_checked`).
-        decline(inout machine, "a float-to-integer conversion", NONE32);
-        return undef();
+        let narrow_kind = wrapping_u8(wrapping_sub(code, U_CONV) % CONV_STRIDE);
+        if is_wide_kind(narrow_kind) {
+            decline(inout machine, "a float-to-128-bit conversion", NONE32);
+            return undef();
+        }
+        return float_to_integer_checked(inout machine, narrow_kind, value, inout failure);
     }
     if code >= U_CONV {
         let family = wrapping_sub(code, U_CONV) / CONV_STRIDE;
