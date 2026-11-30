@@ -1864,3 +1864,172 @@ fn abba_couple() {
         "ABBA 95% upper bound {ci_hi:.3}x exceeds {FLIP_UPPER_BOUND_LIMIT:.2}x"
     );
 }
+
+/// A random articulation tree in either crate: revolute and prismatic
+/// joints, random offsets and inertias, damping, Coulomb friction and PD
+/// drives (some saturating, some infinitely strong).
+macro_rules! articulation_scene {
+    ($krate:ident, $seed:expr) => {{
+        use $krate::articulation::rod_link_inertia;
+        use $krate::{
+            Articulation, ArticulationConfig, ArticulationDrive, ArticulationJoint,
+            ArticulationLink,
+        };
+        let mut rng = Lcg($seed);
+        let n = 1 + (rng.next() % 24) as usize;
+        let mut links = Vec::with_capacity(n);
+        for i in 0..n {
+            let parent = if i == 0 || rng.next() % 5 == 0 {
+                None
+            } else {
+                Some((rng.next() as usize) % i)
+            };
+            let axis = [
+                rng.range(-1.0, 1.0),
+                rng.range(-1.0, 1.0),
+                rng.range(0.2, 1.0),
+            ];
+            let joint = if rng.next() % 4 == 0 {
+                ArticulationJoint::Prismatic { axis }
+            } else {
+                ArticulationJoint::Revolute { axis }
+            };
+            let len = rng.range(0.2, 1.5);
+            let dir = [0.0, 0.0, -1.0];
+            let mass = rng.range(0.3, 4.0);
+            let (com, mut inertia) = rod_link_inertia(mass, len, dir);
+            for (a, row) in inertia.iter_mut().enumerate() {
+                row[a] += rng.range(0.0, 0.05);
+            }
+            let mut l = ArticulationLink::new(
+                parent,
+                joint,
+                [
+                    rng.range(-0.3, 0.3),
+                    rng.range(-0.3, 0.3),
+                    -rng.range(0.0, 1.2),
+                ],
+                mass,
+                com,
+                inertia,
+            );
+            l.q = rng.range(-1.0, 1.0);
+            l.qd = rng.range(-2.0, 2.0);
+            if rng.next() % 3 == 0 {
+                l.damping = rng.range(0.0, 2.0);
+            }
+            if rng.next() % 3 == 0 {
+                l.friction = rng.range(0.0, 3.0);
+            }
+            if rng.next() % 2 == 0 {
+                l.drive = Some(ArticulationDrive {
+                    target_position: rng.range(-1.0, 1.0),
+                    target_velocity: rng.range(-1.0, 1.0),
+                    stiffness: if rng.next() % 3 == 0 {
+                        0.0
+                    } else {
+                        rng.range(0.0, 500.0)
+                    },
+                    damping: rng.range(0.0, 50.0),
+                    max_effort: match rng.next() % 3 {
+                        0 => f64::INFINITY,
+                        1 => rng.range(0.05, 2.0),
+                        _ => rng.range(2.0, 80.0),
+                    },
+                });
+            }
+            links.push(l);
+        }
+        let config = ArticulationConfig {
+            dt: 1.0 / f64::from(30 + rng.next() % 90),
+            substeps: 1 + rng.next() % 12,
+            gravity: [rng.range(-1.0, 1.0), rng.range(-1.0, 1.0), -9.81],
+        };
+        let mut a = Articulation::new(config, &links).unwrap();
+        for i in 0..n {
+            if rng.next() % 4 == 0 {
+                a.set_joint_torque(i, rng.range(-3.0, 3.0)).unwrap();
+            }
+        }
+        a
+    }};
+}
+
+/// Mid-run changes to either crate's articulation: a drive replaced or
+/// removed, a held torque or a state reset.
+macro_rules! articulation_poke {
+    ($krate:ident, $a:expr, $seed:expr) => {{
+        use $krate::ArticulationDrive;
+        let mut rng = Lcg($seed);
+        let i = (rng.next() as usize) % $a.len();
+        match rng.next() % 4 {
+            0 => $a.set_drive(i, None).unwrap(),
+            1 => $a
+                .set_drive(
+                    i,
+                    Some(ArticulationDrive {
+                        target_position: rng.range(-1.0, 1.0),
+                        target_velocity: rng.range(-3.0, 3.0),
+                        stiffness: rng.range(0.0, 2000.0),
+                        damping: rng.range(0.0, 100.0),
+                        max_effort: rng.range(0.1, 40.0),
+                    }),
+                )
+                .unwrap(),
+            2 => $a.set_joint_torque(i, rng.range(-5.0, 5.0)).unwrap(),
+            _ => $a
+                .set_state(i, rng.range(-2.0, 2.0), rng.range(-4.0, 4.0))
+                .unwrap(),
+        }
+    }};
+}
+
+/// The port's articulation substeps (`Articulation::step`,
+/// vesper/src/articulation.ves) against the frozen Rust build: the state
+/// hash and every q, q̇, q̈ and friction torque after each tick of random
+/// trees with drives, damping, friction and mid-run changes (SH6 lane 9,
+/// #1404).
+#[test]
+fn articulation_step_matches_the_rust_build() {
+    let mut differences = 0usize;
+    let mut cases = 0usize;
+    let mut errors = 0usize;
+    for round in 0..160u64 {
+        let seed = 0x6172_7469_0000 + round;
+        let mut pa = articulation_scene!(vesper_kinetic, seed);
+        let mut ra = articulation_scene!(vesper_kinetic_rust, seed);
+        for step in 0..120u64 {
+            if step % 17 == 16 {
+                articulation_poke!(vesper_kinetic, pa, seed ^ step);
+                articulation_poke!(vesper_kinetic_rust, ra, seed ^ step);
+            }
+            match (pa.step(), ra.step()) {
+                (Ok(p), Ok(r)) => {
+                    cases += 1;
+                    let bits = |v: &[f64]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+                    if p != r
+                        || bits(pa.qdd()) != bits(ra.qdd())
+                        || bits(pa.friction_torques()) != bits(ra.friction_torques())
+                    {
+                        differences += 1;
+                    }
+                }
+                (p, r) => {
+                    assert_eq!(
+                        format!("{p:?}"),
+                        format!("{r:?}"),
+                        "round {round} step {step}"
+                    );
+                    assert_eq!(pa.q(), ra.q(), "round {round} step {step}");
+                    errors += 1;
+                    break;
+                }
+            }
+        }
+    }
+    println!(
+        "articulation step differential differences={differences} cases={cases} errors={errors}"
+    );
+    assert!(cases > 15000);
+    assert_eq!(differences, 0);
+}

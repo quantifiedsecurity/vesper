@@ -1,0 +1,591 @@
+// @vesper/kinetic::articulation: a reduced-coordinate articulation's step
+// (`Articulation::step` in src/articulation.rs): per substep the
+// articulated-body algorithm (Featherstone, table 7.1) with the implicit
+// drive and damping terms, the saturated-drive repass, the two-pass Coulomb
+// joint friction, and semi-implicit Euler, in binary64 with the Rust
+// build's operation order (no fused multiply-add) and `fastmath` sin/cos.
+//
+// The Rust wrapper lends its own `q`, `qd`, `tau`, `qdd`, friction torque
+// and drive clamp vectors (f64 slices cross without a copy) and:
+// - `lu`: per link (parent + 1, or 0 for a root), (1: revolute).
+// - `lf`: LF lanes per link: axis (3), joint offset (3), spatial inertia
+//   (36, row-major), damping, friction, motion subspace S (6), drive (1:
+//   present), target position, target velocity, stiffness, damping, max
+//   effort.
+// - `sc`: SC lanes of per-link scratch: E (9), r (3), the motion matrix
+//   (36), v (6), c (6), the articulated inertia (36), pA (6), U (6), d, u,
+//   a (6).
+// - `gravity`: 3 lanes.
+// The result is 0, or (1 << 32 | link) for a singular joint, or (2 << 32 |
+// link) for a non-finite state; the wrapper restores q and qd on an error.
+use self::{fastmath_cos as f_cos, fastmath_sin as f_sin};
+
+const LF: u64 = 56;
+const SC: u64 = 116;
+const L_AXIS: u64 = 0;
+const L_OFFSET: u64 = 3;
+const L_INERTIA: u64 = 6;
+const L_DAMPING: u64 = 42;
+const L_FRICTION: u64 = 43;
+const L_S: u64 = 44;
+const L_DRIVE: u64 = 50;
+const S_E: u64 = 0;
+const S_R: u64 = 9;
+const S_XM: u64 = 12;
+const S_V: u64 = 48;
+const S_C: u64 = 54;
+const S_IA: u64 = 60;
+const S_PA: u64 = 96;
+const S_U: u64 = 102;
+const S_D: u64 = 108;
+const S_UU: u64 = 109;
+const S_A: u64 = 110;
+const SINGULAR: u64 = 4294967296;
+const NON_FINITE: u64 = 8589934592;
+
+fn gd(in s: Slice[f64], i: u64) -> f64 {
+    match s.try_get(i) {
+        Option::Some(x) => x,
+        Option::None => 0.0,
+    }
+}
+
+fn sd(inout s: Slice[f64], i: u64, v: f64) {
+    s.try_set(i, v);
+}
+
+fn gw(in s: Slice[u64], i: u64) -> u64 {
+    match s.try_get(i) {
+        Option::Some(x) => x,
+        Option::None => 0,
+    }
+}
+
+fn fabs(x: f64) -> f64 {
+    from_bits_f64(to_bits_f64(x) & 9223372036854775807)
+}
+
+fn finite(x: f64) -> bool {
+    (to_bits_f64(x) & 9218868437227405312) != 9218868437227405312
+}
+
+fn get3(in s: Slice[f64], at: u64) -> [f64; 3] {
+    [gd(in s, at), gd(in s, wrapping_add(at, 1)), gd(in s, wrapping_add(at, 2))]
+}
+
+fn get6(in s: Slice[f64], at: u64) -> [f64; 6] {
+    let mut res: [f64; 6] = [0.0; 6];
+    for k in 0..6 {
+        res[k] = gd(in s, wrapping_add(at, k));
+    }
+    res
+}
+
+fn get9(in s: Slice[f64], at: u64) -> [[f64; 3]; 3] {
+    let mut res: [[f64; 3]; 3] = [[0.0; 3]; 3];
+    for i in 0..3 {
+        res[i] = get3(in s, wrapping_add(at, i * 3));
+    }
+    res
+}
+
+fn get36(in s: Slice[f64], at: u64) -> [[f64; 6]; 6] {
+    let mut res: [[f64; 6]; 6] = [[0.0; 6]; 6];
+    for i in 0..6 {
+        res[i] = get6(in s, wrapping_add(at, i * 6));
+    }
+    res
+}
+
+fn put3(inout s: Slice[f64], at: u64, v: [f64; 3]) {
+    for k in 0..3 {
+        sd(inout s, wrapping_add(at, k), v[k]);
+    }
+}
+
+fn put6(inout s: Slice[f64], at: u64, v: [f64; 6]) {
+    for k in 0..6 {
+        sd(inout s, wrapping_add(at, k), v[k]);
+    }
+}
+
+fn put9(inout s: Slice[f64], at: u64, v: [[f64; 3]; 3]) {
+    for i in 0..3 {
+        put3(inout s, wrapping_add(at, i * 3), v[i]);
+    }
+}
+
+fn put36(inout s: Slice[f64], at: u64, v: [[f64; 6]; 6]) {
+    for i in 0..6 {
+        put6(inout s, wrapping_add(at, i * 6), v[i]);
+    }
+}
+
+// ----- 3-vectors and 3x3 matrices --------------------------------------------
+
+fn cross3(a0: f64, a1: f64, a2: f64, b0: f64, b1: f64, b2: f64) -> [f64; 3] {
+    [a1 * b2 - a2 * b1, a2 * b0 - a0 * b2, a0 * b1 - a1 * b0]
+}
+
+// `m v`.
+fn mv3(m: [[f64; 3]; 3], v0: f64, v1: f64, v2: f64) -> [f64; 3] {
+    [
+        m[0][0] * v0 + m[0][1] * v1 + m[0][2] * v2,
+        m[1][0] * v0 + m[1][1] * v1 + m[1][2] * v2,
+        m[2][0] * v0 + m[2][1] * v1 + m[2][2] * v2
+    ]
+}
+
+// `mᵀ v`.
+fn mtv3(m: [[f64; 3]; 3], v0: f64, v1: f64, v2: f64) -> [f64; 3] {
+    [
+        m[0][0] * v0 + m[1][0] * v1 + m[2][0] * v2,
+        m[0][1] * v0 + m[1][1] * v1 + m[2][1] * v2,
+        m[0][2] * v0 + m[1][2] * v1 + m[2][2] * v2
+    ]
+}
+
+fn mm3(a: [[f64; 3]; 3], b: [[f64; 3]; 3]) -> [[f64; 3]; 3] {
+    let mut res: [[f64; 3]; 3] = [[0.0; 3]; 3];
+    for i in 0..3 {
+        let mut row: [f64; 3] = [0.0; 3];
+        for j in 0..3 {
+            row[j] = a[i][0] * b[0][j] + a[i][1] * b[1][j] + a[i][2] * b[2][j];
+        }
+        res[i] = row;
+    }
+    res
+}
+
+fn transpose3(a: [[f64; 3]; 3]) -> [[f64; 3]; 3] {
+    [[a[0][0], a[1][0], a[2][0]], [a[0][1], a[1][1], a[2][1]], [a[0][2], a[1][2], a[2][2]]]
+}
+
+fn skew(v0: f64, v1: f64, v2: f64) -> [[f64; 3]; 3] {
+    [[0.0, -v2, v1], [v2, 0.0, -v0], [-v1, v0, 0.0]]
+}
+
+// Rotation of `angle` about the unit axis (Rodrigues).
+fn rotation(a0: f64, a1: f64, a2: f64, angle: f64) -> [[f64; 3]; 3] {
+    let s = f_sin(angle);
+    let c = f_cos(angle);
+    let k = skew(a0, a1, a2);
+    let k2 = mm3(k, k);
+    let mut res: [[f64; 3]; 3] = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+    for i in 0..3 {
+        let mut row = res[i];
+        for j in 0..3 {
+            row[j] = row[j] + s * k[i][j] + (1.0 - c) * k2[i][j];
+        }
+        res[i] = row;
+    }
+    res
+}
+
+// ----- spatial algebra -----------------------------------------------------
+
+// The motion vector `m` from A to B: `[E w; E (v - r x w)]`.
+fn motion(e: [[f64; 3]; 3], r: [f64; 3], m: [f64; 6]) -> [f64; 6] {
+    let ew = mv3(e, m[0], m[1], m[2]);
+    let rw = cross3(r[0], r[1], r[2], m[0], m[1], m[2]);
+    let ev = mv3(e, m[3] - rw[0], m[4] - rw[1], m[5] - rw[2]);
+    [ew[0], ew[1], ew[2], ev[0], ev[1], ev[2]]
+}
+
+// The force vector `f` from B back to A: `[Eᵀ n + r x Eᵀ f; Eᵀ f]`.
+fn force_back(e: [[f64; 3]; 3], r: [f64; 3], f: [f64; 6]) -> [f64; 6] {
+    let n = mtv3(e, f[0], f[1], f[2]);
+    let ff = mtv3(e, f[3], f[4], f[5]);
+    let rf = cross3(r[0], r[1], r[2], ff[0], ff[1], ff[2]);
+    [n[0] + rf[0], n[1] + rf[1], n[2] + rf[2], ff[0], ff[1], ff[2]]
+}
+
+// The 6x6 motion matrix `[[E, 0], [-E rx, E]]`.
+fn matrix(e: [[f64; 3]; 3], r: [f64; 3]) -> [[f64; 6]; 6] {
+    let erx = mm3(e, skew(r[0], r[1], r[2]));
+    let mut res: [[f64; 6]; 6] = [[0.0; 6]; 6];
+    for i in 0..3 {
+        let ei = e[i];
+        let xi = erx[i];
+        res[i] = [ei[0], ei[1], ei[2], 0.0, 0.0, 0.0];
+        res[i + 3] = [-xi[0], -xi[1], -xi[2], ei[0], ei[1], ei[2]];
+    }
+    res
+}
+
+// `v xm m`.
+fn crm(v: [f64; 6], m: [f64; 6]) -> [f64; 6] {
+    let a = cross3(v[0], v[1], v[2], m[0], m[1], m[2]);
+    let b1 = cross3(v[0], v[1], v[2], m[3], m[4], m[5]);
+    let b2 = cross3(v[3], v[4], v[5], m[0], m[1], m[2]);
+    [a[0], a[1], a[2], b1[0] + b2[0], b1[1] + b2[1], b1[2] + b2[2]]
+}
+
+// `v x* f`.
+fn crf(v: [f64; 6], f: [f64; 6]) -> [f64; 6] {
+    let a1 = cross3(v[0], v[1], v[2], f[0], f[1], f[2]);
+    let a2 = cross3(v[3], v[4], v[5], f[3], f[4], f[5]);
+    let b = cross3(v[0], v[1], v[2], f[3], f[4], f[5]);
+    [a1[0] + a2[0], a1[1] + a2[1], a1[2] + a2[2], b[0], b[1], b[2]]
+}
+
+fn mv6(m: [[f64; 6]; 6], v: [f64; 6]) -> [f64; 6] {
+    let mut res: [f64; 6] = [0.0; 6];
+    for i in 0..6 {
+        res[i] = dot6(m[i], v);
+    }
+    res
+}
+
+fn dot6(a: [f64; 6], b: [f64; 6]) -> f64 {
+    let mut s: f64 = 0.0;
+    for k in 0..6 {
+        s = s + a[k] * b[k];
+    }
+    s
+}
+
+// `Xᵀ M X`.
+fn congruence(x: [[f64; 6]; 6], m: [[f64; 6]; 6]) -> [[f64; 6]; 6] {
+    let mut mx: [[f64; 6]; 6] = [[0.0; 6]; 6];
+    for i in 0..6 {
+        let mut row: [f64; 6] = [0.0; 6];
+        for j in 0..6 {
+            let mut s: f64 = 0.0;
+            for k in 0..6 {
+                s = s + m[i][k] * x[k][j];
+            }
+            row[j] = s;
+        }
+        mx[i] = row;
+    }
+    let mut res: [[f64; 6]; 6] = [[0.0; 6]; 6];
+    for i in 0..6 {
+        let mut row: [f64; 6] = [0.0; 6];
+        for j in 0..6 {
+            let mut s: f64 = 0.0;
+            for k in 0..6 {
+                s = s + x[k][i] * mx[k][j];
+            }
+            row[j] = s;
+        }
+        res[i] = row;
+    }
+    res
+}
+
+// ----- the articulated-body pass -------------------------------------------
+
+// The parent of link `i` plus one (0: a root).
+fn parent1(in lu: Slice[u64], i: u64) -> u64 {
+    gw(in lu, wrapping_mul(i, 2))
+}
+
+// One articulated-body pass: fills `qdd`; 0 or SINGULAR | link.
+fn aba(
+    in lu: Slice[u64],
+    in lf: Slice[f64],
+    in q: Slice[f64],
+    in qd: Slice[f64],
+    in tau: Slice[f64],
+    inout qdd: Slice[f64],
+    in friction_tau: Slice[f64],
+    in drive_clamp: Slice[f64],
+    inout sc: Slice[f64],
+    in gravity: Slice[f64],
+    h: f64,
+    with_friction: bool
+) -> u64 {
+    let n = qd.len();
+    // Pass 1: transforms, velocities, bias terms.
+    for i in 0..n {
+        let lb = wrapping_mul(i, LF);
+        let sb = wrapping_mul(i, SC);
+        let qi = gd(in q, i);
+        let axis = get3(in lf, wrapping_add(lb, L_AXIS));
+        let offset = get3(in lf, wrapping_add(lb, L_OFFSET));
+        let mut e: [[f64; 3]; 3] = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+        let mut r = offset;
+        if gw(in lu, wrapping_add(wrapping_mul(i, 2), 1)) != 0 {
+            e = transpose3(rotation(axis[0], axis[1], axis[2], qi));
+        } else {
+            r = [offset[0] + axis[0] * qi, offset[1] + axis[1] * qi, offset[2] + axis[2] * qi];
+        }
+        let s = get6(in lf, wrapping_add(lb, L_S));
+        let qdi = gd(in qd, i);
+        let mut vj: [f64; 6] = [0.0; 6];
+        for k in 0..6 {
+            vj[k] = s[k] * qdi;
+        }
+        let p1 = parent1(in lu, i);
+        let mut v = vj;
+        if p1 != 0 {
+            let vp = motion(
+                e,
+                r,
+                get6(in sc, wrapping_add(wrapping_mul(wrapping_sub(p1, 1), SC), S_V))
+            );
+            for k in 0..6 {
+                v[k] = vp[k] + vj[k];
+            }
+        }
+        let inertia = get36(in lf, wrapping_add(lb, L_INERTIA));
+        put9(inout sc, wrapping_add(sb, S_E), e);
+        put3(inout sc, wrapping_add(sb, S_R), r);
+        put36(inout sc, wrapping_add(sb, S_XM), matrix(e, r));
+        put6(inout sc, wrapping_add(sb, S_V), v);
+        put6(inout sc, wrapping_add(sb, S_C), crm(v, vj));
+        put36(inout sc, wrapping_add(sb, S_IA), inertia);
+        put6(inout sc, wrapping_add(sb, S_PA), crf(v, mv6(inertia, v)));
+    }
+    // Pass 2: articulated inertias, inward.
+    for j in 0..n {
+        let i = wrapping_sub(wrapping_sub(n, 1), j);
+        let lb = wrapping_mul(i, LF);
+        let sb = wrapping_mul(i, SC);
+        // joint_terms
+        let qi = gd(in q, i);
+        let qdi = gd(in qd, i);
+        let damping = gd(in lf, wrapping_add(lb, L_DAMPING));
+        let mut explicit = gd(in tau, i) - damping * qdi;
+        let mut implicit = damping * h;
+        let has_drive = gd(in lf, wrapping_add(lb, L_DRIVE)) != 0.0;
+        let clamp = gd(in drive_clamp, i);
+        if has_drive && clamp != 0.0 {
+            explicit = explicit + clamp;
+        } else if has_drive {
+            let tp = gd(in lf, wrapping_add(lb, L_DRIVE + 1));
+            let tv = gd(in lf, wrapping_add(lb, L_DRIVE + 2));
+            let k = gd(in lf, wrapping_add(lb, L_DRIVE + 3));
+            let c = gd(in lf, wrapping_add(lb, L_DRIVE + 4));
+            let max = gd(in lf, wrapping_add(lb, L_DRIVE + 5));
+            let raw = k * (tp - qi) + c * (tv - qdi);
+            if fabs(raw) > max {
+                let m: f64 = if raw > 0.0 { max } else { -max };
+                explicit = explicit + m;
+            } else {
+                explicit = explicit + (k * (tp - qi - h * qdi) + c * (tv - qdi));
+                implicit = implicit + (k * h * h + c * h);
+            }
+        }
+        let extra: f64 = if with_friction {
+            gd(in friction_tau, i)
+        } else {
+            0.0
+        };
+        let t = explicit + extra;
+        let s = get6(in lf, wrapping_add(lb, L_S));
+        let ia0 = get36(in sc, wrapping_add(sb, S_IA));
+        let pa0 = get6(in sc, wrapping_add(sb, S_PA));
+        let u_vec = mv6(ia0, s);
+        let d = dot6(s, u_vec) + implicit;
+        if d != d || d <= 0.0 {
+            return SINGULAR | i;
+        }
+        let u = t - dot6(s, pa0);
+        put6(inout sc, wrapping_add(sb, S_U), u_vec);
+        sd(inout sc, wrapping_add(sb, S_D), d);
+        sd(inout sc, wrapping_add(sb, S_UU), u);
+        let p1 = parent1(in lu, i);
+        if p1 != 0 {
+            let mut ia = ia0;
+            for rr in 0..6 {
+                let mut row = ia[rr];
+                for cc in 0..6 {
+                    row[cc] = row[cc] - u_vec[rr] * u_vec[cc] / d;
+                }
+                ia[rr] = row;
+            }
+            let iac = mv6(ia, get6(in sc, wrapping_add(sb, S_C)));
+            let mut pa: [f64; 6] = [0.0; 6];
+            for k in 0..6 {
+                pa[k] = pa0[k] + iac[k] + u_vec[k] * (u / d);
+            }
+            let add_ia = congruence(get36(in sc, wrapping_add(sb, S_XM)), ia);
+            let add_pa = force_back(
+                get9(in sc, wrapping_add(sb, S_E)),
+                get3(in sc, wrapping_add(sb, S_R)),
+                pa
+            );
+            let pb = wrapping_mul(wrapping_sub(p1, 1), SC);
+            for rr in 0..6 {
+                let row = add_ia[rr];
+                for cc in 0..6 {
+                    let at = wrapping_add(
+                        wrapping_add(pb, S_IA),
+                        wrapping_add(wrapping_mul(rr, 6), cc)
+                    );
+                    sd(inout sc, at, gd(in sc, at) + row[cc]);
+                }
+            }
+            for k in 0..6 {
+                let at = wrapping_add(pb, S_PA + k);
+                sd(inout sc, at, gd(in sc, at) + add_pa[k]);
+            }
+        }
+    }
+    // Pass 3: accelerations, outward. The world accelerates at -g.
+    let a0: [f64; 6] = [0.0, 0.0, 0.0, -gd(in gravity, 0), -gd(in gravity, 1), -gd(in gravity, 2)];
+    for i in 0..n {
+        let lb = wrapping_mul(i, LF);
+        let sb = wrapping_mul(i, SC);
+        let p1 = parent1(in lu, i);
+        let ap: [f64; 6] = if p1 != 0 {
+            get6(in sc, wrapping_add(wrapping_mul(wrapping_sub(p1, 1), SC), S_A))
+        } else {
+            a0
+        };
+        let xa = motion(get9(in sc, wrapping_add(sb, S_E)), get3(in sc, wrapping_add(sb, S_R)), ap);
+        let c = get6(in sc, wrapping_add(sb, S_C));
+        let mut a1: [f64; 6] = [0.0; 6];
+        for k in 0..6 {
+            a1[k] = xa[k] + c[k];
+        }
+        let u_vec = get6(in sc, wrapping_add(sb, S_U));
+        let qddi = (gd(in sc, wrapping_add(sb, S_UU)) - dot6(u_vec, a1))
+            / gd(in sc, wrapping_add(sb, S_D));
+        let s = get6(in lf, wrapping_add(lb, L_S));
+        let mut a: [f64; 6] = [0.0; 6];
+        for k in 0..6 {
+            a[k] = a1[k] + s[k] * qddi;
+        }
+        put6(inout sc, wrapping_add(sb, S_A), a);
+        sd(inout qdd, i, qddi);
+    }
+    0
+}
+
+pub fn step(
+    substeps: u32,
+    dt: f64,
+    in lu: Slice[u64],
+    in lf: Slice[f64],
+    inout q: Slice[f64],
+    inout qd: Slice[f64],
+    in tau: Slice[f64],
+    inout qdd: Slice[f64],
+    inout friction_tau: Slice[f64],
+    inout drive_clamp: Slice[f64],
+    inout sc: Slice[f64],
+    in gravity: Slice[f64]
+) -> u64 {
+    let n = qd.len();
+    let h = dt / widen_f64(substeps);
+    let mut any_friction = false;
+    for i in 0..n {
+        if gd(in lf, wrapping_add(wrapping_mul(i, LF), L_FRICTION)) > 0.0 {
+            any_friction = true;
+        }
+    }
+    for _step in 0..widen_u64(substeps) {
+        drive_clamp.fill(0.0);
+        let r1 = aba(
+            in lu,
+            in lf,
+            in q,
+            in qd,
+            in tau,
+            inout qdd,
+            in friction_tau,
+            in drive_clamp,
+            inout sc,
+            in gravity,
+            h,
+            false
+        );
+        if r1 != 0 {
+            return r1;
+        }
+        // A drive whose solved effort exceeds max_effort saturates.
+        let mut clamped = false;
+        for i in 0..n {
+            let lb = wrapping_mul(i, LF);
+            if gd(in lf, wrapping_add(lb, L_DRIVE)) == 0.0 || gd(in drive_clamp, i) != 0.0 {
+                continue;
+            }
+            let qi = gd(in q, i);
+            let qdi = gd(in qd, i);
+            let tp = gd(in lf, wrapping_add(lb, L_DRIVE + 1));
+            let tv = gd(in lf, wrapping_add(lb, L_DRIVE + 2));
+            let k = gd(in lf, wrapping_add(lb, L_DRIVE + 3));
+            let c = gd(in lf, wrapping_add(lb, L_DRIVE + 4));
+            let max = gd(in lf, wrapping_add(lb, L_DRIVE + 5));
+            let raw = k * (tp - qi) + c * (tv - qdi);
+            if fabs(raw) > max {
+                continue;
+            }
+            let t = k * (tp - qi - h * qdi) + c * (tv - qdi) - (k * h * h + c * h) * gd(in qdd, i);
+            if fabs(t) > max {
+                let m: f64 = if t > 0.0 { max } else { -max };
+                sd(inout drive_clamp, i, m);
+                clamped = true;
+            }
+        }
+        if clamped {
+            let r2 = aba(
+                in lu,
+                in lf,
+                in q,
+                in qd,
+                in tau,
+                inout qdd,
+                in friction_tau,
+                in drive_clamp,
+                inout sc,
+                in gravity,
+                h,
+                false
+            );
+            if r2 != 0 {
+                return r2;
+            }
+        }
+        if any_friction {
+            for i in 0..n {
+                let f = gd(in lf, wrapping_add(wrapping_mul(i, LF), L_FRICTION));
+                if f == 0.0 {
+                    sd(inout friction_tau, i, 0.0);
+                    continue;
+                }
+                let predicted = gd(in qd, i) + h * gd(in qdd, i);
+                let stick = -(gd(in sc, wrapping_add(wrapping_mul(i, SC), S_D)) * predicted / h);
+                let ft: f64 = if fabs(stick) <= f {
+                    stick
+                } else if predicted > 0.0 {
+                    -f
+                } else {
+                    f
+                };
+                sd(inout friction_tau, i, ft);
+            }
+            let r3 = aba(
+                in lu,
+                in lf,
+                in q,
+                in qd,
+                in tau,
+                inout qdd,
+                in friction_tau,
+                in drive_clamp,
+                inout sc,
+                in gravity,
+                h,
+                true
+            );
+            if r3 != 0 {
+                return r3;
+            }
+        }
+        for i in 0..n {
+            let nqd = gd(in qd, i) + h * gd(in qdd, i);
+            sd(inout qd, i, nqd);
+            sd(inout q, i, gd(in q, i) + h * nqd);
+        }
+        for i in 0..n {
+            if !(finite(gd(in q, i)) && finite(gd(in qd, i))) {
+                return NON_FINITE | i;
+            }
+        }
+    }
+    0
+}

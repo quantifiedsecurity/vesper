@@ -495,6 +495,66 @@ pub struct Articulation {
     scratch: Vec<Scratch>,
     saved: Vec<(f64, f64)>,
     tick: u64,
+    #[cfg(vesper_port)]
+    port: PortState,
+}
+
+/// The port's lanes (`@vesper/kinetic::articulation` has the layouts): the
+/// links packed once (drives repacked by [`Articulation::set_drive`]) and
+/// the pass scratch.
+#[cfg(vesper_port)]
+#[derive(Debug, Clone)]
+struct PortState {
+    lu: Vec<u64>,
+    lf: Vec<f64>,
+    sc: Vec<f64>,
+}
+
+#[cfg(vesper_port)]
+const PORT_LF: usize = 56;
+#[cfg(vesper_port)]
+const PORT_SC: usize = 116;
+#[cfg(vesper_port)]
+const PORT_DRIVE: usize = 50;
+
+#[cfg(vesper_port)]
+fn port_drive(lanes: &mut [f64], drive: Option<ArticulationDrive>) {
+    lanes.copy_from_slice(&match drive {
+        Some(d) => [
+            1.0,
+            d.target_position,
+            d.target_velocity,
+            d.stiffness,
+            d.damping,
+            d.max_effort,
+        ],
+        None => [0.0; 6],
+    });
+}
+
+#[cfg(vesper_port)]
+impl PortState {
+    fn new(links: &[Link]) -> Self {
+        let mut lu = Vec::with_capacity(2 * links.len());
+        let mut lf = vec![0.0; PORT_LF * links.len()];
+        for (l, f) in links.iter().zip(lf.as_chunks_mut::<PORT_LF>().0.iter_mut()) {
+            lu.extend([l.parent.map_or(0, |p| p as u64 + 1), u64::from(l.revolute)]);
+            f[0..3].copy_from_slice(&l.axis);
+            f[3..6].copy_from_slice(&l.offset);
+            for (r, row) in l.inertia.iter().enumerate() {
+                f[6 + 6 * r..12 + 6 * r].copy_from_slice(row);
+            }
+            f[42] = l.damping;
+            f[43] = l.friction;
+            f[44..50].copy_from_slice(&l.s);
+            port_drive(&mut f[PORT_DRIVE..PORT_LF], l.drive);
+        }
+        Self {
+            lu,
+            lf,
+            sc: vec![0.0; PORT_SC * links.len()],
+        }
+    }
 }
 
 fn finite_v(v: V) -> bool {
@@ -611,7 +671,6 @@ impl Articulation {
         let n = links.len();
         Ok(Self {
             config,
-            links: out,
             q: links.iter().map(|l| l.q).collect(),
             qd: links.iter().map(|l| l.qd).collect(),
             qdd: vec![0.0; n],
@@ -621,6 +680,9 @@ impl Articulation {
             scratch: vec![ZERO_SCRATCH; n],
             saved: vec![(0.0, 0.0); n],
             tick: 0,
+            #[cfg(vesper_port)]
+            port: PortState::new(&out),
+            links: out,
         })
     }
 
@@ -708,6 +770,11 @@ impl Articulation {
             });
         }
         self.links[link].drive = drive;
+        #[cfg(vesper_port)]
+        port_drive(
+            &mut self.port.lf[PORT_LF * link + PORT_DRIVE..PORT_LF * (link + 1)],
+            drive,
+        );
         Ok(())
     }
 
@@ -926,6 +993,49 @@ impl Articulation {
         for i in 0..self.q.len() {
             self.saved[i] = (self.q[i], self.qd[i]);
         }
+        #[cfg(vesper_port)]
+        let result = self.substeps_port();
+        #[cfg(not(vesper_port))]
+        let result = self.substeps_rust();
+        if let Err(e) = result {
+            for i in 0..self.q.len() {
+                (self.q[i], self.qd[i]) = self.saved[i];
+            }
+            return Err(e);
+        }
+        self.tick = next;
+        Ok(self.hash())
+    }
+
+    /// The substeps in the port (`@vesper/kinetic::articulation`), which
+    /// reads and writes the joint vectors in place.
+    #[cfg(vesper_port)]
+    fn substeps_port(&mut self) -> Result<(), ArticulationError> {
+        let p = &mut self.port;
+        let r = crate::port::articulation_step(
+            self.config.substeps,
+            self.config.dt,
+            &p.lu,
+            &p.lf,
+            &mut self.q,
+            &mut self.qd,
+            &self.tau,
+            &mut self.qdd,
+            &mut self.friction_tau,
+            &mut self.drive_clamp,
+            &mut p.sc,
+            &self.config.gravity,
+        );
+        let link = (r & u64::from(u32::MAX)) as usize;
+        match r >> 32 {
+            0 => Ok(()),
+            1 => Err(ArticulationError::Singular { link }),
+            _ => Err(ArticulationError::NonFinite { link }),
+        }
+    }
+
+    #[cfg_attr(vesper_port, allow(dead_code))]
+    fn substeps_rust(&mut self) -> Result<(), ArticulationError> {
         let h = self.config.dt / f64::from(self.config.substeps);
         let mut result = Ok(());
         for _ in 0..self.config.substeps {
@@ -940,14 +1050,7 @@ impl Articulation {
                 break;
             }
         }
-        if let Err(e) = result {
-            for i in 0..self.q.len() {
-                (self.q[i], self.qd[i]) = self.saved[i];
-            }
-            return Err(e);
-        }
-        self.tick = next;
-        Ok(self.hash())
+        result
     }
 
     /// World pose of every link: `(origin, rotation)` with `world = R ·

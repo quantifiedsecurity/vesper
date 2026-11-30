@@ -36,6 +36,9 @@
 //!   joint chains: 2 ticks, then 16 more runs of the next tick's substeps.
 //! - `soft-step`: a tetrahedral soft box (8 x 4 x 8 cells, 16 substeps)
 //!   dropped on a frictional ground: 12 ticks.
+//! - `articulation-step`: a 32-link tree of revolute and prismatic joints
+//!   with servos, saturating motors, damping and joint friction, 8
+//!   substeps: 40 ticks.
 
 use std::time::Instant;
 use vesper_bench::{PairedSample, analyze_pairs};
@@ -416,6 +419,66 @@ macro_rules! workloads {
                 u64::from(last.unwrap().blake3[0])
             }
 
+            /// Four 8-link limbs off a sliding root chain: revolute and
+            /// prismatic joints, position servos, saturating velocity
+            /// motors, damping and Coulomb friction, 8 substeps: 40 ticks.
+            pub fn articulation_step(_: u64) -> u64 {
+                use $s::articulation::rod_link_inertia;
+                use $s::{
+                    Articulation, ArticulationConfig, ArticulationDrive, ArticulationJoint,
+                    ArticulationLink,
+                };
+                let mut links = Vec::new();
+                for i in 0..32usize {
+                    let parent = match i {
+                        0 => None,
+                        1..=3 => Some(i - 1),
+                        _ => Some(if (i - 4) % 7 == 0 { (i - 4) / 7 } else { i - 1 }),
+                    };
+                    let axis = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.6, 0.0, 0.8]][i % 3];
+                    let joint = if i % 5 == 1 {
+                        ArticulationJoint::Prismatic { axis }
+                    } else {
+                        ArticulationJoint::Revolute { axis }
+                    };
+                    let (com, inertia) = rod_link_inertia(1.0, 0.4, [0.0, 0.0, -1.0]);
+                    let mut l =
+                        ArticulationLink::new(parent, joint, [0.05, 0.0, -0.4], 1.0, com, inertia);
+                    l.q = 0.1 * (i as f64 % 4.0);
+                    l.damping = 0.05;
+                    l.friction = if i % 3 == 0 { 0.4 } else { 0.0 };
+                    l.drive = match i % 4 {
+                        0 => Some(ArticulationDrive {
+                            target_position: 0.3,
+                            target_velocity: 0.0,
+                            stiffness: 200.0,
+                            damping: 20.0,
+                            max_effort: f64::INFINITY,
+                        }),
+                        1 => Some(ArticulationDrive {
+                            target_position: 0.0,
+                            target_velocity: 2.0,
+                            stiffness: 0.0,
+                            damping: 50.0,
+                            max_effort: 1.5,
+                        }),
+                        _ => None,
+                    };
+                    links.push(l);
+                }
+                let config = ArticulationConfig {
+                    dt: 1.0 / 60.0,
+                    substeps: 8,
+                    gravity: [0.0, 0.0, -9.81],
+                };
+                let mut a = Articulation::new(config, &links).unwrap();
+                let mut last = [0u8; 32];
+                for _ in 0..40 {
+                    last = a.step().unwrap();
+                }
+                u64::from(last[0])
+            }
+
             pub fn pile_lbvh(_: u64) -> u64 {
                 pile(1)
             }
@@ -658,7 +721,7 @@ workloads!(port_build, vesper_kinetic);
 
 type Work = fn(u64) -> u64;
 
-const WORKLOADS: [(&str, Work, Work); 16] = [
+const WORKLOADS: [(&str, Work, Work); 17] = [
     ("morton", rust_build::morton, port_build::morton),
     ("fastmath", rust_build::fastmath, port_build::fastmath),
     ("crmath", rust_build::crmath, port_build::crmath),
@@ -691,6 +754,11 @@ const WORKLOADS: [(&str, Work, Work); 16] = [
         port_build::world_substeps,
     ),
     ("soft-step", rust_build::soft_step, port_build::soft_step),
+    (
+        "articulation-step",
+        rust_build::articulation_step,
+        port_build::articulation_step,
+    ),
 ];
 
 /// Total nanoseconds for `ops` timed runs after `ops / 4` warm-up ones.

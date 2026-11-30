@@ -143,6 +143,7 @@ unsafe extern "C" {
     fn vesper_kinetic_seq_new(capacity: i64, stride: i64) -> i64;
     fn vesper_kinetic_seq_free(seq: i64) -> i64;
     fn vesper_kinetic_live_allocations() -> i64;
+    fn vesper_kinetic_articulation_step(substeps: i64, dt: f64, lu: *mut u64, lf: *mut u64, q: *mut u64, qd: *mut u64, tau: *mut u64, qdd: *mut u64, friction_tau: *mut u64, drive_clamp: *mut u64, sc: *mut u64, gravity: *mut u64) -> i64;
     fn vesper_kinetic_ccd_pair_toi(poses: *mut u64, ka: i64, na: i64, ra: f64, kb: i64, nb: i64, rb: f64, local_pts: *mut u64, dt: f32, gx: f32, gy: f32, gz: f32, margin: f64, target: f64, mu: f64, max_iter: i64, va: *mut u64, vb: *mut u64, gjk_out: *mut u64, out_poses: *mut u64, out_s: *mut u64) -> i64;
     fn vesper_kinetic_colorer_color(a: *mut u64, b: *mut u64, capacity: i64, masks: *mut u64, keys: *mut u64, order: *mut u64, colors: *mut u64, offsets: *mut u64, sorted: *mut u64, fail: *mut u64) -> i64;
     fn vesper_kinetic_couple_substep(pos: *mut u64, prev: *mut u64, p_inv_mass: *mut u64, nb: i64, bodies: *mut u64, shape_meta: *mut u64, shape_rad: *mut u64, local_pts: *mut u64, radius: f32, mu: f32, h: f32, dt: f32, acc: *mut u64, probe_buf: *mut u64, body_verts: *mut u64, gjk_out: *mut u64, out_meta: *mut u64) -> i64;
@@ -203,6 +204,15 @@ pub const RUNTIME: vesper_port_abi::SeqRuntime = vesper_port_abi::SeqRuntime {
 pub fn live_allocations() -> i64 {
     // SAFETY: the function only reads two counters.
     unsafe { vesper_kinetic_live_allocations() }
+}
+
+/// Calls `articulation_step` of the Vesper library `kinetic` (`vesper_kinetic_articulation_step`).
+pub fn articulation_step(substeps: u32, dt: f64, lu: &[u64], lf: &[f64], q: &mut [f64], qd: &mut [f64], tau: &[f64], qdd: &mut [f64], friction_tau: &mut [f64], drive_clamp: &mut [f64], sc: &mut [f64], gravity: &[f64]) -> u64 {
+    // SAFETY: `vesper_kinetic_articulation_step` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(lu, |view_lu| vesper_port_abi::with_slice(lf, |view_lf| vesper_port_abi::with_slice_mut(q, |view_q| vesper_port_abi::with_slice_mut(qd, |view_qd| vesper_port_abi::with_slice(tau, |view_tau| vesper_port_abi::with_slice_mut(qdd, |view_qdd| vesper_port_abi::with_slice_mut(friction_tau, |view_friction_tau| vesper_port_abi::with_slice_mut(drive_clamp, |view_drive_clamp| vesper_port_abi::with_slice_mut(sc, |view_sc| vesper_port_abi::with_slice(gravity, |view_gravity| unsafe { vesper_kinetic_articulation_step(substeps as i64, dt, view_lu, view_lf, view_q, view_qd, view_tau, view_qdd, view_friction_tau, view_drive_clamp, view_sc, view_gravity) }))))))))));
+    raw as u64
 }
 
 /// Calls `ccd_pair_toi` of the Vesper library `kinetic` (`vesper_kinetic_ccd_pair_toi`).
