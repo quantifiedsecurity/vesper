@@ -794,6 +794,81 @@ fn main() -> u64 eff [Fail[RuntimeError]] {
 }
 
 #[test]
+fn stage2_keeps_projected_loans_while_evaluating_arguments() {
+    with_large_stack(|| {
+        let dir = fresh("projected-argument-evaluation");
+        let compiler = stage_a(&dir);
+        let source = r#"
+copy struct Budget { work: u64, cap: u64 }
+fn update(b.{inout work}: Budget, delta: u64) -> u64 { b.work = b.work +% delta; b.work }
+fn bump(inout x: u64) -> u64 { x = x +% 1; x }
+fn main() -> u64 {
+    let mut budget = Budget { work: 21, cap: 0 };
+    update(inout budget, { budget.cap = 1; budget.work })
+}
+"#;
+        let program = build(&compiler, &dir, "read-reserved-and-write-disjoint", source).unwrap();
+        assert_eq!(
+            support::run(&program, &support::Ctx::default()).unwrap(),
+            42
+        );
+        let shadowed = source.replace(
+            "{ budget.cap = 1; budget.work }",
+            "{ let mut budget = Budget { work: 0, cap: 0 }; budget.work = 21; budget.work }",
+        );
+        let program = build(&compiler, &dir, "shadowed-binding", &shadowed).unwrap();
+        assert_eq!(
+            support::run(&program, &support::Ctx::default()).unwrap(),
+            42
+        );
+        for (name, invalid) in [
+            (
+                "overlapping-assignment",
+                source.replace("budget.cap = 1", "budget.work = 1"),
+            ),
+            (
+                "overlapping-call",
+                source.replace("{ budget.cap = 1; budget.work }", "bump(inout budget.work)"),
+            ),
+            (
+                "write-to-shared-leaf",
+                source.replace("b.{inout work}", "b.{inout work, cap}"),
+            ),
+        ] {
+            let error = build(&compiler, &dir, name, &invalid).unwrap_err();
+            assert!(error.contains("E0301"), "{name}: {error}");
+        }
+        let ordinary = r#"
+fn update(inout x: u64, n: u64) -> u64 { x = x +% n; x }
+fn main() -> u64 {
+    let mut n: u64 = 21;
+    update(inout n, n)
+}
+"#;
+        let program = build(&compiler, &dir, "ordinary-reservation", ordinary).unwrap();
+        assert_eq!(
+            support::run(&program, &support::Ctx::default()).unwrap(),
+            42
+        );
+        let invalid = ordinary.replace("inout n, n", "inout n, { n = 42; n }");
+        let error = build(&compiler, &dir, "ordinary-overlapping-write", &invalid).unwrap_err();
+        assert!(error.contains("E0301"), "{error}");
+        let indexed = ordinary.replace(
+            "update(inout n, n)",
+            "let callbacks: [fn(inout u64, u64) -> u64; 1] = [update]; callbacks[0](inout n, n)",
+        );
+        let program = build(&compiler, &dir, "indexed-reservation", &indexed).unwrap();
+        assert_eq!(
+            support::run(&program, &support::Ctx::default()).unwrap(),
+            42
+        );
+        let invalid = indexed.replace("inout n, n", "inout n, { n = 42; n }");
+        let error = build(&compiler, &dir, "indexed-overlapping-write", &invalid).unwrap_err();
+        assert!(error.contains("E0301"), "{error}");
+    });
+}
+
+#[test]
 fn stage2_resolves_escaped_lower_names() {
     with_large_stack(|| {
         let dir = fresh("raw-identifiers");
