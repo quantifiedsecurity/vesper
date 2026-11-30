@@ -42,11 +42,12 @@ use @vesper/vsys::{parse_and_encode};
 use @vesper/vsys::lexer::{VsysError};
 use @vesper/stage2::{ForeignSource, foreign_source, sugar_policy_exports_valid};
 use @vesper/stage2::loader::{
-    NativePackage, PackageGraph, discover_package_graph, discovered_native_packages,
-    discovered_vsys_paths, encode_discovered_graph
+    NativePackage, discovered_native_packages, discovered_vsys_paths, encode_discovered_graph
 };
 use @vesper-std/fs::{IoError, is_file_path, read_path};
 use @vesper-std/intern::{symbol_from_id};
+
+pub use @vesper/stage2::loader::{PackageGraph, discover_package_graph};
 
 const NONE32: u32 = 4294967295;
 const NO_ADT: u32 = 4294967295;
@@ -2095,6 +2096,20 @@ pub fn export_plan_input(
     in library: Slice[u8],
     in triple: Slice[u8]
 ) -> PlanInput eff [Ffi[StdFs]] {
+    let discovery = discover_package_graph(in root_dir);
+    let mut plan = export_plan_input_discovered(in root_dir, in library, in triple, in discovery);
+    if plan.declined == DECLINE_NONE {
+        plan.discovery = discovery;
+    }
+    plan
+}
+
+fn export_plan_input_discovered(
+    in root_dir: Slice[u8],
+    in library: Slice[u8],
+    in triple: Slice[u8],
+    in discovery: Option[PackageGraph]
+) -> PlanInput eff [Ffi[StdFs]] {
     let target = match target_of(in triple) {
         Option::Some(t) => t,
         Option::None => {
@@ -2133,11 +2148,10 @@ pub fn export_plan_input(
             Option::None => {},
         }
     }
-    let graph = match discover_package_graph(in root_dir) {
-        Option::Some(graph) => graph,
+    let vsys_paths = match discovery {
+        Option::Some(graph) => discovered_vsys_paths(in graph),
         Option::None => return declined(DECLINE_LOAD),
     };
-    let vsys_paths = discovered_vsys_paths(in graph);
     for vi in 0..vsys_paths.len() {
         let path = expand_path(in token(in vsys_paths, vi), in target);
         let text = match read_file(in path.as_slice()) {
@@ -2188,16 +2202,14 @@ pub fn export_plan_input(
             Option::None => {},
         }
     }
-    let encoded = match encode_discovered_graph(
-        in graph,
-        in "".as_bytes(),
-        in "".as_bytes(),
-        false
-    ) {
-        Option::Some(b) => b,
-        Option::None => {
-            return declined(DECLINE_LOAD);
+    let encoded = match discovery {
+        Option::Some(graph) =>
+            match encode_discovered_graph(in graph, in "".as_bytes(), in "".as_bytes(), false)
+        {
+            Option::Some(b) => b,
+            Option::None => return declined(DECLINE_LOAD),
         },
+        Option::None => return declined(DECLINE_LOAD),
     };
     let mut a = assembly_begin_bytes(in encoded.as_slice());
     let mut mods = ChunkSeq::new[AssembledModule]();
@@ -2420,12 +2432,7 @@ pub fn export_plan_input(
             )));
         }
     }
-    PlanInput {
-        declined: DECLINE_NONE,
-        wrappers: wrappers,
-        bytes: bytes,
-        discovery: Option::Some(graph)
-    }
+    PlanInput { declined: DECLINE_NONE, wrappers: wrappers, bytes: bytes, discovery: Option::None }
 }
 
 // The planner's answer (plan.ves `write_plan`) for the package at
@@ -2487,14 +2494,38 @@ pub fn export_selected_files_dir(
     write_interface: bool,
     write_binding: bool
 ) -> ExportFiles eff [Ffi[StdFs]] {
-    let (why, answer, wrappers, discovery) = export_plan_wrappers_dir(
+    let discovery = discover_package_graph(in root_dir);
+    let mut files = export_selected_files_discovered(
         in root_dir,
         in library,
-        in triple
+        in triple,
+        has_types_path,
+        in types_path,
+        write_interface,
+        write_binding,
+        in discovery
     );
-    if why != DECLINE_NONE {
-        return declined_files(why);
+    if files.declined == DECLINE_NONE {
+        files.discovery = discovery;
     }
+    files
+}
+
+pub fn export_selected_files_discovered(
+    in root_dir: Slice[u8],
+    in library: Slice[u8],
+    in triple: Slice[u8],
+    has_types_path: bool,
+    in types_path: Slice[u8],
+    write_interface: bool,
+    write_binding: bool,
+    in discovery: Option[PackageGraph]
+) -> ExportFiles eff [Ffi[StdFs]] {
+    let plan = export_plan_input_discovered(in root_dir, in library, in triple, in discovery);
+    if plan.declined != DECLINE_NONE {
+        return declined_files(plan.declined);
+    }
+    let answer = export_plan_bytes(in plan.bytes.as_slice());
     let native = match binding_input_of_plan(in answer, false, in NO_TYPES_PATH.as_bytes()) {
         Option::Some(bytes) => bytes,
         Option::None => {
@@ -2514,8 +2545,8 @@ pub fn export_selected_files_dir(
         interface: interface,
         binding: binding,
         native: native,
-        wrappers: wrappers,
-        discovery: discovery
+        wrappers: plan.wrappers,
+        discovery: Option::None
     }
 }
 
