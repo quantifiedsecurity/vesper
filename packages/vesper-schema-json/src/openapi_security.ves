@@ -1,0 +1,350 @@
+use @vesper/serde::{Doc, Kind, Limits, doc_new};
+use @vesper/serde::index::{tok};
+use self::{JsonBudget, SourceRange, parsed, lookup_checked, decoded_string};
+use self::openapi::{Operation};
+
+const ROOT: u64 = 0;
+const REQUIREMENT_NAME_INDEX: u64 = 2;
+const EXTENSION_PREFIX_BYTES: u64 = 2;
+const SECURITY_KEY: Str = "security";
+const COMPONENTS_KEY: Str = "components";
+const SCHEMES_KEY: Str = "securitySchemes";
+const TYPE_KEY: Str = "type";
+const SCHEME_KEY: Str = "scheme";
+const DESCRIPTION_KEY: Str = "description";
+const BEARER_FORMAT_KEY: Str = "bearerFormat";
+const HTTP_TYPE: Str = "http";
+const BEARER_SCHEME: Str = "bearer";
+const ASCII_UPPER_A: u8 = 65;
+const ASCII_UPPER_Z: u8 = 90;
+const ASCII_CASE_OFFSET: u8 = 32;
+const EXTENSION_X: u8 = 120;
+const EXTENSION_DASH: u8 = 45;
+
+// `Bearer` points to the security requirement's quoted scheme name in the
+// input document; it is not a runtime authorization capability.
+pub copy enum SecurityRequirement {
+    AnonymousAccess,
+    Bearer(SourceRange)
+}
+
+fn limits(budget: JsonBudget) -> Limits {
+    Limits {
+        max_input_bytes: budget.max_input_bytes,
+        max_depth: budget.max_depth,
+        max_tokens: budget.max_tokens,
+        max_string_bytes: budget.max_string_bytes,
+        max_total_string_bytes: budget.max_total_string_bytes,
+        max_work: budget.max_work,
+        max_index_bytes: budget.max_index_bytes
+    }
+}
+
+fn equals_ascii_fold(in text: Slice[u8], in expected: Slice[u8]) -> bool {
+    if text.len() != expected.len() {
+        return false;
+    }
+    for index in 0..text.len() {
+        let mut byte = match text.try_get(index) {
+            Option::Some(value) => value,
+            Option::None => return false
+        };
+        if byte >= ASCII_UPPER_A && byte <= ASCII_UPPER_Z {
+            byte = wrapping_add(byte, ASCII_CASE_OFFSET);
+        }
+        if expected.try_get(index) != Option::Some(byte) {
+            return false;
+        }
+    }
+    true
+}
+
+fn object_field(
+    in doc: Doc,
+    in input: Slice[u8],
+    object: u64,
+    in name: Slice[u8],
+    budget: JsonBudget
+) -> Option[u64] {
+    let (checked, found) = lookup_checked(in doc, in input, object, in name, budget.max_work);
+    if !checked {
+        return Option::None;
+    }
+    found
+}
+
+// Read one supported security requirement. Multiple alternatives, combined
+// schemes, scopes, external references and non-bearer schemes fail closed.
+// The caller must supply an Operation returned by `openapi::operations`.
+pub fn bearer_requirement(
+    in input: Slice[u8],
+    operation: Operation,
+    budget: JsonBudget
+) -> Option[SecurityRequirement] {
+    if operation.object.start > operation.object.end || operation.object.end > input.len() {
+        return Option::None;
+    }
+    let mut root_doc = doc_new();
+    if !parsed(inout root_doc, in input, limits(budget)) {
+        return Option::None;
+    }
+    match tok(in root_doc.tokens, ROOT).kind {
+        Kind::Object => {},
+        _ => return Option::None
+    }
+    let (root_checked, root_security) = lookup_checked(
+        in root_doc,
+        in input,
+        ROOT,
+        in SECURITY_KEY.as_bytes(),
+        budget.max_work
+    );
+    if !root_checked {
+        return Option::None;
+    }
+    let source = input[operation.object.start..operation.object.end];
+    let mut op_doc = doc_new();
+    if !parsed(inout op_doc, in source, limits(budget)) {
+        return Option::None;
+    }
+    match tok(in op_doc.tokens, ROOT).kind {
+        Kind::Object => {},
+        _ => return Option::None
+    }
+    let (op_checked, op_security) = lookup_checked(
+        in op_doc,
+        in source,
+        ROOT,
+        in SECURITY_KEY.as_bytes(),
+        budget.max_work
+    );
+    if !op_checked {
+        return Option::None;
+    }
+    let selected = match op_security {
+        Option::Some(index) => {
+            let token = tok(in op_doc.tokens, index);
+            Option::Some(SourceRange {
+                start: wrapping_add(operation.object.start, token.start),
+                end: wrapping_add(operation.object.start, token.end)
+            })
+        },
+        Option::None => match root_security {
+            Option::Some(index) => {
+                let token = tok(in root_doc.tokens, index);
+                Option::Some(SourceRange { start: token.start, end: token.end })
+            },
+            Option::None => Option::None,
+        },
+    };
+    let selected = match selected {
+        Option::Some(value) => value,
+        Option::None => return Option::Some(SecurityRequirement::AnonymousAccess)
+    };
+    let security = input[selected.start..selected.end];
+    let mut doc = doc_new();
+    if !parsed(inout doc, in security, limits(budget)) {
+        return Option::None;
+    }
+    let array = tok(in doc.tokens, ROOT);
+    match array.kind {
+        Kind::Array => {},
+        _ => return Option::None
+    }
+    if array.next == 1 {
+        return Option::Some(SecurityRequirement::AnonymousAccess);
+    }
+    let requirement = tok(in doc.tokens, 1);
+    match requirement.kind {
+        Kind::Object => {},
+        _ => return Option::None
+    }
+    if requirement.next != array.next {
+        return Option::None;
+    }
+    if requirement.next == REQUIREMENT_NAME_INDEX {
+        return Option::Some(SecurityRequirement::AnonymousAccess);
+    }
+    let name_index = REQUIREMENT_NAME_INDEX;
+    let scopes_index = wrapping_add(name_index, 1);
+    let name_token = tok(in doc.tokens, name_index);
+    let name = match decoded_string(in doc, in security, name_index) {
+        Option::Some(value) => value,
+        Option::None => return Option::None
+    };
+    if name.len() == 0 {
+        return Option::None;
+    }
+    let scopes = tok(in doc.tokens, scopes_index);
+    match scopes.kind {
+        Kind::Array => {},
+        _ => return Option::None
+    }
+    if scopes.next != wrapping_add(scopes_index, 1) || scopes.next != requirement.next {
+        return Option::None;
+    }
+    let components = match object_field(
+        in root_doc,
+        in input,
+        ROOT,
+        in COMPONENTS_KEY.as_bytes(),
+        budget
+    ) {
+        Option::Some(value) => value,
+        Option::None => return Option::None
+    };
+    match tok(in root_doc.tokens, components).kind {
+        Kind::Object => {},
+        _ => return Option::None
+    }
+    let schemes = match object_field(
+        in root_doc,
+        in input,
+        components,
+        in SCHEMES_KEY.as_bytes(),
+        budget
+    ) {
+        Option::Some(value) => value,
+        Option::None => return Option::None
+    };
+    match tok(in root_doc.tokens, schemes).kind {
+        Kind::Object => {},
+        _ => return Option::None
+    }
+    let scheme_index = match object_field(
+        in root_doc,
+        in input,
+        schemes,
+        in name.as_slice(),
+        budget
+    ) {
+        Option::Some(value) => value,
+        Option::None => return Option::None
+    };
+    let scheme = tok(in root_doc.tokens, scheme_index);
+    match scheme.kind {
+        Kind::Object => {},
+        _ => return Option::None
+    }
+    let mut member = wrapping_add(scheme_index, 1);
+    loop {
+        if member >= scheme.next {
+            break;
+        }
+        let key = match decoded_string(in root_doc, in input, member) {
+            Option::Some(value) => value,
+            Option::None => return Option::None
+        };
+        let extension = key.len() >= EXTENSION_PREFIX_BYTES
+            && key.try_get(0) == Option::Some(EXTENSION_X)
+            && key.try_get(1) == Option::Some(EXTENSION_DASH);
+        if !extension
+            && !key.as_slice().eq(in TYPE_KEY.as_bytes())
+            && !key.as_slice().eq(in SCHEME_KEY.as_bytes())
+            && !key.as_slice().eq(in DESCRIPTION_KEY.as_bytes())
+            && !key.as_slice().eq(in BEARER_FORMAT_KEY.as_bytes())
+        {
+            return Option::None;
+        }
+        member = tok(in root_doc.tokens, wrapping_add(member, 1)).next;
+    }
+    let kind = match object_field(
+        in root_doc,
+        in input,
+        scheme_index,
+        in TYPE_KEY.as_bytes(),
+        budget
+    ) {
+        Option::Some(value) => value,
+        Option::None => return Option::None
+    };
+    let kind = match decoded_string(in root_doc, in input, kind) {
+        Option::Some(value) => value,
+        Option::None => return Option::None
+    };
+    if !kind.as_slice().eq(in HTTP_TYPE.as_bytes()) {
+        return Option::None;
+    }
+    let scheme_name = match object_field(
+        in root_doc,
+        in input,
+        scheme_index,
+        in SCHEME_KEY.as_bytes(),
+        budget
+    ) {
+        Option::Some(value) => value,
+        Option::None => return Option::None
+    };
+    let scheme_name = match decoded_string(in root_doc, in input, scheme_name) {
+        Option::Some(value) => value,
+        Option::None => return Option::None
+    };
+    if !equals_ascii_fold(in scheme_name.as_slice(), in BEARER_SCHEME.as_bytes()) {
+        return Option::None;
+    }
+    Option::Some(SecurityRequirement::Bearer(SourceRange {
+        start: wrapping_add(selected.start, name_token.start),
+        end: wrapping_add(selected.start, name_token.end)
+    }))
+}
+
+test {
+    use self::openapi::{operations};
+
+    fn budget() -> JsonBudget {
+        JsonBudget {
+            max_input_bytes: 2048,
+            max_depth: 32,
+            max_tokens: 256,
+            max_string_bytes: 1024,
+            max_total_string_bytes: 2048,
+            max_work: 50000,
+            max_index_bytes: 32768
+        }
+    }
+
+    fn inspect(in input: Slice[u8]) -> Option[SecurityRequirement] {
+        let ops = match operations(in input, budget(), 1, 1, 1) {
+            Option::Some(value) => value,
+            Option::None => return Option::None
+        };
+        let op = match ops.try_get(0) {
+            Option::Some(value) => value,
+            Option::None => return Option::None
+        };
+        bearer_requirement(in input, op, budget())
+    }
+
+    fn test_root_bearer_and_operation_override() -> bool {
+        let inherited = "{\"openapi\":\"3.1.0\",\"components\":{\"securitySchemes\":{\"token\":{\"type\":\"http\",\"scheme\":\"Bearer\"}}},\"security\":[{\"token\":[]}],\"paths\":{\"/a\":{\"get\":{\"operationId\":\"read\",\"responses\":{\"200\":{}}}}}}";
+        let override = "{\"openapi\":\"3.1.0\",\"security\":[{\"unknown\":[]}],\"paths\":{\"/a\":{\"get\":{\"operationId\":\"read\",\"security\":[],\"responses\":{\"200\":{}}}}}}";
+        let bearer = match inspect(in inherited.as_bytes()) {
+            Option::Some(SecurityRequirement::Bearer(span)) => span,
+            _ => return false,
+        };
+        let bytes = inherited.as_bytes();
+        bytes[bearer.start..bearer.end].eq(in "\"token\"".as_bytes())
+            && inspect(in override.as_bytes()) == Option::Some(SecurityRequirement::AnonymousAccess)
+    }
+
+    fn test_rejects_scopes_multiple_schemes_and_wrong_types() -> bool {
+        let scopes = "{\"openapi\":\"3.1.0\",\"components\":{\"securitySchemes\":{\"token\":{\"type\":\"http\",\"scheme\":\"bearer\"}}},\"security\":[{\"token\":[\"read\"]}],\"paths\":{\"/a\":{\"get\":{\"operationId\":\"read\",\"responses\":{\"200\":{}}}}}}";
+        let combined = "{\"openapi\":\"3.1.0\",\"security\":[{\"a\":[],\"b\":[]}],\"paths\":{\"/a\":{\"get\":{\"operationId\":\"read\",\"responses\":{\"200\":{}}}}}}";
+        let wrong = "{\"openapi\":\"3.1.0\",\"components\":{\"securitySchemes\":{\"token\":{\"type\":\"apiKey\",\"scheme\":\"bearer\"}}},\"security\":[{\"token\":[]}],\"paths\":{\"/a\":{\"get\":{\"operationId\":\"read\",\"responses\":{\"200\":{}}}}}}";
+        inspect(in scopes.as_bytes()) == Option::None
+            && inspect(in combined.as_bytes()) == Option::None
+            && inspect(in wrong.as_bytes()) == Option::None
+    }
+
+    fn test_operation_bearer_and_anonymous_requirement() -> bool {
+        let operation = "{\"openapi\":\"3.1.0\",\"components\":{\"securitySchemes\":{\"token\":{\"type\":\"http\",\"scheme\":\"bearer\"}}},\"paths\":{\"/a\":{\"get\":{\"operationId\":\"read\",\"security\":[{\"token\":[]}],\"responses\":{\"200\":{}}}}}}";
+        let anonymous = "{\"openapi\":\"3.1.0\",\"security\":[{}],\"paths\":{\"/a\":{\"get\":{\"operationId\":\"read\",\"responses\":{\"200\":{}}}}}}";
+        let bearer = match inspect(in operation.as_bytes()) {
+            Option::Some(SecurityRequirement::Bearer(_)) => true,
+            _ => false
+        };
+        bearer
+            && inspect(in anonymous.as_bytes())
+                == Option::Some(SecurityRequirement::AnonymousAccess)
+    }
+}
