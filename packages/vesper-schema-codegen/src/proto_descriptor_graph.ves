@@ -1,4 +1,4 @@
-use self::{valid_proto_field_number};
+use self::{valid_proto_field_number, PROTO_MAX_FIELD_NUMBER};
 use self::proto_lexer::{valid_name};
 use self::proto_bytes::{ByteRange, LENGTH_WIRE_TYPE};
 use self::proto_interop::{scan, read_varint, RawField};
@@ -28,6 +28,11 @@ const FIELD_TYPE: u64 = 5;
 const FIELD_TYPE_NAME: u64 = 6;
 const FIELD_ONEOF_INDEX: u64 = 9;
 const FIELD_PROTO3_OPTIONAL: u64 = 17;
+const MESSAGE_RESERVED_RANGE: u64 = 9;
+const MESSAGE_RESERVED_NAME: u64 = 10;
+const RESERVATION_START: u64 = 1;
+const RESERVATION_END: u64 = 2;
+const MAX_RESERVATION_END: u64 = PROTO_MAX_FIELD_NUMBER + 1;
 const MAX_ONEOF_INDEX: u64 = 2147483647;
 const WIRE_VARINT: u64 = 0;
 const DOT: u8 = 46;
@@ -110,6 +115,17 @@ pub copy struct DescriptorReference {
     pub repeated: bool,
 }
 
+pub copy enum DescriptorReservationKind {
+    ReservedName(ByteRange),
+    ReservedTagRange(u64, u64),
+}
+
+pub copy struct DescriptorReservation {
+    pub parent: u32,
+    // Names index the descriptor bytes. Tag ranges use an exclusive end.
+    pub kind: DescriptorReservationKind,
+}
+
 pub struct DescriptorGraph {
     // Message names are absolute and their ranges index this buffer.
     pub names: ChunkSeq[u8],
@@ -180,6 +196,155 @@ fn scalar(in data: Slice[u8], field: RawField) -> Option[u64] {
         Option::Some(value) => Option::Some(value.value),
         Option::None => Option::None,
     }
+}
+
+fn reserved_tag_range(
+    in bytes: Slice[u8],
+    limits: DescriptorLimits
+) -> Option[DescriptorReservationKind] {
+    let record = match fields(in bytes, limits) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    let mut start: Option[u64] = Option::None;
+    let mut end: Option[u64] = Option::None;
+    for item in record.as_slice() {
+        if item.number == RESERVATION_START {
+            if start != Option::None {
+                return Option::None;
+            }
+            start = scalar(in bytes, item);
+            if start == Option::None {
+                return Option::None;
+            }
+        } else if item.number == RESERVATION_END {
+            if end != Option::None {
+                return Option::None;
+            }
+            end = scalar(in bytes, item);
+            if end == Option::None {
+                return Option::None;
+            }
+        }
+    }
+    match (start, end) {
+        (Option::Some(first), Option::Some(limit)) =>
+            if first > 0 && first < limit && limit <= MAX_RESERVATION_END
+        {
+            Option::Some(DescriptorReservationKind::ReservedTagRange(first, limit))
+        } else {
+            Option::None
+        },
+        _ => Option::None,
+    }
+}
+
+fn overlaps_reservation(
+    in data: Slice[u8],
+    a: DescriptorReservationKind,
+    b: DescriptorReservationKind
+) -> bool {
+    match (a, b) {
+        (
+            DescriptorReservationKind::ReservedName(left),
+            DescriptorReservationKind::ReservedName(right)
+        ) =>
+            data[left.start..left.end].eq(in data[right.start..right.end]),
+        (
+            DescriptorReservationKind::ReservedTagRange(a_start, a_end),
+            DescriptorReservationKind::ReservedTagRange(b_start, b_end)
+        ) =>
+            a_start < b_end && b_start < a_end,
+        _ => false,
+    }
+}
+
+fn reserves_field(
+    in data: Slice[u8],
+    reservation: DescriptorReservationKind,
+    field: DescriptorField
+) -> bool {
+    match reservation {
+        DescriptorReservationKind::ReservedName(name) =>
+            data[name.start..name.end].eq(in data[field.name.start..field.name.end]),
+        DescriptorReservationKind::ReservedTagRange(start, end) =>
+            start <= field.number && field.number < end,
+    }
+}
+
+// Read and validate message reservations in declaration order. Reject
+// overlap, duplicate names, and any reservation of an active field.
+pub fn read_descriptor_reservations(
+    in data: Slice[u8],
+    in graph: DescriptorGraph,
+    limits: DescriptorLimits,
+    max_fields: u64,
+    max_reservations: u64
+) -> Option[ChunkSeq[DescriptorReservation]] {
+    let active = match read_descriptor_fields(in data, in graph, limits, max_fields) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    let mut output = ChunkSeq::new[DescriptorReservation]();
+    let mut parent: u32 = 0;
+    let mut work = limits.max_name_lookups;
+    for message in graph.messages.as_slice() {
+        let range = message.descriptor;
+        let bytes = data[range.start..range.end];
+        let record = match fields(in bytes, limits) {
+            Option::Some(value) => value,
+            Option::None => return Option::None,
+        };
+        let first = output.len();
+        for item in record.as_slice() {
+            if item.number != MESSAGE_RESERVED_RANGE && item.number != MESSAGE_RESERVED_NAME {
+                continue;
+            }
+            if output.len() >= max_reservations {
+                return Option::None;
+            }
+            let reserved = match payload(in bytes, item, range.start) {
+                Option::Some(value) => value,
+                Option::None => return Option::None,
+            };
+            let kind = if item.number == MESSAGE_RESERVED_NAME {
+                if !valid_name(in data[reserved.start..reserved.end], false) {
+                    return Option::None;
+                }
+                DescriptorReservationKind::ReservedName(reserved)
+            } else {
+                match reserved_tag_range(in data[reserved.start..reserved.end], limits) {
+                    Option::Some(value) => value,
+                    Option::None => return Option::None,
+                }
+            };
+            for index in first..output.len() {
+                if work == 0 {
+                    return Option::None;
+                }
+                work = wrapping_sub(work, 1);
+                let prior = match output.try_get(index) {
+                    Option::Some(value) => value,
+                    Option::None => return Option::None,
+                };
+                if overlaps_reservation(in data, prior.kind, kind) {
+                    return Option::None;
+                }
+            }
+            for field in active.as_slice() {
+                if work == 0 {
+                    return Option::None;
+                }
+                work = wrapping_sub(work, 1);
+                if field.parent == parent && reserves_field(in data, kind, field) {
+                    return Option::None;
+                }
+            }
+            output.push(DescriptorReservation { parent: parent, kind: kind });
+        }
+        parent = wrapping_add(parent, 1);
+    }
+    Option::Some(output)
 }
 
 // The outer option distinguishes a budget failure from an unmatched name.
@@ -1372,5 +1537,55 @@ test {
         };
         read_descriptor_graph(in accepted.as_slice(), limits) != Option::None
             && read_descriptor_graph(in rejected.as_slice(), limits) == Option::None
+    }
+
+    fn reservations(in data: Slice[u8], maximum: u64) -> Option[ChunkSeq[DescriptorReservation]] {
+        let graph = match read_descriptor_graph(in data, budget()) {
+            Option::Some(value) => value,
+            Option::None => return Option::None,
+        };
+        read_descriptor_reservations(in data, in graph, budget(), 1, maximum)
+    }
+
+    fn test_descriptor_reservations_keep_names_and_exclusive_tag_end() -> bool {
+        let descriptor = "\x0a\x2a\x22\x28\x0a\x01\x4d\x12\x0e\x0a\x06\x61\x63\x74\x69\x76\x65\x18\x06\x20\x01\x28\x08\x4a\x04\x08\x02\x10\x04\x4a\x04\x08\x04\x10\x06\x52\x07\x72\x65\x74\x69\x72\x65\x64";
+        let input = descriptor.as_bytes();
+        let result = match reservations(in input, 3) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let name = match result.try_get(2) {
+            Option::Some(value) => match value.kind {
+                DescriptorReservationKind::ReservedName(name) => name,
+                _ => return false,
+            },
+            Option::None => return false,
+        };
+        let first = DescriptorReservation {
+            parent: 0,
+            kind: DescriptorReservationKind::ReservedTagRange(2, 4)
+        };
+        let second = DescriptorReservation {
+            parent: 0,
+            kind: DescriptorReservationKind::ReservedTagRange(4, 6)
+        };
+        result.len() == 3
+            && result.try_get(0) == Option::Some(first)
+            && result.try_get(1) == Option::Some(second)
+            && input[name.start..name.end].eq(in "retired".as_bytes())
+            && reservations(in input, 2) == Option::None
+    }
+
+    fn test_descriptor_reservations_reject_overlap_and_active_reuse() -> bool {
+        let overlap = "\x0a\x11\x22\x0f\x0a\x01\x4d\x4a\x04\x08\x02\x10\x05\x4a\x04\x08\x04\x10\x06";
+        let active_tag = "\x0a\x1b\x22\x19\x0a\x01\x4d\x12\x0e\x0a\x06\x61\x63\x74\x69\x76\x65\x18\x04\x20\x01\x28\x08\x4a\x04\x08\x03\x10\x05";
+        let active_name = "\x0a\x1d\x22\x1b\x0a\x01\x4d\x12\x0e\x0a\x06\x61\x63\x74\x69\x76\x65\x18\x04\x20\x01\x28\x08\x52\x06\x61\x63\x74\x69\x76\x65";
+        let repeated_name = "\x0a\x17\x22\x15\x0a\x01\x4d\x52\x07\x72\x65\x74\x69\x72\x65\x64\x52\x07\x72\x65\x74\x69\x72\x65\x64";
+        let empty_range = "\x0a\x0b\x22\x09\x0a\x01\x4d\x4a\x04\x08\x05\x10\x05";
+        reservations(in overlap.as_bytes(), 2) == Option::None
+            && reservations(in active_tag.as_bytes(), 2) == Option::None
+            && reservations(in active_name.as_bytes(), 2) == Option::None
+            && reservations(in repeated_name.as_bytes(), 2) == Option::None
+            && reservations(in empty_range.as_bytes(), 2) == Option::None
     }
 }
