@@ -660,6 +660,69 @@ test {
     }
 }
 
+const MAX_SHIFT_STAGES: u64 = 6;
+const GATES_PER_SELECTOR: u64 = 3;
+
+pub fn wrapping_shift(
+    inout graph: Builder,
+    in value: ChunkSeq[u64],
+    in count: ChunkSeq[u64],
+    leftward: bool
+) -> Option[ChunkSeq[u64]] {
+    let width = value.len();
+    let maximum = wrapping_mul(width, MAX_SHIFT_STAGES * GATES_PER_SELECTOR);
+    if width == 0
+        || width > MAX_WIDTH
+        || count.len() != width
+        || (width & wrapping_sub(width, 1)) != 0
+        || graph.left.len() > wrapping_sub(MAX_GATES, maximum)
+    {
+        return Option::None;
+    }
+    for i in 0..width {
+        if !valid(in graph, value.try_get(i).unwrap_or(0))
+            || !valid(in graph, count.try_get(i).unwrap_or(0))
+        {
+            return Option::None;
+        }
+    }
+    let zero = match @vesper/cert::bitvec::false_wire(graph.inputs, in graph.left, in graph.right) {
+        Option::Some(v) => v,
+        Option::None => return Option::None,
+    };
+    let mut previous = ChunkSeq::new[u64]();
+    previous.extend(in value.as_slice());
+    let mut step = 1u64;
+    let mut bit = 0u64;
+    while step < width {
+        let control = count.try_get(bit).unwrap_or(0);
+        let mut next = ChunkSeq::new[u64]();
+        for i in 0..width {
+            let current = previous.try_get(i).unwrap_or(0);
+            let from = if leftward {
+                wrapping_sub(i, step)
+            } else {
+                wrapping_add(i, step)
+            };
+            let shifted = previous.try_get(from).unwrap_or(zero);
+            let lit = if shifted == current || control == zero {
+                current
+            } else if control == negate(zero) {
+                shifted
+            } else {
+                let keep = gate(inout graph, negate(control), current);
+                let change = gate(inout graph, control, shifted);
+                or(inout graph, keep, change)
+            };
+            next.push(lit);
+        }
+        previous = next;
+        bit = wrapping_add(bit, 1);
+        step = wrapping_add(step, step);
+    }
+    Option::Some(previous)
+}
+
 test {
     fn test_rewired_selector_fails_replay() -> bool {
         let mut g = match new(3) {

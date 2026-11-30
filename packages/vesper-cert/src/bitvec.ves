@@ -648,3 +648,63 @@ test {
             && rewrite_bitwise(1, in left, in right, in word, in word, BIT_XOR) == Option::None
     }
 }
+
+// Check the stages of a barrel shifter. A wrapping count is reduced modulo
+// the word width, so each retained count bit selects one power-of-two step.
+pub fn check_wrapping_shift(
+    inputs: u64,
+    in left: ChunkSeq[u64],
+    in right: ChunkSeq[u64],
+    in value: ChunkSeq[u64],
+    in count: ChunkSeq[u64],
+    leftward: bool,
+    in output: ChunkSeq[u64]
+) -> bool {
+    let width = value.len();
+    if !valid_words(inputs, in left, in right, in value, in count, in output)
+        || (width & wrapping_sub(width, 1)) != 0
+    {
+        return false;
+    }
+    let zero = match false_wire(inputs, in left, in right) {
+        Option::Some(v) => v,
+        Option::None => return false,
+    };
+    let mut stage = ChunkSeq::new[u64]();
+    stage.extend(in value.as_slice());
+    let mut step = 1u64;
+    let mut bit = 0u64;
+    while step < width {
+        let control = at(in count, bit);
+        let mut next = ChunkSeq::new[u64]();
+        for position in 0..width {
+            let from = if leftward {
+                wrapping_sub(position, step)
+            } else {
+                wrapping_add(position, step)
+            };
+            let shifted = stage.try_get(from).unwrap_or(zero);
+            let previous = at(in stage, position);
+            let wire = if previous == shifted || control == zero {
+                previous
+            } else if control == negate(zero) {
+                shifted
+            } else {
+                let old = and_gate(inputs, in left, in right, negate(control), previous);
+                let new = and_gate(inputs, in left, in right, control, shifted);
+                if old == 0 || new == 0 {
+                    return false;
+                }
+                or_gate(inputs, in left, in right, old, new)
+            };
+            if wire == 0 {
+                return false;
+            }
+            next.push(wire);
+        }
+        stage = next;
+        step = wrapping_add(step, step);
+        bit = wrapping_add(bit, 1);
+    }
+    self::word_range::same(in stage, in output)
+}
