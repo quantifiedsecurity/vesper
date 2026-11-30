@@ -364,6 +364,7 @@ pub fn backend_program(w: &World, o: &WasmOptions) -> Option<Program> {
     if o.optimize && vesper::ir_opt::optimize(w, &mut p).is_err() {
         return None;
     }
+    vesper::ir::include_wasm_table_initializers(w, &mut p);
     Some(p)
 }
 

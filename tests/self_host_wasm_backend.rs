@@ -476,6 +476,39 @@ fn check_unused_wide_literal(port: &Entry) {
     }
 }
 
+#[test]
+fn referenced_copy_constant_tables_match_rust() {
+    let parsed = vesper::parser::parse(
+        "copy struct Pair { first: i64, second: i64 }
+         copy enum Cell { Empty, Full(Pair) }
+         const PAIR: Pair = Pair { first: 41, second: 1 };
+         const VALUE: Cell = Cell::Full(PAIR);
+         const UNUSED: Pair = Pair { first: 0, second: 0 };
+         fn main() -> i64 {
+             match VALUE { Cell::Full(p) => p.first +% p.second, Cell::Empty => 0 }
+         }",
+    );
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let checked = vesper::check::check(&parsed.module);
+    assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+    let port = package().entry("wasm_backend_compile", true);
+    for options in configs() {
+        let program = backend_program(&checked.world, &options).unwrap();
+        assert!(
+            !program
+                .functions
+                .keys()
+                .any(|name| name.ends_with("UNUSED"))
+        );
+        let rust = wasm_backend::compile(&checked.world, "main", &options).unwrap();
+        let ours =
+            compile_with(&checked.world, "main", &options, |input| port.words(input)).unwrap();
+        assert_eq!(ours.core, rust.core);
+        assert_eq!(ours.component, rust.component);
+        assert_eq!(run_main(&ours.component, false), "[S64(42)]");
+    }
+}
+
 fn check_handlers(port: &Entry) {
     const ABORT: &str = "
         effect Stop { fn stop() -> Never; }

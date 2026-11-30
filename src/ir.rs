@@ -259,16 +259,54 @@ pub(crate) fn lower_functions<'a>(
     world: &World,
     functions: impl IntoIterator<Item = &'a Function>,
 ) -> Program {
-    let mut program = Program::default();
-    let mut pending = functions
-        .into_iter()
-        .filter(|function| {
+    lower_bodies(
+        world,
+        functions.into_iter().filter(|function| {
             crate::arrays::scalar_constant(function).is_none()
                 && !world
                     .constant_tables
                     .get(&function.name)
                     .is_some_and(|table| table.copy)
-        })
+        }),
+    )
+}
+
+/// The Vesper Wasm emitter evaluates table initializers as straight-line IR.
+/// Supply just the omitted bodies referenced by its input, including tables
+/// referenced by another initializer. They do not become callable exports.
+pub fn include_wasm_table_initializers(world: &World, program: &mut Program) {
+    fn references(program: &Program) -> BTreeSet<String> {
+        program
+            .functions
+            .values()
+            .flat_map(|f| &f.blocks)
+            .flat_map(|block| &block.instructions)
+            .filter_map(|inst| match &inst.op {
+                Op::Call { callee, .. } => crate::arrays::table_function(callee),
+                _ => None,
+            })
+            .collect()
+    }
+    if world.constant_tables.is_empty() {
+        return;
+    }
+    let mut pending = references(program);
+    while let Some(name) = pending.pop_first() {
+        if program.functions.contains_key(&name) {
+            continue;
+        }
+        if let Some(function) = world.functions.get(&name) {
+            let bodies = lower_bodies(world, [function]);
+            pending.extend(references(&bodies));
+            program.functions.extend(bodies.functions);
+        }
+    }
+}
+
+fn lower_bodies<'a>(world: &World, functions: impl IntoIterator<Item = &'a Function>) -> Program {
+    let mut program = Program::default();
+    let mut pending = functions
+        .into_iter()
         .cloned()
         .map(|f| {
             let caps = f
