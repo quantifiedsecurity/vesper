@@ -1,12 +1,15 @@
 // Translates `@vesper/ast::Ast` (from `@vesper/check-names-packages`) and
 // `CollectedProgram` into `@vesper/place-ir-lower::ast::Ast`.
 
+use @vesper/ast::lower::{HANDLER_EXPR_KIND};
 use @vesper/ast::{
     ArgNode, Ast as SurfAst, ClauseNode, EffectNode, ExprNode, Lit as SurfLit, ParamNode, PatNode,
-    StmtNode, list_at, list_len, none as ast_none, pat_at, LIT_BYTE_STRING, LIT_WIDE_INT, PAT_RANGE
+    StmtNode, expr_at, list_at, list_len, none as ast_none, pat_at, LIT_BYTE_STRING, LIT_WIDE_INT,
+    PAT_RANGE
 };
 use @vesper/check-data::names::{
-    Names, CHECKED_INDEX, CHECKED_INDEX_MUT, OR_PATTERN, PATTERN_REST, STRUCT_BASE
+    Names, CHECKED_INDEX, CHECKED_INDEX_MUT, HANDLER_HEAD, HANDLER_SELECTION, OR_PATTERN,
+    PATTERN_REST, STRUCT_BASE
 };
 use @vesper/check-data::types::{EffNode, TyKind, TyMode, Types, Vars, substitute, vars_new};
 use @vesper/check-data::util::{n32, push_decimal, u32_at, u64_at, w};
@@ -21,6 +24,7 @@ use @vesper/place-ir-lower::ast::{
 };
 use @vesper/place-ir-lower::lower::{wrapping_op};
 use @vesper-std/arena::{idx_from_raw};
+use @vesper-std/intern::{symbol_from_id};
 use self::collect::{
     CollectedProgram, ParamInfo, alias_bound, lower_effects, lower_ty, translate_sym
 };
@@ -955,6 +959,287 @@ fn lower_struct_update(
     Option::Some(block)
 }
 
+fn surf_effect(in ast: SurfAst, id: u32) -> EffectNode {
+    match ast.effect_nodes.get(idx_from_raw[EffectNode](id)) {
+        Option::Some(node) => node,
+        Option::None => EffectNode { label: ast_none(), name: ast_none(), args: 0 },
+    }
+}
+
+fn surf_clause(in ast: SurfAst, id: u32) -> ClauseNode {
+    match ast.clauses.get(idx_from_raw[ClauseNode](id)) {
+        Option::Some(node) => node,
+        Option::None => ClauseNode { name: ast_none(), pats: 0, body: ast_none() },
+    }
+}
+
+fn lower_clause(
+    inout lc: LowerCtx,
+    in ast: SurfAst,
+    mod_idx: u64,
+    node: ClauseNode,
+    name: u32
+) -> Cl {
+    let pn = list_len(in ast, node.pats);
+    let mut pats = ChunkSeq::new[u64]();
+    for pi in 0..pn {
+        pats.push(lower_pat(inout lc, in ast, mod_idx, list_at(in ast, node.pats, pi)));
+    }
+    let pa = push_xs(inout lc, in pats);
+    let body = lower_expr(inout lc, in ast, mod_idx, node.body);
+    Cl { name: name, pattern_start: pa, pattern_count: pn, body: body }
+}
+
+fn forwarding_clause(inout lc: LowerCtx, span: u64, stateful: bool) -> Cl {
+    let name = lc.names.intern(in "$handler_return".as_bytes());
+    let end = wrapping_add(span, 1);
+    let bind = lc.ir.pts.len();
+    lc.ir.pts.push(Pt { kind: Pat::Bind, s0: span, s1: end, a: w(name), b: 0, c: 0, n: 0 });
+    let mut pat = bind;
+    if stateful {
+        let wild = lc.ir.pts.len();
+        lc.ir.pts.push(Pt { kind: Pat::Wild, s0: span, s1: end, a: 0, b: 0, c: 0, n: 0 });
+        let fields = lc.ir.pxs.len();
+        lc.ir.pxs.push(bind);
+        lc.ir.pxs.push(wild);
+        pat = lc.ir.pts.len();
+        lc.ir.pts.push(Pt { kind: Pat::Tuple, s0: span, s1: end, a: 0, b: fields, c: 0, n: 2 });
+    }
+    let at = lc.ir.xs.len();
+    lc.ir.xs.push(pat);
+    let body = lc.ir.exs.len();
+    lc.ir
+        .exs
+        .push(Ex { kind: X_NAME, s0: span, s1: end, a: w(name), b: 0, c: 0, n: 0, m: 0, x: 0 });
+    let ret = lc.names.intern(in "return".as_bytes());
+    Cl { name: ret, pattern_start: at, pattern_count: 1, body: body }
+}
+
+// `Ex.c` of a handler with an invalid operation-to-head association.
+pub const HANDLER_GROUP_UNKNOWN: u64 = 1;
+pub const HANDLER_GROUP_AMBIGUOUS: u64 = 2;
+pub const HANDLER_GROUP_DUPLICATE_LABEL: u64 = 3;
+
+copy struct HandlerClause {
+    owner: u64,
+    clause: Cl
+}
+
+fn effect_declares(in lc: LowerCtx, effect: u32, name: u32) -> bool {
+    let idx = lc.ir.effect_index(effect);
+    if idx == NONE64 {
+        return false;
+    }
+    let decl = lc.ir.effect_decl(idx);
+    for i in 0..decl.op_count {
+        if lc.ir.eop(wrapping_add(decl.op_start, i)).name == name {
+            return true;
+        }
+    }
+    false
+}
+
+fn operation_owner(inout lc: LowerCtx, in effects: ChunkSeq[u32], name: u32) -> (u64, u32, u64) {
+    if lc.names.has_prefix(name, in HANDLER_SELECTION.as_bytes()) {
+        let mut index: u64 = 0;
+        let prefix = HANDLER_SELECTION.as_bytes().len();
+        let mut at = prefix;
+        while at < lc.names.size(name) {
+            let digit = lc.names.byte(name, at);
+            if digit < b'0' || digit > b'9' {
+                break;
+            }
+            index = wrapping_add(wrapping_mul(index, 10), widen_u64(wrapping_sub(digit, b'0')));
+            at = wrapping_add(at, 1);
+        }
+        let op = last_colon_seg(inout lc.names, name);
+        if index < effects.len() && effect_declares(in lc, u32_at(in effects, index), op) {
+            return (index, op, 0);
+        }
+        return (0, op, HANDLER_GROUP_UNKNOWN);
+    }
+    if effects.len() == 1 {
+        return (0, name, 0);
+    }
+    let mut found = NONE64;
+    for i in 0..effects.len() {
+        if effect_declares(in lc, u32_at(in effects, i), name) {
+            if found != NONE64 {
+                return (0, name, HANDLER_GROUP_AMBIGUOUS);
+            }
+            found = i;
+        }
+    }
+    if found == NONE64 {
+        return (0, name, HANDLER_GROUP_UNKNOWN);
+    }
+    (found, name, 0)
+}
+
+fn lower_handler(inout lc: LowerCtx, in ast: SurfAst, mod_idx: u64, e: ExprNode) -> u64 {
+    let mut heads = ChunkSeq::new[ExprNode]();
+    let mut effects = ChunkSeq::new[u32]();
+    let mut labels = ChunkSeq::new[u32]();
+    let mut fault: u64 = 0;
+    let mut head = e;
+    loop {
+        heads.push(head);
+        let effect = surf_effect(in ast, head.a);
+        effects.push(sym(inout lc, in ast, mod_idx, effect.name));
+        if effect.label != ast_none() {
+            for i in 0..labels.len() {
+                if u32_at(in labels, i) == effect.label {
+                    fault = HANDLER_GROUP_DUPLICATE_LABEL;
+                }
+            }
+            labels.push(effect.label);
+        }
+        let next = expr_at(in ast, head.d);
+        if next.kind != HANDLER_EXPR_KIND {
+            break;
+        }
+        let identity = surf_clause(in ast, list_at(in ast, next.e, 0));
+        if !ast.names.symbol_eq(symbol_from_id(identity.name), in HANDLER_HEAD) {
+            break;
+        }
+        head = next;
+    }
+    let mut body = lower_expr(inout lc, in ast, mod_idx, head.d);
+    let return_node = surf_clause(in ast, list_at(in ast, e.e, 0));
+    let ret_name = sym(inout lc, in ast, mod_idx, return_node.name);
+    let explicit_return = lower_clause(inout lc, in ast, mod_idx, return_node, ret_name);
+    let mut clauses = ChunkSeq::new[HandlerClause]();
+    for i in 1..list_len(in ast, e.e) {
+        let source = surf_clause(in ast, list_at(in ast, e.e, i));
+        let name = sym(inout lc, in ast, mod_idx, source.name);
+        let (selected, operation, error) = operation_owner(inout lc, in effects, name);
+        if error != 0 {
+            fault = error;
+            continue;
+        }
+        let clause = lower_clause(inout lc, in ast, mod_idx, source, operation);
+        clauses.push(HandlerClause { owner: selected, clause: clause });
+    }
+    let mut i = heads.len();
+    let inner = wrapping_sub(i, 1);
+    while i > 0 {
+        i = wrapping_sub(i, 1);
+        if let Option::Some(head) = heads.try_get(i) {
+            let mut ops = ChunkSeq::new[Cl]();
+            for j in 0..clauses.len() {
+                if let Option::Some(entry) = clauses.try_get(j) {
+                    if entry.owner == i {
+                        ops.push(entry.clause);
+                    }
+                }
+            }
+            let ret = if i == inner {
+                explicit_return
+            } else {
+                let span = span_off(in lc, mod_idx) | w(head.start);
+                forwarding_clause(inout lc, span, head.b != ast_none())
+            };
+            let err = if i == 0 { fault } else { 0 };
+            body = lower_handler_head(inout lc, in ast, mod_idx, head, body, ret, in ops, err);
+        }
+    }
+    body
+}
+
+fn lower_handler_head(
+    inout lc: LowerCtx,
+    in ast: SurfAst,
+    mod_idx: u64,
+    e: ExprNode,
+    body: u64,
+    return_clause: Cl,
+    in ops: ChunkSeq[Cl],
+    fault: u64
+) -> u64 {
+    let off = span_off(in lc, mod_idx);
+    let s0 = off | w(e.start);
+    let s1 = off | w(e.end);
+    let eff_node = surf_effect(in ast, e.a);
+    let lbl = if eff_node.label == ast_none() {
+        0
+    } else {
+        wrapping_add(sym(inout lc, in ast, mod_idx, eff_node.label), 1)
+    };
+    let ename = if eff_node.name == ast_none() {
+        0
+    } else {
+        sym(inout lc, in ast, mod_idx, eff_node.name)
+    };
+    let mut targs = ChunkSeq::new[u64]();
+    let tn = list_len(in ast, eff_node.args);
+    for ti in 0..tn {
+        let ty = match lc.caches.try_get_mut(mod_idx) {
+            Option::Some(cache) =>
+                lower_ty(
+                    in ast,
+                    list_at(in ast, eff_node.args, ti),
+                    inout lc.names,
+                    inout lc.types,
+                    inout cache,
+                    inout lc.tmp
+                ),
+            Option::None => 0,
+        };
+        let ty = inst_ty(inout lc, ty, mod_idx, e.start);
+        targs.push(widen_u64(ty));
+    }
+    let ta = push_xs(inout lc, in targs);
+    let has_state = e.b != ast_none();
+    let spat = if has_state {
+        lower_pat(inout lc, in ast, mod_idx, e.b)
+    } else {
+        NONE64
+    };
+    let sexpr = if has_state {
+        lower_expr(inout lc, in ast, mod_idx, e.c)
+    } else {
+        NONE64
+    };
+    let ret = lc.ir.cls.len();
+    lc.ir.cls.push(return_clause);
+    for ci in 0..ops.len() {
+        match ops.try_get(ci) {
+            Option::Some(cl) => lc.ir.cls.push(cl),
+            Option::None => {},
+        }
+    }
+    let pool = lc.ir.pool_count;
+    lc.ir.pool_count = wrapping_add(lc.ir.pool_count, 1);
+    let empty_es = ChunkSeq::new[EffNode]();
+    let empty_ea = ChunkSeq::new[u32]();
+    // `Hd.outgoing` is a Row type; handler_rows.ves fills it in.
+    let empty_id = lc.types.mk_row(in empty_es, in empty_ea, 0);
+    let empty_row = lc.types.row_type(empty_id);
+    let hidx = lc.ir.hds.len();
+    lc.ir.hds.push(Hd {
+        pool: pool,
+        label: lbl,
+        eff_name: ename,
+        arg_ty_start: ta,
+        arg_ty_count: tn,
+        has_state: has_state,
+        state_pattern: spat,
+        state_expr: sexpr,
+        body: body,
+        return_clause: ret,
+        op_count: ops.len(),
+        outgoing: empty_row,
+        lit_tys: hd_lit_tys(NONE32, NONE32),
+        move_start: 0,
+        move_count: 0
+    });
+    let idx = lc.ir.exs.len();
+    lc.ir
+        .exs
+        .push(Ex { kind: X_HANDLE, s0: s0, s1: s1, a: hidx, b: 0, c: fault, n: 0, m: 0, x: 0 });
+    idx
+}
+
 fn lower_expr(inout lc: LowerCtx, in ast: SurfAst, mod_idx: u64, expr_id: u32) -> u64 {
     if expr_id == ast_none() {
         return NONE64;
@@ -1469,116 +1754,8 @@ fn lower_expr(inout lc: LowerCtx, in ast: SurfAst, mod_idx: u64, expr_id: u32) -
         });
         return idx;
     }
-    if e.kind == 16 {
-        let eff_node = match ast.effect_nodes.get(idx_from_raw[EffectNode](e.a)) {
-            Option::Some(v) => v,
-            Option::None => EffectNode { label: ast_none(), name: ast_none(), args: 0 },
-        };
-        let lbl = if eff_node.label == ast_none() {
-            0
-        } else {
-            wrapping_add(sym(inout lc, in ast, mod_idx, eff_node.label), 1)
-        };
-        let ename = if eff_node.name == ast_none() {
-            0
-        } else {
-            sym(inout lc, in ast, mod_idx, eff_node.name)
-        };
-        let mut targs = ChunkSeq::new[u64]();
-        let tn = list_len(in ast, eff_node.args);
-        for ti in 0..tn {
-            let ty = match lc.caches.try_get_mut(mod_idx) {
-                Option::Some(cache) =>
-                    lower_ty(
-                        in ast,
-                        list_at(in ast, eff_node.args, ti),
-                        inout lc.names,
-                        inout lc.types,
-                        inout cache,
-                        inout lc.tmp
-                    ),
-                Option::None => 0,
-            };
-            let ty = inst_ty(inout lc, ty, mod_idx, e.start);
-            targs.push(widen_u64(ty));
-        }
-        let ta = push_xs(inout lc, in targs);
-        let has_state = e.b != ast_none();
-        let spat = if has_state {
-            lower_pat(inout lc, in ast, mod_idx, e.b)
-        } else {
-            NONE64
-        };
-        let sexpr = if has_state {
-            lower_expr(inout lc, in ast, mod_idx, e.c)
-        } else {
-            NONE64
-        };
-        let body = lower_expr(inout lc, in ast, mod_idx, e.d);
-        let cn = list_len(in ast, e.e);
-        let mut cls = ChunkSeq::new[Cl]();
-        for ci in 0..cn {
-            let cid = list_at(in ast, e.e, ci);
-            let cnode = match ast.clauses.get(idx_from_raw[ClauseNode](cid)) {
-                Option::Some(v) => v,
-                Option::None => continue,
-            };
-            let cname = if cnode.name == ast_none() {
-                0
-            } else {
-                sym(inout lc, in ast, mod_idx, cnode.name)
-            };
-            let pn = list_len(in ast, cnode.pats);
-            let mut pats = ChunkSeq::new[u64]();
-            for pi in 0..pn {
-                pats.push(lower_pat(inout lc, in ast, mod_idx, list_at(in ast, cnode.pats, pi)));
-            }
-            let pa = push_xs(inout lc, in pats);
-            let cbody = lower_expr(inout lc, in ast, mod_idx, cnode.body);
-            cls.push(Cl { name: cname, pattern_start: pa, pattern_count: pn, body: cbody });
-        }
-        let ret = lc.ir.cls.len();
-        for ci in 0..cls.len() {
-            match cls.try_get(ci) {
-                Option::Some(cl) => lc.ir.cls.push(cl),
-                Option::None => {},
-            }
-        }
-        let on = if cls.len() > 0 {
-            wrapping_sub(cls.len(), 1)
-        } else {
-            0
-        };
-        let pool = lc.ir.pool_count;
-        lc.ir.pool_count = wrapping_add(lc.ir.pool_count, 1);
-        let empty_es = ChunkSeq::new[EffNode]();
-        let empty_ea = ChunkSeq::new[u32]();
-        // `Hd.outgoing` is a Row type; handler_rows.ves fills it in.
-        let empty_id = lc.types.mk_row(in empty_es, in empty_ea, 0);
-        let empty_row = lc.types.row_type(empty_id);
-        let hidx = lc.ir.hds.len();
-        lc.ir.hds.push(Hd {
-            pool: pool,
-            label: lbl,
-            eff_name: ename,
-            arg_ty_start: ta,
-            arg_ty_count: tn,
-            has_state: has_state,
-            state_pattern: spat,
-            state_expr: sexpr,
-            body: body,
-            return_clause: ret,
-            op_count: on,
-            outgoing: empty_row,
-            lit_tys: hd_lit_tys(NONE32, NONE32),
-            move_start: 0,
-            move_count: 0
-        });
-        let idx = lc.ir.exs.len();
-        lc.ir
-            .exs
-            .push(Ex { kind: X_HANDLE, s0: s0, s1: s1, a: hidx, b: 0, c: 0, n: 0, m: 0, x: 0 });
-        return idx;
+    if e.kind == HANDLER_EXPR_KIND {
+        return lower_handler(inout lc, in ast, mod_idx, e);
     }
     if e.kind == 17 {
         let body = lower_expr(inout lc, in ast, mod_idx, e.a);
@@ -2001,6 +2178,60 @@ pub fn build_ir_ast_traits(
         inst_off: 0,
         plain_methods: plain
     };
+    // Handler groups use the declared operation names while lowering bodies.
+    for ei in 0..prog_eff_decls.len() {
+        let ed = match prog_eff_decls.try_get(ei) {
+            Option::Some(v) => v,
+            Option::None => continue,
+        };
+        let ga = lc.ir.egens.len();
+        for gi in 0..w(ed.gn) {
+            match prog_eff_gens.try_get(wrapping_add(w(ed.ga), gi)) {
+                Option::Some(gn) => lc.ir.egens.push(gn.name),
+                Option::None => {},
+            }
+        }
+        let oa = lc.ir.eops.len();
+        for oi in 0..w(ed.on) {
+            let op = match prog_eff_ops.try_get(wrapping_add(w(ed.oa), oi)) {
+                Option::Some(v) => v,
+                Option::None => continue,
+            };
+            let pa = lc.ir.pms.len();
+            for pi in 0..w(op.pn) {
+                match prog_params.try_get(wrapping_add(w(op.pa), pi)) {
+                    Option::Some(pm) => {
+                        lc.ir.pms.push(Pm {
+                            name: pm.name,
+                            pass: pm.pass,
+                            proj_start: 0,
+                            proj_count: 0,
+                            ty: pm.ty,
+                            s0: 0,
+                            s1: 0
+                        });
+                    },
+                    Option::None => {},
+                }
+            }
+            lc.ir.eops.push(Eop {
+                name: op.name,
+                param_start: pa,
+                param_count: widen_u64(op.pn),
+                result: op.result
+            });
+        }
+        let eidx = lc.ir.effs.len();
+        lc.ir.effs.push(Ef {
+            name: ed.name,
+            linear: ed.linear,
+            generic_start: ga,
+            generic_count: widen_u64(ed.gn),
+            op_start: oa,
+            op_count: widen_u64(ed.on)
+        });
+        set_by_symbol(inout lc.ir.eff_by_name, ed.name, n32(wrapping_add(eidx, 1)));
+    }
     let mut ex_start = ChunkSeq::new[u64]();
     let mut ex_end = ChunkSeq::new[u64]();
     for fi in 0..prog_fns.len() {
@@ -2095,59 +2326,6 @@ pub fn build_ir_ast_traits(
             ext_count: 0
         });
         set_by_symbol(inout lc.ir.fn_by_key, f.name, n32(wrapping_add(fidx, 1)));
-    }
-    for ei in 0..prog_eff_decls.len() {
-        let ed = match prog_eff_decls.try_get(ei) {
-            Option::Some(v) => v,
-            Option::None => continue,
-        };
-        let ga = lc.ir.egens.len();
-        for gi in 0..w(ed.gn) {
-            match prog_eff_gens.try_get(wrapping_add(w(ed.ga), gi)) {
-                Option::Some(gn) => lc.ir.egens.push(gn.name),
-                Option::None => {},
-            }
-        }
-        let oa = lc.ir.eops.len();
-        for oi in 0..w(ed.on) {
-            let op = match prog_eff_ops.try_get(wrapping_add(w(ed.oa), oi)) {
-                Option::Some(v) => v,
-                Option::None => continue,
-            };
-            let pa = lc.ir.pms.len();
-            for pi in 0..w(op.pn) {
-                match prog_params.try_get(wrapping_add(w(op.pa), pi)) {
-                    Option::Some(pm) => {
-                        lc.ir.pms.push(Pm {
-                            name: pm.name,
-                            pass: pm.pass,
-                            proj_start: 0,
-                            proj_count: 0,
-                            ty: pm.ty,
-                            s0: 0,
-                            s1: 0
-                        });
-                    },
-                    Option::None => {},
-                }
-            }
-            lc.ir.eops.push(Eop {
-                name: op.name,
-                param_start: pa,
-                param_count: widen_u64(op.pn),
-                result: op.result
-            });
-        }
-        let eidx = lc.ir.effs.len();
-        lc.ir.effs.push(Ef {
-            name: ed.name,
-            linear: ed.linear,
-            generic_start: ga,
-            generic_count: widen_u64(ed.gn),
-            op_start: oa,
-            op_count: widen_u64(ed.on)
-        });
-        set_by_symbol(inout lc.ir.eff_by_name, ed.name, n32(wrapping_add(eidx, 1)));
     }
     if entry_name.len() > 0 {
         let entry_sym = lc.names.intern(in entry_name.as_bytes());

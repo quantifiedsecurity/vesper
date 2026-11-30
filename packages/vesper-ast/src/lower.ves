@@ -21,7 +21,8 @@
 
 use @vesper/check-data::util::{copy_seq, stage2_heap_mark, stage2_heap_reset, stage2_heap_swap};
 use @vesper/check-data::names::{
-    ARRAY_LENGTH_MARKER, CHECKED_INDEX, CHECKED_INDEX_MUT, PATTERN_REST, OR_PATTERN, STRUCT_BASE
+    ARRAY_LENGTH_MARKER, CHECKED_INDEX, CHECKED_INDEX_MUT, HANDLER_HEAD, HANDLER_SELECTION,
+    OR_PATTERN, PATTERN_REST, STRUCT_BASE
 };
 use self::{
     Ast, ast_clone_in_heap, ast_new, none, ListRef, Lit, ExprNode, PatNode, TypeNode, StmtNode,
@@ -772,7 +773,8 @@ fn handle_starts(in l: L) -> bool {
     if n1 == k_upper() || n1 == k_self_kw() || n1 == k_at() {
         return true;
     }
-    (n1 == k_lower() || contextual_name(n1)) && nth(in l, 2) == k_colon()
+    (n1 == k_lower() || contextual_name(n1))
+        && (nth(in l, 2) == k_colon() || nth(in l, 2) == k_colon_colon())
 }
 
 // `Parser::pass_word_is_mode`.
@@ -3648,10 +3650,18 @@ fn clause(inout l: L, name: u32, pats: u32, body: u32) -> u32 {
     c.raw()
 }
 
-fn handle_expr(inout l: L) -> u32 {
+copy struct HandlerHead {
+    start: u64,
+    effect: u32,
+    label: u32,
+    name: u32,
+    state_pat: u32,
+    state_expr: u32
+}
+
+fn handler_head(inout l: L) -> HandlerHead {
     let start = cur_start(in l);
-    expect(inout l, k_handle());
-    let label = if at(in l, k_lower()) || at_contextual_name(in l) {
+    let label = if (at(in l, k_lower()) || at_contextual_name(in l)) && nth(in l, 1) == k_colon() {
         let lb = lower(inout l);
         expect(inout l, k_colon());
         lb
@@ -3673,8 +3683,80 @@ fn handle_expr(inout l: L) -> u32 {
         expect(inout l, k_eq());
         state_expr = expr(inout l);
     }
+    HandlerHead {
+        start: start,
+        effect: eff_node,
+        label: label,
+        name: name,
+        state_pat: state_pat,
+        state_expr: state_expr
+    }
+}
+
+fn handler_op(inout l: L, in heads: ChunkSeq[HandlerHead]) -> u32 {
+    let (selector, operation) = if at_path_root(in l) {
+        let (path, _) = qualified_path(inout l);
+        let symbol = symbol_from_id(path);
+        let (start, end) = l.ast.names.span(symbol);
+        let mut at = end;
+        while at > start && l.ast.names.text_byte(wrapping_sub(at, 1)).unwrap_or(0) != b':' {
+            at = wrapping_sub(at, 1);
+        }
+        let prefix = wrapping_sub(wrapping_sub(at, start), 2);
+        let head = l.ast.names.lookup_span(symbol, 0, prefix);
+        let mut text = String::new();
+        let _ = l.ast.names.resolve_into(symbol, inout text);
+        let op = l.ast
+            .names
+            .intern(in text[wrapping_sub(at, start)..wrapping_sub(end, start)])
+            .id();
+        let selector = match head {
+            Option::Some(symbol) => symbol.id(),
+            Option::None => none(),
+        };
+        (selector, op)
+    } else if (at(in l, k_upper()) || at_contextual_name(in l)) && nth(in l, 1) == k_colon_colon() {
+        let token = bump(inout l);
+        let owner = tok_name(inout l, token);
+        expect(inout l, k_colon_colon());
+        (owner, lower(inout l))
+    } else {
+        return lower(inout l);
+    };
+    let mut index = heads.len();
+    for i in 0..heads.len() {
+        if let Option::Some(head) = heads.try_get(i) {
+            if selector != none() && (selector == head.label || selector == head.name) {
+                if index != heads.len() {
+                    index = heads.len();
+                    break;
+                }
+                index = i;
+            }
+        }
+    }
+    l.buf.clear();
+    l.buf.push_str(in HANDLER_SELECTION);
+    push_decimal(inout l.buf, index);
+    l.buf.push_str(in "::");
+    push_name(inout l, operation);
+    intern_buf(inout l)
+}
+
+fn handle_expr(inout l: L) -> u32 {
+    let start = cur_start(in l);
+    expect(inout l, k_handle());
+    let first = handler_head(inout l);
+    let mut heads = ChunkSeq::new[HandlerHead]();
+    heads.push(first);
+    let mut stateful = first.state_pat != none();
+    while eat(inout l, k_comma()) {
+        let head = handler_head(inout l);
+        heads.push(head);
+        stateful = head.state_pat != none();
+    }
     expect(inout l, k_in());
-    let body = block(inout l);
+    let mut body = block(inout l);
     expect(inout l, k_with());
     expect(inout l, k_l_brace());
     let ret = if eat(inout l, k_return()) {
@@ -3693,7 +3775,7 @@ fn handle_expr(inout l: L) -> u32 {
         ret
     } else {
         let binder = l.ast.names.intern(in "$handler_return").id();
-        identity_return(inout l, binder, body, state_pat != none())
+        identity_return(inout l, binder, body, stateful, l.s.ret)
     };
     let cm = mark(in l);
     push(inout l, ret);
@@ -3701,7 +3783,7 @@ fn handle_expr(inout l: L) -> u32 {
         if at(in l, k_r_brace()) || at(in l, k_eof()) {
             break;
         }
-        let op = lower(inout l);
+        let op = handler_op(inout l, in heads);
         expect(inout l, k_l_paren());
         let ps = pattern_list(inout l, k_r_paren());
         expect(inout l, k_r_paren());
@@ -3720,11 +3802,56 @@ fn handle_expr(inout l: L) -> u32 {
     expect(inout l, k_r_brace());
     let clauses = list_from(inout l, cm);
     let end = l.last;
-    mk5(inout l, HANDLER_EXPR_KIND, start, end, eff_node, state_pat, state_expr, body, clauses)
+    if heads.len() > 1 {
+        let marker = l.ast.names.intern(in HANDLER_HEAD).id();
+        let binder = l.ast.names.intern(in "$handler_return").id();
+        let mut i = heads.len();
+        while i > 1 {
+            i = wrapping_sub(i, 1);
+            if let Option::Some(head) = heads.try_get(i) {
+                let identity = identity_return(
+                    inout l,
+                    binder,
+                    body,
+                    head.state_pat != none(),
+                    marker
+                );
+                let entries = mark(in l);
+                push(inout l, identity);
+                let inners = list_from(inout l, entries);
+                body = mk5(
+                    inout l,
+                    HANDLER_EXPR_KIND,
+                    head.start,
+                    end,
+                    head.effect,
+                    head.state_pat,
+                    head.state_expr,
+                    body,
+                    inners
+                );
+            }
+        }
+    }
+    mk5(
+        inout l,
+        HANDLER_EXPR_KIND,
+        start,
+        end,
+        first.effect,
+        first.state_pat,
+        first.state_expr,
+        body,
+        clauses
+    )
 }
 
-fn identity_return(inout l: L, binder: u32, body: u32, stateful: bool) -> u32 {
-    let be = espan_end(in l, body);
+fn identity_return(inout l: L, binder: u32, body: u32, stateful: bool, name: u32) -> u32 {
+    let end = espan_end(in l, body);
+    identity_return_at(inout l, binder, end, stateful, name)
+}
+
+fn identity_return_at(inout l: L, binder: u32, be: u64, stateful: bool, name: u32) -> u32 {
     let at_start = if be == 0 { 0 } else { wrapping_sub(be, 1) };
     let bind = mkp(inout l, 2, at_start, be, binder, none(), none());
     let pat = if stateful {
@@ -3741,8 +3868,7 @@ fn identity_return(inout l: L, binder: u32, body: u32, stateful: bool) -> u32 {
     push(inout l, pat);
     let pats = list_from(inout l, pm);
     let ret_body = mk(inout l, 2, at_start, be, binder, none(), none());
-    let r = l.s.ret;
-    clause(inout l, r, pats, ret_body)
+    clause(inout l, name, pats, ret_body)
 }
 
 // `region r { body }` / `region r(cap = capacity) { body }` as a handler of the
@@ -3773,7 +3899,7 @@ fn region(inout l: L) -> u32 {
     }
     let body = block(inout l);
     let end = l.last;
-    let ret = identity_return(inout l, marker, body, false);
+    let ret = identity_return(inout l, marker, body, false, l.s.ret);
     let cm = mark(in l);
     push(inout l, ret);
     let clauses = list_from(inout l, cm);

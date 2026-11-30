@@ -447,12 +447,13 @@ PhraseHead     ::= 'let' Pat '=' HeaderExpr | PassMode PostfixExpr
 HeadWord       ::= LowerIdent | 'else' | 'model' | 'where' ;
 HeaderExpr     ::= Expr ;   (* parsed in header mode: stops before '{' and HeadWord *)
 
-HandleExpr     ::= 'handle' ( LowerIdent ':' )? Path TypeArgs?
-                   ( 'state' Pat '=' Expr )? 'in' Block
+HandleExpr     ::= 'handle' HandlerHead ( ',' HandlerHead )* 'in' Block
                    'with' '{' ( ReturnClause ','? )? OpClause* '}' ;
+HandlerHead    ::= (LowerIdent ':')? Path TypeArgs? ( 'state' Pat '=' Expr )? ;
 ModelScopeExpr ::= 'with' 'model' UpperIdent Block ;
 ReturnClause   ::= 'return' Pat '=>' Expr ;
-OpClause       ::= LowerIdent '(' PatList? ')' '=>' Expr ','? ;
+OpClause       ::= ( (Path | LowerIdent) '::' )? LowerIdent
+                   '(' PatList? ')' '=>' Expr ','? ;
 
 MatchExpr      ::= 'match' HeaderExpr '{' MatchArm* '}' ;
 MatchArm       ::= Pat ( 'if' HeaderExpr )? '=>' Expr ','? ;
@@ -600,6 +601,8 @@ during declaration collection and type checking.
 
 *Or-patterns.* A `match` pattern can use `p1 | p2` at the top level or inside a tuple or constructor, as in `Some(1 | 2)`. The first matching alternative supplies the arm's bindings. Children are tested in source order, with later children varying first when they have independent choices. All alternatives must bind the same names at the same types and modes (`E0214`). An unguarded arm contributes every alternative to exhaustiveness. A guarded arm evaluates its condition once after the first matching alternative. A false guard proceeds to the next arm and leaves the scrutinee available there. The compiler joins the successful alternatives into one guard and one body, checking and emitting each once. A pattern product whose expanded rows exceed the coverage limit is rejected with `E0214`.
 
+*Multiple handler heads.* A comma-separated `handle` head lists the effects in nesting order, with the first head outermost. An unqualified operation must belong to exactly one listed effect. Qualify an ambiguous operation with its effect name or capability label, as in `io::raise(error, _)`. Each clause uses the argument, state and continuation rules of its selected effect. The source `return` clause handles normal completion at the innermost boundary. Outer boundaries forward that result. A clause that terminates the computation supplies its result directly. Omitted `return` clauses forward the normal result under the ordinary state rules.
+
 *Sugar disambiguation.* `sugar` declarations (#link(<ch-6-sugar>)[Section 7.5]) never add productions; every user form must fit `ItemSugar`, `TailSugarStmt`, `ClauseSugarExpr`, `PatternSugar`, `PipeExpr`, `DottedBinOp`, or `TaggedDelimExpr`. `SugarToken` is any token except an unbalanced closing delimiter, and `SymbolTail` continues an operator glyph sequence. Eight rules make the choice between core syntax and a sugar slot deterministic, using only tokens and the lossless CST's trivia, never imports:
 
 + *Adjacent tags.* The lexer emits a `TagIdent` only when a `LowerIdent` starting with two ASCII letters touches a `'"'` or `'{'` with no whitespace or comment between them, as in `hex"dead beef"` or `bits{ ver: u4 = 4 }`. A spaced `name {` is never a tagged literal. Stylus never inserts or removes that space.
@@ -660,8 +663,6 @@ The following additions and migrations are design proposals. They describe how t
 Reserve `in`, `inout`, `out` and `sink` at parameter and call sites. An unmarked parameter defaults to `in`, as does an unmarked shared argument. Explicit `in` remains valid for shared parameters. Calls require `inout` or `out` on the corresponding argument and `sink` to move a non-copy place. A fresh owned value or an argument of copy type can supply a sink parameter directly. Require receiver markers when a method exclusively borrows or consumes a place. Reservation lets `sink (x, y)`, `sink [x, y]` and `sink -1` parse as marked operands. Extend the standalone Stage 2 call-loan checks to accesses while argument expressions are evaluated.
 
 Extend leading qualifiers and joined bounds to the portability, contention and release-order axes. A mechanical migration preserves each axis and diagnoses duplicate or inconsistent bounds. Mixed projected arguments and parameters carry modes on their branches, as in `budget.{inout work, max_work}`. Each unmarked branch is shared. Overlap is checked on the elaborated leaves, using each leaf's own permissions.
-
-A handler with a comma-separated head lists the effects it discharges in that scope. Associate each operation clause with its effect and require qualification when more than one listed effect declares that operation. Continuation usage, labels, and grades remain checks on the selected effect instance.
 
 ==== Control flow, patterns and updates
 
