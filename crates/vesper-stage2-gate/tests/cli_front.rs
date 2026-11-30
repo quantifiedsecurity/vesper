@@ -38,10 +38,17 @@ const NOT_YET: &str = "not yet in the Rust-free vesper";
 /// What the Rust-free `vesper` says for a command engine that is still the
 /// Rust compiler's (@vesper/driver-engines' refusals).
 const ENGINE_REFUSED: &str = "is not available in";
-/// The option, validation and usage cases of the commands whose engines are
-/// still Rust's (@vesper/cli-engine-commands, #2921): none reaches an
-/// engine, so each must answer as the shipped compiler does.
+/// Help, option and usage cases that run without an engine. The common CLI
+/// help is printed directly and by compile commands. The command-specific
+/// options are handled by @vesper/cli-engine-commands (#2921).
 const OPTION_CASES: &[&[&str]] = &[
+    &[],
+    &["--help"],
+    &["-h"],
+    &["check", "--help"],
+    &["check", "-h"],
+    &["emit", "--help"],
+    &["emit", "-h"],
     &["lint", "--help"],
     &["lint", "-h"],
     &["lint", "--bogus"],
