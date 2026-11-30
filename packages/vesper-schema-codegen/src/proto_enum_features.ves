@@ -1,0 +1,254 @@
+use self::proto_enum_decl::{parse, EnumDeclaration};
+use self::proto_lexer::{tokenize, ProtoToken};
+use self::proto_message::{Syntax};
+
+const OPTION: Str = "option";
+const FEATURES: Str = "features";
+const ENUM_TYPE: Str = "enum_type";
+const OPEN: Str = "OPEN";
+const CLOSED: Str = "CLOSED";
+const EDITION: Str = "edition";
+const DOT: Str = ".";
+const EQUALS: Str = "=";
+const SEMICOLON: Str = ";";
+const OPEN_BRACE: Str = "{";
+const CLOSE_BRACE: Str = "}";
+const FEATURE_OFFSET: u64 = 1;
+const DOT_OFFSET: u64 = 2;
+const MEMBER_OFFSET: u64 = 3;
+const EQUALS_OFFSET: u64 = 4;
+const VALUE_OFFSET: u64 = 5;
+const END_OFFSET: u64 = 6;
+const FEATURE_TOKENS: u64 = 7;
+const EDITION_HEADER_TOKENS: u64 = 4;
+const ENUM_DEPTH: u64 = 1;
+const SPACE: u8 = 32;
+
+pub copy enum EnumType {
+    OpenEnum,
+    ClosedEnum,
+}
+
+pub struct ResolvedEnum {
+    pub normalized: ChunkSeq[u8],
+    pub declaration: EnumDeclaration,
+    pub enum_type: EnumType,
+}
+
+// Proto2 enums are closed; proto3 enums and Editions enums default to open.
+// Only Editions accepts feature overrides, with the enum taking precedence.
+pub fn resolve(
+    syntax: Syntax,
+    file: Option[EnumType],
+    declaration: Option[EnumType]
+) -> Option[EnumType] {
+    match syntax {
+        Syntax::Proto2 | Syntax::Fragment =>
+            if file == Option::None && declaration == Option::None
+        {
+            Option::Some(EnumType::ClosedEnum)
+        } else {
+            Option::None
+        },
+        Syntax::Proto3 => if file == Option::None && declaration == Option::None {
+            Option::Some(EnumType::OpenEnum)
+        } else {
+            Option::None
+        },
+        Syntax::Editions | Syntax::Editions2024 => match declaration {
+            Option::Some(value) => Option::Some(value),
+            Option::None => match file {
+                Option::Some(value) => Option::Some(value),
+                Option::None => Option::Some(EnumType::OpenEnum),
+            },
+        },
+    }
+}
+
+fn word(
+    in source: Slice[u8],
+    in tokens: ChunkSeq[ProtoToken],
+    index: u64,
+    in expected: Slice[u8]
+) -> bool {
+    match tokens.try_get(index) {
+        Option::Some(token) => source[token.start..token.end].eq(in expected),
+        Option::None => false,
+    }
+}
+
+// Accept one standalone Editions enum with file/enum enum_type options. Mask
+// option bytes with spaces so all declaration offsets still address source.
+// Other options remain with the declaration parser and fail closed there.
+pub fn parse_edition(
+    in source: Slice[u8],
+    max_source_bytes: u64,
+    max_members: u64
+) -> Option[ResolvedEnum] {
+    if source.len() > max_source_bytes {
+        return Option::None;
+    }
+    let tokens = match tokenize(in source) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    if !word(in source, in tokens, 0, in EDITION.as_bytes()) {
+        return Option::None;
+    }
+    let mut normalized = ChunkSeq::new[u8]();
+    let mut file: Option[EnumType] = Option::None;
+    let mut declaration: Option[EnumType] = Option::None;
+    let mut depth: u64 = 0;
+    let mut index: u64 = 0;
+    let mut start: u64 = 0;
+    loop {
+        if index >= tokens.len() {
+            break;
+        }
+        let token = match tokens.try_get(index) {
+            Option::Some(value) => value,
+            Option::None => return Option::None,
+        };
+        let boundary = if index == 0 {
+            false
+        } else {
+            word(in source, in tokens, wrapping_sub(index, 1), in SEMICOLON.as_bytes())
+                || word(in source, in tokens, wrapping_sub(index, 1), in OPEN_BRACE.as_bytes())
+        };
+        let feature = boundary
+            && word(in source, in tokens, index, in OPTION.as_bytes())
+            && word(
+                in source,
+                in tokens,
+                wrapping_add(index, FEATURE_OFFSET),
+                in FEATURES.as_bytes()
+            );
+        if feature {
+            if depth > ENUM_DEPTH
+                || (depth == 0 && index < EDITION_HEADER_TOKENS)
+                || !word(in source, in tokens, wrapping_add(index, DOT_OFFSET), in DOT.as_bytes())
+                || !word(
+                    in source,
+                    in tokens,
+                    wrapping_add(index, MEMBER_OFFSET),
+                    in ENUM_TYPE.as_bytes()
+                )
+                || !word(
+                    in source,
+                    in tokens,
+                    wrapping_add(index, EQUALS_OFFSET),
+                    in EQUALS.as_bytes()
+                )
+                || !word(
+                    in source,
+                    in tokens,
+                    wrapping_add(index, END_OFFSET),
+                    in SEMICOLON.as_bytes()
+                )
+            {
+                return Option::None;
+            }
+            let selected = if word(
+                in source,
+                in tokens,
+                wrapping_add(index, VALUE_OFFSET),
+                in OPEN.as_bytes()
+            ) {
+                EnumType::OpenEnum
+            } else if word(
+                in source,
+                in tokens,
+                wrapping_add(index, VALUE_OFFSET),
+                in CLOSED.as_bytes()
+            ) {
+                EnumType::ClosedEnum
+            } else {
+                return Option::None;
+            };
+            if depth == 0 {
+                if file != Option::None {
+                    return Option::None;
+                }
+                file = Option::Some(selected);
+            } else {
+                if declaration != Option::None {
+                    return Option::None;
+                }
+                declaration = Option::Some(selected);
+            }
+            let end = match tokens.try_get(wrapping_add(index, END_OFFSET)) {
+                Option::Some(value) => value.end,
+                Option::None => return Option::None,
+            };
+            normalized.extend(in source[start..token.start]);
+            for _ in token.start..end {
+                normalized.push(SPACE);
+            }
+            start = end;
+            index = wrapping_add(index, FEATURE_TOKENS);
+        } else {
+            if word(in source, in tokens, index, in OPEN_BRACE.as_bytes()) {
+                depth = wrapping_add(depth, 1);
+            } else if word(in source, in tokens, index, in CLOSE_BRACE.as_bytes()) {
+                if depth == 0 {
+                    return Option::None;
+                }
+                depth = wrapping_sub(depth, 1);
+            }
+            index = wrapping_add(index, 1);
+        }
+    }
+    normalized.extend(in source[start..source.len()]);
+    let parsed = match parse(in normalized.as_slice(), max_members) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    let enum_type = match resolve(Syntax::Editions, file, declaration) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    Option::Some(ResolvedEnum { normalized: normalized, declaration: parsed, enum_type: enum_type })
+}
+
+test {
+    fn test_defaults_and_overrides() -> bool {
+        resolve(Syntax::Proto2, Option::None, Option::None) == Option::Some(EnumType::ClosedEnum)
+            && resolve(Syntax::Proto3, Option::None, Option::None)
+                == Option::Some(EnumType::OpenEnum)
+            && resolve(Syntax::Editions2024, Option::None, Option::None)
+                == Option::Some(EnumType::OpenEnum)
+            && resolve(
+                Syntax::Editions,
+                Option::Some(EnumType::ClosedEnum),
+                Option::Some(EnumType::OpenEnum)
+            )
+                == Option::Some(EnumType::OpenEnum)
+            && resolve(Syntax::Proto3, Option::Some(EnumType::ClosedEnum), Option::None)
+                == Option::None
+    }
+
+    fn test_scoped_features_keep_source_offsets() -> bool {
+        let source = "edition = \"2023\"; option features.enum_type = CLOSED; enum State { option features.enum_type = OPEN; ZERO = 0; }";
+        let result = match parse_edition(in source.as_bytes(), 256, 1) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let member = match result.declaration.members.try_get(0) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        result.enum_type == EnumType::OpenEnum
+            && result.normalized.len() == source.len()
+            && result.normalized[member.name_start..member.name_end].eq(in "ZERO".as_bytes())
+    }
+
+    fn test_reject_duplicates_bad_values_and_non_editions() -> bool {
+        let duplicate = "edition = \"2024\"; option features.enum_type = OPEN; option features.enum_type = CLOSED; enum E { A = 0; }";
+        let invalid = "edition = \"2023\"; enum E { option features.enum_type = UNKNOWN; A = 0; }";
+        let proto3 = "syntax = \"proto3\"; enum E { option features.enum_type = OPEN; A = 0; }";
+        parse_edition(in duplicate.as_bytes(), 256, 1) == Option::None
+            && parse_edition(in invalid.as_bytes(), 256, 1) == Option::None
+            && parse_edition(in proto3.as_bytes(), 256, 1) == Option::None
+            && parse_edition(in duplicate.as_bytes(), 1, 1) == Option::None
+    }
+}
