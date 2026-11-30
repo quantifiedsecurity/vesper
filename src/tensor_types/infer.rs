@@ -1283,6 +1283,41 @@ impl Body<'_> {
         false
     }
     fn pattern(&mut self, p: &Pattern, t: &Ty) {
+        if let Some(choices) = p.alternatives() {
+            let mut binding_types: Option<BTreeMap<String, Ty>> = None;
+            for (_, choice) in choices {
+                self.env.push(BTreeMap::new());
+                self.pattern(choice, t);
+                let bindings = self.env.pop().expect("alternative binding scope");
+                if let Some(expected) = &mut binding_types {
+                    if expected.keys().ne(bindings.keys()) {
+                        self.error(
+                            "E0214",
+                            "or-pattern alternatives must bind the same names",
+                            choice.span.clone(),
+                        );
+                        continue;
+                    }
+                    for (name, ty) in bindings {
+                        let original = expected.get_mut(&name).expect("matching binding names");
+                        if *original == Ty::Unknown {
+                            *original = ty;
+                        } else {
+                            self.expect(original, &ty, choice.span.clone(), "or-pattern binding");
+                        }
+                    }
+                } else {
+                    binding_types = Some(bindings);
+                }
+            }
+            if let Some(bindings) = binding_types {
+                self.env
+                    .last_mut()
+                    .expect("pattern binding scope")
+                    .extend(bindings);
+            }
+            return;
+        }
         match &p.kind {
             PatternKind::Wild | PatternKind::Literal(_) | PatternKind::Range { .. } => {}
             PatternKind::Bind(n) => self.bind(n, t.clone()),

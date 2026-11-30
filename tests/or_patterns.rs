@@ -173,6 +173,34 @@ fn alternatives_cannot_open_secrets_outside_const_time() {
 }
 
 #[test]
+fn alternatives_check_tensor_shapes_before_erasure() {
+    let source = r#"
+enum Shape { A(Tensor[F32, [2]]), B(Tensor[F32, [3]]) }
+fn select(sink value: Shape) -> Tensor[F32, [2]] {
+    match value { Shape::A(t) | Shape::B(t) => t }
+}
+"#;
+    let parsed = vesper::parser::parse(source);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let analysis = vesper::tensor_types::analyze(&parsed.module);
+    assert!(
+        analysis
+            .diagnostics
+            .iter()
+            .any(|d| d.message.contains("or-pattern binding")),
+        "{:?}",
+        analysis.diagnostics
+    );
+    let good = vesper::parser::parse(&source.replace("[3]", "[2]"));
+    let analysis = vesper::tensor_types::analyze(&good.module);
+    assert!(
+        analysis.checked.diagnostics.is_empty(),
+        "{:?}",
+        analysis.checked.diagnostics
+    );
+}
+
+#[test]
 fn nested_pattern_products_have_a_budget() {
     let parts = vec!["0 | 1"; 20].join(", ");
     let values = vec!["0"; 20].join(", ");

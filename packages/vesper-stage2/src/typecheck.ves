@@ -28,7 +28,7 @@ use @vesper/check-data::world::{
 use @vesper/place-ir::codes::{Lit, Pat};
 use @vesper/wasm-backend::ir::{CallRow, Pair};
 use @vesper/place-ir-lower::ast::{Ast, Ef, Eop, Ex, FnR, Hd, Pm, Pt, MATCH_OR_LIMIT};
-use @vesper/place-ir-lower::ops::{resolve_seq_call};
+use @vesper/place-ir-lower::ops::{resolve_seq_call, resolve_tiled};
 use @vesper/ast::{EXPLICIT_PASS_BASE};
 use self::float_math::{FloatMath, NEAREST_PREFIX, SATURATING_PREFIX, math_op};
 use self::ffi::{OPEN_TYPE};
@@ -2288,12 +2288,14 @@ fn check_receiver_mode(inout tc: Tc, ce: Ex, expected: u8) {
     }
 }
 
+const RECEIVER_DIAGNOSTIC_NEWLINE: u8 = b'\n';
+
 fn write_receiver_mode_fault(fault: Ex, inout output: ChunkSeq[u8]) {
     output.extend(in "E0308 receiver mode does not match the method parameter at ".as_bytes());
     push_decimal(inout output, fault.s0);
     output.extend(in "..".as_bytes());
     push_decimal(inout output, fault.s1);
-    output.push(10);
+    output.push(RECEIVER_DIAGNOSTIC_NEWLINE);
 }
 
 fn check_primitive_receiver_modes(inout context: Ctx, in a: Ast, inout output: ChunkSeq[u8]) {
@@ -2307,8 +2309,8 @@ fn check_primitive_receiver_modes(inout context: Ctx, in a: Ast, inout output: C
             continue;
         }
         let primitive = resolve_seq_call(inout context, in a, call, callee, false);
+        let method = n32(callee.b);
         if primitive.matched && primitive.has_receiver {
-            let method = n32(callee.b);
             let pass = if context.names.spells(method, in "try_get_mut".as_bytes())
                 || context.names.spells(method, in "as_slice_mut".as_bytes())
             {
@@ -2317,6 +2319,11 @@ fn check_primitive_receiver_modes(inout context: Ctx, in a: Ast, inout output: C
                 primitive.receiver_pass
             };
             if !receiver_mode_matches(callee, pass) {
+                write_receiver_mode_fault(callee, inout output);
+            }
+        } else {
+            let tiled = resolve_tiled(inout context, in a, call, method, callee.a);
+            if tiled.matched && !receiver_mode_matches(callee, tiled.receiver_pass) {
                 write_receiver_mode_fault(callee, inout output);
             }
         }
@@ -4242,6 +4249,7 @@ fn check_expr(inout tc: Tc, in a: Ast, eid: u64, expected: u32) -> u32 {
                                     // A capacity is a `u64` (`SeqOp::WithCapacity`).
                                     if is_op(in tc, cname, in "ChunkSeq::with_capacity")
                                         || is_op(in tc, cname, in "String::with_capacity")
+                                        || is_op(in tc, cname, in "TiledSeq::with_capacity")
                                     {
                                         pt = tc.u64_ty;
                                     }
@@ -4297,6 +4305,11 @@ fn check_expr(inout tc: Tc, in a: Ast, eid: u64, expected: u32) -> u32 {
                             {
                                 let cs_nm = tc.names.intern(in "ChunkSeq".as_bytes());
                                 named1(inout tc, cs_nm, n32(u64_at(in a.xs, e.c)))
+                            } else if (is_op(in tc, cname, in "TiledSeq::new")
+                                || is_op(in tc, cname, in "TiledSeq::with_capacity"))
+                                && e.m == 1
+                            {
+                                named1(inout tc, tc.world.k.tiled_seq, n32(u64_at(in a.xs, e.c)))
                             } else if is_op(in tc, cname, in "swap") {
                                 // The place primitives (`SeqOp::Swap`, `SeqOp::Replace`).
                                 tc.unit_ty

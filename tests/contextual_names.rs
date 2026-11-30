@@ -69,6 +69,27 @@ fn main() -> u64 { let p = Point { n: 4 }; (sink p).read() }",
     }
 }
 
+#[test]
+fn mutable_element_view_uses_its_effective_receiver_mode() {
+    let source = r#"fn main() -> u64 {
+    let mut xs = ChunkSeq[u64]::new();
+    xs.push(41);
+    match (inout xs).try_get_mut(0) {
+        Some(n) => { n = n +% 1; },
+        None => {},
+    }
+    xs.try_get(0).unwrap_or(0)
+}"#;
+    assert_eq!(both(source), "42");
+    let parsed = parser::parse(&source.replace("(inout xs)", "(in xs)"));
+    let checked = check::check(&parsed.module);
+    assert!(
+        checked.diagnostics.iter().any(|d| d.code == "E0308"),
+        "{:?}",
+        checked.diagnostics,
+    );
+}
+
 /// The lane's repros: each was E0002 ("found the keyword ..., which cannot
 /// be a name").
 #[test]
