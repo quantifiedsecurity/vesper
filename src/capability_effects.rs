@@ -2518,10 +2518,14 @@ pub fn capability_policies(checked: &Checked) -> Result<CapabilityPolicies, Poli
             diagnostics: checked.diagnostics.len(),
         });
     }
+    Ok(policies_for_world(&checked.world))
+}
+
+/// Derive the verifier policy from a world accepted by the checker.
+pub(crate) fn policies_for_world(world: &World) -> CapabilityPolicies {
     if let Some(hook) = EFFECTS_CHECK_HOOK.get() {
-        return Ok((hook.capability_policies)(&checked.world));
+        return (hook.capability_policies)(world);
     }
-    let world = &checked.world;
     let mut out = CapabilityPolicies {
         schema: POLICY_SCHEMA,
         realtime: RealtimeInput {
@@ -2532,13 +2536,14 @@ pub fn capability_policies(checked: &Checked) -> Result<CapabilityPolicies, Poli
         ..CapabilityPolicies::default()
     };
     let mut realtime_called = BTreeSet::new();
-    let summaries = summarise(world);
+    let mut summaries = None;
     for f in world.functions.values() {
         let caps = capabilities(&f.effects);
         if caps.is_empty() {
             continue;
         }
-        let mut w = Walker::new(world, f, caps.clone(), &summaries, true);
+        let summaries = summaries.get_or_insert_with(|| summarise(world));
+        let mut w = Walker::new(world, f, caps.clone(), summaries, true);
         if let Some(body) = &f.body {
             w.expr(body);
         }
@@ -2606,5 +2611,5 @@ pub fn capability_policies(checked: &Checked) -> Result<CapabilityPolicies, Poli
     for r in &mut out.realtime.functions {
         r.root = !realtime_called.contains(&r.function);
     }
-    Ok(out)
+    out
 }

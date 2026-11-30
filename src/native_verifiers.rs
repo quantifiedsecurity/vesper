@@ -894,20 +894,6 @@ fn cap_verifier(c: crate::capability_effects::Capability) -> Option<NativeVerifi
     }
 }
 
-/// The source facts for `world`'s capability effects.
-fn source_capabilities(
-    world: &World,
-) -> Result<crate::capability_effects::CapabilityPolicies, String> {
-    // `capability_policies` reads only the world of an accepted program; the
-    // backend is only reached for programs that checked.
-    let checked = crate::check::Checked {
-        world: world.clone(),
-        diagnostics: Vec::new(),
-        expression_types: Default::default(),
-    };
-    crate::capability_effects::capability_policies(&checked).map_err(|e| e.to_string())
-}
-
 /// Emitted instance keys of source function `name` (one for a non-generic
 /// function, one per instance for a generic one).
 fn instances_of<'a>(functions: &'a [EmittedFunction], name: &str) -> Vec<&'a EmittedFunction> {
@@ -975,7 +961,7 @@ fn derive_policy(
     explicit_det_float_all: bool,
 ) -> Result<CapabilityPolicy, String> {
     let explicit_det_float_all = explicit_det_float_all && base.det_float.functions.is_none();
-    let caps = source_capabilities(world)?;
+    let caps = crate::capability_effects::policies_for_world(world);
     let mut policy = base.clone();
     let mut notes = Vec::new();
     let mut findings = Vec::new();
