@@ -670,7 +670,7 @@ The following additions and migrations are design proposals. They describe how t
 
 ==== Parameter modes, projections and effects
 
-An unmarked parameter defaults to `in`, as does an unmarked shared argument. Explicit `in` remains valid for shared parameters. The proposed call rule requires `inout` on mutating arguments and `sink` on moves from non-copy places. Fresh values and copy arguments can supply a sink parameter directly. A caller can mark an exclusive or consuming receiver explicitly. Extend the standalone Stage 2 call-loan checks to lent closure captures.
+An unmarked parameter defaults to `in`, as does an unmarked shared argument. Explicit `in` remains valid for shared parameters. Stage 2 requires `inout` on mutating arguments and `sink` on moves from non-copy places in ordinary direct and indirect calls. Fresh values and copy arguments can supply a sink parameter directly. A caller can mark an exclusive or consuming receiver explicitly.
 
 The host command `vesper migrate --call-modes FILE` uses checked argument types and resolved signatures to insert the explicit markers into an existing source file. It checks the edited source before printing it or updating the file with `--write`.
 

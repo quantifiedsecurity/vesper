@@ -718,6 +718,42 @@ fn main() -> u64 {
                 42
             );
         }
+
+        let required = r#"
+affine struct Payload { amount: u64 }
+fn take(sink payload: Payload) -> u64 { payload.amount }
+fn increment(inout value: u64) { value = value +% 1; }
+fn take_copy(sink value: u64) -> u64 { value }
+fn main() -> u64 {
+    let mut value = 19u64;
+    increment(inout value);
+    let payload = Payload { amount: 21 };
+    take(sink payload) +% take(Payload { amount: 1 }) +% take_copy(value)
+}
+"#;
+        for (label, from, to, diagnostic) in [
+            (
+                "missing-inout",
+                "increment(inout value)",
+                "increment(value)",
+                "E0314 mutating argument needs inout",
+            ),
+            (
+                "missing-sink",
+                "take(sink payload)",
+                "take(payload)",
+                "E0314 move from a non-copy place needs sink",
+            ),
+        ] {
+            let invalid = required.replace(from, to);
+            let error = build(&compiler, &dir, label, &invalid).unwrap_err();
+            assert!(error.contains(diagnostic), "{error}");
+        }
+        let component = build(&compiler, &dir, "required", required).unwrap();
+        assert_eq!(
+            support::run(&component, &support::Ctx::default()).unwrap(),
+            42
+        );
     });
 }
 
