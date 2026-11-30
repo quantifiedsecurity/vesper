@@ -1,7 +1,7 @@
 use @vesper-std/fs::{
     IoError, already_exists, canonicalize, copy, create_dir_all, create_dir_mode,
     is_executable_path, kind_dir, kind_file, other, permission_denied, process_id, remove_dir_all,
-    symlink_metadata, symlink_metadata_path, write
+    symlink_metadata, symlink_metadata_path, write, write_stderr
 };
 use @vesper-std/fs::sys::{os_set_permissions};
 use @vesper-std/fs::walk::{entry_count, entry_join, entry_kind, list_dir_path};
@@ -17,6 +17,7 @@ const CAPTURE_BYTES: u64 = 1048576;
 const SHA256_LABEL_BYTES: u64 = 7;
 const TAG_ARGUMENT: Str = ":anvil";
 const LAYOUT_VERSION: Str = "{\"imageLayoutVersion\":\"1.0.0\"}\n";
+const RESOLVER_CONFIG: Str = "/etc/resolv.conf";
 const SLASH: u8 = 47;
 const COLON: u8 = 58;
 
@@ -230,10 +231,14 @@ fn unpack(
     in workspace: Str,
     in layout: Str,
     in bundle: Str
-) -> Result[Unit, BundleError] eff [Ffi[StdProcess]] {
+) -> Result[Unit, BundleError] eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
     let mut image = String::new();
     image.push_str(in layout);
     image.push_str(in TAG_ARGUMENT);
+    // Older umoci checks the mount flags of its resolver bind source while
+    // generating the runtime bundle. Give it an empty file in the sandbox.
+    let resolver = joined(in workspace, in "resolv.conf");
+    write(in resolver.as_str(), in "".as_bytes());
     let limits = Limits {
         timeout_ms: OCI_UNPACK_TIMEOUT_MS,
         capture_bytes_per_stream: CAPTURE_BYTES
@@ -258,6 +263,9 @@ fn unpack(
         && bind(inout spec, in "--ro-bind", in "/usr")
         && bind(inout spec, in "--ro-bind-try", in "/lib")
         && bind(inout spec, in "--ro-bind-try", in "/lib64")
+        && add(inout spec, in "--ro-bind")
+        && add(inout spec, in resolver.as_str())
+        && add(inout spec, in RESOLVER_CONFIG)
         && bind(inout spec, in "--ro-bind", in umoci)
         && bind(inout spec, in "--bind", in workspace)
         && bind(inout spec, in "--ro-bind", in layout)
@@ -276,20 +284,22 @@ fn unpack(
         discard(sink spec);
         return Result::Err(BundleError::InvalidTools);
     }
-    match run(sink spec) {
-        Result::Ok(output) => match output.completion {
-            Completion::Exited(status) => if status.exited
-                && status.code == 0
-                && !output.truncated
-            {
-                Result::Ok(())
-            } else {
-                Result::Err(BundleError::UnpackFailed)
-            },
-            _ => Result::Err(BundleError::UnpackFailed),
-        },
-        Result::Err(_error) => Result::Err(BundleError::UnpackFailed),
+    let output = match run(sink spec) {
+        Result::Ok(output) => output,
+        Result::Err(_error) => return Result::Err(BundleError::UnpackFailed),
+    };
+    if let Completion::Exited(status) = output.completion {
+        if status.exited && status.code == 0 && !output.truncated {
+            return Result::Ok(());
+        }
     }
+    handle Fail[IoError] in {
+        write_stderr(in output.stderr_bytes.as_slice());
+    } with {
+        return _ => (),
+        raise(_, _) => (),
+    };
+    Result::Err(BundleError::UnpackFailed)
 }
 
 fn assemble(
