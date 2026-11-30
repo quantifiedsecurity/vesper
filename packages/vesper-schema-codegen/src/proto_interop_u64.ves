@@ -18,8 +18,9 @@ const VARINT_LAST_INDEX: u64 = 9;
 const VARINT_LAST_PAYLOAD_MAX: u8 = 1;
 const FIELD_KEY_SHIFT: u32 = 3;
 const UINT64_TYPE: Str = "uint64";
+const BOOL_TYPE: Str = "bool";
 
-// Compile the supported flat singular uint64 message subset into the sorted
+// Compile the supported flat singular uint64 and bool subset into the sorted
 // numeric descriptor required by the interoperable codec. Unsupported types
 // and repeated fields fail closed instead of producing partial descriptors.
 pub fn compile_schema(
@@ -50,7 +51,8 @@ pub fn compile_schema(
     let mut numbers = ChunkSeq::new[u64]();
     for field in message.fields.as_slice() {
         if field.repeated
-            || !source[field.type_start..field.type_end].eq(in UINT64_TYPE.as_bytes())
+            || (!source[field.type_start..field.type_end].eq(in UINT64_TYPE.as_bytes())
+                && !source[field.type_start..field.type_end].eq(in BOOL_TYPE.as_bytes()))
         {
             return Option::None;
         }
@@ -78,7 +80,7 @@ pub fn compile_schema(
 }
 
 // Generate a declaration and wire-presence codec for supported singular
-// uint64 messages. Descriptor order is ascending field number; values retain
+// uint64 and bool messages. Descriptor order is ascending field number; values retain
 // wire presence and unknown fields for interoperable forwarding. The emitted
 // declaration and typed decoder apply proto3 defaults and supported Editions
 // feature overrides.
@@ -236,7 +238,18 @@ pub fn emit_codec_origins(
             Option::Some(value) => value,
             Option::None => return Option::None,
         };
-        if presence == FieldPresence::ImplicitPresence {
+        let boolean = source[field.type_start..field.type_end].eq(in BOOL_TYPE.as_bytes());
+        if boolean && presence == FieldPresence::ImplicitPresence {
+            output.extend(
+                in "Option::Some(Option::Some(value)) => value != 0, Option::Some(Option::None) => false, Option::None => return Option::None },\n"
+                    .as_bytes()
+            );
+        } else if boolean {
+            output.extend(
+                in "Option::Some(Option::Some(value)) => Option::Some(value != 0), Option::Some(Option::None) => Option::None, Option::None => return Option::None },\n"
+                    .as_bytes()
+            );
+        } else if presence == FieldPresence::ImplicitPresence {
             output.extend(
                 in "Option::Some(Option::Some(value)) => value, Option::Some(Option::None) => 0, Option::None => return Option::None },\n"
                     .as_bytes()
@@ -277,7 +290,19 @@ pub fn emit_codec_origins(
                     Option::Some(value) => value,
                     Option::None => return Option::None,
                 };
-                if presence == FieldPresence::ImplicitPresence {
+                let boolean = source[field.type_start..field.type_end].eq(in BOOL_TYPE.as_bytes());
+                if boolean && presence == FieldPresence::ImplicitPresence {
+                    output.extend(in "if message.pb_".as_bytes());
+                    output.extend(in source[field.name_start..field.name_end]);
+                    output.extend(in " { Option::Some(1) } else { Option::None }".as_bytes());
+                } else if boolean {
+                    output.extend(in "match message.pb_".as_bytes());
+                    output.extend(in source[field.name_start..field.name_end]);
+                    output.extend(
+                        in " { Option::Some(value) => Option::Some(if value { 1 } else { 0 }), Option::None => Option::None }"
+                            .as_bytes()
+                    );
+                } else if presence == FieldPresence::ImplicitPresence {
                     output.extend(in "if message.pb_".as_bytes());
                     output.extend(in source[field.name_start..field.name_end]);
                     output.extend(
@@ -473,6 +498,34 @@ pub fn encode(
 }
 
 test {
+    fn test_generates_boolean_presence_and_nonzero_decoding() -> bool {
+        let schema = "syntax = \"proto3\"; message M { bool flag = 2; optional bool opt = 1; uint64 count = 3; }";
+        let emitted = match emit_codec_origins(in schema.as_bytes(), 128, 3, 8192) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        contains(in emitted.source.as_slice(), in "pub pb_flag: bool".as_bytes())
+            && contains(in emitted.source.as_slice(), in "pub pb_opt: Option[bool]".as_bytes())
+            && contains(in emitted.source.as_slice(), in "Option::Some(value != 0)".as_bytes())
+            && contains(
+                in emitted.source.as_slice(),
+                in "if message.pb_flag { Option::Some(1) } else { Option::None }".as_bytes()
+            )
+            && contains(
+                in emitted.source.as_slice(),
+                in "Option::Some(if value { 1 } else { 0 })".as_bytes()
+            )
+    }
+
+    fn test_editions_boolean_presence_overrides() -> bool {
+        let schema = "edition = \"2024\"; option features.field_presence = IMPLICIT; message M { bool a = 1; bool b = 2 [features.field_presence = EXPLICIT]; }";
+        let emitted = match emit_codec_origins(in schema.as_bytes(), 256, 2, 8192) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        contains(in emitted.source.as_slice(), in "pub pb_a: bool".as_bytes())
+            && contains(in emitted.source.as_slice(), in "pub pb_b: Option[bool]".as_bytes())
+    }
     fn contains(in text: Slice[u8], in fragment: Slice[u8]) -> bool {
         if fragment.len() > text.len() {
             return false;
@@ -530,7 +583,7 @@ test {
             Option::Some(value) => value,
             Option::None => return false,
         };
-        let unsupported = "message M { bool flag = 1; }";
+        let unsupported = "message M { string flag = 1; }";
         let repeated = "message M { repeated uint64 values = 1; }";
         decoded.values.try_get(0) == Option::Some(Option::Some(1))
             && decoded.values.try_get(1) == Option::Some(Option::Some(2))
