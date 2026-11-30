@@ -1,0 +1,137 @@
+use @vesper-std/hash::blake3::{Digest, blake3};
+use @vesper-std/fs::sys::{os_close, os_write};
+
+const PAGE_BYTES: u64 = 4096;
+const MAX_SNAPSHOT_PAGES: u64 = 1048576;
+const MFD_CLOEXEC: u32 = 1;
+const MFD_ALLOW_SEALING: u32 = 2;
+const F_ADD_SEALS: i32 = 1033;
+const F_SEAL_SEAL: i64 = 1;
+const F_SEAL_SHRINK: i64 = 2;
+const F_SEAL_GROW: i64 = 4;
+const F_SEAL_WRITE: i64 = 8;
+const PROT_READ: i32 = 1;
+const PROT_WRITE: i32 = 2;
+const MAP_PRIVATE: i32 = 2;
+const EINTR: u32 = 4;
+
+pub linear struct Snapshot {
+    fd: i32,
+    pages: u64,
+    identity: Digest,
+}
+
+/// Capture a page-aligned quiesced RAM image into an immutable Linux memfd.
+pub fn seal(in memory: Slice[u8]) -> Option[Snapshot] eff [Ffi[SnapshotMem], Ffi[StdFs]] {
+    let pages = memory.len() / PAGE_BYTES;
+    if pages == 0 || pages > MAX_SNAPSHOT_PAGES || memory.len() % PAGE_BYTES != 0 {
+        return Option::None;
+    }
+    let fd = match SnapshotMem::memfd_create(
+        in "anvil-snapshot".as_bytes(),
+        MFD_CLOEXEC | MFD_ALLOW_SEALING
+    ) {
+        Result::Ok(fd) => fd,
+        Result::Err(_) => return Option::None,
+    };
+    if fd < 0 {
+        return Option::None;
+    }
+    let mut err: u64 = 0;
+    let seals = F_SEAL_SEAL | F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE;
+    if os_write(fd, in memory, inout err) != 0 || SnapshotMem::fcntl(fd, F_ADD_SEALS, seals) < 0 {
+        os_close(fd);
+        return Option::None;
+    }
+    Option::Some(Snapshot { fd: fd, pages: pages, identity: blake3(in memory) })
+}
+
+pub fn image_digest(in snapshot: Snapshot) -> Digest {
+    snapshot.identity
+}
+
+/// Restore exactly one page without moving a shared file cursor.
+pub fn read_page(
+    in snapshot: Snapshot,
+    index: u64,
+    inout output: Slice[u8]
+) -> bool eff [Ffi[SnapshotMem]] {
+    if index >= snapshot.pages || output.len() != PAGE_BYTES {
+        return false;
+    }
+    let start = wrapping_mul(index, PAGE_BYTES);
+    let mut done: u64 = 0;
+    while done < PAGE_BYTES {
+        let (count, error) = SnapshotMem::pread(
+            snapshot.fd,
+            inout output[done..PAGE_BYTES],
+            wrapping_i64(wrapping_add(start, done))
+        );
+        if count > 0 {
+            done = wrapping_add(done, wrapping_u64(count));
+        } else if count == 0 || error != EINTR {
+            return false;
+        }
+    }
+    true
+}
+
+/// A private guest RAM mapping retains its backing even after the snapshot is closed.
+pub fn clone_memory(in snapshot: Snapshot) -> Option[CloneMemory] eff [Ffi[SnapshotMem]] {
+    let length = wrapping_mul(snapshot.pages, PAGE_BYTES);
+    let (mapping, _) = SnapshotMem::mmap(
+        0,
+        length,
+        PROT_READ | PROT_WRITE,
+        MAP_PRIVATE,
+        snapshot.fd,
+        0
+    );
+    mapping
+}
+
+pub fn close_clone(sink memory: CloneMemory) eff [Ffi[SnapshotMem]] {
+    let _ = SnapshotMem::munmap(memory);
+}
+
+pub fn close(sink snapshot: Snapshot) eff [Ffi[StdFs]] {
+    let Snapshot { fd, pages, identity } = snapshot;
+    os_close(fd);
+}
+
+test {
+    fn test_sealed_pages() -> bool eff [Ffi[SnapshotMem], Ffi[StdFs]] {
+        let mut memory = ChunkSeq::new[u8]();
+        memory.resize(wrapping_mul(PAGE_BYTES, 2), 0);
+        memory.try_set(PAGE_BYTES, 91);
+        let snapshot = match seal(in memory.as_slice()) {
+            Option::Some(snapshot) => snapshot,
+            Option::None => return false,
+        };
+        let captured = blake3(in memory.as_slice());
+        memory.try_set(PAGE_BYTES, 37);
+        let mut err: u64 = 0;
+        let mut output = ChunkSeq::new[u8]();
+        output.resize(PAGE_BYTES, 0);
+        let valid = image_digest(in snapshot) == captured
+            && os_write(snapshot.fd, in "x".as_bytes(), inout err) != 0
+            && read_page(in snapshot, 1, inout output[0..PAGE_BYTES])
+            && output.try_get(0) == Option::Some(91)
+            && read_page(in snapshot, 0, inout output[0..PAGE_BYTES])
+            && output.try_get(0) == Option::Some(0)
+            && !read_page(in snapshot, 2, inout output[0..PAGE_BYTES])
+            && !read_page(in snapshot, 0, inout output[0..1]);
+        close(sink snapshot);
+        valid
+    }
+
+    fn test_reject_partial_page() -> bool eff [Ffi[SnapshotMem], Ffi[StdFs]] {
+        match seal(in "partial".as_bytes()) {
+            Option::None => true,
+            Option::Some(snapshot) => {
+                close(sink snapshot);
+                false
+            },
+        }
+    }
+}
