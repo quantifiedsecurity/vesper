@@ -1,5 +1,6 @@
 use @vesper/coma::receipt_stream::{Receipts, disabled, bind_program};
 use @vesper/place-ir::dump_program;
+use @vesper/sundance::big_lia::MAX_COLUMNS;
 // Parse Boolean function clauses, using the same token stream
 // as the self-hosted frontend. Only parsed contract tokens are erased from
 // the executable input to Place IR lowering. Byte offsets stay unchanged.
@@ -54,7 +55,7 @@ copy struct Logic {
     table: u64
 }
 
-struct Parser {
+pub struct Parser {
     tokens: Tokens,
     pos: u64,
     last_end: u64,
@@ -73,7 +74,7 @@ fn shl(value: u64, bits: u64) -> u64 {
     shift(value, wrapping_u32(bits))
 }
 
-fn kind(in p: Parser) -> u8 {
+pub fn kind(in p: Parser) -> u8 {
     p.tokens.kind.try_get(p.pos).unwrap_or(k_eof())
 }
 fn skip(inout p: Parser) {
@@ -81,19 +82,19 @@ fn skip(inout p: Parser) {
         p.pos = wrapping_add(p.pos, 1);
     }
 }
-fn advance(inout p: Parser) {
+pub fn advance(inout p: Parser) {
     p.last_end = token_end(in p.tokens, p.pos);
     p.pos = wrapping_add(p.pos, 1);
     skip(inout p);
 }
-fn take(inout p: Parser, k: u8) -> bool {
+pub fn take(inout p: Parser, k: u8) -> bool {
     if kind(in p) != k {
         return false;
     }
     advance(inout p);
     true
 }
-fn spells(in p: Parser, in src: Slice[u8], in word: Str) -> bool {
+pub fn spells(in p: Parser, in src: Slice[u8], in word: Str) -> bool {
     token_spells(in p.tokens, p.pos, in src, in word)
 }
 
@@ -111,7 +112,7 @@ fn token_spells(in tokens: Tokens, pos: u64, in src: Slice[u8], in word: Str) ->
     }
     true
 }
-fn take_word(inout p: Parser, in src: Slice[u8], in word: Str) -> bool {
+pub fn take_word(inout p: Parser, in src: Slice[u8], in word: Str) -> bool {
     if !spells(in p, in src, in word) {
         return false;
     }
@@ -406,7 +407,7 @@ copy struct Postcondition {
     end: u64
 }
 
-fn unlocated(status: u64) -> Report {
+pub fn unlocated(status: u64) -> Report {
     Report { status: status, start: 0, end: 0 }
 }
 
@@ -422,7 +423,7 @@ struct Contract {
     end: u64
 }
 
-fn signature(inout p: Parser, in src: Slice[u8], proof: bool) -> Option[String] {
+pub fn signature(inout p: Parser, in src: Slice[u8], proof: bool, integer: bool) -> Option[String] {
     p.params.truncate(0);
     let public = take_word(inout p, in src, in "pub");
     if !take(inout p, k_fn()) || kind(in p) != k_lower() {
@@ -453,11 +454,16 @@ fn signature(inout p: Parser, in src: Slice[u8], proof: bool) -> Option[String] 
     if !take(inout p, k_l_paren()) {
         return Option::None;
     }
+    let max_params = if integer {
+        wrapping_sub(MAX_COLUMNS, 1)
+    } else {
+        MAX_BOOLEAN_PARAMETERS
+    };
     if kind(in p) != k_r_paren() {
         loop {
             let borrowed = take_word(inout p, in src, in "in");
             if kind(in p) != k_lower()
-                || p.params.len() >= MAX_BOOLEAN_PARAMETERS
+                || p.params.len() >= max_params
                 || spells(in p, in src, in RESULT)
             {
                 return Option::None;
@@ -470,7 +476,15 @@ fn signature(inout p: Parser, in src: Slice[u8], proof: bool) -> Option[String] 
             }
             p.params.push(sym);
             advance(inout p);
-            if !take(inout p, k_colon()) || !take_word(inout p, in src, in "bool") {
+            if !take(inout p, k_colon()) {
+                return Option::None;
+            }
+            let typed = if integer {
+                take_word(inout p, in src, in self::integer_contract::INT_TYPE)
+            } else {
+                take_word(inout p, in src, in "bool")
+            };
+            if !typed {
                 return Option::None;
             }
             if !take(inout p, k_comma()) {
@@ -488,8 +502,10 @@ fn signature(inout p: Parser, in src: Slice[u8], proof: bool) -> Option[String] 
     } else if !take(inout p, k_arrow()) || !take_word(inout p, in src, in "bool") {
         return Option::None;
     }
-    p.rows = shl(1, p.params.len());
-    p.domain = wrapping_sub(shl(1, p.rows), 1);
+    if !integer {
+        p.rows = shl(1, p.params.len());
+        p.domain = wrapping_sub(shl(1, p.rows), 1);
+    }
     Option::Some(name)
 }
 
@@ -504,7 +520,7 @@ fn parse_logic(inout p: Parser, in src: Slice[u8]) -> bool {
             return false;
         }
     }
-    match signature(inout p, in src, false) {
+    match signature(inout p, in src, false, false) {
         Option::Some(name) => {},
         Option::None => return false,
     }
@@ -525,7 +541,7 @@ fn parse_logic(inout p: Parser, in src: Slice[u8]) -> bool {
 }
 
 fn parse_contract(inout p: Parser, in src: Slice[u8], proof: bool) -> Option[Contract] {
-    let name = match signature(inout p, in src, proof) {
+    let name = match signature(inout p, in src, proof, false) {
         Option::Some(v) => v,
         Option::None => return Option::None,
     };
@@ -702,30 +718,43 @@ fn check_file(
         let start = w32(in p.tokens.start, p.pos);
         if take_word(inout p, in src, in "@") {
             if take_word(inout p, in src, in "proof") {
-                let lemma = match parse_contract(inout p, in src, true) {
-                    Option::Some(v) => v,
-                    Option::None => return unlocated(INVALID),
-                };
-                for j in 0..lemma.posts.len() {
-                    match lemma.posts.try_get(j) {
-                        Option::Some(goal) => {
-                            let status = check_boolean_lemma_with_receipts(
-                                lemma.arity,
-                                lemma.pre,
-                                goal.table,
-                                budget,
-                                inout receipts
-                            );
-                            if status != VERIFIED {
-                                return Report { status: status, start: goal.start, end: goal.end };
-                            }
-                        },
-                        Option::None => return unlocated(INVALID),
+                let lemma_name = if self::integer_contract::has_integer(in p, in src) {
+                    let (name, outcome) = self::integer_contract::check(inout p, in src, budget);
+                    if outcome.status != VERIFIED {
+                        return outcome;
                     }
-                }
+                    name
+                } else {
+                    let lemma = match parse_contract(inout p, in src, true) {
+                        Option::Some(v) => v,
+                        Option::None => return unlocated(INVALID),
+                    };
+                    for j in 0..lemma.posts.len() {
+                        match lemma.posts.try_get(j) {
+                            Option::Some(goal) => {
+                                let status = check_boolean_lemma_with_receipts(
+                                    lemma.arity,
+                                    lemma.pre,
+                                    goal.table,
+                                    budget,
+                                    inout receipts
+                                );
+                                if status != VERIFIED {
+                                    return Report {
+                                        status: status,
+                                        start: goal.start,
+                                        end: goal.end
+                                    };
+                                }
+                            },
+                            Option::None => return unlocated(INVALID),
+                        }
+                    }
+                    lemma.name
+                };
                 p.ghost_names
                     .push(p.declared.try_get(wrapping_sub(p.declared.len(), 1)).unwrap_or(0));
-                if all || same_name(in lemma.name.as_str(), in name) {
+                if all || same_name(in lemma_name.as_str(), in name) {
                     proved = true;
                 }
             } else if !parse_logic(inout p, in src) {

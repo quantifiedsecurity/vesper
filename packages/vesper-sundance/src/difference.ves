@@ -1,0 +1,145 @@
+// Integer difference constraints lhs - rhs <= bound. A feasible potential
+// is checked against every edge. A negative predecessor cycle yields
+// nonnegative row multipliers for the independent Farkas checker.
+use @vesper-std/verify::{Int, from_i64, zero, add, subtract, compare, copy_int, limb_count};
+use @vesper/cert::big_farkas::check_conflict;
+use self::big_lia::{MAX_COLUMNS, MAX_ROWS, MAX_INPUT_LIMBS};
+
+pub struct Edge {
+    pub lhs: u64,
+    pub rhs: u64,
+    pub bound: Int
+}
+pub fn copy_edge(in e: Edge) -> Edge {
+    Edge { lhs: e.lhs, rhs: e.rhs, bound: copy_int(in e.bound) }
+}
+// Indices have been checked against the number of constraint variables.
+fn potential(in values: ChunkSeq[Int], i: u64) -> Int {
+    match values.try_get(i) {
+        Option::Some(v) => copy_int(in v),
+        Option::None => zero(),
+    }
+}
+pub enum Answer {
+    Feasible(ChunkSeq[Int]),
+    Inconsistent(ChunkSeq[Int]),
+    Unresolved
+}
+fn predecessor(in pred: ChunkSeq[u64], in edges: ChunkSeq[Edge], v: u64) -> Option[u64] {
+    match pred.try_get(v) {
+        Option::Some(i) => match edges.try_get(i) {
+            Option::Some(e) => Option::Some(e.rhs),
+            Option::None => Option::None,
+        },
+        Option::None => Option::None,
+    }
+}
+fn conflict(
+    n: u64,
+    in edges: ChunkSeq[Edge],
+    in pred: ChunkSeq[u64],
+    last: u64,
+    budget: u64
+) -> Answer {
+    let mut v = last;
+    for i in 0..n {
+        match predecessor(in pred, in edges, v) {
+            Option::Some(rhs) => v = rhs,
+            Option::None => return Answer::Unresolved,
+        }
+    }
+    let first = v;
+    let mut weights = ChunkSeq::new[Int]();
+    for i in 0..edges.len() {
+        weights.push(zero());
+    }
+    let mut closed = false;
+    for i in 0..n {
+        let j = pred.try_get(v).unwrap_or(edges.len());
+        let e = match edges.try_get(j) {
+            Option::Some(e) => copy_edge(in e),
+            Option::None => return Answer::Unresolved,
+        };
+        let ok = weights.try_set(j, from_i64(1));
+        v = e.rhs;
+        if v == first {
+            closed = true;
+            break;
+        }
+    }
+    if !closed {
+        return Answer::Unresolved;
+    }
+    let mut rows = ChunkSeq::new[Int]();
+    let mut bounds = ChunkSeq::new[Int]();
+    for e in edges {
+        bounds.push(copy_int(in e.bound));
+        for j in 0..n {
+            rows.push(from_i64(
+                if e.lhs == e.rhs {
+                    0
+                } else if j == e.lhs {
+                    1
+                } else if j == e.rhs {
+                    -1
+                } else {
+                    0
+                }
+            ));
+        }
+    }
+    if check_conflict(n, in rows, in bounds, in weights, budget) {
+        Answer::Inconsistent(weights)
+    } else {
+        Answer::Unresolved
+    }
+}
+pub fn solve(n: u64, in edges: ChunkSeq[Edge], budget: u64) -> Answer {
+    if n == 0 || n > MAX_COLUMNS || edges.len() > MAX_ROWS {
+        return Answer::Unresolved;
+    }
+    let mut values = ChunkSeq::new[Int]();
+    for i in 0..n {
+        values.push(zero());
+    }
+    let mut pred = ChunkSeq::new[u64]();
+    pred.resize(n, edges.len());
+    let mut fuel = budget;
+    let mut last = n;
+    for round in 0..n {
+        last = n;
+        for i in 0..edges.len() {
+            if fuel == 0 {
+                return Answer::Unresolved;
+            }
+            fuel = wrapping_sub(fuel, 1);
+            let e = match edges.try_get(i) {
+                Option::Some(e) => copy_edge(in e),
+                Option::None => return Answer::Unresolved,
+            };
+            if e.lhs >= n || e.rhs >= n || limb_count(in e.bound) > MAX_INPUT_LIMBS {
+                return Answer::Unresolved;
+            }
+            let lhs = potential(in values, e.lhs);
+            let rhs = potential(in values, e.rhs);
+            let candidate = add(in rhs, in e.bound);
+            if compare(in candidate, in lhs) < 0 {
+                let ok = values.try_set(e.lhs, candidate);
+                let ok = pred.try_set(e.lhs, i);
+                last = e.lhs;
+            }
+        }
+        if last == n {
+            for e in edges {
+                let lhs = potential(in values, e.lhs);
+                let rhs = potential(in values, e.rhs);
+                let distance = subtract(in lhs, in rhs);
+                if compare(in distance, in e.bound) > 0 {
+                    return Answer::Unresolved;
+                }
+            }
+            return Answer::Feasible(values);
+        }
+    }
+    conflict(n, in edges, in pred, last, budget)
+}

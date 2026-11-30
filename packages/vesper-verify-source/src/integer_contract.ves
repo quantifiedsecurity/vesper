@@ -1,0 +1,217 @@
+// Check a conjunction of difference inequalities over mathematical Int.
+// A distinguished variable represents zero. All constraints depend only
+// on differences, so any model can be translated to put this variable at zero.
+use self::boolean_contract::{Parser, Report, signature, unlocated, advance, kind, take, take_word};
+use @vesper/front::lex::{token_sym, token_end, trivia_kind};
+use @vesper/front::util::{w32};
+use @vesper/front::kinds::{
+    k_eof, k_l_brace, k_r_brace, k_r_paren, k_l_paren, k_lower, k_int, k_plus, k_minus, k_lt, k_le,
+    k_gt, k_ge, k_eq_eq, k_and, k_colon
+};
+use @vesper/coma::contract::{VERIFIED, REFUTED, VACUOUS, UNKNOWN, INVALID};
+use @vesper/sundance::difference::{Answer, Edge, copy_edge, solve};
+use @vesper-std/verify::{Int, zero, from_decimal, from_i64, subtract, add as add_int};
+
+const MAX_NESTING: u64 = 32;
+const MAX_CONSTRAINTS: u64 = 256;
+// Bound decimal conversion before allocating a mathematical integer.
+const MAX_LITERAL_DIGITS: u64 = 1234;
+pub const INT_TYPE: Str = "Int";
+
+pub fn has_integer(in p: Parser, in src: Slice[u8]) -> bool {
+    let mut colon = false;
+    let mut i = p.pos;
+    while i < p.tokens.kind.len() {
+        let k = p.tokens.kind.try_get(i).unwrap_or(k_eof());
+        if k == k_r_paren() || k == k_l_brace() {
+            return false;
+        }
+        if !trivia_kind(k) {
+            if colon
+                && src[w32(in p.tokens.start, i)..token_end(in p.tokens, i)]
+                    .eq(in INT_TYPE.as_bytes())
+            {
+                return true;
+            }
+            colon = k == k_colon();
+        }
+        i = wrapping_add(i, 1);
+    }
+    false
+}
+struct Affine {
+    coeff: ChunkSeq[i64],
+    value: Int
+}
+fn add(inout p: Parser, in src: Slice[u8], inout expr: Affine, sign: i64, depth: u64) -> bool {
+    if depth >= MAX_NESTING {
+        return false;
+    }
+    let mut factor = sign;
+    loop {
+        if take(inout p, k_minus()) {
+            factor = wrapping_sub(0, factor);
+        }
+        if take(inout p, k_l_paren()) {
+            if !add(inout p, in src, inout expr, factor, wrapping_add(depth, 1))
+                || !take(inout p, k_r_paren())
+            {
+                return false;
+            }
+        } else if kind(in p) == k_lower() {
+            let sym = token_sym(in p.tokens, p.pos);
+            let mut found = false;
+            for i in 0..p.params.len() {
+                if p.params.try_get(i) == Option::Some(sym) {
+                    let value = match checked_add_i64(expr.coeff.try_get(i).unwrap_or(0), factor) {
+                        Option::Some(v) => v,
+                        Option::None => return false,
+                    };
+                    let ok = expr.coeff.try_set(i, value);
+                    found = true;
+                    break;
+                }
+            }
+            if !found {
+                return false;
+            }
+            advance(inout p);
+        } else if kind(in p) == k_int() {
+            let start = w32(in p.tokens.start, p.pos);
+            let end = token_end(in p.tokens, p.pos);
+            if wrapping_sub(end, start) > MAX_LITERAL_DIGITS {
+                return false;
+            }
+            let v = match from_decimal(in src[start..end]) {
+                Option::Some(v) => v,
+                Option::None => return false,
+            };
+            expr.value = if factor == 1 {
+                add_int(in expr.value, in v)
+            } else {
+                subtract(in expr.value, in v)
+            };
+            advance(inout p);
+        } else {
+            return false;
+        }
+        if take(inout p, k_plus()) {
+            factor = sign;
+        } else if take(inout p, k_minus()) {
+            factor = wrapping_sub(0, sign);
+        } else {
+            return true;
+        }
+    }
+}
+fn comparison(inout p: Parser, in src: Slice[u8], inout rows: ChunkSeq[Edge]) -> bool {
+    let mut expr = Affine { coeff: ChunkSeq::new[i64](), value: zero() };
+    expr.coeff.resize(p.params.len(), 0);
+    if !add(inout p, in src, inout expr, 1, 0) {
+        return false;
+    }
+    let op = kind(in p);
+    if op != k_le() && op != k_lt() && op != k_ge() && op != k_gt() && op != k_eq_eq() {
+        return false;
+    }
+    advance(inout p);
+    if !add(inout p, in src, inout expr, -1, 0) {
+        return false;
+    }
+    let mut plus = p.params.len();
+    let mut minus = p.params.len();
+    for i in 0..p.params.len() {
+        let a = expr.coeff.try_get(i).unwrap_or(0);
+        if a == 1 && plus == p.params.len() {
+            plus = i;
+        } else if a == -1 && minus == p.params.len() {
+            minus = i;
+        } else if a != 0 {
+            return false;
+        }
+    }
+    if op == k_le() || op == k_lt() || op == k_eq_eq() {
+        let strict = from_i64(if op == k_lt() { -1 } else { 0 });
+        let bound = subtract(in strict, in expr.value);
+        rows.push(Edge { lhs: plus, rhs: minus, bound: bound });
+    }
+    if op == k_ge() || op == k_gt() || op == k_eq_eq() {
+        let bound = if op == k_gt() {
+            let one = from_i64(1);
+            subtract(in expr.value, in one)
+        } else {
+            expr.value
+        };
+        rows.push(Edge { lhs: minus, rhs: plus, bound: bound });
+    }
+    true
+}
+struct Clause {
+    start: u64,
+    end: u64,
+    edge: Edge
+}
+pub fn check(inout p: Parser, in src: Slice[u8], budget: u64) -> (String, Report) {
+    let invalid = unlocated(INVALID);
+    let name = match signature(inout p, in src, true, true) {
+        Option::Some(v) => v,
+        Option::None => return (String::new(), invalid),
+    };
+    let mut required = ChunkSeq::new[Edge]();
+    let mut goals = ChunkSeq::new[Clause]();
+    loop {
+        let start = w32(in p.tokens.start, p.pos);
+        let post = take_word(inout p, in src, in "ensures");
+        if !post && !take_word(inout p, in src, in "requires") {
+            break;
+        }
+        let mut edges = ChunkSeq::new[Edge]();
+        loop {
+            if !comparison(inout p, in src, inout edges)
+                || wrapping_add(wrapping_add(required.len(), goals.len()), edges.len())
+                    > MAX_CONSTRAINTS
+            {
+                return (name, invalid);
+            }
+            if !take(inout p, k_and()) {
+                break;
+            }
+        }
+        if post {
+            for e in edges {
+                goals.push(Clause { start: start, end: p.last_end, edge: copy_edge(in e) });
+            }
+        } else {
+            for e in edges {
+                required.push(copy_edge(in e));
+            }
+        }
+    }
+    if goals.len() == 0 || !take(inout p, k_l_brace()) || !take(inout p, k_r_brace()) {
+        return (name, invalid);
+    }
+    let n = wrapping_add(p.params.len(), 1);
+    match solve(n, in required, budget) {
+        Answer::Feasible(_) => {},
+        Answer::Inconsistent(_) => return (name, unlocated(VACUOUS)),
+        Answer::Unresolved => return (name, unlocated(UNKNOWN)),
+    }
+    let count = required.len();
+    for g in goals {
+        let e = copy_edge(in g.edge);
+        // For integers, the negation of x-y <= b is y-x <= -1-b.
+        let minus_one = from_i64(-1);
+        let opposite = subtract(in minus_one, in e.bound);
+        required.push(Edge { lhs: e.rhs, rhs: e.lhs, bound: opposite });
+        let status = match solve(n, in required, budget) {
+            Answer::Feasible(_) => REFUTED,
+            Answer::Inconsistent(_) => VERIFIED,
+            Answer::Unresolved => UNKNOWN,
+        };
+        if status != VERIFIED {
+            return (name, Report { status: status, start: g.start, end: g.end });
+        }
+        required.truncate(count);
+    }
+    (name, unlocated(VERIFIED))
+}
