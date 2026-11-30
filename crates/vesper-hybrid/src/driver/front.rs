@@ -320,7 +320,8 @@ impl Session {
             Some(p) => crate::export_directives_source(p)?,
             None => self.source.clone(),
         };
-        let foreign = loaded.is_some() && lib.needs_module(&self.source, !package_vsys.is_empty());
+        let foreign =
+            loaded.is_some() && lib.needs_module(|| &self.source, !package_vsys.is_empty());
         let module = foreign.then(|| parsed.module.clone());
         let built = lib.build(
             o.command,
@@ -373,7 +374,7 @@ impl Session {
             .any(|d| matches!(d.code.as_str(), "E0143" | "E0144"));
         if checked.diagnostics.is_empty()
             || !(sugar_rejection
-                || !lib.needs_module(&self.source, !self.package_vsys().is_empty()))
+                || !lib.needs_module(|| &self.source, !self.package_vsys().is_empty()))
         {
             return Ok(0);
         }
