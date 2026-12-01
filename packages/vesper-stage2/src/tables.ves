@@ -47,8 +47,6 @@ const X_BLOCK: u8 = 10;
 const CONSTANT_FIELD_WORDS: u64 = 2;
 const CONSTANT_FIELD_VALUE_OFFSET: u64 = 1;
 
-const CONST_PREFIX: Str = "const$";
-const SCOPED_CONST_PREFIX: Str = "__const$";
 // `arrays::TABLE_PREFIX`.
 const TABLE_PREFIX: Str = "$table$";
 const NEGATE: Str = "-";
@@ -414,51 +412,10 @@ fn xs(in a: Ast, i: u64) -> u64 {
     u64_at(in a.xs, i)
 }
 
-fn contains_bytes(in names: Names, sym: u32, in part: Slice[u8]) -> bool {
-    let n = names.size(sym);
-    if part.len() > n {
-        return false;
-    }
-    for start in 0..wrapping_add(wrapping_sub(n, part.len()), 1) {
-        let mut same = true;
-        for i in 0..part.len() {
-            let b = match part.try_get(i) {
-                Option::Some(b) => b,
-                Option::None => 0,
-            };
-            if names.byte(sym, wrapping_add(start, i)) != b {
-                same = false;
-                break;
-            }
-        }
-        if same {
-            return true;
-        }
-    }
-    false
-}
-
-// `arrays::is_const_function`.
-pub fn is_const_function(in names: Names, sym: u32) -> bool {
-    names.has_prefix(sym, in CONST_PREFIX.as_bytes())
-        || contains_bytes(in names, sym, in SCOPED_CONST_PREFIX.as_bytes())
-}
-
-// The function row of `sym`'s body, or NONE64.
+// The expression ID of `sym`'s body, or NONE64.
 fn body_of(in a: Ast, sym: u32) -> u64 {
-    if w(sym) >= a.fn_by_key.len() {
-        return NONE64;
-    }
-    let idx = u32_at(in a.fn_by_key, w(sym));
-    if idx == 0 {
-        return NONE64;
-    }
-    match a.fns.try_get(wrapping_sub(w(idx), 1)) {
-        Option::Some(f) => {
-            if f.has_body { f.body } else { NONE64 }
-        },
-        Option::None => NONE64,
-    }
+    let f = a.function(a.fn_index(sym));
+    if f.has_body { f.body } else { NONE64 }
 }
 
 // The bits and signedness of integer type `ty`, or 0 bits.
@@ -564,7 +521,7 @@ fn encodes(
         if callee.kind != X_NAME {
             return false;
         }
-        if is_const_function(in names, n32(callee.a)) {
+        if a.is_constant(n32(callee.a)) {
             let body = body_of(in a, n32(callee.a));
             return e.n == 0
                 && body != NONE64
@@ -739,7 +696,7 @@ copy struct ConstantBinding {
 }
 
 // Follow already-normalized aliases without expanding the whole aggregate.
-fn constant_tree(in a: Ast, in names: Names, id: u64, depth: u64) -> u64 {
+fn constant_tree(in a: Ast, id: u64, depth: u64) -> u64 {
     let mut current = id;
     for _ in depth..MAX_CONST_DEPTH {
         let value = a.ex(current);
@@ -747,7 +704,7 @@ fn constant_tree(in a: Ast, in names: Names, id: u64, depth: u64) -> u64 {
             return current;
         }
         let callee = a.ex(value.a);
-        if callee.kind != X_NAME || !is_const_function(in names, n32(callee.a)) {
+        if callee.kind != X_NAME || !a.is_constant(n32(callee.a)) {
             return current;
         }
         current = body_of(in a, n32(callee.a));
@@ -836,7 +793,7 @@ impl ConstantNormalizer {
             return tail;
         } else if e.kind == X_CALL && e.n == 0 {
             let callee = a.ex(e.a);
-            if callee.kind == X_NAME && is_const_function(in names, n32(callee.a)) {
+            if callee.kind == X_NAME && a.is_constant(n32(callee.a)) {
                 let declaration = a.fn_index(n32(callee.a));
                 if declaration == NONE64
                     || !self.normalize(inout a, in names, in types, in world, declaration, next)
@@ -966,7 +923,7 @@ impl ConstantNormalizer {
         depth: u64
     ) -> u64 {
         let base = self.expression(inout a, in names, in types, in world, e.a, depth);
-        let base = constant_tree(in a, in names, base, depth);
+        let base = constant_tree(in a, base, depth);
         if base == NONE64 {
             return NONE64;
         }
@@ -980,7 +937,7 @@ impl ConstantNormalizer {
             }
         } else if e.kind == X_INDEX && tree.kind == X_TUPLE {
             let index = self.expression(inout a, in names, in types, in world, e.b, depth);
-            let index = constant_tree(in a, in names, index, depth);
+            let index = constant_tree(in a, index, depth);
             let value = a.ex(index);
             if value.kind == X_LITERAL && value.a == Lit::Int && value.c == 0 && value.b < tree.n {
                 return xs(in a, tree.a +% value.b);
@@ -1035,7 +992,7 @@ pub fn lower_table_reads(inout a: Ast, inout names: Names, in types: Types, in w
             Option::Some(f) => f,
             Option::None => continue,
         };
-        if !f.has_body || f.param_count != 0 || !is_const_function(in names, f.name) {
+        if !f.has_body || f.param_count != 0 || !f.constant {
             continue;
         }
         if !normalizer.normalize(inout a, in names, in types, in world, fi, 0)
