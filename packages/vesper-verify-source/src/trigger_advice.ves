@@ -1,9 +1,9 @@
-// Static self-instantiation of a singleton sequence trigger in open logic.
+// Static self-instantiation of sequence triggers in open logic.
 use @vesper/front::{Tokens};
 use @vesper/front::diag::{diags_new};
 use @vesper/front::kinds::{
-    k_at, k_colon, k_colon_colon, k_dot, k_eof, k_int, k_l_brace, k_l_bracket, k_l_paren, k_lower,
-    k_minus, k_pipe, k_plus, k_r_brace, k_r_bracket, k_r_paren, k_semi, k_spec_hash
+    k_at, k_colon, k_colon_colon, k_comma, k_dot, k_eof, k_int, k_l_brace, k_l_bracket, k_l_paren,
+    k_lower, k_minus, k_pipe, k_plus, k_r_brace, k_r_bracket, k_r_paren, k_semi, k_spec_hash
 };
 use @vesper/front::lex::{
     lex_spec_with_limits, max_diagnostics, max_source_bytes, max_tokens, token_end, token_sym,
@@ -20,6 +20,23 @@ pub const MATCHING_LOOP_CODE: Str = "W0704";
 pub const MATCHING_LOOP_MESSAGE: Str = "matching loop in trigger. This quantified body produces the same sequence read at a shifted index";
 pub const MATCHING_LOOP_HELP: Str = "choose a trigger whose instances do not produce new matches of the same trigger";
 pub const MAX_TRIGGER_WARNINGS: u64 = 32;
+const MAX_PATTERNS: u64 = 8;
+const MAX_SEQUENCE_READS: u64 = 128;
+
+copy struct Pattern {
+    base: u32,
+    index: u32
+}
+
+copy struct Shift {
+    magnitude: u64,
+    negative: bool
+}
+
+copy struct Read {
+    pattern: Pattern,
+    shift: Shift
+}
 
 pub copy struct Warning {
     pub start: u64,
@@ -76,12 +93,27 @@ fn matching_loop(in tokens: Tokens, in src: Slice[u8], at: u64) -> Option[Warnin
     if !take(in tokens, inout pos, k_l_paren()) || !take(in tokens, inout pos, k_pipe()) {
         return Option::None;
     }
-    let index = token_sym(in tokens, pos);
-    if !take(in tokens, inout pos, k_lower())
-        || !take(in tokens, inout pos, k_colon())
-        || !word(in tokens, inout pos, in src, in INT_TYPE)
-        || !take(in tokens, inout pos, k_pipe())
-    {
+    let mut bound = ChunkSeq::new[u32]();
+    loop {
+        if bound.len() == MAX_PATTERNS || kind(in tokens, pos) != k_lower() {
+            return Option::None;
+        }
+        let name = token_sym(in tokens, pos);
+        if has_binder(in bound, name) {
+            return Option::None;
+        }
+        bound.push(name);
+        pos = next(in tokens, pos);
+        if !take(in tokens, inout pos, k_colon())
+            || !word(in tokens, inout pos, in src, in INT_TYPE)
+        {
+            return Option::None;
+        }
+        if !take(in tokens, inout pos, k_comma()) {
+            break;
+        }
+    }
+    if !take(in tokens, inout pos, k_pipe()) {
         return Option::None;
     }
     let start = w32(in tokens.start, pos);
@@ -92,21 +124,59 @@ fn matching_loop(in tokens: Tokens, in src: Slice[u8], at: u64) -> Option[Warnin
     {
         return Option::None;
     }
-    let base = token_sym(in tokens, pos);
-    if !take(in tokens, inout pos, k_lower())
-        || !take(in tokens, inout pos, k_l_bracket())
-        || token_sym(in tokens, pos) != index
-        || !take(in tokens, inout pos, k_lower())
-        || !take(in tokens, inout pos, k_r_bracket())
-        || !take(in tokens, inout pos, k_r_paren())
-        || kind(in tokens, pos) != k_r_bracket()
-    {
+    let mut patterns = ChunkSeq::new[Pattern]();
+    loop {
+        let base = token_sym(in tokens, pos);
+        if patterns.len() == MAX_PATTERNS
+            || has_binder(in bound, base)
+            || !take(in tokens, inout pos, k_lower())
+            || !take(in tokens, inout pos, k_l_bracket())
+        {
+            return Option::None;
+        }
+        let index = token_sym(in tokens, pos);
+        if !has_binder(in bound, index)
+            || !take(in tokens, inout pos, k_lower())
+            || !take(in tokens, inout pos, k_r_bracket())
+        {
+            return Option::None;
+        }
+        patterns.push(Pattern { base: base, index: index });
+        if !take(in tokens, inout pos, k_comma()) {
+            break;
+        }
+    }
+    if !take(in tokens, inout pos, k_r_paren()) || kind(in tokens, pos) != k_r_bracket() {
         return Option::None;
     }
     let end = token_end(in tokens, pos);
-    pos = next(in tokens, pos);
+    if grows(in tokens, in src, next(in tokens, pos), in bound, in patterns) {
+        Option::Some(Warning { start: start, end: end })
+    } else {
+        Option::None
+    }
+}
+
+fn has_binder(in bound: ChunkSeq[u32], name: u32) -> bool {
+    for binder in bound {
+        if binder == name {
+            return true;
+        }
+    }
+    false
+}
+
+fn grows(
+    in tokens: Tokens,
+    in src: Slice[u8],
+    at: u64,
+    in bound: ChunkSeq[u32],
+    in patterns: ChunkSeq[Pattern]
+) -> bool {
+    let mut pos = at;
     let mut depth = 1u64;
     let mut previous = k_r_bracket();
+    let mut reads = ChunkSeq::new[Read]();
     loop {
         let k = kind(in tokens, pos);
         if k == k_eof()
@@ -114,40 +184,122 @@ fn matching_loop(in tokens: Tokens, in src: Slice[u8], at: u64) -> Option[Warnin
             || k == k_r_brace()
             || token_spells(in tokens, pos, in src, in UNIVERSAL)
         {
-            return Option::None;
+            return false;
         }
         if k == k_l_paren() {
             depth = wrapping_add(depth, 1);
         } else if k == k_r_paren() {
             depth = wrapping_sub(depth, 1);
             if depth == 0 {
-                return Option::None;
+                break;
             }
-        } else if k == k_lower()
-            && previous != k_dot()
-            && previous != k_colon_colon()
-            && token_sym(in tokens, pos) == base
-            && shifted_read(in tokens, in src, pos, index)
-        {
-            return Option::Some(Warning { start: start, end: end });
+        } else if k == k_lower() && previous != k_dot() && previous != k_colon_colon() {
+            if let Option::Some(read) = read_at(in tokens, in src, pos) {
+                if has_pattern(in patterns, read.pattern) {
+                    if reads.len() == MAX_SEQUENCE_READS {
+                        return false;
+                    }
+                    reads.push(read);
+                }
+            }
         }
         previous = k;
         pos = next(in tokens, pos);
     }
+    let mut nonzero = false;
+    for binder in bound {
+        let mut matched = false;
+        for read in reads {
+            if read.pattern.index == binder
+                && covers_binder(in patterns, in reads, binder, read.shift)
+            {
+                matched = true;
+                if read.shift.magnitude != 0 {
+                    nonzero = true;
+                    break;
+                }
+            }
+        }
+        if !matched {
+            return false;
+        }
+    }
+    nonzero
 }
 
-fn shifted_read(in tokens: Tokens, in src: Slice[u8], at: u64, index: u32) -> bool {
-    let mut pos = next(in tokens, at);
-    if !take(in tokens, inout pos, k_l_bracket())
-        || token_sym(in tokens, pos) != index
-        || !take(in tokens, inout pos, k_lower())
-        || !(take(in tokens, inout pos, k_plus()) || take(in tokens, inout pos, k_minus()))
-        || kind(in tokens, pos) != k_int()
-    {
-        return false;
+fn same_pattern(a: Pattern, b: Pattern) -> bool {
+    a.base == b.base && a.index == b.index
+}
+
+fn has_pattern(in patterns: ChunkSeq[Pattern], target: Pattern) -> bool {
+    for pattern in patterns {
+        if same_pattern(pattern, target) {
+            return true;
+        }
     }
-    let (ok, offset) = integer_word(in src, w32(in tokens.start, pos), token_end(in tokens, pos));
-    ok && offset != 0 && kind(in tokens, next(in tokens, pos)) == k_r_bracket()
+    false
+}
+
+fn covers_binder(
+    in patterns: ChunkSeq[Pattern],
+    in reads: ChunkSeq[Read],
+    binder: u32,
+    shift: Shift
+) -> bool {
+    for pattern in patterns {
+        if pattern.index != binder {
+            continue;
+        }
+        let mut matched = false;
+        for read in reads {
+            if same_pattern(pattern, read.pattern)
+                && read.shift.magnitude == shift.magnitude
+                && read.shift.negative == shift.negative
+            {
+                matched = true;
+                break;
+            }
+        }
+        if !matched {
+            return false;
+        }
+    }
+    true
+}
+
+fn read_at(in tokens: Tokens, in src: Slice[u8], at: u64) -> Option[Read] {
+    let mut pos = next(in tokens, at);
+    if !take(in tokens, inout pos, k_l_bracket()) {
+        return Option::None;
+    }
+    let index = token_sym(in tokens, pos);
+    if !take(in tokens, inout pos, k_lower()) {
+        return Option::None;
+    }
+    let mut shift = Shift { magnitude: 0, negative: false };
+    let negative = take(in tokens, inout pos, k_minus());
+    if negative || take(in tokens, inout pos, k_plus()) {
+        if kind(in tokens, pos) != k_int() {
+            return Option::None;
+        }
+        let (ok, magnitude) = integer_word(
+            in src,
+            w32(in tokens.start, pos),
+            token_end(in tokens, pos)
+        );
+        if !ok {
+            return Option::None;
+        }
+        shift = Shift { magnitude: magnitude, negative: negative && magnitude != 0 };
+        pos = next(in tokens, pos);
+    }
+    if kind(in tokens, pos) != k_r_bracket() {
+        return Option::None;
+    }
+    Option::Some(Read {
+        pattern: Pattern { base: token_sym(in tokens, at), index: index },
+        shift: shift
+    })
 }
 
 pub fn warnings(in source: Str) -> ChunkSeq[Warning] {
