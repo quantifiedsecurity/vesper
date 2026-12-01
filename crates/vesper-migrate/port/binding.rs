@@ -40,6 +40,7 @@ unsafe extern "C" {
     fn vesper_migrate_migrate_c_param_action(param_count: i64, has_name: i64, is_void: i64, is_array: i64) -> i64;
     fn vesper_migrate_migrate_c_render_ret(ret_class: i64, scalar_name: *mut u64, out: *mut u64) -> i64;
     fn vesper_migrate_migrate_c_resolve_nonnull(is_pointer: *mut u64, qual_nullability: *mut u64, nonnull_all: i64, nonnull_indices: *mut u64, out_nonnull: *mut u64) -> i64;
+    fn vesper_migrate_migrate_c_spec_qual_kind(is_type_spec: i64, is_const_qual: i64) -> i64;
     fn vesper_migrate_migrate_c_struct_field_check(has_declarator: i64, has_bit_width: i64) -> i64;
     fn vesper_migrate_migrate_c_struct_kind_action(is_union: i64, has_decls: i64) -> i64;
     fn vesper_migrate_migrate_c_typedef_hint_ok(is_typedef: i64, decl_count: i64, first_derived_empty: i64, first_is_ident: i64) -> i64;
@@ -381,6 +382,15 @@ pub fn migrate_c_resolve_nonnull(is_pointer: &[u8], qual_nullability: &[u8], non
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_slice(is_pointer, |view_is_pointer| vesper_port_abi::with_slice(qual_nullability, |view_qual_nullability| vesper_port_abi::with_slice(nonnull_indices, |view_nonnull_indices| vesper_port_abi::with_slice_mut(out_nonnull, |view_out_nonnull| unsafe { vesper_migrate_migrate_c_resolve_nonnull(view_is_pointer, view_qual_nullability, nonnull_all as i64, view_nonnull_indices, view_out_nonnull) }))));
     raw as u64
+}
+
+/// Calls `migrate_c_spec_qual_kind` of the Vesper library `migrate` (`vesper_migrate_migrate_c_spec_qual_kind`).
+pub fn migrate_c_spec_qual_kind(is_type_spec: bool, is_const_qual: bool) -> u8 {
+    // SAFETY: `vesper_migrate_migrate_c_spec_qual_kind` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_migrate_migrate_c_spec_qual_kind(is_type_spec as i64, is_const_qual as i64) };
+    raw as u8
 }
 
 /// Calls `migrate_c_struct_field_check` of the Vesper library `migrate` (`vesper_migrate_migrate_c_struct_field_check`).

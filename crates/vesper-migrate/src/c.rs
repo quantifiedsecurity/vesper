@@ -1080,12 +1080,25 @@ impl Ctx {
             let mut is_const = false;
             let mut specs = vec![];
             for s in &f.node.specifiers {
-                match &s.node {
-                    SpecifierQualifier::TypeSpecifier(t) => specs.push(&t.node),
-                    SpecifierQualifier::TypeQualifier(q) => {
-                        is_const |= q.node == TypeQualifier::Const
-                    }
-                    SpecifierQualifier::Extension(_) => {}
+                let is_type_spec = matches!(&s.node, SpecifierQualifier::TypeSpecifier(_));
+                let is_const_qual = matches!(
+                    &s.node,
+                    SpecifierQualifier::TypeQualifier(q) if q.node == TypeQualifier::Const
+                );
+                #[cfg(feature = "vesper-port")]
+                let sq_kind = crate::binding::migrate_c_spec_qual_kind(is_type_spec, is_const_qual);
+                #[cfg(not(feature = "vesper-port"))]
+                let sq_kind = if is_type_spec {
+                    1u8
+                } else if is_const_qual {
+                    2
+                } else {
+                    0
+                };
+                match (sq_kind, &s.node) {
+                    (1, SpecifierQualifier::TypeSpecifier(t)) => specs.push(&t.node),
+                    (2, _) => is_const = true,
+                    _ => {}
                 }
             }
             let (base, base_const) = self.base_type(specs, is_const, None)?;
