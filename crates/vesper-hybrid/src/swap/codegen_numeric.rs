@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 #[path = "../../port/codegen_numeric.rs"]
 mod codegen_numeric_binding;
 
-use super::{Registry, Swap, lend_codegen_op, on, open};
+use super::{Registry, Swap, lend_codegen_op, on, pass};
 
 /// `numeric` requests (vectors, `TiledSeq`) the Vesper module emitted, and
 /// declined.
@@ -30,7 +30,7 @@ fn vesper_numeric(lent: &mut vesper::codegen_swap::Lent<'_, '_>) -> Result<bool,
 }
 
 /// The flip-gate rows of this file's swaps (`swaps::on`).
-pub(super) const SWAPS: &[Swap] = &[open("numeric", "0 declined; no flip-gate configuration")];
+pub(super) const SWAPS: &[Swap] = &[pass("numeric", "codegen-numeric", "#5138")];
 
 pub(super) fn register(r: &mut Registry) {
     if on("numeric") {
