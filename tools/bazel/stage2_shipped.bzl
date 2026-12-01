@@ -22,6 +22,15 @@ exe builder links @vesper/cli. Nothing builds it by default (`manual`).
 
 load("//tools/bazel:vesper_port.bzl", "VesperPackageInfo")
 
+# The compiler-sized shipping runs in #2931 hit the local guard at up to
+# 14.4 GiB resident. Reserve 15 GiB for local scheduling, above the cloud
+# action budget so this action runs by itself there.
+STAGE2_SHIPPED_MEMORY_MB = 15360
+STAGE2_SHIPPED_CPUS = 1
+
+def _stage2_shipped_resources(_os_name, _input_count):
+    return {"memory": STAGE2_SHIPPED_MEMORY_MB, "cpu": STAGE2_SHIPPED_CPUS}
+
 def _stage2_shipped_impl(ctx):
     package = ctx.attr.package[VesperPackageInfo]
     # Every declared package file, not only the sources Stage 2 reads: the
@@ -49,6 +58,7 @@ def _stage2_shipped_impl(ctx):
         outputs = [ctx.outputs.out],
         mnemonic = "Stage2Shipped",
         progress_message = "Building %s with the Stage 2 exe builder" % ctx.attr.package.label,
+        resource_set = _stage2_shipped_resources,
         use_default_shell_env = True,
     )
     return [DefaultInfo(files = depset([ctx.outputs.out]), executable = ctx.outputs.out)]
