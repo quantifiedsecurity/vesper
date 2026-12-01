@@ -24,6 +24,7 @@ STAGE2_OBJECTS = [
     "hybrid_codegen_control",
     "hybrid_codegen_export",
     "hybrid_fip",
+    "hybrid_ir_opt",
     "hybrid_layout",
     "kit",
     "loom_audit",
@@ -32,6 +33,8 @@ STAGE2_OBJECTS = [
     "loom_solver",
     "pilot",
     "port_build",
+    "response",
     "semver",
     "span",
+    "target",
 ]

@@ -864,6 +864,9 @@ const TERM_RETURN_SRET: u64 = 32;
 const MAX_ENUM_WORDS: u64 = 4;
 // `return` of a small enum's words in registers (#2581).
 const TERM_RETURN_WORDS: u64 = 33;
+// `return` of a small enum kept in memory by a function that returns its
+// words in registers: the words read by the result's shape.
+const TERM_RETURN_MEMORY: u64 = 34;
 
 // `Codegen::data_into`'s word step, and its smallest storage.
 pub const WORD_BYTES: u64 = 8;
@@ -6079,6 +6082,32 @@ impl Gen {
             // from memory, which the walk does.
             let returned = self.enums.returns(self.fi);
             let kept = self.body_words(in h, v);
+            if returned != 0 && kept == 0 && self.nested_depth == 0 {
+                // The value is in memory: `enum_words` reads its words by
+                // the result's shape (`exit_to`'s `INST_EXIT_MEMORY`).
+                let vt = n32(u64_at(in h.vty, v));
+                let mut offsets: ChunkSeq[u64] = ChunkSeq::new[u64]();
+                // The `()` tail of an endless `loop` (no edge reaches the
+                // block) reads its words from the zero value, as the walk
+                // does there.
+                let vd = default_type(inout self.ctx.types, vt);
+                let vnode = self.ctx.types.node(vd);
+                let dead_unit = vnode.kind == TyKind::Tuple
+                    && vnode.n == 0
+                    && !self.body_block_reached(f, bi);
+                if self.body_default(vt, h.result) != 0
+                    || (self.body_lane(vt) != LANE_PRODUCT && !dead_unit)
+                    || !self.body_enum_shape(h.result, inout offsets)
+                    || inc(offsets.len()) != returned
+                {
+                    return false;
+                }
+                o.push(TERM_RETURN_MEMORY);
+                o.push(v);
+                o.push(returned);
+                o.extend(in offsets.as_slice());
+                return true;
+            }
             if returned != 0 || kept != 0 {
                 if kept != returned {
                     return false;
