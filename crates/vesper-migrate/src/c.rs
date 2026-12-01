@@ -977,13 +977,19 @@ impl Ctx {
             next = v.checked_add(1).unwrap_or(v);
         }
         let item = format!("enum {name}");
-        let carrier = Err(match bad {
-            Some(d) => Refusal::new(item, RefusalReason::UnsupportedType, d),
-            None => Refusal::new(
+        #[cfg(feature = "vesper-port")]
+        let reason_code = crate::binding::migrate_c_enum_carrier_reason(bad.is_some());
+        #[cfg(not(feature = "vesper-port"))]
+        let reason_code = if bad.is_some() { 0u8 } else { 1u8 };
+        let carrier = Err(if reason_code == 0 {
+            let d = bad.unwrap_or_default();
+            Refusal::new(item, RefusalReason::UnsupportedType, d)
+        } else {
+            Refusal::new(
                 item,
                 RefusalReason::ImplementationDefinedCarrier,
                 "a C enum's ABI carrier is implementation-defined; pass it through a fixed-width typedef",
-            ),
+            )
         });
         self.enums.push(LiftedEnum {
             name: name.to_owned(),

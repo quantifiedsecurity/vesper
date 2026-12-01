@@ -24,6 +24,7 @@ unsafe extern "C" {
     fn vesper_migrate_migrate_c_classify_wire_type(ctype_kind: i64, is_byte_elem: i64, has_len: i64, len_fits_usize: i64) -> i64;
     fn vesper_migrate_migrate_c_decl_action(is_kr_fn: i64, is_fn: i64, is_typedef: i64, is_static: i64) -> i64;
     fn vesper_migrate_migrate_c_declarator_check(kind: i64, has_fn_derived: i64, array_size_kind: i64, elem_is_array: i64) -> i64;
+    fn vesper_migrate_migrate_c_enum_carrier_reason(has_bad_enumerator: i64) -> i64;
     fn vesper_migrate_migrate_c_eval_binary(op: i64, l: i64, r: i64, out_val: *mut u64) -> i64;
     fn vesper_migrate_migrate_c_eval_ident_in_i32(found: i64, fits_i64: i64, val: i64) -> i64;
     fn vesper_migrate_migrate_c_eval_int_literal(radix: i64, digits: *mut u64, out_val: *mut u64) -> i64;
@@ -221,6 +222,15 @@ pub fn migrate_c_declarator_check(kind: u8, has_fn_derived: bool, array_size_kin
     // pointer is a live, writable buffer of the size the ABI requires, and
     // every handle passed is owned or borrowed as its mode requires.
     let raw = unsafe { vesper_migrate_migrate_c_declarator_check(kind as i64, has_fn_derived as i64, array_size_kind as i64, elem_is_array as i64) };
+    raw as u8
+}
+
+/// Calls `migrate_c_enum_carrier_reason` of the Vesper library `migrate` (`vesper_migrate_migrate_c_enum_carrier_reason`).
+pub fn migrate_c_enum_carrier_reason(has_bad_enumerator: bool) -> u8 {
+    // SAFETY: `vesper_migrate_migrate_c_enum_carrier_reason` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_migrate_migrate_c_enum_carrier_reason(has_bad_enumerator as i64) };
     raw as u8
 }
 
