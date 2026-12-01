@@ -517,7 +517,7 @@ impl JitScanner {
         // in safe Rust, and compile_profile also checks before reaching here.
         let isa = make_isa(Triple::host())?;
         let metadata = metadata(isa.as_ref());
-        let mut module = vesper_native_link::module::HostModule::new(isa);
+        let mut module = vesper_cranelift_sys::host_jit::HostModule::new(isa);
         let (id, clif) = define_scanner(&mut module, true)?;
         let memory = module.link(&Default::default()).map_err(codegen)?;
         let pointer = memory.function(id.as_u32() as usize).map_err(codegen)?;

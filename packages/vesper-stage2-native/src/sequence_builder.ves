@@ -1,0 +1,339 @@
+//! Counted sequence builders write into caller-owned storage.
+use @vesper/check-data::types::{TyPass};
+use @vesper/check-data::util::{add, inc, n32, w};
+use @vesper/hybrid-native-backend::scalar::{NO_VALUE, STACK_ADDRESS};
+use @vesper/place-ir::{BlockRow, FnRow, InstRow, Op, Pat, Tag, Term};
+use @vesper/place-ir-lower::ast::{FnR};
+use @vesper/place-ir-lower::lower::{L};
+use self::abi::{ScalarKind, is_stack_sequence, scalar_kind};
+use self::call_abi::{CallArguments};
+use self::call_graph::{
+    ARGUMENT_VALUE, BRANCH_FALSE, BRANCH_TRUE, CallGraph, JUMP_ARGUMENT, call_argument, call_arity
+};
+use self::native::{
+    BINARY_LHS, BINARY_RHS, BIND_NAME, BIND_PATTERN, Function, HOME_SLOT, scalar_argument
+};
+use self::sequence::{SequenceOp, sequence_argument, sequence_op};
+use self::sequence_element::{ElementLayout, element_layout};
+use self::sequence_acyclic_builder::{acyclic_builder, byte_forwarder, static_byte_capacity};
+use self::sequence_append::{
+    binary, constant_word, definition, empty_unit, reads, reads_value, scalar_value_name
+};
+
+const BUILDER_BLOCKS: u64 = 5;
+const PREPARE_COUNT: u64 = 6;
+const PREPARE_OFFSET_OWNER: u64 = 1;
+const PREPARE_OFFSET_ZERO: u64 = 2;
+const PREPARE_OFFSET_LIMIT: u64 = 3;
+const PREPARE_OFFSET_CURSOR: u64 = 4;
+const PREPARE_OFFSET_BOUND: u64 = 5;
+const GUARD_COUNT: u64 = 4;
+const STEP_COUNT: u64 = 4;
+const STEP_VALUE_OFFSET: u64 = 2;
+const STEP_WRITE_OFFSET: u64 = 3;
+const WRITE_OPERATOR: u64 = 1;
+const WRITE_VALUE: u64 = 2;
+const EXIT_COUNT: u64 = 2;
+const EXIT_VALUE_OFFSET: u64 = 1;
+const BEFORE: Str = "<";
+const ADVANCE: Str = "+";
+const ASSIGN: Str = "=";
+const WRAPPING_ADD: Str = "wrapping_add";
+const WRAPPING_SUB: Str = "wrapping_sub";
+const WRAPPING_MUL: Str = "wrapping_mul";
+const WRAPPING_U8: Str = "wrapping_u8";
+
+pub copy struct Builder {
+    constructor: u32,
+    owner: u32,
+    element: ElementLayout,
+}
+
+pub fn binding(in low: L, inst: InstRow, value: u32) -> u32 {
+    if inst.op == Op::Bind
+        && inst.n == inc(BIND_NAME)
+        && low.program.op(inst.a) == w(value)
+        && low.program.op(add(inst.a, BIND_PATTERN)) == Pat::Bind
+        && low.program.tag(add(inst.a, BIND_NAME)) == Tag::Name
+    {
+        return n32(low.program.op(add(inst.a, BIND_NAME)));
+    }
+    n32(NO_VALUE)
+}
+
+fn jump(in low: L, block: BlockRow) -> u64 {
+    if block.term == Term::Jump && block.tn == JUMP_ARGUMENT && low.program.op(inc(block.ta)) == 0 {
+        return low.program.op(block.ta);
+    }
+    NO_VALUE
+}
+
+fn loop_condition(in low: L, head: BlockRow, cursor: u32, bound: u32) -> bool {
+    if head.term != Term::Branch || head.tn != inc(BRANCH_FALSE) || head.ic != GUARD_COUNT {
+        return false;
+    }
+    let marker = low.program.inst(head.i0);
+    let condition = match definition(in low, head, low.program.op(head.ta)) {
+        Option::Some(inst) => inst,
+        Option::None => return false,
+    };
+    marker.op == Op::Loop
+        && marker.n == 0
+        && condition.fallible == 0
+        && scalar_kind(in low, condition.ty) == ScalarKind::Bool
+        && binary(in low, condition, in BEFORE)
+        && scalar_value_name(in low, head, low.program.op(add(condition.a, BINARY_LHS)), cursor)
+        && scalar_value_name(in low, head, low.program.op(add(condition.a, BINARY_RHS)), bound)
+}
+
+fn append(in low: L, block: BlockRow, inst: InstRow, builder: Builder) -> bool {
+    if sequence_op(in low, inst) != Option::Some(SequenceOp::Push) {
+        return false;
+    }
+    let receiver = match sequence_argument(in low, inst, 0) {
+        Option::Some(arg) => arg,
+        Option::None => return false,
+    };
+    let element = match sequence_argument(in low, inst, 1) {
+        Option::Some(arg) => definition(in low, block, arg.value),
+        Option::None => return false,
+    };
+    let actual = match element {
+        Option::Some(value) => scalar_kind(in low, value.ty),
+        Option::None => return false,
+    };
+    receiver.root == inc(w(builder.owner))
+        && low.program.path(receiver.path).n == 0
+        && reads_value(in low, block, receiver.value, builder.owner, TyPass::Inout)
+        && actual == builder.element.kind
+}
+
+fn append_body(in low: L, body: BlockRow, builder: Builder, cursor: u32) -> bool {
+    let first = low.program.inst(body.i0);
+    let index = binding(in low, low.program.inst(inc(body.i0)), first.dest);
+    if body.ic < 2 || index == n32(NO_VALUE) || !reads(in low, first, cursor, TyPass::Sink) {
+        return false;
+    }
+    let mut pushes: u64 = 0;
+    for i in add(body.i0, 2)..add(body.i0, body.ic) {
+        let inst = low.program.inst(i);
+        let kind = scalar_kind(in low, inst.ty);
+        if inst.fallible != 0 {
+            return false;
+        }
+        if append(in low, body, inst, builder) {
+            pushes = inc(pushes);
+        } else if !(empty_unit(in low, inst)
+            || (kind == ScalarKind::U64
+                && (inst.op == Op::Const
+                    || reads(in low, inst, index, TyPass::Sink)
+                    || reads(in low, inst, index, TyPass::In)
+                    || binary(in low, inst, in WRAPPING_ADD)
+                    || binary(in low, inst, in WRAPPING_SUB)
+                    || binary(in low, inst, in WRAPPING_MUL)))
+            || (builder.element.kind == ScalarKind::U8
+                && kind == ScalarKind::U8
+                && inst.op == Op::Unary
+                && low.ctx.names.spells(n32(low.program.op(inst.a)), in WRAPPING_U8.as_bytes()))
+            || reads(in low, inst, builder.owner, TyPass::Inout))
+        {
+            return false;
+        }
+    }
+    pushes == 1
+}
+
+fn step_cursor(in low: L, block: BlockRow, cursor: u32) -> bool {
+    if block.ic != STEP_COUNT {
+        return false;
+    }
+    let advanced = low.program.inst(add(block.i0, STEP_VALUE_OFFSET));
+    let write = low.program.inst(add(block.i0, STEP_WRITE_OFFSET));
+    binary(in low, advanced, in ADVANCE)
+        && advanced.fallible == 0
+        && scalar_kind(in low, advanced.ty) == ScalarKind::U64
+        && scalar_value_name(in low, block, low.program.op(add(advanced.a, BINARY_LHS)), cursor)
+        && constant_word(in low, block, low.program.op(add(advanced.a, BINARY_RHS)))
+            == Option::Some(1)
+        && write.op == Op::Write
+        && write.n == inc(WRITE_VALUE)
+        && low.program.op(write.a) == w(cursor)
+        && low.ctx
+            .names
+            .spells(n32(low.program.op(add(write.a, WRITE_OPERATOR))), in ASSIGN.as_bytes())
+        && low.program.op(add(write.a, WRITE_VALUE)) == w(advanced.dest)
+}
+
+pub fn builder(in low: L, f: FnR, row: FnRow) -> Option[Builder] {
+    if let Option::Some(plan) = acyclic_builder(in low, f, row) {
+        return Option::Some(plan.builder);
+    }
+    if let Option::Some(plan) = byte_forwarder(in low, f, row) {
+        return Option::Some(plan.builder);
+    }
+    if !f.has_body
+        || f.generic_count != 0
+        || f.ext_count != 0
+        || f.param_count != 1
+        || row.bc != BUILDER_BLOCKS
+        || f.effects != low.ctx.types.empty_row
+    {
+        return Option::None;
+    }
+    let element = match element_layout(in low, f.result) {
+        Option::Some(layout) => layout,
+        Option::None => return Option::None,
+    };
+    if element.kind != ScalarKind::U64 && element.kind != ScalarKind::U8 {
+        return Option::None;
+    }
+    let limit = low.ast.param(f.param_start);
+    if limit.pass != TyPass::In
+        || limit.proj_count != 0
+        || scalar_kind(in low, limit.ty) != ScalarKind::U64
+    {
+        return Option::None;
+    }
+    let start = low.program.block(row.b0);
+    let head_id = jump(in low, start);
+    if start.ic != PREPARE_COUNT || head_id == 0 || head_id >= row.bc {
+        return Option::None;
+    }
+    let constructor = low.program.inst(start.i0);
+    let owner = binding(
+        in low,
+        low.program.inst(add(start.i0, PREPARE_OFFSET_OWNER)),
+        constructor.dest
+    );
+    let zero = low.program.inst(add(start.i0, PREPARE_OFFSET_ZERO));
+    let limit_read = low.program.inst(add(start.i0, PREPARE_OFFSET_LIMIT));
+    let cursor = binding(in low, low.program.inst(add(start.i0, PREPARE_OFFSET_CURSOR)), zero.dest);
+    let bound = binding(
+        in low,
+        low.program.inst(add(start.i0, PREPARE_OFFSET_BOUND)),
+        limit_read.dest
+    );
+    if sequence_op(in low, constructor) != Option::Some(SequenceOp::New)
+        || constructor.ty != f.result
+        || owner == n32(NO_VALUE)
+        || cursor == n32(NO_VALUE)
+        || bound == n32(NO_VALUE)
+        || cursor == bound
+        || cursor == owner
+        || bound == owner
+        || constant_word(in low, start, w(zero.dest)) != Option::Some(0)
+        || !reads(in low, limit_read, limit.name, TyPass::Sink)
+    {
+        return Option::None;
+    }
+    let head = low.program.block(add(row.b0, head_id));
+    if !loop_condition(in low, head, cursor, bound) {
+        return Option::None;
+    }
+    let body_id = low.program.op(add(head.ta, BRANCH_TRUE));
+    let exit_id = low.program.op(add(head.ta, BRANCH_FALSE));
+    if body_id == 0
+        || body_id >= row.bc
+        || body_id == head_id
+        || exit_id == 0
+        || exit_id >= row.bc
+        || exit_id == head_id
+        || exit_id == body_id
+    {
+        return Option::None;
+    }
+    let body = low.program.block(add(row.b0, body_id));
+    let step_id = jump(in low, body);
+    if step_id == 0
+        || step_id >= row.bc
+        || step_id == head_id
+        || step_id == body_id
+        || step_id == exit_id
+    {
+        return Option::None;
+    }
+    let step = low.program.block(add(row.b0, step_id));
+    let exit = low.program.block(add(row.b0, exit_id));
+    let owner_read = low.program.inst(add(exit.i0, EXIT_VALUE_OFFSET));
+    let plan = Builder { constructor: constructor.dest, owner: owner, element: element };
+    if jump(in low, step) != head_id
+        || !step_cursor(in low, step, cursor)
+        || !append_body(in low, body, plan, cursor)
+        || exit.ic != EXIT_COUNT
+        || !empty_unit(in low, low.program.inst(exit.i0))
+        || !reads(in low, owner_read, owner, TyPass::Sink)
+        || owner_read.ty != f.result
+        || exit.term != Term::Return
+        || exit.tn != 1
+        || low.program.op(exit.ta) != w(owner_read.dest)
+    {
+        return Option::None;
+    }
+    Option::Some(plan)
+}
+
+pub fn builder_capacity(in low: L, block: BlockRow, inst: InstRow) -> Option[u64] {
+    if inst.op != Op::Call || !is_stack_sequence(scalar_kind(in low, inst.ty)) {
+        return Option::None;
+    }
+    let name = n32(low.program.op(inst.a));
+    let f = low.ast.function(low.ast.fn_index(name));
+    if f.result != inst.ty {
+        return Option::None;
+    }
+    for i in 0..low.program.fns.len() {
+        let row = low.program.function(i);
+        if row.name == name && builder(in low, f, row).is_some() {
+            if let Option::Some(capacity) = static_byte_capacity(in low, f, row) {
+                return Option::Some(capacity);
+            }
+            if call_arity(in low, inst) != 1 {
+                return Option::None;
+            }
+            let operand = low.program.op(add(call_argument(inst.a, 0), ARGUMENT_VALUE));
+            return constant_word(in low, block, operand);
+        }
+    }
+    Option::None
+}
+
+pub fn lower_builder_call(
+    in low: L,
+    inst: InstRow,
+    block: u64,
+    offset: u64,
+    inout m: Function,
+    inout graph: CallGraph
+) -> u64 {
+    let index = low.ast.fn_index(n32(low.program.op(inst.a)));
+    if index >= low.ast.fns.len() {
+        return NO_VALUE;
+    }
+    let f = low.ast.function(index);
+    let count = call_arity(in low, inst);
+    if count != f.param_count {
+        return NO_VALUE;
+    }
+    let target = graph.discover_builder(index);
+    if target == NO_VALUE {
+        return NO_VALUE;
+    }
+    let mut arguments = CallArguments::new();
+    let output = if offset == NO_VALUE {
+        m.load_cell(m.sequence_home, ScalarKind::U64)
+    } else {
+        m.record(STACK_ADDRESS, HOME_SLOT, add(m.sequence_home, offset), 0)
+    };
+    arguments.push(output, 0, inout m);
+    for i in 0..count {
+        let formal = low.ast.param(add(f.param_start, i));
+        let kind = scalar_kind(in low, formal.ty);
+        let value = scalar_argument(in low, call_argument(inst.a, i), kind, block, inout m);
+        if value == NO_VALUE {
+            return NO_VALUE;
+        }
+        arguments.push(value, 0, inout m);
+    }
+    let _ = arguments.call(target, ScalarKind::Unit, false, inout m);
+    output
+}

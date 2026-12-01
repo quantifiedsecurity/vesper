@@ -26,7 +26,7 @@ use std::{
     sync::atomic::{AtomicUsize, Ordering::Relaxed},
 };
 use vesper::{check, native, parser};
-use vesper_native_link::module::Jit;
+use vesper_cranelift_sys::host_jit::Jit;
 
 const PROGRAM: &str = "
 fn mix(a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> u64 {

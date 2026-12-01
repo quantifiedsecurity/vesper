@@ -1,7 +1,6 @@
 //! Cranelift emission helpers for the native ABI (layouts unchanged since v1). These are the only places that
 //! encode context/evidence offsets into generated code, so a source-lowering
 //! adapter can target the ABI without duplicating layout knowledge.
-use crate::abi::{ResumeKind, exit, offsets};
 use cranelift_codegen::ir::{
     AbiParam, Block, FuncRef, InstBuilder, MemFlags, Signature, Type, Value, condcodes::IntCC,
     types,
@@ -9,6 +8,7 @@ use cranelift_codegen::ir::{
 use cranelift_codegen::isa::CallConv;
 use cranelift_frontend::FunctionBuilder;
 use cranelift_module::{FuncId, Linkage, Module, ModuleResult};
+use vesper_fiber_abi::abi::{ResumeKind, exit, offsets};
 
 /// Imported runtime symbol (see [`crate::fiber::vesper_fiber_park`]).
 pub const PARK_SYMBOL: &str = "vesper_fiber_park";
@@ -66,7 +66,7 @@ pub struct EvidenceRef {
 
 /// O(1) lookup of the slot at static lexical `depth`. The adapter must ensure
 /// the vector passed to the fiber has more than `depth` slots
-/// ([`crate::prototype::Requirements`]).
+/// (`vesper-fiber-codegen`'s `prototype::Requirements`).
 pub fn load_evidence(b: &mut FunctionBuilder, ptr: Type, ctx: Value, depth: u32) -> EvidenceRef {
     let vector = b.ins().load(ptr, flags(), ctx, offsets::CTX_EVIDENCE);
     let slots = b.ins().load(ptr, flags(), vector, offsets::EV_SLOTS);

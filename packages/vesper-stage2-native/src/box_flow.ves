@@ -1,0 +1,504 @@
+//! Prove all explicit Box moves and takes before native allocation is enabled.
+use @vesper/check-data::types::{TyPass};
+use @vesper/check-data::util::{add, inc, n32, w};
+use @vesper/hybrid-native-backend::scalar::{NO_VALUE};
+use @vesper/hybrid-native-backend::x86_64::{QWORD_BITS};
+use @vesper/place-ir::{BlockRow, FnRow, InstRow, Op, Pat, PoolKind, Tag, Term};
+use @vesper/place-ir-lower::ast::{FnR};
+use @vesper/place-ir-lower::lower::{L};
+use self::abi::{product_adt};
+use self::call_graph::{
+    ARGUMENT_VALUE, BRANCH_FALSE, BRANCH_TRUE, JUMP_ARGUMENT, JUMP_ARGUMENT_COUNT, PLAIN_READ_WORDS,
+    READ_PATH, READ_PROJECTIONS, block_bit, block_parameter, call_argument, call_arity
+};
+use self::owned_box::{
+    BoxOwnership, box_ownership, box_payload, direct_binding, exact_enum_constructor, take_binding,
+    variant_owned_bindings
+};
+use self::patterns::{match_arm};
+use self::native::{BIND_PATTERN, READ_PASS, value_types_count_at};
+
+const MATCH_ARM_COUNT: u64 = 1;
+const MATCH_FIRST_ARM: u64 = 2;
+const NEW_BOX_OPERATION: Str = "BoxNew";
+const NEW_BOX_ARGUMENTS: u64 = 1;
+const NEW_BOX_OPERANDS: u64 = 6;
+
+pub copy struct Owners {
+    locals: u64,
+    values: u64,
+}
+
+impl Owners {
+    fn empty(in self) -> bool {
+        self.locals == 0 && self.values == 0
+    }
+}
+
+struct Flow {
+    values: ChunkSeq[u64],
+    types: ChunkSeq[u32],
+    locals: ChunkSeq[u32],
+    entries: ChunkSeq[Option[Owners]],
+    pending: ChunkSeq[u64],
+}
+
+impl Flow {
+    fn slot(in self, id: u64) -> u64 {
+        self.values.try_get(id).unwrap_or(0)
+    }
+
+    fn local_bit(in self, name: u32) -> u64 {
+        for i in 0..self.locals.len() {
+            if self.locals.try_get(i) == Option::Some(name) {
+                return block_bit(i);
+            }
+        }
+        0
+    }
+
+    fn local_slot(inout self, name: u32) -> u64 {
+        for i in 0..self.locals.len() {
+            if self.locals.try_get(i) == Option::Some(name) {
+                return block_bit(i);
+            }
+        }
+        if self.locals.len() >= QWORD_BITS {
+            return 0;
+        }
+        let bit = block_bit(self.locals.len());
+        self.locals.push(name);
+        bit
+    }
+
+    fn move_value(in self, id: u64, inout state: Owners) -> bool {
+        let bit = self.slot(id);
+        if bit == 0 {
+            return true;
+        }
+        if (state.values & bit) == 0 {
+            return false;
+        }
+        state.values = state.values ^ bit;
+        true
+    }
+
+    fn bind_local(inout self, name: u32, inout state: Owners) -> bool {
+        let bit = self.local_slot(name);
+        if bit == 0 || (state.locals & bit) != 0 {
+            return false;
+        }
+        state.locals = state.locals | bit;
+        true
+    }
+
+    fn define(in self, id: u64, inout state: Owners) -> bool {
+        let bit = self.slot(id);
+        if (state.values & bit) != 0 {
+            return false;
+        }
+        state.values = state.values | bit;
+        true
+    }
+
+    fn merge(inout self, block: u64, state: Owners) -> bool {
+        match self.entries.try_get(block) {
+            Option::Some(Option::Some(before)) =>
+                before.locals == state.locals && before.values == state.values,
+            Option::Some(Option::None) => {
+                self.pending.push(block);
+                self.entries.try_set(block, Option::Some(state))
+            },
+            Option::None => false,
+        }
+    }
+}
+
+fn fn_target(in low: L, name: u32) -> Option[FnR] {
+    let index = low.ast.fn_index(name);
+    if index >= low.ast.fns.len() {
+        return Option::None;
+    }
+    let callee = low.ast.function(index);
+    if !callee.has_body
+        || callee.generic_count != 0
+        || callee.ext_count != 0
+        || callee.effects != low.ctx.types.empty_row
+        || callee.cap_count != 0
+    {
+        return Option::None;
+    }
+    Option::Some(callee)
+}
+
+pub fn new_box(in low: L, inst: InstRow) -> bool {
+    if inst.n != NEW_BOX_OPERANDS || low.program.op(inc(inst.a)) != NEW_BOX_ARGUMENTS {
+        return false;
+    }
+    let pool = low.program.pool_row(low.program.op(inst.a));
+    pool.kind == PoolKind::MakeFip
+        && low.ctx.names.spells(pool.label, in NEW_BOX_OPERATION.as_bytes())
+        && low.program.op(call_argument(inst.a, 0)) == widen_u64(TyPass::Sink)
+}
+
+fn bind_value(in low: L, inst: InstRow, inout flow: Flow, inout state: Owners) -> bool {
+    let id = low.program.op(inst.a);
+    if flow.slot(id) == 0 {
+        return true;
+    }
+    let ty = match flow.types.try_get(id) {
+        Option::Some(ty) => ty,
+        Option::None => return false,
+    };
+    if !flow.move_value(id, inout state) {
+        return false;
+    }
+    let start = add(inst.a, BIND_PATTERN);
+    let end = add(inst.a, inst.n);
+    if let Option::Some(name) = direct_binding(in low, start, end) {
+        return flow.bind_local(name, inout state);
+    }
+    if let Option::Some(name) = take_binding(in low, ty, start, end) {
+        let payload = low.ctx.types.arg(ty, 0);
+        return match box_ownership(in low, payload) {
+            BoxOwnership::Plain => true,
+            BoxOwnership::OwnsBox => flow.bind_local(name, inout state),
+            _ => false,
+        };
+    }
+    let mut binds = ChunkSeq::new[u32]();
+    if variant_owned_bindings(in low, ty, start, end, inout binds).is_none() {
+        return false;
+    }
+    for i in 0..binds.len() {
+        if let Option::Some(name) = binds.try_get(i) {
+            if !flow.bind_local(name, inout state) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn step(in low: L, inst: InstRow, inout flow: Flow, inout state: Owners) -> bool {
+    let dest = w(inst.dest);
+    let result = flow.slot(dest) != 0;
+    if inst.op == Op::Bind {
+        return bind_value(in low, inst, inout flow, inout state);
+    }
+    if inst.op == Op::Read {
+        let name = n32(low.program.op(inst.a));
+        if !result {
+            return flow.local_bit(name) == 0;
+        }
+        if inst.n != PLAIN_READ_WORDS
+            || low.program.path(low.program.op(add(inst.a, READ_PATH))).n != 0
+            || low.program.op(add(inst.a, READ_PROJECTIONS)) != 0
+            || low.program.op(add(inst.a, READ_PASS)) != widen_u64(TyPass::Sink)
+        {
+            return false;
+        }
+        let bit = flow.local_bit(name);
+        if bit == 0 || (state.locals & bit) == 0 {
+            return false;
+        }
+        state.locals = state.locals ^ bit;
+        return flow.define(dest, inout state);
+    }
+    if inst.op == Op::Fip {
+        if !result || !new_box(in low, inst) {
+            return false;
+        }
+        let id = low.program.op(add(call_argument(inst.a, 0), ARGUMENT_VALUE));
+        return flow.move_value(id, inout state) && flow.define(dest, inout state);
+    }
+    if inst.op == Op::Call {
+        let count = call_arity(in low, inst);
+        if count == NO_VALUE {
+            return state.empty() && !result;
+        }
+        let mut needs_target = result || !state.empty();
+        for i in 0..count {
+            let at = call_argument(inst.a, i);
+            let id = low.program.op(add(at, ARGUMENT_VALUE));
+            if flow.slot(id) != 0 {
+                needs_target = true;
+                if low.program.op(at) != widen_u64(TyPass::Sink)
+                    || !flow.move_value(id, inout state)
+                {
+                    return false;
+                }
+            }
+        }
+        if needs_target {
+            let callee = match fn_target(in low, n32(low.program.op(inst.a))) {
+                Option::Some(f) => f,
+                Option::None => return false,
+            };
+            if !exact_owner_call(in low, inst, count, callee, in flow) {
+                return false;
+            }
+        }
+        return flow.define(dest, inout state);
+    }
+    if inst.op == Op::Data || inst.op == Op::Tuple {
+        if inst.op == Op::Data && result {
+            let ty = flow.types.try_get(dest).unwrap_or(MISSING_VALUE_TYPE);
+            if !exact_enum_constructor(in low, ty, n32(low.program.op(inst.a))) {
+                return false;
+            }
+        }
+        for at in inst.a..add(inst.a, inst.n) {
+            if low.program.tag(at) == Tag::Value {
+                let id = low.program.op(at);
+                if (flow.slot(id) != 0 && !result) || !flow.move_value(id, inout state) {
+                    return false;
+                }
+            }
+        }
+        return flow.define(dest, inout state);
+    }
+    if result
+        || inst.op == Op::Closure
+        || inst.op == Op::Handle
+        || (!state.empty()
+            && (inst.fallible != 0
+                || inst.op == Op::Exit
+                || inst.op == Op::Indirect
+                || inst.op == Op::Handle
+                || inst.op == Op::Try))
+    {
+        return false;
+    }
+    for at in inst.a..add(inst.a, inst.n) {
+        if low.program.tag(at) == Tag::Value && flow.slot(low.program.op(at)) != 0 {
+            return false;
+        }
+    }
+    true
+}
+
+fn variant_mask(count: u64) -> u64 {
+    if count == QWORD_BITS {
+        ~0
+    } else {
+        wrapping_sub(block_bit(count), 1)
+    }
+}
+
+fn match_edges(in low: L, b: BlockRow, inout flow: Flow, state: Owners) -> bool {
+    let id = low.program.op(b.ta);
+    let count = low.program.op(add(b.ta, MATCH_ARM_COUNT));
+    let mut at = add(b.ta, MATCH_FIRST_ARM);
+    let end = add(b.ta, b.tn);
+    let owned = flow.slot(id) != 0;
+    let ty = flow.types.try_get(id).unwrap_or(0);
+    let is_box = owned && box_payload(in low, ty).is_some();
+    let variants = if owned && !is_box {
+        w(product_adt(in low, ty).vn)
+    } else {
+        0
+    };
+    if (is_box && count != 1)
+        || variants > QWORD_BITS
+        || (owned && (state.values & flow.slot(id)) == 0)
+    {
+        return false;
+    }
+    let mut seen: u64 = 0;
+    for i in 0..count {
+        let row = match_arm(in low, at, end, owned && !is_box);
+        if row.target == NO_VALUE {
+            return false;
+        }
+        if is_box {
+            if take_binding(in low, ty, at, row.target).is_none() {
+                return false;
+            }
+        } else if owned {
+            let mut names = ChunkSeq::new[u32]();
+            let ordinal = match variant_owned_bindings(in low, ty, at, row.target, inout names) {
+                Option::Some(ordinal) => ordinal,
+                Option::None => return false,
+            };
+            seen = seen | block_bit(ordinal);
+        }
+        if !flow.merge(low.program.op(row.target), state) {
+            return false;
+        }
+        at = inc(row.target);
+    }
+    at == end && (!owned || is_box || seen == variant_mask(variants))
+}
+
+fn edges(in low: L, row: FnRow, b: BlockRow, inout flow: Flow, inout state: Owners) -> bool {
+    match b.term {
+        Term::Jump => {
+            let target = low.program.op(b.ta);
+            if target >= row.bc {
+                return false;
+            }
+            let next = low.program.block(add(row.b0, target));
+            if low.program.op(add(b.ta, JUMP_ARGUMENT_COUNT)) == 1 {
+                let id = low.program.op(add(b.ta, JUMP_ARGUMENT));
+                let param = block_parameter(in low, next);
+                if (flow.slot(id) != 0) != (flow.slot(param) != 0)
+                    || !flow.move_value(id, inout state)
+                    || !flow.define(param, inout state)
+                {
+                    return false;
+                }
+            }
+            flow.merge(target, state)
+        },
+        Term::Branch => {
+            flow.merge(low.program.op(add(b.ta, BRANCH_TRUE)), state)
+                && flow.merge(low.program.op(add(b.ta, BRANCH_FALSE)), state)
+        },
+        Term::Match => match_edges(in low, b, inout flow, state),
+        Term::Return => flow.move_value(low.program.op(b.ta), inout state) && state.empty(),
+        Term::Unreachable => state.empty(),
+        _ => false,
+    }
+}
+
+/// `types` is indexed by the function's Place IR value IDs from its header.
+fn exact_box_flow(in low: L, f: FnR, row: FnRow, sink types: ChunkSeq[u32]) -> bool {
+    let mut flow = Flow {
+        values: ChunkSeq::with_capacity[u64](types.len()),
+        types: types,
+        locals: ChunkSeq::new[u32](),
+        entries: ChunkSeq::with_capacity[Option[Owners]](row.bc),
+        pending: ChunkSeq::new[u64](),
+    };
+    let mut slots: u64 = 0;
+    for i in 0..flow.types.len() {
+        let owner = match flow.types.try_get(i) {
+            Option::Some(ty) => box_ownership(in low, ty) == BoxOwnership::OwnsBox,
+            Option::None => return false,
+        };
+        if owner && slots == QWORD_BITS {
+            return false;
+        }
+        flow.values.push(if owner { block_bit(slots) } else { 0 });
+        if owner {
+            slots = inc(slots);
+        }
+    }
+    let mut entry = Owners { locals: 0, values: 0 };
+    for i in 0..f.param_count {
+        let param = low.ast.param(add(f.param_start, i));
+        if box_ownership(in low, param.ty) == BoxOwnership::OwnsBox
+            && (param.pass != TyPass::Sink || !flow.bind_local(param.name, inout entry))
+        {
+            return false;
+        }
+    }
+    if slots == 0 && entry.empty() {
+        for i in 0..row.bc {
+            let b = low.program.block(add(row.b0, i));
+            for j in b.i0..add(b.i0, b.ic) {
+                if low.program.inst(j).op == Op::Fip {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+    if f.effects != low.ctx.types.empty_row || f.ext_count != 0 || row.bc == 0 {
+        return false;
+    }
+    flow.entries.resize(row.bc, Option::None);
+    if !flow.merge(0, entry) {
+        return false;
+    }
+    while let Option::Some(id) = flow.pending.pop() {
+        let b = low.program.block(add(row.b0, id));
+        let mut state = match flow.entries.try_get(id) {
+            Option::Some(Option::Some(live)) => live,
+            _ => return false,
+        };
+        for i in b.i0..add(b.i0, b.ic) {
+            let inst = low.program.inst(i);
+            if !step(in low, inst, inout flow, inout state) {
+                return false;
+            }
+        }
+        if !edges(in low, row, b, inout flow, inout state) {
+            return false;
+        }
+    }
+    true
+}
+
+const MISSING_VALUE_TYPE: u32 = 4294967295;
+const VALUE_TYPE_WORDS: u64 = 2;
+const MAX_VALUE_ID: u64 = 65536;
+
+pub fn box_function_supported(in low: L, f: FnR, row: FnRow) -> bool {
+    if !low.ctx.world.box_active {
+        return true;
+    }
+    let count_at = value_types_count_at(in low, row, f.param_count);
+    let start = inc(count_at);
+    let end = add(row.ha, row.hn);
+    let count = low.program.op(count_at);
+    if start > end || count > wrapping_sub(end, start) / VALUE_TYPE_WORDS {
+        return false;
+    }
+    let mut types = ChunkSeq::new[u32]();
+    for j in 0..count {
+        let at = add(start, wrapping_mul(j, VALUE_TYPE_WORDS));
+        let value = low.program.op(at);
+        if value >= MAX_VALUE_ID
+            || low.program.tag(at) != Tag::Value
+            || low.program.tag(inc(at)) != Tag::Type
+        {
+            return false;
+        }
+        if value >= types.len() {
+            types.resize(inc(value), MISSING_VALUE_TYPE);
+        }
+        let _ = types.try_set(value, n32(low.program.op(inc(at))));
+    }
+    exact_box_flow(in low, f, row, sink types)
+}
+
+pub fn box_entry_supported(in low: L, f: FnR) -> bool {
+    if !low.ctx.world.box_active {
+        return true;
+    }
+    if box_ownership(in low, f.result) == BoxOwnership::OwnsBox {
+        return false;
+    }
+    for i in 0..f.param_count {
+        let param = low.ast.param(add(f.param_start, i));
+        if box_ownership(in low, param.ty) == BoxOwnership::OwnsBox {
+            return false;
+        }
+    }
+    true
+}
+
+fn exact_owner_call(in low: L, inst: InstRow, count: u64, callee: FnR, in flow: Flow) -> bool {
+    if count != callee.param_count {
+        return false;
+    }
+    let dest = w(inst.dest);
+    if (flow.slot(dest) != 0 || box_ownership(in low, callee.result) == BoxOwnership::OwnsBox)
+        && flow.types.try_get(dest) != Option::Some(callee.result)
+    {
+        return false;
+    }
+    for i in 0..count {
+        let at = call_argument(inst.a, i);
+        let value = low.program.op(add(at, ARGUMENT_VALUE));
+        let formal = low.ast.param(add(callee.param_start, i));
+        if flow.slot(value) != 0 || box_ownership(in low, formal.ty) == BoxOwnership::OwnsBox {
+            if formal.pass != TyPass::Sink || flow.types.try_get(value) != Option::Some(formal.ty) {
+                return false;
+            }
+        }
+    }
+    true
+}

@@ -67,8 +67,8 @@ mod native {
         RedactionPolicy,
     };
     use vesper_fiber_abi::evidence::{EvidenceRegistry, EvidenceVector};
-    use vesper_fiber_abi::prototype::{self, JitPrototype, OptLevel};
     use vesper_fiber_abi::{FiberConfig, ImageError, Resumption};
+    use vesper_fiber_codegen::prototype::{self, JitPrototype, OptLevel};
 
     /// Fixed-address tests free a reservation and then map the same range
     /// again; serialize them so another test's mapping cannot take it in

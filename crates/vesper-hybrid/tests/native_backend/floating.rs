@@ -12,7 +12,7 @@ use cranelift_codegen::{
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
 use cranelift_module::Module;
 use vesper::native::machine::x86_64_block_words;
-use vesper_native_link::module::Jit;
+use vesper_cranelift_sys::host_jit::Jit;
 
 fn module() -> Jit {
     let isa = cranelift_native::builder()

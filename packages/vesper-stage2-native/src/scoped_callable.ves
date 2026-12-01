@@ -1,0 +1,325 @@
+//! A finite selector can return a thin code pointer for the current handlers.
+//! The environment and failure record are borrowed at the indirect call.
+use @vesper/check-data::types::{EffNode, TyKind, TyMode, TyPass};
+use @vesper/check-data::util::{add, inc, n32, u32_at, w};
+use @vesper/hybrid-native-backend::scalar::{NO_VALUE};
+use @vesper/place-ir::{BlockRow, InstRow, Op, Pat, Tag, Term};
+use @vesper/place-ir-lower::ast::{FnR, X_CLOSURE};
+use @vesper/place-ir-lower::lower::{L};
+use self::abi::{ScalarKind, is_integer, scalar_kind};
+use self::call_graph::{
+    ArithmeticFault, CallGraph, FailExit, TailOperation, arithmetic_error, block_parameter,
+    function_item_shape, lifted_function, needs_environment, FAIL_EFFECT, BRANCH_FALSE, BRANCH_TRUE,
+    JUMP_ARGUMENT, JUMP_ARGUMENT_COUNT
+};
+use self::closure::{CLOSURE_ALIAS_COUNT, CLOSURE_FIRST_ALIAS, CLOSURE_PREFIX, ALIAS_WORDS};
+use self::consttime::{closure_consttime};
+use self::native::{ASCII_ZERO, DECIMAL_BASE, BIND_NAME, BIND_PATTERN, Function};
+
+const SELECTOR_BLOCKS: u64 = 4;
+const BOTH_EFFECTS: u32 = 2;
+const LATENT_CLOSURE_LABEL: Str = "$latent:c";
+const UNLABELED_EFFECT_SEPARATOR: Str = "::";
+
+pub copy struct ScopedCallable {
+    fail: FailExit,
+    operation: TailOperation,
+}
+
+fn has_scoped_operand(in low: L, start: u64, words: u64, in m: Function) -> bool {
+    for at in start..add(start, words) {
+        if low.program.tag(at) == Tag::Value
+            && m.scoped_functions.try_get(add(m.arguments, low.program.op(at))).unwrap_or(false)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn usable_here(in low: L, inst: InstRow, in m: Function) -> bool {
+    if !m.scoped_active {
+        return true;
+    }
+    if inst.op == Op::Handle || inst.op == Op::Closure {
+        return false;
+    }
+    if !has_scoped_operand(in low, inst.a, inst.n, in m) {
+        return true;
+    }
+    if inst.op == Op::Call {
+        let name = n32(low.program.op(inst.a));
+        if let Option::Some(op) = m.operation {
+            if op.qualified == name {
+                return false;
+            }
+        }
+        return low.ast.fn_index(name) < low.ast.fns.len();
+    }
+    if inst.op == Op::Indirect || inst.op == Op::Read {
+        return true;
+    }
+    let pattern = low.program.op(add(inst.a, BIND_PATTERN));
+    inst.op == Op::Bind
+        && (pattern == Pat::Wild
+            || (pattern == Pat::Bind
+                && m.mutable_offset(n32(low.program.op(add(inst.a, BIND_NAME)))) == NO_VALUE))
+}
+
+pub fn stays_in_scope(in low: L, b: BlockRow, in m: Function) -> bool {
+    !m.scoped_active || !has_scoped_operand(in low, b.ta, b.tn, in m)
+}
+
+pub fn caller_scope(
+    handler: Option[FailExit],
+    operation: Option[TailOperation]
+) -> Option[ScopedCallable] {
+    if let Option::Some(fail) = handler {
+        if let Option::Some(op) = operation {
+            if !needs_environment(fail)
+                && fail.propagating
+                && fail.fault == ArithmeticFault::Overflow
+                && fail.label == 0
+                && fail.outer.is_none()
+                && fail.forwarded_fault == ArithmeticFault::None
+                && !fail.return_uses_parent
+                && op.forwarded_clause == NO_VALUE
+            {
+                return Option::Some(ScopedCallable { fail: fail, operation: op });
+            }
+        }
+    }
+    Option::None
+}
+
+pub fn scope_accepts(in low: L, ty: u32, scope: Option[ScopedCallable]) -> bool {
+    match scope {
+        Option::Some(active) => callable_shape(in low, ty, active),
+        Option::None => false,
+    }
+}
+
+pub fn selector_scope(
+    in low: L,
+    f: FnR,
+    scope: Option[ScopedCallable],
+    in graph: CallGraph
+) -> Option[ScopedCallable] {
+    if let Option::Some(active) = scope {
+        if selects_scoped_closure(in low, f, active, in graph) {
+            return scope;
+        }
+    }
+    Option::None
+}
+
+pub fn same_scope(left: ScopedCallable, right: ScopedCallable) -> bool {
+    left.fail.normal == right.fail.normal
+        && left.fail.raised == right.fail.raised
+        && left.fail.label == right.fail.label
+        && left.fail.error_ty == right.fail.error_ty
+        && left.fail.forwarded_fault == right.fail.forwarded_fault
+        && left.operation.clause == right.operation.clause
+}
+
+pub fn unlabelled_effect(in low: L, effect: EffNode) -> bool {
+    if effect.label == 0 {
+        return true;
+    }
+    let label = wrapping_sub(effect.label, 1);
+    let prefix = LATENT_CLOSURE_LABEL.as_bytes();
+    if !low.ctx.names.has_prefix(label, in prefix) {
+        return false;
+    }
+    let size = low.ctx.names.size(label);
+    let mut index = prefix.len();
+    while index < size {
+        let byte = low.ctx.names.byte(label, index);
+        if widen_u64(wrapping_sub(byte, ASCII_ZERO)) >= DECIMAL_BASE {
+            break;
+        }
+        index = inc(index);
+    }
+    if index == prefix.len() {
+        return false;
+    }
+    let separator = UNLABELED_EFFECT_SEPARATOR.as_bytes();
+    let suffix = add(index, separator.len());
+    let effect_size = low.ctx.names.size(effect.name);
+    if add(suffix, effect_size) != size {
+        return false;
+    }
+    for i in 0..separator.len() {
+        if low.ctx.names.byte(label, add(index, i)) != separator.try_get(i).unwrap_or(0) {
+            return false;
+        }
+    }
+    for i in 0..effect_size {
+        if low.ctx.names.byte(label, add(suffix, i)) != low.ctx.names.byte(effect.name, i) {
+            return false;
+        }
+    }
+    true
+}
+
+fn effect_shape(in low: L, effects: u32, scope: ScopedCallable) -> bool {
+    let row = low.ctx.types.row(effects);
+    if row.tail != 0 || row.n != BOTH_EFFECTS {
+        return false;
+    }
+    let mut failure = false;
+    let mut operation = false;
+    for i in 0..w(row.n) {
+        let entry = low.ctx.types.effect_at(add(w(row.a), i));
+        if !unlabelled_effect(in low, entry) {
+            return false;
+        }
+        if !operation && entry.name == scope.operation.effect && entry.n == 0 {
+            operation = true;
+        } else if !failure
+            && entry.n == 1
+            && low.ctx.names.spells(entry.name, in FAIL_EFFECT.as_bytes())
+        {
+            let ty = u32_at(in low.ctx.types.items, w(entry.a));
+            let (fault, _) = arithmetic_error(in low, ty);
+            if fault != ArithmeticFault::Overflow || ty != scope.fail.error_ty {
+                return false;
+            }
+            failure = true;
+        } else {
+            return false;
+        }
+    }
+    failure && operation
+}
+
+pub fn callable_shape(in low: L, ty: u32, scope: ScopedCallable) -> bool {
+    let node = low.ctx.types.node(ty);
+    if node.kind != TyKind::Fn
+        || node.mode != TyMode::Copy
+        || !effect_shape(in low, node.r2, scope)
+        || !is_integer(scalar_kind(in low, node.r))
+        || scalar_kind(in low, node.r) != scope.fail.result_kind
+    {
+        return false;
+    }
+    for i in 0..w(node.n) {
+        if low.ctx.types.param_pass(ty, i) == TyPass::Inout
+            || !is_integer(scalar_kind(in low, low.ctx.types.arg(ty, i)))
+        {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn scoped_closure(in low: L, inst: InstRow, declared_type: u32, scope: ScopedCallable) -> u64 {
+    if inst.op != Op::Closure || inst.fallible != 0 || !callable_shape(in low, inst.ty, scope) {
+        return NO_VALUE;
+    }
+    let aliases = low.program.op(add(inst.a, CLOSURE_ALIAS_COUNT));
+    let moves = add(CLOSURE_FIRST_ALIAS, wrapping_mul(aliases, ALIAS_WORDS));
+    if inst.n != inc(moves) || low.program.op(add(inst.a, moves)) != 0 {
+        return NO_VALUE;
+    }
+    let pool = low.program.op(inst.a);
+    for i in 0..low.ast.exs.len() {
+        let expr = low.ast.ex(i);
+        if expr.kind != X_CLOSURE || expr.a != pool {
+            continue;
+        }
+        if closure_consttime(in low, expr) {
+            return NO_VALUE;
+        }
+        let index = lifted_function(in low, expr.c, in CLOSURE_PREFIX);
+        if index == NO_VALUE {
+            return NO_VALUE;
+        }
+        let f = low.ast.function(index);
+        return if f.param_count == expr.n
+            && f.ext_count == 0
+            && function_item_shape(in low, f, inst.ty)
+            && function_item_shape(in low, f, declared_type)
+            && effect_shape(in low, f.effects, scope)
+        {
+            index
+        } else {
+            NO_VALUE
+        };
+    }
+    NO_VALUE
+}
+
+fn choice(in low: L, block: BlockRow, expected: u32, scope: ScopedCallable) -> u64 {
+    if block.ic != 1
+        || block.term != Term::Jump
+        || low.program.op(add(block.ta, JUMP_ARGUMENT_COUNT)) != 1
+    {
+        return NO_VALUE;
+    }
+    let closure = low.program.inst(block.i0);
+    if scoped_closure(in low, closure, expected, scope) == NO_VALUE
+        || low.program.op(add(block.ta, JUMP_ARGUMENT)) != w(closure.dest)
+    {
+        return NO_VALUE;
+    }
+    low.program.op(block.ta)
+}
+
+pub fn selects_scoped_closure(
+    in low: L,
+    f: FnR,
+    scope: ScopedCallable,
+    in graph: CallGraph
+) -> bool {
+    if !f.has_body
+        || f.generic_count != 0
+        || f.ext_count != 0
+        || f.effects != low.ctx.types.empty_row
+        || !callable_shape(in low, f.result, scope)
+    {
+        return false;
+    }
+    for i in 0..f.param_count {
+        let param = low.ast.param(add(f.param_start, i));
+        if param.pass == TyPass::Inout
+            || param.proj_count != 0
+            || !is_integer(scalar_kind(in low, param.ty))
+        {
+            return false;
+        }
+    }
+    let index = u32_at(in graph.rows, w(f.name));
+    if index == 0 {
+        return false;
+    }
+    let row = low.program.function(wrapping_sub(w(index), 1));
+    if row.bc != SELECTOR_BLOCKS {
+        return false;
+    }
+    let start = low.program.block(row.b0);
+    if start.term != Term::Branch {
+        return false;
+    }
+    for i in start.i0..add(start.i0, start.ic) {
+        let op = low.program.inst(i).op;
+        if op != Op::Const && op != Op::Read && op != Op::Binary {
+            return false;
+        }
+    }
+    let left = low.program.op(add(start.ta, BRANCH_TRUE));
+    let right = low.program.op(add(start.ta, BRANCH_FALSE));
+    if left == 0 || right == 0 || left == right || left >= row.bc || right >= row.bc {
+        return false;
+    }
+    let a = choice(in low, low.program.block(add(row.b0, left)), f.result, scope);
+    let b = choice(in low, low.program.block(add(row.b0, right)), f.result, scope);
+    if a != b || a == 0 || a == left || a == right || a >= row.bc {
+        return false;
+    }
+    let join = low.program.block(add(row.b0, a));
+    join.ic == 0
+        && join.term == Term::Return
+        && join.tn == 1
+        && low.program.op(join.ta) == block_parameter(in low, join)
+}

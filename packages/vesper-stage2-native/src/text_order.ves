@@ -1,0 +1,189 @@
+//! Private content comparison for borrowed UTF-8 descriptors.
+use @vesper/check-data::types::{TyPass};
+use @vesper/check-data::util::{add, n32};
+use @vesper/hybrid-native-backend::aarch64::{encode_target as encode_aarch64};
+use @vesper/hybrid-native-backend::coff::{CoffUnwind};
+use @vesper/hybrid-native-backend::elf::{TextObject};
+use @vesper/hybrid-native-backend::scalar::{
+    ADD, AND, BLOCK_LABEL, BLOCK_RETURN, BRANCH_BLOCK, COMPARE, CONSTANT, EQUAL, JUMP_LABEL, LOAD,
+    NO_VALUE, STACK_LOAD, STACK_SLOT, STACK_STORE_QWORD, SUB, UNSIGNED_LESS, WINDOWS_ABI,
+    encode_block, encode_windows_function
+};
+use @vesper/hybrid-native-backend::x86_64::{BYTE_BITS, QWORD_BITS};
+use @vesper/place-ir::{InstRow, Op};
+use @vesper/place-ir-lower::lower::{L};
+use self::abi::{ScalarKind};
+use self::borrowed_bytes::{SEQUENCE_DATA, STRING_LENGTH, append_record};
+use self::call_abi::{CallArguments};
+use self::call_graph::{CallGraph};
+use self::integer_bounds::{integer_comparison};
+use self::native::{
+    BINARY_LHS, BINARY_RHS, BINARY_WORDS, Function, HOME_BYTES, HOME_SLOT, NativeTarget
+};
+
+pub fn text_comparison_operand(in low: L, inst: InstRow, operand: u64) -> bool {
+    inst.op == Op::Binary
+        && inst.n == BINARY_WORDS
+        && (operand == add(inst.a, BINARY_LHS) || operand == add(inst.a, BINARY_RHS))
+        && integer_comparison(in low, n32(low.program.op(inst.a)), ScalarKind::I64) != NO_VALUE
+}
+
+pub fn text_value_kind(kind: u8) -> bool {
+    kind == ScalarKind::TextView || kind == ScalarKind::LocalString
+}
+
+pub fn borrowed_text_argument(kind: u8, target: u8, pass: u8, indirect: bool) -> bool {
+    !indirect
+        && pass == TyPass::In
+        && kind == ScalarKind::LocalString
+        && target == ScalarKind::TextView
+}
+
+const TEXT_ORDER_NAME: Str = "$vesper$str_order";
+const PARAMETERS: u64 = 2;
+const LEFT: u64 = 0;
+const RIGHT: u64 = 1;
+const SCALAR_RETURN: u64 = 1;
+const ENTRY: u64 = 0;
+const TEST: u64 = 1;
+const BYTE_PAIR: u64 = 2;
+const PREFIX: u64 = 3;
+const MISMATCH: u64 = 4;
+const LEFT_LEN_CELL: u64 = 0;
+const RIGHT_LEN_CELL: u64 = LEFT_LEN_CELL + HOME_BYTES;
+const LEFT_DATA_CELL: u64 = RIGHT_LEN_CELL + HOME_BYTES;
+const RIGHT_DATA_CELL: u64 = LEFT_DATA_CELL + HOME_BYTES;
+const INDEX_CELL: u64 = RIGHT_DATA_CELL + HOME_BYTES;
+const DIFFERENCE_CELL: u64 = INDEX_CELL + HOME_BYTES;
+const FRAME_BYTES: u64 = DIFFERENCE_CELL + HOME_BYTES;
+
+fn record(inout words: ChunkSeq[u64], op: u64, a: u64, b: u64, extra: u64) -> u64 {
+    append_record(inout words, PARAMETERS, op, a, b, extra)
+}
+
+fn store(inout words: ChunkSeq[u64], offset: u64, value: u64) {
+    let _ = record(inout words, STACK_STORE_QWORD, value, HOME_SLOT, offset);
+}
+
+fn load(inout words: ChunkSeq[u64], offset: u64) -> u64 {
+    record(inout words, STACK_LOAD, HOME_SLOT, offset, QWORD_BITS)
+}
+
+fn block(inout words: ChunkSeq[u64], label: u64) {
+    let _ = record(inout words, BLOCK_LABEL, label, 0, SCALAR_RETURN);
+}
+
+fn branch(inout words: ChunkSeq[u64], condition: u64, taken: u64, otherwise: u64) {
+    let _ = record(inout words, BRANCH_BLOCK, condition, otherwise, 0);
+    let _ = record(inout words, JUMP_LABEL, taken, 0, 0);
+}
+
+// The test block bounds both loads by checking the cursor against each
+// length. The helpers compare unsigned bytes, or lengths for equal prefixes.
+fn text_order_words(windows: bool) -> ChunkSeq[u64] {
+    let mut words = ChunkSeq::new[u64]();
+    words.push(PARAMETERS | (if windows { WINDOWS_ABI } else { 0 }));
+    words.push(NO_VALUE);
+    let _ = record(inout words, STACK_SLOT, FRAME_BYTES, HOME_BYTES, 0);
+    let _ = record(inout words, BLOCK_LABEL, ENTRY, HOME_SLOT + 1, SCALAR_RETURN);
+    let left_len = record(inout words, LOAD, LEFT, STRING_LENGTH, QWORD_BITS);
+    let right_len = record(inout words, LOAD, RIGHT, STRING_LENGTH, QWORD_BITS);
+    let left_data = record(inout words, LOAD, LEFT, SEQUENCE_DATA, QWORD_BITS);
+    let right_data = record(inout words, LOAD, RIGHT, SEQUENCE_DATA, QWORD_BITS);
+    let zero = record(inout words, CONSTANT, 0, 0, 0);
+    store(inout words, LEFT_LEN_CELL, left_len);
+    store(inout words, RIGHT_LEN_CELL, right_len);
+    store(inout words, LEFT_DATA_CELL, left_data);
+    store(inout words, RIGHT_DATA_CELL, right_data);
+    store(inout words, INDEX_CELL, zero);
+    let _ = record(inout words, JUMP_LABEL, TEST, 0, 0);
+
+    block(inout words, TEST);
+    let index = load(inout words, INDEX_CELL);
+    let left_len = load(inout words, LEFT_LEN_CELL);
+    let right_len = load(inout words, RIGHT_LEN_CELL);
+    let left_ok = record(inout words, COMPARE, index, left_len, UNSIGNED_LESS);
+    let right_ok = record(inout words, COMPARE, index, right_len, UNSIGNED_LESS);
+    let both = record(inout words, AND, left_ok, right_ok, QWORD_BITS);
+    branch(inout words, both, BYTE_PAIR, PREFIX);
+
+    block(inout words, BYTE_PAIR);
+    let index = load(inout words, INDEX_CELL);
+    let left_data = load(inout words, LEFT_DATA_CELL);
+    let right_data = load(inout words, RIGHT_DATA_CELL);
+    let left_at = record(inout words, ADD, left_data, index, QWORD_BITS);
+    let right_at = record(inout words, ADD, right_data, index, QWORD_BITS);
+    let left = record(inout words, LOAD, left_at, 0, BYTE_BITS);
+    let right = record(inout words, LOAD, right_at, 0, BYTE_BITS);
+    let difference = record(inout words, SUB, left, right, QWORD_BITS);
+    let same = record(inout words, COMPARE, left, right, EQUAL);
+    let one = record(inout words, CONSTANT, 1, 0, 0);
+    let next = record(inout words, ADD, index, one, QWORD_BITS);
+    store(inout words, INDEX_CELL, next);
+    store(inout words, DIFFERENCE_CELL, difference);
+    branch(inout words, same, TEST, MISMATCH);
+
+    block(inout words, PREFIX);
+    let left_len = load(inout words, LEFT_LEN_CELL);
+    let right_len = load(inout words, RIGHT_LEN_CELL);
+    let shorter = record(inout words, COMPARE, left_len, right_len, UNSIGNED_LESS);
+    let longer = record(inout words, COMPARE, right_len, left_len, UNSIGNED_LESS);
+    let order = record(inout words, SUB, longer, shorter, QWORD_BITS);
+    let _ = record(inout words, BLOCK_RETURN, order, 0, 0);
+
+    block(inout words, MISMATCH);
+    let order = load(inout words, DIFFERENCE_CELL);
+    let _ = record(inout words, BLOCK_RETURN, order, 0, 0);
+    words
+}
+
+pub fn lower_text_order(
+    lhs: u64,
+    rhs: u64,
+    compare: u64,
+    inout m: Function,
+    inout graph: CallGraph
+) -> u64 {
+    if lhs == NO_VALUE || rhs == NO_VALUE || compare == NO_VALUE {
+        return NO_VALUE;
+    }
+    let mut arguments = CallArguments::new();
+    arguments.push(lhs, 0, inout m);
+    arguments.push(rhs, 0, inout m);
+    let result = arguments.call(graph.discover_text_order(), ScalarKind::I64, false, inout m);
+    let zero = m.record(CONSTANT, 0, 0, 0);
+    m.record(COMPARE, result, zero, compare)
+}
+
+pub fn emit_text_order(
+    target: u8,
+    symbol: u64,
+    inout object: TextObject,
+    inout coff: CoffUnwind
+) -> bool {
+    let windows = target == NativeTarget::WinCoff;
+    let darwin = target == NativeTarget::ArmMachO;
+    let arm = darwin || target == NativeTarget::ArmElf;
+    let words = text_order_words(windows);
+    let mut calls = ChunkSeq::new[u64]();
+    let mut unwind = ChunkSeq::new[u8]();
+    let code = if windows {
+        encode_windows_function(in words.as_slice(), inout calls, inout unwind)
+    } else if arm {
+        encode_aarch64(in words.as_slice(), true, darwin, inout calls)
+    } else {
+        encode_block(in words.as_slice(), true, inout calls)
+    };
+    if !object.add_function(
+        in code.as_slice(),
+        in TEXT_ORDER_NAME.as_bytes(),
+        in calls.as_slice(),
+        false
+    ) {
+        return false;
+    }
+    if unwind.len() != 0 {
+        coff.add(symbol, code.len(), in unwind.as_slice());
+    }
+    true
+}

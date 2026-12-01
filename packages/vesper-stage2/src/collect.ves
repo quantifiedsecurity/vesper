@@ -47,9 +47,11 @@ const ITEM_CONFORMANCE: u8 = 6;
 // The mode bound of a stub's `Self` parameter.
 const SELF_BOUND: u8 = 0;
 use @vesper/check-data::world::{
-    Adt, EffectRow, Field, Generic, Known, Variant, World, known_new, set_by_symbol, world_new
+    Adt, AtomicBuiltin, AtomicTarget, BorrowedTextTarget, EffectRow, Field, Generic, Known, Variant,
+    World, known_new, set_by_symbol, world_new
 };
 use @vesper/check-collect::boxes::{needs_box};
+use @vesper/check-collect::prelude::{PARALLEL_FOR};
 use @vesper/check-collect::regions::{needs_region};
 use @vesper/check-names-packages::{AssembledModule};
 use @vesper/preludes::{regions_source};
@@ -142,6 +144,131 @@ pub struct CollectedProgram {
     alias_error: bool,
     // The instances of the second pass, inactive in the first.
     mono: MonoPlan,
+}
+
+fn prelude_function(in program: CollectedProgram, module: u32, in name: Str) -> Option[FnInfo] {
+    let symbol = program.names.lookup(in name.as_bytes());
+    if symbol == NONE32 {
+        return Option::None;
+    }
+    let mut declaration = Option::None;
+    for i in 0..program.fns.len() {
+        if let Option::Some(f) = program.fns.try_get(i) {
+            if f.name == symbol {
+                if f.mod_idx != module || f.gn != 0 || declaration.is_some() {
+                    return Option::None;
+                }
+                declaration = Option::Some(f);
+            }
+        }
+    }
+    declaration
+}
+
+fn view_signature(in program: CollectedProgram, method: FnInfo, target: FnInfo) -> bool {
+    if method.result != target.result
+        || method.effects != target.effects
+        || method.pn != target.pn
+        || method.pn == 0
+    {
+        return false;
+    }
+    for i in 0..w(method.pn) {
+        let left = match program.params.try_get(wrapping_add(w(method.pa), i)) {
+            Option::Some(param) => param,
+            Option::None => return false,
+        };
+        let right = match program.params.try_get(wrapping_add(w(target.pa), i)) {
+            Option::Some(param) => param,
+            Option::None => return false,
+        };
+        if i == 0 {
+            if left.pass != PASS_IN
+                || right.pass != PASS_IN
+                || program.types.name(left.ty) != program.world.k.string
+                || program.types.name(right.ty) != program.world.k.str_
+            {
+                return false;
+            }
+        } else if left.pass != right.pass || left.ty != right.ty {
+            return false;
+        }
+    }
+    true
+}
+
+fn record_text_view(
+    inout program: CollectedProgram,
+    module: u32,
+    in method_name: Str,
+    in target_name: Str
+) {
+    let method = match prelude_function(in program, module, in method_name) {
+        Option::Some(method) => method,
+        Option::None => return,
+    };
+    let target = match prelude_function(in program, module, in target_name) {
+        Option::Some(target) => target,
+        Option::None => return,
+    };
+    if view_signature(in program, method, target) {
+        program
+            .world
+            .borrowed_text_targets
+            .push(BorrowedTextTarget { method: method.name, target: target.name });
+    }
+}
+
+// These canonical String methods only borrow their receiver as Str and delegate.
+fn record_text_views(inout program: CollectedProgram, module: u32) {
+    record_text_view(inout program, module, "String::is_char_boundary", "Str::is_char_boundary");
+    record_text_view(inout program, module, "String::next_char", "Str::next_char");
+    record_text_view(inout program, module, "String::char_at", "Str::char_at");
+    record_text_view(inout program, module, "String::char_count", "Str::char_count");
+    record_text_view(inout program, module, "String::concat", "Str::concat");
+}
+
+// The synthetic module is identified by the loader's file record. Resolve
+// monomorphized definitions to the declarations that supplied their bodies.
+pub fn record_native_prelude(inout program: CollectedProgram, prelude: Option[u32]) {
+    self::utf8_validation_prelude::record_utf8(inout program, prelude);
+    let module = match prelude {
+        Option::Some(module) => module,
+        Option::None => return,
+    };
+    record_text_views(inout program, module);
+    for i in 0..program.fns.len() {
+        if let Option::Some(f) = program.fns.try_get(i) {
+            if f.mod_idx != module {
+                continue;
+            }
+            let name = if f.inst == 0 {
+                f.name
+            } else {
+                inst_at(in program.mono, w(wrapping_sub(f.inst, 1))).origin
+            };
+            if program.names.spells(name, in PARALLEL_FOR.as_bytes()) {
+                program.world.worker_functions.push(f.name);
+            } else {
+                let atomic = if program.names.spells(name, in "Atomic::new".as_bytes()) {
+                    program.world.atomic_type = program.types.name(f.result);
+                    AtomicBuiltin::New
+                } else if program.names.spells(name, in "Atomic::load".as_bytes()) {
+                    AtomicBuiltin::Load
+                } else if program.names.spells(name, in "Atomic::fetch_add".as_bytes()) {
+                    AtomicBuiltin::FetchAdd
+                } else {
+                    AtomicBuiltin::None
+                };
+                if atomic != AtomicBuiltin::None {
+                    program
+                        .world
+                        .atomic_targets
+                        .push(AtomicTarget { function: f.name, operation: atomic });
+                }
+            }
+        }
+    }
 }
 
 fn mod_asts_mention(in mods: ChunkSeq[AssembledModule], in name: Str) -> bool {

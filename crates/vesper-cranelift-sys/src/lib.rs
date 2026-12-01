@@ -49,6 +49,10 @@ pub use {cranelift_native, vesper_native_link};
 pub mod clif_outline;
 pub mod clif_words;
 pub mod extras;
+#[cfg(all(not(target_family = "wasm"), feature = "fiber-codegen"))]
+pub mod fiber_codegen;
+#[cfg(not(target_family = "wasm"))]
+pub mod host_jit;
 pub mod lend;
 pub mod seam;
 pub mod seq_extras;
@@ -81,14 +85,14 @@ use cranelift_codegen::{Context, settings, settings::Configurable};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Switch, Variable};
 use cranelift_module::{DataDescription, DataId, FuncId, Module as _};
 use cranelift_object::{ObjectBuilder, ObjectModule};
+#[cfg(not(target_family = "wasm"))]
+use host_jit::Jit;
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
-#[cfg(not(target_family = "wasm"))]
-use vesper_native_link::module::Jit;
 
 /// The result of a failed call that returns an entity number.
 pub const INVALID: u32 = u32::MAX;

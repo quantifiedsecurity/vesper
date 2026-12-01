@@ -1,9 +1,20 @@
 //! ABI classification and ownership requirements for native values.
-use @vesper/check-data::types::{TyKind, TyMode, default_integer_name};
-use @vesper/check-data::util::{add, n32, w};
+use @vesper/hybrid-native-backend::scalar::{
+    COMPARE, COMPARE_BYTE, COMPARE_DWORD, COMPARE_WORD, DISP32_MASK, MAX_ARGUMENTS, NO_VALUE
+};
+use @vesper/place-ir-lower::ast::{FnR};
+use @vesper/check-data::types::{TyKind, TyMode, TyPass, default_integer_name};
+use @vesper/check-data::util::{add, inc, n32, w};
 use @vesper/check-data::world::{Adt, Variant};
 use @vesper/hybrid-native-backend::x86_64::{BYTE_BITS, WORD_BITS, DWORD_BITS, QWORD_BITS};
 use @vesper/place-ir-lower::lower::{L};
+use self::region::{REGION_BOX_TYPE_ARGUMENTS, REGION_WATERMARK_TYPE_ARGUMENTS};
+use self::owned_box::{box_payload};
+use self::string_scope::{owned_string};
+use self::sequence_append::{append_function};
+use self::sequence_drain::{drain_function};
+use self::sequence_option::{word_row_tags};
+use self::string_transfer::{owned_string_signature};
 
 pub enum ScalarKind: _ {
     Unsupported = 0,
@@ -25,11 +36,53 @@ pub enum ScalarKind: _ {
     Struct = 16,
     Enum = 17,
     Function = 18,
+    U128 = 19,
+    I128 = 20,
+    WordSequence = 21,
+    WordSlice = 22,
+    FixedSequence = 23,
+    TextView = 24,
+    ByteSlice = 25,
+    OwnedBox = 26,
+    AtomicWord = 27,
+    WorkerJob = 28,
+    LocalString = 29,
+}
+
+pub fn is_private_sequence(kind: u8) -> bool {
+    is_stack_sequence(kind) || kind == ScalarKind::WordSlice
+}
+
+pub fn is_borrowed_bytes(kind: u8) -> bool {
+    kind == ScalarKind::TextView || kind == ScalarKind::ByteSlice
+}
+
+pub fn is_stack_sequence(kind: u8) -> bool {
+    kind == ScalarKind::WordSequence || kind == ScalarKind::FixedSequence
+}
+
+pub fn comparison_operation(kind: u8) -> u64 {
+    match abi_width(kind) {
+        BYTE_BITS => if kind == ScalarKind::Bool {
+            COMPARE
+        } else {
+            COMPARE_BYTE
+        },
+        WORD_BITS => COMPARE_WORD,
+        DWORD_BITS => COMPARE_DWORD,
+        _ => COMPARE,
+    }
 }
 
 pub fn is_integer(kind: u8) -> bool {
     kind != ScalarKind::Bool
         && kind != ScalarKind::Function
+        && kind != ScalarKind::OwnedBox
+        && kind != ScalarKind::LocalString
+        && kind != ScalarKind::AtomicWord
+        && kind != ScalarKind::WorkerJob
+        && !is_private_sequence(kind)
+        && !is_borrowed_bytes(kind)
         && !is_float(kind)
         && abi_width(kind) != 0
 }
@@ -38,12 +91,28 @@ pub fn is_float(kind: u8) -> bool {
     kind == ScalarKind::F32 || kind == ScalarKind::F64
 }
 
+pub fn conversion_spells(in low: L, op: u32, target: u32, in prefix: Slice[u8]) -> bool {
+    let count = low.ctx.names.size(target);
+    if low.ctx.names.size(op) != add(prefix.len(), count)
+        || !low.ctx.names.has_prefix(op, in prefix)
+    {
+        return false;
+    }
+    for i in 0..count {
+        if low.ctx.names.byte(op, add(prefix.len(), i)) != low.ctx.names.byte(target, i) {
+            return false;
+        }
+    }
+    true
+}
+
 pub fn is_signed(kind: u8) -> bool {
     kind == ScalarKind::I8
         || kind == ScalarKind::I16
         || kind == ScalarKind::I32
         || kind == ScalarKind::I64
         || kind == ScalarKind::Isize
+        || kind == ScalarKind::I128
 }
 
 pub fn abi_width(kind: u8) -> u64 {
@@ -52,13 +121,19 @@ pub fn abi_width(kind: u8) -> u64 {
         ScalarKind::U16 | ScalarKind::I16 => WORD_BITS,
         ScalarKind::U32 | ScalarKind::I32 | ScalarKind::F32 => DWORD_BITS,
         ScalarKind::U64 | ScalarKind::I64 | ScalarKind::Usize | ScalarKind::Isize | ScalarKind::F64
-        | ScalarKind::Function =>
+        | ScalarKind::Function | ScalarKind::WordSequence | ScalarKind::WordSlice
+        | ScalarKind::FixedSequence | ScalarKind::TextView | ScalarKind::ByteSlice
+        | ScalarKind::OwnedBox | ScalarKind::AtomicWord | ScalarKind::WorkerJob
+        | ScalarKind::LocalString =>
             QWORD_BITS,
         _ => 0,
     }
 }
 
 pub fn scalar_kind(in low: L, ty: u32) -> u8 {
+    if owned_string(in low, ty) {
+        return ScalarKind::LocalString;
+    }
     if ty == low.ctx.types.unit {
         return ScalarKind::Unit;
     }
@@ -79,6 +154,47 @@ pub fn scalar_kind(in low: L, ty: u32) -> u8 {
     if node.kind != TyKind::Named {
         return ScalarKind::Unsupported;
     }
+    if named_word_container(in low, ty, node.name) && low.ctx.world.is_atomic_type(node.name) {
+        return ScalarKind::AtomicWord;
+    }
+    if (node.name == low.ctx.world.k.region_box && node.n == REGION_BOX_TYPE_ARGUMENTS)
+        || (node.name == low.ctx.world.k.watermark && node.n == REGION_WATERMARK_TYPE_ARGUMENTS)
+    {
+        return ScalarKind::U64;
+    }
+    if box_payload(in low, ty).is_some() {
+        return ScalarKind::OwnedBox;
+    }
+    if node.name == low.ctx.world.k.chunk_seq && node.n == 1 {
+        let element = low.ctx.types.arg(ty, 0);
+        let name = low.ctx.types.name(element);
+        if name == low.ctx.world.k.u64_ {
+            return ScalarKind::WordSequence;
+        }
+        let record = product_adt(in low, element);
+        if name == low.ctx.world.k.u8_
+            || nested_word_sequence(in low, ty)
+            || (!record.is_enum && record.vn == 1 && record.mode == TyMode::Copy)
+            || (record.mode == TyMode::Linear && plain_owned_record(in low, element, record))
+        {
+            return ScalarKind::FixedSequence;
+        }
+    }
+    if node.name == low.ctx.world.k.slice
+        && node.n == 1
+        && low.ctx.types.name(low.ctx.types.arg(ty, 0)) == low.ctx.world.k.u64_
+    {
+        return ScalarKind::WordSlice;
+    }
+    if node.name == low.ctx.world.k.str_ && node.n == 0 {
+        return ScalarKind::TextView;
+    }
+    if node.name == low.ctx.world.k.slice
+        && node.n == 1
+        && low.ctx.types.name(low.ctx.types.arg(ty, 0)) == low.ctx.world.k.u8_
+    {
+        return ScalarKind::ByteSlice;
+    }
     if node.n == 0 {
         let kind = primitive_kind(in low, node.name);
         if kind != ScalarKind::Unsupported {
@@ -88,6 +204,9 @@ pub fn scalar_kind(in low: L, ty: u32) -> u8 {
     let adt = low.ctx.world.adt(low.ctx.world.lookup(node.name));
     if adt.gn != node.n {
         return ScalarKind::Unsupported;
+    }
+    if worker_layout(in low, ty).is_some() {
+        return ScalarKind::WorkerJob;
     }
     if adt.is_enum && adt.vn != 0 && adt.mode != TyMode::Linear {
         return ScalarKind::Enum;
@@ -99,6 +218,72 @@ pub fn scalar_kind(in low: L, ty: u32) -> u8 {
         return ScalarKind::Struct;
     }
     ScalarKind::Unsupported
+}
+
+pub fn nested_word_sequence(in low: L, ty: u32) -> bool {
+    let outer = low.ctx.types.node(ty);
+    if outer.name != low.ctx.world.k.chunk_seq || outer.n != 1 || outer.kind != TyKind::Named {
+        return false;
+    }
+    let inner = low.ctx.types.node(low.ctx.types.arg(ty, 0));
+    inner.kind == TyKind::Named
+        && inner.name == low.ctx.world.k.chunk_seq
+        && inner.n == 1
+        && low.ctx.types.name(low.ctx.types.arg(low.ctx.types.arg(ty, 0), 0))
+            == low.ctx.world.k.u64_
+}
+
+pub const WORKER_FIELDS: u64 = 3;
+const WORKER_CALLBACK_ARGUMENT: u64 = 2;
+
+pub copy struct WorkerLayout {
+    sequence: u64,
+    scalar: u64,
+    atomic: u64,
+}
+
+fn named_word(in low: L, ty: u32) -> bool {
+    let node = low.ctx.types.node(ty);
+    node.kind == TyKind::Named && node.n == 0 && node.name == low.ctx.world.k.u64_
+}
+
+fn named_word_container(in low: L, ty: u32, name: u32) -> bool {
+    let node = low.ctx.types.node(ty);
+    node.kind == TyKind::Named
+        && node.n == 1
+        && node.name == name
+        && named_word(in low, low.ctx.types.arg(ty, 0))
+}
+
+pub fn worker_layout(in low: L, ty: u32) -> Option[WorkerLayout] {
+    if low.ctx.world.atomic_targets.len() == 0 || low.ctx.types.kind(ty) != TyKind::Named {
+        return Option::None;
+    }
+    let adt = product_adt(in low, ty);
+    let variant = struct_variant(in low, ty);
+    if adt.is_enum || adt.vn != 1 || w(variant.fc) != WORKER_FIELDS || adt.mode == TyMode::Copy {
+        return Option::None;
+    }
+    let mut layout = WorkerLayout { sequence: NO_VALUE, scalar: NO_VALUE, atomic: NO_VALUE };
+    for i in 0..WORKER_FIELDS {
+        let field = product_field_type(in low, ty, i);
+        let name = low.ctx.types.name(field);
+        if named_word_container(in low, field, low.ctx.world.k.chunk_seq)
+            && layout.sequence == NO_VALUE
+        {
+            layout.sequence = i;
+        } else if named_word(in low, field) && layout.scalar == NO_VALUE {
+            layout.scalar = i;
+        } else if low.ctx.world.is_atomic_type(name)
+            && named_word_container(in low, field, name)
+            && layout.atomic == NO_VALUE
+        {
+            layout.atomic = i;
+        } else {
+            return Option::None;
+        }
+    }
+    Option::Some(layout)
 }
 
 // Scalar fields carry no cleanup obligations. Ownership is checked before
@@ -157,6 +342,10 @@ fn primitive_kind(in low: L, name: u32) -> u8 {
         ScalarKind::Bool
     } else if name == k.unit {
         ScalarKind::Unit
+    } else if name == k.u128_ {
+        ScalarKind::U128
+    } else if name == k.i128_ {
+        ScalarKind::I128
     } else if name == k.u8_ {
         ScalarKind::U8
     } else if name == k.i8_ {
@@ -182,8 +371,19 @@ fn primitive_kind(in low: L, name: u32) -> u8 {
     }
 }
 
+pub fn is_wide(kind: u8) -> bool {
+    kind == ScalarKind::U128 || kind == ScalarKind::I128
+}
+
+pub const WIDE_CELLS: u64 = 2;
+const MAX_RESULT_OFFSET: u64 = DISP32_MASK >> 1;
+pub const MAX_RESULT_CELLS: u64 = MAX_RESULT_OFFSET / (QWORD_BITS / BYTE_BITS);
+
 pub fn is_aggregate(kind: u8) -> bool {
-    kind == ScalarKind::Tuple || kind == ScalarKind::Struct || kind == ScalarKind::Enum
+    kind == ScalarKind::Tuple
+        || kind == ScalarKind::Struct
+        || kind == ScalarKind::Enum
+        || is_wide(kind)
 }
 
 pub const ENUM_TAG_CELLS: u64 = 1;
@@ -240,25 +440,57 @@ pub fn enum_variant(in low: L, ty: u32, name: u32) -> Option[EnumVariant] {
     Option::None
 }
 
-// Resolve fields declared with a direct type parameter against the concrete ADT.
+// Resolve a concrete field type using the checker’s interned type layouts.
 pub fn instantiated_field_type(in low: L, ty: u32, field: u32) -> u32 {
     let adt = product_adt(in low, ty);
-    if adt.gn != 0 {
-        let node = low.ctx.types.node(field);
-        if node.kind == TyKind::Named && node.n == 0 {
-            for i in 0..w(adt.gn) {
-                let generic = low.ctx.world.generic(add(w(adt.ga), i));
-                if !generic.row && generic.name == node.name {
-                    return low.ctx.types.arg(ty, i);
-                }
+    if adt.gn == 0 {
+        return field;
+    }
+    instantiate_layout(in low, ty, field, adt, MAX_PAYLOAD_NESTING)
+}
+
+const MISSING_FIELD_TYPE: u32 = 4294967295;
+
+fn instantiate_layout(in low: L, owner: u32, field: u32, adt: Adt, depth: u64) -> u32 {
+    if depth == 0 {
+        return MISSING_FIELD_TYPE;
+    }
+    let node = low.ctx.types.node(field);
+    if node.kind == TyKind::Named && node.n == 0 {
+        for i in 0..w(adt.gn) {
+            let generic = low.ctx.world.generic(add(w(adt.ga), i));
+            if !generic.row && generic.name == node.name {
+                return low.ctx.types.arg(owner, i);
             }
         }
+        return field;
     }
-    field
+    if node.n == 0 || (node.kind != TyKind::Named && node.kind != TyKind::Tuple) {
+        return field;
+    }
+    let mut items = ChunkSeq::with_capacity[u32](w(node.n));
+    let mut changed = false;
+    for i in 0..w(node.n) {
+        let argument = low.ctx.types.arg(field, i);
+        let concrete = instantiate_layout(in low, owner, argument, adt, wrapping_sub(depth, 1));
+        if concrete == MISSING_FIELD_TYPE {
+            return MISSING_FIELD_TYPE;
+        }
+        changed = changed || argument != concrete;
+        items.push(concrete);
+    }
+    if changed {
+        low.ctx.types.find_constructed(node.kind, node.name, in items)
+    } else {
+        field
+    }
 }
 
 // The native enum layout is one tag word and enough cells for its largest payload.
 pub fn enum_cells(in low: L, ty: u32) -> u64 {
+    if word_row_tags(in low, ty).is_some() {
+        return inc(ENUM_TAG_CELLS);
+    }
     let mut budget = MAX_PAYLOAD_LAYOUT_NODES;
     nested_enum_cells(in low, ty, MAX_PAYLOAD_NESTING, inout budget)
 }
@@ -268,9 +500,56 @@ pub fn enum_field_cells(in low: L, ty: u32) -> u64 {
     nested_field_cells(in low, ty, MAX_PAYLOAD_NESTING, inout budget)
 }
 
+pub fn contains_string_layout(in low: L, ty: u32) -> bool {
+    let mut budget = MAX_PAYLOAD_LAYOUT_NODES;
+    contains_string_field(in low, ty, MAX_PAYLOAD_NESTING, inout budget)
+}
+
+fn contains_string_field(in low: L, ty: u32, depth: u64, inout budget: u64) -> bool {
+    let kind = scalar_kind(in low, ty);
+    if kind == ScalarKind::LocalString {
+        return true;
+    }
+    if kind != ScalarKind::Enum && kind != ScalarKind::Tuple && kind != ScalarKind::Struct {
+        return false;
+    }
+    if depth == 0 || budget == 0 {
+        return true;
+    }
+    budget = wrapping_sub(budget, 1);
+    let next = wrapping_sub(depth, 1);
+    if kind == ScalarKind::Enum {
+        let adt = product_adt(in low, ty);
+        for i in 0..w(adt.vn) {
+            let variant = low.ctx.world.variant(add(w(adt.va), i));
+            for j in 0..w(variant.fc) {
+                let field = low.ctx.world.field(add(w(variant.fa), j));
+                let child = instantiated_field_type(in low, ty, field.ty);
+                if contains_string_field(in low, child, next, inout budget) {
+                    return true;
+                }
+            }
+        }
+    } else {
+        for i in 0..product_count(in low, ty) {
+            if contains_string_field(
+                in low,
+                product_field_type(in low, ty, i),
+                next,
+                inout budget
+            ) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn nested_field_cells(in low: L, ty: u32, depth: u64, inout budget: u64) -> u64 {
     let kind = scalar_kind(in low, ty);
-    if kind == ScalarKind::Enum {
+    if is_wide(kind) {
+        0
+    } else if kind == ScalarKind::Enum {
         nested_enum_cells(in low, ty, depth, inout budget)
     } else if is_aggregate(kind) {
         if depth == 0 || budget == 0 {
@@ -288,7 +567,10 @@ fn nested_field_cells(in low: L, ty: u32, depth: u64, inout budget: u64) -> u64 
             cells = add(cells, width);
         }
         if count == 0 { 1 } else { cells }
-    } else if abi_width(kind) != 0 || kind == ScalarKind::Unit {
+    } else if !is_private_sequence(kind)
+        && !is_borrowed_bytes(kind)
+        && (abi_width(kind) != 0 || kind == ScalarKind::Unit)
+    {
         1
     } else {
         0
@@ -330,6 +612,9 @@ fn nested_enum_cells(in low: L, ty: u32, depth: u64, inout budget: u64) -> u64 {
 }
 
 pub fn product_count(in low: L, ty: u32) -> u64 {
+    if is_wide(scalar_kind(in low, ty)) {
+        return WIDE_CELLS;
+    }
     let node = low.ctx.types.node(ty);
     if node.kind == TyKind::Tuple {
         w(node.n)
@@ -347,4 +632,184 @@ pub fn product_field_type(in low: L, ty: u32, field: u64) -> u32 {
         let variant = struct_variant(in low, ty);
         instantiated_field_type(in low, ty, low.ctx.world.field(add(w(variant.fa), field)).ty)
     }
+}
+
+// AtomicWord is a private frame address, including when a source type
+// tries to hide it inside a product or a callable signature.
+fn atomic_in_layout(in low: L, ty: u32, depth: u64) -> bool {
+    let kind = scalar_kind(in low, ty);
+    if kind == ScalarKind::AtomicWord || kind == ScalarKind::WorkerJob {
+        return true;
+    }
+    if depth == 0 {
+        return is_aggregate(kind) || kind == ScalarKind::Function;
+    }
+    let nested = wrapping_sub(depth, 1);
+    if kind == ScalarKind::Function || kind == ScalarKind::Tuple {
+        let node = low.ctx.types.node(ty);
+        for i in 0..w(node.n) {
+            if atomic_in_layout(in low, low.ctx.types.arg(ty, i), nested) {
+                return true;
+            }
+        }
+        return kind == ScalarKind::Function && atomic_in_layout(in low, node.r, nested);
+    }
+    if kind == ScalarKind::Struct || kind == ScalarKind::Enum {
+        let adt = product_adt(in low, ty);
+        for i in 0..w(adt.vn) {
+            let variant = low.ctx.world.variant(add(w(adt.va), i));
+            for j in 0..w(variant.fc) {
+                let field = low.ctx.world.field(add(w(variant.fa), j));
+                if atomic_in_layout(in low, instantiated_field_type(in low, ty, field.ty), nested) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+pub fn sysv_shape(in low: L, f: FnR) -> bool {
+    sysv_worker_shape(in low, f, Option::None)
+}
+
+pub fn sysv_worker_shape(in low: L, f: FnR, job: Option[u32]) -> bool {
+    let result = scalar_kind(in low, f.result);
+    let buffer = has_result_buffer(result);
+    let arguments = add(f.param_count, if buffer { 1 } else { 0 });
+    let atomics = low.ctx.world.atomic_targets.len() != 0;
+    if !f.has_body
+        || f.generic_count != 0
+        || arguments > MAX_ARGUMENTS
+        || result == ScalarKind::Unsupported
+        || is_private_sequence(result)
+        || is_borrowed_bytes(result)
+        || (result == ScalarKind::LocalString && !owned_string_signature(in low, f))
+        || word_row_tags(in low, f.result).is_some()
+        || (atomics && atomic_in_layout(in low, f.result, MAX_PAYLOAD_NESTING))
+    {
+        return false;
+    }
+    for i in 0..f.ext_count {
+        let source = argument_value(in low, f, low.ast.ext(add(f.ext_start, i)));
+        if source == NO_VALUE {
+            return false;
+        }
+        let kind = scalar_kind(in low, low.ast.param(add(f.param_start, source)).ty);
+        if abi_width(kind) == 0 && kind != ScalarKind::Unit && !is_aggregate(kind) {
+            return false;
+        }
+    }
+    for index in 0..f.param_count {
+        let p = low.ast.param(add(f.param_start, index));
+        if atomics
+            && atomic_in_layout(in low, p.ty, MAX_PAYLOAD_NESTING)
+            && !worker_parameter(in low, index, p.ty, p.pass, job)
+        {
+            return false;
+        }
+        let kind = scalar_kind(in low, p.ty);
+        let byte_loan = p.pass == TyPass::Inout
+            && low.ctx.types.name(low.ctx.types.arg(p.ty, 0)) == low.ctx.world.k.u8_;
+        if kind == ScalarKind::FixedSequence && !byte_loan {
+            if p.pass != TyPass::Sink {
+                return false;
+            }
+            match drain_function(in low, f) {
+                Option::Some(proof) => if p.name != proof.formal {
+                    return false;
+                },
+                Option::None => return false,
+            };
+        }
+        if word_row_tags(in low, p.ty).is_some()
+            || (is_borrowed_bytes(kind) && p.pass != TyPass::In)
+            || kind == ScalarKind::LocalString
+            || (kind == ScalarKind::WordSlice && p.pass == TyPass::Sink)
+        {
+            return false;
+        }
+        if kind == ScalarKind::WordSequence && p.pass != TyPass::In {
+            if p.pass == TyPass::Inout {
+                match append_function(in low, f) {
+                    Option::Some(proof) => if p.name != proof.buffer {
+                        return false;
+                    },
+                    Option::None => return false,
+                };
+            } else if p.pass != TyPass::Sink {
+                return false;
+            } else {
+                let mut external = false;
+                for i in 0..f.ext_count {
+                    if low.ast.ext(add(f.ext_start, i)) == p.name {
+                        external = true;
+                    }
+                }
+                if !external {
+                    return false;
+                }
+            }
+        }
+        let record_loan = p.pass == TyPass::Inout && flat_record_cells(in low, p.ty) != 0;
+        if (p.proj_count != 0 && !record_loan)
+            || (abi_width(kind) == 0
+                && !record_loan
+                && (p.pass == TyPass::Inout || (kind != ScalarKind::Unit && !is_aggregate(kind))))
+        {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn has_result_buffer(kind: u8) -> bool {
+    is_aggregate(kind) || kind == ScalarKind::LocalString
+}
+
+pub fn argument_value(in low: L, f: FnR, root: u32) -> u64 {
+    for index in 0..f.param_count {
+        if low.ast.param(add(f.param_start, index)).name == root {
+            return index;
+        }
+    }
+    NO_VALUE
+}
+
+fn worker_parameter(in low: L, index: u64, ty: u32, pass: u8, job: Option[u32]) -> bool {
+    let data = match job {
+        Option::Some(ty) => ty,
+        Option::None => return false,
+    };
+    if index == 0 {
+        return pass == TyPass::In && ty == data;
+    }
+    let arrow = low.ctx.types.node(ty);
+    index == WORKER_CALLBACK_ARGUMENT
+        && pass == TyPass::In
+        && arrow.kind == TyKind::Fn
+        && arrow.n == WORKER_CALLBACK_ARGUMENT
+        && arrow.r == low.ctx.types.unit
+        && arrow.r2 == low.ctx.types.empty_row
+        && low.ctx.types.param_pass(ty, 0) == TyPass::In
+        && low.ctx.types.arg(ty, 0) == data
+        && low.ctx.types.param_pass(ty, 1) == TyPass::In
+        && named_word(in low, low.ctx.types.arg(ty, 1))
+}
+
+pub fn flat_record_cells(in low: L, ty: u32) -> u64 {
+    if scalar_kind(in low, ty) != ScalarKind::Struct {
+        return 0;
+    }
+    let count = product_count(in low, ty);
+    if count == 0 || count > MAX_RESULT_CELLS {
+        return 0;
+    }
+    for i in 0..count {
+        let kind = scalar_kind(in low, product_field_type(in low, ty, i));
+        if abi_width(kind) == 0 || is_private_sequence(kind) || is_borrowed_bytes(kind) {
+            return 0;
+        }
+    }
+    count
 }

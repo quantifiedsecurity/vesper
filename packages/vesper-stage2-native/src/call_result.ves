@@ -1,0 +1,94 @@
+//! Native result ownership and ABI placement.
+use @vesper/check-data::util::{add, n32};
+use @vesper/hybrid-native-backend::scalar::{CONSTANT, NO_VALUE};
+use @vesper/place-ir-lower::lower::{L};
+use self::abi::{ScalarKind, abi_width, is_aggregate, is_float};
+use self::call_abi::{CallArguments};
+use self::failure::{clause_value};
+use self::memory::{product_cells, store_fields};
+use self::native::{Function, RESULT_ADDRESS, machine_return};
+use self::string_transfer::{transfer_string_result};
+
+fn result_pointer(block: u64, inout m: Function) -> u64 {
+    if block == 0 {
+        RESULT_ADDRESS
+    } else {
+        let home = m.result_home();
+        m.load_cell(home, ScalarKind::U64)
+    }
+}
+
+fn store_result(in low: L, source: u64, block: u64, inout m: Function) -> bool {
+    let mut fields = ChunkSeq::new[u64]();
+    if !product_cells(in low, source, in m, inout fields) {
+        return false;
+    }
+    let address = result_pointer(block, inout m);
+    store_fields(in fields, address, block, inout m)
+}
+
+pub fn lower_return(in low: L, result: u64, block: u64, inout m: Function) -> bool {
+    if m.kind(result) != m.result {
+        return false;
+    }
+    let source = add(m.arguments, result);
+    if m.result == ScalarKind::LocalString {
+        if !m.string_return_owner(n32(result)) {
+            return false;
+        }
+        let owner = m.read(source, block);
+        let address = result_pointer(block, inout m);
+        if !transfer_string_result(owner, address, inout m) {
+            return false;
+        }
+        let zero = m.record(CONSTANT, 0, 0, 0);
+        return machine_return(zero, inout m);
+    }
+    if m.scoped_functions.try_get(source).unwrap_or(false) {
+        return false;
+    }
+    let aggregate = is_aggregate(m.result);
+    if aggregate && !store_result(in low, source, block, inout m) {
+        return false;
+    }
+    // Unit and aggregate returns both return zero in the integer bank.
+    let value = if m.result == ScalarKind::Unit || aggregate {
+        m.record(CONSTANT, 0, 0, 0)
+    } else {
+        m.read(source, block)
+    };
+    if value == NO_VALUE {
+        return false;
+    }
+    if let Option::Some(route) = m.handler {
+        if !route.propagating {
+            let kind = m.result;
+            let argument = if aggregate {
+                m.handler_result_pointer(route)
+            } else {
+                value
+            };
+            let returned = clause_value(
+                route.normal,
+                route.returned_captures,
+                route.bind_normal,
+                false,
+                route.return_uses_parent,
+                argument,
+                kind,
+                route.result_kind,
+                inout m
+            );
+            return machine_return(returned, inout m);
+        }
+    }
+    if m.continuation_return != NO_VALUE {
+        let mut arguments = CallArguments::new();
+        let kind = m.result;
+        arguments.push(value, if is_float(kind) { abi_width(kind) } else { 0 }, inout m);
+        let target = m.continuation_return;
+        let returned = arguments.call(target, kind, false, inout m);
+        return machine_return(returned, inout m);
+    }
+    machine_return(value, inout m)
+}

@@ -1,0 +1,136 @@
+use @vesper/hybrid-native-backend::aarch64::{encode as encode_aarch64};
+use @vesper/hybrid-native-backend::coff::{coff_unwind};
+use @vesper/hybrid-native-backend::elf::{TextObject, text_object};
+use @vesper/hybrid-native-backend::macho::{write_text as write_macho};
+use @vesper/hybrid-native-backend::scalar::{
+    LOAD, STACK_LOAD, STACK_SLOT, STACK_STORE_QWORD, SYMBOL_GOT, SYMBOL_RELATIVE, WINDOWS_ABI,
+    encode_block, encode_windows_function
+};
+use @vesper/hybrid-native-backend::x86_64::{BYTE_BITS, QWORD_BITS};
+use @vesper-std/env::{arg, arg_count};
+use @vesper-std/fs::{IoError, write_path};
+
+const VALUE: Str = "ABCDEFGH";
+const PROBE: Str = "constant_probe";
+const VALUE_NAME: Str = "constant_value";
+const VALUE_ALIGNMENT: u64 = 64;
+const VALUE_SYMBOL: u64 = 2;
+const FRAME_BYTES: u64 = QWORD_BITS / BYTE_BITS;
+const EXPECTED_ARGS: u64 = 3;
+const USAGE_ERROR: u64 = 2;
+const FORMAT_ERROR: u64 = 3;
+const WRITE_ERROR: u64 = 4;
+
+enum Format: _ {
+    X86Elf = 0,
+    ArmElf = 1,
+    X86MachO = 2,
+    ArmMachO = 3,
+    X86Coff = 4,
+}
+
+fn parse_format(in target: Str) -> Option[u64] {
+    let name = target.as_bytes();
+    if name.eq(in "x86_64-unknown-linux-gnu".as_bytes()) {
+        Option::Some(Format::X86Elf)
+    } else if name.eq(in "aarch64-unknown-linux-gnu".as_bytes()) {
+        Option::Some(Format::ArmElf)
+    } else if name.eq(in "x86_64-apple-darwin".as_bytes()) {
+        Option::Some(Format::X86MachO)
+    } else if name.eq(in "aarch64-apple-darwin".as_bytes()) {
+        Option::Some(Format::ArmMachO)
+    } else if name.eq(in "x86_64-pc-windows-msvc".as_bytes()) {
+        Option::Some(Format::X86Coff)
+    } else {
+        Option::None
+    }
+}
+
+fn invalid_requests(inout object: TextObject) -> bool {
+    let empty = ChunkSeq::new[u8]();
+    let mut invalid_name = ChunkSeq::new[u8]();
+    invalid_name.extend(in VALUE_NAME.as_bytes());
+    invalid_name.push(0);
+    !object.add_readonly_data(in empty.as_slice(), in VALUE_NAME.as_bytes(), 1)
+        && !object.add_readonly_data(in VALUE.as_bytes(), in empty.as_slice(), 1)
+        && !object.add_readonly_data(in VALUE.as_bytes(), in invalid_name.as_slice(), 1)
+        && !object.add_readonly_data(in VALUE.as_bytes(), in VALUE_NAME.as_bytes(), 0)
+        && !object.add_readonly_data(in VALUE.as_bytes(), in VALUE_NAME.as_bytes(), 3)
+}
+
+fn emit(format: u64) -> ChunkSeq[u8] {
+    let arm = format == Format::ArmElf || format == Format::ArmMachO;
+    let windows = format == Format::X86Coff;
+    let arguments = if windows { WINDOWS_ABI } else { 0 };
+    let address = if windows { SYMBOL_RELATIVE } else { SYMBOL_GOT };
+    let mut words = ChunkSeq::new[u64]();
+    // Value numbers are the zero-based machine record indices. The last
+    // stack load is the result. The frame exercises COFF unwind alongside
+    // the constant symbol.
+    for word in [
+        arguments, 4, STACK_SLOT, FRAME_BYTES, FRAME_BYTES, 0, address, VALUE_SYMBOL, 0, 0, LOAD, 1,
+        0, QWORD_BITS, STACK_STORE_QWORD, 2, 0, 0, STACK_LOAD, 0, 0, QWORD_BITS
+    ] {
+        words.push(word);
+    }
+    let mut relocations = ChunkSeq::new[u64]();
+    let mut unwind = ChunkSeq::new[u8]();
+    let code = if windows {
+        encode_windows_function(in words.as_slice(), inout relocations, inout unwind)
+    } else if arm {
+        encode_aarch64(in words.as_slice(), true, inout relocations)
+    } else {
+        encode_block(in words.as_slice(), true, inout relocations)
+    };
+    let mut object = text_object(arm);
+    // The function refers forward to a data symbol whose offset depends on
+    // section padding. Rejected additions must leave its insertion ID at 2.
+    if !object
+        .add_function(in code.as_slice(), in PROBE.as_bytes(), in relocations.as_slice(), true)
+        || !invalid_requests(inout object)
+        || !object.add_readonly_data(in "pad".as_bytes(), in "constant_padding".as_bytes(), 1)
+        || !object.add_readonly_data(in VALUE.as_bytes(), in VALUE_NAME.as_bytes(), VALUE_ALIGNMENT)
+    {
+        return ChunkSeq::new[u8]();
+    }
+    if windows {
+        let mut table = coff_unwind();
+        if unwind.len() != 0 {
+            table.add(0, code.len(), in unwind.as_slice());
+        }
+        table.write(in object)
+    } else if format == Format::ArmMachO || format == Format::X86MachO {
+        write_macho(in object)
+    } else {
+        object.write()
+    }
+}
+
+pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdFs]] {
+    if arg_count() != EXPECTED_ARGS {
+        return USAGE_ERROR;
+    }
+    let target = match arg(1) {
+        Option::Some(value) => value,
+        Option::None => return USAGE_ERROR,
+    };
+    let format = match parse_format(in target.as_str()) {
+        Option::Some(value) => value,
+        Option::None => return USAGE_ERROR,
+    };
+    let path = match arg(2) {
+        Option::Some(value) => value,
+        Option::None => return USAGE_ERROR,
+    };
+    let bytes = emit(format);
+    if bytes.len() == 0 {
+        return FORMAT_ERROR;
+    }
+    handle Fail[IoError] in {
+        write_path(in path.as_str().as_bytes(), in bytes.as_slice());
+        0
+    } with {
+        return status => status,
+        raise(_, _) => WRITE_ERROR,
+    }
+}

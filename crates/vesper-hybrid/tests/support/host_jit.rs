@@ -1,5 +1,5 @@
 use cranelift_codegen::settings::{self, Configurable};
-use vesper_native_link::module::Jit;
+use vesper_cranelift_sys::host_jit::Jit;
 
 pub fn new() -> Jit {
     let mut flags = settings::builder();

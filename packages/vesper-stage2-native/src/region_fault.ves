@@ -1,0 +1,354 @@
+//! Native diagnostics for a region fault proven before emitting any user code.
+use @vesper/check-data::util::{add, inc, w};
+use @vesper/hybrid-native-backend::aarch64::{encode_target as encode_aarch64};
+use @vesper/hybrid-native-backend::coff::{coff_unwind};
+use @vesper/hybrid-native-backend::elf::{text_object};
+use @vesper/hybrid-native-backend::macho::{write_text};
+use @vesper/hybrid-native-backend::scalar::{
+    BLOCK_LABEL, BLOCK_RETURN, CALL_ARGUMENT, CALL_VOID, CONSTANT, HEADER_WORDS, NO_VALUE,
+    RECORD_WORDS, SYMBOL_GOT, SYMBOL_RELATIVE, TRAP_VALUE, WINDOWS_ABI, encode_block,
+    encode_windows_function
+};
+use @vesper/place-ir::{FnRow, InstRow, Op, Pat, Tag};
+use @vesper/place-ir-lower::ast::{FnR};
+use @vesper/place-ir-lower::lower::{L};
+use self::call_graph::{
+    ARGUMENT_VALUE, HANDLE_ALIASES, HANDLE_FIRST_ALIAS, HANDLE_POOL, HANDLER_BODY_PREFIX,
+    PLAIN_READ_WORDS, READ_PATH, READ_PROJECTIONS, call_argument, lifted_function
+};
+use self::native::{NativeTarget};
+use self::patterns::{PATTERN_HEADER_WORDS};
+use self::region::{RegionOp, RegionScope, box_bytes, box_payload, region_call, region_scope};
+use self::region_timeline::{discardable_payload};
+
+const REGION_FAULT_STATUS: u64 = 70;
+const STDERR_FD: u64 = 2;
+const WRITE_ARGUMENTS: u64 = 3;
+const WRITE_SYMBOL: u64 = 1;
+const EXIT_SYMBOL: u64 = 2;
+const MESSAGE_SYMBOL: u64 = 3;
+const MESSAGE_NAME: Str = "$region_fault_message";
+const EXIT_NAME: Str = "exit";
+const WRITE_NAME: Str = "write";
+const WINDOWS_WRITE_NAME: Str = "_write";
+const BOUND_MESSAGE: Str = "vesper: native region fault: region bound exhausted\n";
+const STALE_MESSAGE: Str = "vesper: native region fault: region handle is stale (rewound, reset or moved out)\n";
+const BIND_PATTERN: u64 = 1;
+const MAX_PATTERN_LEVELS: u64 = 16;
+
+pub enum RegionFault: _ {
+    None = 0,
+    Exhausted = 1,
+    Stale = 2,
+}
+
+enum WitnessKind: _ {
+    Plain = 0,
+    Box = 1,
+    Mark = 2,
+    Tuple = 3,
+}
+
+copy struct Witness {
+    kind: u8,
+    source: u64,
+}
+
+fn plain() -> Witness {
+    Witness { kind: WitnessKind::Plain, source: 0 }
+}
+
+struct Prefix {
+    // Values and binders are unique in the Place IR body.
+    values: ChunkSeq[Witness],
+    names: ChunkSeq[Witness],
+    live: ChunkSeq[bool],
+    used: u64,
+    mark: u64,
+    mark_length: u64,
+    mark_used: u64,
+}
+
+fn bind(in low: L, value: Witness, at: u64, end: u64, depth: u64, inout prefix: Prefix) -> u64 {
+    if depth == 0 || end < at || wrapping_sub(end, at) < PATTERN_HEADER_WORDS {
+        return NO_VALUE;
+    }
+    let next = add(at, PATTERN_HEADER_WORDS);
+    match low.program.op(at) {
+        Pat::Wild => next,
+        Pat::Bind => {
+            if next == end || low.program.tag(next) != Tag::Name {
+                return NO_VALUE;
+            }
+            let name = low.program.op(next);
+            if name >= prefix.names.len() {
+                prefix.names.resize(inc(name), plain());
+            }
+            if !prefix.names.try_set(name, value) {
+                return NO_VALUE;
+            }
+            inc(next)
+        },
+        Pat::Tuple => {
+            if next == end || value.kind != WitnessKind::Tuple {
+                return NO_VALUE;
+            }
+            let count = low.program.op(next);
+            if count != low.program.op(value.source) {
+                return NO_VALUE;
+            }
+            let mut child = inc(next);
+            for i in 0..count {
+                let id = low.program.op(add(add(value.source, 1), i));
+                let field = prefix.values.try_get(id).unwrap_or(plain());
+                child = bind(in low, field, child, end, wrapping_sub(depth, 1), inout prefix);
+                if child == NO_VALUE {
+                    return NO_VALUE;
+                }
+            }
+            child
+        },
+        _ => NO_VALUE,
+    }
+}
+
+fn set_value(inout prefix: Prefix, inst: InstRow, value: Witness) -> bool {
+    let id = w(inst.dest);
+    if id >= prefix.values.len() {
+        prefix.values.resize(inc(id), plain());
+    }
+    prefix.values.try_set(id, value)
+}
+
+fn pure(in low: L, inst: InstRow, inout prefix: Prefix) -> bool {
+    match inst.op {
+        Op::Const | Op::Unit | Op::Data => discardable_payload(in low, inst.ty),
+        Op::Tuple =>
+            discardable_payload(in low, inst.ty)
+                && set_value(
+                    inout prefix,
+                    inst,
+                    Witness { kind: WitnessKind::Tuple, source: inst.a }
+                ),
+        Op::Bind => {
+            if inst.n < add(BIND_PATTERN, PATTERN_HEADER_WORDS) {
+                return false;
+            }
+            let value = prefix.values.try_get(low.program.op(inst.a)).unwrap_or(plain());
+            let end = add(inst.a, inst.n);
+            bind(in low, value, add(inst.a, BIND_PATTERN), end, MAX_PATTERN_LEVELS, inout prefix)
+                == end
+        },
+        Op::Read => {
+            if inst.n != PLAIN_READ_WORDS
+                || low.program.op(add(inst.a, READ_PROJECTIONS)) != 0
+                || low.program.path(low.program.op(add(inst.a, READ_PATH))).n != 0
+            {
+                return false;
+            }
+            let value = prefix.names.try_get(low.program.op(inst.a)).unwrap_or(plain());
+            set_value(inout prefix, inst, value)
+        },
+        _ => false,
+    }
+}
+
+fn region_fault_in_body(in low: L, body: FnRow, scope: RegionScope) -> u8 {
+    if body.bc == 0 {
+        return RegionFault::None;
+    }
+    let first = low.program.block(body.b0);
+    let mut prefix = Prefix {
+        values: ChunkSeq::new[Witness](),
+        names: ChunkSeq::new[Witness](),
+        live: ChunkSeq::new[bool](),
+        used: 0,
+        mark: NO_VALUE,
+        mark_length: 0,
+        mark_used: 0
+    };
+    for i in first.i0..add(first.i0, first.ic) {
+        let inst = low.program.inst(i);
+        if inst.fallible != 0 {
+            return RegionFault::None;
+        }
+        let op = region_call(in low, inst, scope);
+        if op == RegionOp::Box {
+            let bytes = box_bytes(in low, inst.ty);
+            if bytes == 0 || !discardable_payload(in low, box_payload(in low, inst.ty)) {
+                return RegionFault::None;
+            }
+            let end = add(prefix.used, bytes);
+            if end > scope.capacity {
+                return RegionFault::Exhausted;
+            }
+            let slot = prefix.live.len();
+            prefix.used = end;
+            prefix.live.push(true);
+            let value = Witness { kind: WitnessKind::Box, source: slot };
+            if !set_value(inout prefix, inst, value) {
+                return RegionFault::None;
+            }
+        } else if op == RegionOp::Checkpoint {
+            if prefix.mark != NO_VALUE {
+                return RegionFault::None;
+            }
+            prefix.mark = inst.a;
+            prefix.mark_length = prefix.live.len();
+            prefix.mark_used = prefix.used;
+            let value = Witness { kind: WitnessKind::Mark, source: inst.a };
+            if !set_value(inout prefix, inst, value) {
+                return RegionFault::None;
+            }
+        } else if op == RegionOp::Rewind || op == RegionOp::Get {
+            let id = low.program.op(add(call_argument(inst.a, 0), ARGUMENT_VALUE));
+            let value = prefix.values.try_get(id).unwrap_or(plain());
+            if op == RegionOp::Get {
+                if value.kind == WitnessKind::Box
+                    && prefix.live.try_get(value.source) == Option::Some(false)
+                {
+                    return RegionFault::Stale;
+                }
+                return RegionFault::None;
+            }
+            if value.kind != WitnessKind::Mark
+                || prefix.mark == NO_VALUE
+                || prefix.mark != value.source
+            {
+                return RegionFault::None;
+            }
+            for slot in prefix.mark_length..prefix.live.len() {
+                let _ = prefix.live.try_set(slot, false);
+            }
+            prefix.used = prefix.mark_used;
+            prefix.mark = NO_VALUE;
+        } else if op != RegionOp::Other || !pure(in low, inst, inout prefix) {
+            return RegionFault::None;
+        }
+    }
+    RegionFault::None
+}
+
+// Only an entry that immediately enters a lexical region, with no state,
+// aliases or captures, can skip its proven nonobservable prefix.
+pub fn proven_region_fault(in low: L, f: FnR, row: FnRow) -> u8 {
+    if f.param_count != 0 || f.ext_count != 0 || row.bc == 0 {
+        return RegionFault::None;
+    }
+    let first = low.program.block(row.b0);
+    if first.ic == 0 {
+        return RegionFault::None;
+    }
+    let inst = low.program.inst(first.i0);
+    if inst.op != Op::Handle
+        || inst.fallible != 0
+        || inst.n != inc(HANDLE_FIRST_ALIAS)
+        || low.program.op(inst.a) != 0
+        || low.program.op(add(inst.a, HANDLE_ALIASES)) != 0
+        || low.program.op(add(inst.a, HANDLE_FIRST_ALIAS)) != 0
+    {
+        return RegionFault::None;
+    }
+    let pool = low.program.op(add(inst.a, HANDLE_POOL));
+    for i in 0..low.ast.hds.len() {
+        let handler = low.ast.handler(i);
+        if handler.pool != pool {
+            continue;
+        }
+        let scope = match region_scope(in low, handler) {
+            Option::Some(scope) => scope,
+            Option::None => return RegionFault::None,
+        };
+        let index = lifted_function(in low, handler.body, in HANDLER_BODY_PREFIX);
+        if index == NO_VALUE {
+            return RegionFault::None;
+        }
+        let body = low.ast.function(index);
+        if body.param_count != 0 || body.ext_count != 0 {
+            return RegionFault::None;
+        }
+        for row in 0..low.program.fns.len() {
+            let lowered = low.program.function(row);
+            if lowered.name == body.name {
+                return region_fault_in_body(in low, lowered, scope);
+            }
+        }
+        return RegionFault::None;
+    }
+    RegionFault::None
+}
+
+fn record(inout words: ChunkSeq[u64], op: u64, first: u64, second: u64) -> u64 {
+    let value = wrapping_sub(words.len(), HEADER_WORDS) / RECORD_WORDS;
+    words.push(op);
+    words.push(first);
+    words.push(second);
+    words.push(0);
+    value
+}
+
+pub fn compile_region_fault(in name: Slice[u8], fault: u8, target: u8) -> ChunkSeq[u8] {
+    let message = match fault {
+        RegionFault::Exhausted => BOUND_MESSAGE,
+        RegionFault::Stale => STALE_MESSAGE,
+        _ => return ChunkSeq::new[u8](),
+    };
+    let windows = target == NativeTarget::WinCoff;
+    let arm_darwin = target == NativeTarget::ArmMachO;
+    let arm = arm_darwin || target == NativeTarget::ArmElf;
+    let write = if windows {
+        WINDOWS_WRITE_NAME
+    } else {
+        WRITE_NAME
+    };
+    if name.eq(in write.as_bytes()) || name.eq(in EXIT_NAME.as_bytes()) {
+        return ChunkSeq::new[u8]();
+    }
+    let mut words = ChunkSeq::new[u64]();
+    words.push(if windows { WINDOWS_ABI } else { 0 });
+    words.push(NO_VALUE);
+    let _ = record(inout words, BLOCK_LABEL, 0, 0);
+    let fd = record(inout words, CONSTANT, STDERR_FD, 0);
+    let address = record(
+        inout words,
+        if windows { SYMBOL_RELATIVE } else { SYMBOL_GOT },
+        MESSAGE_SYMBOL,
+        0
+    );
+    let len = record(inout words, CONSTANT, message.as_bytes().len(), 0);
+    let _ = record(inout words, CALL_ARGUMENT, fd, 0);
+    let _ = record(inout words, CALL_ARGUMENT, address, 0);
+    let _ = record(inout words, CALL_ARGUMENT, len, 0);
+    let _ = record(inout words, CALL_VOID, WRITE_SYMBOL, WRITE_ARGUMENTS);
+    let status = record(inout words, CONSTANT, REGION_FAULT_STATUS, 0);
+    let _ = record(inout words, CALL_ARGUMENT, status, 0);
+    let _ = record(inout words, CALL_VOID, EXIT_SYMBOL, 1);
+    let _ = record(inout words, BLOCK_RETURN, TRAP_VALUE, 0);
+
+    let mut calls = ChunkSeq::new[u64]();
+    let mut unwind = ChunkSeq::new[u8]();
+    let code = if windows {
+        encode_windows_function(in words.as_slice(), inout calls, inout unwind)
+    } else if arm {
+        encode_aarch64(in words.as_slice(), true, arm_darwin, inout calls)
+    } else {
+        encode_block(in words.as_slice(), true, inout calls)
+    };
+    let mut object = text_object(arm);
+    if !object.add_function(in code.as_slice(), in name, in calls.as_slice(), true)
+        || !object.add_import(in write.as_bytes())
+        || !object.add_import(in EXIT_NAME.as_bytes())
+        || !object.add_readonly_data(in message.as_bytes(), in MESSAGE_NAME.as_bytes(), 1)
+    {
+        return ChunkSeq::new[u8]();
+    }
+    if windows {
+        let mut coff = coff_unwind();
+        coff.add(0, code.len(), in unwind.as_slice());
+        coff.write(in object)
+    } else if target == NativeTarget::X86MachO || arm_darwin {
+        write_text(in object)
+    } else {
+        object.write()
+    }
+}

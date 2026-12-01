@@ -607,7 +607,7 @@ pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
     ),
     (
         "vesper-stage2-native",
-        "standalone Stage 2 x86-64 ELF (SH7, #2209): the last Stage 2 of the chain builds it and it compiles the entries of tests/support/native_object.rs, which a C caller links and checks",
+        "standalone Stage 2 native objects (SH7, #2209): the stage2_native_objects test uses a wide Stage 2 compiler to build it, then checks the objects and runs the C caller on x86-64 Linux",
     ),
     (
         "vesper-std",

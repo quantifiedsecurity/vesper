@@ -1,0 +1,62 @@
+//! Intern concrete product field types before the native backend reads layouts.
+use @vesper/check-data::types::{TyKind, substitute};
+use @vesper/check-data::util::{add, inc, n32, w};
+use @vesper/place-ir-lower::lower::{L};
+
+const MAX_LAYOUT_TYPE_DEPTH: u64 = 32;
+const MAX_LAYOUT_TYPE_WORK: u64 = 65536;
+
+fn materialize(
+    ty: u32,
+    depth: u64,
+    inout low: L,
+    inout seen: ChunkSeq[bool],
+    inout remaining: u64
+) {
+    if depth == 0 || remaining == 0 || seen.try_get(w(ty)).unwrap_or(false) {
+        return;
+    }
+    let node = low.ctx.types.node(ty);
+    if node.kind != TyKind::Named && node.kind != TyKind::Tuple {
+        return;
+    }
+    if w(ty) >= seen.len() {
+        seen.resize(inc(w(ty)), false);
+    }
+    let _ = seen.try_set(w(ty), true);
+    remaining = wrapping_sub(remaining, 1);
+    let next = wrapping_sub(depth, 1);
+    if node.kind == TyKind::Tuple {
+        for i in 0..w(node.n) {
+            let item = low.ctx.types.arg(ty, i);
+            materialize(item, next, inout low, inout seen, inout remaining);
+        }
+        return;
+    }
+    let adt = low.ctx.world.adt(low.ctx.world.lookup(node.name));
+    if adt.gn == 0 || adt.gn != node.n {
+        return;
+    }
+    let vars = low.ctx.world.vars_of(in low.ctx.types, adt, ty);
+    for i in 0..w(adt.vn) {
+        let variant = low.ctx.world.variant(add(w(adt.va), i));
+        for j in 0..w(variant.fc) {
+            if remaining == 0 {
+                return;
+            }
+            remaining = wrapping_sub(remaining, 1);
+            let field = low.ctx.world.field(add(w(variant.fa), j));
+            let item = substitute(inout low.ctx.types, field.ty, in vars);
+            materialize(item, next, inout low, inout seen, inout remaining);
+        }
+    }
+}
+
+pub fn materialize_layout_types(inout low: L) {
+    let mut seen = ChunkSeq::new[bool]();
+    let mut remaining = MAX_LAYOUT_TYPE_WORK;
+    let initial = low.ctx.types.nodes.len();
+    for i in 0..initial {
+        materialize(n32(i), MAX_LAYOUT_TYPE_DEPTH, inout low, inout seen, inout remaining);
+    }
+}

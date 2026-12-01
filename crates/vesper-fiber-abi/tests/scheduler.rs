@@ -1,5 +1,3 @@
-#![cfg(feature = "codegen")]
-
 //! Native fibers scheduled by the unmodified `vesper_pulse` scheduler.
 //!
 //! Runs on every direct-fiber target (Linux x86_64/AArch64, macOS AArch64,
@@ -10,8 +8,8 @@ use std::fs::File;
 use std::io::{self, Write};
 use vesper_fiber_abi::abi::exit;
 use vesper_fiber_abi::evidence::EvidenceRegistry;
-use vesper_fiber_abi::prototype::{self, JitPrototype, OptLevel};
 use vesper_fiber_abi::pulse::{Completed, NativeTask};
+use vesper_fiber_codegen::prototype::{self, JitPrototype, OptLevel};
 use vesper_pulse::driver::DriverKind;
 use vesper_pulse::io_driver::Request;
 use vesper_pulse::scheduler::{Driver, Finished, PollError, Scheduler};

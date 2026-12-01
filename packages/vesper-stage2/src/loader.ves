@@ -2,13 +2,16 @@
 // the package graph into the word stream expected by
 // `@vesper/check-names-packages::assembly_begin`.
 
+use @vesper/ast::lower::{lower_source};
+use @vesper/check-collect::prelude::{PARALLEL_FOR, declares_workers, needs_workers, uses_of};
 use @vesper/check-data::util::{stage2_heap_mark, stage2_heap_reset};
 use @vesper/check-names-packages::{resolve_sugar_imports_bytes};
 use @vesper/preludes::{
-    atomics_source, option_source, strings_source, telemetrable_source, trace_source
+    atomics_source, option_source, strings_source, telemetrable_source, trace_source, workers_source
 };
 use self::builtin_traits::{append_builtin_prelude, append_derived, builtin_trait_use};
 use self::codegen_policy::{codegen_source_problem};
+use self::secret_prelude::{append_secret_operations};
 use @vesper/sugar::driver::{
     BootstrapSugarOutput, FREE_NAME_WORDS, Imports, PackageSugarBinding, PackageSugarDefinition,
     SugarDeclarationSpan, SugarImportSpan, expand_bootstrap_module, expand_module,
@@ -17,6 +20,8 @@ use @vesper/sugar::driver::{
 
 use @vesper-std/fs::{IoError, kind_dir, kind_file, kind_symlink, read_path};
 use @vesper-std/fs::walk::{Entries, entry_count, entry_join, entry_kind, entry_path, list_dir_path};
+
+pub const GENERATED_PRELUDE_FILE: Str = "$string_prelude.ves";
 
 fn put_u64(inout o: ChunkSeq[u8], v: u64) {
     for k in 0..8 {
@@ -2467,6 +2472,7 @@ fn append_string_prelude(in mods: ChunkSeq[ModEntry], inout r#out: ChunkSeq[u8])
             Option::Some(m) => {
                 if needs_string_prelude(in m.text.as_slice()) {
                     r#out.extend(in strings_source().as_bytes());
+                    r#out.extend(in self::utf8_validation_prelude::source().as_bytes());
                     return;
                 }
             },
@@ -2495,6 +2501,39 @@ fn append_atomics_prelude(in mods: ChunkSeq[ModEntry], inout r#out: ChunkSeq[u8]
     }
     if mentioned {
         r#out.extend(in atomics_source().as_bytes());
+    }
+}
+
+// Reuse the checker's AST walk so mentions in comments, strings, unrelated
+// fields and trait declarations cannot install the builtin worker schedule.
+fn scan_workers(in source: Slice[u8]) -> (bool, bool) {
+    if !contains_word(in source, PARALLEL_FOR) {
+        return (false, false);
+    }
+    let text = match String::from_utf8(in source) {
+        Option::Some(text) => text,
+        Option::None => return (false, false),
+    };
+    let ast = lower_source(in text.as_str()).ast;
+    let uses = uses_of(in ast);
+    (needs_workers(in uses, in ast), declares_workers(in ast))
+}
+
+fn append_workers_prelude(in mods: ChunkSeq[ModEntry], inout r#out: ChunkSeq[u8]) {
+    let mut used = false;
+    for i in 0..mods.len() {
+        if let Option::Some(module) = mods.try_get(i) {
+            let mark = stage2_heap_mark();
+            let (calls, declares) = scan_workers(in module.text.as_slice());
+            stage2_heap_reset(mark);
+            if declares {
+                return;
+            }
+            used = used || calls;
+        }
+    }
+    if used {
+        r#out.extend(in workers_source().as_bytes());
     }
 }
 
@@ -3122,8 +3161,19 @@ pub fn load_package_graph_bytes_full(
     in root_extra: Slice[u8],
     traits: bool
 ) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
+    load_package_graph_bytes_profile(in root_dir, in os, in root_extra, traits, false)
+}
+
+pub fn load_package_graph_bytes_profile(
+    in root_dir: Slice[u8],
+    in os: Slice[u8],
+    in root_extra: Slice[u8],
+    traits: bool,
+    workers: bool
+) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
     match discover_package_graph(in root_dir) {
-        Option::Some(graph) => encode_discovered_graph(in graph, in os, in root_extra, traits),
+        Option::Some(graph) =>
+            encode_discovered_graph_profile(in graph, in os, in root_extra, traits, workers),
         Option::None => Option::None,
     }
 }
@@ -3134,15 +3184,29 @@ pub fn encode_discovered_graph(
     in root_extra: Slice[u8],
     traits: bool
 ) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
+    encode_discovered_graph_profile(in graph, in os, in root_extra, traits, false)
+}
+
+pub fn encode_discovered_graph_profile(
+    in graph: PackageGraph,
+    in os: Slice[u8],
+    in root_extra: Slice[u8],
+    traits: bool,
+    workers: bool
+) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
     let generated = ChunkSeq::new[GeneratedModule]();
     let mut indices = ChunkSeq::new[u64]();
-    encode_discovered_graph_generated(
+    let mut share = false;
+    encode_graph(
         in graph,
         in os,
         in root_extra,
         traits,
         in generated,
-        inout indices
+        inout indices,
+        in "".as_bytes(),
+        workers,
+        inout share
     )
 }
 
@@ -3165,6 +3229,7 @@ pub fn encode_discovered_graph_generated(
         in generated,
         inout indices,
         in "".as_bytes(),
+        false,
         inout share
     )
 }
@@ -3187,6 +3252,7 @@ pub fn encode_library_export_graph(
         in generated,
         inout indices,
         in native_os,
+        false,
         inout share
     )
 }
@@ -3199,6 +3265,7 @@ fn encode_graph(
     in generated: ChunkSeq[GeneratedModule],
     inout indices: ChunkSeq[u64],
     in native_os: Slice[u8],
+    workers: bool,
     inout share: bool
 ) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
     let mut files = ChunkSeq::new[FileEntry]();
@@ -3331,6 +3398,8 @@ fn encode_graph(
     ) {
         return Option::None;
     }
+    let added_secrets = append_root_secret_operations(inout mods, inout base_off);
+    share = share && !added_secrets;
     let mut sp_segs = ChunkSeq::new[ChunkSeq[u8]]();
     let mut sp_seg = ChunkSeq::new[u8]();
     sp_seg.extend(in "intrinsics".as_bytes());
@@ -3348,6 +3417,9 @@ fn encode_graph(
     append_extra_intrinsics(in mods, inout sp_src);
     append_string_prelude(in mods, inout sp_src);
     append_atomics_prelude(in mods, inout sp_src);
+    if workers {
+        append_workers_prelude(in mods, inout sp_src);
+    }
     append_option_methods(in mods, inout sp_src);
     append_beacon_prelude(in mods, inout sp_src);
     if with_builtins {
@@ -3358,13 +3430,39 @@ fn encode_graph(
         in "".as_bytes(),
         in "".as_bytes(),
         in sp_segs,
-        in "$string_prelude.ves".as_bytes(),
+        in GENERATED_PRELUDE_FILE.as_bytes(),
         sink sp_src,
         inout base_off,
         inout files,
         inout mods
     );
     prepare_sugar_graph(in graph.packages, inout files, inout mods)
+}
+
+// Keep generated methods in the module that owns the secret wrappers. A
+// generated companion module cannot name a private wrapper.
+fn append_root_secret_operations(inout mods: ChunkSeq[ModEntry], inout base: u64) -> bool {
+    if mods.len() != 1 {
+        return false;
+    }
+    if let Option::Some(root) = mods.try_get_mut(0) {
+        let text = root.text.as_slice();
+        if contains_word(in text, "SecU64")
+            || contains_word(in text, "SecU8")
+            || contains_word(in text, "SecU32")
+            || contains_word(in text, "SecMask64")
+        {
+            let mut secret = ChunkSeq::new[u8]();
+            append_secret_operations(in text, inout secret);
+            if secret.len() != 0 {
+                root.text.push(ROOT_EXTRA_BREAK);
+                root.text.extend(in secret.as_slice());
+                base = wrapping_add(base, wrapping_add(secret.len(), 1));
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn graph_builtin_traits_wanted(in mods: ChunkSeq[ModEntry]) -> bool {

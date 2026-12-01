@@ -1,0 +1,123 @@
+//! Checked reads from the native borrowed String/Str and byte Slice ABI.
+use @vesper/hybrid-native-backend::scalar::{
+    ADD, AND, COMPARE, CONSTANT, HEADER_WORDS, LOAD, NOT_EQUAL, RECORD_WORDS, SELECT, STORE_QWORD,
+    SUB, UNSIGNED_LESS, UNSIGNED_LESS_EQUAL
+};
+use @vesper/hybrid-native-backend::x86_64::{BYTE_BITS, QWORD_BITS};
+
+pub const HEADER_ALIGNMENT: u64 = QWORD_BITS / BYTE_BITS;
+const FIRST_WORD: u64 = 0;
+const SECOND_WORD: u64 = HEADER_ALIGNMENT;
+const THIRD_WORD: u64 = SECOND_WORD + HEADER_ALIGNMENT;
+pub const HEADER_BYTES: u64 = THIRD_WORD + HEADER_ALIGNMENT;
+pub const STRING_LENGTH: u64 = FIRST_WORD;
+pub const SEQUENCE_LENGTH: u64 = FIRST_WORD;
+pub const SEQUENCE_DATA: u64 = THIRD_WORD;
+pub const SEQUENCE_CAPACITY: u64 = SECOND_WORD;
+pub const SLICE_BASE: u64 = FIRST_WORD;
+pub const SLICE_START: u64 = SECOND_WORD;
+pub const SLICE_LENGTH: u64 = THIRD_WORD;
+
+pub enum ByteView: _ {
+    Text = 0,
+    Slice = 1,
+}
+
+pub copy struct CheckedByte {
+    pub present: u64,
+    pub byte: u64,
+}
+
+pub fn append_record(
+    inout words: ChunkSeq[u64],
+    arguments: u64,
+    op: u64,
+    left: u64,
+    right: u64,
+    extra: u64
+) -> u64 {
+    let id = wrapping_add(arguments, wrapping_sub(words.len(), HEADER_WORDS) / RECORD_WORDS);
+    for value in [op, left, right, extra] {
+        words.push(value);
+    }
+    id
+}
+
+/// The pointer is an aligned private frame slot of HEADER_BYTES, initialized
+/// once at entry. It works as both an empty sequence header and a safe byte.
+pub fn init_fallback(inout words: ChunkSeq[u64], arguments: u64, pointer: u64) {
+    let zero = append_record(inout words, arguments, CONSTANT, 0, 0, 0);
+    let _ = append_record(inout words, arguments, STORE_QWORD, pointer, zero, FIRST_WORD);
+    let _ = append_record(inout words, arguments, STORE_QWORD, pointer, zero, SECOND_WORD);
+    let _ = append_record(inout words, arguments, STORE_QWORD, pointer, zero, THIRD_WORD);
+}
+
+pub fn view_length(inout words: ChunkSeq[u64], arguments: u64, view: u64, kind: u8) -> u64 {
+    let offset = if kind == ByteView::Slice {
+        SLICE_LENGTH
+    } else {
+        STRING_LENGTH
+    };
+    append_record(inout words, arguments, LOAD, view, offset, QWORD_BITS)
+}
+
+/// Emits normal SSA instructions and leaves control in the current block.
+/// `view` is a live header, `fallback` is the initialized frame address.
+/// The returned tag is zero or one. The returned byte is zero when absent.
+pub fn read_byte(
+    inout words: ChunkSeq[u64],
+    arguments: u64,
+    view: u64,
+    index: u64,
+    fallback: u64,
+    kind: u8
+) -> CheckedByte {
+    let len = view_length(inout words, arguments, view, kind);
+    let inside = append_record(inout words, arguments, COMPARE, index, len, UNSIGNED_LESS);
+    let zero = append_record(inout words, arguments, CONSTANT, 0, 0, 0);
+    let (base, at, in_range) = if kind == ByteView::Slice {
+        let base = append_record(inout words, arguments, LOAD, view, SLICE_BASE, QWORD_BITS);
+        let start = append_record(inout words, arguments, LOAD, view, SLICE_START, QWORD_BITS);
+        let nonnull = append_record(inout words, arguments, COMPARE, base, zero, NOT_EQUAL);
+        let live_base = append_record(inout words, arguments, AND, inside, nonnull, QWORD_BITS);
+        let header = append_record(inout words, arguments, SELECT, live_base, base, fallback);
+        let base_len = append_record(
+            inout words,
+            arguments,
+            LOAD,
+            header,
+            SEQUENCE_LENGTH,
+            QWORD_BITS
+        );
+        let start_ok = append_record(
+            inout words,
+            arguments,
+            COMPARE,
+            start,
+            base_len,
+            UNSIGNED_LESS_EQUAL
+        );
+        let remaining = append_record(inout words, arguments, SUB, base_len, start, QWORD_BITS);
+        let index_ok = append_record(
+            inout words,
+            arguments,
+            COMPARE,
+            index,
+            remaining,
+            UNSIGNED_LESS
+        );
+        let in_range = append_record(inout words, arguments, AND, start_ok, index_ok, QWORD_BITS);
+        let valid = append_record(inout words, arguments, AND, live_base, in_range, QWORD_BITS);
+        let at = append_record(inout words, arguments, ADD, start, index, QWORD_BITS);
+        (header, at, valid)
+    } else {
+        (view, index, inside)
+    };
+    let data = append_record(inout words, arguments, LOAD, base, SEQUENCE_DATA, QWORD_BITS);
+    let data_ok = append_record(inout words, arguments, COMPARE, data, zero, NOT_EQUAL);
+    let present = append_record(inout words, arguments, AND, data_ok, in_range, QWORD_BITS);
+    let actual = append_record(inout words, arguments, ADD, data, at, QWORD_BITS);
+    let safe = append_record(inout words, arguments, SELECT, present, actual, fallback);
+    let byte = append_record(inout words, arguments, LOAD, safe, 0, BYTE_BITS);
+    CheckedByte { present: present, byte: byte }
+}

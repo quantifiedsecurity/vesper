@@ -1,0 +1,443 @@
+//! Borrowed worker data after certified hosted sequence publication.
+use @vesper/check-data::types::{TyPass};
+use @vesper/check-data::util::{add, inc, n32, w};
+use @vesper/check-data::world::{AtomicBuiltin};
+use @vesper/hybrid-native-backend::scalar::{LOAD, NO_VALUE, STACK_ADDRESS};
+use @vesper/hybrid-native-backend::x86_64::{QWORD_BITS};
+use @vesper/place-ir::{FnRow, InstRow, Op, Tag};
+use @vesper/place-ir-lower::ast::{FnR};
+use @vesper/place-ir-lower::lower::{L};
+use self::abi::{
+    ScalarKind, WORKER_FIELDS, product_field_type, struct_variant, sysv_worker_shape, worker_layout
+};
+use self::atomics::{AtomicFrame, atomic_operation, plan_atomic_frame};
+use self::call_graph::{
+    ARGUMENT_ROOT, ARGUMENT_VALUE, CallGraph, PLAIN_READ_WORDS, READ_PATH, READ_PROJECTIONS,
+    call_argument, function_item_shape
+};
+use self::native::{Function, HOME_BYTES, HOME_SLOT, READ_PASS, place_value, plan_value};
+use self::memory::{DATA_FIELD_WORDS, DATA_HEADER_WORDS, struct_member};
+use self::sequence::{
+    SequenceFrame, SequenceOp, plan_sequence_frame, sequence_argument, sequence_op
+};
+use self::worker_sequence::{
+    WorkerSequencePlan, checked_word, close_worker_sequence, lower_hosted_local,
+    plan_worker_sequence
+};
+
+pub const WORKER_RECORD_BYTES: u64 = WORKER_FIELDS * HOME_BYTES;
+
+pub copy struct WorkerBinding {
+    owner: u32,
+    plan: WorkerSequencePlan,
+}
+
+pub enum WorkerRole: _ {
+    None = 0,
+    Owner = 1,
+    Schedule = 2,
+    Callback = 3,
+}
+
+pub fn worker_role(binding: Option[WorkerBinding], name: u32) -> u8 {
+    if let Option::Some(bound) = binding {
+        if bound.owner == name {
+            return WorkerRole::Owner;
+        }
+        if bound.plan.schedule_name == name {
+            return WorkerRole::Schedule;
+        }
+        if bound.plan.worker_name == name {
+            return WorkerRole::Callback;
+        }
+    }
+    WorkerRole::None
+}
+
+pub fn worker_parameter_type(binding: Option[WorkerBinding], name: u32) -> Option[u32] {
+    let role = worker_role(binding, name);
+    if role == WorkerRole::Callback || role == WorkerRole::Schedule {
+        if let Option::Some(bound) = binding {
+            return Option::Some(bound.plan.job_type);
+        }
+    }
+    Option::None
+}
+
+pub fn worker_field(in low: L, ty: u32, inst: InstRow, root: u32) -> u64 {
+    if inst.op != Op::Read
+        || inst.n != PLAIN_READ_WORDS
+        || low.program.op(inst.a) != w(root)
+        || low.program.op(add(inst.a, READ_PROJECTIONS)) != 0
+    {
+        return NO_VALUE;
+    }
+    let path = low.program.op(add(inst.a, READ_PATH));
+    if low.program.path(path).n != 1 {
+        return NO_VALUE;
+    }
+    let name = low.program.path_name(path, 0);
+    let variant = struct_variant(in low, ty);
+    for i in 0..w(variant.fc) {
+        let field = low.ctx.world.field(add(w(variant.fa), i));
+        if field.name == name && product_field_type(in low, ty, i) == inst.ty {
+            return i;
+        }
+    }
+    NO_VALUE
+}
+
+fn has_value(in values: ChunkSeq[u64], id: u64) -> bool {
+    for i in 0..values.len() {
+        if values.try_get(i) == Option::Some(id) {
+            return true;
+        }
+    }
+    false
+}
+
+fn references_owner(in low: L, at: u64, root: u32) -> bool {
+    let tag = low.program.tag(at);
+    let word = low.program.op(at);
+    (tag == Tag::Name && word == w(root)) || (tag == Tag::OptName && word == inc(w(root)))
+}
+
+fn resource_uses(
+    in low: L,
+    inst: InstRow,
+    root: u32,
+    in sequences: ChunkSeq[u64],
+    in atomics: ChunkSeq[u64]
+) -> bool {
+    let receiver = call_argument(inst.a, 0);
+    let value = add(receiver, ARGUMENT_VALUE);
+    let owner = add(receiver, ARGUMENT_ROOT);
+    let op = atomic_operation(in low, inst);
+    let sequence_use = sequence_op(in low, inst) == Option::Some(SequenceOp::TryGet)
+        && has_value(in sequences, low.program.op(value));
+    let atomic_use = (op == AtomicBuiltin::Load || op == AtomicBuiltin::FetchAdd)
+        && has_value(in atomics, low.program.op(value));
+    let receiver_ok = (sequence_use || atomic_use)
+        && low.program.op(receiver) == TyPass::In
+        && low.program.op(owner) == inc(w(root));
+    for at in inst.a..add(inst.a, inst.n) {
+        if references_owner(in low, at, root) && !(receiver_ok && at == owner) {
+            return false;
+        }
+        if low.program.tag(at) == Tag::Value {
+            let value_id = low.program.op(at);
+            if (has_value(in sequences, value_id) || has_value(in atomics, value_id))
+                && !(receiver_ok && at == value)
+            {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+pub fn worker_body_valid(in low: L, f: FnR, row: FnRow, plan: WorkerSequencePlan) -> bool {
+    let layout = match worker_layout(in low, plan.job_type) {
+        Option::Some(layout) => layout,
+        Option::None => return false,
+    };
+    if layout.atomic != plan.atomic_field || layout.sequence != plan.sequence_field {
+        return false;
+    }
+    let root = low.ast.param(f.param_start).name;
+    let mut sequences = ChunkSeq::new[u64]();
+    let mut atomics = ChunkSeq::new[u64]();
+    for block in row.b0..add(row.b0, row.bc) {
+        let b = low.program.block(block);
+        for i in b.i0..add(b.i0, b.ic) {
+            let inst = low.program.inst(i);
+            let member = worker_field(in low, plan.job_type, inst, root);
+            if member == NO_VALUE {
+                continue;
+            }
+            let pass = low.program.op(add(inst.a, READ_PASS));
+            if pass != TyPass::In && (member != layout.scalar || pass != TyPass::Sink) {
+                return false;
+            }
+            if member == layout.sequence {
+                sequences.push(w(inst.dest));
+            } else if member == layout.atomic {
+                atomics.push(w(inst.dest));
+            }
+        }
+    }
+    for block in row.b0..add(row.b0, row.bc) {
+        let b = low.program.block(block);
+        for i in b.i0..add(b.i0, b.ic) {
+            let inst = low.program.inst(i);
+            if inst.fallible != 0 || inst.op == Op::Handle || inst.op == Op::Closure {
+                return false;
+            }
+            if worker_field(in low, plan.job_type, inst, root) == NO_VALUE
+                && !resource_uses(in low, inst, root, in sequences, in atomics)
+            {
+                return false;
+            }
+        }
+        for at in b.ta..add(b.ta, b.tn) {
+            let id = low.program.op(at);
+            if references_owner(in low, at, root)
+                || (low.program.tag(at) == Tag::Value
+                    && (has_value(in sequences, id) || has_value(in atomics, id)))
+            {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+pub fn plan_job_data(in low: L, inst: InstRow, block: u64, inout m: Function) -> bool {
+    for i in 0..WORKER_FIELDS {
+        let at = add(add(inst.a, DATA_HEADER_WORDS), wrapping_mul(i, DATA_FIELD_WORDS));
+        if !plan_value(in low, low.program.op(inc(at)), block, inout m) {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn plan_job_definition(
+    in low: L,
+    f: FnR,
+    inst: InstRow,
+    block: u64,
+    inout m: Function
+) -> Option[bool] {
+    if m.worker_role != WorkerRole::Owner && m.worker_role != WorkerRole::Callback {
+        return Option::None;
+    }
+    let plan = match m.worker {
+        Option::Some(bound) => bound.plan,
+        Option::None => return Option::None,
+    };
+    if m.worker_role == WorkerRole::Owner && inst.op == Op::Data && inst.dest == plan.job_value {
+        return Option::Some(plan_job_data(in low, inst, block, inout m));
+    }
+    let root = if m.worker_role == WorkerRole::Owner {
+        plan.job_owner
+    } else {
+        low.ast.param(f.param_start).name
+    };
+    if worker_field(in low, plan.job_type, inst, root) == NO_VALUE {
+        return Option::None;
+    }
+    let value = place_value(in low, f, root, in m);
+    Option::Some(value != NO_VALUE && m.use_in(value, block))
+}
+
+pub fn lower_job_data(
+    in low: L,
+    inst: InstRow,
+    block: u64,
+    plan: WorkerSequencePlan,
+    inout m: Function
+) -> bool {
+    if inst.dest != plan.job_value || inst.ty != plan.job_type {
+        return false;
+    }
+    let pointer = m.record(STACK_ADDRESS, HOME_SLOT, m.job_home, 0);
+    let variant = struct_variant(in low, inst.ty);
+    for i in 0..WORKER_FIELDS {
+        let name = low.ctx.world.field(add(w(variant.fa), i)).name;
+        let field = struct_member(in low, inst, name);
+        if field == NO_VALUE {
+            return false;
+        }
+        let value = m.read(add(m.arguments, field), block);
+        if value == NO_VALUE {
+            return false;
+        }
+        m.store_addressed(pointer, value, ScalarKind::U64, wrapping_mul(i, HOME_BYTES));
+    }
+    m.define(add(m.arguments, w(inst.dest)), block, pointer)
+}
+
+pub fn lower_job_field(
+    in low: L,
+    f: FnR,
+    inst: InstRow,
+    block: u64,
+    plan: WorkerSequencePlan,
+    inout m: Function
+) -> Option[bool] {
+    let root = n32(low.program.op(inst.a));
+    let allowed = if m.worker_role == WorkerRole::Owner {
+        plan.job_owner
+    } else {
+        low.ast.param(f.param_start).name
+    };
+    if root != allowed {
+        return Option::None;
+    }
+    let field = worker_field(in low, plan.job_type, inst, root);
+    if field == NO_VALUE {
+        return Option::None;
+    }
+    let owner = place_value(in low, f, root, in m);
+    let pointer = m.read(owner, block);
+    if pointer == NO_VALUE {
+        return Option::Some(false);
+    }
+    let value = m.record(LOAD, pointer, wrapping_mul(field, HOME_BYTES), QWORD_BITS);
+    Option::Some(m.define(add(m.arguments, w(inst.dest)), block, value))
+}
+
+pub fn lower_worker_get(
+    in low: L,
+    f: FnR,
+    inst: InstRow,
+    block: u64,
+    inout m: Function
+) -> Option[bool] {
+    if sequence_op(in low, inst) != Option::Some(SequenceOp::TryGet) {
+        return Option::None;
+    }
+    let data = match sequence_argument(in low, inst, 0) {
+        Option::Some(arg) => arg,
+        Option::None => return Option::Some(false),
+    };
+    if data.root != inc(w(low.ast.param(f.param_start).name)) {
+        return Option::None;
+    }
+    let offset = match sequence_argument(in low, inst, 1) {
+        Option::Some(arg) => arg,
+        Option::None => return Option::Some(false),
+    };
+    let sequence = m.read(add(m.arguments, data.value), block);
+    let index = m.read(add(m.arguments, offset.value), block);
+    if sequence == NO_VALUE || index == NO_VALUE {
+        return Option::Some(false);
+    }
+    let (present, value) = checked_word(sequence, index, inout m);
+    Option::Some(m.define_word_option(in low, inst, block, present, value))
+}
+
+pub fn worker_instruction(
+    in low: L,
+    f: FnR,
+    inst: InstRow,
+    block: u64,
+    inout m: Function,
+    inout graph: CallGraph
+) -> Option[bool] {
+    let role = m.worker_role;
+    if role != WorkerRole::Owner && role != WorkerRole::Callback {
+        return Option::None;
+    }
+    let plan = match m.worker {
+        Option::Some(bound) => bound.plan,
+        Option::None => return Option::None,
+    };
+    if role == WorkerRole::Owner {
+        if let Option::Some(ok) = lower_hosted_local(
+            in low,
+            inst,
+            block,
+            plan,
+            inout m,
+            inout graph
+        ) {
+            return Option::Some(ok);
+        }
+        if inst.op == Op::Data && inst.dest == plan.job_value {
+            return Option::Some(lower_job_data(in low, inst, block, plan, inout m));
+        }
+    }
+    if let Option::Some(ok) = lower_job_field(in low, f, inst, block, plan, inout m) {
+        return Option::Some(ok);
+    }
+    if role == WorkerRole::Callback {
+        return lower_worker_get(in low, f, inst, block, inout m);
+    }
+    Option::None
+}
+
+pub fn worker_cleanup(block: u64, inout m: Function, inout graph: CallGraph) -> bool {
+    if m.worker_role == WorkerRole::Owner {
+        if let Option::Some(bound) = m.worker {
+            return close_worker_sequence(block, bound.plan, inout m, inout graph);
+        }
+    }
+    true
+}
+
+pub fn worker_call_signature(in low: L, f: FnR, in m: Function) -> bool {
+    m.worker_role == WorkerRole::Owner
+        && worker_role(m.worker, f.name) == WorkerRole::Schedule
+        && sysv_worker_shape(in low, f, worker_parameter_type(m.worker, f.name))
+}
+
+pub fn worker_callback_item(in low: L, f: FnR, ty: u32, in m: Function) -> bool {
+    m.worker_role == WorkerRole::Owner
+        && worker_role(m.worker, f.name) == WorkerRole::Callback
+        && function_item_shape(in low, f, ty)
+}
+
+pub copy struct WorkerContext {
+    binding: Option[WorkerBinding],
+    role: u8,
+    constructor: Option[u32],
+}
+
+pub fn worker_context(
+    in low: L,
+    f: FnR,
+    row: FnRow,
+    binding: Option[WorkerBinding],
+    exported: bool
+) -> Option[WorkerContext] {
+    let role = worker_role(binding, f.name);
+    let mut constructor = Option::None;
+    if let Option::Some(bound) = binding {
+        if role == WorkerRole::Owner {
+            constructor = Option::Some(bound.plan.constructor);
+        } else if role == WorkerRole::Callback && !worker_body_valid(in low, f, row, bound.plan) {
+            return Option::None;
+        }
+        if (role == WorkerRole::Schedule || role == WorkerRole::Callback)
+            && (exported || !sysv_worker_shape(in low, f, Option::Some(bound.plan.job_type)))
+        {
+            return Option::None;
+        }
+    }
+    Option::Some(WorkerContext { binding: binding, role: role, constructor: constructor })
+}
+
+pub fn storage_plan(
+    in low: L,
+    f: FnR,
+    row: FnRow,
+    binding: Option[WorkerBinding],
+    exported: bool,
+    builder: bool
+) -> Option[(WorkerContext, SequenceFrame, AtomicFrame)] {
+    let worker = worker_context(in low, f, row, binding, exported)?;
+    let sequences = plan_sequence_frame(in low, f, row, builder, worker.constructor)?;
+    let atomics = plan_atomic_frame(in low, f, row, worker.binding, worker.role)?;
+    Option::Some((worker, sequences, atomics))
+}
+
+pub fn reserve_worker_storage(bytes: u64, inout m: Function) -> u64 {
+    let mut next = bytes;
+    if m.atomic_frame.bytes != 0 {
+        let mask = wrapping_sub(HOME_BYTES, 1);
+        m.atomic_home = add(next, mask) & ~mask;
+        next = add(m.atomic_home, m.atomic_frame.bytes);
+    }
+    if m.worker_role == WorkerRole::Owner {
+        m.job_home = next;
+        next = add(next, WORKER_RECORD_BYTES);
+    }
+    next
+}
+
+pub fn bind_worker(in low: L, f: FnR, row: FnRow) -> Option[WorkerBinding] {
+    let plan = plan_worker_sequence(in low, f, row)?;
+    Option::Some(WorkerBinding { owner: f.name, plan: plan })
+}

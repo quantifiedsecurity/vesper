@@ -1,0 +1,398 @@
+//! Stage 2 type checking for vector and fixed-array calls.
+use @vesper/check-data::types::{TyKind, default_type};
+use @vesper/check-data::util::{n32, u64_at};
+use @vesper/place-ir-lower::ast::{Ast, Ex};
+use self::traits::{split_last_colon};
+use self::typecheck::{
+    NONE32, REPLACE_OPERATION, Tc, call_arg_expr, check_expr, constrain_literals, is_op,
+    record_span, retype_span, span_ty
+};
+use self::vector_operand::{
+    VI_NONE, VI_SPLAT, VI_FROM, VI_BINARY, VI_UNARY, VI_MUL_ADD, VI_CONVERT, VI_SHIFT, VI_COMPARE,
+    VI_SELECT, VI_MASK_BINARY, VI_MASK_NOT, VI_MASK_COUNT, VI_MASK_TEST, VI_REDUCE, VI_EXTRACT,
+    VI_REPLACE, VI_SHUFFLE, VI_LOAD_MASKED, VI_IN_BOUNDS, VI_ACTIVE, VI_LOAD, VI_STORE,
+    VI_STORE_MASKED, VI_ISA_SUPPORTED, VC_TO_BITS, VC_FROM_BITS, VC_WIDEN, VC_NARROW, VG_VEC,
+    VG_MASK, VG_LANE, VG_U64, VG_STRING, VECTOR_SHAPE_ARGS, VECTOR_LOAD_ARGS, VECTOR_STORE_ARGS,
+    VECTOR_AT_ARG, VECTOR_STORED_ARG, vector_takes_shape, vector_mask_result, vector_mask_operand,
+    vector_operand
+};
+
+// The family and conversion a `Vec::`/`Mask::` method names, (VI_NONE, 0)
+// outside them.
+fn vector_family(in tc: Tc, qual: u32, m: u32) -> (u8, u8) {
+    if qual == tc.world.k.vec {
+        if is_op(in tc, m, in "splat") {
+            return (VI_SPLAT, 0);
+        }
+        if is_op(in tc, m, in "from") {
+            return (VI_FROM, 0);
+        }
+        if is_op(in tc, m, in "add")
+            || is_op(in tc, m, in "sub")
+            || is_op(in tc, m, in "mul")
+            || is_op(in tc, m, in "div")
+            || is_op(in tc, m, in "min")
+            || is_op(in tc, m, in "max")
+            || is_op(in tc, m, in "and")
+            || is_op(in tc, m, in "or")
+            || is_op(in tc, m, in "xor")
+            || is_op(in tc, m, in "saturating_add")
+            || is_op(in tc, m, in "saturating_sub")
+        {
+            return (VI_BINARY, 0);
+        }
+        if is_op(in tc, m, in "not")
+            || is_op(in tc, m, in "sqrt")
+            || is_op(in tc, m, in "abs")
+            || is_op(in tc, m, in "neg")
+        {
+            return (VI_UNARY, 0);
+        }
+        if is_op(in tc, m, in "mul_add") {
+            return (VI_MUL_ADD, 0);
+        }
+        if is_op(in tc, m, in "to_bits") {
+            return (VI_CONVERT, VC_TO_BITS);
+        }
+        if is_op(in tc, m, in "from_bits") {
+            return (VI_CONVERT, VC_FROM_BITS);
+        }
+        if is_op(in tc, m, in "widen_f64") {
+            return (VI_CONVERT, VC_WIDEN);
+        }
+        if is_op(in tc, m, in "nearest_f32") {
+            return (VI_CONVERT, VC_NARROW);
+        }
+        if is_op(in tc, m, in "load") {
+            return (VI_LOAD, 0);
+        }
+        if is_op(in tc, m, in "store") {
+            return (VI_STORE, 0);
+        }
+        if is_op(in tc, m, in "store_masked") {
+            return (VI_STORE_MASKED, 0);
+        }
+        if is_op(in tc, m, in "shl") || is_op(in tc, m, in "shr") {
+            return (VI_SHIFT, 0);
+        }
+        if is_op(in tc, m, in "eq")
+            || is_op(in tc, m, in "ne")
+            || is_op(in tc, m, in "lt")
+            || is_op(in tc, m, in "le")
+            || is_op(in tc, m, in "gt")
+            || is_op(in tc, m, in "ge")
+        {
+            return (VI_COMPARE, 0);
+        }
+        if is_op(in tc, m, in "select") {
+            return (VI_SELECT, 0);
+        }
+        if is_op(in tc, m, in "reduce_add")
+            || is_op(in tc, m, in "reduce_xor")
+            || is_op(in tc, m, in "reduce_or")
+            || is_op(in tc, m, in "reduce_and")
+            || is_op(in tc, m, in "reduce_min")
+            || is_op(in tc, m, in "reduce_max")
+        {
+            return (VI_REDUCE, 0);
+        }
+        if is_op(in tc, m, in "extract") {
+            return (VI_EXTRACT, 0);
+        }
+        if is_op(in tc, m, in REPLACE_OPERATION) {
+            return (VI_REPLACE, 0);
+        }
+        if is_op(in tc, m, in "shuffle") {
+            return (VI_SHUFFLE, 0);
+        }
+        if is_op(in tc, m, in "load_masked") {
+            return (VI_LOAD_MASKED, 0);
+        }
+        return (VI_NONE, 0);
+    }
+    if qual == tc.world.k.mask {
+        if is_op(in tc, m, in "and") || is_op(in tc, m, in "or") || is_op(in tc, m, in "xor") {
+            return (VI_MASK_BINARY, 0);
+        }
+        if is_op(in tc, m, in "not") {
+            return (VI_MASK_NOT, 0);
+        }
+        if is_op(in tc, m, in "count") || is_op(in tc, m, in "bitmask") {
+            return (VI_MASK_COUNT, 0);
+        }
+        if is_op(in tc, m, in "any") || is_op(in tc, m, in "all") {
+            return (VI_MASK_TEST, 0);
+        }
+        if is_op(in tc, m, in "in_bounds") {
+            return (VI_IN_BOUNDS, 0);
+        }
+        if is_op(in tc, m, in "active") {
+            return (VI_ACTIVE, 0);
+        }
+        return (VI_NONE, 0);
+    }
+    if is_op(in tc, qual, in "Isa") && is_op(in tc, m, in "supported") {
+        return (VI_ISA_SUPPORTED, 0);
+    }
+    (VI_NONE, 0)
+}
+
+// The `(elem, lanes)` type arguments of a `Vec[T, N]` (kind k.vec) or
+// `Mask[T, N]` (k.mask) type, (NONE32, NONE32) for any other type.
+fn vector_shape(in tc: Tc, ty: u32, kind: u32) -> (u32, u32) {
+    if tc.types.kind(ty) == TyKind::Named
+        && tc.types.name(ty) == kind
+        && tc.types.arity(ty) == VECTOR_SHAPE_ARGS
+    {
+        (tc.types.arg(ty, 0), tc.types.arg(ty, 1))
+    } else {
+        (NONE32, NONE32)
+    }
+}
+
+fn vector_type(inout tc: Tc, kind: u32, elem: u32, lanes: u32) -> u32 {
+    tc.scratch1.clear();
+    tc.scratch1.push(elem);
+    tc.scratch1.push(lanes);
+    tc.types.named(kind, in tc.scratch1)
+}
+
+// The lane type a conversion of `elem` lanes produces (`Conv::target`).
+fn convert_target(inout tc: Tc, conv: u8, elem: u32) -> u32 {
+    let name = tc.types.name(elem);
+    let target = if conv == VC_TO_BITS {
+        if name == tc.world.k.f32_ {
+            tc.world.k.u32_
+        } else {
+            tc.world.k.u64_
+        }
+    } else if conv == VC_NARROW || (conv == VC_FROM_BITS && name == tc.world.k.u32_) {
+        tc.world.k.f32_
+    } else {
+        tc.world.k.f64_
+    };
+    tc.types.named0(target)
+}
+
+// Checks every argument of `e` from `from` on against Infer.
+fn vector_fallback(inout tc: Tc, in a: Ast, e: Ex, from: u64) {
+    for i in from..e.n {
+        let _ = check_expr(inout tc, in a, call_arg_expr(in a, e, i), tc.infer_ty);
+    }
+}
+
+// The `[T, N]` type arguments of `e`, (NONE32, NONE32) without them.
+fn explicit_vector_shape(in tc: Tc, in a: Ast, e: Ex) -> (u32, u32) {
+    if e.m != VECTOR_SHAPE_ARGS {
+        return (NONE32, NONE32);
+    }
+    let elem = n32(u64_at(in a.xs, e.c));
+    let lanes = n32(u64_at(in a.xs, wrapping_add(e.c, 1)));
+    if tc.types.kind(lanes) != TyKind::Named || tc.types.arity(lanes) != 0 {
+        return (NONE32, NONE32);
+    }
+    (elem, lanes)
+}
+
+// The type of a reserved vector call, None outside the vector namespaces.
+pub fn check_vector_call(inout tc: Tc, in a: Ast, e: Ex, cname: u32, expected: u32) -> Option[u32] {
+    let (qual, m) = split_last_colon(inout tc.names, cname);
+    if qual == NONE32 {
+        return Option::None;
+    }
+    let (fam, conv) = vector_family(in tc, qual, m);
+    if fam == VI_NONE {
+        return Option::None;
+    }
+    let ty = vector_call_type(inout tc, in a, e, fam, conv, expected);
+    record_span(inout tc, e.s0, e.s1, ty);
+    Option::Some(ty)
+}
+
+fn vector_call_type(inout tc: Tc, in a: Ast, e: Ex, fam: u8, conv: u8, expected: u32) -> u32 {
+    let vec_k = tc.world.k.vec;
+    let mask_k = tc.world.k.mask;
+    if fam == VI_ISA_SUPPORTED {
+        return tc.bool_ty;
+    }
+    let mut first_ty = NONE32;
+    if fam == VI_LOAD_MASKED && e.n > 0 {
+        first_ty = check_expr(inout tc, in a, call_arg_expr(in a, e, 0), tc.infer_ty);
+        let fname = tc.types.name(first_ty);
+        if tc.types.kind(first_ty) == TyKind::Named
+            && (fname == tc.world.k.chunk_seq || fname == tc.world.k.slice)
+        {
+            return vector_slice_io(inout tc, in a, e, fam, expected, true);
+        }
+    }
+    if fam == VI_LOAD || fam == VI_STORE || fam == VI_STORE_MASKED {
+        return vector_slice_io(inout tc, in a, e, fam, expected, false);
+    }
+    let result_k = if vector_mask_result(fam) {
+        mask_k
+    } else {
+        vec_k
+    };
+    let (xe, xl) = vector_shape(in tc, expected, result_k);
+    let mut elem = NONE32;
+    let mut lanes = NONE32;
+    let mut rest: u64 = 0;
+    if vector_takes_shape(fam) {
+        let (ee, el) = explicit_vector_shape(in tc, in a, e);
+        if ee != NONE32 {
+            elem = ee;
+            lanes = el;
+        } else if e.m == 0 && xe != NONE32 {
+            elem = xe;
+            lanes = xl;
+        } else {
+            vector_fallback(inout tc, in a, e, if first_ty == NONE32 { 0 } else { 1 });
+            return tc.infer_ty;
+        }
+        if first_ty != NONE32 {
+            rest = 1;
+        }
+    } else {
+        if e.n == 0 {
+            return tc.infer_ty;
+        }
+        let operand_k = if vector_mask_operand(fam) {
+            mask_k
+        } else {
+            vec_k
+        };
+        let goal = if xe != NONE32 && operand_k == result_k && fam != VI_CONVERT {
+            vector_type(inout tc, operand_k, xe, xl)
+        } else {
+            tc.infer_ty
+        };
+        let t = check_expr(inout tc, in a, call_arg_expr(in a, e, 0), goal);
+        let (oe, ol) = vector_shape(in tc, t, operand_k);
+        if oe == NONE32 {
+            vector_fallback(inout tc, in a, e, 1);
+            return tc.infer_ty;
+        }
+        elem = oe;
+        lanes = ol;
+        rest = 1;
+    }
+    let vec_ty = vector_type(inout tc, vec_k, elem, lanes);
+    let mask_ty = vector_type(inout tc, mask_k, elem, lanes);
+    for i in rest..e.n {
+        let g = vector_operand(fam, i, e.n);
+        let goal = if g == VG_VEC {
+            vec_ty
+        } else if g == VG_MASK {
+            mask_ty
+        } else if g == VG_LANE {
+            elem
+        } else if g == VG_U64 {
+            tc.u64_ty
+        } else if g == VG_STRING {
+            tc.types.named0(tc.world.k.string)
+        } else {
+            tc.infer_ty
+        };
+        let _ = check_expr(inout tc, in a, call_arg_expr(in a, e, i), goal);
+    }
+    if fam == VI_CONVERT {
+        let target = convert_target(inout tc, conv, elem);
+        return vector_type(inout tc, vec_k, target, lanes);
+    }
+    if fam == VI_MASK_COUNT {
+        return tc.u64_ty;
+    }
+    if fam == VI_MASK_TEST {
+        return tc.bool_ty;
+    }
+    if fam == VI_REDUCE || fam == VI_EXTRACT {
+        return elem;
+    }
+    if result_k == mask_k { mask_ty } else { vec_ty }
+}
+
+// `Vec::load[T, N](in s, at)`, `Vec::store(inout s, at, v)` and their
+// masked forms on a `Slice[T]` or `ChunkSeq[T]` (Rust's `vector_slice_io`).
+// `first_done` when the sequence argument is already checked.
+fn vector_slice_io(
+    inout tc: Tc,
+    in a: Ast,
+    e: Ex,
+    fam: u8,
+    expected: u32,
+    first_done: bool
+) -> u32 {
+    let store = fam == VI_STORE || fam == VI_STORE_MASKED;
+    let arity = if store {
+        VECTOR_STORE_ARGS
+    } else {
+        VECTOR_LOAD_ARGS
+    };
+    if e.n != arity {
+        vector_fallback(inout tc, in a, e, if first_done { 1 } else { 0 });
+        return if store { tc.unit_ty } else { tc.infer_ty };
+    }
+    if !first_done {
+        let _ = check_expr(inout tc, in a, call_arg_expr(in a, e, 0), tc.infer_ty);
+    }
+    let _ = check_expr(inout tc, in a, call_arg_expr(in a, e, VECTOR_AT_ARG), tc.u64_ty);
+    if store {
+        let _ = check_expr(inout tc, in a, call_arg_expr(in a, e, VECTOR_STORED_ARG), tc.infer_ty);
+        return tc.unit_ty;
+    }
+    let (ee, el) = explicit_vector_shape(in tc, in a, e);
+    if ee != NONE32 {
+        return vector_type(inout tc, tc.world.k.vec, ee, el);
+    }
+    if e.m == 0 {
+        let vec_k = tc.world.k.vec;
+        let (xe, _xl) = vector_shape(in tc, expected, vec_k);
+        if xe != NONE32 {
+            return expected;
+        }
+    }
+    tc.infer_ty
+}
+
+// ----- Array element writes --------------------------------------------------
+// `a.set(i, v)` on an array `[T; N]`: Rust's arrays lowering rewrites it to
+// the element write `a[i] = v`, whose `(i, v)` pair has the callee's span.
+pub const ARRAY_SET_ARGS: u64 = 2;
+const ARRAY_SET_VALUE_ARG: u64 = 1;
+
+// The element type of an array (a tuple of one repeated type), else NONE32.
+pub fn array_element(in tc: Tc, ty: u32) -> u32 {
+    if tc.types.kind(ty) != TyKind::Tuple || tc.types.arity(ty) == 0 {
+        return NONE32;
+    }
+    let first = tc.types.arg(ty, 0);
+    for i in 1..tc.types.arity(ty) {
+        if tc.types.arg(ty, i) != first {
+            return NONE32;
+        }
+    }
+    first
+}
+
+pub fn check_array_set(inout tc: Tc, in a: Ast, e: Ex, ce: Ex, element: u32) -> u32 {
+    let index = check_expr(inout tc, in a, call_arg_expr(in a, e, 0), tc.u64_ty);
+    let value = call_arg_expr(in a, e, ARRAY_SET_VALUE_ARG);
+    let _value = check_expr(inout tc, in a, value, element);
+    // An aggregate value's literals take the element's types, as Rust's
+    // `expr_expected` constrains them; Rust's table keeps the type the
+    // aggregate itself was checked at.
+    let value_ex = a.ex(value);
+    let checked = span_ty(in tc, value_ex.s0, value_ex.s1);
+    constrain_literals(inout tc, in a, value, element);
+    if checked != NONE32 {
+        retype_span(inout tc, value_ex.s0, value_ex.s1, checked);
+    }
+    let index_ty = default_type(inout tc.types, index);
+    tc.scratch1.clear();
+    tc.scratch1.push(index_ty);
+    tc.scratch1.push(element);
+    let pair = tc.types.tuple(in tc.scratch1);
+    record_span(inout tc, ce.s0, ce.s1, pair);
+    record_span(inout tc, e.s0, e.s1, tc.unit_ty);
+    tc.unit_ty
+}

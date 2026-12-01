@@ -38,7 +38,7 @@ use @vesper/check-data::types::{
 };
 use @vesper/check-data::util::{copy_seq, n32, u32_at, u64_at, w};
 use @vesper/check-data::world::{set_by_symbol};
-use @vesper/place-ir-lower::ast::{Ast as IrAst, FnR};
+use @vesper/place-ir-lower::ast::{Ast as IrAst, Ex, FnR};
 use @vesper/wasm-backend::ir::{Pair};
 
 const NONE32: u32 = 4294967295;
@@ -49,6 +49,8 @@ const LOW32: u64 = 4294967295;
 const KEY_JOIN: u8 = 46;
 // `$`, which joins the parts of generated names.
 const DOLLAR: u8 = 36;
+const COLON: u8 = 58;
+const PATH_SEPARATOR_BYTES: u64 = 2;
 // src/fip.rs `BOX_TYPE`, crates/vesper-core/src/ast.rs `DYN_TYPE` and
 // src/dyn_trait.rs `VTABLE_STUB`.
 const BOX_TYPE: Str = "Box";
@@ -723,6 +725,72 @@ pub struct TraitCalls {
     cos: ChunkSeq[BoxCo],
 }
 
+impl TraitCalls {
+    pub fn record_model_method(
+        inout self,
+        in tr: TraitInfo,
+        caller: u32,
+        model: u32,
+        method: u32,
+        call: Ex
+    ) -> u32 {
+        if model == NONE32 {
+            return NONE32;
+        }
+        for ci in 0..tr.confs.len() {
+            let conf = conf_at(in tr, ci);
+            if conf.model == model {
+                let target = conf_fn(in tr, ci, method);
+                if target != NONE32 {
+                    self.calls.push(TraitCall {
+                        s0: call.s0,
+                        s1: call.s1,
+                        caller: caller,
+                        target: target,
+                        recv: conf.self_ty,
+                        stub: false,
+                        boxed: false,
+                        trait_name: conf.trait_name,
+                        method: method
+                    });
+                }
+                return target;
+            }
+        }
+        NONE32
+    }
+}
+
+pub fn split_last_colon(inout names: Names, sym: u32) -> (u32, u32) {
+    let n = names.size(sym);
+    let mut split: u64 = NONE64;
+    let mut i: u64 = 0;
+    loop {
+        if wrapping_add(i, 1) >= n {
+            break;
+        }
+        if names.byte(sym, i) == COLON && names.byte(sym, wrapping_add(i, 1)) == COLON {
+            split = i;
+        }
+        i = wrapping_add(i, 1);
+    }
+    if split == NONE64 {
+        return (NONE32, sym);
+    }
+    let mut qb = ChunkSeq::new[u8]();
+    qb.reserve(split);
+    for k in 0..split {
+        qb.push(names.byte(sym, k));
+    }
+    let mut sb = ChunkSeq::new[u8]();
+    let s0 = wrapping_add(split, PATH_SEPARATOR_BYTES);
+    sb.reserve(wrapping_sub(n, s0));
+    for k in s0..n {
+        sb.push(names.byte(sym, k));
+    }
+    (names.intern(in qb.as_slice()), names.intern(in sb.as_slice()))
+}
+
 pub fn trait_calls_new() -> TraitCalls {
     TraitCalls {
         calls: ChunkSeq::new[TraitCall](),
@@ -1097,12 +1165,8 @@ pub fn find_rename(in plan: MonoPlan, ctx: u32, s0: u64, s1: u64) -> Option[Rena
     }
 }
 
-fn fn_of(in a: IrAst, sym: u32) -> Option[FnR] {
-    let i = u32_at(in a.fn_by_key, w(sym));
-    if i == 0 {
-        return Option::None;
-    }
-    a.fns.try_get(wrapping_sub(w(i), 1))
+pub fn fn_of(in a: IrAst, sym: u32) -> Option[FnR] {
+    a.fns.try_get(a.fn_index(sym))
 }
 
 fn first_pass(in a: IrAst, sym: u32) -> u8 {

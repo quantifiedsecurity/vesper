@@ -1,0 +1,117 @@
+//! Native transfer of a uniquely owned String through a caller-owned header.
+use @vesper/check-data::types::{TyPass};
+use @vesper/check-data::util::{add, n32, w};
+use @vesper/hybrid-native-backend::scalar::{LOAD, NO_VALUE, STORE_QWORD};
+use @vesper/hybrid-native-backend::x86_64::{QWORD_BITS};
+use @vesper/place-ir::{InstRow, Op};
+use @vesper/place-ir-lower::ast::{FnR};
+use @vesper/place-ir-lower::lower::{L};
+use self::abi::{ScalarKind, scalar_kind};
+use self::borrowed_bytes::{HEADER_BYTES};
+use self::call_abi::{CallArguments};
+use self::call_graph::{ARGUMENT_VALUE, CallGraph, call_argument, call_arity};
+use self::native::{ARGUMENT_PATH, Function, HOME_BYTES};
+
+const HEADER_WORDS: u64 = HEADER_BYTES / HOME_BYTES;
+const STRING_RESULT_PARAMETERS: u64 = 3;
+
+fn is_text_loan(kind: u8) -> bool {
+    kind == ScalarKind::TextView || kind == ScalarKind::LocalString
+}
+
+pub fn owned_string_signature(in low: L, f: FnR) -> bool {
+    if !f.has_body
+        || f.ext_count != 0
+        || f.generic_count != 0
+        || f.effects != low.ctx.types.empty_row
+        || f.param_count > STRING_RESULT_PARAMETERS
+        || scalar_kind(in low, f.result) != ScalarKind::LocalString
+    {
+        return false;
+    }
+    for i in 0..f.param_count {
+        let param = low.ast.param(add(f.param_start, i));
+        let kind = scalar_kind(in low, param.ty);
+        if param.pass != TyPass::In
+            || param.proj_count != 0
+            || (kind != ScalarKind::U64 && kind != ScalarKind::TextView)
+        {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn string_producer(in low: L, inst: InstRow) -> u64 {
+    if inst.op != Op::Call || scalar_kind(in low, inst.ty) != ScalarKind::LocalString {
+        return NO_VALUE;
+    }
+    let name = low.ctx.world.borrowed_text_target(n32(low.program.op(inst.a)));
+    let index = low.ast.fn_index(name);
+    if index >= low.ast.fns.len() {
+        return NO_VALUE;
+    }
+    let f = low.ast.function(index);
+    if f.result != inst.ty
+        || !owned_string_signature(in low, f)
+        || call_arity(in low, inst) != f.param_count
+    {
+        return NO_VALUE;
+    }
+    index
+}
+
+pub fn lower_string_call(
+    in low: L,
+    inst: InstRow,
+    block: u64,
+    inout m: Function,
+    inout graph: CallGraph
+) -> u64 {
+    let index = string_producer(in low, inst);
+    let output = m.string_owner_address(inst.dest);
+    if index == NO_VALUE || output == NO_VALUE {
+        return NO_VALUE;
+    }
+    let f = low.ast.function(index);
+    let mut args = CallArguments::new();
+    args.push(output, 0, inout m);
+    for i in 0..f.param_count {
+        let formal = low.ast.param(add(f.param_start, i));
+        let expected = scalar_kind(in low, formal.ty);
+        let at = call_argument(inst.a, i);
+        let value = low.program.op(add(at, ARGUMENT_VALUE));
+        let actual = m.kind(value);
+        if low.program.op(at) != TyPass::In
+            || low.program.path(low.program.op(add(at, ARGUMENT_PATH))).n != 0
+            || (actual == ScalarKind::LocalString && !m.string_owners.contains(n32(value)))
+            || (actual != expected && !(is_text_loan(actual) && is_text_loan(expected)))
+        {
+            return NO_VALUE;
+        }
+        let machine = m.read(add(m.arguments, value), block);
+        if machine == NO_VALUE {
+            return NO_VALUE;
+        }
+        args.push(machine, 0, inout m);
+    }
+    let target = graph.discover(index);
+    if target == NO_VALUE {
+        return NO_VALUE;
+    }
+    let _ = args.call(target, ScalarKind::Unit, false, inout m);
+    output
+}
+
+pub fn transfer_string_result(source: u64, destination: u64, inout m: Function) -> bool {
+    if source == NO_VALUE || destination == NO_VALUE {
+        return false;
+    }
+    for i in 0..HEADER_WORDS {
+        let offset = wrapping_mul(i, HOME_BYTES);
+        let field = m.record(LOAD, source, offset, QWORD_BITS);
+        let _ = m.record(STORE_QWORD, destination, field, offset);
+    }
+    m.clear_string_header(source);
+    true
+}

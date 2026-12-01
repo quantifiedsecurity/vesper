@@ -1,5 +1,3 @@
-#![cfg(feature = "codegen")]
-
 //! Owned cancellation, shutdown and drain of native fibers.
 //!
 //! Runs on every direct-fiber target (Linux x86_64/AArch64, macOS AArch64,
@@ -12,8 +10,8 @@ use std::io;
 use std::rc::Rc;
 use vesper_fiber_abi::abi::exit;
 use vesper_fiber_abi::evidence::{EvidenceRegistry, EvidenceVector};
-use vesper_fiber_abi::prototype::{self, JitPrototype, OptLevel};
 use vesper_fiber_abi::pulse::{CancelPoint, Incomplete, NativeRuntime, NativeTask, TaskOwner};
+use vesper_fiber_codegen::prototype::{self, JitPrototype, OptLevel};
 use vesper_pulse::io_driver::Request;
 use vesper_pulse::scheduler::{Driver, Event, Finished, PollError, Resume, Step};
 use vesper_pulse::select::{self, AnyDriver};

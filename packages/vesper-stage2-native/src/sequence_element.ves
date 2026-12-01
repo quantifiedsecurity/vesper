@@ -1,0 +1,233 @@
+//! Packed bytes and resource-free flat record elements in private sequence frames.
+use @vesper/check-data::types::{TyMode};
+use @vesper/check-data::util::{add};
+use @vesper/hybrid-native-backend::scalar::{
+    ADD, COMPARE, CONSTANT, LOAD, MUL, NO_VALUE, SELECT, STORE_BYTE, STORE_QWORD, SUB, UNSIGNED_LESS
+};
+use @vesper/hybrid-native-backend::x86_64::{BYTE_BITS, QWORD_BITS};
+use @vesper/place-ir::{InstRow};
+use @vesper/place-ir-lower::lower::{L};
+use self::abi::{
+    ENUM_TAG_CELLS, ScalarKind, flat_record_cells, is_integer, is_stack_sequence, product_adt,
+    product_field_type, scalar_kind
+};
+use self::memory::{product_cells, store_fields};
+use self::native::{Function};
+use self::sequence::{
+    DATA_OFFSET, LENGTH_OFFSET, SequenceOp, index_fault, length, sequence_argument
+};
+
+const WORD_BYTES: u64 = QWORD_BITS / BYTE_BITS;
+
+pub copy struct ElementLayout {
+    ty: u32,
+    kind: u8,
+    stride: u64,
+    cells: u64,
+    linear: bool,
+}
+
+pub fn element_layout(in low: L, sequence: u32) -> Option[ElementLayout] {
+    if !is_stack_sequence(scalar_kind(in low, sequence)) {
+        return Option::None;
+    }
+    let ty = low.ctx.types.arg(sequence, 0);
+    let kind = scalar_kind(in low, ty);
+    if kind == ScalarKind::WordSequence {
+        return Option::Some(ElementLayout {
+            ty: ty,
+            kind: kind,
+            stride: WORD_BYTES,
+            cells: 1,
+            linear: false
+        });
+    }
+    if kind == ScalarKind::U8 || kind == ScalarKind::U64 {
+        let stride = if kind == ScalarKind::U8 {
+            1
+        } else {
+            WORD_BYTES
+        };
+        return Option::Some(ElementLayout {
+            ty: ty,
+            kind: kind,
+            stride: stride,
+            cells: 1,
+            linear: false
+        });
+    }
+    let adt = product_adt(in low, ty);
+    let cells = flat_record_cells(in low, ty);
+    let linear = adt.mode == TyMode::Linear;
+    if kind != ScalarKind::Struct || (adt.mode != TyMode::Copy && !linear) || cells == 0 {
+        return Option::None;
+    }
+    for i in 0..cells {
+        let field_kind = scalar_kind(in low, product_field_type(in low, ty, i));
+        if !is_integer(field_kind) && field_kind != ScalarKind::Bool {
+            return Option::None;
+        }
+    }
+    Option::Some(ElementLayout {
+        ty: ty,
+        kind: kind,
+        stride: wrapping_mul(cells, WORD_BYTES),
+        cells: cells,
+        linear: linear
+    })
+}
+
+impl Function {
+    pub fn lower_fixed_sequence(
+        inout self,
+        in low: L,
+        inst: InstRow,
+        block: u64,
+        op: u8,
+        buffer: u64,
+        element: ElementLayout
+    ) -> u64 {
+        let len = length(inout self.words, self.gp_arguments, buffer);
+        let result = scalar_kind(in low, inst.ty);
+        if op == SequenceOp::Length && result == ScalarKind::U64 {
+            return len;
+        }
+        if op == SequenceOp::Finish
+            && element.linear && result == ScalarKind::Unit
+            && self.sequence.finishes(inst.dest)
+        {
+            return self.record(CONSTANT, 0, 0, 0);
+        }
+        if op == SequenceOp::Push && result == ScalarKind::Unit {
+            if element.kind == ScalarKind::WordSequence && !self.sequence.nested_push(inst.dest) {
+                return NO_VALUE;
+            }
+            return self.fixed_push(in low, inst, block, buffer, len, element);
+        }
+        if op == SequenceOp::Get && result == ScalarKind::U8 && element.kind == ScalarKind::U8 {
+            let at = self.word_operand(in low, inst, 1, block);
+            if at == NO_VALUE {
+                return NO_VALUE;
+            }
+            let fault = index_fault(inout self.words, self.gp_arguments, at, len);
+            if !self.raise_index_fault(in low, fault) {
+                return NO_VALUE;
+            }
+            let address = self.fixed_element_address(buffer, at, element.stride);
+            return self.record(LOAD, address, 0, BYTE_BITS);
+        }
+        if op == SequenceOp::Pop && result == ScalarKind::Enum {
+            if element.kind == ScalarKind::WordSequence && !self.sequence.nested_option(inst.dest) {
+                return NO_VALUE;
+            }
+            return self.fixed_pop(in low, inst, block, buffer, len, element);
+        }
+        NO_VALUE
+    }
+
+    fn fixed_element_address(inout self, buffer: u64, at: u64, stride: u64) -> u64 {
+        let data_offset = self.record(CONSTANT, DATA_OFFSET, 0, 0);
+        let data = self.record(ADD, buffer, data_offset, QWORD_BITS);
+        if stride == 1 {
+            return self.record(ADD, data, at, QWORD_BITS);
+        }
+        let cell_bytes = self.record(CONSTANT, stride, 0, 0);
+        let offset = self.record(MUL, at, cell_bytes, QWORD_BITS);
+        self.record(ADD, data, offset, QWORD_BITS)
+    }
+
+    fn fixed_push(
+        inout self,
+        in low: L,
+        inst: InstRow,
+        block: u64,
+        buffer: u64,
+        len: u64,
+        element: ElementLayout
+    ) -> u64 {
+        let value = match sequence_argument(in low, inst, 1) {
+            Option::Some(arg) => add(self.arguments, arg.value),
+            Option::None => return NO_VALUE,
+        };
+        if self.value_kind(value) != element.kind {
+            return NO_VALUE;
+        }
+        let address = self.fixed_element_address(buffer, len, element.stride);
+        if element.kind == ScalarKind::WordSequence {
+            let word = self.read(value, block);
+            if word == NO_VALUE {
+                return NO_VALUE;
+            }
+            let _ = self.record(STORE_QWORD, address, word, 0);
+        } else if element.kind == ScalarKind::U8 {
+            let byte = self.read(value, block);
+            if byte == NO_VALUE {
+                return NO_VALUE;
+            }
+            let _ = self.record(STORE_BYTE, address, byte, 0);
+        } else {
+            match self.product(value) {
+                Option::Some(product) => if product.ty != element.ty {
+                    return NO_VALUE;
+                },
+                Option::None => return NO_VALUE,
+            };
+            let mut fields = ChunkSeq::new[u64]();
+            if !product_cells(in low, value, in self, inout fields)
+                || fields.len() != element.cells
+                || !store_fields(in fields, address, block, inout self)
+            {
+                return NO_VALUE;
+            }
+        }
+        let one = self.record(CONSTANT, 1, 0, 0);
+        let next = self.record(ADD, len, one, QWORD_BITS);
+        let _ = self.record(STORE_QWORD, buffer, next, LENGTH_OFFSET);
+        self.record(CONSTANT, 0, 0, 0)
+    }
+
+    fn fixed_pop(
+        inout self,
+        in low: L,
+        inst: InstRow,
+        block: u64,
+        buffer: u64,
+        len: u64,
+        element: ElementLayout
+    ) -> u64 {
+        let one = self.record(CONSTANT, 1, 0, 0);
+        let index = self.record(SUB, len, one, QWORD_BITS);
+        let present = self.record(COMPARE, index, len, UNSIGNED_LESS);
+        let first = self.define_sequence_option_tag(
+            in low,
+            inst,
+            block,
+            present,
+            element.ty,
+            element.cells
+        );
+        if first == NO_VALUE {
+            return NO_VALUE;
+        }
+        let data = self.fixed_element_address(buffer, index, element.stride);
+        let zero = self.record(CONSTANT, 0, 0, 0);
+        let width = if element.kind == ScalarKind::U8 {
+            BYTE_BITS
+        } else {
+            QWORD_BITS
+        };
+        for i in 0..element.cells {
+            let field = self.record(CONSTANT, wrapping_mul(i, WORD_BYTES), 0, 0);
+            let address = self.record(ADD, data, field, QWORD_BITS);
+            let safe = self.record(SELECT, present, address, buffer);
+            let loaded = self.record(LOAD, safe, 0, width);
+            let payload = self.record(SELECT, present, loaded, zero);
+            if !self.define(add(add(first, ENUM_TAG_CELLS), i), block, payload) {
+                return NO_VALUE;
+            }
+        }
+        let next = self.record(SELECT, present, index, len);
+        let _ = self.record(STORE_QWORD, buffer, next, LENGTH_OFFSET);
+        zero
+    }
+}

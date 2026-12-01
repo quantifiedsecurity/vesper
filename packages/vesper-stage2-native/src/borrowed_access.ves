@@ -1,0 +1,239 @@
+//! Native lowering for reads through standard borrowed byte headers.
+use @vesper/check-data::types::{TyPass};
+use @vesper/check-data::util::{add, w};
+use @vesper/hybrid-native-backend::scalar::{COMPARE, CONSTANT, EQUAL, NO_VALUE, STACK_ADDRESS};
+use @vesper/place-ir::{FnRow, InstRow, Op, PoolKind, Tag};
+use @vesper/place-ir-lower::lower::{L};
+use self::abi::{ENUM_TAG_CELLS, ScalarKind, scalar_kind};
+use self::borrowed_bytes::{ByteView, init_fallback, read_byte, view_length};
+use self::call_graph::{ARGUMENT_VALUE, ARGUMENT_WORDS, CALL_ARGUMENTS, CALL_COUNT, call_argument};
+use self::native::{Function, HOME_SLOT};
+use self::sequence::{sequence_argument};
+
+const RECEIVER_ARGUMENT: u64 = 0;
+const INDEX_ARGUMENT: u64 = 1;
+const LENGTH_ARGUMENTS: u64 = 1;
+const ACCESS_ARGUMENTS: u64 = 2;
+const BYTE_PAYLOAD_CELLS: u64 = 1;
+const TEXT_LENGTH: Str = "Str(Len)";
+const TEXT_GET: Str = "Str(ByteAt)";
+const TEXT_TRY: Str = "Str(TryByteAt)";
+const TEXT_BYTES: Str = "Str(AsBytes)";
+const SLICE_LENGTH: Str = "SliceLen";
+const SLICE_GET: Str = "SliceGet";
+const SLICE_TRY: Str = "TryGet";
+
+enum ReadOp: _ {
+    Length = 0,
+    Checked = 1,
+    Optional = 2,
+    Bytes = 3,
+}
+
+fn label(in low: L, inst: InstRow, args: u64) -> Option[u32] {
+    if inst.op != Op::Seq
+        || inst.n != add(CALL_ARGUMENTS, wrapping_mul(args, ARGUMENT_WORDS))
+        || low.program.tag(inst.a) != Tag::Pool
+        || low.program.tag(add(inst.a, CALL_COUNT)) != Tag::Raw
+        || low.program.op(add(inst.a, CALL_COUNT)) != args
+    {
+        return Option::None;
+    }
+    let pool = low.program.pool_row(low.program.op(inst.a));
+    if pool.kind == PoolKind::MakeSeq {
+        Option::Some(pool.label)
+    } else {
+        Option::None
+    }
+}
+
+pub fn text_option(in low: L, inst: InstRow) -> bool {
+    match label(in low, inst, ACCESS_ARGUMENTS) {
+        Option::Some(name) => low.ctx.names.spells(name, in TEXT_TRY.as_bytes()),
+        Option::None => false,
+    }
+}
+
+fn access_kind(in low: L, inst: InstRow, kind: u8) -> Option[u8] {
+    let (length, checked, optional) = if kind == ByteView::Text {
+        (TEXT_LENGTH, TEXT_GET, TEXT_TRY)
+    } else {
+        (SLICE_LENGTH, SLICE_GET, SLICE_TRY)
+    };
+    if let Option::Some(name) = label(in low, inst, LENGTH_ARGUMENTS) {
+        if kind == ByteView::Text && low.ctx.names.spells(name, in TEXT_BYTES.as_bytes()) {
+            return Option::Some(ReadOp::Bytes);
+        }
+        return if low.ctx.names.spells(name, in length.as_bytes()) {
+            Option::Some(ReadOp::Length)
+        } else {
+            Option::None
+        };
+    }
+    if let Option::Some(name) = label(in low, inst, ACCESS_ARGUMENTS) {
+        if low.ctx.names.spells(name, in checked.as_bytes()) {
+            return Option::Some(ReadOp::Checked);
+        }
+        if low.ctx.names.spells(name, in optional.as_bytes()) {
+            return Option::Some(ReadOp::Optional);
+        }
+    }
+    Option::None
+}
+
+pub fn text_bytes(in low: L, inst: InstRow) -> bool {
+    access_kind(in low, inst, ByteView::Text) == Option::Some(ReadOp::Bytes)
+        && scalar_kind(in low, inst.ty) == ScalarKind::ByteSlice
+}
+
+pub fn read_only_view(in low: L, inst: InstRow, operand: u64, kind: u8) -> bool {
+    let layout = match byte_view(kind) {
+        Option::Some(layout) => layout,
+        Option::None => return false,
+    };
+    if access_kind(in low, inst, layout).is_none()
+        || operand != add(call_argument(inst.a, RECEIVER_ARGUMENT), ARGUMENT_VALUE)
+    {
+        return false;
+    }
+    match sequence_argument(in low, inst, RECEIVER_ARGUMENT) {
+        Option::Some(receiver) => receiver.pass == TyPass::In,
+        Option::None => false,
+    }
+}
+
+fn byte_view(kind: u8) -> Option[u8] {
+    match kind {
+        ScalarKind::TextView | ScalarKind::LocalString => Option::Some(ByteView::Text),
+        ScalarKind::ByteSlice => Option::Some(ByteView::Slice),
+        _ => Option::None,
+    }
+}
+
+pub fn needs_byte_fallback(in low: L, row: FnRow, in m: Function) -> bool {
+    for block in 0..row.bc {
+        let b = low.program.block(add(row.b0, block));
+        for i in b.i0..add(b.i0, b.ic) {
+            let inst = low.program.inst(i);
+            if inst.op == Op::Seq {
+                if let Option::Some(receiver) = sequence_argument(in low, inst, RECEIVER_ARGUMENT) {
+                    if let Option::Some(kind) = byte_view(
+                        m.value_kind(add(m.arguments, receiver.value))
+                    ) {
+                        let op = access_kind(in low, inst, kind);
+                        if op == Option::Some(ReadOp::Optional)
+                            || op == Option::Some(ReadOp::Checked)
+                        {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+impl Function {
+    pub fn initialize_borrowed_bytes(inout self) {
+        if self.borrowed_home != NO_VALUE {
+            let at = self.borrowed_home;
+            let fallback = self.record(STACK_ADDRESS, HOME_SLOT, at, 0);
+            let arguments = self.gp_arguments;
+            init_fallback(inout self.words, arguments, fallback);
+        }
+    }
+
+    pub fn lower_borrowed_definition(
+        inout self,
+        in low: L,
+        inst: InstRow,
+        block: u64
+    ) -> Option[bool] {
+        let receiver = match sequence_argument(in low, inst, RECEIVER_ARGUMENT) {
+            Option::Some(receiver) => receiver,
+            Option::None => return Option::None,
+        };
+        let kind = match byte_view(self.value_kind(add(self.arguments, receiver.value))) {
+            Option::Some(kind) => kind,
+            Option::None => return Option::None,
+        };
+        Option::Some(
+            self.lower_borrowed_read(in low, inst, block, receiver.value, receiver.pass, kind)
+        )
+    }
+
+    fn lower_borrowed_read(
+        inout self,
+        in low: L,
+        inst: InstRow,
+        block: u64,
+        receiver: u64,
+        pass: u8,
+        kind: u8
+    ) -> bool {
+        let op = match access_kind(in low, inst, kind) {
+            Option::Some(op) => op,
+            Option::None => return false,
+        };
+        if pass != TyPass::In {
+            return false;
+        }
+        let result_kind = scalar_kind(in low, inst.ty);
+        let address = self.read(add(self.arguments, receiver), block);
+        if address == NO_VALUE {
+            return false;
+        }
+        let destination = add(self.arguments, w(inst.dest));
+        let arguments = self.gp_arguments;
+        if op == ReadOp::Length {
+            let len = view_length(inout self.words, arguments, address, kind);
+            return result_kind == ScalarKind::U64 && self.define(destination, block, len);
+        }
+        if op == ReadOp::Bytes {
+            if result_kind != ScalarKind::ByteSlice {
+                return false;
+            }
+            let len = view_length(inout self.words, arguments, address, kind);
+            let view = self.lower_bytes_view(inst.dest, address, len);
+            return view != NO_VALUE && self.define(destination, block, view);
+        }
+        let index = match sequence_argument(in low, inst, INDEX_ARGUMENT) {
+            Option::Some(arg) =>
+                if arg.pass == TyPass::Sink
+                    && self.value_kind(add(self.arguments, arg.value)) == ScalarKind::U64
+            {
+                self.read(add(self.arguments, arg.value), block)
+            } else {
+                NO_VALUE
+            },
+            Option::None => NO_VALUE,
+        };
+        if index == NO_VALUE || self.borrowed_home == NO_VALUE {
+            return false;
+        }
+        let at = self.borrowed_home;
+        let fallback = self.record(STACK_ADDRESS, HOME_SLOT, at, 0);
+        let result = read_byte(inout self.words, arguments, address, index, fallback, kind);
+        if op == ReadOp::Optional {
+            let element = low.ctx.types.arg(inst.ty, 0);
+            if scalar_kind(in low, element) != ScalarKind::U8 {
+                return false;
+            }
+            let tag = self.define_sequence_option_tag(
+                in low,
+                inst,
+                block,
+                result.present,
+                element,
+                BYTE_PAYLOAD_CELLS
+            );
+            return tag != NO_VALUE && self.define(add(tag, ENUM_TAG_CELLS), block, result.byte);
+        }
+        let zero = self.record(CONSTANT, 0, 0, 0);
+        let failed = self.record(COMPARE, result.present, zero, EQUAL);
+        result_kind == ScalarKind::U8
+            && self.raise_index_fault(in low, failed)
+            && self.define(destination, block, result.byte)
+    }
+}

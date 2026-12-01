@@ -72,6 +72,22 @@ on Unix. Native tests explicitly report unavailable Baseline128 hosts rather
 than executing unsupported instructions. AArch64 object generation is tested
 on x86_64; AArch64 native Rust execution requires a separate target runner.
 
+## Standalone native object emitter
+
+`@vesper/simd-native` builds the Baseline128 scanner with Vesper's machine
+encoder and ELF writer. It emits the same scanner symbol and C ABI for
+`x86_64-unknown-linux-gnu` and `aarch64-unknown-linux-gnu`. The Rust API
+supplies CLIF metadata.
+
+```sh
+aspect bootstrap stage2 -- run bootstrap/stage2-seed/stage2.wasm crates/vesper-simd/modules/native /tmp/simd-native.wasm
+aspect acceptance test-simd-x86-64 -- --native-component /tmp/simd-native.wasm
+aspect acceptance test-simd-aarch64 -- --native-component /tmp/simd-native.wasm
+```
+
+To write an object directly, run the component with the target triple and
+output path as arguments. Grant it access to the output directory.
+
 ## Scalable vectors (`vvec`)
 
 `vesper_simd::vvec` implements §13.3's length-agnostic strip-mined predication

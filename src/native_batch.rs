@@ -336,7 +336,7 @@ pub fn batch_isa(
         .map_err(|e| e.to_string())
 }
 
-pub use vesper_native_link::module::BatchFunction;
+pub use vesper_cranelift_sys::host_jit::BatchFunction;
 
 /// A batch compiled to machine code for a loader in another process
 /// (`vesper bench`, #2670): the module's declarations in id order, every

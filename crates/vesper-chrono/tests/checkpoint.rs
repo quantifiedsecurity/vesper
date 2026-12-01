@@ -87,8 +87,8 @@ mod native {
         RedactionPolicy, ReplaySession,
     };
     use vesper_fiber_abi::evidence::{EvidenceRegistry, EvidenceVector};
-    use vesper_fiber_abi::prototype::{self, JitPrototype, OptLevel};
     use vesper_fiber_abi::{Fiber, Resumption};
+    use vesper_fiber_codegen::prototype::{self, JitPrototype, OptLevel};
 
     const ARG: u64 = 17;
     const INBOX: [u8; 8] = [3, 1, 4, 1, 5, 9, 2, 6];

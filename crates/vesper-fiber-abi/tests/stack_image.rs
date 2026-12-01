@@ -1,5 +1,3 @@
-#![cfg(feature = "codegen")]
-
 //! Byte images of parked fibers on every direct-fiber target (Linux
 //! x86_64/AArch64, macOS AArch64, Windows x86_64): capture the stack bytes
 //! and register frame, restore onto a fixed-address template after the
@@ -10,11 +8,11 @@
 use std::rc::Rc;
 use vesper_fiber_abi::abi::FiberState;
 use vesper_fiber_abi::evidence::{EvidenceRegistry, EvidenceVector};
-use vesper_fiber_abi::prototype::{self, JitPrototype, OptLevel};
 use vesper_fiber_abi::switch::SWITCH_FRAME_BYTES;
 use vesper_fiber_abi::{
     Fiber, FiberConfig, FiberImage, FrameAbi, ImageError, Outcome, Parked, Resumption,
 };
+use vesper_fiber_codegen::prototype::{self, JitPrototype, OptLevel};
 
 /// Fixed-address tests free a reservation and then map the same range
 /// again; serialize them so another test's mapping cannot take it in between.
@@ -114,7 +112,7 @@ fn stack_image_and_register_frame_describe_the_parked_fiber() {
                 jit.cfi()
                     .function_at(frame.return_address - 1)
                     .map(|f| f.name.as_str()),
-                Some(vesper_fiber_abi::prototype::PULSE_READ_SYMBOL),
+                Some(vesper_fiber_codegen::prototype::PULSE_READ_SYMBOL),
                 "{opt:?}: return address {:#x}",
                 frame.return_address
             );

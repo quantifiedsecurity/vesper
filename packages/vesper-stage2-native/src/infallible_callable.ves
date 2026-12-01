@@ -1,0 +1,266 @@
+//! Verify when a named function can be called without a declared Fail handler.
+use @vesper/check-data::types::{TyKind, TyPass};
+use @vesper/check-data::util::{add, inc, n32, u32_at, w};
+use @vesper/hybrid-native-backend::scalar::{NO_VALUE};
+use @vesper/place-ir::{BlockRow, FnRow, InstRow, Op, Term};
+use @vesper/place-ir-lower::ast::{FnR};
+use @vesper/place-ir-lower::lower::{L};
+use self::abi::{ScalarKind, is_integer, scalar_kind};
+use self::call_graph::{
+    ARGUMENT_VALUE, CALL_ARGUMENTS, CallGraph, FAIL_EFFECT, PLAIN_READ_WORDS, READ_PATH,
+    READ_PROJECTIONS, call_argument, call_arity, function_item_shape
+};
+use self::native::{READ_PASS};
+
+const MAX_REACHABLE_FUNCTIONS: u64 = 64;
+const MAX_PROOF_STEPS: u64 = 4096;
+const FORWARDER_PARAMS: u64 = 2;
+const FORWARDER_INSTRUCTIONS: u64 = 3;
+const EQUAL: Str = "==";
+const NOT_EQUAL: Str = "!=";
+const WRAPPING_ADD: Str = "wrapping_add";
+const WRAPPING_SUB: Str = "wrapping_sub";
+const WRAPPING_MUL: Str = "wrapping_mul";
+
+fn integer_or_bool(in low: L, ty: u32) -> bool {
+    let kind = scalar_kind(in low, ty);
+    is_integer(kind) || kind == ScalarKind::Bool
+}
+
+fn closed_fail_row(in low: L, effects: u32) -> bool {
+    let row = low.ctx.types.row(effects);
+    if row.tail != 0 {
+        return false;
+    }
+    for i in 0..w(row.n) {
+        let effect = low.ctx.types.effect_at(add(w(row.a), i));
+        if effect.label != 0 || !low.ctx.names.spells(effect.name, in FAIL_EFFECT.as_bytes()) {
+            return false;
+        }
+    }
+    true
+}
+
+fn function_row(in low: L, f: FnR, in graph: CallGraph) -> Option[FnRow] {
+    let number = u32_at(in graph.rows, w(f.name));
+    if !f.has_body
+        || f.ext_count != 0
+        || f.generic_count != 0
+        || !integer_or_bool(in low, f.result)
+        || !closed_fail_row(in low, f.effects)
+        || number == 0
+    {
+        return Option::None;
+    }
+    let row = low.program.function(wrapping_sub(w(number), 1));
+    if row.bc == 0 {
+        Option::None
+    } else {
+        Option::Some(row)
+    }
+}
+
+fn plain_read(in low: L, inst: InstRow) -> bool {
+    inst.op == Op::Read
+        && inst.n == PLAIN_READ_WORDS
+        && inst.fallible == 0
+        && low.program.path(low.program.op(add(inst.a, READ_PATH))).n == 0
+        && low.program.op(add(inst.a, READ_PROJECTIONS)) == 0
+        && low.program.op(add(inst.a, READ_PASS)) != TyPass::Inout
+}
+
+// Only a pure forwarder can delegate the obligation to the function item
+// at its call site. The callable parameter has no other uses.
+fn forwarding_arrow(in low: L, f: FnR, in graph: CallGraph) -> Option[u32] {
+    if f.param_count != FORWARDER_PARAMS {
+        return Option::None;
+    }
+    let callable = low.ast.param(f.param_start);
+    let scalar = low.ast.param(inc(f.param_start));
+    let shape = low.ctx.types.node(callable.ty);
+    if shape.kind != TyKind::Fn
+        || shape.n != 1
+        || shape.r != f.result
+        || scalar.pass == TyPass::Inout
+        || callable.pass == TyPass::Inout
+        || !integer_or_bool(in low, scalar.ty)
+        || low.ctx.types.arg(callable.ty, 0) != scalar.ty
+        || !closed_fail_row(in low, shape.r2)
+    {
+        return Option::None;
+    }
+    let row = match function_row(in low, f, in graph) {
+        Option::Some(row) => row,
+        Option::None => return Option::None,
+    };
+    if row.bc != 1 {
+        return Option::None;
+    }
+    let block = low.program.block(row.b0);
+    if block.ic != FORWARDER_INSTRUCTIONS || block.term != Term::Return || block.tn != 1 {
+        return Option::None;
+    }
+    let pointer = low.program.inst(block.i0);
+    let value = low.program.inst(inc(block.i0));
+    let call = low.program.inst(wrapping_sub(add(block.i0, block.ic), 1));
+    if plain_read(in low, pointer)
+        && low.program.op(pointer.a) == w(callable.name)
+        && pointer.ty == callable.ty
+        && plain_read(in low, value)
+        && low.program.op(value.a) == w(scalar.name)
+        && value.ty == scalar.ty
+        && call.op == Op::Indirect
+        && call_arity(in low, call) == 1
+        && low.program.op(call.a) == w(pointer.dest)
+        && low.program.op(add(call.a, CALL_ARGUMENTS)) != TyPass::Inout
+        && low.program.op(add(call_argument(call.a, 0), ARGUMENT_VALUE)) == w(value.dest)
+        && call.ty == f.result
+        && low.program.op(block.ta) == w(call.dest)
+    {
+        Option::Some(callable.ty)
+    } else {
+        Option::None
+    }
+}
+
+fn plain_parameters(in low: L, f: FnR) -> bool {
+    for i in 0..f.param_count {
+        let p = low.ast.param(add(f.param_start, i));
+        if p.pass == TyPass::Inout || p.proj_count != 0 || !integer_or_bool(in low, p.ty) {
+            return false;
+        }
+    }
+    true
+}
+
+fn named_argument(
+    in low: L,
+    owner: FnR,
+    block: BlockRow,
+    end: u64,
+    operand: u64,
+    arrow: u32
+) -> u64 {
+    for index in block.i0..end {
+        let read = low.program.inst(index);
+        if w(read.dest) == operand {
+            if !plain_read(in low, read) || read.ty != arrow {
+                return NO_VALUE;
+            }
+            let name = n32(low.program.op(read.a));
+            for i in 0..owner.param_count {
+                if low.ast.param(add(owner.param_start, i)).name == name {
+                    return NO_VALUE;
+                }
+            }
+            return low.ast.fn_index(name);
+        }
+    }
+    NO_VALUE
+}
+
+fn call_obligation(
+    in low: L,
+    in graph: CallGraph,
+    owner: FnR,
+    block: BlockRow,
+    index: u64,
+    inst: InstRow
+) -> u64 {
+    let target = low.ast.fn_index(n32(low.program.op(inst.a)));
+    if target >= low.ast.fns.len() {
+        return NO_VALUE;
+    }
+    let callee = low.ast.function(target);
+    if call_arity(in low, inst) != callee.param_count {
+        return NO_VALUE;
+    }
+    if plain_parameters(in low, callee) {
+        return target;
+    }
+    let arrow = match forwarding_arrow(in low, callee, in graph) {
+        Option::Some(arrow) => arrow,
+        Option::None => return NO_VALUE,
+    };
+    let operand = low.program.op(add(call_argument(inst.a, 0), ARGUMENT_VALUE));
+    let actual = named_argument(in low, owner, block, index, operand, arrow);
+    if actual >= low.ast.fns.len() {
+        return NO_VALUE;
+    }
+    let item = low.ast.function(actual);
+    if !function_item_shape(in low, item, arrow)
+        || (item.effects != low.ctx.types.empty_row && item.effects != low.ctx.types.node(arrow).r2)
+    {
+        return NO_VALUE;
+    }
+    actual
+}
+
+fn safe_binary(in low: L, inst: InstRow) -> bool {
+    let name = n32(low.program.op(inst.a));
+    low.ctx.names.spells(name, in EQUAL.as_bytes())
+        || low.ctx.names.spells(name, in NOT_EQUAL.as_bytes())
+        || low.ctx.names.spells(name, in WRAPPING_ADD.as_bytes())
+        || low.ctx.names.spells(name, in WRAPPING_SUB.as_bytes())
+        || low.ctx.names.spells(name, in WRAPPING_MUL.as_bytes())
+}
+
+pub fn infallible_function_item(in low: L, root: u64, in graph: CallGraph) -> bool {
+    let mut pending = ChunkSeq::new[u64]();
+    pending.push(root);
+    let mut cursor: u64 = 0;
+    let mut remaining = MAX_PROOF_STEPS;
+    // Revisiting a function is safe once all local operations and outgoing
+    // obligations in the entire reachable graph have been checked.
+    while cursor < pending.len() {
+        let f = low.ast.function(pending.try_get(cursor).unwrap_or(root));
+        cursor = inc(cursor);
+        if !plain_parameters(in low, f) {
+            return false;
+        }
+        let row = match function_row(in low, f, in graph) {
+            Option::Some(row) => row,
+            Option::None => return false,
+        };
+        for b in 0..row.bc {
+            let block = low.program.block(add(row.b0, b));
+            if remaining == 0
+                || (block.term != Term::Return
+                    && block.term != Term::Jump
+                    && block.term != Term::Branch)
+            {
+                return false;
+            }
+            remaining = wrapping_sub(remaining, 1);
+            for index in block.i0..add(block.i0, block.ic) {
+                let inst = low.program.inst(index);
+                if remaining == 0 || (inst.fallible != 0 && inst.op != Op::Call) {
+                    return false;
+                }
+                remaining = wrapping_sub(remaining, 1);
+                if inst.op == Op::Call {
+                    let next = call_obligation(in low, in graph, f, block, index, inst);
+                    if next == NO_VALUE {
+                        return false;
+                    }
+                    let mut known = false;
+                    for i in 0..pending.len() {
+                        known = known || pending.try_get(i) == Option::Some(next);
+                    }
+                    if !known {
+                        if pending.len() == MAX_REACHABLE_FUNCTIONS {
+                            return false;
+                        }
+                        pending.push(next);
+                    }
+                } else if !(inst.op == Op::Const && integer_or_bool(in low, inst.ty))
+                    && !plain_read(in low, inst)
+                    && !(inst.op == Op::Binary && safe_binary(in low, inst))
+                {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}

@@ -1,0 +1,162 @@
+//! Inference for closures with closed primitive copy-only expression bodies.
+use @vesper/check-data::types::{EffNode, TyKind, TyMode, TyPass, Types};
+use @vesper/check-data::util::{add, inc, n32, w};
+use @vesper/place-ir::codes::{Lit};
+use @vesper/place-ir-lower::ast::{Ast, Ex, X_CALL};
+use self::tables::{int_kind};
+use self::float_math::{detfloat_context};
+use self::typecheck::{
+    Tc, effect_with_label, lookup_var, call_arg_expr, call_arg_is_shared, X_BINARY, X_BLOCK, X_IF,
+    X_LITERAL, X_NAME, X_RETURN, CLOSURE_EFFECTS, CLOSURE_MODE_FLAGS, CLOSURE_MODE_MASK,
+    CLOSURE_INFER_MODE, NONE32, NONE64
+};
+
+const WRAPPING_ADD: Str = "wrapping_add";
+const WRAPPING_MUL: Str = "wrapping_mul";
+const BINARY_ARGUMENTS: u64 = 2;
+const COPY_BODY_DEPTH: u64 = 16;
+const STATEMENT_WORDS: u64 = 3;
+const STATEMENT_VALUE: u64 = 2;
+
+pub fn block_statement(in a: Ast, block: Ex, index: u64) -> (u64, u64, u64) {
+    let at = add(block.a, wrapping_mul(index, STATEMENT_WORDS));
+    (a.x(at), a.x(inc(at)), a.x(add(at, STATEMENT_VALUE)))
+}
+
+pub fn inferred_detfloat_body(in tc: Tc, in a: Ast, e: Ex, expected: u32) -> bool {
+    tc.types.kind(expected) == TyKind::Infer
+        && n32(a.x(add(e.x, CLOSURE_EFFECTS))) == tc.types.empty_row
+        && detfloat_context(in tc.types, in tc.names, tc.sugar_ambient_row)
+}
+
+fn integer(in tc: Tc, ty: u32) -> bool {
+    let (width, _) = int_kind(in tc.types, in tc.world, ty);
+    width != 0 || tc.types.kind(ty) == TyKind::Lit
+}
+
+fn closure_local(in tc: Tc, in a: Ast, closure: Ex, name: u32) -> u32 {
+    for i in 0..closure.n {
+        let parameter = a.param(add(closure.b, i));
+        if parameter.name == name {
+            return parameter.ty;
+        }
+    }
+    lookup_var(in tc, name)
+}
+
+fn conditional(in tc: Tc, in a: Ast, closure: Ex, id: u64, typed: bool, depth: u64) -> bool {
+    let e = a.ex(id);
+    let op = n32(e.a);
+    e.kind == X_BINARY
+        && (tc.names.spells(op, in "<".as_bytes())
+            || tc.names.spells(op, in ">".as_bytes())
+            || tc.names.spells(op, in "<=".as_bytes())
+            || tc.names.spells(op, in ">=".as_bytes())
+            || tc.names.spells(op, in "==".as_bytes())
+            || tc.names.spells(op, in "!=".as_bytes()))
+        && copy_body(in tc, in a, closure, e.b, typed, depth)
+        && copy_body(in tc, in a, closure, e.c, typed, depth)
+}
+
+fn copy_body(in tc: Tc, in a: Ast, closure: Ex, id: u64, typed: bool, depth: u64) -> bool {
+    if id == NONE64 || depth == 0 {
+        return false;
+    }
+    let e = a.ex(id);
+    if e.kind == X_NAME {
+        let ty = closure_local(in tc, in a, closure, n32(e.a));
+        return ty != NONE32 && integer(in tc, ty);
+    }
+    if e.kind == X_LITERAL {
+        return e.a == Lit::Int;
+    }
+    let next = wrapping_sub(depth, 1);
+    if e.kind == X_BLOCK {
+        if !typed && e.n != 0 {
+            return false;
+        }
+        for i in 0..e.n {
+            let (binding, _, value) = block_statement(in a, e, i);
+            if binding != 0 || !copy_body(in tc, in a, closure, value, typed, next) {
+                return false;
+            }
+        }
+        return (typed && e.b == NONE64) || copy_body(in tc, in a, closure, e.b, typed, next);
+    }
+    // Inferred Copy mode is independent of result type inference. An explicit
+    // scalar result gives the ordinary checker a type for each lexical return.
+    if typed && e.kind == X_RETURN {
+        return copy_body(in tc, in a, closure, e.a, typed, next);
+    }
+    if typed && e.kind == X_IF {
+        return conditional(in tc, in a, closure, e.a, typed, next)
+            && copy_body(in tc, in a, closure, e.b, typed, next)
+            && (e.c == NONE64 || copy_body(in tc, in a, closure, e.c, typed, next));
+    }
+    if e.kind != X_CALL || e.n != BINARY_ARGUMENTS || e.m != 0 {
+        return false;
+    }
+    let callee = a.ex(e.a);
+    let symbol = n32(callee.a);
+    if callee.kind != X_NAME
+        || (!tc.names.spells(symbol, in WRAPPING_ADD.as_bytes())
+            && !(typed && tc.names.spells(symbol, in WRAPPING_MUL.as_bytes())))
+        || a.fn_index(symbol) != NONE64
+        || closure_local(in tc, in a, closure, symbol) != NONE32
+    {
+        return false;
+    }
+    for i in 0..e.n {
+        if !call_arg_is_shared(in a, e, i)
+            || !copy_body(in tc, in a, closure, call_arg_expr(in a, e, i), typed, next)
+        {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn inferred_copy_body(in tc: Tc, in a: Ast, e: Ex) -> bool {
+    let result = n32(a.x(e.x));
+    if tc.types.kind(result) != TyKind::Infer && !integer(in tc, result) {
+        return false;
+    }
+    let row = tc.types.row(n32(a.x(add(e.x, CLOSURE_EFFECTS))));
+    let mode = wrapping_u8(a.x(add(e.x, CLOSURE_MODE_FLAGS)) & CLOSURE_MODE_MASK);
+    if row.n != 0 || row.tail != 0 || (mode != CLOSURE_INFER_MODE && mode != TyMode::Copy) {
+        return false;
+    }
+    for i in 0..e.n {
+        let parameter = a.param(add(e.b, i));
+        if parameter.pass == TyPass::Inout
+            || parameter.proj_count != 0
+            || !integer(in tc, parameter.ty)
+        {
+            return false;
+        }
+    }
+    let (width, _) = int_kind(in tc.types, in tc.world, result);
+    copy_body(in tc, in a, e, e.c, width != 0, COPY_BODY_DEPTH)
+}
+
+pub fn declared_regions(inout types: Types, aliases: u32, region: u32, row_id: u32) -> u32 {
+    let row = types.row(row_id);
+    let mut effects = ChunkSeq::new[EffNode]();
+    for i in 0..w(row.n) {
+        let effect = types.effect_at(add(w(row.a), i));
+        if effect.name == region && effect.label != 0 {
+            match effect_with_label(in types, aliases, effect.label) {
+                Option::Some(alias) =>
+                    effects.push(EffNode {
+                        label: wrapping_add(alias.name, 1),
+                        name: effect.name,
+                        a: 0,
+                        n: 0
+                    }),
+                Option::None => {},
+            }
+        }
+    }
+    let args = ChunkSeq::new[u32]();
+    types.mk_row(in effects, in args, 0)
+}

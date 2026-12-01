@@ -9,7 +9,7 @@ use std::sync::{
     Barrier,
     atomic::{AtomicU64, Ordering},
 };
-use vesper_native_link::module::Jit;
+use vesper_cranelift_sys::host_jit::Jit;
 
 #[test]
 fn compare_exchange_preserves_live_registers_and_narrow_memory() {

@@ -1,0 +1,241 @@
+//! Scoped UTF-8 subranges of native String/Str headers.
+use @vesper/check-data::types::{TyPass};
+use @vesper/check-data::util::{add, n32, w};
+use @vesper/hybrid-native-backend::scalar::{
+    ADD, AND, BRANCH_ZERO, COMPARE, COMPARE_IMMEDIATE, CONSTANT, EARLY_RETURN, EQUAL, LOAD,
+    NOT_EQUAL, NO_VALUE, OR, STACK_ADDRESS, STORE_QWORD, SUB, TRAP_VALUE, UNSIGNED_GREATER
+};
+use @vesper/hybrid-native-backend::x86_64::{QWORD_BITS};
+use @vesper/place-ir::{FnRow, InstRow, Op, PoolKind, Tag};
+use @vesper/place-ir-lower::lower::{L};
+use self::abi::{ScalarKind, scalar_kind};
+use self::borrowed_bytes::{ByteView, SEQUENCE_LENGTH, SEQUENCE_CAPACITY, SEQUENCE_DATA, read_byte};
+use self::call_abi::{CallArguments};
+use self::call_graph::{
+    ARGUMENT_VALUE, ARGUMENT_WORDS, CALL_ARGUMENTS, CALL_COUNT, CallGraph, NativeImport,
+    PLAIN_READ_WORDS, READ_PROJECTIONS, call_argument, call_arity
+};
+use self::literal_views::{borrow_use};
+use self::native::{Function, HOME_SLOT, READ_PASS};
+use self::sequence::{SequenceOp, sequence_argument, sequence_op};
+
+const RANGE_SOURCE: u64 = 0;
+const RANGE_LOW: u64 = 1;
+const RANGE_HIGH: u64 = 2;
+const PUSH_OWNER: u64 = 0;
+const PUSH_SUFFIX: u64 = 1;
+const PUSH_ARGUMENTS: u64 = 2;
+const PUSH_STR: Str = "Str(PushStr)";
+const BOUNDS_FAULT: u64 = 1;
+const BOUNDARY_FAULT: u64 = 2;
+const UTF8_CONTINUATION_MASK: u64 = 0xc0;
+const UTF8_CONTINUATION_PREFIX: u64 = 0x80;
+
+pub fn is_text_range(in low: L, inst: InstRow) -> bool {
+    scalar_kind(in low, inst.ty) == ScalarKind::TextView
+        && sequence_op(in low, inst) == Option::Some(SequenceOp::SubSlice)
+}
+
+pub fn range_source(in low: L, inst: InstRow, operand: u64) -> bool {
+    is_text_range(in low, inst)
+        && operand == add(call_argument(inst.a, RANGE_SOURCE), ARGUMENT_VALUE)
+}
+
+fn push_suffix(in low: L, inst: InstRow, operand: u64, root: u64) -> bool {
+    if inst.op != Op::Seq
+        || inst.n != add(CALL_ARGUMENTS, wrapping_mul(PUSH_ARGUMENTS, ARGUMENT_WORDS))
+        || low.program.tag(inst.a) != Tag::Pool
+        || low.program.op(add(inst.a, CALL_COUNT)) != PUSH_ARGUMENTS
+        || operand != add(call_argument(inst.a, PUSH_SUFFIX), ARGUMENT_VALUE)
+    {
+        return false;
+    }
+    let pool = low.program.pool_row(low.program.op(inst.a));
+    if pool.kind != PoolKind::MakeSeq || !low.ctx.names.spells(pool.label, in PUSH_STR.as_bytes()) {
+        return false;
+    }
+    let destination = match sequence_argument(in low, inst, PUSH_OWNER) {
+        Option::Some(arg) => arg,
+        Option::None => return false,
+    };
+    let suffix = match sequence_argument(in low, inst, PUSH_SUFFIX) {
+        Option::Some(arg) => arg,
+        Option::None => return false,
+    };
+    destination.pass == TyPass::Inout
+        && root != 0
+        && destination.root != 0
+        && destination.root != root
+        && low.program.path(destination.path).n == 0
+        && suffix.pass == TyPass::In
+        && suffix.root == 0
+}
+
+fn read_only_consumer(in low: L, inst: InstRow, operand: u64, kind: u8) -> bool {
+    if !borrow_use(in low, inst, operand, kind) {
+        return false;
+    }
+    if inst.op == Op::Call {
+        for i in 0..call_arity(in low, inst) {
+            if low.program.op(call_argument(inst.a, i)) != TyPass::In {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn inert_between(in low: L, inst: InstRow) -> bool {
+    inst.op == Op::Const
+        || (inst.op == Op::Read
+            && inst.n == PLAIN_READ_WORDS
+            && low.program.op(add(inst.a, READ_PASS)) == TyPass::In
+            && low.program.op(add(inst.a, READ_PROJECTIONS)) == 0)
+}
+
+pub fn certified_range(in low: L, row: FnRow, at_block: u64, at_inst: u64, range: InstRow) -> bool {
+    if !is_text_range(in low, range) {
+        return false;
+    }
+    let source = match sequence_argument(in low, range, RANGE_SOURCE) {
+        Option::Some(arg) => arg,
+        Option::None => return false,
+    };
+    if source.pass != TyPass::In {
+        return false;
+    }
+    scoped_consumer(in low, row, at_block, at_inst, range.dest, ScalarKind::TextView, source.root)
+}
+
+pub fn scoped_bytes(in low: L, row: FnRow, block: u64, at: u64, view: InstRow) -> bool {
+    scoped_consumer(in low, row, block, at, view.dest, ScalarKind::ByteSlice, 0)
+}
+
+fn scoped_consumer(
+    in low: L,
+    row: FnRow,
+    at_block: u64,
+    at_inst: u64,
+    value: u32,
+    kind: u8,
+    owner: u64
+) -> bool {
+    let mut consumed = false;
+    for b in 0..row.bc {
+        let block = low.program.block(add(row.b0, b));
+        for i in block.i0..add(block.i0, block.ic) {
+            let inst = low.program.inst(i);
+            let mut here = false;
+            for operand in inst.a..add(inst.a, inst.n) {
+                if low.program.tag(operand) == Tag::Value && low.program.op(operand) == w(value) {
+                    if b != at_block
+                        || i <= at_inst
+                        || consumed
+                        || here
+                        || (!read_only_consumer(in low, inst, operand, kind)
+                            && !(kind == ScalarKind::TextView
+                                && push_suffix(in low, inst, operand, owner)))
+                    {
+                        return false;
+                    }
+                    here = true;
+                }
+            }
+            if b == at_block && i > at_inst && !consumed {
+                if here {
+                    consumed = true;
+                } else if !inert_between(in low, inst) {
+                    return false;
+                }
+            }
+        }
+        for operand in block.ta..add(block.ta, block.tn) {
+            if low.program.tag(operand) == Tag::Value && low.program.op(operand) == w(value) {
+                return false;
+            }
+        }
+    }
+    consumed
+}
+
+fn boundary_failure(header: u64, index: u64, len: u64, fallback: u64, inout m: Function) -> u64 {
+    let arguments = m.gp_arguments;
+    let byte = read_byte(inout m.words, arguments, header, index, fallback, ByteView::Text);
+    let mask = m.record(CONSTANT, UTF8_CONTINUATION_MASK, 0, 0);
+    let prefix = m.record(AND, byte.byte, mask, QWORD_BITS);
+    let head = m.record(COMPARE_IMMEDIATE, prefix, UTF8_CONTINUATION_PREFIX, NOT_EQUAL);
+    let in_text = m.record(AND, byte.present, head, QWORD_BITS);
+    let end = m.record(COMPARE, index, len, EQUAL);
+    let valid = m.record(OR, in_text, end, QWORD_BITS);
+    m.record(COMPARE_IMMEDIATE, valid, 0, EQUAL)
+}
+
+fn fault_if(flag: u64, code: u64, target: u64, inout m: Function) {
+    let success = m.record(BRANCH_ZERO, flag, 0, 0);
+    let number = m.record(CONSTANT, code, 0, 0);
+    let mut args = CallArguments::new();
+    args.push(number, 0, inout m);
+    let _ = args.call(target, ScalarKind::Unit, false, inout m);
+    let _ = m.record(EARLY_RETURN, TRAP_VALUE, 0, success);
+}
+
+pub fn emit_subrange(source: u64, lo: u64, hi: u64, output: u64, fault: u64, inout m: Function) {
+    let len = m.record(LOAD, source, SEQUENCE_LENGTH, QWORD_BITS);
+    let reversed = m.record(COMPARE, lo, hi, UNSIGNED_GREATER);
+    let oversized = m.record(COMPARE, hi, len, UNSIGNED_GREATER);
+    let bounds = m.record(OR, reversed, oversized, QWORD_BITS);
+    fault_if(bounds, BOUNDS_FAULT, fault, inout m);
+
+    // The destination header also supplies a readable zero byte for
+    // read_byte's masked load when an endpoint equals the source length.
+    let zero = m.record(CONSTANT, 0, 0, 0);
+    let _ = m.record(STORE_QWORD, output, zero, SEQUENCE_LENGTH);
+    let start_bad = boundary_failure(source, lo, len, output, inout m);
+    let end_bad = boundary_failure(source, hi, len, output, inout m);
+    let boundary = m.record(OR, start_bad, end_bad, QWORD_BITS);
+    fault_if(boundary, BOUNDARY_FAULT, fault, inout m);
+
+    let size = m.record(SUB, hi, lo, QWORD_BITS);
+    let data = m.record(LOAD, source, SEQUENCE_DATA, QWORD_BITS);
+    let start = m.record(ADD, data, lo, QWORD_BITS);
+    let _ = m.record(STORE_QWORD, output, size, SEQUENCE_LENGTH);
+    let _ = m.record(STORE_QWORD, output, zero, SEQUENCE_CAPACITY);
+    let _ = m.record(STORE_QWORD, output, start, SEQUENCE_DATA);
+}
+
+impl Function {
+    pub fn lower_text_range(
+        inout self,
+        in low: L,
+        inst: InstRow,
+        block: u64,
+        inout graph: CallGraph
+    ) -> bool {
+        let offset = self.literal_views.offset(inst.dest);
+        if offset == NO_VALUE {
+            return false;
+        }
+        let receiver = match sequence_argument(in low, inst, RANGE_SOURCE) {
+            Option::Some(arg) => arg,
+            Option::None => return false,
+        };
+        let id = add(self.arguments, receiver.value);
+        let kind = self.value_kind(id);
+        if kind != ScalarKind::TextView
+            && !(kind == ScalarKind::LocalString
+                && self.string_owners.contains(n32(receiver.value)))
+        {
+            return false;
+        }
+        let source = self.read(id, block);
+        let lo = self.word_operand(in low, inst, RANGE_LOW, block);
+        let hi = self.word_operand(in low, inst, RANGE_HIGH, block);
+        let fault = graph.discover_import(NativeImport::SeqFault);
+        if source == NO_VALUE || lo == NO_VALUE || hi == NO_VALUE || fault == NO_VALUE {
+            return false;
+        }
+        let output = self.record(STACK_ADDRESS, HOME_SLOT, offset, 0);
+        emit_subrange(source, lo, hi, output, fault, inout self);
+        self.define(add(self.arguments, w(inst.dest)), block, output)
+    }
+}

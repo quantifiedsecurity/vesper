@@ -1,0 +1,174 @@
+//! Constant-time verification of standalone integer machine instructions.
+use @vesper/check-data::types::{EffNode, TyPass};
+use @vesper/check-data::util::{add, n32, w};
+use @vesper/hybrid-native-backend::scalar::{
+    ADD, AND, BLOCK_LABEL, BLOCK_RETURN, BRANCH_BLOCK, JUMP_LABEL, CALL, CALL_ARGUMENT, CALL_VOID,
+    COMPARE, COMPARE_BYTE, COMPARE_BYTE_IMMEDIATE, COMPARE_DWORD, COMPARE_DWORD_IMMEDIATE,
+    COMPARE_IMMEDIATE, COMPARE_WORD, COMPARE_WORD_IMMEDIATE, CONSTANT, HEADER_WORDS, LOAD, MUL, NEG,
+    NO_VALUE, NOT, OR, RECORD_WORDS, RETURN_VALUE, SAR, SAR_REGISTER, SELECT, SHL, SHL_REGISTER,
+    SHR, SHR_REGISTER, SIGN_EXTEND, STACK_ADDRESS, STACK_LOAD, STACK_SLOT, STACK_STORE_QWORD,
+    STORE_QWORD, SUB, TRAP_VALUE, TRUNCATE, XOR, ZERO_EXTEND, read_record
+};
+use @vesper/hybrid-native-backend::x86_64::{WIN64_ARGUMENTS};
+use @vesper/place-ir::{FnRow, Term};
+use @vesper/place-ir-lower::ast::{Ex, FnR};
+use @vesper/place-ir-lower::lower::{L};
+use @vesper/stage2::typecheck::{CLOSURE_EFFECTS};
+use self::abi::{ScalarKind, is_aggregate, is_float, scalar_kind};
+use self::call_graph::{CallGraph, NativeImport};
+use self::native::{Function};
+use self::public_resume::{PublicRoute, resume_route};
+
+const CONSTTIME_EFFECT: Str = "ConstTime";
+
+pub fn is_consttime(in low: L, effect: EffNode) -> bool {
+    effect.label == 0
+        && effect.n == 0
+        && low.ctx.names.spells(effect.name, in CONSTTIME_EFFECT.as_bytes())
+}
+
+pub fn declares_consttime(in low: L, effects: u32) -> bool {
+    let row = low.ctx.types.row(effects);
+    for i in 0..w(row.n) {
+        if is_consttime(in low, low.ctx.types.effect_at(add(w(row.a), i))) {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn closure_consttime(in low: L, closure: Ex) -> bool {
+    declares_consttime(in low, n32(low.ast.x(add(closure.x, CLOSURE_EFFECTS))))
+}
+
+pub fn consttime_shape(in low: L, f: FnR, row: FnRow) -> bool {
+    f.ext_count == 0 && row.bc == 1 && low.program.block(row.b0).term == Term::Return
+}
+
+// The native ABI supplies public addresses for result buffers, by-value
+// aggregate snapshots, and inout places. Treat everything loaded via those
+// addresses as secret data, never as another address.
+fn address_parameters(in low: L, f: FnR, public: Option[PublicRoute]) -> ChunkSeq[bool] {
+    let mut address = ChunkSeq::new[bool]();
+    if is_aggregate(scalar_kind(in low, f.result)) {
+        address.push(true);
+    }
+    let mut clause = false;
+    if let Option::Some(route) = public {
+        if route.body {
+            address.push(false);
+        }
+        clause = route.clause;
+    }
+    for i in 0..f.param_count {
+        let p = low.ast.param(add(f.param_start, i));
+        address.push(clause || p.pass == TyPass::Inout || is_aggregate(scalar_kind(in low, p.ty)));
+    }
+    address
+}
+
+fn checked_call(
+    in low: L,
+    in graph: CallGraph,
+    in words: Slice[u64],
+    in addresses: ChunkSeq[bool],
+    index: u64,
+    target: u64,
+    size: u64
+) -> bool {
+    let destination = match graph.pending.try_get(target) {
+        Option::Some(v) => v,
+        Option::None => return false,
+    };
+    let public = resume_route(in graph, target);
+    if destination.imported != NativeImport::None
+        || destination.function >= low.ast.fns.len()
+        || destination.handler.is_some()
+        || destination.operation.is_some()
+        || destination.region.is_some()
+        || (destination.continuation_return != NO_VALUE && public.is_none())
+        || destination.pure_arguments != 0
+    {
+        return false;
+    }
+    let callee = low.ast.function(destination.function);
+    if (public.is_none() && !declares_consttime(in low, callee.effects)) || size > index {
+        return false;
+    }
+    let expected = address_parameters(in low, callee, public);
+    if expected.len() != size {
+        return false;
+    }
+    let start = wrapping_sub(index, size);
+    for offset in 0..size {
+        let arg = read_record(in words, add(start, offset));
+        if arg.op != CALL_ARGUMENT
+            || (expected.try_get(offset).unwrap_or(false)
+                && !addresses.try_get(arg.left).unwrap_or(false))
+        {
+            return false;
+        }
+    }
+    true
+}
+
+// Verify the lowered tape, so the check also sees branches and address
+// arithmetic introduced during lowering. Only register data operations,
+// fixed frame accesses, proven ABI pointers and proven direct calls survive.
+pub fn consttime_records(in low: L, f: FnR, in m: Function, in graph: CallGraph) -> bool {
+    let mut addresses = address_parameters(in low, f, m.public_route);
+    let limit = if m.windows {
+        WIN64_ARGUMENTS
+    } else {
+        m.integer_registers
+    };
+    if addresses.len() != m.gp_arguments || m.gp_arguments > limit || is_float(m.result) {
+        return false;
+    }
+    for i in 0..m.parameters.len() {
+        if is_float(m.parameters.try_get(i).unwrap_or(ScalarKind::Unsupported)) {
+            return false;
+        }
+    }
+    if m.words.try_get(RETURN_VALUE) == Option::Some(TRAP_VALUE) {
+        return false;
+    }
+    let words = m.words.as_slice();
+    let records = wrapping_sub(words.len(), HEADER_WORDS) / RECORD_WORDS;
+    for index in 0..records {
+        let record = read_record(in words, index);
+        match record.op {
+            CONSTANT | ADD | SUB | MUL | AND | OR | XOR | NEG | NOT | SHL | SHR | SAR | SHL_REGISTER
+            | SHR_REGISTER | SAR_REGISTER | COMPARE | COMPARE_BYTE | COMPARE_WORD | COMPARE_DWORD
+            | COMPARE_IMMEDIATE | COMPARE_BYTE_IMMEDIATE | COMPARE_WORD_IMMEDIATE
+            | COMPARE_DWORD_IMMEDIATE | SELECT | TRUNCATE | ZERO_EXTEND | SIGN_EXTEND | STACK_SLOT
+            | STACK_ADDRESS | STACK_LOAD | STACK_STORE_QWORD | BLOCK_LABEL | CALL_ARGUMENT => {},
+            BLOCK_RETURN => if record.left == TRAP_VALUE {
+                return false;
+            },
+            BRANCH_BLOCK | JUMP_LABEL => if m.public_route.is_none() {
+                return false;
+            },
+            LOAD | STORE_QWORD => if !addresses.try_get(record.left).unwrap_or(false) {
+                return false;
+            },
+            CALL | CALL_VOID =>
+                if record.extra != 0
+                    || !checked_call(
+                        in low,
+                        in graph,
+                        in words,
+                        in addresses,
+                        index,
+                        record.left,
+                        record.right
+                    )
+            {
+                return false;
+            },
+            _ => return false,
+        };
+        addresses.push(record.op == STACK_ADDRESS);
+    }
+    true
+}

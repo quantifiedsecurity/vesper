@@ -1,0 +1,790 @@
+//! Scalar replacement of local, copy-only closure environments.
+use @vesper/check-data::types::{TyKind, TyMode, TyPass};
+use @vesper/check-data::util::{add, inc, n32, u32_at, w};
+use @vesper/hybrid-native-backend::scalar::{ADD, CONSTANT, FUNCTION_GOT, MUL, NO_VALUE, SUB};
+use @vesper/place-ir::{BlockRow, FnRow, InstRow, Op, Pat, Tag, Term};
+use @vesper/place-ir-lower::ast::{FnR, X_CLOSURE};
+use @vesper/place-ir-lower::lower::{L};
+use self::abi::{ScalarKind, abi_width, argument_value, is_integer, is_signed, scalar_kind};
+use self::call_graph::{
+    ARGUMENT_VALUE, ArithmeticFault, arithmetic_error, FAIL_EFFECT, PLAIN_READ_WORDS, READ_PATH,
+    READ_PROJECTIONS, CallGraph, call_argument, call_arity, lifted_function, function_item_shape,
+    only_returned_instruction
+};
+use self::consttime::{closure_consttime, declares_consttime};
+use self::integer_bounds::{lower_operator};
+use self::patterns::{LITERAL_WORDS};
+use self::scoped_callable::{scoped_closure, unlabelled_effect};
+use self::native::{
+    Function, sysv_signature, remember_pure, lower_checked_integer, lower_literal, place_value,
+    read_source, BINARY_WORDS, BINARY_LHS, BINARY_RHS, READ_PASS, BIND_NAME, BIND_PATTERN
+};
+
+pub const CLOSURE_PREFIX: Str = "$closure_";
+pub const CLOSURE_ALIAS_COUNT: u64 = 1;
+pub const CLOSURE_FIRST_ALIAS: u64 = 2;
+pub const ALIAS_WORDS: u64 = 2;
+// Bounds expansion of chains with repeated references to the same inner value.
+const MAX_INLINE_CALLS: u64 = 128;
+const FORWARDER_PARAMETERS: u64 = 2;
+const FORWARDER_INSTRUCTIONS: u64 = 3;
+
+pub copy struct Factory {
+    lifted: u64,
+    capture_count: u64,
+    closure: InstRow,
+}
+
+fn copy_arrow(in low: L, ty: u32) -> bool {
+    let sig = low.ctx.types.node(ty);
+    sig.kind == TyKind::Fn && sig.mode == TyMode::Copy
+}
+
+fn bounded_effects(in low: L, effects: u32) -> bool {
+    let row = low.ctx.types.row(effects);
+    if row.tail != 0 || row.n > 1 {
+        return false;
+    }
+    if row.n == 0 {
+        return true;
+    }
+    let effect = low.ctx.types.effect_at(w(row.a));
+    if effect.n != 1
+        || !unlabelled_effect(in low, effect)
+        || !low.ctx.names.spells(effect.name, in FAIL_EFFECT.as_bytes())
+    {
+        return false;
+    }
+    let error = u32_at(in low.ctx.types.items, w(effect.a));
+    let (kind, _) = arithmetic_error(in low, error);
+    kind == ArithmeticFault::Overflow
+}
+
+fn compatible_arrow(in low: L, actual: u32, expected: u32) -> bool {
+    if !copy_arrow(in low, actual) || !copy_arrow(in low, expected) {
+        return false;
+    }
+    let a = low.ctx.types.node(actual);
+    let b = low.ctx.types.node(expected);
+    if a.n != b.n
+        || a.r != b.r
+        || !bounded_effects(in low, a.r2)
+        || !bounded_effects(in low, b.r2)
+    {
+        return false;
+    }
+    for i in 0..w(a.n) {
+        if low.ctx.types.arg(actual, i) != low.ctx.types.arg(expected, i)
+            || low.ctx.types.param_pass(actual, i) != low.ctx.types.param_pass(expected, i)
+        {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn closure_factory(in low: L, f: FnR, in graph: CallGraph) -> Option[Factory] {
+    if !f.has_body
+        || f.generic_count != 0
+        || f.ext_count != 0
+        || f.effects != low.ctx.types.empty_row
+        || !copy_arrow(in low, f.result)
+    {
+        return Option::None;
+    }
+    let inst = match only_returned_instruction(in low, f, in graph) {
+        Option::Some(i) => i,
+        Option::None => return Option::None,
+    };
+    if inst.op != Op::Closure
+        || inst.fallible != 0
+        || !compatible_arrow(in low, inst.ty, f.result)
+    {
+        return Option::None;
+    }
+    let aliases = low.program.op(add(inst.a, CLOSURE_ALIAS_COUNT));
+    let moves = add(CLOSURE_FIRST_ALIAS, wrapping_mul(aliases, ALIAS_WORDS));
+    if inst.n != inc(moves) || low.program.op(add(inst.a, moves)) != 0 {
+        return Option::None;
+    }
+    let pool = low.program.op(inst.a);
+    for i in 0..low.ast.exs.len() {
+        let expr = low.ast.ex(i);
+        if expr.kind != X_CLOSURE || expr.a != pool {
+            continue;
+        }
+        if closure_consttime(in low, expr) {
+            return Option::None;
+        }
+        let lifted = lifted_function(in low, expr.c, in CLOSURE_PREFIX);
+        if lifted == NO_VALUE {
+            return Option::None;
+        }
+        let body = low.ast.function(lifted);
+        if body.param_count <= expr.n
+            || body.ext_count != 0
+            || low.ctx.types.arity(f.result) != expr.n
+            || low.ctx.types.node(f.result).r != body.result
+        {
+            return Option::None;
+        }
+        let capture_count = wrapping_sub(body.param_count, expr.n);
+        for i in 0..expr.n {
+            let param = low.ast.param(add(add(body.param_start, capture_count), i));
+            if param.ty != low.ctx.types.arg(f.result, i)
+                || param.pass != low.ctx.types.param_pass(f.result, i)
+                || param.pass == TyPass::Inout
+            {
+                return Option::None;
+            }
+        }
+        return Option::Some(Factory {
+            lifted: lifted,
+            capture_count: capture_count,
+            closure: inst
+        });
+    }
+    Option::None
+}
+
+fn capture_alias(in low: L, inst: InstRow, name: u32) -> Option[u32] {
+    let count = low.program.op(add(inst.a, CLOSURE_ALIAS_COUNT));
+    for i in 0..count {
+        let at = add(add(inst.a, CLOSURE_FIRST_ALIAS), wrapping_mul(i, ALIAS_WORDS));
+        if n32(low.program.op(at)) == name {
+            return Option::Some(n32(low.program.op(inc(at))));
+        }
+    }
+    Option::None
+}
+
+copy struct Value {
+    machine: u64,
+    recipe: u64,
+    kind: u8,
+}
+
+fn missing() -> Value {
+    Value { machine: NO_VALUE, recipe: NO_VALUE, kind: ScalarKind::Unsupported }
+}
+
+copy struct Recipe {
+    body: u64,
+    first: u64,
+    captures: u64,
+    block: u64,
+}
+
+pub struct ClosureState {
+    recipes: ChunkSeq[Recipe],
+    captured: ChunkSeq[Value],
+    values: ChunkSeq[u64],
+}
+
+impl ClosureState {
+    pub fn replace(
+        inout self,
+        in low: L,
+        f: FnR,
+        row: FnRow,
+        inst: InstRow,
+        block: u64,
+        in graph: CallGraph,
+        inout m: Function
+    ) -> Option[bool] {
+        let at = inst.a;
+        let dest = add(m.arguments, w(inst.dest));
+        if inst.op == Op::Closure && m.operation.is_none() && m.selector.is_none() {
+            if let Option::Some(shape) = local_closure(in low, inst) {
+                return Option::Some(self.capture_local(in low, f, shape, block, inout m));
+            }
+        }
+        if inst.op == Op::Call {
+            let index = low.ast.fn_index(n32(low.program.op(at)));
+            if index < low.ast.fns.len() {
+                let factory = low.ast.function(index);
+                if let Option::Some(shape) = closure_factory(in low, factory, in graph) {
+                    if row.bc != 1
+                        || m.operation.is_some()
+                        || !self.create(in low, factory, inst, shape, block, inout m)
+                    {
+                        return Option::Some(false);
+                    }
+                    return Option::Some(true);
+                }
+                if self.recipes.len() != 0 && call_arity(in low, inst) == FORWARDER_PARAMETERS {
+                    let callback = call_argument(at, 0);
+                    let source = add(m.arguments, low.program.op(add(callback, ARGUMENT_VALUE)));
+                    let recipe = self.at(source);
+                    if recipe != NO_VALUE
+                        && low.program.op(callback) != TyPass::Inout
+                        && self.empty_row_recipe(in low, recipe)
+                        && pure_forwarder(in low, factory, in graph)
+                    {
+                        let value = self.call(in low, inst, recipe, 1, block, in graph, inout m);
+                        return Option::Some(value != NO_VALUE && m.define(dest, block, value));
+                    }
+                }
+            }
+        }
+        if self.recipes.len() == 0 {
+            return Option::None;
+        }
+        if inst.op == Op::Read && inst.n == PLAIN_READ_WORDS {
+            let source = read_source(in low, f, at, in m);
+            let recipe = self.at(source);
+            if recipe != NO_VALUE {
+                let name = n32(low.program.op(at));
+                if !copy_arrow(in low, inst.ty)
+                    || low.program.path(low.program.op(add(at, READ_PATH))).n != 0
+                    || low.program.op(add(at, READ_PASS)) == TyPass::Inout
+                    || m.mutable_offset(name) != NO_VALUE
+                    || !self.bind(dest, recipe)
+                {
+                    return Option::Some(false);
+                }
+                return Option::Some(true);
+            }
+        }
+        if inst.op == Op::Indirect {
+            let recipe = self.at(add(m.arguments, low.program.op(at)));
+            if recipe != NO_VALUE {
+                let value = self.call(in low, inst, recipe, 0, block, in graph, inout m);
+                if value == NO_VALUE || !m.define(dest, block, value) {
+                    return Option::Some(false);
+                }
+                return Option::Some(true);
+            }
+        }
+        if inst.op != Op::Bind {
+            for operand in at..add(at, inst.n) {
+                if low.program.tag(operand) == Tag::Value
+                    && self.at(add(m.arguments, low.program.op(operand))) != NO_VALUE
+                {
+                    return Option::Some(false);
+                }
+            }
+        } else if self.at(add(m.arguments, low.program.op(at))) != NO_VALUE {
+            let pattern = low.program.op(add(at, BIND_PATTERN));
+            let name = n32(low.program.op(add(at, BIND_NAME)));
+            if pattern != Pat::Wild
+                && (pattern != Pat::Bind || m.mutable_offset(name) != NO_VALUE)
+            {
+                return Option::Some(false);
+            }
+        }
+        Option::None
+    }
+
+    pub fn permits_edge(in self, in low: L, edge: BlockRow, arguments: u64) -> bool {
+        if self.recipes.len() == 0 {
+            return true;
+        }
+        for at in edge.ta..add(edge.ta, edge.tn) {
+            if low.program.tag(at) == Tag::Value
+                && self.at(add(arguments, low.program.op(at))) != NO_VALUE
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    pub fn new() -> ClosureState {
+        ClosureState {
+            recipes: ChunkSeq::new[Recipe](),
+            captured: ChunkSeq::new[Value](),
+            values: ChunkSeq::new[u64](),
+        }
+    }
+
+    fn at(in self, value: u64) -> u64 {
+        self.values.try_get(value).unwrap_or(NO_VALUE)
+    }
+
+    fn bind(inout self, value: u64, recipe: u64) -> bool {
+        if self.values.len() <= value {
+            self.values.resize(inc(value), NO_VALUE);
+        }
+        self.values.try_set(value, recipe)
+    }
+
+    fn empty_row_recipe(in self, in low: L, recipe: u64) -> bool {
+        match self.recipes.try_get(recipe) {
+            Option::Some(target) =>
+                low.ast.function(target.body).effects == low.ctx.types.empty_row,
+            Option::None => false,
+        }
+    }
+
+    fn operand(in self, source: u64, block: u64, inout m: Function) -> Value {
+        let kind = m.value_kind(source);
+        let recipe = self.at(source);
+        if recipe != NO_VALUE {
+            return Value { machine: NO_VALUE, recipe: recipe, kind: kind };
+        }
+        if !is_integer(kind) {
+            return missing();
+        }
+        Value { machine: m.read(source, block), recipe: NO_VALUE, kind: kind }
+    }
+
+    fn capture_local(
+        inout self,
+        in low: L,
+        f: FnR,
+        shape: Factory,
+        block: u64,
+        inout m: Function
+    ) -> bool {
+        let body = low.ast.function(shape.lifted);
+        let first = self.captured.len();
+        for i in 0..shape.capture_count {
+            let param = low.ast.param(add(body.param_start, i));
+            let name = match capture_alias(in low, shape.closure, param.name) {
+                Option::Some(n) => n,
+                Option::None => return false,
+            };
+            let source = place_value(in low, f, name, in m);
+            let kind = m.value_kind(source);
+            if source == NO_VALUE
+                || m.is_inout(source)
+                || m.mutable_offset(name) != NO_VALUE
+                || !is_integer(kind)
+                || kind != scalar_kind(in low, param.ty)
+                || param.pass == TyPass::Inout
+                || param.proj_count != 0
+            {
+                return false;
+            }
+            let value = self.operand(source, block, inout m);
+            if value.machine == NO_VALUE || value.recipe != NO_VALUE {
+                return false;
+            }
+            self.captured.push(value);
+        }
+        let recipe = self.recipes.len();
+        self.recipes.push(Recipe {
+            body: shape.lifted,
+            first: first,
+            captures: shape.capture_count,
+            block: block
+        });
+        self.bind(add(m.arguments, w(shape.closure.dest)), recipe)
+    }
+
+    fn create(
+        inout self,
+        in low: L,
+        f: FnR,
+        inst: InstRow,
+        factory: Factory,
+        block: u64,
+        inout m: Function
+    ) -> bool {
+        if !compatible_arrow(in low, inst.ty, f.result)
+            || call_arity(in low, inst) != f.param_count
+        {
+            return false;
+        }
+        // A discarded formal must also be copy: skipped calls must not erase drops.
+        let mut args = ChunkSeq::new[Value]();
+        for i in 0..f.param_count {
+            let formal = low.ast.param(add(f.param_start, i));
+            let at = call_argument(inst.a, i);
+            let operand = add(m.arguments, low.program.op(add(at, ARGUMENT_VALUE)));
+            let value = self.operand(operand, block, inout m);
+            if formal.pass == TyPass::Inout
+                || low.program.op(at) == TyPass::Inout
+                || formal.proj_count != 0
+                || value.kind != scalar_kind(in low, formal.ty)
+                || (value.machine == NO_VALUE && !copy_arrow(in low, formal.ty))
+                || (value.machine == NO_VALUE && value.recipe == NO_VALUE)
+            {
+                return false;
+            }
+            args.push(value);
+        }
+        let body = low.ast.function(factory.lifted);
+        let first = self.captured.len();
+        for i in 0..factory.capture_count {
+            let param = low.ast.param(add(body.param_start, i));
+            let source = match capture_alias(in low, factory.closure, param.name) {
+                Option::Some(name) => argument_value(in low, f, name),
+                Option::None => return false,
+            };
+            if source == NO_VALUE
+                || param.pass == TyPass::Inout
+                || param.proj_count != 0
+                || param.ty != low.ast.param(add(f.param_start, source)).ty
+            {
+                return false;
+            }
+            self.captured.push(args.try_get(source).unwrap_or(missing()));
+        }
+        let recipe = self.recipes.len();
+        self.recipes.push(Recipe {
+            body: factory.lifted,
+            first: first,
+            captures: factory.capture_count,
+            block: block
+        });
+        self.bind(add(m.arguments, w(inst.dest)), recipe)
+    }
+
+    fn call(
+        in self,
+        in low: L,
+        inst: InstRow,
+        recipe: u64,
+        first: u64,
+        block: u64,
+        in graph: CallGraph,
+        inout m: Function
+    ) -> u64 {
+        let count = call_arity(in low, inst);
+        if count == NO_VALUE {
+            return NO_VALUE;
+        }
+        let mut args = ChunkSeq::new[Value]();
+        for i in first..count {
+            let at = call_argument(inst.a, i);
+            if low.program.op(at) == TyPass::Inout {
+                return NO_VALUE;
+            }
+            let source = add(m.arguments, low.program.op(add(at, ARGUMENT_VALUE)));
+            args.push(self.operand(source, block, inout m));
+        }
+        let mut budget = MAX_INLINE_CALLS;
+        let value = self.expand(in low, recipe, in args, block, in graph, inout budget, inout m);
+        if value.kind == scalar_kind(in low, inst.ty) && value.recipe == NO_VALUE {
+            value.machine
+        } else {
+            NO_VALUE
+        }
+    }
+
+    fn expand(
+        in self,
+        in low: L,
+        recipe_id: u64,
+        in args: ChunkSeq[Value],
+        block: u64,
+        in graph: CallGraph,
+        inout budget: u64,
+        inout m: Function
+    ) -> Value {
+        if budget == 0 {
+            return missing();
+        }
+        budget = wrapping_sub(budget, 1);
+        let recipe = match self.recipes.try_get(recipe_id) {
+            Option::Some(r) => r,
+            Option::None => return missing(),
+        };
+        let function = low.ast.function(recipe.body);
+        let row = match closure_row(in low, function, in graph) {
+            Option::Some(r) => r,
+            Option::None => return missing(),
+        };
+        if add(recipe.captures, args.len()) != function.param_count || row.bc != 1 {
+            return missing();
+        }
+        let b = low.program.block(row.b0);
+        if b.term != Term::Return || b.tn != 1 {
+            return missing();
+        }
+        let mut values = ChunkSeq::new[Value]();
+        for at in b.i0..add(b.i0, b.ic) {
+            let inst = low.program.inst(at);
+            let kind = scalar_kind(in low, inst.ty);
+            let value = if inst.op == Op::Const && inst.n == LITERAL_WORDS && is_integer(kind) {
+                Value {
+                    machine: lower_literal(in low, inst.a, kind, inout m),
+                    recipe: NO_VALUE,
+                    kind: kind
+                }
+            } else if inst.op == Op::Read && inst.n == PLAIN_READ_WORDS {
+                if low.program.path(low.program.op(add(inst.a, READ_PATH))).n != 0
+                    || low.program.op(add(inst.a, READ_PROJECTIONS)) != 0
+                    || low.program.op(add(inst.a, READ_PASS)) == TyPass::Inout
+                {
+                    return missing();
+                }
+                let name = n32(low.program.op(inst.a));
+                let index = argument_value(in low, function, name);
+                if index == NO_VALUE {
+                    return missing();
+                }
+                if index < recipe.captures {
+                    let mut value = self.captured
+                        .try_get(add(recipe.first, index))
+                        .unwrap_or(missing());
+                    if value.machine != NO_VALUE && recipe.block != block {
+                        let bits = match m.constant(value.machine) {
+                            Option::Some(bits) => bits,
+                            Option::None => return missing(),
+                        };
+                        value.machine = m.record(CONSTANT, bits, 0, 0);
+                    }
+                    value
+                } else {
+                    args.try_get(wrapping_sub(index, recipe.captures)).unwrap_or(missing())
+                }
+            } else if inst.op == Op::Binary && inst.n == BINARY_WORDS && is_integer(kind) {
+                let lhs = values
+                    .try_get(low.program.op(add(inst.a, BINARY_LHS)))
+                    .unwrap_or(missing());
+                let rhs = values
+                    .try_get(low.program.op(add(inst.a, BINARY_RHS)))
+                    .unwrap_or(missing());
+                let symbol = n32(low.program.op(inst.a));
+                let wrapping = lower_operator(in low, symbol);
+                let op = checked_operator(in low, symbol);
+                if lhs.kind != kind
+                    || rhs.kind != kind
+                    || lhs.machine == NO_VALUE
+                    || rhs.machine == NO_VALUE
+                    || (op == NO_VALUE && wrapping == NO_VALUE)
+                {
+                    return missing();
+                }
+                let result = if wrapping != NO_VALUE {
+                    m.record(wrapping, lhs.machine, rhs.machine, abi_width(kind))
+                } else {
+                    lower_checked_integer(
+                        op,
+                        lhs.machine,
+                        rhs.machine,
+                        is_signed(kind),
+                        abi_width(kind),
+                        inout m
+                    )
+                };
+                Value { machine: result, recipe: NO_VALUE, kind: kind }
+            } else if inst.op == Op::Indirect {
+                let callback = values.try_get(low.program.op(inst.a)).unwrap_or(missing());
+                let count = call_arity(in low, inst);
+                if callback.recipe == NO_VALUE || count == NO_VALUE {
+                    return missing();
+                }
+                let mut nested_args = ChunkSeq::new[Value]();
+                for i in 0..count {
+                    let at = call_argument(inst.a, i);
+                    if low.program.op(at) == TyPass::Inout {
+                        return missing();
+                    }
+                    nested_args.push(
+                        values.try_get(low.program.op(add(at, ARGUMENT_VALUE))).unwrap_or(missing())
+                    );
+                }
+                self.expand(
+                    in low,
+                    callback.recipe,
+                    in nested_args,
+                    block,
+                    in graph,
+                    inout budget,
+                    inout m
+                )
+            } else {
+                return missing();
+            };
+            if value.kind != kind || (value.machine == NO_VALUE && value.recipe == NO_VALUE) {
+                return missing();
+            }
+            let destination = w(inst.dest);
+            if values.len() <= destination {
+                values.resize(inc(destination), missing());
+            }
+            let _ = values.try_set(destination, value);
+        }
+        let result = values.try_get(low.program.op(b.ta)).unwrap_or(missing());
+        if result.kind == scalar_kind(in low, function.result) && result.recipe == NO_VALUE {
+            result
+        } else {
+            missing()
+        }
+    }
+}
+
+fn closure_row(in low: L, f: FnR, in graph: CallGraph) -> Option[FnRow] {
+    let row = u32_at(in graph.rows, w(f.name));
+    if row == 0 {
+        Option::None
+    } else {
+        Option::Some(low.program.function(wrapping_sub(w(row), 1)))
+    }
+}
+
+fn local_closure(in low: L, inst: InstRow) -> Option[Factory] {
+    let arrow = low.ctx.types.node(inst.ty);
+    if inst.fallible != 0
+        || !copy_arrow(in low, inst.ty)
+        || arrow.r2 != low.ctx.types.empty_row
+        || !is_integer(scalar_kind(in low, arrow.r))
+    {
+        return Option::None;
+    }
+    let aliases = low.program.op(add(inst.a, CLOSURE_ALIAS_COUNT));
+    let moves = add(CLOSURE_FIRST_ALIAS, wrapping_mul(aliases, ALIAS_WORDS));
+    if inst.n != inc(moves) || low.program.op(add(inst.a, moves)) != 0 {
+        return Option::None;
+    }
+    let pool = low.program.op(inst.a);
+    for i in 0..low.ast.exs.len() {
+        let expr = low.ast.ex(i);
+        if expr.kind != X_CLOSURE || expr.a != pool {
+            continue;
+        }
+        let index = lifted_function(in low, expr.c, in CLOSURE_PREFIX);
+        if index == NO_VALUE || closure_consttime(in low, expr) {
+            return Option::None;
+        }
+        let f = low.ast.function(index);
+        if f.param_count <= expr.n
+            || f.ext_count != 0
+            || f.effects != low.ctx.types.empty_row
+            || f.result != arrow.r
+            || expr.n != w(arrow.n)
+        {
+            return Option::None;
+        }
+        let captures = wrapping_sub(f.param_count, expr.n);
+        for i in 0..expr.n {
+            let param = low.ast.param(add(add(f.param_start, captures), i));
+            if param.ty != low.ctx.types.arg(inst.ty, i)
+                || param.pass == TyPass::Inout
+                || param.pass != low.ctx.types.param_pass(inst.ty, i)
+                || !is_integer(scalar_kind(in low, param.ty))
+            {
+                return Option::None;
+            }
+        }
+        return Option::Some(Factory { lifted: index, capture_count: captures, closure: inst });
+    }
+    Option::None
+}
+
+fn reads_formal(in low: L, instruction: InstRow, name: u32) -> bool {
+    instruction.op == Op::Read
+        && instruction.n == PLAIN_READ_WORDS
+        && low.program.op(instruction.a) == w(name)
+        && low.program.op(add(instruction.a, READ_PROJECTIONS)) == 0
+        && low.program.op(add(instruction.a, READ_PASS)) != TyPass::Inout
+        && low.program.path(low.program.op(add(instruction.a, READ_PATH))).n == 0
+}
+
+fn pure_forwarder(in low: L, f: FnR, in graph: CallGraph) -> bool {
+    if f.effects != low.ctx.types.empty_row
+        || f.generic_count != 0
+        || f.ext_count != 0
+        || f.param_count != FORWARDER_PARAMETERS
+        || !is_integer(scalar_kind(in low, f.result))
+    {
+        return false;
+    }
+    let callable = low.ast.param(f.param_start);
+    let argument = low.ast.param(inc(f.param_start));
+    let arrow = low.ctx.types.node(callable.ty);
+    if callable.pass != TyPass::Sink
+        || argument.pass == TyPass::Inout
+        || callable.proj_count != 0
+        || argument.proj_count != 0
+        || arrow.kind != TyKind::Fn
+        || arrow.mode == TyMode::Linear
+        || arrow.r2 != low.ctx.types.empty_row
+        || arrow.r != f.result
+        || arrow.n != 1
+        || low.ctx.types.arg(callable.ty, 0) != argument.ty
+        || !is_integer(scalar_kind(in low, argument.ty))
+    {
+        return false;
+    }
+    let row = match closure_row(in low, f, in graph) {
+        Option::Some(row) => row,
+        Option::None => return false,
+    };
+    if row.bc != 1 {
+        return false;
+    }
+    let block = low.program.block(row.b0);
+    if block.ic != FORWARDER_INSTRUCTIONS || block.term != Term::Return || block.tn != 1 {
+        return false;
+    }
+    let target = low.program.inst(block.i0);
+    let input = low.program.inst(inc(block.i0));
+    let call = low.program.inst(add(block.i0, FORWARDER_PARAMETERS));
+    let operand = call_argument(call.a, 0);
+    reads_formal(in low, target, callable.name)
+        && reads_formal(in low, input, argument.name)
+        && call.op == Op::Indirect
+        && call.fallible == 0
+        && call_arity(in low, call) == 1
+        && low.program.op(call.a) == w(target.dest)
+        && low.program.op(add(operand, ARGUMENT_VALUE)) == w(input.dest)
+        && low.program.op(operand) != TyPass::Inout
+        && low.program.op(block.ta) == w(call.dest)
+}
+
+fn checked_operator(in low: L, symbol: u32) -> u64 {
+    if low.ctx.names.spells(symbol, in "+".as_bytes()) {
+        ADD
+    } else if low.ctx.names.spells(symbol, in "-".as_bytes()) {
+        SUB
+    } else if low.ctx.names.spells(symbol, in "*".as_bytes()) {
+        MUL
+    } else {
+        NO_VALUE
+    }
+}
+pub fn lower_closure(in low: L, inst: InstRow, inout m: Function, inout graph: CallGraph) -> u64 {
+    if let Option::Some(active) = m.selector {
+        let index = scoped_closure(in low, inst, inst.ty, active);
+        if index == NO_VALUE {
+            return NO_VALUE;
+        }
+        let target = graph.scoped(index, active.fail, Option::Some(active.operation), NO_VALUE);
+        return m.record(FUNCTION_GOT, target, 0, 0);
+    }
+    let aliases = low.program.op(add(inst.a, CLOSURE_ALIAS_COUNT));
+    let moves = add(CLOSURE_FIRST_ALIAS, wrapping_mul(aliases, ALIAS_WORDS));
+    if inst.n != inc(moves) || low.program.op(add(inst.a, moves)) != 0 {
+        return NO_VALUE;
+    }
+    let pool = low.program.op(inst.a);
+    for i in 0..low.ast.exs.len() {
+        let e = low.ast.ex(i);
+        if e.kind == X_CLOSURE && e.a == pool {
+            if closure_consttime(in low, e) {
+                return NO_VALUE;
+            }
+            let index = lifted_function(in low, e.c, in CLOSURE_PREFIX);
+            if index == NO_VALUE {
+                return NO_VALUE;
+            }
+            let f = low.ast.function(index);
+            // Captures are prepended to the closure's explicit parameters.
+            // A closure without captures has the ordinary function-pointer ABI.
+            if f.param_count != e.n || !function_item_matches(in low, f, inst.ty) {
+                return NO_VALUE;
+            }
+            let target = graph.discover(index);
+            if target == NO_VALUE {
+                return NO_VALUE;
+            }
+            if f.effects == low.ctx.types.empty_row {
+                remember_pure(inst, inout m);
+            }
+            return m.record(FUNCTION_GOT, target, 0, 0);
+        }
+    }
+    NO_VALUE
+}
+pub fn function_item_matches(in low: L, f: FnR, ty: u32) -> bool {
+    sysv_signature(in low, f, Option::None)
+        && function_item_shape(in low, f, ty)
+        && !declares_consttime(in low, f.effects)
+        && !declares_consttime(in low, low.ctx.types.node(ty).r2)
+        && (f.effects == low.ctx.types.empty_row || low.ctx.types.node(ty).r2 == f.effects)
+}

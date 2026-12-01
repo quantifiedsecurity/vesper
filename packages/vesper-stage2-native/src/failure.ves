@@ -1,0 +1,362 @@
+//! Native Fail clauses and labeled scalar routing across lexical handlers.
+use @vesper/check-data::types::{EffNode, TyKind, TyMode};
+use @vesper/check-data::util::{add, inc, n32, u32_at, w};
+use @vesper/hybrid-native-backend::scalar::{
+    BRANCH_ZERO, COMPARE_WORD, CONSTANT, EARLY_RETURN, EQUAL, FLOAT_CONSTANT, NO_VALUE,
+    UNSIGNED_LESS_EQUAL
+};
+use @vesper/place-ir::{Pat};
+use @vesper/place-ir-lower::ast::{FnR, Hd};
+use @vesper/place-ir-lower::lower::{L};
+use self::abi::{
+    ENUM_TAG_CELLS, ScalarKind, abi_width, enum_cells, is_aggregate, is_float, is_integer,
+    product_adt, scalar_kind
+};
+use self::call_abi::{CallArguments};
+use self::call_graph::{
+    ArithmeticFault, CallGraph, ClauseCaptures, FailExit, FAIL_EFFECT, HANDLER_CLAUSE_PREFIX,
+    arithmetic_error, body_uses_only_local_ops, clause_captures, lifted_function, needs_environment,
+    uses_parameter
+};
+use self::native::{Function, HOME_BYTES, push_captures, sysv_signature};
+
+// Zero is normal return, one is a completed abort, and two forwards arithmetic faults.
+const FIRST_SCALAR_ABORT: u64 = 3;
+const RAISE_OPERATION: Str = "raise";
+const RAISE_BINDERS: u64 = 2;
+
+fn word(kind: u8) -> bool {
+    is_integer(kind) || kind == ScalarKind::Bool
+}
+
+pub fn fieldless_error(in low: L, ty: u32) -> bool {
+    scalar_kind(in low, ty) == ScalarKind::Enum
+        && product_adt(in low, ty).mode == TyMode::Copy
+        && enum_cells(in low, ty) == ENUM_TAG_CELLS
+}
+
+pub fn exact_fail(in low: L, effect: EffNode, error: u32) -> bool {
+    error != 0
+        && effect.n == 1
+        && low.ctx.names.spells(effect.name, in FAIL_EFFECT.as_bytes())
+        && u32_at(in low.ctx.types.items, w(effect.a)) == error
+}
+
+pub fn fail_only(in low: L, effects: u32, error: u32, unlabelled: bool) -> bool {
+    let row = low.ctx.types.row(effects);
+    if row.tail != 0 || row.n != 1 {
+        return false;
+    }
+    let effect = low.ctx.types.effect_at(w(row.a));
+    exact_fail(in low, effect, error) && (!unlabelled || effect.label == 0)
+}
+
+pub fn defer_region_failure(
+    in low: L,
+    parent: FailExit,
+    inout graph: CallGraph
+) -> Option[FailExit] {
+    if parent.label != 0
+        || parent.bind_error
+        || !fieldless_error(in low, parent.error_ty)
+        || parent.fault != ArithmeticFault::None
+        || parent.forwarded_fault != ArithmeticFault::None
+        || parent.return_uses_parent
+        || parent.outer.is_some()
+        || needs_environment(parent)
+        || !word(parent.result_kind)
+    {
+        return Option::None;
+    }
+    if parent.region_deferred {
+        return Option::Some(parent);
+    }
+    if parent.scalar_parent != NO_VALUE {
+        return Option::None;
+    }
+    let mut route = parent;
+    route.propagating = true;
+    route.region_deferred = true;
+    route.scalar_parent = graph.remember_scalar_handler(parent);
+    Option::Some(route)
+}
+
+fn route_available(in low: L, route: FailExit, in graph: CallGraph) -> bool {
+    if route.label == 0
+        || route.fault != ArithmeticFault::None
+        || route.forwarded_fault != ArithmeticFault::None
+        || route.return_uses_parent
+        || route.outer.is_some()
+        || needs_environment(route)
+        || !word(route.result_kind)
+        || !word(scalar_kind(in low, route.error_ty))
+    {
+        return false;
+    }
+    let normal = match graph.pending.try_get(route.normal) {
+        Option::Some(target) => low.ast.function(target.function).name,
+        Option::None => return false,
+    };
+    let raised = match graph.pending.try_get(route.raised) {
+        Option::Some(target) => low.ast.function(target.function).name,
+        Option::None => return false,
+    };
+    // Neither clause may call or raise while the enclosing scope is active.
+    body_uses_only_local_ops(in low, normal, in graph)
+        && body_uses_only_local_ops(in low, raised, in graph)
+}
+
+pub fn connect_scalar_handler(
+    in low: L,
+    body: FnR,
+    parent: FailExit,
+    route: FailExit,
+    inout graph: CallGraph
+) -> u64 {
+    if parent.label == route.label
+        || !word(scalar_kind(in low, body.result))
+        || !route_available(in low, parent, in graph)
+        || !route_available(in low, route, in graph)
+    {
+        return NO_VALUE;
+    }
+    graph.remember_scalar_handler(parent)
+}
+
+pub fn scalar_raise_target(route: FailExit, label: u64, error_ty: u32, in graph: CallGraph) -> u64 {
+    if route.region_deferred && label == w(route.label) && error_ty == route.error_ty {
+        return add(route.scalar_parent, FIRST_SCALAR_ABORT);
+    }
+    if label == 0 || label == w(route.label) {
+        return NO_VALUE;
+    }
+    let mut parent = route.scalar_parent;
+    for _ in 0..graph.scalar_handlers.len() {
+        let outer = match graph.scalar_handlers.try_get(parent) {
+            Option::Some(outer) => outer,
+            Option::None => return NO_VALUE,
+        };
+        if label == w(outer.label) {
+            // The nearest binding of this label wins. The payload must match it.
+            return if outer.error_ty == error_ty {
+                add(parent, FIRST_SCALAR_ABORT)
+            } else {
+                NO_VALUE
+            };
+        }
+        parent = outer.scalar_parent;
+    }
+    NO_VALUE
+}
+
+pub fn write_scalar_abort(code: u64, value: u64, inout m: Function) -> u64 {
+    let home = m.abort_pointer_home();
+    let pointer = m.load_cell(home, ScalarKind::U64);
+    m.store_addressed(pointer, code, ScalarKind::U64, 0);
+    m.store_addressed(pointer, value, ScalarKind::U64, HOME_BYTES);
+    let kind = m.machine_result();
+    if is_float(kind) {
+        m.record(FLOAT_CONSTANT, 0, 0, abi_width(kind))
+    } else {
+        m.record(CONSTANT, 0, 0, 0)
+    }
+}
+
+pub fn propagate_scalar_abort(flag: u64, inout m: Function) {
+    let first = m.record(CONSTANT, FIRST_SCALAR_ABORT, 0, 0);
+    let forwarding = m.record(COMPARE_WORD, first, flag, UNSIGNED_LESS_EQUAL);
+    let branch = m.record(BRANCH_ZERO, forwarding, 0, 0);
+    let home = m.abort_value_home();
+    let value = m.load_cell(home, ScalarKind::U64);
+    let returned = write_scalar_abort(flag, value, inout m);
+    let _ = m.record(EARLY_RETURN, returned, 0, branch);
+}
+
+pub fn receive_scalar_abort(route: FailExit, parent: FailExit, in low: L, inout m: Function) {
+    let home = m.abort_flag_home();
+    let flag = m.load_cell(home, ScalarKind::U64);
+    if parent.region_deferred {
+        propagate_scalar_abort(flag, inout m);
+        return;
+    }
+    let code = m.record(CONSTANT, add(route.scalar_parent, FIRST_SCALAR_ABORT), 0, 0);
+    let addressed = m.record(COMPARE_WORD, flag, code, EQUAL);
+    // Run the clause only after the inner scope's body has returned.
+    let branch = m.record(BRANCH_ZERO, addressed, 0, 0);
+    let kind = scalar_kind(in low, parent.error_ty);
+    let home = m.abort_value_home();
+    let value = if route.region_deferred && !parent.bind_error {
+        m.record(CONSTANT, 0, 0, 0)
+    } else {
+        m.load_cell(home, kind)
+    };
+    let handled = clause_value(
+        parent.raised,
+        parent.raised_captures,
+        parent.bind_error,
+        parent.unused_resume,
+        false,
+        value,
+        kind,
+        parent.result_kind,
+        inout m
+    );
+    let returned = m.abort_result(parent, handled);
+    let _ = m.record(EARLY_RETURN, returned, 0, branch);
+    if parent.scalar_parent != NO_VALUE {
+        propagate_scalar_abort(flag, inout m);
+    }
+}
+pub fn fail_exit(
+    in low: L,
+    h: Hd,
+    ret: FnR,
+    finish: u64,
+    bind_normal: bool,
+    inout graph: CallGraph
+) -> Option[FailExit] {
+    if h.op_count != 1 || h.arg_ty_count != 1 {
+        return Option::None;
+    }
+    let clause = low.ast.clause(inc(h.return_clause));
+    if clause.pattern_count != RAISE_BINDERS
+        || !low.ctx.names.spells(clause.name, in RAISE_OPERATION.as_bytes())
+    {
+        return Option::None;
+    }
+    let pattern = low.ast.pt(low.ast.x(clause.pattern_start));
+    let resume = low.ast.pt(low.ast.x(inc(clause.pattern_start)));
+    let unused_resume = resume.kind == Pat::Bind;
+    if !unused_resume && resume.kind != Pat::Wild {
+        return Option::None;
+    }
+    let bind = pattern.kind == Pat::Bind;
+    let error_ty = n32(low.ast.x(h.arg_ty_start));
+    let (fault, tag) = arithmetic_error(in low, error_ty);
+    if h.label != 0 && fault != ArithmeticFault::None {
+        return Option::None;
+    }
+    let index = lifted_function(in low, clause.body, in HANDLER_CLAUSE_PREFIX);
+    if (!bind && pattern.kind != Pat::Wild)
+        || (abi_width(scalar_kind(in low, error_ty)) == 0
+            && fault == ArithmeticFault::None
+            && (bind || !fieldless_error(in low, error_ty)))
+        || index == NO_VALUE
+    {
+        return Option::None;
+    }
+    let raised = low.ast.function(index);
+    let returned_captures = match clause_captures(in low, ret, if bind_normal { 1 } else { 0 }, 0) {
+        Option::Some(layout) => layout,
+        Option::None => return Option::None,
+    };
+    let explicit = add(if bind { 1 } else { 0 }, if unused_resume { 1 } else { 0 });
+    let raised_captures = match clause_captures(in low, raised, explicit, returned_captures.count) {
+        Option::Some(layout) => layout,
+        Option::None => return Option::None,
+    };
+    if !sysv_signature(in low, raised, Option::None)
+        || scalar_kind(in low, raised.result) != scalar_kind(in low, ret.result)
+        || (is_aggregate(scalar_kind(in low, ret.result)) && raised.result != ret.result)
+    {
+        return Option::None;
+    }
+    if bind {
+        let formal = low.ast.param(add(raised.param_start, raised_captures.count));
+        if formal.name != n32(pattern.a) || formal.ty != error_ty {
+            return Option::None;
+        }
+    }
+    if unused_resume {
+        let param = low.ast.param(wrapping_sub(add(raised.param_start, raised.param_count), 1));
+        if param.name != n32(resume.a)
+            || low.ctx.types.kind(param.ty) != TyKind::Fn
+            || uses_parameter(in low, raised, param.name, in graph)
+        {
+            return Option::None;
+        }
+    }
+    let target = graph.discover(index);
+    if target == NO_VALUE {
+        return Option::None;
+    }
+    Option::Some(FailExit {
+        normal: finish,
+        raised: target,
+        label: h.label,
+        error_ty: error_ty,
+        result_kind: scalar_kind(in low, ret.result),
+        returned_captures: returned_captures,
+        raised_captures: raised_captures,
+        bind_normal: bind_normal,
+        bind_error: bind,
+        unused_resume: unused_resume,
+        propagating: false,
+        fault: fault,
+        tag: tag,
+        outer: Option::None,
+        forwarded_fault: ArithmeticFault::None,
+        scalar_parent: NO_VALUE,
+        region_deferred: false,
+        return_uses_parent: false
+    })
+}
+pub fn clause_value(
+    target: u64,
+    captures: ClauseCaptures,
+    bind: bool,
+    unused_resume: bool,
+    pass_abort_pointer: bool,
+    value: u64,
+    kind: u8,
+    result_kind: u8,
+    inout m: Function
+) -> u64 {
+    let mut arguments = CallArguments::new();
+    if is_aggregate(result_kind) {
+        let route = match m.handler {
+            Option::Some(route) => route,
+            Option::None => return NO_VALUE,
+        };
+        let destination = m.handler_result_pointer(route);
+        arguments.push(destination, 0, inout m);
+    }
+    if pass_abort_pointer {
+        let home = m.abort_pointer_home();
+        let control = m.load_cell(home, ScalarKind::U64);
+        arguments.push(control, 0, inout m);
+    }
+    push_captures(captures, inout arguments, inout m);
+    if bind {
+        arguments.push(value, if is_float(kind) { abi_width(kind) } else { 0 }, inout m);
+    }
+    if unused_resume {
+        let unused = m.record(CONSTANT, 0, 0, 0);
+        arguments.push(unused, 0, inout m);
+    }
+    let call = arguments.call(target, result_kind, false, inout m);
+    if result_kind == ScalarKind::Unit || is_aggregate(result_kind) {
+        m.record(CONSTANT, 0, 0, 0)
+    } else {
+        call
+    }
+}
+
+// The ordinary abort code means this handler already ran its raise clause.
+// A forwarded fault must reach the surrounding handler before running a clause.
+pub const FORWARDED_ARITHMETIC_FAULT: u64 = 2;
+
+pub fn forward_arithmetic_fault(flag: u64, inout m: Function) {
+    let branch = m.record(BRANCH_ZERO, flag, 0, 0);
+    let home = m.abort_pointer_home();
+    let pointer = m.load_cell(home, ScalarKind::U64);
+    let code = m.record(CONSTANT, FORWARDED_ARITHMETIC_FAULT, 0, 0);
+    m.store_addressed(pointer, code, ScalarKind::U64, 0);
+    let kind = m.machine_result();
+    let returned = if is_float(kind) {
+        m.record(FLOAT_CONSTANT, 0, 0, abi_width(kind))
+    } else {
+        m.record(CONSTANT, 0, 0, 0)
+    };
+    let _ = m.record(EARLY_RETURN, returned, 0, branch);
+}

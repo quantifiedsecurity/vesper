@@ -1,0 +1,252 @@
+//! Type and pattern facts for the explicit-take subset of owned boxes.
+use @vesper/check-data::types::{TyKind};
+use @vesper/check-data::util::{add, inc, n32, w};
+use @vesper/hybrid-native-backend::scalar::{NO_VALUE};
+use @vesper/place-ir::{Pat, Tag};
+use @vesper/place-ir-lower::lower::{L};
+use self::abi::{enum_variant, instantiated_field_type, product_adt};
+use self::patterns::{
+    CONSTRUCTOR_PATTERN_COUNT, CONSTRUCTOR_PATTERN_NAME, PATTERN_HEADER_WORDS, pattern_payload
+};
+
+const BOX_TYPE_ARGUMENTS: u32 = 1;
+const BOX_PAYLOAD_TYPE: u64 = 0;
+const POSITIONAL_PAYLOAD: Str = "0";
+const QUALIFIED_BOX_CONSTRUCTOR: Str = "Box::Box";
+const MISSING_TYPE: u32 = 4294967295;
+const MAX_OWNERSHIP_TYPE_DEPTH: u64 = 32;
+const MAX_OWNERSHIP_TYPE_NODES: u64 = 4096;
+
+pub enum BoxOwnership: _ {
+    Plain = 0,
+    OwnsBox = 1,
+    Unknown = 2,
+}
+
+pub fn box_payload(in low: L, ty: u32) -> Option[u32] {
+    let node = low.ctx.types.node(ty);
+    if low.ctx.world.box_active
+        && node.kind == TyKind::Named
+        && node.name == low.ctx.world.k.box_
+        && node.n == BOX_TYPE_ARGUMENTS
+    {
+        Option::Some(low.ctx.types.arg(ty, BOX_PAYLOAD_TYPE))
+    } else {
+        Option::None
+    }
+}
+
+// Treat Box as a leaf. Only unboxed layout edges recurse, so a recursive
+// enum containing a Box to itself needs neither an infinite walk nor a
+// recursion shortcut that might miss an owning field.
+fn box_ownership_at(in low: L, ty: u32, depth: u64, inout budget: u64) -> u8 {
+    if ty == MISSING_TYPE || depth == 0 || budget == 0 {
+        return BoxOwnership::Unknown;
+    }
+    if box_payload(in low, ty).is_some() {
+        return BoxOwnership::OwnsBox;
+    }
+    budget = wrapping_sub(budget, 1);
+    let node = low.ctx.types.node(ty);
+    let next = wrapping_sub(depth, 1);
+    let mut result = BoxOwnership::Plain;
+    if node.kind == TyKind::Tuple {
+        for i in 0..w(node.n) {
+            let field = box_ownership_at(in low, low.ctx.types.arg(ty, i), next, inout budget);
+            if field == BoxOwnership::Unknown {
+                return field;
+            }
+            if field == BoxOwnership::OwnsBox {
+                result = field;
+            }
+        }
+    } else if node.kind == TyKind::Named {
+        let adt = product_adt(in low, ty);
+        if adt.vn == 0 {
+            // Builtin scalar leaves have no layout declaration. A generic
+            // builtin may carry boxes without having a traversable layout.
+            return if node.n == 0 {
+                BoxOwnership::Plain
+            } else {
+                BoxOwnership::Unknown
+            };
+        }
+        if adt.gn != node.n {
+            return BoxOwnership::Unknown;
+        }
+        for i in 0..w(adt.vn) {
+            let variant = low.ctx.world.variant(add(w(adt.va), i));
+            for j in 0..w(variant.fc) {
+                let field = low.ctx.world.field(add(w(variant.fa), j));
+                let concrete = instantiated_field_type(in low, ty, field.ty);
+                let owned = box_ownership_at(in low, concrete, next, inout budget);
+                if owned == BoxOwnership::Unknown {
+                    return owned;
+                }
+                if owned == BoxOwnership::OwnsBox {
+                    result = owned;
+                }
+            }
+        }
+    }
+    result
+}
+
+pub fn box_ownership(in low: L, ty: u32) -> u8 {
+    let mut budget = MAX_OWNERSHIP_TYPE_NODES;
+    box_ownership_at(in low, ty, MAX_OWNERSHIP_TYPE_DEPTH, inout budget)
+}
+
+// Supported destructor-free take patterns have exactly one irrefutable
+// lexical binding. Reject a wildcard or nested pattern until its drop
+// requirements are checked individually.
+pub fn take_binding(in low: L, ty: u32, at: u64, end: u64) -> Option[u32] {
+    if box_payload(in low, ty).is_none() {
+        return Option::None;
+    }
+    box_name(in low, at, end)
+}
+
+pub fn box_name(in low: L, at: u64, end: u64) -> Option[u32] {
+    if low.program.op(at) != Pat::Constructor
+        || low.program.op(add(at, CONSTRUCTOR_PATTERN_COUNT)) != 1
+    {
+        return Option::None;
+    }
+    let field = pattern_payload(in low, at, end);
+    if field == NO_VALUE || field >= end || low.program.tag(field) != Tag::Name {
+        return Option::None;
+    }
+    let constructor = n32(low.program.op(add(at, CONSTRUCTOR_PATTERN_NAME)));
+    if (constructor != low.ctx.world.k.box_
+        && !low.ctx.names.spells(constructor, in QUALIFIED_BOX_CONSTRUCTOR.as_bytes()))
+        || !low.ctx.names.spells(n32(low.program.op(field)), in POSITIONAL_PAYLOAD.as_bytes())
+    {
+        return Option::None;
+    }
+    direct_binding(in low, inc(field), end)
+}
+
+pub fn direct_binding(in low: L, at: u64, end: u64) -> Option[u32] {
+    let name = add(at, PATTERN_HEADER_WORDS);
+    if pattern_payload(in low, at, end) != end
+        || low.program.op(at) != Pat::Bind
+        || low.program.tag(name) != Tag::Name
+    {
+        return Option::None;
+    }
+    Option::Some(n32(low.program.op(name)))
+}
+
+// Return the names in a complete owning enum pattern. A field that
+// transitively owns a Box must be bound exactly once. Plain omitted fields
+// and wildcards carry no native heap cleanup responsibility.
+pub fn variant_owned_bindings(
+    in low: L,
+    ty: u32,
+    at: u64,
+    end: u64,
+    inout names: ChunkSeq[u32]
+) -> Option[u64] {
+    if box_ownership(in low, ty) != BoxOwnership::OwnsBox
+        || !product_adt(in low, ty).is_enum
+        || low.program.op(at) != Pat::Constructor
+    {
+        return Option::None;
+    }
+    let name = n32(low.program.op(add(at, CONSTRUCTOR_PATTERN_NAME)));
+    if !exact_enum_constructor(in low, ty, name) {
+        return Option::None;
+    }
+    let variant = match enum_variant(in low, ty, name) {
+        Option::Some(v) => v,
+        Option::None => return Option::None,
+    };
+    let fields = w(variant.variant.fc);
+    let count = low.program.op(add(at, CONSTRUCTOR_PATTERN_COUNT));
+    let mut field_at = pattern_payload(in low, at, end);
+    if field_at == NO_VALUE || count > fields {
+        return Option::None;
+    }
+    let mut seen = ChunkSeq::with_capacity[bool](fields);
+    seen.resize(fields, false);
+    for i in 0..count {
+        if field_at >= end || low.program.tag(field_at) != Tag::Name {
+            return Option::None;
+        }
+        let field_name = n32(low.program.op(field_at));
+        let index = low.ctx.world.find_field(variant.variant, field_name);
+        let offset = wrapping_sub(w(index), w(variant.variant.fa));
+        if seen.try_get(offset) != Option::Some(false) {
+            return Option::None;
+        }
+        let _ = seen.try_set(offset, true);
+        let field_ty = instantiated_field_type(in low, ty, low.ctx.world.field(w(index)).ty);
+        let pattern = inc(field_at);
+        field_at = pattern_payload(in low, pattern, end);
+        if field_at == NO_VALUE {
+            return Option::None;
+        }
+        let owned = box_ownership(in low, field_ty);
+        if owned == BoxOwnership::Unknown {
+            return Option::None;
+        }
+        if owned == BoxOwnership::OwnsBox {
+            if let Option::Some(binding) = direct_binding(in low, pattern, field_at) {
+                names.push(binding);
+            } else {
+                return Option::None;
+            }
+        } else {
+            // Keep this proof restricted to irrefutable field patterns.
+            let child = low.program.op(pattern);
+            if child != Pat::Bind && child != Pat::Wild {
+                return Option::None;
+            }
+        }
+    }
+    if field_at != end {
+        return Option::None;
+    }
+    for i in 0..fields {
+        if seen.try_get(i) == Option::Some(false) {
+            let field = low.ctx.world.field(add(w(variant.variant.fa), i));
+            let field_ty = instantiated_field_type(in low, ty, field.ty);
+            if box_ownership(in low, field_ty) != BoxOwnership::Plain {
+                return Option::None;
+            }
+        }
+    }
+    Option::Some(variant.ordinal)
+}
+
+const ENUM_QUALIFIER_SEPARATOR: u8 = 58;
+const ENUM_QUALIFIER_LENGTH: u64 = 2;
+
+// Require the nominal enum in a heap owner constructor. A bare short name
+// cannot prove which declaration emitted a tag of an unrelated enum.
+pub fn exact_enum_constructor(in low: L, ty: u32, constructor: u32) -> bool {
+    let adt = product_adt(in low, ty);
+    if !adt.is_enum {
+        return false;
+    }
+    let variant = match enum_variant(in low, ty, constructor) {
+        Option::Some(v) => v.variant,
+        Option::None => return false,
+    };
+    let len = low.ctx.names.size(adt.name);
+    let short_at = add(len, ENUM_QUALIFIER_LENGTH);
+    if len == 0
+        || low.ctx.names.size(constructor) != add(short_at, low.ctx.names.size(variant.name))
+        || low.ctx.names.byte(constructor, len) != ENUM_QUALIFIER_SEPARATOR
+        || low.ctx.names.byte(constructor, inc(len)) != ENUM_QUALIFIER_SEPARATOR
+    {
+        return false;
+    }
+    for i in 0..len {
+        if low.ctx.names.byte(adt.name, i) != low.ctx.names.byte(constructor, i) {
+            return false;
+        }
+    }
+    true
+}

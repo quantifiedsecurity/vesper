@@ -296,7 +296,7 @@ fn coff_imported_calls_retain_reference_pointer_relocations() {
 
 #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
 fn win64_function_pair(
-    jit: &mut vesper_native_link::module::Jit,
+    jit: &mut vesper_cranelift_sys::host_jit::Jit,
     context: &mut cranelift_codegen::Context,
 ) -> ([*const u8; 2], Vec<u8>) {
     use cranelift_codegen::{binemit::Reloc, isa, settings};

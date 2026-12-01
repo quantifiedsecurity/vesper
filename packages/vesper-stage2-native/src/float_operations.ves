@@ -1,0 +1,231 @@
+//! Native floating-point intrinsics and host math calls.
+use @vesper/hybrid-native-backend::scalar::{
+    BITS_TO_FLOAT, FLOAT_ABS, FLOAT_DEMOTE, FLOAT_NEG, FLOAT_PROMOTE, FLOAT_SQRT,
+    FLOAT_TO_SIGNED_SAT, FLOAT_TO_UNSIGNED_SAT, NO_VALUE, SIGNED_TO_FLOAT, UNSIGNED_TO_FLOAT
+};
+use @vesper/hybrid-native-backend::x86_64::{DWORD_BITS, QWORD_BITS, WORD_BITS};
+use @vesper/place-ir-lower::lower::{L};
+use @vesper/stage2::float_math::{
+    BINARY_FLOAT_ARGUMENTS, FUSED_FLOAT_ARGUMENTS, FloatMath, NEAREST_PREFIX, SATURATING_PREFIX,
+    UNARY_FLOAT_ARGUMENTS, math_arity, math_op
+};
+use self::abi::{
+    ScalarKind, abi_width, conversion_spells, is_float, is_integer, is_signed, scalar_kind
+};
+use self::call_abi::{CallArguments};
+use self::call_graph::{CallGraph, NativeImport};
+use self::native::{Function, WIDEN_CONVERSION_PREFIX};
+
+const NEGATE_OPERATOR: Str = "-";
+const WIDEN_F64: Str = "widen_f64";
+const NEAREST_F64: Str = "nearest_f64";
+const NEAREST_F32: Str = "nearest_f32";
+const TO_BITS_F32: Str = "to_bits_f32";
+const TO_BITS_F64: Str = "to_bits_f64";
+const FROM_BITS_F32: Str = "from_bits_f32";
+const FROM_BITS_F64: Str = "from_bits_f64";
+
+pub copy struct FloatOperands {
+    first: u64,
+    second: u64,
+    third: u64,
+}
+
+fn lower_float_import(
+    imported: u64,
+    count: u64,
+    kind: u8,
+    args: FloatOperands,
+    inout m: Function,
+    inout graph: CallGraph
+) -> u64 {
+    if m.canonical_nans
+        || m.denorm
+        || imported == NativeImport::None
+        || args.first == NO_VALUE
+        || (count >= BINARY_FLOAT_ARGUMENTS && args.second == NO_VALUE)
+        || (count == FUSED_FLOAT_ARGUMENTS && args.third == NO_VALUE)
+    {
+        return NO_VALUE;
+    }
+    let target = graph.discover_import(imported);
+    if target == NO_VALUE {
+        return NO_VALUE;
+    }
+    let mut arguments = CallArguments::new();
+    let width = abi_width(kind);
+    arguments.push(args.first, width, inout m);
+    if count >= BINARY_FLOAT_ARGUMENTS {
+        arguments.push(args.second, width, inout m);
+    }
+    if count == FUSED_FLOAT_ARGUMENTS {
+        arguments.push(args.third, width, inout m);
+    }
+    arguments.call(target, kind, false, inout m)
+}
+
+pub fn lower_float_remainder(
+    kind: u8,
+    lhs: u64,
+    rhs: u64,
+    inout m: Function,
+    inout graph: CallGraph
+) -> u64 {
+    let imported = if kind == ScalarKind::F32 {
+        NativeImport::Fmodf
+    } else {
+        NativeImport::Fmod
+    };
+    let args = FloatOperands { first: lhs, second: rhs, third: NO_VALUE };
+    lower_float_import(imported, BINARY_FLOAT_ARGUMENTS, kind, args, inout m, inout graph)
+}
+
+pub fn lower_float_math(
+    op: u8,
+    kind: u8,
+    args: FloatOperands,
+    inout m: Function,
+    inout graph: CallGraph
+) -> u64 {
+    let width = abi_width(kind);
+    if op == FloatMath::Sqrt || op == FloatMath::Abs {
+        let instruction = if op == FloatMath::Sqrt {
+            FLOAT_SQRT
+        } else {
+            FLOAT_ABS
+        };
+        return m.record(instruction, args.first, 0, width);
+    }
+    // These entry points work on baseline SysV CPUs without SSE4.1 or FMA.
+    let single = kind == ScalarKind::F32;
+    let imported = match op {
+        FloatMath::Floor => if single {
+            NativeImport::Floorf
+        } else {
+            NativeImport::Floor
+        },
+        FloatMath::Ceil => if single {
+            NativeImport::Ceilf
+        } else {
+            NativeImport::Ceil
+        },
+        FloatMath::Trunc => if single {
+            NativeImport::Truncf
+        } else {
+            NativeImport::Trunc
+        },
+        FloatMath::Round => if single {
+            NativeImport::Roundf
+        } else {
+            NativeImport::Round
+        },
+        FloatMath::Fma => if single {
+            NativeImport::Fmaf
+        } else {
+            NativeImport::Fma
+        },
+        _ => NativeImport::None,
+    };
+    lower_float_import(imported, math_arity(op), kind, args, inout m, inout graph)
+}
+
+pub fn lower_float_unary(
+    in low: L,
+    symbol: u32,
+    ty: u32,
+    operand: u8,
+    value: u64,
+    inout m: Function,
+    inout graph: CallGraph
+) -> u64 {
+    let kind = scalar_kind(in low, ty);
+    let from = abi_width(operand);
+    let to = abi_width(kind);
+    if !m.denorm && is_integer(operand) && is_float(kind) {
+        let exact_limit = if kind == ScalarKind::F32 {
+            WORD_BITS
+        } else {
+            DWORD_BITS
+        };
+        let target = low.ctx.types.node(ty).name;
+        let nearest = conversion_spells(in low, symbol, target, in NEAREST_PREFIX.as_bytes());
+        let widen = from <= exact_limit
+            && conversion_spells(in low, symbol, target, in WIDEN_CONVERSION_PREFIX.as_bytes());
+        if nearest || widen {
+            let op = if is_signed(operand) {
+                SIGNED_TO_FLOAT
+            } else {
+                UNSIGNED_TO_FLOAT
+            };
+            return m.record(op, value, from, to);
+        }
+    }
+    if !m.denorm
+        && is_float(operand)
+        && is_integer(kind)
+        && conversion_spells(
+            in low,
+            symbol,
+            low.ctx.types.node(ty).name,
+            in SATURATING_PREFIX.as_bytes()
+        )
+    {
+        let op = if is_signed(kind) {
+            FLOAT_TO_SIGNED_SAT
+        } else {
+            FLOAT_TO_UNSIGNED_SAT
+        };
+        return m.record(op, value, from, to);
+    }
+    if is_float(kind) && kind == operand {
+        if low.ctx.names.spells(symbol, in NEGATE_OPERATOR.as_bytes()) {
+            return m.record(FLOAT_NEG, value, 0, to);
+        }
+        let target = low.ctx.types.node(ty).name;
+        if conversion_spells(in low, symbol, target, in NEAREST_PREFIX.as_bytes())
+            || conversion_spells(in low, symbol, target, in WIDEN_CONVERSION_PREFIX.as_bytes())
+        {
+            return if m.denorm { NO_VALUE } else { value };
+        }
+        let op = math_op(in low.ctx.names, symbol);
+        if math_arity(op) != UNARY_FLOAT_ARGUMENTS {
+            return NO_VALUE;
+        }
+        let args = FloatOperands { first: value, second: NO_VALUE, third: NO_VALUE };
+        return lower_float_math(op, kind, args, inout m, inout graph);
+    }
+    if !m.denorm
+        && kind == ScalarKind::F64
+        && operand == ScalarKind::F32
+        && (low.ctx.names.spells(symbol, in WIDEN_F64.as_bytes())
+            || low.ctx.names.spells(symbol, in NEAREST_F64.as_bytes()))
+    {
+        return m.record(FLOAT_PROMOTE, value, DWORD_BITS, QWORD_BITS);
+    }
+    if !m.denorm
+        && kind == ScalarKind::F32
+        && operand == ScalarKind::F64
+        && low.ctx.names.spells(symbol, in NEAREST_F32.as_bytes())
+    {
+        return m.record(FLOAT_DEMOTE, value, QWORD_BITS, DWORD_BITS);
+    }
+    if (kind == ScalarKind::U32
+        && operand == ScalarKind::F32
+        && low.ctx.names.spells(symbol, in TO_BITS_F32.as_bytes()))
+        || (kind == ScalarKind::U64
+            && operand == ScalarKind::F64
+            && low.ctx.names.spells(symbol, in TO_BITS_F64.as_bytes()))
+    {
+        return m.float_bits(value, abi_width(kind));
+    }
+    if (kind == ScalarKind::F32
+        && operand == ScalarKind::U32
+        && low.ctx.names.spells(symbol, in FROM_BITS_F32.as_bytes()))
+        || (kind == ScalarKind::F64
+            && operand == ScalarKind::U64
+            && low.ctx.names.spells(symbol, in FROM_BITS_F64.as_bytes()))
+    {
+        return m.record(BITS_TO_FLOAT, value, 0, abi_width(kind));
+    }
+    NO_VALUE
+}

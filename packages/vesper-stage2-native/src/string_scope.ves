@@ -1,0 +1,385 @@
+//! One scoped String produced by decoding a shared byte slice.
+use @vesper/check-data::types::{TyKind, TyPass};
+use @vesper/check-data::util::{add, inc, n32, w};
+use @vesper/hybrid-native-backend::scalar::{NO_VALUE};
+use @vesper/place-ir::{BlockRow, FnRow, InstRow, Op, Pat, PoolKind, Tag, Term};
+use @vesper/place-ir-lower::ast::{FnR};
+use @vesper/place-ir-lower::lower::{L};
+use self::abi::{ScalarKind, enum_variant, is_integer, scalar_kind};
+use self::call_graph::{ARGUMENT_VALUE, JUMP_ARGUMENT_COUNT, call_argument, call_arity};
+use self::native::{ARGUMENT_PATH, BIND_PATTERN, MATCH_ARM_COUNT, MATCH_FIRST_ARM};
+use self::patterns::{
+    CONSTRUCTOR_PATTERN_COUNT, CONSTRUCTOR_PATTERN_NAME, PATTERN_HEADER_WORDS, match_arm,
+    pattern_payload
+};
+use self::sequence::{sequence_argument};
+use self::sequence_append::{definition, reads};
+
+const OPTION_TYPE: Str = "Option";
+const SOME_PATTERN: Str = "Option::Some";
+const NONE_PATTERN: Str = "Option::None";
+const TEXT_LENGTH: Str = "Str(Len)";
+const POSITIONAL_FIELD: Str = "0";
+const OPTION_MATCH_ARMS: u64 = 2;
+const TYPE_SCAN_DEPTH: u64 = 24;
+
+pub copy struct StringScope {
+    call: u32,
+    argument: u64,
+    some_block: u64,
+    some_tag: u64,
+    none_tag: u64,
+}
+
+pub fn owned_string(in low: L, ty: u32) -> bool {
+    let node = low.ctx.types.node(ty);
+    node.kind == TyKind::Named && node.n == 0 && node.name == low.ctx.world.k.string
+}
+
+fn option_string(in low: L, ty: u32) -> bool {
+    let node = low.ctx.types.node(ty);
+    node.kind == TyKind::Named
+        && node.n == 1
+        && low.ctx.names.spells(node.name, in OPTION_TYPE.as_bytes())
+        && owned_string(in low, low.ctx.types.arg(ty, 0))
+}
+
+fn owned_at(in low: L, ty: u32, depth: u64) -> bool {
+    if depth == 0 || owned_string(in low, ty) {
+        return true;
+    }
+    let node = low.ctx.types.node(ty);
+    if node.kind == TyKind::Named || node.kind == TyKind::Tuple {
+        for i in 0..w(node.n) {
+            if owned_at(in low, low.ctx.types.arg(ty, i), wrapping_sub(depth, 1)) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+pub fn owned_type(in low: L, ty: u32) -> bool {
+    owned_at(in low, ty, TYPE_SCAN_DEPTH)
+}
+
+fn from_utf8(in low: L, inst: InstRow) -> bool {
+    inst.op == Op::Call
+        && call_arity(in low, inst) == 1
+        && option_string(in low, inst.ty)
+        && n32(low.program.op(inst.a)) == low.ctx.world.native_utf8_constructor
+}
+
+fn input_argument(in low: L, f: FnR, block: BlockRow, inst: InstRow) -> u64 {
+    let at = call_argument(inst.a, 0);
+    if low.program.op(at) != TyPass::In
+        || low.program.path(low.program.op(add(at, ARGUMENT_PATH))).n != 0
+    {
+        return NO_VALUE;
+    }
+    let read = match definition(in low, block, low.program.op(add(at, ARGUMENT_VALUE))) {
+        Option::Some(read) => read,
+        Option::None => return NO_VALUE,
+    };
+    if scalar_kind(in low, read.ty) != ScalarKind::ByteSlice {
+        return NO_VALUE;
+    }
+    for i in 0..f.param_count {
+        let formal = low.ast.param(add(f.param_start, i));
+        if formal.pass == TyPass::In
+            && formal.ty == read.ty
+            && reads(in low, read, formal.name, TyPass::In)
+        {
+            return i;
+        }
+    }
+    NO_VALUE
+}
+
+fn names_pattern(in low: L, at: u64, in text: Str) -> bool {
+    low.program.op(at) == Pat::Constructor
+        && low.ctx
+            .names
+            .spells(n32(low.program.op(add(at, CONSTRUCTOR_PATTERN_NAME))), in text.as_bytes())
+}
+
+fn single_bind(in low: L, at: u64, end: u64) -> u32 {
+    let name_at = add(at, PATTERN_HEADER_WORDS);
+    if low.program.op(at) == Pat::Bind
+        && pattern_payload(in low, at, end) == end
+        && low.program.tag(name_at) == Tag::Name
+    {
+        n32(low.program.op(name_at))
+    } else {
+        n32(NO_VALUE)
+    }
+}
+
+fn some_binding(in low: L, inst: InstRow, value: u32) -> u32 {
+    let start = add(inst.a, BIND_PATTERN);
+    let end = add(inst.a, inst.n);
+    if inst.op != Op::Bind
+        || low.program.op(inst.a) != w(value)
+        || !names_pattern(in low, start, in SOME_PATTERN)
+        || low.program.op(add(start, CONSTRUCTOR_PATTERN_COUNT)) != 1
+    {
+        return n32(NO_VALUE);
+    }
+    let field = pattern_payload(in low, start, end);
+    if field >= end
+        || low.program.tag(field) != Tag::Name
+        || !low.ctx.names.spells(n32(low.program.op(field)), in POSITIONAL_FIELD.as_bytes())
+    {
+        return n32(NO_VALUE);
+    }
+    single_bind(in low, inc(field), end)
+}
+
+fn value_reference(in low: L, at: u64, in values: Slice[u64]) -> bool {
+    if low.program.tag(at) != Tag::Value {
+        return false;
+    }
+    for i in 0..values.len() {
+        if low.program.op(at) == values[i] {
+            return true;
+        }
+    }
+    false
+}
+
+fn option_reference(in low: L, at: u64, value: u32) -> bool {
+    low.program.tag(at) == Tag::Value && low.program.op(at) == w(value)
+}
+
+fn owner_reference(in low: L, at: u64, owner: u32, in values: ChunkSeq[u64]) -> bool {
+    let tag = low.program.tag(at);
+    let word = low.program.op(at);
+    (tag == Tag::Name && word == w(owner))
+        || (tag == Tag::OptName && word == inc(w(owner)))
+        || value_reference(in low, at, in values.as_slice())
+}
+
+fn string_consumer(in low: L, inst: InstRow, owner: u32, in values: ChunkSeq[u64]) -> bool {
+    if inst.fallible != 0 {
+        return false;
+    }
+    if inst.op == Op::Seq {
+        let pool = low.program.pool_row(low.program.op(inst.a));
+        let argument = match sequence_argument(in low, inst, 0) {
+            Option::Some(argument) => argument,
+            Option::None => return false,
+        };
+        return pool.kind == PoolKind::MakeSeq
+            && low.ctx.names.spells(pool.label, in TEXT_LENGTH.as_bytes())
+            && argument.root == inc(w(owner))
+            && argument.pass == TyPass::In
+            && low.program.path(argument.path).n == 0
+            && value_reference(
+                in low,
+                add(call_argument(inst.a, 0), ARGUMENT_VALUE),
+                values.as_slice()
+            );
+    }
+    if inst.op != Op::Call || call_arity(in low, inst) != 1 {
+        return false;
+    }
+    let index = low.ast.fn_index(n32(low.program.op(inst.a)));
+    if index >= low.ast.fns.len() {
+        return false;
+    }
+    let target = low.ast.function(index);
+    let formal = low.ast.param(target.param_start);
+    let at = call_argument(inst.a, 0);
+    target.has_body
+        && target.param_count == 1
+        && target.generic_count == 0
+        && target.ext_count == 0
+        && target.effects == low.ctx.types.empty_row
+        && is_integer(scalar_kind(in low, target.result))
+        && formal.pass == TyPass::In
+        && scalar_kind(in low, formal.ty) == ScalarKind::TextView
+        && low.program.op(at) == TyPass::In
+        && low.program.path(low.program.op(add(at, ARGUMENT_PATH))).n == 0
+        && value_reference(in low, add(at, ARGUMENT_VALUE), in values.as_slice())
+}
+
+fn exact_uses(
+    in low: L,
+    row: FnRow,
+    call: InstRow,
+    source: u64,
+    some: u64,
+    none: u64,
+    owner: u32
+) -> bool {
+    let branch = low.program.block(add(row.b0, some));
+    let mut values = ChunkSeq::new[u64]();
+    for i in inc(branch.i0)..add(branch.i0, branch.ic) {
+        let inst = low.program.inst(i);
+        if reads(in low, inst, owner, TyPass::In) && owned_string(in low, inst.ty) {
+            values.push(w(inst.dest));
+        }
+    }
+    for b in 0..row.bc {
+        let block = low.program.block(add(row.b0, b));
+        for i in block.i0..add(block.i0, block.ic) {
+            let inst = low.program.inst(i);
+            if (b == some || b == none) && i == block.i0 {
+                continue;
+            }
+            let mut referenced = false;
+            for at in inst.a..add(inst.a, inst.n) {
+                if option_reference(in low, at, call.dest) {
+                    return false;
+                }
+                referenced = referenced || owner_reference(in low, at, owner, in values);
+            }
+            if referenced
+                && (b != some
+                    || !(reads(in low, inst, owner, TyPass::In)
+                        || string_consumer(in low, inst, owner, in values)))
+            {
+                return false;
+            }
+            if b == some
+                && (inst.fallible != 0
+                    || inst.op == Op::Closure
+                    || inst.op == Op::Exit
+                    || inst.op == Op::Handle
+                    || inst.op == Op::Indirect
+                    || inst.op == Op::Try
+                    || (inst.op == Op::Call && !string_consumer(in low, inst, owner, in values)))
+            {
+                return false;
+            }
+            if inst.dest != call.dest
+                && owned_type(in low, inst.ty)
+                && !(b == some && reads(in low, inst, owner, TyPass::In))
+            {
+                return false;
+            }
+        }
+        for at in block.ta..add(block.ta, block.tn) {
+            if owner_reference(in low, at, owner, in values)
+                || ((b != source || at != block.ta) && option_reference(in low, at, call.dest))
+            {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn scope_from(
+    in low: L,
+    f: FnR,
+    row: FnRow,
+    source: u64,
+    block: BlockRow,
+    call: InstRow
+) -> Option[StringScope] {
+    let argument = input_argument(in low, f, block, call);
+    if argument == NO_VALUE
+        || block.term != Term::Match
+        || low.program.op(block.ta) != w(call.dest)
+        || low.program.op(add(block.ta, MATCH_ARM_COUNT)) != OPTION_MATCH_ARMS
+    {
+        return Option::None;
+    }
+    let mut pattern = add(block.ta, MATCH_FIRST_ARM);
+    let end = add(block.ta, block.tn);
+    let mut some = NO_VALUE;
+    let mut none = NO_VALUE;
+    let mut some_tag = NO_VALUE;
+    let mut none_tag = NO_VALUE;
+    for i in 0..OPTION_MATCH_ARMS {
+        let shape = match_arm(in low, pattern, end, true);
+        if shape.target == NO_VALUE {
+            return Option::None;
+        }
+        let target = low.program.op(shape.target);
+        let name = n32(low.program.op(add(pattern, CONSTRUCTOR_PATTERN_NAME)));
+        let tag = match enum_variant(in low, call.ty, name) {
+            Option::Some(variant) => variant.ordinal,
+            Option::None => return Option::None,
+        };
+        if names_pattern(in low, pattern, in SOME_PATTERN) {
+            some = target;
+            some_tag = tag;
+        } else if names_pattern(in low, pattern, in NONE_PATTERN) {
+            none = target;
+            none_tag = tag;
+        } else {
+            return Option::None;
+        }
+        pattern = inc(shape.target);
+    }
+    if pattern != end || some >= row.bc || none >= row.bc || some == none {
+        return Option::None;
+    }
+    for b in 0..row.bc {
+        if b != source {
+            let p = low.program.block(add(row.b0, b));
+            for at in p.ta..add(p.ta, p.tn) {
+                if low.program.tag(at) == Tag::Block
+                    && (low.program.op(at) == some || low.program.op(at) == none)
+                {
+                    return Option::None;
+                }
+            }
+        }
+    }
+    let success = low.program.block(add(row.b0, some));
+    let failed = low.program.block(add(row.b0, none));
+    let owner = some_binding(in low, low.program.inst(success.i0), call.dest);
+    let none_bind = low.program.inst(failed.i0);
+    if success.ic == 0
+        || failed.ic == 0
+        || owner == n32(NO_VALUE)
+        || none_bind.op != Op::Bind
+        || low.program.op(none_bind.a) != w(call.dest)
+        || !names_pattern(in low, add(none_bind.a, BIND_PATTERN), in NONE_PATTERN)
+        || success.term != Term::Jump
+        || failed.term != Term::Jump
+        || low.program.op(success.ta) != low.program.op(failed.ta)
+        || low.program.op(add(success.ta, JUMP_ARGUMENT_COUNT)) != 1
+        || !exact_uses(in low, row, call, source, some, none, owner)
+    {
+        return Option::None;
+    }
+    Option::Some(StringScope {
+        call: call.dest,
+        argument: argument,
+        some_block: some,
+        some_tag: some_tag,
+        none_tag: none_tag
+    })
+}
+
+pub fn string_scope(in low: L, f: FnR, row: FnRow) -> Option[StringScope] {
+    if f.generic_count != 0
+        || f.ext_count != 0
+        || f.effects != low.ctx.types.empty_row
+        || owned_type(in low, f.result)
+    {
+        return Option::None;
+    }
+    for i in 0..f.param_count {
+        if owned_type(in low, low.ast.param(add(f.param_start, i)).ty) {
+            return Option::None;
+        }
+    }
+    for id in 0..row.bc {
+        let block = low.program.block(add(row.b0, id));
+        for i in block.i0..add(block.i0, block.ic) {
+            let inst = low.program.inst(i);
+            if from_utf8(in low, inst) {
+                if inc(i) != add(block.i0, block.ic) {
+                    return Option::None;
+                }
+                return scope_from(in low, f, row, id, block, inst);
+            }
+        }
+    }
+    Option::None
+}

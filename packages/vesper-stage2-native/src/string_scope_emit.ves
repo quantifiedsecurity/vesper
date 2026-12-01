@@ -1,0 +1,169 @@
+//! Emit validation, materialization and cleanup for a certified local String.
+use @vesper/check-data::util::{inc, add, w};
+use @vesper/hybrid-native-backend::scalar::{
+    ADD, AND, BRANCH_ZERO, COMPARE, CONSTANT, EARLY_RETURN, EQUAL, LOAD, NO_VALUE, NOT_EQUAL,
+    SELECT, STACK_ADDRESS, TRAP_VALUE
+};
+use @vesper/hybrid-native-backend::x86_64::{QWORD_BITS};
+use @vesper/place-ir::{InstRow};
+use @vesper/place-ir-lower::lower::{L};
+use self::abi::{ScalarKind, scalar_kind};
+use self::borrowed_bytes::{ByteView, HEADER_BYTES, init_fallback, view_length};
+use self::call_abi::{CallArguments};
+use self::call_graph::{CallGraph, NativeImport};
+use self::native::{Function, HOME_BYTES, HOME_SLOT};
+use self::string_scope::{StringScope};
+
+const LENGTH: u64 = 0;
+const CAPACITY: u64 = HOME_BYTES;
+const DATA: u64 = CAPACITY + HOME_BYTES;
+const SLICE_BASE: u64 = 0;
+const SLICE_START: u64 = HOME_BYTES;
+const ALLOCATION_FAULT: u64 = 71;
+
+pub const STRING_SCOPE_BYTES: u64 = HEADER_BYTES;
+
+fn header(inout m: Function) -> u64 {
+    m.record(STACK_ADDRESS, HOME_SLOT, m.string_home, 0)
+}
+
+fn native_call(
+    target: u64,
+    first: u64,
+    second: u64,
+    third: u64,
+    result: u8,
+    inout m: Function
+) -> u64 {
+    if target == NO_VALUE || first == NO_VALUE {
+        return NO_VALUE;
+    }
+    let mut args = CallArguments::new();
+    args.push(first, 0, inout m);
+    if second != NO_VALUE {
+        args.push(second, 0, inout m);
+    }
+    if third != NO_VALUE {
+        args.push(third, 0, inout m);
+    }
+    args.call(target, result, false, inout m)
+}
+
+pub fn validate(
+    in low: L,
+    inst: InstRow,
+    plan: StringScope,
+    block: u64,
+    inout m: Function,
+    inout graph: CallGraph
+) -> bool {
+    let name = low.ctx.world.native_utf8_validator;
+    let index = low.ast.fn_index(name);
+    if index >= low.ast.fns.len() {
+        return false;
+    }
+    let f = low.ast.function(index);
+    if !f.has_body
+        || f.param_count != 1
+        || f.generic_count != 0
+        || f.ext_count != 0
+        || f.effects != low.ctx.types.empty_row
+        || scalar_kind(in low, f.result) != ScalarKind::Bool
+        || scalar_kind(in low, low.ast.param(f.param_start).ty) != ScalarKind::ByteSlice
+    {
+        return false;
+    }
+    let input = m.read(plan.argument, block);
+    let target = graph.discover(index);
+    let valid = native_call(target, input, NO_VALUE, NO_VALUE, ScalarKind::Bool, inout m);
+    if valid == NO_VALUE {
+        return false;
+    }
+    let product = match m.product(add(m.arguments, w(inst.dest))) {
+        Option::Some(p) => p,
+        Option::None => return false,
+    };
+    let yes = m.record(CONSTANT, plan.some_tag, 0, 0);
+    let no = m.record(CONSTANT, plan.none_tag, 0, 0);
+    let tag = m.record(SELECT, valid, yes, no);
+    let address = header(inout m);
+    m.define(product.first_child, block, tag) && m.define(inc(product.first_child), block, address)
+}
+
+// Only the certified Some arm reaches this copy. Source bounds have already
+// been checked by the prelude, and no user operation intervenes.
+pub fn copy_owner(
+    plan: StringScope,
+    block: u64,
+    inout m: Function,
+    inout graph: CallGraph
+) -> bool {
+    let view = m.read(plan.argument, block);
+    if view == NO_VALUE {
+        return false;
+    }
+    let owned = header(inout m);
+    let arguments = m.gp_arguments;
+    init_fallback(inout m.words, arguments, owned);
+    let count = view_length(inout m.words, arguments, view, ByteView::Slice);
+    let zero = m.record(CONSTANT, 0, 0, 0);
+    let one = m.record(CONSTANT, 1, 0, 0);
+    let nonempty = m.record(COMPARE, count, zero, NOT_EQUAL);
+    let allocator = graph.discover_import(NativeImport::Calloc);
+    let buffer = native_call(allocator, count, one, NO_VALUE, ScalarKind::Usize, inout m);
+    if buffer == NO_VALUE {
+        return false;
+    }
+    let null = m.record(COMPARE, buffer, zero, EQUAL);
+    let oom = m.record(AND, nonempty, null, QWORD_BITS);
+    let ready = m.record(BRANCH_ZERO, oom, 0, 0);
+    let status = m.record(CONSTANT, ALLOCATION_FAULT, 0, 0);
+    let exit = graph.discover_import(NativeImport::Exit);
+    if native_call(exit, status, NO_VALUE, NO_VALUE, ScalarKind::Unit, inout m) == NO_VALUE {
+        return false;
+    }
+    let _ = m.record(EARLY_RETURN, TRAP_VALUE, 0, ready);
+
+    // A zero count may accompany null backing pointers. Select the valid
+    // private header before either reading a base or calling memcpy.
+    let base_raw = m.record(LOAD, view, SLICE_BASE, QWORD_BITS);
+    let base = m.record(SELECT, nonempty, base_raw, owned);
+    let start = m.record(LOAD, view, SLICE_START, QWORD_BITS);
+    let data = m.record(LOAD, base, DATA, QWORD_BITS);
+    let ptr = m.record(ADD, data, start, QWORD_BITS);
+    let source = m.record(SELECT, nonempty, ptr, owned);
+    let destination = m.record(SELECT, nonempty, buffer, owned);
+    let copy = graph.discover_import(NativeImport::Memcpy);
+    if native_call(copy, destination, source, count, ScalarKind::Unit, inout m) == NO_VALUE {
+        return false;
+    }
+    m.store_addressed(owned, count, ScalarKind::U64, LENGTH);
+    m.store_addressed(owned, count, ScalarKind::U64, CAPACITY);
+    m.store_addressed(owned, buffer, ScalarKind::U64, DATA);
+    true
+}
+
+pub fn release_owner(inout m: Function, inout graph: CallGraph) -> bool {
+    let address = header(inout m);
+    let pointer = m.record(LOAD, address, DATA, QWORD_BITS);
+    let release = graph.discover_import(NativeImport::Free);
+    native_call(release, pointer, NO_VALUE, NO_VALUE, ScalarKind::Unit, inout m) != NO_VALUE
+}
+
+pub fn enter_owner_block(block: u64, inout m: Function, inout graph: CallGraph) -> bool {
+    if let Option::Some(plan) = m.string_scope {
+        if block == plan.some_block {
+            return copy_owner(plan, block, inout m, inout graph);
+        }
+    }
+    true
+}
+
+pub fn exit_owner_block(block: u64, inout m: Function, inout graph: CallGraph) -> bool {
+    if let Option::Some(plan) = m.string_scope {
+        if block == plan.some_block {
+            return release_owner(inout m, inout graph);
+        }
+    }
+    true
+}

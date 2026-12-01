@@ -20,7 +20,7 @@ _TARGETS = {
         "os": "linux",
         "cpu": "aarch64",
         "url": "https://github.com/bytecodealliance/wasmtime/releases/download/v50.0.1/wasmtime-v50.0.1-aarch64-linux.tar.xz",
-        "sha256": "d737e077416d78fbfb0a008229ec2d6a0fd5a4924874b8c38b293c850cf4094",
+        "sha256": "d737e077416d78fbfb0a008229ec27d6a0fd5a4924874b8c38b293c850cf4094",
         "strip_prefix": "wasmtime-v50.0.1-aarch64-linux",
         "binary": "wasmtime",
     },

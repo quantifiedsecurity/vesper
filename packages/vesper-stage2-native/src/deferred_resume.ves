@@ -1,0 +1,355 @@
+//! Straight-line resumptions whose infallible prefix supplies a literal.
+use @vesper/check-data::types::{TyKind, TyMode, TyPass};
+use @vesper/check-data::util::{add, inc, n32, u32_at, w};
+use @vesper/hybrid-native-backend::scalar::{ADD, CONSTANT, MUL, NO_VALUE, SUB};
+use @vesper/hybrid-native-backend::x86_64::{QWORD_BITS};
+use @vesper/place-ir::{BlockRow, InstRow, Op, Pat, Term};
+use @vesper/place-ir-lower::ast::{Cl, FnR, Hd};
+use @vesper/place-ir-lower::lower::{L};
+use self::abi::{ScalarKind, scalar_kind};
+use self::call_abi::{CallArguments};
+use self::call_graph::{
+    ARGUMENT_VALUE, ArithmeticFault, CallGraph, FailExit, PLAIN_READ_WORDS, READ_PATH,
+    TailOperation, call_argument, call_arity, handler_operation, needs_environment
+};
+use self::integer_bounds::{literal_bits};
+use self::native::{
+    BINARY_LHS, BINARY_RHS, BINARY_WORDS, Function, READ_PASS, check_abort, lower_checked_integer,
+    push_abort_pointer
+};
+use self::patterns::{LITERAL_WORDS};
+
+const REPLY_LITERAL: u64 = 1;
+const RESUME_INSTRUCTION: u64 = 2;
+const SUFFIX_LITERAL: u64 = 3;
+const SUFFIX_INSTRUCTION: u64 = 4;
+const CLAUSE_INSTRUCTIONS: u64 = SUFFIX_INSTRUCTION + 1;
+
+pub copy struct DeferredPerform {
+    qualified: u32,
+    reply: u64,
+}
+
+copy struct Suffix {
+    reply: u64,
+    instruction: u64,
+    operand: u64,
+    literal_first: bool,
+}
+
+fn local_block(in low: L, f: FnR, in graph: CallGraph) -> Option[BlockRow] {
+    let number = u32_at(in graph.rows, w(f.name));
+    if number == 0
+        || f.ext_count != 0
+        || !f.has_body
+        || f.generic_count != 0
+        || scalar_kind(in low, f.result) != ScalarKind::I64
+    {
+        return Option::None;
+    }
+    let row = low.program.function(wrapping_sub(w(number), 1));
+    if row.bc != 1 {
+        return Option::None;
+    }
+    let block = low.program.block(row.b0);
+    if block.term == Term::Return && block.tn == 1 {
+        Option::Some(block)
+    } else {
+        Option::None
+    }
+}
+
+fn checked_operator(in low: L, symbol: u32) -> u64 {
+    if low.ctx.names.spells(symbol, in "+".as_bytes()) {
+        ADD
+    } else if low.ctx.names.spells(symbol, in "-".as_bytes()) {
+        SUB
+    } else if low.ctx.names.spells(symbol, in "*".as_bytes()) {
+        MUL
+    } else {
+        NO_VALUE
+    }
+}
+
+fn literal(in low: L, inst: InstRow) -> Option[u64] {
+    if inst.op != Op::Const
+        || inst.fallible != 0
+        || inst.n != LITERAL_WORDS
+        || scalar_kind(in low, inst.ty) != ScalarKind::I64
+    {
+        return Option::None;
+    }
+    literal_bits(in low, inst.a, ScalarKind::I64)
+}
+
+fn suffix(in low: L, f: FnR, in graph: CallGraph) -> Option[Suffix] {
+    let b = match local_block(in low, f, in graph) {
+        Option::Some(b) => b,
+        Option::None => return Option::None,
+    };
+    if f.param_count != 1 || b.ic != CLAUSE_INSTRUCTIONS {
+        return Option::None;
+    }
+    let resume = low.ast.param(f.param_start);
+    let arrow = low.ctx.types.node(resume.ty);
+    if arrow.kind != TyKind::Fn
+        || arrow.mode != TyMode::Linear
+        || arrow.n != 1
+        || arrow.r != f.result
+        || low.ctx.types.arg(resume.ty, 0) != f.result
+        || resume.pass == TyPass::Inout
+    {
+        return Option::None;
+    }
+    let read = low.program.inst(b.i0);
+    if read.op != Op::Read
+        || read.fallible != 0
+        || read.n != PLAIN_READ_WORDS
+        || low.program.op(read.a) != w(resume.name)
+        || low.program.op(add(read.a, READ_PASS)) == TyPass::Inout
+        || low.program.path(low.program.op(add(read.a, READ_PATH))).n != 0
+    {
+        return Option::None;
+    }
+    let input = low.program.inst(add(b.i0, REPLY_LITERAL));
+    let reply = match literal(in low, input) {
+        Option::Some(bits) => bits,
+        Option::None => return Option::None,
+    };
+    let call = low.program.inst(add(b.i0, RESUME_INSTRUCTION));
+    let arg = call_argument(call.a, 0);
+    if call.op != Op::Indirect
+        || call.fallible != 0
+        || call_arity(in low, call) != 1
+        || call.ty != f.result
+        || low.program.op(call.a) != w(read.dest)
+        || low.program.op(add(arg, ARGUMENT_VALUE)) != w(input.dest)
+        || low.program.op(arg) == TyPass::Inout
+    {
+        return Option::None;
+    }
+    let value = low.program.inst(add(b.i0, SUFFIX_LITERAL));
+    let operand = match literal(in low, value) {
+        Option::Some(bits) => bits,
+        Option::None => return Option::None,
+    };
+    let post = low.program.inst(add(b.i0, SUFFIX_INSTRUCTION));
+    if post.op != Op::Binary
+        || post.n != BINARY_WORDS
+        || post.ty != f.result
+        || low.program.op(b.ta) != w(post.dest)
+    {
+        return Option::None;
+    }
+    let instruction = checked_operator(in low, n32(low.program.op(post.a)));
+    let lhs = low.program.op(add(post.a, BINARY_LHS));
+    let rhs = low.program.op(add(post.a, BINARY_RHS));
+    let literal_first = lhs == w(value.dest) && rhs == w(call.dest);
+    if instruction == NO_VALUE
+        || !(literal_first || (lhs == w(call.dest) && rhs == w(value.dest)))
+    {
+        return Option::None;
+    }
+    Option::Some(Suffix {
+        reply: reply,
+        instruction: instruction,
+        operand: operand,
+        literal_first: literal_first
+    })
+}
+
+fn performs(
+    in low: L,
+    f: FnR,
+    inner: TailOperation,
+    outer: TailOperation,
+    in graph: CallGraph
+) -> u64 {
+    let b = match local_block(in low, f, in graph) {
+        Option::Some(b) => b,
+        Option::None => return 0,
+    };
+    if f.param_count != 0 {
+        return 0;
+    }
+    let mut count: u64 = 0;
+    for i in b.i0..add(b.i0, b.ic) {
+        let inst = low.program.inst(i);
+        match inst.op {
+            Op::Const | Op::Read | Op::Bind | Op::Unary | Op::Binary => (),
+            Op::Call => {
+                let callee = low.program.op(inst.a);
+                let arity = call_arity(in low, inst);
+                if inst.fallible != 0 || inst.ty != f.result {
+                    return 0;
+                }
+                if callee == w(inner.qualified) && arity == 0 {
+                    count = inc(count);
+                } else if callee != w(outer.qualified) || arity != 1 {
+                    return 0;
+                }
+            },
+            _ => return 0,
+        };
+    }
+    count
+}
+
+fn local_finish(in low: L, f: FnR, clause: Cl, ty: u32, in graph: CallGraph) -> bool {
+    let b = match local_block(in low, f, in graph) {
+        Option::Some(b) => b,
+        Option::None => return false,
+    };
+    if f.param_count != 1 || clause.pattern_count != 1 || f.result != ty {
+        return false;
+    }
+    let pat = low.ast.pt(low.ast.x(clause.pattern_start));
+    let param = low.ast.param(f.param_start);
+    if pat.kind != Pat::Bind
+        || n32(pat.a) != param.name
+        || param.ty != ty
+        || param.pass == TyPass::Inout
+    {
+        return false;
+    }
+    for i in b.i0..add(b.i0, b.ic) {
+        let op = low.program.inst(i).op;
+        if op != Op::Read && op != Op::Const && op != Op::Unary && op != Op::Binary {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn deferred_perform(in low: L, inst: InstRow, inout m: Function) -> Option[u64] {
+    if let Option::Some(route) = m.deferred_perform {
+        if inst.op == Op::Call && low.program.op(inst.a) == w(route.qualified) {
+            return Option::Some(
+                if call_arity(in low, inst) == 0 {
+                    m.record(CONSTANT, route.reply, 0, 0)
+                } else {
+                    NO_VALUE
+                }
+            );
+        }
+    }
+    Option::None
+}
+
+fn call_checked(target: u64, environment: u64, value: u64, inout m: Function) -> u64 {
+    let mut args = CallArguments::new();
+    if environment != NO_VALUE {
+        args.push(environment, 0, inout m);
+    }
+    push_abort_pointer(inout args, inout m);
+    if value != NO_VALUE {
+        args.push(value, 0, inout m);
+    }
+    let returned = args.call(target, ScalarKind::I64, false, inout m);
+    check_abort(inout m);
+    returned
+}
+
+// The prefix of each operation has no externally visible work. Run its
+// continuation, including the inner return clause, before executing the
+// deferred suffixes. A checked fault skips all remaining suffixes.
+pub fn lower_deferred_resume(
+    in low: L,
+    h: Hd,
+    result: u32,
+    body_index: u64,
+    ret_index: u64,
+    inout m: Function,
+    inout graph: CallGraph
+) -> Option[u64] {
+    let outer = match m.operation {
+        Option::Some(op) => op,
+        Option::None => return Option::None,
+    };
+    let fail = match m.handler {
+        Option::Some(route) => route,
+        Option::None => return Option::None,
+    };
+    if h.has_state
+        || h.label != 0
+        || h.move_count != 0
+        || h.eff_name == outer.effect
+        || !low.ast.effect_decl(low.ast.effect_index(h.eff_name)).linear || !m.operation_environment
+        || outer.state_kind != ScalarKind::I64
+        || outer.captures.count != 0
+        || outer.peer.is_some()
+        || outer.forwarded_clause != NO_VALUE
+        || needs_environment(fail)
+        || !fail.propagating
+        || fail.result_kind != ScalarKind::I64
+        || fail.fault != ArithmeticFault::Overflow
+        || fail.outer.is_some()
+        || fail.forwarded_fault != ArithmeticFault::None
+        || fail.scalar_parent != NO_VALUE
+        || fail.region_deferred
+        || fail.return_uses_parent
+        || m.public_route.is_some()
+        || m.selector.is_some()
+        || m.typed_scope != NO_VALUE
+        || m.region.scope.capability != 0
+        || m.region.scope.borrowed != 0
+    {
+        return Option::None;
+    }
+    let inner = match handler_operation(in low, h, true) {
+        Option::Some(op) => op,
+        Option::None => return Option::None,
+    };
+    let clause = low.ast.function(inner.clause);
+    let post = match suffix(in low, clause, in graph) {
+        Option::Some(post) => post,
+        Option::None => return Option::None,
+    };
+    let body = low.ast.function(body_index);
+    let repeats = performs(in low, body, inner, outer, in graph);
+    let ret = low.ast.function(ret_index);
+    if repeats == 0
+        || body.result != clause.result
+        || body.result != result
+        || !local_finish(in low, ret, low.ast.clause(h.return_clause), body.result, in graph)
+    {
+        return Option::None;
+    }
+    let body_code = graph.scoped(body_index, fail, Option::Some(outer), NO_VALUE);
+    let return_code = graph.handled(ret_index, fail);
+    if body_code == NO_VALUE || return_code == NO_VALUE {
+        return Option::Some(NO_VALUE);
+    }
+    if body_code >= graph.deferred_performs.len() {
+        graph.deferred_performs.resize(inc(body_code), Option::None);
+    }
+    let perform = DeferredPerform { qualified: inner.qualified, reply: post.reply };
+    if let Option::Some(known) = graph
+        .deferred_performs
+        .try_get(body_code)
+        .unwrap_or(Option::None)
+    {
+        if known.qualified != perform.qualified || known.reply != perform.reply {
+            return Option::Some(NO_VALUE);
+        }
+    }
+    if !graph.deferred_performs.try_set(body_code, Option::Some(perform)) {
+        return Option::Some(NO_VALUE);
+    }
+    let environment = m.load_cell(m.environment_home(), ScalarKind::U64);
+    let value = call_checked(body_code, environment, NO_VALUE, inout m);
+    let mut finished = call_checked(return_code, NO_VALUE, value, inout m);
+    let operand = m.record(CONSTANT, post.operand, 0, 0);
+    for _ in 0..repeats {
+        let (lhs, rhs) = if post.literal_first {
+            (operand, finished)
+        } else {
+            (finished, operand)
+        };
+        finished = lower_checked_integer(post.instruction, lhs, rhs, true, QWORD_BITS, inout m);
+        if finished == NO_VALUE {
+            return Option::Some(NO_VALUE);
+        }
+    }
+    Option::Some(finished)
+}

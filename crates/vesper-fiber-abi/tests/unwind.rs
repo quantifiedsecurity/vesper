@@ -1,5 +1,3 @@
-#![cfg(feature = "codegen")]
-
 //! Register unwinding below the saved switch frame through DWARF CFI: a
 //! parked fiber three generated frames deep (`deep_entry` -> `deep_mid` ->
 //! `deep_leaf` -> park) is walked with the JIT's `.eh_frame`, and every
@@ -10,12 +8,12 @@ use std::rc::Rc;
 use vesper_fiber_abi::abi::exit;
 use vesper_fiber_abi::evidence::{EvidenceRegistry, EvidenceVector};
 use vesper_fiber_abi::image::{FiberImage, FrameAbi};
-use vesper_fiber_abi::prototype::{
+use vesper_fiber_abi::unwind::{Stop, UnwindError, unwind};
+use vesper_fiber_abi::{Fiber, Parked, Resumption};
+use vesper_fiber_codegen::prototype::{
     self, DEEP_ENTRY_SECRET, DEEP_ENTRY_SYMBOL, DEEP_ENTRY_WORDS, DEEP_LEAF_SYMBOL,
     DEEP_LEAF_WORDS, DEEP_MID_SECRET, DEEP_MID_SYMBOL, DEEP_MID_WORDS, JitPrototype, OptLevel,
 };
-use vesper_fiber_abi::unwind::{Stop, UnwindError, unwind};
-use vesper_fiber_abi::{Fiber, Parked, Resumption};
 
 const FP: &str = if cfg!(target_arch = "aarch64") {
     "x29"

@@ -1,0 +1,172 @@
+//! Fail-closed support for scalar DetFloat arithmetic and direct calls.
+use @vesper/check-data::types::{EffNode};
+use @vesper/check-data::util::{add, n32, w};
+use @vesper/hybrid-native-backend::scalar::{
+    FLOAT_ADD, FLOAT_DIV, FLOAT_MUL, FLOAT_SUB, FLOAT_SQRT, FLOAT_PROMOTE, FLOAT_DEMOTE,
+    FLOAT_COMPARE32, FLOAT_COMPARE64, FLOAT_CONSTANT, FLOAT_SELECT, FLOAT_MIN, FLOAT_MAX, NO_VALUE
+};
+use @vesper/hybrid-native-backend::x86_64::{
+    DWORD_BITS, FLOAT_EQUAL, FLOAT_GREATER, FLOAT_GREATER_EQUAL, FLOAT_LESS, FLOAT_LESS_EQUAL,
+    FLOAT_NOT_EQUAL, FLOAT_UNORDERED
+};
+use @vesper/place-ir::{InstRow, Op};
+use @vesper/place-ir-lower::ast::{X_CLOSURE};
+use @vesper/place-ir-lower::lower::{L};
+use @vesper/stage2::float_math::{DETFLOAT_EFFECT, FloatMath, math_op};
+use @vesper/stage2::typecheck::{CLOSURE_EFFECTS};
+use self::abi::{ScalarKind, abi_width};
+use self::native::{Function};
+use self::scoped_callable::{unlabelled_effect};
+
+const F32_CANONICAL_NAN: u64 = 0x7fc00000;
+const F64_CANONICAL_NAN: u64 = 0x7ff8000000000000;
+
+fn detfloat_name(in low: L, name: u32) -> bool {
+    low.ctx.names.spells(name, in DETFLOAT_EFFECT.as_bytes())
+}
+
+pub fn is_detfloat(in low: L, effect: EffNode) -> bool {
+    effect.n == 0 && unlabelled_effect(in low, effect) && detfloat_name(in low, effect.name)
+}
+
+fn has_detfloat(in low: L, effects: u32, ordinary: bool) -> bool {
+    let row = low.ctx.types.row(effects);
+    for i in 0..w(row.n) {
+        let effect = low.ctx.types.effect_at(add(w(row.a), i));
+        if detfloat_name(in low, effect.name) && (!ordinary || is_detfloat(in low, effect)) {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn declares_detfloat(in low: L, effects: u32) -> bool {
+    has_detfloat(in low, effects, true)
+}
+
+pub fn exact_detfloat(in low: L, effects: u32) -> bool {
+    let row = low.ctx.types.row(effects);
+    row.tail == 0 && row.n == 1 && is_detfloat(in low, low.ctx.types.effect_at(w(row.a)))
+}
+
+// Any DetFloat declaration also selects the program's NaN representation for
+// arithmetic in entries and helpers whose effect rows do not mention it.
+pub fn needs_canonical_nans(in low: L) -> bool {
+    for i in 0..low.ast.fns.len() {
+        if has_detfloat(in low, low.ast.function(i).effects, false) {
+            return true;
+        }
+    }
+    for i in 0..low.ast.exs.len() {
+        let expr = low.ast.ex(i);
+        if expr.kind == X_CLOSURE {
+            // The checker may omit an inferred runtime function type when
+            // a closure has no contextual type. Read its declared row.
+            let effects = n32(low.ast.x(add(expr.x, CLOSURE_EFFECTS)));
+            if has_detfloat(in low, effects, false) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+pub fn canonicalize(op: u64, value: u64, width: u64, inout m: Function) -> u64 {
+    if op != FLOAT_ADD
+        && op != FLOAT_SUB
+        && op != FLOAT_MUL
+        && op != FLOAT_DIV
+        && op != FLOAT_SQRT
+        && op != FLOAT_PROMOTE
+        && op != FLOAT_DEMOTE
+    {
+        return value;
+    }
+    let single = width == DWORD_BITS;
+    let compare = if single {
+        FLOAT_COMPARE32
+    } else {
+        FLOAT_COMPARE64
+    };
+    let bits = if single {
+        F32_CANONICAL_NAN
+    } else {
+        F64_CANONICAL_NAN
+    };
+    let unordered = m.record_raw(compare, value, value, FLOAT_UNORDERED);
+    let canonical = m.record_raw(FLOAT_CONSTANT, bits, 0, width);
+    m.record_raw(FLOAT_SELECT, unordered, canonical, value)
+}
+
+// A direct DetFloat call preserves the caller's guarantee by applying this
+// same proof to the callee. Float libcalls, unaudited calls and code pointers
+// are outside the supported subset.
+pub fn instruction_allowed(in low: L, inst: InstRow) -> bool {
+    match inst.op {
+        Op::Const | Op::Unit | Op::Read | Op::Bind | Op::Write | Op::Unary | Op::Binary | Op::Tuple
+        | Op::Data | Op::Project | Op::Loop =>
+            true,
+        Op::Call => {
+            let callee = low.ast.fn_index(n32(low.program.op(inst.a)));
+            callee < low.ast.fns.len()
+                && declares_detfloat(in low, low.ast.function(callee).effects)
+        },
+        _ => false,
+    }
+}
+
+pub fn lower_float_binary(
+    in low: L,
+    symbol: u32,
+    kind: u8,
+    operands: u8,
+    lhs: u64,
+    rhs: u64,
+    inout m: Function
+) -> u64 {
+    if kind == ScalarKind::Bool {
+        let condition = if low.ctx.names.spells(symbol, in "==".as_bytes()) {
+            FLOAT_EQUAL
+        } else if low.ctx.names.spells(symbol, in "!=".as_bytes()) {
+            FLOAT_NOT_EQUAL
+        } else if low.ctx.names.spells(symbol, in "<".as_bytes()) {
+            FLOAT_LESS
+        } else if low.ctx.names.spells(symbol, in "<=".as_bytes()) {
+            FLOAT_LESS_EQUAL
+        } else if low.ctx.names.spells(symbol, in ">".as_bytes()) {
+            FLOAT_GREATER
+        } else if low.ctx.names.spells(symbol, in ">=".as_bytes()) {
+            FLOAT_GREATER_EQUAL
+        } else {
+            return NO_VALUE;
+        };
+        let op = if operands == ScalarKind::F32 {
+            FLOAT_COMPARE32
+        } else {
+            FLOAT_COMPARE64
+        };
+        return m.record(op, lhs, rhs, condition);
+    }
+    if kind != operands {
+        return NO_VALUE;
+    }
+    let op = if low.ctx.names.spells(symbol, in "+".as_bytes()) {
+        FLOAT_ADD
+    } else if low.ctx.names.spells(symbol, in "-".as_bytes()) {
+        FLOAT_SUB
+    } else if low.ctx.names.spells(symbol, in "*".as_bytes()) {
+        FLOAT_MUL
+    } else if low.ctx.names.spells(symbol, in "/".as_bytes()) {
+        FLOAT_DIV
+    } else {
+        match math_op(in low.ctx.names, symbol) {
+            FloatMath::Min => FLOAT_MIN,
+            FloatMath::Max => FLOAT_MAX,
+            _ => return NO_VALUE,
+        }
+    };
+    if m.canonical_nans && (op == FLOAT_MIN || op == FLOAT_MAX) {
+        return NO_VALUE;
+    }
+    m.record(op, lhs, rhs, abi_width(kind))
+}

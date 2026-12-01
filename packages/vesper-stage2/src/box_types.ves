@@ -1,0 +1,110 @@
+//! Plain Box constructors use the expected Box's payload to type their operand.
+use @vesper/check-data::types::{TyKind, TyPass, Vars, default_type, substitute};
+use @vesper/check-data::util::{add, n32};
+use @vesper/place-ir-lower::ast::{Ast, Ex, FnR, call_arg_mode_explicit};
+use self::traits::{BoxCo, boxed_object, is_object, split_last_colon};
+use self::typecheck::{
+    NONE32, Tc, X_NAME, call_arg_expr, check_argument_mode, check_owned_expr, ctor_info, lookup_var,
+    record_span, retype_span
+};
+
+const BOX_CONSTRUCTOR: Str = "Box::new";
+const BOX_ARGUMENT_COUNT: u64 = 1;
+const BOX_TYPE_ARGUMENT_COUNT: u64 = 1;
+
+pub fn check_box_call(inout tc: Tc, in a: Ast, callee: Ex, call: Ex, expected: u32) -> Option[u32] {
+    let name = n32(callee.a);
+    if !tc.world.box_active
+        || call.n != BOX_ARGUMENT_COUNT
+        || call.m > BOX_TYPE_ARGUMENT_COUNT
+        || !tc.names.spells(name, in BOX_CONSTRUCTOR.as_bytes())
+        || lookup_var(in tc, name) != NONE32
+    {
+        return Option::None;
+    }
+    let box_name = tc.world.k.box_;
+    let contextual = if call.m != 0 {
+        n32(a.x(call.c))
+    } else if tc.types.name(expected) == box_name
+        && tc.types.arity(expected) == BOX_TYPE_ARGUMENT_COUNT
+    {
+        tc.types.arg(expected, 0)
+    } else {
+        tc.infer_ty
+    };
+    if is_object(inout tc.names, in tc.types, contextual) {
+        // Trait object coercion still types the concrete operand independently.
+        return Option::None;
+    }
+    let value = call_arg_expr(in a, call, 0);
+    let checked = check_owned_expr(inout tc, in a, value, contextual);
+    if call_arg_mode_explicit(a.x(call.b)) {
+        check_argument_mode(inout tc, in a, call, 0, TyPass::Sink, checked);
+    }
+    let mut args = ChunkSeq::new[u32]();
+    args.push(default_type(inout tc.types, checked));
+    let ty = tc.types.named(box_name, in args);
+    record_span(inout tc, callee.s0, callee.s1, ty);
+    record_span(inout tc, call.s0, call.s1, ty);
+    Option::Some(ty)
+}
+
+// A `Box::new` call typed `Box[dyn Trait]` whose value has the concrete
+// type `value` boxes it as a trait object (§7.3): the trait frontend
+// builds the value type's vtable (traits.ves `dyn_vtable`).
+pub fn record_box_coercion(inout tc: Tc, boxed: u32, value: u32) {
+    let object = boxed_object(inout tc.names, in tc.types, boxed);
+    if object == NONE32 || value == NONE32 {
+        return;
+    }
+    let vk = tc.types.kind(value);
+    if vk == TyKind::Infer || is_object(inout tc.names, in tc.types, value) {
+        return;
+    }
+    tc.trait_calls.cos.push(BoxCo { caller: tc.cur_fn, self_ty: value, object: object });
+}
+
+pub fn exact_nullary_argument(inout tc: Tc, in a: Ast, id: u64, ty: u32) -> bool {
+    let value = a.ex(id);
+    let head = tc.types.node(ty);
+    let name = n32(value.a);
+    if value.kind != X_NAME
+        || head.kind != TyKind::Named
+        || head.n == 0
+        || lookup_var(in tc, name) != NONE32
+    {
+        return false;
+    }
+    let (owner, _) = split_last_colon(inout tc.names, name);
+    if owner != head.name {
+        return false;
+    }
+    let (adt, variant, _) = ctor_info(inout tc, name, ty);
+    adt != NONE32 && tc.world.adt(adt).name == owner && tc.world.variant(variant).fc == 0
+}
+
+// A nullary constructor supplies no type evidence for its generic payload.
+// Once a later argument settles the formal type, its tag can use that
+// type without rechecking or evaluating any argument.
+pub fn refine_nullary_arguments(
+    inout tc: Tc,
+    in a: Ast,
+    f: FnR,
+    call: Ex,
+    first: u64,
+    in vars: Vars
+) {
+    for i in 0..call.n {
+        let parameter = add(first, i);
+        if parameter >= f.param_count {
+            return;
+        }
+        let id = call_arg_expr(in a, call, i);
+        let p = a.param(add(f.param_start, parameter));
+        let ty = substitute(inout tc.types, p.ty, in vars);
+        if exact_nullary_argument(inout tc, in a, id, ty) {
+            let value = a.ex(id);
+            retype_span(inout tc, value.s0, value.s1, ty);
+        }
+    }
+}

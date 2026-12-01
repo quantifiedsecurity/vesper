@@ -1,5 +1,3 @@
-#![cfg(feature = "codegen")]
-
 //! Owned cancellation of native fibers at the fiber/continuation-table level:
 //! cancel before start, cancellation edges that park again, table-wide
 //! cancellation and the counted drop fallback. These need no Pulse scheduler,
@@ -10,8 +8,8 @@ use std::rc::Rc;
 use vesper_fiber_abi::abi::exit;
 use vesper_fiber_abi::evidence::{EvidenceRegistry, EvidenceVector};
 use vesper_fiber_abi::fiber::abandoned_fibers;
-use vesper_fiber_abi::prototype::{self, JitPrototype, OptLevel};
 use vesper_fiber_abi::{ContinuationTable, Outcome, Parked, ResumeError, Resumption};
+use vesper_fiber_codegen::prototype::{self, JitPrototype, OptLevel};
 
 fn parked(o: Outcome) -> Parked {
     match o {

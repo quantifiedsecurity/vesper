@@ -1,0 +1,185 @@
+//! Heap allocation and explicit takes after native Box ownership checks.
+use @vesper/hybrid-native-backend::scalar::{
+    BRANCH_ZERO, COMPARE_IMMEDIATE, CONSTANT, EARLY_RETURN, EQUAL, FLOAT_LOAD, LOAD, NO_VALUE,
+    TRAP_VALUE
+};
+use @vesper/place-ir-lower::lower::{L};
+use @vesper/check-data::util::{add, n32, u32_at, w};
+use @vesper/place-ir::{FnRow, InstRow};
+use self::box_flow::{new_box};
+use self::call_graph::{ARGUMENT_VALUE, CallGraph, NativeImport, call_argument};
+use self::owned_box::{BoxOwnership, box_ownership, box_payload, take_binding};
+pub use self::owned_box::{box_name};
+use self::abi::{
+    MAX_RESULT_CELLS, ScalarKind, abi_width, is_aggregate, is_float, is_private_sequence,
+    scalar_kind
+};
+use self::call_abi::{CallArguments};
+use self::memory::{load_product, product_cells, store_fields};
+use self::native::{
+    BIND_PATTERN, Function, HOME_BYTES, PendingProduct, declared_value_type, plan_product,
+    record_binding, value_new
+};
+
+const BOX_ALLOC_FAILURE_STATUS: u64 = 72;
+
+pub copy struct BoxRuntime {
+    calloc: u64,
+    exit: u64,
+}
+
+fn unary_call(target: u64, value: u64, result: u8, inout m: Function) {
+    let mut args = CallArguments::new();
+    args.push(value, 0, inout m);
+    let _ = args.call(target, result, false, inout m);
+}
+
+pub fn allocate(in low: L, source: u64, block: u64, runtime: BoxRuntime, inout m: Function) -> u64 {
+    let mut fields = ChunkSeq::new[u64]();
+    if !product_cells(in low, source, in m, inout fields)
+        || fields.len() == 0
+        || fields.len() > MAX_RESULT_CELLS
+    {
+        return NO_VALUE;
+    }
+    let mut args = CallArguments::new();
+    let width = m.record(CONSTANT, HOME_BYTES, 0, 0);
+    let count = m.record(CONSTANT, fields.len(), 0, 0);
+    args.push(count, 0, inout m);
+    args.push(width, 0, inout m);
+    let address = args.call(runtime.calloc, ScalarKind::Usize, false, inout m);
+    let failed = m.record(COMPARE_IMMEDIATE, address, 0, EQUAL);
+    let success = m.record(BRANCH_ZERO, failed, 0, 0);
+    let status = m.record(CONSTANT, BOX_ALLOC_FAILURE_STATUS, 0, 0);
+    unary_call(runtime.exit, status, ScalarKind::Unit, inout m);
+    let _ = m.record(EARLY_RETURN, TRAP_VALUE, 0, success);
+    if store_fields(in fields, address, block, inout m) {
+        address
+    } else {
+        NO_VALUE
+    }
+}
+
+pub fn take(in low: L, source: u64, dest: u64, block: u64, free: u64, inout m: Function) -> bool {
+    let address = m.read(source, block);
+    if address == NO_VALUE || free == NO_VALUE {
+        return false;
+    }
+    let kind = m.value_kind(dest);
+    if is_aggregate(kind) {
+        if !load_product(in low, dest, address, block, inout m) {
+            return false;
+        }
+    } else if kind != ScalarKind::Unit {
+        let op = if is_float(kind) { FLOAT_LOAD } else { LOAD };
+        let width = abi_width(kind);
+        if width == 0 {
+            return false;
+        }
+        let value = m.record(op, address, 0, width);
+        if !m.define(dest, block, value) {
+            return false;
+        }
+    }
+    unary_call(free, address, ScalarKind::Unit, inout m);
+    true
+}
+
+pub fn plan_take(in low: L, row: FnRow, inst: InstRow, block: u64, inout m: Function) -> bool {
+    let ty = match declared_value_type(in low, row, m.arguments, low.program.op(inst.a)) {
+        Option::Some(ty) => ty,
+        Option::None => return false,
+    };
+    let name = match take_binding(in low, ty, add(inst.a, BIND_PATTERN), add(inst.a, inst.n)) {
+        Option::Some(name) => name,
+        Option::None => return false,
+    };
+    let payload = match box_payload(in low, ty) {
+        Option::Some(payload) => payload,
+        Option::None => return false,
+    };
+    let kind = self::abi::scalar_kind(in low, payload);
+    let value = m.values.len();
+    if kind == ScalarKind::Unsupported
+        || is_private_sequence(kind)
+        || !record_binding(name, value, inout m)
+    {
+        return false;
+    }
+    m.kinds.push(kind);
+    m.values.push(value_new(block));
+    m.product_indices.push(NO_VALUE);
+    !is_aggregate(kind)
+        || plan_product(
+            in low,
+            PendingProduct { value: value, ty: payload },
+            block,
+            NO_VALUE,
+            inout m
+        )
+            != 0
+}
+
+pub fn lower_take(
+    in low: L,
+    inst: InstRow,
+    block: u64,
+    inout m: Function,
+    inout graph: CallGraph
+) -> bool {
+    let name = match box_name(in low, add(inst.a, BIND_PATTERN), add(inst.a, inst.n)) {
+        Option::Some(name) => name,
+        Option::None => return false,
+    };
+    let dest = wrapping_sub(w(u32_at(in m.bindings, w(name))), 1);
+    let source = add(m.arguments, low.program.op(inst.a));
+    if dest == NO_VALUE {
+        return false;
+    }
+    let free = graph.discover_import(NativeImport::Free);
+    take(in low, source, dest, block, free, inout m)
+}
+
+pub fn lower_create(
+    in low: L,
+    inst: InstRow,
+    block: u64,
+    inout m: Function,
+    inout graph: CallGraph
+) -> bool {
+    let payload = match box_payload(in low, inst.ty) {
+        Option::Some(ty) => ty,
+        Option::None => return false,
+    };
+    let id = low.program.op(add(call_argument(inst.a, 0), ARGUMENT_VALUE));
+    let source = add(m.arguments, id);
+    let kind = scalar_kind(in low, payload);
+    if !new_box(in low, inst)
+        || box_ownership(in low, payload) == BoxOwnership::Unknown
+        || kind == ScalarKind::Function
+        || m.value_kind(source) != kind
+    {
+        return false;
+    }
+    if is_aggregate(kind) {
+        match m.product(source) {
+            Option::Some(product) => if product.ty != payload {
+                return false;
+            },
+            Option::None => return false,
+        };
+    }
+    let allocator = graph.discover_import(NativeImport::Calloc);
+    let exit = graph.discover_import(NativeImport::Exit);
+    if allocator == NO_VALUE || exit == NO_VALUE {
+        return false;
+    }
+    let address = allocate(
+        in low,
+        source,
+        block,
+        BoxRuntime { calloc: allocator, exit: exit },
+        inout m
+    );
+    address != NO_VALUE && m.define(add(m.arguments, w(inst.dest)), block, address)
+}

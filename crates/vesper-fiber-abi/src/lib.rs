@@ -2,9 +2,6 @@
 //!
 //! * [`abi`]: versioned `repr(C)` evidence/continuation layouts and offsets.
 //! * [`evidence`]: never-reused handler identities and owned evidence vectors.
-//! * `clif` (codegen feature): Cranelift emission helpers that encode the ABI.
-//! * `prototype`: hand-built CLIF entries exercising park/resume, JIT for the
-//!   host and object emission for x86_64/AArch64.
 //! * `fiber`, `stack`, `switch` (Linux x86_64/AArch64, macOS AArch64 and
 //!   Windows x86_64): pinned stacks, context switching and one-shot
 //!   continuations. Windows uses `stack_windows.rs` and `switch_windows.rs`.
@@ -25,15 +22,12 @@
 //!   the MMU (`mprotect` faults, Windows write watches) for checkpointable
 //!   memory written through raw pointers.
 //!
-//! The [`abi`], [`evidence`], and `prototype` modules document the
-//! implemented layouts, ownership boundaries, and prototype limitations.
+//! The [`abi`] and [`evidence`] modules document the layouts and ownership
+//! rules. The compiler uses the emitter in `vesper-cranelift-sys`.
+//! The park/resume prototype lives in `vesper-fiber-codegen`.
 pub mod abi;
-#[cfg(feature = "clif")]
-pub mod clif;
 pub mod data;
 pub mod evidence;
-#[cfg(feature = "codegen")]
-pub mod prototype;
 
 #[cfg(all(vesper_direct_fibers, windows))]
 pub mod fault;

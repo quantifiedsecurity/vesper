@@ -1,0 +1,237 @@
+//! Scoped ABI views over a certified frame's compact word buffer.
+//!
+//! The synthetic sequence header points at initialized inline elements.
+//! Neither it nor the view descriptor can be returned or retained by a call.
+use @vesper/check-data::types::{TyPass};
+use @vesper/check-data::util::{add, inc, n32, w};
+use @vesper/hybrid-native-backend::scalar::{
+    ADD, COMPARE, CONSTANT, LOAD, MUL, NO_VALUE, SELECT, STACK_ADDRESS, STORE_QWORD,
+    UNSIGNED_GREATER_EQUAL, UNSIGNED_LESS
+};
+use @vesper/hybrid-native-backend::x86_64::{BYTE_BITS, QWORD_BITS};
+use @vesper/place-ir::{FnRow, InstRow, Op, Tag};
+use @vesper/place-ir-lower::lower::{L};
+use self::abi::{ScalarKind, abi_width, is_private_sequence, scalar_kind};
+use self::call_graph::{ARGUMENT_VALUE, call_argument, call_arity};
+use self::native::{ARGUMENT_PATH, Function, HOME_SLOT, READ_PASS};
+use self::sequence::{SequenceOp, sequence_argument, sequence_op};
+
+const WORD_BYTES: u64 = QWORD_BITS / BYTE_BITS;
+const FIRST_WORD: u64 = 0;
+const SECOND_WORD: u64 = WORD_BYTES;
+const THIRD_WORD: u64 = SECOND_WORD + WORD_BYTES;
+const HEADER_BYTES: u64 = THIRD_WORD + WORD_BYTES;
+pub const VIEW_STORAGE_BYTES: u64 = HEADER_BYTES + HEADER_BYTES;
+
+const SEQUENCE_LENGTH: u64 = FIRST_WORD;
+const SEQUENCE_CAPACITY: u64 = SECOND_WORD;
+const SEQUENCE_DATA: u64 = THIRD_WORD;
+const VIEW_HEADER: u64 = FIRST_WORD;
+const VIEW_START: u64 = SECOND_WORD;
+const VIEW_LENGTH: u64 = THIRD_WORD;
+
+pub fn is_view_call(in low: L, inst: InstRow, origin: InstRow) -> bool {
+    if inst.op != Op::Call {
+        return false;
+    }
+    let index = low.ast.fn_index(n32(low.program.op(inst.a)));
+    if index >= low.ast.fns.len() {
+        return false;
+    }
+    let f = low.ast.function(index);
+    let count = call_arity(in low, inst);
+    if !f.has_body || f.param_count != count {
+        return false;
+    }
+    let mut uses: u64 = 0;
+    for i in 0..count {
+        let at = call_argument(inst.a, i);
+        let p = low.ast.param(add(f.param_start, i));
+        if low.program.op(at) != p.pass
+            || (p.pass != TyPass::In
+                && !(p.pass == TyPass::Inout && scalar_kind(in low, p.ty) == ScalarKind::WordSlice))
+        {
+            return false;
+        }
+        if low.program.op(add(at, ARGUMENT_VALUE)) == w(origin.dest) {
+            if p.ty != origin.ty
+                || low.program.path(low.program.op(add(at, ARGUMENT_PATH))).n != 0
+            {
+                return false;
+            }
+            uses = inc(uses);
+        }
+    }
+    uses == 1
+}
+
+// Restrict each descriptor to a single direct call or bounded extend.
+// Other view and copy preparations may intervene, but the owner stays borrowed.
+pub fn view_call(
+    in low: L,
+    row: FnRow,
+    block_id: u64,
+    origin_at: u64,
+    origin: InstRow,
+    built: bool
+) -> bool {
+    let kind = scalar_kind(in low, origin.ty);
+    let byte_view = kind == ScalarKind::ByteSlice;
+    if kind != ScalarKind::WordSlice && !(byte_view && built) {
+        return false;
+    }
+    let block = low.program.block(add(row.b0, block_id));
+    let mut used = false;
+    for i in inc(origin_at)..add(block.i0, block.ic) {
+        let inst = low.program.inst(i);
+        let mut mentions = false;
+        for at in inst.a..add(inst.a, inst.n) {
+            mentions = mentions
+                || (low.program.tag(at) == Tag::Value && low.program.op(at) == w(origin.dest));
+        }
+        if mentions {
+            if used
+                || !(is_view_call(in low, inst, origin)
+                    || (!byte_view && is_extend(in low, inst, origin)))
+            {
+                return false;
+            }
+            used = true;
+        } else if !used && !scalar_preparation(in low, inst) && !view_preparation(in low, inst) {
+            return false;
+        }
+    }
+    for i in 0..row.bc {
+        let other = low.program.block(add(row.b0, i));
+        if i != block_id {
+            for j in other.i0..add(other.i0, other.ic) {
+                let inst = low.program.inst(j);
+                if mentions(in low, inst.a, inst.n, origin.dest) {
+                    return false;
+                }
+            }
+        }
+        if mentions(in low, other.ta, other.tn, origin.dest) {
+            return false;
+        }
+    }
+    used
+}
+
+fn mentions(in low: L, start: u64, count: u64, dest: u32) -> bool {
+    for at in start..add(start, count) {
+        if low.program.tag(at) == Tag::Value && low.program.op(at) == w(dest) {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_extend(in low: L, inst: InstRow, origin: InstRow) -> bool {
+    if sequence_op(in low, origin) != Option::Some(SequenceOp::SubSlice)
+        || sequence_op(in low, inst) != Option::Some(SequenceOp::Extend)
+    {
+        return false;
+    }
+    match sequence_argument(in low, inst, 1) {
+        Option::Some(source) => source.value == w(origin.dest) && source.root == 0,
+        Option::None => false,
+    }
+}
+
+fn scalar_preparation(in low: L, inst: InstRow) -> bool {
+    let kind = scalar_kind(in low, inst.ty);
+    inst.fallible == 0
+        && abi_width(kind) != 0
+        && !is_private_sequence(kind)
+        && (inst.op == Op::Const
+            || inst.op == Op::Unary
+            || inst.op == Op::Binary
+            || (inst.op == Op::Read && low.program.op(add(inst.a, READ_PASS)) != TyPass::Inout))
+}
+
+fn view_preparation(in low: L, inst: InstRow) -> bool {
+    inst.fallible == 0
+        && ((inst.op == Op::Read
+            && scalar_kind(in low, inst.ty) == ScalarKind::WordSequence
+            && low.program.op(add(inst.a, READ_PASS)) == TyPass::In)
+            || sequence_op(in low, inst) == Option::Some(SequenceOp::SubSlice))
+}
+
+impl Function {
+    pub fn word_view(
+        inout self,
+        owner: u64,
+        owner_length: u64,
+        start: u64,
+        length: u64,
+        owner_data_offset: u64,
+        frame_offset: u64
+    ) -> u64 {
+        let header = self.record(STACK_ADDRESS, HOME_SLOT, frame_offset, 0);
+        let view = self.record(STACK_ADDRESS, HOME_SLOT, add(frame_offset, HEADER_BYTES), 0);
+        let offset = self.record(CONSTANT, owner_data_offset, 0, 0);
+        let data = self.record(ADD, owner, offset, QWORD_BITS);
+        let _ = self.record(STORE_QWORD, header, owner_length, SEQUENCE_LENGTH);
+        let _ = self.record(STORE_QWORD, header, owner_length, SEQUENCE_CAPACITY);
+        let _ = self.record(STORE_QWORD, header, data, SEQUENCE_DATA);
+        let _ = self.record(STORE_QWORD, view, header, VIEW_HEADER);
+        let _ = self.record(STORE_QWORD, view, start, VIEW_START);
+        let _ = self.record(STORE_QWORD, view, length, VIEW_LENGTH);
+        view
+    }
+
+    pub fn view_length(inout self, view: u64) -> u64 {
+        self.record(LOAD, view, VIEW_LENGTH, QWORD_BITS)
+    }
+
+    pub fn read_view_word(inout self, in low: L, view: u64, index: u64) -> u64 {
+        let length = self.view_length(view);
+        let fault = self.record(COMPARE, index, length, UNSIGNED_GREATER_EQUAL);
+        if !self.raise_index_fault(in low, fault) {
+            return NO_VALUE;
+        }
+        self.view_word_in_bounds(view, index)
+    }
+
+    pub fn view_word_in_bounds(inout self, view: u64, index: u64) -> u64 {
+        let address = self.view_address(view, index);
+        self.record(LOAD, address, 0, QWORD_BITS)
+    }
+
+    fn view_address(inout self, view: u64, index: u64) -> u64 {
+        self.view_element_address(view, index, WORD_BYTES)
+    }
+
+    pub fn view_byte_address(inout self, view: u64, index: u64) -> u64 {
+        self.view_element_address(view, index, 1)
+    }
+
+    fn view_element_address(inout self, view: u64, index: u64, stride: u64) -> u64 {
+        let header = self.record(LOAD, view, VIEW_HEADER, QWORD_BITS);
+        let data = self.record(LOAD, header, SEQUENCE_DATA, QWORD_BITS);
+        let start = self.record(LOAD, view, VIEW_START, QWORD_BITS);
+        let element = self.record(ADD, start, index, QWORD_BITS);
+        if stride == 1 {
+            return self.record(ADD, data, element, QWORD_BITS);
+        }
+        let bytes = self.record(CONSTANT, stride, 0, 0);
+        let offset = self.record(MUL, element, bytes, QWORD_BITS);
+        self.record(ADD, data, offset, QWORD_BITS)
+    }
+
+    pub fn total_view_address(inout self, view: u64, index: u64) -> (u64, u64) {
+        let scratch = match self.sequence.try_scratch {
+            Option::Some(offset) => offset,
+            Option::None => return (NO_VALUE, NO_VALUE),
+        };
+        let len = self.view_length(view);
+        let present = self.record(COMPARE, index, len, UNSIGNED_LESS);
+        let zero = self.record(CONSTANT, 0, 0, 0);
+        let safe = self.record(SELECT, present, index, zero);
+        let cell = self.view_address(view, safe);
+        let fallback = self.record(STACK_ADDRESS, HOME_SLOT, add(self.sequence_home, scratch), 0);
+        let _ = self.record(STORE_QWORD, fallback, zero, 0);
+        (present, self.record(SELECT, present, cell, fallback))
+    }
+}

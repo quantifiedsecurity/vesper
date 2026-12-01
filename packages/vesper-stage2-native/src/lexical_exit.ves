@@ -1,0 +1,102 @@
+//! Scalar returns through lifted handler bodies to their lexical function.
+use @vesper/check-data::util::{add, inc, n32, u32_at, w};
+use @vesper/hybrid-native-backend::scalar::{BRANCH_ZERO, CONSTANT, EARLY_RETURN, NO_VALUE};
+use @vesper/place-ir::{BlockRow, InstRow, Op, Tag, Term};
+use @vesper/place-ir-lower::ast::{FnR};
+use @vesper/place-ir-lower::lower::{L};
+use self::abi::{ScalarKind, is_integer, scalar_kind};
+use self::call_graph::{CallGraph, HANDLER_BODY_PREFIX};
+use self::native::{Function, HOME_BYTES};
+
+const EXIT_WORDS: u64 = 2;
+const EXIT_OWNER: u64 = 1;
+const LEXICAL_EXIT: u64 = 1;
+
+pub copy struct LexicalExit {
+    owner: u32,
+    ty: u32,
+    kind: u8,
+}
+
+pub fn exit_owner(in low: L, b: BlockRow, inst: InstRow, index: u64) -> Option[u32] {
+    if inst.op == Op::Exit
+        && b.term == Term::Unreachable
+        && inc(index) == add(b.i0, b.ic)
+        && inst.n == EXIT_WORDS
+        && low.program.tag(inst.a) == Tag::Value
+        && low.program.tag(add(inst.a, EXIT_OWNER)) == Tag::Name
+    {
+        return Option::Some(n32(low.program.op(add(inst.a, EXIT_OWNER))));
+    }
+    Option::None
+}
+
+pub fn lexical_owners(in low: L, in graph: CallGraph) -> ChunkSeq[bool] {
+    let mut owners = ChunkSeq::new[bool]();
+    for i in 0..low.ast.fns.len() {
+        let f = low.ast.function(i);
+        if f.name == f.owner
+            || !low.ctx.names.has_prefix(f.name, in HANDLER_BODY_PREFIX.as_bytes())
+        {
+            continue;
+        }
+        let id = u32_at(in graph.rows, w(f.name));
+        if id == 0 {
+            continue;
+        }
+        let row = low.program.function(wrapping_sub(w(id), 1));
+        for j in row.b0..add(row.b0, row.bc) {
+            let b = low.program.block(j);
+            if b.ic != 0 {
+                let last = wrapping_sub(add(b.i0, b.ic), 1);
+                if exit_owner(in low, b, low.program.inst(last), last) == Option::Some(f.owner) {
+                    if w(f.owner) >= owners.len() {
+                        owners.resize(inc(w(f.owner)), false);
+                    }
+                    let _ = owners.try_set(w(f.owner), true);
+                }
+            }
+        }
+    }
+    owners
+}
+
+pub fn lexical_exit(in low: L, f: FnR, body: bool, in graph: CallGraph) -> Option[LexicalExit] {
+    let owner = if body { f.owner } else { f.name };
+    if !graph.lexical_owners.try_get(w(owner)).unwrap_or(false) {
+        return Option::None;
+    }
+    let index = low.ast.fn_index(owner);
+    if index >= low.ast.fns.len() {
+        return Option::None;
+    }
+    let ty = low.ast.function(index).result;
+    let kind = scalar_kind(in low, ty);
+    if kind != ScalarKind::Bool && !is_integer(kind) {
+        return Option::None;
+    }
+    Option::Some(LexicalExit { owner: owner, ty: ty, kind: kind })
+}
+
+pub fn send_exit(value: u64, inout m: Function) -> u64 {
+    let home = m.abort_pointer_home();
+    let pointer = m.load_cell(home, ScalarKind::U64);
+    let tag = m.record(CONSTANT, LEXICAL_EXIT, 0, 0);
+    m.store_addressed(pointer, tag, ScalarKind::U64, 0);
+    m.store_addressed(pointer, value, ScalarKind::U64, HOME_BYTES);
+    m.record(CONSTANT, 0, 0, 0)
+}
+
+pub fn receive_exit(exit: LexicalExit, inout m: Function) {
+    let home = m.abort_flag_home();
+    let raised = m.load_cell(home, ScalarKind::U64);
+    let branch = m.record(BRANCH_ZERO, raised, 0, 0);
+    let home = m.abort_value_home();
+    let value = m.load_cell(home, exit.kind);
+    let result = if m.lexical_body {
+        send_exit(value, inout m)
+    } else {
+        m.abi_result(value)
+    };
+    let _ = m.record(EARLY_RETURN, result, 0, branch);
+}

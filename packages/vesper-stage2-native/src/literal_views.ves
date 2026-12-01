@@ -1,0 +1,237 @@
+//! Non-escaping native Str headers over decoded immutable literal bytes.
+use @vesper/check-data::types::{TyKind, TyPass};
+use @vesper/check-data::util::{add, n32, push_decimal, w};
+use @vesper/hybrid-native-backend::elf::{TextObject};
+use @vesper/hybrid-native-backend::scalar::{
+    CONSTANT, NO_VALUE, STACK_ADDRESS, STORE_QWORD, SYMBOL_GOT, SYMBOL_RELATIVE
+};
+use @vesper/place-ir::{FnRow, InstRow, Lit, Op, Tag};
+use @vesper/place-ir-lower::lower::{L};
+use self::abi::{ScalarKind, scalar_kind};
+use self::borrowed_bytes::{HEADER_ALIGNMENT, HEADER_BYTES, SLICE_BASE, SLICE_LENGTH, SLICE_START};
+use self::borrowed_access::{read_only_view, text_bytes};
+use self::call_graph::{ARGUMENT_VALUE, CallGraph, call_argument, call_arity};
+use self::integer_bounds::{LITERAL_LOW};
+use self::native::{ARGUMENT_PATH, Function, HOME_SLOT};
+use self::text_range::{certified_range, range_source};
+use self::text_order::{text_comparison_operand};
+use self::patterns::{LITERAL_WORDS};
+use self::string_owners::{suffix_use};
+
+const BYTE_ALIGNMENT: u64 = 1;
+const LEN_OFFSET: u64 = 0;
+const CAP_OFFSET: u64 = HEADER_ALIGNMENT;
+const DATA_OFFSET: u64 = CAP_OFFSET + HEADER_ALIGNMENT;
+const SYMBOL_PREFIX: Str = "$vesper.literal.";
+
+pub struct LiteralViews {
+    slots: ChunkSeq[ViewSlot],
+    home: u64,
+}
+
+copy struct ViewSlot {
+    dest: u32,
+    literal: bool,
+}
+
+fn literal(in low: L, inst: InstRow) -> Option[u32] {
+    let at = add(inst.a, LITERAL_LOW);
+    if inst.op != Op::Const
+        || inst.n != LITERAL_WORDS
+        || low.program.op(inst.a) != Lit::String
+        || low.program.tag(at) != Tag::Name
+    {
+        return Option::None;
+    }
+    Option::Some(n32(low.program.op(at)))
+}
+
+pub fn borrow_use(in low: L, inst: InstRow, operand: u64, kind: u8) -> bool {
+    if read_only_view(in low, inst, operand, kind)
+        || (kind == ScalarKind::TextView
+            && (suffix_use(in low, inst, operand)
+                || range_source(in low, inst, operand)
+                || text_comparison_operand(in low, inst, operand)))
+    {
+        return true;
+    }
+    if inst.op != Op::Call {
+        return false;
+    }
+    let name = low.ctx.world.borrowed_text_target(n32(low.program.op(inst.a)));
+    let target = low.ast.fn_index(name);
+    if target >= low.ast.fns.len() {
+        return false;
+    }
+    let callee = low.ast.function(target);
+    let count = call_arity(in low, inst);
+    if !callee.has_body || callee.param_count != count {
+        return false;
+    }
+    for i in 0..count {
+        let at = call_argument(inst.a, i);
+        if add(at, ARGUMENT_VALUE) == operand {
+            let param = low.ast.param(add(callee.param_start, i));
+            return param.pass == TyPass::In
+                && low.program.op(at) == TyPass::In
+                && scalar_kind(in low, param.ty) == kind
+                && low.program.path(low.program.op(add(at, ARGUMENT_PATH))).n == 0;
+        }
+    }
+    false
+}
+
+fn borrowed_uses(in low: L, row: FnRow, value: u64, kind: u8) -> bool {
+    for i in 0..row.bc {
+        let block = low.program.block(add(row.b0, i));
+        for index in block.i0..add(block.i0, block.ic) {
+            let inst = low.program.inst(index);
+            for at in inst.a..add(inst.a, inst.n) {
+                if low.program.tag(at) == Tag::Value
+                    && low.program.op(at) == value
+                    && !borrow_use(in low, inst, at, kind)
+                {
+                    return false;
+                }
+            }
+        }
+        for at in block.ta..add(block.ta, block.tn) {
+            if low.program.tag(at) == Tag::Value && low.program.op(at) == value {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+pub fn plan_literal_views(in low: L, row: FnRow) -> LiteralViews {
+    let mut slots = ChunkSeq::new[ViewSlot]();
+    for i in 0..row.bc {
+        let block = low.program.block(add(row.b0, i));
+        for index in block.i0..add(block.i0, block.ic) {
+            let inst = low.program.inst(index);
+            if literal(in low, inst).is_some() {
+                let ty = low.ctx.types.node(inst.ty);
+                // Source literals default to String even at an implicit Str
+                // coercion. Promote only SSA values used exclusively as loans.
+                if scalar_kind(in low, inst.ty) == ScalarKind::TextView
+                    || (ty.kind == TyKind::Named
+                        && ty.n == 0
+                        && ty.name == low.ctx.world.k.string
+                        && borrowed_uses(in low, row, w(inst.dest), ScalarKind::TextView))
+                {
+                    slots.push(ViewSlot { dest: inst.dest, literal: true });
+                }
+            } else if text_bytes(in low, inst)
+                && borrowed_uses(in low, row, w(inst.dest), ScalarKind::ByteSlice)
+            {
+                slots.push(ViewSlot { dest: inst.dest, literal: false });
+            } else if certified_range(in low, row, i, index, inst) {
+                slots.push(ViewSlot { dest: inst.dest, literal: false });
+            }
+        }
+    }
+    LiteralViews { slots: slots, home: 0 }
+}
+
+impl LiteralViews {
+    pub fn contains(in self, dest: u32) -> bool {
+        for i in 0..self.slots.len() {
+            if let Option::Some(slot) = self.slots.try_get(i) {
+                if slot.dest == dest {
+                    return slot.literal;
+                }
+            }
+        }
+        false
+    }
+
+    pub fn reserve_frame(inout self, tail: u64) -> u64 {
+        if self.slots.len() == 0 {
+            return tail;
+        }
+        let mask = wrapping_sub(HEADER_ALIGNMENT, 1);
+        self.home = add(tail, mask) & ~mask;
+        add(self.home, wrapping_mul(self.slots.len(), HEADER_BYTES))
+    }
+
+    pub fn offset(in self, dest: u32) -> u64 {
+        for i in 0..self.slots.len() {
+            if let Option::Some(slot) = self.slots.try_get(i) {
+                if slot.dest == dest {
+                    return add(self.home, wrapping_mul(i, HEADER_BYTES));
+                }
+            }
+        }
+        NO_VALUE
+    }
+}
+
+pub fn emit_payload(in low: L, literal: u32, symbol: u64, inout object: TextObject) -> bool {
+    let mut payload = ChunkSeq::new[u8]();
+    for i in 0..low.ctx.names.size(literal) {
+        payload.push(low.ctx.names.byte(literal, i));
+    }
+    let mut name = ChunkSeq::new[u8]();
+    name.extend(in SYMBOL_PREFIX.as_bytes());
+    push_decimal(inout name, symbol);
+    object.add_readonly_data(in payload.as_slice(), in name.as_slice(), BYTE_ALIGNMENT)
+}
+
+impl Function {
+    pub fn lower_bytes_view(inout self, dest: u32, text: u64, len: u64) -> u64 {
+        let home = self.literal_views.offset(dest);
+        if home == NO_VALUE {
+            return NO_VALUE;
+        }
+        let view = self.record(STACK_ADDRESS, HOME_SLOT, home, 0);
+        let start = self.record(CONSTANT, 0, 0, 0);
+        let _ = self.record(STORE_QWORD, view, text, SLICE_BASE);
+        let _ = self.record(STORE_QWORD, view, start, SLICE_START);
+        let _ = self.record(STORE_QWORD, view, len, SLICE_LENGTH);
+        view
+    }
+
+    pub fn write_literal_header(
+        inout self,
+        in low: L,
+        inst: InstRow,
+        header: u64,
+        inout graph: CallGraph
+    ) -> u64 {
+        let text = match literal(in low, inst) {
+            Option::Some(text) => text,
+            Option::None => return NO_VALUE,
+        };
+        if header == NO_VALUE {
+            return NO_VALUE;
+        }
+        let len = low.ctx.names.size(text);
+        let length = self.record(CONSTANT, len, 0, 0);
+        let zero = self.record(CONSTANT, 0, 0, 0);
+        let data = if len == 0 {
+            zero
+        } else {
+            let id = graph.discover_readonly_text(text);
+            let opcode = if self.aarch64 {
+                SYMBOL_GOT
+            } else {
+                SYMBOL_RELATIVE
+            };
+            self.record(opcode, id, 0, 0)
+        };
+        let _ = self.record(STORE_QWORD, header, length, LEN_OFFSET);
+        let _ = self.record(STORE_QWORD, header, zero, CAP_OFFSET);
+        let _ = self.record(STORE_QWORD, header, data, DATA_OFFSET);
+        header
+    }
+
+    pub fn lower_literal_view(inout self, in low: L, inst: InstRow, inout graph: CallGraph) -> u64 {
+        let home = self.literal_views.offset(inst.dest);
+        if home == NO_VALUE {
+            return NO_VALUE;
+        }
+        let header = self.record(STACK_ADDRESS, HOME_SLOT, home, 0);
+        self.write_literal_header(in low, inst, header, inout graph)
+    }
+}

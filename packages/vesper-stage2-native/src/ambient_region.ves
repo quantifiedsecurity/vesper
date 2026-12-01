@@ -1,0 +1,386 @@
+//! Bounds for sharing a lexical region's frame with statically known callees.
+use @vesper/check-data::types::{TyKind};
+use @vesper/check-data::names::{function_region_lookup, region_identity_lookup};
+use @vesper/check-data::util::{add, inc, n32, u32_at, w};
+use @vesper/hybrid-native-backend::scalar::{NO_VALUE};
+use @vesper/place-ir::{FnRow, InstRow, Op};
+use @vesper/place-ir-lower::ast::{FnR};
+use @vesper/place-ir-lower::lower::{L};
+use self::call_graph::{
+    CallGraph, HANDLE_POOL, HANDLER_BODY_PREFIX, body_uses_only_local_ops, call_arity, is_raise,
+    lifted_function
+};
+use self::failure::{exact_fail, fail_only};
+use self::region::{
+    RegionOp, RegionScope, MAX_REGION_CHARGE, REGION_BOX_TYPE_ARGUMENTS, acyclic, box_bytes,
+    box_payload, region_call, region_receiver, region_scope, region_scope_binding
+};
+
+const MAX_CALL_DEPTH: u64 = 24;
+const MAX_PROOF_INSTRUCTIONS: u64 = 4096;
+const CAPABILITY_WORDS: u64 = 2;
+const CAPABILITY_EFFECT: u64 = 1;
+const MAX_BRANDED_TYPE_DEPTH: u64 = 32;
+
+pub copy struct Usage {
+    bytes: u64,
+    accessed: bool,
+    shared: bool,
+}
+
+pub fn region_only(in low: L, effects: u32) -> bool {
+    let row = low.ctx.types.row(effects);
+    if row.tail != 0 || row.n != 1 {
+        return false;
+    }
+    let effect = low.ctx.types.effect_at(w(row.a));
+    effect.label != 0 && effect.name == low.ctx.world.k.region && effect.n == 0
+}
+
+pub fn requested_region(in low: L, f: FnR, error_ty: u32) -> u32 {
+    if f.generic_count != 0 || !f.has_body || f.ext_count != 0 {
+        return 0;
+    }
+    let row = low.ctx.types.row(f.effects);
+    if row.tail != 0 || (row.n != 1 && (error_ty == 0 || row.n != 2)) {
+        return 0;
+    }
+    let mut label: u32 = 0;
+    for i in 0..w(row.n) {
+        let effect = low.ctx.types.effect_at(add(w(row.a), i));
+        if label == 0
+            && effect.label != 0
+            && effect.name == low.ctx.world.k.region
+            && effect.n == 0
+        {
+            label = effect.label;
+        } else if effect.label != 0 || !exact_fail(in low, effect, error_ty) {
+            return 0;
+        }
+    }
+    if label == 0 {
+        return 0;
+    }
+    for i in 0..f.cap_count {
+        let cap = add(f.cap_start, wrapping_mul(i, CAPABILITY_WORDS));
+        if low.ast.cap(cap) == wrapping_sub(label, 1)
+            && low.ast.cap(add(cap, CAPABILITY_EFFECT)) == low.ctx.world.k.region
+        {
+            return label;
+        }
+    }
+    0
+}
+
+const MISSING_SYMBOL: u32 = 4294967295;
+fn brand_symbol(symbol: u32) -> u32 {
+    if symbol == MISSING_SYMBOL {
+        0
+    } else {
+        n32(inc(w(symbol)))
+    }
+}
+
+pub fn lexical_region_brand(in low: L, span: u64) -> u32 {
+    brand_symbol(region_identity_lookup(in low.ctx.names, span))
+}
+
+pub fn formal_region_brand(in low: L, function: u32) -> u32 {
+    brand_symbol(function_region_lookup(in low.ctx.names, function, 0))
+}
+
+fn box_brand(in low: L, ty: u32) -> u32 {
+    let brand = low.ctx.types.node(low.ctx.types.arg(ty, 0));
+    if brand.kind != TyKind::Row || !region_only(in low, brand.r2) {
+        return 0;
+    }
+    let row = low.ctx.types.row(brand.r2);
+    low.ctx.types.effect_at(w(row.a)).label
+}
+
+pub copy struct RegionBrandPair {
+    actual: u32,
+    formal: u32,
+    source_label: u32,
+}
+
+// A declared signature can still carry a source region name, whereas the
+// corresponding function body uses its unique formal brand.
+fn formal_box_brand(in low: L, ty: u32, brands: RegionBrandPair) -> bool {
+    let identity = box_brand(in low, ty);
+    if identity != 0 {
+        return identity == brands.formal;
+    }
+    let source = low.ctx.types.node(low.ctx.types.arg(ty, 0));
+    if source.kind == TyKind::Named && source.n == 0 {
+        return n32(inc(w(source.name))) == brands.source_label;
+    }
+    if source.kind == TyKind::Row {
+        let row = low.ctx.types.row(source.r2);
+        return row.n == 0 && row.tail == brands.source_label;
+    }
+    false
+}
+
+// The actual branded boxes must belong to the frame passed to the callee.
+fn branded_layout(
+    in low: L,
+    actual: u32,
+    formal: u32,
+    brands: RegionBrandPair,
+    opaque: bool,
+    depth: u64
+) -> bool {
+    if depth == 0 {
+        return false;
+    }
+    let left = low.ctx.types.node(actual);
+    let right = low.ctx.types.node(formal);
+    if left.kind != right.kind
+        || left.name != right.name
+        || left.n != right.n
+        || left.n == 0
+        || (left.kind != TyKind::Named && left.kind != TyKind::Tuple)
+    {
+        return actual == formal;
+    }
+    let next = wrapping_sub(depth, 1);
+    if left.kind == TyKind::Named && left.name == low.ctx.world.k.region_box {
+        return left.n == REGION_BOX_TYPE_ARGUMENTS
+            && (opaque
+                || (box_brand(in low, actual) == brands.actual
+                    && formal_box_brand(in low, formal, brands)))
+            && branded_layout(
+                in low,
+                box_payload(in low, actual),
+                box_payload(in low, formal),
+                brands,
+                opaque,
+                next
+            );
+    }
+    for i in 0..w(left.n) {
+        if !branded_layout(
+            in low,
+            low.ctx.types.arg(actual, i),
+            low.ctx.types.arg(formal, i),
+            brands,
+            opaque,
+            next
+        ) {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn region_call_layout(
+    in low: L,
+    callee: FnR,
+    in graph: CallGraph,
+    brands: RegionBrandPair,
+    actual: u32,
+    formal: u32
+) -> bool {
+    if actual == formal {
+        return true;
+    }
+    if brands.actual != 0 && brands.source_label != 0 {
+        return branded_layout(in low, actual, formal, brands, false, MAX_BRANDED_TYPE_DEPTH);
+    }
+    // A local pure helper may move a handle as an opaque word. It cannot
+    // dereference any region before returning the selected value to its caller.
+    callee.has_body
+        && callee.effects == low.ctx.types.empty_row
+        && branded_layout(in low, actual, formal, brands, true, MAX_BRANDED_TYPE_DEPTH)
+        && body_uses_only_local_ops(in low, callee.name, in graph)
+}
+
+fn empty_usage() -> Usage {
+    Usage { bytes: 0, accessed: false, shared: false }
+}
+
+fn nested_region(
+    in low: L,
+    inst: InstRow,
+    scope: RegionScope,
+    in rows: ChunkSeq[u32],
+    depth: u64,
+    inout remaining: u64
+) -> Option[Usage] {
+    if scope.borrowed != 0 {
+        return Option::None;
+    }
+    let pool = low.program.op(add(inst.a, HANDLE_POOL));
+    for j in 0..low.ast.hds.len() {
+        let h = low.ast.handler(j);
+        if h.pool != pool {
+            continue;
+        }
+        let nested = match region_scope(in low, h) {
+            Option::Some(region) => region,
+            Option::None => return Option::None,
+        };
+        if nested.capability == scope.capability {
+            return Option::None;
+        }
+        let index = lifted_function(in low, h.body, in HANDLER_BODY_PREFIX);
+        if index == NO_VALUE {
+            return Option::None;
+        }
+        let body = low.ast.function(index);
+        let inner = RegionScope {
+            capability: scope.capability,
+            capacity: scope.capacity,
+            borrowed: nested.capability,
+            brand: scope.brand,
+            borrowed_brand: 0,
+            fail_ty: scope.fail_ty
+        };
+        let number = u32_at(in rows, w(body.name));
+        if number == 0 {
+            return Option::None;
+        }
+        let row = low.program.function(wrapping_sub(w(number), 1));
+        let use = match summarize(in low, row, inner, in rows, depth, inout remaining) {
+            Option::Some(usage) => usage,
+            Option::None => return Option::None,
+        };
+        return Option::Some(Usage {
+            bytes: use.bytes,
+            accessed: use.accessed,
+            shared: use.accessed
+        });
+    }
+    Option::None
+}
+
+fn call_usage(
+    in low: L,
+    inst: InstRow,
+    scope: RegionScope,
+    in rows: ChunkSeq[u32],
+    depth: u64,
+    inout remaining: u64
+) -> Option[Usage] {
+    if call_arity(in low, inst) == NO_VALUE {
+        return Option::None;
+    }
+    if scope.fail_ty != 0 && is_raise(in low, inst) {
+        return Option::Some(empty_usage());
+    }
+    let index = low.ast.fn_index(n32(low.program.op(inst.a)));
+    if index >= low.ast.fns.len() {
+        return Option::None;
+    }
+    let f = low.ast.function(index);
+    let label = requested_region(in low, f, scope.fail_ty);
+    if label == 0 {
+        return if f.effects == low.ctx.types.empty_row
+            || fail_only(in low, f.effects, scope.fail_ty, true)
+        {
+            Option::Some(empty_usage())
+        } else {
+            Option::None
+        };
+    }
+    // The other lexical owner reserves its own frame and accounts for this call.
+    if label == scope.borrowed {
+        return Option::Some(empty_usage());
+    }
+    if label != scope.capability {
+        return Option::None;
+    }
+    let number = u32_at(in rows, w(f.name));
+    if number == 0 {
+        return Option::None;
+    }
+    let body = low.program.function(wrapping_sub(w(number), 1));
+    let mut callee = region_scope_binding(label, scope.capacity);
+    callee.fail_ty = scope.fail_ty;
+    let usage = match summarize(in low, body, callee, in rows, depth, inout remaining) {
+        Option::Some(usage) => usage,
+        Option::None => return Option::None,
+    };
+    // The callee receives the capability even if this implementation does not use it.
+    Option::Some(Usage { bytes: usage.bytes, accessed: true, shared: true })
+}
+
+fn summarize(
+    in low: L,
+    row: FnRow,
+    scope: RegionScope,
+    in rows: ChunkSeq[u32],
+    depth: u64,
+    inout remaining: u64
+) -> Option[Usage] {
+    if row.bc == 0 || depth == 0 || scope.capability == 0 {
+        return Option::None;
+    }
+    let next = wrapping_sub(depth, 1);
+    let mut total = empty_usage();
+    // Sum all sites, including mutually exclusive branches and repeated calls.
+    for index in 0..row.bc {
+        let block = low.program.block(add(row.b0, index));
+        for i in block.i0..add(block.i0, block.ic) {
+            if remaining == 0 {
+                return Option::None;
+            }
+            remaining = wrapping_sub(remaining, 1);
+            let inst = low.program.inst(i);
+            let op = region_call(in low, inst, scope);
+            let usage = if op == RegionOp::Other {
+                let ordinary = match inst.op {
+                    Op::Call => call_usage(in low, inst, scope, in rows, next, inout remaining),
+                    Op::Handle =>
+                        nested_region(in low, inst, scope, in rows, next, inout remaining),
+                    Op::Indirect | Op::Closure => Option::None,
+                    _ => Option::Some(empty_usage()),
+                };
+                match ordinary {
+                    Option::Some(usage) => usage,
+                    Option::None => return Option::None,
+                }
+            } else if op == RegionOp::Box
+                || op == RegionOp::Get
+                || op == RegionOp::Set
+                || op == RegionOp::Used
+            {
+                if region_receiver(in low, inst) != scope.capability {
+                    continue;
+                }
+                let bytes = if op == RegionOp::Box {
+                    box_bytes(in low, inst.ty)
+                } else {
+                    0
+                };
+                if op == RegionOp::Box && bytes == 0 {
+                    return Option::None;
+                }
+                Usage { bytes: bytes, accessed: true, shared: false }
+            } else {
+                return Option::None;
+            };
+            total.bytes = add(total.bytes, usage.bytes);
+            total.accessed = total.accessed || usage.accessed;
+            total.shared = total.shared || usage.shared;
+            if total.bytes > MAX_REGION_CHARGE {
+                return Option::None;
+            }
+        }
+    }
+    if total.bytes != 0 && !acyclic(in low, row) {
+        return Option::None;
+    }
+    Option::Some(total)
+}
+
+pub fn region_usage(
+    in low: L,
+    row: FnRow,
+    scope: RegionScope,
+    in rows: ChunkSeq[u32]
+) -> Option[Usage] {
+    let mut remaining = MAX_PROOF_INSTRUCTIONS;
+    summarize(in low, row, scope, in rows, MAX_CALL_DEPTH, inout remaining)
+}

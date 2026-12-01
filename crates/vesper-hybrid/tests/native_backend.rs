@@ -33,7 +33,7 @@ use cranelift_codegen::ir::{
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
 use cranelift_module::{Linkage, Module};
 use vesper::native::machine::{aarch64_leaf_words, integer_block_words};
-use vesper_native_link::module::Jit;
+use vesper_cranelift_sys::host_jit::Jit;
 
 const ABI_ARGS: usize = 6;
 const MACHINE_HEADER_WORDS: usize = 2;

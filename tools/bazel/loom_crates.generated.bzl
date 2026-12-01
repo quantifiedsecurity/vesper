@@ -747,6 +747,15 @@ LOOM_CRATES = {
     ],
     "crates/vesper-simd": [
         struct(
+            name = "hybrid_native_package",
+            directory = "modules/native",
+            deps = [
+                "//crates/vesper-hybrid:hybrid_native_backend_package",
+                "//packages/vesper-std/env:package",
+                "//packages/vesper-std/fs:package",
+            ],
+        ),
+        struct(
             name = "port_package",
             directory = "vesper",
             deps = ["//packages/vesper-cranelift:package"],

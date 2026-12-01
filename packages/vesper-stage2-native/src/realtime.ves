@@ -1,0 +1,293 @@
+//! Bounded native realtime scalar code with stack-only arithmetic handlers.
+use @vesper/check-data::types::{TyKind};
+use @vesper/check-data::util::{add, inc, n32, u32_at, u64_at, w};
+use @vesper/hybrid-native-backend::scalar::{ADD, NO_VALUE};
+use @vesper/place-ir::{FnRow, InstRow, Op, Pat, Term};
+use @vesper/place-ir-lower::ast::{FnR};
+use @vesper/place-ir-lower::lower::{L};
+use self::abi::{scalar_kind};
+use self::text_order::{text_value_kind};
+use self::integer_bounds::{lower_operator};
+use self::native::{BINARY_LHS, declared_value_type};
+use self::call_graph::{
+    ArithmeticFault, BRANCH_FALSE, BRANCH_TRUE, CallGraph, FAIL_EFFECT, HANDLE_POOL,
+    HANDLER_BODY_PREFIX, HANDLER_CLAUSE_PREFIX, arithmetic_error, lifted_function, uses_parameter
+};
+
+pub const REALTIME_EFFECT: Str = "Realtime";
+const RAISE_OPERATION: Str = "raise";
+const RAISE_ARGUMENT_COUNT: u64 = 2;
+
+enum Role: _ {
+    Realtime = 0,
+    FailBody = 1,
+    Clause = 2,
+}
+
+enum Visit: _ {
+    New = 0,
+    Active = 1,
+    Done = 2,
+}
+
+copy struct Scan {
+    function: u64,
+    role: u8,
+    finish: bool,
+}
+
+pub fn realtime_row(in low: L, effects: u32) -> bool {
+    let row = low.ctx.types.row(effects);
+    if row.tail != 0 || row.n != 1 {
+        return false;
+    }
+    let effect = low.ctx.types.effect_at(w(row.a));
+    effect.label == 0
+        && effect.n == 0
+        && low.ctx.names.spells(effect.name, in REALTIME_EFFECT.as_bytes())
+}
+
+fn ambient_row(in low: L, effects: u32, role: u8) -> bool {
+    if role == Role::Realtime {
+        return realtime_row(in low, effects);
+    }
+    let row = low.ctx.types.row(effects);
+    if row.tail != 0 || row.n > 1 {
+        return false;
+    }
+    if row.n == 0 {
+        return true;
+    }
+    let effect = low.ctx.types.effect_at(w(row.a));
+    role == Role::FailBody
+        && effect.n == 1
+        && low.ctx.names.spells(effect.name, in FAIL_EFFECT.as_bytes())
+}
+
+pub fn ordered_control(in low: L, row: FnRow) -> bool {
+    let mut edges = ChunkSeq[(u64, u64)]::new();
+    let mut incoming = ChunkSeq::new[u64]();
+    incoming.resize(row.bc, 0);
+    for i in 0..row.bc {
+        let block = low.program.block(add(row.b0, i));
+        let (first, second) = if block.term == Term::Return && block.tn == 1 {
+            (NO_VALUE, NO_VALUE)
+        } else if block.term == Term::Jump && block.tn != 0 {
+            let target = low.program.op(block.ta);
+            if target >= row.bc {
+                return false;
+            }
+            (target, NO_VALUE)
+        } else if block.term == Term::Branch && block.tn == inc(BRANCH_FALSE) {
+            let yes = low.program.op(add(block.ta, BRANCH_TRUE));
+            let no = low.program.op(add(block.ta, BRANCH_FALSE));
+            if yes >= row.bc || no >= row.bc {
+                return false;
+            }
+            (yes, no)
+        } else {
+            return false;
+        };
+        edges.push((first, second));
+        if first != NO_VALUE {
+            let _ = incoming.try_set(first, inc(u64_at(in incoming, first)));
+        }
+        if second != NO_VALUE {
+            let _ = incoming.try_set(second, inc(u64_at(in incoming, second)));
+        }
+    }
+    let mut ready = ChunkSeq::new[u64]();
+    for i in 0..row.bc {
+        if u64_at(in incoming, i) == 0 {
+            ready.push(i);
+        }
+    }
+    for i in 0..row.bc {
+        let (first, second) = match ready.try_get(i) {
+            Option::Some(block) => match edges.try_get(block) {
+                Option::Some(pair) => pair,
+                Option::None => return false,
+            },
+            Option::None => return false,
+        };
+        clear_edge(first, inout incoming, inout ready);
+        clear_edge(second, inout incoming, inout ready);
+    }
+    true
+}
+
+fn clear_edge(target: u64, inout incoming: ChunkSeq[u64], inout ready: ChunkSeq[u64]) {
+    if target != NO_VALUE {
+        let next = wrapping_sub(u64_at(in incoming, target), 1);
+        let _ = incoming.try_set(target, next);
+        if next == 0 {
+            ready.push(target);
+        }
+    }
+}
+
+fn fail_edges(
+    in low: L,
+    inst: InstRow,
+    in graph: CallGraph,
+    inout pending: ChunkSeq[Scan]
+) -> bool {
+    let pool = low.program.op(add(inst.a, HANDLE_POOL));
+    for i in 0..low.ast.hds.len() {
+        let h = low.ast.handler(i);
+        if h.pool != pool {
+            continue;
+        }
+        if h.has_state
+            || h.label != 0
+            || h.op_count != 1
+            || h.arg_ty_count != 1
+            || !low.ctx.names.spells(h.eff_name, in FAIL_EFFECT.as_bytes())
+        {
+            return false;
+        }
+        let (fault, _) = arithmetic_error(in low, n32(low.ast.x(h.arg_ty_start)));
+        if fault != ArithmeticFault::Overflow {
+            return false;
+        }
+        let ret = low.ast.clause(h.return_clause);
+        let clause = low.ast.clause(inc(h.return_clause));
+        if clause.pattern_count != RAISE_ARGUMENT_COUNT
+            || !low.ctx.names.spells(clause.name, in RAISE_OPERATION.as_bytes())
+        {
+            return false;
+        }
+        let body = lifted_function(in low, h.body, in HANDLER_BODY_PREFIX);
+        let normal = lifted_function(in low, ret.body, in HANDLER_CLAUSE_PREFIX);
+        let exceptional = lifted_function(in low, clause.body, in HANDLER_CLAUSE_PREFIX);
+        if body == NO_VALUE || normal == NO_VALUE || exceptional == NO_VALUE {
+            return false;
+        }
+        let resume = low.ast.pt(low.ast.x(inc(clause.pattern_start)));
+        let raised = low.ast.function(exceptional);
+        if resume.kind == Pat::Bind {
+            if raised.param_count == 0 {
+                return false;
+            }
+            let p = low.ast.param(wrapping_sub(add(raised.param_start, raised.param_count), 1));
+            if p.name != n32(resume.a)
+                || low.ctx.types.kind(p.ty) != TyKind::Fn
+                || uses_parameter(in low, raised, p.name, in graph)
+            {
+                return false;
+            }
+        } else if resume.kind != Pat::Wild {
+            return false;
+        }
+        pending.push(Scan { function: body, role: Role::FailBody, finish: false });
+        pending.push(Scan { function: normal, role: Role::Clause, finish: false });
+        pending.push(Scan { function: exceptional, role: Role::Clause, finish: false });
+        return true;
+    }
+    false
+}
+
+pub fn primitive_operator(in low: L, inst: InstRow) -> bool {
+    let symbol = n32(low.program.op(inst.a));
+    if low.ctx.names.spells(symbol, in "-".as_bytes()) {
+        return true;
+    }
+    inst.op == Op::Binary
+        && (lower_operator(in low, symbol) == ADD
+            || low.ctx.names.spells(symbol, in "+".as_bytes())
+            || low.ctx.names.spells(symbol, in "*".as_bytes())
+            || low.ctx.names.spells(symbol, in "/".as_bytes())
+            || low.ctx.names.spells(symbol, in ">".as_bytes())
+            || low.ctx.names.spells(symbol, in "<".as_bytes())
+            || low.ctx.names.spells(symbol, in ">=".as_bytes())
+            || low.ctx.names.spells(symbol, in "<=".as_bytes())
+            || low.ctx.names.spells(symbol, in "==".as_bytes())
+            || low.ctx.names.spells(symbol, in "!=".as_bytes()))
+}
+
+fn realtime_calls(
+    in low: L,
+    row: FnRow,
+    arguments: u64,
+    role: u8,
+    in graph: CallGraph,
+    inout pending: ChunkSeq[Scan]
+) -> bool {
+    for i in 0..row.bc {
+        let block = low.program.block(add(row.b0, i));
+        for j in block.i0..add(block.i0, block.ic) {
+            let inst = low.program.inst(j);
+            if inst.fallible != 0 && role != Role::FailBody {
+                return false;
+            }
+            match inst.op {
+                Op::Const | Op::Unit | Op::Read | Op::Bind | Op::Tuple | Op::Data | Op::Project =>
+                    (),
+                Op::Unary | Op::Binary => if !primitive_operator(in low, inst) {
+                    return false;
+                } else if inst.op == Op::Binary {
+                    let operand = low.program.op(add(inst.a, BINARY_LHS));
+                    match declared_value_type(in low, row, arguments, operand) {
+                        Option::Some(ty) => if text_value_kind(scalar_kind(in low, ty)) {
+                            return false;
+                        },
+                        Option::None => return false,
+                    };
+                },
+                Op::Call => {
+                    let callee = low.ast.fn_index(n32(low.program.op(inst.a)));
+                    pending.push(Scan { function: callee, role: Role::Realtime, finish: false });
+                },
+                Op::Handle =>
+                    if role != Role::Realtime || !fail_edges(in low, inst, in graph, inout pending)
+                {
+                    return false;
+                },
+                _ => return false,
+            };
+        }
+    }
+    true
+}
+
+// Walk the ordinary, handled and exceptional call edges. The explicit
+// postorder stack keeps even a large acyclic source graph off the compiler stack.
+pub fn bounded_realtime(in low: L, f: FnR, in graph: CallGraph) -> bool {
+    let mut seen = ChunkSeq::new[u8]();
+    seen.resize(low.ast.fns.len(), Visit::New);
+    let mut pending = ChunkSeq::new[Scan]();
+    pending.push(Scan { function: low.ast.fn_index(f.name), role: Role::Realtime, finish: false });
+    while let Option::Some(item) = pending.pop() {
+        let index = item.function;
+        if index >= low.ast.fns.len() {
+            return false;
+        }
+        if item.finish {
+            let _ = seen.try_set(index, Visit::Done);
+            continue;
+        }
+        let target = low.ast.function(index);
+        if !ambient_row(in low, target.effects, item.role) {
+            return false;
+        }
+        match seen.try_get(index) {
+            Option::Some(Visit::Active) => return false,
+            Option::Some(Visit::Done) => continue,
+            _ => {},
+        };
+        let number = u32_at(in graph.rows, w(target.name));
+        if number == 0 {
+            return false;
+        }
+        let row = low.program.function(wrapping_sub(w(number), 1));
+        if row.bc == 0 || !ordered_control(in low, row) {
+            return false;
+        }
+        let _ = seen.try_set(index, Visit::Active);
+        pending.push(Scan { function: index, role: item.role, finish: true });
+        if !realtime_calls(in low, row, target.param_count, item.role, in graph, inout pending) {
+            return false;
+        }
+    }
+    true
+}

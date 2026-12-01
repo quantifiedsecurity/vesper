@@ -52,10 +52,8 @@ use cranelift_codegen::ir::{self, InstBuilder, InstructionData, Opcode, types};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
 use cranelift_module::{FuncId, Linkage, Module};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use vesper_fiber_abi::{
-    abi::{OP_READ, OP_YIELD, ResumeKind, exit, offsets},
-    clif,
-};
+use vesper_cranelift_sys::fiber_codegen as clif;
+use vesper_fiber_abi::abi::{OP_READ, OP_YIELD, ResumeKind, exit, offsets};
 
 /// Largest read buffer, matching the scheduler adapter's limit.
 pub const MAX_READ: u32 = 4096;

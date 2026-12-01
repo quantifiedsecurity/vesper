@@ -5,7 +5,7 @@ use cranelift_codegen::{
 };
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
 use cranelift_module::Module;
-use vesper_native_link::module::Jit;
+use vesper_cranelift_sys::host_jit::Jit;
 
 const MACHINE_CONSTANT: u64 = 0;
 const MACHINE_TRUNCATE: u64 = 15;

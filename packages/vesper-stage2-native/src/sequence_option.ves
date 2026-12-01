@@ -1,0 +1,145 @@
+//! Packed native Option[u64] results from total sequence access.
+use @vesper/check-data::util::{add, w};
+use @vesper/hybrid-native-backend::scalar::{CONSTANT, NO_VALUE, SELECT};
+use @vesper/place-ir::{InstRow};
+use @vesper/place-ir-lower::lower::{L};
+use self::abi::{
+    ENUM_TAG_CELLS, ScalarKind, enum_cells, instantiated_field_type, product_adt, scalar_kind
+};
+use self::native::{Function};
+use self::sequence::{SequenceOp, sequence_op};
+use self::borrowed_access::{text_option};
+use self::sequence_wide::{wide_access};
+
+const OPTION_NAME: Str = "Option";
+const NONE_NAME: Str = "None";
+const SOME_NAME: Str = "Some";
+pub const OPTION_VARIANTS: u32 = 2;
+const PAYLOAD_CELLS: u64 = 1;
+
+pub fn sequence_option(in low: L, inst: InstRow) -> bool {
+    if let Option::Some(access) = wide_access(in low, inst) {
+        return access.total && !access.write;
+    }
+    let op = sequence_op(in low, inst);
+    op == Option::Some(SequenceOp::Pop)
+        || op == Option::Some(SequenceOp::TryGet)
+        || text_option(in low, inst)
+}
+
+pub copy struct OptionTags {
+    present: u64,
+    absent: u64,
+}
+
+pub fn word_row_tags(in low: L, ty: u32) -> Option[OptionTags] {
+    let adt = product_adt(in low, ty);
+    if !adt.is_enum
+        || adt.vn != OPTION_VARIANTS
+        || !low.ctx.names.spells(adt.name, in OPTION_NAME.as_bytes())
+    {
+        return Option::None;
+    }
+    let element = low.ctx.types.arg(ty, 0);
+    if scalar_kind(in low, element) != ScalarKind::WordSequence {
+        return Option::None;
+    }
+    option_variants(in low, ty, element)
+}
+
+fn option_words(in low: L, ty: u32, element: u32, cells: u64) -> Option[OptionTags] {
+    if enum_cells(in low, ty) != add(ENUM_TAG_CELLS, cells) {
+        return Option::None;
+    }
+    option_variants(in low, ty, element)
+}
+
+fn option_variants(in low: L, ty: u32, element: u32) -> Option[OptionTags] {
+    let adt = product_adt(in low, ty);
+    if !adt.is_enum
+        || adt.vn != OPTION_VARIANTS
+        || !low.ctx.names.spells(adt.name, in OPTION_NAME.as_bytes())
+    {
+        return Option::None;
+    }
+    let mut tags = OptionTags { present: NO_VALUE, absent: NO_VALUE };
+    for i in 0..w(adt.vn) {
+        let variant = low.ctx.world.variant(add(w(adt.va), i));
+        if variant.fc == 0 && low.ctx.names.spells(variant.name, in NONE_NAME.as_bytes()) {
+            tags.absent = i;
+        } else if w(variant.fc) == PAYLOAD_CELLS
+            && low.ctx.names.spells(variant.name, in SOME_NAME.as_bytes())
+        {
+            let field = low.ctx.world.field(w(variant.fa));
+            let field_ty = instantiated_field_type(in low, ty, field.ty);
+            if field_ty != element {
+                return Option::None;
+            }
+            tags.present = i;
+        } else {
+            return Option::None;
+        }
+    }
+    if tags.present == NO_VALUE || tags.absent == NO_VALUE {
+        return Option::None;
+    }
+    Option::Some(tags)
+}
+
+impl Function {
+    pub fn define_word_option(
+        inout self,
+        in low: L,
+        inst: InstRow,
+        block: u64,
+        present: u64,
+        value: u64
+    ) -> bool {
+        let element = low.ctx.types.arg(inst.ty, 0);
+        if scalar_kind(in low, element) != ScalarKind::U64 {
+            return false;
+        }
+        let tags = match option_words(in low, inst.ty, element, PAYLOAD_CELLS) {
+            Option::Some(tags) => tags,
+            Option::None => return false,
+        };
+        let product = match self.product(add(self.arguments, w(inst.dest))) {
+            Option::Some(product) => product,
+            Option::None => return false,
+        };
+        let some = self.record(CONSTANT, tags.present, 0, 0);
+        let none = self.record(CONSTANT, tags.absent, 0, 0);
+        let tag = self.record(SELECT, present, some, none);
+        let zero = self.record(CONSTANT, 0, 0, 0);
+        let payload = self.record(SELECT, present, value, zero);
+        self.define(product.first_child, block, tag)
+            && self.define(add(product.first_child, ENUM_TAG_CELLS), block, payload)
+    }
+
+    pub fn define_sequence_option_tag(
+        inout self,
+        in low: L,
+        inst: InstRow,
+        block: u64,
+        present: u64,
+        element: u32,
+        cells: u64
+    ) -> u64 {
+        let tags = match option_words(in low, inst.ty, element, cells) {
+            Option::Some(tags) => tags,
+            Option::None => return NO_VALUE,
+        };
+        let product = match self.product(add(self.arguments, w(inst.dest))) {
+            Option::Some(product) => product,
+            Option::None => return NO_VALUE,
+        };
+        let some = self.record(CONSTANT, tags.present, 0, 0);
+        let none = self.record(CONSTANT, tags.absent, 0, 0);
+        let tag = self.record(SELECT, present, some, none);
+        if self.define(product.first_child, block, tag) {
+            product.first_child
+        } else {
+            NO_VALUE
+        }
+    }
+}

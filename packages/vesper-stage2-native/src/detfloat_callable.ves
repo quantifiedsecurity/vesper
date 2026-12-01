@@ -1,0 +1,317 @@
+//! Compile-time-only DetFloat literals. No executable pointer escapes.
+use @vesper/check-data::types::{TyKind, TyMode, TyPass};
+use @vesper/check-data::util::{add, inc, n32, u32_at, w};
+use @vesper/hybrid-native-backend::scalar::{NO_VALUE};
+use @vesper/place-ir::{FnRow, InstRow, Op, Pat, Term};
+use @vesper/place-ir-lower::ast::{FnR, X_CLOSURE};
+use @vesper/place-ir-lower::lower::{L};
+use @vesper/stage2::typecheck::{CLOSURE_EFFECTS};
+use self::abi::{abi_width, is_float, scalar_kind};
+use self::call_abi::{CallArguments};
+use self::call_graph::{
+    ARGUMENT_VALUE, CallGraph, PLAIN_READ_WORDS, READ_PATH, call_argument, call_arity,
+    function_item_shape, lifted_function
+};
+use self::closure::{ALIAS_WORDS, CLOSURE_ALIAS_COUNT, CLOSURE_FIRST_ALIAS, CLOSURE_PREFIX};
+use self::detfloat::{exact_detfloat};
+use self::native::{BIND_NAME, BIND_PATTERN, Function, READ_PASS, read_source};
+
+const APPLICATION_ARGUMENTS: u64 = 2;
+const CALLBACK_ARGUMENT: u64 = 0;
+const VALUE_ARGUMENT: u64 = 1;
+
+fn thin_arrow(in low: L, ty: u32) -> bool {
+    let node = low.ctx.types.node(ty);
+    node.kind == TyKind::Fn
+        && (node.mode == TyMode::Copy || node.mode == TyMode::Affine)
+        && node.n == 1
+        && node.r == low.ctx.types.arg(ty, 0)
+        && is_float(scalar_kind(in low, node.r))
+        && low.ctx.types.param_pass(ty, 0) != TyPass::Inout
+        && exact_detfloat(in low, node.r2)
+}
+
+fn target_matches(in low: L, f: FnR, ty: u32) -> bool {
+    f.has_body
+        && f.generic_count == 0
+        && f.ext_count == 0
+        && exact_detfloat(in low, f.effects)
+        && thin_arrow(in low, ty)
+        && function_item_shape(in low, f, ty)
+}
+
+fn closure_target(in low: L, inst: InstRow, inherited: bool) -> u64 {
+    if !thin_arrow(in low, inst.ty) {
+        return NO_VALUE;
+    }
+    let aliases = low.program.op(add(inst.a, CLOSURE_ALIAS_COUNT));
+    let moves = add(CLOSURE_FIRST_ALIAS, wrapping_mul(aliases, ALIAS_WORDS));
+    if inst.n != inc(moves) || low.program.op(add(inst.a, moves)) != 0 {
+        return NO_VALUE;
+    }
+    let pool = low.program.op(inst.a);
+    for i in 0..low.ast.exs.len() {
+        let e = low.ast.ex(i);
+        if e.kind != X_CLOSURE || e.a != pool {
+            continue;
+        }
+        let effects = n32(low.ast.x(add(e.x, CLOSURE_EFFECTS)));
+        if !exact_detfloat(in low, effects) && !(inherited && effects == low.ctx.types.empty_row) {
+            return NO_VALUE;
+        }
+        let index = lifted_function(in low, e.c, in CLOSURE_PREFIX);
+        if index < low.ast.fns.len() {
+            let f = low.ast.function(index);
+            if f.param_count == e.n && target_matches(in low, f, inst.ty) {
+                return index;
+            }
+        }
+        return NO_VALUE;
+    }
+    NO_VALUE
+}
+
+fn read_is_plain(in low: L, inst: InstRow) -> bool {
+    inst.op == Op::Read
+        && inst.n == PLAIN_READ_WORDS
+        && low.program.op(add(inst.a, READ_PASS)) != TyPass::Inout
+        && low.program.path(low.program.op(add(inst.a, READ_PATH))).n == 0
+}
+
+// An ordinary application wrapper contains only two parameter reads and
+// returns their single indirect call. Under this proof the callback is never
+// stored, returned, mutated, or passed onward.
+fn forwards_single_call(in low: L, f: FnR, in graph: CallGraph) -> bool {
+    if !f.has_body
+        || f.ext_count != 0
+        || f.generic_count != 0
+        || f.param_count != APPLICATION_ARGUMENTS
+        || !exact_detfloat(in low, f.effects)
+    {
+        return false;
+    }
+    let callback = low.ast.param(add(f.param_start, CALLBACK_ARGUMENT));
+    let input = low.ast.param(add(f.param_start, VALUE_ARGUMENT));
+    if callback.pass != TyPass::Sink
+        || input.pass == TyPass::Inout
+        || input.ty != f.result
+        || !thin_arrow(in low, callback.ty)
+        || low.ctx.types.node(callback.ty).r != f.result
+    {
+        return false;
+    }
+    let number = u32_at(in graph.rows, w(f.name));
+    if number == 0 {
+        return false;
+    }
+    let row = low.program.function(wrapping_sub(w(number), 1));
+    let block = low.program.block(row.b0);
+    if row.bc != 1 || block.term != Term::Return || block.tn != 1 {
+        return false;
+    }
+    let mut read_callback = NO_VALUE;
+    let mut read_input = NO_VALUE;
+    let mut result = NO_VALUE;
+    for i in block.i0..add(block.i0, block.ic) {
+        let inst = low.program.inst(i);
+        if inst.fallible != 0 || result != NO_VALUE {
+            return false;
+        }
+        if read_is_plain(in low, inst) {
+            let name = n32(low.program.op(inst.a));
+            if name == callback.name && read_callback == NO_VALUE {
+                read_callback = w(inst.dest);
+            } else if name == input.name && read_input == NO_VALUE {
+                read_input = w(inst.dest);
+            } else {
+                return false;
+            }
+        } else if inst.op == Op::Indirect
+            && call_arity(in low, inst) == 1
+            && read_callback != NO_VALUE
+            && read_input != NO_VALUE
+            && low.program.op(inst.a) == read_callback
+            && inst.ty == f.result
+        {
+            let arg = call_argument(inst.a, 0);
+            if low.program.op(arg) == TyPass::Inout
+                || low.program.op(add(arg, ARGUMENT_VALUE)) != read_input
+            {
+                return false;
+            }
+            result = w(inst.dest);
+        } else {
+            return false;
+        }
+    }
+    result != NO_VALUE && low.program.op(block.ta) == result
+}
+
+fn passed_to_application(in low: L, row: FnRow, value: u32) -> bool {
+    let block = low.program.block(row.b0);
+    for i in block.i0..add(block.i0, block.ic) {
+        let inst = low.program.inst(i);
+        if inst.op == Op::Indirect && low.program.op(inst.a) == w(value) {
+            return true;
+        }
+        if inst.op == Op::Call && call_arity(in low, inst) == APPLICATION_ARGUMENTS {
+            let at = call_argument(inst.a, CALLBACK_ARGUMENT);
+            if low.program.op(add(at, ARGUMENT_VALUE)) == w(value) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+pub struct LiteralCallables {
+    targets: ChunkSeq[u64]
+}
+
+impl LiteralCallables {
+    pub fn new() -> LiteralCallables {
+        LiteralCallables { targets: ChunkSeq::new[u64]() }
+    }
+
+    fn remember(inout self, dest: u64, target: u64) -> Option[bool] {
+        if dest >= self.targets.len() {
+            self.targets.resize(inc(dest), NO_VALUE);
+        }
+        Option::Some(self.targets.try_set(dest, target))
+    }
+
+    pub fn replace(
+        inout self,
+        in low: L,
+        f: FnR,
+        row: FnRow,
+        inst: InstRow,
+        block: u64,
+        inout m: Function,
+        inout graph: CallGraph
+    ) -> Option[bool] {
+        if !m.canonical_nans
+            || row.bc != 1
+            || m.handler.is_some()
+            || m.operation.is_some()
+            || m.selector.is_some()
+        {
+            return Option::None;
+        }
+        let dest = add(m.arguments, w(inst.dest));
+        if inst.op == Op::Closure && (m.detfloat || passed_to_application(in low, row, inst.dest)) {
+            let target = closure_target(in low, inst, m.detfloat);
+            if target != NO_VALUE {
+                return self.remember(dest, target);
+            }
+        }
+        if read_is_plain(in low, inst) && thin_arrow(in low, inst.ty) {
+            let name = n32(low.program.op(inst.a));
+            let source = read_source(in low, f, inst.a, in m);
+            let target = if source == NO_VALUE {
+                if passed_to_application(in low, row, inst.dest) {
+                    low.ast.fn_index(name)
+                } else {
+                    NO_VALUE
+                }
+            } else if m.mutable_offset(name) == NO_VALUE && !m.is_inout(source) {
+                self.targets.try_get(source).unwrap_or(NO_VALUE)
+            } else {
+                NO_VALUE
+            };
+            if target < low.ast.fns.len()
+                && target_matches(in low, low.ast.function(target), inst.ty)
+            {
+                return self.remember(dest, target);
+            }
+        }
+        if self.targets.len() == 0 {
+            return Option::None;
+        }
+        let at = inst.a;
+        let count = call_arity(in low, inst);
+        if inst.op == Op::Indirect && count == 1 {
+            let target = self.targets
+                .try_get(add(m.arguments, low.program.op(at)))
+                .unwrap_or(NO_VALUE);
+            if target != NO_VALUE {
+                return Option::Some(emit_call(
+                    in low,
+                    target,
+                    inst,
+                    call_argument(at, 0),
+                    block,
+                    inout m,
+                    inout graph
+                ));
+            }
+        }
+        if inst.op == Op::Call && count == APPLICATION_ARGUMENTS {
+            let arg = call_argument(at, CALLBACK_ARGUMENT);
+            let source = add(m.arguments, low.program.op(add(arg, ARGUMENT_VALUE)));
+            let target = self.targets.try_get(source).unwrap_or(NO_VALUE);
+            if target != NO_VALUE {
+                let callee = low.ast.fn_index(n32(low.program.op(at)));
+                if callee >= low.ast.fns.len() {
+                    return Option::Some(false);
+                }
+                let wrapper = low.ast.function(callee);
+                let callback = low.ast.param(add(wrapper.param_start, CALLBACK_ARGUMENT));
+                return Option::Some(
+                    low.program.op(arg) != TyPass::Inout
+                        && forwards_single_call(in low, wrapper, in graph)
+                        && target_matches(in low, low.ast.function(target), callback.ty)
+                        && emit_call(
+                            in low,
+                            target,
+                            inst,
+                            call_argument(at, VALUE_ARGUMENT),
+                            block,
+                            inout m,
+                            inout graph
+                        )
+                );
+            }
+        }
+        if inst.op == Op::Bind {
+            let source = add(m.arguments, low.program.op(at));
+            if self.targets.try_get(source).unwrap_or(NO_VALUE) != NO_VALUE {
+                let pattern = low.program.op(add(at, BIND_PATTERN));
+                let name = n32(low.program.op(add(at, BIND_NAME)));
+                return Option::Some(pattern == Pat::Bind && m.mutable_offset(name) == NO_VALUE);
+            }
+        }
+        Option::None
+    }
+}
+
+fn emit_call(
+    in low: L,
+    target: u64,
+    inst: InstRow,
+    arg: u64,
+    block: u64,
+    inout m: Function,
+    inout graph: CallGraph
+) -> bool {
+    let body = low.ast.function(target);
+    let kind = scalar_kind(in low, inst.ty);
+    let input = add(m.arguments, low.program.op(add(arg, ARGUMENT_VALUE)));
+    if inst.fallible != 0
+        || body.result != inst.ty
+        || !is_float(kind)
+        || m.value_kind(input) != kind
+        || low.program.op(arg) == TyPass::Inout
+    {
+        return false;
+    }
+    let value = m.read(input, block);
+    let symbol = graph.discover(target);
+    if value == NO_VALUE || symbol == NO_VALUE {
+        return false;
+    }
+    let mut args = CallArguments::new();
+    args.push(value, abi_width(kind), inout m);
+    let result = args.call(symbol, kind, false, inout m);
+    result != NO_VALUE && m.define(add(m.arguments, w(inst.dest)), block, result)
+}

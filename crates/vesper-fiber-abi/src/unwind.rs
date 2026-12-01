@@ -8,11 +8,8 @@
 //! and the caller's callee-saved registers and return address from the
 //! stack bytes.
 //!
-//! * CFI comes from a [`CfiTable`]: `.eh_frame` bytes built from Cranelift's
-//!   per-function unwind information at JIT time (the System V kind on every
-//!   host, Windows included, since Cranelift emits it for any calling
-//!   convention of the target architecture), with each function's address
-//!   range and name.
+//! * CFI comes from a [`CfiTable`]: `.eh_frame` bytes with each function's
+//!   address range and name.
 //! * Memory comes from a [`StackImage`] (a live parked fiber's or one decoded
 //!   from a [`crate::FiberImage`]); reading outside it stops the walk with
 //!   a typed reason instead of touching memory.
@@ -31,10 +28,6 @@
 //! reported for frame 0 from the switch frame but not unwound further.
 use crate::image::{FrameAbi, RegisterFrame, StackImage};
 use crate::switch::SWITCH_FRAME_BYTES;
-#[cfg(feature = "codegen")]
-use cranelift_codegen::isa::TargetIsa;
-#[cfg(feature = "codegen")]
-use cranelift_codegen::isa::unwind::UnwindInfo;
 use gimli::{BaseAddresses, CfaRule, EhFrame, LittleEndian, Register, RegisterRule, UnwindSection};
 use std::fmt;
 
@@ -82,48 +75,26 @@ impl fmt::Display for CfiError {
 impl std::error::Error for CfiError {}
 
 impl CfiTable {
-    /// Build `.eh_frame` for functions at their final addresses.
-    /// `functions` are `(name, start, len, unwind)`, the unwind information
-    /// from `CompiledCode::create_unwind_info_of_kind(isa, SystemV)`.
-    #[cfg(feature = "codegen")]
-    pub fn build(
-        isa: &dyn TargetIsa,
-        functions: &[(String, u64, u64, UnwindInfo)],
+    /// Load `.eh_frame` with absolute FDE addresses and validate that the
+    /// named function ranges are nonempty, representable and disjoint.
+    pub fn from_eh_frame(
+        eh_frame: Vec<u8>,
+        mut functions: Vec<CfiFunction>,
     ) -> Result<Self, CfiError> {
-        let cie = isa.create_systemv_cie().ok_or(CfiError::NoCie)?;
-        let mut table = gimli::write::FrameTable::default();
-        let cie = table.add_cie(cie);
-        let mut ranges = vec![];
-        for (name, start, len, info) in functions {
-            let UnwindInfo::SystemV(info) = info else {
-                return Err(CfiError::NotSystemV(name.clone()));
-            };
-            if *len == 0 || start.checked_add(*len).is_none() {
-                return Err(CfiError::BadRange(name.clone()));
+        for f in &functions {
+            if f.len == 0 || f.start.checked_add(f.len).is_none() {
+                return Err(CfiError::BadRange(f.name.clone()));
             }
-            table.add_fde(cie, info.to_fde(gimli::write::Address::Constant(*start)));
-            ranges.push(CfiFunction {
-                name: name.clone(),
-                start: *start,
-                len: *len,
-            });
         }
-        ranges.sort_by_key(|f| f.start);
-        for w in ranges.windows(2) {
+        functions.sort_by_key(|f| f.start);
+        for w in functions.windows(2) {
             if w[0].start + w[0].len > w[1].start {
                 return Err(CfiError::BadRange(w[1].name.clone()));
             }
         }
-        let mut eh = gimli::write::EhFrame(gimli::write::EndianVec::new(LittleEndian));
-        table
-            .write_eh_frame(&mut eh)
-            .map_err(|e| CfiError::Write(e.to_string()))?;
-        // A zero terminator, as a linker would append.
-        let mut eh_frame = eh.0.into_vec();
-        eh_frame.extend_from_slice(&[0; 4]);
         Ok(Self {
             eh_frame,
-            functions: ranges,
+            functions,
         })
     }
     /// The raw `.eh_frame` bytes (absolute FDE addresses).

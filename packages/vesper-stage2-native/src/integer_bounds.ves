@@ -1,6 +1,41 @@
 //! Width-aware bounds for checked native integer arithmetic.
-use @vesper/hybrid-native-backend::scalar::{ADD, SUB, MUL};
+use @vesper/place-ir-lower::lower::{L};
+use self::abi::{ScalarKind, abi_width, is_signed, is_integer};
+use @vesper/check-data::util::{add};
+use @vesper/place-ir::{Lit};
+use @vesper/hybrid-native-backend::scalar::{
+    ADD, SUB, MUL, AND, OR, XOR, NO_VALUE, EQUAL, NOT_EQUAL, SIGNED_LESS, SIGNED_LESS_EQUAL,
+    SIGNED_GREATER, SIGNED_GREATER_EQUAL, UNSIGNED_LESS, UNSIGNED_LESS_EQUAL, UNSIGNED_GREATER,
+    UNSIGNED_GREATER_EQUAL
+};
 use @vesper/hybrid-native-backend::x86_64::{ALL_REGISTER_BITS, QWORD_BITS};
+
+pub const LITERAL_LOW: u64 = 1;
+pub const LITERAL_HIGH: u64 = 2;
+
+pub fn literal_bits(in low: L, at: u64, kind: u8) -> Option[u64] {
+    let literal = low.program.op(at);
+    let bits = low.program.op(add(at, LITERAL_LOW));
+    let high = low.program.op(add(at, LITERAL_HIGH));
+    if kind == ScalarKind::Bool && literal == Lit::Bool && bits <= 1 && high == 0 {
+        return Option::Some(bits);
+    }
+    if !is_integer(kind) || literal != Lit::Int {
+        return Option::None;
+    }
+    let width = abi_width(kind);
+    let mask = low_bits_mask(width);
+    let upper_mask = mask ^ ALL_REGISTER_BITS;
+    let fill = if is_signed(kind) && (bits & sign_bit(width)) != 0 {
+        ALL_REGISTER_BITS
+    } else {
+        0
+    };
+    if high != fill || (bits & upper_mask) != (fill & upper_mask) {
+        return Option::None;
+    }
+    Option::Some(bits & mask)
+}
 
 pub fn low_bits_mask(width: u64) -> u64 {
     wrapping_shr_u64(ALL_REGISTER_BITS, wrapping_u32(wrapping_sub(QWORD_BITS, width)))
@@ -147,5 +182,105 @@ pub fn conversion_fits(bits: u64, signed: bool, from: u64, target_signed: bool, 
             low_bits_mask(to)
         };
         bits <= max
+    }
+}
+
+pub fn constant_division(
+    remainder: bool,
+    signed: bool,
+    width: u64,
+    lhs: u64,
+    rhs: u64
+) -> Option[u64] {
+    let mask = low_bits_mask(width);
+    let sign = sign_bit(width);
+    if !remainder && signed && lhs == sign && rhs == mask {
+        return Option::None;
+    }
+    let left_negative = signed && (lhs & sign) != 0;
+    let right_negative = signed && (rhs & sign) != 0;
+    // Unsigned magnitudes also represent the magnitude of a signed minimum.
+    let a = if left_negative {
+        wrapping_sub(0, lhs) & mask
+    } else {
+        lhs
+    };
+    let b = if right_negative {
+        wrapping_sub(0, rhs) & mask
+    } else {
+        rhs
+    };
+    if b == 0 {
+        return Option::None;
+    }
+    let magnitude = if remainder { a % b } else { a / b };
+    let negative = if remainder {
+        left_negative
+    } else {
+        left_negative != right_negative
+    };
+    Option::Some(
+        if negative {
+            wrapping_sub(0, magnitude) & mask
+        } else {
+            magnitude
+        }
+    )
+}
+
+pub fn lower_operator(in low: L, symbol: u32) -> u64 {
+    if low.ctx.names.spells(symbol, in "wrapping_add".as_bytes()) {
+        ADD
+    } else if low.ctx.names.spells(symbol, in "wrapping_sub".as_bytes()) {
+        SUB
+    } else if low.ctx.names.spells(symbol, in "wrapping_mul".as_bytes()) {
+        MUL
+    } else if low.ctx.names.spells(symbol, in "&".as_bytes())
+        || low.ctx.names.spells(symbol, in "bit_and".as_bytes())
+    {
+        AND
+    } else if low.ctx.names.spells(symbol, in "|".as_bytes())
+        || low.ctx.names.spells(symbol, in "bit_or".as_bytes())
+    {
+        OR
+    } else if low.ctx.names.spells(symbol, in "^".as_bytes())
+        || low.ctx.names.spells(symbol, in "bit_xor".as_bytes())
+    {
+        XOR
+    } else {
+        NO_VALUE
+    }
+}
+
+pub fn integer_comparison(in low: L, symbol: u32, kind: u8) -> u64 {
+    let signed = is_signed(kind);
+    if low.ctx.names.spells(symbol, in "==".as_bytes()) {
+        EQUAL
+    } else if low.ctx.names.spells(symbol, in "!=".as_bytes()) {
+        NOT_EQUAL
+    } else if !is_integer(kind) {
+        NO_VALUE
+    } else if low.ctx.names.spells(symbol, in "<".as_bytes()) {
+        if signed { SIGNED_LESS } else { UNSIGNED_LESS }
+    } else if low.ctx.names.spells(symbol, in "<=".as_bytes()) {
+        if signed {
+            SIGNED_LESS_EQUAL
+        } else {
+            UNSIGNED_LESS_EQUAL
+        }
+    } else if low.ctx.names.spells(symbol, in ">".as_bytes()) {
+        if signed {
+            SIGNED_GREATER
+        } else {
+            UNSIGNED_GREATER
+        }
+    } else if low.ctx.names.spells(symbol, in ">=".as_bytes()) {
+        if signed {
+            SIGNED_GREATER_EQUAL
+        } else {
+            UNSIGNED_GREATER_EQUAL
+        }
+    } else {
+        NO_VALUE
     }
 }

@@ -1,0 +1,61 @@
+"""Qualify the native paths that can run independently of Cranelift."""
+
+load("./lib/process.axl", "capture", "check", "scratch_dir")
+load("./lib/stage2_seed.axl", "SEED", "fetch_seed")
+load("./hosted-sequence.axl", "hosted_sequence_env")
+
+_NATIVE_LINK = "vesper-native-link"
+_FIBER_ABI = "vesper-fiber-abi"
+_SIMD_PACKAGE = "crates/vesper-simd/modules/native"
+_SIMD_COMPONENT = "simd-native.wasm"
+_STAGE2_GATE = "vesper-stage2-gate"
+_NATIVE_OBJECT_TEST = "stage2_native_objects"
+_HOSTED_SEQUENCE_TEST = "hosted_sequence_runtime_objects"
+_SIMD_ACCEPTANCE = ["test-simd-x86-64", "test-simd-aarch64"]
+
+def _require_independent_crate(ctx: TaskContext, root: str, package: str):
+    tree = capture(ctx, "cargo", [
+        "tree", "--locked", "-p", package, "--edges", "normal,build", "--prefix", "none",
+    ], root)
+    found = {}
+    for line in tree.splitlines():
+        fields = line.split()
+        if fields and (fields[0].startswith("cranelift-") or fields[0] in ["vesper-cranelift-sys", "wasmtime-internal-cranelift"]):
+            found[fields[0]] = True
+    if found:
+        ctx.std.process.exit(1, "%s depends on %s" % (package, ", ".join(sorted(found))))
+
+def _qualify(ctx: TaskContext) -> int:
+    if ctx.std.env.os() != "linux" or ctx.std.env.arch() != "x86_64":
+        ctx.std.process.exit(2, "Native replacement qualification requires Linux x86-64")
+    root = ctx.std.env.aspect_root_dir()
+    aspect = ctx.std.env.current_exe()
+    fetch_seed(ctx, root)
+    for package in [_NATIVE_LINK, _FIBER_ABI]:
+        _require_independent_crate(ctx, root, package)
+    check(ctx, "cargo", ["test", "--locked", "-p", _NATIVE_LINK], root)
+    fixed_point = ["test", "--locked", "-p", _STAGE2_GATE, "--test", "fixed_point"]
+    registered = capture(ctx, "cargo", fixed_point + ["--", "--list"], root)
+    for test in [_HOSTED_SEQUENCE_TEST, _NATIVE_OBJECT_TEST]:
+        if test + ": test" not in registered.splitlines():
+            ctx.std.process.exit(1, "Missing standalone Stage 2 qualification test: " + test)
+    storage_env = hosted_sequence_env(ctx, root)
+    check(ctx, "cargo", fixed_point + [
+        _HOSTED_SEQUENCE_TEST, "--", "--exact", "--ignored", "--nocapture",
+    ], root, storage_env)
+    check(ctx, "cargo", fixed_point + [
+        _NATIVE_OBJECT_TEST, "--", "--exact", "--nocapture",
+    ], root, storage_env)
+
+    component = scratch_dir(ctx, "vesper-cranelift-replacements-") + "/" + _SIMD_COMPONENT
+    check(ctx, aspect, ["bootstrap", "stage2", "--", "run", SEED, _SIMD_PACKAGE, component], root)
+    for acceptance in _SIMD_ACCEPTANCE:
+        check(ctx, aspect, ["acceptance", acceptance, "--", "--native-component", component], root)
+    return 0
+
+qualify_cranelift_replacements = task(
+    kind = "qualify-cranelift-replacements",
+    group = ["ci"],
+    summary = "Check native runtime dependencies, standalone Stage 2 objects and SIMD",
+    implementation = _qualify,
+)

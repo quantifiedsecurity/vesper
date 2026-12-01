@@ -1,7 +1,13 @@
-"""Compare the emitted AArch64 scanner to a scalar byte oracle."""
+"""Execute emitted Baseline128 scanners against scalar byte oracles."""
 
 load("./lib/bazel_exec.axl", "run_target")
-load("./lib/process.axl", "check", "scratch_dir")
+load("./lib/process.axl", "check", "root_path", "scratch_dir")
+
+_NATIVE_COMPONENT_OPTION = "--native-component"
+_AARCH64_TARGET = "aarch64-unknown-linux-gnu"
+_AARCH64_OBJECT = "aarch64.o"
+_X86_64_TARGET = "x86_64-unknown-linux-gnu"
+_X86_64_OBJECT = "x86_64.o"
 
 _START = """.text
 .global _start
@@ -80,19 +86,39 @@ def _fixtures(ctx: TaskContext, artifacts: str):
                     cases.extend([(field >> shift) & 255 for shift in range(0, 64, 8)])
     _write_bytes(ctx, artifacts + "/cases.bin", cases)
 
-def _simd(ctx: TaskContext) -> int:
+def _emit_native(ctx: TaskContext, artifacts: str, component: str, target: str, object_name: str):
+    root = ctx.std.env.aspect_root_dir()
+    cwd = ctx.std.env.current_dir()
+    wasmtime = ctx.std.env.var("WASMTIME_BIN") or "wasmtime"
+    if "/" in wasmtime:
+        wasmtime = root_path(cwd, wasmtime)
+    check(ctx, wasmtime, [
+        "run", "--dir", artifacts + "::.", "--argv0", "simd-native",
+        root_path(cwd, component), target, object_name,
+    ], root)
+    object = ctx.std.fs.try_metadata(artifacts + "/" + object_name)
+    if object == None or not object.is_file or object.size == 0:
+        ctx.std.process.exit(1, "SIMD emitter produced no " + object_name)
+
+def _simd_aarch64(ctx: TaskContext) -> int:
     root = ctx.std.env.aspect_root_dir()
     artifacts = scratch_dir(ctx, "vesper-simd-aarch64-")
     assembler = ctx.std.env.var("AARCH64_AS") or "aarch64-linux-gnu-as"
     linker = ctx.std.env.var("AARCH64_LD") or "aarch64-linux-gnu-ld"
     emulator = ctx.std.env.var("QEMU_AARCH64") or "qemu-aarch64"
 
-    run_target(ctx, root, "//crates/vesper-simd:example/emit_objects", [artifacts])
+    options = ctx.args.tool_args
+    if not options:
+        run_target(ctx, root, "//crates/vesper-simd:example/emit_objects", [artifacts])
+    elif len(options) == 2 and options[0] == _NATIVE_COMPONENT_OPTION:
+        _emit_native(ctx, artifacts, options[1], _AARCH64_TARGET, _AARCH64_OBJECT)
+    else:
+        ctx.std.process.exit(2, "usage: aspect acceptance test-simd-aarch64 -- [--native-component <wasm>]")
     _fixtures(ctx, artifacts)
     ctx.std.fs.write(artifacts + "/start.s", _START)
     check(ctx, assembler, ["start.s", "-o", "start.o"], artifacts)
     scanner = artifacts + "/scanner"
-    check(ctx, linker, ["-z", "noexecstack", artifacts + "/start.o", artifacts + "/aarch64.o", "-o", scanner], root)
+    check(ctx, linker, ["-z", "noexecstack", artifacts + "/start.o", artifacts + "/" + _AARCH64_OBJECT, "-o", scanner], root)
     check(ctx, emulator, [scanner], root)
     ctx.std.io.stdout.write("AArch64 SIMD scanner: 9600 scalar-reference comparisons passed\n")
     return 0
@@ -101,5 +127,29 @@ test_simd_aarch64 = task(
     kind = "test-simd-aarch64",
     group = ["acceptance"],
     summary = "Check the emitted SIMD scanner against scalar results under AArch64 emulation",
-    implementation = _simd,
+    args = {"tool_args": args.trailing_var_args(description = "Optional --native-component <wasm> scanner emitter.")},
+    implementation = _simd_aarch64,
+)
+
+def _simd_x86_64(ctx: TaskContext) -> int:
+    options = ctx.args.tool_args
+    if len(options) != 2 or options[0] != _NATIVE_COMPONENT_OPTION:
+        ctx.std.process.exit(2, "usage: aspect acceptance test-simd-x86-64 -- --native-component <wasm>")
+    root = ctx.std.env.aspect_root_dir()
+    artifacts = scratch_dir(ctx, "vesper-simd-x86-64-")
+    _emit_native(ctx, artifacts, options[1], _X86_64_TARGET, _X86_64_OBJECT)
+    scanner = artifacts + "/scanner-x86-64"
+    check(ctx, ctx.std.env.var("CC") or "cc", [
+        "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-Wl,-z,noexecstack",
+        root + "/.aspect/fixtures/simd-x86-64.c", artifacts + "/" + _X86_64_OBJECT, "-o", scanner,
+    ], root)
+    check(ctx, scanner, [], root)
+    return 0
+
+test_simd_x86_64 = task(
+    kind = "test-simd-x86-64",
+    group = ["acceptance"],
+    summary = "Check the emitted Linux x86-64 SIMD scanner against scalar results and guard pages",
+    args = {"tool_args": args.trailing_var_args(description = "Pass -- --native-component <wasm>.")},
+    implementation = _simd_x86_64,
 )

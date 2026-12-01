@@ -1,0 +1,263 @@
+//! Scoped transfer of a resource-free inner word sequence to a frame owner.
+use @vesper/check-data::types::{TyPass};
+use @vesper/check-data::util::{add, inc, n32, w};
+use @vesper/hybrid-native-backend::scalar::{NO_VALUE};
+use @vesper/place-ir::{BlockRow, FnRow, InstRow, Op, Pat, Tag, Term};
+use @vesper/place-ir-lower::lower::{L};
+use self::abi::{ScalarKind, scalar_kind};
+use self::call_graph::{
+    ARGUMENT_ROOT, ARGUMENT_VALUE, BLOCK_INCOMING_COUNT, CALL_ARGUMENTS, PLAIN_READ_WORDS,
+    READ_PATH, READ_PROJECTIONS
+};
+use self::native::{BIND_PATTERN, MATCH_ARM_COUNT, MATCH_FIRST_ARM, READ_PASS};
+use self::patterns::{EnumPatternField, PATTERN_HEADER_WORDS, enum_pattern_fields, match_arm};
+use self::sequence::{SequenceOp, sequence_argument, sequence_op};
+use self::sequence_option::{OPTION_VARIANTS, word_row_tags};
+
+pub copy struct NestedRow {
+    child: u32,
+    outer: u32,
+    push: u32,
+    pop: u32,
+}
+
+fn names_local(in low: L, at: u64, local: u32) -> bool {
+    let tag = low.program.tag(at);
+    let word = low.program.op(at);
+    (tag == Tag::Name && word == w(local)) || (tag == Tag::OptName && word == inc(w(local)))
+}
+
+// The option must feed only this match and the two canonical arm bindings.
+// The Some-local descriptor may participate only in total read-only element access.
+fn scoped_option(in low: L, row: FnRow, block: BlockRow, origin: u64, pop: InstRow) -> bool {
+    if block.term != Term::Match
+        || low.program.op(block.ta) != w(pop.dest)
+        || low.program.op(add(block.ta, MATCH_ARM_COUNT)) != w(OPTION_VARIANTS)
+    {
+        return false;
+    }
+    let tags = match word_row_tags(in low, pop.ty) {
+        Option::Some(tags) => tags,
+        Option::None => return false,
+    };
+    let end = add(block.ta, block.tn);
+    let mut pattern = add(block.ta, MATCH_FIRST_ARM);
+    let mut some_at = NO_VALUE;
+    let mut none_at = NO_VALUE;
+    let mut some_block = NO_VALUE;
+    let mut local: u32 = n32(NO_VALUE);
+    for _ in 0..w(OPTION_VARIANTS) {
+        let arm = match_arm(in low, pattern, end, true);
+        if arm.target == NO_VALUE {
+            return false;
+        }
+        let target = low.program.op(arm.target);
+        if target >= row.bc {
+            return false;
+        }
+        let next = low.program.block(add(row.b0, target));
+        let incoming = add(next.ha, BLOCK_INCOMING_COUNT);
+        if next.ic == 0
+            || low.program.op(incoming) != 1
+            || low.program.op(inc(incoming)) != origin
+        {
+            return false;
+        }
+        let bind = low.program.inst(next.i0);
+        if bind.op != Op::Bind || low.program.op(bind.a) != w(pop.dest) {
+            return false;
+        }
+        let mut fields = ChunkSeq::new[EnumPatternField]();
+        let ordinal = match enum_pattern_fields(
+            in low,
+            pop.ty,
+            0,
+            pattern,
+            arm.target,
+            inout fields
+        ) {
+            Option::Some(ordinal) => ordinal,
+            Option::None => return false,
+        };
+        fields.clear();
+        if enum_pattern_fields(
+            in low,
+            pop.ty,
+            0,
+            add(bind.a, BIND_PATTERN),
+            add(bind.a, bind.n),
+            inout fields
+        )
+            != Option::Some(ordinal)
+        {
+            return false;
+        }
+        if ordinal == tags.present && arm.tests == 1 && some_at == NO_VALUE && fields.len() == 1 {
+            let field = fields
+                .try_get(0)
+                .unwrap_or(EnumPatternField {
+                    value: NO_VALUE,
+                    kind: ScalarKind::Unsupported,
+                    ty: 0,
+                    pattern: 0
+                });
+            let name = add(field.pattern, PATTERN_HEADER_WORDS);
+            if field.kind != ScalarKind::WordSequence
+                || low.program.op(field.pattern) != Pat::Bind
+                || low.program.tag(name) != Tag::Name
+            {
+                return false;
+            }
+            local = n32(low.program.op(name));
+            some_at = next.i0;
+            some_block = target;
+        } else if ordinal == tags.absent
+            && arm.tests == 1
+            && none_at == NO_VALUE
+            && fields.len() == 0
+        {
+            none_at = next.i0;
+        } else {
+            return false;
+        }
+        pattern = inc(arm.target);
+    }
+    if pattern != end || some_at == NO_VALUE || none_at == NO_VALUE {
+        return false;
+    }
+    let mut read = NO_VALUE;
+    for b in 0..row.bc {
+        let scope = low.program.block(add(row.b0, b));
+        for at in scope.i0..add(scope.i0, scope.ic) {
+            let inst = low.program.inst(at);
+            if at == some_at || at == none_at {
+                continue;
+            }
+            if inst.op == Op::Read
+                && inst.n == PLAIN_READ_WORDS
+                && names_local(in low, inst.a, local)
+            {
+                if read != NO_VALUE
+                    || b != some_block
+                    || inst.fallible != 0
+                    || scalar_kind(in low, inst.ty) != ScalarKind::WordSequence
+                    || low.program.op(add(inst.a, READ_PASS)) != TyPass::In
+                    || low.program.op(add(inst.a, READ_PROJECTIONS)) != 0
+                    || low.program.path(low.program.op(add(inst.a, READ_PATH))).n != 0
+                {
+                    return false;
+                }
+                read = w(inst.dest);
+            }
+        }
+    }
+    if read == NO_VALUE {
+        return false;
+    }
+    let mut used = NO_VALUE;
+    for b in 0..row.bc {
+        let scope = low.program.block(add(row.b0, b));
+        for at in scope.i0..add(scope.i0, scope.ic) {
+            let inst = low.program.inst(at);
+            if at == some_at || at == none_at || w(inst.dest) == read {
+                continue;
+            }
+            for word in inst.a..add(inst.a, inst.n) {
+                let value = low.program.op(word);
+                if low.program.tag(word) == Tag::Value && value == w(pop.dest) {
+                    return false;
+                }
+                if names_local(in low, word, local)
+                    || (low.program.tag(word) == Tag::Value && value == read)
+                {
+                    let arg = match sequence_argument(in low, inst, 0) {
+                        Option::Some(arg) => arg,
+                        Option::None => return false,
+                    };
+                    let receiver = add(inst.a, CALL_ARGUMENTS);
+                    if b != some_block
+                        || (used != NO_VALUE && used != at)
+                        || (word != add(receiver, ARGUMENT_VALUE)
+                            && word != add(receiver, ARGUMENT_ROOT))
+                        || sequence_op(in low, inst) != Option::Some(SequenceOp::TryGet)
+                        || arg.value != read
+                        || arg.root != inc(w(local))
+                        || arg.pass != TyPass::In
+                        || low.program.path(arg.path).n != 0
+                    {
+                        return false;
+                    }
+                    used = at;
+                }
+            }
+        }
+        for word in scope.ta..add(scope.ta, scope.tn) {
+            if b == origin {
+                continue;
+            }
+            let value = low.program.op(word);
+            if names_local(in low, word, local)
+                || (low.program.tag(word) == Tag::Value && (value == read || value == w(pop.dest)))
+            {
+                return false;
+            }
+        }
+    }
+    used != NO_VALUE
+}
+
+pub fn nested_row(
+    in low: L,
+    row: FnRow,
+    block: BlockRow,
+    origin: u64,
+    at: u64,
+    pop: InstRow
+) -> Option[NestedRow] {
+    if sequence_op(in low, pop) != Option::Some(SequenceOp::Pop)
+        || word_row_tags(in low, pop.ty).is_none()
+        || !scoped_option(in low, row, block, origin, pop)
+    {
+        return Option::None;
+    }
+    let receiver = match sequence_argument(in low, pop, 0) {
+        Option::Some(arg) => arg,
+        Option::None => return Option::None,
+    };
+    if receiver.root == 0 || receiver.pass != TyPass::Inout {
+        return Option::None;
+    }
+    let mut found: Option[NestedRow] = Option::None;
+    for i in block.i0..at {
+        let push = low.program.inst(i);
+        if sequence_op(in low, push) != Option::Some(SequenceOp::Push) {
+            continue;
+        }
+        let outer = match sequence_argument(in low, push, 0) {
+            Option::Some(arg) => arg,
+            Option::None => return Option::None,
+        };
+        if outer.root != receiver.root {
+            continue;
+        }
+        let child = match sequence_argument(in low, push, 1) {
+            Option::Some(arg) => arg,
+            Option::None => return Option::None,
+        };
+        if found.is_some()
+            || child.root == 0
+            || child.root == outer.root
+            || child.pass != TyPass::Sink
+            || low.program.path(child.path).n != 0
+        {
+            return Option::None;
+        }
+        found = Option::Some(NestedRow {
+            child: n32(wrapping_sub(child.root, 1)),
+            outer: n32(wrapping_sub(outer.root, 1)),
+            push: push.dest,
+            pop: pop.dest
+        });
+    }
+    found
+}

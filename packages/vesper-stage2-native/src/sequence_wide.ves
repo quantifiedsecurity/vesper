@@ -1,0 +1,225 @@
+//! Native fixed-width byte access with a full-width range check.
+use @vesper/check-data::types::{TyPass};
+use @vesper/check-data::util::{add};
+use @vesper/hybrid-native-backend::scalar::{
+    ADD, AND, BYTE_SWAP, COMPARE, CONSTANT, LOAD, NO_VALUE, SELECT, STACK_ADDRESS, STORE_DWORD,
+    STORE_QWORD, STORE_WORD, SUB, UNSIGNED_GREATER_EQUAL, UNSIGNED_LESS_EQUAL, XOR
+};
+use @vesper/hybrid-native-backend::x86_64::{BYTE_BITS, DWORD_BITS, QWORD_BITS, WORD_BITS};
+use @vesper/place-ir::{InstRow, Op, PoolKind, Tag};
+use @vesper/place-ir-lower::lower::{L};
+use self::abi::{ENUM_TAG_CELLS, ScalarKind, abi_width, scalar_kind};
+use self::call_graph::{ARGUMENT_WORDS, CALL_ARGUMENTS, CALL_COUNT};
+use self::native::{Function, HOME_SLOT};
+use self::sequence::{DATA_OFFSET, length, sequence_argument};
+
+const WIDE_PREFIX: Str = "Wide(Wide { bytes: ";
+const READ_ARGUMENTS: u64 = 2;
+const WRITE_ARGUMENTS: u64 = 3;
+const BYTE_LOCATION: u64 = 1;
+const WRITE_VALUE: u64 = 2;
+const WIDTH_16: u64 = WORD_BITS / BYTE_BITS;
+const WIDTH_32: u64 = DWORD_BITS / BYTE_BITS;
+const WIDTH_64: u64 = QWORD_BITS / BYTE_BITS;
+const ASCII_ZERO: u8 = 48;
+
+pub copy struct WideAccess {
+    width: u64,
+    kind: u8,
+    big: bool,
+    write: bool,
+    total: bool,
+}
+
+fn append_flag(inout text: ChunkSeq[u8], value: bool) {
+    if value {
+        text.extend(in "true".as_bytes());
+    } else {
+        text.extend(in "false".as_bytes());
+    }
+}
+
+fn spells_access(in low: L, label: u32, access: WideAccess) -> bool {
+    let mut text = ChunkSeq::new[u8]();
+    text.extend(in WIDE_PREFIX.as_bytes());
+    text.push(wrapping_add(wrapping_u8(access.width), ASCII_ZERO));
+    text.extend(in ", big: ".as_bytes());
+    append_flag(inout text, access.big);
+    text.extend(in ", write: ".as_bytes());
+    append_flag(inout text, access.write);
+    text.extend(in ", total: ".as_bytes());
+    append_flag(inout text, access.total);
+    text.extend(in " })".as_bytes());
+    low.ctx.names.spells(label, in text.as_slice())
+}
+
+pub fn wide_access(in low: L, inst: InstRow) -> Option[WideAccess] {
+    if inst.op != Op::Seq
+        || inst.n < CALL_ARGUMENTS
+        || low.program.tag(inst.a) != Tag::Pool
+        || low.program.tag(add(inst.a, CALL_COUNT)) != Tag::Raw
+    {
+        return Option::None;
+    }
+    let pool = low.program.pool_row(low.program.op(inst.a));
+    if pool.kind != PoolKind::MakeSeq
+        || !low.ctx.names.has_prefix(pool.label, in WIDE_PREFIX.as_bytes())
+    {
+        return Option::None;
+    }
+    let count = low.program.op(add(inst.a, CALL_COUNT));
+    let write = count == WRITE_ARGUMENTS;
+    if (!write && count != READ_ARGUMENTS)
+        || inst.n != add(CALL_ARGUMENTS, wrapping_mul(count, ARGUMENT_WORDS))
+    {
+        return Option::None;
+    }
+    let prefix = WIDE_PREFIX.len();
+    let digit = low.ctx.names.byte(pool.label, prefix);
+    let width = widen_u64(wrapping_sub(digit, ASCII_ZERO));
+    let kind = if width == WIDTH_16 {
+        ScalarKind::U16
+    } else if width == WIDTH_32 {
+        ScalarKind::U32
+    } else if width == WIDTH_64 {
+        ScalarKind::U64
+    } else {
+        return Option::None;
+    };
+    for big in 0..2 {
+        for total in 0..2 {
+            let access = WideAccess {
+                width: width,
+                kind: kind,
+                big: big != 0,
+                write: write,
+                total: total != 0
+            };
+            if spells_access(in low, pool.label, access) {
+                return Option::Some(access);
+            }
+        }
+    }
+    Option::None
+}
+
+impl Function {
+    pub fn lower_wide_access(
+        inout self,
+        in low: L,
+        inst: InstRow,
+        block: u64,
+        access: WideAccess
+    ) -> u64 {
+        let receiver = match sequence_argument(in low, inst, 0) {
+            Option::Some(arg) => arg,
+            Option::None => return NO_VALUE,
+        };
+        let kind = self.kinds.try_get(receiver.value).unwrap_or(ScalarKind::Unsupported);
+        if low.program.path(receiver.path).n != 0
+            || (access.write
+                && (kind != ScalarKind::FixedSequence
+                    || receiver.pass != TyPass::Inout
+                    || !self.sequence.mutable_bytes(receiver.root)))
+            || (!access.write && (kind != ScalarKind::ByteSlice || receiver.pass != TyPass::In))
+        {
+            return NO_VALUE;
+        }
+        let buffer = self.read(add(self.arguments, receiver.value), block);
+        let index = self.word_operand(in low, inst, BYTE_LOCATION, block);
+        if buffer == NO_VALUE || index == NO_VALUE {
+            return NO_VALUE;
+        }
+        let (len, address) = if access.write {
+            let len = length(inout self.words, self.gp_arguments, buffer);
+            let at = self.record(CONSTANT, DATA_OFFSET, 0, 0);
+            let data = self.record(ADD, buffer, at, QWORD_BITS);
+            (len, self.record(ADD, data, index, QWORD_BITS))
+        } else {
+            (self.view_length(buffer), self.view_byte_address(buffer, index))
+        };
+        // Do not form index + width in the guard. An out-of-range offset or a
+        // short buffer must not turn an unsigned wrap into a valid access.
+        let fits_start = self.record(COMPARE, index, len, UNSIGNED_LESS_EQUAL);
+        let remaining = self.record(SUB, len, index, QWORD_BITS);
+        let width = self.record(CONSTANT, access.width, 0, 0);
+        let fits_span = self.record(COMPARE, remaining, width, UNSIGNED_GREATER_EQUAL);
+        let fits = self.record(AND, fits_start, fits_span, QWORD_BITS);
+        let result = scalar_kind(in low, inst.ty);
+        let bits = abi_width(access.kind);
+        let safe = if access.total {
+            let offset = match self.sequence.try_scratch {
+                Option::Some(offset) => offset,
+                Option::None => return NO_VALUE,
+            };
+            let scratch = self.record(STACK_ADDRESS, HOME_SLOT, add(self.sequence_home, offset), 0);
+            let zero = self.record(CONSTANT, 0, 0, 0);
+            let _ = self.record(STORE_QWORD, scratch, zero, 0);
+            self.record(SELECT, fits, address, scratch)
+        } else {
+            let one = self.record(CONSTANT, 1, 0, 0);
+            let fault = self.record(XOR, fits, one, QWORD_BITS);
+            if !self.raise_index_fault(in low, fault) {
+                return NO_VALUE;
+            }
+            address
+        };
+        if access.write {
+            if result
+                != (
+                    if access.total {
+                        ScalarKind::Bool
+                    } else {
+                        ScalarKind::Unit
+                    }
+                )
+            {
+                return NO_VALUE;
+            }
+            let operand = match sequence_argument(in low, inst, WRITE_VALUE) {
+                Option::Some(operand) => operand.value,
+                Option::None => return NO_VALUE,
+            };
+            if self.kinds.try_get(operand) != Option::Some(access.kind) {
+                return NO_VALUE;
+            }
+            let value = self.read(add(self.arguments, operand), block);
+            if value == NO_VALUE {
+                return NO_VALUE;
+            }
+            let stored = if access.big {
+                self.record(BYTE_SWAP, value, 0, bits)
+            } else {
+                value
+            };
+            let operation = if access.width == WIDTH_16 {
+                STORE_WORD
+            } else if access.width == WIDTH_32 {
+                STORE_DWORD
+            } else {
+                STORE_QWORD
+            };
+            let _ = self.record(operation, safe, stored, 0);
+            return fits;
+        }
+        let raw = self.record(LOAD, safe, 0, bits);
+        let value = if access.big {
+            self.record(BYTE_SWAP, raw, 0, bits)
+        } else {
+            raw
+        };
+        if access.total {
+            let ty = low.ctx.types.arg(inst.ty, 0);
+            if scalar_kind(in low, ty) != access.kind {
+                return NO_VALUE;
+            }
+            let first = self.define_sequence_option_tag(in low, inst, block, fits, ty, 1);
+            if first == NO_VALUE || !self.define(add(first, ENUM_TAG_CELLS), block, value) {
+                return NO_VALUE;
+            }
+        } else if result != access.kind {
+            return NO_VALUE;
+        }
+        value
+    }
+}

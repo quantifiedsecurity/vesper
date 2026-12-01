@@ -9,9 +9,7 @@
 //! * `8`: `exit_note: i64`, written on the error/cancellation edges.
 //! * `16..32`: `inbox: [u8; 16]`, filled by the resumer while parked (I/O).
 //! * `32`, `40`: nested-evidence answers.
-use crate::abi::{EvidenceId, exit};
 use crate::clif::{self, branch_on_kind, emit_exit, emit_park, emit_violation, load_evidence};
-use crate::evidence::{EvidenceError, EvidenceRegistry, EvidenceVector, Installation};
 use cranelift_codegen::Context;
 use cranelift_codegen::ir::{
     InstBuilder, MemFlags, StackSlotData, StackSlotKind, condcodes::IntCC, types,
@@ -22,13 +20,34 @@ use cranelift_codegen::settings::{self, Configurable};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
 use cranelift_module::{FuncId, Linkage, Module};
 use std::rc::Rc;
+use vesper_fiber_abi::abi::{EvidenceId, exit};
+use vesper_fiber_abi::evidence::{EvidenceError, EvidenceRegistry, EvidenceVector, Installation};
+
+#[cfg(any(
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ),
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "windows", target_arch = "x86_64")
+))]
+mod host;
+#[cfg(any(
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ),
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "windows", target_arch = "x86_64")
+))]
+pub use host::JitPrototype;
 
 pub const EFFECT_CLOCK: u32 = 1;
 pub const EFFECT_NET: u32 = 3;
 pub const EFFECT_ASK: u32 = 4;
 
 pub const OP_NOW: u32 = 1;
-pub use crate::abi::{EFFECT_ASYNC, OP_READ, OP_YIELD};
+pub use vesper_fiber_abi::abi::{EFFECT_ASYNC, OP_READ, OP_YIELD};
 pub const OP_ASK: u32 = 4;
 
 pub const PULSE_READ_SYMBOL: &str = "vesper_proto_pulse_read";
@@ -767,9 +786,11 @@ fn define_deep<M: Module>(
             arg,
             violation,
         );
-        let is_value = b
-            .ins()
-            .icmp_imm(IntCC::Equal, r.kind, crate::abi::ResumeKind::Value as i64);
+        let is_value = b.ins().icmp_imm(
+            IntCC::Equal,
+            r.kind,
+            vesper_fiber_abi::abi::ResumeKind::Value as i64,
+        );
         let sum = b.ins().iadd(r.value, arg);
         let failed = b.ins().iconst(types::I64, -1);
         let out = b.ins().select(is_value, sum, failed);
@@ -924,224 +945,4 @@ pub fn emit_object(triple: &str, opt: OptLevel) -> Result<(Vec<u8>, String), Str
     let (_, text) = define(&mut module, Linkage::Export)?;
     let bytes = module.finish().emit().map_err(|e| e.to_string())?;
     Ok((bytes, text))
-}
-
-/// JIT-compiled prototype for the host. Dropping this handle does not free the
-/// machine code while any fiber created from it is alive.
-#[cfg(vesper_direct_fibers)]
-pub struct JitPrototype {
-    code: Rc<vesper_native_link::Executable>,
-    pulse_read: crate::fiber::EntryFn,
-    nested: crate::fiber::EntryFn,
-    stale_base: crate::fiber::EntryFn,
-    cancel_repark: crate::fiber::EntryFn,
-    deep: crate::fiber::EntryFn,
-    cfi: crate::unwind::CfiTable,
-    clif: String,
-}
-
-#[cfg(vesper_direct_fibers)]
-impl JitPrototype {
-    pub fn new(opt: OptLevel) -> Result<Self, String> {
-        let isa = cranelift_native::builder()
-            .map_err(str::to_string)?
-            .finish(flags_with(false, opt, true)?)
-            .map_err(|e| e.to_string())?;
-        let imports = std::collections::HashMap::from([(
-            clif::PARK_SYMBOL.to_owned(),
-            crate::fiber::vesper_fiber_park as *const u8,
-        )]);
-        let mut module = vesper_native_link::module::HostModule::new(isa.clone());
-        let mut defined = vec![];
-        let (ids, mut clif) = define_recording(&mut module, Linkage::Local, &mut defined)?;
-        let (deep, deep_clif) = define_deep(&mut module, Linkage::Local, &mut defined)?;
-        clif.push_str(&deep_clif);
-        let image = module.link(&imports)?;
-        let mut functions = vec![];
-        for f in defined {
-            if let Some(unwind) = f.unwind {
-                let start = image.function(f.id.as_u32() as usize)? as u64;
-                functions.push((f.name.to_string(), start, f.size, unwind));
-            }
-        }
-        let cfi =
-            crate::unwind::CfiTable::build(isa.as_ref(), &functions).map_err(|e| e.to_string())?;
-        // SAFETY: both functions were defined with `entry_signature`.
-        let entry = |id: FuncId| -> Result<crate::fiber::EntryFn, String> {
-            let pointer = image.function(id.as_u32() as usize)?;
-            Ok(unsafe { std::mem::transmute::<*const u8, crate::fiber::EntryFn>(pointer) })
-        };
-        let (pulse_read, nested, stale_base, cancel_repark, deep) = (
-            entry(ids.pulse_read)?,
-            entry(ids.nested)?,
-            entry(ids.stale_base)?,
-            entry(ids.cancel_repark)?,
-            entry(deep)?,
-        );
-        Ok(Self {
-            code: Rc::new(image),
-            pulse_read,
-            nested,
-            stale_base,
-            cancel_repark,
-            deep,
-            cfi,
-            clif,
-        })
-    }
-    /// DWARF CFI of every generated function, at its final address (see
-    /// [`crate::unwind`]).
-    pub fn cfi(&self) -> &crate::unwind::CfiTable {
-        &self.cfi
-    }
-    /// Spawn the deep-call fixture ([`DEEP_ENTRY_SYMBOL`]; Async at depth
-    /// 1, the `pulse_read` evidence shape).
-    pub fn spawn_deep(
-        &self,
-        arg: u64,
-        evidence: Rc<EvidenceVector>,
-    ) -> std::io::Result<crate::fiber::Fiber> {
-        self.spawn_deep_with(
-            arg,
-            evidence,
-            crate::fiber::FiberConfig {
-                data_bytes: DEEP_DATA_BYTES,
-                ..Default::default()
-            },
-        )
-    }
-    /// [`Self::spawn_deep`] with a caller-chosen configuration
-    /// (`config.data_bytes` at least [`DEEP_DATA_BYTES`]).
-    pub fn spawn_deep_with(
-        &self,
-        arg: u64,
-        evidence: Rc<EvidenceVector>,
-        config: crate::fiber::FiberConfig,
-    ) -> std::io::Result<crate::fiber::Fiber> {
-        if config.data_bytes < DEEP_DATA_BYTES {
-            return Err(std::io::Error::other("deep fixture data frame is 64 bytes"));
-        }
-        self.spawn(self.deep, PULSE_READ_EVIDENCE, arg, evidence, config)
-    }
-    pub fn clif(&self) -> &str {
-        &self.clif
-    }
-    /// Observe whether the machine code is still mapped.
-    pub fn code_liveness(&self) -> std::rc::Weak<dyn std::any::Any> {
-        let strong: Rc<dyn std::any::Any> = self.code.clone();
-        Rc::downgrade(&strong)
-    }
-    pub fn pulse_read_entry(&self) -> crate::fiber::EntryFn {
-        self.pulse_read
-    }
-    pub fn nested_entry(&self) -> crate::fiber::EntryFn {
-        self.nested
-    }
-    /// The owner of this prototype's machine code (what fibers share).
-    pub fn code(&self) -> Rc<dyn std::any::Any> {
-        self.code.clone()
-    }
-    /// [`Self::spawn_pulse_read`] with a caller-chosen configuration (for
-    /// example a fixed stack base); `config.data_bytes` must be at least
-    /// [`DATA_BYTES`].
-    pub fn spawn_pulse_read_with(
-        &self,
-        arg: u64,
-        evidence: Rc<EvidenceVector>,
-        config: crate::fiber::FiberConfig,
-    ) -> std::io::Result<crate::fiber::Fiber> {
-        self.spawn(self.pulse_read, PULSE_READ_EVIDENCE, arg, evidence, config)
-    }
-    /// [`Self::spawn_nested`] with a caller-chosen configuration.
-    pub fn spawn_nested_with(
-        &self,
-        arg: u64,
-        evidence: Rc<EvidenceVector>,
-        config: crate::fiber::FiberConfig,
-    ) -> std::io::Result<crate::fiber::Fiber> {
-        self.spawn(self.nested, NESTED_EVIDENCE, arg, evidence, config)
-    }
-    fn spawn(
-        &self,
-        entry: crate::fiber::EntryFn,
-        requirements: Requirements,
-        arg: u64,
-        evidence: Rc<EvidenceVector>,
-        config: crate::fiber::FiberConfig,
-    ) -> std::io::Result<crate::fiber::Fiber> {
-        requirements
-            .check(&evidence)
-            .map_err(std::io::Error::other)?;
-        if config.data_bytes < DATA_BYTES {
-            return Err(std::io::Error::other("prototype data frame is 48 bytes"));
-        }
-        // SAFETY: entry is code owned by `self.code`, defined with the ABI
-        // entry signature; evidence depths were checked above.
-        unsafe { crate::fiber::Fiber::new(entry, arg, evidence, self.code.clone(), config) }
-    }
-    pub fn spawn_pulse_read(
-        &self,
-        arg: u64,
-        evidence: Rc<EvidenceVector>,
-    ) -> std::io::Result<crate::fiber::Fiber> {
-        self.spawn(
-            self.pulse_read,
-            PULSE_READ_EVIDENCE,
-            arg,
-            evidence,
-            crate::fiber::FiberConfig {
-                data_bytes: DATA_BYTES,
-                ..Default::default()
-            },
-        )
-    }
-    /// Spawn the deliberately invalid stale-base fixture (Async at depth 1).
-    pub fn spawn_stale_base(
-        &self,
-        evidence: Rc<EvidenceVector>,
-    ) -> std::io::Result<crate::fiber::Fiber> {
-        self.spawn(
-            self.stale_base,
-            PULSE_READ_EVIDENCE,
-            0,
-            evidence,
-            crate::fiber::FiberConfig {
-                data_bytes: DATA_BYTES,
-                ..Default::default()
-            },
-        )
-    }
-    /// Spawn the lifecycle fixture whose cancellation edge parks again
-    /// (Async at depth 1; uses the `pulse_read` evidence shape).
-    pub fn spawn_cancel_repark(
-        &self,
-        evidence: Rc<EvidenceVector>,
-    ) -> std::io::Result<crate::fiber::Fiber> {
-        self.spawn(
-            self.cancel_repark,
-            PULSE_READ_EVIDENCE,
-            0,
-            evidence,
-            crate::fiber::FiberConfig {
-                data_bytes: DATA_BYTES,
-                ..Default::default()
-            },
-        )
-    }
-    pub fn spawn_nested(
-        &self,
-        arg: u64,
-        evidence: Rc<EvidenceVector>,
-    ) -> std::io::Result<crate::fiber::Fiber> {
-        self.spawn(
-            self.nested,
-            NESTED_EVIDENCE,
-            arg,
-            evidence,
-            crate::fiber::FiberConfig {
-                data_bytes: DATA_BYTES,
-                ..Default::default()
-            },
-        )
-    }
 }

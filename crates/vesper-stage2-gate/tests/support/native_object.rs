@@ -6,8 +6,9 @@ use std::path::Path;
 
 /// The package Stage 2 builds into the native object compiler.
 const STAGE2_NATIVE_PACKAGE: &str = "packages/vesper-stage2-native";
+const REGION_FAULT_STATUS: i32 = 70;
 
-pub fn check_stage2_native_object(stage2: &Compiler, dir: &Path) {
+pub fn check_stage2_native_object(stage2: &Compiler, dir: &Path) -> Compiler {
     let native_out = dir.join("stage2_native.wasm");
     let native_bytes = stage2
         .build(
@@ -538,6 +539,29 @@ pub fn check_stage2_native_object(stage2: &Compiler, dir: &Path) {
                  }\n\
              } with { return v => v, raise(e, _) => -2, }\n\
          }\n\
+         fn forwarded_divide(a: i64, b: i64) -> i64 eff [Fail[ArithOverflow], Fail[RuntimeError]] {\n\
+             a / b\n\
+         }\n\
+         fn alternate_divide(a: i64, b: i64) -> i64 eff [Fail[ArithOverflow]] {\n\
+             handle Fail[RuntimeError] in {\n\
+                 wrapping_add(forwarded_divide(a, b), 5)\n\
+             } with { return v => v, raise(_, _) => -8, }\n\
+         }\n\
+         pub fn forwarded_arithmetic(a: i64, b: i64, fallback: f64) -> f64 {\n\
+             handle Fail[ArithOverflow] in {\n\
+                 wrapping_mul(alternate_divide(a, b), 2)\n\
+             } with { return v => nearest_f64(v) + 0.5, raise(_, _) => fallback, }\n\
+         }\n\
+         fn followed_by_increment(x: u64) -> u64 eff [Fail[ArithOverflow]] {\n\
+             handle Fail[ArithOverflow] in { x + 2 } with {\n\
+                 return v => v + 1, raise(_, _) => 7,\n\
+             }\n\
+         }\n\
+         pub fn forwarded_return(x: u64, after: u64) -> (u64, u64) {\n\
+             handle Fail[ArithOverflow] in {\n\
+                 (wrapping_add(followed_by_increment(x), 1), after)\n\
+             } with { return value => value, raise(_, _) => (99, 0), }\n\
+         }\n\
          fn reject_if(n: u64, reject: bool) -> u64 eff [stop: Fail[u64]] {\n\
              if reject { stop.raise(n) } else { n }\n\
          }\n\
@@ -548,6 +572,8 @@ pub fn check_stage2_native_object(stage2: &Compiler, dir: &Path) {
          }\n\
          linear effect NativeAsk { fn get(n: i64) -> i64; }\n\
          linear effect NativeSample { fn sample() -> i64; }\n\
+         linear effect NestedSample { fn nested() -> i64; }\n\
+         effect NativeStop { fn stop() -> i64; }\n\
          fn two_samples() -> i64 eff [NativeSample, Fail[ArithOverflow]] {\n\
              NativeSample::sample() + NativeSample::sample()\n\
          }\n\
@@ -564,6 +590,96 @@ pub fn check_stage2_native_object(stage2: &Compiler, dir: &Path) {
                  return v => wrapping_add(v, 5),\n\
                  sample(k) => { let again = k; wrapping_mul(again(bias), 2) },\n\
              }\n\
+         }\n\
+         pub fn shadowed_resume(prefer_first: bool) -> i64 {\n\
+             handle NativeSample in { NativeSample::sample() } with {\n\
+                 return value => wrapping_add(value, 100),\n\
+                 sample(k) => {\n\
+                     let v = handle NativeSample in {\n\
+                         if prefer_first { 5 } else { 9 }\n\
+                     } with { return k => k, sample(q) => q(999), };\n\
+                     k(v)\n\
+                 },\n\
+             }\n\
+         }\n\
+         pub fn enclosing_resume(bias: i64) -> i64 {\n\
+             handle NativeSample in {\n\
+                 handle NestedSample in { NestedSample::nested() } with {\n\
+                     return value => wrapping_add(value, 100),\n\
+                     nested(k) => wrapping_add(k(NativeSample::sample()), bias),\n\
+                 }\n\
+             } with {\n\
+                 return value => wrapping_mul(value, 2),\n\
+                 sample(k) => k(3),\n\
+             }\n\
+         }\n\
+         pub fn enclosing_resume_state(start: i64, step: i64) -> i64 {\n\
+             handle NativeSample state total = start in {\n\
+                 let first = handle NestedSample in { NestedSample::nested() } with {\n\
+                     return value => wrapping_add(value, 100),\n\
+                     nested(k) => k(NativeSample::sample()),\n\
+                 };\n\
+                 wrapping_add(first, NativeSample::sample())\n\
+             } with {\n\
+                 return (value, total) => wrapping_add(value, total),\n\
+                 sample(total, k) => k(total, wrapping_add(total, step)),\n\
+             }\n\
+         }\n\
+         pub fn enclosing_abandon(answer: i64) -> i64 {\n\
+             handle NativeStop in {\n\
+                 let skipped = handle NativeSample in { NativeStop::stop() } with {\n\
+                     return value => wrapping_add(value, 200),\n\
+                     sample(k) => k(9),\n\
+                 };\n\
+                 wrapping_add(skipped, NativeStop::stop())\n\
+             } with {\n\
+                 return value => wrapping_add(value, 100),\n\
+                 stop(k) => answer,\n\
+             }\n\
+         }\n\
+         pub fn shared_handler_locals(initial: i64, delta: i64) -> i64 {\n\
+             let mut x = initial;\n\
+             let mut y = 2;\n\
+             let result = handle NativeSample in {\n\
+                 x = 40;\n\
+                 let got = NativeSample::sample();\n\
+                 y = wrapping_add(y, got);\n\
+                 got\n\
+             } with {\n\
+                 return value => wrapping_add(value, x),\n\
+                 sample(k) => { x = wrapping_add(x, delta); k(x) },\n\
+             };\n\
+             wrapping_add(wrapping_mul(x, 1000), wrapping_add(wrapping_mul(y, 100), result))\n\
+         }\n\
+         fn widened_add_one(x: i64) -> i64 { wrapping_add(x, 1) }\n\
+         fn widened_sub_four(x: i64) -> i64 { wrapping_sub(x, 4) }\n\
+         fn apply_widened_native(sink f: fn @copy(i64) -> i64 eff [NativeSample], x: i64) -> i64 eff [NativeSample] {\n\
+             wrapping_add(f(x), NativeSample::sample())\n\
+         }\n\
+         fn forward_widened_native(sink f: fn @copy(i64) -> i64 eff [NativeSample], x: i64) -> i64 eff [NativeSample] {\n\
+             let alias = f;\n\
+             apply_widened_native(sink alias, x)\n\
+         }\n\
+         pub fn widened_native(value: i64) -> i64 {\n\
+             handle NativeSample in {\n\
+                 let first = forward_widened_native(widened_add_one, value);\n\
+                 let second = forward_widened_native(widened_sub_four, value);\n\
+                 wrapping_add(first, wrapping_mul(second, 100))\n\
+             } with { return v => v, sample(k) => k(3), }\n\
+         }\n\
+         pub fn decline_unproved_widened(change: bool) -> i64 {\n\
+             handle NativeSample in {\n\
+                 let mut target = widened_add_one;\n\
+                 if change { target = widened_sub_four; };\n\
+                 forward_widened_native(sink target, 42)\n\
+             } with { return v => v, sample(k) => k(3), }\n\
+         }\n\
+         fn invoke_failing_item(sink f: fn(u64) -> u64 eff [Fail[u64]], n: u64) -> u64 eff [Fail[u64]] { f(n) }\n\
+         fn failing_item(n: u64) -> u64 eff [Fail[u64]] {\n\
+             if n == 0 { Fail::raise(17) } else { invoke_failing_item(failing_item, wrapping_sub(n, 1)) }\n\
+         }\n\
+         pub fn decline_recursive_failing_item(n: u64) -> u64 {\n\
+             handle Fail[u64] in { failing_item(n) } with { return v => v, raise(error, _) => error, }\n\
          }\n\
          pub fn resumed_branch(bias: i64) -> i64 {\n\
              handle NativeSample in {\n\
@@ -582,6 +698,24 @@ pub fn check_stage2_native_object(stage2: &Compiler, dir: &Path) {
                  return v => wrapping_add(v, 1),\n\
                  get(n, k) => if n == 0 { k(bias) } else { k(wrapping_mul(n, bias)) },\n\
              }\n\
+         }\n\
+         effect NativeLabel { fn send(value: u64) -> u64; }\n\
+         fn implicit_label(value: u64) -> u64 eff [NativeLabel] { NativeLabel::send(value) }\n\
+         pub fn nested_handler_labels() -> u64 {\n\
+             handle outer: NativeLabel in {\n\
+                 let before = implicit_label(7);\n\
+                 let inside = handle inner: NativeLabel in { implicit_label(7) } with {\n\
+                     return v => v, send(v, k) => k(wrapping_add(v, 10)),\n\
+                 };\n\
+                 wrapping_add(wrapping_add(before, inside), implicit_label(7))\n\
+             } with { return v => v, send(v, k) => k(wrapping_add(v, 1)), }\n\
+         }\n\
+         pub fn decline_explicit_handler_label() -> u64 {\n\
+             handle outer: NativeLabel in {\n\
+                 handle inner: NativeLabel in { outer.send(7) } with {\n\
+                     return v => v, send(v, k) => k(wrapping_add(v, 10)),\n\
+                 }\n\
+             } with { return v => v, send(v, k) => k(wrapping_add(v, 1)), }\n\
          }\n\
          copy struct NativeRecord { head: i8, tail: (u16, bool) }\n\
          pub fn record_match_native(x: i8, y: u16, ready: bool) -> u64 {\n\
@@ -713,6 +847,137 @@ pub fn check_stage2_native_object(stage2: &Compiler, dir: &Path) {
                  None => 0,\n\
              }\n\
          }\n\
+         fn wide_math(lhs: u128, rhs: u128) -> u128 {\n\
+             wrapping_sub(wrapping_add(lhs, rhs), 1)\n\
+         }\n\
+         pub fn wide_flow(a: u64, b: u64) -> u64 {\n\
+             match wide_math(widen_u128(a), widen_u128(b)) {\n\
+                 0 => 17,\n\
+                 18446744073709551616 => 23,\n\
+                 340282366920938463463374607431768211455 => 37,\n\
+                 _ => 44,\n\
+             }\n\
+         }\n\
+         pub fn wide_signed(a: i8, b: i64) -> bool {\n\
+             wrapping_add(widen_i128(a), widen_i128(b)) == -9223372036854775936\n\
+         }\n\
+         pub fn decline_wide_result() -> i128 {\n\
+             -170141183460469231731687303715884105728\n\
+         }\n\
+         pub fn decline_wide_parameter(value: u128) -> bool { value == 0 }\n\
+         fn closure_offset(sink amount: i64) -> fn @copy(i64) -> i64 eff [Fail[ArithOverflow]] {\n\
+             |x| x + amount\n\
+         }\n\
+         fn closure_compose(\n\
+             sink first: fn @copy(i64) -> i64 eff [Fail[ArithOverflow]],\n\
+             sink second: fn @copy(i64) -> i64 eff [Fail[ArithOverflow]],\n\
+         ) -> fn @copy(i64) -> i64 eff [Fail[ArithOverflow]] {\n\
+             |x| first(second(x))\n\
+         }\n\
+         pub fn captured_calls(a: i64, b: i64, x: i64) -> i64 {\n\
+             handle Fail[ArithOverflow] in {\n\
+                 let transform = closure_compose(closure_offset(a), closure_offset(b));\n\
+                 transform(x)\n\
+             } with {\n\
+                 return value => value,\n\
+                 raise(overflow, resume) => -1,\n\
+             }\n\
+         }\n\
+         pub fn decline_capture_escape(a: i64) -> fn @copy(i64) -> i64 eff [Fail[ArithOverflow]] {\n\
+             closure_offset(a)\n\
+         }\n\
+         pub fn decline_local_copy_escape(amount: u64) -> fn @copy(u64) -> u64 {\n\
+             let callback = |x: u64| wrapping_add(x, amount);\n\
+             callback\n\
+         }\n\
+         linear effect NativeTypedTell[T] { fn tell(sink payload: T) -> i64; }\n\
+         pub fn typed_scope_shadow(input: i64) -> i64 {\n\
+             handle NativeTypedTell[i64] in {\n\
+                 let inside = handle NativeTypedTell[i64] in { NativeTypedTell::tell[i64](3) } with {\n\
+                     return value => value,\n\
+                     tell(value, resume) => resume(wrapping_add(value, 100)),\n\
+                 };\n\
+                 wrapping_add(inside, NativeTypedTell::tell[i64](input))\n\
+             } with {\n\
+                 return value => value,\n\
+                 tell(value, resume) => resume(wrapping_mul(value, 2)),\n\
+             }\n\
+         }\n\
+         pub fn decline_typed_scope_alias(input: i64) -> i64 {\n\
+             handle NativeTypedTell[i64] in { NativeTypedTell::tell[i64](input) } with {\n\
+                 return value => value,\n\
+                 tell(value, resume) => { let saved = resume; saved(value) },\n\
+             }\n\
+         }\n\
+         pub fn decline_scoped_without_provenance(\n\
+             f: fn @copy(i64) -> i64 eff [Fail[ArithOverflow], NativeSample], x: i64\n\
+         ) -> i64 eff [Fail[ArithOverflow], NativeSample] {\n\
+             f(x)\n\
+         }\n\
+         copy struct RegionPair { left: i64, right: i64 }\n\
+         pub fn region_storage(extra: bool) -> u64 {\n\
+             region r(128) {\n\
+                 let a = r.box(());\n\
+                 let b = r.box(());\n\
+                 let stored = r.box(RegionPair { left: 9, right: 12 });\n\
+                 r.set(stored, RegionPair { left: 31, right: 17 });\n\
+                 if extra { let _ = r.box((7, 8)); };\n\
+                 let got = r.get(stored);\n\
+                 if a == b || got.left != 31 || got.right != 17 { 0 } else { r.used() }\n\
+             }\n\
+         }\n\
+         pub fn decline_region_capacity(extra: bool) -> bool {\n\
+             region r(8) {\n\
+                 let a = r.box(());\n\
+                 if extra { let b = r.box(()); a == b } else { false }\n\
+             }\n\
+         }\n\
+         pub fn region_timeline_reuse() -> u64 {\n\
+             region r(16) {\n\
+                 let m = r.checkpoint();\n\
+                 let _ = r.box((1u64, 2u64));\n\
+                 r.rewind(sink m);\n\
+                 let b = r.box((11u64, 12u64));\n\
+                 let (left, right) = r.get(b);\n\
+                 wrapping_add(r.used(), wrapping_add(left, right))\n\
+             }\n\
+         }\n\
+         fn ambient_box(value: u64) -> RegionBox[r, u64] eff [r: Region] { r.box(value) }\n\
+         fn ambient_forward(value: u64) -> RegionBox[r, u64] eff [r: Region] { ambient_box(value) }\n\
+         fn ambient_inner_box(value: u64) -> RegionBox[q, u64] eff [q: Region] { q.box(value) }\n\
+         pub fn ambient_region_calls() -> u64 {\n\
+             region r(32) {\n\
+                 let first = ambient_box(5);\n\
+                 let second = ambient_box(9);\n\
+                 let own = r.box(13u64);\n\
+                 let inner = region q(8) {\n\
+                     let external = ambient_forward(17);\n\
+                     let local = ambient_inner_box(11);\n\
+                     wrapping_add(wrapping_add(r.get(external), q.get(local)), q.used())\n\
+                 };\n\
+                 let values = wrapping_add(r.get(first), wrapping_add(r.get(second), r.get(own)));\n\
+                 if first == second { 0 } else { wrapping_add(r.used(), wrapping_add(values, inner)) }\n\
+             }\n\
+         }\n\
+         pub fn decline_ambient_capacity() -> u64 {\n\
+             region r(8) {\n\
+                 let first = ambient_box(5);\n\
+                 let second = ambient_box(9);\n\
+                 wrapping_add(r.get(first), r.get(second))\n\
+             }\n\
+         }\n\
+         pub fn decline_region_stale(read: bool) -> i64 {\n\
+             region r(256) {\n\
+                 let m = r.checkpoint();\n\
+                 let (b, _) = (r.box(2), 0);\n\
+                 r.rewind(sink m);\n\
+                 if read { r.get(b) } else { 0 }\n\
+             }\n\
+         }\n\
+         pub fn constant_time_equal(x: u64, y: u64) -> bool eff [ConstTime] {\n\
+             wrapping_sub(x, y) == 0\n\
+         }\n\
+         pub fn decline_consttime_divide(x: u64) -> u64 eff [ConstTime] { x / 3 }\n\
          fn unsupported(x: u64) -> u64 {\n\
              let value: Option[(u64, String)] = Option::Some((x, \"payload\"));\n\
              match value { Option::Some(_) => 7, _ => 9 }\n\
@@ -1019,8 +1284,17 @@ pub fn check_stage2_native_object(stage2: &Compiler, dir: &Path) {
         "affine_branch",
         "short_circuit_fault",
         "nested_arithmetic",
+        "forwarded_arithmetic",
+        "forwarded_return",
         "handled_ask",
+        "nested_handler_labels",
         "resumed_sample",
+        "shadowed_resume",
+        "enclosing_resume",
+        "enclosing_resume_state",
+        "enclosing_abandon",
+        "shared_handler_locals",
+        "widened_native",
         "resumed_branch",
         "stateful_samples",
         "labeled_failure",
@@ -1030,6 +1304,14 @@ pub fn check_stage2_native_object(stage2: &Compiler, dir: &Path) {
         "nested_payloads",
         "product_payload",
         "bound_product_payload",
+        "wide_flow",
+        "wide_signed",
+        "captured_calls",
+        "typed_scope_shadow",
+        "region_storage",
+        "region_timeline_reuse",
+        "ambient_region_calls",
+        "constant_time_equal",
     ] {
         assert_eq!(
             compile(entry),
@@ -1159,6 +1441,32 @@ pub fn check_stage2_native_object(stage2: &Compiler, dir: &Path) {
     assert_ne!(compile("fmod"), 0);
     assert_eq!(std::fs::read(&object).unwrap(), bytes);
     assert_ne!(compile("decline"), 0);
+    assert!(read_stage2_sidecar_notes(&object).contains("unsupported x86-64 ELF entry"));
+    assert_ne!(compile("decline_unproved_widened"), 0);
+    assert!(read_stage2_sidecar_notes(&object).contains("unsupported x86-64 ELF entry"));
+    assert_ne!(compile("decline_recursive_failing_item"), 0);
+    assert!(read_stage2_sidecar_notes(&object).contains("unsupported x86-64 ELF entry"));
+    assert_ne!(compile("decline_wide_parameter"), 0);
+    assert!(read_stage2_sidecar_notes(&object).contains("unsupported x86-64 ELF entry"));
+    assert_ne!(compile("decline_wide_result"), 0);
+    assert!(read_stage2_sidecar_notes(&object).contains("unsupported x86-64 ELF entry"));
+    assert_ne!(compile("decline_capture_escape"), 0);
+    assert!(read_stage2_sidecar_notes(&object).contains("unsupported x86-64 ELF entry"));
+    assert_ne!(compile("decline_local_copy_escape"), 0);
+    assert!(read_stage2_sidecar_notes(&object).contains("unsupported x86-64 ELF entry"));
+    assert_ne!(compile("decline_typed_scope_alias"), 0);
+    assert!(read_stage2_sidecar_notes(&object).contains("unsupported x86-64 ELF entry"));
+    assert_ne!(compile("decline_scoped_without_provenance"), 0);
+    assert!(read_stage2_sidecar_notes(&object).contains("unsupported x86-64 ELF entry"));
+    assert_ne!(compile("decline_region_capacity"), 0);
+    assert!(read_stage2_sidecar_notes(&object).contains("unsupported x86-64 ELF entry"));
+    assert_ne!(compile("decline_ambient_capacity"), 0);
+    assert!(read_stage2_sidecar_notes(&object).contains("unsupported x86-64 ELF entry"));
+    assert_ne!(compile("decline_region_stale"), 0);
+    assert!(read_stage2_sidecar_notes(&object).contains("unsupported x86-64 ELF entry"));
+    assert_ne!(compile("decline_explicit_handler_label"), 0);
+    assert!(read_stage2_sidecar_notes(&object).contains("unsupported x86-64 ELF entry"));
+    assert_ne!(compile("decline_consttime_divide"), 0);
     assert!(read_stage2_sidecar_notes(&object).contains("unsupported x86-64 ELF entry"));
     assert_eq!(std::fs::read(&object).unwrap(), bytes);
     let remainder_object = dir.join("native-remainder.o");
@@ -1294,6 +1602,85 @@ pub fn check_stage2_native_object(stage2: &Compiler, dir: &Path) {
     );
     let pattern_object = dir.join("native-or-patterns.o");
     std::fs::rename(&object, &pattern_object).unwrap();
+    let pages =
+        std::fs::read_to_string(repo().join("tests/fixtures/verified_codegen/syntax_pages.ves"))
+            .unwrap();
+    std::fs::write(
+        package.join("src/lib.ves"),
+        pages.replace("fn main()", "pub fn syntax_pages_result()"),
+    )
+    .unwrap();
+    assert_eq!(
+        compile("syntax_pages_result"),
+        0,
+        "{}",
+        read_stage2_sidecar_notes(&object)
+    );
+    let pages_object = dir.join("native-syntax-pages.o");
+    std::fs::rename(&object, &pages_object).unwrap();
+    let region_fail =
+        std::fs::read_to_string(repo().join("tests/fixtures/verified_codegen/region_fail.ves"))
+            .unwrap();
+    std::fs::write(
+        package.join("src/lib.ves"),
+        region_fail.replace("fn main()", "pub fn region_fail_result()"),
+    )
+    .unwrap();
+    assert_eq!(
+        compile("region_fail_result"),
+        0,
+        "{}",
+        read_stage2_sidecar_notes(&object)
+    );
+    let region_fail_object = dir.join("native-region-fail-result.o");
+    std::fs::rename(&object, &region_fail_object).unwrap();
+    std::fs::write(
+        package.join("src/lib.ves"),
+        "copy struct WorkerData { step: u64, cap: u64 }\n\
+         fn worker(in data: WorkerData, i: u64) {\n\
+             let _ = wrapping_add(wrapping_mul(data.step, i), data.cap);\n\
+         }\n\
+         pub fn scoped_worker_schedule(n: u64) -> u64 {\n\
+             let data = WorkerData { step: wrapping_add(n, 1), cap: n };\n\
+             parallel_for(in data, n, worker);\n\
+             data.step\n\
+         }\n",
+    )
+    .unwrap();
+    assert_eq!(
+        compile("scoped_worker_schedule"),
+        0,
+        "{}",
+        read_stage2_sidecar_notes(&object)
+    );
+    let worker_object = dir.join("native-scoped-worker-schedule.o");
+    std::fs::rename(&object, &worker_object).unwrap();
+    let worker_bytes = std::fs::read(&worker_object).unwrap();
+    let worker_file = object::File::parse(worker_bytes.as_slice()).unwrap();
+    assert!(worker_file.symbols().any(|symbol| {
+        symbol
+            .name()
+            .is_ok_and(|name| name.starts_with("parallel_for$mono$"))
+    }));
+    std::fs::write(
+        package.join("src/lib.ves"),
+        "pub fn atomic_result(seed: u64, delta: u64) -> (u64, u64, u64) {\n\
+             let left: Atomic[u64] = Atomic::new(seed);\n\
+             let right: Atomic[u64] = Atomic::new(delta);\n\
+             let old = left.fetch_add(delta, MemoryOrder::Relaxed);\n\
+             let other = right.load(MemoryOrder::Acquire);\n\
+             (old, left.load(MemoryOrder::SeqCst), other)\n\
+         }\n",
+    )
+    .unwrap();
+    assert_eq!(
+        compile("atomic_result"),
+        0,
+        "{}",
+        read_stage2_sidecar_notes(&object)
+    );
+    let atomic_object = dir.join("native-atomic-result.o");
+    std::fs::rename(&object, &atomic_object).unwrap();
     let generics =
         std::fs::read_to_string(repo().join("tests/fixtures/verified_codegen/generics.ves"))
             .unwrap();
@@ -1317,6 +1704,10 @@ pub fn check_stage2_native_object(stage2: &Compiler, dir: &Path) {
          #include <stdint.h>\n\
          #include <math.h>\n\
          extern uint64_t generic_result(uint64_t *);\n\
+         extern void syntax_pages_result(uint64_t *);\n\
+         extern void region_fail_result(uint64_t *);\n\
+         extern uint64_t scoped_worker_schedule(uint64_t);\n\
+         extern void atomic_result(uint64_t *, uint64_t, uint64_t);\n\
          extern uint64_t pattern_result(void);\n\
          extern uint64_t mix(uint64_t, uint64_t);\n\
          extern uint64_t choose(uint64_t, uint64_t);\n\
@@ -1373,8 +1764,16 @@ pub fn check_stage2_native_object(stage2: &Compiler, dir: &Path) {
          extern uint64_t affine_branch(uint64_t, bool);\n\
          extern bool short_circuit_fault(void);\n\
          extern int64_t nested_arithmetic(int64_t, int64_t);\n\
+         extern double forwarded_arithmetic(int64_t, int64_t, double);\n\
+         extern void forwarded_return(uint64_t *, uint64_t, uint64_t);\n\
          extern int64_t handled_ask(int64_t, int64_t);\n\
          extern int64_t resumed_sample(int64_t);\n\
+         extern int64_t shadowed_resume(bool);\n\
+         extern int64_t enclosing_resume(int64_t);\n\
+         extern int64_t enclosing_resume_state(int64_t, int64_t);\n\
+         extern int64_t enclosing_abandon(int64_t);\n\
+         extern int64_t shared_handler_locals(int64_t, int64_t);\n\
+         extern int64_t widened_native(int64_t);\n\
          extern int64_t resumed_branch(int64_t);\n\
          extern int64_t stateful_samples(int64_t, int64_t);\n\
          extern uint64_t labeled_failure(uint64_t, bool);\n\
@@ -1384,6 +1783,15 @@ pub fn check_stage2_native_object(stage2: &Compiler, dir: &Path) {
          extern void nested_payloads(int64_t *, int64_t);\n\
          extern int64_t product_payload(int16_t);\n\
          extern int64_t bound_product_payload(int16_t);\n\
+         extern uint64_t wide_flow(uint64_t, uint64_t);\n\
+         extern uint64_t region_storage(bool);\n\
+         extern uint64_t region_timeline_reuse(void);\n\
+         extern uint64_t ambient_region_calls(void);\n\
+         extern uint64_t nested_handler_labels(void);\n\
+         extern bool constant_time_equal(uint64_t, uint64_t);\n\
+         extern bool wide_signed(int8_t, int64_t);\n\
+         extern int64_t captured_calls(int64_t, int64_t, int64_t);\n\
+         extern int64_t typed_scope_shadow(int64_t);\n\
          extern uint64_t enum_pipeline(uint64_t, int8_t, float, bool);\n\
          extern uint64_t forwarded_results(uint64_t *, int8_t, float);\n\
          extern uint64_t generic_enum_pipeline(bool, float, int8_t);\n\
@@ -1592,10 +2000,35 @@ pub fn check_stage2_native_object(stage2: &Compiler, dir: &Path) {
              specialized[9] = UINT64_MAX;\n\
              const uint64_t expected[] = {4, 1, 9, 20, 10, 2, 1, 3, 4, UINT64_MAX};\n\
              if (generic_result(specialized) != 0) return 50;\n\
+             uint64_t pages[4] = {0};\n\
+             syntax_pages_result(pages);\n\
+             if (pages[0] != 30 || pages[1] != 990 || pages[2] != 0 || pages[3] != 1) return 97;\n\
+             uint64_t region_failures[4] = {0};\n\
+             region_fail_result(region_failures);\n\
+             if ((int64_t)region_failures[0] != -1 || region_failures[1] != 8\n\
+                 || (int64_t)region_failures[2] != -1 || region_failures[3] != 8) return 98;\n\
+             if (scoped_worker_schedule(0) != 1 || scoped_worker_schedule(129) != 130) return 99;\n\
+             uint64_t atomic[3] = {0};\n\
+             atomic_result(atomic, 50, 7);\n\
+             if (atomic[0] != 50 || atomic[1] != 57 || atomic[2] != 7) return 100;\n\
+             atomic_result(atomic, UINT64_MAX - 2, 9);\n\
+             if (atomic[0] != UINT64_MAX - 2 || atomic[1] != 6 || atomic[2] != 9) return 100;\n\
              if (pattern_result() != UINT64_C(15486243038747119066)) return 62;\n\
              if (affine_branch(42, true) != 42 || affine_branch(42, false) != 1 || short_circuit_fault()) return 63;\n\
              if (handled_ask(3, 7) != 29 || handled_ask(0, -3) != -5 || handled_ask(-1, 99) != 1) return 64;\n\
              if (resumed_sample(-7) != -4 || resumed_sample(10) != 30) return 65;\n\
+             if (shadowed_resume(true) != 105 || shadowed_resume(false) != 109) return 65;\n\
+             if (enclosing_resume(11) != 228 || enclosing_resume(-105) != -4) return 65;\n\
+             if (enclosing_resume_state(3, 7) != 130 || enclosing_resume_state(-4, -9) != 61) return 65;\n\
+             if (enclosing_abandon(7) != 7 || enclosing_abandon(-11) != -11) return 65;\n\
+             if (shared_handler_locals(1, 1) != 40403 || shared_handler_locals(-6, 9) != 40497) return 65;\n\
+             if (widened_native(10) != 914 || widened_native(-10) != -1106) return 65;\n\
+             if (region_storage(false) != 32 || region_storage(true) != 48) return 65;\n\
+             if (region_timeline_reuse() != 39) return 65;\n\
+             if (ambient_region_calls() != 95) return 65;\n\
+             if (nested_handler_labels() != 33) return 65;\n\
+             if (!constant_time_equal(0, 0) || !constant_time_equal(UINT64_MAX, UINT64_MAX)\n\
+                 || constant_time_equal(1, 0) || constant_time_equal(0, UINT64_MAX)) return 65;\n\
              if (resumed_branch(-7) != -10 || resumed_branch(10) != 32) return 67;\n\
              if (stateful_samples(10, 2) != 36 || stateful_samples(-2, 3) != 3 || stateful_samples(INT64_MAX, 0) != -99 || stateful_samples(INT64_MAX / 2, 0) != -99) return 68;\n\
              int64_t borrowed_row[2] = {7, 11}, observed_row[3];\n\
@@ -1615,7 +2048,25 @@ pub fn check_stage2_native_object(stage2: &Compiler, dir: &Path) {
                  || nested_cells[7] != 99) return 72;\n\
              if (labeled_failure(42, false) != 42 || labeled_failure(42, true) != 49) return 72;\n\
              if (mixed_stack_call() != 65) return 73;\n\
+             if (wide_flow(0, 0) != 37 || wide_flow(0, 1) != 17\n\
+                 || wide_flow(UINT64_MAX, 2) != 23 || wide_flow(17, 4) != 44\n\
+                 || !wide_signed(INT8_MIN, INT64_MIN) || wide_signed(INT8_MAX, INT64_MIN)) return 74;\n\
+             if (captured_calls(10, 20, 12) != 42\n\
+                 || captured_calls(INT64_MAX, 1, -1) != INT64_MAX\n\
+                 || captured_calls(0, INT64_MAX, 1) != -1\n\
+                 || captured_calls(INT64_MIN, 0, -1) != -1) return 75;\n\
+             if (typed_scope_shadow(7) != 117 || typed_scope_shadow(-100) != -97) return 76;\n\
              if (nested_arithmetic(12, 3) != 15 || nested_arithmetic(1, 0) != -2 || nested_arithmetic(INT64_MIN, -1) != -1 || nested_arithmetic(INT64_MAX, 1) != -1) return 66;\n\
+             if (forwarded_arithmetic(12, 3, 7.25) != 18.5\n\
+             || forwarded_arithmetic(1, 0, 7.25) != -15.5\n\
+             || forwarded_arithmetic(INT64_MIN, -1, 7.25) != 7.25) return 66;\n\
+             uint64_t outcome[] = {77, 0, 0, 88};\n\
+             forwarded_return(outcome + 1, 10, 321);\n\
+             if (outcome[1] != 14 || outcome[2] != 321) return 66;\n\
+             forwarded_return(outcome + 1, UINT64_MAX, 321);\n\
+             if (outcome[1] != 8 || outcome[2] != 321) return 66;\n\
+             forwarded_return(outcome + 1, UINT64_MAX - 2, 321);\n\
+             if (outcome[0] != 77 || outcome[1] != 99 || outcome[2] != 0 || outcome[3] != 88) return 66;\n\
              for (unsigned i = 0; i < sizeof(expected)/sizeof(expected[0]); ++i)\n\
                  if (specialized[i] != expected[i]) return 50;\n\
              uint64_t seen = UINT64_MAX;\n\
@@ -1680,6 +2131,10 @@ pub fn check_stage2_native_object(stage2: &Compiler, dir: &Path) {
             &aggregate_join_object,
             &routes_object,
             &pattern_object,
+            &pages_object,
+            &region_fail_object,
+            &worker_object,
+            &atomic_object,
             &object,
         ])
         .args(&additional_objects)
@@ -1729,17 +2184,52 @@ pub fn check_stage2_native_object(stage2: &Compiler, dir: &Path) {
         assert_ne!(compile("main"), 0);
         assert!(read_stage2_sidecar_notes(&object).contains("E0303"));
     }
-    for (fixture, expected) in [
-        ("lockstep/accept_resume_then_overflow.ves", (-7_i8) as u8),
-        ("native_handlers/resume_then_compute.ves", 42),
-        ("freestanding/checked_sum.ves", 25),
-        ("lean_extract/generic_contracts.ves", 42),
+    for (fixture, expected, edit) in [
+        ("contextual_names.ves", 17, None),
+        ("contextual_eff.ves", 120, None),
+        ("regions/nested_functions.ves", 32, None),
+        (
+            "lockstep/accept_resume_then_overflow.ves",
+            (-7_i8) as u8,
+            None,
+        ),
+        ("native_handlers/resume_then_compute.ves", 42, None),
+        ("native_handlers/runtime_closures.ves", 116, None),
+        ("native_handlers/effect_instances.ves", 114, None),
+        ("freestanding/checked_sum.ves", 25, None),
+        ("lean_extract/generic_contracts.ves", 42, None),
+        ("lean_extract/recursive_values.ves", 42, None),
+        ("seq/out_of_bounds.ves", 136, None),
+        ("seq/growth.ves", 16_250_u16 as u8, None),
+        (
+            "seq/linear_elements.ves",
+            40,
+            Some((
+                concat!(
+                    "    tickets.push(Ticket { id: 1 });\n",
+                    "    tickets.push(Ticket { id: 2 });\n",
+                    "    tickets.push(Ticket { id: 3 });\n",
+                ),
+                "",
+            )),
+        ),
+        ("seq/lean_model.ves", 1000_u16 as u8, None),
+        // A valid final index checks all preceding operations without an abort.
+        (
+            "seq/lean_model.ves",
+            139,
+            Some(("let late = s.get(8);", "let late = s.get(4);")),
+        ),
     ] {
-        std::fs::copy(
-            repo().join("tests/fixtures").join(fixture),
-            package.join("src/lib.ves"),
-        )
-        .unwrap();
+        let path = repo().join("tests/fixtures").join(fixture);
+        let dest = package.join("src/lib.ves");
+        if let Some((from, to)) = edit {
+            let source = std::fs::read_to_string(path).unwrap();
+            assert!(source.contains(from), "{fixture} missing {from}");
+            std::fs::write(dest, source.replace(from, to)).unwrap();
+        } else {
+            std::fs::copy(path, dest).unwrap();
+        }
         assert_eq!(
             compile("main"),
             0,
@@ -1767,6 +2257,128 @@ pub fn check_stage2_native_object(stage2: &Compiler, dir: &Path) {
             "{fixture}"
         );
     }
+    for (fixture, expected) in [
+        (
+            "fault_bound.ves",
+            "vesper: native region fault: region bound exhausted\n",
+        ),
+        (
+            "fault_stale.ves",
+            "vesper: native region fault: region handle is stale (rewound, reset or moved out)\n",
+        ),
+    ] {
+        std::fs::copy(
+            repo().join("tests/fixtures/regions").join(fixture),
+            package.join("src/lib.ves"),
+        )
+        .unwrap();
+        assert_eq!(compile("main"), 0, "{}", read_stage2_sidecar_notes(&object));
+        let executable = dir.join("native-region-fault");
+        let link = std::process::Command::new("cc")
+            .arg(&object)
+            .arg("-o")
+            .arg(&executable)
+            .output()
+            .unwrap();
+        assert!(
+            link.status.success(),
+            "{}",
+            String::from_utf8_lossy(&link.stderr)
+        );
+        let fault = std::process::Command::new(executable).output().unwrap();
+        assert_eq!(fault.status.code(), Some(REGION_FAULT_STATUS), "{fixture}");
+        assert_eq!(fault.stderr, expected.as_bytes(), "{fixture}");
+        assert!(fault.stdout.is_empty(), "{fixture}");
+    }
+    std::fs::write(
+        package.join("src/lib.ves"),
+        "copy struct Page[T: mod copy] { slots: (T, T) }\n\
+         fn read(page: Page[RegionBox[r, u64]]) -> u64 eff [r: Region] {\n\
+             let (slot, _) = page.slots;\n\
+             r.get(slot)\n\
+         }\n\
+         fn main() -> u64 {\n\
+             region r(32) {\n\
+                 region q(32) {\n\
+                     let page = Page { slots: (q.box(8u64), q.box(9u64)) };\n\
+                     read(page)\n\
+                 }\n\
+             }\n\
+         }\n",
+    )
+    .unwrap();
+    assert_ne!(compile("main"), 0, "accepted boxes from the wrong region");
+    std::fs::write(
+        package.join("src/lib.ves"),
+        "copy enum LocalError { Stop }\n\
+         copy enum OtherError { Stop }\n\
+         fn main() -> i64 {\n\
+             handle Fail[LocalError] in {\n\
+                 region r(16) {\n\
+                     let value = r.box(5);\n\
+                     if r.get(value) == 5 { Fail::raise(OtherError::Stop) } else { r.get(value) }\n\
+                 }\n\
+             } with { return v => v, raise(_, _) => 99, }\n\
+         }\n",
+    )
+    .unwrap();
+    assert_ne!(compile("main"), 0, "routed a different region failure type");
+    for body in [
+        "let body = worker; parallel_for(in data, n, body);",
+        "let body = |in x: u64, i: u64| { let _ = wrapping_add(x, i); }; parallel_for(in data, n, body);",
+        "parallel_for(in data, n, wrong_index);",
+    ] {
+        std::fs::write(
+            package.join("src/lib.ves"),
+            format!(
+                "fn worker(in x: u64, i: u64) {{ let _ = wrapping_add(x, i); }}\n\
+                 fn wrong_index(in x: u64, i: i64) {{ let _ = (x, i); }}\n\
+                 pub fn worker_test(n: u64) {{ let data = n; {body} }}\n"
+            ),
+        )
+        .unwrap();
+        assert_ne!(
+            compile("worker_test"),
+            0,
+            "accepted invalid worker body: {body}"
+        );
+    }
+    std::fs::write(
+        package.join("src/lib.ves"),
+        "fn parallel_for(data: u64, n: u64) -> u64 { wrapping_add(data, n) }\n\
+         pub fn worker_shadow(n: u64) -> u64 { parallel_for(2, n) }\n",
+    )
+    .unwrap();
+    assert_eq!(
+        compile("worker_shadow"),
+        0,
+        "{}",
+        read_stage2_sidecar_notes(&object)
+    );
+    for order in ["MemoryOrder::Release", "order"] {
+        std::fs::write(
+            package.join("src/lib.ves"),
+            format!(
+                "pub fn atomic_order(seed: u64, order: MemoryOrder) -> u64 {{\n\
+                     let cell: Atomic[u64] = Atomic::new(seed);\n\
+                     cell.load({order})\n\
+                 }}\n"
+            ),
+        )
+        .unwrap();
+        assert_ne!(compile("atomic_order"), 0, "accepted load order {order}");
+    }
+    std::fs::write(
+        package.join("src/lib.ves"),
+        "fn seed(value: u64) -> Atomic[u64] { Atomic::new(value) }\n\
+         pub fn atomic_escape(sink cells: (Atomic[u64],)) -> (Atomic[u64],) { cells }\n",
+    )
+    .unwrap();
+    assert_ne!(
+        compile("atomic_escape"),
+        0,
+        "exported a private atomic cell"
+    );
     std::fs::write(
         package.join("src/lib.ves"),
         "fn deep[T: mod copy](x: T, n: i64) -> i64 {\n\
@@ -1785,4 +2397,432 @@ pub fn check_stage2_native_object(stage2: &Compiler, dir: &Path) {
     )
     .unwrap();
     assert_ne!(compile("partial"), 0);
+    std::fs::write(
+        package.join("src/lib.ves"),
+        "fn loan(in s: ChunkSeq[u64]) -> u64 { s.len() }\n\
+         pub fn escape_loan() -> copy fn(in ChunkSeq[u64]) -> u64 { loan }\n",
+    )
+    .unwrap();
+    assert_ne!(compile("escape_loan"), 0);
+    assert!(read_stage2_sidecar_notes(&object).contains("stage=native_backend"));
+
+    let resume_program = std::fs::read_to_string(
+        repo().join("tests/fixtures/capability_effects/more/accept/resume_public.ves"),
+    )
+    .unwrap();
+    let (resume_definition, _) = resume_program.split_once("\nfn main()").unwrap();
+    let source = package.join("src/lib.ves");
+    std::fs::write(
+        &source,
+        format!("{resume_definition}\npub fn resume_probe(x: u64) -> u64 {{ padded(x) }}\n"),
+    )
+    .unwrap();
+    assert_eq!(
+        compile("resume_probe"),
+        0,
+        "{}",
+        read_stage2_sidecar_notes(&object)
+    );
+    let caller = dir.join("native-public-resume.c");
+    let executable = dir.join("native-public-resume");
+    std::fs::write(
+        &caller,
+        "#include <stdint.h>\n\
+         extern uint64_t resume_probe(uint64_t);\n\
+         int main(void) {\n\
+             return resume_probe(3) != 19 || resume_probe(95) != 100 || resume_probe(UINT64_MAX) != 15;\n\
+         }\n",
+    )
+    .unwrap();
+    let output = std::process::Command::new("cc")
+        .arg(caller)
+        .arg(&object)
+        .arg("-o")
+        .arg(&executable)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        std::process::Command::new(executable)
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    let public_object = std::fs::read(&object).unwrap();
+    std::fs::write(
+        &source,
+        format!(
+            "{resume_definition}\ncopy struct Secret[T] {{ value: T }}\n\
+             fn carry(s: Secret[u64]) -> Secret[u64] eff [ConstTime] {{\n\
+                 let Secret {{ value }} = s; Secret {{ value: padded(value) }}\n\
+             }}\n\
+             pub fn resume_secret_probe(value: Secret[u64]) -> Secret[u64] {{ carry(value) }}\n"
+        ),
+    )
+    .unwrap();
+    assert_ne!(compile("resume_secret_probe"), 0);
+    assert!(read_stage2_sidecar_notes(&object).contains("stage=native_backend"));
+    assert_eq!(std::fs::read(&object).unwrap(), public_object);
+
+    let fail_program = std::fs::read_to_string(
+        repo().join("tests/fixtures/lean_extract/multi_fail_contracts.ves"),
+    )
+    .unwrap();
+    let (fail_definitions, _) = fail_program.split_once("\nfn main()").unwrap();
+    std::fs::write(
+        &source,
+        format!(
+            "{fail_definitions}\n\
+             fn follow(n: u64, which: u64) -> u64 eff [left: Fail[u64], right: Fail[u64], last: Fail[bool]] {{\n\
+                 wrapping_add(descend(n, which), 10000)\n\
+             }}\n\
+             pub fn multi_fail(n: u64, which: u64) -> u64 {{\n\
+                 handle last: Fail[bool] in {{\n\
+                     handle right: Fail[u64] in {{\n\
+                         handle left: Fail[u64] in {{ follow(n, which) }} with {{\n\
+                             return value => wrapping_add(value, 3000),\n\
+                             raise(error, _) => wrapping_add(error, 100),\n\
+                         }}\n\
+                     }} with {{\n\
+                         return value => wrapping_add(value, 2000),\n\
+                         raise(error, _) => wrapping_add(error, 200),\n\
+                     }}\n\
+                 }} with {{\n\
+                     return value => wrapping_add(value, 1000),\n\
+                     raise(error, _) => if error {{ 300 }} else {{ 301 }},\n\
+                 }}\n\
+             }}\n"
+        ),
+    )
+    .unwrap();
+    assert_eq!(
+        compile("multi_fail"),
+        0,
+        "{}",
+        read_stage2_sidecar_notes(&object)
+    );
+    let caller = dir.join("native-labeled-fail.c");
+    let executable = dir.join("native-labeled-fail");
+    std::fs::write(
+        &caller,
+        "#include <stdint.h>\n\
+         extern uint64_t multi_fail(uint64_t, uint64_t);\n\
+         int main(void) {\n\
+             for (uint64_t depth = 0; depth < 32; ++depth) {\n\
+                 if (multi_fail(depth, 0) != 3111) return 1;\n\
+                 if (multi_fail(depth, 1) != 1222) return 2;\n\
+                 if (multi_fail(depth, 2) != 300) return 3;\n\
+                 if (multi_fail(depth, 3) != 16042) return 4;\n\
+             }\n\
+             return 0;\n\
+         }\n",
+    )
+    .unwrap();
+    let output = std::process::Command::new("cc")
+        .arg(caller)
+        .arg(&object)
+        .arg("-o")
+        .arg(&executable)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let status = std::process::Command::new(executable).status().unwrap();
+    assert!(status.success(), "labeled Fail case failed: {status}");
+
+    let forwarding_program = std::fs::read_to_string(
+        repo().join("tests/fixtures/native_handlers/nested_forwarding.ves"),
+    )
+    .unwrap()
+    .replacen("fn main()", "pub fn forwarding_probe()", 1);
+    // The first post-resume addition succeeds, and the second overflows.
+    const SECOND_RESUME_OVERFLOW_ADDEND: i64 = 4_611_686_018_427_387_900;
+    let overflow_program = forwarding_program.replacen(
+        "resume(3) + 1",
+        &format!("resume(3) + {SECOND_RESUME_OVERFLOW_ADDEND}"),
+        1,
+    );
+    let caller = dir.join("native-nested-forwarding.c");
+    let executable = dir.join("native-nested-forwarding");
+    for (program, expected) in [(forwarding_program, 6062), (overflow_program, -1)] {
+        std::fs::write(&source, program).unwrap();
+        assert_eq!(
+            compile("forwarding_probe"),
+            0,
+            "{}",
+            read_stage2_sidecar_notes(&object)
+        );
+        std::fs::write(
+            &caller,
+            format!(
+                "#include <stdint.h>\n\
+                 extern int64_t forwarding_probe(void);\n\
+                 int main(void) {{ return forwarding_probe() != {expected}; }}\n"
+            ),
+        )
+        .unwrap();
+        let output = std::process::Command::new("cc")
+            .arg(&caller)
+            .arg(&object)
+            .arg("-o")
+            .arg(&executable)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let status = std::process::Command::new(&executable).status().unwrap();
+        assert!(
+            status.success(),
+            "nested forwarding expected {expected}, got {status}"
+        );
+    }
+    std::fs::write(
+        &source,
+        "effect Ask { fn ask() -> i64; }\n\
+         effect Look { fn look() -> i64; }\n\
+         fn unwind(inout counter: i64, seen: i64, delta: i64) -> i64 {\n\
+             let value = handle Ask in {\n\
+                 let selected = Ask::ask();\n\
+                 handle Look in {\n\
+                     let change = Look::look();\n\
+                     counter = wrapping_add(counter, change);\n\
+                     if selected > 0 { return counter; }\n\
+                     0\n\
+                 } with {\n\
+                     return value => wrapping_add(value, 100),\n\
+                     look(resume) => resume(delta),\n\
+                 }\n\
+             } with {\n\
+                 return value => wrapping_add(value, 200),\n\
+                 ask(resume) => resume(seen),\n\
+             };\n\
+             wrapping_add(value, 1)\n\
+         }\n\
+         pub fn lexical_control(inout counter: i64, seen: i64, delta: i64, argument: i64) -> i64 {\n\
+             let callback = |x: i64| -> i64 {\n\
+                 if x < 0 { return 0; }\n\
+                 wrapping_mul(x, 2)\n\
+             };\n\
+             let adjusted = unwind(inout counter, seen, delta);\n\
+             wrapping_add(adjusted, wrapping_add(11, callback(argument)))\n\
+         }\n",
+    )
+    .unwrap();
+    assert_eq!(
+        compile("lexical_control"),
+        0,
+        "{}",
+        read_stage2_sidecar_notes(&object)
+    );
+    let caller = dir.join("native-lexical-control.c");
+    let executable = dir.join("native-lexical-control");
+    std::fs::write(
+        &caller,
+        "#include <stdint.h>\n\
+         extern int64_t lexical_control(int64_t *, int64_t, int64_t, int64_t);\n\
+         int main(void) {\n\
+             int64_t counter = 10;\n\
+             if (lexical_control(&counter, 1, 3, -7) != 24 || counter != 13) return 1;\n\
+             if (lexical_control(&counter, -1, -9, 4) != 320 || counter != 4) return 2;\n\
+             return 0;\n\
+         }\n",
+    )
+    .unwrap();
+    let output = std::process::Command::new("cc")
+        .arg(caller)
+        .arg(&object)
+        .arg("-o")
+        .arg(&executable)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let status = std::process::Command::new(executable).status().unwrap();
+    assert!(status.success(), "lexical return case failed: {status}");
+
+    let disjoint = std::fs::read_to_string(repo().join("tests/fixtures/seq/disjoint_slices.ves"))
+        .unwrap()
+        .replacen("fn main()", "pub fn disjoint_probe()", 1);
+    let large_index = disjoint
+        .replace(
+            "scale(inout low, 0, 10);",
+            &format!("scale(inout low, {}, 10);", u64::MAX),
+        )
+        .replace(
+            "scale(inout high, 0, 100);",
+            &format!("scale(inout high, {}, 100);", u64::MAX),
+        );
+    std::fs::write(&source, large_index).unwrap();
+    assert_eq!(
+        compile("disjoint_probe"),
+        0,
+        "{}",
+        read_stage2_sidecar_notes(&object)
+    );
+    let caller = dir.join("native-disjoint-slices.c");
+    let executable = dir.join("native-disjoint-slices");
+    std::fs::write(
+        &caller,
+        "#include <stdint.h>\n\
+         extern uint64_t disjoint_probe(void);\n\
+         int main(void) { return disjoint_probe() != 111; }\n",
+    )
+    .unwrap();
+    let output = std::process::Command::new("cc")
+        .arg(caller)
+        .arg(&object)
+        .arg("-o")
+        .arg(&executable)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let status = std::process::Command::new(executable).status().unwrap();
+    assert!(status.success(), "invalid slice index modified its owner");
+
+    let accepted = std::fs::read(&object).unwrap();
+    let mixed_overlap = disjoint
+        .replace("inout high: Slice[u64]", "in high: Slice[u64]")
+        .replace("scale(inout high, 0, 100);", "let _high_len = high.len();")
+        .replace(
+            "split(inout s[0..mid], inout s[mid..n]);",
+            "split(inout s[0..mid], in s[3..n]);",
+        );
+    std::fs::write(&source, mixed_overlap).unwrap();
+    assert_ne!(compile("disjoint_probe"), 0);
+    assert!(read_stage2_sidecar_notes(&object).contains("stage=native_backend"));
+    assert_eq!(std::fs::read(&object).unwrap(), accepted);
+
+    let linear = std::fs::read_to_string(repo().join("tests/fixtures/seq/linear_elements.ves"))
+        .unwrap()
+        .replacen("fn main()", "pub fn linear_probe()", 1);
+    std::fs::write(&source, &linear).unwrap();
+    assert_eq!(
+        compile("linear_probe"),
+        0,
+        "{}",
+        read_stage2_sidecar_notes(&object)
+    );
+    let caller = dir.join("native-linear-sequences.c");
+    let executable = dir.join("native-linear-sequences");
+    std::fs::write(
+        &caller,
+        "#include <stdint.h>\n\
+         extern uint64_t linear_probe(void);\n\
+         int main(void) { return linear_probe() != 361; }\n",
+    )
+    .unwrap();
+    let output = std::process::Command::new("cc")
+        .arg(caller)
+        .arg(&object)
+        .arg("-o")
+        .arg(&executable)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        std::process::Command::new(executable)
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    let accepted = std::fs::read(&object).unwrap();
+    let forwarded = linear.replace("=> match r.try_get(0)", "=> match peek(in r)");
+    std::fs::write(
+        source,
+        format!("{forwarded}\nfn peek(in r: ChunkSeq[u64]) -> Option[u64] {{ r.try_get(0) }}\n"),
+    )
+    .unwrap();
+    let _ = std::fs::remove_file(sidecar_path(&object, ".err.txt"));
+    assert_ne!(compile("linear_probe"), 0);
+    assert!(read_stage2_sidecar_notes(&object).contains("stage=native_backend"));
+    assert_eq!(std::fs::read(&object).unwrap(), accepted);
+
+    let scaled =
+        std::fs::read_to_string(repo().join("tests/fixtures/loops/scaled_bounds.ves")).unwrap();
+    let (builders, _) = scaled.split_once("\nfn run()").unwrap();
+    std::fs::write(
+        package.join("src/lib.ves"),
+        format!(
+            "{builders}\n\
+             pub fn scaled_probe(at: u64, count: u64) -> u64 {{\n\
+                 handle Fail[RuntimeError] in {{\n\
+                     let data = bytes(16);\n\
+                     let view = data.as_slice();\n\
+                     let a = rd(in view, at);\n\
+                     let b = rd(in view, wrapping_add(at, 1));\n\
+                     let mut output = bytes(8);\n\
+                     wrapping_add(wrapping_add(a, b), pack(inout output, count))\n\
+                 }} with {{ return value => value, raise(_, _) => 7777 }}\n\
+             }}\n"
+        ),
+    )
+    .unwrap();
+    assert_eq!(
+        compile("scaled_probe"),
+        0,
+        "{}",
+        read_stage2_sidecar_notes(&object)
+    );
+    let caller = dir.join("native-scaled-bounds.c");
+    let executable = dir.join("native-scaled-bounds");
+    std::fs::write(
+        &caller,
+        "#include <stdint.h>\n\
+         extern uint64_t scaled_probe(uint64_t, uint64_t);\n\
+         static uint64_t read_reference(uint64_t at) {\n\
+             if (at > 8) return 77;\n\
+             uint64_t value = 0;\n\
+             for (uint64_t i = 0; i < 8; ++i) {\n\
+                 value |= (uint64_t)(uint8_t)((at + i) * 37 + 11) << (i * 8);\n\
+             }\n\
+             return value;\n\
+         }\n\
+         int main(void) {\n\
+             for (uint64_t at = 0; at <= 16; ++at) {\n\
+                 if (scaled_probe(at, 1) != read_reference(at) + read_reference(at + 1) + 1) return 1;\n\
+             }\n\
+             if (scaled_probe(UINT64_MAX, 0) != 77 + read_reference(0)) return 2;\n\
+             if (scaled_probe(8, 2) != 7777) return 3;\n\
+             return 0;\n\
+         }\n",
+    )
+    .unwrap();
+    let output = std::process::Command::new("cc")
+        .arg(caller)
+        .arg(&object)
+        .arg("-o")
+        .arg(&executable)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let status = std::process::Command::new(executable).status().unwrap();
+    assert!(status.success(), "scaled bounds case failed: {status}");
+    native
 }

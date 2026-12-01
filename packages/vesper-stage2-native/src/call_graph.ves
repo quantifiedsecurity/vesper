@@ -1,5 +1,122 @@
 //! Function instances and handler specializations referenced by a native object.
-use @vesper/hybrid-native-backend::scalar::{NO_VALUE};
+use self::closure::{ALIAS_WORDS, closure_factory};
+use self::worker_job::{WorkerBinding};
+use self::typed_effect::{TypedScope};
+use self::scoped_callable::{ScopedCallable, same_scope};
+use @vesper/check-data::types::{TyKind, TyPass};
+use @vesper/check-data::util::{add, inc, n32, u32_at, w};
+use @vesper/hybrid-native-backend::scalar::{MAX_ARGUMENTS, NO_VALUE};
+use @vesper/hybrid-native-backend::x86_64::{QWORD_BITS};
+use @vesper/place-ir::{BlockRow, FnRow, InstRow, Op, Pat, Tag, Term};
+use @vesper/place-ir-lower::ast::{Cl, Eop, FnR, Hd};
+use @vesper/place-ir-lower::lower::{FIELD_PATH_SEPARATOR, L};
+use self::abi::{
+    ScalarKind, abi_width, is_integer, is_private_sequence, product_adt, scalar_kind, sysv_shape
+};
+use self::integer_bounds::{literal_bits};
+use self::patterns::{LITERAL_WORDS};
+use self::consttime::{is_consttime};
+use self::public_resume::{PublicResume, PublicEntry};
+use self::denorm::{denorm_row};
+use self::detfloat::{is_detfloat};
+use self::deferred_resume::{DeferredPerform};
+use self::realtime::{realtime_row};
+use self::rtbus::{rtbus_row};
+use self::region::{RegionScope};
+
+pub const FAIL_EFFECT: Str = "Fail";
+
+// A body made entirely of local operations cannot reach a handler clause.
+// Fail closed on any instruction that can call, signal or transfer control
+// outside this body, including new opcodes.
+pub fn body_uses_only_local_ops(in low: L, name: u32, in graph: CallGraph) -> bool {
+    let number = u32_at(in graph.rows, w(name));
+    if number == 0 {
+        return false;
+    }
+    let row = low.program.function(wrapping_sub(w(number), 1));
+    if row.bc == 0 {
+        return false;
+    }
+    for i in 0..row.bc {
+        let block = low.program.block(add(row.b0, i));
+        for j in 0..block.ic {
+            let inst = low.program.inst(add(block.i0, j));
+            if inst.fallible != 0 {
+                return false;
+            }
+            match inst.op {
+                Op::Const | Op::Unit | Op::Read | Op::Bind | Op::Write | Op::Unary | Op::Binary
+                | Op::Tuple | Op::Data | Op::Project | Op::Loop =>
+                    (),
+                _ => return false,
+            };
+        }
+    }
+    true
+}
+
+// The instruction lowering discharges Fail, DetFloat and ConstTime without
+// runtime evidence.
+pub fn direct_call_effects(in low: L, effects: u32, operation: Option[TailOperation]) -> bool {
+    if operation.is_none() && (realtime_row(in low, effects) || denorm_row(in low, effects)) {
+        return true;
+    }
+    if let Option::Some(op) = operation {
+        if op.peer.is_some() && (realtime_row(in low, effects) || rtbus_row(in low, effects)) {
+            return true;
+        }
+    }
+    let row = low.ctx.types.row(effects);
+    if row.tail != 0 {
+        return false;
+    }
+    for i in 0..w(row.n) {
+        let effect = low.ctx.types.effect_at(add(w(row.a), i));
+        if low.ctx.names.spells(effect.name, in FAIL_EFFECT.as_bytes()) {
+            continue;
+        }
+        if is_detfloat(in low, effect) || is_consttime(in low, effect) {
+            continue;
+        }
+        match operation {
+            Option::Some(op) => if effect.name != op.effect || effect.label != 0 || effect.n != 0 {
+                return false;
+            },
+            Option::None => return false,
+        };
+    }
+    true
+}
+
+// The checked arithmetic errors fit in one ABI word. Validate their shape
+// against the world's declarations and use its actual enum discriminant.
+pub fn arithmetic_error(in low: L, ty: u32) -> (u8, u64) {
+    let adt = product_adt(in low, ty);
+    if low.ctx.names.spells(adt.name, in "ArithOverflow".as_bytes())
+        && !adt.is_enum
+        && adt.vn == 1
+        && low.ctx.world.variant(w(adt.va)).fc == 0
+    {
+        return (ArithmeticFault::Overflow, 0);
+    }
+    if adt.is_enum && low.ctx.names.spells(adt.name, in "RuntimeError".as_bytes()) {
+        let mut tag = NO_VALUE;
+        for i in 0..w(adt.vn) {
+            let variant = low.ctx.world.variant(add(w(adt.va), i));
+            if variant.fc != 0 {
+                return (ArithmeticFault::None, 0);
+            }
+            if low.ctx.names.spells(variant.name, in "DivisionByZero".as_bytes()) {
+                tag = i;
+            }
+        }
+        if tag != NO_VALUE {
+            return (ArithmeticFault::DivisionByZero, tag);
+        }
+    }
+    (ArithmeticFault::None, 0)
+}
 
 pub enum NativeImport: _ {
     None = 0,
@@ -15,7 +132,18 @@ pub enum NativeImport: _ {
     Roundf = 10,
     Fma = 11,
     Fmaf = 12,
-    Count = 13,
+    Calloc = 13,
+    Free = 14,
+    Exit = 15,
+    SeqMake = 16,
+    SeqFree = 17,
+    Memcpy = 18,
+    SeqFault = 19,
+    SeqGrow = 20,
+    StrRelease = 21,
+    StrPushStr = 22,
+    StrPushChar = 23,
+    Count = 24,
 }
 
 pub fn import_symbol(imported: u64) -> Str {
@@ -32,6 +160,17 @@ pub fn import_symbol(imported: u64) -> Str {
         NativeImport::Roundf => "roundf",
         NativeImport::Fma => "fma",
         NativeImport::Fmaf => "fmaf",
+        NativeImport::Calloc => "calloc",
+        NativeImport::Free => "free",
+        NativeImport::Exit => "exit",
+        NativeImport::Memcpy => "memcpy",
+        NativeImport::SeqMake => "vesper_seq_make",
+        NativeImport::SeqFree => "vesper_seq_free",
+        NativeImport::SeqGrow => "vesper_seq_grow",
+        NativeImport::StrRelease => "vesper_str_release",
+        NativeImport::StrPushStr => "vesper_str_push_str",
+        NativeImport::StrPushChar => "vesper_str_push_char",
+        NativeImport::SeqFault => "vesper_seq_fault",
         _ => "",
     }
 }
@@ -42,7 +181,17 @@ pub copy struct CallTarget {
     handler: Option[FailExit],
     operation: Option[TailOperation],
     continuation_return: u64,
+    typed_scope: u64,
+    // Bit positions refer to declared parameters before ABI lowering.
+    pure_arguments: u64,
+    scoped_arguments: u64,
+    selector: Option[ScopedCallable],
+    region: Option[RegionScope],
+    lexical_body: bool,
 }
+
+// Position outside the source function table reserved for the private helper.
+pub const TEXT_ORDER_FUNCTION: u64 = NO_VALUE - 1;
 
 // A tail-resuming clause computes the operation's value. Its caller owns
 // the remainder of the handled body and applies the return clause once.
@@ -52,6 +201,34 @@ pub copy struct TailOperation {
     clause: u64,
     captures: ClauseCaptures,
     state_kind: u8,
+    // This nested clause receives a pointer to a proven local continuation.
+    forwarded_clause: u64,
+    peer: Option[TailPeer],
+}
+
+pub copy struct TailPeer {
+    qualified: u32,
+    clause: u64,
+}
+
+fn peer_clause(peer: Option[TailPeer]) -> u64 {
+    if let Option::Some(other) = peer {
+        other.clause
+    } else {
+        NO_VALUE
+    }
+}
+
+fn same_operation(left: Option[TailOperation], right: Option[TailOperation]) -> bool {
+    if let Option::Some(left) = left {
+        if let Option::Some(right) = right {
+            return left.clause == right.clause
+                && left.forwarded_clause == right.forwarded_clause
+                && peer_clause(left.peer) == peer_clause(right.peer);
+        }
+        return false;
+    }
+    right.is_none()
 }
 
 // A lifted handler body can return directly through either clause. A raise
@@ -73,6 +250,13 @@ pub copy struct FailExit {
     fault: u8,
     tag: u64,
     outer: Option[ArithmeticExit],
+    // The caller handles this arithmetic fault and owns the abort record.
+    forwarded_fault: u8,
+    // Index of the lexical parent that can receive a labeled scalar raise.
+    scalar_parent: u64,
+    region_deferred: bool,
+    // The normal clause runs after the handled scope has ended.
+    return_uses_parent: bool,
 }
 
 pub copy struct ArithmeticExit {
@@ -101,6 +285,41 @@ pub fn needs_environment(route: FailExit) -> bool {
     route.returned_captures.count != 0 || route.raised_captures.count != 0
 }
 
+pub fn uses_parent_control(route: FailExit) -> bool {
+    route.forwarded_fault != ArithmeticFault::None
+        || route.return_uses_parent
+        || route.scalar_parent != NO_VALUE
+}
+
+pub fn uses_abort_pointer(route: FailExit) -> bool {
+    route.propagating || uses_parent_control(route)
+}
+
+pub fn arithmetic_route(handler: Option[FailExit], fault: u8) -> Option[FailExit] {
+    if let Option::Some(route) = handler {
+        if route.fault == fault {
+            return Option::Some(route);
+        }
+        if let Option::Some(exit) = route.outer {
+            if exit.fault == fault {
+                let mut outer = route;
+                outer.raised = exit.raised;
+                outer.tag = exit.tag;
+                outer.bind_error = exit.bind_error;
+                outer.unused_resume = exit.unused_resume;
+                outer.raised_captures.count = 0;
+                return Option::Some(outer);
+            }
+        }
+        if route.forwarded_fault == fault {
+            let mut forwarded = route;
+            forwarded.raised = NO_VALUE;
+            return Option::Some(forwarded);
+        }
+    }
+    Option::None
+}
+
 pub enum ArithmeticFault: _ {
     None = 0,
     Overflow = 1,
@@ -108,13 +327,177 @@ pub enum ArithmeticFault: _ {
 }
 
 pub struct CallGraph {
+    worker: Option[WorkerBinding],
     rows: ChunkSeq[u32],
     indices: ChunkSeq[u64],
     imports: ChunkSeq[u64],
     pending: ChunkSeq[CallTarget],
+    readonly_text: ChunkSeq[ReadonlyText],
+    scalar_handlers: ChunkSeq[FailExit],
+    lexical_owners: ChunkSeq[bool],
+    builder_symbols: ChunkSeq[bool],
+    deferred_performs: ChunkSeq[Option[DeferredPerform]],
+    typed_scopes: ChunkSeq[TypedScope],
+    public_plan: Option[PublicResume],
+    public_entry: Option[PublicEntry],
+}
+
+pub copy struct ReadonlyText {
+    symbol: u64,
+    name: u32,
+}
+
+fn matches_region_route(existing: Option[FailExit], handler: Option[FailExit]) -> bool {
+    if let Option::Some(left) = existing {
+        if let Option::Some(right) = handler {
+            return left.region_deferred
+                && right.region_deferred
+                && left.scalar_parent == right.scalar_parent;
+        }
+        return false;
+    }
+    handler.is_none()
 }
 
 impl CallGraph {
+    pub fn discover_builder(inout self, index: u64) -> u64 {
+        let symbol = self.discover(index);
+        if symbol == NO_VALUE {
+            return NO_VALUE;
+        }
+        if symbol >= self.builder_symbols.len() {
+            self.builder_symbols.resize(inc(symbol), false);
+        }
+        if !self.builder_symbols.try_set(symbol, true) {
+            return NO_VALUE;
+        }
+        symbol
+    }
+
+    pub fn remember_scalar_handler(inout self, route: FailExit) -> u64 {
+        for i in 0..self.scalar_handlers.len() {
+            if let Option::Some(old) = self.scalar_handlers.try_get(i) {
+                if old.raised == route.raised && old.scalar_parent == route.scalar_parent {
+                    return i;
+                }
+            }
+        }
+        let id = self.scalar_handlers.len();
+        self.scalar_handlers.push(route);
+        id
+    }
+
+    pub fn bind_typed_scope(inout self, scope: TypedScope) -> u64 {
+        for i in 0..self.typed_scopes.len() {
+            if let Option::Some(bound) = self.typed_scopes.try_get(i) {
+                if bound.parent == scope.parent
+                    && bound.clause == scope.clause
+                    && bound.argument == scope.argument
+                    && bound.result == scope.result
+                {
+                    return i;
+                }
+            }
+        }
+        let id = self.typed_scopes.len();
+        self.typed_scopes.push(scope);
+        id
+    }
+
+    pub fn with_typed_scope(inout self, index: u64, scope: u64) -> u64 {
+        for i in 0..self.pending.len() {
+            if let Option::Some(target) = self.pending.try_get(i) {
+                if target.function == index && target.typed_scope == scope {
+                    return i;
+                }
+            }
+        }
+        let id = self.pending.len();
+        self.pending.push(CallTarget {
+            function: index,
+            imported: NativeImport::None,
+            handler: Option::None,
+            operation: Option::None,
+            continuation_return: NO_VALUE,
+            typed_scope: scope,
+            pure_arguments: 0,
+            scoped_arguments: 0,
+            selector: Option::None,
+            region: Option::None,
+            lexical_body: false
+        });
+        id
+    }
+
+    pub fn scoped_selector(inout self, index: u64, scope: ScopedCallable) -> u64 {
+        for i in 0..self.pending.len() {
+            if let Option::Some(target) = self.pending.try_get(i) {
+                if target.function == index {
+                    if let Option::Some(existing) = target.selector {
+                        if same_scope(existing, scope) {
+                            return i;
+                        }
+                    }
+                }
+            }
+        }
+        let id = self.pending.len();
+        self.pending.push(CallTarget {
+            function: index,
+            imported: NativeImport::None,
+            handler: Option::None,
+            operation: Option::None,
+            continuation_return: NO_VALUE,
+            typed_scope: NO_VALUE,
+            pure_arguments: 0,
+            scoped_arguments: 0,
+            selector: Option::Some(scope),
+            region: Option::None,
+            lexical_body: false
+        });
+        id
+    }
+
+    pub fn with_region_route(
+        inout self,
+        index: u64,
+        scope: RegionScope,
+        handler: Option[FailExit]
+    ) -> u64 {
+        for i in 0..self.pending.len() {
+            if let Option::Some(target) = self.pending.try_get(i) {
+                if target.function == index && matches_region_route(target.handler, handler) {
+                    if let Option::Some(other) = target.region {
+                        if other.capability == scope.capability
+                            && other.capacity == scope.capacity
+                            && other.borrowed == scope.borrowed
+                            && other.brand == scope.brand
+                            && other.borrowed_brand == scope.borrowed_brand
+                            && other.fail_ty == scope.fail_ty
+                        {
+                            return i;
+                        }
+                    }
+                }
+            }
+        }
+        let id = self.pending.len();
+        self.pending.push(CallTarget {
+            function: index,
+            imported: NativeImport::None,
+            handler: handler,
+            operation: Option::None,
+            continuation_return: NO_VALUE,
+            typed_scope: NO_VALUE,
+            pure_arguments: 0,
+            scoped_arguments: 0,
+            selector: Option::None,
+            region: Option::Some(scope),
+            lexical_body: false
+        });
+        id
+    }
+
     pub fn handled(inout self, index: u64, route: FailExit) -> u64 {
         self.scoped(index, route, Option::None, NO_VALUE)
     }
@@ -126,19 +509,39 @@ impl CallGraph {
         operation: Option[TailOperation],
         finish: u64
     ) -> u64 {
-        let clause = match operation {
-            Option::Some(op) => op.clause,
-            Option::None => NO_VALUE
-        };
+        self.scoped_with_pure(index, route, operation, finish, 0)
+    }
+
+    pub fn scoped_with_pure(
+        inout self,
+        index: u64,
+        route: FailExit,
+        operation: Option[TailOperation],
+        finish: u64,
+        pure_arguments: u64
+    ) -> u64 {
+        self.scoped_with_callables(index, route, operation, finish, pure_arguments, 0)
+    }
+
+    pub fn scoped_with_callables(
+        inout self,
+        index: u64,
+        route: FailExit,
+        operation: Option[TailOperation],
+        finish: u64,
+        pure_arguments: u64,
+        scoped_arguments: u64
+    ) -> u64 {
         for i in 0..self.pending.len() {
             if let Option::Some(target) = self.pending.try_get(i) {
-                let other = match target.operation {
-                    Option::Some(op) => op.clause,
-                    Option::None => NO_VALUE
-                };
                 if target.function == index
                     && target.continuation_return == finish
-                    && other == clause
+                    && target.pure_arguments == pure_arguments
+                    && target.scoped_arguments == scoped_arguments
+                    && target.selector.is_none()
+                    && target.typed_scope == NO_VALUE
+                    && target.region.is_none()
+                    && same_operation(target.operation, operation)
                 {
                     if let Option::Some(existing) = target.handler {
                         if existing.normal == route.normal
@@ -147,6 +550,10 @@ impl CallGraph {
                             && existing.label == route.label
                             && existing.propagating == route.propagating
                             && outer_clause(existing) == outer_clause(route)
+                            && existing.forwarded_fault == route.forwarded_fault
+                            && existing.scalar_parent == route.scalar_parent
+                            && existing.region_deferred == route.region_deferred
+                            && existing.return_uses_parent == route.return_uses_parent
                         {
                             return i;
                         }
@@ -160,20 +567,57 @@ impl CallGraph {
             imported: NativeImport::None,
             handler: Option::Some(route),
             operation: operation,
-            continuation_return: finish
+            continuation_return: finish,
+            typed_scope: NO_VALUE,
+            pure_arguments: pure_arguments,
+            scoped_arguments: scoped_arguments,
+            selector: Option::None,
+            region: Option::None,
+            lexical_body: false
         });
         id
     }
 
     pub fn with_operation(inout self, index: u64, op: TailOperation) -> u64 {
+        self.with_pure_arguments(index, Option::Some(op), 0)
+    }
+
+    pub fn with_pure_arguments(
+        inout self,
+        index: u64,
+        operation: Option[TailOperation],
+        pure_arguments: u64
+    ) -> u64 {
+        self.with_exit_operation(index, operation, pure_arguments, false)
+    }
+
+    pub fn with_exit_operation(
+        inout self,
+        index: u64,
+        operation: Option[TailOperation],
+        pure_arguments: u64,
+        lexical_body: bool
+    ) -> u64 {
+        if operation.is_none() && pure_arguments == 0 {
+            return if lexical_body {
+                NO_VALUE
+            } else {
+                self.discover(index)
+            };
+        }
         for i in 0..self.pending.len() {
             if let Option::Some(target) = self.pending.try_get(i) {
-                if target.function == index && target.handler.is_none() {
-                    if let Option::Some(other) = target.operation {
-                        if other.clause == op.clause {
-                            return i;
-                        }
-                    }
+                if target.function == index
+                    && target.handler.is_none()
+                    && target.region.is_none()
+                    && target.selector.is_none()
+                    && target.typed_scope == NO_VALUE
+                    && target.continuation_return == NO_VALUE
+                    && target.pure_arguments == pure_arguments
+                    && target.lexical_body == lexical_body
+                    && same_operation(target.operation, operation)
+                {
+                    return i;
                 }
             }
         }
@@ -182,8 +626,14 @@ impl CallGraph {
             function: index,
             imported: NativeImport::None,
             handler: Option::None,
-            operation: Option::Some(op),
-            continuation_return: NO_VALUE
+            operation: operation,
+            continuation_return: NO_VALUE,
+            typed_scope: NO_VALUE,
+            pure_arguments: pure_arguments,
+            scoped_arguments: 0,
+            selector: Option::None,
+            region: Option::None,
+            lexical_body: lexical_body
         });
         id
     }
@@ -194,6 +644,9 @@ impl CallGraph {
                 if target.function == index
                     && target.continuation_return == finish
                     && target.handler.is_none()
+                    && target.region.is_none()
+                    && target.selector.is_none()
+                    && target.typed_scope == NO_VALUE
                 {
                     return i;
                 }
@@ -205,7 +658,13 @@ impl CallGraph {
             imported: NativeImport::None,
             handler: Option::None,
             operation: Option::None,
-            continuation_return: finish
+            continuation_return: finish,
+            typed_scope: NO_VALUE,
+            pure_arguments: 0,
+            scoped_arguments: 0,
+            selector: Option::None,
+            region: Option::None,
+            lexical_body: false
         });
         id
     }
@@ -224,7 +683,13 @@ impl CallGraph {
             imported: NativeImport::None,
             handler: Option::None,
             operation: Option::None,
-            continuation_return: NO_VALUE
+            continuation_return: NO_VALUE,
+            typed_scope: NO_VALUE,
+            pure_arguments: 0,
+            scoped_arguments: 0,
+            selector: Option::None,
+            region: Option::None,
+            lexical_body: false
         });
         id
     }
@@ -246,8 +711,798 @@ impl CallGraph {
             imported: imported,
             handler: Option::None,
             operation: Option::None,
-            continuation_return: NO_VALUE
+            continuation_return: NO_VALUE,
+            typed_scope: NO_VALUE,
+            pure_arguments: 0,
+            scoped_arguments: 0,
+            selector: Option::None,
+            region: Option::None,
+            lexical_body: false
         });
         id
     }
+
+    pub fn discover_text_order(inout self) -> u64 {
+        for i in 0..self.pending.len() {
+            if let Option::Some(target) = self.pending.try_get(i) {
+                if target.function == TEXT_ORDER_FUNCTION {
+                    return i;
+                }
+            }
+        }
+        let id = self.pending.len();
+        self.pending.push(CallTarget {
+            function: TEXT_ORDER_FUNCTION,
+            imported: NativeImport::None,
+            handler: Option::None,
+            operation: Option::None,
+            continuation_return: NO_VALUE,
+            typed_scope: NO_VALUE,
+            pure_arguments: 0,
+            scoped_arguments: 0,
+            selector: Option::None,
+            region: Option::None,
+            lexical_body: false
+        });
+        id
+    }
+
+    pub fn discover_readonly_text(inout self, name: u32) -> u64 {
+        for i in 0..self.readonly_text.len() {
+            if let Option::Some(existing) = self.readonly_text.try_get(i) {
+                if existing.name == name {
+                    return existing.symbol;
+                }
+            }
+        }
+        let id = self.pending.len();
+        // Function and literal relocation IDs share the writer's insertion order.
+        // The separate record gives this pending slot its read-only payload.
+        self.pending.push(CallTarget {
+            function: NO_VALUE,
+            imported: NativeImport::None,
+            handler: Option::None,
+            operation: Option::None,
+            continuation_return: NO_VALUE,
+            typed_scope: NO_VALUE,
+            pure_arguments: 0,
+            scoped_arguments: 0,
+            selector: Option::None,
+            region: Option::None,
+            lexical_body: false
+        });
+        self.readonly_text.push(ReadonlyText { symbol: id, name: name });
+        id
+    }
+
+    pub fn readonly_text_at(in self, symbol: u64) -> Option[u32] {
+        for i in 0..self.readonly_text.len() {
+            if let Option::Some(entry) = self.readonly_text.try_get(i) {
+                if entry.symbol == symbol {
+                    return Option::Some(entry.name);
+                }
+            }
+        }
+        Option::None
+    }
+}
+
+const FAIL_RAISE: Str = "Fail::raise";
+
+pub fn is_raise(in low: L, inst: InstRow) -> bool {
+    inst.op == Op::Call
+        && low.ctx.names.spells(n32(low.program.op(inst.a)), in FAIL_RAISE.as_bytes())
+}
+
+pub fn uses_parameter(in low: L, f: FnR, name: u32, in graph: CallGraph) -> bool {
+    let id = u32_at(in graph.rows, w(f.name));
+    if id == 0 {
+        return true;
+    }
+    let row = low.program.function(wrapping_sub(w(id), 1));
+    for i in 0..row.bc {
+        let b = low.program.block(add(row.b0, i));
+        for j in 0..b.ic {
+            let inst = low.program.inst(add(b.i0, j));
+            for at in inst.a..add(inst.a, inst.n) {
+                let word = low.program.op(at);
+                let tag = low.program.tag(at);
+                if (tag == Tag::Name && word == w(name))
+                    || (tag == Tag::OptName && word == inc(w(name)))
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+pub fn only_returned_instruction(in low: L, body: FnR, in graph: CallGraph) -> Option[InstRow] {
+    let number = u32_at(in graph.rows, w(body.name));
+    if number != 0 {
+        let row = low.program.function(wrapping_sub(w(number), 1));
+        let b = low.program.block(row.b0);
+        if row.bc == 1 && b.ic == 1 && b.term == Term::Return && b.tn == 1 {
+            let inst = low.program.inst(b.i0);
+            if low.program.op(b.ta) == w(inst.dest) {
+                return Option::Some(inst);
+            }
+        }
+    }
+    Option::None
+}
+
+pub fn body_raises(in low: L, body: FnR, in graph: CallGraph) -> bool {
+    let row_id = u32_at(in graph.rows, w(body.name));
+    if row_id == 0 {
+        return false;
+    }
+    let row = low.program.function(wrapping_sub(w(row_id), 1));
+    for i in 0..row.bc {
+        let b = low.program.block(add(row.b0, i));
+        for j in 0..b.ic {
+            let inst = low.program.inst(add(b.i0, j));
+            if inst.op == Op::Call {
+                let callee = low.ast.fn_index(n32(low.program.op(inst.a)));
+                if callee < low.ast.fns.len()
+                    && (low.ast.function(callee).effects != low.ctx.types.empty_row
+                        || closure_factory(in low, low.ast.function(callee), in graph).is_some())
+                {
+                    return true;
+                }
+            }
+            if inst.op == Op::Handle
+                || inst.op == Op::Try
+                || is_raise(in low, inst)
+                || (inst.fallible != 0
+                    && (inst.op == Op::Binary || inst.op == Op::Unary || inst.op == Op::Seq))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+pub fn function_item_shape(in low: L, f: FnR, ty: u32) -> bool {
+    let arrow = low.ctx.types.node(ty);
+    if arrow.kind != TyKind::Fn || w(arrow.n) != f.param_count || arrow.r != f.result {
+        return false;
+    }
+    for i in 0..f.param_count {
+        let p = low.ast.param(add(f.param_start, i));
+        if low.ctx.types.arg(ty, i) != p.ty
+            || low.ctx.types.param_pass(ty, i) != p.pass
+            || is_private_sequence(scalar_kind(in low, p.ty))
+        {
+            return false;
+        }
+    }
+    true
+}
+
+pub const STATEFUL_RESUME_ARITY: u64 = 2;
+
+pub fn handler_operation(in low: L, h: Hd, inspect_body: bool) -> Option[TailOperation] {
+    // An installed label does not change implicit, innermost-effect dispatch.
+    // Call arity and effect rows still reject explicit user capability requests.
+    if h.arg_ty_count != 0 || h.op_count != 1 {
+        return Option::None;
+    }
+    let effect = low.ast.effect_decl(low.ast.effect_index(h.eff_name));
+    let clause = low.ast.clause(inc(h.return_clause));
+    let declared = low.ast.eop(effect.op_start);
+    if effect.op_count != 1 || effect.generic_count != 0 || declared.name != clause.name {
+        return Option::None;
+    }
+    tail_operation(in low, h, clause, declared, inspect_body, false)
+}
+
+pub fn tail_operation(
+    in low: L,
+    h: Hd,
+    clause: Cl,
+    declared: Eop,
+    inspect_body: bool,
+    allows_unit: bool
+) -> Option[TailOperation] {
+    let extra = if h.has_state {
+        STATEFUL_RESUME_ARITY
+    } else {
+        1
+    };
+    if clause.pattern_count != add(declared.param_count, extra) {
+        return Option::None;
+    }
+    let index = lifted_function(in low, clause.body, in HANDLER_CLAUSE_PREFIX);
+    if index == NO_VALUE {
+        return Option::None;
+    }
+    let f = low.ast.function(index);
+    let captures = match clause_captures(in low, f, clause.pattern_count, 0) {
+        Option::Some(layout) => layout,
+        Option::None => return Option::None,
+    };
+    let first = add(f.param_start, captures.count);
+    let result = scalar_kind(in low, declared.result);
+    if !sysv_shape(in low, f)
+        || (!inspect_body && !direct_call_effects(in low, f.effects, Option::None))
+        || (abi_width(result) == 0 && !(allows_unit && result == ScalarKind::Unit))
+    {
+        return Option::None;
+    }
+    for i in 0..declared.param_count {
+        let formal = low.ast.param(add(first, i));
+        let param = low.ast.param(add(declared.param_start, i));
+        let pattern = low.ast.pt(low.ast.x(add(clause.pattern_start, i)));
+        if pattern.kind != Pat::Bind
+            || formal.name != n32(pattern.a)
+            || formal.ty != param.ty
+            || param.pass == TyPass::Inout
+            || abi_width(scalar_kind(in low, param.ty)) == 0
+        {
+            return Option::None;
+        }
+    }
+    let mut resume_index = declared.param_count;
+    let mut state_kind = ScalarKind::Unsupported;
+    if h.has_state {
+        let pattern = low.ast.pt(low.ast.x(add(clause.pattern_start, resume_index)));
+        let param = low.ast.param(add(first, resume_index));
+        state_kind = scalar_kind(in low, param.ty);
+        if pattern.kind != Pat::Bind || n32(pattern.a) != param.name || abi_width(state_kind) == 0 {
+            return Option::None;
+        }
+        resume_index = inc(resume_index);
+    }
+    let resume = low.ast.pt(low.ast.x(add(clause.pattern_start, resume_index)));
+    let formal = low.ast.param(add(first, resume_index));
+    let arrow = low.ctx.types.node(formal.ty);
+    if resume.kind != Pat::Bind
+        || formal.name != n32(resume.a)
+        || arrow.kind != TyKind::Fn
+        || w(arrow.n) != if h.has_state
+    {
+        STATEFUL_RESUME_ARITY
+    } else {
+        1
+    }
+    || low.ctx.types.arg(formal.ty, 0) != declared.result || arrow.r != f.result {
+        return Option::None;
+    }
+    let mut qualified = ChunkSeq::new[u8]();
+    for i in 0..low.ctx.names.size(h.eff_name) {
+        qualified.push(low.ctx.names.byte(h.eff_name, i));
+    }
+    qualified.extend(in "::".as_bytes());
+    for i in 0..low.ctx.names.size(clause.name) {
+        qualified.push(low.ctx.names.byte(clause.name, i));
+    }
+    Option::Some(TailOperation {
+        effect: h.eff_name,
+        qualified: low.ctx.names.lookup(in qualified.as_slice()),
+        clause: index,
+        captures: captures,
+        state_kind: state_kind,
+        forwarded_clause: NO_VALUE,
+        peer: Option::None
+    })
+}
+
+pub fn block_bit(block: u64) -> u64 {
+    wrapping_shl_u64(1, wrapping_u32(block))
+}
+
+pub fn clause_captures(in low: L, f: FnR, explicit: u64, first: u64) -> Option[ClauseCaptures] {
+    if explicit > f.param_count {
+        return Option::None;
+    }
+    let count = wrapping_sub(f.param_count, explicit);
+    if count > QWORD_BITS {
+        return Option::None;
+    }
+    let mut layout = ClauseCaptures { first: first, count: count, singles: 0, doubles: 0 };
+    for i in 0..count {
+        let param = low.ast.param(add(f.param_start, i));
+        let kind = scalar_kind(in low, param.ty);
+        if param.pass == TyPass::Inout || (abi_width(kind) == 0 && kind != ScalarKind::Unit) {
+            return Option::None;
+        }
+        if kind == ScalarKind::F32 {
+            layout.singles = layout.singles | block_bit(i);
+        }
+        if kind == ScalarKind::F64 {
+            layout.doubles = layout.doubles | block_bit(i);
+        }
+    }
+    Option::Some(layout)
+}
+
+pub const CALL_COUNT: u64 = 1;
+pub const CALL_ARGUMENTS: u64 = 2;
+pub const ARGUMENT_WORDS: u64 = 4;
+pub const HANDLE_POOL: u64 = 2;
+pub const HANDLE_ALIASES: u64 = 3;
+pub const HANDLE_FIRST_ALIAS: u64 = 4;
+pub const HANDLER_BODY_PREFIX: Str = "$handler_body_";
+pub fn call_arity(in low: L, inst: InstRow) -> u64 {
+    let count = low.program.op(add(inst.a, CALL_COUNT));
+    if count > MAX_ARGUMENTS {
+        return NO_VALUE;
+    }
+    let type_args = add(CALL_ARGUMENTS, wrapping_mul(count, ARGUMENT_WORDS));
+    if inst.op == Op::Indirect {
+        return if inst.n == type_args { count } else { NO_VALUE };
+    }
+    let capability = inc(type_args);
+    if inst.n != inc(capability)
+        || low.program.op(add(inst.a, type_args)) != 0
+        || (low.program.op(add(inst.a, capability)) != 0 && !is_raise(in low, inst))
+    {
+        return NO_VALUE;
+    }
+    count
+}
+
+pub fn lifted_function(in low: L, body: u64, in prefix: Str) -> u64 {
+    for index in 0..low.ast.fns.len() {
+        let f = low.ast.function(index);
+        if f.body == body && low.ctx.names.has_prefix(f.name, in prefix.as_bytes()) {
+            return index;
+        }
+    }
+    NO_VALUE
+}
+
+const ABORT_PREFIX_HANDLER_LIMIT: u64 = 32;
+
+// Recognize a nullary operation at entry, possibly behind handlers that
+// prepare no state, take no captures, and cannot intercept that operation.
+// These prefixes have no effects or ownership changes of their own.
+pub fn enters_abort_operation(
+    in low: L,
+    body: FnR,
+    op: TailOperation,
+    in graph: CallGraph
+) -> bool {
+    let mut name = body.name;
+    for depth in 0..ABORT_PREFIX_HANDLER_LIMIT {
+        let number = u32_at(in graph.rows, w(name));
+        if number == 0 {
+            return false;
+        }
+        let row = low.program.function(wrapping_sub(w(number), 1));
+        if row.bc == 0 {
+            return false;
+        }
+        let block = low.program.block(row.b0);
+        if block.ic == 0 {
+            return false;
+        }
+        let first = low.program.inst(block.i0);
+        if first.op == Op::Call {
+            return depth != 0
+                && low.program.op(first.a) == w(op.qualified)
+                && call_arity(in low, first) == 0;
+        }
+        if first.op != Op::Handle
+            || first.n != inc(HANDLE_FIRST_ALIAS)
+            || low.program.op(first.a) != 0
+            || low.program.op(add(first.a, HANDLE_ALIASES)) != 0
+            || low.program.op(add(first.a, HANDLE_FIRST_ALIAS)) != 0
+        {
+            return false;
+        }
+        let pool = low.program.op(add(first.a, HANDLE_POOL));
+        let mut next = NO_VALUE;
+        for i in 0..low.ast.hds.len() {
+            let nested = low.ast.handler(i);
+            if nested.pool == pool && !nested.has_state && nested.eff_name != op.effect {
+                next = lifted_function(in low, nested.body, in HANDLER_BODY_PREFIX);
+                break;
+            }
+        }
+        if next == NO_VALUE {
+            return false;
+        }
+        name = low.ast.function(next).name;
+    }
+    false
+}
+
+pub fn is_call(op: u8) -> bool {
+    op == Op::Call || op == Op::Indirect
+}
+
+pub fn handler_body(in low: L, inst: InstRow) -> u64 {
+    let pool = low.program.op(add(inst.a, HANDLE_POOL));
+    for i in 0..low.ast.hds.len() {
+        let h = low.ast.handler(i);
+        if h.pool == pool {
+            return lifted_function(in low, h.body, in HANDLER_BODY_PREFIX);
+        }
+    }
+    NO_VALUE
+}
+
+pub fn shared_capture_row(in low: L, f: FnR) -> Option[FnRow] {
+    if f.ext_count != 0 {
+        for i in 0..low.program.fns.len() {
+            let row = low.program.function(i);
+            if row.name == f.name {
+                return Option::Some(row);
+            }
+        }
+    }
+    Option::None
+}
+
+// Sink captures named by a lifted body are external places in Place IR.
+// The native ABI passes a scalar by address when that body writes it.
+pub fn writes_body_capture(in low: L, f: FnR, row: FnRow, name: u32) -> bool {
+    for i in 0..f.ext_count {
+        if low.ast.ext(add(f.ext_start, i)) == name {
+            for b in 0..row.bc {
+                let block = low.program.block(add(row.b0, b));
+                for j in 0..block.ic {
+                    let inst = low.program.inst(add(block.i0, j));
+                    if inst.op == Op::Write && low.program.op(inst.a) == w(name) {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+    }
+    false
+}
+
+pub fn write_place(in low: L, display: u32) -> (u32, u64) {
+    let length = low.ctx.names.size(display);
+    for i in 0..length {
+        if low.ctx.names.byte(display, i) == FIELD_PATH_SEPARATOR {
+            let mut root = ChunkSeq::new[u8]();
+            let mut member = ChunkSeq::new[u8]();
+            for j in 0..i {
+                root.push(low.ctx.names.byte(display, j));
+            }
+            for j in inc(i)..length {
+                member.push(low.ctx.names.byte(display, j));
+            }
+            return (
+                low.ctx.names.lookup(in root.as_slice()),
+                w(low.ctx.names.lookup(in member.as_slice()))
+            );
+        }
+    }
+    (display, NO_VALUE)
+}
+
+pub const PLAIN_READ_WORDS: u64 = 4;
+
+pub const READ_PATH: u64 = 1;
+
+pub const READ_PROJECTIONS: u64 = 3;
+
+pub const ARGUMENT_VALUE: u64 = 1;
+
+pub const ARGUMENT_ROOT: u64 = 2;
+
+pub const BRANCH_TRUE: u64 = 1;
+
+pub const BRANCH_FALSE: u64 = 2;
+
+pub const BRANCH_WORDS: u64 = BRANCH_FALSE + 1;
+
+// A literal short-circuit guard fixes the successor and can make a latent
+// checked operation unreachable.
+pub fn literal_successor(in low: L, b: BlockRow) -> u64 {
+    if b.tn != BRANCH_WORDS {
+        return NO_VALUE;
+    }
+    let condition = low.program.op(b.ta);
+    for i in 0..b.ic {
+        let inst = low.program.inst(wrapping_sub(add(b.i0, b.ic), inc(i)));
+        if w(inst.dest) == condition {
+            if inst.op != Op::Const || inst.n != LITERAL_WORDS {
+                return NO_VALUE;
+            }
+            return match literal_bits(in low, inst.a, ScalarKind::Bool) {
+                Option::Some(bit) =>
+                    low.program.op(add(b.ta, if bit == 0 { BRANCH_FALSE } else { BRANCH_TRUE })),
+                Option::None => NO_VALUE,
+            };
+        }
+    }
+    NO_VALUE
+}
+
+pub const JUMP_ARGUMENT_COUNT: u64 = 1;
+
+pub const JUMP_ARGUMENT: u64 = 2;
+
+pub const HANDLER_CLAUSE_PREFIX: Str = "$handler_clause_";
+
+pub fn call_argument(at: u64, index: u64) -> u64 {
+    add(add(at, CALL_ARGUMENTS), wrapping_mul(index, ARGUMENT_WORDS))
+}
+
+pub fn argument_root(in low: L, at: u64) -> u32 {
+    // Place IR uses symbol + 1 for optional names, with zero for no root.
+    n32(wrapping_sub(low.program.op(add(at, ARGUMENT_ROOT)), 1))
+}
+
+pub fn block_parameter(in low: L, b: BlockRow) -> u64 {
+    let incoming = low.program.op(add(b.ha, BLOCK_INCOMING_COUNT));
+    let first = add(BLOCK_HEADER_WORDS, wrapping_mul(incoming, BLOCK_INCOMING_WORDS));
+    if b.hn == inc(first) {
+        low.program.op(add(b.ha, first))
+    } else {
+        NO_VALUE
+    }
+}
+
+pub fn tail_call(in low: L, row: FnRow, b: BlockRow, inst: InstRow, index: u64) -> bool {
+    if !is_call(inst.op) || inc(index) != add(b.i0, b.ic) {
+        return false;
+    }
+    let mut block = b;
+    let mut value = w(inst.dest);
+    // An if or match can forward the call result through empty join blocks.
+    for step in 0..row.bc {
+        if block.term == Term::Return {
+            return block.tn == 1 && low.program.op(block.ta) == value;
+        }
+        if block.term != Term::Jump
+            || block.tn != inc(JUMP_ARGUMENT)
+            || low.program.op(add(block.ta, JUMP_ARGUMENT_COUNT)) != 1
+            || low.program.op(add(block.ta, JUMP_ARGUMENT)) != value
+        {
+            return false;
+        }
+        let target = low.program.op(block.ta);
+        if target >= row.bc {
+            return false;
+        }
+        block = low.program.block(add(row.b0, target));
+        value = block_parameter(in low, block);
+        if block.ic != 0 || value == NO_VALUE {
+            return false;
+        }
+    }
+    false
+}
+
+// Prove that each use of the continuation is a tail call and that every
+// path from the clause entry reaches one. A value returned directly from
+// an operation clause would instead abandon the enclosing computation.
+pub fn direct_resumptions(
+    in low: L,
+    f: FnR,
+    resume: u32,
+    tail_only: bool,
+    in graph: CallGraph
+) -> bool {
+    resumptions_with_operation(in low, f, resume, tail_only, NO_VALUE, in graph)
+}
+
+pub fn resumptions_with_operation(
+    in low: L,
+    f: FnR,
+    resume: u32,
+    tail_only: bool,
+    allowed: u64,
+    in graph: CallGraph
+) -> bool {
+    let number = u32_at(in graph.rows, w(f.name));
+    if number == 0 {
+        return false;
+    }
+    let row = low.program.function(wrapping_sub(w(number), 1));
+    let mut guaranteed = ChunkSeq::new[bool]();
+    let formal = low.ast.param(wrapping_sub(add(f.param_start, f.param_count), 1));
+    let arity = w(low.ctx.types.node(formal.ty).n);
+    guaranteed.resize(row.bc, false);
+    let mut saw_forwarded = false;
+    for i in 0..row.bc {
+        let b = low.program.block(add(row.b0, i));
+        let mut pointer = NO_VALUE;
+        for j in b.i0..add(b.i0, b.ic) {
+            let inst = low.program.inst(j);
+            if inst.op == Op::Read && low.program.op(inst.a) == w(resume) {
+                if pointer != NO_VALUE
+                    || inst.n != PLAIN_READ_WORDS
+                    || low.program.op(add(inst.a, READ_PROJECTIONS)) != 0
+                {
+                    return false;
+                }
+                pointer = w(inst.dest);
+            } else if inst.op == Op::Indirect {
+                if pointer == NO_VALUE
+                    || low.program.op(inst.a) != pointer
+                    || call_arity(in low, inst) != arity
+                    || (tail_only && !tail_call(in low, row, b, inst, j))
+                {
+                    return false;
+                }
+                for arg in 0..arity {
+                    if low.program.op(add(call_argument(inst.a, arg), ARGUMENT_VALUE)) == pointer {
+                        return false;
+                    }
+                }
+                let _ = guaranteed.try_set(i, true);
+                pointer = NO_VALUE;
+            } else {
+                let forwarded = allowed != NO_VALUE
+                    && inst.op == Op::Call
+                    && low.program.op(inst.a) == allowed
+                    && call_arity(in low, inst) != NO_VALUE;
+                saw_forwarded = saw_forwarded || forwarded;
+                if !forwarded
+                    && inst.op != Op::Const
+                    && inst.op != Op::Read
+                    && inst.op != Op::Unary
+                    && inst.op != Op::Binary
+                    && (inst.op != Op::Write || low.program.op(inst.a) == w(resume))
+                    && (tail_only || inst.op != Op::Bind)
+                {
+                    return false;
+                }
+                for at in inst.a..add(inst.a, inst.n) {
+                    if low.program.tag(at) == Tag::Value && low.program.op(at) == pointer {
+                        return false;
+                    }
+                }
+            }
+        }
+        if pointer != NO_VALUE {
+            return false;
+        }
+    }
+    if !tail_only {
+        return allowed == NO_VALUE || saw_forwarded;
+    }
+    for _ in 0..row.bc {
+        let mut changed = false;
+        for i in 0..row.bc {
+            if guaranteed.try_get(i).unwrap_or(false) {
+                continue;
+            }
+            let b = low.program.block(add(row.b0, i));
+            let reaches = if b.term == Term::Jump {
+                guaranteed.try_get(low.program.op(b.ta)).unwrap_or(false)
+            } else if b.term == Term::Branch {
+                guaranteed.try_get(low.program.op(add(b.ta, BRANCH_TRUE))).unwrap_or(false)
+                    && guaranteed.try_get(low.program.op(add(b.ta, BRANCH_FALSE))).unwrap_or(false)
+            } else {
+                false
+            };
+            if reaches {
+                let _ = guaranteed.try_set(i, true);
+                changed = true;
+            }
+        }
+        if !changed || guaranteed.try_get(0).unwrap_or(false) {
+            break;
+        }
+    }
+    guaranteed.try_get(0).unwrap_or(false)
+}
+
+// When the body's only instruction is a nullary operation, its complete
+// continuation is the return clause. Pass its native function address so
+// the operation clause can alias the continuation or compute after calling it.
+pub fn returns_operation(in low: L, body: FnR, op: TailOperation, in graph: CallGraph) -> bool {
+    if let Option::Some(call) = only_returned_instruction(in low, body, in graph) {
+        return call.op == Op::Call
+            && low.program.op(call.a) == w(op.qualified)
+            && call_arity(in low, call) == 0;
+    }
+    false
+}
+
+// In a capture-free body a leading nullary operation has no live inputs.
+// Its continuation can enter the body with the operation's result as its
+// sole ABI argument, then execute the remaining instructions normally.
+pub fn starts_with_operation(in low: L, body: FnR, op: TailOperation, in graph: CallGraph) -> bool {
+    let number = u32_at(in graph.rows, w(body.name));
+    if body.param_count != 0 || number == 0 {
+        return false;
+    }
+    let row = low.program.function(wrapping_sub(w(number), 1));
+    if row.bc == 0 {
+        return false;
+    }
+    let b = low.program.block(row.b0);
+    if b.ic == 0 {
+        return false;
+    }
+    let call = low.program.inst(b.i0);
+    let kind = scalar_kind(in low, call.ty);
+    call.op == Op::Call
+        && low.program.op(call.a) == w(op.qualified)
+        && call_arity(in low, call) == 0
+        && (is_integer(kind) || kind == ScalarKind::Bool)
+}
+
+// Both handlers have the same exit point when the outer body returns the
+// inner handle directly and its return clause is the identity.
+pub fn transparent_scope(in low: L, body: FnR, ret: FnR, in graph: CallGraph) -> bool {
+    if ret.param_count != 1 || ret.result != low.ast.param(ret.param_start).ty {
+        return false;
+    }
+    if let Option::Some(inst) = only_returned_instruction(in low, body, in graph) {
+        if inst.op == Op::Handle {
+            if let Option::Some(read) = only_returned_instruction(in low, ret, in graph) {
+                return read.op == Op::Read
+                    && read.n == PLAIN_READ_WORDS
+                    && low.program.op(read.a) == w(low.ast.param(ret.param_start).name)
+                    && low.program.path(low.program.op(add(read.a, READ_PATH))).n == 0;
+            }
+        }
+    }
+    false
+}
+pub const BLOCK_HEADER_WORDS: u64 = 4;
+pub const BLOCK_INCOMING_COUNT: u64 = 1;
+pub const BLOCK_INCOMING_WORDS: u64 = 2;
+// Where resuming only runs a local return clause, the operation clause can
+// call the enclosing handler and use the return clause as its continuation.
+pub fn forwarded_operation(
+    in low: L,
+    h: Hd,
+    body: FnR,
+    ret: FnR,
+    parent: TailOperation,
+    in graph: CallGraph
+) -> Option[TailOperation] {
+    if !sysv_shape(in low, ret) || !body_uses_only_local_ops(in low, ret.name, in graph) {
+        return Option::None;
+    }
+    let op = match handler_operation(in low, h, true) {
+        Option::Some(op) => op,
+        Option::None => return Option::None,
+    };
+    let clause = low.ast.function(op.clause);
+    if clause.param_count != inc(op.captures.count)
+        || !returns_operation(in low, body, op, in graph)
+    {
+        return Option::None;
+    }
+    let resume = low.ast.param(wrapping_sub(add(clause.param_start, clause.param_count), 1));
+    if function_item_shape(in low, ret, resume.ty)
+        && resumptions_with_operation(
+            in low,
+            clause,
+            resume.name,
+            false,
+            w(parent.qualified),
+            in graph
+        )
+    {
+        let mut routed = parent;
+        routed.forwarded_clause = op.clause;
+        return Option::Some(routed);
+    }
+    Option::None
+}
+pub fn capture_root(in low: L, inst: InstRow, name: u32) -> u32 {
+    for i in 0..low.program.op(add(inst.a, HANDLE_ALIASES)) {
+        let at = add(add(inst.a, HANDLE_FIRST_ALIAS), wrapping_mul(i, ALIAS_WORDS));
+        if n32(low.program.op(at)) == name {
+            return n32(low.program.op(inc(at)));
+        }
+    }
+    n32(NO_VALUE)
+}
+
+pub fn capture_passes_address(in low: L, f: FnR, row: Option[FnRow], name: u32, pass: u8) -> bool {
+    if pass == TyPass::Inout {
+        return true;
+    }
+    if let Option::Some(row) = row {
+        return writes_body_capture(in low, f, row, name);
+    }
+    false
 }

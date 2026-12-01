@@ -1,11 +1,11 @@
 //! Collect native function and data definitions and link them into the host process.
-use crate as host;
 use cranelift_codegen::binemit::Reloc;
 use cranelift_codegen::ir;
 use cranelift_module::ModuleDeclarations;
 use cranelift_module::ModuleRelocTarget;
 use cranelift_module::{FuncId, Linkage, Module};
 use std::collections::HashMap;
+use vesper_native_link as host;
 
 pub fn host_declaration((symbol, linkage): (String, Linkage)) -> host::Declaration {
     let linkage = match linkage {

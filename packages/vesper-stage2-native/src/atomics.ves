@@ -1,0 +1,283 @@
+//! Canonical, nonescaping Atomic[u64] cells in the private native frame.
+
+use @vesper/check-data::types::{TyPass};
+use @vesper/check-data::util::{add, n32, w};
+use @vesper/check-data::world::{AtomicBuiltin};
+use @vesper/hybrid-native-backend::scalar::{
+    ATOMIC_ADD, ATOMIC_LOAD, FENCE, LOAD, NO_VALUE, STACK_ADDRESS
+};
+use @vesper/hybrid-native-backend::x86_64::{QWORD_BITS};
+use @vesper/place-ir::{FnRow, InstRow, Op, Pat, Tag};
+use @vesper/place-ir-lower::ast::{FnR};
+use @vesper/place-ir-lower::lower::{L};
+use self::abi::{ScalarKind, scalar_kind};
+use self::call_graph::{
+    ARGUMENT_VALUE, PLAIN_READ_WORDS, READ_PATH, READ_PROJECTIONS, call_argument, call_arity
+};
+use self::native::{
+    BIND_NAME, BIND_PATTERN, Function, HOME_BYTES, HOME_SLOT, READ_PASS, scalar_argument
+};
+use self::worker_job::{WorkerBinding, WorkerRole, worker_field};
+
+const ATOMIC_LOAD_ARGUMENTS: u64 = 2;
+const ATOMIC_ADD_ARGUMENTS: u64 = 3;
+const MEMORY_ORDER_LOAD: u64 = 1;
+const MEMORY_ORDER_ADD: u64 = 2;
+const ATOMIC_OPERAND_ADD: u64 = 1;
+const MAX_LOCAL_ATOMICS: u64 = 16;
+const UNBOUND_ATOMIC: u32 = 4294967295;
+const BORROWED_ATOMIC: u64 = MAX_LOCAL_ATOMICS;
+const MEMORY_ORDER_TYPE: Str = "MemoryOrder";
+const RELAXED: Str = "MemoryOrder::Relaxed";
+const ACQUIRE: Str = "MemoryOrder::Acquire";
+const RELEASE: Str = "MemoryOrder::Release";
+const ACQ_REL: Str = "MemoryOrder::AcqRel";
+const SEQ_CST: Str = "MemoryOrder::SeqCst";
+
+copy struct Cell {
+    constructor: u32,
+    owner: u32,
+}
+
+copy struct CellValue {
+    value: u64,
+    cell: u64,
+}
+
+pub struct AtomicFrame {
+    cells: ChunkSeq[Cell],
+    bytes: u64,
+}
+
+pub fn atomic_operation(in low: L, call: InstRow) -> u8 {
+    if call.op == Op::Call {
+        low.ctx.world.atomic_builtin(n32(low.program.op(call.a)))
+    } else {
+        AtomicBuiltin::None
+    }
+}
+
+fn value_cell(in values: ChunkSeq[CellValue], id: u64) -> u64 {
+    for i in 0..values.len() {
+        if let Option::Some(value) = values.try_get(i) {
+            if value.value == id {
+                return value.cell;
+            }
+        }
+    }
+    NO_VALUE
+}
+
+fn binding_cell(in cells: ChunkSeq[Cell], owner: u32) -> u64 {
+    for i in 0..cells.len() {
+        if let Option::Some(cell) = cells.try_get(i) {
+            if cell.owner == owner {
+                return i;
+            }
+        }
+    }
+    NO_VALUE
+}
+
+fn definition(in low: L, row: FnRow, id: u64) -> Option[InstRow] {
+    for block in row.b0..add(row.b0, row.bc) {
+        let b = low.program.block(block);
+        for i in b.i0..add(b.i0, b.ic) {
+            let inst = low.program.inst(i);
+            if w(inst.dest) == id {
+                return Option::Some(inst);
+            }
+        }
+    }
+    Option::None
+}
+
+fn legal_order(in low: L, row: FnRow, argument: u64, operation: u8) -> bool {
+    let value = low.program.op(add(argument, ARGUMENT_VALUE));
+    let order = match definition(in low, row, value) {
+        Option::Some(def) => def,
+        Option::None => return false,
+    };
+    if order.op != Op::Data
+        || !low.ctx.names.spells(low.ctx.types.name(order.ty), in MEMORY_ORDER_TYPE.as_bytes())
+    {
+        return false;
+    }
+    let name = n32(low.program.op(order.a));
+    low.ctx.names.spells(name, in RELAXED.as_bytes())
+        || low.ctx.names.spells(name, in ACQUIRE.as_bytes())
+        || low.ctx.names.spells(name, in SEQ_CST.as_bytes())
+        || (operation == AtomicBuiltin::FetchAdd
+            && (low.ctx.names.spells(name, in RELEASE.as_bytes())
+                || low.ctx.names.spells(name, in ACQ_REL.as_bytes())))
+}
+
+pub fn plan_atomic_frame(
+    in low: L,
+    f: FnR,
+    row: FnRow,
+    worker: Option[WorkerBinding],
+    role: u8
+) -> Option[AtomicFrame] {
+    let mut cells = ChunkSeq::new[Cell]();
+    if low.ctx.world.atomic_targets.len() == 0 {
+        return Option::Some(AtomicFrame { cells: cells, bytes: 0 });
+    }
+    let mut values = ChunkSeq::new[CellValue]();
+    let mut publish = UNBOUND_ATOMIC;
+    let mut constructor = UNBOUND_ATOMIC;
+    if role == WorkerRole::Owner {
+        if let Option::Some(bound) = worker {
+            publish = bound.plan.job_value;
+            constructor = bound.plan.atomic_constructor;
+        }
+    }
+    for block in row.b0..add(row.b0, row.bc) {
+        let b = low.program.block(block);
+        for i in b.i0..add(b.i0, b.ic) {
+            let inst = low.program.inst(i);
+            let op = atomic_operation(in low, inst);
+            if op == AtomicBuiltin::New {
+                if (block != row.b0 && inst.dest != constructor)
+                    || cells.len() >= MAX_LOCAL_ATOMICS
+                    || call_arity(in low, inst) != 1
+                    || scalar_kind(in low, inst.ty) != ScalarKind::AtomicWord
+                {
+                    return Option::None;
+                }
+                values.push(CellValue { value: w(inst.dest), cell: cells.len() });
+                cells.push(Cell { constructor: inst.dest, owner: UNBOUND_ATOMIC });
+            } else if scalar_kind(in low, inst.ty) == ScalarKind::AtomicWord {
+                if let Option::Some(bound) = worker {
+                    let root = if role == WorkerRole::Owner {
+                        bound.plan.job_owner
+                    } else {
+                        low.ast.param(f.param_start).name
+                    };
+                    if (role == WorkerRole::Owner || role == WorkerRole::Callback)
+                        && worker_field(in low, bound.plan.job_type, inst, root)
+                            == bound.plan.atomic_field
+                        && low.program.op(add(inst.a, READ_PASS)) == TyPass::In
+                    {
+                        values.push(CellValue { value: w(inst.dest), cell: BORROWED_ATOMIC });
+                        continue;
+                    }
+                }
+                if inst.op != Op::Read
+                    || inst.n != PLAIN_READ_WORDS
+                    || low.program.op(add(inst.a, READ_PASS)) != TyPass::In
+                    || low.program.op(add(inst.a, READ_PROJECTIONS)) != 0
+                    || low.program.path(low.program.op(add(inst.a, READ_PATH))).n != 0
+                {
+                    return Option::None;
+                }
+                let owner = n32(low.program.op(inst.a));
+                let cell = binding_cell(in cells, owner);
+                if cell == NO_VALUE {
+                    return Option::None;
+                }
+                values.push(CellValue { value: w(inst.dest), cell: cell });
+            }
+            let receiver = if op == AtomicBuiltin::Load || op == AtomicBuiltin::FetchAdd {
+                let count = if op == AtomicBuiltin::Load {
+                    ATOMIC_LOAD_ARGUMENTS
+                } else {
+                    ATOMIC_ADD_ARGUMENTS
+                };
+                let order = if op == AtomicBuiltin::Load {
+                    MEMORY_ORDER_LOAD
+                } else {
+                    MEMORY_ORDER_ADD
+                };
+                let recv = call_argument(inst.a, 0);
+                let source = add(recv, ARGUMENT_VALUE);
+                if call_arity(in low, inst) != count
+                    || low.program.op(recv) != TyPass::In
+                    || value_cell(in values, low.program.op(source)) == NO_VALUE
+                    || !legal_order(in low, row, call_argument(inst.a, order), op)
+                {
+                    return Option::None;
+                }
+                source
+            } else {
+                NO_VALUE
+            };
+            for at in inst.a..add(inst.a, inst.n) {
+                if low.program.tag(at) != Tag::Value {
+                    continue;
+                }
+                let value = low.program.op(at);
+                let cell = value_cell(in values, value);
+                if cell == NO_VALUE || at == receiver {
+                    continue;
+                }
+                if inst.op == Op::Data && inst.dest == publish && value == w(constructor) {
+                    continue;
+                }
+                if inst.op != Op::Bind
+                    || at != inst.a
+                    || low.program.op(add(inst.a, BIND_PATTERN)) != Pat::Bind
+                {
+                    return Option::None;
+                }
+                let owner = n32(low.program.op(add(inst.a, BIND_NAME)));
+                let old = cells
+                    .try_get(cell)
+                    .unwrap_or(Cell { constructor: UNBOUND_ATOMIC, owner: UNBOUND_ATOMIC });
+                if old.owner != UNBOUND_ATOMIC
+                    || w(old.constructor) != value
+                    || binding_cell(in cells, owner) != NO_VALUE
+                {
+                    return Option::None;
+                }
+                let _ = cells.try_set(cell, Cell { constructor: old.constructor, owner: owner });
+            }
+        }
+        for at in b.ta..add(b.ta, b.tn) {
+            if low.program.tag(at) == Tag::Value
+                && value_cell(in values, low.program.op(at)) != NO_VALUE
+            {
+                return Option::None;
+            }
+        }
+    }
+    let bytes = wrapping_mul(cells.len(), HOME_BYTES);
+    Option::Some(AtomicFrame { cells: cells, bytes: bytes })
+}
+
+pub fn lower_atomic(in low: L, inst: InstRow, op: u8, block: u64, inout m: Function) -> u64 {
+    let first = call_argument(inst.a, 0);
+    if op == AtomicBuiltin::New {
+        for i in 0..m.atomic_frame.cells.len() {
+            if let Option::Some(cell) = m.atomic_frame.cells.try_get(i) {
+                if cell.constructor == inst.dest {
+                    let initial = scalar_argument(in low, first, ScalarKind::U64, block, inout m);
+                    if initial == NO_VALUE {
+                        return NO_VALUE;
+                    }
+                    let offset = add(m.atomic_home, wrapping_mul(i, HOME_BYTES));
+                    let pointer = m.record(STACK_ADDRESS, HOME_SLOT, offset, 0);
+                    m.store_addressed(pointer, initial, ScalarKind::U64, 0);
+                    return pointer;
+                }
+            }
+        }
+        return NO_VALUE;
+    }
+    let pointer = scalar_argument(in low, first, ScalarKind::AtomicWord, block, inout m);
+    if pointer == NO_VALUE {
+        return NO_VALUE;
+    }
+    if op == AtomicBuiltin::Load {
+        let load = if m.aarch64 { ATOMIC_LOAD } else { LOAD };
+        let value = m.record(load, pointer, 0, QWORD_BITS);
+        let _ = m.record(FENCE, 0, 0, 0);
+        return value;
+    }
+    let operand = call_argument(inst.a, ATOMIC_OPERAND_ADD);
+    let value = scalar_argument(in low, operand, ScalarKind::U64, block, inout m);
+    if value == NO_VALUE {
+        return NO_VALUE;
+    }
+    m.record(ATOMIC_ADD, pointer, value, QWORD_BITS)
+}

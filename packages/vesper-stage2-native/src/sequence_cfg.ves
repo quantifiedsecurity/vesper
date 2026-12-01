@@ -1,0 +1,122 @@
+//! Reachability and domination for a frame sequence plan with no loops.
+//!
+//! Each reachable block in this plan executes at most once per activation.
+//! Synthetic blocks disconnected from entry never contribute storage needs.
+use @vesper/check-data::util::{add};
+use @vesper/hybrid-native-backend::x86_64::{QWORD_BITS};
+use @vesper/place-ir::{FnRow, Tag};
+use @vesper/place-ir-lower::lower::{L};
+use self::call_graph::{block_bit};
+
+fn successors(in low: L, row: FnRow, id: u64) -> u64 {
+    let from = low.program.block(add(row.b0, id));
+    let mut targets: u64 = 0;
+    for at in from.ta..add(from.ta, from.tn) {
+        if low.program.tag(at) == Tag::Block && low.program.op(at) < row.bc {
+            targets = targets | block_bit(low.program.op(at));
+        }
+    }
+    targets
+}
+
+// Builders need their destination block to execute at most once. The rest
+// of the function may contain cycles where it reads the existing buffer.
+pub fn reaches(in low: L, row: FnRow, start: u64, target: u64, omit: u64, nonempty: bool) -> bool {
+    let avoided = if omit < row.bc { block_bit(omit) } else { 0 };
+    let mut queued = if nonempty {
+        successors(in low, row, start)
+    } else {
+        block_bit(start)
+    };
+    let mut visited = avoided;
+    for _ in 0..row.bc {
+        let pending = queued & ~visited;
+        if pending == 0 {
+            return false;
+        }
+        let id = widen_u64(trailing_zeros_u64(pending));
+        if id == target {
+            return true;
+        }
+        visited = visited | block_bit(id);
+        queued = queued | successors(in low, row, id);
+    }
+    false
+}
+
+pub struct SequenceCfg {
+    order: ChunkSeq[u64],
+    predecessors: ChunkSeq[u64],
+    dominators: ChunkSeq[u64],
+}
+
+impl SequenceCfg {
+    pub fn dominates(in self, before: u64, after: u64) -> bool {
+        let dominators = self.dominators.try_get(after).unwrap_or(0);
+        before < self.dominators.len() && (dominators & block_bit(before)) != 0
+    }
+}
+
+pub fn sequence_cfg(in low: L, row: FnRow) -> Option[SequenceCfg] {
+    if row.bc == 0 || row.bc > QWORD_BITS {
+        return Option::None;
+    }
+    let mut predecessors = ChunkSeq::new[u64]();
+    predecessors.resize(row.bc, 0);
+    for b in 0..row.bc {
+        let from = low.program.block(add(row.b0, b));
+        for at in from.ta..add(from.ta, from.tn) {
+            if low.program.tag(at) == Tag::Block {
+                let to = low.program.op(at);
+                let parents = match predecessors.try_get(to) {
+                    Option::Some(mask) => mask,
+                    Option::None => return Option::None,
+                };
+                let _ = predecessors.try_set(to, parents | block_bit(b));
+            }
+        }
+    }
+    if predecessors.try_get(0) != Option::Some(0) {
+        return Option::None;
+    }
+    let mut dominators = ChunkSeq::new[u64]();
+    dominators.resize(row.bc, 0);
+    let mut order = ChunkSeq::new[u64]();
+    let mut visited: u64 = 0;
+    let mut reached: u64 = 0;
+    for _ in 0..row.bc {
+        let mut advanced = false;
+        for b in 0..row.bc {
+            let bit = block_bit(b);
+            let parents = predecessors.try_get(b).unwrap_or(0);
+            if (visited & bit) != 0 || (parents & ~visited) != 0 {
+                continue;
+            }
+            advanced = true;
+            visited = visited | bit;
+            let live_parents = parents & reached;
+            if b != 0 && live_parents == 0 {
+                continue;
+            }
+            let mut common = reached;
+            for p in 0..row.bc {
+                if (live_parents & block_bit(p)) != 0 {
+                    common = common & dominators.try_get(p).unwrap_or(0);
+                }
+            }
+            reached = reached | bit;
+            let _ = predecessors.try_set(b, live_parents);
+            let _ = dominators.try_set(b, common | bit);
+            order.push(b);
+        }
+        if !advanced {
+            break;
+        }
+    }
+    for i in 0..row.bc {
+        if (visited & block_bit(i)) == 0 {
+            return Option::None;
+        }
+    }
+    Option::Some(SequenceCfg { order: order, predecessors: predecessors, dominators: dominators })
+}

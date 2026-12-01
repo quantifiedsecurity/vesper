@@ -1,0 +1,381 @@
+//! A scalar continuation whose lexical captures and resume argument are public.
+use @vesper/check-data::types::{TyKind, TyPass};
+use @vesper/check-data::util::{add, inc, n32, u32_at, w};
+use @vesper/hybrid-native-backend::scalar::{LOAD, NO_VALUE, STACK_ADDRESS};
+use @vesper/hybrid-native-backend::x86_64::{WIN64_ARGUMENTS};
+use @vesper/place-ir::{FnRow, InstRow, Op, Pat, Tag, Term};
+use @vesper/place-ir-lower::ast::{FnR};
+use @vesper/place-ir-lower::lower::{L};
+use self::abi::{ScalarKind, abi_width, is_integer, scalar_kind};
+use self::call_abi::{CallArguments};
+use self::call_graph::{
+    CallGraph, CallTarget, HANDLE_ALIASES, HANDLER_BODY_PREFIX, HANDLER_CLAUSE_PREFIX, NativeImport,
+    TailOperation, call_argument, call_arity, direct_resumptions, handler_operation, lifted_function
+};
+use self::consttime::{declares_consttime};
+use self::native::{Function, HOME_BYTES, HOME_SLOT, captured_value, handler_call, scalar_argument};
+
+pub copy struct PublicResume {
+    body: u64,
+    finish: u64,
+    clause: u64,
+    perform: u64,
+    resume_ty: u32,
+}
+
+pub copy struct PublicEntry {
+    resume: PublicResume,
+    // In the body, replace `perform` with GP argument zero; in the clause,
+    // invoke the known continuation through the lexical frame loan.
+    body_code: u64,
+    clause_code: u64,
+    finish_code: u64,
+}
+
+pub copy struct PublicRoute {
+    entry: PublicEntry,
+    body: bool,
+    clause: bool,
+}
+
+pub fn resume_route(in graph: CallGraph, symbol: u64) -> Option[PublicRoute] {
+    if let Option::Some(entry) = graph.public_entry {
+        let body = entry.body_code == symbol;
+        let clause = entry.clause_code == symbol;
+        if body || clause || entry.finish_code == symbol {
+            return Option::Some(PublicRoute { entry: entry, body: body, clause: clause });
+        }
+    }
+    Option::None
+}
+
+impl Function {
+    pub fn resumed_body(in self) -> bool {
+        match self.public_route {
+            Option::Some(route) => route.body,
+            Option::None => false,
+        }
+    }
+
+    pub fn at_resume(in self, inst: InstRow, first: bool) -> bool {
+        if self.continuation_return == NO_VALUE {
+            return false;
+        }
+        match self.public_route {
+            Option::Some(route) => route.body && route.entry.resume.perform == inst.a,
+            Option::None => first,
+        }
+    }
+}
+
+fn row_of(in low: L, in graph: CallGraph, f: FnR) -> Option[FnRow] {
+    let row = u32_at(in graph.rows, w(f.name));
+    if row == 0 {
+        Option::None
+    } else {
+        Option::Some(low.program.function(wrapping_sub(w(row), 1)))
+    }
+}
+
+fn public_word(in low: L, ty: u32) -> bool {
+    let node = low.ctx.types.node(ty);
+    let kind = scalar_kind(in low, ty);
+    !(node.name == low.ctx.world.k.region_box || node.name == low.ctx.world.k.watermark)
+        && (is_integer(kind) || kind == ScalarKind::Bool || kind == ScalarKind::Unit)
+}
+
+fn body_perform(in low: L, in graph: CallGraph, body: FnR, op: TailOperation) -> Option[InstRow] {
+    let row = match row_of(in low, in graph, body) {
+        Option::Some(row) => row,
+        Option::None => return Option::None,
+    };
+    if row.bc != 1 || body.param_count == 0 || body.param_count >= WIN64_ARGUMENTS {
+        return Option::None;
+    }
+    let block = low.program.block(row.b0);
+    if block.term != Term::Return {
+        return Option::None;
+    }
+    let mut operation: Option[InstRow] = Option::None;
+    for i in block.i0..add(block.i0, block.ic) {
+        let inst = low.program.inst(i);
+        if inst.op == Op::Call
+            && low.program.op(inst.a) == w(op.qualified)
+            && call_arity(in low, inst) == 0
+            && operation.is_none()
+        {
+            operation = Option::Some(inst);
+        } else if inst.op != Op::Const
+            && inst.op != Op::Read
+            && (operation.is_none() || (inst.op != Op::Unary && inst.op != Op::Binary))
+        {
+            // Before the perform, only pure reads and constants can be
+            // reconstructed on resumption without moving observable work.
+            return Option::None;
+        }
+    }
+    operation
+}
+
+fn single_resume(in low: L, in graph: CallGraph, clause: FnR) -> bool {
+    let row = match row_of(in low, in graph, clause) {
+        Option::Some(row) => row,
+        Option::None => return false,
+    };
+    let mut seen = false;
+    for block in 0..row.bc {
+        let b = low.program.block(add(row.b0, block));
+        for i in b.i0..add(b.i0, b.ic) {
+            if low.program.inst(i).op == Op::Indirect {
+                if block != 0 || seen {
+                    return false;
+                }
+                seen = true;
+            }
+        }
+        for i in b.ta..add(b.ta, b.tn) {
+            if low.program.tag(i) == Tag::Block && low.program.op(i) <= block {
+                return false;
+            }
+        }
+    }
+    seen
+}
+
+// Every source of bits in this subset is a plain integer or boolean from
+// the typed public ABI, a literal, or an expression over those values.
+// Reject secret aggregates, references, imports, arbitrary indirect calls,
+// and any unresolved instruction type. This is stricter than propagating
+// taint through arbitrary mixed public and secret input programs.
+fn closed_public(in low: L, plan: PublicResume, op: TailOperation) -> bool {
+    for i in 0..low.ast.fns.len() {
+        let f = low.ast.function(i);
+        if !f.has_body || !public_word(in low, f.result) || f.ext_count != 0 {
+            return false;
+        }
+        for j in 0..f.param_count {
+            let p = low.ast.param(add(f.param_start, j));
+            if p.pass == TyPass::Inout
+                || (!public_word(in low, p.ty) && (i != plan.clause || j +% 1 != f.param_count))
+            {
+                return false;
+            }
+        }
+    }
+    let clause = low.ast.function(plan.clause);
+    for i in 0..low.program.fns.len() {
+        let row = low.program.function(i);
+        let in_clause = row.name == clause.name;
+        for block in row.b0..add(row.b0, row.bc) {
+            let b = low.program.block(block);
+            if b.term != Term::Return && b.term != Term::Jump && b.term != Term::Branch {
+                return false;
+            }
+            for j in b.i0..add(b.i0, b.ic) {
+                let inst = low.program.inst(j);
+                if !public_word(in low, inst.ty)
+                    && !(in_clause
+                        && inst.op == Op::Read
+                        && low.ctx.types.kind(inst.ty) == TyKind::Fn)
+                {
+                    return false;
+                }
+                match inst.op {
+                    Op::Const | Op::Read | Op::Unary | Op::Binary | Op::Bind | Op::Unit
+                    | Op::Handle => {},
+                    Op::Indirect => if !in_clause {
+                        return false;
+                    },
+                    Op::Call =>
+                        if low.program.op(inst.a) != w(op.qualified)
+                            && low.ast.fn_index(n32(low.program.op(inst.a))) >= low.ast.fns.len()
+                    {
+                        return false;
+                    },
+                    _ => return false,
+                };
+            }
+        }
+    }
+    true
+}
+
+pub fn public_plan(in low: L, in graph: CallGraph) -> Option[PublicResume] {
+    if low.ast.hds.len() != 1 {
+        return Option::None;
+    }
+    let h = low.ast.handler(0);
+    if h.has_state
+        || h.arg_ty_count != 0
+        || !low.ast.effect_decl(low.ast.effect_index(h.eff_name)).linear
+    {
+        return Option::None;
+    }
+    let op = match handler_operation(in low, h, false) {
+        Option::Some(op) => op,
+        Option::None => return Option::None,
+    };
+    let ret = low.ast.clause(h.return_clause);
+    let pattern = low.ast.pt(low.ast.x(ret.pattern_start));
+    let body = lifted_function(in low, h.body, in HANDLER_BODY_PREFIX);
+    let finish = lifted_function(in low, ret.body, in HANDLER_CLAUSE_PREFIX);
+    if body == NO_VALUE
+        || finish == NO_VALUE
+        || op.captures.count != 0
+        || ret.pattern_count != 1
+        || pattern.kind != Pat::Bind
+    {
+        return Option::None;
+    }
+    let computation = low.ast.function(body);
+    let returning = low.ast.function(finish);
+    let clause = low.ast.function(op.clause);
+    let continuation = low.ast.param(clause.param_start);
+    let resume = low.ctx.types.node(continuation.ty);
+    if returning.param_count != 1
+        || returning.result != clause.result
+        || low.ast.param(returning.param_start).ty != computation.result
+        || low.ast.param(returning.param_start).name != n32(pattern.a)
+        || clause.param_count != 1
+        || !public_word(in low, clause.result)
+        || abi_width(scalar_kind(in low, clause.result)) == 0
+        || resume.kind != TyKind::Fn
+        || resume.n != 1
+        || resume.r != clause.result
+        || !direct_resumptions(in low, clause, continuation.name, false, in graph)
+        || !single_resume(in low, in graph, clause)
+    {
+        return Option::None;
+    }
+    let perform = match body_perform(in low, in graph, computation, op) {
+        Option::Some(inst) => inst,
+        Option::None => return Option::None,
+    };
+    if low.ctx.types.arg(continuation.ty, 0) != perform.ty
+        || abi_width(scalar_kind(in low, perform.ty)) == 0
+    {
+        return Option::None;
+    }
+    let proof = PublicResume {
+        body: body,
+        finish: finish,
+        clause: op.clause,
+        perform: perform.a,
+        resume_ty: perform.ty
+    };
+    if closed_public(in low, proof, op) {
+        Option::Some(proof)
+    } else {
+        Option::None
+    }
+}
+
+fn fresh_target(index: u64, finish: u64, inout graph: CallGraph) -> u64 {
+    let symbol = graph.pending.len();
+    graph.pending.push(CallTarget {
+        function: index,
+        imported: NativeImport::None,
+        handler: Option::None,
+        operation: Option::None,
+        continuation_return: finish,
+        typed_scope: NO_VALUE,
+        pure_arguments: 0,
+        scoped_arguments: 0,
+        selector: Option::None,
+        region: Option::None,
+        lexical_body: false
+    });
+    symbol
+}
+
+pub fn lower_public_handle(
+    in low: L,
+    owner: FnR,
+    inst: InstRow,
+    block: u64,
+    plan: PublicResume,
+    inout m: Function,
+    inout graph: CallGraph
+) -> u64 {
+    if !declares_consttime(in low, owner.effects)
+        || graph.public_entry.is_some()
+        || m.handler.is_some()
+        || m.operation.is_some()
+    {
+        return NO_VALUE;
+    }
+    let body = low.ast.function(plan.body);
+    let aliases = low.program.op(add(inst.a, HANDLE_ALIASES));
+    if body.param_count > aliases || wrapping_mul(body.param_count, HOME_BYTES) > m.capture_bytes {
+        return NO_VALUE;
+    }
+    let base = m.capture_home();
+    for i in 0..body.param_count {
+        let p = low.ast.param(add(body.param_start, i));
+        let kind = scalar_kind(in low, p.ty);
+        let value = captured_value(in low, owner, inst, block, p.name, kind, inout m);
+        if value == NO_VALUE || abi_width(kind) == 0 {
+            return NO_VALUE;
+        }
+        m.store_cell(value, add(base, wrapping_mul(i, HOME_BYTES)), kind);
+    }
+    let finish = graph.discover(plan.finish);
+    if finish == NO_VALUE {
+        return NO_VALUE;
+    }
+    let body_code = fresh_target(plan.body, finish, inout graph);
+    let clause_code = fresh_target(plan.clause, NO_VALUE, inout graph);
+    graph
+        .public_entry = Option::Some(PublicEntry {
+            resume: plan,
+            body_code: body_code,
+            clause_code: clause_code,
+            finish_code: finish
+        });
+    let pointer = m.record(STACK_ADDRESS, HOME_SLOT, base, 0);
+    handler_call(
+        in low,
+        owner,
+        low.ast.function(plan.clause),
+        clause_code,
+        inst,
+        block,
+        pointer,
+        scalar_kind(in low, inst.ty),
+        NO_VALUE,
+        Option::None,
+        inout m
+    )
+}
+
+pub fn invoke_public_resume(
+    in low: L,
+    inst: InstRow,
+    block: u64,
+    entry: PublicEntry,
+    inout m: Function
+) -> u64 {
+    if inst.op != Op::Indirect || call_arity(in low, inst) != 1 {
+        return NO_VALUE;
+    }
+    let value = scalar_argument(
+        in low,
+        call_argument(inst.a, 0),
+        scalar_kind(in low, entry.resume.resume_ty),
+        block,
+        inout m
+    );
+    let pointer = m.read(add(m.arguments, low.program.op(inst.a)), block);
+    if value == NO_VALUE || pointer == NO_VALUE {
+        return NO_VALUE;
+    }
+    let mut args = CallArguments::new();
+    args.push(value, 0, inout m);
+    let body = low.ast.function(entry.resume.body);
+    for i in 0..body.param_count {
+        let kind = scalar_kind(in low, low.ast.param(add(body.param_start, i)).ty);
+        let captured = m.record(LOAD, pointer, wrapping_mul(i, HOME_BYTES), abi_width(kind));
+        args.push(captured, 0, inout m);
+    }
+    args.call(entry.body_code, scalar_kind(in low, inst.ty), false, inout m)
+}

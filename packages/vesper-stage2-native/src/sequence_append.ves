@@ -1,0 +1,384 @@
+//! Capacity proof for a private, recursively borrowed append buffer.
+//!
+//! On each taken edge the unsigned induction variable is strictly below the
+//! unchanged end, so incrementing it cannot wrap. The unique append occurs
+//! before the recursive call, and the other edge returns without mutation.
+use @vesper/check-data::types::{TyPass};
+use @vesper/check-data::util::{add, inc, n32, w};
+use @vesper/hybrid-native-backend::scalar::{NO_VALUE};
+use @vesper/place-ir::{BlockRow, FnRow, InstRow, Op, Term};
+use @vesper/place-ir-lower::ast::{FnR};
+use @vesper/place-ir-lower::lower::{L};
+use self::abi::{ScalarKind, scalar_kind};
+use self::call_graph::{
+    ARGUMENT_ROOT, ARGUMENT_VALUE, BRANCH_FALSE, BRANCH_TRUE, JUMP_ARGUMENT, JUMP_ARGUMENT_COUNT,
+    PLAIN_READ_WORDS, READ_PATH, READ_PROJECTIONS, block_parameter, call_argument, call_arity
+};
+use self::integer_bounds::{literal_bits};
+use self::native::{ARGUMENT_PATH, BINARY_LHS, BINARY_RHS, READ_PASS};
+use self::patterns::{LITERAL_WORDS};
+use self::sequence::{SequenceOp, sequence_argument, sequence_op};
+
+const BUFFER_PARAMETER: u64 = 0;
+const CURSOR_PARAMETER: u64 = 1;
+const END_PARAMETER: u64 = 2;
+const PARAMETER_COUNT: u64 = 3;
+const KERNEL_BLOCK_COUNT: u64 = 4;
+const EMPTY_TUPLE_OPERANDS: u64 = 1;
+
+const BEFORE: Str = "<";
+const WRAPPING_ADD: Str = "wrapping_add";
+const WRAPPING_SUB: Str = "wrapping_sub";
+const WRAPPING_MUL: Str = "wrapping_mul";
+
+pub copy struct AppendKernel {
+    buffer: u32,
+    buffer_type: u32,
+    cursor: u32,
+    end: u32,
+}
+
+pub fn definition(in low: L, block: BlockRow, value: u64) -> Option[InstRow] {
+    for i in block.i0..add(block.i0, block.ic) {
+        let inst = low.program.inst(i);
+        if w(inst.dest) == value {
+            return Option::Some(inst);
+        }
+    }
+    Option::None
+}
+
+pub fn reads(in low: L, inst: InstRow, name: u32, pass: u8) -> bool {
+    inst.op == Op::Read
+        && inst.n == PLAIN_READ_WORDS
+        && low.program.op(inst.a) == w(name)
+        && low.program.op(add(inst.a, READ_PASS)) == widen_u64(pass)
+        && low.program.op(add(inst.a, READ_PROJECTIONS)) == 0
+        && low.program.path(low.program.op(add(inst.a, READ_PATH))).n == 0
+}
+
+pub fn reads_value(in low: L, block: BlockRow, value: u64, name: u32, pass: u8) -> bool {
+    match definition(in low, block, value) {
+        Option::Some(inst) => reads(in low, inst, name, pass),
+        Option::None => false,
+    }
+}
+
+pub fn scalar_value_name(in low: L, block: BlockRow, value: u64, name: u32) -> bool {
+    if let Option::Some(inst) = definition(in low, block, value) {
+        return scalar_kind(in low, inst.ty) == ScalarKind::U64
+            && (reads(in low, inst, name, TyPass::In) || reads(in low, inst, name, TyPass::Sink));
+    }
+    false
+}
+
+fn scalar_read(in low: L, inst: InstRow, kernel: AppendKernel) -> bool {
+    scalar_kind(in low, inst.ty) == ScalarKind::U64
+        && (reads(in low, inst, kernel.cursor, TyPass::Sink)
+            || reads(in low, inst, kernel.cursor, TyPass::In)
+            || reads(in low, inst, kernel.end, TyPass::Sink)
+            || reads(in low, inst, kernel.end, TyPass::In))
+}
+
+pub fn constant_word(in low: L, block: BlockRow, value: u64) -> Option[u64] {
+    if let Option::Some(inst) = definition(in low, block, value) {
+        if inst.op == Op::Const
+            && inst.n == LITERAL_WORDS
+            && scalar_kind(in low, inst.ty) == ScalarKind::U64
+        {
+            return literal_bits(in low, inst.a, ScalarKind::U64);
+        }
+    }
+    Option::None
+}
+
+pub fn binary(in low: L, inst: InstRow, in operation: Str) -> bool {
+    inst.op == Op::Binary
+        && inst.n == inc(BINARY_RHS)
+        && low.ctx.names.spells(n32(low.program.op(inst.a)), in operation.as_bytes())
+}
+
+fn word_definition(in low: L, block: BlockRow, value: u64) -> bool {
+    match definition(in low, block, value) {
+        Option::Some(inst) => scalar_kind(in low, inst.ty) == ScalarKind::U64,
+        Option::None => false,
+    }
+}
+
+fn unit_definition(in low: L, block: BlockRow, value: u64) -> bool {
+    match definition(in low, block, value) {
+        Option::Some(inst) => empty_unit(in low, inst),
+        Option::None => false,
+    }
+}
+
+pub fn empty_unit(in low: L, inst: InstRow) -> bool {
+    (inst.op == Op::Unit && inst.n == 0)
+        || (inst.op == Op::Tuple && inst.n == EMPTY_TUPLE_OPERANDS && low.program.op(inst.a) == 0)
+}
+
+fn unit_jump(in low: L, block: BlockRow, target: u64) -> bool {
+    block.term == Term::Jump
+        && block.tn == inc(JUMP_ARGUMENT)
+        && low.program.op(block.ta) == target
+        && low.program.op(add(block.ta, JUMP_ARGUMENT_COUNT)) == 1
+        && unit_definition(in low, block, low.program.op(add(block.ta, JUMP_ARGUMENT)))
+}
+
+fn increasing_condition(in low: L, head: BlockRow, kernel: AppendKernel) -> bool {
+    let condition = low.program.op(head.ta);
+    for i in head.i0..add(head.i0, head.ic) {
+        let inst = low.program.inst(i);
+        if inst.fallible != 0 {
+            return false;
+        }
+        if w(inst.dest) == condition {
+            if !binary(in low, inst, in BEFORE)
+                || scalar_kind(in low, inst.ty) != ScalarKind::Bool
+                || !scalar_value_name(
+                    in low,
+                    head,
+                    low.program.op(add(inst.a, BINARY_LHS)),
+                    kernel.cursor
+                )
+                || !scalar_value_name(
+                    in low,
+                    head,
+                    low.program.op(add(inst.a, BINARY_RHS)),
+                    kernel.end
+                )
+            {
+                return false;
+            }
+        } else if !scalar_read(in low, inst, kernel) {
+            return false;
+        }
+    }
+    definition(in low, head, condition).is_some()
+}
+
+fn buffer_argument(in low: L, block: BlockRow, at: u64, buffer: u32) -> bool {
+    low.program.op(at) == TyPass::Inout
+        && low.program.op(add(at, ARGUMENT_ROOT)) == inc(w(buffer))
+        && low.program.path(low.program.op(add(at, ARGUMENT_PATH))).n == 0
+        && reads_value(
+            in low,
+            block,
+            low.program.op(add(at, ARGUMENT_VALUE)),
+            buffer,
+            TyPass::Inout
+        )
+}
+
+fn next_cursor(in low: L, block: BlockRow, at: u64, cursor: u32) -> bool {
+    if low.program.op(at) != TyPass::In {
+        return false;
+    }
+    let step = match definition(in low, block, low.program.op(add(at, ARGUMENT_VALUE))) {
+        Option::Some(inst) => inst,
+        Option::None => return false,
+    };
+    binary(in low, step, in WRAPPING_ADD)
+        && scalar_value_name(in low, block, low.program.op(add(step.a, BINARY_LHS)), cursor)
+        && constant_word(in low, block, low.program.op(add(step.a, BINARY_RHS))) == Option::Some(1)
+}
+
+fn recursive_call(in low: L, f: FnR, body: BlockRow, call: InstRow, kernel: AppendKernel) -> bool {
+    if call.op != Op::Call
+        || low.program.op(call.a) != w(f.name)
+        || call_arity(in low, call) != PARAMETER_COUNT
+    {
+        return false;
+    }
+    let end = call_argument(call.a, END_PARAMETER);
+    buffer_argument(in low, body, call_argument(call.a, BUFFER_PARAMETER), kernel.buffer)
+        && next_cursor(in low, body, call_argument(call.a, CURSOR_PARAMETER), kernel.cursor)
+        && low.program.op(end) == TyPass::In
+        && scalar_value_name(in low, body, low.program.op(add(end, ARGUMENT_VALUE)), kernel.end)
+}
+
+fn append(in low: L, block: BlockRow, inst: InstRow, buffer: u32) -> bool {
+    if sequence_op(in low, inst) != Option::Some(SequenceOp::Push) {
+        return false;
+    }
+    let receiver = match sequence_argument(in low, inst, 0) {
+        Option::Some(arg) => arg,
+        Option::None => return false,
+    };
+    let element = match sequence_argument(in low, inst, 1) {
+        Option::Some(arg) => arg,
+        Option::None => return false,
+    };
+    receiver.root == inc(w(buffer))
+        && low.program.path(receiver.path).n == 0
+        && reads_value(in low, block, receiver.value, buffer, TyPass::Inout)
+        && word_definition(in low, block, element.value)
+}
+
+fn append_body(in low: L, f: FnR, body: BlockRow, kernel: AppendKernel) -> bool {
+    let mut pushed = false;
+    let mut recurred = false;
+    for i in body.i0..add(body.i0, body.ic) {
+        let inst = low.program.inst(i);
+        if inst.fallible != 0 {
+            return false;
+        }
+        if empty_unit(in low, inst)
+            || (inst.op == Op::Const
+                && inst.n == LITERAL_WORDS
+                && scalar_kind(in low, inst.ty) == ScalarKind::U64)
+            || scalar_read(in low, inst, kernel)
+            || reads(in low, inst, kernel.buffer, TyPass::Inout)
+            || (scalar_kind(in low, inst.ty) == ScalarKind::U64
+                && (binary(in low, inst, in WRAPPING_ADD)
+                    || binary(in low, inst, in WRAPPING_SUB)
+                    || binary(in low, inst, in WRAPPING_MUL)))
+        {
+            continue;
+        }
+        if !pushed && append(in low, body, inst, kernel.buffer) {
+            pushed = true;
+        } else if pushed && !recurred && recursive_call(in low, f, body, inst, kernel) {
+            recurred = true;
+        } else {
+            return false;
+        }
+    }
+    recurred
+}
+
+pub fn append_kernel(in low: L, f: FnR, row: FnRow) -> Option[AppendKernel] {
+    if row.bc != KERNEL_BLOCK_COUNT
+        || f.param_count != PARAMETER_COUNT
+        || f.effects != low.ctx.types.empty_row
+        || scalar_kind(in low, f.result) != ScalarKind::Unit
+    {
+        return Option::None;
+    }
+    let buffer = low.ast.param(add(f.param_start, BUFFER_PARAMETER));
+    let cursor = low.ast.param(add(f.param_start, CURSOR_PARAMETER));
+    let end = low.ast.param(add(f.param_start, END_PARAMETER));
+    if buffer.pass != TyPass::Inout
+        || cursor.pass != TyPass::In
+        || end.pass != TyPass::In
+        || buffer.proj_count != 0
+        || cursor.proj_count != 0
+        || end.proj_count != 0
+        || scalar_kind(in low, buffer.ty) != ScalarKind::WordSequence
+        || scalar_kind(in low, cursor.ty) != ScalarKind::U64
+        || scalar_kind(in low, end.ty) != ScalarKind::U64
+    {
+        return Option::None;
+    }
+    let head = low.program.block(row.b0);
+    if head.term != Term::Branch || head.tn != inc(BRANCH_FALSE) {
+        return Option::None;
+    }
+    let yes = low.program.op(add(head.ta, BRANCH_TRUE));
+    let no = low.program.op(add(head.ta, BRANCH_FALSE));
+    if yes == 0 || no == 0 || yes >= row.bc || no >= row.bc || yes == no {
+        return Option::None;
+    }
+    let body = low.program.block(add(row.b0, yes));
+    let exit = low.program.block(add(row.b0, no));
+    let join_id = low.program.op(body.ta);
+    if join_id == 0
+        || join_id == yes
+        || join_id == no
+        || join_id >= row.bc
+        || !unit_jump(in low, body, join_id)
+        || !unit_jump(in low, exit, join_id)
+    {
+        return Option::None;
+    }
+    let join = low.program.block(add(row.b0, join_id));
+    if join.term != Term::Return
+        || join.ic != 0
+        || join.tn != 1
+        || block_parameter(in low, join) == NO_VALUE
+        || low.program.op(join.ta) != block_parameter(in low, join)
+    {
+        return Option::None;
+    }
+    for i in exit.i0..add(exit.i0, exit.ic) {
+        let inst = low.program.inst(i);
+        if inst.fallible != 0 || !empty_unit(in low, inst) {
+            return Option::None;
+        }
+    }
+    let kernel = AppendKernel {
+        buffer: buffer.name,
+        buffer_type: buffer.ty,
+        cursor: cursor.name,
+        end: end.name
+    };
+    if !increasing_condition(in low, head, kernel) || !append_body(in low, f, body, kernel) {
+        return Option::None;
+    }
+    Option::Some(kernel)
+}
+
+// An ordinary caller gets a capacity contribution only when both ends
+// are immutable constant SSA values and the receiver is the exact owner.
+pub fn append_call_budget(
+    in low: L,
+    block: BlockRow,
+    inst: InstRow,
+    owner: u32,
+    owner_type: u32
+) -> Option[u64] {
+    if inst.op != Op::Call
+        || call_arity(in low, inst) != PARAMETER_COUNT
+        || !buffer_argument(in low, block, call_argument(inst.a, BUFFER_PARAMETER), owner)
+    {
+        return Option::None;
+    }
+    let target = n32(low.program.op(inst.a));
+    let index = low.ast.fn_index(target);
+    if index >= low.ast.fns.len() {
+        return Option::None;
+    }
+    let f = low.ast.function(index);
+    let row = match function_row(in low, f) {
+        Option::Some(row) => row,
+        Option::None => return Option::None,
+    };
+    let proof = match append_kernel(in low, f, row) {
+        Option::Some(kernel) => kernel,
+        Option::None => return Option::None,
+    };
+    if proof.buffer_type != owner_type {
+        return Option::None;
+    }
+    let start = call_argument(inst.a, CURSOR_PARAMETER);
+    let end = call_argument(inst.a, END_PARAMETER);
+    if low.program.op(start) != TyPass::In || low.program.op(end) != TyPass::In {
+        return Option::None;
+    }
+    let lo = match constant_word(in low, block, low.program.op(add(start, ARGUMENT_VALUE))) {
+        Option::Some(word) => word,
+        Option::None => return Option::None,
+    };
+    let hi = match constant_word(in low, block, low.program.op(add(end, ARGUMENT_VALUE))) {
+        Option::Some(word) => word,
+        Option::None => return Option::None,
+    };
+    Option::Some(if hi > lo { wrapping_sub(hi, lo) } else { 0 })
+}
+
+fn function_row(in low: L, f: FnR) -> Option[FnRow] {
+    for i in 0..low.program.fns.len() {
+        let row = low.program.function(i);
+        if row.name == f.name {
+            return Option::Some(row);
+        }
+    }
+    Option::None
+}
+
+pub fn append_function(in low: L, f: FnR) -> Option[AppendKernel] {
+    match function_row(in low, f) {
+        Option::Some(row) => append_kernel(in low, f, row),
+        Option::None => Option::None,
+    }
+}

@@ -45,7 +45,7 @@ mod float_math;
 /// Lane 27: bare-metal RISC-V and AArch64 images with no runtime.
 #[path = "native_freestanding.rs"]
 pub mod freestanding;
-use vesper_native_link::module as host;
+use vesper_cranelift_sys::host_jit as host;
 #[path = "native_function_cache.rs"]
 mod function_cache;
 pub use function_cache::code_cache_root;
@@ -2939,7 +2939,7 @@ pub fn emit_capability_entry(
     observer: &mut dyn FnMut(EmittedFunction),
 ) -> Result<(), String> {
     let isa = object_isa_optimized(world, target, optimize)?;
-    let mut m = vesper_native_link::module::HostModule::new(isa);
+    let mut m = host::HostModule::new(isa);
     let _ = compile_entry(
         &mut m,
         crate::check::IrInput::from_world(world),

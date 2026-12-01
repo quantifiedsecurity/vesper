@@ -1,0 +1,455 @@
+//! A private sink transfer to a total, structurally decreasing sequence drain.
+//!
+//! The Some edge consumes the removed record and transfers the sole frame
+//! handle to its tail call. The None edge consumes the empty handle.
+use @vesper/check-data::types::{TyPass};
+use @vesper/check-data::util::{add, inc, n32, w};
+use @vesper/hybrid-native-backend::scalar::{NO_VALUE};
+use @vesper/place-ir::{BlockRow, FnRow, InstRow, Op, Pat, Tag, Term};
+use @vesper/place-ir-lower::ast::{FnR};
+use @vesper/place-ir-lower::lower::{L};
+use self::abi::{ScalarKind, enum_variant, scalar_kind};
+use self::call_graph::{
+    ARGUMENT_ROOT, ARGUMENT_VALUE, JUMP_ARGUMENT, JUMP_ARGUMENT_COUNT, PLAIN_READ_WORDS, READ_PATH,
+    READ_PROJECTIONS, block_parameter, call_argument, call_arity
+};
+use self::native::{ARGUMENT_PATH, BIND_NAME, BIND_PATTERN, READ_PASS};
+use self::patterns::{
+    CONSTRUCTOR_PATTERN_NAME, EnumPatternField, PATTERN_HEADER_WORDS, enum_pattern_fields, match_arm
+};
+use self::sequence::{SequenceOp, sequence_argument, sequence_op};
+use self::sequence_element::{ElementLayout, element_layout};
+
+const DRAIN_ARGUMENTS: u64 = 2;
+const DRAIN_BLOCKS: u64 = 4;
+const MATCH_COUNT: u64 = 1;
+const FIRST_ARM: u64 = 2;
+const DRAIN_ARMS: u64 = 2;
+const ENTRY_INSTRUCTIONS: u64 = 4;
+const BIND_OWNER: u64 = 1;
+const READ_OWNER: u64 = 2;
+const POP_OWNER: u64 = 3;
+const SOME_CONSTRUCTOR: Str = "Some";
+const NONE_CONSTRUCTOR: Str = "None";
+const OPTION_TYPE: Str = "Option";
+
+pub copy struct SequenceDrain {
+    formal: u32,
+    owner: u32,
+    element: ElementLayout,
+    recurse: u32,
+    finish: u32,
+}
+
+fn plain_read(in low: L, inst: InstRow, name: u32, pass: u8, ty: u32) -> bool {
+    inst.op == Op::Read
+        && inst.n == PLAIN_READ_WORDS
+        && inst.ty == ty
+        && low.program.op(inst.a) == w(name)
+        && low.program.op(add(inst.a, READ_PASS)) == widen_u64(pass)
+        && low.program.op(add(inst.a, READ_PROJECTIONS)) == 0
+        && low.program.path(low.program.op(add(inst.a, READ_PATH))).n == 0
+        && inst.fallible == 0
+}
+
+fn definition(in low: L, block: BlockRow, value: u64) -> Option[InstRow] {
+    for i in block.i0..add(block.i0, block.ic) {
+        let inst = low.program.inst(i);
+        if w(inst.dest) == value {
+            return Option::Some(inst);
+        }
+    }
+    Option::None
+}
+
+fn sink_at(in low: L, at: u64, name: u32, value: u64) -> bool {
+    low.program.op(at) == TyPass::Sink
+        && low.program.op(add(at, ARGUMENT_ROOT)) == inc(w(name))
+        && low.program.op(add(at, ARGUMENT_VALUE)) == value
+        && low.program.path(low.program.op(add(at, ARGUMENT_PATH))).n == 0
+}
+
+fn jumps_with(in low: L, block: BlockRow, target: u64, value: u64) -> bool {
+    block.term == Term::Jump
+        && block.tn == inc(JUMP_ARGUMENT)
+        && low.program.op(block.ta) == target
+        && low.program.op(add(block.ta, JUMP_ARGUMENT_COUNT)) == 1
+        && low.program.op(add(block.ta, JUMP_ARGUMENT)) == value
+}
+
+copy struct OptionBranch {
+    // Some binds one payload; None binds nothing.
+    item: Option[u32],
+    block: u64,
+}
+
+fn branch_pattern(in low: L, ty: u32, start: u64, end: u64) -> Option[Option[u32]] {
+    if low.program.op(start) != Pat::Constructor {
+        return Option::None;
+    }
+    let name = n32(low.program.op(add(start, CONSTRUCTOR_PATTERN_NAME)));
+    let variant = match enum_variant(in low, ty, name) {
+        Option::Some(variant) => variant.variant,
+        Option::None => return Option::None,
+    };
+    let mut fields = ChunkSeq::new[EnumPatternField]();
+    if enum_pattern_fields(in low, ty, 0, start, end, inout fields).is_none() {
+        return Option::None;
+    }
+    if low.ctx.names.spells(variant.name, in NONE_CONSTRUCTOR.as_bytes()) && fields.len() == 0 {
+        return Option::Some(Option::None);
+    }
+    if !low.ctx.names.spells(variant.name, in SOME_CONSTRUCTOR.as_bytes()) || fields.len() != 1 {
+        return Option::None;
+    }
+    match fields.try_get(0) {
+        Option::Some(field) => if low.program.op(field.pattern) == Pat::Bind {
+            let name_at = add(field.pattern, PATTERN_HEADER_WORDS);
+            if low.program.tag(name_at) == Tag::Name {
+                return Option::Some(Option::Some(n32(low.program.op(name_at))));
+            }
+        },
+        Option::None => {},
+    };
+    Option::None
+}
+
+fn matched_bind(in low: L, inst: InstRow, pop: InstRow, item: Option[u32]) -> bool {
+    bound_item(in low, inst, pop) == Option::Some(item)
+}
+
+fn bound_item(in low: L, inst: InstRow, pop: InstRow) -> Option[Option[u32]] {
+    if inst.op != Op::Bind || low.program.op(inst.a) != w(pop.dest) {
+        return Option::None;
+    }
+    branch_pattern(in low, pop.ty, add(inst.a, BIND_PATTERN), add(inst.a, inst.n))
+}
+
+fn branch_at(in low: L, head: BlockRow, ty: u32, at: u64) -> Option[(OptionBranch, u64)] {
+    let end = add(head.ta, head.tn);
+    let arm = match_arm(in low, at, end, false);
+    if arm.target == NO_VALUE {
+        return Option::None;
+    }
+    match branch_pattern(in low, ty, at, arm.target) {
+        Option::Some(item) =>
+            Option::Some(
+                (OptionBranch { item: item, block: low.program.op(arm.target) }, inc(arm.target))
+            ),
+        Option::None => Option::None,
+    }
+}
+
+copy struct DrainBranch {
+    pop: InstRow,
+    owner: u32,
+    sequence: u32,
+    item: u32,
+    item_ty: u32,
+    accumulator: u32,
+    accumulator_ty: u32,
+    join: u64,
+}
+
+fn consumes_record(in low: L, inst: InstRow, branch: DrainBranch, item_read: u64) -> bool {
+    if item_read == NO_VALUE
+        || call_arity(in low, inst) != 1
+        || !sink_at(in low, call_argument(inst.a, 0), branch.item, item_read)
+    {
+        return false;
+    }
+    let index = low.ast.fn_index(n32(low.program.op(inst.a)));
+    if index >= low.ast.fns.len() {
+        return false;
+    }
+    let callee = low.ast.function(index);
+    let input = low.ast.param(callee.param_start);
+    callee.has_body
+        && callee.param_count == 1
+        && callee.ext_count == 0
+        && callee.effects == low.ctx.types.empty_row
+        && input.pass == TyPass::Sink
+        && input.proj_count == 0
+        && input.ty == branch.item_ty
+        && scalar_kind(in low, callee.result) == ScalarKind::U64
+}
+
+fn nonempty_branch(in low: L, f: FnR, body: BlockRow, branch: DrainBranch) -> Option[u32] {
+    if body.ic == 0
+        || !matched_bind(in low, low.program.inst(body.i0), branch.pop, Option::Some(branch.item))
+    {
+        return Option::None;
+    }
+    let mut owner_read = NO_VALUE;
+    let mut item_read = NO_VALUE;
+    let mut consumed = false;
+    let end = add(body.i0, body.ic);
+    for i in inc(body.i0)..end {
+        let inst = low.program.inst(i);
+        if inst.fallible != 0 {
+            return Option::None;
+        }
+        if inst.op == Op::Read {
+            if owner_read == NO_VALUE
+                && plain_read(in low, inst, branch.owner, TyPass::Sink, branch.sequence)
+            {
+                owner_read = w(inst.dest);
+            } else if item_read == NO_VALUE
+                && plain_read(in low, inst, branch.item, TyPass::Sink, branch.item_ty)
+            {
+                item_read = w(inst.dest);
+            } else if !plain_read(
+                in low,
+                inst,
+                branch.accumulator,
+                TyPass::Sink,
+                branch.accumulator_ty
+            )
+                && !plain_read(in low, inst, branch.accumulator, TyPass::In, branch.accumulator_ty)
+            {
+                return Option::None;
+            }
+            continue;
+        }
+        if scalar_kind(in low, inst.ty) != ScalarKind::U64 {
+            return Option::None;
+        }
+        if inst.op == Op::Call {
+            if low.program.op(inst.a) == w(f.name) {
+                let initial = call_argument(inst.a, 0);
+                if inc(i) == end
+                    && consumed
+                    && owner_read != NO_VALUE
+                    && call_arity(in low, inst) == DRAIN_ARGUMENTS
+                    && sink_at(in low, initial, branch.owner, owner_read)
+                    && jumps_with(in low, body, branch.join, w(inst.dest))
+                {
+                    return Option::Some(inst.dest);
+                }
+                return Option::None;
+            }
+            if consumed || !consumes_record(in low, inst, branch, item_read) {
+                return Option::None;
+            }
+            consumed = true;
+        } else if inst.op != Op::Const && inst.op != Op::Binary && inst.op != Op::Unary {
+            return Option::None;
+        }
+    }
+    Option::None
+}
+
+fn empty_branch(in low: L, body: BlockRow, branch: DrainBranch) -> Option[u32] {
+    let mut owner_read = NO_VALUE;
+    let mut acc_read = NO_VALUE;
+    let mut finished: Option[u32] = Option::None;
+    for i in body.i0..add(body.i0, body.ic) {
+        let inst = low.program.inst(i);
+        if i == body.i0 && matched_bind(in low, inst, branch.pop, Option::None) {
+            continue;
+        }
+        if owner_read == NO_VALUE
+            && plain_read(in low, inst, branch.owner, TyPass::Sink, branch.sequence)
+        {
+            owner_read = w(inst.dest);
+        } else if acc_read == NO_VALUE
+            && (plain_read(in low, inst, branch.accumulator, TyPass::Sink, branch.accumulator_ty)
+                || plain_read(in low, inst, branch.accumulator, TyPass::In, branch.accumulator_ty))
+        {
+            acc_read = w(inst.dest);
+        } else if owner_read != NO_VALUE
+            && finished.is_none()
+            && sequence_op(in low, inst) == Option::Some(SequenceOp::Finish)
+        {
+            match sequence_argument(in low, inst, 0) {
+                Option::Some(arg) =>
+                    if arg.value == owner_read
+                        && arg.root == inc(w(branch.owner))
+                        && low.program.path(arg.path).n == 0
+                {
+                    finished = Option::Some(inst.dest);
+                } else {
+                    return Option::None;
+                },
+                Option::None => return Option::None,
+            };
+        } else {
+            return Option::None;
+        }
+    }
+    if acc_read == NO_VALUE || !jumps_with(in low, body, branch.join, acc_read) {
+        return Option::None;
+    }
+    finished
+}
+
+pub fn sequence_drain(in low: L, f: FnR, row: FnRow) -> Option[SequenceDrain] {
+    if !f.has_body
+        || f.generic_count != 0
+        || f.param_count != DRAIN_ARGUMENTS
+        || f.ext_count != 0
+        || row.bc != DRAIN_BLOCKS
+        || scalar_kind(in low, f.result) != ScalarKind::U64
+    {
+        return Option::None;
+    }
+    let owner = low.ast.param(f.param_start);
+    let accumulator = low.ast.param(inc(f.param_start));
+    if owner.pass != TyPass::Sink
+        || owner.proj_count != 0
+        || accumulator.pass != TyPass::In
+        || accumulator.proj_count != 0
+        || scalar_kind(in low, accumulator.ty) != ScalarKind::U64
+    {
+        return Option::None;
+    }
+    let element: ElementLayout = match element_layout(in low, owner.ty) {
+        Option::Some(element) => element,
+        Option::None => return Option::None,
+    };
+    if !element.linear {
+        return Option::None;
+    }
+    let head = low.program.block(row.b0);
+    if head.ic != ENTRY_INSTRUCTIONS
+        || head.term != Term::Match
+        || head.tn <= FIRST_ARM
+        || low.program.op(add(head.ta, MATCH_COUNT)) != DRAIN_ARMS
+    {
+        return Option::None;
+    }
+    let incoming = low.program.inst(head.i0);
+    let binding = low.program.inst(add(head.i0, BIND_OWNER));
+    if !plain_read(in low, incoming, owner.name, TyPass::Sink, owner.ty)
+        || binding.op != Op::Bind
+        || binding.n != inc(BIND_NAME)
+        || low.program.op(binding.a) != w(incoming.dest)
+        || low.program.op(add(binding.a, BIND_PATTERN)) != Pat::Bind
+        || low.program.tag(add(binding.a, BIND_NAME)) != Tag::Name
+    {
+        return Option::None;
+    }
+    let alias = n32(low.program.op(add(binding.a, BIND_NAME)));
+    let receiver = low.program.inst(add(head.i0, READ_OWNER));
+    let pop = low.program.inst(add(head.i0, POP_OWNER));
+    if !plain_read(in low, receiver, alias, TyPass::Inout, owner.ty)
+        || sequence_op(in low, pop) != Option::Some(SequenceOp::Pop)
+        || !low.ctx.names.spells(low.ctx.types.name(pop.ty), in OPTION_TYPE.as_bytes())
+        || low.ctx.types.arg(pop.ty, 0) != element.ty
+        || low.program.op(head.ta) != w(pop.dest)
+    {
+        return Option::None;
+    }
+    match sequence_argument(in low, pop, 0) {
+        Option::Some(arg) =>
+            if arg.value != w(receiver.dest)
+                || arg.root != inc(w(alias))
+                || low.program.path(arg.path).n != 0
+        {
+            return Option::None;
+        },
+        Option::None => return Option::None,
+    };
+    let (first, second_at) = match branch_at(in low, head, pop.ty, add(head.ta, FIRST_ARM)) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    let (second, end) = match branch_at(in low, head, pop.ty, second_at) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    let (some, none) = if first.item.is_some() {
+        (first, second)
+    } else {
+        (second, first)
+    };
+    if end != add(head.ta, head.tn)
+        || none.item.is_some()
+        || some.block == none.block
+        || some.block == 0
+        || none.block == 0
+        || some.block >= row.bc
+        || none.block >= row.bc
+    {
+        return Option::None;
+    }
+    let yes = low.program.block(add(row.b0, some.block));
+    let no = low.program.block(add(row.b0, none.block));
+    if some.item.is_none() || yes.ic == 0 {
+        return Option::None;
+    }
+    let item = match bound_item(in low, low.program.inst(yes.i0), pop) {
+        Option::Some(Option::Some(item)) => item,
+        _ => return Option::None,
+    };
+    let join_id = low.program.op(yes.ta);
+    if join_id == 0 || join_id >= row.bc || join_id == some.block || join_id == none.block {
+        return Option::None;
+    }
+    let join = low.program.block(add(row.b0, join_id));
+    if join.term != Term::Return
+        || join.tn != 1
+        || join.ic != 0
+        || low.program.op(join.ta) != block_parameter(in low, join)
+    {
+        return Option::None;
+    }
+    let facts = DrainBranch {
+        pop: pop,
+        owner: alias,
+        sequence: owner.ty,
+        item: item,
+        item_ty: element.ty,
+        accumulator: accumulator.name,
+        accumulator_ty: accumulator.ty,
+        join: join_id
+    };
+    let recurse = match nonempty_branch(in low, f, yes, facts) {
+        Option::Some(dest) => dest,
+        Option::None => return Option::None,
+    };
+    let finish = match empty_branch(in low, no, facts) {
+        Option::Some(dest) => dest,
+        Option::None => return Option::None,
+    };
+    Option::Some(SequenceDrain {
+        formal: owner.name,
+        owner: alias,
+        element: element,
+        recurse: recurse,
+        finish: finish
+    })
+}
+
+pub fn drain_function(in low: L, f: FnR) -> Option[SequenceDrain] {
+    for i in 0..low.program.fns.len() {
+        let row = low.program.function(i);
+        if row.name == f.name {
+            return sequence_drain(in low, f, row);
+        }
+    }
+    Option::None
+}
+
+pub fn drain_transfer(in low: L, block: BlockRow, inst: InstRow, owner: u32, ty: u32) -> bool {
+    if inst.op != Op::Call || call_arity(in low, inst) != DRAIN_ARGUMENTS {
+        return false;
+    }
+    let at = call_argument(inst.a, 0);
+    let value = low.program.op(add(at, ARGUMENT_VALUE));
+    if !sink_at(in low, at, owner, value) {
+        return false;
+    }
+    match definition(in low, block, value) {
+        Option::Some(read) => if !plain_read(in low, read, owner, TyPass::Sink, ty) {
+            return false;
+        },
+        Option::None => return false,
+    };
+    let index = low.ast.fn_index(n32(low.program.op(inst.a)));
+    if index >= low.ast.fns.len() {
+        return false;
+    }
+    let f = low.ast.function(index);
+    low.ast.param(f.param_start).ty == ty && drain_function(in low, f).is_some()
+}

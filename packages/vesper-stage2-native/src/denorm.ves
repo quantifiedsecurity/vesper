@@ -1,0 +1,143 @@
+//! Signed-zero subnormal handling for bounded scalar realtime helpers.
+use @vesper/check-data::util::{add, n32, u32_at, w};
+use @vesper/hybrid-native-backend::scalar::{
+    AND, BITS_TO_FLOAT, COMPARE, COMPARE_DWORD, CONSTANT, EQUAL, FLOAT_ABS, FLOAT_ADD,
+    FLOAT_COMPARE32, FLOAT_COMPARE64, FLOAT_DIV, FLOAT_MAX, FLOAT_MIN, FLOAT_MUL, FLOAT_NEG,
+    FLOAT_SQRT, FLOAT_SUB, FLOAT_TO_BITS, SELECT
+};
+use @vesper/hybrid-native-backend::x86_64::{DWORD_BITS, QWORD_BITS};
+use @vesper/place-ir::{Op, Term};
+use @vesper/place-ir-lower::ast::{FnR};
+use @vesper/place-ir-lower::lower::{L};
+use self::native::{Function};
+use self::realtime::{REALTIME_EFFECT};
+
+const CONST_DENORM: Str = "ConstDenorm";
+const CAPABILITY_COUNT: u32 = 2;
+const F32_EXPONENT_MASK: u64 = 0x7f800000;
+const F32_SIGN_MASK: u64 = 0x80000000;
+const F64_EXPONENT_MASK: u64 = 0x7ff0000000000000;
+const F64_SIGN_MASK: u64 = 0x8000000000000000;
+
+enum Visit: _ {
+    New = 0,
+    Active = 1,
+    Done = 2,
+}
+
+pub fn denorm_row(in low: L, effects: u32) -> bool {
+    let row = low.ctx.types.row(effects);
+    if row.tail != 0 || row.n != CAPABILITY_COUNT {
+        return false;
+    }
+    let mut realtime = false;
+    let mut denorm = false;
+    for i in 0..w(row.n) {
+        let effect = low.ctx.types.effect_at(add(w(row.a), i));
+        if effect.label != 0 || effect.n != 0 {
+            return false;
+        }
+        realtime = realtime || low.ctx.names.spells(effect.name, in REALTIME_EFFECT.as_bytes());
+        denorm = denorm || low.ctx.names.spells(effect.name, in CONST_DENORM.as_bytes());
+    }
+    realtime && denorm
+}
+
+// No hidden calls or unbounded control flow are permitted in this subset.
+// Check the actual lowered call graph, including private callees.
+fn visit(in low: L, index: u64, in rows: ChunkSeq[u32], inout seen: ChunkSeq[u8]) -> bool {
+    if index >= low.ast.fns.len() {
+        return false;
+    }
+    match seen.try_get(index) {
+        Option::Some(Visit::Active) => return false,
+        Option::Some(Visit::Done) => return true,
+        _ => {},
+    };
+    let f = low.ast.function(index);
+    let number = u32_at(in rows, w(f.name));
+    if number == 0 || !denorm_row(in low, f.effects) {
+        return false;
+    }
+    let row = low.program.function(wrapping_sub(w(number), 1));
+    if row.bc != 1 {
+        return false;
+    }
+    let block = low.program.block(row.b0);
+    if block.term != Term::Return {
+        return false;
+    }
+    let _ = seen.try_set(index, Visit::Active);
+    for i in block.i0..add(block.i0, block.ic) {
+        let inst = low.program.inst(i);
+        if inst.fallible != 0 {
+            return false;
+        }
+        match inst.op {
+            Op::Const | Op::Unit | Op::Read | Op::Bind | Op::Write | Op::Unary | Op::Binary
+            | Op::Tuple | Op::Data | Op::Project =>
+                (),
+            Op::Call => {
+                let callee = low.ast.fn_index(n32(low.program.op(inst.a)));
+                if !visit(in low, callee, in rows, inout seen) {
+                    return false;
+                }
+            },
+            _ => return false,
+        };
+    }
+    seen.try_set(index, Visit::Done)
+}
+
+pub fn bounded_denorm(in low: L, f: FnR, in rows: ChunkSeq[u32]) -> bool {
+    let mut seen = ChunkSeq::new[u8]();
+    seen.resize(low.ast.fns.len(), Visit::New);
+    visit(in low, low.ast.fn_index(f.name), in rows, inout seen)
+}
+
+fn flush(value: u64, width: u64, inout m: Function) -> u64 {
+    let (exponent_mask, sign_mask, compare) = if width == DWORD_BITS {
+        (F32_EXPONENT_MASK, F32_SIGN_MASK, COMPARE_DWORD)
+    } else {
+        (F64_EXPONENT_MASK, F64_SIGN_MASK, COMPARE)
+    };
+    let bits = m.record_raw(FLOAT_TO_BITS, value, 0, width);
+    let exponent_mask = m.record_raw(CONSTANT, exponent_mask, 0, 0);
+    let sign_mask = m.record_raw(CONSTANT, sign_mask, 0, 0);
+    let zero = m.record_raw(CONSTANT, 0, 0, 0);
+    let exponent = m.record_raw(AND, bits, exponent_mask, width);
+    let tiny = m.record_raw(compare, exponent, zero, EQUAL);
+    let signed_zero = m.record_raw(AND, bits, sign_mask, width);
+    let result = m.record_raw(SELECT, tiny, signed_zero, bits);
+    m.record_raw(BITS_TO_FLOAT, result, 0, width)
+}
+
+pub fn denorm_record(op: u64, lhs: u64, rhs: u64, extra: u64, inout m: Function) -> u64 {
+    if op == FLOAT_COMPARE32 || op == FLOAT_COMPARE64 {
+        let width = if op == FLOAT_COMPARE32 {
+            DWORD_BITS
+        } else {
+            QWORD_BITS
+        };
+        let left = flush(lhs, width, inout m);
+        let right = flush(rhs, width, inout m);
+        return m.record_raw(op, left, right, extra);
+    }
+    let binary = op == FLOAT_ADD
+        || op == FLOAT_SUB
+        || op == FLOAT_MUL
+        || op == FLOAT_DIV
+        || op == FLOAT_MAX
+        || op == FLOAT_MIN;
+    if !binary && op != FLOAT_NEG && op != FLOAT_ABS && op != FLOAT_SQRT {
+        return m.record_raw(op, lhs, rhs, extra);
+    }
+    let left = flush(lhs, extra, inout m);
+    let right = if binary {
+        flush(rhs, extra, inout m)
+    } else {
+        rhs
+    };
+    let value = m.record_raw(op, left, right, extra);
+    flush(value, extra, inout m)
+}

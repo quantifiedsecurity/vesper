@@ -1,0 +1,103 @@
+//! Two-word native lowering for 128-bit integer values.
+use @vesper/hybrid-native-backend::scalar::{
+    ADD, COMPARE, CONSTANT, HEADER_WORDS, NOT_EQUAL, OR, RECORD_WORDS, SAR, SIGN_EXTEND, SUB,
+    UNSIGNED_LESS, ZERO_EXTEND
+};
+use @vesper/hybrid-native-backend::x86_64::{BYTE_BITS, DWORD_BITS, QWORD_BITS, WORD_BITS};
+use @vesper/place-ir::{Lit};
+
+const LIMB_SIGN_SHIFT: u64 = QWORD_BITS - 1;
+
+// Low limb first, for both the literal payload and the private memory ABI.
+pub copy struct WidePair {
+    lo: u64,
+    hi: u64,
+}
+
+// The stream has the native function and return header before its records.
+// Use the caller's logical GP argument count independently of ABI flags.
+fn append(
+    inout words: ChunkSeq[u64],
+    arguments: u64,
+    op: u64,
+    left: u64,
+    right: u64,
+    extra: u64
+) -> u64 {
+    let index = wrapping_add(arguments, wrapping_sub(words.len(), HEADER_WORDS) / RECORD_WORDS);
+    words.push(op);
+    words.push(left);
+    words.push(right);
+    words.push(extra);
+    index
+}
+
+pub fn literal_words(kind: u64, lo: u64, hi: u64, signed: bool) -> Option[WidePair] {
+    // Ordinary Int is a signed i128 payload, while WideInt is the same bit
+    // representation interpreted as a u128 above i128::MAX.
+    let negative = (hi >> LIMB_SIGN_SHIFT) != 0;
+    if (kind == Lit::Int && (signed || !negative))
+        || (kind == Lit::WideInt && !signed && negative)
+    {
+        Option::Some(WidePair { lo: lo, hi: hi })
+    } else {
+        Option::None
+    }
+}
+
+pub fn constant(inout words: ChunkSeq[u64], arguments: u64, bits: WidePair) -> WidePair {
+    let lo = append(inout words, arguments, CONSTANT, bits.lo, 0, 0);
+    let hi = append(inout words, arguments, CONSTANT, bits.hi, 0, 0);
+    WidePair { lo: lo, hi: hi }
+}
+
+pub fn widen(
+    inout words: ChunkSeq[u64],
+    arguments: u64,
+    value: u64,
+    width: u64,
+    signed: bool
+) -> Option[WidePair] {
+    if width != BYTE_BITS && width != WORD_BITS && width != DWORD_BITS && width != QWORD_BITS {
+        return Option::None;
+    }
+    let lo = if width == QWORD_BITS {
+        value
+    } else {
+        let op = if signed { SIGN_EXTEND } else { ZERO_EXTEND };
+        append(inout words, arguments, op, value, width, QWORD_BITS)
+    };
+    let hi = if signed {
+        append(inout words, arguments, SAR, lo, LIMB_SIGN_SHIFT, QWORD_BITS)
+    } else {
+        append(inout words, arguments, CONSTANT, 0, 0, 0)
+    };
+    Option::Some(WidePair { lo: lo, hi: hi })
+}
+
+pub fn wrapping_arithmetic(
+    inout words: ChunkSeq[u64],
+    arguments: u64,
+    op: u64,
+    lhs: WidePair,
+    rhs: WidePair
+) -> Option[WidePair] {
+    if op != ADD && op != SUB {
+        return Option::None;
+    }
+    let lo = append(inout words, arguments, op, lhs.lo, rhs.lo, QWORD_BITS);
+    let carry = if op == ADD {
+        append(inout words, arguments, COMPARE, lo, lhs.lo, UNSIGNED_LESS)
+    } else {
+        append(inout words, arguments, COMPARE, lhs.lo, rhs.lo, UNSIGNED_LESS)
+    };
+    let hi = append(inout words, arguments, op, lhs.hi, rhs.hi, QWORD_BITS);
+    let hi = append(inout words, arguments, op, hi, carry, QWORD_BITS);
+    Option::Some(WidePair { lo: lo, hi: hi })
+}
+
+pub fn mismatch(inout words: ChunkSeq[u64], arguments: u64, lhs: WidePair, rhs: WidePair) -> u64 {
+    let lo = append(inout words, arguments, COMPARE, lhs.lo, rhs.lo, NOT_EQUAL);
+    let hi = append(inout words, arguments, COMPARE, lhs.hi, rhs.hi, NOT_EQUAL);
+    append(inout words, arguments, OR, lo, hi, BYTE_BITS)
+}

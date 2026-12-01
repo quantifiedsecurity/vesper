@@ -1,6 +1,6 @@
 //! In-process linking for Vesper native functions, runtime imports, and data.
-#[cfg(feature = "clif")]
-pub mod module;
+pub mod sequence_storage;
+
 use serde::Deserialize;
 use std::{
     collections::{HashMap, HashSet},
@@ -445,7 +445,9 @@ impl Executable {
         })
     }
 
-    fn link_with_sizes(
+    /// Link a module with size information for previously published symbols.
+    /// Relocations into a published function use its size to check offsets.
+    pub fn link_with_sizes(
         declarations: &[Declaration],
         functions: &[Function],
         data_declarations: &[Declaration],
@@ -621,8 +623,8 @@ impl Executable {
             .as_ptr::<u8>()
             .wrapping_add(self.image_offset + range.start))
     }
-    #[cfg(feature = "clif")]
-    fn data(&self, id: usize) -> Result<*const u8, String> {
+    /// Address of a data definition, valid while the image is loaded.
+    pub fn data(&self, id: usize) -> Result<*const u8, String> {
         let Some(Symbol::Defined(range)) = self.symbols[self.functions..].get(id) else {
             return Err(malformed("defined data"));
         };

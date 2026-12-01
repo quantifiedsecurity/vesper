@@ -1,0 +1,428 @@
+//! Bounded acyclic builders and forwarders for caller-owned byte buffers.
+use @vesper/check-data::types::{TyPass};
+use @vesper/check-data::util::{add, inc, n32, w};
+use @vesper/hybrid-native-backend::scalar::{MAX_ARGUMENTS, NO_VALUE};
+use @vesper/place-ir::{BlockRow, FnRow, InstRow, Op, Tag, Term};
+use @vesper/place-ir-lower::ast::{FnR};
+use @vesper/place-ir-lower::lower::{L};
+use self::abi::{ScalarKind, is_integer, scalar_kind};
+use self::call_graph::{
+    JUMP_ARGUMENT, JUMP_ARGUMENT_COUNT, block_parameter, call_argument, call_arity
+};
+use self::sequence::{SequenceOp, sequence_argument, sequence_op};
+use self::sequence_append::{definition, empty_unit, reads, reads_value};
+use self::sequence_builder::{Builder, binding};
+use self::sequence_cfg::{sequence_cfg};
+use self::sequence_element::{element_layout};
+use self::sequence_slice::{is_view_call};
+
+const EMPTY_PLACE: u64 = 0;
+const MAX_FORWARD_RESULTS: u64 = 1;
+
+pub copy struct AcyclicBuilder {
+    builder: Builder,
+    capacity: u64,
+}
+
+fn byte_builder(in low: L, f: FnR) -> bool {
+    if !f.has_body
+        || f.generic_count != 0
+        || f.ext_count != 0
+        || f.cap_count != 0
+        || f.effects != low.ctx.types.empty_row
+        || inc(f.param_count) > MAX_ARGUMENTS
+    {
+        return false;
+    }
+    match element_layout(in low, f.result) {
+        Option::Some(element) => if element.kind != ScalarKind::U8 {
+            return false;
+        },
+        Option::None => return false,
+    };
+    for i in 0..f.param_count {
+        let param = low.ast.param(add(f.param_start, i));
+        if param.pass != TyPass::In
+            || param.proj_count != 0
+            || !is_integer(scalar_kind(in low, param.ty))
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn scalar_preparation(in low: L, inst: InstRow) -> bool {
+    if inst.fallible != 0 {
+        return false;
+    }
+    if empty_unit(in low, inst) {
+        return true;
+    }
+    let kind = scalar_kind(in low, inst.ty);
+    (is_integer(kind) || kind == ScalarKind::Bool)
+        && (inst.op == Op::Const || inst.op == Op::Read || inst.op == Op::Binary)
+}
+
+fn receiver_read(in low: L, block: BlockRow, inst: InstRow, plan: Builder) -> Option[u64] {
+    if sequence_op(in low, inst) != Option::Some(SequenceOp::Push) || inst.fallible != 0 {
+        return Option::None;
+    }
+    let receiver = match sequence_argument(in low, inst, 0) {
+        Option::Some(arg) => arg,
+        Option::None => return Option::None,
+    };
+    let rhs = match sequence_argument(in low, inst, 1) {
+        Option::Some(arg) => arg,
+        Option::None => return Option::None,
+    };
+    let value = match definition(in low, block, rhs.value) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    if receiver.root != inc(w(plan.owner))
+        || low.program.path(receiver.path).n != EMPTY_PLACE
+        || scalar_kind(in low, value.ty) != plan.element.kind
+        || !reads_value(in low, block, receiver.value, plan.owner, TyPass::Inout)
+    {
+        return Option::None;
+    }
+    Option::Some(receiver.value)
+}
+
+fn same_value(in low: L, start: u64, len: u64, value: u64) -> bool {
+    for at in start..add(start, len) {
+        if low.program.tag(at) == Tag::Value && low.program.op(at) == value {
+            return true;
+        }
+    }
+    false
+}
+
+fn mentions_root(in low: L, start: u64, len: u64, root: u32) -> bool {
+    for at in start..add(start, len) {
+        let tag = low.program.tag(at);
+        let op = low.program.op(at);
+        if (tag == Tag::Name && op == w(root)) || (tag == Tag::OptName && op == inc(w(root))) {
+            return true;
+        }
+    }
+    false
+}
+
+// The CFG is acyclic, so counting all syntactic pushes is a conservative
+// upper bound even when multiple paths join at a shared suffix.
+pub fn acyclic_builder(in low: L, f: FnR, row: FnRow) -> Option[AcyclicBuilder] {
+    if !byte_builder(in low, f) || sequence_cfg(in low, row).is_none() {
+        return Option::None;
+    }
+    let element = match element_layout(in low, f.result) {
+        Option::Some(element) => element,
+        Option::None => return Option::None,
+    };
+    let entry = low.program.block(row.b0);
+    if entry.ic < 2 {
+        return Option::None;
+    }
+    let create = low.program.inst(entry.i0);
+    let bind_at = inc(entry.i0);
+    let owner = binding(in low, low.program.inst(bind_at), create.dest);
+    if sequence_op(in low, create) != Option::Some(SequenceOp::New)
+        || create.ty != f.result
+        || owner == n32(NO_VALUE)
+    {
+        return Option::None;
+    }
+    let plan = Builder { constructor: create.dest, owner: owner, element: element };
+    let mut capacity: u64 = 0;
+    let mut returns: u64 = 0;
+    for b in 0..row.bc {
+        let block = low.program.block(add(row.b0, b));
+        let mut pending_read = NO_VALUE;
+        let mut return_read = NO_VALUE;
+        for i in block.i0..add(block.i0, block.ic) {
+            if i == entry.i0 || i == bind_at {
+                continue;
+            }
+            let inst = low.program.inst(i);
+            if reads(in low, inst, owner, TyPass::Inout) && inst.ty == f.result {
+                if pending_read != NO_VALUE || return_read != NO_VALUE {
+                    return Option::None;
+                }
+                pending_read = w(inst.dest);
+                continue;
+            }
+            if reads(in low, inst, owner, TyPass::Sink) && inst.ty == f.result {
+                if pending_read != NO_VALUE || return_read != NO_VALUE {
+                    return Option::None;
+                }
+                return_read = w(inst.dest);
+                continue;
+            }
+            if let Option::Some(receiver) = receiver_read(in low, block, inst, plan) {
+                if receiver != pending_read || return_read != NO_VALUE {
+                    return Option::None;
+                }
+                pending_read = NO_VALUE;
+                capacity = inc(capacity);
+                continue;
+            }
+            if !scalar_preparation(in low, inst)
+                || mentions_root(in low, inst.a, inst.n, owner)
+                || same_value(in low, inst.a, inst.n, w(create.dest))
+                || return_read != NO_VALUE
+            {
+                return Option::None;
+            }
+        }
+        if pending_read != NO_VALUE {
+            return Option::None;
+        }
+        if block.term == Term::Return {
+            if block.tn != MAX_FORWARD_RESULTS
+                || low.program.op(block.ta) != return_read
+                || return_read == NO_VALUE
+            {
+                return Option::None;
+            }
+            returns = inc(returns);
+        } else if return_read != NO_VALUE
+            || (block.term != Term::Jump && block.term != Term::Branch)
+            || mentions_root(in low, block.ta, block.tn, owner)
+            || same_value(in low, block.ta, block.tn, w(create.dest))
+        {
+            return Option::None;
+        }
+    }
+    if returns == 0 {
+        return Option::None;
+    }
+    Option::Some(AcyclicBuilder { builder: plan, capacity: capacity })
+}
+
+fn row_for(in low: L, name: u32) -> Option[FnRow] {
+    for i in 0..low.program.fn_count() {
+        let row = low.program.function(i);
+        if row.name == name {
+            return Option::Some(row);
+        }
+    }
+    Option::None
+}
+
+fn acyclic_callee(in low: L, inst: InstRow) -> Option[AcyclicBuilder] {
+    if inst.op != Op::Call {
+        return Option::None;
+    }
+    let name = n32(low.program.op(inst.a));
+    let index = low.ast.fn_index(name);
+    if index >= low.ast.fns.len() {
+        return Option::None;
+    }
+    let f = low.ast.function(index);
+    let count = call_arity(in low, inst);
+    if f.result != inst.ty || count != f.param_count {
+        return Option::None;
+    }
+    let row = match row_for(in low, f.name) {
+        Option::Some(row) => row,
+        Option::None => return Option::None,
+    };
+    acyclic_builder(in low, f, row)
+}
+
+fn returned_call(in low: L, row: FnRow, block: BlockRow, inst: InstRow) -> bool {
+    if block.term != Term::Jump
+        || low.program.op(add(block.ta, JUMP_ARGUMENT_COUNT)) != 1
+        || low.program.op(add(block.ta, JUMP_ARGUMENT)) != w(inst.dest)
+    {
+        return false;
+    }
+    let exit_id = low.program.op(block.ta);
+    if exit_id >= row.bc {
+        return false;
+    }
+    let exit = low.program.block(add(row.b0, exit_id));
+    exit.ic == 0
+        && exit.term == Term::Return
+        && exit.tn == MAX_FORWARD_RESULTS
+        && block_parameter(in low, exit) == low.program.op(exit.ta)
+}
+
+// Every arm fills the very same caller buffer and returns normally to one
+// join. Call leaves must be certified local builders, so recursion cannot
+// arise while proving a forwarder.
+pub fn byte_forwarder(in low: L, f: FnR, row: FnRow) -> Option[AcyclicBuilder] {
+    if !byte_builder(in low, f) {
+        return Option::None;
+    }
+    let cfg = match sequence_cfg(in low, row) {
+        Option::Some(cfg) => cfg,
+        Option::None => return Option::None,
+    };
+    let entry = low.program.block(row.b0);
+    if entry.term != Term::Match {
+        return Option::None;
+    }
+    for i in entry.i0..add(entry.i0, entry.ic) {
+        if !scalar_preparation(in low, low.program.inst(i)) {
+            return Option::None;
+        }
+    }
+    let mut bound: u64 = 0;
+    let mut calls: u64 = 0;
+    let mut exits: u64 = 0;
+    for i in 1..cfg.order.len() {
+        let id = match cfg.order.try_get(i) {
+            Option::Some(id) => id,
+            Option::None => return Option::None,
+        };
+        let block = low.program.block(add(row.b0, id));
+        if block.term == Term::Return {
+            exits = inc(exits);
+            continue;
+        }
+        let mut filled = false;
+        for at in block.i0..add(block.i0, block.ic) {
+            let inst = low.program.inst(at);
+            if filled {
+                return Option::None;
+            }
+            if let Option::Some(target) = acyclic_callee(in low, inst) {
+                if inst.ty != f.result || !returned_call(in low, row, block, inst) {
+                    return Option::None;
+                }
+                if target.capacity > bound {
+                    bound = target.capacity;
+                }
+                calls = inc(calls);
+                filled = true;
+            } else if inst.op != Op::Bind && !scalar_preparation(in low, inst) {
+                return Option::None;
+            }
+        }
+        if !filled {
+            return Option::None;
+        }
+    }
+    if calls == 0 || exits != MAX_FORWARD_RESULTS {
+        return Option::None;
+    }
+    let element = match element_layout(in low, f.result) {
+        Option::Some(layout) => layout,
+        Option::None => return Option::None,
+    };
+    Option::Some(AcyclicBuilder {
+        builder: Builder { constructor: n32(NO_VALUE), owner: n32(NO_VALUE), element: element },
+        capacity: bound
+    })
+}
+
+pub fn static_byte_capacity(in low: L, f: FnR, row: FnRow) -> Option[u64] {
+    if let Option::Some(plan) = acyclic_builder(in low, f, row) {
+        return Option::Some(plan.capacity);
+    }
+    if let Option::Some(plan) = byte_forwarder(in low, f, row) {
+        return Option::Some(plan.capacity);
+    }
+    Option::None
+}
+
+// A cyclic call site can reuse its frame slot only when the produced owner
+// and its sole view are both confined to one block. One synchronous direct
+// borrowed use must finish before traversal returns to the constructor.
+fn consumes_local_view(in low: L, inst: InstRow, view: InstRow) -> bool {
+    if !is_view_call(in low, inst, view) || call_arity(in low, inst) != 1 {
+        return false;
+    }
+    let target = low.ast.fn_index(n32(low.program.op(inst.a)));
+    if target >= low.ast.fns.len() {
+        return false;
+    }
+    let f = low.ast.function(target);
+    f.effects == low.ctx.types.empty_row && is_integer(scalar_kind(in low, f.result))
+}
+
+pub fn ephemeral_owner(in low: L, row: FnRow, origin: u64, at: u64, call: InstRow) -> u32 {
+    let block = low.program.block(add(row.b0, origin));
+    let bind_at = inc(at);
+    if bind_at >= add(block.i0, block.ic) {
+        return n32(NO_VALUE);
+    }
+    let owner = binding(in low, low.program.inst(bind_at), call.dest);
+    if owner == n32(NO_VALUE) {
+        return owner;
+    }
+    let mut owner_read = NO_VALUE;
+    let mut view: Option[InstRow] = Option::None;
+    let mut use_at = NO_VALUE;
+    for i in inc(bind_at)..add(block.i0, block.ic) {
+        let inst = low.program.inst(i);
+        if reads(in low, inst, owner, TyPass::In) && inst.ty == call.ty {
+            if owner_read != NO_VALUE {
+                return n32(NO_VALUE);
+            }
+            owner_read = w(inst.dest);
+            continue;
+        }
+        if sequence_op(in low, inst) == Option::Some(SequenceOp::View)
+            && scalar_kind(in low, inst.ty) == ScalarKind::ByteSlice
+            && owner_read != NO_VALUE
+        {
+            if let Option::Some(receiver) = sequence_argument(in low, inst, 0) {
+                if receiver.root == inc(w(owner))
+                    && receiver.value == owner_read
+                    && low.program.path(receiver.path).n == EMPTY_PLACE
+                {
+                    if view.is_some() {
+                        return n32(NO_VALUE);
+                    }
+                    view = Option::Some(inst);
+                    continue;
+                }
+            }
+        }
+        if let Option::Some(view) = view {
+            if consumes_local_view(in low, inst, view) {
+                if use_at != NO_VALUE {
+                    return n32(NO_VALUE);
+                }
+                use_at = i;
+            }
+        }
+    }
+    let view = match view {
+        Option::Some(view) => view,
+        Option::None => return n32(NO_VALUE),
+    };
+    if use_at == NO_VALUE {
+        return n32(NO_VALUE);
+    }
+    for b in 0..row.bc {
+        let body = low.program.block(add(row.b0, b));
+        for i in body.i0..add(body.i0, body.ic) {
+            if i == bind_at {
+                continue;
+            }
+            let inst = low.program.inst(i);
+            if w(inst.dest) == owner_read || inst.dest == view.dest || i == use_at {
+                continue;
+            }
+            if mentions_root(in low, inst.a, inst.n, owner)
+                || same_value(in low, inst.a, inst.n, w(call.dest))
+                || same_value(in low, inst.a, inst.n, owner_read)
+                || same_value(in low, inst.a, inst.n, w(view.dest))
+            {
+                return n32(NO_VALUE);
+            }
+        }
+        if mentions_root(in low, body.ta, body.tn, owner)
+            || same_value(in low, body.ta, body.tn, w(call.dest))
+            || same_value(in low, body.ta, body.tn, owner_read)
+            || same_value(in low, body.ta, body.tn, w(view.dest))
+        {
+            return n32(NO_VALUE);
+        }
+    }
+    owner
+}

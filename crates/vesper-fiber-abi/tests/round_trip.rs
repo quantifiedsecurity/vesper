@@ -1,5 +1,3 @@
-#![cfg(feature = "codegen")]
-
 //! Direct park/resume round trips of Cranelift-generated code on the host.
 //!
 //! Runs wherever direct fibers are implemented (Linux x86_64/AArch64, macOS
@@ -11,8 +9,8 @@ use vesper_fiber_abi::abi::{
 };
 use vesper_fiber_abi::data::POISON;
 use vesper_fiber_abi::evidence::EvidenceRegistry;
-use vesper_fiber_abi::prototype::{self, JitPrototype, OptLevel};
 use vesper_fiber_abi::{ContinuationTable, Outcome, Parked, ResumeError, Resumption};
+use vesper_fiber_codegen::prototype::{self, JitPrototype, OptLevel};
 use vesper_pulse::frames::FrameStack;
 
 const OPTS: [OptLevel; 2] = [OptLevel::None, OptLevel::Speed];

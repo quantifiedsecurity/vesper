@@ -2,7 +2,7 @@ use @vesper/codegen-freestanding::util::{grow, push16, push32, put32};
 use self::object_bytes::{fits, pad_to, valid_name};
 use self::scalar::{align_up, word_at};
 use self::elf::{
-    TextObject, EXPORTED, UNDEFINED, PLT32, RELOC_WORDS as TEXT_RELOC_WORDS,
+    TextObject, EXPORTED, UNDEFINED, PC32, PLT32, RODATA, RELOC_WORDS as TEXT_RELOC_WORDS,
     RELOC_OFFSET as TEXT_RELOC_OFFSET, RELOC_SYMBOL as TEXT_RELOC_SYMBOL,
     RELOC_KIND as TEXT_RELOC_KIND
 };
@@ -78,15 +78,18 @@ const U64_BYTES: u64 = 8;
 const CODE: Str = ".text";
 const FUNCTION_TABLE: Str = ".pdata";
 const UNWIND_DATA: Str = ".xdata";
+const READONLY_DATA: Str = ".rdata";
 const CODE_NUMBER: u64 = 1;
 const FUNCTION_TABLE_NUMBER: u64 = 2;
 const UNWIND_DATA_NUMBER: u64 = 3;
 const SCN_CODE: u64 = 0x20;
 const SCN_INITIALIZED_DATA: u64 = 0x40;
+const SCN_ALIGN_SHIFT: u32 = 20;
 const SCN_ALIGN_4: u64 = 0x00300000;
 const SCN_EXECUTE: u64 = 0x20000000;
 const SCN_READ: u64 = 0x40000000;
 const FUNCTION_TYPE: u64 = 0x20;
+const DATA_TYPE: u64 = 0;
 const STORAGE_EXTERNAL: u64 = 2;
 const STORAGE_STATIC: u64 = 3;
 const RUNTIME_FUNCTION_FIELDS: u64 = 3;
@@ -164,11 +167,18 @@ impl CoffUnwind {
         let mut bytes = ChunkSeq::new[u8]();
         let text_relocs = object.relocations.len() / TEXT_RELOC_WORDS;
         let unwind_symbol = object.symbols.len();
+        let last_section = if has_unwind {
+            UNWIND_DATA_NUMBER
+        } else {
+            CODE_NUMBER
+        };
+        let has_readonly = object.readonly.len() != 0;
+        let readonly_number = wrapping_add(last_section, 1);
         words.push(
-            if has_unwind {
-                UNWIND_DATA_NUMBER
+            if has_readonly {
+                readonly_number
             } else {
-                CODE_NUMBER
+                last_section
             }
         );
         words.push(
@@ -207,6 +217,20 @@ impl CoffUnwind {
                 flags
             );
         }
+        if has_readonly {
+            // IMAGE_SCN_ALIGN_nBYTES stores log2(n) + 1.
+            let alignment = wrapping_shl_u64(
+                widen_u64(wrapping_add(trailing_zeros_u64(object.readonly_alignment), 1)),
+                SCN_ALIGN_SHIFT
+            );
+            request_section(
+                inout words,
+                inout bytes,
+                in READONLY_DATA,
+                in object.readonly.as_slice(),
+                SCN_INITIALIZED_DATA | SCN_READ | alignment
+            );
+        }
         let names = bytes.len();
         bytes.extend(in object.names.as_slice());
         for id in 0..object.symbols.len() {
@@ -221,10 +245,16 @@ impl CoffUnwind {
                 symbol.offset,
                 if symbol.linkage == UNDEFINED {
                     0
+                } else if symbol.section == RODATA {
+                    readonly_number
                 } else {
                     CODE_NUMBER
                 },
-                FUNCTION_TYPE,
+                if symbol.section == RODATA {
+                    DATA_TYPE
+                } else {
+                    FUNCTION_TYPE
+                },
                 if symbol.linkage == EXPORTED || symbol.linkage == UNDEFINED {
                     STORAGE_EXTERNAL
                 } else {
@@ -248,7 +278,8 @@ impl CoffUnwind {
         for i in 0..text_relocs {
             let at = wrapping_mul(i, TEXT_RELOC_WORDS);
             let relocations = object.relocations.as_slice();
-            if field(in relocations, at, TEXT_RELOC_KIND) != PLT32 {
+            let kind = field(in relocations, at, TEXT_RELOC_KIND);
+            if kind != PLT32 && kind != PC32 {
                 return ChunkSeq::new[u8]();
             }
             request_relocation(

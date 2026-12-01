@@ -1,0 +1,113 @@
+//! Native argument records shared by direct, indirect and handler calls.
+use @vesper/check-data::util::{add};
+use @vesper/hybrid-native-backend::aarch64::{call_layout as aarch64_call_layout};
+use @vesper/hybrid-native-backend::scalar::{
+    CALL, CALL_ARGUMENT, CALL_FLOAT, CALL_STACK_ARGUMENT, CALL_VOID, INDIRECT_CALL, NO_VALUE,
+    XMM_ARGUMENTS
+};
+use @vesper/hybrid-native-backend::x86_64::{QWORD_BITS};
+use self::abi::{ScalarKind, is_aggregate, is_float};
+use self::native::{Function, HOME_BYTES};
+
+pub struct CallArguments {
+    widths: ChunkSeq[u64],
+    integers: ChunkSeq[u64],
+    floats: ChunkSeq[u64],
+    stack: ChunkSeq[u64],
+}
+
+impl CallArguments {
+    pub fn new() -> CallArguments {
+        CallArguments {
+            widths: ChunkSeq::new[u64](),
+            integers: ChunkSeq::new[u64](),
+            floats: ChunkSeq::new[u64](),
+            stack: ChunkSeq::new[u64]()
+        }
+    }
+    pub fn push(inout self, value: u64, float_width: u64, inout m: Function) {
+        if m.windows {
+            self.integers.push(value);
+            self.widths.push(float_width);
+            return;
+        }
+        if float_width != 0 {
+            if self.floats.len() < XMM_ARGUMENTS {
+                self.floats.push(value);
+            } else {
+                self.stack.push(m.float_bits(value, float_width));
+            }
+        } else if self.integers.len() >= m.integer_registers {
+            self.stack.push(value);
+        } else {
+            self.integers.push(value);
+        }
+    }
+    pub fn call(inout self, target: u64, result: u8, indirect: bool, inout m: Function) -> u64 {
+        let op = if result == ScalarKind::Unit || is_aggregate(result) {
+            CALL_VOID
+        } else if is_float(result) {
+            CALL_FLOAT
+        } else {
+            CALL
+        };
+        if m.windows {
+            for i in 0..self.integers.len() {
+                let _ = m.record(
+                    CALL_ARGUMENT,
+                    self.integers.try_get(i).unwrap_or(NO_VALUE),
+                    0,
+                    self.widths.try_get(i).unwrap_or(0)
+                );
+            }
+            return m.record(
+                op,
+                target,
+                self.integers.len(),
+                if indirect { INDIRECT_CALL } else { 0 }
+            );
+        }
+        // Operand loads must precede the contiguous call argument records.
+        if m.aarch64 {
+            for i in 0..self.stack.len() {
+                let value = self.stack.try_get(i).unwrap_or(NO_VALUE);
+                let _ = m.record(
+                    CALL_STACK_ARGUMENT,
+                    value,
+                    wrapping_mul(i, HOME_BYTES),
+                    QWORD_BITS
+                );
+            }
+        } else if self.stack.len() > 0 {
+            while self.integers.len() < m.integer_registers {
+                self.integers.push(self.stack.try_get(0).unwrap_or(NO_VALUE));
+            }
+        }
+        for i in 0..self.integers.len() {
+            let _ = m.record(CALL_ARGUMENT, self.integers.try_get(i).unwrap_or(NO_VALUE), 0, 0);
+        }
+        if !m.aarch64 {
+            for i in 0..self.stack.len() {
+                let _ = m.record(CALL_ARGUMENT, self.stack.try_get(i).unwrap_or(NO_VALUE), 0, 0);
+            }
+        }
+        for i in 0..self.floats.len() {
+            let _ = m.record(CALL_ARGUMENT, self.floats.try_get(i).unwrap_or(NO_VALUE), 0, 0);
+        }
+        let layout = if m.aarch64 {
+            aarch64_call_layout(self.floats.len(), self.stack.len())
+        } else {
+            self.floats.len()
+        };
+        m.record(
+            op,
+            target,
+            add(add(self.integers.len(), self.stack.len()), self.floats.len()),
+            if indirect {
+                layout | INDIRECT_CALL
+            } else {
+                layout
+            }
+        )
+    }
+}

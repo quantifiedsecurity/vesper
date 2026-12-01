@@ -12,7 +12,7 @@ use @vesper/place-ir::{Program};
 use @vesper/place-ir-lower::ast::{Ast as IrAst};
 use @vesper/check-names-packages::{
     AssembledModule, Assembly, AssemblyMetadata, append_parse_diagnostics, assemble_next_bytes,
-    assembly_begin_bytes, assembly_metadata, assembly_parse_errors
+    assembly_begin_bytes, assembly_file_is, assembly_metadata, assembly_parse_errors
 };
 use @vesper/place-ir-lower::lower::{L, l_new, lower_all};
 use @vesper/wasm-backend::{compile_with_facts, compile_with_facts_diag};
@@ -30,7 +30,9 @@ use @vesper-std/fs::{IoError, write_path, read_path};
 use self::ast_lower::{
     build_ir_ast, build_ir_ast_traits, contains_byte_strings, contains_pattern_rests
 };
-use self::collect::{CollectedProgram, collect_program, collect_program_traits};
+use self::collect::{
+    CollectedProgram, collect_program, collect_program_traits, record_native_prelude
+};
 use self::byte_views::{byte_views_valid};
 use self::traits::{
     DynOut, MonoPlan, copy_dyn_out, copy_plan, dyn_out, dyn_out_new, mark_for_instantiation,
@@ -46,8 +48,9 @@ use self::ffi::{
     foreign_read, rename_foreign_calls
 };
 use self::loader::{
-    PackageGraph, copy_package_graph, discover_package_graph, encode_discovered_graph,
-    encode_discovered_graph_generated, encode_library_export_graph, load_package_graph_bytes_full
+    GENERATED_PRELUDE_FILE, PackageGraph, copy_package_graph, discover_package_graph,
+    encode_discovered_graph_generated, encode_discovered_graph_profile, encode_library_export_graph,
+    load_package_graph_bytes_profile
 };
 pub use self::loader::{GeneratedModule};
 use self::codegen_policy::{permits_codegen_annotations, resolve_codegen_bounds};
@@ -122,7 +125,7 @@ const ASCII_NINE: u8 = 57;
 /// Load, assemble, and collect declarations of a Loom package from `root_dir`
 /// via `@vesper-std/fs`, returning `(module_count, fn_count, adt_count, diagnostic_bytes)`.
 pub fn stage2_collect_dir(in root_dir: Str) -> (u64, u64, u64, u64) eff [Ffi[StdFs]] {
-    let encoded = match load_graph_compact(in root_dir.as_bytes(), in "".as_bytes(), false) {
+    let encoded = match load_graph_compact(in root_dir.as_bytes(), in "".as_bytes(), false, false) {
         Option::Some(b) => b,
         Option::None => {
             return (0, 0, 0, 0);
@@ -333,10 +336,18 @@ const LOAD_KEEP_SLACK: u64 = 65536;
 fn load_graph_compact(
     in root_dir: Slice[u8],
     in os: Slice[u8],
-    traits: bool
+    traits: bool,
+    workers: bool
 ) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
     let discovered: Option[PackageGraph] = Option::None;
-    load_graph_compact_with(in root_dir, in os, in NO_ROOT_EXTRA.as_bytes(), traits, in discovered)
+    load_graph_compact_with(
+        in root_dir,
+        in os,
+        in NO_ROOT_EXTRA.as_bytes(),
+        traits,
+        workers,
+        in discovered
+    )
 }
 
 // No source appended to the root module.
@@ -347,11 +358,14 @@ fn graph_bytes(
     in os: Slice[u8],
     in root_extra: Slice[u8],
     traits: bool,
+    workers: bool,
     in discovered: Option[PackageGraph]
 ) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
     match discovered {
-        Option::Some(graph) => encode_discovered_graph(in graph, in os, in root_extra, traits),
-        Option::None => load_package_graph_bytes_full(in root_dir, in os, in root_extra, traits),
+        Option::Some(graph) =>
+            encode_discovered_graph_profile(in graph, in os, in root_extra, traits, workers),
+        Option::None =>
+            load_package_graph_bytes_profile(in root_dir, in os, in root_extra, traits, workers),
     }
 }
 
@@ -360,15 +374,23 @@ fn load_graph_compact_with(
     in os: Slice[u8],
     in root_extra: Slice[u8],
     traits: bool,
+    workers: bool,
     in discovered: Option[PackageGraph]
 ) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
     if stage2_heap_mark() == 0 {
-        return graph_bytes(in root_dir, in os, in root_extra, traits, in discovered);
+        return graph_bytes(in root_dir, in os, in root_extra, traits, workers, in discovered);
     }
     let mut hole = ChunkSeq::new[u8]();
     hole.reserve(LOAD_KEEP_BYTES);
     let scratch = stage2_heap_mark();
-    let encoded = match graph_bytes(in root_dir, in os, in root_extra, traits, in discovered) {
+    let encoded = match graph_bytes(
+        in root_dir,
+        in os,
+        in root_extra,
+        traits,
+        workers,
+        in discovered
+    ) {
         Option::Some(b) => b,
         Option::None => {
             return Option::None;
@@ -714,7 +736,7 @@ fn lower_dir_with_modules(
     };
     let mut generated_indices = ChunkSeq::new[u64]();
     let graph = if generated.len() == 0 {
-        load_graph_compact_with(in root_dir, in os, in root_extra, true, in discovered)
+        load_graph_compact_with(in root_dir, in os, in root_extra, true, false, in discovered)
     } else {
         load_codegen_graph(in root_dir, in os, in root_extra, in generated, inout generated_indices)
     };
@@ -841,7 +863,8 @@ fn lower_assembled_dir(
     };
     let prepared = match declarations {
         Option::Some(p) => plain_traits_front(sink p, in mods, inout foreign, in "", inout err),
-        Option::None => front_with_traits(in mods, inout foreign, in "", false, inout err),
+        Option::None =>
+            front_with_traits(in mods, inout foreign, in "", false, Option::None, inout err),
     };
     let (ir_ast0, names_seed, types_seed, world0, dyn_out) = match prepared {
         Option::Some(front) => front,
@@ -990,6 +1013,7 @@ fn front_with_traits(
     inout foreign: Foreign,
     in entry_name: Str,
     specialize_generics: bool,
+    prelude: Option[u32],
     inout err: ChunkSeq[u8]
 ) -> Option[(IrAst, Names, Types, World, DynOut)] {
     // The heap mark before the first pass (0 without Stage 2's heap).
@@ -1013,6 +1037,7 @@ fn front_with_traits(
         }
     }
     if !instances {
+        record_native_prelude(inout first, prelude);
         return lower_plain_traits(sink first, in mods, inout foreign, in entry_name, inout err);
     }
     let (ir1, names1, types1, world1, tr1, invalid_alias) = build_ir_ast_traits(
@@ -1054,6 +1079,7 @@ fn front_with_traits(
         sink dyn_objects
     );
     let mut second = collect_program_traits(in mods, sink names_k, sink types_k, sink plan_k);
+    record_native_prelude(inout second, prelude);
     add_foreign_decls(inout second, inout foreign);
     let (ir, n, t, wd, _tr, invalid_alias) = build_ir_ast_traits(
         sink second,
@@ -1231,7 +1257,8 @@ fn stage2_lower_entry_impl(
     inout fault: (u64, u64)
 ) -> Option[L] eff [Ffi[StdFs]] {
     write_stage(want_syms, in out_wasm, in "load_package_graph", inout stage_log);
-    let encoded = match load_graph_compact(in root_dir.as_bytes(), in "".as_bytes(), true) {
+    let native = target == LowerTarget::Native;
+    let encoded = match load_graph_compact(in root_dir.as_bytes(), in "".as_bytes(), true, native) {
         Option::Some(b) => b,
         Option::None => {
             let mut d = ChunkSeq::new[u8]();
@@ -1259,9 +1286,13 @@ fn stage2_lower_entry_impl(
     let mut a = assembly_begin_bytes(in encoded.as_slice());
     write_stage(want_syms, in out_wasm, in "assemble_next", inout stage_log);
     let mut mods = ChunkSeq::new[AssembledModule]();
+    let mut prelude = Option::None;
     loop {
         match assemble_next_bytes(inout a, in encoded.as_slice()) {
             Option::Some(m) => {
+                if native && assembly_file_is(in a, m.file, in GENERATED_PRELUDE_FILE) {
+                    prelude = Option::Some(n32(mods.len()));
+                }
                 mods.push(sink m);
             },
             Option::None => break,
@@ -1295,7 +1326,8 @@ fn stage2_lower_entry_impl(
         in mods,
         inout foreign,
         in entry_name,
-        target == LowerTarget::Native,
+        native,
+        prelude,
         inout detail
     ) {
         Option::Some(front) => front,

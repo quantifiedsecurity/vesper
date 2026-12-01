@@ -1,0 +1,561 @@
+//! Private frame headers for uniquely owned native Strings.
+use @vesper/check-data::types::{TyPass};
+use @vesper/check-data::util::{add, inc, n32, w};
+use @vesper/hybrid-native-backend::scalar::{
+    ADD, COMPARE, CONSTANT, LOAD, NO_VALUE, SELECT, STACK_ADDRESS, UNSIGNED_LESS
+};
+use @vesper/hybrid-native-backend::x86_64::{QWORD_BITS};
+use @vesper/place-ir::{FnRow, InstRow, Lit, Op, Pat, PoolKind, Tag, Term};
+use @vesper/place-ir-lower::ast::{FnR};
+use @vesper/place-ir-lower::lower::{L};
+use self::abi::{ScalarKind, contains_string_layout, scalar_kind};
+use self::borrowed_access::{read_only_view, text_bytes};
+use self::borrowed_bytes::{HEADER_ALIGNMENT, HEADER_BYTES, SEQUENCE_DATA, STRING_LENGTH};
+use self::call_abi::{CallArguments};
+use self::call_graph::{
+    ARGUMENT_VALUE, ARGUMENT_WORDS, CALL_ARGUMENTS, CALL_COUNT, CallGraph, NativeImport,
+    call_argument, call_arity
+};
+use self::literal_views::{LiteralViews};
+use self::native::{ARGUMENT_PATH, BIND_NAME, BIND_PATTERN, Function, HOME_SLOT};
+use self::patterns::{LITERAL_WORDS};
+use self::sequence::{sequence_argument};
+use self::sequence_append::{reads};
+use self::sequence_cfg::{SequenceCfg, sequence_cfg};
+use self::string_scope::{owned_string, owned_type};
+use self::text_order::{text_comparison_operand};
+use self::text_range::{range_source, scoped_bytes};
+
+const STRING_CAPACITY: u64 = HEADER_ALIGNMENT;
+const BYTE_STRIDE: u64 = 1;
+const MAX_WORD: u64 = 18446744073709551615;
+const RECEIVER: u64 = 0;
+const OPERAND: u64 = 1;
+const NO_PASS: u8 = 255;
+const CLEAR: Str = "Str(Clear)";
+const PUSH_STR: Str = "Str(PushStr)";
+const PUSH_CHAR: Str = "Str(PushChar)";
+const RESERVE: Str = "Str(Reserve)";
+
+pub enum StringOp: _ {
+    None = 0,
+    Clear = 1,
+    PushStr = 2,
+    PushChar = 3,
+    Reserve = 4,
+}
+
+copy struct OwnerSlot {
+    dest: u32,
+    name: u32,
+    block: u64,
+    instruction: u64,
+}
+
+copy struct OwnerRead {
+    dest: u32,
+    owner: u64,
+    pass: u8,
+    block: u64,
+    instruction: u64,
+}
+
+pub struct StringOwners {
+    slots: ChunkSeq[OwnerSlot],
+    reads: ChunkSeq[OwnerRead],
+    home: u64,
+    release: u64,
+}
+
+fn direct_target(in low: L, inst: InstRow) -> Option[FnR] {
+    if inst.op != Op::Call {
+        return Option::None;
+    }
+    let name = low.ctx.world.borrowed_text_target(n32(low.program.op(inst.a)));
+    let index = low.ast.fn_index(name);
+    if index >= low.ast.fns.len() {
+        return Option::None;
+    }
+    let f = low.ast.function(index);
+    if !f.has_body
+        || f.generic_count != 0
+        || f.ext_count != 0
+        || call_arity(in low, inst) != f.param_count
+    {
+        return Option::None;
+    }
+    Option::Some(f)
+}
+
+fn string_literal(in low: L, inst: InstRow) -> bool {
+    inst.op == Op::Const && inst.n == LITERAL_WORDS && low.program.op(inst.a) == Lit::String
+}
+
+pub fn string_operation(in low: L, inst: InstRow) -> u8 {
+    if inst.op != Op::Seq || inst.fallible != 0 || low.program.tag(inst.a) != Tag::Pool {
+        return StringOp::None;
+    }
+    let pool = low.program.pool_row(low.program.op(inst.a));
+    let count = low.program.op(add(inst.a, CALL_COUNT));
+    if pool.kind != PoolKind::MakeSeq
+        || count > 2
+        || inst.n != add(CALL_ARGUMENTS, wrapping_mul(count, ARGUMENT_WORDS))
+    {
+        return StringOp::None;
+    }
+    if low.ctx.names.spells(pool.label, in CLEAR.as_bytes()) && count == 1 {
+        StringOp::Clear
+    } else if count != 2 {
+        StringOp::None
+    } else if low.ctx.names.spells(pool.label, in PUSH_STR.as_bytes()) {
+        StringOp::PushStr
+    } else if low.ctx.names.spells(pool.label, in PUSH_CHAR.as_bytes()) {
+        StringOp::PushChar
+    } else if low.ctx.names.spells(pool.label, in RESERVE.as_bytes()) {
+        StringOp::Reserve
+    } else {
+        StringOp::None
+    }
+}
+
+fn string_read(in low: L, inst: InstRow, name: u32) -> u8 {
+    for pass in [TyPass::In, TyPass::Inout, TyPass::Sink] {
+        if reads(in low, inst, name, pass) {
+            return pass;
+        }
+    }
+    NO_PASS
+}
+
+fn text_loan(in low: L, inst: InstRow, operand: u64) -> bool {
+    if read_only_view(in low, inst, operand, ScalarKind::TextView)
+        || text_comparison_operand(in low, inst, operand)
+    {
+        return true;
+    }
+    let target = match direct_target(in low, inst) {
+        Option::Some(target) => target,
+        Option::None => return false,
+    };
+    for i in 0..target.param_count {
+        let at = call_argument(inst.a, i);
+        if add(at, ARGUMENT_VALUE) == operand {
+            let param = low.ast.param(add(target.param_start, i));
+            return param.pass == TyPass::In
+                && scalar_kind(in low, param.ty) == ScalarKind::TextView
+                && low.program.op(at) == TyPass::In
+                && low.program.path(low.program.op(add(at, ARGUMENT_PATH))).n == 0;
+        }
+    }
+    false
+}
+
+pub fn suffix_use(in low: L, inst: InstRow, operand: u64) -> bool {
+    if string_operation(in low, inst) != StringOp::PushStr
+        || operand != add(call_argument(inst.a, OPERAND), ARGUMENT_VALUE)
+    {
+        return false;
+    }
+    match sequence_argument(in low, inst, OPERAND) {
+        Option::Some(arg) => arg.pass == TyPass::In && low.program.path(arg.path).n == 0,
+        Option::None => false,
+    }
+}
+
+impl StringOwners {
+    fn slot(in self, dest: u32) -> u64 {
+        for i in 0..self.slots.len() {
+            if self.slots[i].dest == dest {
+                return i;
+            }
+        }
+        NO_VALUE
+    }
+
+    fn loan(in self, dest: u32) -> Option[OwnerRead] {
+        for i in 0..self.reads.len() {
+            if self.reads[i].dest == dest {
+                return Option::Some(self.reads[i]);
+            }
+        }
+        Option::None
+    }
+
+    pub fn contains(in self, dest: u32) -> bool {
+        self.slot(dest) != NO_VALUE || self.loan(dest).is_some()
+    }
+
+    pub fn returns(in self, dest: u32) -> bool {
+        match self.loan(dest) {
+            Option::Some(read) => read.pass == TyPass::Sink,
+            Option::None => self.slot(dest) != NO_VALUE,
+        }
+    }
+
+    fn available(in self, dest: u32, block: u64, instruction: u64, in cfg: SequenceCfg) -> bool {
+        if let Option::Some(read) = self.loan(dest) {
+            return cfg.dominates(read.block, block)
+                && (read.block != block || read.instruction < instruction);
+        }
+        let slot = self.slot(dest);
+        if slot == NO_VALUE {
+            return true;
+        }
+        let descriptor = self.slots[slot];
+        cfg.dominates(descriptor.block, block)
+            && (descriptor.block != block || descriptor.instruction < instruction)
+    }
+
+    pub fn bound(in self, name: u32) -> bool {
+        for i in 0..self.slots.len() {
+            if self.slots[i].name == name {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn push_binding(inout self, in low: L, inst: InstRow) -> bool {
+        let source = n32(low.program.op(inst.a));
+        if !self.contains(source) {
+            return true;
+        }
+        let slot = self.slot(source);
+        if slot == NO_VALUE
+            || inst.n != inc(BIND_NAME)
+            || low.program.op(add(inst.a, BIND_PATTERN)) != Pat::Bind
+        {
+            return false;
+        }
+        let name = n32(low.program.op(add(inst.a, BIND_NAME)));
+        if self.bound(name) || self.slots[slot].name != n32(NO_VALUE) {
+            return false;
+        }
+        let existing = self.slots[slot];
+        self.slots.try_set(
+            slot,
+            OwnerSlot {
+                dest: source,
+                name: name,
+                block: existing.block,
+                instruction: existing.instruction
+            }
+        )
+    }
+
+    fn add_read(inout self, in low: L, inst: InstRow, block: u64, instruction: u64) -> bool {
+        for i in 0..self.slots.len() {
+            let name = self.slots[i].name;
+            let pass = string_read(in low, inst, name);
+            if name != n32(NO_VALUE) && pass != NO_PASS {
+                self.reads.push(OwnerRead {
+                    dest: inst.dest,
+                    owner: i,
+                    pass: pass,
+                    block: block,
+                    instruction: instruction
+                });
+                return true;
+            }
+        }
+        false
+    }
+
+    fn uses(
+        in self,
+        in low: L,
+        row: FnRow,
+        block: u64,
+        index: u64,
+        inst: InstRow,
+        at: u64
+    ) -> bool {
+        let id = n32(low.program.op(at));
+        if !self.contains(id) {
+            return true;
+        }
+        if inst.op == Op::Bind {
+            return at == inst.a && self.slot(id) != NO_VALUE;
+        }
+        let pass = match self.loan(id) {
+            Option::Some(read) => read.pass,
+            Option::None => TyPass::In,
+        };
+        if pass == TyPass::In {
+            if text_bytes(in low, inst) {
+                return text_loan(in low, inst, at) && scoped_bytes(in low, row, block, index, inst);
+            }
+            if range_source(in low, inst, at) {
+                // The view is emitted only after the independent same-block consumer proof.
+                return true;
+            }
+            return text_loan(in low, inst, at) || suffix_use(in low, inst, at);
+        }
+        pass == TyPass::Inout
+            && string_operation(in low, inst) != StringOp::None
+            && at == add(call_argument(inst.a, RECEIVER), ARGUMENT_VALUE)
+    }
+
+    pub fn reserve(inout self, tail: u64) -> u64 {
+        if self.slots.len() == 0 {
+            return tail;
+        }
+        let mask = wrapping_sub(HEADER_ALIGNMENT, 1);
+        self.home = add(tail, mask) & ~mask;
+        add(self.home, wrapping_mul(self.slots.len(), HEADER_BYTES))
+    }
+
+    fn offset(in self, slot: u64) -> u64 {
+        add(self.home, wrapping_mul(slot, HEADER_BYTES))
+    }
+}
+
+pub fn plan_string_owners(
+    in low: L,
+    f: FnR,
+    row: FnRow,
+    in views: LiteralViews
+) -> Option[StringOwners] {
+    if !owned_string(in low, f.result)
+        && (owned_type(in low, f.result) || contains_string_layout(in low, f.result))
+    {
+        return Option::None;
+    }
+    for p in 0..f.param_count {
+        let ty = low.ast.param(add(f.param_start, p)).ty;
+        if owned_type(in low, ty) || contains_string_layout(in low, ty) {
+            return Option::None;
+        }
+    }
+    let mut owners = empty_string_owners();
+    for index in 0..row.bc {
+        let block = low.program.block(add(row.b0, index));
+        for i in block.i0..add(block.i0, block.ic) {
+            let inst = low.program.inst(i);
+            if !owned_string(in low, inst.ty)
+                && (owned_type(in low, inst.ty) || contains_string_layout(in low, inst.ty))
+            {
+                return Option::None;
+            }
+            if inst.op == Op::Bind {
+                if !owners.push_binding(in low, inst) {
+                    return Option::None;
+                }
+            } else if owned_string(in low, inst.ty) && !views.contains(inst.dest) {
+                if inst.op == Op::Read {
+                    if !owners.add_read(in low, inst, index, i) {
+                        return Option::None;
+                    }
+                } else {
+                    let call = match direct_target(in low, inst) {
+                        Option::Some(target) =>
+                            inst.ty == target.result && target.effects == low.ctx.types.empty_row,
+                        Option::None => false,
+                    };
+                    if inst.fallible != 0 || (!call && !string_literal(in low, inst)) {
+                        return Option::None;
+                    }
+                    owners.slots.push(OwnerSlot {
+                        dest: inst.dest,
+                        name: n32(NO_VALUE),
+                        block: index,
+                        instruction: i
+                    });
+                }
+            }
+        }
+    }
+    if owners.slots.len() == 0 {
+        return Option::Some(owners);
+    }
+    let cfg = match sequence_cfg(in low, row) {
+        Option::Some(cfg) => cfg,
+        Option::None => return Option::None,
+    };
+    for index in 0..row.bc {
+        let block = low.program.block(add(row.b0, index));
+        for i in block.i0..add(block.i0, block.ic) {
+            let inst = low.program.inst(i);
+            if let Option::Some(read) = owners.loan(inst.dest) {
+                if !owners.available(owners.slots[read.owner].dest, index, i, in cfg) {
+                    return Option::None;
+                }
+            }
+            for at in inst.a..add(inst.a, inst.n) {
+                let tag = low.program.tag(at);
+                let operand = low.program.op(at);
+                if tag == Tag::Value {
+                    if !owners.available(n32(operand), index, i, in cfg)
+                        || !owners.uses(in low, row, index, i, inst, at)
+                    {
+                        return Option::None;
+                    }
+                }
+                if ((tag == Tag::Name && owners.bound(n32(operand)))
+                    || (tag == Tag::OptName
+                        && operand > 0
+                        && owners.bound(n32(wrapping_sub(operand, 1)))))
+                    && inst.op != Op::Bind
+                    && inst.op != Op::Read
+                    && inst.op != Op::Seq
+                    && inst.op != Op::Call
+                {
+                    return Option::None;
+                }
+            }
+        }
+        for at in block.ta..add(block.ta, block.tn) {
+            let tag = low.program.tag(at);
+            let operand = low.program.op(at);
+            if tag == Tag::Value && owners.contains(n32(operand)) {
+                if !owners.returns(n32(operand))
+                    || block.term != Term::Return
+                    || !owned_string(in low, f.result)
+                    || !owners.available(n32(operand), index, add(block.i0, block.ic), in cfg)
+                {
+                    return Option::None;
+                }
+            }
+        }
+    }
+    Option::Some(owners)
+}
+
+pub fn empty_string_owners() -> StringOwners {
+    StringOwners {
+        slots: ChunkSeq::new[OwnerSlot](),
+        reads: ChunkSeq::new[OwnerRead](),
+        home: 0,
+        release: NO_VALUE
+    }
+}
+
+fn runtime(target: u64, owner: u64, second: u64, third: u64, result: u8, inout m: Function) -> u64 {
+    if target == NO_VALUE || owner == NO_VALUE {
+        return NO_VALUE;
+    }
+    let mut args = CallArguments::new();
+    args.push(owner, 0, inout m);
+    if second != NO_VALUE {
+        args.push(second, 0, inout m);
+    }
+    if third != NO_VALUE {
+        args.push(third, 0, inout m);
+    }
+    args.call(target, result, false, inout m)
+}
+
+impl Function {
+    pub fn string_return_owner(in self, dest: u32) -> bool {
+        self.string_owners.returns(dest)
+    }
+
+    pub fn string_owner_address(inout self, dest: u32) -> u64 {
+        let slot = match self.string_owners.loan(dest) {
+            Option::Some(read) => read.owner,
+            Option::None => self.string_owners.slot(dest),
+        };
+        if slot == NO_VALUE {
+            return NO_VALUE;
+        }
+        let offset = self.string_owners.offset(slot);
+        self.record(STACK_ADDRESS, HOME_SLOT, offset, 0)
+    }
+
+    pub fn clear_string_header(inout self, owner: u64) {
+        let zero = self.record(CONSTANT, 0, 0, 0);
+        for offset in [STRING_LENGTH, STRING_CAPACITY, SEQUENCE_DATA] {
+            self.store_addressed(owner, zero, ScalarKind::U64, offset);
+        }
+    }
+
+    pub fn initialize_strings(inout self, inout graph: CallGraph) {
+        if self.string_owners.slots.len() == 0 {
+            return;
+        }
+        self.string_owners.release = graph.discover_import(NativeImport::StrRelease);
+        for i in 0..self.string_owners.slots.len() {
+            let offset = self.string_owners.offset(i);
+            let owner = self.record(STACK_ADDRESS, HOME_SLOT, offset, 0);
+            self.clear_string_header(owner);
+        }
+    }
+
+    pub fn cleanup_strings(inout self) {
+        let release = self.string_owners.release;
+        for i in 0..self.string_owners.slots.len() {
+            let offset = self.string_owners.offset(i);
+            let owner = self.record(STACK_ADDRESS, HOME_SLOT, offset, 0);
+            let _ = runtime(release, owner, NO_VALUE, NO_VALUE, ScalarKind::Unit, inout self);
+        }
+    }
+
+    pub fn lower_string_operation(
+        inout self,
+        in low: L,
+        inst: InstRow,
+        block: u64,
+        inout graph: CallGraph
+    ) -> Option[bool] {
+        let op = string_operation(in low, inst);
+        if op == StringOp::None {
+            return Option::None;
+        }
+        let receiver = match sequence_argument(in low, inst, RECEIVER) {
+            Option::Some(arg) => arg,
+            Option::None => return Option::Some(false),
+        };
+        if receiver.pass != TyPass::Inout
+            || low.program.path(receiver.path).n != 0
+            || self.kind(receiver.value) != ScalarKind::LocalString
+        {
+            return Option::Some(false);
+        }
+        let owner = self.string_owner_address(n32(receiver.value));
+        if owner == NO_VALUE {
+            return Option::Some(false);
+        }
+        if op == StringOp::Clear {
+            let zero = self.record(CONSTANT, 0, 0, 0);
+            self.store_addressed(owner, zero, ScalarKind::U64, STRING_LENGTH);
+            return Option::Some(true);
+        }
+        let arg = match sequence_argument(in low, inst, OPERAND) {
+            Option::Some(arg) => arg,
+            Option::None => return Option::Some(false),
+        };
+        let kind = self.kind(arg.value);
+        let value = self.read(add(self.arguments, arg.value), block);
+        if value == NO_VALUE {
+            return Option::Some(false);
+        }
+        if op == StringOp::Reserve && kind == ScalarKind::U64 {
+            let len = self.record(LOAD, owner, STRING_LENGTH, QWORD_BITS);
+            let sum = self.record(ADD, len, value, QWORD_BITS);
+            let overflow = self.record(COMPARE, sum, len, UNSIGNED_LESS);
+            let max = self.record(CONSTANT, MAX_WORD, 0, 0);
+            let needed = self.record(SELECT, overflow, max, sum);
+            let stride = self.record(CONSTANT, BYTE_STRIDE, 0, 0);
+            let grow = graph.discover_import(NativeImport::SeqGrow);
+            return Option::Some(
+                runtime(grow, owner, stride, needed, ScalarKind::Unit, inout self) != NO_VALUE
+            );
+        }
+        if op == StringOp::PushStr
+            && (kind == ScalarKind::TextView || kind == ScalarKind::LocalString)
+        {
+            let push = graph.discover_import(NativeImport::StrPushStr);
+            return Option::Some(
+                runtime(push, owner, value, NO_VALUE, ScalarKind::Unit, inout self) != NO_VALUE
+            );
+        }
+        if op != StringOp::PushChar || kind != ScalarKind::U32 {
+            return Option::Some(false);
+        }
+        let push = graph.discover_import(NativeImport::StrPushChar);
+        let result = runtime(push, owner, value, NO_VALUE, ScalarKind::Bool, inout self);
+        Option::Some(
+            result != NO_VALUE && self.define(add(self.arguments, w(inst.dest)), block, result)
+        )
+    }
+}

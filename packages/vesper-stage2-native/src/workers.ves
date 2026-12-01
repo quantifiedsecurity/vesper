@@ -1,0 +1,81 @@
+//! Prove the direct, borrowed callback shape of the worker prelude.
+
+use @vesper/check-data::types::{TyPass};
+use @vesper/check-data::util::{add, n32, w};
+use @vesper/hybrid-native-backend::scalar::{NO_VALUE};
+use @vesper/place-ir::{FnRow, InstRow, Op};
+use @vesper/place-ir-lower::ast::{FnR};
+use @vesper/place-ir-lower::lower::{L};
+use self::call_graph::{
+    ARGUMENT_VALUE, PLAIN_READ_WORDS, READ_PATH, READ_PROJECTIONS, call_argument
+};
+use self::native::{Function, read_source};
+
+const WORKER_ARGUMENTS: u64 = 3;
+const WORKER_BODY_ARGUMENT: u64 = 2;
+const WORKER_PARAMETERS: u64 = 2;
+
+fn named_callback(in low: L, caller: FnR, row: FnRow, value: u64, in m: Function) -> u64 {
+    for block in row.b0..add(row.b0, row.bc) {
+        let b = low.program.block(block);
+        for i in b.i0..add(b.i0, b.ic) {
+            let read = low.program.inst(i);
+            if w(read.dest) != value {
+                continue;
+            }
+            if read.op != Op::Read
+                || read.n != PLAIN_READ_WORDS
+                || low.program.op(add(read.a, READ_PROJECTIONS)) != 0
+                || low.program.path(low.program.op(add(read.a, READ_PATH))).n != 0
+                || read_source(in low, caller, read.a, in m) != NO_VALUE
+            {
+                return NO_VALUE;
+            }
+            return low.ast.fn_index(n32(low.program.op(read.a)));
+        }
+    }
+    NO_VALUE
+}
+
+pub fn supported_worker_call(
+    in low: L,
+    caller: FnR,
+    row: FnRow,
+    call: InstRow,
+    count: u64,
+    in m: Function
+) -> bool {
+    if call.op != Op::Call || !low.ctx.world.is_worker_function(n32(low.program.op(call.a))) {
+        return true;
+    }
+    if count != WORKER_ARGUMENTS || low.program.op(call_argument(call.a, 0)) != TyPass::In {
+        return false;
+    }
+    let body = low.program.op(add(call_argument(call.a, WORKER_BODY_ARGUMENT), ARGUMENT_VALUE));
+    let index = named_callback(in low, caller, row, body, in m);
+    let scheduler = low.ast.fn_index(n32(low.program.op(call.a)));
+    if index >= low.ast.fns.len() || scheduler >= low.ast.fns.len() {
+        return false;
+    }
+    let worker = low.ast.function(index);
+    let schedule = low.ast.function(scheduler);
+    if !worker.has_body
+        || worker.owner != worker.name
+        || worker.generic_count != 0
+        || worker.ext_count != 0
+        || worker.effects != low.ctx.types.empty_row
+        || worker.param_count != WORKER_PARAMETERS
+        || schedule.param_count != WORKER_ARGUMENTS
+        || worker.result != schedule.result
+    {
+        return false;
+    }
+    for i in 0..WORKER_PARAMETERS {
+        let param = low.ast.param(add(worker.param_start, i));
+        let formal = low.ast.param(add(schedule.param_start, i));
+        if param.pass != TyPass::In || param.ty != formal.ty {
+            return false;
+        }
+    }
+    true
+}

@@ -117,9 +117,9 @@ fn the_call_swap_matches_on_test_sources() {
     })
 }
 
-fn jit_module() -> vesper_cranelift_sys::vesper_native_link::module::HostModule {
+fn jit_module() -> vesper_cranelift_sys::host_jit::HostModule {
     use vesper_cranelift_sys::cranelift_codegen::settings::{self, Configurable};
-    use vesper_cranelift_sys::{cranelift_native, vesper_native_link::module::HostModule};
+    use vesper_cranelift_sys::{cranelift_native, host_jit::HostModule};
     let mut flags = settings::builder();
     flags.set("enable_llvm_abi_extensions", "true").unwrap();
     let isa = cranelift_native::builder()

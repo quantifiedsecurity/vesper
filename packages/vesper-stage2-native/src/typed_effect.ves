@@ -1,0 +1,464 @@
+//! Lexical dispatch for stateless, tail-resuming typed operation instances.
+use @vesper/check-data::types::{TyKind, TyPass};
+use @vesper/check-data::util::{add, inc, n32, u32_at, w};
+use @vesper/hybrid-native-backend::scalar::{CONSTANT, MAX_ARGUMENTS, NO_VALUE};
+use @vesper/place-ir::{InstRow, Op, Pat, Tag, Term};
+use @vesper/place-ir-lower::ast::{FnR, Hd};
+use @vesper/place-ir-lower::lower::{L};
+use self::abi::{ScalarKind, abi_width, is_float, is_integer, scalar_kind, sysv_shape};
+use self::call_abi::{CallArguments};
+use self::call_graph::{
+    ARGUMENT_WORDS, BRANCH_FALSE, BRANCH_TRUE, CALL_ARGUMENTS, CALL_COUNT, HANDLER_CLAUSE_PREFIX,
+    PLAIN_READ_WORDS, READ_PATH, READ_PROJECTIONS, CallGraph, ClauseCaptures, TailOperation,
+    call_argument, call_arity, direct_resumptions, lifted_function, only_returned_instruction
+};
+use self::native::{Function, captured_value, scalar_argument};
+use self::region::{scoped_call_arity};
+
+const TYPE_ARGUMENTS: u64 = 1;
+const MAX_LEXICAL_ROUTES: u64 = 8;
+const MAX_RESUMPTION_BLOCKS: u64 = 16;
+const NAMESPACE_SEPARATOR: Str = "::";
+
+pub copy struct TypedScope {
+    parent: u64,
+    depth: u64,
+    argument: u32,
+    result: u32,
+    effect: u32,
+    qualified: u32,
+    clause: u64,
+}
+
+fn primitive(in low: L, ty: u32) -> bool {
+    let kind = scalar_kind(in low, ty);
+    kind == ScalarKind::Bool || is_float(kind) || is_integer(kind)
+}
+
+fn instantiate(in low: L, ty: u32, generic: u32, concrete: u32) -> u32 {
+    let node = low.ctx.types.node(ty);
+    if node.kind == TyKind::Named && node.name == generic && node.n == 0 {
+        concrete
+    } else {
+        ty
+    }
+}
+
+fn identity_return(in low: L, ret: FnR, expected: u32, in graph: CallGraph) -> bool {
+    if ret.param_count != 1 || ret.ext_count != 0 || ret.result != expected {
+        return false;
+    }
+    let input = low.ast.param(ret.param_start);
+    if input.ty != expected || input.pass == TyPass::Inout || input.proj_count != 0 {
+        return false;
+    }
+    match only_returned_instruction(in low, ret, in graph) {
+        Option::Some(read) =>
+            read.op == Op::Read
+                && read.n == PLAIN_READ_WORDS
+                && read.fallible == 0
+                && read.ty == expected
+                && low.program.op(read.a) == w(input.name)
+                && low.program.op(add(read.a, READ_PROJECTIONS)) == 0
+                && low.program.path(low.program.op(add(read.a, READ_PATH))).n == 0,
+        Option::None => false,
+    }
+}
+
+fn uses_value(in low: L, first: u64, end: u64, value: u64) -> bool {
+    for operand in first..end {
+        if low.program.tag(operand) == Tag::Value && low.program.op(operand) == value {
+            return true;
+        }
+    }
+    false
+}
+
+// A branching argument reads its resume callee before branching.
+// Require a single dominating read, no aliases or exits, and one tail call
+// reached along every path from entry.
+fn entry_tail_resume(in low: L, f: FnR, resume: u32, in graph: CallGraph) -> bool {
+    let row_id = u32_at(in graph.rows, w(f.name));
+    if row_id == 0 {
+        return false;
+    }
+    let row = low.program.function(wrapping_sub(w(row_id), 1));
+    if row.bc <= 1 || row.bc > MAX_RESUMPTION_BLOCKS {
+        return false;
+    }
+    let entry = low.program.block(row.b0);
+    if entry.ic == 0 {
+        return false;
+    }
+    let read = low.program.inst(entry.i0);
+    if read.op != Op::Read
+        || read.n != PLAIN_READ_WORDS
+        || read.fallible != 0
+        || low.program.op(read.a) != w(resume)
+        || low.program.op(add(read.a, READ_PROJECTIONS)) != 0
+        || low.program.path(low.program.op(add(read.a, READ_PATH))).n != 0
+    {
+        return false;
+    }
+    let pointer = w(read.dest);
+    let mut resume_block = NO_VALUE;
+    for block in 0..row.bc {
+        let b = low.program.block(add(row.b0, block));
+        let mut returns = false;
+        for i in b.i0..add(b.i0, b.ic) {
+            if i == entry.i0 {
+                continue;
+            }
+            let inst = low.program.inst(i);
+            if inst.fallible != 0 {
+                return false;
+            }
+            let end = add(inst.a, inst.n);
+            if inst.op == Op::Indirect {
+                if resume_block != NO_VALUE
+                    || low.program.op(inst.a) != pointer
+                    || call_arity(in low, inst) != 1
+                    || inc(i) != add(b.i0, b.ic)
+                    || b.term != Term::Return
+                    || b.tn != 1
+                    || low.program.op(b.ta) != w(inst.dest)
+                    || uses_value(in low, inc(inst.a), end, pointer)
+                {
+                    return false;
+                }
+                resume_block = block;
+                returns = true;
+            } else if (inst.op != Op::Const
+                && inst.op != Op::Read
+                && inst.op != Op::Unary
+                && inst.op != Op::Binary)
+                || (inst.op == Op::Read && low.program.op(inst.a) == w(resume))
+                || uses_value(in low, inst.a, end, pointer)
+            {
+                return false;
+            }
+        }
+        if (!returns && b.term != Term::Jump && b.term != Term::Branch)
+            || uses_value(in low, b.ta, add(b.ta, b.tn), pointer)
+        {
+            return false;
+        }
+    }
+    if resume_block == NO_VALUE {
+        return false;
+    }
+    let mut reaching = ChunkSeq::new[bool]();
+    reaching.resize(row.bc, false);
+    let _ = reaching.try_set(resume_block, true);
+    for _ in 0..row.bc {
+        for block in 0..row.bc {
+            if reaching.try_get(block).unwrap_or(false) {
+                continue;
+            }
+            let b = low.program.block(add(row.b0, block));
+            let reaches = if b.term == Term::Jump {
+                reaching.try_get(low.program.op(b.ta)).unwrap_or(false)
+            } else if b.term == Term::Branch {
+                reaching.try_get(low.program.op(add(b.ta, BRANCH_TRUE))).unwrap_or(false)
+                    && reaching.try_get(low.program.op(add(b.ta, BRANCH_FALSE))).unwrap_or(false)
+            } else {
+                false
+            };
+            if reaches {
+                let _ = reaching.try_set(block, true);
+            }
+        }
+        if reaching.try_get(0).unwrap_or(false) {
+            return true;
+        }
+    }
+    false
+}
+
+fn prove_route(
+    in low: L,
+    h: Hd,
+    body: FnR,
+    ret: FnR,
+    parent: u64,
+    in graph: CallGraph
+) -> Option[TypedScope] {
+    if h.label != 0
+        || h.has_state
+        || h.arg_ty_count != TYPE_ARGUMENTS
+        || h.op_count != 1
+        || !primitive(in low, body.result)
+        || !sysv_shape(in low, body)
+        || !identity_return(in low, ret, body.result, in graph)
+    {
+        return Option::None;
+    }
+    let returned = low.ast.clause(h.return_clause);
+    let pattern = low.ast.pt(low.ast.x(returned.pattern_start));
+    if returned.pattern_count != 1
+        || pattern.kind != Pat::Bind
+        || n32(pattern.a) != low.ast.param(ret.param_start).name
+    {
+        return Option::None;
+    }
+    let effect = low.ast.effect_decl(low.ast.effect_index(h.eff_name));
+    if !effect.linear || effect.op_count != 1 || effect.generic_count != TYPE_ARGUMENTS {
+        return Option::None;
+    }
+    let argument = n32(low.ast.x(h.arg_ty_start));
+    if !primitive(in low, argument) {
+        return Option::None;
+    }
+    let generic = low.ast.egen(effect.generic_start);
+    let declared = low.ast.eop(effect.op_start);
+    let result = instantiate(in low, declared.result, generic, argument);
+    let clause = low.ast.clause(inc(h.return_clause));
+    if clause.name != declared.name
+        || clause.pattern_count != inc(declared.param_count)
+        || result != body.result
+    {
+        return Option::None;
+    }
+    let index = lifted_function(in low, clause.body, in HANDLER_CLAUSE_PREFIX);
+    if index == NO_VALUE {
+        return Option::None;
+    }
+    let f = low.ast.function(index);
+    if f.param_count != clause.pattern_count
+        || f.ext_count != 0
+        || f.result != result
+        || !sysv_shape(in low, f)
+    {
+        return Option::None;
+    }
+    for i in 0..declared.param_count {
+        let expected = low.ast.param(add(declared.param_start, i));
+        let formal = low.ast.param(add(f.param_start, i));
+        let pattern = low.ast.pt(low.ast.x(add(clause.pattern_start, i)));
+        if expected.pass == TyPass::Inout
+            || formal.pass == TyPass::Inout
+            || formal.proj_count != 0
+            || pattern.kind != Pat::Bind
+            || n32(pattern.a) != formal.name
+            || !primitive(in low, formal.ty)
+            || formal.ty != instantiate(in low, expected.ty, generic, argument)
+        {
+            return Option::None;
+        }
+    }
+    let resume = low.ast.param(add(f.param_start, declared.param_count));
+    let binding = low.ast.pt(low.ast.x(add(clause.pattern_start, declared.param_count)));
+    let arrow = low.ctx.types.node(resume.ty);
+    if binding.kind != Pat::Bind
+        || n32(binding.a) != resume.name
+        || arrow.kind != TyKind::Fn
+        || arrow.n != 1
+        || arrow.r != result
+        || low.ctx.types.arg(resume.ty, 0) != result
+        || (!direct_resumptions(in low, f, resume.name, true, in graph)
+            && !entry_tail_resume(in low, f, resume.name, in graph))
+    {
+        return Option::None;
+    }
+    let depth = if parent == NO_VALUE {
+        1
+    } else {
+        match graph.typed_scopes.try_get(parent) {
+            Option::Some(scope) => inc(scope.depth),
+            Option::None => return Option::None,
+        }
+    };
+    if depth > MAX_LEXICAL_ROUTES {
+        return Option::None;
+    }
+    let mut qualified = ChunkSeq::new[u8]();
+    low.ctx.names.write(effect.name, inout qualified);
+    qualified.extend(in NAMESPACE_SEPARATOR.as_bytes());
+    low.ctx.names.write(clause.name, inout qualified);
+    Option::Some(TypedScope {
+        parent: parent,
+        depth: depth,
+        argument: argument,
+        result: result,
+        effect: effect.name,
+        qualified: low.ctx.names.lookup(in qualified.as_slice()),
+        clause: index
+    })
+}
+
+fn covers_row(in low: L, row_id: u32, scope: TypedScope, in graph: CallGraph) -> bool {
+    let row = low.ctx.types.row(row_id);
+    if row.tail != 0 {
+        return false;
+    }
+    for i in 0..w(row.n) {
+        let effect = low.ctx.types.effect_at(add(w(row.a), i));
+        if w(effect.n) != TYPE_ARGUMENTS {
+            return false;
+        }
+        let ty = low.ctx.types.items.try_get(w(effect.a)).unwrap_or(0);
+        let mut candidate = scope;
+        let mut matched = false;
+        for _ in 0..scope.depth {
+            if effect.name == candidate.effect && ty == candidate.argument {
+                matched = true;
+                break;
+            }
+            if let Option::Some(outer) = graph.typed_scopes.try_get(candidate.parent) {
+                candidate = outer;
+            } else {
+                break;
+            }
+        }
+        if !matched {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn lower_typed_handle(
+    in low: L,
+    owner: FnR,
+    inst: InstRow,
+    block: u64,
+    h: Hd,
+    body_index: u64,
+    ret: FnR,
+    inout m: Function,
+    inout graph: CallGraph
+) -> u64 {
+    if m.operation.is_some()
+        || m.handler.is_some()
+        || m.region.scope.capability != 0
+        || m.region.scope.borrowed != 0
+        || m.detfloat
+    {
+        return NO_VALUE;
+    }
+    let body = low.ast.function(body_index);
+    if inst.ty != body.result || body.ext_count != 0 {
+        return NO_VALUE;
+    }
+    let scope = match prove_route(in low, h, body, ret, m.typed_scope, in graph) {
+        Option::Some(scope) => scope,
+        Option::None => return NO_VALUE,
+    };
+    if !covers_row(in low, body.effects, scope, in graph) {
+        return NO_VALUE;
+    }
+    let mut args = CallArguments::new();
+    for i in 0..body.param_count {
+        let formal = low.ast.param(add(body.param_start, i));
+        if formal.pass == TyPass::Inout || formal.proj_count != 0 || !primitive(in low, formal.ty) {
+            return NO_VALUE;
+        }
+        let kind = scalar_kind(in low, formal.ty);
+        let value = captured_value(in low, owner, inst, block, formal.name, kind, inout m);
+        if value == NO_VALUE {
+            return NO_VALUE;
+        }
+        args.push(value, if is_float(kind) { abi_width(kind) } else { 0 }, inout m);
+    }
+    let slot = graph.bind_typed_scope(scope);
+    let target = graph.with_typed_scope(body_index, slot);
+    args.call(target, scalar_kind(in low, body.result), false, inout m)
+}
+
+pub fn typed_count(in low: L, inst: InstRow) -> u64 {
+    if inst.op != Op::Call {
+        return NO_VALUE;
+    }
+    let count = low.program.op(add(inst.a, CALL_COUNT));
+    if count > MAX_ARGUMENTS {
+        return NO_VALUE;
+    }
+    let types = add(inst.a, add(CALL_ARGUMENTS, wrapping_mul(count, ARGUMENT_WORDS)));
+    let argument = inc(types);
+    let capability = add(argument, TYPE_ARGUMENTS);
+    if inc(capability) != add(inst.a, inst.n)
+        || low.program.op(types) != TYPE_ARGUMENTS
+        || low.program.tag(argument) != Tag::Type
+        || low.program.op(capability) != 0
+    {
+        return NO_VALUE;
+    }
+    count
+}
+
+pub fn planned_arity(in low: L, inst: InstRow, in m: Function) -> u64 {
+    let ordinary = scoped_call_arity(in low, inst, m.region.scope);
+    if ordinary == NO_VALUE && m.typed_scope != NO_VALUE {
+        typed_count(in low, inst)
+    } else {
+        ordinary
+    }
+}
+
+pub fn typed_operation(
+    in low: L,
+    inst: InstRow,
+    count: u64,
+    current: u64,
+    in graph: CallGraph
+) -> Option[TypedScope] {
+    if count == NO_VALUE || current == NO_VALUE {
+        return Option::None;
+    }
+    let symbol = n32(low.program.op(inst.a));
+    let ty = n32(
+        low.program.op(inc(add(inst.a, add(CALL_ARGUMENTS, wrapping_mul(count, ARGUMENT_WORDS)))))
+    );
+    let mut parent = current;
+    for _ in 0..MAX_LEXICAL_ROUTES {
+        let scope = match graph.typed_scopes.try_get(parent) {
+            Option::Some(scope) => scope,
+            Option::None => return Option::None,
+        };
+        if scope.qualified == symbol && scope.argument == ty {
+            return Option::Some(scope);
+        }
+        parent = scope.parent;
+    }
+    Option::None
+}
+
+pub fn lower_typed_operation(
+    in low: L,
+    inst: InstRow,
+    count: u64,
+    selected: TypedScope,
+    block: u64,
+    inout m: Function,
+    inout graph: CallGraph
+) -> u64 {
+    let f = low.ast.function(selected.clause);
+    if inc(count) != f.param_count || inst.ty != selected.result {
+        return NO_VALUE;
+    }
+    let mut args = CallArguments::new();
+    for i in 0..count {
+        let p = low.ast.param(add(f.param_start, i));
+        let kind = scalar_kind(in low, p.ty);
+        let value = scalar_argument(in low, call_argument(inst.a, i), kind, block, inout m);
+        if value == NO_VALUE {
+            return NO_VALUE;
+        }
+        args.push(value, if is_float(kind) { abi_width(kind) } else { 0 }, inout m);
+    }
+    // The clause itself resumes exactly once in tail position, proven before
+    // it can become a target. It returns that operand to the suspended body.
+    let resume = m.record(CONSTANT, 0, 0, 0);
+    args.push(resume, 0, inout m);
+    let route = TailOperation {
+        effect: selected.effect,
+        qualified: selected.qualified,
+        clause: selected.clause,
+        captures: ClauseCaptures { first: 0, count: 0, singles: 0, doubles: 0 },
+        state_kind: ScalarKind::Unsupported,
+        forwarded_clause: NO_VALUE,
+        peer: Option::None
+    };
+    let target = graph.with_operation(selected.clause, route);
+    args.call(target, scalar_kind(in low, inst.ty), false, inout m)
+}

@@ -1,0 +1,128 @@
+name: Cranelift replacement checks
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'bootstrap/corpus/**/*.ves'
+      - 'bootstrap/stage2-seed/**'
+      - 'crates/vesper-fiber-abi/**'
+      - 'crates/vesper-hybrid/modules/native_backend/**'
+      - 'crates/vesper-native-link/**'
+      - 'crates/vesper-simd/**'
+      - 'crates/vesper-stage2-gate/**'
+      - 'examples/**/*.ves'
+      - 'packages/vesper-check-data/**'
+      - 'packages/vesper-check-collect/src/prelude.ves'
+      - 'packages/vesper-check-names-packages/src/lib.ves'
+      - 'packages/vesper-place-ir-lower/**'
+      - 'packages/vesper-preludes/preludes/workers.ves'
+      - 'packages/vesper-stage2/**'
+      - 'packages/vesper-stage2-native/**'
+      - 'tests/fixtures/**/*.ves'
+      - 'tests/fixtures/native_backend_readonly/**'
+      - 'tools/bazel/wasmtime.bzl'
+      - '.aspect/bootstrap-stage2.axl'
+      - '.aspect/cranelift-replacements.axl'
+      - '.aspect/hosted-sequence.axl'
+      - '.aspect/hardware-ci.axl'
+      - '.aspect/lib/stage2_seed.axl'
+      - '.aspect/simd-*.axl'
+      - '.aspect/fixtures/simd-*.c'
+      - '.github/workflows/cranelift-replacements.yml'
+  pull_request:
+    # Check unrelated workspace lockfile changes on main to avoid starting
+    # this bootstrap job for every dependency-changing pull request.
+    paths:
+      - 'bootstrap/corpus/**/*.ves'
+      - 'bootstrap/stage2-seed/**'
+      - 'crates/vesper-fiber-abi/**'
+      - 'crates/vesper-hybrid/modules/native_backend/**'
+      - 'crates/vesper-native-link/**'
+      - 'crates/vesper-simd/**'
+      - 'crates/vesper-stage2-gate/**'
+      - 'examples/**/*.ves'
+      - 'packages/vesper-check-data/**'
+      - 'packages/vesper-check-collect/src/prelude.ves'
+      - 'packages/vesper-check-names-packages/src/lib.ves'
+      - 'packages/vesper-place-ir-lower/**'
+      - 'packages/vesper-preludes/preludes/workers.ves'
+      - 'packages/vesper-stage2/**'
+      - 'packages/vesper-stage2-native/**'
+      - 'tests/fixtures/**/*.ves'
+      - 'tests/fixtures/native_backend_readonly/**'
+      - 'tools/bazel/wasmtime.bzl'
+      - '.aspect/bootstrap-stage2.axl'
+      - '.aspect/cranelift-replacements.axl'
+      - '.aspect/hosted-sequence.axl'
+      - '.aspect/hardware-ci.axl'
+      - '.aspect/lib/stage2_seed.axl'
+      - '.aspect/simd-*.axl'
+      - '.aspect/fixtures/simd-*.c'
+      - '.github/workflows/cranelift-replacements.yml'
+
+permissions:
+  contents: read
+  actions: write
+  pull-requests: read
+
+concurrency:
+  group: cranelift-replacements-${{ github.event_name == 'workflow_dispatch' && github.run_id || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  qualify:
+    name: Standalone native objects and SIMD
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      RUSTUP_TOOLCHAIN: 1.100.0
+      CARGO_INCREMENTAL: 0
+      CARGO_PROFILE_TEST_DEBUG: 0
+      CARGO_BUILD_JOBS: 4
+    steps:
+      - name: Check out the pull request head for the merge gate
+        if: github.event_name == 'pull_request'
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          path: .gate
+          fetch-depth: 0
+          sparse-checkout: |
+            .github/actions
+            .aspect
+      - name: Set up Aspect for the merge gate
+        if: github.event_name == 'pull_request'
+        uses: aspect-build/setup-aspect@ccc445383a7d4cea499744d823a7698ae077a407 # v2026.45.0
+        with:
+          launcher-version: '2026.47.12'
+          bazelrc-generate: 'false'
+          bazelisk-cache: 'false'
+          disk-cache: 'false'
+      - name: Merge gate
+        if: github.event_name == 'pull_request'
+        uses: ./.gate/.github/actions/merge-gate
+        with:
+          number: ${{ github.event.pull_request.number }}
+          base-ref: ${{ github.event.pull_request.base.ref }}
+          head-sha: ${{ github.event.pull_request.head.sha }}
+      - uses: actions/checkout@v4
+        with:
+          lfs: true
+      - uses: ./.github/actions/aspect
+      - name: Install the Rust toolchain
+        run: rustup toolchain install 1.100.0 --profile minimal --target aarch64-unknown-linux-gnu --target x86_64-apple-darwin --target aarch64-apple-darwin --target x86_64-pc-windows-msvc
+      - uses: Swatinem/rust-cache@v2
+      - name: Install pinned Wasmtime
+        run: aspect ci install-wasmtime
+      - name: Install the AArch64 linker and QEMU
+        env:
+          PACKAGES: binutils-aarch64-linux-gnu
+        run: aspect ci install-scalable-qemu
+      - name: Qualify the replacements
+        env:
+          WASMTIME_BIN: ${{ runner.temp }}/wasmtime/wasmtime
+        run: aspect ci qualify-cranelift-replacements

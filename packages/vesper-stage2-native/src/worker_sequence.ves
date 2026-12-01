@@ -1,0 +1,619 @@
+//! A counted native sequence construction whose ownership ends after a
+//! synchronous worker invocation. Only the checked worker may borrow the
+//! published record. No path re-enters the loop or returns the owned handle.
+use @vesper/check-data::types::{TyKind, TyPass};
+use @vesper/check-data::util::{add, inc, n32, w};
+use @vesper/check-data::world::{AtomicBuiltin};
+use @vesper/hybrid-native-backend::scalar::{
+    ADD, COMPARE, CONSTANT, LOAD, MUL, NO_VALUE, SELECT, STORE_QWORD, UNSIGNED_LESS
+};
+use @vesper/hybrid-native-backend::x86_64::{BYTE_BITS, QWORD_BITS};
+use @vesper/place-ir::{BlockRow, FnRow, InstRow, Op, Pat, Tag, Term};
+use @vesper/place-ir-lower::ast::{FnR};
+use @vesper/place-ir-lower::lower::{L};
+use self::abi::{ScalarKind, product_adt, product_field_type, scalar_kind, struct_variant};
+use self::atomics::{atomic_operation};
+use self::memory::{DATA_FIELD_COUNT, DATA_FIELD_WORDS, DATA_HEADER_WORDS};
+use self::call_abi::{CallArguments};
+use self::borrowed_bytes::{HEADER_BYTES, SEQUENCE_DATA, SEQUENCE_LENGTH};
+use self::call_graph::{
+    CallGraph, NativeImport, ARGUMENT_ROOT, ARGUMENT_VALUE, BRANCH_FALSE, BRANCH_TRUE,
+    JUMP_ARGUMENT, JUMP_ARGUMENT_COUNT, PLAIN_READ_WORDS, READ_PATH, READ_PROJECTIONS,
+    call_argument, call_arity
+};
+use self::native::{
+    ARGUMENT_PATH, BINARY_LHS, BINARY_RHS, BIND_NAME, BIND_PATTERN, Function, READ_PASS
+};
+use self::sequence::{SequenceOp, sequence_argument, sequence_op};
+use self::sequence_append::{binary, constant_word, empty_unit, reads, scalar_value_name};
+
+const WORD_BYTES: u64 = QWORD_BITS / BYTE_BITS;
+const MAX_HOSTED_BYTES: u64 = 0x7fff_ffff_ffff_ffff;
+const MAX_HOSTED_WORDS: u64 = (MAX_HOSTED_BYTES - HEADER_BYTES) / WORD_BYTES;
+const COUNTED_BLOCKS: u64 = 5;
+const PREPARE_COUNT: u64 = 8;
+const PREPARE_OWNER: u64 = 1;
+const PREPARE_LIMIT: u64 = 2;
+const PREPARE_LIMIT_BIND: u64 = 3;
+const PREPARE_ZERO: u64 = 4;
+const PREPARE_LIMIT_READ: u64 = 5;
+const PREPARE_CURSOR: u64 = 6;
+const PREPARE_BOUND: u64 = 7;
+const GUARD_COUNT: u64 = 4;
+const GUARD_LEFT: u64 = 1;
+const GUARD_RIGHT: u64 = 2;
+const GUARD_COMPARISON: u64 = 3;
+const STEP_COUNT: u64 = 4;
+const STEP_LITERAL: u64 = 1;
+const STEP_VALUE: u64 = 2;
+const STEP_WRITE: u64 = 3;
+const WRITE_OPERATOR: u64 = 1;
+const WRITE_VALUE: u64 = 2;
+const BODY_COUNT: u64 = 6;
+const BODY_BIND: u64 = 1;
+const BODY_OWNER_READ: u64 = 2;
+const BODY_INDEX_READ: u64 = 3;
+const BODY_APPEND: u64 = 4;
+const BODY_UNIT: u64 = 5;
+const PUBLISH_COUNT: u64 = 14;
+const PUBLISH_MOVE: u64 = 1;
+const PUBLISH_CHUNK: u64 = 2;
+const PUBLISH_INITIAL_TOTAL: u64 = 3;
+const PUBLISH_ATOMIC: u64 = 4;
+const PUBLISH_DATA: u64 = 5;
+const PUBLISH_BIND: u64 = 6;
+const PUBLISH_BORROW: u64 = 7;
+const PUBLISH_SCHEDULE_COUNT: u64 = 8;
+const PUBLISH_CALLBACK: u64 = 9;
+const PUBLISH_SCHEDULE: u64 = 10;
+const PUBLISH_TOTAL: u64 = 11;
+const PUBLISH_ORDER: u64 = 12;
+const PUBLISH_RESULT: u64 = 13;
+const JOB_FIELDS: u64 = 3;
+const SCHEDULE_ARGUMENTS: u64 = 3;
+const WORKER_PARAMETERS: u64 = 2;
+const ATOMIC_NEW_ARGUMENTS: u64 = 1;
+const ATOMIC_LOAD_ARGUMENTS: u64 = 2;
+const BEFORE: Str = "<";
+const ADVANCE: Str = "+";
+const ASSIGN: Str = "=";
+
+copy struct CountedWords {
+    constructor: u32,
+    owner: u32,
+    ty: u32,
+    limit: u32,
+    cursor: u32,
+    bound: u32,
+    capacity: u64,
+}
+
+pub copy struct WorkerSequencePlan {
+    constructor: u32,
+    append: u32,
+    moved: u32,
+    capacity: u64,
+    job_type: u32,
+    job_value: u32,
+    job_owner: u32,
+    sequence_field: u64,
+    atomic_field: u64,
+    atomic_constructor: u32,
+    atomic_read: u32,
+    atomic_load: u32,
+    schedule: u32,
+    schedule_name: u32,
+    worker_name: u32,
+    release_block: u64,
+}
+
+fn binding(in low: L, inst: InstRow, value: u32) -> u32 {
+    if inst.op == Op::Bind
+        && inst.n == inc(BIND_NAME)
+        && low.program.op(inst.a) == w(value)
+        && low.program.op(add(inst.a, BIND_PATTERN)) == Pat::Bind
+        && low.program.tag(add(inst.a, BIND_NAME)) == Tag::Name
+    {
+        return n32(low.program.op(add(inst.a, BIND_NAME)));
+    }
+    n32(NO_VALUE)
+}
+
+fn jump(in low: L, block: BlockRow) -> u64 {
+    if block.term == Term::Jump
+        && block.tn == JUMP_ARGUMENT
+        && low.program.op(add(block.ta, JUMP_ARGUMENT_COUNT)) == 0
+    {
+        return low.program.op(block.ta);
+    }
+    NO_VALUE
+}
+
+fn prepare(in low: L, block: BlockRow) -> Option[CountedWords] {
+    if block.ic != PREPARE_COUNT {
+        return Option::None;
+    }
+    let ctor = low.program.inst(block.i0);
+    let owner = binding(in low, low.program.inst(add(block.i0, PREPARE_OWNER)), ctor.dest);
+    let amount = low.program.inst(add(block.i0, PREPARE_LIMIT));
+    let limit = binding(in low, low.program.inst(add(block.i0, PREPARE_LIMIT_BIND)), amount.dest);
+    let zero = low.program.inst(add(block.i0, PREPARE_ZERO));
+    let copied = low.program.inst(add(block.i0, PREPARE_LIMIT_READ));
+    let cursor = binding(in low, low.program.inst(add(block.i0, PREPARE_CURSOR)), zero.dest);
+    let bound = binding(in low, low.program.inst(add(block.i0, PREPARE_BOUND)), copied.dest);
+    let capacity = match constant_word(in low, block, w(amount.dest)) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    if sequence_op(in low, ctor) != Option::Some(SequenceOp::New)
+        || scalar_kind(in low, ctor.ty) != ScalarKind::WordSequence
+        || scalar_kind(in low, low.ctx.types.arg(ctor.ty, 0)) != ScalarKind::U64
+        || capacity > MAX_HOSTED_WORDS
+        || owner == n32(NO_VALUE)
+        || limit == n32(NO_VALUE)
+        || cursor == n32(NO_VALUE)
+        || bound == n32(NO_VALUE)
+        || owner == limit
+        || owner == cursor
+        || owner == bound
+        || limit == cursor
+        || limit == bound
+        || cursor == bound
+        || constant_word(in low, block, w(zero.dest)) != Option::Some(0)
+        || scalar_kind(in low, copied.ty) != ScalarKind::U64
+        || !reads(in low, copied, limit, TyPass::Sink)
+    {
+        return Option::None;
+    }
+    Option::Some(CountedWords {
+        constructor: ctor.dest,
+        owner: owner,
+        ty: ctor.ty,
+        limit: limit,
+        cursor: cursor,
+        bound: bound,
+        capacity: capacity
+    })
+}
+
+fn counted_guard(in low: L, head: BlockRow, counted: CountedWords) -> bool {
+    if head.term != Term::Branch || head.tn != inc(BRANCH_FALSE) || head.ic != GUARD_COUNT {
+        return false;
+    }
+    let marker = low.program.inst(head.i0);
+    let left = low.program.inst(add(head.i0, GUARD_LEFT));
+    let right = low.program.inst(add(head.i0, GUARD_RIGHT));
+    let condition = low.program.inst(add(head.i0, GUARD_COMPARISON));
+    marker.op == Op::Loop
+        && marker.n == 0
+        && low.program.op(head.ta) == w(condition.dest)
+        && scalar_kind(in low, condition.ty) == ScalarKind::Bool
+        && binary(in low, condition, in BEFORE)
+        && low.program.op(add(condition.a, BINARY_LHS)) == w(left.dest)
+        && low.program.op(add(condition.a, BINARY_RHS)) == w(right.dest)
+        && scalar_value_name(in low, head, w(left.dest), counted.cursor)
+        && scalar_value_name(in low, head, w(right.dest), counted.bound)
+}
+
+fn advance_cursor(in low: L, block: BlockRow, cursor: u32) -> bool {
+    if block.ic != STEP_COUNT {
+        return false;
+    }
+    let read = low.program.inst(block.i0);
+    let one = low.program.inst(add(block.i0, STEP_LITERAL));
+    let next = low.program.inst(add(block.i0, STEP_VALUE));
+    let write = low.program.inst(add(block.i0, STEP_WRITE));
+    binary(in low, next, in ADVANCE)
+        && scalar_kind(in low, next.ty) == ScalarKind::U64
+        && low.program.op(add(next.a, BINARY_LHS)) == w(read.dest)
+        && low.program.op(add(next.a, BINARY_RHS)) == w(one.dest)
+        && scalar_value_name(in low, block, w(read.dest), cursor)
+        && constant_word(in low, block, w(one.dest)) == Option::Some(1)
+        && write.op == Op::Write
+        && write.n == inc(WRITE_VALUE)
+        && low.program.op(write.a) == w(cursor)
+        && low.ctx
+            .names
+            .spells(n32(low.program.op(add(write.a, WRITE_OPERATOR))), in ASSIGN.as_bytes())
+        && low.program.op(add(write.a, WRITE_VALUE)) == w(next.dest)
+}
+
+fn place_argument(
+    in low: L,
+    inst: InstRow,
+    index: u64,
+    pass: u8,
+    root: u32,
+    value: u32,
+    field: Option[u32]
+) -> bool {
+    let at = call_argument(inst.a, index);
+    low.program.op(at) == widen_u64(pass)
+        && low.program.op(add(at, ARGUMENT_ROOT)) == inc(w(root))
+        && low.program.op(add(at, ARGUMENT_VALUE)) == w(value)
+        && path_field(in low, low.program.op(add(at, ARGUMENT_PATH)), field)
+}
+
+fn argument_value(in low: L, inst: InstRow, index: u64, value: u32) -> bool {
+    let at = call_argument(inst.a, index);
+    low.program.op(at) == TyPass::In
+        && low.program.op(add(at, ARGUMENT_ROOT)) == 0
+        && low.program.op(add(at, ARGUMENT_VALUE)) == w(value)
+}
+
+fn append_site(in low: L, body: BlockRow, counted: CountedWords) -> u32 {
+    if body.ic != BODY_COUNT {
+        return n32(NO_VALUE);
+    }
+    let current = low.program.inst(body.i0);
+    let alias = binding(in low, low.program.inst(add(body.i0, BODY_BIND)), current.dest);
+    let owned = low.program.inst(add(body.i0, BODY_OWNER_READ));
+    let item = low.program.inst(add(body.i0, BODY_INDEX_READ));
+    let append = low.program.inst(add(body.i0, BODY_APPEND));
+    if alias == n32(NO_VALUE)
+        || alias == counted.owner
+        || alias == counted.cursor
+        || alias == counted.bound
+        || alias == counted.limit
+        || !scalar_value_name(in low, body, w(current.dest), counted.cursor)
+        || !reads(in low, owned, counted.owner, TyPass::Inout)
+        || owned.ty != counted.ty
+        || !scalar_value_name(in low, body, w(item.dest), alias)
+        || sequence_op(in low, append) != Option::Some(SequenceOp::Push)
+        || !empty_unit(in low, low.program.inst(add(body.i0, BODY_UNIT)))
+    {
+        return n32(NO_VALUE);
+    }
+    let receiver = match sequence_argument(in low, append, 0) {
+        Option::Some(arg) => arg,
+        Option::None => return n32(NO_VALUE),
+    };
+    let value = match sequence_argument(in low, append, 1) {
+        Option::Some(arg) => arg,
+        Option::None => return n32(NO_VALUE),
+    };
+    if receiver.pass != TyPass::Inout
+        || receiver.root != inc(w(counted.owner))
+        || receiver.value != w(owned.dest)
+        || low.program.path(receiver.path).n != 0
+        || value.pass != TyPass::Sink
+        || value.root != inc(w(alias))
+        || value.value != w(item.dest)
+        || low.program.path(value.path).n != 0
+    {
+        return n32(NO_VALUE);
+    }
+    append.dest
+}
+
+fn field_index(in low: L, record: InstRow, value: InstRow) -> u64 {
+    let variant = struct_variant(in low, record.ty);
+    let mut at = add(record.a, DATA_HEADER_WORDS);
+    for _ in 0..JOB_FIELDS {
+        if low.program.op(inc(at)) == w(value.dest) {
+            let name = n32(low.program.op(at));
+            for field in 0..JOB_FIELDS {
+                let member = low.ctx.world.field(add(w(variant.fa), field));
+                if member.name == name && product_field_type(in low, record.ty, field) == value.ty {
+                    return field;
+                }
+            }
+        }
+        at = add(at, DATA_FIELD_WORDS);
+    }
+    NO_VALUE
+}
+
+fn callback_reference(in low: L, body: InstRow, job: u32) -> bool {
+    if body.op != Op::Read || body.n != PLAIN_READ_WORDS {
+        return false;
+    }
+    let name = n32(low.program.op(body.a));
+    let worker = low.ast.fn_index(name);
+    if !reads(in low, body, name, TyPass::Sink)
+        || scalar_kind(in low, body.ty) != ScalarKind::Function
+        || worker >= low.ast.fns.len()
+    {
+        return false;
+    }
+    let callback = low.ast.function(worker);
+    if !callback.has_body
+        || callback.owner != callback.name
+        || callback.param_count != WORKER_PARAMETERS
+        || callback.generic_count != 0
+        || callback.ext_count != 0
+        || callback.effects != low.ctx.types.empty_row
+    {
+        return false;
+    }
+    let borrowed = low.ast.param(callback.param_start);
+    let index = low.ast.param(inc(callback.param_start));
+    borrowed.pass == TyPass::In
+        && borrowed.ty == job
+        && index.pass == TyPass::In
+        && scalar_kind(in low, index.ty) == ScalarKind::U64
+        && scalar_kind(in low, callback.result) == ScalarKind::Unit
+}
+
+fn publish(
+    in low: L,
+    block: BlockRow,
+    exit_id: u64,
+    counted: CountedWords,
+    append: u32
+) -> Option[WorkerSequencePlan] {
+    if block.ic != PUBLISH_COUNT || block.term != Term::Return || block.tn != 1 {
+        return Option::None;
+    }
+    let moved = low.program.inst(add(block.i0, PUBLISH_MOVE));
+    let chunk = low.program.inst(add(block.i0, PUBLISH_CHUNK));
+    let initial = low.program.inst(add(block.i0, PUBLISH_INITIAL_TOTAL));
+    let atomic = low.program.inst(add(block.i0, PUBLISH_ATOMIC));
+    let job = low.program.inst(add(block.i0, PUBLISH_DATA));
+    let job_owner = binding(in low, low.program.inst(add(block.i0, PUBLISH_BIND)), job.dest);
+    let borrow = low.program.inst(add(block.i0, PUBLISH_BORROW));
+    let times = low.program.inst(add(block.i0, PUBLISH_SCHEDULE_COUNT));
+    let callback = low.program.inst(add(block.i0, PUBLISH_CALLBACK));
+    let schedule = low.program.inst(add(block.i0, PUBLISH_SCHEDULE));
+    let total = low.program.inst(add(block.i0, PUBLISH_TOTAL));
+    let order = low.program.inst(add(block.i0, PUBLISH_ORDER));
+    let result = low.program.inst(add(block.i0, PUBLISH_RESULT));
+    let adt = product_adt(in low, job.ty);
+    if !empty_unit(in low, low.program.inst(block.i0))
+        || !reads(in low, moved, counted.owner, TyPass::Sink)
+        || moved.ty != counted.ty
+        || constant_word(in low, block, w(chunk.dest)).is_none()
+        || constant_word(in low, block, w(initial.dest)).is_none()
+        || atomic_operation(in low, atomic) != AtomicBuiltin::New
+        || call_arity(in low, atomic) != ATOMIC_NEW_ARGUMENTS
+        || !argument_value(in low, atomic, 0, initial.dest)
+        || low.ctx.types.kind(job.ty) != TyKind::Named
+        || adt.is_enum
+        || adt.vn != 1
+        || w(struct_variant(in low, job.ty).fc) != JOB_FIELDS
+        || job.op != Op::Data
+        || low.program.op(job.a) != w(adt.name)
+        || job.n != add(DATA_HEADER_WORDS, wrapping_mul(JOB_FIELDS, DATA_FIELD_WORDS))
+        || low.program.op(add(job.a, DATA_FIELD_COUNT)) != JOB_FIELDS
+        || job_owner == n32(NO_VALUE)
+        || job_owner == counted.owner
+        || job_owner == counted.limit
+        || job_owner == counted.cursor
+        || job_owner == counted.bound
+        || !reads(in low, borrow, job_owner, TyPass::In)
+        || borrow.ty != job.ty
+        || constant_word(in low, block, w(times.dest)).is_none()
+        || !callback_reference(in low, callback, job.ty)
+        || schedule.op != Op::Call
+        || call_arity(in low, schedule) != SCHEDULE_ARGUMENTS
+        || !low.ctx.world.is_worker_function(n32(low.program.op(schedule.a)))
+        || !place_argument(in low, schedule, 0, TyPass::In, job_owner, borrow.dest, Option::None)
+        || !argument_value(in low, schedule, 1, times.dest)
+        || !argument_value(in low, schedule, 2, callback.dest)
+    {
+        return Option::None;
+    }
+    let sequence_field = field_index(in low, job, moved);
+    let chunk_field = field_index(in low, job, chunk);
+    let atomic_field = field_index(in low, job, atomic);
+    if sequence_field == NO_VALUE
+        || chunk_field == NO_VALUE
+        || atomic_field == NO_VALUE
+        || sequence_field == chunk_field
+        || sequence_field == atomic_field
+        || chunk_field == atomic_field
+        || total.op != Op::Read
+        || total.n != PLAIN_READ_WORDS
+        || low.program.op(total.a) != w(job_owner)
+        || low.program.op(add(total.a, READ_PASS)) != TyPass::In
+        || low.program.op(add(total.a, READ_PROJECTIONS)) != 0
+        || total.ty != atomic.ty
+        || order.op != Op::Data
+        || order.n != DATA_HEADER_WORDS
+        || low.program.op(add(order.a, DATA_FIELD_COUNT)) != 0
+        || atomic_operation(in low, result) != AtomicBuiltin::Load
+        || call_arity(in low, result) != ATOMIC_LOAD_ARGUMENTS
+        || !argument_value(in low, result, 1, order.dest)
+        || scalar_kind(in low, result.ty) != ScalarKind::U64
+        || low.program.op(block.ta) != w(result.dest)
+    {
+        return Option::None;
+    }
+    let total_path = low.program.op(add(total.a, READ_PATH));
+    let field = low.ctx.world.field(add(w(struct_variant(in low, job.ty).fa), atomic_field));
+    if !path_field(in low, total_path, Option::Some(field.name))
+        || !place_argument(
+            in low,
+            result,
+            0,
+            TyPass::In,
+            job_owner,
+            total.dest,
+            Option::Some(field.name)
+        )
+    {
+        return Option::None;
+    }
+    Option::Some(WorkerSequencePlan {
+        constructor: counted.constructor,
+        append: append,
+        moved: moved.dest,
+        capacity: counted.capacity,
+        job_type: job.ty,
+        job_value: job.dest,
+        job_owner: job_owner,
+        sequence_field: sequence_field,
+        atomic_field: atomic_field,
+        atomic_constructor: atomic.dest,
+        atomic_read: total.dest,
+        atomic_load: result.dest,
+        schedule: schedule.dest,
+        schedule_name: n32(low.program.op(schedule.a)),
+        worker_name: n32(low.program.op(callback.a)),
+        release_block: exit_id
+    })
+}
+
+pub fn plan_worker_sequence(in low: L, entry: FnR, row: FnRow) -> Option[WorkerSequencePlan] {
+    if !entry.has_body
+        || entry.generic_count != 0
+        || entry.ext_count != 0
+        || entry.param_count != 0
+        || entry.effects != low.ctx.types.empty_row
+        || row.bc != COUNTED_BLOCKS
+    {
+        return Option::None;
+    }
+    for i in row.b0..add(row.b0, row.bc) {
+        let block = low.program.block(i);
+        for j in block.i0..add(block.i0, block.ic) {
+            if low.program.inst(j).fallible != 0 {
+                return Option::None;
+            }
+        }
+    }
+    let start = low.program.block(row.b0);
+    let head_id = jump(in low, start);
+    if head_id == 0 || head_id >= row.bc {
+        return Option::None;
+    }
+    let counted = match prepare(in low, start) {
+        Option::Some(state) => state,
+        Option::None => return Option::None,
+    };
+    let head = low.program.block(add(row.b0, head_id));
+    if !counted_guard(in low, head, counted) {
+        return Option::None;
+    }
+    let body_id = low.program.op(add(head.ta, BRANCH_TRUE));
+    let exit_id = low.program.op(add(head.ta, BRANCH_FALSE));
+    if body_id == 0
+        || exit_id == 0
+        || body_id >= row.bc
+        || exit_id >= row.bc
+        || body_id == head_id
+        || exit_id == head_id
+        || body_id == exit_id
+    {
+        return Option::None;
+    }
+    let body = low.program.block(add(row.b0, body_id));
+    let step_id = jump(in low, body);
+    if step_id == 0
+        || step_id >= row.bc
+        || step_id == head_id
+        || step_id == body_id
+        || step_id == exit_id
+    {
+        return Option::None;
+    }
+    let step = low.program.block(add(row.b0, step_id));
+    if jump(in low, step) != head_id || !advance_cursor(in low, step, counted.cursor) {
+        return Option::None;
+    }
+    let append = append_site(in low, body, counted);
+    if append == n32(NO_VALUE) {
+        return Option::None;
+    }
+    publish(in low, low.program.block(add(row.b0, exit_id)), exit_id, counted, append)
+}
+
+pub fn allocate_words(target: u64, capacity: u64, inout m: Function) -> u64 {
+    let mut args = CallArguments::new();
+    let count = m.record(CONSTANT, capacity, 0, 0);
+    let stride = m.record(CONSTANT, WORD_BYTES, 0, 0);
+    args.push(count, 0, inout m);
+    args.push(stride, 0, inout m);
+    args.call(target, ScalarKind::Usize, false, inout m)
+}
+
+fn hosted_element_address(header: u64, index: u64, inout m: Function) -> u64 {
+    let data = m.record(LOAD, header, SEQUENCE_DATA, QWORD_BITS);
+    let stride = m.record(CONSTANT, WORD_BYTES, 0, 0);
+    let offset = m.record(MUL, index, stride, QWORD_BITS);
+    m.record(ADD, data, offset, QWORD_BITS)
+}
+
+pub fn append_word(header: u64, word: u64, inout m: Function) -> u64 {
+    let len = m.record(LOAD, header, SEQUENCE_LENGTH, QWORD_BITS);
+    let address = hosted_element_address(header, len, inout m);
+    let _ = m.record(STORE_QWORD, address, word, 0);
+    let one = m.record(CONSTANT, 1, 0, 0);
+    let next = m.record(ADD, len, one, QWORD_BITS);
+    let _ = m.record(STORE_QWORD, header, next, SEQUENCE_LENGTH);
+    m.record(CONSTANT, 0, 0, 0)
+}
+
+pub fn checked_word(header: u64, index: u64, inout m: Function) -> (u64, u64) {
+    let len = m.record(LOAD, header, SEQUENCE_LENGTH, QWORD_BITS);
+    let present = m.record(COMPARE, index, len, UNSIGNED_LESS);
+    let address = hosted_element_address(header, index, inout m);
+    let safe = m.record(SELECT, present, address, header);
+    let loaded = m.record(LOAD, safe, 0, QWORD_BITS);
+    let zero = m.record(CONSTANT, 0, 0, 0);
+    (present, m.record(SELECT, present, loaded, zero))
+}
+
+pub fn release_words(target: u64, header: u64, inout m: Function) {
+    let mut args = CallArguments::new();
+    args.push(header, 0, inout m);
+    let _ = args.call(target, ScalarKind::Unit, false, inout m);
+}
+
+fn path_field(in low: L, path: u64, expected: Option[u32]) -> bool {
+    let size = low.program.path(path).n;
+    match expected {
+        Option::None => size == 0,
+        Option::Some(field) => size == 1 && low.program.path_name(path, 0) == field,
+    }
+}
+
+pub fn lower_hosted_local(
+    in low: L,
+    inst: InstRow,
+    block: u64,
+    plan: WorkerSequencePlan,
+    inout m: Function,
+    inout graph: CallGraph
+) -> Option[bool] {
+    if inst.dest == plan.constructor {
+        let make = graph.discover_import(NativeImport::SeqMake);
+        if make == NO_VALUE {
+            return Option::Some(false);
+        }
+        let header = allocate_words(make, plan.capacity, inout m);
+        return Option::Some(m.define(add(m.arguments, w(inst.dest)), block, header));
+    }
+    if inst.dest != plan.append {
+        return Option::None;
+    }
+    let receiver = match sequence_argument(in low, inst, 0) {
+        Option::Some(arg) => arg,
+        Option::None => return Option::Some(false),
+    };
+    let header = m.read(add(m.arguments, receiver.value), block);
+    let word = m.word_operand(in low, inst, 1, block);
+    if header == NO_VALUE || word == NO_VALUE {
+        return Option::Some(false);
+    }
+    let _ = append_word(header, word, inout m);
+    Option::Some(true)
+}
+
+pub fn close_worker_sequence(
+    block: u64,
+    plan: WorkerSequencePlan,
+    inout m: Function,
+    inout graph: CallGraph
+) -> bool {
+    if block != plan.release_block {
+        return true;
+    }
+    let header = m.read(add(m.arguments, w(plan.moved)), block);
+    let release = graph.discover_import(NativeImport::SeqFree);
+    if header == NO_VALUE || release == NO_VALUE {
+        return false;
+    }
+    release_words(release, header, inout m);
+    true
+}

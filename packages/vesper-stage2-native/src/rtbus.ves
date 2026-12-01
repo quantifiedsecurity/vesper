@@ -1,0 +1,392 @@
+//! A closed, stateless RtBus handled by local, exactly-once tail resumptions.
+use @vesper/check-data::types::{TyKind, TyMode, TyPass};
+use @vesper/check-data::util::{add, inc, n32, u32_at, w};
+use @vesper/hybrid-native-backend::scalar::{CONSTANT, NO_VALUE};
+use @vesper/place-ir::{FnRow, InstRow, Op, Pat, Tag};
+use @vesper/place-ir-lower::ast::{Cl, FnR, Hd};
+use @vesper/place-ir-lower::lower::{L};
+use self::abi::{ScalarKind, scalar_kind};
+use self::call_abi::{CallArguments};
+use self::call_graph::{
+    ARGUMENT_VALUE, CallGraph, PLAIN_READ_WORDS, READ_PATH, TailOperation, TailPeer, call_argument,
+    call_arity, only_returned_instruction, tail_call, tail_operation
+};
+use self::native::{Function, READ_PASS, scalar_argument};
+use self::realtime::{
+    REALTIME_EFFECT, bounded_realtime, ordered_control, primitive_operator, realtime_row
+};
+
+const RTBUS: Str = "RtBus";
+const OPERATION_COUNT: u64 = 2;
+const EFFECT_COUNT: u32 = 2;
+const CLAUSE_ARGUMENTS: u64 = 2;
+const FIRST_OPERATION: u64 = 0;
+const SECOND_OPERATION: u64 = 1;
+const RESUME_PARAMETER: u64 = 1;
+
+enum Role: _ {
+    Body = 0,
+    Callback = 1,
+    Clause = 2,
+}
+
+pub fn rtbus_name(in low: L, name: u32) -> bool {
+    low.ctx.names.spells(name, in RTBUS.as_bytes())
+}
+
+pub fn rtbus_row(in low: L, effects: u32) -> bool {
+    let row = low.ctx.types.row(effects);
+    if row.tail != 0 || row.n != EFFECT_COUNT {
+        return false;
+    }
+    let mut realtime = false;
+    let mut bus = false;
+    for i in 0..w(row.n) {
+        let effect = low.ctx.types.effect_at(add(w(row.a), i));
+        if effect.label != 0 || effect.n != 0 {
+            return false;
+        }
+        realtime = realtime || low.ctx.names.spells(effect.name, in REALTIME_EFFECT.as_bytes());
+        bus = bus || rtbus_name(in low, effect.name);
+    }
+    realtime && bus
+}
+
+pub fn selected_operation(
+    in low: L,
+    op: TailOperation,
+    caller: FnR,
+    inst: InstRow
+) -> TailOperation {
+    if let Option::Some(peer) = op.peer {
+        if (inst.op == Op::Indirect && caller.name == low.ast.function(peer.clause).name)
+            || (inst.op == Op::Call && low.program.op(inst.a) == w(peer.qualified))
+        {
+            let mut selected = op;
+            selected.clause = peer.clause;
+            selected.qualified = peer.qualified;
+            selected.peer = Option::Some(TailPeer { qualified: op.qualified, clause: op.clause });
+            return selected;
+        }
+    }
+    op
+}
+
+pub fn reply_type(in low: L, op: TailOperation) -> u32 {
+    let clause = low.ast.function(op.clause);
+    let resume = low.ast.param(add(clause.param_start, RESUME_PARAMETER));
+    low.ctx.types.arg(resume.ty, 0)
+}
+
+pub fn resume_value(
+    in low: L,
+    op: TailOperation,
+    inst: InstRow,
+    block: u64,
+    inout m: Function
+) -> u64 {
+    let arg = call_argument(inst.a, 0);
+    let kind = scalar_kind(in low, reply_type(in low, op));
+    if kind == ScalarKind::Unit {
+        let source = add(m.arguments, low.program.op(add(arg, ARGUMENT_VALUE)));
+        if m.value_kind(source) != ScalarKind::Unit || low.program.op(arg) == TyPass::Inout {
+            return NO_VALUE;
+        }
+        return m.record(CONSTANT, 0, 0, 0);
+    }
+    scalar_argument(in low, arg, kind, block, inout m)
+}
+
+fn local_row(in low: L, f: FnR, in graph: CallGraph) -> Option[FnRow] {
+    let number = u32_at(in graph.rows, w(f.name));
+    if number == 0 || !f.has_body || f.ext_count != 0 || f.generic_count != 0 {
+        return Option::None;
+    }
+    let row = low.program.function(wrapping_sub(w(number), 1));
+    if row.bc == 0 || !ordered_control(in low, row) {
+        return Option::None;
+    }
+    Option::Some(row)
+}
+
+fn plain_read(in low: L, inst: InstRow, name: u32) -> bool {
+    inst.op == Op::Read
+        && low.program.op(inst.a) == w(name)
+        && inst.n == PLAIN_READ_WORDS
+        && low.program.op(add(inst.a, READ_PASS)) != TyPass::Inout
+        && low.program.path(low.program.op(add(inst.a, READ_PATH))).n == 0
+}
+
+fn returning_identity(in low: L, ret: FnR, clause: Cl, ty: u32, in graph: CallGraph) -> bool {
+    if ret.param_count != 1
+        || ret.result != ty
+        || ret.effects != low.ctx.types.empty_row
+        || ret.ext_count != 0
+        || ret.generic_count != 0
+        || clause.pattern_count != 1
+    {
+        return false;
+    }
+    let pattern = low.ast.pt(low.ast.x(clause.pattern_start));
+    let p = low.ast.param(ret.param_start);
+    if pattern.kind != Pat::Bind
+        || n32(pattern.a) != p.name
+        || p.ty != ty
+        || p.pass == TyPass::Inout
+    {
+        return false;
+    }
+    if let Option::Some(inst) = only_returned_instruction(in low, ret, in graph) {
+        return inst.fallible == 0 && plain_read(in low, inst, p.name);
+    }
+    false
+}
+
+fn scalar(in low: L, ty: u32) -> bool {
+    let kind = scalar_kind(in low, ty);
+    kind == ScalarKind::U32
+        || kind == ScalarKind::U64
+        || kind == ScalarKind::Unit
+        || kind == ScalarKind::Bool
+}
+
+fn callback_index(
+    in low: L,
+    inst: InstRow,
+    op: TailOperation,
+    role: u8,
+    in graph: CallGraph
+) -> u64 {
+    let target = low.ast.fn_index(n32(low.program.op(inst.a)));
+    if target >= low.ast.fns.len() {
+        return NO_VALUE;
+    }
+    let f = low.ast.function(target);
+    if realtime_row(in low, f.effects) && bounded_realtime(in low, f, in graph) {
+        return target;
+    }
+    if role == Role::Body
+        && rtbus_row(in low, f.effects)
+        && checked_body(in low, f, op, Role::Callback, in graph)
+    {
+        return target;
+    }
+    NO_VALUE
+}
+
+// A routed body can call a callback; a callback cannot call back into another
+// routed body. Ordinary Realtime callees use the existing acyclic verifier.
+// Each operation clause can only return the reply via one tail resumption.
+fn checked_body(in low: L, f: FnR, op: TailOperation, role: u8, in graph: CallGraph) -> bool {
+    let row = match local_row(in low, f, in graph) {
+        Option::Some(row) => row,
+        Option::None => return false,
+    };
+    if !scalar(in low, f.result) {
+        return false;
+    }
+    let mut resume = n32(NO_VALUE);
+    for i in 0..f.param_count {
+        let p = low.ast.param(add(f.param_start, i));
+        if p.pass == TyPass::Inout || p.proj_count != 0 {
+            return false;
+        }
+        if role == Role::Clause && i == RESUME_PARAMETER {
+            let ty = low.ctx.types.node(p.ty);
+            if ty.kind != TyKind::Fn
+                || ty.mode != TyMode::Linear
+                || ty.n != 1
+                || ty.r2 != low.ctx.types.empty_row
+            {
+                return false;
+            }
+            resume = p.name;
+        } else if !scalar(in low, p.ty) {
+            return false;
+        }
+    }
+    if role == Role::Clause
+        && (row.bc != 1
+            || f.param_count != CLAUSE_ARGUMENTS
+            || f.effects != low.ctx.types.empty_row)
+    {
+        return false;
+    }
+    let mut continuation = NO_VALUE;
+    let mut resumed = false;
+    let mut callback = false;
+    for b in 0..row.bc {
+        let block = low.program.block(add(row.b0, b));
+        for i in block.i0..add(block.i0, block.ic) {
+            let inst = low.program.inst(i);
+            if inst.fallible != 0 {
+                return false;
+            }
+            if role == Role::Clause && plain_read(in low, inst, resume) {
+                if continuation != NO_VALUE {
+                    return false;
+                }
+                continuation = w(inst.dest);
+                continue;
+            }
+            if !scalar(in low, inst.ty) {
+                return false;
+            }
+            if continuation != NO_VALUE && inst.op != Op::Indirect {
+                for at in inst.a..add(inst.a, inst.n) {
+                    if low.program.tag(at) == Tag::Value && low.program.op(at) == continuation {
+                        return false;
+                    }
+                }
+            }
+            match inst.op {
+                Op::Const | Op::Unit | Op::Read | Op::Bind | Op::Tuple => (),
+                Op::Unary | Op::Binary => if !primitive_operator(in low, inst) {
+                    return false;
+                },
+                Op::Indirect => {
+                    if role != Role::Clause
+                        || continuation == NO_VALUE
+                        || resumed
+                        || low.program.op(inst.a) != continuation
+                        || call_arity(in low, inst) != 1
+                        || !tail_call(in low, row, block, inst, i)
+                        || low.program.op(add(call_argument(inst.a, 0), ARGUMENT_VALUE))
+                            == continuation
+                    {
+                        return false;
+                    }
+                    resumed = true;
+                },
+                Op::Call => {
+                    if call_arity(in low, inst) == NO_VALUE {
+                        return false;
+                    }
+                    let site = low.program.op(inst.a);
+                    if role == Role::Callback
+                        && (
+                            site == w(op.qualified)
+                                || (
+                                    if let Option::Some(peer) = op.peer {
+                                        site == w(peer.qualified)
+                                    } else {
+                                        false
+                                    }
+                                )
+                        )
+                    {
+                        continue;
+                    }
+                    let target = callback_index(in low, inst, op, role, in graph);
+                    if target == NO_VALUE {
+                        return false;
+                    }
+                    callback = callback || rtbus_row(in low, low.ast.function(target).effects);
+                },
+                _ => return false,
+            }
+        }
+    }
+    if role == Role::Clause {
+        resumed
+    } else if role == Role::Body {
+        callback
+    } else {
+        true
+    }
+}
+
+fn proven_route(in low: L, h: Hd, in graph: CallGraph) -> Option[TailOperation] {
+    if h.has_state
+        || h.label != 0
+        || h.arg_ty_count != 0
+        || h.op_count != OPERATION_COUNT
+        || h.move_count != 0
+    {
+        return Option::None;
+    }
+    let effect = low.ast.effect_decl(low.ast.effect_index(h.eff_name));
+    if effect.name != h.eff_name
+        || !effect.linear || effect.generic_count != 0
+        || effect.op_count != OPERATION_COUNT
+    {
+        return Option::None;
+    }
+    let a = low.ast.eop(add(effect.op_start, FIRST_OPERATION));
+    let b = low.ast.eop(add(effect.op_start, SECOND_OPERATION));
+    let first = low.ast.clause(inc(h.return_clause));
+    let second = low.ast.clause(inc(inc(h.return_clause)));
+    if a.param_count != 1 || b.param_count != 1 || a.name == b.name || first.name == second.name {
+        return Option::None;
+    }
+    let (a_clause, b_clause) = if first.name == a.name && second.name == b.name {
+        (first, second)
+    } else if first.name == b.name && second.name == a.name {
+        (second, first)
+    } else {
+        return Option::None;
+    };
+    let mut primary = match tail_operation(in low, h, a_clause, a, false, true) {
+        Option::Some(op) => op,
+        Option::None => return Option::None,
+    };
+    let peer = match tail_operation(in low, h, b_clause, b, false, true) {
+        Option::Some(op) => op,
+        Option::None => return Option::None,
+    };
+    if primary.captures.count != 0
+        || peer.captures.count != 0
+        || primary.clause == peer.clause
+        || !checked_body(in low, low.ast.function(primary.clause), primary, Role::Clause, in graph)
+        || !checked_body(in low, low.ast.function(peer.clause), peer, Role::Clause, in graph)
+    {
+        return Option::None;
+    }
+    primary.peer = Option::Some(TailPeer { qualified: peer.qualified, clause: peer.clause });
+    Option::Some(primary)
+}
+
+pub fn lower_rtbus(
+    in low: L,
+    inst: InstRow,
+    h: Hd,
+    body: u64,
+    ret: u64,
+    inout m: Function,
+    inout graph: CallGraph
+) -> u64 {
+    if m.handler.is_some()
+        || m.operation.is_some()
+        || m.selector.is_some()
+        || m.public_route.is_some()
+        || m.region.scope.borrowed != 0
+    {
+        return NO_VALUE;
+    }
+    let route = match proven_route(in low, h, in graph) {
+        Option::Some(route) => route,
+        Option::None => return NO_VALUE,
+    };
+    let f = low.ast.function(body);
+    if f.param_count != 0
+        || f.effects != low.ctx.types.empty_row
+        || f.result != inst.ty
+        || scalar_kind(in low, f.result) != ScalarKind::U64
+        || !returning_identity(
+            in low,
+            low.ast.function(ret),
+            low.ast.clause(h.return_clause),
+            f.result,
+            in graph
+        )
+        || !checked_body(in low, f, route, Role::Body, in graph)
+    {
+        return NO_VALUE;
+    }
+    let target = graph.with_operation(body, route);
+    if target == NO_VALUE {
+        return NO_VALUE;
+    }
+    let mut args = CallArguments::new();
+    args.call(target, ScalarKind::U64, false, inout m)
+}

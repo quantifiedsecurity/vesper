@@ -4,8 +4,8 @@ use self::scalar::{align_up, word_at};
 use self::elf::{
     TextObject, EXPORTED, UNDEFINED as TEXT_UNDEFINED, RELOC_WORDS as TEXT_RELOC_WORDS,
     RELOC_SYMBOL as TEXT_RELOC_SYMBOL, RELOC_OFFSET as TEXT_RELOC_OFFSET,
-    RELOC_KIND as TEXT_RELOC_KIND, PLT32, GOTPCREL, AARCH64_INSTRUCTION_BYTES, R_AARCH64_CALL26,
-    R_AARCH64_ADR_GOT_PAGE, R_AARCH64_LD64_GOT_LO12_NC
+    RELOC_KIND as TEXT_RELOC_KIND, PC32, PLT32, GOTPCREL, RODATA, AARCH64_INSTRUCTION_BYTES,
+    R_AARCH64_CALL26, R_AARCH64_ADR_GOT_PAGE, R_AARCH64_LD64_GOT_LO12_NC
 };
 
 // Object request words:
@@ -194,8 +194,10 @@ fn symbol_group(kind: u64) -> u64 {
 }
 
 const CODE_SECTION: u64 = 0;
+const CONSTANT_SECTION: u64 = 1;
 const TEXT_SEGMENT: Str = "__TEXT";
 const TEXT_SECTION: Str = "__text";
+const CONSTANT_SECTION_NAME: Str = "__const";
 const C_SYMBOL_PREFIX: Str = "_";
 const MACOS_X86_MIN_VERSION: u64 = 0x000a0c00;
 const MACOS_ARM_MIN_VERSION: u64 = 0x000b0000;
@@ -248,7 +250,13 @@ pub fn write_text(in object: TextObject) -> ChunkSeq[u8] {
     let mut words = ChunkSeq::new[u64]();
     let relocations = object.relocations.len() / TEXT_RELOC_WORDS;
     words.push(if object.aarch64 { ARM64 } else { X86_64 });
-    words.push(1);
+    let has_readonly = object.readonly.len() != 0;
+    let last_section = if has_readonly {
+        CONSTANT_SECTION
+    } else {
+        CODE_SECTION
+    };
+    words.push(wrapping_add(last_section, 1));
     words.push(object.symbols.len());
     words.push(relocations);
     words.push(
@@ -273,6 +281,19 @@ pub fn write_text(in object: TextObject) -> ChunkSeq[u8] {
         }
     );
     words.push(CODE);
+    if has_readonly {
+        let name = bytes.len();
+        bytes.extend(in CONSTANT_SECTION_NAME.as_bytes());
+        words.push(segment);
+        words.push(TEXT_SEGMENT.len());
+        words.push(name);
+        words.push(CONSTANT_SECTION_NAME.len());
+        words.push(bytes.len());
+        words.push(object.readonly.len());
+        words.push(object.readonly_alignment);
+        words.push(REGULAR);
+        bytes.extend(in object.readonly.as_slice());
+    }
     let order = text_symbol_order(in object);
     let mut indices = ChunkSeq::new[u64]();
     indices.resize(order.len(), NO_SECTION);
@@ -291,7 +312,15 @@ pub fn write_text(in object: TextObject) -> ChunkSeq[u8] {
         }
         words.push(name);
         words.push(wrapping_sub(bytes.len(), name));
-        words.push(if defined { CODE_SECTION } else { NO_SECTION });
+        words.push(
+            if !defined {
+                NO_SECTION
+            } else if symbol.section == RODATA {
+                CONSTANT_SECTION
+            } else {
+                CODE_SECTION
+            }
+        );
         words.push(symbol.offset);
         words.push(
             if !defined {
@@ -309,6 +338,7 @@ pub fn write_text(in object: TextObject) -> ChunkSeq[u8] {
             in object.relocations.as_slice(),
             wrapping_add(at, TEXT_RELOC_KIND)
         ) {
+            PC32 => (X86_SIGNED, R_PCREL),
             PLT32 => (X86_BRANCH, R_PCREL),
             GOTPCREL => (X86_GOT_LOAD, R_PCREL),
             R_AARCH64_CALL26 => (ARM_BRANCH26, R_PCREL),

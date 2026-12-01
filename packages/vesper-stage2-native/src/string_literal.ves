@@ -1,0 +1,150 @@
+//! An owned String result whose storage is immutable for the life of the object.
+use @vesper/check-data::types::{TyKind};
+use @vesper/check-data::util::{add, n32};
+use @vesper/place-ir::{Lit, Op};
+use @vesper/place-ir-lower::ast::{FnR};
+use @vesper/place-ir-lower::lower::{L};
+use @vesper/hybrid-native-backend::aarch64::{encode as encode_aarch64};
+use @vesper/hybrid-native-backend::coff::{coff_unwind};
+use @vesper/hybrid-native-backend::elf::{text_object};
+use @vesper/hybrid-native-backend::macho::{write_text};
+use @vesper/hybrid-native-backend::scalar::{
+    CONSTANT, STORE_QWORD, SYMBOL_GOT, SYMBOL_RELATIVE, WINDOWS_ABI, encode_block,
+    encode_windows_function
+};
+use @vesper/hybrid-native-backend::x86_64::{BYTE_BITS, QWORD_BITS};
+use self::call_graph::{CallGraph, only_returned_instruction};
+use self::native::{NativeTarget};
+use self::patterns::{LITERAL_WORDS};
+
+const RESULT_POINTER: u64 = 0;
+const ABI_ARGUMENTS: u64 = 1;
+const STATUS_VALUE: u64 = ABI_ARGUMENTS;
+const LENGTH_VALUE: u64 = STATUS_VALUE + 1;
+const DATA_VALUE: u64 = LENGTH_VALUE + 1;
+const WORD_BYTES: u64 = QWORD_BITS / BYTE_BITS;
+const LENGTH_OFFSET: u64 = 0;
+const CAPACITY_OFFSET: u64 = WORD_BYTES;
+const DATA_OFFSET: u64 = CAPACITY_OFFSET + WORD_BYTES;
+const STATIC_CAPACITY: u64 = 0;
+const LITERAL_BYTES: u64 = 1;
+const DATA_SYMBOL: u64 = 1;
+const DATA_ALIGNMENT: u64 = 1;
+const DATA_SUFFIX: Str = "$bytes";
+
+pub fn string_result(in low: L, f: FnR) -> bool {
+    let ty = low.ctx.types.node(f.result);
+    ty.kind == TyKind::Named && ty.n == 0 && ty.name == low.ctx.world.k.string
+}
+
+fn returned_literal(in low: L, f: FnR, in graph: CallGraph) -> Option[u32] {
+    if !f.has_body
+        || f.generic_count != 0
+        || f.param_count != 0
+        || f.ext_count != 0
+        || f.effects != low.ctx.types.empty_row
+    {
+        return Option::None;
+    }
+    if let Option::Some(inst) = only_returned_instruction(in low, f, in graph) {
+        if inst.ty == f.result
+            && inst.op == Op::Const
+            && inst.n == LITERAL_WORDS
+            && low.program.op(inst.a) == Lit::String
+        {
+            return Option::Some(n32(low.program.op(add(inst.a, LITERAL_BYTES))));
+        }
+    }
+    Option::None
+}
+
+pub fn compile_string_literal(
+    in low: L,
+    f: FnR,
+    in graph: CallGraph,
+    in name: Slice[u8],
+    target: u8
+) -> ChunkSeq[u8] {
+    let literal = match returned_literal(in low, f, in graph) {
+        Option::Some(literal) => literal,
+        Option::None => return ChunkSeq::new[u8](),
+    };
+    let mut bytes = ChunkSeq::new[u8]();
+    for byte in 0..low.ctx.names.size(literal) {
+        bytes.push(low.ctx.names.byte(literal, byte));
+    }
+    emit(in bytes.as_slice(), in name, target)
+}
+
+fn emit(in bytes: Slice[u8], in name: Slice[u8], target: u8) -> ChunkSeq[u8] {
+    let windows = target == NativeTarget::WinCoff;
+    let aarch64 = target == NativeTarget::ArmElf || target == NativeTarget::ArmMachO;
+    let flags = if windows { WINDOWS_ABI } else { 0 };
+    let (data, operand) = if bytes.len() == 0 {
+        (CONSTANT, 0)
+    } else {
+        (if aarch64 { SYMBOL_GOT } else { SYMBOL_RELATIVE }, DATA_SYMBOL)
+    };
+    let mut words = ChunkSeq::new[u64]();
+    // ABI v2 passes an explicit pointer to three result words and returns zero status.
+    for word in [
+        flags | ABI_ARGUMENTS,
+        STATUS_VALUE,
+        CONSTANT,
+        STATIC_CAPACITY,
+        0,
+        0,
+        CONSTANT,
+        bytes.len(),
+        0,
+        0,
+        data,
+        operand,
+        0,
+        0,
+        STORE_QWORD,
+        RESULT_POINTER,
+        LENGTH_VALUE,
+        LENGTH_OFFSET,
+        STORE_QWORD,
+        RESULT_POINTER,
+        STATUS_VALUE,
+        CAPACITY_OFFSET,
+        STORE_QWORD,
+        RESULT_POINTER,
+        DATA_VALUE,
+        DATA_OFFSET
+    ] {
+        words.push(word);
+    }
+    let mut relocations = ChunkSeq::new[u64]();
+    let mut unwind = ChunkSeq::new[u8]();
+    let code = if windows {
+        encode_windows_function(in words.as_slice(), inout relocations, inout unwind)
+    } else if aarch64 {
+        encode_aarch64(in words.as_slice(), true, inout relocations)
+    } else {
+        encode_block(in words.as_slice(), true, inout relocations)
+    };
+    let mut object = text_object(aarch64);
+    let mut data_name = ChunkSeq::new[u8]();
+    data_name.extend(in name);
+    data_name.extend(in DATA_SUFFIX.as_bytes());
+    if !object.add_function(in code.as_slice(), in name, in relocations.as_slice(), true)
+        || (bytes.len() != 0
+            && !object.add_readonly_data(in bytes, in data_name.as_slice(), DATA_ALIGNMENT))
+    {
+        return ChunkSeq::new[u8]();
+    }
+    if windows {
+        let mut coff = coff_unwind();
+        if unwind.len() != 0 {
+            coff.add(0, code.len(), in unwind.as_slice());
+        }
+        coff.write(in object)
+    } else if target == NativeTarget::ArmMachO || target == NativeTarget::X86MachO {
+        write_text(in object)
+    } else {
+        object.write()
+    }
+}

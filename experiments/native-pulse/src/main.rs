@@ -46,8 +46,8 @@ mod linux {
     use vesper_fiber_abi::abi::exit;
     use vesper_fiber_abi::evidence::EvidenceRegistry;
     use vesper_fiber_abi::evidence::EvidenceVector;
-    use vesper_fiber_abi::prototype::{self, JitPrototype, OptLevel};
     use vesper_fiber_abi::pulse::{Completed, Incomplete, NativeRuntime, NativeTask, TaskRecord};
+    use vesper_fiber_codegen::prototype::{self, JitPrototype, OptLevel};
     use vesper_pulse::io_driver::{IoDriver, Request};
     use vesper_pulse::scheduler::{Driver, Finished, PollError, Scheduler};
 

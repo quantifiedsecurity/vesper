@@ -1,0 +1,164 @@
+//! Transfers between native values and their packed word-cell layout.
+use @vesper/check-data::util::{add, inc, n32, w};
+use @vesper/hybrid-native-backend::scalar::{CONSTANT, FLOAT_LOAD, LOAD, NO_VALUE};
+use @vesper/place-ir::{InstRow, Op};
+use @vesper/place-ir-lower::lower::{L};
+use self::abi::{
+    MAX_RESULT_CELLS, ScalarKind, abi_width, is_aggregate, is_float, is_private_sequence,
+    is_borrowed_bytes, product_count, EnumVariant, enum_variant, instantiated_field_type,
+    scalar_kind
+};
+use self::native::{Function, HOME_BYTES, product_field};
+
+pub const DATA_FIELD_COUNT: u64 = 1;
+pub const DATA_HEADER_WORDS: u64 = 2;
+pub const DATA_FIELD_WORDS: u64 = 2;
+
+pub fn store_fields(in fields: ChunkSeq[u64], address: u64, block: u64, inout m: Function) -> bool {
+    for index in 0..fields.len() {
+        let field = fields.try_get(index).unwrap_or(NO_VALUE);
+        let kind = if field == NO_VALUE {
+            ScalarKind::Unit
+        } else {
+            m.value_kind(field)
+        };
+        let value = if kind == ScalarKind::Unit {
+            m.record(CONSTANT, 0, 0, 0)
+        } else {
+            m.read(field, block)
+        };
+        if value == NO_VALUE {
+            return false;
+        }
+        m.store_addressed(address, value, kind, wrapping_mul(index, HOME_BYTES));
+    }
+    true
+}
+
+pub fn load_product(in low: L, arg: u64, address: u64, block: u64, inout m: Function) -> bool {
+    let mut fields = ChunkSeq::new[u64]();
+    if !product_cells(in low, arg, in m, inout fields) {
+        return false;
+    }
+    for i in 0..fields.len() {
+        let field = fields.try_get(i).unwrap_or(NO_VALUE);
+        let kind = m.value_kind(field);
+        if field != NO_VALUE && kind != ScalarKind::Unit {
+            let op = if is_float(kind) { FLOAT_LOAD } else { LOAD };
+            let value = m.record(op, address, wrapping_mul(i, HOME_BYTES), abi_width(kind));
+            if !m.define(field, block, value) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+// The native result buffer is a sequence of word cells. Struct fields use
+// declaration order even when initializers appeared in a different order.
+pub fn product_cells(in low: L, root: u64, in m: Function, inout fields: ChunkSeq[u64]) -> bool {
+    let mut pending = ChunkSeq::new[u64]();
+    pending.push(root);
+    loop {
+        let value = match pending.pop() {
+            Option::Some(value) => value,
+            Option::None => return true,
+        };
+        let kind = m.value_kind(value);
+        if kind == ScalarKind::Unsupported || is_private_sequence(kind) || is_borrowed_bytes(kind) {
+            return false;
+        }
+        if !is_aggregate(kind) {
+            fields.push(value);
+            continue;
+        }
+        let product = match m.product(value) {
+            Option::Some(product) => product,
+            Option::None => return false,
+        };
+        let count = product_count(in low, product.ty);
+        if count == 0 {
+            // An empty struct occupies one zero-filled cell without a value.
+            fields.push(NO_VALUE);
+        }
+        for i in 0..count {
+            let member = product_field(in low, product, wrapping_sub(count, inc(i)), in m);
+            if member == NO_VALUE {
+                return false;
+            }
+            pending.push(member);
+        }
+        if add(pending.len(), fields.len()) > MAX_RESULT_CELLS {
+            return false;
+        }
+    }
+}
+pub fn struct_member(in low: L, inst: InstRow, name: u32) -> u64 {
+    let count = low.program.op(add(inst.a, DATA_FIELD_COUNT));
+    if inst.op != Op::Data
+        || inst.n != add(DATA_HEADER_WORDS, wrapping_mul(count, DATA_FIELD_WORDS))
+    {
+        return NO_VALUE;
+    }
+    let mut at = add(inst.a, DATA_HEADER_WORDS);
+    for _ in 0..count {
+        if n32(low.program.op(at)) == name {
+            return low.program.op(inc(at));
+        }
+        at = add(at, DATA_FIELD_WORDS);
+    }
+    NO_VALUE
+}
+
+pub fn supported_struct(in low: L, inst: InstRow, in m: Function) -> bool {
+    let node = low.ctx.types.node(inst.ty);
+    let adt = low.ctx.world.adt(low.ctx.world.lookup(node.name));
+    let variant = low.ctx.world.variant(w(adt.va));
+    let count = w(variant.fc);
+    if n32(low.program.op(inst.a)) != adt.name
+        || low.program.op(add(inst.a, DATA_FIELD_COUNT)) != count
+        || inst.n != add(DATA_HEADER_WORDS, wrapping_mul(count, DATA_FIELD_WORDS))
+    {
+        return false;
+    }
+    for i in 0..count {
+        let field = low.ctx.world.field(add(w(variant.fa), i));
+        let kind = scalar_kind(in low, instantiated_field_type(in low, inst.ty, field.ty));
+        let value = struct_member(in low, inst, field.name);
+        if kind == ScalarKind::Unsupported || value == NO_VALUE || m.kind(value) != kind {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn enum_data_variant(in low: L, inst: InstRow, in m: Function) -> Option[EnumVariant] {
+    let shape = match enum_variant(in low, inst.ty, n32(low.program.op(inst.a))) {
+        Option::Some(shape) => shape,
+        Option::None => return Option::None,
+    };
+    let count = w(shape.variant.fc);
+    if low.program.op(add(inst.a, DATA_FIELD_COUNT)) != count
+        || inst.n != add(DATA_HEADER_WORDS, wrapping_mul(count, DATA_FIELD_WORDS))
+    {
+        return Option::None;
+    }
+    for i in 0..count {
+        let field = low.ctx.world.field(add(w(shape.variant.fa), i));
+        let value = struct_member(in low, inst, field.name);
+        let ty = instantiated_field_type(in low, inst.ty, field.ty);
+        let kind = scalar_kind(in low, ty);
+        if value == NO_VALUE || m.kind(value) != kind {
+            return Option::None;
+        }
+        if is_aggregate(kind) {
+            match m.product(add(m.arguments, value)) {
+                Option::Some(product) => if product.ty != ty {
+                    return Option::None;
+                },
+                Option::None => return Option::None,
+            };
+        }
+    }
+    Option::Some(shape)
+}
