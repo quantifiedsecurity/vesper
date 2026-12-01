@@ -107,7 +107,11 @@ impl TiledBodies {
 
     /// Read body `index`; `None` past the end.
     pub fn get(&self, index: usize) -> Option<Body> {
-        if index >= self.len {
+        #[cfg(vesper_port)]
+        let ok = crate::port::tile_in_bounds(index as u64, self.len as u64);
+        #[cfg(not(vesper_port))]
+        let ok = index < self.len;
+        if !ok {
             return None;
         }
         let (t, l) = split(index);

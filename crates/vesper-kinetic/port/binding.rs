@@ -158,6 +158,7 @@ unsafe extern "C" {
     fn vesper_kinetic_crmath_logf(x: i64, cache: *mut u64) -> i64;
     fn vesper_kinetic_crmath_sin(x: f64, cache: *mut u64) -> f64;
     fn vesper_kinetic_crmath_sinf(x: i64, cache: *mut u64) -> i64;
+    fn vesper_kinetic_detfloat_canonical_nan_bits(lane_bits: i64, bits: *mut u64) -> i64;
     fn vesper_kinetic_diff_detect_contacts(pos: *mut u64, vel: *mut u64, inv_mass: *mut u64, radii: *mut u64, dt: f64, g1: f64, margin: f64, has_ground: i64, ground_y: f64, sweep: *mut u64, out_a: *mut u64, out_b: *mut u64) -> i64;
     fn vesper_kinetic_diff_tape_backward(p0: *mut u64, p1: *mut u64, d0: *mut u64, d1: *mut u64, adj: *mut u64) -> i64;
     fn vesper_kinetic_fastmath_atan2(y: f64, x: f64) -> f64;
@@ -202,6 +203,7 @@ unsafe extern "C" {
     fn vesper_kinetic_snapshot_header_encode(tick: i64, active_bodies: i64, manifolds: i64, hash: *mut u64, dst: *mut u64) -> i64;
     fn vesper_kinetic_soft_substeps(substeps: i64, particles: *mut u64, prev: *mut u64, constraints: *mut u64, layer_off: *mut u64, layer_idx: *mut u64, params: *mut u64) -> i64;
     fn vesper_kinetic_tile_count_for_bodies(len: i64) -> i64;
+    fn vesper_kinetic_tile_in_bounds(index: i64, len: i64) -> i64;
     fn vesper_kinetic_world_substeps(substeps: i64, bodies: *mut u64, jf: *mut u64, ju: *mut u64, contacts: *mut u64, layer_off: *mut u64, layer_idx: *mut u64, params: *mut u64, state: *mut u64, prev: *mut u64) -> i64;
 }
 
@@ -346,6 +348,15 @@ pub fn crmath_sinf(x: u32, cache: &mut [u32]) -> u32 {
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_slice_mut(cache, |view_cache| unsafe { vesper_kinetic_crmath_sinf(x as i64, view_cache) });
     raw as u32
+}
+
+/// Calls `detfloat_canonical_nan_bits` of the Vesper library `kinetic` (`vesper_kinetic_detfloat_canonical_nan_bits`).
+pub fn detfloat_canonical_nan_bits(lane_bits: u32, bits: &[u8]) -> bool {
+    // SAFETY: `vesper_kinetic_detfloat_canonical_nan_bits` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(bits, |view_bits| unsafe { vesper_kinetic_detfloat_canonical_nan_bits(lane_bits as i64, view_bits) });
+    raw != 0
 }
 
 /// Calls `diff_detect_contacts` of the Vesper library `kinetic` (`vesper_kinetic_diff_detect_contacts`).
@@ -762,6 +773,15 @@ pub fn tile_count_for_bodies(len: u64) -> u64 {
     // every handle passed is owned or borrowed as its mode requires.
     let raw = unsafe { vesper_kinetic_tile_count_for_bodies(len as i64) };
     raw as u64
+}
+
+/// Calls `tile_in_bounds` of the Vesper library `kinetic` (`vesper_kinetic_tile_in_bounds`).
+pub fn tile_in_bounds(index: u64, len: u64) -> bool {
+    // SAFETY: `vesper_kinetic_tile_in_bounds` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_kinetic_tile_in_bounds(index as i64, len as i64) };
+    raw != 0
 }
 
 /// Calls `world_substeps` of the Vesper library `kinetic` (`vesper_kinetic_world_substeps`).

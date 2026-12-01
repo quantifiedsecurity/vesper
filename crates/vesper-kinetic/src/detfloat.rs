@@ -550,6 +550,11 @@ fn nan_generating_libcall(func: &Function, data: &InstructionData) -> bool {
 }
 
 fn canonical_nan_bits(ty: Type, bits: &[u8]) -> bool {
+    #[cfg(vesper_port)]
+    {
+        crate::port::detfloat_canonical_nan_bits(ty.lane_type().bits(), bits)
+    }
+    #[cfg(not(vesper_port))]
     match ty.lane_type().bits() {
         32 => {
             let (lanes, rest) = bits.as_chunks::<4>();
