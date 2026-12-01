@@ -657,29 +657,36 @@ mod link_tests {
 
     #[test]
     fn links_an_object_with_a_c_package_object() {
-        let dir = std::env::temp_dir().join(format!("vesper-link-test-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let scratch = tempfile::tempdir().unwrap();
+        let dir = scratch.path();
         let (main_c, answer_c) = (dir.join("main.c"), dir.join("answer.c"));
         std::fs::write(&main_c, MAIN_C).unwrap();
         std::fs::write(&answer_c, ANSWER_C).unwrap();
         let object = dir.join("main.o");
-        if linked(
-            Command::new(LINKER)
-                .arg("-c")
-                .arg(&main_c)
-                .arg("-o")
-                .arg(&object),
-        )
-        .is_err()
+        let compiled = match Command::new(LINKER)
+            .arg("-c")
+            .arg(&main_c)
+            .arg("-o")
+            .arg(&object)
+            .output()
         {
-            // No C compiler on this machine.
-            let _ = std::fs::remove_dir_all(&dir);
-            return;
-        }
+            Ok(output) => output,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                eprintln!("skipped: C compiler '{LINKER}' is not available");
+                return;
+            }
+            Err(error) => panic!("could not invoke C compiler '{LINKER}': {error}"),
+        };
+        assert!(
+            compiled.status.success(),
+            "C compiler '{LINKER}' could not compile the link fixture ({}):\n{}{}",
+            compiled.status,
+            String::from_utf8_lossy(&compiled.stdout),
+            String::from_utf8_lossy(&compiled.stderr),
+        );
         let exe = dir.join("exe");
-        link_executable(&object, &[ExeLinkInput::Object(answer_c)], &dir, &exe).unwrap();
+        link_executable(&object, &[ExeLinkInput::Object(answer_c)], dir, &exe).unwrap();
         let status = Command::new(&exe).status().unwrap();
-        let _ = std::fs::remove_dir_all(&dir);
         assert!(status.success());
     }
 }
