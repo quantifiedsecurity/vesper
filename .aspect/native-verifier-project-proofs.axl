@@ -3,6 +3,7 @@
 The current bootstrap and formatter expect ordinary function headers. Lift
 the adjacent `@verify` comment clauses into a temporary header and use the
 live body byte for byte. Each contract must also refute a deliberate mutation.
+The report locates the postcondition in the original production source.
 """
 
 load("./bounded-stdio.axl", "bounded_run", "utf8")
@@ -36,6 +37,30 @@ _CONTRACTS = [
         "\n    120\n",
         "\n    0\n",
     ),
+    (
+        "stdlib",
+        "packages/vesper-std/sort/src/stable.ves",
+        "fn min_u64(a: u64, b: u64) -> u64",
+        "sort_minimum_zero_right",
+        "if a < b { a } else { b }",
+        "if a < b { b } else { a }",
+    ),
+    (
+        "stdlib",
+        "packages/vesper-std/collections/src/btree.ves",
+        "fn none_id() -> u64",
+        "btree_missing_node",
+        "\n    18446744073709551615\n",
+        "\n    0\n",
+    ),
+    (
+        "compiler",
+        "packages/vesper-compiler/src/cursor.ves",
+        "fn digest(h: i64) -> i64",
+        "digest_clears_negative_sign",
+        "wrapping_sub(-1, h)",
+        "h",
+    ),
 ]
 
 def _source(ctx, root, path, signature, original, replacement):
@@ -43,13 +68,19 @@ def _source(ctx, root, path, signature, original, replacement):
     parts = ("\n" + module).split("\n" + signature + " {\n")
     if len(parts) != 2 or "\n}\n" not in parts[1]:
         fail("Expected one standalone body for %s in %s" % (signature, path))
+    before = parts[0].removeprefix("\n")
+    end = len(bytes(before))
     clauses = []
-    for line in reversed(parts[0].split("\n")):
+    ensures = []
+    for line in reversed(before.split("\n")):
         if not line.startswith(_CLAUSE_PREFIX):
             break
-        clauses.append(line.removeprefix(_CLAUSE_PREFIX))
+        clause = line.removeprefix(_CLAUSE_PREFIX)
+        clauses.append(clause)
+        if clause.startswith(_POSTCONDITION_PREFIX):
+            ensures.append((clause, {"start": end - len(bytes(clause)), "end": end}))
+        end -= len(bytes(line)) + 1
     clauses = list(reversed(clauses))
-    ensures = [clause for clause in clauses if clause.startswith(_POSTCONDITION_PREFIX)]
     if len(ensures) != 1:
         fail("Expected one adjacent postcondition for %s in %s" % (signature, path))
     header = signature + "\n    " + "\n    ".join(clauses) + "\n{"
@@ -90,10 +121,11 @@ def _verify(ctx: TaskContext) -> int:
     check(ctx, wasmtime, ["compile", cli, "-o", artifact], directory)
     cases = []
     for project, path, signature, name, original, replacement in _CONTRACTS:
-        source, mutant, postcondition = _source(ctx, root, path, signature, original, replacement)
+        source, mutant, post = _source(ctx, root, path, signature, original, replacement)
+        postcondition, span = post
         _require_outcome(ctx, directory, wasmtime, artifact, name + ".ves", source, _VERIFIED)
         _require_outcome(ctx, directory, wasmtime, artifact, name + "_mutant.ves", mutant, _REFUTED, postcondition)
-        cases.append({"project": project, "path": path, "contract": name, "status": _VERIFIED, "mutant": _REFUTED})
+        cases.append({"project": project, "path": path, "contract": name, "postcondition": span, "status": _VERIFIED, "mutant": _REFUTED})
     ctx.std.io.stdout.write(json.encode({"schema": "vesper.native-project-contracts/1", "contracts": cases}) + "\n")
     return 0
 
