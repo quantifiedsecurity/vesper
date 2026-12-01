@@ -212,6 +212,61 @@ pub fn str_push_char(
     ins_uextend(inout b, ty_i64(), valid)
 }
 
+// `StrOp::SubStr` of the string `s` from `lo` to `hi`: an interval or
+// char-boundary fault reports (`vesper_seq_fault`) and gives an empty view.
+// Also the scalar body emitter's.
+pub fn str_sub_str(
+    inout b: Builder,
+    inout m: Module,
+    s: Value,
+    lo: Value,
+    hi: Value
+) -> Value eff [Ffi[Cranelift]] {
+    let len = str_word(inout b, s, LEN);
+    let ordered = ins_icmp(inout b, cc_ule(), lo, hi);
+    let inside = ins_icmp(inout b, cc_ule(), hi, len);
+    let valid = ins_band(inout b, ordered, inside);
+    let good = create_block(inout b);
+    let bad = create_block(inout b);
+    let done = create_block(inout b);
+    append_block_param(inout b, done, ty_i8());
+    ins_brif0(inout b, valid, good, bad);
+    switch_to_block(inout b, bad);
+    let c1 = ins_iconst(inout b, ty_i64(), 1);
+    let c1args = vals1(c1);
+    let _ = runtime_call(inout b, inout m, in "vesper_seq_fault", in c1args.as_slice());
+    let no1 = ins_iconst(inout b, ty_i8(), 0);
+    let no1args = vals1(no1);
+    ins_jump(inout b, done, in no1args.as_slice());
+    switch_to_block(inout b, good);
+    let a = str_boundary(inout b, in m, s, lo, len);
+    let bv = str_boundary(inout b, in m, s, hi, len);
+    let on = ins_band(inout b, a, bv);
+    let fault = create_block(inout b);
+    let fine = create_block(inout b);
+    ins_brif0(inout b, on, fine, fault);
+    switch_to_block(inout b, fault);
+    let c2 = ins_iconst(inout b, ty_i64(), BOUNDARY_FAULT);
+    let c2args = vals1(c2);
+    let _ = runtime_call(inout b, inout m, in "vesper_seq_fault", in c2args.as_slice());
+    let no2 = ins_iconst(inout b, ty_i8(), 0);
+    let no2args = vals1(no2);
+    ins_jump(inout b, done, in no2args.as_slice());
+    switch_to_block(inout b, fine);
+    let yes = ins_iconst(inout b, ty_i8(), 1);
+    let yesargs = vals1(yes);
+    ins_jump(inout b, done, in yesargs.as_slice());
+    switch_to_block(inout b, done);
+    let ok = block_param(inout b, done, 0);
+    let z = zero(inout b);
+    let n = ins_isub(inout b, hi, lo);
+    let n = ins_select(inout b, ok, n, z);
+    let data = str_word(inout b, s, DATA);
+    let at = ins_iadd(inout b, data, lo);
+    let at = ins_select(inout b, ok, at, data);
+    str_value(inout b, in m, n, z, at)
+}
+
 pub fn emit_str_op(call: u64, inout b: Builder, inout m: Module) eff [Ffi[Cranelift]] {
     let kind = call_arg(call, 0);
     let s = value_of_word(call_arg(call, 1));
@@ -267,49 +322,7 @@ pub fn emit_str_op(call: u64, inout b: Builder, inout m: Module) eff [Ffi[Cranel
     } else if kind == STR_SUB_STR {
         let lo = value_of_word(call_arg(call, 2));
         let hi = value_of_word(call_arg(call, 3));
-        let len = str_word(inout b, s, LEN);
-        let ordered = ins_icmp(inout b, cc_ule(), lo, hi);
-        let inside = ins_icmp(inout b, cc_ule(), hi, len);
-        let valid = ins_band(inout b, ordered, inside);
-        let good = create_block(inout b);
-        let bad = create_block(inout b);
-        let done = create_block(inout b);
-        append_block_param(inout b, done, ty_i8());
-        ins_brif0(inout b, valid, good, bad);
-        switch_to_block(inout b, bad);
-        let c1 = ins_iconst(inout b, ty_i64(), 1);
-        let c1args = vals1(c1);
-        let _ = runtime_call(inout b, inout m, in "vesper_seq_fault", in c1args.as_slice());
-        let no1 = ins_iconst(inout b, ty_i8(), 0);
-        let no1args = vals1(no1);
-        ins_jump(inout b, done, in no1args.as_slice());
-        switch_to_block(inout b, good);
-        let a = str_boundary(inout b, in m, s, lo, len);
-        let bv = str_boundary(inout b, in m, s, hi, len);
-        let on = ins_band(inout b, a, bv);
-        let fault = create_block(inout b);
-        let fine = create_block(inout b);
-        ins_brif0(inout b, on, fine, fault);
-        switch_to_block(inout b, fault);
-        let c2 = ins_iconst(inout b, ty_i64(), BOUNDARY_FAULT);
-        let c2args = vals1(c2);
-        let _ = runtime_call(inout b, inout m, in "vesper_seq_fault", in c2args.as_slice());
-        let no2 = ins_iconst(inout b, ty_i8(), 0);
-        let no2args = vals1(no2);
-        ins_jump(inout b, done, in no2args.as_slice());
-        switch_to_block(inout b, fine);
-        let yes = ins_iconst(inout b, ty_i8(), 1);
-        let yesargs = vals1(yes);
-        ins_jump(inout b, done, in yesargs.as_slice());
-        switch_to_block(inout b, done);
-        let ok = block_param(inout b, done, 0);
-        let z = zero(inout b);
-        let n = ins_isub(inout b, hi, lo);
-        let n = ins_select(inout b, ok, n, z);
-        let data = str_word(inout b, s, DATA);
-        let at = ins_iadd(inout b, data, lo);
-        let at = ins_select(inout b, ok, at, data);
-        call_result_value(call, str_value(inout b, in m, n, z, at));
+        call_result_value(call, str_sub_str(inout b, inout m, s, lo, hi));
     } else if kind == STR_PUSH_STR {
         let src = value_of_word(call_arg(call, 2));
         let n = str_word(inout b, src, LEN);

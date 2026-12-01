@@ -7868,6 +7868,98 @@ fn vesper_try_set_structs_match() {
 /// both settings, both comparisons of a JIT-running host.
 const MIN_TRY_SET_STRUCTS_EMITTED: u64 = 5;
 
+/// `try_set` and `set` of a float element into a slice lent `inout` and a
+/// `ChunkSeq` (kinetic's `diff_detect_contacts` writes `Slice[f64]`
+/// sweeps), in and past bounds.
+const FLOAT_STORES: &str = "
+fn put(inout s: Slice[f64], at: u64, x: f64) -> bool {
+    s.try_set(at, x)
+}
+
+fn put_checked(inout s: Slice[f64], at: u64, x: f64) eff [Fail[RuntimeError]] {
+    s.set(at, x);
+}
+
+fn fill_sweep(inout s: Slice[f64], n: u64) -> u64 {
+    let mut hits: u64 = 0;
+    for i in 0..n {
+        if s.try_set(i, 0.5) {
+            hits = wrapping_add(hits, 1);
+        }
+    }
+    hits
+}
+
+fn local(n: u64) -> u64 {
+    let mut s: ChunkSeq[f64] = ChunkSeq::new[f64]();
+    for i in 0..n {
+        s.push(1.5);
+    }
+    let mut hits: u64 = 0;
+    for i in 0..wrapping_add(n, 2) {
+        if s.try_set(i, 2.5) {
+            hits = wrapping_add(hits, 1);
+        }
+    }
+    hits
+}
+
+fn main() -> i64 {
+    let mut s: ChunkSeq[f64] = ChunkSeq::new[f64]();
+    s.push(1.0);
+    s.push(2.0);
+    s.push(3.0);
+    let mut hits: u64 = local(4);
+    hits = wrapping_add(hits, fill_sweep(inout s.as_slice(), 5));
+    if put(inout s.as_slice(), 1, 4.0) {
+        hits = wrapping_add(hits, 10);
+    }
+    if put(inout s.as_slice(), 7, 4.0) {
+        hits = wrapping_add(hits, 100);
+    }
+    handle Fail[RuntimeError] in {
+        put_checked(inout s.as_slice(), 2, 6.0);
+    } with {
+        return v => (),
+        raise(e, k) => (),
+    };
+    wrapping_i64(hits)
+}
+";
+
+#[test]
+fn vesper_float_stores_match() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(FLOAT_STORES);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        let before = EMITTED_HERE.with(std::cell::Cell::get);
+        let total = both("float_stores", &checked.world, true);
+        let emitted = EMITTED_HERE.with(std::cell::Cell::get) - before;
+        eprintln!(
+            "float_stores: {}; {emitted} functions emitted from Vesper",
+            total.summary()
+        );
+        let ran = if cross() { 0 } else { 2 };
+        assert_eq!((total.worlds, total.ran), (2, ran), "{}", total.summary());
+        let min_emitted = if cross() {
+            MIN_FLOAT_STORES_EMITTED / 2
+        } else {
+            MIN_FLOAT_STORES_EMITTED
+        };
+        assert!(
+            emitted >= min_emitted,
+            "only {emitted} float store functions came from Vesper (expected {min_emitted})"
+        );
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
+
+/// `FLOAT_STORES`' functions emitted from Vesper on this test's thread,
+/// both settings, both comparisons of a JIT-running host.
+const MIN_FLOAT_STORES_EMITTED: u64 = 12;
+
 /// `copy_from` and `try_copy_from` (#2653): resonance's `p_copy` (into a
 /// slice lent `inout`, raising `IndexOutOfBounds` when it does not fit),
 /// aegis's `sig_structure` (`try_copy_from` of a literal's bytes and of a
@@ -9544,6 +9636,16 @@ fn tail_len(in s: ChunkSeq[u64], lo: u64) -> u64 {
     t.len()
 }
 
+fn text_tail(in s: Str, lo: u64) -> u64 {
+    let t = s[lo..s.len()];
+    t.len()
+}
+
+fn string_mid(in s: String, lo: u64, hi: u64) -> u64 {
+    let t = s[lo..hi];
+    t.len()
+}
+
 fn main() -> i64 {
     let mut s: ChunkSeq[u8] = ChunkSeq::new[u8]();
     for i in 0..30 {
@@ -9554,7 +9656,7 @@ fn main() -> i64 {
     w.push(4);
     w.push(5);
     w.push(6);
-    wrapping_i64(find(in s.as_slice(), 2, 40, 9) ^ tail_len(in w, 1))
+    wrapping_i64(find(in s.as_slice(), 2, 40, 9) ^ tail_len(in w, 1) ^ text_tail(in \"hello\", 2) ^ string_mid(in \"world\", 1, 4))
 }
 ";
 
