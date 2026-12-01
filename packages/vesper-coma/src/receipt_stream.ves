@@ -11,7 +11,7 @@ use @vesper/cert::mixed_receipt::{
 };
 use @vesper/sundance::lrat::{encode, encode_arrays};
 use @vesper/sundance::combined_search::Witness as MixedProofs;
-use @vesper/sundance::shared_equality::refute as refute_mixed;
+use @vesper/sundance::shared_equality::{refute as refute_mixed, refute_lazy};
 use @vesper/sundance::big_lia::{find_integer_conflict, find_linear_conflict};
 use @vesper/sundance::bitvec::Builder;
 use @vesper/sundance::word_proof::{checked_query, constant_status, satisfiable_seeded, solve_query};
@@ -43,7 +43,9 @@ pub copy struct MixedLimits {
     pub links: u64,
     pub lemmas: u64,
     pub theory: u64,
-    pub search: u64
+    pub search: u64,
+    // Zero keeps the eager arrangement policy and its existing cache key.
+    pub arrangement_rounds: u64
 }
 
 copy struct Record {
@@ -487,6 +489,9 @@ fn mixed_digest(
     word(inout config, limits.lemmas);
     word(inout config, limits.theory);
     word(inout config, limits.search);
+    if limits.arrangement_rounds > 0 {
+        word(inout config, limits.arrangement_rounds);
+    }
     config.extend(in tape.source.as_slice());
     key(
         in formula.as_slice(),
@@ -537,6 +542,28 @@ pub fn resolve_mixed(
     limits: MixedLimits,
     inout tape: Receipts
 ) -> u64 {
+    mixed_refutation(in query, in vc, limits, inout tape, false)
+}
+
+// An alternative proof route may try another solver on an unresolved query.
+// Leave its receipt position available for the other route in that case.
+pub fn try_resolve_mixed(
+    in query: MixedQuery,
+    in vc: Slice[u8],
+    limits: MixedLimits,
+    inout tape: Receipts
+) -> u64 {
+    mixed_refutation(in query, in vc, limits, inout tape, true)
+}
+
+fn mixed_refutation(
+    in query: MixedQuery,
+    in vc: Slice[u8],
+    limits: MixedLimits,
+    inout tape: Receipts,
+    fallback: bool
+) -> u64 {
+    let position = tape.pos;
     let mut token = ChunkSeq::new[u8]();
     if tape.enabled {
         digest_bytes(mixed_digest(in query, in vc, limits, in tape), inout token);
@@ -553,21 +580,42 @@ pub fn resolve_mixed(
             Option::None => {},
         }
     }
-    let witness = match refute_mixed(
-        in query.literals,
-        in query.offsets,
-        in query.kinds,
-        in query.terms,
-        in query.atoms,
-        in query.term_columns,
-        limits.links,
-        limits.lemmas,
-        limits.theory,
-        limits.search
-    ) {
+    let found = if limits.arrangement_rounds > 0 {
+        refute_lazy(
+            in query.literals,
+            in query.offsets,
+            in query.kinds,
+            in query.terms,
+            in query.atoms,
+            in query.term_columns,
+            limits.links,
+            limits.arrangement_rounds,
+            limits.lemmas,
+            limits.theory,
+            limits.search
+        )
+    } else {
+        refute_mixed(
+            in query.literals,
+            in query.offsets,
+            in query.kinds,
+            in query.terms,
+            in query.atoms,
+            in query.term_columns,
+            limits.links,
+            limits.lemmas,
+            limits.theory,
+            limits.search
+        )
+    };
+    let witness = match found {
         Option::Some(value) => value,
         Option::None => {
-            tape.complete = false;
+            if fallback {
+                tape.pos = position;
+            } else {
+                tape.complete = false;
+            }
             return UNKNOWN;
         },
     };
@@ -867,7 +915,13 @@ test {
 
     fn test_mixed_receipt_rechecks_theories_and_exact_inputs() -> bool {
         let mut query = mixed_query();
-        let limits = MixedLimits { links: 16, lemmas: 16, theory: 2048, search: 2048 };
+        let limits = MixedLimits {
+            links: 16,
+            lemmas: 16,
+            theory: 2048,
+            search: 2048,
+            arrangement_rounds: 2
+        };
         let source = "source closure".as_bytes();
         let vc = "original VC".as_bytes();
         let mut cold = begin(in source, ChunkSeq::new[u8]());
@@ -876,6 +930,36 @@ test {
         }
         let mut warm = begin(in source, sink cold.output);
         if resolve_mixed(in query, in vc, limits, inout warm) != PROVED || warm.hits != 1 {
+            return false;
+        }
+        let mut saved = ChunkSeq::new[u8]();
+        saved.extend(in warm.output.as_slice());
+        let mut limited = begin(in source, sink saved);
+        let mut short = limits;
+        short.arrangement_rounds = 1;
+        if resolve_mixed(in query, in vc, short, inout limited) != UNKNOWN
+            || limited.hits != 0
+            || limited.output.len() != 0
+        {
+            return false;
+        }
+        let mut saved = ChunkSeq::new[u8]();
+        saved.extend(in warm.output.as_slice());
+        let mut postponed = begin(in source, sink saved);
+        if try_resolve_mixed(in query, in vc, short, inout postponed) != UNKNOWN
+            || !postponed.complete
+            || postponed.hits != 0
+            || resolve_mixed(in query, in vc, limits, inout postponed) != PROVED
+            || postponed.hits != 1
+        {
+            return false;
+        }
+        let mut saved = ChunkSeq::new[u8]();
+        saved.extend(in warm.output.as_slice());
+        let mut eager = begin(in source, sink saved);
+        let mut eager_limits = limits;
+        eager_limits.arrangement_rounds = 0;
+        if resolve_mixed(in query, in vc, eager_limits, inout eager) != PROVED || eager.hits != 0 {
             return false;
         }
         let mut damaged_link = warm.output;

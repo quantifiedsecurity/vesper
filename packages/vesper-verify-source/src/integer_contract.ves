@@ -13,10 +13,13 @@ use @vesper/front::kinds::{
     k_colon_colon, k_ne, k_match
 };
 use @vesper/coma::contract::{VERIFIED, REFUTED, VACUOUS, UNKNOWN, INVALID, DECREASES_REFUTED};
+use @vesper/coma::receipt_stream::{Receipts, disabled};
 use @vesper/sundance::big_lia::{MAX_COLUMNS, MAX_INPUT_LIMBS};
 use @vesper/sundance::difference::{Edge, copy_edge};
 use @vesper/sundance::product_difference::{Product, Status, intern};
-use self::sequence_reads::{Endpoint, observe, at_most, less, element_bounds, decide};
+use self::sequence_reads::{
+    Endpoint, observe, at_most, less, element_bounds, decide, prove_mixed_reads
+};
 use self::linear_integer::{Row, Constraint, Conjunction, copy_row, contradiction};
 use self::word_option::{OPTION, SOME, NONE};
 use @vesper-std/verify::{
@@ -1056,6 +1059,12 @@ fn order_call(
     });
     true
 }
+fn negated_edge(in edge: Edge) -> Edge {
+    // For integers, the negation of x-y <= b is y-x <= -1-b.
+    let opposite = subtract(in from_i64(-1), in edge.bound);
+    Edge { lhs: edge.rhs, rhs: edge.lhs, bound: opposite }
+}
+
 fn obligation(
     in p: Parser,
     in products: ChunkSeq[Product],
@@ -1064,9 +1073,7 @@ fn obligation(
     budget: u64
 ) -> u64 {
     let count = required.len();
-    // For integers, the negation of x-y <= b is y-x <= -1-b.
-    let opposite = subtract(in from_i64(-1), in e.bound);
-    required.push(Edge { lhs: e.rhs, rhs: e.lhs, bound: opposite });
+    required.push(negated_edge(in e));
     let status = match decide(
         p.integer_origin,
         in products,
@@ -1083,12 +1090,47 @@ fn obligation(
     required.truncate(count);
     status
 }
+
+fn difference_obligation_with_receipts(
+    in p: Parser,
+    in products: ChunkSeq[Product],
+    inout required: ChunkSeq[Edge],
+    in edge: Edge,
+    in vc: Slice[u8],
+    budget: u64,
+    inout receipts: Receipts
+) -> u64 {
+    if receipts.enabled
+        && products.len() == 0
+        && edge.lhs > p.integer_origin
+        && edge.rhs > p.integer_origin
+    {
+        let count = required.len();
+        required.push(negated_edge(in edge));
+        let proved = prove_mixed_reads(
+            p.integer_origin,
+            in p.observed_reads,
+            in p.sequence_aliases,
+            in required,
+            in vc,
+            budget,
+            inout receipts
+        );
+        required.truncate(count);
+        if proved {
+            return VERIFIED;
+        }
+    }
+    obligation(in p, in products, inout required, in edge, budget)
+}
+
 fn scoped_assertions(
     inout p: Parser,
     in src: Slice[u8],
     in signature_bytes: Slice[u8],
     budget: u64,
-    inout checked: u64
+    inout checked: u64,
+    inout receipts: Receipts
 ) -> Report {
     loop {
         let start = w32(in p.tokens.start, p.pos);
@@ -1180,7 +1222,9 @@ fn scoped_assertions(
                 in local,
                 in no_assumptions,
                 in goal,
-                budget
+                in src[start..p.last_end],
+                budget,
+                inout receipts
             );
             if status != VERIFIED {
                 return Report { status: status, start: start, end: p.last_end };
@@ -1511,6 +1555,16 @@ fn guarded_call(
     unlocated(VERIFIED)
 }
 pub fn check(inout p: Parser, in src: Slice[u8], budget: u64) -> (String, Report) {
+    let mut receipts = disabled();
+    check_with_receipts(inout p, in src, budget, inout receipts)
+}
+
+pub fn check_with_receipts(
+    inout p: Parser,
+    in src: Slice[u8],
+    budget: u64,
+    inout receipts: Receipts
+) -> (String, Report) {
     let invalid = unlocated(INVALID);
     let signature_start = w32(in p.tokens.start, p.pos);
     let mut name = match signature(inout p, in src, true, true) {
@@ -1523,7 +1577,15 @@ pub fn check(inout p: Parser, in src: Slice[u8], budget: u64) -> (String, Report
         return (name, invalid);
     }
     if p.integer_option_count == 0 {
-        return check_body(inout p, in src, signature_start, signature_end, sink name, budget);
+        return check_body(
+            inout p,
+            in src,
+            signature_start,
+            signature_end,
+            sink name,
+            budget,
+            inout receipts
+        );
     }
     for sequence in p.sequence_params {
         if sequence {
@@ -1547,7 +1609,8 @@ pub fn check(inout p: Parser, in src: Slice[u8], budget: u64) -> (String, Report
             signature_start,
             signature_end,
             sink name,
-            budget
+            budget,
+            inout receipts
         );
         name = next;
         if result.status == VERIFIED {
@@ -1565,7 +1628,8 @@ fn check_body(
     signature_start: u64,
     signature_end: u64,
     sink name: String,
-    budget: u64
+    budget: u64,
+    inout receipts: Receipts
 ) -> (String, Report) {
     let invalid = unlocated(INVALID);
     let base = p.params.len();
@@ -1811,7 +1875,8 @@ fn check_body(
         in src,
         in src[signature_start..signature_end],
         budget,
-        inout scoped
+        inout scoped,
+        inout receipts
     );
     if outcome.status != VERIFIED {
         return (name, outcome);
@@ -1854,6 +1919,7 @@ fn check_body(
     if (scoped == 0 && goals.len() == 0) || !take(inout p, k_r_brace()) {
         return (name, invalid);
     }
+    let contract = src[signature_start..p.last_end];
     element_bounds(in p.observed_reads, p.integer_origin, inout required);
     if linear_required.len() != 0 {
         let status = contradiction(
@@ -1861,7 +1927,9 @@ fn check_body(
             in required,
             in linear_required,
             in Option::None,
-            budget
+            in contract,
+            budget,
+            inout receipts
         );
         if status == VERIFIED {
             return (name, unlocated(VACUOUS));
@@ -1901,14 +1969,38 @@ fn check_body(
         }
         let status = match g.claim {
             Constraint::IntegerDifference(edge) => if linear_required.len() == 0 {
-                obligation(in p, in products, inout required, in edge, budget)
+                difference_obligation_with_receipts(
+                    in p,
+                    in products,
+                    inout required,
+                    in edge,
+                    in src[g.start..g.end],
+                    budget,
+                    inout receipts
+                )
             } else {
                 let claim = Option::Some(Constraint::IntegerDifference(copy_edge(in edge)));
-                contradiction(p.integer_origin, in required, in linear_required, in claim, budget)
+                contradiction(
+                    p.integer_origin,
+                    in required,
+                    in linear_required,
+                    in claim,
+                    in src[g.start..g.end],
+                    budget,
+                    inout receipts
+                )
             },
             Constraint::IntegerLinear(row) => {
                 let claim = Option::Some(Constraint::IntegerLinear(copy_row(in row)));
-                contradiction(p.integer_origin, in required, in linear_required, in claim, budget)
+                contradiction(
+                    p.integer_origin,
+                    in required,
+                    in linear_required,
+                    in claim,
+                    in src[g.start..g.end],
+                    budget,
+                    inout receipts
+                )
             },
         };
         required.truncate(original);
@@ -1924,7 +2016,15 @@ fn check_body(
             obligation(in p, in products, inout required, in nonnegative, budget)
         } else {
             let claim = Option::Some(Constraint::IntegerDifference(nonnegative));
-            contradiction(p.integer_origin, in required, in linear_required, in claim, budget)
+            contradiction(
+                p.integer_origin,
+                in required,
+                in linear_required,
+                in claim,
+                in src[decreases.start..decreases.end],
+                budget,
+                inout receipts
+            )
         };
         if status != VERIFIED {
             return (

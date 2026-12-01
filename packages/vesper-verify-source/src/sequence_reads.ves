@@ -3,10 +3,23 @@
 use @vesper/sundance::difference::{Edge, Answer, solve, copy_edge};
 use @vesper/sundance::product_difference::{Status, Product, classify};
 use @vesper/sundance::big_lia::MAX_COLUMNS;
-use @vesper-std/verify::{Int, zero, from_i64, from_u64, copy_int, add, subtract, compare};
+use @vesper/sundance::dpll::LITERAL_RADIX;
+use @vesper/cert::arith_theory::Atoms;
+use @vesper/cert::combined_theory::{EUF_ATOM, INTEGER_ATOM};
+use @vesper/cert::mixed_receipt::Query;
+use @vesper/cert::theory::Terms;
+use @vesper/coma::discharge::PROVED;
+use @vesper/coma::receipt_stream::{MixedLimits, Receipts, try_resolve_mixed};
+use @vesper-std/verify::{Int, zero, from_i64, from_u64, copy_int, add, subtract, compare, to_i64};
 
 const MAX_ARRANGEMENTS: u64 = 64;
 const U64_MAX: u64 = 18446744073709551615;
+const MAX_MIXED_COLUMNS: u64 = 16;
+const MAX_MIXED_READS: u64 = 4;
+const MAX_MIXED_ROWS: u64 = 48;
+const MIXED_LINK_BUDGET: u64 = 2048;
+const MIXED_LEMMA_LIMIT: u64 = 32;
+const MIXED_ARRANGEMENT_ROUNDS: u64 = 8;
 
 pub struct Endpoint {
     pub column: u64,
@@ -62,6 +75,143 @@ pub fn element_bounds(in reads: ChunkSeq[Read], origin: u64, inout required: Chu
         column = wrapping_add(column, 1);
     }
 }
+
+fn add_atom(inout query: Query, kind: u64, a: u64, b: u64, bound: i64) -> u64 {
+    let atom = query.kinds.len();
+    query.kinds.push(kind);
+    query.terms.atom_left.push(a);
+    query.terms.atom_right.push(b);
+    query.atoms.bounds.push(bound);
+    for col in 0..query.atoms.columns {
+        let coefficient: i64 = if kind != INTEGER_ATOM || a == b {
+            0
+        } else if col == a {
+            1
+        } else if col == b {
+            -1
+        } else {
+            0
+        };
+        query.atoms.coefficients.push(coefficient);
+    }
+    atom
+}
+
+fn add_exchange(inout query: Query, a: u64, b: u64) {
+    if a != b {
+        let eq = add_atom(inout query, EUF_ATOM, a, b, 0);
+        let forward = add_atom(inout query, INTEGER_ATOM, a, b, 0);
+        let reverse = add_atom(inout query, INTEGER_ATOM, b, a, 0);
+    }
+}
+
+fn mixed_query(
+    base: u64,
+    in reads: ChunkSeq[Read],
+    in aliases: ChunkSeq[u64],
+    in rows: ChunkSeq[Edge]
+) -> Option[Query] {
+    let columns = checked_add_u64(base, reads.len())?;
+    if reads.len() < 2
+        || reads.len() > MAX_MIXED_READS
+        || columns > MAX_MIXED_COLUMNS
+        || rows.len() > MAX_MIXED_ROWS
+    {
+        return Option::None;
+    }
+    let mut query = Query {
+        literals: ChunkSeq::new[u64](),
+        offsets: ChunkSeq::new[u64](),
+        kinds: ChunkSeq::new[u64](),
+        terms: Terms {
+            symbols: ChunkSeq::new[u64](),
+            offsets: ChunkSeq::new[u64](),
+            children: ChunkSeq::new[u64](),
+            atom_left: ChunkSeq::new[u64](),
+            atom_right: ChunkSeq::new[u64]()
+        },
+        atoms: Atoms {
+            columns: columns,
+            coefficients: ChunkSeq::new[i64](),
+            bounds: ChunkSeq::new[i64]()
+        },
+        term_columns: ChunkSeq::new[Option[u64]]()
+    };
+    query.offsets.push(0);
+    query.terms.offsets.push(0);
+    // Each DAG node is paired with the corresponding difference column.
+    // Scalar nodes are constants and each observed result is read_root(index).
+    for col in 0..base {
+        query.terms.symbols.push(col);
+        query.terms.offsets.push(0);
+        query.term_columns.push(Option::Some(col));
+    }
+    let mut col = base;
+    let mut indices = ChunkSeq::new[u64]();
+    for r in reads {
+        if r.word || r.index.column >= col || compare(in r.index.offset, in zero()) != 0 {
+            return Option::None;
+        }
+        let receiver = aliases.try_get(r.receiver).unwrap_or(r.receiver);
+        let symbol = checked_add_u64(base, receiver)?;
+        query.terms.symbols.push(symbol);
+        query.terms.children.push(r.index.column);
+        query.terms.offsets.push(query.terms.children.len());
+        query.term_columns.push(Option::Some(col));
+        indices.push(r.index.column);
+        col = wrapping_add(col, 1);
+    }
+    for row in rows {
+        if row.lhs >= columns || row.rhs >= columns {
+            return Option::None;
+        }
+        let bound = to_i64(in row.bound)?;
+        let atom = add_atom(inout query, INTEGER_ATOM, row.lhs, row.rhs, bound);
+        query.literals.push(wrapping_mul(wrapping_add(atom, 1), LITERAL_RADIX));
+        query.offsets.push(query.literals.len());
+    }
+    let mut exchange = false;
+    for a in base..columns {
+        for b in base..a {
+            if query.terms.symbols.try_get(a) == query.terms.symbols.try_get(b) {
+                let i = indices.try_get(wrapping_sub(a, base))?;
+                let j = indices.try_get(wrapping_sub(b, base))?;
+                add_exchange(inout query, i, j);
+                add_exchange(inout query, a, b);
+                exchange = true;
+            }
+        }
+    }
+    if exchange {
+        Option::Some(query)
+    } else {
+        Option::None
+    }
+}
+
+pub fn prove_mixed_reads(
+    origin: u64,
+    in reads: ChunkSeq[Read],
+    in aliases: ChunkSeq[u64],
+    in rows: ChunkSeq[Edge],
+    in vc: Slice[u8],
+    budget: u64,
+    inout receipts: Receipts
+) -> bool {
+    let query = match mixed_query(wrapping_add(origin, 1), in reads, in aliases, in rows) {
+        Option::Some(v) => v,
+        Option::None => return false,
+    };
+    let limits = MixedLimits {
+        links: MIXED_LINK_BUDGET,
+        lemmas: MIXED_LEMMA_LIMIT,
+        theory: budget,
+        search: budget,
+        arrangement_rounds: MIXED_ARRANGEMENT_ROUNDS
+    };
+    try_resolve_mixed(in query, in vc, limits, inout receipts) == PROVED
+}
+
 fn potential(in values: ChunkSeq[Int], column: u64) -> Int {
     match values.try_get(column) {
         Option::Some(v) => copy_int(in v),
