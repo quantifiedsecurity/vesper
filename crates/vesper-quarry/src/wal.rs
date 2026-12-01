@@ -19,10 +19,11 @@
 //! log ends at the first torn, mismatching or out-of-sequence frame.
 use crate::device::{Device, FileId};
 use crate::durable::{DbError, DbErrorKind};
+use crate::page::{CRC_TABLES, PAGE_SIZE};
 #[cfg(test)]
-use crate::page::crc32c_update;
-use crate::page::{crc32c, CRC_TABLES, PAGE_SIZE};
+use crate::page::{crc32c, crc32c_update};
 use std::mem::size_of;
+#[cfg(test)]
 use std::ops::Range;
 
 pub const HEADER_BYTES: u64 = 64;
@@ -30,11 +31,16 @@ pub const HEADER_BYTES: u64 = 64;
 const HEADER_SLOT: usize = 32;
 /// Header slots; generations alternate between them.
 const HEADER_SLOTS: u64 = 2;
+#[cfg(test)]
 const MAGIC: &[u8; 8] = b"QRYWAL01";
 // Header fields (see the module docs).
+#[cfg(test)]
 const HDR_MAGIC: Range<usize> = 0..8;
+#[cfg(test)]
 const HDR_SEQ: Range<usize> = 8..16;
+#[cfg(test)]
 const HDR_BASE_LSN: Range<usize> = 16..24;
+#[cfg(test)]
 const HDR_CRC: Range<usize> = 24..28;
 /// Words `decode_header` of the Vesper build fills: `seq` and `base_lsn`.
 const DECODED_HEADER_WORDS: usize = 2;
@@ -230,7 +236,18 @@ impl LogRecord {
             DECODE_TOO_LONG => return Err(corrupt("log byte string too long")),
             _ => return Err(corrupt("truncated log record")),
         }
-        let [tag, txn, prev, page, undo_next, slot, b1_off, b1_len, b2_off, b2_len] = meta;
+        let [
+            tag,
+            txn,
+            prev,
+            page,
+            undo_next,
+            slot,
+            b1_off,
+            b1_len,
+            b2_off,
+            b2_len,
+        ] = meta;
         let b1 = payload[b1_off as usize..(b1_off + b1_len) as usize].to_vec();
         match tag {
             TAG_PAGE_IMAGE => Ok(Self::PageImage { page, bytes: b1 }),
@@ -288,19 +305,12 @@ pub(crate) struct Scan {
 
 fn encode_header(seq: u64, base_lsn: u64) -> [u8; HEADER_SLOT] {
     let mut h = [0u8; HEADER_SLOT];
-    h[HDR_MAGIC].copy_from_slice(MAGIC);
-    h[HDR_SEQ].copy_from_slice(&seq.to_le_bytes());
-    h[HDR_BASE_LSN].copy_from_slice(&base_lsn.to_le_bytes());
-    let crc = crc32c(&h[..HDR_CRC.start]);
-    h[HDR_CRC].copy_from_slice(&crc.to_le_bytes());
+    crate::port::binding::wal_encode_header(seq, base_lsn, &CRC_TABLES, &mut h);
     h
 }
 fn decode_header(h: &[u8]) -> Option<(u64, u64)> {
     let mut out = [0u64; DECODED_HEADER_WORDS];
-    if crate::port::binding::wal_decode_header(h, &mut out) == 0 {
-        return None;
-    }
-    if crc32c(&h[..HDR_CRC.start]) != u32::from_le_bytes(h[HDR_CRC].try_into().ok()?) {
+    if crate::port::binding::wal_decode_header(h, &CRC_TABLES, &mut out) == 0 {
         return None;
     }
     Some((out[0], out[1]))
@@ -731,5 +741,101 @@ mod tests {
                 (w, g) => panic!("case {case}: {w:?} vs {g:?}"),
             }
         }
+    }
+
+    fn encode_header_reference(seq: u64, base_lsn: u64) -> [u8; HEADER_SLOT] {
+        let mut h = [0u8; HEADER_SLOT];
+        h[HDR_MAGIC].copy_from_slice(MAGIC);
+        h[HDR_SEQ].copy_from_slice(&seq.to_le_bytes());
+        h[HDR_BASE_LSN].copy_from_slice(&base_lsn.to_le_bytes());
+        let crc = crc32c(&h[..HDR_CRC.start]);
+        h[HDR_CRC].copy_from_slice(&crc.to_le_bytes());
+        h
+    }
+
+    fn decode_header_reference(h: &[u8]) -> Option<(u64, u64)> {
+        if h.len() != HEADER_SLOT
+            || &h[HDR_MAGIC] != MAGIC
+            || u32::from_le_bytes(h[28..32].try_into().ok()?) != 0
+        {
+            return None;
+        }
+        if crc32c(&h[..HDR_CRC.start]) != u32::from_le_bytes(h[HDR_CRC].try_into().ok()?) {
+            return None;
+        }
+        let seq = u64::from_le_bytes(h[HDR_SEQ].try_into().ok()?);
+        let base = u64::from_le_bytes(h[HDR_BASE_LSN].try_into().ok()?);
+        if seq == 0 || base == 0 {
+            return None;
+        }
+        Some((seq, base))
+    }
+
+    #[test]
+    fn vesper_wal_header_codec_matches_reference() {
+        let mut rng = Rng(0x7a10_c0de_cafe_beef);
+        for case in 0..CASES {
+            let seq = rng.next();
+            let base = rng.next();
+            let got = encode_header(seq, base);
+            let want = encode_header_reference(seq, base);
+            assert_eq!(got, want, "encode case {case}");
+            assert_eq!(
+                decode_header(&got),
+                decode_header_reference(&got),
+                "decode valid case {case}"
+            );
+
+            let mut bad = got;
+            let bit = rng.below((HEADER_SLOT * 8) as u64) as usize;
+            bad[bit / 8] ^= 1 << (bit % 8);
+            assert_eq!(
+                decode_header(&bad),
+                decode_header_reference(&bad),
+                "decode mutated case {case}"
+            );
+        }
+        assert_eq!(decode_header(&[]), None);
+        assert_eq!(decode_header(&[0u8; 31]), None);
+    }
+
+    #[test]
+    #[ignore = "ABBA benchmark"]
+    fn abba_wal_header_codec() {
+        const ITERS: usize = 5000;
+        const EPOCHS: usize = 15;
+        let time = |f: &dyn Fn()| {
+            let t = std::time::Instant::now();
+            for _ in 0..ITERS {
+                f();
+            }
+            t.elapsed().as_secs_f64()
+        };
+        let port = || {
+            let h = std::hint::black_box(encode_header(
+                std::hint::black_box(42),
+                std::hint::black_box(100),
+            ));
+            std::hint::black_box(decode_header(std::hint::black_box(&h)));
+        };
+        let rust = || {
+            let h = std::hint::black_box(encode_header_reference(
+                std::hint::black_box(42),
+                std::hint::black_box(100),
+            ));
+            std::hint::black_box(decode_header_reference(std::hint::black_box(&h)));
+        };
+        let mut ratios = Vec::new();
+        for _ in 0..EPOCHS {
+            let (a1, b1, b2, a2) = (time(&port), time(&rust), time(&rust), time(&port));
+            ratios.push((a1 + a2) / (b1 + b2));
+        }
+        ratios.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        println!(
+            "wal::header_codec port/rust median {:.3}x [{:.3}, {:.3}]",
+            ratios[EPOCHS / 2],
+            ratios[0],
+            ratios[EPOCHS - 1]
+        );
     }
 }
