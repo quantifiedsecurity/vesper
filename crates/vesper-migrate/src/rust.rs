@@ -1240,25 +1240,101 @@ impl Analyzer {
             };
             match &p.ty {
                 RTy::Raw { mutable, inner } => {
-                    let Some(note) = notes.get(&p.name) else {
-                        return Err(refuse((
-                            RefusalReason::RawPointerWithoutAnnotation,
-                            format!(
-                                "parameter `{}` is a raw pointer; add `/// vesper-migrate: {} in|inout [len <param>]`",
-                                p.name, p.name
+                    #[cfg(feature = "vesper-port")]
+                    let note = {
+                        let note_opt = notes.get(&p.name);
+                        let (has_note, note_writes, has_len, next_ok) = match note_opt {
+                            Some(n) => (
+                                true,
+                                n.access.writes(),
+                                n.len.is_some(),
+                                n.len.as_ref().is_some_and(|len| {
+                                    raw.get(index + 1).is_some_and(|nxt| {
+                                        &nxt.name == len && nxt.ty == RTy::Scalar(Scalar::Usize)
+                                    })
+                                }),
                             ),
-                        )));
+                            None => (false, false, false, false),
+                        };
+                        let pointee_kind = match &**inner {
+                            RTy::Scalar(_) => 0u8,
+                            RTy::Named(n) if self.structs.contains_key(n) => 1,
+                            _ => 2,
+                        };
+                        match crate::binding::migrate_rust_classify_raw_ptr(
+                            has_note,
+                            note_writes,
+                            *mutable,
+                            pointee_kind,
+                            has_len,
+                            next_ok,
+                        ) {
+                            0 | 1 => note_opt.expect("class 0/1 has note"),
+                            2 => {
+                                return Err(refuse((
+                                    RefusalReason::RawPointerWithoutAnnotation,
+                                    format!(
+                                        "parameter `{}` is a raw pointer; add `/// vesper-migrate: {} in|inout [len <param>]`",
+                                        p.name, p.name
+                                    ),
+                                )));
+                            }
+                            3 => {
+                                let n = note_opt.expect("class 3 has note");
+                                return Err(refuse((
+                                    RefusalReason::BadAnnotation,
+                                    format!(
+                                        "`{}` is `*const` but annotated {}",
+                                        p.name,
+                                        n.access.keyword()
+                                    ),
+                                )));
+                            }
+                            4 => {
+                                return Err(refuse((
+                                    RefusalReason::OpaquePointer,
+                                    format!(
+                                        "annotated raw pointer `{}` must point to a fixed-width integer or a crate struct",
+                                        p.name
+                                    ),
+                                )));
+                            }
+                            _ => {
+                                let n = note_opt.expect("class 5 has note");
+                                let len = n.len.as_deref().unwrap_or("");
+                                return Err(refuse((
+                                    RefusalReason::BadAnnotation,
+                                    format!(
+                                        "`len {len}` must name the `usize` parameter that immediately follows `{}`",
+                                        p.name
+                                    ),
+                                )));
+                            }
+                        }
                     };
-                    if note.access.writes() && !mutable {
-                        return Err(refuse((
-                            RefusalReason::BadAnnotation,
-                            format!(
-                                "`{}` is `*const` but annotated {}",
-                                p.name,
-                                note.access.keyword()
-                            ),
-                        )));
-                    }
+                    #[cfg(not(feature = "vesper-port"))]
+                    let note = {
+                        let Some(note) = notes.get(&p.name) else {
+                            return Err(refuse((
+                                RefusalReason::RawPointerWithoutAnnotation,
+                                format!(
+                                    "parameter `{}` is a raw pointer; add `/// vesper-migrate: {} in|inout [len <param>]`",
+                                    p.name, p.name
+                                ),
+                            )));
+                        };
+                        if note.access.writes() && !mutable {
+                            return Err(refuse((
+                                RefusalReason::BadAnnotation,
+                                format!(
+                                    "`{}` is `*const` but annotated {}",
+                                    p.name,
+                                    note.access.keyword()
+                                ),
+                            )));
+                        }
+                        note
+                    };
                     let mode = if note.access == PointerAccess::In {
                         Mode::In
                     } else {
@@ -1281,17 +1357,20 @@ impl Analyzer {
                     };
                     match &note.len {
                         Some(len) => {
-                            let next = raw.get(index + 1);
-                            if !next.is_some_and(|n| {
-                                &n.name == len && n.ty == RTy::Scalar(Scalar::Usize)
-                            }) {
-                                return Err(refuse((
-                                    RefusalReason::BadAnnotation,
-                                    format!(
-                                        "`len {len}` must name the `usize` parameter that immediately follows `{}`",
-                                        p.name
-                                    ),
-                                )));
+                            #[cfg(not(feature = "vesper-port"))]
+                            {
+                                let next = raw.get(index + 1);
+                                if !next.is_some_and(|n| {
+                                    &n.name == len && n.ty == RTy::Scalar(Scalar::Usize)
+                                }) {
+                                    return Err(refuse((
+                                        RefusalReason::BadAnnotation,
+                                        format!(
+                                            "`len {len}` must name the `usize` parameter that immediately follows `{}`",
+                                            p.name
+                                        ),
+                                    )));
+                                }
                             }
                             skip_len = Some(len.clone());
                             assumptions.push(format!(

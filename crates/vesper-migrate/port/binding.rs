@@ -50,6 +50,7 @@ unsafe extern "C" {
     fn vesper_migrate_migrate_render_vsys_preamble(schema: *mut u64, origin: *mut u64, library: *mut u64, target_triple: *mut u64, abi_name: *mut u64, out: *mut u64) -> i64;
     fn vesper_migrate_migrate_render_vsys_wire_struct(name: *mut u64, fields_buf: *mut u64, fields_starts: *mut u64, fields_lens: *mut u64, out: *mut u64) -> i64;
     fn vesper_migrate_migrate_render_wire_field(kind: i64, signed: i64, endian: i64, num: i64, name: *mut u64, out: *mut u64) -> i64;
+    fn vesper_migrate_migrate_rust_classify_raw_ptr(has_note: i64, note_writes: i64, mutable: i64, pointee_kind: i64, has_len: i64, next_matches_len_usize: i64) -> i64;
     fn vesper_migrate_migrate_rust_classify_ref_param(static_ref: i64, inner_kind: i64, is_known_struct: i64) -> i64;
     fn vesper_migrate_migrate_rust_classify_repr(buf: *mut u64, starts: *mut u64, lens: *mut u64) -> i64;
     fn vesper_migrate_migrate_rust_classify_sys_value(rty_kind: i64, enum_state: i64) -> i64;
@@ -407,6 +408,15 @@ pub fn migrate_render_wire_field(kind: u8, signed: bool, endian: u8, num: u64, n
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_slice(name, |view_name| vesper_port_abi::with_slice_mut(out, |view_out| unsafe { vesper_migrate_migrate_render_wire_field(kind as i64, signed as i64, endian as i64, num as i64, view_name, view_out) }));
     raw as u64
+}
+
+/// Calls `migrate_rust_classify_raw_ptr` of the Vesper library `migrate` (`vesper_migrate_migrate_rust_classify_raw_ptr`).
+pub fn migrate_rust_classify_raw_ptr(has_note: bool, note_writes: bool, mutable: bool, pointee_kind: u8, has_len: bool, next_matches_len_usize: bool) -> u8 {
+    // SAFETY: `vesper_migrate_migrate_rust_classify_raw_ptr` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_migrate_migrate_rust_classify_raw_ptr(has_note as i64, note_writes as i64, mutable as i64, pointee_kind as i64, has_len as i64, next_matches_len_usize as i64) };
+    raw as u8
 }
 
 /// Calls `migrate_rust_classify_ref_param` of the Vesper library `migrate` (`vesper_migrate_migrate_rust_classify_ref_param`).
