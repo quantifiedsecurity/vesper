@@ -10,6 +10,9 @@ const UNDERSCORE: u8 = 95;
 const DIGIT_ZERO: u8 = 48;
 const DIGIT_NINE: u8 = 57;
 pub const FORMAT_MAGIC: Str = "VSMP\x01";
+// Version 2 uses the same records for method blocks. All numbers are zero
+// and each pointer names a service and method in the textual source.
+pub const RPC_FORMAT_MAGIC: Str = "VSMP\x02";
 
 // Path and pointer spans index the validated map bytes supplied by the
 // caller; generated offsets index the corresponding generated source.
@@ -59,10 +62,12 @@ pub fn decode_map(
     max_map_bytes: u64,
     max_records: u64
 ) -> Option[DecodedMap] {
-    if bytes.len() > max_map_bytes
-        || bytes.len() < FORMAT_MAGIC.len()
-        || !bytes[0..FORMAT_MAGIC.len()].eq(in FORMAT_MAGIC.as_bytes())
-    {
+    if bytes.len() > max_map_bytes || bytes.len() < FORMAT_MAGIC.len() {
+        return Option::None;
+    }
+    let header = bytes[0..FORMAT_MAGIC.len()];
+    let rpc = header.eq(in RPC_FORMAT_MAGIC.as_bytes());
+    if !rpc && !header.eq(in FORMAT_MAGIC.as_bytes()) {
         return Option::None;
     }
     let mut pos = FORMAT_MAGIC.len();
@@ -119,8 +124,8 @@ pub fn decode_map(
             || len > wrapping_sub(generated_len, start)
             || line == 0
             || column == 0
-            || (index == 0 && number != 0)
-            || (index > 0 && !valid_proto_field_number(number))
+            || ((rpc || index == 0) && number != 0)
+            || (!rpc && index > 0 && !valid_proto_field_number(number))
             || pos > bytes.len()
             || pointer_len == 0
             || pointer_len > wrapping_sub(bytes.len(), pos)
@@ -129,12 +134,15 @@ pub fn decode_map(
         }
         let end = wrapping_add(start, len);
         let pointer_end = wrapping_add(pos, pointer_len);
-        if !valid_package(in bytes[pos..pointer_end]) {
+        let pointer = bytes[pos..pointer_end];
+        if !valid_package(in pointer) || (rpc && !has_separator(in pointer)) {
             return Option::None;
         }
-        for prior in entries.as_slice() {
-            if index > 0 && prior.field_number == number {
-                return Option::None;
+        if !rpc {
+            for prior in entries.as_slice() {
+                if index > 0 && prior.field_number == number {
+                    return Option::None;
+                }
             }
         }
         entries.push(MapEntry {
@@ -153,6 +161,15 @@ pub fn decode_map(
         return Option::None;
     }
     Option::Some(DecodedMap { path_start: path_start, path_end: path_end, entries: entries })
+}
+
+fn has_separator(in name: Slice[u8]) -> bool {
+    for byte in name {
+        if byte == POINTER_SEPARATOR {
+            return true;
+        }
+    }
+    false
 }
 
 pub fn valid_package(in name: Slice[u8]) -> bool {

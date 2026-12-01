@@ -1,7 +1,9 @@
 use self::proto_emit::{
     emit_with_origins, emit_mixed_with_origins, emit_framed_typed_codec,
-    emit_editions_mixed_origins, emit_planned_editions_codec, Origin
+    emit_editions_mixed_origins, emit_planned_editions_codec, Origin, origin, start_position
 };
+use self::proto_bytes::{ByteRange};
+use self::proto_rpc_emit::{GeneratedRpc, GeneratedRpcMethod};
 use self::proto_interop_repeated::{emit_codec_origins, normalized_source, PackingLayout};
 use self::proto_interop_u64::{emit_codec_origins as emit_u64_codec_origins};
 use self::proto_interop_fixed::{emit_codec_origins as emit_fixed_codec_origins};
@@ -18,7 +20,9 @@ pub use @vesper-codegen/protobuf-contract::{valid_guest_path};
 pub use @vesper-codegen/protobuf-contract::source_map::{
     MapEntry, DecodedMap, decode_map, find_generated
 };
-use @vesper-codegen/protobuf-contract::source_map::{FORMAT_MAGIC, POINTER_SEPARATOR, valid_package};
+use @vesper-codegen/protobuf-contract::source_map::{
+    FORMAT_MAGIC, RPC_FORMAT_MAGIC, POINTER_SEPARATOR, valid_package
+};
 
 pub struct MappedDeclaration {
     pub source: ChunkSeq[u8],
@@ -43,6 +47,104 @@ fn append(inout output: ChunkSeq[u8], in bytes: Slice[u8], limit: u64) -> bool {
 fn append_integer(inout output: ChunkSeq[u8], value: u64, limit: u64) -> bool {
     let bytes = write_varint(value);
     append(inout output, in bytes.as_slice(), limit)
+}
+
+fn append_map_header(
+    inout map: ChunkSeq[u8],
+    in magic: Str,
+    in guest_path: Slice[u8],
+    count: u64,
+    limit: u64
+) -> bool {
+    append(inout map, in magic.as_bytes(), limit)
+        && append_integer(inout map, guest_path.len(), limit)
+        && append(inout map, in guest_path, limit)
+        && append_integer(inout map, count, limit)
+}
+
+fn append_map_entry(
+    inout map: ChunkSeq[u8],
+    entry: Origin,
+    base: u64,
+    in pointer: Slice[u8],
+    limit: u64
+) -> bool {
+    append_integer(inout map, wrapping_add(base, entry.generated_start), limit)
+        && append_integer(
+            inout map,
+            wrapping_sub(entry.generated_end, entry.generated_start),
+            limit
+        )
+        && append_integer(inout map, entry.source_line, limit)
+        && append_integer(inout map, entry.source_byte_column, limit)
+        && append_integer(inout map, entry.field_number, limit)
+        && append_integer(inout map, pointer.len(), limit)
+        && append(inout map, in pointer, limit)
+}
+
+// VSMP/2 indexes each generated RPC method's complete API block by the
+// exact location of the method identifier in the textual service declaration.
+pub fn serialize_rpc_origins(
+    in schema: Slice[u8],
+    in guest_path: Slice[u8],
+    in ranges: Slice[ByteRange],
+    in generated: GeneratedRpc,
+    limit: u64
+) -> Option[ChunkSeq[u8]] {
+    if ranges.len() == 0
+        || ranges.len() != generated.methods.len()
+        || !valid_guest_path(in guest_path)
+    {
+        return Option::None;
+    }
+    let mut map = ChunkSeq::new[u8]();
+    if !append_map_header(inout map, in RPC_FORMAT_MAGIC, in guest_path, ranges.len(), limit) {
+        return Option::None;
+    }
+    let mut position = start_position();
+    let mut previous_source_end: u64 = 0;
+    let mut previous_generated_end: u64 = 0;
+    for index in 0..ranges.len() {
+        let range = ranges.try_get(index)?;
+        let method = generated.methods.try_get(index)?;
+        if range.start < previous_source_end
+            || range.start >= range.end
+            || range.end > schema.len()
+            || method.generated.start < previous_generated_end
+            || method.generated.start >= method.generated.end
+            || method.generated.end > generated.source.len()
+            || method.pointer.start >= method.pointer.end
+            || method.pointer.end > generated.pointers.len()
+        {
+            return Option::None;
+        }
+        let pointer = generated.pointers[method.pointer.start..method.pointer.end];
+        let name = schema[range.start..range.end];
+        if name.len() >= pointer.len() || !valid_package(in pointer) {
+            return Option::None;
+        }
+        let method_start = wrapping_sub(pointer.len(), name.len());
+        if pointer.try_get(wrapping_sub(method_start, 1)) != Option::Some(POINTER_SEPARATOR)
+            || !pointer[method_start..pointer.len()].eq(in name)
+        {
+            return Option::None;
+        }
+        let entry = origin(
+            in schema,
+            inout position,
+            range.start,
+            range.end,
+            method.generated.start,
+            method.generated.end,
+            0
+        );
+        if !append_map_entry(inout map, entry, 0, in pointer, limit) {
+            return Option::None;
+        }
+        previous_source_end = range.end;
+        previous_generated_end = method.generated.end;
+    }
+    Option::Some(map)
 }
 
 // VSMP version 1: magic, length-prefixed guest path, record count, then for
@@ -191,11 +293,7 @@ fn serialize_origins(
         Option::None => return Option::None
     };
     let mut map = ChunkSeq::new[u8]();
-    if !append(inout map, in FORMAT_MAGIC.as_bytes(), max_map_bytes)
-        || !append_integer(inout map, guest_path.len(), max_map_bytes)
-        || !append(inout map, in guest_path, max_map_bytes)
-        || !append_integer(inout map, origins.len(), max_map_bytes)
-    {
+    if !append_map_header(inout map, in FORMAT_MAGIC, in guest_path, origins.len(), max_map_bytes) {
         return Option::None;
     }
     for entry in origins {
@@ -229,18 +327,7 @@ fn serialize_origins(
                 return Option::None;
             }
         }
-        if !append_integer(inout map, wrapping_add(base, entry.generated_start), max_map_bytes)
-            || !append_integer(
-                inout map,
-                wrapping_sub(entry.generated_end, entry.generated_start),
-                max_map_bytes
-            )
-            || !append_integer(inout map, entry.source_line, max_map_bytes)
-            || !append_integer(inout map, entry.source_byte_column, max_map_bytes)
-            || !append_integer(inout map, entry.field_number, max_map_bytes)
-            || !append_integer(inout map, pointer.len(), max_map_bytes)
-            || !append(inout map, in pointer.as_slice(), max_map_bytes)
-        {
+        if !append_map_entry(inout map, entry, base, in pointer.as_slice(), max_map_bytes) {
             return Option::None;
         }
     }
@@ -643,6 +730,67 @@ pub fn matches_mapped_framed_codec(
 }
 
 test {
+    fn test_rpc_method_map_has_text_positions_and_limits() -> bool {
+        let schema = "rpc One\n  rpc Two";
+        let path = "/in/a.proto";
+        let mut ranges = ChunkSeq::new[ByteRange]();
+        ranges.push(ByteRange { start: 4, end: 7 });
+        ranges.push(ByteRange { start: 14, end: 17 });
+        let mut source = ChunkSeq::new[u8]();
+        source.extend(in "helpers\none\ntwo".as_bytes());
+        let mut pointers = ChunkSeq::new[u8]();
+        pointers.extend(in "a.X.Onea.Y.Two".as_bytes());
+        let mut methods = ChunkSeq::new[GeneratedRpcMethod]();
+        methods.push(GeneratedRpcMethod {
+            generated: ByteRange { start: 8, end: 12 },
+            pointer: ByteRange { start: 0, end: 7 }
+        });
+        methods.push(GeneratedRpcMethod {
+            generated: ByteRange { start: 12, end: 15 },
+            pointer: ByteRange { start: 7, end: 14 }
+        });
+        let generated = GeneratedRpc { source: source, pointers: pointers, methods: methods };
+        let sidecar = match serialize_rpc_origins(
+            in schema.as_bytes(),
+            in path.as_bytes(),
+            in ranges.as_slice(),
+            in generated,
+            64
+        ) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let map = match decode_map(in sidecar.as_slice(), generated.source.len(), 64, 2) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let first = match find_generated(in map, 8) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let second = match find_generated(in map, 12) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        first.source_line == 1
+            && first.source_byte_column == 5
+            && second.source_line == 2
+            && second.source_byte_column == 7
+            && sidecar[first.pointer_start..first.pointer_end].eq(in "a.X.One".as_bytes())
+            && sidecar[second.pointer_start..second.pointer_end].eq(in "a.Y.Two".as_bytes())
+            && find_generated(in map, 7) == Option::None
+            && find_generated(in map, 15) == Option::None
+            && decode_map(in sidecar.as_slice(), generated.source.len(), 64, 1) == Option::None
+            && serialize_rpc_origins(
+                in schema.as_bytes(),
+                in path.as_bytes(),
+                in ranges.as_slice(),
+                in generated,
+                wrapping_sub(sidecar.len(), 1)
+            )
+                == Option::None
+    }
+
     fn test_repeated_map_binding_rejects_changes() -> bool {
         let schema = "syntax = \"proto3\"; package acme; message M { repeated uint64 n = 1; }";
         let output = match emit_mapped_repeated_codec(

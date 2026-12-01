@@ -1,6 +1,6 @@
 use self::proto_lexer::{ProtoToken, ProtoTokenKind, tokenize};
 use self::proto_message::{parse_message, read_header, normalize_package_span};
-use self::proto_bytes::{write_field};
+use self::proto_bytes::{ByteRange, write_field};
 use self::proto_scalar_codec::{ScalarKind, append_scalar_field};
 use self::proto_descriptor_graph::{
     SET_FILE, FILE_PACKAGE, FILE_MESSAGE, FILE_SERVICE, SERVICE_NAME, SERVICE_METHOD, METHOD_NAME,
@@ -220,6 +220,7 @@ fn service(
     inout pos: u64,
     in package: Slice[u8],
     inout methods_left: u64,
+    inout methods: ChunkSeq[ByteRange],
     limit: u64
 ) -> Option[ChunkSeq[u8]] {
     pos = wrapping_add(pos, 1);
@@ -255,6 +256,7 @@ fn service(
         {
             return Option::None;
         }
+        methods.push(ByteRange { start: name.start, end: name.end });
     }
     Option::Some(output)
 }
@@ -267,6 +269,22 @@ pub fn rpc_source_descriptors(
     max_methods: u64,
     limit: u64
 ) -> Option[ChunkSeq[u8]] {
+    let parsed = rpc_source_with_origins(in source, max_fields, max_methods, limit)?;
+    Option::Some(parsed.descriptors)
+}
+
+pub struct RpcSource {
+    pub descriptors: ChunkSeq[u8],
+    // Ranges index the original text, in descriptor method order.
+    pub methods: ChunkSeq[ByteRange],
+}
+
+pub fn rpc_source_with_origins(
+    in source: Slice[u8],
+    max_fields: u64,
+    max_methods: u64,
+    limit: u64
+) -> Option[RpcSource] {
     if source.len() > limit {
         return Option::None;
     }
@@ -281,6 +299,7 @@ pub fn rpc_source_descriptors(
     let mut pos = header.start;
     let mut fields_left = max_fields;
     let mut methods_left = max_methods;
+    let mut methods = ChunkSeq::new[ByteRange]();
     while pos < tokens.len() {
         let (kind, contents) = if token_is(in source, in tokens, pos, in MESSAGE) {
             (
@@ -296,6 +315,7 @@ pub fn rpc_source_descriptors(
                     inout pos,
                     in package.as_slice(),
                     inout methods_left,
+                    inout methods,
                     limit
                 )?
             )
@@ -310,5 +330,5 @@ pub fn rpc_source_descriptors(
     if !append_field(inout output, SET_FILE, in file.as_slice(), limit) {
         return Option::None;
     }
-    Option::Some(output)
+    Option::Some(RpcSource { descriptors: output, methods: methods })
 }

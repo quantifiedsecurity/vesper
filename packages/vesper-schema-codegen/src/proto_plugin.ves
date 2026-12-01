@@ -1,15 +1,15 @@
 use self::proto_map::{
     emit_mapped_framed_codec, emit_mapped_repeated_codec, emit_mapped_u64_codec,
     emit_mapped_fixed_codec, emit_mapped_bytes_codec, emit_mapped_planned_codec,
-    emit_mapped_editions_enum_codec, MappedDeclaration
+    emit_mapped_editions_enum_codec, MappedDeclaration, serialize_rpc_origins
 };
 use self::proto_interop_repeated::{compile_repeated_layout, normalized_editions_source};
 use self::proto_message::{parse_message, Syntax};
 use self::proto_descriptor_graph::{DescriptorLimits, HARD_DEPTH};
-use self::proto_rpc_emit::{RpcEmitLimits, emit_descriptor_rpc};
-use self::proto_rpc_source::{rpc_source_descriptors};
+use self::proto_rpc_emit::{RpcEmitLimits, emit_descriptor_rpc, emit_rpc_with_origins};
+use self::proto_rpc_imports::{is_text_rpc_path};
+use self::proto_rpc_source::{RpcSource, rpc_source_with_origins};
 
-const PROTO_SOURCE_SUFFIX: Str = ".proto";
 const RPC_MAX_DESCRIPTOR_RECORD_FIELDS: u64 = 1024;
 const RPC_MAX_MESSAGES: u32 = 128;
 const RPC_MAX_SERVICES: u64 = 32;
@@ -41,24 +41,13 @@ pub struct CompileOutput {
     pub source_map: ChunkSeq[u8],
 }
 
-// Compile a closed service source or FileDescriptorSet in explicit-presence
-// mode. The current map format cannot represent origins for service methods.
-pub fn compile_rpc(
-    in schema: Slice[u8],
-    in guest_path: Slice[u8],
-    limits: CompileLimits
-) -> Result[CompileOutput, CompileError] {
-    if schema.len() > limits.max_schema_bytes
-        || !@vesper-codegen/protobuf-contract::valid_guest_path(in guest_path)
-    {
-        return Result::Err(CompileError::InvalidSchemaPathOrLimit);
-    }
+fn rpc_emit_limits(limits: CompileLimits) -> RpcEmitLimits {
     let source_limit = if limits.max_source_bytes < limits.max_total_output_bytes {
         limits.max_source_bytes
     } else {
         limits.max_total_output_bytes
     };
-    let rpc_limits = RpcEmitLimits {
+    RpcEmitLimits {
         descriptors: DescriptorLimits {
             max_bytes: limits.max_schema_bytes,
             max_fields_per_record: RPC_MAX_DESCRIPTOR_RECORD_FIELDS,
@@ -75,25 +64,70 @@ pub fn compile_rpc(
         max_methods: RPC_MAX_METHODS,
         max_path_bytes: limits.max_schema_bytes,
         max_output_bytes: source_limit,
-    };
-    let suffix = PROTO_SOURCE_SUFFIX.as_bytes();
-    let output = if guest_path.len() >= suffix.len()
-        && guest_path[wrapping_sub(guest_path.len(), suffix.len())..guest_path.len()].eq(in suffix)
+    }
+}
+
+pub fn lower_rpc_source(in schema: Slice[u8], limits: CompileLimits) -> Option[RpcSource] {
+    rpc_source_with_origins(in schema, limits.max_fields, RPC_MAX_METHODS, limits.max_schema_bytes)
+}
+
+// The caller supplies the complete descriptor set for the textual entry.
+// Method coordinates still index the entry's original input bytes.
+pub fn compile_resolved_rpc(
+    in schema: Slice[u8],
+    in guest_path: Slice[u8],
+    in parsed: RpcSource,
+    limits: CompileLimits
+) -> Result[CompileOutput, CompileError] {
+    if schema.len() > limits.max_schema_bytes
+        || !@vesper-codegen/protobuf-contract::valid_guest_path(in guest_path)
     {
-        let descriptors = match rpc_source_descriptors(
-            in schema,
-            limits.max_fields,
-            RPC_MAX_METHODS,
-            limits.max_schema_bytes
-        ) {
-            Option::Some(value) => value,
-            Option::None => return Result::Err(CompileError::InvalidSchemaPathOrLimit),
-        };
-        emit_descriptor_rpc(in descriptors.as_slice(), rpc_limits)
-    } else {
-        emit_descriptor_rpc(in schema, rpc_limits)
+        return Result::Err(CompileError::InvalidSchemaPathOrLimit);
+    }
+    let generated = match emit_rpc_with_origins(
+        in parsed.descriptors.as_slice(),
+        rpc_emit_limits(limits)
+    ) {
+        Option::Some(value) => value,
+        Option::None => return Result::Err(CompileError::InvalidSchemaPathOrLimit),
     };
-    match output {
+    let map = match serialize_rpc_origins(
+        in schema,
+        in guest_path,
+        in parsed.methods.as_slice(),
+        in generated,
+        limits.max_map_bytes
+    ) {
+        Option::Some(value) => value,
+        Option::None => return Result::Err(CompileError::ProtobufOutputLimit),
+    };
+    bounded_output(
+        sink MappedDeclaration { source: generated.source, map: map },
+        limits.max_total_output_bytes
+    )
+}
+
+// Compile a closed service source or FileDescriptorSet in explicit-presence
+// mode. Text inputs retain method origins. Binary descriptors do not
+// provide verified textual coordinates for the supplied guest path.
+pub fn compile_rpc(
+    in schema: Slice[u8],
+    in guest_path: Slice[u8],
+    limits: CompileLimits
+) -> Result[CompileOutput, CompileError] {
+    if schema.len() > limits.max_schema_bytes
+        || !@vesper-codegen/protobuf-contract::valid_guest_path(in guest_path)
+    {
+        return Result::Err(CompileError::InvalidSchemaPathOrLimit);
+    }
+    if is_text_rpc_path(in guest_path) {
+        return match lower_rpc_source(in schema, limits) {
+            Option::Some(parsed) =>
+                compile_resolved_rpc(in schema, in guest_path, in parsed, limits),
+            Option::None => Result::Err(CompileError::InvalidSchemaPathOrLimit),
+        };
+    }
+    match emit_descriptor_rpc(in schema, rpc_emit_limits(limits)) {
         Option::Some(source) =>
             Result::Ok(CompileOutput { source: source, source_map: ChunkSeq::new[u8]() }),
         Option::None => Result::Err(CompileError::InvalidSchemaPathOrLimit),

@@ -1,5 +1,9 @@
 use @vesper-codegen/core::proto_plugin::{
-    CompileLimits, CompileOutput, SOURCE_OUTPUT_PATH, MAP_OUTPUT_PATH
+    CompileLimits, CompileOutput, SOURCE_OUTPUT_PATH, MAP_OUTPUT_PATH, lower_rpc_source,
+    compile_resolved_rpc
+};
+use @vesper-codegen/core::proto_rpc_imports::{
+    is_text_rpc_path, read_rpc_imports, resolve_rpc_import
 };
 use @vesper-codegen/manifest::plan::{Span};
 use @vesper-codegen/manifest::protobuf_invocation::{decode_protobuf_args};
@@ -11,6 +15,7 @@ const OUTPUT_PREFIX: Str = "/out/";
 const OWNER_READ_WRITE_MODE: u32 = 384;
 const LOOM_SOURCE_OUTPUT_LIMIT: u64 = 1048576;
 const LOOM_MAP_OUTPUT_LIMIT: u64 = 65536;
+const MAX_RPC_IMPORTS: u64 = 32;
 const LOOM_SUCCESS: u32 = 0;
 const LOOM_FAILURE: u32 = 1;
 
@@ -101,6 +106,72 @@ fn write_outputs(in output: CompileOutput) -> bool eff [Ffi[StdFs]] {
     wrote_map
 }
 
+fn read_schema(
+    in path: Slice[u8],
+    max_bytes: u64
+) -> Result[ChunkSeq[u8], GuestError] eff [Ffi[StdFs]] {
+    let cap = wrapping_add(max_bytes, 1);
+    let read_limit = if cap == 0 { max_bytes } else { cap };
+    let opened = match handle Fail[IoError] in {
+        Option::Some(read_nofollow_limit(in path, read_limit))
+    } with {
+        return value => value,
+        raise(_error, _resume) => Option::None,
+    }
+    {
+        Option::Some(value) => value,
+        Option::None => return Result::Err(GuestError::InputReadFailed),
+    };
+    if !opened.id.regular || opened.id.size > max_bytes || opened.bytes.len() != opened.id.size {
+        return Result::Err(GuestError::InvalidInput);
+    }
+    Result::Ok(opened.bytes)
+}
+
+fn compile_text_rpc(
+    in root: Slice[u8],
+    in path: Slice[u8],
+    limits: CompileLimits
+) -> Result[CompileOutput, GuestError] eff [Ffi[StdFs]] {
+    let imports = match read_rpc_imports(in root, limits.max_schema_bytes, MAX_RPC_IMPORTS) {
+        Option::Some(value) => value,
+        Option::None => return Result::Err(GuestError::InvalidInput),
+    };
+    let mut parsed = match lower_rpc_source(in imports.source.as_slice(), limits) {
+        Option::Some(value) => value,
+        Option::None => return Result::Err(GuestError::GuestCompileFailed),
+    };
+    let mut source_bytes_left = wrapping_sub(limits.max_schema_bytes, root.len());
+    // A FileDescriptorSet is a sequence of length-delimited file records.
+    // Append directly in canonical path order, after keeping the root first.
+    for range in imports.paths.as_slice() {
+        let import_path = match resolve_rpc_import(in path, in root[range.start..range.end]) {
+            Option::Some(value) => value,
+            Option::None => return Result::Err(GuestError::InvalidInput),
+        };
+        let source = read_schema(in import_path.as_slice(), source_bytes_left)?;
+        source_bytes_left = wrapping_sub(source_bytes_left, source.len());
+        let dependency = match read_rpc_imports(in source.as_slice(), source.len(), 0) {
+            Option::Some(value) if !value.has_service => value,
+            _ => return Result::Err(GuestError::InvalidInput),
+        };
+        let file = match lower_rpc_source(in dependency.source.as_slice(), limits) {
+            Option::Some(value) => value,
+            Option::None => return Result::Err(GuestError::GuestCompileFailed),
+        };
+        if file.descriptors.len()
+            > wrapping_sub(limits.max_schema_bytes, parsed.descriptors.len())
+        {
+            return Result::Err(GuestError::InvalidInput);
+        }
+        parsed.descriptors.extend(in file.descriptors.as_slice());
+    }
+    match compile_resolved_rpc(in root, in path, in parsed, limits) {
+        Result::Ok(value) => Result::Ok(value),
+        Result::Err(_) => Result::Err(GuestError::GuestCompileFailed),
+    }
+}
+
 // Run the lifted guest arguments inside Loom's filesystem view. Inputs come
 // from read-only snapshots under /in; only the two module artifacts use /out.
 pub fn run(
@@ -113,43 +184,26 @@ pub fn run(
         Option::Some(value) => value,
         Option::None => return Result::Err(GuestError::InvalidInvocation),
     };
-    let cap = wrapping_add(limits.max_schema_bytes, 1);
-    let read_limit = if cap == 0 {
+    let source = read_schema(
+        in text[request.source.start..request.source.end],
         limits.max_schema_bytes
-    } else {
-        cap
-    };
-    let opened = match handle Fail[IoError] in {
-        Option::Some(read_nofollow_limit(
+    )?;
+    let output = if request.emit_rpc
+        && is_text_rpc_path(in text[request.source.start..request.source.end])
+    {
+        compile_text_rpc(
+            in source.as_slice(),
             in text[request.source.start..request.source.end],
-            read_limit
-        ))
-    } with {
-        return value => value,
-        raise(_error, _resume) => Option::None,
-    }
-    {
-        Option::Some(value) => value,
-        Option::None => return Result::Err(GuestError::InputReadFailed),
-    };
-    if !opened.id.regular
-        || opened.id.size > limits.max_schema_bytes
-        || opened.bytes.len() != opened.id.size
-    {
-        return Result::Err(GuestError::InvalidInput);
-    }
-    let output = match compile_protobuf_arguments(
-        in entry,
-        in text,
-        in args,
-        in opened.bytes.as_slice(),
-        limits
-    ) {
-        Result::Ok(value) => value,
-        Result::Err(PlanCompileError::InvalidPlan) =>
-            return Result::Err(GuestError::InvalidInvocation),
-        Result::Err(PlanCompileError::CompileFailed) =>
-            return Result::Err(GuestError::GuestCompileFailed),
+            limits
+        )?
+    } else {
+        match compile_protobuf_arguments(in entry, in text, in args, in source.as_slice(), limits) {
+            Result::Ok(value) => value,
+            Result::Err(PlanCompileError::InvalidPlan) =>
+                return Result::Err(GuestError::InvalidInvocation),
+            Result::Err(PlanCompileError::CompileFailed) =>
+                return Result::Err(GuestError::GuestCompileFailed),
+        }
     };
     if !write_outputs(in output) {
         return Result::Err(GuestError::OutputWriteFailed);

@@ -1,0 +1,245 @@
+use self::proto_bytes::{ByteRange};
+use self::proto_lexer::{ProtoToken, ProtoTokenKind, tokenize};
+use @vesper-codegen/protobuf-contract::{valid_guest_path};
+
+const PROTO_SUFFIX: Str = ".proto";
+const IMPORT: Str = "import";
+const SERVICE: Str = "service";
+const SYNTAX: Str = "syntax";
+const EDITION: Str = "edition";
+const OPEN_BODY: Str = "{";
+const CLOSE_BODY: Str = "}";
+const SEMICOLON: Str = ";";
+
+enum PathByte: _ {
+    Hyphen = 45,
+    Dot = 46,
+    Slash = 47,
+    Zero = 48,
+    Nine = 57,
+    UpperA = 65,
+    UpperZ = 90,
+    Underscore = 95,
+    LowerA = 97,
+    LowerZ = 122,
+}
+
+enum Whitespace: _ {
+    Newline = 10,
+    Return = 13,
+    Space = 32,
+}
+
+pub struct RpcImports {
+    // The same bytes as the original source, with imports blanked out.
+    pub source: ChunkSeq[u8],
+    // Quoted path interiors index the original source, ordered by path.
+    pub paths: ChunkSeq[ByteRange],
+    pub has_service: bool,
+}
+
+pub fn is_text_rpc_path(in path: Slice[u8]) -> bool {
+    let suffix = PROTO_SUFFIX.as_bytes();
+    path.len() >= suffix.len()
+        && path[wrapping_sub(path.len(), suffix.len())..path.len()].eq(in suffix)
+}
+
+fn path_character(byte: u8) -> bool {
+    (byte >= PathByte::UpperA && byte <= PathByte::UpperZ)
+        || (byte >= PathByte::LowerA && byte <= PathByte::LowerZ)
+        || (byte >= PathByte::Zero && byte <= PathByte::Nine)
+        || byte == PathByte::Slash
+        || byte == PathByte::Dot
+        || byte == PathByte::Hyphen
+        || byte == PathByte::Underscore
+}
+
+// The entry file's directory is the include root for this closed build.
+// Imports are canonical paths relative to that root, with no search fallback.
+pub fn resolve_rpc_import(in entry: Slice[u8], in relative: Slice[u8]) -> Option[ChunkSeq[u8]] {
+    if !valid_guest_path(in entry) || !is_text_rpc_path(in relative) {
+        return Option::None;
+    }
+    for byte in relative {
+        if !path_character(byte) {
+            return Option::None;
+        }
+    }
+    let mut directory_end: u64 = 0;
+    for index in 0..entry.len() {
+        if entry.try_get(index) == Option::Some(PathByte::Slash) {
+            directory_end = wrapping_add(index, 1);
+        }
+    }
+    let mut path = ChunkSeq::new[u8]();
+    path.extend(in entry[0..directory_end]);
+    path.extend(in relative);
+    if !valid_guest_path(in path.as_slice()) || path.as_slice().eq(in entry) {
+        return Option::None;
+    }
+    Option::Some(path)
+}
+
+fn before(in left: Slice[u8], in right: Slice[u8]) -> bool {
+    let mut index: u64 = 0;
+    for byte in left {
+        match right.try_get(index) {
+            Option::Some(other) if byte != other => return byte < other,
+            Option::Some(_) => (),
+            Option::None => return false,
+        };
+        index = wrapping_add(index, 1);
+    }
+    left.len() < right.len()
+}
+
+fn insert_path(in source: Slice[u8], inout paths: ChunkSeq[ByteRange], path: ByteRange) -> bool {
+    let mut index = paths.len();
+    paths.push(path);
+    while index > 0 {
+        let prior = wrapping_sub(index, 1);
+        let item = match paths.try_get(prior) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        if source[path.start..path.end].eq(in source[item.start..item.end]) {
+            return false;
+        }
+        if !before(in source[path.start..path.end], in source[item.start..item.end]) {
+            break;
+        }
+        if !paths.try_set(index, item) || !paths.try_set(prior, path) {
+            return false;
+        }
+        index = prior;
+    }
+    true
+}
+
+fn is_token(in source: Slice[u8], token: ProtoToken, in text: Str) -> bool {
+    source[token.start..token.end].eq(in text.as_bytes())
+}
+
+// Recognize only ordinary top-level imports. Preserve original byte offsets
+// and line breaks so the root's method provenance can still use its text.
+pub fn read_rpc_imports(
+    in source: Slice[u8],
+    max_bytes: u64,
+    max_imports: u64
+) -> Option[RpcImports] {
+    if source.len() > max_bytes {
+        return Option::None;
+    }
+    let tokens = tokenize(in source)?;
+    let mut stripped = ChunkSeq::new[u8]();
+    let mut paths = ChunkSeq::new[ByteRange]();
+    let mut copied: u64 = 0;
+    let mut index: u64 = 0;
+    let mut depth: u64 = 0;
+    let mut declaration_start = true;
+    let mut has_service = false;
+    while index < tokens.len() {
+        let token = tokens.try_get(index)?;
+        if index != 0
+            && declaration_start
+            && (is_token(in source, token, in SYNTAX) || is_token(in source, token, in EDITION))
+        {
+            return Option::None;
+        }
+        index = wrapping_add(index, 1);
+        if declaration_start && is_token(in source, token, in IMPORT) {
+            let path = tokens.try_get(index)?;
+            let end = tokens.try_get(wrapping_add(index, 1))?;
+            if paths.len() >= max_imports
+                || path.kind != ProtoTokenKind::StringLiteral
+                || !source[end.start..end.end].eq(in SEMICOLON.as_bytes())
+            {
+                return Option::None;
+            }
+            let range = ByteRange {
+                start: wrapping_add(path.start, 1),
+                end: wrapping_sub(path.end, 1)
+            };
+            if range.start >= range.end || !insert_path(in source, inout paths, range) {
+                return Option::None;
+            }
+            stripped.extend(in source[copied..token.start]);
+            for byte in source[token.start..end.end] {
+                stripped.push(
+                    if byte == Whitespace::Newline || byte == Whitespace::Return {
+                        byte
+                    } else {
+                        Whitespace::Space
+                    }
+                );
+            }
+            copied = end.end;
+            index = wrapping_add(index, 2);
+            continue;
+        }
+        if declaration_start && is_token(in source, token, in SERVICE) {
+            has_service = true;
+        }
+        declaration_start = false;
+        if is_token(in source, token, in OPEN_BODY) {
+            depth = wrapping_add(depth, 1);
+        } else if is_token(in source, token, in CLOSE_BODY) {
+            if depth == 0 {
+                return Option::None;
+            }
+            depth = wrapping_sub(depth, 1);
+            declaration_start = depth == 0;
+        } else if depth == 0 && is_token(in source, token, in SEMICOLON) {
+            declaration_start = true;
+        }
+    }
+    if depth != 0 {
+        return Option::None;
+    }
+    stripped.extend(in source[copied..source.len()]);
+    Option::Some(RpcImports { source: stripped, paths: paths, has_service: has_service })
+}
+
+test {
+    fn import_is(in source: Slice[u8], range: ByteRange, in path: Str) -> bool {
+        source[range.start..range.end].eq(in path.as_bytes())
+    }
+
+    fn test_rpc_imports_sort_paths_and_preserve_source_offsets() -> bool {
+        let source = "syntax = \"proto3\";\nimport \"z.proto\";\nimport\n  'nested/a.proto';\npackage example;\nservice Api {}";
+        let imports = match read_rpc_imports(in source.as_bytes(), 256, 2) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let (first, second) = match (imports.paths.try_get(0), imports.paths.try_get(1)) {
+            (Option::Some(first), Option::Some(second)) => (first, second),
+            _ => return false,
+        };
+        let expected = "syntax = \"proto3\";\n                 \n      \n                   \npackage example;\nservice Api {}";
+        imports.has_service
+            && imports.source.as_slice().eq(in expected.as_bytes())
+            && import_is(in source.as_bytes(), first, in "nested/a.proto")
+            && import_is(in source.as_bytes(), second, in "z.proto")
+            && read_rpc_imports(in source.as_bytes(), 256, 1) == Option::None
+    }
+
+    fn test_rpc_imports_reject_invalid_directives_and_paths() -> bool {
+        let duplicate = "import \"m.proto\"; import 'm.proto';";
+        let public = "import public \"m.proto\";";
+        let weak = "import weak \"m.proto\";";
+        let entry = "/in/proto/service/api.proto";
+        let found = match resolve_rpc_import(in entry.as_bytes(), in "types/m.proto".as_bytes()) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        found.as_slice().eq(in "/in/proto/service/types/m.proto".as_bytes())
+            && read_rpc_imports(in duplicate.as_bytes(), 128, 2) == Option::None
+            && read_rpc_imports(in public.as_bytes(), 128, 2) == Option::None
+            && read_rpc_imports(in weak.as_bytes(), 128, 2) == Option::None
+            && resolve_rpc_import(in entry.as_bytes(), in "api.proto".as_bytes()) == Option::None
+            && resolve_rpc_import(in entry.as_bytes(), in "../m.proto".as_bytes()) == Option::None
+            && resolve_rpc_import(in entry.as_bytes(), in "/m.proto".as_bytes()) == Option::None
+            && resolve_rpc_import(in entry.as_bytes(), in "./m.proto".as_bytes()) == Option::None
+            && resolve_rpc_import(in entry.as_bytes(), in "x\\m.proto".as_bytes()) == Option::None
+    }
+}
