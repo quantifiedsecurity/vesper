@@ -14,12 +14,23 @@ use chacha20poly1305::ChaCha20Poly1305;
 use zeroize::Zeroize;
 
 use super::check_pn;
+use crate::protect::{CHACHA20_KEY_LEN, HP_MASK_LEN, MAX_PN_LEN};
+pub use crate::protect::{KEY_PHASE_BIT, LONG_HEADER_BIT};
 use crate::{Cipher, CryptoError, IV_LEN, SAMPLE_LEN, TAG_LEN};
 
-/// First-byte bit that marks a long header (RFC 9000 §17.2).
-pub const LONG_HEADER_BIT: u8 = 0x80;
-/// Short-header key-phase bit (RFC 9000 §17.3.1), protected by HP.
-pub const KEY_PHASE_BIT: u8 = 0x04;
+/// First-byte bits that hold the encoded packet-number length minus one
+/// (RFC 9000 §17.2, §17.3.1).
+pub(crate) const PN_LEN_MASK: u8 = 0x03;
+/// First-byte bits header protection covers in a long header: the
+/// reserved bits and the packet-number length (RFC 9001 §5.4.1).
+const LONG_HEADER_PROTECTED_BITS: u8 = 0x0f;
+/// First-byte bits header protection covers in a short header: the
+/// reserved bits, the key phase and the packet-number length.
+const SHORT_HEADER_PROTECTED_BITS: u8 = 0x1f;
+/// RFC 9001 §5.4.4: the first sample bytes are the ChaCha20 block counter
+/// (little endian); the rest are its nonce.
+const CHACHA_HP_COUNTER_LEN: usize = 4;
+const CHACHA_HP_NONCE_LEN: usize = SAMPLE_LEN - CHACHA_HP_COUNTER_LEN;
 
 fn checked_end(start: usize, len: usize, available: usize) -> Result<usize, CryptoError> {
     let needed = start.checked_add(len).ok_or(CryptoError::BufferTooShort {
@@ -78,7 +89,10 @@ impl PacketKey {
     /// the IV length in network byte order.
     pub fn nonce(&self, pn: u64) -> [u8; IV_LEN] {
         let mut nonce = self.iv;
-        for (n, p) in nonce[IV_LEN - 8..].iter_mut().zip(pn.to_be_bytes()) {
+        for (n, p) in nonce[IV_LEN - size_of::<u64>()..]
+            .iter_mut()
+            .zip(pn.to_be_bytes())
+        {
             *n ^= p;
         }
         nonce
@@ -148,7 +162,7 @@ impl PacketKey {
 enum Hp {
     Aes128(Aes128),
     Aes256(Aes256),
-    ChaCha([u8; 32]),
+    ChaCha([u8; CHACHA20_KEY_LEN]),
 }
 
 /// A header-protection key (RFC 9001 §5.4). Not changed by key updates.
@@ -178,7 +192,7 @@ pub struct Unprotected {
     pub truncated_pn: u64,
     /// The unprotected first byte.
     pub first_byte: u8,
-    mask: [u8; 5],
+    mask: [u8; HP_MASK_LEN],
 }
 
 impl Unprotected {
@@ -194,7 +208,7 @@ impl Unprotected {
 
     /// Whether `full_pn`'s low `pn_len` bytes equal the truncated value.
     pub fn encodes(&self, full_pn: u64) -> bool {
-        let bits = 8 * self.pn_len as u32;
+        let bits = u8::BITS * self.pn_len as u32;
         full_pn & ((1u64 << bits) - 1) == self.truncated_pn
     }
 
@@ -207,13 +221,13 @@ impl Unprotected {
 
 fn first_byte_mask(first: u8) -> u8 {
     if first & LONG_HEADER_BIT != 0 {
-        0x0f
+        LONG_HEADER_PROTECTED_BITS
     } else {
-        0x1f
+        SHORT_HEADER_PROTECTED_BITS
     }
 }
 
-fn apply_mask(buf: &mut [u8], pn_offset: usize, pn_len: usize, mask: &[u8; 5]) {
+fn apply_mask(buf: &mut [u8], pn_offset: usize, pn_len: usize, mask: &[u8; HP_MASK_LEN]) {
     buf[0] ^= mask[0] & first_byte_mask(buf[0]);
     for (b, m) in buf[pn_offset..pn_offset + pn_len]
         .iter_mut()
@@ -229,7 +243,7 @@ fn sample_range(len: usize, pn_offset: usize) -> Result<(usize, usize), CryptoEr
         return Err(CryptoError::InvalidPacketNumberOffset);
     }
     let start = pn_offset
-        .checked_add(4)
+        .checked_add(MAX_PN_LEN)
         .ok_or(CryptoError::SampleOutOfBounds {
             sample_end: usize::MAX,
             packet_len: len,
@@ -260,24 +274,28 @@ impl HeaderKey {
     }
 
     /// The 5-byte mask for a 16-byte sample.
-    pub fn mask(&self, sample: &[u8; SAMPLE_LEN]) -> [u8; 5] {
-        let mut out = [0u8; 5];
+    pub fn mask(&self, sample: &[u8; SAMPLE_LEN]) -> [u8; HP_MASK_LEN] {
+        let mut out = [0u8; HP_MASK_LEN];
         match &self.hp {
             Hp::Aes128(k) => {
                 let mut block = (*sample).into();
                 k.encrypt_block(&mut block);
-                out.copy_from_slice(&block[..5]);
+                out.copy_from_slice(&block[..HP_MASK_LEN]);
             }
             Hp::Aes256(k) => {
                 let mut block = (*sample).into();
                 k.encrypt_block(&mut block);
-                out.copy_from_slice(&block[..5]);
+                out.copy_from_slice(&block[..HP_MASK_LEN]);
             }
             Hp::ChaCha(k) => {
                 // RFC 9001 §5.4.4: counter = sample[0..4] (little endian),
                 // nonce = sample[4..16]; mask = ChaCha20 keystream bytes 0..5.
-                let counter = u32::from_le_bytes(sample[..4].try_into().expect("4 bytes"));
-                let nonce: [u8; 12] = sample[4..].try_into().expect("12 bytes");
+                let counter = u32::from_le_bytes(
+                    sample[..CHACHA_HP_COUNTER_LEN].try_into().expect("4 bytes"),
+                );
+                let nonce: [u8; CHACHA_HP_NONCE_LEN] = sample[CHACHA_HP_COUNTER_LEN..]
+                    .try_into()
+                    .expect("12 bytes");
                 // The block core is used directly because the buffered
                 // `ChaCha20` wrapper refuses any output at counter 2^32 - 1
                 // (it panics), and that sample is attacker-chosen. One block
@@ -286,7 +304,7 @@ impl HeaderKey {
                 core.set_block_pos(counter);
                 let mut block = Default::default();
                 core.write_keystream_block(&mut block);
-                out.copy_from_slice(&block[..5]);
+                out.copy_from_slice(&block[..HP_MASK_LEN]);
                 block.as_mut_slice().zeroize();
             }
         }
@@ -298,7 +316,7 @@ impl HeaderKey {
     /// sample bounds before writing.
     pub fn apply(&self, buf: &mut [u8], pn_offset: usize) -> Result<(), CryptoError> {
         let (start, end) = sample_range(buf.len(), pn_offset)?;
-        let pn_len = usize::from(buf[0] & 0x03) + 1;
+        let pn_len = usize::from(buf[0] & PN_LEN_MASK) + 1;
         let sample: &[u8; SAMPLE_LEN] = buf[start..end].try_into().expect("sample length");
         let mask = self.mask(sample);
         apply_mask(buf, pn_offset, pn_len, &mask);
@@ -313,12 +331,12 @@ impl HeaderKey {
         let sample: &[u8; SAMPLE_LEN] = buf[start..end].try_into().expect("sample length");
         let mask = self.mask(sample);
         let first_byte = buf[0] ^ (mask[0] & first_byte_mask(buf[0]));
-        let pn_len = usize::from(first_byte & 0x03) + 1;
-        // pn_offset + 4 <= start < buf.len(), so the pn field is in bounds.
+        let pn_len = usize::from(first_byte & PN_LEN_MASK) + 1;
+        // pn_offset + MAX_PN_LEN <= start < buf.len(), so the pn field is in bounds.
         apply_mask(buf, pn_offset, pn_len, &mask);
         let truncated_pn = buf[pn_offset..pn_offset + pn_len]
             .iter()
-            .fold(0u64, |acc, b| (acc << 8) | u64::from(*b));
+            .fold(0u64, |acc, b| (acc << u8::BITS) | u64::from(*b));
         Ok(Unprotected {
             pn_offset,
             pn_len,
@@ -335,5 +353,5 @@ pub fn truncated_matches(buf: &[u8], pn_offset: usize, pn_len: usize, pn: u64) -
         return false;
     };
     let be = pn.to_be_bytes();
-    field == &be[8 - pn_len..]
+    field == &be[be.len() - pn_len..]
 }

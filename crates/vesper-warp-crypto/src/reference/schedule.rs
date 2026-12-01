@@ -6,26 +6,29 @@ use sha2::{Sha256, Sha384};
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use super::protect::{HeaderKey, PacketKey};
+use crate::schedule::{INITIAL_SECRET_LEN, MAX_KEY_LEN, MAX_SECRET_LEN};
 use crate::{Cipher, CryptoError, IV_LEN, MAX_CID_LEN};
 
-/// QUIC v1 Initial salt (RFC 9001 §5.2).
-pub const INITIAL_SALT_V1: [u8; 20] = [
-    0x38, 0x76, 0x2c, 0xf7, 0xf5, 0x59, 0x34, 0xb3, 0x4d, 0x17, 0x9a, 0xe6, 0xa4, 0xc8, 0x0c, 0xad,
-    0xcc, 0xbb, 0x7f, 0x0a,
-];
-
-const MAX_SECRET_LEN: usize = 48;
-const MAX_KEY_LEN: usize = 32;
-
 pub use crate::Side;
+pub use crate::schedule::INITIAL_SALT_V1;
+
+/// The prefix of every TLS 1.3 HKDF label (RFC 8446 §7.1).
+const TLS13_LABEL_PREFIX: &[u8] = b"tls13 ";
 
 /// TLS 1.3 HKDF-Expand-Label with an empty context (RFC 8446 §7.1), built
 /// without allocation. `out.len()` must fit in a `u16` and `label` (with the
 /// `"tls13 "` prefix) in a `u8`; both hold for every label used here.
 fn expand_label(cipher: Cipher, secret: &[u8], label: &[u8], out: &mut [u8]) {
     let len = u16::try_from(out.len()).expect("internal output length fits u16");
-    let label_len = u8::try_from(6 + label.len()).expect("internal label fits u8");
-    let info: [&[u8]; 5] = [&len.to_be_bytes(), &[label_len], b"tls13 ", label, &[0]];
+    let label_len =
+        u8::try_from(TLS13_LABEL_PREFIX.len() + label.len()).expect("internal label fits u8");
+    let info: [&[u8]; 5] = [
+        &len.to_be_bytes(),
+        &[label_len],
+        TLS13_LABEL_PREFIX,
+        label,
+        &[0],
+    ];
     // The secret is used as the PRK; its length always equals the hash
     // output length (checked by `TrafficSecret::new`), and every requested
     // output is far below 255 * HashLen, so neither call can fail.
@@ -175,14 +178,24 @@ impl InitialSecrets {
             cipher: c,
             bytes: [0; MAX_SECRET_LEN],
         };
-        expand_label(c, &prk, b"client in", &mut client.bytes[..32]);
-        expand_label(c, &prk, b"server in", &mut server.bytes[..32]);
+        expand_label(
+            c,
+            &prk,
+            b"client in",
+            &mut client.bytes[..INITIAL_SECRET_LEN],
+        );
+        expand_label(
+            c,
+            &prk,
+            b"server in",
+            &mut server.bytes[..INITIAL_SECRET_LEN],
+        );
         prk.as_mut_slice().zeroize();
         Ok(Self { client, server })
     }
 
     /// The common `initial_secret` (HKDF-Extract output), for test vectors.
-    pub fn initial_secret_v1(client_dcid: &[u8]) -> Result<[u8; 32], CryptoError> {
+    pub fn initial_secret_v1(client_dcid: &[u8]) -> Result<[u8; INITIAL_SECRET_LEN], CryptoError> {
         if client_dcid.len() > MAX_CID_LEN {
             return Err(CryptoError::ConnectionIdTooLong(client_dcid.len()));
         }

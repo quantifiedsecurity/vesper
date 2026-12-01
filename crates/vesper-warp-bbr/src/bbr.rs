@@ -30,7 +30,7 @@ pub const DEFAULT_CWND_GAIN: u64 = 2000;
 /// ProbeBW_DOWN pacing gain 0.90.
 pub const PROBE_DOWN_PACING_GAIN: u64 = 900;
 /// ProbeBW_CRUISE / REFILL / ProbeRTT pacing gain 1.0.
-pub const UNIT_PACING_GAIN: u64 = 1000;
+pub const UNIT_PACING_GAIN: u64 = GAIN_UNIT;
 /// ProbeBW_UP pacing gain 1.25.
 pub const PROBE_UP_PACING_GAIN: u64 = 1250;
 /// ProbeBW_UP cwnd gain 2.25.
@@ -54,7 +54,7 @@ pub const STARTUP_FULL_LOSS_CNT: u64 = 6;
 /// `BBR.MinRTTFilterLen` = 10 s.
 pub const MIN_RTT_FILTER_LEN_NS: u64 = 10 * NANOS_PER_SEC;
 /// `BBR.ProbeRTTDuration` = 200 ms.
-pub const PROBE_RTT_DURATION_NS: u64 = 200_000_000;
+pub const PROBE_RTT_DURATION_NS: u64 = 200 * NANOS_PER_MILLI;
 /// `BBR.ExtraAckedFilterLen` = 10 rounds.
 pub const EXTRA_ACKED_FILTER_LEN: u64 = 10;
 /// Maximum send quantum, 64 KiB.
@@ -68,9 +68,11 @@ pub const RENO_ROUNDS_CAP: u64 = 63;
 /// Cap on `bw_probe_up_rounds`, so `1 << rounds` stays in range.
 pub const MAX_PROBE_UP_ROUNDS: u32 = 30;
 /// The smoothed RTT assumed before there is a sample, 1 ms.
-pub const DEFAULT_SRTT_NS: u64 = 1_000_000;
+pub const DEFAULT_SRTT_NS: u64 = NANOS_PER_MILLI;
 /// `pacing_rate / MILLIS_PER_SEC` is one millisecond of data.
 pub const MILLIS_PER_SEC: u64 = 1000;
+/// Nanoseconds per millisecond.
+pub const NANOS_PER_MILLI: u64 = NANOS_PER_SEC / MILLIS_PER_SEC;
 /// RFC 9002 §7.2 initial window floor:
 /// `min(10 * smss, max(INITIAL_WINDOW_FLOOR_BYTES, 2 * smss))`.
 pub const INITIAL_WINDOW_FLOOR_BYTES: u64 = 14_720;

@@ -14,8 +14,13 @@ pub const INITIAL_SALT_V1: [u8; 20] = [
     0xcc, 0xbb, 0x7f, 0x0a,
 ];
 
-const MAX_SECRET_LEN: usize = 48;
-const MAX_KEY_LEN: usize = 32;
+/// Longest traffic secret: the SHA-384 output of `TLS_AES_256_GCM_SHA384`.
+pub(crate) const MAX_SECRET_LEN: usize = 48;
+/// Longest AEAD or header-protection key: AES-256 and ChaCha20.
+pub(crate) const MAX_KEY_LEN: usize = 32;
+/// Length of the QUIC v1 Initial secrets and of the HKDF-Extract output
+/// they come from: the SHA-256 output (RFC 9001 §5.2).
+pub(crate) const INITIAL_SECRET_LEN: usize = 32;
 
 /// Which endpoint a set of keys belongs to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -169,11 +174,11 @@ impl InitialSecrets {
             cipher: c,
             bytes: [0; MAX_SECRET_LEN],
         };
-        let mut prk = [0u8; 32];
+        let mut prk = [0u8; INITIAL_SECRET_LEN];
         b::initial_secrets(
             client_dcid,
-            &mut client.bytes[..32],
-            &mut server.bytes[..32],
+            &mut client.bytes[..INITIAL_SECRET_LEN],
+            &mut server.bytes[..INITIAL_SECRET_LEN],
             &mut prk,
             &mut scratch(),
         )
@@ -187,8 +192,8 @@ impl InitialSecrets {
     }
 
     /// The common `initial_secret` (HKDF-Extract output), for test vectors.
-    pub fn initial_secret_v1(client_dcid: &[u8]) -> Result<[u8; 32], CryptoError> {
-        let mut out = [0u8; 32];
+    pub fn initial_secret_v1(client_dcid: &[u8]) -> Result<[u8; INITIAL_SECRET_LEN], CryptoError> {
+        let mut out = [0u8; INITIAL_SECRET_LEN];
         b::initial_secret(client_dcid, &mut out, &mut scratch()).map_err(|e| {
             initial_error(e, |e| match e {
                 b::InitialSecretError::WcErr(e) => Some(e),

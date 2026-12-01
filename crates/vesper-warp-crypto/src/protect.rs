@@ -14,6 +14,20 @@ use crate::{Cipher, CryptoError, IV_LEN, SAMPLE_LEN};
 pub const LONG_HEADER_BIT: u8 = 0x80;
 /// Short-header key-phase bit (RFC 9000 §17.3.1), protected by HP.
 pub const KEY_PHASE_BIT: u8 = 0x04;
+/// Longest encoded packet number; the header-protection sample starts this
+/// far past `pn_offset` (RFC 9001 §5.4.2).
+pub(crate) const MAX_PN_LEN: usize = 4;
+/// Header-protection mask length: one byte for the first byte, then one
+/// per packet-number byte (RFC 9001 §5.4.1).
+pub(crate) const HP_MASK_LEN: usize = 5;
+/// ChaCha20 header-protection key length (RFC 9001 §5.4.4).
+pub(crate) const CHACHA20_KEY_LEN: usize = 32;
+
+/// Where [`HeaderKey::mask`] puts the packet number in its stand-in packet:
+/// after a one-byte header.
+const MASK_PN_OFFSET: usize = 1;
+/// Where the sample starts in that stand-in packet.
+const MASK_SAMPLE_OFFSET: usize = MASK_PN_OFFSET + MAX_PN_LEN;
 
 /// An AEAD packet-protection key with its IV. Zeroized on drop (the shim's
 /// key schedules zeroize themselves).
@@ -106,7 +120,7 @@ impl PacketKey {
 #[allow(clippy::large_enum_variant)] // inline to keep key creation allocation-free
 enum Hp {
     Aes(sys::Block),
-    ChaCha([u8; 32]),
+    ChaCha([u8; CHACHA20_KEY_LEN]),
 }
 
 /// A header-protection key (RFC 9001 §5.4). Not changed by key updates.
@@ -205,13 +219,17 @@ impl HeaderKey {
     }
 
     /// The 5-byte mask for a 16-byte sample.
-    pub fn mask(&self, sample: &[u8; SAMPLE_LEN]) -> [u8; 5] {
-        // A one-byte header with the packet number at 1: the sample is at 5.
-        let mut packet = [0u8; 5 + SAMPLE_LEN];
-        packet[5..].copy_from_slice(sample);
-        let m = self.mask_at(&packet, 1).expect("the sample fits");
+    pub fn mask(&self, sample: &[u8; SAMPLE_LEN]) -> [u8; HP_MASK_LEN] {
+        let mut packet = [0u8; MASK_SAMPLE_OFFSET + SAMPLE_LEN];
+        packet[MASK_SAMPLE_OFFSET..].copy_from_slice(sample);
+        let m = self
+            .mask_at(&packet, MASK_PN_OFFSET)
+            .expect("the sample fits");
+        // The packed mask is the word's low `HP_MASK_LEN` bytes, in order.
         let bytes = m.to_be_bytes();
-        [bytes[3], bytes[4], bytes[5], bytes[6], bytes[7]]
+        let mut mask = [0u8; HP_MASK_LEN];
+        mask.copy_from_slice(&bytes[bytes.len() - HP_MASK_LEN..]);
+        mask
     }
 
     /// Applies header protection in place. The first byte's low two bits

@@ -4,8 +4,11 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::check_pn;
-use super::protect::{KEY_PHASE_BIT, LONG_HEADER_BIT, PacketKey, Unprotected, truncated_matches};
+use super::protect::{
+    KEY_PHASE_BIT, LONG_HEADER_BIT, PN_LEN_MASK, PacketKey, Unprotected, truncated_matches,
+};
 use super::schedule::DirectionalKeys;
+use crate::protect::MAX_PN_LEN;
 use crate::{Cipher, CryptoError, PACKET_NUMBER_LIMIT, SAMPLE_LEN, TAG_LEN};
 
 static NEXT_SEALER_ID: AtomicU64 = AtomicU64::new(1);
@@ -247,7 +250,7 @@ impl Sealer {
                 return Err(CryptoError::KeyPhaseMismatch);
             }
         }
-        let pn_len = usize::from(first & 0x03) + 1;
+        let pn_len = usize::from(first & PN_LEN_MASK) + 1;
         let too_short = |needed| CryptoError::BufferTooShort {
             needed,
             available: buf.len(),
@@ -260,7 +263,7 @@ impl Sealer {
         if total > buf.len() {
             return Err(too_short(total));
         }
-        let sample_end = pn_offset + 4 + SAMPLE_LEN; // pn_offset < total
+        let sample_end = pn_offset + MAX_PN_LEN + SAMPLE_LEN; // pn_offset < total
         if sample_end > total {
             return Err(CryptoError::SampleOutOfBounds {
                 sample_end,

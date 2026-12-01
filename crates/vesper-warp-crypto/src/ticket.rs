@@ -12,6 +12,13 @@ use crate::{Cipher, CryptoError};
 static NEXT_SEALER_ID: AtomicU64 = AtomicU64::new(1);
 static LEAKED_TICKETS: AtomicU64 = AtomicU64::new(0);
 
+/// The Vesper sealer's `key_phase` codes (`sealer_new` in
+/// `vesper/src/lib.ves`): Initial/Handshake/0-RTT keys have no key phase;
+/// 1-RTT keys carry key-phase bit 0 or 1.
+const SEALER_NO_KEY_PHASE: u8 = 0;
+const SEALER_KEY_PHASE_0: u8 = 1;
+const SEALER_KEY_PHASE_1: u8 = 2;
+
 /// Process-wide count of [`NonceTicket`]s dropped without being sealed or
 /// abandoned. Their packet numbers stay burned; the count is for auditors.
 pub fn leaked_nonce_tickets() -> u64 {
@@ -88,9 +95,9 @@ impl Sealer {
 
     pub(crate) fn with_phase(keys: DirectionalKeys, key_phase: Option<bool>) -> Self {
         let phase = match key_phase {
-            None => 0,
-            Some(false) => 1,
-            Some(true) => 2,
+            None => SEALER_NO_KEY_PHASE,
+            Some(false) => SEALER_KEY_PHASE_0,
+            Some(true) => SEALER_KEY_PHASE_1,
         };
         let id = NEXT_SEALER_ID.fetch_add(1, Ordering::Relaxed);
         Self {
@@ -227,8 +234,8 @@ impl Sealer {
 
     pub(crate) fn key_phase(&self) -> Option<bool> {
         match self.state.key_phase.get() {
-            0 => None,
-            p => Some(p == 2),
+            SEALER_NO_KEY_PHASE => None,
+            p => Some(p == SEALER_KEY_PHASE_1),
         }
     }
 }

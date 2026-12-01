@@ -3,10 +3,12 @@
 //! both on the same seeded cases, including every error path, and compares
 //! results, errors, buffers and state.
 
+use crate::protect::{KEY_PHASE_BIT, LONG_HEADER_BIT, MAX_PN_LEN};
 use crate::reference as r;
+use crate::reference::protect::PN_LEN_MASK;
 use crate::{
-    Cipher, InitialSecrets, OneRttKeys, Opener, Sealer, Side, TrafficSecret, retry_integrity_tag,
-    verify_retry_integrity,
+    Cipher, InitialSecrets, OneRttKeys, Opener, SAMPLE_LEN, Sealer, Side, TAG_LEN, TrafficSecret,
+    retry_integrity_tag, verify_retry_integrity,
 };
 
 const CIPHERS: [Cipher; 3] = [
@@ -14,6 +16,12 @@ const CIPHERS: [Cipher; 3] = [
     Cipher::Aes256Gcm,
     Cipher::ChaCha20Poly1305,
 ];
+
+/// First-byte fixed bit, set in every valid QUIC v1 header (RFC 9000 §17).
+const FIXED_BIT: u8 = 0x40;
+/// The 1-RTT test packets' layout: the packet number's offset and length.
+const ONE_RTT_PN_OFFSET: usize = 9;
+const ONE_RTT_PN_LEN: usize = 2;
 
 /// Counts the outcomes a test reached, so it can assert that every error
 /// path occurred.
@@ -97,7 +105,7 @@ fn cipher_tables_match_the_rust_constants() {
 fn key_schedule_matches_the_rust_schedule() {
     let mut rng = Rng(0x5eed_0001);
     for case in 0..600 {
-        let c = CIPHERS[case % 3];
+        let c = CIPHERS[case % CIPHERS.len()];
         // Mostly valid secrets; some of the wrong length.
         let len = if rng.chance(10) {
             rng.below(64) as usize
@@ -144,7 +152,7 @@ fn key_schedule_matches_the_rust_schedule() {
 fn packet_and_header_protection_match_the_rust_code() {
     let mut rng = Rng(0x5eed_0002);
     for case in 0..3_000 {
-        let c = CIPHERS[case % 3];
+        let c = CIPHERS[case % CIPHERS.len()];
         let (v, rr) = secrets(c, &rng.bytes(c.secret_len()));
         let (kv, kr) = (v.keys(), rr.keys());
         let pn = match rng.below(4) {
@@ -171,7 +179,7 @@ fn packet_and_header_protection_match_the_rust_code() {
         assert_eq!(bv, br, "seal case {case}");
         if rng.chance(30) && !bv.is_empty() {
             let i = rng.below(bv.len() as u64) as usize;
-            bv[i] ^= 1 << rng.below(8);
+            bv[i] ^= 1 << rng.below(u64::from(u8::BITS));
             br[i] = bv[i];
         }
         let open_len = rng.below(30) as usize;
@@ -188,8 +196,8 @@ fn packet_and_header_protection_match_the_rust_code() {
         } else {
             rng.below(40) as usize
         };
-        let mut sample = [0u8; 16];
-        sample.copy_from_slice(&rng.bytes(16));
+        let mut sample = [0u8; SAMPLE_LEN];
+        sample.copy_from_slice(&rng.bytes(SAMPLE_LEN));
         assert_eq!(kv.header.mask(&sample), kr.header.mask(&sample));
         assert_eq!(
             kv.header.apply(&mut bv, pn_offset),
@@ -220,7 +228,7 @@ fn packet_and_header_protection_match_the_rust_code() {
             }
             _ => panic!("remove case {case}: one side failed"),
         }
-        let pl = 1 + rng.below(4) as usize;
+        let pl = 1 + rng.below(MAX_PN_LEN as u64) as usize;
         let at = rng.below(40) as usize;
         assert_eq!(
             crate::protect::truncated_matches(&bv, at, pl, pn),
@@ -234,11 +242,11 @@ fn header(buf: &mut [u8], first: u8, pn_offset: usize, pn_len: usize, pn: u64) {
     if buf.is_empty() {
         return;
     }
-    buf[0] = (first & !3) | (pn_len as u8 - 1);
+    buf[0] = (first & !PN_LEN_MASK) | (pn_len as u8 - 1);
     let be = pn.to_be_bytes();
     for i in 0..pn_len {
         if let Some(b) = buf.get_mut(pn_offset + i) {
-            *b = be[8 - pn_len + i];
+            *b = be[be.len() - pn_len + i];
         }
     }
 }
@@ -304,16 +312,26 @@ fn sealers_and_openers_match_the_rust_ticket_rules() {
             } else {
                 1 + rng.below(20) as usize
             };
-            let pn_len = 1 + rng.below(4) as usize;
+            let pn_len = 1 + rng.below(MAX_PN_LEN as u64) as usize;
             let payload = rng.below(40) as usize;
-            let spare = if rng.chance(10) { rng.below(16) } else { 16 } as usize;
+            let spare = if rng.chance(10) {
+                rng.below(TAG_LEN as u64) as usize
+            } else {
+                TAG_LEN
+            };
             let mut bv = rng.bytes(pn_offset + pn_len + payload + spare);
             let wire_pn = if rng.chance(5) {
                 tv.packet_number() + 1
             } else {
                 tv.packet_number()
             };
-            header(&mut bv, 0xc0, pn_offset, pn_len, wire_pn);
+            header(
+                &mut bv,
+                LONG_HEADER_BIT | FIXED_BIT,
+                pn_offset,
+                pn_len,
+                wire_pn,
+            );
             let mut br = bv.clone();
             let (lv, lr) = (
                 sealer_v.seal(tv, &mut bv, pn_offset, payload),
@@ -344,7 +362,7 @@ fn sealers_and_openers_match_the_rust_ticket_rules() {
             bv.truncate(len);
             if rng.chance(20) {
                 let i = rng.below(len as u64) as usize;
-                bv[i] ^= 1 << rng.below(8);
+                bv[i] ^= 1 << rng.below(u64::from(u8::BITS));
             }
             br = bv.clone();
             let sent = wire_pn;
@@ -396,7 +414,7 @@ fn sealers_and_openers_match_the_rust_ticket_rules() {
 /// The reconstruction both sides use: the sent packet number's high bits
 /// with the received truncated value.
 fn reconstruct(sent: u64, truncated: u64, pn_len: usize) -> u64 {
-    let bits = 8 * pn_len as u32;
+    let bits = u8::BITS * pn_len as u32;
     (sent & !((1u64 << bits) - 1)) | truncated
 }
 
@@ -459,7 +477,7 @@ fn one_rtt_key_updates_match_the_rust_state_machine() {
     let mut rng = Rng(0x5eed_0004);
     let mut tally = Tally::default();
     for case in 0..90 {
-        let c = CIPHERS[case % 3];
+        let c = CIPHERS[case % CIPHERS.len()];
         let mut p = Pair::new(c, &mut rng);
         let mut now = 0u64;
         // Packets sealed earlier, kept for reordering: (bytes, pn).
@@ -509,18 +527,20 @@ fn one_rtt_key_updates_match_the_rust_state_machine() {
                         p.cv.send_key_phase()
                     };
                     let payload = 20 + rng.below(30) as usize;
-                    let mut bv = rng.bytes(9 + 2 + payload + 16);
+                    let mut bv = rng.bytes(ONE_RTT_PN_OFFSET + ONE_RTT_PN_LEN + payload + TAG_LEN);
+                    let phase_bit = if phase { KEY_PHASE_BIT } else { 0 };
+                    let long_bit = if rng.chance(3) { LONG_HEADER_BIT } else { 0 };
                     header(
                         &mut bv,
-                        0x40 | (u8::from(phase) << 2) | if rng.chance(3) { 0x80 } else { 0 },
-                        9,
-                        2,
+                        FIXED_BIT | phase_bit | long_bit,
+                        ONE_RTT_PN_OFFSET,
+                        ONE_RTT_PN_LEN,
                         pn,
                     );
                     let mut br = bv.clone();
                     let (a, b) = (
-                        p.cv.seal(tv, &mut bv, 9, payload),
-                        p.cr.seal(tr, &mut br, 9, payload),
+                        p.cv.seal(tv, &mut bv, ONE_RTT_PN_OFFSET, payload),
+                        p.cr.seal(tr, &mut br, ONE_RTT_PN_OFFSET, payload),
                     );
                     assert_eq!(bv, br, "{at}");
                     tally.note("seal", &a.as_ref().map_err(|e| e.error));
@@ -581,14 +601,14 @@ fn deliver(
 ) {
     if rng.chance(10) {
         let i = rng.below(bv.len() as u64) as usize;
-        bv[i] ^= 1 << rng.below(8);
+        bv[i] ^= 1 << rng.below(u64::from(u8::BITS));
     }
     let decline = rng.chance(3);
     let mut br = bv.clone();
-    let a = p.sv.open_packet(&mut bv, 9, now, |h| {
+    let a = p.sv.open_packet(&mut bv, ONE_RTT_PN_OFFSET, now, |h| {
         (!decline).then(|| reconstruct(pn, h.truncated_pn, h.pn_len))
     });
-    let b = p.sr.open_packet(&mut br, 9, now, |h| {
+    let b = p.sr.open_packet(&mut br, ONE_RTT_PN_OFFSET, now, |h| {
         (!decline).then(|| reconstruct(pn, h.truncated_pn, h.pn_len))
     });
     tally.note("open", &a);
@@ -648,7 +668,7 @@ fn retry_integrity_matches_the_rust_code() {
             packet[i] ^= 1;
         }
         if rng.chance(10) {
-            packet.truncate(rng.below(17) as usize);
+            packet.truncate(rng.below(TAG_LEN as u64 + 1) as usize);
         }
         assert_eq!(
             verify_retry_integrity(&odcid, &packet),

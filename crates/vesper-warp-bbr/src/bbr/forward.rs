@@ -33,6 +33,11 @@ const NO_SNAPSHOT: PacketDeliveryState = PacketDeliveryState {
     counted: false,
 };
 
+/// The `BbrFault::InvalidConfig` code for `smss` out of `1..=MAX_SMSS`; any
+/// other code means `initial_cwnd` below `smss` (`config_fault` in
+/// `vesper/src/init.ves`).
+const INVALID_CONFIG_SMSS: u64 = 0;
+
 /// The Vesper `ack_progress_new()`, computed once: every ACK starts from
 /// this constant, and building it in Vesper costs more than the rest of a
 /// one-packet ACK's checks.
@@ -51,7 +56,8 @@ impl BbrState {
 
 impl BbrConfig {
     /// QUIC defaults: RFC 9002 §7.2 initial window
-    /// `min(10 * smss, max(14720, 2 * smss))`, selective ACKs, QUIC offload.
+    /// `min(10 * smss, max(INITIAL_WINDOW_FLOOR_BYTES, 2 * smss))`, selective
+    /// ACKs, QUIC offload.
     #[must_use]
     pub fn quic(smss: u32) -> Self {
         port::bbr_config_quic(smss).to_value()
@@ -61,7 +67,9 @@ impl BbrConfig {
 impl From<BbrFault> for BbrError {
     fn from(fault: BbrFault) -> Self {
         match fault {
-            BbrFault::InvalidConfig(0) => Self::InvalidConfig("smss must be in 1..=65535"),
+            BbrFault::InvalidConfig(INVALID_CONFIG_SMSS) => {
+                Self::InvalidConfig("smss must be in 1..=65535")
+            }
             BbrFault::InvalidConfig(_) => Self::InvalidConfig("initial_cwnd must be >= smss"),
             BbrFault::PacketNumberOutOfRange { pn } => Self::PacketNumberOutOfRange { pn },
             BbrFault::EmptyInFlightPacket { pn } => Self::EmptyInFlightPacket { pn },
