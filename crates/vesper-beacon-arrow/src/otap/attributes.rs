@@ -33,6 +33,9 @@ const ATTR_KEY_OK: u64 = 0;
 const ATTR_KEY_EMPTY: u64 = 1;
 const ATTR_KEY_TOO_LONG: u64 = 2;
 const ATTR_KEY_RESERVED: u64 = 3;
+const SHAPE_OK: u64 = 0;
+const SHAPE_TOO_DEEP: u64 = 1;
+const SHAPE_TOO_MANY: u64 = 2;
 /// Keys starting with this prefix are reserved for Beacon's own attributes.
 pub const RESERVED_KEY_PREFIX: &str = "vesper.";
 pub const MAX_KEY_BYTES: usize = 128;
@@ -141,11 +144,11 @@ impl AttributeValue {
     ) -> Result<Self, AttributeError> {
         let entries: Vec<_> = entries.into_iter().collect();
         for (i, (key, _)) in entries.iter().enumerate() {
-            if key.is_empty() {
-                return Err(AttributeError::EmptyKey);
-            }
-            if key.len() > MAX_KEY_BYTES {
-                return Err(AttributeError::KeyTooLong);
+            match crate::binding::otap_attr_key_check(key.as_bytes(), MAX_KEY_BYTES as u64) {
+                ATTR_KEY_OK | ATTR_KEY_RESERVED => {}
+                ATTR_KEY_EMPTY => return Err(AttributeError::EmptyKey),
+                ATTR_KEY_TOO_LONG => return Err(AttributeError::KeyTooLong),
+                _ => unreachable!("unexpected key check code"),
             }
             if entries[..i].iter().any(|(k, _)| k == key) {
                 return Err(AttributeError::DuplicateKey);
@@ -172,13 +175,17 @@ impl AttributeValue {
         }
     }
     fn check_shape(&self) -> Result<(), AttributeError> {
-        if self.depth() > MAX_VALUE_DEPTH {
-            return Err(AttributeError::TooDeep);
+        match crate::binding::otap_attr_shape_check(
+            self.depth() as u64,
+            self.nodes() as u64,
+            MAX_VALUE_DEPTH as u64,
+            MAX_VALUE_NODES as u64,
+        ) {
+            SHAPE_OK => Ok(()),
+            SHAPE_TOO_DEEP => Err(AttributeError::TooDeep),
+            SHAPE_TOO_MANY => Err(AttributeError::TooManyValues),
+            _ => unreachable!("unexpected shape check code"),
         }
-        if self.nodes() > MAX_VALUE_NODES {
-            return Err(AttributeError::TooManyValues);
-        }
-        Ok(())
     }
     /// The exported string, if this value is exported as an OTLP string.
     pub fn export_str(&self) -> Option<String> {
