@@ -1466,17 +1466,33 @@ impl Analyzer {
                 .rty(t, self_ty, 0)
                 .map_err(|(r, d)| refuse((r, format!("return type: {d}"))))?,
         };
-        if matches!(result, RTy::Raw { .. }) {
-            return Err(refuse((
-                RefusalReason::RawPointerWithoutAnnotation,
-                "returns a raw pointer; ownership and lifetime of the pointee are unknown".into(),
-            )));
-        }
-        if result.contains_borrow() {
-            return Err(refuse((
-                RefusalReason::ReturnedBorrow,
-                "returns a borrow; Vesper signatures are lifetime-free".into(),
-            )));
+        let is_raw = matches!(result, RTy::Raw { .. });
+        let has_borrow = result.contains_borrow();
+        #[cfg(feature = "vesper-port")]
+        let ret_status = crate::binding::migrate_rust_return_check(is_raw, has_borrow);
+        #[cfg(not(feature = "vesper-port"))]
+        let ret_status = if is_raw {
+            1u8
+        } else if has_borrow {
+            2
+        } else {
+            0
+        };
+        match ret_status {
+            1 => {
+                return Err(refuse((
+                    RefusalReason::RawPointerWithoutAnnotation,
+                    "returns a raw pointer; ownership and lifetime of the pointee are unknown"
+                        .into(),
+                )));
+            }
+            2 => {
+                return Err(refuse((
+                    RefusalReason::ReturnedBorrow,
+                    "returns a borrow; Vesper signatures are lifetime-free".into(),
+                )));
+            }
+            _ => {}
         }
         let mut lifted = vec![];
         let mut sys_params = vec![];
