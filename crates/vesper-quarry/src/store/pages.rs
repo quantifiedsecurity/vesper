@@ -27,6 +27,7 @@ pub(crate) const KIND_FSM: u8 = 17;
 pub(crate) const KIND_INTERNAL: u8 = 18;
 pub(crate) const KIND_LEAF: u8 = 19;
 /// The kind of a page that was never used (all zero).
+#[cfg(test)]
 const KIND_UNUSED: u8 = 0;
 pub(crate) const META_PAGE: u64 = 0;
 pub(crate) const FSM_PAGE: u64 = 1;
@@ -72,6 +73,7 @@ pub(crate) fn page_lsn(b: &[u8]) -> u64 {
 pub(crate) fn set_page_lsn(b: &mut [u8], lsn: u64) {
     wr64(b, HDR_LSN, lsn);
 }
+#[cfg(test)]
 pub(crate) fn page_id(b: &[u8]) -> u64 {
     rd64(b, HDR_PAGE_ID)
 }
@@ -131,20 +133,28 @@ pub(crate) fn check_disk(b: &Page, id: u64) -> StoreResult<()> {
     }
     check_structure(b, id)
 }
+const STRUCT_ROUTE_META: u64 = 0;
+const STRUCT_ROUTE_FSM: u64 = 1;
+const STRUCT_ROUTE_INTERNAL: u64 = 2;
+const STRUCT_ROUTE_LEAF: u64 = 3;
+const STRUCT_ROUTE_UNUSED: u64 = 4;
+const STRUCT_ROUTE_BAD_ID: u64 = 5;
+
 /// Structural validation independent of the checksum (also applied to
 /// logged page images and after every redo).
 pub(crate) fn check_structure(b: &Page, id: u64) -> StoreResult<()> {
-    if page_id(b) != id {
-        return Err(corrupt(format!("page {id} holds page id {}", page_id(b))));
-    }
-    match kind(b) {
-        KIND_META if id == META_PAGE => Meta::decode(b).map(drop),
-        KIND_FSM if id == FSM_PAGE => decode_fsm(b).map(drop),
-        KIND_INTERNAL if id > FSM_PAGE => check_internal(b),
-        KIND_LEAF if id > FSM_PAGE => leaf_decode(b).map(drop),
-        // A freed page keeps whatever it held; a never-used one is zero.
-        KIND_UNUSED if id > FSM_PAGE => Ok(()),
-        k => Err(corrupt(format!("page {id} has unexpected kind {k}"))),
+    let mut detail = [0u64; 1];
+    match crate::port::binding::page_structure_route(b, id, &mut detail) {
+        STRUCT_ROUTE_META => Meta::decode(b).map(drop),
+        STRUCT_ROUTE_FSM => decode_fsm(b).map(drop),
+        STRUCT_ROUTE_INTERNAL => check_internal(b),
+        STRUCT_ROUTE_LEAF => leaf_decode(b).map(drop),
+        STRUCT_ROUTE_UNUSED => Ok(()),
+        STRUCT_ROUTE_BAD_ID => Err(corrupt(format!("page {id} holds page id {}", detail[0]))),
+        _ => Err(corrupt(format!(
+            "page {id} has unexpected kind {}",
+            detail[0]
+        ))),
     }
 }
 
@@ -3642,6 +3652,98 @@ mod internal_differential {
         ratios.sort_by(f64::total_cmp);
         println!(
             "ABBA entry_bytes: median {:.3}x [{:.3}, {:.3}]",
+            ratios[ratios.len() / 2],
+            ratios[0],
+            ratios[ratios.len() - 1]
+        );
+    }
+
+    fn check_structure_reference(b: &Page, id: u64) -> StoreResult<()> {
+        if page_id(b) != id {
+            return Err(corrupt(format!("page {id} holds page id {}", page_id(b))));
+        }
+        match kind(b) {
+            KIND_META if id == META_PAGE => Meta::decode(b).map(drop),
+            KIND_FSM if id == FSM_PAGE => decode_fsm(b).map(drop),
+            KIND_INTERNAL if id > FSM_PAGE => check_internal(b),
+            KIND_LEAF if id > FSM_PAGE => leaf_decode(b).map(drop),
+            KIND_UNUSED if id > FSM_PAGE => Ok(()),
+            k => Err(corrupt(format!("page {id} has unexpected kind {k}"))),
+        }
+    }
+
+    #[test]
+    fn vesper_check_structure_matches_reference() {
+        let mut p = new_page();
+        format(&mut *p, 2, KIND_UNUSED, 0);
+        assert_eq!(
+            check_structure(&p, 2).is_ok(),
+            check_structure_reference(&p, 2).is_ok()
+        );
+        assert_eq!(
+            check_structure(&p, 3).err().map(|e| e.to_string()),
+            check_structure_reference(&p, 3)
+                .err()
+                .map(|e| e.to_string())
+        );
+        format(&mut *p, 0, KIND_LEAF, 0);
+        assert_eq!(
+            check_structure(&p, 0).err().map(|e| e.to_string()),
+            check_structure_reference(&p, 0)
+                .err()
+                .map(|e| e.to_string())
+        );
+        format(&mut *p, 5, KIND_INTERNAL, 1);
+        internal_build(&mut *p, 5, 1, &[6, 7], &[Key::version(1, 10)]);
+        assert_eq!(
+            check_structure(&p, 5).is_ok(),
+            check_structure_reference(&p, 5).is_ok()
+        );
+    }
+
+    #[test]
+    #[ignore = "ABBA benchmark"]
+    fn abba_check_structure() {
+        use std::hint::black_box;
+        use std::time::Instant;
+        const ITERS: usize = 5000;
+        const EPOCHS: usize = 15;
+        const WARMUP: usize = 3;
+        let mut p = new_page();
+        format(&mut *p, 2, KIND_UNUSED, 0);
+        let mut ratios = Vec::with_capacity(EPOCHS);
+        for epoch in 0..(WARMUP + EPOCHS) {
+            let t0 = Instant::now();
+            for _ in 0..ITERS {
+                let _ = black_box(check_structure_reference(black_box(&p), 2));
+            }
+            let r1 = t0.elapsed().as_nanos();
+
+            let t1 = Instant::now();
+            for _ in 0..ITERS {
+                let _ = black_box(check_structure(black_box(&p), 2));
+            }
+            let p1 = t1.elapsed().as_nanos();
+
+            let t2 = Instant::now();
+            for _ in 0..ITERS {
+                let _ = black_box(check_structure(black_box(&p), 2));
+            }
+            let p2 = t2.elapsed().as_nanos();
+
+            let t3 = Instant::now();
+            for _ in 0..ITERS {
+                let _ = black_box(check_structure_reference(black_box(&p), 2));
+            }
+            let r2 = t3.elapsed().as_nanos();
+
+            if epoch >= WARMUP {
+                ratios.push((p1 + p2) as f64 / (r1 + r2) as f64);
+            }
+        }
+        ratios.sort_by(f64::total_cmp);
+        println!(
+            "ABBA check_structure: median {:.3}x [{:.3}, {:.3}]",
             ratios[ratios.len() / 2],
             ratios[0],
             ratios[ratios.len() - 1]
