@@ -539,6 +539,30 @@ fn worth(in f: Func, in g: Graph, inout r: Region) -> bool {
     }
 }
 
+fn empty_region() -> Region {
+    Region {
+        root: NONE,
+        kind: 0,
+        owned: ChunkSeq::new[u32](),
+        shared: ChunkSeq::new[u32](),
+        has_return: false,
+        first_trap: 0,
+        max_live_ins: MAX_LIVE_INS
+    }
+}
+
+// Whether `root` of `kind` closes a region worth outlining. `closed_region`
+// and `worth` take `inout r`, which Stage 2 never reclaims: everything they
+// allocate (the BFS tables of every root tried) stayed in the heap until the
+// pass ended, so a function with thousands of blocks exhausted the builder's
+// heap (#4703). This function has no `inout` parameter, so Stage 2 resets
+// the heap when it returns, and its region is a scratch one.
+fn candidate_fits(in f: Func, in g: Graph, root: u32, kind: u64) -> bool {
+    let mut scratch = empty_region();
+    scratch.kind = kind;
+    closed_region(in f, in g, root, inout scratch) && worth(in f, in g, inout scratch)
+}
+
 // `find_candidate`: whether one is found (into `r`).
 fn find_candidate(in f: Func, in stubs: ChunkSeq[u32], inout r: Region) -> bool {
     let entry = f.first_block();
@@ -554,11 +578,12 @@ fn find_candidate(in f: Func, in stubs: ChunkSeq[u32], inout r: Region) -> bool 
         if root != entry && !has(in stubs, root) && g.reachable(root) && g.innermost(root) == NONE {
             let kind = classify_root(in f, in g, entry, root);
             if kind != 0 {
-                r.kind = kind;
-                if closed_region(in f, in g, root, inout r) {
-                    if worth(in f, in g, inout r) {
-                        return true;
-                    }
+                if candidate_fits(in f, in g, root, kind) {
+                    // The scratch run measured it; build the region itself.
+                    r.kind = kind;
+                    let closed = closed_region(in f, in g, root, inout r);
+                    let weighed = worth(in f, in g, inout r);
+                    return closed && weighed;
                 }
             }
         }
@@ -779,15 +804,7 @@ pub fn outline_script(in words: Slice[u8]) -> ChunkSeq[u64] {
     }
     if nlayout >= 3 && !f.no_outline {
         let mut stubs = ChunkSeq::new[u32]();
-        let mut r = Region {
-            root: NONE,
-            kind: 0,
-            owned: ChunkSeq::new[u32](),
-            shared: ChunkSeq::new[u32](),
-            has_return: false,
-            first_trap: 0,
-            max_live_ins: MAX_LIVE_INS
-        };
+        let mut r = empty_region();
         for idx in 0..MAX_REGIONS_PER_FN {
             if !find_candidate(in f, in stubs, inout r) {
                 break;
