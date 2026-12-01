@@ -22,13 +22,61 @@ use crate::durable::{DbError, DbErrorKind};
 #[cfg(test)]
 use crate::page::crc32c_update;
 use crate::page::{crc32c, CRC_TABLES, PAGE_SIZE};
+use std::mem::size_of;
+use std::ops::Range;
 
 pub const HEADER_BYTES: u64 = 64;
+/// Bytes of each of the two ping-pong header slots.
+const HEADER_SLOT: usize = 32;
+/// Header slots; generations alternate between them.
+const HEADER_SLOTS: u64 = 2;
 const MAGIC: &[u8; 8] = b"QRYWAL01";
-const FRAME_HEADER: usize = 16;
+// Header fields (see the module docs).
+const HDR_MAGIC: Range<usize> = 0..8;
+const HDR_SEQ: Range<usize> = 8..16;
+const HDR_BASE_LSN: Range<usize> = 16..24;
+const HDR_CRC: Range<usize> = 24..28;
+/// Words `decode_header` of the Vesper build fills: `seq` and `base_lsn`.
+const DECODED_HEADER_WORDS: usize = 2;
+/// The generation and first LSN of a new log.
+const FIRST_GENERATION: u64 = 1;
+pub(crate) const FIRST_LSN: u64 = 1;
+/// `[len u32][lsn u64][crc u32]` before each frame's payload.
+pub(crate) const FRAME_HEADER: usize = 16;
+pub(crate) const FRAME_LEN: Range<usize> = 0..4;
+pub(crate) const FRAME_LSN: Range<usize> = 4..12;
+pub(crate) const FRAME_CRC: Range<usize> = 12..16;
+/// Room for a record's fixed fields (tag, ids, slot and length prefixes)
+/// beside its byte strings.
+const RECORD_FIXED_BYTES: usize = 64;
 /// The largest payload: an update carrying before and after images of up
 /// to a page each, plus fixed fields (a full page image is smaller).
-pub const MAX_PAYLOAD: usize = 2 * PAGE_SIZE + 64;
+pub const MAX_PAYLOAD: usize = 2 * PAGE_SIZE + RECORD_FIXED_BYTES;
+
+// Encoded record field sizes: a one-byte tag, u64 ids (txn, prev, page,
+// undo_next), a u16 slot and a u32 length before each byte string.
+pub(crate) const RECORD_TAG_BYTES: u64 = 1;
+pub(crate) const RECORD_ID_BYTES: u64 = size_of::<u64>() as u64;
+pub(crate) const RECORD_SLOT_BYTES: u64 = size_of::<u16>() as u64;
+pub(crate) const RECORD_LEN_BYTES: u64 = size_of::<u32>() as u64;
+
+// Record tags (the first payload byte).
+const TAG_PAGE_IMAGE: u64 = 1;
+const TAG_INSERT: u64 = 2;
+const TAG_UPDATE: u64 = 3;
+const TAG_COMPENSATION: u64 = 4;
+const TAG_COMMIT: u64 = 5;
+const TAG_END: u64 = 6;
+
+// `wal_decode` status codes (0 is success; any other code is a truncated
+// record).
+const DECODE_UNKNOWN_TAG: u64 = 1;
+const DECODE_PAGE_IMAGE_LEN: u64 = 2;
+const DECODE_TRAILING_BYTES: u64 = 3;
+const DECODE_TOO_LONG: u64 = 4;
+/// Words of `wal_decode`'s output: tag, txn, prev, page, undo_next, slot,
+/// then offset and length of each of the two byte strings.
+const DECODE_META_WORDS: usize = 10;
 
 /// One logged action. Slot images include Quarry's one-byte record tag
 /// (`1` live, `0` tombstone).
@@ -107,14 +155,23 @@ impl LogRecord {
             &[u8],
             &[u8],
         ) = match self {
-            Self::PageImage { page, bytes } => (1, 0, 0, *page, 0, 0, bytes, &[]),
+            Self::PageImage { page, bytes } => (TAG_PAGE_IMAGE, 0, 0, *page, 0, 0, bytes, &[]),
             Self::Insert {
                 txn,
                 prev,
                 page,
                 slot,
                 after,
-            } => (2, *txn, *prev, *page, 0, u64::from(*slot), after, &[]),
+            } => (
+                TAG_INSERT,
+                *txn,
+                *prev,
+                *page,
+                0,
+                u64::from(*slot),
+                after,
+                &[],
+            ),
             Self::Update {
                 txn,
                 prev,
@@ -122,7 +179,16 @@ impl LogRecord {
                 slot,
                 before,
                 after,
-            } => (3, *txn, *prev, *page, 0, u64::from(*slot), before, after),
+            } => (
+                TAG_UPDATE,
+                *txn,
+                *prev,
+                *page,
+                0,
+                u64::from(*slot),
+                before,
+                after,
+            ),
             Self::Compensation {
                 txn,
                 prev,
@@ -131,7 +197,7 @@ impl LogRecord {
                 image,
                 undo_next,
             } => (
-                4,
+                TAG_COMPENSATION,
                 *txn,
                 *prev,
                 *page,
@@ -140,10 +206,10 @@ impl LogRecord {
                 image,
                 &[],
             ),
-            Self::Commit { txn, prev } => (5, *txn, *prev, 0, 0, 0, &[], &[]),
-            Self::End { txn, prev } => (6, *txn, *prev, 0, 0, 0, &[], &[]),
+            Self::Commit { txn, prev } => (TAG_COMMIT, *txn, *prev, 0, 0, 0, &[], &[]),
+            Self::End { txn, prev } => (TAG_END, *txn, *prev, 0, 0, 0, &[], &[]),
         };
-        let mut out = vec![0u8; 64 + b1.len() + b2.len()];
+        let mut out = vec![0u8; RECORD_FIXED_BYTES + b1.len() + b2.len()];
         let len = crate::port::binding::wal_encode(
             tag, txn, prev, page, undo_next, slot, b1, b2, &mut out,
         ) as usize;
@@ -152,27 +218,27 @@ impl LogRecord {
     }
     /// Strict decode: trailing bytes, unknown tags and bad lengths are errors.
     pub fn decode(payload: &[u8]) -> Result<Self, DbError> {
-        let mut meta = [0u64; 10];
+        let mut meta = [0u64; DECODE_META_WORDS];
         match crate::port::binding::wal_decode(payload, &mut meta) {
             0 => {}
-            1 => return Err(corrupt("unknown log record tag")),
-            2 => return Err(corrupt("page image length")),
-            3 => return Err(corrupt("trailing log record bytes")),
-            4 => return Err(corrupt("log byte string too long")),
+            DECODE_UNKNOWN_TAG => return Err(corrupt("unknown log record tag")),
+            DECODE_PAGE_IMAGE_LEN => return Err(corrupt("page image length")),
+            DECODE_TRAILING_BYTES => return Err(corrupt("trailing log record bytes")),
+            DECODE_TOO_LONG => return Err(corrupt("log byte string too long")),
             _ => return Err(corrupt("truncated log record")),
         }
         let [tag, txn, prev, page, undo_next, slot, b1_off, b1_len, b2_off, b2_len] = meta;
         let b1 = payload[b1_off as usize..(b1_off + b1_len) as usize].to_vec();
         match tag {
-            1 => Ok(Self::PageImage { page, bytes: b1 }),
-            2 => Ok(Self::Insert {
+            TAG_PAGE_IMAGE => Ok(Self::PageImage { page, bytes: b1 }),
+            TAG_INSERT => Ok(Self::Insert {
                 txn,
                 prev,
                 page,
                 slot: slot as u16,
                 after: b1,
             }),
-            3 => Ok(Self::Update {
+            TAG_UPDATE => Ok(Self::Update {
                 txn,
                 prev,
                 page,
@@ -180,7 +246,7 @@ impl LogRecord {
                 before: b1,
                 after: payload[b2_off as usize..(b2_off + b2_len) as usize].to_vec(),
             }),
-            4 => Ok(Self::Compensation {
+            TAG_COMPENSATION => Ok(Self::Compensation {
                 txn,
                 prev,
                 page,
@@ -188,7 +254,7 @@ impl LogRecord {
                 image: b1,
                 undo_next,
             }),
-            5 => Ok(Self::Commit { txn, prev }),
+            TAG_COMMIT => Ok(Self::Commit { txn, prev }),
             _ => Ok(Self::End { txn, prev }),
         }
     }
@@ -217,21 +283,21 @@ pub(crate) struct Scan {
     pub tail: Option<TailDefect>,
 }
 
-fn encode_header(seq: u64, base_lsn: u64) -> [u8; 32] {
-    let mut h = [0u8; 32];
-    h[..8].copy_from_slice(MAGIC);
-    h[8..16].copy_from_slice(&seq.to_le_bytes());
-    h[16..24].copy_from_slice(&base_lsn.to_le_bytes());
-    let crc = crc32c(&h[..24]);
-    h[24..28].copy_from_slice(&crc.to_le_bytes());
+fn encode_header(seq: u64, base_lsn: u64) -> [u8; HEADER_SLOT] {
+    let mut h = [0u8; HEADER_SLOT];
+    h[HDR_MAGIC].copy_from_slice(MAGIC);
+    h[HDR_SEQ].copy_from_slice(&seq.to_le_bytes());
+    h[HDR_BASE_LSN].copy_from_slice(&base_lsn.to_le_bytes());
+    let crc = crc32c(&h[..HDR_CRC.start]);
+    h[HDR_CRC].copy_from_slice(&crc.to_le_bytes());
     h
 }
 fn decode_header(h: &[u8]) -> Option<(u64, u64)> {
-    let mut out = [0u64; 2];
+    let mut out = [0u64; DECODED_HEADER_WORDS];
     if crate::port::binding::wal_decode_header(h, &mut out) == 0 {
         return None;
     }
-    if crc32c(&h[..24]) != u32::from_le_bytes(h[24..28].try_into().ok()?) {
+    if crc32c(&h[..HDR_CRC.start]) != u32::from_le_bytes(h[HDR_CRC].try_into().ok()?) {
         return None;
     }
     Some((out[0], out[1]))
@@ -247,7 +313,14 @@ fn frame_crc(seq: u64, len: u32, lsn: u64, payload: &[u8]) -> u32 {
 /// Words `scan_frames` of the Vesper build reports before its frame list
 /// (end offset, tail code, frame count); each frame then takes two words.
 const SCAN_FRAMES: usize = 3;
+const SCAN_END: usize = 0;
+const SCAN_TAIL: usize = 1;
 const SCAN_FRAME_WORDS: usize = 2;
+/// A recovering log may grow past its limit: it may hold up to this many
+/// times the limit plus [`RECOVERY_SPARE_PAYLOADS`] largest payloads (see
+/// `Db::open`).
+const RECOVERY_LIMIT_FACTOR: u64 = 2;
+const RECOVERY_SPARE_PAYLOADS: u64 = 4;
 /// `scan_frames` tail codes (0 is a clean end) and the one that reports an
 /// exhausted LSN counter.
 const TAIL_LSN_EXHAUSTED: u64 = 6;
@@ -281,12 +354,12 @@ fn scan_frames(file: &[u8], seq: u64, base_lsn: u64) -> Result<Frames, DbError> 
         let record = LogRecord::decode(&file[start..start + frame[1] as usize])?;
         records.push((base_lsn + i as u64, record));
     }
-    let tail = out[1];
+    let tail = out[SCAN_TAIL];
     if tail == TAIL_LSN_EXHAUSTED {
         return Err(DbError::new(DbErrorKind::Overflow, "LSN exhausted"));
     }
     let tail = (tail != 0).then(|| TAILS[tail as usize - 1]);
-    Ok((records, out[0] as usize, tail))
+    Ok((records, out[SCAN_END] as usize, tail))
 }
 
 /// Reads the active header and all valid frames. `Ok(None)` means there is
@@ -297,12 +370,19 @@ pub(crate) fn scan(dev: &mut impl Device, max_bytes: u64) -> Result<Option<Scan>
         return Ok(None);
     }
     // Recovery may append compensations past the normal limit (see Db::open).
-    if file_len > HEADER_BYTES + max_bytes.saturating_mul(2) + MAX_PAYLOAD as u64 * 4 {
+    if file_len
+        > HEADER_BYTES
+            + max_bytes.saturating_mul(RECOVERY_LIMIT_FACTOR)
+            + MAX_PAYLOAD as u64 * RECOVERY_SPARE_PAYLOADS
+    {
         return Err(DbError::new(DbErrorKind::Limit, "log file exceeds limit"));
     }
     let mut file = vec![0u8; file_len as usize];
     dev.read_at(FileId::Wal, 0, &mut file)?;
-    let headers = [decode_header(&file[..32]), decode_header(&file[32..64])];
+    let headers = [
+        decode_header(&file[..HEADER_SLOT]),
+        decode_header(&file[HEADER_SLOT..HEADER_BYTES as usize]),
+    ];
     let Some((seq, base_lsn)) = headers.into_iter().flatten().max_by_key(|h| h.0) else {
         return Ok(None);
     };
@@ -332,10 +412,16 @@ pub(crate) struct Wal {
 impl Wal {
     pub fn create(dev: &mut impl Device, max_bytes: u64) -> Result<Self, DbError> {
         dev.set_len(FileId::Wal, 0)?;
-        dev.write_at(FileId::Wal, 0, &encode_header(1, 1))?;
-        dev.write_at(FileId::Wal, 32, &[0; 32])?;
+        dev.write_at(FileId::Wal, 0, &encode_header(FIRST_GENERATION, FIRST_LSN))?;
+        dev.write_at(FileId::Wal, HEADER_SLOT as u64, &[0; HEADER_SLOT])?;
         dev.sync(FileId::Wal)?;
-        Ok(Self::at(1, 1, 1, HEADER_BYTES, max_bytes))
+        Ok(Self::at(
+            FIRST_GENERATION,
+            FIRST_LSN,
+            FIRST_LSN,
+            HEADER_BYTES,
+            max_bytes,
+        ))
     }
     pub fn resume(scan: &Scan, max_bytes: u64) -> Self {
         let next = scan.base_lsn + scan.records.len() as u64;
@@ -436,7 +522,7 @@ impl Wal {
             .checked_add(1)
             .ok_or_else(|| DbError::new(DbErrorKind::Overflow, "log generation"))?;
         // Generation 1 lives in slot 0, 2 in slot 1, 3 in slot 0, ...
-        let slot = ((seq + 1) % 2) * 32;
+        let slot = ((seq + 1) % HEADER_SLOTS) * HEADER_SLOT as u64;
         dev.write_at(FileId::Wal, slot, &encode_header(seq, self.next_lsn))?;
         dev.sync(FileId::Wal)?;
         dev.set_len(FileId::Wal, HEADER_BYTES)?;
@@ -450,15 +536,18 @@ impl Wal {
 }
 
 const BENCH_PAGE_BYTES: usize = 200;
-const BENCH_HASH_SEED: u64 = 0xcbf2_9ce4_8422_2325;
-const BENCH_HASH_PRIME: u64 = 0x100_0000_01b3;
+/// FNV-1a 64-bit offset basis and prime, for the bench digests.
+pub(crate) const BENCH_HASH_SEED: u64 = 0xcbf2_9ce4_8422_2325;
+pub(crate) const BENCH_HASH_PRIME: u64 = 0x100_0000_01b3;
+/// A log limit the bench logs never reach.
+const BENCH_MAX_LOG_BYTES: u64 = u64::MAX / 4;
 
 /// A log of `frames` insert records on a simulated device: the bytes of the
 /// log file. Hook of the `wal_abba` example.
 #[doc(hidden)]
 pub fn bench_wal_image(frames: u64) -> Vec<u8> {
     let mut dev = crate::device::SimDevice::new();
-    let mut wal = Wal::create(&mut dev, u64::MAX / 4).expect("create");
+    let mut wal = Wal::create(&mut dev, BENCH_MAX_LOG_BYTES).expect("create");
     for page in 0..frames {
         let record = LogRecord::Insert {
             txn: 1,
@@ -481,7 +570,9 @@ pub fn bench_wal_image(frames: u64) -> Vec<u8> {
 pub fn bench_wal_scan(image: &[u8]) -> u64 {
     let mut dev = crate::device::SimDevice::new();
     dev.write_at(FileId::Wal, 0, image).expect("write");
-    let scan = scan(&mut dev, u64::MAX / 4).expect("scan").expect("header");
+    let scan = scan(&mut dev, BENCH_MAX_LOG_BYTES)
+        .expect("scan")
+        .expect("header");
     let mut h = BENCH_HASH_SEED;
     for (lsn, record) in &scan.records {
         h = (h ^ lsn ^ record.page().unwrap_or(0)).wrapping_mul(BENCH_HASH_PRIME);

@@ -17,6 +17,8 @@ pub enum FileId {
     /// Write-ahead log: two header slots, then checked frames.
     Wal,
 }
+/// Files per store, one per [`FileId`].
+const FILE_COUNT: usize = 2;
 impl FileId {
     fn index(self) -> usize {
         match self {
@@ -91,7 +93,7 @@ impl<T: Device + ?Sized> Device for &mut T {
 /// honour these barriers and locks is outside this crate's control.
 #[derive(Debug)]
 pub struct FsDevice {
-    files: [std::fs::File; 2],
+    files: [std::fs::File; FILE_COUNT],
     _lock: std::fs::File,
     /// A second handle to `quarry.data` opened with `O_DIRECT`, used for
     /// block-aligned data-file reads and writes.
@@ -129,6 +131,11 @@ pub enum DirectIo {
 /// Buffer address, file offset and length alignment used for `O_DIRECT`.
 pub const DIRECT_ALIGN: usize = 4096;
 
+/// Linux `O_DIRECT` on x86, x86-64 and RISC-V (the generic value).
+const O_DIRECT_GENERIC: i32 = 0o40000;
+/// Linux `O_DIRECT` on AArch64 and 32-bit Arm.
+const O_DIRECT_ARM: i32 = 0o200000;
+
 /// `O_DIRECT` for the Linux targets this crate knows; `None` elsewhere.
 const fn o_direct() -> Option<i32> {
     if cfg!(all(
@@ -139,12 +146,12 @@ const fn o_direct() -> Option<i32> {
             target_arch = "riscv64"
         )
     )) {
-        Some(0o40000)
+        Some(O_DIRECT_GENERIC)
     } else if cfg!(all(
         target_os = "linux",
         any(target_arch = "aarch64", target_arch = "arm")
     )) {
-        Some(0o200000)
+        Some(O_DIRECT_ARM)
     } else {
         None
     }
@@ -175,6 +182,9 @@ fn aligned_request(offset: u64, len: usize) -> bool {
     len > 0 && len.is_multiple_of(DIRECT_ALIGN) && offset.is_multiple_of(DIRECT_ALIGN as u64)
 }
 
+/// The byte the `O_DIRECT` probe writes and expects to read back.
+const PROBE_BYTE: u8 = 0x5a;
+
 /// Opens `path` with `O_DIRECT` and checks that an aligned write and read
 /// of a scratch file in the same directory work (some filesystems accept
 /// the flag at open and fail at I/O time).
@@ -200,13 +210,13 @@ fn open_direct(dir: &std::path::Path, path: &std::path::Path) -> Result<std::fs:
         let mut f = open(&probe_path, true)?;
         let mut buf = Aligned::new(DIRECT_ALIGN)
             .ok_or_else(|| std::io::Error::other("could not align a buffer"))?;
-        buf.get_mut()[0] = 0x5a;
+        buf.get_mut()[0] = PROBE_BYTE;
         f.write_all(buf.get())?;
         f.seek(SeekFrom::Start(0))?;
         let mut back = Aligned::new(DIRECT_ALIGN)
             .ok_or_else(|| std::io::Error::other("could not align a buffer"))?;
         f.read_exact(back.get_mut())?;
-        if back.get()[0] != 0x5a {
+        if back.get()[0] != PROBE_BYTE {
             return Err(std::io::Error::other(
                 "O_DIRECT probe read back wrong bytes",
             ));
@@ -401,11 +411,12 @@ pub struct SimStats {
 /// In-memory deterministic crash/fsync model (see the module docs).
 #[derive(Clone, Debug, Default)]
 pub struct SimDevice {
-    files: [SimFile; 2],
+    files: [SimFile; FILE_COUNT],
     stats: SimStats,
     crash_after: Option<u64>,
     crashed: bool,
 }
+/// Largest simulated file (1 GiB).
 const MAX_SIM_FILE: u64 = 1 << 30;
 
 impl SimDevice {
@@ -542,19 +553,28 @@ impl SimDevice {
         Ok(())
     }
 }
+// SplitMix64 constants: the golden-ratio increment, then the output
+// mixer's shift-multiply rounds.
+const SPLITMIX_GAMMA: u64 = 0x9e37_79b9_7f4a_7c15;
+const SPLITMIX_SHIFT_1: u32 = 30;
+const SPLITMIX_MUL_1: u64 = 0xbf58_476d_1ce4_e5b9;
+const SPLITMIX_SHIFT_2: u32 = 27;
+const SPLITMIX_MUL_2: u64 = 0x94d0_49bb_1331_11eb;
+const SPLITMIX_SHIFT_3: u32 = 31;
+
 fn choice_seed(choice: CrashChoice) -> u64 {
     match choice {
-        CrashChoice::Subset { seed } => seed ^ 0x9e37_79b9_7f4a_7c15,
+        CrashChoice::Subset { seed } => seed ^ SPLITMIX_GAMMA,
         _ => 0,
     }
 }
 fn next(state: &mut u64) -> u64 {
     // SplitMix64: deterministic test-choice generator, not a security RNG.
-    *state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    *state = state.wrapping_add(SPLITMIX_GAMMA);
     let mut z = *state;
-    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-    z ^ (z >> 31)
+    z = (z ^ (z >> SPLITMIX_SHIFT_1)).wrapping_mul(SPLITMIX_MUL_1);
+    z = (z ^ (z >> SPLITMIX_SHIFT_2)).wrapping_mul(SPLITMIX_MUL_2);
+    z ^ (z >> SPLITMIX_SHIFT_3)
 }
 
 impl Device for SimDevice {

@@ -61,8 +61,8 @@ enum Cell<'a> {
 /// and bytes as a range of `text`).
 fn word_cell<'a>(w: &[u64], text: &'a [u8]) -> Cell<'a> {
     match w {
-        [0, ..] => Cell::Null,
-        [5 | 6, off, len] => {
+        [port::VAL_NULL, ..] => Cell::Null,
+        [port::VAL_TEXT | port::VAL_BYTES, off, len] => {
             let (off, len) = (*off as usize, *len as usize);
             Cell::Bytes(text.get(off..off + len).unwrap_or_default())
         }
@@ -239,10 +239,15 @@ impl PreparedQuery {
         out.reset(&self.output);
         let run = port::vexecute(self, catalog, data, params, engine.batch, VMode::Rows);
         let (work, cells) = run.cells();
-        let width = 3 * self.output.len();
+        let width = port::VALUE_WORDS * self.output.len();
         if width > 0 {
             for row in cells.chunks_exact(width) {
-                out.push(&|c: usize| word_cell(&row[3 * c..3 * c + 3], &run.text))?;
+                out.push(&|c: usize| {
+                    word_cell(
+                        &row[port::VALUE_WORDS * c..][..port::VALUE_WORDS],
+                        &run.text,
+                    )
+                })?;
             }
         }
         match run.err {

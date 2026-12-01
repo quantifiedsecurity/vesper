@@ -27,6 +27,87 @@ pub const MAX_ARRAY: u64 = 1 << 24;
 pub const MAX_STRING: u64 = 1 << 24;
 pub const MAX_DIMS: u32 = 4;
 
+/// The metadata key that selects the data alignment.
+#[cfg(vesper_port)]
+pub(crate) const ALIGNMENT_KEY: &str = "general.alignment";
+/// Byte offsets of the header's `u64` tensor and metadata counts (after the
+/// magic and the `u32` version).
+#[cfg(vesper_port)]
+const TENSOR_COUNT_OFFSET: usize = 8;
+#[cfg(vesper_port)]
+const METADATA_COUNT_OFFSET: usize = 16;
+
+/// The tape `vesper/src/store.ves` writes: the version, the alignment, the
+/// metadata count and the tensor count, then word pairs per entry.
+#[cfg(vesper_port)]
+mod tape_layout {
+    pub const HEADER_WORDS: usize = 4;
+    /// A string, scalar, array header or `(offset, length)` takes a pair.
+    pub const PAIR_WORDS: usize = 2;
+    /// Words per metadata entry the first tape allows for.
+    pub const WORDS_PER_METADATA: usize = 6;
+    /// Words per tensor the first tape allows for: 10 for a tensor of rank
+    /// 4, and 2 more of scratch.
+    pub const WORDS_PER_TENSOR: usize = 12;
+    /// A tag word holds the value type in its low byte and a string length
+    /// or an array's element type above it.
+    pub const TAG_SHIFT: u32 = 8;
+    pub const TYPE_MASK: u64 = (1 << TAG_SHIFT) - 1;
+    /// Words per slot of the name table.
+    pub const NAME_SLOT_WORDS: usize = 2;
+    /// Name-table slots per name, so that at most half the slots fill.
+    pub const SLOTS_PER_NAME: usize = 2;
+}
+
+/// GGUF metadata value types (GGUF spec `gguf_metadata_value_type`, the
+/// `GGUF_*` constants of `vesper/src/store.ves`).
+#[cfg(vesper_port)]
+mod metadata_type {
+    pub const UINT8: u64 = 0;
+    pub const INT8: u64 = 1;
+    pub const UINT16: u64 = 2;
+    pub const INT16: u64 = 3;
+    pub const UINT32: u64 = 4;
+    pub const INT32: u64 = 5;
+    pub const FLOAT32: u64 = 6;
+    pub const BOOL: u64 = 7;
+    pub const STRING: u64 = 8;
+    pub const ARRAY: u64 = 9;
+    pub const UINT64: u64 = 10;
+    pub const INT64: u64 = 11;
+}
+
+/// The failure codes `vesper/src/store.ves` writes to `status[0]`; any other
+/// code is a truncated file.
+#[cfg(vesper_port)]
+mod store_code {
+    pub const NOT_GGUF: u64 = 2;
+    pub const VERSION: u64 = 3;
+    pub const TENSOR_LIMIT: u64 = 4;
+    pub const METADATA_LIMIT: u64 = 5;
+    pub const STRING_LIMIT: u64 = 6;
+    pub const STRING_UTF8: u64 = 7;
+    pub const BOOL: u64 = 8;
+    pub const NESTED_ARRAY: u64 = 9;
+    pub const ARRAY_LIMIT: u64 = 10;
+    pub const TRUNCATED_ARRAY: u64 = 11;
+    pub const UNKNOWN_TYPE: u64 = 12;
+    pub const DUPLICATE_KEY: u64 = 13;
+    pub const ALIGNMENT: u64 = 14;
+    pub const RANK: u64 = 15;
+    pub const ZERO_DIMENSION: u64 = 16;
+    pub const DUPLICATE_TENSOR: u64 = 17;
+    pub const GGML_TYPE: u64 = 18;
+    pub const BLOCK_ALIGNMENT: u64 = 19;
+    pub const MISALIGNED_TENSOR: u64 = 20;
+    pub const OUTSIDE_FILE: u64 = 21;
+    pub const OVERLAPPING_TENSORS: u64 = 22;
+    /// Retry with a larger tape.
+    pub const TAPE_FULL: u64 = 30;
+    /// Retry with a larger name table.
+    pub const NAME_TABLE_FULL: u64 = 31;
+}
+
 /// A GGML tensor type id with its block geometry.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct GgmlType(pub u32);
@@ -256,34 +337,41 @@ impl Gguf {
         // headers fit; either grows when the port asks.
         let count = |at: usize| {
             bytes
-                .get(at..at + 8)
+                .get(at..at + size_of::<u64>())
                 .map_or(0, |b| u64::from_le_bytes(b.try_into().expect("8 bytes")))
         };
         // The counts are not checked yet, so the first sizes are also
         // capped (a corrupt count must fail with the reader's error, not a
         // huge allocation); a larger header makes the port ask for more.
         const FIRST_ENTRIES: u64 = 1 << 12;
-        let entries = |at: usize| count(at).min(bytes.len() as u64 / 8).min(FIRST_ENTRIES) as usize;
-        let mut slots = (2 * (entries(8) + entries(16)) + 2).next_power_of_two();
-        // 6 words per metadata entry, 10 per tensor of rank 4, and 2 more
-        // of scratch per tensor.
-        let mut words = 4 + 6 * entries(16) + 12 * entries(8);
+        let entries = |at: usize| {
+            count(at)
+                .min(bytes.len() as u64 / size_of::<u64>() as u64)
+                .min(FIRST_ENTRIES) as usize
+        };
+        let (tensors, metadata) = (entries(TENSOR_COUNT_OFFSET), entries(METADATA_COUNT_OFFSET));
+        let mut slots = (tape_layout::SLOTS_PER_NAME * (tensors + metadata)
+            + tape_layout::SLOTS_PER_NAME)
+            .next_power_of_two();
+        let mut words = tape_layout::HEADER_WORDS
+            + tape_layout::WORDS_PER_METADATA * metadata
+            + tape_layout::WORDS_PER_TENSOR * tensors;
         let tape = loop {
             let mut tape = vec![0u64; words];
-            let mut names = vec![0u64; 2 * slots];
+            let mut names = vec![0u64; tape_layout::NAME_SLOT_WORDS * slots];
             let mut status = [0u64; 3];
             let r = crate::port::binding::parse_gguf(
                 bytes,
-                b"general.alignment",
+                ALIGNMENT_KEY.as_bytes(),
                 &mut tape,
                 &mut names,
                 &mut status,
             );
-            if r.is_err() && status[0] == 30 {
+            if r.is_err() && status[0] == store_code::TAPE_FULL {
                 words *= 2;
                 continue;
             }
-            if r.is_err() && status[0] == 31 {
+            if r.is_err() && status[0] == store_code::NAME_TABLE_FULL {
                 slots *= 2;
                 continue;
             }
@@ -357,30 +445,30 @@ impl Gguf {
 fn port_failure(status: [u64; 3]) -> Error {
     let [code, a, b] = status;
     match code {
-        2 => Error::Malformed("not a GGUF file"),
-        3 => Error::Unsupported(format!("GGUF version {a}")),
-        4 => Error::Limit("GGUF tensors"),
-        5 => Error::Limit("GGUF metadata entries"),
-        6 => Error::Limit("GGUF string length"),
-        7 => Error::Malformed("GGUF string is not UTF-8"),
-        8 => Error::Malformed("GGUF bool"),
-        9 => Error::Unsupported("nested GGUF arrays".into()),
-        10 => Error::Limit("GGUF array length"),
-        11 => Error::Malformed("truncated GGUF array"),
-        12 => Error::Malformed("unknown GGUF metadata type"),
-        13 => Error::Malformed("duplicate GGUF metadata key"),
-        14 => Error::Malformed("general.alignment"),
-        15 => Error::Malformed("GGUF tensor rank"),
-        16 => Error::Malformed("GGUF zero dimension"),
-        17 => Error::Malformed("duplicate GGUF tensor name"),
-        18 => Error::Unsupported(format!("GGML tensor type {a}")),
-        19 => Error::QuantBlockAlignment {
+        store_code::NOT_GGUF => Error::Malformed("not a GGUF file"),
+        store_code::VERSION => Error::Unsupported(format!("GGUF version {a}")),
+        store_code::TENSOR_LIMIT => Error::Limit("GGUF tensors"),
+        store_code::METADATA_LIMIT => Error::Limit("GGUF metadata entries"),
+        store_code::STRING_LIMIT => Error::Limit("GGUF string length"),
+        store_code::STRING_UTF8 => Error::Malformed("GGUF string is not UTF-8"),
+        store_code::BOOL => Error::Malformed("GGUF bool"),
+        store_code::NESTED_ARRAY => Error::Unsupported("nested GGUF arrays".into()),
+        store_code::ARRAY_LIMIT => Error::Limit("GGUF array length"),
+        store_code::TRUNCATED_ARRAY => Error::Malformed("truncated GGUF array"),
+        store_code::UNKNOWN_TYPE => Error::Malformed("unknown GGUF metadata type"),
+        store_code::DUPLICATE_KEY => Error::Malformed("duplicate GGUF metadata key"),
+        store_code::ALIGNMENT => Error::Malformed(ALIGNMENT_KEY),
+        store_code::RANK => Error::Malformed("GGUF tensor rank"),
+        store_code::ZERO_DIMENSION => Error::Malformed("GGUF zero dimension"),
+        store_code::DUPLICATE_TENSOR => Error::Malformed("duplicate GGUF tensor name"),
+        store_code::GGML_TYPE => Error::Unsupported(format!("GGML tensor type {a}")),
+        store_code::BLOCK_ALIGNMENT => Error::QuantBlockAlignment {
             cols: a as usize,
             block: b as usize,
         },
-        20 => Error::Malformed("misaligned GGUF tensor"),
-        21 => Error::Malformed("GGUF tensor data outside the file"),
-        22 => Error::Malformed("overlapping GGUF tensors"),
+        store_code::MISALIGNED_TENSOR => Error::Malformed("misaligned GGUF tensor"),
+        store_code::OUTSIDE_FILE => Error::Malformed("GGUF tensor data outside the file"),
+        store_code::OVERLAPPING_TENSORS => Error::Malformed("overlapping GGUF tensors"),
         _ => Error::Malformed("truncated GGUF"),
     }
 }
@@ -388,77 +476,89 @@ fn port_failure(status: [u64; 3]) -> Error {
 /// Builds the [`Gguf`] a checked tape describes (see `store.ves`).
 #[cfg(vesper_port)]
 fn from_tape(mapping: Arc<Mapping>, tape: &[u64]) -> Gguf {
+    use metadata_type as vt;
+    use tape_layout::{PAIR_WORDS, TAG_SHIFT, TYPE_MASK};
     let bytes = mapping.bytes();
     let string = |at: usize| {
-        let len = (tape[at] >> 8) as usize;
+        let len = (tape[at] >> TAG_SHIFT) as usize;
         let start = tape[at + 1] as usize;
         String::from_utf8(bytes[start..start + len].to_vec()).expect("the port checked UTF-8")
     };
-    let scalar = |ty: u64, v: u64| match ty {
-        0 => Value::U8(v as u8),
-        1 => Value::I8(v as u8 as i8),
-        2 => Value::U16(v as u16),
-        3 => Value::I16(v as u16 as i16),
-        4 => Value::U32(v as u32),
-        5 => Value::I32(v as u32 as i32),
-        6 => Value::F32(f32::from_bits(v as u32)),
-        7 => Value::Bool(v == 1),
-        10 => Value::U64(v),
-        11 => Value::I64(v as i64),
+    let scalar = |t: u64, v: u64| match t {
+        vt::UINT8 => Value::U8(v as u8),
+        vt::INT8 => Value::I8(v as u8 as i8),
+        vt::UINT16 => Value::U16(v as u16),
+        vt::INT16 => Value::I16(v as u16 as i16),
+        vt::UINT32 => Value::U32(v as u32),
+        vt::INT32 => Value::I32(v as u32 as i32),
+        vt::FLOAT32 => Value::F32(f32::from_bits(v as u32)),
+        vt::BOOL => Value::Bool(v == 1),
+        vt::UINT64 => Value::U64(v),
+        vt::INT64 => Value::I64(v as i64),
         _ => Value::F64(f64::from_bits(v)),
     };
     let version = tape[0] as u32;
     let alignment = tape[1] as usize;
     let (kv_count, tensor_count) = (tape[2] as usize, tape[3] as usize);
-    let mut at = 4;
+    let mut at = tape_layout::HEADER_WORDS;
     // Array elements, which the port checked in place: strings are a
     // little-endian `u64` length and the bytes, scalars their width.
-    let element = |ty: u64, at: &mut usize| {
-        if ty == 8 {
-            let len = u64::from_le_bytes(bytes[*at..*at + 8].try_into().expect("8 bytes")) as usize;
-            let s = String::from_utf8(bytes[*at + 8..*at + 8 + len].to_vec())
+    let element = |t: u64, at: &mut usize| {
+        const LEN_BYTES: usize = size_of::<u64>();
+        if t == vt::STRING {
+            let len = u64::from_le_bytes(bytes[*at..*at + LEN_BYTES].try_into().expect("8 bytes"))
+                as usize;
+            let s = String::from_utf8(bytes[*at + LEN_BYTES..*at + LEN_BYTES + len].to_vec())
                 .expect("the port checked UTF-8");
-            *at += 8 + len;
+            *at += LEN_BYTES + len;
             return Value::String(s);
         }
-        let width = match ty {
-            0 | 1 | 7 => 1,
-            2 | 3 => 2,
-            4..=6 => 4,
-            _ => 8,
+        let width = match t {
+            vt::UINT8 | vt::INT8 | vt::BOOL => size_of::<u8>(),
+            vt::UINT16 | vt::INT16 => size_of::<u16>(),
+            vt::UINT32..=vt::FLOAT32 => size_of::<u32>(),
+            _ => size_of::<u64>(),
         };
-        let mut word = [0u8; 8];
+        let mut word = [0u8; size_of::<u64>()];
         word[..width].copy_from_slice(&bytes[*at..*at + width]);
         *at += width;
-        scalar(ty, u64::from_le_bytes(word))
+        scalar(t, u64::from_le_bytes(word))
     };
     let mut metadata = Vec::with_capacity(kv_count);
     for _ in 0..kv_count {
         let key = string(at);
-        at += 2;
+        at += PAIR_WORDS;
         let (tag, payload) = (tape[at], tape[at + 1]);
-        let value = match tag & 255 {
-            9 => {
-                let mut from = tape[at + 2] as usize;
-                at += 2;
-                Value::Array((0..payload).map(|_| element(tag >> 8, &mut from)).collect())
+        let value = match tag & TYPE_MASK {
+            vt::ARRAY => {
+                // The array's pair is followed by `(offset of its first
+                // element, 0)`.
+                let mut from = tape[at + PAIR_WORDS] as usize;
+                at += PAIR_WORDS;
+                Value::Array(
+                    (0..payload)
+                        .map(|_| element(tag >> TAG_SHIFT, &mut from))
+                        .collect(),
+                )
             }
-            8 => Value::String(string(at)),
-            ty => scalar(ty, payload),
+            vt::STRING => Value::String(string(at)),
+            t => scalar(t, payload),
         };
-        at += 2;
+        at += PAIR_WORDS;
         metadata.push((key, value));
     }
     let mut tensors = Vec::with_capacity(tensor_count);
     for _ in 0..tensor_count {
+        // The name, `(rank, GGML type)`, the dimensions, `(offset, length)`.
         let name = string(at);
-        let rank = tape[at + 2] as usize;
-        let ty = GgmlType(tape[at + 3] as u32);
-        let dims = tape[at + 4..at + 4 + rank]
+        let rank = tape[at + PAIR_WORDS] as usize;
+        let ty = GgmlType(tape[at + PAIR_WORDS + 1] as u32);
+        let first_dim = at + 2 * PAIR_WORDS;
+        let dims = tape[first_dim..first_dim + rank]
             .iter()
             .map(|&d| d as usize)
             .collect();
-        at += 4 + rank;
+        at = first_dim + rank;
         tensors.push(TensorInfo {
             name,
             dims,
@@ -466,7 +566,7 @@ fn from_tape(mapping: Arc<Mapping>, tape: &[u64]) -> Gguf {
             offset: tape[at] as usize,
             len: tape[at + 1] as usize,
         });
-        at += 2;
+        at += PAIR_WORDS;
     }
     Gguf {
         mapping,

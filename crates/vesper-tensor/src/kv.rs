@@ -42,8 +42,8 @@ pub enum KvFormat {
 impl KvFormat {
     pub const fn element_bytes(self) -> usize {
         match self {
-            Self::Bf16 => 2,
-            Self::F32 => 4,
+            Self::Bf16 => size_of::<u16>(),
+            Self::F32 => size_of::<f32>(),
         }
     }
 }
@@ -127,6 +127,49 @@ pub struct KvStats {
     pub payload_bytes: usize,
 }
 
+/// Word counts of the flat tables `vesper/src/pool.ves` keeps.
+mod table {
+    /// `cfg`: heads, head_dim, pages, max_sequences, max_tokens_per_sequence,
+    /// token_bytes, page_bytes and page references per slot.
+    pub const CFG_WORDS: usize = 8;
+    /// The `cfg` word that holds the page references per slot (`refs`).
+    #[cfg(test)]
+    pub const CFG_REFS: usize = 7;
+    /// `kv_layout` output: token_bytes, page_bytes, total bytes and refs.
+    pub const LAYOUT_WORDS: usize = 4;
+    /// `pages`: owned, owner slot, owner generation, page generation.
+    pub const PAGE_WORDS: usize = 4;
+    #[cfg(test)]
+    pub const PAGE_OWNED: usize = 0;
+    #[cfg(test)]
+    pub const PAGE_GENERATION: usize = 3;
+    /// `slots`: generation, active, epoch, tokens, leased page count.
+    pub const SLOT_WORDS: usize = 5;
+    #[cfg(test)]
+    pub const SLOT_GENERATION: usize = 0;
+    #[cfg(test)]
+    pub const SLOT_EPOCH: usize = 2;
+    /// `leases`: one `(page, generation)` pair per page reference.
+    pub const LEASE_WORDS: usize = 2;
+}
+
+/// The result codes of `vesper/src/pool.ves`.
+mod pool_code {
+    pub const OK: u64 = 0;
+    pub const OVERFLOW: u64 = 1;
+    pub const POSITION: u64 = 2;
+    pub const TOKEN_LIMIT: u64 = 3;
+    pub const STALE_GENERATION: u64 = 4;
+    pub const OUT_OF_PAGES: u64 = 5;
+    pub const GENERATION_EXHAUSTED: u64 = 6;
+    pub const SEQUENCE_LIMIT: u64 = 7;
+    pub const STALE_CHECKPOINT: u64 = 8;
+    pub const SHAPE: u64 = 9;
+    pub const FORMAT: u64 = 10;
+    pub const INVALID_CONFIG: u64 = 11;
+    pub const BUDGET: u64 = 12;
+}
+
 /// The port-backed pool: the same storage, with flat tables that
 /// `vesper/src/pool.ves` keeps (four words per page, five per slot, and
 /// `2 * refs` lease words per slot; `cfg` is the layout it reads).
@@ -136,14 +179,14 @@ pub struct KvPool {
     config: KvConfig,
     format: KvFormat,
     token_bytes: usize,
-    /// Read by the unit tests; the port reads `cfg[6]`.
+    /// Read by the unit tests; the port reads it from `cfg`.
     #[cfg_attr(not(test), allow(dead_code))]
     page_bytes: usize,
     storage: Vec<u8>,
     pages: Vec<u64>,
     slots: Vec<u64>,
     leases: Vec<u64>,
-    cfg: [u64; 8],
+    cfg: [u64; table::CFG_WORDS],
 }
 
 fn reserved<T>(count: usize) -> Result<Vec<T>, KvError> {
@@ -157,19 +200,19 @@ fn reserved<T>(count: usize) -> Result<Vec<T>, KvError> {
 /// A code of `vesper/src/pool.ves` as a result.
 fn code(c: u64) -> Result<(), KvError> {
     Err(match c {
-        0 => return Ok(()),
-        1 => KvError::Overflow,
-        2 => KvError::Position,
-        3 => KvError::TokenLimit,
-        4 => KvError::StaleGeneration,
-        5 => KvError::OutOfPages,
-        6 => KvError::GenerationExhausted,
-        7 => KvError::SequenceLimit,
-        8 => KvError::StaleCheckpoint,
-        9 => KvError::Shape,
-        10 => KvError::Format,
-        11 => KvError::InvalidConfig,
-        12 => KvError::Budget,
+        pool_code::OK => return Ok(()),
+        pool_code::OVERFLOW => KvError::Overflow,
+        pool_code::POSITION => KvError::Position,
+        pool_code::TOKEN_LIMIT => KvError::TokenLimit,
+        pool_code::STALE_GENERATION => KvError::StaleGeneration,
+        pool_code::OUT_OF_PAGES => KvError::OutOfPages,
+        pool_code::GENERATION_EXHAUSTED => KvError::GenerationExhausted,
+        pool_code::SEQUENCE_LIMIT => KvError::SequenceLimit,
+        pool_code::STALE_CHECKPOINT => KvError::StaleCheckpoint,
+        pool_code::SHAPE => KvError::Shape,
+        pool_code::FORMAT => KvError::Format,
+        pool_code::INVALID_CONFIG => KvError::InvalidConfig,
+        pool_code::BUDGET => KvError::Budget,
         _ => KvError::ForeignOwner,
     })
 }
@@ -204,7 +247,7 @@ impl KvPool {
             format.element_bytes(),
         ]
         .map(|v| v as u64);
-        let mut layout = [0u64; 4];
+        let mut layout = [0u64; table::LAYOUT_WORDS];
         port(crate::port::binding::kv_layout(&words, &mut layout))?;
         let [token_bytes, page_bytes, bytes, refs] = layout.map(|v| v as usize);
         let identity = next_owner().map_err(|_| KvError::GenerationExhausted)?;
@@ -215,9 +258,9 @@ impl KvPool {
         };
         let mut storage = reserved(bytes)?;
         storage.resize(bytes, 0);
-        let pages = zeroed(4 * config.pages)?;
-        let slots = zeroed(5 * config.max_sequences)?;
-        let leases = zeroed(2 * refs * config.max_sequences)?;
+        let pages = zeroed(table::PAGE_WORDS * config.pages)?;
+        let slots = zeroed(table::SLOT_WORDS * config.max_sequences)?;
+        let leases = zeroed(table::LEASE_WORDS * refs * config.max_sequences)?;
         let cfg = [
             config.heads,
             config.head_dim,
@@ -554,26 +597,27 @@ struct Lease {
 #[cfg(test)]
 impl KvPool {
     fn test_lease(&self, slot: usize, index: usize) -> Lease {
-        let at = 2 * self.cfg[7] as usize * slot + 2 * index;
+        let at = table::LEASE_WORDS * self.cfg[table::CFG_REFS] as usize * slot
+            + table::LEASE_WORDS * index;
         Lease {
             page: self.leases[at] as usize,
             generation: self.leases[at + 1],
         }
     }
     fn test_page_free(&self, page: usize) -> bool {
-        self.pages[4 * page] == 0
+        self.pages[table::PAGE_WORDS * page + table::PAGE_OWNED] == 0
     }
     fn test_page_generation(&self, page: usize) -> u64 {
-        self.pages[4 * page + 3]
+        self.pages[table::PAGE_WORDS * page + table::PAGE_GENERATION]
     }
     fn test_set_page_generation(&mut self, page: usize, generation: u64) {
-        self.pages[4 * page + 3] = generation;
+        self.pages[table::PAGE_WORDS * page + table::PAGE_GENERATION] = generation;
     }
     fn test_set_epoch(&mut self, slot: usize, epoch: u64) {
-        self.slots[5 * slot + 2] = epoch;
+        self.slots[table::SLOT_WORDS * slot + table::SLOT_EPOCH] = epoch;
     }
     fn test_set_generation(&mut self, slot: usize, generation: u64) {
-        self.slots[5 * slot] = generation;
+        self.slots[table::SLOT_WORDS * slot + table::SLOT_GENERATION] = generation;
     }
 }
 

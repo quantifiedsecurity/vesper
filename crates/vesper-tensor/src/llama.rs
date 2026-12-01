@@ -34,12 +34,14 @@ use crate::sampling::{Sampler, SamplerConfig};
 use crate::simd::{DotAcc, Kernel};
 use crate::Error;
 
-pub const BOS: u32 = 1;
+pub const BOS: u32 = crate::tokenizer::BOS;
 pub const RMS_EPSILON: f32 = 1e-5;
 pub const ROPE_BASE: f32 = 10_000.0;
 
 /// Hard ceilings on accepted checkpoints.
 pub const MAX_DIM: usize = 8192;
+/// The ceiling on the feed-forward width (`ceiling` in `vesper/src/llama.ves`).
+const MAX_HIDDEN_DIM: usize = 4 * MAX_DIM;
 pub const MAX_LAYERS: usize = 256;
 pub const MAX_VOCAB: usize = 1 << 20;
 pub const MAX_SEQ_LEN: usize = 65_536;
@@ -49,6 +51,124 @@ pub(crate) const MAX_TOKEN_LENGTH: usize = 1024;
 /// The byte budget of each layer's KV pool.
 const KV_POOL_BYTES: usize = 64 << 20;
 pub const MAX_CHECKPOINT_BYTES: usize = 1 << 30;
+
+/// The llama2.c checkpoint header: seven little-endian `i32` fields (dim,
+/// hidden_dim, layers, heads, kv_heads, vocab, seq_len).
+#[cfg(vesper_port)]
+const LLAMA2C_HEADER_FIELDS: usize = 7;
+#[cfg(vesper_port)]
+const LLAMA2C_HEADER_BYTES: usize = LLAMA2C_HEADER_FIELDS * size_of::<i32>();
+/// The words `llama_checkpoint` writes: the header fields, then whether the
+/// classifier is shared.
+#[cfg(vesper_port)]
+const CHECKPOINT_WORDS: usize = LLAMA2C_HEADER_FIELDS + 1;
+/// The words `llama_tokenizer` writes: the max token length, then
+/// [`TOKENIZER_ENTRY_WORDS`] per piece (score bits, offset, length).
+#[cfg(vesper_port)]
+const TOKENIZER_HEADER_WORDS: usize = 1;
+#[cfg(vesper_port)]
+const TOKENIZER_ENTRY_WORDS: usize = 3;
+/// Bytes of one BF16 K/V element.
+const BF16_BYTES: usize = KvFormat::Bf16.element_bytes();
+
+/// The result codes of `vesper/src/llama.ves`. A field code is the base plus
+/// the field's index in the llama2.c header.
+#[cfg(vesper_port)]
+mod llama_status {
+    use super::LLAMA2C_HEADER_FIELDS;
+    pub const OK: u64 = 0;
+    pub const MALFORMED_FIELD: u64 = 1;
+    pub const MALFORMED_FIELD_LAST: u64 = MALFORMED_FIELD + LLAMA2C_HEADER_FIELDS as u64 - 1;
+    pub const LIMIT_FIELD: u64 = 10;
+    pub const LIMIT_FIELD_LAST: u64 = LIMIT_FIELD + LLAMA2C_HEADER_FIELDS as u64 - 1;
+    pub const DIM_NOT_HEADS_MULTIPLE: u64 = 20;
+    pub const GQA_RATIO: u64 = 21;
+    pub const ODD_HEAD_WIDTH: u64 = 22;
+    pub const ROPE_BASE: u64 = 23;
+    pub const EPSILON: u64 = 24;
+    pub const TRUNCATED: u64 = 30;
+    pub const NON_FINITE: u64 = 31;
+    pub const TRAILING_CHECKPOINT_BYTES: u64 = 33;
+    pub const CHECKPOINT_BYTES: u64 = 34;
+    pub const VOCAB: u64 = 35;
+    pub const MALFORMED_MAX_TOKEN_LENGTH: u64 = 37;
+    pub const LIMIT_MAX_TOKEN_LENGTH: u64 = 38;
+    pub const MALFORMED_TOKEN_LENGTH: u64 = 39;
+    pub const LIMIT_TOKEN_LENGTH: u64 = 40;
+}
+
+/// What `llama_decode` found a piece prints; any other kind prints nothing.
+mod decode_kind {
+    /// The piece's bytes from an offset (a leading space may be dropped).
+    pub const PIECE: u64 = 0;
+    /// One byte, from a `<0xHH>` piece.
+    pub const BYTE: u64 = 1;
+}
+
+/// GGUF metadata keys and values of a llama.cpp `llama` model.
+const GGUF_ARCHITECTURE: &str = "general.architecture";
+const GGUF_LLAMA: &str = "llama";
+const GGUF_EMBEDDING_LENGTH: &str = "llama.embedding_length";
+const GGUF_FEED_FORWARD_LENGTH: &str = "llama.feed_forward_length";
+const GGUF_BLOCK_COUNT: &str = "llama.block_count";
+const GGUF_HEAD_COUNT: &str = "llama.attention.head_count";
+const GGUF_HEAD_COUNT_KV: &str = "llama.attention.head_count_kv";
+const GGUF_CONTEXT_LENGTH: &str = "llama.context_length";
+const GGUF_ROPE_DIMENSION_COUNT: &str = "llama.rope.dimension_count";
+const GGUF_ROPE_FREQ_BASE: &str = "llama.rope.freq_base";
+const GGUF_RMS_EPSILON: &str = "llama.attention.layer_norm_rms_epsilon";
+const GGUF_TOKENIZER_MODEL: &str = "tokenizer.ggml.model";
+const GGUF_TOKENIZER_TOKENS: &str = "tokenizer.ggml.tokens";
+const GGUF_TOKENIZER_SCORES: &str = "tokenizer.ggml.scores";
+const GGUF_BOS_TOKEN_ID: &str = "tokenizer.ggml.bos_token_id";
+const GGUF_EOS_TOKEN_ID: &str = "tokenizer.ggml.eos_token_id";
+/// The SentencePiece tokenizer model name (`tokenizer.ggml.model`).
+const GGUF_TOKENIZER_LLAMA: &str = "llama";
+/// SentencePiece's visible space, U+2581, which GGUF vocabularies write for
+/// a space.
+const SENTENCEPIECE_SPACE: &str = "\u{2581}";
+
+/// llama.cpp tensor names of a GGUF `llama` model.
+const GGUF_TOKEN_EMBD: &str = "token_embd.weight";
+const GGUF_OUTPUT_NORM: &str = "output_norm.weight";
+const GGUF_OUTPUT: &str = "output.weight";
+/// Per-layer tensor names, `blk.{layer}.{name}.weight` ([`gguf_layer_tensor`]).
+const GGUF_ATTN_NORM: &str = "attn_norm";
+const GGUF_ATTN_Q: &str = "attn_q";
+const GGUF_ATTN_K: &str = "attn_k";
+const GGUF_ATTN_V: &str = "attn_v";
+const GGUF_ATTN_OUTPUT: &str = "attn_output";
+const GGUF_FFN_NORM: &str = "ffn_norm";
+const GGUF_FFN_GATE: &str = "ffn_gate";
+const GGUF_FFN_DOWN: &str = "ffn_down";
+const GGUF_FFN_UP: &str = "ffn_up";
+
+fn gguf_layer_tensor(layer: usize, name: &str) -> String {
+    format!("blk.{layer}.{name}.weight")
+}
+
+/// Hugging Face `LlamaForCausalLM` tensor names.
+const HF_EMBED_TOKENS: &str = "model.embed_tokens.weight";
+const HF_NORM: &str = "model.norm.weight";
+const HF_LM_HEAD: &str = "lm_head.weight";
+/// Per-layer tensor names, `model.layers.{layer}.{name}.weight`
+/// ([`hf_layer_tensor`]).
+const HF_Q_PROJ: &str = "self_attn.q_proj";
+const HF_K_PROJ: &str = "self_attn.k_proj";
+const HF_V_PROJ: &str = "self_attn.v_proj";
+const HF_O_PROJ: &str = "self_attn.o_proj";
+const HF_GATE_PROJ: &str = "mlp.gate_proj";
+const HF_DOWN_PROJ: &str = "mlp.down_proj";
+const HF_UP_PROJ: &str = "mlp.up_proj";
+const HF_INPUT_LAYERNORM: &str = "input_layernorm";
+const HF_POST_ATTENTION_LAYERNORM: &str = "post_attention_layernorm";
+/// The suffix of an FP8 tensor's scalar scale companion (see
+/// `SafeTensors::matrix`).
+const FP8_SCALE_SUFFIX: &str = "_scale";
+
+fn hf_layer_tensor(layer: usize, name: &str) -> String {
+    format!("model.layers.{layer}.{name}.weight")
+}
 
 /// How RoPE pairs the elements of a head.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -175,7 +295,7 @@ pub struct Model {
 /// A port result code of `vesper/src/llama.ves` as the Rust build's error.
 #[cfg(vesper_port)]
 fn llama_code(code: u64) -> Result<(), Error> {
-    const FIELDS: [&str; 7] = [
+    const FIELDS: [&str; LLAMA2C_HEADER_FIELDS] = [
         "dim",
         "hidden_dim",
         "layers",
@@ -185,23 +305,29 @@ fn llama_code(code: u64) -> Result<(), Error> {
         "seq_len",
     ];
     Err(match code {
-        0 => return Ok(()),
-        1..=7 => Error::Malformed(FIELDS[code as usize - 1]),
-        10..=16 => Error::Limit(FIELDS[code as usize - 10]),
-        20 => Error::Shape("dim must be a multiple of heads"),
-        21 => Error::Shape("invalid GQA ratio"),
-        22 => Error::Shape("RoPE needs an even head width"),
-        23 => Error::Shape("rope base"),
-        24 => Error::InvalidEpsilon,
-        30 => Error::Malformed("truncated input"),
-        31 => Error::NonFinite,
-        33 => Error::Malformed("trailing bytes after checkpoint"),
-        34 => Error::Limit("checkpoint bytes"),
-        35 => Error::Malformed("vocab"),
-        37 => Error::Malformed("max_token_length"),
-        38 => Error::Limit("max_token_length"),
-        39 => Error::Malformed("token length"),
-        40 => Error::Limit("token length"),
+        llama_status::OK => return Ok(()),
+        llama_status::MALFORMED_FIELD..=llama_status::MALFORMED_FIELD_LAST => {
+            Error::Malformed(FIELDS[(code - llama_status::MALFORMED_FIELD) as usize])
+        }
+        llama_status::LIMIT_FIELD..=llama_status::LIMIT_FIELD_LAST => {
+            Error::Limit(FIELDS[(code - llama_status::LIMIT_FIELD) as usize])
+        }
+        llama_status::DIM_NOT_HEADS_MULTIPLE => Error::Shape("dim must be a multiple of heads"),
+        llama_status::GQA_RATIO => Error::Shape("invalid GQA ratio"),
+        llama_status::ODD_HEAD_WIDTH => Error::Shape("RoPE needs an even head width"),
+        llama_status::ROPE_BASE => Error::Shape("rope base"),
+        llama_status::EPSILON => Error::InvalidEpsilon,
+        llama_status::TRUNCATED => Error::Malformed("truncated input"),
+        llama_status::NON_FINITE => Error::NonFinite,
+        llama_status::TRAILING_CHECKPOINT_BYTES => {
+            Error::Malformed("trailing bytes after checkpoint")
+        }
+        llama_status::CHECKPOINT_BYTES => Error::Limit("checkpoint bytes"),
+        llama_status::VOCAB => Error::Malformed("vocab"),
+        llama_status::MALFORMED_MAX_TOKEN_LENGTH => Error::Malformed("max_token_length"),
+        llama_status::LIMIT_MAX_TOKEN_LENGTH => Error::Limit("max_token_length"),
+        llama_status::MALFORMED_TOKEN_LENGTH => Error::Malformed("token length"),
+        llama_status::LIMIT_TOKEN_LENGTH => Error::Limit("token length"),
         _ => Error::Malformed("trailing bytes after tokenizer"),
     })
 }
@@ -216,9 +342,9 @@ struct Checked<'a> {
 #[cfg(vesper_port)]
 impl Checked<'_> {
     fn floats(&mut self, n: usize) -> Vec<f32> {
-        let end = self.offset + 4 * n;
+        let end = self.offset + size_of::<f32>() * n;
         let out = self.bytes[self.offset..end]
-            .as_chunks::<4>()
+            .as_chunks::<{ size_of::<f32>() }>()
             .0
             .iter()
             .map(|b| f32::from_le_bytes(*b))
@@ -238,7 +364,7 @@ impl Model {
     /// every weight must be finite.
     #[cfg(vesper_port)]
     pub fn from_llama2c(bytes: &[u8]) -> Result<Self, Error> {
-        let mut d = [0u64; 8];
+        let mut d = [0u64; CHECKPOINT_WORDS];
         llama_code(crate::port::check(
             crate::port::binding::llama_checkpoint(
                 bytes,
@@ -263,7 +389,7 @@ impl Model {
         let kv_dim = config.kv_dim();
         let mut r = Checked {
             bytes,
-            offset: 7 * 4,
+            offset: LLAMA2C_HEADER_BYTES,
         };
         let embedding = r.floats(vocab * dim);
         let rms_attention: Vec<_> = (0..layers).map(|_| r.floats(dim)).collect();
@@ -282,7 +408,8 @@ impl Model {
         let w2 = matrices(dim, hidden_dim)?;
         let w3 = matrices(hidden_dim, dim)?;
         let rms_final = r.floats(dim);
-        r.offset += seq_len * config.head_dim() * 4;
+        // Skip the legacy RoPE frequency tables (`freq_cis_real`, `freq_cis_imag`).
+        r.offset += seq_len * config.head_dim() * size_of::<f32>();
         let embedding = Matrix::f32(vocab, dim, embedding)?;
         let classifier = if shared == 1 {
             embedding.clone()
@@ -385,10 +512,10 @@ impl Model {
     /// overhead). A shared classifier is a separate FP32 copy of the
     /// embedding and is counted.
     pub fn weight_bytes(&self) -> usize {
-        let mut total = self.embedding.payload_bytes() + self.rms_final.len() * 4;
+        let mut total = self.embedding.payload_bytes() + self.rms_final.len() * size_of::<f32>();
         total += self.classifier.payload_bytes();
         for l in &self.layers {
-            total += (l.rms_attention.len() + l.rms_ffn.len()) * 4;
+            total += (l.rms_attention.len() + l.rms_ffn.len()) * size_of::<f32>();
             for m in [&l.wq, &l.wk, &l.wv, &l.wo, &l.w1, &l.w2, &l.w3] {
                 total += m.payload_bytes();
             }
@@ -455,10 +582,10 @@ impl Model {
         match pool.format() {
             KvFormat::F32 => pool.append_f32(sequence, position, k, v),
             KvFormat::Bf16 => {
-                for (dst, src) in k16.as_chunks_mut::<2>().0.iter_mut().zip(k) {
+                for (dst, src) in k16.as_chunks_mut::<BF16_BYTES>().0.iter_mut().zip(k) {
                     dst.copy_from_slice(&encode_bf16(*src).to_le_bytes());
                 }
-                for (dst, src) in v16.as_chunks_mut::<2>().0.iter_mut().zip(v) {
+                for (dst, src) in v16.as_chunks_mut::<BF16_BYTES>().0.iter_mut().zip(v) {
                     dst.copy_from_slice(&encode_bf16(*src).to_le_bytes());
                 }
                 let step = |bytes| crate::kv::Bf16Step {
@@ -594,8 +721,8 @@ impl Model {
             v: buffer(kv_dim)?,
             hb: buffer(c.hidden_dim)?,
             hb2: buffer(c.hidden_dim)?,
-            k16: vec![0; kv_dim * 2],
-            v16: vec![0; kv_dim * 2],
+            k16: vec![0; kv_dim * BF16_BYTES],
+            v16: vec![0; kv_dim * BF16_BYTES],
             att: vec![0.0; c.heads * c.seq_len],
             accs: vec![DotAcc::ZERO; max_tokens],
             last: vec![0.0; c.dim * max_items],
@@ -988,8 +1115,8 @@ impl KvCache {
                 q: vec![0.0; c.dim],
                 k: vec![0.0; kv_dim],
                 v: vec![0.0; kv_dim],
-                k16: vec![0; kv_dim * 2],
-                v16: vec![0; kv_dim * 2],
+                k16: vec![0; kv_dim * BF16_BYTES],
+                v16: vec![0; kv_dim * BF16_BYTES],
                 att: vec![0.0; c.heads * c.seq_len],
                 logits: vec![0.0; c.vocab],
             }),
@@ -1066,12 +1193,15 @@ impl Tokenizer {
     /// of `f32` score, `i32` length and that many bytes.
     #[cfg(vesper_port)]
     pub fn from_llama2c(bytes: &[u8], vocab: usize) -> Result<Self, Error> {
-        let mut out = vec![0u64; 1 + 3 * vocab.min(MAX_VOCAB)];
+        let mut out =
+            vec![0u64; TOKENIZER_HEADER_WORDS + TOKENIZER_ENTRY_WORDS * vocab.min(MAX_VOCAB)];
         llama_code(crate::port::check(
             crate::port::binding::llama_tokenizer(bytes, vocab as u64, &mut out),
             |_| Error::Overflow,
         )?)?;
-        let entries = out[1..].as_chunks::<3>().0;
+        let entries = out[TOKENIZER_HEADER_WORDS..]
+            .as_chunks::<TOKENIZER_ENTRY_WORDS>()
+            .0;
         Ok(Self {
             pieces: entries
                 .iter()
@@ -1116,8 +1246,8 @@ impl Tokenizer {
                 previous == BOS,
                 &mut out,
             )) {
-                0 => piece[out[1] as usize..(out[1] + out[2]) as usize].to_vec(),
-                1 => vec![out[1] as u8],
+                decode_kind::PIECE => piece[out[1] as usize..(out[1] + out[2]) as usize].to_vec(),
+                decode_kind::BYTE => vec![out[1] as u8],
                 _ => Vec::new(),
             },
         )
@@ -1268,38 +1398,38 @@ impl Model {
     /// loader does not use (for example `rope_freqs.weight`) are rejected
     /// rather than ignored.
     pub fn from_gguf(g: &Gguf) -> Result<Self, Error> {
-        match g.get("general.architecture").and_then(gguf::Value::as_str) {
-            Some("llama") => {}
+        match g.get(GGUF_ARCHITECTURE).and_then(gguf::Value::as_str) {
+            Some(GGUF_LLAMA) => {}
             Some(other) => return Err(Error::Unsupported(format!("GGUF architecture {other}"))),
-            None => return Err(Error::MissingTensor("general.architecture".into())),
+            None => return Err(Error::MissingTensor(GGUF_ARCHITECTURE.into())),
         }
-        let dim = meta_usize(g, "llama.embedding_length")?;
-        let heads = meta_usize(g, "llama.attention.head_count")?;
-        let kv_heads = match g.get("llama.attention.head_count_kv") {
+        let dim = meta_usize(g, GGUF_EMBEDDING_LENGTH)?;
+        let heads = meta_usize(g, GGUF_HEAD_COUNT)?;
+        let kv_heads = match g.get(GGUF_HEAD_COUNT_KV) {
             None => heads,
-            Some(_) => meta_usize(g, "llama.attention.head_count_kv")?,
+            Some(_) => meta_usize(g, GGUF_HEAD_COUNT_KV)?,
         };
         let embd = g
-            .tensor("token_embd.weight")
-            .ok_or_else(|| Error::MissingTensor("token_embd.weight".into()))?;
-        let vocab = *embd.dims.get(1).ok_or(Error::Shape("token_embd.weight"))?;
-        let shared = g.tensor("output.weight").is_none();
+            .tensor(GGUF_TOKEN_EMBD)
+            .ok_or_else(|| Error::MissingTensor(GGUF_TOKEN_EMBD.into()))?;
+        let vocab = *embd.dims.get(1).ok_or(Error::Shape(GGUF_TOKEN_EMBD))?;
+        let shared = g.tensor(GGUF_OUTPUT).is_none();
         let config = Config {
             dim,
-            hidden_dim: meta_usize(g, "llama.feed_forward_length")?,
-            layers: meta_usize(g, "llama.block_count")?,
+            hidden_dim: meta_usize(g, GGUF_FEED_FORWARD_LENGTH)?,
+            layers: meta_usize(g, GGUF_BLOCK_COUNT)?,
             heads,
             kv_heads,
             vocab,
-            seq_len: meta_usize(g, "llama.context_length")?,
+            seq_len: meta_usize(g, GGUF_CONTEXT_LENGTH)?,
             shared_classifier: shared,
             rope: RopeStyle::Interleaved,
-            rope_base: meta_f32(g, "llama.rope.freq_base", ROPE_BASE)?,
-            rms_epsilon: meta_f32(g, "llama.attention.layer_norm_rms_epsilon", RMS_EPSILON)?,
+            rope_base: meta_f32(g, GGUF_ROPE_FREQ_BASE, ROPE_BASE)?,
+            rms_epsilon: meta_f32(g, GGUF_RMS_EPSILON, RMS_EPSILON)?,
         };
         let bounds = [
             (config.dim, MAX_DIM, "dim"),
-            (config.hidden_dim, 4 * MAX_DIM, "hidden_dim"),
+            (config.hidden_dim, MAX_HIDDEN_DIM, "hidden_dim"),
             (config.layers, MAX_LAYERS, "layers"),
             (config.heads, MAX_DIM, "heads"),
             (config.kv_heads, MAX_DIM, "kv_heads"),
@@ -1315,56 +1445,54 @@ impl Model {
             }
         }
         config.validate()?;
-        if let Some(n) = g.get("llama.rope.dimension_count") {
+        if let Some(n) = g.get(GGUF_ROPE_DIMENSION_COUNT) {
             if n.as_u64() != Some(config.head_dim() as u64) {
                 return Err(Error::Unsupported("partial rotary embedding".into()));
             }
         }
-        let mut used = vec![
-            "token_embd.weight".to_string(),
-            "output_norm.weight".to_string(),
-        ];
+        let mut used = vec![GGUF_TOKEN_EMBD.to_string(), GGUF_OUTPUT_NORM.to_string()];
         if !shared {
-            used.push("output.weight".into());
+            used.push(GGUF_OUTPUT.into());
         }
         let kv_dim = config.kv_dim();
-        let embedding = g.matrix("token_embd.weight")?;
-        expect_shape(&embedding, vocab, dim, "token_embd.weight")?;
+        let embedding = g.matrix(GGUF_TOKEN_EMBD)?;
+        expect_shape(&embedding, vocab, dim, GGUF_TOKEN_EMBD)?;
         let mut layers = Vec::with_capacity(config.layers);
         for i in 0..config.layers {
-            let name = |t: &str| format!("blk.{i}.{t}.weight");
+            let name = |t: &str| gguf_layer_tensor(i, t);
             for t in [
-                "attn_norm",
-                "attn_q",
-                "attn_k",
-                "attn_v",
-                "attn_output",
-                "ffn_norm",
-                "ffn_gate",
-                "ffn_down",
-                "ffn_up",
+                GGUF_ATTN_NORM,
+                GGUF_ATTN_Q,
+                GGUF_ATTN_K,
+                GGUF_ATTN_V,
+                GGUF_ATTN_OUTPUT,
+                GGUF_FFN_NORM,
+                GGUF_FFN_GATE,
+                GGUF_FFN_DOWN,
+                GGUF_FFN_UP,
             ] {
                 used.push(name(t));
             }
-            let m = |t: &str, rows, cols, what| -> Result<Matrix, Error> {
+            // A shape mismatch names the tensor.
+            let m = |t: &'static str, rows, cols| -> Result<Matrix, Error> {
                 let m = g.matrix(&name(t))?;
-                expect_shape(&m, rows, cols, what)?;
+                expect_shape(&m, rows, cols, t)?;
                 Ok(m)
             };
-            let rms_attention = g.vector(&name("attn_norm"))?;
-            expect_len(&rms_attention, dim, "attn_norm")?;
-            let rms_ffn = g.vector(&name("ffn_norm"))?;
-            expect_len(&rms_ffn, dim, "ffn_norm")?;
+            let rms_attention = g.vector(&name(GGUF_ATTN_NORM))?;
+            expect_len(&rms_attention, dim, GGUF_ATTN_NORM)?;
+            let rms_ffn = g.vector(&name(GGUF_FFN_NORM))?;
+            expect_len(&rms_ffn, dim, GGUF_FFN_NORM)?;
             layers.push(Layer {
                 rms_attention,
-                wq: m("attn_q", dim, dim, "attn_q")?,
-                wk: m("attn_k", kv_dim, dim, "attn_k")?,
-                wv: m("attn_v", kv_dim, dim, "attn_v")?,
-                wo: m("attn_output", dim, dim, "attn_output")?,
+                wq: m(GGUF_ATTN_Q, dim, dim)?,
+                wk: m(GGUF_ATTN_K, kv_dim, dim)?,
+                wv: m(GGUF_ATTN_V, kv_dim, dim)?,
+                wo: m(GGUF_ATTN_OUTPUT, dim, dim)?,
                 rms_ffn,
-                w1: m("ffn_gate", config.hidden_dim, dim, "ffn_gate")?,
-                w2: m("ffn_down", dim, config.hidden_dim, "ffn_down")?,
-                w3: m("ffn_up", config.hidden_dim, dim, "ffn_up")?,
+                w1: m(GGUF_FFN_GATE, config.hidden_dim, dim)?,
+                w2: m(GGUF_FFN_DOWN, dim, config.hidden_dim)?,
+                w3: m(GGUF_FFN_UP, config.hidden_dim, dim)?,
             });
         }
         if let Some(extra) = g.tensors().iter().find(|t| !used.contains(&t.name)) {
@@ -1373,13 +1501,13 @@ impl Model {
                 extra.name
             )));
         }
-        let rms_final = g.vector("output_norm.weight")?;
+        let rms_final = g.vector(GGUF_OUTPUT_NORM)?;
         expect_len(&rms_final, dim, "output_norm")?;
         let classifier = if shared {
             embedding.clone()
         } else {
-            let m = g.matrix("output.weight")?;
-            expect_shape(&m, vocab, dim, "output.weight")?;
+            let m = g.matrix(GGUF_OUTPUT)?;
+            expect_shape(&m, vocab, dim, GGUF_OUTPUT)?;
             m
         };
         Ok(Self {
@@ -1406,25 +1534,22 @@ impl Model {
         let u32v = |v: usize| Value::U32(v as u32);
         let mut meta = vec![
             (
-                "general.architecture".to_string(),
-                Value::String("llama".into()),
+                GGUF_ARCHITECTURE.to_string(),
+                Value::String(GGUF_LLAMA.into()),
             ),
             (
-                "general.alignment".to_string(),
+                gguf::ALIGNMENT_KEY.to_string(),
                 Value::U32(gguf::DEFAULT_ALIGNMENT as u32),
             ),
-            ("llama.embedding_length".into(), u32v(c.dim)),
-            ("llama.feed_forward_length".into(), u32v(c.hidden_dim)),
-            ("llama.block_count".into(), u32v(c.layers)),
-            ("llama.attention.head_count".into(), u32v(c.heads)),
-            ("llama.attention.head_count_kv".into(), u32v(c.kv_heads)),
-            ("llama.context_length".into(), u32v(c.seq_len)),
-            ("llama.rope.dimension_count".into(), u32v(c.head_dim())),
-            ("llama.rope.freq_base".into(), Value::F32(c.rope_base)),
-            (
-                "llama.attention.layer_norm_rms_epsilon".into(),
-                Value::F32(c.rms_epsilon),
-            ),
+            (GGUF_EMBEDDING_LENGTH.into(), u32v(c.dim)),
+            (GGUF_FEED_FORWARD_LENGTH.into(), u32v(c.hidden_dim)),
+            (GGUF_BLOCK_COUNT.into(), u32v(c.layers)),
+            (GGUF_HEAD_COUNT.into(), u32v(c.heads)),
+            (GGUF_HEAD_COUNT_KV.into(), u32v(c.kv_heads)),
+            (GGUF_CONTEXT_LENGTH.into(), u32v(c.seq_len)),
+            (GGUF_ROPE_DIMENSION_COUNT.into(), u32v(c.head_dim())),
+            (GGUF_ROPE_FREQ_BASE.into(), Value::F32(c.rope_base)),
+            (GGUF_RMS_EPSILON.into(), Value::F32(c.rms_epsilon)),
         ];
         if let Some(t) = tokenizer {
             let mut tokens = Vec::with_capacity(t.vocab());
@@ -1432,17 +1557,17 @@ impl Model {
             for id in 0..t.vocab() as u32 {
                 let piece = String::from_utf8(t.piece(id).expect("id").to_vec())
                     .map_err(|_| Error::Unsupported("non-UTF-8 vocabulary piece".into()))?;
-                tokens.push(Value::String(piece.replace(' ', "\u{2581}")));
+                tokens.push(Value::String(piece.replace(' ', SENTENCEPIECE_SPACE)));
                 scores.push(Value::F32(t.score(id).expect("id")));
             }
-            meta.push(("tokenizer.ggml.model".into(), Value::String("llama".into())));
-            meta.push(("tokenizer.ggml.tokens".into(), Value::Array(tokens)));
-            meta.push(("tokenizer.ggml.scores".into(), Value::Array(scores)));
-            meta.push(("tokenizer.ggml.bos_token_id".into(), Value::U32(BOS)));
             meta.push((
-                "tokenizer.ggml.eos_token_id".into(),
-                Value::U32(crate::tokenizer::EOS),
+                GGUF_TOKENIZER_MODEL.into(),
+                Value::String(GGUF_TOKENIZER_LLAMA.into()),
             ));
+            meta.push((GGUF_TOKENIZER_TOKENS.into(), Value::Array(tokens)));
+            meta.push((GGUF_TOKENIZER_SCORES.into(), Value::Array(scores)));
+            meta.push((GGUF_BOS_TOKEN_ID.into(), Value::U32(BOS)));
+            meta.push((GGUF_EOS_TOKEN_ID.into(), Value::U32(crate::tokenizer::EOS)));
         }
         let mat = |name: String, m: &Matrix| -> Result<TensorData, Error> {
             Ok(TensorData {
@@ -1458,22 +1583,22 @@ impl Model {
             ty: GgmlType::F32,
             bytes: f32_bytes(v),
         };
-        let mut tensors = vec![mat("token_embd.weight".into(), &self.embedding)?];
+        let mut tensors = vec![mat(GGUF_TOKEN_EMBD.into(), &self.embedding)?];
         for (i, l) in self.layers.iter().enumerate() {
-            let n = |t: &str| format!("blk.{i}.{t}.weight");
-            tensors.push(vec(n("attn_norm"), &l.rms_attention));
-            tensors.push(mat(n("attn_q"), &l.wq)?);
-            tensors.push(mat(n("attn_k"), &l.wk)?);
-            tensors.push(mat(n("attn_v"), &l.wv)?);
-            tensors.push(mat(n("attn_output"), &l.wo)?);
-            tensors.push(vec(n("ffn_norm"), &l.rms_ffn));
-            tensors.push(mat(n("ffn_gate"), &l.w1)?);
-            tensors.push(mat(n("ffn_down"), &l.w2)?);
-            tensors.push(mat(n("ffn_up"), &l.w3)?);
+            let n = |t: &str| gguf_layer_tensor(i, t);
+            tensors.push(vec(n(GGUF_ATTN_NORM), &l.rms_attention));
+            tensors.push(mat(n(GGUF_ATTN_Q), &l.wq)?);
+            tensors.push(mat(n(GGUF_ATTN_K), &l.wk)?);
+            tensors.push(mat(n(GGUF_ATTN_V), &l.wv)?);
+            tensors.push(mat(n(GGUF_ATTN_OUTPUT), &l.wo)?);
+            tensors.push(vec(n(GGUF_FFN_NORM), &l.rms_ffn));
+            tensors.push(mat(n(GGUF_FFN_GATE), &l.w1)?);
+            tensors.push(mat(n(GGUF_FFN_DOWN), &l.w2)?);
+            tensors.push(mat(n(GGUF_FFN_UP), &l.w3)?);
         }
-        tensors.push(vec("output_norm.weight".into(), &self.rms_final));
+        tensors.push(vec(GGUF_OUTPUT_NORM.into(), &self.rms_final));
         if !c.shared_classifier {
-            tensors.push(mat("output.weight".into(), &self.classifier)?);
+            tensors.push(mat(GGUF_OUTPUT.into(), &self.classifier)?);
         }
         gguf::write(&meta, &tensors)
     }
@@ -1483,11 +1608,11 @@ impl Model {
     /// ..., `model.norm.weight`, optional `lm_head.weight`) with `rotate_half`
     /// RoPE. Matrices in F32, F16, BF16 or FP8 borrow the file's bytes.
     pub fn from_safetensors(st: &SafeTensors, hf: HfConfig) -> Result<Self, Error> {
-        let embedding = st.matrix("model.embed_tokens.weight")?;
+        let embedding = st.matrix(HF_EMBED_TOKENS)?;
         let (vocab, dim) = (embedding.rows(), embedding.cols());
         let mut layers_n = 0usize;
         while st
-            .get(&format!("model.layers.{layers_n}.input_layernorm.weight"))
+            .get(&hf_layer_tensor(layers_n, HF_INPUT_LAYERNORM))
             .is_some()
         {
             layers_n += 1;
@@ -1495,8 +1620,8 @@ impl Model {
                 return Err(Error::Limit("layers"));
             }
         }
-        let gate0 = st.matrix("model.layers.0.mlp.gate_proj.weight")?;
-        let shared = st.get("lm_head.weight").is_none();
+        let gate0 = st.matrix(&hf_layer_tensor(0, HF_GATE_PROJ))?;
+        let shared = st.get(HF_LM_HEAD).is_none();
         let config = Config {
             dim,
             hidden_dim: gate0.rows(),
@@ -1518,53 +1643,52 @@ impl Model {
             || config.seq_len > MAX_SEQ_LEN
             || dim > MAX_DIM
             || vocab > MAX_VOCAB
-            || config.hidden_dim > 4 * MAX_DIM
+            || config.hidden_dim > MAX_HIDDEN_DIM
         {
             return Err(Error::Limit("safetensors hyperparameters"));
         }
         config.validate()?;
         let kv_dim = config.kv_dim();
-        let mut used = vec![
-            "model.embed_tokens.weight".to_string(),
-            "model.norm.weight".into(),
-        ];
+        let mut used = vec![HF_EMBED_TOKENS.to_string(), HF_NORM.into()];
         if !shared {
-            used.push("lm_head.weight".into());
+            used.push(HF_LM_HEAD.into());
         }
         // FP8 matrices carry a scalar `<name>_scale` companion (see
         // `SafeTensors::matrix`).
-        for name in ["model.embed_tokens.weight", "lm_head.weight"] {
-            let scale = format!("{name}_scale");
+        for name in [HF_EMBED_TOKENS, HF_LM_HEAD] {
+            let scale = format!("{name}{FP8_SCALE_SUFFIX}");
             if used.iter().any(|u| u == name) && st.get(&scale).is_some() {
                 used.push(scale);
             }
         }
         let mut layers = Vec::with_capacity(layers_n);
         for i in 0..layers_n {
-            let p = format!("model.layers.{i}.");
             let mut m = |t: &str, rows, cols| -> Result<Matrix, Error> {
-                let name = format!("{p}{t}.weight");
+                let name = hf_layer_tensor(i, t);
                 let m = st.matrix(&name)?;
                 expect_shape(&m, rows, cols, "safetensors projection shape")?;
                 used.push(name.clone());
-                if st.get(&format!("{name}_scale")).is_some() {
-                    used.push(format!("{name}_scale"));
+                let scale = format!("{name}{FP8_SCALE_SUFFIX}");
+                if st.get(&scale).is_some() {
+                    used.push(scale);
                 }
                 Ok(m)
             };
-            let wq = m("self_attn.q_proj", dim, dim)?;
-            let wk = m("self_attn.k_proj", kv_dim, dim)?;
-            let wv = m("self_attn.v_proj", kv_dim, dim)?;
-            let wo = m("self_attn.o_proj", dim, dim)?;
-            let w1 = m("mlp.gate_proj", config.hidden_dim, dim)?;
-            let w2 = m("mlp.down_proj", dim, config.hidden_dim)?;
-            let w3 = m("mlp.up_proj", config.hidden_dim, dim)?;
-            let rms_attention = st.vector(&format!("{p}input_layernorm.weight"))?;
-            expect_len(&rms_attention, dim, "input_layernorm")?;
-            let rms_ffn = st.vector(&format!("{p}post_attention_layernorm.weight"))?;
-            expect_len(&rms_ffn, dim, "post_attention_layernorm")?;
-            used.push(format!("{p}input_layernorm.weight"));
-            used.push(format!("{p}post_attention_layernorm.weight"));
+            let wq = m(HF_Q_PROJ, dim, dim)?;
+            let wk = m(HF_K_PROJ, kv_dim, dim)?;
+            let wv = m(HF_V_PROJ, kv_dim, dim)?;
+            let wo = m(HF_O_PROJ, dim, dim)?;
+            let w1 = m(HF_GATE_PROJ, config.hidden_dim, dim)?;
+            let w2 = m(HF_DOWN_PROJ, dim, config.hidden_dim)?;
+            let w3 = m(HF_UP_PROJ, config.hidden_dim, dim)?;
+            let input_norm = hf_layer_tensor(i, HF_INPUT_LAYERNORM);
+            let rms_attention = st.vector(&input_norm)?;
+            expect_len(&rms_attention, dim, HF_INPUT_LAYERNORM)?;
+            let post_norm = hf_layer_tensor(i, HF_POST_ATTENTION_LAYERNORM);
+            let rms_ffn = st.vector(&post_norm)?;
+            expect_len(&rms_ffn, dim, HF_POST_ATTENTION_LAYERNORM)?;
+            used.push(input_norm);
+            used.push(post_norm);
             layers.push(Layer {
                 rms_attention,
                 wq,
@@ -1583,13 +1707,13 @@ impl Model {
                 extra.name
             )));
         }
-        let rms_final = st.vector("model.norm.weight")?;
+        let rms_final = st.vector(HF_NORM)?;
         expect_len(&rms_final, dim, "model.norm")?;
         let classifier = if shared {
             embedding.clone()
         } else {
-            let m = st.matrix("lm_head.weight")?;
-            expect_shape(&m, vocab, dim, "lm_head.weight")?;
+            let m = st.matrix(HF_LM_HEAD)?;
+            expect_shape(&m, vocab, dim, HF_LM_HEAD)?;
             m
         };
         Ok(Self {
@@ -1629,7 +1753,7 @@ impl Model {
             };
             if matches!(m.format(), WeightFormat::F8E4M3 | WeightFormat::F8E5M2) {
                 tensors.push(TensorData {
-                    name: format!("{name}_scale"),
+                    name: format!("{name}{FP8_SCALE_SUFFIX}"),
                     dtype: Dtype::F32,
                     shape: vec![],
                     bytes: m.scale().to_le_bytes().to_vec(),
@@ -1644,37 +1768,31 @@ impl Model {
             Ok(())
         };
         let permute = c.rope == RopeStyle::Interleaved;
-        mat("model.embed_tokens.weight".into(), &self.embedding, None)?;
+        mat(HF_EMBED_TOKENS.into(), &self.embedding, None)?;
         let hd = c.head_dim();
         let mut vectors = Vec::new();
         for (i, l) in self.layers.iter().enumerate() {
-            let p = format!("model.layers.{i}.");
+            let name = |t: &str| hf_layer_tensor(i, t);
             let q_order = permute
                 .then(|| rows_to_half(&l.wq, c.heads, hd))
                 .transpose()?;
             let k_order = permute
                 .then(|| rows_to_half(&l.wk, c.kv_heads, hd))
                 .transpose()?;
-            mat(format!("{p}self_attn.q_proj.weight"), &l.wq, q_order)?;
-            mat(format!("{p}self_attn.k_proj.weight"), &l.wk, k_order)?;
-            mat(format!("{p}self_attn.v_proj.weight"), &l.wv, None)?;
-            mat(format!("{p}self_attn.o_proj.weight"), &l.wo, None)?;
-            mat(format!("{p}mlp.gate_proj.weight"), &l.w1, None)?;
-            mat(format!("{p}mlp.down_proj.weight"), &l.w2, None)?;
-            mat(format!("{p}mlp.up_proj.weight"), &l.w3, None)?;
-            vectors.push((
-                format!("{p}input_layernorm.weight"),
-                l.rms_attention.clone(),
-            ));
-            vectors.push((
-                format!("{p}post_attention_layernorm.weight"),
-                l.rms_ffn.clone(),
-            ));
+            mat(name(HF_Q_PROJ), &l.wq, q_order)?;
+            mat(name(HF_K_PROJ), &l.wk, k_order)?;
+            mat(name(HF_V_PROJ), &l.wv, None)?;
+            mat(name(HF_O_PROJ), &l.wo, None)?;
+            mat(name(HF_GATE_PROJ), &l.w1, None)?;
+            mat(name(HF_DOWN_PROJ), &l.w2, None)?;
+            mat(name(HF_UP_PROJ), &l.w3, None)?;
+            vectors.push((name(HF_INPUT_LAYERNORM), l.rms_attention.clone()));
+            vectors.push((name(HF_POST_ATTENTION_LAYERNORM), l.rms_ffn.clone()));
         }
         if !c.shared_classifier {
-            mat("lm_head.weight".into(), &self.classifier, None)?;
+            mat(HF_LM_HEAD.into(), &self.classifier, None)?;
         }
-        vectors.push(("model.norm.weight".into(), self.rms_final.clone()));
+        vectors.push((HF_NORM.into(), self.rms_final.clone()));
         for (name, v) in vectors {
             tensors.push(TensorData {
                 name,
@@ -1698,19 +1816,19 @@ impl Tokenizer {
     /// The `tokenizer.ggml.*` SentencePiece vocabulary of a GGUF file
     /// (`tokenizer.ggml.model = "llama"`); U+2581 is mapped back to a space.
     pub fn from_gguf(g: &Gguf) -> Result<Self, Error> {
-        match g.get("tokenizer.ggml.model").and_then(gguf::Value::as_str) {
-            Some("llama") => {}
+        match g.get(GGUF_TOKENIZER_MODEL).and_then(gguf::Value::as_str) {
+            Some(GGUF_TOKENIZER_LLAMA) => {}
             Some(other) => return Err(Error::Unsupported(format!("GGUF tokenizer {other}"))),
-            None => return Err(Error::MissingTensor("tokenizer.ggml.model".into())),
+            None => return Err(Error::MissingTensor(GGUF_TOKENIZER_MODEL.into())),
         }
         let tokens = g
-            .get("tokenizer.ggml.tokens")
+            .get(GGUF_TOKENIZER_TOKENS)
             .and_then(gguf::Value::as_array)
-            .ok_or_else(|| Error::MissingTensor("tokenizer.ggml.tokens".into()))?;
+            .ok_or_else(|| Error::MissingTensor(GGUF_TOKENIZER_TOKENS.into()))?;
         let scores = g
-            .get("tokenizer.ggml.scores")
+            .get(GGUF_TOKENIZER_SCORES)
             .and_then(gguf::Value::as_array)
-            .ok_or_else(|| Error::MissingTensor("tokenizer.ggml.scores".into()))?;
+            .ok_or_else(|| Error::MissingTensor(GGUF_TOKENIZER_SCORES.into()))?;
         if tokens.is_empty() || tokens.len() > MAX_VOCAB || tokens.len() != scores.len() {
             return Err(Error::Malformed("GGUF vocabulary"));
         }
@@ -1725,7 +1843,7 @@ impl Tokenizer {
             if piece.is_empty() {
                 return Err(Error::Malformed("empty GGUF token"));
             }
-            pieces.push(piece.replace('\u{2581}', " ").into_bytes());
+            pieces.push(piece.replace(SENTENCEPIECE_SPACE, " ").into_bytes());
             out_scores.push(score);
         }
         let max_token_length = pieces.iter().map(Vec::len).max().unwrap_or(1);

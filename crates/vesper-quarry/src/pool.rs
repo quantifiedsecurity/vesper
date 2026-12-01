@@ -61,9 +61,17 @@ impl Default for PoolLimits {
         }
     }
 }
+/// Hard ceilings of [`PoolLimits`].
+pub(crate) const MAX_POOL_FRAMES: usize = 256;
+const MAX_POOL_PINS: usize = 4096;
+
 impl PoolLimits {
     fn validate(self) -> Result<(), PoolError> {
-        if self.frames == 0 || self.frames > 256 || self.pins == 0 || self.pins > 4096 {
+        if self.frames == 0
+            || self.frames > MAX_POOL_FRAMES
+            || self.pins == 0
+            || self.pins > MAX_POOL_PINS
+        {
             Err(PoolError::Limit)
         } else {
             Ok(())

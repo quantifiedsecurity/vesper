@@ -86,9 +86,12 @@ impl std::fmt::Display for Error {
 }
 impl std::error::Error for Error {}
 
+/// Longest tensor or dimension name, in bytes.
+const MAX_NAME_BYTES: usize = 128;
+
 pub(crate) fn valid_name(name: &str) -> bool {
     !name.is_empty()
-        && name.len() <= 128
+        && name.len() <= MAX_NAME_BYTES
         && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 

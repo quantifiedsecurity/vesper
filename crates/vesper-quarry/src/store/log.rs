@@ -28,12 +28,16 @@
 //! then *drops* the previous region from the header.
 use super::error::{corrupt, overflow, StoreError, StoreErrorKind, StoreResult};
 use crate::device::{Device, FileId};
-use crate::page::{crc32c, crc32c_update, PAGE_SIZE};
+use crate::page::{crc32c, crc32c_update, CRC32C_XOR, PAGE_SIZE};
+use crate::wal::{FRAME_CRC, FRAME_HEADER, FRAME_LEN, FRAME_LSN};
+use std::mem::size_of;
 
 pub const LOG_HEADER_BYTES: u64 = 128;
 #[cfg(test)]
 const MAGIC: &[u8; 8] = b"QRYWAL02";
 const LOG_HDR_SLOT_LEN: usize = 64;
+/// Header slots; header sequences alternate between them.
+const LOG_HDR_SLOTS: u64 = 2;
 const LOG_HDR_CRC_OFF: usize = 60;
 const LOG_HDR_FIELD_LEN: usize = 8;
 const LOG_HDR_HSEQ: usize = 0;
@@ -45,14 +49,42 @@ const LOG_HDR_PREV_END: usize = 5;
 const LOG_HDR_CUR_REGION: usize = 6;
 const LOG_HDR_REGION_KIB: usize = 7;
 const LOG_HDR_VALID: u64 = 1;
-const FRAME_HEADER: usize = 16;
 /// Region sizes: 64 KiB to 128 MiB.
-#[cfg(test)]
 pub(crate) const MIN_REGION_KIB: u32 = 64;
-#[cfg(test)]
 pub(crate) const MAX_REGION_KIB: u32 = 128 << 10;
+/// Region sizes are whole KiB: bytes = KiB << this.
+pub(crate) const KIB_SHIFT: u32 = 10;
 /// Largest payload: a full page image plus its fixed fields.
-pub const MAX_LOG_PAYLOAD: usize = PAGE_SIZE + 64;
+pub const MAX_LOG_PAYLOAD: usize = PAGE_SIZE + RECORD_FIXED_BYTES;
+/// Room for a record's fixed fields beside its page bytes.
+const RECORD_FIXED_BYTES: usize = 64;
+
+// Record tags (the first payload byte).
+const TAG_PAGE_IMAGE: u64 = 1;
+const TAG_PAGE_DIFF: u64 = 2;
+const TAG_COMMIT: u64 = 3;
+/// Where a page image's bytes start: after the tag and the page id.
+const IMAGE_BYTES_AT: usize = 1 + size_of::<u64>();
+
+// `store_log_record_decode` output: header words (tag, page or txn,
+// prev_lsn or ts, range count), then per diff range its offset, length
+// and position in the payload.
+const DEC_HDR_WORDS: usize = 4;
+const DEC_TAG: usize = 0;
+const DEC_PAGE_OR_TXN: usize = 1;
+const DEC_PREV_LSN_OR_TS: usize = 2;
+const DEC_RANGE_COUNT: usize = 3;
+const DEC_RANGE_WORDS: usize = 3;
+const DEC_RANGE_LEN: usize = 1;
+const DEC_RANGE_AT: usize = 2;
+/// Diff ranges decoded without a heap buffer.
+const DEC_STACK_RANGES: usize = 64;
+// `store_log_record_decode` status codes (0 is success).
+const DEC_TRUNCATED: u64 = 1;
+const DEC_UNKNOWN_TAG: u64 = 2;
+const DEC_DIFF_RANGE: u64 = 3;
+const DEC_TRAILING: u64 = 4;
+const DEC_GROW: u64 = 5;
 
 /// One logged action of the table store.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -83,7 +115,7 @@ impl StoreRecord {
         let mut out = Vec::new();
         match self {
             Self::PageImage { page, bytes } => {
-                out.push(1);
+                out.push(TAG_PAGE_IMAGE as u8);
                 out.extend_from_slice(&page.to_le_bytes());
                 out.extend_from_slice(bytes);
             }
@@ -92,7 +124,7 @@ impl StoreRecord {
                 prev_lsn,
                 ranges,
             } => {
-                out.push(2);
+                out.push(TAG_PAGE_DIFF as u8);
                 out.extend_from_slice(&page.to_le_bytes());
                 out.extend_from_slice(&prev_lsn.to_le_bytes());
                 out.extend_from_slice(&(ranges.len() as u16).to_le_bytes());
@@ -103,7 +135,7 @@ impl StoreRecord {
                 }
             }
             Self::Commit { txn, ts } => {
-                out.push(3);
+                out.push(TAG_COMMIT as u8);
                 out.extend_from_slice(&txn.to_le_bytes());
                 out.extend_from_slice(&ts.to_le_bytes());
             }
@@ -113,12 +145,12 @@ impl StoreRecord {
     /// Strict decode: unknown tags, bad lengths, overlapping or out-of-page
     /// ranges and trailing bytes are `Corrupt`.
     pub fn decode(payload: &[u8]) -> StoreResult<Self> {
-        let mut hdr = [0u64; 4];
-        let mut stack_ranges = [0u64; 64 * 3];
+        let mut hdr = [0u64; DEC_HDR_WORDS];
+        let mut stack_ranges = [0u64; DEC_STACK_RANGES * DEC_RANGE_WORDS];
         let mut heap_ranges = Vec::new();
         let mut status =
             crate::port::binding::store_log_record_decode(payload, &mut hdr, &mut stack_ranges);
-        if status == 5 {
+        if status == DEC_GROW {
             heap_ranges.resize(payload.len(), 0);
             status =
                 crate::port::binding::store_log_record_decode(payload, &mut hdr, &mut heap_ranges);
@@ -130,36 +162,36 @@ impl StoreRecord {
         };
         match status {
             0 => {}
-            1 => return Err(corrupt("truncated store log record")),
-            2 => return Err(corrupt("unknown store log record tag")),
-            3 => return Err(corrupt("page diff range")),
-            4 => return Err(corrupt("trailing store log record bytes")),
+            DEC_TRUNCATED => return Err(corrupt("truncated store log record")),
+            DEC_UNKNOWN_TAG => return Err(corrupt("unknown store log record tag")),
+            DEC_DIFF_RANGE => return Err(corrupt("page diff range")),
+            DEC_TRAILING => return Err(corrupt("trailing store log record bytes")),
             _ => return Err(corrupt("store log record")),
         }
-        match hdr[0] {
-            1 => Ok(Self::PageImage {
-                page: hdr[1],
-                bytes: payload[9..9 + PAGE_SIZE].to_vec(),
+        match hdr[DEC_TAG] {
+            TAG_PAGE_IMAGE => Ok(Self::PageImage {
+                page: hdr[DEC_PAGE_OR_TXN],
+                bytes: payload[IMAGE_BYTES_AT..IMAGE_BYTES_AT + PAGE_SIZE].to_vec(),
             }),
-            2 => {
-                let count = hdr[3] as usize;
+            TAG_PAGE_DIFF => {
+                let count = hdr[DEC_RANGE_COUNT] as usize;
                 let mut ranges = Vec::with_capacity(count);
                 for i in 0..count {
-                    let rb = i * 3;
+                    let rb = i * DEC_RANGE_WORDS;
                     let off = ranges_buf[rb] as u16;
-                    let len = ranges_buf[rb + 1] as usize;
-                    let at = ranges_buf[rb + 2] as usize;
+                    let len = ranges_buf[rb + DEC_RANGE_LEN] as usize;
+                    let at = ranges_buf[rb + DEC_RANGE_AT] as usize;
                     ranges.push((off, payload[at..at + len].to_vec()));
                 }
                 Ok(Self::PageDiff {
-                    page: hdr[1],
-                    prev_lsn: hdr[2],
+                    page: hdr[DEC_PAGE_OR_TXN],
+                    prev_lsn: hdr[DEC_PREV_LSN_OR_TS],
                     ranges,
                 })
             }
             _ => Ok(Self::Commit {
-                txn: hdr[1],
-                ts: hdr[2],
+                txn: hdr[DEC_PAGE_OR_TXN],
+                ts: hdr[DEC_PREV_LSN_OR_TS],
             }),
         }
     }
@@ -229,10 +261,10 @@ impl Header {
 }
 
 fn frame_crc(gen: u64, len: u32, lsn: u64, payload: &[u8]) -> u32 {
-    let mut c = crc32c_update(!0, &gen.to_le_bytes());
+    let mut c = crc32c_update(CRC32C_XOR, &gen.to_le_bytes());
     c = crc32c_update(c, &len.to_le_bytes());
     c = crc32c_update(c, &lsn.to_le_bytes());
-    !crc32c_update(c, payload)
+    CRC32C_XOR ^ crc32c_update(c, payload)
 }
 
 /// Result of reading the log at open.
@@ -266,9 +298,9 @@ fn read_frames(bytes: &[u8], gen: u64, base: u64) -> StoreResult<Frames> {
         let Some(h) = bytes.get(at..at + FRAME_HEADER) else {
             break Some(LogTail::TornHeader);
         };
-        let len = u32::from_le_bytes(h[..4].try_into().expect("4"));
-        let lsn = u64::from_le_bytes(h[4..12].try_into().expect("8"));
-        let crc = u32::from_le_bytes(h[12..16].try_into().expect("4"));
+        let len = u32::from_le_bytes(h[FRAME_LEN].try_into().expect("4"));
+        let lsn = u64::from_le_bytes(h[FRAME_LSN].try_into().expect("8"));
+        let crc = u32::from_le_bytes(h[FRAME_CRC].try_into().expect("4"));
         if len as usize > MAX_LOG_PAYLOAD {
             break Some(LogTail::Oversize);
         }
@@ -324,14 +356,16 @@ pub(crate) fn scan(dev: &mut impl Device) -> StoreResult<Option<LogScan>> {
     }
     let mut head = [0u8; LOG_HEADER_BYTES as usize];
     dev.read_at(FileId::Wal, 0, &mut head)?;
-    let Some(h) = [Header::decode(&head[..64]), Header::decode(&head[64..])]
-        .into_iter()
-        .flatten()
-        .max_by_key(|h| h.hseq)
-    else {
+    let Some(h) = [
+        Header::decode(&head[..LOG_HDR_SLOT_LEN]),
+        Header::decode(&head[LOG_HDR_SLOT_LEN..]),
+    ]
+    .into_iter()
+    .flatten()
+    .max_by_key(|h| h.hseq) else {
         return Ok(None);
     };
-    let region_bytes = u64::from(h.region_kib) << 10;
+    let region_bytes = u64::from(h.region_kib) << KIB_SHIFT;
     let read_region = |dev: &mut dyn FnMut(u64, &mut [u8]) -> StoreResult<()>,
                        region: u8,
                        want: u64|
@@ -453,9 +487,13 @@ impl StoreLog {
             prev_base,
             prev_end,
             cur_region: self.cur_region,
-            region_kib: (self.region_bytes >> 10) as u32,
+            region_kib: (self.region_bytes >> KIB_SHIFT) as u32,
         };
-        dev.write_at(FileId::Wal, (hseq % 2) * 64, &header.encode())?;
+        dev.write_at(
+            FileId::Wal,
+            (hseq % LOG_HDR_SLOTS) * LOG_HDR_SLOT_LEN as u64,
+            &header.encode(),
+        )?;
         dev.sync(FileId::Wal)?;
         self.hseq = hseq;
         Ok(())

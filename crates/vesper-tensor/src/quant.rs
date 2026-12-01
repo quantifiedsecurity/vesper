@@ -65,9 +65,9 @@ impl WeightFormat {
     /// Bytes per block.
     pub const fn block_bytes(self) -> usize {
         match self {
-            Self::F32 => 4,
-            Self::F16 | Self::Bf16 => 2,
-            Self::F8E4M3 | Self::F8E5M2 => 1,
+            Self::F32 => size_of::<f32>(),
+            Self::F16 | Self::Bf16 => size_of::<u16>(),
+            Self::F8E4M3 | Self::F8E5M2 => size_of::<u8>(),
             Self::Q8_0 => Q8_0_BYTES,
             Self::Q4_0 => Q4_0_BYTES,
             Self::Q4K => Q4_K_BYTES,
@@ -96,18 +96,31 @@ impl WeightFormat {
     }
 }
 
+/// The port's `WeightFormat` codes (`FORMAT_*` in `vesper/src/rows.ves`).
+mod format_code {
+    pub const F32: u8 = 0;
+    pub const F16: u8 = 1;
+    pub const BF16: u8 = 2;
+    pub const Q8_0: u8 = 3;
+    pub const Q4_0: u8 = 4;
+    pub const Q4_K: u8 = 5;
+    pub const MXFP4: u8 = 6;
+    pub const F8E4M3: u8 = 7;
+    pub const F8E5M2: u8 = 8;
+}
+
 /// The port's code for a format (`decode_piece` in `vesper/src/rows.ves`).
 fn port_format(format: WeightFormat) -> u8 {
     match format {
-        WeightFormat::F32 => 0,
-        WeightFormat::F16 => 1,
-        WeightFormat::Bf16 => 2,
-        WeightFormat::Q8_0 => 3,
-        WeightFormat::Q4_0 => 4,
-        WeightFormat::Q4K => 5,
-        WeightFormat::Mxfp4 => 6,
-        WeightFormat::F8E4M3 => 7,
-        WeightFormat::F8E5M2 => 8,
+        WeightFormat::F32 => format_code::F32,
+        WeightFormat::F16 => format_code::F16,
+        WeightFormat::Bf16 => format_code::BF16,
+        WeightFormat::Q8_0 => format_code::Q8_0,
+        WeightFormat::Q4_0 => format_code::Q4_0,
+        WeightFormat::Q4K => format_code::Q4_K,
+        WeightFormat::Mxfp4 => format_code::MXFP4,
+        WeightFormat::F8E4M3 => format_code::F8E4M3,
+        WeightFormat::F8E5M2 => format_code::F8E5M2,
     }
 }
 
@@ -236,7 +249,7 @@ impl Matrix {
     /// Payload bytes of the weights (excluding container overhead).
     pub fn payload_bytes(&self) -> usize {
         match &self.storage {
-            Storage::F32(data) => data.len() * 4,
+            Storage::F32(data) => data.len() * size_of::<f32>(),
             Storage::Bytes(bytes) => bytes.len(),
         }
     }

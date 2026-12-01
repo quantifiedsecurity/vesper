@@ -116,12 +116,12 @@ pub fn bench_leaf_pages(n: usize) -> Vec<Vec<u8>> {
 /// Decode every page of [`bench_leaf_pages`]; a digest of the entries.
 #[doc(hidden)]
 pub fn bench_leaf_decode(pages: &[Vec<u8>]) -> u64 {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut h = BENCH_HASH_SEED;
     for b in pages {
         let (_, entries) = pages::leaf_decode(b).expect("valid leaf");
         for e in &entries {
             h = (h ^ e.key.rowid ^ e.key.inv_ts.rotate_left(17) ^ e.values.len() as u64)
-                .wrapping_mul(0x100_0000_01b3);
+                .wrapping_mul(BENCH_HASH_PRIME);
         }
     }
     h
@@ -135,17 +135,19 @@ use crate::execute::{DataSet, QueryResult};
 use crate::page::PAGE_SIZE;
 use crate::plan::RelPlan;
 use crate::vector::VectorEngine;
+use crate::wal::{BENCH_HASH_PRIME, BENCH_HASH_SEED};
 use crate::{
     identifier, ColumnDef, DdlChange, HermeticCatalog, Limits, ParamDef, ScalarType, Value,
 };
 use btree::{Pager, TreeCfg};
 use error::{corrupt, limit, overflow};
 use frames::{lock, Core, Io, SharedFrame};
-use log::StoreLog;
+use log::{StoreLog, KIB_SHIFT, MAX_REGION_KIB, MIN_REGION_KIB};
 use pages::{
     check_structure, decode_fsm, encode_fsm, format, kind, layout_of, leaf_compact, leaf_garbage,
-    new_page, page_lsn, Entry, IndexMeta, Key, Meta, Page, TableMeta, FSM_CAPACITY, FSM_PAGE,
-    INTERNAL_CAP, KIND_FSM, KIND_INTERNAL, KIND_LEAF, KIND_META, META_PAGE,
+    new_page, page_lsn, Entry, IndexMeta, Key, Meta, Page, TableMeta, CHECKSUM_BYTES, FIXED_PAGES,
+    FSM_CAPACITY, FSM_PAGE, INTERNAL_CAP, KIND_FSM, KIND_INTERNAL, KIND_LEAF, KIND_META, LSN_BYTES,
+    META_PAGE,
 };
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
@@ -155,6 +157,47 @@ use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 /// Largest variable-width payload (text and bytes) of one row, so that any
 /// leaf can always be split into two pages.
 pub const MAX_ROW_BYTES: usize = 4096;
+
+/// Bounds of [`StoreLimits::pool_frames`].
+const MIN_POOL_FRAMES: usize = 4;
+const MAX_POOL_FRAMES: usize = 4096;
+/// Smallest [`StoreLimits::max_pages`]; the largest is [`FSM_CAPACITY`].
+const MIN_PAGES: u64 = 8;
+/// Bounds of [`StoreLimits::log_region_bytes`], which the log header
+/// records in KiB.
+const MIN_REGION_BYTES: u64 = (MIN_REGION_KIB as u64) << KIB_SHIFT;
+const MAX_REGION_BYTES: u64 = (MAX_REGION_KIB as u64) << KIB_SHIFT;
+/// [`StoreLimits::log_region_bytes`] is a whole number of KiB.
+const REGION_GRANULE: u64 = 1 << KIB_SHIFT;
+/// Largest [`StoreLimits::max_active_txns`].
+const MAX_ACTIVE_TXNS: usize = 1024;
+/// Largest [`StoreLimits::max_txn_writes`].
+const MAX_TXN_WRITES: usize = 100_000;
+/// Bounds of [`StoreLimits::max_group_pages`].
+const MIN_GROUP_PAGES: usize = 8;
+const MAX_GROUP_PAGES: usize = 4096;
+/// Largest [`StoreLimits::checkpoint_step_pages`].
+const MAX_CHECKPOINT_STEP_PAGES: usize = 4096;
+/// Smallest [`StoreLimits::btree_fanout`]; the largest is [`INTERNAL_CAP`].
+const MIN_FANOUT: usize = 3;
+/// Bounds of [`StoreLimits::leaf_max_versions`].
+const MIN_LEAF_VERSIONS: usize = 2;
+const MAX_LEAF_VERSIONS: usize = 4096;
+
+/// Changed byte ranges closer than this are merged into one diff range.
+const DIFF_MERGE_GAP: usize = 8;
+/// A commit starts a checkpoint once `1 / CHECKPOINT_FILL_DIVISOR` of the
+/// current log region is used.
+const CHECKPOINT_FILL_DIVISOR: u64 = 2;
+/// Tries to append a commit group: the second follows a checkpoint that
+/// frees log space.
+const GROUP_APPEND_ATTEMPTS: usize = 2;
+/// Vacuum's first batch of victims is `max_group_pages / VACUUM_FIRST_BATCH_DIVISOR`
+/// versions, halved while a group exceeds its page budget.
+const VACUUM_FIRST_BATCH_DIVISOR: usize = 4;
+/// Pages of a compaction group's budget kept for pages other than the
+/// compacted leaves.
+const COMPACT_GROUP_SPARE_PAGES: usize = 4;
 
 /// Limits may be lowered, never raised above the hard ceilings.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -197,16 +240,16 @@ impl Default for StoreLimits {
 }
 impl StoreLimits {
     fn validate(self) -> StoreResult<()> {
-        let ok = (4..=4096).contains(&self.pool_frames)
-            && (8..=FSM_CAPACITY).contains(&self.max_pages)
-            && (64 << 10..=128 << 20).contains(&self.log_region_bytes)
-            && self.log_region_bytes.is_multiple_of(1024)
-            && (1..=1024).contains(&self.max_active_txns)
-            && (1..=100_000).contains(&self.max_txn_writes)
-            && (8..=4096).contains(&self.max_group_pages)
-            && (1..=4096).contains(&self.checkpoint_step_pages)
-            && (3..=INTERNAL_CAP).contains(&self.btree_fanout)
-            && (2..=4096).contains(&self.leaf_max_versions);
+        let ok = (MIN_POOL_FRAMES..=MAX_POOL_FRAMES).contains(&self.pool_frames)
+            && (MIN_PAGES..=FSM_CAPACITY).contains(&self.max_pages)
+            && (MIN_REGION_BYTES..=MAX_REGION_BYTES).contains(&self.log_region_bytes)
+            && self.log_region_bytes.is_multiple_of(REGION_GRANULE)
+            && (1..=MAX_ACTIVE_TXNS).contains(&self.max_active_txns)
+            && (1..=MAX_TXN_WRITES).contains(&self.max_txn_writes)
+            && (MIN_GROUP_PAGES..=MAX_GROUP_PAGES).contains(&self.max_group_pages)
+            && (1..=MAX_CHECKPOINT_STEP_PAGES).contains(&self.checkpoint_step_pages)
+            && (MIN_FANOUT..=INTERNAL_CAP).contains(&self.btree_fanout)
+            && (MIN_LEAF_VERSIONS..=MAX_LEAF_VERSIONS).contains(&self.leaf_max_versions);
         if ok {
             Ok(())
         } else {
@@ -691,8 +734,8 @@ impl<D: Device> Staging<'_, D> {
                 Some(b) if diff(&b[..], &now[..]).is_empty() => None,
                 _ => {
                     let mut bytes = now.to_vec();
-                    bytes[..8].fill(0);
-                    bytes[16..20].fill(0);
+                    bytes[LSN_BYTES].fill(0);
+                    bytes[CHECKSUM_BYTES].fill(0);
                     Some(StoreRecord::PageImage { page: id, bytes })
                 }
             };
@@ -770,7 +813,9 @@ fn diff(before: &[u8], after: &[u8]) -> Vec<(u16, Vec<u8>)> {
             i += 1;
         }
         match ranges.last_mut() {
-            Some(last) if start - last.1 < 8 && !(last.1..start).any(pages::diff_skips) => {
+            Some(last)
+                if start - last.1 < DIFF_MERGE_GAP && !(last.1..start).any(pages::diff_skips) =>
+            {
                 last.1 = i;
             }
             _ => ranges.push((start, i)),
@@ -948,7 +993,7 @@ impl<D: Device> Store<D> {
             report.created = true;
             return Ok((store, report));
         }
-        store.core.set_page_count(page_bound.max(2));
+        store.core.set_page_count(page_bound.max(FIXED_PAGES));
         let meta = Meta::decode(&store.core.copy(META_PAGE)?[..])?;
         if meta.page_count > limits.max_pages {
             return Err(limit("store has more pages than max_pages"));
@@ -1035,7 +1080,7 @@ impl<D: Device> Store<D> {
             log.flush(dev)?;
             lsns
         };
-        self.core.set_page_count(2);
+        self.core.set_page_count(FIXED_PAGES);
         self.core.install(META_PAGE, &m, lsns[0])?;
         self.core.install(FSM_PAGE, &f, lsns[1])?;
         self.writer().imaged.extend([META_PAGE, FSM_PAGE]);
@@ -2138,11 +2183,11 @@ impl<D: Device> Store<D> {
             let io = self.core.io();
             (io.log.region_used(), io.log.region_bytes())
         };
-        if w.ckpt.is_none() && used * 2 >= bytes {
+        if w.ckpt.is_none() && used * CHECKPOINT_FILL_DIVISOR >= bytes {
             self.checkpoint_begin_inner(w)?;
         }
         let view = self.view();
-        for attempt in 0..2 {
+        for attempt in 0..GROUP_APPEND_ATTEMPTS {
             let mut st = Staging {
                 core: &self.core,
                 pages: BTreeMap::new(),
@@ -2350,7 +2395,7 @@ impl<D: Device> Store<D> {
             victims.extend(collectable(&versions, &snapshots).into_iter().rev());
             // Bounded groups: halve the batch when a group would touch more
             // than `max_group_pages` pages.
-            let mut per_group = (self.limits.max_group_pages / 4).max(1);
+            let mut per_group = (self.limits.max_group_pages / VACUUM_FIRST_BATCH_DIVISOR).max(1);
             let mut done = 0;
             while done < victims.len() {
                 let chunk = &victims[done..(done + per_group).min(victims.len())];
@@ -2412,7 +2457,7 @@ impl<D: Device> Store<D> {
                     }
                 }
             }
-            for chunk in leaves.chunks(self.limits.max_group_pages - 4) {
+            for chunk in leaves.chunks(self.limits.max_group_pages - COMPACT_GROUP_SPARE_PAGES) {
                 self.run_group(w, 0, 0, None, &mut |st| {
                     for &p in chunk {
                         let b = st.page_mut(p)?;
@@ -2643,7 +2688,7 @@ impl View {
 /// the rebuilt pages. Hook of the `leaf_build_abba` example.
 #[doc(hidden)]
 pub fn bench_leaf_rebuild(pages: &[Vec<u8>]) -> u64 {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut h = BENCH_HASH_SEED;
     let mut out = vec![0u8; PAGE_SIZE];
     for b in pages {
         let (lay, entries) = pages::leaf_decode(b).expect("valid leaf");
@@ -2654,7 +2699,7 @@ pub fn bench_leaf_rebuild(pages: &[Vec<u8>]) -> u64 {
             &entries,
             usize::MAX
         ));
-        h = (h ^ pages::rd64(&out, 64) ^ out.len() as u64).wrapping_mul(0x100_0000_01b3);
+        h = (h ^ pages::rd64(&out, 64) ^ out.len() as u64).wrapping_mul(BENCH_HASH_PRIME);
     }
     h
 }

@@ -27,6 +27,8 @@ pub const QK_K: usize = 256;
 pub const Q4_K_BYTES: usize = 144;
 pub const MXFP4_BLOCK: usize = 32;
 pub const MXFP4_BYTES: usize = 17;
+/// The number of 8-bit codes, the length of each FP8 decode table.
+const FP8_CODES: usize = 1 << u8::BITS;
 
 pub fn q4_k_scale_min(j: usize, scales: &[u8]) -> (u8, u8) {
     crate::port::must(crate::port::binding::q4_k_scale_min(j as u64, scales))
@@ -149,8 +151,8 @@ impl Fp8 {
     /// [`Fp8::decode_exact`]).
     #[inline]
     pub fn decode(self, code: u8) -> f32 {
-        static E4M3: std::sync::OnceLock<[f32; 256]> = std::sync::OnceLock::new();
-        static E5M2: std::sync::OnceLock<[f32; 256]> = std::sync::OnceLock::new();
+        static E4M3: std::sync::OnceLock<[f32; FP8_CODES]> = std::sync::OnceLock::new();
+        static E5M2: std::sync::OnceLock<[f32; FP8_CODES]> = std::sync::OnceLock::new();
         let table = match self {
             Self::E4M3 => &E4M3,
             Self::E5M2 => &E5M2,

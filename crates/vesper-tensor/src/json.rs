@@ -28,6 +28,63 @@ impl Value {
     }
 }
 
+/// The tape `vesper/src/text.ves` writes and the codes it returns.
+#[cfg(vesper_port)]
+mod tape_layout {
+    /// A word's low bits are its kind.
+    pub const KIND_BITS: u32 = 4;
+    pub const KIND_MASK: u64 = (1 << KIND_BITS) - 1;
+    /// A string's offset in `strs` takes the bits from [`KIND_BITS`] up to
+    /// [`LENGTH_SHIFT`], its length the bits above.
+    pub const OFFSET_BITS: u32 = 28;
+    pub const OFFSET_MASK: u64 = (1 << OFFSET_BITS) - 1;
+    pub const LENGTH_SHIFT: u32 = 32;
+    /// The return value carries a failure code in its bits from here up.
+    pub const STATUS_SHIFT: u32 = 60;
+    /// Words per slot of the duplicate-key table.
+    pub const KEY_SLOT_WORDS: usize = 2;
+    /// The first tape: one word per [`FIRST_TAPE_BYTES_PER_WORD`] input
+    /// bytes, and the first key table one slot per
+    /// [`FIRST_KEY_BYTES_PER_SLOT`], each plus [`FIRST_SLACK`]; both grow
+    /// when the port asks.
+    pub const FIRST_TAPE_BYTES_PER_WORD: usize = 8;
+    pub const FIRST_KEY_BYTES_PER_SLOT: usize = 16;
+    pub const FIRST_SLACK: usize = 16;
+}
+
+/// Tape word kinds.
+#[cfg(vesper_port)]
+mod kind {
+    pub const NULL: u64 = 0;
+    pub const TRUE: u64 = 1;
+    pub const FALSE: u64 = 2;
+    /// Followed by a word with the value.
+    pub const INT: u64 = 3;
+    pub const STRING: u64 = 4;
+    pub const KEY: u64 = 5;
+    pub const ARRAY_OPEN: u64 = 6;
+    pub const OBJECT_OPEN: u64 = 8;
+}
+
+/// The codes `parse_json` returns above [`tape_layout::STATUS_SHIFT`].
+#[cfg(vesper_port)]
+mod json_code {
+    pub const OK: u64 = 0;
+    pub const TRAILING_BYTES: u64 = 2;
+    pub const NESTING: u64 = 3;
+    pub const DUPLICATE_KEY: u64 = 4;
+    pub const NEGATIVE: u64 = 5;
+    pub const LEADING_ZERO: u64 = 6;
+    pub const NON_INTEGER: u64 = 7;
+    pub const UNPAIRED_SURROGATE: u64 = 8;
+    pub const CONTROL_CHARACTER: u64 = 9;
+    pub const NOT_UTF8: u64 = 10;
+    /// Retry with a larger tape.
+    pub const TAPE_FULL: u64 = 11;
+    /// Retry with a larger key table.
+    pub const KEYS_FULL: u64 = 12;
+}
+
 /// Parses one header document. The package `vesper-tensor` reads it with
 /// the Vesper port (`vesper/src/text.ves`); the seed copy the compiler links
 /// runs the frozen Rust reader in `seed/src/engine/json.rs`.
@@ -42,7 +99,7 @@ pub fn parse(bytes: &[u8]) -> Result<Value, Error> {
 #[cfg(vesper_port)]
 pub fn parse(bytes: &[u8]) -> Result<Value, Error> {
     // String offsets and lengths are 28-bit fields of a tape word.
-    if bytes.len() >= 1 << 28 {
+    if bytes.len() >= 1 << tape_layout::OFFSET_BITS {
         return Err(Error::Limit("JSON header bytes"));
     }
     // The port writes every tape word and string byte before it reads it,
@@ -59,13 +116,16 @@ pub fn parse(bytes: &[u8]) -> Result<Value, Error> {
         }
         let strs = &mut strs[..bytes.len()];
         let mut levels = [0u64; MAX_DEPTH + 1];
-        let mut tape_words = bytes.len() / 8 + 16;
-        let mut key_slots = (bytes.len() / 16 + 16).next_power_of_two();
+        let mut tape_words =
+            bytes.len() / tape_layout::FIRST_TAPE_BYTES_PER_WORD + tape_layout::FIRST_SLACK;
+        let mut key_slots = (bytes.len() / tape_layout::FIRST_KEY_BYTES_PER_SLOT
+            + tape_layout::FIRST_SLACK)
+            .next_power_of_two();
         loop {
             if tape.len() < tape_words {
                 tape.resize(tape_words, 0);
             }
-            let mut keys = vec![0u64; 2 * key_slots];
+            let mut keys = vec![0u64; tape_layout::KEY_SLOT_WORDS * key_slots];
             // An integer above `u64::MAX` fails the port's checked
             // arithmetic, which `check` maps to `Error::Overflow` as the
             // Rust build returns.
@@ -79,13 +139,13 @@ pub fn parse(bytes: &[u8]) -> Result<Value, Error> {
                 ),
                 |_| BAD,
             )?;
-            let n = match r >> 60 {
-                0 => r as usize,
-                11 => {
+            let n = match r >> tape_layout::STATUS_SHIFT {
+                json_code::OK => r as usize,
+                json_code::TAPE_FULL => {
                     tape_words *= 2;
                     continue;
                 }
-                12 => {
+                json_code::KEYS_FULL => {
                     key_slots *= 2;
                     continue;
                 }
@@ -99,15 +159,15 @@ pub fn parse(bytes: &[u8]) -> Result<Value, Error> {
 #[cfg(vesper_port)]
 fn failure(code: u64) -> Error {
     match code {
-        2 => Error::Malformed("trailing bytes after JSON header"),
-        3 => Error::Limit("JSON nesting"),
-        4 => Error::Malformed("duplicate JSON key"),
-        5 => Error::Unsupported("negative JSON number".into()),
-        6 => Error::Malformed("JSON number with a leading zero"),
-        7 => Error::Unsupported("non-integer JSON number".into()),
-        8 => Error::Malformed("unpaired JSON surrogate"),
-        9 => Error::Malformed("control character in JSON string"),
-        10 => Error::Malformed("JSON string is not UTF-8"),
+        json_code::TRAILING_BYTES => Error::Malformed("trailing bytes after JSON header"),
+        json_code::NESTING => Error::Limit("JSON nesting"),
+        json_code::DUPLICATE_KEY => Error::Malformed("duplicate JSON key"),
+        json_code::NEGATIVE => Error::Unsupported("negative JSON number".into()),
+        json_code::LEADING_ZERO => Error::Malformed("JSON number with a leading zero"),
+        json_code::NON_INTEGER => Error::Unsupported("non-integer JSON number".into()),
+        json_code::UNPAIRED_SURROGATE => Error::Malformed("unpaired JSON surrogate"),
+        json_code::CONTROL_CHARACTER => Error::Malformed("control character in JSON string"),
+        json_code::NOT_UTF8 => Error::Malformed("JSON string is not UTF-8"),
         _ => BAD,
     }
 }
@@ -116,8 +176,8 @@ fn failure(code: u64) -> Error {
 #[cfg(vesper_port)]
 fn from_tape(tape: &[u64], strs: &[u8]) -> Value {
     let string = |w: u64| {
-        let start = ((w >> 4) & 0x0fff_ffff) as usize;
-        let len = (w >> 32) as usize;
+        let start = ((w >> tape_layout::KIND_BITS) & tape_layout::OFFSET_MASK) as usize;
+        let len = (w >> tape_layout::LENGTH_SHIFT) as usize;
         String::from_utf8(strs[start..start + len].to_vec()).expect("the port checked UTF-8")
     };
     // Open containers: the items or fields so far, and an object's pending key.
@@ -127,24 +187,24 @@ fn from_tape(tape: &[u64], strs: &[u8]) -> Value {
     while i < tape.len() {
         let w = tape[i];
         i += 1;
-        let v = match w & 15 {
-            0 => Value::Null,
-            1 => Value::Bool(true),
-            2 => Value::Bool(false),
-            3 => {
+        let v = match w & tape_layout::KIND_MASK {
+            kind::NULL => Value::Null,
+            kind::TRUE => Value::Bool(true),
+            kind::FALSE => Value::Bool(false),
+            kind::INT => {
                 i += 1;
                 Value::Int(tape[i - 1])
             }
-            4 => Value::String(string(w)),
-            5 => {
+            kind::STRING => Value::String(string(w)),
+            kind::KEY => {
                 stack.last_mut().expect("a key is in an object").1 = Some(string(w));
                 continue;
             }
-            6 => {
+            kind::ARRAY_OPEN => {
                 stack.push((Value::Array(Vec::new()), None));
                 continue;
             }
-            8 => {
+            kind::OBJECT_OPEN => {
                 stack.push((Value::Object(Vec::new()), None));
                 continue;
             }

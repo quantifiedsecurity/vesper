@@ -69,23 +69,11 @@ fn ty_index(ty: ScalarType) -> u64 {
     TYPES.iter().position(|t| *t == ty).unwrap_or(0) as u64
 }
 fn cmp_index(c: Cmp) -> u64 {
-    match c {
-        Cmp::Eq => 0,
-        Cmp::Ne => 1,
-        Cmp::Lt => 2,
-        Cmp::Le => 3,
-        Cmp::Gt => 4,
-        Cmp::Ge => 5,
-    }
+    CMPS.iter().position(|x| *x == c).unwrap_or(0) as u64
 }
 const CMPS: [Cmp; 6] = [Cmp::Eq, Cmp::Ne, Cmp::Lt, Cmp::Le, Cmp::Gt, Cmp::Ge];
 fn kind_index(k: JoinKind) -> u64 {
-    match k {
-        JoinKind::Inner => 0,
-        JoinKind::Left => 1,
-        JoinKind::Right => 2,
-        JoinKind::Full => 3,
-    }
+    JOINS.iter().position(|x| *x == k).unwrap_or(0) as u64
 }
 const JOINS: [JoinKind; 4] = [
     JoinKind::Inner,
@@ -93,8 +81,86 @@ const JOINS: [JoinKind; 4] = [
     JoinKind::Right,
     JoinKind::Full,
 ];
+/// Index bounds by their word in an access path.
+const BOUNDS: [IndexBound; 4] = [
+    IndexBound::Eq,
+    IndexBound::Range,
+    IndexBound::Lower,
+    IndexBound::Upper,
+];
 
-fn limit_words(l: Limits) -> [u64; 16] {
+// Value triple tags (`[tag, a, b]`, see the module docs).
+pub(crate) const VAL_NULL: u64 = 0;
+const VAL_U64: u64 = 1;
+const VAL_I64: u64 = 2;
+const VAL_F64: u64 = 3;
+const VAL_BOOL: u64 = 4;
+pub(crate) const VAL_TEXT: u64 = 5;
+pub(crate) const VAL_BYTES: u64 = 6;
+/// Words of a value triple.
+pub(crate) const VALUE_WORDS: usize = 3;
+/// The type word of an untyped expression; a type is its index plus one.
+const TYPE_WORD_NONE: u64 = 0;
+
+// Typed expression tags (see [`Dec::expr`]).
+const EXPR_COLUMN: u64 = 0;
+const EXPR_PARAM: u64 = 1;
+const EXPR_LITERAL: u64 = 2;
+const EXPR_COMPARE: u64 = 3;
+const EXPR_AND: u64 = 4;
+const EXPR_OR: u64 = 5;
+const EXPR_NOT: u64 = 6;
+const EXPR_IS_NULL: u64 = 7;
+
+// Plan node tags.
+const PLAN_SCAN: u64 = 0;
+const PLAN_FILTER: u64 = 1;
+const PLAN_JOIN: u64 = 2;
+
+/// The tag of a created table among the applied DDL changes (any other
+/// tag drops one).
+const DDL_CREATE: u64 = 0;
+
+// What a vectorized execution returns (`VMode`).
+const VMODE_ROWS: u64 = 0;
+const VMODE_AGGREGATES: u64 = 1;
+const VMODE_ORDERS: u64 = 2;
+
+// Aggregate tags (each followed by its column).
+const AGG_COUNT_ROWS: u64 = 0;
+const AGG_COUNT: u64 = 1;
+const AGG_SUM: u64 = 2;
+const AGG_MIN: u64 = 3;
+const AGG_MAX: u64 = 4;
+
+// Access path kinds (any other kind is an index join).
+const PATH_SCAN: u64 = 0;
+const PATH_INDEX: u64 = 1;
+/// Words of one binding's access path: kind, index name (offset and
+/// length), bound, outer binding, slot, rows and cost.
+const ACCESS_PATH_WORDS: usize = 8;
+
+/// Where the values of an `Aggregates` result start (after the work
+/// counter).
+const AGGREGATES_AT: usize = 1;
+/// Where the cells of a `Rows` result start (after the work counter and
+/// the row count).
+const CELLS_AT: usize = 2;
+
+/// Words of the limits input: every [`Limits`] field, then the sizes of a
+/// `Value` and a row.
+const LIMIT_WORDS: usize = 16;
+
+// Initial encoder capacities (words, text bytes) for typical calls.
+const PREPARE_WORDS: usize = 16;
+const PREPARE_TEXT: usize = 64;
+const PLAN_WORDS: usize = 64;
+/// Execution input words besides the data.
+const EXEC_FIXED_WORDS: usize = 64;
+/// Execution input text bytes besides the data's text and bytes.
+const EXEC_TEXT_SLACK: usize = 256;
+
+fn limit_words(l: Limits) -> [u64; LIMIT_WORDS] {
     [
         l.sql_bytes,
         l.tokens,
@@ -148,17 +214,17 @@ impl Enc {
     }
     fn value(&mut self, v: &Value) {
         match v {
-            Value::Null => self.words.extend([0, 0, 0]),
-            Value::U64(x) => self.words.extend([1, *x, 0]),
-            Value::I64(x) => self.words.extend([2, *x as u64, 0]),
-            Value::F64(x) => self.words.extend([3, x.to_bits(), 0]),
-            Value::Bool(x) => self.words.extend([4, u64::from(*x), 0]),
+            Value::Null => self.words.extend([VAL_NULL, 0, 0]),
+            Value::U64(x) => self.words.extend([VAL_U64, *x, 0]),
+            Value::I64(x) => self.words.extend([VAL_I64, *x as u64, 0]),
+            Value::F64(x) => self.words.extend([VAL_F64, x.to_bits(), 0]),
+            Value::Bool(x) => self.words.extend([VAL_BOOL, u64::from(*x), 0]),
             Value::Text(s) => {
-                self.w(5);
+                self.w(VAL_TEXT);
                 self.s(s);
             }
             Value::Bytes(b) => {
-                self.w(6);
+                self.w(VAL_BYTES);
                 self.bytes(b);
             }
         }
@@ -167,8 +233,8 @@ impl Enc {
     /// reads nothing but their length).
     fn value_len(&mut self, v: &Value) {
         match v {
-            Value::Text(s) => self.words.extend([5, 0, s.len() as u64]),
-            Value::Bytes(b) => self.words.extend([6, 0, b.len() as u64]),
+            Value::Text(s) => self.words.extend([VAL_TEXT, 0, s.len() as u64]),
+            Value::Bytes(b) => self.words.extend([VAL_BYTES, 0, b.len() as u64]),
             v => self.value(v),
         }
     }
@@ -234,17 +300,17 @@ impl Enc {
     }
     fn expr(&mut self, e: &TypedExpr) {
         let tag = match &e.node {
-            ExprNode::Column { .. } => 0,
-            ExprNode::Param(_) => 1,
-            ExprNode::Literal(_) => 2,
-            ExprNode::Compare(..) => 3,
-            ExprNode::And(..) => 4,
-            ExprNode::Or(..) => 5,
-            ExprNode::Not(_) => 6,
-            ExprNode::IsNull(..) => 7,
+            ExprNode::Column { .. } => EXPR_COLUMN,
+            ExprNode::Param(_) => EXPR_PARAM,
+            ExprNode::Literal(_) => EXPR_LITERAL,
+            ExprNode::Compare(..) => EXPR_COMPARE,
+            ExprNode::And(..) => EXPR_AND,
+            ExprNode::Or(..) => EXPR_OR,
+            ExprNode::Not(_) => EXPR_NOT,
+            ExprNode::IsNull(..) => EXPR_IS_NULL,
         };
         self.w(tag);
-        self.w(e.ty.map_or(0, |t| ty_index(t) + 1));
+        self.w(e.ty.map_or(TYPE_WORD_NONE, |t| ty_index(t) + 1));
         self.w(u64::from(e.nullable));
         match &e.node {
             ExprNode::Column { slot, binding } => {
@@ -277,7 +343,7 @@ impl Enc {
                 columns,
                 predicates,
             } => {
-                self.w(0);
+                self.w(PLAN_SCAN);
                 self.s(table);
                 self.w(*binding as u64);
                 self.w(columns.len() as u64);
@@ -290,12 +356,12 @@ impl Enc {
                 }
             }
             RelPlan::Filter { predicate, input } => {
-                self.w(1);
+                self.w(PLAN_FILTER);
                 self.expr(predicate);
                 self.plan(input);
             }
             RelPlan::Join { kind, lhs, rhs, on } => {
-                self.w(2);
+                self.w(PLAN_JOIN);
                 self.w(kind_index(*kind));
                 self.plan(lhs);
                 self.plan(rhs);
@@ -337,32 +403,32 @@ impl Dec<'_> {
         String::from_utf8_lossy(self.bytes()).into_owned()
     }
     fn ty(&mut self) -> ScalarType {
-        TYPES[self.n().min(5)]
+        TYPES[self.n().min(TYPES.len() - 1)]
     }
     fn value(&mut self) -> Value {
         match self.w() {
-            1 => {
+            VAL_U64 => {
                 let x = self.w();
                 self.w();
                 Value::U64(x)
             }
-            2 => {
+            VAL_I64 => {
                 let x = self.w();
                 self.w();
                 Value::I64(x as i64)
             }
-            3 => {
+            VAL_F64 => {
                 let x = self.w();
                 self.w();
                 Value::F64(f64::from_bits(x))
             }
-            4 => {
+            VAL_BOOL => {
                 let x = self.b();
                 self.w();
                 Value::Bool(x)
             }
-            5 => Value::Text(self.s()),
-            6 => Value::Bytes(self.raw()),
+            VAL_TEXT => Value::Text(self.s()),
+            VAL_BYTES => Value::Bytes(self.raw()),
             _ => {
                 self.w();
                 self.w();
@@ -375,34 +441,34 @@ impl Dec<'_> {
     /// and Or 5 `lhs, rhs`, Not 6 `operand`, IsNull 7 `negated, operand`.
     fn expr(&mut self) -> TypedExpr {
         let tag = self.w();
-        let ty = match self.n() {
-            0 => None,
-            t => Some(TYPES[(t - 1).min(5)]),
+        let ty = match self.w() {
+            TYPE_WORD_NONE => None,
+            t => Some(TYPES[(t as usize - 1).min(TYPES.len() - 1)]),
         };
         let nullable = self.b();
         let node = match tag {
-            0 => {
+            EXPR_COLUMN => {
                 let slot = self.n();
                 let binding = self.n();
                 ExprNode::Column { slot, binding }
             }
-            1 => ExprNode::Param(self.s()),
-            2 => ExprNode::Literal(self.value()),
-            3 => {
-                let op = CMPS[self.n().min(5)];
+            EXPR_PARAM => ExprNode::Param(self.s()),
+            EXPR_LITERAL => ExprNode::Literal(self.value()),
+            EXPR_COMPARE => {
+                let op = CMPS[self.n().min(CMPS.len() - 1)];
                 let a = self.expr();
                 let b = self.expr();
                 ExprNode::Compare(op, Box::new(a), Box::new(b))
             }
-            4 => {
+            EXPR_AND => {
                 let a = self.expr();
                 ExprNode::And(Box::new(a), Box::new(self.expr()))
             }
-            5 => {
+            EXPR_OR => {
                 let a = self.expr();
                 ExprNode::Or(Box::new(a), Box::new(self.expr()))
             }
-            6 => ExprNode::Not(Box::new(self.expr())),
+            EXPR_NOT => ExprNode::Not(Box::new(self.expr())),
             _ => {
                 let negated = self.b();
                 ExprNode::IsNull(Box::new(self.expr()), negated)
@@ -412,7 +478,7 @@ impl Dec<'_> {
     }
     fn plan(&mut self) -> RelPlan {
         match self.w() {
-            0 => {
+            PLAN_SCAN => {
                 let table = self.s();
                 let binding = self.n();
                 let columns = (0..self.n()).map(|_| self.n()).collect();
@@ -424,7 +490,7 @@ impl Dec<'_> {
                     predicates,
                 }
             }
-            1 => {
+            PLAN_FILTER => {
                 let predicate = self.expr();
                 RelPlan::Filter {
                     predicate,
@@ -432,7 +498,7 @@ impl Dec<'_> {
                 }
             }
             _ => {
-                let kind = JOINS[self.n().min(3)];
+                let kind = JOINS[self.n().min(JOINS.len() - 1)];
                 let lhs = Box::new(self.plan());
                 let rhs = Box::new(self.plan());
                 RelPlan::Join {
@@ -452,7 +518,7 @@ fn checked(q: binding::Q) -> Result<binding::Q> {
     match r.err() {
         0 => Ok(q),
         k => Err(Error::new(
-            KINDS[(k as usize - 1).min(9)],
+            KINDS[(k as usize - 1).min(KINDS.len() - 1)],
             String::from_utf8_lossy(&r.msg().to_vec()).into_owned(),
         )),
     }
@@ -483,7 +549,7 @@ pub(crate) fn apply_ddl(
     let mut next = catalog.clone();
     let mut changes = Vec::new();
     for _ in 0..d.n() {
-        if d.w() == 0 {
+        if d.w() == DDL_CREATE {
             let name = d.s();
             let cols: Vec<ColumnDef> = (0..d.n())
                 .map(|_| ColumnDef {
@@ -513,7 +579,7 @@ pub(crate) fn prepare(
     params: &[ParamDef],
     limits: Limits,
 ) -> Result<PreparedQuery> {
-    let mut e = Enc::sized(16, 64);
+    let mut e = Enc::sized(PREPARE_WORDS, PREPARE_TEXT);
     let (tabs, cols) = e.catalog_mirrors(catalog);
     e.w(params.len() as u64);
     for p in params {
@@ -578,7 +644,7 @@ pub(crate) fn prepare(
 
 /// `RelPlan::optimize` through the port.
 pub(crate) fn optimize(plan: &RelPlan) -> RelPlan {
-    let mut e = Enc::sized(64, 0);
+    let mut e = Enc::sized(PLAN_WORDS, 0);
     e.plan(plan);
     let q = binding::optimize(&e.words);
     let words = q.as_ref().words().to_vec();
@@ -651,10 +717,10 @@ fn exec_input(
     params: &BTreeMap<String, Value>,
 ) -> Enc {
     // Room for the data, so that it is encoded without growing.
-    let (mut words, mut text) = (64, 0);
+    let (mut words, mut text) = (EXEC_FIXED_WORDS, 0);
     for rows in data.tables.values() {
         for row in rows {
-            words += 1 + 3 * row.len();
+            words += 1 + VALUE_WORDS * row.len();
             for v in row {
                 if let Value::Text(s) = v {
                     text += s.len();
@@ -664,7 +730,7 @@ fn exec_input(
             }
         }
     }
-    let mut e = Enc::sized(words, text + 256);
+    let mut e = Enc::sized(words, text + EXEC_TEXT_SLACK);
     e.words.extend(limit_words(query.limits));
     e.w(query.columns.len() as u64);
     e.plan(&query.plan);
@@ -738,11 +804,11 @@ pub(crate) struct VOut {
 
 fn agg_words(a: Aggregate) -> [u64; 2] {
     match a {
-        Aggregate::CountRows => [0, 0],
-        Aggregate::Count(i) => [1, i as u64],
-        Aggregate::Sum(i) => [2, i as u64],
-        Aggregate::Min(i) => [3, i as u64],
-        Aggregate::Max(i) => [4, i as u64],
+        Aggregate::CountRows => [AGG_COUNT_ROWS, 0],
+        Aggregate::Count(i) => [AGG_COUNT, i as u64],
+        Aggregate::Sum(i) => [AGG_SUM, i as u64],
+        Aggregate::Min(i) => [AGG_MIN, i as u64],
+        Aggregate::Max(i) => [AGG_MAX, i as u64],
     }
 }
 
@@ -766,9 +832,9 @@ pub(crate) fn vexecute(
     let mut extra = vec![
         u64::from(stale),
         match mode {
-            VMode::Rows => 0,
-            VMode::Aggregates(_) => 1,
-            VMode::Orders => 2,
+            VMode::Rows => VMODE_ROWS,
+            VMode::Aggregates(_) => VMODE_AGGREGATES,
+            VMode::Orders => VMODE_ORDERS,
         },
         batch as u64,
         e.data_at as u64,
@@ -836,7 +902,7 @@ impl VOut {
         let mut d = Dec {
             words: &out.words,
             pool: &out.text,
-            at: 1,
+            at: AGGREGATES_AT,
         };
         Ok((0..n).map(|_| d.value()).collect())
     }
@@ -856,7 +922,7 @@ impl VOut {
     /// rows before it): `(work, rows)`, each cell a value triple.
     pub(crate) fn cells(&self) -> (usize, &[u64]) {
         let work = self.words.first().copied().unwrap_or(0) as usize;
-        (work, self.words.get(2..).unwrap_or_default())
+        (work, self.words.get(CELLS_AT..).unwrap_or_default())
     }
 }
 
@@ -923,20 +989,15 @@ pub(crate) fn access_plan(
             .map_or_else(String::new, |c| c.alias.clone())
     };
     let mut bindings = Vec::new();
-    for b in 0..words.len() / 8 {
+    for b in 0..words.len() / ACCESS_PATH_WORDS {
         let kind = d.w();
         let index = d.s();
-        let bound = [
-            IndexBound::Eq,
-            IndexBound::Range,
-            IndexBound::Lower,
-            IndexBound::Upper,
-        ][d.n().min(3)];
+        let bound = BOUNDS[d.n().min(BOUNDS.len() - 1)];
         let outer = d.n();
         let slot = d.n();
         let path = match kind {
-            0 => AccessPath::Scan,
-            1 => AccessPath::Index { index, bound },
+            PATH_SCAN => AccessPath::Scan,
+            PATH_INDEX => AccessPath::Index { index, bound },
             _ => AccessPath::IndexJoin {
                 index,
                 outer: alias(outer),

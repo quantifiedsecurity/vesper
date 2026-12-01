@@ -44,6 +44,30 @@ const WORK_WORDS_PER_NODE: usize = 4;
 const STACK_WORDS_PER_NODE: usize = 3;
 #[cfg(vesper_port)]
 const STACK_SLACK_WORDS: usize = 4;
+/// Words per node of the flat node table: the kind, then the constant, the
+/// symbol index, or the two factor nodes (`nodes` in `vesper/src/shape.ves`).
+#[cfg(vesper_port)]
+const NODE_WORDS: usize = 3;
+/// Node kinds of the flat node table.
+#[cfg(vesper_port)]
+mod node_kind {
+    pub const CONSTANT: u64 = 0;
+    pub const SYMBOL: u64 = 1;
+    pub const PRODUCT: u64 = 2;
+}
+/// Words per symbol of the bindings table: bound (0 or 1), then its value.
+#[cfg(vesper_port)]
+const BOUND_WORDS: usize = 2;
+/// Words before the factor ranks in the normal form the port writes: the
+/// coefficient and the factor count.
+#[cfg(vesper_port)]
+const RESULT_HEADER_WORDS: usize = 2;
+/// The result codes of `shape_normalize`; any other code is a factor limit.
+#[cfg(vesper_port)]
+mod normalize_code {
+    pub const OK: u64 = 0;
+    pub const OVERFLOW: u64 = 1;
+}
 
 /// The port's scratch tables, each as long as the arena has nodes.
 #[cfg(vesper_port)]
@@ -183,12 +207,16 @@ impl Dimensions {
         {
             let flat = &mut self.flat;
             let words = match &expr {
-                Expr::Const(n) => [0, *n, 0],
+                Expr::Const(n) => [node_kind::CONSTANT, *n, 0],
                 Expr::Symbol(name) => {
                     let next = flat.names.len() as u64;
-                    [1, *flat.names.entry(name.clone()).or_insert(next), 0]
+                    [
+                        node_kind::SYMBOL,
+                        *flat.names.entry(name.clone()).or_insert(next),
+                        0,
+                    ]
                 }
-                Expr::Mul(a, b) => [2, a.0 as u64, b.0 as u64],
+                Expr::Mul(a, b) => [node_kind::PRODUCT, a.0 as u64, b.0 as u64],
             };
             flat.nodes.extend(words);
         }
@@ -232,8 +260,9 @@ impl Dimensions {
         let symbols = self.flat.names.len();
         let nodes = id.0 + 1;
         // One zeroed buffer: bindings, ranks and the result.
-        let mut words = vec![0u64; 3 * symbols + 2 + self.max_factors];
-        let (bound, rest) = words.split_at_mut(2 * symbols);
+        let mut words =
+            vec![0u64; BOUND_WORDS * symbols + symbols + RESULT_HEADER_WORDS + self.max_factors];
+        let (bound, rest) = words.split_at_mut(BOUND_WORDS * symbols);
         let (ranks, out) = rest.split_at_mut(symbols);
         let mut by_rank = Vec::with_capacity(symbols);
         let mut bindings = env.iter().peekable();
@@ -244,8 +273,8 @@ impl Dimensions {
             {}
             let index = index as usize;
             if let Some((_, &value)) = bindings.next_if(|(k, _)| *k == name) {
-                bound[2 * index] = 1;
-                bound[2 * index + 1] = value;
+                bound[BOUND_WORDS * index] = 1;
+                bound[BOUND_WORDS * index + 1] = value;
             }
             ranks[index] = rank as u64;
             by_rank.push(name);
@@ -263,7 +292,7 @@ impl Dimensions {
                 .resize(STACK_WORDS_PER_NODE * nodes + STACK_SLACK_WORDS, 0);
         }
         let code = crate::port::must(crate::port::binding::shape_normalize(
-            &self.flat.nodes[..3 * nodes],
+            &self.flat.nodes[..NODE_WORDS * nodes],
             id.0 as u64,
             bound,
             ranks,
@@ -275,14 +304,14 @@ impl Dimensions {
         ));
         drop(guard);
         match code {
-            0 => Ok(CanonicalDim {
+            normalize_code::OK => Ok(CanonicalDim {
                 coefficient: out[0],
-                symbols: out[2..2 + out[1] as usize]
+                symbols: out[RESULT_HEADER_WORDS..RESULT_HEADER_WORDS + out[1] as usize]
                     .iter()
                     .map(|&r| by_rank[r as usize].clone())
                     .collect(),
             }),
-            1 => Err(Error::Overflow),
+            normalize_code::OVERFLOW => Err(Error::Overflow),
             _ => Err(Error::Limit("symbol factors")),
         }
     }

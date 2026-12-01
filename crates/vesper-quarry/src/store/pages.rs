@@ -13,18 +13,33 @@
 //! adjacent, newest first. Every decoder validates untrusted bytes fully and
 //! returns `Corrupt`, never panics.
 use super::error::{corrupt, limit, StoreResult};
-use crate::page::{page_crc32c, PAGE_SIZE};
+use crate::page::{
+    page_crc32c, HDR_CHECKSUM, HDR_FLAGS, HDR_FREE_SPACE, HDR_KIND, HDR_LEVEL, HDR_LSN,
+    HDR_PAGE_ID, HDR_RIGHT_SIBLING, HDR_SLOT_COUNT, HEADER_SIZE, PAGE_SIZE,
+};
 use crate::{ColumnDef, ScalarType, Value};
 use std::collections::{BTreeMap, BTreeSet};
+use std::mem::size_of;
+use std::ops::Range;
 
 pub(crate) const KIND_META: u8 = 16;
 pub(crate) const KIND_FSM: u8 = 17;
 pub(crate) const KIND_INTERNAL: u8 = 18;
 pub(crate) const KIND_LEAF: u8 = 19;
+/// The kind of a page that was never used (all zero).
+const KIND_UNUSED: u8 = 0;
 pub(crate) const META_PAGE: u64 = 0;
 pub(crate) const FSM_PAGE: u64 = 1;
+/// Pages every store has: the meta page and the free-space map.
+pub(crate) const FIXED_PAGES: u64 = 2;
+const BYTE_BITS: usize = u8::BITS as usize;
 /// Pages the free-space map can describe.
-pub(crate) const FSM_CAPACITY: u64 = ((PAGE_SIZE - 32) * 8) as u64;
+pub(crate) const FSM_CAPACITY: u64 = ((PAGE_SIZE - HEADER_SIZE) * BYTE_BITS) as u64;
+
+/// Header bytes excluded from logged diffs and page images: the page LSN
+/// and the checksum.
+pub(crate) const LSN_BYTES: Range<usize> = HDR_LSN..HDR_PAGE_ID;
+pub(crate) const CHECKSUM_BYTES: Range<usize> = HDR_CHECKSUM..HDR_SLOT_COUNT;
 
 pub(crate) type Page = [u8; PAGE_SIZE];
 pub(crate) fn new_page() -> Box<Page> {
@@ -35,54 +50,54 @@ pub(crate) fn rd16(b: &[u8], at: usize) -> u16 {
     u16::from_le_bytes([b[at], b[at + 1]])
 }
 pub(crate) fn rd32(b: &[u8], at: usize) -> u32 {
-    u32::from_le_bytes(b[at..at + 4].try_into().expect("4"))
+    u32::from_le_bytes(b[at..at + size_of::<u32>()].try_into().expect("4"))
 }
 pub(crate) fn rd64(b: &[u8], at: usize) -> u64 {
-    u64::from_le_bytes(b[at..at + 8].try_into().expect("8"))
+    u64::from_le_bytes(b[at..at + size_of::<u64>()].try_into().expect("8"))
 }
 pub(crate) fn wr16(b: &mut [u8], at: usize, v: u16) {
-    b[at..at + 2].copy_from_slice(&v.to_le_bytes());
+    b[at..at + size_of::<u16>()].copy_from_slice(&v.to_le_bytes());
 }
 pub(crate) fn wr32(b: &mut [u8], at: usize, v: u32) {
-    b[at..at + 4].copy_from_slice(&v.to_le_bytes());
+    b[at..at + size_of::<u32>()].copy_from_slice(&v.to_le_bytes());
 }
 pub(crate) fn wr64(b: &mut [u8], at: usize, v: u64) {
-    b[at..at + 8].copy_from_slice(&v.to_le_bytes());
+    b[at..at + size_of::<u64>()].copy_from_slice(&v.to_le_bytes());
 }
 
 pub(crate) fn page_lsn(b: &[u8]) -> u64 {
-    rd64(b, 0)
+    rd64(b, HDR_LSN)
 }
 pub(crate) fn set_page_lsn(b: &mut [u8], lsn: u64) {
-    wr64(b, 0, lsn);
+    wr64(b, HDR_LSN, lsn);
 }
 pub(crate) fn page_id(b: &[u8]) -> u64 {
-    rd64(b, 8)
+    rd64(b, HDR_PAGE_ID)
 }
 pub(crate) fn kind(b: &[u8]) -> u8 {
-    b[24]
+    b[HDR_KIND]
 }
 pub(crate) fn level(b: &[u8]) -> u8 {
-    b[25]
+    b[HDR_LEVEL]
 }
 /// Right sibling of a leaf (0: none). Internal nodes keep the field zero.
 pub(crate) fn sibling(b: &[u8]) -> u64 {
-    u64::from(rd32(b, 28))
+    u64::from(rd32(b, HDR_RIGHT_SIBLING))
 }
 pub(crate) fn set_sibling(b: &mut [u8], id: u64) {
-    wr32(b, 28, id as u32);
+    wr32(b, HDR_RIGHT_SIBLING, id as u32);
 }
 pub(crate) fn count(b: &[u8]) -> usize {
-    rd16(b, 20) as usize
+    rd16(b, HDR_SLOT_COUNT) as usize
 }
 fn set_count(b: &mut [u8], n: usize) {
-    wr16(b, 20, n as u16);
+    wr16(b, HDR_SLOT_COUNT, n as u16);
 }
 fn free_offset(b: &[u8]) -> usize {
-    rd16(b, 22) as usize
+    rd16(b, HDR_FREE_SPACE) as usize
 }
 fn set_free_offset(b: &mut [u8], v: usize) {
-    wr16(b, 22, v as u16);
+    wr16(b, HDR_FREE_SPACE, v as u16);
 }
 fn heap_start(b: &[u8]) -> usize {
     free_offset(b)
@@ -90,24 +105,24 @@ fn heap_start(b: &[u8]) -> usize {
 /// Zeroes the page and writes id, kind and level.
 pub(crate) fn format(b: &mut [u8], id: u64, kind: u8, level: u8) {
     b.fill(0);
-    wr64(b, 8, id);
-    b[24] = kind;
-    b[25] = level;
+    wr64(b, HDR_PAGE_ID, id);
+    b[HDR_KIND] = kind;
+    b[HDR_LEVEL] = level;
 }
 /// Writes the checksum field (done only when a page goes to the device).
 pub(crate) fn seal(b: &mut Page) {
     let crc = page_crc32c(b).expect("page size");
-    wr32(b, 16, crc);
+    wr32(b, HDR_CHECKSUM, crc);
 }
 /// Byte ranges excluded from logged diffs: page LSN and checksum.
 pub(crate) fn diff_skips(at: usize) -> bool {
-    at < 8 || (16..20).contains(&at)
+    LSN_BYTES.contains(&at) || CHECKSUM_BYTES.contains(&at)
 }
 
 /// Validates a page read from the device: checksum, id and structure.
 pub(crate) fn check_disk(b: &Page, id: u64) -> StoreResult<()> {
     let crc = page_crc32c(b).expect("page size");
-    if crc != rd32(b, 16) {
+    if crc != rd32(b, HDR_CHECKSUM) {
         return Err(corrupt(format!("page {id} failed its checksum")));
     }
     check_structure(b, id)
@@ -124,7 +139,7 @@ pub(crate) fn check_structure(b: &Page, id: u64) -> StoreResult<()> {
         KIND_INTERNAL if id > FSM_PAGE => check_internal(b),
         KIND_LEAF if id > FSM_PAGE => leaf_decode(b).map(drop),
         // A freed page keeps whatever it held; a never-used one is zero.
-        0 if id > FSM_PAGE => Ok(()),
+        KIND_UNUSED if id > FSM_PAGE => Ok(()),
         k => Err(corrupt(format!("page {id} has unexpected kind {k}"))),
     }
 }
@@ -161,25 +176,38 @@ const META_MAGIC: &[u8; 8] = b"QRYSTORE";
 /// Format 2 adds leaf right-sibling links and secondary indexes; format 1
 /// stores (no links) are rejected.
 const META_FORMAT: u32 = 2;
+// The meta body: its u32 length, then the body, after the page header.
+const META_LEN_AT: usize = HEADER_SIZE;
+const META_BODY_AT: usize = META_LEN_AT + size_of::<u32>();
+/// Initial capacity of an encoded meta body.
+const META_BODY_CAPACITY: usize = 256;
+
+// Column type tags of the meta page and of leaves.
+const TAG_U64: u8 = 1;
+const TAG_I64: u8 = 2;
+const TAG_F64: u8 = 3;
+const TAG_BOOL: u8 = 4;
+const TAG_TEXT: u8 = 5;
+const TAG_BYTES: u8 = 6;
 
 pub(crate) fn type_tag(t: ScalarType) -> u8 {
     match t {
-        ScalarType::U64 => 1,
-        ScalarType::I64 => 2,
-        ScalarType::F64 => 3,
-        ScalarType::Bool => 4,
-        ScalarType::Text => 5,
-        ScalarType::Bytes => 6,
+        ScalarType::U64 => TAG_U64,
+        ScalarType::I64 => TAG_I64,
+        ScalarType::F64 => TAG_F64,
+        ScalarType::Bool => TAG_BOOL,
+        ScalarType::Text => TAG_TEXT,
+        ScalarType::Bytes => TAG_BYTES,
     }
 }
 pub(crate) fn tag_type(t: u8) -> Option<ScalarType> {
     Some(match t {
-        1 => ScalarType::U64,
-        2 => ScalarType::I64,
-        3 => ScalarType::F64,
-        4 => ScalarType::Bool,
-        5 => ScalarType::Text,
-        6 => ScalarType::Bytes,
+        TAG_U64 => ScalarType::U64,
+        TAG_I64 => ScalarType::I64,
+        TAG_F64 => ScalarType::F64,
+        TAG_BOOL => ScalarType::Bool,
+        TAG_TEXT => ScalarType::Text,
+        TAG_BYTES => ScalarType::Bytes,
         _ => return None,
     })
 }
@@ -252,7 +280,7 @@ impl Meta {
     pub fn new() -> Self {
         Self {
             last_ts: 0,
-            page_count: 2,
+            page_count: FIXED_PAGES,
             catalog_revision: 0,
             next_table_id: 1,
             tables: BTreeMap::new(),
@@ -261,7 +289,7 @@ impl Meta {
     }
     /// Writes the meta body into `b` (already formatted as the meta page).
     pub fn encode(&self, b: &mut [u8]) -> StoreResult<()> {
-        let mut out = Vec::with_capacity(256);
+        let mut out = Vec::with_capacity(META_BODY_CAPACITY);
         out.extend_from_slice(META_MAGIC);
         out.extend_from_slice(&META_FORMAT.to_le_bytes());
         for v in [self.last_ts, self.page_count, self.catalog_revision] {
@@ -293,12 +321,12 @@ impl Meta {
             out.extend_from_slice(&(ix.column as u16).to_le_bytes());
             out.extend_from_slice(&ix.root.to_le_bytes());
         }
-        if 32 + 4 + out.len() > PAGE_SIZE {
+        if META_BODY_AT + out.len() > PAGE_SIZE {
             return Err(limit("catalog does not fit the meta page"));
         }
-        b[32..PAGE_SIZE].fill(0);
-        wr32(b, 32, out.len() as u32);
-        b[36..36 + out.len()].copy_from_slice(&out);
+        b[META_LEN_AT..PAGE_SIZE].fill(0);
+        wr32(b, META_LEN_AT, out.len() as u32);
+        b[META_BODY_AT..META_BODY_AT + out.len()].copy_from_slice(&out);
         set_count(b, self.tables.len());
         Ok(())
     }
@@ -486,6 +514,10 @@ pub(crate) fn decode_fsm(b: &[u8]) -> StoreResult<BTreeSet<u64>> {
 
 // ---- keys and entries ----------------------------------------------------
 
+/// An encoded key: the row id, then the inverted timestamp (u64 each).
+const KEY_BYTES: usize = 2 * size_of::<u64>();
+const KEY_INV_TS_AT: usize = size_of::<u64>();
+
 /// A row-version key: `(row id, !commit_ts)`, so a row's newest version
 /// sorts first.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -511,12 +543,12 @@ impl Key {
     fn read(b: &[u8], at: usize) -> Self {
         Self {
             rowid: rd64(b, at),
-            inv_ts: rd64(b, at + 8),
+            inv_ts: rd64(b, at + KEY_INV_TS_AT),
         }
     }
     fn write(self, b: &mut [u8], at: usize) {
         wr64(b, at, self.rowid);
-        wr64(b, at + 8, self.inv_ts);
+        wr64(b, at + KEY_INV_TS_AT, self.inv_ts);
     }
 }
 /// One row version in a leaf. A tombstone (a committed delete) has no values.
@@ -530,15 +562,18 @@ pub(crate) struct Entry {
 // ---- internal nodes ------------------------------------------------------
 
 /// Hard capacity of an internal node in keys (children = keys + 1).
-pub(crate) const INTERNAL_CAP: usize = (PAGE_SIZE - 32 - 4) / 20;
-const CHILD_OFF: usize = 32;
-const KEY_OFF: usize = 32 + 4 * (INTERNAL_CAP + 1);
+pub(crate) const INTERNAL_CAP: usize =
+    (PAGE_SIZE - HEADER_SIZE - CHILD_BYTES) / (KEY_BYTES + CHILD_BYTES);
+/// A child page id (u32).
+const CHILD_BYTES: usize = size_of::<u32>();
+const CHILD_OFF: usize = HEADER_SIZE;
+const KEY_OFF: usize = CHILD_OFF + CHILD_BYTES * (INTERNAL_CAP + 1);
 
 pub(crate) fn child(b: &[u8], i: usize) -> u64 {
-    u64::from(rd32(b, CHILD_OFF + 4 * i))
+    u64::from(rd32(b, CHILD_OFF + CHILD_BYTES * i))
 }
 pub(crate) fn internal_key(b: &[u8], i: usize) -> Key {
-    Key::read(b, KEY_OFF + 16 * i)
+    Key::read(b, KEY_OFF + KEY_BYTES * i)
 }
 /// Child index whose subtree holds `key`: the number of separators <= key.
 pub(crate) fn route(b: &[u8], key: Key) -> usize {
@@ -548,17 +583,17 @@ pub(crate) fn internal_build(b: &mut [u8], id: u64, lvl: u8, children: &[u64], k
     debug_assert_eq!(children.len(), keys.len() + 1);
     format(b, id, KIND_INTERNAL, lvl);
     for (i, &c) in children.iter().enumerate() {
-        wr32(b, CHILD_OFF + 4 * i, c as u32);
+        wr32(b, CHILD_OFF + CHILD_BYTES * i, c as u32);
     }
     for (i, &k) in keys.iter().enumerate() {
-        k.write(b, KEY_OFF + 16 * i);
+        k.write(b, KEY_OFF + KEY_BYTES * i);
     }
     set_count(b, keys.len());
 }
 /// Replaces separator `i` (the caller keeps the key order).
 pub(crate) fn internal_set_key(b: &mut [u8], i: usize, key: Key) {
     debug_assert!(i < count(b));
-    key.write(b, KEY_OFF + 16 * i);
+    key.write(b, KEY_OFF + KEY_BYTES * i);
 }
 pub(crate) fn internal_parts(b: &[u8]) -> (Vec<u64>, Vec<Key>) {
     let n = count(b);
@@ -570,11 +605,11 @@ pub(crate) fn internal_parts(b: &[u8]) -> (Vec<u64>, Vec<Key>) {
 /// Inserts separator `key` at `pos` with `right` as child `pos + 1`.
 pub(crate) fn internal_insert(b: &mut [u8], pos: usize, key: Key, right: u64) {
     let n = count(b);
-    let ks = KEY_OFF + 16 * pos;
-    b.copy_within(ks..KEY_OFF + 16 * n, ks + 16);
+    let ks = KEY_OFF + KEY_BYTES * pos;
+    b.copy_within(ks..KEY_OFF + KEY_BYTES * n, ks + KEY_BYTES);
     key.write(b, ks);
-    let cs = CHILD_OFF + 4 * (pos + 1);
-    b.copy_within(cs..CHILD_OFF + 4 * (n + 1), cs + 4);
+    let cs = CHILD_OFF + CHILD_BYTES * (pos + 1);
+    b.copy_within(cs..CHILD_OFF + CHILD_BYTES * (n + 1), cs + CHILD_BYTES);
     wr32(b, cs, right as u32);
     set_count(b, n + 1);
 }
@@ -582,21 +617,28 @@ pub(crate) fn internal_insert(b: &mut [u8], pos: usize, key: Key, right: u64) {
 pub(crate) fn internal_remove(b: &mut [u8], i: usize) {
     let n = count(b);
     let k = i.saturating_sub(1);
-    b.copy_within(KEY_OFF + 16 * (k + 1)..KEY_OFF + 16 * n, KEY_OFF + 16 * k);
-    b[KEY_OFF + 16 * (n - 1)..KEY_OFF + 16 * n].fill(0);
     b.copy_within(
-        CHILD_OFF + 4 * (i + 1)..CHILD_OFF + 4 * (n + 1),
-        CHILD_OFF + 4 * i,
+        KEY_OFF + KEY_BYTES * (k + 1)..KEY_OFF + KEY_BYTES * n,
+        KEY_OFF + KEY_BYTES * k,
     );
-    b[CHILD_OFF + 4 * n..CHILD_OFF + 4 * (n + 1)].fill(0);
+    b[KEY_OFF + KEY_BYTES * (n - 1)..KEY_OFF + KEY_BYTES * n].fill(0);
+    b.copy_within(
+        CHILD_OFF + CHILD_BYTES * (i + 1)..CHILD_OFF + CHILD_BYTES * (n + 1),
+        CHILD_OFF + CHILD_BYTES * i,
+    );
+    b[CHILD_OFF + CHILD_BYTES * n..CHILD_OFF + CHILD_BYTES * (n + 1)].fill(0);
     set_count(b, n - 1);
 }
+// `internal_check` codes (0 is a valid node; any other code is bad padding).
+const INTERNAL_BAD_HEADER: u64 = 1;
+const INTERNAL_KEY_ORDER: u64 = 2;
+const INTERNAL_FIXED_CHILD: u64 = 3;
 fn check_internal(b: &[u8]) -> StoreResult<()> {
     match crate::port::binding::internal_check(b) {
         0 => Ok(()),
-        1 => Err(corrupt("internal node header")),
-        2 => Err(corrupt("internal keys out of order")),
-        3 => Err(corrupt("internal child names a fixed page")),
+        INTERNAL_BAD_HEADER => Err(corrupt("internal node header")),
+        INTERNAL_KEY_ORDER => Err(corrupt("internal keys out of order")),
+        INTERNAL_FIXED_CHILD => Err(corrupt("internal child names a fixed page")),
         _ => Err(corrupt("internal node padding")),
     }
 }
@@ -611,8 +653,8 @@ enum Store {
 }
 fn store_of(t: ScalarType) -> Store {
     match t {
-        ScalarType::U64 | ScalarType::I64 | ScalarType::F64 => Store::Fixed(8),
-        ScalarType::Bool => Store::Fixed(1),
+        ScalarType::U64 | ScalarType::I64 | ScalarType::F64 => Store::Fixed(size_of::<u64>()),
+        ScalarType::Bool => Store::Fixed(size_of::<bool>()),
         ScalarType::Text | ScalarType::Bytes => Store::Var,
     }
 }
@@ -642,20 +684,37 @@ pub(crate) struct LeafLayout {
     cols: Vec<(usize, usize, Store)>,
     pub end: usize,
 }
+// PAX leaf layout (see [`LeafLayout`]): the column count, then its type
+// tags, sit right after the page header; the physical capacity lives in
+// the header's flags field.
+const LEAF_NCOLS_AT: usize = HEADER_SIZE;
+const LEAF_TYPES_AT: usize = LEAF_NCOLS_AT + size_of::<u16>();
+const LEAF_CAPACITY_AT: usize = HDR_FLAGS;
+/// Leaves are the tree's level 0.
+pub(crate) const LEAF_LEVEL: u8 = 0;
+/// A directory entry: one u16 physical slot.
+const DIR_ENTRY_BYTES: usize = size_of::<u16>();
+/// A tombstone flag: one byte per slot.
+const TOMB_BYTES: usize = 1;
+/// A variable-width cell: u16 heap offset and u16 length.
+const VAR_CELL_BYTES: usize = 2 * size_of::<u16>();
+/// Slots a rebuilt leaf gets beyond one and a half times its entries.
+const LEAF_BUILD_SPARE: usize = 4;
+
 fn bitmap(c: usize) -> usize {
-    c.div_ceil(8)
+    c.div_ceil(BYTE_BITS)
 }
 pub(crate) fn leaf_layout(types: &[ScalarType], c: usize) -> LeafLayout {
-    let mut at = 34 + types.len();
-    at += at % 2;
+    let mut at = LEAF_TYPES_AT + types.len();
+    at += at % DIR_ENTRY_BYTES;
     let dir = at;
-    at += 2 * c;
+    at += DIR_ENTRY_BYTES * c;
     let used = at;
     at += bitmap(c);
     let keys = at;
-    at += 16 * c;
+    at += KEY_BYTES * c;
     let tomb = at;
-    at += c;
+    at += TOMB_BYTES * c;
     let mut cols = Vec::with_capacity(types.len());
     for &t in types {
         let nulls = at;
@@ -664,7 +723,7 @@ pub(crate) fn leaf_layout(types: &[ScalarType], c: usize) -> LeafLayout {
         let data = at;
         at += c * match s {
             Store::Fixed(w) => w,
-            Store::Var => 4,
+            Store::Var => VAR_CELL_BYTES,
         };
         cols.push((nulls, data, s));
     }
@@ -681,7 +740,7 @@ pub(crate) fn leaf_layout(types: &[ScalarType], c: usize) -> LeafLayout {
 }
 const LEAF_MAX_COLS: usize = 128;
 const LEAF_COL_TRIPLE: usize = 3;
-const LEAF_VAR_WIDTH: u64 = 4;
+const LEAF_VAR_WIDTH: u64 = VAR_CELL_BYTES as u64;
 
 /// Largest physical capacity whose fixed area fits a page.
 pub(crate) fn max_capacity(types: &[ScalarType]) -> usize {
@@ -709,28 +768,28 @@ pub(crate) fn entry_bytes(types: &[ScalarType], e: &Entry) -> usize {
         .iter()
         .map(|&t| match store_of(t) {
             Store::Fixed(w) => w,
-            Store::Var => 4,
+            Store::Var => VAR_CELL_BYTES,
         })
         .sum();
     // dir + key + tomb + one bit per bitmap rounded up to a byte each.
-    2 + 16 + 1 + fixed + 1 + types.len() + var_bytes(e)
+    DIR_ENTRY_BYTES + KEY_BYTES + TOMB_BYTES + fixed + 1 + types.len() + var_bytes(e)
 }
 
 pub(crate) fn leaf_types(b: &[u8]) -> StoreResult<Vec<ScalarType>> {
-    let n = rd16(b, 32) as usize;
-    if n == 0 || n > 128 {
+    let n = rd16(b, LEAF_NCOLS_AT) as usize;
+    if n == 0 || n > LEAF_MAX_COLS {
         return Err(corrupt("leaf column count"));
     }
     (0..n)
-        .map(|i| tag_type(b[34 + i]).ok_or_else(|| corrupt("leaf column type")))
+        .map(|i| tag_type(b[LEAF_TYPES_AT + i]).ok_or_else(|| corrupt("leaf column type")))
         .collect()
 }
 pub(crate) fn layout_of(b: &[u8]) -> StoreResult<LeafLayout> {
-    if kind(b) != KIND_LEAF || level(b) != 0 {
+    if kind(b) != KIND_LEAF || level(b) != LEAF_LEVEL {
         return Err(corrupt("not a leaf"));
     }
     let types = leaf_types(b)?;
-    let c = rd16(b, 26) as usize;
+    let c = rd16(b, LEAF_CAPACITY_AT) as usize;
     let lay = leaf_layout(&types, c);
     if c == 0 || lay.end > PAGE_SIZE || count(b) > c {
         return Err(corrupt("leaf capacity"));
@@ -738,7 +797,7 @@ pub(crate) fn layout_of(b: &[u8]) -> StoreResult<LeafLayout> {
     Ok(lay)
 }
 fn bit(b: &[u8], base: usize, i: usize) -> bool {
-    b[base + i / 8] & (1 << (i % 8)) != 0
+    b[base + i / BYTE_BITS] & (1 << (i % BYTE_BITS)) != 0
 }
 #[cfg(test)]
 fn set_bit(b: &mut [u8], base: usize, i: usize, on: bool) {
@@ -749,13 +808,13 @@ fn set_bit(b: &mut [u8], base: usize, i: usize, on: bool) {
     }
 }
 pub(crate) fn leaf_slot(b: &[u8], lay: &LeafLayout, pos: usize) -> usize {
-    rd16(b, lay.dir + 2 * pos) as usize
+    rd16(b, lay.dir + DIR_ENTRY_BYTES * pos) as usize
 }
 pub(crate) fn leaf_key(b: &[u8], lay: &LeafLayout, pos: usize) -> Key {
-    Key::read(b, lay.keys + 16 * leaf_slot(b, lay, pos))
+    Key::read(b, lay.keys + KEY_BYTES * leaf_slot(b, lay, pos))
 }
 const LEAF_SEARCH_FOUND_BIT: u64 = 1;
-const LEAF_MAX_VAR_COLS: usize = 128;
+const LEAF_MAX_VAR_COLS: usize = LEAF_MAX_COLS;
 const LEAF_VAR_COL_PAIR: usize = 2;
 
 /// Binary search over the key-ordered directory.
@@ -862,8 +921,8 @@ const LEAF_CHECK: [&str; 13] = [
 pub(crate) fn leaf_decode(b: &[u8]) -> StoreResult<(LeafLayout, Vec<Entry>)> {
     let lay = layout_of(b)?;
     let mut seen = vec![0u8; lay.c];
-    let mut mask = [0u64; PAGE_SIZE / 64];
-    let mut cols = vec![0u64; 3 * lay.types.len()];
+    let mut mask = [0u64; PAGE_SIZE / u64::BITS as usize];
+    let mut cols = vec![0u64; LEAF_COL_TRIPLE * lay.types.len()];
     let status = crate::port::binding::leaf_check(b, &mut seen, &mut mask, &mut cols);
     if status != 0 {
         let msg = LEAF_CHECK
@@ -876,6 +935,9 @@ pub(crate) fn leaf_decode(b: &[u8]) -> StoreResult<(LeafLayout, Vec<Entry>)> {
     Ok((lay, entries))
 }
 const ENTRY_HEAD_WORDS: usize = 3;
+const ENTRY_ROWID: usize = 0;
+const ENTRY_INV_TS: usize = 1;
+const ENTRY_TOMB: usize = 2;
 const ENTRY_COL_WORDS: usize = 3;
 const COL_NULL: u64 = 0;
 const COL_FIXED: u64 = 1;
@@ -962,7 +1024,7 @@ fn read_entries(b: &[u8], lay: &LeafLayout) -> StoreResult<Vec<Entry>> {
     );
     let mut entries = Vec::with_capacity(n);
     for w in words.chunks_exact(stride) {
-        let tomb = w[2] != 0;
+        let tomb = w[ENTRY_TOMB] != 0;
         let mut values = Vec::new();
         if !tomb {
             values.reserve(ncols);
@@ -994,8 +1056,8 @@ fn read_entries(b: &[u8], lay: &LeafLayout) -> StoreResult<Vec<Entry>> {
         }
         entries.push(Entry {
             key: Key {
-                rowid: w[0],
-                inv_ts: w[1],
+                rowid: w[ENTRY_ROWID],
+                inv_ts: w[ENTRY_INV_TS],
             },
             tomb,
             values,
@@ -1101,7 +1163,7 @@ pub(crate) fn leaf_build(
     if n > ceiling {
         return false;
     }
-    let mut c = (n + n / 2 + 4).min(ceiling).max(n.max(1));
+    let mut c = (n + n / 2 + LEAF_BUILD_SPARE).min(ceiling).max(n.max(1));
     while c > n.max(1) && leaf_layout(types, c).end + var > PAGE_SIZE {
         c -= 1;
     }
@@ -1110,18 +1172,18 @@ pub(crate) fn leaf_build(
         return false;
     }
     let sib = if kind(b) == KIND_LEAF { sibling(b) } else { 0 };
-    format(b, id, KIND_LEAF, 0);
+    format(b, id, KIND_LEAF, LEAF_LEVEL);
     set_sibling(b, sib);
-    wr16(b, 32, types.len() as u16);
+    wr16(b, LEAF_NCOLS_AT, types.len() as u16);
     for (i, &t) in types.iter().enumerate() {
-        b[34 + i] = type_tag(t);
+        b[LEAF_TYPES_AT + i] = type_tag(t);
     }
-    wr16(b, 26, c as u16);
+    wr16(b, LEAF_CAPACITY_AT, c as u16);
     let slots: Vec<u64> = (0..n as u64).collect();
     let refs: Vec<&Entry> = entries.iter().collect();
     let top = write_entries(b, &lay, &slots, &refs, PAGE_SIZE);
     for pos in 0..n {
-        wr16(b, lay.dir + 2 * pos, pos as u16);
+        wr16(b, lay.dir + DIR_ENTRY_BYTES * pos, pos as u16);
     }
     set_count(b, n);
     set_free_offset(b, top);
@@ -1147,8 +1209,11 @@ pub(crate) fn leaf_insert(b: &mut [u8], lay: &LeafLayout, pos: usize, e: &Entry)
     };
     let top = write_entries(b, lay, &[slot as u64], &[e], heap_start(b));
     set_free_offset(b, top);
-    b.copy_within(lay.dir + 2 * pos..lay.dir + 2 * n, lay.dir + 2 * pos + 2);
-    wr16(b, lay.dir + 2 * pos, slot as u16);
+    b.copy_within(
+        lay.dir + DIR_ENTRY_BYTES * pos..lay.dir + DIR_ENTRY_BYTES * n,
+        lay.dir + DIR_ENTRY_BYTES * (pos + 1),
+    );
+    wr16(b, lay.dir + DIR_ENTRY_BYTES * pos, slot as u16);
     set_count(b, n + 1);
     true
 }

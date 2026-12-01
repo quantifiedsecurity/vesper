@@ -1,12 +1,46 @@
 //! Checked 16 KiB slotted-page codec, backed by `@vesper/quarry::page`.
 use crate::port::binding;
-use std::{fmt, ops::Range};
+use std::{fmt, mem::size_of, ops::Range};
 
 pub const PAGE_SIZE: usize = 16 * 1024;
 pub const HEADER_SIZE: usize = 32;
 pub const SLOT_SIZE: usize = 4;
-pub const MAX_SLOTS: usize = (PAGE_SIZE - HEADER_SIZE) / (SLOT_SIZE + 1);
+/// Records are never empty: the smallest one is a single byte.
+const MIN_RECORD_SIZE: usize = 1;
+pub const MAX_SLOTS: usize = (PAGE_SIZE - HEADER_SIZE) / (SLOT_SIZE + MIN_RECORD_SIZE);
 pub const MAX_RECORD_SIZE: usize = PAGE_SIZE - HEADER_SIZE - SLOT_SIZE;
+
+// Byte offsets of the header fields (see [`PageHeader`]); each field ends
+// where the next one begins.
+pub(crate) const HDR_LSN: usize = 0;
+pub(crate) const HDR_PAGE_ID: usize = 8;
+pub(crate) const HDR_CHECKSUM: usize = 16;
+pub(crate) const HDR_SLOT_COUNT: usize = 20;
+pub(crate) const HDR_FREE_SPACE: usize = 22;
+pub(crate) const HDR_KIND: usize = 24;
+pub(crate) const HDR_LEVEL: usize = 25;
+pub(crate) const HDR_FLAGS: usize = 26;
+pub(crate) const HDR_RIGHT_SIBLING: usize = 28;
+/// Offset of the record length within a slot directory entry (the record
+/// offset comes first).
+const SLOT_LEN_AT: usize = 2;
+/// The page kind this codec supports: opaque slotted records.
+const PAGE_KIND_SLOTTED: u8 = 1;
+
+// `PageError` codes of the Vesper page codec (0 is success; any other
+// code is `Overflow`).
+const PAGE_ERR_SIZE: u64 = 1;
+const PAGE_ERR_CHECKSUM: u64 = 2;
+const PAGE_ERR_UNSUPPORTED_HEADER: u64 = 3;
+const PAGE_ERR_SLOT_LAYOUT: u64 = 4;
+const PAGE_ERR_SLOT_OUT_OF_BOUNDS: u64 = 5;
+const PAGE_ERR_RECORD_SIZE: u64 = 6;
+const PAGE_ERR_FULL: u64 = 7;
+/// `page_insert` returns a slot below this, or this plus a `PageError` code.
+const INSERT_ERROR_BASE: u64 = 1 << u16::BITS;
+/// Words of the bitmap `page_validate` marks record bytes in: one bit per
+/// page byte.
+const VALIDATE_BITMAP_WORDS: usize = PAGE_SIZE / u64::BITS as usize;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PageError {
@@ -28,13 +62,13 @@ impl std::error::Error for PageError {}
 
 fn page_error(code: u64) -> PageError {
     match code {
-        1 => PageError::Size,
-        2 => PageError::Checksum,
-        3 => PageError::UnsupportedHeader,
-        4 => PageError::SlotLayout,
-        5 => PageError::SlotOutOfBounds,
-        6 => PageError::RecordSize,
-        7 => PageError::Full,
+        PAGE_ERR_SIZE => PageError::Size,
+        PAGE_ERR_CHECKSUM => PageError::Checksum,
+        PAGE_ERR_UNSUPPORTED_HEADER => PageError::UnsupportedHeader,
+        PAGE_ERR_SLOT_LAYOUT => PageError::SlotLayout,
+        PAGE_ERR_SLOT_OUT_OF_BOUNDS => PageError::SlotOutOfBounds,
+        PAGE_ERR_RECORD_SIZE => PageError::RecordSize,
+        PAGE_ERR_FULL => PageError::Full,
         _ => PageError::Overflow,
     }
 }
@@ -56,15 +90,21 @@ pub struct PageHeader {
 impl PageHeader {
     fn decode(bytes: &[u8]) -> Self {
         Self {
-            page_lsn: u64::from_le_bytes(bytes[0..8].try_into().expect("fixed field")),
-            page_id: u64::from_le_bytes(bytes[8..16].try_into().expect("fixed field")),
-            checksum_crc32c: read_u32(bytes, 16),
-            slot_count: read_u16(bytes, 20),
-            free_space_offset: read_u16(bytes, 22),
-            page_kind_tag: bytes[24],
-            level: bytes[25],
-            flags: read_u16(bytes, 26),
-            right_sibling_page: read_u32(bytes, 28),
+            page_lsn: u64::from_le_bytes(
+                bytes[HDR_LSN..HDR_PAGE_ID].try_into().expect("fixed field"),
+            ),
+            page_id: u64::from_le_bytes(
+                bytes[HDR_PAGE_ID..HDR_CHECKSUM]
+                    .try_into()
+                    .expect("fixed field"),
+            ),
+            checksum_crc32c: read_u32(bytes, HDR_CHECKSUM),
+            slot_count: read_u16(bytes, HDR_SLOT_COUNT),
+            free_space_offset: read_u16(bytes, HDR_FREE_SPACE),
+            page_kind_tag: bytes[HDR_KIND],
+            level: bytes[HDR_LEVEL],
+            flags: read_u16(bytes, HDR_FLAGS),
+            right_sibling_page: read_u32(bytes, HDR_RIGHT_SIBLING),
         }
     }
 }
@@ -83,16 +123,30 @@ fn write_u16(bytes: &mut [u8], offset: usize, value: u16) {
     bytes[offset..offset + 2].copy_from_slice(&value.to_le_bytes());
 }
 
-const CRC_RANGE: Range<usize> = 16..20;
+const CRC_RANGE: Range<usize> = HDR_CHECKSUM..HDR_CHECKSUM + size_of::<u32>();
 
-pub(crate) const CRC_TABLE: [u32; 256] = {
-    let mut table = [0u32; 256];
+/// Castagnoli polynomial, bit-reflected.
+const CRC32C_POLY_REFLECTED: u32 = 0x82f6_3b78;
+/// Initial and final XOR of CRC32C: all ones.
+pub(crate) const CRC32C_XOR: u32 = !0;
+/// Entries of a byte-indexed CRC table: one per byte value.
+const CRC_TABLE_LEN: usize = 1 << u8::BITS;
+/// Selects the low byte of a CRC state.
+const BYTE_MASK: u32 = u8::MAX as u32;
+
+pub(crate) const CRC_TABLE: [u32; CRC_TABLE_LEN] = {
+    let mut table = [0u32; CRC_TABLE_LEN];
     let mut i = 0;
-    while i < 256 {
+    while i < CRC_TABLE_LEN {
         let mut crc = i as u32;
         let mut bit = 0;
-        while bit < 8 {
-            crc = (crc >> 1) ^ if crc & 1 == 0 { 0 } else { 0x82f6_3b78 };
+        while bit < u8::BITS {
+            crc = (crc >> 1)
+                ^ if crc & 1 == 0 {
+                    0
+                } else {
+                    CRC32C_POLY_REFLECTED
+                };
             bit += 1;
         }
         table[i] = crc;
@@ -105,19 +159,20 @@ pub(crate) const CRC_TABLE: [u32; 256] = {
 /// reads: table `k` holds the CRC state of a byte followed by `k` zero bytes.
 pub(crate) const CRC_SLICES: usize = 8;
 
-pub(crate) const CRC_TABLES: [u32; 256 * CRC_SLICES] = {
-    let mut tables = [0u32; 256 * CRC_SLICES];
+pub(crate) const CRC_TABLES: [u32; CRC_TABLE_LEN * CRC_SLICES] = {
+    let mut tables = [0u32; CRC_TABLE_LEN * CRC_SLICES];
     let mut i = 0;
-    while i < 256 {
+    while i < CRC_TABLE_LEN {
         tables[i] = CRC_TABLE[i];
         i += 1;
     }
     let mut k = 1;
     while k < CRC_SLICES {
         let mut i = 0;
-        while i < 256 {
-            let prev = tables[(k - 1) * 256 + i];
-            tables[k * 256 + i] = (prev >> 8) ^ CRC_TABLE[(prev & 0xff) as usize];
+        while i < CRC_TABLE_LEN {
+            let prev = tables[(k - 1) * CRC_TABLE_LEN + i];
+            tables[k * CRC_TABLE_LEN + i] =
+                (prev >> u8::BITS) ^ CRC_TABLE[(prev & BYTE_MASK) as usize];
             i += 1;
         }
         k += 1;
@@ -131,22 +186,22 @@ pub fn page_crc32c(bytes: &[u8]) -> Result<u32, PageError> {
     if bytes.len() != PAGE_SIZE {
         return Err(PageError::Size);
     }
-    let mut crc = crc32c_update(!0, &bytes[..CRC_RANGE.start]);
-    crc = crc32c_update(crc, &[0; 4]);
-    Ok(!crc32c_update(crc, &bytes[CRC_RANGE.end..]))
+    let mut crc = crc32c_update(CRC32C_XOR, &bytes[..CRC_RANGE.start]);
+    crc = crc32c_update(crc, &[0; size_of::<u32>()]);
+    Ok(CRC32C_XOR ^ crc32c_update(crc, &bytes[CRC_RANGE.end..]))
 }
 
 /// Table-driven CRC32C state update; callers apply the initial and final XOR.
 pub(crate) fn crc32c_update(mut crc: u32, bytes: &[u8]) -> u32 {
     for &byte in bytes {
-        crc = (crc >> 8) ^ CRC_TABLE[((crc ^ u32::from(byte)) & 0xff) as usize];
+        crc = (crc >> u8::BITS) ^ CRC_TABLE[((crc ^ u32::from(byte)) & BYTE_MASK) as usize];
     }
     crc
 }
 
 /// Castagnoli CRC32C of a whole byte string (used by WAL frames and headers).
 pub fn crc32c(bytes: &[u8]) -> u32 {
-    !crc32c_update(!0, bytes)
+    CRC32C_XOR ^ crc32c_update(CRC32C_XOR, bytes)
 }
 
 /// Validated page bytes. Mutations never expose raw mutable bytes.
@@ -168,10 +223,11 @@ impl SlottedPage {
         let mut page = Self {
             bytes: Box::new([0; PAGE_SIZE]),
         };
-        page.bytes[8..16].copy_from_slice(&page_id.to_le_bytes());
-        write_u16(page.bytes.as_mut(), 22, PAGE_SIZE as u16);
-        page.bytes[24] = 1;
-        page.bytes[28..32].copy_from_slice(&right_sibling_page.to_le_bytes());
+        page.bytes[HDR_PAGE_ID..HDR_CHECKSUM].copy_from_slice(&page_id.to_le_bytes());
+        write_u16(page.bytes.as_mut(), HDR_FREE_SPACE, PAGE_SIZE as u16);
+        page.bytes[HDR_KIND] = PAGE_KIND_SLOTTED;
+        page.bytes[HDR_RIGHT_SIBLING..HEADER_SIZE]
+            .copy_from_slice(&right_sibling_page.to_le_bytes());
         page.refresh_crc();
         page
     }
@@ -184,7 +240,7 @@ impl SlottedPage {
         if page_crc32c(bytes)? != h.checksum_crc32c {
             return Err(PageError::Checksum);
         }
-        let mut seen = [0u64; 256];
+        let mut seen = [0u64; VALIDATE_BITMAP_WORDS];
         let err = binding::page_validate(bytes, &mut seen);
         if err != 0 {
             return Err(page_error(err));
@@ -202,10 +258,10 @@ impl SlottedPage {
         &self.bytes
     }
     pub fn slot_count(&self) -> usize {
-        usize::from(read_u16(self.bytes.as_slice(), 20))
+        usize::from(read_u16(self.bytes.as_slice(), HDR_SLOT_COUNT))
     }
     pub fn free_bytes(&self) -> usize {
-        usize::from(read_u16(self.bytes.as_slice(), 22))
+        usize::from(read_u16(self.bytes.as_slice(), HDR_FREE_SPACE))
             - (HEADER_SIZE + self.slot_count() * SLOT_SIZE)
     }
     /// Header, directory and live record bytes; `PAGE_SIZE - used_bytes()`
@@ -222,8 +278,8 @@ impl SlottedPage {
     }
     pub fn insert(&mut self, record: &[u8]) -> Result<u16, PageError> {
         let res = binding::page_insert(self.bytes.as_mut(), record);
-        if res >= 65536 {
-            Err(page_error(res - 65536))
+        if res >= INSERT_ERROR_BASE {
+            Err(page_error(res - INSERT_ERROR_BASE))
         } else {
             self.refresh_crc();
             Ok(res as u16)
@@ -247,7 +303,7 @@ impl SlottedPage {
         }
     }
     pub(crate) fn set_lsn(&mut self, lsn: u64) {
-        self.bytes[..8].copy_from_slice(&lsn.to_le_bytes());
+        self.bytes[HDR_LSN..HDR_PAGE_ID].copy_from_slice(&lsn.to_le_bytes());
         self.refresh_crc();
     }
     fn refresh_crc(&mut self) {
@@ -263,7 +319,7 @@ fn slot_range(bytes: &[u8], slot: usize) -> Result<Range<usize>, PageError> {
         return Err(PageError::SlotLayout);
     }
     let start = usize::from(read_u16(bytes, offset));
-    let len = usize::from(read_u16(bytes, offset + 2));
+    let len = usize::from(read_u16(bytes, offset + SLOT_LEN_AT));
     let end = start.checked_add(len).ok_or(PageError::Overflow)?;
     if len == 0 || end > PAGE_SIZE {
         return Err(PageError::SlotLayout);

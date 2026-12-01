@@ -42,6 +42,25 @@ pub const MAX_PROMPT_BYTES: usize = 1 << 20;
 #[cfg_attr(vesper_port, allow(dead_code))]
 pub(crate) const NEVER_MERGE: f32 = -1e10;
 
+/// Buffer sizes the port's `encode` (`vesper/src/tokens.ves`) needs.
+#[cfg(vesper_port)]
+mod encode_buffer {
+    /// Output tokens beyond one per prompt byte: BOS, the dummy prefix and
+    /// EOS.
+    pub const EXTRA_TOKENS: usize = 3;
+    /// Work words per prompt byte (plus one), and the fixed words after them.
+    pub const WORK_WORDS_PER_BYTE: usize = 15;
+    pub const WORK_SLACK_WORDS: usize = 4;
+    /// The merge key holds two adjacent pieces, and at least
+    /// [`MIN_KEY_BYTES`] bytes (a `<0xHH>` piece).
+    pub const KEY_PIECES: usize = 2;
+    pub const MIN_KEY_BYTES: usize = 6;
+    /// Hash-table slots per vocabulary piece, so that at most half the slots
+    /// fill, and the smallest table.
+    pub const TABLE_SLOTS_PER_PIECE: usize = 2;
+    pub const MIN_TABLE_SLOTS: usize = 2;
+}
+
 /// A vocabulary lookup table over a [`Tokenizer`]: the vocabulary flattened
 /// for the Vesper port (`vesper/src/tokens.ves`), with its hash table.
 #[cfg(vesper_port)]
@@ -73,7 +92,12 @@ impl<'t> Encoder<'t> {
             scores.push(tokenizer.score(id).expect("id below vocab").to_bits());
             longest = longest.max(piece.len());
         }
-        let mut table = vec![0; (2 * vocab).next_power_of_two().max(2)];
+        let mut table = vec![
+            0;
+            (encode_buffer::TABLE_SLOTS_PER_PIECE * vocab)
+                .next_power_of_two()
+                .max(encode_buffer::MIN_TABLE_SLOTS)
+        ];
         crate::port::must(crate::port::binding::vocab_table(
             &bytes, &offsets, &mut table,
         ));
@@ -83,7 +107,7 @@ impl<'t> Encoder<'t> {
             offsets,
             scores,
             table,
-            key: (2 * longest).max(6),
+            key: (encode_buffer::KEY_PIECES * longest).max(encode_buffer::MIN_KEY_BYTES),
         }
     }
     /// The id of a vocabulary piece (lowest id on duplicates).
@@ -101,14 +125,15 @@ impl<'t> Encoder<'t> {
         if text.len() > MAX_PROMPT_BYTES {
             return Err(Error::Limit("prompt bytes"));
         }
-        let mut out = vec![0; text.len() + 3];
+        let mut out = vec![0; text.len() + encode_buffer::EXTRA_TOKENS];
         let mut key = vec![0; self.key];
         // The port writes every work word before it reads it, so one
         // per-thread buffer serves every call without being cleared.
         thread_local! {
             static WORK: std::cell::RefCell<Vec<u64>> = const { std::cell::RefCell::new(Vec::new()) };
         }
-        let words = 15 * (text.len() + 1) + 4;
+        let words =
+            encode_buffer::WORK_WORDS_PER_BYTE * (text.len() + 1) + encode_buffer::WORK_SLACK_WORDS;
         let status = WORK.with(|work| {
             let mut work = work.borrow_mut();
             if work.len() < words {

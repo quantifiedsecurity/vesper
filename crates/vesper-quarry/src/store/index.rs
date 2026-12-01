@@ -17,19 +17,25 @@ use super::pages::{Entry, Key};
 use crate::{ScalarType, Value};
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
+use std::mem::size_of;
+
+/// The sign bit of a 64-bit word.
+const SIGN_BIT: u64 = 1 << (u64::BITS - 1);
+/// Bytes of a prefix: the leading bytes of text and bytes values.
+const PREFIX_BYTES: usize = size_of::<u64>();
 
 /// Order-preserving 64-bit prefix of a non-null value.
 pub(crate) fn prefix(v: &Value) -> Option<u64> {
     Some(match v {
         Value::Null => return None,
         Value::U64(x) => *x,
-        Value::I64(x) => (*x as u64) ^ (1 << 63),
+        Value::I64(x) => (*x as u64) ^ SIGN_BIT,
         Value::F64(x) => {
             let bits = if *x == 0.0 { 0 } else { x.to_bits() };
-            if bits >> 63 == 1 {
+            if bits & SIGN_BIT != 0 {
                 !bits
             } else {
-                bits ^ (1 << 63)
+                bits ^ SIGN_BIT
             }
         }
         Value::Bool(b) => u64::from(*b),
@@ -38,8 +44,8 @@ pub(crate) fn prefix(v: &Value) -> Option<u64> {
     })
 }
 fn bytes_prefix(b: &[u8]) -> u64 {
-    let mut out = [0u8; 8];
-    let n = b.len().min(8);
+    let mut out = [0u8; PREFIX_BYTES];
+    let n = b.len().min(PREFIX_BYTES);
     out[..n].copy_from_slice(&b[..n]);
     u64::from_be_bytes(out)
 }

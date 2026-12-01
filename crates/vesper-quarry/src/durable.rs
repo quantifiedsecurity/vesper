@@ -7,7 +7,7 @@
 //! See the crate README for the protocol, its invariants and its limits.
 use crate::device::{Device, DeviceError, FileId};
 use crate::page::{PageError, SlottedPage, MAX_RECORD_SIZE, PAGE_SIZE, SLOT_SIZE};
-use crate::pool::{BufferPool, ExclusivePin, PageImage, PoolError, PoolLimits};
+use crate::pool::{BufferPool, ExclusivePin, PageImage, PoolError, PoolLimits, MAX_POOL_FRAMES};
 use crate::wal::{self, LogRecord, TailDefect, Wal};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
@@ -101,12 +101,21 @@ impl Default for DbLimits {
         }
     }
 }
+// Hard ceilings (and floors) of [`DbLimits`].
+const MIN_POOL_FRAMES: usize = 2;
+const MAX_PAGES: u64 = 65_536;
+const MIN_WAL_BYTES: u64 = 64 << 10;
+const MAX_WAL_BYTES: u64 = 256 << 20;
+const MAX_ACTIVE_TXNS: usize = 64;
+/// Pins the store asks its buffer pool for.
+const POOL_PINS: usize = 4;
+
 impl DbLimits {
     fn validate(self) -> Result<(), DbError> {
-        let ok = (2..=256).contains(&self.pool_frames)
-            && (1..=65_536).contains(&self.max_pages)
-            && (64 << 10..=256 << 20).contains(&self.max_wal_bytes)
-            && (1..=64).contains(&self.max_active_txns);
+        let ok = (MIN_POOL_FRAMES..=MAX_POOL_FRAMES).contains(&self.pool_frames)
+            && (1..=MAX_PAGES).contains(&self.max_pages)
+            && (MIN_WAL_BYTES..=MAX_WAL_BYTES).contains(&self.max_wal_bytes)
+            && (1..=MAX_ACTIVE_TXNS).contains(&self.max_active_txns);
         if ok {
             Ok(())
         } else {
@@ -122,16 +131,26 @@ pub struct RecordId {
     pub slot: u16,
 }
 
+/// Quarry's one-byte record tag ahead of each value ([`LIVE`] or
+/// [`TOMBSTONE`]); a tombstone record is the tag alone.
+const VALUE_TAG_BYTES: usize = 1;
 /// Largest user record: one page record minus Quarry's one-byte tag.
-pub const MAX_VALUE: usize = MAX_RECORD_SIZE - 1;
+pub const MAX_VALUE: usize = MAX_RECORD_SIZE - VALUE_TAG_BYTES;
 const LIVE: u8 = 1;
 const TOMBSTONE: u8 = 0;
-/// Frame bytes of a Commit or End record.
-const FINISH_FRAME: u64 = 16 + 1 + 16;
-/// Frame bytes of a full page image.
-const IMAGE_FRAME: u64 = 16 + 1 + 8 + 4 + PAGE_SIZE as u64;
+/// Frame bytes ahead of a log record's fields: the frame header and tag.
+const FRAME_AND_TAG: u64 = wal::FRAME_HEADER as u64 + wal::RECORD_TAG_BYTES;
+/// Frame bytes of a Commit or End record (txn, prev).
+const FINISH_FRAME: u64 = FRAME_AND_TAG + 2 * wal::RECORD_ID_BYTES;
+/// Frame bytes of a full page image (page, image length, image).
+const IMAGE_FRAME: u64 =
+    FRAME_AND_TAG + wal::RECORD_ID_BYTES + wal::RECORD_LEN_BYTES + PAGE_SIZE as u64;
+/// Frame bytes of an Insert, Update or Compensation record before its
+/// image lengths and images (txn, prev, page, slot).
+const CHANGE_FRAME: u64 = FRAME_AND_TAG + 3 * wal::RECORD_ID_BYTES + wal::RECORD_SLOT_BYTES;
 fn clr_frame(image_len: usize) -> u64 {
-    16 + 1 + 32 + 2 + 4 + image_len as u64
+    // A compensation also carries `undo_next`.
+    CHANGE_FRAME + wal::RECORD_ID_BYTES + wal::RECORD_LEN_BYTES + image_len as u64
 }
 
 /// Active transaction owner. Not `Clone`; its only exits are
@@ -266,7 +285,7 @@ impl<D: Device> Db<D> {
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
         let pool = BufferPool::new(PoolLimits {
             frames: limits.pool_frames,
-            pins: 4,
+            pins: POOL_PINS,
         })
         .map_err(pool_error)?;
         let data_len = dev.len(FileId::Data)?;
@@ -283,7 +302,7 @@ impl<D: Device> Db<D> {
             }
             let wal = Wal::create(&mut dev, limits.max_wal_bytes)?;
             report.created = true;
-            report.base_lsn = 1;
+            report.base_lsn = wal::FIRST_LSN;
             let db = Self::assemble(id, dev, wal, pool, 0, limits);
             return Ok((db, report));
         };
@@ -765,7 +784,7 @@ impl<D: Device> Db<D> {
         self.poison_on_io(r)
     }
     fn insert_inner(&mut self, txn: u64, value: &[u8]) -> Result<RecordId, DbError> {
-        let mut image = Vec::with_capacity(value.len() + 1);
+        let mut image = Vec::with_capacity(value.len() + VALUE_TAG_BYTES);
         image.push(LIVE);
         image.extend_from_slice(value);
         let state = &self.txns[&txn];
@@ -791,7 +810,8 @@ impl<D: Device> Db<D> {
             let fits = self.pool.view_shared(&pin).map(|p| {
                 // Rolled back, the page would use `used - slack` bytes; this
                 // insert would add a slot and a one-byte tombstone to that.
-                let after_rollback = p.used_bytes() as i64 - slack + (SLOT_SIZE + 1) as i64;
+                let after_rollback =
+                    p.used_bytes() as i64 - slack + (SLOT_SIZE + VALUE_TAG_BYTES) as i64;
                 p.free_bytes() >= image.len() + SLOT_SIZE && after_rollback <= PAGE_SIZE as i64
             });
             self.pool
@@ -809,8 +829,8 @@ impl<D: Device> Db<D> {
                 IMAGE_FRAME
             }
         };
-        let record_frame = (16 + 1 + 24 + 2 + 4 + image.len()) as u64;
-        let clr = clr_frame(1);
+        let record_frame = CHANGE_FRAME + wal::RECORD_LEN_BYTES + image.len() as u64;
+        let clr = clr_frame(VALUE_TAG_BYTES);
         self.wal.reserve(fpi(self, target) + record_frame, clr)?;
         let page = match target {
             Some(p) => p,
@@ -847,7 +867,8 @@ impl<D: Device> Db<D> {
         state.reserved += clr;
         state.insert_page = Some(page);
         // Now: payload + slot. After rollback: tombstone + slot.
-        *state.rollback_slack.entry(page).or_insert(0) += image.len() as i64 - 1;
+        *state.rollback_slack.entry(page).or_insert(0) +=
+            image.len() as i64 - VALUE_TAG_BYTES as i64;
         state.undo.push(Undo {
             prev,
             page,
@@ -863,7 +884,7 @@ impl<D: Device> Db<D> {
         if value.len() > MAX_VALUE {
             return Err(DbError::new(DbErrorKind::Limit, "record too large"));
         }
-        let mut image = Vec::with_capacity(value.len() + 1);
+        let mut image = Vec::with_capacity(value.len() + VALUE_TAG_BYTES);
         image.push(LIVE);
         image.extend_from_slice(value);
         let r = self.set_inner(txn.id, id, image);
@@ -894,7 +915,8 @@ impl<D: Device> Db<D> {
         } else {
             IMAGE_FRAME
         };
-        let record_frame = (16 + 1 + 24 + 2 + 8 + before.len() + image.len()) as u64;
+        let record_frame =
+            CHANGE_FRAME + 2 * wal::RECORD_LEN_BYTES + (before.len() + image.len()) as u64;
         let clr = clr_frame(before.len());
         self.wal.reserve(fpi + record_frame, clr)?;
         self.lock(txn, id.page)?;

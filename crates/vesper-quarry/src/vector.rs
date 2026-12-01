@@ -31,6 +31,8 @@ pub use tiles::{Tile, TileSet, TILE_LANES};
 /// Rows per column batch unless configured otherwise.
 pub const DEFAULT_BATCH: usize = 1024;
 const MAX_BATCH: usize = 1 << 16;
+/// A selection-mask byte that keeps its row (the others are 0).
+const MASK_SELECTED: u8 = 1;
 
 /// Batch size plus a selection-mask counter (the `vesper-simd` Baseline128
 /// JIT byte scanner when the host supports it, a portable count
@@ -81,8 +83,8 @@ impl VectorEngine {
     /// Number of bytes equal to 1 in a 0/1 mask.
     pub fn count_ones(&self, mask: &[u8]) -> usize {
         match &self.scanner {
-            Some(s) => s.scan(mask, 1).matches as usize,
-            None => mask.iter().filter(|&&b| b == 1).count(),
+            Some(s) => s.scan(mask, MASK_SELECTED).matches as usize,
+            None => mask.iter().filter(|&&b| b == MASK_SELECTED).count(),
         }
     }
 }

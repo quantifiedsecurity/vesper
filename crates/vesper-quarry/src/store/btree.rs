@@ -38,6 +38,12 @@ pub(crate) struct TreeCfg {
 }
 
 const MAX_DEPTH: usize = 32;
+/// Pages a tree may have before `pages` reports it as corrupt.
+const MAX_TREE_PAGES: usize = 1 << 20;
+/// A leaf holding at least 1/3 of its capacity is not underfull.
+const LEAF_MIN_FILL_DIVISOR: usize = 3;
+/// An internal node holding at least half the fan-out is not underfull.
+const INTERNAL_MIN_FILL_DIVISOR: usize = 2;
 
 fn tree_corrupt(what: &str) -> StoreError {
     corrupt(format!("B+Tree: {what}"))
@@ -62,6 +68,8 @@ const STEP_TOO_DEEP: u64 = 3;
 // page id.
 const ST_WORDS: usize = 6;
 const ST_DEPTH: usize = 1;
+const ST_KEY_ROWID: usize = 2;
+const ST_KEY_INV_TS: usize = 3;
 const ST_INDEX: usize = 4;
 const ST_NEXT: usize = 5;
 
@@ -69,8 +77,8 @@ fn descend(p: &mut dyn Pager, root: u64, key: Key) -> StoreResult<(Vec<(u64, usi
     let mut path = Vec::new();
     let mut id = root;
     let mut st = [0u64; ST_WORDS];
-    st[2] = key.rowid;
-    st[3] = key.inv_ts;
+    st[ST_KEY_ROWID] = key.rowid;
+    st[ST_KEY_INV_TS] = key.inv_ts;
     debug_assert_eq!(st[ST_DEPTH], 0);
     loop {
         let b = p.page(id)?;
@@ -241,7 +249,7 @@ pub(crate) fn remove(
         return Ok((root, true));
     }
     let cap = max_capacity(types).min(cfg.leaf_max);
-    if n > 0 && 3 * n >= cap {
+    if n > 0 && LEAF_MIN_FILL_DIVISOR * n >= cap {
         return Ok((root, true));
     }
     let root = rebalance_leaf(p, cfg, types, root, path, leaf, n)?;
@@ -359,7 +367,7 @@ fn fix_internal(
             return Ok(root);
         }
         let cx = count(p.page(x)?);
-        if cx > 0 && 2 * cx >= cfg.fanout {
+        if cx > 0 && INTERNAL_MIN_FILL_DIVISOR * cx >= cfg.fanout {
             return Ok(root);
         }
         let (g, gi) = path[depth - 1];
@@ -515,7 +523,7 @@ fn visit_at(
 pub(crate) fn pages(p: &mut dyn Pager, root: u64, out: &mut Vec<u64>) -> StoreResult<()> {
     let mut stack = vec![(root, 0usize)];
     while let Some((id, depth)) = stack.pop() {
-        if depth > MAX_DEPTH || out.len() > 1 << 20 {
+        if depth > MAX_DEPTH || out.len() > MAX_TREE_PAGES {
             return Err(tree_corrupt("too deep"));
         }
         out.push(id);

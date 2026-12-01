@@ -128,11 +128,13 @@ pub fn sample_mult(probs: &[f32], coin: f32) -> u32 {
 /// Words of byte counts the port's radix sort keeps after its two copies of
 /// the candidates (`RADIX_BUCKETS` in vesper/src/sampling.ves).
 const TOP_P_SORT_COUNT_WORDS: usize = 2048;
+/// The port sorts between two copies of the candidate words.
+const TOP_P_CANDIDATE_COPIES: usize = 2;
 
 /// The port's top-p scratch for a vocabulary of `vocab` tokens: two copies of
 /// the candidates and the sort's byte counts.
 fn top_p_scratch_words(vocab: usize) -> usize {
-    2 * vocab + TOP_P_SORT_COUNT_WORDS
+    TOP_P_CANDIDATE_COPIES * vocab + TOP_P_SORT_COUNT_WORDS
 }
 
 pub fn sample_top_p(probs: &[f32], top_p: f32, coin: f32, scratch: &mut Vec<(f32, u32)>) -> u32 {
