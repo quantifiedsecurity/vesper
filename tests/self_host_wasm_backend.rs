@@ -906,6 +906,51 @@ fn checked_indexes_run_like_the_evaluator() {
 }
 
 #[test]
+fn mutable_seq_indexed_inout_runs_like_the_evaluator() {
+    port_runs_like_evaluator(&[
+        "
+        fn set(inout x: u64) { x = wrapping_add(x, 10); }
+        fn go() -> u64 eff [Fail[RuntimeError]] {
+            let mut s = ChunkSeq::new[u64]();
+            s.push(5);
+            s.push(20);
+            set(inout s[0]);
+            wrapping_add(s[0], s[1])
+        }
+        fn main() -> u64 {
+            handle Fail[RuntimeError] in { go() } with {
+                return v => v,
+                raise(_, _) => 0,
+            }
+        }
+        ",
+        "
+        fn bump(inout x: u8) { x = wrapping_add(x, 7u8); }
+        fn edit_slice(inout sl: Slice[u64]) eff [Fail[RuntimeError]] {
+            bump_word(inout sl[1]);
+        }
+        fn bump_word(inout x: u64) { x = wrapping_add(x, 3); }
+        fn go() -> u64 eff [Fail[RuntimeError]] {
+            let mut b = ChunkSeq::new[u8]();
+            b.push(10u8);
+            bump(inout b[0]);
+            let mut s = ChunkSeq::new[u64]();
+            s.push(1);
+            s.push(2);
+            edit_slice(inout s.as_slice_mut());
+            wrapping_add(widen_u64(b[0]), s[1])
+        }
+        fn main() -> u64 {
+            handle Fail[RuntimeError] in { go() } with {
+                return v => v,
+                raise(_, _) => 0,
+            }
+        }
+        ",
+    ]);
+}
+
+#[test]
 fn implicit_sequence_views_run_like_the_evaluator() {
     port_runs_like_evaluator(&["
         fn len[T: copy](in b: Slice[T]) -> u64 { b.len() }
