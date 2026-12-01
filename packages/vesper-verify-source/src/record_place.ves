@@ -360,6 +360,23 @@ fn continue_with(in parent: Frame, in exit: Exit) -> Frame {
     state.guard.extend(in exit.guard.as_slice());
     state
 }
+fn propagate_exit(inout exits: ChunkSeq[Exit], in exit: Exit) -> bool {
+    if exits.len() >= MAX_VISITS {
+        return false;
+    }
+    let mut slots = ChunkSeq::new[u64]();
+    slots.extend(in exit.slots.as_slice());
+    let mut guard = ChunkSeq::new[Inequality]();
+    guard.extend(in exit.guard.as_slice());
+    exits.push(Exit {
+        slots: slots,
+        guard: guard,
+        outcome: exit.outcome,
+        error: exit.error,
+        result: Option::None
+    });
+    true
+}
 fn index(in l: L, in t: Layout, in src: Slice[u8], root: u64, path: u64, write: bool) -> u64 {
     for i in 0..t.slots.len() {
         match t.slots.try_get(i) {
@@ -484,17 +501,9 @@ fn walk(
             }
             for exit in handled {
                 if exit.outcome == Outcome::AffineCancelled {
-                    if exits.len() >= MAX_VISITS {
+                    if !propagate_exit(inout exits, in exit) {
                         return unlocated(UNKNOWN);
                     }
-                    let next = continue_with(in state, in exit);
-                    exits.push(Exit {
-                        slots: next.slots,
-                        guard: next.guard,
-                        outcome: exit.outcome,
-                        error: Option::None,
-                        result: Option::None
-                    });
                     continue;
                 }
                 let failed = exit.outcome == Outcome::AffineFailed;
@@ -537,7 +546,9 @@ fn walk(
                         function: clause.function,
                         block: 0,
                         offset: 0,
-                        caught: false,
+                        // The current handler covers its body. A clause can
+                        // perform an operation handled by an outer frame.
+                        caught: cursor.caught,
                         owner: clause.function.name,
                         result: handler.result
                     }
@@ -547,7 +558,10 @@ fn walk(
                 }
                 for result in results {
                     if result.outcome != Outcome::AffineNormal {
-                        return unlocated(INVALID);
+                        if !propagate_exit(inout exits, in result) {
+                            return unlocated(UNKNOWN);
+                        }
+                        continue;
                     }
                     let mut next = continue_with(in state, in result);
                     next.keys.push(widen_u64(inst.dest));
