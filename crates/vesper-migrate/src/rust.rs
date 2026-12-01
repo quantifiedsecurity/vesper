@@ -925,59 +925,89 @@ fn compound(op: &BinOp) -> bool {
 
 impl<'ast> Visit<'ast> for Scan<'_> {
     fn visit_expr(&mut self, e: &'ast Expr) {
-        match e {
-            Expr::Assign(a) => {
-                if let Some(p) = field_path(&a.left, self.name) {
-                    self.writes.insert(p);
-                    self.visit_place_indices(&a.left);
-                    self.visit_expr(&a.right);
-                    return;
+        let (expr_kind, place_expr, right_expr, args, is_compound_binop, is_ref_mut) = match e {
+            Expr::Assign(a) => (1u8, Some(&*a.left), Some(&*a.right), None, false, false),
+            Expr::Binary(b) => (
+                2u8,
+                Some(&*b.left),
+                Some(&*b.right),
+                None,
+                compound(&b.op),
+                false,
+            ),
+            Expr::Reference(r) => (
+                3u8,
+                Some(&*r.expr),
+                None,
+                None,
+                false,
+                r.mutability.is_some(),
+            ),
+            Expr::MethodCall(m) => (4u8, Some(&*m.receiver), None, Some(&m.args), false, false),
+            Expr::Field(_) => (5u8, Some(e), None, None, false, false),
+            Expr::Path(_) if is_name(e, self.name) => (6u8, None, None, None, false, false),
+            _ => (0u8, None, None, None, false, false),
+        };
+        #[cfg(feature = "vesper-port")]
+        let action = crate::binding::migrate_rust_scan_action(
+            expr_kind,
+            is_compound_binop,
+            is_ref_mut,
+            self.unique,
+        );
+        #[cfg(not(feature = "vesper-port"))]
+        let action = match expr_kind {
+            1 => 2u8,
+            2 => {
+                if is_compound_binop {
+                    2u8
+                } else {
+                    0u8
                 }
             }
-            Expr::Binary(b) if compound(&b.op) => {
-                if let Some(p) = field_path(&b.left, self.name) {
-                    self.writes.insert(p);
-                    self.visit_place_indices(&b.left);
-                    self.visit_expr(&b.right);
-                    return;
+            3 => {
+                if is_ref_mut {
+                    2u8
+                } else {
+                    1u8
                 }
             }
-            Expr::Reference(r) => {
-                if let Some(p) = field_path(&r.expr, self.name) {
-                    if r.mutability.is_some() {
-                        self.writes.insert(p);
-                    } else {
-                        self.reads.insert(p);
-                    }
-                    self.visit_place_indices(&r.expr);
-                    return;
+            4 => {
+                if self.unique {
+                    2u8
+                } else {
+                    1u8
                 }
             }
-            Expr::MethodCall(m) => {
-                if let Some(p) = field_path(&m.receiver, self.name) {
-                    // Auto-ref may take `&mut` of the field.
-                    if self.unique {
-                        self.writes.insert(p);
-                    } else {
-                        self.reads.insert(p);
-                    }
-                    self.visit_place_indices(&m.receiver);
-                    for a in &m.args {
-                        self.visit_expr(a);
-                    }
-                    return;
-                }
-            }
-            Expr::Field(_) => {
-                if let Some(p) = field_path(e, self.name) {
-                    self.reads.insert(p);
-                    self.visit_place_indices(e);
-                    return;
-                }
-            }
-            Expr::Path(_) if is_name(e, self.name) => {
+            5 => 1u8,
+            6 => 3u8,
+            _ => 0u8,
+        };
+        match action {
+            3 => {
                 self.whole = true;
                 return;
+            }
+            1 | 2 => {
+                if let Some(target) = place_expr
+                    && let Some(p) = field_path(target, self.name)
+                {
+                    if action == 2 {
+                        self.writes.insert(p);
+                    } else {
+                        self.reads.insert(p);
+                    }
+                    self.visit_place_indices(target);
+                    if let Some(rhs) = right_expr {
+                        self.visit_expr(rhs);
+                    }
+                    if let Some(method_args) = args {
+                        for a in method_args {
+                            self.visit_expr(a);
+                        }
+                    }
+                    return;
+                }
             }
             _ => {}
         }
