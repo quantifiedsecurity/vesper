@@ -905,30 +905,12 @@ fn row_versions(p: &mut dyn Pager, root: u64, rowid: u64) -> StoreResult<Vec<(Ke
 /// snapshot (not yet visible) or is the newest version at or below some
 /// snapshot; then kept tombstones with nothing older are dropped too.
 fn collectable(versions: &[(Key, bool)], snapshots: &BTreeSet<u64>) -> Vec<Key> {
-    let newest = snapshots.iter().next_back().copied().unwrap_or(0);
-    let mut keep: Vec<bool> = versions.iter().map(|(k, _)| k.ts() > newest).collect();
-    for &s in snapshots {
-        if let Some(i) = versions.iter().position(|(k, _)| k.ts() <= s) {
-            keep[i] = true;
-        }
-    }
-    // A kept tombstone with no kept version below it reads the same as no
-    // version at all.
-    for i in (0..versions.len()).rev() {
-        if !keep[i] {
-            continue;
-        }
-        if versions[i].1 {
-            keep[i] = false;
-        } else {
-            break;
-        }
-    }
-    versions
-        .iter()
-        .zip(keep)
-        .filter(|(_, k)| !k)
-        .map(|((key, _), _)| *key)
+    let ts: Vec<u64> = versions.iter().map(|(k, _)| k.ts()).collect();
+    let tomb: Vec<u64> = versions.iter().map(|(_, t)| u64::from(*t)).collect();
+    let snaps: Vec<u64> = snapshots.iter().copied().collect();
+    crate::port::binding::gc_collectable(&ts, &tomb, &snaps)
+        .into_iter()
+        .map(|i| versions[i as usize].0)
         .collect()
 }
 
@@ -2837,6 +2819,102 @@ mod tests {
         ratios.sort_by(|a, b| a.partial_cmp(b).unwrap());
         println!(
             "store::limits_validate port/rust median {:.3}x [{:.3}, {:.3}]",
+            ratios[EPOCHS / 2],
+            ratios[0],
+            ratios[EPOCHS - 1]
+        );
+    }
+
+    fn collectable_reference(versions: &[(Key, bool)], snapshots: &BTreeSet<u64>) -> Vec<Key> {
+        let newest = snapshots.iter().next_back().copied().unwrap_or(0);
+        let mut keep: Vec<bool> = versions.iter().map(|(k, _)| k.ts() > newest).collect();
+        for &s in snapshots {
+            if let Some(i) = versions.iter().position(|(k, _)| k.ts() <= s) {
+                keep[i] = true;
+            }
+        }
+        for i in (0..versions.len()).rev() {
+            if !keep[i] {
+                continue;
+            }
+            if versions[i].1 {
+                keep[i] = false;
+            } else {
+                break;
+            }
+        }
+        versions
+            .iter()
+            .zip(keep)
+            .filter(|(_, k)| !k)
+            .map(|((key, _), _)| *key)
+            .collect()
+    }
+
+    #[test]
+    fn vesper_collectable_matches_reference() {
+        let mut seed = 0x0006_cc01_1ec7_u64;
+        let mut next = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            seed
+        };
+        for case in 0..200 {
+            let n = (next() % 20) as usize;
+            let mut ts = 1000u64;
+            let mut versions = Vec::with_capacity(n);
+            for _ in 0..n {
+                ts = ts.saturating_sub(1 + (next() % 10));
+                versions.push((Key::version(7, ts), next() % 3 == 0));
+            }
+            let m = (next() % 6) as usize;
+            let mut snapshots = BTreeSet::new();
+            for _ in 0..m {
+                snapshots.insert(next() % 1100);
+            }
+            assert_eq!(
+                collectable(&versions, &snapshots),
+                collectable_reference(&versions, &snapshots),
+                "case {case}"
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "ABBA benchmark"]
+    fn abba_collectable() {
+        const ITERS: usize = 2000;
+        const EPOCHS: usize = 15;
+        let versions: Vec<(Key, bool)> = (0..16)
+            .map(|i| (Key::version(1, 200 - i * 10), i % 4 == 0))
+            .collect();
+        let snapshots: BTreeSet<u64> = [50, 120, 180].into_iter().collect();
+        let time = |f: &dyn Fn()| {
+            let t = std::time::Instant::now();
+            for _ in 0..ITERS {
+                f();
+            }
+            t.elapsed().as_secs_f64()
+        };
+        let port = || {
+            std::hint::black_box(collectable(
+                std::hint::black_box(&versions),
+                std::hint::black_box(&snapshots),
+            ));
+        };
+        let rust = || {
+            std::hint::black_box(collectable_reference(
+                std::hint::black_box(&versions),
+                std::hint::black_box(&snapshots),
+            ));
+        };
+        let mut ratios = Vec::new();
+        for _ in 0..EPOCHS {
+            let (a1, b1, b2, a2) = (time(&port), time(&rust), time(&rust), time(&port));
+            ratios.push((a1 + a2) / (b1 + b2));
+        }
+        ratios.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        println!(
+            "store::collectable port/rust median {:.3}x [{:.3}, {:.3}]",
             ratios[EPOCHS / 2],
             ratios[0],
             ratios[EPOCHS - 1]

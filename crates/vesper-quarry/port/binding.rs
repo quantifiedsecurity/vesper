@@ -767,6 +767,7 @@ unsafe extern "C" {
     fn vesper_quarry_execute(result: *mut u64, prog: *mut u64, text: *mut u64) -> i64;
     fn vesper_quarry_fsm_decode(b: *mut u64, out_pages: *mut u64, out_count: *mut u64) -> i64;
     fn vesper_quarry_fsm_encode(b: *mut u64, pages: *mut u64) -> i64;
+    fn vesper_quarry_gc_collectable(ts: *mut u64, tomb: *mut u64, snaps: *mut u64) -> i64;
     fn vesper_quarry_index_compare(tag_a: i64, word_a: i64, bytes_a: *mut u64, tag_b: i64, word_b: i64, bytes_b: *mut u64) -> i64;
     fn vesper_quarry_index_prefix(tag: i64, word: i64, bytes: *mut u64, out: *mut u64) -> i64;
     fn vesper_quarry_internal_build(b: *mut u64, id: i64, lvl: i64, children: *mut u64, keys: *mut u64) -> i64;
@@ -889,6 +890,15 @@ pub fn fsm_encode(b: &mut [u8], pages: &[u64]) -> () {
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_slice_mut(b, |view_b| vesper_port_abi::with_slice(pages, |view_pages| unsafe { vesper_quarry_fsm_encode(view_b, view_pages) }));
     { let _ = raw; }
+}
+
+/// Calls `gc_collectable` of the Vesper library `quarry` (`vesper_quarry_gc_collectable`).
+pub fn gc_collectable(ts: &[u64], tomb: &[u64], snaps: &[u64]) -> Vec<u64> {
+    // SAFETY: `vesper_quarry_gc_collectable` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(ts, |view_ts| vesper_port_abi::with_slice(tomb, |view_tomb| vesper_port_abi::with_slice(snaps, |view_snaps| unsafe { vesper_quarry_gc_collectable(view_ts, view_tomb, view_snaps) })));
+    unsafe { vesper_port_abi::seq_take::<u64>(RUNTIME, raw as u64) }
 }
 
 /// Calls `index_compare` of the Vesper library `quarry` (`vesper_quarry_index_compare`).
