@@ -45,6 +45,7 @@ const INT_BYTE_MASK: u32 = 0xff;
 const MAX_PREALLOC: usize = 4096;
 /// How many typedefs and modifiers [`Btf::skip_mods`] follows, and how
 /// deep [`Btf::size_of`] nests through arrays.
+#[cfg(any(test, not(vesper_port)))]
 const MAX_RESOLVE_DEPTH: u32 = 64;
 /// Size of a pointer on the BPF target.
 pub(crate) const PTR_SIZE: u32 = 8;
@@ -478,7 +479,19 @@ impl Btf {
     }
 
     /// Follow typedefs and cv/type-tag modifiers.
-    pub fn skip_mods(&self, mut id: u32) -> u32 {
+    pub fn skip_mods(&self, id: u32) -> u32 {
+        #[cfg(vesper_port)]
+        {
+            crate::port_binding::btf_skip_mods(&self.table, &self.index, u64::from(id)) as u32
+        }
+        #[cfg(not(vesper_port))]
+        {
+            self.skip_mods_reference(id)
+        }
+    }
+
+    #[cfg(any(test, not(vesper_port)))]
+    pub fn skip_mods_reference(&self, mut id: u32) -> u32 {
         for _ in 0..MAX_RESOLVE_DEPTH {
             match self.types.get(id as usize) {
                 Some(
@@ -497,14 +510,29 @@ impl Btf {
     /// Byte size of a type, following modifiers (`None` for void,
     /// functions, forward declarations and cycles).
     pub fn size_of(&self, id: u32) -> Option<u64> {
+        #[cfg(vesper_port)]
+        {
+            let mut sz = 0u64;
+            crate::port_binding::btf_size_of(&self.table, &self.index, u64::from(id), &mut sz)
+                .then_some(sz)
+        }
+        #[cfg(not(vesper_port))]
+        {
+            self.size_of_reference(id)
+        }
+    }
+
+    #[cfg(any(test, not(vesper_port)))]
+    pub fn size_of_reference(&self, id: u32) -> Option<u64> {
         self.size_of_depth(id, 0)
     }
 
+    #[cfg(any(test, not(vesper_port)))]
     fn size_of_depth(&self, id: u32, depth: u32) -> Option<u64> {
         if depth > MAX_RESOLVE_DEPTH {
             return None;
         }
-        match self.types.get(self.skip_mods(id) as usize)? {
+        match self.types.get(self.skip_mods_reference(id) as usize)? {
             BtfType::Int { size, .. }
             | BtfType::Struct { size, .. }
             | BtfType::Enum { size, .. }
@@ -1288,6 +1316,78 @@ mod ptr_func_differential {
         ratios.sort_by(|a, b| a.partial_cmp(b).unwrap());
         println!(
             "btf::ptr+func port/rust median {:.3}x [{:.3}, {:.3}]",
+            ratios[EPOCHS / 2],
+            ratios[0],
+            ratios[EPOCHS - 1]
+        );
+    }
+}
+
+#[cfg(test)]
+mod skip_mods_size_of_differential {
+    use super::*;
+
+    #[test]
+    fn vesper_skip_mods_and_size_of_match_reference() {
+        let mut b = BtfBuilder::new();
+        let i32_id = b.int("i32", 4, true);
+        let ptr_id = b.ptr(i32_id);
+        let arr_id = b.array(i32_id, i32_id, 10);
+        let st_id = b.structure("S", false, 16, &[("a", i32_id, 0)]);
+        let en_id = b.enumeration("E", 4, &[("A", 1)]);
+        let fp_id = b.func_proto(i32_id, &[("x", i32_id)]);
+        let fn_id = b.func("f", fp_id, FUNC_GLOBAL);
+        let btf = Btf::parse(&b.finish()).unwrap();
+        for id in [
+            VOID_TYPE, i32_id, ptr_id, arr_id, st_id, en_id, fp_id, fn_id, 999,
+        ] {
+            assert_eq!(btf.skip_mods(id), btf.skip_mods_reference(id), "id={id}");
+            assert_eq!(btf.size_of(id), btf.size_of_reference(id), "id={id}");
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn abba_skip_mods_and_size_of() {
+        const WARMUP: usize = 200;
+        const ITERS: usize = 20_000;
+        const EPOCHS: usize = 7;
+        let mut b = BtfBuilder::new();
+        let i32_id = b.int("i32", 4, true);
+        let ptr_id = b.ptr(i32_id);
+        let arr_id = b.array(i32_id, i32_id, 10);
+        let st_id = b.structure("S", false, 16, &[("a", i32_id, 0)]);
+        let btf = Btf::parse(&b.finish()).unwrap();
+        let time = |f: &dyn Fn()| -> f64 {
+            for _ in 0..WARMUP {
+                f();
+            }
+            let t = std::time::Instant::now();
+            for _ in 0..ITERS {
+                f();
+            }
+            t.elapsed().as_secs_f64()
+        };
+        let port = || {
+            let _ = std::hint::black_box(btf.skip_mods(arr_id));
+            let _ = std::hint::black_box(btf.size_of(arr_id));
+            let _ = std::hint::black_box(btf.size_of(ptr_id));
+            let _ = std::hint::black_box(btf.size_of(st_id));
+        };
+        let rust = || {
+            let _ = std::hint::black_box(btf.skip_mods_reference(arr_id));
+            let _ = std::hint::black_box(btf.size_of_reference(arr_id));
+            let _ = std::hint::black_box(btf.size_of_reference(ptr_id));
+            let _ = std::hint::black_box(btf.size_of_reference(st_id));
+        };
+        let mut ratios = Vec::new();
+        for _ in 0..EPOCHS {
+            let (a1, b1, b2, a2) = (time(&port), time(&rust), time(&rust), time(&port));
+            ratios.push((a1 + a2) / (b1 + b2));
+        }
+        ratios.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        println!(
+            "btf::skip_mods+size_of port/rust median {:.3}x [{:.3}, {:.3}]",
             ratios[EPOCHS / 2],
             ratios[0],
             ratios[EPOCHS - 1]
