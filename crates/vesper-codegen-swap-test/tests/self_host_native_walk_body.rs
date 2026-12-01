@@ -8108,6 +8108,84 @@ fn vesper_extend_lowers_match() {
 /// both settings, both comparisons of a JIT-running host.
 const MIN_EXTEND_LOWERS_EMITTED: u64 = 4;
 
+/// `pop` of a `ChunkSeq` whose `Option` result is dropped or kept in
+/// memory (lean_syntax's `truncate_scope`), through a field of a struct
+/// lent `inout`, and of struct elements.
+const POPS: &str = "
+struct R {
+    scope: ChunkSeq[u64],
+    all: bool,
+}
+
+struct Pair {
+    a: u64,
+    b: u64,
+}
+
+fn truncate_scope(inout r: R, depth: u64) {
+    loop {
+        if r.scope.len() <= depth {
+            break;
+        }
+        let x = r.scope.pop();
+    }
+}
+
+fn top(inout s: ChunkSeq[u64]) -> u64 {
+    match s.pop() {
+        Option::Some(v) => v,
+        Option::None => 0,
+    }
+}
+
+fn room(inout s: ChunkSeq[Pair], n: u64) -> u64 {
+    s.reserve(n);
+    s.len()
+}
+
+fn top_pair(inout s: ChunkSeq[Pair]) -> u64 {
+    match s.pop() {
+        Option::Some(p) => wrapping_add(p.a, p.b),
+        Option::None => 0,
+    }
+}
+
+fn main() -> i64 {
+    let mut r = R { scope: ChunkSeq::new[u64](), all: false };
+    r.scope.push(1);
+    r.scope.push(2);
+    r.scope.push(3);
+    truncate_scope(inout r, 1);
+    let mut s: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    s.push(5);
+    let mut ps: ChunkSeq[Pair] = ChunkSeq::new[Pair]();
+    ps.push(Pair { a: 1, b: 2 });
+    let rm = room(inout ps, 40);
+    let t = wrapping_add(top(inout s), top(inout s));
+    wrapping_i64(wrapping_add(wrapping_add(t, rm), wrapping_add(top_pair(inout ps), wrapping_add(top_pair(inout ps), r.scope.len()))))
+}
+";
+
+#[test]
+fn vesper_pops_match() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(POPS);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        let before = EMITTED_HERE.with(std::cell::Cell::get);
+        let total = both("pops", &checked.world, true);
+        let emitted = EMITTED_HERE.with(std::cell::Cell::get) - before;
+        eprintln!(
+            "pops: {}; {emitted} functions emitted from Vesper",
+            total.summary()
+        );
+        let ran = if cross() { 0 } else { 2 };
+        assert_eq!((total.worlds, total.ran), (2, ran), "{}", total.summary());
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
+
 /// `copy_from` and `try_copy_from` (#2653): resonance's `p_copy` (into a
 /// slice lent `inout`, raising `IndexOutOfBounds` when it does not fit),
 /// aegis's `sig_structure` (`try_copy_from` of a literal's bytes and of a

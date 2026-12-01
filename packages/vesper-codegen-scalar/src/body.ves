@@ -387,6 +387,9 @@ const SWAP_FIELD: u64 = 1;
 // receiver's local, whether the source is a `ChunkSeq`, then the receiver
 // field's offsets (as `SEQ_EXTEND`'s).
 const SEQ_EXTEND_LOWER: u64 = 67;
+// `pop` of a `ChunkSeq` whose `Option` result lives in memory (#4621):
+// the form, stride and lane, then `body_option`'s words.
+const SEQ_POP_MEMORY: u64 = 68;
 const EXTEND_LOWER_LABEL: Str = "ExtendAsciiLowercase";
 const SUB_SLICE_OPERANDS: u64 = 3;
 // `SeqOp::BoundsGuard` (#2653), after its sequence-ness flag:
@@ -4683,7 +4686,11 @@ impl Gen {
         if slice && n == 1 && label == ops_s.seq_last {
             return self.body_seq_option(in h, i, dest, kept, receiver, SEQ_LAST, inout extra);
         }
-        if chunk && n == 1 && self.ctx.names.spells(label, in POP_LABEL.as_bytes()) {
+        if chunk
+            && n == 1
+            && kept != 0
+            && self.ctx.names.spells(label, in POP_LABEL.as_bytes())
+        {
             return self.body_seq_option(in h, i, dest, kept, receiver, SEQ_POP, inout extra);
         }
         if (slice || chunk) && n == 2 && label == ops_s.seq_try_get && kept != 0 {
@@ -4699,6 +4706,28 @@ impl Gen {
         }
         if kept != 0 {
             return false;
+        }
+        if chunk && n == 1 && self.ctx.names.spells(label, in POP_LABEL.as_bytes()) {
+            // `pop` with the `Option` built in memory (#4621): the same
+            // test and element load, then `seq_option`'s storage.
+            let (word_stride, word_lane) = self.body_elem(receiver);
+            let elem = default_type(inout self.ctx.types, self.ctx.types.arg(receiver, 0));
+            let mut stride = word_stride;
+            let mut lane = word_lane;
+            if stride == 0 {
+                if self.body_lane(elem) != LANE_PRODUCT || type_needs_drop(inout self.ctx, elem) {
+                    return false;
+                }
+                stride = self.body_product_size(elem);
+                lane = LANE_PRODUCT;
+            }
+            if stride == 0 {
+                return false;
+            }
+            extra.push(SEQ_POP_MEMORY);
+            extra.push(stride);
+            extra.push(lane);
+            return self.body_option(in h, i, self.ctx.types.node(elem).name, inout extra);
         }
         if text && n == 1 && label == ops_s.seq_str_len {
             extra.push(SEQ_WORD);
@@ -5059,7 +5088,16 @@ impl Gen {
         if chunk && n == 2 && label == ops_s.seq_reserve {
             // `reserve`: the room for `n` more elements through the same
             // grow path as `push`, the receiver written back, no tail.
-            let (stride, _) = self.body_elem(receiver);
+            let (word_stride, _) = self.body_elem(receiver);
+            let mut stride = word_stride;
+            if stride == 0 {
+                // A struct or enum element: the room is `stride` bytes each,
+                // and `reserve` touches no element.
+                let elem = default_type(inout self.ctx.types, self.ctx.types.arg(receiver, 0));
+                if self.body_lane(elem) == LANE_PRODUCT {
+                    stride = self.body_product_size(elem);
+                }
+            }
             let mut steps: ChunkSeq[u64] = ChunkSeq::new[u64]();
             let mut l = self.body_receiver_local(in h, i);
             if l == NONE64 {
