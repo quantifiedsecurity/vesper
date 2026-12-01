@@ -3,6 +3,7 @@
 // `@vesper/check-data` and `@vesper/check-core-typing`.
 
 use @vesper/wasm-backend::tables::{stage2_heap_mark, stage2_heap_reset, stage2_heap_swap};
+use @vesper/check-data::util::{stage2_heap_limit};
 use self::ast_lower::{
     I128_SIGN_WORD, HANDLER_GROUP_UNKNOWN, HANDLER_GROUP_AMBIGUOUS, HANDLER_GROUP_DUPLICATE_LABEL
 };
@@ -76,6 +77,15 @@ const FOREIGN_EFFECT_PREFIX: Str = "Ffi$";
 // that recording one during a function allocates nothing a reset would free
 // (`typecheck_ast_traits`).
 const TRAIT_CALL_ROWS: u64 = 65536;
+const TYPECHECK_ROW_SLAB_BYTES: u64 = 160 * 1024 * 1024;
+const TYPECHECK_SPANS_GROWTH: u64 = 131072;
+const TYPECHECK_CALLS_GROWTH: u64 = 65536;
+const TYPECHECK_NAMES_GROWTH: u64 = 16384;
+const TYPECHECK_NAME_BYTES_GROWTH: u64 = 262144;
+const TYPECHECK_TYPES_GROWTH: u64 = 16384;
+const TYPECHECK_TYPE_ITEMS_GROWTH: u64 = 32768;
+const TYPECHECK_EFFECT_ROWS_GROWTH: u64 = 8192;
+const TYPECHECK_EFFECTS_GROWTH: u64 = 16384;
 pub const X_LITERAL: u8 = 1;
 pub const X_NAME: u8 = 2;
 const X_TUPLE: u8 = 3;
@@ -6513,20 +6523,20 @@ pub fn typecheck_ast_traits(
     tc.lit_uses.reserve(max_lit);
     tc.lit_hints.reserve(max_lit);
     tc.lit_never.reserve(max_lit);
-    let mut max_names = wrapping_add(tc.names.len(), 16384);
-    let mut max_text = wrapping_add(tc.names.text_len(), 262144);
+    let mut max_names = wrapping_add(tc.names.len(), TYPECHECK_NAMES_GROWTH);
+    let mut max_text = wrapping_add(tc.names.text_len(), TYPECHECK_NAME_BYTES_GROWTH);
     tc.names.reserve_names(max_names, max_text);
-    let mut max_nodes = wrapping_add(tc.types.nodes.len(), 16384);
-    let mut max_items = wrapping_add(tc.types.items_len(), 32768);
-    let mut max_rows = wrapping_add(tc.types.rows.len(), 8192);
-    let mut max_effs = wrapping_add(tc.types.effs_len(), 16384);
+    let mut max_nodes = wrapping_add(tc.types.nodes.len(), TYPECHECK_TYPES_GROWTH);
+    let mut max_items = wrapping_add(tc.types.items_len(), TYPECHECK_TYPE_ITEMS_GROWTH);
+    let mut max_rows = wrapping_add(tc.types.rows.len(), TYPECHECK_EFFECT_ROWS_GROWTH);
+    let mut max_effs = wrapping_add(tc.types.effs_len(), TYPECHECK_EFFECTS_GROWTH);
     tc.types.reserve_types(max_nodes, max_items, max_rows, max_effs);
     let n_env = tc.env.len();
     let n_marks = tc.marks.len();
     let mut tc_perm_buf = ChunkSeq::new[u8]();
-    tc_perm_buf.reserve(167772160);
-    let tc_perm_end = stage2_heap_mark();
-    let mut tc_perm = wrapping_sub(tc_perm_end, 167772160);
+    tc_perm_buf.reserve(TYPECHECK_ROW_SLAB_BYTES);
+    let mut tc_perm_end = stage2_heap_mark();
+    let mut tc_perm = wrapping_sub(tc_perm_end, TYPECHECK_ROW_SLAB_BYTES);
     let mut m = tc_perm_end;
     tc.env.reserve(512);
     tc.marks.reserve(64);
@@ -6538,6 +6548,20 @@ pub fn typecheck_ast_traits(
         };
         if !f.has_body || f.body == NONE64 {
             continue;
+        }
+        // Keep rows from earlier functions where they are. Once their
+        // slab fills, subsequent functions can reclaim their scratch
+        // using a fresh slab.
+        if tc_perm_end != 0 && tc_perm >= tc_perm_end {
+            let top = stage2_heap_mark();
+            let limit = stage2_heap_limit();
+            if limit > top && wrapping_sub(limit, top) > TYPECHECK_ROW_SLAB_BYTES {
+                let mut slab = ChunkSeq::new[u8]();
+                slab.reserve(TYPECHECK_ROW_SLAB_BYTES);
+                tc_perm_end = stage2_heap_mark();
+                tc_perm = wrapping_sub(tc_perm_end, TYPECHECK_ROW_SLAB_BYTES);
+                m = tc_perm_end;
+            }
         }
         let n_mask = tc.names.mask_val();
         let n_tmask = tc.types.t_mask();
@@ -6634,29 +6658,52 @@ pub fn typecheck_ast_traits(
                 tc.lit_hints.reserve(max_lit);
                 tc.lit_never.reserve(max_lit);
             }
-            max_spans = wrapping_add(tc.spans.len(), 131072);
-            max_calls = wrapping_add(tc.calls.len(), 65536);
-            max_pairs = wrapping_add(tc.pairs.len(), 65536);
-            tc.spans.reserve(max_spans);
-            tc.calls.reserve(max_calls);
-            tc.pairs.reserve(max_pairs);
-            // Doubled, so a table that keeps growing leaves few dead copies.
-            max_tcalls = wrapping_add(tc.trait_calls.calls.len(), max_tcalls);
-            max_gcalls = wrapping_add(tc.trait_calls.gcalls.len(), max_gcalls);
-            max_tpairs = wrapping_add(tc.trait_calls.pairs.len(), max_tpairs);
-            max_cos = wrapping_add(tc.trait_calls.cos.len(), max_cos);
-            tc.trait_calls.calls.reserve(max_tcalls);
-            tc.trait_calls.gcalls.reserve(max_gcalls);
-            tc.trait_calls.pairs.reserve(max_tpairs);
-            tc.trait_calls.cos.reserve(max_cos);
-            max_names = wrapping_add(tc.names.len(), 16384);
-            max_text = wrapping_add(tc.names.text_len(), 262144);
-            tc.names.reserve_names(max_names, max_text);
-            max_nodes = wrapping_add(tc.types.nodes.len(), 16384);
-            max_items = wrapping_add(tc.types.items_len(), 32768);
-            max_rows = wrapping_add(tc.types.rows.len(), 8192);
-            max_effs = wrapping_add(tc.types.effs_len(), 16384);
-            tc.types.reserve_types(max_nodes, max_items, max_rows, max_effs);
+            if tc.spans.len() >= max_spans {
+                max_spans = wrapping_add(tc.spans.len(), TYPECHECK_SPANS_GROWTH);
+                tc.spans.reserve(max_spans);
+            }
+            if tc.calls.len() >= max_calls {
+                max_calls = wrapping_add(tc.calls.len(), TYPECHECK_CALLS_GROWTH);
+                tc.calls.reserve(max_calls);
+            }
+            if tc.pairs.len() >= max_pairs {
+                max_pairs = wrapping_add(tc.pairs.len(), TYPECHECK_CALLS_GROWTH);
+                tc.pairs.reserve(max_pairs);
+            }
+            // The fallthrough also runs when a function cannot be rewound.
+            // Grow each trait table only when it reaches its own limit.
+            if tc.trait_calls.calls.len() >= max_tcalls {
+                max_tcalls = wrapping_add(tc.trait_calls.calls.len(), max_tcalls);
+                tc.trait_calls.calls.reserve(max_tcalls);
+            }
+            if tc.trait_calls.gcalls.len() >= max_gcalls {
+                max_gcalls = wrapping_add(tc.trait_calls.gcalls.len(), max_gcalls);
+                tc.trait_calls.gcalls.reserve(max_gcalls);
+            }
+            if tc.trait_calls.pairs.len() >= max_tpairs {
+                max_tpairs = wrapping_add(tc.trait_calls.pairs.len(), max_tpairs);
+                tc.trait_calls.pairs.reserve(max_tpairs);
+            }
+            if tc.trait_calls.cos.len() >= max_cos {
+                max_cos = wrapping_add(tc.trait_calls.cos.len(), max_cos);
+                tc.trait_calls.cos.reserve(max_cos);
+            }
+            if tc.names.len() >= max_names || tc.names.text_len() >= max_text {
+                max_names = wrapping_add(tc.names.len(), TYPECHECK_NAMES_GROWTH);
+                max_text = wrapping_add(tc.names.text_len(), TYPECHECK_NAME_BYTES_GROWTH);
+                tc.names.reserve_names(max_names, max_text);
+            }
+            if tc.types.nodes.len() >= max_nodes
+                || tc.types.items_len() >= max_items
+                || tc.types.rows.len() >= max_rows
+                || tc.types.effs_len() >= max_effs
+            {
+                max_nodes = wrapping_add(tc.types.nodes.len(), TYPECHECK_TYPES_GROWTH);
+                max_items = wrapping_add(tc.types.items_len(), TYPECHECK_TYPE_ITEMS_GROWTH);
+                max_rows = wrapping_add(tc.types.rows.len(), TYPECHECK_EFFECT_ROWS_GROWTH);
+                max_effs = wrapping_add(tc.types.effs_len(), TYPECHECK_EFFECTS_GROWTH);
+                tc.types.reserve_types(max_nodes, max_items, max_rows, max_effs);
+            }
             m = stage2_heap_mark();
         }
     }
