@@ -2,7 +2,7 @@ use self::proto_bytes::{ByteRange};
 use self::proto_descriptor_layout::{DescriptorRecordLayout};
 use self::proto_descriptor_wire::{validate_descriptor_message};
 use self::proto_nested_wire::{NestedWireLimits};
-use self::proto_tail::{UnconsumedTail, make_tail};
+use self::proto_tail::{UnconsumedTail, assert_exact_eof, make_tail};
 
 const UNCOMPRESSED: u8 = 0;
 const LENGTH_BYTES: u64 = 4;
@@ -11,6 +11,15 @@ const BITS_PER_BYTE: u32 = 8;
 const MAX_PAYLOAD_BYTES: u64 = 4294967295;
 const OK_GRPC_STATUS: u32 = 0;
 const MAX_GRPC_STATUS: u32 = 16;
+const HTTP_OK: u64 = 200;
+const GRPC_MEDIA_TYPE: Str = "application/grpc";
+const GRPC_PROTO_MEDIA_TYPE: Str = "application/grpc+proto";
+const ASCII_ZERO: u8 = 48;
+const ASCII_NINE: u8 = 57;
+const ASCII_UPPER_A: u8 = 65;
+const ASCII_UPPER_Z: u8 = 90;
+const ASCII_CASE_OFFSET: u8 = 32;
+const DECIMAL_RADIX: u32 = 10;
 
 pub copy struct GrpcTrailers {
     status: u32,
@@ -23,6 +32,13 @@ pub copy struct GrpcErrorStatus {
 pub struct GrpcResponse {
     pub frame: Option[ChunkSeq[u8]],
     pub trailers: GrpcTrailers,
+}
+
+pub copy enum GrpcUnaryResponseError {
+    UnexpectedHttpStatus,
+    UnexpectedGrpcMediaType,
+    InvalidGrpcStatus,
+    InvalidUnaryResponseBody,
 }
 
 pub fn grpc_status(in trailers: GrpcTrailers) -> u32 {
@@ -41,6 +57,81 @@ pub fn grpc_error_status(status: u32) -> Option[GrpcErrorStatus] {
         return Option::None;
     }
     Option::Some(GrpcErrorStatus { status: status })
+}
+
+fn media_type_eq(in value: Slice[u8], in expected: Slice[u8]) -> bool {
+    if value.len() != expected.len() {
+        return false;
+    }
+    let mut index = 0;
+    for byte in value {
+        let lower = if byte >= ASCII_UPPER_A && byte <= ASCII_UPPER_Z {
+            wrapping_add(byte, ASCII_CASE_OFFSET)
+        } else {
+            byte
+        };
+        if expected.try_get(index) != Option::Some(lower) {
+            return false;
+        }
+        index = wrapping_add(index, 1);
+    }
+    true
+}
+
+fn parse_grpc_status(in value: Slice[u8]) -> Option[GrpcTrailers] {
+    if value.len() == 0 {
+        return Option::None;
+    }
+    let mut status: u32 = 0;
+    for byte in value {
+        if byte < ASCII_ZERO || byte > ASCII_NINE {
+            return Option::None;
+        }
+        let digit = widen_u32(wrapping_sub(byte, ASCII_ZERO));
+        status = wrapping_add(wrapping_mul(status, DECIMAL_RADIX), digit);
+        if status > MAX_GRPC_STATUS {
+            return Option::None;
+        }
+    }
+    grpc_trailers(status)
+}
+
+// Validate a completed Protobuf gRPC unary response before typed decoding.
+// The HTTP layer supplies a final status, the media type without parameters,
+// the complete DATA body, and a unique grpc-status from terminal metadata
+// (trailers or a trailers-only response). Use an empty value for missing
+// grpc-status. A nonzero status is a remote failure and carries no result,
+// even if the peer sent DATA. With status zero, body is exactly one complete
+// uncompressed envelope and is ready for the generated response decoder.
+pub fn validate_unary_grpc_response(
+    http_status: u64,
+    in media_type: Slice[u8],
+    in body: Slice[u8],
+    in terminal_status: Slice[u8],
+    max_frame_bytes: u64
+) -> Result[GrpcTrailers, GrpcUnaryResponseError] {
+    if http_status != HTTP_OK {
+        return Result::Err(GrpcUnaryResponseError::UnexpectedHttpStatus);
+    }
+    if !media_type_eq(in media_type, in GRPC_MEDIA_TYPE.as_bytes())
+        && !media_type_eq(in media_type, in GRPC_PROTO_MEDIA_TYPE.as_bytes())
+    {
+        return Result::Err(GrpcUnaryResponseError::UnexpectedGrpcMediaType);
+    }
+    let trailers = match parse_grpc_status(in terminal_status) {
+        Option::Some(value) => value,
+        Option::None => return Result::Err(GrpcUnaryResponseError::InvalidGrpcStatus),
+    };
+    if grpc_status(in trailers) == OK_GRPC_STATUS {
+        let (_, tail) = match decode_grpc_frame(in body, 0, max_frame_bytes) {
+            Option::Some(value) => value,
+            Option::None => return Result::Err(GrpcUnaryResponseError::InvalidUnaryResponseBody),
+        };
+        if assert_exact_eof(sink tail) != Result::Ok(()) {
+            return Result::Err(GrpcUnaryResponseError::InvalidUnaryResponseBody);
+        }
+    }
+    Result::Ok(trailers)
 }
 
 pub fn grpc_ok_response(sink frame: ChunkSeq[u8]) -> GrpcResponse {
@@ -150,7 +241,90 @@ pub fn decode_grpc_descriptor_frame(
 test {
     use self::proto_descriptor_graph::{DescriptorLimits};
     use self::proto_descriptor_layout::{plan_descriptor_records};
-    use self::proto_tail::{advance_stream_cursor, assert_exact_eof};
+    use self::proto_tail::{advance_stream_cursor};
+
+    fn test_unary_response_requires_one_success_envelope() -> bool {
+        let complete = "\x00\x00\x00\x00\x02\x08\x2a";
+        let truncated = "\x00\x00\x00\x00\x02\x08";
+        let extra = "\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00";
+        let compressed = "\x01\x00\x00\x00\x00";
+        let content_type = "Application/Grpc+Proto";
+        validate_unary_grpc_response(
+            200,
+            in content_type.as_bytes(),
+            in complete.as_bytes(),
+            in "0".as_bytes(),
+            7
+        )
+            == Result::Ok(GrpcTrailers { status: 0 })
+            && invalid_unary_body(in complete.as_bytes(), 6)
+            && invalid_unary_body(in truncated.as_bytes(), 7)
+            && invalid_unary_body(in extra.as_bytes(), 10)
+            && invalid_unary_body(in compressed.as_bytes(), 5)
+            && invalid_unary_body(in "".as_bytes(), 5)
+    }
+
+    fn invalid_unary_body(in body: Slice[u8], limit: u64) -> bool {
+        validate_unary_grpc_response(
+            200,
+            in GRPC_MEDIA_TYPE.as_bytes(),
+            in body,
+            in "0".as_bytes(),
+            limit
+        )
+            == Result::Err(GrpcUnaryResponseError::InvalidUnaryResponseBody)
+    }
+
+    fn test_unary_response_requires_terminal_grpc_metadata() -> bool {
+        validate_unary_grpc_response(
+            200,
+            in GRPC_MEDIA_TYPE.as_bytes(),
+            in "".as_bytes(),
+            in "16".as_bytes(),
+            7
+        )
+            == Result::Ok(GrpcTrailers { status: 16 })
+            && validate_unary_grpc_response(
+                200,
+                in GRPC_MEDIA_TYPE.as_bytes(),
+                in "\x00".as_bytes(),
+                in "13".as_bytes(),
+                7
+            )
+                == Result::Ok(GrpcTrailers { status: 13 })
+            && validate_unary_grpc_response(
+                200,
+                in "application/grpc+json".as_bytes(),
+                in "".as_bytes(),
+                in "13".as_bytes(),
+                7
+            )
+                == Result::Err(GrpcUnaryResponseError::UnexpectedGrpcMediaType)
+            && validate_unary_grpc_response(
+                503,
+                in GRPC_MEDIA_TYPE.as_bytes(),
+                in "".as_bytes(),
+                in "13".as_bytes(),
+                7
+            )
+                == Result::Err(GrpcUnaryResponseError::UnexpectedHttpStatus)
+            && invalid_terminal_status(in "".as_bytes())
+            && invalid_terminal_status(in "17".as_bytes())
+            && invalid_terminal_status(in "-1".as_bytes())
+            && invalid_terminal_status(in "0,0".as_bytes())
+            && invalid_terminal_status(in "0 ".as_bytes())
+    }
+
+    fn invalid_terminal_status(in status: Slice[u8]) -> bool {
+        validate_unary_grpc_response(
+            200,
+            in GRPC_MEDIA_TYPE.as_bytes(),
+            in "".as_bytes(),
+            in status,
+            7
+        )
+            == Result::Err(GrpcUnaryResponseError::InvalidGrpcStatus)
+    }
 
     fn rejected(in bytes: Slice[u8], start: u64, limit: u64) -> bool {
         match decode_grpc_frame(in bytes, start, limit) {
