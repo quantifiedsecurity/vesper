@@ -1234,6 +1234,78 @@ fn lifted_closures_match_rust_on_the_corpus() {
     assert_eq!(bad, 0, "lifted closure mismatches on the corpus");
 }
 
+fn fns_from_lowering_entry(optimize: bool) -> &'static Entry {
+    static ON: OnceLock<Entry> = OnceLock::new();
+    static OFF: OnceLock<Entry> = OnceLock::new();
+    let cell = if optimize { &ON } else { &OFF };
+    cell.get_or_init(|| package().entry("lean_fns_from_lowering", optimize))
+}
+
+fn rust_fns_summary_text(world: &World) -> String {
+    let lifted = lift(world);
+    let mut out = String::new();
+    use std::fmt::Write;
+    for (name, f) in &world.functions {
+        let eff = if !f.effects.instances.is_empty() || f.effects.tail.is_some() {
+            1
+        } else {
+            0
+        };
+        let _ = writeln!(
+            out,
+            "sig {name} source=1 gens={} params={} eff={eff}",
+            f.generics.len(),
+            f.params.len()
+        );
+    }
+    for (_, _, name, _) in &lifted.closures {
+        let f = &lifted.world.functions[name];
+        let eff = if !f.effects.instances.is_empty() || f.effects.tail.is_some() {
+            1
+        } else {
+            0
+        };
+        let _ = writeln!(
+            out,
+            "sig {name} source=0 gens={} params={} eff={eff}",
+            f.generics.len(),
+            f.params.len()
+        );
+    }
+    for (owner, dest, name, captures) in &lifted.closures {
+        let _ = writeln!(
+            out,
+            "closure {owner} {dest} {name} [{}]",
+            captures.join(", ")
+        );
+    }
+    out
+}
+
+fn vesper_fns_summary_text(world: &World, optimize: bool) -> Option<String> {
+    let reference = vesper::ir::lower_world(world);
+    let (input, _) = ir_lower_words::lower_input(world, &reference)?;
+    Some(fns_from_lowering_entry(optimize).text(&input))
+}
+
+#[test]
+fn fns_from_lowering_match_rust_on_the_corpus() {
+    let mut compared = 0usize;
+    let bad = differential(
+        "lean fns from lowering",
+        |c| rust_fns_summary_text(&c.world),
+        |c| match vesper_fns_summary_text(&c.world, true) {
+            Some(text) => {
+                compared += 1;
+                text
+            }
+            None => rust_fns_summary_text(&c.world),
+        },
+    );
+    eprintln!("lean fns from lowering: {compared} worlds compared");
+    assert_eq!(bad, 0, "fns_from_lowering mismatches on the corpus");
+}
+
 #[test]
 fn lifted_closures_match_rust_on_closure_cases() {
     let sources = [

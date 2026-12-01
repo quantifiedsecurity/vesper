@@ -10,11 +10,17 @@
 // - closures: per closure instruction, its owner, destination, the lifted
 //   function's name and the captured slots (`lean_ir::extract_closures`).
 
+use @vesper/check-data::{pack_text};
 use @vesper/check-data::input::{Reader};
+use @vesper/check-data::names::{Names};
 use @vesper/check-data::world::{set_by_symbol};
-use @vesper/check-data::util::{add, n32, u32_at, w};
+use @vesper/check-data::util::{add, n32, push_decimal, u32_at, w};
+use @vesper/place-ir-lower::ast::{FnR};
+use @vesper/place-ir-lower::lower::{L};
+use self::closure_lift::{LiftedClosures};
 
 const NONE32: u32 = 4294967295;
+const NONE64: u64 = 18446744073709551615;
 
 pub copy struct Sig {
     name: u32,
@@ -315,4 +321,130 @@ impl Fns {
     pub fn capture(in self, closure: Closure, k: u64) -> u32 {
         u32_at(in self.syms, add(closure.a, k))
     }
+}
+
+pub fn fns_from_lowering(in low: L, in lifted: LiftedClosures, world_fn_count: u64) -> Fns {
+    let mut r#out = Fns {
+        sigs: ChunkSeq::new[Sig](),
+        gens: ChunkSeq::new[Generic](),
+        params: ChunkSeq::new[SigParam](),
+        paths: ChunkSeq::new[Path](),
+        syms: ChunkSeq::new[u32](),
+        calls: ChunkSeq::new[Call](),
+        vars: ChunkSeq::new[Var](),
+        closures: ChunkSeq::new[Closure](),
+        by_name: ChunkSeq::new[u32](),
+    };
+    for i in 0..world_fn_count {
+        append_sig_from_fn(inout r#out, in low, low.ast.function(i), true);
+    }
+    for i in 0..lifted.closures.len() {
+        let c = match lifted.closures.try_get(i) {
+            Option::Some(v) => v,
+            Option::None => continue,
+        };
+        let ast_idx = find_lifted_fn(in low, world_fn_count, c.name);
+        if ast_idx != NONE64 {
+            append_sig_from_fn(inout r#out, in low, low.ast.function(ast_idx), false);
+        }
+        let cap_start = r#out.syms.len();
+        for j in 0..c.cap_count {
+            r#out.syms.push(u32_at(in lifted.caps, add(c.cap_start, j)));
+        }
+        r#out.closures.push(Closure {
+            owner: c.owner,
+            dest: c.dest,
+            lifted: c.name,
+            a: cap_start,
+            n: c.cap_count
+        });
+    }
+    r#out
+}
+
+fn find_lifted_fn(in low: L, start: u64, name: u32) -> u64 {
+    for i in start..low.ast.fns.len() {
+        if low.ast.function(i).name == name {
+            return i;
+        }
+    }
+    NONE64
+}
+
+fn append_sig_from_fn(inout r#out: Fns, in low: L, f: FnR, source: bool) {
+    let ga = r#out.gens.len();
+    for j in 0..f.generic_count {
+        let g = low.ast.generic(add(f.generic_start, j));
+        r#out.gens.push(Generic { name: g.name, row: g.is_row });
+    }
+    let param_start = r#out.params.len();
+    for j in 0..f.param_count {
+        let p = low.ast.param(add(f.param_start, j));
+        let proj_start = r#out.paths.len();
+        for k in 0..p.proj_count {
+            let path_r = low.ast.path(low.ast.proj(add(p.proj_start, k)));
+            let seg_start = r#out.syms.len();
+            for m in 0..path_r.n {
+                r#out.syms.push(low.ast.psym(add(path_r.a, m)));
+            }
+            r#out.paths.push(Path { a: seg_start, n: path_r.n });
+        }
+        r#out.params.push(SigParam {
+            pass: p.pass,
+            proj_start: proj_start,
+            proj_count: p.proj_count,
+            ty: p.ty
+        });
+    }
+    let eff_node = low.ctx.types.node(f.effects);
+    let eff_row = low.ctx.types.row(eff_node.r2);
+    let effectful = eff_row.n > 0 || eff_row.tail != 0;
+    set_by_symbol(inout r#out.by_name, f.name, n32(add(r#out.sigs.len(), 1)));
+    r#out.sigs.push(Sig {
+        name: f.name,
+        source: source,
+        ga: ga,
+        gn: f.generic_count,
+        param_start: param_start,
+        param_count: f.param_count,
+        effectful: effectful
+    });
+}
+
+pub fn format_fns_summary(in fns: Fns, in names: Names) -> ChunkSeq[u64] {
+    let mut text = ChunkSeq::new[u8]();
+    for i in 0..fns.sigs.len() {
+        let s = fns.sig(i);
+        text.extend(in "sig ".as_bytes());
+        names.write(s.name, inout text);
+        text.extend(in " source=".as_bytes());
+        let src_str = if s.source { "1" } else { "0" };
+        text.extend(in src_str.as_bytes());
+        text.extend(in " gens=".as_bytes());
+        push_decimal(inout text, s.gn);
+        text.extend(in " params=".as_bytes());
+        push_decimal(inout text, s.param_count);
+        text.extend(in " eff=".as_bytes());
+        let eff_str = if s.effectful { "1" } else { "0" };
+        text.extend(in eff_str.as_bytes());
+        text.extend(in "\n".as_bytes());
+    }
+    for i in 0..fns.closures.len() {
+        let c = fns.closure_at(i);
+        text.extend(in "closure ".as_bytes());
+        names.write(c.owner, inout text);
+        text.extend(in " ".as_bytes());
+        push_decimal(inout text, c.dest);
+        text.extend(in " ".as_bytes());
+        names.write(c.lifted, inout text);
+        text.extend(in " [".as_bytes());
+        for j in 0..c.n {
+            if j > 0 {
+                text.extend(in ", ".as_bytes());
+            }
+            names.write(fns.capture(c, j), inout text);
+        }
+        text.extend(in "]\n".as_bytes());
+    }
+    pack_text(in text)
 }
