@@ -46,6 +46,7 @@
 //! of the Vesper source typing rules for portable fibers.
 use crate::driver::{CompletionDriver, Request};
 use crate::parker::{Park, Parker};
+use crate::pool_deque::Deque;
 use crate::pool_lifecycle as life;
 use crate::pool_policy as policy;
 use crate::pool_queue::Queue;
@@ -316,9 +317,9 @@ const PARKED_DRIVER: u8 = life::STATE_PARKED_DRIVER as u8;
 struct WorkerShared<C> {
     /// The thieves' end of this worker's run queue, a lock-free Chase-Lev
     /// deque. Only the worker itself pushes and pops at the owner's end.
-    stealer: Queue<Ready<C>>,
+    stealer: Deque<Ready<C>>,
     /// The owner's end while no run holds it.
-    owner: Mutex<Option<Queue<Ready<C>>>>,
+    owner: Mutex<Option<Deque<Ready<C>>>>,
     /// Fibers spawned from inside a fiber that this worker is resuming and
     /// that did not stay in the LIFO slot. The worker moves them onto its
     /// deque when the resumption returns (only it can push there).
@@ -695,7 +696,7 @@ impl<C> Pool<C> {
         }
         let workers = (0..config.workers)
             .map(|_| {
-                let deque = Queue::new();
+                let deque = Deque::new();
                 WorkerShared {
                     stealer: deque.clone(),
                     owner: Mutex::new(Some(deque)),
@@ -754,7 +755,7 @@ struct Worker<C, D> {
     index: usize,
     driver: Option<D>,
     /// The owner's end of this worker's run queue.
-    local: Option<Queue<Ready<C>>>,
+    local: Option<Deque<Ready<C>>>,
     rng: Rng,
     ticks: u64,
     lifo_streak: u32,
@@ -807,7 +808,7 @@ impl<C: Resume, D: CompletionDriver<Task<C>>> Worker<C, D> {
             _fibers: std::marker::PhantomData,
         }
     }
-    fn local(&self) -> &Queue<Ready<C>> {
+    fn local(&self) -> &Deque<Ready<C>> {
         self.local
             .as_ref()
             .expect("a running worker owns its deque")

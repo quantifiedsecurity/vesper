@@ -23,6 +23,7 @@ pub mod iocp;
 pub mod kqueue;
 mod parker;
 pub mod pool;
+mod pool_deque;
 mod pool_lifecycle;
 mod pool_policy;
 mod pool_queue;

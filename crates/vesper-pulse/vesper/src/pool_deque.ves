@@ -1,0 +1,86 @@
+//! A worker's run queue: a bounded first-in first-out ring of atomic slots.
+//! The owner pushes at the back; the owner and any thief take from the front
+//! with the same compare-and-swap. Slots hold nonzero words (the Rust pool
+//! keeps boxed fibers behind them); zero means the ring was empty.
+//!
+//! `top` is the next position to take and `bottom` the next to fill, both
+//! counting forever and masked into the ring. `push` refuses to wrap onto a
+//! slot that has not been taken, so a take whose compare-and-swap succeeds
+//! read the word that was pushed for its position; a stale take fails the
+//! compare-and-swap and its read is discarded.
+
+/// What `deque_take` returns when the ring held nothing.
+const EMPTY: u64 = 0;
+
+pub struct Deque {
+    slots: ChunkSeq[Atomic[u64]],
+    top: Atomic[u64],
+    bottom: Atomic[u64],
+    mask: u64,
+}
+
+/// A ring of `cap` slots; `cap` must be a power of two.
+pub fn deque_new(cap: u64) -> Deque {
+    let mut slots = ChunkSeq::new[Atomic[u64]]();
+    for i in 0..cap {
+        let slot: Atomic[u64] = Atomic::new(0);
+        slots.push(sink slot);
+    }
+    let top: Atomic[u64] = Atomic::new(0);
+    let bottom: Atomic[u64] = Atomic::new(0);
+    Deque {
+        slots: slots,
+        top: top,
+        bottom: bottom,
+        mask: wrapping_sub(cap, 1),
+    }
+}
+
+/// How many words the ring holds right now (a hint under concurrency).
+pub fn deque_len(in d: Deque) -> u64 {
+    let t = d.top.load(MemoryOrder::SeqCst);
+    let b = d.bottom.load(MemoryOrder::SeqCst);
+    wrapping_sub(b, t)
+}
+
+/// Push `v` (nonzero) at the back; false when the ring is full. Only the
+/// owner may call it.
+pub fn deque_push(in d: Deque, v: u64) -> bool eff [Fail[RuntimeError]] {
+    let b = d.bottom.load(MemoryOrder::SeqCst);
+    let t = d.top.load(MemoryOrder::SeqCst);
+    if wrapping_sub(b, t) > d.mask {
+        return false;
+    }
+    d.slots[b & d.mask].store(v, MemoryOrder::Release);
+    d.bottom.store(wrapping_add(b, 1), MemoryOrder::SeqCst);
+    true
+}
+
+/// Take the word at the front; zero when the ring is empty. The owner and
+/// thieves share this one operation.
+pub fn deque_take(in d: Deque) -> u64 eff [Fail[RuntimeError]] {
+    let mut result = EMPTY;
+    let mut settled = false;
+    loop {
+        if settled {
+            break;
+        }
+        let t = d.top.load(MemoryOrder::SeqCst);
+        let b = d.bottom.load(MemoryOrder::SeqCst);
+        if t >= b {
+            settled = true;
+        } else {
+            let v = d.slots[t & d.mask].load(MemoryOrder::Acquire);
+            match d.top
+                .compare_exchange(t, wrapping_add(t, 1), MemoryOrder::SeqCst, MemoryOrder::SeqCst)
+            {
+                Result::Ok(_) => {
+                    result = v;
+                    settled = true;
+                },
+                Result::Err(_) => {},
+            }
+        }
+    }
+    result
+}

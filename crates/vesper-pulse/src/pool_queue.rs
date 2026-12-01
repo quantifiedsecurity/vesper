@@ -63,6 +63,7 @@ impl<T, F: Order<T>> Queue<T, F> {
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
+    #[cfg_attr(vesper_port, allow(dead_code))]
     /// Take up to `limit` fibers from the front: return the first and move
     /// the rest to the back of `dest`. Never holds both locks, so two
     /// workers stealing from each other cannot deadlock.
