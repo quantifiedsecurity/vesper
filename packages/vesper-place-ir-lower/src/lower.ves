@@ -33,8 +33,9 @@ use self::ast::{
     hd_out_ty, CALL_ARG_VALUE_OFFSET, CALL_ARG_WORDS
 };
 use self::ops::{
-    SEQ_FINISH_LABEL, SeqRes, TiledRes, VecRes, is_seq_type, is_slice_type, resolve_seq_call,
-    resolve_seq_call_with_receiver, resolve_tiled, resolve_vector, seq_arg_pass
+    SEQ_FINISH_LABEL, OwnedStream, SeqRes, TiledRes, VecRes, is_seq_type, is_slice_type,
+    owned_stream, resolve_seq_call, resolve_seq_call_with_receiver, resolve_tiled, resolve_vector,
+    seq_arg_pass
 };
 
 const NONE32: u32 = 4294967295;
@@ -2548,6 +2549,16 @@ fn lower_for_elements(inout l: L, ex: Ex, iter: Ex) -> u32 {
     } else if is_slice_type(in l.ctx, iter_ty) {
         ForSource::Slice
     } else {
+        if let Option::Some(stream) = owned_stream(
+            in l.ast,
+            in l.ctx.names,
+            inout l.ctx.types,
+            in l.ctx.world,
+            iter,
+            iter_ty
+        ) {
+            return lower_for_stream(inout l, ex, stream);
+        }
         l.skip = true;
         return unit(inout l, ex.s0, ex.s1);
     };
@@ -2638,6 +2649,64 @@ fn lower_for_elements(inout l: L, ex: Ex, iter: Ex) -> u32 {
     jump(inout l, l.cur_block, header, NONE32);
     l.cur_block = exit;
     unit(inout l, ex.s0, ex.s1)
+}
+
+fn lower_for_stream(inout l: L, ex: Ex, stream: OwnedStream) -> u32 {
+    let unit_ty = l.ctx.types.unit;
+    let value = if stream.convert == NONE32 {
+        expr(inout l, ex.b)
+    } else {
+        let receiver = argument(inout l, ex.b, TyPass::Sink, 0, 0);
+        call_stream_method(inout l, ex, stream.convert, receiver, stream.cursor)
+    };
+    let id = fresh(inout l);
+    let cursor = slot_name(inout l, "$loop", id, NONE32, "_stream");
+    set_local(inout l, cursor, stream.cursor);
+    bind_slot(inout l, cursor, value, ex.s0, ex.s1, unit_ty);
+
+    let header = new_block(inout l);
+    let body = new_block(inout l);
+    let exit = new_block(inout l);
+    jump(inout l, l.cur_block, header, NONE32);
+    l.cur_block = header;
+    let loop_at = l.operands.len();
+    let _loop = emit_at(inout l, Op::Loop, loop_at, ex.s0, ex.s1, unit_ty);
+    let read_at = l.operands.len();
+    let projections = ChunkSeq::new[u64]();
+    put_read(inout l, cursor, 0, TyPass::Inout, in projections);
+    let recv = emit_at(inout l, Op::Read, read_at, ex.s0, ex.s1, stream.cursor);
+    let receiver = Arg { pass: TyPass::Inout, value: recv, root: wrapping_add(cursor, 1), path: 0 };
+    let next = call_stream_method(inout l, ex, stream.next, receiver, stream.result);
+
+    let some = intern(inout l.ctx, "Option::Some");
+    let none = intern(inout l.ctx, "Option::None");
+    let field = intern(inout l.ctx, "0");
+    let match_at = l.operands.len();
+    put(inout l, w(next), Tag::Value);
+    let option_variants: u64 = 2;
+    put(inout l, option_variants, Tag::Raw);
+    try_pattern(inout l, ex, some, field, NONE32);
+    put(inout l, body, Tag::Block);
+    try_pattern(inout l, ex, none, NONE32, NONE32);
+    put(inout l, exit, Tag::Block);
+    set_term(inout l, l.cur_block, Term::Match, match_at);
+    l.cur_block = body;
+    let payload = bind_try_payload(inout l, ex, next, some, field, stream.item);
+    for_body(inout l, ex, payload, stream.item, exit);
+    jump(inout l, l.cur_block, header, NONE32);
+    l.cur_block = exit;
+    unit(inout l, ex.s0, ex.s1)
+}
+
+fn call_stream_method(inout l: L, ex: Ex, method: u32, receiver: Arg, result: u32) -> u32 {
+    let mut args = ChunkSeq::new[Arg]();
+    args.push(receiver);
+    let call_at = l.operands.len();
+    put(inout l, w(method), Tag::Name);
+    put_args(inout l, in args);
+    put(inout l, 0, Tag::Raw);
+    put(inout l, 0, Tag::OptName);
+    emit_at(inout l, Op::Call, call_at, ex.s0, ex.s1, result)
 }
 
 // The `in` receiver of a `for` loop's sequence operations: the iterated

@@ -1273,6 +1273,62 @@ pub fn main() -> u64 {
 }
 
 #[test]
+fn stage2_drives_owned_streams_with_inherent_next() {
+    const SOURCE: &str = r#"
+gen fn items(first: u64) -> u64 {
+    yield first;
+    yield first;
+    yield 50;
+}
+
+copy struct Cursor { current: u64 }
+impl Cursor {
+    fn next(inout self) -> Option[u64] {
+        if self.current == 0 {
+            Option::None
+        } else {
+            let item = self.current;
+            self.current = 0;
+            Option::Some(item)
+        }
+    }
+}
+
+copy struct Pack { value: u64 }
+impl Pack {
+    fn into_stream(sink self) -> Cursor { Cursor { current: self.value } }
+}
+
+pub fn main() -> u64 {
+    let mut total: u64 = 0;
+    for item in items(19) {
+        if item == 50 { break; }
+        total = wrapping_add(total, item);
+        continue;
+    }
+    let source = Cursor { current: 1 };
+    for item in source { total = wrapping_add(total, item); }
+    let pack = Pack { value: 2 };
+    for item in pack { total = wrapping_add(total, item); }
+    wrapping_add(total, source.current)
+}
+"#;
+    with_large_stack(|| {
+        let component = build_std("owned-stream-loop", &[], SOURCE);
+        assert_eq!(
+            run(&component, &Ctx::default()).expect("run the Stage 2 owned streams"),
+            PROBE_OK
+        );
+        let refutable = "gen fn items() -> u64 { yield 1; }
+            pub fn main() -> u64 { for 0 in items() {} 0 }";
+        let stem = "refutable-stream-binding";
+        let error = build(stem, &manifest(stem, &[], &[]), refutable)
+            .expect_err("reject a refutable stream binding");
+        assert!(error.contains("E0210"), "{error}");
+    });
+}
+
+#[test]
 fn stage2_handles_implicit_emit_with_state_and_captures() {
     const SOURCE: &str = r#"
 fn send(first: u64) -> () eff [Emit[u64]] {

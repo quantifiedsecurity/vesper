@@ -5,9 +5,10 @@
 
 use @vesper/check-data::input::{Ctx};
 use @vesper/check-data::names::{Names};
-use @vesper/check-data::types::{Types, TyKind, TyPass};
+use @vesper/check-data::types::{Types, TyKind, TyMode, TyPass};
 use @vesper/check-data::util::{add, inc, n32, push_decimal, u32_at, u8_at, w};
-use self::ast::{Ast, Ex};
+use @vesper/check-data::world::{World, bounds_new, mode_of};
+use self::ast::{Ast, Ex, FnR, X_CALL};
 use @vesper/place-ir::codes::{Lit};
 
 const NONE32: u32 = 4294967295;
@@ -17,6 +18,7 @@ pub const SEQ_FINISH_LABEL: Str = "Finish";
 // AST expression kinds (ast.ves).
 const X_LITERAL: u8 = 1;
 const X_NAME: u8 = 2;
+const X_STRUCT: u8 = 4;
 const X_FIELD: u8 = 5;
 const X_BINARY: u8 = 8;
 
@@ -57,6 +59,128 @@ pub copy struct VecRes {
     label: u32,
     const_lo: u64,
     const_hi: u64,
+}
+
+pub copy struct OwnedStream {
+    convert: u32,
+    cursor: u32,
+    next: u32,
+    result: u32,
+    item: u32,
+}
+
+pub const STREAM_NEXT: Str = "next";
+pub const INTO_STREAM: Str = "into_stream";
+const STREAM_RESULT: Str = "Option";
+
+fn stream_method(
+    in a: Ast,
+    in names: Names,
+    in types: Types,
+    ty: u32,
+    in member: Str,
+    pass: u8
+) -> Option[FnR] {
+    if ty == NONE32 || types.kind(ty) != TyKind::Named || types.arity(ty) != 0 {
+        return Option::None;
+    }
+    let mut qualified = ChunkSeq::new[u8]();
+    names.write(types.name(ty), inout qualified);
+    qualified.extend(in "::".as_bytes());
+    qualified.extend(in member.as_bytes());
+    let index = a.fn_index(names.lookup(in qualified.as_slice()));
+    if index == NONE64 {
+        return Option::None;
+    }
+    let method = a.function(index);
+    if method.param_count != 1 || method.generic_count != 0 || method.effects != types.empty_row {
+        return Option::None;
+    }
+    let receiver = a.param(method.param_start);
+    if receiver.pass != pass || receiver.ty != ty || receiver.proj_count != 0 {
+        return Option::None;
+    }
+    Option::Some(method)
+}
+
+fn pull_stream(
+    in a: Ast,
+    in names: Names,
+    in types: Types,
+    cursor: u32,
+    convert: u32
+) -> Option[OwnedStream] {
+    let method = match stream_method(
+        in a,
+        in names,
+        in types,
+        cursor,
+        in STREAM_NEXT,
+        TyPass::Inout
+    ) {
+        Option::Some(method) => method,
+        Option::None => return Option::None,
+    };
+    let result = method.result;
+    if types.kind(result) != TyKind::Named
+        || types.arity(result) != 1
+        || !names.spells(types.name(result), in STREAM_RESULT.as_bytes())
+    {
+        return Option::None;
+    }
+    Option::Some(OwnedStream {
+        convert,
+        cursor,
+        next: method.name,
+        result,
+        item: types.arg(result, 0)
+    })
+}
+
+// Owned loops need an exact inout cursor and a droppable remainder.
+// Stage 2 can take an affine temporary here. Moves from affine places
+// require tracking the source place after the loop.
+pub fn owned_stream(
+    in a: Ast,
+    in names: Names,
+    inout types: Types,
+    in world: World,
+    iter: Ex,
+    ty: u32
+) -> Option[OwnedStream] {
+    let found = match pull_stream(in a, in names, in types, ty, NONE32) {
+        Option::Some(stream) => Option::Some(stream),
+        Option::None => {
+            let convert = match stream_method(
+                in a,
+                in names,
+                in types,
+                ty,
+                in INTO_STREAM,
+                TyPass::Sink
+            ) {
+                Option::Some(method) => method,
+                Option::None => return Option::None,
+            };
+            pull_stream(in a, in names, in types, convert.result, convert.name)
+        },
+    };
+    let stream = match found {
+        Option::Some(stream) => stream,
+        Option::None => return Option::None,
+    };
+    let bounds = bounds_new();
+    let mode = mode_of(inout types, in names, in world, ty, in bounds);
+    let temporary = iter.kind == X_CALL || iter.kind == X_STRUCT;
+    if mode == TyMode::Linear
+        || (mode == TyMode::Affine && !temporary)
+        || (stream.convert != NONE32
+            && mode_of(inout types, in names, in world, stream.cursor, in bounds) == TyMode::Linear)
+        || mode_of(inout types, in names, in world, stream.item, in bounds) == TyMode::Linear
+    {
+        return Option::None;
+    }
+    Option::Some(stream)
 }
 
 fn no_seq() -> SeqRes {
