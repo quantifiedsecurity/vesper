@@ -1,5 +1,9 @@
 // A Boolean collection has one cell per key. Sets use only membership;
-// maps additionally store a Boolean value in each present cell.
+// maps additionally store a Boolean value in each present cell. For Int
+// keys, the true cell denotes the designated key (if any) and the false cell
+// one arbitrary outside key. Positive extensional conjuncts constrain both points; a
+// failing extensional claim needs just one disagreeing point. Any two-point
+// model extends by making every remaining point absent in every collection.
 // Each word below is one proposition over the bounded Boolean input table.
 use self::boolean_contract::{
     EXISTENTIAL, UNIVERSAL, Parser, Report, Postcondition, advance, bound_boolean,
@@ -7,6 +11,7 @@ use self::boolean_contract::{
     take_boolean_binders, take_word, token_spells, unlocated
 };
 use self::standard_import::{SORT_MAP, SORT_SET};
+use self::integer_contract::INT_TYPE;
 use self::ghost_statements::{Local, local_binding, lookup_local};
 use self::{MAX_BOOLEAN_PARAMETERS, check_boolean_lemma_with_receipts};
 use @vesper/coma::contract::{INVALID, VACUOUS, VERIFIED};
@@ -77,7 +82,9 @@ struct Environment {
     assignments: u64,
     domain: u64,
     tabulated: u64,
-    fixed: u64
+    fixed: u64,
+    integer_keys: bool,
+    integer_key: Option[u32]
 }
 
 pub struct Predicate {
@@ -142,7 +149,7 @@ pub fn define(inout p: Parser, in src: Slice[u8]) -> Option[String] {
     if p.collection_logic.len() >= MAX_COLLECTION_PREDICATES {
         return Option::None;
     }
-    let mut sig = signature(inout p, in src)?;
+    let mut sig = signature(inout p, in src, false)?;
     if !take(inout p, k_arrow())
         || !take_word(inout p, in src, in BOOLEAN)
         || !take(inout p, k_l_brace())
@@ -232,7 +239,28 @@ struct Signature {
     environment: Environment
 }
 
-fn signature(inout p: Parser, in src: Slice[u8]) -> Option[Signature] {
+fn has_integer_collections(in p: Parser, in src: Slice[u8]) -> bool {
+    for i in p.pos..p.tokens.kind.len() {
+        let k = p.tokens.kind.try_get(i).unwrap_or(k_eof());
+        if k == k_l_brace() || k == k_eof() {
+            return false;
+        }
+        if token_spells(in p.tokens, i, in src, in SORT_SET)
+            || token_spells(in p.tokens, i, in src, in SORT_MAP)
+        {
+            let bracket = next_token(in p, i);
+            let element = next_token(in p, bracket);
+            if p.tokens.kind.try_get(bracket) == Option::Some(k_l_bracket())
+                && token_spells(in p.tokens, element, in src, in INT_TYPE)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn signature(inout p: Parser, in src: Slice[u8], allow_integer: bool) -> Option[Signature] {
     let _public = take_word(inout p, in src, in "pub");
     if !take(inout p, k_fn()) || kind(in p) != k_lower() {
         return Option::None;
@@ -258,42 +286,52 @@ fn signature(inout p: Parser, in src: Slice[u8]) -> Option[Signature] {
         assignments: 0,
         domain: 0,
         tabulated: 0,
-        fixed: 0
+        fixed: 0,
+        integer_keys: allow_integer && has_integer_collections(in p, in src),
+        integer_key: Option::None
     };
     let mut arity = 0u64;
     while kind(in p) != k_r_paren() {
         let _borrow = take_word(inout p, in src, in "in");
         let name = token_sym(in p.tokens, p.pos);
         if binding(in env, name) != Option::None
+            || env.integer_key == Option::Some(name)
             || !take(inout p, k_lower())
             || !take(inout p, k_colon())
         {
             return Option::None;
         }
-        let sort = if take_word(inout p, in src, in SORT_SET) {
-            Sort::FiniteBooleanSet
-        } else if take_word(inout p, in src, in SORT_MAP) {
-            Sort::FiniteBooleanMap
-        } else if take_word(inout p, in src, in OPTION) {
-            Sort::FiniteBooleanOption
-        } else {
-            Sort::FiniteBooleanKey
-        };
-        if !read_sort(inout p, in src, sort) {
-            return Option::None;
-        }
-        env.bindings.push(Binding { name: name, index: arity, sort: sort });
-        arity = wrapping_add(
-            arity,
-            match sort {
-                Sort::FiniteBooleanSet => MEMBERSHIP_BITS,
-                Sort::FiniteBooleanMap => MAP_BITS,
-                Sort::FiniteBooleanOption => OPTIONAL_CELL_BITS,
-                Sort::FiniteBooleanKey => 1,
+        if env.integer_keys && take_word(inout p, in src, in INT_TYPE) {
+            if env.integer_key != Option::None {
+                return Option::None;
             }
-        );
-        if arity > MAX_FINITE_BITS {
-            return Option::None;
+            env.integer_key = Option::Some(name);
+        } else {
+            let sort = if take_word(inout p, in src, in SORT_SET) {
+                Sort::FiniteBooleanSet
+            } else if take_word(inout p, in src, in SORT_MAP) {
+                Sort::FiniteBooleanMap
+            } else if take_word(inout p, in src, in OPTION) {
+                Sort::FiniteBooleanOption
+            } else {
+                Sort::FiniteBooleanKey
+            };
+            if !read_sort(inout p, in src, sort, env.integer_keys) {
+                return Option::None;
+            }
+            env.bindings.push(Binding { name: name, index: arity, sort: sort });
+            arity = wrapping_add(
+                arity,
+                match sort {
+                    Sort::FiniteBooleanSet => MEMBERSHIP_BITS,
+                    Sort::FiniteBooleanMap => MAP_BITS,
+                    Sort::FiniteBooleanOption => OPTIONAL_CELL_BITS,
+                    Sort::FiniteBooleanKey => 1,
+                }
+            );
+            if arity > MAX_FINITE_BITS {
+                return Option::None;
+            }
         }
         if !take(inout p, k_comma()) {
             break;
@@ -316,12 +354,17 @@ fn signature(inout p: Parser, in src: Slice[u8]) -> Option[Signature] {
     Option::Some(Signature { name: name, symbol: symbol, arity: arity, environment: env })
 }
 
-fn read_sort(inout p: Parser, in src: Slice[u8], sort: Sort) -> bool {
+fn read_sort(inout p: Parser, in src: Slice[u8], sort: Sort, integer_keys: bool) -> bool {
     if sort == Sort::FiniteBooleanKey {
         return take_word(inout p, in src, in BOOLEAN);
     }
+    let element = if integer_keys && sort != Sort::FiniteBooleanOption {
+        INT_TYPE
+    } else {
+        BOOLEAN
+    };
     take(inout p, k_l_bracket())
-        && take_word(inout p, in src, in BOOLEAN)
+        && take_word(inout p, in src, in element)
         && (sort != Sort::FiniteBooleanMap
             || (take(inout p, k_comma()) && take_word(inout p, in src, in BOOLEAN)))
         && take(inout p, k_r_bracket())
@@ -334,7 +377,7 @@ pub fn check(
     inout receipts: Receipts
 ) -> (String, Report) {
     let invalid = unlocated(INVALID);
-    let mut sig = match signature(inout p, in src) {
+    let mut sig = match signature(inout p, in src, true) {
         Option::Some(v) => v,
         Option::None => return (String::new(), invalid),
     };
@@ -487,7 +530,7 @@ fn term(inout p: Parser, in src: Slice[u8], in env: Environment, depth: u64) -> 
         } else {
             Sort::FiniteBooleanSet
         };
-        if !read_sort(inout p, in src, sort)
+        if !read_sort(inout p, in src, sort, env.integer_keys)
             || !take(inout p, k_l_paren())
             || !take(inout p, k_r_paren())
         {
@@ -541,7 +584,7 @@ fn term(inout p: Parser, in src: Slice[u8], in env: Environment, depth: u64) -> 
             if !take(inout p, k_l_paren()) {
                 return Option::None;
             }
-            let v = match element(inout p, in src, in env) {
+            let v = match key_element(inout p, in src, in env) {
                 Option::Some(x) => x,
                 Option::None => return Option::None,
             };
@@ -607,11 +650,22 @@ fn select(condition: u64, yes: u64, no: u64, domain: u64) -> u64 {
     (condition & yes) | ((domain ^ condition) & no)
 }
 
+fn key_element(inout p: Parser, in src: Slice[u8], in env: Environment) -> Option[u64] {
+    if !env.integer_keys {
+        return element(inout p, in src, in env);
+    }
+    if kind(in p) != k_lower() || env.integer_key != Option::Some(token_sym(in p.tokens, p.pos)) {
+        return Option::None;
+    }
+    advance(inout p);
+    Option::Some(env.domain)
+}
+
 fn read_key(inout p: Parser, in src: Slice[u8], in env: Environment) -> Option[u64] {
     if !take(inout p, k_l_paren()) {
         return Option::None;
     }
-    let value = element(inout p, in src, in env);
+    let value = key_element(inout p, in src, in env);
     if take(inout p, k_r_paren()) {
         value
     } else {
@@ -653,13 +707,14 @@ fn optional(inout p: Parser, in src: Slice[u8], in env: Environment, depth: u64)
         if take_word(inout p, in src, in NONE) {
             return Option::Some(Cell { present: 0, value: 0 });
         }
-        if !take_word(inout p, in src, in SOME) {
+        if !take_word(inout p, in src, in SOME) || !take(inout p, k_l_paren()) {
             return Option::None;
         }
-        return match read_key(inout p, in src, in env) {
-            Option::Some(v) => Option::Some(Cell { present: env.domain, value: v }),
-            Option::None => Option::None,
-        };
+        let value = element(inout p, in src, in env)?;
+        if !take(inout p, k_r_paren()) {
+            return Option::None;
+        }
+        return Option::Some(Cell { present: env.domain, value: value });
     }
     let collection = match term(inout p, in src, in env, depth) {
         Option::Some(v) => v,
@@ -870,10 +925,18 @@ fn atom(inout p: Parser, in src: Slice[u8], in env: Environment, depth: u64) -> 
     let nested = wrapping_add(depth, 1);
     let universal = take_word(inout p, in src, in UNIVERSAL);
     if universal || take_word(inout p, in src, in EXISTENTIAL) {
-        return quantified(inout p, in src, in env, nested, universal);
+        return if env.integer_keys {
+            Option::None
+        } else {
+            quantified(inout p, in src, in env, nested, universal)
+        };
     }
     if take(inout p, k_match()) {
-        return option_match(inout p, in src, in env, nested);
+        return if env.integer_keys {
+            Option::None
+        } else {
+            option_match(inout p, in src, in env, nested)
+        };
     }
     if take(inout p, k_l_paren()) {
         let result = formula(inout p, in src, in env, IMPLICATION, nested);
@@ -884,6 +947,14 @@ fn atom(inout p: Parser, in src: Slice[u8], in env: Environment, depth: u64) -> 
         };
     }
     if take(inout p, k_bang()) {
+        if env.integer_keys {
+            let collection = term(inout p, in src, in env, nested)?;
+            if !take(inout p, k_dot()) || !take_word(inout p, in src, in CONTAINS) {
+                return Option::None;
+            }
+            let key = read_key(inout p, in src, in env)?;
+            return Option::Some(env.domain ^ lookup(collection, key, env.domain).present);
+        }
         return match atom(inout p, in src, in env, nested) {
             Option::Some(v) => Option::Some(env.domain ^ v),
             Option::None => Option::None,
@@ -894,7 +965,8 @@ fn atom(inout p: Parser, in src: Slice[u8], in env: Environment, depth: u64) -> 
     {
         let symbol = token_sym(in p.tokens, p.pos);
         if let Option::Some(id) = predicate_at(in p, symbol) {
-            if binding(in env, symbol) != Option::None
+            if env.integer_keys
+                || binding(in env, symbol) != Option::None
                 || lookup_local(in p, symbol) != Option::None
                 || bound_boolean(in p, symbol) != Option::None
             {
@@ -1037,6 +1109,9 @@ fn formula(
         } else {
             return Option::Some(left);
         };
+        if env.integer_keys && rank != CONJUNCTION {
+            return Option::None;
+        }
         if rank < min {
             return Option::Some(left);
         }
