@@ -235,6 +235,11 @@ impl Reg {
     pub const R10: Reg = Reg(10);
 
     pub fn new(n: u8) -> Option<Reg> {
+        crate::port_binding::insn_reg_is_valid(n).then_some(Reg(n))
+    }
+
+    #[cfg(test)]
+    pub fn new_reference(n: u8) -> Option<Reg> {
         (n <= Reg::R10.0).then_some(Reg(n))
     }
 
@@ -534,6 +539,11 @@ pub enum Insn {
 impl Insn {
     /// Number of slots this instruction occupies.
     pub fn slots(&self) -> usize {
+        crate::port_binding::insn_slots(self.into())
+    }
+
+    #[cfg(test)]
+    pub fn slots_reference(&self) -> usize {
         match self {
             Insn::LdImm64 { .. } => LD_IMM64_SLOTS,
             _ => 1,
@@ -779,6 +789,70 @@ mod raw_insn_differential {
         ratios.sort_by(|a, b| a.partial_cmp(b).unwrap());
         println!(
             "insn::ops port/rust median {:.3}x [{:.3}, {:.3}]",
+            ratios[EPOCHS / 2],
+            ratios[0],
+            ratios[EPOCHS - 1]
+        );
+    }
+
+    #[test]
+    fn vesper_reg_new_and_insn_slots_match_reference() {
+        for n in 0..=20 {
+            assert_eq!(Reg::new(n), Reg::new_reference(n));
+        }
+        for i in [
+            Insn::Exit,
+            Insn::LdImm64 {
+                dst: Reg::R1,
+                imm: Imm64::Value(42),
+            },
+            Insn::Alu {
+                wide: true,
+                op: AluOp::Add,
+                dst: Reg::R0,
+                src: Operand::Imm(1),
+            },
+        ] {
+            assert_eq!(i.slots(), i.slots_reference());
+        }
+    }
+
+    #[test]
+    #[ignore = "ABBA benchmark"]
+    fn abba_reg_new_and_insn_slots() {
+        const ITERS: usize = 50_000;
+        const EPOCHS: usize = 11;
+        let i = Insn::LdImm64 {
+            dst: Reg::R1,
+            imm: Imm64::Value(42),
+        };
+        let time = |f: &dyn Fn()| {
+            let t = std::time::Instant::now();
+            for _ in 0..ITERS {
+                f();
+            }
+            t.elapsed().as_secs_f64()
+        };
+        let port = || {
+            let _ = std::hint::black_box((
+                Reg::new(std::hint::black_box(7)),
+                std::hint::black_box(&i).slots(),
+            ));
+        };
+        let rust = || {
+            let _ = std::hint::black_box((
+                Reg::new_reference(std::hint::black_box(7)),
+                std::hint::black_box(&i).slots_reference(),
+            ));
+        };
+        let mut ratios = Vec::new();
+        for _ in 0..EPOCHS {
+            let (a1, b1, b2, a2) = (time(&port), time(&rust), time(&rust), time(&port));
+            ratios.push((a1 + a2) / (b1 + b2));
+        }
+        ratios.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        println!(
+            "insn::slots_reg port/rust median {:.3}x [{:.3}, {:.3}]",
             ratios[EPOCHS / 2],
             ratios[0],
             ratios[EPOCHS - 1]
