@@ -91,7 +91,9 @@ unsafe extern "C" {
     fn vesper_migrate_migrate_rust_ref_retention_step(depth: i64, ty_kind: i64, lt_static_or_bounded: i64, is_local_path: i64, has_alias: i64) -> i64;
     fn vesper_migrate_migrate_rust_refused_item_kind(is_enum: i64, is_struct: i64) -> i64;
     fn vesper_migrate_migrate_rust_return_check(is_raw_ptr: i64, contains_borrow: i64) -> i64;
+    fn vesper_migrate_migrate_rust_rty_contains_borrow(ty_kind: i64, child_has_borrow: i64) -> i64;
     fn vesper_migrate_migrate_rust_rty_gate(depth: i64, type_kind: i64) -> i64;
+    fn vesper_migrate_migrate_rust_rty_is_copy_value(ty_kind: i64) -> i64;
     fn vesper_migrate_migrate_rust_scan_action(expr_kind: i64, is_compound_binop: i64, is_ref_mut: i64, is_unique: i64) -> i64;
     fn vesper_migrate_migrate_rust_struct_field_check(rty_ok: i64, contains_borrow: i64) -> i64;
     fn vesper_migrate_migrate_rust_struct_shape_check(has_lifetimes: i64, has_generics: i64, is_tuple: i64) -> i64;
@@ -823,6 +825,15 @@ pub fn migrate_rust_return_check(is_raw_ptr: bool, contains_borrow: bool) -> u8 
     raw as u8
 }
 
+/// Calls `migrate_rust_rty_contains_borrow` of the Vesper library `migrate` (`vesper_migrate_migrate_rust_rty_contains_borrow`).
+pub fn migrate_rust_rty_contains_borrow(ty_kind: u8, child_has_borrow: bool) -> bool {
+    // SAFETY: `vesper_migrate_migrate_rust_rty_contains_borrow` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_migrate_migrate_rust_rty_contains_borrow(ty_kind as i64, child_has_borrow as i64) };
+    raw != 0
+}
+
 /// Calls `migrate_rust_rty_gate` of the Vesper library `migrate` (`vesper_migrate_migrate_rust_rty_gate`).
 pub fn migrate_rust_rty_gate(depth: usize, type_kind: u8) -> u8 {
     // SAFETY: `vesper_migrate_migrate_rust_rty_gate` has exactly this signature in the export ABI; every
@@ -830,6 +841,15 @@ pub fn migrate_rust_rty_gate(depth: usize, type_kind: u8) -> u8 {
     // every handle passed is owned or borrowed as its mode requires.
     let raw = unsafe { vesper_migrate_migrate_rust_rty_gate(depth as i64, type_kind as i64) };
     raw as u8
+}
+
+/// Calls `migrate_rust_rty_is_copy_value` of the Vesper library `migrate` (`vesper_migrate_migrate_rust_rty_is_copy_value`).
+pub fn migrate_rust_rty_is_copy_value(ty_kind: u8) -> bool {
+    // SAFETY: `vesper_migrate_migrate_rust_rty_is_copy_value` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_migrate_migrate_rust_rty_is_copy_value(ty_kind as i64) };
+    raw != 0
 }
 
 /// Calls `migrate_rust_scan_action` of the Vesper library `migrate` (`vesper_migrate_migrate_rust_scan_action`).

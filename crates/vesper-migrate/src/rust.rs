@@ -170,19 +170,41 @@ impl RTy {
             ),
         }
     }
-    fn contains_borrow(&self) -> bool {
+    fn rty_kind(&self) -> u8 {
         match self {
-            Self::Ref { .. } | Self::Raw { .. } => true,
+            Self::Ref { .. } | Self::Raw { .. } => 0,
+            Self::Slice(_) | Self::Array(_, _) => 1,
+            Self::Std(_, _) | Self::Tuple(_) => 2,
+            Self::Scalar(_) | Self::Bool | Self::Unit | Self::Prim(..) => 3,
+            Self::Named(_) | Self::Str => 4,
+        }
+    }
+    fn contains_borrow(&self) -> bool {
+        let kind = self.rty_kind();
+        let child_has_borrow = match self {
             Self::Slice(e) | Self::Array(e, _) => e.contains_borrow(),
             Self::Std(_, a) | Self::Tuple(a) => a.iter().any(Self::contains_borrow),
             _ => false,
+        };
+        #[cfg(feature = "vesper-port")]
+        {
+            crate::binding::migrate_rust_rty_contains_borrow(kind, child_has_borrow)
+        }
+        #[cfg(not(feature = "vesper-port"))]
+        {
+            kind == 0 || ((kind == 1 || kind == 2) && child_has_borrow)
         }
     }
     fn is_copy_value(&self) -> bool {
-        matches!(
-            self,
-            Self::Scalar(_) | Self::Bool | Self::Unit | Self::Prim(..)
-        )
+        let kind = self.rty_kind();
+        #[cfg(feature = "vesper-port")]
+        {
+            crate::binding::migrate_rust_rty_is_copy_value(kind)
+        }
+        #[cfg(not(feature = "vesper-port"))]
+        {
+            kind == 3
+        }
     }
 }
 
