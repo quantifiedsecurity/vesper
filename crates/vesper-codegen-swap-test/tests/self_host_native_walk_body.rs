@@ -4187,6 +4187,14 @@ fn words(in w: Slice[u32], n: u64) -> u32 eff [Ffi[Probe]] {
 fn fill(inout b: Slice[u8]) eff [Ffi[Probe]] {
     Probe::probe_fill(inout b, 7);
 }
+fn fill_part(inout b: Slice[u8], from: u64) eff [Ffi[Probe]] {
+    let mut t: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    t.push(9);
+    let end = b.len();
+    if t.len() != 0 {
+        Probe::probe_fill(inout b[from..end], 9);
+    }
+}
 fn opened() -> bool eff [Ffi[Probe]] {
     match Probe::probe_new() {
         Some(c) => {
@@ -4274,6 +4282,9 @@ fn main() -> u64 eff [Ffi[Probe]] {
     let mut v: ChunkSeq[u8] = ChunkSeq::new[u8]();
     v.push(1);
     fill(inout v.as_slice_mut());
+    v.push(3);
+    v.push(4);
+    fill_part(inout v.as_slice_mut(), 1);
     let mut ws: ChunkSeq[u32] = ChunkSeq::new[u32]();
     ws.push(2);
     let n = words(in ws.as_slice(), 1);
@@ -4586,7 +4597,7 @@ const MIN_FNPTRS_BODIES: u64 = 14;
 /// (a struct in its C layout lent `inout` and `in` to a pointer) and
 /// `put_once` (a sub-slice lent to C after the bounds check's branch, every
 /// argument read again before the call), at both optimizer settings.
-const MIN_FOREIGN_BODIES: u64 = 58;
+const MIN_FOREIGN_BODIES: u64 = 60;
 
 // #2654 slice 3: the `Option` results of `try_byte_at` and a slice's
 // `try_get`, kept as words or built in memory (`seq_option`).
