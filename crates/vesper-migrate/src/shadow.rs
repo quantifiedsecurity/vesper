@@ -512,6 +512,9 @@ pub fn run_isolated<I: Clone, O: PartialEq>(
 /// Crucible.
 pub fn shrink_bytes(input: &[u8], mut diverges: impl FnMut(&[u8]) -> bool) -> Vec<u8> {
     let mut best = input.to_vec();
+    #[cfg(feature = "vesper-port")]
+    let mut chunk = crate::binding::migrate_shadow_shrink_init_chunk(best.len() as u64) as usize;
+    #[cfg(not(feature = "vesper-port"))]
     let mut chunk = best.len().div_ceil(2).max(1);
     while chunk > 0 && !best.is_empty() {
         let mut i = 0;
@@ -529,6 +532,10 @@ pub fn shrink_bytes(input: &[u8], mut diverges: impl FnMut(&[u8]) -> bool) -> Ve
     for i in 0..best.len() {
         let (mut lo, mut hi) = (0u8, best[i]);
         while lo < hi {
+            #[cfg(feature = "vesper-port")]
+            let mid =
+                crate::binding::migrate_shadow_shrink_byte_mid(u64::from(lo), u64::from(hi)) as u8;
+            #[cfg(not(feature = "vesper-port"))]
             let mid = lo + (hi - lo) / 2;
             let mut c = best.clone();
             c[i] = mid;
