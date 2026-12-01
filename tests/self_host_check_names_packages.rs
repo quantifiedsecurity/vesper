@@ -1163,6 +1163,26 @@ fn projected_arguments_survive_module_merge() {
     assert!(rust == vesper, "{}", first_word_difference(&rust, &vesper));
 }
 
+#[test]
+fn local_constant_reads_and_patterns_assemble_like_rust() {
+    let app = manifest("@test/scoped-constant-reads", "");
+    let files = [(
+        "lib.ves",
+        "const BASE: u64 = 20;\n\
+         pub const VALUE: u64 = BASE +% 22;\n\
+         pub enum Code: u64 { Ready = 7 }\n\
+         pub fn answer() -> u64 {\n\
+             match (VALUE, Code::Ready) { (VALUE, Code::Ready) => VALUE, _ => 0 }\n\
+         }",
+    )];
+    let temp = graph("local-constant-reads", &[("app", &app, &files)]);
+    let loaded = load(&temp.0.join("app")).expect("load constant declarations");
+    assert!(loaded.assembled.diagnostics.is_empty());
+    if let Some(diff) = compare(&loaded) {
+        panic!("{diff}");
+    }
+}
+
 // ---------------------------------------------------------------- mutants
 
 /// A temporary package graph: `(package dir, Loom.toml, [(path, source)])`.

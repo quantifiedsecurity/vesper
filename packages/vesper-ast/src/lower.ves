@@ -114,6 +114,12 @@ copy struct ConditionalBinding {
     end: u64
 }
 
+copy enum ConstantLowering {
+    Standalone,
+    Package,
+    ExpandedPackage,
+}
+
 // The lowering state.
 pub struct L {
     // The front end's parse: tokens, CST events, `halted`.
@@ -153,7 +159,7 @@ pub struct L {
     // Test blocks are parsed (`include_tests`), as in the template-scopes
     // profile.
     tests: bool,
-    defer_constants: bool
+    constant_lowering: ConstantLowering
 }
 
 // ---------------------------------------------------------------- helpers
@@ -2703,7 +2709,7 @@ fn value_enum(inout l: L, name: u32) -> u32 {
             raw
         };
         let (ok, neg, mag, mag_hi) = int_of(in l, value);
-        if ok && !l.defer_constants {
+        if ok && l.constant_lowering != ConstantLowering::ExpandedPackage {
             set_operand(
                 inout earlier,
                 full,
@@ -5650,7 +5656,6 @@ fn lower_const_uses(inout l: L) {
     if l.ast.constants.len() == 0 {
         return;
     }
-    fold_local_constants(inout l);
     let mut is_const = ChunkSeq::new[u8]();
     is_const.resize(l.ast.names.len(), 0);
     // The literal (Lit index or NONE) of each constant name, and whether
@@ -5749,10 +5754,18 @@ fn syms_new(inout a: Ast) -> Syms {
 }
 
 // `lower_source` of the UTF-8 text `source` (of `""` when it is not UTF-8).
-fn lower_utf8(in source: Slice[u8], defer_constants: bool) -> L {
+fn lower_utf8(in source: Slice[u8], constant_lowering: ConstantLowering) -> L {
     match String::from_utf8(in source) {
-        Option::Some(text) => lower_core_bytes(in source, sink text, false, defer_constants),
-        Option::None => lower_core_source(in "", false, defer_constants),
+        Option::Some(text) => lower_core_bytes(in source, sink text, false, constant_lowering),
+        Option::None => lower_core_source(in "", false, constant_lowering),
+    }
+}
+
+fn package_constants(defer_constants: bool) -> ConstantLowering {
+    if defer_constants {
+        ConstantLowering::ExpandedPackage
+    } else {
+        ConstantLowering::Package
     }
 }
 
@@ -5766,11 +5779,34 @@ pub fn lower_source_perm(
     ast_perm_end: u64,
     defer_constants: bool
 ) -> L {
+    let policy = if defer_constants {
+        ConstantLowering::ExpandedPackage
+    } else {
+        ConstantLowering::Standalone
+    };
+    lower_permanent(in source, inout ast_perm, ast_perm_end, policy)
+}
+
+pub fn lower_package_source_perm(
+    in source: Slice[u8],
+    inout ast_perm: u64,
+    ast_perm_end: u64,
+    defer_constants: bool
+) -> L {
+    lower_permanent(in source, inout ast_perm, ast_perm_end, package_constants(defer_constants))
+}
+
+fn lower_permanent(
+    in source: Slice[u8],
+    inout ast_perm: u64,
+    ast_perm_end: u64,
+    constant_lowering: ConstantLowering
+) -> L {
     if ast_perm >= ast_perm_end || wrapping_sub(ast_perm_end, ast_perm) < 16777216 {
-        return lower_utf8(in source, defer_constants);
+        return lower_utf8(in source, constant_lowering);
     }
     let m_parse = stage2_heap_mark();
-    let raw = lower_utf8(in source, defer_constants);
+    let raw = lower_utf8(in source, constant_lowering);
     if raw.p.d.code.len() != 0 {
         return raw;
     }
@@ -5828,7 +5864,7 @@ pub fn lower_source_perm(
         buf: String::new(),
         s: out_s,
         tests: false,
-        defer_constants: defer_constants
+        constant_lowering: constant_lowering
     };
     let ast_after = stage2_heap_mark();
     ast_perm = stage2_heap_swap(s_ast);
@@ -5842,22 +5878,35 @@ pub fn lower_source_perm(
 }
 
 pub fn lower_source(in source: Str) -> L {
-    lower_core_source(in source, false, false)
+    lower_core_source(in source, false, ConstantLowering::Standalone)
 }
 
 // `lower_source` of `parser::parse_for_tests`: test blocks parsed and
 // their declarations lowered.
 pub fn lower_source_tests(in source: Str, defer_constants: bool) -> L {
-    lower_core_source(in source, true, defer_constants)
+    let policy = if defer_constants {
+        ConstantLowering::ExpandedPackage
+    } else {
+        ConstantLowering::Standalone
+    };
+    lower_core_source(in source, true, policy)
 }
 
-fn lower_core_source(in source: Str, include_tests: bool, defer_constants: bool) -> L {
+pub fn lower_package_source_tests(in source: Str, defer_constants: bool) -> L {
+    lower_core_source(in source, true, package_constants(defer_constants))
+}
+
+fn lower_core_source(
+    in source: Str,
+    include_tests: bool,
+    constant_lowering: ConstantLowering
+) -> L {
     let b = source.as_bytes();
     let mut text = String::new();
     if b.len() <= max_source_bytes() {
         text.push_str(in source);
     }
-    lower_core_bytes(in b, sink text, include_tests, defer_constants)
+    lower_core_bytes(in b, sink text, include_tests, constant_lowering)
 }
 
 // The package loader already owns the decoded text. Lex the same original
@@ -5866,7 +5915,7 @@ fn lower_core_bytes(
     in b: Slice[u8],
     sink text: String,
     include_tests: bool,
-    defer_constants: bool
+    constant_lowering: ConstantLowering
 ) -> L {
     let mut d = diags_new();
     let oversized = b.len() > max_source_bytes();
@@ -5907,7 +5956,7 @@ fn lower_core_bytes(
         buf: String::new(),
         s: s,
         tests: include_tests,
-        defer_constants: defer_constants
+        constant_lowering: constant_lowering
     };
     if oversized || l.p.halted || l.p.t.limited {
         return l;
@@ -6010,7 +6059,7 @@ fn lower_parsed(in source: Str, sink p: P, include_tests: bool) -> L {
         buf: String::new(),
         s: s,
         tests: include_tests,
-        defer_constants: false
+        constant_lowering: ConstantLowering::Standalone
     };
     if oversized || l.p.halted || l.p.t.limited {
         return l;
@@ -6098,7 +6147,12 @@ fn run(inout l: L) {
         }
     }
     if !l.p.surface {
-        if !l.defer_constants {
+        if l.ast.constants.len() != 0 && l.constant_lowering != ConstantLowering::ExpandedPackage {
+            fold_local_constants(inout l);
+        }
+        // Package resolution binds names with the module's import and
+        // definition scopes. Standalone AST consumers use the legacy calls.
+        if l.constant_lowering == ConstantLowering::Standalone {
             lower_const_uses(inout l);
         }
         if l.aliases.len() != 0 && l.p.d.code.len() == 0 {
