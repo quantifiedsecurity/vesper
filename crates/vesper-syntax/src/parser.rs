@@ -266,13 +266,15 @@ impl Default for ParseLimits {
 /// be negated.
 const WIDE_NEG_MIN: u128 = 1 << 127;
 
+/// Contextual prefix accepted before a legacy usage bound.
+pub const LEGACY_USAGE_MARKER: &str = "mod";
+
 /// The keywords that are never names (manuscript "Contextual names": "The
 /// other keywords cannot be names").
 fn reserved_kind(k: K) -> bool {
     matches!(
         k,
-        K::Mod
-            | K::In
+        K::In
             | K::Inout
             | K::Out
             | K::Sink
@@ -1133,8 +1135,8 @@ impl<'a> Parser<'a> {
                                 owner: String::new(),
                             });
                         } else {
-                            if !self.at_mode(0) {
-                                self.expect(K::Mod);
+                            if self.at_word(0, LEGACY_USAGE_MARKER) {
+                                self.bump_token();
                             }
                             if saw_mode {
                                 self.error("duplicate modal bound");
@@ -2567,8 +2569,8 @@ impl<'a> Parser<'a> {
                 self.bump_token();
                 let name = self.upper();
                 let bound = if self.eat(K::Colon) {
-                    if !self.at_mode(0) {
-                        self.expect(K::Mod);
+                    if self.at_word(0, LEGACY_USAGE_MARKER) {
+                        self.bump_token();
                     }
                     self.mode().unwrap_or_else(|| {
                         self.error("expected modal bound");

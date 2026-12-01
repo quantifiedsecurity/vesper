@@ -59,7 +59,7 @@ token_kinds! {
     Affine,
     #[token("linear")]
     Linear,
-    #[token("mod")]
+    // Preserve the old wire discriminant. Source lexes `mod` as Lower.
     Mod,
     #[token("eff")]
     Eff,

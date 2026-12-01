@@ -1,8 +1,9 @@
 //! Lossless edits for the legacy spellings of usage qualifiers.
 
 use super::{
-    ParseLimits, SCRIPT_CLI_RANGE, SUGAR_CONTINUATION, SUGAR_DECL, SUGAR_GROUP, SUGAR_PATTERN,
-    SUGAR_TEMPLATE, SURFACE_MACRO_DECL, TYPE, VesperLanguage, parse_surface_cst,
+    LEGACY_USAGE_MARKER, ParseLimits, SCRIPT_CLI_RANGE, SUGAR_CONTINUATION, SUGAR_DECL,
+    SUGAR_GROUP, SUGAR_PATTERN, SUGAR_TEMPLATE, SURFACE_MACRO_DECL, TYPE, VesperLanguage,
+    parse_surface_cst,
 };
 use crate::{ast::Span, lexer::TokenKind as K};
 use rowan::{Direction, SyntaxElement, SyntaxKind};
@@ -94,7 +95,8 @@ pub fn migrate_usage_modes(source: &str) -> Result<String, String> {
             continue;
         };
         let tag = token.kind();
-        if tag != kind(K::Mod) && tag != kind(K::At) && tag != kind(K::AtAt) {
+        let legacy_bound = tag == kind(K::Lower) && token.text() == LEGACY_USAGE_MARKER;
+        if !legacy_bound && tag != kind(K::At) && tag != kind(K::AtAt) {
             continue;
         }
         if token.parent_ancestors().any(|node| {
@@ -110,7 +112,7 @@ pub fn migrate_usage_modes(source: &str) -> Result<String, String> {
         }) {
             continue;
         }
-        if tag == kind(K::Mod) {
+        if legacy_bound {
             if neighbor(marker.clone(), Direction::Next).is_some_and(|next| usage(&next).is_some())
             {
                 erase(source, &marker, &mut edits);
@@ -193,5 +195,14 @@ mod tests {
         let source = format!("{template}\nfn id[T: mod copy](value: T) -> T {{ value }}\n");
         let expected = format!("{template}\nfn id[T: copy](value: T) -> T {{ value }}\n");
         assert_eq!(migrate_usage_modes(&source).unwrap(), expected);
+    }
+
+    #[test]
+    fn preserves_mod_in_names_and_paths() {
+        let source = "use self::mod::{value};\n\
+                      fn mod[T: mod copy](mod: T) -> T { mod }\n";
+        let expected = "use self::mod::{value};\n\
+                        fn mod[T: copy](mod: T) -> T { mod }\n";
+        assert_eq!(migrate_usage_modes(source).unwrap(), expected);
     }
 }

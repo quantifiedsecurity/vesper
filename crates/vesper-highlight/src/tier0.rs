@@ -502,7 +502,12 @@ fn classify(src: &str, toks: &[Tok], token_mode: bool) -> Vec<HighlightSpan> {
                     && before.is_some_and(|b| matches!(b, K::LBrace | K::Comma))
                     && after == Some(K::Lower)
                     && lookahead(2) == Some(K::Colon);
-                if projection.is_some()
+                if word == parser::LEGACY_USAGE_MARKER
+                    && before == Some(K::Colon)
+                    && matches!(after, Some(K::Copy | K::Affine | K::Linear))
+                {
+                    C::ModalSpecifier
+                } else if projection.is_some()
                     && before.is_some_and(|b| matches!(b, K::Dot | K::LBrace | K::Comma))
                 {
                     C::FieldLeafMut
