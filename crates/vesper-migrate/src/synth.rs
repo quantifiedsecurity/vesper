@@ -163,6 +163,69 @@ pub fn aliasing_pair(params: &[(String, SysParam)]) -> Option<String> {
 
 /// Refuse the `.vsys` signature of any function whose struct pointee or
 /// struct slice element has no checked wire layout.
+#[cfg(feature = "vesper-port")]
+pub fn check_pointer_pointees(m: &mut Migration) {
+    let mut laid_out_buf = Vec::new();
+    let mut laid_out_starts = Vec::new();
+    let mut laid_out_lens = Vec::new();
+    for s in m.structs.iter().filter(|s| s.wire.is_ok()) {
+        laid_out_starts.push(laid_out_buf.len() as u64);
+        laid_out_lens.push(s.name.len() as u64);
+        laid_out_buf.extend_from_slice(s.name.as_bytes());
+    }
+    for f in &mut m.functions {
+        let Ok(sig) = &f.sys else { continue };
+        let mut pointees_buf = Vec::new();
+        let mut pointees_starts = Vec::new();
+        let mut pointees_lens = Vec::new();
+        let mut struct_params: Vec<(&str, &str)> = Vec::new();
+        for (n, p) in &sig.params {
+            if let SysParam::Pointer {
+                pointee: SysPointee::Struct(s),
+                ..
+            }
+            | SysParam::ElementSlice {
+                element: SysPointee::Struct(s),
+                ..
+            } = p
+            {
+                pointees_starts.push(pointees_buf.len() as u64);
+                pointees_lens.push(s.len() as u64);
+                pointees_buf.extend_from_slice(s.as_bytes());
+                struct_params.push((n.as_str(), s.as_str()));
+            }
+        }
+        if struct_params.is_empty() {
+            continue;
+        }
+        let idx = crate::binding::migrate_synth_first_unlaid_pointee(
+            &laid_out_buf,
+            &laid_out_starts,
+            &laid_out_lens,
+            &pointees_buf,
+            &pointees_starts,
+            &pointees_lens,
+        );
+        if let Some((param, s)) = usize::try_from(idx)
+            .ok()
+            .and_then(|i| struct_params.get(i).copied())
+        {
+            let item = match m.origin {
+                Origin::CHeader { .. } => format!("fn {}", f.name),
+                Origin::RustCrate { .. } => format!("fn {}: vsys", f.name),
+            };
+            f.sys = Err(Refusal::new(
+                item,
+                RefusalReason::PointerParameter,
+                format!(
+                    "parameter `{param}` points to struct `{s}` (one element or a slice), which has no checked wire layout"
+                ),
+            ));
+        }
+    }
+}
+
+#[cfg(not(feature = "vesper-port"))]
 pub fn check_pointer_pointees(m: &mut Migration) {
     let laid_out: std::collections::BTreeSet<String> = m
         .structs

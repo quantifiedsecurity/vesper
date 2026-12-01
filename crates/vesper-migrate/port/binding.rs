@@ -61,6 +61,7 @@ unsafe extern "C" {
     fn vesper_migrate_migrate_splitmix64_bytes(state_buf: *mut u64, max_len: i64, prefix: *mut u64, out: *mut u64) -> i64;
     fn vesper_migrate_migrate_splitmix64_next_u64(state_buf: *mut u64) -> i64;
     fn vesper_migrate_migrate_strip_comments(src: *mut u64, out: *mut u64) -> i64;
+    fn vesper_migrate_migrate_synth_first_unlaid_pointee(laid_out_buf: *mut u64, laid_out_starts: *mut u64, laid_out_lens: *mut u64, pointees_buf: *mut u64, pointees_starts: *mut u64, pointees_lens: *mut u64) -> i64;
     fn vesper_migrate_migrate_synth_pointee_matches(parsed_is_struct: i64, rendered_is_struct: i64, names_eq: i64, decls_match: i64) -> i64;
     fn vesper_migrate_migrate_synth_value_matches(rendered_kind: i64, parsed_kind: i64, names_eq: i64, nullable_eq: i64) -> i64;
 }
@@ -506,6 +507,15 @@ pub fn migrate_strip_comments(src: &[u8], out: &mut [u8]) -> u64 {
     // pointer is a live, writable buffer of the size the ABI requires, and
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_slice(src, |view_src| vesper_port_abi::with_slice_mut(out, |view_out| unsafe { vesper_migrate_migrate_strip_comments(view_src, view_out) }));
+    raw as u64
+}
+
+/// Calls `migrate_synth_first_unlaid_pointee` of the Vesper library `migrate` (`vesper_migrate_migrate_synth_first_unlaid_pointee`).
+pub fn migrate_synth_first_unlaid_pointee(laid_out_buf: &[u8], laid_out_starts: &[u64], laid_out_lens: &[u64], pointees_buf: &[u8], pointees_starts: &[u64], pointees_lens: &[u64]) -> u64 {
+    // SAFETY: `vesper_migrate_migrate_synth_first_unlaid_pointee` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(laid_out_buf, |view_laid_out_buf| vesper_port_abi::with_slice(laid_out_starts, |view_laid_out_starts| vesper_port_abi::with_slice(laid_out_lens, |view_laid_out_lens| vesper_port_abi::with_slice(pointees_buf, |view_pointees_buf| vesper_port_abi::with_slice(pointees_starts, |view_pointees_starts| vesper_port_abi::with_slice(pointees_lens, |view_pointees_lens| unsafe { vesper_migrate_migrate_synth_first_unlaid_pointee(view_laid_out_buf, view_laid_out_starts, view_laid_out_lens, view_pointees_buf, view_pointees_starts, view_pointees_lens) }))))));
     raw as u64
 }
 
