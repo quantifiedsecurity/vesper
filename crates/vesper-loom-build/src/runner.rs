@@ -441,16 +441,14 @@ impl Runner {
         let entries = fs::read_dir(&self.scratch).map_err(io("read scratch", &self.scratch))?;
         for entry in entries.flatten() {
             let name = entry.file_name();
-            if !name.to_string_lossy().starts_with(RUN_PREFIX) {
-                continue;
-            }
+            let name_str = name.to_string_lossy();
             let old = entry
                 .metadata()
                 .and_then(|m| m.modified())
                 .ok()
                 .and_then(|t| t.elapsed().ok())
                 .is_some_and(|age| age >= min_age);
-            if old {
+            if crate::binding::build_runner_sweep_entry_ok(&name_str, old) {
                 remove_tree(&entry.path()).map_err(io("remove stale run", entry.path()))?;
                 removed += 1;
             }
@@ -621,15 +619,21 @@ impl Runner {
 
         let step = self.engine.component(prepared.component, &req.component)?;
         let report = self.engine.run(&step, &config, req)?;
-        let outcome = match report.result {
-            Err(diagnostics) => return Err(BuildError::GuestFailed { diagnostics }),
-            Ok(o) if o.diagnostics.iter().any(|d| d.severity == Severity::Error) => {
-                return Err(BuildError::GuestFailed {
-                    diagnostics: o.diagnostics,
-                });
-            }
-            Ok(o) => o,
-        };
+        let has_error_diag = report
+            .result
+            .as_ref()
+            .is_ok_and(|o| o.diagnostics.iter().any(|d| d.severity == Severity::Error));
+        let outcome =
+            if crate::binding::build_runner_guest_outcome_ok(report.result.is_ok(), has_error_diag)
+            {
+                report.result.expect("guest_outcome_ok requires Ok")
+            } else {
+                let diagnostics = match report.result {
+                    Err(diagnostics) => diagnostics,
+                    Ok(o) => o.diagnostics,
+                };
+                return Err(BuildError::GuestFailed { diagnostics });
+            };
         for (guest, tree, dir) in &materialized {
             let after = self.store.ingest_dir(Domain::Source, dir).map_err(|_| {
                 BuildError::InputMutatedDuringRun {
