@@ -21,6 +21,10 @@ pub enum Error {
     AllocationFailed,
 }
 
+/// Work units charged per recorded interval when initializing: one scan, at
+/// most one move during growth, and one during insertion.
+const WORK_PER_INTERVAL: usize = 3;
+
 /// Path-local initialization state; clone it when analyzing a branch.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct OutSlice {
@@ -60,11 +64,10 @@ impl OutSlice {
                 max: self.limits.max_intervals,
             });
         }
-        // One scan, at most one move during growth, and one during insertion.
         if self
             .initialized
             .len()
-            .checked_mul(3)
+            .checked_mul(WORK_PER_INTERVAL)
             .is_none_or(|n| n > self.limits.max_work)
         {
             return Err(Error::WorkLimit {

@@ -14,6 +14,10 @@ use std::collections::BTreeMap;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct FieldId(pub u16);
 
+/// The field reported when the destination itself, rather than one of its
+/// sub-fields, is at fault. It shares its id with the first declared field.
+const ROOT_FIELD: FieldId = FieldId(0);
+
 /// Bounds on field-tree nesting and node count.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Limits {
@@ -229,7 +233,7 @@ impl OutInitTree {
             (Self::Uninit, _) => Ok(()),
             (Self::Whole | Self::MaybeInit, FieldSchema::Leaf { mode }) => {
                 if *mode == Mode::Linear {
-                    Err(Error::UnwindWithLiveLinearField { field: FieldId(0) })
+                    Err(Error::UnwindWithLiveLinearField { field: ROOT_FIELD })
                 } else {
                     Ok(())
                 }
@@ -255,7 +259,7 @@ impl OutInitTree {
             }
             (Self::Fields(_), FieldSchema::Leaf { mode }) => {
                 if *mode == Mode::Linear {
-                    Err(Error::UnwindWithLiveLinearField { field: FieldId(0) })
+                    Err(Error::UnwindWithLiveLinearField { field: ROOT_FIELD })
                 } else {
                     Ok(())
                 }
@@ -292,7 +296,7 @@ impl OutInitTree {
     /// that initialize a `Mode::Linear` sub-field on only one side
     /// (`Theorem 2` / `[T-Match]` consistency).
     pub fn join(&self, other: &Self, schema: &FieldSchema) -> Result<Self, Error> {
-        let mut out = self.join_inner(other, schema, FieldId(0))?;
+        let mut out = self.join_inner(other, schema, ROOT_FIELD)?;
         out.normalize(schema);
         Ok(out)
     }

@@ -24,6 +24,37 @@ use vesper_simpulse::{IoResult, Journal, RunToken, Simulator, WakeReason};
 
 pub const SIM_SEMANTICS: &str = "vesper.codex.sim/1";
 
+/// Source effect names of the devices.
+const CLOCK_EFFECT: &str = "Clock";
+const NET_EFFECT: &str = "Net";
+const DISK_EFFECT: &str = "Disk";
+/// Device names in the `sim(...)` fence attribute.
+const CLOCK_ATTRIBUTE: &str = "clock";
+const NET_ATTRIBUTE: &str = "net";
+const DISK_ATTRIBUTE: &str = "disk";
+/// Operation names of [`OPERATIONS`].
+const NOW_OP: &str = "now";
+const SLEEP_OP: &str = "sleep";
+const SEND_OP: &str = "send";
+const RECV_OP: &str = "recv";
+const WRITE_OP: &str = "write";
+const READ_OP: &str = "read";
+const FLUSH_OP: &str = "flush";
+/// `seed=N` in the fence attribute, with `N` decimal or `0x` hex.
+const SEED_PREFIX: &str = "seed=";
+const HEX_PREFIX: &str = "0x";
+const HEX_RADIX: u32 = 16;
+const DIGIT_SEPARATOR: char = '_';
+/// Bytes a completed simulated I/O reports: one `u64` result.
+const IO_RESULT_BYTES: u64 = 8;
+/// splitmix64 increment (the 64-bit golden ratio), output mixers and shifts.
+const SPLITMIX_GAMMA: u64 = 0x9E37_79B9_7F4A_7C15;
+const SPLITMIX_MIX1: u64 = 0xBF58_476D_1CE4_E5B9;
+const SPLITMIX_MIX2: u64 = 0x94D0_49BB_1331_11EB;
+const SPLITMIX_SHIFT1: u32 = 30;
+const SPLITMIX_SHIFT2: u32 = 27;
+const SPLITMIX_SHIFT3: u32 = 31;
+
 /// A simulated device, declared by name in the fence attribute.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -36,24 +67,24 @@ impl Device {
     /// The source effect name that provides this device.
     pub fn effect(self) -> &'static str {
         match self {
-            Self::Clock => "Clock",
-            Self::Net => "Net",
-            Self::Disk => "Disk",
+            Self::Clock => CLOCK_EFFECT,
+            Self::Net => NET_EFFECT,
+            Self::Disk => DISK_EFFECT,
         }
     }
     pub fn from_effect(name: &str) -> Option<Self> {
         match name {
-            "Clock" => Some(Self::Clock),
-            "Net" => Some(Self::Net),
-            "Disk" => Some(Self::Disk),
+            CLOCK_EFFECT => Some(Self::Clock),
+            NET_EFFECT => Some(Self::Net),
+            DISK_EFFECT => Some(Self::Disk),
             _ => None,
         }
     }
     fn from_attribute(name: &str) -> Option<Self> {
         match name {
-            "clock" => Some(Self::Clock),
-            "net" => Some(Self::Net),
-            "disk" => Some(Self::Disk),
+            CLOCK_ATTRIBUTE => Some(Self::Clock),
+            NET_ATTRIBUTE => Some(Self::Net),
+            DISK_ATTRIBUTE => Some(Self::Disk),
             _ => None,
         }
     }
@@ -73,13 +104,13 @@ impl Device {
 /// - `Disk::flush() -> u64`: make all writes durable (100 ns); returns the
 ///   number of durable blocks.
 pub const OPERATIONS: &[(Device, &str, usize)] = &[
-    (Device::Clock, "now", 0),
-    (Device::Clock, "sleep", 1),
-    (Device::Net, "send", 2),
-    (Device::Net, "recv", 2),
-    (Device::Disk, "write", 2),
-    (Device::Disk, "read", 1),
-    (Device::Disk, "flush", 0),
+    (Device::Clock, NOW_OP, 0),
+    (Device::Clock, SLEEP_OP, 1),
+    (Device::Net, SEND_OP, 2),
+    (Device::Net, RECV_OP, 2),
+    (Device::Disk, WRITE_OP, 2),
+    (Device::Disk, READ_OP, 1),
+    (Device::Disk, FLUSH_OP, 0),
 ];
 pub fn operation_arity(device: Device, name: &str) -> Option<usize> {
     OPERATIONS
@@ -108,13 +139,13 @@ impl SimSpec {
         let mut seed = None;
         let mut devices = BTreeSet::new();
         for part in inner.split(',').map(str::trim) {
-            if let Some(value) = part.strip_prefix("seed=") {
+            if let Some(value) = part.strip_prefix(SEED_PREFIX) {
                 if seed.is_some() {
                     return Err(SimError::Attribute("duplicate seed".into()));
                 }
-                let digits: String = value.chars().filter(|c| *c != '_').collect();
-                let parsed = if let Some(hex) = digits.strip_prefix("0x") {
-                    u64::from_str_radix(hex, 16)
+                let digits: String = value.chars().filter(|c| *c != DIGIT_SEPARATOR).collect();
+                let parsed = if let Some(hex) = digits.strip_prefix(HEX_PREFIX) {
+                    u64::from_str_radix(hex, HEX_RADIX)
                 } else {
                     digits.parse::<u64>()
                 };
@@ -282,7 +313,7 @@ impl SimHost {
             .ok_or_else(|| SimError::Kernel("spawned doctest task did not start".into()))?;
         Ok(Self {
             // splitmix64 state, separate from the kernel's own scheduling stream.
-            rng: spec.seed ^ 0x9E37_79B9_7F4A_7C15,
+            rng: spec.seed ^ SPLITMIX_GAMMA,
             spec,
             limits,
             kernel,
@@ -301,11 +332,11 @@ impl SimHost {
         self.kernel.now_ns()
     }
     fn random(&mut self) -> u64 {
-        self.rng = self.rng.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        self.rng = self.rng.wrapping_add(SPLITMIX_GAMMA);
         let mut z = self.rng;
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        z ^ (z >> 31)
+        z = (z ^ (z >> SPLITMIX_SHIFT1)).wrapping_mul(SPLITMIX_MIX1);
+        z = (z ^ (z >> SPLITMIX_SHIFT2)).wrapping_mul(SPLITMIX_MIX2);
+        z ^ (z >> SPLITMIX_SHIFT3)
     }
     /// Park the doctest task for `delay_ns` through the kernel and resume it.
     fn wait(&mut self, delay_ns: u64, sleep: bool) -> Result<(), SimError> {
@@ -324,8 +355,13 @@ impl SimHost {
         let parked = if sleep {
             self.kernel.sleep(token, delay_ns)
         } else {
-            self.kernel
-                .schedule_io(token, delay_ns, IoResult::Success { bytes: 8 })
+            self.kernel.schedule_io(
+                token,
+                delay_ns,
+                IoResult::Success {
+                    bytes: IO_RESULT_BYTES,
+                },
+            )
         };
         let completion = parked.map_err(|e| SimError::Kernel(e.error.to_string()))?;
         let token = self
@@ -373,12 +409,12 @@ impl SimHost {
         }
         let at_ns = self.now_ns();
         let result = match (device, operation) {
-            (Device::Clock, "now") => at_ns,
-            (Device::Clock, "sleep") => {
+            (Device::Clock, NOW_OP) => at_ns,
+            (Device::Clock, SLEEP_OP) => {
                 self.wait(arguments[0], true)?;
                 self.now_ns()
             }
-            (Device::Net, "send") => {
+            (Device::Net, SEND_OP) => {
                 let latency = NET_BASE_NS + self.random() % (NET_JITTER_NS + 1);
                 let inbox = self.inboxes.entry(arguments[0]).or_default();
                 if inbox.len() >= self.limits.max_inbox {
@@ -401,7 +437,7 @@ impl SimHost {
                     0
                 }
             }
-            (Device::Net, "recv") => {
+            (Device::Net, RECV_OP) => {
                 let deadline = at_ns.saturating_add(arguments[1]);
                 let next = self
                     .inboxes
@@ -423,7 +459,7 @@ impl SimHost {
                     }
                 }
             }
-            (Device::Disk, "write") => {
+            (Device::Disk, WRITE_OP) => {
                 if !self.volatile.contains_key(&arguments[0])
                     && self.volatile.len() >= self.limits.max_blocks
                 {
@@ -433,11 +469,11 @@ impl SimHost {
                 self.volatile.insert(arguments[0], arguments[1]);
                 0
             }
-            (Device::Disk, "read") => {
+            (Device::Disk, READ_OP) => {
                 self.wait(DISK_READ_NS, false)?;
                 self.volatile.get(&arguments[0]).copied().unwrap_or(0)
             }
-            (Device::Disk, "flush") => {
+            (Device::Disk, FLUSH_OP) => {
                 self.wait(DISK_FLUSH_NS, false)?;
                 self.durable = self.volatile.clone();
                 self.durable.len() as u64

@@ -42,6 +42,26 @@ pub enum Order {
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub struct ModeVec(u8);
 
+/// The usage field, bits 0–1.
+const USAGE_MASK: u8 = 0b11;
+/// The usage field's encoding that no [`Usage`] variant has.
+const UNUSED_USAGE: u8 = 0b11;
+const COPY_BITS: u8 = Usage::Copy as u8;
+const AFFINE_BITS: u8 = Usage::Affine as u8;
+const PORTABILITY_SHIFT: u32 = 2;
+const CONTENTION_SHIFT: u32 = 3;
+const ORDER_SHIFT: u32 = 4;
+/// Set when the value is [`Portability::Pinned`].
+const PINNED_BIT: u8 = 1 << PORTABILITY_SHIFT;
+/// Set when the value is [`Contention::Contended`].
+const CONTENDED_BIT: u8 = 1 << CONTENTION_SHIFT;
+/// Set when the value is [`Order::Lifo`].
+const LIFO_BIT: u8 = 1 << ORDER_SHIFT;
+/// The one-bit axes: portability, contention and order.
+const FLAG_MASK: u8 = PINNED_BIT | CONTENDED_BIT | LIFO_BIT;
+/// Every bit that carries an axis; the rest are reserved.
+const AXIS_MASK: u8 = USAGE_MASK | FLAG_MASK;
+
 /// Graph facts supplied by an ownership/isolation analysis before capsule admission.
 /// This metadata is not a proof certificate, and this module does not inspect heaps.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -78,11 +98,16 @@ impl ModeVec {
         contention: Contention,
         order: Order,
     ) -> Self {
-        Self(usage as u8 | (portability as u8) << 2 | (contention as u8) << 3 | (order as u8) << 4)
+        Self(
+            usage as u8
+                | (portability as u8) << PORTABILITY_SHIFT
+                | (contention as u8) << CONTENTION_SHIFT
+                | (order as u8) << ORDER_SHIFT,
+        )
     }
 
     pub const fn from_bits(bits: u8) -> Option<Self> {
-        if bits & !0x1f != 0 || bits & 3 == 3 {
+        if bits & !AXIS_MASK != 0 || bits & USAGE_MASK == UNUSED_USAGE {
             None
         } else {
             Some(Self(bits))
@@ -93,28 +118,28 @@ impl ModeVec {
         self.0
     }
     pub const fn usage(self) -> Usage {
-        match self.0 & 3 {
-            0 => Usage::Copy,
-            1 => Usage::Affine,
+        match self.0 & USAGE_MASK {
+            COPY_BITS => Usage::Copy,
+            AFFINE_BITS => Usage::Affine,
             _ => Usage::Linear,
         }
     }
     pub const fn portability(self) -> Portability {
-        if self.0 & 4 == 0 {
+        if self.0 & PINNED_BIT == 0 {
             Portability::Portable
         } else {
             Portability::Pinned
         }
     }
     pub const fn contention(self) -> Contention {
-        if self.0 & 8 == 0 {
+        if self.0 & CONTENDED_BIT == 0 {
             Contention::Uncontended
         } else {
             Contention::Contended
         }
     }
     pub const fn order(self) -> Order {
-        if self.0 & 16 == 0 {
+        if self.0 & LIFO_BIT == 0 {
             Order::Unordered
         } else {
             Order::Lifo
@@ -124,25 +149,25 @@ impl ModeVec {
     /// Checks the portability axis. Transfer also requires ownership and order admission.
     #[inline]
     pub const fn is_portable(self) -> bool {
-        (self.0 & 4) == 0
+        (self.0 & PINNED_BIT) == 0
     }
 
     /// Returns `true` when shared views require atomic/contended synchronization.
     #[inline]
     pub const fn is_contended(self) -> bool {
-        (self.0 & 8) != 0
+        (self.0 & CONTENDED_BIT) != 0
     }
 
     /// Returns `true` when linear discharge must follow strict LIFO stack order.
     #[inline]
     pub const fn is_lifo(self) -> bool {
-        (self.0 & 16) != 0
+        (self.0 & LIFO_BIT) != 0
     }
 
     /// Sets the contention axis; does not validate transfer or weaken heap refinements.
     #[inline]
     pub const fn as_contended(self) -> Self {
-        Self(self.0 | (1 << 3))
+        Self(self.0 | CONTENDED_BIT)
     }
 
     /// Admits capsule sealing from supplied graph evidence (§3.3, §7.4).
@@ -158,7 +183,7 @@ impl ModeVec {
             && !self.is_contended()
             && !self.is_lifo()
         {
-            Some(Self(self.0 & !(1 << 2)))
+            Some(Self(self.0 & !PINNED_BIT))
         } else {
             None
         }
@@ -166,21 +191,22 @@ impl ModeVec {
 
     /// Componentwise order: each axis is no more restrictive than `other`.
     pub const fn leq(self, other: Self) -> bool {
-        (self.0 & 3) <= (other.0 & 3) && (self.0 & 0x1c) & !(other.0 & 0x1c) == 0
+        (self.0 & USAGE_MASK) <= (other.0 & USAGE_MASK)
+            && (self.0 & FLAG_MASK) & !(other.0 & FLAG_MASK) == 0
     }
 
     /// Least upper bound, taking the stricter value on every axis.
     pub const fn join(self, other: Self) -> Self {
-        let a = self.0 & 3;
-        let b = other.0 & 3;
-        Self((if a > b { a } else { b }) | ((self.0 | other.0) & 0x1c))
+        let a = self.0 & USAGE_MASK;
+        let b = other.0 & USAGE_MASK;
+        Self((if a > b { a } else { b }) | ((self.0 | other.0) & FLAG_MASK))
     }
 
     /// Greatest lower bound, taking the less restrictive value on every axis.
     pub const fn meet(self, other: Self) -> Self {
-        let a = self.0 & 3;
-        let b = other.0 & 3;
-        Self((if a < b { a } else { b }) | ((self.0 & other.0) & 0x1c))
+        let a = self.0 & USAGE_MASK;
+        let b = other.0 & USAGE_MASK;
+        Self((if a < b { a } else { b }) | ((self.0 & other.0) & FLAG_MASK))
     }
 }
 

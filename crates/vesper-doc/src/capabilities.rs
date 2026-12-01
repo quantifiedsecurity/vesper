@@ -31,6 +31,14 @@ use crate::{FunctionDoc, Mode, Pass, footprints::MayUseReport, visual::escape};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
+/// Prelude effect names that capability badges read from a checked row.
+const ALLOC_EFFECT: &str = "Alloc";
+pub(crate) const FAIL_EFFECT: &str = "Fail";
+const CANCEL_EFFECT: &str = "Cancel";
+const CONST_TIME_EFFECT: &str = "ConstTime";
+const REALTIME_EFFECT: &str = "Realtime";
+const DET_FLOAT_EFFECT: &str = "DetFloat";
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Capability {
@@ -152,7 +160,7 @@ pub fn item(f: &FunctionDoc, inferred: Option<&MayUseReport>) -> ItemCapabilitie
     if names.is_empty() {
         push(Capability::Pure, "checked row is eff []".into());
     }
-    if !names.contains("Alloc") {
+    if !names.contains(ALLOC_EFFECT) {
         push(
             Capability::ZeroAlloc,
             "Alloc is absent from the checked row".into(),
@@ -176,7 +184,7 @@ pub fn item(f: &FunctionDoc, inferred: Option<&MayUseReport>) -> ItemCapabilitie
             ),
         );
     }
-    let aborts: Vec<&str> = ["Fail", "Cancel"]
+    let aborts: Vec<&str> = [FAIL_EFFECT, CANCEL_EFFECT]
         .into_iter()
         .filter(|e| names.contains(*e))
         .collect();
@@ -205,17 +213,17 @@ pub fn item(f: &FunctionDoc, inferred: Option<&MayUseReport>) -> ItemCapabilitie
     }
     for (effect, capability, evidence) in [
         (
-            "ConstTime",
+            CONST_TIME_EFFECT,
             Capability::ConstantTime,
             "the checker's ConstTime secret-flow rules hold for the body; not a machine-code proof",
         ),
         (
-            "Realtime",
+            REALTIME_EFFECT,
             Capability::HardRealtime,
             "the checker's Realtime discipline holds for the body; no WCSD stack byte bound is computed",
         ),
         (
-            "DetFloat",
+            DET_FLOAT_EFFECT,
             Capability::DeterministicFloat,
             "only correctly rounded IEEE 754 basic float operations",
         ),

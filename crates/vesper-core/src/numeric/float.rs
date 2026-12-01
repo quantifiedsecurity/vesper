@@ -341,7 +341,7 @@ pub enum FloatConversion {
 impl FloatConversion {
     pub fn prefix(self) -> &'static str {
         match self {
-            Self::Widen => "widen_",
+            Self::Widen => super::WIDEN_PREFIX,
             Self::Nearest => "nearest_",
         }
     }
@@ -422,17 +422,24 @@ pub fn float_to_integer_saturating(k: IntegerKind, x: Float) -> i128 {
     }
 }
 
+/// Prefix of the float-to-bits intrinsics (`to_bits_<f>`).
+pub const TO_BITS_PREFIX: &str = "to_bits_";
+/// Prefix of the bits-to-float intrinsics (`from_bits_<f>`).
+pub const FROM_BITS_PREFIX: &str = "from_bits_";
+/// Suffix of the associated spelling of a bits-to-float intrinsic
+/// (`<f>::from_bits`).
+pub const FROM_BITS_PATH_SUFFIX: &str = "::from_bits";
 /// The bit-reinterpretation intrinsics: `to_bits_<f>` (`true`) and
 /// `from_bits_<f>` (`false`).
 pub fn bits_intrinsic(name: &str) -> Option<(bool, FloatKind)> {
-    if let Some(k) = name.strip_prefix("to_bits_") {
+    if let Some(k) = name.strip_prefix(TO_BITS_PREFIX) {
         return Some((true, FloatKind::from_name(k)?));
     }
     Some((
         false,
         FloatKind::from_name(
-            name.strip_prefix("from_bits_")
-                .or_else(|| name.strip_suffix("::from_bits"))?,
+            name.strip_prefix(FROM_BITS_PREFIX)
+                .or_else(|| name.strip_suffix(FROM_BITS_PATH_SUFFIX))?,
         )?,
     ))
 }

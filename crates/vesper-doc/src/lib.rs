@@ -24,6 +24,65 @@ pub use vesper_core::ast::{
 };
 use vesper_syntax::lexer::{self, TokenKind as K};
 
+/// The largest values [`Limits::validate`] accepts.
+const HARD_MAX_SOURCE_BYTES: usize = 262_144;
+const HARD_MAX_ITEMS: usize = 1024;
+const HARD_MAX_TYPE_NODES: usize = 65_536;
+const HARD_MAX_OUTPUT_BYTES: usize = 8_388_608;
+/// The largest values [`PreflightLimits::validate`] accepts.
+const HARD_MAX_WEIGHTED_SEGMENT: usize = 16_384;
+const HARD_MAX_NESTING: usize = 64;
+const HARD_MAX_CONDITIONALS: usize = 4096;
+const HARD_MAX_FUNCTIONS: usize = 4096;
+const HARD_MAX_TOKENS: usize = 65_536;
+
+/// The only [`Document::schema_version`] this crate accepts.
+const DOCUMENT_SCHEMA_VERSION: u32 = 1;
+/// Retained `///`/`//!` comments per document.
+pub(crate) const MAX_DOC_COMMENTS: usize = 4096;
+/// Byte caps of declaration names (functions, effects, types) and of local
+/// names (parameters, generics, effect labels, row tails, selector fields).
+const MAX_ITEM_NAME_BYTES: usize = 256;
+const MAX_LOCAL_NAME_BYTES: usize = 128;
+/// Parameters of a function, arrow type or query.
+pub(crate) const MAX_PARAMETERS: usize = 64;
+const MAX_GENERICS: usize = 32;
+/// Effect instances of one row, and type arguments of one effect.
+const MAX_EFFECT_INSTANCES: usize = 64;
+const MAX_EFFECT_ARGS: usize = 64;
+/// Nesting depth of a structural type contract.
+const MAX_TYPE_DEPTH: usize = 48;
+const MAX_UNSUPPORTED_NOTES: usize = 64;
+const MAX_UNSUPPORTED_NOTE_BYTES: usize = 512;
+/// Paths of one field selector, and segments of one path.
+pub(crate) const MAX_SELECTOR_PATHS: usize = 64;
+const MAX_SELECTOR_SEGMENTS: usize = 32;
+/// Typestate edges allowed per documented item.
+const TYPESTATE_EDGES_PER_ITEM: usize = 64;
+const MAX_QUERY_JSON_BYTES: usize = 32_768;
+/// [`ast_preflight`] node and nesting budgets.
+const MAX_AST_NODES: usize = 16_384;
+const MAX_AST_DEPTH: usize = 128;
+/// Search score of an exact contract match.
+pub(crate) const EXACT_MATCH_SCORE: u32 = 10;
+/// The prelude unit type's name, the same type as the empty tuple.
+pub(crate) const UNIT_TYPE_NAME: &str = "Unit";
+/// The documentation layer's note for a generic function. Search handles
+/// non-row generics by instantiation, so this note alone does not exclude.
+pub(crate) const GENERIC_SEARCH_NOTE: &str =
+    "generic/row binder instantiation is unsupported by search";
+
+/// Doc comment markers. Four slashes make an ordinary comment.
+pub(crate) const MODULE_DOC_MARKER: &str = "//!";
+pub(crate) const ITEM_DOC_MARKER: &str = "///";
+pub(crate) const NON_DOC_MARKER: &str = "////";
+pub(crate) const DOC_MARKER_BYTES: usize = ITEM_DOC_MARKER.len();
+/// A marker followed by the one space that [`DocComment::text`] drops.
+const DOC_MARKER_WITH_SPACE_BYTES: usize = DOC_MARKER_BYTES + 1;
+/// [`DocComment::kind`] values.
+const DOC_KIND_MODULE: &str = "module";
+const DOC_KIND_ITEM: &str = "item";
+
 #[derive(Clone, Copy, Debug)]
 pub struct Limits {
     pub max_source_bytes: usize,
@@ -44,13 +103,13 @@ impl Default for Limits {
 impl Limits {
     pub fn validate(self) -> Result<(), String> {
         if self.max_source_bytes == 0
-            || self.max_source_bytes > 262_144
+            || self.max_source_bytes > HARD_MAX_SOURCE_BYTES
             || self.max_items == 0
-            || self.max_items > 1024
+            || self.max_items > HARD_MAX_ITEMS
             || self.max_type_nodes == 0
-            || self.max_type_nodes > 65_536
+            || self.max_type_nodes > HARD_MAX_TYPE_NODES
             || self.max_output_bytes == 0
-            || self.max_output_bytes > 8_388_608
+            || self.max_output_bytes > HARD_MAX_OUTPUT_BYTES
         {
             return Err("documentation limit configuration unsupported".into());
         }
@@ -83,11 +142,11 @@ impl Default for PreflightLimits {
 impl PreflightLimits {
     pub fn validate(self) -> Result<(), String> {
         for (value, hard) in [
-            (self.max_weighted_segment, 16_384),
-            (self.max_nesting, 64),
-            (self.max_conditionals, 4096),
-            (self.max_functions, 4096),
-            (self.max_tokens, 65_536),
+            (self.max_weighted_segment, HARD_MAX_WEIGHTED_SEGMENT),
+            (self.max_nesting, HARD_MAX_NESTING),
+            (self.max_conditionals, HARD_MAX_CONDITIONALS),
+            (self.max_functions, HARD_MAX_FUNCTIONS),
+            (self.max_tokens, HARD_MAX_TOKENS),
         ] {
             if value == 0 || value > hard {
                 return Err("source preflight limit configuration unsupported".into());
@@ -194,14 +253,21 @@ pub fn comments(source: &str, item_start: usize) -> (String, String) {
         }
         let text = &source[token.span.clone()];
         match token.kind {
-            K::Comment if text.starts_with("//!") => {
+            K::Comment if text.starts_with(MODULE_DOC_MARKER) => {
                 if leading {
-                    module.push(text[3..].trim_start().to_owned());
+                    module.push(text[DOC_MARKER_BYTES..].trim_start().to_owned());
                 }
                 pending.clear();
             }
-            K::Comment if text.starts_with("///") && !text.starts_with("////") => {
-                pending.push(text[3..].strip_prefix(' ').unwrap_or(&text[3..]).to_owned())
+            K::Comment
+                if text.starts_with(ITEM_DOC_MARKER) && !text.starts_with(NON_DOC_MARKER) =>
+            {
+                pending.push(
+                    text[DOC_MARKER_BYTES..]
+                        .strip_prefix(' ')
+                        .unwrap_or(&text[DOC_MARKER_BYTES..])
+                        .to_owned(),
+                )
             }
             K::Whitespace => {
                 if text.bytes().filter(|b| *b == b'\n').count() > 1 {
@@ -236,17 +302,20 @@ pub fn doc_comments(source: &str) -> Vec<DocComment> {
                 return None;
             }
             let text = &source[token.span.clone()];
-            let kind = if text.starts_with("//!") {
-                "module"
-            } else if text.starts_with("///") && !text.starts_with("////") {
-                "item"
+            let kind = if text.starts_with(MODULE_DOC_MARKER) {
+                DOC_KIND_MODULE
+            } else if text.starts_with(ITEM_DOC_MARKER) && !text.starts_with(NON_DOC_MARKER) {
+                DOC_KIND_ITEM
             } else {
                 return None;
             };
             Some(DocComment {
                 kind: kind.into(),
                 span: token.span,
-                text: text[3..].strip_prefix(' ').unwrap_or(&text[3..]).to_owned(),
+                text: text[DOC_MARKER_BYTES..]
+                    .strip_prefix(' ')
+                    .unwrap_or(&text[DOC_MARKER_BYTES..])
+                    .to_owned(),
             })
         })
         .collect()
@@ -271,11 +340,12 @@ impl Selector {
             Self::All => true,
             Self::Paths(p) => {
                 !p.is_empty()
-                    && p.len() <= 64
+                    && p.len() <= MAX_SELECTOR_PATHS
                     && p.iter().all(|x| {
                         !x.is_empty()
-                            && x.len() <= 32
-                            && x.iter().all(|s| !s.is_empty() && s.len() <= 128)
+                            && x.len() <= MAX_SELECTOR_SEGMENTS
+                            && x.iter()
+                                .all(|s| !s.is_empty() && s.len() <= MAX_LOCAL_NAME_BYTES)
                     })
             }
         }
@@ -417,13 +487,13 @@ pub struct Document {
 }
 pub fn type_identity(ty: &Type) -> Result<String, String> {
     let mut unsupported = vec![];
-    type_walk(ty, 0, &mut 0, 65_536, &mut unsupported)?;
+    type_walk(ty, 0, &mut 0, HARD_MAX_TYPE_NODES, &mut unsupported)?;
     if !unsupported.is_empty() {
         return Err("unresolved typestate identity".into());
     }
     let mut output = Bounded {
         bytes: vec![],
-        limit: 8_388_608,
+        limit: HARD_MAX_OUTPUT_BYTES,
     };
     serde_json::to_writer(&mut output, ty).map_err(|e| e.to_string())?;
     String::from_utf8(output.bytes).map_err(|e| e.to_string())
@@ -435,11 +505,11 @@ fn effect_walk(
     limit: usize,
     unsupported: &mut Vec<String>,
 ) -> Result<(), String> {
-    if effects.instances.len() > 64
+    if effects.instances.len() > MAX_EFFECT_INSTANCES
         || effects
             .tail
             .as_ref()
-            .is_some_and(|s| s.is_empty() || s.len() > 128)
+            .is_some_and(|s| s.is_empty() || s.len() > MAX_LOCAL_NAME_BYTES)
     {
         return Err("effect instance/tail budget exceeded".into());
     }
@@ -451,12 +521,12 @@ fn effect_walk(
     }
     for effect in &effects.instances {
         if effect.name.is_empty()
-            || effect.name.len() > 256
+            || effect.name.len() > MAX_ITEM_NAME_BYTES
             || effect
                 .label
                 .as_ref()
-                .is_some_and(|s| s.is_empty() || s.len() > 128)
-            || effect.args.len() > 64
+                .is_some_and(|s| s.is_empty() || s.len() > MAX_LOCAL_NAME_BYTES)
+            || effect.args.len() > MAX_EFFECT_ARGS
         {
             return Err("effect name/label/argument budget exceeded".into());
         }
@@ -474,7 +544,7 @@ fn type_walk(
     unsupported: &mut Vec<String>,
 ) -> Result<(), String> {
     *nodes = nodes.checked_add(1).ok_or("type budget overflow")?;
-    if *nodes > limit || depth > 48 {
+    if *nodes > limit || depth > MAX_TYPE_DEPTH {
         return Err("type node/depth budget exceeded".into());
     }
     match ty {
@@ -484,7 +554,7 @@ fn type_walk(
             effect_walk(effects, depth, nodes, limit, unsupported)?;
         }
         Type::Named(n, args) => {
-            if n.len() > 256 {
+            if n.len() > MAX_ITEM_NAME_BYTES {
                 return Err("type name limit exceeded".into());
             }
             for a in args {
@@ -505,7 +575,7 @@ fn type_walk(
             if !effects.instances.is_empty() || effects.tail.is_some() {
                 unsupported.push("effectful arrow binder matching unsupported".into());
             }
-            if params.len() > 64 {
+            if params.len() > MAX_PARAMETERS {
                 return Err("arrow parameter budget exceeded".into());
             }
             for (_, t) in params {
@@ -522,18 +592,20 @@ fn check_function(
     nodes: &mut usize,
     limits: Limits,
 ) -> Result<Vec<String>, String> {
-    if f.unsupported.len() > 64
-        || f.unsupported.iter().any(|s| s.len() > 512)
+    if f.unsupported.len() > MAX_UNSUPPORTED_NOTES
+        || f.unsupported
+            .iter()
+            .any(|s| s.len() > MAX_UNSUPPORTED_NOTE_BYTES)
         || f.docs.len() > limits.max_source_bytes
         || f.generics
             .iter()
-            .any(|g| g.name.is_empty() || g.name.len() > 128)
+            .any(|g| g.name.is_empty() || g.name.len() > MAX_LOCAL_NAME_BYTES)
     {
         return Err("function metadata text budget exceeded".into());
     }
     let mut unsupported = f.unsupported.clone();
     if !f.generics.is_empty() {
-        unsupported.push("generic/row binder instantiation is unsupported by search".into());
+        unsupported.push(GENERIC_SEARCH_NOTE.into());
     }
     if f.effects.tail.is_some() {
         unsupported.push("open effect ceiling is unsupported by search".into());
@@ -542,16 +614,16 @@ fn check_function(
         unsupported.push("unknown effect resumption contract".into());
     }
     if f.name.is_empty()
-        || f.name.len() > 256
-        || f.parameters.len() > 64
-        || f.generics.len() > 32
-        || f.effects.instances.len() > 64
+        || f.name.len() > MAX_ITEM_NAME_BYTES
+        || f.parameters.len() > MAX_PARAMETERS
+        || f.generics.len() > MAX_GENERICS
+        || f.effects.instances.len() > MAX_EFFECT_INSTANCES
         || f.effect_resumptions.len() != f.effects.instances.len()
     {
         return Err("malformed function documentation contract".into());
     }
     for p in &f.parameters {
-        if p.name.is_empty() || p.name.len() > 128 || !p.selector.valid() {
+        if p.name.is_empty() || p.name.len() > MAX_LOCAL_NAME_BYTES || !p.selector.valid() {
             return Err("invalid parameter name/field selector".into());
         }
         type_walk(&p.ty, 0, nodes, limits.max_type_nodes, &mut unsupported)?;
@@ -578,7 +650,9 @@ fn check_function(
 impl Document {
     pub fn validate(&mut self, limits: Limits) -> Result<(), String> {
         limits.validate()?;
-        if self.schema_version != 1 || self.source_bytes > limits.max_source_bytes {
+        if self.schema_version != DOCUMENT_SCHEMA_VERSION
+            || self.source_bytes > limits.max_source_bytes
+        {
             return Err("invalid documentation schema/source budget".into());
         }
         let mut count = 0usize;
@@ -614,7 +688,7 @@ impl Document {
             charge(tr.declaration.methods.len())?;
             charge(tr.declaration.assoc.len())?;
         }
-        if self.doc_comments.len() > 4096 {
+        if self.doc_comments.len() > MAX_DOC_COMMENTS {
             return Err("documentation comment count exceeded".into());
         }
         let mut comment_bytes = 0usize;
@@ -759,7 +833,7 @@ pub fn render_document_html(
     links::validate_report(&document.intra_doc_links, &targets, link_limits)
         .map_err(|e| e.to_string())?;
     links::render_preflight(document, &targets, link_limits).map_err(|e| e.to_string())?;
-    if document.doc_comments.len() > 4096 {
+    if document.doc_comments.len() > MAX_DOC_COMMENTS {
         return Err("documentation comment count exceeded".into());
     }
     let mut previous_end = 0;
@@ -776,9 +850,9 @@ pub fn render_document_html(
             .ok_or("invalid comment span")?;
         if comment.span.start < previous_end
             || comment.span.end > document.source_bytes
-            || !matches!(prefix, 3 | 4)
+            || !matches!(prefix, DOC_MARKER_BYTES | DOC_MARKER_WITH_SPACE_BYTES)
             || total_bytes > limits.max_source_bytes
-            || !matches!(comment.kind.as_str(), "item" | "module")
+            || !matches!(comment.kind.as_str(), DOC_KIND_ITEM | DOC_KIND_MODULE)
         {
             return Err("invalid retained documentation comment".into());
         }
@@ -1084,7 +1158,7 @@ pub struct SearchResults {
 }
 fn canonical_type(ty: &Type) -> Type {
     match ty {
-        Type::Named(n, args) if n == "Unit" && args.is_empty() => Type::unit(),
+        Type::Named(n, args) if n == UNIT_TYPE_NAME && args.is_empty() => Type::unit(),
         Type::Named(n, args) => Type::Named(n.clone(), args.iter().map(canonical_type).collect()),
         Type::Tuple(args) => Type::Tuple(args.iter().map(canonical_type).collect()),
         Type::Function {
@@ -1128,7 +1202,7 @@ pub fn search(
     limits: Limits,
 ) -> Result<SearchResults, String> {
     limits.validate()?;
-    if index.len() > limits.max_items || query.parameters.len() > 64 {
+    if index.len() > limits.max_items || query.parameters.len() > MAX_PARAMETERS {
         return Err("search item/parameter budget exceeded".into());
     }
     if query.effect_ceiling.tail.is_some() {
@@ -1223,7 +1297,7 @@ pub fn search(
                 });
         result.matches.push(SearchHit {
             function: function.name.clone(),
-            score: if exact { 10 } else { 0 },
+            score: if exact { EXACT_MATCH_SCORE } else { 0 },
         });
     }
     result.matches.sort_by(|a, b| {
@@ -1326,7 +1400,9 @@ impl TypestateGraph {
     }
     pub fn validate(&self, functions: &[FunctionDoc], limits: Limits) -> Result<(), String> {
         limits.validate()?;
-        if self.states.len() > limits.max_items || self.edges.len() > limits.max_items * 64 {
+        if self.states.len() > limits.max_items
+            || self.edges.len() > limits.max_items * TYPESTATE_EDGES_PER_ITEM
+        {
             return Err("typestate graph budget exceeded".into());
         }
         let mut states = BTreeMap::new();
@@ -1452,8 +1528,19 @@ impl TypestateGraph {
 /// permit some unknown fields for compiler compatibility; query contracts must
 /// reject those fields instead of silently discarding an unfamiliar constraint.
 pub fn parse_query_json(text: &str, limits: Limits) -> Result<Query, String> {
+    // Serde variant tags of the core `Type` JSON representation.
+    const INFER_TAG: &str = "Infer";
+    const NAMED_TAG: &str = "Named";
+    const TUPLE_TAG: &str = "Tuple";
+    const FUNCTION_TAG: &str = "Function";
+    const ROW_TAG: &str = "Row";
+    const INT_LITERAL_TAG: &str = "IntLiteral";
+    /// Position of the arguments in a `Named` `[name, args]` payload, and of
+    /// the type in a `Function` `[pass, type]` parameter.
+    const NAMED_ARGS_INDEX: usize = 1;
+    const PARAM_TYPE_INDEX: usize = 1;
     limits.validate()?;
-    if text.len() > 32_768 {
+    if text.len() > MAX_QUERY_JSON_BYTES {
         return Err("query byte limit exceeded".into());
     }
     let value = unique_json(text)?;
@@ -1473,7 +1560,7 @@ pub fn parse_query_json(text: &str, limits: Limits) -> Result<Query, String> {
     ) -> Result<(), String> {
         keys(value, &["instances", "tail"])?;
         if let Some(instances) = value.get("instances").and_then(|v| v.as_array()) {
-            if instances.len() > 64 {
+            if instances.len() > MAX_EFFECT_INSTANCES {
                 return Err("query effect limit exceeded".into());
             }
             for effect in instances {
@@ -1491,10 +1578,10 @@ pub fn parse_query_json(text: &str, limits: Limits) -> Result<Query, String> {
         *remaining = remaining
             .checked_sub(1)
             .ok_or("query type budget exceeded")?;
-        if depth > 48 {
+        if depth > MAX_TYPE_DEPTH {
             return Err("query type depth exceeded".into());
         }
-        if value.as_str() == Some("Infer") {
+        if value.as_str() == Some(INFER_TAG) {
             return Ok(());
         }
         let object = value.as_object().ok_or("structural type object expected")?;
@@ -1503,27 +1590,27 @@ pub fn parse_query_json(text: &str, limits: Limits) -> Result<Query, String> {
         }
         let (tag, payload) = object.iter().next().ok_or("type variant expected")?;
         match tag.as_str() {
-            "Named" => {
+            NAMED_TAG => {
                 if let Some(parts) = payload.as_array()
-                    && let Some(args) = parts.get(1).and_then(|v| v.as_array())
+                    && let Some(args) = parts.get(NAMED_ARGS_INDEX).and_then(|v| v.as_array())
                 {
                     for arg in args {
                         ty(arg, depth + 1, remaining)?;
                     }
                 }
             }
-            "Tuple" => {
+            TUPLE_TAG => {
                 if let Some(args) = payload.as_array() {
                     for arg in args {
                         ty(arg, depth + 1, remaining)?;
                     }
                 }
             }
-            "Function" => {
+            FUNCTION_TAG => {
                 keys(payload, &["params", "result", "effects", "mode"])?;
                 if let Some(params) = payload.get("params").and_then(|v| v.as_array()) {
                     for param in params {
-                        if let Some(t) = param.as_array().and_then(|p| p.get(1)) {
+                        if let Some(t) = param.as_array().and_then(|p| p.get(PARAM_TYPE_INDEX)) {
                             ty(t, depth + 1, remaining)?;
                         }
                     }
@@ -1535,8 +1622,8 @@ pub fn parse_query_json(text: &str, limits: Limits) -> Result<Query, String> {
                     effects(e, depth + 1, remaining)?;
                 }
             }
-            "Row" => effects(payload, depth + 1, remaining)?,
-            "IntLiteral" => (),
+            ROW_TAG => effects(payload, depth + 1, remaining)?,
+            INT_LITERAL_TAG => (),
             _ => return Err(format!("unsupported structural type variant '{tag}'")),
         }
         Ok(())
@@ -1547,7 +1634,7 @@ pub fn parse_query_json(text: &str, limits: Limits) -> Result<Query, String> {
     )?;
     let mut remaining = limits.max_type_nodes;
     if let Some(parameters) = value.get("parameters").and_then(|v| v.as_array()) {
-        if parameters.len() > 64 {
+        if parameters.len() > MAX_PARAMETERS {
             return Err("query parameter limit exceeded".into());
         }
         for parameter in parameters {
@@ -1709,7 +1796,7 @@ pub fn ast_preflight(module: &vesper_core::ast::Module) -> Result<(), String> {
     let mut count = 0;
     while let Some((node, depth)) = stack.pop() {
         count += 1;
-        if count > 16_384 || depth > 128 {
+        if count > MAX_AST_NODES || depth > MAX_AST_DEPTH {
             return Err("parsed AST node/depth budget exceeded".into());
         }
         let next = depth + 1;

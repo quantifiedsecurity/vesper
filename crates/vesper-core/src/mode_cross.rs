@@ -16,6 +16,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::mode_vec::{Contention, ModeVec, Order, Portability, Usage};
 
+/// Separates a type parameter's name from the counter of its fresh,
+/// capture-avoiding rename (`T__alpha0`).
+const ALPHA_RENAME_INFIX: &str = "__alpha";
+
 /// Quantitative presence in `Delta ; Sigma ; Phi ; Gamma |- e : tau @ (rho, m) | eff`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[repr(u8)]
@@ -164,7 +168,7 @@ impl KindType {
                     if replacement_free.contains(param.as_str()) {
                         let mut idx = 0usize;
                         let fresh = loop {
-                            let cand = format!("{param}__alpha{idx}");
+                            let cand = format!("{param}{ALPHA_RENAME_INFIX}{idx}");
                             if !used_names.contains(&cand) {
                                 break cand;
                             }

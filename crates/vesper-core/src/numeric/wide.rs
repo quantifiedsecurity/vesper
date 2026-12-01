@@ -8,7 +8,7 @@
 //! its bit pattern, and every operation here takes and returns patterns
 //! (`u128`), read as `i128` for the signed kind. The rules are the ones of
 //! the module docs of [`super`], at width 128.
-use super::{ArithFailure, Conversion, IntegerKind};
+use super::{ArithFailure, Conversion, IntegerKind, WIDE_BITS};
 use std::cmp::Ordering;
 
 /// Checked `+`, `-`, `*`, `/` and `%` of `kind` (`i128` or `u128`).
@@ -69,7 +69,7 @@ pub fn bit(op: &str, a: u128, b: u128) -> Option<u128> {
 }
 /// `<<` and `>>` by an amount already checked to be in `0..128`.
 pub fn shift(kind: IntegerKind, op: &str, a: u128, amount: u32) -> Result<u128, ArithFailure> {
-    if amount >= 128 {
+    if amount >= WIDE_BITS {
         return Err(ArithFailure::Overflow);
     }
     Ok(match op {
@@ -81,7 +81,7 @@ pub fn shift(kind: IntegerKind, op: &str, a: u128, amount: u32) -> Result<u128, 
 }
 /// `rotate_left` / `rotate_right` by `amount` modulo 128.
 pub fn rotate(left: bool, a: u128, amount: i128) -> u128 {
-    let n = amount.rem_euclid(128) as u32;
+    let n = amount.rem_euclid(i128::from(WIDE_BITS)) as u32;
     if left {
         a.rotate_left(n)
     } else {
@@ -108,13 +108,13 @@ impl Exact {
     /// bits are read).
     pub fn of(kind: IntegerKind, pattern: u128) -> Self {
         let bits = kind.bits();
-        let low = if bits == 128 {
+        let low = if bits == WIDE_BITS {
             pattern
         } else {
             pattern & ((1u128 << bits) - 1)
         };
         if kind.signed() {
-            let shift = 128 - bits;
+            let shift = WIDE_BITS - bits;
             let extended = (((low << shift) as i128) >> shift) as u128;
             Self {
                 pattern: extended,
@@ -149,7 +149,7 @@ impl Exact {
     /// The value's pattern in `kind` modulo `2^bits(kind)`, zero-extended.
     pub fn wrap(self, kind: IntegerKind) -> u128 {
         let bits = kind.bits();
-        if bits == 128 {
+        if bits == WIDE_BITS {
             self.pattern
         } else {
             self.pattern & ((1u128 << bits) - 1)

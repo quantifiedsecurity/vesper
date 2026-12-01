@@ -30,6 +30,7 @@
 //! the body never performs. The declared row stays the checked contract.
 use crate::{
     FunctionDoc, Pass,
+    capabilities::FAIL_EFFECT,
     heatmap::{Access, Heatmaps},
     visual::escape,
 };
@@ -40,6 +41,13 @@ use vesper_core::ast::{Expr, ExprKind, Function, Pattern, PatternKind, Statement
 const MAX_DEPTH: usize = 256;
 const MAX_NODES: usize = 1 << 20;
 const MAX_PATHS: usize = 1024;
+const MAX_BODIES: usize = 65_536;
+/// Unary negation, which may overflow; every other unary operator cannot.
+const NEGATE: &str = "-";
+/// Plain assignment; every compound assignment is checked arithmetic.
+const PLAIN_ASSIGN: &str = "=";
+/// Prefix of the intrinsic wrapping-arithmetic functions, which never fail.
+const WRAPPING_INTRINSIC_PREFIX: &str = "wrapping_";
 /// Operators whose checked arithmetic may raise `Fail[ArithOverflow]`
 /// (counted for every operand type: a may-perform over-approximation).
 const CHECKED: [&str; 7] = ["+", "-", "*", "/", "%", "<<", ">>"];
@@ -210,7 +218,7 @@ impl<'a> Walk<'a> {
                     && self.effects.contains(e)
                 {
                     self.performed.insert(e.to_string());
-                } else if n.starts_with("wrapping_") || constructor_like(n) {
+                } else if n.starts_with(WRAPPING_INTRINSIC_PREFIX) || constructor_like(n) {
                     // Intrinsic arithmetic and constructors perform nothing.
                 } else {
                     self.complete = false;
@@ -309,25 +317,25 @@ impl<'a> Walk<'a> {
                 self.expr(i, Ctx::Value, depth + 1)?;
             }
             ExprKind::Try(inner) => {
-                self.performed.insert("Fail".into());
+                self.performed.insert(FAIL_EFFECT.into());
                 self.expr(inner, Ctx::Value, depth + 1)?;
             }
             ExprKind::Unary(op, inner) => {
-                if op == "-" {
-                    self.performed.insert("Fail".into());
+                if op == NEGATE {
+                    self.performed.insert(FAIL_EFFECT.into());
                 }
                 self.expr(inner, Ctx::Value, depth + 1)?
             }
             ExprKind::Binary(op, a, b) => {
                 if CHECKED.contains(&op.as_str()) {
-                    self.performed.insert("Fail".into());
+                    self.performed.insert(FAIL_EFFECT.into());
                 }
                 self.expr(a, Ctx::Value, depth + 1)?;
                 self.expr(b, Ctx::Value, depth + 1)?;
             }
             ExprKind::Assign(op, target, value) => {
-                if op != "=" {
-                    self.performed.insert("Fail".into());
+                if op != PLAIN_ASSIGN {
+                    self.performed.insert(FAIL_EFFECT.into());
                 }
                 self.expr(value, Ctx::Value, depth + 1)?;
                 // Compound assignment reads too; a write dominates the read.
@@ -427,7 +435,7 @@ pub fn may_use(
     operations: &[(String, FunctionDoc)],
     effects: &BTreeSet<String>,
 ) -> Result<MayUseReport, String> {
-    if bodies.len() > 65_536 {
+    if bodies.len() > MAX_BODIES {
         return Err("may-use function budget exceeded".into());
     }
     let mut passes: BTreeMap<String, Vec<Pass>> = BTreeMap::new();

@@ -51,11 +51,16 @@ pub struct ModeCrossings {
 
 const MODES: [Mode; 3] = [Mode::Copy, Mode::Affine, Mode::Linear];
 
+/// Source keywords of the modes.
+pub(crate) const COPY_KEYWORD: &str = "copy";
+pub(crate) const AFFINE_KEYWORD: &str = "affine";
+pub(crate) const LINEAR_KEYWORD: &str = "linear";
+
 pub fn mode_text(m: Mode) -> &'static str {
     match m {
-        Mode::Copy => "copy",
-        Mode::Affine => "affine",
-        Mode::Linear => "linear",
+        Mode::Copy => COPY_KEYWORD,
+        Mode::Affine => AFFINE_KEYWORD,
+        Mode::Linear => LINEAR_KEYWORD,
     }
 }
 

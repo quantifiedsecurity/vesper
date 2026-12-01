@@ -66,6 +66,17 @@ pub use float::{FloatKind, is_float_name};
 /// Versioned identity of the integer semantics. Change it whenever any rule
 /// above changes, since every backend and proof artifact depends on it.
 pub const ARITHMETIC_SEMANTICS: &str = "vesper.arith.checked/1";
+/// Width of one word of every backend's value layout, and of `u64`,
+/// `i64`, `usize` and `isize`.
+pub const WORD_BITS: u32 = u64::BITS;
+/// Width of the two-word integer kinds `i128` and `u128`.
+pub const WIDE_BITS: u32 = u128::BITS;
+/// Width of one `u8` of a byte-order intrinsic's tuple.
+pub const BYTE_BITS: u32 = u8::BITS;
+/// The narrowest integer kind the byte-order intrinsics are defined for.
+pub const MIN_BYTE_ORDER_BITS: u32 = u16::BITS;
+/// Prefix of the runtime key of an effect instance (see [`instance_key`]).
+pub const EFFECT_KEY_PREFIX: &str = "$effect:";
 /// The reserved builtin copy type carried by `Fail[ArithOverflow]`.
 pub const OVERFLOW_TYPE: &str = "ArithOverflow";
 /// Builtin declaration source for the overflow error. Its single constructor
@@ -91,9 +102,12 @@ pub fn wrapping_name(op: &str) -> Option<&'static str> {
         .find(|(_, o)| *o == op)
         .map(|(n, _)| *n)
 }
+/// The suffix that makes a surface infix operator wrapping (`+%`, `<<%`).
+pub const WRAPPING_OPERATOR_SUFFIX: char = '%';
 /// The existing wrapping intrinsic used to implement a surface infix operator.
 pub fn wrapping_operator(op: &str) -> Option<&'static str> {
-    op.strip_suffix('%').and_then(wrapping_name)
+    op.strip_suffix(WRAPPING_OPERATOR_SUFFIX)
+        .and_then(wrapping_name)
 }
 /// The arithmetic operation of a saturating infix operator.
 pub fn saturating_operator(op: &str) -> Option<&'static str> {
@@ -125,7 +139,7 @@ pub fn instance_key(name: &str, args: &[Type]) -> Option<String> {
         return None;
     }
     Some(format!(
-        "$effect:{name}[{}]",
+        "{EFFECT_KEY_PREFIX}{name}[{}]",
         args.iter()
             .map(|t| default_type(t).to_string())
             .collect::<Vec<_>>()
@@ -256,16 +270,16 @@ impl IntegerKind {
     /// Width in bits. `usize` and `isize` are 64 bits on every target.
     pub fn bits(self) -> u32 {
         match self {
-            Self::U8 | Self::I8 => 8,
-            Self::U16 | Self::I16 => 16,
-            Self::U32 | Self::I32 => 32,
-            Self::U64 | Self::Usize | Self::I64 | Self::Isize => 64,
-            Self::I128 | Self::U128 => 128,
+            Self::U8 | Self::I8 => u8::BITS,
+            Self::U16 | Self::I16 => u16::BITS,
+            Self::U32 | Self::I32 => u32::BITS,
+            Self::U64 | Self::Usize | Self::I64 | Self::Isize => WORD_BITS,
+            Self::I128 | Self::U128 => WIDE_BITS,
         }
     }
     /// Whether the kind is two 64-bit words (`i128`, `u128`).
     pub fn wide(self) -> bool {
-        self.bits() == 128
+        self.bits() == WIDE_BITS
     }
     pub fn unsigned(self) -> bool {
         matches!(
@@ -407,7 +421,7 @@ impl IntegerKind {
     /// The mask of the kind's bits in one 64-bit word (all ones for 64 bits
     /// and more).
     pub fn mask(self) -> u64 {
-        if self.bits() >= 64 {
+        if self.bits() >= WORD_BITS {
             u64::MAX
         } else {
             (1u64 << self.bits()) - 1
@@ -482,6 +496,9 @@ impl IntegerKind {
         to.min() <= self.min() && self.max_u128() <= to.max_u128()
     }
 }
+/// Prefix of the lossless conversions `widen_<k>(x)`, to an integer or a
+/// float kind.
+pub const WIDEN_PREFIX: &str = "widen_";
 /// Explicit integer conversions, including the clamping cast.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Conversion {
@@ -500,7 +517,7 @@ pub enum Conversion {
 impl Conversion {
     pub fn prefix(self) -> &'static str {
         match self {
-            Self::Widen => "widen_",
+            Self::Widen => WIDEN_PREFIX,
             Self::Narrow => "narrow_",
             Self::Wrapping => "wrapping_",
             Self::Saturating => "saturating$",
@@ -567,16 +584,20 @@ pub fn wrapping_shift(op: &str) -> Option<&'static str> {
 /// ordinary source functions (see `byte_order_source`), so every backend
 /// runs them through its shifts and conversions.
 pub const BYTE_ORDER_PREFIXES: [&str; 4] = [
-    "to_le_bytes_",
-    "to_be_bytes_",
-    "from_le_bytes_",
-    "from_be_bytes_",
+    TO_LE_BYTES_PREFIX,
+    TO_BE_BYTES_PREFIX,
+    FROM_LE_BYTES_PREFIX,
+    FROM_BE_BYTES_PREFIX,
 ];
+const TO_LE_BYTES_PREFIX: &str = "to_le_bytes_";
+const TO_BE_BYTES_PREFIX: &str = "to_be_bytes_";
+const FROM_LE_BYTES_PREFIX: &str = "from_le_bytes_";
+const FROM_BE_BYTES_PREFIX: &str = "from_be_bytes_";
 /// The byte-order intrinsic `name`: its prefix and kind.
 pub fn byte_order(name: &str) -> Option<(&'static str, IntegerKind)> {
     BYTE_ORDER_PREFIXES.iter().find_map(|p| {
         let kind = IntegerKind::from_name(name.strip_prefix(p)?)?;
-        (kind.bits() >= 16).then_some((*p, kind))
+        (kind.bits() >= MIN_BYTE_ORDER_BITS).then_some((*p, kind))
     })
 }
 /// Vesper source of the byte-order intrinsic `name`, or `None`.
@@ -588,19 +609,21 @@ pub fn byte_order_source(name: &str) -> Option<String> {
     } else {
         kind
     };
-    let n = (kind.bits() / 8) as usize;
-    let tuple = format!("({})", vec!["u8"; n].join(", "));
-    let little = prefix.contains("_le_");
+    let byte_bits = BYTE_BITS as usize;
+    let n = (kind.bits() / BYTE_BITS) as usize;
+    let tuple = format!("({})", vec![IntegerKind::U8.name(); n].join(", "));
+    let little = matches!(prefix, TO_LE_BYTES_PREFIX | FROM_LE_BYTES_PREFIX);
     // Byte i of the little-endian encoding is bits [8i, 8i+8).
     let order: Vec<usize> = if little {
         (0..n).collect()
     } else {
         (0..n).rev().collect()
     };
-    Some(if prefix.starts_with("to_") {
+    let to_bytes = matches!(prefix, TO_LE_BYTES_PREFIX | TO_BE_BYTES_PREFIX);
+    Some(if to_bytes {
         let bytes = order
             .iter()
-            .map(|i| format!("wrapping_u8(p >> {})", 8 * i))
+            .map(|i| format!("wrapping_u8(p >> {})", byte_bits * i))
             .collect::<Vec<_>>()
             .join(", ");
         format!(
@@ -613,7 +636,7 @@ pub fn byte_order_source(name: &str) -> Option<String> {
         let terms = order
             .iter()
             .enumerate()
-            .map(|(position, i)| format!("(widen_{}(b{position}) << {})", u.name(), 8 * i))
+            .map(|(position, i)| format!("(widen_{}(b{position}) << {})", u.name(), byte_bits * i))
             .collect::<Vec<_>>()
             .join(" | ");
         format!(

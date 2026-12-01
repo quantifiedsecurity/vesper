@@ -47,6 +47,19 @@ pub enum Error {
     },
 }
 
+/// Prepaid work units per node, on top of one edge scan per node.
+const WORK_PER_NODE: usize = 4;
+/// Prepaid work units per edge: validating its two endpoints.
+const WORK_PER_EDGE: usize = 2;
+
+/// Depth-first traversal state of one node.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Visit {
+    Unseen,
+    OnPath,
+    Complete,
+}
+
 /// Reject a cycle that does not pass through an edge delayed by `clock`.
 ///
 /// All components are checked, including those unreachable from other nodes.
@@ -74,13 +87,13 @@ pub fn check_guarded(
         .checked_mul(edges.len())
         .and_then(|n| {
             node_count
-                .checked_mul(4)
+                .checked_mul(WORK_PER_NODE)
                 .and_then(|nodes| n.checked_add(nodes))
         })
         .and_then(|n| {
             edges
                 .len()
-                .checked_mul(2)
+                .checked_mul(WORK_PER_EDGE)
                 .and_then(|edges| n.checked_add(edges))
         });
     if work.is_none_or(|n| n > limits.max_work) {
@@ -95,26 +108,26 @@ pub fn check_guarded(
             }
         }
     }
-    // 0 = unseen, 1 = on DFS path, 2 = complete. Each stack frame scans
-    // the caller's edge slice once; there is no recursion or adjacency allocation.
+    // Each stack frame scans the caller's edge slice once; there is no
+    // recursion or adjacency allocation.
     let mut color = Vec::new();
     color
         .try_reserve_exact(node_count)
         .map_err(|_| Error::AllocationFailed)?;
-    color.resize(node_count, 0u8);
+    color.resize(node_count, Visit::Unseen);
     let mut stack: Vec<(usize, usize)> = Vec::new();
     stack
         .try_reserve_exact(node_count)
         .map_err(|_| Error::AllocationFailed)?;
     for root in 0..node_count {
-        if color[root] != 0 {
+        if color[root] != Visit::Unseen {
             continue;
         }
-        color[root] = 1;
+        color[root] = Visit::OnPath;
         stack.push((root, 0));
         while let Some((node, next)) = stack.last_mut() {
             if *next == edges.len() {
-                color[*node] = 2;
+                color[*node] = Visit::Complete;
                 stack.pop();
                 continue;
             }
@@ -125,18 +138,18 @@ pub fn check_guarded(
                 continue;
             }
             match color[edge.to] {
-                0 => {
-                    color[edge.to] = 1;
+                Visit::Unseen => {
+                    color[edge.to] = Visit::OnPath;
                     stack.push((edge.to, 0));
                 }
-                1 => {
+                Visit::OnPath => {
                     return Err(Error::UnguardedCycle {
                         edge: index,
                         from: edge.from,
                         to: edge.to,
                     });
                 }
-                _ => {}
+                Visit::Complete => {}
             }
         }
     }

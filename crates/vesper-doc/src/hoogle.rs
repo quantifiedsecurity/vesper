@@ -37,8 +37,10 @@
 //! `impl` and Pact `model` declarations (`Point as Score::score`,
 //! `model ByX::score`), each linking to its file's page.
 use crate::{
-    FunctionDoc, Limits, Mode, Pass, Selector, Type,
-    badges::{Badge, BadgeLevel},
+    EXACT_MATCH_SCORE, FunctionDoc, GENERIC_SEARCH_NOTE, Limits, MAX_PARAMETERS,
+    MAX_SELECTOR_PATHS, Mode, Pass, Selector, Type, UNIT_TYPE_NAME,
+    badges::{BADGE_KIND_FUNCTION, Badge, BadgeLevel},
+    modes::{AFFINE_KEYWORD, COPY_KEYWORD, LINEAR_KEYWORD},
     visual::escape,
 };
 use serde::{Deserialize, Serialize};
@@ -46,11 +48,31 @@ use std::collections::BTreeSet;
 
 pub const INDEX_FORMAT: &str = "vesper-codex-search";
 pub const INDEX_VERSION: u32 = 2;
-/// The documentation layer's note for a generic function; search handles
-/// non-row generics by instantiation, so this note alone does not exclude.
-const GENERIC_NOTE: &str = "generic/row binder instantiation is unsupported by search";
 const MAX_QUERY_BYTES: usize = 4096;
 const MAX_QUERY_DEPTH: usize = 16;
+const MAX_QUERY_IDENTIFIER_BYTES: usize = 128;
+const MAX_QUERY_TOKENS: usize = 512;
+const MAX_INDEX_TYPE_DEPTH: usize = 32;
+const MAX_INDEX_BYTES: usize = 8 * 1024 * 1024;
+/// A package index may hold this many times a single file's item and type
+/// node budgets.
+const PACKAGE_BUDGET_FACTOR: usize = 16;
+/// The type-budget error, which aborts a whole index rather than excluding
+/// one function.
+const INDEX_TYPE_BUDGET_ERROR: &str = "search index type budget";
+/// Score added for a proved and for an audited badge.
+const PROVED_BADGE_SCORE: u32 = 5;
+const AUDITED_BADGE_SCORE: u32 = 2;
+/// Query keywords: passes, the effect ceiling and the any-type wildcard.
+const IN_KEYWORD: &str = "in";
+const INOUT_KEYWORD: &str = "inout";
+const SINK_KEYWORD: &str = "sink";
+const EFF_KEYWORD: &str = "eff";
+const WILDCARD: &str = "_";
+/// Tokens of `()` before `->` in a parameterless query, and of `.{` that
+/// opens a projection.
+const EMPTY_PARAMS_TOKENS: usize = 2;
+const PROJECTION_OPEN_TOKENS: usize = 2;
 
 /// A structural type in the index. Units are the empty tuple.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -144,12 +166,14 @@ fn index_type(
     depth: usize,
     nodes: &mut usize,
 ) -> Result<IndexType, String> {
-    *nodes = nodes.checked_sub(1).ok_or("search index type budget")?;
-    if depth > 32 {
+    *nodes = nodes.checked_sub(1).ok_or(INDEX_TYPE_BUDGET_ERROR)?;
+    if depth > MAX_INDEX_TYPE_DEPTH {
         return Err("type nesting exceeds the search index depth".into());
     }
     match ty {
-        Type::Named(n, a) if n == "Unit" && a.is_empty() => Ok(IndexType::Tuple { items: vec![] }),
+        Type::Named(n, a) if n == UNIT_TYPE_NAME && a.is_empty() => {
+            Ok(IndexType::Tuple { items: vec![] })
+        }
         Type::Named(n, a) if a.is_empty() && vars.contains(n.as_str()) => {
             Ok(IndexType::Var { name: n.clone() })
         }
@@ -200,11 +224,11 @@ fn effect_text(
     Ok(format!("{}[{}]", e.name, args.join(", ")))
 }
 
-fn pass_text(p: Pass) -> &'static str {
+pub(crate) fn pass_text(p: Pass) -> &'static str {
     match p {
-        Pass::In => "in",
-        Pass::Inout => "inout",
-        Pass::Sink => "sink",
+        Pass::In => IN_KEYWORD,
+        Pass::Inout => INOUT_KEYWORD,
+        Pass::Sink => SINK_KEYWORD,
     }
 }
 
@@ -247,7 +271,7 @@ fn entry(
     let notes: Vec<&String> = f
         .unsupported
         .iter()
-        .filter(|u| *u != GENERIC_NOTE)
+        .filter(|u| *u != GENERIC_SEARCH_NOTE)
         .collect();
     if !notes.is_empty() {
         return Err(notes
@@ -386,11 +410,11 @@ pub fn build_index(
         }
         let badge = badges
             .iter()
-            .find(|b| b.kind == "function" && b.item == f.name)
+            .find(|b| b.kind == BADGE_KIND_FUNCTION && b.item == f.name)
             .map_or(BadgeLevel::Unverified, |b| b.level);
         match entry(f, EntryOrigin::local(&f.name), badge, &mut nodes) {
             Ok(e) => index.entries.push(e),
-            Err(reason) if reason == "search index type budget" => return Err(reason),
+            Err(reason) if reason == INDEX_TYPE_BUDGET_ERROR => return Err(reason),
             Err(reason) => index.unsupported.push((f.name.clone(), reason)),
         }
     }
@@ -458,10 +482,10 @@ pub fn build_package_index(
     let total = files.iter().try_fold(0usize, |n, f| {
         n.checked_add(f.functions.len())?.checked_add(f.impls.len())
     });
-    if total.is_none_or(|n| n > limits.max_items.saturating_mul(16)) {
+    if total.is_none_or(|n| n > limits.max_items.saturating_mul(PACKAGE_BUDGET_FACTOR)) {
         return Err("package search index item budget exceeded".into());
     }
-    let mut nodes = limits.max_type_nodes.saturating_mul(16);
+    let mut nodes = limits.max_type_nodes.saturating_mul(PACKAGE_BUDGET_FACTOR);
     let mut index = SearchIndex {
         format: INDEX_FORMAT.into(),
         version: INDEX_VERSION,
@@ -477,7 +501,7 @@ pub fn build_package_index(
             let path = origin.path.clone();
             match entry(f, origin, badge, &mut nodes) {
                 Ok(e) => index.entries.push(e),
-                Err(reason) if reason == "search index type budget" => return Err(reason),
+                Err(reason) if reason == INDEX_TYPE_BUDGET_ERROR => return Err(reason),
                 Err(reason) => index.unsupported.push((path, reason)),
             }
             Ok(())
@@ -486,7 +510,7 @@ pub fn build_package_index(
             let badge = file
                 .badges
                 .iter()
-                .find(|b| b.kind == "function" && b.item == f.name)
+                .find(|b| b.kind == BADGE_KIND_FUNCTION && b.item == f.name)
                 .map_or(BadgeLevel::Unverified, |b| b.level);
             push(
                 f,
@@ -527,7 +551,7 @@ pub fn build_package_index(
 
 /// Strict reader for an index written by [`build_index`].
 pub fn parse_index(text: &str) -> Result<SearchIndex, String> {
-    if text.len() > 8 * 1024 * 1024 {
+    if text.len() > MAX_INDEX_BYTES {
         return Err("search index exceeds 8 MiB".into());
     }
     let index: SearchIndex =
@@ -599,14 +623,14 @@ fn tokens(text: &str) -> Result<Vec<Tok>, String> {
                         break;
                     }
                 }
-                if word.len() > 128 {
+                if word.len() > MAX_QUERY_IDENTIFIER_BYTES {
                     return Err("query identifier exceeds 128 bytes".into());
                 }
                 out.push(Tok::Word(word));
             }
             c => return Err(format!("unexpected character '{c}' in query")),
         }
-        if out.len() > 512 {
+        if out.len() > MAX_QUERY_TOKENS {
             return Err("query token limit exceeded".into());
         }
     }
@@ -652,9 +676,12 @@ impl Parser {
         }
     }
     fn mode(&mut self) -> Option<Mode> {
-        let m = match self.peek_word(&["copy", "affine", "linear"])?.as_str() {
-            "copy" => Mode::Copy,
-            "affine" => Mode::Affine,
+        let m = match self
+            .peek_word(&[COPY_KEYWORD, AFFINE_KEYWORD, LINEAR_KEYWORD])?
+            .as_str()
+        {
+            COPY_KEYWORD => Mode::Copy,
+            AFFINE_KEYWORD => Mode::Affine,
             _ => Mode::Linear,
         };
         // A mode keyword directly followed by a type is a qualifier.
@@ -686,10 +713,10 @@ impl Parser {
             return Ok(TypePattern::Tuple { items });
         }
         let name = self.word().ok_or("expected a type in query")?;
-        if name == "_" {
+        if name == WILDCARD {
             return Ok(TypePattern::Any);
         }
-        if name == "Unit" {
+        if name == UNIT_TYPE_NAME {
             return Ok(TypePattern::Tuple { items: vec![] });
         }
         if !name.chars().next().is_some_and(|c| c.is_ascii_alphabetic()) {
@@ -713,7 +740,7 @@ impl Parser {
         {
             return Ok(None);
         }
-        self.at += 2;
+        self.at += PROJECTION_OPEN_TOKENS;
         let mut paths = Vec::new();
         loop {
             let mut path = vec![self.word().ok_or("expected a field name in projection")?];
@@ -721,7 +748,7 @@ impl Parser {
                 path.push(self.word().ok_or("expected a field name after '.'")?);
             }
             paths.push(path);
-            if paths.len() > 64 {
+            if paths.len() > MAX_SELECTOR_PATHS {
                 return Err("query projection limit".into());
             }
             if self.eat_sym('}') {
@@ -732,12 +759,15 @@ impl Parser {
         Ok(Some(paths))
     }
     fn param(&mut self) -> Result<ParamPattern, String> {
-        let pass = match self.peek_word(&["in", "inout", "sink"]).as_deref() {
+        let pass = match self
+            .peek_word(&[IN_KEYWORD, INOUT_KEYWORD, SINK_KEYWORD])
+            .as_deref()
+        {
             Some(p) => {
                 self.at += 1;
                 Some(match p {
-                    "in" => Pass::In,
-                    "inout" => Pass::Inout,
+                    IN_KEYWORD => Pass::In,
+                    INOUT_KEYWORD => Pass::Inout,
                     _ => Pass::Sink,
                 })
             }
@@ -774,13 +804,13 @@ pub fn parse_text_query(text: &str) -> Result<TextQuery, String> {
     let mut params = Vec::new();
     if p.peek() == Some(&Tok::Sym('('))
         && p.toks.get(1) == Some(&Tok::Sym(')'))
-        && p.toks.get(2) == Some(&Tok::Arrow)
+        && p.toks.get(EMPTY_PARAMS_TOKENS) == Some(&Tok::Arrow)
     {
-        p.at = 2;
+        p.at = EMPTY_PARAMS_TOKENS;
     } else if p.peek() != Some(&Tok::Arrow) {
         loop {
             params.push(p.param()?);
-            if params.len() > 64 {
+            if params.len() > MAX_PARAMETERS {
                 return Err("query parameter limit".into());
             }
             if !p.eat_sym(',') {
@@ -794,7 +824,7 @@ pub fn parse_text_query(text: &str) -> Result<TextQuery, String> {
     p.at += 1;
     let result_mode = p.mode();
     let result = p.ty(0)?;
-    let ceiling = if p.peek_word(&["eff"]).is_some() {
+    let ceiling = if p.peek_word(&[EFF_KEYWORD]).is_some() {
         p.at += 1;
         p.expect_sym('[')?;
         let mut effects = Vec::new();
@@ -856,7 +886,7 @@ fn pattern_text(p: &TypePattern) -> Option<String> {
 
 fn pattern_display(p: &TypePattern) -> String {
     match p {
-        TypePattern::Any => "_".into(),
+        TypePattern::Any => WILDCARD.into(),
         TypePattern::Named { name, args } if args.is_empty() => name.clone(),
         TypePattern::Named { name, args } => format!(
             "{name}[{}]",
@@ -1037,10 +1067,10 @@ pub fn search(query: &TextQuery, index: &SearchIndex) -> Vec<TextHit> {
                 exact && e.generics.is_empty()
             }
         };
-        let score = u32::from(exact) * 10
+        let score = u32::from(exact) * EXACT_MATCH_SCORE
             + match e.badge {
-                BadgeLevel::Proved => 5,
-                BadgeLevel::Audited => 2,
+                BadgeLevel::Proved => PROVED_BADGE_SCORE,
+                BadgeLevel::Audited => AUDITED_BADGE_SCORE,
                 BadgeLevel::Unverified => 0,
             };
         let instantiation = e

@@ -758,7 +758,7 @@ impl Clause {
             value
         };
         Clause {
-            name: "return".into(),
+            name: RETURN_CLAUSE.into(),
             pats: vec![pat],
             body: Expr {
                 kind: ExprKind::Name(binder),
@@ -767,6 +767,8 @@ impl Clause {
         }
     }
 }
+/// Name of a handler's return clause.
+pub const RETURN_CLAUSE: &str = "return";
 /// Marks an inner handler head until operation clauses are assigned to it.
 pub const HANDLER_HEAD: &str = "$handler_head";
 /// Prefix of an operation name selected by a qualified clause.

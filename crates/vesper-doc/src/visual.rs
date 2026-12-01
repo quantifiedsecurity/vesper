@@ -17,6 +17,68 @@ const MAX_WIRE_INPUT_BYTES: usize = 64 * 1024;
 const MAX_DECLARATIONS: usize = 128;
 const MAX_FIELDS: usize = 1024;
 const MAX_DIAGRAM_BYTES: usize = 64 * 1024;
+const WIRE_INPUT_VERSION: u32 = 1;
+/// Wire field type spellings: `bytes[N]`, `pad[N]`, and `u`/`i` integers
+/// with an optional `le`/`be` suffix.
+const BYTE_ARRAY_PREFIX: &str = "bytes[";
+const ZERO_PAD_PREFIX: &str = "pad[";
+const UNSIGNED_PREFIX: u8 = b'u';
+const SIGNED_PREFIX: u8 = b'i';
+const LITTLE_ENDIAN_SUFFIX: &str = "le";
+const BIG_ENDIAN_SUFFIX: &str = "be";
+/// Integer widths a wire field may have; a single byte has no endianness.
+const WIRE_INTEGER_BITS: [u16; 4] = [8, 16, 32, 64];
+const BYTE_BITS: u16 = 8;
+/// Native ABI word: cold slab granularity and its alignment.
+const NATIVE_WORD_BYTES: u32 = 8;
+/// [`WireFieldSpan::is_hot_tile_col`] values.
+const HOT_TILE_COLUMN: u8 = 1;
+const NOT_HOT_TILE_COLUMN: u8 = 0;
+/// The `to_typestate_opt` symbol of a terminal discharge.
+const TERMINAL_SYM: u32 = 0;
+/// Hex digits of a BLAKE3 digest shown in a page.
+const DIGEST_PREFIX_CHARS: usize = 16;
+
+/// Byte offsets of the fields of the [`WireFieldSpan`] record.
+const WIRE_FIELD_SPAN_BYTES: usize = 16;
+const BYTE_OFFSET_AT: usize = 0;
+const BYTE_WIDTH_AT: usize = 4;
+const CACHE_LINE_IDX_AT: usize = 8;
+const ENDIAN_TAG_AT: usize = 10;
+const HOT_TILE_COL_AT: usize = 11;
+const FIELD_SYM_ID_AT: usize = 12;
+
+/// SVG geometry in px, shared by the byte ruler and the state machine.
+const DIAGRAM_ROW_PX: u32 = 44;
+const DIAGRAM_HEIGHT_PADDING_PX: u32 = 10;
+/// Byte ruler: one byte's width, the line-label gutter, extra width, the
+/// top of a line's bar, the line label's baseline and a field label's inset
+/// and baseline, the approximate glyph width and the shortest truncated label.
+const MAX_LAYOUT_LINES: u32 = 64;
+const RULER_BYTE_PX: u32 = 10;
+const RULER_GUTTER_PX: u32 = 30;
+const RULER_WIDTH_PADDING_PX: u32 = 40;
+const RULER_ROW_TOP_PX: u32 = 4;
+const RULER_LINE_LABEL_BASELINE_PX: u32 = 18;
+const FIELD_LABEL_INSET_PX: u32 = 2;
+const FIELD_LABEL_BASELINE_PX: u32 = 12;
+const GLYPH_PX: u32 = 5;
+const MIN_TRUNCATED_LABEL_CHARS: usize = 2;
+/// State machine: box and arrow widths, margins, the first row's top, a
+/// box label's inset and baseline, and the arrow's height, end gaps and
+/// label position.
+const STATE_BOX_PX: u32 = 200;
+const ARROW_PX: u32 = 260;
+const STATE_MARGIN_PX: u32 = 10;
+const STATE_WIDTH_PADDING_PX: u32 = 20;
+const STATE_TOP_PX: u32 = 8;
+const STATE_TEXT_INSET_PX: u32 = 8;
+const STATE_TEXT_BASELINE_PX: u32 = 18;
+const ARROW_Y_PX: u32 = 20;
+const ARROW_START_GAP_PX: u32 = 14;
+const ARROW_END_GAP_PX: u32 = 4;
+const ARROW_LABEL_X_PX: u32 = 20;
+const ARROW_LABEL_BASELINE_PX: u32 = 13;
 
 /// Endianness tag of [`WireFieldSpan::endian_tag`].
 pub const ENDIAN_NATIVE: u8 = 0;
@@ -36,14 +98,15 @@ pub struct WireFieldSpan {
 }
 impl WireFieldSpan {
     /// Little-endian, padding-free encoding: 4 + 4 + 2 + 1 + 1 + 4 bytes.
-    pub fn to_bytes(self) -> [u8; 16] {
-        let mut out = [0u8; 16];
-        out[0..4].copy_from_slice(&self.byte_offset.to_le_bytes());
-        out[4..8].copy_from_slice(&self.byte_width.to_le_bytes());
-        out[8..10].copy_from_slice(&self.cache_line_idx.to_le_bytes());
-        out[10] = self.endian_tag;
-        out[11] = self.is_hot_tile_col;
-        out[12..16].copy_from_slice(&self.field_sym_id.to_le_bytes());
+    pub fn to_bytes(self) -> [u8; WIRE_FIELD_SPAN_BYTES] {
+        let mut out = [0u8; WIRE_FIELD_SPAN_BYTES];
+        out[BYTE_OFFSET_AT..BYTE_WIDTH_AT].copy_from_slice(&self.byte_offset.to_le_bytes());
+        out[BYTE_WIDTH_AT..CACHE_LINE_IDX_AT].copy_from_slice(&self.byte_width.to_le_bytes());
+        out[CACHE_LINE_IDX_AT..ENDIAN_TAG_AT].copy_from_slice(&self.cache_line_idx.to_le_bytes());
+        out[ENDIAN_TAG_AT] = self.endian_tag;
+        out[HOT_TILE_COL_AT] = self.is_hot_tile_col;
+        out[FIELD_SYM_ID_AT..WIRE_FIELD_SPAN_BYTES]
+            .copy_from_slice(&self.field_sym_id.to_le_bytes());
         out
     }
 }
@@ -149,28 +212,28 @@ fn wire_type(spelling: &str, declared: &BTreeMap<&str, ()>) -> Result<WireType, 
                     .map_err(|_| format!("invalid width in '{spelling}'"))
             })
     };
-    if let Some(n) = bracket("bytes[") {
+    if let Some(n) = bracket(BYTE_ARRAY_PREFIX) {
         return Ok(WireType::ByteArray(n?));
     }
-    if let Some(n) = bracket("pad[") {
+    if let Some(n) = bracket(ZERO_PAD_PREFIX) {
         return Ok(WireType::ZeroPad(n?));
     }
     let integer = match spelling.as_bytes().first() {
-        Some(b'u') => Some((false, &spelling[1..])),
-        Some(b'i') => Some((true, &spelling[1..])),
+        Some(&UNSIGNED_PREFIX) => Some((false, &spelling[1..])),
+        Some(&SIGNED_PREFIX) => Some((true, &spelling[1..])),
         _ => None,
     };
     if let Some((signed, rest)) = integer {
-        let (digits, endian) = if let Some(d) = rest.strip_suffix("le") {
+        let (digits, endian) = if let Some(d) = rest.strip_suffix(LITTLE_ENDIAN_SUFFIX) {
             (d, Endian::Little)
-        } else if let Some(d) = rest.strip_suffix("be") {
+        } else if let Some(d) = rest.strip_suffix(BIG_ENDIAN_SUFFIX) {
             (d, Endian::Big)
         } else {
             (rest, Endian::Native)
         };
         if let Ok(bits) = digits.parse::<u16>()
-            && matches!(bits, 8 | 16 | 32 | 64)
-            && !(bits == 8 && endian != Endian::Native)
+            && WIRE_INTEGER_BITS.contains(&bits)
+            && !(bits == BYTE_BITS && endian != Endian::Native)
         {
             return Ok(WireType::Integer(if signed {
                 Integer::signed(bits, endian)
@@ -192,7 +255,7 @@ pub fn compile_wire_input(text: &str) -> Result<Vec<WireLayout>, String> {
     }
     let input: WireInput =
         serde_json::from_str(text).map_err(|e| format!("invalid wire layout input: {e}"))?;
-    if input.format != WIRE_INPUT_FORMAT || input.version != 1 {
+    if input.format != WIRE_INPUT_FORMAT || input.version != WIRE_INPUT_VERSION {
         return Err(format!(
             "wire layout input must be {WIRE_INPUT_FORMAT} version 1"
         ));
@@ -250,7 +313,7 @@ fn span_with_hot(
 }
 
 fn span(offset: usize, width: usize, endian: u8, sym: u32) -> Result<WireFieldSpan, String> {
-    span_with_hot(offset, width, endian, sym, 0)
+    span_with_hot(offset, width, endian, sym, NOT_HOT_TILE_COLUMN)
 }
 
 fn flatten(
@@ -272,7 +335,7 @@ fn flatten(
             kind => {
                 let endian = match kind {
                     FieldKind::Padding => ENDIAN_ZERO_PAD,
-                    FieldKind::Integer(i) if i.bits > 8 => match i.endian {
+                    FieldKind::Integer(i) if i.bits > BYTE_BITS => match i.endian {
                         Endian::Native => ENDIAN_NATIVE,
                         Endian::Little => ENDIAN_LITTLE,
                         Endian::Big => ENDIAN_BIG,
@@ -355,13 +418,20 @@ fn tiled_diagrams(
                 .checked_mul(usize::try_from(tile_width).map_err(|_| "tile width overflow")?)
                 .ok_or("tiled column size overflow")?;
             let aligned = round_up_cache_line(unpadded)?;
-            hot_spans.push(span_with_hot(tile_offset, unpadded, ENDIAN_NATIVE, sym, 1)?);
+            hot_spans.push(span_with_hot(
+                tile_offset,
+                unpadded,
+                ENDIAN_NATIVE,
+                sym,
+                HOT_TILE_COLUMN,
+            )?);
             tile_offset = tile_offset
                 .checked_add(aligned)
                 .ok_or("tiled stride overflow")?;
         } else {
-            let words = elem_bytes.div_ceil(8).max(1);
-            let slab_bytes = words * 8;
+            let word_bytes = NATIVE_WORD_BYTES as usize;
+            let words = elem_bytes.div_ceil(word_bytes).max(1);
+            let slab_bytes = words * word_bytes;
             cold_spans.push(span(cold_offset, slab_bytes, ENDIAN_NATIVE, sym)?);
             cold_offset = cold_offset
                 .checked_add(slab_bytes)
@@ -375,7 +445,7 @@ fn tiled_diagrams(
                 name: name.clone(),
                 source: LayoutSource::Native,
                 bytes: u32::try_from(cold_offset).map_err(|_| "layout size overflow")?,
-                alignment: 8,
+                alignment: NATIVE_WORD_BYTES,
                 spans: cold_spans,
             },
             None,
@@ -396,7 +466,7 @@ fn tiled_diagrams(
             name: format!("{name}.cold"),
             source: LayoutSource::Native,
             bytes: u32::try_from(cold_offset).map_err(|_| "layout size overflow")?,
-            alignment: 8,
+            alignment: NATIVE_WORD_BYTES,
             spans: cold_spans,
         })
     };
@@ -458,11 +528,11 @@ pub fn linear_edges(
             .is_some_and(|f| f.effect_resumptions.contains(&Some(crate::Mode::Linear)));
         let to = match &edge.to {
             Some(identity) => symbols.intern(identity)?,
-            None => 0,
+            None => TERMINAL_SYM,
         };
         let tag = match (edge.pass, to) {
             (Pass::Inout, _) => PASS_INOUT_STEP,
-            (Pass::Sink, 0) => PASS_TERMINAL_SINK,
+            (Pass::Sink, TERMINAL_SYM) => PASS_TERMINAL_SINK,
             (Pass::Sink, _) => PASS_SINK_STEP,
             (Pass::In, _) => return Err("borrowed typestate edge in a validated graph".into()),
         };
@@ -539,22 +609,22 @@ const ENDIAN_LABEL: [&str; 4] = ["native", "le", "be", "zero pad"];
 /// A static SVG byte ruler: one 64-byte row per cache line, 10 px per byte.
 pub fn layout_svg(diagram: &LayoutDiagram, symbols: &Symbols) -> Result<String, String> {
     let lines = diagram.bytes.div_ceil(CACHE_LINE_BYTES).max(1);
-    if lines > 64 {
+    if lines > MAX_LAYOUT_LINES {
         return Err(format!("{}: layout exceeds 64 cache lines", diagram.name));
     }
-    let (cell, row) = (10u32, 44u32);
-    let width = CACHE_LINE_BYTES * cell + 40;
-    let height = lines * row + 10;
+    let (cell, row) = (RULER_BYTE_PX, DIAGRAM_ROW_PX);
+    let width = CACHE_LINE_BYTES * cell + RULER_WIDTH_PADDING_PX;
+    let height = lines * row + DIAGRAM_HEIGHT_PADDING_PX;
     let mut svg = format!(
         "<svg xmlns=\"http://www.w3.org/2000/svg\" role=\"img\" width=\"{width}\" height=\"{height}\" viewBox=\"0 0 {width} {height}\"><title>{} byte layout ({} bytes)</title>",
         escape(&diagram.name),
         diagram.bytes
     );
     for line in 0..lines {
-        let y = line * row + 4;
+        let y = line * row + RULER_ROW_TOP_PX;
         svg.push_str(&format!(
-            "<text x=\"0\" y=\"{}\" font-size=\"10\">L{line}</text><rect x=\"30\" y=\"{y}\" width=\"{}\" height=\"30\" fill=\"none\" stroke=\"#888\"/>",
-            y + 18,
+            "<text x=\"0\" y=\"{}\" font-size=\"10\">L{line}</text><rect x=\"{RULER_GUTTER_PX}\" y=\"{y}\" width=\"{}\" height=\"30\" fill=\"none\" stroke=\"#888\"/>",
+            y + RULER_LINE_LABEL_BASELINE_PX,
             CACHE_LINE_BYTES * cell
         ));
     }
@@ -572,28 +642,28 @@ pub fn layout_svg(diagram: &LayoutDiagram, symbols: &Symbols) -> Result<String, 
         while at < end || (s.byte_width == 0 && at == end) {
             let line = at / CACHE_LINE_BYTES;
             let piece_end = end.min((line + 1) * CACHE_LINE_BYTES);
-            let x = 30 + (at % CACHE_LINE_BYTES) * cell;
+            let x = RULER_GUTTER_PX + (at % CACHE_LINE_BYTES) * cell;
             let w = (piece_end - at) * cell;
-            let y = line * row + 4;
+            let y = line * row + RULER_ROW_TOP_PX;
             // Labels are truncated to the piece width (about 5 px per glyph);
             // the full name, offset and endianness stay in the <title>.
-            let fit = usize::try_from(w / 5).unwrap_or(0);
+            let fit = usize::try_from(w / GLYPH_PX).unwrap_or(0);
             let label: String = if name.chars().count() <= fit {
                 name.into()
-            } else if fit >= 2 {
+            } else if fit >= MIN_TRUNCATED_LABEL_CHARS {
                 name.chars().take(fit - 1).chain(['…']).collect()
             } else {
                 String::new()
             };
             svg.push_str(&format!(
                 "<rect x=\"{x}\" y=\"{y}\" width=\"{w}\" height=\"30\" fill=\"{}\" stroke=\"#333\"><title>{} @{}+{} {}</title></rect><text x=\"{}\" y=\"{}\" font-size=\"9\">{}</text>",
-                ENDIAN_FILL[usize::from(s.endian_tag.min(3))],
+                ENDIAN_FILL[usize::from(s.endian_tag.min(ENDIAN_ZERO_PAD))],
                 escape(name),
                 s.byte_offset,
                 s.byte_width,
-                ENDIAN_LABEL[usize::from(s.endian_tag.min(3))],
-                x + 2,
-                y + 12,
+                ENDIAN_LABEL[usize::from(s.endian_tag.min(ENDIAN_ZERO_PAD))],
+                x + FIELD_LABEL_INSET_PX,
+                y + FIELD_LABEL_BASELINE_PX,
                 escape(&label)
             ));
             if piece_end == at {
@@ -614,7 +684,7 @@ pub fn layout_svg(diagram: &LayoutDiagram, symbols: &Symbols) -> Result<String, 
 /// typestate or the terminal discharge. States without transitions are listed
 /// as dead ends.
 pub fn typestate_svg(v: &Visuals) -> Result<String, String> {
-    let (row, box_w, arrow_w) = (44u32, 200u32, 260u32);
+    let (row, box_w, arrow_w) = (DIAGRAM_ROW_PX, STATE_BOX_PX, ARROW_PX);
     let label = |sym: u32| -> String {
         v.typestates
             .iter()
@@ -630,8 +700,8 @@ pub fn typestate_svg(v: &Visuals) -> Result<String, String> {
         .filter(|s| !v.typestate_edges.iter().any(|e| e.from_typestate_sym == *s))
         .collect();
     let rows = u32::try_from(v.typestate_edges.len() + dead.len()).map_err(|_| "row overflow")?;
-    let width = 2 * box_w + arrow_w + 20;
-    let height = rows.max(1) * row + 10;
+    let width = 2 * box_w + arrow_w + STATE_WIDTH_PADDING_PX;
+    let height = rows.max(1) * row + DIAGRAM_HEIGHT_PADDING_PX;
     let mut svg = format!(
         "<svg xmlns=\"http://www.w3.org/2000/svg\" role=\"img\" width=\"{width}\" height=\"{height}\" viewBox=\"0 0 {width} {height}\"><title>Linear obligation state machine</title><defs><marker id=\"arrow\" markerWidth=\"8\" markerHeight=\"8\" refX=\"8\" refY=\"4\" orient=\"auto\"><path d=\"M0,0 L8,4 L0,8 z\"/></marker></defs>"
     );
@@ -643,25 +713,37 @@ pub fn typestate_svg(v: &Visuals) -> Result<String, String> {
         };
         svg.push_str(&format!(
             "<rect x=\"{x}\" y=\"{y}\" width=\"{box_w}\" height=\"28\" rx=\"{rx}\" fill=\"{fill}\" stroke=\"{stroke}\"/><text x=\"{}\" y=\"{}\" font-size=\"11\">{}</text>",
-            x + 8,
-            y + 18,
+            x + STATE_TEXT_INSET_PX,
+            y + STATE_TEXT_BASELINE_PX,
             escape(text)
         ));
     };
-    let mut y = 8u32;
+    let mut y = STATE_TOP_PX;
     for e in &v.typestate_edges {
         if !v.typestates.contains(&e.from_typestate_sym) {
             return Err("edge from an unknown state".into());
         }
-        state_box(&mut svg, 10, y, &label(e.from_typestate_sym), false);
-        let (target, terminal) = if e.to_typestate_opt == 0 {
+        state_box(
+            &mut svg,
+            STATE_MARGIN_PX,
+            y,
+            &label(e.from_typestate_sym),
+            false,
+        );
+        let (target, terminal) = if e.to_typestate_opt == TERMINAL_SYM {
             ("discharged (terminal)".to_string(), true)
         } else if v.typestates.contains(&e.to_typestate_opt) {
             (label(e.to_typestate_opt), false)
         } else {
             return Err("edge to an unknown state".into());
         };
-        state_box(&mut svg, box_w + arrow_w + 10, y, &target, terminal);
+        state_box(
+            &mut svg,
+            box_w + arrow_w + STATE_MARGIN_PX,
+            y,
+            &target,
+            terminal,
+        );
         let dash = if e.pass_mode_tag == PASS_INOUT_STEP {
             " stroke-dasharray=\"5 3\""
         } else {
@@ -674,12 +756,12 @@ pub fn typestate_svg(v: &Visuals) -> Result<String, String> {
         };
         svg.push_str(&format!(
             "<line x1=\"{}\" y1=\"{}\" x2=\"{}\" y2=\"{}\" stroke=\"#333\"{dash} marker-end=\"url(#arrow)\"/><text x=\"{}\" y=\"{}\" font-size=\"10\">{} ({mode}){}</text>",
-            box_w + 14,
-            y + 20,
-            box_w + arrow_w + 4,
-            y + 20,
-            box_w + 20,
-            y + 13,
+            box_w + ARROW_START_GAP_PX,
+            y + ARROW_Y_PX,
+            box_w + arrow_w + ARROW_END_GAP_PX,
+            y + ARROW_Y_PX,
+            box_w + ARROW_LABEL_X_PX,
+            y + ARROW_LABEL_BASELINE_PX,
             escape(v.symbols.name(e.method_sym).unwrap_or("?")),
             if e.resumption_is_linear { ", linear resumption" } else { "" }
         ));
@@ -689,11 +771,11 @@ pub fn typestate_svg(v: &Visuals) -> Result<String, String> {
         }
     }
     for sym in dead {
-        state_box(&mut svg, 10, y, &label(sym), false);
+        state_box(&mut svg, STATE_MARGIN_PX, y, &label(sym), false);
         svg.push_str(&format!(
             "<text x=\"{}\" y=\"{}\" font-size=\"10\" fill=\"#b00020\">no public transition: dead end</text>",
-            box_w + 20,
-            y + 18
+            box_w + ARROW_LABEL_X_PX,
+            y + STATE_TEXT_BASELINE_PX
         ));
         y += row;
     }
@@ -741,7 +823,7 @@ fn certificate_cell(b: &crate::badges::Badge) -> String {
                 "<a href=\"{}\">{}</a> <code>{}</code>",
                 escape(href),
                 escape(&c.path),
-                escape(c.blake3.get(..16).unwrap_or(""))
+                escape(c.blake3.get(..DIGEST_PREFIX_CHARS).unwrap_or(""))
             ),
             (CertificateStatus::Linked, None, Some(id)) => {
                 format!("{} <code>{}</code>", escape(&c.path), escape(id))
@@ -806,7 +888,9 @@ pub fn render_codex_page(
                     e.theorem,
                     e.axioms.join(", "),
                     e.module,
-                    e.artifact_inventory_blake3.get(..16).unwrap_or("")
+                    e.artifact_inventory_blake3
+                        .get(..DIGEST_PREFIX_CHARS)
+                        .unwrap_or("")
                 )
             })
             .collect();
@@ -864,7 +948,7 @@ pub fn render_codex_page(
                 s.byte_offset,
                 s.byte_width,
                 s.cache_line_idx,
-                ENDIAN_LABEL[usize::from(s.endian_tag.min(3))]
+                ENDIAN_LABEL[usize::from(s.endian_tag.min(ENDIAN_ZERO_PAD))]
             ));
         }
         out.push_str("</table></article>");

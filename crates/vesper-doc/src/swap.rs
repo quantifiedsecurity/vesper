@@ -30,6 +30,11 @@ pub const FORMAT: u64 = 1;
 const OK: u8 = 0;
 const ERR: u8 = 1;
 
+/// Bytes of one little-endian `u64` request word.
+const WORD_BYTES: usize = size_of::<u64>();
+/// Initial room a linked request reserves beyond its compact JSON.
+const LINKED_REQUEST_SLACK_BYTES: usize = 64;
+
 /// The swappable renderers. Each takes a request and returns a result.
 #[derive(Clone, Copy, Debug)]
 pub struct RenderTable {
@@ -81,7 +86,7 @@ pub fn compact(value: &impl serde::Serialize, max_bytes: usize) -> Result<Vec<u8
 /// The request of `pretty_json` and `static_page`: the byte budget, then
 /// the compact JSON.
 pub fn pretty_request(compact: &[u8], max_bytes: usize) -> Vec<u8> {
-    let mut out = Vec::with_capacity(compact.len() + 8);
+    let mut out = Vec::with_capacity(compact.len() + WORD_BYTES);
     word(&mut out, max_bytes as u64);
     out.extend_from_slice(compact);
     out
@@ -112,7 +117,7 @@ pub fn linked_request(
     comments: &[LinkedComment<'_>],
     references: &[LinkedReference<'_>],
 ) -> Vec<u8> {
-    let mut out = Vec::with_capacity(compact.len() + 64);
+    let mut out = Vec::with_capacity(compact.len() + LINKED_REQUEST_SLACK_BYTES);
     word(&mut out, max_bytes as u64);
     bytes(&mut out, compact);
     word(&mut out, targets.len() as u64);

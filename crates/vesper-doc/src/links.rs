@@ -1,9 +1,52 @@
 //! Finite local intra-doc references. These public DTOs are inspection data,
 //! never evidence that a compiler checked a source or a proof was audited.
-use crate::{Document, Span};
+use crate::{
+    DOC_MARKER_BYTES, Document, ITEM_DOC_MARKER, MAX_DOC_COMMENTS, MODULE_DOC_MARKER,
+    NON_DOC_MARKER, Span,
+};
 use serde::{Deserialize, Serialize};
 use std::{fmt, mem::size_of};
 use vesper_syntax::lexer::{self, TokenKind};
+
+/// [`LinkError::code`] values.
+const CONFIGURATION_ERROR: &str = "configuration";
+const RESOURCE_ERROR: &str = "resource";
+const INVALID_ERROR: &str = "invalid";
+const LEXICAL_ERROR: &str = "lexical";
+/// [`LinkDiagnostic::code`] values.
+const UNSUPPORTED_DIAGNOSTIC: &str = "unsupported";
+const UNKNOWN_DIAGNOSTIC: &str = "unknown";
+const AMBIGUOUS_DIAGNOSTIC: &str = "ambiguous";
+/// Bytes a diagnostic message may add to the longest path it quotes.
+const DIAGNOSTIC_MESSAGE_SLACK_BYTES: usize = 128;
+const PATH_SEPARATOR: &str = "::";
+/// Segments of a method or effect operation path (`Owner::name`).
+const MEMBER_PATH_SEGMENTS: usize = 2;
+/// The path segment that local links never resolve.
+const SELF_SEGMENT: &str = "Self";
+/// A link's `[` and `]` around its displayed text.
+const LINK_BRACKET_BYTES: usize = 2;
+/// A backslash and the byte it escapes.
+const ESCAPE_BYTES: usize = 2;
+/// Backticks or tildes that open a fenced code block.
+const MIN_FENCE_RUN: usize = 3;
+/// Markdown after a link label is looked for on its line and the next one.
+const LABEL_LOOKAHEAD_LINES: usize = 2;
+/// Anchor ids: the longest fixed `vesper-doc-<tag>-` prefix bound, two hex
+/// digits per path byte, and a String growth/copy envelope factor.
+const ANCHOR_FIXED_BYTES: usize = 32;
+const HEX_DIGITS_PER_BYTE: usize = 2;
+const ANCHOR_GROWTH_FACTOR: usize = 4;
+const NIBBLE_BITS: u8 = 4;
+const NIBBLE_MASK: u8 = 0xf;
+/// Work charged per source byte before link analysis.
+const SOURCE_WORK_PER_BYTE: usize = 8;
+/// The share (1/N) of the metadata budget the lexer's tokens may take, and
+/// its fixed extra reservation.
+const LEXER_METADATA_SHARE: usize = 4;
+const LEXER_METADATA_RESERVE_BYTES: usize = 1024;
+/// Work charged per byte that rendering scans or copies.
+const RENDER_WORK_PER_BYTE: usize = 16;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -98,7 +141,7 @@ impl LinkLimits {
             (self.max_work, h.max_work),
         ] {
             if n == 0 || n > max {
-                return Err(error("configuration", "invalid intra-doc link limits"));
+                return Err(error(CONFIGURATION_ERROR, "invalid intra-doc link limits"));
             }
         }
         Ok(())
@@ -122,7 +165,7 @@ fn error(code: &str, message: &str) -> LinkError {
     }
 }
 fn resource() -> LinkError {
-    error("resource", "link resource budget exceeded")
+    error(RESOURCE_ERROR, "link resource budget exceeded")
 }
 fn add(a: usize, b: usize) -> Result<usize, LinkError> {
     a.checked_add(b).ok_or_else(resource)
@@ -183,23 +226,27 @@ fn identifier(s: &str) -> bool {
         && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 fn local_path(s: &str) -> bool {
-    !s.is_empty() && s.split("::").all(identifier)
+    !s.is_empty() && s.split(PATH_SEPARATOR).all(identifier)
 }
 fn check_path(s: &str, limits: LinkLimits) -> Result<(), LinkError> {
-    if s.len() > limits.max_path_bytes || s.split("::").count() > limits.max_path_segments {
+    if s.len() > limits.max_path_bytes || s.split(PATH_SEPARATOR).count() > limits.max_path_segments
+    {
         return Err(resource());
     }
     Ok(())
 }
 fn target_valid(t: &LinkTarget, limits: LinkLimits) -> Result<(), LinkError> {
     check_path(&t.path, limits)?;
-    let segments = t.path.split("::").count();
+    let segments = t.path.split(PATH_SEPARATOR).count();
     let required = match t.kind {
-        TargetKind::InherentMethod | TargetKind::EffectOperation => 2,
+        TargetKind::InherentMethod | TargetKind::EffectOperation => MEMBER_PATH_SEGMENTS,
         _ => 1,
     };
-    if !local_path(&t.path) || segments != required || t.path.split("::").any(|s| s == "Self") {
-        return Err(error("invalid", "invalid local target descriptor"));
+    if !local_path(&t.path)
+        || segments != required
+        || t.path.split(PATH_SEPARATOR).any(|s| s == SELF_SEGMENT)
+    {
+        return Err(error(INVALID_ERROR, "invalid local target descriptor"));
     }
     Ok(())
 }
@@ -221,7 +268,7 @@ fn inventory(targets: &[LinkTarget], budget: &mut Budget) -> Result<Vec<LinkTarg
             let earlier: &LinkTarget = earlier;
             budget.work(add(add(t.path.len(), earlier.path.len())?, 1)?)?;
             if earlier == t {
-                return Err(error("invalid", "duplicate local target descriptor"));
+                return Err(error(INVALID_ERROR, "duplicate local target descriptor"));
             }
         }
         let target = copy_target(t, budget)?;
@@ -249,15 +296,19 @@ pub fn anchor_id(kind: TargetKind, path: &str) -> String {
     result.push('-');
     const HEX: &[u8; 16] = b"0123456789abcdef";
     for b in path.bytes() {
-        result.push(HEX[usize::from(b >> 4)] as char);
-        result.push(HEX[usize::from(b & 15)] as char);
+        result.push(HEX[usize::from(b >> NIBBLE_BITS)] as char);
+        result.push(HEX[usize::from(b & NIBBLE_MASK)] as char);
     }
     result
 }
-fn anchor(t: &LinkTarget, budget: &mut Budget) -> Result<String, LinkError> {
+/// Metadata charged for one anchor id of a `path_bytes`-byte path.
+fn anchor_envelope(path_bytes: usize) -> Result<usize, LinkError> {
     // Includes the longest fixed tag and geometric String growth/copy envelope.
-    let bytes = add(32, mul(t.path.len(), 2)?)?;
-    budget.metadata(mul(bytes, 4)?)?;
+    let bytes = add(ANCHOR_FIXED_BYTES, mul(path_bytes, HEX_DIGITS_PER_BYTE)?)?;
+    mul(bytes, ANCHOR_GROWTH_FACTOR)
+}
+fn anchor(t: &LinkTarget, budget: &mut Budget) -> Result<String, LinkError> {
+    budget.metadata(anchor_envelope(t.path.len())?)?;
     Ok(anchor_id(t.kind, &t.path))
 }
 
@@ -287,7 +338,7 @@ pub fn document_targets(
     let mut budget = Budget::new(limits)?;
     let mut result = Vec::new();
     for f in &document.functions {
-        let kind = if f.name.contains("::") {
+        let kind = if f.name.contains(PATH_SEPARATOR) {
             TargetKind::InherentMethod
         } else {
             TargetKind::Function
@@ -309,10 +360,10 @@ pub fn document_targets(
             let name = operation
                 .name
                 .strip_prefix(&effect.name)
-                .and_then(|s| s.strip_prefix("::"))
+                .and_then(|s| s.strip_prefix(PATH_SEPARATOR))
                 .unwrap_or(&operation.name);
             check_path(name, limits)?;
-            let bytes = add(add(effect.name.len(), 2)?, name.len())?;
+            let bytes = add(add(effect.name.len(), PATH_SEPARATOR.len())?, name.len())?;
             if bytes > limits.max_path_bytes {
                 return Err(resource());
             }
@@ -320,7 +371,7 @@ pub fn document_targets(
             let mut path = String::new();
             path.try_reserve_exact(bytes).map_err(|_| resource())?;
             path.push_str(&effect.name);
-            path.push_str("::");
+            path.push_str(PATH_SEPARATOR);
             path.push_str(name);
             append_target(&path, TargetKind::EffectOperation, &mut result, &mut budget)?;
         }
@@ -378,7 +429,7 @@ fn balanced_end(
         budget.work(1)?;
         let byte = bytes[at];
         if byte == b'\\' {
-            at = (at + 2).min(bytes.len());
+            at = (at + ESCAPE_BYTES).min(bytes.len());
             continue;
         }
         if open == b'[' && byte == b'`' {
@@ -450,7 +501,7 @@ fn next_markdown(
     for (index, value) in lines
         .iter()
         .enumerate()
-        .take(lines.len().min(line + 2))
+        .take(lines.len().min(line + LABEL_LOOKAHEAD_LINES))
         .skip(line)
     {
         let bytes = value.text.as_bytes();
@@ -522,7 +573,7 @@ fn continued_definition_title(
         while at < bytes.len() {
             budget.work(1)?;
             if bytes[at] == b'\\' {
-                at = (at + 2).min(bytes.len());
+                at = (at + ESCAPE_BYTES).min(bytes.len());
                 continue;
             }
             if open == b'(' && bytes[at] == open {
@@ -552,7 +603,7 @@ fn path(display: &str, limits: LinkLimits) -> Result<Path<'_>, LinkError> {
         .unwrap_or(display);
     if local_path(p) {
         check_path(p, limits)?;
-        return Ok(if p.split("::").any(|s| s == "Self") {
+        return Ok(if p.split(PATH_SEPARATOR).any(|s| s == SELF_SEGMENT) {
             Path::Unsupported
         } else {
             Path::Local(p)
@@ -600,9 +651,12 @@ fn occurrence(
         budget.push(&mut report.references, reference)?;
     } else {
         let (code, message) = match p {
-            Path::Unsupported => ("unsupported", "unsupported local intra-doc reference"),
-            _ if matches == 0 => ("unknown", "unknown local intra-doc reference"),
-            _ => ("ambiguous", "ambiguous local intra-doc reference"),
+            Path::Unsupported => (
+                UNSUPPORTED_DIAGNOSTIC,
+                "unsupported local intra-doc reference",
+            ),
+            _ if matches == 0 => (UNKNOWN_DIAGNOSTIC, "unknown local intra-doc reference"),
+            _ => (AMBIGUOUS_DIAGNOSTIC, "ambiguous local intra-doc reference"),
         };
         let diagnostic = LinkDiagnostic {
             code: budget.string(code)?,
@@ -644,7 +698,7 @@ fn group(
                 let delimiter = byte.unwrap();
                 let n = run(bytes, indent, delimiter, budget)?;
                 budget.work(n)?;
-                if n >= 3 {
+                if n >= MIN_FENCE_RUN {
                     fence = Some((delimiter, n));
                     line += 1;
                     continue;
@@ -658,7 +712,7 @@ fn group(
         }
         budget.work(1)?;
         match bytes[at] {
-            b'\\' => at = (at + 2).min(bytes.len()),
+            b'\\' => at = (at + ESCAPE_BYTES).min(bytes.len()),
             b'`' => {
                 let n = run(bytes, at, b'`', budget)?;
                 budget.work(n)?;
@@ -750,16 +804,16 @@ pub fn analyze(
     if source.len() > limits.max_source_bytes {
         return Err(resource());
     }
-    budget.work(mul(add(source.len(), 1)?, 8)?)?;
+    budget.work(mul(add(source.len(), 1)?, SOURCE_WORK_PER_BYTE)?)?;
     let targets = inventory(targets, &mut budget)?;
     // Reserve a finite lexer envelope before entering the lexer. Long comments
     // need few tokens; token-dense sources can conservatively exhaust this cap.
-    let max_tokens = (limits.max_metadata_bytes / 4 / size_of::<lexer::Token>())
+    let max_tokens = (limits.max_metadata_bytes / LEXER_METADATA_SHARE / size_of::<lexer::Token>())
         .min(source.len().saturating_add(1))
         .max(1);
     budget.metadata(add(
         mul(add(max_tokens, 1)?, size_of::<lexer::Token>())?,
-        1024,
+        LEXER_METADATA_RESERVE_BYTES,
     )?)?;
     let lexed = lexer::lex_with_limits(
         source,
@@ -775,7 +829,7 @@ pub fn analyze(
     }
     if !lexed.diagnostics.is_empty() {
         return Err(error(
-            "lexical",
+            LEXICAL_ERROR,
             "source lexing failed before link analysis",
         ));
     }
@@ -791,9 +845,12 @@ pub fn analyze(
         budget.work(1)?;
         let text = &source[token.span.clone()];
         if token.kind == TokenKind::Comment
-            && (text.starts_with("//!") || (text.starts_with("///") && !text.starts_with("////")))
+            && (text.starts_with(MODULE_DOC_MARKER)
+                || (text.starts_with(ITEM_DOC_MARKER) && !text.starts_with(NON_DOC_MARKER)))
         {
-            let content = text[3..].strip_prefix(' ').unwrap_or(&text[3..]);
+            let content = text[DOC_MARKER_BYTES..]
+                .strip_prefix(' ')
+                .unwrap_or(&text[DOC_MARKER_BYTES..]);
             let line = Line {
                 text: content,
                 start: token.span.end - content.len(),
@@ -831,7 +888,7 @@ pub fn validate_report(
         {
             Ok(())
         } else {
-            Err(error("invalid", "nonempty not-analyzed link metadata"))
+            Err(error(INVALID_ERROR, "nonempty not-analyzed link metadata"))
         };
     }
     if report.source_bytes > limits.max_source_bytes
@@ -847,26 +904,27 @@ pub fn validate_report(
     )?)?;
     if supplied != expected || report.targets != supplied {
         return Err(error(
-            "invalid",
+            INVALID_ERROR,
             "link target inventory does not match document",
         ));
     }
     if (report.status == LinkStatus::Resolved) != report.diagnostics.is_empty() {
-        return Err(error("invalid", "link status and diagnostics disagree"));
+        return Err(error(INVALID_ERROR, "link status and diagnostics disagree"));
     }
     let mut end = 0;
     for reference in &report.references {
         if reference.span.start < end
             || reference.span.start >= reference.span.end
             || reference.span.end > report.source_bytes
-            || reference.span.end - reference.span.start != add(reference.display.len(), 2)?
+            || reference.span.end - reference.span.start
+                != add(reference.display.len(), LINK_BRACKET_BYTES)?
         {
-            return Err(error("invalid", "invalid link occurrence span"));
+            return Err(error(INVALID_ERROR, "invalid link occurrence span"));
         }
         end = reference.span.end;
         budget.work(add(reference.display.len(), 1)?)?;
         let Path::Local(path) = path(&reference.display, limits)? else {
-            return Err(error("invalid", "unsupported displayed link path"));
+            return Err(error(INVALID_ERROR, "unsupported displayed link path"));
         };
         let mut matches = 0;
         let mut exact = false;
@@ -879,7 +937,7 @@ pub fn validate_report(
         }
         if matches != 1 || !exact || reference.anchor != anchor(&reference.target, &mut budget)? {
             return Err(error(
-                "invalid",
+                INVALID_ERROR,
                 "invalid or ambiguous reference target/anchor",
             ));
         }
@@ -890,13 +948,13 @@ pub fn validate_report(
         if diagnostic.span.start < end
             || diagnostic.span.start >= diagnostic.span.end
             || diagnostic.span.end > report.source_bytes
-            || diagnostic.message.len() > limits.max_path_bytes + 128
+            || diagnostic.message.len() > limits.max_path_bytes + DIAGNOSTIC_MESSAGE_SLACK_BYTES
             || !matches!(
                 diagnostic.code.as_str(),
-                "unknown" | "ambiguous" | "unsupported"
+                UNKNOWN_DIAGNOSTIC | AMBIGUOUS_DIAGNOSTIC | UNSUPPORTED_DIAGNOSTIC
             )
         {
-            return Err(error("invalid", "invalid link diagnostic"));
+            return Err(error(INVALID_ERROR, "invalid link diagnostic"));
         }
         end = diagnostic.span.end;
     }
@@ -912,13 +970,13 @@ pub(crate) fn render_preflight(
     limits: LinkLimits,
 ) -> Result<(), LinkError> {
     let mut budget = Budget::new(limits)?;
-    if document.doc_comments.len() > 4096 {
+    if document.doc_comments.len() > MAX_DOC_COMMENTS {
         return Err(resource());
     }
     for target in targets {
         target_valid(target, limits)?;
-        budget.metadata(mul(add(32, mul(target.path.len(), 2)?)?, 4)?)?;
-        budget.work(mul(add(target.path.len(), 1)?, 16)?)?;
+        budget.metadata(anchor_envelope(target.path.len())?)?;
+        budget.work(mul(add(target.path.len(), 1)?, RENDER_WORK_PER_BYTE)?)?;
     }
     let mut bytes = 0usize;
     for comment in &document.doc_comments {
@@ -926,12 +984,12 @@ pub(crate) fn render_preflight(
         if bytes > limits.max_source_bytes {
             return Err(resource());
         }
-        budget.work(mul(add(comment.text.len(), 1)?, 16)?)?;
+        budget.work(mul(add(comment.text.len(), 1)?, RENDER_WORK_PER_BYTE)?)?;
     }
     for reference in &document.intra_doc_links.references {
         budget.work(mul(
             add(add(reference.display.len(), reference.anchor.len())?, 1)?,
-            16,
+            RENDER_WORK_PER_BYTE,
         )?)?;
     }
     Ok(())

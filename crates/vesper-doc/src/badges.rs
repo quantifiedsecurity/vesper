@@ -20,6 +20,17 @@ use std::collections::BTreeSet;
 
 const MAX_AUDIT_BYTES: usize = 8 * 1024 * 1024;
 const MAX_ANCHORS: usize = 64;
+const MAX_LEAN_NAME_BYTES: usize = 1024;
+/// The `vesper proof-audit --json` schema version and success status read here.
+const AUDIT_SCHEMA_VERSION: u32 = 1;
+const AUDITED_STATUS: &str = "audited";
+/// Lean's axiom behind `sorry`, which no audit policy may allow.
+const SORRY_AXIOM: &str = "sorryAx";
+const PROOF_ANCHOR_OPEN: &str = "@proof(";
+const OLEAN_EXTENSION: &str = ".olean";
+/// [`Badge::kind`] values.
+pub(crate) const BADGE_KIND_FUNCTION: &str = "function";
+const BADGE_KIND_TYPE: &str = "type";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -76,7 +87,7 @@ pub fn parse_audit(text: &str) -> Result<ProofAudit, String> {
     }
     let audit: ProofAudit =
         serde_json::from_str(text).map_err(|e| format!("invalid proof audit report: {e}"))?;
-    if audit.schema_version != 1 || audit.status != "audited" {
+    if audit.schema_version != AUDIT_SCHEMA_VERSION || audit.status != AUDITED_STATUS {
         return Err("proof audit report must be a schema 1 'audited' result".into());
     }
     let mut names = BTreeSet::new();
@@ -86,12 +97,12 @@ pub fn parse_audit(text: &str) -> Result<ProofAudit, String> {
             return Err(format!("duplicate audited theorem {}", theorem.name));
         }
         for axiom in &theorem.axioms {
-            if axiom == "sorryAx" || !audit.allowed_axioms.contains(axiom) {
+            if axiom == SORRY_AXIOM || !audit.allowed_axioms.contains(axiom) {
                 forbidden.insert(axiom.clone());
             }
         }
     }
-    if audit.allowed_axioms.contains("sorryAx")
+    if audit.allowed_axioms.contains(SORRY_AXIOM)
         || forbidden != audit.forbidden_axioms
         || audit.accepted != forbidden.is_empty()
     {
@@ -171,7 +182,7 @@ pub fn olean_files(audit: &ProofAudit) -> Vec<&FileDigest> {
     audit
         .artifact_files
         .iter()
-        .filter(|f| f.path.ends_with(".olean"))
+        .filter(|f| f.path.ends_with(OLEAN_EXTENSION))
         .collect()
 }
 
@@ -196,7 +207,7 @@ pub fn attach_certificates(badges: &mut [Badge], links: &[CertificateLink]) {
 }
 
 fn lean_name(name: &str) -> bool {
-    name.len() <= 1024
+    name.len() <= MAX_LEAN_NAME_BYTES
         && name.split('.').all(|part| {
             !part.is_empty()
                 && (part.as_bytes()[0].is_ascii_alphabetic() || part.starts_with('_'))
@@ -210,8 +221,8 @@ fn lean_name(name: &str) -> bool {
 pub fn proof_anchors(docs: &str) -> Result<Vec<String>, String> {
     let mut anchors = Vec::new();
     for line in docs.lines().map(str::trim) {
-        let Some(rest) = line.strip_prefix("@proof(") else {
-            if line.contains("@proof(") {
+        let Some(rest) = line.strip_prefix(PROOF_ANCHOR_OPEN) else {
+            if line.contains(PROOF_ANCHOR_OPEN) {
                 return Err(format!("@proof anchor must be on its own line: '{line}'"));
             }
             continue;
@@ -298,10 +309,15 @@ fn badge(item: &str, kind: &str, docs: &str, audits: &[ProofAudit]) -> Result<Ba
 pub fn badges(document: &Document, audits: &[ProofAudit]) -> Result<Vec<Badge>, String> {
     let mut out = Vec::new();
     for f in &document.functions {
-        out.push(badge(&f.name, "function", &f.docs, audits)?);
+        out.push(badge(&f.name, BADGE_KIND_FUNCTION, &f.docs, audits)?);
     }
     for t in &document.types {
-        out.push(badge(&t.declaration.name, "type", &t.docs, audits)?);
+        out.push(badge(
+            &t.declaration.name,
+            BADGE_KIND_TYPE,
+            &t.docs,
+            audits,
+        )?);
     }
     Ok(out)
 }

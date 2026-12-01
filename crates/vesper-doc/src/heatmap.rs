@@ -12,7 +12,9 @@
 //! The footprint is the declared upper bound the checker enforces, not a
 //! may-use analysis of the body: a declared leaf the body never touches is
 //! still shown as accessed.
-use crate::{Adt, FunctionDoc, Limits, Pass, Selector, Type, TypeDoc, visual::escape};
+use crate::{
+    Adt, FunctionDoc, Limits, Pass, Selector, Type, TypeDoc, hoogle::pass_text, visual::escape,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -22,6 +24,13 @@ const MAX_DEPTH: usize = 8;
 const MAX_LEAVES: usize = 256;
 const MAX_ROWS: usize = 512;
 const MAX_CELLS: usize = 65_536;
+/// Aggregate heat is a percentage of rows, mixed from white per channel.
+const PERCENT: u32 = 100;
+const CHANNEL_MAX: u32 = 255;
+/// Full-heat RGB of the writers, readers and consumers rows.
+const WRITERS_RGB: (u32, u32, u32) = (217, 72, 15);
+const READERS_RGB: (u32, u32, u32) = (40, 110, 190);
+const CONSUMERS_RGB: (u32, u32, u32) = (120, 60, 170);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -308,8 +317,8 @@ fn color(access: Access) -> &'static str {
 /// Aggregate heat: white to `full` by the share of rows using a leaf.
 fn heat(count: u32, rows: usize, full: (u32, u32, u32)) -> String {
     let rows = u32::try_from(rows.max(1)).unwrap_or(u32::MAX);
-    let level = count.min(rows) * 100 / rows;
-    let mix = |lo: u32| 255 - (255 - lo) * level / 100;
+    let level = count.min(rows) * PERCENT / rows;
+    let mix = |lo: u32| CHANNEL_MAX - (CHANNEL_MAX - lo) * level / PERCENT;
     format!("#{:02x}{:02x}{:02x}", mix(full.0), mix(full.1), mix(full.2))
 }
 
@@ -343,11 +352,7 @@ pub fn render(maps: &Heatmaps) -> String {
             out.push_str(&format!(
                 "<tr><td>{}({} {}{})</td>",
                 escape(&r.function),
-                match r.pass {
-                    Pass::In => "in",
-                    Pass::Inout => "inout",
-                    Pass::Sink => "sink",
-                },
+                pass_text(r.pass),
                 escape(&r.parameter),
                 escape(&selector)
             ));
@@ -372,9 +377,9 @@ pub fn render(maps: &Heatmaps) -> String {
             out.push_str(&format!("<td>{}</td></tr>", escape(&r.free.join(", "))));
         }
         for (label, counts, full) in [
-            ("writers", &m.writers, (217, 72, 15)),
-            ("readers", &m.readers, (40, 110, 190)),
-            ("consumers", &m.consumers, (120, 60, 170)),
+            ("writers", &m.writers, WRITERS_RGB),
+            ("readers", &m.readers, READERS_RGB),
+            ("consumers", &m.consumers, CONSUMERS_RGB),
         ] {
             out.push_str(&format!("<tr><th style=\"text-align:left\">{label}</th>"));
             for n in counts {
