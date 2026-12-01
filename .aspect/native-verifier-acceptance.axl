@@ -22,9 +22,9 @@ _POSTCONDITION = "E0701"
 _INVARIANT = "E0702"
 _CASE_TIMEOUT_SECONDS = 30
 _CASE_OUTPUT_LIMIT = 64 * 1024
+_KERNEL_PROOF_PREFIX = "\n// @verify "
+_KERNEL_BODY_OPEN = "\n{"
 _CLAUSE_ID_SOURCE = "packages/vesper-cert/src/clause_id.ves"
-_CLAUSE_ID_PROOF_PREFIX = "\n// @verify "
-_CLAUSE_ID_BODY_OPEN = "\n{"
 _CLAUSE_ID_IMPLEMENTATION = "wrapping_add(index, 1)"
 _CLAUSE_ID_POSTCONDITION = "ensures result == index +% 1"
 _CLAUSE_ID_WRAP_CONDITION = "ensures result == 0 || result > index"
@@ -32,6 +32,13 @@ _CLAUSE_ID_ORDER_WITHOUT_WRAP = "ensures result > index"
 _CLAUSE_ID_MUTANTS = [
     ("clause_id_identity.ves", "index"),
     ("clause_id_gap.ves", "wrapping_add(index, 2)"),
+]
+_MAGNITUDE_SOURCE = "packages/vesper-cert/src/lrat_signed.ves"
+_MAGNITUDE_IMPLEMENTATION = "encoded >>% 1"
+_MAGNITUDE_POSTCONDITION = "ensures result == encoded / 2"
+_MAGNITUDE_MUTANTS = [
+    ("lrat_signed_unshifted.ves", "encoded"),
+    ("lrat_signed_over_shifted.ves", "encoded >>% 2"),
 ]
 
 _BINARY_SEARCH = """use @vesper-std/verify::{Int, Seq, LogicalView, forall, old, assert_by, ghost_calc};
@@ -271,6 +278,23 @@ def _corpus_outcomes(ctx, root, binary, artifact, directory):
         "sampled_project_contracts": {"stdlib": library_counts, "compiler": compiler_counts},
     }) + "\n")
 
+def _kernel_outcomes(ctx, root, binary, artifact, directory, path, implementation, clauses, mutants):
+    # Reveal the documented ensures clauses without editing the kernel body.
+    source = ctx.std.fs.read_to_string(root + "/" + path)
+    signature, opener, body = source.partition(_KERNEL_BODY_OPEN)
+    contract = signature.replace(_KERNEL_PROOF_PREFIX, "\n")
+    if not opener or len(body.split(implementation)) != 2:
+        ctx.std.process.exit(1, "Could not identify the kernel implementation in " + path)
+    for clause in clauses:
+        if clause not in contract:
+            ctx.std.process.exit(1, "Could not identify the kernel contract in " + path)
+    prefix = contract + opener
+    _outcome(ctx, binary, artifact, directory, path.rpartition("/")[2], prefix + body, [_VERIFIED])
+    for name, expression in mutants:
+        mutant = prefix + body.replace(implementation, expression)
+        _outcome(ctx, binary, artifact, directory, name, mutant, [_REFUTED], _POSTCONDITION, clauses[0])
+    return prefix, body
+
 def _verify_native_source(ctx: TaskContext) -> int:
     root = ctx.std.env.aspect_root_dir()
     argv = ctx.args.tool_args
@@ -291,18 +315,16 @@ def _verify_native_source(ctx: TaskContext) -> int:
     check(ctx, binary, ["compile", artifact, "-o", packaged], directory)
 
     _corpus_outcomes(ctx, root, binary, packaged, directory)
-    # Reveal the documented ensures clauses without editing the kernel body.
-    source = ctx.std.fs.read_to_string(root + "/" + _CLAUSE_ID_SOURCE)
-    signature, opener, body = source.partition(_CLAUSE_ID_BODY_OPEN)
-    contract = signature.replace(_CLAUSE_ID_PROOF_PREFIX, "\n")
-    if not opener or _CLAUSE_ID_POSTCONDITION not in contract or _CLAUSE_ID_WRAP_CONDITION not in contract or len(body.split(_CLAUSE_ID_IMPLEMENTATION)) != 2:
-        ctx.std.process.exit(1, "Could not identify the clause-ID conversion and its contract")
-    _outcome(ctx, binary, packaged, directory, "clause_id.ves", contract + opener + body, [_VERIFIED])
-    for name, expression in _CLAUSE_ID_MUTANTS:
-        mutant = contract + opener + body.replace(_CLAUSE_ID_IMPLEMENTATION, expression)
-        _outcome(ctx, binary, packaged, directory, name, mutant, [_REFUTED], _POSTCONDITION, _CLAUSE_ID_POSTCONDITION)
-    without_wrap = contract.replace(_CLAUSE_ID_WRAP_CONDITION, _CLAUSE_ID_ORDER_WITHOUT_WRAP) + opener + body
+    prefix, body = _kernel_outcomes(
+        ctx, root, binary, packaged, directory, _CLAUSE_ID_SOURCE, _CLAUSE_ID_IMPLEMENTATION,
+        [_CLAUSE_ID_POSTCONDITION, _CLAUSE_ID_WRAP_CONDITION], _CLAUSE_ID_MUTANTS,
+    )
+    without_wrap = prefix.replace(_CLAUSE_ID_WRAP_CONDITION, _CLAUSE_ID_ORDER_WITHOUT_WRAP) + body
     _outcome(ctx, binary, packaged, directory, "clause_id_wrap.ves", without_wrap, [_REFUTED], _POSTCONDITION, _CLAUSE_ID_ORDER_WITHOUT_WRAP)
+    _kernel_outcomes(
+        ctx, root, binary, packaged, directory, _MAGNITUDE_SOURCE, _MAGNITUDE_IMPLEMENTATION,
+        [_MAGNITUDE_POSTCONDITION], _MAGNITUDE_MUTANTS,
+    )
     return 0
 
 verify_native_source = task(
