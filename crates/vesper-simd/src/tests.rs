@@ -9,6 +9,7 @@ fn reference(data: &[u8], delim: u8) -> ScanResult {
 }
 
 fn scanner() -> Option<JitScanner> {
+    let _guard = crate::port_test_lock();
     match JitScanner::compile_profile(IsaProfileKind::Baseline128) {
         Ok(scanner) => Some(scanner),
         Err(Error::MissingBaselineFeatures | Error::UnsupportedHost) => {
@@ -136,6 +137,7 @@ fn cloned_handles_keep_code_live_after_original_drop() {
 
 #[test]
 fn real_cross_target_elfs_and_exact_profile_metadata() {
+    let _guard = crate::port_test_lock();
     for (target, expected_arch) in [
         (ElfTarget::X86_64, object::Architecture::X86_64),
         (ElfTarget::Aarch64, object::Architecture::Aarch64),
@@ -252,6 +254,7 @@ fn guard_pages_prove_no_front_or_tail_load_crosses_slice() {
 #[cfg(feature = "vesper-port")]
 #[test]
 fn vesper_port_builds_the_reference_scanner() {
+    let _guard = crate::port_test_lock();
     fn object_module(target: ElfTarget) -> ObjectModule {
         let isa = make_isa(target.triple()).unwrap();
         let builder = ObjectBuilder::new(isa, "vesper-simd", default_libcall_names()).unwrap();

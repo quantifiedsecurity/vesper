@@ -216,6 +216,7 @@ mod tests {
 
     #[test]
     fn vesper_port_vvec_scalar_arms_match_rust() {
+        let _guard = crate::port_test_lock();
         let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
         let widths = (1..=MAX_LANES)
             .step_by(7)
