@@ -347,7 +347,16 @@ impl Runner {
             return Err(BuildError::IdentityMismatch);
         }
         self.check_destination(prepared, dest, options.destination)?;
-        if options.cache != CachePolicy::Uncached && !self.identity.is_complete() {
+        let cache_policy = match options.cache {
+            CachePolicy::ReadWrite => 0u8,
+            CachePolicy::Verify => 1,
+            CachePolicy::Uncached => 2,
+        };
+        let lookup_action = crate::binding::build_runner_cache_lookup_action(
+            cache_policy,
+            self.identity.is_complete(),
+        );
+        if lookup_action == 1 {
             return Err(BuildError::UnknownFingerprint {
                 missing: self.identity.missing(),
             });
@@ -356,7 +365,7 @@ impl Runner {
 
         let mut existing = None;
         let mut repaired = false;
-        if options.cache != CachePolicy::Uncached {
+        if lookup_action == 2 {
             match self.lookup_verified(prepared) {
                 Ok(found) => existing = found,
                 Err(reason) => match options.on_corrupt {
@@ -402,11 +411,11 @@ impl Runner {
             }
         }
         self.place(&fresh.tree, dest, options.destination)?;
-        let status = match (options.cache, repaired) {
-            (CachePolicy::Uncached, _) => CacheStatus::Uncached,
-            (_, true) => CacheStatus::Repaired,
-            (CachePolicy::Verify, false) => CacheStatus::Verified,
-            (CachePolicy::ReadWrite, false) => CacheStatus::Miss,
+        let status = match crate::binding::build_runner_exec_status(cache_policy, repaired) {
+            4 => CacheStatus::Uncached,
+            2 => CacheStatus::Repaired,
+            3 => CacheStatus::Verified,
+            _ => CacheStatus::Miss,
         };
         Ok(outcome(&fresh, key, status, newly_recorded, true, dest))
     }
