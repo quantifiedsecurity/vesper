@@ -653,6 +653,40 @@ impl BtfBuilder {
         size: u32,
         members: &[(&str, u32, u32)],
     ) -> u32 {
+        #[cfg(vesper_port)]
+        {
+            let names: Vec<u64> = members.iter().map(|m| u64::from(self.str(m.0))).collect();
+            let types: Vec<u64> = members.iter().map(|m| u64::from(m.1)).collect();
+            let offsets: Vec<u64> = members.iter().map(|m| u64::from(m.2)).collect();
+            let n = u64::from(self.str(name));
+            let encoded = crate::port_binding::btf_encode_aggregate(
+                n,
+                union,
+                false,
+                u64::from(size),
+                &names,
+                &types,
+                &offsets,
+                &[],
+            );
+            self.types.extend_from_slice(&encoded);
+            self.count += 1;
+            self.count
+        }
+        #[cfg(not(vesper_port))]
+        {
+            self.structure_reference(name, union, size, members)
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn structure_reference(
+        &mut self,
+        name: &str,
+        union: bool,
+        size: u32,
+        members: &[(&str, u32, u32)],
+    ) -> u32 {
         let names: Vec<u32> = members.iter().map(|m| self.str(m.0)).collect();
         let n = self.str(name);
         let kind = if union { KIND_UNION } else { KIND_STRUCT };
@@ -678,6 +712,41 @@ impl BtfBuilder {
 
     /// [`Self::structure_bits`] for a struct or a union.
     pub fn aggregate_bits(
+        &mut self,
+        name: &str,
+        union: bool,
+        size: u32,
+        members: &[(&str, u32, u32, u32)],
+    ) -> u32 {
+        #[cfg(vesper_port)]
+        {
+            let names: Vec<u64> = members.iter().map(|m| u64::from(self.str(m.0))).collect();
+            let types: Vec<u64> = members.iter().map(|m| u64::from(m.1)).collect();
+            let offsets: Vec<u64> = members.iter().map(|m| u64::from(m.2)).collect();
+            let bitfields: Vec<u64> = members.iter().map(|m| u64::from(m.3)).collect();
+            let n = u64::from(self.str(name));
+            let encoded = crate::port_binding::btf_encode_aggregate(
+                n,
+                union,
+                true,
+                u64::from(size),
+                &names,
+                &types,
+                &offsets,
+                &bitfields,
+            );
+            self.types.extend_from_slice(&encoded);
+            self.count += 1;
+            self.count
+        }
+        #[cfg(not(vesper_port))]
+        {
+            self.aggregate_bits_reference(name, union, size, members)
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn aggregate_bits_reference(
         &mut self,
         name: &str,
         union: bool,

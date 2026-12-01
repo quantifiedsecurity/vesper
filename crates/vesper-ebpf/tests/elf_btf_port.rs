@@ -1001,3 +1001,81 @@ fn btf_enumeration_abba() {
         ratios[EPOCHS - 1]
     );
 }
+
+#[test]
+fn btf_aggregate_matches_reference() {
+    use vesper_ebpf::btf::BtfBuilder;
+    type StructCase<'a> = (&'a str, bool, u32, &'a [(&'a str, u32, u32)]);
+    type BitsCase<'a> = (&'a str, bool, u32, &'a [(&'a str, u32, u32, u32)]);
+    let struct_cases: &[StructCase<'_>] = &[
+        ("empty_s", false, 0, &[]),
+        ("s1", false, 16, &[("a", 1, 0), ("b", 2, 64)]),
+        ("u1", true, 8, &[("x", 1, 0), ("y", 3, 0)]),
+    ];
+    let bits_cases: &[BitsCase<'_>] = &[
+        ("empty_b", false, 0, &[]),
+        (
+            "sb",
+            false,
+            8,
+            &[("f0", 1, 0, 3), ("f1", 1, 3, 5), ("plain", 2, 32, 0)],
+        ),
+        ("ub", true, 4, &[("lo", 1, 0, 4), ("hi", 1, 4, 4)]),
+    ];
+    let mut a = BtfBuilder::new();
+    let mut b = BtfBuilder::new();
+    for &(name, is_union, size, members) in struct_cases {
+        assert_eq!(
+            a.structure(name, is_union, size, members),
+            b.structure_reference(name, is_union, size, members)
+        );
+    }
+    for &(name, is_union, size, members) in bits_cases {
+        assert_eq!(
+            a.aggregate_bits(name, is_union, size, members),
+            b.aggregate_bits_reference(name, is_union, size, members)
+        );
+    }
+    assert_eq!(a.finish(), b.finish());
+}
+
+#[test]
+#[ignore = "ABBA benchmark"]
+fn btf_aggregate_abba() {
+    use vesper_ebpf::btf::BtfBuilder;
+    const ITERS: usize = 2000;
+    const EPOCHS: usize = 15;
+    let members: &[(&str, u32, u32, u32)] = &[
+        ("a", 1, 0, 3),
+        ("b", 1, 3, 5),
+        ("c", 2, 32, 0),
+        ("d", 3, 64, 16),
+    ];
+    let time = |f: &dyn Fn()| {
+        let t = std::time::Instant::now();
+        for _ in 0..ITERS {
+            f();
+        }
+        t.elapsed().as_secs_f64()
+    };
+    let port = || {
+        let mut b = BtfBuilder::new();
+        std::hint::black_box(b.aggregate_bits("test_agg", false, 16, members));
+    };
+    let rust = || {
+        let mut b = BtfBuilder::new();
+        std::hint::black_box(b.aggregate_bits_reference("test_agg", false, 16, members));
+    };
+    let mut ratios = Vec::new();
+    for _ in 0..EPOCHS {
+        let (a1, b1, b2, a2) = (time(&port), time(&rust), time(&rust), time(&port));
+        ratios.push((a1 + a2) / (b1 + b2));
+    }
+    ratios.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    println!(
+        "btf::aggregate_bits port/rust median {:.3}x [{:.3}, {:.3}]",
+        ratios[EPOCHS / 2],
+        ratios[0],
+        ratios[EPOCHS - 1]
+    );
+}
