@@ -190,6 +190,8 @@ unsafe extern "C" {
     fn vesper_kinetic_sap_pair_total(smin: *mut u64, smax: *mut u64, axis: i64, counts: *mut u64) -> i64;
     fn vesper_kinetic_sap_sortable(bits: i64) -> i64;
     fn vesper_kinetic_sap_write_pairs(order: *mut u64, smin: *mut u64, smax: *mut u64, axis: i64, counts: *mut u64, out: *mut u64, tk: *mut u64, novals: *mut u64, tv: *mut u64, hist: *mut u64) -> i64;
+    fn vesper_kinetic_snapshot_header_decode(bytes: *mut u64, meta: *mut u64, hash: *mut u64) -> i64;
+    fn vesper_kinetic_snapshot_header_encode(tick: i64, active_bodies: i64, manifolds: i64, hash: *mut u64, dst: *mut u64) -> i64;
     fn vesper_kinetic_soft_substeps(substeps: i64, particles: *mut u64, prev: *mut u64, constraints: *mut u64, layer_off: *mut u64, layer_idx: *mut u64, params: *mut u64) -> i64;
     fn vesper_kinetic_world_substeps(substeps: i64, bodies: *mut u64, jf: *mut u64, ju: *mut u64, contacts: *mut u64, layer_off: *mut u64, layer_idx: *mut u64, params: *mut u64, state: *mut u64, prev: *mut u64) -> i64;
 }
@@ -652,6 +654,24 @@ pub fn sap_write_pairs(order: &[u32], smin: &[u32], smax: &[u32], axis: u64, cou
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_slice(order, |view_order| vesper_port_abi::with_slice(smin, |view_smin| vesper_port_abi::with_slice(smax, |view_smax| vesper_port_abi::with_slice(counts, |view_counts| vesper_port_abi::with_slice_mut(out, |view_out| vesper_port_abi::with_slice_mut(tk, |view_tk| vesper_port_abi::with_slice_mut(novals, |view_novals| vesper_port_abi::with_slice_mut(tv, |view_tv| vesper_port_abi::with_slice_mut(hist, |view_hist| unsafe { vesper_kinetic_sap_write_pairs(view_order, view_smin, view_smax, axis as i64, view_counts, view_out, view_tk, view_novals, view_tv, view_hist) })))))))));
     { let _ = raw; }
+}
+
+/// Calls `snapshot_header_decode` of the Vesper library `kinetic` (`vesper_kinetic_snapshot_header_decode`).
+pub fn snapshot_header_decode(bytes: &[u8], meta: &mut [u64], hash: &mut [u8]) -> bool {
+    // SAFETY: `vesper_kinetic_snapshot_header_decode` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(bytes, |view_bytes| vesper_port_abi::with_slice_mut(meta, |view_meta| vesper_port_abi::with_slice_mut(hash, |view_hash| unsafe { vesper_kinetic_snapshot_header_decode(view_bytes, view_meta, view_hash) })));
+    raw != 0
+}
+
+/// Calls `snapshot_header_encode` of the Vesper library `kinetic` (`vesper_kinetic_snapshot_header_encode`).
+pub fn snapshot_header_encode(tick: u64, active_bodies: u32, manifolds: u32, hash: &[u8], dst: &mut [u8]) -> bool {
+    // SAFETY: `vesper_kinetic_snapshot_header_encode` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(hash, |view_hash| vesper_port_abi::with_slice_mut(dst, |view_dst| unsafe { vesper_kinetic_snapshot_header_encode(tick as i64, active_bodies as i64, manifolds as i64, view_hash, view_dst) }));
+    raw != 0
 }
 
 /// Calls `soft_substeps` of the Vesper library `kinetic` (`vesper_kinetic_soft_substeps`).

@@ -36,6 +36,22 @@ impl std::error::Error for HeaderError {}
 
 impl KineticSnapshotWireHdr {
     /// Little-endian wire bytes.
+    #[cfg(vesper_port)]
+    pub fn encode(&self) -> [u8; SNAPSHOT_HEADER_LEN] {
+        let mut out = [0u8; SNAPSHOT_HEADER_LEN];
+        let ok = crate::port::snapshot_header_encode(
+            self.tick_number,
+            self.active_body_count,
+            self.manifold_count,
+            &self.world_state_blake3,
+            &mut out,
+        );
+        debug_assert!(ok);
+        out
+    }
+
+    /// Little-endian wire bytes.
+    #[cfg(not(vesper_port))]
     pub fn encode(&self) -> [u8; SNAPSHOT_HEADER_LEN] {
         let mut out = [0u8; SNAPSHOT_HEADER_LEN];
         out[0..8].copy_from_slice(&self.tick_number.to_le_bytes());
@@ -46,6 +62,23 @@ impl KineticSnapshotWireHdr {
     }
 
     /// Parse wire bytes; any length other than 48 is rejected.
+    #[cfg(vesper_port)]
+    pub fn decode(bytes: &[u8]) -> Result<Self, HeaderError> {
+        let mut meta = [0u64; 3];
+        let mut hash = [0u8; 32];
+        if !crate::port::snapshot_header_decode(bytes, &mut meta, &mut hash) {
+            return Err(HeaderError::Length(bytes.len()));
+        }
+        Ok(Self {
+            tick_number: meta[0],
+            active_body_count: meta[1] as u32,
+            manifold_count: meta[2] as u32,
+            world_state_blake3: hash,
+        })
+    }
+
+    /// Parse wire bytes; any length other than 48 is rejected.
+    #[cfg(not(vesper_port))]
     pub fn decode(bytes: &[u8]) -> Result<Self, HeaderError> {
         let bytes: &[u8; SNAPSHOT_HEADER_LEN] = bytes
             .try_into()
