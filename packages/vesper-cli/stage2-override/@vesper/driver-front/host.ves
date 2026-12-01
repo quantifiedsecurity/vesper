@@ -76,6 +76,8 @@ pub struct HostSession {
     packaged: bool,
     merged: ChunkSeq[u64],
     pairs: ChunkSeq[u8],
+    sugar: ChunkSeq[u8],
+    expanded: ChunkSeq[u64],
     words: ChunkSeq[u64],
     expansion: ChunkSeq[u64],
     count: u64,
@@ -95,6 +97,8 @@ pub fn host_session_new() -> HostSession {
         packaged: false,
         merged: ChunkSeq::new[u64](),
         pairs: ChunkSeq::new[u8](),
+        sugar: ChunkSeq::new[u8](),
+        expanded: ChunkSeq::new[u64](),
         words: ChunkSeq::new[u64](),
         expansion: ChunkSeq::new[u64](),
         count: 0,
@@ -240,6 +244,14 @@ const TYPE_INFER: u8 = 5;
 // The sugar origins that follow the `ast` section of `HirInput` when the
 // source expanded no sugar: their count, 0.
 const NO_SUGAR_ORIGINS: u64 = 0;
+// A sugar region's rows: a hole's and a place's spans, the `emits` flag of
+// a region without a row, and its call and rule spans.
+const SUGAR_HOLE_WORDS: u64 = 2;
+const SUGAR_PLACE_SPAN_WORDS: u64 = 2;
+// The stream numbers a place's pass from 1 (`In`), `HirInput` from 0.
+const SUGAR_PASS_BASE: u64 = 1;
+const SUGAR_NO_EMITS: u64 = 0;
+const SUGAR_SPAN_WORDS: u64 = 4;
 
 // The parse of `text` after the AST optimizer (`optimize::optimize`:
 // checked arithmetic rewritten and folded, `let` types inferred), or None
@@ -321,6 +333,12 @@ fn hir_input(inout s: HostSession) -> i64 {
     }
     let mut words: ChunkSeq[u64] = ChunkSeq::new[u64]();
     put_ast_words(inout words, in ast);
+    if s.packaged && s.sugar.len() != 0 {
+        s.text.clear();
+        push_word_bytes(inout s.text, in words, 0);
+        s.text.extend(in s.sugar.as_slice());
+        return PASS_DONE;
+    }
     words.push(NO_SUGAR_ORIGINS);
     s.text.clear();
     push_word_bytes(inout s.text, in words, 0);
@@ -429,6 +447,8 @@ pub fn dh_step(inout s: HostSession, which: u32, in arg: Slice[u8]) -> i64 eff [
         s.packaged = false;
         s.merged.clear();
         s.pairs.clear();
+        s.sugar.clear();
+        s.expanded.clear();
         return LOAD_IN_DRIVER;
     }
     if which == STEP_GRAPH {
@@ -878,6 +898,9 @@ fn package_report(inout s: HostSession) -> i64 eff [Ffi[StdFs]] {
         return PASS_DONE;
     }
     let graph = graph_text(in s.graph.as_slice());
+    if sugar_touched(in graph.files.as_slice(), in s.fields.as_slice(), in s.expanded.as_slice()) {
+        return not_yet(inout s);
+    }
     let localized = localize_diagnostics_stream(
         in graph.files.as_slice(),
         in s.pairs.as_slice(),
@@ -936,6 +959,87 @@ fn package_report(inout s: HostSession) -> i64 eff [Ffi[StdFs]] {
     wrapping_i64(s.count)
 }
 
+// The range of the file shown as `display` in a files stream, in the joined
+// source, and whether a sugar region starts in it (`starts`).
+fn display_expanded(in files: Slice[u8], in display: Slice[u8], in starts: Slice[u64]) -> bool {
+    let mut at: u64 = 0;
+    let count = read_word(in files, inout at);
+    for _ in 0..count {
+        let base = read_word(in files, inout at);
+        let shown_len = read_word(in files, inout at);
+        let shown = files[at..wrapping_add(at, shown_len)];
+        at = wrapping_add(at, shown_len);
+        let text_len = read_word(in files, inout at);
+        at = wrapping_add(at, text_len);
+        if shown == display {
+            return region_within(in starts, base, wrapping_add(base, text_len));
+        }
+    }
+    false
+}
+
+// Whether a region of `starts` starts in `from..=to`.
+fn region_within(in starts: Slice[u64], from: u64, to: u64) -> bool {
+    for i in 0..starts.len() {
+        let v = starts.try_get(i).unwrap_or(0);
+        if v >= from && v <= to {
+            return true;
+        }
+    }
+    false
+}
+
+// Whether a diagnostic of the stream `fields` (the checker's, with spans in
+// the joined source) lies in a file a sugar region starts in.
+fn sugar_touched(in files: Slice[u8], in fields: Slice[u8], in starts: Slice[u64]) -> bool {
+    if starts.len() == 0 {
+        return false;
+    }
+    let mut at: u64 = 0;
+    let count = read_word(in fields, inout at);
+    for _ in 0..count {
+        let code_len = read_word(in fields, inout at);
+        at = wrapping_add(at, code_len);
+        let message_len = read_word(in fields, inout at);
+        at = wrapping_add(at, message_len);
+        let span_start = read_word(in fields, inout at);
+        let _ = read_word(in fields, inout at);
+        let related = read_word(in fields, inout at);
+        for _ in 0..related {
+            let _ = read_word(in fields, inout at);
+            let _ = read_word(in fields, inout at);
+            let label_len = read_word(in fields, inout at);
+            at = wrapping_add(at, label_len);
+        }
+        if read_word(in fields, inout at) == HELP_PRESENT {
+            let help_len = read_word(in fields, inout at);
+            at = wrapping_add(at, help_len);
+        }
+        if offset_expanded(in files, span_start, in starts) {
+            return true;
+        }
+    }
+    false
+}
+
+// Whether the file of the joined source holding `offset` has a sugar region.
+fn offset_expanded(in files: Slice[u8], offset: u64, in starts: Slice[u64]) -> bool {
+    let mut at: u64 = 0;
+    let count = read_word(in files, inout at);
+    for _ in 0..count {
+        let base = read_word(in files, inout at);
+        let shown_len = read_word(in files, inout at);
+        at = wrapping_add(at, shown_len);
+        let text_len = read_word(in files, inout at);
+        at = wrapping_add(at, text_len);
+        let end = wrapping_add(base, text_len);
+        if offset >= base && offset <= end {
+            return region_within(in starts, base, end);
+        }
+    }
+    false
+}
+
 // The text of the file shown as `display` in a files stream.
 fn graph_text_of(in files: Slice[u8], in display: Slice[u8]) -> Option[String] {
     let mut at: u64 = 0;
@@ -974,8 +1078,40 @@ pub fn dh_assembled(inout s: HostSession, in words: Slice[u64]) -> i64 eff [Ffi[
         let _ = r.word(in bytes);
         asts.push(sink read_ast_words(inout r, in bytes));
     }
-    if r.word(in bytes) != NO_SUGAR_ORIGINS {
-        return not_yet(inout s);
+    // The sugar regions, as `HirInput`'s sugar origins lay them out: the
+    // stream's layout with a place's pass numbered from 0 (`In`).
+    let mut sugar: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut starts: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let regions = r.word(in bytes);
+    put_u64(inout sugar, regions);
+    for _ in 0..regions {
+        let region_start = r.word(in bytes);
+        starts.push(region_start);
+        put_u64(inout sugar, region_start);
+        put_u64(inout sugar, r.word(in bytes));
+        let holes = r.word(in bytes);
+        put_u64(inout sugar, holes);
+        for _ in 0..wrapping_mul(holes, SUGAR_HOLE_WORDS) {
+            put_u64(inout sugar, r.word(in bytes));
+        }
+        let places = r.word(in bytes);
+        put_u64(inout sugar, places);
+        for _ in 0..places {
+            for _ in 0..SUGAR_PLACE_SPAN_WORDS {
+                put_u64(inout sugar, r.word(in bytes));
+            }
+            put_u64(inout sugar, wrapping_sub(r.word(in bytes), SUGAR_PASS_BASE));
+        }
+        let emits = r.word(in bytes);
+        put_u64(inout sugar, emits);
+        if emits != SUGAR_NO_EMITS {
+            let from = r.pos;
+            let _ = read_ast_words(inout r, in bytes);
+            sugar.extend(in bytes[from..r.pos]);
+        }
+        for _ in 0..SUGAR_SPAN_WORDS {
+            put_u64(inout sugar, r.word(in bytes));
+        }
     }
     let mut merged = ast_merge(in asts);
     let public = r.word(in bytes);
@@ -996,6 +1132,12 @@ pub fn dh_assembled(inout s: HostSession, in words: Slice[u64]) -> i64 eff [Ffi[
         put_len_bytes(inout pairs, in shown.as_slice());
     }
     let count = r.word(in bytes);
+    if regions != NO_SUGAR_ORIGINS {
+        // A diagnostic in a file the sugar expanded in would be projected
+        // back to the original text, which this host does not do.
+        s.sugar.extend(in sugar.as_slice());
+        s.expanded.extend(in starts.as_slice());
+    }
     if count == 0 {
         s.packaged = true;
         s.merged.clear();
@@ -1022,6 +1164,16 @@ pub fn dh_assembled(inout s: HostSession, in words: Slice[u64]) -> i64 eff [Ffi[
         let located = graph_file(in s.graph.as_slice(), file);
         if !located.found {
             return not_yet(inout s);
+        }
+        if s.expanded.len() != 0 {
+            let table = graph_text(in s.graph.as_slice());
+            if display_expanded(
+                in table.files.as_slice(),
+                in located.display.as_slice(),
+                in s.expanded.as_slice()
+            ) {
+                return not_yet(inout s);
+            }
         }
         let fields = diagnostic_fields(
             in code.as_slice(),

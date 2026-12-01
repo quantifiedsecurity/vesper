@@ -115,12 +115,14 @@ const SYNTAX_ERROR: &str = "\nfn broken( {\n";
 /// `canonicalize`, #4321), and 7686 since the Vesper checker answers the
 /// packages whose diagnostics it computes (the merged module), and 7714 since
 /// the post-checks run over it too, and 7859 since `emit hir` and `emit ir`
-/// answer packages (and the gate runs those cases). The AST
+/// answer packages (and the gate runs those cases), and 7863 since a graph
+/// with sugar regions answers when no diagnostic lies in an expanded file.
+/// The AST
 /// optimizer in Vesper (`emit hir` with it on) answers more (711 of the
 /// 1,008 sources' cases, measured before #4084). The default
 /// `emit --emit ir` answers a program the AST optimizer leaves unchanged
 /// (#4222; +150 on the 7141 base).
-const MIN_ANSWERED: usize = 7859;
+const MIN_ANSWERED: usize = 7863;
 /// Sources whose `emit --emit hir` the AST optimizer in Vesper rewrites to an
 /// equal-cost term other than the shipped compiler's (the `egg` extraction
 /// order between equal-cost terms, which the Vesper search does not emulate;
