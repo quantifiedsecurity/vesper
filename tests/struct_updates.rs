@@ -72,7 +72,7 @@ fn update_preserves_operand_order_and_moves_retained_fields() {
 }
 
 #[test]
-fn nested_update_replacements_do_not_spawn_recursive_probes() {
+fn nested_update_replacements_share_the_probe_budget() {
     let mut replacement = "42u64".to_owned();
     for _ in 0..18 {
         replacement =
@@ -80,6 +80,31 @@ fn nested_update_replacements_do_not_spawn_recursive_probes() {
     }
     let source =
         format!("copy struct Cell[T: copy] {{ value: T }}\nfn main() -> u64 {{ {replacement} }}");
+    let checked = checked(&source);
+    assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+    assert_eq!(
+        Runtime::new(&checked.world)
+            .run("main", vec![])
+            .unwrap()
+            .to_string(),
+        "42"
+    );
+}
+
+#[test]
+fn nested_updates_infer_arithmetic_from_the_base() {
+    let mut base = "Cell { value: 42u8 }".to_owned();
+    for _ in 0..8 {
+        base = format!("Cell {{ value: 1 +% 2, ..{{ {base} }} }}");
+    }
+    let source = format!(
+        "copy struct Cell[T: copy] {{ value: T }}\n\
+         fn main() -> u64 {{\n\
+             let value = Cell {{ ..{{ {base} }} }}.value;\n\
+             let replaced = Cell {{ value: 1 +% 2, ..{{ {base} }} }}.value;\n\
+             widen_u64(value) +% widen_u64(replaced) +% 36\n\
+         }}"
+    );
     let checked = checked(&source);
     assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
     assert_eq!(

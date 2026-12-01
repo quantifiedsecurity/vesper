@@ -3,6 +3,7 @@ mod bindings;
 use self::bindings::Bindings;
 use crate::ast::*;
 use std::borrow::Cow;
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 use std::sync::{
@@ -56,6 +57,7 @@ pub use world_mode::AdtTable;
 pub mod call_markers;
 
 const TRY_OPERAND: &str = "'?' requires Result[T, E], or Option[T] in a function returning Option";
+const STRUCT_UPDATE_PROBE_LIMIT: usize = 64;
 #[path = "seq/check.rs"]
 mod seq_rules;
 #[path = "strings/check.rs"]
@@ -486,7 +488,7 @@ impl World {
                 os_view_params: None,
                 view_args: BTreeMap::new(),
                 struct_updates: false,
-                probing_struct_update: false,
+                struct_update_probes: None,
             };
             c.function_with_literal_typing(&func_norm);
             let Checker {
@@ -1100,7 +1102,7 @@ fn check_core_round(
             os_view_params: views.as_ref().map(|(_, sites)| sites),
             view_args: BTreeMap::new(),
             struct_updates: false,
-            probing_struct_update: false,
+            struct_update_probes: None,
         };
         c.declarations();
         for f in world.functions.values() {
@@ -1284,7 +1286,7 @@ struct Checker<'a> {
     world: &'a World,
     diagnostics: Vec<Diagnostic>,
     struct_updates: bool,
-    probing_struct_update: bool,
+    struct_update_probes: Option<Rc<Cell<usize>>>,
     types: layered::Layered<Type>,
     calls: layered::Layered<BTreeMap<String, Type>>,
     moves: BTreeMap<(usize, usize), Vec<Place>>,
@@ -3139,55 +3141,71 @@ impl Checker<'_> {
                 a.generics
                     .iter()
                     .zip(args)
+                    .filter(|(_, ty)| **ty != Type::Infer)
                     .map(|(g, t)| (g.name.clone(), t.clone())),
             );
         }
         if let Some(base) = base {
             let mut ty = self.peek_type(base, env);
-            if !self.probing_struct_update
-                && ty == Type::Infer
+            if ty == Type::Infer
+                && !fields.is_empty()
                 && a.generics.iter().any(|g| !vars.contains_key(&g.name))
             {
                 // Discover the base's type while preserving the real check's
-                // replacement-first evaluation and ownership order. A probe
-                // checks nested updates once, without creating more probes.
-                let mut probe = self.clone();
-                probe.probing_struct_update = true;
-                let mut probe_env = env.clone();
-                ty = call_markers::collect(|| {
-                    let base_ty = probe.expr_expected(base, &mut probe_env, Usage::Own, expected);
-                    if let Type::Named(owner, args) = &base_ty
-                        && owner == &a.name
-                    {
-                        let mut context_vars = vars.clone();
-                        for (generic, ty) in a.generics.iter().zip(args) {
-                            context_vars
-                                .entry(generic.name.clone())
-                                .or_insert_with(|| ty.clone());
-                        }
-                        probe_env = env.clone();
+                // replacement-first evaluation and ownership order. Nested
+                // probes share the same budget.
+                let budget = self
+                    .struct_update_probes
+                    .clone()
+                    .unwrap_or_else(|| Rc::new(Cell::new(STRUCT_UPDATE_PROBE_LIMIT)));
+                if let Some(remaining) = budget.get().checked_sub(1) {
+                    budget.set(remaining);
+                    let mut probe = self.clone();
+                    probe.struct_update_probes = Some(Rc::clone(&budget));
+                    let mut probe_env = env.clone();
+                    ty = call_markers::collect(|| {
                         let before = probe.diagnostics.len();
-                        for (name, expr) in &fields {
-                            if let Some(field) = v.fields.iter().find(|field| field.name == *name) {
-                                let target = substitute(&field.ty, &context_vars);
-                                probe.expr_expected(expr, &mut probe_env, Usage::Own, &target);
-                            }
-                        }
-                        if probe.diagnostics.len() != before {
-                            // An unconstrained base can default its generic arguments.
-                            // Let incompatible replacements contextualize that base.
+                        let base_ty =
+                            probe.expr_expected(base, &mut probe_env, Usage::Own, expected);
+                        if budget.get() == 0 || probe.diagnostics.len() != before {
                             return Type::Infer;
                         }
-                    }
-                    base_ty
-                })
-                .0;
+                        if let Type::Named(owner, args) = &base_ty
+                            && owner == &a.name
+                        {
+                            let mut context_vars = vars.clone();
+                            for (generic, ty) in a.generics.iter().zip(args) {
+                                context_vars
+                                    .entry(generic.name.clone())
+                                    .or_insert_with(|| ty.clone());
+                            }
+                            probe_env = env.clone();
+                            for (name, expr) in &fields {
+                                if let Some(field) =
+                                    v.fields.iter().find(|field| field.name == *name)
+                                {
+                                    let target = substitute(&field.ty, &context_vars);
+                                    probe.expr_expected(expr, &mut probe_env, Usage::Own, &target);
+                                }
+                            }
+                            if budget.get() == 0 || probe.diagnostics.len() != before {
+                                // An unconstrained base can default its generic arguments.
+                                // Let incompatible replacements contextualize that base.
+                                return Type::Infer;
+                            }
+                        }
+                        base_ty
+                    })
+                    .0;
+                }
             }
             if let Type::Named(owner, args) = ty
                 && owner == a.name
             {
                 for (generic, ty) in a.generics.iter().zip(args) {
-                    vars.entry(generic.name.clone()).or_insert(ty);
+                    if ty != Type::Infer {
+                        vars.entry(generic.name.clone()).or_insert(ty);
+                    }
                 }
             }
         }
