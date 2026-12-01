@@ -78,12 +78,39 @@ pub(super) fn wanted(module: &Module) -> bool {
     }
     // Path calls (`Ord::cmp(a, b)`), `Ordering` in types and its variants
     // in expressions only reach the module as strings.
-    let Ok(text) = serde_json::to_string(&module.items) else {
-        return false;
+    // The JSON text of a package closure is gigabytes: scan it as it is
+    // written instead of building it.
+    const NEEDLES: [&str; 4] = ["\"Eq::", "\"Ord::", "\"Hash::", "\"Ordering\""];
+    /// The longest needle's length minus one: what a chunk can share with
+    /// the next.
+    const TAIL: usize = "\"Ordering\"".len() - 1;
+    struct Scan {
+        tail: Vec<u8>,
+        found: bool,
+    }
+    impl std::io::Write for Scan {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            if self.found {
+                return Ok(bytes.len());
+            }
+            let mut window = std::mem::take(&mut self.tail);
+            window.extend_from_slice(bytes);
+            self.found = NEEDLES
+                .iter()
+                .any(|needle| window.windows(needle.len()).any(|w| w == needle.as_bytes()));
+            let keep = window.len().saturating_sub(TAIL);
+            self.tail = window.split_off(keep);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut scan = Scan {
+        tail: Vec::new(),
+        found: false,
     };
-    ["\"Eq::", "\"Ord::", "\"Hash::", "\"Ordering\""]
-        .iter()
-        .any(|needle| text.contains(needle))
+    serde_json::to_writer(&mut scan, &module.items).is_ok() && scan.found
 }
 
 /// A hint for a missing builtin conformance of a struct: derivation is

@@ -1386,7 +1386,21 @@ pub fn lower(module: &Module) -> Result<Lowered, Vec<Diagnostic>> {
 /// The first synthetic span start's lower bound: `serde_json`'s length of
 /// `module` plus 1,000,000 ([`Lowered::base`]).
 pub fn span_base(module: &Module) -> usize {
-    serde_json::to_string(module).map(|s| s.len()).unwrap_or(0) + 1_000_000
+    /// Counts the bytes written without keeping them: the JSON text of a
+    /// package closure is gigabytes.
+    struct Counter(usize);
+    impl std::io::Write for Counter {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0 += bytes.len();
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut counter = Counter(0);
+    let length = serde_json::to_writer(&mut counter, module).map_or(0, |()| counter.0);
+    length + 1_000_000
 }
 
 /// The Rust [`lower`].
