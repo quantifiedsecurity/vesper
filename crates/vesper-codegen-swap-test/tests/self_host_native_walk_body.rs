@@ -11921,6 +11921,84 @@ fn vesper_bind_aggregate_fields_match() {
     });
 }
 
+/// An `inout` call argument whose callee is inlined leaves a dead `Read`
+/// of value 0; the stateless `handle` of the inlined `rem` carries a
+/// value-tagged 0 that must not count as a use of it (crucible's
+/// `rng_chance`).
+const DEAD_LEND_SOURCE: &str = "
+pub copy struct Rng {
+    word: u64
+}
+const CHANCE_MAX: u64 = 1023;
+fn max_u64() -> u64 {
+    0xffffffffffffffff
+}
+fn inc(x: u64) -> u64 {
+    wrapping_add(x, 1)
+}
+fn rem(a: u64, b: u64) -> u64 {
+    if b == 0 {
+        return 0;
+    }
+    handle Fail[RuntimeError] in {
+        a % b
+    } with {
+        return v => v,
+        raise(e, k) => 0,
+    }
+}
+pub fn rng_next(inout r: Rng) -> u64 {
+    r.word = wrapping_add(r.word, 0x9e3779b97f4a7c15);
+    let mut z = r.word;
+    z = wrapping_mul(z ^ (z >> 30), 0xbf58476d1ce4e5b9);
+    z = wrapping_mul(z ^ (z >> 27), 0x94d049bb133111eb);
+    z ^ (z >> 31)
+}
+pub fn rng_below_inclusive(inout r: Rng, max_inclusive: u64) -> u64 {
+    if max_inclusive == max_u64() {
+        return rng_next(inout r);
+    }
+    let bound = inc(max_inclusive);
+    let low = wrapping_sub(bound, 1);
+    if bound & low == 0 {
+        return rng_next(inout r) & low;
+    }
+    let threshold = rem(wrapping_sub(0, bound), bound);
+    loop {
+        let value = rng_next(inout r);
+        if value >= threshold {
+            break rem(value, bound);
+        }
+    }
+}
+pub fn rng_chance(inout r: Rng, numerator: u64) -> bool {
+    rng_below_inclusive(inout r, CHANCE_MAX) < numerator
+}
+fn main() -> i64 {
+    let mut r = Rng { word: 1 };
+    let b = rng_chance(inout r, 5);
+    if b { 1 } else { 0 }
+}
+";
+
+#[test]
+fn vesper_dead_inout_lend_beside_a_stateless_handle_is_planned() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(DEAD_LEND_SOURCE);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        EMITTED_OPTIMIZED.with(|n| n.borrow_mut().clear());
+        let total = both("dead_lend", &checked.world, false);
+        assert!(total.is_clean(), "{}", total.summary());
+        let optimized = EMITTED_OPTIMIZED.with(|n| n.borrow().clone());
+        assert!(
+            optimized.iter().any(|n| n == "rng_chance"),
+            "rng_chance stayed on the walk: {optimized:?}"
+        );
+    });
+}
+
 /// Every operation of `Atomic[T]` on cells of several widths, signedness and
 /// `bool`: `Codegen::atomic_call` planned as `INST_ATOMIC`, the `Result` of a
 /// `compare_exchange` written through the call's home or fresh storage.

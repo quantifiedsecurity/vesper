@@ -18,6 +18,7 @@ STAGE2_OBJECTS = [
     "arrays",
     "aura",
     "bench",
+    "crucible",
     "flux",
     "fnptrs",
     "grammar",
