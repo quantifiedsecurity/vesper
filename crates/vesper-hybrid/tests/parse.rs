@@ -365,6 +365,22 @@ fn desugarings_and_limits_parse_the_same() {
         "const A: i128 = 1 << (4 * 8);",
         "const A: u128 = 3 + 4; const B: i128 = A; const C: u128 = 170141183460469231731687303715884105728; const D: i128 = 340282366920938463463374607431768211455;",
         "pub const N: u64 = 0x10; impl S { fn f() -> u64 { N } } trait T { fn g(); } model M: T for S { fn g() { N; } }",
+        // `impl @T` with no package path reads `@` as the trait and T as the self type.
+        "impl @T for S {} impl S {} impl @p/x::T[u8] for S {} impl @p/x::m::T for S {}",
+        // An effect alias given arguments fails the expansion: the rows reached so far
+        // are expanded and the failing row is left empty.
+        "effect alias A = []; effect alias B = [A]; fn f() eff [B] {} fn g(x: fn() eff [A[u8]]) {} fn h() eff [A] {}",
+        // Error recovery: invalid cast targets fall back to i64, duplicate consts keep the last
+        // value, `while` without a condition, `(in x` and `.{` operands, bad handler qualifiers.
+        "fn>{x as|",
+        // `r#` that starts no raw string or raw name lexes as the identifier `r`.
+        "fn f() { r#= 1; r#&&x; push(inout r#'out); r##x }",
+        "const A u8 ticket1;const A=1",
+        "fn f() { while.a }",
+        "fn f() { (in x }",
+        "fn>{handle Fail]{()=:>",
+        "fn f() { handle Fail[] in { 1 } with { return v => v, zzz::raise(e, _) => 1 } }",
+        "fn f() { handle Fail[] in { f( } with { return v => v, raise(e, _) =self::> -1, } }",
         // Array types and literals, with splats of pure and impure operands.
         "fn f(a: [[u8; 3]; 2], b: [(u8, u16); 2], c: [u8; 0], d: [u8; 70000], e: [[u8; 300]; 300]) {}",
         "fn f() { [1; 3]; [-x; 2]; [a + b * c; 2]; [f(); 3]; [{ 1 }; 2]; [(1, 2); 2]; [x.y; 2]; [[0; 2]; 2]; [f(); 0]; [1; 70000] }",

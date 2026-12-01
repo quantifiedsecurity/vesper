@@ -2043,10 +2043,6 @@ fn scoped_item_name(inout p: P) {
 }
 
 fn trait_ref(inout p: P) {
-    if at(in p, k_at()) {
-        package_name(inout p);
-        expect(inout p, k_colon_colon());
-    }
     scoped_item_name(inout p);
     type_args(inout p);
 }
@@ -2591,7 +2587,7 @@ fn core_while(in p: P) -> bool {
 }
 
 // The kinds that end a complete operand in `core_while`'s header.
-fn operand_end(k: u8) -> bool {
+pub fn operand_end(k: u8) -> bool {
     k == k_lower()
         || k == k_upper()
         || k == k_int()
@@ -2781,11 +2777,16 @@ fn closure(inout p: P) -> Ex {
     ex(x_closure(), start, last_end(in p), body.h)
 }
 
-fn handler_head(inout p: P, start: u64) -> (u64, u32) {
+fn handler_head(inout p: P, start: u64, inout marks: ChunkSeq[u64]) -> (u64, u32) {
+    let mut label_start = NO_TEXT;
+    let mut label_end = NO_TEXT;
     if (at(in p, k_lower()) || at_contextual_name(in p)) && nth(in p, 1) == k_colon() {
+        label_start = cur_start(in p);
         lower(inout p);
+        label_end = last_end(in p);
         expect(inout p, k_colon());
     }
+    let name_start = cur_start(in p);
     let mut name = ALIAS_NO_SYM;
     if at_path_root(in p) {
         qualified_path(inout p);
@@ -2794,6 +2795,10 @@ fn handler_head(inout p: P, start: u64) -> (u64, u32) {
         name = widen_u64(tsym(in p, token));
     }
     let handler = alias_record(inout p, ALIAS_HANDLE, false, name, start, 0);
+    marks.push(label_start);
+    marks.push(label_end);
+    marks.push(name_start);
+    marks.push(last_end(in p));
     type_args(inout p);
     let mut h: u32 = 0;
     if eat(inout p, k_state()) {
@@ -2810,12 +2815,79 @@ fn handler_head(inout p: P, start: u64) -> (u64, u32) {
     (handler, h)
 }
 
+// A source offset that no head label or name can have.
+const NO_TEXT: u64 = 18446744073709551615;
+// Words per handler head in `marks`: label start and end, name start and end.
+const HEAD_MARK_WORDS: u64 = 4;
+const COLON: u8 = 58;
+
+// Whether source `a0..a1` and `b0..b1` spell the same text.
+fn same_text(in p: P, a0: u64, a1: u64, b0: u64, b1: u64) -> bool {
+    if a0 == NO_TEXT || b0 == NO_TEXT || a1 < a0 || b1 < b0 || a1 -% a0 != b1 -% b0 {
+        return false;
+    }
+    for i in 0..(a1 -% a0) {
+        if u8_at(in p.src, a0 +% i) != u8_at(in p.src, b0 +% i) {
+            return false;
+        }
+    }
+    true
+}
+
+// `Parser::handle`: a clause name `selector::op` must name exactly one
+// head, by label or by name.
+fn check_clause_selector(inout p: P, start: u64, in marks: ChunkSeq[u64]) {
+    let end = last_end(in p);
+    if end < start {
+        return;
+    }
+    // The last `::` of the name's text.
+    let mut split = NO_TEXT;
+    let mut i = start;
+    while i +% 1 < end {
+        if u8_at(in p.src, i) == COLON && u8_at(in p.src, i +% 1) == COLON {
+            split = i;
+            i = i +% 2;
+        } else {
+            i = i +% 1;
+        }
+    }
+    if split == NO_TEXT {
+        return;
+    }
+    let mut matching: u64 = 0;
+    let mut head: u64 = 0;
+    while head +% HEAD_MARK_WORDS <= marks.len() {
+        let label_start = w64_at(in marks, head);
+        let label_end = w64_at(in marks, head +% 1);
+        let name_start = w64_at(in marks, head +% 2);
+        let name_end = w64_at(in marks, head +% 3);
+        if same_text(in p, start, split, label_start, label_end)
+            || same_text(in p, start, split, name_start, name_end)
+        {
+            matching = matching +% 1;
+        }
+        head = head +% HEAD_MARK_WORDS;
+    }
+    if matching != 1 {
+        err(inout p, in "handler clause qualifier must name exactly one head");
+    }
+}
+
+fn w64_at(in marks: ChunkSeq[u64], i: u64) -> u64 {
+    match marks.try_get(i) {
+        Option::Some(v) => v,
+        Option::None => NO_TEXT,
+    }
+}
+
 fn handle_expr(inout p: P) -> Ex {
     let start = cur_start(in p);
     expect(inout p, k_handle());
     let depth = p.depth;
     let mut handlers = ChunkSeq::new[u64]();
-    let (record, height) = handler_head(inout p, start);
+    let mut marks = ChunkSeq::new[u64]();
+    let (record, height) = handler_head(inout p, start, inout marks);
     handlers.push(record);
     let mut h = height;
     while eat(inout p, k_comma()) {
@@ -2824,7 +2896,7 @@ fn handle_expr(inout p: P) -> Ex {
             return placeholder(in p);
         }
         let head_start = cur_start(in p);
-        let (record, height) = handler_head(inout p, head_start);
+        let (record, height) = handler_head(inout p, head_start, inout marks);
         handlers.push(record);
         h = hmax(h, height);
     }
@@ -2848,6 +2920,7 @@ fn handle_expr(inout p: P) -> Ex {
         if at(in p, k_r_brace()) || at(in p, k_eof()) {
             break;
         }
+        let name_start = cur_start(in p);
         if at_path_root(in p) {
             qualified_path(inout p);
         } else if (at(in p, k_upper()) || at_contextual_name(in p))
@@ -2859,6 +2932,7 @@ fn handle_expr(inout p: P) -> Ex {
         } else {
             lower(inout p);
         }
+        check_clause_selector(inout p, name_start, in marks);
         expect(inout p, k_l_paren());
         let m = p.binds.len();
         pattern_list(inout p, k_r_paren());
@@ -3408,7 +3482,21 @@ fn primary_inner(inout p: P) -> Ex {
         if pass(inout p) {
             let operand = dexpr(inout p);
             expect(inout p, k_r_paren());
-            expect(inout p, k_dot());
+            if !at(in p, k_dot()) {
+                // The Rust parser returns the marked operand as it is.
+                err(inout p, in "a parenthesized pass mode needs a method call");
+                return ex(x_unary(), start, last_end(in p), operand.h);
+            }
+            // `postfix_inner` leaves a `.{` and a surface-operator dot to its caller.
+            let (dotted, _) = if p.surface {
+                surface_operator(in p)
+            } else {
+                (0, 0)
+            };
+            if nth(in p, 1) == k_l_brace() || dotted != 0 {
+                return ex(x_unary(), start, last_end(in p), operand.h);
+            }
+            bump(inout p);
             lower(inout p);
             if !at(in p, k_l_paren()) && !at(in p, k_l_bracket()) {
                 err(inout p, in "a parenthesized pass mode needs a method call");
@@ -3770,6 +3858,7 @@ fn report_alias_error(inout p: P) {
     let c = check_aliases(in p);
     if c.failed && diag_open(inout p, c.start, c.end) {
         p.d.text.extend(in c.text.as_slice());
+        p.alias_reported = true;
     }
 }
 
@@ -3846,7 +3935,8 @@ fn parse_tokens_new(
         bounds: 0,
         aliases: ChunkSeq::new[u64](),
         alias_owner: 0,
-        row_tail: false
+        row_tail: false,
+        alias_reported: false
     };
     p.src.extend(in source);
     p.rows.resize(nsyms, 0);

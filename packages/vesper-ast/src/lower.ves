@@ -51,7 +51,7 @@ use @vesper/front::util::{character_scalar, byte_string_byte, integer_suffix_sta
 use @vesper/front::parse::{
     BracketType, bracket_member_at, bracket_type_at, dyn_trait_start, value_type_arg, hard_depth,
     head_word, parse_surface_tokens, parse_template_tokens, parse_test_tokens, parse_tokens,
-    sugar_operator_at, integer_word, integer_wide
+    sugar_operator_at, integer_word, integer_wide, operand_end
 };
 use @vesper/front::lex::{lex_sugar_with_limits};
 use @vesper/front::kinds::{
@@ -71,7 +71,7 @@ use @vesper/front::words::{
     w_use, w_model, w_pub, w_fip, w_test, w_test_case, w_case, w_trait, w_tiled, w_wire, w_for,
     w_where, w_as, w_type, w_dim, w_dyn, w_hot, w_cold, w_mut, w_region, w_loop, w_break,
     w_continue, w_underscore, w_super, w_const, is_primitive_word, w_while, w_from_bits,
-    is_float_kind_word, w_alias, w_derive, derive_bit, w_export, w_mod
+    is_float_kind_word, w_alias, w_derive, derive_bit, w_export, is_cast_target_word, w_mod
 };
 
 // Symbols the lowering writes itself.
@@ -894,6 +894,17 @@ fn mode(inout l: L) -> u8 {
         2
     } else {
         3
+    }
+}
+
+// `Pass::receiver_marker` of a written pass.
+fn receiver_marker(pass: u8) -> Str {
+    if pass == EXPLICIT_PASS_BASE {
+        "$receiver_in"
+    } else if pass == EXPLICIT_PASS_BASE +% 1 {
+        "$receiver_inout"
+    } else {
+        "$receiver_sink"
     }
 }
 
@@ -2194,6 +2205,7 @@ pub const FOLD_WRAP_SHL: u64 = 22;
 pub const FOLD_WRAP_SHR: u64 = 23;
 pub const FOLD_UNKNOWN: u64 = 24;
 const INTEGER_LITERAL_PREFIX: Str = "widen_";
+const CAST_FALLBACK_TARGET: Str = "i64";
 
 // A suffix fixes the kind of a parser-generated literal. Source casts
 // use the same operator with the original nonempty operand span.
@@ -3480,17 +3492,42 @@ fn scoped_item_name(inout l: L) -> u32 {
 
 fn trait_ref(inout l: L) -> u32 {
     let start = cur_start(in l);
-    let package = if at(in l, k_at()) {
+    // `Parser::trait_ref`: a `@package` path splits at its first `::`;
+    // anything else that is not a path root is one upper-case name.
+    let rooted = at_path_root(in l);
+    let (package, name) = if rooted && at(in l, k_at()) {
         let pk = package_name(inout l);
-        expect(inout l, k_colon_colon());
-        pk
+        (pk, path_rest(inout l))
     } else {
-        none()
+        (none(), scoped_item_name(inout l))
     };
-    let name = scoped_item_name(inout l);
     let args = type_args(inout l);
     let end = l.last;
     trait_ref_node(inout l, package, name, args, start, end)
+}
+
+// The `::segment` tail of a path after its `@package`, joined by `::`
+// without the first separator.
+fn path_rest(inout l: L) -> u32 {
+    l.buf.clear();
+    let mut first = true;
+    loop {
+        let n1 = nth(in l, 1);
+        if !at(in l, k_colon_colon())
+            || !(n1 == k_lower() || n1 == k_upper() || contextual_name(n1))
+        {
+            break;
+        }
+        bump(inout l);
+        if !first {
+            l.buf.push_str(in "::");
+        }
+        first = false;
+        let i = bump(inout l);
+        let name = tok_name(inout l, i);
+        push_name(inout l, name);
+    }
+    intern_buf(inout l)
 }
 
 // `where T: Trait[args], ..` at `where`: a list of WhereNode.
@@ -3927,6 +3964,32 @@ fn push_stmt(inout l: L, e: u32) {
 
 // ---------------------------------------------------------------- expressions
 
+// `Parser::core_while`: whether the header after `while` reads as an
+// ordinary condition (an unbraced operand followed by a name is a phrase).
+fn core_while(in l: L) -> bool {
+    let mut depth: u64 = 0;
+    let mut after_operand = false;
+    let mut n: u64 = 1;
+    loop {
+        let k = nth(in l, n);
+        if k == k_eof() || (k == k_l_brace() && depth == 0) {
+            return true;
+        }
+        if k == k_l_paren() || k == k_l_bracket() || k == k_l_brace() {
+            depth = inc(depth);
+        } else if k == k_r_paren() || k == k_r_bracket() || k == k_r_brace() {
+            if depth > 0 {
+                depth = wrapping_sub(depth, 1);
+            }
+        } else if k == k_lower() && depth == 0 && after_operand {
+            return false;
+        }
+        after_operand = operand_end(k);
+        n = inc(n);
+    }
+    true
+}
+
 fn expr(inout l: L) -> u32 {
     let k = kind(in l);
     if k == k_handle() && handle_starts(in l) {
@@ -3945,7 +4008,7 @@ fn expr(inout l: L) -> u32 {
         if_expr(inout l)
     } else if k == k_lower() && at_word(in l, 0, w_loop()) && nth(in l, 1) == k_l_brace() {
         loop_expr(inout l)
-    } else if k == k_lower() && at_word(in l, 0, w_while()) {
+    } else if k == k_lower() && at_word(in l, 0, w_while()) && core_while(in l) {
         while_expr(inout l)
     } else {
         expr_rest(inout l, k)
@@ -4342,6 +4405,12 @@ fn handler_op(inout l: L, in heads: ChunkSeq[HandlerHead]) -> u32 {
         while at > start && l.ast.names.text_byte(wrapping_sub(at, 1)).unwrap_or(0) != b':' {
             at = wrapping_sub(at, 1);
         }
+        // A recovered path can lack a `::` (Rust then keeps the bare name).
+        if !(at > wrapping_add(start, 1)
+            && l.ast.names.text_byte(wrapping_sub(at, 2)).unwrap_or(0) == b':')
+        {
+            return path;
+        }
         let prefix = wrapping_sub(wrapping_sub(at, start), 2);
         let head = l.ast.names.lookup_span(symbol, 0, prefix);
         let mut text = String::new();
@@ -4361,19 +4430,45 @@ fn handler_op(inout l: L, in heads: ChunkSeq[HandlerHead]) -> u32 {
         expect(inout l, k_colon_colon());
         (owner, lower(inout l))
     } else {
-        return lower(inout l);
+        // Error recovery can return a token whose text holds `::`; Rust splits it like a path.
+        let name = lower(inout l);
+        let symbol = symbol_from_id(name);
+        let (start, end) = l.ast.names.span(symbol);
+        let mut at = end;
+        while at > start && l.ast.names.text_byte(wrapping_sub(at, 1)).unwrap_or(0) != b':' {
+            at = wrapping_sub(at, 1);
+        }
+        let colons = at > wrapping_add(start, 1)
+            && l.ast.names.text_byte(wrapping_sub(at, 2)).unwrap_or(0) == b':';
+        if !colons {
+            return name;
+        }
+        let prefix = wrapping_sub(wrapping_sub(at, start), 2);
+        let head = l.ast.names.lookup_span(symbol, 0, prefix);
+        let mut text = String::new();
+        let _ = l.ast.names.resolve_into(symbol, inout text);
+        let op = l.ast
+            .names
+            .intern(in text[wrapping_sub(at, start)..wrapping_sub(end, start)])
+            .id();
+        let selector = match head {
+            Option::Some(symbol) => symbol.id(),
+            Option::None => none(),
+        };
+        (selector, op)
     };
+    // Like Rust: the first matching head, or head 0 when none matches.
     let mut index = heads.len();
     for i in 0..heads.len() {
         if let Option::Some(head) = heads.try_get(i) {
             if selector != none() && (selector == head.label || selector == head.name) {
-                if index != heads.len() {
-                    index = heads.len();
-                    break;
-                }
                 index = i;
+                break;
             }
         }
+    }
+    if index == heads.len() {
+        index = 0;
     }
     l.buf.clear();
     l.buf.push_str(in HANDLER_SELECTION);
@@ -4668,8 +4763,9 @@ fn binary(inout l: L, min: u8) -> u32 {
         }
         if cast {
             bump(inout l);
-            let target_token = bump(inout l);
-            let target = tok_name(inout l, target_token);
+            // `Parser::binary`: an invalid target is skipped when it is a name and
+            // the cast falls back to `i64`.
+            let valid = is_cast_target_word(tword(in l, idx(in l, 0)), k == k_cast_widen());
             l.buf.clear();
             if k == k_cast_widen() {
                 l.buf.push_str(in "widen_");
@@ -4680,7 +4776,16 @@ fn binary(inout l: L, min: u8) -> u32 {
             } else {
                 l.buf.push_str(in "saturating$");
             }
-            push_name(inout l, target);
+            if valid {
+                let target_token = bump(inout l);
+                let target = tok_name(inout l, target_token);
+                push_name(inout l, target);
+            } else {
+                if at(in l, k_lower()) || at(in l, k_upper()) {
+                    bump(inout l);
+                }
+                l.buf.push_str(in CAST_FALLBACK_TARGET);
+            }
             let op = intern_buf(inout l);
             let start = espan_start(in l, lhs);
             lhs = mk(inout l, 10, start, l.last, op, lhs, none());
@@ -5089,7 +5194,20 @@ fn primary(inout l: L) -> u32 {
         if receiver_pass != 0 {
             let operand = dexpr(inout l);
             expect(inout l, k_r_paren());
-            expect(inout l, k_dot());
+            let (dotted, _) = if l.p.surface {
+                sugar_operator_at(in l.p, idx(in l, 0))
+            } else {
+                (0, 0)
+            };
+            if !at(in l, k_dot()) || nth(in l, 1) == k_l_brace() || dotted != 0 {
+                // No method call follows: the marked operand, as `Parser::primary`.
+                l.buf.clear();
+                l.buf.push_str(in receiver_marker(receiver_pass));
+                let marker = intern_buf(inout l);
+                let end = l.last;
+                return mk(inout l, EX_UNARY, start, end, marker, operand, none());
+            }
+            bump(inout l);
             let method = lower(inout l);
             let end = l.last;
             return mk(inout l, EX_FIELD, start, end, operand, method, widen_u32(receiver_pass));
@@ -5607,13 +5725,14 @@ fn fold_local_constants(inout l: L) {
         let row = w(u32_at(in ready, cursor));
         cursor = inc(cursor);
         let mut declaration = constant_at(in l, row);
-        let literal = const_pattern_lit(
-            inout l,
-            declaration.initializer,
-            declaration.ty,
-            in ops,
-            in known
-        );
+        // A name declared twice folds only its last declaration, which every
+        // declaration of the name then shares (`local_constant_values`).
+        let last = u32_at(in rows, w(declaration.name)) == n32(row);
+        let literal = if last {
+            const_pattern_lit(inout l, declaration.initializer, declaration.ty, in ops, in known)
+        } else {
+            none()
+        };
         if literal != none() {
             declaration.literal = literal;
             l.ast.constants.try_set(row, declaration);
@@ -5691,13 +5810,19 @@ fn lower_const_uses(inout l: L) {
         let declaration = constant_at(in l, i);
         let c = w(declaration.name);
         is_const.try_set(c, 1);
-        let literal = declaration.literal;
-        lit_of.try_set(c, literal);
+        lit_of.try_set(c, declaration.literal);
+        untyped_of.try_set(c, if declaration.untyped { 1 } else { 0 });
+    }
+    for i in 0..l.ast.constants.len() {
+        let declaration = constant_at(in l, i);
+        let literal = match lit_of.try_get(w(declaration.name)) {
+            Option::Some(literal) => literal,
+            Option::None => none(),
+        };
         if literal != none() {
             let f = fn_at(in l, declaration.function);
             fold_constant_body(inout l.ast, f.body, literal);
         }
-        untyped_of.try_set(c, if declaration.untyped { 1 } else { 0 });
     }
     let n = l.ast.exprs.len();
     for i in 0..n {
@@ -6182,7 +6307,7 @@ fn run(inout l: L) {
         if l.constant_lowering == ConstantLowering::Standalone {
             lower_const_uses(inout l);
         }
-        if l.aliases.len() != 0 && l.p.d.code.len() == 0 {
+        if l.aliases.len() != 0 && (l.p.d.code.len() == 0 || l.p.alias_reported) {
             expand_effect_aliases(inout l);
         }
     }
