@@ -670,6 +670,20 @@ impl Analyzer {
                 None,
             ),
             Type::Path(p) if p.qself.is_none() => {
+                #[cfg(feature = "vesper-port")]
+                let local = {
+                    let first = p
+                        .path
+                        .segments
+                        .first()
+                        .map(|s| s.ident.to_string())
+                        .unwrap_or_default();
+                    crate::binding::migrate_rust_is_local_path(
+                        p.path.segments.len() as u64,
+                        first.as_bytes(),
+                    )
+                };
+                #[cfg(not(feature = "vesper-port"))]
                 let local = p.path.segments.len() == 1
                     || p.path.segments.first().is_some_and(|s| {
                         s.ident == "crate" || s.ident == "self" || s.ident == "super"
@@ -989,6 +1003,20 @@ impl Analyzer {
                     16 | 17 => RTy::Std(name.clone(), args),
                     18 => RTy::Named(self_ty.expect("arity_status checked self_ty").to_owned()),
                     _ => {
+                        #[cfg(feature = "vesper-port")]
+                        let is_local_path = {
+                            let first = p
+                                .path
+                                .segments
+                                .first()
+                                .map(|s| s.ident.to_string())
+                                .unwrap_or_default();
+                            crate::binding::migrate_rust_is_local_path(
+                                p.path.segments.len() as u64,
+                                first.as_bytes(),
+                            )
+                        };
+                        #[cfg(not(feature = "vesper-port"))]
                         let is_local_path = p.path.segments.len() == 1
                             || p.path.segments.first().is_some_and(|s| {
                                 s.ident == "crate" || s.ident == "self" || s.ident == "super"

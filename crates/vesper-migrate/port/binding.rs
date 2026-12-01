@@ -102,6 +102,7 @@ unsafe extern "C" {
     fn vesper_migrate_migrate_rust_is_c_abi(has_abi: i64, has_name: i64, name: *mut u64) -> i64;
     fn vesper_migrate_migrate_rust_is_cfg_attr(ident: *mut u64) -> i64;
     fn vesper_migrate_migrate_rust_is_copy_enum(is_named: i64, has_ok_carrier: i64) -> i64;
+    fn vesper_migrate_migrate_rust_is_local_path(seg_count: i64, first_seg: *mut u64) -> i64;
     fn vesper_migrate_migrate_rust_is_no_mangle_attr(path_ident: *mut u64, inner_tokens: *mut u64, has_inner_list: i64) -> i64;
     fn vesper_migrate_migrate_rust_item_action(item_kind: i64, is_public: i64, is_conditional: i64, is_inherent_impl: i64) -> i64;
     fn vesper_migrate_migrate_rust_lifetime_may_retain(name: *mut u64, in_bounded: i64) -> i64;
@@ -947,6 +948,15 @@ pub fn migrate_rust_is_copy_enum(is_named: bool, has_ok_carrier: bool) -> bool {
     // pointer is a live, writable buffer of the size the ABI requires, and
     // every handle passed is owned or borrowed as its mode requires.
     let raw = unsafe { vesper_migrate_migrate_rust_is_copy_enum(is_named as i64, has_ok_carrier as i64) };
+    raw != 0
+}
+
+/// Calls `migrate_rust_is_local_path` of the Vesper library `migrate` (`vesper_migrate_migrate_rust_is_local_path`).
+pub fn migrate_rust_is_local_path(seg_count: u64, first_seg: &[u8]) -> bool {
+    // SAFETY: `vesper_migrate_migrate_rust_is_local_path` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(first_seg, |view_first_seg| unsafe { vesper_migrate_migrate_rust_is_local_path(seg_count as i64, view_first_seg) });
     raw != 0
 }
 
