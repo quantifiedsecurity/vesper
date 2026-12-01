@@ -67,6 +67,7 @@ unsafe extern "C" {
     fn vesper_migrate_migrate_mode_keyword_id(mode: i64) -> i64;
     fn vesper_migrate_migrate_package_name(manifest: *mut u64, out: *mut u64) -> i64;
     fn vesper_migrate_migrate_parse_annotation_line(line: *mut u64, out_spans: *mut u64) -> i64;
+    fn vesper_migrate_migrate_ptr_null_note_id(nonnull: i64) -> i64;
     fn vesper_migrate_migrate_redefines(text: *mut u64, name: *mut u64) -> i64;
     fn vesper_migrate_migrate_render_ctype_vesper(kind: i64, has_len: i64, len: i64, inner: *mut u64, out: *mut u64) -> i64;
     fn vesper_migrate_migrate_render_decl_enum(name: *mut u64, carrier: *mut u64, vars_buf: *mut u64, vars_starts: *mut u64, vars_lens: *mut u64, out: *mut u64) -> i64;
@@ -641,6 +642,15 @@ pub fn migrate_parse_annotation_line(line: &[u8], out_spans: &mut [u64]) -> u64 
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_slice(line, |view_line| vesper_port_abi::with_slice_mut(out_spans, |view_out_spans| unsafe { vesper_migrate_migrate_parse_annotation_line(view_line, view_out_spans) }));
     raw as u64
+}
+
+/// Calls `migrate_ptr_null_note_id` of the Vesper library `migrate` (`vesper_migrate_migrate_ptr_null_note_id`).
+pub fn migrate_ptr_null_note_id(nonnull: bool) -> u8 {
+    // SAFETY: `vesper_migrate_migrate_ptr_null_note_id` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_migrate_migrate_ptr_null_note_id(nonnull as i64) };
+    raw as u8
 }
 
 /// Calls `migrate_redefines` of the Vesper library `migrate` (`vesper_migrate_migrate_redefines`).

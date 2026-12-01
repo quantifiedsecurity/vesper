@@ -1907,7 +1907,8 @@ fn lift_function(
                     let nonnull = nonnull[i];
                     let shared = *pointee_const;
                     let borrow_mode = crate::binding::migrate_borrow_mode_id(!shared);
-                    let null_note = if nonnull {
+                    let null_id = crate::binding::migrate_ptr_null_note_id(nonnull);
+                    let null_note = if null_id == 1 {
                         "non-null as the header declares (`nonnull`/`_Nonnull`)"
                     } else {
                         "nullable (`Option`) because the header does not declare it `nonnull`"
@@ -1933,13 +1934,13 @@ fn lift_function(
                                 Mode::Inout
                             },
                             footprint: None,
-                            ty: if nonnull {
+                            ty: if null_id == 1 {
                                 slice_ty
                             } else {
                                 format!("Option[{slice_ty}]")
                             },
                         });
-                        sys.push((pname, SysParam::slice(element, access, !nonnull)));
+                        sys.push((pname, SysParam::slice(element, access, null_id == 0)));
                         i += 2;
                         continue;
                     }
@@ -1977,7 +1978,7 @@ fn lift_function(
                             Mode::Inout
                         },
                         footprint: None,
-                        ty: if nonnull {
+                        ty: if null_id == 1 {
                             element.name().to_owned()
                         } else {
                             format!("Option[{}]", element.name())
@@ -1988,7 +1989,7 @@ fn lift_function(
                         SysParam::Pointer {
                             pointee: element,
                             access,
-                            nullable: !nonnull,
+                            nullable: null_id == 0,
                         },
                     ));
                 }

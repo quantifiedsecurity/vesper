@@ -1906,14 +1906,14 @@ impl Analyzer {
                             });
                         }
                         None => {
+                            #[cfg(feature = "vesper-port")]
+                            let null_id = crate::binding::migrate_ptr_null_note_id(!note.nullable);
+                            #[cfg(not(feature = "vesper-port"))]
+                            let null_id = if note.nullable { 0u8 } else { 1u8 };
                             assumptions.push(format!(
                                 "`{}` is a {} nocapture {} element (from annotation)",
                                 p.name,
-                                if note.nullable {
-                                    "nullable"
-                                } else {
-                                    "non-null"
-                                },
+                                if null_id == 0 { "nullable" } else { "non-null" },
                                 note.access.keyword()
                             ));
                             let param = SysParam::Pointer {
