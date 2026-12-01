@@ -913,15 +913,28 @@ impl Ctx {
                     unreachable!("class 4 requires TypedefName");
                 };
                 let n = &id.node.name;
-                if let Some(t) = builtin(n) {
-                    t
-                } else if let Some(t) = self.typedefs.get(n) {
-                    t.clone()
+                let builtin_ty = builtin(n);
+                let typedef_ty = self.typedefs.get(n);
+                #[cfg(feature = "vesper-port")]
+                let src = crate::binding::migrate_c_typedef_source(
+                    builtin_ty.is_some(),
+                    typedef_ty.is_some(),
+                );
+                #[cfg(not(feature = "vesper-port"))]
+                let src = if builtin_ty.is_some() {
+                    0u8
+                } else if typedef_ty.is_some() {
+                    1
                 } else {
-                    CType::Refused(
+                    2
+                };
+                match src {
+                    0 => builtin_ty.expect("src 0 requires builtin"),
+                    1 => typedef_ty.expect("src 1 requires typedef").clone(),
+                    _ => CType::Refused(
                         RefusalReason::UnsupportedType,
                         format!("unknown typedef `{n}`"),
-                    )
+                    ),
                 }
             }
             5 => {

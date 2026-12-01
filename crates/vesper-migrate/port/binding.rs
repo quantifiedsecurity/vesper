@@ -55,6 +55,7 @@ unsafe extern "C" {
     fn vesper_migrate_migrate_c_struct_kind_action(is_union: i64, has_decls: i64) -> i64;
     fn vesper_migrate_migrate_c_tag_name_source(has_tag: i64, has_hint: i64) -> i64;
     fn vesper_migrate_migrate_c_typedef_hint_ok(is_typedef: i64, decl_count: i64, first_derived_empty: i64, first_is_ident: i64) -> i64;
+    fn vesper_migrate_migrate_c_typedef_source(is_builtin: i64, is_typedef: i64) -> i64;
     fn vesper_migrate_migrate_check_nesting(source: *mut u64, limit: i64) -> i64;
     fn vesper_migrate_migrate_clamp_line_1based(line: i64) -> i64;
     fn vesper_migrate_migrate_exceeds_budget(count: i64, limit: i64) -> i64;
@@ -521,6 +522,15 @@ pub fn migrate_c_typedef_hint_ok(is_typedef: bool, decl_count: u64, first_derive
     // every handle passed is owned or borrowed as its mode requires.
     let raw = unsafe { vesper_migrate_migrate_c_typedef_hint_ok(is_typedef as i64, decl_count as i64, first_derived_empty as i64, first_is_ident as i64) };
     raw != 0
+}
+
+/// Calls `migrate_c_typedef_source` of the Vesper library `migrate` (`vesper_migrate_migrate_c_typedef_source`).
+pub fn migrate_c_typedef_source(is_builtin: bool, is_typedef: bool) -> u8 {
+    // SAFETY: `vesper_migrate_migrate_c_typedef_source` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_migrate_migrate_c_typedef_source(is_builtin as i64, is_typedef as i64) };
+    raw as u8
 }
 
 /// Calls `migrate_check_nesting` of the Vesper library `migrate` (`vesper_migrate_migrate_check_nesting`).
