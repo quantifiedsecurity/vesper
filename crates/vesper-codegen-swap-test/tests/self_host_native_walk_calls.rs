@@ -72,6 +72,9 @@ fn vesper() -> &'static check_harness::Entry {
     })
 }
 
+/// An instance's call words: its own callees, and its vtable words (#3987).
+type Calls = (Vec<u64>, Vec<u64>);
+
 /// What one compile compared.
 #[derive(Default, Debug)]
 struct Tally {
@@ -86,6 +89,9 @@ struct Tally {
     words: u64,
     /// Lowered programs the calls input cannot encode (left unverified).
     unencodable: u64,
+    /// Vtable sites (a `Box::new` of a `dyn`) and the direct slots they list.
+    vtable_sites: u64,
+    vtable_slots: u64,
     diffs: Vec<String>,
 }
 
@@ -98,13 +104,15 @@ impl Tally {
         self.status += o.status;
         self.words += o.words;
         self.unencodable += o.unencodable;
+        self.vtable_sites += o.vtable_sites;
+        self.vtable_slots += o.vtable_slots;
         self.diffs.extend(o.diffs);
     }
 
     fn summary(&self) -> String {
         format!(
             "{} functions, {} calls ({} direct: {} fail, {} status, {} words), \
-             {} programs not encodable, {} diffs",
+             {} programs not encodable, {} vtable sites ({} slots), {} diffs",
             self.functions,
             self.calls,
             self.direct,
@@ -112,6 +120,8 @@ impl Tally {
             self.status,
             self.words,
             self.unencodable,
+            self.vtable_sites,
+            self.vtable_slots,
             self.diffs.len()
         )
     }
@@ -126,7 +136,7 @@ struct Record {
     tasks: Vec<(String, u64)>,
     /// The lowered program the package answered for (its address) and
     /// its answer: each instance's call words, by instance index.
-    answered: Option<(usize, Option<Vec<Vec<u64>>>)>,
+    answered: Option<(usize, Option<Vec<Calls>>)>,
     tally: Tally,
 }
 
@@ -140,7 +150,7 @@ fn answer(
     world: &vesper::check::World,
     program: &Program,
     tasks: &[(String, u64)],
-) -> Option<Vec<Vec<u64>>> {
+) -> Option<Vec<Calls>> {
     let input = codegen_calls_words::calls_input_flags_wide(world, program, tasks)?;
     let words = vesper().words(&input);
     let (&count, mut rest) = words.split_first().expect("an answer per task");
@@ -153,8 +163,12 @@ fn answer(
             panic!("an instance row cut short: {rest:?}");
         };
         assert_eq!(*index, i, "instance rows out of order");
-        let n = *n as usize;
-        out.push(tail[..n].to_vec());
+        let own = (*n & u64::from(u32::MAX)) as usize;
+        let nested = (*n >> codegen_swap::body::NESTED_CALLS_SHIFT
+            & codegen_swap::body::NESTED_CALLS_MASK) as usize;
+        let vtable = (*n >> codegen_swap::body::VTABLE_WORDS_SHIFT) as usize;
+        let n = own + nested + vtable;
+        out.push((tail[..own].to_vec(), tail[own + nested..n].to_vec()));
         rest = &tail[n..];
     }
     assert!(rest.is_empty(), "an answer's trailing words: {rest:?}");
@@ -231,9 +245,22 @@ fn record(lent: &mut Lent<'_, '_>) -> Result<bool, String> {
                 debug_assert!(c & !CALL_FLAGS < u64::from(u32::MAX));
             }
         }
-        if theirs.as_deref() != Some(callees) {
+        let vtables = codegen_swap::body::vtable_words(lent.args).unwrap_or_default();
+        t.vtable_sites += vtables
+            .iter()
+            .filter(|w| **w & codegen_swap::body::VTABLE_SITE != 0)
+            .count() as u64;
+        t.vtable_slots += vtables
+            .iter()
+            .filter(|w| {
+                **w != codegen_swap::body::NO_CALLEE && **w & codegen_swap::body::VTABLE_SITE == 0
+            })
+            .count() as u64;
+        let theirs_calls = theirs.as_ref().map(|(c, _)| c.as_slice());
+        let theirs_vtables = theirs.as_ref().map(|(_, v)| v.as_slice());
+        if theirs_calls != Some(callees) || theirs_vtables != Some(vtables) {
             t.diffs.push(format!(
-                "{name} {key} (id {id:?}): Rust {callees:x?}, Vesper {theirs:x?}"
+                "{name} {key} (id {id:?}): Rust {callees:x?} + {vtables:x?}, Vesper {theirs:x?}"
             ));
         }
     });
@@ -345,6 +372,19 @@ pub fn run(n: u64) -> u64 eff [Fail[ArithOverflow]] { down(n, 1) + safe_down(n, 
 pub fn plain(n: u64) -> u64 { safe_down(n, 1) }",
     ),
     (
+        "dyn_box",
+        "trait Proc {
+    fn step(inout self, x: i64) -> i64;
+}
+struct Gain { k: i64 }
+impl Proc for Gain {
+    fn step(inout self, x: i64) -> i64 { wrapping_mul(x, self.k) }
+}
+pub struct Holder { p: Box[dyn Proc], runs: u64 }
+fn gain(k: i64) -> Box[dyn Proc] { Box::new(Gain { k: k }) }
+pub fn holder(k: i64) -> Holder { Holder { p: gain(k), runs: 0 } }",
+    ),
+    (
         "enums",
         "pub enum Step { Done(u64), More(u64) }
 fn next(n: u64) -> Step { if n < 2 { Step::Done(n) } else { Step::More(n / 2) } }
@@ -408,6 +448,10 @@ fn vesper_call_words_match_plain_call() {
         assert!(
             library_and_sources > 0,
             "the libraries and sources made no direct call"
+        );
+        assert!(
+            total.vtable_slots > 0,
+            "no `Box::new` of a `dyn` listed a direct slot"
         );
         assert!(
             total.fail > 0 && total.status > 0,

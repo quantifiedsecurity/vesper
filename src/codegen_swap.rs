@@ -1446,6 +1446,23 @@ pub mod body {
     /// below it.
     pub const NESTED_CALLS_SHIFT: u32 = 32;
 
+    /// The bits of the callee count word that hold the nested count.
+    pub const NESTED_CALLS_MASK: u64 = 0xffff;
+
+    /// Where the callee count word carries the number of vtable words
+    /// (#3987): after the nested callees, a `Box::new` typed `Box[dyn T]`
+    /// lists its vtable's slot callees as a [`VTABLE_SITE`] word holding
+    /// the slot count, then one callee word per slot ([`NO_CALLEE`] for a
+    /// slot reached another way), in the order of the body's instructions.
+    pub const VTABLE_WORDS_SHIFT: u32 = 48;
+
+    /// The flag of a vtable site's header word; the slot count is below it.
+    pub const VTABLE_SITE: u64 = 1 << 60;
+
+    /// A vtable slot callee word's flag: the slot's `self` is a by-value
+    /// scalar, so the table holds an adapter that loads it first.
+    pub const SLOT_BY_VALUE: u64 = 1 << 40;
+
     /// The callee words of a [`FUNCTION`] request's arguments (after the
     /// parameters and the callee count), or `None` when the arguments do
     /// not have that layout.
@@ -1469,10 +1486,25 @@ pub mod body {
         let count_at = FLAGS + 1 + params;
         let word = *args.get(count_at)?;
         let own = usize::try_from(word & u64::from(u32::MAX)).ok()?;
-        let nested = usize::try_from(word >> NESTED_CALLS_SHIFT).ok()?;
+        let nested = usize::try_from(word >> NESTED_CALLS_SHIFT & NESTED_CALLS_MASK).ok()?;
         let at = count_at + 1 + own;
         full(args)?;
         args.get(at..at + nested)
+    }
+
+    /// The vtable words of a [`FUNCTION`] request (see
+    /// [`VTABLE_WORDS_SHIFT`]), or `None` when the arguments do not have
+    /// that layout.
+    pub fn vtable_words(args: &[u64]) -> Option<&[u64]> {
+        let params = usize::try_from(*args.get(FLAGS)?).ok()?;
+        let count_at = FLAGS + 1 + params;
+        let word = *args.get(count_at)?;
+        let own = usize::try_from(word & u64::from(u32::MAX)).ok()?;
+        let nested = usize::try_from(word >> NESTED_CALLS_SHIFT & NESTED_CALLS_MASK).ok()?;
+        let vtable = usize::try_from(word >> VTABLE_WORDS_SHIFT).ok()?;
+        let at = count_at + 1 + own + nested;
+        full(args)?;
+        args.get(at..at + vtable)
     }
 
     /// A [`FUNCTION`] request's parameter address words (#2563), or `None`
@@ -1525,8 +1557,9 @@ pub mod body {
         // The body's own calls, then its nested graphs' (#2657).
         let word = *args.get(count_at)?;
         let own = usize::try_from(word & u64::from(u32::MAX)).ok()?;
-        let nested = usize::try_from(word >> NESTED_CALLS_SHIFT).ok()?;
-        let sret_at = count_at + 1 + own + nested;
+        let nested = usize::try_from(word >> NESTED_CALLS_SHIFT & NESTED_CALLS_MASK).ok()?;
+        let vtable = usize::try_from(word >> VTABLE_WORDS_SHIFT).ok()?;
+        let sret_at = count_at + 1 + own + nested + vtable;
         let callees = args.get(count_at + 1..count_at + 1 + own)?;
         let sret = *args.get(sret_at)?;
         let homes = usize::try_from(*args.get(sret_at + 1)?).ok()?;

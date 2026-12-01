@@ -443,6 +443,58 @@ impl<M: Module> Codegen<'_, '_, M> {
         })
     }
 
+    /// The vtable words of a `body` request (#3987): for each
+    /// `Box::new` typed `Box[dyn T]` of the body, in instruction order, a
+    /// [`VTABLE_SITE`](crate::codegen_swap::body::VTABLE_SITE) word holding
+    /// the vtable's slot count, then each slot's function id (with
+    /// [`SLOT_BY_VALUE`](crate::codegen_swap::body::SLOT_BY_VALUE) when its
+    /// `self` is a by-value scalar), or `NO_CALLEE` for a slot the walk
+    /// reaches another way. A site with no vtable lists no slots.
+    pub(super) fn dyn_box_slot_words(&self, body: &crate::ir::FunctionIr) -> Vec<u64> {
+        use crate::codegen_swap::body::{NO_CALLEE, SLOT_BY_VALUE, VTABLE_SITE};
+        let mut out = Vec::new();
+        for inst in body.blocks.iter().flat_map(|b| &b.instructions) {
+            let crate::ir::Op::Fip { op, args } = &inst.op else {
+                continue;
+            };
+            if !matches!(op, crate::fip::FipOp::BoxNew) {
+                continue;
+            }
+            let ty = crate::numeric::default_type(&substitute(&inst.ty, &self.generic_vars));
+            let Some(object) = crate::dyn_trait::boxed_object(&ty) else {
+                continue;
+            };
+            let Some(actual) = args
+                .first()
+                .and_then(|a| body.values.get(&a.value))
+                .map(|t| crate::numeric::default_type(&substitute(t, &self.generic_vars)))
+                .filter(|t| !crate::dyn_trait::is_object(t))
+            else {
+                continue;
+            };
+            let Some(vtable) = self.world.dyn_objects.vtable(object, &actual) else {
+                out.push(VTABLE_SITE);
+                continue;
+            };
+            out.push(VTABLE_SITE | vtable.methods.len() as u64);
+            for (name, vars) in &vtable.methods {
+                let word = (|| {
+                    let f = concrete(self.world, name, vars).ok()?;
+                    if specialized_function(self.world, &f) {
+                        return None;
+                    }
+                    let id = self.ids.get(&instance_key(name, vars))?;
+                    let receiver = f.params.first()?;
+                    let by_value = !(Layout::of(self.world, &receiver.ty).ok()?.aggregate()
+                        || receiver.pass == Pass::Inout);
+                    Some(u64::from(id.as_u32()) | if by_value { SLOT_BY_VALUE } else { 0 })
+                })();
+                out.push(word.unwrap_or(NO_CALLEE));
+            }
+        }
+        out
+    }
+
     /// The address of `vtable`'s data object, emitted once per compilation
     /// (layout in [`crate::dyn_trait`]).
     fn dyn_vtable(&mut self, vtable: &VTable) -> Result<ir::Value, String> {

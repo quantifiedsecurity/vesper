@@ -29,9 +29,9 @@ use @vesper/check-data::input::{Reader, read_ctx};
 use @vesper/check-layout::{L_PRODUCT, L_SCALAR, Layouts, layout_of, layouts_new};
 use @vesper/place-ir::{FnRow, Program, read_program_sized};
 use @vesper/place-ir::codes::{Op};
-use @vesper/codegen-calls::data::{Calls, ParamInfo, read_calls};
+use @vesper/codegen-calls::data::{Calls, ParamInfo, VarsRow, read_calls};
 use @vesper/codegen-calls::instances::{
-    Conc, Found, IVars, Syms, capability_only, concrete, contains_function, discover_roots,
+    Conc, boxed_object, is_object, vtable, Found, IVars, Syms, capability_only, concrete, contains_function, discover_roots,
     fail_only, function_value_instance, instance_key, is_root, ivars_new, program_facts,
     specialized, syms_new
 };
@@ -807,7 +807,38 @@ fn graph_calls(
             inst.a
         ));
     }
-    let ok = o.try_set(at, n | wrapping_shl_u64(nested.len(), NESTED_CALLS_SHIFT));
+    let vtables_from = o.len();
+    // Then the slot callees of the vtables its `Box::new`s of a `dyn` build
+    // (#3987), in instruction order.
+    for bi in f.b0..add(f.b0, f.bc) {
+        let block = p.block(bi);
+        for ii in block.i0..add(block.i0, block.ic) {
+            let inst = p.inst(ii);
+            if inst.op == Op::Fip {
+                vtable_slots(
+                    inout ls,
+                    inout t,
+                    inout names,
+                    in wd,
+                    in d,
+                    k,
+                    in p,
+                    in task,
+                    f,
+                    in vars,
+                    inst.a,
+                    inst.ty,
+                    inout o
+                );
+            }
+        }
+    }
+    let vtable_words = wrapping_sub(o.len(), vtables_from);
+    let ok = o.try_set(
+        at,
+        n | wrapping_shl_u64(nested.len(), NESTED_CALLS_SHIFT)
+            | wrapping_shl_u64(vtable_words, VTABLE_WORDS_SHIFT)
+    );
 }
 
 // The nested call instructions `nested` lists for function `fi`.
@@ -984,4 +1015,142 @@ pub fn call_words_nested_bytes(in bytes: Slice[u8], in nested: Slice[u64]) -> Ch
         }
     }
     o
+}
+
+// `codegen_swap::body::VTABLE_WORDS_SHIFT`, `VTABLE_SITE` and
+// `SLOT_BY_VALUE` (#3987): the count word's vtable word count sits above
+// the nested count; a site's header word holds its slot count below the
+// site flag; a slot whose `self` is a by-value scalar carries the flag.
+const VTABLE_WORDS_SHIFT: u32 = 48;
+const VTABLE_SITE: u64 = 1152921504606846976;
+const SLOT_BY_VALUE: u64 = 1099511627776;
+// The pool label of `Box::new`'s `Op::Fip` (`fip::BOX_NEW`).
+const BOX_NEW_LABEL: Str = "BoxNew";
+
+// `Codegen::dyn_box_slot_words` of src/dyn_trait/native.rs: for a
+// `Box::new` typed `Box[dyn T]` at instruction operands `a`, a site word
+// holding the vtable's slot count, then each slot's function id (flagged
+// when its `self` is a by-value scalar) or `NO_CALLEE`. An instruction that
+// is not such a `Box::new` adds nothing.
+fn vtable_slots(
+    inout ls: Layouts,
+    inout t: Types,
+    inout names: Names,
+    in wd: World,
+    in d: Calls,
+    k: Syms,
+    in p: Program,
+    in task: Task,
+    f: FnRow,
+    in vars: IVars,
+    a: u64,
+    ty: u32,
+    inout o: ChunkSeq[u64]
+) {
+    let pool = p.pool_row(p.op(a));
+    if !names.spells(pool.label, in BOX_NEW_LABEL.as_bytes()) || p.op(inc(a)) != 1 {
+        return;
+    }
+    let subst = vars.vars();
+    let substituted = substitute(inout t, ty, in subst);
+    let boxed = default_type(inout t, substituted);
+    let object = boxed_object(in t, k, boxed);
+    if object == NONE32 {
+        return;
+    }
+    let actual = match header_value_type(in p, f, p.op(add(add(a, CALL_ARGS_AT), 1))) {
+        Option::Some(v) => {
+            let substituted = substitute(inout t, v, in subst);
+            default_type(inout t, substituted)
+        },
+        Option::None => return,
+    };
+    if is_object(in t, k, actual) {
+        return;
+    }
+    let row_index = vtable(inout t, in d, object, actual);
+    if row_index == NONE32 {
+        o.push(VTABLE_SITE);
+        return;
+    }
+    let row = d.vtable_row(w(row_index));
+    o.push(VTABLE_SITE | w(row.method_count));
+    for i in 0..w(row.method_count) {
+        o.push(vtable_slot(
+            inout ls,
+            inout t,
+            inout names,
+            in wd,
+            in d,
+            k,
+            in task,
+            d.method(add(w(row.method_start), i))
+        ));
+    }
+}
+
+// One slot of a vtable: the method instance's function id, flagged when its
+// `self` is a by-value scalar (`dyn_slot_entry`), or `NO_CALLEE`.
+fn vtable_slot(
+    inout ls: Layouts,
+    inout t: Types,
+    inout names: Names,
+    in wd: World,
+    in d: Calls,
+    k: Syms,
+    in task: Task,
+    method: VarsRow
+) -> u64 {
+    let mut inst = ivars_new();
+    for j in 0..w(method.pair_count) {
+        inst.insert(
+            in names,
+            d.pair_key(add(w(method.pair_start), j)),
+            d.pair_ty(add(w(method.pair_start), j))
+        );
+    }
+    let f = concrete(inout t, inout names, in d, method.name, in inst);
+    if specialized(inout t, in names, in wd, k, in f) {
+        return NO_CALLEE;
+    }
+    let key = instance_key(inout names, in t, method.name, in inst);
+    let i = task.instance(key);
+    if i == NO_CALLEE || f.params.len() == 0 {
+        return NO_CALLEE;
+    }
+    let receiver = f.param(0);
+    let by_value = !(aggregate_type(inout ls, inout t, inout names, in wd, receiver.ty)
+        || widen_u64(receiver.pass) == PASS_INOUT);
+    if by_value {
+        task.id(i) | SLOT_BY_VALUE
+    } else {
+        task.id(i)
+    }
+}
+
+// The type of value `id` in the values table of graph `f`'s header
+// (place-ir `header`: parameters, result, effects, bounds, captures, then
+// the values as (id, type) pairs).
+fn header_value_type(in p: Program, f: FnRow, id: u64) -> Option[u32] {
+    let mut i = f.ha;
+    let np = p.op(i);
+    i = inc(i);
+    for j in 0..np {
+        let nproj = p.op(add(i, HEADER_PARAM_PROJECTIONS));
+        i = add(add(i, HEADER_PARAM_FIXED), nproj);
+    }
+    i = add(i, HEADER_RESULT_WORDS);
+    let nb = p.op(i);
+    i = add(inc(i), wrapping_mul(nb, HEADER_PAIR_WORDS));
+    let nc = p.op(i);
+    i = add(inc(i), nc);
+    let nv = p.op(i);
+    i = inc(i);
+    for j in 0..nv {
+        if p.op(i) == id {
+            return Option::Some(n32(p.op(inc(i))));
+        }
+        i = add(i, HEADER_PAIR_WORDS);
+    }
+    Option::None
 }

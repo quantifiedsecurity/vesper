@@ -4745,8 +4745,16 @@ impl<M: Module> Codegen<'_, '_, M> {
                 _ => None,
             })
             .collect::<Vec<_>>();
-        args.push(own as u64 | (nested as u64) << crate::codegen_swap::body::NESTED_CALLS_SHIFT);
+        // Then the slot callees of each vtable a `Box::new` typed
+        // `Box[dyn T]` builds (#3987), which no hook reads yet.
+        let vtables = self.dyn_box_slot_words(body);
+        args.push(
+            own as u64
+                | (nested as u64) << crate::codegen_swap::body::NESTED_CALLS_SHIFT
+                | (vtables.len() as u64) << crate::codegen_swap::body::VTABLE_WORDS_SHIFT,
+        );
         args.extend(calls);
+        args.extend(vtables);
         // The result pointer, and the values `aggregates::plan` builds in it
         // (by their index in the graph's values), around the graph's split
         // locals (#2924), which the hook's planner splits alike. The planner
