@@ -282,3 +282,47 @@ fn declined_and_errors() {
     assert!(d.is_clean() && d.worlds == 1, "{}", d.summary());
     assert!(DECLINED.load(Ordering::Relaxed) > before);
 }
+
+/// ABBA for the `aggregate` swap: native codegen of corpus worlds in Rust
+/// against the `@vesper/codegen-base` `aggregate` hook.
+#[test]
+#[ignore = "timing; CHECK_HARNESS_SPEED=1"]
+fn aggregate_cost() {
+    if !check_harness::speed() {
+        return;
+    }
+    big_stack(|| {
+        let hooks = pilot();
+        let all_worlds: Vec<&vesper::check::World> = check_harness::corpus()
+            .iter()
+            .filter(|c| c.world.functions.contains_key("main"))
+            .step_by(step() * 4)
+            .map(|c| &c.world)
+            .collect();
+        if let Some(first) = all_worlds.first() {
+            codegen_swap::with_hooks(hooks, || {
+                let _ = build(first, "main", true);
+            });
+        }
+        eprintln!("aggregate_cost: {} worlds", all_worlds.len());
+        check_harness::abba(
+            "codegen-aggregate",
+            &mut || {
+                check_harness::time(|| {
+                    for w in &all_worlds {
+                        let _ = std::hint::black_box(build(w, "main", true));
+                    }
+                })
+            },
+            &mut || {
+                check_harness::time(|| {
+                    codegen_swap::with_hooks(hooks, || {
+                        for w in &all_worlds {
+                            let _ = std::hint::black_box(build(w, "main", true));
+                        }
+                    });
+                })
+            },
+        );
+    });
+}
