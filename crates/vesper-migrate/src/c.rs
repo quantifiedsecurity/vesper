@@ -1097,6 +1097,76 @@ impl Ctx {
     }
 }
 
+#[cfg(feature = "vesper-port")]
+fn wire_type(t: &CType) -> Result<WireType, (RefusalReason, String)> {
+    let (kind, is_byte_elem, has_len, len_fits_usize) = match t {
+        CType::Scalar(_) => (0u8, false, false, false),
+        CType::CBool => (1, false, false, false),
+        CType::Struct(_) => (2, false, false, false),
+        CType::Array { elem, len, .. } => (
+            3,
+            matches!(**elem, CType::Scalar(Scalar::U8 | Scalar::I8)),
+            len.is_some(),
+            len.is_some_and(|n| usize::try_from(n).is_ok()),
+        ),
+        CType::Enum(_) => (4, false, false, false),
+        CType::Pointer { .. } => (5, false, false, false),
+        CType::Void => (6, false, false, false),
+        CType::Refused(_, _) => (7, false, false, false),
+    };
+    match crate::binding::migrate_c_classify_wire_type(kind, is_byte_elem, has_len, len_fits_usize)
+    {
+        0 => {
+            let CType::Scalar(s) = t else {
+                unreachable!("class 0 requires CType::Scalar");
+            };
+            let bits = u16::from(s.bits());
+            Ok(if s.signed() {
+                WireType::Integer(Integer::signed(bits, Endian::Native))
+            } else {
+                WireType::Integer(Integer::unsigned(bits, Endian::Native))
+            })
+        }
+        1 => Ok(WireType::Bool),
+        2 => {
+            let CType::Struct(n) = t else {
+                unreachable!("class 2 requires CType::Struct");
+            };
+            Ok(WireType::Struct(n.clone()))
+        }
+        3 => {
+            let CType::Array { len: Some(n), .. } = t else {
+                unreachable!("class 3 requires sized CType::Array");
+            };
+            Ok(WireType::ByteArray(
+                usize::try_from(*n).expect("len_fits_usize checked"),
+            ))
+        }
+        4 => Err((RefusalReason::WireLayout, "array too large".to_string())),
+        5 => Err((
+            RefusalReason::WireLayout,
+            "only fixed-length byte arrays have wire layouts".into(),
+        )),
+        6 => Err((
+            RefusalReason::ImplementationDefinedCarrier,
+            "C enum field has an implementation-defined size".into(),
+        )),
+        7 => Err((
+            RefusalReason::Aggregate,
+            "pointer fields have no wire layout".into(),
+        )),
+        8 => Err((RefusalReason::UnsupportedType, "void field".into())),
+        9 => {
+            let CType::Refused(r, d) = t else {
+                unreachable!("class 9 requires CType::Refused");
+            };
+            Err((*r, d.clone()))
+        }
+        other => unreachable!("unexpected migrate_c_classify_wire_type class: {other}"),
+    }
+}
+
+#[cfg(not(feature = "vesper-port"))]
 fn wire_type(t: &CType) -> Result<WireType, (RefusalReason, String)> {
     Ok(match t {
         CType::Scalar(s) => {
