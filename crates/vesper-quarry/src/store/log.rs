@@ -112,35 +112,71 @@ impl StoreRecord {
         }
     }
     pub(crate) fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::new();
+        const ENC_DIFF_HDR_BYTES: usize = 19;
+        const ENC_COMMIT_BYTES: usize = 17;
+        const ENC_RANGE_HDR_BYTES: usize = 4;
+        const ENC_RANGE_WORDS: usize = 2;
+
         match self {
             Self::PageImage { page, bytes } => {
-                out.push(TAG_PAGE_IMAGE as u8);
-                out.extend_from_slice(&page.to_le_bytes());
-                out.extend_from_slice(bytes);
+                let meta = [TAG_PAGE_IMAGE, *page, 0, 0];
+                let mut out = vec![0u8; IMAGE_BYTES_AT + bytes.len()];
+                crate::port::binding::store_log_record_encode(&meta, &[], bytes, &mut out);
+                out
             }
             Self::PageDiff {
                 page,
                 prev_lsn,
                 ranges,
             } => {
-                out.push(TAG_PAGE_DIFF as u8);
-                out.extend_from_slice(&page.to_le_bytes());
-                out.extend_from_slice(&prev_lsn.to_le_bytes());
-                out.extend_from_slice(&(ranges.len() as u16).to_le_bytes());
-                for (offset, bytes) in ranges {
-                    out.extend_from_slice(&offset.to_le_bytes());
-                    out.extend_from_slice(&(bytes.len() as u16).to_le_bytes());
-                    out.extend_from_slice(bytes);
+                let meta = [TAG_PAGE_DIFF, *page, *prev_lsn, ranges.len() as u64];
+                let mut data_len = 0usize;
+                for (_, bytes) in ranges {
+                    data_len += bytes.len();
                 }
+                let total_len = ENC_DIFF_HDR_BYTES + ranges.len() * ENC_RANGE_HDR_BYTES + data_len;
+                let mut out = vec![0u8; total_len];
+                let mut stack_meta = [0u64; DEC_STACK_RANGES * ENC_RANGE_WORDS];
+                let mut heap_meta = Vec::new();
+                let ranges_meta: &mut [u64] = if ranges.len() <= DEC_STACK_RANGES {
+                    &mut stack_meta[..ranges.len() * ENC_RANGE_WORDS]
+                } else {
+                    heap_meta.resize(ranges.len() * ENC_RANGE_WORDS, 0);
+                    &mut heap_meta
+                };
+                for (i, (offset, bytes)) in ranges.iter().enumerate() {
+                    let base = i * ENC_RANGE_WORDS;
+                    ranges_meta[base] = *offset as u64;
+                    ranges_meta[base + 1] = bytes.len() as u64;
+                }
+                if ranges.len() == 1 {
+                    crate::port::binding::store_log_record_encode(
+                        &meta,
+                        ranges_meta,
+                        &ranges[0].1,
+                        &mut out,
+                    );
+                } else {
+                    let mut data = Vec::with_capacity(data_len);
+                    for (_, bytes) in ranges {
+                        data.extend_from_slice(bytes);
+                    }
+                    crate::port::binding::store_log_record_encode(
+                        &meta,
+                        ranges_meta,
+                        &data,
+                        &mut out,
+                    );
+                }
+                out
             }
             Self::Commit { txn, ts } => {
-                out.push(TAG_COMMIT as u8);
-                out.extend_from_slice(&txn.to_le_bytes());
-                out.extend_from_slice(&ts.to_le_bytes());
+                let meta = [TAG_COMMIT, *txn, *ts, 0];
+                let mut out = vec![0u8; ENC_COMMIT_BYTES];
+                crate::port::binding::store_log_record_encode(&meta, &[], &[], &mut out);
+                out
             }
         }
-        out
     }
     /// Strict decode: unknown tags, bad lengths, overlapping or out-of-page
     /// ranges and trailing bytes are `Corrupt`.
@@ -776,6 +812,114 @@ mod header_differential {
         assert!(
             ci_hi <= FLIP_LIMIT,
             "ABBA 95% upper bound {ci_hi:.3}x exceeds {FLIP_LIMIT:.2}x"
+        );
+    }
+
+    fn record_encode_reference(rec: &StoreRecord) -> Vec<u8> {
+        let mut out = Vec::new();
+        match rec {
+            StoreRecord::PageImage { page, bytes } => {
+                out.push(TAG_PAGE_IMAGE as u8);
+                out.extend_from_slice(&page.to_le_bytes());
+                out.extend_from_slice(bytes);
+            }
+            StoreRecord::PageDiff {
+                page,
+                prev_lsn,
+                ranges,
+            } => {
+                out.push(TAG_PAGE_DIFF as u8);
+                out.extend_from_slice(&page.to_le_bytes());
+                out.extend_from_slice(&prev_lsn.to_le_bytes());
+                out.extend_from_slice(&(ranges.len() as u16).to_le_bytes());
+                for (offset, bytes) in ranges {
+                    out.extend_from_slice(&offset.to_le_bytes());
+                    out.extend_from_slice(&(bytes.len() as u16).to_le_bytes());
+                    out.extend_from_slice(bytes);
+                }
+            }
+            StoreRecord::Commit { txn, ts } => {
+                out.push(TAG_COMMIT as u8);
+                out.extend_from_slice(&txn.to_le_bytes());
+                out.extend_from_slice(&ts.to_le_bytes());
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn store_log_record_encode_matches_reference() {
+        let page_bytes: Vec<u8> = (0..PAGE_SIZE).map(|i| (i * 37) as u8).collect();
+        let records = [
+            StoreRecord::PageImage {
+                page: 42,
+                bytes: page_bytes,
+            },
+            StoreRecord::PageDiff {
+                page: 7,
+                prev_lsn: 999,
+                ranges: vec![(0, vec![1, 2, 3]), (128, vec![0xaa; 17]), (4096, vec![9])],
+            },
+            StoreRecord::PageDiff {
+                page: 8,
+                prev_lsn: 1000,
+                ranges: vec![(64, vec![0x55; 32])],
+            },
+            StoreRecord::Commit { txn: 123, ts: 456 },
+        ];
+        for (i, rec) in records.iter().enumerate() {
+            assert_eq!(rec.encode(), record_encode_reference(rec), "case {i}");
+        }
+    }
+
+    #[test]
+    #[ignore = "ABBA benchmark; run in release with --ignored --nocapture"]
+    fn abba_store_log_record_encode() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        const ABBA_EPOCHS: usize = 30;
+        const ABBA_WARMUP: usize = 2;
+        const ABBA_ITERS: usize = 2000;
+
+        let rec = StoreRecord::PageImage {
+            page: 42,
+            bytes: vec![0xab; PAGE_SIZE],
+        };
+        let mut ratios = Vec::with_capacity(ABBA_EPOCHS);
+        for epoch in 0..(ABBA_WARMUP + ABBA_EPOCHS) {
+            let t0 = Instant::now();
+            for _ in 0..ABBA_ITERS {
+                black_box(record_encode_reference(black_box(&rec)));
+            }
+            let r1 = t0.elapsed().as_nanos();
+
+            let t1 = Instant::now();
+            for _ in 0..ABBA_ITERS {
+                black_box(black_box(&rec).encode());
+            }
+            let p1 = t1.elapsed().as_nanos();
+
+            let t2 = Instant::now();
+            for _ in 0..ABBA_ITERS {
+                black_box(black_box(&rec).encode());
+            }
+            let p2 = t2.elapsed().as_nanos();
+
+            let t3 = Instant::now();
+            for _ in 0..ABBA_ITERS {
+                black_box(record_encode_reference(black_box(&rec)));
+            }
+            let r2 = t3.elapsed().as_nanos();
+
+            if epoch >= ABBA_WARMUP {
+                ratios.push((p1 + p2) as f64 / (r1 + r2) as f64);
+            }
+        }
+        ratios.sort_by(f64::total_cmp);
+        println!(
+            "ABBA store_log_record_encode: median {:.3}x",
+            ratios[ratios.len() / 2]
         );
     }
 }

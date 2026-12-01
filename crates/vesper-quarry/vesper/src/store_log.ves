@@ -247,3 +247,83 @@ pub fn header_decode(in h: Slice[u8], inout out_fields: Slice[u64]) -> u64 {
     s64(inout out_fields, LOG_FIELD_REGION_KIB, kib);
     1
 }
+
+const TAG_PAGE_IMAGE: u64 = 1;
+const TAG_PAGE_DIFF: u64 = 2;
+const TAG_COMMIT: u64 = 3;
+const REC_HDR_TAG: u64 = 0;
+const REC_HDR_PAGE_OR_TXN: u64 = 1;
+const REC_HDR_PREV_OR_TS: u64 = 2;
+const REC_HDR_RANGE_COUNT: u64 = 3;
+const REC_IMG_HDR_BYTES: u64 = 9;
+const REC_DIFF_HDR_BYTES: u64 = 19;
+const REC_RANGE_HDR_BYTES: u64 = 4;
+const REC_RANGE_WORDS: u64 = 2;
+const REC_U64_BYTES: u64 = 8;
+const REC_U16_BYTES: u64 = 2;
+
+fn wr16(inout b: Slice[u8], at: u64, v: u64) {
+    b.try_set(at, wrapping_u8(v & LOG_BYTE_MASK));
+    b.try_set(wrapping_add(at, 1), wrapping_u8((v >> LOG_SHIFT_8) & LOG_BYTE_MASK));
+}
+
+fn copy_bytes(inout dst: Slice[u8], dst_off: u64, in src: Slice[u8], src_off: u64, len: u64) {
+    let mut i: u64 = 0;
+    loop {
+        if wrapping_add(i, REC_U64_BYTES) > len {
+            break;
+        }
+        let w = rd64(in src, wrapping_add(src_off, i));
+        let _ = dst.try_write_u64_le(wrapping_add(dst_off, i), w);
+        i = wrapping_add(i, REC_U64_BYTES);
+    }
+    loop {
+        if i >= len {
+            break;
+        }
+        dst.try_set(wrapping_add(dst_off, i), gb(in src, wrapping_add(src_off, i)));
+        i = wrapping_add(i, 1);
+    }
+}
+
+pub fn record_encode(
+    in meta: Slice[u64],
+    in ranges_meta: Slice[u64],
+    in data: Slice[u8],
+    inout r#out: Slice[u8]
+) {
+    let tag = g64(in meta, REC_HDR_TAG);
+    r#out.try_set(0, wrapping_u8(tag & LOG_BYTE_MASK));
+    let _ = r#out.try_write_u64_le(1, g64(in meta, REC_HDR_PAGE_OR_TXN));
+    if tag == TAG_PAGE_IMAGE {
+        copy_bytes(inout r#out, REC_IMG_HDR_BYTES, in data, 0, data.len());
+        return;
+    }
+    let _ = r#out
+        .try_write_u64_le(wrapping_add(1, REC_U64_BYTES), g64(in meta, REC_HDR_PREV_OR_TS));
+    if tag == TAG_COMMIT {
+        return;
+    }
+    if tag == TAG_PAGE_DIFF {
+        let count = g64(in meta, REC_HDR_RANGE_COUNT);
+        wr16(inout r#out, wrapping_sub(REC_DIFF_HDR_BYTES, REC_U16_BYTES), count);
+        let mut out_at: u64 = REC_DIFF_HDR_BYTES;
+        let mut data_at: u64 = 0;
+        let mut i: u64 = 0;
+        loop {
+            if i >= count {
+                break;
+            }
+            let base = wrapping_mul(i, REC_RANGE_WORDS);
+            let off = g64(in ranges_meta, base);
+            let rlen = g64(in ranges_meta, wrapping_add(base, 1));
+            wr16(inout r#out, out_at, off);
+            wr16(inout r#out, wrapping_add(out_at, REC_U16_BYTES), rlen);
+            out_at = wrapping_add(out_at, REC_RANGE_HDR_BYTES);
+            copy_bytes(inout r#out, out_at, in data, data_at, rlen);
+            out_at = wrapping_add(out_at, rlen);
+            data_at = wrapping_add(data_at, rlen);
+            i = wrapping_add(i, 1);
+        }
+    }
+}
