@@ -1400,11 +1400,22 @@ fn check_wasm_execution(
 ///   (loops, wide integers; tests/self_host_wasm_backend.rs runs them) and
 ///   the optimizer's accepted equal-cost ties. Selected components also check
 ///   execution against the Rust evaluator.
+///
+/// `VESPER_WASM_RUST_REFERENCE_ONLY=1` skips the legacy hybrid comparison.
+/// The standalone compiler comparisons, evaluator checks and fallback
+/// assertions still run.
 #[test]
 fn wasm_build_matches_the_rust_pass() {
     let root = repository();
     let default = default_compiler();
     let hybrid = hybrid();
+    assert_ne!(
+        default.canonicalize().unwrap(),
+        hybrid.canonicalize().unwrap(),
+        "the standalone Wasm reference must use the default compiler"
+    );
+    let rust_reference_only =
+        std::env::var("VESPER_WASM_RUST_REFERENCE_ONLY").as_deref() == Ok("1");
     let stride: usize = std::env::var("VESPER_WASM_STRIDE")
         .ok()
         .and_then(|s| s.parse().ok())
@@ -1501,6 +1512,8 @@ fn wasm_build_matches_the_rust_pass() {
     let (mut runs, mut built, mut in_vesper, mut extensions, mut ties) = (0, 0, 0, 0, 0);
     let mut evaluator_runs = 0;
     let (mut rust_time, mut vesper_time) = (Duration::ZERO, Duration::ZERO);
+    let mut strict_rust_runs = 0;
+    let (mut strict_rust_time, mut strict_vesper_time) = (Duration::ZERO, Duration::ZERO);
     let mut mismatches = vec![];
     for (i, input) in files.iter().enumerate() {
         let relative = input
@@ -1511,34 +1524,36 @@ fn wasm_build_matches_the_rust_pass() {
         for no_opt in [false, true] {
             runs += 1;
             let tag = format!("{relative}{}", if no_opt { " --no-opt" } else { "" });
-            let d = wasm_run(&default, &scratch, "d.wasm", input, no_opt, &[]);
-            // ABBA: alternate which hybrid run goes first.
-            let rust_pass = |name| {
-                wasm_run(
-                    &hybrid,
-                    &scratch,
-                    name,
-                    input,
-                    no_opt,
-                    &[("VESPER_HYBRID_DRIVER_WASM", "0")],
-                )
+            let standalone = || wasm_run(&default, &scratch, "d.wasm", input, no_opt, &[]);
+            let rust_pass = || {
+                (!rust_reference_only).then(|| {
+                    wasm_run(
+                        &hybrid,
+                        &scratch,
+                        "r.wasm",
+                        input,
+                        no_opt,
+                        &[("VESPER_HYBRID_DRIVER_WASM", "0")],
+                    )
+                })
             };
-            let driver = |name| {
+            let driver = || {
                 wasm_run(
                     &hybrid,
                     &scratch,
-                    name,
+                    "v.wasm",
                     input,
                     no_opt,
                     &[("VESPER_HYBRID_STATS", "1")],
                 )
             };
-            let (r, v) = if (i + usize::from(no_opt)) % 2 == 0 {
-                let r = rust_pass("r.wasm");
-                (r, driver("v.wasm"))
+            // Reverse the order so the Vesper driver alternates between
+            // running before and after each reference.
+            let (d, v, r) = if (i + usize::from(no_opt)) % 2 == 0 {
+                (standalone(), driver(), rust_pass())
             } else {
-                let v = driver("v.wasm");
-                (rust_pass("r.wasm"), v)
+                let (r, v, d) = (rust_pass(), driver(), standalone());
+                (d, v, r)
             };
             if input.starts_with(&root)
                 || v.output.status.success()
@@ -1562,8 +1577,6 @@ fn wasm_build_matches_the_rust_pass() {
                     "{tag}: Wasm driver used the Rust fallback: {stats}"
                 );
             }
-            rust_time += r.time;
-            vesper_time += v.time;
             let (n, stderr) = stat(&v.output.stderr, WASM_STATS_PREFIX, WASM_STATS_COMPONENTS);
             in_vesper += n;
             built += u64::from(v.written.is_some());
@@ -1571,20 +1584,24 @@ fn wasm_build_matches_the_rust_pass() {
                 output: Output { stderr, ..v.output },
                 ..v
             };
-            let diff = wasm_diff(&r, &v);
-            if !diff.is_empty() {
-                mismatches.push(format!(
-                    "{tag}: driver vs Rust pass: {} (Rust pass {:?}, driver {:?})",
-                    diff.join(", "),
-                    String::from_utf8_lossy(&r.output.stderr),
-                    String::from_utf8_lossy(&v.output.stderr),
-                ));
+            if let Some(r) = r {
+                rust_time += r.time;
+                vesper_time += v.time;
+                let diff = wasm_diff(&r, &v);
+                if !diff.is_empty() {
+                    mismatches.push(format!(
+                        "{tag}: driver vs Rust pass: {} (Rust pass {:?}, driver {:?})",
+                        diff.join(", "),
+                        String::from_utf8_lossy(&r.output.stderr),
+                        String::from_utf8_lossy(&v.output.stderr),
+                    ));
+                }
             }
             let diff = wasm_diff(&d, &v);
-            if let Some(&(_, fault)) = WASM_REGION_EVALUATOR_CASES
+            let region = WASM_REGION_EVALUATOR_CASES
                 .iter()
-                .find(|&&(path, _)| path == relative)
-            {
+                .find(|&&(path, _)| path == relative);
+            if let Some(&(_, fault)) = region {
                 check_wasm_execution(&default, input, &v, fault, &tag);
                 evaluator_runs += 1;
                 if diff == ["component bytes"] {
@@ -1601,6 +1618,15 @@ fn wasm_build_matches_the_rust_pass() {
                 evaluator_runs += 1;
             }
             if diff.is_empty() {
+                if input.starts_with(&root)
+                    && region.is_none()
+                    && d.output.status.success()
+                    && d.written.is_some()
+                {
+                    strict_rust_runs += 1;
+                    strict_rust_time += d.time;
+                    strict_vesper_time += v.time;
+                }
                 continue;
             }
             let d_err = String::from_utf8_lossy(&d.output.stderr);
@@ -1631,16 +1657,32 @@ fn wasm_build_matches_the_rust_pass() {
         }
     }
     let _ = std::fs::remove_dir_all(&scratch);
+    let legacy_timing = if rust_time.is_zero() {
+        String::new()
+    } else {
+        format!(
+            "Rust pass {:.2} s, Vesper driver {:.2} s ({:.3}x); ",
+            rust_time.as_secs_f64(),
+            vesper_time.as_secs_f64(),
+            vesper_time.as_secs_f64() / rust_time.as_secs_f64(),
+        )
+    };
     eprintln!(
         "wasm build differential: {} programs, {runs} runs, {built} components, {in_vesper} built in the Vesper driver; \
          vs default: {extensions} port extensions, {ties} optimizer ties, {evaluator_runs} executions checked against the evaluator; \
-         Rust pass {:.2} s, Vesper driver {:.2} s ({:.3}x); {} differ",
+         {legacy_timing}{} differ",
         files.len(),
-        rust_time.as_secs_f64(),
-        vesper_time.as_secs_f64(),
-        vesper_time.as_secs_f64() / rust_time.as_secs_f64(),
         mismatches.len()
     );
+    if !strict_rust_time.is_zero() {
+        eprintln!(
+            "wasm standalone Rust reference: {strict_rust_runs} byte-identical successful corpus runs; \
+             Rust {:.2} s, Vesper {:.2} s ({:.3}x)",
+            strict_rust_time.as_secs_f64(),
+            strict_vesper_time.as_secs_f64(),
+            strict_vesper_time.as_secs_f64() / strict_rust_time.as_secs_f64(),
+        );
+    }
     assert!(
         mismatches.is_empty(),
         "the Vesper wasm build differs on {} runs:\n{}",
@@ -1648,6 +1690,12 @@ fn wasm_build_matches_the_rust_pass() {
         mismatches.join("\n")
     );
     assert!(in_vesper > 0, "no wasm build ran in the Vesper driver");
+    if rust_reference_only {
+        assert!(
+            strict_rust_runs > 0,
+            "the standalone Rust reference matched no successful corpus build"
+        );
+    }
 }
 
 /// One `vesper build --target bpf` run in `scratch`: `-o <scratch>/<name>`
