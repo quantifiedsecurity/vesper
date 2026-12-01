@@ -2329,14 +2329,36 @@ pub fn analyze_header(
                 // a declaration specifier and applies to the typedef's pointer.
                 let mut spec_null = Nullability::Unspecified;
                 for s in &p.node.specifiers {
-                    match &s.node {
-                        DeclarationSpecifier::TypeSpecifier(t) => pt.push(&t.node),
+                    let is_type_spec = matches!(&s.node, DeclarationSpecifier::TypeSpecifier(_));
+                    let qual_kind = match &s.node {
                         DeclarationSpecifier::TypeQualifier(q) => match q.node {
-                            TypeQualifier::Const => pc = true,
-                            TypeQualifier::Nonnull => spec_null = Nullability::Nonnull,
-                            TypeQualifier::Nullable => spec_null = Nullability::Nullable,
-                            _ => {}
+                            TypeQualifier::Const => 1u8,
+                            TypeQualifier::Nonnull => 2,
+                            TypeQualifier::Nullable => 3,
+                            _ => 0,
                         },
+                        _ => 0,
+                    };
+                    #[cfg(feature = "vesper-port")]
+                    let ps_kind =
+                        crate::binding::migrate_c_param_spec_kind(is_type_spec, qual_kind);
+                    #[cfg(not(feature = "vesper-port"))]
+                    let ps_kind = if is_type_spec {
+                        1u8
+                    } else if qual_kind == 1 {
+                        2
+                    } else if qual_kind == 2 {
+                        3
+                    } else if qual_kind == 3 {
+                        4
+                    } else {
+                        0
+                    };
+                    match (ps_kind, &s.node) {
+                        (1, DeclarationSpecifier::TypeSpecifier(t)) => pt.push(&t.node),
+                        (2, _) => pc = true,
+                        (3, _) => spec_null = Nullability::Nonnull,
+                        (4, _) => spec_null = Nullability::Nullable,
                         _ => {}
                     }
                 }
