@@ -935,9 +935,21 @@ impl Ctx {
                     unreachable!("class 6 requires Enum");
                 };
                 let tag = et.node.identifier.as_ref().map(|i| i.node.name.clone());
-                let name = match tag.or_else(|| name_hint.map(str::to_owned)) {
-                    Some(n) => n,
-                    None => {
+                #[cfg(feature = "vesper-port")]
+                let name_src =
+                    crate::binding::migrate_c_tag_name_source(tag.is_some(), name_hint.is_some());
+                #[cfg(not(feature = "vesper-port"))]
+                let name_src = if tag.is_some() {
+                    0u8
+                } else if name_hint.is_some() {
+                    1
+                } else {
+                    2
+                };
+                let name = match name_src {
+                    0 => tag.expect("src 0 requires tag"),
+                    1 => name_hint.expect("src 1 requires name_hint").to_owned(),
+                    _ => {
                         self.anonymous += 1;
                         format!("anon_enum_{}", self.anonymous)
                     }
@@ -1026,9 +1038,21 @@ impl Ctx {
         name_hint: Option<&str>,
     ) -> Result<CType, MigrateError> {
         let tag = st.identifier.as_ref().map(|i| i.node.name.clone());
-        let name = match tag.clone().or_else(|| name_hint.map(str::to_owned)) {
-            Some(n) => n,
-            None => {
+        #[cfg(feature = "vesper-port")]
+        let name_src =
+            crate::binding::migrate_c_tag_name_source(tag.is_some(), name_hint.is_some());
+        #[cfg(not(feature = "vesper-port"))]
+        let name_src = if tag.is_some() {
+            0u8
+        } else if name_hint.is_some() {
+            1
+        } else {
+            2
+        };
+        let name = match name_src {
+            0 => tag.clone().expect("src 0 requires tag"),
+            1 => name_hint.expect("src 1 requires name_hint").to_owned(),
+            _ => {
                 self.anonymous += 1;
                 format!("anon_struct_{}", self.anonymous)
             }

@@ -45,6 +45,7 @@ unsafe extern "C" {
     fn vesper_migrate_migrate_c_spec_qual_kind(is_type_spec: i64, is_const_qual: i64) -> i64;
     fn vesper_migrate_migrate_c_struct_field_check(has_declarator: i64, has_bit_width: i64) -> i64;
     fn vesper_migrate_migrate_c_struct_kind_action(is_union: i64, has_decls: i64) -> i64;
+    fn vesper_migrate_migrate_c_tag_name_source(has_tag: i64, has_hint: i64) -> i64;
     fn vesper_migrate_migrate_c_typedef_hint_ok(is_typedef: i64, decl_count: i64, first_derived_empty: i64, first_is_ident: i64) -> i64;
     fn vesper_migrate_migrate_check_nesting(source: *mut u64, limit: i64) -> i64;
     fn vesper_migrate_migrate_clamp_line_1based(line: i64) -> i64;
@@ -429,6 +430,15 @@ pub fn migrate_c_struct_kind_action(is_union: bool, has_decls: bool) -> u8 {
     // pointer is a live, writable buffer of the size the ABI requires, and
     // every handle passed is owned or borrowed as its mode requires.
     let raw = unsafe { vesper_migrate_migrate_c_struct_kind_action(is_union as i64, has_decls as i64) };
+    raw as u8
+}
+
+/// Calls `migrate_c_tag_name_source` of the Vesper library `migrate` (`vesper_migrate_migrate_c_tag_name_source`).
+pub fn migrate_c_tag_name_source(has_tag: bool, has_hint: bool) -> u8 {
+    // SAFETY: `vesper_migrate_migrate_c_tag_name_source` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_migrate_migrate_c_tag_name_source(has_tag as i64, has_hint as i64) };
     raw as u8
 }
 
