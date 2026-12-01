@@ -1128,14 +1128,13 @@ fn wasm_driver_reports_recursive_and_deep_exports() {
 }
 
 #[test]
-fn wasm_driver_reports_wit_name_collisions() {
-    let scratch =
-        std::env::temp_dir().join(format!("vesper-wit-collisions-{}", std::process::id()));
+fn wasm_driver_reports_wit_refusals() {
+    let scratch = std::env::temp_dir().join(format!("vesper-wit-refusals-{}", std::process::id()));
     std::fs::create_dir_all(&scratch).unwrap();
     let input = scratch.join("main.ves");
     let default = default_compiler();
     let hybrid = hybrid();
-    for (source, message, is_collision) in [
+    for (source, message, is_wit_refusal) in [
         (
             "fn main(foo_bar: u64, foo__bar: u64) -> u64 { wrapping_add(foo_bar, foo__bar) }",
             "encoding: program WIT: param `foo-bar` is defined more than once",
@@ -1143,10 +1142,17 @@ fn wasm_driver_reports_wit_name_collisions() {
         ),
         (
             "enum Example { CaseA, Case_A }
+             enum Empty {}
              struct FooBar { x: u64 }
              struct Foo_Bar { y: u64 }
-             fn main(e: Example, a: FooBar, b: Foo_Bar) -> u64 { wrapping_add(a.x, b.y) }",
+             fn main(e: Example, z: Empty, a: FooBar, b: Foo_Bar) -> u64 { wrapping_add(a.x, b.y) }",
             "encoding: program WIT: name `foo-bar` is defined more than once",
+            true,
+        ),
+        (
+            "enum Empty {}
+             fn main(x: Empty, foo_bar: u64, foo__bar: u64) -> u64 { 42 }",
+            "encoding: program WIT: empty variant",
             true,
         ),
         (
@@ -1179,7 +1185,7 @@ fn wasm_driver_reports_wit_name_collisions() {
             assert!(rust.written.is_none());
             let diagnostic = String::from_utf8_lossy(&rust.output.stderr);
             let detail = diagnostic.strip_prefix("vesper: wasm32-wasip2: ").unwrap();
-            if is_collision {
+            if is_wit_refusal {
                 assert_eq!(detail.trim_end(), message);
             } else {
                 assert!(detail.starts_with(message), "{diagnostic}");
@@ -1192,7 +1198,7 @@ fn wasm_driver_reports_wit_name_collisions() {
                 no_opt,
                 &[("VESPER_HYBRID_STATS", "1")],
             );
-            if is_collision {
+            if is_wit_refusal {
                 let report = String::from_utf8_lossy(&vesper.output.stderr);
                 assert!(
                     report

@@ -191,8 +191,9 @@ pub fn field_at(in wit: Wit, i: u64) -> Field {
     }
 }
 
-pub enum CommandNameCollision {
+pub enum CommandWitRefusal {
     DuplicateType(Def),
+    EmptyCases(Def),
     DuplicateCase(Field),
     DuplicateParameter(Field),
     DuplicateInterfaceName(Func),
@@ -221,27 +222,30 @@ fn duplicate_field(in wit: Wit, start: u64, len: u64) -> Option[Field] {
 // The backend writes canonical kebab-case identifiers and defines each
 // dependency before its users. wit-parser checks the type namespace first,
 // then cases in definition order, then each function's parameters and name.
-pub fn command_name_collision(in wit: Wit) -> Option[CommandNameCollision] {
+pub fn command_wit_refusal(in wit: Wit) -> Option[CommandWitRefusal] {
     let names = wit.text.as_slice();
     for i in 0..wit.defs.len() {
         let def = def_at(in wit, i);
         let first = find_def(in wit, in names, def.name_start, add(def.name_start, def.name_len));
         if first != def.ty {
-            return Option::Some(CommandNameCollision::DuplicateType(def));
+            return Option::Some(CommandWitRefusal::DuplicateType(def));
         }
     }
     for i in 0..wit.defs.len() {
         let def = def_at(in wit, i);
         if def.kind == D_VARIANT || def.kind == D_ENUM {
+            if def.field_count == 0 {
+                return Option::Some(CommandWitRefusal::EmptyCases(def));
+            }
             if let Option::Some(field) = duplicate_field(in wit, def.field_start, def.field_count) {
-                return Option::Some(CommandNameCollision::DuplicateCase(field));
+                return Option::Some(CommandWitRefusal::DuplicateCase(field));
             }
         }
     }
     for i in wit.entry_start..wit.funcs.len() {
         let func = func_at(in wit, i);
         if let Option::Some(field) = duplicate_field(in wit, func.param_start, func.param_count) {
-            return Option::Some(CommandNameCollision::DuplicateParameter(field));
+            return Option::Some(CommandWitRefusal::DuplicateParameter(field));
         }
         let earlier = find_def(
             in wit,
@@ -250,25 +254,33 @@ pub fn command_name_collision(in wit: Wit) -> Option[CommandNameCollision] {
             add(func.name_start, func.name_len)
         );
         if earlier != NONE32 {
-            return Option::Some(CommandNameCollision::DuplicateInterfaceName(func));
+            return Option::Some(CommandWitRefusal::DuplicateInterfaceName(func));
         }
     }
     Option::None
 }
 
-pub fn write_command_name_collision(
+pub fn write_command_wit_refusal(
     in wit: Wit,
-    collision: CommandNameCollision,
+    refusal: CommandWitRefusal,
     inout diagnostic: ChunkSeq[u8]
 ) {
-    let (prefix, start, len, suffix) = match collision {
-        CommandNameCollision::DuplicateType(def) =>
+    let (prefix, start, len, suffix) = match refusal {
+        CommandWitRefusal::DuplicateType(def) =>
             ("name `", def.name_start, def.name_len, "` is defined more than once"),
-        CommandNameCollision::DuplicateCase(field) =>
+        CommandWitRefusal::EmptyCases(def) => {
+            let message = if def.kind == D_VARIANT {
+                "empty variant"
+            } else {
+                "empty enum"
+            };
+            (message, def.name_start, 0, "")
+        },
+        CommandWitRefusal::DuplicateCase(field) =>
             ("duplicate case `", field.name_start, field.name_len, "`"),
-        CommandNameCollision::DuplicateParameter(field) =>
+        CommandWitRefusal::DuplicateParameter(field) =>
             ("param `", field.name_start, field.name_len, "` is defined more than once"),
-        CommandNameCollision::DuplicateInterfaceName(func) =>
+        CommandWitRefusal::DuplicateInterfaceName(func) =>
             ("duplicate name `", func.name_start, func.name_len, "`"),
     };
     let names = wit.text.as_slice();

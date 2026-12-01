@@ -23,8 +23,8 @@ static WASM_DECLINED: AtomicU64 = AtomicU64::new(0);
 /// Components `@vesper/wit-component` wrapped, and left to wit-component.
 static WRAP_CALLS: AtomicU64 = AtomicU64::new(0);
 static WRAP_DECLINED: AtomicU64 = AtomicU64::new(0);
-// D_WIT_NAME_COLLISION in packages/vesper-wit-component/src/lib.ves.
-const WIT_NAME_COLLISION: u64 = 21;
+// D_WIT_COMMAND_REFUSAL in packages/vesper-wit-component/src/lib.ves.
+const WIT_COMMAND_REFUSAL: u64 = 21;
 /// `vesper build --target wasm32-wasip2` runs the Vesper driver encoded for
 /// building in Vesper (#1895), and how many of those fell back to the Rust
 /// pass.
@@ -81,7 +81,7 @@ fn compile_wasm(
                 w, entry, o, core, component, wit, functions, &handlers,
             ))
         }
-        Some(Err(WitNameCollision)) => {
+        Some(Err(WitCommandRefusal)) => {
             // The port generated invalid WIT. Keep the Rust backend's
             // lowering and encoding diagnostic order in the legacy route.
             WRAP_DECLINED.fetch_add(1, Relaxed);
@@ -147,15 +147,15 @@ fn vesper_component(
     component
 }
 
-struct WitNameCollision;
+struct WitCommandRefusal;
 
 /// `@vesper/wit-component`'s component for a core module and its WIT, a
-/// detected collision, or `None` where the port declines for other reasons.
+/// detected WIT refusal, or `None` where the port declines for other reasons.
 fn wrap_component(
     core: &[u8],
     wit: &str,
     world: vesper::wasm_backend::WasmWorld,
-) -> Option<Result<Vec<u8>, WitNameCollision>> {
+) -> Option<Result<Vec<u8>, WitCommandRefusal>> {
     let mut input = Vec::with_capacity(5 + wit.len() + core.len());
     input.push(match world {
         vesper::wasm_backend::WasmWorld::Command => 0,
@@ -165,8 +165,8 @@ fn wrap_component(
     input.extend_from_slice(wit.as_bytes());
     input.extend_from_slice(core);
     let words = wasm_backend_binding::wrap_words(&input);
-    if words.starts_with(&[1, WIT_NAME_COLLISION]) {
-        return Some(Err(WitNameCollision));
+    if words.starts_with(&[1, WIT_COMMAND_REFUSAL]) {
+        return Some(Err(WitCommandRefusal));
     }
     if words.first() != Some(&0) {
         return None;
