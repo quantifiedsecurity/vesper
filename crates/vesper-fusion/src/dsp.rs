@@ -350,15 +350,17 @@ impl DspGraph {
         let r = self.index(root)?;
         let bindings = self.bindings(r);
         let fusion = engine::fuse(RULES, rule_set()?, &bindings, &format!("s{r}"))?;
-        let live = self.reachable(r);
+        let live: Vec<u8> = self.reachable(r).into_iter().map(u8::from).collect();
+        let is_source: Vec<u8> = self
+            .nodes
+            .iter()
+            .map(|n| u8::from(matches!(n, Op::Source(_))))
+            .collect();
         let fused = FusedDsp {
             params: self.params.clone(),
             unfused_cost: fusion.before.cost,
-            unfused_passes: live
-                .iter()
-                .zip(&self.nodes)
-                .filter(|(l, n)| **l && !matches!(n, Op::Source(_)))
-                .count(),
+            unfused_passes: crate::binding::fusion_count_live_non_inputs(&live, &is_source)
+                as usize,
             term: fusion.term,
             source: fusion.source,
             witness: fusion.witness,
