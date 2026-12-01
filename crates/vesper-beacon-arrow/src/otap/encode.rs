@@ -1825,6 +1825,11 @@ pub const EXP_SCALE_RANGE: std::ops::RangeInclusive<i32> = -10..=20;
 /// Buckets per side of one exported exponential histogram point.
 pub const MAX_EXP_BUCKETS: usize = 16_384;
 
+const EXP_SIDE_OK: u64 = 0;
+const EXP_SIDE_TOO_MANY: u64 = 1;
+const EXP_SIDE_OFFSET_OVERFLOW: u64 = 2;
+const EXP_SIDE_COUNT_OVERFLOW: u64 = 3;
+
 fn check_exp_point(p: &ExpHistogramPoint) -> Result<(), EncodeError> {
     let bad = |what| Err(EncodeError::InvalidPoint(what));
     if !EXP_SCALE_RANGE.contains(&p.scale) {
@@ -1832,21 +1837,18 @@ fn check_exp_point(p: &ExpHistogramPoint) -> Result<(), EncodeError> {
     }
     let mut total = p.zero_count;
     for side in [&p.positive, &p.negative] {
-        if side.counts.len() > MAX_EXP_BUCKETS {
-            return bad("bucket_counts");
-        }
-        if i32::try_from(side.counts.len())
-            .ok()
-            .and_then(|l| side.offset.checked_add(l))
-            .is_none()
-        {
-            return bad("offset");
-        }
-        for c in &side.counts {
-            total = match total.checked_add(*c) {
-                Some(t) => t,
-                None => return bad("count"),
-            };
+        let max_offset_len = (i64::from(i32::MAX) - i64::from(side.offset)) as u64;
+        match crate::binding::otap_exp_side_check(
+            &side.counts,
+            MAX_EXP_BUCKETS as u64,
+            max_offset_len,
+            &mut total,
+        ) {
+            EXP_SIDE_OK => {}
+            EXP_SIDE_TOO_MANY => return bad("bucket_counts"),
+            EXP_SIDE_OFFSET_OVERFLOW => return bad("offset"),
+            EXP_SIDE_COUNT_OVERFLOW => return bad("count"),
+            _ => unreachable!("unexpected exp side check code"),
         }
     }
     if total != p.count {

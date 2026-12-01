@@ -1221,26 +1221,41 @@ struct MetricMeta {
 fn row_delta_parents(c: &C<'_>) -> Result<Vec<u32>, DecodeError> {
     let (raw, max) = ids(c)?;
     let plain = codec(c, Codec::Delta)? == Codec::Plain;
-    let mut acc = 0u32;
-    raw.into_iter()
-        .map(|v| {
-            let v = v.ok_or(DecodeError::NullValue("parent_id"))?;
-            acc = if plain {
-                v
-            } else {
-                acc.checked_add(v)
-                    .filter(|a| *a <= max)
-                    .ok_or(DecodeError::IdOverflow("parent_id"))?
-            };
-            Ok(acc)
-        })
-        .collect()
+    let mut bytes = Vec::with_capacity(raw.len() * size_of::<u32>());
+    for v in raw {
+        let v = v.ok_or(DecodeError::NullValue("parent_id"))?;
+        bytes.extend_from_slice(&v.to_le_bytes());
+    }
+    if plain {
+        return Ok(bytes
+            .as_chunks::<{ size_of::<u32>() }>()
+            .0
+            .iter()
+            .copied()
+            .map(u32::from_le_bytes)
+            .collect());
+    }
+    let mut decoded = vec![0u8; bytes.len()];
+    match crate::binding::otap_row_delta_decode(&bytes, u64::from(max), &mut decoded) {
+        ID_OK => Ok(decoded
+            .as_chunks::<{ size_of::<u32>() }>()
+            .0
+            .iter()
+            .copied()
+            .map(u32::from_le_bytes)
+            .collect()),
+        ID_OVERFLOW => Err(DecodeError::IdOverflow("parent_id")),
+        _ => unreachable!("unexpected row delta decode code"),
+    }
 }
 
 fn checked_total(counts: &[u64], start: u64) -> Result<u64, DecodeError> {
-    counts.iter().try_fold(start, |acc, c| {
-        acc.checked_add(*c).ok_or(DecodeError::HistogramShape)
-    })
+    let mut total = 0u64;
+    match crate::binding::otap_checked_total(counts, start, &mut total) {
+        ID_OK => Ok(total),
+        ID_OVERFLOW => Err(DecodeError::HistogramShape),
+        _ => unreachable!("unexpected checked total code"),
+    }
 }
 
 /// An exponential histogram `positive`/`negative` struct column.
