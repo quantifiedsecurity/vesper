@@ -1941,7 +1941,7 @@ fn lift_function(
                             },
                         });
                         sys.push((pname, SysParam::slice(element, access, null_id == 0)));
-                        i += 2;
+                        i = crate::binding::migrate_c_lift_param_step(i as u64, true) as usize;
                         continue;
                     }
                     if class == 4 {
@@ -2162,7 +2162,14 @@ fn lift_function(
             }
             CType::Refused(r, d) => return Err(refuse(*r, format!("parameter `{pname}`: {d}"))),
         }
-        i += 1;
+        #[cfg(feature = "vesper-port")]
+        {
+            i = crate::binding::migrate_c_lift_param_step(i as u64, false) as usize;
+        }
+        #[cfg(not(feature = "vesper-port"))]
+        {
+            i += 1;
+        }
     }
     if let Some(why) = crate::synth::aliasing_pair(&sys) {
         return Err(refuse(RefusalReason::AliasingPointers, why));
