@@ -14,7 +14,8 @@ mod lean_extract_binding;
 #[path = "../../../../tests/common/lean_words.rs"]
 mod lean_words;
 
-use super::{Registry, Swap, check_words, ir_words, must, on, pass};
+use super::place_ir::ir_lower_words;
+use super::{Registry, Swap, check_words, env_off, ir_words, must, on, pass};
 
 /// Worlds whose Lean module came from Vesper.
 static LEAN_EXTRACT_CALLS: AtomicU64 = AtomicU64::new(0);
@@ -66,6 +67,27 @@ pub(super) fn register(_r: &mut Registry) {
         }
         must(vesper::lean::install_lean_extract(VESPER_LEAN_EXTRACT));
     }
+}
+
+pub(crate) fn driver_lean_lower_input(world: &vesper::check::World) -> Option<Vec<u8>> {
+    if env_off("VESPER_HYBRID_DRIVER_LEAN") {
+        return None;
+    }
+    let mut enc = check_words::Enc::default();
+    let mut section = ir_lower_words::Lw::new(&mut enc, world).section(world);
+    section.push(world.calls.len() as u64);
+    for ((a, b), vars) in &world.calls {
+        section.extend([a as u64, b as u64, vars.len() as u64]);
+        for (n, ty) in vars {
+            section.push(enc.name(n));
+            section.push(enc.ty(ty));
+        }
+    }
+    let world_section = enc.world(world);
+    if enc.unfit {
+        return None;
+    }
+    Some(enc.finish(&world_section, &section))
 }
 
 pub(super) fn report() {

@@ -256,6 +256,7 @@ pub(crate) use parse::{driver_parse, driver_parse_begin};
 /// And its sugar expansion through the sugar swap's decoder.
 pub(crate) use sugar::driver_expansion;
 
+pub(crate) use lean_extract::driver_lean_lower_input;
 /// The Vesper driver's `vesper emit --format ir` (#1894) lowers the
 /// lowering swap's input.
 pub(crate) use place_ir::driver_ir_lower_input;

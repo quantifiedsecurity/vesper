@@ -141,7 +141,17 @@ impl Session {
                 Ok(EMIT_IR_FALLBACK)
             }
             Step::EmitLean => {
-                self.text = lean::extract(&self.checked()?.world)?.into_bytes();
+                const EMIT_LEAN_LOWER_INPUT: u8 = 1;
+                const EMIT_LEAN_LOWER_RESULT: i64 = 1;
+                let checked = self.checked()?;
+                if arg.first().copied() == Some(EMIT_LEAN_LOWER_INPUT)
+                    && let Some(input) =
+                        crate::vesper_hybrid::driver_lean_lower_input(&checked.world)
+                {
+                    self.text = input;
+                    return Ok(EMIT_LEAN_LOWER_RESULT);
+                }
+                self.text = lean::extract(&checked.world)?.into_bytes();
                 Ok(0)
             }
             Step::EmitClif => self.native_request(arg, true),

@@ -17,7 +17,7 @@ mod place_ir_binding;
 // tests/self_host_ir_lower.rs. It reads the shared encoders through
 // `super::`.
 #[path = "../../../../tests/common/ir_lower_words.rs"]
-mod ir_lower_words;
+pub(super) mod ir_lower_words;
 
 use super::check_words;
 use super::{Registry, Swap, env_off, ir_words, on, open};
