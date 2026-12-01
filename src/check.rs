@@ -1003,7 +1003,7 @@ pub(crate) fn check_core(
 /// One round of [`check_core_with_ir`]: the result, or the module a
 /// desugaring rewrote it into, to check next.
 enum Round {
-    Done((Checked, SourceTable<String>)),
+    Done(Box<(Checked, SourceTable<String>)>),
     Again(Module),
 }
 
@@ -1036,7 +1036,7 @@ fn check_core_after_desugaring<'a>(
 ) -> ((Checked, SourceTable<String>), std::borrow::Cow<'a, Module>) {
     loop {
         match check_core_round(&module, traits, retained.as_deref_mut()) {
-            Round::Done(result) => return (result, module),
+            Round::Done(result) => return (*result, module),
             Round::Again(next) => module = std::borrow::Cow::Owned(next),
         }
     }
@@ -1180,7 +1180,7 @@ fn check_core_round(
         .iter()
         .any(|d| matches!(d.code.as_str(), "E0143" | "E0144"))
     {
-        return Round::Done((finish_check(world, diagnostics), resolved));
+        return Round::Done(Box::new((finish_check(world, diagnostics), resolved)));
     }
     if !for_plans.is_empty() {
         // Check the lowered loops over sequences and streams (`for_sequences`).
@@ -1283,7 +1283,7 @@ fn check_core_round(
             }
         }
     }
-    Round::Done((finish_check(world, diagnostics), resolved))
+    Round::Done(Box::new((finish_check(world, diagnostics), resolved)))
 }
 
 fn finish_check(world: World, mut diagnostics: Vec<Diagnostic>) -> Checked {
