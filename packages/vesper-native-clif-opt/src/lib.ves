@@ -79,6 +79,8 @@ pub const STEP_IF_CONVERT_PURE_DIAMONDS: u64 = 40;
 pub const STEP_DENSE_ICMP_CHAINS_TO_BR_TABLE: u64 = 41;
 // forward_error_records (#4179, records.ves).
 pub const STEP_FORWARD_ERROR_RECORDS: u64 = 42;
+// merge_congruent_params (#4250).
+pub const STEP_MERGE_CONGRUENT_PARAMS: u64 = 43;
 
 // The answer's first word.
 pub const PORTED: u64 = 1;
@@ -94,6 +96,10 @@ const CLEANUP_ROUNDS_AFTER_GUARDS: u64 = 2;
 
 // `remove_constant_params` stops after this many rounds.
 const MAX_CONST_PARAM_ROUNDS: u64 = 16;
+
+// A value's key in a congruence signature is twice its id plus this, so it
+// is even and never 0 (0 stands for no argument).
+const KEY_VALUE_BIAS: u64 = 2;
 
 // `constant_with` gives up past this depth.
 const MAX_CONST_DEPTH: u64 = 8;
@@ -666,6 +672,196 @@ fn remove_constant_params(inout f: Func) {
     }
 }
 
+// The key of the argument an edge passes for parameter `i`: odd for a
+// candidate parameter's class, even for any other value, 0 for none (a
+// try_call result or exception argument, or no argument at all).
+fn congruent_key(in f: Func, in class: ChunkSeq[u64], inst: u32, k: u64, i: u64) -> u64 {
+    let a = if i < f.dest_nargs(inst, k) {
+        f.dest_arg(inst, k, i)
+    } else {
+        NONE
+    };
+    if a == NONE {
+        return 0;
+    }
+    let v = w(f.resolve(a));
+    let c = class.try_get(v).unwrap_or(0);
+    if c != 0 {
+        inc(wrapping_add(c, c))
+    } else {
+        wrapping_add(wrapping_add(v, v), KEY_VALUE_BIAS)
+    }
+}
+
+// Whether the `n` keys of member `a` and member `b` match in `sigs`.
+fn same_signature(in sigs: ChunkSeq[u64], n: u64, a: u64, b: u64) -> bool {
+    for x in 0..n {
+        let ka = sigs.try_get(wrapping_add(wrapping_mul(a, n), x)).unwrap_or(0);
+        let kb = sigs.try_get(wrapping_add(wrapping_mul(b, n), x)).unwrap_or(0);
+        if ka != kb {
+            return false;
+        }
+    }
+    true
+}
+
+// `merge_congruent_params`: parameters of one block and type that get
+// congruent values on every edge become one parameter (an optimistic
+// partition, refined to a fixed point).
+fn merge_congruent_params(inout f: Func) {
+    let entry = f.first_block();
+    let e = edges_of(in f);
+    let mut class = ChunkSeq::new[u64]();
+    class.resize(f.nvalues(), 0);
+    let all_blocks = layout_blocks(in f);
+    let mut blocks = ChunkSeq::new[u32]();
+    let mut next_class: u64 = 0;
+    for q in 0..all_blocks.len() {
+        let block = u32_at(in all_blocks, q);
+        if block == entry {
+            continue;
+        }
+        let lo = e.at.try_get(w(block)).unwrap_or(0);
+        let hi = e.at.try_get(inc(w(block))).unwrap_or(0);
+        if lo == hi {
+            continue;
+        }
+        let params = params_of(in f, block);
+        for i in 0..params.len() {
+            let p = u32_at(in params, i);
+            let ty = f.value_type(p);
+            let mut id = 0;
+            for j in 0..i {
+                let pj = u32_at(in params, j);
+                if f.value_type(pj) == ty {
+                    id = class.try_get(w(pj)).unwrap_or(0);
+                    break;
+                }
+            }
+            if id == 0 {
+                next_class = inc(next_class);
+                id = next_class;
+            }
+            let ok = class.try_set(w(p), id);
+        }
+        blocks.push(block);
+    }
+    loop {
+        let mut changed = false;
+        for q in 0..blocks.len() {
+            let block = u32_at(in blocks, q);
+            let lo = e.at.try_get(w(block)).unwrap_or(0);
+            let hi = e.at.try_get(inc(w(block))).unwrap_or(0);
+            let n = wrapping_sub(hi, lo);
+            let params = params_of(in f, block);
+            for i in 0..params.len() {
+                let c = class.try_get(w(u32_at(in params, i))).unwrap_or(0);
+                let mut members = ChunkSeq::new[u64]();
+                let mut first = true;
+                for j in 0..params.len() {
+                    if class.try_get(w(u32_at(in params, j))).unwrap_or(0) == c {
+                        if j < i {
+                            first = false;
+                            break;
+                        }
+                        members.push(j);
+                    }
+                }
+                if !first || members.len() < 2 {
+                    continue;
+                }
+                let mut sigs = ChunkSeq::new[u64]();
+                let mut unique = ChunkSeq::new[u8]();
+                for m in 0..members.len() {
+                    let idx = members.try_get(m).unwrap_or(0);
+                    let mut has_none = 0;
+                    for x in lo..hi {
+                        let inst = u32_at(in e.inst, x);
+                        let k = e.dest.try_get(x).unwrap_or(0);
+                        let key = congruent_key(in f, in class, inst, k, idx);
+                        if key == 0 {
+                            has_none = 1;
+                        }
+                        sigs.push(key);
+                    }
+                    unique.push(has_none);
+                }
+                let mut part_of = ChunkSeq::new[u64]();
+                let mut reps = ChunkSeq::new[u64]();
+                for m in 0..members.len() {
+                    let mut found = reps.len();
+                    if unique.try_get(m).unwrap_or(0) == 0 {
+                        for r in 0..reps.len() {
+                            let rm = reps.try_get(r).unwrap_or(0);
+                            if unique.try_get(rm).unwrap_or(0) == 0
+                                && same_signature(in sigs, n, m, rm)
+                            {
+                                found = r;
+                                break;
+                            }
+                        }
+                    }
+                    if found == reps.len() {
+                        reps.push(m);
+                    }
+                    part_of.push(found);
+                }
+                if reps.len() > 1 {
+                    let mut part_class = ChunkSeq::new[u64]();
+                    part_class.push(c);
+                    for r in 1..reps.len() {
+                        next_class = inc(next_class);
+                        part_class.push(next_class);
+                    }
+                    for m in 0..members.len() {
+                        let idx = members.try_get(m).unwrap_or(0);
+                        let pc = part_class.try_get(part_of.try_get(m).unwrap_or(0)).unwrap_or(c);
+                        let ok = class.try_set(w(u32_at(in params, idx)), pc);
+                    }
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    for q in 0..blocks.len() {
+        let block = u32_at(in blocks, q);
+        let lo = e.at.try_get(w(block)).unwrap_or(0);
+        let hi = e.at.try_get(inc(w(block))).unwrap_or(0);
+        let params = params_of(in f, block);
+        let mut merge_at = ChunkSeq::new[u64]();
+        let mut merge_keep = ChunkSeq::new[u32]();
+        for i in 0..params.len() {
+            let c = class.try_get(w(u32_at(in params, i))).unwrap_or(0);
+            for j in 0..i {
+                if class.try_get(w(u32_at(in params, j))).unwrap_or(0) == c {
+                    merge_at.push(i);
+                    merge_keep.push(u32_at(in params, j));
+                    break;
+                }
+            }
+        }
+        let mut m = merge_at.len();
+        loop {
+            if m == 0 {
+                break;
+            }
+            m = wrapping_sub(m, 1);
+            let i = merge_at.try_get(m).unwrap_or(0);
+            let p = u32_at(in params, i);
+            for x in lo..hi {
+                let inst = u32_at(in e.inst, x);
+                let k = e.dest.try_get(x).unwrap_or(0);
+                f.remove_dest_arg(inst, k, i);
+            }
+            f.remove_param(p);
+            f.alias(p, u32_at(in merge_keep, m));
+        }
+    }
+}
+
 // Whether `step` runs in Vesper.
 pub fn is_ported(step: u64) -> bool {
     step == STEP_REMOVE_UNREACHABLE
@@ -697,6 +893,7 @@ pub fn is_ported(step: u64) -> bool {
         || step == STEP_IF_CONVERT_PURE_DIAMONDS
         || step == STEP_DENSE_ICMP_CHAINS_TO_BR_TABLE
         || step == STEP_FORWARD_ERROR_RECORDS
+        || step == STEP_MERGE_CONGRUENT_PARAMS
 }
 
 // Step `step` on `f` (a ported one).
@@ -757,6 +954,8 @@ fn run_step(inout f: Func, step: u64) {
         dense_icmp_chains_to_br_table(inout f);
     } else if step == STEP_FORWARD_ERROR_RECORDS {
         forward_error_records(inout f);
+    } else if step == STEP_MERGE_CONGRUENT_PARAMS {
+        merge_congruent_params(inout f);
     } else {
         remove_constant_params(inout f);
     }
@@ -817,10 +1016,7 @@ fn pass_schedule(include_rust_only: bool) -> ChunkSeq[u64] {
     s.push(STEP_THREAD_CONSTANT_PARAM_JUMPS);
     s.push(STEP_PROPAGATE_BRANCH_CONDITIONS);
     s.push(STEP_REMOVE_CONSTANT_PARAMS);
-    // merge_congruent_params: Rust only for now, and only a speed-up.
-    if include_rust_only {
-        s.push(NOT_PORTED);
-    }
+    s.push(STEP_MERGE_CONGRUENT_PARAMS);
     s.push(STEP_FOLD_NARROW_EXTENDS);
     s.push(STEP_FOLD_TRIVIAL_ARITH_AND_BOOL_EXTENDS);
     s.push(STEP_FOLD_CONSTANT_BRANCHES);
