@@ -53,7 +53,7 @@ const NO_TARGET: u64 = 2;
 const JUMP_PREFIX: u64 = 2;
 const DIAMOND_PREDECESSORS: u64 = 2;
 struct State {
-    region: Option[Scope],
+    regions: ChunkSeq[Scope],
     region_bytes: u64,
     result_width: u64,
     bound_index: u64,
@@ -223,7 +223,7 @@ pub fn return_paths(
     let mut writable = ChunkSeq::new[bool]();
     writable.resize(arity, false);
     let mut state = State {
-        region: Option::None,
+        regions: ChunkSeq::new[Scope](),
         region_bytes: 0,
         result_width: if optional {
             wrapping_add(width, 1)
@@ -425,7 +425,7 @@ fn return_value(inout state: State, enabled: u64, key: u64) -> Option[bool] {
 }
 
 fn record_return(inout state: State, enabled: u64, sink value: ChunkSeq[u64]) -> Option[bool] {
-    if value.len() != state.result_width || state.region != Option::None {
+    if value.len() != state.result_width || state.regions.len() != 0 {
         return Option::None;
     }
     state
@@ -456,22 +456,27 @@ fn region_call(
     let mut bits = ChunkSeq::new[u64]();
     match action {
         Action::RegionOpen(scope) => {
-            if state.region != Option::None {
+            if scope.identity == 0 {
                 return Option::None;
             }
-            state.region = Option::Some(scope);
+            state.regions.push(scope);
         },
         Action::RegionClose(cap) => {
-            if region_scope(in state, cap) == Option::None {
-                return Option::None;
+            match state.regions.pop() {
+                Option::Some(scope) => {
+                    if scope.capability != cap {
+                        return Option::None;
+                    }
+                },
+                Option::None => return Option::None,
             }
-            state.region = Option::None;
         },
         Action::RegionBoxValue(cap, key) => {
-            let mut scope = match region_scope(in state, cap) {
+            let (index, previous) = match region_scope(in state, cap) {
                 Option::Some(s) => s,
                 Option::None => return Option::None,
             };
+            let mut scope = previous;
             bits = match ssa(in state.keys, in state.words, key) {
                 Option::Some(v) => v,
                 Option::None => return Option::None,
@@ -495,22 +500,43 @@ fn region_call(
             {
                 return Option::None;
             }
-            state.region = Option::Some(scope);
-            // Box payloads carry an extra bit to keep them out of word operations.
-            bits.push(opposite(state.falsity));
-        },
-        Action::RegionGetValue(cap, key) => {
-            if region_scope(in state, cap) == Option::None {
+            if !state.regions.try_set(index, scope) {
                 return Option::None;
             }
+            // Keep an opaque box out of word operations and record its brand.
+            bits.push(scope.identity);
+        },
+        Action::RegionGetValue(cap, key) => {
+            let scope = match region_scope(in state, cap) {
+                Option::Some((_, v)) => v,
+                Option::None => return Option::None,
+            };
             bits = match ssa(in state.keys, in state.words, key) {
                 Option::Some(v) => v,
                 Option::None => return Option::None,
             };
-            if bits.len() != wrapping_add(state.width, 1) {
+            if bits.len() != wrapping_add(state.width, 1)
+                || bits.try_get(state.width) != Option::Some(scope.identity)
+            {
                 return Option::None;
             }
             bits.truncate(state.width);
+        },
+        Action::RegionUsedBytes(cap) => {
+            let mut used = match region_scope(in state, cap) {
+                Option::Some((_, scope)) => scope.used,
+                Option::None => return Option::None,
+            };
+            for _ in 0.. state.width {
+                bits.push(
+                    if (used & 1) == 0 {
+                        state.falsity
+                    } else {
+                        opposite(state.falsity)
+                    }
+                );
+                used = wrapping_shr_u64(used, 1);
+            }
         },
     }
     state.keys.push(widen_u64(inst.dest));
@@ -518,10 +544,16 @@ fn region_call(
     Option::Some(true)
 }
 
-fn region_scope(in state: State, capability: u64) -> Option[Scope] {
-    if let Option::Some(scope) = state.region {
+fn region_scope(in state: State, capability: u64) -> Option[(u64, Scope)] {
+    let mut i = state.regions.len();
+    while i != 0 {
+        i = wrapping_sub(i, 1);
+        let scope = match state.regions.try_get(i) {
+            Option::Some(v) => v,
+            Option::None => return Option::None,
+        };
         if scope.capability == capability || scope.identity == capability {
-            return Option::Some(scope);
+            return Option::Some((i, scope));
         }
     }
     Option::None
@@ -889,7 +921,7 @@ fn path(
                 Option::None => return Option::None,
             };
             if bits.len() == wrapping_add(state.width, 1) && state.result_width == state.width {
-                if state.region == Option::None
+                if state.regions.len() == 0
                     || mode != TyPass::In
                     || !self::word_region::box_type(in l, inst.ty)
                 {
@@ -1221,7 +1253,7 @@ fn path(
     if state.spec.invariants.len() == 0
         && state.slice_roots.len() == 0
         && state.result_width == state.width
-        && state.region == Option::None
+        && state.regions.len() == 0
     {
         if let Option::Some((join, parameter)) = diamond_join(in l, f, id, yes, no) {
             let a = match diamond_value(
@@ -1276,7 +1308,8 @@ fn path(
     let registers = state.keys.len();
     let locals = state.roots.len();
     let reads = state.read_values.len();
-    let region = state.region;
+    let mut regions = ChunkSeq::new[Scope]();
+    regions.extend(in state.regions.as_slice());
     let region_bytes = state.region_bytes;
     if path(in l, inout state, inout g, inout memory, inout safety, yes, yes_path, stop)
         != Option::Some(true)
@@ -1290,7 +1323,7 @@ fn path(
     state.roots.truncate(locals);
     state.writable.truncate(locals);
     state.slots.truncate(locals);
-    state.region = region;
+    state.regions = regions;
     state.region_bytes = region_bytes;
     path(in l, inout state, inout g, inout memory, inout safety, no, no_path, stop)
 }
