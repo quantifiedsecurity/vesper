@@ -593,21 +593,8 @@ pub fn canonical_json(document: &[u8]) -> Result<Vec<u8>, CanonicalJsonError> {
 /// its signatures: the fewest of 0, 3, 6 or 9 fractional digits that keep the
 /// value, always `Z`.
 fn expires_text(ts: jiff::Timestamp) -> String {
-    const MILLI: i32 = 1_000_000;
-    const MICRO: i32 = 1_000;
-    const MILLI_DIGITS: usize = 3;
-    const MICRO_DIGITS: usize = 6;
-    const NANO_DIGITS: usize = 9;
-    let nanos = ts.subsec_nanosecond();
-    let precision = if nanos == 0 {
-        0
-    } else if nanos % MILLI == 0 {
-        MILLI_DIGITS
-    } else if nanos % MICRO == 0 {
-        MICRO_DIGITS
-    } else {
-        NANO_DIGITS
-    };
+    let precision =
+        binding::tuf_expires_precision(u64::from(ts.subsec_nanosecond().unsigned_abs())) as usize;
     format!("{ts:.precision$}")
 }
 
@@ -2767,6 +2754,72 @@ mod tests {
         ratios.sort_by(|a, b| a.partial_cmp(b).unwrap());
         println!(
             "tuf::hex_digest port/rust median {:.3}x [{:.3}, {:.3}]",
+            ratios[EPOCHS / 2],
+            ratios[0],
+            ratios[EPOCHS - 1]
+        );
+    }
+
+    fn expires_text_reference(ts: jiff::Timestamp) -> String {
+        const MILLI: i32 = 1_000_000;
+        const MICRO: i32 = 1_000;
+        const MILLI_DIGITS: usize = 3;
+        const MICRO_DIGITS: usize = 6;
+        const NANO_DIGITS: usize = 9;
+        let nanos = ts.subsec_nanosecond();
+        let precision = if nanos == 0 {
+            0
+        } else if nanos % MILLI == 0 {
+            MILLI_DIGITS
+        } else if nanos % MICRO == 0 {
+            MICRO_DIGITS
+        } else {
+            NANO_DIGITS
+        };
+        format!("{ts:.precision$}")
+    }
+
+    #[test]
+    fn vesper_expires_text_matches_reference() {
+        for s in [
+            "2030-01-02T03:04:05Z",
+            "2030-01-02T03:04:05.123Z",
+            "2030-01-02T03:04:05.123456Z",
+            "2030-01-02T03:04:05.123456789Z",
+            "1969-12-31T23:59:59.500Z",
+        ] {
+            let ts: jiff::Timestamp = s.parse().unwrap();
+            assert_eq!(expires_text(ts), expires_text_reference(ts), "ts={s}");
+        }
+    }
+
+    #[test]
+    #[ignore = "ABBA benchmark"]
+    fn abba_expires_text() {
+        const ITERS: usize = 5000;
+        const EPOCHS: usize = 15;
+        let ts: jiff::Timestamp = "2030-01-02T03:04:05.123456Z".parse().unwrap();
+        let time = |f: &dyn Fn()| {
+            let t = std::time::Instant::now();
+            for _ in 0..ITERS {
+                f();
+            }
+            t.elapsed().as_secs_f64()
+        };
+        let port = || {
+            std::hint::black_box(expires_text(std::hint::black_box(ts)));
+        };
+        let rust = || {
+            std::hint::black_box(expires_text_reference(std::hint::black_box(ts)));
+        };
+        let mut ratios = Vec::new();
+        for _ in 0..EPOCHS {
+            let (a1, b1, b2, a2) = (time(&port), time(&rust), time(&rust), time(&port));
+            ratios.push((a1 + a2) / (b1 + b2));
+        }
+        ratios.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        println!(
+            "tuf::expires_text port/rust median {:.3}x [{:.3}, {:.3}]",
             ratios[EPOCHS / 2],
             ratios[0],
             ratios[EPOCHS - 1]
