@@ -134,7 +134,30 @@ pub enum LogRecord {
 }
 
 impl LogRecord {
+    fn tag_and_txn_page(&self) -> (u64, u64, u64) {
+        match self {
+            Self::PageImage { page, .. } => (TAG_PAGE_IMAGE, 0, *page),
+            Self::Insert { txn, page, .. }
+            | Self::Update { txn, page, .. }
+            | Self::Compensation { txn, page, .. } => (
+                match self {
+                    Self::Insert { .. } => TAG_INSERT,
+                    Self::Update { .. } => TAG_UPDATE,
+                    _ => TAG_COMPENSATION,
+                },
+                *txn,
+                *page,
+            ),
+            Self::Commit { txn, .. } => (TAG_COMMIT, *txn, 0),
+            Self::End { txn, .. } => (TAG_END, *txn, 0),
+        }
+    }
     pub fn txn(&self) -> Option<u64> {
+        let (tag, txn, _) = self.tag_and_txn_page();
+        crate::port::binding::wal_record_has_txn(tag).then_some(txn)
+    }
+    #[cfg(test)]
+    fn txn_reference(&self) -> Option<u64> {
         match self {
             Self::PageImage { .. } => None,
             Self::Insert { txn, .. }
@@ -145,6 +168,11 @@ impl LogRecord {
         }
     }
     pub fn page(&self) -> Option<u64> {
+        let (tag, _, page) = self.tag_and_txn_page();
+        crate::port::binding::wal_record_has_page(tag).then_some(page)
+    }
+    #[cfg(test)]
+    fn page_reference(&self) -> Option<u64> {
         match self {
             Self::PageImage { page, .. }
             | Self::Insert { page, .. }
@@ -1185,6 +1213,89 @@ mod tests {
         ratios.sort_by(|a, b| a.partial_cmp(b).unwrap());
         println!(
             "wal::resume port/rust median {:.3}x [{:.3}, {:.3}]",
+            ratios[EPOCHS / 2],
+            ratios[0],
+            ratios[EPOCHS - 1]
+        );
+    }
+
+    #[test]
+    fn vesper_log_record_txn_and_page_match_reference() {
+        for r in [
+            LogRecord::PageImage {
+                page: 5,
+                bytes: vec![1, 2],
+            },
+            LogRecord::Insert {
+                txn: 10,
+                prev: 0,
+                page: 6,
+                slot: 1,
+                after: vec![3],
+            },
+            LogRecord::Update {
+                txn: 11,
+                prev: 1,
+                page: 7,
+                slot: 2,
+                before: vec![4],
+                after: vec![5],
+            },
+            LogRecord::Compensation {
+                txn: 12,
+                prev: 2,
+                page: 8,
+                slot: 3,
+                image: vec![6],
+                undo_next: 0,
+            },
+            LogRecord::Commit { txn: 13, prev: 3 },
+            LogRecord::End { txn: 14, prev: 4 },
+        ] {
+            assert_eq!(r.txn(), r.txn_reference());
+            assert_eq!(r.page(), r.page_reference());
+        }
+    }
+
+    #[test]
+    #[ignore = "ABBA benchmark"]
+    fn abba_log_record_accessors() {
+        const ITERS: usize = 50_000;
+        const EPOCHS: usize = 11;
+        let r = LogRecord::Insert {
+            txn: 10,
+            prev: 0,
+            page: 6,
+            slot: 1,
+            after: vec![3],
+        };
+        let time = |f: &dyn Fn()| {
+            let t = std::time::Instant::now();
+            for _ in 0..ITERS {
+                f();
+            }
+            t.elapsed().as_secs_f64()
+        };
+        let port = || {
+            let _ = std::hint::black_box((
+                std::hint::black_box(&r).txn(),
+                std::hint::black_box(&r).page(),
+            ));
+        };
+        let rust = || {
+            let _ = std::hint::black_box((
+                std::hint::black_box(&r).txn_reference(),
+                std::hint::black_box(&r).page_reference(),
+            ));
+        };
+        let mut ratios = Vec::new();
+        for _ in 0..EPOCHS {
+            let (a1, b1, b2, a2) = (time(&port), time(&rust), time(&rust), time(&port));
+            ratios.push((a1 + a2) / (b1 + b2));
+        }
+        ratios.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        println!(
+            "wal::record_accessors port/rust median {:.3}x [{:.3}, {:.3}]",
             ratios[EPOCHS / 2],
             ratios[0],
             ratios[EPOCHS - 1]

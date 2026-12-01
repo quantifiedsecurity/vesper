@@ -113,6 +113,15 @@ pub enum StoreRecord {
 }
 impl StoreRecord {
     pub fn page(&self) -> Option<u64> {
+        let (tag, page) = match self {
+            Self::PageImage { page, .. } => (TAG_PAGE_IMAGE, *page),
+            Self::PageDiff { page, .. } => (TAG_PAGE_DIFF, *page),
+            Self::Commit { .. } => (TAG_COMMIT, 0),
+        };
+        crate::port::binding::sl_record_has_page(tag).then_some(page)
+    }
+    #[cfg(test)]
+    fn page_reference(&self) -> Option<u64> {
         match self {
             Self::PageImage { page, .. } | Self::PageDiff { page, .. } => Some(*page),
             Self::Commit { .. } => None,
@@ -1408,6 +1417,63 @@ mod header_differential {
         ratios.sort_by(f64::total_cmp);
         println!(
             "store_log::region_used port/rust median {:.3}x [{:.3}, {:.3}]",
+            ratios[EPOCHS / 2],
+            ratios[0],
+            ratios[EPOCHS - 1]
+        );
+    }
+
+    #[test]
+    fn vesper_store_record_page_matches_reference() {
+        for r in [
+            StoreRecord::PageImage {
+                page: 5,
+                bytes: vec![1, 2],
+            },
+            StoreRecord::PageDiff {
+                page: 6,
+                prev_lsn: 1,
+                ranges: vec![(0, vec![3])],
+            },
+            StoreRecord::Commit { txn: 7, ts: 9 },
+        ] {
+            assert_eq!(r.page(), r.page_reference());
+        }
+    }
+
+    #[test]
+    #[ignore = "ABBA benchmark"]
+    fn abba_store_record_page() {
+        use std::hint::black_box;
+        use std::time::Instant;
+        const ITERS: usize = 50_000;
+        const EPOCHS: usize = 11;
+        let r = StoreRecord::PageDiff {
+            page: 6,
+            prev_lsn: 1,
+            ranges: vec![(0, vec![3])],
+        };
+        let time = |f: &dyn Fn()| {
+            let t = Instant::now();
+            for _ in 0..ITERS {
+                f();
+            }
+            t.elapsed().as_secs_f64()
+        };
+        let port = || {
+            let _ = black_box(black_box(&r).page());
+        };
+        let rust = || {
+            let _ = black_box(black_box(&r).page_reference());
+        };
+        let mut ratios = Vec::new();
+        for _ in 0..EPOCHS {
+            let (a1, b1, b2, a2) = (time(&port), time(&rust), time(&rust), time(&port));
+            ratios.push((a1 + a2) / (b1 + b2));
+        }
+        ratios.sort_by(f64::total_cmp);
+        println!(
+            "store_log::record_page port/rust median {:.3}x [{:.3}, {:.3}]",
             ratios[EPOCHS / 2],
             ratios[0],
             ratios[EPOCHS - 1]
