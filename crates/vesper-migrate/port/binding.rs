@@ -81,6 +81,7 @@ unsafe extern "C" {
     fn vesper_migrate_migrate_rust_generic_arg_kind(arg_kind: i64) -> i64;
     fn vesper_migrate_migrate_rust_impl_method_check(is_conditional: i64, receiver_refused: i64, generic_impl: i64) -> i64;
     fn vesper_migrate_migrate_rust_impl_target_ok(has_methods: i64, is_struct: i64, is_enum: i64) -> i64;
+    fn vesper_migrate_migrate_rust_is_cfg_attr(ident: *mut u64) -> i64;
     fn vesper_migrate_migrate_rust_item_action(item_kind: i64, is_public: i64, is_conditional: i64, is_inherent_impl: i64) -> i64;
     fn vesper_migrate_migrate_rust_local_path_action(is_local_path: i64, is_refused: i64, is_alias: i64, is_known_item: i64, has_args: i64) -> i64;
     fn vesper_migrate_migrate_rust_mod_action(is_pub_mod: i64, has_path: i64, is_conditional: i64, has_inline: i64, resolve: i64, flat_is_file: i64) -> i64;
@@ -740,6 +741,15 @@ pub fn migrate_rust_impl_target_ok(has_methods: bool, is_struct: bool, is_enum: 
     // pointer is a live, writable buffer of the size the ABI requires, and
     // every handle passed is owned or borrowed as its mode requires.
     let raw = unsafe { vesper_migrate_migrate_rust_impl_target_ok(has_methods as i64, is_struct as i64, is_enum as i64) };
+    raw != 0
+}
+
+/// Calls `migrate_rust_is_cfg_attr` of the Vesper library `migrate` (`vesper_migrate_migrate_rust_is_cfg_attr`).
+pub fn migrate_rust_is_cfg_attr(ident: &[u8]) -> bool {
+    // SAFETY: `vesper_migrate_migrate_rust_is_cfg_attr` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(ident, |view_ident| unsafe { vesper_migrate_migrate_rust_is_cfg_attr(view_ident) });
     raw != 0
 }
 

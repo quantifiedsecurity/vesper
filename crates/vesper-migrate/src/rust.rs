@@ -252,9 +252,20 @@ fn has_attr(attrs: &[Attribute], name: &str) -> bool {
 /// front end does not evaluate, so they are refused rather than treated as
 /// unconditional exports.
 fn conditional(attrs: &[Attribute]) -> bool {
-    attrs
-        .iter()
-        .any(|a| a.path().is_ident("cfg") || a.path().is_ident("cfg_attr"))
+    attrs.iter().any(|a| {
+        let Some(ident) = a.path().get_ident() else {
+            return false;
+        };
+        let s = ident.to_string();
+        #[cfg(feature = "vesper-port")]
+        {
+            crate::binding::migrate_rust_is_cfg_attr(s.as_bytes())
+        }
+        #[cfg(not(feature = "vesper-port"))]
+        {
+            s == "cfg" || s == "cfg_attr"
+        }
+    })
 }
 
 fn cfg_refusal(item: String) -> Refusal {
