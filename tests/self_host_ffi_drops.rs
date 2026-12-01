@@ -269,7 +269,7 @@ pub fn opt_drop(flag: bool) -> u64 eff [Ffi[Res]] {
 pub fn branch_split(flag: bool) -> u64 eff [Ffi[Res]] {
     let p = open(4);
     if flag {
-        Res::res_close(p)
+        Res::res_close(sink p)
     } else {
         10
     }
