@@ -57,7 +57,8 @@ use @vesper/cranelift::{
     ext_none, ext_sext, ext_uext, linkage_import, linkage_local, module_freestanding, sig_new,
     sig_param, sig_return, sig_param_ext, sig_return_ext, ty_i16, SigId, import_signature,
     ins_call_indirect, SigRef, FuncRef, ins_jump0, ins_trapz, ins_isub, ins_binary_imm, ins_isplit,
-    ins_ishl_imm, ins_ushr_imm, ins_sshr_imm, vals2, ins_bswap, ins_rotl, ins_rotr
+    ins_ishl_imm, ins_ushr_imm, ins_sshr_imm, vals2, ins_bswap, ins_rotl, ins_rotr, Data,
+    data_align, data_define, data_func_addr, data_new, declare_data, define_data
 };
 use @vesper/codegen-numeric::boxes::{define_box_runtime};
 use @vesper/codegen-seq-emit::{RUNTIME_ARGS, define_seq_runtime};
@@ -89,6 +90,25 @@ const VIEW_PARAM_MASK: u64 = 4294967295;
 // The field count's bits above `VIEW_STEPS_SHIFT`
 // (`codegen_swap::body::VIEW_STEPS_MASK`); the flags are above them.
 const VIEW_STEPS_MASK: u64 = 65535;
+// A vtable's data (`dyn_trait`): the symbol prefix and the hash's 16 hex
+// digits, the 4 header words (drop slot, a spare, the self size, the
+// alignment), the byte offsets of the self size and of the first slot, and
+// the block header a boxed object's vtable address occupies (`BOXED_HEADER`).
+const VTABLE_PREFIX: Str = "__vesper_vtable_";
+const HASH_BITS: u64 = 64;
+const HEX_BITS: u64 = 4;
+const HEX_MASK: u64 = 15;
+const HEX_LETTER_AT: u64 = 10;
+const ASCII_ZERO: u64 = 48;
+// `a` (97) minus the ten digits it follows.
+const ASCII_A_TEN: u64 = 87;
+const VTABLE_HEADER_WORDS: u64 = 4;
+const VTABLE_SELF_SIZE_OFFSET: u64 = 16;
+const VTABLE_SLOT_OFFSET: u64 = 32;
+const BOXED_HEADER: u64 = 8;
+// `codegen_swap::body::VTABLE_SITE` and `SLOT_BY_VALUE`.
+const VTABLE_SITE: u64 = 1152921504606846976;
+const SLOT_BY_VALUE: u64 = 1099511627776;
 // `codegen_swap::body::PREHEADER_VIEW` (1 << 62, #3132): a local read
 // once in a loop's preheader, its index among the locals below, its
 // preheader block after its reads.
@@ -463,6 +483,9 @@ const INST_READ_COPY: u64 = 35;
 // (`seq_drop_moved`'s `DROP_MOVED_CLEAR`).
 const INST_READ_COPY_MOVED: u64 = 128;
 const INST_BOX_NEW: u64 = 133;
+// A `Box::new` typed `Box[dyn T]` (#3987): the block holds the vtable
+// address, then the value; the table is data named by a hash of its types.
+const INST_DYN_BOX_NEW: u64 = 134;
 const INST_READ_FIELD_COPY: u64 = 36;
 const INST_WRITE_FIELD: u64 = 37;
 // `INST_WRITE_FIELD`'s `drop_old` word: free the field's old sequence handle.
@@ -1325,6 +1348,9 @@ pub struct Body {
     values: ChunkSeq[u32],
     // call index -> its module FuncId word (from the request's callees)
     callees: ChunkSeq[u64],
+    // the vtable words that follow the callees (#3987): per `Box::new` of a
+    // `dyn`, a site word and one callee word per slot
+    vtables: ChunkSeq[u64],
     // a `fail_only` function's failure record (its last parameter, an
     // invalid value otherwise) and the lane of the zero a failure exit
     // returns (#2425)
@@ -1531,6 +1557,103 @@ impl Body {
         args.push(size_value.id);
         let _ = ins_call(inout b, reference, in args.as_slice());
         inst_result(inout b, 0)
+    }
+
+    // The slot words of the vtable site `site` (#3987): the site words'
+    // slots after its header word, or an empty list when the request has no
+    // such site.
+    fn vtable_site(in self, site: u64) -> ChunkSeq[u64] {
+        let mut slots: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        let mut at: u64 = 0;
+        let mut seen: u64 = 0;
+        loop {
+            if at >= self.vtables.len() {
+                break;
+            }
+            let count = at64(in self.vtables, at) & ~VTABLE_SITE;
+            if seen == site {
+                for j in 0..count {
+                    slots.push(at64(in self.vtables, wrapping_add(wrapping_add(at, 1), j)));
+                }
+                break;
+            }
+            seen = wrapping_add(seen, 1);
+            at = wrapping_add(wrapping_add(at, 1), count);
+        }
+        slots
+    }
+
+    // `Codegen::dyn_vtable` (#3987) without a drop slot: the address of the
+    // data object `__vesper_vtable_<hash>` of `4 + slots` words, defined at
+    // its first use: the self size at byte 16, the alignment at byte 24 and
+    // each slot's function address from byte 32. A slot the walk reaches
+    // another way (`NO_CALLEE`) stays empty; a slot that needs an adapter
+    // (a by-value scalar `self`) is not built here: an invalid value.
+    fn dyn_table(
+        inout self,
+        inout b: Builder,
+        inout m: Module,
+        site: u64,
+        hash: u64,
+        self_size: u64
+    ) -> Value eff [Ffi[Cranelift]] {
+        let slots = self.vtable_site(site);
+        let mut sym: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        sym.extend(in VTABLE_PREFIX.as_bytes());
+        let mut shift: u64 = HASH_BITS;
+        loop {
+            if shift == 0 {
+                break;
+            }
+            shift = wrapping_sub(shift, HEX_BITS);
+            let digit = wrapping_shr_u64(hash, wrapping_u32(shift)) & HEX_MASK;
+            let base = if digit < HEX_LETTER_AT { ASCII_ZERO } else { ASCII_A_TEN };
+            sym.push(wrapping_u8(wrapping_add(base, digit)));
+        }
+        let id = match module_get_data(inout m, in sym.as_slice()) {
+            Some(id) => id,
+            None => {
+                let words = wrapping_add(VTABLE_HEADER_WORDS, slots.len());
+                for k in 0..slots.len() {
+                    let word = at64(in slots, k);
+                    if word != NO_CALLEE && (word & SLOT_BY_VALUE) != 0 {
+                        return Value { id: invalid() };
+                    }
+                }
+                let mut d: Data = match data_new() {
+                    Some(d) => d,
+                    None => return Value { id: invalid() },
+                };
+                let mut bytes: ChunkSeq[u8] =
+                    ChunkSeq::with_capacity[u8](wrapping_mul(words, WORD_BYTES_64));
+                for _ in 0..VTABLE_SELF_SIZE_OFFSET {
+                    bytes.push(0);
+                }
+                push_u64_le(inout bytes, self_size);
+                push_u64_le(inout bytes, WORD_BYTES_64);
+                for _ in 0..wrapping_mul(slots.len(), WORD_BYTES_64) {
+                    bytes.push(0);
+                }
+                data_define(inout d, in bytes.as_slice());
+                data_align(inout d, WORD_BYTES_64);
+                for k in 0..slots.len() {
+                    let word = at64(in slots, k);
+                    if word == NO_CALLEE {
+                        continue;
+                    }
+                    let func = FuncId { id: wrapping_u32(word & CALLEE_ID_MASK) };
+                    let offset = wrapping_add(VTABLE_SLOT_OFFSET, wrapping_mul(WORD_BYTES_64, k));
+                    data_func_addr(inout d, in m, wrapping_u32(offset), func);
+                }
+                let data_id = declare_data(inout m, in sym.as_slice(), linkage_local(), false);
+                if !define_data(inout m, data_id, sink d) {
+                    return Value { id: invalid() };
+                }
+                data_id
+            }
+        };
+        let gv = import_data(inout b, in m, id);
+        ins_symbol_value(inout b, module_pointer_type(in m), gv)
     }
 
     // `seq_ensure_runtime_if_hosted`: the object's runtime, defined where
@@ -5924,6 +6047,41 @@ impl Body {
                 ins_store(inout b, PLAIN, stored, ptr, 0);
             }
             ptr
+        } else if kind == INST_DYN_BOX_NEW {
+            // `Codegen::dyn_box_new` (#3987): the block (header and value),
+            // the vtable's address stored at its start, then `store` of the
+            // value after the header.
+            let size = w.next();
+            let store = w.next();
+            let site = w.next();
+            let hash = w.next();
+            let value = self.value(at64(in ops, 0));
+            let ptr = self.box_alloc(inout b, inout m, wrapping_add(size, BOXED_HEADER));
+            if is_invalid(ptr) {
+                return false;
+            }
+            let table = self.dyn_table(inout b, inout m, site, hash, size);
+            if is_invalid(table) {
+                return false;
+            }
+            ins_store(inout b, PLAIN, table, ptr, 0);
+            let data = ins_iadd_imm(inout b, ptr, wrapping_i64(BOXED_HEADER));
+            if store >= STORE_AGGREGATE {
+                let bytes = wrapping_sub(store, STORE_AGGREGATE);
+                let mut off: u64 = 0;
+                loop {
+                    if off >= bytes {
+                        break;
+                    }
+                    let word = ins_load(inout b, ty_i64(), PLAIN, value, wrapping_i32(off));
+                    ins_store(inout b, PLAIN, word, data, wrapping_i32(off));
+                    off = wrapping_add(off, widen_u64(WORD_BYTES));
+                }
+            } else {
+                let stored = body_coerce(inout b, value, store, self.optimize);
+                ins_store(inout b, PLAIN, stored, data, 0);
+            }
+            ptr
         } else if kind == INST_PROJECT {
             let off = w.next();
             let flane = w.next();
@@ -7296,6 +7454,14 @@ pub fn emit_body_words(
     if (runtime & RUNTIME_BOX) != 0 && !jit && module_kind(in m) == module_freestanding() {
         return DECLINED;
     }
+    // A vtable slot that needs an adapter (a by-value scalar `self`) is left
+    // to the walk before anything is emitted (#3987).
+    for k in 0..vtable_words.len() {
+        let word = at64(in vtable_words, k);
+        if word != NO_CALLEE && (word & VTABLE_SITE) == 0 && (word & SLOT_BY_VALUE) != 0 {
+            return DECLINED;
+        }
+    }
     if (runtime & RUNTIME_GROWS) != 0 && !jit {
         if module_kind(in m) == module_freestanding() {
             return DECLINED;
@@ -7331,6 +7497,7 @@ pub fn emit_body_words(
         params: ChunkSeq::new[u32](),
         values: ChunkSeq::new[u32](),
         callees: callees,
+        vtables: vtable_words,
         record: record,
         fail_lane: fail_lane,
         sret: sret,
@@ -7709,4 +7876,13 @@ fn push_header_word(inout words: ChunkSeq[u64], ptr: Value, offset: i32, word: V
     words.push(widen_u64(ptr.id));
     words.push(wrapping_u64(widen_i64(offset)));
     words.push(widen_u64(word.id));
+}
+
+// `x`'s eight bytes, little endian: a vtable's size and alignment words.
+fn push_u64_le(inout r#out: ChunkSeq[u8], x: u64) {
+    let mut rest = x;
+    for _ in 0..WORD_BYTES_64 {
+        r#out.push(wrapping_u8(rest));
+        rest = rest >> BYTE_BITS;
+    }
 }

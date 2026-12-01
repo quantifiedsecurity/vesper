@@ -10683,3 +10683,86 @@ fn vesper_box_bodies_match() {
         assert!(total.is_clean(), "{}", total.summary());
     });
 }
+
+/// `Box::new` typed `Box[dyn Trait]` of a value whose type needs no drop
+/// (#3987): the block holds the vtable address, then the value. Calls
+/// through the vtable and drops of the box stay with the walk.
+const DYN_BOX_FUNCTIONS: [&str; 1] = ["gain"];
+
+const DYN_BOX: &str = "
+trait Proc {
+    fn step(inout self, x: i64) -> i64;
+}
+struct Gain {
+    k: i64
+}
+impl Proc for Gain {
+    fn step(inout self, x: i64) -> i64 {
+        wrapping_mul(x, self.k)
+    }
+}
+fn gain(k: i64, n: u64) -> Box[dyn Proc] {
+    if n == 0 {
+        Box::new(Gain { k: k })
+    } else {
+        gain(k, wrapping_sub(n, 1))
+    }
+}
+trait Get {
+    fn get(in self) -> i64;
+}
+impl Get for i64 {
+    fn get(in self) -> i64 {
+        self
+    }
+}
+fn scalar(k: i64, n: u64) -> Box[dyn Get] {
+    if n == 0 {
+        Box::new(k)
+    } else {
+        scalar(k, wrapping_sub(n, 1))
+    }
+}
+struct Owner {
+    b: Box[i64]
+}
+impl Proc for Owner {
+    fn step(inout self, x: i64) -> i64 {
+        x
+    }
+}
+fn owner(k: i64, n: u64) -> Box[dyn Proc] {
+    if n == 0 {
+        Box::new(Owner { b: Box::new(k) })
+    } else {
+        owner(k, wrapping_sub(n, 1))
+    }
+}
+fn main() -> i64 {
+    let s = scalar(7, 1);
+    let mut o = owner(2, 1);
+    let mut p = gain(3, 2);
+    p.step(5)
+}
+";
+
+#[test]
+fn vesper_dyn_box_bodies_match() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(DYN_BOX);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        EMITTED_NAMES.with(|n| n.borrow_mut().clear());
+        let total = both("dyn_box", &checked.world, true);
+        let names = EMITTED_NAMES.with(|n| n.take());
+        eprintln!("dyn_box: {}; emitted {names:?}", total.summary());
+        for f in DYN_BOX_FUNCTIONS {
+            assert!(
+                names.iter().any(|n| n == f),
+                "{f} was not emitted from Vesper ({names:?})"
+            );
+        }
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
