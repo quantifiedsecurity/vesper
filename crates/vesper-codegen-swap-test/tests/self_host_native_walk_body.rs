@@ -8145,6 +8145,76 @@ fn vesper_extend_lowers_match() {
 /// both settings, both comparisons of a JIT-running host.
 const MIN_EXTEND_LOWERS_EMITTED: u64 = 4;
 
+/// `String::clear` of an `inout` string, a local and a struct's field
+/// (kit's `note_clear`), with and without content.
+const STR_CLEARS: &str = "
+struct Note {
+    text: String,
+}
+
+fn clear_into(inout s: String) -> u64 {
+    s.clear();
+    s.len()
+}
+
+fn clear_field(inout n: Note) -> u64 {
+    n.text.clear();
+    n.text.len()
+}
+
+fn clear_local(in tail: Str) -> u64 {
+    let mut s = String::with_capacity(8);
+    s.push_str(tail);
+    s.clear();
+    s.push_str(\"b\");
+    s.len()
+}
+
+fn main() -> i64 {
+    let mut s = String::with_capacity(8);
+    s.push_str(\"xy\");
+    let mut n = Note { text: String::with_capacity(8) };
+    n.text.push_str(\"zw\");
+    let a = clear_into(inout s);
+    let b = clear_field(inout n);
+    let c = clear_local(in \"hello\");
+    wrapping_i64(wrapping_add(a, wrapping_add(b, c)))
+}
+";
+
+#[test]
+fn vesper_str_clears_match() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(STR_CLEARS);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        let before = EMITTED_HERE.with(std::cell::Cell::get);
+        let total = both("str_clears", &checked.world, true);
+        let emitted = EMITTED_HERE.with(std::cell::Cell::get) - before;
+        eprintln!(
+            "str_clears: {}; {emitted} functions emitted from Vesper",
+            total.summary()
+        );
+        let ran = if cross() { 0 } else { 2 };
+        assert_eq!((total.worlds, total.ran), (2, ran), "{}", total.summary());
+        let min_emitted = if cross() {
+            MIN_STR_CLEARS_EMITTED / 2
+        } else {
+            MIN_STR_CLEARS_EMITTED
+        };
+        assert!(
+            emitted >= min_emitted,
+            "only {emitted} string clear functions came from Vesper (expected {min_emitted})"
+        );
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
+
+/// `STR_CLEARS`' functions emitted from Vesper on this test's thread,
+/// both settings, both comparisons of a JIT-running host.
+const MIN_STR_CLEARS_EMITTED: u64 = 4;
+
 /// `pop` of a `ChunkSeq` whose `Option` result is dropped or kept in
 /// memory (lean_syntax's `truncate_scope`), through a field of a struct
 /// lent `inout`, and of struct elements.
