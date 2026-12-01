@@ -67,6 +67,26 @@ pub fn section_name(t: ProgramType) -> &'static str {
 /// attach target when there is one (`kprobe/do_unlinkat`,
 /// `tracepoint/syscalls/sys_enter_openat`).
 pub fn program_section(prog: &Program) -> String {
+    #[cfg(vesper_port)]
+    {
+        let code = match prog.prog_type {
+            ProgramType::Xdp => SEC_XDP,
+            ProgramType::SchedCls => SEC_SCHED_CLS,
+            ProgramType::Tracepoint => SEC_TRACEPOINT,
+            ProgramType::Kprobe => SEC_KPROBE,
+        };
+        let bytes = crate::port_binding::elf_program_section(code, prog.attach.as_bytes());
+        String::from_utf8(bytes).expect("program_section produces valid UTF-8")
+    }
+    #[cfg(not(vesper_port))]
+    {
+        program_section_reference(prog)
+    }
+}
+
+/// Rust reference `program_section`, kept for differential tests and
+/// `#[cfg(not(vesper_port))]` builds.
+pub fn program_section_reference(prog: &Program) -> String {
     if prog.attach.is_empty() {
         section_name(prog.prog_type).to_owned()
     } else {
@@ -506,7 +526,26 @@ pub fn parse_maps_btf_reference(btf: &[u8]) -> Result<Vec<(u64, MapDef)>, ElfErr
 
 /// Whether the object needs function BTF and `.BTF.ext`: subprograms,
 /// kfunc calls, CO-RE relocations or line info.
-fn needs_ext(prog: &Program) -> bool {
+pub fn needs_ext(prog: &Program) -> bool {
+    #[cfg(vesper_port)]
+    {
+        let subprog_count = crate::btf::subprog_starts(prog).len() as u64;
+        crate::port_binding::elf_needs_ext(
+            prog.kfuncs.len() as u64,
+            prog.core_relos.len() as u64,
+            prog.lines.len() as u64,
+            subprog_count,
+        )
+    }
+    #[cfg(not(vesper_port))]
+    {
+        needs_ext_reference(prog)
+    }
+}
+
+/// Rust reference `needs_ext`, kept for differential tests and
+/// `#[cfg(not(vesper_port))]` builds.
+pub fn needs_ext_reference(prog: &Program) -> bool {
     !prog.kfuncs.is_empty()
         || !prog.core_relos.is_empty()
         || !prog.lines.is_empty()
