@@ -3061,3 +3061,70 @@ fn wasi_arguments_survive_guest_memory_growth() {
     assert!(String::from_utf8_lossy(&result.stderr).contains("incorrect signature"));
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+/// The shared bound of two exclusive slice arguments, spelled with a named
+/// constant, a parenthesized constant or a literal (#4535).
+const SPLIT_BOUND_SPELLINGS: [(&str, &str, &str); 5] = [
+    ("folded-constants", "lo..4", "4..8"),
+    ("parenthesized-const", "lo..MID", "(MID)..END"),
+    ("named-params", "lo..mid", "mid..END"),
+    ("literal-bound", "lo..4", "4..END"),
+    ("literal-pair", "0..MID", "(MID)..END"),
+];
+
+#[test]
+fn stage2_accepts_slice_arguments_split_at_a_shared_bound() {
+    with_large_stack(|| {
+        let dir = fresh("split-shared-bound");
+        let compiler = stage_a(&dir);
+        let mut failures = vec![];
+        for (name, first, second) in SPLIT_BOUND_SPELLINGS {
+            let source = format!(
+                "const MID: u64 = 4;
+const END: u64 = 8;
+fn two(inout a: Slice[u8], inout b: Slice[u8]) -> u64 {{ a.len() +% b.len() }}
+fn split(inout s: Slice[u8], lo: u64, mid: u64) -> u64 {{ two(inout s[{first}], inout s[{second}]) }}
+fn main() -> u64 {{
+    let mut bytes = ChunkSeq[u8]::new();
+    for _ in 0..8 {{ bytes.push(0); }}
+    split(inout bytes[0..8], 0, 4)
+}}"
+            );
+            if let Err(error) = build(&compiler, &dir, name, &source) {
+                failures.push(format!("{name}: {error}"));
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    });
+}
+
+/// Slice arguments that may overlap stay refused even when their bounds are
+/// named constants (#4535).
+const OVERLAPPING_BOUND_SPELLINGS: [(&str, &str, &str); 3] = [
+    ("same-const-bounds", "lo..MID", "lo..MID"),
+    ("shared-start", "lo..MID", "lo..END"),
+    ("reversed-order", "(MID)..END", "lo..(END)"),
+];
+
+#[test]
+fn stage2_refuses_overlapping_slice_arguments_with_constant_bounds() {
+    with_large_stack(|| {
+        let dir = fresh("overlap-const-bound");
+        let compiler = stage_a(&dir);
+        for (name, first, second) in OVERLAPPING_BOUND_SPELLINGS {
+            let source = format!(
+                "const MID: u64 = 4;
+const END: u64 = 8;
+fn two(inout a: Slice[u8], inout b: Slice[u8]) -> u64 {{ a.len() +% b.len() }}
+fn split(inout s: Slice[u8], lo: u64, mid: u64) -> u64 {{ two(inout s[{first}], inout s[{second}]) }}
+fn main() -> u64 {{
+    let mut bytes = ChunkSeq[u8]::new();
+    for _ in 0..8 {{ bytes.push(0); }}
+    split(inout bytes[0..8], 0, 4)
+}}"
+            );
+            let error = build(&compiler, &dir, name, &source).unwrap_err();
+            assert!(error.contains("E0301"), "{name}: {error}");
+        }
+    });
+}

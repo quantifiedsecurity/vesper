@@ -560,12 +560,19 @@ fn literal_index(value: Ex) -> u64 {
     }
 }
 
-fn bound_name(value: Ex) -> u64 {
+// The name a slice bound is spelled with: a binding, or a named constant,
+// which is a call of a zero-parameter function (`s[lo..LIMIT]`).
+fn bound_name(in names: Names, in a: Ast, value: Ex) -> u64 {
     if value.kind == X_NAME {
-        w(n32(value.a))
-    } else {
-        NONE64
+        return w(n32(value.a));
     }
+    if value.kind == X_CALL && value.n == 0 {
+        let callee = a.ex(value.a);
+        if callee.kind == X_NAME && names.is_constant(n32(callee.a)) {
+            return w(n32(callee.a));
+        }
+    }
+    NONE64
 }
 
 fn loan_index(in names: Names, in a: Ast, value: Ex) -> LoanStep {
@@ -583,8 +590,8 @@ fn loan_index(in names: Names, in a: Ast, value: Ex) -> LoanStep {
                 end_name: NONE64
             };
         }
-        let start_name = bound_name(low);
-        let end_name = bound_name(high);
+        let start_name = bound_name(in names, in a, low);
+        let end_name = bound_name(in names, in a, high);
         if start_name != NONE64 || end_name != NONE64 {
             return LoanStep {
                 kind: LoanStepKind::NamedInterval,
@@ -666,6 +673,11 @@ fn same_named_interval(left: LoanStep, right: LoanStep) -> bool {
         && left.end_name == right.end_name
 }
 
+// Whether `step` is a slice interval, literal or with a named bound.
+fn is_range_step(step: LoanStep) -> bool {
+    step.kind == LoanStepKind::Interval || step.kind == LoanStepKind::NamedInterval
+}
+
 fn loan_paths_overlap(in lc: Lc, loan: ArgumentLoan, in path: ChunkSeq[LoanStep]) -> bool {
     let count = if path.len() < loan.count {
         path.len()
@@ -677,6 +689,15 @@ fn loan_paths_overlap(in lc: Lc, loan: ArgumentLoan, in path: ChunkSeq[LoanStep]
             path.try_get(i),
             lc.loan_steps.try_get(add(loan.start, i))
         ) {
+            if is_range_step(left)
+                && is_range_step(right)
+                && left.kind != right.kind
+                && (named_ends_before(left, right) || named_ends_before(right, left))
+            {
+                // A literal range beside a bound-named one (`s[lo..4]` and
+                // `s[4..8]`) is ordered by its literal bounds, as in Rust.
+                return false;
+            }
             if left.kind != right.kind || left.kind == LoanStepKind::UnknownIndex {
                 return true;
             }
