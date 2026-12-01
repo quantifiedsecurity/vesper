@@ -203,3 +203,95 @@ fn parse_maps_btf_abba() {
         ratios[EPOCHS - 1]
     );
 }
+
+#[test]
+fn subprog_starts_matches_the_rust_reference() {
+    use vesper_ebpf::btf::{subprog_starts, subprog_starts_reference};
+    use vesper_ebpf::insn::RawInsn;
+    use vesper_ebpf::program::{Program, ProgramType};
+
+    let insns = vec![
+        RawInsn::new(0x85, 0, 1, 0, 3),  // call +3 -> pc 4
+        RawInsn::new(0x18, 1, 4, 0, 4),  // ld_imm64 func +4 -> pc 6
+        RawInsn::new(0x00, 0, 0, 0, 0),  // ld_imm64 hi
+        RawInsn::new(0x95, 0, 0, 0, 0),  // exit
+        RawInsn::new(0x85, 0, 1, 0, 1),  // call +1 -> pc 6 (dup)
+        RawInsn::new(0x95, 0, 0, 0, 0),  // exit
+        RawInsn::new(0x85, 0, 1, 0, -3), // call -3 -> pc 4 (backward)
+        RawInsn::new(0x85, 0, 1, 0, 99), // out of bounds (ignored)
+        RawInsn::new(0x95, 0, 0, 0, 0),  // exit
+    ];
+    let prog = Program {
+        name: "test".into(),
+        prog_type: ProgramType::Xdp,
+        insns,
+        maps: vec![],
+        map_relocs: vec![],
+        functions: vec![],
+        kfuncs: vec![],
+        core_relos: vec![],
+        lines: vec![],
+        license: "GPL".into(),
+        attach: String::new(),
+    };
+    assert_eq!(subprog_starts(&prog), subprog_starts_reference(&prog));
+}
+
+#[test]
+#[ignore = "ABBA benchmark"]
+fn subprog_starts_abba() {
+    use vesper_ebpf::btf::{subprog_starts, subprog_starts_reference};
+    use vesper_ebpf::insn::RawInsn;
+    use vesper_ebpf::program::{Program, ProgramType};
+
+    const ITERS: usize = 500;
+    const EPOCHS: usize = 15;
+    let insns = vec![
+        RawInsn::new(0x85, 0, 1, 0, 3),
+        RawInsn::new(0x18, 1, 4, 0, 4),
+        RawInsn::new(0x00, 0, 0, 0, 0),
+        RawInsn::new(0x95, 0, 0, 0, 0),
+        RawInsn::new(0x85, 0, 1, 0, 1),
+        RawInsn::new(0x95, 0, 0, 0, 0),
+        RawInsn::new(0x85, 0, 1, 0, -3),
+        RawInsn::new(0x95, 0, 0, 0, 0),
+    ];
+    let prog = Program {
+        name: "test".into(),
+        prog_type: ProgramType::Xdp,
+        insns,
+        maps: vec![],
+        map_relocs: vec![],
+        functions: vec![],
+        kfuncs: vec![],
+        core_relos: vec![],
+        lines: vec![],
+        license: "GPL".into(),
+        attach: String::new(),
+    };
+    let time = |f: &dyn Fn()| {
+        let t = std::time::Instant::now();
+        for _ in 0..ITERS {
+            f();
+        }
+        t.elapsed().as_secs_f64()
+    };
+    let port = || {
+        std::hint::black_box(subprog_starts(std::hint::black_box(&prog)));
+    };
+    let rust = || {
+        std::hint::black_box(subprog_starts_reference(std::hint::black_box(&prog)));
+    };
+    let mut ratios = Vec::new();
+    for _ in 0..EPOCHS {
+        let (a1, b1, b2, a2) = (time(&port), time(&rust), time(&rust), time(&port));
+        ratios.push((a1 + a2) / (b1 + b2));
+    }
+    ratios.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    println!(
+        "subprog_starts port/rust median {:.2}x [{:.2}, {:.2}]",
+        ratios[EPOCHS / 2],
+        ratios[0],
+        ratios[EPOCHS - 1]
+    );
+}

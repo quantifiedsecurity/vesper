@@ -25,6 +25,8 @@
 // BTF (src/btf.rs, include/uapi/linux/btf.h): the header, its field
 // offsets, and the 12-byte `struct btf_type`.
 const BTF_HDR_LEN: u64 = 24;
+
+use super::insn::RawInsn;
 const HDR_VERSION: u64 = 2;
 const HDR_HDR_LEN: u64 = 4;
 const HDR_TYPE_OFF: u64 = 8;
@@ -573,4 +575,92 @@ pub fn name_span(in strs: Slice[u8], off: u64) -> (u64, u64) {
         e = wrapping_add(e, 1);
     }
     (off, wrapping_sub(e, off))
+}
+
+const OP_CALL: u8 = 133;
+const OP_LD_IMM64: u8 = 24;
+const PSEUDO_CALL: u8 = 1;
+const PSEUDO_FUNC: u8 = 4;
+
+pub fn subprog_starts(in slots: Slice[RawInsn]) -> ChunkSeq[u64] {
+    let mut starts: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    starts.push(0);
+    let n = slots.len();
+    let mut pc: u64 = 0;
+    loop {
+        if pc >= n {
+            break;
+        }
+        match slots.try_get(pc) {
+            Option::Some(ins) => {
+                if (ins.code == OP_CALL && ins.src == PSEUDO_CALL)
+                    || (ins.code == OP_LD_IMM64 && ins.src == PSEUDO_FUNC)
+                {
+                    let base = wrapping_add(pc, 1);
+                    let imm = widen_i64(ins.imm);
+                    if imm >= 0 {
+                        let t = wrapping_add(base, wrapping_u64(imm));
+                        if t < n {
+                            starts.push(t);
+                        }
+                    } else {
+                        let back = wrapping_u64(wrapping_neg_i64(imm));
+                        if back <= base {
+                            starts.push(wrapping_sub(base, back));
+                        }
+                    }
+                }
+            }
+            Option::None => {}
+        }
+        pc = wrapping_add(pc, 1);
+    }
+    let m = starts.len();
+    let mut i: u64 = 1;
+    loop {
+        if i >= m {
+            break;
+        }
+        let key = match starts.try_get(i) {
+            Option::Some(v) => v,
+            Option::None => 0,
+        };
+        let mut j = i;
+        loop {
+            if j == 0 {
+                break;
+            }
+            let prev = match starts.try_get(wrapping_sub(j, 1)) {
+                Option::Some(v) => v,
+                Option::None => 0,
+            };
+            if prev <= key {
+                break;
+            }
+            starts.try_set(j, prev);
+            j = wrapping_sub(j, 1);
+        }
+        starts.try_set(j, key);
+        i = wrapping_add(i, 1);
+    }
+    let mut uniq: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut prev_v: u64 = 0;
+    let mut has_prev = false;
+    let mut k: u64 = 0;
+    loop {
+        if k >= m {
+            break;
+        }
+        let cur = match starts.try_get(k) {
+            Option::Some(v) => v,
+            Option::None => 0,
+        };
+        if !has_prev || cur != prev_v {
+            uniq.push(cur);
+            prev_v = cur;
+            has_prev = true;
+        }
+        k = wrapping_add(k, 1);
+    }
+    uniq
 }

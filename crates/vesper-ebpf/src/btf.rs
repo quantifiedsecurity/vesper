@@ -838,6 +838,21 @@ impl FuncInfo {
 /// Entry slots of every subprogram: 0, the targets of BPF-to-BPF calls and
 /// of `BPF_PSEUDO_FUNC` loads, sorted.
 pub fn subprog_starts(prog: &crate::Program) -> Vec<usize> {
+    #[cfg(vesper_port)]
+    {
+        crate::port::ffi::btf_subprog_starts(&prog.insns)
+            .into_iter()
+            .map(|x| x as usize)
+            .collect()
+    }
+    #[cfg(not(vesper_port))]
+    {
+        subprog_starts_reference(prog)
+    }
+}
+
+#[doc(hidden)]
+pub fn subprog_starts_reference(prog: &crate::Program) -> Vec<usize> {
     use crate::insn::{CALL, LD_IMM64, pseudo};
     let mut starts = vec![0usize];
     let n = prog.insns.len() as i64;
