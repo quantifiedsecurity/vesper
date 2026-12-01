@@ -408,6 +408,22 @@ impl Migration {
 
 /// Reject inputs nested deeper than `limit` before handing them to a
 /// recursive-descent parser, so hostile input cannot overflow the stack.
+#[cfg(feature = "vesper-port")]
+pub(crate) fn check_nesting(source: &str, limit: usize) -> Result<(), MigrateError> {
+    let packed = crate::binding::migrate_check_nesting(source.as_bytes(), limit as u64);
+    if packed == 0 {
+        Ok(())
+    } else {
+        let line = (packed & 0xFFFF_FFFF) as usize;
+        Err(MigrateError::new(
+            ErrorKind::Limit,
+            Some(line),
+            format!("nesting depth exceeds {limit}"),
+        ))
+    }
+}
+
+#[cfg(not(feature = "vesper-port"))]
 pub(crate) fn check_nesting(source: &str, limit: usize) -> Result<(), MigrateError> {
     let bytes = source.as_bytes();
     let mut depth = 0usize;
