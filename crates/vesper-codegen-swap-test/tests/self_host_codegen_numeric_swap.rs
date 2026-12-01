@@ -548,7 +548,7 @@ fn region_programs() -> Vec<(String, String)> {
                  \x20       let x: {t} = r.get(h);\n\
                  \x20       let y = {bits};\n\
                  \x20       let used = r.used();\n\
-                 \x20       r.rewind(mark);\n\
+                 \x20       r.rewind(sink mark);\n\
                  \x20       wrapping_add(y, used)\n\
                  \x20   }}\n\
                  }}\n"
