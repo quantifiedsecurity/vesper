@@ -542,14 +542,16 @@ impl FusedDsp {
     /// Fusion statistics.
     pub fn report(&self) -> Result<Report, Error> {
         let plan = self.plan()?;
+        let live = vec![1u8; plan.len()];
+        let is_source: Vec<u8> = plan
+            .values()
+            .map(|p| u8::from(matches!(p, Pass::Source(_))))
+            .collect();
         Ok(Report {
             cost_before: self.unfused_cost,
             cost_after: self.term.cost,
             passes_before: self.unfused_passes,
-            passes_after: plan
-                .values()
-                .filter(|p| !matches!(p, Pass::Source(_)))
-                .count(),
+            passes_after: crate::binding::fusion_count_live_non_inputs(&live, &is_source) as usize,
         })
     }
 

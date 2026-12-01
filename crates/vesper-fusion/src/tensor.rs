@@ -396,7 +396,7 @@ impl TensorGraph {
         if xi.dtype != DType::F32 || wi.dtype != DType::F32 {
             return Err(Error::Unsupported("rms_norm over i32"));
         }
-        if xi.len != wi.len {
+        if crate::binding::fusion_check_binary_shape(0, xi.len as u64, 0, wi.len as u64) != 0 {
             return Err(Error::Shape("rms_norm weight length"));
         }
         if !(epsilon.is_finite() && epsilon > 0.0) {
