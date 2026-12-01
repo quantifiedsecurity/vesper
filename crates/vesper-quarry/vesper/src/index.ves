@@ -1,0 +1,123 @@
+// @vesper/quarry::index: secondary index value prefix and SQL ordering (`src/store/index.rs`).
+
+const TAG_NULL: u64 = 0;
+const TAG_U64: u64 = 1;
+const TAG_I64: u64 = 2;
+const TAG_F64: u64 = 3;
+const TAG_BOOL: u64 = 4;
+const TAG_TEXT: u64 = 5;
+const TAG_BYTES: u64 = 6;
+
+const SIGN_BIT: u64 = 0x8000000000000000;
+const ALL_ONES: u64 = 0xffffffffffffffff;
+const F64_ABS_MASK: u64 = 0x7fffffffffffffff;
+const F64_EXP_MASK: u64 = 0x7ff0000000000000;
+const PREFIX_BYTES: u64 = 8;
+const BYTE_SHIFT: u64 = 8;
+
+const CMP_NONE: u64 = 0;
+const CMP_LESS: u64 = 1;
+const CMP_EQUAL: u64 = 2;
+const CMP_GREATER: u64 = 3;
+
+fn gb(in b: Slice[u8], i: u64) -> u64 {
+    match b.try_get(i) {
+        Option::Some(v) => widen_u64(v),
+        Option::None => 0,
+    }
+}
+
+fn bytes_prefix(in b: Slice[u8]) -> u64 {
+    let mut acc: u64 = 0;
+    let mut i: u64 = 0;
+    loop {
+        if i >= PREFIX_BYTES {
+            break;
+        }
+        acc = (acc << BYTE_SHIFT) | gb(in b, i);
+        i = wrapping_add(i, 1);
+    }
+    acc
+}
+
+fn f64_order_key(bits: u64) -> u64 {
+    let norm = if (bits & F64_ABS_MASK) == 0 { 0 } else { bits };
+    if (norm & SIGN_BIT) != 0 {
+        norm ^ ALL_ONES
+    } else {
+        norm ^ SIGN_BIT
+    }
+}
+
+fn cmp_u64(a: u64, b: u64) -> u64 {
+    if a < b {
+        CMP_LESS
+    } else if a > b {
+        CMP_GREATER
+    } else {
+        CMP_EQUAL
+    }
+}
+
+pub fn prefix(tag: u64, word: u64, in bytes: Slice[u8], inout r#out: Slice[u64]) -> u64 {
+    if tag == TAG_NULL {
+        return 0;
+    }
+    let px = if tag == TAG_U64 || tag == TAG_BOOL {
+        word
+    } else if tag == TAG_I64 {
+        word ^ SIGN_BIT
+    } else if tag == TAG_F64 {
+        f64_order_key(word)
+    } else if tag == TAG_TEXT || tag == TAG_BYTES {
+        bytes_prefix(in bytes)
+    } else {
+        return 0;
+    };
+    r#out.try_set(0, px);
+    1
+}
+
+pub fn compare(
+    tag_a: u64,
+    word_a: u64,
+    in bytes_a: Slice[u8],
+    tag_b: u64,
+    word_b: u64,
+    in bytes_b: Slice[u8]
+) -> u64 {
+    if tag_a != tag_b || tag_a == TAG_NULL {
+        return CMP_NONE;
+    }
+    if tag_a == TAG_U64 || tag_a == TAG_BOOL {
+        return cmp_u64(word_a, word_b);
+    }
+    if tag_a == TAG_I64 {
+        return cmp_u64(word_a ^ SIGN_BIT, word_b ^ SIGN_BIT);
+    }
+    if tag_a == TAG_F64 {
+        if (word_a & F64_ABS_MASK) > F64_EXP_MASK || (word_b & F64_ABS_MASK) > F64_EXP_MASK {
+            return CMP_NONE;
+        }
+        return cmp_u64(f64_order_key(word_a), f64_order_key(word_b));
+    }
+    if tag_a == TAG_TEXT || tag_a == TAG_BYTES {
+        let la = bytes_a.len();
+        let lb = bytes_b.len();
+        let n = if la < lb { la } else { lb };
+        let mut i: u64 = 0;
+        loop {
+            if i >= n {
+                break;
+            }
+            let ba = gb(in bytes_a, i);
+            let bb = gb(in bytes_b, i);
+            if ba != bb {
+                return cmp_u64(ba, bb);
+            }
+            i = wrapping_add(i, 1);
+        }
+        return cmp_u64(la, lb);
+    }
+    CMP_NONE
+}
