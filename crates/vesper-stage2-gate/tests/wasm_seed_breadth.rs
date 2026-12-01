@@ -695,3 +695,33 @@ fn main() -> u64 {
         )
     });
 }
+
+/// The cell of an `inout` call argument lives on the cell stack, which no
+/// heap reset frees. The callee resets the heap to a mark older than the
+/// call, allocates over the region the cell used to occupy, and returns: the
+/// caller's write-back must still read its own cell (#4633, the library
+/// front end's `err` cell of #4647).
+#[test]
+fn inout_cell_survives_a_reset_to_an_older_mark() {
+    with_large_stack(|| {
+        check_package(
+            "check-data",
+            r#"use @vesper/check-data::util::{stage2_heap_mark, stage2_heap_reset};
+fn reset_older(inout dst: ChunkSeq[u64], mark: u64) -> u64 {
+    dst.push(5);
+    stage2_heap_reset(mark);
+    let mut s: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for i in 0..200 { s.push(wrapping_add(i, 1)); }
+    s.len()
+}
+fn main() -> u64 {
+    let mut v: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    v.reserve(64);
+    let mark = stage2_heap_mark();
+    let n = reset_older(inout v, mark);
+    wrapping_add(n, v.len())
+}"#,
+            "201",
+        )
+    });
+}

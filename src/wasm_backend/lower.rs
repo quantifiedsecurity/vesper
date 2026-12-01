@@ -20,7 +20,7 @@ use super::{
     analysis::{Handler, Plan, Role},
     host::HostCapability,
     layout::{self, Scalar, Shape},
-    module::Builder,
+    module::{Builder, CELL_LIMIT_AFTER_HEAP, CELL_SP_AFTER_HEAP},
 };
 use crate::{
     ast::*,
@@ -220,6 +220,9 @@ pub(crate) struct Lowerer<'a> {
     pub b: Builder,
     pub funcs: BTreeMap<String, u32>,
     pub heap: u32,
+    /// Whether any handler suspends frames (stack switching): its frames
+    /// cannot share the cell stack.
+    stack_switching: bool,
     pub abort: u32,
     may_abort: bool,
     non_aborting: BTreeSet<&'a str>,
@@ -425,6 +428,10 @@ impl<'a> Lowerer<'a> {
         }
         let heap = b.global(0);
         b.set_heap_global(heap);
+        // The cell stack's pointer and limit, which the module builder reads
+        // as the two globals that follow the heap (`CELL_SP_AFTER_HEAP`).
+        let _cell_sp = b.global(0);
+        let _cell_limit = b.global(0);
         let abort = b.global_i32(0);
         let cps = b.global_i32(0);
         let tail_mark = b.global(0);
@@ -466,6 +473,7 @@ impl<'a> Lowerer<'a> {
             b,
             funcs: BTreeMap::new(),
             heap,
+            stack_switching,
             abort,
             may_abort,
             non_aborting,
@@ -2484,6 +2492,12 @@ struct Emit<'l, 'a> {
     vars: super::analysis::Vars,
     /// The heap pointer at entry, for functions that reclaim at tail calls.
     mark: Option<u32>,
+    /// The local holding the cell stack pointer from before the current
+    /// call's cells (`None`: none pushed).
+    cell_saved: Option<u32>,
+    /// Whether this call keeps its cells in the heap: a tail call never pops
+    /// them.
+    cells_in_heap: bool,
 }
 
 impl<'l, 'a> Emit<'l, 'a> {
@@ -2521,6 +2535,8 @@ impl<'l, 'a> Emit<'l, 'a> {
                 .unwrap_or_default(),
             vars,
             mark: None,
+            cell_saved: None,
+            cells_in_heap: false,
             l,
         };
         let mut mode = None;
@@ -2740,6 +2756,54 @@ impl<'l, 'a> Emit<'l, 'a> {
         ]);
     }
     /// A new block of `bytes` bytes in local `x`.
+    /// The address of a new cell for an `inout` call argument. Cells go on
+    /// the cell stack, which no heap reset frees, and `pop_cells` drops them
+    /// after the call. A callee that resets the heap to a mark older than the
+    /// call would otherwise free a cell its caller still writes back (#4633).
+    /// Calls whose frames can be suspended (stack switching, CPS) and tail
+    /// calls keep their cells in the heap.
+    fn cell_alloc(&mut self) -> u32 {
+        if self.cells_in_heap || self.cps.is_some() || self.l.stack_switching {
+            return self.alloc(layout::SLOT_BYTES);
+        }
+        let sp = self.l.heap + CELL_SP_AFTER_HEAP;
+        let limit = self.l.heap + CELL_LIMIT_AFTER_HEAP;
+        if self.cell_saved.is_none() {
+            let saved = self.local();
+            self.code.extend([I::GlobalGet(sp), I::LocalSet(saved)]);
+            self.cell_saved = Some(saved);
+        }
+        let cell = self.local();
+        self.code.extend([I::GlobalGet(sp), I::LocalSet(cell)]);
+        let slot = self.local();
+        self.code
+            .extend([I::I64Const(layout::SLOT_BYTES_I64), I::LocalSet(slot)]);
+        let next = self.local();
+        self.code.extend([
+            I::LocalGet(cell),
+            I::LocalGet(slot),
+            I::I64Add,
+            I::LocalSet(next),
+            I::LocalGet(next),
+            I::GlobalGet(limit),
+            I::I64GtU,
+            I::If(BlockType::Empty),
+            I::Unreachable,
+            I::End,
+            I::LocalGet(next),
+            I::GlobalSet(sp),
+        ]);
+        cell
+    }
+    /// Pops the cells `cell_alloc` pushed for the current call.
+    fn pop_cells(&mut self) {
+        if let Some(saved) = self.cell_saved.take() {
+            self.code.extend([
+                I::LocalGet(saved),
+                I::GlobalSet(self.l.heap + CELL_SP_AFTER_HEAP),
+            ]);
+        }
+    }
     fn alloc(&mut self, bytes: u64) -> u32 {
         let x = self.local();
         self.code.extend([
@@ -2894,7 +2958,9 @@ impl<'l, 'a> Emit<'l, 'a> {
                     };
                     let key = self.callee_key(inst.dest)?;
                     let params = self.params_of(&key);
+                    self.cells_in_heap = true;
                     let (vals, _) = self.call_args(args, &params)?;
+                    self.cells_in_heap = false;
                     self.reclaim_before_tail_call(&params, &vals)?;
                     for x in &vals {
                         self.get(*x);
@@ -3847,6 +3913,7 @@ impl<'l, 'a> Emit<'l, 'a> {
         args: &[Argument],
         params: &[(Pass, Type)],
     ) -> Result<(Vec<u32>, Writebacks), WasmError> {
+        self.cell_saved = None;
         let mut out = vec![];
         let mut writeback = vec![];
         for (i, a) in args.iter().enumerate() {
@@ -3869,7 +3936,7 @@ impl<'l, 'a> Emit<'l, 'a> {
                 continue;
             }
             let (v, _) = self.read_place(&place.root, &place.path)?;
-            let cell = self.alloc(layout::SLOT_BYTES);
+            let cell = self.cell_alloc();
             self.store(cell, 0, v);
             out.push(cell);
             writeback.push((cell, place, v));
@@ -3890,6 +3957,7 @@ impl<'l, 'a> Emit<'l, 'a> {
             self.write_place(&place.root, &place.path, v)?;
             self.push(I::End);
         }
+        self.pop_cells();
         Ok(())
     }
 

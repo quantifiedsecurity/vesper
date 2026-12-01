@@ -14,6 +14,14 @@ const NONE32: u32 = 4294967295;
 pub const DATA_START: u64 = 16;
 const DATA_ALIGN: u64 = 8;
 pub const PAGE_BYTES: u64 = 65536;
+// The cell stack: static memory between the data and the heap that holds the
+// cells of `inout` call arguments. Each call pushes its cells and pops them
+// after the write-back, so a heap reset in the callee never frees a cell the
+// caller still reads (#4633). 4 MiB is 524,288 eight-byte cells.
+pub const CELL_STACK_BYTES: u64 = 4194304;
+// The cell stack pointer and limit globals follow the heap global.
+const CELL_SP_AFTER_HEAP: u32 = 1;
+const CELL_LIMIT_AFTER_HEAP: u32 = 2;
 
 // Shared with enc.ves's instruction and value type encodings.
 const VT_I32: u8 = 127;
@@ -385,8 +393,16 @@ impl Builder {
         self.heap_global = heap_global;
     }
 
-    pub fn heap_start(in self) -> u64 {
+    // The end of the data and the gap: the cell stack's base.
+    fn data_end(in self) -> u64 {
         wrapping_add(wrapping_add(DATA_START, aligned_data_len(self.data.len())), self.gap)
+    }
+
+    pub fn heap_start(in self) -> u64 {
+        if self.heap_global == NONE32 {
+            return self.data_end();
+        }
+        wrapping_add(self.data_end(), CELL_STACK_BYTES)
     }
 
     // Reserve `bytes` (a multiple of 8) of zeroed static memory after the
@@ -394,7 +410,7 @@ impl Builder {
     // address. Once only.
     pub fn reserve_gap(inout self, bytes: u64) -> u64 {
         self.align_data();
-        let addr = self.heap_start();
+        let addr = self.data_end();
         self.gap_at = self.data.len();
         self.gap = bytes;
         addr
@@ -578,6 +594,14 @@ impl Builder {
                 Option::None => Global { ty: VT_I64, init: 0 },
             };
             let init = if wrapping_u32(i) == self.heap_global {
+                wrapping_i64(heap_start)
+            } else if self.heap_global != NONE32
+                && wrapping_u32(i) == wrapping_add(self.heap_global, CELL_SP_AFTER_HEAP)
+            {
+                wrapping_i64(self.data_end())
+            } else if self.heap_global != NONE32
+                && wrapping_u32(i) == wrapping_add(self.heap_global, CELL_LIMIT_AFTER_HEAP)
+            {
                 wrapping_i64(heap_start)
             } else {
                 global.init

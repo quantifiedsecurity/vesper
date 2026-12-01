@@ -245,6 +245,10 @@ const INVALID_RANGE_PATTERN: u64 = 642;
 // Callable block slots.
 // Cells and value aggregates use one i64 slot per value.
 const ABI_SLOT_BYTES: u64 = 8;
+// The globals after the heap's: the cell stack pointer and limit. Consts do
+// not cross modules: see `CELL_SP_AFTER_HEAP` in src/module.ves.
+const CELL_SP_AFTER_HEAP: u32 = 1;
+const CELL_LIMIT_AFTER_HEAP: u32 = 2;
 const C_EVIDENCE: u64 = 8;
 const C_CAPTURES: u64 = 16;
 const MAX_BLOCKS: u64 = 4096;
@@ -270,6 +274,11 @@ pub struct Em {
     generics: ChunkSeq[u32],
     vars: Vars,
     heap_mark: u32,
+    // The local holding the cell stack pointer from before the current
+    // call's cells (NONE32: none pushed), and whether this call keeps its
+    // cells in the heap instead (a tail call never pops them).
+    cell_saved: u32,
+    cells_in_heap: bool,
     // The body calls `stage2_heap_reset` or `stage2_heap_swap`, so the heap
     // at a return is not this function's own to rewind.
     heap_moves: bool,
@@ -330,6 +339,8 @@ fn em_new(inst: Inst, info: FnInfo, wide: bool) -> Em {
         generics: ChunkSeq::new[u32](),
         vars: vars_new(),
         heap_mark: NONE32,
+        cell_saved: NONE32,
+        cells_in_heap: false,
         heap_moves: false,
         frames: ChunkSeq::new[u64](),
         structured: false,
@@ -542,6 +553,10 @@ pub fn lowerer_new(sink ctx: Cx, sink plan: Plan, max_instructions: u64) -> L ef
     let host = host_new(inout builder, in plan.host, wide);
     let heap = builder.global(0);
     builder.set_heap_global(heap);
+    // The cell stack's pointer and limit, which module.ves reads as the two
+    // globals that follow the heap (`CELL_SP_AFTER_HEAP`).
+    let cell_sp = builder.global(0);
+    let cell_limit = builder.global(0);
     let abort = builder.address_global(wide);
     let cps = builder.address_global(wide);
     let tail_mark = builder.global(0);
@@ -1694,6 +1709,57 @@ impl L {
         self.cur_fn.code.store(off);
     }
 
+    // The globals `L` created after the heap (`CELL_SP_AFTER_HEAP`).
+    fn cell_sp_global(in self) -> u32 {
+        wrapping_add(self.heap, CELL_SP_AFTER_HEAP)
+    }
+
+    fn cell_limit_global(in self) -> u32 {
+        wrapping_add(self.heap, CELL_LIMIT_AFTER_HEAP)
+    }
+
+    // The address of a new cell for an `inout` call argument. Cells go on
+    // the cell stack, which no heap reset frees, and `pop_cells` drops them
+    // after the call. A callee that resets the heap to a mark older than
+    // the call would otherwise free a cell its caller still writes back
+    // (#4633). Calls whose frames can be suspended (stack switching, CPS)
+    // and tail calls keep their cells in the heap.
+    fn cell_alloc(inout self) -> u32 {
+        if self.cur_fn.cells_in_heap || self.cur_fn.cps.active || self.ctx.facts.stack_switching {
+            return self.alloc_block(ABI_SLOT_BYTES);
+        }
+        if self.cur_fn.cell_saved == NONE32 {
+            let saved = self.local();
+            self.cur_fn.code.global_get(self.cell_sp_global());
+            self.cur_fn.code.set(saved);
+            self.cur_fn.cell_saved = saved;
+        }
+        let cell = self.local();
+        self.cur_fn.code.global_get(self.cell_sp_global());
+        self.cur_fn.code.set(cell);
+        let slot = self.const_local(ABI_SLOT_BYTES);
+        let next = self.add_locals(cell, slot);
+        self.cur_fn.code.get(next);
+        self.cur_fn.code.global_get(self.cell_limit_global());
+        self.cur_fn.code.op(OP_I64_GT_U);
+        self.cur_fn.code.open(OP_IF);
+        self.cur_fn.code.op(OP_UNREACHABLE);
+        self.cur_fn.code.op(OP_END);
+        self.cur_fn.code.get(next);
+        self.cur_fn.code.global_set(self.cell_sp_global());
+        cell
+    }
+
+    // Pops the cells `cell_alloc` pushed for the current call.
+    fn pop_cells(inout self) {
+        if self.cur_fn.cell_saved == NONE32 {
+            return;
+        }
+        self.cur_fn.code.get(self.cur_fn.cell_saved);
+        self.cur_fn.code.global_set(self.cell_sp_global());
+        self.cur_fn.cell_saved = NONE32;
+    }
+
     pub fn alloc_block(inout self, bytes: u64) -> u32 {
         let block = self.local();
         self.cur_fn.code.u64_const(bytes);
@@ -2181,7 +2247,9 @@ impl L {
         }
         let (passes, param_tys) = self.params_of(key);
         let mut cells = ChunkSeq::new[Cell]();
+        self.cur_fn.cells_in_heap = true;
         let vals = self.call_args(inc(instr.a), in passes, in param_tys, inout cells);
+        self.cur_fn.cells_in_heap = false;
         self.reclaim_before_tail_call(in param_tys, in vals);
         for k in 0..vals.len() {
             self.cur_fn.code.get(u32_at(in vals, k));
@@ -3587,7 +3655,7 @@ impl L {
         let index = self.value(self.ctx.ir.word(inc(indexed.a)));
         let path = self.ctx.ir.word(inc(read.a));
         let val = self.value(value);
-        let cell = self.alloc_block(ABI_SLOT_BYTES);
+        let cell = self.cell_alloc();
         self.store(cell, 0, val);
         cells.push(Cell { cell: cell, root: root, path: path, index_local: index, orig: val });
         Option::Some(cell)
@@ -3603,6 +3671,7 @@ impl L {
         inout cells: ChunkSeq[Cell]
     ) -> ChunkSeq[u32] eff [Fail[WErr]] {
         let mut r#out = ChunkSeq::new[u32]();
+        self.cur_fn.cell_saved = NONE32;
         let n = self.ctx.ir.word(at);
         for i in 0..n {
             let arg_at = add(inc(at), wrapping_mul(i, 4));
@@ -3649,7 +3718,7 @@ impl L {
                     Fail::raise(werr(K_INVALID, 0, 211));
                 }
                 let val = self.value(vid);
-                let cell = self.alloc_block(ABI_SLOT_BYTES);
+                let cell = self.cell_alloc();
                 self.store(cell, 0, val);
                 r#out.push(cell);
                 continue;
@@ -3667,7 +3736,7 @@ impl L {
             }
             let segs = self.path_names(path);
             let (val, place_ty) = self.read_place(root_sym, in segs);
-            let cell = self.alloc_block(ABI_SLOT_BYTES);
+            let cell = self.cell_alloc();
             self.store(cell, 0, val);
             r#out.push(cell);
             cells.push(Cell { cell: cell, root: root_sym, path: path, index_local: NONE32, orig: val });
@@ -3701,6 +3770,7 @@ impl L {
                 Option::None => {},
             }
         }
+        self.pop_cells();
     }
 
     fn call(inout self, at: u64) eff [Fail[WErr]] {
@@ -3784,6 +3854,7 @@ impl L {
             };
             match self.region_operation(opname, label, result_ty, first_ty, in vals) {
                 Option::Some(result) => {
+                    self.pop_cells();
                     self.set_value(dest_val, result);
                     return;
                 },

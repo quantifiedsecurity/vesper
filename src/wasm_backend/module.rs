@@ -14,6 +14,14 @@ pub(crate) const DATA_START: u64 = 16;
 const DATA_ALIGN: usize = 8;
 /// Bytes of one Wasm linear-memory page.
 const PAGE_BYTES: u64 = 65536;
+/// The cell stack: static memory between the data and the heap that holds
+/// the cells of `inout` call arguments. Each call pushes its cells and pops
+/// them after the write-back, so a heap reset in the callee never frees a
+/// cell the caller still reads (#4633). 4 MiB is 524,288 eight-byte cells.
+pub(crate) const CELL_STACK_BYTES: u64 = 4_194_304;
+/// The cell stack pointer and limit globals follow the heap global.
+pub(crate) const CELL_SP_AFTER_HEAP: u32 = 1;
+pub(crate) const CELL_LIMIT_AFTER_HEAP: u32 = 2;
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum TypeDef {
@@ -114,8 +122,15 @@ impl Builder {
     pub(crate) fn set_heap_global(&mut self, global: u32) {
         self.heap_global = Some(global);
     }
-    pub(crate) fn heap_start(&self) -> u64 {
+    /// The end of the data: the cell stack's base.
+    fn data_end(&self) -> u64 {
         DATA_START + self.data.len().next_multiple_of(DATA_ALIGN) as u64
+    }
+    pub(crate) fn heap_start(&self) -> u64 {
+        if self.heap_global.is_none() {
+            return self.data_end();
+        }
+        self.data_end() + CELL_STACK_BYTES
     }
     /// A mutable `i64` global with the given initial value.
     pub(crate) fn global(&mut self, init: i64) -> u32 {
@@ -210,6 +225,10 @@ impl Builder {
         let mut globals = GlobalSection::new();
         for (i, &(val_type, init)) in self.globals.iter().enumerate() {
             let init = if self.heap_global == Some(i as u32) {
+                heap_start as i64
+            } else if self.heap_global.map(|h| h + CELL_SP_AFTER_HEAP) == Some(i as u32) {
+                self.data_end() as i64
+            } else if self.heap_global.map(|h| h + CELL_LIMIT_AFTER_HEAP) == Some(i as u32) {
                 heap_start as i64
             } else {
                 init
