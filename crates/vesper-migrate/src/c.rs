@@ -181,13 +181,22 @@ fn function_attributes<'a>(
                                 _ => BTreeSet::new(),
                             };
                             for arg in &a.arguments {
-                                let i = eval(&arg.node, consts)
-                                    .and_then(|v| usize::try_from(v).ok())
-                                    .filter(|v| *v >= 1)
-                                    .ok_or(
-                                        "`nonnull` arguments must be 1-based parameter indices",
-                                    )?;
-                                set.insert(i);
+                                let evaluated =
+                                    eval(&arg.node, consts).and_then(|v| i64::try_from(v).ok());
+                                let eval_ok = evaluated.is_some();
+                                let val = evaluated.unwrap_or(0);
+                                #[cfg(feature = "vesper-port")]
+                                let valid =
+                                    crate::binding::migrate_c_nonnull_arg_valid(eval_ok, val);
+                                #[cfg(not(feature = "vesper-port"))]
+                                let valid = eval_ok && val >= 1;
+                                if !valid {
+                                    return Err(
+                                        "`nonnull` arguments must be 1-based parameter indices"
+                                            .to_owned(),
+                                    );
+                                }
+                                set.insert(val as usize);
                             }
                             nonnull = NonnullAttr::Indices(set);
                         }
