@@ -29,6 +29,7 @@ unsafe extern "C" {
     fn vesper_beacon_arrow_otap_ipc_check_buffer_desc(offset: i64, length: i64, body_len: i64) -> i64;
     fn vesper_beacon_arrow_otap_ipc_check_buffer_width(length: i64, width: i64) -> i64;
     fn vesper_beacon_arrow_otap_ipc_check_field_node(node_len: i64, null_count: i64, max_values: i64, bitmap_len: i64, has_neg: i64) -> i64;
+    fn vesper_beacon_arrow_otap_ipc_compressed_buf_len(raw: *mut u64, budget: *mut u64, decoded_len: *mut u64, is_uncompressed: *mut u64) -> i64;
     fn vesper_beacon_arrow_otap_ipc_message_prefix(bytes: *mut u64, meta_len: *mut u64) -> i64;
     fn vesper_beacon_arrow_otap_parse_tracestate(raw: *mut u64, out: *mut u64, out_len: *mut u64) -> i64;
     fn vesper_beacon_arrow_otap_quasi_decode(values: *mut u64, same: *mut u64, max_id: i64, out: *mut u64) -> i64;
@@ -220,6 +221,24 @@ pub fn otap_ipc_check_field_node(node_len: u64, null_count: u64, max_values: u64
     // every handle passed is owned or borrowed as its mode requires.
     let raw = unsafe { vesper_beacon_arrow_otap_ipc_check_field_node(node_len as i64, null_count as i64, max_values as i64, bitmap_len as i64, has_neg as i64) };
     raw as u64
+}
+
+/// Calls `otap_ipc_compressed_buf_len` of the Vesper library `beacon_arrow` (`vesper_beacon_arrow_otap_ipc_compressed_buf_len`).
+pub fn otap_ipc_compressed_buf_len(raw: &[u8], budget: &mut u64, decoded_len: &mut u64, is_uncompressed: &mut bool) -> u64 {
+    let mut arg_budget = [0u64; <u64 as Abi>::WORDS];
+    Abi::put(&*budget, &mut arg_budget);
+    let mut arg_decoded_len = [0u64; <u64 as Abi>::WORDS];
+    Abi::put(&*decoded_len, &mut arg_decoded_len);
+    let mut arg_is_uncompressed = [0u64; <bool as Abi>::WORDS];
+    Abi::put(&*is_uncompressed, &mut arg_is_uncompressed);
+    // SAFETY: `vesper_beacon_arrow_otap_ipc_compressed_buf_len` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw_ = vesper_port_abi::with_slice(raw, |view_raw| unsafe { vesper_beacon_arrow_otap_ipc_compressed_buf_len(view_raw, arg_budget.as_mut_ptr(), arg_decoded_len.as_mut_ptr(), arg_is_uncompressed.as_mut_ptr()) });
+    *budget = <u64 as Abi>::get(&arg_budget);
+    *decoded_len = <u64 as Abi>::get(&arg_decoded_len);
+    *is_uncompressed = <bool as Abi>::get(&arg_is_uncompressed);
+    raw_ as u64
 }
 
 /// Calls `otap_ipc_message_prefix` of the Vesper library `beacon_arrow` (`vesper_beacon_arrow_otap_ipc_message_prefix`).

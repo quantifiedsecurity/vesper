@@ -49,8 +49,6 @@ const MESSAGE_PREFIX_BYTES: usize = CONTINUATION.len() + size_of::<u32>();
 pub(crate) const IPC_ALIGNMENT: usize = 8;
 /// Little-endian `i64` uncompressed length in front of each compressed buffer.
 const COMPRESSED_LENGTH_PREFIX_BYTES: usize = size_of::<i64>();
-/// Length prefix value marking a buffer stored without compression.
-const UNCOMPRESSED_BUFFER: i64 = -1;
 /// Element width of a buffer that has none: a validity bitmap, a boolean
 /// values bitmap or raw bytes.
 const NO_WIDTH: u64 = 0;
@@ -74,6 +72,10 @@ const NODE_OK: u64 = 0;
 const NODE_INVALID: u64 = 1;
 const NODE_ROW_LIMIT: u64 = 2;
 const NODE_SHORT_BITMAP: u64 = 3;
+const COMP_OK: u64 = 0;
+const COMP_NO_PREFIX: u64 = 1;
+const COMP_NEG_LEN: u64 = 2;
+const COMP_TOO_LARGE: u64 = 3;
 /// Bits of an integer type's byte.
 const BITS_PER_BYTE: u64 = u8::BITS as u64;
 
@@ -335,20 +337,26 @@ fn decompress_body(
         let raw = &body[start..end];
         let offset = out.len();
         if !raw.is_empty() {
-            if raw.len() < COMPRESSED_LENGTH_PREFIX_BYTES {
-                return Err(bad("compressed buffer without a length prefix"));
+            let mut budget_u64 = *budget as u64;
+            let mut decoded_len_u64 = 0u64;
+            let mut is_uncompressed = false;
+            match crate::binding::otap_ipc_compressed_buf_len(
+                raw,
+                &mut budget_u64,
+                &mut decoded_len_u64,
+                &mut is_uncompressed,
+            ) {
+                COMP_OK => {}
+                COMP_NO_PREFIX => return Err(bad("compressed buffer without a length prefix")),
+                COMP_NEG_LEN => return Err(bad("negative uncompressed length")),
+                COMP_TOO_LARGE => return Err(DecodeError::DecompressedTooLarge),
+                _ => unreachable!("unexpected compressed buf len code"),
             }
-            let (prefix, data) = raw.split_at(COMPRESSED_LENGTH_PREFIX_BYTES);
-            let declared = i64::from_le_bytes(prefix.try_into().expect("8 bytes"));
-            let decoded_len = if declared == UNCOMPRESSED_BUFFER {
-                data.len()
-            } else {
-                usize::try_from(declared).map_err(|_| bad("negative uncompressed length"))?
-            };
-            *budget = budget
-                .checked_sub(decoded_len)
-                .ok_or(DecodeError::DecompressedTooLarge)?;
-            if declared == UNCOMPRESSED_BUFFER {
+            *budget = budget_u64 as usize;
+            let decoded_len =
+                usize::try_from(decoded_len_u64).map_err(|_| DecodeError::DecompressedTooLarge)?;
+            let data = &raw[COMPRESSED_LENGTH_PREFIX_BYTES..];
+            if is_uncompressed {
                 out.extend_from_slice(data);
             } else {
                 let decoded = zstd::bulk::decompress(data, decoded_len)
