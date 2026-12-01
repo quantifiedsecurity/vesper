@@ -7,9 +7,8 @@
 //!   back after the call, on every exit including an abort.
 //! * The acyclic block graph is emitted in topological order inside nested
 //!   `block`s, so every forward edge is a `br` to the end of the block that
-//!   precedes its target. Cyclic non-CPS bodies dispatch their IR blocks
-//!   inside a Wasm loop. A direct call in tail position in an acyclic body
-//!   is a `return_call`.
+//!   precedes its target. The dominator tree gives cyclic non-CPS bodies
+//!   their Wasm loop and block labels. Direct tail calls use `return_call`.
 //! * Aborts (`Fail`, clauses that drop their continuation) set the `abort`
 //!   global to the target handler frame and return; calls that could set it check it.
 //! * Handlers are frames in linear memory. Each dynamic evidence key
@@ -2926,11 +2925,9 @@ impl<'l, 'a> Emit<'l, 'a> {
         {
             return Err(self.err(Unsupported::Operation, crate::loops::WASM_REFUSAL));
         }
-        let Some(order) = topological(f) else {
-            return self.cyclic_body();
-        };
-        let position: BTreeMap<usize, usize> =
-            order.iter().enumerate().map(|(p, b)| (*b, p)).collect();
+        let (order, acyclic) = topological(f).ok_or_else(|| {
+            WasmError::Invalid(format!("{}: invalid Place IR block graph", self.name))
+        })?;
         // Block parameters get their locals up front: a join whose every
         // predecessor became a tail call is still emitted (unreachable).
         for b in &f.blocks {
@@ -2938,6 +2935,21 @@ impl<'l, 'a> Emit<'l, 'a> {
                 self.dest(*p);
             }
         }
+        let marked_loop = f
+            .blocks
+            .iter()
+            .flat_map(|b| &b.instructions)
+            .any(|i| matches!(i.op, Op::Loop));
+        if !acyclic || marked_loop {
+            if self.cps.is_some() {
+                return Err(self.err(Unsupported::Operation, crate::loops::WASM_REFUSAL));
+            }
+            self.structured_body(&order)?;
+            self.push(I::End);
+            return Ok(());
+        }
+        let position: BTreeMap<usize, usize> =
+            order.iter().enumerate().map(|(p, b)| (*b, p)).collect();
         for _ in 1..order.len() {
             self.push(I::Block(BlockType::Empty));
         }
@@ -2949,39 +2961,6 @@ impl<'l, 'a> Emit<'l, 'a> {
             if pos > 0 {
                 self.push(I::End);
             }
-            let block = &f.blocks[bi];
-            let tail_call = block.instructions.last().is_some_and(|last| {
-                self.tail_callable(last) && super::analysis::flows_to_return(f, bi, last.dest, 0)
-            });
-            let n = block.instructions.len();
-            for (ii, inst) in block.instructions.iter().enumerate() {
-                if tail_call && ii + 1 == n {
-                    let Op::Call { args, .. } = &inst.op else {
-                        unreachable!()
-                    };
-                    let key = self.callee_key(inst.dest)?;
-                    let params = self.params_of(&key);
-                    self.cells_in_heap = true;
-                    let (vals, _) = self.call_args(args, &params)?;
-                    self.cells_in_heap = false;
-                    self.reclaim_before_tail_call(&params, &vals)?;
-                    for x in &vals {
-                        self.get(*x);
-                    }
-                    if let Some(mark) = self.mark
-                        && self.l.reclaiming(&key)
-                    {
-                        self.code
-                            .extend([I::LocalGet(mark), I::GlobalSet(self.l.tail_mark)]);
-                    }
-                    self.push(I::ReturnCall(self.l.funcs[&key]));
-                    continue;
-                }
-                self.instruction(inst)?;
-            }
-            if tail_call {
-                continue;
-            }
             let depth = |target: usize| -> Result<u32, WasmError> {
                 let p = position[&target];
                 if p <= pos {
@@ -2989,143 +2968,146 @@ impl<'l, 'a> Emit<'l, 'a> {
                 }
                 Ok((p - pos - 1) as u32)
             };
-            match &block.terminator {
-                Terminator::Return(v) => self.emit_return(*v)?,
-                Terminator::Jump { block: t, args } => {
-                    for (a, p) in args.iter().zip(&f.blocks[*t].params) {
-                        let x = self.value(*a)?;
-                        let y = self.dest(*p);
-                        self.code.extend([I::LocalGet(x), I::LocalSet(y)]);
-                    }
-                    let d = depth(*t)?;
-                    self.push(I::Br(d));
-                }
-                Terminator::Branch { condition, yes, no } => {
-                    let c = self.value(*condition)?;
-                    let (dy, dn) = (depth(*yes)?, depth(*no)?);
-                    self.code
-                        .extend([I::LocalGet(c), I::I32WrapI64, I::BrIf(dy), I::Br(dn)]);
-                }
-                Terminator::Match { value, arms } => {
-                    let v = self.value(*value)?;
-                    let ty = self.vty(*value);
-                    for (p, t) in arms {
-                        self.condition(p, v, &ty)?;
-                        let d = depth(*t)?;
-                        self.push(I::BrIf(d));
-                    }
-                    self.push(I::Unreachable);
-                }
-                Terminator::Unreachable => self.push(I::Unreachable),
-            }
+            self.block_code(bi, depth)?;
         }
         self.push(I::End);
         Ok(())
     }
 
-    fn cyclic_body(&mut self) -> Result<(), WasmError> {
-        if self.cps.is_some() {
-            return Err(self.err(Unsupported::Operation, crate::loops::WASM_REFUSAL));
-        }
-        let function = self.f;
-        let count = function.blocks.len() as u32;
-        // Loops do not give an emission order for SSA definitions. Allocate
-        // every result before emitting uses, including block arguments.
-        for block in &function.blocks {
-            for value in block
-                .params
-                .iter()
-                .copied()
-                .chain(block.instructions.iter().map(|i| i.dest))
-            {
-                self.dest(value);
+    fn block_code(
+        &mut self,
+        bi: usize,
+        depth: impl Fn(usize) -> Result<u32, WasmError>,
+    ) -> Result<(), WasmError> {
+        let f = self.f;
+        let block = &f.blocks[bi];
+        let tail_call = block.instructions.last().is_some_and(|last| {
+            self.tail_callable(last) && super::analysis::flows_to_return(f, bi, last.dest, 0)
+        });
+        let n = block.instructions.len();
+        for (ii, inst) in block.instructions.iter().enumerate() {
+            if tail_call && ii + 1 == n {
+                let Op::Call { args, .. } = &inst.op else {
+                    unreachable!()
+                };
+                let key = self.callee_key(inst.dest)?;
+                let params = self.params_of(&key);
+                self.cells_in_heap = true;
+                let (vals, _) = self.call_args(args, &params)?;
+                self.cells_in_heap = false;
+                self.reclaim_before_tail_call(&params, &vals)?;
+                for x in &vals {
+                    self.get(*x);
+                }
+                if let Some(mark) = self.mark
+                    && self.l.reclaiming(&key)
+                {
+                    self.code
+                        .extend([I::LocalGet(mark), I::GlobalSet(self.l.tail_mark)]);
+                }
+                self.push(I::ReturnCall(self.l.funcs[&key]));
+                continue;
+            }
+            if !matches!(inst.op, Op::Loop) {
+                self.instruction(inst)?;
             }
         }
-        let pc = self.local();
-        self.code.extend([
-            I::I64Const(0),
-            I::LocalSet(pc),
-            I::Block(BlockType::Empty),
-            I::Loop(BlockType::Empty),
-        ]);
-        for _ in &function.blocks {
-            self.push(I::Block(BlockType::Empty));
+        if tail_call {
+            return Ok(());
         }
-        self.code.extend([
-            I::LocalGet(pc),
-            I::I32WrapI64,
-            I::BrTable((0..count).collect::<Vec<_>>().into(), count + 1),
-        ]);
-        for (index, block) in function.blocks.iter().enumerate() {
-            self.push(I::End);
-            for instruction in &block.instructions {
-                if !matches!(instruction.op, Op::Loop) {
-                    self.instruction(instruction)?;
+        match &block.terminator {
+            Terminator::Return(v) => self.emit_return(*v)?,
+            Terminator::Jump { block: t, args } => {
+                for (a, p) in args.iter().zip(&f.blocks[*t].params) {
+                    let x = self.value(*a)?;
+                    let y = self.dest(*p);
+                    self.code.extend([I::LocalGet(x), I::LocalSet(y)]);
                 }
+                let d = depth(*t)?;
+                self.push(I::Br(d));
             }
-            let depth = count - index as u32 - 1;
-            match &block.terminator {
-                Terminator::Return(value) => self.emit_return(*value)?,
-                Terminator::Jump {
-                    block: target,
-                    args,
-                } => {
-                    let params = function
-                        .blocks
-                        .get(*target)
-                        .map(|block| &block.params)
-                        .filter(|params| params.len() == args.len())
-                        .ok_or_else(|| {
-                            WasmError::Invalid(format!(
-                                "{}: invalid Place IR jump to block {target}",
-                                self.name
-                            ))
-                        })?;
-                    // All arguments are read before any destination is
-                    // changed, so parallel assignments can swap values.
-                    for argument in args {
-                        let value = self.value(*argument)?;
-                        self.get(value);
-                    }
-                    for parameter in params.iter().rev() {
-                        let slot = self.dest(*parameter);
-                        self.push(I::LocalSet(slot));
-                    }
-                    self.dispatch_jump(pc, *target, depth);
-                }
-                Terminator::Branch { condition, yes, no } => {
-                    let condition = self.value(*condition)?;
-                    self.code.extend([
-                        I::I64Const(*yes as i64),
-                        I::I64Const(*no as i64),
-                        I::LocalGet(condition),
-                        I::I32WrapI64,
-                        I::Select,
-                        I::LocalSet(pc),
-                        I::Br(depth),
-                    ]);
-                }
-                Terminator::Match { value, arms } => {
-                    let slot = self.value(*value)?;
-                    let ty = self.vty(*value);
-                    for (pattern, target) in arms {
-                        self.condition(pattern, slot, &ty)?;
-                        self.push(I::If(BlockType::Empty));
-                        self.dispatch_jump(pc, *target, depth + 1);
-                        self.push(I::End);
-                    }
-                    self.push(I::Unreachable);
-                }
-                Terminator::Unreachable => self.push(I::Unreachable),
+            Terminator::Branch { condition, yes, no } => {
+                let c = self.value(*condition)?;
+                let (dy, dn) = (depth(*yes)?, depth(*no)?);
+                self.code
+                    .extend([I::LocalGet(c), I::I32WrapI64, I::BrIf(dy), I::Br(dn)]);
             }
+            Terminator::Match { value, arms } => {
+                let v = self.value(*value)?;
+                let ty = self.vty(*value);
+                for (p, t) in arms {
+                    self.condition(p, v, &ty)?;
+                    let d = depth(*t)?;
+                    self.push(I::BrIf(d));
+                }
+                self.push(I::Unreachable);
+            }
+            Terminator::Unreachable => self.push(I::Unreachable),
         }
-        self.code.extend([I::End, I::End, I::Unreachable, I::End]);
         Ok(())
     }
 
-    fn dispatch_jump(&mut self, pc: u32, target: usize, depth: u32) {
-        self.code
-            .extend([I::I64Const(target as i64), I::LocalSet(pc), I::Br(depth)]);
+    /// Structure the dominator tree in the same order as the Vesper emitter.
+    fn structured_body(&mut self, order: &[usize]) -> Result<(), WasmError> {
+        enum Action {
+            Visit(usize),
+            OpenBlock(usize),
+            OpenLoop(usize),
+            Emit(usize),
+            CloseBlock,
+            CloseLoop,
+        }
+
+        let (children, headers) = dominator_tree(self.f, order);
+        let mut pending = vec![Action::Visit(0)];
+        let mut frames = Vec::new();
+        while let Some(action) = pending.pop() {
+            match action {
+                Action::Visit(block) => {
+                    if headers[block] {
+                        pending.push(Action::CloseLoop);
+                    }
+                    for &child in children[block].iter().rev() {
+                        pending.extend([Action::Visit(child), Action::CloseBlock]);
+                    }
+                    pending.push(Action::Emit(block));
+                    for &child in &children[block] {
+                        pending.push(Action::OpenBlock(child));
+                    }
+                    if headers[block] {
+                        pending.push(Action::OpenLoop(block));
+                    }
+                }
+                Action::OpenBlock(block) => {
+                    frames.push(block);
+                    self.push(I::Block(BlockType::Empty));
+                }
+                Action::OpenLoop(block) => {
+                    frames.push(block);
+                    self.push(I::Loop(BlockType::Empty));
+                }
+                Action::CloseBlock | Action::CloseLoop => {
+                    frames.pop();
+                    self.push(I::End);
+                    if matches!(action, Action::CloseLoop) {
+                        self.push(I::Unreachable);
+                    }
+                }
+                Action::Emit(block) => self.block_code(block, |target| {
+                    frames
+                        .iter()
+                        .rev()
+                        .position(|&block| block == target)
+                        .map(|depth| depth as u32)
+                        .ok_or_else(|| {
+                            WasmError::Invalid(format!(
+                                "unstructured Place IR edge to block {target}"
+                            ))
+                        })
+                })?,
+            }
+        }
+        Ok(())
     }
 
     /// Region reset before a tail call (see `reclaim`).
@@ -4875,27 +4857,32 @@ fn type_mentions(t: &Type, generics: &BTreeSet<String>) -> bool {
 }
 
 /// Reachable blocks from 0 in a topological order, or `None` if cyclic.
-fn topological(f: &FunctionIr) -> Option<Vec<usize>> {
-    fn succ(t: &Terminator) -> Vec<usize> {
-        match t {
-            Terminator::Jump { block, .. } => vec![*block],
-            Terminator::Branch { yes, no, .. } => vec![*yes, *no],
-            Terminator::Match { arms, .. } => arms.iter().map(|(_, b)| *b).collect(),
-            _ => vec![],
-        }
+fn successors(t: &Terminator) -> Vec<usize> {
+    match t {
+        Terminator::Jump { block, .. } => vec![*block],
+        Terminator::Branch { yes, no, .. } => vec![*yes, *no],
+        Terminator::Match { arms, .. } => arms.iter().map(|(_, b)| *b).collect(),
+        _ => vec![],
     }
+}
+
+fn topological(f: &FunctionIr) -> Option<(Vec<usize>, bool)> {
     // DFS colours of a block.
     const UNSEEN: u8 = 0;
     const ON_STACK: u8 = 1;
     const DONE: u8 = 2;
     let n = f.blocks.len();
+    if n == 0 {
+        return None;
+    }
     let mut state = vec![UNSEEN; n];
     let mut post = vec![];
+    let mut acyclic = true;
     // Iterative DFS: (block, next successor index).
     let mut stack = vec![(0usize, 0usize)];
     state[0] = ON_STACK;
     while let Some((b, i)) = stack.pop() {
-        let s = succ(&f.blocks[b].terminator);
+        let s = successors(&f.blocks[b].terminator);
         if i < s.len() {
             stack.push((b, i + 1));
             let t = *s.get(i)?;
@@ -4907,7 +4894,7 @@ fn topological(f: &FunctionIr) -> Option<Vec<usize>> {
                     state[t] = ON_STACK;
                     stack.push((t, 0));
                 }
-                ON_STACK => return None,
+                ON_STACK => acyclic = false,
                 _ => {}
             }
         } else {
@@ -4916,5 +4903,59 @@ fn topological(f: &FunctionIr) -> Option<Vec<usize>> {
         }
     }
     post.reverse();
-    Some(post)
+    Some((post, acyclic))
+}
+
+fn dominator_tree(f: &FunctionIr, order: &[usize]) -> (Vec<Vec<usize>>, Vec<bool>) {
+    let mut ranks = vec![usize::MAX; f.blocks.len()];
+    let mut predecessors = vec![Vec::new(); f.blocks.len()];
+    let mut headers = vec![false; f.blocks.len()];
+    let mut parents = vec![None; f.blocks.len()];
+    for (rank, &block) in order.iter().enumerate() {
+        ranks[block] = rank;
+    }
+    for &block in order {
+        for successor in successors(&f.blocks[block].terminator) {
+            predecessors[successor].push(block);
+            headers[successor] |= ranks[successor] <= ranks[block];
+        }
+    }
+    let entry = order[0];
+    parents[entry] = Some(entry);
+    loop {
+        let mut changed = false;
+        for &block in &order[1..] {
+            let parent = predecessors[block]
+                .iter()
+                .copied()
+                .filter(|&pred| parents[pred].is_some())
+                .reduce(|left, right| common_dominator(&parents, &ranks, left, right));
+            changed |= parents[block] != parent;
+            parents[block] = parent;
+        }
+        if !changed {
+            break;
+        }
+    }
+    let mut children = vec![Vec::new(); f.blocks.len()];
+    for &block in &order[1..] {
+        children[parents[block].expect("each reachable block has a dominator")].push(block);
+    }
+    (children, headers)
+}
+
+fn common_dominator(
+    parents: &[Option<usize>],
+    ranks: &[usize],
+    mut left: usize,
+    mut right: usize,
+) -> usize {
+    while left != right {
+        if ranks[left] > ranks[right] {
+            left = parents[left].expect("defined dominator");
+        } else {
+            right = parents[right].expect("defined dominator");
+        }
+    }
+    left
 }

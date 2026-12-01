@@ -130,12 +130,6 @@ pub fn configs() -> [WasmOptions; 4] {
     ]
 }
 
-/// Rust's refusal of `loop`, `for`, `break` and `return`, which the port
-/// lowers (structured control flow over the cyclic block graph).
-fn loop_refusal(e: &WasmError) -> bool {
-    matches!(e, WasmError::Unsupported { detail, .. } if detail == vesper::loops::WASM_REFUSAL)
-}
-
 /// Rust's refusal of an operation: loops, and the sequence, string and
 /// integer conversion operations the port lowers (#1506), of `u128`,
 /// which the port lowers as a 16-byte block (#1508), of `f32`, which
@@ -908,6 +902,15 @@ const LOOP_PROGRAMS: &[&str] = &[
     "fn collatz(n0: i64) -> i64 { let mut n = n0; let mut k: i64 = 0; loop { if n == 1 { break; } \
      if n % 2 == 0 { n = n / 2; } else { n = wrapping_add(wrapping_mul(n, 3), 1); } k = wrapping_add(k, 1); } k } \
      fn main() -> i64 { let mut best: i64 = 0; for i in 1..300 { let c = collatz(i); if c > best { best = c; } } best }",
+    r#"gen fn numbers(end: u64) -> u64 {
+         let mut i: u64 = 0;
+         while i < end { yield i; i = wrapping_add(i, 1); }
+     }
+     fn main() -> u64 {
+         let mut total: u64 = 0;
+         for i in numbers(10) { total = wrapping_add(total, i); }
+         total
+     }"#,
 ];
 
 #[test]
@@ -1120,17 +1123,22 @@ fn loops_run_like_the_evaluator() {
         assert!(c.diagnostics.is_empty(), "#{i}: {:?}", c.diagnostics);
         let expected = evaluate(&c.world);
         for (k, o) in configs().iter().enumerate() {
-            let rust = wasm_backend::compile(&c.world, "main", o);
-            assert!(
-                matches!(&rust, Err(e) if loop_refusal(e)),
-                "#{i} [{k}]: Rust now accepts loops; compare byte for byte instead"
-            );
+            let rust = wasm_backend::compile(&c.world, "main", o)
+                .unwrap_or_else(|error| panic!("#{i} [{k}]: Rust refused {src}: {error}"));
             let program = backend_program(&c.world, o).expect("program");
             let input = wasm_input(&c.world, &program, "main", o).expect("input");
             let (core, wit) = match outcome(&f.words(&input)) {
                 Outcome::Module { core, wit, .. } => (core, wit),
                 o => panic!("#{i} [{k}]: the port refused {src}: {o:?}"),
             };
+            assert_eq!(wit, rust.wit, "#{i} [{k}]: WIT differs");
+            assert!(
+                core == rust.core,
+                "#{i} [{k}]: Wasm differs, first differing byte: {:?}",
+                core.iter()
+                    .zip(&rust.core)
+                    .position(|(port, seed)| port != seed)
+            );
             let component = wrap(core, &wit, o.world);
             let got = run_main(&component, false);
             assert!(
