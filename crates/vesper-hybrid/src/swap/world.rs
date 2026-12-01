@@ -6,17 +6,14 @@
 
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
-use super::{Registry, Swap, env_off, on, open, stats};
+use super::{Registry, Swap, env_off, on, pass, stats};
 
 /// Worlds whose declarations the Vesper collector answered.
 static WORLD_CALLS: AtomicU64 = AtomicU64::new(0);
 /// The world swap's costs (`rust` and `differ`: the session's encoding).
 static COST: stats::Cost = stats::Cost::new("world");
 
-pub(super) const SWAPS: &[Swap] = &[open(
-    "world",
-    "WorldDecls from @vesper/check-collect: 0 differ on 302 checked corpus modules (tests/self_host_check_collect.rs); no flip-gate configuration",
-)];
+pub(super) const SWAPS: &[Swap] = &[pass("world", "world", "#5043")];
 
 /// The driver's hook, not a registry slot.
 pub(super) fn register(_: &mut Registry) {}
