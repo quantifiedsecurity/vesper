@@ -11363,3 +11363,66 @@ fn vesper_dyn_call_bodies_match() {
         assert!(total.is_clean(), "{}", total.summary());
     });
 }
+
+/// A tuple pattern over a call result whose fields are a struct holding a
+/// sequence (`(ok, body)`) or two copy structs with one name unused
+/// (`(q, _r)`), as `lock_json` and `do_analyze_pairs` write them.
+const BIND_FIELDS: &str = "
+copy struct W {
+    hi: u64,
+    lo: u64
+}
+fn divrem(a: W, d: u64) -> (W, W) {
+    (W { hi: a.hi, lo: wrapping_add(a.lo, d) }, W { hi: d, lo: a.lo })
+}
+fn first_quot(n: u64) -> u64 {
+    let mut c = W { hi: 1, lo: n };
+    let mut acc: u64 = 0;
+    for j in 0..3 {
+        let (q, r) = divrem(c, wrapping_add(j, 1));
+        c = q;
+        acc = wrapping_add(acc, wrapping_add(c.lo, j));
+    }
+    acc
+}
+fn read(n: u64) -> (bool, ChunkSeq[u8]) {
+    let mut s = ChunkSeq::new[u8]();
+    s.push(7);
+    (n > 3, s)
+}
+fn dump(n: u64) -> u64 {
+    let (ok, body) = read(n);
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if !ok {
+        r#out.push(33);
+    }
+    r#out.extend(in body.as_slice());
+    r#out.len()
+}
+fn main() -> u64 {
+    wrapping_add(first_quot(5), wrapping_add(dump(2), dump(9)))
+}
+";
+
+const BIND_FIELDS_FUNCTIONS: &[&str] = &["first_quot", "dump"];
+
+#[test]
+fn vesper_bind_fields_bodies_match() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(BIND_FIELDS);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        EMITTED_NAMES.with(|n| n.borrow_mut().clear());
+        let total = both("bind_fields", &checked.world, true);
+        let names = EMITTED_NAMES.with(|n| n.take());
+        eprintln!("bind_fields: {}; emitted {names:?}", total.summary());
+        for f in BIND_FIELDS_FUNCTIONS {
+            assert!(
+                names.iter().any(|n| n == f),
+                "{f} was not emitted from Vesper ({names:?})"
+            );
+        }
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
