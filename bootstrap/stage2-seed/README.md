@@ -25,3 +25,12 @@ aspect bootstrap stage2 -- refresh-seed
 
 The task runs the same chain under the pinned Wasmtime CLI and replaces
 `stage2.wasm` with B. Commit the refreshed seed in its own pull request.
+
+## Seed heap
+
+A compiler's own heap is fixed when it is built. A seed built by a 4 GiB
+compiler can use only 4 GiB, and stage A on main needs about 3.9 GiB, so
+source growth made the seed run out of memory: Stage 2 reports that as a
+bare `unreachable` trap (#4612). Build the seed with
+`VESPER_STAGE2_HEAP_PAGES=262144` (a 64-bit heap, as `//:stage2_compiler`
+uses) so stage A has room.
