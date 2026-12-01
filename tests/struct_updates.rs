@@ -72,6 +72,26 @@ fn update_preserves_operand_order_and_moves_retained_fields() {
 }
 
 #[test]
+fn nested_update_replacements_do_not_spawn_recursive_probes() {
+    let mut replacement = "42u64".to_owned();
+    for _ in 0..18 {
+        replacement =
+            format!("Cell {{ value: {replacement}, ..{{ Cell {{ value: 0u64 }} }} }}.value");
+    }
+    let source =
+        format!("copy struct Cell[T: copy] {{ value: T }}\nfn main() -> u64 {{ {replacement} }}");
+    let checked = checked(&source);
+    assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+    assert_eq!(
+        Runtime::new(&checked.world)
+            .run("main", vec![])
+            .unwrap()
+            .to_string(),
+        "42"
+    );
+}
+
+#[test]
 fn update_rejects_incompatible_bases_and_linear_replacements() {
     let replaced = LINEAR.replace("extra: 22, ..base", "ticket: Ticket { value: 22 }, ..base");
     for (source, code) in [

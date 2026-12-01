@@ -5212,16 +5212,42 @@ fn fold_untyped_integer(e: &Expr, name_value: &impl Fn(&str, &Span) -> Option<u6
     }
 }
 
+#[derive(Clone)]
+struct TypedConstantLiteral {
+    literal: Literal,
+    integer_kind: Option<vesper_core::numeric::IntegerKind>,
+    untyped: bool,
+}
+
+impl TypedConstantLiteral {
+    fn new(literal: Literal, ty: &Type) -> Self {
+        Self {
+            literal,
+            integer_kind: vesper_core::numeric::IntegerKind::from_type(ty),
+            untyped: *ty == Type::Infer,
+        }
+    }
+}
+
+type ConstantLookup<'a> = dyn Fn(&str, &Span) -> Option<TypedConstantLiteral> + 'a;
+
 fn fold_typed_integer(
     expr: &Expr,
     kind: vesper_core::numeric::IntegerKind,
-    lookup: &dyn Fn(&str, &Span) -> Option<Literal>,
+    lookup: &ConstantLookup<'_>,
 ) -> Option<i128> {
     use vesper_core::numeric::{Conversion, conversion, is_shift, wrapping_shift};
 
-    let reference = |name: &str| match lookup(name, &expr.span)? {
-        Literal::Int(value) => kind.fits(value).then_some(value),
-        _ => None,
+    let reference = |name: &str| {
+        let entry = lookup(name, &expr.span)?;
+        match entry.literal {
+            Literal::Int(value)
+                if (entry.untyped || entry.integer_kind == Some(kind)) && kind.fits(value) =>
+            {
+                Some(value)
+            }
+            _ => None,
+        }
     };
     let fold = |operand: &Expr| fold_typed_integer(operand, kind, lookup);
     match &expr.kind {
@@ -5278,26 +5304,19 @@ fn fold_typed_integer(
 
 // Shift counts receive no contextual kind from their left operand. Unsuffixed
 // literal counts use u32, while an arithmetic expression computes at its own
-// inferred width. Known references come from the enclosing constant's scope.
+// inferred width. References supply their declared kind.
 fn fold_integer_shift_amount(
     expr: &Expr,
     enclosing: vesper_core::numeric::IntegerKind,
-    lookup: &dyn Fn(&str, &Span) -> Option<Literal>,
+    lookup: &ConstantLookup<'_>,
 ) -> Option<i128> {
     use vesper_core::numeric::IntegerKind;
 
     if let Some(n) = plain_integer_literal(expr) {
         return IntegerKind::U32.fits(n).then_some(n);
     }
-    let kind = inferred_constant_integer_kind(expr, enclosing)?;
-    let reference = |name: &str, span: &Span| {
-        if kind == enclosing {
-            lookup(name, span)
-        } else {
-            None
-        }
-    };
-    fold_typed_integer(expr, kind, &reference)
+    let kind = inferred_constant_integer_kind(expr, enclosing, lookup)?;
+    fold_typed_integer(expr, kind, lookup)
 }
 
 fn plain_integer_literal(expr: &Expr) -> Option<i128> {
@@ -5313,17 +5332,34 @@ fn plain_integer_literal(expr: &Expr) -> Option<i128> {
 fn inferred_constant_integer_kind(
     expr: &Expr,
     enclosing: vesper_core::numeric::IntegerKind,
+    lookup: &ConstantLookup<'_>,
 ) -> Option<vesper_core::numeric::IntegerKind> {
     use vesper_core::numeric::{Conversion, IntegerKind, conversion, is_shift, wrapping_shift};
 
     match &expr.kind {
         ExprKind::Literal(Literal::Int(n)) => Some(IntegerKind::default_for(*n)),
-        ExprKind::Name(_) | ExprKind::Call { .. } => Some(enclosing),
+        ExprKind::Name(name) => {
+            let entry = lookup(name, &expr.span)?;
+            entry.integer_kind.or(entry.untyped.then_some(enclosing))
+        }
+        ExprKind::Call {
+            callee,
+            types,
+            args,
+        } if types.is_empty()
+            && args.is_empty()
+            && callee.span.is_empty()
+            && let ExprKind::Name(name) = &callee.kind
+            && name.starts_with(CONST_PREFIX) =>
+        {
+            let entry = lookup(name, &expr.span)?;
+            entry.integer_kind.or(entry.untyped.then_some(enclosing))
+        }
         ExprKind::Block { statements, tail } if statements.is_empty() => {
-            inferred_constant_integer_kind(tail.as_deref()?, enclosing)
+            inferred_constant_integer_kind(tail.as_deref()?, enclosing, lookup)
         }
         ExprKind::Unary(op, operand) if matches!(op.as_str(), "-" | "~") => {
-            inferred_constant_integer_kind(operand, enclosing)
+            inferred_constant_integer_kind(operand, enclosing, lookup)
         }
         ExprKind::Unary(op, _) => match conversion(op)? {
             (Conversion::Widen, kind) => Some(kind),
@@ -5335,9 +5371,9 @@ fn inferred_constant_integer_kind(
                 && plain_integer_literal(left).is_some()
                 && plain_integer_literal(right).is_none()
             {
-                inferred_constant_integer_kind(right, enclosing)
+                inferred_constant_integer_kind(right, enclosing, lookup)
             } else {
-                inferred_constant_integer_kind(left, enclosing)
+                inferred_constant_integer_kind(left, enclosing, lookup)
             }
         }
         _ => None,
@@ -5377,14 +5413,14 @@ pub fn const_literal(f: &Function) -> Option<Literal> {
 fn const_literal_with(
     declared_type: &Type,
     body: &Expr,
-    lookup: &dyn Fn(&str, &Span) -> Option<Literal>,
+    lookup: &ConstantLookup<'_>,
 ) -> Option<Literal> {
     if let ExprKind::Block { statements, tail } = &body.kind {
         let tail = tail.as_deref()?;
         if statements.is_empty() {
             return const_literal_with(declared_type, tail, lookup);
         }
-        let mut bindings = std::collections::BTreeMap::<&str, Literal>::new();
+        let mut bindings = std::collections::BTreeMap::<&str, TypedConstantLiteral>::new();
         for statement in statements {
             let Statement::Let {
                 pat:
@@ -5407,7 +5443,7 @@ fn const_literal_with(
                 bindings.get(name).cloned().or_else(|| lookup(name, span))
             };
             let literal = const_literal_with(ty, value, &scoped)?;
-            bindings.insert(name.as_str(), literal);
+            bindings.insert(name.as_str(), TypedConstantLiteral::new(literal, ty));
         }
         let scoped =
             |name: &str, span: &Span| bindings.get(name).cloned().or_else(|| lookup(name, span));
@@ -5422,9 +5458,12 @@ fn const_literal_with(
         return Some(Literal::Int(n));
     }
     if *declared_type == Type::Infer {
-        let lookup_int = |name: &str, span: &Span| match lookup(name, span)? {
-            Literal::Int(n) => u64::try_from(n).ok(),
-            _ => None,
+        let lookup_int = |name: &str, span: &Span| {
+            let entry = lookup(name, span)?;
+            match entry.literal {
+                Literal::Int(n) if entry.untyped => u64::try_from(n).ok(),
+                _ => None,
+            }
         };
         return fold_untyped_integer(body, &lookup_int).map(|n| Literal::Int(i128::from(n)));
     }
@@ -5437,11 +5476,11 @@ fn const_literal_with(
     }
 }
 
-fn constant_boolean(expr: &Expr, lookup: &dyn Fn(&str, &Span) -> Option<Literal>) -> Option<bool> {
+fn constant_boolean(expr: &Expr, lookup: &ConstantLookup<'_>) -> Option<bool> {
     match &expr.kind {
         ExprKind::Literal(Literal::Bool(value)) => Some(*value),
-        ExprKind::Name(name) => match lookup(name, &expr.span) {
-            Some(Literal::Bool(value)) => Some(value),
+        ExprKind::Name(name) => match lookup(name, &expr.span)?.literal {
+            Literal::Bool(value) => Some(value),
             _ => None,
         },
         ExprKind::Call {
@@ -5453,8 +5492,8 @@ fn constant_boolean(expr: &Expr, lookup: &dyn Fn(&str, &Span) -> Option<Literal>
             && callee.span.is_empty()
             && let ExprKind::Name(name) = &callee.kind =>
         {
-            match lookup(name, &expr.span) {
-                Some(Literal::Bool(value)) => Some(value),
+            match lookup(name, &expr.span)?.literal {
+                Literal::Bool(value) => Some(value),
                 _ => None,
             }
         }

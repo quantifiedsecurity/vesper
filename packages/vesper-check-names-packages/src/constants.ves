@@ -10,8 +10,8 @@ use @vesper-std/arena::{idx_from_raw};
 use @vesper/ast::lower::{
     FOLD_UNKNOWN, FOLD_BOOL_NOT, IntegerFoldBounds, ast_fold_operators, fold_boolean_op,
     fold_integer_op, fold_integer_operand, fold_integer_unary, fold_operator, fold_operators,
-    fold_integer_literal_suffix, fold_is_shift, fold_shift_literal, folded_integer_negative,
-    integer_fold_bounds, untyped_integer_bounds
+    fold_integer_literal_suffix, fold_integer_suffix_kind, fold_is_shift, fold_shift_literal,
+    folded_integer_negative, integer_fold_bounds, shift_count_type_source, untyped_integer_bounds
 };
 use self::{bind};
 use self::load::{fn_at, tr};
@@ -28,6 +28,11 @@ const STEP_BINARY: u8 = 3;
 const STEP_UNARY: u8 = 4;
 const STEP_BIND: u8 = 5;
 const STEP_LOCAL: u8 = 6;
+const STEP_SHIFT_TYPE: u8 = 7;
+const STEP_SHIFT_REFERENCE: u8 = 8;
+const STEP_SHIFT_END: u8 = 9;
+const STEP_SHIFT_LITERAL: u8 = 10;
+const STEP_SHIFT_NEGATIVE: u8 = 11;
 const STMT_LET: u8 = 1;
 const PAT_BIND: u8 = 2;
 
@@ -60,7 +65,114 @@ struct ConstantScope {
     ty: u32,
     names: ChunkSeq[LocalConstant],
     shift_operators: ChunkSeq[u32],
+    shift_count: bool,
     slots: u64
+}
+
+fn local_slot(in scope: ConstantScope, name: u32) -> Option[u64] {
+    let mut i = scope.names.len();
+    while i > 0 {
+        i = i -% 1;
+        if let Option::Some(binding) = scope.names.try_get(i) {
+            if binding.name == name {
+                return Option::Some(binding.slot);
+            }
+        }
+    }
+    Option::None
+}
+
+fn reference_step(
+    inout loader: St,
+    in ast: Ast,
+    id: u32,
+    module: u32,
+    kind: u8
+) -> Option[ConstantStep] {
+    let node = expr_at(in ast, id);
+    let mut name = if node.kind == EX_NAME {
+        tr(inout loader, in ast, node.a)
+    } else {
+        if node.kind != EX_CALL || list_len(in ast, node.b) != 0 || list_len(in ast, node.c) != 0 {
+            return Option::None;
+        }
+        let callee = expr_at(in ast, node.a);
+        if callee.kind != EX_NAME || callee.start != callee.end {
+            return Option::None;
+        }
+        tr(inout loader, in ast, callee.a)
+    };
+    if sym_starts(in loader, name, in const_prefix()) {
+        name = sym_slice(inout loader, name, const_prefix().len(), sym_len(in loader, name));
+    } else if node.kind == EX_CALL {
+        return Option::None;
+    }
+    let definition = constant_definition(in loader, module, node.start, node.end);
+    Option::Some(ConstantStep { kind: kind, value: w(name), definition: definition })
+}
+
+// A count that depends on a name is compiled into the normal dependency plan.
+// Its type can come from an imported declaration and is resolved later.
+fn shift_count_expression(
+    inout loader: St,
+    in ast: Ast,
+    id: u32,
+    in ops: ChunkSeq[u32],
+    bounds: IntegerFoldBounds,
+    literal_kind: u8,
+    module: u32,
+    inout scope: ConstantScope
+) -> bool {
+    if scope.shift_operators.len() == 0 {
+        scope.shift_operators = ast_fold_operators(in ast);
+    }
+    let (folded, value) = fold_shift_literal(in ast, id, in scope.shift_operators);
+    if folded {
+        loader
+            .constant_steps
+            .push(ConstantStep { kind: STEP_LITERAL, value: value, definition: none() });
+        return true;
+    }
+
+    let source = shift_count_type_source(in ast, id, in scope.shift_operators);
+    let node = expr_at(in ast, source);
+    let kind = if node.kind == EX_NAME && local_slot(in scope, node.a).is_some() {
+        Option::Some(scope.ty)
+    } else {
+        fold_integer_suffix_kind(in ast, source)
+    };
+    let marker = if let Option::Some(kind) = kind {
+        let ty = tr(inout loader, in ast, kind);
+        Option::Some(ConstantStep { kind: STEP_SHIFT_TYPE, value: w(ty), definition: none() })
+    } else {
+        reference_step(inout loader, in ast, source, module, STEP_SHIFT_REFERENCE)
+    };
+    if marker.is_none() && node.kind != EX_BLOCK {
+        return false;
+    }
+    let previous = scope.shift_count;
+    let has_marker = marker.is_some();
+    if let Option::Some(step) = marker {
+        loader.constant_steps.push(step);
+        scope.shift_count = true;
+    }
+    let ok = expression(
+        inout loader,
+        in ast,
+        id,
+        in ops,
+        bounds,
+        literal_kind,
+        module,
+        inout scope
+    );
+    scope.shift_count = previous;
+    if has_marker {
+        loader
+            .constant_steps
+            .push(ConstantStep { kind: STEP_SHIFT_END, value: 0, definition: none() });
+    }
+    ok
 }
 
 // Encode supported constant operations as a postfix expression. Only
@@ -80,6 +192,17 @@ fn expression(
         let lit = lit_at(in ast, node.a);
         if lit.kind != literal_kind || lit.hi != 0 {
             return false;
+        }
+        if scope.shift_count {
+            let kind = if lit.neg {
+                STEP_SHIFT_NEGATIVE
+            } else {
+                STEP_SHIFT_LITERAL
+            };
+            loader
+                .constant_steps
+                .push(ConstantStep { kind: kind, value: lit.bits, definition: none() });
+            return true;
         }
         let (ok, value) = fold_integer_operand(lit.neg, lit.bits, bounds);
         if !ok {
@@ -138,7 +261,8 @@ fn expression(
     }
     if node.kind == EX_UNARY {
         if literal_kind == LIT_INT
-            && fold_integer_literal_suffix(in ast, node.a, scope.ty, node.b)
+            && (fold_integer_literal_suffix(in ast, node.a, scope.ty, node.b)
+                || (scope.shift_count && fold_integer_suffix_kind(in ast, id).is_some()))
         {
             return expression(
                 inout loader,
@@ -189,32 +313,30 @@ fn expression(
         {
             return false;
         }
-        let amount = expr_at(in ast, node.c);
-        if bounds.wrapping
-            && fold_is_shift(op)
-            && amount.kind != EX_NAME
-            && amount.kind != EX_CALL
-        {
-            if scope.shift_operators.len() == 0 {
-                scope.shift_operators = ast_fold_operators(in ast);
-            }
-            let (ok, value) = fold_shift_literal(in ast, node.c, in scope.shift_operators);
-            if !ok {
-                return false;
-            }
-            loader
-                .constant_steps
-                .push(ConstantStep { kind: STEP_LITERAL, value: value, definition: none() });
-        } else if !expression(
-            inout loader,
-            in ast,
-            node.c,
-            in ops,
-            bounds,
-            literal_kind,
-            module,
-            inout scope
-        ) {
+        let right = if bounds.wrapping && fold_is_shift(op) {
+            shift_count_expression(
+                inout loader,
+                in ast,
+                node.c,
+                in ops,
+                bounds,
+                literal_kind,
+                module,
+                inout scope
+            )
+        } else {
+            expression(
+                inout loader,
+                in ast,
+                node.c,
+                in ops,
+                bounds,
+                literal_kind,
+                module,
+                inout scope
+            )
+        };
+        if !right {
             return false;
         }
         loader
@@ -223,43 +345,18 @@ fn expression(
         return true;
     }
     if node.kind == EX_NAME {
-        let mut i = scope.names.len();
-        while i > 0 {
-            i = i -% 1;
-            if let Option::Some(binding) = scope.names.try_get(i) {
-                if binding.name == node.a {
-                    loader.constant_steps.push(ConstantStep {
-                        kind: STEP_LOCAL,
-                        value: binding.slot,
-                        definition: none()
-                    });
-                    return true;
-                }
-            }
+        if let Option::Some(slot) = local_slot(in scope, node.a) {
+            loader
+                .constant_steps
+                .push(ConstantStep { kind: STEP_LOCAL, value: slot, definition: none() });
+            return true;
         }
     }
-    let mut name = if node.kind == EX_NAME {
-        tr(inout loader, in ast, node.a)
-    } else {
-        if node.kind != EX_CALL || list_len(in ast, node.b) != 0 || list_len(in ast, node.c) != 0 {
-            return false;
-        }
-        let callee = expr_at(in ast, node.a);
-        if callee.kind != EX_NAME || callee.start != callee.end {
-            return false;
-        }
-        tr(inout loader, in ast, callee.a)
-    };
-    if sym_starts(in loader, name, in const_prefix()) {
-        name = sym_slice(inout loader, name, const_prefix().len(), sym_len(in loader, name));
-    } else if node.kind == EX_CALL {
-        return false;
+    if let Option::Some(step) = reference_step(inout loader, in ast, id, module, STEP_REFERENCE) {
+        loader.constant_steps.push(step);
+        return true;
     }
-    let definition = constant_definition(in loader, module, node.start, node.end);
-    loader
-        .constant_steps
-        .push(ConstantStep { kind: STEP_REFERENCE, value: w(name), definition: definition });
-    true
+    false
 }
 
 const BOOLEAN_TYPE: Str = "bool";
@@ -353,6 +450,7 @@ pub fn collect_constants(inout loader: St, in ast: Ast, module: u32) {
                 ty: local_ty,
                 names: ChunkSeq::new[LocalConstant](),
                 shift_operators: ChunkSeq::new[u32](),
+                shift_count: false,
                 slots: 0
             };
             if !expression(
@@ -440,12 +538,34 @@ fn reference(inout loader: St, module: u32, name: u32, definition: u32) -> u32 {
 fn evaluate(in loader: St, plan: ConstantPlan, inout stack: ChunkSeq[u64]) -> Option[u64] {
     stack.clear();
     let mut locals = ChunkSeq::new[u64]();
+    let mut bounds = plan.bounds;
+    let mut parent_bounds = ChunkSeq::new[IntegerFoldBounds]();
+    let mut type_text = String::new();
     for i in plan.first..plan.end {
         let step = match loader.constant_steps.try_get(i) {
             Option::Some(step) => step,
             Option::None => return Option::None,
         };
-        if step.kind == STEP_LITERAL {
+        if step.kind == STEP_SHIFT_TYPE {
+            parent_bounds.push(bounds);
+            if n32(step.value) != none() {
+                type_text.clear();
+                push_sym(in loader, n32(step.value), inout type_text);
+                bounds = integer_fold_bounds(in type_text.as_str())?;
+            }
+        } else if step.kind == STEP_SHIFT_END {
+            bounds = parent_bounds.pop()?;
+        } else if step.kind == STEP_SHIFT_LITERAL || step.kind == STEP_SHIFT_NEGATIVE {
+            let (ok, value) = fold_integer_operand(
+                step.kind == STEP_SHIFT_NEGATIVE,
+                step.value,
+                bounds
+            );
+            if !ok {
+                return Option::None;
+            }
+            stack.push(value);
+        } else if step.kind == STEP_LITERAL {
             stack.push(step.value);
         } else if step.kind == STEP_BIND {
             locals.push(stack.pop()?);
@@ -461,7 +581,7 @@ fn evaluate(in loader: St, plan: ConstantPlan, inout stack: ChunkSeq[u64]) -> Op
             let (ok, value) = fold_integer_operand(
                 at8(in loader.lit_neg, row) != 0,
                 at64(in loader.lit_bits, row),
-                plan.bounds
+                bounds
             );
             if !ok {
                 return Option::None;
@@ -476,7 +596,7 @@ fn evaluate(in loader: St, plan: ConstantPlan, inout stack: ChunkSeq[u64]) -> Op
                 if plan.literal_kind == LIT_BOOL && step.value == FOLD_BOOL_NOT {
                     stack.push(right ^ 1);
                 } else {
-                    let (ok, value) = fold_integer_unary(step.value, right, plan.bounds);
+                    let (ok, value) = fold_integer_unary(step.value, right, bounds);
                     if !ok {
                         return Option::None;
                     }
@@ -491,7 +611,7 @@ fn evaluate(in loader: St, plan: ConstantPlan, inout stack: ChunkSeq[u64]) -> Op
             let result = if plan.literal_kind == LIT_BOOL {
                 fold_boolean_op(step.value, left, right)
             } else {
-                let (ok, value) = fold_integer_op(step.value, left, right, plan.bounds);
+                let (ok, value) = fold_integer_op(step.value, left, right, bounds);
                 if ok {
                     Option::Some(value)
                 } else {
@@ -537,11 +657,21 @@ pub fn fold_package_constants(inout loader: St) {
             unused_exports.clear();
             bind(inout loader, module, inout unused_exports);
         }
-        let ty = at32(in loader.lit_type, w(plan.row));
+        let mut ty = at32(in loader.lit_type, w(plan.row));
+        let mut parent_types = ChunkSeq::new[u32]();
         let mut pending: u32 = 0;
         for j in plan.first..plan.end {
             if let Option::Some(step) = loader.constant_steps.try_get(j) {
-                if step.kind != STEP_REFERENCE {
+                if step.kind == STEP_SHIFT_TYPE {
+                    parent_types.push(ty);
+                    ty = n32(step.value);
+                    continue;
+                }
+                if step.kind == STEP_SHIFT_END {
+                    ty = parent_types.pop().unwrap_or(ty);
+                    continue;
+                }
+                if step.kind != STEP_REFERENCE && step.kind != STEP_SHIFT_REFERENCE {
                     continue;
                 }
                 let target = reference(inout loader, module, n32(step.value), step.definition);
@@ -549,6 +679,18 @@ pub fn fold_package_constants(inout loader: St) {
                     Option::Some(row) => row,
                     Option::None => none(),
                 };
+                if step.kind == STEP_SHIFT_REFERENCE {
+                    parent_types.push(ty);
+                    let referenced_type = at32(in loader.lit_type, w(row));
+                    if referenced_type != none() {
+                        ty = referenced_type;
+                    }
+                    loader.constant_steps.try_set(
+                        j,
+                        ConstantStep { kind: STEP_SHIFT_TYPE, value: w(ty), definition: none() }
+                    );
+                    continue;
+                }
                 let compatible = row != none()
                     && (at32(in loader.lit_type, w(row)) == ty
                         || at8(in loader.lit_untyped, w(row)) != 0);

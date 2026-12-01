@@ -2105,7 +2105,7 @@ fn fold_wide_member(
     let op = fold_operator(in ops, x.a);
     let a = fold_wide_member(in ast, x.b, in ops, in known, kind)?;
     let b = if fold_is_shift(op) && expr_at(in ast, x.c).kind != EX_NAME {
-        let (ok, amount) = fold_shift_literal(in ast, x.c, in ops);
+        let (ok, amount) = fold_shift_amount(in ast, x.c, in ops, in known, Option::None);
         if !ok {
             return Option::None;
         }
@@ -2336,7 +2336,7 @@ fn fold_member(
     }
     let op = fold_operator(in ops, x.a);
     let (oka, a) = fold_member(in ast, x.b, in ops, in known, bounds, kind);
-    let (okb, b) = if bounds.wrapping && fold_is_shift(op) && expr_at(in ast, x.c).kind != EX_NAME {
+    let (okb, b) = if bounds.wrapping && fold_is_shift(op) {
         fold_shift_amount(in ast, x.c, in ops, in known, Option::Some((bounds, kind)))
     } else {
         fold_member(in ast, x.c, in ops, in known, bounds, kind)
@@ -2386,46 +2386,21 @@ fn integer_literal_node(in ast: Ast, id: u32) -> u32 {
     }
 }
 
-// Infer a one-word kind for literal arithmetic without an expected type.
-// References are left to the package plan or the checked constant pass.
-fn shift_literal_kind(
-    in ast: Ast,
-    id: u32,
-    in ops: ChunkSeq[u32],
-    named: Option[(IntegerFoldBounds, u32)]
-) -> Option[(IntegerFoldBounds, u32)] {
+const DEFAULT_SHIFT_EXPRESSION_WIDTH: u64 = 64;
+const BARE_SHIFT_COUNT_WIDTH: u64 = 32;
+
+// Find the operand that supplies the kind of a shift count. An unsuffixed
+// literal can borrow the kind of the other operand of ordinary arithmetic.
+pub fn shift_count_type_source(in ast: Ast, id: u32, in ops: ChunkSeq[u32]) -> u32 {
     let node = expr_at(in ast, id);
     if node.kind == EX_BLOCK && node.a == 0 && node.b != none() {
-        return shift_literal_kind(in ast, node.b, in ops, named);
-    }
-    // A reference takes the kind of the constant that holds the shift.
-    if node.kind == EX_NAME {
-        return named;
-    }
-    if node.kind == EX_LITERAL {
-        let lit = lit_at(in ast, node.a);
-        if lit.kind != LIT_INT || lit.hi != 0 {
-            return Option::None;
-        }
-        let signed = lit.neg || lit.bits <= (MAX_U64 >>% 1);
-        return Option::Some((integer_fold_bounds_for_width(64, signed), none()));
+        return shift_count_type_source(in ast, node.b, in ops);
     }
     if node.kind == EX_UNARY {
         let op = fold_operator(in ops, node.a);
         if op == FOLD_SUB || op == FOLD_COMPLEMENT {
-            return shift_literal_kind(in ast, node.b, in ops, named);
+            return shift_count_type_source(in ast, node.b, in ops);
         }
-        let sym = symbol_from_id(node.a);
-        let (start, end) = ast.names.span(sym);
-        let length = end -% start;
-        let suffix = ast.names.lookup_span(sym, INTEGER_LITERAL_PREFIX.len(), length)?;
-        if !fold_integer_literal_suffix(in ast, node.a, suffix.id(), node.b) {
-            return Option::None;
-        }
-        let mut kind_name = String::new();
-        let _ = ast.names.resolve_into(suffix, inout kind_name);
-        let bounds = integer_fold_bounds(kind_name.as_str())?;
-        return Option::Some((bounds, suffix.id()));
     }
     if node.kind == EX_BINARY {
         let op = fold_operator(in ops, node.a);
@@ -2437,9 +2412,62 @@ fn shift_literal_kind(
         } else {
             node.b
         };
-        return shift_literal_kind(in ast, operand, in ops, named);
+        return shift_count_type_source(in ast, operand, in ops);
     }
-    Option::None
+    id
+}
+
+pub fn fold_integer_suffix_kind(in ast: Ast, id: u32) -> Option[u32] {
+    let node = expr_at(in ast, id);
+    if node.kind != EX_UNARY {
+        return Option::None;
+    }
+    let sym = symbol_from_id(node.a);
+    let (start, end) = ast.names.span(sym);
+    let length = end -% start;
+    let suffix = ast.names.lookup_span(sym, INTEGER_LITERAL_PREFIX.len(), length)?;
+    if fold_integer_literal_suffix(in ast, node.a, suffix.id(), node.b) {
+        Option::Some(suffix.id())
+    } else {
+        Option::None
+    }
+}
+
+fn shift_symbol_bounds(in ast: Ast, kind: u32) -> Option[(IntegerFoldBounds, u32)] {
+    let mut name = String::new();
+    let _ = ast.names.resolve_into(symbol_from_id(kind), inout name);
+    let bounds = integer_fold_bounds(name.as_str())?;
+    Option::Some((bounds, kind))
+}
+
+fn shift_literal_kind(
+    in ast: Ast,
+    id: u32,
+    in ops: ChunkSeq[u32],
+    in known: ChunkSeq[ConstantOperand],
+    named: Option[(IntegerFoldBounds, u32)]
+) -> Option[(IntegerFoldBounds, u32)] {
+    let source = shift_count_type_source(in ast, id, in ops);
+    let node = expr_at(in ast, source);
+    if node.kind == EX_NAME {
+        if let Option::Some(entry) = known.try_get(w(node.a)) {
+            if entry.integer && entry.kind != none() {
+                return shift_symbol_bounds(in ast, entry.kind);
+            }
+        }
+        return named;
+    }
+    if node.kind == EX_LITERAL {
+        let lit = lit_at(in ast, node.a);
+        if lit.kind != LIT_INT || lit.hi != 0 {
+            return Option::None;
+        }
+        let signed = lit.neg || lit.bits <= (MAX_U64 >>% 1);
+        return Option::Some(
+            (integer_fold_bounds_for_width(DEFAULT_SHIFT_EXPRESSION_WIDTH, signed), none())
+        );
+    }
+    shift_symbol_bounds(in ast, fold_integer_suffix_kind(in ast, source)?)
 }
 
 pub fn fold_shift_literal(in ast: Ast, id: u32, in ops: ChunkSeq[u32]) -> (bool, u64) {
@@ -2447,9 +2475,8 @@ pub fn fold_shift_literal(in ast: Ast, id: u32, in ops: ChunkSeq[u32]) -> (bool,
     fold_shift_amount(in ast, id, in ops, in known, Option::None)
 }
 
-// A shift amount: a bare literal is a `u32`, and an arithmetic expression
-// computes at its own inferred width. A reference reads `known` only when
-// that width is the enclosing constant's (`enclosing`).
+// A bare count literal is a `u32`. Compound counts use their own inferred
+// kind, with the enclosing kind as a fallback for untyped references.
 fn fold_shift_amount(
     in ast: Ast,
     id: u32,
@@ -2463,21 +2490,17 @@ fn fold_shift_amount(
         if lit.hi != 0 {
             return (false, 0);
         }
-        return fold_integer_operand(lit.neg, lit.bits, integer_fold_bounds_for_width(32, false));
+        return fold_integer_operand(
+            lit.neg,
+            lit.bits,
+            integer_fold_bounds_for_width(BARE_SHIFT_COUNT_WIDTH, false)
+        );
     }
-    let (bounds, kind) = match shift_literal_kind(in ast, id, in ops, enclosing) {
+    let (bounds, kind) = match shift_literal_kind(in ast, id, in ops, in known, enclosing) {
         Option::Some(value) => value,
         Option::None => return (false, 0),
     };
-    let shared = match enclosing {
-        Option::Some((_, enclosing_kind)) => kind == enclosing_kind,
-        Option::None => false,
-    };
-    if shared {
-        return fold_member(in ast, id, in ops, in known, bounds, kind);
-    }
-    let none_known = ChunkSeq::new[ConstantOperand]();
-    fold_member(in ast, id, in ops, in none_known, bounds, kind)
+    fold_member(in ast, id, in ops, in known, bounds, kind)
 }
 
 pub fn fold_integer_op(op: u64, a: u64, b: u64, bounds: IntegerFoldBounds) -> (bool, u64) {

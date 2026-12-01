@@ -2,7 +2,7 @@
 
 use super::{
     CONST_PREFIX, Expr, ExprKind, Function, Item, Literal, Pattern, PatternKind, Span, Statement,
-    Type, const_literal_with,
+    Type, TypedConstantLiteral, const_literal_with,
 };
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -68,10 +68,9 @@ pub fn constant_values(
             .into_iter()
             .filter_map(|(reference, span)| {
                 let resolved = resolve(name, reference, span)?;
-                let (target, other) = definitions.get_key_value(&resolved)?;
-                (other.declared_type == definition.declared_type
-                    || *other.declared_type == Type::Infer)
-                    .then_some(target.as_str())
+                definitions
+                    .get_key_value(&resolved)
+                    .map(|(target, _)| target.as_str())
             })
             .collect();
         if edges.is_empty() {
@@ -90,12 +89,8 @@ pub fn constant_values(
         let lookup = |reference: &str, span: &Span| {
             let target = resolve(name, reference, span)?;
             let other = definitions.get(&target)?;
-            if other.declared_type != definition.declared_type
-                && *other.declared_type != Type::Infer
-            {
-                return None;
-            }
-            values.get(&target).cloned()
+            let literal = values.get(&target).cloned()?;
+            Some(TypedConstantLiteral::new(literal, other.declared_type))
         };
         if let Some(value) =
             const_literal_with(definition.declared_type, definition.initializer, &lookup)

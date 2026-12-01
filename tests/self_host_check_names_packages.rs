@@ -1183,6 +1183,39 @@ fn local_constant_reads_and_patterns_assemble_like_rust() {
     }
 }
 
+#[test]
+fn imported_constant_shift_counts_keep_their_integer_kind() {
+    let app = manifest("@test/constant-shift-counts", "");
+    let files = [
+        (
+            "lib.ves",
+            r#"
+use self::counts::{COUNT, OFFSET};
+const LEFT_COUNT: u64 = 1 << (COUNT +% 2);
+const RIGHT_COUNT: u64 = 1 << (2u8 +% COUNT);
+const NESTED_COUNT: u64 = 1 << (COUNT +% (1u8 << (OFFSET +% 0)));
+pub fn answer(in a: [u64; LEFT_COUNT], in b: [u64; RIGHT_COUNT], in c: [u64; NESTED_COUNT]) -> u64 {
+    a[0] +% b[0] +% c[0]
+}
+"#,
+        ),
+        (
+            "counts.ves",
+            "pub const COUNT: u8 = 250u8 +% 5;\npub const OFFSET: u32 = 1;",
+        ),
+    ];
+    let temp = graph("constant-shift-counts", &[("app", &app, &files)]);
+    let loaded = load(&temp.0.join("app")).expect("load constant count declarations");
+    assert!(
+        loaded.assembled.diagnostics.is_empty(),
+        "{:?}",
+        loaded.assembled.diagnostics
+    );
+    if let Some(diff) = compare(&loaded) {
+        panic!("{diff}");
+    }
+}
+
 // ---------------------------------------------------------------- mutants
 
 /// A temporary package graph: `(package dir, Loom.toml, [(path, source)])`.

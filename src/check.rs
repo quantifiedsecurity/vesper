@@ -486,6 +486,7 @@ impl World {
                 os_view_params: None,
                 view_args: BTreeMap::new(),
                 struct_updates: false,
+                probing_struct_update: false,
             };
             c.function_with_literal_typing(&func_norm);
             let Checker {
@@ -1099,6 +1100,7 @@ fn check_core_round(
             os_view_params: views.as_ref().map(|(_, sites)| sites),
             view_args: BTreeMap::new(),
             struct_updates: false,
+            probing_struct_update: false,
         };
         c.declarations();
         for f in world.functions.values() {
@@ -1282,6 +1284,7 @@ struct Checker<'a> {
     world: &'a World,
     diagnostics: Vec<Diagnostic>,
     struct_updates: bool,
+    probing_struct_update: bool,
     types: layered::Layered<Type>,
     calls: layered::Layered<BTreeMap<String, Type>>,
     moves: BTreeMap<(usize, usize), Vec<Place>>,
@@ -3141,10 +3144,15 @@ impl Checker<'_> {
         }
         if let Some(base) = base {
             let mut ty = self.peek_type(base, env);
-            if ty == Type::Infer && a.generics.iter().any(|g| !vars.contains_key(&g.name)) {
+            if !self.probing_struct_update
+                && ty == Type::Infer
+                && a.generics.iter().any(|g| !vars.contains_key(&g.name))
+            {
                 // Discover the base's type while preserving the real check's
-                // replacement-first evaluation and ownership order.
+                // replacement-first evaluation and ownership order. A probe
+                // checks nested updates once, without creating more probes.
                 let mut probe = self.clone();
+                probe.probing_struct_update = true;
                 let mut probe_env = env.clone();
                 ty = call_markers::collect(|| {
                     let base_ty = probe.expr_expected(base, &mut probe_env, Usage::Own, expected);
