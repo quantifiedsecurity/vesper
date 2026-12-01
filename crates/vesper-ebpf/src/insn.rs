@@ -329,6 +329,11 @@ pub enum JmpOp {
 impl JmpOp {
     /// The condition that holds on the fall-through edge.
     pub fn negate(self) -> JmpOp {
+        crate::port_binding::insn_jmp_negate(self)
+    }
+
+    #[cfg(test)]
+    pub fn negate_reference(self) -> JmpOp {
         match self {
             JmpOp::Eq => JmpOp::Ne,
             JmpOp::Ne => JmpOp::Eq,
@@ -347,6 +352,11 @@ impl JmpOp {
 
     /// The same relation with operands swapped (`a op b` == `b op' a`).
     pub fn swap(self) -> JmpOp {
+        crate::port_binding::insn_jmp_swap(self)
+    }
+
+    #[cfg(test)]
+    pub fn swap_reference(self) -> JmpOp {
         match self {
             JmpOp::Eq => JmpOp::Eq,
             JmpOp::Ne => JmpOp::Ne,
@@ -374,6 +384,11 @@ pub enum Size {
 
 impl Size {
     pub fn bytes(self) -> u32 {
+        crate::port_binding::insn_size_bytes(self)
+    }
+
+    #[cfg(test)]
+    pub fn bytes_reference(self) -> u32 {
         match self {
             Size::B => 1,
             Size::H => 2,
@@ -383,6 +398,11 @@ impl Size {
     }
 
     pub fn from_bytes(n: u32) -> Option<Size> {
+        crate::port_binding::insn_size_from_bytes(n)
+    }
+
+    #[cfg(test)]
+    pub fn from_bytes_reference(n: u32) -> Option<Size> {
         Some(match n {
             1 => Size::B,
             2 => Size::H,
@@ -406,6 +426,11 @@ pub enum AtomicOp {
 
 impl AtomicOp {
     pub fn fetches(self) -> bool {
+        crate::port_binding::insn_atomic_fetches(self)
+    }
+
+    #[cfg(test)]
+    pub fn fetches_reference(self) -> bool {
         match self {
             AtomicOp::Add { fetch }
             | AtomicOp::Or { fetch }
@@ -673,6 +698,87 @@ mod raw_insn_differential {
         ratios.sort_by(|a, b| a.partial_cmp(b).unwrap());
         println!(
             "insn::RawInsn::from_bytes port/rust median {:.3}x [{:.3}, {:.3}]",
+            ratios[EPOCHS / 2],
+            ratios[0],
+            ratios[EPOCHS - 1]
+        );
+    }
+
+    #[test]
+    fn vesper_insn_ops_match_reference() {
+        for op in [
+            JmpOp::Eq,
+            JmpOp::Ne,
+            JmpOp::Gt,
+            JmpOp::Ge,
+            JmpOp::Lt,
+            JmpOp::Le,
+            JmpOp::SGt,
+            JmpOp::SGe,
+            JmpOp::SLt,
+            JmpOp::SLe,
+            JmpOp::Set,
+        ] {
+            assert_eq!(op.negate(), op.negate_reference());
+            assert_eq!(op.swap(), op.swap_reference());
+        }
+        for s in [Size::B, Size::H, Size::W, Size::DW] {
+            assert_eq!(s.bytes(), s.bytes_reference());
+        }
+        for n in 0..=10 {
+            assert_eq!(Size::from_bytes(n), Size::from_bytes_reference(n));
+        }
+        for op in [
+            AtomicOp::Add { fetch: false },
+            AtomicOp::Add { fetch: true },
+            AtomicOp::Or { fetch: false },
+            AtomicOp::And { fetch: true },
+            AtomicOp::Xor { fetch: false },
+            AtomicOp::Xchg,
+            AtomicOp::CmpXchg,
+        ] {
+            assert_eq!(op.fetches(), op.fetches_reference());
+        }
+    }
+
+    #[test]
+    #[ignore = "ABBA benchmark"]
+    fn abba_insn_ops() {
+        const ITERS: usize = 50_000;
+        const EPOCHS: usize = 11;
+        let time = |f: &dyn Fn()| {
+            let t = std::time::Instant::now();
+            for _ in 0..ITERS {
+                f();
+            }
+            t.elapsed().as_secs_f64()
+        };
+        let port = || {
+            let _ = std::hint::black_box((
+                std::hint::black_box(JmpOp::SGt).negate(),
+                std::hint::black_box(JmpOp::Lt).swap(),
+                std::hint::black_box(Size::W).bytes(),
+                Size::from_bytes(std::hint::black_box(8)),
+                std::hint::black_box(AtomicOp::Add { fetch: true }).fetches(),
+            ));
+        };
+        let rust = || {
+            let _ = std::hint::black_box((
+                std::hint::black_box(JmpOp::SGt).negate_reference(),
+                std::hint::black_box(JmpOp::Lt).swap_reference(),
+                std::hint::black_box(Size::W).bytes_reference(),
+                Size::from_bytes_reference(std::hint::black_box(8)),
+                std::hint::black_box(AtomicOp::Add { fetch: true }).fetches_reference(),
+            ));
+        };
+        let mut ratios = Vec::new();
+        for _ in 0..EPOCHS {
+            let (a1, b1, b2, a2) = (time(&port), time(&rust), time(&rust), time(&port));
+            ratios.push((a1 + a2) / (b1 + b2));
+        }
+        ratios.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        println!(
+            "insn::ops port/rust median {:.3}x [{:.3}, {:.3}]",
             ratios[EPOCHS / 2],
             ratios[0],
             ratios[EPOCHS - 1]
