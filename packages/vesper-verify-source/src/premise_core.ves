@@ -1,10 +1,12 @@
 use @vesper/sundance::cdcl::{search, UNSAT};
 use @vesper/sundance::dpll::LITERAL_RADIX;
+use @vesper/sundance::enumerate::Proof;
 use @vesper/front::util::shl;
 use self::boolean_contract::Postcondition;
 
 const MAX_PREMISES: u64 = 64;
 const MASK_BITS: u64 = 64;
+const DOMAIN_CLAUSE: u64 = 0;
 pub copy struct GuardSpan {
     pub start: u64,
     pub end: u64
@@ -50,6 +52,38 @@ fn intersection(
     }
     mask
 }
+
+// The CDCL result carries a checked RUP proof. Walk back from its final
+// empty clause, keeping only the original source clauses it depends on.
+fn proof_premises(in proof: Proof, in owners: ChunkSeq[u64], premise_count: u64) -> ChunkSeq[bool] {
+    let assumptions = owners.len();
+    let steps = wrapping_sub(proof.hint_offsets.len(), 1);
+    let mut needed = ChunkSeq::new[bool]();
+    needed.resize(wrapping_add(assumptions, steps), false);
+    let marked = needed.try_set(wrapping_sub(needed.len(), 1), true);
+    let mut step = steps;
+    while step > 0 {
+        step = wrapping_sub(step, 1);
+        if !needed.try_get(wrapping_add(assumptions, step)).unwrap_or(false) {
+            continue;
+        }
+        let start = proof.hint_offsets.try_get(step).unwrap_or(0);
+        let end = proof.hint_offsets.try_get(wrapping_add(step, 1)).unwrap_or(0);
+        for i in start..end {
+            let hint = proof.hints.try_get(i).unwrap_or(DOMAIN_CLAUSE);
+            let marked = needed.try_set(hint, true);
+        }
+    }
+    let mut active = ChunkSeq::new[bool]();
+    active.resize(premise_count, false);
+    for clause in 1..assumptions {
+        if needed.try_get(clause).unwrap_or(false) {
+            let owner = owners.try_get(clause).unwrap_or(DOMAIN_CLAUSE);
+            let marked = active.try_set(wrapping_sub(owner, 1), true);
+        }
+    }
+    active
+}
 pub fn explain(
     in input: ChunkSeq[Postcondition],
     rows: u64,
@@ -80,20 +114,11 @@ pub fn explain_against(
     if domain == 0 || input.len() == 0 {
         return;
     }
-    let mut active = ChunkSeq::new[bool]();
-    active.resize(input.len(), true);
-    if intersection(in input, in active, input.len(), domain) != 0 {
-        return;
-    }
-    for i in 0..input.len() {
-        if intersection(in input, in active, i, domain) == 0 {
-            let changed = active.try_set(i, false);
-        }
-    }
     // Choose at least one valuation. Every selected premise forbids exactly
     // those valuations on which its original source truth table is false.
     let mut literals = ChunkSeq::new[u64]();
     let mut offsets = ChunkSeq::new[u64]();
+    let mut owners = ChunkSeq::new[u64]();
     offsets.push(0);
     for row in 0..rows {
         if (domain & shl(1, wrapping_u32(row))) != 0 {
@@ -101,28 +126,45 @@ pub fn explain_against(
         }
     }
     offsets.push(literals.len());
+    owners.push(DOMAIN_CLAUSE);
+    let mut remaining = domain;
     for i in 0..input.len() {
-        if !active.try_get(i).unwrap_or(false) {
-            continue;
-        }
-        // Every retained clause must have a concrete omission witness.
-        if intersection(in input, in active, i, domain) == 0 {
-            return;
-        }
         let c = match input.try_get(i) {
             Option::Some(v) => v,
             Option::None => return,
         };
         for row in 0..rows {
-            if (c.table & shl(1, wrapping_u32(row))) == 0 {
+            let bit = shl(1, wrapping_u32(row));
+            if (remaining & bit) != 0 && (c.table & bit) == 0 {
                 literals.push(wrapping_add(wrapping_mul(wrapping_add(row, 1), LITERAL_RADIX), 1));
                 offsets.push(literals.len());
+                owners.push(wrapping_add(i, 1));
+                remaining = remaining ^ bit;
             }
         }
+    }
+    if remaining != 0 {
+        return;
     }
     let answer = search(in literals, in offsets, rows, budget);
     if answer.status != UNSAT {
         return;
+    }
+    let proof = match answer.proof {
+        Option::Some(p) => p,
+        Option::None => return,
+    };
+    let mut active = proof_premises(in proof, in owners, input.len());
+    if intersection(in input, in active, input.len(), domain) != 0 {
+        return;
+    }
+    // A proof may retain premises that cancel out through its learned steps.
+    // Eliminate those and require a concrete omission witness for every
+    // highlighted premise. Removing more premises preserves such a witness.
+    for i in 0..input.len() {
+        if active.try_get(i).unwrap_or(false) && intersection(in input, in active, i, domain) == 0 {
+            let changed = active.try_set(i, false);
+        }
     }
     for i in 0..input.len() {
         if active.try_get(i).unwrap_or(false) {
@@ -142,5 +184,23 @@ pub fn explain_against(
                 Option::None => {},
             }
         }
+    }
+}
+
+test {
+    fn test_premise_core_uses_checked_dependencies_and_omission_witnesses() -> bool {
+        let mut input = ChunkSeq::new[Postcondition]();
+        input.push(Postcondition { table: 14, start: 0, end: 1 });
+        input.push(Postcondition { table: 4, start: 2, end: 3 });
+        input.push(Postcondition { table: 11, start: 4, end: 5 });
+        input.push(Postcondition { table: 14, start: 6, end: 7 });
+        let mut evidence = premises(true);
+        explain(in input, 4, 4096, inout evidence);
+        let first = evidence.clauses.try_get(0);
+        let second = evidence.clauses.try_get(1);
+        evidence.vacuous
+            && evidence.clauses.len() == 2
+            && first.unwrap_or(Postcondition { table: 0, start: 0, end: 0 }).start == 2
+            && second.unwrap_or(Postcondition { table: 0, start: 0, end: 0 }).start == 4
     }
 }
