@@ -106,9 +106,19 @@ fn stage2_precompile(args: &[std::ffi::OsString]) -> Result<(), String> {
     // current worker. Bazel can reuse the result on other workers of this
     // execution platform.
     let target = host_target()?;
+    let output = Path::new(output);
+    let name = output
+        .file_name()
+        .ok_or("a precompiled output needs a file name")?;
+    let parent = output
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let scratch = tempfile::tempdir_in(parent).map_err(|e| format!("{}: {e}", output.display()))?;
+    let produced = scratch.path().join(name);
     let status = Command::new(wasmtime)
         .args(["compile", "-C", "cache=n", "--target", &target, "-o"])
-        .arg(output)
+        .arg(&produced)
         .arg(component)
         .status()
         .map_err(|e| format!("{}: {e}", Path::new(wasmtime).display()))?;
@@ -118,7 +128,10 @@ fn stage2_precompile(args: &[std::ffi::OsString]) -> Result<(), String> {
             Path::new(component).display()
         ));
     }
-    Ok(())
+    if !produced.is_file() {
+        return Err(format!("Wasmtime did not produce {}", output.display()));
+    }
+    persist_output(produced, output)
 }
 
 // Copy the files a tab-separated source list (`<path>\t<short path>`) names
