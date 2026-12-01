@@ -487,19 +487,21 @@ impl TensorGraph {
     }
 
     fn reachable(&self, root: usize) -> Vec<bool> {
-        let mut seen = vec![false; self.nodes.len()];
-        let mut stack = vec![root];
-        while let Some(i) = stack.pop() {
-            if std::mem::replace(&mut seen[i], true) {
-                continue;
-            }
-            match self.nodes[i].op {
-                Op::Input(_) => {}
-                Op::MatVec(_, x) | Op::Act(_, x) | Op::Scale(_, x) => stack.push(x),
-                Op::Add(a, b) | Op::Mul(a, b) | Op::RmsNorm(a, b, _) => stack.extend([a, b]),
-            }
+        let n = self.nodes.len();
+        let mut c0 = Vec::with_capacity(n);
+        let mut c1 = Vec::with_capacity(n);
+        for node in &self.nodes {
+            let (a, b) = match node.op {
+                Op::Input(_) => (u64::MAX, u64::MAX),
+                Op::MatVec(_, x) | Op::Act(_, x) | Op::Scale(_, x) => (x as u64, u64::MAX),
+                Op::Add(a, b) | Op::Mul(a, b) | Op::RmsNorm(a, b, _) => (a as u64, b as u64),
+            };
+            c0.push(a);
+            c1.push(b);
         }
-        seen
+        let mut seen = vec![0u8; n];
+        crate::binding::fusion_reachable(&c0, &c1, root as u64, &mut seen);
+        seen.into_iter().map(|b| b != 0).collect()
     }
 
     fn bindings(&self, root: usize) -> String {

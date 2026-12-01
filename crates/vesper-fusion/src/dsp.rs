@@ -308,19 +308,21 @@ impl DspGraph {
     }
 
     fn reachable(&self, root: usize) -> Vec<bool> {
-        let mut seen = vec![false; self.nodes.len()];
-        let mut stack = vec![root];
-        while let Some(i) = stack.pop() {
-            if std::mem::replace(&mut seen[i], true) {
-                continue;
-            }
-            match self.nodes[i] {
-                Op::Source(_) => {}
-                Op::Gain(_, s) | Op::Pan(_, s) | Op::Biquad(_, s) => stack.push(s),
-                Op::Mix(a, b) => stack.extend([a, b]),
-            }
+        let n = self.nodes.len();
+        let mut c0 = Vec::with_capacity(n);
+        let mut c1 = Vec::with_capacity(n);
+        for op in &self.nodes {
+            let (a, b) = match *op {
+                Op::Source(_) => (u64::MAX, u64::MAX),
+                Op::Gain(_, s) | Op::Pan(_, s) | Op::Biquad(_, s) => (s as u64, u64::MAX),
+                Op::Mix(a, b) => (a as u64, b as u64),
+            };
+            c0.push(a);
+            c1.push(b);
         }
-        seen
+        let mut seen = vec![0u8; n];
+        crate::binding::fusion_reachable(&c0, &c1, root as u64, &mut seen);
+        seen.into_iter().map(|b| b != 0).collect()
     }
 
     fn bindings(&self, root: usize) -> String {

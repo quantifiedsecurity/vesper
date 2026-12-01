@@ -18,6 +18,7 @@ unsafe extern "C" {
     fn vesper_fusion_fusion_check_witness(words: *mut u64) -> i64;
     fn vesper_fusion_fusion_has_capacity(len: i64, max_len: i64) -> i64;
     fn vesper_fusion_fusion_parse_rewrites(text: *mut u64, mode: i64) -> i64;
+    fn vesper_fusion_fusion_reachable(c0: *mut u64, c1: *mut u64, root: i64, seen: *mut u64) -> i64;
     fn vesper_fusion_fusion_run(program: *mut u64, root: *mut u64, mode: i64) -> i64;
     fn vesper_fusion_fusion_source_term(bindings: *mut u64, root: *mut u64) -> i64;
     fn vesper_fusion_fusion_valid_dim(len: i64, max_len: i64) -> i64;
@@ -89,6 +90,15 @@ pub fn fusion_parse_rewrites(text: &str, mode: u64) -> Vec<u64> {
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_str(text, |view_text| unsafe { vesper_fusion_fusion_parse_rewrites(view_text, mode as i64) });
     unsafe { vesper_port_abi::seq_take::<u64>(RUNTIME, raw as u64) }
+}
+
+/// Calls `fusion_reachable` of the Vesper library `fusion` (`vesper_fusion_fusion_reachable`).
+pub fn fusion_reachable(c0: &[u64], c1: &[u64], root: u64, seen: &mut [u8]) -> u64 {
+    // SAFETY: `vesper_fusion_fusion_reachable` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(c0, |view_c0| vesper_port_abi::with_slice(c1, |view_c1| vesper_port_abi::with_slice_mut(seen, |view_seen| unsafe { vesper_fusion_fusion_reachable(view_c0, view_c1, root as i64, view_seen) })));
+    raw as u64
 }
 
 /// Calls `fusion_run` of the Vesper library `fusion` (`vesper_fusion_fusion_run`).
