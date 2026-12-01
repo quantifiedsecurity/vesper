@@ -1314,7 +1314,24 @@ impl Ctx {
                         pointee_const: cur_const,
                         nullability: nullability(quals),
                     };
-                    cur_const = quals.iter().any(|q| matches!(&q.node, PointerQualifier::TypeQualifier(t) if t.node == TypeQualifier::Const));
+                    #[cfg(feature = "vesper-port")]
+                    {
+                        let tags: Vec<u8> = quals
+                            .iter()
+                            .map(|q| {
+                                if matches!(&q.node, PointerQualifier::TypeQualifier(t) if t.node == TypeQualifier::Const) {
+                                    1u8
+                                } else {
+                                    0u8
+                                }
+                            })
+                            .collect();
+                        cur_const = crate::binding::migrate_c_has_const_qual(&tags);
+                    }
+                    #[cfg(not(feature = "vesper-port"))]
+                    {
+                        cur_const = quals.iter().any(|q| matches!(&q.node, PointerQualifier::TypeQualifier(t) if t.node == TypeQualifier::Const));
+                    }
                     t
                 }
                 (1, DerivedDeclarator::Array(a)) => {
