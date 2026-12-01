@@ -132,14 +132,10 @@ copy struct Arg {
     path: u64,
 }
 
-copy enum ResumeValue {
-    ResumeLiteral(u64),
-    ResumeState,
-}
-
 copy struct ScalarHandlerState {
     initial: u64,
     next: u64,
+    previous: u32,
     body_name: u32,
     state_name: u32,
     return_body: u64,
@@ -148,19 +144,26 @@ copy struct ScalarHandlerState {
 copy struct ScalarHandler {
     operation: u32,
     ty: u32,
-    value: ResumeValue,
+    value: u64,
     state: Option[ScalarHandlerState],
+}
+
+copy struct ActiveState {
+    slot: u32,
+    previous: u32,
+    next: u64,
 }
 
 copy struct ActiveResume {
     operation: u32,
     ty: u32,
-    value: ResumeValue,
-    update: Option[(u32, u64)],
+    value: u64,
+    update: Option[ActiveState],
 }
 
 const VERIFICATION_STATE_PREFIX: Str = "$proof_handler_state";
 const SCALAR_STATE_PAIR: u64 = 2;
+const MAX_SCALAR_CLAUSE_DEPTH: u64 = 32;
 
 pub fn verification_handler_state(in names: Names, symbol: u32) -> bool {
     names.has_prefix(symbol, in VERIFICATION_STATE_PREFIX.as_bytes())
@@ -3278,8 +3281,23 @@ fn scalar_literal(in l: L, ex: Ex) -> Option[u64] {
     }
 }
 
-fn handler_result_name(ex: Ex, body: Pt, state: Pt) -> bool {
-    ex.kind == X_NAME && (ex.a == body.a || ex.a == state.a)
+fn scalar_clause_term(in l: L, id: u64, first: u32, second: u32, depth: u64) -> bool {
+    if depth >= MAX_SCALAR_CLAUSE_DEPTH {
+        return false;
+    }
+    let ex = l.ast.ex(id);
+    if ex.kind == X_NAME {
+        let name = n32(ex.a);
+        return name == first || name == second;
+    }
+    if ex.kind == X_BINARY {
+        return scalar_clause_term(in l, ex.b, first, second, inc(depth))
+            && scalar_clause_term(in l, ex.c, first, second, inc(depth));
+    }
+    match scalar_literal(in l, ex) {
+        Option::Some(_) => true,
+        Option::None => false,
+    }
 }
 
 // The sole operation must tail-call its linear continuation. Its optional
@@ -3327,21 +3345,21 @@ fn scalar_resume(in l: L, ex: Ex) -> Option[ScalarHandler] {
     let mut qualified = ChunkSeq::new[u8]();
     path_text(in l, effect.name, op.name, inout qualified);
     let operation = l.ctx.names.lookup(in qualified.as_slice());
-    let argument = l.ast.ex(l.ast.x(add(resume.b, CALL_ARG_VALUE_OFFSET)));
+    let value = l.ast.x(add(resume.b, CALL_ARG_VALUE_OFFSET));
     if !h.has_state {
-        if binder.kind != Pat::Bind || returned.kind != X_NAME || binder.a != returned.a {
+        if binder.kind != Pat::Bind
+            || returned.kind != X_NAME
+            || binder.a != returned.a
+            || !scalar_clause_term(in l, value, NONE32, NONE32, 0)
+        {
             return Option::None;
         }
-        return match scalar_literal(in l, argument) {
-            Option::Some(bits) =>
-                Option::Some(ScalarHandler {
-                    operation: operation,
-                    ty: op.result,
-                    value: ResumeValue::ResumeLiteral(bits),
-                    state: Option::None
-                }),
-            Option::None => Option::None,
-        };
+        return Option::Some(ScalarHandler {
+            operation: operation,
+            ty: op.result,
+            value: value,
+            state: Option::None
+        });
     }
 
     let previous = l.ast.pt(l.ast.x(clause.pattern_start));
@@ -3352,11 +3370,17 @@ fn scalar_resume(in l: L, ex: Ex) -> Option[ScalarHandler] {
     } else {
         hd_body_ty(h)
     };
+    let output_type = if hd_out_ty(h) == NONE32 {
+        span_type(in l, ex.s0, ex.s1)
+    } else {
+        hd_out_ty(h)
+    };
     if previous.kind != Pat::Bind
         || binder.kind != Pat::Tuple
         || binder.n != SCALAR_STATE_PAIR
         || !is_named(in l, span_type(in l, initializer.s0, initializer.s1), l.ctx.world.k.u64_)
         || !is_named(in l, body_type, l.ctx.world.k.u64_)
+        || !is_named(in l, output_type, l.ctx.world.k.u64_)
     {
         return Option::None;
     }
@@ -3365,31 +3389,20 @@ fn scalar_resume(in l: L, ex: Ex) -> Option[ScalarHandler] {
     if body_name.kind != Pat::Bind || state_name.kind != Pat::Bind || body_name.a == state_name.a {
         return Option::None;
     }
-    let uses_body = handler_result_name(returned, body_name, state_name);
-    if !uses_body
-        && !(returned.kind == X_BINARY
-            && handler_result_name(l.ast.ex(returned.b), body_name, state_name)
-            && handler_result_name(l.ast.ex(returned.c), body_name, state_name))
-    {
+    if !scalar_clause_term(in l, ret.body, n32(body_name.a), n32(state_name.a), 0) {
         return Option::None;
     }
     let initial = match scalar_literal(in l, initializer) {
         Option::Some(v) => v,
         Option::None => return Option::None,
     };
-    let next_arg = l.ast.ex(l.ast.x(add(add(resume.b, CALL_ARG_WORDS), CALL_ARG_VALUE_OFFSET)));
-    let next = match scalar_literal(in l, next_arg) {
-        Option::Some(v) => v,
-        Option::None => return Option::None,
-    };
-    let value = if argument.kind == X_NAME && argument.a == previous.a {
-        ResumeValue::ResumeState
-    } else {
-        match scalar_literal(in l, argument) {
-            Option::Some(v) => ResumeValue::ResumeLiteral(v),
-            Option::None => return Option::None,
-        }
-    };
+    let next = l.ast.x(add(add(resume.b, CALL_ARG_WORDS), CALL_ARG_VALUE_OFFSET));
+    let previous = n32(previous.a);
+    if !scalar_clause_term(in l, value, previous, NONE32, 0)
+        || !scalar_clause_term(in l, next, previous, NONE32, 0)
+    {
+        return Option::None;
+    }
     Option::Some(ScalarHandler {
         operation: operation,
         ty: op.result,
@@ -3397,6 +3410,7 @@ fn scalar_resume(in l: L, ex: Ex) -> Option[ScalarHandler] {
         state: Option::Some(ScalarHandlerState {
             initial: initial,
             next: next,
+            previous: previous,
             body_name: n32(body_name.a),
             state_name: n32(state_name.a),
             return_body: ret.body
@@ -3423,26 +3437,29 @@ fn bind_handler_scalar(inout l: L, at: Ex, slot: u32, value: u32, ty: u32) {
 
 fn lower_resumption(inout l: L, at: Ex, resume: ActiveResume) -> u32 {
     match resume.update {
-        Option::Some((slot, next)) => {
-            let value = match resume.value {
-                ResumeValue::ResumeState => read_slot(inout l, slot, at.s0, resume.ty),
-                ResumeValue::ResumeLiteral(bits) => emit_scalar(inout l, at, bits, resume.ty),
-            };
-            let updated = emit_scalar(inout l, at, next, resume.ty);
+        Option::Some(state) => {
+            // Both arguments observe the state of this operation before resuming.
+            let mark = l.alias_trail.len();
+            set_alias(inout l, state.previous, state.slot);
+            let value = lower_clause_term(inout l, resume.value, resume.ty);
+            let updated = lower_clause_term(inout l, state.next, resume.ty);
+            restore(inout l, mark);
             let start = l.operands.len();
-            put(inout l, w(slot), Tag::Name);
+            put(inout l, w(state.slot), Tag::Name);
             put(inout l, w(l.assign_sym), Tag::Name);
             put(inout l, w(updated), Tag::Value);
             let write = emit_at(inout l, Op::Write, start, at.s0, at.s1, l.ctx.types.unit);
             value
         },
-        Option::None => match resume.value {
-            ResumeValue::ResumeLiteral(bits) => emit_scalar(inout l, at, bits, resume.ty),
-            ResumeValue::ResumeState => {
-                l.skip = true;
-                unit(inout l, at.s0, at.s1)
-            },
-        },
+        Option::None => lower_clause_term(inout l, resume.value, resume.ty),
+    }
+}
+
+fn lower_clause_term(inout l: L, id: u64, ty: u32) -> u32 {
+    let term = l.ast.ex(id);
+    match scalar_literal(in l, term) {
+        Option::Some(bits) => emit_scalar(inout l, term, bits, ty),
+        Option::None => expr(inout l, id),
     }
 }
 
@@ -3453,7 +3470,7 @@ fn lower_scalar_handler(inout l: L, at: Ex, plan: ScalarHandler) -> u32 {
             let slot = slot_name(inout l, in VERIFICATION_STATE_PREFIX, id, NONE32, "");
             let initial = emit_scalar(inout l, at, state.initial, plan.ty);
             bind_handler_scalar(inout l, at, slot, initial, plan.ty);
-            Option::Some((slot, state.next))
+            Option::Some(ActiveState { slot: slot, previous: state.previous, next: state.next })
         },
         Option::None => Option::None,
     };
@@ -3466,14 +3483,14 @@ fn lower_scalar_handler(inout l: L, at: Ex, plan: ScalarHandler) -> u32 {
     let result = expr(inout l, l.ast.handler(at.a).body);
     l.scalar_resume = Option::None;
     match (plan.state, update) {
-        (Option::Some(state), Option::Some((slot, _))) => {
+        (Option::Some(state), Option::Some(active)) => {
             let mark = l.alias_trail.len();
             let id = fresh(inout l);
             let body = slot_name(inout l, "$slot", id, state.body_name, "");
             bind_handler_scalar(inout l, at, body, result, plan.ty);
             set_alias(inout l, state.body_name, body);
-            set_alias(inout l, state.state_name, slot);
-            let returned = expr(inout l, state.return_body);
+            set_alias(inout l, state.state_name, active.slot);
+            let returned = lower_clause_term(inout l, state.return_body, plan.ty);
             restore(inout l, mark);
             returned
         },
