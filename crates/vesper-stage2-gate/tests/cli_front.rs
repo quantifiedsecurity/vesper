@@ -116,7 +116,9 @@ const SYNTAX_ERROR: &str = "\nfn broken( {\n";
 /// packages whose diagnostics it computes (the merged module), and 7714 since
 /// the post-checks run over it too. The AST
 /// optimizer in Vesper (`emit hir` with it on) answers more (711 of the
-/// 1,008 sources' cases, measured before #4084).
+/// 1,008 sources' cases, measured before #4084). The default
+/// `emit --emit ir` answers a program the AST optimizer leaves unchanged
+/// (#4222; +150 on the 7141 base, floor kept at 7714 until re-measured).
 const MIN_ANSWERED: usize = 7714;
 /// Sources whose `emit --emit hir` the AST optimizer in Vesper rewrites to an
 /// equal-cost term other than the shipped compiler's (the `egg` extraction

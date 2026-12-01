@@ -243,14 +243,16 @@ const NO_SUGAR_ORIGINS: u64 = 0;
 // The parse of `text` after the AST optimizer (`optimize::optimize`:
 // checked arithmetic rewritten and folded, `let` types inferred), or None
 // when the checker does not type the source in Vesper yet or a `let` has a
-// type the AST cannot spell yet.
-fn optimized_ast(in text: Str, sink ast: Ast) -> Option[Ast] {
+// type the AST cannot spell yet. The flag is whether the optimizer rewrote
+// an expression (`optimize::optimize`'s answer): when it did not, the
+// shipped compiler lowers the module it checked, as it would without the
+// optimizer.
+fn optimized_ast(in text: Str, sink ast: Ast) -> Option[(Ast, bool)] {
     let (ast, codes, inferred) = match optimizer_types(in text, sink ast) {
         Option::Some(t) => (t.ast, t.codes, t.inferred),
         Option::None => return Option::None,
     };
-    let (ast, changed) = optimize_checked(sink ast, in codes, in inferred);
-    Option::Some(ast)
+    Option::Some(optimize_checked(sink ast, in codes, in inferred))
 }
 
 // `words` from index `from` appended to `out` as bytes.
@@ -287,7 +289,7 @@ fn hir_input(inout s: HostSession) -> i64 {
     let parsed = lower_source(in text.as_str()).ast;
     let ast = if s.ast_optimize {
         match optimized_ast(in text.as_str(), sink parsed) {
-            Option::Some(a) => a,
+            Option::Some((a, _)) => a,
             Option::None => return not_yet(inout s),
         }
     } else {
@@ -313,17 +315,29 @@ fn hir_input(inout s: HostSession) -> i64 {
 // `EmitIr`'s answer: the lowering input of the session's standalone source
 // (@vesper/check-lower-input) as the session's text, for the driver's
 // Vesper lowering (`EMIT_IR_LOWER_INPUT` of @vesper/driver-front). The
-// shipped compiler's AST optimizer runs before the lowering, which this
-// pass does not, so it answers only under `--no-ast-opt` (or `--no-opt`);
-// `NOT_YET` for the rest, a sugar expansion and the test blocks.
+// shipped compiler's AST optimizer runs before the lowering. This pass
+// answers under `--no-ast-opt` (or `--no-opt`), and with the optimizer on
+// when `optimized_ast` finds nothing to rewrite (the compiler then lowers
+// the module it checked, as without the optimizer); `NOT_YET` for a program
+// the optimizer rewrites, a sugar expansion and the test blocks.
 fn emit_ir_input(inout s: HostSession) -> i64 {
-    if s.packaged || s.expansion.len() != 0 || s.include_tests || s.ast_optimize {
+    if s.packaged || s.expansion.len() != 0 || s.include_tests {
         return not_yet(inout s);
     }
     let text = match String::from_utf8(in s.source.as_slice()) {
         Option::Some(t) => t,
         Option::None => return not_yet(inout s),
     };
+    if s.ast_optimize {
+        let parsed = lower_source(in text.as_str()).ast;
+        let changed = match optimized_ast(in text.as_str(), sink parsed) {
+            Option::Some((_, c)) => c,
+            Option::None => return not_yet(inout s),
+        };
+        if changed {
+            return not_yet(inout s);
+        }
+    }
     let words = emit_ir_input_words(in text.as_str());
     let first = match words.try_get(0) {
         Option::Some(w) => w,
