@@ -45,7 +45,7 @@ use @vesper/check-data::util::{push_decimal, u32_at, u64_at};
 use @vesper/check-world::{typing_input_words};
 use @vesper-std/arena::{idx_from_raw};
 use self::declarations::{maybe_declaration_error};
-use self::effects::{effectful_fn_types, maybe_invalid_rows};
+use self::effects::{effectful_fn_types, isa_profile_nodes, maybe_invalid_rows};
 use self::linear::{op_index, push_span, span_count, span_end, span_start, wrapping_intrinsic};
 use self::ownership::{maybe_ownership_error};
 use self::scopes::{unscoped_generic};
@@ -58,6 +58,15 @@ const NEWLINE: u8 = 10;
 const SPACE: u8 = 32;
 const DIGIT_ZERO: u8 = 48;
 const DIGIT_NINE: u8 = 57;
+
+// The arguments of a vector or mask type, and the lane counts
+// `vector::Shape::new` accepts: a `u16` count of lanes filling 128, 256 or
+// 512 bits.
+const VECTOR_ARGS: u32 = 2;
+const MAX_LANES: u64 = 65535;
+const VECTOR_BITS_128: u64 = 128;
+const VECTOR_BITS_256: u64 = 256;
+const VECTOR_BITS_512: u64 = 512;
 const DECIMAL: u64 = 10;
 const UNDERSCORE: u8 = 95;
 const UPPER_A: u8 = 65;
@@ -611,12 +620,87 @@ fn mentions_slice_type(in ck: Ck, ty: u32) -> bool {
     node.kind == TyKind::Fn && mentions_slice_type(in ck, node.r)
 }
 
-fn maybe_invalid_type(in ck: Ck, input_types: u64) -> bool {
+// `vector::is_vector_spelling`: the type node of the lane count of `ty` when
+// `ty` is `Vec[_, N]` or `Mask[_, N]` with a decimal `N`, else `NONE32`.
+fn vector_lane(in ck: Ck, ty: u32) -> u32 {
+    let k = ck.ctx.world.k;
+    let node = ck.ctx.types.node(ty);
+    if node.kind != TyKind::Named || (node.name != k.vec && node.name != k.mask) {
+        return NONE32;
+    }
+    if node.n != VECTOR_ARGS {
+        return NONE32;
+    }
+    let lane = u32_at(in ck.ctx.types.items, wrapping_add(widen_u64(node.a), 1));
+    let count = ck.ctx.types.node(lane);
+    if count.kind != TyKind::Named || count.n != 0 {
+        return NONE32;
+    }
+    let digits = ck.ctx.names.size(count.name);
+    if digits == 0 {
+        return NONE32;
+    }
+    for i in 0..digits {
+        if !is_digit(ck.ctx.names.byte(count.name, i)) {
+            return NONE32;
+        }
+    }
+    lane
+}
+
+// `vector::shape_of(..).is_some()` of a vector-spelled `ty` whose lane count
+// is the type node `lane`: a lane type of `Elem`, a `u16` count, and 128, 256
+// or 512 bits.
+fn vector_shape_valid(in ck: Ck, ty: u32, lane: u32) -> bool {
+    let node = ck.ctx.types.node(ty);
+    let elem = ck.ctx.types.node(u32_at(in ck.ctx.types.items, widen_u64(node.a)));
+    if elem.kind != TyKind::Named || elem.n != 0 {
+        return false;
+    }
+    let bits = widen_u64(ck.ctx.world.k.elem_bits(elem.name));
+    if bits == 0 {
+        return false;
+    }
+    let name = ck.ctx.types.node(lane).name;
+    let mut lanes: u64 = 0;
+    for i in 0..ck.ctx.names.size(name) {
+        let digit = widen_u64(wrapping_sub(ck.ctx.names.byte(name, i), DIGIT_ZERO));
+        lanes = wrapping_add(wrapping_mul(lanes, DECIMAL), digit);
+        if lanes > MAX_LANES {
+            return false;
+        }
+    }
+    let total = wrapping_mul(bits, lanes);
+    total == VECTOR_BITS_128 || total == VECTOR_BITS_256 || total == VECTOR_BITS_512
+}
+
+fn maybe_invalid_type(inout ck: Ck, input_types: u64) -> bool {
     let k = ck.ctx.world.k;
     let generics = generic_names(in ck);
+    // The profile of an `Isa[P]` row entry is not read as a type either.
+    let profiles = isa_profile_nodes(inout ck, input_types);
+    // The lane-count nodes of vector spellings: `valid_type` checks those
+    // types as a whole (E1401) and never reads their arguments.
+    let mut lanes: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    for t in 0..input_types {
+        let lane = vector_lane(in ck, wrapping_u32(t));
+        if lane != NONE32 {
+            lanes.push(lane);
+        }
+    }
     for t in 0..input_types {
         let node = ck.ctx.types.node(wrapping_u32(t));
         if node.kind != TyKind::Named {
+            continue;
+        }
+        if contains32(in lanes, wrapping_u32(t)) || contains32(in profiles, wrapping_u32(t)) {
+            continue;
+        }
+        let lane = vector_lane(in ck, wrapping_u32(t));
+        if lane != NONE32 {
+            if !vector_shape_valid(in ck, wrapping_u32(t), lane) {
+                return true;
+            }
             continue;
         }
         let name = node.name;
@@ -963,7 +1047,7 @@ fn checked(in source: Str, inout d: Diags) -> ChunkSeq[u8] {
     // A world with no diagnostics yet is clean only once the guards below
     // pass too: the checks after them are `post_checks_from_source`'s.
     let clean = d.rows.len() == 0;
-    if maybe_invalid_type(in ck, input_types) {
+    if maybe_invalid_type(inout ck, input_types) {
         return reason_text(in REASON_UNKNOWN_TYPE);
     }
     let a = lower_source(in source).ast;

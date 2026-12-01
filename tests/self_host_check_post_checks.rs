@@ -51,6 +51,9 @@ const DECLINED_TAG: u8 = b'X';
 /// left to `post_checks_from_source`.
 const REASON_CLEAN: &str = "post-checks";
 
+/// `checked_fields`' decline for a type `valid_type` rejects.
+const REASON_UNKNOWN_TYPE: &str = "type-validity";
+
 /// The fewest inputs whose post-check diagnostics match Rust's, over the
 /// whole corpus (clean files and mutants).
 const MIN_MATCHED: usize = 200;
@@ -207,41 +210,6 @@ struct Tally {
 }
 
 impl Tally {
-    /// `compare` without the front-end gate, for sources the Vesper front end
-    /// declines on (vector types: "type-validity"): the post-checks are asked
-    /// directly, and held to Rust when its diagnostics are the vector rules' only.
-    fn compare_post(&mut self, name: &str, source: &str) {
-        let r = std::panic::catch_unwind(|| rust(source));
-        let Ok(Some(r)) = r else {
-            self.left_out += 1;
-            return;
-        };
-        if r.iter().any(|d| !d.code.starts_with(VECTOR_CODE_PREFIX)) {
-            self.left_out += 1;
-            eprintln!(
-                "left out {name}: {:?}",
-                r.iter().map(|d| d.code.clone()).collect::<Vec<_>>()
-            );
-            return;
-        }
-        match std::panic::catch_unwind(|| post(source)) {
-            Ok(Ok(fields)) if fields == hybrid_fields(&r) => {
-                self.matched += 1;
-                self.rows += r.len();
-                self.with_help += r.iter().filter(|d| d.help.is_some()).count();
-            }
-            Ok(Ok(_)) => {
-                let codes: Vec<_> = r
-                    .iter()
-                    .map(|d| format!("{} {}..{} {}", d.code, d.span.start, d.span.end, d.message))
-                    .collect();
-                self.differ.push(format!("{name}: rust {codes:?}"));
-            }
-            Ok(Err(reason)) => *self.declined.entry(reason).or_default() += 1,
-            Err(_) => self.differ.push(format!("{name}: the Vesper chain failed")),
-        }
-    }
-
     fn compare(&mut self, name: &str, source: &str) {
         let r = std::panic::catch_unwind(|| rust(source));
         let Ok(Some(r)) = r else {
@@ -311,16 +279,11 @@ fn small_sources_match_rust() {
 /// Sources for the vector rules (`vector::check_world`): dispatch, closures,
 /// function values, methods, widening, aggregates holding vectors and a
 /// reserved ADT name.
-/// The codes of the vector rules.
-const VECTOR_CODE_PREFIX: &str = "E140";
-
 const VECTOR_SOURCES: &[&str] = &[
     "fn f(a: Vec[u32, 8]) -> u32 { if Isa::supported[Avx2]() { Vec::reduce_add(a) } else { 0 } }",
     "fn f(a: Vec[u32, 8]) -> u32 eff [Isa[Avx2]] { let g = |v: Vec[u32, 8]| Vec::reduce_add(v); g(a) }",
     "fn wide(a: Vec[u32, 8]) -> u32 eff [Isa[Avx2]] { Vec::reduce_add(a) }\nfn f(a: Vec[u32, 8]) -> u32 eff [Isa[Baseline128]] { wide(a) }",
-    "fn wide(a: Vec[u32, 8]) -> u32 eff [Isa[Avx512]] { Vec::reduce_add(a) }\nfn f(a: Vec[u32, 8], g: fn(Vec[u32, 8]) -> u32 eff [Isa[Avx2]]) -> u32 { g(a) }",
     "struct P { v: Vec[u32, 4] }\nimpl P { fn sum(self) -> u32 eff [Isa[Avx2]] { Vec::reduce_add(self.v) } }\nfn f(p: P) -> u32 { p.sum() }",
-    "struct P[T] { v: T }\nfn f(a: P[Vec[u32, 4]], b: P[Vec[u32, 4]]) -> bool { a == b }",
     "fn f(a: (Vec[u32, 4], u64), b: (Vec[u32, 4], u64)) -> bool { a != b }",
     "fn f(a: Vec[f32, 4]) -> Vec[f64, 4] eff [Isa[Baseline128]] { Vec::widen_f64(a) }",
     "fn f(a: Vec[u32, 16]) -> u32 eff [Isa[Avx2]] { Vec::extract(a, 3) }",
@@ -331,19 +294,56 @@ const VECTOR_SOURCES: &[&str] = &[
     "fn f(a: Mask[u32, 8]) -> bool { Mask::any(a) }",
 ];
 
+/// Vector sources the front end still declines for its ownership rules (not
+/// for a type): the post-checks are not reached.
+const OWNERSHIP_DECLINED_VECTOR_SOURCES: &[(&str, &str)] = &[
+    (
+        "ownership-call",
+        "fn wide(a: Vec[u32, 8]) -> u32 eff [Isa[Avx512]] { Vec::reduce_add(a) }\nfn f(a: Vec[u32, 8], g: fn(Vec[u32, 8]) -> u32 eff [Isa[Avx2]]) -> u32 { g(a) }",
+    ),
+    (
+        "ownership-move",
+        "struct P[T] { v: T }\nfn f(a: P[Vec[u32, 4]], b: P[Vec[u32, 4]]) -> bool { a == b }",
+    ),
+];
+
 #[test]
 fn vector_sources_match_rust() {
     let _quiet = quiet_panics();
     let mut tally = Tally::default();
     for (i, source) in VECTOR_SOURCES.iter().enumerate() {
-        tally.compare_post(&format!("vector source {i}"), source);
+        tally.compare(&format!("vector source {i}"), source);
     }
     tally.report("vector sources");
     assert_eq!(tally.differ.len(), 0);
-    assert!(
-        tally.matched > 0,
-        "no vector source reached the post-checks"
+    assert_eq!(
+        tally.left_out, 0,
+        "a vector source did not reach the post-checks"
     );
+    assert_eq!(tally.matched, VECTOR_SOURCES.len());
+}
+
+#[test]
+fn vector_ownership_declines_are_not_type_validity() {
+    let _quiet = quiet_panics();
+    for (reason, source) in OWNERSHIP_DECLINED_VECTOR_SOURCES {
+        assert_eq!(front(source), Err((*reason).into()), "{source}");
+    }
+}
+
+/// Vector spellings of no valid shape (E1401) and bare lane counts stay
+/// declined by the front end as "type-validity".
+#[test]
+fn invalid_vector_types_decline() {
+    let _quiet = quiet_panics();
+    for source in [
+        "fn f(a: Vec[u32, 3]) -> u64 { 0 }",
+        "fn f(a: Vec[bool, 4]) -> u64 { 0 }",
+        "fn f(a: Mask[u8, 99999]) -> u64 { 0 }",
+        "fn f(a: 8) -> u64 { 0 }",
+    ] {
+        assert_eq!(front(source), Err(REASON_UNKNOWN_TYPE.into()), "{source}");
+    }
 }
 
 #[test]

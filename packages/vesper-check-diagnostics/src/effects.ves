@@ -3,7 +3,8 @@
 // argument bounds, capability entries), which core typing does not write:
 // whether a declared row of the checked world may hold one of them.
 
-use @vesper/check-core-typing::exprs::{Ck, Inst, effect_decl, mode};
+use @vesper/check-core-typing::exprs::{Ck, Inst, effect_decl, fn_index, mode};
+use @vesper/check-core-typing::methods::{is_qualified};
 use @vesper/check-data::types::{TyKind, TyMode};
 use @vesper/check-data::util::{u32_at, u8_at};
 use @vesper/check-data::world::{Generic};
@@ -16,6 +17,17 @@ const REALTIME_EFFECT: Str = "Realtime";
 const DET_FLOAT_EFFECT: Str = "DetFloat";
 const CONST_DENORM_EFFECT: Str = "ConstDenorm";
 const ISA_EFFECT: Str = "Isa";
+
+// `vector::Profile::from_name`: the one argument of a valid `Isa[P]` entry.
+// The call kind of `Ex`, and the dispatch intrinsic whose type argument is a
+// profile.
+const EX_CALL: u8 = 9;
+const ISA_SUPPORTED: Str = "Isa::supported";
+const PROFILE_BASELINE128: Str = "Baseline128";
+const PROFILE_AVX2: Str = "Avx2";
+const PROFILE_AVX512: Str = "Avx512";
+const PROFILE_SVE2: Str = "Sve2";
+const PROFILE_RVV1: Str = "Rvv1";
 
 fn generic_at(in ck: Ck, i: u64) -> Generic {
     match ck.generics.try_get(i) {
@@ -47,6 +59,19 @@ fn capability_effect(inout ck: Ck, name: u32) -> bool {
         || names_text(inout ck, name, ISA_EFFECT)
 }
 
+// `vector::profile_of`: whether the type node `arg` names an ISA profile.
+fn profile_arg(inout ck: Ck, arg: u32) -> bool {
+    let node = ck.ctx.types.node(arg);
+    if node.kind != TyKind::Named || node.n != 0 {
+        return false;
+    }
+    names_text(inout ck, node.name, PROFILE_BASELINE128)
+        || names_text(inout ck, node.name, PROFILE_AVX2)
+        || names_text(inout ck, node.name, PROFILE_AVX512)
+        || names_text(inout ck, node.name, PROFILE_SVE2)
+        || names_text(inout ck, node.name, PROFILE_RVV1)
+}
+
 // Whether the instance `name[args]` may be invalid: a capability effect
 // with arguments, an `Isa` entry, an unknown effect, a
 // count of arguments other than the effect's generics, or an argument
@@ -55,7 +80,7 @@ fn maybe_invalid_instance(inout ck: Ck, name: u32, in args: ChunkSeq[u32]) -> bo
     // `capability_effects::row_entry`: a capability effect takes no
     // arguments; an `Isa` entry has checks of its own.
     if names_text(inout ck, name, ISA_EFFECT) {
-        return true;
+        return args.len() != 1 || !profile_arg(inout ck, u32_at(in args, 0));
     }
     if capability_effect(inout ck, name) {
         return args.len() != 0;
@@ -165,6 +190,46 @@ fn type_rows(inout ck: Ck, input_types: u64) -> bool {
         }
     }
     false
+}
+
+// The profile type nodes of the `Isa[P]` entries of the declared rows: types
+// `valid_effects` never reads (`row_entry` checks the entry itself).
+pub fn isa_profile_nodes(inout ck: Ck, input_types: u64) -> ChunkSeq[u32] {
+    let mut r#out: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    // `Isa::supported[P]`: core typing checks its profile (E1404).
+    for e in 0..ck.exs.len() {
+        let ex = ck.ex(wrapping_u32(e));
+        if ex.kind != EX_CALL || ex.m != 1 {
+            continue;
+        }
+        let callee = ck.ex(ex.x);
+        if fn_index(in ck, callee.x) == NONE32 && is_qualified(in ck, callee.x, ISA_SUPPORTED) {
+            r#out.push(u32_at(in ck.targs, widen_u64(ex.b)));
+        }
+    }
+    for f in 0..ck.fns.len() {
+        let sig = ck.fsig(wrapping_u32(f));
+        for i in 0..widen_u64(sig.inst_count) {
+            let inst = inst_at(in ck, wrapping_add(widen_u64(sig.inst_start), i));
+            if inst.arg_count == 1 && names_text(inout ck, inst.name, ISA_EFFECT) {
+                r#out.push(u32_at(in ck.inst_args, widen_u64(inst.arg_start)));
+            }
+        }
+    }
+    for t in 0..input_types {
+        let node = ck.ctx.types.node(wrapping_u32(t));
+        if node.kind != TyKind::Fn && node.kind != TyKind::Row {
+            continue;
+        }
+        let row = ck.ctx.types.row(node.r2);
+        for i in 0..widen_u64(row.n) {
+            let eff = ck.ctx.types.effect_at(wrapping_add(widen_u64(row.a), i));
+            if eff.n == 1 && names_text(inout ck, eff.name, ISA_EFFECT) {
+                r#out.push(u32_at(in ck.ctx.types.items, widen_u64(eff.a)));
+            }
+        }
+    }
+    r#out
 }
 
 // Whether a declared row of the checked world may be invalid.
