@@ -16,6 +16,7 @@ unsafe extern "C" {
     fn vesper_migrate_migrate_aliasing_pair(classes: *mut u64, flags: *mut u64) -> i64;
     fn vesper_migrate_migrate_c_attr_tag(name: *mut u64) -> i64;
     fn vesper_migrate_migrate_c_builtin_tag(name: *mut u64) -> i64;
+    fn vesper_migrate_migrate_c_classify_base_type(spec_count: i64, first_kind: i64, second_kind: i64, all_int_specs: i64) -> i64;
     fn vesper_migrate_migrate_c_classify_nonptr_param(ctype_kind: i64) -> i64;
     fn vesper_migrate_migrate_c_classify_ptr_param(pointee_kind: i64, is_byte_scalar: i64, next_is_len: i64, decayed: i64) -> i64;
     fn vesper_migrate_migrate_c_classify_ret(ret_kind: i64, ptr_pointee_is_scalar: i64, ptr_nonnull_qual: i64, returns_nonnull: i64) -> i64;
@@ -120,6 +121,15 @@ pub fn migrate_c_builtin_tag(name: &[u8]) -> u8 {
     // pointer is a live, writable buffer of the size the ABI requires, and
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_slice(name, |view_name| unsafe { vesper_migrate_migrate_c_builtin_tag(view_name) });
+    raw as u8
+}
+
+/// Calls `migrate_c_classify_base_type` of the Vesper library `migrate` (`vesper_migrate_migrate_c_classify_base_type`).
+pub fn migrate_c_classify_base_type(spec_count: usize, first_kind: u8, second_kind: u8, all_int_specs: bool) -> u8 {
+    // SAFETY: `vesper_migrate_migrate_c_classify_base_type` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_migrate_migrate_c_classify_base_type(spec_count as i64, first_kind as i64, second_kind as i64, all_int_specs as i64) };
     raw as u8
 }
 
