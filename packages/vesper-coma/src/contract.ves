@@ -8,6 +8,9 @@ use self::recipe::{Formula, formula_new};
 
 const MAX_SPLIT_NODES: u64 = 4096;
 const CONJUNCT_COUNT: u64 = 2;
+const MAX_SPLIT_DEPTH: u64 = 4;
+// Contract checking adds a negated precondition and a goal implication.
+const CONTRACT_WRAPPER_NODES: u64 = 2;
 
 pub const UNKNOWN: u64 = 0;
 pub const INVALID: u64 = 1;
@@ -62,12 +65,16 @@ fn conjunct_goal(
     in a: ChunkSeq[u64],
     in b: ChunkSeq[u64],
     pre: u64,
-    conjunct: u64
+    conjunct: u64,
+    in guards: ChunkSeq[u64]
 ) -> Formula {
     let mut used = ChunkSeq::new[bool]();
     used.resize(tags.len(), false);
     let marked = used.try_set(pre, true);
     let marked = used.try_set(conjunct, true);
+    for guard in guards {
+        let marked = used.try_set(guard, true);
+    }
     let mut node = tags.len();
     while node > 0 {
         node = wrapping_sub(node, 1);
@@ -107,48 +114,112 @@ fn conjunct_goal(
             }
         );
     }
+    let mut premise = remap.try_get(pre).unwrap_or(0);
+    for guard in guards {
+        let combined = formula.tags.len();
+        formula.tags.push(AND);
+        formula.a.push(premise);
+        formula.b.push(remap.try_get(guard).unwrap_or(0));
+        premise = combined;
+    }
     formula.tags.push(IMPLIES);
-    formula.a.push(remap.try_get(pre).unwrap_or(0));
+    formula.a.push(premise);
     formula.b.push(remap.try_get(conjunct).unwrap_or(0));
     formula
 }
 
-// The combined goal has already exhausted its budget. In Coma, both an
-// asserted conjunction and the two guarded arms of a branch produce an AND.
-// Check each child of that AND in isolation under the original precondition.
-fn retry_conjunction(
+struct Split {
+    left: u64,
+    right: u64,
+    guards: ChunkSeq[u64]
+}
+
+// Descend only through the consequent of an implication. Each antecedent
+// becomes a premise of both child obligations.
+fn split_at(
     in tags: ChunkSeq[u64],
     in a: ChunkSeq[u64],
     in b: ChunkSeq[u64],
-    pre: u64,
-    correctness: u64,
+    correctness: u64
+) -> Option[Split] {
+    let mut guards = ChunkSeq::new[u64]();
+    let mut node = correctness;
+    while tags.try_get(node) == Option::Some(IMPLIES) {
+        guards.push(a.try_get(node).unwrap_or(0));
+        node = b.try_get(node).unwrap_or(0);
+    }
+    if tags.try_get(node) != Option::Some(AND) {
+        return Option::None;
+    }
+    Option::Some(Split {
+        left: a.try_get(node).unwrap_or(0),
+        right: b.try_get(node).unwrap_or(0),
+        guards: guards
+    })
+}
+
+// First try the full obligation, then repartition its budget after an
+// exhausted search. Each child is itself a checked implication that may be
+// split further. Depth caps the total work across retry levels.
+fn resolve_goal(
+    in tags: ChunkSeq[u64],
+    in a: ChunkSeq[u64],
+    in b: ChunkSeq[u64],
+    root: u64,
     budget: u64,
+    depth: u64,
     inout receipts: Receipts
 ) -> u64 {
-    let left = a.try_get(correctness).unwrap_or(0);
-    let right = b.try_get(correctness).unwrap_or(0);
+    let split = if depth > 0
+        && budget >= CONJUNCT_COUNT
+        && tags.len() <= wrapping_add(MAX_SPLIT_NODES, CONTRACT_WRAPPER_NODES)
+    {
+        split_at(in tags, in a, in b, b.try_get(root).unwrap_or(0))
+    } else {
+        Option::None
+    };
+    let plan = match split {
+        Option::Some(v) => v,
+        Option::None =>
+            return self::receipt_stream::resolve(in tags, in a, in b, root, budget, inout receipts),
+    };
+    let unsplit = self::receipt_stream::resolve_optional(
+        in tags,
+        in a,
+        in b,
+        root,
+        budget,
+        inout receipts
+    );
+    if unsplit != self::discharge::UNKNOWN {
+        return unsplit;
+    }
+    let pre = a.try_get(root).unwrap_or(0);
     let child_budget = budget / CONJUNCT_COUNT;
-    let first = conjunct_goal(in tags, in a, in b, pre, left);
+    let child_depth = wrapping_sub(depth, 1);
+    let first = conjunct_goal(in tags, in a, in b, pre, plan.left, in plan.guards);
     let first_root = wrapping_sub(first.tags.len(), 1);
-    let first_status = self::receipt_stream::resolve(
+    let first_status = resolve_goal(
         in first.tags,
         in first.a,
         in first.b,
         first_root,
         child_budget,
+        child_depth,
         inout receipts
     );
     if first_status == COUNTEREXAMPLE {
         return COUNTEREXAMPLE;
     }
-    let second = conjunct_goal(in tags, in a, in b, pre, right);
+    let second = conjunct_goal(in tags, in a, in b, pre, plan.right, in plan.guards);
     let second_root = wrapping_sub(second.tags.len(), 1);
-    let second_status = self::receipt_stream::resolve(
+    let second_status = resolve_goal(
         in second.tags,
         in second.a,
         in second.b,
         second_root,
         child_budget,
+        child_depth,
         inout receipts
     );
     if second_status == COUNTEREXAMPLE {
@@ -221,34 +292,20 @@ pub fn check_with_receipts(
     work_tags.push(IMPLIES);
     work_a.push(pre);
     work_b.push(correctness);
-    let can_split = budget >= CONJUNCT_COUNT
-        && tags.len() <= MAX_SPLIT_NODES
-        && tags.try_get(correctness).unwrap_or(ATOM) == AND
-        && !self::receipt_stream::is_seeded_trial(in receipts);
-    let status = if can_split {
-        let unsplit = self::receipt_stream::resolve_optional(
-            in work_tags,
-            in work_a,
-            in work_b,
-            goal,
-            budget,
-            inout receipts
-        );
-        if unsplit == self::discharge::UNKNOWN {
-            retry_conjunction(in tags, in a, in b, pre, correctness, budget, inout receipts)
-        } else {
-            unsplit
-        }
+    let depth = if self::receipt_stream::is_seeded_trial(in receipts) {
+        0
     } else {
-        self::receipt_stream::resolve(
-            in work_tags,
-            in work_a,
-            in work_b,
-            goal,
-            budget,
-            inout receipts
-        )
+        MAX_SPLIT_DEPTH
     };
+    let status = resolve_goal(
+        in work_tags,
+        in work_a,
+        in work_b,
+        goal,
+        budget,
+        depth,
+        inout receipts
+    );
     if status == PROVED {
         VERIFIED
     } else if status == COUNTEREXAMPLE {
@@ -364,6 +421,83 @@ test {
             inout edited
         )
             == REFUTED
+    }
+
+    fn test_exhausted_guarded_conjunction_preserves_every_premise() -> bool {
+        let mut graph = formula_new();
+        let pre = add_node(inout graph, ATOM, 0, 0);
+        let outer_guard = add_node(inout graph, ATOM, 0, 0);
+        let inner_guard = add_node(inout graph, ATOM, 0, 0);
+        let mut first = add_node(inout graph, AND, pre, outer_guard);
+        let guard_check = add_node(inout graph, AND, outer_guard, inner_guard);
+        let mut second = guard_check;
+        for i in 0..6 {
+            let x = add_node(inout graph, ATOM, 0, 0);
+            let negation = add_node(inout graph, NOT, x, 0);
+            let tautology = add_node(inout graph, OR, negation, x);
+            if i % 2 == 0 {
+                first = add_node(inout graph, AND, first, tautology);
+            } else {
+                second = add_node(inout graph, AND, second, tautology);
+            }
+        }
+        let conjunction = add_node(inout graph, AND, first, second);
+        let inner = add_node(inout graph, IMPLIES, inner_guard, conjunction);
+        let correctness = add_node(inout graph, IMPLIES, outer_guard, inner);
+        let budget = 8;
+        let source = "guarded conjunction";
+        let mut cold = self::receipt_stream::begin(in source.as_bytes(), ChunkSeq::new[u8]());
+        if check_with_receipts(
+            in graph.tags,
+            in graph.a,
+            in graph.b,
+            pre,
+            correctness,
+            budget,
+            inout cold
+        )
+            != VERIFIED
+            || !cold.complete
+            || cold.output.len() == 0
+        {
+            return false;
+        }
+        let mut warm = self::receipt_stream::begin(in source.as_bytes(), sink cold.output);
+        if check_with_receipts(
+            in graph.tags,
+            in graph.a,
+            in graph.b,
+            pre,
+            correctness,
+            budget,
+            inout warm
+        )
+            != VERIFIED
+            || !warm.complete
+            || warm.hits < 3
+        {
+            return false;
+        }
+        let root = add_node(inout graph, IMPLIES, pre, correctness);
+        if discharge(in graph.tags, in graph.a, in graph.b, root, budget).status
+            != self::discharge::UNKNOWN
+        {
+            return false;
+        }
+        // The second arm now asserts !outer_guard under that same guard.
+        let changed = graph.tags.try_set(guard_check, NOT);
+        let mut edited = self::receipt_stream::begin(in source.as_bytes(), sink warm.output);
+        changed
+            && check_with_receipts(
+                in graph.tags,
+                in graph.a,
+                in graph.b,
+                pre,
+                correctness,
+                budget,
+                inout edited
+            )
+                == REFUTED
     }
 
     fn test_admission_refutation_and_vacuity() -> bool {
