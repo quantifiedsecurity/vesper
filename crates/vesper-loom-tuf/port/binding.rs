@@ -25,6 +25,7 @@ unsafe extern "C" {
     fn vesper_loom_tuf_tuf_canonical_json(input: i64, out: *mut u64) -> i64;
     fn vesper_loom_tuf_tuf_check_checkpoint_invariants(wire_len: i64, max_checkpoint_bytes: i64, schema_version: i64, timestamp_version: i64, snapshot_version: i64, role_count: i64, max_roles: i64, has_zero_role: i64, has_targets_role: i64) -> i64;
     fn vesper_loom_tuf_tuf_check_graph_depth(adj_words: i64, max_depth: i64, budget_in: i64) -> i64;
+    fn vesper_loom_tuf_tuf_check_root_chain_bounds(roots_len: i64, max_root_updates: i64, head_matches_bootstrap: i64, tail_lens: *mut u64, max_metadata_file_bytes: i64) -> i64;
     fn vesper_loom_tuf_tuf_check_targets_expiry(nodes: *mut u64, max_depth: i64, max_roles: i64) -> i64;
     fn vesper_loom_tuf_tuf_decode_key(key_json: i64, public: *mut u64, keyid: *mut u64) -> i64;
     fn vesper_loom_tuf_tuf_encode_checkpoint_json(schema_version: i64, timestamp_version: i64, snapshot_version: i64, repo_id: *mut u64, bootstrap_sha256: *mut u64, verified_at: *mut u64, checksum: *mut u64, roots_flat: *mut u64, root_lens: *mut u64, role_names_flat: *mut u64, role_name_lens: *mut u64, role_versions: *mut u64) -> i64;
@@ -92,6 +93,15 @@ pub fn tuf_check_graph_depth(adj_words: &[u64], max_depth: u64, budget_in: u64) 
     // pointer is a live, writable buffer of the size the ABI requires, and
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_seq(adj_words, |seq_adj_words| unsafe { vesper_loom_tuf_tuf_check_graph_depth(seq_adj_words as i64, max_depth as i64, budget_in as i64) });
+    raw as u64
+}
+
+/// Calls `tuf_check_root_chain_bounds` of the Vesper library `loom_tuf` (`vesper_loom_tuf_tuf_check_root_chain_bounds`).
+pub fn tuf_check_root_chain_bounds(roots_len: u64, max_root_updates: u64, head_matches_bootstrap: bool, tail_lens: &[u64], max_metadata_file_bytes: u64) -> u64 {
+    // SAFETY: `vesper_loom_tuf_tuf_check_root_chain_bounds` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(tail_lens, |view_tail_lens| unsafe { vesper_loom_tuf_tuf_check_root_chain_bounds(roots_len as i64, max_root_updates as i64, head_matches_bootstrap as i64, view_tail_lens, max_metadata_file_bytes as i64) });
     raw as u64
 }
 

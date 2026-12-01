@@ -2076,15 +2076,26 @@ fn validate_root_chain(
     bootstrap: &[u8],
     limits: &Limits,
 ) -> Result<(), TufError> {
-    if roots.is_empty() || roots.len() > limits.root_updates || roots[0] != bootstrap {
-        return fail("invalid checkpoint root chain");
+    const ROOT_CHAIN_OK: u64 = 0;
+    const ROOT_CHAIN_INVALID: u64 = 1;
+    let head_matches = roots
+        .first()
+        .is_some_and(|head| head.as_slice() == bootstrap);
+    let tail_lens: Vec<u64> = roots.iter().skip(1).map(|r| r.len() as u64).collect();
+    match binding::tuf_check_root_chain_bounds(
+        roots.len() as u64,
+        limits.root_updates as u64,
+        head_matches,
+        &tail_lens,
+        limits.metadata_file_bytes,
+    ) {
+        ROOT_CHAIN_OK => {}
+        ROOT_CHAIN_INVALID => return fail("invalid checkpoint root chain"),
+        _ => return fail("checkpoint root exceeds limit"),
     }
     bound_json_bytes(bootstrap, limits, "invalid root JSON")?;
     let mut old = verify_trusted_root(bootstrap)?;
     for bytes in &roots[1..] {
-        if bytes.len() as u64 > limits.metadata_file_bytes {
-            return fail("checkpoint root exceeds limit");
-        }
         bound_json_bytes(bytes, limits, "invalid root JSON")?;
         old = verify_root_update(&old, bytes)?;
     }
@@ -2820,6 +2831,110 @@ mod tests {
         ratios.sort_by(|a, b| a.partial_cmp(b).unwrap());
         println!(
             "tuf::expires_text port/rust median {:.3}x [{:.3}, {:.3}]",
+            ratios[EPOCHS / 2],
+            ratios[0],
+            ratios[EPOCHS - 1]
+        );
+    }
+
+    fn check_root_chain_bounds_reference(
+        roots: &[Vec<u8>],
+        bootstrap: &[u8],
+        limits: &Limits,
+    ) -> Result<(), TufError> {
+        if roots.is_empty() || roots.len() > limits.root_updates || roots[0] != bootstrap {
+            return fail("invalid checkpoint root chain");
+        }
+        for bytes in &roots[1..] {
+            if bytes.len() as u64 > limits.metadata_file_bytes {
+                return fail("checkpoint root exceeds limit");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn vesper_root_chain_bounds_matches_reference() {
+        let limits = Limits {
+            root_updates: 3,
+            metadata_file_bytes: 16,
+            ..Limits::default()
+        };
+        let boot = b"boot";
+        let cases: &[Vec<Vec<u8>>] = &[
+            vec![],
+            vec![b"other".to_vec()],
+            vec![boot.to_vec()],
+            vec![boot.to_vec(), b"ok1".to_vec(), b"ok2".to_vec()],
+            vec![boot.to_vec(), b"1".to_vec(), b"2".to_vec(), b"3".to_vec()],
+            vec![boot.to_vec(), vec![b'x'; 17]],
+        ];
+        for roots in cases {
+            let tail_lens: Vec<u64> = roots.iter().skip(1).map(|r| r.len() as u64).collect();
+            let head_matches = roots.first().is_some_and(|h| h.as_slice() == boot);
+            let got: Result<(), &str> = match binding::tuf_check_root_chain_bounds(
+                roots.len() as u64,
+                limits.root_updates as u64,
+                head_matches,
+                &tail_lens,
+                limits.metadata_file_bytes,
+            ) {
+                0 => Ok(()),
+                1 => Err("invalid checkpoint root chain"),
+                _ => Err("checkpoint root exceeds limit"),
+            };
+            let want = check_root_chain_bounds_reference(roots, boot, &limits).map_err(|e| {
+                if e.0.contains("exceeds") {
+                    "checkpoint root exceeds limit"
+                } else {
+                    "invalid checkpoint root chain"
+                }
+            });
+            assert_eq!(got, want);
+        }
+    }
+
+    #[test]
+    #[ignore = "ABBA benchmark"]
+    fn abba_root_chain_bounds() {
+        const ITERS: usize = 5000;
+        const EPOCHS: usize = 15;
+        let limits = Limits::default();
+        let boot = b"boot";
+        let roots = vec![boot.to_vec(), b"r2".to_vec(), b"r3".to_vec()];
+        let time = |f: &dyn Fn()| {
+            let t = std::time::Instant::now();
+            for _ in 0..ITERS {
+                f();
+            }
+            t.elapsed().as_secs_f64()
+        };
+        let port = || {
+            let tail_lens: Vec<u64> = roots.iter().skip(1).map(|r| r.len() as u64).collect();
+            let head_matches = roots.first().is_some_and(|h| h.as_slice() == boot);
+            let _ = std::hint::black_box(binding::tuf_check_root_chain_bounds(
+                roots.len() as u64,
+                limits.root_updates as u64,
+                head_matches,
+                &tail_lens,
+                limits.metadata_file_bytes,
+            ));
+        };
+        let rust = || {
+            let _ = std::hint::black_box(check_root_chain_bounds_reference(
+                std::hint::black_box(&roots),
+                boot,
+                &limits,
+            ));
+        };
+        let mut ratios = Vec::new();
+        for _ in 0..EPOCHS {
+            let (a1, b1, b2, a2) = (time(&port), time(&rust), time(&rust), time(&port));
+            ratios.push((a1 + a2) / (b1 + b2));
+        }
+        ratios.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        println!(
+            "tuf::root_chain_bounds port/rust median {:.3}x [{:.3}, {:.3}]",
             ratios[EPOCHS / 2],
             ratios[0],
             ratios[EPOCHS - 1]
