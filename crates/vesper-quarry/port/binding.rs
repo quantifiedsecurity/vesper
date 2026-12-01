@@ -788,6 +788,7 @@ unsafe extern "C" {
     fn vesper_quarry_meta_encode(b: *mut u64, hdr: *mut u64, tables: *mut u64, cols: *mut u64, indexes: *mut u64, names: *mut u64) -> i64;
     fn vesper_quarry_optimize(result: *mut u64, plan: *mut u64) -> i64;
     fn vesper_quarry_page_insert(b: *mut u64, record: *mut u64) -> i64;
+    fn vesper_quarry_page_slot_range(b: *mut u64, slot: i64, out: *mut u64) -> i64;
     fn vesper_quarry_page_update(b: *mut u64, slot: i64, record: *mut u64, scratch: *mut u64) -> i64;
     fn vesper_quarry_page_used_bytes(b: *mut u64) -> i64;
     fn vesper_quarry_page_validate(b: *mut u64, seen: *mut u64) -> i64;
@@ -1082,6 +1083,15 @@ pub fn page_insert(b: &mut [u8], record: &[u8]) -> u64 {
     // pointer is a live, writable buffer of the size the ABI requires, and
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_slice_mut(b, |view_b| vesper_port_abi::with_slice(record, |view_record| unsafe { vesper_quarry_page_insert(view_b, view_record) }));
+    raw as u64
+}
+
+/// Calls `page_slot_range` of the Vesper library `quarry` (`vesper_quarry_page_slot_range`).
+pub fn page_slot_range(b: &[u8], slot: u64, out: &mut [u64]) -> u64 {
+    // SAFETY: `vesper_quarry_page_slot_range` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(b, |view_b| vesper_port_abi::with_slice_mut(out, |view_out| unsafe { vesper_quarry_page_slot_range(view_b, slot as i64, view_out) }));
     raw as u64
 }
 

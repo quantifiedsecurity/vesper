@@ -23,6 +23,7 @@ pub(crate) const HDR_FLAGS: usize = 26;
 pub(crate) const HDR_RIGHT_SIBLING: usize = 28;
 /// Offset of the record length within a slot directory entry (the record
 /// offset comes first).
+#[cfg(test)]
 const SLOT_LEN_AT: usize = 2;
 /// The page kind this codec supports: opaque slotted records.
 const PAGE_KIND_SLOTTED: u8 = 1;
@@ -311,20 +312,18 @@ impl SlottedPage {
         self.bytes[CRC_RANGE].copy_from_slice(&checksum.to_le_bytes());
     }
 }
+const SLOT_RANGE_WORDS: usize = 2;
+const ERR_SLOT_LAYOUT_CODE: u64 = 4;
+const ERR_OVERFLOW_CODE: u64 = 8;
+
 fn slot_range(bytes: &[u8], slot: usize) -> Result<Range<usize>, PageError> {
-    let offset = HEADER_SIZE
-        .checked_add(slot.checked_mul(SLOT_SIZE).ok_or(PageError::Overflow)?)
-        .ok_or(PageError::Overflow)?;
-    if offset.checked_add(SLOT_SIZE).ok_or(PageError::Overflow)? > PAGE_SIZE {
-        return Err(PageError::SlotLayout);
+    let mut out = [0u64; SLOT_RANGE_WORDS];
+    match crate::port::binding::page_slot_range(bytes, slot as u64, &mut out) {
+        0 => Ok((out[0] as usize)..(out[1] as usize)),
+        ERR_OVERFLOW_CODE => Err(PageError::Overflow),
+        ERR_SLOT_LAYOUT_CODE => Err(PageError::SlotLayout),
+        _ => Err(PageError::SlotLayout),
     }
-    let start = usize::from(read_u16(bytes, offset));
-    let len = usize::from(read_u16(bytes, offset + SLOT_LEN_AT));
-    let end = start.checked_add(len).ok_or(PageError::Overflow)?;
-    if len == 0 || end > PAGE_SIZE {
-        return Err(PageError::SlotLayout);
-    }
-    Ok(start..end)
 }
 
 #[cfg(test)]
@@ -333,5 +332,87 @@ mod tests {
     #[test]
     fn standard_castagnoli_check_vector() {
         assert_eq!(crc32c(b"123456789"), 0xe306_9283);
+    }
+
+    fn slot_range_reference(bytes: &[u8], slot: usize) -> Result<Range<usize>, PageError> {
+        let offset = HEADER_SIZE
+            .checked_add(slot.checked_mul(SLOT_SIZE).ok_or(PageError::Overflow)?)
+            .ok_or(PageError::Overflow)?;
+        if offset.checked_add(SLOT_SIZE).ok_or(PageError::Overflow)? > PAGE_SIZE {
+            return Err(PageError::SlotLayout);
+        }
+        let start = usize::from(read_u16(bytes, offset));
+        let len = usize::from(read_u16(bytes, offset + SLOT_LEN_AT));
+        let end = start.checked_add(len).ok_or(PageError::Overflow)?;
+        if len == 0 || end > PAGE_SIZE {
+            return Err(PageError::SlotLayout);
+        }
+        Ok(start..end)
+    }
+
+    #[test]
+    fn vesper_slot_range_matches_reference() {
+        let mut p = [0u8; PAGE_SIZE];
+        let mut seed = 0x5107_2a46_u64;
+        let mut next = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            seed
+        };
+        for case in 0..200 {
+            let slot = match case {
+                0 => usize::MAX,
+                1 => (usize::MAX - HEADER_SIZE) / SLOT_SIZE,
+                2 => PAGE_SIZE,
+                _ => (next() % 4200) as usize,
+            };
+            if slot < 4088 {
+                let off = HEADER_SIZE + slot * SLOT_SIZE;
+                let start = (next() % (PAGE_SIZE as u64 + 64)) as u16;
+                let len = (next() % 256) as u16;
+                p[off..off + 2].copy_from_slice(&start.to_le_bytes());
+                p[off + 2..off + 4].copy_from_slice(&len.to_le_bytes());
+            }
+            assert_eq!(
+                slot_range(&p, slot),
+                slot_range_reference(&p, slot),
+                "case {case} slot={slot}"
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "ABBA benchmark"]
+    fn abba_slot_range() {
+        const ITERS: usize = 5000;
+        const EPOCHS: usize = 15;
+        let mut p = [0u8; PAGE_SIZE];
+        let off = HEADER_SIZE + 3 * SLOT_SIZE;
+        p[off..off + 2].copy_from_slice(&4096u16.to_le_bytes());
+        p[off + 2..off + 4].copy_from_slice(&64u16.to_le_bytes());
+        let time = |f: &dyn Fn()| {
+            let t = std::time::Instant::now();
+            for _ in 0..ITERS {
+                f();
+            }
+            t.elapsed().as_secs_f64()
+        };
+        let port = || {
+            let _ = std::hint::black_box(slot_range(std::hint::black_box(&p), 3));
+        };
+        let rust = || {
+            let _ = std::hint::black_box(slot_range_reference(std::hint::black_box(&p), 3));
+        };
+        let mut ratios = Vec::new();
+        for _ in 0..EPOCHS {
+            let (a1, b1, b2, a2) = (time(&port), time(&rust), time(&rust), time(&port));
+            ratios.push((a1 + a2) / (b1 + b2));
+        }
+        ratios.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        println!(
+            "page::slot_range port/rust median {:.3}x [{:.3}, {:.3}]",
+            ratios[EPOCHS / 2],
+            ratios[0],
+            ratios[EPOCHS - 1]
+        );
     }
 }
