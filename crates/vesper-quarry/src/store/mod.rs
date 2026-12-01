@@ -672,21 +672,30 @@ impl View {
 /// reach before the group by level (root first), leaves left to right by
 /// their first key; unreachable pages after them.
 type LatchKey = (u8, std::cmp::Reverse<u8>, Key, u64);
+
+const LATCH_KEY_WORDS: usize = 4;
+const LK_RANK: usize = 0;
+const LK_LEVEL: usize = 1;
+const LK_ROWID: usize = 2;
+const LK_INV_TS: usize = 3;
+
 fn latch_key(id: u64, before: Option<&Page>, free_before: &BTreeSet<u64>) -> LatchKey {
     use std::cmp::Reverse;
-    match before {
-        Some(b) if !free_before.contains(&id) && kind(&b[..]) == KIND_LEAF => {
-            let first = layout_of(&b[..])
-                .ok()
-                .filter(|_| pages::count(&b[..]) > 0)
-                .map_or(Key::MIN, |lay| pages::leaf_key(&b[..], &lay, 0));
-            (0, Reverse(0), first, id)
-        }
-        Some(b) if !free_before.contains(&id) && kind(&b[..]) == KIND_INTERNAL => {
-            (0, Reverse(pages::level(&b[..])), Key::MIN, id)
-        }
-        _ => (1, Reverse(0), Key::MIN, id),
-    }
+    let bytes: &[u8] = match before {
+        Some(b) if !free_before.contains(&id) => &b[..],
+        _ => &[],
+    };
+    let mut out = [0u64; LATCH_KEY_WORDS];
+    crate::port::binding::btree_latch_key(bytes, &mut out);
+    (
+        out[LK_RANK] as u8,
+        Reverse(out[LK_LEVEL] as u8),
+        Key {
+            rowid: out[LK_ROWID],
+            inv_ts: out[LK_INV_TS],
+        },
+        id,
+    )
 }
 
 /// What a finished group logs and installs.
@@ -3033,6 +3042,184 @@ mod tests {
         ratios.sort_by(|a, b| a.partial_cmp(b).unwrap());
         println!(
             "store::diff port/rust median {:.3}x [{:.3}, {:.3}]",
+            ratios[EPOCHS / 2],
+            ratios[0],
+            ratios[EPOCHS - 1]
+        );
+    }
+
+    fn latch_key_reference(
+        id: u64,
+        before: Option<&Page>,
+        free_before: &BTreeSet<u64>,
+    ) -> LatchKey {
+        use std::cmp::Reverse;
+        match before {
+            Some(b) if !free_before.contains(&id) && kind(&b[..]) == KIND_LEAF => {
+                let first = layout_of(&b[..])
+                    .ok()
+                    .filter(|_| pages::count(&b[..]) > 0)
+                    .map_or(Key::MIN, |lay| pages::leaf_key(&b[..], &lay, 0));
+                (0, Reverse(0), first, id)
+            }
+            Some(b) if !free_before.contains(&id) && kind(&b[..]) == KIND_INTERNAL => {
+                (0, Reverse(pages::level(&b[..])), Key::MIN, id)
+            }
+            _ => (1, Reverse(0), Key::MIN, id),
+        }
+    }
+
+    #[test]
+    fn vesper_latch_key_matches_reference() {
+        let mut free = BTreeSet::new();
+        free.insert(42);
+        assert_eq!(
+            latch_key(7, None, &free),
+            latch_key_reference(7, None, &free)
+        );
+
+        let mut unused = pages::new_page();
+        pages::format(&mut *unused, 8, 0, 0);
+        assert_eq!(
+            latch_key(8, Some(&unused), &free),
+            latch_key_reference(8, Some(&unused), &free)
+        );
+
+        let mut internal = pages::new_page();
+        pages::internal_build(&mut *internal, 9, 3, &[10, 11], &[Key::version(5, 100)]);
+        assert_eq!(
+            latch_key(9, Some(&internal), &free),
+            latch_key_reference(9, Some(&internal), &free)
+        );
+        assert_eq!(
+            latch_key(42, Some(&internal), &free),
+            latch_key_reference(42, Some(&internal), &free)
+        );
+
+        let types = [
+            ScalarType::U64,
+            ScalarType::I64,
+            ScalarType::F64,
+            ScalarType::Bool,
+            ScalarType::Text,
+            ScalarType::Bytes,
+        ];
+        let mut leaf = pages::new_page();
+        let entry = Entry {
+            key: Key::version(123, 456),
+            tomb: false,
+            values: vec![
+                Value::U64(1),
+                Value::I64(-2),
+                Value::F64(3.5),
+                Value::Bool(true),
+                Value::Text("abc".into()),
+                Value::Bytes(vec![9, 8]),
+            ],
+        };
+        pages::leaf_build(
+            &mut *leaf,
+            10,
+            &types,
+            &[entry],
+            pages::max_capacity(&types),
+        );
+        assert_eq!(
+            latch_key(10, Some(&leaf), &free),
+            latch_key_reference(10, Some(&leaf), &free)
+        );
+        assert_eq!(
+            latch_key(42, Some(&leaf), &free),
+            latch_key_reference(42, Some(&leaf), &free)
+        );
+
+        let mut empty_leaf = pages::new_page();
+        pages::leaf_build(
+            &mut *empty_leaf,
+            11,
+            &[ScalarType::U64],
+            &[],
+            pages::max_capacity(&[ScalarType::U64]),
+        );
+        assert_eq!(
+            latch_key(11, Some(&empty_leaf), &free),
+            latch_key_reference(11, Some(&empty_leaf), &free)
+        );
+
+        // Corrupt leaf column count -> falls back to Key::MIN on both sides.
+        let mut bad_leaf = leaf.clone();
+        pages::wr16(&mut *bad_leaf, crate::page::HEADER_SIZE, 0);
+        assert_eq!(
+            latch_key(12, Some(&bad_leaf), &free),
+            latch_key_reference(12, Some(&bad_leaf), &free)
+        );
+
+        // Corrupt leaf column type tag -> falls back to Key::MIN on both sides.
+        let mut bad_tag = leaf.clone();
+        bad_tag[crate::page::HEADER_SIZE + 2] = 99;
+        assert_eq!(
+            latch_key(13, Some(&bad_tag), &free),
+            latch_key_reference(13, Some(&bad_tag), &free)
+        );
+
+        // Corrupt leaf level -> falls back to Key::MIN on both sides.
+        let mut bad_lvl = leaf.clone();
+        bad_lvl[crate::page::HDR_LEVEL] = 2;
+        assert_eq!(
+            latch_key(14, Some(&bad_lvl), &free),
+            latch_key_reference(14, Some(&bad_lvl), &free)
+        );
+    }
+
+    #[test]
+    #[ignore = "ABBA benchmark"]
+    fn abba_latch_key() {
+        const ITERS: usize = 5000;
+        const EPOCHS: usize = 15;
+        let types = [ScalarType::U64, ScalarType::Text];
+        let mut leaf = pages::new_page();
+        let entry = Entry {
+            key: Key::version(123, 456),
+            tomb: false,
+            values: vec![Value::U64(1), Value::Text("abc".into())],
+        };
+        pages::leaf_build(
+            &mut *leaf,
+            10,
+            &types,
+            &[entry],
+            pages::max_capacity(&types),
+        );
+        let free = BTreeSet::new();
+        let time = |f: &dyn Fn()| {
+            let t = std::time::Instant::now();
+            for _ in 0..ITERS {
+                f();
+            }
+            t.elapsed().as_secs_f64()
+        };
+        let port = || {
+            std::hint::black_box(latch_key(
+                10,
+                Some(std::hint::black_box(&leaf)),
+                std::hint::black_box(&free),
+            ));
+        };
+        let rust = || {
+            std::hint::black_box(latch_key_reference(
+                10,
+                Some(std::hint::black_box(&leaf)),
+                std::hint::black_box(&free),
+            ));
+        };
+        let mut ratios = Vec::new();
+        for _ in 0..EPOCHS {
+            let (a1, b1, b2, a2) = (time(&port), time(&rust), time(&rust), time(&port));
+            ratios.push((a1 + a2) / (b1 + b2));
+        }
+        ratios.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        println!(
+            "store::latch_key port/rust median {:.3}x [{:.3}, {:.3}]",
             ratios[EPOCHS / 2],
             ratios[0],
             ratios[EPOCHS - 1]

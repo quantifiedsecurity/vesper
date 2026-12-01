@@ -870,9 +870,11 @@ fn set_bit(b: &mut [u8], base: usize, i: usize, on: bool) {
         b[base + i / 8] &= !(1 << (i % 8));
     }
 }
+#[cfg(test)]
 pub(crate) fn leaf_slot(b: &[u8], lay: &LeafLayout, pos: usize) -> usize {
     rd16(b, lay.dir + DIR_ENTRY_BYTES * pos) as usize
 }
+#[cfg(test)]
 pub(crate) fn leaf_key(b: &[u8], lay: &LeafLayout, pos: usize) -> Key {
     Key::read(b, lay.keys + KEY_BYTES * leaf_slot(b, lay, pos))
 }

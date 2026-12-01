@@ -762,6 +762,7 @@ unsafe extern "C" {
     fn vesper_quarry_Q_drop(value: *mut u64) -> i64;
     fn vesper_quarry_access_paths(result: *mut u64, prog: *mut u64, text: *mut u64) -> i64;
     fn vesper_quarry_btree_descend_step(b: *mut u64, st: *mut u64) -> i64;
+    fn vesper_quarry_btree_latch_key(b: *mut u64, out: *mut u64) -> i64;
     fn vesper_quarry_db_limits_validate(pool_frames: i64, max_pages: i64, max_wal_bytes: i64, max_active_txns: i64) -> i64;
     fn vesper_quarry_ddl_apply(result: *mut u64, meta: *mut u64, text: *mut u64, revision: i64, sql: *mut u64, limits: *mut u64) -> i64;
     fn vesper_quarry_execute(result: *mut u64, prog: *mut u64, text: *mut u64) -> i64;
@@ -844,6 +845,15 @@ pub fn btree_descend_step(b: &[u8], st: &mut [u64]) -> u64 {
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_slice(b, |view_b| vesper_port_abi::with_slice_mut(st, |view_st| unsafe { vesper_quarry_btree_descend_step(view_b, view_st) }));
     raw as u64
+}
+
+/// Calls `btree_latch_key` of the Vesper library `quarry` (`vesper_quarry_btree_latch_key`).
+pub fn btree_latch_key(b: &[u8], out: &mut [u64]) -> () {
+    // SAFETY: `vesper_quarry_btree_latch_key` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(b, |view_b| vesper_port_abi::with_slice_mut(out, |view_out| unsafe { vesper_quarry_btree_latch_key(view_b, view_out) }));
+    { let _ = raw; }
 }
 
 /// Calls `db_limits_validate` of the Vesper library `quarry` (`vesper_quarry_db_limits_validate`).

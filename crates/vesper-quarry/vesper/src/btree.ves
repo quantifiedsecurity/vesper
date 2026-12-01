@@ -114,3 +114,113 @@ pub fn descend_step(in b: Slice[u8], inout st: Slice[u64]) -> u64 {
     }
     STEP_DOWN
 }
+
+const PAGE_SIZE: u64 = 16384;
+const LEAF_LEVEL: u64 = 0;
+const LEAF_CAPACITY_OFF: u64 = 26;
+const LEAF_NCOLS_OFF: u64 = 32;
+const LEAF_TYPES_OFF: u64 = 34;
+const LEAF_MAX_COLS: u64 = 128;
+const DIR_ENTRY_BYTES: u64 = 2;
+const KEY_BYTES: u64 = 16;
+const TOMB_BYTES: u64 = 1;
+const VAR_CELL_BYTES: u64 = 4;
+const U64_BYTES: u64 = 8;
+const BOOL_BYTES: u64 = 1;
+const BITMAP_ROUND: u64 = 7;
+const BITMAP_SHIFT: u64 = 3;
+const TAG_U64: u64 = 1;
+const TAG_I64: u64 = 2;
+const TAG_F64: u64 = 3;
+const TAG_BOOL: u64 = 4;
+const TAG_TEXT: u64 = 5;
+const TAG_BYTES: u64 = 6;
+
+const LATCH_REACHABLE: u64 = 0;
+const LATCH_UNREACHABLE: u64 = 1;
+const LK_RANK: u64 = 0;
+const LK_LEVEL: u64 = 1;
+const LK_ROWID: u64 = 2;
+const LK_INV_TS: u64 = 3;
+
+fn col_width(tag: u64) -> u64 {
+    if tag == TAG_U64 || tag == TAG_I64 || tag == TAG_F64 {
+        U64_BYTES
+    } else if tag == TAG_BOOL {
+        BOOL_BYTES
+    } else if tag == TAG_TEXT || tag == TAG_BYTES {
+        VAR_CELL_BYTES
+    } else {
+        0
+    }
+}
+
+fn write_latch_key(inout dst: Slice[u64], rank: u64, lvl: u64, rowid: u64, inv_ts: u64) {
+    dst.try_set(LK_RANK, rank);
+    dst.try_set(LK_LEVEL, lvl);
+    dst.try_set(LK_ROWID, rowid);
+    dst.try_set(LK_INV_TS, inv_ts);
+}
+
+// Computes the tree-order latch key `[rank, level, rowid, inv_ts]` for a
+// page before the commit group. Pass an empty slice when the page had no
+// prior image or was free before the group.
+pub fn latch_key(in b: Slice[u8], inout dst: Slice[u64]) {
+    if b.len() < PAGE_SIZE {
+        write_latch_key(inout dst, LATCH_UNREACHABLE, 0, 0, 0);
+        return;
+    }
+    let kind = get_u8(in b, KIND_OFF);
+    if kind == KIND_INTERNAL {
+        let lvl = get_u8(in b, LEVEL_OFF);
+        write_latch_key(inout dst, LATCH_REACHABLE, lvl, 0, 0);
+        return;
+    }
+    if kind != KIND_LEAF {
+        write_latch_key(inout dst, LATCH_UNREACHABLE, 0, 0, 0);
+        return;
+    }
+    let lvl = get_u8(in b, LEVEL_OFF);
+    let ncols = rd16(in b, LEAF_NCOLS_OFF);
+    let c = rd16(in b, LEAF_CAPACITY_OFF);
+    let cnt = rd16(in b, COUNT_OFF);
+    if lvl != LEAF_LEVEL || ncols == 0 || ncols > LEAF_MAX_COLS || c == 0 || cnt == 0 || cnt > c {
+        write_latch_key(inout dst, LATCH_REACHABLE, 0, 0, 0);
+        return;
+    }
+    let mut at = wrapping_add(LEAF_TYPES_OFF, ncols);
+    at = wrapping_add(at, at & 1);
+    let dir = at;
+    let bm = wrapping_add(c, BITMAP_ROUND) >> BITMAP_SHIFT;
+    at = wrapping_add(at, wrapping_mul(DIR_ENTRY_BYTES, c));
+    at = wrapping_add(at, bm);
+    let keys = at;
+    at = wrapping_add(at, wrapping_mul(KEY_BYTES, c));
+    at = wrapping_add(at, wrapping_mul(TOMB_BYTES, c));
+    let mut valid_cols = true;
+    for i in 0..ncols {
+        let w = col_width(get_u8(in b, wrapping_add(LEAF_TYPES_OFF, i)));
+        if w == 0 {
+            valid_cols = false;
+            break;
+        }
+        at = wrapping_add(at, wrapping_add(bm, wrapping_mul(c, w)));
+    }
+    if !valid_cols || at > PAGE_SIZE {
+        write_latch_key(inout dst, LATCH_REACHABLE, 0, 0, 0);
+        return;
+    }
+    let slot = rd16(in b, dir);
+    let ko = wrapping_add(keys, wrapping_mul(KEY_BYTES, slot));
+    if wrapping_add(ko, KEY_BYTES) > PAGE_SIZE {
+        write_latch_key(inout dst, LATCH_REACHABLE, 0, 0, 0);
+        return;
+    }
+    write_latch_key(
+        inout dst,
+        LATCH_REACHABLE,
+        0,
+        rd64(in b, ko),
+        rd64(in b, wrapping_add(ko, U64_BYTES)),
+    );
+}
