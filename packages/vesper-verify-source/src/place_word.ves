@@ -649,6 +649,7 @@ fn diamond_arm(in l: L, f: FnRow, start: u64, entry: u64) -> Option[(u64, BlockR
                 && op != Op::Bind
                 && op != Op::Write
                 && op != Op::Unit
+                && op != Op::Data
             {
                 return Option::None;
             }
@@ -786,7 +787,7 @@ fn contains_root(in roots: ChunkSeq[u64], limit: u64, root: u64) -> bool {
     false
 }
 
-fn checked_selection(
+fn checked_word_selection(
     inout g: Builder,
     condition: u64,
     in yes: ChunkSeq[u64],
@@ -801,6 +802,32 @@ fn checked_selection(
         return Option::None;
     }
     Option::Some(merged)
+}
+
+fn checked_selection(
+    inout g: Builder,
+    condition: u64,
+    width: u64,
+    in yes: ChunkSeq[u64],
+    in no: ChunkSeq[u64]
+) -> Option[ChunkSeq[u64]] {
+    if yes.len() != wrapping_add(width, 1) || no.len() != yes.len() {
+        return checked_word_selection(inout g, condition, in yes, in no);
+    }
+    // An Option[scalar] has a scalar-width payload and an independent
+    // constructor tag. A u64 payload and tag do not fit one word.
+    let mut a = ChunkSeq::new[u64]();
+    let mut b = ChunkSeq::new[u64]();
+    a.extend(in yes[0..width]);
+    b.extend(in no[0..width]);
+    let mut selection = checked_word_selection(inout g, condition, in a, in b)?;
+    a.clear();
+    b.clear();
+    a.push(yes.try_get(width)?);
+    b.push(no.try_get(width)?);
+    let tag = checked_word_selection(inout g, condition, in a, in b)?;
+    selection.push(tag.try_get(0)?);
+    Option::Some(selection)
 }
 
 fn arm_slot(in arm: ArmEnd, in state: State, root: u64) -> Option[ChunkSeq[u64]] {
@@ -828,12 +855,12 @@ fn merge_diamond(
     for root in roots {
         let a = arm_slot(in yes, in state, root)?;
         let b = arm_slot(in no, in state, root)?;
-        let merged = checked_selection(inout g, condition, in a, in b)?;
+        let merged = checked_word_selection(inout g, condition, in a, in b)?;
         state.roots.push(root);
         state.writable.push(true);
         state.slots.push(sink merged);
     }
-    let result = checked_selection(inout g, condition, in yes.result, in no.result)?;
+    let result = checked_selection(inout g, condition, state.width, in yes.result, in no.result)?;
     state.keys.push(parameter);
     state.words.push(sink result);
     Option::Some(true)
@@ -947,12 +974,18 @@ fn path(
             if option.len() != state.result_width {
                 return Option::None;
             }
-            let tag = option.try_get(state.width);
-            if tag == Option::Some(state.falsity) {
+            let tag = option.try_get(state.width)?;
+            if tag == state.falsity {
                 return record_return(inout state, enabled, sink option);
             }
-            if tag != Option::Some(opposite(state.falsity)) {
-                return Option::None;
+            if tag != opposite(state.falsity) {
+                let absent = conjunction(inout g, enabled, opposite(tag))?;
+                let mut none = ChunkSeq::new[u64]();
+                none.resize(state.result_width, state.falsity);
+                if record_return(inout state, absent, sink none) != Option::Some(true) {
+                    return Option::None;
+                }
+                enabled = conjunction(inout g, enabled, tag)?;
             }
             option.truncate(state.width);
             state.keys.push(widen_u64(inst.dest));
@@ -1438,10 +1471,7 @@ fn path(
         Option::Some(v) => v,
         Option::None => return Option::None,
     };
-    if state.slice_roots.len() == 0
-        && state.result_width == state.width
-        && state.regions.len() == 0
-    {
+    if state.slice_roots.len() == 0 && state.regions.len() == 0 {
         if let Option::Some((join, parameter)) = diamond_join(in l, f, id, yes, no) {
             let a = match diamond_end(
                 in l,
