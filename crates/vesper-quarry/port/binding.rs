@@ -773,6 +773,7 @@ unsafe extern "C" {
     fn vesper_quarry_internal_remove(b: *mut u64, i: i64) -> i64;
     fn vesper_quarry_internal_route(b: *mut u64, rowid: i64, inv_ts: i64) -> i64;
     fn vesper_quarry_internal_set_key(b: *mut u64, i: i64, rowid: i64, inv_ts: i64) -> i64;
+    fn vesper_quarry_leaf_build(b: *mut u64, id: i64, type_tags: *mut u64, n: i64, max_entries: i64, var_bytes: i64, flat: *mut u64, pool: *mut u64, cols: *mut u64) -> i64;
     fn vesper_quarry_leaf_check(b: *mut u64, seen: *mut u64, mask: *mut u64, cols: *mut u64) -> i64;
     fn vesper_quarry_leaf_compact(b: *mut u64, dir: i64, end_off: i64, var_cols: *mut u64, scratch: *mut u64) -> i64;
     fn vesper_quarry_leaf_garbage(b: *mut u64, dir: i64, var_cols: *mut u64) -> i64;
@@ -942,6 +943,15 @@ pub fn internal_set_key(b: &mut [u8], i: u64, rowid: u64, inv_ts: u64) -> () {
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_slice_mut(b, |view_b| unsafe { vesper_quarry_internal_set_key(view_b, i as i64, rowid as i64, inv_ts as i64) });
     { let _ = raw; }
+}
+
+/// Calls `leaf_build` of the Vesper library `quarry` (`vesper_quarry_leaf_build`).
+pub fn leaf_build(b: &mut [u8], id: u64, type_tags: &[u8], n: u64, max_entries: u64, var_bytes: u64, flat: &[u64], pool: &[u8], cols: &mut [u64]) -> u64 {
+    // SAFETY: `vesper_quarry_leaf_build` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice_mut(b, |view_b| vesper_port_abi::with_slice(type_tags, |view_type_tags| vesper_port_abi::with_slice(flat, |view_flat| vesper_port_abi::with_slice(pool, |view_pool| vesper_port_abi::with_slice_mut(cols, |view_cols| unsafe { vesper_quarry_leaf_build(view_b, id as i64, view_type_tags, n as i64, max_entries as i64, var_bytes as i64, view_flat, view_pool, view_cols) })))));
+    raw as u64
 }
 
 /// Calls `leaf_check` of the Vesper library `quarry` (`vesper_quarry_leaf_check`).

@@ -853,3 +853,142 @@ pub fn read_entries(
         }
     }
 }
+
+const OFF_PAGE_ID: u64 = 8;
+const OFF_KIND: u64 = 24;
+const OFF_LEVEL: u64 = 25;
+const OFF_CAPACITY: u64 = 26;
+const OFF_SIBLING: u64 = 28;
+const OFF_NCOLS: u64 = 32;
+const OFF_TYPES: u64 = 34;
+const KIND_LEAF_U64: u64 = 19;
+const LEAF_LEVEL_U64: u64 = 0;
+const LEAF_BUILD_SPARE: u64 = 4;
+const U64_BYTES: u64 = 8;
+
+fn wr32(inout b: Slice[u8], at: u64, v: u64) {
+    let _ = b.try_write_u32_le(at, wrapping_u32(v));
+}
+
+fn wr64(inout b: Slice[u8], at: u64, v: u64) {
+    let _ = b.try_write_u64_le(at, v);
+}
+
+fn zero_page(inout b: Slice[u8]) {
+    let mut i: u64 = 0;
+    loop {
+        if i >= PAGE_SIZE {
+            break;
+        }
+        let _ = b.try_write_u64_le(i, 0);
+        i = wrapping_add(i, U64_BYTES);
+    }
+}
+
+pub fn build(
+    inout b: Slice[u8],
+    id: u64,
+    in type_tags: Slice[u8],
+    n: u64,
+    max_entries: u64,
+    var_bytes: u64,
+    in flat: Slice[u64],
+    in pool: Slice[u8],
+    inout cols: Slice[u64]
+) -> u64 {
+    let max_cap = max_capacity(in type_tags);
+    let ceiling = if max_cap < max_entries {
+        max_cap
+    } else {
+        max_entries
+    };
+    if n > ceiling {
+        return 0;
+    }
+    let min_c = if n > 1 { n } else { 1 };
+    let target = wrapping_add(wrapping_add(n, n >> 1), LEAF_BUILD_SPARE);
+    let clamped = if target < ceiling { target } else { ceiling };
+    let mut c = if clamped > min_c { clamped } else { min_c };
+    loop {
+        if c <= min_c || wrapping_add(layout_end(in type_tags, c), var_bytes) <= PAGE_SIZE {
+            break;
+        }
+        c = wrapping_sub(c, 1);
+    }
+    if wrapping_add(layout_end(in type_tags, c), var_bytes) > PAGE_SIZE {
+        return 0;
+    }
+    let sib = if get(in b, OFF_KIND) == KIND_LEAF_U64 {
+        rd32(in b, OFF_SIBLING)
+    } else {
+        0
+    };
+    zero_page(inout b);
+    wr64(inout b, OFF_PAGE_ID, id);
+    b.try_set(OFF_KIND, wrapping_u8(KIND_LEAF_U64));
+    b.try_set(OFF_LEVEL, wrapping_u8(LEAF_LEVEL_U64));
+    wr32(inout b, OFF_SIBLING, sib);
+    let ncols = type_tags.len();
+    wr16(inout b, OFF_NCOLS, ncols);
+    let mut ti: u64 = 0;
+    loop {
+        if ti >= ncols {
+            break;
+        }
+        b.try_set(wrapping_add(OFF_TYPES, ti), g8(in type_tags, ti));
+        ti = wrapping_add(ti, 1);
+    }
+    wr16(inout b, OFF_CAPACITY, c);
+    let mut at = wrapping_add(OFF_TYPES, ncols);
+    at = wrapping_add(at, at & 1);
+    let bm = wrapping_add(c, BITMAP_ROUND) >> BITMAP_SHIFT;
+    let dir = at;
+    at = wrapping_add(at, wrapping_mul(DIR_STRIDE, c));
+    let used = at;
+    at = wrapping_add(at, bm);
+    let keys = at;
+    at = wrapping_add(at, wrapping_mul(KEY_STRIDE, c));
+    let tomb = at;
+    at = wrapping_add(at, c);
+    let mut ci: u64 = 0;
+    loop {
+        if ci >= ncols {
+            break;
+        }
+        let nulls = at;
+        at = wrapping_add(at, bm);
+        let data = at;
+        let w = width(widen_u64(g8(in type_tags, ci)));
+        at = wrapping_add(at, wrapping_mul(c, w));
+        let base = wrapping_mul(ci, COL_TRIPLE);
+        cols.try_set(base, nulls);
+        cols.try_set(wrapping_add(base, COL_DATA_OFF), data);
+        cols.try_set(wrapping_add(base, COL_WIDTH_OFF), w);
+        ci = wrapping_add(ci, 1);
+    }
+    let stride = entry_stride(ncols);
+    let mut top = PAGE_SIZE;
+    let mut ei: u64 = 0;
+    loop {
+        if ei >= n {
+            break;
+        }
+        top = write_one(
+            inout b,
+            used,
+            keys,
+            tomb,
+            in cols,
+            in flat,
+            in pool,
+            ei,
+            wrapping_mul(ei, stride),
+            top
+        );
+        wr16(inout b, wrapping_add(dir, wrapping_mul(DIR_STRIDE, ei)), ei);
+        ei = wrapping_add(ei, 1);
+    }
+    wr16(inout b, OFF_COUNT, n);
+    wr16(inout b, OFF_FREE_OFFSET, top);
+    1
+}
