@@ -2020,7 +2020,32 @@ pub fn analyze_header(
         };
         let (base, base_const) = ctx.base_type(types, is_const, hint.as_deref())?;
         for d in declarators {
-            if let Some(DerivedDeclarator::KRFunction(_)) = d.derived.last().map(|x| &x.node) {
+            let is_kr_fn = matches!(
+                d.derived.last().map(|x| &x.node),
+                Some(DerivedDeclarator::KRFunction(_))
+            );
+            let is_fn = matches!(
+                d.derived.last().map(|x| &x.node),
+                Some(DerivedDeclarator::Function(_))
+            );
+            let is_typedef = storage == Some(StorageClassSpecifier::Typedef);
+            let is_static = storage == Some(StorageClassSpecifier::Static);
+            #[cfg(feature = "vesper-port")]
+            let action =
+                crate::binding::migrate_c_decl_action(is_kr_fn, is_fn, is_typedef, is_static);
+            #[cfg(not(feature = "vesper-port"))]
+            let action = if is_kr_fn {
+                1u8
+            } else if is_typedef {
+                if is_fn { 2 } else { 3 }
+            } else if !is_fn {
+                4
+            } else if is_static {
+                5
+            } else {
+                6
+            };
+            if action == 1 {
                 let name = match &d.kind.node {
                     DeclaratorKind::Identifier(i) => i.node.name.clone(),
                     _ => "<declarator>".into(),
@@ -2033,15 +2058,11 @@ pub fn analyze_header(
                 ));
                 continue;
             }
-            let is_fn = matches!(
-                d.derived.last().map(|x| &x.node),
-                Some(DerivedDeclarator::Function(_))
-            );
-            if storage == Some(StorageClassSpecifier::Typedef) {
+            if action == 2 || action == 3 {
                 ctx.count_item()?;
                 let (name, ty) = ctx.declarator(d, base.clone(), base_const);
                 let Some(name) = name else { continue };
-                if is_fn {
+                if action == 2 {
                     ctx.typedefs.insert(
                         name,
                         CType::Refused(RefusalReason::FunctionPointer, "function typedef".into()),
@@ -2055,7 +2076,7 @@ pub fn analyze_header(
                 }
                 continue;
             }
-            if !is_fn {
+            if action == 4 {
                 let name = match &d.kind.node {
                     DeclaratorKind::Identifier(i) => i.node.name.clone(),
                     _ => "<declarator>".into(),
@@ -2091,7 +2112,7 @@ pub fn analyze_header(
                 ));
             }
             let item = format!("fn {name}");
-            if storage == Some(StorageClassSpecifier::Static) {
+            if action == 5 {
                 ctx.refusals.push(Refusal::new(
                     item,
                     RefusalReason::UnsupportedItem,
