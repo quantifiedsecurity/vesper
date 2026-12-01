@@ -650,6 +650,21 @@ impl BtfBuilder {
     }
 
     pub fn ptr(&mut self, to: u32) -> u32 {
+        #[cfg(vesper_port)]
+        {
+            let encoded = crate::port_binding::btf_encode_ptr(u64::from(to));
+            self.types.extend_from_slice(&encoded);
+            self.count += 1;
+            self.count
+        }
+        #[cfg(not(vesper_port))]
+        {
+            self.ptr_reference(to)
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn ptr_reference(&mut self, to: u32) -> u32 {
         self.header(0, KIND_PTR, 0, false, to)
     }
 
@@ -872,6 +887,23 @@ impl BtfBuilder {
     }
 
     pub fn func(&mut self, name: &str, proto: u32, linkage: u32) -> u32 {
+        #[cfg(vesper_port)]
+        {
+            let n = u64::from(self.str(name));
+            let encoded =
+                crate::port_binding::btf_encode_func(n, u64::from(proto), u64::from(linkage));
+            self.types.extend_from_slice(&encoded);
+            self.count += 1;
+            self.count
+        }
+        #[cfg(not(vesper_port))]
+        {
+            self.func_reference(name, proto, linkage)
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn func_reference(&mut self, name: &str, proto: u32, linkage: u32) -> u32 {
         let n = self.str(name);
         self.header(n, KIND_FUNC, linkage, false, proto)
     }
@@ -1203,4 +1235,62 @@ pub fn program_btf(prog: &crate::Program) -> (Vec<u8>, Vec<FuncInfo>) {
     let mut b = BtfBuilder::new();
     let infos = add_func_types(&mut b, prog);
     (b.finish(), infos)
+}
+
+#[cfg(test)]
+mod ptr_func_differential {
+    use super::*;
+
+    #[test]
+    fn vesper_ptr_and_func_match_reference() {
+        let mut b1 = BtfBuilder::new();
+        let mut b2 = BtfBuilder::new();
+        let int1 = b1.int("int", 4, true);
+        let int2 = b2.int("int", 4, true);
+        let p1 = b1.ptr(int1);
+        let p2 = b2.ptr_reference(int2);
+        assert_eq!(p1, p2);
+        let fp1 = b1.func_proto(int1, &[("ctx", p1)]);
+        let fp2 = b2.func_proto(int2, &[("ctx", p2)]);
+        let f1 = b1.func("xdp_prog", fp1, FUNC_GLOBAL);
+        let f2 = b2.func_reference("xdp_prog", fp2, FUNC_GLOBAL);
+        assert_eq!(f1, f2);
+        assert_eq!(b1.finish(), b2.finish());
+    }
+
+    #[test]
+    #[ignore = "ABBA benchmark"]
+    fn abba_ptr_and_func() {
+        const ITERS: usize = 5000;
+        const EPOCHS: usize = 11;
+        let time = |f: &dyn Fn()| {
+            let t = std::time::Instant::now();
+            for _ in 0..ITERS {
+                f();
+            }
+            t.elapsed().as_secs_f64()
+        };
+        let port = || {
+            let mut b = BtfBuilder::new();
+            let p = b.ptr(0);
+            let _ = std::hint::black_box(b.func("xdp_prog", p, FUNC_GLOBAL));
+        };
+        let rust = || {
+            let mut b = BtfBuilder::new();
+            let p = b.ptr_reference(0);
+            let _ = std::hint::black_box(b.func_reference("xdp_prog", p, FUNC_GLOBAL));
+        };
+        let mut ratios = Vec::new();
+        for _ in 0..EPOCHS {
+            let (a1, b1, b2, a2) = (time(&port), time(&rust), time(&rust), time(&port));
+            ratios.push((a1 + a2) / (b1 + b2));
+        }
+        ratios.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        println!(
+            "btf::ptr+func port/rust median {:.3}x [{:.3}, {:.3}]",
+            ratios[EPOCHS / 2],
+            ratios[0],
+            ratios[EPOCHS - 1]
+        );
+    }
 }

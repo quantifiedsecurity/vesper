@@ -1158,9 +1158,11 @@ unsafe extern "C" {
     fn vesper_ebpf_btf_encode_array(elem: i64, index: i64, len: i64) -> i64;
     fn vesper_ebpf_btf_encode_datasec(name: i64, size: i64, var_ids: *mut u64, offsets: *mut u64, sizes: *mut u64) -> i64;
     fn vesper_ebpf_btf_encode_enum(name: i64, size: i64, names: *mut u64, vals: *mut u64) -> i64;
+    fn vesper_ebpf_btf_encode_func(name: i64, proto: i64, linkage: i64) -> i64;
     fn vesper_ebpf_btf_encode_func_proto(ret: i64, names: *mut u64, types: *mut u64) -> i64;
     fn vesper_ebpf_btf_encode_header(type_len: i64, str_len: i64, dst: *mut u64) -> i64;
     fn vesper_ebpf_btf_encode_int(name: i64, size: i64, signed: i64) -> i64;
+    fn vesper_ebpf_btf_encode_ptr(to: i64) -> i64;
     fn vesper_ebpf_btf_encode_var(name: i64, ty: i64, linkage: i64) -> i64;
     fn vesper_ebpf_btf_ext_build_ext(sec: i64, fi: *mut u64, lines: *mut u64, core: *mut u64) -> i64;
     fn vesper_ebpf_btf_ext_local_type(tab: *mut u64, idx: *mut u64, id: i64) -> i64;
@@ -1335,6 +1337,15 @@ pub fn btf_encode_enum(name: u64, size: u64, names: &[u64], vals: &[u64]) -> Vec
     unsafe { vesper_port_abi::seq_take::<u8>(RUNTIME, raw as u64) }
 }
 
+/// Calls `btf_encode_func` of the Vesper library `ebpf` (`vesper_ebpf_btf_encode_func`).
+pub fn btf_encode_func(name: u64, proto: u64, linkage: u64) -> Vec<u8> {
+    // SAFETY: `vesper_ebpf_btf_encode_func` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_ebpf_btf_encode_func(name as i64, proto as i64, linkage as i64) };
+    unsafe { vesper_port_abi::seq_take::<u8>(RUNTIME, raw as u64) }
+}
+
 /// Calls `btf_encode_func_proto` of the Vesper library `ebpf` (`vesper_ebpf_btf_encode_func_proto`).
 pub fn btf_encode_func_proto(ret: u64, names: &[u64], types: &[u64]) -> Vec<u8> {
     // SAFETY: `vesper_ebpf_btf_encode_func_proto` has exactly this signature in the export ABI; every
@@ -1359,6 +1370,15 @@ pub fn btf_encode_int(name: u64, size: u64, signed: bool) -> Vec<u8> {
     // pointer is a live, writable buffer of the size the ABI requires, and
     // every handle passed is owned or borrowed as its mode requires.
     let raw = unsafe { vesper_ebpf_btf_encode_int(name as i64, size as i64, signed as i64) };
+    unsafe { vesper_port_abi::seq_take::<u8>(RUNTIME, raw as u64) }
+}
+
+/// Calls `btf_encode_ptr` of the Vesper library `ebpf` (`vesper_ebpf_btf_encode_ptr`).
+pub fn btf_encode_ptr(to: u64) -> Vec<u8> {
+    // SAFETY: `vesper_ebpf_btf_encode_ptr` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_ebpf_btf_encode_ptr(to as i64) };
     unsafe { vesper_port_abi::seq_take::<u8>(RUNTIME, raw as u64) }
 }
 
