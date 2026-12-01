@@ -4,7 +4,6 @@ use @vesper/run-input::{run_unsigned_source, source_division_fault};
 pub use @vesper/run-input::DIVISION_FAULT_NAME;
 use @vesper/sundance::bitvec::{Builder};
 use @vesper/sundance::word_proof::{concrete_word_model, concrete_wire};
-use self::place_word::{ReturnPath};
 
 pub const MAX_REPLAY_INPUT_BITS: u64 = 64;
 const EVALUATOR_FUEL: u64 = 4096;
@@ -73,12 +72,11 @@ pub fn argument(w: WordWitness, index: u64) -> u64 {
     }
 }
 
-pub fn confirm(
+pub fn observe_return(
     in src: Str,
     in name: Str,
     in g: Builder,
     bad: u64,
-    in paths: ChunkSeq[ReturnPath],
     budget: u64,
     seed: u64,
     draft: WordWitness
@@ -87,31 +85,29 @@ pub fn confirm(
     if n > MAX_REPLAY_INPUT_BITS {
         return Option::None;
     }
-    let model = match concrete_word_model(in g, bad, budget, seed) {
-        Option::Some(v) => v,
-        Option::None => return Option::None,
-    };
+    let model = concrete_word_model(in g, bad, budget, seed)?;
     let mut w = decode_inputs(in model, draft);
-    w.result = 0;
-    for path in paths {
-        if concrete_wire(in model, path.guard) != Option::Some(1) || path.value.len() != w.width {
-            continue;
-        }
-        for i in 0..w.width {
-            let bit = match concrete_wire(in model, path.value.try_get(i).unwrap_or(0)) {
-                Option::Some(v) => v,
-                Option::None => return Option::None,
-            };
-            w.result = w.result | wrapping_shl_u64(bit, wrapping_u32(i));
-        }
-        let arguments = call_arguments(w);
-        let inputs = arguments.as_slice();
-        if run_unsigned_source(in src, in name, in inputs, EVALUATOR_FUEL)
-            == Option::Some(w.result)
-        {
-            return Option::Some(w);
-        }
+    let arguments = call_arguments(w);
+    let inputs = arguments.as_slice();
+    w.result = run_unsigned_source(in src, in name, in inputs, EVALUATOR_FUEL)?;
+    Option::Some(w)
+}
+
+// Evaluate a freshly lowered scalar predicate under the exact runtime arguments.
+// Its only free inputs are the declared parameters (or a dummy zero-arity bit).
+pub fn evaluate_predicate(w: WordWitness, in g: Builder, root: u64) -> Option[bool] {
+    let bits = wrapping_mul(w.width, w.arity);
+    if bits > MAX_REPLAY_INPUT_BITS || g.inputs != (if bits == 0 { 1 } else { bits }) {
         return Option::None;
     }
-    Option::None
+    let mut values = ChunkSeq::new[u64]();
+    for i in 0..g.inputs {
+        values.push(wrapping_shr_u64(w.inputs, wrapping_u32(i)) & 1);
+    }
+    for i in 0..g.left.len() {
+        let left = concrete_wire(in values, g.left.try_get(i)?)?;
+        let right = concrete_wire(in values, g.right.try_get(i)?)?;
+        values.push(left & right);
+    }
+    Option::Some(concrete_wire(in values, root)? == 1)
 }

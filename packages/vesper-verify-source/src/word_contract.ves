@@ -22,7 +22,7 @@ use @vesper/sundance::word_proof::{
     satisfiable_seeded
 };
 use @vesper/sundance::cdcl::{SAT, UNSAT};
-use @vesper/coma::contract::{VERIFIED, VACUOUS, REFUTED, UNKNOWN, INVALID};
+use @vesper/coma::contract::{VERIFIED, VACUOUS, REFUTED, UNKNOWN, INVALID, WEAK_INVARIANT};
 
 const BYTE_BITS: u64 = 8;
 const HALF_BITS: u64 = 16;
@@ -742,6 +742,49 @@ pub copy struct Goal {
     start: u64,
     end: u64
 }
+
+copy struct PostReplay {
+    token: u64,
+    prior_end: u64,
+    split_and: bool
+}
+
+// Lower the same conjunct with result fixed to the evaluator's answer. The
+// loop head and its abstract result cannot influence this check.
+fn observed_postcondition(
+    inout p: Parser,
+    in src: Slice[u8],
+    post: PostReplay,
+    end: u64,
+    witness: WordWitness
+) -> Option[bool] {
+    let bits = wrapping_mul(witness.arity, witness.width);
+    let mut graph = fresh_graph(witness.width, bits, false)?;
+    graph.allow_result = true;
+    for i in 0..witness.width {
+        let bit = wrapping_shr_u64(witness.result, wrapping_u32(i)) & 1;
+        graph.result_bits.push(
+            if bit == 0 {
+                graph.falsity
+            } else {
+                opposite(graph.falsity)
+            }
+        );
+    }
+    let saved_token = p.pos;
+    let saved_end = p.last_end;
+    p.pos = post.token;
+    p.last_end = post.prior_end;
+    let root = condition(inout p, in src, inout graph, LOGICAL_IMPLIES, 0, post.split_and);
+    let same_clause = p.last_end == end && graph.bounds.len() == 0;
+    p.pos = saved_token;
+    p.last_end = saved_end;
+    if !same_clause {
+        return Option::None;
+    }
+    self::word_replay::evaluate_predicate(witness, in graph.g, root?)
+}
+
 fn fresh_graph(width: u64, bits: u64, signed: bool) -> Option[WordGraph] {
     if bits > MAX_WORD_INPUT_BITS {
         return Option::None;
@@ -898,6 +941,7 @@ pub fn verify(
     let mut runtime_source = String::new();
     let mut runtime_body = 0u64;
     let mut original_runtime_body = 0u64;
+    let mut invariant_span: Option[(u64, u64)] = Option::None;
     if proof {
         outcomes.push(
             self::place_word::ReturnPath {
@@ -1012,6 +1056,13 @@ pub fn verify(
         let reads = self::word_memory::demand(in p, clauses_at, p.pos);
         let has_loop = spec.invariants.len() != 0;
         let head_bits = if has_loop {
+            if let Option::Some(first) = spec.invariants.try_get(0) {
+                if let Option::Some(last) = spec.invariants
+                    .try_get(wrapping_sub(spec.invariants.len(), 1))
+                {
+                    invariant_span = Option::Some((first.start, last.end));
+                }
+            }
             wrapping_mul(width, symbols.len())
         } else {
             0
@@ -1100,11 +1151,12 @@ pub fn verify(
         ) {
             return (name, invalid);
         }
-        if capture == Capture::Requested
+        // An abstract loop head can add inputs for mutable scalar bindings.
+        // Replay validates its return, with no missing memory or binder inputs.
+        if (capture == Capture::Requested || has_loop)
             && !signed
             && !p.option_result
-            && !has_loop
-            && w.g.inputs == (if bits == 0 { 1 } else { bits })
+            && w.g.inputs == (if w.bound_index == 0 { 1 } else { w.bound_index })
             && bits <= MAX_REPLAY_INPUT_BITS
         {
             runtime_source = source;
@@ -1118,6 +1170,7 @@ pub fn verify(
     let mut requirements = ChunkSeq::new[u64]();
     let mut sorted_roots = ChunkSeq::new[u64]();
     let safety_count = goals.len();
+    let mut post_sites = ChunkSeq::new[PostReplay]();
     let mut count: u64 = 0;
     loop {
         let start = w32(in p.tokens.start, p.pos);
@@ -1183,6 +1236,8 @@ pub fn verify(
                         start: start,
                         end: p.last_end
                     });
+                    post_sites
+                        .push(PostReplay { token: begin, prior_end: end, split_and: split_and });
                 }
             } else {
                 let wire = match condition(
@@ -1368,10 +1423,9 @@ pub fn verify(
         }
         let result = resolve_word(in w.g, bad, budget, inout receipts);
         if result != UNSAT {
-            if result == SAT
-                && (goal.division_fault || (i >= safety_count && i < post_end))
-                && runtime_source.len() != 0
-            {
+            let runtime_fault = goal.division_fault && capture == Capture::Requested;
+            let runtime_post = i >= safety_count && i < post_end;
+            if result == SAT && (runtime_fault || runtime_post) && runtime_source.len() != 0 {
                 let draft = WordWitness {
                     arity: p.params.len(),
                     width: width,
@@ -1381,8 +1435,8 @@ pub fn verify(
                     name_start: name_start,
                     name_end: wrapping_add(name_start, name.len())
                 };
-                let replay = if goal.division_fault {
-                    self::word_replay::confirm_division_fault(
+                if runtime_fault {
+                    let replay = self::word_replay::confirm_division_fault(
                         in runtime_source.as_str(),
                         in name.as_str(),
                         in w.g,
@@ -1392,21 +1446,42 @@ pub fn verify(
                         draft,
                         wrapping_add(runtime_body, wrapping_sub(goal.start, original_runtime_body)),
                         wrapping_add(runtime_body, wrapping_sub(goal.end, original_runtime_body))
-                    )
-                } else {
-                    self::word_replay::confirm(
+                    );
+                    if let Option::Some(witness) = replay {
+                        capture = Capture::RecordedWord(witness);
+                    }
+                } else if let Option::Some(post) = post_sites
+                    .try_get(wrapping_sub(i, safety_count))
+                {
+                    let observed = self::word_replay::observe_return(
                         in runtime_source.as_str(),
                         in name.as_str(),
                         in w.g,
                         bad,
-                        in outcomes,
                         budget,
                         seed,
                         draft
-                    )
-                };
-                if let Option::Some(witness) = replay {
-                    capture = Capture::RecordedWord(witness);
+                    );
+                    if let Option::Some(witness) = observed {
+                        let holds = observed_postcondition(
+                            inout p,
+                            in src,
+                            post,
+                            goal.end,
+                            witness
+                        );
+                        if holds == Option::Some(false) && capture == Capture::Requested {
+                            capture = Capture::RecordedWord(witness);
+                        }
+                        if holds == Option::Some(true) {
+                            if let Option::Some((start, end)) = invariant_span {
+                                return (
+                                    name,
+                                    Report { status: WEAK_INVARIANT, start: start, end: end }
+                                );
+                            }
+                        }
+                    }
                 }
             }
             return (

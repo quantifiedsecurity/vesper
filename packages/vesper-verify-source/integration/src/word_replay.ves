@@ -1,4 +1,4 @@
-use @vesper/coma::contract::{REFUTED, VERIFIED};
+use @vesper/coma::contract::{REFUTED, VERIFIED, WEAK_INVARIANT};
 use @vesper/coma::receipt_stream::{disabled};
 use @vesper/verify-source::boolean_contract::{file_report_with_replay};
 use @vesper/verify-source::replay::{Capture};
@@ -51,6 +51,40 @@ test {
         report.status == VERIFIED && capture == Capture::Requested
     }
 
+    fn test_word_replay_confirms_a_return_inside_a_loop() -> bool {
+        let source = "fn wrong(n:u8)->u8 requires n==3 ensures result==0 {let mut i:u8=n;while i>0 invariant i==i decreases i {if i==1 {return i;};i=wrapping_sub(i,1);};i}";
+        let mut capture = Capture::Requested;
+        let mut receipts = disabled();
+        let report = file_report_with_replay(in source, BUDGET, inout receipts, inout capture);
+        match capture {
+            Capture::RecordedWord(w) =>
+                report.status == REFUTED && argument(w, 0) == 3 && w.result == 1,
+            _ => false,
+        }
+    }
+
+    fn test_word_replay_reports_weak_invariant_for_an_unreachable_loop_return() -> bool {
+        let source = "fn down(n:u8)->u8 requires n==3 ensures result==0 {let mut i:u8=n;while i>0 invariant i==i decreases i {if i==5 {return i;};i=wrapping_sub(i,1);};i}";
+        let mut capture = Capture::Requested;
+        let mut receipts = disabled();
+        let report = file_report_with_replay(in source, BUDGET, inout receipts, inout capture);
+        report.status == WEAK_INVARIANT
+            && source.as_bytes()[report.start..report.end].eq(in "invariant i==i".as_bytes())
+            && capture == Capture::Requested
+    }
+
+    fn test_word_replay_records_a_real_violation_with_a_different_return() -> bool {
+        let source = "fn wrong(n:u8)->u8 requires n==3 ensures result==0 {let mut i:u8=n;while i>0 invariant i==i decreases i {if i==5 {return i;};if i==1 {return i;};i=wrapping_sub(i,1);};i}";
+        let mut capture = Capture::Requested;
+        let mut receipts = disabled();
+        let report = file_report_with_replay(in source, BUDGET, inout receipts, inout capture);
+        match capture {
+            Capture::RecordedWord(w) =>
+                report.status == REFUTED && argument(w, 0) == 3 && w.result == 1,
+            _ => false,
+        }
+    }
+
     fn test_word_replay_confirms_the_runtime_division_fault_at_the_goal() -> bool {
         let source = "fn bad(x:u8,d:u8)->u8 eff [Fail[RuntimeError]] requires d==0 ensures result==result {x/d}";
         let mut capture = Capture::Requested;
@@ -62,6 +96,22 @@ test {
                     && w.division_by_zero
                     && argument(w, 1) == 0
                     && source.as_bytes()[report.start..report.end].eq(in "x/d".as_bytes()),
+            _ => false,
+        }
+    }
+
+    fn test_word_replay_confirms_a_division_fault_inside_a_loop() -> bool {
+        let source = "fn wrong(n:u8,d:u8)->u8 eff [Fail[RuntimeError]] requires n==3 && d==0 ensures result==result {let mut i:u8=n;while i>0 invariant i==i decreases i {if i==1 {return n/d;};i=wrapping_sub(i,1);};i}";
+        let mut capture = Capture::Requested;
+        let mut receipts = disabled();
+        let report = file_report_with_replay(in source, BUDGET, inout receipts, inout capture);
+        match capture {
+            Capture::RecordedWord(w) =>
+                report.status == REFUTED
+                    && w.division_by_zero
+                    && argument(w, 0) == 3
+                    && argument(w, 1) == 0
+                    && source.as_bytes()[report.start..report.end].eq(in "n/d".as_bytes()),
             _ => false,
         }
     }
