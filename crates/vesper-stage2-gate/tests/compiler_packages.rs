@@ -152,7 +152,7 @@ const LINEAR_HANDLE_CASES: &[(&str, &str, Option<&str>)] = &[
         let mut m = m;
         let s = sig_new(inout m, 0);
         let b = builder_new(in m, s);
-        module_free(m);
+        module_free(sink m);
         0
     },
     None => 1,
@@ -168,12 +168,12 @@ const LINEAR_HANDLE_CASES: &[(&str, &str, Option<&str>)] = &[
         let f = declare_function(inout m, in \"f\".as_bytes(), 4, s);
         match builder_new(in m, s) {
             Some(b) => {
-                define_function(inout m, f, b);
-                define_function(inout m, f, b);
+                define_function(inout m, f, sink b);
+                define_function(inout m, f, sink b);
             },
             None => {},
         }
-        module_free(m);
+        module_free(sink m);
         0
     },
     None => 1,
@@ -189,12 +189,12 @@ const LINEAR_HANDLE_CASES: &[(&str, &str, Option<&str>)] = &[
         match builder_new(in m, s) {
             Some(b) => {
                 if s == 7 {
-                    builder_free(b);
+                    builder_free(sink b);
                 }
             },
             None => {},
         }
-        module_free(m);
+        module_free(sink m);
         0
     },
     None => 1,
@@ -210,12 +210,12 @@ const LINEAR_HANDLE_CASES: &[(&str, &str, Option<&str>)] = &[
         match builder_new(in m, s) {
             Some(b) => {
                 for i in 0..3 {
-                    builder_free(b);
+                    builder_free(sink b);
                 }
             },
             None => {},
         }
-        module_free(m);
+        module_free(sink m);
         0
     },
     None => 1,
@@ -231,11 +231,11 @@ const LINEAR_HANDLE_CASES: &[(&str, &str, Option<&str>)] = &[
         let f = declare_function(inout m, in \"f\".as_bytes(), 4, s);
         match builder_new(in m, s) {
             Some(b) => {
-                define_function(inout m, f, b);
+                define_function(inout m, f, sink b);
             },
             None => {},
         }
-        module_free(m);
+        module_free(sink m);
         0
     },
     None => 1,
@@ -251,17 +251,17 @@ const LINEAR_HANDLE_CASES: &[(&str, &str, Option<&str>)] = &[
         match builder_new(in m, s) {
             Some(b) => {
                 if s == 7 {
-                    builder_free(b);
-                    module_free(m);
+                    builder_free(sink b);
+                    module_free(sink m);
                     return 3;
                 }
-                builder_free(b);
+                builder_free(sink b);
             },
             None => {},
         }
         loop {
             if s == 0 {
-                module_free(m);
+                module_free(sink m);
                 break;
             }
         }
