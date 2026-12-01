@@ -10963,6 +10963,55 @@ fn vesper_wide_partial_division_matches() {
     });
 }
 
+/// `f32` slice elements (kinetic `ccd::gf32`/`sf32`): an `f32` is the low
+/// half of its eight-byte element, so `try_get` and `try_set` load and
+/// store it at the word stride.
+const F32_SLICE_ELEMENTS: &str = "
+fn gf32(in s: Slice[f32], i: u64) -> f32 {
+    match s.try_get(i) {
+        Option::Some(x) => x,
+        Option::None => 0.0,
+    }
+}
+fn sf32(inout s: Slice[f32], i: u64, v: f32) {
+    s.try_set(i, v);
+}
+fn main() -> u64 {
+    let mut w: ChunkSeq[f32] = ChunkSeq::new[f32]();
+    w.push(1.5);
+    w.push(2.5);
+    sf32(inout w.as_slice_mut(), 1, 4.0);
+    let a = gf32(in w.as_slice(), 0);
+    let b = gf32(in w.as_slice(), 1);
+    let c = gf32(in w.as_slice(), 9);
+    if a + b + c > 5.0 { 1 } else { 0 }
+}
+";
+
+#[test]
+fn vesper_f32_slice_elements_match() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(F32_SLICE_ELEMENTS);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        EMITTED_NAMES.with(|n| n.borrow_mut().clear());
+        let total = both("f32_slice_elements", &checked.world, true);
+        let names = EMITTED_NAMES.with(|n| n.take());
+        eprintln!(
+            "f32_slice_elements: {}; emitted from Vesper: {names:?}",
+            total.summary()
+        );
+        for f in ["gf32", "sf32"] {
+            assert!(
+                names.iter().any(|n| n == f),
+                "{f} was not emitted from Vesper ({names:?})"
+            );
+        }
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
+
 /// A narrow field projected out of a call's struct result (lint `act_path`,
 /// #3985): the walk coerces it once more where it is used, so the Vesper
 /// plan does too, with 0 CLIF/object/run differences.
