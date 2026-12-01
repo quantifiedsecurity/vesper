@@ -613,3 +613,99 @@ fn supported_map_type(t: u64) -> bool {
         Option::None => false,
     }
 }
+
+const BTF_MAGIC_LO: u8 = 159;
+const BTF_MAGIC_HI: u8 = 235;
+const BTF_VERSION: u8 = 1;
+const EXT_FLAGS_ZERO: u8 = 0;
+const EXT_HDR_LEN: u64 = 32;
+const CORE_REC_SIZE: u64 = 16;
+const REC_WORD_BYTES: u64 = 4;
+const SUBSEC_HDR_BYTES: u64 = 12;
+const REC_STRIDE_WORDS: u64 = 4;
+const FUNC_WORDS: u64 = 2;
+const LINE_WORDS: u64 = 4;
+const CORE_WORDS: u64 = 4;
+const SHIFT_8: u64 = 8;
+const SHIFT_16: u64 = 16;
+const SHIFT_24: u64 = 24;
+
+fn word_at(in s: Slice[u64], i: u64) -> u64 {
+    match s.try_get(i) {
+        Option::Some(v) => v,
+        Option::None => 0,
+    }
+}
+
+fn push_u32_le(inout buf: ChunkSeq[u8], v: u64) {
+    buf.push(wrapping_u8(v));
+    buf.push(wrapping_u8(v >> SHIFT_8));
+    buf.push(wrapping_u8(v >> SHIFT_16));
+    buf.push(wrapping_u8(v >> SHIFT_24));
+}
+
+fn subsec_byte_len(rec_size: u64, n_recs: u64) -> u64 {
+    if n_recs == 0 {
+        REC_WORD_BYTES
+    } else {
+        wrapping_add(SUBSEC_HDR_BYTES, wrapping_mul(n_recs, rec_size))
+    }
+}
+
+fn append_subsection(
+    inout buf: ChunkSeq[u8],
+    rec_size: u64,
+    words: u64,
+    sec: u64,
+    in recs: Slice[u64],
+) {
+    push_u32_le(inout buf, rec_size);
+    let n_recs = recs.len() / REC_STRIDE_WORDS;
+    if n_recs > 0 {
+        push_u32_le(inout buf, sec);
+        push_u32_le(inout buf, n_recs);
+        let mut r: u64 = 0;
+        while r < n_recs {
+            let base = wrapping_mul(r, REC_STRIDE_WORDS);
+            let mut w: u64 = 0;
+            while w < words {
+                push_u32_le(inout buf, word_at(in recs, wrapping_add(base, w)));
+                w = wrapping_add(w, 1);
+            }
+            r = wrapping_add(r, 1);
+        }
+    }
+}
+
+pub fn build_ext(
+    sec: u64,
+    in fi: Slice[u64],
+    in lines: Slice[u64],
+    in core: Slice[u64],
+) -> ChunkSeq[u8] {
+    let f_len = subsec_byte_len(FUNC_REC_SIZE, fi.len() / REC_STRIDE_WORDS);
+    let l_len = subsec_byte_len(LINE_REC_SIZE, lines.len() / REC_STRIDE_WORDS);
+    let c_len = subsec_byte_len(CORE_REC_SIZE, core.len() / REC_STRIDE_WORDS);
+
+    let mut buf: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    buf.push(BTF_MAGIC_LO);
+    buf.push(BTF_MAGIC_HI);
+    buf.push(BTF_VERSION);
+    buf.push(EXT_FLAGS_ZERO);
+    push_u32_le(inout buf, EXT_HDR_LEN);
+
+    let f_off: u64 = 0;
+    let l_off = f_len;
+    let c_off = wrapping_add(f_len, l_len);
+    push_u32_le(inout buf, f_off);
+    push_u32_le(inout buf, f_len);
+    push_u32_le(inout buf, l_off);
+    push_u32_le(inout buf, l_len);
+    push_u32_le(inout buf, c_off);
+    push_u32_le(inout buf, c_len);
+
+    append_subsection(inout buf, FUNC_REC_SIZE, FUNC_WORDS, sec, in fi);
+    append_subsection(inout buf, LINE_REC_SIZE, LINE_WORDS, sec, in lines);
+    append_subsection(inout buf, CORE_REC_SIZE, CORE_WORDS, sec, in core);
+    buf
+}

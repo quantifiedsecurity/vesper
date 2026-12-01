@@ -1149,6 +1149,7 @@ unsafe extern "C" {
     fn vesper_ebpf_vesper__ebpf__interp__Mach_drop(value: *mut u64) -> i64;
     fn vesper_ebpf_vesper__ebpf__verifier__Outcome_drop(value: *mut u64) -> i64;
     fn vesper_ebpf_vesper__ebpf__verifier__Pools_drop(value: *mut u64) -> i64;
+    fn vesper_ebpf_btf_ext_build_ext(sec: i64, fi: *mut u64, lines: *mut u64, core: *mut u64) -> i64;
     fn vesper_ebpf_btf_ext_local_type(tab: *mut u64, idx: *mut u64, id: i64) -> i64;
     fn vesper_ebpf_btf_ext_maps_from_btf(tab: *mut u64, idx: *mut u64, strs: *mut u64) -> i64;
     fn vesper_ebpf_btf_ext_parse(tab: *mut u64, idx: *mut u64, strs: *mut u64, ext: *mut u64, section: *mut u64) -> i64;
@@ -1243,6 +1244,15 @@ pub const RUNTIME: vesper_port_abi::SeqRuntime = vesper_port_abi::SeqRuntime {
 pub fn live_allocations() -> i64 {
     // SAFETY: the function only reads two counters.
     unsafe { vesper_ebpf_live_allocations() }
+}
+
+/// Calls `btf_ext_build_ext` of the Vesper library `ebpf` (`vesper_ebpf_btf_ext_build_ext`).
+pub fn btf_ext_build_ext(sec: u64, fi: &[u64], lines: &[u64], core: &[u64]) -> Vec<u8> {
+    // SAFETY: `vesper_ebpf_btf_ext_build_ext` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(fi, |view_fi| vesper_port_abi::with_slice(lines, |view_lines| vesper_port_abi::with_slice(core, |view_core| unsafe { vesper_ebpf_btf_ext_build_ext(sec as i64, view_fi, view_lines, view_core) })));
+    unsafe { vesper_port_abi::seq_take::<u8>(RUNTIME, raw as u64) }
 }
 
 /// Calls `btf_ext_local_type` of the Vesper library `ebpf` (`vesper_ebpf_btf_ext_local_type`).

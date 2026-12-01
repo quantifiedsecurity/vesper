@@ -295,3 +295,88 @@ fn subprog_starts_abba() {
         ratios[EPOCHS - 1]
     );
 }
+
+#[test]
+fn btf_ext_build_matches_the_rust_encoder() {
+    use vesper_ebpf::btf_ext::{build_ext, build_ext_reference};
+
+    let mut rng = Rng(0xbee7_e470);
+    for case in 0..200 {
+        let sec = rng.next() as u32;
+        let nf = rng.below(6);
+        let nl = rng.below(12);
+        let nc = rng.below(8);
+        let mut gen_recs = |n: usize| -> Vec<[u32; 4]> {
+            (0..n)
+                .map(|_| {
+                    [
+                        rng.next() as u32,
+                        rng.next() as u32,
+                        rng.next() as u32,
+                        rng.next() as u32,
+                    ]
+                })
+                .collect()
+        };
+        let fi = gen_recs(nf as usize);
+        let lines = gen_recs(nl as usize);
+        let core = gen_recs(nc as usize);
+        assert_eq!(
+            build_ext(sec, &fi, &lines, &core),
+            build_ext_reference(sec, &fi, &lines, &core),
+            "case {case}"
+        );
+    }
+    assert_eq!(
+        build_ext(1, &[], &[], &[]),
+        build_ext_reference(1, &[], &[], &[])
+    );
+}
+
+#[test]
+#[ignore = "ABBA benchmark"]
+fn btf_ext_build_abba() {
+    use vesper_ebpf::btf_ext::{build_ext, build_ext_reference};
+
+    const ITERS: usize = 500;
+    const EPOCHS: usize = 15;
+    let sec = 7u32;
+    let fi = vec![[0, 3, 0, 0], [32, 5, 0, 0]];
+    let lines = vec![[0, 10, 12, 1025], [8, 10, 14, 2049], [32, 10, 20, 3077]];
+    let core = vec![[16, 4, 18, 0], [40, 6, 22, 1]];
+    let time = |f: &dyn Fn()| {
+        let t = std::time::Instant::now();
+        for _ in 0..ITERS {
+            f();
+        }
+        t.elapsed().as_secs_f64()
+    };
+    let port = || {
+        std::hint::black_box(build_ext(
+            std::hint::black_box(sec),
+            std::hint::black_box(&fi),
+            std::hint::black_box(&lines),
+            std::hint::black_box(&core),
+        ));
+    };
+    let rust = || {
+        std::hint::black_box(build_ext_reference(
+            std::hint::black_box(sec),
+            std::hint::black_box(&fi),
+            std::hint::black_box(&lines),
+            std::hint::black_box(&core),
+        ));
+    };
+    let mut ratios = Vec::new();
+    for _ in 0..EPOCHS {
+        let (a1, b1, b2, a2) = (time(&port), time(&rust), time(&rust), time(&port));
+        ratios.push((a1 + a2) / (b1 + b2));
+    }
+    ratios.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    println!(
+        "btf_ext::build_ext port/rust median {:.2}x [{:.2}, {:.2}]",
+        ratios[EPOCHS / 2],
+        ratios[0],
+        ratios[EPOCHS - 1]
+    );
+}

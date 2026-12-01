@@ -169,6 +169,54 @@ fn subsection(rec_size: u32, sec_name: u32, records: &[[u32; 4]]) -> Vec<u8> {
     out
 }
 
+/// Rust reference `.BTF.ext` binary encoder, kept for differential tests and
+/// `#[cfg(not(vesper_port))]` builds.
+pub fn build_ext_reference(
+    sec: u32,
+    fi: &[[u32; 4]],
+    lines: &[[u32; 4]],
+    core: &[[u32; 4]],
+) -> Vec<u8> {
+    let f = subsection(FuncInfo::REC_SIZE, sec, fi);
+    let l = subsection(LINE_REC_SIZE, sec, lines);
+    let c = subsection(CORE_REC_SIZE, sec, core);
+    let mut ext = Vec::new();
+    ext.extend_from_slice(&BTF_MAGIC.to_le_bytes());
+    ext.push(BTF_VERSION);
+    ext.push(0); // flags
+    let mut off = 0u32;
+    ext.extend_from_slice(&EXT_HDR_LEN.to_le_bytes());
+    for part in [&f, &l, &c] {
+        ext.extend_from_slice(&off.to_le_bytes());
+        ext.extend_from_slice(&(part.len() as u32).to_le_bytes());
+        off += part.len() as u32;
+    }
+    for part in [f, l, c] {
+        ext.extend_from_slice(&part);
+    }
+    ext
+}
+
+#[cfg(vesper_port)]
+fn build_ext_vesper(sec: u32, fi: &[[u32; 4]], lines: &[[u32; 4]], core: &[[u32; 4]]) -> Vec<u8> {
+    let fi_words: Vec<u64> = fi.iter().flatten().map(|&w| u64::from(w)).collect();
+    let line_words: Vec<u64> = lines.iter().flatten().map(|&w| u64::from(w)).collect();
+    let core_words: Vec<u64> = core.iter().flatten().map(|&w| u64::from(w)).collect();
+    crate::port_binding::btf_ext_build_ext(u64::from(sec), &fi_words, &line_words, &core_words)
+}
+
+/// Encode `.BTF.ext` bytes from section name offset and record tables.
+pub fn build_ext(sec: u32, fi: &[[u32; 4]], lines: &[[u32; 4]], core: &[[u32; 4]]) -> Vec<u8> {
+    #[cfg(vesper_port)]
+    {
+        build_ext_vesper(sec, fi, lines, core)
+    }
+    #[cfg(not(vesper_port))]
+    {
+        build_ext_reference(sec, fi, lines, core)
+    }
+}
+
 /// Build the object BTF of `prog`, whose code lives in section `section`.
 pub fn build(prog: &Program, section: &str) -> Result<ObjectBtf, BtfError> {
     let mut b = BtfBuilder::new();
@@ -252,23 +300,7 @@ pub fn build(prog: &Program, section: &str) -> Result<ObjectBtf, BtfError> {
         .iter()
         .map(|f| [f.insn_off * RawInsn::SIZE as u32, f.type_id, 0, 0])
         .collect();
-    let f = subsection(FuncInfo::REC_SIZE, sec, &fi);
-    let l = subsection(LINE_REC_SIZE, sec, &lines);
-    let c = subsection(CORE_REC_SIZE, sec, &core);
-    let mut ext = Vec::new();
-    ext.extend_from_slice(&BTF_MAGIC.to_le_bytes());
-    ext.push(BTF_VERSION);
-    ext.push(0); // flags
-    let mut off = 0u32;
-    ext.extend_from_slice(&EXT_HDR_LEN.to_le_bytes());
-    for part in [&f, &l, &c] {
-        ext.extend_from_slice(&off.to_le_bytes());
-        ext.extend_from_slice(&(part.len() as u32).to_le_bytes());
-        off += part.len() as u32;
-    }
-    for part in [f, l, c] {
-        ext.extend_from_slice(&part);
-    }
+    let ext = build_ext(sec, &fi, &lines, &core);
     Ok(ObjectBtf {
         btf: b.finish(),
         ext,
