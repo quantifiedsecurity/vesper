@@ -406,6 +406,13 @@ pub const EXE_OBJECT_TRAPPED: u64 = 4;
 /// The object reason of a phase that parked its result in a file beside
 /// the object (`OBJECT_PARKED` of @vesper/exe-builder).
 pub const EXE_OBJECT_PARKED: u64 = 7;
+const EXE_REQUEST_PHASE: &str = "request";
+const EXE_INLINE_PHASE: &str = "inline";
+const EXE_INLINE_APPLY_PHASE: &str = "inline-apply";
+const EXE_MAIN_PHASE: &str = "main";
+const EXE_INLINE_SUFFIX: &str = ".inline";
+const EXE_WORDS_SUFFIX: &str = ".words";
+const EXE_FACTS_SUFFIX: &str = ".facts";
 
 /// The exe builder's phases after `request`, in order (#2931): each is one
 /// run of the builder that reads the files the phases before it parked
@@ -414,16 +421,22 @@ pub const EXE_OBJECT_PARKED: u64 = 7;
 pub const EXE_PHASES: [&str; 8] = [
     "walk",
     "inline-input",
-    "inline",
-    "inline-apply",
+    EXE_INLINE_PHASE,
+    EXE_INLINE_APPLY_PHASE,
     "hoist",
     "facts",
-    "main",
+    EXE_MAIN_PHASE,
     "object",
 ];
 
 /// The files the phases park beside the object (`<object><suffix>`).
-pub const EXE_PHASE_SUFFIXES: [&str; 5] = [".walk", ".inline", ".words", ".facts", ".main"];
+pub const EXE_PHASE_SUFFIXES: [&str; 5] = [
+    ".walk",
+    EXE_INLINE_SUFFIX,
+    EXE_WORDS_SUFFIX,
+    EXE_FACTS_SUFFIX,
+    ".main",
+];
 
 // Forward this explicitly because Wasmtime does not inherit host variables.
 const EXE_MEMORY_PROFILE: &str = "VESPER_STAGE2_MEMORY_PROFILE";
@@ -566,17 +579,28 @@ pub fn build_executable(r: &ExeRequest<'_>) -> Result<ExeOutcome, String> {
     if whole.object != EXE_OBJECT_TRAPPED {
         return Ok(whole);
     }
-    let mut outcome = whole;
+    finish_exe_phases(r, whole)
+}
+
+fn finish_exe_phases(r: &ExeRequest<'_>, mut outcome: ExeOutcome) -> Result<ExeOutcome, String> {
     for phase in EXE_PHASES {
         outcome = run_exe_builder(r, Some(phase))?;
         if outcome.object != EXE_OBJECT_PARKED {
             break;
         }
+        // These inputs can be hundreds of MiB, and may live on tmpfs.
+        let consumed = match phase {
+            EXE_INLINE_PHASE => Some(EXE_INLINE_SUFFIX),
+            EXE_INLINE_APPLY_PHASE => Some(EXE_WORDS_SUFFIX),
+            EXE_MAIN_PHASE => Some(EXE_FACTS_SUFFIX),
+            _ => None,
+        };
+        if let Some(suffix) = consumed {
+            remove_exe_sidecar(r.object, suffix);
+        }
     }
     for suffix in EXE_PHASE_SUFFIXES {
-        let mut parked = r.object.as_os_str().to_owned();
-        parked.push(suffix);
-        let _ = std::fs::remove_file(parked);
+        remove_exe_sidecar(r.object, suffix);
     }
     if outcome.object == EXE_OBJECT_PARKED {
         return Err(format!(
@@ -587,6 +611,12 @@ pub fn build_executable(r: &ExeRequest<'_>) -> Result<ExeOutcome, String> {
     Ok(outcome)
 }
 
+fn remove_exe_sidecar(object: &Path, suffix: &str) {
+    let mut path = object.as_os_str().to_owned();
+    path.push(suffix);
+    let _ = std::fs::remove_file(path);
+}
+
 /// One run of the exe builder: the whole build, or one phase.
 fn run_exe_builder(r: &ExeRequest<'_>, phase: Option<&str>) -> Result<ExeOutcome, String> {
     std::fs::create_dir_all(r.scratch).map_err(|e| format!("{}: {e}", r.scratch.display()))?;
@@ -595,7 +625,7 @@ fn run_exe_builder(r: &ExeRequest<'_>, phase: Option<&str>) -> Result<ExeOutcome
     let package = std::fs::canonicalize(&copy).map_err(|e| format!("{}: {e}", copy.display()))?;
     let status = r.scratch.join("vesper_exe.status");
     let _ = std::fs::remove_file(&status);
-    if phase.is_none() {
+    if matches!(phase, None | Some(EXE_REQUEST_PHASE)) {
         // A plan from an earlier build of this object is not this one's.
         let mut stale = r.object.as_os_str().to_owned();
         stale.push(EXE_LINK_SUFFIX);
@@ -763,14 +793,23 @@ pub fn build_shipped(
     scratch: &Path,
 ) -> Result<(), String> {
     let object = scratch.join("shipped.o");
-    let built = build_executable(&ExeRequest {
+    let request = ExeRequest {
         builder,
         wasmtime,
         package,
         target,
         object: &object,
         scratch: &scratch.join("scratch"),
-    })?;
+    };
+    // Resetting the guest heap does not return its committed pages to
+    // Wasmtime. Give the shipping front end and each native phase its own
+    // process so their resident memory never has to fit together.
+    let parked = run_exe_builder(&request, Some(EXE_REQUEST_PHASE))?;
+    let built = if parked.object == EXE_OBJECT_PARKED {
+        finish_exe_phases(&request, parked)?
+    } else {
+        parked
+    };
     if built.object != BUILT {
         return Err(format!(
             "the exe builder declined {} (object reason {}): {}",
