@@ -289,10 +289,10 @@ const PROGRAMS: &[(&str, &str)] = &[
         "box_values",
         "enum T { Leaf, Node { v: i64, next: Box[T] } } \
          fn sum(sink t: T) -> i64 { match t { T::Leaf => 0, \
-         T::Node { v, next } => match next { Box(rest) => wrapping_add(v, sum(rest)) } } } \
+         T::Node { v, next } => match next { Box(rest) => wrapping_add(v, sum(sink rest)) } } } \
          fn main() -> (i64, Box[i64]) { \
          let t = T::Node { v: 1, next: Box::new(T::Node { v: 2, next: Box::new(T::Leaf) }) }; \
-         (sum(t), Box::new(5)) }",
+         (sum(sink t), Box::new(5)) }",
     ),
     (
         // `return` in a handled body leaves the function, skipping the
@@ -508,8 +508,8 @@ const PROGRAMS: &[(&str, &str)] = &[
         "region_ops",
         "linear struct T { v: i64 } \
          fn main() -> (bool, bool, u64, u64, i64, u64) { region r { let a = r.box(1); let b = a; \
-         let c = r.box(2); let m = r.checkpoint(); let d = r.box(3); r.commit(m); let u = r.used(); \
-         r.set(c, 5); let t = r.box(T { v: 4 }); let before = r.used(); let T { v } = r.take(t); \
+         let c = r.box(2); let m = r.checkpoint(); let d = r.box(3); r.commit(sink m); let u = r.used(); \
+         r.set(c, 5); let t = r.box(T { v: 4 }); let before = r.used(); let T { v } = r.take(sink t); \
          let n = region q(16) { let x = q.box(7); q.used() }; \
          (a == b, a == c, u, before, wrapping_add(wrapping_add(r.get(c), r.get(d)), v), n) } }",
     ),
