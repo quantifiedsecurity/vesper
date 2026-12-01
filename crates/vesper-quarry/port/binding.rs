@@ -805,7 +805,9 @@ unsafe extern "C" {
     fn vesper_quarry_page_free_bytes(b: *mut u64) -> i64;
     fn vesper_quarry_page_insert(b: *mut u64, record: *mut u64) -> i64;
     fn vesper_quarry_page_new_slotted(b: *mut u64, page_id: i64, right_sibling: i64, table: *mut u64) -> i64;
+    fn vesper_quarry_page_read_range(b: *mut u64, slot: i64, out: *mut u64) -> i64;
     fn vesper_quarry_page_set_lsn(b: *mut u64, lsn: i64, table: *mut u64) -> i64;
+    fn vesper_quarry_page_slot_count(b: *mut u64) -> i64;
     fn vesper_quarry_page_slot_range(b: *mut u64, slot: i64, out: *mut u64) -> i64;
     fn vesper_quarry_page_structure_route(b: *mut u64, id: i64, dst: *mut u64) -> i64;
     fn vesper_quarry_page_update(b: *mut u64, slot: i64, record: *mut u64, scratch: *mut u64) -> i64;
@@ -1259,6 +1261,15 @@ pub fn page_new_slotted(b: &mut [u8], page_id: u64, right_sibling: u64, table: &
     { let _ = raw; }
 }
 
+/// Calls `page_read_range` of the Vesper library `quarry` (`vesper_quarry_page_read_range`).
+pub fn page_read_range(b: &[u8], slot: u64, out: &mut [u64]) -> u64 {
+    // SAFETY: `vesper_quarry_page_read_range` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(b, |view_b| vesper_port_abi::with_slice_mut(out, |view_out| unsafe { vesper_quarry_page_read_range(view_b, slot as i64, view_out) }));
+    raw as u64
+}
+
 /// Calls `page_set_lsn` of the Vesper library `quarry` (`vesper_quarry_page_set_lsn`).
 pub fn page_set_lsn(b: &mut [u8], lsn: u64, table: &[u32]) -> () {
     // SAFETY: `vesper_quarry_page_set_lsn` has exactly this signature in the export ABI; every
@@ -1266,6 +1277,15 @@ pub fn page_set_lsn(b: &mut [u8], lsn: u64, table: &[u32]) -> () {
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_slice_mut(b, |view_b| vesper_port_abi::with_slice(table, |view_table| unsafe { vesper_quarry_page_set_lsn(view_b, lsn as i64, view_table) }));
     { let _ = raw; }
+}
+
+/// Calls `page_slot_count` of the Vesper library `quarry` (`vesper_quarry_page_slot_count`).
+pub fn page_slot_count(b: &[u8]) -> u64 {
+    // SAFETY: `vesper_quarry_page_slot_count` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(b, |view_b| unsafe { vesper_quarry_page_slot_count(view_b) });
+    raw as u64
 }
 
 /// Calls `page_slot_range` of the Vesper library `quarry` (`vesper_quarry_page_slot_range`).

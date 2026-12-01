@@ -1,8 +1,8 @@
 //! Checked 16 KiB slotted-page codec, backed by `@vesper/quarry::page`.
 use crate::port::binding;
+use std::fmt;
 #[cfg(test)]
-use std::mem::size_of;
-use std::{fmt, ops::Range};
+use std::{mem::size_of, ops::Range};
 
 pub const PAGE_SIZE: usize = 16 * 1024;
 pub const HEADER_SIZE: usize = 32;
@@ -140,6 +140,7 @@ impl PageHeader {
         }
     }
 }
+#[cfg(test)]
 fn read_u16(bytes: &[u8], offset: usize) -> u16 {
     u16::from_le_bytes([bytes[offset], bytes[offset + 1]])
 }
@@ -321,6 +322,10 @@ impl SlottedPage {
         &self.bytes
     }
     pub fn slot_count(&self) -> usize {
+        binding::page_slot_count(self.bytes.as_slice()) as usize
+    }
+    #[cfg(test)]
+    fn slot_count_reference(&self) -> usize {
         usize::from(read_u16(self.bytes.as_slice(), HDR_SLOT_COUNT))
     }
     pub fn free_bytes(&self) -> usize {
@@ -338,7 +343,17 @@ impl SlottedPage {
         binding::page_used_bytes(self.bytes.as_slice()) as usize
     }
     pub fn read(&self, slot: u16) -> Result<&[u8], PageError> {
-        if usize::from(slot) >= self.slot_count() {
+        let mut out = [0u64; SLOT_RANGE_WORDS];
+        let err = binding::page_read_range(self.bytes.as_slice(), u64::from(slot), &mut out);
+        if err != 0 {
+            Err(page_error(err))
+        } else {
+            Ok(&self.bytes[(out[0] as usize)..(out[1] as usize)])
+        }
+    }
+    #[cfg(test)]
+    fn read_reference(&self, slot: u16) -> Result<&[u8], PageError> {
+        if usize::from(slot) >= self.slot_count_reference() {
             return Err(PageError::SlotOutOfBounds);
         }
         let range = slot_range(self.bytes.as_slice(), usize::from(slot))?;
@@ -388,9 +403,12 @@ impl SlottedPage {
     }
 }
 const SLOT_RANGE_WORDS: usize = 2;
+#[cfg(test)]
 const ERR_SLOT_LAYOUT_CODE: u64 = 4;
+#[cfg(test)]
 const ERR_OVERFLOW_CODE: u64 = 8;
 
+#[cfg(test)]
 fn slot_range(bytes: &[u8], slot: usize) -> Result<Range<usize>, PageError> {
     let mut out = [0u64; SLOT_RANGE_WORDS];
     match crate::port::binding::page_slot_range(bytes, slot as u64, &mut out) {
@@ -837,6 +855,88 @@ mod tests {
         ratios.sort_by(|a, b| a.partial_cmp(b).unwrap());
         println!(
             "page::SlottedPage::set_lsn port/rust median {:.3}x [{:.3}, {:.3}]",
+            ratios[EPOCHS / 2],
+            ratios[0],
+            ratios[EPOCHS - 1]
+        );
+    }
+
+    #[test]
+    fn vesper_slot_count_and_read_match_reference() {
+        let mut p = SlottedPage::new(7, 3);
+        assert_eq!(p.slot_count(), p.slot_count_reference());
+        assert_eq!(p.read(0), p.read_reference(0));
+        p.insert(b"alpha").unwrap();
+        p.insert(b"beta").unwrap();
+        assert_eq!(p.slot_count(), p.slot_count_reference());
+        for s in 0..=3 {
+            assert_eq!(p.read(s), p.read_reference(s));
+        }
+    }
+
+    #[test]
+    #[ignore = "ABBA benchmark"]
+    fn abba_slot_count() {
+        const ITERS: usize = 50_000;
+        const EPOCHS: usize = 11;
+        let mut p = SlottedPage::new(7, 3);
+        p.insert(b"alpha").unwrap();
+        let time = |f: &dyn Fn()| {
+            let t = std::time::Instant::now();
+            for _ in 0..ITERS {
+                f();
+            }
+            t.elapsed().as_secs_f64()
+        };
+        let port = || {
+            let _ = std::hint::black_box(std::hint::black_box(&p).slot_count());
+        };
+        let rust = || {
+            let _ = std::hint::black_box(std::hint::black_box(&p).slot_count_reference());
+        };
+        let mut ratios = Vec::new();
+        for _ in 0..EPOCHS {
+            let (a1, b1, b2, a2) = (time(&port), time(&rust), time(&rust), time(&port));
+            ratios.push((a1 + a2) / (b1 + b2));
+        }
+        ratios.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        println!(
+            "page::SlottedPage::slot_count port/rust median {:.3}x [{:.3}, {:.3}]",
+            ratios[EPOCHS / 2],
+            ratios[0],
+            ratios[EPOCHS - 1]
+        );
+    }
+
+    #[test]
+    #[ignore = "ABBA benchmark"]
+    fn abba_slotted_read() {
+        const ITERS: usize = 50_000;
+        const EPOCHS: usize = 11;
+        let mut p = SlottedPage::new(7, 3);
+        p.insert(b"alpha").unwrap();
+        p.insert(b"beta").unwrap();
+        let time = |f: &dyn Fn()| {
+            let t = std::time::Instant::now();
+            for _ in 0..ITERS {
+                f();
+            }
+            t.elapsed().as_secs_f64()
+        };
+        let port = || {
+            let _ = std::hint::black_box(std::hint::black_box(&p).read(1));
+        };
+        let rust = || {
+            let _ = std::hint::black_box(std::hint::black_box(&p).read_reference(1));
+        };
+        let mut ratios = Vec::new();
+        for _ in 0..EPOCHS {
+            let (a1, b1, b2, a2) = (time(&port), time(&rust), time(&rust), time(&port));
+            ratios.push((a1 + a2) / (b1 + b2));
+        }
+        ratios.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        println!(
+            "page::SlottedPage::read port/rust median {:.3}x [{:.3}, {:.3}]",
             ratios[EPOCHS / 2],
             ratios[0],
             ratios[EPOCHS - 1]
