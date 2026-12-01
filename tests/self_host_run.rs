@@ -144,6 +144,87 @@ const PROGRAMS: &[(&str, &str)] = &[
            let last = widen_u64(p.data[?16] ?? 0u8); wrapping_add(last, wrapping_mul(release(sink p), 100)) }",
     ),
     (
+        // The byte scans: checksum, equality, ordering and searches, on a
+        // sequence and on views of it.
+        "byte_scans",
+        "fn bytes() -> ChunkSeq[u8] { let mut s = ChunkSeq::new[u8](); \
+           s.push(1u8); s.push(2u8); s.push(3u8); s.push(250u8); s.push(70u8); s } \
+         fn find(in b: Slice[u8]) -> (u64, u64, u64, u64) { \
+           (match b.find_byte(250) { Option::Some(i) => i, Option::None => 99 }, \
+            match b.find_byte(9) { Option::Some(i) => i, Option::None => 99 }, \
+            match b.find_either(3, 70) { Option::Some(i) => i, Option::None => 99 }, \
+            match b.find_not_in(14, 0, false) { Option::Some(i) => i, Option::None => 99 }) } \
+         fn main() -> (u64, bool, bool, i32, i32, i32, (u64, u64, u64, u64)) { \
+           let a = bytes(); let b = bytes(); \
+           (a.sum_be16(), a.eq(in b), a[0..3].eq(in b[0..4]), \
+            a[0..3].cmp(in b[0..3]), a[0..3].cmp(in b[0..4]), a[1..4].cmp(in b[0..3]), \
+            find(in a[0..5])) }",
+    ),
+    (
+        // The interval forms: `copy_within` (overlapping), `fill`, ranges that
+        // do not fit, and `extend_from_within`.
+        "byte_intervals",
+        "fn main() -> (bool, bool, bool, bool, bool, u64, u64) { \
+           let mut s = ChunkSeq::new[u8](); \
+           s.push(1u8); s.push(2u8); s.push(3u8); s.push(4u8); s.push(5u8); \
+           let a = s.try_copy_within(0, 3, 2); \
+           let b = s.try_copy_within(3, 9, 0); \
+           let c = s.try_fill(1, 3, 7u8); \
+           let d = s.try_fill(4, 9, 7u8); \
+           let e = s.try_extend_from_within(1, 4); \
+           let f = s.try_extend_from_within(5, 99); \
+           (a, b, c, d, e && !f, s.sum_be16(), s.len()) }",
+    ),
+    (
+        // The ASCII case scans.
+        "byte_case",
+        "fn main() -> (bool, bool, bool, u64, u64) { \
+           let mut s = ChunkSeq::new[u8](); \
+           s.push(72u8); s.push(105u8); s.push(90u8); s.push(64u8); s.push(91u8); \
+           let mut t = ChunkSeq::new[u8](); \
+           t.push(104u8); t.push(73u8); t.push(122u8); t.push(64u8); t.push(91u8); \
+           let same = s.eq_ignore_ascii_case(in t); \
+           let a = s.try_make_ascii_lowercase(0, 4); \
+           let b = s.try_make_ascii_lowercase(2, 9); \
+           let mut u = ChunkSeq::new[u8](); u.extend_ascii_lowercase(in s); u.extend_ascii_lowercase(in t); \
+           (same, a, b, s.sum_be16(), u.sum_be16()) }",
+    ),
+    (
+        // Loops whose index accesses the bounds-hoisting pass guards once.
+        "byte_guards",
+        "fn body() -> (u64, u64, u64, u64) eff [Fail[RuntimeError]] { \
+           let mut s = ChunkSeq::new[u64](); \
+           for k in 0..40 { s.push(wrapping_mul(k, 3)); } \
+           let mut a: u64 = 0; \
+           for i in 0..39 { a = wrapping_add(a, wrapping_add(s[i], s[i + 1])); } \
+           let mut b: u64 = 0; \
+           for i in 0..20 { b = wrapping_add(b, s[wrapping_mul(2, i)]); } \
+           let mut c: u64 = 0; \
+           for i in 0..10 { c = wrapping_add(c, wrapping_add(s[wrapping_add(i, 5)], s[wrapping_sub(30, i)])); } \
+           let t = s.as_slice(); \
+           let mut d: u64 = 0; \
+           for i in 0..t.len() { d = wrapping_add(d, t[i]); } \
+           (a, b, c, d) } \
+         fn main() -> (u64, u64, u64, u64) { handle Fail[RuntimeError] in { body() } with { return x => x, raise(e, k) => (0, 0, 0, 0), } }",
+    ),
+    (
+        // The bounds- and alignment-checked atomic loads and stores of a byte
+        // sequence, on one element and on little-endian 32- and 64-bit words.
+        "byte_atomics",
+        "fn main() -> (bool, bool, bool, u32, u64, u8, bool) { \
+           let mut s = ChunkSeq::new[u8](); \
+           s.push(1u8); s.push(2u8); s.push(3u8); s.push(4u8); s.push(5u8); s.push(6u8); s.push(7u8); s.push(8u8); \
+           let a = s.try_atomic_store(0, 9u8, MemoryOrder::Release); \
+           let b = s.try_atomic_store_u32(4, 16909060u32, MemoryOrder::Release); \
+           let c = s.try_atomic_store_u32(2, 1u32, MemoryOrder::Release); \
+           let d = s.try_atomic_store_u64(8, 1u64, MemoryOrder::Release); \
+           let w = match s.try_atomic_load_u32(4, MemoryOrder::Acquire) { Option::Some(x) => x, Option::None => 0u32 }; \
+           let q = match s.try_atomic_load_u64(0, MemoryOrder::Acquire) { Option::Some(x) => x, Option::None => 0u64 }; \
+           let e = match s.try_atomic_load(0, MemoryOrder::Acquire) { Option::Some(x) => x, Option::None => 0u8 }; \
+           let f = match s.try_atomic_load_u32(6, MemoryOrder::Acquire) { Option::Some(_) => true, Option::None => false }; \
+           (a && b, c, d || f, w, q, e, e == 9u8) }",
+    ),
+    (
         "arith",
         "fn main() -> i64 { let a: i64 = 7; let b = wrapping_sub(wrapping_mul(a, 6), 2); b }",
     ),

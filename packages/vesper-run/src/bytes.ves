@@ -1,0 +1,539 @@
+// The byte-sequence operations of `SeqOp` (src/seq/eval.rs): the checksum,
+// comparison, search and ASCII case scans, and the interval forms
+// (`copy_within`, `fill_range`, `extend_from_within`). `byte_op` takes the
+// operands from `arg_vals`, as machine.ves's `seq_op` does.
+
+use @vesper/check-data::util::{add, inc};
+use self::arith::{K_I32, K_U32, K_U64, K_U8};
+use self::machine::{
+    ASCII_NINE, ASCII_ZERO, BYTE_MASK, DECIMAL_RADIX, NONE64, M, Sl, Val, bool_val, grow, int_val,
+    item, option_val, push_item, seq_id, seq_index, seq_view, set_item, sq_at, u64_val, unit, val_at
+};
+
+// The codes of the byte operations in machine.ves's `seq_code`.
+pub const SQ_SUM_BE16: u64 = 26;
+pub const SQ_BYTES_EQ: u64 = 27;
+pub const SQ_BYTES_CMP: u64 = 28;
+pub const SQ_FIND_BYTE: u64 = 29;
+pub const SQ_FIND_EITHER: u64 = 30;
+pub const SQ_FIND_NOT_IN: u64 = 31;
+pub const SQ_EQ_IGNORE_CASE: u64 = 32;
+pub const SQ_EXTEND_LOWERCASE: u64 = 33;
+pub const SQ_MAKE_LOWERCASE: u64 = 34;
+pub const SQ_TRY_MAKE_LOWERCASE: u64 = 35;
+pub const SQ_COPY_WITHIN: u64 = 36;
+pub const SQ_TRY_COPY_WITHIN: u64 = 37;
+pub const SQ_FILL_RANGE: u64 = 38;
+pub const SQ_TRY_FILL_RANGE: u64 = 39;
+pub const SQ_EXTEND_WITHIN: u64 = 40;
+pub const SQ_TRY_EXTEND_WITHIN: u64 = 41;
+// `try_atomic_load` and `try_atomic_store`, then the `_u32` and `_u64` forms.
+pub const SQ_ATOMIC_LOAD: u64 = 42;
+pub const SQ_ATOMIC_LOAD_U32: u64 = 43;
+pub const SQ_ATOMIC_LOAD_U64: u64 = 44;
+pub const SQ_ATOMIC_STORE: u64 = 45;
+pub const SQ_ATOMIC_STORE_U32: u64 = 46;
+pub const SQ_ATOMIC_STORE_U64: u64 = 47;
+const U32_BYTES: u64 = 4;
+const U64_BYTES: u64 = 8;
+
+// `b'A'`, `b'Z'` and the bit that makes an upper-case letter lower-case.
+const UPPER_A: u64 = 65;
+const UPPER_Z: u64 = 90;
+const CASE_BIT: u64 = 32;
+// The bits of a byte class's low and high words (`find_not_in`), and a
+// byte's shift in `sum_be16`'s words.
+const CLASS_WORD_BITS: u64 = 64;
+const CLASS_HIGH_START: u64 = 128;
+const PAIR: u64 = 2;
+const ASCII_T: u8 = 116;
+const ASCII_F: u8 = 102;
+const BITS_PER_BYTE: u64 = 8;
+
+pub fn is_byte_code(code: u64) -> bool {
+    code >= SQ_SUM_BE16 && code <= SQ_ATOMIC_STORE_U64
+}
+
+fn byte_at(in machine: M, view: Sl, i: u64) -> u64 {
+    item(in machine, view, i).payload & BYTE_MASK
+}
+
+fn lowered(byte: u64) -> u64 {
+    if byte >= UPPER_A && byte <= UPPER_Z {
+        return byte | CASE_BIT;
+    }
+    byte
+}
+
+fn byte_val(byte: u64) -> Val {
+    Val { tag: K_U8, payload: byte }
+}
+
+// The first index of `view` whose byte is `a` or `b` (`find_either`), is
+// not in the class (`find_not_in`), or is `a` (`find_byte`); `view.len`
+// when there is none.
+fn find(in machine: M, code: u64, view: Sl, a: u64, b: u64, high: bool) -> u64 {
+    for i in 0..view.len {
+        let x = byte_at(in machine, view, i);
+        let hit = if code == SQ_FIND_BYTE {
+            x == a
+        } else if code == SQ_FIND_EITHER {
+            x == a || x == b
+        } else {
+            // Bit `x` of `a` for `x < 64`, bit `x - 64` of `b` for `x < 128`,
+            // else `high`.
+            let in_class = if x < CLASS_WORD_BITS {
+                wrapping_shr_u64(a, wrapping_u32(x)) & 1 == 1
+            } else if x < CLASS_HIGH_START {
+                wrapping_shr_u64(b, wrapping_u32(wrapping_sub(x, CLASS_WORD_BITS))) & 1 == 1
+            } else {
+                high
+            };
+            !in_class
+        };
+        if hit {
+            return i;
+        }
+    }
+    view.len
+}
+
+pub fn byte_op(inout machine: M, code: u64, inout oob: bool) -> Val {
+    let arg0 = val_at(in machine.arg_vals, 0);
+    let arg1 = val_at(in machine.arg_vals, 1);
+    let arg2 = val_at(in machine.arg_vals, 2);
+    let arg3 = val_at(in machine.arg_vals, 3);
+    if code >= SQ_ATOMIC_LOAD {
+        return atomic_op(inout machine, code);
+    }
+    if code == SQ_SUM_BE16 {
+        let view = seq_view(inout machine, arg0);
+        let mut sum: u64 = 0;
+        let mut i = 0;
+        loop {
+            if i >= view.len {
+                break;
+            }
+            let high = byte_at(in machine, view, i);
+            let low = if inc(i) < view.len {
+                byte_at(in machine, view, inc(i))
+            } else {
+                0
+            };
+            sum = wrapping_add(sum, wrapping_shl_u64(high, wrapping_u32(BITS_PER_BYTE)) | low);
+            i = add(i, PAIR);
+        }
+        return u64_val(sum);
+    }
+    if code == SQ_BYTES_EQ || code == SQ_BYTES_CMP || code == SQ_EQ_IGNORE_CASE {
+        let left = seq_view(inout machine, arg0);
+        let right = seq_view(inout machine, arg1);
+        let same_len = left.len == right.len;
+        let mut order: i128 = 0;
+        let mut i = 0;
+        loop {
+            if i >= left.len || i >= right.len || order != 0 {
+                break;
+            }
+            let mut x = byte_at(in machine, left, i);
+            let mut y = byte_at(in machine, right, i);
+            if code == SQ_EQ_IGNORE_CASE {
+                x = lowered(x);
+                y = lowered(y);
+            }
+            if x < y {
+                order = -1;
+            } else if x > y {
+                order = 1;
+            }
+            i = inc(i);
+        }
+        if code == SQ_BYTES_CMP {
+            if order == 0 && left.len != right.len {
+                order = if left.len < right.len { -1 } else { 1 };
+            }
+            return int_val(K_I32, order);
+        }
+        return bool_val(same_len && order == 0);
+    }
+    if code == SQ_FIND_BYTE || code == SQ_FIND_EITHER || code == SQ_FIND_NOT_IN {
+        let view = seq_view(inout machine, arg0);
+        let a = seq_index(inout machine, arg1);
+        let b = if code == SQ_FIND_BYTE {
+            0
+        } else {
+            seq_index(inout machine, arg2)
+        };
+        if machine.failed {
+            return unit();
+        }
+        let found = find(in machine, code, view, a, b, arg3.payload != 0);
+        return option_val(inout machine, found < view.len, u64_val(found));
+    }
+    if code == SQ_EXTEND_LOWERCASE {
+        let view = seq_view(inout machine, arg1);
+        let id = seq_id(inout machine, arg0);
+        if machine.failed {
+            return unit();
+        }
+        // Copy out first: the source may be a view of the same sequence.
+        let mut bytes: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        for i in 0..view.len {
+            bytes.push(lowered(byte_at(in machine, view, i)));
+        }
+        grow(inout machine, id, bytes.len());
+        for i in 0..bytes.len() {
+            push_item(inout machine, id, byte_val(val_at_u64(in bytes, i)));
+        }
+        return unit();
+    }
+    if code == SQ_EXTEND_WITHIN || code == SQ_TRY_EXTEND_WITHIN {
+        let total = code == SQ_TRY_EXTEND_WITHIN;
+        let id = seq_id(inout machine, arg0);
+        let lo = seq_index(inout machine, arg1);
+        let hi = seq_index(inout machine, arg2);
+        if machine.failed {
+            return unit();
+        }
+        let len = sq_at(in machine, id).len;
+        if lo > hi || hi > len {
+            if total {
+                return bool_val(false);
+            }
+            oob = true;
+            return unit();
+        }
+        let view = Sl { seq: id, start: lo, len: wrapping_sub(hi, lo) };
+        let mut items: ChunkSeq[Val] = ChunkSeq::new[Val]();
+        for i in 0..view.len {
+            items.push(item(in machine, view, i));
+        }
+        grow(inout machine, id, items.len());
+        for i in 0..items.len() {
+            push_item(inout machine, id, val_at(in items, i));
+        }
+        if total {
+            return bool_val(true);
+        }
+        return unit();
+    }
+    // The interval forms on a view: `lo..hi` of it.
+    let total = code == SQ_TRY_MAKE_LOWERCASE
+        || code == SQ_TRY_COPY_WITHIN
+        || code == SQ_TRY_FILL_RANGE;
+    let view = seq_view(inout machine, arg0);
+    let lo = seq_index(inout machine, arg1);
+    let hi = seq_index(inout machine, arg2);
+    if machine.failed {
+        return unit();
+    }
+    let mut ok = lo <= hi && hi <= view.len;
+    let mut at: u64 = 0;
+    if code == SQ_COPY_WITHIN || code == SQ_TRY_COPY_WITHIN {
+        at = seq_index(inout machine, arg3);
+        if machine.failed {
+            return unit();
+        }
+        ok = ok && at <= view.len && wrapping_sub(hi, lo) <= wrapping_sub(view.len, at);
+    }
+    if !ok {
+        if total {
+            return bool_val(false);
+        }
+        oob = true;
+        return unit();
+    }
+    if code == SQ_MAKE_LOWERCASE || code == SQ_TRY_MAKE_LOWERCASE {
+        for i in lo..hi {
+            let old = item(in machine, view, i);
+            let letter = old.payload >= UPPER_A && old.payload <= UPPER_Z;
+            if letter {
+                set_item(
+                    inout machine,
+                    view,
+                    i,
+                    Val { tag: old.tag, payload: old.payload | CASE_BIT }
+                );
+            }
+        }
+    } else if code == SQ_FILL_RANGE || code == SQ_TRY_FILL_RANGE {
+        for i in lo..hi {
+            set_item(inout machine, view, i, arg3);
+        }
+    } else {
+        // `memmove`: the source and destination may overlap.
+        let mut items: ChunkSeq[Val] = ChunkSeq::new[Val]();
+        for i in lo..hi {
+            items.push(item(in machine, view, i));
+        }
+        for i in 0..items.len() {
+            set_item(inout machine, view, add(at, i), val_at(in items, i));
+        }
+    }
+    if total {
+        return bool_val(true);
+    }
+    unit()
+}
+
+fn val_at_u64(in items: ChunkSeq[u64], i: u64) -> u64 {
+    match items.try_get(i) {
+        Option::Some(found) => found,
+        Option::None => 0,
+    }
+}
+
+// The width in bytes of an atomic operation: 0 for one element.
+fn atomic_width(code: u64) -> u64 {
+    if code == SQ_ATOMIC_LOAD_U32 || code == SQ_ATOMIC_STORE_U32 {
+        return U32_BYTES;
+    }
+    if code == SQ_ATOMIC_LOAD_U64 || code == SQ_ATOMIC_STORE_U64 {
+        return U64_BYTES;
+    }
+    0
+}
+
+// `try_atomic_load*` and `try_atomic_store*` (src/seq/eval.rs): an element,
+// or a little-endian word of bytes that is aligned to its width.
+fn atomic_op(inout machine: M, code: u64) -> Val {
+    let arg0 = val_at(in machine.arg_vals, 0);
+    let arg1 = val_at(in machine.arg_vals, 1);
+    let arg2 = val_at(in machine.arg_vals, 2);
+    let view = seq_view(inout machine, arg0);
+    let at = seq_index(inout machine, arg1);
+    let width = atomic_width(code);
+    let loading = code <= SQ_ATOMIC_LOAD_U64;
+    if machine.failed {
+        return unit();
+    }
+    let inside = if width == 0 {
+        at < view.len
+    } else {
+        at % width == 0 && at <= view.len && width <= wrapping_sub(view.len, at)
+    };
+    if !inside {
+        if loading {
+            return option_val(inout machine, false, unit());
+        }
+        return bool_val(false);
+    }
+    if width == 0 {
+        if loading {
+            return option_val(inout machine, true, item(in machine, view, at));
+        }
+        set_item(inout machine, view, at, arg2);
+        return bool_val(true);
+    }
+    if loading {
+        let mut word: u64 = 0;
+        for k in 0..width {
+            let byte = byte_at(in machine, view, add(at, wrapping_sub(wrapping_sub(width, 1), k)));
+            word = wrapping_shl_u64(word, wrapping_u32(BITS_PER_BYTE)) | byte;
+        }
+        let kind = if width == U32_BYTES { K_U32 } else { K_U64 };
+        return option_val(inout machine, true, Val { tag: kind, payload: word });
+    }
+    let word = seq_index(inout machine, arg2);
+    for k in 0..width {
+        let byte = wrapping_shr_u64(word, wrapping_u32(wrapping_mul(k, BITS_PER_BYTE))) & BYTE_MASK;
+        set_item(inout machine, view, add(at, k), byte_val(byte));
+    }
+    bool_val(true)
+}
+
+// ----- bounds guards ---------------------------------------------------------------
+//
+// `SeqOp::BoundsGuard` (src/seq/eval.rs): whether the index `form` over the
+// loop range `lo..hi` (or `lo..=hi`) is in bounds of a sequence at both of
+// its ends. The form is in the code: `SQ_GUARD` plus the bit layout of the
+// made payload (ir_words.rs): bit 0 `inclusive`, bit 1 `negated`, bit 2
+// `scaled`, then `plus`, `minus`, `outer_plus`, `outer_minus` in four bits
+// each from bit 8, and `width` from bit 24.
+pub const SQ_GUARD: u64 = 4294967296;
+const GUARD_INCLUSIVE: u64 = 1;
+const GUARD_NEGATED: u64 = 2;
+const GUARD_SCALED: u64 = 4;
+const GUARD_PLUS_SHIFT: u32 = 8;
+const GUARD_MINUS_SHIFT: u32 = 12;
+const GUARD_OUTER_PLUS_SHIFT: u32 = 16;
+const GUARD_OUTER_MINUS_SHIFT: u32 = 20;
+const GUARD_WIDTH_SHIFT: u32 = 24;
+const GUARD_COUNT_MASK: u64 = 15;
+const GUARD_WIDTH_MASK: u64 = 255;
+// The operands before a guard's terms: the range ends and the sequence.
+const GUARD_FIXED_OPERANDS: u64 = 3;
+const U64_MAX_WIDE: u128 = 18446744073709551615;
+
+fn text_has_at(in machine: M, sym: u32, at: u64, in key: Str) -> bool {
+    let bytes = key.as_bytes();
+    if add(at, bytes.len()) > machine.ctx.names.size(sym) {
+        return false;
+    }
+    for i in 0..bytes.len() {
+        let expected = match bytes.try_get(i) {
+            Option::Some(byte) => byte,
+            Option::None => 0,
+        };
+        if machine.ctx.names.byte(sym, add(at, i)) != expected {
+            return false;
+        }
+    }
+    true
+}
+
+// The value after `key` in the symbol's text (a bool is 1 or 0, a number its
+// digits), or `NONE64`.
+fn field_value(in machine: M, sym: u32, in key: Str) -> u64 {
+    let size = machine.ctx.names.size(sym);
+    let key_len = key.as_bytes().len();
+    let mut at: u64 = 0;
+    loop {
+        if at >= size {
+            return NONE64;
+        }
+        if text_has_at(in machine, sym, at, in key) {
+            break;
+        }
+        at = inc(at);
+    }
+    at = add(at, key_len);
+    let first = machine.ctx.names.byte(sym, at);
+    if first == ASCII_T {
+        return 1;
+    }
+    if first == ASCII_F {
+        return 0;
+    }
+    let mut value: u64 = 0;
+    loop {
+        if at >= size {
+            break;
+        }
+        let digit = machine.ctx.names.byte(sym, at);
+        if digit < ASCII_ZERO || digit > ASCII_NINE {
+            break;
+        }
+        value = add(wrapping_mul(value, DECIMAL_RADIX), widen_u64(wrapping_sub(digit, ASCII_ZERO)));
+        at = inc(at);
+    }
+    value
+}
+
+// The code of a `BoundsGuard { .. }` Debug text, or 0.
+pub fn guard_code(in machine: M, sym: u32) -> u64 {
+    if !machine.ctx.names.has_prefix(sym, in "BoundsGuard { ".as_bytes()) {
+        return 0;
+    }
+    let mut form = field_value(in machine, sym, "inclusive: ");
+    form = form | wrapping_shl_u64(field_value(in machine, sym, "negated: "), 1);
+    form = form | wrapping_shl_u64(field_value(in machine, sym, "scaled: "), 2);
+    form = form
+        | wrapping_shl_u64(field_value(in machine, sym, ", plus: "), GUARD_PLUS_SHIFT)
+        | wrapping_shl_u64(field_value(in machine, sym, ", minus: "), GUARD_MINUS_SHIFT)
+        | wrapping_shl_u64(field_value(in machine, sym, "outer_plus: "), GUARD_OUTER_PLUS_SHIFT)
+        | wrapping_shl_u64(field_value(in machine, sym, "outer_minus: "), GUARD_OUTER_MINUS_SHIFT)
+        | wrapping_shl_u64(field_value(in machine, sym, "width: "), GUARD_WIDTH_SHIFT);
+    add(SQ_GUARD, form)
+}
+
+fn term_sum(inout machine: M, from: u64, count: u64) -> u128 {
+    let mut sum: u128 = 0;
+    for i in 0..count {
+        let term = seq_index(inout machine, val_at(in machine.arg_vals, add(from, i)));
+        sum = wrapping_add(sum, widen_u128(term));
+    }
+    sum
+}
+
+// The guard's value: `guard` is the code minus `SQ_GUARD`.
+pub fn guard_op(inout machine: M, guard: u64) -> Val {
+    let inclusive = guard & GUARD_INCLUSIVE != 0;
+    let negated = guard & GUARD_NEGATED != 0;
+    let scaled = guard & GUARD_SCALED != 0;
+    let plus_n = wrapping_shr_u64(guard, GUARD_PLUS_SHIFT) & GUARD_COUNT_MASK;
+    let minus_n = wrapping_shr_u64(guard, GUARD_MINUS_SHIFT) & GUARD_COUNT_MASK;
+    let outer_plus_n = wrapping_shr_u64(guard, GUARD_OUTER_PLUS_SHIFT) & GUARD_COUNT_MASK;
+    let outer_minus_n = wrapping_shr_u64(guard, GUARD_OUTER_MINUS_SHIFT) & GUARD_COUNT_MASK;
+    let mut width = wrapping_shr_u64(guard, GUARD_WIDTH_SHIFT) & GUARD_WIDTH_MASK;
+    if width == 0 {
+        width = 1;
+    }
+    let lo = widen_u128(seq_index(inout machine, val_at(in machine.arg_vals, 0)));
+    let hi = widen_u128(seq_index(inout machine, val_at(in machine.arg_vals, 1)));
+    let len = widen_u128(seq_view(inout machine, val_at(in machine.arg_vals, 2)).len);
+    let inner = add(plus_n, minus_n);
+    let mut operands = inner;
+    if scaled {
+        operands = add(add(operands, 1), add(outer_plus_n, outer_minus_n));
+    }
+    let plus = term_sum(inout machine, GUARD_FIXED_OPERANDS, plus_n);
+    let minus = term_sum(inout machine, add(GUARD_FIXED_OPERANDS, plus_n), minus_n);
+    let mut scale: u128 = 1;
+    let mut outer_plus: u128 = 0;
+    let mut outer_minus: u128 = 0;
+    if scaled {
+        let at = add(GUARD_FIXED_OPERANDS, inner);
+        scale = widen_u128(seq_index(inout machine, val_at(in machine.arg_vals, at)));
+        outer_plus = term_sum(inout machine, inc(at), outer_plus_n);
+        outer_minus = term_sum(inout machine, add(inc(at), outer_plus_n), outer_minus_n);
+    }
+    let flag_at = add(GUARD_FIXED_OPERANDS, operands);
+    let mut ok = true;
+    if flag_at < machine.arg_vals.len() {
+        ok = val_at(in machine.arg_vals, flag_at).payload != 0;
+    }
+    if machine.failed {
+        return unit();
+    }
+    let empty = if inclusive { lo > hi } else { lo >= hi };
+    let last = if inclusive {
+        hi
+    } else if hi > 0 {
+        wrapping_sub(hi, 1)
+    } else {
+        0
+    };
+    let reach = wrapping_sub(widen_u128(width), 1);
+    let fits_lo = guard_fits(lo, plus, minus, negated, scale, outer_plus, outer_minus, reach, len);
+    let fits_hi = guard_fits(
+        last,
+        plus,
+        minus,
+        negated,
+        scale,
+        outer_plus,
+        outer_minus,
+        reach,
+        len
+    );
+    bool_val(ok && (empty || (fits_lo && fits_hi)))
+}
+
+// Whether the index at loop value `i` fits in 64 bits and, with the rest of
+// the access (`reach` more elements), in `len`.
+fn guard_fits(
+    i: u128,
+    plus: u128,
+    minus: u128,
+    negated: bool,
+    scale: u128,
+    outer_plus: u128,
+    outer_minus: u128,
+    reach: u128,
+    len: u128
+) -> bool {
+    let mut p = plus;
+    let mut n = minus;
+    if negated {
+        n = wrapping_add(n, i);
+    } else {
+        p = wrapping_add(p, i);
+    }
+    p = wrapping_add(wrapping_mul(p, scale), outer_plus);
+    n = wrapping_add(wrapping_mul(n, scale), outer_minus);
+    p <= U64_MAX_WIDE
+        && n <= U64_MAX_WIDE
+        && p >= n
+        && wrapping_add(wrapping_sub(p, n), reach) < len
+}
