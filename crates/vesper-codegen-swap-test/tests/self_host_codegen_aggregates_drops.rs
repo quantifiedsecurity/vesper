@@ -230,3 +230,53 @@ fn box_test_programs_match() {
         assert!(total.is_clean(), "{}", total.summary());
     });
 }
+
+/// ABBA for the `drops` swap: native codegen of box-drop programs in
+/// Rust against the `@vesper/codegen-aggregates-emit` `drops` hook.
+#[test]
+#[ignore = "timing; CHECK_HARNESS_SPEED=1"]
+fn drops_cost() {
+    if !check_harness::speed() {
+        return;
+    }
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    big_stack(|| {
+        let _ = hook();
+        let hooks = CodegenHooks {
+            drops: Some(drops),
+            ..CodegenHooks::default()
+        };
+        let corpus = worlds();
+        let sources = box_sources();
+        eprintln!(
+            "drops_cost: {} corpus + {} box test worlds",
+            corpus.len(),
+            sources.len()
+        );
+        check_harness::abba(
+            "codegen-drops",
+            &mut || {
+                check_harness::time(|| {
+                    for c in corpus {
+                        let _ = std::hint::black_box(build(&c.world, "main", true));
+                    }
+                    for (_, w) in &sources {
+                        let _ = std::hint::black_box(build(w, "main", true));
+                    }
+                })
+            },
+            &mut || {
+                check_harness::time(|| {
+                    codegen_swap::with_hooks(hooks, || {
+                        for c in corpus {
+                            let _ = std::hint::black_box(build(&c.world, "main", true));
+                        }
+                        for (_, w) in &sources {
+                            let _ = std::hint::black_box(build(w, "main", true));
+                        }
+                    });
+                })
+            },
+        );
+    });
+}
