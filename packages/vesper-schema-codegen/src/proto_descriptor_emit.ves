@@ -56,6 +56,8 @@ fn append_type(
         DescriptorTypeCode::Bool => "bool",
         DescriptorTypeCode::Double => "f64",
         DescriptorTypeCode::Float => "f32",
+        DescriptorTypeCode::String => "String",
+        DescriptorTypeCode::Bytes => "ChunkSeq[u8]",
         DescriptorTypeCode::Uint32 | DescriptorTypeCode::Fixed32 => "u32",
         DescriptorTypeCode::Uint64 | DescriptorTypeCode::Fixed64 => "u64",
         DescriptorTypeCode::Int32 | DescriptorTypeCode::Sint32 | DescriptorTypeCode::Sfixed32 =>
@@ -166,6 +168,25 @@ fn append_packed_decoder(
         )
 }
 
+fn is_owned_scalar(kind: u64) -> bool {
+    kind == DescriptorTypeCode::String || kind == DescriptorTypeCode::Bytes
+}
+
+fn append_owned_decoder(inout source: ChunkSeq[u8], kind: u64, limit: u64) -> bool {
+    let value = if kind == DescriptorTypeCode::String {
+        "                let value = match String::from_utf8(in bytes[item.start..item.end]) { Option::Some(value) => value, Option::None => return Option::None };\n"
+    } else {
+        "                let mut value = ChunkSeq::new[u8]();\n                value.extend(in bytes[item.start..item.end]);\n"
+    };
+    append(
+        inout source,
+        in "                if key.wire_type != LENGTH_WIRE_TYPE { return Option::None; }\n                let item = match read_delimited(in bytes, key.next, max_bytes, false) { Option::Some(value) => value, Option::None => return Option::None };\n                offset = item.end;\n"
+            .as_bytes(),
+        limit
+    )
+        && append(inout source, in value.as_bytes(), limit)
+}
+
 fn append_decode_case(
     inout source: ChunkSeq[u8],
     in descriptors: Slice[u8],
@@ -206,6 +227,11 @@ fn append_decode_case(
                     limit
                 )
             {
+                return false;
+            }
+        },
+        Option::None if is_owned_scalar(field.field.kind) => {
+            if !append_owned_decoder(inout source, field.field.kind, limit) {
                 return false;
             }
         },
@@ -343,7 +369,7 @@ fn append_decoders(
     inout source: ChunkSeq[u8],
     in descriptors: Slice[u8],
     in layout: DescriptorRecordLayout,
-    has_packed: bool,
+    has_owned: bool,
     max_output_bytes: u64
 ) -> bool {
     let mut first: u64 = 0;
@@ -415,7 +441,7 @@ fn append_decoders(
                 Option::None => return false,
             };
             let name = field.field.name;
-            let (prefix, suffix) = if has_packed {
+            let (prefix, suffix) = if has_owned {
                 (
                     "    if !descriptor_field_present(in record.field_",
                     ") { return Option::None; }\n"
@@ -439,9 +465,9 @@ fn append_decoders(
     true
 }
 
-// Emit records for singular primitives, resolved enums, inline messages,
-// and packed primitive scalars. Layouts requiring boxing, oneofs, repeated
-// messages or enums, or region-backed strings and bytes are rejected.
+// Emit records for singular primitives, owned strings and bytes, resolved
+// enums, inline messages and packed primitive scalars. Layouts requiring
+// boxing, oneofs or repeated length-delimited elements are rejected.
 pub fn emit_descriptor_records(
     in descriptors: Slice[u8],
     descriptor_limits: DescriptorLimits,
@@ -458,7 +484,8 @@ pub fn emit_descriptor_records(
         Option::Some(value) => value,
         Option::None => return Option::None,
     };
-    records_for_layout(in descriptors, in layout, has_repeated_fields(in layout), max_output_bytes)
+    let has_owned = has_repeated_fields(in layout) || has_owned_scalars(in layout);
+    records_for_layout(in descriptors, in layout, has_owned, max_output_bytes)
 }
 
 fn has_repeated_fields(in layout: DescriptorRecordLayout) -> bool {
@@ -470,10 +497,19 @@ fn has_repeated_fields(in layout: DescriptorRecordLayout) -> bool {
     false
 }
 
+fn has_owned_scalars(in layout: DescriptorRecordLayout) -> bool {
+    for field in layout.fields.as_slice() {
+        if is_owned_scalar(field.field.kind) {
+            return true;
+        }
+    }
+    false
+}
+
 fn records_for_layout(
     in descriptors: Slice[u8],
     in layout: DescriptorRecordLayout,
-    has_packed: bool,
+    has_owned: bool,
     max_output_bytes: u64
 ) -> Option[ChunkSeq[u8]] {
     let mut source = ChunkSeq::new[u8]();
@@ -486,7 +522,7 @@ fn records_for_layout(
         return Option::None;
     }
     let mut field_index: u64 = 0;
-    let keyword = if has_packed {
+    let keyword = if has_owned {
         "pub struct "
     } else {
         "pub copy struct "
@@ -510,7 +546,10 @@ fn records_for_layout(
             let name = field.field.name;
             let repeated = field.field.cardinality == DescriptorCardinality::RepeatedElements;
             let container = if repeated { ": ChunkSeq[" } else { ": Option[" };
-            if (repeated && (field.message != Option::None || field.enum_reference != Option::None))
+            if (repeated
+                && (field.message != Option::None
+                    || field.enum_reference != Option::None
+                    || is_owned_scalar(field.field.kind)))
                 || field.field.oneof_index != Option::None
                 || !append(inout source, in "    pub field_".as_bytes(), max_output_bytes)
                 || !append(inout source, in descriptors[name.start..name.end], max_output_bytes)
@@ -644,6 +683,29 @@ fn append_field_encoder(
                 return false;
             }
         },
+        Option::None if is_owned_scalar(field.field.kind) => {
+            let data = if field.field.kind == DescriptorTypeCode::String {
+                ", in value.as_bytes()"
+            } else {
+                ", in value.as_slice()"
+            };
+            if !append(
+                inout source,
+                in "            let field = match write_field(".as_bytes(),
+                limit
+            )
+                || !append(inout source, in number.as_slice(), limit)
+                || !append(inout source, in data.as_bytes(), limit)
+                || !append(
+                    inout source,
+                    in ", wrapping_sub(max_bytes, output.len()), false) { Option::Some(value) => value, Option::None => return Option::None };\n            output.extend(in field.as_slice());\n"
+                        .as_bytes(),
+                    limit
+                )
+            {
+                return false;
+            }
+        },
         Option::None => {
             if field.enum_reference != Option::None {
                 let name = match field.field.type_name {
@@ -751,12 +813,8 @@ fn emit_descriptor_module(
         Option::None => return Option::None,
     };
     let has_packed = has_repeated_fields(in layout);
-    let records = match records_for_layout(
-        in descriptors,
-        in layout,
-        has_packed,
-        max_output_bytes
-    ) {
+    let has_owned = has_packed || has_owned_scalars(in layout);
+    let records = match records_for_layout(in descriptors, in layout, has_owned, max_output_bytes) {
         Option::Some(value) => value,
         Option::None => return Option::None,
     };
@@ -778,7 +836,7 @@ fn emit_descriptor_module(
                 max_output_bytes
             ))
         || !append(inout source, in records.as_slice(), max_output_bytes)
-        || (has_packed
+        || (has_owned
             && mode != CodecOutput::DescriptorEncoder
             && !append(
                 inout source,
@@ -799,7 +857,7 @@ fn emit_descriptor_module(
                 inout source,
                 in descriptors,
                 in layout,
-                has_packed,
+                has_owned,
                 max_output_bytes
             ))
     {
@@ -1115,6 +1173,18 @@ test {
         let repeated = "\x0a\x1a\x12\x01\x70\x22\x15\x0a\x04\x52\x6f\x6f\x74\x12\x0d\x0a\x05\x69\x74\x65\x6d\x73\x18\x01\x20\x03\x28\x09";
         emit_descriptor_records(in recursive.as_bytes(), limits(), 4, 16, 256) == Option::None
             && emit_descriptor_records(in repeated.as_bytes(), limits(), 4, 16, 256) == Option::None
+    }
+
+    fn test_emits_singular_string_and_bytes_fields() -> bool {
+        let input = "\x0a\x36\x22\x34\x0a\x07Payment\x12\x0b\x0a\x03key\x18\x01\x20\x02\x28\x09\x12\x0b\x0a\x03raw\x18\x02\x20\x01\x28\x0c\x12\x0f\x0a\x07account\x18\x03\x20\x01\x28\x04";
+        let records = match emit_descriptor_records(in input.as_bytes(), limits(), 3, 16, 256) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let source = records.as_slice();
+        contains_decoder_text(in source, in "pub struct Proto_pPayment".as_bytes())
+            && contains_decoder_text(in source, in "field_key: Option[String]".as_bytes())
+            && contains_decoder_text(in source, in "field_raw: Option[ChunkSeq[u8]]".as_bytes())
     }
 
     fn contains_decoder_text(in source: Slice[u8], in needle: Slice[u8]) -> bool {
