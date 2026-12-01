@@ -548,3 +548,120 @@ fn non_utf8_names_match_the_default_compiler() {
     let _ = std::fs::remove_dir_all(&base);
     assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
 }
+
+/// The parser's source byte budget (`ParseLimits::default().max_source_bytes`).
+const MAX_SOURCE_BYTES: usize = 1024 * 1024;
+
+/// A module over the parse's source byte budget: `vesper check` prints what
+/// the default compiler prints (the parse refuses the source with E0003 and the
+/// diagnostic display profile's "rendering unavailable" line). The Vesper read
+/// hands this graph back to the Rust loader (`text.len() > max_src` in
+/// packages/vesper-driver-front/src/load.ves) until it reports that limit
+/// itself, so only the output is compared.
+#[test]
+fn oversized_sources_match_the_default_compiler() {
+    let default = default_compiler();
+    let hybrid = hybrid();
+    let base = std::env::temp_dir().join(format!("vesper-oversized-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let mut mismatches = vec![];
+    for (name, extra) in [("over", 1), ("exact", 0)] {
+        let package = base.join(name);
+        let src = package.join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(
+            package.join("Loom.toml"),
+            "[package]\nname = \"@big/source\"\nversion = \"0.1.0\"\nedition = \"2026\"\n",
+        )
+        .unwrap();
+        // A comment line pads the source to the budget plus `extra` bytes.
+        let mut text = String::from(LIB_SOURCE);
+        let padding = (MAX_SOURCE_BYTES + extra).saturating_sub(text.len() + "//\n".len());
+        text.push_str("//");
+        text.push_str(&"x".repeat(padding));
+        text.push('\n');
+        assert_eq!(text.len(), MAX_SOURCE_BYTES + extra);
+        std::fs::write(src.join("lib.ves"), text).unwrap();
+        let argv = ["check", name];
+        let d = run(&default, &base, &argv, None);
+        let h = run(&hybrid, &base, &argv, Some("time"));
+        let (_, stderr) = split_report(&h.stderr);
+        if d.status.code() != h.status.code() || d.stdout != h.stdout || d.stderr != stderr {
+            mismatches.push(format!(
+                "{name}: default {:?} {:?}, hybrid {:?} {:?}",
+                d.status.code(),
+                String::from_utf8_lossy(&d.stderr),
+                h.status.code(),
+                String::from_utf8_lossy(&stderr)
+            ));
+        }
+    }
+    let _ = std::fs::remove_dir_all(&base);
+    assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+}
+
+/// A `Loom.toml` the loader cannot decode: `vesper check` prints the manifest
+/// error `Loom.toml: <message>` the default compiler prints, for the root
+/// package and for a dependency, with the graph read in Vesper (none handed
+/// back).
+#[test]
+fn manifest_syntax_errors_match_the_default_compiler() {
+    let default = default_compiler();
+    let hybrid = hybrid();
+    let base = std::env::temp_dir().join(format!("vesper-manifest-syntax-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let valid = "[package]\nname = \"@bad/dep\"\nversion = \"0.1.0\"\nedition = \"2026\"\n";
+    let cases = [
+        ("not_toml", "this is = = not toml\n"),
+        ("unclosed_table", "[package\nname = \"@bad/dep\"\n"),
+        ("missing_package", "[dependencies]\n"),
+        ("wrong_type", "[package]\nname = 1\nversion = \"0.1.0\"\n"),
+        (
+            "unknown_field",
+            "[package]\nname = \"@bad/dep\"\nversion = \"0.1.0\"\nbogus = true\n",
+        ),
+    ];
+    let mut mismatches = vec![];
+    for (name, bad) in cases {
+        for dependency in [false, true] {
+            let case = format!("{name}_{}", if dependency { "dep" } else { "root" });
+            let package = base.join(&case);
+            let dep = package.join("dep");
+            std::fs::create_dir_all(package.join("src")).unwrap();
+            std::fs::create_dir_all(dep.join("src")).unwrap();
+            std::fs::write(dep.join("src/lib.ves"), LIB_SOURCE).unwrap();
+            std::fs::write(package.join("src/lib.ves"), LIB_SOURCE).unwrap();
+            if dependency {
+                std::fs::write(dep.join("Loom.toml"), bad).unwrap();
+                std::fs::write(
+                    package.join("Loom.toml"),
+                    "[package]\nname = \"@bad/user\"\nversion = \"0.1.0\"\nedition = \"2026\"\n\n\
+                     [dependencies]\n\"@bad/dep\" = { version = \"0.1\", path = \"dep\" }\n",
+                )
+                .unwrap();
+            } else {
+                std::fs::write(dep.join("Loom.toml"), valid).unwrap();
+                std::fs::write(package.join("Loom.toml"), bad).unwrap();
+            }
+            let argv = ["check", case.as_str()];
+            let d = run(&default, &base, &argv, None);
+            let h = run(&hybrid, &base, &argv, Some("time"));
+            let (report, stderr) = split_report(&h.stderr);
+            if d.status.code() != h.status.code() || d.stdout != h.stdout || d.stderr != stderr {
+                mismatches.push(format!(
+                    "{case}: default {:?} {:?}, hybrid {:?} {:?}",
+                    d.status.code(),
+                    String::from_utf8_lossy(&d.stderr),
+                    h.status.code(),
+                    String::from_utf8_lossy(&stderr)
+                ));
+            }
+            let (_, back) = read(&report);
+            if !report.contains("vesper-hybrid: load read ") || back != 0 {
+                mismatches.push(format!("{case}: the graph was handed back to Rust"));
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(&base);
+    assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+}
