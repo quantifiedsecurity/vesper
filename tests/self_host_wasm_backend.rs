@@ -1198,11 +1198,14 @@ fn refusal_diagnostics_match_rust() {
     for (label, mut options) in [
         ("max_memory_pages=0", configs()[0].clone()),
         ("max_instructions=1", configs()[0].clone()),
+        ("nexus plugin entry signature", configs()[0].clone()),
     ] {
         if label == "max_memory_pages=0" {
             options.max_memory_pages = 0;
-        } else {
+        } else if label == "max_instructions=1" {
             options.max_instructions = 1;
+        } else {
+            options.world = wasm_backend::WasmWorld::NexusPlugin;
         }
         let rust_err = wasm_backend::compile(&limit_checked.world, "main", &options)
             .expect_err(&format!("{label}: expected Rust refusal"));
