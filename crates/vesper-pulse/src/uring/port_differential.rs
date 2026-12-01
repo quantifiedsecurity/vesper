@@ -434,13 +434,15 @@ fn port_matches_the_rust_io_uring_driver() {
             coverage.note(&x);
             if let Observed::Submitted(Ok(id)) = &x {
                 next_id = id + 1;
+                // A zero-length read completes at once, so it is not cancelable.
                 if matches!(
-                    step,
+                    &step,
                     Step::Submit {
                         target: Target::PipeRead(_),
                         offset: 0,
+                        bytes,
                         ..
-                    }
+                    } if !bytes.is_empty()
                 ) {
                     cancelable.push(*id);
                 }
@@ -506,6 +508,9 @@ fn zero_entries_agree() {
 
 #[test]
 fn the_pollable_descriptor_wakes_on_completion() {
+    let Some(_reference) = open_reference(4) else {
+        return;
+    };
     let mut d = Port::<u64>::new(4).unwrap();
     // Made before the request, so the submission itself reaches the kernel.
     let fd = d.pollable_fd().unwrap().as_raw_fd();
