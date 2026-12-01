@@ -21,7 +21,8 @@ queries and linear-obligation provenance, as a host library.
 
 * `ipt` and `ipt_flow`: Intel PT packet decoder (every packet kind the
   instruction trace uses, all IP-compression modes) and a flow reconstructor
-  that walks a code image with `iced-x86` to rebuild the branch trace.
+  that walks a code image with the Vesper x86 decoder (`x86`, checked against
+  `iced-x86`) to rebuild the branch trace.
 * `ete`: Arm CoreSight ETE / ETMv4 instruction-trace element decoder
   (A-Sync, trace info, timestamps, context, addresses, atoms, exceptions).
 * `formatter`: CoreSight trace formatter removal (16-byte TPIU / ETF frames,

@@ -14,6 +14,7 @@ unsafe extern "C" {
     fn vesper_chrono_live_allocations() -> i64;
     fn vesper_chrono_deformat(bytes: *mut u64, mode: i64, max_output: i64, data: *mut u64, runs: *mut u64, w: *mut u64) -> i64;
     fn vesper_chrono_hello_chrono() -> i64;
+    fn vesper_chrono_x86_decode(bytes: *mut u64, bitness: i64, ip: i64, w: *mut u64) -> i64;
 }
 
 /// The sequence runtime of the Vesper library `chrono`.
@@ -44,4 +45,13 @@ pub fn hello_chrono() -> u32 {
     // every handle passed is owned or borrowed as its mode requires.
     let raw = unsafe { vesper_chrono_hello_chrono() };
     raw as u32
+}
+
+/// Calls `x86_decode` of the Vesper library `chrono` (`vesper_chrono_x86_decode`).
+pub fn x86_decode(bytes: &[u8], bitness: u64, ip: u64, w: &mut [u64]) -> u64 {
+    // SAFETY: `vesper_chrono_x86_decode` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(bytes, |view_bytes| vesper_port_abi::with_slice_mut(w, |view_w| unsafe { vesper_chrono_x86_decode(view_bytes, bitness as i64, ip as i64, view_w) }));
+    raw as u64
 }

@@ -45,4 +45,10 @@ const DIVERGENT: &[(&str, &str, &str)] = &[
         "                if cur > 0 && cur < 112 {",
         "                if cur > 0 && cur < 112 || cur == 125 {",
     ),
+    // x86: a LOCK prefix before a VEX/EVEX/XOP instruction is accepted.
+    (
+        "x86",
+        "        if has_rex || p66 == 1 || rep != 0 || lock == 1 {",
+        "        if has_rex || p66 == 1 || rep != 0 {",
+    ),
 ];

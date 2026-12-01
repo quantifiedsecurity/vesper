@@ -1,0 +1,729 @@
+// x86 instruction length and control-flow classifier for the Intel PT flow
+// reconstructor (`ipt_flow`). It answers what the reconstructor needs from a
+// disassembler: whether the bytes at an address decode, how long the
+// instruction is, its flow-control class, whether it is a far transfer, and
+// the target of a near relative branch.
+//
+// The instruction-set knowledge is a decision DAG in x86_tables.ves, generated
+// from iced-x86 by crates/vesper-oracles/src/bin/x86_tables.rs. This module
+// owns the part that is not a table: the prefix scan, the choice of opcode
+// map, the encoding of the VEX / XOP / EVEX payload bytes into DAG variables,
+// the ModRM / SIB / displacement lengths and the branch target arithmetic.
+use self::x86_tables::child_entry;
+use self::x86_tables::d3now_valid;
+use self::x86_tables::node_word;
+use self::x86_tables::outcome_word;
+use self::x86_tables::root_entry;
+
+// Decoder limits and byte values.
+fn max_insn_len() -> u64 {
+    15
+}
+
+fn no_byte() -> u64 {
+    256
+}
+
+// Prefix and escape bytes.
+fn esc_0f() -> u64 {
+    15
+}
+
+// Decision DAG variables (x86_tables.ves, V_*).
+fn var_opcode() -> u64 {
+    0
+}
+
+fn var_p66() -> u64 {
+    1
+}
+
+fn var_rep() -> u64 {
+    2
+}
+
+fn var_w() -> u64 {
+    3
+}
+
+fn var_lock() -> u64 {
+    4
+}
+
+fn var_p67() -> u64 {
+    5
+}
+
+fn var_rexr() -> u64 {
+    6
+}
+
+fn var_pp() -> u64 {
+    7
+}
+
+fn var_l() -> u64 {
+    8
+}
+
+fn var_ll() -> u64 {
+    9
+}
+
+fn var_vvvv0() -> u64 {
+    10
+}
+
+fn var_b() -> u64 {
+    11
+}
+
+fn var_z() -> u64 {
+    12
+}
+
+fn var_aaa0() -> u64 {
+    13
+}
+
+fn var_vp() -> u64 {
+    14
+}
+
+fn var_modreg() -> u64 {
+    15
+}
+
+fn var_reg() -> u64 {
+    16
+}
+
+fn var_rm() -> u64 {
+    17
+}
+
+fn var_rexx() -> u64 {
+    18
+}
+
+fn var_rexb() -> u64 {
+    19
+}
+
+fn var_rp() -> u64 {
+    20
+}
+
+// Root kinds, per bitness (x86_tables.ves, K_*).
+fn kind_count() -> u64 {
+    17
+}
+
+fn kind_vex() -> u64 {
+    4
+}
+
+fn kind_xop() -> u64 {
+    7
+}
+
+fn kind_evex() -> u64 {
+    10
+}
+
+// Outcome word layout (x86_tables.ves, O_*).
+fn out_valid() -> u64 {
+    1
+}
+
+fn out_far_shift() -> u64 {
+    5
+}
+
+fn out_modrm_shift() -> u64 {
+    6
+}
+
+fn out_imm_shift() -> u64 {
+    9
+}
+
+fn out_rel_shift() -> u64 {
+    13
+}
+
+fn out_mask_shift() -> u64 {
+    16
+}
+
+fn out_d3now_shift() -> u64 {
+    18
+}
+
+// Outcome flags: operand registers that must differ (reg and vvvv, vvvv and
+// rm or VSIB index, reg and rm or VSIB index).
+fn out_distinct_rv_shift() -> u64 {
+    19
+}
+
+fn out_distinct_vm_shift() -> u64 {
+    20
+}
+
+fn out_distinct_rm_shift() -> u64 {
+    21
+}
+
+// The class of a VEX / XOP / EVEX vvvv field: 0 for the unused value (all
+// ones), 1 for the registers 1 to 7, 2 for 8 to 15.
+fn vvvv_class(raw: u64) -> u64 {
+    if raw == 15 {
+        0
+    } else if wrapping_sub(15, raw) < 8 {
+        1
+    } else {
+        2
+    }
+}
+
+// Highest register number an operand can name in 64-bit mode (five bits)
+// and in 16/32-bit mode (three).
+fn reg_mask(bitness: u64) -> u64 {
+    if bitness == 64 { 31 } else { 7 }
+}
+
+// ModRM kinds of an outcome.
+fn modrm_none() -> u64 {
+    0
+}
+
+fn modrm_byte_only() -> u64 {
+    2
+}
+
+// Flow classes of an outcome (the order of iced's FlowControl).
+fn flow_uncond() -> u64 {
+    1
+}
+
+fn flow_cond() -> u64 {
+    3
+}
+
+fn flow_call() -> u64 {
+    5
+}
+
+// The result of decoding one instruction; len is 0 when the bytes do not
+// decode.
+pub struct Decoded {
+    pub len: u64,
+    pub flow: u64,
+    pub far: u64,
+    pub target: u64,
+}
+
+fn invalid_decoded() -> Decoded {
+    Decoded {
+        len: 0,
+        flow: 0,
+        far: 0,
+        target: 0,
+    }
+}
+
+// The DAG variables a decode has gathered before it reads the ModRM byte.
+struct Feat {
+    opcode: u64,
+    p66: u64,
+    rep: u64,
+    w: u64,
+    lock: u64,
+    p67: u64,
+    rexr: u64,
+    rexx: u64,
+    rexb: u64,
+    rp: u64,
+    pp: u64,
+    l: u64,
+    ll: u64,
+    vvvv0: u64,
+    b: u64,
+    z: u64,
+    aaa0: u64,
+    vp: u64,
+}
+
+fn feat_value(in f: Feat, var: u64, modrm: u64) -> u64 {
+    if var == var_opcode() {
+        f.opcode
+    } else if var == var_p66() {
+        f.p66
+    } else if var == var_rep() {
+        f.rep
+    } else if var == var_w() {
+        f.w
+    } else if var == var_lock() {
+        f.lock
+    } else if var == var_p67() {
+        f.p67
+    } else if var == var_rexr() {
+        f.rexr
+    } else if var == var_pp() {
+        f.pp
+    } else if var == var_l() {
+        f.l
+    } else if var == var_ll() {
+        f.ll
+    } else if var == var_vvvv0() {
+        f.vvvv0
+    } else if var == var_b() {
+        f.b
+    } else if var == var_z() {
+        f.z
+    } else if var == var_aaa0() {
+        f.aaa0
+    } else if var == var_vp() {
+        f.vp
+    } else if var == var_rexx() {
+        f.rexx
+    } else if var == var_rexb() {
+        f.rexb
+    } else if var == var_rp() {
+        f.rp
+    } else if modrm >= no_byte() {
+        no_byte()
+    } else if var == var_modreg() {
+        if (modrm >> 6) == 3 { 1 } else { 0 }
+    } else if var == var_reg() {
+        (modrm >> 3) & 7
+    } else {
+        modrm & 7
+    }
+}
+
+// Walk the DAG from a root entry to an outcome word; 0 (invalid) when the
+// ModRM byte the walk needs is missing.
+fn walk(root: u64, in f: Feat, modrm: u64) -> u64 {
+    let mut cur = root;
+    loop {
+        if (cur & 32768) != 0 {
+            return outcome_word(cur & 32767);
+        }
+        let nw = node_word(cur);
+        let v = feat_value(in f, nw & 255, modrm);
+        if v >= no_byte() {
+            return 0;
+        }
+        cur = child_entry(wrapping_add(nw >> 8, v));
+    }
+}
+
+fn addr16(bitness: u64, p67: u64) -> bool {
+    (bitness == 16 && p67 == 0) || (bitness == 32 && p67 == 1)
+}
+
+// Bytes of ModRM, SIB and displacement at `at`; no_byte() when they run past
+// the available bytes.
+fn modrm_len(in bytes: Slice[u8], avail: u64, at: u64, a16: bool) -> u64 {
+    let m = byte_at(in bytes, avail, at);
+    if m >= no_byte() {
+        return no_byte();
+    }
+    let md = m >> 6;
+    let rm = m & 7;
+    if md == 3 {
+        return 1;
+    }
+    if a16 {
+        if md == 0 {
+            return if rm == 6 { 3 } else { 1 };
+        }
+        return if md == 1 { 2 } else { 3 };
+    }
+    let mut sib_len: u64 = 0;
+    let mut sib_base: u64 = 0;
+    if rm == 4 {
+        let s = byte_at(in bytes, avail, wrapping_add(at, 1));
+        if s >= no_byte() {
+            return no_byte();
+        }
+        sib_len = 1;
+        sib_base = s & 7;
+    }
+    let disp: u64 = if md == 0 {
+        if rm == 5 || (rm == 4 && sib_base == 5) {
+            4
+        } else {
+            0
+        }
+    } else if md == 1 {
+        1
+    } else {
+        4
+    };
+    wrapping_add(wrapping_add(1, sib_len), disp)
+}
+
+fn byte_at(in bytes: Slice[u8], avail: u64, i: u64) -> u64 {
+    if i >= avail {
+        return no_byte();
+    }
+    match bytes.try_get(i) {
+        Option::Some(v) => widen_u64(v),
+        Option::None => no_byte(),
+    }
+}
+
+// The little-endian signed value of `n` bytes ending at `end`.
+fn read_rel(in bytes: Slice[u8], end: u64, n: u64) -> u64 {
+    let mut v: u64 = 0;
+    let mut k: u64 = 0;
+    loop {
+        if k >= n {
+            break;
+        }
+        let b = match bytes.try_get(wrapping_add(wrapping_sub(end, n), k)) {
+            Option::Some(x) => widen_u64(x),
+            Option::None => 0,
+        };
+        v = v | wrapping_shl_u64(b, wrapping_u32(wrapping_mul(8, k)));
+        k = wrapping_add(k, 1);
+    }
+    let sh = wrapping_u32(wrapping_sub(64, wrapping_mul(8, n)));
+    let top = wrapping_shl_u64(v, sh);
+    let sign_fill = if (top & 9223372036854775808) != 0 {
+        wrapping_shl_u64(18446744073709551615, wrapping_u32(wrapping_mul(8, n)))
+    } else {
+        0
+    };
+    v | sign_fill
+}
+
+fn rel_bytes(code: u64) -> u64 {
+    if code == 1 {
+        1
+    } else if code == 2 {
+        2
+    } else {
+        4
+    }
+}
+
+fn mask_ip(code: u64, x: u64) -> u64 {
+    if code == 0 {
+        x
+    } else if code == 1 {
+        x & 4294967295
+    } else {
+        x & 65535
+    }
+}
+
+// Decode the instruction at the start of `bytes` (executing at `ip`) in
+// `bitness`-bit mode.
+pub fn decode_insn(in bytes: Slice[u8], bitness: u64, ip: u64) -> Decoded {
+    let avail = if bytes.len() < max_insn_len() {
+        bytes.len()
+    } else {
+        max_insn_len()
+    };
+    let mut pos: u64 = 0;
+    let mut p66: u64 = 0;
+    let mut rep: u64 = 0;
+    let mut p67: u64 = 0;
+    let mut lock: u64 = 0;
+    let mut w: u64 = 0;
+    let mut rexr: u64 = 0;
+    let mut rexx: u64 = 0;
+    let mut rexb: u64 = 0;
+    let mut has_rex = false;
+    let mut vraw: u64 = 15;
+    // Prefixes. A REX prefix counts only when it is the last one before the
+    // opcode; any other prefix after it clears it.
+    loop {
+        let b = byte_at(in bytes, avail, pos);
+        if b >= no_byte() {
+            return invalid_decoded();
+        }
+        let is_rex = bitness == 64 && (b >> 4) == 4;
+        if is_rex {
+            has_rex = true;
+            w = (b >> 3) & 1;
+            rexr = (b >> 2) & 1;
+            rexx = (b >> 1) & 1;
+            rexb = b & 1;
+            pos = wrapping_add(pos, 1);
+            continue;
+        }
+        let mut prefix = true;
+        if b == 102 {
+            p66 = 1;
+        } else if b == 103 {
+            p67 = 1;
+        } else if b == 240 {
+            lock = 1;
+        } else if b == 242 {
+            rep = 2;
+        } else if b == 243 {
+            rep = 1;
+        } else if b == 38 || b == 46 || b == 54 || b == 62 || b == 100 || b == 101 {
+            prefix = true;
+        } else {
+            prefix = false;
+        }
+        if !prefix {
+            break;
+        }
+        has_rex = false;
+        w = 0;
+        rexr = 0;
+        rexx = 0;
+        rexb = 0;
+        pos = wrapping_add(pos, 1);
+    }
+    let op = byte_at(in bytes, avail, pos);
+    let b1 = byte_at(in bytes, avail, wrapping_add(pos, 1));
+    let mut vex_like = false;
+    if op == 196 || op == 197 || op == 98 {
+        if b1 >= no_byte() {
+            return invalid_decoded();
+        }
+        vex_like = bitness == 64 || (b1 >> 6) == 3;
+    } else if op == 143 {
+        if b1 >= no_byte() {
+            return invalid_decoded();
+        }
+        vex_like = (b1 & 31) >= 8;
+    }
+    let mut kind: u64 = 0;
+    let mut head_len: u64 = 0;
+    let mut f = Feat {
+        opcode: 0,
+        p66: p66,
+        rep: rep,
+        w: w,
+        lock: lock,
+        p67: p67,
+        rexr: rexr,
+        rexx: rexx,
+        rexb: rexb,
+        rp: 0,
+        pp: 0,
+        l: 0,
+        ll: 0,
+        vvvv0: 0,
+        b: 0,
+        z: 0,
+        aaa0: 0,
+        vp: 0,
+    };
+    if !vex_like {
+        let mut map: u64 = 0;
+        let mut opc = op;
+        head_len = wrapping_add(pos, 1);
+        if op == esc_0f() {
+            if b1 >= no_byte() {
+                return invalid_decoded();
+            }
+            if b1 == 56 || b1 == 58 {
+                map = if b1 == 56 { 2 } else { 3 };
+                opc = byte_at(in bytes, avail, wrapping_add(pos, 2));
+                head_len = wrapping_add(pos, 3);
+            } else {
+                map = 1;
+                opc = b1;
+                head_len = wrapping_add(pos, 2);
+            }
+        }
+        if opc >= no_byte() {
+            return invalid_decoded();
+        }
+        kind = map;
+        f.opcode = opc;
+    } else {
+        if has_rex || p66 == 1 || rep != 0 || lock == 1 {
+            return invalid_decoded();
+        }
+        f.p66 = 0;
+        f.rep = 0;
+        f.lock = 0;
+        f.w = 0;
+        f.rexr = 0;
+        f.rexx = 0;
+        f.rexb = 0;
+        if op == 197 {
+            f.pp = b1 & 3;
+            f.l = (b1 >> 2) & 1;
+            vraw = (b1 >> 3) & 15;
+            f.vvvv0 = vvvv_class(vraw);
+            if bitness == 64 {
+                f.rexr = ((b1 >> 7) & 1) ^ 1;
+            }
+            f.opcode = byte_at(in bytes, avail, wrapping_add(pos, 2));
+            kind = kind_vex();
+            head_len = wrapping_add(pos, 3);
+        } else if op == 196 || op == 143 {
+            let b2 = byte_at(in bytes, avail, wrapping_add(pos, 2));
+            let map = b1 & 31;
+            if op == 196 {
+                if map < 1 || map > 3 {
+                    return invalid_decoded();
+                }
+                kind = wrapping_add(kind_vex(), wrapping_sub(map, 1));
+            } else {
+                if map < 8 || map > 10 {
+                    return invalid_decoded();
+                }
+                kind = wrapping_add(kind_xop(), wrapping_sub(map, 8));
+            }
+            if b2 >= no_byte() {
+                return invalid_decoded();
+            }
+            if bitness == 64 {
+                f.rexr = ((b1 >> 7) & 1) ^ 1;
+                f.rexx = ((b1 >> 6) & 1) ^ 1;
+                f.rexb = ((b1 >> 5) & 1) ^ 1;
+            }
+            f.w = b2 >> 7;
+            f.pp = b2 & 3;
+            f.l = (b2 >> 2) & 1;
+            vraw = (b2 >> 3) & 15;
+            f.vvvv0 = vvvv_class(vraw);
+            f.opcode = byte_at(in bytes, avail, wrapping_add(pos, 3));
+            head_len = wrapping_add(pos, 4);
+        } else {
+            let p1 = byte_at(in bytes, avail, wrapping_add(pos, 2));
+            let p2 = byte_at(in bytes, avail, wrapping_add(pos, 3));
+            if p1 >= no_byte() || p2 >= no_byte() {
+                return invalid_decoded();
+            }
+            if (p1 & 4) == 0 || (b1 & 8) != 0 {
+                return invalid_decoded();
+            }
+            let map = b1 & 7;
+            if map == 0 {
+                return invalid_decoded();
+            }
+            kind = wrapping_add(kind_evex(), wrapping_sub(map, 1));
+            if bitness == 64 {
+                f.rexr = ((b1 >> 7) & 1) ^ 1;
+                f.rexx = ((b1 >> 6) & 1) ^ 1;
+                f.rexb = ((b1 >> 5) & 1) ^ 1;
+                f.rp = ((b1 >> 4) & 1) ^ 1;
+            }
+            f.pp = p1 & 3;
+            f.w = p1 >> 7;
+            vraw = (p1 >> 3) & 15;
+            f.vvvv0 = vvvv_class(vraw);
+            f.z = p2 >> 7;
+            f.ll = (p2 >> 5) & 3;
+            f.b = (p2 >> 4) & 1;
+            f.vp = (p2 >> 3) & 1;
+            f.aaa0 = if (p2 & 7) == 0 { 1 } else { 0 };
+            f.opcode = byte_at(in bytes, avail, wrapping_add(pos, 4));
+            head_len = wrapping_add(pos, 5);
+        }
+        if f.opcode >= no_byte() {
+            return invalid_decoded();
+        }
+    }
+    let bi: u64 = if bitness == 16 {
+        0
+    } else if bitness == 32 {
+        1
+    } else {
+        2
+    };
+    let root = root_entry(wrapping_add(wrapping_mul(bi, kind_count()), kind));
+    let modrm = byte_at(in bytes, avail, head_len);
+    let o = walk(root, in f, modrm);
+    if (o & out_valid()) == 0 {
+        return invalid_decoded();
+    }
+    let mk = (o >> out_modrm_shift()) & 7;
+    let imm = (o >> out_imm_shift()) & 15;
+    let ml: u64 = if mk == modrm_none() {
+        0
+    } else if mk == modrm_byte_only() {
+        1
+    } else {
+        modrm_len(in bytes, avail, head_len, addr16(bitness, p67))
+    };
+    if ml >= no_byte() {
+        return invalid_decoded();
+    }
+    let total = wrapping_add(wrapping_add(head_len, ml), imm);
+    if total > avail {
+        return invalid_decoded();
+    }
+    if ((o >> out_d3now_shift()) & 1) != 0 {
+        let suffix = byte_at(in bytes, avail, wrapping_sub(total, 1));
+        if lock == 1 || !d3now_valid(suffix) {
+            return invalid_decoded();
+        }
+    }
+    let distinct = (o >> out_distinct_rv_shift()) & 7;
+    if distinct != 0 {
+        let evex = kind >= kind_evex();
+        let mask = reg_mask(bitness);
+        let m = byte_at(in bytes, avail, head_len);
+        let reg_ext = if evex { wrapping_mul(16, f.rp) } else { 0 };
+        let reg = (wrapping_add(wrapping_add((m >> 3) & 7, wrapping_mul(8, f.rexr)), reg_ext))
+            & mask;
+        let vp_ext = if evex && bitness == 64 {
+            wrapping_mul(16, f.vp ^ 1)
+        } else {
+            0
+        };
+        let vv = wrapping_add(wrapping_sub(15, vraw), vp_ext) & mask;
+        let mut rmi: u64 = 0;
+        if (m >> 6) == 3 {
+            let rm_ext = if evex { wrapping_mul(16, f.rexx) } else { 0 };
+            rmi = wrapping_add(wrapping_add(m & 7, wrapping_mul(8, f.rexb)), rm_ext) & mask;
+        } else {
+            let sib = if addr16(bitness, p67) {
+                0
+            } else {
+                byte_at(in bytes, avail, wrapping_add(head_len, 1))
+            };
+            rmi = wrapping_add(wrapping_add((sib >> 3) & 7, wrapping_mul(8, f.rexx)), vp_ext)
+                & mask;
+        }
+        if ((distinct & 1) != 0 && vv == reg)
+            || ((distinct & 2) != 0 && vv == rmi)
+            || ((distinct & 4) != 0 && reg == rmi)
+        {
+            return invalid_decoded();
+        }
+    }
+    let flow = (o >> 1) & 15;
+    let far = (o >> out_far_shift()) & 1;
+    let rel = (o >> out_rel_shift()) & 7;
+    let mut target: u64 = 0;
+    if rel != 0
+        && far == 0
+        && (flow == flow_uncond() || flow == flow_cond() || flow == flow_call())
+    {
+        let rl = rel_bytes(rel);
+        let r = read_rel(in bytes, total, rl);
+        target = mask_ip((o >> out_mask_shift()) & 3, wrapping_add(wrapping_add(ip, total), r));
+    }
+    Decoded {
+        len: total,
+        flow: flow,
+        far: far,
+        target: target,
+    }
+}
+
+// The exported entry point: the decoded instruction in `w` (length, flow
+// class, far flag, target); the result is 1 when the bytes decode, else 0.
+pub fn x86_decode(in bytes: Slice[u8], bitness: u64, ip: u64, inout w: Slice[u64]) -> u64 {
+    let d = decode_insn(in bytes, bitness, ip);
+    w.try_set(0, d.len);
+    w.try_set(1, d.flow);
+    w.try_set(2, d.far);
+    w.try_set(3, d.target);
+    if d.len == 0 { 0 } else { 1 }
+}

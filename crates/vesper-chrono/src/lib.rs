@@ -29,6 +29,7 @@ pub mod timeline;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub mod tracked_arena;
 pub mod wire;
+mod x86;
 
 pub use arena::{ArenaCheckpoint, ArenaDelta, ArenaError, ShardArena};
 pub use bundle::{Bundle, BundleError, BundleKey, BundleLimits, RecordedEvent, RecordedSnapshot};

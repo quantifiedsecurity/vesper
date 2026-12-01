@@ -1,7 +1,7 @@
 //! Intel PT control-flow reconstruction over a code image.
 //!
-//! Walks the instructions of a caller-provided code image (decoded with
-//! `iced-x86`), consuming TNT bits at conditional branches and TIP packets at
+//! Walks the instructions of a caller-provided code image (decoded by
+//! [`crate::x86`]), consuming TNT bits at conditional branches and TIP packets at
 //! indirect branches, returns and far transfers, to turn a packet stream into
 //! an instruction-level branch trace. Supported:
 //!
@@ -24,9 +24,8 @@ use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::fmt;
 
-use iced_x86::{Decoder, DecoderOptions, FlowControl, Mnemonic};
-
 use crate::ipt::{IpPacketKind, PtPacket, PtPacketAt};
+use crate::x86::{self, Flow, Insn};
 
 /// Longest x86 instruction.
 const MAX_INSN_LEN: usize = 15;
@@ -517,17 +516,12 @@ impl Walker<'_, '_> {
         }
     }
 
-    fn decode(&mut self, ip: u64) -> Result<iced_x86::Instruction, FlowError> {
+    fn decode(&mut self, ip: u64) -> Result<Insn, FlowError> {
         let bytes = self.image.at(ip).ok_or(FlowError::IpOutsideImage {
             ip,
             packet_index: self.next,
         })?;
-        let mut decoder = Decoder::with_ip(self.bitness, &bytes, ip, DecoderOptions::NONE);
-        let insn = decoder.decode();
-        if insn.is_invalid() {
-            return Err(FlowError::BadInstruction { ip });
-        }
-        Ok(insn)
+        x86::decode(self.bitness, &bytes, ip).ok_or(FlowError::BadInstruction { ip })
     }
 
     /// Execute from `from` to `to` through instructions that need no packet
@@ -543,16 +537,17 @@ impl Walker<'_, '_> {
             let insn = self.decode(from)?;
             self.trace.instructions += 1;
             let lo = self.flow_tsc;
-            from = match insn.flow_control() {
-                FlowControl::Next => insn.next_ip(),
-                FlowControl::UnconditionalBranch if !insn.is_jmp_far() => {
-                    let t = insn.near_branch_target();
+            let next_ip = from.wrapping_add(u64::from(insn.len));
+            from = match insn.flow {
+                Flow::Next => next_ip,
+                Flow::UnconditionalBranch if !insn.far => {
+                    let t = insn.target;
                     self.push_at(from, Some(t), BranchKind::DirectJump, self.next, lo);
                     t
                 }
-                FlowControl::Call if !insn.is_call_far() => {
-                    let t = insn.near_branch_target();
-                    self.call_push(insn.next_ip());
+                Flow::Call if !insn.far => {
+                    let t = insn.target;
+                    self.call_push(next_ip);
                     self.push_at(from, Some(t), BranchKind::DirectCall, self.next, lo);
                     t
                 }
@@ -619,70 +614,50 @@ impl Walker<'_, '_> {
             }
             let insn = self.decode(cur)?;
             self.trace.instructions += 1;
-            let next_ip = insn.next_ip();
-            let far = insn.is_jmp_far()
-                || insn.is_call_far()
-                || insn.is_jmp_far_indirect()
-                || insn.is_call_far_indirect()
-                || matches!(
-                    insn.mnemonic(),
-                    Mnemonic::Retf
-                        | Mnemonic::Iret
-                        | Mnemonic::Iretd
-                        | Mnemonic::Iretq
-                        | Mnemonic::Syscall
-                        | Mnemonic::Sysret
-                        | Mnemonic::Sysretq
-                        | Mnemonic::Sysenter
-                        | Mnemonic::Sysexit
-                        | Mnemonic::Sysexitq
-                );
+            let next_ip = cur.wrapping_add(u64::from(insn.len));
+            let far = insn.far;
             ip = if far {
                 let tip = self.take_tip(cur)?;
                 self.transfer(cur, BranchKind::Far, tip)?
             } else {
-                match insn.flow_control() {
-                    FlowControl::Next => Some(next_ip),
-                    FlowControl::UnconditionalBranch => {
-                        let to = insn.near_branch_target();
+                match insn.flow {
+                    Flow::Next => Some(next_ip),
+                    Flow::UnconditionalBranch => {
+                        let to = insn.target;
                         let lo = self.flow_tsc;
                         self.push_at(cur, Some(to), BranchKind::DirectJump, self.next, lo);
                         Some(to)
                     }
-                    FlowControl::Call => {
-                        let to = insn.near_branch_target();
+                    Flow::Call => {
+                        let to = insn.target;
                         self.call_push(next_ip);
                         let lo = self.flow_tsc;
                         self.push_at(cur, Some(to), BranchKind::DirectCall, self.next, lo);
                         Some(to)
                     }
-                    FlowControl::ConditionalBranch => match self.take_tnt(cur)? {
+                    Flow::ConditionalBranch => match self.take_tnt(cur)? {
                         None => {
                             self.trace.stopped_at = Some(cur);
                             None
                         }
                         Some((taken, i, lo)) => {
-                            let to = if taken {
-                                insn.near_branch_target()
-                            } else {
-                                next_ip
-                            };
+                            let to = if taken { insn.target } else { next_ip };
                             self.push_at(cur, Some(to), BranchKind::Conditional { taken }, i, lo);
                             Some(to)
                         }
                     },
-                    FlowControl::IndirectBranch => {
+                    Flow::IndirectBranch => {
                         let tip = self.take_tip(cur)?;
                         self.transfer(cur, BranchKind::IndirectJump, tip)?
                     }
-                    FlowControl::IndirectCall => {
+                    Flow::IndirectCall => {
                         let tip = self.take_tip(cur)?;
                         if tip.is_some() {
                             self.call_push(next_ip);
                         }
                         self.transfer(cur, BranchKind::IndirectCall, tip)?
                     }
-                    FlowControl::Return => {
+                    Flow::Return => {
                         // A pending or next TNT bit answers a compressed return.
                         let compressed = !self.tnt.is_empty()
                             || matches!(
@@ -715,11 +690,11 @@ impl Walker<'_, '_> {
                             self.transfer(cur, BranchKind::Return { compressed: false }, tip)?
                         }
                     }
-                    FlowControl::Interrupt | FlowControl::Exception => {
+                    Flow::Interrupt | Flow::Exception => {
                         let tip = self.take_tip(cur)?;
                         self.transfer(cur, BranchKind::Far, tip)?
                     }
-                    FlowControl::XbeginXabortXend => {
+                    Flow::XbeginXabortXend => {
                         return Err(FlowError::Unsupported {
                             ip: cur,
                             what: "xbegin/xabort/xend",
