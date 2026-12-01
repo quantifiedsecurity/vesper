@@ -2620,7 +2620,16 @@ fn analyze(krate: Crate, limits: Limits) -> Result<Migration, MigrateError> {
                 }
             };
             variants.push((v.ident.to_string(), value));
-            next = value.saturating_add(1);
+            #[cfg(feature = "vesper-port")]
+            {
+                next = i64::try_from(value)
+                    .map(|x| i128::from(crate::binding::migrate_rust_enum_next_value(x)))
+                    .unwrap_or_else(|_| value.saturating_add(1));
+            }
+            #[cfg(not(feature = "vesper-port"))]
+            {
+                next = value.saturating_add(1);
+            }
         }
         let reprs = repr(&e.attrs);
         let carrier = if let Some(d) = bad {
