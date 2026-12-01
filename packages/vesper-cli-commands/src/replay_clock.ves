@@ -1,0 +1,63 @@
+// The clock gates optional runtime evidence only. The verifier and its
+// receipt checker never consult it.
+use @vesper-std/process::monotonic_millis;
+use @vesper/verify-source::replay::{ReplayPlan, Witness, has_replay_work, advance_replay};
+
+const REPLAY_DEADLINE_MILLIS: u64 = 5;
+
+pub copy struct Deadline {
+    start: u64,
+    last: u64
+}
+
+pub fn deadline(tick: u64) -> Deadline {
+    Deadline { start: tick, last: tick }
+}
+
+pub fn within(inout limit: Deadline, tick: Option[u64]) -> bool {
+    match tick {
+        Option::Some(now) => {
+            if now < limit.last || wrapping_sub(now, limit.start) >= REPLAY_DEADLINE_MILLIS {
+                return false;
+            }
+            limit.last = now;
+            true
+        },
+        Option::None => false,
+    }
+}
+
+pub fn complete(inout plan: ReplayPlan) -> Option[Witness] eff [Ffi[StdProcess]] {
+    let start = monotonic_millis();
+    let mut limit = deadline(start.unwrap_or(0));
+    while has_replay_work(in plan) {
+        if start != Option::None && !within(inout limit, monotonic_millis()) {
+            return Option::None;
+        }
+        let candidate = advance_replay(inout plan);
+        if start != Option::None && !within(inout limit, monotonic_millis()) {
+            // An in-flight attempt cannot publish a late witness.
+            return Option::None;
+        }
+        if let Option::Some(w) = candidate {
+            return Option::Some(w);
+        }
+    }
+    Option::None
+}
+
+test {
+    fn test_replay_deadline_allows_work_strictly_before_limit() -> bool {
+        let mut limit = deadline(40);
+        within(inout limit, Option::Some(40))
+            && within(inout limit, Option::Some(44))
+            && !within(inout limit, Option::Some(45))
+    }
+
+    fn test_replay_deadline_declines_missing_or_backward_sample() -> bool {
+        let mut limit = deadline(40);
+        within(inout limit, Option::Some(43))
+            && !within(inout limit, Option::Some(42))
+            && !within(inout limit, Option::None)
+    }
+}

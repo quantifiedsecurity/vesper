@@ -1,9 +1,65 @@
-use @vesper/verify-source::boolean_contract::file_report_with_replay;
-use @vesper/verify-source::replay::Capture;
+use @vesper/verify-source::boolean_contract::{file_report_with_batch, file_report_with_replay};
+use @vesper/verify-source::component_cache::empty;
+use @vesper/verify-source::replay::{Capture, deferred, advance_replay, has_replay_work};
 use @vesper/coma::receipt_stream::disabled;
 use @vesper/coma::contract::{VERIFIED, REFUTED, VACUOUS};
 
 test {
+    fn test_deferred_replay_steps_an_exact_checked_contract_one_row_at_a_time() -> bool {
+        let source = "fn wrong(x:bool,y:bool)->bool requires x ensures result {!y}";
+        let mut batch = empty();
+        batch.replay = deferred(true);
+        let mut receipts = disabled();
+        let mut capture = Capture::Requested;
+        let report = file_report_with_batch(
+            in source,
+            4096,
+            inout receipts,
+            inout capture,
+            inout batch
+        );
+        if report.status != REFUTED || capture != Capture::Requested {
+            return false;
+        }
+        let mut plan = match batch.replay.plan {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
+        if !has_replay_work(in plan) {
+            return false;
+        }
+        match advance_replay(inout plan) {
+            Option::Some(_) => return false,
+            Option::None => {},
+        }
+        match advance_replay(inout plan) {
+            Option::Some(w) =>
+                w.bits == 3
+                    && !w.result
+                    && w.alternative_allowed
+                    && source.as_bytes()[w.name_start..w.name_end].eq(in "wrong".as_bytes()),
+            Option::None => false,
+        }
+    }
+
+    fn test_a_verified_contract_does_not_prepare_deferred_replay() -> bool {
+        let mut batch = empty();
+        batch.replay = deferred(true);
+        let mut receipts = disabled();
+        let mut capture = Capture::Requested;
+        let report = file_report_with_batch(
+            in "fn good(x:bool,y:bool)->bool requires x ensures result {x || y}",
+            4096,
+            inout receipts,
+            inout capture,
+            inout batch
+        );
+        match batch.replay.plan {
+            Option::None => report.status == VERIFIED && capture == Capture::Requested,
+            Option::Some(_) => false,
+        }
+    }
+
     fn test_shrink_rechecks_the_actual_return() -> bool {
         let mut receipts = disabled();
         let mut capture = Capture::Requested;

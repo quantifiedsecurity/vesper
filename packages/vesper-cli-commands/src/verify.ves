@@ -18,7 +18,7 @@ use @vesper/loom-calculus::loader::parse_manifest;
 use @vesper/verify-source::boolean_contract::{Report, has_contract, ordinary_module};
 use super::join;
 use super::fmt::ves_name;
-use super::verification_store::verify_source_with_trust;
+use super::verification_store::verify_source_with_plan;
 use super::verification_capsule::{ReplayPaths, empty_paths, append_word_witness};
 use super::trusted_report::{TrustAudit, empty_trust_audit, add_audit, print_audit};
 use super::trigger_report::{TriggerReport, empty_triggers, add_triggers, print_triggers};
@@ -235,7 +235,7 @@ fn source_outcome(
     stable: bool,
     inout capture: Capture,
     inout policy: TrustPolicy
-) -> Report eff [Ffi[StdFs], Ffi[StdEnv]] {
+) -> Report eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess]] {
     if stable {
         @vesper/verify-source::stability::check_with_trust_and_replay(
             in text,
@@ -244,7 +244,21 @@ fn source_outcome(
             inout policy
         )
     } else {
-        verify_source_with_trust(in text, DEFAULT_SEARCH_BUDGET, inout capture, inout policy)
+        let mut replay = @vesper/verify-source::replay::deferred(capture == Capture::Requested);
+        let report = verify_source_with_plan(
+            in text,
+            DEFAULT_SEARCH_BUDGET,
+            inout capture,
+            inout policy,
+            inout replay
+        );
+        if let Option::Some(pending) = replay.plan {
+            let mut plan = pending;
+            if let Option::Some(witness) = super::replay_clock::complete(inout plan) {
+                capture = Capture::Recorded(witness);
+            }
+        }
+        report
     }
 }
 fn package_check(
@@ -252,7 +266,7 @@ fn package_check(
     json: bool,
     stable: bool,
     inout policy: TrustPolicy
-) -> i64 eff [Ffi[StdFs], Ffi[StdEnv], Fail[PrintFailed]] {
+) -> i64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Fail[PrintFailed]] {
     let windows = os() == os_windows();
     let manifest_path = join(in path, in self::logic_modules::PACKAGE_MANIFEST.as_bytes(), windows);
     let config = match regular_text(in manifest_path.as_slice()) {
@@ -505,7 +519,7 @@ fn run_native_check(
     json: bool,
     stable: bool,
     inout policy: TrustPolicy
-) -> i64 eff [Ffi[StdFs], Ffi[StdEnv], Fail[PrintFailed]] {
+) -> i64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Fail[PrintFailed]] {
     if path_kind(in path) == kind_dir() {
         return package_check(in path, json, stable, inout policy);
     }

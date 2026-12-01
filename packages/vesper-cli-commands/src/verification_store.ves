@@ -1,5 +1,7 @@
-use @vesper/verify-source::component_cache::{plan, load as load_component};
-use @vesper/verify-source::replay::Capture;
+use @vesper/verify-source::component_cache::{
+    Batch, empty as empty_batch, plan, load as load_component
+};
+use @vesper/verify-source::replay::{Capture, DeferredReplay, deferred};
 use @vesper/coma::receipt_stream::disabled;
 // Native verification's content-addressed objects and source lookup records.
 // The index is a hint. Both the object digest and every proof are checked.
@@ -7,9 +9,7 @@ use @vesper-std/env::{var_bytes, os, os_windows};
 use @vesper-std/fs::{IoError, create_dir_all_path, replace_path, read_nofollow_limit};
 use @vesper-std/hash::blake3::{blake3, Digest, digest_hex, digest_bytes};
 use @vesper/coma::receipt_stream::{Receipts, begin, file_key, MAX_RECEIPT_BYTES};
-use @vesper/verify-source::boolean_contract::{
-    Report, file_report_with_batch, file_report_with_trust
-};
+use @vesper/verify-source::boolean_contract::{Report, file_report_with_batch};
 use @vesper/verify-source::trusted::{TrustPolicy, empty as empty_trust};
 use @vesper/coma::contract::VERIFIED;
 use super::join;
@@ -78,6 +78,7 @@ pub fn verify_in_store(
 ) -> Report eff [Ffi[StdFs]] {
     let mut capture = Capture::Disabled;
     let mut policy = empty_trust();
+    let mut replay = deferred(false);
     verify_store_capture(
         in source,
         budget,
@@ -85,7 +86,8 @@ pub fn verify_in_store(
         windows,
         inout hits,
         inout capture,
-        inout policy
+        inout policy,
+        inout replay
     )
 }
 fn verify_store_capture(
@@ -95,7 +97,8 @@ fn verify_store_capture(
     windows: bool,
     inout hits: u64,
     inout capture: Capture,
-    inout policy: TrustPolicy
+    inout policy: TrustPolicy,
+    inout replay: DeferredReplay
 ) -> Report eff [Ffi[StdFs]] {
     let root = join(in store, in RECEIPT_DIRECTORY.as_bytes(), windows);
     let indexes = join(in root.as_slice(), in "inputs".as_bytes(), windows);
@@ -126,9 +129,15 @@ fn verify_store_capture(
         };
         load_component(inout batch, i, sink input);
     }
-    swap(inout batch.trust_policy, inout policy);
-    let outcome = file_report_with_batch(in source, budget, inout tape, inout capture, inout batch);
-    swap(inout batch.trust_policy, inout policy);
+    let outcome = check_batch(
+        in source,
+        budget,
+        inout tape,
+        inout capture,
+        inout policy,
+        inout replay,
+        inout batch
+    );
     hits = tape.hits;
     if outcome.status != VERIFIED {
         return outcome;
@@ -182,6 +191,23 @@ fn verify_store_capture(
     }
     outcome
 }
+
+fn check_batch(
+    in source: Str,
+    budget: u64,
+    inout tape: Receipts,
+    inout capture: Capture,
+    inout policy: TrustPolicy,
+    inout replay: DeferredReplay,
+    inout batch: Batch
+) -> Report {
+    swap(inout batch.trust_policy, inout policy);
+    swap(inout batch.replay, inout replay);
+    let report = file_report_with_batch(in source, budget, inout tape, inout capture, inout batch);
+    swap(inout batch.replay, inout replay);
+    swap(inout batch.trust_policy, inout policy);
+    report
+}
 fn write_id(in dir: Slice[u8], in file: Slice[u8], digest: Digest) eff [Ffi[StdFs], Fail[IoError]] {
     let mut id = ChunkSeq::new[u8]();
     digest_bytes(digest, inout id);
@@ -219,18 +245,33 @@ pub fn verify_source_with_trust(
     inout capture: Capture,
     inout policy: TrustPolicy
 ) -> Report eff [Ffi[StdFs], Ffi[StdEnv]] {
-    let mut tape = disabled();
+    let mut replay = deferred(false);
+    verify_source_with_plan(in source, budget, inout capture, inout policy, inout replay)
+}
+
+pub fn verify_source_with_plan(
+    in source: Str,
+    budget: u64,
+    inout capture: Capture,
+    inout policy: TrustPolicy,
+    inout replay: DeferredReplay
+) -> Report eff [Ffi[StdFs], Ffi[StdEnv]] {
     let windows = os() == os_windows();
     let store = match default_store(windows) {
         Option::Some(v) => v,
-        Option::None =>
-            return file_report_with_trust(
+        Option::None => {
+            let mut tape = disabled();
+            let mut batch = empty_batch();
+            return check_batch(
                 in source,
                 budget,
                 inout tape,
                 inout capture,
-                inout policy
-            ),
+                inout policy,
+                inout replay,
+                inout batch
+            );
+        },
     };
     let mut hits: u64 = 0;
     verify_store_capture(
@@ -240,7 +281,8 @@ pub fn verify_source_with_trust(
         windows,
         inout hits,
         inout capture,
-        inout policy
+        inout policy,
+        inout replay
     )
 }
 pub fn default_store(windows: bool) -> Option[ChunkSeq[u8]] eff [Ffi[StdEnv]] {
