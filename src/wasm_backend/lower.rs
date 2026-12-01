@@ -27,6 +27,7 @@ use crate::{
     check::World,
     ir::{Argument, FunctionIr, Op, Program, Terminator, ValueId},
     numeric::IntegerKind,
+    seq::SeqOp,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -3711,6 +3712,22 @@ impl<'l, 'a> Emit<'l, 'a> {
                     I::I64Load(mem(0)),
                     I::LocalSet(d),
                 ]);
+            }
+            Op::Seq {
+                op: SeqOp::Replace,
+                args,
+            } => {
+                let [target, replacement] = args.as_slice() else {
+                    return Err(WasmError::Invalid("replace needs two operands".into()));
+                };
+                let place = target
+                    .place
+                    .as_ref()
+                    .ok_or_else(|| WasmError::Invalid("replace requires a place".into()))?;
+                let old = self.value(target.value)?;
+                let new = self.value(replacement.value)?;
+                self.write_place(&place.root, &place.path, new)?;
+                self.values.insert(inst.dest, old);
             }
             Op::Call {
                 callee,

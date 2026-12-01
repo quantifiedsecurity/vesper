@@ -2,6 +2,7 @@
 use super::*;
 
 const SAVED_STATE: &str = "$generator_saved_state";
+const NEXT_STATE: &str = "$generator_next_state";
 const CONTINUATION_PREFIX: &str = "_generator_continuation_";
 
 pub(in crate::parser::generators) fn is_hidden_state(adt: &Adt) -> bool {
@@ -170,11 +171,13 @@ impl Frame {
             span,
         );
         let done = construct(&self.state, &done_name(&self.state), &[], &[], span);
-        let mut pc = bind(PC, self.state.clone(), self.exchange(done, span), span);
-        if let Statement::Let { mutable, .. } = &mut pc {
-            *mutable = true;
-        }
-        let body = dispatch.block(vec![pc], expr(ExprKind::Loop(Box::new(poll)), span));
+        let pc = bind(PC, self.state.clone(), self.exchange(done, span), span);
+        // The match consumes this iteration's continuation. The next
+        // dispatch iteration takes a fresh owner from the frame.
+        let following = bind(NEXT_STATE, self.state.clone(), poll, span);
+        let advance = self.discharge(self.exchange(name(NEXT_STATE, span), span), span);
+        let step = dispatch.block(vec![pc, following], advance);
+        let body = expr(ExprKind::Loop(Box::new(step)), span);
         stepping_method(self.outer.clone(), item_type, effects, body, span)
     }
 }

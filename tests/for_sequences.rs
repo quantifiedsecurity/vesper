@@ -351,10 +351,11 @@ fn main() -> u64 {
 fn generator_resumes_inside_value_producing_bindings() {
     let source = r#"
 gen fn items(enabled: bool) -> i64 {
-    let base: i64 = if enabled {
+    let base = if enabled {
         let number: i64 = 5;
-        let _: () = yield number;
-        wrapping_add(number, 10)
+        let _ = yield number;
+        let value: i64 = wrapping_add(number, 10);
+        value
     } else {
         15
     };
@@ -513,6 +514,30 @@ fn main() -> u64 {
 }
 "#;
     assert_eq!(differential("linear_generator", source), 42);
+}
+
+#[test]
+fn linear_generator_exhausts_owned_delegation() {
+    let source = r#"
+linear struct Ticket {}
+linear gen fn child(sink ticket: Ticket) -> i64 {
+    yield 10;
+    let Ticket {} = ticket;
+    yield 12;
+}
+linear gen fn parent() -> i64 {
+    yield from child(sink Ticket {});
+    yield 20;
+}
+fn main() -> i64 {
+    let mut sum: i64 = 0;
+    for item in parent() {
+        sum = wrapping_add(sum, item);
+    }
+    sum
+}
+"#;
+    assert_eq!(differential("linear_generator_delegation", source), 42);
 }
 
 #[test]

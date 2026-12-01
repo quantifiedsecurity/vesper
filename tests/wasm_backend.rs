@@ -566,6 +566,24 @@ fn main() -> u64 {
 }
 "#,
     );
+    differential(
+        r#"
+linear gen fn child() -> u64 {
+    yield 20;
+    yield 22;
+}
+linear gen fn parent() -> u64 {
+    yield from child();
+}
+fn main() -> u64 {
+    let mut total: u64 = 0;
+    for item in parent() {
+        total = wrapping_add(total, item);
+    }
+    total
+}
+"#,
+    );
 }
 
 #[test]
