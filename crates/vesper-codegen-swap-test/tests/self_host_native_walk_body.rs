@@ -10231,7 +10231,7 @@ fn vesper_handlers_with_drop_slots_match() {
 /// `Box` allocation and patterns (the kit port's recursive tree): `grow`
 /// builds `Box::new(sink left)` nodes, `tree_sum` unpacks them.
 /// The functions of [`BOX_TREE`] the hook plans.
-const BOX_FUNCTIONS: [&str; 1] = ["grow"];
+const BOX_FUNCTIONS: [&str; 4] = ["grow", "unbox", "pair_sum", "boxed_pair"];
 
 const BOX_TREE: &str = "
 enum Tree {
@@ -10247,6 +10247,23 @@ fn grow(depth: u64, at: u64) -> Tree {
         Tree::Node(Box::new(sink left), Box::new(sink right))
     }
 }
+fn unbox(sink b: Box[u64]) -> u64 {
+    match b {
+        Box(x) => wrapping_add(x, 1),
+    }
+}
+copy struct Pair {
+    lo: u64,
+    hi: u64
+}
+fn pair_sum(sink b: Box[Pair]) -> u64 {
+    match b {
+        Box(p) => wrapping_add(p.lo, p.hi),
+    }
+}
+fn boxed_pair(x: u64) -> Box[Pair] {
+    Box::new(Pair { lo: x, hi: 2 })
+}
 fn tree_sum(sink t: Tree) -> u64 {
     match t {
         Tree::Leaf(v) => v,
@@ -10258,7 +10275,7 @@ fn tree_sum(sink t: Tree) -> u64 {
     }
 }
 fn main() -> u64 {
-    tree_sum(sink grow(3, 1))
+    wrapping_add(tree_sum(sink grow(3, 1)), wrapping_add(unbox(sink Box::new(4)), pair_sum(sink boxed_pair(5))))
 }
 ";
 

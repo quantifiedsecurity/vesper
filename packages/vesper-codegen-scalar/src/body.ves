@@ -691,6 +691,9 @@ pub const PNODE_TAG: u64 = 4;
 // A split local bound by a pattern (#2986): the live words it loads from
 // the field (`split_write`), as `split_live` lists them.
 pub const PNODE_SPLIT: u64 = 5;
+// A `Box(x)` pattern (#3987): bytes to copy an aggregate binding, the inner
+// lane, then the inner node.
+pub const PNODE_BOX: u64 = 6;
 
 // Sub-operations of `INST_WIDE_UNARY`.
 const WUN_BNOT: u64 = 1;
@@ -2821,6 +2824,93 @@ impl Gen {
         ok
     }
 
+    // Whether `t`, defaulted, is a `Box[T]` (#3987).
+    fn body_is_box(inout self, t: u32) -> bool {
+        let d = default_type(inout self.ctx.types, t);
+        self.is_box(d)
+    }
+
+    // Whether no `match` scrutinee of the graph can be a borrow
+    // (`fip::borrowed_scrutinees`, #3987): every parameter is `sink`, and
+    // there is no `in` read and no sequence operation to start one. A
+    // `Box` pattern then frees its box (`bind_ir`, the graph is not `@fip`:
+    // an `@fip` function that unpacks a box reuses or drops it, so it has
+    // side tables, which the plan refuses).
+    fn body_unborrowed(inout self, in h: Header) -> bool {
+        for k in 0..h.ppass.len() {
+            if u64_at(in h.ppass, k) != PASS_SINK {
+                return false;
+            }
+        }
+        let f = self.program.function(self.fi);
+        for bi in 0..f.bc {
+            let row = self.program.block(add(f.b0, bi));
+            for ii in 0..row.ic {
+                let i = self.program.inst(add(row.i0, ii));
+                if i.op == Op::Seq {
+                    return false;
+                }
+                if i.op == Op::Read && self.program.op(add(i.a, READ_PASS)) == PASS_IN {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    // A `Box(x)` pattern over a box of type `t` (`bind_ir`,
+    // `pattern_condition`): PNODE_BOX, the bytes a bound aggregate is
+    // copied to fresh storage (0 for a word), the inner lane, then the
+    // inner node, which is a plain binding. The words after `p`'s end, or
+    // NONE64.
+    fn body_box_pattern(
+        inout self,
+        in h: Header,
+        p: u64,
+        t: u32,
+        bind: bool,
+        inout o: ChunkSeq[u64]
+    ) -> u64 {
+        let name = n32(self.program.op(add(p, PAT_CTOR_NAME_OFFSET)));
+        let n = self.program.op(add(p, PAT_CTOR_COUNT_OFFSET));
+        let spelled = self.ctx.names.spells(name, in "Box".as_bytes())
+            || self.ctx.names.spells(name, in "Box::Box".as_bytes());
+        if n != 1 || !spelled || !self.body_unborrowed(in h) {
+            return NONE64;
+        }
+        let q = add(p, PAT_CTOR_WORDS);
+        let sub = inc(q);
+        if self.program.op(sub) != Pat::Bind {
+            return NONE64;
+        }
+        let d = default_type(inout self.ctx.types, t);
+        let inner = default_type(inout self.ctx.types, self.ctx.types.arg(d, 0));
+        let lane = self.body_lane(inner);
+        if lane != LANE_I64 && lane != LANE_PRODUCT {
+            return NONE64;
+        }
+        let mut copy: u64 = 0;
+        if lane == LANE_PRODUCT {
+            copy = self.body_product_size(inner);
+            if copy == 0 || copy % WORD_BYTES != 0 {
+                return NONE64;
+            }
+            // A split local loads its words from the box itself, so the
+            // binding is not copied (`bind_ir`'s `split_of` arm comes
+            // before the copy into fresh storage).
+            if bind {
+                let k = self.body_local(in h, self.program.op(add(sub, PAT_BIND_NAME_OFFSET)));
+                if k != NONE64 && self.split_of(k) != NONE64 {
+                    copy = 0;
+                }
+            }
+        }
+        o.push(PNODE_BOX);
+        o.push(copy);
+        o.push(lane);
+        self.body_pattern(in h, sub, inner, bind, inout o)
+    }
+
     // The nodes of pattern `p` (place-ir words, prefix order) over a value
     // of type `t` (#2654), appended to `o`: the walk's `bind_ir` when
     // `bind`, else its `pattern_condition`. Answers the word after the
@@ -2874,6 +2964,10 @@ impl Gen {
             o.push(PNODE_INT);
             o.push(self.program.op(add(p, PAT_LIT_LO_OFFSET)));
             return add(p, PAT_LIT_WORDS);
+        }
+        let boxed = self.body_is_box(t);
+        if pkind == Pat::Constructor && boxed {
+            return self.body_box_pattern(in h, p, t, bind, inout o);
         }
         let tuple = pkind == Pat::Tuple;
         if (!tuple && pkind != Pat::Constructor) || self.body_lane(t) != LANE_PRODUCT {
@@ -5567,6 +5661,7 @@ impl Gen {
             }
             let vty = n32(u64_at(in h.vty, v));
             let vlane = self.body_lane(vty);
+            let vbox = self.body_is_box(vty);
             if vlane == 0 {
                 return false;
             }
@@ -5584,7 +5679,9 @@ impl Gen {
                     akind = MATCH_TRUE;
                     p = add(p, PAT_BIND_WORDS);
                 } else if (pkind == Pat::Tuple || pkind == Pat::Constructor)
-                    && vlane == LANE_PRODUCT
+                    && (vlane == LANE_PRODUCT
+                        || (pkind == Pat::Constructor
+                            && vbox))
                 {
                     // A struct or tuple pattern (#2654): its target, then
                     // its nodes.
@@ -7114,7 +7211,9 @@ impl Gen {
                     is_param = true;
                 }
             }
-            let seq = self.body_seq_type(t);
+            // A `Box` is a handle word like a sequence: it keeps a home slot
+            // unless it is an `in` parameter left in a register.
+            let seq = self.body_seq_type(t) || self.body_is_box(t);
             if (!self.body_register(t) && self.body_lane(t) != LANE_PRODUCT && !seq) || entry == 0 {
                 self.why = why_of(WHY_LOCAL_TYPE, widen_u64(t));
                 return;

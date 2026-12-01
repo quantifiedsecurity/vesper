@@ -59,6 +59,7 @@ use @vesper/cranelift::{
     ins_call_indirect, SigRef, FuncRef, ins_jump0, ins_trapz, ins_isub, ins_binary_imm, ins_isplit,
     ins_ishl_imm, ins_ushr_imm, ins_sshr_imm, vals2, ins_bswap, ins_rotl, ins_rotr
 };
+use @vesper/codegen-numeric::boxes::{define_box_runtime};
 use @vesper/codegen-seq-emit::{RUNTIME_ARGS, define_seq_runtime};
 use @vesper/codegen-seq-emit::seq_ops::{sub_slice};
 use @vesper/codegen-seq-emit::hoist::{bounds_guard};
@@ -358,6 +359,7 @@ const RUNTIME_EMPTY_HEADER: u64 = 2;
 // imports in a JIT and defines in a hosted object.
 const RUNTIME_BOX: u64 = 8;
 const BOX_ALLOC: Str = "vesper_box_alloc";
+const BOX_FREE: Str = "vesper_box_free";
 // `Codegen::fip_box_alloc`'s least block size.
 const BOX_MIN_SIZE: u64 = 8;
 // The bits of a literal byte, and the bytes of a literal word.
@@ -583,6 +585,7 @@ const PNODE_INT: u64 = 2;
 const PNODE_FIELDS: u64 = 3;
 const PNODE_TAG: u64 = 4;
 const PNODE_SPLIT: u64 = 5;
+const PNODE_BOX: u64 = 6;
 
 // Sub-operations of `INST_WIDE_UNARY`.
 pub const WUN_BNOT: u64 = 1;
@@ -1457,6 +1460,27 @@ impl Body {
         switch_to_block(inout b, done);
     }
 
+    // `emit_fip_box_free` (#3987): a call of `vesper_box_free` on `ptr`,
+    // imported in a JIT and defined in a hosted object on its first use.
+    // False when the module has no such function.
+    fn box_free(inout self, inout b: Builder, inout m: Module, ptr: Value) -> bool eff [Ffi[Cranelift]] {
+        let reference = if module_kind(in m) == module_jit() {
+            self.libc(inout b, inout m, in BOX_FREE, 1, false)
+        } else {
+            if module_kind(in m) == module_freestanding() || !define_box_runtime(inout m, false, true) {
+                return false;
+            }
+            match module_get_function(inout m, in BOX_FREE.as_bytes()) {
+                Some(id) => import_function(inout b, inout m, id),
+                None => return false,
+            }
+        };
+        let mut args: ChunkSeq[u32] = ChunkSeq::new[u32]();
+        args.push(ptr.id);
+        let _ = ins_call(inout b, reference, in args.as_slice());
+        true
+    }
+
     // `Codegen::fip_box_alloc` (#3987): a call of `vesper_box_alloc` for a
     // block of `size` bytes (at least a word), imported in a JIT and
     // looked up in a hosted object, which the walk defined first (the body
@@ -1471,6 +1495,11 @@ impl Body {
         let reference = if module_kind(in m) == module_jit() {
             self.libc(inout b, inout m, in BOX_ALLOC, 1, true)
         } else {
+            // The object defines its runtime where the walk does, in the
+            // first function that allocates a box.
+            if !define_box_runtime(inout m, true, false) {
+                return Value { id: invalid() };
+            }
             match module_get_function(inout m, in BOX_ALLOC.as_bytes()) {
                 Some(id) => import_function(inout b, inout m, id),
                 None => return Value { id: invalid() },
@@ -1626,6 +1655,7 @@ impl Body {
     fn bind_node(
         inout self,
         inout b: Builder,
+        inout m: Module,
         inout w: Words,
         v: Value
     ) -> bool eff [Ffi[Cranelift]] {
@@ -1638,6 +1668,37 @@ impl Body {
             self.def_local(inout b, local, v);
             return true;
         }
+        if node == PNODE_BOX {
+            // `bind_ir` of `Box(x)`: the inner value loaded (an aggregate
+            // is the box's own address), bound (an aggregate copied to
+            // fresh storage first), then the box freed.
+            let copy = w.next();
+            let lane = w.next();
+            let inner = if lane == LANE_PRODUCT {
+                v
+            } else {
+                ins_load(inout b, lane_type(lane), PLAIN, v, 0)
+            };
+            let bound = if copy != 0 {
+                let to = self.zeroed(inout b, in m, copy);
+                let mut off: u64 = 0;
+                loop {
+                    if off >= copy {
+                        break;
+                    }
+                    let word = ins_load(inout b, ty_i64(), PLAIN, inner, wrapping_i32(off));
+                    ins_store(inout b, PLAIN, word, to, wrapping_i32(off));
+                    off = wrapping_add(off, widen_u64(WORD_BYTES));
+                }
+                to
+            } else {
+                inner
+            };
+            if !self.bind_node(inout b, inout m, inout w, bound) {
+                return false;
+            }
+            return self.box_free(inout b, inout m, v);
+        }
         if node == PNODE_SPLIT {
             self.load_leaves(inout b, inout w, v);
             return true;
@@ -1648,7 +1709,7 @@ impl Body {
         let n = w.next();
         for k in 0..n {
             let field = self.pattern_field(inout b, inout w, v);
-            if !self.bind_node(inout b, inout w, field) {
+            if !self.bind_node(inout b, inout m, inout w, field) {
                 return false;
             }
         }
@@ -1667,6 +1728,17 @@ impl Body {
         let node = w.next();
         if node == PNODE_NONE {
             return ins_iconst(inout b, ty_i8(), 1);
+        }
+        if node == PNODE_BOX {
+            // `pattern_condition` of `Box(x)`: the inner value's condition.
+            let _ = w.next();
+            let lane = w.next();
+            let inner = if lane == LANE_PRODUCT {
+                v
+            } else {
+                ins_load(inout b, lane_type(lane), PLAIN, v, 0)
+            };
+            return self.match_node(inout b, inout w, inner);
         }
         if node == PNODE_INT {
             let lit = w.next();
@@ -4553,7 +4625,7 @@ impl Body {
                     self.drop_free(inout b, inout m, local);
                 }
             }
-            if !self.bind_node(inout b, inout w, x) {
+            if !self.bind_node(inout b, inout m, inout w, x) {
                 return false;
             }
             for k in 0..named.len() {
@@ -7027,15 +7099,9 @@ pub fn emit_body_words(
             return DECLINED;
         }
     }
-    // `fip_box_alloc` declines a freestanding image (no box runtime).
-    // `fip_box_alloc` declines a freestanding image (no box runtime), and a
-    // hosted object defines its runtime in the first function that
-    // allocates a box: the walk does, so this body waits for it.
-    if (runtime & RUNTIME_BOX) != 0
-        && !jit
-        && (module_kind(in m) == module_freestanding()
-            || box_runtime_missing(inout m))
-    {
+    // `fip_box_alloc` declines a freestanding image (no box runtime); a
+    // hosted object gets it defined at the first allocation (`box_alloc`).
+    if (runtime & RUNTIME_BOX) != 0 && !jit && module_kind(in m) == module_freestanding() {
         return DECLINED;
     }
     if (runtime & RUNTIME_GROWS) != 0 && !jit {
@@ -7451,12 +7517,4 @@ fn push_header_word(inout words: ChunkSeq[u64], ptr: Value, offset: i32, word: V
     words.push(widen_u64(ptr.id));
     words.push(wrapping_u64(widen_i64(offset)));
     words.push(widen_u64(word.id));
-}
-
-// Whether the module has no `vesper_box_alloc` yet.
-fn box_runtime_missing(inout m: Module) -> bool eff [Ffi[Cranelift]] {
-    match module_get_function(inout m, in BOX_ALLOC.as_bytes()) {
-        Some(_) => false,
-        None => true,
-    }
 }
