@@ -7,7 +7,9 @@
 //! See the crate README for the protocol, its invariants and its limits.
 use crate::device::{Device, DeviceError, FileId};
 use crate::page::{PageError, SlottedPage, MAX_RECORD_SIZE, PAGE_SIZE, SLOT_SIZE};
-use crate::pool::{BufferPool, ExclusivePin, PageImage, PoolError, PoolLimits, MAX_POOL_FRAMES};
+#[cfg(test)]
+use crate::pool::MAX_POOL_FRAMES;
+use crate::pool::{BufferPool, ExclusivePin, PageImage, PoolError, PoolLimits};
 use crate::wal::{self, LogRecord, TailDefect, Wal};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
@@ -101,21 +103,28 @@ impl Default for DbLimits {
         }
     }
 }
-// Hard ceilings (and floors) of [`DbLimits`].
+// Hard ceilings (and floors) of [`DbLimits`] (mirrored in `vesper/src/limits.ves`).
+#[cfg(test)]
 const MIN_POOL_FRAMES: usize = 2;
+#[cfg(test)]
 const MAX_PAGES: u64 = 65_536;
+#[cfg(test)]
 const MIN_WAL_BYTES: u64 = 64 << 10;
+#[cfg(test)]
 const MAX_WAL_BYTES: u64 = 256 << 20;
+#[cfg(test)]
 const MAX_ACTIVE_TXNS: usize = 64;
 /// Pins the store asks its buffer pool for.
 const POOL_PINS: usize = 4;
 
 impl DbLimits {
     fn validate(self) -> Result<(), DbError> {
-        let ok = (MIN_POOL_FRAMES..=MAX_POOL_FRAMES).contains(&self.pool_frames)
-            && (1..=MAX_PAGES).contains(&self.max_pages)
-            && (MIN_WAL_BYTES..=MAX_WAL_BYTES).contains(&self.max_wal_bytes)
-            && (1..=MAX_ACTIVE_TXNS).contains(&self.max_active_txns);
+        let ok = crate::port::binding::db_limits_validate(
+            self.pool_frames as u64,
+            self.max_pages,
+            self.max_wal_bytes,
+            self.max_active_txns as u64,
+        );
         if ok {
             Ok(())
         } else {
@@ -461,7 +470,7 @@ impl<D: Device> Db<D> {
                     return Err(DbError::new(
                         DbErrorKind::Corrupt,
                         "undo chain names a foreign record",
-                    ))
+                    ));
                 }
             };
             let (lsn, _, _) = self.log_and_apply(
@@ -1158,5 +1167,43 @@ impl<D: Device> Db<D> {
     }
     pub fn base_lsn(&self) -> u64 {
         self.wal.base_lsn()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn db_limits_validate_reference(l: DbLimits) -> Result<(), DbError> {
+        let ok = (MIN_POOL_FRAMES..=MAX_POOL_FRAMES).contains(&l.pool_frames)
+            && (1..=MAX_PAGES).contains(&l.max_pages)
+            && (MIN_WAL_BYTES..=MAX_WAL_BYTES).contains(&l.max_wal_bytes)
+            && (1..=MAX_ACTIVE_TXNS).contains(&l.max_active_txns);
+        if ok {
+            Ok(())
+        } else {
+            Err(DbError::new(DbErrorKind::Limit, "limits out of range"))
+        }
+    }
+
+    #[test]
+    fn vesper_db_limits_validate_matches_reference() {
+        let base = DbLimits::default();
+        assert_eq!(base.validate(), db_limits_validate_reference(base));
+        let mut seed = 0xd811_4175_u64;
+        let mut next = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            seed
+        };
+        for case in 0..200 {
+            let mut l = base;
+            match case % 4 {
+                0 => l.pool_frames = (next() % 300) as usize,
+                1 => l.max_pages = next() % (MAX_PAGES + 100),
+                2 => l.max_wal_bytes = next() % (MAX_WAL_BYTES + 4096),
+                _ => l.max_active_txns = (next() % 100) as usize,
+            }
+            assert_eq!(l.validate(), db_limits_validate_reference(l), "case {case}");
+        }
     }
 }

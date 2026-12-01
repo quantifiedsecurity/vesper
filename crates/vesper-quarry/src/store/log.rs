@@ -54,7 +54,9 @@ const LOG_HDR_CUR_REGION: usize = 6;
 const LOG_HDR_REGION_KIB: usize = 7;
 const LOG_HDR_VALID: u64 = 1;
 /// Region sizes: 64 KiB to 128 MiB.
+#[cfg(test)]
 pub(crate) const MIN_REGION_KIB: u32 = 64;
+#[cfg(test)]
 pub(crate) const MAX_REGION_KIB: u32 = 128 << 10;
 /// Region sizes are whole KiB: bytes = KiB << this.
 pub(crate) const KIB_SHIFT: u32 = 10;

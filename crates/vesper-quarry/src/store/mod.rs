@@ -142,7 +142,9 @@ use crate::{
 use btree::{Pager, TreeCfg};
 use error::{corrupt, limit, overflow};
 use frames::{lock, Core, Io, SharedFrame};
-use log::{StoreLog, KIB_SHIFT, MAX_REGION_KIB, MIN_REGION_KIB};
+use log::StoreLog;
+#[cfg(test)]
+use log::{KIB_SHIFT, MAX_REGION_KIB, MIN_REGION_KIB};
 use pages::{
     check_structure, decode_fsm, encode_fsm, format, kind, layout_of, leaf_compact, leaf_garbage,
     new_page, page_lsn, Entry, IndexMeta, Key, Meta, Page, TableMeta, CHECKSUM_BYTES, FIXED_PAGES,
@@ -159,29 +161,43 @@ use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 pub const MAX_ROW_BYTES: usize = 4096;
 
 /// Bounds of [`StoreLimits::pool_frames`].
+#[cfg(test)]
 const MIN_POOL_FRAMES: usize = 4;
+#[cfg(test)]
 const MAX_POOL_FRAMES: usize = 4096;
 /// Smallest [`StoreLimits::max_pages`]; the largest is [`FSM_CAPACITY`].
+#[cfg(test)]
 const MIN_PAGES: u64 = 8;
 /// Bounds of [`StoreLimits::log_region_bytes`], which the log header
 /// records in KiB.
+#[cfg(test)]
 const MIN_REGION_BYTES: u64 = (MIN_REGION_KIB as u64) << KIB_SHIFT;
+#[cfg(test)]
 const MAX_REGION_BYTES: u64 = (MAX_REGION_KIB as u64) << KIB_SHIFT;
 /// [`StoreLimits::log_region_bytes`] is a whole number of KiB.
+#[cfg(test)]
 const REGION_GRANULE: u64 = 1 << KIB_SHIFT;
 /// Largest [`StoreLimits::max_active_txns`].
+#[cfg(test)]
 const MAX_ACTIVE_TXNS: usize = 1024;
 /// Largest [`StoreLimits::max_txn_writes`].
+#[cfg(test)]
 const MAX_TXN_WRITES: usize = 100_000;
 /// Bounds of [`StoreLimits::max_group_pages`].
+#[cfg(test)]
 const MIN_GROUP_PAGES: usize = 8;
+#[cfg(test)]
 const MAX_GROUP_PAGES: usize = 4096;
 /// Largest [`StoreLimits::checkpoint_step_pages`].
+#[cfg(test)]
 const MAX_CHECKPOINT_STEP_PAGES: usize = 4096;
 /// Smallest [`StoreLimits::btree_fanout`]; the largest is [`INTERNAL_CAP`].
+#[cfg(test)]
 const MIN_FANOUT: usize = 3;
 /// Bounds of [`StoreLimits::leaf_max_versions`].
+#[cfg(test)]
 const MIN_LEAF_VERSIONS: usize = 2;
+#[cfg(test)]
 const MAX_LEAF_VERSIONS: usize = 4096;
 
 /// Changed byte ranges closer than this are merged into one diff range.
@@ -240,16 +256,17 @@ impl Default for StoreLimits {
 }
 impl StoreLimits {
     fn validate(self) -> StoreResult<()> {
-        let ok = (MIN_POOL_FRAMES..=MAX_POOL_FRAMES).contains(&self.pool_frames)
-            && (MIN_PAGES..=FSM_CAPACITY).contains(&self.max_pages)
-            && (MIN_REGION_BYTES..=MAX_REGION_BYTES).contains(&self.log_region_bytes)
-            && self.log_region_bytes.is_multiple_of(REGION_GRANULE)
-            && (1..=MAX_ACTIVE_TXNS).contains(&self.max_active_txns)
-            && (1..=MAX_TXN_WRITES).contains(&self.max_txn_writes)
-            && (MIN_GROUP_PAGES..=MAX_GROUP_PAGES).contains(&self.max_group_pages)
-            && (1..=MAX_CHECKPOINT_STEP_PAGES).contains(&self.checkpoint_step_pages)
-            && (MIN_FANOUT..=INTERNAL_CAP).contains(&self.btree_fanout)
-            && (MIN_LEAF_VERSIONS..=MAX_LEAF_VERSIONS).contains(&self.leaf_max_versions);
+        let ok = crate::port::binding::store_limits_validate(
+            self.pool_frames as u64,
+            self.max_pages,
+            self.log_region_bytes,
+            self.max_active_txns as u64,
+            self.max_txn_writes as u64,
+            self.max_group_pages as u64,
+            self.checkpoint_step_pages as u64,
+            self.btree_fanout as u64,
+            self.leaf_max_versions as u64,
+        );
         if ok {
             Ok(())
         } else {
@@ -2743,5 +2760,86 @@ mod tests {
         assert!(s.core.page_count() > 2 * pages_before);
         assert!(seen > 6, "the walk saw the appended versions too");
         assert!(!s.poisoned());
+    }
+
+    fn store_limits_validate_reference(l: StoreLimits) -> StoreResult<()> {
+        let ok = (MIN_POOL_FRAMES..=MAX_POOL_FRAMES).contains(&l.pool_frames)
+            && (MIN_PAGES..=FSM_CAPACITY).contains(&l.max_pages)
+            && (MIN_REGION_BYTES..=MAX_REGION_BYTES).contains(&l.log_region_bytes)
+            && l.log_region_bytes.is_multiple_of(REGION_GRANULE)
+            && (1..=MAX_ACTIVE_TXNS).contains(&l.max_active_txns)
+            && (1..=MAX_TXN_WRITES).contains(&l.max_txn_writes)
+            && (MIN_GROUP_PAGES..=MAX_GROUP_PAGES).contains(&l.max_group_pages)
+            && (1..=MAX_CHECKPOINT_STEP_PAGES).contains(&l.checkpoint_step_pages)
+            && (MIN_FANOUT..=INTERNAL_CAP).contains(&l.btree_fanout)
+            && (MIN_LEAF_VERSIONS..=MAX_LEAF_VERSIONS).contains(&l.leaf_max_versions);
+        if ok {
+            Ok(())
+        } else {
+            Err(limit("store limits out of range"))
+        }
+    }
+
+    #[test]
+    fn vesper_store_limits_validate_matches_reference() {
+        let base = StoreLimits::default();
+        assert_eq!(base.validate(), store_limits_validate_reference(base));
+        let mut seed = 0x5704_e11a_u64;
+        let mut next = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            seed
+        };
+        for case in 0..200 {
+            let mut l = base;
+            match case % 9 {
+                0 => l.pool_frames = (next() % 5000) as usize,
+                1 => l.max_pages = next() % (FSM_CAPACITY + 100),
+                2 => l.log_region_bytes = next() % (MAX_REGION_BYTES + 2048),
+                3 => l.max_active_txns = (next() % 1200) as usize,
+                4 => l.max_txn_writes = (next() % 120_000) as usize,
+                5 => l.max_group_pages = (next() % 5000) as usize,
+                6 => l.checkpoint_step_pages = (next() % 5000) as usize,
+                7 => l.btree_fanout = (next() % 1000) as usize,
+                _ => l.leaf_max_versions = (next() % 5000) as usize,
+            }
+            assert_eq!(
+                l.validate(),
+                store_limits_validate_reference(l),
+                "case {case}"
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "ABBA benchmark"]
+    fn abba_store_limits_validate() {
+        const ITERS: usize = 5000;
+        const EPOCHS: usize = 15;
+        let l = StoreLimits::default();
+        let time = |f: &dyn Fn()| {
+            let t = std::time::Instant::now();
+            for _ in 0..ITERS {
+                f();
+            }
+            t.elapsed().as_secs_f64()
+        };
+        let port = || {
+            let _ = std::hint::black_box(std::hint::black_box(l).validate());
+        };
+        let rust = || {
+            let _ = std::hint::black_box(store_limits_validate_reference(std::hint::black_box(l)));
+        };
+        let mut ratios = Vec::new();
+        for _ in 0..EPOCHS {
+            let (a1, b1, b2, a2) = (time(&port), time(&rust), time(&rust), time(&port));
+            ratios.push((a1 + a2) / (b1 + b2));
+        }
+        ratios.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        println!(
+            "store::limits_validate port/rust median {:.3}x [{:.3}, {:.3}]",
+            ratios[EPOCHS / 2],
+            ratios[0],
+            ratios[EPOCHS - 1]
+        );
     }
 }
