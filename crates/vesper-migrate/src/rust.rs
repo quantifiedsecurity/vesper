@@ -776,6 +776,12 @@ impl Analyzer {
                     .collect::<Result<_, _>>()?,
             ),
             Type::Reference(r) => {
+                #[cfg(feature = "vesper-port")]
+                let non_static_lt = r.lifetime.as_ref().filter(|lt| {
+                    let lname = lt.ident.to_string();
+                    !crate::binding::migrate_rust_lifetime_may_retain(lname.as_bytes(), false)
+                });
+                #[cfg(not(feature = "vesper-port"))]
                 let non_static_lt = r.lifetime.as_ref().filter(|lt| lt.ident != "static");
                 let elem_mentions = non_static_lt
                     .is_some_and(|lt| mentions_lifetime(&r.elem, &lt.ident.to_string()));
@@ -1867,15 +1873,22 @@ impl Analyzer {
                                 SysPointee::Scalar(e) => RTy::Scalar(*e),
                                 SysPointee::Struct(n) => RTy::Named(n.clone()),
                             };
-                            let param = SysParam::slice(
-                                pointee,
-                                if note.access == PointerAccess::In {
-                                    Access::In
-                                } else {
-                                    Access::Inout
-                                },
-                                note.nullable,
-                            );
+                            #[cfg(feature = "vesper-port")]
+                            let slice_access = if crate::binding::migrate_borrow_mode_id(
+                                note.access != PointerAccess::In,
+                            ) == 1
+                            {
+                                Access::In
+                            } else {
+                                Access::Inout
+                            };
+                            #[cfg(not(feature = "vesper-port"))]
+                            let slice_access = if note.access == PointerAccess::In {
+                                Access::In
+                            } else {
+                                Access::Inout
+                            };
+                            let param = SysParam::slice(pointee, slice_access, note.nullable);
                             raw_pointers.push((pname.clone(), param.clone()));
                             sys_params.push((pname.clone(), param));
                             lifted.push(LiftedParam {
