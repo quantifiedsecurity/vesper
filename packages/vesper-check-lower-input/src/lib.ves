@@ -58,7 +58,7 @@ use @vesper/check-core-typing::moves::{moves_end, moves_exact, moves_len, moves_
 use @vesper/check-data::input::{Ctx, Reader, put_world, read_ctx};
 use @vesper/check-data::types::{Types, TyKind, default_type};
 use @vesper/check-data::util::{copy_seq, push_decimal};
-use @vesper/check-data::world::{find_span};
+use @vesper/check-data::world::{SpanRow, find_span};
 use @vesper/check-data::{pack_text};
 use @vesper/check-diagnostics::{CheckedFields};
 use @vesper/check-effects::{check_effects_bytes};
@@ -1181,11 +1181,40 @@ fn ast_type(in ctx: Ctx, inout ast: Ast, ty: u32) -> u32 {
     id.raw()
 }
 
-// The rows of `ctx`'s expression types that are the callee names of
-// `wrapping_add`, `wrapping_sub` and `wrapping_mul` calls of `ast`.
-fn intrinsic_callee_rows(in ctx: Ctx, inout ast: Ast, lo: u64, count: u64) -> ChunkSeq[bool] {
-    let mut skip: ChunkSeq[bool] = ChunkSeq::with_capacity[bool](count);
-    skip.resize(count, false);
+// First index in `expr_types` whose `start >= target`.
+fn span_lower_bound(in rows: ChunkSeq[SpanRow], target: u64) -> u64 {
+    let mut lo: u64 = 0;
+    let mut hi: u64 = rows.len();
+    loop {
+        if lo >= hi {
+            break;
+        }
+        let mid = wrapping_add(lo, wrapping_sub(hi, lo) / 2);
+        let start = match rows.try_get(mid) {
+            Option::Some(r) => r.start,
+            Option::None => break,
+        };
+        if start < target {
+            lo = wrapping_add(mid, 1);
+        } else {
+            hi = mid;
+        }
+    }
+    lo
+}
+
+// The rows of `ctx`'s expression types in [`lo_idx`, `hi_idx`) that are the
+// callee names of `wrapping_add`, `wrapping_sub` and `wrapping_mul` calls of `ast`.
+fn intrinsic_callee_rows(
+    in ctx: Ctx,
+    inout ast: Ast,
+    lo: u64,
+    lo_idx: u64,
+    hi_idx: u64
+) -> ChunkSeq[bool] {
+    let mod_count = wrapping_sub(hi_idx, lo_idx);
+    let mut skip: ChunkSeq[bool] = ChunkSeq::with_capacity[bool](mod_count);
+    skip.resize(mod_count, false);
     let wadd = ast.names.intern(in WRAPPING_ADD).id();
     let wsub = ast.names.intern(in WRAPPING_SUB).id();
     let wmul = ast.names.intern(in WRAPPING_MUL).id();
@@ -1208,8 +1237,8 @@ fn intrinsic_callee_rows(in ctx: Ctx, inout ast: Ast, lo: u64, count: u64) -> Ch
             wrapping_add(lo, widen_u64(callee.start)),
             wrapping_add(lo, widen_u64(callee.end))
         );
-        if row < count {
-            let _ = skip.try_set(row, true);
+        if row >= lo_idx && row < hi_idx {
+            let _ = skip.try_set(wrapping_sub(row, lo_idx), true);
         }
     }
     skip
@@ -1238,31 +1267,38 @@ pub fn optimizer_rows(inout ctx: Ctx, sink ast: Ast, lo: u64, hi: u64) -> Option
     let mut ast = ast;
     let u8_name = ctx.names.intern(in "u8".as_bytes());
     let u32_name = ctx.names.intern(in "u32".as_bytes());
-    let count = ctx.world.expr_types.len();
+    let lo_idx = span_lower_bound(in ctx.world.expr_types, lo);
+    let hi_idx = if hi == NO_SPAN_LIMIT {
+        ctx.world.expr_types.len()
+    } else {
+        span_lower_bound(in ctx.world.expr_types, wrapping_add(hi, 1))
+    };
+    let mod_count = wrapping_sub(hi_idx, lo_idx);
     let mut codes: ChunkSeq[u64] = ChunkSeq::new[u64]();
     // The callees of `wrapping_*` calls: the Rust checker never types them
     // (they are reserved intrinsics), and the optimizer reads a typed callee
     // as a function that is not the intrinsic.
-    let skip = intrinsic_callee_rows(in ctx, inout ast, lo, count);
-    // The rows of this module, by their index among the world's.
-    let mut mine: ChunkSeq[bool] = ChunkSeq::with_capacity[bool](count);
-    mine.resize(count, false);
-    for i in 0..count {
+    let skip = intrinsic_callee_rows(in ctx, inout ast, lo, lo_idx, hi_idx);
+    // The rows of this module, by their index among [`lo_idx`, `hi_idx`).
+    let mut mine: ChunkSeq[bool] = ChunkSeq::with_capacity[bool](mod_count);
+    mine.resize(mod_count, false);
+    for i in lo_idx..hi_idx {
         let row = match ctx.world.expr_types.try_get(i) {
             Option::Some(r) => r,
             Option::None => return Option::None,
         };
-        if row.start < lo || row.end > hi || skip.try_get(i).unwrap_or(false) {
+        let rel = wrapping_sub(i, lo_idx);
+        if row.start < lo || row.end > hi || skip.try_get(rel).unwrap_or(false) {
             continue;
         }
-        let _ = mine.try_set(i, true);
+        let _ = mine.try_set(rel, true);
         codes.push(wrapping_sub(row.start, lo));
         codes.push(wrapping_sub(row.end, lo));
         codes.push(code_of(inout ctx, row.ty, u8_name, u32_name));
     }
     // The `let`s with no written type, by the row of their value's span.
-    let mut wanted: ChunkSeq[bool] = ChunkSeq::with_capacity[bool](count);
-    wanted.resize(count, false);
+    let mut wanted: ChunkSeq[bool] = ChunkSeq::with_capacity[bool](mod_count);
+    wanted.resize(mod_count, false);
     for i in 0..ast.stmts.len() {
         let st = match ast.stmts.at(i) {
             Option::Some(st) => st,
@@ -1277,13 +1313,14 @@ pub fn optimizer_rows(inout ctx: Ctx, sink ast: Ast, lo: u64, hi: u64) -> Option
             wrapping_add(lo, widen_u64(value.start)),
             wrapping_add(lo, widen_u64(value.end))
         );
-        if row < count {
-            let _ = wanted.try_set(row, true);
+        if row >= lo_idx && row < hi_idx {
+            let _ = wanted.try_set(wrapping_sub(row, lo_idx), true);
         }
     }
     let mut inferred: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    for i in 0..count {
-        if !wanted.try_get(i).unwrap_or(false) || !mine.try_get(i).unwrap_or(false) {
+    for i in lo_idx..hi_idx {
+        let rel = wrapping_sub(i, lo_idx);
+        if !wanted.try_get(rel).unwrap_or(false) || !mine.try_get(rel).unwrap_or(false) {
             continue;
         }
         let row = match ctx.world.expr_types.try_get(i) {
