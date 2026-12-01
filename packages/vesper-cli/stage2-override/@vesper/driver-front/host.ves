@@ -8,13 +8,14 @@
 use @vesper/driver::{parse, parsed_ok, slot_input};
 use @vesper/driver::cli::{cli_help};
 use @vesper-std/fs::{IoError, write_stderr, write_stdout};
-use @vesper/check-diagnostics::{CheckedFields, checked_fields, is_clean_decline};
+use @vesper/check-diagnostics::{CheckedFields, checked_fields, checked_fields_of, is_clean_decline};
 use @vesper/check-lower-input::{emit_ir_input_words, optimizer_types, post_checks_from_source};
 use @vesper/optimize::{optimize_checked};
 use @vesper/ast::{Ast, StmtNode, none, type_at};
 use @vesper/ast::lower::{lower_source};
 use @vesper/ast::words::{WordReader, put_ast_words, read_ast_words, word_reader};
-use @vesper/driver::{package_diagnostics_json};
+use @vesper/driver::{format_unlocated_error, localize_diagnostics_stream, package_diagnostics_json};
+use @vesper/ast::merge::{ast_merge};
 use super::{read_args, value};
 use self::check::{CH_LF, report_text};
 use self::front::{report_of};
@@ -70,6 +71,8 @@ pub struct HostSession {
     source: ChunkSeq[u8],
     graph: ChunkSeq[u8],
     packaged: bool,
+    merged: ChunkSeq[u64],
+    pairs: ChunkSeq[u8],
     words: ChunkSeq[u64],
     expansion: ChunkSeq[u64],
     count: u64,
@@ -87,6 +90,8 @@ pub fn host_session_new() -> HostSession {
         source: ChunkSeq::new[u8](),
         graph: ChunkSeq::new[u8](),
         packaged: false,
+        merged: ChunkSeq::new[u64](),
+        pairs: ChunkSeq::new[u8](),
         words: ChunkSeq::new[u64](),
         expansion: ChunkSeq::new[u64](),
         count: 0,
@@ -155,7 +160,10 @@ fn not_yet(inout s: HostSession) -> i64 {
 // the source, when the parse was a sugar expansion, or with the test
 // blocks included.
 fn check_frontend(inout s: HostSession) -> i64 {
-    if s.packaged || s.expansion.len() != 0 || s.include_tests {
+    if s.packaged {
+        return check_package(inout s);
+    }
+    if s.expansion.len() != 0 || s.include_tests {
         return not_yet(inout s);
     }
     let text = match String::from_utf8(in s.source.as_slice()) {
@@ -188,9 +196,9 @@ fn check_frontend(inout s: HostSession) -> i64 {
 
 // `CheckReport`: the diagnostics' report as the session's text, and their
 // count.
-fn check_report(inout s: HostSession) -> i64 {
+fn check_report(inout s: HostSession) -> i64 eff [Ffi[StdFs]] {
     if s.packaged {
-        return not_yet(inout s);
+        return package_report(inout s);
     }
     if s.count == 0 {
         return PASS_DONE;
@@ -329,7 +337,7 @@ fn emit_ir_input(inout s: HostSession) -> i64 {
 
 // Pass `which` with its argument: its count or 0, or -1 with its error
 // message as the session's text.
-pub fn dh_step(inout s: HostSession, which: u32, in arg: Slice[u8]) -> i64 {
+pub fn dh_step(inout s: HostSession, which: u32, in arg: Slice[u8]) -> i64 eff [Ffi[StdFs]] {
     if which == STEP_LOAD {
         s.source.clear();
         s.source.extend(in arg);
@@ -358,6 +366,8 @@ pub fn dh_step(inout s: HostSession, which: u32, in arg: Slice[u8]) -> i64 {
     if which == STEP_LOAD_BEGIN {
         s.graph.clear();
         s.packaged = false;
+        s.merged.clear();
+        s.pairs.clear();
         return LOAD_IN_DRIVER;
     }
     if which == STEP_GRAPH {
@@ -431,6 +441,15 @@ const DECIMAL: u64 = 10;
 const NO_RELATED: u64 = 0;
 const HELP_ABSENT: u64 = 0;
 const ONE_DIAGNOSTIC: u64 = 1;
+// A row of `graph_text`'s file table: the display's start and end, the
+// base, the text's start and end.
+const GRAPH_FILE_ROW: u64 = 5;
+const GRAPH_BASE: u64 = 2;
+const GRAPH_TEXT_START: u64 = 3;
+const GRAPH_TEXT_END: u64 = 4;
+// The file `localize_diagnostics_stream` names a diagnostic outside every
+// file.
+const UNLOCATED_FILE: Str = "Loom.toml";
 
 // `words` as little-endian bytes.
 fn word_bytes(in words: Slice[u64]) -> ChunkSeq[u8] {
@@ -600,6 +619,265 @@ fn diagnostic_fields(
     fields
 }
 
+// The byte ranges of the pair at `start` of a pairs stream: the mangled
+// text's, then the shown text's.
+fn pair_at(in pairs: Slice[u8], start: u64) -> (u64, u64, u64, u64) {
+    let mut at = start;
+    let mangled_len = read_word(in pairs, inout at);
+    let mangled = at;
+    at = wrapping_add(at, mangled_len);
+    let shown_len = read_word(in pairs, inout at);
+    let shown = at;
+    (mangled, wrapping_add(mangled, mangled_len), shown, wrapping_add(shown, shown_len))
+}
+
+// Whether the pair at `a` is before the pair at `b` in the order
+// `SourceMap::demangle` rewrites in: the longer mangled name first, equal
+// lengths by their bytes.
+fn pair_before(in pairs: Slice[u8], a: u64, b: u64) -> bool {
+    let (a_start, a_end, _, _) = pair_at(in pairs, a);
+    let (b_start, b_end, _, _) = pair_at(in pairs, b);
+    let a_len = wrapping_sub(a_end, a_start);
+    let b_len = wrapping_sub(b_end, b_start);
+    if a_len != b_len {
+        return a_len > b_len;
+    }
+    for i in 0..a_len {
+        let x = pairs.try_get(wrapping_add(a_start, i)).unwrap_or(0);
+        let y = pairs.try_get(wrapping_add(b_start, i)).unwrap_or(0);
+        if x != y {
+            return x < y;
+        }
+    }
+    false
+}
+
+// The pairs stream `localize_diagnostics_stream` reads: the count, then
+// each pair (`starts` are the offsets of the pairs in `pairs`), longest
+// mangled name first.
+fn sorted_pairs(in pairs: Slice[u8], in starts: Slice[u64]) -> ChunkSeq[u8] {
+    let mut sorted: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    put_u64(inout sorted, starts.len());
+    let mut used: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for _ in 0..starts.len() {
+        used.push(0);
+    }
+    for _ in 0..starts.len() {
+        let mut best: u64 = starts.len();
+        for i in 0..starts.len() {
+            if used.try_get(i).unwrap_or(1) != 0 {
+                continue;
+            }
+            if best == starts.len()
+                || pair_before(
+                    in pairs,
+                    starts.try_get(i).unwrap_or(0),
+                    starts.try_get(best).unwrap_or(0)
+                )
+            {
+                best = i;
+            }
+        }
+        let _ = used.try_set(best, 1);
+        let (mangled, mangled_end, shown, shown_end) = pair_at(
+            in pairs,
+            starts.try_get(best).unwrap_or(0)
+        );
+        put_len_bytes(inout sorted, in pairs[mangled..mangled_end]);
+        put_len_bytes(inout sorted, in pairs[shown..shown_end]);
+    }
+    sorted
+}
+
+// The files of a package graph for the checker: the files stream
+// `localize_diagnostics_stream` reads (the count, then per file its base,
+// display and text) and the joined source (every text and a newline, at
+// the file's base).
+struct GraphText {
+    files: ChunkSeq[u8],
+    joined: ChunkSeq[u8]
+}
+
+// The text of every file of the graph the session kept, from the input's
+// file and module tables (as `graph_file` reads them).
+fn graph_text(in graph: Slice[u8]) -> GraphText {
+    let mut at: u64 = 0;
+    let input_len = read_word(in graph, inout at);
+    let input = graph[at..wrapping_add(at, input_len)];
+    at = 0;
+    let packages = read_word(in input, inout at);
+    for _ in 0..packages {
+        let _ = read_range(in input, inout at);
+        let deps = read_word(in input, inout at);
+        for _ in 0..deps {
+            let _ = read_range(in input, inout at);
+            let _ = read_word(in input, inout at);
+        }
+        let optional = read_word(in input, inout at);
+        for _ in 0..optional {
+            let _ = read_range(in input, inout at);
+        }
+    }
+    let files = read_word(in input, inout at);
+    // Per file: its display's start and end, its base, its text's start
+    // and end.
+    let mut table: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for _ in 0..files {
+        let (start, end) = read_range(in input, inout at);
+        let base = read_word(in input, inout at);
+        table.push(start);
+        table.push(end);
+        table.push(base);
+        table.push(0);
+        table.push(0);
+    }
+    let modules = read_word(in input, inout at);
+    for _ in 0..modules {
+        let _ = read_word(in input, inout at);
+        let segments = read_word(in input, inout at);
+        for _ in 0..segments {
+            let _ = read_range(in input, inout at);
+        }
+        let module_file = read_word(in input, inout at);
+        let (start, end) = read_range(in input, inout at);
+        let row = wrapping_mul(module_file, GRAPH_FILE_ROW);
+        if module_file < files
+            && table.try_get(wrapping_add(row, GRAPH_TEXT_END)).unwrap_or(0) == 0
+        {
+            let _ = table.try_set(wrapping_add(row, GRAPH_TEXT_START), start);
+            let _ = table.try_set(wrapping_add(row, GRAPH_TEXT_END), end);
+        }
+    }
+    let mut result = GraphText { files: ChunkSeq::new[u8](), joined: ChunkSeq::new[u8]() };
+    put_u64(inout result.files, files);
+    for f in 0..files {
+        let row = wrapping_mul(f, GRAPH_FILE_ROW);
+        let display_start = table.try_get(row).unwrap_or(0);
+        let display_end = table.try_get(wrapping_add(row, 1)).unwrap_or(0);
+        let base = table.try_get(wrapping_add(row, GRAPH_BASE)).unwrap_or(0);
+        let text_start = table.try_get(wrapping_add(row, GRAPH_TEXT_START)).unwrap_or(0);
+        let text_end = table.try_get(wrapping_add(row, GRAPH_TEXT_END)).unwrap_or(0);
+        put_u64(inout result.files, base);
+        put_len_bytes(inout result.files, in input[display_start..display_end]);
+        put_len_bytes(inout result.files, in input[text_start..text_end]);
+        result.joined.extend(in input[text_start..text_end]);
+        result.joined.push(CH_LF);
+    }
+    result
+}
+
+// `CheckFrontend` of a package graph: the diagnostics of the checker over
+// the merged module (@vesper/check-diagnostics), in the session's fields
+// with their spans in the joined source; `NOT_YET` when the checker
+// declines the module or reports none (the checks after the front end
+// do not run over a package yet).
+fn check_package(inout s: HostSession) -> i64 {
+    if s.include_tests {
+        return not_yet(inout s);
+    }
+    let joined = graph_text(in s.graph.as_slice()).joined;
+    let text = match String::from_utf8(in joined.as_slice()) {
+        Option::Some(t) => t,
+        Option::None => return not_yet(inout s),
+    };
+    let bytes = word_bytes(in s.merged.as_slice());
+    let mut r = word_reader();
+    let merged = read_ast_words(inout r, in bytes.as_slice());
+    match checked_fields_of(in text.as_str(), in merged) {
+        CheckedFields::Fields(count, fields) => {
+            if count == 0 {
+                return not_yet(inout s);
+            }
+            s.count = count;
+            s.fields = fields;
+            PASS_DONE
+        },
+        CheckedFields::Declined(_) => not_yet(inout s),
+    }
+}
+
+// `CheckReport` of a package graph: the checker's diagnostics mapped to
+// their files (`localize_diagnostics_stream`) and printed as
+// `package_diagnostics` prints them, as JSON or against each file's text.
+fn package_report(inout s: HostSession) -> i64 eff [Ffi[StdFs]] {
+    let graph = graph_text(in s.graph.as_slice());
+    let localized = localize_diagnostics_stream(
+        in graph.files.as_slice(),
+        in s.pairs.as_slice(),
+        in s.fields.as_slice()
+    );
+    s.text.clear();
+    if s.json {
+        let mut json = package_diagnostics_json(in localized.as_slice());
+        json.push(CH_LF);
+        dh_print(STREAM_STDOUT, in json.as_slice());
+        return wrapping_i64(s.count);
+    }
+    let stream = localized.as_slice();
+    let mut at: u64 = 0;
+    let count = read_word(in stream, inout at);
+    let mut terminal: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    for _ in 0..count {
+        let display_len = read_word(in stream, inout at);
+        let display = stream[at..wrapping_add(at, display_len)];
+        at = wrapping_add(at, display_len);
+        let fields_start = at;
+        let code_len = read_word(in stream, inout at);
+        let code = stream[at..wrapping_add(at, code_len)];
+        at = wrapping_add(at, code_len);
+        let message_len = read_word(in stream, inout at);
+        let message = stream[at..wrapping_add(at, message_len)];
+        at = wrapping_add(at, message_len);
+        let _ = read_word(in stream, inout at);
+        let _ = read_word(in stream, inout at);
+        let related = read_word(in stream, inout at);
+        for _ in 0..related {
+            let _ = read_word(in stream, inout at);
+            let _ = read_word(in stream, inout at);
+            let label_len = read_word(in stream, inout at);
+            at = wrapping_add(at, label_len);
+        }
+        if read_word(in stream, inout at) == HELP_PRESENT {
+            let help_len = read_word(in stream, inout at);
+            at = wrapping_add(at, help_len);
+        }
+        if display == UNLOCATED_FILE.as_bytes() {
+            terminal.extend(in format_unlocated_error(in code, in message).as_slice());
+            continue;
+        }
+        let text = match graph_text_of(in graph.files.as_slice(), in display) {
+            Option::Some(t) => t,
+            Option::None => return not_yet(inout s),
+        };
+        let mut fields: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        put_u64(inout fields, ONE_DIAGNOSTIC);
+        fields.extend(in stream[fields_start..at]);
+        let report = report_of(in text.as_str(), in display, in fields, false);
+        terminal.extend(in report_text(in report.as_slice()).as_slice());
+    }
+    dh_print(STREAM_STDERR, in terminal.as_slice());
+    wrapping_i64(s.count)
+}
+
+// The text of the file shown as `display` in a files stream.
+fn graph_text_of(in files: Slice[u8], in display: Slice[u8]) -> Option[String] {
+    let mut at: u64 = 0;
+    let count = read_word(in files, inout at);
+    for _ in 0..count {
+        let _ = read_word(in files, inout at);
+        let shown_len = read_word(in files, inout at);
+        let shown = files[at..wrapping_add(at, shown_len)];
+        at = wrapping_add(at, shown_len);
+        let text_len = read_word(in files, inout at);
+        let text = files[at..wrapping_add(at, text_len)];
+        at = wrapping_add(at, text_len);
+        if shown == display {
+            return String::from_utf8(in text);
+        }
+    }
+    Option::None
+}
+
 // The assembled stream of the package graph the driver read: the
 // diagnostics of the assembly (and the parse errors of its modules) are
 // printed as `package_diagnostics` prints them, their count answers; a
@@ -614,25 +892,38 @@ pub fn dh_assembled(inout s: HostSession, in words: Slice[u64]) -> i64 eff [Ffi[
         return not_yet(inout s);
     }
     let modules = r.word(in bytes);
+    let mut asts: ChunkSeq[Ast] = ChunkSeq::new[Ast]();
     for _ in 0..modules {
         let _ = r.word(in bytes);
-        let _ = read_ast_words(inout r, in bytes);
+        asts.push(sink read_ast_words(inout r, in bytes));
     }
     if r.word(in bytes) != NO_SUGAR_ORIGINS {
         return not_yet(inout s);
     }
+    let mut merged = ast_merge(in asts);
     let public = r.word(in bytes);
     for _ in 0..public {
-        let _ = assembled_text(inout r, in bytes);
+        let name = assembled_text(inout r, in bytes);
+        let id = merged.names.intern(in name.as_slice()).id();
+        merged.m_public.push(id);
     }
+    // The qualified pairs: each mangled name's text, then its shown text.
+    let mut pairs: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut spans: ChunkSeq[u64] = ChunkSeq::new[u64]();
     let qualified = r.word(in bytes);
     for _ in 0..qualified {
-        let _ = assembled_text(inout r, in bytes);
-        let _ = assembled_text(inout r, in bytes);
+        let internal = assembled_text(inout r, in bytes);
+        let shown = assembled_text(inout r, in bytes);
+        spans.push(pairs.len());
+        put_len_bytes(inout pairs, in internal.as_slice());
+        put_len_bytes(inout pairs, in shown.as_slice());
     }
     let count = r.word(in bytes);
     if count == 0 {
         s.packaged = true;
+        s.merged.clear();
+        put_ast_words(inout s.merged, in merged);
+        s.pairs = sorted_pairs(in pairs.as_slice(), in spans.as_slice());
         return PASS_DONE;
     }
     // `package_diagnostics_json`'s stream, and the terminal report.
