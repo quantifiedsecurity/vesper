@@ -19,7 +19,14 @@ pub const PREFETCH_BATCH_PAGES: usize = 512;
 /// Ceiling on recorded hot pages (4 GiB of 4 KiB pages).
 pub const MAX_HOT_PAGES: usize = 1 << 20;
 const MAGIC: [u8; 4] = *b"AHS1";
-const HEADER_BYTES: usize = 16;
+/// The encoded form: the magic, `page_count` (LE u64) and `count` (LE u32),
+/// then `count` indices (LE u32).
+pub(crate) const HEADER_BYTES: usize = 16;
+const PAGE_COUNT_OFFSET: usize = MAGIC.len();
+const COUNT_OFFSET: usize = PAGE_COUNT_OFFSET + size_of::<u64>();
+pub(crate) const INDEX_BYTES: usize = size_of::<u32>();
+/// `hotset_runs` writes `(start, pages)` words per run.
+const RUN_WORDS: usize = 2;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HotSetError {
@@ -102,11 +109,11 @@ impl HotSet {
     pub fn runs(&self, batch: usize) -> Result<Vec<PageRun>, HotSetError> {
         {
             let pages: Vec<u64> = self.pages.iter().map(|&p| p as u64).collect();
-            let mut out = vec![0u64; 2 * pages.len()];
+            let mut out = vec![0u64; RUN_WORDS * pages.len()];
             let n = crate::binding::hotset_runs(&pages, batch as u64, &mut out)
                 .map_err(HotSetError::from)?;
             Ok(out
-                .as_chunks::<2>()
+                .as_chunks::<RUN_WORDS>()
                 .0
                 .iter()
                 .take(n as usize)
@@ -136,7 +143,7 @@ impl HotSet {
     /// `"AHS1" || page_count (LE u64) || count (LE u32) || count × index
     /// (LE u32)`, indices strictly increasing.
     pub fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(HEADER_BYTES + 4 * self.pages.len());
+        let mut out = Vec::with_capacity(HEADER_BYTES + INDEX_BYTES * self.pages.len());
         out.extend_from_slice(&MAGIC);
         out.extend_from_slice(&(self.page_count as u64).to_le_bytes());
         out.extend_from_slice(&(self.pages.len() as u32).to_le_bytes());
@@ -152,9 +159,9 @@ impl HotSet {
             // rejects a bad header, a count above MAX_HOT_PAGES and a body
             // that is not exactly the count's size before writing.
             let declared = bytes
-                .get(12..16)
+                .get(COUNT_OFFSET..HEADER_BYTES)
                 .map_or(0, |b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize);
-            let room = (bytes.len().saturating_sub(HEADER_BYTES) / 4)
+            let room = (bytes.len().saturating_sub(HEADER_BYTES) / INDEX_BYTES)
                 .min(MAX_HOT_PAGES)
                 .min(declared);
             let mut out = vec![0u64; room];
@@ -176,21 +183,26 @@ impl HotSet {
         if bytes.len() < HEADER_BYTES {
             return Err(HotSetError::Truncated);
         }
-        if bytes[0..4] != MAGIC {
+        if bytes[..PAGE_COUNT_OFFSET] != MAGIC {
             return Err(HotSetError::BadMagic);
         }
-        let page_count = u64::from_le_bytes(bytes[4..12].try_into().expect("8"));
+        let page_count = u64::from_le_bytes(
+            bytes[PAGE_COUNT_OFFSET..COUNT_OFFSET]
+                .try_into()
+                .expect("8"),
+        );
         if page_count != expected_page_count as u64 {
             return Err(HotSetError::OutOfRange {
                 index: expected_page_count,
             });
         }
-        let count = u32::from_le_bytes(bytes[12..16].try_into().expect("4")) as usize;
+        let count =
+            u32::from_le_bytes(bytes[COUNT_OFFSET..HEADER_BYTES].try_into().expect("4")) as usize;
         if count > MAX_HOT_PAGES {
             return Err(HotSetError::TooMany);
         }
         let body = &bytes[HEADER_BYTES..];
-        let need = count.checked_mul(4).ok_or(HotSetError::TooMany)?;
+        let need = count.checked_mul(INDEX_BYTES).ok_or(HotSetError::TooMany)?;
         if body.len() < need {
             return Err(HotSetError::Truncated);
         }
@@ -198,7 +210,7 @@ impl HotSet {
             return Err(HotSetError::TrailingBytes);
         }
         let mut pages = Vec::with_capacity(count);
-        for c in body.as_chunks::<4>().0 {
+        for c in body.as_chunks::<INDEX_BYTES>().0 {
             let i = u32::from_le_bytes(*c) as usize;
             if i >= expected_page_count {
                 return Err(HotSetError::OutOfRange { index: i });

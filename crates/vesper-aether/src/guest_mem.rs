@@ -14,6 +14,13 @@ use crate::virtio::{AuthorizedRange, DeviceAccess};
 pub const MAX_GUEST_RAM_BYTES: u64 = 1 << 30;
 /// Region count ceiling.
 pub const MAX_GUEST_REGIONS: usize = 16;
+/// Words per region of a `(gpa, len)` layout.
+pub(crate) const LAYOUT_WORDS_PER_REGION: usize = 2;
+/// Every region's `(gpa, len)` words.
+pub(crate) const MAX_LAYOUT_WORDS: usize = LAYOUT_WORDS_PER_REGION * MAX_GUEST_REGIONS;
+/// Words per region of the port's `(gpa, offset, len)` table.
+#[cfg(feature = "vesper-port")]
+const TABLE_WORDS_PER_REGION: usize = 3;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MemError {
@@ -61,17 +68,17 @@ impl GuestMemory {
     pub fn new(layout: &[(u64, u64)]) -> Result<Self, MemError> {
         #[cfg(feature = "vesper-port")]
         {
-            let mut flat = Vec::with_capacity(layout.len() * 2);
+            let mut flat = Vec::with_capacity(layout.len() * LAYOUT_WORDS_PER_REGION);
             for &(gpa, len) in layout {
                 flat.push(gpa);
                 flat.push(len);
             }
-            let mut table = vec![0u64; layout.len() * 3];
+            let mut table = vec![0u64; layout.len() * TABLE_WORDS_PER_REGION];
             let total =
                 crate::binding::guest_mem_plan(&flat, &mut table).map_err(MemError::from)?;
             let total_usize = usize::try_from(total).map_err(|_| MemError::TooLarge)?;
             let mut regions = Vec::with_capacity(layout.len());
-            for chunk in table.as_chunks::<3>().0 {
+            for chunk in table.as_chunks::<TABLE_WORDS_PER_REGION>().0 {
                 regions.push(Region {
                     gpa: chunk[0],
                     offset: usize::try_from(chunk[1]).map_err(|_| MemError::TooLarge)?,
@@ -145,12 +152,12 @@ impl GuestMemory {
     /// The layout as `(gpa, len)` word pairs in `out`, without allocating;
     /// returns the number of words written.
     #[cfg_attr(not(feature = "vesper-port"), allow(dead_code))]
-    pub(crate) fn layout_words(&self, out: &mut [u64; 2 * MAX_GUEST_REGIONS]) -> usize {
+    pub(crate) fn layout_words(&self, out: &mut [u64; MAX_LAYOUT_WORDS]) -> usize {
         for (i, r) in self.regions.iter().enumerate() {
-            out[2 * i] = r.gpa;
-            out[2 * i + 1] = r.len as u64;
+            out[LAYOUT_WORDS_PER_REGION * i] = r.gpa;
+            out[LAYOUT_WORDS_PER_REGION * i + 1] = r.len as u64;
         }
-        2 * self.regions.len()
+        LAYOUT_WORDS_PER_REGION * self.regions.len()
     }
 
     /// All of guest RAM as one slice, with its `(gpa, offset, len)` region

@@ -74,14 +74,22 @@ pub enum KafkaCompression {
     Lz4,
     Zstd,
 }
+/// The compression codec ids of a batch's attributes.
+mod codec_id {
+    pub const NONE: i16 = 0;
+    pub const GZIP: i16 = 1;
+    pub const SNAPPY: i16 = 2;
+    pub const LZ4: i16 = 3;
+    pub const ZSTD: i16 = 4;
+}
 impl KafkaCompression {
     pub(crate) fn code(self) -> i16 {
         match self {
-            Self::None => 0,
-            Self::Gzip => 1,
-            Self::Snappy => 2,
-            Self::Lz4 => 3,
-            Self::Zstd => 4,
+            Self::None => codec_id::NONE,
+            Self::Gzip => codec_id::GZIP,
+            Self::Snappy => codec_id::SNAPPY,
+            Self::Lz4 => codec_id::LZ4,
+            Self::Zstd => codec_id::ZSTD,
         }
     }
 }
@@ -137,17 +145,41 @@ impl Fail {
             Self::Io(_) => true,
             Self::Code(c, _) => matches!(
                 *c,
-                3 | 5 | 6 | 7 | 13 | 14 | 15 | 16 | 19 | 20 | 51 | 74 | 75 | 88 | 89
+                code::UNKNOWN_TOPIC_OR_PARTITION
+                    | code::LEADER_NOT_AVAILABLE
+                    | code::NOT_LEADER_OR_FOLLOWER
+                    | code::REQUEST_TIMED_OUT
+                    | code::NETWORK_EXCEPTION
+                    | code::COORDINATOR_LOAD_IN_PROGRESS
+                    | code::COORDINATOR_NOT_AVAILABLE
+                    | code::NOT_COORDINATOR
+                    | code::NOT_ENOUGH_REPLICAS
+                    | code::NOT_ENOUGH_REPLICAS_AFTER_APPEND
+                    | code::CONCURRENT_TRANSACTIONS
+                    | code::FENCED_LEADER_EPOCH
+                    | code::UNKNOWN_LEADER_EPOCH
+                    | code::UNSTABLE_OFFSET_COMMIT
+                    | code::THROTTLING_QUOTA_EXCEEDED
             ),
             _ => false,
         }
     }
     /// The coordinator moved or is not ready: look it up again.
     pub(crate) fn coordinator_moved(&self) -> bool {
-        matches!(self.code(), Some(14..=16))
+        matches!(
+            self.code(),
+            Some(
+                code::COORDINATOR_LOAD_IN_PROGRESS
+                    | code::COORDINATOR_NOT_AVAILABLE
+                    | code::NOT_COORDINATOR
+            )
+        )
     }
     pub(crate) fn fenced(&self) -> bool {
-        matches!(self.code(), Some(47 | 90 | 82))
+        matches!(
+            self.code(),
+            Some(code::INVALID_PRODUCER_EPOCH | code::PRODUCER_FENCED | code::FENCED_INSTANCE_ID)
+        )
     }
     pub(crate) fn error(&self) -> Error {
         match self {
@@ -155,28 +187,30 @@ impl Fail {
             Self::Io(_) => Error::Kafka("unavailable"),
             Self::Proto(_) => Error::Kafka("malformed response"),
             Self::Code(c, _) => Error::Kafka(match *c {
-                1 => "offset out of range",
-                2 => "corrupt message",
-                3 => "unknown topic or partition",
-                10 | 18 => "batch too large",
-                22 => "illegal generation",
-                25 => "unknown member",
-                27 => "rebalance in progress",
-                29 => "topic authorization failed",
-                30 => "group authorization failed",
-                31 => "cluster authorization failed",
-                33 => "unsupported sasl mechanism",
-                34 => "illegal sasl state",
-                35 => "unsupported api version",
-                36 => "topic exists",
-                45 => "out of order sequence",
-                47 | 90 => "producer fenced",
-                48 => "invalid transaction state",
-                49 => "invalid producer id mapping",
-                53 => "transactional id authorization failed",
-                58 => "sasl authentication failed",
-                59 => "unknown producer id",
-                82 => "fenced instance id",
+                code::OFFSET_OUT_OF_RANGE => "offset out of range",
+                code::CORRUPT_MESSAGE => "corrupt message",
+                code::UNKNOWN_TOPIC_OR_PARTITION => "unknown topic or partition",
+                code::MESSAGE_TOO_LARGE | code::RECORD_LIST_TOO_LARGE => "batch too large",
+                code::ILLEGAL_GENERATION => "illegal generation",
+                code::UNKNOWN_MEMBER_ID => "unknown member",
+                code::REBALANCE_IN_PROGRESS => "rebalance in progress",
+                code::TOPIC_AUTHORIZATION_FAILED => "topic authorization failed",
+                code::GROUP_AUTHORIZATION_FAILED => "group authorization failed",
+                code::CLUSTER_AUTHORIZATION_FAILED => "cluster authorization failed",
+                code::UNSUPPORTED_SASL_MECHANISM => "unsupported sasl mechanism",
+                code::ILLEGAL_SASL_STATE => "illegal sasl state",
+                code::UNSUPPORTED_VERSION => "unsupported api version",
+                code::TOPIC_ALREADY_EXISTS => "topic exists",
+                code::OUT_OF_ORDER_SEQUENCE_NUMBER => "out of order sequence",
+                code::INVALID_PRODUCER_EPOCH | code::PRODUCER_FENCED => "producer fenced",
+                code::INVALID_TXN_STATE => "invalid transaction state",
+                code::INVALID_PRODUCER_ID_MAPPING => "invalid producer id mapping",
+                code::TRANSACTIONAL_ID_AUTHORIZATION_FAILED => {
+                    "transactional id authorization failed"
+                }
+                code::SASL_AUTHENTICATION_FAILED => "sasl authentication failed",
+                code::UNKNOWN_PRODUCER_ID => "unknown producer id",
+                code::FENCED_INSTANCE_ID => "fenced instance id",
                 c if Self::Code(c, String::new()).retriable() => "unavailable",
                 _ => "broker error",
             }),
@@ -192,43 +226,97 @@ pub(crate) type KResult<T> = Result<T, Fail>;
 
 fn code_name(c: i16) -> &'static str {
     match c {
-        -1 => "UNKNOWN_SERVER_ERROR",
-        1 => "OFFSET_OUT_OF_RANGE",
-        2 => "CORRUPT_MESSAGE",
-        3 => "UNKNOWN_TOPIC_OR_PARTITION",
-        5 => "LEADER_NOT_AVAILABLE",
-        6 => "NOT_LEADER_OR_FOLLOWER",
-        7 => "REQUEST_TIMED_OUT",
-        10 => "MESSAGE_TOO_LARGE",
-        14 => "COORDINATOR_LOAD_IN_PROGRESS",
-        15 => "COORDINATOR_NOT_AVAILABLE",
-        16 => "NOT_COORDINATOR",
-        18 => "RECORD_LIST_TOO_LARGE",
-        22 => "ILLEGAL_GENERATION",
-        25 => "UNKNOWN_MEMBER_ID",
-        27 => "REBALANCE_IN_PROGRESS",
-        33 => "UNSUPPORTED_SASL_MECHANISM",
-        34 => "ILLEGAL_SASL_STATE",
-        35 => "UNSUPPORTED_VERSION",
-        36 => "TOPIC_ALREADY_EXISTS",
-        45 => "OUT_OF_ORDER_SEQUENCE_NUMBER",
-        46 => "DUPLICATE_SEQUENCE_NUMBER",
-        47 => "INVALID_PRODUCER_EPOCH",
-        48 => "INVALID_TXN_STATE",
-        49 => "INVALID_PRODUCER_ID_MAPPING",
-        51 => "CONCURRENT_TRANSACTIONS",
-        58 => "SASL_AUTHENTICATION_FAILED",
-        59 => "UNKNOWN_PRODUCER_ID",
-        79 => "MEMBER_ID_REQUIRED",
-        82 => "FENCED_INSTANCE_ID",
-        88 => "UNSTABLE_OFFSET_COMMIT",
-        90 => "PRODUCER_FENCED",
+        code::UNKNOWN_SERVER_ERROR => "UNKNOWN_SERVER_ERROR",
+        code::OFFSET_OUT_OF_RANGE => "OFFSET_OUT_OF_RANGE",
+        code::CORRUPT_MESSAGE => "CORRUPT_MESSAGE",
+        code::UNKNOWN_TOPIC_OR_PARTITION => "UNKNOWN_TOPIC_OR_PARTITION",
+        code::LEADER_NOT_AVAILABLE => "LEADER_NOT_AVAILABLE",
+        code::NOT_LEADER_OR_FOLLOWER => "NOT_LEADER_OR_FOLLOWER",
+        code::REQUEST_TIMED_OUT => "REQUEST_TIMED_OUT",
+        code::MESSAGE_TOO_LARGE => "MESSAGE_TOO_LARGE",
+        code::COORDINATOR_LOAD_IN_PROGRESS => "COORDINATOR_LOAD_IN_PROGRESS",
+        code::COORDINATOR_NOT_AVAILABLE => "COORDINATOR_NOT_AVAILABLE",
+        code::NOT_COORDINATOR => "NOT_COORDINATOR",
+        code::RECORD_LIST_TOO_LARGE => "RECORD_LIST_TOO_LARGE",
+        code::ILLEGAL_GENERATION => "ILLEGAL_GENERATION",
+        code::UNKNOWN_MEMBER_ID => "UNKNOWN_MEMBER_ID",
+        code::REBALANCE_IN_PROGRESS => "REBALANCE_IN_PROGRESS",
+        code::UNSUPPORTED_SASL_MECHANISM => "UNSUPPORTED_SASL_MECHANISM",
+        code::ILLEGAL_SASL_STATE => "ILLEGAL_SASL_STATE",
+        code::UNSUPPORTED_VERSION => "UNSUPPORTED_VERSION",
+        code::TOPIC_ALREADY_EXISTS => "TOPIC_ALREADY_EXISTS",
+        code::OUT_OF_ORDER_SEQUENCE_NUMBER => "OUT_OF_ORDER_SEQUENCE_NUMBER",
+        code::DUPLICATE_SEQUENCE_NUMBER => "DUPLICATE_SEQUENCE_NUMBER",
+        code::INVALID_PRODUCER_EPOCH => "INVALID_PRODUCER_EPOCH",
+        code::INVALID_TXN_STATE => "INVALID_TXN_STATE",
+        code::INVALID_PRODUCER_ID_MAPPING => "INVALID_PRODUCER_ID_MAPPING",
+        code::CONCURRENT_TRANSACTIONS => "CONCURRENT_TRANSACTIONS",
+        code::SASL_AUTHENTICATION_FAILED => "SASL_AUTHENTICATION_FAILED",
+        code::UNKNOWN_PRODUCER_ID => "UNKNOWN_PRODUCER_ID",
+        code::MEMBER_ID_REQUIRED => "MEMBER_ID_REQUIRED",
+        code::FENCED_INSTANCE_ID => "FENCED_INSTANCE_ID",
+        code::UNSTABLE_OFFSET_COMMIT => "UNSTABLE_OFFSET_COMMIT",
+        code::PRODUCER_FENCED => "PRODUCER_FENCED",
         _ => "ERROR",
     }
 }
 
 /// A malformed or truncated response.
 pub(crate) const MALFORMED: Fail = Fail::Proto("malformed response");
+
+/// Broker error codes.
+pub(crate) mod code {
+    pub const NONE: i16 = 0;
+    pub const UNKNOWN_SERVER_ERROR: i16 = -1;
+    pub const OFFSET_OUT_OF_RANGE: i16 = 1;
+    pub const CORRUPT_MESSAGE: i16 = 2;
+    pub const UNKNOWN_TOPIC_OR_PARTITION: i16 = 3;
+    pub const LEADER_NOT_AVAILABLE: i16 = 5;
+    pub const NOT_LEADER_OR_FOLLOWER: i16 = 6;
+    pub const REQUEST_TIMED_OUT: i16 = 7;
+    pub const MESSAGE_TOO_LARGE: i16 = 10;
+    pub const NETWORK_EXCEPTION: i16 = 13;
+    pub const COORDINATOR_LOAD_IN_PROGRESS: i16 = 14;
+    pub const COORDINATOR_NOT_AVAILABLE: i16 = 15;
+    pub const NOT_COORDINATOR: i16 = 16;
+    pub const RECORD_LIST_TOO_LARGE: i16 = 18;
+    pub const NOT_ENOUGH_REPLICAS: i16 = 19;
+    pub const NOT_ENOUGH_REPLICAS_AFTER_APPEND: i16 = 20;
+    pub const ILLEGAL_GENERATION: i16 = 22;
+    pub const UNKNOWN_MEMBER_ID: i16 = 25;
+    pub const REBALANCE_IN_PROGRESS: i16 = 27;
+    pub const TOPIC_AUTHORIZATION_FAILED: i16 = 29;
+    pub const GROUP_AUTHORIZATION_FAILED: i16 = 30;
+    pub const CLUSTER_AUTHORIZATION_FAILED: i16 = 31;
+    pub const UNSUPPORTED_SASL_MECHANISM: i16 = 33;
+    pub const ILLEGAL_SASL_STATE: i16 = 34;
+    pub const UNSUPPORTED_VERSION: i16 = 35;
+    pub const TOPIC_ALREADY_EXISTS: i16 = 36;
+    pub const OUT_OF_ORDER_SEQUENCE_NUMBER: i16 = 45;
+    pub const DUPLICATE_SEQUENCE_NUMBER: i16 = 46;
+    pub const INVALID_PRODUCER_EPOCH: i16 = 47;
+    pub const INVALID_TXN_STATE: i16 = 48;
+    pub const INVALID_PRODUCER_ID_MAPPING: i16 = 49;
+    pub const CONCURRENT_TRANSACTIONS: i16 = 51;
+    pub const TRANSACTIONAL_ID_AUTHORIZATION_FAILED: i16 = 53;
+    pub const SASL_AUTHENTICATION_FAILED: i16 = 58;
+    pub const UNKNOWN_PRODUCER_ID: i16 = 59;
+    pub const FENCED_LEADER_EPOCH: i16 = 74;
+    pub const UNKNOWN_LEADER_EPOCH: i16 = 75;
+    pub const MEMBER_ID_REQUIRED: i16 = 79;
+    pub const FENCED_INSTANCE_ID: i16 = 82;
+    pub const UNSTABLE_OFFSET_COMMIT: i16 = 88;
+    pub const THROTTLING_QUOTA_EXCEEDED: i16 = 89;
+    pub const PRODUCER_FENCED: i16 = 90;
+}
+
+/// ListOffsets' timestamps for the latest and the earliest offset.
+pub(crate) const LATEST_TIMESTAMP: i64 = -1;
+pub(crate) const EARLIEST_TIMESTAMP: i64 = -2;
+/// The generation of offsets committed outside a group generation.
+pub(crate) const NO_GENERATION: i32 = -1;
+/// A null key, value or string length on the wire.
+pub(crate) const NULL_LENGTH: i64 = -1;
 
 // ----------------------------------------------------------------------
 // API keys and versions
@@ -530,11 +618,12 @@ impl Conn {
     }
 
     pub(crate) fn recv(&mut self, corr: i32, flex_header: bool) -> KResult<Vec<u8>> {
-        let mut len = [0u8; 4];
+        let mut len = [0u8; size_of::<i32>()];
         self.stream.read_exact(&mut len).map_err(io_fail)?;
         let len = i32::from_be_bytes(len);
         let len = usize::try_from(len).map_err(|_| MALFORMED)?;
-        if len < 4 || len > self.settings.max_response {
+        // A response holds at least its correlation id.
+        if len < size_of::<i32>() || len > self.settings.max_response {
             return Err(Fail::Proto("response size"));
         }
         let mut body = vec![0u8; len];
@@ -572,6 +661,91 @@ fn host_of(addr: &str) -> &str {
 // Record batches
 // ----------------------------------------------------------------------
 
+/// Bytes of a varint at most.
+const MAX_VARINT_BYTES: usize = 10;
+/// Encoded bytes a record takes at most beyond its key, value and header
+/// bytes: six varints (length, timestamp, offset, key, value and header
+/// count) and the attributes byte; and two varints per header.
+const RECORD_OVERHEAD_BYTES: usize = 6 * MAX_VARINT_BYTES + 1;
+const HEADER_OVERHEAD_BYTES: usize = 2 * MAX_VARINT_BYTES;
+/// `kw_encode_records`' words per record: timestamp, key length, value
+/// length and header count.
+const META_WORDS: usize = 4;
+
+/// A batch's bytes before its body (base offset and length), where its
+/// CRC-32C sits, where the attributes it covers start, and its header size.
+const BATCH_LOG_OVERHEAD: usize = 12;
+const BATCH_CRC_AT: std::ops::Range<usize> = 17..21;
+const BATCH_ATTRIBUTES_AT: usize = 21;
+const BATCH_HEADER_BYTES: usize = 61;
+/// Attribute bits: the codec, a transactional batch, a control batch.
+const ATTR_CODEC_MASK: i64 = 0x7;
+const ATTR_TRANSACTIONAL: i16 = 1 << 4;
+const ATTR_CONTROL: i64 = 1 << 5;
+
+/// `kw_batch_head`'s words: the kind, then for a batch the base offset,
+/// body start and end, stored CRC, attributes, last offset delta, base
+/// timestamp, producer id, record count and the failure to raise after
+/// the CRC check.
+mod head {
+    pub const KIND: usize = 0;
+    pub const BASE_OFFSET: usize = 1;
+    pub const START: usize = 2;
+    pub const END: usize = 3;
+    pub const CRC: usize = 4;
+    pub const ATTRIBUTES: usize = 5;
+    pub const LAST_DELTA: usize = 6;
+    pub const BASE_TS: usize = 7;
+    pub const PRODUCER_ID: usize = 8;
+    pub const COUNT: usize = 9;
+    pub const FAILURE: usize = 10;
+    /// Kinds: no whole batch left, a batch, a negative batch length, a
+    /// legacy magic.
+    pub const KIND_END: i64 = 0;
+    pub const KIND_BATCH: i64 = 1;
+    pub const KIND_BAD_LENGTH: i64 = 2;
+    pub const KIND_LEGACY: i64 = 4;
+    /// Failures: none, malformed.
+    pub const FAILURE_NONE: i64 = 0;
+    pub const FAILURE_MALFORMED: i64 = 1;
+}
+
+/// `kw_decode_records`' results: success, the failures, and a header
+/// buffer too short.
+mod decoded {
+    pub const OK: u64 = 0;
+    pub const RECORD_LENGTH: u64 = 1;
+    pub const RECORD_HEADERS: u64 = 2;
+    pub const TRAILING_BYTES: u64 = 3;
+    pub const RECORD_OFFSET: u64 = 4;
+    pub const CONTROL_RECORD: u64 = 5;
+    pub const HEADERS_FULL: u64 = 7;
+    /// Its cursor words.
+    pub const CURSOR_WORDS: usize = 3;
+    /// Words per record: offset, timestamp, key start and length, value
+    /// start and length, header count.
+    pub const RECORD_WORDS: usize = 7;
+    pub const OFFSET: usize = 0;
+    pub const TIMESTAMP: usize = 1;
+    pub const KEY_AT: usize = 2;
+    pub const KEY_LEN: usize = 3;
+    pub const VALUE_AT: usize = 4;
+    pub const VALUE_LEN: usize = 5;
+    pub const HEADERS: usize = 6;
+    /// Words per header: key start and length, value start and length.
+    pub const HEADER_WORDS: usize = 4;
+    pub const HEADER_KEY_AT: usize = 0;
+    pub const HEADER_KEY_LEN: usize = 1;
+    pub const HEADER_VALUE_AT: usize = 2;
+    pub const HEADER_VALUE_LEN: usize = 3;
+    /// Headers per record the header buffer first has room for, and its
+    /// most words per raw byte (a header takes two bytes at least).
+    pub const FIRST_HEADERS_PER_RECORD: usize = 4;
+    pub const HEADER_WORDS_PER_BYTE: usize = 2;
+    /// The control marker: a commit (else an abort; negative is none).
+    pub const COMMIT: i64 = 1;
+}
+
 /// Producer identity stamped on a batch.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ProducerStamp {
@@ -594,7 +768,7 @@ impl ProducerStamp {
 /// (`kw_encode_records`, vesper/src/kafka_wire.ves).
 pub(crate) fn encode_records(records: &[KafkaRecord], base_ts: i64) -> KResult<Vec<u8>> {
     let mut data = Vec::new();
-    let mut meta = Vec::with_capacity(records.len() * 4);
+    let mut meta = Vec::with_capacity(records.len() * META_WORDS);
     let mut hdr = Vec::new();
     // Every varint takes at most 10 bytes: per record the length,
     // timestamp, offset, key, value and header-count varints and the
@@ -605,7 +779,7 @@ pub(crate) fn encode_records(records: &[KafkaRecord], base_ts: i64) -> KResult<V
         meta.push(r.timestamp);
         for field in [&r.key, &r.value] {
             match field {
-                None => meta.push(-1),
+                None => meta.push(NULL_LENGTH),
                 Some(b) => {
                     meta.push(len_of(b)?);
                     data.extend_from_slice(b);
@@ -619,7 +793,7 @@ pub(crate) fn encode_records(records: &[KafkaRecord], base_ts: i64) -> KResult<V
             data.extend_from_slice(k.as_bytes());
             data.extend_from_slice(v);
         }
-        bound += 61 + 20 * r.headers.len();
+        bound += RECORD_OVERHEAD_BYTES + HEADER_OVERHEAD_BYTES * r.headers.len();
     }
     let mut out = vec![0u8; bound + data.len()];
     let n = crate::port::binding::kw_encode_records(
@@ -654,7 +828,7 @@ pub(crate) fn encode_batch(
     let payload = compress(compression, &raw)?;
     let mut attributes = compression.code();
     if stamp.transactional {
-        attributes |= 1 << 4;
+        attributes |= ATTR_TRANSACTIONAL;
     }
     let mut batch = crate::port::binding::kw_batch_frame(
         &payload,
@@ -668,8 +842,8 @@ pub(crate) fn encode_batch(
     )
     .map_err(|_| Fail::Local(Error::Overflow))?;
     // The CRC-32C covers attributes to the end; it sits at [17..21].
-    let crc = crc32c::crc32c(&batch[21..]);
-    batch[17..21].copy_from_slice(&crc.to_be_bytes());
+    let crc = crc32c::crc32c(&batch[BATCH_ATTRIBUTES_AT..]);
+    batch[BATCH_CRC_AT].copy_from_slice(&crc.to_be_bytes());
     Ok(batch)
 }
 
@@ -696,29 +870,42 @@ pub(crate) fn decode_batches(bytes: &[u8], max_decoded: usize) -> KResult<Vec<Ba
         // The header reads are the port's (`kw_batch_head`); see there for
         // the words.
         let h = crate::port::binding::kw_batch_head(bytes, at);
-        match h[0] {
-            0 => break,
-            1 => {}
-            2 => return Err(Fail::Proto("batch length")),
-            4 => return Err(Fail::Proto("legacy message format")),
+        match h[head::KIND] {
+            head::KIND_END => break,
+            head::KIND_BATCH => {}
+            head::KIND_BAD_LENGTH => return Err(Fail::Proto("batch length")),
+            head::KIND_LEGACY => return Err(Fail::Proto("legacy message format")),
             _ => return Err(MALFORMED),
         }
-        let (start, end) = (h[2] as usize, h[3] as usize);
+        let (start, end) = (h[head::START] as usize, h[head::END] as usize);
         let body = &bytes[start..end];
-        if crc32c::crc32c(&body[9..]) != h[4] as u32 {
+        if crc32c::crc32c(&body[BATCH_ATTRIBUTES_AT - BATCH_LOG_OVERHEAD..]) != h[head::CRC] as u32
+        {
             return Err(Fail::Proto("batch checksum"));
         }
-        match h[10] {
-            0 => {}
-            1 => return Err(MALFORMED),
+        match h[head::FAILURE] {
+            head::FAILURE_NONE => {}
+            head::FAILURE_MALFORMED => return Err(MALFORMED),
             _ => return Err(Fail::Proto("batch header")),
         }
-        let (base_offset, attributes, last_delta) = (h[1], h[5], h[6]);
-        let (base_ts, producer_id, count) = (h[7], h[8], h[9] as i32);
-        let transactional = attributes & (1 << 4) != 0;
-        let is_control = attributes & (1 << 5) != 0;
-        let codec = (attributes & 0x7) as i16;
-        let raw = decompress(codec, &body[49..], max_decoded)?;
+        let (base_offset, attributes, last_delta) = (
+            h[head::BASE_OFFSET],
+            h[head::ATTRIBUTES],
+            h[head::LAST_DELTA],
+        );
+        let (base_ts, producer_id, count) = (
+            h[head::BASE_TS],
+            h[head::PRODUCER_ID],
+            h[head::COUNT] as i32,
+        );
+        let transactional = attributes & i64::from(ATTR_TRANSACTIONAL) != 0;
+        let is_control = attributes & ATTR_CONTROL != 0;
+        let codec = (attributes & ATTR_CODEC_MASK) as i16;
+        let raw = decompress(
+            codec,
+            &body[BATCH_HEADER_BYTES - BATCH_LOG_OVERHEAD..],
+            max_decoded,
+        )?;
         let (control, records) = decode_records(&raw, count, base_offset, base_ts, is_control)?;
         out.push(Batch {
             base_offset,
@@ -749,9 +936,14 @@ pub(crate) fn decode_records(
     if n_rec > raw.len() {
         return Err(MALFORMED);
     }
-    let mut cur = [0u64; 3];
-    let mut out_rec = vec![0i64; n_rec * 7];
-    let mut out_hdr = vec![0u64; (n_rec * 16).min(raw.len() * 2)];
+    let mut cur = [0u64; decoded::CURSOR_WORDS];
+    let mut out_rec = vec![0i64; n_rec * decoded::RECORD_WORDS];
+    let max_hdr = raw.len() * decoded::HEADER_WORDS_PER_BYTE;
+    let mut out_hdr = vec![
+        0u64;
+        (n_rec * decoded::FIRST_HEADERS_PER_RECORD * decoded::HEADER_WORDS)
+            .min(max_hdr)
+    ];
     let mut out_ctrl = [-1i64; 1];
     let mut status = crate::port::binding::kw_decode_records(
         raw,
@@ -764,8 +956,8 @@ pub(crate) fn decode_records(
         &mut out_hdr,
         &mut out_ctrl,
     );
-    if status == 7 {
-        out_hdr.resize(raw.len() * 2, 0);
+    if status == decoded::HEADERS_FULL {
+        out_hdr.resize(max_hdr, 0);
         status = crate::port::binding::kw_decode_records(
             raw,
             n_rec as u64,
@@ -779,19 +971,19 @@ pub(crate) fn decode_records(
         );
     }
     match status {
-        0 => {}
-        1 => return Err(Fail::Proto("record length")),
-        2 => return Err(Fail::Proto("record headers")),
-        3 => return Err(Fail::Proto("record trailing bytes")),
-        4 => return Err(Fail::Proto("record offset")),
-        5 => return Err(Fail::Proto("control record")),
+        decoded::OK => {}
+        decoded::RECORD_LENGTH => return Err(Fail::Proto("record length")),
+        decoded::RECORD_HEADERS => return Err(Fail::Proto("record headers")),
+        decoded::TRAILING_BYTES => return Err(Fail::Proto("record trailing bytes")),
+        decoded::RECORD_OFFSET => return Err(Fail::Proto("record offset")),
+        decoded::CONTROL_RECORD => return Err(Fail::Proto("control record")),
         _ => return Err(MALFORMED),
     }
     let control = if is_control {
         if out_ctrl[0] < 0 {
             return Err(Fail::Proto("control record"));
         }
-        Some(out_ctrl[0] == 1)
+        Some(out_ctrl[0] == decoded::COMMIT)
     } else {
         None
     };
@@ -799,32 +991,32 @@ pub(crate) fn decode_records(
     if !is_control {
         let mut h_idx = 0usize;
         for i in 0..n_rec {
-            let rb = i * 7;
-            let offset = out_rec[rb];
-            let timestamp = out_rec[rb + 1];
-            let key = if out_rec[rb + 3] < 0 {
+            let rb = i * decoded::RECORD_WORDS;
+            let offset = out_rec[rb + decoded::OFFSET];
+            let timestamp = out_rec[rb + decoded::TIMESTAMP];
+            let key = if out_rec[rb + decoded::KEY_LEN] < 0 {
                 None
             } else {
-                let s = out_rec[rb + 2] as usize;
-                Some(raw[s..s + out_rec[rb + 3] as usize].to_vec())
+                let s = out_rec[rb + decoded::KEY_AT] as usize;
+                Some(raw[s..s + out_rec[rb + decoded::KEY_LEN] as usize].to_vec())
             };
-            let value = if out_rec[rb + 5] < 0 {
+            let value = if out_rec[rb + decoded::VALUE_LEN] < 0 {
                 None
             } else {
-                let s = out_rec[rb + 4] as usize;
-                Some(raw[s..s + out_rec[rb + 5] as usize].to_vec())
+                let s = out_rec[rb + decoded::VALUE_AT] as usize;
+                Some(raw[s..s + out_rec[rb + decoded::VALUE_LEN] as usize].to_vec())
             };
-            let nh = out_rec[rb + 6] as usize;
+            let nh = out_rec[rb + decoded::HEADERS] as usize;
             let mut headers = BTreeMap::new();
             for _ in 0..nh {
-                let hb = h_idx * 4;
-                let ks = out_hdr[hb] as usize;
-                let kl = out_hdr[hb + 1] as usize;
+                let hb = h_idx * decoded::HEADER_WORDS;
+                let ks = out_hdr[hb + decoded::HEADER_KEY_AT] as usize;
+                let kl = out_hdr[hb + decoded::HEADER_KEY_LEN] as usize;
                 let k = std::str::from_utf8(&raw[ks..ks + kl])
                     .map_err(|_| Fail::Proto("record headers"))?
                     .to_string();
-                let vs = out_hdr[hb + 2] as usize;
-                let vl = out_hdr[hb + 3] as usize;
+                let vs = out_hdr[hb + decoded::HEADER_VALUE_AT] as usize;
+                let vl = out_hdr[hb + decoded::HEADER_VALUE_LEN] as usize;
                 headers.insert(k, raw[vs..vs + vl].to_vec());
                 h_idx += 1;
             }
@@ -848,6 +1040,16 @@ pub(crate) fn decode_records(
 
 const XERIAL_MAGIC: [u8; 8] = [0x82, b'S', b'N', b'A', b'P', b'P', b'Y', 0];
 const XERIAL_BLOCK: usize = 32 * 1024;
+/// The xerial framing's version and minimum compatible version after its
+/// magic, and each block's length prefix.
+const XERIAL_VERSION: i32 = 1;
+const XERIAL_COMPATIBLE: i32 = 1;
+const XERIAL_VERSIONS_BYTES: usize = 2 * size_of::<i32>();
+const XERIAL_LEN_BYTES: usize = size_of::<i32>();
+/// Room reserved beyond half the input when snappy-framing it.
+const SNAPPY_SLACK: usize = 32;
+/// The zstd compression level.
+const ZSTD_LEVEL: i32 = 3;
 
 pub(crate) fn compress(codec: KafkaCompression, raw: &[u8]) -> KResult<Vec<u8>> {
     let io = |e: std::io::Error| Fail::Io(format!("compress: {e}"));
@@ -860,10 +1062,10 @@ pub(crate) fn compress(codec: KafkaCompression, raw: &[u8]) -> KResult<Vec<u8>> 
         }
         KafkaCompression::Snappy => {
             // The Java client's (xerial snappy-java) framing.
-            let mut out = Vec::with_capacity(raw.len() / 2 + 32);
+            let mut out = Vec::with_capacity(raw.len() / 2 + SNAPPY_SLACK);
             out.extend_from_slice(&XERIAL_MAGIC);
-            out.extend_from_slice(&1i32.to_be_bytes());
-            out.extend_from_slice(&1i32.to_be_bytes());
+            out.extend_from_slice(&XERIAL_VERSION.to_be_bytes());
+            out.extend_from_slice(&XERIAL_COMPATIBLE.to_be_bytes());
             let mut enc = snap::raw::Encoder::new();
             for chunk in raw.chunks(XERIAL_BLOCK) {
                 let block = enc
@@ -883,7 +1085,7 @@ pub(crate) fn compress(codec: KafkaCompression, raw: &[u8]) -> KResult<Vec<u8>> 
             e.write_all(raw).map_err(io)?;
             e.finish().map_err(|_| Fail::Local(Error::Kafka("lz4")))?
         }
-        KafkaCompression::Zstd => zstd::bulk::compress(raw, 3).map_err(io)?,
+        KafkaCompression::Zstd => zstd::bulk::compress(raw, ZSTD_LEVEL).map_err(io)?,
     })
 }
 
@@ -902,9 +1104,9 @@ fn read_bounded(mut r: impl Read, max: usize) -> KResult<Vec<u8>> {
 
 pub(crate) fn decompress(codec: i16, payload: &[u8], max: usize) -> KResult<Vec<u8>> {
     match codec {
-        0 => Ok(payload.to_vec()),
-        1 => read_bounded(flate2::read::GzDecoder::new(payload), max),
-        2 => {
+        codec_id::NONE => Ok(payload.to_vec()),
+        codec_id::GZIP => read_bounded(flate2::read::GzDecoder::new(payload), max),
+        codec_id::SNAPPY => {
             let mut dec = snap::raw::Decoder::new();
             let mut one = |block: &[u8], out: &mut Vec<u8>| -> KResult<()> {
                 let n = snap::raw::decompress_len(block)
@@ -921,9 +1123,13 @@ pub(crate) fn decompress(codec: i16, payload: &[u8], max: usize) -> KResult<Vec<
             let mut out = Vec::new();
             if payload.starts_with(&XERIAL_MAGIC) {
                 // Two i32 versions, then length-prefixed raw blocks.
-                let mut rest = payload.get(XERIAL_MAGIC.len() + 8..).ok_or(MALFORMED)?;
+                let mut rest = payload
+                    .get(XERIAL_MAGIC.len() + XERIAL_VERSIONS_BYTES..)
+                    .ok_or(MALFORMED)?;
                 while !rest.is_empty() {
-                    let (len, tail) = rest.split_first_chunk::<4>().ok_or(MALFORMED)?;
+                    let (len, tail) = rest
+                        .split_first_chunk::<XERIAL_LEN_BYTES>()
+                        .ok_or(MALFORMED)?;
                     let n = usize::try_from(i32::from_be_bytes(*len))
                         .map_err(|_| Fail::Proto("corrupt compressed batch"))?;
                     let block = tail.get(..n).ok_or(MALFORMED)?;
@@ -935,8 +1141,8 @@ pub(crate) fn decompress(codec: i16, payload: &[u8], max: usize) -> KResult<Vec<
             }
             Ok(out)
         }
-        3 => read_bounded(lz4_flex::frame::FrameDecoder::new(payload), max),
-        4 => read_bounded(
+        codec_id::LZ4 => read_bounded(lz4_flex::frame::FrameDecoder::new(payload), max),
+        codec_id::ZSTD => read_bounded(
             zstd::stream::read::Decoder::new(payload)
                 .map_err(|_| Fail::Proto("corrupt compressed batch"))?,
             max,

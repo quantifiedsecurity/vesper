@@ -179,6 +179,8 @@ impl Accumulator {
             .collect()
     }
 }
+/// Most sets one union kernel call adds (`zs_union3`).
+const MAX_UNION_SETS: usize = 3;
 /// Up to three sets per kernel call; a set of another width is a schema
 /// error after the sets before it are added.
 pub(crate) fn union(sets: &[&ZSet], limits: Limits, budget: &mut Budget) -> Result<ZSet, Error> {
@@ -187,7 +189,7 @@ pub(crate) fn union(sets: &[&ZSet], limits: Limits, budget: &mut Budget) -> Resu
         .iter()
         .position(|s| s.width != width)
         .unwrap_or(sets.len());
-    if good > 3 {
+    if good > MAX_UNION_SETS {
         return Err(Error::Partition("union of more than three sets"));
     }
     let out = crate::port::union(width, &sets[..good], limits, budget)?;

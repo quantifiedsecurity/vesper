@@ -179,7 +179,10 @@ impl KvmSlotPlan {
         self,
         limits: &KvmHostLimits,
     ) -> Result<VerifiedKvmSlotPlan, PlanError> {
-        if limits.max_slots == 0 || limits.guest_phys_bits == 0 || limits.guest_phys_bits > 64 {
+        if limits.max_slots == 0
+            || limits.guest_phys_bits == 0
+            || u32::from(limits.guest_phys_bits) > u64::BITS
+        {
             return Err(PlanError::InvalidLimits);
         }
         if self.regions.len() > limits.max_slots as usize {

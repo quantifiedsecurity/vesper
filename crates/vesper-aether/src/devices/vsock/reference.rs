@@ -249,7 +249,7 @@ impl VsockDevice {
         let mut sent = 0usize;
         while sent < data.len() && self.outbox.len() < OUTBOX_LIMIT {
             let credit = self.conns[&key].guest_credit() as usize;
-            let n = credit.min(data.len() - sent).min(4096);
+            let n = credit.min(data.len() - sent).min(HOST_PACKET_BYTES);
             if n == 0 {
                 break;
             }
@@ -485,7 +485,7 @@ impl VirtioDevice for VsockDevice {
             EVENT_QUEUE => {
                 while let Some(&event) = self.events.front() {
                     let Some(chain) = io.pop() else { break };
-                    if chain.writable_len() < 4 {
+                    if chain.writable_len() < EVENT_BYTES {
                         io.unpop(chain);
                         return Err(DeviceError::Protocol("vsock event buffer below 4 bytes"));
                     }

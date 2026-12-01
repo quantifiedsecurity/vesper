@@ -124,7 +124,9 @@ use super::checkpoint::durable::{
 use super::checkpoint::{CheckpointLimits, identity};
 use super::sink::{CommitRecord, CommitSink, MemorySink};
 use super::{Circuit, Executor, Op, Staged, TickInput, apply};
-use crate::{Error, Frontier, FrontierTicket, Limits, Row, ZSet};
+use crate::{
+    CELL_BYTES, DIGEST_BYTES, Error, Frontier, FrontierTicket, Limits, Row, ZSet, splitmix64 as mix,
+};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use vesper_loom_cas::{Domain, ObjectId, Store};
@@ -133,6 +135,25 @@ use vesper_simpulse::{Journal, Simulator};
 const GLOBAL_MAGIC: &[u8; 8] = b"VFLUXGM3";
 const CHANNEL_MAGIC: &[u8; 8] = b"VFLUXCH1";
 const BLOB_VERSION: u16 = 1;
+/// The reserved u16 after a blob's version.
+const BLOB_RESERVED: u16 = 0;
+/// Where every Flux blob of a circuit (global and channel blobs, durable
+/// manifests and batches) holds its fingerprint: after the magic, the
+/// version and the reserved u16. The garbage collector reads this head.
+const BLOB_FINGERPRINT_AT: usize = GLOBAL_MAGIC.len() + 2 * size_of::<u16>();
+const BLOB_HEAD_BYTES: usize = BLOB_FINGERPRINT_AT + DIGEST_BYTES;
+/// A global manifest's per-worker channel tag: no channel blob, or its id.
+const CHANNEL_ABSENT: u8 = 0;
+const CHANNEL_PRESENT: u8 = 1;
+/// A channel blob entry's kind: an input data part or an exchange shuffle.
+const PART_DATA: u8 = 0;
+const PART_SHUFFLE: u8 = 1;
+/// Salts of the bin-ownership hash ("bins") and the link-delay generator
+/// ("fluxnet").
+const BIN_SALT: u64 = 0x6269_6e73;
+const NET_SALT: u64 = 0x666c_7578_6e65_7400;
+/// Checkpoint intervals a worker's read lease spans.
+const LEASE_INTERVALS: u64 = 2;
 const MAX_WORKERS: usize = 64;
 /// Runtime rescale decisions one global manifest may record.
 const MAX_DECISIONS: usize = 4096;
@@ -223,7 +244,7 @@ impl Layout {
         let mut owner = [0u8; BINS];
         for (bin, o) in owner.iter_mut().enumerate() {
             let best = (0..n)
-                .max_by_key(|&w| mix(((bin as u64) << 8 | w as u64) ^ 0x6269_6e73))
+                .max_by_key(|&w| mix(((bin as u64) << u8::BITS | w as u64) ^ BIN_SALT))
                 .unwrap_or(0);
             // n <= 64.
             *o = best as u8;
@@ -640,12 +661,6 @@ pub struct ClusterRun {
     pub journal: Journal,
 }
 
-fn mix(mut z: u64) -> u64 {
-    z = z.wrapping_add(0x9e37_79b9_7f4a_7c15);
-    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-    z ^ (z >> 31)
-}
 /// Split a canonical set by the owner of `row[col]`.
 fn split(set: &ZSet, col: usize, layout: &Layout) -> Vec<ZSet> {
     let mut parts: Vec<BTreeMap<Row, i64>> = (0..layout.workers).map(|_| BTreeMap::new()).collect();
@@ -878,7 +893,7 @@ enum Role {
 
 /// A parsed global manifest.
 struct Global {
-    plan_fp: [u8; 32],
+    plan_fp: [u8; DIGEST_BYTES],
     workers: usize,
     columns: Vec<usize>,
     after_epoch: u64,
@@ -895,7 +910,7 @@ struct Global {
 /// One planned layout: the planned circuit, its fingerprint and node keys.
 struct Plan {
     circuit: Circuit,
-    fingerprint: [u8; 32],
+    fingerprint: [u8; DIGEST_BYTES],
     keys: Vec<Option<usize>>,
     columns: Vec<usize>,
 }
@@ -915,7 +930,7 @@ impl Plan {
 
 struct State<'a> {
     base: &'a Circuit,
-    base_fp: [u8; 32],
+    base_fp: [u8; DIGEST_BYTES],
     plan: Plan,
     source: &'a dyn EpochSource,
     sink: &'a mut dyn CommitSink,
@@ -941,7 +956,7 @@ struct State<'a> {
     recoveries: Vec<Recovery>,
     history: Vec<CommittedCheckpoint>,
     /// Plan fingerprints whose objects the final sweep may collect.
-    sweep_fps: Vec<[u8; 32]>,
+    sweep_fps: Vec<[u8; DIGEST_BYTES]>,
     written: usize,
     reused: usize,
     merged: usize,
@@ -981,23 +996,29 @@ impl<'a> Bytes<'a> {
         Ok(s)
     }
     fn u8(&mut self) -> Result<u8, Error> {
-        Ok(self.take(1)?[0])
+        Ok(self.take(size_of::<u8>())?[0])
     }
     fn u32(&mut self) -> Result<u32, Error> {
         Ok(u32::from_le_bytes(
-            self.take(4)?.try_into().map_err(|_| Error::Overflow)?,
+            self.take(size_of::<u32>())?
+                .try_into()
+                .map_err(|_| Error::Overflow)?,
         ))
     }
     fn u64(&mut self) -> Result<u64, Error> {
         Ok(u64::from_le_bytes(
-            self.take(8)?.try_into().map_err(|_| Error::Overflow)?,
+            self.take(size_of::<u64>())?
+                .try_into()
+                .map_err(|_| Error::Overflow)?,
         ))
     }
     fn usize32(&mut self) -> Result<usize, Error> {
         usize::try_from(self.u32()?).map_err(|_| Error::Overflow)
     }
-    fn digest(&mut self) -> Result<[u8; 32], Error> {
-        self.take(32)?.try_into().map_err(|_| Error::Overflow)
+    fn digest(&mut self) -> Result<[u8; DIGEST_BYTES], Error> {
+        self.take(DIGEST_BYTES)?
+            .try_into()
+            .map_err(|_| Error::Overflow)
     }
 }
 fn put_u32(out: &mut Vec<u8>, n: usize) -> Result<(), Error> {
@@ -1025,8 +1046,8 @@ fn read_set(r: &mut Bytes<'_>, width: usize, rows_left: &mut usize) -> Result<ZS
         .ok_or(Error::Limit("checkpoint state"))?;
     let mut rows = BTreeMap::new();
     for _ in 0..count {
-        let bytes = r.take((width + 1) * 8)?;
-        let cells = bytes.as_chunks::<8>().0;
+        let bytes = r.take((width + 1) * CELL_BYTES)?;
+        let cells = bytes.as_chunks::<CELL_BYTES>().0;
         let row: Vec<i64> = cells[..width]
             .iter()
             .map(|c| i64::from_le_bytes(*c))
@@ -1075,7 +1096,7 @@ impl State<'_> {
     /// lease that was granted before that commit, so no worker has read past
     /// its barrier under the old layout.
     fn lease(&self, known: Option<u64>) -> u64 {
-        let span = self.cfg.checkpoint_interval.saturating_mul(2);
+        let span = self.cfg.checkpoint_interval.saturating_mul(LEASE_INTERVALS);
         known.map_or(span - 1, |c| c.saturating_add(span))
     }
     /// Whether barrier `b` starts a live rescale inside this run.
@@ -1127,7 +1148,7 @@ impl State<'_> {
         let mut b = Vec::new();
         b.extend_from_slice(GLOBAL_MAGIC);
         b.extend_from_slice(&BLOB_VERSION.to_le_bytes());
-        b.extend_from_slice(&0u16.to_le_bytes());
+        b.extend_from_slice(&BLOB_RESERVED.to_le_bytes());
         b.extend_from_slice(&self.base_fp);
         b.extend_from_slice(&plan.fingerprint);
         put_u32(&mut b, workers)?;
@@ -1140,10 +1161,10 @@ impl State<'_> {
             b.extend_from_slice(m.digest.as_bytes());
             match ch {
                 Some(ch) => {
-                    b.push(1);
+                    b.push(CHANNEL_PRESENT);
                     b.extend_from_slice(ch.digest.as_bytes());
                 }
-                None => b.push(0),
+                None => b.push(CHANNEL_ABSENT),
             }
         }
         b.extend_from_slice(&layout.owner);
@@ -1166,9 +1187,9 @@ impl State<'_> {
     fn read_global(&self, id: &ObjectId) -> Result<Global, Error> {
         let bytes = read_blob(self.store, id, self.cfg.checkpoint_limits.max_bytes)?;
         let mut r = Bytes { b: &bytes, at: 0 };
-        if r.take(8)? != GLOBAL_MAGIC
-            || r.take(2)? != BLOB_VERSION.to_le_bytes()
-            || r.take(2)? != [0, 0]
+        if r.take(GLOBAL_MAGIC.len())? != GLOBAL_MAGIC
+            || r.take(size_of::<u16>())? != BLOB_VERSION.to_le_bytes()
+            || r.take(size_of::<u16>())? != BLOB_RESERVED.to_le_bytes()
         {
             return Err(Error::Checkpoint("global manifest version"));
         }
@@ -1193,8 +1214,8 @@ impl State<'_> {
         for _ in 0..workers {
             let m = blob_id(r.digest()?);
             let ch = match r.u8()? {
-                0 => None,
-                1 => Some(blob_id(r.digest()?)),
+                CHANNEL_ABSENT => None,
+                CHANNEL_PRESENT => Some(blob_id(r.digest()?)),
                 _ => return Err(Error::Checkpoint("global manifest channel tag")),
             };
             entries.push((m, ch));
@@ -1242,7 +1263,7 @@ impl State<'_> {
         let mut out = Vec::new();
         out.extend_from_slice(CHANNEL_MAGIC);
         out.extend_from_slice(&BLOB_VERSION.to_le_bytes());
-        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&BLOB_RESERVED.to_le_bytes());
         out.extend_from_slice(&self.plan.fingerprint);
         put_u32(&mut out, w)?;
         put_u32(&mut out, self.n_at(b))?;
@@ -1252,7 +1273,7 @@ impl State<'_> {
         for (epoch, from, part) in &cap.parts {
             match part {
                 Part::Data(deltas) => {
-                    out.push(0);
+                    out.push(PART_DATA);
                     out.extend_from_slice(&epoch.to_le_bytes());
                     put_u32(&mut out, *from)?;
                     put_u32(&mut out, 0)?;
@@ -1262,7 +1283,7 @@ impl State<'_> {
                     }
                 }
                 Part::Shuffle(x, delta) => {
-                    out.push(1);
+                    out.push(PART_SHUFFLE);
                     out.extend_from_slice(&epoch.to_le_bytes());
                     put_u32(&mut out, *from)?;
                     put_u32(&mut out, *x)?;
@@ -1294,9 +1315,9 @@ impl State<'_> {
         let limits = self.cfg.checkpoint_limits;
         let bytes = read_blob(self.store, id, limits.max_bytes)?;
         let mut r = Bytes { b: &bytes, at: 0 };
-        if r.take(8)? != CHANNEL_MAGIC
-            || r.take(2)? != BLOB_VERSION.to_le_bytes()
-            || r.take(2)? != [0, 0]
+        if r.take(CHANNEL_MAGIC.len())? != CHANNEL_MAGIC
+            || r.take(size_of::<u16>())? != BLOB_VERSION.to_le_bytes()
+            || r.take(size_of::<u16>())? != BLOB_RESERVED.to_le_bytes()
         {
             return Err(Error::Checkpoint("channel version"));
         }
@@ -1325,7 +1346,7 @@ impl State<'_> {
             }
             let inbox = inboxes.entry(epoch).or_default();
             match kind {
-                0 => {
+                PART_DATA => {
                     if x != 0 || sets != c.inputs.len() {
                         return Err(Error::Checkpoint("channel entry"));
                     }
@@ -1337,7 +1358,7 @@ impl State<'_> {
                         return Err(Error::Checkpoint("channel duplicate"));
                     }
                 }
-                1 => {
+                PART_SHUFFLE => {
                     let width = *exchanges
                         .get(&x)
                         .ok_or(Error::Checkpoint("channel exchange"))?;
@@ -1607,7 +1628,7 @@ impl State<'_> {
             Some(c) => self.refs(&c)?,
             None => BTreeSet::new(),
         };
-        let probe = self.store.object_path(&blob_id([0; 32]));
+        let probe = self.store.object_path(&blob_id([0; DIGEST_BYTES]));
         let Some(base) = probe.parent().and_then(|p| p.parent()) else {
             return Ok(());
         };
@@ -1628,14 +1649,16 @@ impl State<'_> {
                 if keep.contains(&id) {
                     continue;
                 }
-                let mut head = [0u8; 44];
+                let mut head = [0u8; BLOB_HEAD_BYTES];
                 let ok = std::fs::File::open(file.path())
                     .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut head));
                 if ok.is_err() {
                     continue;
                 }
-                let magic = &head[..8];
-                let fp: [u8; 32] = head[12..44].try_into().map_err(|_| Error::Overflow)?;
+                let magic = &head[..GLOBAL_MAGIC.len()];
+                let fp: [u8; DIGEST_BYTES] = head[BLOB_FINGERPRINT_AT..]
+                    .try_into()
+                    .map_err(|_| Error::Overflow)?;
                 let ours = (magic == GLOBAL_MAGIC && fp == self.base_fp)
                     || ([&MANIFEST_MAGIC[..], &BATCH_MAGIC[..], &CHANNEL_MAGIC[..]]
                         .contains(&magic)
@@ -2987,7 +3010,7 @@ pub fn run_cluster_with(
         net: Net {
             queue: BTreeMap::new(),
             link_clock: BTreeMap::new(),
-            rng: mix(cfg.seed ^ 0x666c_7578_6e65_7400),
+            rng: mix(cfg.seed ^ NET_SALT),
             seq: 0,
             max_delay: cfg.max_link_delay_ns,
             sent: 0,

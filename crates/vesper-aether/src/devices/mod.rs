@@ -13,3 +13,10 @@ pub mod net;
 pub mod queue;
 pub mod vmgenid;
 pub mod vsock;
+
+/// The Vesper device ports answer many calls with one word: a result kind in
+/// the low byte and its payload above it.
+pub(crate) const PORT_PAYLOAD_SHIFT: u32 = u8::BITS;
+/// The port's "no such slot / no answer" word (`BLK_NONE`, `NET_NONE`,
+/// `VSOCK_NONE`).
+pub(crate) const PORT_NONE: u64 = u64::MAX;

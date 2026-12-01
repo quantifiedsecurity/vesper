@@ -12,8 +12,9 @@
 //! outputs, or the new record and all of them, are visible. [`MemorySink`]
 //! keeps the same protocol in memory and survives simulated crashes, for
 //! tests and for [`super::run_cluster`].
-use crate::{Error, Limits, Row, ZSet};
+use crate::{CELL_BYTES, DIGEST_BYTES, Error, Limits, Row, ZSet};
 use std::collections::BTreeMap;
+use std::ops::Range;
 use vesper_loom_cas::ObjectId;
 use vesper_quarry::device::{Device, FsDevice, SimDevice};
 use vesper_quarry::durable::{Db, DbError, DbErrorKind, DbLimits, MAX_VALUE, RecordId, Txn};
@@ -24,7 +25,7 @@ use super::checkpoint::durable::blob_id;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CommitRecord {
     /// Execution identity of the (unplanned) circuit this sink belongs to.
-    pub fingerprint: [u8; 32],
+    pub fingerprint: [u8; DIGEST_BYTES],
     /// Last input-log epoch covered: the committed source offset.
     pub after_epoch: u64,
     /// Workers of the checkpoint the record names.
@@ -144,7 +145,21 @@ const OUTPUT_TAG: u8 = 2;
 const EPOCH_TAG: u8 = 3;
 const EPOCH_BYTES: usize = 1 + 8 + 4;
 const RECORD_VERSION: u16 = 1;
-const RECORD_BYTES: usize = 1 + 2 + 32 + 8 + 4 + 32;
+const RECORD_BYTES: usize = 1 + 2 + DIGEST_BYTES + 8 + 4 + DIGEST_BYTES;
+/// A commit record's fields after its tag: version, fingerprint, epoch,
+/// workers and the global manifest's digest.
+const RECORD_VERSION_AT: Range<usize> = 1..3;
+const RECORD_FINGERPRINT_AT: Range<usize> = 3..35;
+const RECORD_EPOCH_AT: Range<usize> = 35..43;
+const RECORD_WORKERS_AT: Range<usize> = 43..47;
+const RECORD_GLOBAL_AT: Range<usize> = 47..RECORD_BYTES;
+/// An epoch or output record's epoch after its tag, then an epoch record's
+/// width; an output record's weight and width, then its cells.
+const EPOCH_AT: Range<usize> = 1..9;
+const EPOCH_WIDTH_AT: Range<usize> = 9..EPOCH_BYTES;
+const OUTPUT_WEIGHT_AT: Range<usize> = 9..17;
+const OUTPUT_WIDTH_AT: Range<usize> = 17..OUTPUT_HEAD_BYTES;
+const OUTPUT_HEAD_BYTES: usize = 1 + 8 + 8 + 4;
 /// Commits between Quarry checkpoints (which truncate the log).
 const CHECKPOINT_EVERY: u64 = 8;
 
@@ -169,35 +184,38 @@ fn encode_record(r: &CommitRecord) -> Vec<u8> {
     b
 }
 fn decode_record(b: &[u8]) -> Result<CommitRecord, Error> {
-    if b.len() != RECORD_BYTES || b[0] != RECORD_TAG || b[1..3] != RECORD_VERSION.to_le_bytes() {
+    if b.len() != RECORD_BYTES
+        || b[0] != RECORD_TAG
+        || b[RECORD_VERSION_AT] != RECORD_VERSION.to_le_bytes()
+    {
         return Err(Error::Storage("sink record"));
     }
     let arr = |r: std::ops::Range<usize>| -> Result<&[u8], Error> {
         b.get(r).ok_or(Error::Storage("sink record"))
     };
     Ok(CommitRecord {
-        fingerprint: arr(3..35)?
+        fingerprint: arr(RECORD_FINGERPRINT_AT)?
             .try_into()
             .map_err(|_| Error::Storage("sink record"))?,
         after_epoch: u64::from_le_bytes(
-            arr(35..43)?
+            arr(RECORD_EPOCH_AT)?
                 .try_into()
                 .map_err(|_| Error::Storage("sink record"))?,
         ),
         workers: u32::from_le_bytes(
-            arr(43..47)?
+            arr(RECORD_WORKERS_AT)?
                 .try_into()
                 .map_err(|_| Error::Storage("sink record"))?,
         ),
         global: blob_id(
-            arr(47..79)?
+            arr(RECORD_GLOBAL_AT)?
                 .try_into()
                 .map_err(|_| Error::Storage("sink record"))?,
         ),
     })
 }
 fn encode_output(epoch: u64, row: &Row, weight: i64) -> Result<Vec<u8>, Error> {
-    let len = 1 + 8 + 8 + 4 + 8 * row.len();
+    let len = OUTPUT_HEAD_BYTES + CELL_BYTES * row.len();
     if len > MAX_VALUE {
         return Err(Error::Limit("sink row bytes"));
     }
@@ -231,9 +249,11 @@ fn decode_epoch(b: &[u8], limits: Limits) -> Result<(u64, usize), Error> {
     if b.len() != EPOCH_BYTES || b[0] != EPOCH_TAG {
         return Err(bad());
     }
-    let epoch = u64::from_le_bytes(b[1..9].try_into().map_err(|_| bad())?);
-    let width = usize::try_from(u32::from_le_bytes(b[9..13].try_into().map_err(|_| bad())?))
-        .map_err(|_| Error::Overflow)?;
+    let epoch = u64::from_le_bytes(b[EPOCH_AT].try_into().map_err(|_| bad())?);
+    let width = usize::try_from(u32::from_le_bytes(
+        b[EPOCH_WIDTH_AT].try_into().map_err(|_| bad())?,
+    ))
+    .map_err(|_| Error::Overflow)?;
     if width > limits.max_columns {
         return Err(bad());
     }
@@ -241,18 +261,23 @@ fn decode_epoch(b: &[u8], limits: Limits) -> Result<(u64, usize), Error> {
 }
 fn decode_output(b: &[u8], limits: Limits) -> Result<(u64, Row, i64), Error> {
     let bad = || Error::Storage("sink output");
-    if b.len() < 21 || b[0] != OUTPUT_TAG {
+    if b.len() < OUTPUT_HEAD_BYTES || b[0] != OUTPUT_TAG {
         return Err(bad());
     }
-    let epoch = u64::from_le_bytes(b[1..9].try_into().map_err(|_| bad())?);
-    let weight = i64::from_le_bytes(b[9..17].try_into().map_err(|_| bad())?);
-    let width = usize::try_from(u32::from_le_bytes(b[17..21].try_into().map_err(|_| bad())?))
-        .map_err(|_| Error::Overflow)?;
-    if width > limits.max_columns || b.len() != 21 + 8 * width || weight == 0 {
+    let epoch = u64::from_le_bytes(b[EPOCH_AT].try_into().map_err(|_| bad())?);
+    let weight = i64::from_le_bytes(b[OUTPUT_WEIGHT_AT].try_into().map_err(|_| bad())?);
+    let width = usize::try_from(u32::from_le_bytes(
+        b[OUTPUT_WIDTH_AT].try_into().map_err(|_| bad())?,
+    ))
+    .map_err(|_| Error::Overflow)?;
+    if width > limits.max_columns
+        || b.len() != OUTPUT_HEAD_BYTES + CELL_BYTES * width
+        || weight == 0
+    {
         return Err(bad());
     }
-    let row = b[21..]
-        .as_chunks::<8>()
+    let row = b[OUTPUT_HEAD_BYTES..]
+        .as_chunks::<CELL_BYTES>()
         .0
         .iter()
         .map(|c| i64::from_le_bytes(*c))

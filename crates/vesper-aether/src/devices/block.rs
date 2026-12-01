@@ -25,6 +25,7 @@
 //! cannot be answered in-band and is a device error (`DEVICE_NEEDS_RESET`).
 #![forbid(unsafe_code)]
 
+use super::PORT_NONE;
 use super::mmio::{DeviceError, QueueIo, VirtioDevice};
 
 pub const VIRTIO_ID_BLOCK: u32 = 2;
@@ -66,6 +67,10 @@ const QUEUE_SIZE_MAX: u16 = 256;
 /// Configuration space through `write_zeroes_may_unmap` and its padding
 /// (offsets 0..60).
 const CONFIG_BYTES: usize = 60;
+/// Request queues of a device built with [`BlockDevice::new`].
+const DEFAULT_QUEUES: u16 = 1;
+/// The queue index of a request served outside the queues (counted for none).
+const NO_QUEUE: u16 = u16::MAX;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DiskError {
@@ -136,8 +141,8 @@ impl BlockDevice {
         Ok(Self {
             flushed: disk.clone(),
             disk,
-            state: crate::binding::blk_state_new(read_only, &idb, 1),
-            queue_max: vec![QUEUE_SIZE_MAX],
+            state: crate::binding::blk_state_new(read_only, &idb, DEFAULT_QUEUES),
+            queue_max: vec![QUEUE_SIZE_MAX; usize::from(DEFAULT_QUEUES)],
             scratch: Vec::new(),
         })
     }
@@ -182,7 +187,7 @@ impl BlockDevice {
             writable,
             &mut self.scratch,
         );
-        if n == u64::MAX {
+        if n == PORT_NONE {
             return Err(DeviceError::Protocol(
                 "virtio-blk request without status byte",
             ));
@@ -198,7 +203,7 @@ impl BlockDevice {
         readable: &[u8],
         writable: u64,
     ) -> Result<Vec<u8>, DeviceError> {
-        self.handle(u16::MAX, readable, writable)?;
+        self.handle(NO_QUEUE, readable, writable)?;
         Ok(self.scratch[..writable as usize].to_vec())
     }
 }

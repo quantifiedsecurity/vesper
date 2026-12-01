@@ -38,6 +38,7 @@
 #![forbid(unsafe_code)]
 
 use super::mmio::{DeviceError, QueueIo, VirtioDevice};
+use super::{PORT_NONE, PORT_PAYLOAD_SHIFT};
 use std::collections::VecDeque;
 
 pub const VIRTIO_ID_VSOCK: u32 = 19;
@@ -77,6 +78,54 @@ pub const MAX_CONNECTIONS: usize = 1024;
 pub const MAX_QUEUED_MESSAGES: usize = 256;
 const QUEUE_MAX: [u16; 3] = [256, 256, 64];
 const CONFIG_BYTES: usize = 8;
+/// An event-queue entry (`struct virtio_vsock_event`: one LE u32 id).
+const EVENT_BYTES: u64 = size_of::<u32>() as u64;
+
+/// Field offsets of `struct virtio_vsock_hdr`.
+mod hdr {
+    pub const SRC_CID: usize = 0;
+    pub const DST_CID: usize = 8;
+    pub const SRC_PORT: usize = 16;
+    pub const DST_PORT: usize = 20;
+    pub const LEN: usize = 24;
+    pub const TYPE: usize = 28;
+    pub const OP: usize = 30;
+    pub const FLAGS: usize = 32;
+    pub const BUF_ALLOC: usize = 36;
+    pub const FWD_CNT: usize = 40;
+}
+
+/// `VsockError` codes of the Vesper port (0 is success).
+mod vsock_code {
+    pub const OK: u8 = 0;
+    pub const INVALID_CID: u8 = 1;
+    pub const PORT_IN_USE: u8 = 2;
+    pub const NO_SUCH_CONNECTION: u8 = 3;
+    pub const NOT_CONNECTED: u8 = 4;
+    pub const TOO_MANY_CONNECTIONS: u8 = 5;
+    pub const OUTBOX_FULL: u8 = 6;
+    pub const WRONG_TYPE: u8 = 7;
+}
+
+/// `vsock_connection_state`'s answer (0: no such connection).
+const CONN_CONNECTING: u8 = 1;
+const CONN_CONNECTED: u8 = 2;
+
+/// What the host side does with a guest packet's payload
+/// (`vsock_guest_packet`'s low byte; the slot sits above it).
+mod action {
+    pub const NONE: u8 = 0;
+    pub const STREAM: u8 = 1;
+    pub const PARTIAL: u8 = 2;
+    pub const MESSAGE: u8 = 3;
+    pub const MESSAGE_EOR: u8 = 4;
+}
+
+/// A connection key packs `guest_port` above `host_port`, and
+/// `vsock_lookup` packs the connection's type above its slot, both at this
+/// bit.
+const HIGH_HALF_SHIFT: u32 = u32::BITS;
+const LOW_HALF_MASK: u64 = u32::MAX as u64;
 
 /// `struct virtio_vsock_hdr`, little endian, 44 bytes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -106,16 +155,16 @@ impl VsockHeader {
     #[doc(hidden)]
     pub fn encode_reference(&self) -> [u8; HEADER_BYTES] {
         let mut b = [0u8; HEADER_BYTES];
-        b[0..8].copy_from_slice(&self.src_cid.to_le_bytes());
-        b[8..16].copy_from_slice(&self.dst_cid.to_le_bytes());
-        b[16..20].copy_from_slice(&self.src_port.to_le_bytes());
-        b[20..24].copy_from_slice(&self.dst_port.to_le_bytes());
-        b[24..28].copy_from_slice(&self.len.to_le_bytes());
-        b[28..30].copy_from_slice(&self.kind.to_le_bytes());
-        b[30..32].copy_from_slice(&self.op.to_le_bytes());
-        b[32..36].copy_from_slice(&self.flags.to_le_bytes());
-        b[36..40].copy_from_slice(&self.buf_alloc.to_le_bytes());
-        b[40..44].copy_from_slice(&self.fwd_cnt.to_le_bytes());
+        b[hdr::SRC_CID..hdr::DST_CID].copy_from_slice(&self.src_cid.to_le_bytes());
+        b[hdr::DST_CID..hdr::SRC_PORT].copy_from_slice(&self.dst_cid.to_le_bytes());
+        b[hdr::SRC_PORT..hdr::DST_PORT].copy_from_slice(&self.src_port.to_le_bytes());
+        b[hdr::DST_PORT..hdr::LEN].copy_from_slice(&self.dst_port.to_le_bytes());
+        b[hdr::LEN..hdr::TYPE].copy_from_slice(&self.len.to_le_bytes());
+        b[hdr::TYPE..hdr::OP].copy_from_slice(&self.kind.to_le_bytes());
+        b[hdr::OP..hdr::FLAGS].copy_from_slice(&self.op.to_le_bytes());
+        b[hdr::FLAGS..hdr::BUF_ALLOC].copy_from_slice(&self.flags.to_le_bytes());
+        b[hdr::BUF_ALLOC..hdr::FWD_CNT].copy_from_slice(&self.buf_alloc.to_le_bytes());
+        b[hdr::FWD_CNT..HEADER_BYTES].copy_from_slice(&self.fwd_cnt.to_le_bytes());
         b
     }
     pub fn decode(b: &[u8]) -> Option<Self> {
@@ -131,16 +180,16 @@ impl VsockHeader {
         let u32_at = |i: usize| u32::from_le_bytes(b[i..i + 4].try_into().expect("4"));
         let u16_at = |i: usize| u16::from_le_bytes(b[i..i + 2].try_into().expect("2"));
         Some(Self {
-            src_cid: u64_at(0),
-            dst_cid: u64_at(8),
-            src_port: u32_at(16),
-            dst_port: u32_at(20),
-            len: u32_at(24),
-            kind: u16_at(28),
-            op: u16_at(30),
-            flags: u32_at(32),
-            buf_alloc: u32_at(36),
-            fwd_cnt: u32_at(40),
+            src_cid: u64_at(hdr::SRC_CID),
+            dst_cid: u64_at(hdr::DST_CID),
+            src_port: u32_at(hdr::SRC_PORT),
+            dst_port: u32_at(hdr::DST_PORT),
+            len: u32_at(hdr::LEN),
+            kind: u16_at(hdr::TYPE),
+            op: u16_at(hdr::OP),
+            flags: u32_at(hdr::FLAGS),
+            buf_alloc: u32_at(hdr::BUF_ALLOC),
+            fwd_cnt: u32_at(hdr::FWD_CNT),
         })
     }
 }
@@ -231,19 +280,19 @@ const ACT_FULL: u64 = 1 << 63;
 
 fn vsock_error(code: u8) -> VsockError {
     match code {
-        1 => VsockError::InvalidCid,
-        2 => VsockError::PortInUse,
-        3 => VsockError::NoSuchConnection,
-        4 => VsockError::NotConnected,
-        5 => VsockError::TooManyConnections,
-        6 => VsockError::OutboxFull,
-        7 => VsockError::WrongType,
+        vsock_code::INVALID_CID => VsockError::InvalidCid,
+        vsock_code::PORT_IN_USE => VsockError::PortInUse,
+        vsock_code::NO_SUCH_CONNECTION => VsockError::NoSuchConnection,
+        vsock_code::NOT_CONNECTED => VsockError::NotConnected,
+        vsock_code::TOO_MANY_CONNECTIONS => VsockError::TooManyConnections,
+        vsock_code::OUTBOX_FULL => VsockError::OutboxFull,
+        vsock_code::WRONG_TYPE => VsockError::WrongType,
         _ => VsockError::WouldBlock,
     }
 }
 
 fn vsock_result(code: u8) -> Result<(), VsockError> {
-    if code == 0 {
+    if code == vsock_code::OK {
         Ok(())
     } else {
         Err(vsock_error(code))
@@ -283,15 +332,15 @@ impl VsockDevice {
     }
     pub fn connection_state(&self, key: ConnKey) -> Option<ConnState> {
         match crate::binding::vsock_connection_state(&self.state, key.0, key.1) {
-            1 => Some(ConnState::Connecting),
-            2 => Some(ConnState::Connected),
+            CONN_CONNECTING => Some(ConnState::Connecting),
+            CONN_CONNECTED => Some(ConnState::Connected),
             _ => None,
         }
     }
     pub fn connections(&self) -> Vec<ConnKey> {
         crate::binding::vsock_connections(&self.state)
             .into_iter()
-            .map(|k| ((k >> 32) as u32, k as u32))
+            .map(|k| ((k >> HIGH_HALF_SHIFT) as u32, k as u32))
             .collect()
     }
     pub fn outbox_len(&self) -> usize {
@@ -326,13 +375,13 @@ impl VsockDevice {
     /// Connection `key`'s slot, if it has type `kind`.
     fn typed_slot(&self, key: ConnKey, kind: u16) -> Result<u64, VsockError> {
         let found = crate::binding::vsock_lookup(&self.state, key.0, key.1);
-        if found == u64::MAX {
+        if found == PORT_NONE {
             return Err(VsockError::NoSuchConnection);
         }
-        if (found >> 32) as u16 != kind {
+        if (found >> HIGH_HALF_SHIFT) as u16 != kind {
             return Err(VsockError::WrongType);
         }
-        Ok(found & u64::from(u32::MAX))
+        Ok(found & LOW_HALF_MASK)
     }
     /// Takes everything the guest sent on stream `key` and returns credit.
     pub fn recv(&mut self, key: ConnKey) -> Result<Vec<u8>, VsockError> {
@@ -404,18 +453,18 @@ impl VsockDevice {
     fn on_guest_packet(&mut self, bytes: &[u8]) -> bool {
         let act = crate::binding::vsock_guest_packet(&mut self.state, bytes);
         let code = act as u8;
-        if code != 0 {
+        if code != action::NONE {
             let payload = &bytes[HEADER_BYTES..];
-            let slot = self.slot((act & !ACT_FULL) >> 8);
+            let slot = self.slot((act & !ACT_FULL) >> PORT_PAYLOAD_SHIFT);
             match code {
-                1 => slot.rx.extend(payload),
-                2 => slot.partial.extend_from_slice(payload),
-                3 | 4 => {
+                action::STREAM => slot.rx.extend(payload),
+                action::PARTIAL => slot.partial.extend_from_slice(payload),
+                action::MESSAGE | action::MESSAGE_EOR => {
                     slot.partial.extend_from_slice(payload);
                     let data = std::mem::take(&mut slot.partial);
                     slot.messages.push_back(SeqMessage {
                         data,
-                        eor: code == 4,
+                        eor: code == action::MESSAGE_EOR,
                     });
                 }
                 _ => slot.clear(),
@@ -511,7 +560,7 @@ impl VirtioDevice for VsockDevice {
             EVENT_QUEUE => {
                 while crate::binding::vsock_events(&self.state) > 0 {
                     let Some(chain) = io.pop() else { break };
-                    if chain.writable_len() < 4 {
+                    if chain.writable_len() < EVENT_BYTES {
                         io.unpop(chain);
                         return Err(DeviceError::Protocol("vsock event buffer below 4 bytes"));
                     }

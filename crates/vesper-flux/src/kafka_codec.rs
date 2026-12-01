@@ -11,7 +11,9 @@
 //! workload (feature `abba-reference`).
 use super::client::{Committed, Fetched, Joined};
 use super::kafka::KafkaBinding;
-use super::wire::{Fail, KResult, MALFORMED, committed_records, decode_batches};
+use super::wire::{
+    Fail, KResult, MALFORMED, NO_GENERATION, code, committed_records, decode_batches,
+};
 use crate::Error;
 use crate::port::binding::{self as port, KwErr};
 use std::collections::BTreeMap;
@@ -457,6 +459,79 @@ pub(crate) fn end_txn_request(
 // Responses
 // ----------------------------------------------------------------------
 
+// The response decoders' words. A span of the body is two words, its start
+// and its length.
+
+/// A status word of a decoder that reads entries: the end, one more entry,
+/// or a broker error code in the next word.
+const STATUS_END: i64 = 0;
+const STATUS_ENTRY: i64 = 1;
+const STATUS_CODE: i64 = 2;
+/// Words of a found flag and its value; a found flag of 0 is none.
+const NOT_FOUND: i64 = 0;
+/// ApiVersions: (key, min, max) per API.
+const API_VERSION_WORDS: usize = 3;
+/// Metadata: the status, its code, the broker count, then per broker its
+/// id, host span and port, then (partition, leader) pairs.
+mod metadata_w {
+    pub const STATUS: usize = 0;
+    pub const CODE: usize = 1;
+    pub const BROKERS: usize = 2;
+    pub const FIRST_BROKER: usize = 3;
+    pub const BROKER_WORDS: usize = 4;
+    pub const LEADER_WORDS: usize = 2;
+}
+/// Fetch: per entry its status, high watermark, last stable offset, log
+/// start, records span and aborted count, then (producer id, first offset)
+/// per aborted transaction; after the last entry the status and its code.
+mod fetch_w {
+    pub const HIGH_WATERMARK: usize = 1;
+    pub const LAST_STABLE: usize = 2;
+    pub const LOG_START: usize = 3;
+    pub const RECORDS_AT: usize = 4;
+    pub const RECORDS_LEN: usize = 5;
+    pub const ABORTED: usize = 6;
+    pub const ENTRY_WORDS: usize = 7;
+    pub const ABORTED_WORDS: usize = 2;
+    pub const CODE: usize = 1;
+}
+/// Produce: found, the error code, the base offset and the message span.
+mod produce_w {
+    pub const FOUND: usize = 0;
+    pub const CODE: usize = 1;
+    pub const BASE_OFFSET: usize = 2;
+    pub const MESSAGE_AT: usize = 3;
+    pub const MESSAGE_LEN: usize = 4;
+}
+/// The base offset Produce reports for a duplicate sequence.
+const DUPLICATE_OFFSET: i64 = -1;
+/// FindCoordinator: node id, host span, port.
+mod coordinator_w {
+    pub const NODE: usize = 0;
+    pub const HOST_AT: usize = 1;
+    pub const HOST_LEN: usize = 2;
+    pub const PORT: usize = 3;
+}
+/// OffsetFetch: per partition its id, offset and metadata span.
+const OFFSET_FETCH_WORDS: usize = 4;
+/// JoinGroup: the error code, generation, protocol, leader and member id
+/// spans, the member count, then per member its id and metadata spans.
+mod join_w {
+    pub const CODE: usize = 0;
+    pub const GENERATION: usize = 1;
+    pub const PROTOCOL_AT: usize = 2;
+    pub const PROTOCOL_LEN: usize = 3;
+    pub const LEADER_AT: usize = 4;
+    pub const LEADER_LEN: usize = 5;
+    pub const MEMBER_AT: usize = 6;
+    pub const MEMBER_LEN: usize = 7;
+    pub const MEMBERS: usize = 8;
+    pub const FIRST_MEMBER: usize = 9;
+    pub const MEMBER_WORDS: usize = 4;
+}
+/// A consumer protocol assignment: per partition its topic span and id.
+const ASSIGNMENT_WORDS: usize = 3;
+
 /// The body after the response header (`Conn::recv`).
 pub(crate) fn response_body(mut body: Vec<u8>, corr: i32, flex: bool) -> KResult<Vec<u8>> {
     let at = port::kw_resp_header(&body, i64::from(corr), flex).map_err(|e| fail(e, ""))?;
@@ -467,7 +542,7 @@ pub(crate) fn response_body(mut body: Vec<u8>, corr: i32, flex: bool) -> KResult
 /// ApiVersions: (key, min, max) per API.
 pub(crate) fn api_versions(body: &[u8]) -> KResult<Vec<(i16, i16, i16)>> {
     let w = port::kw_resp_api_versions(body).map_err(|e| fail(e, "api versions"))?;
-    Ok(w.as_chunks::<3>()
+    Ok(w.as_chunks::<API_VERSION_WORDS>()
         .0
         .iter()
         .map(|k| (k[0] as i16, k[1] as i16, k[2] as i16))
@@ -496,22 +571,26 @@ pub(crate) struct Metadata {
 
 pub(crate) fn metadata(body: &[u8], topic: &str) -> Metadata {
     let w = port::kw_resp_metadata(body, topic.as_bytes());
-    let status = match w[0] {
-        0 => Ok(()),
-        2 => Err(Fail::Code(w[1] as i16, "metadata".to_string())),
+    let status = match w[metadata_w::STATUS] {
+        STATUS_END => Ok(()),
+        STATUS_CODE => Err(Fail::Code(
+            w[metadata_w::CODE] as i16,
+            "metadata".to_string(),
+        )),
         _ => Err(MALFORMED),
     };
-    let nb = usize::try_from(w[2]).unwrap_or(0);
+    let nb = usize::try_from(w[metadata_w::BROKERS]).unwrap_or(0);
+    let leaders_at = metadata_w::FIRST_BROKER + metadata_w::BROKER_WORDS * nb;
     // The brokers count only once the whole body is read.
-    let brokers = w[3..3 + 4 * nb]
-        .as_chunks::<4>()
+    let brokers = w[metadata_w::FIRST_BROKER..leaders_at]
+        .as_chunks::<{ metadata_w::BROKER_WORDS }>()
         .0
         .iter()
         .filter(|_| status.is_ok())
         .map(|b| (b[0] as i32, address(&text(body, b[1], b[2]), b[3] as i32)))
         .collect();
-    let leaders = w[3 + 4 * nb..]
-        .as_chunks::<2>()
+    let leaders = w[leaders_at..]
+        .as_chunks::<{ metadata_w::LEADER_WORDS }>()
         .0
         .iter()
         .map(|l| (l[0] as i32, l[1] as i32))
@@ -535,7 +614,7 @@ pub(crate) fn delete_records(body: &[u8]) -> KResult<()> {
 pub(crate) fn list_offsets(body: &[u8], partition: i32) -> KResult<i64> {
     let w = port::kw_resp_list_offsets(body, i64::from(partition))
         .map_err(|e| fail(e, "list offsets"))?;
-    if w[0] == 0 {
+    if w[0] == NOT_FOUND {
         return Err(Fail::Proto("list offsets"));
     }
     Ok(w[1])
@@ -552,28 +631,38 @@ pub(crate) fn fetch(
     let w = port::kw_resp_fetch(body, i64::from(partition));
     let mut out = None;
     let mut i = 0;
-    while w[i] == 1 {
-        let na = usize::try_from(w[i + 6]).unwrap_or(0);
-        let aborted: Vec<(i64, i64)> = w[i + 7..i + 7 + 2 * na]
-            .as_chunks::<2>()
+    while w[i] == STATUS_ENTRY {
+        let na = usize::try_from(w[i + fetch_w::ABORTED]).unwrap_or(0);
+        let next = i + fetch_w::ENTRY_WORDS + fetch_w::ABORTED_WORDS * na;
+        let aborted: Vec<(i64, i64)> = w[i + fetch_w::ENTRY_WORDS..next]
+            .as_chunks::<{ fetch_w::ABORTED_WORDS }>()
             .0
             .iter()
             .map(|a| (a[0], a[1]))
             .collect();
-        let batches = decode_batches(span(body, w[i + 4], w[i + 5]), max_decoded)?;
+        let batches = decode_batches(
+            span(
+                body,
+                w[i + fetch_w::RECORDS_AT],
+                w[i + fetch_w::RECORDS_LEN],
+            ),
+            max_decoded,
+        )?;
         let (records, end) = committed_records(batches, &aborted, committed);
         out = Some(Fetched {
-            high_watermark: w[i + 1],
-            last_stable: w[i + 2],
-            log_start: w[i + 3],
+            high_watermark: w[i + fetch_w::HIGH_WATERMARK],
+            last_stable: w[i + fetch_w::LAST_STABLE],
+            log_start: w[i + fetch_w::LOG_START],
             records,
             end,
         });
-        i += 7 + 2 * na;
+        i = next;
     }
     match w[i] {
-        0 => {}
-        2 => return Err(Fail::Code(w[i + 1] as i16, "fetch".to_string())),
+        STATUS_END => {}
+        STATUS_CODE => {
+            return Err(Fail::Code(w[i + fetch_w::CODE] as i16, "fetch".to_string()));
+        }
         _ => return Err(MALFORMED),
     }
     out.ok_or(Fail::Proto("fetch response"))
@@ -583,15 +672,18 @@ pub(crate) fn fetch(
 /// broker already appended) is offset -1.
 pub(crate) fn produce(body: &[u8], topic: &str, partition: i32) -> KResult<i64> {
     let w = port::kw_resp_produce(body, i64::from(partition)).map_err(|e| fail(e, ""))?;
-    if w[0] == 0 {
+    if w[produce_w::FOUND] == NOT_FOUND {
         return Err(Fail::Proto("produce response"));
     }
-    match w[1] {
-        0 => Ok(w[2]),
-        46 => Ok(-1),
+    match w[produce_w::CODE] {
+        c if c == i64::from(code::NONE) => Ok(w[produce_w::BASE_OFFSET]),
+        c if c == i64::from(code::DUPLICATE_SEQUENCE_NUMBER) => Ok(DUPLICATE_OFFSET),
         c => Err(Fail::Code(
             c as i16,
-            format!("produce {topic}/{partition}: {}", text(body, w[3], w[4])),
+            format!(
+                "produce {topic}/{partition}: {}",
+                text(body, w[produce_w::MESSAGE_AT], w[produce_w::MESSAGE_LEN])
+            ),
         )),
     }
 }
@@ -600,13 +692,19 @@ pub(crate) fn produce(body: &[u8], topic: &str, partition: i32) -> KResult<i64> 
 pub(crate) fn find_coordinator(body: &[u8]) -> KResult<(i32, String)> {
     let w = port::kw_resp_find_coordinator(body)
         .map_err(|e| coded(e, body, |m| format!("find coordinator: {m}")))?;
-    Ok((w[0] as i32, address(&text(body, w[1], w[2]), w[3] as i32)))
+    Ok((
+        w[coordinator_w::NODE] as i32,
+        address(
+            &text(body, w[coordinator_w::HOST_AT], w[coordinator_w::HOST_LEN]),
+            w[coordinator_w::PORT] as i32,
+        ),
+    ))
 }
 
 pub(crate) fn offset_fetch(body: &[u8]) -> KResult<BTreeMap<i32, Committed>> {
     let w = port::kw_resp_offset_fetch(body).map_err(|e| fail(e, "offset fetch"))?;
     let mut out = BTreeMap::new();
-    for e in w.as_chunks::<4>().0 {
+    for e in w.as_chunks::<OFFSET_FETCH_WORDS>().0 {
         out.insert(
             e[0] as i32,
             Committed {
@@ -620,19 +718,19 @@ pub(crate) fn offset_fetch(body: &[u8]) -> KResult<BTreeMap<i32, Committed>> {
 
 pub(crate) fn join_group(body: &[u8]) -> KResult<Joined> {
     let w = port::kw_resp_join_group(body).map_err(|e| fail(e, "join group"))?;
-    let n = usize::try_from(w[8]).unwrap_or(0);
-    let members = w[9..9 + 4 * n]
-        .as_chunks::<4>()
+    let n = usize::try_from(w[join_w::MEMBERS]).unwrap_or(0);
+    let members = w[join_w::FIRST_MEMBER..join_w::FIRST_MEMBER + join_w::MEMBER_WORDS * n]
+        .as_chunks::<{ join_w::MEMBER_WORDS }>()
         .0
         .iter()
         .map(|m| (text(body, m[0], m[1]), span(body, m[2], m[3]).to_vec()))
         .collect();
-    let (code, generation) = (w[0] as i16, w[1] as i32);
-    let protocol = text(body, w[2], w[3]);
-    let member_id = text(body, w[6], w[7]);
-    if code == 79 {
+    let (error, generation) = (w[join_w::CODE] as i16, w[join_w::GENERATION] as i32);
+    let protocol = text(body, w[join_w::PROTOCOL_AT], w[join_w::PROTOCOL_LEN]);
+    let member_id = text(body, w[join_w::MEMBER_AT], w[join_w::MEMBER_LEN]);
+    if error == code::MEMBER_ID_REQUIRED {
         return Ok(Joined {
-            generation: -1,
+            generation: NO_GENERATION,
             member_id,
             leader: String::new(),
             protocol,
@@ -640,13 +738,13 @@ pub(crate) fn join_group(body: &[u8]) -> KResult<Joined> {
             retry: true,
         });
     }
-    if code != 0 {
-        return Err(Fail::Code(code, "join group".to_string()));
+    if error != code::NONE {
+        return Err(Fail::Code(error, "join group".to_string()));
     }
     Ok(Joined {
         generation,
         member_id,
-        leader: text(body, w[4], w[5]),
+        leader: text(body, w[join_w::LEADER_AT], w[join_w::LEADER_LEN]),
         protocol,
         members,
         retry: false,
@@ -714,7 +812,7 @@ pub(crate) fn assignment(parts: &BTreeMap<String, Vec<i32>>) -> KResult<Vec<u8>>
 
 pub(crate) fn parse_assignment(b: &[u8]) -> KResult<Vec<(String, i32)>> {
     let w = port::kw_parse_assignment(b).map_err(|e| fail(e, ""))?;
-    Ok(w.as_chunks::<3>()
+    Ok(w.as_chunks::<ASSIGNMENT_WORDS>()
         .0
         .iter()
         .map(|e| (text(b, e[0], e[1]), e[2] as i32))

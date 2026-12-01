@@ -10,6 +10,7 @@ use super::codec::Head;
 use super::codec::reference as k;
 use super::kafka::KafkaBinding;
 use super::wire::{KafkaCompression, KafkaRecord, ProducerStamp, encode_batch};
+use crate::{FNV_OFFSET, FNV_PRIME};
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
 
@@ -229,21 +230,24 @@ fn canned() -> &'static Canned {
     })
 }
 
+/// Leading bytes of each frame the digest mixes in (with its length).
+const DIGEST_PREFIX: usize = 64;
+
 fn fnv(mut h: u64, bytes: &[u8]) -> u64 {
-    for &b in bytes.iter().take(64) {
-        h = (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3);
+    for &b in bytes.iter().take(DIGEST_PREFIX) {
+        h = (h ^ u64::from(b)).wrapping_mul(FNV_PRIME);
     }
-    (h ^ bytes.len() as u64).wrapping_mul(0x100_0000_01b3)
+    (h ^ bytes.len() as u64).wrapping_mul(FNV_PRIME)
 }
 
 fn n(h: u64, v: i64) -> u64 {
-    (h ^ v as u64).wrapping_mul(0x100_0000_01b3)
+    (h ^ v as u64).wrapping_mul(FNV_PRIME)
 }
 
 /// `rounds` rounds of a member's traffic; a digest of the results.
 pub(crate) fn kafka_wire_rounds(rounds: u64) -> u64 {
     let c = canned();
-    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    let mut h = FNV_OFFSET;
     for round in 0..rounds {
         let head = Head {
             version: 3,

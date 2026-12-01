@@ -1,5 +1,13 @@
 use super::{Circuit, Executor, TickInput};
-use crate::{Budget, Error, ZSet, zset::Accumulator};
+use crate::{Budget, CELL_BYTES, Error, ZSet, zset::Accumulator};
+use std::ops::Range;
+
+/// Most source bindings one policy (and one checkpoint) may hold.
+pub(crate) const MAX_BINDINGS: usize = 1024;
+/// Most records one CDC batch may hold.
+const MAX_BATCH_RECORDS: usize = 65536;
+/// Most bytes one CDC batch may hold.
+const MAX_BATCH_BYTES: usize = 8 * 1024 * 1024;
 
 /// Padding-free wire value, encoded explicitly as exactly 32 little-endian bytes.
 /// Timestamp is arbitrary signed event time; ingestion never advances a frontier.
@@ -14,14 +22,21 @@ pub struct CdcHeader {
 }
 impl CdcHeader {
     pub const BYTES: usize = 32;
+    /// Each field's bytes in the encoded header.
+    const LSN: Range<usize> = 0..8;
+    const EVENT_TS: Range<usize> = 8..16;
+    const WEIGHT: Range<usize> = 16..24;
+    const PARTITION: Range<usize> = 24..28;
+    const SCHEMA: Range<usize> = 28..30;
+    const FLAGS: Range<usize> = 30..32;
     pub fn encode(self) -> [u8; Self::BYTES] {
         let mut out = [0; Self::BYTES];
-        out[0..8].copy_from_slice(&self.source_lsn.to_le_bytes());
-        out[8..16].copy_from_slice(&self.event_ts_ms.to_le_bytes());
-        out[16..24].copy_from_slice(&self.z_weight.to_le_bytes());
-        out[24..28].copy_from_slice(&self.partition_id.to_le_bytes());
-        out[28..30].copy_from_slice(&self.schema_id.to_le_bytes());
-        out[30..32].copy_from_slice(&self.flags.to_le_bytes());
+        out[Self::LSN].copy_from_slice(&self.source_lsn.to_le_bytes());
+        out[Self::EVENT_TS].copy_from_slice(&self.event_ts_ms.to_le_bytes());
+        out[Self::WEIGHT].copy_from_slice(&self.z_weight.to_le_bytes());
+        out[Self::PARTITION].copy_from_slice(&self.partition_id.to_le_bytes());
+        out[Self::SCHEMA].copy_from_slice(&self.schema_id.to_le_bytes());
+        out[Self::FLAGS].copy_from_slice(&self.flags.to_le_bytes());
         out
     }
     pub fn decode(bytes: &[u8]) -> Result<Self, Error> {
@@ -30,21 +45,35 @@ impl CdcHeader {
         }
         Ok(Self {
             source_lsn: u64::from_le_bytes(
-                bytes[0..8].try_into().map_err(|_| Error::Cdc("header"))?,
+                bytes[Self::LSN]
+                    .try_into()
+                    .map_err(|_| Error::Cdc("header"))?,
             ),
             event_ts_ms: i64::from_le_bytes(
-                bytes[8..16].try_into().map_err(|_| Error::Cdc("header"))?,
+                bytes[Self::EVENT_TS]
+                    .try_into()
+                    .map_err(|_| Error::Cdc("header"))?,
             ),
             z_weight: i64::from_le_bytes(
-                bytes[16..24].try_into().map_err(|_| Error::Cdc("header"))?,
+                bytes[Self::WEIGHT]
+                    .try_into()
+                    .map_err(|_| Error::Cdc("header"))?,
             ),
             partition_id: u32::from_le_bytes(
-                bytes[24..28].try_into().map_err(|_| Error::Cdc("header"))?,
+                bytes[Self::PARTITION]
+                    .try_into()
+                    .map_err(|_| Error::Cdc("header"))?,
             ),
             schema_id: u16::from_le_bytes(
-                bytes[28..30].try_into().map_err(|_| Error::Cdc("header"))?,
+                bytes[Self::SCHEMA]
+                    .try_into()
+                    .map_err(|_| Error::Cdc("header"))?,
             ),
-            flags: u16::from_le_bytes(bytes[30..32].try_into().map_err(|_| Error::Cdc("header"))?),
+            flags: u16::from_le_bytes(
+                bytes[Self::FLAGS]
+                    .try_into()
+                    .map_err(|_| Error::Cdc("header"))?,
+            ),
         })
     }
 }
@@ -75,12 +104,12 @@ pub struct CdcPolicy {
 impl CdcPolicy {
     pub(super) fn validate(&self, circuit: &Circuit) -> Result<(), Error> {
         if self.bindings.is_empty()
-            || self.bindings.len() > 1024
+            || self.bindings.len() > MAX_BINDINGS
             || self.max_records == 0
-            || self.max_records > 65536
+            || self.max_records > MAX_BATCH_RECORDS
             || self.max_records > circuit.limits.max_input_entries
             || self.max_batch_bytes == 0
-            || self.max_batch_bytes > 8 * 1024 * 1024
+            || self.max_batch_bytes > MAX_BATCH_BYTES
         {
             return Err(Error::Limit("CDC policy"));
         }
@@ -161,7 +190,7 @@ impl Executor {
         }
         header.source_lsn.checked_add(1).ok_or(Error::Overflow)?;
         let size = width
-            .checked_mul(8)
+            .checked_mul(CELL_BYTES)
             .and_then(|n| n.checked_add(CdcHeader::BYTES))
             .ok_or(Error::Overflow)?;
         if size > source.policy.max_batch_bytes {

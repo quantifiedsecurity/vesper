@@ -26,10 +26,10 @@ mod uffd {
     const UFFDIO_API: u64 = 0xC018_AA3F;
     const UFFDIO_REGISTER: u64 = 0xC020_AA00;
     const UFFDIO_UNREGISTER: u64 = 0x8010_AA01;
-    const UFFDIO_WAKE: u64 = 0x8010_AA02;
-    const UFFDIO_COPY: u64 = 0xC028_AA03;
-    const UFFDIO_ZEROPAGE: u64 = 0xC020_AA04;
-    const UFFDIO_CONTINUE: u64 = 0xC020_AA07;
+    const UFFDIO_WAKE: u64 = crate::seccomp::ioctl::UFFDIO_WAKE as u64;
+    const UFFDIO_COPY: u64 = crate::seccomp::ioctl::UFFDIO_COPY as u64;
+    const UFFDIO_ZEROPAGE: u64 = crate::seccomp::ioctl::UFFDIO_ZEROPAGE as u64;
+    const UFFDIO_CONTINUE: u64 = crate::seccomp::ioctl::UFFDIO_CONTINUE as u64;
     const USERFAULTFD_IOC_NEW: u64 = 0xAA00;
     const UFFD_USER_MODE_ONLY: libc::c_int = 1;
     const UFFDIO_REGISTER_MODE_MISSING: u64 = 1;
@@ -49,6 +49,13 @@ mod uffd {
     const BIT_ZEROPAGE: u64 = 1 << 0x04;
     const BIT_CONTINUE: u64 = 1 << 0x07;
     const CAP_SYS_PTRACE: u32 = 19;
+    /// `/proc/self/pagemap`: one LE u64 per virtual page, the frame number in
+    /// bits 0..55 and "present" in bit 63.
+    const PAGEMAP_ENTRY_BYTES: u64 = size_of::<u64>() as u64;
+    const PAGEMAP_PFN_MASK: u64 = (1 << 55) - 1;
+    const PAGEMAP_PRESENT_BIT: u32 = 63;
+    /// An eventfd is written one u64 at a time.
+    const EVENTFD_WORD_BYTES: usize = size_of::<u64>();
     /// Every seal a shared snapshot memfd carries.
     pub const SNAPSHOT_SEALS: u32 =
         (libc::F_SEAL_SEAL | libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_WRITE) as u32;
@@ -102,6 +109,7 @@ mod uffd {
         reserved3: u32,
         arg: [u64; 3],
     }
+    const UFFD_MSG_BYTES: usize = size_of::<UffdMsg>();
     const _: () = assert!(std::mem::size_of::<UffdMsg>() == 32);
     const _: () = assert!(std::mem::size_of::<UffdioApi>() == 24);
     const _: () = assert!(std::mem::size_of::<UffdioRegister>() == 32);
@@ -271,12 +279,12 @@ mod uffd {
     /// hides frame numbers (it does without `CAP_SYS_ADMIN`).
     fn frame_of(address: usize) -> Option<u64> {
         let f = std::fs::File::open("/proc/self/pagemap").ok()?;
-        let mut e = [0u8; 8];
-        f.read_exact_at(&mut e, (address / PAGE_BYTES) as u64 * 8)
+        let mut e = [0u8; PAGEMAP_ENTRY_BYTES as usize];
+        f.read_exact_at(&mut e, (address / PAGE_BYTES) as u64 * PAGEMAP_ENTRY_BYTES)
             .ok()?;
         let entry = u64::from_le_bytes(e);
-        let pfn = entry & ((1 << 55) - 1);
-        (entry >> 63 == 1 && pfn != 0).then_some(pfn)
+        let pfn = entry & PAGEMAP_PFN_MASK;
+        (entry >> PAGEMAP_PRESENT_BIT == 1 && pfn != 0).then_some(pfn)
     }
 
     /// How one fault is resolved.
@@ -502,7 +510,8 @@ mod uffd {
                 fn drop(&mut self) {
                     let one: u64 = 1;
                     // SAFETY: writes 8 bytes from a live u64 to our eventfd.
-                    let _ = unsafe { libc::write(self.0, (&raw const one).cast(), 8) };
+                    let _ =
+                        unsafe { libc::write(self.0, (&raw const one).cast(), EVENTFD_WORD_BYTES) };
                 }
             }
             std::thread::scope(|scope| {
@@ -566,8 +575,14 @@ mod uffd {
                 // only `ppoll` (x86_64 glibc `poll` issues syscall 7).
                 // SAFETY: `fds` is a live array of two pollfd records; a null
                 // timeout and signal mask mean block indefinitely, unchanged mask.
-                let n =
-                    unsafe { libc::ppoll(fds.as_mut_ptr(), 2, std::ptr::null(), std::ptr::null()) };
+                let n = unsafe {
+                    libc::ppoll(
+                        fds.as_mut_ptr(),
+                        fds.len() as libc::nfds_t,
+                        std::ptr::null(),
+                        std::ptr::null(),
+                    )
+                };
                 if n < 0 {
                     let e = errno();
                     if e == libc::EINTR {
@@ -605,7 +620,7 @@ mod uffd {
                     arg: [0; 3],
                 };
                 // SAFETY: reads at most 32 bytes into the live 32-byte `msg`.
-                let n = unsafe { libc::read(fd, (&raw mut msg).cast(), 32) };
+                let n = unsafe { libc::read(fd, (&raw mut msg).cast(), UFFD_MSG_BYTES) };
                 if n < 0 {
                     let e = errno();
                     if e == libc::EAGAIN || e == libc::EINTR {
@@ -616,7 +631,7 @@ mod uffd {
                         errno: e,
                     });
                 }
-                if n != 32 {
+                if n != UFFD_MSG_BYTES as isize {
                     return Err(UffdError::Os {
                         op: "short read(userfaultfd)",
                         errno: 0,
@@ -1409,6 +1424,16 @@ mod kvm {
     const CODE_GPA: u64 = 0x1000;
     const DATA_GPA: u64 = 0x2000;
     const EXIT_BUDGET: u32 = 16;
+    /// The only `KVM_GET_API_VERSION` answer KVM gives.
+    const KVM_API_VERSION: i32 = 12;
+    /// Every x86_64 CPU has MAXPHYADDR >= 36.
+    const MIN_GUEST_PHYS_BITS: u8 = 36;
+    /// The VM ids of the two test runs' slot plans.
+    const GUEST_VM_ID: u64 = 1;
+    const PVH_VM_ID: u64 = 2;
+    /// The PVH run's RAM (from GPA 0) and its kernel's entry point.
+    const PVH_RAM_BYTES: u64 = 2 << 20;
+    const PVH_ENTRY_GPA: u32 = 0x10_0000;
 
     fn open() -> Result<Kvm, Unavailable> {
         if !std::path::Path::new("/dev/kvm").exists() {
@@ -1418,7 +1443,7 @@ mod kvm {
             op: "open /dev/kvm",
             errno: e.errno(),
         })?;
-        if kvm.get_api_version() != 12 {
+        if kvm.get_api_version() != KVM_API_VERSION {
             return Err(Unavailable::MissingFeature("KVM API version 12"));
         }
         Ok(kvm)
@@ -1427,8 +1452,7 @@ mod kvm {
         KvmHostLimits {
             max_slots: u32::try_from(kvm.get_nr_memslots()).unwrap_or(u32::MAX),
             readonly_mem: kvm.check_extension(Cap::ReadonlyMem),
-            // Every x86_64 CPU has MAXPHYADDR >= 36.
-            guest_phys_bits: 36,
+            guest_phys_bits: MIN_GUEST_PHYS_BITS,
         }
     }
 
@@ -1495,10 +1519,12 @@ mod kvm {
         if !host.readonly_mem {
             return Err(Unavailable::MissingFeature("KVM_CAP_READONLY_MEM").into());
         }
-        code.write(&[0xA0, 0x00, 0x20, 0xE6, GUEST_PORT as u8, 0xF4]);
+        // mov al, [DATA_GPA]; out GUEST_PORT, al; hlt (real mode)
+        let [data_lo, data_hi] = (DATA_GPA as u16).to_le_bytes();
+        code.write(&[0xA0, data_lo, data_hi, 0xE6, GUEST_PORT as u8, 0xF4]);
         data.write(&[value]);
         let plan = KvmSlotPlan::from_regions(
-            1,
+            GUEST_VM_ID,
             vec![
                 PlannedRegion {
                     slot: 0,
@@ -1540,7 +1566,7 @@ mod kvm {
         vcpu.set_sregs(&sregs).map_err(kvm_err("KVM_SET_SREGS"))?;
         let mut regs = vcpu.get_regs().map_err(kvm_err("KVM_GET_REGS"))?;
         regs.rip = CODE_GPA;
-        regs.rflags = 2;
+        regs.rflags = crate::pvh::RFLAGS_RESERVED;
         vcpu.set_regs(&regs).map_err(kvm_err("KVM_SET_REGS"))?;
         let mut seen: Option<(u16, u8)> = None;
         let mut exits = 0u32;
@@ -1643,11 +1669,12 @@ mod kvm {
     pub fn run_pvh_guest() -> Result<PvhGuestRun, KvmError> {
         let kvm = open()?;
         let host = limits(&kvm);
-        let mut memory = crate::guest_mem::GuestMemory::new(&[(0, 2 << 20)])
+        let mut memory = crate::guest_mem::GuestMemory::new(&[(0, PVH_RAM_BYTES)])
             .map_err(|e| KvmError::UnexpectedExit(format!("{e:?}")))?;
         // mov eax,[ebx]; out 0x10,al; mov eax,[ebx+4]; out 0x10,al; hlt
-        let code = [0x8B, 0x03, 0xE6, 0x10, 0x8B, 0x43, 0x04, 0xE6, 0x10, 0xF4];
-        let elf = crate::pvh::build_test_pvh_elf(0x10_0000, &code);
+        let port = GUEST_PORT as u8;
+        let code = [0x8B, 0x03, 0xE6, port, 0x8B, 0x43, 0x04, 0xE6, port, 0xF4];
+        let elf = crate::pvh::build_test_pvh_elf(PVH_ENTRY_GPA, &code);
         let image = crate::pvh::parse_pvh_elf(&elf, &memory)
             .map_err(|e| KvmError::UnexpectedExit(format!("{e:?}")))?;
         let boot: BootCpuState = crate::pvh::load_pvh(&image, &elf, &mut memory, "console=none")
@@ -1655,7 +1682,7 @@ mod kvm {
         let (gpa, bytes) = memory.region_bytes(0).expect("one region");
         let ram = GuestRam::new(bytes)?;
         let plan = KvmSlotPlan::from_regions(
-            2,
+            PVH_VM_ID,
             vec![PlannedRegion {
                 slot: 0,
                 flags: 0,

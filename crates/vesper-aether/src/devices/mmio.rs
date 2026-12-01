@@ -34,6 +34,7 @@
 //! KVM wiring; it validates the modelled register and ring protocol only.
 #![forbid(unsafe_code)]
 
+use super::PORT_PAYLOAD_SHIFT;
 use super::queue::{
     AvailHint, CompleteError, RingFeatures, RingFormat, RingLayout, VIRTIO_F_EVENT_IDX,
     VIRTIO_F_IN_ORDER, VIRTIO_F_INDIRECT_DESC, VIRTIO_F_NOTIFICATION_DATA, VirtQueue,
@@ -328,36 +329,67 @@ mod access {
     pub const DO_READY_OFF: u8 = 5;
     pub const DO_NOTIFY: u8 = 6;
     pub const DO_NOTIFY_DATA: u8 = 7;
+    pub const E_WIDTH: u8 = 16;
+    pub const E_OUT_OF_WINDOW: u8 = 17;
+    pub const E_READ_ONLY: u8 = 18;
+    pub const E_WRITE_ONLY: u8 = 19;
+    pub const E_UNSUPPORTED: u8 = 20;
+    pub const E_INVALID_QUEUE: u8 = 21;
+    pub const E_INVALID_QUEUE_SIZE: u8 = 22;
+    pub const E_CONFIGURED_WHILE_READY: u8 = 23;
+    pub const E_READY_BEFORE_FEATURES_OK: u8 = 24;
+    pub const E_STATUS_REGRESSION: u8 = 25;
+    pub const E_DRIVER_OK_WITHOUT_FEATURES_OK: u8 = 26;
+    pub const E_DRIVER_SET_NEEDS_RESET: u8 = 27;
+    pub const E_FEATURES_AFTER_FEATURES_OK: u8 = 28;
+    pub const E_CONFIG_OUT_OF_RANGE: u8 = 29;
+    pub const E_DEVICE_NEEDS_RESET: u8 = 30;
+    pub const E_DRIVER_FAILED: u8 = 31;
+    pub const E_NOTIFY_BEFORE_DRIVER_OK: u8 = 32;
+    pub const E_QUEUE_NOT_READY: u8 = 33;
+    /// `E_INVALID_QUEUE_SIZE`'s payload: the size in the low 32 bits, the
+    /// queue's maximum above them.
+    pub const QUEUE_SIZE_MAX_SHIFT: u32 = u32::BITS;
 }
+
+/// `mmio_run_done`'s `flushed` argument when the flush failed (0: no
+/// interrupt due, 1: an interrupt).
+const FLUSH_FAILED: u64 = 2;
+/// A `NOTIFICATION_DATA` value (§2.9): the queue index in the low 16 bits,
+/// the format's next-available position above them.
+const NOTIFY_QUEUE_MASK: u32 = 0xffff;
+const NOTIFY_NEXT_SHIFT: u32 = u16::BITS;
+/// Registers below [`reg::CONFIG`] are aligned 32-bit words.
+const REGISTER_BYTES: usize = size_of::<u32>();
 
 /// The error an access result names (`offset`, `len` and `value` are the
 /// access's own).
 fn access_error(code: u64, offset: u64, len: usize, value: u32, from: u32) -> MmioError {
-    let payload = code >> 8;
+    let payload = code >> PORT_PAYLOAD_SHIFT;
     match code as u8 {
-        16 => MmioError::Width { offset, len },
-        17 => MmioError::OutOfWindow { offset },
-        18 => MmioError::ReadOnlyRegister { offset },
-        19 => MmioError::WriteOnlyRegister { offset },
-        20 => MmioError::UnsupportedRegister { offset },
-        21 => MmioError::InvalidQueue {
+        access::E_WIDTH => MmioError::Width { offset, len },
+        access::E_OUT_OF_WINDOW => MmioError::OutOfWindow { offset },
+        access::E_READ_ONLY => MmioError::ReadOnlyRegister { offset },
+        access::E_WRITE_ONLY => MmioError::WriteOnlyRegister { offset },
+        access::E_UNSUPPORTED => MmioError::UnsupportedRegister { offset },
+        access::E_INVALID_QUEUE => MmioError::InvalidQueue {
             index: payload as u32,
         },
-        22 => MmioError::InvalidQueueSize {
+        access::E_INVALID_QUEUE_SIZE => MmioError::InvalidQueueSize {
             size: payload as u32,
-            max: (payload >> 32) as u16,
+            max: (payload >> access::QUEUE_SIZE_MAX_SHIFT) as u16,
         },
-        23 => MmioError::QueueConfiguredWhileReady,
-        24 => MmioError::QueueReadyBeforeFeaturesOk,
-        25 => MmioError::StatusRegression { from, to: value },
-        26 => MmioError::DriverOkWithoutFeaturesOk,
-        27 => MmioError::DriverSetNeedsReset,
-        28 => MmioError::FeaturesAfterFeaturesOk,
-        29 => MmioError::ConfigOutOfRange { offset, len },
-        30 => MmioError::DeviceNeedsReset,
-        31 => MmioError::DriverFailed,
-        32 => MmioError::NotifyBeforeDriverOk,
-        33 => MmioError::QueueNotReady {
+        access::E_CONFIGURED_WHILE_READY => MmioError::QueueConfiguredWhileReady,
+        access::E_READY_BEFORE_FEATURES_OK => MmioError::QueueReadyBeforeFeaturesOk,
+        access::E_STATUS_REGRESSION => MmioError::StatusRegression { from, to: value },
+        access::E_DRIVER_OK_WITHOUT_FEATURES_OK => MmioError::DriverOkWithoutFeaturesOk,
+        access::E_DRIVER_SET_NEEDS_RESET => MmioError::DriverSetNeedsReset,
+        access::E_FEATURES_AFTER_FEATURES_OK => MmioError::FeaturesAfterFeaturesOk,
+        access::E_CONFIG_OUT_OF_RANGE => MmioError::ConfigOutOfRange { offset, len },
+        access::E_DEVICE_NEEDS_RESET => MmioError::DeviceNeedsReset,
+        access::E_DRIVER_FAILED => MmioError::DriverFailed,
+        access::E_NOTIFY_BEFORE_DRIVER_OK => MmioError::NotifyBeforeDriverOk,
+        access::E_QUEUE_NOT_READY => MmioError::QueueNotReady {
             index: payload as u32,
         },
         k => unreachable!("unknown MMIO access result {k}"),
@@ -476,7 +508,7 @@ impl<D: VirtioDevice> MmioTransport<D> {
         );
         match r as u8 {
             access::OK => {
-                data.copy_from_slice(&((r >> 8) as u32).to_le_bytes());
+                data.copy_from_slice(&((r >> PORT_PAYLOAD_SHIFT) as u32).to_le_bytes());
                 Ok(())
             }
             access::DO_CONFIG => {
@@ -496,7 +528,7 @@ impl<D: VirtioDevice> MmioTransport<D> {
         offset: u64,
         data: &[u8],
     ) -> Result<(), MmioError> {
-        let value = <[u8; 4]>::try_from(data).map_or(0, u32::from_le_bytes);
+        let value = <[u8; REGISTER_BYTES]>::try_from(data).map_or(0, u32::from_le_bytes);
         let from = self.status();
         let offered = self.offered_features();
         let config_len = self.device.config_len() as u64;
@@ -524,21 +556,21 @@ impl<D: VirtioDevice> MmioTransport<D> {
                 self.device.activate(self.negotiated_features());
                 Ok(())
             }
-            access::DO_READY_ON => self.make_ready(memory, (r >> 8) as u32),
+            access::DO_READY_ON => self.make_ready(memory, (r >> PORT_PAYLOAD_SHIFT) as u32),
             access::DO_READY_OFF => {
-                self.active[(r >> 8) as usize] = None;
+                self.active[(r >> PORT_PAYLOAD_SHIFT) as usize] = None;
                 Ok(())
             }
             access::DO_NOTIFY => self.run_queue(memory, value, None),
             access::DO_NOTIFY_DATA => {
                 // §2.9: vqn in bits 0..16, then next_idx (split) or next_off
                 // and next_wrap (packed).
-                let index = value & 0xffff;
+                let index = value & NOTIFY_QUEUE_MASK;
                 let hint = self
                     .active
                     .get(index as usize)
                     .and_then(Option::as_ref)
-                    .map(|a| a.queue.hint_from_data((value >> 16) as u16));
+                    .map(|a| a.queue.hint_from_data((value >> NOTIFY_NEXT_SHIFT) as u16));
                 match hint {
                     Some(Ok(h)) => self.run_queue(memory, index, Some(h)),
                     Some(Err(_)) => Err(MmioError::InvalidNotification { value }),
@@ -636,7 +668,7 @@ impl<D: VirtioDevice> MmioTransport<D> {
         let flushed = active.queue.flush(memory);
         let (flush_code, config_changed) = match flushed {
             Ok(irq) => (u64::from(irq), self.device.take_config_change()),
-            Err(_) => (2, false),
+            Err(_) => (FLUSH_FAILED, false),
         };
         crate::binding::mmio_run_done(
             &mut self.state,

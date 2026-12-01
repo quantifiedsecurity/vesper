@@ -265,6 +265,8 @@ const PREDICATE_EQUAL: u64 = 0;
 const PREDICATE_AT_LEAST: u64 = 1;
 const FIELD_COLUMN: u64 = 0;
 const FIELD_CONSTANT: u64 = 1;
+/// Words of one map field: its kind (`FIELD_*`) and its column or constant.
+pub(crate) const FIELD_WORDS: usize = 2;
 /// A planned key word is the column plus this; 0 is no key.
 const KEY_OFFSET: u64 = 1;
 
@@ -759,11 +761,11 @@ fn apply(op: &Op, values: &[ZSet], limits: Limits, budget: &mut Budget) -> Resul
             crate::port::filter(&values[*a], at_least, column, value, limits, budget)
         }
         Op::Map(a, fields) => {
-            let mut pairs = Vec::with_capacity(fields.len() * 2);
+            let mut pairs = Vec::with_capacity(fields.len() * FIELD_WORDS);
             for f in fields {
                 match f {
-                    Field::Column(c) => pairs.extend([0, *c as i64]),
-                    Field::Constant(v) => pairs.extend([1, *v]),
+                    Field::Column(c) => pairs.extend([FIELD_COLUMN as i64, *c as i64]),
+                    Field::Constant(v) => pairs.extend([FIELD_CONSTANT as i64, *v]),
                 }
             }
             crate::port::map(&values[*a], &pairs, limits, budget)
@@ -782,12 +784,14 @@ const BENCH_WIDTH: usize = 3;
 /// Limits of the benchmark circuit.
 const BENCH_MAX_NODES: usize = 4096;
 const BENCH_MAX_DEPTH: usize = 512;
+/// Operator kinds the benchmark's builder picks from (filter, map, union,
+/// join), and the range of its filter constants.
+const BENCH_OPS: u64 = 4;
+const BENCH_FILTER_VALUES: u64 = 8;
 /// LCG constants of the benchmark's seeded builder.
 const BENCH_LCG_MUL: u64 = 6_364_136_223_846_793_005;
 const BENCH_LCG_ADD: u64 = 1_442_695_040_888_963_407;
 const BENCH_LCG_SHIFT: u32 = 33;
-/// FNV-1a constants of the benchmark digest.
-const BENCH_FNV_PRIME: u64 = 0x100_0000_01b3;
 
 /// `rounds` rounds of differentiating and cluster-planning one large seeded
 /// circuit (the ABBA benchmark's `circuit_plan` workload); a digest of the
@@ -811,13 +815,13 @@ pub fn circuit_plan_rounds(rounds: u64) -> u64 {
     for _ in 0..BENCH_STEPS {
         let (a, wa) = ids[next(ids.len() as u64) as usize];
         let (c, wc) = ids[next(ids.len() as u64) as usize];
-        let made = match next(4) {
+        let made = match next(BENCH_OPS) {
             0 => b
                 .filter(
                     a,
                     Predicate::AtLeast {
                         column: next(wa as u64) as usize,
-                        value: next(8) as i64,
+                        value: next(BENCH_FILTER_VALUES) as i64,
                     },
                 )
                 .map(|n| (n, wa)),
@@ -839,7 +843,7 @@ pub fn circuit_plan_rounds(rounds: u64) -> u64 {
     let output = ids[ids.len() - 1].0.index;
     let (nodes, inputs) = (b.nodes.clone(), b.inputs.clone());
     let mut h: u64 = 0;
-    let mut mix = |x: u64| h = (h ^ x).wrapping_mul(BENCH_FNV_PRIME);
+    let mut mix = |x: u64| h = (h ^ x).wrapping_mul(crate::FNV_PRIME);
     for round in 0..rounds {
         #[cfg(feature = "vesper-planner")]
         let c = Circuit::assemble(nodes.clone(), inputs.clone(), output, limits);
@@ -860,7 +864,10 @@ pub fn circuit_plan_rounds(rounds: u64) -> u64 {
         if let Ok((p, keys)) = planned {
             mix(p.nodes.len() as u64);
             mix(p.diff.len() as u64);
-            mix(keys.iter().map(|k| k.map_or(0, |k| k as u64 + 1)).sum());
+            mix(keys
+                .iter()
+                .map(|k| k.map_or(0, |k| k as u64 + KEY_OFFSET))
+                .sum());
         }
     }
     h

@@ -23,6 +23,9 @@ use crate::seccomp::SockFilter;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
+/// How often [`VmmThread::wait`] checks whether the thread still exists.
+const LIVENESS_POLL: Duration = Duration::from_millis(10);
+
 #[derive(Debug)]
 pub enum VmmSpawnError {
     Spawn(std::io::Error),
@@ -106,7 +109,7 @@ impl<T> VmmThread<T> {
     pub fn wait(&self, timeout: Duration) -> Result<T, VmmWaitError> {
         let deadline = Instant::now() + timeout;
         loop {
-            match self.result.recv_timeout(Duration::from_millis(10)) {
+            match self.result.recv_timeout(LIVENESS_POLL) {
                 Ok(r) => return Ok(r),
                 Err(mpsc::RecvTimeoutError::Disconnected) => return Err(VmmWaitError::Killed),
                 Err(mpsc::RecvTimeoutError::Timeout) => {}

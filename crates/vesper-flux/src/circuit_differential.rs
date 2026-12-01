@@ -14,9 +14,6 @@ const MAX_LIMIT_NODES: u64 = 40;
 const MAX_LIMIT_DEPTH: u64 = 12;
 /// One case in this many gets limits tight enough to fail.
 const TIGHT_ONE_IN: u64 = 3;
-const SEED_STEP: u64 = 0x9E37_79B9_7F4A_7C15;
-const MIX_A: u64 = 0xBF58_476D_1CE4_E5B9;
-const MIX_B: u64 = 0x94D0_49BB_1331_11EB;
 const COUNT_FAULT_ONE_IN: u64 = 20;
 const RANGE_FAULT_ONE_IN: u64 = 20;
 const MIN_CONSTANT_ONE_IN: u64 = 10;
@@ -24,11 +21,11 @@ const MIN_CONSTANT_ONE_IN: u64 = 10;
 struct Rng(u64);
 impl Rng {
     fn next(&mut self) -> u64 {
-        self.0 = self.0.wrapping_add(SEED_STEP);
+        self.0 = self.0.wrapping_add(crate::SPLITMIX_GAMMA);
         let mut z = self.0;
-        z = (z ^ (z >> 30)).wrapping_mul(MIX_A);
-        z = (z ^ (z >> 27)).wrapping_mul(MIX_B);
-        z ^ (z >> 31)
+        z = (z ^ (z >> crate::SPLITMIX_SHIFT_1)).wrapping_mul(crate::SPLITMIX_MUL_1);
+        z = (z ^ (z >> crate::SPLITMIX_SHIFT_2)).wrapping_mul(crate::SPLITMIX_MUL_2);
+        z ^ (z >> crate::SPLITMIX_SHIFT_3)
     }
     fn below(&mut self, n: u64) -> u64 {
         self.next() % n.max(1)

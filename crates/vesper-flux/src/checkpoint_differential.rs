@@ -11,11 +11,11 @@ use crate::{CdcHeader, CdcPolicy, Error, Limits, NodeId, SourceBinding, WeightPo
 struct Rng(u64);
 impl Rng {
     fn next(&mut self) -> u64 {
-        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        self.0 = self.0.wrapping_add(crate::SPLITMIX_GAMMA);
         let mut z = self.0;
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        z ^ (z >> 31)
+        z = (z ^ (z >> crate::SPLITMIX_SHIFT_1)).wrapping_mul(crate::SPLITMIX_MUL_1);
+        z = (z ^ (z >> crate::SPLITMIX_SHIFT_2)).wrapping_mul(crate::SPLITMIX_MUL_2);
+        z ^ (z >> crate::SPLITMIX_SHIFT_3)
     }
     fn below(&mut self, n: u64) -> u64 {
         self.next() % n.max(1)

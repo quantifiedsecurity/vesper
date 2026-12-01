@@ -25,7 +25,7 @@
 //! evidence that the Vesper source typing rules for these types are implemented.
 #![forbid(unsafe_code)]
 
-use crate::entropy::{CloneEntropy, EntropySources};
+use crate::entropy::{CLONE_ENTROPY_BYTES, CloneEntropy, EntropySources};
 use crate::page_source::{PageFill, PageSource};
 use crate::{Error, PAGE_BYTES};
 use std::collections::BTreeMap;
@@ -40,6 +40,31 @@ pub const MAX_SNAPSHOT_PAGES: usize = 1 << 20;
 const KEY_CONTEXT: &str = "vesper.aether.fork-epoch/1";
 /// Context for clone keys that also absorb post-fork [`CloneEntropy`].
 const CLONE_KEY_CONTEXT: &str = "vesper.aether.fork-epoch/2";
+/// Bytes of a root or epoch key.
+const KEY_BYTES: usize = blake3::OUT_LEN;
+/// Bytes of an AEAD nonce: the epoch (LE u64), then the counter (LE u32).
+const NONCE_BYTES: usize = 12;
+const NONCE_COUNTER_OFFSET: usize = size_of::<u64>();
+
+/// Field offsets of `AetherVmGenIdWire`.
+mod wire {
+    pub const VM_GEN_LO: usize = 0;
+    pub const VM_GEN_HI: usize = 8;
+    pub const HOST_TSC_KHZ: usize = 16;
+    pub const VIRTIO_MMIO_COUNT: usize = 20;
+}
+
+/// The key derivation input: the root key, the generation id (`lo`, `hi`)
+/// and the epoch (LE u64 each), then for clones the post-fork entropy.
+mod kdf {
+    use super::{CLONE_ENTROPY_BYTES, KEY_BYTES};
+    pub const GEN_LO: usize = KEY_BYTES;
+    pub const GEN_HI: usize = GEN_LO + size_of::<u64>();
+    pub const EPOCH: usize = GEN_HI + size_of::<u64>();
+    /// A boot sealer's input ends here; a clone's entropy starts here.
+    pub const ENTROPY: usize = EPOCH + size_of::<u64>();
+    pub const CLONE_BYTES: usize = ENTROPY + CLONE_ENTROPY_BYTES;
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ForkError {
@@ -89,10 +114,12 @@ impl VmGenIdWire {
     #[doc(hidden)]
     pub fn encode_reference(&self) -> [u8; VMGENID_WIRE_BYTES] {
         let mut out = [0u8; VMGENID_WIRE_BYTES];
-        out[0..8].copy_from_slice(&self.vm_gen_lo.to_le_bytes());
-        out[8..16].copy_from_slice(&self.vm_gen_hi.to_le_bytes());
-        out[16..20].copy_from_slice(&self.host_tsc_khz.to_le_bytes());
-        out[20..24].copy_from_slice(&self.virtio_mmio_count.to_le_bytes());
+        out[wire::VM_GEN_LO..wire::VM_GEN_HI].copy_from_slice(&self.vm_gen_lo.to_le_bytes());
+        out[wire::VM_GEN_HI..wire::HOST_TSC_KHZ].copy_from_slice(&self.vm_gen_hi.to_le_bytes());
+        out[wire::HOST_TSC_KHZ..wire::VIRTIO_MMIO_COUNT]
+            .copy_from_slice(&self.host_tsc_khz.to_le_bytes());
+        out[wire::VIRTIO_MMIO_COUNT..VMGENID_WIRE_BYTES]
+            .copy_from_slice(&self.virtio_mmio_count.to_le_bytes());
         out
     }
     pub fn decode(bytes: &[u8]) -> Result<Self, ForkError> {
@@ -115,18 +142,18 @@ impl VmGenIdWire {
             u32::from_le_bytes(w)
         };
         Ok(Self {
-            vm_gen_lo: u64_at(0),
-            vm_gen_hi: u64_at(8),
-            host_tsc_khz: u32_at(16),
-            virtio_mmio_count: u32_at(20),
+            vm_gen_lo: u64_at(wire::VM_GEN_LO),
+            vm_gen_hi: u64_at(wire::VM_GEN_HI),
+            host_tsc_khz: u32_at(wire::HOST_TSC_KHZ),
+            virtio_mmio_count: u32_at(wire::VIRTIO_MMIO_COUNT),
         })
     }
 }
 
 /// Root key material (`AeadKeySlot`); never printed or cloned.
-pub struct RootKey([u8; 32]);
+pub struct RootKey([u8; KEY_BYTES]);
 impl RootKey {
-    pub fn new(bytes: [u8; 32]) -> Self {
+    pub fn new(bytes: [u8; KEY_BYTES]) -> Self {
         Self(bytes)
     }
 }
@@ -137,7 +164,7 @@ impl std::fmt::Debug for RootKey {
 }
 impl Drop for RootKey {
     fn drop(&mut self) {
-        self.0 = [0; 32];
+        self.0 = [0; KEY_BYTES];
         std::hint::black_box(&self.0);
     }
 }
@@ -164,21 +191,21 @@ fn derive_key(
     root: &RootKey,
     generation: VmGenId,
     epoch: u64,
-    entropy: Option<&[u8; 32]>,
-) -> [u8; 32] {
-    let mut material = [0u8; 88];
-    material[..32].copy_from_slice(&root.0);
-    material[32..40].copy_from_slice(&generation.lo.to_le_bytes());
-    material[40..48].copy_from_slice(&generation.hi.to_le_bytes());
-    material[48..56].copy_from_slice(&epoch.to_le_bytes());
+    entropy: Option<&[u8; CLONE_ENTROPY_BYTES]>,
+) -> [u8; KEY_BYTES] {
+    let mut material = [0u8; kdf::CLONE_BYTES];
+    material[..kdf::GEN_LO].copy_from_slice(&root.0);
+    material[kdf::GEN_LO..kdf::GEN_HI].copy_from_slice(&generation.lo.to_le_bytes());
+    material[kdf::GEN_HI..kdf::EPOCH].copy_from_slice(&generation.hi.to_le_bytes());
+    material[kdf::EPOCH..kdf::ENTROPY].copy_from_slice(&epoch.to_le_bytes());
     let key = match entropy {
-        None => blake3::derive_key(KEY_CONTEXT, &material[..56]),
+        None => blake3::derive_key(KEY_CONTEXT, &material[..kdf::ENTROPY]),
         Some(e) => {
-            material[56..88].copy_from_slice(e);
+            material[kdf::ENTROPY..].copy_from_slice(e);
             blake3::derive_key(CLONE_KEY_CONTEXT, &material)
         }
     };
-    material = [0; 88];
+    material = [0; kdf::CLONE_BYTES];
     std::hint::black_box(&material);
     key
 }
@@ -186,7 +213,7 @@ fn derive_key(
 /// Nonce state of one `AeadSealer` epoch (linear).
 #[must_use = "a Sealer must be consumed by quiesce_and_snapshot or retire"]
 pub struct Sealer {
-    key: [u8; 32],
+    key: [u8; KEY_BYTES],
     epoch: u64,
     generation: VmGenId,
     next: u64,
@@ -206,7 +233,7 @@ impl Sealer {
         root: &RootKey,
         epoch: u64,
         generation: VmGenId,
-        entropy: Option<&[u8; 32]>,
+        entropy: Option<&[u8; CLONE_ENTROPY_BYTES]>,
     ) -> Self {
         Self {
             key: derive_key(root, generation, epoch, entropy),
@@ -223,16 +250,16 @@ impl Sealer {
         self.generation
     }
     /// BLAKE3 hash of the epoch key, for comparing keys without exposing them.
-    pub fn key_id(&self) -> [u8; 32] {
+    pub fn key_id(&self) -> [u8; KEY_BYTES] {
         *blake3::hash(&self.key).as_bytes()
     }
     /// 96-bit nonce `epoch || counter`; 2^32 nonces per epoch, then an error.
-    pub fn next_nonce(&mut self) -> Result<[u8; 12], ForkError> {
+    pub fn next_nonce(&mut self) -> Result<[u8; NONCE_BYTES], ForkError> {
         let counter = u32::try_from(self.next).map_err(|_| ForkError::NonceExhausted)?;
         self.next += 1;
-        let mut nonce = [0u8; 12];
-        nonce[..8].copy_from_slice(&self.epoch.to_le_bytes());
-        nonce[8..].copy_from_slice(&counter.to_le_bytes());
+        let mut nonce = [0u8; NONCE_BYTES];
+        nonce[..NONCE_COUNTER_OFFSET].copy_from_slice(&self.epoch.to_le_bytes());
+        nonce[NONCE_COUNTER_OFFSET..].copy_from_slice(&counter.to_le_bytes());
         Ok(nonce)
     }
     /// Consumes the sealer without snapshotting (VM shutdown).
@@ -249,7 +276,7 @@ impl Drop for Sealer {
         if self.armed {
             LEAKED_SEALERS.fetch_add(1, Ordering::SeqCst);
         }
-        self.key = [0; 32];
+        self.key = [0; KEY_BYTES];
         std::hint::black_box(&self.key);
     }
 }

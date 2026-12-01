@@ -27,7 +27,24 @@ use std::path::{Path, PathBuf};
 
 const MAGIC: &[u8; 8] = b"VFLUXIL1";
 const VERSION: u16 = 1;
-const SUM: usize = 32;
+/// The header's flags; none are defined.
+const FLAGS: u16 = 0;
+const SUM: usize = crate::DIGEST_BYTES;
+/// The header's fixed part: the magic, version, flags and input count.
+const VERSION_AT: usize = MAGIC.len();
+const FLAGS_AT: usize = VERSION_AT + size_of::<u16>();
+const COUNT_AT: usize = FLAGS_AT + size_of::<u16>();
+const FIXED_BYTES: usize = COUNT_AT + size_of::<u32>();
+/// Bytes of one input width in the header and of a frame's length field.
+const WIDTH_BYTES: usize = size_of::<u32>();
+const LEN_BYTES: usize = size_of::<u32>();
+
+/// Hard caps of [`LogLimits`].
+const MAX_INPUTS: usize = 1024;
+const MAX_COLUMNS: usize = 1024;
+const MIN_FRAME_BYTES: usize = 16;
+const MAX_FRAME_BYTES: usize = 64 << 20;
+const MAX_EPOCHS: u64 = 1 << 32;
 
 /// Bounds of one log. Hard caps: 1024 inputs, 64 MiB frames, 2^32 epochs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -52,11 +69,11 @@ impl Default for LogLimits {
 impl LogLimits {
     fn validate(self) -> Result<(), Error> {
         if self.max_inputs == 0
-            || self.max_inputs > 1024
-            || self.max_columns > 1024
-            || self.max_frame_bytes < 16
-            || self.max_frame_bytes > 64 << 20
-            || self.max_epochs > 1 << 32
+            || self.max_inputs > MAX_INPUTS
+            || self.max_columns > MAX_COLUMNS
+            || self.max_frame_bytes < MIN_FRAME_BYTES
+            || self.max_frame_bytes > MAX_FRAME_BYTES
+            || self.max_epochs > MAX_EPOCHS
         {
             return Err(Error::Limit("log configuration"));
         }
@@ -170,25 +187,29 @@ impl InputLog {
                 }
             })?;
         let len = file.metadata().map_err(io)?.len();
-        let mut fixed = [0u8; 16];
+        let mut fixed = [0u8; FIXED_BYTES];
         file.read_exact(&mut fixed)
             .map_err(|_| Error::Storage("log header"))?;
-        if &fixed[..8] != MAGIC
-            || u16::from_le_bytes([fixed[8], fixed[9]]) != VERSION
-            || u16::from_le_bytes([fixed[10], fixed[11]]) != 0
+        if &fixed[..VERSION_AT] != MAGIC
+            || u16::from_le_bytes([fixed[VERSION_AT], fixed[VERSION_AT + 1]]) != VERSION
+            || u16::from_le_bytes([fixed[FLAGS_AT], fixed[FLAGS_AT + 1]]) != FLAGS
         {
             return Err(Error::Storage("log header"));
         }
-        let count = u32::from_le_bytes(fixed[12..16].try_into().map_err(|_| Error::Overflow)?);
+        let count = u32::from_le_bytes(
+            fixed[COUNT_AT..FIXED_BYTES]
+                .try_into()
+                .map_err(|_| Error::Overflow)?,
+        );
         let count = usize::try_from(count).map_err(|_| Error::Overflow)?;
         if count == 0 || count > limits.max_inputs {
             return Err(Error::Limit("log inputs"));
         }
-        let mut rest = vec![0u8; 4 * count + SUM];
+        let mut rest = vec![0u8; WIDTH_BYTES * count + SUM];
         file.read_exact(&mut rest)
             .map_err(|_| Error::Storage("log header"))?;
         let mut widths = Vec::with_capacity(count);
-        for chunk in rest[..4 * count].as_chunks::<4>().0 {
+        for chunk in rest[..WIDTH_BYTES * count].as_chunks::<WIDTH_BYTES>().0 {
             let w = usize::try_from(u32::from_le_bytes(*chunk)).map_err(|_| Error::Overflow)?;
             if w > limits.max_columns {
                 return Err(Error::Limit("columns"));
@@ -204,7 +225,7 @@ impl InputLog {
             widths,
             limits,
             frames: Vec::new(),
-            end: (16 + rest.len()) as u64,
+            end: (FIXED_BYTES + rest.len()) as u64,
         };
         let mut recovery = LogRecovery::default();
         loop {
@@ -214,7 +235,7 @@ impl InputLog {
                         return Err(Error::Limit("log epochs"));
                     }
                     log.frames.push((log.end, payload_len));
-                    log.end += 4 + u64::from(payload_len) + SUM as u64;
+                    log.end += LEN_BYTES as u64 + u64::from(payload_len) + SUM as u64;
                 }
                 Scan::End => break,
                 Scan::Torn => {
@@ -233,13 +254,13 @@ impl InputLog {
         if at == len {
             return Ok(Scan::End);
         }
-        if len - at < 4 {
+        if len - at < LEN_BYTES as u64 {
             return Ok(Scan::Torn);
         }
-        let mut l = [0u8; 4];
+        let mut l = [0u8; LEN_BYTES];
         self.read_at(at, &mut l)?;
         let payload_len = u32::from_le_bytes(l);
-        let total = 4 + u64::from(payload_len) + SUM as u64;
+        let total = LEN_BYTES as u64 + u64::from(payload_len) + SUM as u64;
         if payload_len as usize > self.limits.max_frame_bytes {
             // A length field is written whole before its payload, so a torn
             // append keeps a genuine length. An oversized one is a frame
@@ -251,7 +272,7 @@ impl InputLog {
             return Ok(Scan::Torn);
         }
         let mut body = vec![0u8; payload_len as usize + SUM];
-        self.read_at(at + 4, &mut body)?;
+        self.read_at(at + LEN_BYTES as u64, &mut body)?;
         let payload = &body[..payload_len as usize];
         if !crate::port::log_frame_ok(&body, payload_len) {
             return if len - at == total {
@@ -306,7 +327,7 @@ impl InputLog {
             let _ = self.file.set_len(self.end);
             return Err(Error::Storage("io"));
         }
-        let len = (frame.len() - 4 - SUM) as u32;
+        let len = (frame.len() - LEN_BYTES - SUM) as u32;
         self.frames.push((self.end, len));
         self.end += frame.len() as u64;
         Ok(epoch)
@@ -320,7 +341,7 @@ impl InputLog {
             .get(i)
             .ok_or(Error::Storage("epoch past log end"))?;
         let mut body = vec![0u8; len as usize + SUM];
-        self.read_at(at + 4, &mut body)?;
+        self.read_at(at + LEN_BYTES as u64, &mut body)?;
         if !crate::port::log_frame_ok(&body, len) {
             return Err(Error::Storage("corrupt log"));
         }

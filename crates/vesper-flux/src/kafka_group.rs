@@ -34,11 +34,12 @@ use super::client::Client;
 use super::codec::{assignment, parse_assignment, subscription};
 use super::kafka::{
     GroupOffsetSource, GroupOffsets, KafkaBinding, KafkaConnection, KafkaSourceLimits,
+    MAX_RECORDS_PER_EPOCH,
 };
-use super::wire::Fail;
+use super::wire::{Fail, NO_GENERATION, code};
 use super::{Circuit, EpochSource, TickInput};
 use crate::zset::Accumulator;
-use crate::{Budget, CdcHeader, Error, Limits, Row};
+use crate::{Budget, CELL_BYTES, CdcHeader, DIGEST_BYTES, Error, Limits, Row};
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, OpenOptions};
@@ -47,7 +48,12 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 const MAGIC: &[u8; 8] = b"VFLUXKG1";
-const SUM: usize = 32;
+const SUM: usize = DIGEST_BYTES;
+/// Checksum domains of the index header and frames, and the hash domain of
+/// the source fingerprint.
+const HEADER_DOMAIN: &[u8] = b"vesper.flux.kafka-group-index.header/1";
+const FRAME_DOMAIN: &[u8] = b"vesper.flux.kafka-group-index.frame/1";
+const SOURCE_DOMAIN: &[u8] = b"vesper.flux.kafka-group-source/1";
 const ASSIGNOR: &str = "vesper-flux-roundrobin";
 
 /// Group membership settings.
@@ -90,7 +96,12 @@ struct Span {
     start: (i64, u64),
     end: (i64, u64),
 }
-const SPAN: usize = 1 + 32;
+/// A position: a Kafka offset and the next LSN.
+const POSITION_BYTES: usize = size_of::<i64>() + size_of::<u64>();
+/// A span's bytes in a frame: the owned flag, its start and its end.
+const SPAN: usize = size_of::<u8>() + 2 * POSITION_BYTES;
+/// A frame's epoch number and generation before its spans.
+const FRAME_HEAD_BYTES: usize = size_of::<u64>() + size_of::<i32>();
 
 struct Index {
     file: File,
@@ -109,9 +120,9 @@ fn sum(domain: &[u8], bytes: &[u8]) -> [u8; SUM] {
 }
 impl Index {
     fn frame_len(&self) -> usize {
-        8 + 4 + SPAN * self.count + SUM
+        FRAME_HEAD_BYTES + SPAN * self.count + SUM
     }
-    fn header(fp: &[u8; 32], count: usize) -> Result<Vec<u8>, Error> {
+    fn header(fp: &[u8; DIGEST_BYTES], count: usize) -> Result<Vec<u8>, Error> {
         let mut h = Vec::new();
         h.extend_from_slice(MAGIC);
         h.extend_from_slice(
@@ -120,11 +131,11 @@ impl Index {
                 .to_le_bytes(),
         );
         h.extend_from_slice(fp);
-        let s = sum(b"vesper.flux.kafka-group-index.header/1", &h);
+        let s = sum(HEADER_DOMAIN, &h);
         h.extend_from_slice(&s);
         Ok(h)
     }
-    fn open(path: &Path, fp: &[u8; 32], count: usize, max: u64) -> Result<Self, Error> {
+    fn open(path: &Path, fp: &[u8; DIGEST_BYTES], count: usize, max: u64) -> Result<Self, Error> {
         let header = Self::header(fp, count)?;
         if !path.exists() {
             let mut file = OpenOptions::new()
@@ -167,7 +178,7 @@ impl Index {
         for i in 0..full {
             let frame = &body[i * fl..(i + 1) * fl];
             let (b, s) = frame.split_at(fl - SUM);
-            if sum(b"vesper.flux.kafka-group-index.frame/1", b) != s {
+            if sum(FRAME_DOMAIN, b) != s {
                 if i + 1 == full {
                     break; // torn final append
                 }
@@ -224,7 +235,7 @@ impl Index {
             b.extend_from_slice(&s.end.0.to_le_bytes());
             b.extend_from_slice(&s.end.1.to_le_bytes());
         }
-        let s = sum(b"vesper.flux.kafka-group-index.frame/1", &b);
+        let s = sum(FRAME_DOMAIN, &b);
         b.extend_from_slice(&s);
         let at = self.header_len + epoch * self.frame_len() as u64;
         self.file.seek(SeekFrom::Start(at)).map_err(io)?;
@@ -245,7 +256,7 @@ impl Bytes<'_> {
         s.try_into().map_err(|_| Error::Overflow)
     }
     fn u8(&mut self) -> Result<u8, Error> {
-        Ok(self.take::<1>()?[0])
+        Ok(u8::from_le_bytes(self.take()?))
     }
     fn i32(&mut self) -> Result<i32, Error> {
         Ok(i32::from_le_bytes(self.take()?))
@@ -301,9 +312,9 @@ fn fingerprint(
     topics: &[KafkaBinding],
     widths: &[usize],
     group: &str,
-) -> [u8; 32] {
+) -> [u8; DIGEST_BYTES] {
     let mut h = blake3::Hasher::new();
-    h.update(b"vesper.flux.kafka-group-source/1");
+    h.update(SOURCE_DOMAIN);
     h.update(&(group.len() as u64).to_le_bytes());
     h.update(group.as_bytes());
     for w in widths {
@@ -345,7 +356,7 @@ impl KafkaGroupSource {
         policy.validate(circuit)?;
         if topics.len() != policy.bindings.len()
             || source_limits.max_records_per_epoch == 0
-            || source_limits.max_records_per_epoch > 65_536
+            || source_limits.max_records_per_epoch > MAX_RECORDS_PER_EPOCH
             || source_limits.max_records_per_epoch > circuit.limits.max_input_entries
             || source_limits.max_epochs == 0
             || source_limits.dead_letter.is_some()
@@ -373,7 +384,7 @@ impl KafkaGroupSource {
             index: RefCell::new(index),
             member: RefCell::new(Member {
                 member_id: String::new(),
-                generation: -1,
+                generation: NO_GENERATION,
                 owned: BTreeSet::new(),
                 position: BTreeMap::new(),
                 rebalance: false,
@@ -557,10 +568,12 @@ impl KafkaGroupSource {
         let r = self.conn.raw(|c: &mut Client| {
             c.retry(
                 |c| match c.heartbeat(&g.group_id, gen_, &id, g.instance_id.as_deref()) {
-                    Err(Fail::Code(27, _)) => Ok((true, false)),
+                    Err(Fail::Code(code::REBALANCE_IN_PROGRESS, _)) => Ok((true, false)),
                     // ILLEGAL_GENERATION, UNKNOWN_MEMBER_ID: the session
                     // expired and the group moved on without this member.
-                    Err(Fail::Code(22 | 25, _)) => Ok((true, true)),
+                    Err(Fail::Code(code::ILLEGAL_GENERATION | code::UNKNOWN_MEMBER_ID, _)) => {
+                        Ok((true, true))
+                    }
                     Err(e) => Err(e),
                     Ok(()) => Ok((false, false)),
                 },
@@ -716,12 +729,12 @@ impl KafkaGroupSource {
 
 fn decode(value: Option<&Vec<u8>>, width: usize) -> Result<(CdcHeader, Row), Error> {
     let bytes = value.ok_or(Error::Cdc("record without value"))?;
-    if bytes.len() != CdcHeader::BYTES + 8 * width {
+    if bytes.len() != CdcHeader::BYTES + CELL_BYTES * width {
         return Err(Error::Cdc("record length"));
     }
     let header = CdcHeader::decode(&bytes[..CdcHeader::BYTES])?;
     let row = bytes[CdcHeader::BYTES..]
-        .as_chunks::<8>()
+        .as_chunks::<CELL_BYTES>()
         .0
         .iter()
         .map(|c| i64::from_le_bytes(*c))

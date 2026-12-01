@@ -32,6 +32,7 @@
 //! posts buffers; overflow drops the newest frame and counts it.
 #![forbid(unsafe_code)]
 
+use super::PORT_PAYLOAD_SHIFT;
 use super::mmio::{DeviceError, QueueIo, VirtioDevice};
 use std::collections::VecDeque;
 
@@ -100,17 +101,34 @@ const TX_ACCEPT: u8 = 2;
 const RX_SMALL: u8 = 0;
 const RX_NO_HEADER: u8 = 1;
 const RX_ONE: u8 = 2;
+/// `net_queue`'s answer: the queue's kind in the low byte, its pair above.
+const QUEUE_KIND_CTRL: u8 = 0;
+const QUEUE_KIND_TX: u8 = 1;
+const QUEUE_KIND_RX: u8 = 2;
+/// Bytes of a MAC address (the start of the configuration space).
+const MAC_BYTES: usize = 6;
+/// The MTU range a device accepts.
+const MIN_MTU: u16 = 68;
+const MAX_MTU: u16 = 9000;
+/// Queue pairs of a device built with [`NetDevice::new`].
+const DEFAULT_QUEUE_PAIRS: u16 = 1;
+/// A receive and a transmit queue per pair.
+const QUEUES_PER_PAIR: u16 = 2;
+/// The control queue that follows the pairs under `MQ`.
+const CTRL_QUEUES: u16 = 1;
+/// `num_buffers` (LE u16), the last field of `struct virtio_net_hdr`.
+const NUM_BUFFERS_OFFSET: usize = NET_HDR_BYTES - size_of::<u16>();
 
 impl NetDevice {
     /// `mtu` is the largest payload after the Ethernet header (68..=9000).
-    pub fn new(mac: [u8; 6], mtu: u16) -> Option<Self> {
-        if !(68..=9000).contains(&mtu) {
+    pub fn new(mac: [u8; MAC_BYTES], mtu: u16) -> Option<Self> {
+        if !(MIN_MTU..=MAX_MTU).contains(&mtu) {
             return None;
         }
         Some(Self {
             mtu,
-            state: crate::binding::net_state_new(&mac, mtu, 1),
-            queue_max: vec![QUEUE_SIZE_MAX; 2],
+            state: crate::binding::net_state_new(&mac, mtu, DEFAULT_QUEUE_PAIRS),
+            queue_max: vec![QUEUE_SIZE_MAX; usize::from(QUEUES_PER_PAIR * DEFAULT_QUEUE_PAIRS)],
             rx_backlog: vec![VecDeque::new()],
             transmitted: VecDeque::new(),
             scratch: Vec::new(),
@@ -125,8 +143,12 @@ impl NetDevice {
         }
         let mut cfg = [0u8; CONFIG_BYTES];
         crate::binding::net_config(&self.state, &mut cfg);
-        self.state = crate::binding::net_state_new(&cfg[..6], self.mtu, pairs);
-        let queues = if pairs > 1 { 2 * pairs + 1 } else { 2 };
+        self.state = crate::binding::net_state_new(&cfg[..MAC_BYTES], self.mtu, pairs);
+        let queues = if pairs > DEFAULT_QUEUE_PAIRS {
+            QUEUES_PER_PAIR * pairs + CTRL_QUEUES
+        } else {
+            QUEUES_PER_PAIR
+        };
         self.queue_max = vec![QUEUE_SIZE_MAX; usize::from(queues)];
         self.rx_backlog = (0..pairs).map(|_| VecDeque::new()).collect();
         Some(self)
@@ -171,7 +193,7 @@ impl NetDevice {
     /// One control command (§5.1.6.5): returns the ack byte.
     pub(crate) fn control(&mut self, readable: &[u8]) -> u8 {
         let got = crate::binding::net_control(&mut self.state, readable);
-        let pairs = usize::from((got >> 8) as u16);
+        let pairs = usize::from((got >> PORT_PAYLOAD_SHIFT) as u16);
         for b in self.rx_backlog.iter_mut().skip(pairs) {
             b.clear();
         }
@@ -214,7 +236,8 @@ impl NetDevice {
                 let frame = self.rx_backlog[p].pop_front().expect("front exists");
                 self.scratch.clear();
                 self.scratch.extend_from_slice(&[0; NET_HDR_BYTES]);
-                self.scratch[10..12].copy_from_slice(&1u16.to_le_bytes()); // num_buffers
+                self.scratch[NUM_BUFFERS_OFFSET..NET_HDR_BYTES]
+                    .copy_from_slice(&1u16.to_le_bytes()); // num_buffers
                 self.scratch.extend_from_slice(&frame);
                 io.complete(first, &self.scratch)?;
                 continue;
@@ -254,7 +277,7 @@ impl NetDevice {
             let count = chains.len() as u16;
             self.scratch.clear();
             self.scratch.extend_from_slice(&[0; NET_HDR_BYTES]);
-            self.scratch[10..12].copy_from_slice(&count.to_le_bytes()); // num_buffers
+            self.scratch[NUM_BUFFERS_OFFSET..NET_HDR_BYTES].copy_from_slice(&count.to_le_bytes()); // num_buffers
             self.scratch.extend_from_slice(&frame);
             let mut rest: &[u8] = &self.scratch;
             for c in chains {
@@ -314,8 +337,8 @@ impl VirtioDevice for NetDevice {
     }
     fn process(&mut self, queue: u16, io: &mut QueueIo<'_>) -> Result<(), DeviceError> {
         let kind = crate::binding::net_queue(&self.state, queue);
-        match kind & 0xff {
-            0 => {
+        match kind as u8 {
+            QUEUE_KIND_CTRL => {
                 while let Some(chain) = io.pop() {
                     let w = chain.writable_len();
                     if w == 0 {
@@ -330,14 +353,14 @@ impl VirtioDevice for NetDevice {
                 }
                 Ok(())
             }
-            1 => {
+            QUEUE_KIND_TX => {
                 while let Some(chain) = io.pop() {
                     self.transmit(chain.readable());
                     io.complete(chain, &[])?;
                 }
                 Ok(())
             }
-            2 => self.receive((kind >> 8) as u16, io),
+            QUEUE_KIND_RX => self.receive((kind >> PORT_PAYLOAD_SHIFT) as u16, io),
             _ => Err(DeviceError::Protocol("virtio-net has no such queue")),
         }
     }

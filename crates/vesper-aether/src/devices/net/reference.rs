@@ -7,9 +7,20 @@ use super::*;
 use crate::devices::mmio::{DeviceError, QueueIo, VirtioDevice};
 use std::collections::VecDeque;
 
+/// `struct virtio_net_config` field offsets.
+mod config {
+    pub const MAC: usize = 0;
+    pub const STATUS: usize = 6;
+    pub const MAX_VIRTQUEUE_PAIRS: usize = 8;
+    pub const MTU: usize = 10;
+    pub const END: usize = 12;
+}
+/// Position of the transmit queue within a receive/transmit pair.
+const TX_IN_PAIR: u16 = 1;
+
 #[derive(Debug)]
 pub struct NetDevice {
-    mac: [u8; 6],
+    mac: [u8; MAC_BYTES],
     mtu: u16,
     link_up: bool,
     config_changed: bool,
@@ -23,9 +34,10 @@ pub struct NetDevice {
 }
 
 impl NetDevice {
-    /// `mtu` is the largest payload after the Ethernet header (68..=9000).
-    pub fn new(mac: [u8; 6], mtu: u16) -> Option<Self> {
-        if !(68..=9000).contains(&mtu) {
+    /// `mtu` is the largest payload after the Ethernet header
+    /// ([`MIN_MTU`]..=[`MAX_MTU`]).
+    pub fn new(mac: [u8; MAC_BYTES], mtu: u16) -> Option<Self> {
+        if !(MIN_MTU..=MAX_MTU).contains(&mtu) {
             return None;
         }
         Some(Self {
@@ -50,7 +62,11 @@ impl NetDevice {
             return None;
         }
         self.max_pairs = pairs;
-        let queues = if pairs > 1 { 2 * pairs + 1 } else { 2 };
+        let queues = if pairs > 1 {
+            QUEUES_PER_PAIR * pairs + CTRL_QUEUES
+        } else {
+            QUEUES_PER_PAIR
+        };
         self.queue_max = vec![QUEUE_SIZE_MAX; usize::from(queues)];
         self.rx_backlog = (0..pairs).map(|_| VecDeque::new()).collect();
         Some(self)
@@ -64,9 +80,9 @@ impl NetDevice {
         if self.features & VIRTIO_NET_F_CTRL_VQ == 0 {
             None
         } else if self.features & VIRTIO_NET_F_MQ != 0 {
-            Some(2 * self.max_pairs)
+            Some(QUEUES_PER_PAIR * self.max_pairs)
         } else {
-            Some(2)
+            Some(QUEUES_PER_PAIR)
         }
     }
     pub fn stats(&self) -> NetStats {
@@ -205,7 +221,7 @@ impl NetDevice {
             let frame = self.rx_backlog[pair].pop_front().expect("front exists");
             let mut out = vec![0u8; NET_HDR_BYTES];
             let count = chains.len() as u16;
-            out[10..12].copy_from_slice(&count.to_le_bytes()); // num_buffers
+            out[NUM_BUFFERS_OFFSET..NET_HDR_BYTES].copy_from_slice(&count.to_le_bytes()); // num_buffers
             out.extend_from_slice(&frame);
             let mut rest: &[u8] = &out;
             for c in chains {
@@ -247,15 +263,16 @@ impl NetDevice {
     #[doc(hidden)]
     pub fn read_config_reference(&self, offset: usize, out: &mut [u8]) {
         let mut cfg = [0u8; CONFIG_BYTES];
-        cfg[0..6].copy_from_slice(&self.mac);
+        cfg[config::MAC..config::STATUS].copy_from_slice(&self.mac);
         let status = if self.link_up {
             VIRTIO_NET_S_LINK_UP
         } else {
             0
         };
-        cfg[6..8].copy_from_slice(&status.to_le_bytes());
-        cfg[8..10].copy_from_slice(&self.max_pairs.to_le_bytes());
-        cfg[10..12].copy_from_slice(&self.mtu.to_le_bytes());
+        cfg[config::STATUS..config::MAX_VIRTQUEUE_PAIRS].copy_from_slice(&status.to_le_bytes());
+        cfg[config::MAX_VIRTQUEUE_PAIRS..config::MTU]
+            .copy_from_slice(&self.max_pairs.to_le_bytes());
+        cfg[config::MTU..config::END].copy_from_slice(&self.mtu.to_le_bytes());
         out.copy_from_slice(&cfg[offset..offset + out.len()]);
     }
 
@@ -333,11 +350,11 @@ impl VirtioDevice for NetDevice {
         } else {
             1
         };
-        let pair = usize::from(queue / 2);
+        let pair = usize::from(queue / QUEUES_PER_PAIR);
         if pair >= usize::from(pairs) {
             return Err(DeviceError::Protocol("virtio-net has no such queue"));
         }
-        if queue % 2 == 1 {
+        if queue % QUEUES_PER_PAIR == TX_IN_PAIR {
             while let Some(chain) = io.pop() {
                 self.transmit(chain.readable());
                 io.complete(chain, &[])?;

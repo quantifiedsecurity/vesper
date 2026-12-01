@@ -101,6 +101,32 @@ impl std::fmt::Display for Error {
 }
 impl std::error::Error for Error {}
 
+/// Bytes of a BLAKE3 digest: content ids, fingerprints and checksums.
+pub(crate) const DIGEST_BYTES: usize = 32;
+/// Bytes of one encoded cell or weight (an i64).
+pub(crate) const CELL_BYTES: usize = size_of::<i64>();
+
+/// SplitMix64's increment (the golden-ratio gamma), its two finalizer
+/// multipliers and its three finalizer shifts.
+pub(crate) const SPLITMIX_GAMMA: u64 = 0x9e37_79b9_7f4a_7c15;
+pub(crate) const SPLITMIX_MUL_1: u64 = 0xbf58_476d_1ce4_e5b9;
+pub(crate) const SPLITMIX_MUL_2: u64 = 0x94d0_49bb_1331_11eb;
+pub(crate) const SPLITMIX_SHIFT_1: u32 = 30;
+pub(crate) const SPLITMIX_SHIFT_2: u32 = 27;
+pub(crate) const SPLITMIX_SHIFT_3: u32 = 31;
+/// The 64-bit FNV-1a prime and offset basis.
+pub(crate) const FNV_PRIME: u64 = 0x100_0000_01b3;
+pub(crate) const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+
+/// One SplitMix64 step from `z`: the cluster's bin and link-delay hash and
+/// the Kafka sink's output partitioner.
+pub(crate) fn splitmix64(mut z: u64) -> u64 {
+    z = z.wrapping_add(SPLITMIX_GAMMA);
+    z = (z ^ (z >> SPLITMIX_SHIFT_1)).wrapping_mul(SPLITMIX_MUL_1);
+    z = (z ^ (z >> SPLITMIX_SHIFT_2)).wrapping_mul(SPLITMIX_MUL_2);
+    z ^ (z >> SPLITMIX_SHIFT_3)
+}
+
 struct Budget {
     remaining: usize,
 }

@@ -105,7 +105,7 @@ use std::io::{self, Read};
 use vesper_loom_cas::{Domain, ObjectId, ObjectKind, Store, blob_id};
 
 pub const PAGE_SIZE_4K: u64 = 4096;
-pub const PAGE_BYTES: usize = 4096;
+pub const PAGE_BYTES: usize = PAGE_SIZE_4K as usize;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
@@ -201,16 +201,23 @@ impl Default for Limits {
     }
 }
 impl Limits {
+    /// Ceilings on every limit.
+    const MAX_SLOTS: usize = 4096;
+    const MAX_PAGES: usize = 1_048_576;
+    const MAX_GUEST_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+    const MAX_BLOB_BYTES: u64 = 16 * 1024 * 1024;
+    const MAX_PAIR_CHECKS: usize = 8_388_608;
+
     fn validate(self) -> Result<(), Error> {
         if self.slots == 0
-            || self.slots > 4096
+            || self.slots > Self::MAX_SLOTS
             || self.pages == 0
-            || self.pages > 1_048_576
+            || self.pages > Self::MAX_PAGES
             || self.guest_bytes == 0
-            || self.guest_bytes > 4 * 1024 * 1024 * 1024
+            || self.guest_bytes > Self::MAX_GUEST_BYTES
             || self.blob_bytes < PAGE_SIZE_4K
-            || self.blob_bytes > 16 * 1024 * 1024
-            || self.pair_checks > 8_388_608
+            || self.blob_bytes > Self::MAX_BLOB_BYTES
+            || self.pair_checks > Self::MAX_PAIR_CHECKS
         {
             return Err(Error::Budget);
         }
@@ -485,6 +492,17 @@ impl ResolvedPage {
     }
 }
 
+/// The owner, group and other write bits of a Unix file mode.
+#[cfg(unix)]
+const WRITE_PERMISSION_BITS: u32 = 0o222;
+/// Win32 `CreateFile` flags and file attributes (winnt.h / winbase.h).
+#[cfg(windows)]
+const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+#[cfg(windows)]
+const FILE_SHARE_READ: u32 = 0x0000_0001;
+#[cfg(windows)]
+const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+
 #[cfg(any(unix, windows))]
 fn read_page(store: &Store, page: CasPage, limit: u64) -> Result<Box<[u8; PAGE_BYTES]>, Error> {
     use std::fs::OpenOptions;
@@ -501,7 +519,9 @@ fn read_page(store: &Store, page: CasPage, limit: u64) -> Result<Box<[u8; PAGE_B
         use std::os::windows::fs::OpenOptionsExt;
         // Open reparse points themselves. Deny concurrent write/delete handles;
         // an already open writable alias causes the open to fail as well.
-        options.custom_flags(0x0020_0000).share_mode(0x0000_0001);
+        options
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .share_mode(FILE_SHARE_READ);
     }
     let mut file = options.open(store.object_path(&page.object))?;
     let metadata = file.metadata()?;
@@ -547,14 +567,14 @@ fn safe_metadata(metadata: &std::fs::Metadata) -> bool {
         use std::os::unix::fs::MetadataExt;
         // Conservative Unix alias policy; owned bytes still provide integrity
         // against mutation by privileged writers or pre-existing descriptors.
-        metadata.mode() & 0o222 == 0 && metadata.nlink() == 1
+        metadata.mode() & WRITE_PERMISSION_BITS == 0 && metadata.nlink() == 1
     }
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
         // Reject every reparse-point kind, including non-symlink redirections.
         // share_mode above excludes writable aliases while the handle lives.
-        metadata.file_attributes() & 0x0000_0400 == 0
+        metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0
     }
 }
 #[cfg(not(any(unix, windows)))]

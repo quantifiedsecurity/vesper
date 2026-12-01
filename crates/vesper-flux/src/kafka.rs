@@ -54,10 +54,14 @@
 use super::cdc::CdcPolicy;
 use super::client::{Client, ProducerState};
 use super::sink::{CommitRecord, CommitSink};
-use super::wire::{ConnSettings, Fail, KResult};
+use super::wire::{
+    ConnSettings, EARLIEST_TIMESTAMP, Fail, KResult, LATEST_TIMESTAMP, NO_GENERATION,
+};
 use super::{Circuit, EpochSource, TickInput};
 use crate::zset::Accumulator;
-use crate::{Budget, CdcHeader, Error, Limits, Row, ZSet};
+use crate::{
+    Budget, CELL_BYTES, CdcHeader, DIGEST_BYTES, Error, Limits, Row, ZSet, splitmix64 as mix,
+};
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
@@ -123,16 +127,30 @@ impl std::fmt::Debug for KafkaConnection {
     }
 }
 
+/// The smallest fetch size a connection accepts.
+const MIN_FETCH_BYTES: i32 = 1024;
+/// A response may be this many fetch sizes long, and at least
+/// `MIN_RESPONSE_BYTES`.
+const RESPONSE_FETCHES: usize = 4;
+const MIN_RESPONSE_BYTES: usize = 16 << 20;
+/// The partitions a created topic may have.
+const MAX_TOPIC_PARTITIONS: i32 = 10_000;
+/// How often `wait_stable` asks for the partition's offsets again.
+const STABLE_POLL: Duration = Duration::from_millis(20);
+
 impl KafkaConnection {
     /// Connect (and authenticate) to a bootstrap broker.
     pub fn connect(cfg: &KafkaConfig) -> Result<Self, Error> {
-        if cfg.bootstrap.is_empty() || cfg.fetch_bytes < 1024 || cfg.request_timeout.is_zero() {
+        if cfg.bootstrap.is_empty()
+            || cfg.fetch_bytes < MIN_FETCH_BYTES
+            || cfg.request_timeout.is_zero()
+        {
             return Err(Error::Kafka("configuration"));
         }
         let max = usize::try_from(cfg.fetch_bytes)
             .map_err(|_| Error::Kafka("configuration"))?
-            .saturating_mul(4)
-            .max(16 << 20);
+            .saturating_mul(RESPONSE_FETCHES)
+            .max(MIN_RESPONSE_BYTES);
         let settings = ConnSettings::new(&cfg.client_id, cfg.request_timeout, max, &cfg.security)?;
         let conn = Self {
             client: RefCell::new(Client::new(settings, cfg.bootstrap.clone(), cfg.retry_for)),
@@ -170,7 +188,7 @@ impl KafkaConnection {
 
     /// Create a topic with replication factor 1 and wait for its leaders.
     pub fn create_topic(&self, topic: &str, partitions: i32) -> Result<(), Error> {
-        if !(1..=10_000).contains(&partitions) {
+        if !(1..=MAX_TOPIC_PARTITIONS).contains(&partitions) {
             return Err(Error::Kafka("partitions"));
         }
         self.run(|c| c.create_topic(topic, partitions))
@@ -185,8 +203,8 @@ impl KafkaConnection {
     /// offset when reading committed, else the high watermark.
     pub fn offsets(&self, topic: &str, partition: i32) -> Result<(i64, i64), Error> {
         let rc = self.cfg.read_committed;
-        let earliest = self.run(|c| c.list_offset(topic, partition, -2, rc))?;
-        let latest = self.run(|c| c.list_offset(topic, partition, -1, rc))?;
+        let earliest = self.run(|c| c.list_offset(topic, partition, EARLIEST_TIMESTAMP, rc))?;
+        let latest = self.run(|c| c.list_offset(topic, partition, LATEST_TIMESTAMP, rc))?;
         if earliest < 0 || latest < earliest {
             return Err(Error::Kafka("offsets"));
         }
@@ -205,15 +223,15 @@ impl KafkaConnection {
     ) -> Result<bool, Error> {
         let deadline = std::time::Instant::now() + timeout;
         loop {
-            let stable = self.run(|c| c.list_offset(topic, partition, -1, true))?;
-            let high = self.run(|c| c.list_offset(topic, partition, -1, false))?;
+            let stable = self.run(|c| c.list_offset(topic, partition, LATEST_TIMESTAMP, true))?;
+            let high = self.run(|c| c.list_offset(topic, partition, LATEST_TIMESTAMP, false))?;
             if stable >= high {
                 return Ok(true);
             }
             if std::time::Instant::now() >= deadline {
                 return Ok(false);
             }
-            std::thread::sleep(Duration::from_millis(20));
+            std::thread::sleep(STABLE_POLL);
         }
     }
 
@@ -431,7 +449,7 @@ impl KafkaProducer {
 
 /// A Kafka record value in the Flux CDC format.
 pub fn cdc_value(header: CdcHeader, row: &[i64]) -> Vec<u8> {
-    let mut v = Vec::with_capacity(CdcHeader::BYTES + 8 * row.len());
+    let mut v = Vec::with_capacity(CdcHeader::BYTES + CELL_BYTES * row.len());
     v.extend_from_slice(&header.encode());
     for c in row {
         v.extend_from_slice(&c.to_le_bytes());
@@ -448,7 +466,7 @@ pub fn kafka_record(value: Vec<u8>) -> KafkaRecord {
 fn decode_value(value: Option<&Vec<u8>>, width: usize) -> Result<(CdcHeader, Row), Error> {
     let bytes = value.ok_or(Error::Cdc("record without value"))?;
     let len = width
-        .checked_mul(8)
+        .checked_mul(CELL_BYTES)
         .and_then(|n| n.checked_add(CdcHeader::BYTES))
         .ok_or(Error::Overflow)?;
     if bytes.len() != len {
@@ -456,7 +474,7 @@ fn decode_value(value: Option<&Vec<u8>>, width: usize) -> Result<(CdcHeader, Row
     }
     let header = CdcHeader::decode(&bytes[..CdcHeader::BYTES])?;
     let row = bytes[CdcHeader::BYTES..]
-        .as_chunks::<8>()
+        .as_chunks::<CELL_BYTES>()
         .0
         .iter()
         .map(|c| i64::from_le_bytes(*c))
@@ -470,7 +488,20 @@ fn decode_value(value: Option<&Vec<u8>>, width: usize) -> Result<(CdcHeader, Row
 
 const INDEX_MAGIC: &[u8; 8] = b"VFLUXKX1";
 const INDEX_VERSION: u16 = 1;
-const SUM: usize = 32;
+/// The reserved u16 after the index's version.
+const INDEX_RESERVED: u16 = 0;
+const SUM: usize = DIGEST_BYTES;
+/// The index header's fixed part: the magic, version, reserved u16,
+/// binding count and fingerprint.
+const INDEX_FIXED_BYTES: usize =
+    INDEX_MAGIC.len() + 2 * size_of::<u16>() + size_of::<u32>() + DIGEST_BYTES;
+/// A frame's epoch number, and one binding's (end offset, next LSN).
+const FRAME_EPOCH_BYTES: usize = size_of::<u64>();
+const POSITION_BYTES: usize = size_of::<i64>() + size_of::<u64>();
+const OFFSET_BYTES: usize = size_of::<i64>();
+/// Checksum domains of the index header and frames.
+const INDEX_HEADER_DOMAIN: &[u8] = b"vesper.flux.kafka-index.header/1";
+const INDEX_FRAME_DOMAIN: &[u8] = b"vesper.flux.kafka-index.frame/1";
 
 /// Position of one binding at an epoch boundary.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -503,13 +534,13 @@ fn index_sum(domain: &[u8], bytes: &[u8]) -> [u8; SUM] {
 }
 impl EpochIndex {
     fn frame_len(&self) -> u64 {
-        (8 + 16 * self.count + SUM) as u64
+        (FRAME_EPOCH_BYTES + POSITION_BYTES * self.count + SUM) as u64
     }
-    fn header(fingerprint: &[u8; 32], initial: &[(i64, u64)]) -> Result<Vec<u8>, Error> {
+    fn header(fingerprint: &[u8; DIGEST_BYTES], initial: &[(i64, u64)]) -> Result<Vec<u8>, Error> {
         let mut h = Vec::new();
         h.extend_from_slice(INDEX_MAGIC);
         h.extend_from_slice(&INDEX_VERSION.to_le_bytes());
-        h.extend_from_slice(&0u16.to_le_bytes());
+        h.extend_from_slice(&INDEX_RESERVED.to_le_bytes());
         h.extend_from_slice(
             &u32::try_from(initial.len())
                 .map_err(|_| Error::Overflow)?
@@ -520,13 +551,13 @@ impl EpochIndex {
             h.extend_from_slice(&o.to_le_bytes());
             h.extend_from_slice(&l.to_le_bytes());
         }
-        let sum = index_sum(b"vesper.flux.kafka-index.header/1", &h);
+        let sum = index_sum(INDEX_HEADER_DOMAIN, &h);
         h.extend_from_slice(&sum);
         Ok(h)
     }
     fn create(
         path: &Path,
-        fingerprint: &[u8; 32],
+        fingerprint: &[u8; DIGEST_BYTES],
         initial: Vec<(i64, u64)>,
     ) -> Result<Self, Error> {
         let header = Self::header(fingerprint, &initial)?;
@@ -550,7 +581,7 @@ impl EpochIndex {
     /// Returns the index and the bytes of a torn final append it cut off.
     fn open(
         path: &Path,
-        fingerprint: &[u8; 32],
+        fingerprint: &[u8; DIGEST_BYTES],
         count: usize,
         max_epochs: u64,
     ) -> Result<(Self, u64), Error> {
@@ -561,18 +592,21 @@ impl EpochIndex {
             .map_err(io)?;
         let mut bytes = Vec::new();
         file.read_to_end(&mut bytes).map_err(io)?;
-        let fixed = 8 + 2 + 2 + 4 + 32;
-        let header_len = fixed + 16 * count + SUM;
+        let header_len = INDEX_FIXED_BYTES + POSITION_BYTES * count + SUM;
         if bytes.len() < header_len {
             return Err(Error::Storage("kafka index header"));
         }
         let mut initial = Vec::with_capacity(count);
         for i in 0..count {
-            let at = fixed + 16 * i;
+            let at = INDEX_FIXED_BYTES + POSITION_BYTES * i;
             initial.push((
-                i64::from_le_bytes(bytes[at..at + 8].try_into().map_err(|_| Error::Overflow)?),
+                i64::from_le_bytes(
+                    bytes[at..at + OFFSET_BYTES]
+                        .try_into()
+                        .map_err(|_| Error::Overflow)?,
+                ),
                 u64::from_le_bytes(
-                    bytes[at + 8..at + 16]
+                    bytes[at + OFFSET_BYTES..at + POSITION_BYTES]
                         .try_into()
                         .map_err(|_| Error::Overflow)?,
                 ),
@@ -626,10 +660,15 @@ impl EpochIndex {
     }
     fn parse_frame(&self, frame: &[u8], epoch: u64) -> Result<Vec<(i64, u64)>, Error> {
         let (body, sum) = frame.split_at(frame.len() - SUM);
-        if index_sum(b"vesper.flux.kafka-index.frame/1", body) != sum {
+        if index_sum(INDEX_FRAME_DOMAIN, body) != sum {
             return Err(Error::Storage("kafka index checksum"));
         }
-        if u64::from_le_bytes(body[..8].try_into().map_err(|_| Error::Overflow)?) != epoch {
+        if u64::from_le_bytes(
+            body[..FRAME_EPOCH_BYTES]
+                .try_into()
+                .map_err(|_| Error::Overflow)?,
+        ) != epoch
+        {
             return Err(Error::Storage("corrupt kafka index"));
         }
         let previous = match epoch.checked_sub(1) {
@@ -641,10 +680,14 @@ impl EpochIndex {
         };
         let mut out = Vec::with_capacity(self.count);
         for (i, &(po, pl)) in previous.iter().enumerate().take(self.count) {
-            let at = 8 + 16 * i;
-            let o = i64::from_le_bytes(body[at..at + 8].try_into().map_err(|_| Error::Overflow)?);
+            let at = FRAME_EPOCH_BYTES + POSITION_BYTES * i;
+            let o = i64::from_le_bytes(
+                body[at..at + OFFSET_BYTES]
+                    .try_into()
+                    .map_err(|_| Error::Overflow)?,
+            );
             let l = u64::from_le_bytes(
-                body[at + 8..at + 16]
+                body[at + OFFSET_BYTES..at + POSITION_BYTES]
                     .try_into()
                     .map_err(|_| Error::Overflow)?,
             );
@@ -663,7 +706,7 @@ impl EpochIndex {
             body.extend_from_slice(&o.to_le_bytes());
             body.extend_from_slice(&l.to_le_bytes());
         }
-        let sum = index_sum(b"vesper.flux.kafka-index.frame/1", &body);
+        let sum = index_sum(INDEX_FRAME_DOMAIN, &body);
         body.extend_from_slice(&sum);
         let at = self.header_len + epoch * self.frame_len();
         self.file.seek(SeekFrom::Start(at)).map_err(io)?;
@@ -768,9 +811,18 @@ impl std::fmt::Debug for KafkaSource {
     }
 }
 
-fn binding_fingerprint(policy: &CdcPolicy, topics: &[KafkaBinding], widths: &[usize]) -> [u8; 32] {
+/// The hash domain of a Kafka source's binding fingerprint.
+const SOURCE_DOMAIN: &[u8] = b"vesper.flux.kafka-source/1";
+/// Hard cap of [`KafkaSourceLimits::max_records_per_epoch`].
+pub(super) const MAX_RECORDS_PER_EPOCH: usize = 65_536;
+
+fn binding_fingerprint(
+    policy: &CdcPolicy,
+    topics: &[KafkaBinding],
+    widths: &[usize],
+) -> [u8; DIGEST_BYTES] {
     let mut h = blake3::Hasher::new();
-    h.update(b"vesper.flux.kafka-source/1");
+    h.update(SOURCE_DOMAIN);
     for w in widths {
         h.update(&(*w as u64).to_le_bytes());
     }
@@ -804,7 +856,7 @@ impl KafkaSource {
         if topics.len() != policy.bindings.len()
             || source_limits.dead_letter.as_deref() == Some("")
             || source_limits.max_records_per_epoch == 0
-            || source_limits.max_records_per_epoch > 65_536
+            || source_limits.max_records_per_epoch > MAX_RECORDS_PER_EPOCH
             || source_limits.max_records_per_epoch > circuit.limits.max_input_entries
             || source_limits.max_epochs == 0
         {
@@ -1044,6 +1096,18 @@ const H_EPOCH: &str = "vesper-flux-epoch";
 const H_SEQ: &str = "vesper-flux-seq";
 const H_CIRCUIT: &str = "vesper-flux-circuit";
 const PROGRESS_PREFIX: &str = "vflux/1";
+/// Progress metadata's field keys: the epoch and the circuit tag.
+const PROGRESS_EPOCH: &str = "e=";
+const PROGRESS_TAG: &str = "t=";
+/// Leading fingerprint bytes of an output record's circuit tag.
+const CIRCUIT_TAG_BYTES: usize = 16;
+/// Hex digits per tag byte in progress metadata.
+const HEX_DIGITS: usize = 2;
+/// The schema id of output records.
+const OUTPUT_SCHEMA: u16 = 0;
+/// Hard caps of the output partitions and records per produce request.
+const MAX_OUTPUT_PARTITIONS: i32 = 1024;
+const MAX_BATCH_RECORDS: usize = 65_536;
 
 /// Output topic layout and the producer's transactional id.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1129,12 +1193,6 @@ impl<S: CommitSink> std::fmt::Debug for KafkaSink<S> {
     }
 }
 
-fn mix(mut z: u64) -> u64 {
-    z = z.wrapping_add(0x9e37_79b9_7f4a_7c15);
-    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-    z ^ (z >> 31)
-}
 fn output_partition(key: i64, partitions: i32) -> i32 {
     // partitions is 1..=1024, so the remainder fits.
     (mix(u64::from_le_bytes(key.to_le_bytes())) % partitions as u64) as i32
@@ -1151,12 +1209,12 @@ fn header_u64(r: &KafkaRecord, name: &str) -> Result<u64, Error> {
     ))
 }
 /// The execution identity a cluster run writes into its commit records.
-fn circuit_identity(circuit: &Circuit) -> Result<[u8; 32], Error> {
+fn circuit_identity(circuit: &Circuit) -> Result<[u8; DIGEST_BYTES], Error> {
     let limits = super::CheckpointLimits::default();
     super::checkpoint::identity(circuit, None, limits, &mut limits.budget(circuit))
 }
-fn circuit_tag(fp: &[u8; 32]) -> Vec<u8> {
-    fp[..16].to_vec()
+fn circuit_tag(fp: &[u8; DIGEST_BYTES]) -> Vec<u8> {
+    fp[..CIRCUIT_TAG_BYTES].to_vec()
 }
 fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
@@ -1173,14 +1231,21 @@ fn decode_output(r: &KafkaRecord, width: usize, partition: i32) -> Result<Output
         .cloned()
         .ok_or(Error::Kafka("output record headers"))?;
     let (h, row) = decode_value(r.value.as_ref(), width)?;
-    if h.partition_id != partition as u32 || h.schema_id != 0 || h.flags != 0 || h.z_weight == 0 {
+    if h.partition_id != partition as u32
+        || h.schema_id != OUTPUT_SCHEMA
+        || h.flags != 0
+        || h.z_weight == 0
+    {
         return Err(Error::Kafka("output record"));
     }
     Ok((epoch, seq, h.source_lsn, tag, row, h.z_weight))
 }
 /// Progress metadata: `vflux/1 e=<epoch> t=<circuit tag hex>`.
 fn progress_metadata(epoch: u64, tag: &[u8]) -> String {
-    format!("{PROGRESS_PREFIX} e={epoch} t={}", hex(tag))
+    format!(
+        "{PROGRESS_PREFIX} {PROGRESS_EPOCH}{epoch} {PROGRESS_TAG}{}",
+        hex(tag)
+    )
 }
 fn parse_progress(meta: &str) -> Result<(u64, String), Error> {
     let bad = Error::Kafka("output progress");
@@ -1190,15 +1255,15 @@ fn parse_progress(meta: &str) -> Result<(u64, String), Error> {
     }
     let e = it
         .next()
-        .and_then(|s| s.strip_prefix("e="))
+        .and_then(|s| s.strip_prefix(PROGRESS_EPOCH))
         .and_then(|s| s.parse::<u64>().ok())
         .ok_or(bad.clone())?;
     let t = it
         .next()
-        .and_then(|s| s.strip_prefix("t="))
+        .and_then(|s| s.strip_prefix(PROGRESS_TAG))
         .ok_or(bad.clone())?
         .to_string();
-    if it.next().is_some() || t.len() != 32 {
+    if it.next().is_some() || t.len() != HEX_DIGITS * CIRCUIT_TAG_BYTES {
         return Err(bad);
     }
     Ok((e, t))
@@ -1213,10 +1278,10 @@ impl<S: CommitSink> KafkaSink<S> {
     ) -> Result<Self, Error> {
         let width = circuit.nodes[circuit.output].width;
         if cfg.partitions < 1
-            || cfg.partitions > 1024
+            || cfg.partitions > MAX_OUTPUT_PARTITIONS
             || cfg.key_column >= width
             || cfg.max_batch_records == 0
-            || cfg.max_batch_records > 65_536
+            || cfg.max_batch_records > MAX_BATCH_RECORDS
             || cfg.transactional_id.is_empty()
         {
             return Err(Error::Kafka("sink configuration"));
@@ -1339,7 +1404,11 @@ impl<S: CommitSink> KafkaSink<S> {
         Ok(())
     }
 
-    fn publish(&mut self, fingerprint: &[u8; 32], outputs: &[(u64, ZSet)]) -> Result<(), Error> {
+    fn publish(
+        &mut self,
+        fingerprint: &[u8; DIGEST_BYTES],
+        outputs: &[(u64, ZSet)],
+    ) -> Result<(), Error> {
         let tag = circuit_tag(fingerprint);
         self.ensure_producer(&tag)?;
         for (epoch, set) in outputs {
@@ -1405,7 +1474,7 @@ impl<S: CommitSink> KafkaSink<S> {
                         event_ts_ms: 0,
                         z_weight: weight,
                         partition_id: p as u32,
-                        schema_id: 0,
+                        schema_id: OUTPUT_SCHEMA,
                         flags: 0,
                     };
                     let mut record = kafka_record(cdc_value(header, row));
@@ -1439,7 +1508,7 @@ impl<S: CommitSink> KafkaSink<S> {
             let meta = progress_metadata(epoch, tag);
             let progress = GroupOffsets {
                 group: progress_group.clone(),
-                generation: -1,
+                generation: NO_GENERATION,
                 member_id: String::new(),
                 instance_id: None,
                 offsets: (0..parts)
@@ -1565,7 +1634,7 @@ pub fn read_kafka_output(
 mod tests {
     use super::*;
 
-    fn fp() -> [u8; 32] {
+    fn fp() -> [u8; DIGEST_BYTES] {
         [7; 32]
     }
 

@@ -281,9 +281,11 @@ mod no_seccomp {
             Unavailable::UnsupportedPlatform
         })
     }
+    /// `ENOSYS` (Linux errno 38).
+    const ENOSYS: i64 = 38;
     /// Always `-ENOSYS` (38) here.
     pub fn seccomp_probe(_probe: SeccompProbe) -> i64 {
-        -38
+        -ENOSYS
     }
 }
 #[cfg(not(all(

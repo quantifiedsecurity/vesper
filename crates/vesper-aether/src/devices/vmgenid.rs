@@ -21,6 +21,12 @@ use crate::guest_mem::{GuestMemory, MemError};
 use std::collections::BTreeSet;
 
 pub const VMGENID_BYTES: u64 = 16;
+/// [`VMGENID_BYTES`] as a buffer length.
+const VMGENID_LEN: usize = VMGENID_BYTES as usize;
+/// The id's required alignment in guest memory.
+const VMGENID_ALIGN: u64 = 8;
+/// The encoded id: `lo` (LE u64), then `hi` from this offset.
+const HI_OFFSET: usize = size_of::<u64>();
 /// ACPI `_HID` and `_CID` of the device.
 pub const ACPI_HID: &str = "VMGENCTR";
 pub const ACPI_CID: &str = "VM_Gen_Counter";
@@ -87,12 +93,12 @@ impl VmGenIdDevice {
         let Some(end_in_page) = (gpa % PAGE_SIZE_4K).checked_add(VMGENID_BYTES) else {
             return false;
         };
-        gpa.is_multiple_of(8) && end_in_page <= PAGE_SIZE_4K
+        gpa.is_multiple_of(VMGENID_ALIGN) && end_in_page <= PAGE_SIZE_4K
     }
-    pub fn encode(id: VmGenId) -> [u8; 16] {
+    pub fn encode(id: VmGenId) -> [u8; VMGENID_LEN] {
         #[cfg(feature = "vesper-port")]
         {
-            let mut b = [0u8; 16];
+            let mut b = [0u8; VMGENID_LEN];
             crate::binding::vmgenid_encode(id.lo, id.hi, &mut b);
             b
         }
@@ -100,10 +106,10 @@ impl VmGenIdDevice {
         Self::encode_reference(id)
     }
     #[doc(hidden)]
-    pub fn encode_reference(id: VmGenId) -> [u8; 16] {
-        let mut b = [0u8; 16];
-        b[..8].copy_from_slice(&id.lo.to_le_bytes());
-        b[8..].copy_from_slice(&id.hi.to_le_bytes());
+    pub fn encode_reference(id: VmGenId) -> [u8; VMGENID_LEN] {
+        let mut b = [0u8; VMGENID_LEN];
+        b[..HI_OFFSET].copy_from_slice(&id.lo.to_le_bytes());
+        b[HI_OFFSET..].copy_from_slice(&id.hi.to_le_bytes());
         b
     }
     pub fn current(&self) -> Option<VmGenId> {
@@ -156,8 +162,8 @@ impl VmGenIdDevice {
         Ok(())
     }
     /// What the guest reads at the id address.
-    pub fn read_guest(&self, memory: &GuestMemory) -> Result<[u8; 16], VmGenIdError> {
-        let mut b = [0u8; 16];
+    pub fn read_guest(&self, memory: &GuestMemory) -> Result<[u8; VMGENID_LEN], VmGenIdError> {
+        let mut b = [0u8; VMGENID_LEN];
         memory.read(self.gpa, &mut b)?;
         Ok(b)
     }

@@ -4,7 +4,7 @@
 //! membership.
 use super::codec::{self, Head};
 use super::wire::{
-    Conn, ConnSettings, Fail, KResult, KafkaCompression, KafkaRecord, ProducerStamp, api,
+    Conn, ConnSettings, Fail, KResult, KafkaCompression, KafkaRecord, ProducerStamp, api, code,
     encode_batch,
 };
 use crate::Error;
@@ -14,6 +14,13 @@ use std::time::{Duration, Instant};
 /// Coordinator kinds (FindCoordinator key_type).
 pub(crate) const GROUP: i8 = 0;
 pub(crate) const TXN: i8 = 1;
+
+/// The first pause between retries, its growth factor and its cap.
+const FIRST_BACKOFF: Duration = Duration::from_millis(20);
+const BACKOFF_FACTOR: u32 = 2;
+const MAX_BACKOFF: Duration = Duration::from_millis(500);
+/// How much longer than the rebalance timeout a group join may block.
+const JOIN_SLACK: Duration = Duration::from_secs(5);
 
 /// One partition's fetch result.
 #[derive(Debug)]
@@ -141,7 +148,7 @@ impl Client {
     /// Run `f` until it succeeds, fails permanently, or `retry_for` passes.
     pub(crate) fn retry<T>(&mut self, mut f: impl FnMut(&mut Self) -> KResult<T>) -> KResult<T> {
         let deadline = Instant::now() + self.retry_for;
-        let mut backoff = Duration::from_millis(20);
+        let mut backoff = FIRST_BACKOFF;
         loop {
             match f(self) {
                 Ok(v) => return Ok(v),
@@ -153,14 +160,23 @@ impl Client {
                     if matches!(e, Fail::Io(_)) {
                         self.reset();
                     }
-                    if matches!(e.code(), Some(3 | 5 | 6 | 74 | 75)) {
+                    if matches!(
+                        e.code(),
+                        Some(
+                            code::UNKNOWN_TOPIC_OR_PARTITION
+                                | code::LEADER_NOT_AVAILABLE
+                                | code::NOT_LEADER_OR_FOLLOWER
+                                | code::FENCED_LEADER_EPOCH
+                                | code::UNKNOWN_LEADER_EPOCH
+                        )
+                    ) {
                         self.leaders.clear();
                     }
                     if e.coordinator_moved() {
                         self.coords.clear();
                     }
                     std::thread::sleep(backoff);
-                    backoff = (backoff * 2).min(Duration::from_millis(500));
+                    backoff = (backoff * BACKOFF_FACTOR).min(MAX_BACKOFF);
                 }
             }
         }
@@ -195,10 +211,10 @@ impl Client {
             return Ok(l);
         }
         self.refresh(topic)?;
-        self.leaders
-            .get(&key)
-            .copied()
-            .ok_or(Fail::Code(3, format!("leader of {topic}/{partition}")))
+        self.leaders.get(&key).copied().ok_or(Fail::Code(
+            code::UNKNOWN_TOPIC_OR_PARTITION,
+            format!("leader of {topic}/{partition}"),
+        ))
     }
 
     pub(crate) fn partitions(&mut self, topic: &str) -> KResult<i32> {
@@ -206,7 +222,10 @@ impl Client {
             c.refresh(topic)?;
             let n = c.leaders.keys().filter(|(t, _)| t == topic).count();
             if n == 0 {
-                return Err(Fail::Code(3, format!("partitions of {topic}")));
+                return Err(Fail::Code(
+                    code::UNKNOWN_TOPIC_OR_PARTITION,
+                    format!("partitions of {topic}"),
+                ));
             }
             i32::try_from(n).map_err(|_| Fail::Local(Error::Overflow))
         })
@@ -230,7 +249,10 @@ impl Client {
             c.refresh(topic)?;
             let n = c.leaders.keys().filter(|(t, _)| t == topic).count();
             if n < partitions as usize {
-                return Err(Fail::Code(5, format!("leaders of {topic}")));
+                return Err(Fail::Code(
+                    code::LEADER_NOT_AVAILABLE,
+                    format!("leaders of {topic}"),
+                ));
             }
             Ok(())
         })
@@ -389,7 +411,7 @@ impl Client {
         let ms =
             |d: Duration| i32::try_from(d.as_millis()).map_err(|_| Fail::Local(Error::Overflow));
         let (st, rt) = (ms(session_timeout)?, ms(rebalance_timeout)?);
-        self.set_read_timeout(GROUP, group, rebalance_timeout + Duration::from_secs(5))?;
+        self.set_read_timeout(GROUP, group, rebalance_timeout + JOIN_SLACK)?;
         let body = self.coord_call(GROUP, group, api::JOIN_GROUP, |h| {
             codec::join_group_request(h, group, st, rt, member_id, instance_id, protocol, metadata)
         })?;
@@ -572,7 +594,7 @@ impl ProducerState {
 
     fn guard(&self) -> KResult<()> {
         if self.fenced {
-            return Err(Fail::Code(90, "producer".into()));
+            return Err(Fail::Code(code::PRODUCER_FENCED, "producer".into()));
         }
         Ok(())
     }

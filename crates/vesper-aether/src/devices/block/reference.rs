@@ -6,6 +6,26 @@
 use super::*;
 use crate::devices::mmio::{DeviceError, QueueIo, VirtioDevice};
 
+/// `struct virtio_blk_req` header field offsets.
+const REQ_TYPE: usize = 0;
+const REQ_SECTOR: usize = 8;
+/// `struct virtio_blk_discard_write_zeroes` field offsets.
+const SEG_SECTOR: usize = 0;
+const SEG_NUM_SECTORS: usize = 8;
+const SEG_FLAGS: usize = 12;
+/// `struct virtio_blk_config` field offsets.
+mod config {
+    pub const CAPACITY: usize = 0;
+    pub const BLK_SIZE: usize = 20;
+    pub const NUM_QUEUES: usize = 34;
+    pub const MAX_DISCARD_SECTORS: usize = 36;
+    pub const MAX_DISCARD_SEG: usize = 40;
+    pub const DISCARD_SECTOR_ALIGNMENT: usize = 44;
+    pub const MAX_WRITE_ZEROES_SECTORS: usize = 48;
+    pub const MAX_WRITE_ZEROES_SEG: usize = 52;
+    pub const WRITE_ZEROES_MAY_UNMAP: usize = 56;
+}
+
 #[derive(Debug)]
 pub struct BlockDevice {
     disk: Vec<u8>,
@@ -113,8 +133,16 @@ impl BlockDevice {
             self.stats.io_errors += 1;
             return Ok(status_only(VIRTIO_BLK_S_IOERR));
         }
-        let kind = u32::from_le_bytes(readable[0..4].try_into().expect("4 bytes"));
-        let sector = u64::from_le_bytes(readable[8..16].try_into().expect("8 bytes"));
+        let kind = u32::from_le_bytes(
+            readable[REQ_TYPE..REQ_TYPE + size_of::<u32>()]
+                .try_into()
+                .expect("4 bytes"),
+        );
+        let sector = u64::from_le_bytes(
+            readable[REQ_SECTOR..REQUEST_HEADER_BYTES]
+                .try_into()
+                .expect("8 bytes"),
+        );
         let payload = &readable[REQUEST_HEADER_BYTES..];
         match kind {
             VIRTIO_BLK_T_IN => {
@@ -219,9 +247,15 @@ impl BlockDevice {
         }
         let mut spans = Vec::with_capacity(payload.len() / SEGMENT_BYTES);
         for seg in payload.as_chunks::<SEGMENT_BYTES>().0 {
-            let sector = u64::from_le_bytes(seg[0..8].try_into().expect("8 bytes"));
-            let count = u32::from_le_bytes(seg[8..12].try_into().expect("4 bytes"));
-            let flags = u32::from_le_bytes(seg[12..16].try_into().expect("4 bytes"));
+            let sector = u64::from_le_bytes(
+                seg[SEG_SECTOR..SEG_NUM_SECTORS]
+                    .try_into()
+                    .expect("8 bytes"),
+            );
+            let count =
+                u32::from_le_bytes(seg[SEG_NUM_SECTORS..SEG_FLAGS].try_into().expect("4 bytes"));
+            let flags =
+                u32::from_le_bytes(seg[SEG_FLAGS..SEGMENT_BYTES].try_into().expect("4 bytes"));
             // Unknown flags, and UNMAP on a discard, are UNSUPP (§5.2.6.2).
             if flags & !VIRTIO_BLK_WRITE_ZEROES_FLAG_UNMAP != 0
                 || (discard && flags & VIRTIO_BLK_WRITE_ZEROES_FLAG_UNMAP != 0)
@@ -281,18 +315,26 @@ impl VirtioDevice for BlockDevice {
     fn read_config(&self, offset: usize, out: &mut [u8]) {
         {
             let mut cfg = [0u8; CONFIG_BYTES];
-            cfg[0..8].copy_from_slice(&self.capacity_sectors().to_le_bytes());
+            cfg[config::CAPACITY..config::CAPACITY + size_of::<u64>()]
+                .copy_from_slice(&self.capacity_sectors().to_le_bytes());
             // size_max (8) and seg_max (12) are not offered and read as zero.
-            cfg[20..24].copy_from_slice(&(SECTOR_BYTES as u32).to_le_bytes());
-            cfg[34..36].copy_from_slice(&self.num_queues().to_le_bytes());
+            cfg[config::BLK_SIZE..config::BLK_SIZE + size_of::<u32>()]
+                .copy_from_slice(&(SECTOR_BYTES as u32).to_le_bytes());
+            cfg[config::NUM_QUEUES..config::MAX_DISCARD_SECTORS]
+                .copy_from_slice(&self.num_queues().to_le_bytes());
             if !self.read_only {
-                cfg[36..40].copy_from_slice(&MAX_DISCARD_SECTORS.to_le_bytes());
-                cfg[40..44].copy_from_slice(&MAX_DISCARD_SEG.to_le_bytes());
-                cfg[44..48].copy_from_slice(&DISCARD_SECTOR_ALIGNMENT.to_le_bytes());
-                cfg[48..52].copy_from_slice(&MAX_WRITE_ZEROES_SECTORS.to_le_bytes());
-                cfg[52..56].copy_from_slice(&MAX_WRITE_ZEROES_SEG.to_le_bytes());
+                cfg[config::MAX_DISCARD_SECTORS..config::MAX_DISCARD_SEG]
+                    .copy_from_slice(&MAX_DISCARD_SECTORS.to_le_bytes());
+                cfg[config::MAX_DISCARD_SEG..config::DISCARD_SECTOR_ALIGNMENT]
+                    .copy_from_slice(&MAX_DISCARD_SEG.to_le_bytes());
+                cfg[config::DISCARD_SECTOR_ALIGNMENT..config::MAX_WRITE_ZEROES_SECTORS]
+                    .copy_from_slice(&DISCARD_SECTOR_ALIGNMENT.to_le_bytes());
+                cfg[config::MAX_WRITE_ZEROES_SECTORS..config::MAX_WRITE_ZEROES_SEG]
+                    .copy_from_slice(&MAX_WRITE_ZEROES_SECTORS.to_le_bytes());
+                cfg[config::MAX_WRITE_ZEROES_SEG..config::WRITE_ZEROES_MAY_UNMAP]
+                    .copy_from_slice(&MAX_WRITE_ZEROES_SEG.to_le_bytes());
                 // write_zeroes_may_unmap: zeroing never unmaps in this model.
-                cfg[56] = 0;
+                cfg[config::WRITE_ZEROES_MAY_UNMAP] = 0;
             }
             out.copy_from_slice(&cfg[offset..offset + out.len()]);
         }

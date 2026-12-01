@@ -5,11 +5,15 @@
 //! `aarch64-macos` (the `hw.optional.arm.FEAT_RNG` sysctl). Each returns
 //! `None` when the instruction is absent or reports failure after retries.
 
+/// `rng_instruction`'s answers (0: no instruction).
+const RNG_RDRAND: u64 = 1;
+const RNG_RNDR: u64 = 2;
+
 /// Name of the instruction this build would use, if the CPU has it.
 pub fn instruction() -> Option<&'static str> {
     match crate::rng_binding::rng_instruction() {
-        1 => Some("RDRAND"),
-        2 => Some("RNDR"),
+        RNG_RDRAND => Some("RDRAND"),
+        RNG_RNDR => Some("RNDR"),
         _ => None,
     }
 }

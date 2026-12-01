@@ -51,7 +51,33 @@ const OFF_NR: u32 = 0;
 const OFF_ARCH: u32 = 4;
 #[cfg(test)]
 const OFF_ARGS: u32 = 16;
+#[cfg(test)]
+const OFF_IP_LO: u32 = 8;
+#[cfg(test)]
+const OFF_IP_HI: u32 = 12;
+/// `args[1]`'s low word: the `ioctl` request.
+#[cfg(test)]
+const OFF_IOCTL_REQUEST: u32 = OFF_ARGS + ARG_BYTES;
+/// Bytes of one `args` entry.
+#[cfg(test)]
+const ARG_BYTES: u32 = size_of::<u64>() as u32;
 const SECCOMP_DATA_BYTES: u32 = 64;
+/// `BPF_W` loads are 32-bit words at word-aligned offsets.
+const LOAD_ALIGN: u32 = size_of::<u32>() as u32;
+/// Instructions the compiled program has besides one compare per allowed
+/// syscall and per `ioctl` request (see `compile_reference`).
+const FIXED_INSNS: usize = 9;
+/// Instructions before the syscall compares: load the arch, check it, kill,
+/// load `nr`.
+#[cfg(test)]
+const PROLOGUE_INSNS: usize = 4;
+/// `struct sock_filter` packed into one port word: `code`, then `jt`, `jf`
+/// and `k` at these bits.
+const FILTER_JT_SHIFT: u32 = 16;
+const FILTER_JF_SHIFT: u32 = 24;
+const FILTER_K_SHIFT: u32 = 32;
+/// Bytes of one encoded `struct sock_filter`.
+const SOCK_FILTER_BYTES: usize = 8;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Arch {
@@ -247,17 +273,17 @@ pub struct SeccompData {
 impl SeccompData {
     #[cfg(test)]
     fn word(&self, offset: u32) -> Option<u32> {
-        if !offset.is_multiple_of(4) || offset >= SECCOMP_DATA_BYTES {
+        if !offset.is_multiple_of(LOAD_ALIGN) || offset >= SECCOMP_DATA_BYTES {
             return None;
         }
         Some(match offset {
             OFF_NR => self.nr,
             OFF_ARCH => self.arch,
-            8 => self.instruction_pointer as u32,
-            12 => (self.instruction_pointer >> 32) as u32,
+            OFF_IP_LO => self.instruction_pointer as u32,
+            OFF_IP_HI => (self.instruction_pointer >> 32) as u32,
             o => {
-                let i = ((o - OFF_ARGS) / 8) as usize;
-                if (o - OFF_ARGS).is_multiple_of(8) {
+                let i = ((o - OFF_ARGS) / ARG_BYTES) as usize;
+                if (o - OFF_ARGS).is_multiple_of(ARG_BYTES) {
                     self.args[i] as u32
                 } else {
                     (self.args[i] >> 32) as u32
@@ -360,9 +386,9 @@ impl SeccompProfile {
             .number(self.arch)
             .ok_or(SeccompError::UnknownSyscall(Syscall::Ioctl))?;
         // The Vesper compiler sorts the inputs into their slots of the
-        // program, which needs at most `n + m + 9` instructions (see
+        // program, which needs at most `n + m + FIXED_INSNS` instructions (see
         // `compile_reference`); longer programs fail with `TooLong`.
-        let mut out = vec![0u64; nrs.len() + self.ioctl_requests.len() + 9];
+        let mut out = vec![0u64; nrs.len() + self.ioctl_requests.len() + FIXED_INSNS];
         let count = crate::binding::seccomp_compile(
             self.arch.audit(),
             ioctl_nr,
@@ -414,7 +440,7 @@ impl SeccompProfile {
         let n = nrs.len();
         let has_ioctl = !reqs.is_empty();
         let m = reqs.len();
-        let ioctl_block = 4 + n + usize::from(has_ioctl) + 1;
+        let ioctl_block = PROLOGUE_INSNS + n + usize::from(has_ioctl) + 1;
         let allow = if has_ioctl {
             ioctl_block + 1 + m + 1
         } else {
@@ -458,7 +484,7 @@ impl SeccompProfile {
         p.push(stmt(BPF_RET_K, self.default.ret()));
         if has_ioctl {
             debug_assert_eq!(p.len(), ioctl_block);
-            p.push(stmt(BPF_LD_W_ABS, OFF_ARGS + 8));
+            p.push(stmt(BPF_LD_W_ABS, OFF_IOCTL_REQUEST));
             for req in reqs {
                 let at = p.len();
                 p.push(SockFilter {
@@ -500,7 +526,7 @@ pub fn validate_reference(program: &[SockFilter]) -> Result<(), SeccompError> {
     for (at, ins) in program.iter().enumerate() {
         match ins.code {
             BPF_LD_W_ABS => {
-                if !ins.k.is_multiple_of(4) || ins.k >= SECCOMP_DATA_BYTES {
+                if !ins.k.is_multiple_of(LOAD_ALIGN) || ins.k >= SECCOMP_DATA_BYTES {
                     return Err(SeccompError::BadLoad { at });
                 }
             }
@@ -564,21 +590,24 @@ pub(crate) fn evaluate_reference(
 }
 
 fn pack_filter(f: SockFilter) -> u64 {
-    u64::from(f.code) | (u64::from(f.jt) << 16) | (u64::from(f.jf) << 24) | (u64::from(f.k) << 32)
+    u64::from(f.code)
+        | (u64::from(f.jt) << FILTER_JT_SHIFT)
+        | (u64::from(f.jf) << FILTER_JF_SHIFT)
+        | (u64::from(f.k) << FILTER_K_SHIFT)
 }
 
 fn unpack_filter(w: u64) -> SockFilter {
     SockFilter {
         code: w as u16,
-        jt: (w >> 16) as u8,
-        jf: (w >> 24) as u8,
-        k: (w >> 32) as u32,
+        jt: (w >> FILTER_JT_SHIFT) as u8,
+        jf: (w >> FILTER_JF_SHIFT) as u8,
+        k: (w >> FILTER_K_SHIFT) as u32,
     }
 }
 
 /// `struct sock_filter` bytes, as `sock_fprog.filter` points to them.
 pub fn encode(program: &[SockFilter]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(program.len() * 8);
+    let mut out = Vec::with_capacity(program.len() * SOCK_FILTER_BYTES);
     for i in program {
         out.extend_from_slice(&i.code.to_ne_bytes());
         out.push(i.jt);

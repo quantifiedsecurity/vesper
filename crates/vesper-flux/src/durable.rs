@@ -29,9 +29,12 @@
 //! of the integrals it last wrote (twice the state in memory) to compute the
 //! appended batches.
 use super::super::{Circuit, Executor};
-use super::{CheckpointLimits, count_rows, identity, read_source, source_words, validate_state};
+use super::{
+    CheckpointLimits, HEAD_CURSOR, HEAD_TICKS, count_rows, identity, read_source, source_words,
+    validate_state,
+};
 use crate::zset::Accumulator;
-use crate::{Budget, Error, Limits, ZSet, port};
+use crate::{Budget, DIGEST_BYTES, Error, Limits, ZSet, port};
 use vesper_loom_cas::{CasError, Digest, Domain, ObjectId, ObjectKind, Store};
 
 /// The blobs' magics (`vesper/src/spine.ves` writes and checks them; the
@@ -40,6 +43,25 @@ pub(crate) const MANIFEST_MAGIC: &[u8; 8] = b"VFLUXDM2";
 pub(crate) const BATCH_MAGIC: &[u8; 8] = b"VFLUXSB1";
 /// Most batches one node's spine holds after a checkpoint.
 pub const MAX_SPINE_LEVELS: usize = 8;
+/// Compaction merges the two newest batches unless the older holds more
+/// than this many times the newer's rows.
+const COMPACTION_RATIO: usize = 2;
+
+/// A digest as manifest words (little-endian u64s).
+const WORD_BYTES: usize = size_of::<u64>();
+const DIGEST_WORDS: usize = DIGEST_BYTES / WORD_BYTES;
+/// The codec's words per node: its width, its rows and its batch count,
+/// then `BATCH_WORDS` per batch: the digest, lo, hi and row count. Then the
+/// parent tag (`PARENT_PRESENT`) and, if present, the parent's digest.
+const NODE_WIDTH: usize = 0;
+const NODE_ROWS: usize = 1;
+const NODE_BATCHES: usize = 2;
+const NODE_WORDS: usize = 3;
+const BATCH_LO: usize = DIGEST_WORDS;
+const BATCH_HI: usize = DIGEST_WORDS + 1;
+const BATCH_ROWS: usize = DIGEST_WORDS + 2;
+const BATCH_WORDS: usize = DIGEST_WORDS + 3;
+const PARENT_PRESENT: u64 = 1;
 
 /// Outcome of one durable checkpoint.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -83,7 +105,7 @@ struct Committed {
     /// Store the batches live in; reuse never crosses stores.
     store: std::path::PathBuf,
     lineage: u64,
-    fingerprint: [u8; 32],
+    fingerprint: [u8; DIGEST_BYTES],
     versions: Vec<u64>,
     spines: Vec<Vec<BatchRef>>,
     /// Integrals as of `manifest`, to compute appended batches.
@@ -110,7 +132,7 @@ pub(crate) fn storage(error: CasError) -> Error {
     })
 }
 
-pub(crate) fn blob_id(digest: [u8; 32]) -> ObjectId {
+pub(crate) fn blob_id(digest: [u8; DIGEST_BYTES]) -> ObjectId {
     ObjectId::new(Domain::Artifact, ObjectKind::Blob, Digest(digest))
 }
 
@@ -138,7 +160,7 @@ pub(crate) fn read_blob(store: &Store, id: &ObjectId, max_bytes: usize) -> Resul
 }
 
 pub(crate) fn encode_batch(
-    fingerprint: &[u8; 32],
+    fingerprint: &[u8; DIGEST_BYTES],
     node: usize,
     lo: u64,
     hi: u64,
@@ -150,7 +172,7 @@ pub(crate) fn encode_batch(
 
 fn put_batch(
     store: &Store,
-    fingerprint: &[u8; 32],
+    fingerprint: &[u8; DIGEST_BYTES],
     node: usize,
     lo: u64,
     hi: u64,
@@ -174,7 +196,7 @@ fn put_batch(
 fn read_batch(
     store: &Store,
     b: &BatchRef,
-    fingerprint: &[u8; 32],
+    fingerprint: &[u8; DIGEST_BYTES],
     node: usize,
     width: usize,
     limits: CheckpointLimits,
@@ -188,7 +210,7 @@ fn read_batch(
 pub(crate) fn decode_batch(
     blob: &[u8],
     b: &BatchRef,
-    fingerprint: &[u8; 32],
+    fingerprint: &[u8; DIGEST_BYTES],
     node: usize,
     width: usize,
     budget: &mut Budget,
@@ -235,7 +257,7 @@ pub(crate) fn parse_manifest(
     store: &Store,
     manifest: &ObjectId,
     c: &Circuit,
-    fingerprint: &[u8; 32],
+    fingerprint: &[u8; DIGEST_BYTES],
     limits: CheckpointLimits,
     budget: &mut Budget,
 ) -> Result<ParsedManifest, Error> {
@@ -249,17 +271,17 @@ pub(crate) fn parse_manifest(
 pub(crate) fn decode_manifest(
     image: &[u8],
     c: &Circuit,
-    fingerprint: &[u8; 32],
+    fingerprint: &[u8; DIGEST_BYTES],
     limits: CheckpointLimits,
     budget: &mut Budget,
 ) -> Result<ParsedManifest, Error> {
     let head = port::dur_head(image, fingerprint, limits.max_sources, budget)?;
-    let ticks = head[1];
+    let ticks = head[HEAD_TICKS];
     let source = read_source(&head, c)?;
     let widths: Vec<usize> = c.nodes.iter().map(|n| n.width).collect();
     let words = port::dur_nodes(
         image,
-        head[0],
+        head[HEAD_CURSOR],
         &widths,
         ticks,
         c.limits.max_rows,
@@ -269,8 +291,8 @@ pub(crate) fn decode_manifest(
         budget,
     )?;
     let id = |w: &[u64]| {
-        let mut d = [0u8; 32];
-        for (chunk, word) in d.as_chunks_mut::<8>().0.iter_mut().zip(w) {
+        let mut d = [0u8; DIGEST_BYTES];
+        for (chunk, word) in d.as_chunks_mut::<WORD_BYTES>().0.iter_mut().zip(w) {
             *chunk = word.to_le_bytes();
         }
         blob_id(d)
@@ -278,22 +300,26 @@ pub(crate) fn decode_manifest(
     let mut at = 0;
     let mut nodes = Vec::with_capacity(widths.len());
     for _ in &widths {
-        let (width, rows, batches) = (words[at] as usize, words[at + 1] as usize, words[at + 2]);
-        at += 3;
+        let (width, rows, batches) = (
+            words[at + NODE_WIDTH] as usize,
+            words[at + NODE_ROWS] as usize,
+            words[at + NODE_BATCHES],
+        );
+        at += NODE_WORDS;
         let mut spine = Vec::with_capacity(batches as usize);
         for _ in 0..batches {
-            let b = &words[at..at + 7];
+            let b = &words[at..at + BATCH_WORDS];
             spine.push(BatchRef {
-                id: id(&b[..4]),
-                lo: b[4],
-                hi: b[5],
-                rows: b[6] as usize,
+                id: id(&b[..DIGEST_WORDS]),
+                lo: b[BATCH_LO],
+                hi: b[BATCH_HI],
+                rows: b[BATCH_ROWS] as usize,
             });
-            at += 7;
+            at += BATCH_WORDS;
         }
         nodes.push((width, rows, spine));
     }
-    let parent = (words[at] == 1).then(|| id(&words[at + 1..at + 5]));
+    let parent = (words[at] == PARENT_PRESENT).then(|| id(&words[at + 1..at + 1 + DIGEST_WORDS]));
     Ok(ParsedManifest {
         ticks,
         source,
@@ -307,7 +333,7 @@ pub(crate) fn decode_manifest(
 /// same limits, as the in-memory image does).
 pub(crate) fn encode_manifest(
     exec: &Executor,
-    fingerprint: &[u8; 32],
+    fingerprint: &[u8; DIGEST_BYTES],
     spines: &[Vec<BatchRef>],
     parent: Option<&ObjectId>,
     limits: CheckpointLimits,
@@ -315,7 +341,7 @@ pub(crate) fn encode_manifest(
 ) -> Result<Vec<u8>, Error> {
     let words = |d: &Digest| -> Vec<u64> {
         d.as_bytes()
-            .as_chunks::<8>()
+            .as_chunks::<WORD_BYTES>()
             .0
             .iter()
             .map(|c| u64::from_le_bytes(*c))
@@ -441,7 +467,8 @@ impl DurableCheckpointer {
             while spine.len() >= 2 {
                 let n = spine.len();
                 let (older, newer) = (spine[n - 2], spine[n - 1]);
-                if n <= MAX_SPINE_LEVELS && older.rows > newer.rows.saturating_mul(2) {
+                if n <= MAX_SPINE_LEVELS && older.rows > newer.rows.saturating_mul(COMPACTION_RATIO)
+                {
                     break;
                 }
                 let a = read_batch(

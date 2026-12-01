@@ -26,6 +26,10 @@ use crate::hotset::HotSet;
 use crate::{Error, PAGE_BYTES};
 use std::sync::Arc;
 
+/// Faults the clone may take while the generation-id wire block is written
+/// and read back.
+const GENID_FAULT_BUDGET: u64 = 4;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MappedForkError {
     Fork(ForkError),
@@ -199,7 +203,7 @@ impl SnapshotResumeTicket {
             .wire(clone.host_tsc_khz, clone.virtio_mmio_count)
             .encode();
         let at = clone.genid_offset;
-        let written = clone.region.serve(4, |t| {
+        let written = clone.region.serve(GENID_FAULT_BUDGET, |t| {
             t.write_bytes(at, &wire) && read_wire(t, at) == Some(wire)
         });
         match written {

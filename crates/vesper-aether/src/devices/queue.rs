@@ -25,7 +25,10 @@
 
 use super::mmio::DeviceError;
 use crate::guest_mem::GuestMemory;
-use crate::virtio::{DESCRIPTOR_BYTES, FLAG_AVAIL, FLAG_USED, FLAG_WRITE, QueueError, QueueLimits};
+use crate::virtio::{
+    DESC_FLAGS_OFFSET, DESC_ID_OFFSET, DESC_LEN_OFFSET, DESCRIPTOR_BYTES, FLAG_AVAIL, FLAG_USED,
+    FLAG_WRITE, PACKED_WRAP_SHIFT, QueueError, QueueLimits,
+};
 use std::collections::VecDeque;
 
 // The Rust walks the port replaced, for the tests (SH6 lane 14, #1409).
@@ -45,6 +48,56 @@ pub const RING_EVENT_FLAGS_DESC: u16 = 2;
 /// Largest queue size either format allows.
 pub const MAX_QUEUE_SIZE: u16 = 32768;
 const DESC: u64 = DESCRIPTOR_BYTES as u64;
+/// Descriptor table alignment (§2.7 table, §2.8.10).
+const DESC_ALIGN: u64 = 16;
+/// Split rings (§2.7.6, §2.7.8): `flags` then `idx` (LE u16 each), the
+/// entries, then the trailing event index (`used_event` / `avail_event`).
+const SPLIT_IDX_OFFSET: u64 = 2;
+const SPLIT_RING_HEADER_BYTES: u64 = 4;
+const SPLIT_AVAIL_ENTRY_BYTES: u64 = 2;
+/// `struct virtq_used_elem`: `id` (LE u32), then `len` (LE u32).
+const SPLIT_USED_ELEM_BYTES: u64 = 8;
+const USED_ELEM_LEN_OFFSET: usize = 4;
+const SPLIT_EVENT_BYTES: u64 = 2;
+const SPLIT_DRIVER_ALIGN: u64 = 2;
+const SPLIT_DEVICE_ALIGN: u64 = 4;
+/// `struct pvirtq_event_suppress` (§2.8.10): `off_wrap`, then `flags`.
+const PACKED_EVENT_BYTES: u64 = 4;
+const PACKED_EVENT_FLAGS_OFFSET: u64 = 2;
+const PACKED_EVENT_ALIGN: u64 = 4;
+/// A packed position in `NOTIFICATION_DATA` and `off_wrap`: the offset in
+/// the low 15 bits, the wrap counter in bit 15.
+const PACKED_OFF_MASK: u16 = 0x7fff;
+const PACKED_WRAP_BIT: u16 = 0x8000;
+/// `busy` holds two maps of `size` bytes: `id_busy`, then `desc_busy`.
+const BUSY_MAPS: usize = 2;
+/// The walks' `hint` argument without a notification hint.
+const NO_HINT: u64 = 0;
+
+/// The Vesper walks' answer and output words (`vq_split_walk`,
+/// `vq_packed_walk`): a header, four words per buffer, then (split) the
+/// descriptor indices.
+mod walk {
+    /// Answers: nothing available, the ring holds more than the
+    /// notification announced (split); otherwise `out` holds a chain.
+    pub const NOTHING: u64 = 0;
+    pub const HINT_MISMATCH: u64 = 1;
+    pub const ID: usize = 0;
+    pub const INDIRECT: usize = 1;
+    pub const BUFFERS: usize = 2;
+    pub const TOTAL: usize = 3;
+    pub const WRITABLE: usize = 4;
+    /// Split: the descriptor count; packed: the ring slots used.
+    pub const DESCRIPTORS_OR_SLOTS: usize = 6;
+    /// Packed: the next available position.
+    pub const NEXT: usize = 7;
+    pub const HEADER_WORDS: usize = 8;
+    /// A buffer's words: `gpa`, `len`, `writable`, `tag`.
+    pub const WORDS_PER_BUFFER: usize = 4;
+    pub const BUF_GPA: usize = 0;
+    pub const BUF_LEN: usize = 1;
+    pub const BUF_WRITABLE: usize = 2;
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RingFormat {
@@ -84,8 +137,12 @@ impl RingLayout {
         let n = u64::from(size);
         match format {
             // used_event / avail_event are always reserved (6 = flags, idx, event).
-            RingFormat::Split => (DESC * n, 6 + 2 * n, 6 + 8 * n),
-            RingFormat::Packed => (DESC * n, 4, 4),
+            RingFormat::Split => (
+                DESC * n,
+                SPLIT_RING_HEADER_BYTES + SPLIT_AVAIL_ENTRY_BYTES * n + SPLIT_EVENT_BYTES,
+                SPLIT_RING_HEADER_BYTES + SPLIT_USED_ELEM_BYTES * n + SPLIT_EVENT_BYTES,
+            ),
+            RingFormat::Packed => (DESC * n, PACKED_EVENT_BYTES, PACKED_EVENT_BYTES),
         }
     }
     /// Size, alignment (§2.7 table, §2.8.10) and placement in guest RAM.
@@ -98,10 +155,10 @@ impl RingLayout {
         }
         let (d, dr, dv) = Self::area_bytes(self.format, self.size);
         let (driver_align, device_align) = match self.format {
-            RingFormat::Split => (2, 4),
-            RingFormat::Packed => (4, 4),
+            RingFormat::Split => (SPLIT_DRIVER_ALIGN, SPLIT_DEVICE_ALIGN),
+            RingFormat::Packed => (PACKED_EVENT_ALIGN, PACKED_EVENT_ALIGN),
         };
-        if !self.desc.is_multiple_of(16)
+        if !self.desc.is_multiple_of(DESC_ALIGN)
             || !self.driver.is_multiple_of(driver_align)
             || !self.device.is_multiple_of(device_align)
         {
@@ -275,7 +332,7 @@ impl VirtQueue {
             limits,
             next_seq: 0,
             in_flight: VecDeque::new(),
-            busy: vec![0; 2 * size],
+            busy: vec![0; BUSY_MAPS * size],
             batch: Vec::new(),
             stats: QueueStats::default(),
             last_avail: 0,
@@ -285,7 +342,12 @@ impl VirtQueue {
             used: (0, true),
             signalled: (0, true),
             occupied: 0,
-            walk_out: vec![0; 8 + 4 * limits.max_chain_descriptors + size],
+            walk_out: vec![
+                0;
+                walk::HEADER_WORDS
+                    + walk::WORDS_PER_BUFFER * limits.max_chain_descriptors
+                    + size
+            ],
         })
     }
     pub fn layout(&self) -> RingLayout {
@@ -305,13 +367,13 @@ impl VirtQueue {
         Ok(match self.layout.format {
             RingFormat::Split => AvailHint::Split { next_idx: data },
             RingFormat::Packed => {
-                let next_off = data & 0x7fff;
+                let next_off = data & PACKED_OFF_MASK;
                 if next_off >= self.layout.size {
                     return Err(QueueError::InvalidNotification);
                 }
                 AvailHint::Packed {
                     next_off,
-                    next_wrap: data & 0x8000 != 0,
+                    next_wrap: data & PACKED_WRAP_BIT != 0,
                 }
             }
         })
@@ -348,7 +410,7 @@ impl VirtQueue {
             RingFormat::Split => {
                 let hint = match hint {
                     Some(AvailHint::Split { next_idx }) => u64::from(next_idx) + 1,
-                    _ => 0,
+                    _ => NO_HINT,
                 };
                 crate::binding::vq_split_walk(
                     mem,
@@ -371,8 +433,8 @@ impl VirtQueue {
                     Some(AvailHint::Packed {
                         next_off,
                         next_wrap,
-                    }) => 1 + (u64::from(next_off) | u64::from(next_wrap) << 16),
-                    _ => 0,
+                    }) => 1 + (u64::from(next_off) | u64::from(next_wrap) << PACKED_WRAP_SHIFT),
+                    _ => NO_HINT,
                 };
                 crate::binding::vq_packed_walk(
                     mem,
@@ -394,23 +456,31 @@ impl VirtQueue {
         }
         .map_err(QueueError::from)?;
         match status {
-            0 => return Ok(None),
-            1 => {
+            walk::NOTHING => return Ok(None),
+            walk::HINT_MISMATCH => {
                 self.stats.hint_mismatches += 1;
                 return Ok(None);
             }
             _ => {}
         }
         let out = &self.walk_out;
-        let (id, indirect, count) = (out[0] as u16, out[1] != 0, out[2] as usize);
-        let writable_len = out[4];
+        let (id, indirect, count) = (
+            out[walk::ID] as u16,
+            out[walk::INDIRECT] != 0,
+            out[walk::BUFFERS] as usize,
+        );
+        let writable_len = out[walk::WRITABLE];
         let mut buffers = Vec::with_capacity(count);
-        let mut readable = Vec::with_capacity((out[3] - writable_len) as usize);
-        for w in out[8..8 + 4 * count].as_chunks::<4>().0 {
+        let mut readable = Vec::with_capacity((out[walk::TOTAL] - writable_len) as usize);
+        let buffer_words = walk::HEADER_WORDS..walk::HEADER_WORDS + walk::WORDS_PER_BUFFER * count;
+        for w in out[buffer_words]
+            .as_chunks::<{ walk::WORDS_PER_BUFFER }>()
+            .0
+        {
             let b = Buffer {
-                gpa: w[0],
-                len: w[1] as u32,
-                writable: w[2] != 0,
+                gpa: w[walk::BUF_GPA],
+                len: w[walk::BUF_LEN] as u32,
+                writable: w[walk::BUF_WRITABLE] != 0,
             };
             if !b.writable {
                 // Single fetch: the walk checked the range, and the bytes
@@ -425,8 +495,10 @@ impl VirtQueue {
         }
         let chain = match self.layout.format {
             RingFormat::Split => {
-                let descs = 8 + 4 * self.limits.max_chain_descriptors;
-                let descriptors: Vec<u16> = out[descs..descs + out[6] as usize]
+                let descs =
+                    walk::HEADER_WORDS + walk::WORDS_PER_BUFFER * self.limits.max_chain_descriptors;
+                let descriptors: Vec<u16> = out
+                    [descs..descs + out[walk::DESCRIPTORS_OR_SLOTS] as usize]
                     .iter()
                     .map(|&i| i as u16)
                     .collect();
@@ -446,10 +518,10 @@ impl VirtQueue {
                 )
             }
             RingFormat::Packed => {
-                let (slots, next) = (out[6] as u16, out[7]);
+                let (slots, next) = (out[walk::DESCRIPTORS_OR_SLOTS] as u16, out[walk::NEXT]);
                 self.busy[usize::from(id)] = 1;
                 self.occupied += usize::from(slots);
-                self.avail = (next as u16, next & (1 << 16) != 0);
+                self.avail = (next as u16, next & (1 << PACKED_WRAP_SHIFT) != 0);
                 self.commit_parts(
                     id,
                     slots,
@@ -576,14 +648,18 @@ impl VirtQueue {
         match self.layout.format {
             RingFormat::Split => {
                 let slot = u64::from(self.used_idx % self.layout.size);
-                let at = self.layout.device + 4 + 8 * slot;
-                let mut elem = [0u8; 8];
-                elem[0..4].copy_from_slice(&u32::from(last.id).to_le_bytes());
-                elem[4..8].copy_from_slice(&last.written.to_le_bytes());
+                let at =
+                    self.layout.device + SPLIT_RING_HEADER_BYTES + SPLIT_USED_ELEM_BYTES * slot;
+                let mut elem = [0u8; SPLIT_USED_ELEM_BYTES as usize];
+                elem[..USED_ELEM_LEN_OFFSET].copy_from_slice(&u32::from(last.id).to_le_bytes());
+                elem[USED_ELEM_LEN_OFFSET..].copy_from_slice(&last.written.to_le_bytes());
                 memory.write(at, &elem)?;
                 self.used_idx = self.used_idx.wrapping_add(batch.len() as u16);
                 // The element is written before the index that publishes it.
-                memory.write(self.layout.device + 2, &self.used_idx.to_le_bytes())?;
+                memory.write(
+                    self.layout.device + SPLIT_IDX_OFFSET,
+                    &self.used_idx.to_le_bytes(),
+                )?;
             }
             RingFormat::Packed => {
                 let wrap = self.used.1;
@@ -591,12 +667,12 @@ impl VirtQueue {
                     | if last.written != 0 { FLAG_WRITE } else { 0 };
                 let at = self.layout.desc + DESC * u64::from(self.used.0);
                 let mut d = [0u8; DESCRIPTOR_BYTES];
-                d[8..12].copy_from_slice(&last.written.to_le_bytes());
-                d[12..14].copy_from_slice(&last.id.to_le_bytes());
-                d[14..16].copy_from_slice(&flags.to_le_bytes());
+                d[DESC_LEN_OFFSET..DESC_ID_OFFSET].copy_from_slice(&last.written.to_le_bytes());
+                d[DESC_ID_OFFSET..DESC_FLAGS_OFFSET].copy_from_slice(&last.id.to_le_bytes());
+                d[DESC_FLAGS_OFFSET..].copy_from_slice(&flags.to_le_bytes());
                 // id and length first, flags (which publish it) last.
-                memory.write(at, &d[..14])?;
-                memory.write(at + 14, &d[14..])?;
+                memory.write(at, &d[..DESC_FLAGS_OFFSET])?;
+                memory.write(at + DESC_FLAGS_OFFSET as u64, &d[DESC_FLAGS_OFFSET..])?;
                 let total: u32 = batch.iter().map(|b| u32::from(b.slots)).sum();
                 self.occupied -= total as usize;
                 let mut cursor = self.used;
@@ -631,7 +707,9 @@ impl VirtQueue {
             RingFormat::Split => {
                 if self.features.event_idx {
                     // avail_event: notify us once the driver passes this index.
-                    let at = self.layout.device + 4 + 8 * u64::from(self.layout.size);
+                    let at = self.layout.device
+                        + SPLIT_RING_HEADER_BYTES
+                        + SPLIT_USED_ELEM_BYTES * u64::from(self.layout.size);
                     memory.write(at, &self.last_avail.to_le_bytes())?;
                 }
                 let (old, new) = (self.signalled_used, self.used_idx);
@@ -640,7 +718,9 @@ impl VirtQueue {
                     return Ok(false);
                 }
                 let want = if self.features.event_idx {
-                    let at = self.layout.driver + 4 + 2 * u64::from(self.layout.size);
+                    let at = self.layout.driver
+                        + SPLIT_RING_HEADER_BYTES
+                        + SPLIT_AVAIL_ENTRY_BYTES * u64::from(self.layout.size);
                     vring_need_event(memory.read_u16(at)?, new, old)
                 } else {
                     memory.read_u16(self.layout.driver)? & VIRTQ_AVAIL_F_NO_INTERRUPT == 0
@@ -652,19 +732,19 @@ impl VirtQueue {
             }
             RingFormat::Packed => {
                 // Device event suppression: notifications always enabled.
-                memory.write(self.layout.device, &[0, 0, 0, 0])?;
+                memory.write(self.layout.device, &[0; PACKED_EVENT_BYTES as usize])?;
                 let (old, new) = (self.signalled, self.used);
                 self.signalled = new;
                 if old == new {
                     return Ok(false);
                 }
                 let off_wrap = memory.read_u16(self.layout.driver)?;
-                let flags = memory.read_u16(self.layout.driver + 2)?;
+                let flags = memory.read_u16(self.layout.driver + PACKED_EVENT_FLAGS_OFFSET)?;
                 let want = match flags {
                     RING_EVENT_FLAGS_ENABLE => true,
                     RING_EVENT_FLAGS_DISABLE => false,
                     RING_EVENT_FLAGS_DESC if self.features.event_idx => {
-                        let event = (off_wrap & 0x7fff, off_wrap & 0x8000 != 0);
+                        let event = (off_wrap & PACKED_OFF_MASK, off_wrap & PACKED_WRAP_BIT != 0);
                         if event.0 >= self.layout.size {
                             self.stats.invalid_event_flags += 1;
                             true

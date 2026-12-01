@@ -19,7 +19,42 @@ pub const FLAG_AVAIL: u16 = 1 << 7;
 pub const FLAG_USED: u16 = 1 << 15;
 #[cfg(test)]
 const SUPPORTED_FLAGS: u16 = FLAG_NEXT | FLAG_WRITE | FLAG_AVAIL | FLAG_USED;
-const MAX_QUEUE_SIZE: usize = 32768;
+const MAX_QUEUE_SIZE: usize = crate::devices::queue::MAX_QUEUE_SIZE as usize;
+/// Field offsets of a packed descriptor (`struct pvirtq_desc`, §2.8.13).
+pub const DESC_ADDR_OFFSET: usize = 0;
+pub const DESC_LEN_OFFSET: usize = 8;
+pub const DESC_ID_OFFSET: usize = 12;
+pub const DESC_FLAGS_OFFSET: usize = 14;
+/// A packed ring position as one port word: the index in the low 16 bits
+/// and the wrap counter at this bit.
+pub(crate) const PACKED_WRAP_SHIFT: u32 = u16::BITS;
+/// Ceilings on [`QueueLimits`].
+const MAX_AUTHORIZED_RANGES: usize = 4096;
+const MAX_CHAIN_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_WORK: usize = 16_777_216;
+/// The access word of an authorization triple for the Vesper port.
+const ACCESS_READ: u64 = 0;
+const ACCESS_WRITE: u64 = 1;
+const ACCESS_READ_WRITE: u64 = 2;
+
+/// `packed_capture`'s output words (vesper/src/packed.ves): a header, then
+/// four words per descriptor.
+mod packed_walk {
+    pub const BUFFER_ID: usize = 0;
+    pub const READABLE: usize = 1;
+    pub const WRITABLE: usize = 2;
+    pub const NEXT_INDEX: usize = 3;
+    pub const NEXT_WRAP: usize = 4;
+    pub const HEADER_WORDS: usize = 5;
+    pub const WORDS_PER_DESCRIPTOR: usize = 4;
+    /// A descriptor's words: its ring position, address, length, and the
+    /// buffer id with the flags above it.
+    pub const CURSOR: usize = 0;
+    pub const ADDR: usize = 1;
+    pub const LEN: usize = 2;
+    pub const ID_FLAGS: usize = 3;
+    pub const FLAGS_SHIFT: u32 = u16::BITS;
+}
 
 /// Wire fields are explicitly encoded; no Rust layout or pointer cast is used.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -32,10 +67,10 @@ pub struct PackedDescriptor {
 impl PackedDescriptor {
     pub fn encode(self) -> [u8; DESCRIPTOR_BYTES] {
         let mut out = [0; DESCRIPTOR_BYTES];
-        out[0..8].copy_from_slice(&self.guest_address.to_le_bytes());
-        out[8..12].copy_from_slice(&self.byte_len.to_le_bytes());
-        out[12..14].copy_from_slice(&self.buffer_id.to_le_bytes());
-        out[14..16].copy_from_slice(&self.flags.to_le_bytes());
+        out[DESC_ADDR_OFFSET..DESC_LEN_OFFSET].copy_from_slice(&self.guest_address.to_le_bytes());
+        out[DESC_LEN_OFFSET..DESC_ID_OFFSET].copy_from_slice(&self.byte_len.to_le_bytes());
+        out[DESC_ID_OFFSET..DESC_FLAGS_OFFSET].copy_from_slice(&self.buffer_id.to_le_bytes());
+        out[DESC_FLAGS_OFFSET..DESCRIPTOR_BYTES].copy_from_slice(&self.flags.to_le_bytes());
         out
     }
     /// Decodes exactly 16 bytes. Flag/chain/access policy is checked by capture,
@@ -43,10 +78,26 @@ impl PackedDescriptor {
     pub fn decode(bytes: &[u8]) -> Result<Self, QueueError> {
         let raw: &[u8; DESCRIPTOR_BYTES] = bytes.try_into().map_err(|_| QueueError::RingLength)?;
         Ok(Self {
-            guest_address: u64::from_le_bytes(raw[0..8].try_into().expect("fixed slice")),
-            byte_len: u32::from_le_bytes(raw[8..12].try_into().expect("fixed slice")),
-            buffer_id: u16::from_le_bytes(raw[12..14].try_into().expect("fixed slice")),
-            flags: u16::from_le_bytes(raw[14..16].try_into().expect("fixed slice")),
+            guest_address: u64::from_le_bytes(
+                raw[DESC_ADDR_OFFSET..DESC_LEN_OFFSET]
+                    .try_into()
+                    .expect("fixed slice"),
+            ),
+            byte_len: u32::from_le_bytes(
+                raw[DESC_LEN_OFFSET..DESC_ID_OFFSET]
+                    .try_into()
+                    .expect("fixed slice"),
+            ),
+            buffer_id: u16::from_le_bytes(
+                raw[DESC_ID_OFFSET..DESC_FLAGS_OFFSET]
+                    .try_into()
+                    .expect("fixed slice"),
+            ),
+            flags: u16::from_le_bytes(
+                raw[DESC_FLAGS_OFFSET..DESCRIPTOR_BYTES]
+                    .try_into()
+                    .expect("fixed slice"),
+            ),
         })
     }
     /// Phase-bit predicate only; queue occupancy and cursor state are also required.
@@ -130,13 +181,13 @@ impl Default for QueueLimits {
 impl QueueLimits {
     fn validate(self) -> Result<(), QueueError> {
         if self.max_authorized_ranges == 0
-            || self.max_authorized_ranges > 4096
+            || self.max_authorized_ranges > MAX_AUTHORIZED_RANGES
             || self.max_chain_descriptors == 0
             || self.max_chain_descriptors > MAX_QUEUE_SIZE
             || self.max_chain_bytes == 0
-            || self.max_chain_bytes > 64 * 1024 * 1024
+            || self.max_chain_bytes > MAX_CHAIN_BYTES
             || self.max_work == 0
-            || self.max_work > 16_777_216
+            || self.max_work > MAX_WORK
         {
             return Err(QueueError::Limit);
         }
@@ -195,9 +246,9 @@ impl GuestAuthorization {
                 .iter()
                 .flat_map(|r| {
                     let access = match r.access {
-                        DeviceAccess::Read => 0,
-                        DeviceAccess::Write => 1,
-                        DeviceAccess::ReadWrite => 2,
+                        DeviceAccess::Read => ACCESS_READ,
+                        DeviceAccess::Write => ACCESS_WRITE,
+                        DeviceAccess::ReadWrite => ACCESS_READ_WRITE,
                     };
                     [r.start, r.end, access]
                 })
@@ -481,7 +532,12 @@ impl PackedQueue {
             occupied: 0,
             reservations: VecDeque::new(),
             ids_in_use: vec![false; size],
-            walk_out: vec![0; 5 + 4 * size.min(limits.max_chain_descriptors)],
+            walk_out: vec![
+                0;
+                packed_walk::HEADER_WORDS
+                    + packed_walk::WORDS_PER_DESCRIPTOR
+                        * size.min(limits.max_chain_descriptors)
+            ],
         })
     }
     pub fn state(&self) -> QueueState {
@@ -587,30 +643,31 @@ impl PackedQueue {
         let out = &self.walk_out;
         let cursor = |bits: u64| RingCursor {
             index: bits as u16,
-            wrap: bits & (1 << 16) != 0,
+            wrap: bits & (1 << PACKED_WRAP_SHIFT) != 0,
         };
-        let descriptors = out[5..5 + 4 * n]
-            .as_chunks::<4>()
+        let descriptors = out[packed_walk::HEADER_WORDS
+            ..packed_walk::HEADER_WORDS + packed_walk::WORDS_PER_DESCRIPTOR * n]
+            .as_chunks::<{ packed_walk::WORDS_PER_DESCRIPTOR }>()
             .0
             .iter()
             .map(|w| CapturedDescriptor {
-                cursor: cursor(w[0]),
+                cursor: cursor(w[packed_walk::CURSOR]),
                 descriptor: PackedDescriptor {
-                    guest_address: w[1],
-                    byte_len: w[2] as u32,
-                    buffer_id: w[3] as u16,
-                    flags: (w[3] >> 16) as u16,
+                    guest_address: w[packed_walk::ADDR],
+                    byte_len: w[packed_walk::LEN] as u32,
+                    buffer_id: w[packed_walk::ID_FLAGS] as u16,
+                    flags: (w[packed_walk::ID_FLAGS] >> packed_walk::FLAGS_SHIFT) as u16,
                 },
             })
             .collect();
         Ok(Walked {
             descriptors,
-            buffer_id: out[0] as u16,
-            readable_bytes: out[1],
-            writable_bytes: out[2],
+            buffer_id: out[packed_walk::BUFFER_ID] as u16,
+            readable_bytes: out[packed_walk::READABLE],
+            writable_bytes: out[packed_walk::WRITABLE],
             cursor: RingCursor {
-                index: out[3] as u16,
-                wrap: out[4] != 0,
+                index: out[packed_walk::NEXT_INDEX] as u16,
+                wrap: out[packed_walk::NEXT_WRAP] != 0,
             },
         })
     }

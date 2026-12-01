@@ -4,6 +4,12 @@
 
 use super::*;
 
+/// `*FeaturesSel` values: the low or the high 32 feature bits.
+const FEATURES_SEL_LOW: u32 = 0;
+const FEATURES_SEL_HIGH: u32 = 1;
+const LOW_WORD_MASK: u64 = u32::MAX as u64;
+const HIGH_WORD_SHIFT: u32 = u32::BITS;
+
 #[derive(Debug)]
 struct ActiveQueue {
     queue: VirtQueue,
@@ -190,7 +196,7 @@ impl<D: VirtioDevice> MmioTransport<D> {
         if offset >= reg::CONFIG {
             return self.read_config(offset, data);
         }
-        if data.len() != 4 || !offset.is_multiple_of(4) {
+        if data.len() != REGISTER_BYTES || !offset.is_multiple_of(REGISTER_BYTES as u64) {
             return Err(MmioError::Width {
                 offset,
                 len: data.len(),
@@ -202,8 +208,8 @@ impl<D: VirtioDevice> MmioTransport<D> {
             reg::DEVICE_ID => self.device.device_type(),
             reg::VENDOR_ID => AETHER_VENDOR_ID,
             reg::DEVICE_FEATURES => match self.device_features_sel {
-                0 => self.offered_features() as u32,
-                1 => (self.offered_features() >> 32) as u32,
+                FEATURES_SEL_LOW => self.offered_features() as u32,
+                FEATURES_SEL_HIGH => (self.offered_features() >> HIGH_WORD_SHIFT) as u32,
                 _ => 0,
             },
             reg::QUEUE_NUM_MAX => self
@@ -282,8 +288,8 @@ impl<D: VirtioDevice> MmioTransport<D> {
             self.check_config_change();
             return Ok(());
         }
-        let value = match <[u8; 4]>::try_from(data) {
-            Ok(b) if offset.is_multiple_of(4) => u32::from_le_bytes(b),
+        let value = match <[u8; REGISTER_BYTES]>::try_from(data) {
+            Ok(b) if offset.is_multiple_of(REGISTER_BYTES as u64) => u32::from_le_bytes(b),
             _ => {
                 return Err(MmioError::Width {
                     offset,
@@ -299,13 +305,13 @@ impl<D: VirtioDevice> MmioTransport<D> {
                     return Err(MmioError::FeaturesAfterFeaturesOk);
                 }
                 match self.driver_features_sel {
-                    0 => {
+                    FEATURES_SEL_LOW => {
                         self.driver_features =
-                            (self.driver_features & !0xffff_ffff) | u64::from(value)
+                            (self.driver_features & !LOW_WORD_MASK) | u64::from(value)
                     }
-                    1 => {
-                        self.driver_features =
-                            (self.driver_features & 0xffff_ffff) | (u64::from(value) << 32)
+                    FEATURES_SEL_HIGH => {
+                        self.driver_features = (self.driver_features & LOW_WORD_MASK)
+                            | (u64::from(value) << HIGH_WORD_SHIFT)
                     }
                     // Bits above 63 are never offered: accepting any of them
                     // makes the feature set invalid at FEATURES_OK.
@@ -458,12 +464,12 @@ impl<D: VirtioDevice> MmioTransport<D> {
         }
         // §2.9: vqn in bits 0..16, then next_idx (split) or next_off and
         // next_wrap (packed).
-        let index = value & 0xffff;
+        let index = value & NOTIFY_QUEUE_MASK;
         let hint = self
             .queues
             .get(index as usize)
             .and_then(|q| q.active.as_ref())
-            .map(|a| a.queue.hint_from_data((value >> 16) as u16));
+            .map(|a| a.queue.hint_from_data((value >> NOTIFY_NEXT_SHIFT) as u16));
         match hint {
             Some(Ok(h)) => self.run_queue(memory, index, Some(h)),
             Some(Err(_)) => Err(MmioError::InvalidNotification { value }),
@@ -550,8 +556,8 @@ impl<D: VirtioDevice> MmioTransport<D> {
 }
 
 fn set_low(field: &mut u64, value: u32) {
-    *field = (*field & !0xffff_ffff) | u64::from(value);
+    *field = (*field & !LOW_WORD_MASK) | u64::from(value);
 }
 fn set_high(field: &mut u64, value: u32) {
-    *field = (*field & 0xffff_ffff) | (u64::from(value) << 32);
+    *field = (*field & LOW_WORD_MASK) | (u64::from(value) << HIGH_WORD_SHIFT);
 }

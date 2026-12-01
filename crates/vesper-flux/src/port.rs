@@ -5,7 +5,19 @@
 //! A set's cells are lent in place; each kernel returns the new set's cells.
 
 use crate::zset::ZSet;
-use crate::{Budget, Error, Limits};
+use crate::{Budget, CELL_BYTES, DIGEST_BYTES, Error, Limits};
+
+/// Words per CDC binding passed to the record loop: schema, input, unit
+/// weights flag and input width.
+const CDC_BINDING_WORDS: usize = 4;
+/// The record loop's stats words: the record count and the largest event
+/// time.
+const CDC_STATS: usize = 2;
+const CDC_STAT_RECORDS: usize = 0;
+const CDC_STAT_MAX_TS: usize = 1;
+/// A log payload's epoch number and each input's row count, in bytes.
+const LOG_EPOCH_BYTES: usize = size_of::<u64>();
+const LOG_COUNT_BYTES: usize = size_of::<u32>();
 
 // Generated and committed, but kept outside src/ so formatters, which
 // check every file under src/, never reflow it (see the porting recipe).
@@ -146,7 +158,7 @@ pub(crate) fn map(
     limits: Limits,
     budget: &mut Budget,
 ) -> Result<ZSet, Error> {
-    let nf = fields.len() / 2;
+    let nf = fields.len() / crate::circuit::FIELD_WORDS;
     let out = charged(budget, |b| {
         binding::zs_map(
             w(a.width),
@@ -212,7 +224,7 @@ impl Acc {
             &mut self.0,
             w(input),
             row,
-            (weight >> 64) as i64,
+            (weight >> u64::BITS) as i64,
             weight as u64,
         )
         .map_err(zset_error)
@@ -238,7 +250,7 @@ pub(crate) fn cdc_ingest(
         .iter()
         .map(|b| u64::from(b.partition_id))
         .collect();
-    let mut binds = Vec::with_capacity(4 * policy.bindings.len());
+    let mut binds = Vec::with_capacity(CDC_BINDING_WORDS * policy.bindings.len());
     for b in &policy.bindings {
         binds.extend([
             u64::from(b.schema_id),
@@ -248,7 +260,7 @@ pub(crate) fn cdc_ingest(
         ]);
     }
     let mut left = w(budget.remaining);
-    let mut stats = Vec::with_capacity(2);
+    let mut stats = Vec::with_capacity(CDC_STATS);
     let out = binding::cdc_ingest(
         &mut acc.acc.0,
         bytes,
@@ -273,7 +285,7 @@ pub(crate) fn cdc_ingest(
         CdcErr::Offset => Error::Cdc("source offset"),
         CdcErr::TruncatedRow => Error::Cdc("truncated row"),
     })?;
-    Ok((stats[0] as usize, stats[1]))
+    Ok((stats[CDC_STAT_RECORDS] as usize, stats[CDC_STAT_MAX_TS]))
 }
 
 fn log_error(e: LogErr) -> Error {
@@ -313,7 +325,7 @@ pub(crate) fn log_frame(
     // rows overflow or exceed the limit (before its cells), or after the
     // first input that takes the payload over the byte limit. Inputs past
     // that point, and the input of another width, are only counted as 0.
-    let (mut rows, mut bytes) = (0usize, 8usize);
+    let (mut rows, mut bytes) = (0usize, LOG_EPOCH_BYTES);
     for d in &deltas[..schema_at] {
         counts.push(w(d.len()));
         match rows.checked_add(d.len()) {
@@ -321,7 +333,7 @@ pub(crate) fn log_frame(
             _ => break,
         }
         cells.extend_from_slice(&d.cells);
-        bytes = bytes.saturating_add(4 + d.cells.len().saturating_mul(8));
+        bytes = bytes.saturating_add(LOG_COUNT_BYTES + d.cells.len().saturating_mul(CELL_BYTES));
         if bytes > limits.max_frame_bytes {
             break;
         }
@@ -408,7 +420,7 @@ fn with_budget<T>(
 
 /// The execution identity digest of a circuit's flattened words, charging
 /// one unit of work per word.
-pub(crate) fn cp_identity(words: &[u64], budget: &mut Budget) -> Result<[u8; 32], Error> {
+pub(crate) fn cp_identity(words: &[u64], budget: &mut Budget) -> Result<[u8; DIGEST_BYTES], Error> {
     let d = with_budget(budget, |left| binding::cp_identity(words, left))?;
     d.try_into().map_err(|_| Error::Checkpoint("identity"))
 }
@@ -417,7 +429,7 @@ pub(crate) fn cp_identity(words: &[u64], budget: &mut Budget) -> Result<[u8; 32]
 /// `source` is empty for no source, else the batch byte limit, the record
 /// limit, the binding count and six words per binding.
 pub(crate) fn cp_image(
-    id: &[u8; 32],
+    id: &[u8; DIGEST_BYTES],
     ticks: u64,
     source: &[u64],
     sets: &[ZSet],
@@ -445,7 +457,7 @@ pub(crate) fn cp_check(image: &[u8]) -> Result<(), Error> {
 /// count and six words per binding.
 pub(crate) fn cp_head(
     body: &[u8],
-    expected: &[u8; 32],
+    expected: &[u8; DIGEST_BYTES],
     max_sources: usize,
     budget: &mut Budget,
 ) -> Result<Vec<u64>, Error> {
@@ -493,7 +505,7 @@ pub(crate) fn cp_sets(
 
 /// One durable spine batch blob of `set` (see `vesper/src/spine.ves`).
 pub(crate) fn dur_batch(
-    fingerprint: &[u8; 32],
+    fingerprint: &[u8; DIGEST_BYTES],
     node: usize,
     lo: u64,
     hi: u64,
@@ -517,7 +529,7 @@ pub(crate) fn dur_batch(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn dur_batch_read(
     blob: &[u8],
-    fingerprint: &[u8; 32],
+    fingerprint: &[u8; DIGEST_BYTES],
     node: usize,
     width: usize,
     lo: u64,
@@ -536,7 +548,7 @@ pub(crate) fn dur_batch_read(
 /// `parent` is empty or the parent manifest's digest words.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn dur_manifest(
-    fingerprint: &[u8; 32],
+    fingerprint: &[u8; DIGEST_BYTES],
     ticks: u64,
     source: &[u64],
     sets: &[ZSet],
@@ -565,7 +577,7 @@ pub(crate) fn dur_manifest(
 /// A manifest's head through its source (as [`cp_head`]).
 pub(crate) fn dur_head(
     body: &[u8],
-    expected: &[u8; 32],
+    expected: &[u8; DIGEST_BYTES],
     max_sources: usize,
     budget: &mut Budget,
 ) -> Result<Vec<u64>, Error> {

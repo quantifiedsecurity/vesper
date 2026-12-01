@@ -15,6 +15,10 @@
 use crate::hw_rng;
 
 const CONTEXT: &str = "vesper.aether.clone-entropy/1";
+/// Bytes of [`CloneEntropy`] (one BLAKE3 output).
+pub const CLONE_ENTROPY_BYTES: usize = blake3::OUT_LEN;
+/// Bytes read from each source: four hardware words, or the OS generator.
+const SOURCE_BYTES: usize = 32;
 
 /// Which sources contributed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -35,7 +39,7 @@ pub enum EntropyError {
 
 /// 32 bytes of clone entropy. Not `Clone` (use once) and never printed.
 pub struct CloneEntropy {
-    bytes: [u8; 32],
+    bytes: [u8; CLONE_ENTROPY_BYTES],
     sources: EntropySources,
 }
 impl std::fmt::Debug for CloneEntropy {
@@ -47,16 +51,16 @@ impl std::fmt::Debug for CloneEntropy {
 }
 impl Drop for CloneEntropy {
     fn drop(&mut self) {
-        self.bytes = [0; 32];
+        self.bytes = [0; CLONE_ENTROPY_BYTES];
         std::hint::black_box(&self.bytes);
     }
 }
 
-fn os_entropy() -> Option<[u8; 32]> {
+fn os_entropy() -> Option<[u8; SOURCE_BYTES]> {
     #[cfg(unix)]
     {
         use std::io::Read;
-        let mut b = [0u8; 32];
+        let mut b = [0u8; SOURCE_BYTES];
         let mut f = std::fs::File::open("/dev/urandom").ok()?;
         f.read_exact(&mut b).ok()?;
         Some(b)
@@ -71,10 +75,10 @@ impl CloneEntropy {
     /// Gathers 4 hardware words and 32 OS bytes and mixes them. Fails only if
     /// both sources are unavailable.
     pub fn gather() -> Result<Self, EntropyError> {
-        let mut hw = [0u8; 32];
+        let mut hw = [0u8; SOURCE_BYTES];
         let mut have_hw = hw_rng::instruction().is_some();
         if have_hw {
-            for chunk in hw.as_chunks_mut::<8>().0 {
+            for chunk in hw.as_chunks_mut::<{ size_of::<u64>() }>().0 {
                 match hw_rng::word() {
                     Some(w) => chunk.copy_from_slice(&w.to_le_bytes()),
                     None => {
@@ -97,7 +101,7 @@ impl CloneEntropy {
         if let Some(os) = os {
             h.update(&os);
         }
-        hw = [0; 32];
+        hw = [0; SOURCE_BYTES];
         std::hint::black_box(&hw);
         Ok(Self {
             bytes: *h.finalize().as_bytes(),
@@ -109,7 +113,7 @@ impl CloneEntropy {
         })
     }
     /// Fixed bytes, for deterministic tests. Marked `supplied` in the sources.
-    pub fn supplied(bytes: [u8; 32]) -> Self {
+    pub fn supplied(bytes: [u8; CLONE_ENTROPY_BYTES]) -> Self {
         Self {
             bytes,
             sources: EntropySources {
@@ -122,7 +126,7 @@ impl CloneEntropy {
     pub fn sources(&self) -> EntropySources {
         self.sources
     }
-    pub(crate) fn bytes(&self) -> &[u8; 32] {
+    pub(crate) fn bytes(&self) -> &[u8; CLONE_ENTROPY_BYTES] {
         &self.bytes
     }
 }

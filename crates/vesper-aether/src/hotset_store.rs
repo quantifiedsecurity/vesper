@@ -21,7 +21,7 @@
 //! and every hot set is fully validated against its slot's page count.
 #![forbid(unsafe_code)]
 
-use crate::hotset::{HotSet, HotSetError, MAX_HOT_PAGES};
+use crate::hotset::{HEADER_BYTES, HotSet, HotSetError, INDEX_BYTES, MAX_HOT_PAGES};
 use crate::{Limits, PageMapping, Permission, SlotSnapshot, SnapshotMap};
 use std::collections::BTreeMap;
 use vesper_loom_cas::{CasError, Domain, ObjectId, ObjectKind, Store, Tree, TreeError, blob_id};
@@ -31,7 +31,14 @@ const MANIFEST_MAGIC: &[u8; 4] = b"AMF1";
 pub const MANIFEST_ENTRY: &str = "manifest";
 const HOTSET_PREFIX: &str = "hotset-";
 /// Largest encoded hot set accepted (16-byte header, 4 bytes per page).
-const MAX_HOTSET_BYTES: u64 = 16 + 4 * MAX_HOT_PAGES as u64;
+const MAX_HOTSET_BYTES: u64 = (HEADER_BYTES + INDEX_BYTES * MAX_HOT_PAGES) as u64;
+/// Manifest tags of a slot's permission.
+const PERMISSION_PRIVATE: u8 = 0;
+const PERMISSION_READ_ONLY_CAS: u8 = 1;
+/// Manifest tags of a page mapping.
+const PAGE_ZERO: u8 = 0;
+const PAGE_READ_ONLY_CAS: u8 = 1;
+const PAGE_PRIVATE_COW: u8 = 2;
 
 #[derive(Debug)]
 pub enum HotSetStoreError {
@@ -100,13 +107,13 @@ pub fn snapshot_manifest(slots: &[SlotSnapshot]) -> Result<Vec<u8>, HotSetStoreE
         out.extend_from_slice(&s.slot.guest_start.to_le_bytes());
         out.extend_from_slice(&s.slot.byte_len.to_le_bytes());
         match s.slot.permission {
-            Permission::Private => out.push(0),
+            Permission::Private => out.push(PERMISSION_PRIVATE),
             Permission::ReadOnlyCas {
                 object,
                 object_len,
                 offset,
             } => {
-                out.push(1);
+                out.push(PERMISSION_READ_ONLY_CAS);
                 put_object(&mut out, &object);
                 out.extend_from_slice(&object_len.to_le_bytes());
                 out.extend_from_slice(&offset.to_le_bytes());
@@ -115,9 +122,9 @@ pub fn snapshot_manifest(slots: &[SlotSnapshot]) -> Result<Vec<u8>, HotSetStoreE
         out.extend_from_slice(&(s.pages.len() as u32).to_le_bytes());
         for p in &s.pages {
             let (tag, page) = match p {
-                PageMapping::Zero => (0, None),
-                PageMapping::ReadOnlyCas(c) => (1, Some(c)),
-                PageMapping::PrivateCow(c) => (2, Some(c)),
+                PageMapping::Zero => (PAGE_ZERO, None),
+                PageMapping::ReadOnlyCas(c) => (PAGE_READ_ONLY_CAS, Some(c)),
+                PageMapping::PrivateCow(c) => (PAGE_PRIVATE_COW, Some(c)),
             };
             out.push(tag);
             if let Some(c) = page {

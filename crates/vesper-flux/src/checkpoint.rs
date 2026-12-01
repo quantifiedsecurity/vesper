@@ -5,10 +5,12 @@
 //! (`vesper/src/image.ves`, through `crate::port`); this module flattens the
 //! circuit and policy into words for it and rebuilds them from its words.
 use super::{
-    Circuit, DOp, Executor, Field, Op, Predicate, apply,
-    cdc::{CdcPolicy, SourceBinding, SourceState, WeightPolicy},
+    Circuit, DOp, Executor, FIELD_COLUMN, FIELD_CONSTANT, Field, Op, PREDICATE_AT_LEAST,
+    PREDICATE_EQUAL, Predicate, TAG_EXCHANGE, TAG_FILTER, TAG_INPUT, TAG_JOIN, TAG_MAP, TAG_UNION,
+    apply,
+    cdc::{CdcPolicy, MAX_BINDINGS, SourceBinding, SourceState, WeightPolicy},
 };
-use crate::{Budget, Error, Limits, ZSet, port};
+use crate::{Budget, DIGEST_BYTES, Error, Limits, ZSet, port};
 
 #[cfg(test)]
 #[path = "checkpoint_differential.rs"]
@@ -18,6 +20,49 @@ pub(super) mod durable;
 #[cfg(test)]
 #[path = "checkpoint_reference.rs"]
 mod reference;
+
+/// Hard caps of [`CheckpointLimits`]: the image's smallest and largest byte
+/// limit, rows, cells, nodes, node width and charged work. Sources share
+/// the CDC policy's binding cap.
+const MIN_IMAGE_BYTES: usize = 64;
+const MAX_IMAGE_BYTES: usize = 64 * 1024 * 1024;
+const MAX_TOTAL_ROWS: usize = 1_000_000;
+const MAX_TOTAL_CELLS: usize = 4_000_000;
+const MAX_NODES: usize = 65536;
+const MAX_NODE_WIDTH: usize = 1024;
+const MAX_WORK: usize = 16_000_000;
+
+/// The identity digest's differentiated-node tags.
+const DIGEST_DELTA: u64 = 0;
+const DIGEST_PREVIOUS: u64 = 1;
+const DIGEST_APPLY: u64 = 2;
+const DIGEST_SUM3: u64 = 3;
+/// The source tag of the identity digest and of the codec's head: no source
+/// or a bound CDC policy.
+const SOURCE_NONE: u64 = 0;
+const SOURCE_BOUND: u64 = 1;
+/// A binding's weight policy as a word.
+const WEIGHT_UNIT: u64 = 0;
+const WEIGHT_NON_ZERO: u64 = 1;
+
+/// The codec's head words (`port::cp_head`, `port::dur_head`): the cursor
+/// after the head, the ticks, the source tag, then for a bound source the
+/// two policy limits, the binding count and `BINDING_WORDS` per binding.
+const HEAD_CURSOR: usize = 0;
+const HEAD_TICKS: usize = 1;
+const HEAD_SOURCE: usize = 2;
+const HEAD_MAX_BATCH_BYTES: usize = 3;
+const HEAD_MAX_RECORDS: usize = 4;
+const HEAD_BINDINGS: usize = 6;
+/// A binding's words: partition, schema, input, first LSN, weight policy
+/// and next LSN.
+const BINDING_WORDS: usize = 6;
+const BINDING_PARTITION: usize = 0;
+const BINDING_SCHEMA: usize = 1;
+const BINDING_INPUT: usize = 2;
+const BINDING_FIRST_LSN: usize = 3;
+const BINDING_WEIGHTS: usize = 4;
+const BINDING_NEXT: usize = 5;
 
 /// Image/parse/validation ceilings. Hard caps: 64MiB image, 1M rows, 4M cells,
 /// 65,536 graph/program nodes, 1024 columns/sources, 16M charged structural operations.
@@ -44,14 +89,14 @@ impl Default for CheckpointLimits {
 }
 impl CheckpointLimits {
     pub(crate) fn validate(self) -> Result<(), Error> {
-        if self.max_bytes < 64
-            || self.max_bytes > 64 * 1024 * 1024
-            || self.max_total_rows > 1_000_000
-            || self.max_total_cells > 4_000_000
+        if self.max_bytes < MIN_IMAGE_BYTES
+            || self.max_bytes > MAX_IMAGE_BYTES
+            || self.max_total_rows > MAX_TOTAL_ROWS
+            || self.max_total_cells > MAX_TOTAL_CELLS
             || self.max_nodes == 0
-            || self.max_nodes > 65536
-            || self.max_sources > 1024
-            || self.max_work > 16_000_000
+            || self.max_nodes > MAX_NODES
+            || self.max_sources > MAX_BINDINGS
+            || self.max_work > MAX_WORK
         {
             return Err(Error::Limit("checkpoint configuration"));
         }
@@ -74,32 +119,32 @@ impl Words {
     fn op(&mut self, op: &Op) {
         let w = &mut self.0;
         match op {
-            Op::Input(a) => w.extend([0, *a as u64]),
+            Op::Input(a) => w.extend([TAG_INPUT, *a as u64]),
             Op::Filter(a, p) => {
-                w.extend([1, *a as u64]);
+                w.extend([TAG_FILTER, *a as u64]);
                 match p {
                     Predicate::Equal { column, value } => {
-                        w.extend([0, *column as u64, *value as u64]);
+                        w.extend([PREDICATE_EQUAL, *column as u64, *value as u64]);
                     }
                     Predicate::AtLeast { column, value } => {
-                        w.extend([1, *column as u64, *value as u64]);
+                        w.extend([PREDICATE_AT_LEAST, *column as u64, *value as u64]);
                     }
                 }
             }
             Op::Map(a, fields) => {
-                w.extend([2, *a as u64, fields.len() as u64]);
+                w.extend([TAG_MAP, *a as u64, fields.len() as u64]);
                 for f in fields {
                     match f {
-                        Field::Column(c) => w.extend([0, *c as u64]),
-                        Field::Constant(v) => w.extend([1, *v as u64]),
+                        Field::Column(c) => w.extend([FIELD_COLUMN, *c as u64]),
+                        Field::Constant(v) => w.extend([FIELD_CONSTANT, *v as u64]),
                     }
                 }
             }
-            Op::Union(a, b) => w.extend([3, *a as u64, *b as u64]),
+            Op::Union(a, b) => w.extend([TAG_UNION, *a as u64, *b as u64]),
             Op::Join { a, b, ka, kb } => {
-                w.extend([4, *a as u64, *b as u64, *ka as u64, *kb as u64]);
+                w.extend([TAG_JOIN, *a as u64, *b as u64, *ka as u64, *kb as u64]);
             }
-            Op::Exchange { a, key } => w.extend([5, *a as u64, *key as u64]),
+            Op::Exchange { a, key } => w.extend([TAG_EXCHANGE, *a as u64, *key as u64]),
         }
     }
 }
@@ -108,10 +153,10 @@ pub(crate) fn identity(
     source: Option<&SourceState>,
     limits: CheckpointLimits,
     budget: &mut Budget,
-) -> Result<[u8; 32], Error> {
+) -> Result<[u8; DIGEST_BYTES], Error> {
     if c.nodes.len() > limits.max_nodes
         || c.diff.len() > limits.max_nodes
-        || c.nodes.iter().any(|n| n.width > 1024)
+        || c.nodes.iter().any(|n| n.width > MAX_NODE_WIDTH)
         || source.is_some_and(|s| s.policy.bindings.len() > limits.max_sources)
     {
         return Err(Error::Limit("checkpoint graph"));
@@ -144,13 +189,13 @@ pub(crate) fn identity(
     for n in &c.diff {
         h.usize(n.depth);
         match &n.op {
-            DOp::Delta(a) => h.0.extend([0, *a as u64]),
-            DOp::Previous(a) => h.0.extend([1, *a as u64]),
+            DOp::Delta(a) => h.0.extend([DIGEST_DELTA, *a as u64]),
+            DOp::Previous(a) => h.0.extend([DIGEST_PREVIOUS, *a as u64]),
             DOp::Apply(op) => {
-                h.0.push(2);
+                h.0.push(DIGEST_APPLY);
                 h.op(op);
             }
-            DOp::Sum3(a, b, c) => h.0.extend([3, *a as u64, *b as u64, *c as u64]),
+            DOp::Sum3(a, b, c) => h.0.extend([DIGEST_SUM3, *a as u64, *b as u64, *c as u64]),
         }
     }
     h.usize(c.delta.len());
@@ -158,9 +203,9 @@ pub(crate) fn identity(
         h.usize(*d);
     }
     match source {
-        None => h.0.push(0),
+        None => h.0.push(SOURCE_NONE),
         Some(s) => {
-            h.0.push(1);
+            h.0.push(SOURCE_BOUND);
             h.usize(s.policy.max_batch_bytes);
             h.usize(s.policy.max_records);
             h.usize(s.policy.bindings.len());
@@ -179,8 +224,8 @@ pub(crate) fn identity(
 }
 fn weight_tag(w: WeightPolicy) -> u64 {
     match w {
-        WeightPolicy::Unit => 0,
-        WeightPolicy::NonZero => 1,
+        WeightPolicy::Unit => WEIGHT_UNIT,
+        WeightPolicy::NonZero => WEIGHT_NON_ZERO,
     }
 }
 pub(crate) fn count_rows(prior: &[ZSet], limits: CheckpointLimits) -> Result<(), Error> {
@@ -256,7 +301,7 @@ pub(crate) fn validate_state(
     Ok(())
 }
 /// The source as the image codec's words: empty for none, else the two
-/// policy limits, the binding count and six words per binding.
+/// policy limits, the binding count and `BINDING_WORDS` per binding.
 fn source_words(source: Option<&SourceState>) -> Vec<u64> {
     let Some(s) = source else {
         return Vec::new();
@@ -281,29 +326,30 @@ fn source_words(source: Option<&SourceState>) -> Vec<u64> {
 /// The source a checked image holds (from the codec's head words), checked
 /// against the circuit as `CdcPolicy::validate` does.
 fn read_source(head: &[u64], circuit: &Circuit) -> Result<Option<SourceState>, Error> {
-    if head[2] == 0 {
+    if head[HEAD_SOURCE] == SOURCE_NONE {
         return Ok(None);
     }
     let mut bindings = Vec::new();
     let mut next = Vec::new();
-    for b in head[6..].as_chunks::<6>().0 {
+    for b in head[HEAD_BINDINGS..].as_chunks::<BINDING_WORDS>().0 {
         bindings.push(SourceBinding {
-            partition_id: b[0] as u32,
-            schema_id: b[1] as u16,
-            input: usize::try_from(b[2]).map_err(|_| Error::Overflow)?,
-            first_lsn: b[3],
-            weights: if b[4] == 0 {
+            partition_id: b[BINDING_PARTITION] as u32,
+            schema_id: b[BINDING_SCHEMA] as u16,
+            input: usize::try_from(b[BINDING_INPUT]).map_err(|_| Error::Overflow)?,
+            first_lsn: b[BINDING_FIRST_LSN],
+            weights: if b[BINDING_WEIGHTS] == WEIGHT_UNIT {
                 WeightPolicy::Unit
             } else {
                 WeightPolicy::NonZero
             },
         });
-        next.push(b[5]);
+        next.push(b[BINDING_NEXT]);
     }
     let policy = CdcPolicy {
         bindings,
-        max_batch_bytes: usize::try_from(head[3]).map_err(|_| Error::Overflow)?,
-        max_records: usize::try_from(head[4]).map_err(|_| Error::Overflow)?,
+        max_batch_bytes: usize::try_from(head[HEAD_MAX_BATCH_BYTES])
+            .map_err(|_| Error::Overflow)?,
+        max_records: usize::try_from(head[HEAD_MAX_RECORDS]).map_err(|_| Error::Overflow)?,
     };
     policy.validate(circuit)?;
     Ok(Some(SourceState { policy, next }))
@@ -350,11 +396,11 @@ impl Executor {
             return Err(Error::Limit("checkpoint bytes"));
         }
         port::cp_check(image)?;
-        let body = &image[..image.len() - 32];
+        let body = &image[..image.len() - DIGEST_BYTES];
         let mut budget = limits.budget(&self.circuit);
         let expected = identity(&self.circuit, self.source.as_ref(), limits, &mut budget)?;
         let head = port::cp_head(body, &expected, limits.max_sources, &mut budget)?;
-        let ticks = head[1];
+        let ticks = head[HEAD_TICKS];
         let source = read_source(&head, &self.circuit)?;
         if source.as_ref().map(|s| &s.policy) != self.source.as_ref().map(|s| &s.policy) {
             return Err(Error::Checkpoint("source policy"));
@@ -362,7 +408,7 @@ impl Executor {
         let widths: Vec<usize> = self.circuit.nodes.iter().map(|n| n.width).collect();
         let prior = port::cp_sets(
             body,
-            head[0],
+            head[HEAD_CURSOR],
             &widths,
             self.circuit.limits.max_rows,
             limits.max_nodes,

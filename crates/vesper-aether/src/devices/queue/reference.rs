@@ -4,7 +4,12 @@
 //! The Vesper walk is the only one the crate builds outside its tests.
 
 use super::*;
-use crate::virtio::{FLAG_INDIRECT, FLAG_NEXT};
+use crate::virtio::{DESC_ADDR_OFFSET, FLAG_INDIRECT, FLAG_NEXT};
+
+/// A split descriptor (`struct virtq_desc`) shares the address and length
+/// offsets with a packed one, then holds `flags` and `next`.
+const SPLIT_DESC_FLAGS_OFFSET: usize = 12;
+const SPLIT_DESC_NEXT_OFFSET: usize = 14;
 
 mod abba;
 mod differential;
@@ -89,18 +94,30 @@ struct RawDesc {
 }
 fn decode_split(b: &[u8]) -> RawDesc {
     RawDesc {
-        addr: u64::from_le_bytes(b[0..8].try_into().expect("8")),
-        len: u32::from_le_bytes(b[8..12].try_into().expect("4")),
-        flags: u16::from_le_bytes(b[12..14].try_into().expect("2")),
-        tail: u16::from_le_bytes(b[14..16].try_into().expect("2")),
+        addr: u64::from_le_bytes(b[DESC_ADDR_OFFSET..DESC_LEN_OFFSET].try_into().expect("8")),
+        len: u32::from_le_bytes(b[DESC_LEN_OFFSET..DESC_ID_OFFSET].try_into().expect("4")),
+        flags: u16::from_le_bytes(
+            b[SPLIT_DESC_FLAGS_OFFSET..SPLIT_DESC_NEXT_OFFSET]
+                .try_into()
+                .expect("2"),
+        ),
+        tail: u16::from_le_bytes(
+            b[SPLIT_DESC_NEXT_OFFSET..DESCRIPTOR_BYTES]
+                .try_into()
+                .expect("2"),
+        ),
     }
 }
 fn decode_packed(b: &[u8]) -> RawDesc {
     RawDesc {
-        addr: u64::from_le_bytes(b[0..8].try_into().expect("8")),
-        len: u32::from_le_bytes(b[8..12].try_into().expect("4")),
-        tail: u16::from_le_bytes(b[12..14].try_into().expect("2")),
-        flags: u16::from_le_bytes(b[14..16].try_into().expect("2")),
+        addr: u64::from_le_bytes(b[DESC_ADDR_OFFSET..DESC_LEN_OFFSET].try_into().expect("8")),
+        len: u32::from_le_bytes(b[DESC_LEN_OFFSET..DESC_ID_OFFSET].try_into().expect("4")),
+        tail: u16::from_le_bytes(b[DESC_ID_OFFSET..DESC_FLAGS_OFFSET].try_into().expect("2")),
+        flags: u16::from_le_bytes(
+            b[DESC_FLAGS_OFFSET..DESCRIPTOR_BYTES]
+                .try_into()
+                .expect("2"),
+        ),
     }
 }
 
@@ -128,7 +145,7 @@ impl VirtQueue {
                 .read_u16(gpa)
                 .map_err(|_| QueueError::UnauthorizedRange)
         };
-        let avail_idx = read16(self.layout.driver + 2)?;
+        let avail_idx = read16(self.layout.driver + SPLIT_IDX_OFFSET)?;
         let pending = avail_idx.wrapping_sub(self.last_avail);
         if pending > size {
             return Err(QueueError::AvailOverrun);
@@ -144,7 +161,8 @@ impl VirtQueue {
             return Ok(None);
         }
         let slot = u64::from(self.last_avail % size);
-        let head = read16(self.layout.driver + 4 + 2 * slot)?;
+        let head =
+            read16(self.layout.driver + SPLIT_RING_HEADER_BYTES + SPLIT_AVAIL_ENTRY_BYTES * slot)?;
         if head >= size {
             return Err(QueueError::InvalidBufferId);
         }
