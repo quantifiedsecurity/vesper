@@ -12,9 +12,9 @@ The revised introduction identifies the audience, prerequisites, and reading pat
 
 ## Owner review requested for generators and streaming
 
-Sections 2.2, 5.6, 7.3, 7.8, 8.6, 19.2, 21.2, and 39.1 incorporate the supplied streaming proposal. The implementation and review are tracked in [issue #5189](https://github.com/robot-head/vesper/issues/5189). Review suspension ownership, linear exhaustion and unwind, and the diagnostic assignment for out-of-context `yield`. The proposed `E0221` is already assigned to type alias errors.
+Sections 2.2, 5.6, 7.3, 7.8, 8.6, 19.2, 21.2, and 39.1 incorporate the supplied streaming proposal. Owner review is requested for suspension ownership, linear exhaustion and unwind, and the assignment of `E0222` to out-of-context `yield`. The compiler uses `E0221` for type alias errors. [Issue #5189](https://github.com/robot-head/vesper/issues/5189)
 
-The Rust front end supports borrowed and owned stream loops, and makes the streaming traits and `Emit` available on demand. Explicit imports from `@vesper-std/stream` share these declarations when the package is loaded. Generator syntax, synthesized state machines, linear exhaustion witnesses, and self-hosted and tooling parity remain open.
+The Rust front end supports borrowed and owned stream loops, and makes the streaming traits and `Emit` available on demand. Explicit imports from `@vesper-std/stream` share these declarations when the package is loaded. Named straight-line generators can preserve typed copy locals across suspensions. For this subset, owned iteration and `drain` consume a linear frame upon exhaustion. A Lean test checks extraction of resumption state and live copy slots for the straight-line subset. Structured suspension, owned non-copy captures, stream conformance synthesis, and self-hosted and tooling parity remain open.
 
 ## Corrected in the manuscript
 

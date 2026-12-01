@@ -78,7 +78,7 @@ impl Parser<'_> {
         let span = start..self.end();
         match &mut self.generator_suspensions {
             None => self.diagnostic(Diagnostic::new(
-                "E0221",
+                "E0222",
                 "`yield` is only allowed in a generator body outside closures and handlers",
                 span.clone(),
             )),
@@ -136,10 +136,18 @@ impl Parser<'_> {
             constructor.body = Some(body);
             return constructor;
         }
-        if mode == Mode::Linear || !constructor.generics.is_empty() {
+        if !constructor.generics.is_empty() {
             self.diagnostic(Diagnostic::new(
                 "E0002",
-                "linear and generic generator lowering is not supported yet",
+                "generic generator lowering is not supported yet",
+                span,
+            ));
+            return constructor;
+        }
+        if mode == Mode::Linear && !is_copy_scalar_or_tuple(&constructor.result) {
+            self.diagnostic(Diagnostic::new(
+                "E0002",
+                "this linear generator requires typed exhaustion lowering for its yielded item",
                 span,
             ));
             return constructor;
@@ -153,7 +161,7 @@ impl Parser<'_> {
                 ));
                 return constructor;
             }
-            if !copy_parameter(&param.ty) || !param.projections.is_empty() {
+            if !is_copy_scalar_or_tuple(&param.ty) || !param.projections.is_empty() {
                 self.diagnostic(Diagnostic::new(
                     "E0002",
                     "this generator parameter requires owned capture lowering",
@@ -181,8 +189,8 @@ impl Parser<'_> {
         let item_type = constructor.result.clone();
         let state_name = format!("Gen${}", constructor.name);
         let state_type = Type::named(&state_name);
-        let (adt, mut initial) = state(&state_name, &constructor.params, &slots, &span);
-        let mut next = next_method(
+        let (adt, mut initial) = state(&state_name, mode, &constructor.params, &slots, &span);
+        let next = next_method(
             state_type.clone(),
             &constructor.params,
             item_type,
@@ -191,6 +199,15 @@ impl Parser<'_> {
             &slots,
             &span,
         );
+        let mut methods = vec![next];
+        if mode == Mode::Linear {
+            methods.push(drain_method(
+                state_type.clone(),
+                methods[0].effects.clone(),
+                &span,
+            ));
+            methods.push(exhaust_method(&adt, state_type.clone(), &span));
+        }
         // Checked types, calls and moves use expression spans as keys. Keep
         // user expression locations and give each generated expression its
         // own key, anchored to this declaration after package assembly.
@@ -202,14 +219,16 @@ impl Parser<'_> {
             }
         };
         super::walk_exprs(&mut initial, &mut mark);
-        super::function_exprs(&mut next, &mut mark);
+        for method in &mut methods {
+            super::function_exprs(method, &mut mark);
+        }
         constructor.result = state_type.clone();
         constructor.body = Some(initial);
         self.extra_items.push(Item::Adt(adt));
         self.extra_items.push(Item::Impl {
             ty: state_type,
             generics: vec![],
-            methods: vec![next],
+            methods,
         });
         constructor
     }
@@ -232,10 +251,10 @@ fn is_view(ty: &Type) -> bool {
     }
 }
 
-fn copy_parameter(ty: &Type) -> bool {
+fn is_copy_scalar_or_tuple(ty: &Type) -> bool {
     match ty {
         Type::Named(name, args) => args.is_empty() && vesper_core::numeric::is_scalar_name(name),
-        Type::Tuple(types) => types.iter().all(copy_parameter),
+        Type::Tuple(types) => types.iter().all(is_copy_scalar_or_tuple),
         _ => false,
     }
 }
@@ -360,7 +379,7 @@ fn plan_slots(steps: &mut [Step]) -> Result<Vec<Slot>, Diagnostic> {
             let Some(local) = active.get_mut(&name) else {
                 continue;
             };
-            if !local.simple || !copy_parameter(&local.ty) {
+            if !local.simple || !is_copy_scalar_or_tuple(&local.ty) {
                 return Err(Diagnostic::new(
                     if is_view(&local.ty) { "E0320" } else { "E0002" },
                     "a local live across `yield` currently needs a scalar or tuple type annotation and a simple binding",
@@ -444,7 +463,13 @@ fn some(value: Expr, ty: Type, span: &Span) -> Expr {
     )
 }
 
-fn state(state_name: &str, params: &[Param], slots: &[Slot], span: &Span) -> (Adt, Expr) {
+fn state(
+    state_name: &str,
+    mode: Mode,
+    params: &[Param],
+    slots: &[Slot],
+    span: &Span,
+) -> (Adt, Expr) {
     let mut fields = vec![Field {
         name: STATE.into(),
         ty: Type::named("i64"),
@@ -473,7 +498,7 @@ fn state(state_name: &str, params: &[Param], slots: &[Slot], span: &Span) -> (Ad
     (
         Adt {
             name: state_name.into(),
-            mode: Mode::Affine,
+            mode,
             generics: vec![],
             variants: vec![Variant {
                 name: state_name.into(),
@@ -654,4 +679,88 @@ fn assign_field(target: &str, value: Expr, span: &Span) -> Statement {
         ExprKind::Assign("=".into(), Box::new(field(target, span)), Box::new(value)),
         span,
     ))
+}
+
+fn consuming_method(
+    name: &str,
+    state_type: Type,
+    effects: Effects,
+    body: Expr,
+    span: &Span,
+) -> Function {
+    Function {
+        name: name.into(),
+        fip: false,
+        generics: vec![],
+        params: vec![Param {
+            name: RECEIVER.into(),
+            pass: Pass::Sink,
+            projections: vec![],
+            projection_passes: vec![],
+            ty: state_type,
+            span: span.clone(),
+        }],
+        result: Type::unit(),
+        effects,
+        body: Some(body),
+        span: span.clone(),
+    }
+}
+
+fn drain_method(state_type: Type, effects: Effects, span: &Span) -> Function {
+    // Use the same exhaustion path as an ordinary owned stream loop.
+    let wildcard = Pattern {
+        kind: PatternKind::Wild,
+        span: span.clone(),
+        integer_kind: None,
+        float_kind: None,
+    };
+    let body = expr(
+        ExprKind::For {
+            pat: wildcard,
+            iter: Box::new(name(RECEIVER, span)),
+            body: Box::new(expr(ExprKind::Tuple(vec![]), span)),
+        },
+        span,
+    );
+    consuming_method("drain", state_type, effects, body, span)
+}
+
+fn exhaust_method(adt: &Adt, state_type: Type, span: &Span) -> Function {
+    // Only the checked exhaustion path can call this unspellable method.
+    // Destructuring consumes the linear frame and checks each field's mode.
+    let pattern = |kind| Pattern {
+        kind,
+        span: span.clone(),
+        integer_kind: None,
+        float_kind: None,
+    };
+    let fields = adt.variants[0]
+        .fields
+        .iter()
+        .map(|field| (field.name.clone(), pattern(PatternKind::Wild)))
+        .collect();
+    let body = expr(
+        ExprKind::Block {
+            statements: vec![Statement::Let {
+                pat: pattern(PatternKind::Constructor {
+                    name: adt.name.clone(),
+                    fields,
+                    named: true,
+                }),
+                ty: state_type.clone(),
+                value: name(RECEIVER, span),
+                mutable: false,
+            }],
+            tail: None,
+        },
+        span,
+    );
+    consuming_method(
+        GENERATOR_EXHAUST_METHOD,
+        state_type,
+        Effects::default(),
+        body,
+        span,
+    )
 }

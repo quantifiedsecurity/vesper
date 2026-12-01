@@ -56,8 +56,20 @@ pub(super) enum Plan {
     /// read with `try_get` on the view; `interval` when its bounds are
     /// evaluated once into hidden bindings.
     View { interval: bool, lend: bool },
-    /// Drive an owned, discardable stream, optionally via a consuming conversion.
-    Stream { convert: bool },
+    /// Drive an owned stream, optionally via a consuming conversion.
+    Stream(StreamPlan),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct StreamPlan {
+    convert: bool,
+    exhaust: bool,
+}
+
+impl Plan {
+    pub(super) fn requires_exhaustion(&self) -> bool {
+        matches!(self, Self::Stream(StreamPlan { exhaust: true, .. }))
+    }
 }
 
 /// The place a view expression borrows, and its interval bounds.
@@ -108,16 +120,16 @@ impl Checker<'_> {
         Some(substitute(&function.result, &vars))
     }
 
-    fn stream_plan(&self, ty: &Type, span: &Span) -> Option<(Type, Type, Plan)> {
+    fn stream_plan(&self, ty: &Type, span: &Span) -> Option<(Type, Type, bool)> {
         let next = |source| match self.stream_method_result(NEXT, source, Pass::Inout, span)? {
             Type::Named(name, mut args) if name == "Option" && args.len() == 1 => args.pop(),
             _ => None,
         };
         if let Some(item) = next(ty) {
-            return Some((item, ty.clone(), Plan::Stream { convert: false }));
+            return Some((item, ty.clone(), false));
         }
         let source = self.stream_method_result(INTO_STREAM, ty, Pass::Sink, span)?;
-        Some((next(&source)?, source, Plan::Stream { convert: true }))
+        Some((next(&source)?, source, true))
     }
 
     /// Types a non-range iterable and records the appropriate loop rewrite.
@@ -202,8 +214,16 @@ impl Checker<'_> {
                 return Some((t.clone(), plan));
             }
             (t.clone(), plan)
-        } else if let Some((item, source, plan)) = self.stream_plan(&ty, &iter.span) {
-            if self.mode(&source) == Mode::Linear {
+        } else if let Some((item, source, convert)) = self.stream_plan(&ty, &iter.span) {
+            let exhaust = self.mode(&source) == Mode::Linear;
+            if exhaust
+                && self.stream_method_result(
+                    GENERATOR_EXHAUST_METHOD,
+                    &source,
+                    Pass::Sink,
+                    &iter.span,
+                ) != Some(Type::unit())
+            {
                 self.error(
                     "E0302",
                     "an owned linear stream needs an exhaustion witness; iterate it with 'inout'",
@@ -211,7 +231,7 @@ impl Checker<'_> {
                 );
                 return None;
             }
-            return Some((item, plan));
+            return Some((item, Plan::Stream(StreamPlan { convert, exhaust })));
         } else {
             if !super::unresolved(&ty) {
                 self.error(
@@ -363,14 +383,14 @@ impl Rewriter<'_> {
         pat: Pattern,
         iter: Expr,
         body: Expr,
-        convert: bool,
+        plan: StreamPlan,
         loop_start: usize,
     ) -> ExprKind {
         let source = seq_name(k);
         // Attribute the calls to the loop header, within its lexical model
         // scope and outside the iterable expression or its sugar capture.
         let conversion_end = iter.span.start;
-        let value = if convert {
+        let value = if plan.convert {
             let receiver = self.node(ExprKind::Unary(
                 Pass::Sink.receiver_marker().into(),
                 Box::new(iter),
@@ -392,10 +412,10 @@ impl Rewriter<'_> {
             value,
             mutable: true,
         };
-        let source = self.name(&source);
+        let source_place = self.name(&source);
         let receiver = self.node(ExprKind::Unary(
             Pass::Inout.receiver_marker().into(),
-            Box::new(source),
+            Box::new(source_place),
         ));
         let mut next = self.method(receiver, NEXT, vec![]);
         next.span = loop_start..loop_start;
@@ -412,6 +432,20 @@ impl Rewriter<'_> {
         let some = variant("Option::Some", vec![("0".into(), pat)]);
         let none = variant("Option::None", vec![]);
         let stop = self.node(ExprKind::Break(None));
+        let stop = if plan.exhaust {
+            let owner = self.name(&source);
+            let receiver = self.node(ExprKind::Unary(
+                Pass::Sink.receiver_marker().into(),
+                Box::new(owner),
+            ));
+            let close = self.method(receiver, GENERATOR_EXHAUST_METHOD, vec![]);
+            self.node(ExprKind::Block {
+                statements: vec![Statement::Expr(close), Statement::Expr(stop)],
+                tail: None,
+            })
+        } else {
+            stop
+        };
         let step = self.node(ExprKind::Match {
             value: Box::new(next),
             arms: vec![(some, body), (none, stop)],
@@ -452,8 +486,8 @@ impl Rewriter<'_> {
         };
         let k = self.count;
         self.count += 1;
-        if let Plan::Stream { convert } = plan {
-            e.kind = self.stream(k, pat, *iter, *body, convert, e.span.start);
+        if let Plan::Stream(plan) = plan {
+            e.kind = self.stream(k, pat, *iter, *body, plan, e.span.start);
             return;
         }
         let index = index_name(k);
@@ -536,7 +570,7 @@ impl Rewriter<'_> {
                 });
                 self.name(&name)
             }
-            Plan::Stream { .. } => unreachable!("stream already lowered"),
+            Plan::Stream(_) => unreachable!("stream already lowered"),
         };
         let body_stmt = Statement::Expr(*body);
         let (bound, inner) = match plan {
@@ -670,7 +704,7 @@ impl Rewriter<'_> {
                 };
                 (bound, inner)
             }
-            Plan::Stream { .. } => unreachable!("stream already lowered"),
+            Plan::Stream(_) => unreachable!("stream already lowered"),
         };
         let zero = self.node(ExprKind::Literal(Literal::Int(0)));
         let range = self.node(ExprKind::Range {

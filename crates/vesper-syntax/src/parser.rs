@@ -3487,7 +3487,7 @@ impl<'a> Parser<'a> {
             if let Some(value) = value {
                 self.diagnostic(Diagnostic::new(
                     "E0220",
-                    "a generator can only return without a value; use `yield` to produce an item",
+                    "a generator can only return without a value. Use `yield` to produce an item.",
                     value.span,
                 ));
             }

@@ -603,7 +603,7 @@ during declaration collection and type checking.
 
 *Proposed generator syntax.* `gen`, `yield`, and `from` remain contextual identifiers. At module or inherent implementation scope `gen` introduces a generator only before `fn`, optionally after `pub`, `affine`, or `linear`. `copy gen fn` is invalid. In expression position `gen` introduces a block only before `->`, `eff`, or `{`. `yield` and `yield from` introduce suspension at expression start. Identifier positions still admit names such as `fn gen(x: i64)` and `let yield = 1;`.
 
-*Stream loops.* The Rust front end accepts `for p in inout s` over a mutable local or field path with a suitable `next(inout self) -> Option[T]` method. Each step borrows the place for the duration of `next`. `continue` advances to the next step, `None` ends the loop, and `break` preserves the tail. For `for p in s` over a stream, the loop evaluates `s` once, takes ownership of the source, and drives it through an inherent or Pact `next` method. If there is no suitable `next`, the loop can first call a consuming `into_stream` method. An owned stream must currently be discardable. #link(<ch-5-generators>)[Section 5.6] specifies the proposed linear exhaustion witness.
+*Stream loops.* The Rust front end accepts `for p in inout s` over a mutable local or field path with a suitable `next(inout self) -> Option[T]` method. Each step borrows the place for the duration of `next`. `continue` advances to the next step, `None` ends the loop, and `break` preserves the tail. For `for p in s` over a stream, the loop evaluates `s` once, takes ownership of the source, and drives it through an inherent or Pact `next` method. If there is no suitable `next`, the loop can first call a consuming `into_stream` method. An owned linear source requires the exhaustion witness in #link(<ch-5-generators>)[Section 5.6]. The Rust front end synthesizes this witness for supported straight-line linear generators.
 
 *Usage qualifiers.* Put `copy`, `affine` or `linear` before the item keyword, field name or function type, as in `copy struct Scratch`, `copy id: u32` and `linear fn()`. A field qualifier must respect the mode of the field's type. A type parameter can combine its usage bound with trait bounds, as in `T: copy + Ord`. An associated type can declare a usage bound, as in `type Out: copy;`. The existing spellings `id: u32 @@copy`, `fn @linear ()`, `T: mod copy + Ord` and `type Out: mod copy;` express the same modes. A single field, function type or type parameter may specify its usage mode at most once.
 
@@ -1171,7 +1171,7 @@ Write $upright("SuspendSafe")(Gamma_l, q_g)$ for the frame condition on the surv
     align: left,
     table.header([*Code*], [*Proposed generator diagnostic*]),
     [`E0220`], [A generator returned a value. Use `yield e` to emit an item and bare `return` to finish.],
-    [Pending], [A `yield` crossed the lexical generator boundary or appeared outside a generator. The draft's suggested `E0221` already identifies type alias errors.],
+    [`E0222`], [A `yield` crossed the lexical generator boundary or appeared outside a generator.],
     [`E0320`], [A loan or second-class view would survive suspension. Materialize an owned value or finish using the view before yielding.],
     [`E0321`], [An affine generator would suspend with a linear obligation. Discharge it before suspension or declare a linear generator.],
     [`E0302`], [An exit would drop an unexhausted linear generator. Drive it to exhaustion or consume it with `drain`.],

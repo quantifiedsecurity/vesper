@@ -786,6 +786,9 @@ pub const STRUCT_BASE: &str = "$struct_base";
 /// Mutable element loan used for the in-bounds branch of a checked write.
 pub const CHECKED_INDEX_MUT: &str = "$checked_index_mut";
 
+/// Private consuming method used when an owned linear generator is exhausted.
+pub const GENERATOR_EXHAUST_METHOD: &str = "$generator_exhaust";
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub enum ExprKind {
     Literal(Literal),

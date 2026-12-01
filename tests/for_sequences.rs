@@ -102,6 +102,41 @@ fn main() -> u64 {
 }
 
 #[test]
+fn linear_generator_is_consumed_by_owned_iteration_and_drain() {
+    let source = r#"
+linear gen fn items(start: u64) -> u64 {
+    yield start;
+    yield wrapping_add(start, 2);
+}
+fn main() -> u64 {
+    let mut total: u64 = 0;
+    for value in items(20) {
+        total = wrapping_add(total, value);
+    }
+    let mut remaining = items(0);
+    for _ in inout remaining { break; }
+    (sink remaining).drain();
+    total
+}
+"#;
+    assert_eq!(differential("linear_generator", source), 42);
+}
+
+#[test]
+fn linear_generator_rejects_owned_break_and_implicit_drop() {
+    for body in ["for _ in items() { break; }", "let unused = items();"] {
+        let checked = checked(&format!(
+            "linear gen fn items() -> u64 {{ yield 1; }} fn main() {{ {body} }}"
+        ));
+        assert!(
+            checked.diagnostics.iter().any(|d| d.code == "E0302"),
+            "{body}: {:#?}",
+            checked.diagnostics
+        );
+    }
+}
+
+#[test]
 fn generator_fuses_on_failure() {
     let source = r#"
 gen fn quotient(divisor: u64) -> u64 eff [Fail[RuntimeError]] {
@@ -139,12 +174,12 @@ fn generator_lexical_boundaries() {
     let ordinary = "fn gen(n: i64) -> i64 { let yield = n; yield }";
     assert!(parser::parse(ordinary).diagnostics.is_empty());
     for (source, code) in [
-        ("fn f() { yield 1; }", "E0221"),
-        ("fn f() { yield from inout source; }", "E0221"),
-        ("gen fn f() -> i64 { let k = || { yield 1; }; }", "E0221"),
+        ("fn f() { yield 1; }", "E0222"),
+        ("fn f() { yield from inout source; }", "E0222"),
+        ("gen fn f() -> i64 { let k = || { yield 1; }; }", "E0222"),
         (
             "gen fn f() -> i64 { handle Fail[i64] in { yield 1; } with { raise(_, _) => (), }; }",
-            "E0221",
+            "E0222",
         ),
         ("gen fn f() -> i64 { return 1; }", "E0220"),
         ("gen fn f(inout n: i64) -> i64 { yield n; }", "E0320"),

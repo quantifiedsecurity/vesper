@@ -40,8 +40,7 @@ pub(super) enum ControlFrame {
 
 #[derive(Debug, Clone)]
 pub(super) struct LoopFrame {
-    /// Whether `break` may carry a value (`loop`, not `for`).
-    value: bool,
+    kind: LoopKind,
     expected: Type,
     /// The join of the `break` value types (`Never` before any `break`).
     result: Type,
@@ -54,6 +53,14 @@ pub(super) struct LoopFrame {
     shadows: usize,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LoopKind {
+    Value,
+    For,
+    LinearStream,
+}
+
+const LINEAR_BREAK: &str = "'break' would leave an owned linear generator unexhausted. Use 'for ... in inout' to keep ownership.";
 const BREAK_OUTSIDE: &str = "'break' outside of a loop";
 const CONTINUE_OUTSIDE: &str = "'continue' outside of a loop";
 
@@ -67,7 +74,9 @@ impl Checker<'_> {
         expected: &Type,
     ) -> Option<Type> {
         Some(match &e.kind {
-            ExprKind::Loop(body) => self.loop_body(body, env, expected, true, None, e.span.clone()),
+            ExprKind::Loop(body) => {
+                self.loop_body(body, env, expected, LoopKind::Value, None, e.span.clone())
+            }
             ExprKind::For { pat, iter, body } => {
                 self.for_expr(pat, iter, body, env, e.span.clone())
             }
@@ -176,14 +185,15 @@ impl Checker<'_> {
         body: &Expr,
         env: &mut Env,
         expected: &Type,
-        value: bool,
+        kind: LoopKind,
         bind: Option<LoopBinding<'_>>,
         span: Span,
     ) -> Type {
         self.havoc(body, env);
+        let value = kind == LoopKind::Value;
         let entry = env.clone();
         self.control.push(ControlFrame::Loop(Box::new(LoopFrame {
-            value,
+            kind,
             expected: expected.clone(),
             result: Type::named("Never"),
             values: vec![],
@@ -336,16 +346,29 @@ impl Checker<'_> {
                     pat.span.clone(),
                 );
             }
-            self.for_sequences
-                .insert((iter.span.start, iter.span.end), plan);
-            return self.loop_body(
+            let kind = if plan.requires_exhaustion() {
+                LoopKind::LinearStream
+            } else {
+                LoopKind::For
+            };
+            let diagnostics_before = self.diagnostics.len();
+            let result = self.loop_body(
                 body,
                 env,
                 &Type::unit(),
-                false,
+                kind,
                 Some((pat, &element, false, None)),
                 span,
             );
+            if kind != LoopKind::LinearStream
+                || !self.diagnostics[diagnostics_before..]
+                    .iter()
+                    .any(|diagnostic| diagnostic.message == LINEAR_BREAK)
+            {
+                self.for_sequences
+                    .insert((iter.span.start, iter.span.end), plan);
+            }
+            return result;
         };
         // A range of unsuffixed literals takes the kind of the loop
         // variable's uses (`crate::check::literal_typing`).
@@ -413,7 +436,7 @@ impl Checker<'_> {
             body,
             env,
             &Type::unit(),
-            false,
+            LoopKind::For,
             Some((pat, &element, nonzero, range)),
             span,
         );
@@ -450,10 +473,14 @@ impl Checker<'_> {
                 return Type::named("Never");
             }
         };
-        let (allows_value, expected) = match &self.control[index] {
-            ControlFrame::Loop(f) => (f.value, f.expected.clone()),
+        let (kind, expected) = match &self.control[index] {
+            ControlFrame::Loop(f) => (f.kind, f.expected.clone()),
             _ => unreachable!(),
         };
+        if kind == LoopKind::LinearStream {
+            self.error("E0302", LINEAR_BREAK, span.clone());
+        }
+        let allows_value = kind == LoopKind::Value;
         let actual = match value {
             Some(v) => {
                 if !allows_value {
