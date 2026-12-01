@@ -83,6 +83,7 @@ unsafe extern "C" {
     fn vesper_migrate_migrate_rust_pat_check(is_ident: i64, has_by_ref: i64, has_subpat: i64) -> i64;
     fn vesper_migrate_migrate_rust_path_arity_check(path_tag: i64, arg_count: i64, args_contain_borrow: i64, has_self_ty: i64) -> i64;
     fn vesper_migrate_migrate_rust_path_type_tag(name: *mut u64) -> i64;
+    fn vesper_migrate_migrate_rust_raw_pointee_kind(is_scalar: i64, is_known_struct: i64) -> i64;
     fn vesper_migrate_migrate_rust_receiver_check(has_self_ty: i64, has_colon_token: i64) -> i64;
     fn vesper_migrate_migrate_rust_ref_check(has_non_static_lt: i64, elem_mentions_lt: i64, inner_contains_borrow: i64) -> i64;
     fn vesper_migrate_migrate_rust_ref_retention_step(depth: i64, ty_kind: i64, lt_static_or_bounded: i64, is_local_path: i64, has_alias: i64) -> i64;
@@ -742,6 +743,15 @@ pub fn migrate_rust_path_type_tag(name: &[u8]) -> u8 {
     // pointer is a live, writable buffer of the size the ABI requires, and
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_slice(name, |view_name| unsafe { vesper_migrate_migrate_rust_path_type_tag(view_name) });
+    raw as u8
+}
+
+/// Calls `migrate_rust_raw_pointee_kind` of the Vesper library `migrate` (`vesper_migrate_migrate_rust_raw_pointee_kind`).
+pub fn migrate_rust_raw_pointee_kind(is_scalar: bool, is_known_struct: bool) -> u8 {
+    // SAFETY: `vesper_migrate_migrate_rust_raw_pointee_kind` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_migrate_migrate_rust_raw_pointee_kind(is_scalar as i64, is_known_struct as i64) };
     raw as u8
 }
 

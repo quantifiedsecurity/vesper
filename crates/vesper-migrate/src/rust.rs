@@ -1665,9 +1665,31 @@ impl Analyzer {
                     } else {
                         Mode::Inout
                     };
-                    let pointee = match &**inner {
-                        RTy::Scalar(e) => SysPointee::Scalar(*e),
-                        RTy::Named(n) if self.structs.contains_key(n) => {
+                    let is_scalar = matches!(&**inner, RTy::Scalar(_));
+                    let is_known_struct =
+                        matches!(&**inner, RTy::Named(n) if self.structs.contains_key(n));
+                    #[cfg(feature = "vesper-port")]
+                    let pointee_kind =
+                        crate::binding::migrate_rust_raw_pointee_kind(is_scalar, is_known_struct);
+                    #[cfg(not(feature = "vesper-port"))]
+                    let pointee_kind = if is_scalar {
+                        0u8
+                    } else if is_known_struct {
+                        1
+                    } else {
+                        2
+                    };
+                    let pointee = match pointee_kind {
+                        0 => {
+                            let RTy::Scalar(e) = &**inner else {
+                                unreachable!("kind 0 requires RTy::Scalar");
+                            };
+                            SysPointee::Scalar(*e)
+                        }
+                        1 => {
+                            let RTy::Named(n) = &**inner else {
+                                unreachable!("kind 1 requires RTy::Named");
+                            };
                             SysPointee::Struct(n.clone())
                         }
                         _ => {
