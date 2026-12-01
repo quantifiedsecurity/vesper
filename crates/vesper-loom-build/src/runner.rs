@@ -588,7 +588,7 @@ impl Runner {
                         .store
                         .verify_object(&child)
                         .map_err(|e| format!("{child}: {e}"))?;
-                    if size != entry.size {
+                    if !crate::binding::build_runner_entry_size_ok(size, entry.size) {
                         return Err(format!("{child}: size {size} != recorded {}", entry.size));
                     }
                     out.push(OutputFile { path, bytes: size });

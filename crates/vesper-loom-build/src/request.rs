@@ -397,10 +397,16 @@ impl RequestFile {
                 host_path: component_path.clone(),
                 reason: e.to_string(),
             })?;
-        let step = match self.step {
-            StepName::BuildScript => StepKind::BuildScript,
-            StepName::ProcMacro => StepKind::ProcMacro,
-            StepName::DeriveMacro => StepKind::DeriveMacro,
+        let step_id = match self.step {
+            StepName::BuildScript => 0,
+            StepName::ProcMacro => 1,
+            StepName::DeriveMacro => 2,
+        };
+        let step = match crate::binding::build_request_step_kind_id(step_id) {
+            0 => StepKind::BuildScript,
+            1 => StepKind::ProcMacro,
+            2 => StepKind::DeriveMacro,
+            _ => unreachable!("unexpected step kind id"),
         };
         Ok(BuildRequest {
             version: self.version,
