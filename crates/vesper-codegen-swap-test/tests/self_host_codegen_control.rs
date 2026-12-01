@@ -603,3 +603,59 @@ fn run_f32() -> f32 eff [Pulse] {
         assert!(hits > 0, "session op {op} was never exercised");
     }
 }
+
+/// ABBA for the `control` swap: native codegen of control/handler/dyn-trait
+/// corpus worlds in Rust against the `@vesper/codegen-control-emit` `control` hook.
+#[test]
+#[ignore = "timing; CHECK_HARNESS_SPEED=1"]
+fn control_cost() {
+    if !check_harness::speed() {
+        return;
+    }
+    big_stack(|| {
+        let hooks = hooks();
+        let cases = worlds();
+        let mut handwritten = Vec::new();
+        for (name, source) in HANDWRITTEN {
+            let checked = accepted(source);
+            if !checked
+                .world
+                .functions
+                .get("main")
+                .is_some_and(|f| f.effects.instances.iter().any(|e| e.name == "Trace"))
+            {
+                handwritten.push((name, checked.world));
+            }
+        }
+        eprintln!(
+            "control_cost: {} corpus + {} handwritten worlds",
+            cases.len(),
+            handwritten.len()
+        );
+        check_harness::abba(
+            "codegen-control",
+            &mut || {
+                check_harness::time(|| {
+                    for c in &cases {
+                        let _ = std::hint::black_box(build(&c.world, "main", true));
+                    }
+                    for (_, w) in &handwritten {
+                        let _ = std::hint::black_box(build(w, "main", true));
+                    }
+                })
+            },
+            &mut || {
+                check_harness::time(|| {
+                    codegen_swap::with_hooks(hooks, || {
+                        for c in &cases {
+                            let _ = std::hint::black_box(build(&c.world, "main", true));
+                        }
+                        for (_, w) in &handwritten {
+                            let _ = std::hint::black_box(build(w, "main", true));
+                        }
+                    });
+                })
+            },
+        );
+    });
+}

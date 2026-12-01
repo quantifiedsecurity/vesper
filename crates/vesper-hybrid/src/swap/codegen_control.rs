@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 #[path = "../../port/codegen_control.rs"]
 mod codegen_control_binding;
 
-use super::{Registry, Swap, env_off, lend_codegen_op, on, open};
+use super::{Registry, Swap, env_off, lend_codegen_op, on, pass};
 
 /// `control` requests (closures, handlers, effect calls) the Vesper module emitted, and declined.
 static CONTROL_CALLS: AtomicU64 = AtomicU64::new(0);
@@ -25,7 +25,7 @@ fn vesper_control(lent: &mut vesper::codegen_swap::Lent<'_, '_>) -> Result<bool,
 }
 
 /// The flip-gate rows of this file's swaps (`swaps::on`).
-pub(super) const SWAPS: &[Swap] = &[open("control", "0 declined; no flip-gate configuration")];
+pub(super) const SWAPS: &[Swap] = &[pass("control", "codegen-control", "#5199")];
 
 pub(super) fn register(r: &mut Registry) {
     if on("control") && !env_off("VESPER_HYBRID_CONTROL") {
