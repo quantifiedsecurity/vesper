@@ -1,5 +1,6 @@
-// Exact verification of proof-only modules with nominal nullary copy enums.
-// Constructor tags outside each declared type's domain are never admitted.
+// Exact verification of proof-only modules with nominal copy enums. A
+// nullary variant contributes one value and a Boolean payload contributes two.
+// Codes outside each declared type's domain are never admitted.
 use self::boolean_contract::{
     Parser, Report, Postcondition, advance, erase_span, kind, spells, take, take_word, token_spells,
     unlocated
@@ -13,38 +14,62 @@ use @vesper/front::kinds::{
     k_l_paren, k_lower, k_match, k_ne, k_or, k_r_brace, k_r_paren, k_upper
 };
 use @vesper/front::lex::{token_sym, trivia_kind};
+use @vesper/front::parse::precedence;
 use @vesper/front::util::{shl, w32};
 
 const ENUM_MARKER: Str = "enum";
 const COPY_MODE: Str = "copy";
 const PUBLIC: Str = "pub";
 const PROOF: Str = "proof";
+const BOOLEAN: Str = "bool";
+const BOOLEAN_VALUES: u64 = 2;
+const WILDCARD: Str = "_";
 const MAX_DECLARATIONS: u64 = 16;
 const MAX_VARIANTS: u64 = 8;
 const MAX_PARAMETERS: u64 = 16;
 const MAX_DEPTH: u64 = 32;
-const DISJUNCTION: u64 = 1;
-const CONJUNCTION: u64 = 2;
+const LOWEST_PRECEDENCE: u64 = 1;
 const IR_RESPONSE_WORDS: u64 = 2;
 const IR_PRODUCED: u64 = 1;
 const IR_DIAGNOSTIC_COUNT: u64 = 1;
 
 struct Declaration {
     name: u32,
-    tags: ChunkSeq[u32],
+    variants: ChunkSeq[Variant],
+    cardinality: u64,
     width: u64
+}
+
+copy struct Variant {
+    name: u32,
+    first: u64,
+    payload: bool
+}
+
+copy enum BindingValue {
+    ProofEnumParameter(u64, u64),
+    ProofBooleanParameter(u64),
+    ProofBooleanCapture(u64)
 }
 
 copy struct Binding {
     name: u32,
-    nominal_type: u64,
-    offset: u64
+    value: BindingValue
+}
+
+copy enum TermValue {
+    ProofEnumInput(u64),
+    ProofEnumConstructor(u64, u64)
 }
 
 copy struct Term {
     nominal_type: u64,
-    index: u64,
-    variable: bool
+    value: TermValue
+}
+
+copy enum Expression {
+    ProofBooleanExpression(u64),
+    ProofNominalExpression(Term)
 }
 
 struct Environment {
@@ -107,10 +132,13 @@ fn nominal(in declarations: ChunkSeq[Declaration], name: u32) -> Option[u64] {
     Option::None
 }
 
-fn tag(in declaration: Declaration, name: u32) -> Option[u64] {
-    for i in 0..declaration.tags.len() {
-        if declaration.tags.try_get(i) == Option::Some(name) {
-            return Option::Some(i);
+fn tag(in declaration: Declaration, name: u32) -> Option[(u64, Variant)] {
+    for i in 0..declaration.variants.len() {
+        match declaration.variants.try_get(i) {
+            Option::Some(variant) => if variant.name == name {
+                return Option::Some((i, variant));
+            },
+            Option::None => return Option::None,
         }
     }
     Option::None
@@ -133,30 +161,51 @@ fn read_decl(
     if nominal(in declarations, name) != Option::None || !take(inout p, k_l_brace()) {
         return Option::None;
     }
-    let mut value = Declaration { name: name, tags: ChunkSeq::new[u32](), width: 0 };
+    let mut value = Declaration {
+        name: name,
+        variants: ChunkSeq::new[Variant](),
+        cardinality: 0,
+        width: 0
+    };
     while kind(in p) != k_r_brace() {
         let constructor = symbol(inout p, k_upper())?;
-        if value.tags.len() >= MAX_VARIANTS || tag(in value, constructor) != Option::None {
+        if value.variants.len() >= MAX_VARIANTS || tag(in value, constructor) != Option::None {
             return Option::None;
         }
-        value.tags.push(constructor);
+        let payload = take(inout p, k_l_paren());
+        if payload && (!take_word(inout p, in src, in BOOLEAN) || !take(inout p, k_r_paren())) {
+            return Option::None;
+        }
+        value
+            .variants
+            .push(Variant { name: constructor, first: value.cardinality, payload: payload });
+        value
+            .cardinality = wrapping_add(
+                value.cardinality,
+                if payload { BOOLEAN_VALUES } else { 1 }
+            );
         if !take(inout p, k_comma()) {
             break;
         }
     }
-    if value.tags.len() == 0 || !take(inout p, k_r_brace()) {
+    if value.variants.len() == 0 || !take(inout p, k_r_brace()) {
         return Option::None;
     }
-    while shl(1, wrapping_u32(value.width)) < value.tags.len() {
+    while shl(1, wrapping_u32(value.width)) < value.cardinality {
         value.width = wrapping_add(value.width, 1);
     }
     Option::Some(value)
 }
 
 fn binding(in env: Environment, name: u32) -> Option[Binding] {
-    for b in env.bindings {
-        if b.name == name {
-            return Option::Some(b);
+    let mut i = env.bindings.len();
+    while i != 0 {
+        i = wrapping_sub(i, 1);
+        match env.bindings.try_get(i) {
+            Option::Some(b) => if b.name == name {
+                return Option::Some(b);
+            },
+            Option::None => return Option::None,
         }
     }
     Option::None
@@ -172,13 +221,15 @@ fn admissible(
     assignment: u64
 ) -> bool {
     for b in env.bindings {
-        match declarations.try_get(b.nominal_type) {
-            Option::Some(layout) =>
-                if row_value(assignment, b.offset, layout.width) >= layout.tags.len()
-            {
-                return false;
-            },
-            Option::None => return false,
+        if let BindingValue::ProofEnumParameter(nominal_type, offset) = b.value {
+            match declarations.try_get(nominal_type) {
+                Option::Some(layout) =>
+                    if row_value(assignment, offset, layout.width) >= layout.cardinality
+                {
+                    return false;
+                },
+                Option::None => return false,
+            }
         }
     }
     true
@@ -202,10 +253,15 @@ fn formals(
         if binding(in env, name) != Option::None || !take(inout p, k_colon()) {
             return Option::None;
         }
-        let type_name = symbol(inout p, k_upper())?;
-        let nominal_type = nominal(in declarations, type_name)?;
-        let width = declaration_width(in declarations, nominal_type)?;
-        env.bindings.push(Binding { name: name, nominal_type: nominal_type, offset: env.bits });
+        let (value, width) = if take_word(inout p, in src, in BOOLEAN) {
+            (BindingValue::ProofBooleanParameter(env.bits), 1)
+        } else {
+            let type_name = symbol(inout p, k_upper())?;
+            let nominal_type = nominal(in declarations, type_name)?;
+            let layout = declarations.try_get(nominal_type)?;
+            (BindingValue::ProofEnumParameter(nominal_type, env.bits), layout.width)
+        };
+        env.bindings.push(Binding { name: name, value: value });
         env.bits = wrapping_add(env.bits, width);
         if env.bits > MAX_BOOLEAN_PARAMETERS {
             return Option::None;
@@ -226,15 +282,19 @@ fn formals(
     Option::Some(env)
 }
 
-fn constructor(inout p: Parser, in declarations: ChunkSeq[Declaration]) -> Option[Term] {
+fn constructor_head(
+    inout p: Parser,
+    in declarations: ChunkSeq[Declaration]
+) -> Option[(u64, u64, Variant)] {
     let name = symbol(inout p, k_upper())?;
     let nominal_type = nominal(in declarations, name)?;
     if !take(inout p, k_colon_colon()) {
         return Option::None;
     }
     let constructor = symbol(inout p, k_upper())?;
-    let index = declared_tag(in declarations, nominal_type, constructor)?;
-    Option::Some(Term { nominal_type: nominal_type, index: index, variable: false })
+    let layout = declarations.try_get(nominal_type)?;
+    let (index, variant) = tag(in layout, constructor)?;
+    Option::Some((nominal_type, index, variant))
 }
 
 fn declaration_width(in declarations: ChunkSeq[Declaration], nominal_type: u64) -> Option[u64] {
@@ -244,42 +304,56 @@ fn declaration_width(in declarations: ChunkSeq[Declaration], nominal_type: u64) 
     }
 }
 
-fn declaration_variants(in declarations: ChunkSeq[Declaration], nominal_type: u64) -> Option[u64] {
-    match declarations.try_get(nominal_type) {
-        Option::Some(d) => Option::Some(d.tags.len()),
-        Option::None => Option::None,
-    }
-}
-
-fn declared_tag(
-    in declarations: ChunkSeq[Declaration],
-    nominal_type: u64,
-    constructor: u32
-) -> Option[u64] {
-    match declarations.try_get(nominal_type) {
-        Option::Some(d) => tag(in d, constructor),
-        Option::None => Option::None,
-    }
-}
-
 fn term(
     inout p: Parser,
-    in env: Environment,
-    in declarations: ChunkSeq[Declaration]
+    in src: Slice[u8],
+    inout env: Environment,
+    in declarations: ChunkSeq[Declaration],
+    depth: u64
 ) -> Option[Term] {
     if kind(in p) == k_upper() {
-        return constructor(inout p, in declarations);
+        let (nominal_type, _, variant) = constructor_head(inout p, in declarations)?;
+        let payload = if variant.payload {
+            if !take(inout p, k_l_paren()) {
+                return Option::None;
+            }
+            let value = formula(
+                inout p,
+                in src,
+                inout env,
+                in declarations,
+                LOWEST_PRECEDENCE,
+                depth
+            )?;
+            if !take(inout p, k_r_paren()) {
+                return Option::None;
+            }
+            value
+        } else {
+            0
+        };
+        return Option::Some(Term {
+            nominal_type: nominal_type,
+            value: TermValue::ProofEnumConstructor(variant.first, payload)
+        });
     }
     let name = symbol(inout p, k_lower())?;
     let b = binding(in env, name)?;
-    Option::Some(Term { nominal_type: b.nominal_type, index: b.offset, variable: true })
+    match b.value {
+        BindingValue::ProofEnumParameter(nominal_type, offset) =>
+            Option::Some(Term {
+                nominal_type: nominal_type,
+                value: TermValue::ProofEnumInput(offset)
+            }),
+        _ => Option::None,
+    }
 }
 
 fn term_value(t: Term, row: u64, width: u64) -> u64 {
-    if t.variable {
-        row_value(row, t.index, width)
-    } else {
-        t.index
+    match t.value {
+        TermValue::ProofEnumInput(offset) => row_value(row, offset, width),
+        TermValue::ProofEnumConstructor(first, payload) =>
+            wrapping_add(first, row_value(payload, row, 1)),
     }
 }
 
@@ -302,32 +376,71 @@ fn equality(
     Option::Some(result & env.domain)
 }
 
+fn pattern_rows(in env: Environment, subject: Term, width: u64, variant: Variant) -> (u64, u64) {
+    let mut guard = 0u64;
+    let mut payload = 0u64;
+    for row in 0..env.rows {
+        let value = term_value(subject, row, width);
+        let bit = shl(1, wrapping_u32(row));
+        if value == variant.first {
+            guard = guard | bit;
+        } else if variant.payload && value == wrapping_add(variant.first, 1) {
+            guard = guard | bit;
+            payload = payload | bit;
+        }
+    }
+    (guard & env.domain, payload & env.domain)
+}
+
+fn bind_payload(inout p: Parser, in src: Slice[u8], inout env: Environment, rows: u64) -> bool {
+    if !take(inout p, k_l_paren()) {
+        return false;
+    }
+    if !take_word(inout p, in src, in WILDCARD) {
+        match symbol(inout p, k_lower()) {
+            Option::Some(name) =>
+                env.bindings
+                    .push(Binding { name: name, value: BindingValue::ProofBooleanCapture(rows) }),
+            Option::None => return false,
+        }
+    }
+    take(inout p, k_r_paren())
+}
+
 fn matched(
     inout p: Parser,
     in src: Slice[u8],
-    in env: Environment,
+    inout env: Environment,
     in declarations: ChunkSeq[Declaration],
     depth: u64
 ) -> Option[u64] {
-    let subject = term(inout p, in env, in declarations)?;
-    let variants = declaration_variants(in declarations, subject.nominal_type)?;
+    let subject = term(inout p, in src, inout env, in declarations, depth)?;
+    let layout = declarations.try_get(subject.nominal_type)?;
     if !take(inout p, k_l_brace()) {
         return Option::None;
     }
     let mut seen = 0u64;
     let mut result = 0u64;
-    for i in 0..variants {
-        let arm = constructor(inout p, in declarations)?;
-        let bit = shl(1, wrapping_u32(arm.index));
-        if bit & seen != 0 || !take(inout p, k_fat_arrow()) {
+    for i in 0..layout.variants.len() {
+        let (nominal_type, index, variant) = constructor_head(inout p, in declarations)?;
+        let bit = shl(1, wrapping_u32(index));
+        if nominal_type != subject.nominal_type || bit & seen != 0 {
             return Option::None;
         }
-        let guard = equality(in env, in declarations, subject, arm)?;
-        let fact = formula(inout p, in src, in env, in declarations, DISJUNCTION, depth)?;
+        let scope = env.bindings.len();
+        let (guard, payload) = pattern_rows(in env, subject, layout.width, variant);
+        if (variant.payload && !bind_payload(inout p, in src, inout env, payload))
+            || !take(inout p, k_fat_arrow())
+        {
+            return Option::None;
+        }
+        let arm = formula(inout p, in src, inout env, in declarations, LOWEST_PRECEDENCE, depth);
+        env.bindings.truncate(scope);
+        let fact = arm?;
         result = result | (guard & fact);
         seen = seen | bit;
         let comma = take(inout p, k_comma());
-        if !comma && wrapping_add(i, 1) != variants {
+        if !comma && wrapping_add(i, 1) != layout.variants.len() {
             return Option::None;
         }
     }
@@ -340,80 +453,150 @@ fn matched(
 fn atom(
     inout p: Parser,
     in src: Slice[u8],
-    in env: Environment,
+    inout env: Environment,
     in declarations: ChunkSeq[Declaration],
     depth: u64
-) -> Option[u64] {
+) -> Option[Expression] {
     if depth >= MAX_DEPTH {
         return Option::None;
     }
     let nested = wrapping_add(depth, 1);
-    let negated = take(inout p, k_bang());
-    if take(inout p, k_l_paren()) {
-        let value = formula(inout p, in src, in env, in declarations, DISJUNCTION, nested)?;
-        if !take(inout p, k_r_paren()) {
-            return Option::None;
-        }
-        return Option::Some(if negated { env.domain ^ value } else { value });
+    if take(inout p, k_bang()) {
+        let value = boolean(atom(inout p, in src, inout env, in declarations, nested)?)?;
+        return Option::Some(Expression::ProofBooleanExpression(env.domain ^ value));
     }
-    if negated {
-        return Option::None;
+    if take(inout p, k_l_paren()) {
+        let value = expression(
+            inout p,
+            in src,
+            inout env,
+            in declarations,
+            LOWEST_PRECEDENCE,
+            nested
+        )?;
+        return if take(inout p, k_r_paren()) {
+            Option::Some(value)
+        } else {
+            Option::None
+        };
     }
     if take(inout p, k_match()) {
-        return matched(inout p, in src, in env, in declarations, nested);
+        let value = matched(inout p, in src, inout env, in declarations, nested)?;
+        return Option::Some(Expression::ProofBooleanExpression(value));
     }
     if take_word(inout p, in src, in "true") {
-        return Option::Some(env.domain);
+        return Option::Some(Expression::ProofBooleanExpression(env.domain));
     }
     if take_word(inout p, in src, in "false") {
-        return Option::Some(0);
+        return Option::Some(Expression::ProofBooleanExpression(0));
     }
-    let left = term(inout p, in env, in declarations)?;
-    let equal = take(inout p, k_eq_eq());
-    if !equal && !take(inout p, k_ne()) {
-        return Option::None;
+    if kind(in p) == k_lower() {
+        let name = symbol(inout p, k_lower())?;
+        let b = binding(in env, name)?;
+        return match b.value {
+            BindingValue::ProofBooleanParameter(offset) => {
+                let mut result = 0u64;
+                for row in 0..env.rows {
+                    if row_value(row, offset, 1) != 0 {
+                        result = result | shl(1, wrapping_u32(row));
+                    }
+                }
+                Option::Some(Expression::ProofBooleanExpression(result & env.domain))
+            },
+            BindingValue::ProofBooleanCapture(rows) =>
+                Option::Some(Expression::ProofBooleanExpression(rows)),
+            BindingValue::ProofEnumParameter(nominal_type, offset) =>
+                Option::Some(
+                    Expression::ProofNominalExpression(Term {
+                        nominal_type: nominal_type,
+                        value: TermValue::ProofEnumInput(offset)
+                    })
+                ),
+        };
     }
-    let right = term(inout p, in env, in declarations)?;
-    let value = equality(in env, in declarations, left, right)?;
-    Option::Some(if equal { value } else { env.domain ^ value })
+    let value = term(inout p, in src, inout env, in declarations, nested)?;
+    Option::Some(Expression::ProofNominalExpression(value))
+}
+
+fn boolean(value: Expression) -> Option[u64] {
+    match value {
+        Expression::ProofBooleanExpression(rows) => Option::Some(rows),
+        Expression::ProofNominalExpression(_) => Option::None,
+    }
+}
+
+fn equal_values(
+    in env: Environment,
+    in declarations: ChunkSeq[Declaration],
+    left: Expression,
+    right: Expression
+) -> Option[u64] {
+    match (left, right) {
+        (Expression::ProofBooleanExpression(a), Expression::ProofBooleanExpression(b)) =>
+            Option::Some(env.domain ^ (a ^ b)),
+        (Expression::ProofNominalExpression(a), Expression::ProofNominalExpression(b)) =>
+            equality(in env, in declarations, a, b),
+        _ => Option::None,
+    }
+}
+
+fn expression(
+    inout p: Parser,
+    in src: Slice[u8],
+    inout env: Environment,
+    in declarations: ChunkSeq[Declaration],
+    minimum: u64,
+    depth: u64
+) -> Option[Expression] {
+    let mut value = atom(inout p, in src, inout env, in declarations, depth)?;
+    loop {
+        let k = kind(in p);
+        let equality = k == k_eq_eq() || k == k_ne();
+        if !equality && k != k_and() && k != k_or() {
+            return Option::Some(value);
+        }
+        let rank = precedence(k);
+        if rank < minimum {
+            return Option::Some(value);
+        }
+        advance(inout p);
+        let right = expression(
+            inout p,
+            in src,
+            inout env,
+            in declarations,
+            wrapping_add(rank, 1),
+            wrapping_add(depth, 1)
+        )?;
+        let table = if equality {
+            let equal = equal_values(in env, in declarations, value, right)?;
+            if k == k_ne() {
+                env.domain ^ equal
+            } else {
+                equal
+            }
+        } else {
+            let left_rows = boolean(value)?;
+            let right_rows = boolean(right)?;
+            if k == k_and() {
+                left_rows & right_rows
+            } else {
+                left_rows | right_rows
+            }
+        };
+        value = Expression::ProofBooleanExpression(table);
+    }
 }
 
 fn formula(
     inout p: Parser,
     in src: Slice[u8],
-    in env: Environment,
+    inout env: Environment,
     in declarations: ChunkSeq[Declaration],
     minimum: u64,
     depth: u64
 ) -> Option[u64] {
-    let mut value = atom(inout p, in src, in env, in declarations, depth)?;
-    loop {
-        let k = kind(in p);
-        let rank = if k == k_and() {
-            CONJUNCTION
-        } else if k == k_or() {
-            DISJUNCTION
-        } else {
-            0
-        };
-        if rank < minimum {
-            return Option::Some(value);
-        }
-        advance(inout p);
-        let right = formula(
-            inout p,
-            in src,
-            in env,
-            in declarations,
-            wrapping_add(rank, 1),
-            wrapping_add(depth, 1)
-        )?;
-        value = if rank == CONJUNCTION {
-            value & right
-        } else {
-            value | right
-        };
-    }
+    boolean(expression(inout p, in src, inout env, in declarations, minimum, depth)?)
 }
 
 fn proof(
@@ -434,7 +617,7 @@ fn proof(
         }
     }
     p.declared.push(name);
-    let env = match formals(inout p, in src, in declarations) {
+    let mut env = match formals(inout p, in src, in declarations) {
         Option::Some(v) => v,
         Option::None => return invalid,
     };
@@ -449,7 +632,14 @@ fn proof(
         if !post && !take_word(inout p, in src, in "requires") {
             break;
         }
-        let table = match formula(inout p, in src, in env, in declarations, DISJUNCTION, 0) {
+        let table = match formula(
+            inout p,
+            in src,
+            inout env,
+            in declarations,
+            LOWEST_PRECEDENCE,
+            0
+        ) {
             Option::Some(v) => v,
             Option::None => return invalid,
         };
