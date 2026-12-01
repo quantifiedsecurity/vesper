@@ -99,6 +99,23 @@ fn main() -> u64 {
 }
 "#;
     assert_eq!(differential("generator_locals", source), 93);
+
+    let parameter = r#"
+gen fn items(value: u64) -> u64 {
+    let mut value: u64 = value;
+    yield value;
+    value = wrapping_add(value, 2);
+    let value: i64 = wrapping_sub(wrapping_i64(value), 11);
+    yield wrapping_u64(value);
+    yield wrapping_u64(value);
+}
+fn main() -> u64 {
+    let mut total: u64 = 0;
+    for item in items(20) { total = wrapping_add(total, item); }
+    total
+}
+"#;
+    assert_eq!(differential("generator_parameter_shadow", parameter), 42);
 }
 
 #[test]
@@ -585,6 +602,40 @@ fn main() -> u64 {
 }
 "#;
     assert_eq!(differential("generator_fusion", source), 42);
+
+    let delegated = r#"
+gen fn child() -> u64 eff [Fail[u64]] {
+    yield 20;
+    Fail::raise(22);
+}
+gen fn parent() -> u64 eff [Fail[u64]] {
+    yield from child();
+    yield 100;
+}
+fn main() -> u64 {
+    let mut source = parent();
+    let first = handle Fail[u64] in {
+        source.next().unwrap_or(0)
+    } with {
+        return value => value,
+        raise(_, _) => 0,
+    };
+    let second = handle Fail[u64] in {
+        source.next().unwrap_or(0)
+    } with {
+        return value => value,
+        raise(error, _) => error,
+    };
+    let third = handle Fail[u64] in {
+        source.next().unwrap_or(0)
+    } with {
+        return value => value,
+        raise(_, _) => 1,
+    };
+    wrapping_add(first, wrapping_add(second, third))
+}
+"#;
+    assert_eq!(differential("generator_delegated_fusion", delegated), 42);
 }
 
 #[test]

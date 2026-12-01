@@ -1738,6 +1738,7 @@ const GENERATOR_YIELD: Str = "$generator_yield";
 const GENERATOR_DELEGATE: Str = "$generator_yield_from";
 const GENERATOR_FRAME_PREFIX: Str = "_generator_frame_";
 const GENERATOR_LOCAL_PREFIX: Str = "$generator_local_";
+const GENERATOR_LOCAL_UNSHADOWED: u64 = 18446744073709551615;
 const AFFINE_AST_MODE: u8 = 1;
 const NO_AST_MODE: u8 = 3;
 const NO_FIELD_TEMPERATURE: u8 = 0;
@@ -1767,6 +1768,7 @@ copy struct GeneratorLocal {
     field: u32,
     ty: u32,
     slot: u32,
+    shadowed_at: u64,
     mutable: bool
 }
 
@@ -1888,7 +1890,6 @@ fn generator_statement(in l: L, id: u32) -> StmtNode {
 
 fn register_generator_locals(
     inout l: L,
-    params: u32,
     in statements: ChunkSeq[u32],
     inout locals: ChunkSeq[GeneratorLocal]
 ) -> bool {
@@ -1901,26 +1902,18 @@ fn register_generator_locals(
         if pattern.kind != PAT_BIND || !generator_copy_capture(in l.ast, node.ty) {
             return false;
         }
-        for j in 0..list_len(in l.ast, params) {
-            if let Option::Some(param) = l.ast
-                .params
-                .get(idx_from_raw[ParamNode](list_at(in l.ast, params, j)))
-            {
-                if pattern.a == param.name {
-                    return false;
-                }
-            }
-        }
-        for j in 0..locals.len() {
-            if let Option::Some(local) = locals.try_get(j) {
-                if pattern.a == local.name {
-                    return false;
+        let slot_index = locals.len();
+        for j in 0..slot_index {
+            if let Option::Some(local) = locals.try_get_mut(j) {
+                if pattern.a == local.name && local.shadowed_at == GENERATOR_LOCAL_UNSHADOWED {
+                    local.shadowed_at = slot_index;
+                    break;
                 }
             }
         }
         l.buf.clear();
         l.buf.push_str(in GENERATOR_LOCAL_PREFIX);
-        push_name(inout l, pattern.a);
+        push_decimal(inout l.buf, slot_index);
         let field = intern_buf(inout l);
         let slot = generator_option_type(inout l, node.ty);
         locals.push(GeneratorLocal {
@@ -1928,6 +1921,7 @@ fn register_generator_locals(
             field,
             ty: node.ty,
             slot,
+            shadowed_at: GENERATOR_LOCAL_UNSHADOWED,
             mutable: node.mutable
         });
     }
@@ -1957,12 +1951,7 @@ fn generator_steps(
             let statements = replace(inout pending, sink ChunkSeq::new[u32]());
             let restore = locals.len();
             if supported {
-                supported = register_generator_locals(
-                    inout l,
-                    original.params,
-                    in statements,
-                    inout locals
-                );
+                supported = register_generator_locals(inout l, in statements, inout locals);
             }
             steps.push(sink GeneratorStep {
                 statements,
@@ -2085,8 +2074,10 @@ fn generator_segment(
     }
     for i in 0..step.restore {
         if let Option::Some(local) = locals.try_get(i) {
-            let restore = generator_restore(inout l, frame, local);
-            push(inout l, restore);
+            if local.shadowed_at >= step.restore {
+                let restore = generator_restore(inout l, frame, local);
+                push(inout l, restore);
+            }
         }
     }
     for i in 0..step.statements.len() {
@@ -2100,10 +2091,12 @@ fn generator_segment(
         push(inout l, bind);
         for i in 0..step.save {
             if let Option::Some(local) = locals.try_get(i) {
-                let local_value = generator_name(inout l, frame.start, local.name);
-                let saved = generator_option(inout l, frame.start, local.ty, local_value);
-                let assignment = generator_set_field(inout l, frame, local.field, saved);
-                push(inout l, assignment);
+                if local.shadowed_at >= step.save {
+                    let local_value = generator_name(inout l, frame.start, local.name);
+                    let saved = generator_option(inout l, frame.start, local.ty, local_value);
+                    let assignment = generator_set_field(inout l, frame, local.field, saved);
+                    push(inout l, assignment);
+                }
             }
         }
         let publish = generator_set_pc(inout l, frame, false, inc(pc));

@@ -1006,7 +1006,12 @@ fn state(
             modality: None,
             temperature: None,
         });
-        let value = if params.iter().any(|p| p.name == slot.name) {
+        // Copy captures already have their own fields. A local slot with
+        // the same name is uninitialized until the body reaches its let.
+        let value = if params
+            .iter()
+            .any(|param| param.name == slot.name && !is_copy_scalar_or_tuple(&param.ty))
+        {
             some(name(&slot.name, span), slot.ty.clone(), span)
         } else {
             none(span.clone())

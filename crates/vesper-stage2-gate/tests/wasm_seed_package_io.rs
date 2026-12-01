@@ -1233,11 +1233,13 @@ fn boxes_and_recursive_enums_run_like_the_evaluator() {
 #[test]
 fn stage2_resumes_straight_line_generator_and_fuses_after_exhaustion() {
     const SOURCE: &str = r#"
-pub gen fn items(first: u64) -> u64 {
-    let mut value: u64 = first;
+pub gen fn items(value: u64) -> u64 {
+    let mut value: u64 = value;
     yield value;
     value = wrapping_add(value, 2);
-    yield value;
+    let value: i64 = wrapping_sub(wrapping_i64(value), 11);
+    yield wrapping_u64(value);
+    yield wrapping_u64(value);
 }
 
 pub fn main() -> u64 {
