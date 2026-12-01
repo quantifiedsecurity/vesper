@@ -326,16 +326,29 @@ impl TensorGraph {
         cols: usize,
         format: WeightFormat,
     ) -> Result<MatrixRef, Error> {
+        const MATRIX_OK: u64 = 0;
+        const MATRIX_LIMIT: u64 = 1;
+        const MATRIX_QUANT_SHAPE: u64 = 2;
         valid_name(name)?;
-        if rows == 0 || cols == 0 || rows.checked_mul(cols).is_none_or(|n| n > MAX_ELEMENTS) {
-            return Err(Error::Limit("matrix size"));
+        match crate::binding::fusion_valid_matrix_dims(
+            rows as u64,
+            cols as u64,
+            MAX_ELEMENTS as u64,
+            vesper_tensor::quant::BLOCK as u64,
+            format != WeightFormat::F32,
+        ) {
+            MATRIX_OK => {}
+            MATRIX_LIMIT => return Err(Error::Limit("matrix size")),
+            MATRIX_QUANT_SHAPE => {
+                return Err(Error::Shape(
+                    "quantized matrix needs whole 32-element row blocks",
+                ));
+            }
+            _ => unreachable!("unexpected matrix dim code"),
         }
-        if format != WeightFormat::F32 && !cols.is_multiple_of(vesper_tensor::quant::BLOCK) {
-            return Err(Error::Shape(
-                "quantized matrix needs whole 32-element row blocks",
-            ));
-        }
-        if self.decls.matrices.contains_key(name) || self.matrices.len() >= MAX_NODES {
+        if self.decls.matrices.contains_key(name)
+            || !crate::binding::fusion_has_capacity(self.matrices.len() as u64, MAX_NODES as u64)
+        {
             return Err(Error::InvalidName(name.to_owned()));
         }
         let decl = MatrixDecl {
@@ -354,14 +367,15 @@ impl TensorGraph {
 
     /// `out[r] = sum_c W[r, c] * x[c]` (FP32 activations).
     pub fn matvec(&mut self, m: MatrixRef, x: Tensor) -> Result<Tensor, Error> {
-        if m.owner != self.owner {
+        if !crate::binding::fusion_check_handle(
+            m.owner,
+            self.owner,
+            u64::from(m.index),
+            self.matrices.len() as u64,
+        ) {
             return Err(Error::InvalidNode);
         }
-        let decl = self
-            .matrices
-            .get(m.index as usize)
-            .ok_or(Error::InvalidNode)?
-            .clone();
+        let decl = self.matrices[m.index as usize].clone();
         let xi = self.node(x)?;
         if xi.dtype != DType::F32 {
             return Err(Error::Unsupported("matvec over i32 activations"));

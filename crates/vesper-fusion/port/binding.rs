@@ -6,6 +6,7 @@
 use vesper_port_abi::Abi;
 
 const _: () = assert!(<bool as Abi>::WORDS == 1);
+const _: () = assert!(<u64 as Abi>::WORDS == 1);
 
 unsafe extern "C" {
     fn vesper_fusion_seq_new(capacity: i64, stride: i64) -> i64;
@@ -18,6 +19,7 @@ unsafe extern "C" {
     fn vesper_fusion_fusion_run(program: *mut u64, root: *mut u64, mode: i64) -> i64;
     fn vesper_fusion_fusion_source_term(bindings: *mut u64, root: *mut u64) -> i64;
     fn vesper_fusion_fusion_valid_dim(len: i64, max_len: i64) -> i64;
+    fn vesper_fusion_fusion_valid_matrix_dims(rows: i64, cols: i64, max_elements: i64, quant_block: i64, is_quantized: i64) -> i64;
     fn vesper_fusion_fusion_valid_name(name: *mut u64) -> i64;
 }
 
@@ -94,6 +96,15 @@ pub fn fusion_valid_dim(len: u64, max_len: u64) -> bool {
     // every handle passed is owned or borrowed as its mode requires.
     let raw = unsafe { vesper_fusion_fusion_valid_dim(len as i64, max_len as i64) };
     raw != 0
+}
+
+/// Calls `fusion_valid_matrix_dims` of the Vesper library `fusion` (`vesper_fusion_fusion_valid_matrix_dims`).
+pub fn fusion_valid_matrix_dims(rows: u64, cols: u64, max_elements: u64, quant_block: u64, is_quantized: bool) -> u64 {
+    // SAFETY: `vesper_fusion_fusion_valid_matrix_dims` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_fusion_fusion_valid_matrix_dims(rows as i64, cols as i64, max_elements as i64, quant_block as i64, is_quantized as i64) };
+    raw as u64
 }
 
 /// Calls `fusion_valid_name` of the Vesper library `fusion` (`vesper_fusion_fusion_valid_name`).
