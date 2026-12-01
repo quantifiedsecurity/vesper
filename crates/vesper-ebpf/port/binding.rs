@@ -1160,7 +1160,9 @@ unsafe extern "C" {
     fn vesper_ebpf_callgraph_check_stack(ids: *mut u64, frames: *mut u64, calls: *mut u64, indirect: *mut u64, root: i64, limit: i64, max_frames: i64) -> i64;
     fn vesper_ebpf_core_candidates(lt: *mut u64, tab: *mut u64, idx: *mut u64, ids: *mut u64, from: i64) -> i64;
     fn vesper_ebpf_core_combine(kind: i64, values: *mut u64) -> i64;
+    fn vesper_ebpf_core_essential_name_len(n: *mut u64) -> i64;
     fn vesper_ebpf_core_local_value(kind: i64, lt: *mut u64, access: *mut u64, local_id: i64) -> i64;
+    fn vesper_ebpf_core_names_match(local: *mut u64, target: *mut u64) -> i64;
     fn vesper_ebpf_core_patch(present: i64, code: i64, imm: i64, off: i64, has_next: i64, next_imm: i64, expected: i64, value: i64) -> i64;
     fn vesper_ebpf_core_target_value(kind: i64, lt: *mut u64, ltext: *mut u64, access: *mut u64, tab: *mut u64, idx: *mut u64, strs: *mut u64, ids: *mut u64, value: *mut u64, bad: *mut u64) -> i64;
     fn vesper_ebpf_core_values(kind: i64, lt: *mut u64, ltext: *mut u64, access: *mut u64, tab: *mut u64, idx: *mut u64, strs: *mut u64, cands: *mut u64) -> i64;
@@ -1348,6 +1350,15 @@ pub fn core_combine(kind: u64, values: &[u64]) -> Vec<u64> {
     unsafe { vesper_port_abi::seq_take::<u64>(RUNTIME, raw as u64) }
 }
 
+/// Calls `core_essential_name_len` of the Vesper library `ebpf` (`vesper_ebpf_core_essential_name_len`).
+pub fn core_essential_name_len(n: &[u8]) -> u64 {
+    // SAFETY: `vesper_ebpf_core_essential_name_len` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(n, |view_n| unsafe { vesper_ebpf_core_essential_name_len(view_n) });
+    raw as u64
+}
+
 /// Calls `core_local_value` of the Vesper library `ebpf` (`vesper_ebpf_core_local_value`).
 pub fn core_local_value(kind: u64, lt: &[u64], access: &[u64], local_id: u64) -> Vec<u64> {
     // SAFETY: `vesper_ebpf_core_local_value` has exactly this signature in the export ABI; every
@@ -1355,6 +1366,15 @@ pub fn core_local_value(kind: u64, lt: &[u64], access: &[u64], local_id: u64) ->
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_slice(lt, |view_lt| vesper_port_abi::with_slice(access, |view_access| unsafe { vesper_ebpf_core_local_value(kind as i64, view_lt, view_access, local_id as i64) }));
     unsafe { vesper_port_abi::seq_take::<u64>(RUNTIME, raw as u64) }
+}
+
+/// Calls `core_names_match` of the Vesper library `ebpf` (`vesper_ebpf_core_names_match`).
+pub fn core_names_match(local: &[u8], target: &[u8]) -> bool {
+    // SAFETY: `vesper_ebpf_core_names_match` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(local, |view_local| vesper_port_abi::with_slice(target, |view_target| unsafe { vesper_ebpf_core_names_match(view_local, view_target) }));
+    raw != 0
 }
 
 /// Calls `core_patch` of the Vesper library `ebpf` (`vesper_ebpf_core_patch`).

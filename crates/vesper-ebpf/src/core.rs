@@ -724,11 +724,24 @@ fn field_value(
 
 /// libbpf's `bpf_core_names_match`: essential names equal; an anonymous
 /// target matches only an anonymous local.
-fn names_match(local: &str, target: &str) -> bool {
+pub fn names_match(local: &str, target: &str) -> bool {
+    #[cfg(vesper_port)]
+    {
+        crate::port_binding::core_names_match(local.as_bytes(), target.as_bytes())
+    }
+    #[cfg(not(vesper_port))]
+    {
+        names_match_reference(local, target)
+    }
+}
+
+/// Rust reference `names_match`, kept for differential tests and
+/// `#[cfg(not(vesper_port))]` builds.
+pub fn names_match_reference(local: &str, target: &str) -> bool {
     if target.is_empty() {
         return local.is_empty();
     }
-    essential_name(local) == essential_name(target)
+    essential_name_reference(local) == essential_name_reference(target)
 }
 
 /// libbpf's `__bpf_core_types_match` (`TYPE_MATCHES`): the local type,
@@ -809,6 +822,20 @@ fn types_match(local: &LocalType, target: &Btf, id: u32, behind_ptr: bool, depth
 
 /// `name___flavor` → `name`.
 pub fn essential_name(n: &str) -> &str {
+    #[cfg(vesper_port)]
+    {
+        let len = crate::port_binding::core_essential_name_len(n.as_bytes()) as usize;
+        &n[..len.min(n.len())]
+    }
+    #[cfg(not(vesper_port))]
+    {
+        essential_name_reference(n)
+    }
+}
+
+/// Rust reference `essential_name`, kept for differential tests and
+/// `#[cfg(not(vesper_port))]` builds.
+pub fn essential_name_reference(n: &str) -> &str {
     match n.find("___") {
         Some(i) => &n[..i],
         None => n,

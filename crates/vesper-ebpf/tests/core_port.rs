@@ -502,3 +502,90 @@ fn port_matches_rust_on_patch() {
         assert_eq!(pv, rv, "case {i}");
     }
 }
+
+#[test]
+fn core_essential_name_and_names_match_rust() {
+    use vesper_ebpf::core::{
+        essential_name, essential_name_reference, names_match, names_match_reference,
+    };
+
+    let samples = [
+        "",
+        "x",
+        "__x",
+        "___",
+        "task___v2",
+        "task___a___b",
+        "sock___old",
+        "no_flavor",
+        "café___v1",
+    ];
+    for a in samples {
+        assert_eq!(
+            essential_name(a),
+            essential_name_reference(a),
+            "essential a={a:?}"
+        );
+        for b in samples {
+            assert_eq!(
+                names_match(a, b),
+                names_match_reference(a, b),
+                "match a={a:?} b={b:?}"
+            );
+        }
+    }
+}
+
+#[test]
+#[ignore = "ABBA benchmark"]
+fn core_names_abba() {
+    use vesper_ebpf::core::{
+        essential_name, essential_name_reference, names_match, names_match_reference,
+    };
+
+    const ITERS: usize = 2000;
+    const EPOCHS: usize = 15;
+    let pairs = [
+        ("task___v2", "task___old"),
+        ("sock___v1", "sock"),
+        ("flags", "len"),
+        ("", ""),
+    ];
+    let time = |f: &dyn Fn()| {
+        let t = std::time::Instant::now();
+        for _ in 0..ITERS {
+            f();
+        }
+        t.elapsed().as_secs_f64()
+    };
+    let port = || {
+        for &(a, b) in &pairs {
+            std::hint::black_box(essential_name(std::hint::black_box(a)));
+            std::hint::black_box(names_match(
+                std::hint::black_box(a),
+                std::hint::black_box(b),
+            ));
+        }
+    };
+    let rust = || {
+        for &(a, b) in &pairs {
+            std::hint::black_box(essential_name_reference(std::hint::black_box(a)));
+            std::hint::black_box(names_match_reference(
+                std::hint::black_box(a),
+                std::hint::black_box(b),
+            ));
+        }
+    };
+    let mut ratios = Vec::new();
+    for _ in 0..EPOCHS {
+        let (a1, b1, b2, a2) = (time(&port), time(&rust), time(&rust), time(&port));
+        ratios.push((a1 + a2) / (b1 + b2));
+    }
+    ratios.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    println!(
+        "core::names port/rust median {:.2}x [{:.2}, {:.2}]",
+        ratios[EPOCHS / 2],
+        ratios[0],
+        ratios[EPOCHS - 1]
+    );
+}
