@@ -2363,12 +2363,30 @@ fn analyze(krate: Crate, limits: Limits) -> Result<Migration, MigrateError> {
             }
             for f in s.fields.iter() {
                 let fname = f.ident.as_ref().map(|i| i.to_string()).unwrap_or_default();
-                match a.rty(&f.ty, Some(name), 0) {
-                    Err((r, d)) => {
+                let rty_res = a.rty(&f.ty, Some(name), 0);
+                let contains_borrow = rty_res.as_ref().is_ok_and(RTy::contains_borrow);
+                #[cfg(feature = "vesper-port")]
+                let field_status = crate::binding::migrate_rust_struct_field_check(
+                    rty_res.is_ok(),
+                    contains_borrow,
+                );
+                #[cfg(not(feature = "vesper-port"))]
+                let field_status = if rty_res.is_err() {
+                    1u8
+                } else if contains_borrow {
+                    2
+                } else {
+                    0
+                };
+                match field_status {
+                    1 => {
+                        let Err((r, d)) = rty_res else {
+                            unreachable!("status 1 requires Err");
+                        };
                         newly.push((name.clone(), (r, format!("field `{fname}`: {d}"))));
                         break;
                     }
-                    Ok(ty) if ty.contains_borrow() => {
+                    2 => {
                         newly.push((
                             name.clone(),
                             (
@@ -2378,7 +2396,7 @@ fn analyze(krate: Crate, limits: Limits) -> Result<Migration, MigrateError> {
                         ));
                         break;
                     }
-                    Ok(_) => {}
+                    _ => {}
                 }
             }
         }
