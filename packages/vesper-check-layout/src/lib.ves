@@ -487,12 +487,21 @@ fn build(
 //
 // A failed layout is `0`, the message's byte length, then its bytes.
 
+const OUT_SMALL_CAP: u64 = 32;
+const NONE64: u64 = 18446744073709551615;
+const WORD_BYTES: u64 = 8;
+const WORD_ALIGN_MASK: u64 = 7;
+const BYTE_BITS: u32 = 8;
+const OUT_HEADER_WORDS: u64 = 3;
+
 pub struct Out {
     // symbol -> out name index + 1
+    name_keys: ChunkSeq[u32],
     name_ix: ChunkSeq[u32],
     names: ChunkSeq[u64],
     name_count: u64,
     // type id -> out type index + 1
+    type_keys: ChunkSeq[u32],
     type_ix: ChunkSeq[u32],
     types: ChunkSeq[u64],
     type_count: u64,
@@ -501,9 +510,11 @@ pub struct Out {
 
 pub fn out_new() -> Out {
     Out {
+        name_keys: ChunkSeq::new[u32](),
         name_ix: ChunkSeq::new[u32](),
         names: ChunkSeq::new[u64](),
         name_count: 0,
+        type_keys: ChunkSeq::new[u32](),
         type_ix: ChunkSeq::new[u32](),
         types: ChunkSeq::new[u64](),
         type_count: 0,
@@ -511,26 +522,36 @@ pub fn out_new() -> Out {
     }
 }
 
-// Bytes `b` eight per word, little-endian, after their length.
 pub fn put_bytes(inout o: ChunkSeq[u64], in b: Slice[u8]) {
     let n = b.len();
+    o.reserve(wrapping_add(o.len(), wrapping_add(1, wrapping_add(n, WORD_ALIGN_MASK) >> 3)));
     o.push(n);
-    let mut acc: u64 = 0;
-    let mut k: u32 = 0;
-    for i in 0..n {
-        let c = match b.try_get(i) {
-            Option::Some(v) => widen_u64(v),
-            Option::None => 0,
-        };
-        acc = acc | wrapping_shl_u64(c, wrapping_mul(k, 8));
-        k = wrapping_add(k, 1);
-        if k == 8 {
-            o.push(acc);
-            acc = 0;
-            k = 0;
+    let mut i: u64 = 0;
+    loop {
+        if wrapping_add(i, WORD_BYTES) > n {
+            break;
         }
+        match b.try_read_u64_le(i) {
+            Option::Some(word) => o.push(word),
+            Option::None => {},
+        }
+        i = wrapping_add(i, WORD_BYTES);
     }
-    if k != 0 {
+    if i < n {
+        let mut acc: u64 = 0;
+        let mut shift: u32 = 0;
+        loop {
+            if i >= n {
+                break;
+            }
+            let c = match b.try_get(i) {
+                Option::Some(v) => widen_u64(v),
+                Option::None => 0,
+            };
+            acc = acc | wrapping_shl_u64(c, shift);
+            shift = wrapping_add(shift, BYTE_BITS);
+            i = wrapping_add(i, 1);
+        }
         o.push(acc);
     }
 }
@@ -541,16 +562,51 @@ fn grow_to(inout s: ChunkSeq[u32], i: u64) {
     }
 }
 
-impl Out {
-    pub fn name(inout self, in names: Names, s: u32) -> u64 {
-        grow_to(inout self.name_ix, w(s));
-        let x = u32_at(in self.name_ix, w(s));
+fn small_map_get(in keys: ChunkSeq[u32], in ix: ChunkSeq[u32], key: u32) -> u64 {
+    if ix.len() == 0 {
+        for i in 0..keys.len() {
+            if u32_at(in keys, i) == key {
+                return i;
+            }
+        }
+        return NONE64;
+    }
+    let idx = w(key);
+    if idx < ix.len() {
+        let x = u32_at(in ix, idx);
         if x != 0 {
             return wrapping_sub(w(x), 1);
         }
+    }
+    NONE64
+}
+
+fn small_map_set(inout keys: ChunkSeq[u32], inout ix: ChunkSeq[u32], key: u32, val: u64) {
+    if ix.len() == 0 && val < OUT_SMALL_CAP && keys.len() == val {
+        keys.push(key);
+        return;
+    }
+    if ix.len() == 0 {
+        for j in 0..keys.len() {
+            let k = u32_at(in keys, j);
+            grow_to(inout ix, w(k));
+            let ok = ix.try_set(w(k), n32(inc(j)));
+        }
+        keys.clear();
+    }
+    grow_to(inout ix, w(key));
+    let ok = ix.try_set(w(key), n32(inc(val)));
+}
+
+impl Out {
+    pub fn name(inout self, in names: Names, s: u32) -> u64 {
+        let found = small_map_get(in self.name_keys, in self.name_ix, s);
+        if found != NONE64 {
+            return found;
+        }
         let i = self.name_count;
         self.name_count = inc(i);
-        let ok = self.name_ix.try_set(w(s), n32(inc(i)));
+        small_map_set(inout self.name_keys, inout self.name_ix, s, i);
         let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
         names.write(s, inout text);
         put_bytes(inout self.names, in text.as_slice());
@@ -591,10 +647,9 @@ impl Out {
 
     // The out index of type `ty`, writing it (and its parts) first.
     pub fn ty(inout self, in t: Types, in names: Names, ty: u32) -> u64 {
-        grow_to(inout self.type_ix, w(ty));
-        let x = u32_at(in self.type_ix, w(ty));
-        if x != 0 {
-            return wrapping_sub(w(x), 1);
+        let found = small_map_get(in self.type_keys, in self.type_ix, ty);
+        if found != NONE64 {
+            return found;
         }
         let n = t.node(ty);
         let mut words: ChunkSeq[u64] = ChunkSeq::new[u64]();
@@ -643,7 +698,7 @@ impl Out {
         }
         let i = self.type_count;
         self.type_count = inc(i);
-        let ok = self.type_ix.try_set(w(ty), n32(inc(i)));
+        small_map_set(inout self.type_keys, inout self.type_ix, ty, i);
         self.types.extend(in words.as_slice());
         i
     }
@@ -683,6 +738,13 @@ impl Out {
 
     // The finished stream: 1, the names, the types, then the body.
     pub fn finish(in self, inout o: ChunkSeq[u64]) {
+        o.reserve(wrapping_add(
+            o.len(),
+            wrapping_add(
+                OUT_HEADER_WORDS,
+                wrapping_add(self.names.len(), wrapping_add(self.types.len(), self.body.len()))
+            )
+        ));
         o.push(1);
         o.push(self.name_count);
         o.extend(in self.names.as_slice());
