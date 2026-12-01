@@ -288,6 +288,9 @@ fn libc_symbols() -> Vec<(&'static str, *const u8)> {
         fn posix_spawnattr_setsigdefault(attr: *mut c_void, set: *const c_void) -> i32;
         fn sigemptyset(set: *mut c_void) -> i32;
         fn sigaddset(set: *mut c_void, sig: i32) -> i32;
+        fn sigismember(set: *const c_void, sig: i32) -> i32;
+        fn sigpending(set: *mut c_void) -> i32;
+        fn pthread_sigmask(how: i32, set: *const c_void, previous: *mut c_void) -> i32;
         fn posix_spawn(
             pid: *mut i32,
             path: *const c_char,
@@ -389,6 +392,9 @@ fn libc_symbols() -> Vec<(&'static str, *const u8)> {
         ),
         ("sigemptyset", sigemptyset as *const u8),
         ("sigaddset", sigaddset as *const u8),
+        ("sigismember", sigismember as *const u8),
+        ("sigpending", sigpending as *const u8),
+        ("pthread_sigmask", pthread_sigmask as *const u8),
         ("posix_spawn", posix_spawn as *const u8),
         ("posix_spawnp", posix_spawnp as *const u8),
         (

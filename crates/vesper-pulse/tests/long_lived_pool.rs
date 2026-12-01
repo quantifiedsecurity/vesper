@@ -433,6 +433,11 @@ fn dropping_a_running_pool_shuts_it_down() {
     assert!(matches!(spawner.spawn(late), Err((PoolError::Closed, _))));
 }
 
+/// Accepted spawns that may be waiting to run before the feeder yields. An
+/// unbounded feeder outruns the two workers and floods the pool until a
+/// small container is killed for memory.
+const MAX_SPAWNS_IN_FLIGHT: usize = 256;
+
 #[test]
 fn a_spawn_racing_shutdown_either_runs_or_is_refused() {
     let kind = kinds()[0];
@@ -447,6 +452,10 @@ fn a_spawn_racing_shutdown_either_runs_or_is_refused() {
             let feeder = s.spawn(|| {
                 let mut accepted = 0;
                 loop {
+                    // Backpressure: keep the race, bound the backlog.
+                    while accepted > runs.load(Ordering::Relaxed) + MAX_SPAWNS_IN_FLIGHT {
+                        std::thread::yield_now();
+                    }
                     let fiber = Spin {
                         n: 0,
                         runs: Arc::clone(&runs),
