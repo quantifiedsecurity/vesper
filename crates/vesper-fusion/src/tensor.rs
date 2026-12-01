@@ -411,12 +411,21 @@ impl TensorGraph {
     }
 
     fn binary(&mut self, a: Tensor, b: Tensor, mul: bool) -> Result<Tensor, Error> {
+        const SHAPE_OK: u64 = 0;
+        const SHAPE_DTYPE_MISMATCH: u64 = 1;
+        const SHAPE_LEN_MISMATCH: u64 = 2;
         let (ai, bi) = (self.node(a)?.clone(), self.node(b)?.clone());
-        if ai.dtype != bi.dtype {
-            return Err(Error::Shape("elementwise operand types"));
-        }
-        if ai.len != bi.len {
-            return Err(Error::Shape("elementwise operand lengths"));
+        let dtype_code = |d: DType| u64::from(d == DType::I32);
+        match crate::binding::fusion_check_binary_shape(
+            dtype_code(ai.dtype),
+            ai.len as u64,
+            dtype_code(bi.dtype),
+            bi.len as u64,
+        ) {
+            SHAPE_OK => {}
+            SHAPE_DTYPE_MISMATCH => return Err(Error::Shape("elementwise operand types")),
+            SHAPE_LEN_MISMATCH => return Err(Error::Shape("elementwise operand lengths")),
+            _ => unreachable!("unexpected binary shape code"),
         }
         let (a, b) = (a.index as usize, b.index as usize);
         self.push(
@@ -462,7 +471,10 @@ impl TensorGraph {
     /// Elementwise activation.
     pub fn activation(&mut self, act: Activation, x: Tensor) -> Result<Tensor, Error> {
         let xi = self.node(x)?.clone();
-        if act == Activation::Silu && xi.dtype == DType::I32 {
+        if !crate::binding::fusion_check_activation(
+            act == Activation::Silu,
+            u64::from(xi.dtype == DType::I32),
+        ) {
             return Err(Error::Unsupported("silu over i32"));
         }
         self.push(Op::Act(act, x.index as usize), xi.dtype, xi.len)

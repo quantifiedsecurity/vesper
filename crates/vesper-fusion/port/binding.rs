@@ -12,6 +12,8 @@ unsafe extern "C" {
     fn vesper_fusion_seq_new(capacity: i64, stride: i64) -> i64;
     fn vesper_fusion_seq_free(seq: i64) -> i64;
     fn vesper_fusion_live_allocations() -> i64;
+    fn vesper_fusion_fusion_check_activation(is_silu: i64, dtype: i64) -> i64;
+    fn vesper_fusion_fusion_check_binary_shape(a_dtype: i64, a_len: i64, b_dtype: i64, b_len: i64) -> i64;
     fn vesper_fusion_fusion_check_handle(owner: i64, expected_owner: i64, index: i64, len: i64) -> i64;
     fn vesper_fusion_fusion_check_witness(words: *mut u64) -> i64;
     fn vesper_fusion_fusion_has_capacity(len: i64, max_len: i64) -> i64;
@@ -33,6 +35,24 @@ pub const RUNTIME: vesper_port_abi::SeqRuntime = vesper_port_abi::SeqRuntime {
 pub fn live_allocations() -> i64 {
     // SAFETY: the function only reads two counters.
     unsafe { vesper_fusion_live_allocations() }
+}
+
+/// Calls `fusion_check_activation` of the Vesper library `fusion` (`vesper_fusion_fusion_check_activation`).
+pub fn fusion_check_activation(is_silu: bool, dtype: u64) -> bool {
+    // SAFETY: `vesper_fusion_fusion_check_activation` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_fusion_fusion_check_activation(is_silu as i64, dtype as i64) };
+    raw != 0
+}
+
+/// Calls `fusion_check_binary_shape` of the Vesper library `fusion` (`vesper_fusion_fusion_check_binary_shape`).
+pub fn fusion_check_binary_shape(a_dtype: u64, a_len: u64, b_dtype: u64, b_len: u64) -> u64 {
+    // SAFETY: `vesper_fusion_fusion_check_binary_shape` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_fusion_fusion_check_binary_shape(a_dtype as i64, a_len as i64, b_dtype as i64, b_len as i64) };
+    raw as u64
 }
 
 /// Calls `fusion_check_handle` of the Vesper library `fusion` (`vesper_fusion_fusion_check_handle`).
