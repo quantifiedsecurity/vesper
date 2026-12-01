@@ -364,9 +364,9 @@ impl RequestFile {
             .ok_or_else(|| RequestError::Json("missing `version`".into()))?
             .as_u64()
             .ok_or_else(|| RequestError::Json("`version` is not an unsigned integer".into()))?;
-        if version != u64::from(BUILD_REQUEST_VERSION) {
+        if !binding::build_request_version_ok(version) {
             return Err(RequestError::UnsupportedVersion {
-                found: u32::try_from(version).unwrap_or(u32::MAX),
+                found: binding::build_clamp_u32(version) as u32,
                 supported: BUILD_REQUEST_VERSION,
             });
         }

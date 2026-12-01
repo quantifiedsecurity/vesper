@@ -21,12 +21,14 @@ unsafe extern "C" {
     fn vesper_loom_build_seq_free(seq: i64) -> i64;
     fn vesper_loom_build_live_allocations() -> i64;
     fn vesper_loom_build_box_new(size: i64) -> i64;
+    fn vesper_loom_build_build_clamp_u32(val: i64) -> i64;
     fn vesper_loom_build_build_guest_path_ok(path: *mut u64) -> i64;
     fn vesper_loom_build_build_guest_paths_overlap(a: *mut u64, b: *mut u64) -> i64;
     fn vesper_loom_build_build_identity_missing_mask(builder_source: *mut u64, sandbox_source: *mut u64, cas_source: *mut u64, engine_dependencies: *mut u64, rustc: *mut u64, host_target: *mut u64) -> i64;
     fn vesper_loom_build_build_label_ok(value: *mut u64, allow_empty: i64) -> i64;
     fn vesper_loom_build_build_manifest_decode_check(schema: *mut u64, encoded: *mut u64, raw: *mut u64) -> i64;
     fn vesper_loom_build_build_request_header_check(version_ok: i64, protocol_ok: i64, is_build_script: i64, network_denied: i64, component: *mut u64) -> i64;
+    fn vesper_loom_build_build_request_version_ok(version: i64) -> i64;
     fn vesper_loom_build_build_runner_artifact_id_ok(is_artifact_domain: i64, kind_matches: i64) -> i64;
     fn vesper_loom_build_build_runner_cache_lookup_action(cache_policy: i64, identity_complete: i64) -> i64;
     fn vesper_loom_build_build_runner_corrupt_action(on_corrupt: i64) -> i64;
@@ -50,6 +52,15 @@ pub const RUNTIME: vesper_port_abi::SeqRuntime = vesper_port_abi::SeqRuntime {
 pub fn live_allocations() -> i64 {
     // SAFETY: the function only reads two counters.
     unsafe { vesper_loom_build_live_allocations() }
+}
+
+/// Calls `build_clamp_u32` of the Vesper library `loom_build` (`vesper_loom_build_build_clamp_u32`).
+pub fn build_clamp_u32(val: u64) -> u64 {
+    // SAFETY: `vesper_loom_build_build_clamp_u32` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_loom_build_build_clamp_u32(val as i64) };
+    raw as u64
 }
 
 /// Calls `build_guest_path_ok` of the Vesper library `loom_build` (`vesper_loom_build_build_guest_path_ok`).
@@ -104,6 +115,15 @@ pub fn build_request_header_check(version_ok: bool, protocol_ok: bool, is_build_
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_slice(component, |view_component| unsafe { vesper_loom_build_build_request_header_check(version_ok as i64, protocol_ok as i64, is_build_script as i64, network_denied as i64, view_component) });
     raw as u64
+}
+
+/// Calls `build_request_version_ok` of the Vesper library `loom_build` (`vesper_loom_build_build_request_version_ok`).
+pub fn build_request_version_ok(version: u64) -> bool {
+    // SAFETY: `vesper_loom_build_build_request_version_ok` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_loom_build_build_request_version_ok(version as i64) };
+    raw != 0
 }
 
 /// Calls `build_runner_artifact_id_ok` of the Vesper library `loom_build` (`vesper_loom_build_build_runner_artifact_id_ok`).
