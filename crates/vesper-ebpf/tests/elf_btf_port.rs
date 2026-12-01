@@ -1325,3 +1325,63 @@ fn core_kind_flags_abba() {
         ratios[EPOCHS - 1]
     );
 }
+
+#[test]
+fn core_local_type_size_matches_reference() {
+    use vesper_ebpf::core::LocalType;
+    let u32_t = LocalType::int("u32", 4, false);
+    let ptr_t = LocalType::Ptr(Box::new(LocalType::Void));
+    let arr1 = LocalType::Array {
+        elem: Box::new(u32_t.clone()),
+        len: 16,
+    };
+    let arr2 = LocalType::Array {
+        elem: Box::new(arr1.clone()),
+        len: 4,
+    };
+    let s_t = LocalType::structure("S", 24, vec![]);
+    let e_t = LocalType::enumeration("E", 8, &[("A", 1)]);
+    for ty in [&LocalType::Void, &u32_t, &ptr_t, &arr1, &arr2, &s_t, &e_t] {
+        assert_eq!(ty.size(), ty.size_reference());
+    }
+}
+
+#[test]
+#[ignore = "ABBA benchmark"]
+fn core_local_type_size_abba() {
+    use vesper_ebpf::core::LocalType;
+    const ITERS: usize = 5000;
+    const EPOCHS: usize = 15;
+    let ty = LocalType::Array {
+        elem: Box::new(LocalType::Array {
+            elem: Box::new(LocalType::int("u32", 4, false)),
+            len: 16,
+        }),
+        len: 4,
+    };
+    let time = |f: &dyn Fn()| {
+        let t = std::time::Instant::now();
+        for _ in 0..ITERS {
+            f();
+        }
+        t.elapsed().as_secs_f64()
+    };
+    let port = || {
+        std::hint::black_box(std::hint::black_box(&ty).size());
+    };
+    let rust = || {
+        std::hint::black_box(std::hint::black_box(&ty).size_reference());
+    };
+    let mut ratios = Vec::new();
+    for _ in 0..EPOCHS {
+        let (a1, b1, b2, a2) = (time(&port), time(&rust), time(&rust), time(&port));
+        ratios.push((a1 + a2) / (b1 + b2));
+    }
+    ratios.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    println!(
+        "core::local_type_size port/rust median {:.3}x [{:.3}, {:.3}]",
+        ratios[EPOCHS / 2],
+        ratios[0],
+        ratios[EPOCHS - 1]
+    );
+}

@@ -1174,6 +1174,7 @@ unsafe extern "C" {
     fn vesper_ebpf_core_field_value(kind: i64, bits: i64, width: i64, size: i64, signed: i64, dst: *mut u64) -> i64;
     fn vesper_ebpf_core_kind_compatible(local_tag: i64, local_union: i64, target_kind: i64) -> i64;
     fn vesper_ebpf_core_kind_flags(code: i64) -> i64;
+    fn vesper_ebpf_core_local_type_size(base_tag: i64, base_size: i64, array_lens: *mut u64) -> i64;
     fn vesper_ebpf_core_local_value(kind: i64, lt: *mut u64, access: *mut u64, local_id: i64) -> i64;
     fn vesper_ebpf_core_names_match(local: *mut u64, target: *mut u64) -> i64;
     fn vesper_ebpf_core_patch(present: i64, code: i64, imm: i64, off: i64, has_next: i64, next_imm: i64, expected: i64, value: i64) -> i64;
@@ -1491,6 +1492,15 @@ pub fn core_kind_flags(code: u64) -> u64 {
     // pointer is a live, writable buffer of the size the ABI requires, and
     // every handle passed is owned or borrowed as its mode requires.
     let raw = unsafe { vesper_ebpf_core_kind_flags(code as i64) };
+    raw as u64
+}
+
+/// Calls `core_local_type_size` of the Vesper library `ebpf` (`vesper_ebpf_core_local_type_size`).
+pub fn core_local_type_size(base_tag: u64, base_size: u64, array_lens: &[u64]) -> u64 {
+    // SAFETY: `vesper_ebpf_core_local_type_size` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(array_lens, |view_array_lens| unsafe { vesper_ebpf_core_local_type_size(base_tag as i64, base_size as i64, view_array_lens) });
     raw as u64
 }
 

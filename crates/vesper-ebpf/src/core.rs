@@ -189,13 +189,44 @@ impl LocalType {
     }
 
     pub fn size(&self) -> u64 {
+        #[cfg(vesper_port)]
+        {
+            const TAG_VOID: u64 = 0;
+            const TAG_INT: u64 = 1;
+            const TAG_PTR: u64 = 2;
+            const TAG_STRUCT: u64 = 4;
+            const TAG_ENUM: u64 = 5;
+            let mut cur = self;
+            let mut lens = Vec::new();
+            while let LocalType::Array { elem, len } = cur {
+                lens.push(u64::from(*len));
+                cur = elem;
+            }
+            let (tag, base_size) = match cur {
+                LocalType::Void => (TAG_VOID, 0),
+                LocalType::Ptr(_) => (TAG_PTR, 0),
+                LocalType::Int { size, .. } => (TAG_INT, u64::from(*size)),
+                LocalType::Struct { size, .. } => (TAG_STRUCT, u64::from(*size)),
+                LocalType::Enum { size, .. } => (TAG_ENUM, u64::from(*size)),
+                LocalType::Array { .. } => unreachable!(),
+            };
+            crate::port_binding::core_local_type_size(tag, base_size, &lens)
+        }
+        #[cfg(not(vesper_port))]
+        {
+            self.size_reference()
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn size_reference(&self) -> u64 {
         match self {
             LocalType::Void => 0,
             LocalType::Int { size, .. }
             | LocalType::Struct { size, .. }
             | LocalType::Enum { size, .. } => *size as u64,
             LocalType::Ptr(_) => PTR_SIZE.into(),
-            LocalType::Array { elem, len } => elem.size() * *len as u64,
+            LocalType::Array { elem, len } => elem.size_reference() * *len as u64,
         }
     }
 }
