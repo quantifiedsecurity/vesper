@@ -7980,6 +7980,30 @@ fn exchange(inout m: Mach) -> u64 {
     wrapping_add(w.len(), bytes.len())
 }
 
+struct St {
+    a: u64,
+    b: u64,
+    v: ChunkSeq[u64],
+}
+
+struct Rec {
+    st: St,
+    stage: St,
+}
+
+fn flip(inout rec: Rec) -> u64 {
+    swap(inout rec.st, inout rec.stage);
+    wrapping_add(rec.st.a, rec.stage.a)
+}
+
+fn flip_local(n: u64) -> u64 {
+    let mut x = St { a: n, b: 2, v: ChunkSeq::new[u64]() };
+    let mut y = St { a: 7, b: 8, v: ChunkSeq::new[u64]() };
+    x.v.push(1);
+    swap(inout x, inout y);
+    wrapping_add(wrapping_add(x.a, y.a), x.v.len())
+}
+
 fn pair(n: u64) -> u64 {
     let mut a: ChunkSeq[u64] = ChunkSeq::new[u64]();
     let mut b: ChunkSeq[u64] = ChunkSeq::new[u64]();
@@ -7997,7 +8021,9 @@ fn main() -> i64 {
     m.words.push(2);
     m.words.push(3);
     let r = exchange(inout m);
-    wrapping_i64(wrapping_add(r, wrapping_add(pair(4), m.words.len())))
+    let mut rec = Rec { st: St { a: 1, b: 2, v: ChunkSeq::new[u64]() }, stage: St { a: 10, b: 20, v: ChunkSeq::new[u64]() } };
+    let fl = wrapping_add(flip(inout rec), flip_local(3));
+    wrapping_i64(wrapping_add(fl, wrapping_add(r, wrapping_add(pair(4), m.words.len()))))
 }
 ";
 
@@ -8032,7 +8058,7 @@ fn vesper_seq_swaps_match() {
 
 /// `SEQ_SWAPS`' functions emitted from Vesper on this test's thread,
 /// both settings, both comparisons of a JIT-running host.
-const MIN_SEQ_SWAPS_EMITTED: u64 = 3;
+const MIN_SEQ_SWAPS_EMITTED: u64 = 5;
 
 /// `extend_ascii_lowercase` into a byte `ChunkSeq` that is lent `inout`, a
 /// local and a struct's field (response's `response_plan_header`), from a
