@@ -1027,7 +1027,16 @@ impl Ctx {
                 ));
             }
             variants.push((ident, v));
-            next = v.checked_add(1).unwrap_or(v);
+            #[cfg(feature = "vesper-port")]
+            {
+                next = i64::try_from(v)
+                    .map(|x| i128::from(crate::binding::migrate_c_enum_next_value(x)))
+                    .unwrap_or_else(|_| v.checked_add(1).unwrap_or(v));
+            }
+            #[cfg(not(feature = "vesper-port"))]
+            {
+                next = v.checked_add(1).unwrap_or(v);
+            }
         }
         let item = format!("enum {name}");
         #[cfg(feature = "vesper-port")]
