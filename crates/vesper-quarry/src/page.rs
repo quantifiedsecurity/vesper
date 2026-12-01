@@ -262,6 +262,11 @@ impl SlottedPage {
         usize::from(read_u16(self.bytes.as_slice(), HDR_SLOT_COUNT))
     }
     pub fn free_bytes(&self) -> usize {
+        binding::page_free_bytes(self.bytes.as_slice()) as usize
+    }
+
+    #[cfg(test)]
+    fn free_bytes_reference(&self) -> usize {
         usize::from(read_u16(self.bytes.as_slice(), HDR_FREE_SPACE))
             - (HEADER_SIZE + self.slot_count() * SLOT_SIZE)
     }
@@ -532,6 +537,53 @@ mod tests {
         ratios.sort_by(|a, b| a.partial_cmp(b).unwrap());
         println!(
             "page::crc32c port/rust median {:.3}x [{:.3}, {:.3}]",
+            ratios[EPOCHS / 2],
+            ratios[0],
+            ratios[EPOCHS - 1]
+        );
+    }
+
+    #[test]
+    fn vesper_free_bytes_matches_reference() {
+        let mut p = SlottedPage::new(1, 0);
+        assert_eq!(p.free_bytes(), p.free_bytes_reference());
+        for i in 0..8u8 {
+            let rec = vec![i; (i as usize + 1) * 17];
+            p.insert(&rec).unwrap();
+            assert_eq!(p.free_bytes(), p.free_bytes_reference());
+        }
+        p.update(2, &[99u8; 5]).unwrap();
+        assert_eq!(p.free_bytes(), p.free_bytes_reference());
+    }
+
+    #[test]
+    #[ignore = "ABBA benchmark"]
+    fn abba_free_bytes() {
+        const ITERS: usize = 5000;
+        const EPOCHS: usize = 15;
+        let mut p = SlottedPage::new(1, 0);
+        p.insert(b"hello world").unwrap();
+        let time = |f: &dyn Fn()| {
+            let t = std::time::Instant::now();
+            for _ in 0..ITERS {
+                f();
+            }
+            t.elapsed().as_secs_f64()
+        };
+        let port = || {
+            let _ = std::hint::black_box(std::hint::black_box(&p).free_bytes());
+        };
+        let rust = || {
+            let _ = std::hint::black_box(std::hint::black_box(&p).free_bytes_reference());
+        };
+        let mut ratios = Vec::new();
+        for _ in 0..EPOCHS {
+            let (a1, b1, b2, a2) = (time(&port), time(&rust), time(&rust), time(&port));
+            ratios.push((a1 + a2) / (b1 + b2));
+        }
+        ratios.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        println!(
+            "page::free_bytes port/rust median {:.3}x [{:.3}, {:.3}]",
             ratios[EPOCHS / 2],
             ratios[0],
             ratios[EPOCHS - 1]
