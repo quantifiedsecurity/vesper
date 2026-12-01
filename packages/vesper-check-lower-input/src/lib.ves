@@ -58,6 +58,7 @@ use @vesper/check-core-typing::moves::{moves_end, moves_exact, moves_len, moves_
 use @vesper/check-data::input::{Ctx, Reader, put_world, read_ctx};
 use @vesper/check-data::types::{Types, TyKind, default_type};
 use @vesper/check-data::util::{copy_seq, push_decimal};
+use @vesper/check-data::world::{find_span};
 use @vesper/check-data::{pack_text};
 use @vesper/check-diagnostics::{CheckedFields};
 use @vesper/check-effects::{check_effects_bytes};
@@ -1092,6 +1093,12 @@ const AST_TYPE_NAMED: u8 = 1;
 const AST_TYPE_TUPLE: u8 = 2;
 // `@vesper/ast` statement kind of a `let` and type kind of an inferred type.
 const AST_STMT_LET: u8 = 1;
+// `@vesper/ast` expression kinds, and the reserved wrapping intrinsics.
+const AST_EXPR_NAME: u8 = 2;
+const AST_EXPR_CALL: u8 = 6;
+const WRAPPING_ADD: Str = "wrapping_add";
+const WRAPPING_SUB: Str = "wrapping_sub";
+const WRAPPING_MUL: Str = "wrapping_mul";
 const AST_TYPE_INFER: u8 = 5;
 
 // What `optimize::optimize` reads of the checked module (`TypeMap`): the
@@ -1174,6 +1181,40 @@ fn ast_type(in ctx: Ctx, inout ast: Ast, ty: u32) -> u32 {
     id.raw()
 }
 
+// The rows of `ctx`'s expression types that are the callee names of
+// `wrapping_add`, `wrapping_sub` and `wrapping_mul` calls of `ast`.
+fn intrinsic_callee_rows(in ctx: Ctx, inout ast: Ast, lo: u64, count: u64) -> ChunkSeq[bool] {
+    let mut skip: ChunkSeq[bool] = ChunkSeq::with_capacity[bool](count);
+    skip.resize(count, false);
+    let wadd = ast.names.intern(in WRAPPING_ADD).id();
+    let wsub = ast.names.intern(in WRAPPING_SUB).id();
+    let wmul = ast.names.intern(in WRAPPING_MUL).id();
+    for i in 0..ast.exprs.len() {
+        let node = match ast.exprs.at(i) {
+            Option::Some(n) => n,
+            Option::None => continue,
+        };
+        if node.kind != AST_EXPR_CALL {
+            continue;
+        }
+        let callee = expr_at(in ast, node.a);
+        if callee.kind != AST_EXPR_NAME
+            || (callee.a != wadd && callee.a != wsub && callee.a != wmul)
+        {
+            continue;
+        }
+        let row = find_span(
+            in ctx.world.expr_types,
+            wrapping_add(lo, widen_u64(callee.start)),
+            wrapping_add(lo, widen_u64(callee.end))
+        );
+        if row < count {
+            let _ = skip.try_set(row, true);
+        }
+    }
+    skip
+}
+
 // The types `optimize::optimize` reads for `source` and its parse `ast`
 // (the module with no sugar expansion), or None when the checker does not
 // type the source in Vesper yet or a `let` is inferred a type the AST
@@ -1184,19 +1225,40 @@ pub fn optimizer_types(in source: Str, sink ast: Ast) -> Option[OptimizerTypes] 
         Option::Some(t) => t,
         Option::None => return Option::None,
     };
+    optimizer_rows(inout t.ck.ctx, sink ast, 0, NO_SPAN_LIMIT)
+}
+
+// No upper span: every checked expression belongs to the module.
+pub const NO_SPAN_LIMIT: u64 = 18446744073709551615;
+
+// `optimizer_types` over the checked world `ctx`, for the module `ast`
+// whose spans are its own offsets plus `lo`: the rows of the checked
+// expressions in [`lo`, `hi`], in the module's own offsets.
+pub fn optimizer_rows(inout ctx: Ctx, sink ast: Ast, lo: u64, hi: u64) -> Option[OptimizerTypes] {
     let mut ast = ast;
-    let u8_name = t.ck.ctx.names.intern(in "u8".as_bytes());
-    let u32_name = t.ck.ctx.names.intern(in "u32".as_bytes());
-    let count = t.ck.ctx.world.expr_types.len();
-    let mut codes: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](wrapping_mul(
-        count,
-        OPTIMIZER_ROW_WORDS
-    ));
+    let u8_name = ctx.names.intern(in "u8".as_bytes());
+    let u32_name = ctx.names.intern(in "u32".as_bytes());
+    let count = ctx.world.expr_types.len();
+    let mut codes: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    // The callees of `wrapping_*` calls: the Rust checker never types them
+    // (they are reserved intrinsics), and the optimizer reads a typed callee
+    // as a function that is not the intrinsic.
+    let skip = intrinsic_callee_rows(in ctx, inout ast, lo, count);
+    // The rows of this module, by their index among the world's.
+    let mut mine: ChunkSeq[bool] = ChunkSeq::with_capacity[bool](count);
+    mine.resize(count, false);
     for i in 0..count {
-        let row = t.ck.ctx.world.expr_type_span(i);
-        codes.push(row.start);
-        codes.push(row.end);
-        codes.push(code_of(inout t.ck.ctx, row.ty, u8_name, u32_name));
+        let row = match ctx.world.expr_types.try_get(i) {
+            Option::Some(r) => r,
+            Option::None => return Option::None,
+        };
+        if row.start < lo || row.end > hi || skip.try_get(i).unwrap_or(false) {
+            continue;
+        }
+        let _ = mine.try_set(i, true);
+        codes.push(wrapping_sub(row.start, lo));
+        codes.push(wrapping_sub(row.end, lo));
+        codes.push(code_of(inout ctx, row.ty, u8_name, u32_name));
     }
     // The `let`s with no written type, by the row of their value's span.
     let mut wanted: ChunkSeq[bool] = ChunkSeq::with_capacity[bool](count);
@@ -1210,24 +1272,31 @@ pub fn optimizer_types(in source: Str, sink ast: Ast) -> Option[OptimizerTypes] 
             continue;
         }
         let value = expr_at(in ast, st.value);
-        let row = t.ck.ctx.world.expr_type_index(widen_u64(value.start), widen_u64(value.end));
+        let row = find_span(
+            in ctx.world.expr_types,
+            wrapping_add(lo, widen_u64(value.start)),
+            wrapping_add(lo, widen_u64(value.end))
+        );
         if row < count {
-            wanted.try_set(row, true);
+            let _ = wanted.try_set(row, true);
         }
     }
     let mut inferred: ChunkSeq[u64] = ChunkSeq::new[u64]();
     for i in 0..count {
-        if !wanted.try_get(i).unwrap_or(false) {
+        if !wanted.try_get(i).unwrap_or(false) || !mine.try_get(i).unwrap_or(false) {
             continue;
         }
-        let row = t.ck.ctx.world.expr_type_span(i);
-        let defaulted = default_type(inout t.ck.ctx.types, row.ty);
-        let spelled = ast_type(in t.ck.ctx, inout ast, defaulted);
+        let row = match ctx.world.expr_types.try_get(i) {
+            Option::Some(r) => r,
+            Option::None => return Option::None,
+        };
+        let defaulted = default_type(inout ctx.types, row.ty);
+        let spelled = ast_type(in ctx, inout ast, defaulted);
         if spelled == none() {
             return Option::None;
         }
-        inferred.push(row.start);
-        inferred.push(row.end);
+        inferred.push(wrapping_sub(row.start, lo));
+        inferred.push(wrapping_sub(row.end, lo));
         inferred.push(widen_u64(spelled));
     }
     Option::Some(OptimizerTypes { ast: ast, codes: codes, inferred: inferred })

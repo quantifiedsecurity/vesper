@@ -8,6 +8,8 @@ use @vesper/check-data::util::{
     u64_at, w
 };
 use @vesper/check-data::world::{World, set_by_symbol};
+use @vesper/check-lower-input::{OptimizerTypes, optimizer_rows};
+use @vesper/optimize::{optimize_checked};
 use @vesper/place-ir::{Program};
 use @vesper/place-ir-lower::ast::{Ast as IrAst};
 use @vesper/check-names-packages::{
@@ -65,6 +67,10 @@ use self::region_signatures::{check_region_signatures};
 
 const X_CLOSURE: u8 = 21;
 const INVALID_TYPE_ALIAS: Str = "E0221 invalid, cyclic, or incorrectly applied type alias";
+// A checked span is `module << MODULE_SPAN_SHIFT | offset in the module`.
+const MODULE_SPAN_SHIFT: u32 = 32;
+const MODULE_SPAN_MASK: u64 = 4294967295;
+const AST_OPTIMIZER_TYPES: Str = "E0000 the AST optimizer cannot read a type the checker inferred";
 const INVALID_SUGAR_POLICY: Str = "invalid sugar policy metadata";
 const INVALID_GENERATED_MODULE: Str = "invalid generated module or conflicting mount";
 const INVALID_CODEGEN_BOUNDS: Str = "invalid generated module authority bounds";
@@ -592,6 +598,7 @@ pub fn stage2_lower_dir_with(
         in foreign_sources,
         in root_extra,
         in discovered,
+        false,
         inout err
     )
 }
@@ -603,6 +610,7 @@ pub fn stage2_lower_dir_with_discovery(
     in foreign_sources: ChunkSeq[ForeignSource],
     in root_extra: Slice[u8],
     in discovered: Option[PackageGraph],
+    ast_optimize: bool,
     inout err: ChunkSeq[u8]
 ) -> Option[Lowered] eff [Ffi[StdFs]] {
     let generated = ChunkSeq::new[GeneratedModule]();
@@ -613,6 +621,7 @@ pub fn stage2_lower_dir_with_discovery(
         in root_extra,
         in discovered,
         in generated,
+        ast_optimize,
         inout err
     )
 }
@@ -634,6 +643,7 @@ pub fn stage2_lower_dir_with_codegen(
         in NO_ROOT_EXTRA.as_bytes(),
         in discovered,
         in generated,
+        false,
         inout err
     )
 }
@@ -720,6 +730,7 @@ fn lower_dir_with_modules(
     in root_extra: Slice[u8],
     in discovered: Option[PackageGraph],
     in generated: ChunkSeq[GeneratedModule],
+    ast_optimize: bool,
     inout err: ChunkSeq[u8]
 ) -> Option[Lowered] eff [Ffi[StdFs]] {
     // The `.vsys` imports (ffi.ves), as `ffi_lowering::check_module` reads them.
@@ -752,6 +763,12 @@ fn lower_dir_with_modules(
         },
     };
     let front = assemble_native_front(in encoded.as_slice(), true, sink foreign);
+    if ast_optimize && generated.len() == 0 {
+        return match optimize_library_front(sink front, inout err) {
+            Option::Some(f) => stage2_lower_library_front(sink f, inout err),
+            Option::None => Option::None,
+        };
+    }
     lower_assembled_dir(sink front, in generated, in generated_indices, inout err)
 }
 
@@ -761,6 +778,9 @@ pub struct LibraryFront {
     declarations: Option[CollectedProgram],
     foreign: Foreign,
     scratch: u64,
+    // The graph's bytes, to assemble the modules again for the AST
+    // optimizer's second pass (`optimize_library_front`).
+    encoded: ChunkSeq[u8],
 }
 
 pub fn assemble_library_front(in encoded: Slice[u8], retain: bool) -> LibraryFront {
@@ -793,12 +813,15 @@ fn assemble_native_front(
             Option::None => break,
         }
     }
+    let mut kept: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](encoded.len());
+    kept.extend(in encoded);
     LibraryFront {
         assembly: a,
         modules: mods,
         declarations: Option::None,
         foreign: foreign,
-        scratch: scratch
+        scratch: scratch,
+        encoded: kept
     }
 }
 
@@ -830,6 +853,102 @@ pub fn stage2_lower_library_front(
     lower_assembled_dir(sink front, in generated, in indices, inout err)
 }
 
+/// The front of a library built with the AST optimizer on (`vesper build
+/// --lib` without `--no-opt`): Rust checks the module, runs
+/// `optimize::optimize` over it with the checked expression types, and
+/// checks it again. Here the first check is a whole lowering of `front`
+/// (its checked world gives the types), and the answer is the same
+/// package assembled again with each module's AST optimized
+/// (`optimize_checked`), its shared declarations collected afresh.
+pub fn optimize_library_front(
+    sink front: LibraryFront,
+    inout err: ChunkSeq[u8]
+) -> Option[LibraryFront] {
+    let shared = has_declarations(in front);
+    let retain = front.scratch != 0;
+    let mut encoded: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](front.encoded.len());
+    encoded.extend(in front.encoded.as_slice());
+    // The first lowering must not reset the heap to the front's mark: that
+    // would reclaim `encoded`, which the second assembly still reads.
+    let LibraryFront {
+        assembly: first_assembly,
+        modules: first_modules,
+        declarations: first_declarations,
+        foreign: first_foreign,
+        scratch: _mark,
+        encoded: first_encoded
+    } = front;
+    let unmarked = LibraryFront {
+        assembly: first_assembly,
+        modules: first_modules,
+        declarations: first_declarations,
+        foreign: first_foreign,
+        scratch: 0,
+        encoded: first_encoded
+    };
+    let mut first = match stage2_lower_library_front(sink unmarked, inout err) {
+        Option::Some(l) => l,
+        Option::None => return Option::None,
+    };
+    // The same assembly as `assemble_native_front`, each module optimized
+    // as it is read.
+    let mut front_perm_buf = ChunkSeq::new[u8]();
+    let scratch = if !retain || stage2_heap_mark() == 0 {
+        0
+    } else {
+        front_perm_buf.reserve(FRONT_PERM_BYTES);
+        stage2_heap_mark()
+    };
+    let mut a = assembly_begin_bytes(in encoded.as_slice());
+    let mut mods = ChunkSeq::new[AssembledModule]();
+    loop {
+        match assemble_next_bytes(inout a, in encoded.as_slice()) {
+            Option::Some(m) => {
+                let AssembledModule { ast: ast, file: file, base: base } = m;
+                // The checked world's spans are `module << 32 | offset`.
+                let lo = wrapping_shl_u64(mods.len(), MODULE_SPAN_SHIFT);
+                let rows = match optimizer_rows(
+                    inout first.low.ctx,
+                    sink ast,
+                    lo,
+                    lo | MODULE_SPAN_MASK
+                ) {
+                    Option::Some(r) => r,
+                    Option::None => {
+                        err.extend(in AST_OPTIMIZER_TYPES.as_bytes());
+                        return Option::None;
+                    },
+                };
+                let OptimizerTypes { ast: typed_ast, codes: codes, inferred: inferred } = rows;
+                let (ast2, _changed) = optimize_checked(sink typed_ast, in codes, in inferred);
+                mods.push(sink AssembledModule { ast: ast2, file: file, base: base });
+            },
+            Option::None => break,
+        }
+    }
+    let foreign = first.foreign;
+    let declarations = if shared {
+        Option::Some(collect_program(in mods))
+    } else {
+        Option::None
+    };
+    Option::Some(LibraryFront {
+        assembly: a,
+        modules: mods,
+        declarations: declarations,
+        foreign: foreign,
+        scratch: scratch,
+        encoded: encoded
+    })
+}
+
+fn has_declarations(in front: LibraryFront) -> bool {
+    match front.declarations {
+        Option::Some(_) => true,
+        Option::None => false,
+    }
+}
+
 fn lower_assembled_dir(
     sink front: LibraryFront,
     in generated: ChunkSeq[GeneratedModule],
@@ -841,7 +960,8 @@ fn lower_assembled_dir(
         modules: mods,
         declarations: declarations,
         foreign: foreign,
-        scratch: m_front
+        scratch: m_front,
+        encoded: _encoded
     } = front;
     let front_perm = wrapping_sub(m_front, FRONT_PERM_BYTES);
     let mut a = a0;
