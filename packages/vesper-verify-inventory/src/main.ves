@@ -1,6 +1,7 @@
 // Inventory the exact source tokens before proof-specific parsing and lowering.
 // Clause spellings are contextual, so a candidate can also be an identifier.
 use @vesper/front::diag::diags_new;
+use @vesper/front::kinds::k_comment;
 use @vesper/front::lex::{
     lex_spec_with_limits, max_diagnostics, max_source_bytes, max_tokens, token_end
 };
@@ -14,6 +15,11 @@ const CLAUSES_ENSURES: Str = "ensures";
 const CLAUSES_TRY_ENSURES: Str = "try_ensures";
 const CLAUSES_INVARIANT: Str = "invariant";
 const CLAUSES_DECREASES: Str = "decreases";
+const VERIFY_PREFIX: Str = "// @verify ";
+const LINE_FEED: u8 = 10;
+const CARRIAGE_RETURN: u8 = 13;
+const SPACE: u8 = 32;
+const TAB: u8 = 9;
 const SCANNED: Str = "scanned";
 const LEX_FAILED: Str = "lex-failed";
 const READ_FAILED: Str = "read-failed";
@@ -34,7 +40,57 @@ fn contains_spelling(in text: Slice[u8], whole_token: bool) -> bool {
     false
 }
 
-fn candidates(in source: Slice[u8], inout output: ChunkSeq[u8]) -> bool {
+fn append_span(in kind: Slice[u8], start: u64, end: u64, inout output: ChunkSeq[u8]) {
+    if output.len() != 0 {
+        output.extend(in ",".as_bytes());
+    }
+    output.extend(in "{\"kind\":\"".as_bytes());
+    output.extend(in kind);
+    output.extend(in "\",\"start\":".as_bytes());
+    push_decimal(inout output, start);
+    output.extend(in ",\"end\":".as_bytes());
+    push_decimal(inout output, end);
+    output.extend(in "}".as_bytes());
+}
+
+// The project proof task lifts column-zero annotation comments. Match a
+// lexer-recognized line comment so marker text in strings and blocks is ignored.
+fn adjacent_span(in source: Slice[u8], start: u64, end: u64, inout output: ChunkSeq[u8]) {
+    if start != 0 && source.try_get(wrapping_sub(start, 1)) != Option::Some(LINE_FEED) {
+        return;
+    }
+    let prefix = VERIFY_PREFIX.as_bytes();
+    let clause_start = wrapping_add(start, prefix.len());
+    if clause_start >= end || !source[start..clause_start].eq(in prefix) {
+        return;
+    }
+    let mut clause_end = end;
+    while clause_end > clause_start {
+        let byte = source.try_get(wrapping_sub(clause_end, 1)).unwrap_or(0);
+        if byte != SPACE && byte != TAB && byte != CARRIAGE_RETURN {
+            break;
+        }
+        clause_end = wrapping_sub(clause_end, 1);
+    }
+    let mut word_end = clause_start;
+    while word_end < clause_end {
+        let byte = source.try_get(word_end).unwrap_or(0);
+        if byte == SPACE || byte == TAB {
+            break;
+        }
+        word_end = wrapping_add(word_end, 1);
+    }
+    let kind = source[clause_start..word_end];
+    if word_end < clause_end && contains_spelling(in kind, true) {
+        append_span(in kind, clause_start, clause_end, inout output);
+    }
+}
+
+fn candidates(
+    in source: Slice[u8],
+    inout output: ChunkSeq[u8],
+    inout adjacent: ChunkSeq[u8]
+) -> bool {
     // Other lexer profiles admit additional syntax, such as sugar backticks.
     // A file without any of these spellings needs no tokenization to rule out
     // written occurrences, even when it uses a different lexer profile.
@@ -52,29 +108,24 @@ fn candidates(in source: Slice[u8], inout output: ChunkSeq[u8]) -> bool {
     if tokens.rejected || tokens.limited || diagnostics.code.len() != 0 {
         return false;
     }
-    let mut first = true;
     for i in 0..tokens.kind.len() {
         let start = w32(in tokens.start, i);
         let end = token_end(in tokens, i);
         let text = source[start..end];
         if contains_spelling(in text, true) {
-            if !first {
-                output.extend(in ",".as_bytes());
-            }
-            first = false;
-            output.extend(in "{\"kind\":\"".as_bytes());
-            output.extend(in text);
-            output.extend(in "\",\"start\":".as_bytes());
-            push_decimal(inout output, start);
-            output.extend(in ",\"end\":".as_bytes());
-            push_decimal(inout output, end);
-            output.extend(in "}".as_bytes());
+            append_span(in text, start, end, inout output);
+        } else if tokens.kind.try_get(i) == Option::Some(k_comment()) {
+            adjacent_span(in source, start, end, inout adjacent);
         }
     }
     true
 }
 
-fn append_file(in path: Slice[u8], inout row: ChunkSeq[u8]) -> Str eff [Ffi[StdFs]] {
+fn read_candidates(
+    in path: Slice[u8],
+    inout inline_spans: ChunkSeq[u8],
+    inout adjacent: ChunkSeq[u8]
+) -> Str eff [Ffi[StdFs]] {
     handle Fail[IoError] in {
         let source = read_nofollow_limit(in path, wrapping_add(max_source_bytes(), 1));
         if !source.id.regular {
@@ -83,7 +134,7 @@ fn append_file(in path: Slice[u8], inout row: ChunkSeq[u8]) -> Str eff [Ffi[StdF
             LEX_FAILED
         } else if source.bytes.len() != source.id.size {
             READ_FAILED
-        } else if candidates(in source.bytes.as_slice(), inout row) {
+        } else if candidates(in source.bytes.as_slice(), inout inline_spans, inout adjacent) {
             SCANNED
         } else {
             LEX_FAILED
@@ -100,12 +151,18 @@ fn scan_args() -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Fail[IoError]] {
         return 1;
     }
     for i in 1..arg_count() {
-        let mut row = ChunkSeq::new[u8]();
-        row.extend(in "{\"candidates\":[".as_bytes());
+        let mut inline_spans = ChunkSeq::new[u8]();
+        let mut adjacent = ChunkSeq::new[u8]();
         let status = match arg_bytes(i) {
-            Option::Some(path) => append_file(in path.as_slice(), inout row),
+            Option::Some(path) =>
+                read_candidates(in path.as_slice(), inout inline_spans, inout adjacent),
             Option::None => READ_FAILED,
         };
+        let mut row = ChunkSeq::new[u8]();
+        row.extend(in "{\"candidates\":[".as_bytes());
+        row.extend(in inline_spans.as_slice());
+        row.extend(in "],\"adjacent_candidates\":[".as_bytes());
+        row.extend(in adjacent.as_slice());
         row.extend(in "],\"status\":\"".as_bytes());
         row.extend(in status.as_bytes());
         row.extend(in "\"}\n".as_bytes());
@@ -127,7 +184,9 @@ test {
     fn test_candidates_are_real_tokens_with_byte_offsets() -> bool {
         let input = "// requires\n\"ensures\" requires invariant r#decreases".as_bytes();
         let mut output = ChunkSeq::new[u8]();
-        candidates(in input, inout output)
+        let mut adjacent = ChunkSeq::new[u8]();
+        candidates(in input, inout output, inout adjacent)
+            && adjacent.len() == 0
             && output
                 .as_slice()
                 .eq(
@@ -138,6 +197,24 @@ test {
 
     fn test_an_incomplete_lex_is_not_an_empty_scan() -> bool {
         let mut output = ChunkSeq::new[u8]();
-        !candidates(in "ensures \"".as_bytes(), inout output) && output.len() == 0
+        let mut adjacent = ChunkSeq::new[u8]();
+        !candidates(in "ensures \"".as_bytes(), inout output, inout adjacent)
+            && output.len() == 0
+            && adjacent.len() == 0
+    }
+
+    fn test_adjacent_clauses_keep_full_spans_and_ignore_marker_text() -> bool {
+        let input = "// @verify requires x < 4  \r\n// @verify ensures result == x\n\"// @verify ensures ignored\" /* // @verify ensures ignored */\n  // @verify ensures ignored\n// @verify ensures   \nfn f() {}"
+            .as_bytes();
+        let mut output = ChunkSeq::new[u8]();
+        let mut adjacent = ChunkSeq::new[u8]();
+        candidates(in input, inout output, inout adjacent)
+            && output.len() == 0
+            && adjacent
+                .as_slice()
+                .eq(
+                    in "{\"kind\":\"requires\",\"start\":11,\"end\":25},{\"kind\":\"ensures\",\"start\":40,\"end\":59}"
+                        .as_bytes()
+                )
     }
 }
