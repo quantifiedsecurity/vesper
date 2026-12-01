@@ -8215,6 +8215,76 @@ fn vesper_str_clears_match() {
 /// both settings, both comparisons of a JIT-running host.
 const MIN_STR_CLEARS_EMITTED: u64 = 4;
 
+/// An array indexed through a value the walk holds as a pointer, not a
+/// place (kinetic's `aba`): a call's array result (`axis[0]`), a local
+/// array read for several elements, and a row of a nested array (`e[r][c]`).
+const ARRAY_COPY_BASES: &str = "
+fn get3(in v: [f64; 6], at: u64) -> [f64; 3] {
+    [v[at % 6], v[0], v[at % 5]]
+}
+
+fn from_call(in v: [f64; 6], at: u64) -> f64 {
+    let axis = get3(in v, at);
+    axis[0] * axis[1] + axis[2]
+}
+
+fn call_direct(in v: [f64; 6]) -> f64 {
+    get3(in v, 7)[1]
+}
+
+fn nested(c: f64) -> f64 {
+    let e: [[f64; 3]; 3] = [[1.0, 0.0, c], [0.0, 1.0, 0.0], [c, 0.0, 1.0]];
+    let mut s: f64 = 0.0;
+    for r in 0..3 {
+        for k in 0..3 {
+            s = s + e[r][k] * c;
+        }
+    }
+    s
+}
+
+fn main() -> i64 {
+    let v: [f64; 6] = [1.5, 2.5, 3.5, 4.5, 5.5, 6.5];
+    let a = from_call(in v, 1);
+    let b = call_direct(in v);
+    let c = nested(2.0);
+    wrapping_i64(0)
+}
+";
+
+#[test]
+fn vesper_array_copy_bases_match() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(ARRAY_COPY_BASES);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        let before = EMITTED_HERE.with(std::cell::Cell::get);
+        let total = both("array_copy_bases", &checked.world, true);
+        let emitted = EMITTED_HERE.with(std::cell::Cell::get) - before;
+        eprintln!(
+            "array_copy_bases: {}; {emitted} functions emitted from Vesper",
+            total.summary()
+        );
+        let ran = if cross() { 0 } else { 2 };
+        assert_eq!((total.worlds, total.ran), (2, ran), "{}", total.summary());
+        let min_emitted = if cross() {
+            MIN_ARRAY_COPY_BASES_EMITTED / 2
+        } else {
+            MIN_ARRAY_COPY_BASES_EMITTED
+        };
+        assert!(
+            emitted >= min_emitted,
+            "only {emitted} array copy-base functions came from Vesper (expected {min_emitted})"
+        );
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
+
+/// `ARRAY_COPY_BASES`' functions emitted from Vesper on this test's thread,
+/// both settings, both comparisons of a JIT-running host.
+const MIN_ARRAY_COPY_BASES_EMITTED: u64 = 14;
+
 /// `pop` of a `ChunkSeq` whose `Option` result is dropped or kept in
 /// memory (lean_syntax's `truncate_scope`), through a field of a struct
 /// lent `inout`, and of struct elements.
