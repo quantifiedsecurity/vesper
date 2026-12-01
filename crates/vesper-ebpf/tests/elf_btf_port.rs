@@ -913,3 +913,91 @@ fn elf_section_name_abba() {
         ratios[EPOCHS - 1]
     );
 }
+
+#[test]
+fn btf_enumeration_matches_reference() {
+    use vesper_ebpf::btf::BtfBuilder;
+    type EnumCase<'a> = (&'a str, u32, &'a [(&'a str, i64)]);
+    let cases: &[EnumCase<'_>] = &[
+        ("empty", 4, &[]),
+        (
+            "unsigned32",
+            4,
+            &[("A", 0), ("B", 1), ("MAX", u32::MAX as i64)],
+        ),
+        (
+            "signed32",
+            4,
+            &[("NEG", -1), ("MIN", i32::MIN as i64), ("POS", 42)],
+        ),
+        (
+            "wide_pos",
+            8,
+            &[
+                ("ZERO", 0),
+                ("BIG", (u32::MAX as i64) + 1),
+                ("MAX", i64::MAX),
+            ],
+        ),
+        (
+            "wide_neg",
+            8,
+            &[
+                ("SMALL", (i32::MIN as i64) - 1),
+                ("MIN", i64::MIN),
+                ("ONE", 1),
+            ],
+        ),
+    ];
+    let mut a = BtfBuilder::new();
+    let mut b = BtfBuilder::new();
+    for &(name, size, vals) in cases {
+        assert_eq!(
+            a.enumeration(name, size, vals),
+            b.enumeration_reference(name, size, vals)
+        );
+    }
+    assert_eq!(a.finish(), b.finish());
+}
+
+#[test]
+#[ignore = "ABBA benchmark"]
+fn btf_enumeration_abba() {
+    use vesper_ebpf::btf::BtfBuilder;
+    const ITERS: usize = 2000;
+    const EPOCHS: usize = 15;
+    let vals: &[(&str, i64)] = &[
+        ("A", -10),
+        ("B", 0),
+        ("C", 42),
+        ("D", (u32::MAX as i64) + 1),
+        ("E", i64::MIN),
+    ];
+    let time = |f: &dyn Fn()| {
+        let t = std::time::Instant::now();
+        for _ in 0..ITERS {
+            f();
+        }
+        t.elapsed().as_secs_f64()
+    };
+    let port = || {
+        let mut b = BtfBuilder::new();
+        std::hint::black_box(b.enumeration("test_enum", 8, vals));
+    };
+    let rust = || {
+        let mut b = BtfBuilder::new();
+        std::hint::black_box(b.enumeration_reference("test_enum", 8, vals));
+    };
+    let mut ratios = Vec::new();
+    for _ in 0..EPOCHS {
+        let (a1, b1, b2, a2) = (time(&port), time(&rust), time(&rust), time(&port));
+        ratios.push((a1 + a2) / (b1 + b2));
+    }
+    ratios.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    println!(
+        "btf::enumeration port/rust median {:.3}x [{:.3}, {:.3}]",
+        ratios[EPOCHS / 2],
+        ratios[0],
+        ratios[EPOCHS - 1]
+    );
+}

@@ -697,6 +697,24 @@ impl BtfBuilder {
     }
 
     pub fn enumeration(&mut self, name: &str, size: u32, values: &[(&str, i64)]) -> u32 {
+        #[cfg(vesper_port)]
+        {
+            let names: Vec<u64> = values.iter().map(|v| u64::from(self.str(v.0))).collect();
+            let vals: Vec<u64> = values.iter().map(|v| v.1 as u64).collect();
+            let n = u64::from(self.str(name));
+            let encoded = crate::port_binding::btf_encode_enum(n, u64::from(size), &names, &vals);
+            self.types.extend_from_slice(&encoded);
+            self.count += 1;
+            self.count
+        }
+        #[cfg(not(vesper_port))]
+        {
+            self.enumeration_reference(name, size, values)
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn enumeration_reference(&mut self, name: &str, size: u32, values: &[(&str, i64)]) -> u32 {
         let signed = values.iter().any(|v| v.1 < 0);
         let names: Vec<u32> = values.iter().map(|v| self.str(v.0)).collect();
         let n = self.str(name);
