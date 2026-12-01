@@ -1,5 +1,5 @@
 //! Lower straight-line generator bodies to ordinary constructors and methods.
-use super::{K, Parser};
+use super::{GENERATOR_KEYWORD, K, Parser};
 use crate::ast::*;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -16,6 +16,13 @@ const OPTION_NONE: &str = "Option::None";
 const OPTION_SOME: &str = "Option::Some";
 
 impl Parser<'_> {
+    fn generator_keyword(&mut self) {
+        self.trivia();
+        self.builder.start_node(GENERATOR_KEYWORD);
+        self.bump_token();
+        self.builder.finish_node();
+    }
+
     pub(super) fn at_generator_item(&self, offset: usize) -> bool {
         let head =
             offset + usize::from(matches!(self.nth(offset), K::Copy | K::Affine | K::Linear));
@@ -24,15 +31,31 @@ impl Parser<'_> {
 
     pub(super) fn at_yield(&self) -> bool {
         self.at_word(0, YIELD)
-            && !self.bound_values.contains(YIELD)
-            && !matches!(self.nth(1), K::Dot | K::ColonColon | K::LBracket | K::Eq)
-            && (self.nth(1) != K::LParen
+            && !matches!(self.nth(1), K::Dot | K::ColonColon | K::Eq)
+            && (!matches!(self.nth(1), K::LParen | K::LBracket)
                 || self.tokens[self.index(1)].span.start != self.span().end)
+            && (!self.bound_values.contains(YIELD)
+                || matches!(
+                    self.nth(1),
+                    K::Lower
+                        | K::Upper
+                        | K::SelfKw
+                        | K::Int
+                        | K::SuffixedInt
+                        | K::Float
+                        | K::SuffixedFloat
+                        | K::String
+                        | K::True
+                        | K::False
+                        | K::LBrace
+                        | K::If
+                        | K::Match
+                ))
     }
 
     pub(super) fn yield_expr(&mut self) -> Expr {
         let start = self.start();
-        self.bump_token();
+        self.generator_keyword();
         let bare = |kind| {
             matches!(
                 kind,
@@ -41,7 +64,7 @@ impl Parser<'_> {
         };
         let delegate = self.at_word(0, FROM) && !bare(self.nth(1));
         if delegate {
-            self.bump_token();
+            self.generator_keyword();
             self.eat(K::Inout);
         }
         let value = if bare(self.kind()) {
@@ -79,7 +102,7 @@ impl Parser<'_> {
     pub(super) fn generator_function(&mut self, start: usize) -> Function {
         let mode_span = self.span();
         let mode = self.mode().unwrap_or(Mode::Affine);
-        self.bump_token(); // contextual `gen`
+        self.generator_keyword();
         let old_rows = self.row_names.clone();
         let old_values = self.bound_values.mark();
         let header = self.function_header();

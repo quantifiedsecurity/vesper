@@ -250,6 +250,9 @@ const W_BOOL: u8 = 33;
 const W_USIZE: u8 = 34;
 const W_ISIZE: u8 = 35;
 const W_WHILE: u8 = 36;
+const W_GEN: u8 = 37;
+const W_YIELD: u8 = 38;
+const W_FROM: u8 = 39;
 
 // The identifier words Tier 0 tests, by spelling (0 for none): one length
 // test and at most a few byte comparisons per identifier.
@@ -266,6 +269,9 @@ fn word_of(in src: Slice[u8], s: u64, e: u64) -> u8 {
             return W_I8;
         }
     } else if n == 3 {
+        if is(in src, s, e, in "gen".as_bytes()) {
+            return W_GEN;
+        }
         if is(in src, s, e, in "hot".as_bytes()) {
             return W_HOT;
         }
@@ -312,6 +318,9 @@ fn word_of(in src: Slice[u8], s: u64, e: u64) -> u8 {
             return W_F64;
         }
     } else if n == 4 {
+        if is(in src, s, e, in "from".as_bytes()) {
+            return W_FROM;
+        }
         if is(in src, s, e, in "cold".as_bytes()) {
             return W_COLD;
         }
@@ -334,6 +343,9 @@ fn word_of(in src: Slice[u8], s: u64, e: u64) -> u8 {
             return W_BOOL;
         }
     } else if n == 5 {
+        if is(in src, s, e, in "yield".as_bytes()) {
+            return W_YIELD;
+        }
         if is(in src, s, e, in "while".as_bytes()) {
             return W_WHILE;
         }
@@ -864,6 +876,75 @@ fn sig_kind(in sk: ChunkSeq[u8], p: u64, offset: u64) -> u8 {
     }
 }
 
+fn suspension_start(before: u8) -> bool {
+    before == K_EOF
+        || before == K_L_BRACE
+        || before == K_R_BRACE
+        || before == K_SEMI
+        || before == K_FAT_ARROW
+        || before == K_EQ
+        || before == K_L_PAREN
+        || before == K_L_BRACKET
+        || before == K_COMMA
+        || before == K_RETURN
+}
+
+fn suspension_operand(k: u8) -> bool {
+    k == K_LOWER
+        || k == K_UPPER
+        || k == K_INT
+        || k == K_FLOAT
+        || k == K_STRING
+        || k == K_L_BRACE
+        || k == K_L_PAREN
+        || k == K_L_BRACKET
+        || k == K_MINUS
+        || k == K_BANG
+        || k == K_TILDE
+        || k == K_TRUE
+        || k == K_FALSE
+        || k == K_SELF_KW
+        || k == K_IF
+        || k == K_MATCH
+}
+
+fn generator_keyword(
+    in src: Slice[u8],
+    in t: Tokens,
+    in sk: ChunkSeq[u8],
+    in sig: ChunkSeq[u32],
+    p: u64,
+    e: u64,
+    w: u8,
+    before: u8,
+    after: u8
+) -> bool {
+    if w == W_GEN {
+        return before != K_FN
+            && before != K_DOT
+            && before != K_COLON_COLON
+            && before != K_LET
+            && (after == K_FN || after == K_ARROW || after == K_EFF || after == K_L_BRACE);
+    }
+    if w == W_YIELD {
+        return suspension_start(before)
+            && suspension_operand(after)
+            && ((after != K_L_PAREN && after != K_L_BRACKET)
+                || e != w32(in t.start, w32(in sig, wrapping_add(p, 1))));
+    }
+    if w == W_FROM && p > 0 && (after == K_INOUT || suspension_operand(after)) {
+        let i = w32(in sig, wrapping_sub(p, 1));
+        let before_yield = if p > 1 {
+            sig_kind(in sk, wrapping_sub(p, 2), 0)
+        } else {
+            K_EOF
+        };
+        return suspension_start(before_yield)
+            && is(in src, w32(in t.start, i), token_end(in t, i), in "yield".as_bytes());
+    }
+    false
+}
+
 // The class of an identifier (`K::Lower` in `classify`).
 const LEGACY_USAGE_MARKER: Str = "mod";
 
@@ -908,6 +989,7 @@ fn classify_lower(
         || is_tiled_decl
         || is_field_temp
         || is_loop_keyword(w, before, after)
+        || generator_keyword(in src, in t, in sk, in sig, p, e, w, before, after)
     {
         C_KEYWORD_CONTROL
     } else if before == K_FN || after == K_L_PAREN {

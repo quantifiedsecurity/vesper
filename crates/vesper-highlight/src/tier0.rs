@@ -140,6 +140,7 @@ struct Tok {
     start: usize,
     end: usize,
     in_type: bool,
+    generator_keyword: bool,
     recovered: bool,
 }
 
@@ -217,6 +218,9 @@ pub fn highlight_tier0_with_limit(
             start,
             end,
             in_type: types > 0,
+            generator_keyword: token
+                .parent()
+                .is_some_and(|node| node.kind() == parser::GENERATOR_KEYWORD),
             recovered: recovering > 0 || kind == K::Error,
         });
     }
@@ -284,6 +288,7 @@ pub fn highlight_tier0_tokens_with_limit(
             start: t.span.start,
             end: t.span.end,
             in_type: false,
+            generator_keyword: false,
             recovered: t.kind == K::Error,
         });
     }
@@ -502,6 +507,27 @@ fn classify(src: &str, toks: &[Tok], token_mode: bool) -> Vec<HighlightSpan> {
                     && before.is_some_and(|b| matches!(b, K::LBrace | K::Comma))
                     && after == Some(K::Lower)
                     && lookahead(2) == Some(K::Colon);
+                let generator = match word {
+                    "gen" => {
+                        !matches!(before, Some(K::Fn | K::Dot | K::ColonColon | K::Let))
+                            && matches!(after, Some(K::Fn | K::Arrow | K::Eff | K::LBrace))
+                    }
+                    "yield" if token_mode => {
+                        suspension_start(before)
+                            && next(i).is_some_and(|next| {
+                                suspension_operand(next.kind)
+                                    && (!matches!(next.kind, K::LParen | K::LBracket)
+                                        || t.end != next.start)
+                            })
+                    }
+                    "from" if token_mode => prev(i).is_some_and(|previous| {
+                        text(previous) == "yield"
+                            && suspension_start(p.checked_sub(2).map(|p| toks[sig[p]].kind))
+                            && after
+                                .is_some_and(|kind| kind == K::Inout || suspension_operand(kind))
+                    }),
+                    _ => false,
+                };
                 if word == parser::LEGACY_USAGE_MARKER
                     && matches!(before, Some(K::Colon | K::Plus))
                     && matches!(after, Some(K::Copy | K::Affine | K::Linear))
@@ -515,7 +541,9 @@ fn classify(src: &str, toks: &[Tok], token_mode: bool) -> Vec<HighlightSpan> {
                     C::WireEndianScalar
                 } else if before == Some(K::At) && word == "proof" {
                     C::DocProofAnchor
-                } else if (before == Some(K::At) && word == "fip")
+                } else if t.generator_keyword
+                    || generator
+                    || (before == Some(K::At) && word == "fip")
                     || is_tiled_decl
                     || is_field_temp
                     || is_loop_keyword(word, before, after)
@@ -598,6 +626,45 @@ fn classify(src: &str, toks: &[Tok], token_mode: bool) -> Vec<HighlightSpan> {
         spans.push(span);
     }
     spans
+}
+
+fn suspension_start(before: Option<K>) -> bool {
+    before.is_none_or(|kind| {
+        matches!(
+            kind,
+            K::LBrace
+                | K::RBrace
+                | K::Semi
+                | K::FatArrow
+                | K::Eq
+                | K::LParen
+                | K::LBracket
+                | K::Comma
+                | K::Return
+        )
+    })
+}
+
+fn suspension_operand(kind: K) -> bool {
+    matches!(
+        kind,
+        K::Lower
+            | K::Upper
+            | K::Int
+            | K::Float
+            | K::String
+            | K::LBrace
+            | K::LParen
+            | K::LBracket
+            | K::Minus
+            | K::Bang
+            | K::Tilde
+            | K::True
+            | K::False
+            | K::SelfKw
+            | K::If
+            | K::Match
+    )
 }
 
 /// `loop`, `while`, `for`, `break`, `continue` and `let mut` are contextual words (they stay valid

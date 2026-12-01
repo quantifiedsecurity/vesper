@@ -59,6 +59,8 @@ pub const SUGAR_PAT: SyntaxKind = SyntaxKind(218);
 /// script loader derives and checks the entry before executable parsing.
 pub const SCRIPT_CLI_ATTRIBUTE: SyntaxKind = SyntaxKind(227);
 pub const SCRIPT_CLI_RANGE: SyntaxKind = SyntaxKind(228);
+/// Contextual `gen`, `yield` or `from` in a parsed generator form.
+pub const GENERATOR_KEYWORD: SyntaxKind = SyntaxKind(229);
 pub const SCRIPT_CLI_NAME: &str = "cli";
 pub const SCRIPT_CLI_ANNOTATION: &str = "@cli";
 pub const SCRIPT_CLI_RANGE_WORD: &str = "is";

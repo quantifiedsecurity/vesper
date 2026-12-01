@@ -696,6 +696,21 @@ fn tier0_latency_on_a_200_line_file_is_measured() {
 
 /// Contextual and escaped names are highlighted as identifiers.
 #[test]
+fn generator_control_words_are_contextual() {
+    let src =
+        "fn gen() {} fn yield() {}\n gen fn values() -> i64 { yield 1; yield from inout source; }";
+    for mode in [highlight_tier0_tokens, highlight_tier0] {
+        let spans = mode(src).unwrap();
+        assert_eq!(class_of(src, &spans, "gen", 0), C::FunctionIdent);
+        assert_eq!(class_of(src, &spans, "gen", 1), C::KeywordControl);
+        assert_eq!(class_of(src, &spans, "yield", 0), C::FunctionIdent);
+        assert_eq!(class_of(src, &spans, "yield", 1), C::KeywordControl);
+        assert_eq!(class_of(src, &spans, "yield", 2), C::KeywordControl);
+        assert_eq!(class_of(src, &spans, "from", 0), C::KeywordControl);
+    }
+}
+
+#[test]
 fn contextual_keywords_used_as_names_are_identifiers() {
     let src = "effect E { fn e() -> u64; }
 fn effect() -> u64 { 1 }
