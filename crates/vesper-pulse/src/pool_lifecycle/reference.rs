@@ -67,3 +67,13 @@ pub fn should_wake(
 pub fn poll_failures_exhausted(failures: u64) -> bool {
     failures >= MAX_POLL_FAILURES
 }
+
+/// `notify_target` found no parked worker.
+pub const NO_TARGET: u64 = u64::MAX;
+
+pub fn notify_target(states: &[u8]) -> u64 {
+    let first = |want: u64| states.iter().position(|&s| u64::from(s) == want);
+    first(STATE_PARKED_CV)
+        .or_else(|| first(STATE_PARKED_DRIVER))
+        .map_or(NO_TARGET, |i| i as u64)
+}

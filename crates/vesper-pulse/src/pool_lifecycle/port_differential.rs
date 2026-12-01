@@ -9,9 +9,21 @@ const OPEN_BITS: [u64; 2] = [1 << 63, 1 << 31];
 const COUNTS: [u64; 9] = [0, 1, 2, 3, 4, 255, 1 << 31, (1 << 63) - 1, u64::MAX];
 const STATES: [u64; 5] = [0, 1, 2, 3, u64::MAX];
 const FAILURES: u64 = 8;
+const NOTIFY_STATES: [u8; 4] = [0, 1, 2, 255];
+const NOTIFY_ALPHABET: usize = NOTIFY_STATES.len();
+const NOTIFY_EXHAUSTIVE_LEN: usize = 6;
+const NOTIFY_RANDOM_CASES: u64 = 5_000;
+const NOTIFY_RANDOM_MAX_LEN: usize = 64;
+const FIRST_MIX_SHIFT: u32 = 30;
+const SECOND_MIX_SHIFT: u32 = 27;
+const FINAL_MIX_SHIFT: u32 = 31;
+const SPLITMIX_GAMMA: u64 = 0x9e37_79b9_7f4a_7c15;
+const SPLITMIX_MIX1: u64 = 0xbf58_476d_1ce4_e5b9;
+const SPLITMIX_MIX2: u64 = 0x94d0_49bb_1331_11eb;
 const MAX_REPORTED: u64 = 5;
 const FLAG_BITS: u32 = 5;
 const BENCH_ROUNDS: u64 = 1000;
+const BENCH_STATES: [u8; 8] = [0, 0, 0, 0, 0, 0, 2, 1];
 const BENCH_EPOCHS: usize = 30;
 const BENCH_WARMUP_EPOCHS: usize = 2;
 const BENCH_OPERATIONS_PER_WINDOW: usize = 8;
@@ -119,11 +131,50 @@ fn port_matches_the_rust_lifecycle() {
             port::poll_failures_exhausted(failures),
         );
     }
+    notify_cases(&mut c);
     println!(
         "flip-gate differential differences={} cases={}",
         c.differences, c.cases
     );
     assert_eq!(c.differences, 0, "the Vesper lifecycle differs from Rust");
+}
+
+/// Every state vector up to NOTIFY_EXHAUSTIVE_LEN long over the three states, plus
+/// unknown bytes, then random longer ones.
+fn notify_cases(c: &mut Counter) {
+    let mut check = |states: &[u8]| {
+        c.check(
+            "notify_target",
+            format!("{states:?}"),
+            reference::notify_target(states),
+            port::notify_target(states),
+        );
+    };
+    check(&[]);
+    for len in 1..=NOTIFY_EXHAUSTIVE_LEN {
+        for code in 0..NOTIFY_ALPHABET.pow(len as u32) {
+            let states: Vec<u8> = (0..len)
+                .map(|i| NOTIFY_STATES[(code / NOTIFY_ALPHABET.pow(i as u32)) % NOTIFY_ALPHABET])
+                .collect();
+            check(&states);
+        }
+    }
+    let mut state = 1u64;
+    for _ in 0..NOTIFY_RANDOM_CASES {
+        let len = 1 + (mix(&mut state) as usize) % NOTIFY_RANDOM_MAX_LEN;
+        let states: Vec<u8> = (0..len)
+            .map(|_| NOTIFY_STATES[(mix(&mut state) as usize) % NOTIFY_ALPHABET])
+            .collect();
+        check(&states);
+    }
+}
+
+fn mix(state: &mut u64) -> u64 {
+    *state = state.wrapping_add(SPLITMIX_GAMMA);
+    let mut z = *state;
+    z = (z ^ (z >> FIRST_MIX_SHIFT)).wrapping_mul(SPLITMIX_MIX1);
+    z = (z ^ (z >> SECOND_MIX_SHIFT)).wrapping_mul(SPLITMIX_MIX2);
+    z ^ (z >> FINAL_MIX_SHIFT)
 }
 
 /// A worker's wake and park path: the wake action, the park timeout, the
@@ -147,6 +198,7 @@ macro_rules! rounds {
                 sum += u64::from($life::finish_completes(i % 4, 1 + i % 2));
                 sum += u64::from($life::close_completes(open | (i % 3), open, true));
                 sum += $life::live_count(open | i, open);
+                sum += $life::notify_target(&BENCH_STATES);
             }
         }
         sum

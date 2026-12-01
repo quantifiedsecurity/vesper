@@ -42,3 +42,9 @@ pub fn should_wake(
 pub fn poll_failures_exhausted(failures: u64) -> bool {
     port::poll_failures_exhausted(failures)
 }
+
+pub use super::reference::NO_TARGET;
+
+pub fn notify_target(states: &[u8]) -> u64 {
+    port::notify_target(states)
+}

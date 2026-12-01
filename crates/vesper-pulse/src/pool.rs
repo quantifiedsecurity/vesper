@@ -549,17 +549,10 @@ impl<C> Shared<C> {
         if self.parked.load(SeqCst) == 0 {
             return;
         }
-        if let Some(i) = self
-            .workers
-            .iter()
-            .position(|w| w.state.load(SeqCst) == PARKED_CV)
-            .or_else(|| {
-                self.workers
-                    .iter()
-                    .position(|w| w.state.load(SeqCst) == PARKED_DRIVER)
-            })
-        {
-            self.wake_worker(i);
+        let states: Vec<u8> = self.workers.iter().map(|w| w.state.load(SeqCst)).collect();
+        let target = life::notify_target(&states);
+        if target != life::NO_TARGET {
+            self.wake_worker(target as usize);
         }
     }
     fn wake_all(&self) {
