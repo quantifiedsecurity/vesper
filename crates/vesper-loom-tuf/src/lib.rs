@@ -612,6 +612,7 @@ fn expires_text(ts: jiff::Timestamp) -> String {
 }
 
 /// The canonical-JSON text of the `expires` field with `value`.
+#[cfg(test)]
 fn expires_field(value: &str) -> String {
     format!("\"expires\":\"{value}\"")
 }
@@ -622,17 +623,12 @@ fn expires_field(value: &str) -> String {
 /// signature fail to verify, never verify.
 fn normalize_expires(payload: Vec<u8>, raw: &str, ts: jiff::Timestamp) -> Vec<u8> {
     let normalized = expires_text(ts);
-    if normalized == raw {
-        return payload;
+    let mut out = Vec::new();
+    if binding::tuf_normalize_expires(&payload, raw.as_bytes(), normalized.as_bytes(), &mut out) {
+        out
+    } else {
+        payload
     }
-    let field = expires_field(raw).into_bytes();
-    let Some(at) = payload.windows(field.len()).position(|w| w == field) else {
-        return payload;
-    };
-    let mut out = payload[..at].to_vec();
-    out.extend_from_slice(expires_field(&normalized).as_bytes());
-    out.extend_from_slice(&payload[at + field.len()..]);
-    out
 }
 
 /// A decoded `keys` entry of root or delegation metadata.
@@ -2632,6 +2628,92 @@ mod tests {
         ratios.sort_by(|a, b| a.partial_cmp(b).unwrap());
         println!(
             "tuf::check_targets_expiry port/rust median {:.3}x [{:.3}, {:.3}]",
+            ratios[EPOCHS / 2],
+            ratios[0],
+            ratios[EPOCHS - 1]
+        );
+    }
+
+    fn normalize_expires_reference(payload: Vec<u8>, raw: &str, ts: jiff::Timestamp) -> Vec<u8> {
+        let normalized = expires_text(ts);
+        if normalized == raw {
+            return payload;
+        }
+        let field = expires_field(raw).into_bytes();
+        let Some(at) = payload.windows(field.len()).position(|w| w == field) else {
+            return payload;
+        };
+        let mut out = payload[..at].to_vec();
+        out.extend_from_slice(expires_field(&normalized).as_bytes());
+        out.extend_from_slice(&payload[at + field.len()..]);
+        out
+    }
+
+    #[test]
+    fn vesper_normalize_expires_matches_reference() {
+        let ts: jiff::Timestamp = "2030-01-02T03:04:05.123000000Z".parse().unwrap();
+        let cases = [
+            (
+                br#"{"_type":"root","expires":"2030-01-02T03:04:05.123000Z","version":1}"#.to_vec(),
+                "2030-01-02T03:04:05.123000Z",
+            ),
+            (
+                br#"{"_type":"root","expires":"2030-01-02T03:04:05.123Z","version":1}"#.to_vec(),
+                "2030-01-02T03:04:05.123Z",
+            ),
+            (
+                br#"{"_type":"root","version":1}"#.to_vec(),
+                "2030-01-02T03:04:05.123000Z",
+            ),
+            (b"".to_vec(), "2030-01-02T03:04:05.123000Z"),
+        ];
+        for (payload, raw) in cases {
+            assert_eq!(
+                normalize_expires(payload.clone(), raw, ts),
+                normalize_expires_reference(payload, raw, ts),
+                "raw={raw}"
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "ABBA benchmark"]
+    fn abba_normalize_expires() {
+        const ITERS: usize = 2000;
+        const EPOCHS: usize = 15;
+        let ts: jiff::Timestamp = "2030-01-02T03:04:05.123000000Z".parse().unwrap();
+        let raw = "2030-01-02T03:04:05.123000Z";
+        let payload =
+            br#"{"_type":"root","expires":"2030-01-02T03:04:05.123000Z","version":1}"#.to_vec();
+        let time = |f: &dyn Fn()| {
+            let t = std::time::Instant::now();
+            for _ in 0..ITERS {
+                f();
+            }
+            t.elapsed().as_secs_f64()
+        };
+        let port = || {
+            std::hint::black_box(normalize_expires(
+                std::hint::black_box(payload.clone()),
+                raw,
+                ts,
+            ));
+        };
+        let rust = || {
+            std::hint::black_box(normalize_expires_reference(
+                std::hint::black_box(payload.clone()),
+                raw,
+                ts,
+            ));
+        };
+        let mut ratios = Vec::new();
+        for _ in 0..EPOCHS {
+            let (a1, b1, b2, a2) = (time(&port), time(&rust), time(&rust), time(&port));
+            ratios.push((a1 + a2) / (b1 + b2));
+        }
+        ratios.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        println!(
+            "tuf::normalize_expires port/rust median {:.3}x [{:.3}, {:.3}]",
             ratios[EPOCHS / 2],
             ratios[0],
             ratios[EPOCHS - 1]

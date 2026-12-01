@@ -27,6 +27,7 @@ unsafe extern "C" {
     fn vesper_loom_tuf_tuf_check_targets_expiry(nodes: *mut u64, max_depth: i64, max_roles: i64) -> i64;
     fn vesper_loom_tuf_tuf_decode_key(key_json: i64, public: *mut u64, keyid: *mut u64) -> i64;
     fn vesper_loom_tuf_tuf_encode_checkpoint_json(schema_version: i64, timestamp_version: i64, snapshot_version: i64, repo_id: *mut u64, bootstrap_sha256: *mut u64, verified_at: *mut u64, checksum: *mut u64, roots_flat: *mut u64, root_lens: *mut u64, role_names_flat: *mut u64, role_name_lens: *mut u64, role_versions: *mut u64) -> i64;
+    fn vesper_loom_tuf_tuf_normalize_expires(payload: *mut u64, raw: *mut u64, normalized: *mut u64, out: *mut u64) -> i64;
     fn vesper_loom_tuf_tuf_parse_checkpoint_json(b: *mut u64, out: *mut u64, roots_flat: *mut u64, root_lens: *mut u64, role_spans: *mut u64, role_vers: *mut u64) -> i64;
     fn vesper_loom_tuf_tuf_parse_meta_role(doc: i64, nums: *mut u64, blob: *mut u64) -> i64;
     fn vesper_loom_tuf_tuf_parse_root(doc: i64, nums: *mut u64, blob: *mut u64) -> i64;
@@ -116,6 +117,15 @@ pub fn tuf_encode_checkpoint_json(schema_version: u64, timestamp_version: u64, s
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_slice(repo_id, |view_repo_id| vesper_port_abi::with_slice(bootstrap_sha256, |view_bootstrap_sha256| vesper_port_abi::with_slice(verified_at, |view_verified_at| vesper_port_abi::with_slice(checksum, |view_checksum| vesper_port_abi::with_slice(roots_flat, |view_roots_flat| vesper_port_abi::with_slice(root_lens, |view_root_lens| vesper_port_abi::with_slice(role_names_flat, |view_role_names_flat| vesper_port_abi::with_slice(role_name_lens, |view_role_name_lens| vesper_port_abi::with_slice(role_versions, |view_role_versions| unsafe { vesper_loom_tuf_tuf_encode_checkpoint_json(schema_version as i64, timestamp_version as i64, snapshot_version as i64, view_repo_id, view_bootstrap_sha256, view_verified_at, view_checksum, view_roots_flat, view_root_lens, view_role_names_flat, view_role_name_lens, view_role_versions) })))))))));
     unsafe { vesper_port_abi::seq_take::<u8>(RUNTIME, raw as u64) }
+}
+
+/// Calls `tuf_normalize_expires` of the Vesper library `loom_tuf` (`vesper_loom_tuf_tuf_normalize_expires`).
+pub fn tuf_normalize_expires(payload: &[u8], raw: &[u8], normalized: &[u8], out: &mut Vec<u8>) -> bool {
+    // SAFETY: `vesper_loom_tuf_tuf_normalize_expires` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw_ = vesper_port_abi::with_slice(payload, |view_payload| vesper_port_abi::with_slice(raw, |view_raw| vesper_port_abi::with_slice(normalized, |view_normalized| vesper_port_abi::with_seq_mut(RUNTIME, out, |seq_out| unsafe { vesper_loom_tuf_tuf_normalize_expires(view_payload, view_raw, view_normalized, seq_out) }))));
+    raw_ != 0
 }
 
 /// Calls `tuf_parse_checkpoint_json` of the Vesper library `loom_tuf` (`vesper_loom_tuf_tuf_parse_checkpoint_json`).
