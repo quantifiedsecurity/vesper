@@ -564,3 +564,72 @@ fn native_walk_decision_cost() {
         vesper.as_secs_f64() / rust.as_secs_f64()
     );
 }
+
+/// ABBA for the `register_locals` swap over every function of every corpus
+/// stage: Rust `register_locals` against Vesper `native_walk_register_locals`
+/// alone (encoded beforehand) and with input encoding + result decoding.
+#[test]
+#[ignore = "timing; CHECK_HARNESS_SPEED=1"]
+fn register_locals_cost() {
+    if !speed() {
+        return;
+    }
+    let entry = register_locals_entry();
+    let empty = BTreeMap::new();
+    let mut cases: Vec<(&World, &FunctionIr, bool, Vec<u8>)> = vec![];
+    for s in stages() {
+        for f in s.program.functions.values() {
+            for nested in [false, true] {
+                if let Some(bytes) = function_input(s.world, f, &empty, nested) {
+                    cases.push((s.world, f, nested, bytes));
+                }
+            }
+        }
+    }
+    let encode = time(|| {
+        for (w, f, nested, _) in &cases {
+            std::hint::black_box(function_input(w, f, &empty, *nested));
+        }
+    });
+    eprintln!(
+        "register_locals encode: {encode:?} for {} calls",
+        cases.len()
+    );
+    abba(
+        "register locals",
+        &mut || {
+            time(|| {
+                for (w, f, nested, _) in &cases {
+                    std::hint::black_box(register_locals(w, f, &empty, *nested));
+                }
+            })
+        },
+        &mut || {
+            time(|| {
+                for (_, _, _, bytes) in &cases {
+                    std::hint::black_box(entry.words(bytes));
+                }
+            })
+        },
+    );
+    abba(
+        "register locals with encode and decode",
+        &mut || {
+            time(|| {
+                for (w, f, nested, _) in &cases {
+                    std::hint::black_box(register_locals(w, f, &empty, *nested));
+                }
+            })
+        },
+        &mut || {
+            time(|| {
+                for (w, f, nested, _) in &cases {
+                    let bytes = function_input(w, f, &empty, *nested).unwrap();
+                    std::hint::black_box(native_walk_words::decode_register_locals(
+                        &entry.words(&bytes),
+                    ));
+                }
+            })
+        },
+    );
+}
