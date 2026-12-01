@@ -23,7 +23,8 @@ use @vesper/codegen-calls::instances::{
     IVars, Syms, cmp_names, discover_roots, program_facts, syms_new
 };
 use @vesper/codegen-scalar::{
-    NESTED_CALLS_ENTRY, codegen_scalar_body_plan_bytes_why, codegen_scalar_body_plan_prefix_why
+    NESTED_CALLS_ENTRY, codegen_scalar_body_plan_bytes_why, codegen_scalar_body_plan_prefix_why,
+    codegen_scalar_body_plan_bytes_with_homes
 };
 use @vesper/codegen-scalar::refusals::{
     WHY_ENUM_FACTS, WHY_HEADER_HOIST, WHY_INSTANCE, WHY_NO_GRAPH, why_of
@@ -889,13 +890,16 @@ pub fn main_from_input(
     in foreign: Slice[u8]
 ) -> (ChunkSeq[u64], ChunkSeq[u64]) {
     let fn_count = can.len();
-    // Everything from here to the copy of the plans is scratch (about 2 GiB
-    // for hybrid_parse): the plans are copied to the heap's top, the heap is
-    // reset here, and they are copied back down (no hole reserved for them,
-    // which took twice the input, #2931).
+    // Keep the result homes from the split-local pass: both queries use
+    // the same rewritten graph and aggregate placement decisions.
     let planned_from = stage2_heap_mark();
-    let (plans, whys) = codegen_scalar_body_plan_bytes_why(in input, in foreign);
-    let mut r#out: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let (plans, whys, homes) = codegen_scalar_body_plan_bytes_with_homes(in input, in foreign);
+    let mut r#out = ChunkSeq::with_capacity[u64](add(
+        add(plans.len(), PLAN_HEADER_WORDS),
+        homes.len()
+    ));
+    let mut want = ChunkSeq::with_capacity[u8](fn_count);
+    want.resize(fn_count, 0);
     let mut why = whys;
     let mut j: u64 = 0;
     loop {
@@ -907,30 +911,35 @@ pub fn main_from_input(
         let start = add(j, PLAN_HEADER_WORDS);
         // A handler's nested calls (`NESTED_CALLS_ENTRY`) name no graph
         // of `p`; they pass through for `call_words_of`.
-        if function >= NESTED_CALLS_ENTRY || can_plan(in can, function) {
-            for x in j..add(start, n) {
-                r#out.push(u64_of(in plans, x));
-            }
+        let end = add(start, n);
+        if function >= NESTED_CALLS_ENTRY {
+            r#out.extend(in plans[j..end]);
+        } else if can_plan(in can, function) {
+            r#out.extend(in plans[j..end]);
+            let ok = want.try_set(function, 1);
         } else {
             let ok = why.try_set(function, why_of(WHY_ENUM_FACTS, 0));
         }
-        j = add(start, n);
+        j = end;
     }
-    // The planner's scratch is freed before `result_home_words`, whose own
-    // scratch is about as large (aegis, ebpf, fmt and highlight ran out of
-    // memory with both); the input stays.
-    let (kept_plans, kept_why) = keep_two(in r#out, in why, planned_from);
-    let homes_from = stage2_heap_mark();
-    let homes = planned_homes(in kept_plans, in input, fn_count);
-    let mut with_homes: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](add(
-        add(kept_plans.len(), PLAN_HEADER_WORDS),
-        homes.len()
-    ));
-    with_homes.extend(in kept_plans.as_slice());
-    with_homes.push(HOMES_ENTRY);
-    with_homes.push(homes.len());
-    with_homes.extend(in homes.as_slice());
-    keep_two(in with_homes, in kept_why, homes_from)
+    r#out.push(HOMES_ENTRY);
+    let size_at = r#out.len();
+    r#out.push(0);
+    let first = r#out.len();
+    let mut at: u64 = 0;
+    for fi in 0..fn_count {
+        let count = u64_of(in homes, inc(at));
+        let end = add(add(at, HOME_HEADER_WORDS), count);
+        if want.try_get(fi).unwrap_or(0) != 0 && end <= homes.len() {
+            r#out.extend(in homes[at..end]);
+        } else {
+            r#out.push(HOMES_UNPLANNED);
+            r#out.push(0);
+        }
+        at = end;
+    }
+    let ok = r#out.try_set(size_at, wrapping_sub(r#out.len(), first));
+    keep_two(in r#out, in why, planned_from)
 }
 
 // `a` and `b` kept below `from` and everything above it freed: copied to
@@ -967,23 +976,6 @@ fn can_plan(in can: Slice[u8], function: u64) -> bool {
 // The result homes of the graphs that `plans` (body plan entries) has a
 // plan for, out of `count` program graphs: `plan` is not run on the graphs
 // the plain gate keeps from the hook (#2893).
-fn planned_homes(in plans: ChunkSeq[u64], in input: Slice[u8], count: u64) -> ChunkSeq[u64] {
-    let mut want: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    want.resize(count, 0);
-    let mut j: u64 = 0;
-    loop {
-        if add(j, PLAN_HEADER_WORDS) > plans.len() {
-            break;
-        }
-        let function = u64_of(in plans, j);
-        if function < count {
-            let ok = want.try_set(function, 1);
-        }
-        j = add(add(j, PLAN_HEADER_WORDS), u64_of(in plans, inc(j)));
-    }
-    result_home_words_of(in input, in want.as_slice(), true)
-}
-
 // `put_program_section`'s pool and path tables.
 fn put_pool_and_paths(inout o: ChunkSeq[u64], in p: Program) {
     o.push(p.pool_count());

@@ -23,8 +23,11 @@ use @vesper/check-data::types::{default_type};
 use @vesper/place-ir::{Program, read_program};
 use @vesper/place-ir::codes::{Op, Pat};
 use super::{
-    END, Env, FN_FIP, H_FIELD, H_PLACE, H_RESULT, NONE32, graph_of, in_place, leaves_new, plan,
+    END, Env, FN_FIP, G, H_FIELD, H_PLACE, H_RESULT, NONE32, graph_of, in_place, leaves_new, plan,
     read_env, scalar_enum_words, split_locals, split_words, starts_with, syms_new
+};
+use super::room::{
+    ROOM_ROWS, before_graph, enter, keep_room, leave, respine_pass, room_new, scratch
 };
 
 pub const HOMES_LISTED: u64 = 0;
@@ -65,29 +68,33 @@ pub fn result_home_words_of(in bytes: Slice[u8], in want: Slice[u8], only: bool)
         // A split local's graph plans its homes around the split (#2924).
         let reads = split_locals(inout e, inout c, in p, inout g, in syms);
         plan(inout e, inout c, in p, inout g, in syms);
-        let status_at = r#out.len();
-        r#out.push(HOMES_LISTED);
-        r#out.push(0);
-        let mut count: u64 = 0;
-        // The value's index among the graph's values (`values.keys()`).
-        let mut index: u64 = 0;
-        for v in 0..g.nv {
-            let listed = u32_at(in g.vty, v) != NONE32;
-            let home = g.home(n32(v));
-            if home.kind == H_RESULT && listed {
-                r#out.push(index);
-                count = inc(count);
-            } else if home.kind == H_PLACE || (home.kind == H_FIELD && in_place(in g, home)) {
-                let ok = r#out.try_set(status_at, HOMES_ELSEWHERE);
-            }
-            if listed {
-                index = inc(index);
-            }
-        }
-        let ok = r#out.try_set(inc(status_at), count);
+        put_result_homes(in g, inout r#out);
         syms.reset();
     }
     r#out
+}
+
+fn put_result_homes(in g: G, inout r#out: ChunkSeq[u64]) {
+    let status_at = r#out.len();
+    r#out.push(HOMES_LISTED);
+    r#out.push(0);
+    let mut count: u64 = 0;
+    // The value's index among the graph's values (`values.keys()`).
+    let mut index: u64 = 0;
+    for v in 0..g.nv {
+        let listed = u32_at(in g.vty, v) != NONE32;
+        let home = g.home(n32(v));
+        if home.kind == H_RESULT && listed {
+            r#out.push(index);
+            count = inc(count);
+        } else if home.kind == H_PLACE || (home.kind == H_FIELD && in_place(in g, home)) {
+            let ok = r#out.try_set(status_at, HOMES_ELSEWHERE);
+        }
+        if listed {
+            index = inc(index);
+        }
+    }
+    let ok = r#out.try_set(inc(status_at), count);
 }
 
 // The words before a split local's leaves (symbol, leaf count) and before
@@ -115,111 +122,142 @@ const PATTERN_BODY: u64 = 3;
 // read whose one use is the next instruction's binding of a split local.
 // A field home is a value `aggregates::plan` builds in a field of the
 // later constructor `parent` (`Home::Field`).
-pub fn split_plan_words(inout e: Env, inout c: Ctx, in p: Program) -> ChunkSeq[u64] {
+pub fn split_plan_words(
+    inout e: Env,
+    inout c: Ctx,
+    in p: Program,
+    collect_homes: bool
+) -> (ChunkSeq[u64], ChunkSeq[u64]) {
     let mut syms = syms_new();
-    let mut r#out: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut r#out = ChunkSeq::with_capacity[u64](ROOM_ROWS);
+    let mut homes = if collect_homes {
+        ChunkSeq::with_capacity[u64](ROOM_ROWS)
+    } else {
+        ChunkSeq::new[u64]()
+    };
+    let mut room = room_new(inout e, inout syms, 0);
     for fi in 0..p.fn_count() {
+        let b = before_graph(in c, in e, in syms, 0);
         if (e.fn_bits(p.function(fi).name) & FN_FIP) != 0 {
             r#out.push(0);
             r#out.push(0);
             r#out.push(0);
             r#out.push(0);
-            continue;
-        }
-        let mut g = graph_of(in p, inout c, inout syms, fi);
-        let reads = split_locals(inout e, inout c, in p, inout g, in syms);
-        let count_at = r#out.len();
-        r#out.push(0);
-        let mut count: u64 = 0;
-        for li in 0..g.lsym.len() {
-            let mut leaves = leaves_new();
-            let ty = default_type(inout c.types, u32_at(in g.lty, li));
-            if u8_at(in g.split, li) == 0 || !split_words(inout e, inout c, ty, inout leaves) {
-                continue;
+            if collect_homes {
+                homes.push(HOMES_UNPLANNED);
+                homes.push(0);
             }
-            count = inc(count);
-            r#out.push(w(u32_at(in g.lsym, li)));
-            r#out.push(leaves.pa.len());
-            for leaf in 0..leaves.pa.len() {
-                let xa = u64_at(in leaves.pa, leaf);
-                let xn = u64_at(in leaves.pn, leaf);
-                let mut live: u64 = 0;
-                let mut read = u64_at(in reads.head, li);
-                loop {
-                    if read == END {
-                        break;
-                    }
-                    let ya = u64_at(in reads.ra, read);
-                    let yn = u64_at(in reads.rn, read);
-                    if starts_with(in leaves.syms, xa, xn, in reads.rs, ya, yn)
-                        || starts_with(in reads.rs, ya, yn, in leaves.syms, xa, xn)
-                    {
-                        live = 1;
-                    }
-                    read = u64_at(in reads.next, read);
-                }
-                r#out.push(live);
-                r#out.push(xn);
-                for j in 0..xn {
-                    r#out.push(w(u32_at(in leaves.syms, add(xa, j))));
-                }
-            }
-        }
-        let ok = r#out.try_set(count_at, count);
-        let sources_at = r#out.len();
-        r#out.push(0);
-        let mut sources: u64 = 0;
-        for b in 0..g.nb {
-            let blk = p.block(add(g.b0, b));
-            for at in 1..blk.ic {
-                let first = p.inst(add(blk.i0, wrapping_sub(at, 1)));
-                let second = p.inst(add(blk.i0, at));
-                if first.op != Op::Read || second.op != Op::Bind {
+        } else {
+            let mut g = graph_of(in p, inout c, inout syms, fi);
+            let reads = split_locals(inout e, inout c, in p, inout g, in syms);
+            let count_at = r#out.len();
+            r#out.push(0);
+            let mut count: u64 = 0;
+            for li in 0..g.lsym.len() {
+                let mut leaves = leaves_new();
+                let ty = default_type(inout c.types, u32_at(in g.lty, li));
+                if u8_at(in g.split, li) == 0 || !split_words(inout e, inout c, ty, inout leaves) {
                     continue;
                 }
-                let value = n32(p.op(second.a));
-                let pattern = inc(second.a);
-                if value == first.dest
-                    && g.uses_of(value) == 1
-                    && p.op(pattern) == Pat::Bind
-                    && g.split_local(in syms, n32(p.op(add(pattern, PATTERN_BODY))))
-                {
-                    r#out.push(w(value));
-                    sources = inc(sources);
+                count = inc(count);
+                r#out.push(w(u32_at(in g.lsym, li)));
+                r#out.push(leaves.pa.len());
+                for leaf in 0..leaves.pa.len() {
+                    let xa = u64_at(in leaves.pa, leaf);
+                    let xn = u64_at(in leaves.pn, leaf);
+                    let mut live: u64 = 0;
+                    let mut read = u64_at(in reads.head, li);
+                    loop {
+                        if read == END {
+                            break;
+                        }
+                        let ya = u64_at(in reads.ra, read);
+                        let yn = u64_at(in reads.rn, read);
+                        if starts_with(in leaves.syms, xa, xn, in reads.rs, ya, yn)
+                            || starts_with(in reads.rs, ya, yn, in leaves.syms, xa, xn)
+                        {
+                            live = 1;
+                        }
+                        read = u64_at(in reads.next, read);
+                    }
+                    r#out.push(live);
+                    r#out.push(xn);
+                    for j in 0..xn {
+                        r#out.push(w(u32_at(in leaves.syms, add(xa, j))));
+                    }
                 }
             }
+            let ok = r#out.try_set(count_at, count);
+            let sources_at = r#out.len();
+            r#out.push(0);
+            let mut sources: u64 = 0;
+            for b in 0..g.nb {
+                let blk = p.block(add(g.b0, b));
+                for at in 1..blk.ic {
+                    let first = p.inst(add(blk.i0, wrapping_sub(at, 1)));
+                    let second = p.inst(add(blk.i0, at));
+                    if first.op != Op::Read || second.op != Op::Bind {
+                        continue;
+                    }
+                    let value = n32(p.op(second.a));
+                    let pattern = inc(second.a);
+                    if value == first.dest
+                        && g.uses_of(value) == 1
+                        && p.op(pattern) == Pat::Bind
+                        && g.split_local(in syms, n32(p.op(add(pattern, PATTERN_BODY))))
+                    {
+                        r#out.push(w(value));
+                        sources = inc(sources);
+                    }
+                }
+            }
+            let ok = r#out.try_set(sources_at, sources);
+            plan(inout e, inout c, in p, inout g, in syms);
+            let fields_at = r#out.len();
+            r#out.push(0);
+            let mut fields: u64 = 0;
+            for v in 0..g.nv {
+                let home = g.home(n32(v));
+                if home.kind == H_FIELD {
+                    r#out.push(v);
+                    r#out.push(home.a);
+                    r#out.push(home.b);
+                    r#out.push(home.c);
+                    fields = inc(fields);
+                }
+            }
+            let ok = r#out.try_set(fields_at, fields);
+            // The values `plan` builds inside a write's destination, each with
+            // the destination's name: the walk makes the write itself nothing.
+            let placed_at = r#out.len();
+            r#out.push(0);
+            let mut placed: u64 = 0;
+            for v in 0..g.nv {
+                let home = g.home(n32(v));
+                if home.kind == H_PLACE {
+                    r#out.push(v);
+                    r#out.push(home.a);
+                    placed = inc(placed);
+                }
+            }
+            let ok = r#out.try_set(placed_at, placed);
+            if collect_homes {
+                put_result_homes(in g, inout homes);
+            }
+            syms.reset();
         }
-        let ok = r#out.try_set(sources_at, sources);
-        plan(inout e, inout c, in p, inout g, in syms);
-        let fields_at = r#out.len();
-        r#out.push(0);
-        let mut fields: u64 = 0;
-        for v in 0..g.nv {
-            let home = g.home(n32(v));
-            if home.kind == H_FIELD {
-                r#out.push(v);
-                r#out.push(home.a);
-                r#out.push(home.b);
-                r#out.push(home.c);
-                fields = inc(fields);
+        let kept = add(r#out.len(), homes.len());
+        if scratch(in room, b, in c, in e, in syms, 0, kept) {
+            let outside = enter(in room);
+            respine_pass(inout c, inout e, inout syms);
+            leave(inout room, outside, b.mark);
+        }
+        if keep_room(inout room, inout e, inout syms, kept) {
+            r#out.reserve(ROOM_ROWS);
+            if collect_homes {
+                homes.reserve(ROOM_ROWS);
             }
         }
-        let ok = r#out.try_set(fields_at, fields);
-        // The values `plan` builds inside a write's destination, each with
-        // the destination's name: the walk makes the write itself nothing.
-        let placed_at = r#out.len();
-        r#out.push(0);
-        let mut placed: u64 = 0;
-        for v in 0..g.nv {
-            let home = g.home(n32(v));
-            if home.kind == H_PLACE {
-                r#out.push(v);
-                r#out.push(home.a);
-                placed = inc(placed);
-            }
-        }
-        let ok = r#out.try_set(placed_at, placed);
-        syms.reset();
     }
-    r#out
+    (r#out, homes)
 }
