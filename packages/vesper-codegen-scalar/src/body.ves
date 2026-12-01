@@ -560,6 +560,9 @@ pub const INST_BOX_NEW: u64 = 133;
 // `INST_BOX_NEW` of a value coerced to a trait object, `Box[dyn T]`
 // (#3987): the vtable of the value's type is data the emitter builds.
 pub const INST_DYN_BOX_NEW: u64 = 134;
+// `INST_PROJECT` of a field that is itself a struct or enum kept in memory:
+// the field's words copied into zeroed storage (`Codegen::expr`'s `Field` arm).
+pub const INST_PROJECT_COPY: u64 = 135;
 // A struct field read by value (#2811): `Codegen::expr`'s `Field` arm
 // copies its words from the field's address into fresh zeroed storage.
 pub const INST_READ_FIELD_COPY: u64 = 36;
@@ -4262,10 +4265,7 @@ impl Gen {
             }
             let base_ty = n32(u64_at(in h.vty, u64_at(in ops, 0)));
             let res_lane = self.body_lane(i.ty);
-            if self.body_lane(base_ty) != LANE_PRODUCT
-                || res_lane == 0
-                || res_lane == LANE_PRODUCT
-            {
+            if self.body_lane(base_ty) != LANE_PRODUCT || res_lane == 0 {
                 return false;
             }
             let field_sym = n32(self.program.op(inc(i.a)));
@@ -4294,9 +4294,19 @@ impl Gen {
             if !found {
                 return false;
             }
-            kind = INST_PROJECT;
-            extra.push(off);
-            extra.push(res_lane);
+            if res_lane == LANE_PRODUCT {
+                let size = self.body_product_size(i.ty);
+                if size == 0 || size % WORD_BYTES != 0 {
+                    return false;
+                }
+                kind = INST_PROJECT_COPY;
+                extra.push(off);
+                extra.push(size);
+            } else {
+                kind = INST_PROJECT;
+                extra.push(off);
+                extra.push(res_lane);
+            }
         } else if i.op == Op::Vector {
             // `Isa::supported[P]` is the module's answer, an `iconst`; every
             // other vector operation stays the walk's (#3985).
@@ -4496,6 +4506,7 @@ impl Gen {
         if kind != INST_DATA
             && kind != INST_BOX_NEW
             && kind != INST_DYN_BOX_NEW
+            && kind != INST_PROJECT_COPY
             && kind != INST_WORDS_CALL
             && kind != INST_SEQ
             && kind != INST_EXIT_SRET

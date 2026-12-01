@@ -10900,3 +10900,58 @@ fn vesper_dyn_box_drop_bodies_match() {
         assert!(total.is_clean(), "{}", total.summary());
     });
 }
+
+/// A struct field projected out of a call's struct result (the warp
+/// recovery port's `scan(..).pto`): its words are copied into zeroed
+/// storage.
+const PROJECT_COPY_FUNCTIONS: [&str; 1] = ["inner_of"];
+
+const PROJECT_COPY: &str = "
+copy struct Inner {
+    a: u64,
+    b: u64
+}
+copy struct Outer {
+    x: u64,
+    inner: Inner
+}
+fn make(n: u64) -> Outer {
+    if n == 0 {
+        Outer { x: 1, inner: Inner { a: 2, b: 3 } }
+    } else {
+        make(wrapping_sub(n, 1))
+    }
+}
+fn inner_of(n: u64) -> Inner {
+    if n == 0 {
+        make(1).inner
+    } else {
+        inner_of(wrapping_sub(n, 1))
+    }
+}
+fn main() -> u64 {
+    let i = inner_of(2);
+    wrapping_add(i.a, i.b)
+}
+";
+
+#[test]
+fn vesper_project_copy_bodies_match() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(PROJECT_COPY);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        EMITTED_NAMES.with(|n| n.borrow_mut().clear());
+        let total = both("project_copy", &checked.world, true);
+        let names = EMITTED_NAMES.with(|n| n.take());
+        eprintln!("project_copy: {}; emitted {names:?}", total.summary());
+        for f in PROJECT_COPY_FUNCTIONS {
+            assert!(
+                names.iter().any(|n| n == f),
+                "{f} was not emitted from Vesper ({names:?})"
+            );
+        }
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
