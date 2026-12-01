@@ -489,7 +489,10 @@ impl Runner {
             .canonicalize()
             .map_err(io("canonicalize store", self.store.root()))?;
         for host in &prepared.hosts {
-            if full.starts_with(host) || host.starts_with(&full) {
+            if crate::binding::build_paths_overlap_sym(
+                full.starts_with(host),
+                host.starts_with(&full),
+            ) {
                 return Err(RequestError::LayoutOverlap {
                     what: "destination",
                     path: full,
@@ -501,7 +504,10 @@ impl Runner {
         // Both directions: replacing an ancestor of the store or scratch
         // area would delete it along with the old destination.
         for area in [&store_root, &self.scratch] {
-            if full.starts_with(area) || area.starts_with(&full) {
+            if crate::binding::build_paths_overlap_sym(
+                full.starts_with(area),
+                area.starts_with(&full),
+            ) {
                 return Err(bad("overlaps the store or scratch area"));
             }
         }

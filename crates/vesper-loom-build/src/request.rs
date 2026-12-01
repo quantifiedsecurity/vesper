@@ -193,7 +193,10 @@ impl BuildRequest {
                         second: spec.guest_path.clone(),
                     });
                 }
-                if canon.starts_with(other_canon) || other_canon.starts_with(&canon) {
+                if binding::build_paths_overlap_sym(
+                    canon.starts_with(other_canon),
+                    other_canon.starts_with(&canon),
+                ) {
                     return Err(RequestError::OverlappingHostInputs {
                         first: other_canon.clone(),
                         second: canon,

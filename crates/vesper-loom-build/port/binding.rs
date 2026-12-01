@@ -30,6 +30,7 @@ unsafe extern "C" {
     fn vesper_loom_build_build_identity_missing_mask(builder_source: *mut u64, sandbox_source: *mut u64, cas_source: *mut u64, engine_dependencies: *mut u64, rustc: *mut u64, host_target: *mut u64) -> i64;
     fn vesper_loom_build_build_label_ok(value: *mut u64, allow_empty: i64) -> i64;
     fn vesper_loom_build_build_manifest_decode_check(schema: *mut u64, encoded: *mut u64, raw: *mut u64) -> i64;
+    fn vesper_loom_build_build_paths_overlap_sym(a_in_b: i64, b_in_a: i64) -> i64;
     fn vesper_loom_build_build_request_header_check(version_ok: i64, protocol_ok: i64, is_build_script: i64, network_denied: i64, component: *mut u64) -> i64;
     fn vesper_loom_build_build_request_step_kind_id(step: i64) -> i64;
     fn vesper_loom_build_build_request_version_ok(version: i64) -> i64;
@@ -141,6 +142,15 @@ pub fn build_manifest_decode_check(schema: &str, encoded: &[u8], raw: &[u8]) -> 
     // every handle passed is owned or borrowed as its mode requires.
     let raw_ = vesper_port_abi::with_str(schema, |view_schema| vesper_port_abi::with_slice(encoded, |view_encoded| vesper_port_abi::with_slice(raw, |view_raw| unsafe { vesper_loom_build_build_manifest_decode_check(view_schema, view_encoded, view_raw) })));
     raw_ as u64
+}
+
+/// Calls `build_paths_overlap_sym` of the Vesper library `loom_build` (`vesper_loom_build_build_paths_overlap_sym`).
+pub fn build_paths_overlap_sym(a_in_b: bool, b_in_a: bool) -> bool {
+    // SAFETY: `vesper_loom_build_build_paths_overlap_sym` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_loom_build_build_paths_overlap_sym(a_in_b as i64, b_in_a as i64) };
+    raw != 0
 }
 
 /// Calls `build_request_header_check` of the Vesper library `loom_build` (`vesper_loom_build_build_request_header_check`).
