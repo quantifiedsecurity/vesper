@@ -1,0 +1,338 @@
+// Closure lifting for Lean extraction (`tests/common/lean_words.rs`
+// `closures_of` / `add_closures`): lifts `Op::Closure` instructions in
+// lowered Place IR into top-level `$lambda_{owner}_{dest}` functions and
+// records `(owner, dest, name, captures)`.
+
+use @vesper/check-data::{pack_text};
+use @vesper/check-data::names::{Names};
+use @vesper/check-data::types::{TyKind, TyPass};
+use @vesper/check-data::util::{add, inc, inc32, n32, push_decimal, u32_at, u64_at, w};
+use @vesper/check-data::world::{set_by_symbol};
+use @vesper/place-ir::{FnRow, Program};
+use @vesper/place-ir::codes::{Op};
+use @vesper/place-ir-lower::ast::{Ex, FnR, Pm, X_CLOSURE};
+use @vesper/place-ir-lower::lower::{FreeNames, L, closure_free_names, free_names_new, lower_fn};
+
+const NONE32: u32 = 4294967295;
+const PAIR_WORDS: u64 = 2;
+const PARAM_PATH_COUNT_OFFSET: u64 = 2;
+const PARAM_FIXED_WORDS: u64 = 6;
+const HEADER_RESULT_EFFECTS_WORDS: u64 = 2;
+const UNDERSCORE_BYTE: u8 = 95;
+const SPACE_BYTE: u8 = 32;
+const LAMBDA_PREFIX: Str = "$lambda_";
+
+pub copy struct LiftedClosure {
+    owner: u32,
+    dest: u64,
+    name: u32,
+    // captured slot symbols: caps[cap_start..cap_start+cap_count]
+    cap_start: u64,
+    cap_count: u64,
+}
+
+pub struct LiftedClosures {
+    closures: ChunkSeq[LiftedClosure],
+    caps: ChunkSeq[u32],
+}
+
+copy struct ClosureSpec {
+    dest: u64,
+    name: u32,
+    cap_start: u64,
+    cap_count: u64,
+    param_start: u64,
+    param_count: u64,
+    result: u32,
+    effects: u32,
+    body: u64,
+}
+
+struct ClosureSpecs {
+    specs: ChunkSeq[ClosureSpec],
+    params: ChunkSeq[Pm],
+    caps: ChunkSeq[u32],
+}
+
+fn by_sym(in table: ChunkSeq[u32], key: u32) -> u32 {
+    if w(key) < table.len() {
+        u32_at(in table, w(key))
+    } else {
+        0
+    }
+}
+
+fn fn_locals(in program: Program, func: FnRow) -> ChunkSeq[u32] {
+    let mut pos = func.ha;
+    let np = program.op(pos);
+    pos = inc(pos);
+    for _ in 0..np {
+        let k = program.op(add(pos, PARAM_PATH_COUNT_OFFSET));
+        pos = add(pos, add(PARAM_FIXED_WORDS, k));
+    }
+    pos = add(pos, HEADER_RESULT_EFFECTS_WORDS);
+    let nb = program.op(pos);
+    pos = inc(add(pos, wrapping_mul(nb, PAIR_WORDS)));
+    let nc = program.op(pos);
+    pos = inc(add(pos, nc));
+    let nv = program.op(pos);
+    pos = inc(add(pos, wrapping_mul(nv, PAIR_WORDS)));
+    let nl = program.op(pos);
+    pos = inc(pos);
+    let mut locals: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    for _ in 0..nl {
+        let name = n32(program.op(pos));
+        let ty = n32(program.op(inc(pos)));
+        set_by_symbol(inout locals, name, inc32(ty));
+        pos = add(pos, PAIR_WORDS);
+    }
+    locals
+}
+
+fn alias_lookup(in program: Program, aliases_at: u64, target: u32) -> u32 {
+    let count = program.op(aliases_at);
+    let mut pos = inc(aliases_at);
+    for _ in 0..count {
+        if n32(program.op(pos)) == target {
+            return n32(program.op(inc(pos)));
+        }
+        pos = add(pos, PAIR_WORDS);
+    }
+    NONE32
+}
+
+fn lambda_name(inout names: Names, owner: u32, dest: u64) -> u32 {
+    let mut bytes: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    bytes.extend(in LAMBDA_PREFIX.as_bytes());
+    names.write(owner, inout bytes);
+    bytes.push(UNDERSCORE_BYTE);
+    push_decimal(inout bytes, dest);
+    names.intern(in bytes.as_slice())
+}
+
+fn build_pool_to_ex(in low: L) -> ChunkSeq[u32] {
+    let mut map: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    for i in 0..low.ast.exs.len() {
+        let ex = low.ast.ex(i);
+        if ex.kind == X_CLOSURE {
+            set_by_symbol(inout map, n32(ex.a), inc32(n32(i)));
+        }
+    }
+    map
+}
+
+fn build_world_fn_map(in low: L, world_fn_count: u64) -> ChunkSeq[u32] {
+    let mut map: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    for i in 0..world_fn_count {
+        let func = low.ast.function(i);
+        set_by_symbol(inout map, func.name, inc32(n32(i)));
+    }
+    map
+}
+
+fn closures_of(
+    inout low: L,
+    func: FnRow,
+    in pool_to_ex: ChunkSeq[u32],
+    inout free_state: FreeNames
+) -> ClosureSpecs {
+    let mut r#out = ClosureSpecs {
+        specs: ChunkSeq::new[ClosureSpec](),
+        params: ChunkSeq::new[Pm](),
+        caps: ChunkSeq::new[u32](),
+    };
+    let locals = fn_locals(in low.program, func);
+    for b_idx in 0..func.bc {
+        let block = low.program.block(add(func.b0, b_idx));
+        for i_idx in 0..block.ic {
+            let inst = low.program.inst(add(block.i0, i_idx));
+            if inst.op != Op::Closure {
+                continue;
+            }
+            let pool_id = n32(low.program.op(inst.a));
+            let ex_plus = by_sym(in pool_to_ex, pool_id);
+            if ex_plus == 0 {
+                continue;
+            }
+            let ex = low.ast.ex(wrapping_sub(w(ex_plus), 1));
+            if ex.kind != X_CLOSURE {
+                continue;
+            }
+            if low.ctx.types.kind(inst.ty) != TyKind::Fn {
+                continue;
+            }
+            let (free, _) = closure_free_names(in low.ast, in low.ctx.names, inout free_state, ex);
+            let cap_start = r#out.caps.len();
+            let param_start = r#out.params.len();
+            for k in 0..free.len() {
+                let n = u32_at(in free, k);
+                let slot = alias_lookup(in low.program, inc(inst.a), n);
+                if slot == NONE32 {
+                    continue;
+                }
+                let ty_plus = by_sym(in locals, slot);
+                if ty_plus == 0 {
+                    return r#out;
+                }
+                let ty = n32(wrapping_sub(w(ty_plus), 1));
+                r#out.params.push(Pm {
+                    name: n,
+                    pass: TyPass::Sink,
+                    proj_start: 0,
+                    proj_count: 0,
+                    ty: ty,
+                    s0: ex.s0,
+                    s1: ex.s1,
+                });
+                r#out.caps.push(slot);
+            }
+            let arity = low.ctx.types.arity(inst.ty);
+            for k in 0..ex.n {
+                let mut param = low.ast.param(add(ex.b, k));
+                if k < arity {
+                    param.pass = low.ctx.types.param_pass(inst.ty, k);
+                    param.ty = low.ctx.types.arg(inst.ty, k);
+                }
+                r#out.params.push(param);
+            }
+            let node = low.ctx.types.node(inst.ty);
+            let effects = low.ctx.types.row_type(node.r2);
+            let name = lambda_name(inout low.ctx.names, func.name, w(inst.dest));
+            r#out.specs.push(ClosureSpec {
+                dest: w(inst.dest),
+                name: name,
+                cap_start: cap_start,
+                cap_count: wrapping_sub(r#out.caps.len(), cap_start),
+                param_start: param_start,
+                param_count: wrapping_sub(r#out.params.len(), param_start),
+                result: node.r,
+                effects: effects,
+                body: ex.c,
+            });
+        }
+    }
+    r#out
+}
+
+fn add_closures(
+    inout low: L,
+    func: FnRow,
+    generic_start: u64,
+    generic_count: u64,
+    in pool_to_ex: ChunkSeq[u32],
+    inout free_state: FreeNames,
+    inout lifted: LiftedClosures
+) {
+    let found = closures_of(inout low, func, in pool_to_ex, inout free_state);
+    for s_idx in 0..found.specs.len() {
+        let spec = match found.specs.try_get(s_idx) {
+            Option::Some(s) => s,
+            Option::None => continue,
+        };
+        let ast_param_start = low.ast.pms.len();
+        for p_idx in 0..spec.param_count {
+            let param = match found.params.try_get(add(spec.param_start, p_idx)) {
+                Option::Some(p) => p,
+                Option::None => continue,
+            };
+            let _ = low.ast.add_param(param);
+        }
+        let new_ast_fn = low.ast.fns.len();
+        low.ast.add_function(FnR {
+            key: spec.name,
+            name: spec.name,
+            has_body: true,
+            constant: false,
+            body: spec.body,
+            param_start: ast_param_start,
+            param_count: spec.param_count,
+            result: spec.result,
+            effects: spec.effects,
+            generic_start: generic_start,
+            generic_count: generic_count,
+            cap_start: 0,
+            cap_count: 0,
+            owner: spec.name,
+            ext_start: 0,
+            ext_count: 0,
+        });
+        let prev_fns = low.program.fns.len();
+        lower_fn(inout low, new_ast_fn);
+        if low.program.fns.len() > prev_fns {
+            let ir = low.program.function(prev_fns);
+            let out_cap_start = lifted.caps.len();
+            for c_idx in 0..spec.cap_count {
+                lifted.caps.push(u32_at(in found.caps, add(spec.cap_start, c_idx)));
+            }
+            lifted.closures.push(LiftedClosure {
+                owner: func.name,
+                dest: spec.dest,
+                name: spec.name,
+                cap_start: out_cap_start,
+                cap_count: spec.cap_count,
+            });
+            add_closures(
+                inout low,
+                ir,
+                generic_start,
+                generic_count,
+                in pool_to_ex,
+                inout free_state,
+                inout lifted
+            );
+        }
+    }
+}
+
+pub fn lift_closures(inout low: L, world_fn_count: u64) -> LiftedClosures {
+    let mut lifted = LiftedClosures {
+        closures: ChunkSeq::new[LiftedClosure](),
+        caps: ChunkSeq::new[u32](),
+    };
+    let pool_to_ex = build_pool_to_ex(in low);
+    let world_fns = build_world_fn_map(in low, world_fn_count);
+    let mut free_state = free_names_new();
+    let initial_fns = low.program.fns.len();
+    for i in 0..initial_fns {
+        let func = low.program.function(i);
+        let ast_parent_plus = by_sym(in world_fns, func.name);
+        if ast_parent_plus != 0 {
+            let parent_fn = low.ast.function(wrapping_sub(w(ast_parent_plus), 1));
+            add_closures(
+                inout low,
+                func,
+                parent_fn.generic_start,
+                parent_fn.generic_count,
+                in pool_to_ex,
+                inout free_state,
+                inout lifted
+            );
+        }
+    }
+    lifted
+}
+
+pub fn format_lifted_closures(in lifted: LiftedClosures, in names: Names) -> ChunkSeq[u64] {
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    for i in 0..lifted.closures.len() {
+        let c = match lifted.closures.try_get(i) {
+            Option::Some(v) => v,
+            Option::None => continue,
+        };
+        r#out.extend(in "closure ".as_bytes());
+        names.write(c.owner, inout r#out);
+        r#out.push(SPACE_BYTE);
+        push_decimal(inout r#out, c.dest);
+        r#out.push(SPACE_BYTE);
+        names.write(c.name, inout r#out);
+        r#out.extend(in " [".as_bytes());
+        for k in 0..c.cap_count {
+            if k > 0 {
+                r#out.extend(in ", ".as_bytes());
+            }
+            names.write(u32_at(in lifted.caps, add(c.cap_start, k)), inout r#out);
+        }
+        r#out.extend(in "]\n".as_bytes());
+    }
+    pack_text(in r#out)
+}

@@ -22,6 +22,8 @@
 mod check_harness;
 #[path = "common/check_words.rs"]
 mod check_words;
+#[path = "common/ir_lower_words.rs"]
+mod ir_lower_words;
 #[path = "common/ir_words.rs"]
 mod ir_words;
 #[path = "common/lean_words.rs"]
@@ -1180,4 +1182,93 @@ fn wide_literals_match_rust() {
         }
     }
     assert!(compared >= sources.len(), "only {compared} texts compared");
+}
+
+fn lift_closures_entry(optimize: bool) -> &'static Entry {
+    static ON: OnceLock<Entry> = OnceLock::new();
+    static OFF: OnceLock<Entry> = OnceLock::new();
+    let cell = if optimize { &ON } else { &OFF };
+    cell.get_or_init(|| package().entry("lean_lift_closures", optimize))
+}
+
+fn rust_lifted_closures_text(world: &World) -> String {
+    let lifted = lift(world);
+    let mut out = String::new();
+    for (owner, dest, name, captures) in &lifted.closures {
+        use std::fmt::Write;
+        let _ = writeln!(
+            out,
+            "closure {owner} {dest} {name} [{}]",
+            captures.join(", ")
+        );
+    }
+    out
+}
+
+fn vesper_lifted_closures_text(world: &World, optimize: bool) -> Option<String> {
+    let reference = vesper::ir::lower_world(world);
+    let (input, _) = ir_lower_words::lower_input(world, &reference)?;
+    Some(lift_closures_entry(optimize).text(&input))
+}
+
+#[test]
+fn lifted_closures_match_rust_on_the_corpus() {
+    let mut compared = 0usize;
+    let mut closures = 0usize;
+    let bad = differential(
+        "lean closure lift",
+        |c| {
+            let text = rust_lifted_closures_text(&c.world);
+            closures += text.lines().count();
+            text
+        },
+        |c| match vesper_lifted_closures_text(&c.world, true) {
+            Some(text) => {
+                compared += 1;
+                text
+            }
+            None => rust_lifted_closures_text(&c.world),
+        },
+    );
+    eprintln!("lean closure lift: {compared} worlds compared, {closures} lifted closures");
+    assert_eq!(bad, 0, "lifted closure mismatches on the corpus");
+}
+
+#[test]
+fn lifted_closures_match_rust_on_closure_cases() {
+    let sources = [
+        "fn apply(f: fn(i64) -> i64, x: i64) -> i64 { f(x) }
+         fn add_k(k: i64, x: i64) -> i64 { apply(|y: i64| wrapping_add(y, k), x) }",
+        "fn apply2(f: fn(i64) -> i64, x: i64) -> i64 { f(x) }
+         fn pair_cap(a: i64, b: i64, x: i64) -> i64 {
+             let c = wrapping_add(a, b);
+             apply2(|y: i64| wrapping_add(wrapping_add(y, a), c), x)
+         }",
+        "fn apply_g[T](f: fn(sink T) -> T, sink x: T) -> T { f(sink x) }
+         fn id_cap[T](sink x: T, y: i64) -> T {
+             apply_g(|sink z: T| { let _ = y; z }, sink x)
+         }",
+        "fn apply_n(f: fn(i64) -> i64, x: i64) -> i64 { f(x) }
+         fn nested_cap(k: i64, x: i64) -> i64 {
+             apply_n(|y: i64| apply_n(|z: i64| wrapping_add(y, z), k), x)
+         }",
+    ];
+    for src in &sources {
+        let parsed = vesper::parser::parse(src);
+        assert!(
+            parsed.diagnostics.is_empty(),
+            "{src}: {:?}",
+            parsed.diagnostics
+        );
+        let checked = vesper::check::check(&parsed.module);
+        assert!(
+            checked.diagnostics.is_empty(),
+            "{src}: {:?}",
+            checked.diagnostics
+        );
+        let rust = rust_lifted_closures_text(&checked.world);
+        let vesper = vesper_lifted_closures_text(&checked.world, true).expect("encodable");
+        assert!(!rust.is_empty(), "expected closures in {src}");
+        assert_eq!(rust, vesper, "{src}");
+    }
 }
