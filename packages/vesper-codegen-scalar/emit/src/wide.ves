@@ -5,12 +5,13 @@
 
 use @vesper/cranelift::codes::{BinImm};
 use @vesper/cranelift::{
-    Value, append_block_param, cc_eq, cc_ne, cc_sge, cc_sgt, cc_sle, cc_slt, cc_uge, cc_ugt, cc_ule,
-    cc_ult, create_block, ins_band, ins_band_imm, ins_binary_imm, ins_bnot, ins_bor, ins_brif0,
-    ins_bxor, ins_clz, ins_ctz, ins_iadd, ins_icmp, ins_icmp_imm, ins_iconcat, ins_iconst, ins_imul,
-    ins_ineg, ins_ireduce, ins_ishl, ins_ishl_imm, ins_isplit, ins_isub, ins_jump, ins_popcnt,
-    ins_umulhi, ins_select, ins_sextend, ins_sshr, ins_sshr_imm, ins_udiv, ins_uextend, ins_ushr,
-    ins_ushr_imm, inst_result, invalid, is_invalid, switch_to_block, ty_i128, ty_i64, ty_i8, vals2
+    Block, Value, append_block_param, cc_eq, cc_ne, cc_sge, cc_sgt, cc_sle, cc_slt, cc_uge, cc_ugt,
+    cc_ule, cc_ult, create_block, current_block, ins_band, ins_band_imm, ins_binary_imm, ins_bnot,
+    ins_bor, ins_brif0, ins_bxor, ins_clz, ins_ctz, ins_iadd, ins_icmp, ins_icmp_imm, ins_iconcat,
+    ins_iconst, ins_imul, ins_ineg, ins_ireduce, ins_ishl, ins_ishl_imm, ins_isplit, ins_isub,
+    ins_jump, ins_popcnt, ins_select, ins_sextend, ins_sshr, ins_sshr_imm, ins_udiv, ins_uextend,
+    ins_umulhi, ins_ushr, ins_ushr_imm, inst_result, invalid, is_invalid, switch_to_block, ty_i128,
+    ty_i64, ty_i8, vals2
 };
 use super::body::{
     BIT_OP_CLZ, BIT_OP_CTZ, BIT_OP_POPCNT, BIT_OP_WRAPPING_NEG, DIGIT_BASE, DIGIT_BITS, DIGIT_MASK,
@@ -206,6 +207,23 @@ pub fn emit_wide_surface(
     emit_wide_binary(inout b, op, lhs, rhs)
 }
 
+// Like `emit_wide_surface`, also appending a `WIDE_DIV_WORDS` record to
+// `wide_divs` when `op` is a 128-bit division or remainder.
+pub fn emit_wide_surface_recorded(
+    inout b: Builder,
+    op: u64,
+    lhs: Value,
+    rhs: Value,
+    lhs_kind: u64,
+    rhs_kind: u64,
+    inout wide_divs: ChunkSeq[u64]
+) -> Value eff [Ffi[Cranelift]] {
+    if op == WBIN_UDIV || op == WBIN_SDIV || op == WBIN_UREM || op == WBIN_SREM {
+        return emit_wide_divide_recorded(inout b, op, lhs, rhs, inout wide_divs);
+    }
+    emit_wide_surface(inout b, op, lhs, rhs, lhs_kind, rhs_kind)
+}
+
 // `Codegen::wide_negative`: whether the `I128` `v` is negative.
 fn wide_negative(inout b: Builder, v: Value) -> Value eff [Ffi[Cranelift]] {
     let lo = ins_isplit(inout b, v);
@@ -304,8 +322,13 @@ fn wide_div_words(
 }
 
 // `Codegen::wide_udivrem`: the unsigned quotient and remainder of two
-// `I128` values, `d != 0`, by the word algorithm on 64-bit `udiv`.
-fn wide_udivrem(inout b: Builder, n: Value, d: Value) -> (Value, Value) eff [Ffi[Cranelift]] {
+// `I128` values, `d != 0`, by the word algorithm on 64-bit `udiv`,
+// returning `(q, r, start_block, join)` for `fuse_wide_divisions`.
+fn wide_udivrem_blocks(
+    inout b: Builder,
+    n: Value,
+    d: Value
+) -> (Value, Value, Block, Block) eff [Ffi[Cranelift]] {
     let nl = ins_isplit(inout b, n);
     let nh = inst_result(inout b, 1);
     let dl = ins_isplit(inout b, d);
@@ -318,6 +341,7 @@ fn wide_udivrem(inout b: Builder, n: Value, d: Value) -> (Value, Value) eff [Ffi
     let q_param = append_block_param(inout b, join, ty_i128());
     let r_param = append_block_param(inout b, join, ty_i128());
     let wide_divisor = ins_icmp_imm(inout b, cc_ne(), dh, 0);
+    let start_block = current_block(inout b);
     ins_brif0(inout b, wide_divisor, by_wide, one_word);
     switch_to_block(inout b, one_word);
     let wide_dividend = ins_icmp_imm(inout b, cc_ne(), nh, 0);
@@ -386,7 +410,7 @@ fn wide_udivrem(inout b: Builder, n: Value, d: Value) -> (Value, Value) eff [Ffi
     let wide_args = vals2(wq_wide, wr);
     ins_jump(inout b, join, in wide_args.as_slice());
     switch_to_block(inout b, join);
-    (q_param, r_param)
+    (q_param, r_param, start_block, join)
 }
 
 // `Codegen::wide_divide`: `/` or `%` of two `I128` values with a nonzero
@@ -397,20 +421,50 @@ pub fn emit_wide_divide(
     lhs: Value,
     rhs: Value
 ) -> Value eff [Ffi[Cranelift]] {
-    if wb == WBIN_UDIV || wb == WBIN_UREM {
-        let (q, r) = wide_udivrem(inout b, lhs, rhs);
-        return if wb == WBIN_UDIV { q } else { r };
-    }
-    let na = wide_negative(inout b, lhs);
-    let nb = wide_negative(inout b, rhs);
-    let ua = wide_magnitude(inout b, lhs, na);
-    let ub = wide_magnitude(inout b, rhs, nb);
-    let (q, r) = wide_udivrem(inout b, ua, ub);
-    if wb == WBIN_SDIV {
-        let negative = ins_bxor(inout b, na, nb);
-        wide_magnitude(inout b, q, negative)
+    let mut wide_divs: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    emit_wide_divide_recorded(inout b, wb, lhs, rhs, inout wide_divs)
+}
+
+// Like `emit_wide_divide`, also appending `(lhs, rhs, signed, start_block, join)`
+// to `wide_divs` for host-side `fuse_wide_divisions`.
+pub fn emit_wide_divide_recorded(
+    inout b: Builder,
+    wb: u64,
+    lhs: Value,
+    rhs: Value,
+    inout wide_divs: ChunkSeq[u64]
+) -> Value eff [Ffi[Cranelift]] {
+    let signed = wb != WBIN_UDIV && wb != WBIN_UREM;
+    let (q, r, start_block, join) = if !signed {
+        wide_udivrem_blocks(inout b, lhs, rhs)
     } else {
-        wide_magnitude(inout b, r, na)
+        let na = wide_negative(inout b, lhs);
+        let nb = wide_negative(inout b, rhs);
+        let ua = wide_magnitude(inout b, lhs, na);
+        let ub = wide_magnitude(inout b, rhs, nb);
+        let (uq, ur, sb, jb) = wide_udivrem_blocks(inout b, ua, ub);
+        let sq = if wb == WBIN_SDIV {
+            let negative = ins_bxor(inout b, na, nb);
+            wide_magnitude(inout b, uq, negative)
+        } else {
+            uq
+        };
+        let sr = if wb == WBIN_SDIV {
+            ur
+        } else {
+            wide_magnitude(inout b, ur, na)
+        };
+        (sq, sr, sb, jb)
+    };
+    wide_divs.push(widen_u64(lhs.id));
+    wide_divs.push(widen_u64(rhs.id));
+    wide_divs.push(if signed { 1 } else { 0 });
+    wide_divs.push(widen_u64(start_block.id));
+    wide_divs.push(widen_u64(join.id));
+    if wb == WBIN_UDIV || wb == WBIN_SDIV {
+        q
+    } else {
+        r
     }
 }
 

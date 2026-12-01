@@ -520,6 +520,7 @@ pub fn body_request(
     function: &str,
     generics: &BTreeMap<String, Type>,
     args: &[u64],
+    wide_divisions: &mut Vec<u64>,
 ) -> Result<bool, String> {
     if !ACTIVE.load(Ordering::Acquire) {
         return Ok(false);
@@ -557,6 +558,9 @@ pub fn body_request(
         readonly_data: readonly_data.as_deref(),
     });
     LENT_INSTANCE.set(previous);
+    if matches!(handled, Ok(true)) {
+        wide_divisions.extend_from_slice(&results);
+    }
     handled
 }
 

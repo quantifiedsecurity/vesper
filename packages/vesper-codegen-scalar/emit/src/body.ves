@@ -39,7 +39,8 @@
 
 use @vesper/cranelift::codes::{Bin, BinImm, Cv, FloatCc, Overflow, Ternary, TyCode, Un};
 use @vesper/cranelift::{
-    Block, FuncId, Ty, Value, Var, append_block_param, call_args, cc_eq, cc_ne, cc_sge, cc_sgt,
+    Block, FuncId, Ty, Value, Var, append_block_param, call_args, call_result, cc_eq, cc_ne,
+    cc_sge, cc_sgt,
     cc_sle, cc_slt, cc_uge, cc_ugt, cc_ule, cc_ult, create_block, current_block, declare_var,
     def_var, import_function, ins_band, ins_band_imm, ins_binary, ins_bitcast, ins_bnot, ins_bor,
     ins_brif, ins_brif0, ins_bxor, ins_call, ins_clz, ins_convert, ins_ctz, ins_f32const,
@@ -76,7 +77,10 @@ use @vesper/codegen-seq-emit::common::{
     zero
 };
 use @vesper/codegen-seq-emit::drops::{emit_drop_tree_words};
-use super::wide::{emit_wide_binary, emit_wide_surface, emit_wide_unary, integer_range_cast};
+use super::wide::{
+    emit_wide_binary, emit_wide_surface, emit_wide_surface_recorded, emit_wide_unary,
+    integer_range_cast
+};
 use super::{
     BODY_ERROR, DECLINED, HANDLED, coerce, emit_overflow_test, kind_max_imm, kind_min_imm,
     kind_unsigned, narrow_type, operand, planned, temp
@@ -1501,6 +1505,9 @@ pub struct Body {
     // the function's `try_set` discard slot (`Codegen::discard_slot`), or
     // invalid
     discard: u32,
+    // Emitted 128-bit divisions (`(lhs, rhs, signed, start_block, join)` each)
+    // for host-side `fuse_wide_divisions`.
+    wide_divs: ChunkSeq[u64],
 }
 
 impl Body {
@@ -6281,7 +6288,15 @@ impl Body {
                     }
                 }
             }
-            let raw = emit_wide_surface(inout b, wb, lhs, rhs, k0, k1);
+            let raw = emit_wide_surface_recorded(
+                inout b,
+                wb,
+                lhs,
+                rhs,
+                k0,
+                k1,
+                inout self.wide_divs
+            );
             if is_invalid(raw) {
                 return false;
             }
@@ -7667,7 +7682,21 @@ pub const DECLINE_FREES_NO_RUNTIME: u64 = 11;
 // call is not one the walk makes directly, or BODY_ERROR when the words are
 // not a body plan (nothing is declined once emission starts).
 pub fn emit_body(call: u64, inout b: Builder, inout m: Module) -> u64 eff [Ffi[Cranelift]] {
-    emit_body_words(call_args(call), inout b, inout m)
+    let mut why: u64 = 0;
+    let mut wide_divs: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let answer = emit_body_words_why_divs(
+        call_args(call),
+        inout b,
+        inout m,
+        inout why,
+        inout wide_divs
+    );
+    if answer == HANDLED {
+        for k in 0..wide_divs.len() {
+            call_result(call, at64(in wide_divs, k));
+        }
+    }
+    answer
 }
 
 // `emit_body` over the request's words themselves: `[optimize, status,
@@ -7690,6 +7719,17 @@ pub fn emit_body_words_why(
     inout b: Builder,
     inout m: Module,
     inout why: u64
+) -> u64 eff [Ffi[Cranelift]] {
+    let mut wide_divs: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    emit_body_words_why_divs(sink args, inout b, inout m, inout why, inout wide_divs)
+}
+
+fn emit_body_words_why_divs(
+    sink args: ChunkSeq[u64],
+    inout b: Builder,
+    inout m: Module,
+    inout why: u64,
+    inout wide_divs: ChunkSeq[u64]
 ) -> u64 eff [Ffi[Cranelift]] {
     let count = args.len();
     let mut w = Words { args: args, at: 0 };
@@ -8004,6 +8044,7 @@ pub fn emit_body_words_why(
         hcap_names: ChunkSeq::new[u64](),
         hcap_slots: ChunkSeq::new[u64](),
         discard: invalid(),
+        wide_divs: ChunkSeq::new[u64](),
     };
     // A drop slot's free calls the sequence runtime: the JIT's, or the
     // object's own, which the first free defines when the request gives
@@ -8093,6 +8134,9 @@ pub fn emit_body_words_why(
     s.pre_views = pre_views;
     if !s.graph_rest(inout b, inout m, inout w, nb) {
         return BODY_ERROR;
+    }
+    for k in 0..s.wide_divs.len() {
+        wide_divs.push(at64(in s.wide_divs, k));
     }
     HANDLED
 }

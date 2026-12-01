@@ -4911,7 +4911,9 @@ impl<M: Module> Codegen<'_, '_, M> {
         } else {
             args.push(0);
         }
-        crate::codegen_swap::body_request(
+        const WIDE_DIV_WORDS: usize = 5;
+        let mut raw_wide_divs = Vec::new();
+        let handled = crate::codegen_swap::body_request(
             &mut self.b,
             &mut *self.m,
             self.world,
@@ -4920,7 +4922,33 @@ impl<M: Module> Codegen<'_, '_, M> {
             name,
             &self.generic_vars,
             &args,
-        )
+            &mut raw_wide_divs,
+        )?;
+        if handled {
+            let (chunks, remainder) = raw_wide_divs.as_chunks::<WIDE_DIV_WORDS>();
+            if !remainder.is_empty() {
+                return Err(format!(
+                    "body hook returned {} wide division words (expected a multiple of {WIDE_DIV_WORDS})",
+                    raw_wide_divs.len()
+                ));
+            }
+            for chunk in chunks {
+                let lhs = ir::Value::from_u32(chunk[0] as u32);
+                let rhs = ir::Value::from_u32(chunk[1] as u32);
+                let signed = chunk[2] != 0;
+                let start_block = ir::Block::from_u32(chunk[3] as u32);
+                let start = self.b.func.layout.last_inst(start_block).ok_or_else(|| {
+                    format!("wide division start block {start_block:?} has no terminator")
+                })?;
+                let join = ir::Block::from_u32(chunk[4] as u32);
+                self.wide_divisions.push(wide_native::WideDivision::new(
+                    (lhs, rhs, signed),
+                    start,
+                    join,
+                ));
+            }
+        }
+        Ok(handled)
     }
     /// Whether the walk lowers graph `body`'s sequence and string
     /// operations with no drops, element view matches or hoisted header

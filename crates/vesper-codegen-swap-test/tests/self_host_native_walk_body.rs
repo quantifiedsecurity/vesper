@@ -9452,6 +9452,19 @@ fn signed_seventh(x: i128) -> i128 {
 fn signed_rem(x: i128) -> i128 {
     x % 7
 }
+fn divmod_u128(a: u128) -> u64 {
+    let q = a / 10;
+    let r = a % 10;
+    wrapping_u64(q ^ r)
+}
+fn divmod_i128(a: i128) -> u64 {
+    let q = a / -7;
+    let r = a % -7;
+    wrapping_u64(q ^ r)
+}
+fn repeat_div_u128(a: u128) -> u128 {
+    wrapping_add(a / 11, a / 11)
+}
 fn product(a: u128, b: u128) -> u64 {
     match checked_mul_u128(a, b) {
         Option::Some(p) => wrapping_u64(p),
@@ -9470,6 +9483,7 @@ fn main() -> u64 {
     let mut s: u64 = wrapping_u64(tenth(big)) ^ wrapping_u64(digit(big)) ^ wrapping_u64(tenth(widen_u128(99)));
     s = s ^ wrapping_u64(by_wide(big)) ^ wrapping_u64(by_word(big)) ^ wrapping_u64(by_word(widen_u128(5)));
     s = s ^ wrapping_u64(signed_seventh(n)) ^ wrapping_u64(signed_rem(n)) ^ wrapping_u64(signed_rem(widen_i128(-30)));
+    s = s ^ divmod_u128(big) ^ divmod_i128(n) ^ wrapping_u64(repeat_div_u128(big));
     s = s ^ product(big, widen_u128(3)) ^ product(big, big) ^ product(widen_u128(0), big);
     s ^ signed_product(n, widen_i128(-1)) ^ signed_product(widen_i128(-5), widen_i128(6))
 }

@@ -21,13 +21,27 @@ pub(super) fn is_wide(t: &Type) -> bool {
 /// `brif` that starts it to the block whose parameters are its unsigned
 /// quotient and remainder. Nothing else branches into or out of it.
 #[derive(Clone, Copy)]
-pub(super) struct WideDivision {
+pub(crate) struct WideDivision {
     /// The source operands of `/` or `%` and whether they are signed.
     operands: (ir::Value, ir::Value, bool),
     /// The `brif` that starts the division.
     start: ir::Inst,
     /// The block whose parameters are the quotient and the remainder.
     join: ir::Block,
+}
+
+impl WideDivision {
+    pub(crate) fn new(
+        operands: (ir::Value, ir::Value, bool),
+        start: ir::Inst,
+        join: ir::Block,
+    ) -> Self {
+        Self {
+            operands,
+            start,
+            join,
+        }
+    }
 }
 
 /// One division for `x / d` and `x % d` (and repeats of either): a 128-bit
