@@ -559,7 +559,7 @@ struct Ctx {
 impl Ctx {
     fn count_item(&mut self) -> Result<(), MigrateError> {
         self.items += 1;
-        if self.items > self.limits.items {
+        if crate::exceeds_budget(self.items as u64, self.limits.items as u64) {
             return Err(MigrateError::new(
                 ErrorKind::Limit,
                 None,
@@ -1841,7 +1841,7 @@ pub fn analyze_header(
     source: &str,
     limits: Limits,
 ) -> Result<Migration, MigrateError> {
-    if source.len() > limits.source_bytes {
+    if crate::exceeds_budget(source.len() as u64, limits.source_bytes as u64) {
         return Err(MigrateError::new(
             ErrorKind::Limit,
             None,

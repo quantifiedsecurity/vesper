@@ -28,6 +28,7 @@ unsafe extern "C" {
     fn vesper_migrate_migrate_c_render_ret(ret_class: i64, scalar_name: *mut u64, out: *mut u64) -> i64;
     fn vesper_migrate_migrate_c_resolve_nonnull(is_pointer: *mut u64, qual_nullability: *mut u64, nonnull_all: i64, nonnull_indices: *mut u64, out_nonnull: *mut u64) -> i64;
     fn vesper_migrate_migrate_check_nesting(source: *mut u64, limit: i64) -> i64;
+    fn vesper_migrate_migrate_exceeds_budget(count: i64, limit: i64) -> i64;
     fn vesper_migrate_migrate_filter_directives(src: *mut u64, out: *mut u64) -> i64;
     fn vesper_migrate_migrate_hex_encode(src: *mut u64, out: *mut u64) -> i64;
     fn vesper_migrate_migrate_lift_mode(is_owned_move: i64, is_unique_borrow: i64, whole_value_access: i64, has_reads: i64, has_muts: i64) -> i64;
@@ -221,6 +222,15 @@ pub fn migrate_check_nesting(source: &[u8], limit: u64) -> u64 {
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_slice(source, |view_source| unsafe { vesper_migrate_migrate_check_nesting(view_source, limit as i64) });
     raw as u64
+}
+
+/// Calls `migrate_exceeds_budget` of the Vesper library `migrate` (`vesper_migrate_migrate_exceeds_budget`).
+pub fn migrate_exceeds_budget(count: u64, limit: u64) -> bool {
+    // SAFETY: `vesper_migrate_migrate_exceeds_budget` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_migrate_migrate_exceeds_budget(count as i64, limit as i64) };
+    raw != 0
 }
 
 /// Calls `migrate_filter_directives` of the Vesper library `migrate` (`vesper_migrate_migrate_filter_directives`).

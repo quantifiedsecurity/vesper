@@ -207,7 +207,7 @@ fn file_error(path: &Path, e: syn::Error) -> MigrateError {
 }
 
 fn parse_file(path: &Path, source: &str, limits: Limits) -> Result<syn::File, MigrateError> {
-    if source.len() > limits.source_bytes {
+    if crate::exceeds_budget(source.len() as u64, limits.source_bytes as u64) {
         return Err(MigrateError::new(
             ErrorKind::Limit,
             None,
@@ -337,7 +337,7 @@ fn load_dir(dir: &Path, limits: Limits) -> Result<Crate, MigrateError> {
     )];
     while let Some((file, child_dir, _)) = queue.pop() {
         files += 1;
-        if files > limits.files {
+        if crate::exceeds_budget(files as u64, limits.files as u64) {
             return Err(MigrateError::new(
                 ErrorKind::Limit,
                 None,
@@ -345,7 +345,7 @@ fn load_dir(dir: &Path, limits: Limits) -> Result<Crate, MigrateError> {
             ));
         }
         let meta = fs::metadata(&file).map_err(|e| io(&file, e))?;
-        if meta.len() > limits.source_bytes as u64 {
+        if crate::exceeds_budget(meta.len(), limits.source_bytes as u64) {
             return Err(MigrateError::new(
                 ErrorKind::Limit,
                 None,
@@ -354,7 +354,7 @@ fn load_dir(dir: &Path, limits: Limits) -> Result<Crate, MigrateError> {
         }
         let source = fs::read_to_string(&file).map_err(|e| io(&file, e))?;
         total = total.saturating_add(source.len());
-        if total > limits.total_bytes {
+        if crate::exceeds_budget(total as u64, limits.total_bytes as u64) {
             return Err(MigrateError::new(
                 ErrorKind::Limit,
                 None,
@@ -1914,7 +1914,7 @@ fn analyze(krate: Crate, limits: Limits) -> Result<Migration, MigrateError> {
     for m in &krate.modules {
         for item in &m.items {
             count += 1;
-            if count > limits.items {
+            if crate::exceeds_budget(count as u64, limits.items as u64) {
                 return Err(MigrateError::new(
                     ErrorKind::Limit,
                     None,
