@@ -1,5 +1,6 @@
 // @vesper/stage2: pure-Vesper Stage 2 compiler driver (#1397).
 
+use @vesper/ast::{Ast, ast_clone_in_heap};
 use @vesper/check-data::input::{Ctx};
 use @vesper/check-data::names::{Names, names_new};
 use @vesper/check-data::types::{TyKind, TyPass, Types, types_new};
@@ -792,7 +793,8 @@ fn lower_dir_with_modules(
         sink front,
         in generated,
         in generated_indices,
-        profile
+        profile,
+        false
     );
     err.extend(in why.as_slice());
     lowered
@@ -880,7 +882,19 @@ pub fn stage2_lower_library_front(
 ) -> (Option[Lowered], ChunkSeq[u8]) eff [Ffi[StdFs]] {
     let generated = ChunkSeq::new[GeneratedModule]();
     let indices = ChunkSeq::new[u64]();
-    lower_assembled_dir(sink front, in generated, in indices, false)
+    lower_assembled_dir(sink front, in generated, in indices, false, false)
+}
+
+// The checked world of `front`, with none of the lowering after it: what the
+// AST optimizer reads (`optimize_library_front`). The place-IR lowering is
+// the largest part of what a whole lowering keeps, and nothing reads it
+// before the optimized package is lowered again.
+fn check_library_front(
+    sink front: LibraryFront
+) -> (Option[Lowered], ChunkSeq[u8]) eff [Ffi[StdFs]] {
+    let generated = ChunkSeq::new[GeneratedModule]();
+    let indices = ChunkSeq::new[u64]();
+    lower_assembled_dir(sink front, in generated, in indices, false, true)
 }
 
 /// The front of a library built with the AST optimizer on (`vesper build
@@ -914,7 +928,7 @@ pub fn optimize_library_front(
         scratch: mark,
         encoded: ChunkSeq::new[u8]()
     };
-    let (first_lowered, first_why) = stage2_lower_library_front(sink unmarked);
+    let (first_lowered, first_why) = check_library_front(sink unmarked);
     let mut first = match first_lowered {
         Option::Some(l) => l,
         Option::None => return (Option::None, first_why),
@@ -950,8 +964,15 @@ pub fn optimize_library_front(
                     },
                 };
                 let OptimizerTypes { ast: typed_ast, codes: codes, inferred: inferred } = rows;
+                // The optimizer's scratch is dead once its AST is out, and a
+                // package of hundreds of modules would keep it all: the
+                // result is copied into a hole reserved below the scratch.
+                let mut hole = ChunkSeq::new[u8]();
+                hole.reserve(MODULE_KEEP_BYTES);
+                let scratch = stage2_heap_mark();
                 let (ast2, _changed) = optimize_checked(sink typed_ast, in codes, in inferred);
-                mods.push(sink AssembledModule { ast: ast2, file: file, base: base });
+                let kept = keep_module_ast(sink ast2, scratch);
+                mods.push(sink AssembledModule { ast: kept, file: file, base: base });
             },
             Option::None => break,
         }
@@ -973,6 +994,34 @@ pub fn optimize_library_front(
     (Option::Some(front), ChunkSeq::new[u8]())
 }
 
+// The most an optimized module's AST may take to be kept below its scratch.
+const MODULE_KEEP_BYTES: u64 = 33554432;
+
+// `ast` copied into the hole reserved just below `scratch`, with the heap
+// reset to the copy's end so the scratch above it is freed. Without Stage
+// 2's heap, or when the copy does not fit the hole, `ast` stays where it is.
+fn keep_module_ast(sink ast: Ast, scratch: u64) -> Ast {
+    if scratch == 0 || scratch < MODULE_KEEP_BYTES {
+        return ast;
+    }
+    let keep = wrapping_sub(scratch, MODULE_KEEP_BYTES);
+    let mut note = String::new();
+    // Copied to the top of the heap first, which measures the copy, so that
+    // a copy that would not fit the hole never writes past `scratch`.
+    let top = stage2_heap_mark();
+    let measured = ast_clone_in_heap(in ast, inout note);
+    let need = wrapping_sub(stage2_heap_mark(), top);
+    if wrapping_add(need, LOAD_KEEP_SLACK) > MODULE_KEEP_BYTES {
+        return measured;
+    }
+    let s_front = stage2_heap_swap(keep);
+    let copied = ast_clone_in_heap(in ast, inout note);
+    let keep_after = stage2_heap_mark();
+    let _ = stage2_heap_swap(s_front);
+    stage2_heap_reset(keep_after);
+    copied
+}
+
 fn has_declarations(in front: LibraryFront) -> bool {
     match front.declarations {
         Option::Some(_) => true,
@@ -984,7 +1033,8 @@ fn lower_assembled_dir(
     sink front: LibraryFront,
     in generated: ChunkSeq[GeneratedModule],
     in generated_indices: ChunkSeq[u64],
-    profile: bool
+    profile: bool,
+    check_only: bool
 ) -> (Option[Lowered], ChunkSeq[u8]) eff [Ffi[StdFs]] {
     // The error text is answered by value: `move_lowered_front` resets the
     // heap to the front's mark, which frees the cell of an `inout` argument
@@ -1133,6 +1183,17 @@ fn lower_assembled_dir(
         tmap: ChunkSeq::new[u32](),
         nmap: ChunkSeq::new[u32]()
     };
+    if check_only {
+        let low = l_new(sink c, sink ir_ast);
+        let checked = Lowered {
+            low: low,
+            call_rows: call_rows,
+            call_pairs: call_pairs,
+            foreign: foreign,
+            dyn_out: dyn_out
+        };
+        return (Option::Some(checked), ChunkSeq::new[u8]());
+    }
     profile_heap(profile, in "check_linearity");
     let linear_fault = check_region_linear(in ir_ast, inout c);
     if linear_fault.code != LinearCode::None {

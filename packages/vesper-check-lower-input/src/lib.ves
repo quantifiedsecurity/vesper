@@ -58,7 +58,7 @@ use @vesper/check-core-typing::moves::{moves_end, moves_exact, moves_len, moves_
 use @vesper/check-data::input::{Ctx, Reader, put_world, read_ctx};
 use @vesper/check-data::types::{Types, TyKind, default_type};
 use @vesper/check-data::util::{copy_seq, push_decimal};
-use @vesper/check-data::world::{find_span};
+use @vesper/check-data::world::{SpanRow, find_span};
 use @vesper/check-data::{pack_text};
 use @vesper/check-diagnostics::{CheckedFields};
 use @vesper/check-effects::{check_effects_bytes};
@@ -1183,7 +1183,14 @@ fn ast_type(in ctx: Ctx, inout ast: Ast, ty: u32) -> u32 {
 
 // The rows of `ctx`'s expression types that are the callee names of
 // `wrapping_add`, `wrapping_sub` and `wrapping_mul` calls of `ast`.
-fn intrinsic_callee_rows(in ctx: Ctx, inout ast: Ast, lo: u64, count: u64) -> ChunkSeq[bool] {
+fn intrinsic_callee_rows(
+    in ctx: Ctx,
+    inout ast: Ast,
+    lo: u64,
+    first: u64,
+    last: u64
+) -> ChunkSeq[bool] {
+    let count = wrapping_sub(last, first);
     let mut skip: ChunkSeq[bool] = ChunkSeq::with_capacity[bool](count);
     skip.resize(count, false);
     let wadd = ast.names.intern(in WRAPPING_ADD).id();
@@ -1208,11 +1215,35 @@ fn intrinsic_callee_rows(in ctx: Ctx, inout ast: Ast, lo: u64, count: u64) -> Ch
             wrapping_add(lo, widen_u64(callee.start)),
             wrapping_add(lo, widen_u64(callee.end))
         );
-        if row < count {
-            let _ = skip.try_set(row, true);
+        if row >= first && row < last {
+            let _ = skip.try_set(wrapping_sub(row, first), true);
         }
     }
     skip
+}
+
+// The index of the first row of sorted `rows` that starts at or after
+// `start`, or the row count when there is none.
+fn first_row_from(in rows: ChunkSeq[SpanRow], start: u64) -> u64 {
+    let mut lo: u64 = 0;
+    let mut hi = rows.len();
+    loop {
+        if lo >= hi {
+            break;
+        }
+        let mid = wrapping_add(lo, wrapping_sub(hi, lo) / 2);
+        match rows.try_get(mid) {
+            Option::Some(row) => {
+                if row.start < start {
+                    lo = wrapping_add(mid, 1);
+                } else {
+                    hi = mid;
+                }
+            },
+            Option::None => break,
+        }
+    }
+    lo
 }
 
 // The types `optimize::optimize` reads for `source` and its parse `ast`
@@ -1238,17 +1269,26 @@ pub fn optimizer_rows(inout ctx: Ctx, sink ast: Ast, lo: u64, hi: u64) -> Option
     let mut ast = ast;
     let u8_name = ctx.names.intern(in "u8".as_bytes());
     let u32_name = ctx.names.intern(in "u32".as_bytes());
-    let count = ctx.world.expr_types.len();
+    // The module's rows are contiguous in the sorted world: scratch tables
+    // cover only them, since a package of hundreds of modules would
+    // otherwise allocate one world-sized table per module.
+    let first = first_row_from(in ctx.world.expr_types, lo);
+    let last = if hi == NO_SPAN_LIMIT {
+        ctx.world.expr_types.len()
+    } else {
+        first_row_from(in ctx.world.expr_types, wrapping_add(hi, 1))
+    };
+    let count = wrapping_sub(last, first);
     let mut codes: ChunkSeq[u64] = ChunkSeq::new[u64]();
     // The callees of `wrapping_*` calls: the Rust checker never types them
     // (they are reserved intrinsics), and the optimizer reads a typed callee
     // as a function that is not the intrinsic.
-    let skip = intrinsic_callee_rows(in ctx, inout ast, lo, count);
+    let skip = intrinsic_callee_rows(in ctx, inout ast, lo, first, last);
     // The rows of this module, by their index among the world's.
     let mut mine: ChunkSeq[bool] = ChunkSeq::with_capacity[bool](count);
     mine.resize(count, false);
     for i in 0..count {
-        let row = match ctx.world.expr_types.try_get(i) {
+        let row = match ctx.world.expr_types.try_get(wrapping_add(first, i)) {
             Option::Some(r) => r,
             Option::None => return Option::None,
         };
@@ -1277,8 +1317,8 @@ pub fn optimizer_rows(inout ctx: Ctx, sink ast: Ast, lo: u64, hi: u64) -> Option
             wrapping_add(lo, widen_u64(value.start)),
             wrapping_add(lo, widen_u64(value.end))
         );
-        if row < count {
-            let _ = wanted.try_set(row, true);
+        if row >= first && row < last {
+            let _ = wanted.try_set(wrapping_sub(row, first), true);
         }
     }
     let mut inferred: ChunkSeq[u64] = ChunkSeq::new[u64]();
@@ -1286,14 +1326,17 @@ pub fn optimizer_rows(inout ctx: Ctx, sink ast: Ast, lo: u64, hi: u64) -> Option
         if !wanted.try_get(i).unwrap_or(false) || !mine.try_get(i).unwrap_or(false) {
             continue;
         }
-        let row = match ctx.world.expr_types.try_get(i) {
+        let row = match ctx.world.expr_types.try_get(wrapping_add(first, i)) {
             Option::Some(r) => r,
             Option::None => return Option::None,
         };
         let defaulted = default_type(inout ctx.types, row.ty);
         let spelled = ast_type(in ctx, inout ast, defaulted);
+        // A type the AST cannot spell (a function, a row, an inferred
+        // variable) leaves its `let` unannotated: the annotation only
+        // records what the checker infers again when the module is lowered.
         if spelled == none() {
-            return Option::None;
+            continue;
         }
         inferred.push(wrapping_sub(row.start, lo));
         inferred.push(wrapping_sub(row.end, lo));
