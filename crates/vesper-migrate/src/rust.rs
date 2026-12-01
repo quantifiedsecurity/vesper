@@ -2000,48 +2000,90 @@ fn analyze(krate: Crate, limits: Limits) -> Result<Migration, MigrateError> {
     // Structural refusals of types, to a fixpoint (a struct containing a
     // refused type is refused).
     for (name, s) in &a.structs {
-        if s.generics.lifetimes().next().is_some() {
-            a.refused.insert(
-                name.clone(),
-                (
-                    RefusalReason::BorrowingType,
-                    "struct has lifetime parameters, so it stores borrows".into(),
-                ),
-            );
+        #[cfg(feature = "vesper-port")]
+        let status = crate::binding::migrate_rust_struct_shape_check(
+            s.generics.lifetimes().next().is_some(),
+            !s.generics.params.is_empty(),
+            matches!(s.fields, Fields::Unnamed(_)),
+        );
+        #[cfg(not(feature = "vesper-port"))]
+        let status = if s.generics.lifetimes().next().is_some() {
+            1u8
         } else if !s.generics.params.is_empty() {
-            a.refused.insert(
-                name.clone(),
-                (RefusalReason::Generic, "generic struct".into()),
-            );
+            2
         } else if matches!(s.fields, Fields::Unnamed(_)) {
-            a.refused.insert(
-                name.clone(),
-                (
-                    RefusalReason::UnsupportedItem,
-                    "tuple structs have no named FieldTree paths".into(),
-                ),
-            );
+            3
+        } else {
+            0
+        };
+        match status {
+            0 => {}
+            1 => {
+                a.refused.insert(
+                    name.clone(),
+                    (
+                        RefusalReason::BorrowingType,
+                        "struct has lifetime parameters, so it stores borrows".into(),
+                    ),
+                );
+            }
+            2 => {
+                a.refused.insert(
+                    name.clone(),
+                    (RefusalReason::Generic, "generic struct".into()),
+                );
+            }
+            _ => {
+                a.refused.insert(
+                    name.clone(),
+                    (
+                        RefusalReason::UnsupportedItem,
+                        "tuple structs have no named FieldTree paths".into(),
+                    ),
+                );
+            }
         }
     }
     for (name, e) in &a.enums {
-        if !e.generics.params.is_empty() {
-            a.refused.insert(
-                name.clone(),
-                (RefusalReason::Generic, "generic enum".into()),
-            );
+        #[cfg(feature = "vesper-port")]
+        let status = crate::binding::migrate_rust_enum_shape_check(
+            !e.generics.params.is_empty(),
+            e.variants.iter().any(|v| !matches!(v.fields, Fields::Unit)),
+            e.variants.is_empty(),
+        );
+        #[cfg(not(feature = "vesper-port"))]
+        let status = if !e.generics.params.is_empty() {
+            1u8
         } else if e.variants.iter().any(|v| !matches!(v.fields, Fields::Unit)) {
-            a.refused.insert(
-                name.clone(),
-                (
-                    RefusalReason::UnsupportedItem,
-                    "data-carrying enums are not lifted".into(),
-                ),
-            );
+            2
         } else if e.variants.is_empty() {
-            a.refused.insert(
-                name.clone(),
-                (RefusalReason::UnsupportedItem, "empty enum".into()),
-            );
+            3
+        } else {
+            0
+        };
+        match status {
+            0 => {}
+            1 => {
+                a.refused.insert(
+                    name.clone(),
+                    (RefusalReason::Generic, "generic enum".into()),
+                );
+            }
+            2 => {
+                a.refused.insert(
+                    name.clone(),
+                    (
+                        RefusalReason::UnsupportedItem,
+                        "data-carrying enums are not lifted".into(),
+                    ),
+                );
+            }
+            _ => {
+                a.refused.insert(
+                    name.clone(),
+                    (RefusalReason::UnsupportedItem, "empty enum".into()),
+                );
+            }
         }
     }
     loop {

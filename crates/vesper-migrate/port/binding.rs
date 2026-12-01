@@ -60,12 +60,14 @@ unsafe extern "C" {
     fn vesper_migrate_migrate_rust_classify_repr(buf: *mut u64, starts: *mut u64, lens: *mut u64) -> i64;
     fn vesper_migrate_migrate_rust_classify_sys_value(rty_kind: i64, enum_state: i64) -> i64;
     fn vesper_migrate_migrate_rust_enum_carrier(buf: *mut u64, starts: *mut u64, lens: *mut u64, discr_u64: *mut u64, discr_in_u64: *mut u64) -> i64;
+    fn vesper_migrate_migrate_rust_enum_shape_check(has_generics: i64, has_data_variant: i64, is_empty: i64) -> i64;
     fn vesper_migrate_migrate_rust_fn_sig_check(is_async: i64, is_variadic: i64, has_non_lifetime_generic: i64, has_where_clause: i64, param_count: i64, param_limit: i64) -> i64;
     fn vesper_migrate_migrate_rust_impl_method_check(is_conditional: i64, receiver_refused: i64, generic_impl: i64) -> i64;
     fn vesper_migrate_migrate_rust_owned_param_mode(is_copy_value: i64, is_copy_enum: i64) -> i64;
     fn vesper_migrate_migrate_rust_pat_check(is_ident: i64, has_by_ref: i64, has_subpat: i64) -> i64;
     fn vesper_migrate_migrate_rust_path_type_tag(name: *mut u64) -> i64;
     fn vesper_migrate_migrate_rust_receiver_check(has_self_ty: i64, has_colon_token: i64) -> i64;
+    fn vesper_migrate_migrate_rust_struct_shape_check(has_lifetimes: i64, has_generics: i64, is_tuple: i64) -> i64;
     fn vesper_migrate_migrate_safe_idents_underscores(buf: *mut u64, starts: *mut u64, lens: *mut u64, out_underscores: *mut u64) -> i64;
     fn vesper_migrate_migrate_sorted_paths_antichain(buf: *mut u64, starts: *mut u64, lens: *mut u64, out_indices: *mut u64) -> i64;
     fn vesper_migrate_migrate_splitmix64_below_or_eq(state_buf: *mut u64, max: i64) -> i64;
@@ -512,6 +514,15 @@ pub fn migrate_rust_enum_carrier(buf: &[u8], starts: &[u64], lens: &[u64], discr
     raw as u8
 }
 
+/// Calls `migrate_rust_enum_shape_check` of the Vesper library `migrate` (`vesper_migrate_migrate_rust_enum_shape_check`).
+pub fn migrate_rust_enum_shape_check(has_generics: bool, has_data_variant: bool, is_empty: bool) -> u8 {
+    // SAFETY: `vesper_migrate_migrate_rust_enum_shape_check` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_migrate_migrate_rust_enum_shape_check(has_generics as i64, has_data_variant as i64, is_empty as i64) };
+    raw as u8
+}
+
 /// Calls `migrate_rust_fn_sig_check` of the Vesper library `migrate` (`vesper_migrate_migrate_rust_fn_sig_check`).
 pub fn migrate_rust_fn_sig_check(is_async: bool, is_variadic: bool, has_non_lifetime_generic: bool, has_where_clause: bool, param_count: u64, param_limit: u64) -> u8 {
     // SAFETY: `vesper_migrate_migrate_rust_fn_sig_check` has exactly this signature in the export ABI; every
@@ -563,6 +574,15 @@ pub fn migrate_rust_receiver_check(has_self_ty: bool, has_colon_token: bool) -> 
     // pointer is a live, writable buffer of the size the ABI requires, and
     // every handle passed is owned or borrowed as its mode requires.
     let raw = unsafe { vesper_migrate_migrate_rust_receiver_check(has_self_ty as i64, has_colon_token as i64) };
+    raw as u8
+}
+
+/// Calls `migrate_rust_struct_shape_check` of the Vesper library `migrate` (`vesper_migrate_migrate_rust_struct_shape_check`).
+pub fn migrate_rust_struct_shape_check(has_lifetimes: bool, has_generics: bool, is_tuple: bool) -> u8 {
+    // SAFETY: `vesper_migrate_migrate_rust_struct_shape_check` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_migrate_migrate_rust_struct_shape_check(has_lifetimes as i64, has_generics as i64, is_tuple as i64) };
     raw as u8
 }
 
