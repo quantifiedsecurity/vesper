@@ -655,3 +655,43 @@ fn root_package_overrides_a_dependency_module() {
         let _ = std::fs::remove_dir_all(&dir);
     });
 }
+
+/// A call with an `inout` argument whose place is a field path (`rows(inout
+/// out.views, ..)`) wrote the argument back after the call even when the
+/// call left it as it was, and the write copies every record on the path
+/// past the heap mark. The reset to the mark that follows then freed the
+/// owner's `out` record, and the next instance's allocation overwrote it
+/// (#4612: `instance_plans` trapped in `__alloc` after `graph_views`).
+/// The buffer is reserved before the mark, so no push grows it.
+#[test]
+fn inout_field_push_survives_a_heap_reset() {
+    with_large_stack(|| {
+        check_package(
+            "check-data",
+            r#"use @vesper/check-data::util::{stage2_heap_mark, stage2_heap_reset};
+struct Out { words: ChunkSeq[u64], views: ChunkSeq[u64] }
+fn rows(inout dst: ChunkSeq[u64], n: u64) {
+    for i in 0..n { dst.push(i); }
+}
+fn scratch(n: u64) -> u64 {
+    let mut s: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for i in 0..n { s.push(wrapping_add(i, 7)); }
+    s.len()
+}
+fn main() -> u64 {
+    let mut r#out = Out { words: ChunkSeq::new[u64](), views: ChunkSeq::new[u64]() };
+    r#out.views.reserve(4096);
+    let mut total: u64 = 0;
+    for instance in 0..6 {
+        let mark = stage2_heap_mark();
+        total = wrapping_add(total, scratch(300));
+        r#out.views.push(0);
+        rows(inout r#out.views, 40);
+        stage2_heap_reset(mark);
+    }
+    wrapping_add(total, r#out.views.len())
+}"#,
+            "2046",
+        )
+    });
+}

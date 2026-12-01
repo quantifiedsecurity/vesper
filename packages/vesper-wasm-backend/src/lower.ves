@@ -364,6 +364,12 @@ pub copy struct Cell {
     path: u64,
     // Wasm local holding the evaluated array index, or NONE32.
     index_local: u32,
+    // Wasm local holding the place's value when the call started. A call
+    // that leaves the cell as it found it (a `push` that fit the buffer)
+    // needs no writeback: writing an unchanged value copies every record on
+    // the path past the heap mark (`cow`), and a reset to an earlier mark
+    // then frees records the owner still uses.
+    orig: u32,
 }
 
 pub struct L {
@@ -3583,7 +3589,7 @@ impl L {
         let val = self.value(value);
         let cell = self.alloc_block(ABI_SLOT_BYTES);
         self.store(cell, 0, val);
-        cells.push(Cell { cell: cell, root: root, path: path, index_local: index });
+        cells.push(Cell { cell: cell, root: root, path: path, index_local: index, orig: val });
         Option::Some(cell)
     }
 
@@ -3664,7 +3670,7 @@ impl L {
             let cell = self.alloc_block(ABI_SLOT_BYTES);
             self.store(cell, 0, val);
             r#out.push(cell);
-            cells.push(Cell { cell: cell, root: root_sym, path: path, index_local: NONE32 });
+            cells.push(Cell { cell: cell, root: root_sym, path: path, index_local: NONE32, orig: val });
         }
         r#out
     }
@@ -3676,6 +3682,10 @@ impl L {
                     let val = self.local();
                     self.load(cell.cell, 0);
                     self.cur_fn.code.set(val);
+                    self.cur_fn.code.get(val);
+                    self.cur_fn.code.get(cell.orig);
+                    self.cur_fn.code.op(OP_I64_NE);
+                    self.cur_fn.code.open(OP_IF);
                     let segs = self.path_names(cell.path);
                     if cell.index_local == NONE32 {
                         self.write_place(cell.root, in segs, val);
@@ -3686,6 +3696,7 @@ impl L {
                         self.elem_store(copy, cell.index_local, ABI_SLOT_BYTES, val);
                         self.write_place(cell.root, in segs, copy);
                     }
+                    self.cur_fn.code.op(OP_END);
                 },
                 Option::None => {},
             }
@@ -3973,7 +3984,7 @@ impl L {
             let cell = self.alloc_block(ABI_SLOT_BYTES);
             self.store(cell, 0, val);
             r#out.push(cell);
-            cells.push(Cell { cell: cell, root: root_sym, path: path, index_local: NONE32 });
+            cells.push(Cell { cell: cell, root: root_sym, path: path, index_local: NONE32, orig: val });
         }
         r#out
     }

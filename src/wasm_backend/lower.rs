@@ -101,8 +101,12 @@ fn non_aborting_instances<'a>(program: &Program, plan: &'a Plan) -> BTreeSet<&'a
         .collect()
 }
 
-/// Temporary `inout` cells and the places they are copied back to.
-type Writebacks = Vec<(u32, crate::check::Place)>;
+/// Temporary `inout` cells, the places they are copied back to and the
+/// local holding each place's value before the call. A call that leaves a
+/// cell as it found it needs no write: the write copies every record on the
+/// path past the heap mark (`cow`), and a reset to an earlier mark then
+/// frees records the owner still uses.
+type Writebacks = Vec<(u32, crate::check::Place, u32)>;
 
 /// A row label, the `$label:l` global it reads, and the evidence globals it
 /// sets for a call.
@@ -3868,16 +3872,23 @@ impl<'l, 'a> Emit<'l, 'a> {
             let cell = self.alloc(layout::SLOT_BYTES);
             self.store(cell, 0, v);
             out.push(cell);
-            writeback.push((cell, place));
+            writeback.push((cell, place, v));
         }
         Ok((out, writeback))
     }
-    fn writeback(&mut self, cells: Vec<(u32, crate::check::Place)>) -> Result<(), WasmError> {
-        for (cell, place) in cells {
+    fn writeback(&mut self, cells: Writebacks) -> Result<(), WasmError> {
+        for (cell, place, orig) in cells {
             let v = self.local();
             self.load(cell, 0);
             self.push(I::LocalSet(v));
+            self.code.extend([
+                I::LocalGet(v),
+                I::LocalGet(orig),
+                I::I64Ne,
+                I::If(BlockType::Empty),
+            ]);
             self.write_place(&place.root, &place.path, v)?;
+            self.push(I::End);
         }
         Ok(())
     }
