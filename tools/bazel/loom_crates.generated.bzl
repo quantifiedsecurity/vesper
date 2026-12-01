@@ -651,6 +651,11 @@ LOOM_CRATES = {
             deps = ["//crates/vesper-prism:bytes_package"],
         ),
         struct(
+            name = "hpack_package",
+            directory = "vesper/hpack",
+            deps = ["//crates/vesper-prism-h3:port_package"],
+        ),
+        struct(
             name = "response_package",
             directory = "vesper/response",
             deps = [

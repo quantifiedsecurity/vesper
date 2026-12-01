@@ -1,0 +1,447 @@
+use @vesper/prism-h3::{Huff, HuffmanError, PrefixError, huff_new, huff_decode_int};
+use @vesper/prism-h3::huffman::{huff_decode};
+use self::static_table::{append_static_hpack_field};
+
+const INDEXED: u8 = 0x80;
+const INCREMENTAL_INDEXING: u8 = 0x40;
+const TABLE_SIZE_UPDATE: u8 = 0x20;
+const NEVER_INDEXED: u8 = 0x10;
+const HUFFMAN: u8 = 0x80;
+const INDEXED_PREFIX_BITS: u64 = 7;
+const INCREMENTAL_PREFIX_BITS: u64 = 6;
+const TABLE_SIZE_PREFIX_BITS: u64 = 5;
+const LITERAL_PREFIX_BITS: u64 = 4;
+const STRING_PREFIX_BITS: u64 = 7;
+const MAX_SIZE_UPDATES: u64 = 2;
+// RFC 9113 section 6.5.2 (SETTINGS_MAX_HEADER_LIST_SIZE).
+const FIELD_OVERHEAD: u64 = 32;
+
+pub copy enum HpackError {
+    HpackBlockTooLarge,
+    HpackHeaderListTooLarge,
+    HpackTooManyFields,
+    HpackTruncated,
+    HpackIntegerOverflow,
+    HpackInvalidHuffman,
+    HpackInvalidIndex,
+    HpackDynamicIndex,
+    HpackNonzeroTableSize,
+    HpackMissingZeroTableUpdate,
+    HpackUnexpectedTableSizeUpdate,
+}
+
+pub copy struct HpackLimits {
+    pub max_block_bytes: u64,
+    pub max_fields: u64,
+    pub max_header_list_bytes: u64,
+}
+
+// The name and value are adjacent ranges in HpackHeaderBlock.bytes.
+pub copy struct HpackField {
+    pub name_start: u64,
+    pub value_start: u64,
+    pub value_end: u64,
+    pub never_indexed: bool,
+}
+
+pub struct HpackHeaderBlock {
+    pub bytes: ChunkSeq[u8],
+    pub fields: ChunkSeq[HpackField],
+}
+
+pub struct HpackZeroDecoder {
+    huff: Huff,
+    expect_size_update: bool,
+}
+
+// Create the connection's HPACK decoder after advertising
+// SETTINGS_HEADER_TABLE_SIZE=0 and receiving its SETTINGS acknowledgment.
+// Feed complete header blocks in connection wire order. The first block
+// must announce the new zero table size before any fields.
+pub fn hpack_zero_decoder() -> HpackZeroDecoder {
+    HpackZeroDecoder { huff: huff_new(), expect_size_update: true }
+}
+
+fn read_int(
+    in huff: Huff,
+    in bytes: Slice[u8],
+    at: u64,
+    bits: u64
+) -> Result[(u64, u64), HpackError] {
+    match huff_decode_int(in huff, in bytes[at..bytes.len()], bits) {
+        Result::Ok(num) => Result::Ok((num.value, wrapping_add(at, num.used))),
+        Result::Err(PrefixError::IntegerOverflow) => Result::Err(HpackError::HpackIntegerOverflow),
+        Result::Err(_) => Result::Err(HpackError::HpackTruncated),
+    }
+}
+
+fn append_bytes(
+    inout output: ChunkSeq[u8],
+    in bytes: Slice[u8],
+    budget: u64
+) -> Result[Unit, HpackError] {
+    if bytes.len() > budget {
+        return Result::Err(HpackError::HpackHeaderListTooLarge);
+    }
+    output.extend(in bytes);
+    Result::Ok(())
+}
+
+fn read_string(
+    in huff: Huff,
+    in bytes: Slice[u8],
+    at: u64,
+    inout output: ChunkSeq[u8],
+    budget: u64
+) -> Result[u64, HpackError] {
+    let first = match bytes.try_get(at) {
+        Option::Some(value) => value,
+        Option::None => return Result::Err(HpackError::HpackTruncated),
+    };
+    let (length, start) = read_int(in huff, in bytes, at, STRING_PREFIX_BITS)?;
+    if length > wrapping_sub(bytes.len(), start) {
+        return Result::Err(HpackError::HpackTruncated);
+    }
+    let end = wrapping_add(start, length);
+    if first & HUFFMAN != 0 {
+        match huff_decode(in huff, in bytes[start..end], budget, inout output) {
+            Option::Some(HuffmanError::TooLong) =>
+                return Result::Err(HpackError::HpackHeaderListTooLarge),
+            Option::Some(_) => return Result::Err(HpackError::HpackInvalidHuffman),
+            Option::None => (),
+        }
+    } else {
+        append_bytes(inout output, in bytes[start..end], budget)?;
+    }
+    Result::Ok(end)
+}
+
+fn read_field(
+    in huff: Huff,
+    in bytes: Slice[u8],
+    at: u64,
+    first: u8,
+    inout block: HpackHeaderBlock,
+    budget: u64
+) -> Result[u64, HpackError] {
+    let indexed = first & INDEXED != 0;
+    let incremental = first & INCREMENTAL_INDEXING != 0;
+    let bits = if indexed {
+        INDEXED_PREFIX_BITS
+    } else if incremental {
+        INCREMENTAL_PREFIX_BITS
+    } else {
+        LITERAL_PREFIX_BITS
+    };
+    let (index, cursor) = read_int(in huff, in bytes, at, bits)?;
+    let name_start = block.bytes.len();
+    let (value_start, next) = if indexed {
+        let value_start = append_static_hpack_field(inout block.bytes, index, budget, true)?;
+        (value_start, cursor)
+    } else {
+        let value_at = if index == 0 {
+            read_string(in huff, in bytes, cursor, inout block.bytes, budget)?
+        } else {
+            let _ = append_static_hpack_field(inout block.bytes, index, budget, false)?;
+            cursor
+        };
+        let value_start = block.bytes.len();
+        let name_length = wrapping_sub(value_start, name_start);
+        let next = read_string(
+            in huff,
+            in bytes,
+            value_at,
+            inout block.bytes,
+            wrapping_sub(budget, name_length)
+        )?;
+        // Incremental indexing inserts no entry at capacity zero: even an
+        // empty name/value pair has nonzero table size.
+        (value_start, next)
+    };
+    block.fields.push(HpackField {
+        name_start: name_start,
+        value_start: value_start,
+        value_end: block.bytes.len(),
+        never_indexed: !indexed && !incremental && first & NEVER_INDEXED != 0,
+    });
+    Result::Ok(next)
+}
+
+// Decode one complete HPACK header block at dynamic table capacity zero.
+// Output preserves wire field order and never-indexed markers. The caller
+// validates HTTP field names, values, pseudo-header ordering and semantics.
+// Error leaves the decoder unchanged and returns no partial fields.
+pub fn decode_hpack_zero(
+    inout decoder: HpackZeroDecoder,
+    in bytes: Slice[u8],
+    limits: HpackLimits
+) -> Result[HpackHeaderBlock, HpackError] {
+    if bytes.len() > limits.max_block_bytes {
+        return Result::Err(HpackError::HpackBlockTooLarge);
+    }
+    let mut block = HpackHeaderBlock {
+        bytes: ChunkSeq::new[u8](),
+        fields: ChunkSeq::new[HpackField]()
+    };
+    let mut cursor = 0;
+    let mut size_updates = 0;
+    let mut budget = limits.max_header_list_bytes;
+    while cursor < bytes.len() {
+        let first = match bytes.try_get(cursor) {
+            Option::Some(value) => value,
+            Option::None => return Result::Err(HpackError::HpackTruncated),
+        };
+        if first & (INDEXED | INCREMENTAL_INDEXING | TABLE_SIZE_UPDATE) == TABLE_SIZE_UPDATE {
+            if block.fields.len() != 0 || size_updates == MAX_SIZE_UPDATES {
+                return Result::Err(HpackError::HpackUnexpectedTableSizeUpdate);
+            }
+            let (size, next) = read_int(in decoder.huff, in bytes, cursor, TABLE_SIZE_PREFIX_BITS)?;
+            if size != 0 {
+                return Result::Err(HpackError::HpackNonzeroTableSize);
+            }
+            size_updates = wrapping_add(size_updates, 1);
+            cursor = next;
+        } else {
+            if decoder.expect_size_update && size_updates == 0 {
+                return Result::Err(HpackError::HpackMissingZeroTableUpdate);
+            }
+            if block.fields.len() == limits.max_fields {
+                return Result::Err(HpackError::HpackTooManyFields);
+            }
+            if budget < FIELD_OVERHEAD {
+                return Result::Err(HpackError::HpackHeaderListTooLarge);
+            }
+            let field_budget = wrapping_sub(budget, FIELD_OVERHEAD);
+            let before = block.bytes.len();
+            cursor = read_field(
+                in decoder.huff,
+                in bytes,
+                cursor,
+                first,
+                inout block,
+                field_budget
+            )?;
+            budget = wrapping_sub(field_budget, wrapping_sub(block.bytes.len(), before));
+        }
+    }
+    if decoder.expect_size_update && size_updates == 0 {
+        return Result::Err(HpackError::HpackMissingZeroTableUpdate);
+    }
+    decoder.expect_size_update = false;
+    Result::Ok(block)
+}
+
+// Run with `vesper test crates/vesper-prism/vesper/hpack --fuel 100000000`.
+// The shared Huffman table initialization exceeds the default evaluator fuel.
+test {
+    fn limits() -> HpackLimits {
+        HpackLimits { max_block_bytes: 64, max_fields: 4, max_header_list_bytes: 256 }
+    }
+
+    fn field_matches(
+        in block: HpackHeaderBlock,
+        index: u64,
+        in name: Str,
+        in value: Str,
+        never_indexed: bool
+    ) -> bool {
+        match block.fields.try_get(index) {
+            Option::Some(field) =>
+                field.never_indexed == never_indexed
+                    && block.bytes[field.name_start..field.value_start].eq(in name.as_bytes())
+                    && block.bytes[field.value_start..field.value_end].eq(in value.as_bytes()),
+            Option::None => false,
+        }
+    }
+
+    fn rejects(
+        inout decoder: HpackZeroDecoder,
+        in wire: Slice[u8],
+        budget: HpackLimits,
+        expected: HpackError
+    ) -> bool {
+        match decode_hpack_zero(inout decoder, in wire, budget) {
+            Result::Err(error) => error == expected,
+            Result::Ok(_) => false,
+        }
+    }
+
+    fn test_static_indexed_and_all_literal_representations() -> bool {
+        let mut decoder = hpack_zero_decoder();
+        let mut wire = ChunkSeq::new[u8]();
+        wire.push(0x20);
+        wire.push(0x88);
+        wire.extend(
+            in "\x0f\x10\x10application/grpc\x10\x0bgrpc-status\x010\x40\x06custom\x05fixed"
+                .as_bytes()
+        );
+        match decode_hpack_zero(inout decoder, in wire.as_slice(), limits()) {
+            Result::Ok(block) =>
+                block.fields.len() == 4
+                    && field_matches(in block, 0, in ":status", in "200", false)
+                    && field_matches(in block, 1, in "content-type", in "application/grpc", false)
+                    && field_matches(in block, 2, in "grpc-status", in "0", true)
+                    && field_matches(in block, 3, in "custom", in "fixed", false),
+            Result::Err(_) => false,
+        }
+    }
+
+    fn test_rfc_huffman_value_and_invalid_padding() -> bool {
+        let mut decoder = hpack_zero_decoder();
+        let mut wire = ChunkSeq::new[u8]();
+        wire.extend(in "\x20\x01".as_bytes());
+        wire.push(0x8c);
+        // RFC 7541 Appendix C.4.1.
+        wire.push(0xf1);
+        wire.push(0xe3);
+        wire.push(0xc2);
+        wire.push(0xe5);
+        wire.push(0xf2);
+        wire.push(0x3a);
+        wire.push(0x6b);
+        wire.push(0xa0);
+        wire.push(0xab);
+        wire.push(0x90);
+        wire.push(0xf4);
+        wire.push(0xff);
+        let short_budget = HpackLimits {
+            max_block_bytes: 64,
+            max_fields: 1,
+            max_header_list_bytes: 56,
+        };
+        if !rejects(
+            inout decoder,
+            in wire.as_slice(),
+            short_budget,
+            HpackError::HpackHeaderListTooLarge
+        ) {
+            return false;
+        }
+        let block = match decode_hpack_zero(inout decoder, in wire.as_slice(), limits()) {
+            Result::Ok(value) => value,
+            Result::Err(_) => return false,
+        };
+        let mut bad = ChunkSeq::new[u8]();
+        bad.push(1);
+        bad.push(0x81);
+        bad.push(0xff);
+        field_matches(in block, 0, in ":authority", in "www.example.com", false)
+            && rejects(inout decoder, in bad.as_slice(), limits(), HpackError::HpackInvalidHuffman)
+    }
+
+    fn test_requires_zero_update_and_rejects_dynamic_indexes() -> bool {
+        let mut decoder = hpack_zero_decoder();
+        let mut indexed = ChunkSeq::new[u8]();
+        indexed.push(0x88);
+        if !rejects(
+            inout decoder,
+            in indexed.as_slice(),
+            limits(),
+            HpackError::HpackMissingZeroTableUpdate
+        )
+            || !rejects(
+                inout decoder,
+                in "\x21".as_bytes(),
+                limits(),
+                HpackError::HpackNonzeroTableSize
+            )
+            || !rejects(
+                inout decoder,
+                in "".as_bytes(),
+                limits(),
+                HpackError::HpackMissingZeroTableUpdate
+            )
+            || !rejects(
+                inout decoder,
+                in "\x20\x20\x20".as_bytes(),
+                limits(),
+                HpackError::HpackUnexpectedTableSizeUpdate
+            )
+        {
+            return false;
+        }
+        match decode_hpack_zero(inout decoder, in "\x20\x40\x01a\x01b".as_bytes(), limits()) {
+            Result::Ok(_) => (),
+            Result::Err(_) => return false,
+        }
+        let mut dynamic = ChunkSeq::new[u8]();
+        dynamic.push(0xbe);
+        let mut zero_index = ChunkSeq::new[u8]();
+        zero_index.push(0x80);
+        let mut overlong_int = ChunkSeq::new[u8]();
+        overlong_int.resize(11, 0xff);
+        indexed.push(0x20);
+        rejects(inout decoder, in dynamic.as_slice(), limits(), HpackError::HpackDynamicIndex)
+            && rejects(
+                inout decoder,
+                in zero_index.as_slice(),
+                limits(),
+                HpackError::HpackInvalidIndex
+            )
+            && rejects(
+                inout decoder,
+                in overlong_int.as_slice(),
+                limits(),
+                HpackError::HpackIntegerOverflow
+            )
+            && rejects(
+                inout decoder,
+                in "\x7e\x00".as_bytes(),
+                limits(),
+                HpackError::HpackDynamicIndex
+            )
+            && rejects(
+                inout decoder,
+                in indexed.as_slice(),
+                limits(),
+                HpackError::HpackUnexpectedTableSizeUpdate
+            )
+    }
+
+    fn test_block_field_and_header_list_budgets() -> bool {
+        let mut decoder = hpack_zero_decoder();
+        let wire = "\x20\x00\x01a\x01b";
+        let encoded_cap = HpackLimits {
+            max_block_bytes: 5,
+            max_fields: 1,
+            max_header_list_bytes: 34
+        };
+        let field_cap = HpackLimits {
+            max_block_bytes: 6,
+            max_fields: 0,
+            max_header_list_bytes: 34
+        };
+        let decoded_cap = HpackLimits {
+            max_block_bytes: 6,
+            max_fields: 1,
+            max_header_list_bytes: 33
+        };
+        let exact = HpackLimits { max_block_bytes: 6, max_fields: 1, max_header_list_bytes: 34 };
+        if !rejects(inout decoder, in wire.as_bytes(), encoded_cap, HpackError::HpackBlockTooLarge)
+            || !rejects(
+                inout decoder,
+                in wire.as_bytes(),
+                field_cap,
+                HpackError::HpackTooManyFields
+            )
+            || !rejects(
+                inout decoder,
+                in wire.as_bytes(),
+                decoded_cap,
+                HpackError::HpackHeaderListTooLarge
+            )
+            || !rejects(
+                inout decoder,
+                in "\x20\x00\x02a".as_bytes(),
+                exact,
+                HpackError::HpackTruncated
+            )
+        {
+            return false;
+        }
+        match decode_hpack_zero(inout decoder, in wire.as_bytes(), exact) {
+            Result::Ok(block) => field_matches(in block, 0, in "a", in "b", false),
+            Result::Err(_) => false,
+        }
+    }
+}
