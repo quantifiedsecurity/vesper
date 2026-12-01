@@ -29,7 +29,7 @@
 
 use @vesper/check-data::util::{add, inc, inc32, n32, u32_at, w};
 use @vesper/check-data::input::{Ctx, Reader, put_world, read_ctx};
-use @vesper/check-data::types::{TyKind, Types};
+use @vesper/check-data::types::{TyKind, Types, zero_slots};
 use @vesper/check-data::world::{set_by_symbol};
 use @vesper/place-ir::{put_names, put_program_section, put_types, read_program};
 
@@ -525,9 +525,27 @@ pub fn read_calls(inout reader: Reader, in bytes: Slice[u8], in ctx: Ctx) -> Cal
 
 // ----- writing (bootstrap switch slice 3d, #2659) ---------------------------
 
-// The type id of a Row type whose row is `row`, or 0 (the `read_calls`
-// effects word names a Row type, and the table keeps its row).
-fn row_type_of(in t: Types, row: u32) -> u64 {
+// Visit type IDs from largest to smallest so each row keeps the first ID
+// the forward scan would find. The index is bounded by the actual rows.
+fn row_types(in t: Types) -> ChunkSeq[u32] {
+    let mut by_row = zero_slots(t.rows.len());
+    let mut id = t.nodes.len();
+    while id != 0 {
+        id = wrapping_sub(id, 1);
+        let node = t.node(n32(id));
+        if node.kind == TyKind::Row {
+            let _ = by_row.try_set(w(node.r2), n32(id));
+        }
+    }
+    by_row
+}
+
+// The effects word names the first Row type for this row, or 0. An
+// out-of-range row can still be stored in a type node, so scan for it.
+fn row_type_of(in t: Types, in by_row: ChunkSeq[u32], row: u32) -> u64 {
+    if w(row) < by_row.len() {
+        return w(u32_at(in by_row, w(row)));
+    }
     for id in 0..t.nodes.len() {
         let node = t.node(n32(id));
         if node.kind == TyKind::Row && node.r2 == row {
@@ -601,6 +619,7 @@ pub fn put_calls(in calls: Calls, in t: Types, inout o: ChunkSeq[u64]) {
         o.extend(in calls.view_spans.as_slice());
     }
     o.push(calls.fns.len());
+    let by_row = row_types(in t);
     for i in 0..calls.fns.len() {
         let f = match calls.fns.try_get(i) {
             Option::Some(f) => f,
@@ -628,7 +647,7 @@ pub fn put_calls(in calls: Calls, in t: Types, inout o: ChunkSeq[u64]) {
             o.push(widen_u64(p.ty));
         }
         o.push(widen_u64(f.result));
-        o.push(row_type_of(in t, f.row));
+        o.push(row_type_of(in t, in by_row, f.row));
         o.push(
             if f.body == NONE32 {
                 0
