@@ -13,6 +13,7 @@ const MAX_INDEXED_TERMS: u64 = 262144;
 const SORT_MIX: u64 = 0x9e3779b97f4a7c15;
 const SYMBOL_MIX: u64 = 0xbf58476d1ce4e5b9;
 const MULTIPLICATIVE_INSTANCES: u64 = 5;
+const MAX_TRIGGER_ROOTS: u64 = 8;
 copy struct Bucket {
     first: u64,
     last: u64
@@ -23,6 +24,19 @@ struct GroundIndex {
     heads: FlatTable[u64, Bucket],
     forward: ChunkSeq[u64],
     backward: ChunkSeq[u64]
+}
+// Additional roots matched jointly with Schema.trigger.
+pub struct TriggerSet {
+    pub additional: ChunkSeq[u64]
+}
+copy struct SearchPosition {
+    pattern: u64,
+    initial: u64,
+    term: u64
+}
+struct GroundCandidates {
+    first: u64,
+    additional: ChunkSeq[SearchPosition]
 }
 fn key(sort: u64, symbol: u64, arity: u64) -> u64 {
     wrapping_mul(sort, SORT_MIX) ^ wrapping_mul(symbol, SYMBOL_MIX) ^ arity
@@ -93,19 +107,72 @@ fn next_term(in index: GroundIndex, at: u64, reverse: bool) -> u64 {
         index.forward.try_get(at).unwrap_or(NO_TERM)
     }
 }
+fn ground_candidates(
+    in index: GroundIndex,
+    in schema: Schema,
+    in sets: ChunkSeq[TriggerSet],
+    axiom: u64,
+    reverse: bool
+) -> GroundCandidates {
+    let mut cursor = GroundCandidates {
+        first: first_term(in index, pattern_key(in schema, schema.trigger), reverse),
+        additional: ChunkSeq::new[SearchPosition]()
+    };
+    if let Option::Some(set) = sets.try_get(axiom) {
+        for pattern in set.additional {
+            let term = first_term(in index, pattern_key(in schema, pattern), reverse);
+            if term == NO_TERM {
+                cursor.first = NO_TERM;
+                break;
+            }
+            cursor.additional.push(SearchPosition { pattern: pattern, initial: term, term: term });
+        }
+    }
+    cursor
+}
+
+fn advance_candidates(inout cursor: GroundCandidates, in index: GroundIndex, reverse: bool) {
+    let mut i = cursor.additional.len();
+    while i > 0 {
+        i = wrapping_sub(i, 1);
+        if let Option::Some(position) = cursor.additional.try_get(i) {
+            let next = next_term(in index, position.term, reverse);
+            let term = if next == NO_TERM {
+                position.initial
+            } else {
+                next
+            };
+            let replaced = cursor.additional.try_set(
+                i,
+                SearchPosition { pattern: position.pattern, initial: position.initial, term: term }
+            );
+            if next != NO_TERM {
+                return;
+            }
+        }
+    }
+    cursor.first = next_term(in index, cursor.first, reverse);
+}
+
 pub struct Witness {
     pub instances: ChunkSeq[Instance],
     pub proof: Refutation
 }
+pub copy struct MultiplicativeMatch {
+    pub term: u64,
+    pub axiom: u64,
+    pub instances: u64
+}
 pub struct QuantifierResult {
     pub witness: Option[Witness],
     pub trigger_growth: TriggerGrowth,
-    pub multiplicative_term: Option[u64]
+    pub multiplicative_term: Option[u64],
+    pub multiplicative_match: Option[MultiplicativeMatch]
 }
 struct MatchCounts {
     enabled: bool,
     counts: FlatTable[u64, u64],
-    multiplicative: Option[u64]
+    multiplicative: Option[MultiplicativeMatch]
 }
 fn match_counts(enabled: bool) -> MatchCounts {
     MatchCounts {
@@ -114,14 +181,19 @@ fn match_counts(enabled: bool) -> MatchCounts {
         multiplicative: Option::None
     }
 }
-fn count_match(inout matches: MatchCounts, term: u64) {
+fn count_match(inout matches: MatchCounts, term: u64, axiom: u64) {
     if !matches.enabled || matches.multiplicative != Option::None {
         return;
     }
     let count = wrapping_add(matches.counts.get(term).unwrap_or(0), 1);
     let old = matches.counts.insert(term, count);
     if count > MULTIPLICATIVE_INSTANCES {
-        matches.multiplicative = Option::Some(term);
+        matches
+            .multiplicative = Option::Some(MultiplicativeMatch {
+                term: term,
+                axiom: axiom,
+                instances: count
+            });
     }
 }
 
@@ -148,7 +220,7 @@ fn ground_image(
     in sorts: ChunkSeq[u64],
     in s: Schema,
     in index: GroundIndex,
-    ground: u64,
+    in cursor: GroundCandidates,
     inout remaining: u64
 ) -> Option[ChunkSeq[u64]] {
     // Charge initialization before allocating a candidate image.
@@ -159,10 +231,16 @@ fn ground_image(
     let missing = sorts.len();
     let mut image = ChunkSeq::new[u64]();
     image.resize(s.sorts.len(), missing);
-    let ok = image.try_set(s.trigger, ground);
+    let ok = image.try_set(s.trigger, cursor.first);
     // Parents precede their children on this descending pass, so repeated
-    // pattern nodes must select the exact same ground term.
+    // pattern nodes must select the exact same ground term across all roots.
     let mut n = wrapping_add(s.trigger, 1);
+    for root in cursor.additional {
+        let ok = image.try_set(root.pattern, root.term);
+        if root.pattern >= n {
+            n = wrapping_add(root.pattern, 1);
+        }
+    }
     while n > 0 {
         if !spend(inout remaining) {
             return Option::None;
@@ -306,6 +384,7 @@ fn add_instances(
     in t: Terms,
     in sorts: ChunkSeq[u64],
     in axioms: ChunkSeq[Schema],
+    in sets: ChunkSeq[TriggerSet],
     in model: ChunkSeq[u64],
     in index: GroundIndex,
     inout remaining: u64,
@@ -324,21 +403,22 @@ fn add_instances(
                 if !spend(inout remaining) {
                     return instances.len() > start;
                 }
-                let mut candidate = first_term(in index, pattern_key(in s, s.trigger), reverse);
-                while candidate != NO_TERM {
+                let mut cursor = ground_candidates(in index, in s, in sets, i, reverse);
+                while cursor.first != NO_TERM {
                     if !spend(inout remaining) {
                         return instances.len() > start;
                     }
-                    let g = candidate;
-                    candidate = next_term(in index, g, reverse);
-                    let image = match ground_image(
+                    let first = cursor.first;
+                    let candidate = ground_image(
                         in t,
                         in sorts,
                         in s,
                         in index,
-                        g,
+                        in cursor,
                         inout remaining
-                    ) {
+                    );
+                    advance_candidates(inout cursor, in index, reverse);
+                    let image = match candidate {
                         Option::Some(v) => v,
                         Option::None => continue,
                     };
@@ -371,7 +451,7 @@ fn add_instances(
                             return false;
                         }
                         instances.push(sink instance);
-                        count_match(inout matches, g);
+                        count_match(inout matches, first, i);
                         if instances.len() >= limit
                             || wrapping_sub(instances.len(), start) >= batch_size
                         {
@@ -422,6 +502,38 @@ pub fn refute_scheduled(
     batch_size: u64,
     reverse: bool
 ) -> Option[Witness] {
+    let sets = ChunkSeq::new[TriggerSet]();
+    refute_with_triggers(
+        in input,
+        in offsets,
+        in t,
+        in sorts,
+        in axioms,
+        in sets,
+        instance_limit,
+        match_budget,
+        search_budget,
+        batch_size,
+        reverse
+    )
+}
+
+// Additional trigger roots share their bindings with the primary trigger
+// in one ground image. An empty set table keeps each schema's primary root.
+// The independently checked instance still names the unchanged schema.
+pub fn refute_with_triggers(
+    in input: ChunkSeq[u64],
+    in offsets: ChunkSeq[u64],
+    in t: Terms,
+    in sorts: ChunkSeq[u64],
+    in axioms: ChunkSeq[Schema],
+    in sets: ChunkSeq[TriggerSet],
+    instance_limit: u64,
+    match_budget: u64,
+    search_budget: u64,
+    batch_size: u64,
+    reverse: bool
+) -> Option[Witness] {
     let mut matches = match_counts(false);
     refute_tracking(
         in input,
@@ -429,6 +541,7 @@ pub fn refute_scheduled(
         in t,
         in sorts,
         in axioms,
+        in sets,
         instance_limit,
         match_budget,
         search_budget,
@@ -451,9 +564,7 @@ pub fn refute_diagnosed(
     search_budget: u64,
     analysis_budget: u64
 ) -> QuantifierResult {
-    let trigger_growth = analyze(in axioms, analysis_budget);
-    let mut matches = match_counts(true);
-    let witness = refute_tracking(
+    refute_diagnosed_scheduled(
         in input,
         in offsets,
         in t,
@@ -462,18 +573,13 @@ pub fn refute_diagnosed(
         instance_limit,
         match_budget,
         search_budget,
+        analysis_budget,
         DEFAULT_BATCH_SIZE,
-        false,
-        inout matches
-    );
-    QuantifierResult {
-        witness: witness,
-        trigger_growth: trigger_growth,
-        multiplicative_term: matches.multiplicative
-    }
+        false
+    )
 }
 
-fn refute_tracking(
+pub fn refute_diagnosed_scheduled(
     in input: ChunkSeq[u64],
     in offsets: ChunkSeq[u64],
     in t: Terms,
@@ -482,17 +588,87 @@ fn refute_tracking(
     instance_limit: u64,
     match_budget: u64,
     search_budget: u64,
+    analysis_budget: u64,
+    batch_size: u64,
+    reverse: bool
+) -> QuantifierResult {
+    let trigger_growth = analyze(in axioms, analysis_budget);
+    let mut matches = match_counts(true);
+    let sets = ChunkSeq::new[TriggerSet]();
+    let witness = refute_tracking(
+        in input,
+        in offsets,
+        in t,
+        in sorts,
+        in axioms,
+        in sets,
+        instance_limit,
+        match_budget,
+        search_budget,
+        batch_size,
+        reverse,
+        inout matches
+    );
+    QuantifierResult {
+        witness: witness,
+        trigger_growth: trigger_growth,
+        multiplicative_term: match matches.multiplicative {
+            Option::Some(m) => Option::Some(m.term),
+            Option::None => Option::None
+        },
+        multiplicative_match: matches.multiplicative
+    }
+}
+
+fn valid_set(in schema: Schema, in roots: ChunkSeq[u64]) -> bool {
+    if roots.len() >= MAX_TRIGGER_ROOTS {
+        return false;
+    }
+    for i in 0..roots.len() {
+        let root = at(in roots, i);
+        if root < schema.variables || root >= schema.sorts.len() || root == schema.trigger {
+            return false;
+        }
+        for j in 0..i {
+            if at(in roots, j) == root {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn refute_tracking(
+    in input: ChunkSeq[u64],
+    in offsets: ChunkSeq[u64],
+    in t: Terms,
+    in sorts: ChunkSeq[u64],
+    in axioms: ChunkSeq[Schema],
+    in sets: ChunkSeq[TriggerSet],
+    instance_limit: u64,
+    match_budget: u64,
+    search_budget: u64,
     batch_size: u64,
     reverse: bool,
     inout matches: MatchCounts
 ) -> Option[Witness] {
-    if batch_size == 0 || !valid_terms(in t, in sorts) {
+    if batch_size == 0
+        || (sets.len() != 0 && sets.len() != axioms.len())
+        || !valid_terms(in t, in sorts)
+    {
         return Option::None;
     }
     for i in 0..axioms.len() {
         match axioms.try_get(i) {
-            Option::Some(s) => if !valid_schema(in s) {
-                return Option::None;
+            Option::Some(s) => {
+                if !valid_schema(in s) {
+                    return Option::None;
+                }
+                if let Option::Some(set) = sets.try_get(i) {
+                    if !valid_set(in s, in set.additional) {
+                        return Option::None;
+                    }
+                }
             },
             Option::None => return Option::None,
         }
@@ -536,6 +712,7 @@ fn refute_tracking(
             in t,
             in sorts,
             in axioms,
+            in sets,
             in r#out.model,
             in index,
             inout remaining,
@@ -716,6 +893,141 @@ test {
             && refute(in one(2), in ends, in t, in sorts, in axioms, 1, 128, 128) == Option::None
     }
 
+    fn multi_trigger_schema() -> Schema {
+        let mut symbols = two(0, 0);
+        symbols.push(0);
+        symbols.push(10);
+        symbols.push(20);
+        symbols.push(30);
+        let mut sorts = ChunkSeq::new[u64]();
+        sorts.resize(6, 1);
+        let mut offsets = two(0, 0);
+        offsets.push(0);
+        offsets.push(0);
+        offsets.push(1);
+        offsets.push(3);
+        offsets.push(5);
+        let mut children = two(0, 0);
+        children.push(1);
+        children.push(1);
+        children.push(2);
+        Schema {
+            variables: 3,
+            symbols: symbols,
+            sorts: sorts,
+            offsets: offsets,
+            children: children,
+            left: one(3),
+            right: one(5),
+            trigger: 3
+        }
+    }
+
+    fn test_joint_triggers_reuse_one_checked_ground_image() -> bool {
+        // f(x), g(x, y), h(y, z) jointly bind x, y and z. The two
+        // decoys have matching heads but violate a shared binding.
+        let mut symbols = two(1, 2);
+        symbols.push(3);
+        symbols.push(4);
+        symbols.push(10);
+        symbols.push(20);
+        symbols.push(20);
+        symbols.push(30);
+        symbols.push(30);
+        let mut offsets = two(0, 0);
+        offsets.push(0);
+        offsets.push(0);
+        offsets.push(0);
+        offsets.push(1);
+        offsets.push(3);
+        offsets.push(5);
+        offsets.push(7);
+        offsets.push(9);
+        let mut children = two(0, 1);
+        children.push(2);
+        children.push(0);
+        children.push(2);
+        children.push(2);
+        children.push(3);
+        children.push(1);
+        children.push(3);
+        let mut t = Terms {
+            symbols: symbols,
+            offsets: offsets,
+            children: children,
+            atom_left: one(4),
+            atom_right: one(7)
+        };
+        let mut sorts = ChunkSeq::new[u64]();
+        sorts.resize(9, 1);
+        let mut axioms = ChunkSeq::new[Schema]();
+        axioms.push(multi_trigger_schema());
+        let mut sets = ChunkSeq::new[TriggerSet]();
+        sets.push(TriggerSet { additional: two(4, 5) });
+        let input = one(3);
+        let ends = two(0, 1);
+        match refute(in input, in ends, in t, in sorts, in axioms, 1, 128, 256) {
+            Option::Some(_) => return false,
+            Option::None => {},
+        }
+        for direction in 0..2 {
+            let found = refute_with_triggers(
+                in input,
+                in ends,
+                in t,
+                in sorts,
+                in axioms,
+                in sets,
+                1,
+                128,
+                256,
+                1,
+                direction == 1
+            );
+            match found {
+                Option::Some(witness) =>
+                    if witness.instances.len() != 1
+                        || !check(
+                            in input,
+                            in ends,
+                            in t,
+                            in sorts,
+                            in axioms,
+                            in witness.instances,
+                            in witness.proof
+                        )
+                {
+                    return false;
+                },
+                Option::None => return false,
+            }
+        }
+        let changed = t.atom_right.try_set(0, 8);
+        match refute_with_triggers(
+            in input,
+            in ends,
+            in t,
+            in sorts,
+            in axioms,
+            in sets,
+            1,
+            128,
+            256,
+            1,
+            false
+        ) {
+            Option::Some(_) => false,
+            Option::None => true,
+        }
+    }
+
+    fn multiplicative_at(location: Option[MultiplicativeMatch], axiom: u64) -> bool {
+        match location {
+            Option::Some(m) => m.term == 1 && m.axiom == axiom && m.instances == 6,
+            Option::None => false,
+        }
+    }
+
     fn test_multiplicative_warning_preserves_a_checked_refutation() -> bool {
         let mut t = terms();
         t.atom_left.clear();
@@ -754,6 +1066,76 @@ test {
         );
         if result.multiplicative_term != Option::Some(1) {
             return false;
+        }
+        if !multiplicative_at(result.multiplicative_match, 5) {
+            return false;
+        }
+        let limited = refute_diagnosed_scheduled(
+            in input,
+            in ends,
+            in t,
+            in sorts,
+            in axioms,
+            5,
+            4096,
+            256,
+            512,
+            2,
+            true
+        );
+        match limited.multiplicative_match {
+            Option::Some(_) => return false,
+            Option::None => {},
+        }
+        match limited.witness {
+            Option::Some(_) => {},
+            Option::None => return false,
+        }
+        let reversed = refute_diagnosed_scheduled(
+            in input,
+            in ends,
+            in t,
+            in sorts,
+            in axioms,
+            6,
+            4096,
+            256,
+            512,
+            6,
+            true
+        );
+        if !multiplicative_at(reversed.multiplicative_match, 0) {
+            return false;
+        }
+        match reversed.witness {
+            Option::Some(_) => {},
+            Option::None => return false,
+        }
+        // A single disjunctive goal needs all six instances. The warning
+        // must count across solves when no batch can hold all of them.
+        let disjunction = two(0, input.len());
+        let incremental = refute_diagnosed_scheduled(
+            in input,
+            in disjunction,
+            in t,
+            in sorts,
+            in axioms,
+            6,
+            4096,
+            256,
+            512,
+            2,
+            true
+        );
+        match incremental.multiplicative_match {
+            Option::Some(m) => if m.term != 1 || m.instances != 6 {
+                return false;
+            },
+            Option::None => return false,
+        }
+        match incremental.witness {
+            Option::Some(_) => {},
+            Option::None => return false,
         }
         match result.witness {
             Option::Some(v) =>

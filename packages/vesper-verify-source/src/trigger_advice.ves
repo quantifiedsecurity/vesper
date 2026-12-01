@@ -1,4 +1,6 @@
-// Static self-instantiation of sequence triggers in open logic.
+// Static instantiation of sequence triggers in open logic.
+use @vesper/cert::quantified::{Schema};
+use @vesper/sundance::trigger_growth::{analyze, TriggerGrowth};
 use @vesper/front::{Tokens};
 use @vesper/front::diag::{diags_new};
 use @vesper/front::kinds::{
@@ -17,11 +19,19 @@ use self::integer_binders::{TRIGGER, UNIVERSAL};
 use self::integer_contract::{INT_TYPE};
 
 pub const MATCHING_LOOP_CODE: Str = "W0704";
-pub const MATCHING_LOOP_MESSAGE: Str = "matching loop in trigger. This quantified body produces the same sequence read at a shifted index";
+pub const MATCHING_LOOP_MESSAGE: Str = "matching loop in trigger. A quantified body can produce another match at a shifted sequence index";
 pub const MATCHING_LOOP_HELP: Str = "choose a trigger whose instances do not produce new matches of the same trigger";
 pub const MAX_TRIGGER_WARNINGS: u64 = 32;
 const MAX_PATTERNS: u64 = 8;
 const MAX_SEQUENCE_READS: u64 = 128;
+const MAX_PAIR_CANDIDATES: u64 = 32;
+const PAIR_ANALYSIS_BUDGET: u64 = 16384;
+const INTEGER_SORT: u64 = 0;
+const ELEMENT_SORT: u64 = 1;
+const OBSERVATION_SORT: u64 = 2;
+// Source symbol IDs are u32. These symbols represent diagnostic terms only.
+const SHIFT_SYMBOL: u64 = 4294967296;
+const OBSERVE_SYMBOL: u64 = 4294967297;
 
 copy struct Pattern {
     base: u32,
@@ -41,6 +51,22 @@ copy struct Read {
 pub copy struct Warning {
     pub start: u64,
     pub end: u64
+}
+
+struct QuantifiedTrigger {
+    span: Warning,
+    bound: ChunkSeq[u32],
+    patterns: ChunkSeq[Pattern],
+    reads: ChunkSeq[Read]
+}
+
+struct PairCandidates {
+    schemas: ChunkSeq[Schema],
+    spans: ChunkSeq[Warning]
+}
+
+fn pair_candidates() -> PairCandidates {
+    PairCandidates { schemas: ChunkSeq::new[Schema](), spans: ChunkSeq::new[Warning]() }
 }
 
 fn kind(in tokens: Tokens, at: u64) -> u8 {
@@ -88,7 +114,7 @@ fn open_logic(in tokens: Tokens, in src: Slice[u8], at: u64) -> Option[u64] {
     }
 }
 
-fn matching_loop(in tokens: Tokens, in src: Slice[u8], at: u64) -> Option[Warning] {
+fn quantified_trigger(in tokens: Tokens, in src: Slice[u8], at: u64) -> Option[QuantifiedTrigger] {
     let mut pos = next(in tokens, at);
     if !take(in tokens, inout pos, k_l_paren()) || !take(in tokens, inout pos, k_pipe()) {
         return Option::None;
@@ -150,10 +176,15 @@ fn matching_loop(in tokens: Tokens, in src: Slice[u8], at: u64) -> Option[Warnin
         return Option::None;
     }
     let end = token_end(in tokens, pos);
-    if grows(in tokens, in src, next(in tokens, pos), in bound, in patterns) {
-        Option::Some(Warning { start: start, end: end })
-    } else {
-        Option::None
+    match body_reads(in tokens, in src, next(in tokens, pos), in bound) {
+        Option::Some(reads) =>
+            Option::Some(QuantifiedTrigger {
+                span: Warning { start: start, end: end },
+                bound: bound,
+                patterns: patterns,
+                reads: reads
+            }),
+        Option::None => Option::None,
     }
 }
 
@@ -166,13 +197,12 @@ fn has_binder(in bound: ChunkSeq[u32], name: u32) -> bool {
     false
 }
 
-fn grows(
+fn body_reads(
     in tokens: Tokens,
     in src: Slice[u8],
     at: u64,
-    in bound: ChunkSeq[u32],
-    in patterns: ChunkSeq[Pattern]
-) -> bool {
+    in bound: ChunkSeq[u32]
+) -> Option[ChunkSeq[Read]] {
     let mut pos = at;
     let mut depth = 1u64;
     let mut previous = k_r_bracket();
@@ -184,7 +214,7 @@ fn grows(
             || k == k_r_brace()
             || token_spells(in tokens, pos, in src, in UNIVERSAL)
         {
-            return false;
+            return Option::None;
         }
         if k == k_l_paren() {
             depth = wrapping_add(depth, 1);
@@ -195,9 +225,11 @@ fn grows(
             }
         } else if k == k_lower() && previous != k_dot() && previous != k_colon_colon() {
             if let Option::Some(read) = read_at(in tokens, in src, pos) {
-                if has_pattern(in patterns, read.pattern) {
+                if has_binder(in bound, read.pattern.index)
+                    && !has_binder(in bound, read.pattern.base)
+                {
                     if reads.len() == MAX_SEQUENCE_READS {
-                        return false;
+                        return Option::None;
                     }
                     reads.push(read);
                 }
@@ -206,12 +238,17 @@ fn grows(
         previous = k;
         pos = next(in tokens, pos);
     }
+    Option::Some(reads)
+}
+
+fn grows(in trigger: QuantifiedTrigger) -> bool {
     let mut nonzero = false;
-    for binder in bound {
+    for binder in trigger.bound {
         let mut matched = false;
-        for read in reads {
+        for read in trigger.reads {
             if read.pattern.index == binder
-                && covers_binder(in patterns, in reads, binder, read.shift)
+                && has_pattern(in trigger.patterns, read.pattern)
+                && covers_binder(in trigger.patterns, in trigger.reads, binder, read.shift)
             {
                 matched = true;
                 if read.shift.magnitude != 0 {
@@ -225,6 +262,100 @@ fn grows(
         }
     }
     nonzero
+}
+
+fn push_node(inout schema: Schema, symbol: u64, sort: u64, in children: ChunkSeq[u64]) -> u64 {
+    let node = schema.sorts.len();
+    schema.symbols.push(symbol);
+    schema.sorts.push(sort);
+    schema.children.extend(in children.as_slice());
+    schema.offsets.push(schema.children.len());
+    node
+}
+
+fn record_pair_candidate(in trigger: QuantifiedTrigger, inout candidates: PairCandidates) {
+    if trigger.bound.len() != 1
+        || trigger.patterns.len() != 1
+        || candidates.spans.len() == MAX_PAIR_CANDIDATES
+    {
+        return;
+    }
+    let pattern = match trigger.patterns.try_get(0) {
+        Option::Some(p) => p,
+        Option::None => return,
+    };
+    let mut schema = Schema {
+        variables: 1,
+        symbols: ChunkSeq::new[u64](),
+        sorts: ChunkSeq::new[u64](),
+        offsets: ChunkSeq::new[u64](),
+        children: ChunkSeq::new[u64](),
+        left: ChunkSeq::new[u64](),
+        right: ChunkSeq::new[u64](),
+        trigger: 0
+    };
+    schema.offsets.push(0);
+    let mut argument = ChunkSeq::new[u64]();
+    let binding = push_node(inout schema, 0, INTEGER_SORT, in argument);
+    argument.push(binding);
+    let pattern_node = push_node(inout schema, pattern.base as% u64, ELEMENT_SORT, in argument);
+    schema.trigger = pattern_node;
+    let shifted = push_node(inout schema, SHIFT_SYMBOL, INTEGER_SORT, in argument);
+    let mut observed = ChunkSeq::new[u64]();
+    for read in trigger.reads {
+        // A nonzero affine shift changes the syntax of the substituted
+        // index. No arithmetic meaning is assigned to this diagnostic term.
+        let index = if read.shift.magnitude == 0 {
+            binding
+        } else {
+            shifted
+        };
+        let updated = argument.try_set(0, index);
+        let term = push_node(inout schema, read.pattern.base as% u64, ELEMENT_SORT, in argument);
+        observed.push(term);
+    }
+    let root = push_node(inout schema, OBSERVE_SYMBOL, OBSERVATION_SORT, in observed);
+    schema.left.push(root);
+    schema.right.push(root);
+    candidates.schemas.push(sink schema);
+    candidates.spans.push(trigger.span);
+}
+
+fn append_warning(inout result: ChunkSeq[Warning], span: Warning) {
+    if result.len() >= MAX_TRIGGER_WARNINGS {
+        return;
+    }
+    let mut pos = result.len();
+    result.push(span);
+    while pos > 0 {
+        let previous = wrapping_sub(pos, 1);
+        let before = result.try_get(previous).unwrap_or(span);
+        if before.start <= span.start {
+            break;
+        }
+        let moved = result.try_set(pos, before);
+        pos = previous;
+    }
+    let inserted = result.try_set(pos, span);
+}
+
+fn warn_pair(inout result: ChunkSeq[Warning], in candidates: PairCandidates) {
+    if candidates.schemas.len() < 2 {
+        return;
+    }
+    match analyze(in candidates.schemas, PAIR_ANALYSIS_BUDGET) {
+        TriggerGrowth::GrowingTriggerPair(pair) => {
+            if let Option::Some(first) = candidates.spans.try_get(pair.first_axiom) {
+                append_warning(inout result, first);
+            }
+            if pair.second_axiom != pair.first_axiom {
+                if let Option::Some(second) = candidates.spans.try_get(pair.second_axiom) {
+                    append_warning(inout result, second);
+                }
+            }
+        },
+        _ => {},
+    }
 }
 
 fn same_pattern(a: Pattern, b: Pattern) -> bool {
@@ -322,12 +453,16 @@ pub fn warnings(in source: Str) -> ChunkSeq[Warning] {
     let mut depth = 0u64;
     let mut pending = false;
     let mut active = false;
+    let mut candidates = pair_candidates();
     for pos in 0..tokens.kind.len() {
         let k = kind(in tokens, pos);
         if k == k_at() && depth == 0 {
             pending = open_logic(in tokens, in bytes, pos) != Option::None;
         } else if k == k_semi() && depth == 0 {
             pending = false;
+        } else if k == k_semi() && depth == 1 {
+            warn_pair(inout result, in candidates);
+            candidates = pair_candidates();
         } else if k == k_l_brace() {
             if depth == 0 {
                 active = pending;
@@ -337,15 +472,21 @@ pub fn warnings(in source: Str) -> ChunkSeq[Warning] {
         } else if k == k_r_brace() && depth != 0 {
             depth = wrapping_sub(depth, 1);
             if depth == 0 {
+                warn_pair(inout result, in candidates);
+                candidates = pair_candidates();
                 active = false;
             }
         } else if active && token_spells(in tokens, pos, in bytes, in UNIVERSAL) {
-            if let Option::Some(warning) = matching_loop(in tokens, in bytes, pos) {
-                result.push(warning);
-                if result.len() == MAX_TRIGGER_WARNINGS {
-                    break;
+            if let Option::Some(trigger) = quantified_trigger(in tokens, in bytes, pos) {
+                if grows(in trigger) {
+                    append_warning(inout result, trigger.span);
+                } else if depth == 1 {
+                    record_pair_candidate(in trigger, inout candidates);
                 }
             }
+        }
+        if result.len() == MAX_TRIGGER_WARNINGS {
+            break;
         }
     }
     result
