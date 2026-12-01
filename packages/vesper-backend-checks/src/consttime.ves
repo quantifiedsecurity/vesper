@@ -7,60 +7,38 @@
 // stack slots below 64 it may point into. `CtPolicy::secret_regions` is
 // always empty in native_verifiers.rs, so alias regions are not read.
 
-use self::input::{Cx, arg, block_row, fw, iw, nargs, pw, val};
+use self::input::{
+    B_NPARAMS, B_PARAMS, CAN_LOAD, CAN_STORE, CAN_TRAP, Cx, DEST_ARG_WORDS, DEST_HEADER_WORDS,
+    F_INSTS, F_NAME, F_NBLOCKS, F_NINSTS, F_NVALS, IS_CALL, I_CALL, I_CARGS, I_DESTS, I_ENT, I_EXT,
+    I_FLAGS, I_FMT, I_OP, I_OPNAME, I_RESULTS, I_SLOT, V_RESOLVED, WORD_BITS, X_DISPLAY, arg,
+    block_row, fw, iw, nargs, pw, val
+};
 use self::report::{raw_finding};
 use self::util::{contains, filled, g, put, putn, puts, st};
-
-const CAN_LOAD: u64 = 2;
-const CAN_STORE: u64 = 4;
-const CAN_TRAP: u64 = 8;
-const F_INSTS: u64 = 33;
-const F_NAME: u64 = 26;
-const F_NBLOCKS: u64 = 32;
-const F_NINSTS: u64 = 34;
-const F_NVALS: u64 = 28;
-const I_ARGS: u64 = 5;
-const I_CALL: u64 = 15;
-const I_CARGS: u64 = 16;
-const I_DESTS: u64 = 21;
-const I_ENT: u64 = 0;
-const I_EXT: u64 = 19;
-const I_FLAGS: u64 = 2;
-const I_FMT: u64 = 3;
-const I_OP: u64 = 1;
-const I_OPNAME: u64 = 4;
-const I_RESULTS: u64 = 7;
-const I_SLOT: u64 = 9;
-const IS_CALL: u64 = 1;
-const X_DISPLAY: u64 = 3;
-const BA_TRY_EXN: u64 = 2;
-const BA_TRY_RET: u64 = 1;
-const CALL_DIRECT: u64 = 1;
-const CALL_INDIRECT: u64 = 2;
-const FMT_DYNAMIC_STACK_LOAD: u64 = 7;
-const FMT_DYNAMIC_STACK_STORE: u64 = 8;
-const FMT_LOAD: u64 = 1;
-const FMT_LOAD_NO_OFFSET: u64 = 2;
-const FMT_STACK_LOAD: u64 = 5;
-const FMT_STACK_STORE: u64 = 6;
-const FMT_STORE: u64 = 3;
-const FMT_STORE_NO_OFFSET: u64 = 4;
-const OP_ATOMIC_CAS: u64 = 11;
-const OP_ATOMIC_RMW: u64 = 10;
-const OP_BRIF: u64 = 1;
-const OP_BR_TABLE: u64 = 2;
-const OP_SDIV: u64 = 4;
-const OP_SREM: u64 = 6;
-const OP_STACK_ADDR: u64 = 7;
-const OP_STACK_LOAD: u64 = 8;
-const OP_STACK_STORE: u64 = 9;
-const OP_UDIV: u64 = 3;
-const OP_UREM: u64 = 5;
+use self::ops::{
+    BA_TRY_EXN, BA_TRY_RET, CALL_DIRECT, CALL_INDIRECT, FMT_DYNAMIC_STACK_LOAD,
+    FMT_DYNAMIC_STACK_STORE, FMT_LOAD, FMT_LOAD_NO_OFFSET, FMT_STACK_LOAD, FMT_STACK_STORE,
+    FMT_STORE, FMT_STORE_NO_OFFSET, OP_ATOMIC_CAS, OP_ATOMIC_RMW, OP_BRIF, OP_BR_TABLE, OP_SDIV,
+    OP_SREM, OP_STACK_ADDR, OP_STACK_LOAD, OP_STACK_STORE, OP_UDIV, OP_UREM
+};
 
 const SECRET: u64 = 1;
 const PTS_UNTRACKED: u64 = 1;
 const PTS_SECRET_BUF: u64 = 2;
 const PTS_HIGH_SLOT: u64 = 4;
+// A value's `a` word: the SECRET bit, then the `pts` bits above it.
+const PTS_SHIFT: u32 = 1;
+
+// Rule codes of `report`, one bit each in `seen`.
+const RULE_SECRET_BRANCH: u64 = 0;
+const RULE_SECRET_BRANCH_TABLE: u64 = 1;
+const RULE_VARIABLE_LATENCY_DIV: u64 = 2;
+const RULE_SECRET_LOAD_ADDRESS: u64 = 3;
+const RULE_SECRET_STORE_ADDRESS: u64 = 4;
+const RULE_SECRET_CALL_UNKNOWN: u64 = 5;
+const RULE_SECRET_CALL_TARGET: u64 = 6;
+const RULE_UNSUPPORTED_SECRET_OPERAND: u64 = 7;
+const RULE_SECRET_TRAP: u64 = 8;
 
 struct Ct {
     func: u64,
@@ -72,7 +50,7 @@ struct Ct {
 }
 
 fn pts(a: u64) -> u64 {
-    a >> 1
+    a >> PTS_SHIFT
 }
 
 fn secret(a: u64) -> bool {
@@ -80,15 +58,15 @@ fn secret(a: u64) -> bool {
 }
 
 fn get_a(in ctx: Cx, in taint: Ct, v: u64) -> u64 {
-    g(in taint.a, val(in ctx, taint.func, v, 0))
+    g(in taint.a, val(in ctx, taint.func, v, V_RESOLVED))
 }
 
 fn get_s(in ctx: Cx, in taint: Ct, v: u64) -> u64 {
-    g(in taint.s, val(in ctx, taint.func, v, 0))
+    g(in taint.s, val(in ctx, taint.func, v, V_RESOLVED))
 }
 
 fn join_into(in ctx: Cx, inout taint: Ct, v: u64, a: u64, s: u64) -> bool {
-    let resolved = val(in ctx, taint.func, v, 0);
+    let resolved = val(in ctx, taint.func, v, V_RESOLVED);
     if resolved >= taint.a.len() {
         return false;
     }
@@ -174,11 +152,15 @@ fn load_secret(in taint: Ct, a: u64, s: u64) -> u64 {
 }
 
 fn slot_a(slot: u64) -> u64 {
-    if slot < 64 { 0 } else { PTS_HIGH_SLOT << 1 }
+    if slot < WORD_BITS {
+        0
+    } else {
+        PTS_HIGH_SLOT << PTS_SHIFT
+    }
 }
 
 fn slot_s(slot: u64) -> u64 {
-    if slot < 64 {
+    if slot < WORD_BITS {
         wrapping_shl_u64(1, wrapping_u32(slot))
     } else {
         0
@@ -327,14 +309,26 @@ fn fixpoint(in ctx: Cx, inout taint: Ct, in declassify: ChunkSeq[u64]) {
             for j in 0..iw(in ctx, row, wrapping_add(I_DESTS, 1)) {
                 let blk = pw(in ctx, dest_at);
                 let arg_count = pw(in ctx, wrapping_add(dest_at, 1));
-                let param_start = block_row(in ctx, taint.func, blk, 0);
-                let param_count = block_row(in ctx, taint.func, blk, 1);
+                let param_start = block_row(in ctx, taint.func, blk, B_PARAMS);
+                let param_count = block_row(in ctx, taint.func, blk, B_NPARAMS);
                 for q in 0..arg_count {
                     let kind = pw(
                         in ctx,
-                        wrapping_add(dest_at, wrapping_add(2, wrapping_mul(q, 2)))
+                        wrapping_add(
+                            dest_at,
+                            wrapping_add(DEST_HEADER_WORDS, wrapping_mul(q, DEST_ARG_WORDS))
+                        )
                     );
-                    let v = pw(in ctx, wrapping_add(dest_at, wrapping_add(3, wrapping_mul(q, 2))));
+                    let v = pw(
+                        in ctx,
+                        wrapping_add(
+                            dest_at,
+                            wrapping_add(
+                                DEST_HEADER_WORDS,
+                                wrapping_add(wrapping_mul(q, DEST_ARG_WORDS), 1)
+                            )
+                        )
+                    );
                     if q < param_count {
                         let param = pw(in ctx, wrapping_add(param_start, q));
                         let mut a: u64 = 0;
@@ -351,7 +345,10 @@ fn fixpoint(in ctx: Cx, inout taint: Ct, in declassify: ChunkSeq[u64]) {
                         }
                     }
                 }
-                dest_at = wrapping_add(dest_at, wrapping_add(2, wrapping_mul(arg_count, 2)));
+                dest_at = wrapping_add(
+                    dest_at,
+                    wrapping_add(DEST_HEADER_WORDS, wrapping_mul(arg_count, DEST_ARG_WORDS))
+                );
             }
         }
         if !changed {
@@ -376,21 +373,21 @@ fn report(
         return;
     }
     st(inout seen, inst_index, g(in seen, inst_index) | bit);
-    if rule == 0 {
+    if rule == RULE_SECRET_BRANCH {
         raw_finding(inout ctx, func_name, true, ent, "secret-branch", msg);
-    } else if rule == 1 {
+    } else if rule == RULE_SECRET_BRANCH_TABLE {
         raw_finding(inout ctx, func_name, true, ent, "secret-branch-table", msg);
-    } else if rule == 2 {
+    } else if rule == RULE_VARIABLE_LATENCY_DIV {
         raw_finding(inout ctx, func_name, true, ent, "variable-latency-div", msg);
-    } else if rule == 3 {
+    } else if rule == RULE_SECRET_LOAD_ADDRESS {
         raw_finding(inout ctx, func_name, true, ent, "secret-load-address", msg);
-    } else if rule == 4 {
+    } else if rule == RULE_SECRET_STORE_ADDRESS {
         raw_finding(inout ctx, func_name, true, ent, "secret-store-address", msg);
-    } else if rule == 5 {
+    } else if rule == RULE_SECRET_CALL_UNKNOWN {
         raw_finding(inout ctx, func_name, true, ent, "secret-call-unknown", msg);
-    } else if rule == 6 {
+    } else if rule == RULE_SECRET_CALL_TARGET {
         raw_finding(inout ctx, func_name, true, ent, "secret-call-target", msg);
-    } else if rule == 7 {
+    } else if rule == RULE_UNSUPPORTED_SECRET_OPERAND {
         raw_finding(inout ctx, func_name, true, ent, "unsupported-secret-operand", msg);
     } else {
         raw_finding(inout ctx, func_name, true, ent, "secret-trap", msg);
@@ -428,7 +425,7 @@ fn check(inout ctx: Cx, in taint: Ct, in declassify: ChunkSeq[u64], in trusted: 
                 let message_at = ctx.report.text.len();
                 put(inout ctx.report.text, "brif on secret condition v");
                 putn(inout ctx.report.text, v);
-                report(inout ctx, inout seen, k, 0, func_name, ent, message_at);
+                report(inout ctx, inout seen, k, RULE_SECRET_BRANCH, func_name, ent, message_at);
             }
         } else if op == OP_BR_TABLE {
             let v = arg(in ctx, row, 0);
@@ -436,7 +433,15 @@ fn check(inout ctx: Cx, in taint: Ct, in declassify: ChunkSeq[u64], in trusted: 
                 let message_at = ctx.report.text.len();
                 put(inout ctx.report.text, "br_table on secret index v");
                 putn(inout ctx.report.text, v);
-                report(inout ctx, inout seen, k, 1, func_name, ent, message_at);
+                report(
+                    inout ctx,
+                    inout seen,
+                    k,
+                    RULE_SECRET_BRANCH_TABLE,
+                    func_name,
+                    ent,
+                    message_at
+                );
             }
         } else if op == OP_UDIV || op == OP_SDIV || op == OP_UREM || op == OP_SREM {
             for j in 0..nargs(in ctx, row) {
@@ -446,7 +451,15 @@ fn check(inout ctx: Cx, in taint: Ct, in declassify: ChunkSeq[u64], in trusted: 
                     opname(inout ctx, row);
                     put(inout ctx.report.text, " has secret operand v");
                     putn(inout ctx.report.text, v);
-                    report(inout ctx, inout seen, k, 2, func_name, ent, message_at);
+                    report(
+                        inout ctx,
+                        inout seen,
+                        k,
+                        RULE_VARIABLE_LATENCY_DIV,
+                        func_name,
+                        ent,
+                        message_at
+                    );
                 }
             }
         } else if op == OP_STACK_ADDR || op == OP_STACK_LOAD || op == OP_STACK_STORE {} else if (fmt
@@ -461,7 +474,15 @@ fn check(inout ctx: Cx, in taint: Ct, in declassify: ChunkSeq[u64], in trusted: 
                 put(inout ctx.report.text, " address v");
                 putn(inout ctx.report.text, v);
                 put(inout ctx.report.text, " is secret-derived");
-                report(inout ctx, inout seen, k, 3, func_name, ent, message_at);
+                report(
+                    inout ctx,
+                    inout seen,
+                    k,
+                    RULE_SECRET_LOAD_ADDRESS,
+                    func_name,
+                    ent,
+                    message_at
+                );
             }
         } else if (fmt == FMT_STORE || fmt == FMT_STORE_NO_OFFSET) && flags & CAN_STORE != 0 {
             let v = arg(in ctx, row, 1);
@@ -471,7 +492,15 @@ fn check(inout ctx: Cx, in taint: Ct, in declassify: ChunkSeq[u64], in trusted: 
                 put(inout ctx.report.text, " address v");
                 putn(inout ctx.report.text, v);
                 put(inout ctx.report.text, " is secret-derived");
-                report(inout ctx, inout seen, k, 4, func_name, ent, message_at);
+                report(
+                    inout ctx,
+                    inout seen,
+                    k,
+                    RULE_SECRET_STORE_ADDRESS,
+                    func_name,
+                    ent,
+                    message_at
+                );
             }
         } else if op == OP_ATOMIC_RMW || op == OP_ATOMIC_CAS {
             let v = arg(in ctx, row, 0);
@@ -481,7 +510,15 @@ fn check(inout ctx: Cx, in taint: Ct, in declassify: ChunkSeq[u64], in trusted: 
                 put(inout ctx.report.text, " address v");
                 putn(inout ctx.report.text, v);
                 put(inout ctx.report.text, " is secret-derived");
-                report(inout ctx, inout seen, k, 4, func_name, ent, message_at);
+                report(
+                    inout ctx,
+                    inout seen,
+                    k,
+                    RULE_SECRET_STORE_ADDRESS,
+                    func_name,
+                    ent,
+                    message_at
+                );
             }
         } else if flags & IS_CALL != 0 {
             let kind = iw(in ctx, row, I_CALL);
@@ -504,7 +541,15 @@ fn check(inout ctx: Cx, in taint: Ct, in declassify: ChunkSeq[u64], in trusted: 
                                 inout ctx.report.text,
                                 " but is not a trusted constant-time callee"
                             );
-                            report(inout ctx, inout seen, k, 5, func_name, ent, message_at);
+                            report(
+                                inout ctx,
+                                inout seen,
+                                k,
+                                RULE_SECRET_CALL_UNKNOWN,
+                                func_name,
+                                ent,
+                                message_at
+                            );
                         }
                     }
                 }
@@ -516,7 +561,15 @@ fn check(inout ctx: Cx, in taint: Ct, in declassify: ChunkSeq[u64], in trusted: 
                     put(inout ctx.report.text, " target v");
                     putn(inout ctx.report.text, target);
                     put(inout ctx.report.text, " is secret");
-                    report(inout ctx, inout seen, k, 6, func_name, ent, message_at);
+                    report(
+                        inout ctx,
+                        inout seen,
+                        k,
+                        RULE_SECRET_CALL_TARGET,
+                        func_name,
+                        ent,
+                        message_at
+                    );
                 }
                 for j in 0..call_arg_count {
                     let v = pw(in ctx, wrapping_add(call_args_at, j));
@@ -526,14 +579,30 @@ fn check(inout ctx: Cx, in taint: Ct, in declassify: ChunkSeq[u64], in trusted: 
                         put(inout ctx.report.text, " passes secret v");
                         putn(inout ctx.report.text, v);
                         put(inout ctx.report.text, " to an unknown callee");
-                        report(inout ctx, inout seen, k, 5, func_name, ent, message_at);
+                        report(
+                            inout ctx,
+                            inout seen,
+                            k,
+                            RULE_SECRET_CALL_UNKNOWN,
+                            func_name,
+                            ent,
+                            message_at
+                        );
                     }
                 }
             } else if any_secret(in ctx, in taint, row) {
                 let message_at = ctx.report.text.len();
                 opname(inout ctx, row);
                 put(inout ctx.report.text, " is not modelled with secret operands");
-                report(inout ctx, inout seen, k, 7, func_name, ent, message_at);
+                report(
+                    inout ctx,
+                    inout seen,
+                    k,
+                    RULE_UNSUPPORTED_SECRET_OPERAND,
+                    func_name,
+                    ent,
+                    message_at
+                );
             }
         } else if flags & CAN_TRAP != 0 {
             for j in 0..nargs(in ctx, row) {
@@ -543,7 +612,7 @@ fn check(inout ctx: Cx, in taint: Ct, in declassify: ChunkSeq[u64], in trusted: 
                     opname(inout ctx, row);
                     put(inout ctx.report.text, " may trap depending on secret v");
                     putn(inout ctx.report.text, v);
-                    report(inout ctx, inout seen, k, 8, func_name, ent, message_at);
+                    report(inout ctx, inout seen, k, RULE_SECRET_TRAP, func_name, ent, message_at);
                 }
             }
         } else if fmt == FMT_DYNAMIC_STACK_LOAD || fmt == FMT_DYNAMIC_STACK_STORE {
@@ -551,7 +620,15 @@ fn check(inout ctx: Cx, in taint: Ct, in declassify: ChunkSeq[u64], in trusted: 
                 let message_at = ctx.report.text.len();
                 opname(inout ctx, row);
                 put(inout ctx.report.text, " is not modelled with secret operands");
-                report(inout ctx, inout seen, k, 7, func_name, ent, message_at);
+                report(
+                    inout ctx,
+                    inout seen,
+                    k,
+                    RULE_UNSUPPORTED_SECRET_OPERAND,
+                    func_name,
+                    ent,
+                    message_at
+                );
             }
         } else if (flags & CAN_LOAD != 0 || flags & CAN_STORE != 0)
             && any_secret(in ctx, in taint, row)
@@ -560,7 +637,15 @@ fn check(inout ctx: Cx, in taint: Ct, in declassify: ChunkSeq[u64], in trusted: 
             put(inout ctx.report.text, "memory operation ");
             opname(inout ctx, row);
             put(inout ctx.report.text, " is not modelled with secret operands");
-            report(inout ctx, inout seen, k, 7, func_name, ent, message_at);
+            report(
+                inout ctx,
+                inout seen,
+                k,
+                RULE_UNSUPPORTED_SECRET_OPERAND,
+                func_name,
+                ent,
+                message_at
+            );
         }
     }
 }
@@ -580,8 +665,8 @@ pub fn verify_constant_time(
         return;
     }
     let func_name = fw(in ctx, func, F_NAME);
-    let param_start = block_row(in ctx, func, 0, 0);
-    let param_count = block_row(in ctx, func, 0, 1);
+    let param_start = block_row(in ctx, func, 0, B_PARAMS);
+    let param_count = block_row(in ctx, func, 0, B_NPARAMS);
     let mut bad = false;
     for which in 0..2 {
         let mut list_len = secret_params.len();
@@ -638,7 +723,7 @@ pub fn verify_constant_time(
             pw(in ctx, wrapping_add(param_start, g(in pointers, k))),
             0
         );
-        st(inout taint.a, resolved, g(in taint.a, resolved) | (PTS_SECRET_BUF << 1));
+        st(inout taint.a, resolved, g(in taint.a, resolved) | (PTS_SECRET_BUF << PTS_SHIFT));
     }
     fixpoint(in ctx, inout taint, in declassify);
     check(inout ctx, in taint, in declassify, in trusted);

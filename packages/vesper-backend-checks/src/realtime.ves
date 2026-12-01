@@ -6,32 +6,16 @@
 // with the Rust wrapper's effect numbering and finding text.
 
 use @vesper/resonance::{verify_realtime};
-use self::input::{Cx, block_row, fw, iw, pw};
+use self::input::{
+    B_INSTS, B_NINSTS, Cx, DEST_ARG_WORDS, DEST_HEADER_WORDS, EXT_LIBCALL, EXT_TESTCASE, EXT_USER,
+    F_INLINED, F_INSTS, F_KEY, F_NBLOCKS, F_NINSTS, F_SLOTS, IS_CALL, I_CALL, I_DESTS, I_EXT,
+    I_FLAGS, KV_ROW_WORDS, KV_VALUE, ROW_KEY, RT_EFFECT_LIST, RT_EFFECT_WORDS, RT_ROOT_BUDGET,
+    RT_ROOT_HAS_BUDGET, RT_ROOT_WORDS, RT_SYMBOL_EFFECTS, RT_SYMBOL_FRAME, RT_SYMBOL_WORDS, X_INDEX,
+    X_KIND, X_NS, X_S1, X_S2, block_row, fw, iw, pw
+};
 use self::report::{raw_finding};
-use self::util::{contains, filled, find_row, g, intern_str, put, putn, puts, st};
-
-const EXT_LIBCALL: u64 = 2;
-const EXT_TESTCASE: u64 = 1;
-const EXT_USER: u64 = 0;
-const F_INLINED: u64 = 5;
-const F_INSTS: u64 = 33;
-const F_KEY: u64 = 0;
-const F_NBLOCKS: u64 = 32;
-const F_NINSTS: u64 = 34;
-const F_SLOTS: u64 = 29;
-const I_CALL: u64 = 15;
-const I_DESTS: u64 = 21;
-const I_EXT: u64 = 19;
-const I_FLAGS: u64 = 2;
-const IS_CALL: u64 = 1;
-const X_INDEX: u64 = 2;
-const X_KIND: u64 = 0;
-const X_NS: u64 = 1;
-const X_S1: u64 = 4;
-const X_S2: u64 = 5;
-const CALL_DIRECT: u64 = 1;
-const CALL_INDIRECT: u64 = 2;
-const NONE: u64 = 18446744073709551615;
+use self::util::{NONE, contains, filled, find_row, g, intern_str, put, putn, puts, st};
+use self::ops::{CALL_DIRECT, CALL_INDIRECT};
 
 // Whether function `func`'s CFG has a cycle reachable from its entry block
 // (`has_loops`: natural loops are such cycles, and the DFS also finds the
@@ -41,46 +25,52 @@ fn has_loops(in ctx: Cx, func: u64) -> bool {
     if block_count == 0 {
         return false;
     }
-    let mut state = filled(block_count, 0);
+    let mut state = filled(block_count, Color::White);
     // (block, next successor index)
     let mut stack: ChunkSeq[u64] = ChunkSeq::new[u64]();
     stack.push(0);
     stack.push(0);
-    st(inout state, 0, 1);
+    st(inout state, 0, Color::Grey);
     loop {
         let top = stack.len();
         if top == 0 {
             break;
         }
-        let blk = g(in stack, wrapping_sub(top, 2));
+        let blk = g(in stack, wrapping_sub(top, DFS_FRAME_WORDS));
         let next_succ = g(in stack, wrapping_sub(top, 1));
-        let inst_count = block_row(in ctx, func, blk, 3);
+        let inst_count = block_row(in ctx, func, blk, B_NINSTS);
         let mut succ = NONE;
         if inst_count > 0 {
-            let row = wrapping_add(block_row(in ctx, func, blk, 2), wrapping_sub(inst_count, 1));
+            let row = wrapping_add(
+                block_row(in ctx, func, blk, B_INSTS),
+                wrapping_sub(inst_count, 1)
+            );
             let dest_count = iw(in ctx, row, wrapping_add(I_DESTS, 1));
             if next_succ < dest_count {
                 let mut dest_at = iw(in ctx, row, I_DESTS);
                 for j in 0..next_succ {
                     dest_at = wrapping_add(
                         dest_at,
-                        wrapping_add(2, wrapping_mul(pw(in ctx, wrapping_add(dest_at, 1)), 2))
+                        wrapping_add(
+                            DEST_HEADER_WORDS,
+                            wrapping_mul(pw(in ctx, wrapping_add(dest_at, 1)), DEST_ARG_WORDS)
+                        )
                     );
                 }
                 succ = pw(in ctx, dest_at);
             }
         }
         if succ == NONE {
-            st(inout state, blk, 2);
-            stack.truncate(wrapping_sub(top, 2));
+            st(inout state, blk, Color::Black);
+            stack.truncate(wrapping_sub(top, DFS_FRAME_WORDS));
         } else {
             st(inout stack, wrapping_sub(top, 1), wrapping_add(next_succ, 1));
             let succ_state = g(in state, succ);
-            if succ_state == 0 {
-                st(inout state, succ, 1);
+            if succ_state == Color::White {
+                st(inout state, succ, Color::Grey);
                 stack.push(succ);
                 stack.push(0);
-            } else if succ_state == 1 {
+            } else if succ_state == Color::Grey {
                 return true;
             }
         }
@@ -99,7 +89,74 @@ struct Rg {
     sites: ChunkSeq[u64],
 }
 
+// Graph nodes (NW): name, known, frame, loops, bound, effects (at, n),
+// call sites (at, n).
 const NW: u64 = 9;
+const N_KNOWN: u64 = 1;
+const N_FRAME: u64 = 2;
+const N_LOOPS: u64 = 3;
+const N_BOUND: u64 = 4;
+const N_EFFECTS: u64 = 5;
+
+// Call sites gathered per call (SITE_WORDS): caller, callee, instruction.
+const SITE_WORDS: u64 = 3;
+const SITE_CALLER: u64 = 0;
+const SITE_CALLEE: u64 = 1;
+const SITE_INST: u64 = 2;
+
+// The has_loops DFS: a frame is a block and its next successor; a block is
+// unvisited, on the stack, or done.
+const DFS_FRAME_WORDS: u64 = 2;
+enum Color: _ {
+    White,
+    Grey,
+    Black
+}
+
+// What @vesper/resonance's `verify_realtime` takes and returns (confine.ves,
+// mirroring src/confine.rs): a function's loops, the result's status, and a
+// finding's words and rule.
+enum Loops: _ {
+    None,
+    Bounded,
+    Unbounded
+}
+
+enum Status: _ {
+    Ok,
+    UnknownFnId,
+    UnknownIndirectSite
+}
+
+// The words after the status: the finding count or the unknown function id
+// (or caller), then the unknown site; findings follow the count.
+const FINDING_COUNT_WORD: u64 = 1;
+const UNKNOWN_ID_WORD: u64 = 1;
+const UNKNOWN_SITE_WORD: u64 = 2;
+const FIRST_FINDING_WORD: u64 = 2;
+
+enum FindingWord: _ {
+    Root,
+    HasInstruction,
+    Instruction,
+    Rule,
+    Subject,
+    Detail1,
+    Detail2,
+    PathLength,
+    Path
+}
+
+enum Rule: _ {
+    ForbiddenEffect,
+    UnknownCallee,
+    UnresolvedIndirectCall,
+    UnboundedLoop,
+    LoopBound,
+    Recursion,
+    StackBudget,
+    StackDepthOverflow
+}
 
 fn node_name(in graph: Rg, i: u64) -> u64 {
     g(in graph.nodes, wrapping_mul(i, NW))
@@ -140,12 +197,13 @@ fn add_node(
 
 // Appends the effects of policy `realtime.effects[name]`.
 fn policy_effects(in ctx: Cx, name: u64, inout r#out: ChunkSeq[u64]) {
-    let policy_row = find_row(in ctx.policy.rt_effects, 3, name);
+    let policy_row = find_row(in ctx.policy.rt_effects, RT_EFFECT_WORDS, name);
     if policy_row == NONE {
         return;
     }
-    let at = g(in ctx.policy.rt_effects, wrapping_add(wrapping_mul(policy_row, 3), 1));
-    let n = g(in ctx.policy.rt_effects, wrapping_add(wrapping_mul(policy_row, 3), 2));
+    let base = wrapping_mul(policy_row, RT_EFFECT_WORDS);
+    let at = g(in ctx.policy.rt_effects, wrapping_add(base, RT_EFFECT_LIST));
+    let n = g(in ctx.policy.rt_effects, wrapping_add(base, wrapping_add(RT_EFFECT_LIST, 1)));
     for k in 0..n {
         r#out.push(g(in ctx.policy.list_pool, wrapping_add(at, k)));
     }
@@ -168,8 +226,11 @@ pub fn verify(
     in defined: ChunkSeq[u64]
 ) {
     // Symbols: a source function may not be described as a symbol.
-    for k in 0..ctx.policy.rt_symbols.len() / 4 {
-        let sym = g(in ctx.policy.rt_symbols, wrapping_mul(k, 4));
+    for k in 0..ctx.policy.rt_symbols.len() / RT_SYMBOL_WORDS {
+        let sym = g(
+            in ctx.policy.rt_symbols,
+            wrapping_add(wrapping_mul(k, RT_SYMBOL_WORDS), ROW_KEY)
+        );
         let id = g(in by_name, sym);
         if id != 0 && g(in defined, wrapping_sub(id, 1)) == 1 {
             put(inout ctx.error_text, "verifier policy: realtime symbol '");
@@ -202,17 +263,17 @@ pub fn verify(
             }
             frame = wrapping_add(frame, slot_size);
         }
-        let mut loops: u64 = 0;
+        let mut loops: u64 = Loops::None;
         let mut bound: u64 = 0;
         if has_loops(in ctx, i) {
-            let policy_row = find_row(in ctx.policy.rt_loop_bounds, 2, name);
+            let policy_row = find_row(in ctx.policy.rt_loop_bounds, KV_ROW_WORDS, name);
             if policy_row == NONE {
-                loops = 2;
+                loops = Loops::Unbounded;
             } else {
-                loops = 1;
+                loops = Loops::Bounded;
                 bound = g(
                     in ctx.policy.rt_loop_bounds,
-                    wrapping_add(wrapping_mul(policy_row, 2), 1)
+                    wrapping_add(wrapping_mul(policy_row, KV_ROW_WORDS), KV_VALUE)
                 );
             }
         }
@@ -270,17 +331,32 @@ pub fn verify(
                     }
                     let mut callee = find_node(in graph, callee_name);
                     if callee == NONE {
-                        let policy_row = find_row(in ctx.policy.rt_symbols, 4, callee_name);
+                        let policy_row = find_row(
+                            in ctx.policy.rt_symbols,
+                            RT_SYMBOL_WORDS,
+                            callee_name
+                        );
                         let mut effects: ChunkSeq[u64] = ChunkSeq::new[u64]();
                         if policy_row == NONE {
-                            callee = add_node(inout graph, callee_name, 0, 0, 0, 0, in effects);
+                            callee = add_node(
+                                inout graph,
+                                callee_name,
+                                0,
+                                0,
+                                Loops::None,
+                                0,
+                                in effects
+                            );
                         } else {
-                            let base = wrapping_mul(policy_row, 4);
+                            let base = wrapping_mul(policy_row, RT_SYMBOL_WORDS);
                             let symbol_effects_at = g(
                                 in ctx.policy.rt_symbols,
-                                wrapping_add(base, 1)
+                                wrapping_add(base, RT_SYMBOL_EFFECTS)
                             );
-                            for q in 0..g(in ctx.policy.rt_symbols, wrapping_add(base, 2)) {
+                            for q in 0..g(
+                                in ctx.policy.rt_symbols,
+                                wrapping_add(base, wrapping_add(RT_SYMBOL_EFFECTS, 1))
+                            ) {
                                 effects.push(g(
                                     in ctx.policy.list_pool,
                                     wrapping_add(symbol_effects_at, q)
@@ -290,8 +366,8 @@ pub fn verify(
                                 inout graph,
                                 callee_name,
                                 1,
-                                g(in ctx.policy.rt_symbols, wrapping_add(base, 3)),
-                                0,
+                                g(in ctx.policy.rt_symbols, wrapping_add(base, RT_SYMBOL_FRAME)),
+                                Loops::None,
                                 0,
                                 in effects
                             );
@@ -312,8 +388,9 @@ pub fn verify(
     let node_count = graph.nodes.len() / NW;
     // Roots.
     let mut roots: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    for k in 0..ctx.policy.rt_roots.len() / 3 {
-        let root = g(in ctx.policy.rt_roots, wrapping_mul(k, 3));
+    for k in 0..ctx.policy.rt_roots.len() / RT_ROOT_WORDS {
+        let base = wrapping_mul(k, RT_ROOT_WORDS);
+        let root = g(in ctx.policy.rt_roots, wrapping_add(base, ROW_KEY));
         let id = find_node(in graph, root);
         if id == NONE {
             put(inout ctx.error_text, "verifier policy: realtime root '");
@@ -323,8 +400,8 @@ pub fn verify(
             return;
         }
         roots.push(id);
-        roots.push(g(in ctx.policy.rt_roots, wrapping_add(wrapping_mul(k, 3), 1)));
-        roots.push(g(in ctx.policy.rt_roots, wrapping_add(wrapping_mul(k, 3), 2)));
+        roots.push(g(in ctx.policy.rt_roots, wrapping_add(base, RT_ROOT_HAS_BUDGET)));
+        roots.push(g(in ctx.policy.rt_roots, wrapping_add(base, RT_ROOT_BUDGET)));
     }
     // Effect codes: distinct effect names in first-use order.
     let mut effect_names: ChunkSeq[u64] = ChunkSeq::new[u64]();
@@ -333,25 +410,26 @@ pub fn verify(
     for i in 0..node_count {
         let base = wrapping_mul(i, NW);
         let eff_first = pool.len();
-        let effects_at = g(in graph.nodes, wrapping_add(base, 5));
-        let effect_count = g(in graph.nodes, wrapping_add(base, 6));
+        let effects_at = g(in graph.nodes, wrapping_add(base, N_EFFECTS));
+        let effect_count = g(in graph.nodes, wrapping_add(base, wrapping_add(N_EFFECTS, 1)));
         for k in 0..effect_count {
             let effect = g(in graph.pool, wrapping_add(effects_at, k));
             pool.push(intern_effect(inout effect_names, effect));
         }
         let site_first = pool.len();
         let mut site_count: u64 = 0;
-        for site in 0..sites.len() / 3 {
-            if g(in sites, wrapping_mul(site, 3)) == i {
-                pool.push(g(in sites, wrapping_add(wrapping_mul(site, 3), 1)));
-                pool.push(g(in sites, wrapping_add(wrapping_mul(site, 3), 2)));
+        for site in 0..sites.len() / SITE_WORDS {
+            let site_at = wrapping_mul(site, SITE_WORDS);
+            if g(in sites, wrapping_add(site_at, SITE_CALLER)) == i {
+                pool.push(g(in sites, wrapping_add(site_at, SITE_CALLEE)));
+                pool.push(g(in sites, wrapping_add(site_at, SITE_INST)));
                 site_count = wrapping_add(site_count, 1);
             }
         }
-        fns.push(g(in graph.nodes, wrapping_add(base, 1)));
-        fns.push(g(in graph.nodes, wrapping_add(base, 2)));
-        fns.push(g(in graph.nodes, wrapping_add(base, 3)));
-        fns.push(g(in graph.nodes, wrapping_add(base, 4)));
+        fns.push(g(in graph.nodes, wrapping_add(base, N_KNOWN)));
+        fns.push(g(in graph.nodes, wrapping_add(base, N_FRAME)));
+        fns.push(g(in graph.nodes, wrapping_add(base, N_LOOPS)));
+        fns.push(g(in graph.nodes, wrapping_add(base, N_BOUND)));
         fns.push(eff_first);
         fns.push(effect_count);
         fns.push(site_first);
@@ -393,58 +471,58 @@ pub fn verify(
         ctx.policy.rt_max_iters
     );
     let status = g(in result, 0);
-    if status == 1 {
+    if status == Status::UnknownFnId {
         put(inout ctx.error_text, "realtime verifier: unknown function id ");
-        putn(inout ctx.error_text, g(in result, 1));
+        putn(inout ctx.error_text, g(in result, UNKNOWN_ID_WORD));
         ctx.failed = true;
         return;
     }
-    if status == 2 {
+    if status == Status::UnknownIndirectSite {
         put(inout ctx.error_text, "realtime verifier: indirect target listed for unknown site ");
-        putn(inout ctx.error_text, g(in result, 2));
+        putn(inout ctx.error_text, g(in result, UNKNOWN_SITE_WORD));
         put(inout ctx.error_text, " in fn ");
-        putn(inout ctx.error_text, g(in result, 1));
+        putn(inout ctx.error_text, g(in result, UNKNOWN_ID_WORD));
         ctx.failed = true;
         return;
     }
-    let mut cursor: u64 = 2;
-    for q in 0..g(in result, 1) {
-        let root = g(in result, cursor);
-        let has_inst = g(in result, wrapping_add(cursor, 1)) == 1;
-        let inst = g(in result, wrapping_add(cursor, 2));
-        let rule = g(in result, wrapping_add(cursor, 3));
-        let subject = node_name(in graph, g(in result, wrapping_add(cursor, 4)));
-        let detail1 = g(in result, wrapping_add(cursor, 5));
-        let detail2 = g(in result, wrapping_add(cursor, 6));
-        let path_len = g(in result, wrapping_add(cursor, 7));
-        let path_at = wrapping_add(cursor, 8);
+    let mut cursor: u64 = FIRST_FINDING_WORD;
+    for q in 0..g(in result, FINDING_COUNT_WORD) {
+        let root = g(in result, wrapping_add(cursor, FindingWord::Root));
+        let has_inst = g(in result, wrapping_add(cursor, FindingWord::HasInstruction)) == 1;
+        let inst = g(in result, wrapping_add(cursor, FindingWord::Instruction));
+        let rule = g(in result, wrapping_add(cursor, FindingWord::Rule));
+        let subject = node_name(in graph, g(in result, wrapping_add(cursor, FindingWord::Subject)));
+        let detail1 = g(in result, wrapping_add(cursor, FindingWord::Detail1));
+        let detail2 = g(in result, wrapping_add(cursor, FindingWord::Detail2));
+        let path_len = g(in result, wrapping_add(cursor, FindingWord::PathLength));
+        let path_at = wrapping_add(cursor, FindingWord::Path);
         cursor = wrapping_add(path_at, path_len);
         let root_name = node_name(in graph, root);
         let message_at = ctx.report.text.len();
         put(inout ctx.report.text, "@realtime root `");
         puts(inout ctx.report.text, in ctx.names, root_name);
         put(inout ctx.report.text, "` reaches ");
-        if rule == 0 {
+        if rule == Rule::ForbiddenEffect {
             put(inout ctx.report.text, "forbidden effect `");
             puts(inout ctx.report.text, in ctx.names, g(in effect_names, detail1));
             put(inout ctx.report.text, "` in `");
             puts(inout ctx.report.text, in ctx.names, subject);
             put(inout ctx.report.text, "`");
-        } else if rule == 1 {
+        } else if rule == Rule::UnknownCallee {
             put(inout ctx.report.text, "unknown callee `");
             puts(inout ctx.report.text, in ctx.names, subject);
             put(inout ctx.report.text, "` with no effect declaration");
-        } else if rule == 2 {
+        } else if rule == Rule::UnresolvedIndirectCall {
             put(inout ctx.report.text, "indirect call site ");
             putn(inout ctx.report.text, detail1);
             put(inout ctx.report.text, " in `");
             puts(inout ctx.report.text, in ctx.names, subject);
             put(inout ctx.report.text, "` with no policy-listed targets");
-        } else if rule == 3 {
+        } else if rule == Rule::UnboundedLoop {
             put(inout ctx.report.text, "a loop with no known bound in `");
             puts(inout ctx.report.text, in ctx.names, subject);
             put(inout ctx.report.text, "`");
-        } else if rule == 4 {
+        } else if rule == Rule::LoopBound {
             put(inout ctx.report.text, "a loop bounded by ");
             putn(inout ctx.report.text, detail1);
             put(inout ctx.report.text, " > policy maximum ");
@@ -452,11 +530,11 @@ pub fn verify(
             put(inout ctx.report.text, " in `");
             puts(inout ctx.report.text, in ctx.names, subject);
             put(inout ctx.report.text, "`");
-        } else if rule == 5 {
+        } else if rule == Rule::Recursion {
             put(inout ctx.report.text, "recursion through `");
             puts(inout ctx.report.text, in ctx.names, subject);
             put(inout ctx.report.text, "` (unbounded stack depth)");
-        } else if rule == 6 {
+        } else if rule == Rule::StackBudget {
             put(inout ctx.report.text, "worst-case stack depth ");
             putn(inout ctx.report.text, detail1);
             put(inout ctx.report.text, " bytes over budget ");
@@ -475,11 +553,11 @@ pub fn verify(
                 node_name(in graph, g(in result, wrapping_add(path_at, j)))
             );
         }
-        if rule == 0 {
+        if rule == Rule::ForbiddenEffect {
             raw_finding(inout ctx, root_name, has_inst, inst, "rt-forbidden-effect", message_at);
-        } else if rule == 1 {
+        } else if rule == Rule::UnknownCallee {
             raw_finding(inout ctx, root_name, has_inst, inst, "rt-unknown-callee", message_at);
-        } else if rule == 2 {
+        } else if rule == Rule::UnresolvedIndirectCall {
             raw_finding(
                 inout ctx,
                 root_name,
@@ -488,11 +566,11 @@ pub fn verify(
                 "rt-unresolved-indirect-call",
                 message_at
             );
-        } else if rule == 3 {
+        } else if rule == Rule::UnboundedLoop {
             raw_finding(inout ctx, root_name, has_inst, inst, "rt-unbounded-loop", message_at);
-        } else if rule == 4 {
+        } else if rule == Rule::LoopBound {
             raw_finding(inout ctx, root_name, has_inst, inst, "rt-loop-bound", message_at);
-        } else if rule == 5 {
+        } else if rule == Rule::Recursion {
             raw_finding(inout ctx, root_name, has_inst, inst, "rt-recursion", message_at);
         } else {
             raw_finding(inout ctx, root_name, has_inst, inst, "rt-stack-budget", message_at);

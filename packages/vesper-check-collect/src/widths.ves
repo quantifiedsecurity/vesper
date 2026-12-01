@@ -8,33 +8,69 @@ use @vesper/ast::{Ast, FnNode, ItemNode, none};
 use @vesper-std/arena::{idx_from_raw};
 use @vesper-std/intern::{Interner, interner_new, symbol_from_id};
 use self::prelude::{Uses, sorted_symbols};
+use self::codes::{
+    BYTE_BITS, DECIMAL, DIGIT_ZERO, I_FN, U128_BITS, U16_BITS, U32_BITS, U64_BITS, U8_BITS
+};
 
 // ---------------------------------------------------------------- kinds
 
-// An integer kind (`IntegerKind`), by index into `KIND_NAMES`: u8 u16 u32
-// u64 usize i8 i16 i32 i64 isize i128 u128; 255 for none.
+// An integer kind (`IntegerKind`), by index into `KIND_NAMES`, and none.
+const K_U8: u8 = 0;
+const K_U16: u8 = 1;
+const K_U32: u8 = 2;
+const K_U64: u8 = 3;
+const K_USIZE: u8 = 4;
+const K_I8: u8 = 5;
+const K_I16: u8 = 6;
+const K_I32: u8 = 7;
+const K_I64: u8 = 8;
+const K_ISIZE: u8 = 9;
+const K_I128: u8 = 10;
+const K_U128: u8 = 11;
+const KIND_COUNT: u64 = 12;
+const NO_KIND: u8 = 255;
+// From an unsigned kind to the signed kind of its width (below 128 bits).
+const SIGNED_DISTANCE: u8 = 5;
+
+// A builtin's family: the byte-order prefixes (kinds of 16 bits or more),
+// the bit builtins and the checked ones, and none.
+const F_NONE: u8 = 0;
+const F_TO_LE: u8 = 1;
+const F_TO_BE: u8 = 2;
+const F_FROM_LE: u8 = 3;
+const F_FROM_BE: u8 = 4;
+const F_LEADING_ZEROS: u8 = 11;
+const F_TRAILING_ZEROS: u8 = 12;
+const F_COUNT_ONES: u8 = 13;
+const F_WRAPPING_SHL: u8 = 14;
+const F_WRAPPING_SHR: u8 = 15;
+const F_WRAPPING_NEG: u8 = 16;
+const F_CHECKED_ADD: u8 = 21;
+const F_CHECKED_SUB: u8 = 22;
+const F_CHECKED_MUL: u8 = 23;
+
 fn kind_name(k: u8) -> Str {
-    if k == 0 {
+    if k == K_U8 {
         "u8"
-    } else if k == 1 {
+    } else if k == K_U16 {
         "u16"
-    } else if k == 2 {
+    } else if k == K_U32 {
         "u32"
-    } else if k == 3 {
+    } else if k == K_U64 {
         "u64"
-    } else if k == 4 {
+    } else if k == K_USIZE {
         "usize"
-    } else if k == 5 {
+    } else if k == K_I8 {
         "i8"
-    } else if k == 6 {
+    } else if k == K_I16 {
         "i16"
-    } else if k == 7 {
+    } else if k == K_I32 {
         "i32"
-    } else if k == 8 {
+    } else if k == K_I64 {
         "i64"
-    } else if k == 9 {
+    } else if k == K_ISIZE {
         "isize"
-    } else if k == 10 {
+    } else if k == K_I128 {
         "i128"
     } else {
         "u128"
@@ -42,37 +78,37 @@ fn kind_name(k: u8) -> Str {
 }
 
 fn kind_bits(k: u8) -> u64 {
-    if k == 0 || k == 5 {
-        8
-    } else if k == 1 || k == 6 {
-        16
-    } else if k == 2 || k == 7 {
-        32
-    } else if k == 10 || k == 11 {
-        128
+    if k == K_U8 || k == K_I8 {
+        U8_BITS
+    } else if k == K_U16 || k == K_I16 {
+        U16_BITS
+    } else if k == K_U32 || k == K_I32 {
+        U32_BITS
+    } else if k == K_I128 || k == K_U128 {
+        U128_BITS
     } else {
-        64
+        U64_BITS
     }
 }
 
 fn kind_signed(k: u8) -> bool {
-    k >= 5 && k <= 10
+    k >= K_I8 && k <= K_I128
 }
 
 fn kind_wide(k: u8) -> bool {
-    k == 10 || k == 11
+    k == K_I128 || k == K_U128
 }
 
 // The kind of the other signedness and the same width.
 fn kind_flip(k: u8) -> u8 {
-    if k == 10 {
-        11
-    } else if k == 11 {
-        10
-    } else if k >= 5 {
-        wrapping_sub(k, 5)
+    if k == K_I128 {
+        K_U128
+    } else if k == K_U128 {
+        K_I128
+    } else if k >= K_I8 {
+        wrapping_sub(k, SIGNED_DISTANCE)
     } else {
-        wrapping_add(k, 5)
+        wrapping_add(k, SIGNED_DISTANCE)
     }
 }
 
@@ -83,11 +119,11 @@ fn kind_unsigned(k: u8) -> u8 {
 
 // `kind.min()` and `kind.max()` of the kinds of 32 bits or fewer.
 fn kind_min(k: u8) -> Str {
-    if k == 5 {
+    if k == K_I8 {
         "-128"
-    } else if k == 6 {
+    } else if k == K_I16 {
         "-32768"
-    } else if k == 7 {
+    } else if k == K_I32 {
         "-2147483648"
     } else {
         "0"
@@ -95,15 +131,15 @@ fn kind_min(k: u8) -> Str {
 }
 
 fn kind_max(k: u8) -> Str {
-    if k == 0 {
+    if k == K_U8 {
         "255"
-    } else if k == 1 {
+    } else if k == K_U16 {
         "65535"
-    } else if k == 2 {
+    } else if k == K_U32 {
         "4294967295"
-    } else if k == 5 {
+    } else if k == K_I8 {
         "127"
-    } else if k == 6 {
+    } else if k == K_I16 {
         "32767"
     } else {
         "2147483647"
@@ -125,16 +161,17 @@ fn same(in b: Slice[u8], from: u64, in lit: Str) -> bool {
 
 // The kind spelled by `b` from byte `from` (`IntegerKind::from_name`).
 fn kind_at(in b: Slice[u8], from: u64) -> u8 {
-    for k in 0..12 {
+    for k in 0..KIND_COUNT {
         let kk = wrapping_u8(k);
         if same(in b, from, kind_name(kk)) {
             return kk;
         }
     }
-    255
+    NO_KIND
 }
 
-fn starts(in b: Slice[u8], in lit: Str) -> bool {
+// `strip_prefix`: whether `b` starts with `lit`, then its length in `n`.
+fn strip(in b: Slice[u8], in lit: Str, inout n: u64) -> bool {
     let t = lit.as_bytes();
     if b.len() < t.len() {
         return false;
@@ -144,50 +181,49 @@ fn starts(in b: Slice[u8], in lit: Str) -> bool {
             return false;
         }
     }
+    n = t.len();
     true
 }
 
-// The family of builtin `name` and its kind: 1-4 the byte-order prefixes
-// (to_le, to_be, from_le, from_be; kinds of 16 bits or more), 11-16 the
-// bit builtins (leading_zeros, trailing_zeros, count_ones, wrapping_shl,
-// wrapping_shr, wrapping_neg), 21-23 the checked ones (add, sub, mul); 0
-// for none.
+// The family of builtin `name` and its kind (`F_NONE` and `NO_KIND` for
+// none); a byte-order builtin takes a kind of 16 bits or more.
 fn family(in b: Slice[u8]) -> (u8, u8) {
-    let (f, n): (u8, u64) = if starts(in b, "to_le_bytes_") {
-        (1, 12)
-    } else if starts(in b, "to_be_bytes_") {
-        (2, 12)
-    } else if starts(in b, "from_le_bytes_") {
-        (3, 14)
-    } else if starts(in b, "from_be_bytes_") {
-        (4, 14)
-    } else if starts(in b, "leading_zeros_") {
-        (11, 14)
-    } else if starts(in b, "trailing_zeros_") {
-        (12, 15)
-    } else if starts(in b, "count_ones_") {
-        (13, 11)
-    } else if starts(in b, "wrapping_shl_") {
-        (14, 13)
-    } else if starts(in b, "wrapping_shr_") {
-        (15, 13)
-    } else if starts(in b, "wrapping_neg_") {
-        (16, 13)
-    } else if starts(in b, "checked_add_") {
-        (21, 12)
-    } else if starts(in b, "checked_sub_") {
-        (22, 12)
-    } else if starts(in b, "checked_mul_") {
-        (23, 12)
+    let mut n: u64 = 0;
+    let f: u8 = if strip(in b, "to_le_bytes_", inout n) {
+        F_TO_LE
+    } else if strip(in b, "to_be_bytes_", inout n) {
+        F_TO_BE
+    } else if strip(in b, "from_le_bytes_", inout n) {
+        F_FROM_LE
+    } else if strip(in b, "from_be_bytes_", inout n) {
+        F_FROM_BE
+    } else if strip(in b, "leading_zeros_", inout n) {
+        F_LEADING_ZEROS
+    } else if strip(in b, "trailing_zeros_", inout n) {
+        F_TRAILING_ZEROS
+    } else if strip(in b, "count_ones_", inout n) {
+        F_COUNT_ONES
+    } else if strip(in b, "wrapping_shl_", inout n) {
+        F_WRAPPING_SHL
+    } else if strip(in b, "wrapping_shr_", inout n) {
+        F_WRAPPING_SHR
+    } else if strip(in b, "wrapping_neg_", inout n) {
+        F_WRAPPING_NEG
+    } else if strip(in b, "checked_add_", inout n) {
+        F_CHECKED_ADD
+    } else if strip(in b, "checked_sub_", inout n) {
+        F_CHECKED_SUB
+    } else if strip(in b, "checked_mul_", inout n) {
+        F_CHECKED_MUL
     } else {
-        (0, 0)
+        F_NONE
     };
-    if f == 0 {
-        return (0, 255);
+    if f == F_NONE {
+        return (F_NONE, NO_KIND);
     }
     let k = kind_at(in b, n);
-    if k == 255 || (f <= 4 && kind_bits(k) < 16) {
-        return (0, 255);
+    if k == NO_KIND || (f <= F_FROM_BE && kind_bits(k) < U16_BITS) {
+        return (F_NONE, NO_KIND);
     }
     (f, k)
 }
@@ -200,7 +236,7 @@ pub fn reserved_width_name(in name: Str) -> bool {
         return true;
     }
     let (f, k) = family(in b);
-    f >= 11
+    f >= F_LEADING_ZEROS
 }
 
 // ---------------------------------------------------------------- text
@@ -210,10 +246,10 @@ fn put(inout s: String, in t: Str) {
 }
 
 fn put_num(inout s: String, v: u64) {
-    if v >= 10 {
-        put_num(inout s, v / 10);
+    if v >= DECIMAL {
+        put_num(inout s, v / DECIMAL);
     }
-    let d = wrapping_add(48, v % 10);
+    let d = wrapping_add(widen_u64(DIGIT_ZERO), v % DECIMAL);
     s.push_char(wrapping_u32(d));
 }
 
@@ -221,7 +257,7 @@ fn put_num(inout s: String, v: u64) {
 fn byte_order_source(inout s: String, in name: Str, f: u8, k: u8) {
     let kn = kind_name(k);
     let un = kind_name(kind_unsigned(k));
-    let n = kind_bits(k) / 8;
+    let n = kind_bits(k) / BYTE_BITS;
     let mut tuple = String::new();
     tuple.push_str(in "(");
     for i in 0..n {
@@ -231,8 +267,8 @@ fn byte_order_source(inout s: String, in name: Str, f: u8, k: u8) {
         tuple.push_str(in "u8");
     }
     tuple.push_str(in ")");
-    let little = f == 1 || f == 3;
-    if f <= 2 {
+    let little = f == F_TO_LE || f == F_FROM_LE;
+    if f <= F_TO_BE {
         put(inout s, "fn ");
         put(inout s, name);
         put(inout s, "(x: ");
@@ -254,7 +290,7 @@ fn byte_order_source(inout s: String, in name: Str, f: u8, k: u8) {
                 put(inout s, ", ");
             }
             put(inout s, "wrapping_u8(p >> ");
-            put_num(inout s, wrapping_mul(8, i));
+            put_num(inout s, wrapping_mul(BYTE_BITS, i));
             put(inout s, ")");
         }
         put(inout s, ") }");
@@ -290,7 +326,7 @@ fn byte_order_source(inout s: String, in name: Str, f: u8, k: u8) {
             put(inout s, "(b");
             put_num(inout s, position);
             put(inout s, ") << ");
-            put_num(inout s, wrapping_mul(8, i));
+            put_num(inout s, wrapping_mul(BYTE_BITS, i));
             put(inout s, ")");
         }
         put(inout s, "; wrapping_");
@@ -378,11 +414,11 @@ fn bit_source(inout s: String, in name: Str, f: u8, k: u8) {
     } else {
         pattern.push_str(in "x");
     }
-    if f == 13 {
+    if f == F_COUNT_ONES {
         head(inout s, name, kn, false, "u32");
         popcount(inout s, k, pattern.as_str());
         put(inout s, " c }");
-    } else if f == 12 {
+    } else if f == F_TRAILING_ZEROS {
         head(inout s, name, kn, false, "u32");
         put(inout s, "let p: ");
         put(inout s, un);
@@ -391,7 +427,7 @@ fn bit_source(inout s: String, in name: Str, f: u8, k: u8) {
         put(inout s, "; ");
         popcount(inout s, k, "~p & wrapping_sub(p, 1)");
         put(inout s, " c }");
-    } else if f == 11 {
+    } else if f == F_LEADING_ZEROS {
         head(inout s, name, kn, false, "u32");
         put(inout s, "let mut p: ");
         put(inout s, un);
@@ -412,12 +448,12 @@ fn bit_source(inout s: String, in name: Str, f: u8, k: u8) {
         put(inout s, " let width: u32 = ");
         put_num(inout s, bits);
         put(inout s, "; wrapping_sub(width, c) }");
-    } else if f == 16 {
+    } else if f == F_WRAPPING_NEG {
         head(inout s, name, kn, false, kn);
         put(inout s, "let zero: ");
         put(inout s, kn);
         put(inout s, " = 0; wrapping_sub(zero, x) }");
-    } else if f == 14 {
+    } else if f == F_WRAPPING_SHL {
         head(inout s, name, kn, true, kn);
         put(inout s, "let one: ");
         put(inout s, kn);
@@ -482,19 +518,19 @@ fn checked_source(inout s: String, in name: Str, f: u8, k: u8) {
     } else if f != 23 {
         put(inout s, "let s: ");
         put(inout s, kn);
-        if f == 21 {
+        if f == F_CHECKED_ADD {
             put(inout s, " = wrapping_add(a, b); if (a < 0) == (b < 0)");
         } else {
             put(inout s, " = wrapping_sub(a, b); if (a < 0) != (b < 0)");
         }
         put(inout s, " && (s < 0) != (a < 0) { Option::None } else { Option::Some(s) }");
-    } else if bits <= 32 && !signed {
+    } else if bits <= U32_BITS && !signed {
         put(inout s, "let p: u64 = wrapping_mul(widen_u64(a), widen_u64(b)); if p > ");
         put(inout s, kind_max(k));
         put(inout s, " { Option::None } else { ");
         some_wrapped(inout s, kn, "p");
         put(inout s, " }");
-    } else if bits <= 32 {
+    } else if bits <= U32_BITS {
         put(inout s, "let p: i64 = wrapping_mul(widen_i64(a), widen_i64(b)); if p < ");
         put(inout s, kind_min(k));
         put(inout s, " || p > ");
@@ -502,14 +538,14 @@ fn checked_source(inout s: String, in name: Str, f: u8, k: u8) {
         put(inout s, " { Option::None } else { ");
         some_wrapped(inout s, kn, "p");
         put(inout s, " }");
-    } else if bits == 128 && !signed {
+    } else if bits == U128_BITS && !signed {
         put(inout s, "if a == 0 { Option::Some(a) } else { let p: ");
         put(inout s, kn);
         put(
             inout s,
             " = wrapping_mul(a, b); if p / a != b { Option::None } else { Option::Some(p) } }"
         );
-    } else if bits == 128 {
+    } else if bits == U128_BITS {
         put(inout s, "let zero: ");
         put(inout s, kn);
         put(
@@ -577,7 +613,7 @@ pub fn width_source(in u: Uses, in module: Ast) -> String {
             Option::Some(v) => w_item(in module, v),
             Option::None => ItemNode { kind: 0, node: none() },
         };
-        if it.kind == 2 {
+        if it.kind == I_FN {
             let mut t = String::new();
             let ok = module
                 .names
@@ -591,7 +627,7 @@ pub fn width_source(in u: Uses, in module: Ast) -> String {
         let mut t = String::new();
         let ok = u.names.resolve_into(symbol_from_id(wrapping_u32(i)), inout t);
         let (f, k) = family(in t.as_bytes());
-        if f == 23 && kind_bits(k) == 64 {
+        if f == F_CHECKED_MUL && kind_bits(k) == U64_BITS {
             wide = true;
         }
         let s = names.intern(in t.as_str());
@@ -614,13 +650,13 @@ pub fn width_source(in u: Uses, in module: Ast) -> String {
         }
         let (f, k) = family(in t.as_bytes());
         let start = r#out.len();
-        if f >= 1 && f <= 4 {
+        if f >= F_TO_LE && f <= F_FROM_BE {
             byte_order_source(inout r#out, t.as_str(), f, k);
         } else if same(in t.as_bytes(), 0, "mul_wide") {
             wide_source(inout r#out);
-        } else if f >= 11 && f <= 16 {
+        } else if f >= F_LEADING_ZEROS && f <= F_WRAPPING_NEG {
             bit_source(inout r#out, t.as_str(), f, k);
-        } else if f >= 21 {
+        } else if f >= F_CHECKED_ADD {
             checked_source(inout r#out, t.as_str(), f, k);
         }
         if r#out.len() > start {

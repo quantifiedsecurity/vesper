@@ -21,16 +21,18 @@
 
 use @vesper/check-data::{pack_text};
 use @vesper/check-data::names::{Names};
-use self::input::{Cx, read_input};
+use self::input::{
+    BYTE_BITS, Cx, FDW, FD_END, FD_FUNCTION, FD_HAS_INST, FD_HAS_LOC, FD_HAS_SPAN, FD_INST, FD_LOC,
+    FD_MSG_AT, FD_MSG_LEN, FD_RULE_AT, FD_RULE_LEN, FD_START, NOTE_WORDS, RW, R_HAS_INST, R_INST,
+    R_MSG_AT, R_MSG_LEN, R_RULE_AT, R_RULE_LEN, SRW, SR_BUDGET, SR_HAS_WORST, SR_PATH_AT,
+    SR_PATH_LEN, SR_WITHIN, SR_WORST, V_CT, V_RT, V_STACK, WORD_BITS, read_input
+};
 use self::stack_bound::{render};
 use self::verify::{run};
-use self::util::{b8, g, put, putn, puts};
-
-const FDW: u64 = 13;
-const V_CT: u64 = 1;
-const V_DF: u64 = 8;
-const V_RT: u64 = 4;
-const V_STACK: u64 = 2;
+use self::util::{
+    CARRIAGE_RETURN, NEWLINE, NONE, SLASH, SPACE, TAB, TWO_BYTE_LEAD, UTF8_CONTINUATION, b8, g, put,
+    putn, puts
+};
 
 fn src_len(in ctx: Cx) -> u64 {
     ctx.names.size(wrapping_u32(ctx.source))
@@ -60,7 +62,7 @@ fn text(inout r#out: ChunkSeq[u8], in report_text: ChunkSeq[u8], at: u64, len: u
 }
 
 fn is_continuation(b: u8) -> bool {
-    b >= 128 && b < 192
+    b >= UTF8_CONTINUATION && b < TWO_BYTE_LEAD
 }
 
 // `file:line:col: ` of byte `offset` (back to a char boundary).
@@ -80,7 +82,7 @@ fn at(in ctx: Cx, inout r#out: ChunkSeq[u8], offset: u64) {
     let mut col: u64 = 0;
     for i in 0..start {
         let b = src(in ctx, i);
-        if b == 10 {
+        if b == NEWLINE {
             line = wrapping_add(line, 1);
             col = 0;
         } else if !is_continuation(b) {
@@ -96,7 +98,7 @@ fn at(in ctx: Cx, inout r#out: ChunkSeq[u8], offset: u64) {
 }
 
 fn is_space(b: u8) -> bool {
-    b == 32 || (b >= 9 && b <= 13)
+    b == SPACE || (b >= TAB && b <= CARRIAGE_RETURN)
 }
 
 // The span start past leading whitespace and `//` comment lines.
@@ -128,12 +130,12 @@ fn item_start(in ctx: Cx, span_start: u64, span_end: u64) -> u64 {
             trimmed = wrapping_add(trimmed, 1);
         }
         if wrapping_add(trimmed, 1) < end
-            && src(in ctx, trimmed) == 47
-            && src(in ctx, wrapping_add(trimmed, 1)) == 47
+            && src(in ctx, trimmed) == SLASH
+            && src(in ctx, wrapping_add(trimmed, 1)) == SLASH
         {
             let mut line_end = trimmed;
             loop {
-                if line_end >= end || src(in ctx, line_end) == 10 {
+                if line_end >= end || src(in ctx, line_end) == NEWLINE {
                     break;
                 }
                 line_end = wrapping_add(line_end, 1);
@@ -153,13 +155,13 @@ fn item_start(in ctx: Cx, span_start: u64, span_end: u64) -> u64 {
 
 // `native_verifiers::render`.
 fn render_report(in ctx: Cx, inout r#out: ChunkSeq[u8]) {
-    for k in 0..ctx.report.notes.len() / 2 {
+    for k in 0..ctx.report.notes.len() / NOTE_WORDS {
         put(inout r#out, "note: ");
         text(
             inout r#out,
             in ctx.report.text,
-            g(in ctx.report.notes, wrapping_mul(k, 2)),
-            g(in ctx.report.notes, wrapping_add(wrapping_mul(k, 2), 1))
+            g(in ctx.report.notes, wrapping_mul(k, NOTE_WORDS)),
+            g(in ctx.report.notes, wrapping_add(wrapping_mul(k, NOTE_WORDS), 1))
         );
         put(inout r#out, "\n");
     }
@@ -168,13 +170,13 @@ fn render_report(in ctx: Cx, inout r#out: ChunkSeq[u8]) {
     }
     for k in 0..ctx.report.findings.len() / FDW {
         let row = wrapping_mul(k, FDW);
-        if g(in ctx.report.findings, wrapping_add(row, 11)) == 1 {
-            at(in ctx, inout r#out, g(in ctx.report.findings, wrapping_add(row, 12)));
-        } else if g(in ctx.report.findings, wrapping_add(row, 8)) == 1 {
+        if g(in ctx.report.findings, wrapping_add(row, FD_HAS_LOC)) == 1 {
+            at(in ctx, inout r#out, g(in ctx.report.findings, wrapping_add(row, FD_LOC)));
+        } else if g(in ctx.report.findings, wrapping_add(row, FD_HAS_SPAN)) == 1 {
             let item_at = item_start(
                 in ctx,
-                g(in ctx.report.findings, wrapping_add(row, 9)),
-                g(in ctx.report.findings, wrapping_add(row, 10))
+                g(in ctx.report.findings, wrapping_add(row, FD_START)),
+                g(in ctx.report.findings, wrapping_add(row, FD_END))
             );
             at(in ctx, inout r#out, item_at);
         }
@@ -184,22 +186,22 @@ fn render_report(in ctx: Cx, inout r#out: ChunkSeq[u8]) {
         text(
             inout r#out,
             in ctx.report.text,
-            g(in ctx.report.findings, wrapping_add(row, 4)),
-            g(in ctx.report.findings, wrapping_add(row, 5))
+            g(in ctx.report.findings, wrapping_add(row, FD_RULE_AT)),
+            g(in ctx.report.findings, wrapping_add(row, FD_RULE_LEN))
         );
         put(inout r#out, "]: ");
-        puts(inout r#out, in ctx.names, g(in ctx.report.findings, wrapping_add(row, 1)));
-        if g(in ctx.report.findings, wrapping_add(row, 2)) == 1 {
+        puts(inout r#out, in ctx.names, g(in ctx.report.findings, wrapping_add(row, FD_FUNCTION)));
+        if g(in ctx.report.findings, wrapping_add(row, FD_HAS_INST)) == 1 {
             put(inout r#out, " (inst ");
-            putn(inout r#out, g(in ctx.report.findings, wrapping_add(row, 3)));
+            putn(inout r#out, g(in ctx.report.findings, wrapping_add(row, FD_INST)));
             put(inout r#out, ")");
         }
         put(inout r#out, ": ");
         text(
             inout r#out,
             in ctx.report.text,
-            g(in ctx.report.findings, wrapping_add(row, 6)),
-            g(in ctx.report.findings, wrapping_add(row, 7))
+            g(in ctx.report.findings, wrapping_add(row, FD_MSG_AT)),
+            g(in ctx.report.findings, wrapping_add(row, FD_MSG_LEN))
         );
         put(inout r#out, "\n");
     }
@@ -231,13 +233,13 @@ fn dump(in ctx: Cx, inout r#out: ChunkSeq[u8]) {
     put(inout r#out, "\nfunctions ");
     putn(inout r#out, ctx.report.functions);
     put(inout r#out, "\n");
-    for k in 0..ctx.report.notes.len() / 2 {
+    for k in 0..ctx.report.notes.len() / NOTE_WORDS {
         put(inout r#out, "note ");
         text(
             inout r#out,
             in ctx.report.text,
-            g(in ctx.report.notes, wrapping_mul(k, 2)),
-            g(in ctx.report.notes, wrapping_add(wrapping_mul(k, 2), 1))
+            g(in ctx.report.notes, wrapping_mul(k, NOTE_WORDS)),
+            g(in ctx.report.notes, wrapping_add(wrapping_mul(k, NOTE_WORDS), 1))
         );
         put(inout r#out, "\n");
     }
@@ -246,61 +248,61 @@ fn dump(in ctx: Cx, inout r#out: ChunkSeq[u8]) {
         put(inout r#out, "finding ");
         verifier_name(inout r#out, g(in ctx.report.findings, row));
         put(inout r#out, " ");
-        puts(inout r#out, in ctx.names, g(in ctx.report.findings, wrapping_add(row, 1)));
+        puts(inout r#out, in ctx.names, g(in ctx.report.findings, wrapping_add(row, FD_FUNCTION)));
         put(inout r#out, " ");
         opt(
             inout r#out,
-            g(in ctx.report.findings, wrapping_add(row, 2)) == 1,
-            g(in ctx.report.findings, wrapping_add(row, 3))
+            g(in ctx.report.findings, wrapping_add(row, FD_HAS_INST)) == 1,
+            g(in ctx.report.findings, wrapping_add(row, FD_INST))
         );
         put(inout r#out, " ");
         text(
             inout r#out,
             in ctx.report.text,
-            g(in ctx.report.findings, wrapping_add(row, 4)),
-            g(in ctx.report.findings, wrapping_add(row, 5))
+            g(in ctx.report.findings, wrapping_add(row, FD_RULE_AT)),
+            g(in ctx.report.findings, wrapping_add(row, FD_RULE_LEN))
         );
         put(inout r#out, " ");
-        if g(in ctx.report.findings, wrapping_add(row, 8)) == 1 {
-            putn(inout r#out, g(in ctx.report.findings, wrapping_add(row, 9)));
+        if g(in ctx.report.findings, wrapping_add(row, FD_HAS_SPAN)) == 1 {
+            putn(inout r#out, g(in ctx.report.findings, wrapping_add(row, FD_START)));
             put(inout r#out, "..");
-            putn(inout r#out, g(in ctx.report.findings, wrapping_add(row, 10)));
+            putn(inout r#out, g(in ctx.report.findings, wrapping_add(row, FD_END)));
         } else {
             put(inout r#out, "-");
         }
         put(inout r#out, " ");
         opt(
             inout r#out,
-            g(in ctx.report.findings, wrapping_add(row, 11)) == 1,
-            g(in ctx.report.findings, wrapping_add(row, 12))
+            g(in ctx.report.findings, wrapping_add(row, FD_HAS_LOC)) == 1,
+            g(in ctx.report.findings, wrapping_add(row, FD_LOC))
         );
         put(inout r#out, " ");
         text(
             inout r#out,
             in ctx.report.text,
-            g(in ctx.report.findings, wrapping_add(row, 6)),
-            g(in ctx.report.findings, wrapping_add(row, 7))
+            g(in ctx.report.findings, wrapping_add(row, FD_MSG_AT)),
+            g(in ctx.report.findings, wrapping_add(row, FD_MSG_LEN))
         );
         put(inout r#out, "\n");
     }
     if ctx.report.has_stack {
-        for k in 0..ctx.report.sr.len() / 7 {
-            let row = wrapping_mul(k, 7);
+        for k in 0..ctx.report.sr.len() / SRW {
+            let row = wrapping_mul(k, SRW);
             put(inout r#out, "root ");
             puts(inout r#out, in ctx.names, g(in ctx.report.sr, row));
             put(inout r#out, " ");
-            putn(inout r#out, g(in ctx.report.sr, wrapping_add(row, 1)));
+            putn(inout r#out, g(in ctx.report.sr, wrapping_add(row, SR_BUDGET)));
             put(inout r#out, " ");
             opt(
                 inout r#out,
-                g(in ctx.report.sr, wrapping_add(row, 2)) == 1,
-                g(in ctx.report.sr, wrapping_add(row, 3))
+                g(in ctx.report.sr, wrapping_add(row, SR_HAS_WORST)) == 1,
+                g(in ctx.report.sr, wrapping_add(row, SR_WORST))
             );
             put(inout r#out, " ");
-            putn(inout r#out, g(in ctx.report.sr, wrapping_add(row, 4)));
+            putn(inout r#out, g(in ctx.report.sr, wrapping_add(row, SR_WITHIN)));
             put(inout r#out, " ");
-            let path_at = g(in ctx.report.sr, wrapping_add(row, 5));
-            for q in 0..g(in ctx.report.sr, wrapping_add(row, 6)) {
+            let path_at = g(in ctx.report.sr, wrapping_add(row, SR_PATH_AT));
+            for q in 0..g(in ctx.report.sr, wrapping_add(row, SR_PATH_LEN)) {
                 if q > 0 {
                     put(inout r#out, " -> ");
                 }
@@ -308,29 +310,29 @@ fn dump(in ctx: Cx, inout r#out: ChunkSeq[u8]) {
             }
             put(inout r#out, "\n");
         }
-        for k in 0..ctx.report.sf.len() / 7 {
-            let row = wrapping_mul(k, 7);
+        for k in 0..ctx.report.sf.len() / RW {
+            let row = wrapping_mul(k, RW);
             put(inout r#out, "stack ");
             puts(inout r#out, in ctx.names, g(in ctx.report.sf, row));
             put(inout r#out, " ");
             opt(
                 inout r#out,
-                g(in ctx.report.sf, wrapping_add(row, 1)) == 1,
-                g(in ctx.report.sf, wrapping_add(row, 2))
+                g(in ctx.report.sf, wrapping_add(row, R_HAS_INST)) == 1,
+                g(in ctx.report.sf, wrapping_add(row, R_INST))
             );
             put(inout r#out, " ");
             text(
                 inout r#out,
                 in ctx.report.text,
-                g(in ctx.report.sf, wrapping_add(row, 3)),
-                g(in ctx.report.sf, wrapping_add(row, 4))
+                g(in ctx.report.sf, wrapping_add(row, R_RULE_AT)),
+                g(in ctx.report.sf, wrapping_add(row, R_RULE_LEN))
             );
             put(inout r#out, " ");
             text(
                 inout r#out,
                 in ctx.report.text,
-                g(in ctx.report.sf, wrapping_add(row, 5)),
-                g(in ctx.report.sf, wrapping_add(row, 6))
+                g(in ctx.report.sf, wrapping_add(row, R_MSG_AT)),
+                g(in ctx.report.sf, wrapping_add(row, R_MSG_LEN))
             );
             put(inout r#out, "\n");
         }
@@ -358,7 +360,7 @@ pub fn backend_verify_count(in input: Str) -> u64 {
     let mut ctx = read_input(in input.as_bytes());
     run(inout ctx);
     if ctx.failed {
-        return 18446744073709551615;
+        return NONE;
     }
     wrapping_add(ctx.report.findings.len() / FDW, ctx.report.notes.len())
 }
@@ -379,12 +381,12 @@ fn w_bytes(inout r#out: ChunkSeq[u64], in bytes: ChunkSeq[u8], at: u64, n: u64) 
         let mut word: u64 = 0;
         let mut shift: u64 = 0;
         loop {
-            if shift >= 64 || i >= n {
+            if shift >= WORD_BITS || i >= n {
                 break;
             }
             let byte = wrapping_u64(b8(in bytes, wrapping_add(at, i)));
             word = word | wrapping_shl_u64(byte, wrapping_u32(shift));
-            shift = wrapping_add(shift, 8);
+            shift = wrapping_add(shift, BYTE_BITS);
             i = wrapping_add(i, 1);
         }
         r#out.push(word);
@@ -403,12 +405,12 @@ fn w_name(inout r#out: ChunkSeq[u64], in names: Names, sym: u64) {
         let mut word: u64 = 0;
         let mut shift: u64 = 0;
         loop {
-            if shift >= 64 || i >= n {
+            if shift >= WORD_BITS || i >= n {
                 break;
             }
             let byte = wrapping_u64(names.byte(id, i));
             word = word | wrapping_shl_u64(byte, wrapping_u32(shift));
-            shift = wrapping_add(shift, 8);
+            shift = wrapping_add(shift, BYTE_BITS);
             i = wrapping_add(i, 1);
         }
         r#out.push(word);
@@ -429,10 +431,10 @@ pub fn backend_verify_report_bytes(in bytes: Slice[u8]) -> ChunkSeq[u64] {
     r#out.push(0);
     r#out.push(ctx.report.verifiers);
     r#out.push(ctx.report.functions);
-    let note_count = ctx.report.notes.len() / 2;
+    let note_count = ctx.report.notes.len() / NOTE_WORDS;
     r#out.push(note_count);
     for k in 0..note_count {
-        let note_row = wrapping_mul(k, 2);
+        let note_row = wrapping_mul(k, NOTE_WORDS);
         w_bytes(
             inout r#out,
             in ctx.report.text,
@@ -445,63 +447,67 @@ pub fn backend_verify_report_bytes(in bytes: Slice[u8]) -> ChunkSeq[u64] {
     for k in 0..finding_count {
         let base = wrapping_mul(k, FDW);
         r#out.push(g(in ctx.report.findings, base));
-        w_name(inout r#out, in ctx.names, g(in ctx.report.findings, wrapping_add(base, 1)));
-        r#out.push(g(in ctx.report.findings, wrapping_add(base, 2)));
-        r#out.push(g(in ctx.report.findings, wrapping_add(base, 3)));
+        w_name(
+            inout r#out,
+            in ctx.names,
+            g(in ctx.report.findings, wrapping_add(base, FD_FUNCTION))
+        );
+        r#out.push(g(in ctx.report.findings, wrapping_add(base, FD_HAS_INST)));
+        r#out.push(g(in ctx.report.findings, wrapping_add(base, FD_INST)));
         w_bytes(
             inout r#out,
             in ctx.report.text,
-            g(in ctx.report.findings, wrapping_add(base, 4)),
-            g(in ctx.report.findings, wrapping_add(base, 5))
+            g(in ctx.report.findings, wrapping_add(base, FD_RULE_AT)),
+            g(in ctx.report.findings, wrapping_add(base, FD_RULE_LEN))
         );
         w_bytes(
             inout r#out,
             in ctx.report.text,
-            g(in ctx.report.findings, wrapping_add(base, 6)),
-            g(in ctx.report.findings, wrapping_add(base, 7))
+            g(in ctx.report.findings, wrapping_add(base, FD_MSG_AT)),
+            g(in ctx.report.findings, wrapping_add(base, FD_MSG_LEN))
         );
-        r#out.push(g(in ctx.report.findings, wrapping_add(base, 8)));
-        r#out.push(g(in ctx.report.findings, wrapping_add(base, 9)));
-        r#out.push(g(in ctx.report.findings, wrapping_add(base, 10)));
-        r#out.push(g(in ctx.report.findings, wrapping_add(base, 11)));
-        r#out.push(g(in ctx.report.findings, wrapping_add(base, 12)));
+        r#out.push(g(in ctx.report.findings, wrapping_add(base, FD_HAS_SPAN)));
+        r#out.push(g(in ctx.report.findings, wrapping_add(base, FD_START)));
+        r#out.push(g(in ctx.report.findings, wrapping_add(base, FD_END)));
+        r#out.push(g(in ctx.report.findings, wrapping_add(base, FD_HAS_LOC)));
+        r#out.push(g(in ctx.report.findings, wrapping_add(base, FD_LOC)));
     }
     if ctx.report.has_stack {
         r#out.push(1);
-        let root_count = ctx.report.sr.len() / 7;
+        let root_count = ctx.report.sr.len() / SRW;
         r#out.push(root_count);
         for k in 0..root_count {
-            let base = wrapping_mul(k, 7);
+            let base = wrapping_mul(k, SRW);
             w_name(inout r#out, in ctx.names, g(in ctx.report.sr, base));
-            r#out.push(g(in ctx.report.sr, wrapping_add(base, 1)));
-            r#out.push(g(in ctx.report.sr, wrapping_add(base, 2)));
-            r#out.push(g(in ctx.report.sr, wrapping_add(base, 3)));
-            r#out.push(g(in ctx.report.sr, wrapping_add(base, 4)));
-            let path_at = g(in ctx.report.sr, wrapping_add(base, 5));
-            let path_len = g(in ctx.report.sr, wrapping_add(base, 6));
+            r#out.push(g(in ctx.report.sr, wrapping_add(base, SR_BUDGET)));
+            r#out.push(g(in ctx.report.sr, wrapping_add(base, SR_HAS_WORST)));
+            r#out.push(g(in ctx.report.sr, wrapping_add(base, SR_WORST)));
+            r#out.push(g(in ctx.report.sr, wrapping_add(base, SR_WITHIN)));
+            let path_at = g(in ctx.report.sr, wrapping_add(base, SR_PATH_AT));
+            let path_len = g(in ctx.report.sr, wrapping_add(base, SR_PATH_LEN));
             r#out.push(path_len);
             for q in 0..path_len {
                 w_name(inout r#out, in ctx.names, g(in ctx.report.spool, wrapping_add(path_at, q)));
             }
         }
-        let stack_finding_count = ctx.report.sf.len() / 7;
+        let stack_finding_count = ctx.report.sf.len() / RW;
         r#out.push(stack_finding_count);
         for k in 0..stack_finding_count {
-            let base = wrapping_mul(k, 7);
+            let base = wrapping_mul(k, RW);
             w_name(inout r#out, in ctx.names, g(in ctx.report.sf, base));
-            r#out.push(g(in ctx.report.sf, wrapping_add(base, 1)));
-            r#out.push(g(in ctx.report.sf, wrapping_add(base, 2)));
+            r#out.push(g(in ctx.report.sf, wrapping_add(base, R_HAS_INST)));
+            r#out.push(g(in ctx.report.sf, wrapping_add(base, R_INST)));
             w_bytes(
                 inout r#out,
                 in ctx.report.text,
-                g(in ctx.report.sf, wrapping_add(base, 3)),
-                g(in ctx.report.sf, wrapping_add(base, 4))
+                g(in ctx.report.sf, wrapping_add(base, R_RULE_AT)),
+                g(in ctx.report.sf, wrapping_add(base, R_RULE_LEN))
             );
             w_bytes(
                 inout r#out,
                 in ctx.report.text,
-                g(in ctx.report.sf, wrapping_add(base, 5)),
-                g(in ctx.report.sf, wrapping_add(base, 6))
+                g(in ctx.report.sf, wrapping_add(base, R_MSG_AT)),
+                g(in ctx.report.sf, wrapping_add(base, R_MSG_LEN))
             );
         }
     } else {

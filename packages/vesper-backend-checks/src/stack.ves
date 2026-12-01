@@ -8,39 +8,102 @@
 // object ISA (the shim's job once SH4 lane 1 lends a module), and this
 // module decodes its prologue.
 
-use self::input::{Cx, fw, iw, pw};
+use self::input::{
+    ARCH_AARCH64, ARCH_X86_64, BYTE_BITS, Cx, EXT_LIBCALL, EXT_TESTCASE, EXT_USER, F_CODE_AT,
+    F_CODE_LEN, F_COMPILE, F_COMPILE_MSG, F_FRAME_SIZE, F_ID, F_INSTS, F_KEY, F_LIBCALLS, F_NINSTS,
+    I_DATA_EXT, I_ENT, I_FMT, WORD_BYTES, X_INDEX, X_KIND, X_NS, X_S1, fw, iw, pw
+};
 use self::stack_bound::{StackGraph, graph_new};
-use self::util::{filled, g, put, putn, puts, st};
+use self::util::{NONE, PERCENT, U32_MAX, filled, g, put, putn, puts, st};
+use self::ops::{FMT_CALL, FMT_CALL_INDIRECT, FMT_TRY_CALL, FMT_TRY_CALL_INDIRECT};
 
-const EXT_KNOWN: u64 = 3;
-const EXT_LIBCALL: u64 = 2;
-const EXT_TESTCASE: u64 = 1;
-const EXT_USER: u64 = 0;
-const F_CODE_AT: u64 = 22;
-const F_CODE_LEN: u64 = 21;
-const F_COMPILE: u64 = 19;
-const F_COMPILE_MSG: u64 = 20;
-const F_FRAME_SIZE: u64 = 23;
-const F_ID: u64 = 3;
-const F_INSTS: u64 = 33;
-const F_KEY: u64 = 0;
-const F_LIBCALLS: u64 = 24;
-const F_NINSTS: u64 = 34;
-const I_DATA_EXT: u64 = 20;
-const I_ENT: u64 = 0;
-const I_FMT: u64 = 3;
-const X_INDEX: u64 = 2;
-const X_KIND: u64 = 0;
-const X_NS: u64 = 1;
-const X_S1: u64 = 4;
-const X_S2: u64 = 5;
-const FMT_CALL: u64 = 9;
-const FMT_CALL_INDIRECT: u64 = 10;
-const FMT_TRY_CALL: u64 = 11;
-const FMT_TRY_CALL_INDIRECT: u64 = 12;
-const NONE: u64 = 18446744073709551615;
+const BYTE_MASK: u64 = 255;
+// A byte read past the end, and no recognised instruction.
+const NO_BYTE: u64 = 256;
+const NO_LEN: u64 = 0;
 
-const U32_MAX: u64 = 4294967295;
+// x86_64 encodings (the @vesper/silicon prologue.ves names).
+const X64_RETURN_ADDRESS_BYTES: u64 = 8;
+const X64_PUSH_BYTES: u64 = 8;
+const ENDBR64_LEN: u64 = 4;
+const ENDBR64_OP_2: u64 = 0x1e;
+const ENDBR64_OP_3: u64 = 0xfa;
+const MOV_RBP_RSP_MODRM: u64 = 0xe5;
+const OP_PUSH_RBP: u64 = 0x55;
+const MOV_RBP_RSP_LEN: u64 = 3;
+const SUB_RSP_IMM8_LEN: u64 = 4;
+const SUB_RSP_IMM32_LEN: u64 = 7;
+const SUB_RSP_PREFIX_0: u64 = 0x48;
+const SUB_RSP_IMM8_OP: u64 = 0x83;
+const SUB_RSP_IMM32_OP: u64 = 0x81;
+const SUB_RSP_MODRM: u64 = 0xec;
+const REX_W: u64 = 0x48;
+const REX_WR: u64 = 0x4c;
+const REX_R: u64 = 0x44;
+const PREFIX_F3: u64 = 0xf3;
+const OP_MOV_STORE: u64 = 0x89;
+const OP_TWO_BYTE: u64 = 0x0f;
+const OP_MOVDQU_STORE: u64 = 0x7f;
+const MODRM_RM_MASK: u64 = 7;
+const MODRM_RM_SIB: u64 = 4;
+const SIB_RSP: u64 = 0x24;
+const SIGN_BIT_8: u64 = 128;
+const SIGN_BIT_32: u64 = 2147483648;
+// ModRM's mod field: no displacement, disp8, disp32; and the length of
+// ModRM, SIB and the displacement for each.
+const MODRM_MOD_SHIFT: u64 = 6;
+const MOD_NO_DISP: u64 = 0;
+const MOD_DISP8: u64 = 1;
+const MOD_DISP32: u64 = 2;
+const MODRM_SIB_LEN: u64 = 2;
+const MODRM_DISP8_LEN: u64 = 3;
+const MODRM_DISP32_LEN: u64 = 6;
+
+// AArch64 encodings (instruction words and masks).
+const INSN_BYTES: u64 = 4;
+const PACIASP: u64 = 0xd503233f;
+const PACIBSP: u64 = 0xd503237f;
+const BTI_MASK: u64 = 0xffffff3f;
+const BTI: u64 = 0xd503241f;
+const STP_FP_LR_PRE: u64 = 0xa9bf7bfd;
+const FRAME_RECORD_BYTES: u64 = 16;
+const MOV_FP_SP: u64 = 0x910003fd;
+const STP_PRE_MASK: u64 = 0xffc00000;
+const STP_X_PRE: u64 = 0xa9800000;
+const STP_D_PRE: u64 = 0x6d800000;
+const STR_PRE_MASK: u64 = 0xffe00c00;
+const STR_X_PRE: u64 = 0xf8000c00;
+const STR_D_PRE: u64 = 0xfc000c00;
+const SUB_SP_MASK: u64 = 0xff800000;
+const SUB_SP_IMM: u64 = 0xd1000000;
+const MOVZ_MASK: u64 = 0x7f80001f;
+const MOVZ_X16: u64 = 0x52800010;
+const MOVK_X16: u64 = 0x72800010;
+const SUB_SP_X16: u64 = 0xcb3063ff;
+const REG_SP: u64 = 31;
+const REG_MASK: u64 = 31;
+const RN_SHIFT: u64 = 5;
+const IMM7_SHIFT: u64 = 15;
+const IMM7_MASK: u64 = 0x7f;
+const IMM7_SIGN: u64 = 0x40;
+const IMM7_RANGE: u64 = 0x80;
+const IMM7_SCALE: u64 = 8;
+const IMM9_SHIFT: u64 = 12;
+const IMM9_MASK: u64 = 0x1ff;
+const IMM9_SIGN: u64 = 0x100;
+const IMM9_RANGE: u64 = 0x200;
+const IMM12_FIELD_SHIFT: u64 = 10;
+const IMM12_MASK: u64 = 0xfff;
+const IMM12_SHIFT_BIT: u64 = 22;
+const IMM12_SHIFT: u64 = 12;
+const IMM16_SHIFT: u64 = 5;
+const IMM16_MASK: u64 = 0xffff;
+const HW_SHIFT: u64 = 21;
+const HW_MASK: u64 = 3;
+const HW_BITS: u64 = 16;
+
+// A call edge's dedup key: the caller times this, plus the callee.
+const EDGE_KEY_CALLER: u64 = 4294967296;
 
 fn sat32(a: u64, b: u64) -> u64 {
     let sum = wrapping_add(a, b);
@@ -50,10 +113,10 @@ fn sat32(a: u64, b: u64) -> u64 {
 // Byte `i` of function `f`'s code (0 past the end).
 fn byte(in ctx: Cx, at: u64, len: u64, i: u64) -> u64 {
     if i >= len {
-        return 256;
+        return NO_BYTE;
     }
-    wrapping_shr_u64(g(in ctx.code, wrapping_add(at, i / 8)), wrapping_u32(wrapping_mul(i % 8, 8)))
-        & 255
+    let word = g(in ctx.code, wrapping_add(at, i / WORD_BYTES));
+    wrapping_shr_u64(word, wrapping_u32(wrapping_mul(i % WORD_BYTES, BYTE_BITS))) & BYTE_MASK
 }
 
 // `MeasuredPrologue` as (call push, frame record, clobber push, sp sub).
@@ -65,58 +128,59 @@ pub struct Measured {
 }
 
 // `modrm_rsp_disp(code[i..])`: the length of a ModRM + SIB addressing
-// `[rsp + disp]`, or 0.
+// `[rsp + disp]`, or NO_LEN.
 fn modrm_rsp_disp(in ctx: Cx, at: u64, len: u64, i: u64) -> u64 {
     let modrm = byte(in ctx, at, len, i);
-    if modrm == 256 {
-        return 0;
+    if modrm == NO_BYTE {
+        return NO_LEN;
     }
     let sib = byte(in ctx, at, len, wrapping_add(i, 1));
-    if modrm & 7 != 4 || sib != 36 {
-        return 0;
+    if modrm & MODRM_RM_MASK != MODRM_RM_SIB || sib != SIB_RSP {
+        return NO_LEN;
     }
     let rest = wrapping_sub(len, i);
-    let mod_bits = modrm >> 6;
-    if mod_bits == 0 {
-        return 2;
+    let mod_bits = modrm >> MODRM_MOD_SHIFT;
+    if mod_bits == MOD_NO_DISP {
+        return MODRM_SIB_LEN;
     }
-    if mod_bits == 1 {
-        if rest >= 3 {
-            return 3;
+    if mod_bits == MOD_DISP8 {
+        if rest >= MODRM_DISP8_LEN {
+            return MODRM_DISP8_LEN;
         }
-        return 0;
+        return NO_LEN;
     }
-    if mod_bits == 2 {
-        if rest >= 6 {
-            return 6;
+    if mod_bits == MOD_DISP32 {
+        if rest >= MODRM_DISP32_LEN {
+            return MODRM_DISP32_LEN;
         }
-        return 0;
+        return NO_LEN;
     }
-    0
+    NO_LEN
 }
 
-// `x64_clobber_store_len(code[i..])`, or 0.
+// `x64_clobber_store_len(code[i..])`, or NO_LEN.
 fn clobber_store_len(in ctx: Cx, at: u64, len: u64, i: u64) -> u64 {
     let b0 = byte(in ctx, at, len, i);
-    if b0 == 72 || b0 == 76 {
-        if byte(in ctx, at, len, wrapping_add(i, 1)) != 137 {
-            return 0;
+    if b0 == REX_W || b0 == REX_WR {
+        if byte(in ctx, at, len, wrapping_add(i, 1)) != OP_MOV_STORE {
+            return NO_LEN;
         }
         let disp_len = modrm_rsp_disp(in ctx, at, len, wrapping_add(i, 2));
-        if disp_len == 0 {
-            return 0;
+        if disp_len == NO_LEN {
+            return NO_LEN;
         }
         return wrapping_add(2, disp_len);
     }
-    if b0 == 243 {
+    if b0 == PREFIX_F3 {
         let mut prefix_len: u64 = 1;
-        if byte(in ctx, at, len, wrapping_add(i, 1)) == 68 {
+        if byte(in ctx, at, len, wrapping_add(i, 1)) == REX_R {
             prefix_len = 2;
         }
-        if byte(in ctx, at, len, wrapping_add(i, prefix_len)) != 15
-            || byte(in ctx, at, len, wrapping_add(i, wrapping_add(prefix_len, 1))) != 127
+        if byte(in ctx, at, len, wrapping_add(i, prefix_len)) != OP_TWO_BYTE
+            || byte(in ctx, at, len, wrapping_add(i, wrapping_add(prefix_len, 1)))
+                != OP_MOVDQU_STORE
         {
-            return 0;
+            return NO_LEN;
         }
         let disp_len = modrm_rsp_disp(
             in ctx,
@@ -124,17 +188,17 @@ fn clobber_store_len(in ctx: Cx, at: u64, len: u64, i: u64) -> u64 {
             len,
             wrapping_add(i, wrapping_add(prefix_len, 2))
         );
-        if disp_len == 0 {
-            return 0;
+        if disp_len == NO_LEN {
+            return NO_LEN;
         }
         return wrapping_add(wrapping_add(prefix_len, 2), disp_len);
     }
-    0
+    NO_LEN
 }
 
 pub fn measure_x86_64(in ctx: Cx, at: u64, len: u64) -> Measured {
     let mut measured = Measured {
-        call_push: 8,
+        call_push: X64_RETURN_ADDRESS_BYTES,
         frame_record: 0,
         clobber: 0,
         sp_sub: 0,
@@ -146,32 +210,40 @@ pub fn measure_x86_64(in ctx: Cx, at: u64, len: u64) -> Measured {
         let b2 = byte(in ctx, at, len, wrapping_add(i, 2));
         let b3 = byte(in ctx, at, len, wrapping_add(i, 3));
         let rest = if i < len { wrapping_sub(len, i) } else { 0 };
-        if b0 == 243 && b1 == 15 && b2 == 30 && b3 == 250 {
-            i = wrapping_add(i, 4);
-        } else if b0 == 85 {
-            measured.frame_record = sat32(measured.frame_record, 8);
+        if b0 == PREFIX_F3 && b1 == OP_TWO_BYTE && b2 == ENDBR64_OP_2 && b3 == ENDBR64_OP_3 {
+            i = wrapping_add(i, ENDBR64_LEN);
+        } else if b0 == OP_PUSH_RBP {
+            measured.frame_record = sat32(measured.frame_record, X64_PUSH_BYTES);
             i = wrapping_add(i, 1);
-        } else if b0 == 72 && b1 == 137 && b2 == 229 {
-            i = wrapping_add(i, 3);
-        } else if rest >= 4 && b0 == 72 && b1 == 131 && b2 == 236 {
-            if b3 >= 128 {
+        } else if b0 == REX_W && b1 == OP_MOV_STORE && b2 == MOV_RBP_RSP_MODRM {
+            i = wrapping_add(i, MOV_RBP_RSP_LEN);
+        } else if rest >= SUB_RSP_IMM8_LEN
+            && b0 == SUB_RSP_PREFIX_0
+            && b1 == SUB_RSP_IMM8_OP
+            && b2 == SUB_RSP_MODRM
+        {
+            if b3 >= SIGN_BIT_8 {
                 break;
             }
             measured.sp_sub = sat32(measured.sp_sub, b3);
-            i = wrapping_add(i, 4);
-        } else if rest >= 7 && b0 == 72 && b1 == 129 && b2 == 236 {
+            i = wrapping_add(i, SUB_RSP_IMM8_LEN);
+        } else if rest >= SUB_RSP_IMM32_LEN
+            && b0 == SUB_RSP_PREFIX_0
+            && b1 == SUB_RSP_IMM32_OP
+            && b2 == SUB_RSP_MODRM
+        {
             let imm = b3
                 | (byte(in ctx, at, len, wrapping_add(i, 4)) << 8)
                 | (byte(in ctx, at, len, wrapping_add(i, 5)) << 16)
                 | (byte(in ctx, at, len, wrapping_add(i, 6)) << 24);
-            if imm >= 2147483648 {
+            if imm >= SIGN_BIT_32 {
                 break;
             }
             measured.sp_sub = sat32(measured.sp_sub, imm);
-            i = wrapping_add(i, 7);
+            i = wrapping_add(i, SUB_RSP_IMM32_LEN);
         } else {
             let store_len = clobber_store_len(in ctx, at, len, i);
-            if store_len == 0 {
+            if store_len == NO_LEN {
                 break;
             }
             i = wrapping_add(i, store_len);
@@ -197,55 +269,64 @@ pub fn measure_aarch64(in ctx: Cx, at: u64, len: u64) -> Measured {
     };
     let mut has_x16 = false;
     let mut x16: u64 = 0;
-    let word_count = len / 4;
+    let word_count = len / INSN_BYTES;
     for k in 0..word_count {
-        let insn = word32(in ctx, at, len, wrapping_mul(k, 4));
-        let rn = (insn >> 5) & 31;
-        if insn == 3573752639 || insn == 3573752703 || insn & 4294967103 == 3573752863 {
+        let insn = word32(in ctx, at, len, wrapping_mul(k, INSN_BYTES));
+        let rn = (insn >> RN_SHIFT) & REG_MASK;
+        if insn == PACIASP || insn == PACIBSP || insn & BTI_MASK == BTI {
             // bti / paciasp / autiasp: no stack
-        } else if insn == 2847898621 {
-            measured.frame_record = sat32(measured.frame_record, 16);
-        } else if insn == 2432697341 {
+        } else if insn == STP_FP_LR_PRE {
+            measured.frame_record = sat32(measured.frame_record, FRAME_RECORD_BYTES);
+        } else if insn == MOV_FP_SP {
             // mov fp, sp
-        } else if insn & 4290772992 == 2843738112 || insn & 4290772992 == 1837105152 {
-            if rn != 31 {
+        } else if insn & STP_PRE_MASK == STP_X_PRE || insn & STP_PRE_MASK == STP_D_PRE {
+            if rn != REG_SP {
                 break;
             }
-            let imm7 = (insn >> 15) & 127;
-            if imm7 & 64 == 0 {
+            let imm7 = (insn >> IMM7_SHIFT) & IMM7_MASK;
+            if imm7 & IMM7_SIGN == 0 {
                 break;
             }
-            measured.clobber = sat32(measured.clobber, wrapping_mul(wrapping_sub(128, imm7), 8));
-        } else if insn & 4292873216 == 4160752640 || insn & 4292873216 == 4227861504 {
-            if rn != 31 {
+            measured
+                .clobber = sat32(
+                    measured.clobber,
+                    wrapping_mul(wrapping_sub(IMM7_RANGE, imm7), IMM7_SCALE)
+                );
+        } else if insn & STR_PRE_MASK == STR_X_PRE || insn & STR_PRE_MASK == STR_D_PRE {
+            if rn != REG_SP {
                 break;
             }
-            let imm9 = (insn >> 12) & 511;
-            if imm9 & 256 == 0 {
+            let imm9 = (insn >> IMM9_SHIFT) & IMM9_MASK;
+            if imm9 & IMM9_SIGN == 0 {
                 break;
             }
-            measured.clobber = sat32(measured.clobber, wrapping_sub(512, imm9));
-        } else if insn & 4286578688 == 3506438144 && rn == 31 && insn & 31 == 31 {
-            let imm12 = (insn >> 10) & 4095;
+            measured.clobber = sat32(measured.clobber, wrapping_sub(IMM9_RANGE, imm9));
+        } else if insn & SUB_SP_MASK == SUB_SP_IMM && rn == REG_SP && insn & REG_MASK == REG_SP {
+            let imm12 = (insn >> IMM12_FIELD_SHIFT) & IMM12_MASK;
             let mut shift: u64 = 0;
-            if (insn >> 22) & 1 == 1 {
-                shift = 12;
+            if (insn >> IMM12_SHIFT_BIT) & 1 == 1 {
+                shift = IMM12_SHIFT;
             }
             measured.sp_sub = sat32(measured.sp_sub, imm12 << shift);
-        } else if insn & 2139095071 == 1384120336 {
-            let hw = (insn >> 21) & 3;
+        } else if insn & MOVZ_MASK == MOVZ_X16 {
+            let hw = (insn >> HW_SHIFT) & HW_MASK;
             has_x16 = true;
-            x16 = wrapping_shl_u64((insn >> 5) & 65535, wrapping_u32(wrapping_mul(hw, 16)));
-        } else if insn & 2139095071 == 1920991248 {
-            let hw = (insn >> 21) & 3;
+            x16 = wrapping_shl_u64(
+                (insn >> IMM16_SHIFT) & IMM16_MASK,
+                wrapping_u32(wrapping_mul(hw, HW_BITS))
+            );
+        } else if insn & MOVZ_MASK == MOVK_X16 {
+            let hw = (insn >> HW_SHIFT) & HW_MASK;
             if !has_x16 {
                 break;
             }
-            let mask = wrapping_shl_u64(65535, wrapping_u32(wrapping_mul(hw, 16)))
-                ^ 18446744073709551615;
+            let mask = ~wrapping_shl_u64(IMM16_MASK, wrapping_u32(wrapping_mul(hw, HW_BITS)));
             x16 = (x16 & mask)
-                | wrapping_shl_u64((insn >> 5) & 65535, wrapping_u32(wrapping_mul(hw, 16)));
-        } else if insn == 3408946175 {
+                | wrapping_shl_u64(
+                    (insn >> IMM16_SHIFT) & IMM16_MASK,
+                    wrapping_u32(wrapping_mul(hw, HW_BITS))
+                );
+        } else if insn == SUB_SP_X16 {
             if !has_x16 {
                 break;
             }
@@ -275,7 +356,7 @@ fn symbol(inout ctx: Cx, ext_at: u64) -> u64 {
         let name_id = wrapping_u32(pw(in ctx, wrapping_add(ext_at, X_S1)));
         let len = ctx.names.size(name_id);
         let mut from: u64 = 0;
-        if len > 0 && ctx.names.byte(name_id, 0) == 37 {
+        if len > 0 && ctx.names.byte(name_id, 0) == PERCENT {
             from = 1;
         }
         for k in from..len {
@@ -307,7 +388,7 @@ pub fn measure_emitted(inout ctx: Cx) -> StackGraph {
         ctx.failed = true;
         return graph;
     }
-    if ctx.arch > 1 {
+    if ctx.arch > ARCH_AARCH64 {
         put(inout ctx.error_text, "stack verifier supports x86_64 and aarch64, not ");
         puts(inout ctx.error_text, in ctx.names, ctx.arch_name);
         ctx.failed = true;
@@ -341,7 +422,7 @@ pub fn measure_emitted(inout ctx: Cx) -> StackGraph {
             clobber: 0,
             sp_sub: 0,
         };
-        if ctx.arch == 0 {
+        if ctx.arch == ARCH_X86_64 {
             measured = measure_x86_64(in ctx, at, len);
         } else {
             measured = measure_aarch64(in ctx, at, len);
@@ -394,7 +475,7 @@ pub fn measure_emitted(inout ctx: Cx) -> StackGraph {
                     }
                 }
                 if callee != NONE {
-                    let edge_key = wrapping_add(wrapping_mul(i, 4294967296), callee);
+                    let edge_key = wrapping_add(wrapping_mul(i, EDGE_KEY_CALLER), callee);
                     let mut seen = false;
                     for e in 0..edges.len() {
                         if g(in edges, e) == edge_key {

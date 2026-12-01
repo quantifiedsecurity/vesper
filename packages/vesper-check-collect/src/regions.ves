@@ -11,6 +11,12 @@ use @vesper/check-data::names::{REGION_OPERATIONS};
 pub use @vesper/check-data::names::{region_operation};
 use @vesper-std/arena::{idx_from_raw};
 use @vesper-std/intern::{symbol_from_id};
+use self::codes::{
+    AP_BIND, COLON, DECIMAL, DIGIT_NINE, DIGIT_ZERO, I_ADT, I_EFFECT, I_FN, I_IMPL, NO_MODALITY,
+    PAIR, PLUS, ST_LET, T_FN, T_NAMED, T_ROW, T_TUPLE, X_ASSIGN, X_BINARY, X_BLOCK, X_BREAK, X_CALL,
+    X_CLOSURE, X_FIELD, X_FOR, X_HANDLE, X_IF, X_INDEX, X_LOOP, X_MATCH, X_RANGE, X_RETURN,
+    X_STRUCT, X_TRY, X_TUPLE, X_UNARY
+};
 
 fn r_item(in a: Ast, i: u32) -> ItemNode {
     a.items.get_or(idx_from_raw[ItemNode](i), ItemNode { kind: 0, node: none() })
@@ -80,22 +86,22 @@ fn type_uses(in a: Ast, t: u32) -> bool {
         return false;
     }
     let n = type_at(in a, t);
-    if n.kind == 1 {
+    if n.kind == T_NAMED {
         is(in a, n.a, "RegionBox")
             || is(in a, n.a, "Watermark")
             || (is(in a, n.a, "TiledSeq") && list_len(in a, n.b) == 2)
             || types_use(in a, n.b)
-    } else if n.kind == 2 {
+    } else if n.kind == T_TUPLE {
         types_use(in a, n.a)
-    } else if n.kind == 3 {
-        let pairs = list_len(in a, n.a) / 2;
+    } else if n.kind == T_FN {
+        let pairs = list_len(in a, n.a) / PAIR;
         for i in 0..pairs {
-            if type_uses(in a, list_at(in a, n.a, wrapping_add(wrapping_mul(i, 2), 1))) {
+            if type_uses(in a, list_at(in a, n.a, wrapping_add(wrapping_mul(i, PAIR), 1))) {
                 return true;
             }
         }
         type_uses(in a, n.b) || effects_use(in a, n.c)
-    } else if n.kind == 4 {
+    } else if n.kind == T_ROW {
         effects_use(in a, n.a)
     } else {
         false
@@ -108,7 +114,7 @@ fn handle_types(in a: Ast, t: u32) -> bool {
         return false;
     }
     let n = type_at(in a, t);
-    if n.kind == 1 {
+    if n.kind == T_NAMED {
         if is(in a, n.a, "RegionBox") || is(in a, n.a, "Watermark") {
             return true;
         }
@@ -118,17 +124,17 @@ fn handle_types(in a: Ast, t: u32) -> bool {
             }
         }
         false
-    } else if n.kind == 2 {
+    } else if n.kind == T_TUPLE {
         for i in 0..list_len(in a, n.a) {
             if handle_types(in a, list_at(in a, n.a, i)) {
                 return true;
             }
         }
         false
-    } else if n.kind == 3 {
-        let pairs = list_len(in a, n.a) / 2;
+    } else if n.kind == T_FN {
+        let pairs = list_len(in a, n.a) / PAIR;
         for i in 0..pairs {
-            if handle_types(in a, list_at(in a, n.a, wrapping_add(wrapping_mul(i, 2), 1))) {
+            if handle_types(in a, list_at(in a, n.a, wrapping_add(wrapping_mul(i, PAIR), 1))) {
                 return true;
             }
         }
@@ -157,12 +163,17 @@ fn param_type(in a: Ast, p: u32) -> u32 {
 
 // Whether the name of a single `Bind` return pattern is a region block's
 // (`regions::block_capacity`: `$region`, or `$region:` and a count).
+const REGION_MARKER: Str = "$region";
+// `usize::MAX / 10` and `usize::MAX % 10`: the overflow bound of a count.
+const U64_MAX_DIV_DECIMAL: u64 = 1844674407370955161;
+const U64_MAX_LAST_DIGIT: u64 = 5;
+
 fn region_marker(in a: Ast, sym: u32) -> bool {
     if sym == none() {
         return false;
     }
     let (s, e) = a.names.span(symbol_from_id(sym));
-    let t = "$region".as_bytes();
+    let t = REGION_MARKER.as_bytes();
     if wrapping_sub(e, s) < t.len() {
         return false;
     }
@@ -175,11 +186,11 @@ fn region_marker(in a: Ast, sym: u32) -> bool {
     if i == e {
         return true;
     }
-    if a.names.text_byte(i) != Option::Some(58) {
+    if a.names.text_byte(i) != Option::Some(COLON) {
         return false;
     }
     i = wrapping_add(i, 1);
-    if i < e && a.names.text_byte(i) == Option::Some(43) {
+    if i < e && a.names.text_byte(i) == Option::Some(PLUS) {
         i = wrapping_add(i, 1);
     }
     if i == e {
@@ -195,14 +206,14 @@ fn region_marker(in a: Ast, sym: u32) -> bool {
             Option::Some(c) => c,
             Option::None => 0,
         };
-        if c < 48 || c > 57 {
+        if c < DIGIT_ZERO || c > DIGIT_NINE {
             return false;
         }
-        let d = widen_u64(wrapping_sub(c, 48));
-        if v > 1844674407370955161 || (v == 1844674407370955161 && d > 5) {
+        let d = widen_u64(wrapping_sub(c, DIGIT_ZERO));
+        if v > U64_MAX_DIV_DECIMAL || (v == U64_MAX_DIV_DECIMAL && d > U64_MAX_LAST_DIGIT) {
             return false;
         }
-        v = wrapping_add(wrapping_mul(v, 10), d);
+        v = wrapping_add(wrapping_mul(v, DECIMAL), d);
         i = wrapping_add(i, 1);
     }
     true
@@ -223,25 +234,28 @@ fn region_block(in a: Ast, e: u32) -> bool {
         return false;
     }
     let p = pat_at(in a, list_at(in a, ret.pats, 0));
-    p.kind == 2 && region_marker(in a, p.a)
+    p.kind == AP_BIND && region_marker(in a, p.a)
 }
 
 // Whether any expression of `e` (`regions::visit_expr`) passes the test
-// of `mode`: 1 `expr_uses`, 2 `syntax_uses`.
+// of `mode`: USES_EXPR `expr_uses`, USES_SYNTAX `syntax_uses`.
+const USES_EXPR: u8 = 1;
+const USES_SYNTAX: u8 = 2;
+
 fn any_expr(mode: u8, in a: Ast, e: u32) -> bool {
     if e == none() {
         return false;
     }
     let x = expr_at(in a, e);
     let k = x.kind;
-    if k == 16 {
-        if mode == 1 && is(in a, r_effect(in a, x.a).name, "Region") {
+    if k == X_HANDLE {
+        if mode == USES_EXPR && is(in a, r_effect(in a, x.a).name, "Region") {
             return true;
         }
-        if mode == 2 && region_block(in a, e) {
+        if mode == USES_SYNTAX && region_block(in a, e) {
             return true;
         }
-    } else if k == 15 && mode == 1 {
+    } else if k == X_CLOSURE && mode == USES_EXPR {
         if effects_use(in a, x.d) || type_uses(in a, x.c) {
             return true;
         }
@@ -250,39 +264,39 @@ fn any_expr(mode: u8, in a: Ast, e: u32) -> bool {
                 return true;
             }
         }
-    } else if k == 5 && mode == 1 {
+    } else if k == X_BLOCK && mode == USES_EXPR {
         for i in 0..list_len(in a, x.a) {
             let s = a.stmts.get_or(
                 idx_from_raw[StmtNode](list_at(in a, x.a, i)),
                 StmtNode { kind: 0, pat: none(), ty: none(), value: none(), mutable: false }
             );
-            if s.kind == 1 && type_uses(in a, s.ty) {
+            if s.kind == ST_LET && type_uses(in a, s.ty) {
                 return true;
             }
         }
-    } else if k == 6 && mode == 1 && types_use(in a, x.b) {
+    } else if k == X_CALL && mode == USES_EXPR && types_use(in a, x.b) {
         return true;
     }
     // The children, as `visit_expr` walks them.
-    if k == 3 {
+    if k == X_TUPLE {
         for i in 0..list_len(in a, x.a) {
             if any_expr(mode, in a, list_at(in a, x.a, i)) {
                 return true;
             }
         }
         false
-    } else if k == 4 || k == 14 {
-        if k == 14 && any_expr(mode, in a, x.a) {
+    } else if k == X_STRUCT || k == X_MATCH {
+        if k == X_MATCH && any_expr(mode, in a, x.a) {
             return true;
         }
-        let pairs = list_len(in a, x.b) / 2;
+        let pairs = list_len(in a, x.b) / PAIR;
         for i in 0..pairs {
-            if any_expr(mode, in a, list_at(in a, x.b, wrapping_add(wrapping_mul(i, 2), 1))) {
+            if any_expr(mode, in a, list_at(in a, x.b, wrapping_add(wrapping_mul(i, PAIR), 1))) {
                 return true;
             }
         }
         false
-    } else if k == 5 {
+    } else if k == X_BLOCK {
         for i in 0..list_len(in a, x.a) {
             let s = a.stmts.get_or(
                 idx_from_raw[StmtNode](list_at(in a, x.a, i)),
@@ -293,7 +307,7 @@ fn any_expr(mode: u8, in a: Ast, e: u32) -> bool {
             }
         }
         any_expr(mode, in a, x.b)
-    } else if k == 6 {
+    } else if k == X_CALL {
         if any_expr(mode, in a, x.a) {
             return true;
         }
@@ -307,19 +321,19 @@ fn any_expr(mode: u8, in a: Ast, e: u32) -> bool {
             }
         }
         false
-    } else if k == 7 || k == 9 || k == 17 || k == 20 || k == 21 {
+    } else if k == X_FIELD || k == X_TRY || k == X_LOOP || k == X_BREAK || k == X_RETURN {
         any_expr(mode, in a, x.a)
-    } else if k == 10 {
+    } else if k == X_UNARY {
         any_expr(mode, in a, x.b)
-    } else if k == 8 || k == 19 {
+    } else if k == X_INDEX || k == X_RANGE {
         any_expr(mode, in a, x.a) || any_expr(mode, in a, x.b)
-    } else if k == 11 || k == 12 || k == 18 {
+    } else if k == X_BINARY || k == X_ASSIGN || k == X_FOR {
         any_expr(mode, in a, x.b) || any_expr(mode, in a, x.c)
-    } else if k == 13 {
+    } else if k == X_IF {
         any_expr(mode, in a, x.a) || any_expr(mode, in a, x.b) || any_expr(mode, in a, x.c)
-    } else if k == 15 {
+    } else if k == X_CLOSURE {
         any_expr(mode, in a, x.e)
-    } else if k == 16 {
+    } else if k == X_HANDLE {
         if x.b != none() && any_expr(mode, in a, x.c) {
             return true;
         }
@@ -356,7 +370,7 @@ fn signature_uses(in a: Ast, n: FnNode) -> bool {
 
 fn function_uses(in a: Ast, f: u32) -> bool {
     let n = r_fn(in a, f);
-    signature_uses(in a, n) || any_expr(1, in a, n.body)
+    signature_uses(in a, n) || any_expr(USES_EXPR, in a, n.body)
 }
 
 pub fn signature_uses_region(in a: Ast) -> bool {
@@ -372,7 +386,7 @@ pub fn signature_uses_region(in a: Ast) -> bool {
 // its body, or a handle type in its signature.
 fn function_needs(in a: Ast, f: u32) -> bool {
     let n = r_fn(in a, f);
-    if any_expr(2, in a, n.body) || handle_types(in a, n.result) {
+    if any_expr(USES_SYNTAX, in a, n.body) || handle_types(in a, n.result) {
         return true;
     }
     for i in 0..list_len(in a, n.params) {
@@ -401,17 +415,17 @@ pub fn needs_region(in a: Ast) -> bool {
     let mut declares = false;
     for i in 0..a.m_items.len() {
         let it = item_at(in a, i);
-        if it.kind == 3 && is(in a, r_effect_decl(in a, it.node).name, "Region") {
+        if it.kind == I_EFFECT && is(in a, r_effect_decl(in a, it.node).name, "Region") {
             declares = true;
         }
     }
     for i in 0..a.m_items.len() {
         let it = item_at(in a, i);
         if declares {
-            if it.kind == 2 && function_needs(in a, it.node) {
+            if it.kind == I_FN && function_needs(in a, it.node) {
                 return true;
             }
-            if it.kind == 4 {
+            if it.kind == I_IMPL {
                 let ms = impl_methods(in a, it.node);
                 for j in 0..list_len(in a, ms) {
                     if function_needs(in a, list_at(in a, ms, j)) {
@@ -421,10 +435,10 @@ pub fn needs_region(in a: Ast) -> bool {
             }
             continue;
         }
-        if it.kind == 2 && function_uses(in a, it.node) {
+        if it.kind == I_FN && function_uses(in a, it.node) {
             return true;
-        } else if it.kind == 4 || it.kind == 3 {
-            let ms = if it.kind == 4 {
+        } else if it.kind == I_IMPL || it.kind == I_EFFECT {
+            let ms = if it.kind == I_IMPL {
                 impl_methods(in a, it.node)
             } else {
                 r_effect_decl(in a, it.node).ops
@@ -434,7 +448,7 @@ pub fn needs_region(in a: Ast) -> bool {
                     return true;
                 }
             }
-        } else if it.kind == 1 {
+        } else if it.kind == I_ADT {
             let n = a.adts.get_or(
                 idx_from_raw[AdtNode](it.node),
                 AdtNode {
@@ -457,7 +471,12 @@ pub fn needs_region(in a: Ast) -> bool {
                 for k in 0..list_len(in a, v.fields) {
                     let f = a.fields.get_or(
                         idx_from_raw[FieldNode](list_at(in a, v.fields, k)),
-                        FieldNode { name: none(), ty: none(), modality: 3, temperature: 0 }
+                        FieldNode {
+                            name: none(),
+                            ty: none(),
+                            modality: NO_MODALITY,
+                            temperature: 0
+                        }
                     );
                     if type_uses(in a, f.ty) {
                         return true;

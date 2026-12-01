@@ -42,8 +42,13 @@ use self::regions::{builtin_region, needs_region, signature_uses_region};
 use self::secret::{secret_source};
 use self::trace::{asks_telemetrable, trace_prelude};
 use self::widths::{reserved_width_name, width_source};
-
-const REGION_SOURCE: u8 = 9;
+use self::codes::{
+    APOSTROPHE, CLOSE_BRACE, CLOSE_BRACKET, CLOSE_PAREN, COLON, COMMA, DECIMAL, DIGIT_NINE,
+    DIGIT_ZERO, DOT, I_ADT, I_CONFORMANCE, I_EFFECT, I_FN, I_IMPL, I_TRAIT, MINUS, MODE_AFFINE,
+    MODE_COPY, MODE_LINEAR, MODE_NONE, NEWLINE, NO_MODALITY, OPEN_BRACE, OPEN_BRACKET, OPEN_PAREN,
+    PAIR, PIPE, SPACE, T_FN, T_INFER, T_NAMED, T_ROW, T_TUPLE, U32_BITS, U64_BITS, U8_BITS,
+    UNDERSCORE
+};
 
 // The builtin declarations every world starts from (`World::collect`'s
 // `builtins`, with `numeric::OVERFLOW_DECLARATION`).
@@ -132,7 +137,7 @@ fn variant_node(in a: Ast, i: u32) -> VariantNode {
 fn field_node(in a: Ast, i: u32) -> FieldNode {
     a.fields.get_or(
         idx_from_raw[FieldNode](i),
-        FieldNode { name: none(), ty: none(), modality: 3, temperature: 0 }
+        FieldNode { name: none(), ty: none(), modality: NO_MODALITY, temperature: 0 }
     )
 }
 
@@ -190,8 +195,38 @@ pub fn name_is(in a: Ast, sym: u32, in lit: Str) -> bool {
 
 // ---------------------------------------------------------------- the world
 
-// An entry of a world table: the item in the base (`src` 0) or the module
-// (1), and for an `impl` method its block (else `none()`).
+// Where a world table's entry comes from (`Entry::src`): the builtins,
+// the module, a prelude, or the hand-built `Box`.
+const SRC_BASE: u8 = 0;
+const SRC_MODULE: u8 = 1;
+const SRC_STRINGS: u8 = 2;
+const SRC_OPTION: u8 = 3;
+const SRC_WIDTH: u8 = 4;
+const SRC_BOX: u8 = 5;
+const SRC_ATOMICS: u8 = 6;
+const SRC_FLOATS: u8 = 7;
+const SRC_SECRET: u8 = 8;
+const SRC_REGION: u8 = 9;
+
+// The `WorldDecls` stream: LEB128 numbers (seven bits a byte, the high bit
+// set on all but the last) and the tags of a type.
+const LEB_RADIX: u64 = 128;
+const LEB_CONTINUATION: u8 = 128;
+const W_NAMED: u64 = 0;
+const W_TUPLE: u64 = 1;
+const W_FN: u64 = 2;
+const W_ROW: u64 = 3;
+const W_INFER: u64 = 4;
+
+// Vector shapes (`vector::Shape`): at most `u16::MAX` lanes, and 128, 256
+// or 512 bits in all.
+const MAX_LANES: u64 = 65535;
+const CHUNK_BITS: u64 = 128;
+const AVX2_BITS: u64 = 256;
+const AVX512_BITS: u64 = 512;
+
+// An entry of a world table: the item in the base (`src` SRC_BASE) or the
+// module (SRC_MODULE), and for an `impl` method its block (else `none()`).
 pub copy struct Entry {
     src: u8,
     node: u32,
@@ -218,7 +253,7 @@ fn insert(inout t: Table, in key: String, e: Entry) -> bool {
         if t.entries.len() > id {
             break;
         }
-        t.entries.push(Entry { src: 0, node: none(), imp: none() });
+        t.entries.push(Entry { src: SRC_BASE, node: none(), imp: none() });
         t.present.push(false);
     }
     let was = match t.present.try_get(id) {
@@ -262,23 +297,23 @@ fn diag(
 ) {
     c.diags.extend(in "diag ".as_bytes());
     c.diags.extend(in code.as_bytes());
-    c.diags.push(32);
+    c.diags.push(SPACE);
     put_u64(inout c.diags, widen_u64(start));
     c.diags.extend(in "..".as_bytes());
     put_u64(inout c.diags, widen_u64(end));
-    c.diags.push(32);
+    c.diags.push(SPACE);
     c.diags.extend(in message.as_slice());
     c.diags.extend(in " | ".as_bytes());
     c.diags.extend(in help.as_bytes());
-    c.diags.push(10);
+    c.diags.push(NEWLINE);
 }
 
 // `'<name>' <rest>` as a message.
 fn quoted(in a: Ast, sym: u32, in rest: Str) -> ChunkSeq[u8] {
     let mut m = ChunkSeq::new[u8]();
-    m.push(39);
+    m.push(APOSTROPHE);
     put_name(inout m, in a, sym);
-    m.push(39);
+    m.push(APOSTROPHE);
     m.extend(in rest.as_bytes());
     m
 }
@@ -286,9 +321,9 @@ fn quoted(in a: Ast, sym: u32, in rest: Str) -> ChunkSeq[u8] {
 fn prefixed(in head: Str, in a: Ast, sym: u32) -> ChunkSeq[u8] {
     let mut m = ChunkSeq::new[u8]();
     m.extend(in head.as_bytes());
-    m.push(39);
+    m.push(APOSTROPHE);
     put_name(inout m, in a, sym);
-    m.push(39);
+    m.push(APOSTROPHE);
     m
 }
 
@@ -319,7 +354,7 @@ fn collect_item(
     skip: bool,
     in defined: Interner
 ) {
-    if it.kind == 1 {
+    if it.kind == I_ADT {
         let n = adt_node(in a, it.node);
         if name_is(in a, n.name, "Unit")
             || name_is(in a, n.name, "Never")
@@ -349,9 +384,9 @@ fn collect_item(
                 "-"
             );
         }
-    } else if it.kind == 3 {
+    } else if it.kind == I_EFFECT {
         let n = effect_decl_node(in a, it.node);
-        if src == 1 && c.region_prelude && name_is(in a, n.name, "Region") {
+        if src == SRC_MODULE && c.region_prelude && name_is(in a, n.name, "Region") {
             diag(
                 inout c,
                 "E0797",
@@ -387,11 +422,11 @@ fn collect_item(
                 "-"
             );
         }
-    } else if it.kind == 2 {
+    } else if it.kind == I_FN {
         let n = fn_node(in a, it.node);
         let key = name_text(in a, n.name);
         if is_wrapping_intrinsic(in a, n.name)
-            || (src == 1 && reserved_width_name(in key.as_str()))
+            || (src == SRC_MODULE && reserved_width_name(in key.as_str()))
         {
             let m = quoted(in a, n.name, " is a reserved arithmetic intrinsic");
             diag(
@@ -416,7 +451,7 @@ fn collect_item(
                 "-"
             );
         }
-    } else if it.kind == 4 {
+    } else if it.kind == I_IMPL {
         let b = impl_node(in a, it.node);
         let ty = type_name(in a, b.ty);
         for i in 0..list_len(in a, b.methods) {
@@ -438,7 +473,7 @@ fn collect_item(
                 put_name(inout m, in a, ty);
                 m.extend(in "::".as_bytes());
                 put_name(inout m, in a, n.name);
-                m.push(39);
+                m.push(APOSTROPHE);
                 diag(
                     inout c,
                     "E0100",
@@ -456,10 +491,10 @@ fn collect_item(
 // ---------------------------------------------------------------- the dump
 
 fn put_u64(inout o: ChunkSeq[u8], v: u64) {
-    if v >= 10 {
-        put_u64(inout o, v / 10);
+    if v >= DECIMAL {
+        put_u64(inout o, v / DECIMAL);
     }
-    o.push(wrapping_u8(wrapping_add(48, v % 10)));
+    o.push(wrapping_add(DIGIT_ZERO, wrapping_u8(v % DECIMAL)));
 }
 
 fn put_bool(inout o: ChunkSeq[u8], b: bool) {
@@ -479,12 +514,12 @@ fn put_span(inout o: ChunkSeq[u8], s: u32, e: u32) {
 
 fn indent(inout o: ChunkSeq[u8], depth: u64) {
     for _ in 0..depth {
-        o.push(32);
+        o.push(SPACE);
     }
 }
 
 fn put_effects(inout o: ChunkSeq[u8], in a: Ast, e: u32) {
-    o.push(123);
+    o.push(OPEN_BRACE);
     if e != none() {
         let n = effects_node(in a, e);
         for i in 0..list_len(in a, n.instances) {
@@ -494,21 +529,21 @@ fn put_effects(inout o: ChunkSeq[u8], in a: Ast, e: u32) {
             let x = effect_node(in a, list_at(in a, n.instances, i));
             if x.label != none() {
                 put_name(inout o, in a, x.label);
-                o.push(58);
+                o.push(COLON);
             }
             put_name(inout o, in a, x.name);
             put_type_list(inout o, in a, x.args);
         }
-        o.push(124);
+        o.push(PIPE);
         if n.tail == none() {
-            o.push(45);
+            o.push(MINUS);
         } else {
             put_name(inout o, in a, n.tail);
         }
     } else {
         o.extend(in "|-".as_bytes());
     }
-    o.push(125);
+    o.push(CLOSE_BRACE);
 }
 
 // `[a, b]`, or nothing for an empty list.
@@ -517,56 +552,56 @@ fn put_type_list(inout o: ChunkSeq[u8], in a: Ast, list: u32) {
     if n == 0 {
         return;
     }
-    o.push(91);
+    o.push(OPEN_BRACKET);
     for i in 0..n {
         if i > 0 {
             o.extend(in ", ".as_bytes());
         }
         put_type(inout o, in a, list_at(in a, list, i));
     }
-    o.push(93);
+    o.push(CLOSE_BRACKET);
 }
 
 fn put_type(inout o: ChunkSeq[u8], in a: Ast, t: u32) {
     if t == none() {
-        o.push(95);
+        o.push(UNDERSCORE);
         return;
     }
     let n = type_at(in a, t);
-    if n.kind == 1 {
+    if n.kind == T_NAMED {
         put_name(inout o, in a, n.a);
         put_type_list(inout o, in a, n.b);
-    } else if n.kind == 2 {
-        o.push(40);
+    } else if n.kind == T_TUPLE {
+        o.push(OPEN_PAREN);
         for i in 0..list_len(in a, n.a) {
             if i > 0 {
                 o.extend(in ", ".as_bytes());
             }
             put_type(inout o, in a, list_at(in a, n.a, i));
         }
-        o.push(41);
-    } else if n.kind == 3 {
+        o.push(CLOSE_PAREN);
+    } else if n.kind == T_FN {
         o.extend(in "fn(".as_bytes());
-        let pairs = list_len(in a, n.a) / 2;
+        let pairs = list_len(in a, n.a) / PAIR;
         for i in 0..pairs {
             if i > 0 {
                 o.extend(in ", ".as_bytes());
             }
-            put_u64(inout o, widen_u64(list_at(in a, n.a, wrapping_mul(i, 2))));
-            o.push(32);
-            put_type(inout o, in a, list_at(in a, n.a, wrapping_add(wrapping_mul(i, 2), 1)));
+            put_u64(inout o, widen_u64(list_at(in a, n.a, wrapping_mul(i, PAIR))));
+            o.push(SPACE);
+            put_type(inout o, in a, list_at(in a, n.a, wrapping_add(wrapping_mul(i, PAIR), 1)));
         }
         o.extend(in ") -> ".as_bytes());
         put_type(inout o, in a, n.b);
-        o.push(32);
+        o.push(SPACE);
         put_effects(inout o, in a, n.c);
         o.extend(in " mode=".as_bytes());
         put_u64(inout o, widen_u64(n.d));
-    } else if n.kind == 4 {
+    } else if n.kind == T_ROW {
         o.extend(in "row".as_bytes());
         put_effects(inout o, in a, n.a);
-    } else if n.kind == 5 {
-        o.push(95);
+    } else if n.kind == T_INFER {
+        o.push(UNDERSCORE);
     } else {
         o.extend(in "lit".as_bytes());
     }
@@ -614,9 +649,9 @@ pub fn source_name(in a: Ast, t: u32) -> u32 {
         return none();
     }
     let n = type_at(in a, t);
-    if n.kind == 1 && list_len(in a, n.b) == 0 {
+    if n.kind == T_NAMED && list_len(in a, n.b) == 0 {
         n.a
-    } else if n.kind == 4 {
+    } else if n.kind == T_ROW {
         let e = effects_node(in a, n.a);
         if list_len(in a, e.instances) == 0 {
             e.tail
@@ -659,7 +694,7 @@ fn put_norm(inout o: ChunkSeq[u8], in a: Ast, t: u32, in nm: Norm) {
         return;
     }
     let n = type_at(in a, t);
-    if n.kind == 1 {
+    if n.kind == T_NAMED {
         put_name(inout o, in a, n.a);
         let count = list_len(in a, n.b);
         let at = if name_is(in a, n.a, "RegionBox") || name_is(in a, n.a, "Watermark") {
@@ -672,7 +707,7 @@ fn put_norm(inout o: ChunkSeq[u8], in a: Ast, t: u32, in nm: Norm) {
         if count == 0 {
             return;
         }
-        o.push(91);
+        o.push(OPEN_BRACKET);
         for i in 0..count {
             if i > 0 {
                 o.extend(in ", ".as_bytes());
@@ -686,37 +721,42 @@ fn put_norm(inout o: ChunkSeq[u8], in a: Ast, t: u32, in nm: Norm) {
             if idx != none() {
                 o.extend(in "row{$fncap:".as_bytes());
                 o.extend(in nm.key.as_bytes());
-                o.push(58);
+                o.push(COLON);
                 put_u64(inout o, widen_u64(idx));
                 o.extend(in ":Region|-}".as_bytes());
             } else {
                 put_norm(inout o, in a, arg, in nm);
             }
         }
-        o.push(93);
-    } else if n.kind == 2 {
-        o.push(40);
+        o.push(CLOSE_BRACKET);
+    } else if n.kind == T_TUPLE {
+        o.push(OPEN_PAREN);
         for i in 0..list_len(in a, n.a) {
             if i > 0 {
                 o.extend(in ", ".as_bytes());
             }
             put_norm(inout o, in a, list_at(in a, n.a, i), in nm);
         }
-        o.push(41);
-    } else if n.kind == 3 {
+        o.push(CLOSE_PAREN);
+    } else if n.kind == T_FN {
         o.extend(in "fn(".as_bytes());
-        let pairs = list_len(in a, n.a) / 2;
+        let pairs = list_len(in a, n.a) / PAIR;
         for i in 0..pairs {
             if i > 0 {
                 o.extend(in ", ".as_bytes());
             }
-            put_u64(inout o, widen_u64(list_at(in a, n.a, wrapping_mul(i, 2))));
-            o.push(32);
-            put_norm(inout o, in a, list_at(in a, n.a, wrapping_add(wrapping_mul(i, 2), 1)), in nm);
+            put_u64(inout o, widen_u64(list_at(in a, n.a, wrapping_mul(i, PAIR))));
+            o.push(SPACE);
+            put_norm(
+                inout o,
+                in a,
+                list_at(in a, n.a, wrapping_add(wrapping_mul(i, PAIR), 1)),
+                in nm
+            );
         }
         o.extend(in ") -> ".as_bytes());
         put_norm(inout o, in a, n.b, in nm);
-        o.push(32);
+        o.push(SPACE);
         put_effects(inout o, in a, n.c);
         o.extend(in " mode=".as_bytes());
         put_u64(inout o, widen_u64(n.d));
@@ -735,7 +775,7 @@ fn put_generics(inout o: ChunkSeq[u8], in a: Ast, list: u32, depth: u64) {
         put_u64(inout o, widen_u64(g.bound));
         o.extend(in " row=".as_bytes());
         put_bool(inout o, g.row);
-        o.push(10);
+        o.push(NEWLINE);
     }
 }
 
@@ -757,7 +797,7 @@ fn put_function(
     o.extend(in " body=".as_bytes());
     put_bool(inout o, n.body != none());
     put_span(inout o, wrapping_add(n.start, shift), wrapping_add(n.end, shift));
-    o.push(10);
+    o.push(NEWLINE);
     let mut self_ty = none();
     if imp != none() {
         let b = impl_node(in a, imp);
@@ -775,33 +815,33 @@ fn put_function(
         o.extend(in " proj=[".as_bytes());
         for j in 0..list_len(in a, p.projections) {
             if j > 0 {
-                o.push(44);
+                o.push(COMMA);
             }
             let path = list_at(in a, p.projections, j);
             for k in 0..list_len(in a, path) {
                 if k > 0 {
-                    o.push(46);
+                    o.push(DOT);
                 }
                 put_name(inout o, in a, list_at(in a, path, k));
             }
         }
         o.extend(in "] : ".as_bytes());
-        let infer = p.ty == none() || type_at(in a, p.ty).kind == 5;
+        let infer = p.ty == none() || type_at(in a, p.ty).kind == T_INFER;
         if self_ty != none() && infer && name_is(in a, p.name, "self") {
             put_norm(inout o, in a, self_ty, in nm);
         } else {
             put_norm(inout o, in a, p.ty, in nm);
         }
-        o.push(10);
+        o.push(NEWLINE);
     }
     indent(inout o, depth);
     o.extend(in "result ".as_bytes());
     put_norm(inout o, in a, n.result, in nm);
-    o.push(10);
+    o.push(NEWLINE);
     indent(inout o, depth);
     o.extend(in "effects ".as_bytes());
     put_effects(inout o, in a, n.effects);
-    o.push(10);
+    o.push(NEWLINE);
 }
 
 fn put_adt(inout o: ChunkSeq[u8], in a: Ast, x: u32, shift: u32) {
@@ -816,10 +856,10 @@ fn put_adt(inout o: ChunkSeq[u8], in a: Ast, x: u32, shift: u32) {
     if n.tiled {
         put_u64(inout o, widen_u64(n.tile_width));
     } else {
-        o.push(45);
+        o.push(MINUS);
     }
     put_span(inout o, wrapping_add(n.start, shift), wrapping_add(n.end, shift));
-    o.push(10);
+    o.push(NEWLINE);
     put_generics(inout o, in a, n.generics, 1);
     for i in 0..list_len(in a, n.variants) {
         let v = variant_node(in a, list_at(in a, n.variants, i));
@@ -827,14 +867,14 @@ fn put_adt(inout o: ChunkSeq[u8], in a: Ast, x: u32, shift: u32) {
         put_name(inout o, in a, v.name);
         o.extend(in " named=".as_bytes());
         put_bool(inout o, v.named);
-        o.push(10);
+        o.push(NEWLINE);
         for j in 0..list_len(in a, v.fields) {
             let f = field_node(in a, list_at(in a, v.fields, j));
             o.extend(in "  field ".as_bytes());
             put_name(inout o, in a, f.name);
             o.extend(in " mod=".as_bytes());
-            if f.modality == 3 {
-                o.push(45);
+            if f.modality == NO_MODALITY {
+                o.push(MINUS);
             } else {
                 put_u64(inout o, widen_u64(f.modality));
             }
@@ -842,7 +882,7 @@ fn put_adt(inout o: ChunkSeq[u8], in a: Ast, x: u32, shift: u32) {
             put_u64(inout o, widen_u64(f.temperature));
             o.extend(in " : ".as_bytes());
             put_type(inout o, in a, f.ty);
-            o.push(10);
+            o.push(NEWLINE);
         }
     }
 }
@@ -854,7 +894,7 @@ fn put_effect(inout o: ChunkSeq[u8], in a: Ast, x: u32, shift: u32) {
     o.extend(in " linear=".as_bytes());
     put_bool(inout o, n.linear);
     put_span(inout o, wrapping_add(n.start, shift), wrapping_add(n.end, shift));
-    o.push(10);
+    o.push(NEWLINE);
     put_generics(inout o, in a, n.generics, 1);
     for i in 0..list_len(in a, n.ops) {
         let f = list_at(in a, n.ops, i);
@@ -867,7 +907,7 @@ fn put_effect(inout o: ChunkSeq[u8], in a: Ast, x: u32, shift: u32) {
 pub fn entry_at(in t: Table, id: u32) -> Entry {
     match t.entries.try_get(widen_u64(id)) {
         Option::Some(e) => e,
-        Option::None => Entry { src: 0, node: none(), imp: none() },
+        Option::None => Entry { src: SRC_BASE, node: none(), imp: none() },
     }
 }
 
@@ -882,9 +922,9 @@ fn put_key(inout o: ChunkSeq[u8], in t: Table, id: u32) {
     }
 }
 
-// The sources of a world: the builtins (`src` 0), the module (1) and the
-// preludes after it, strings (2) and options (3), each with the shift of
-// its spans (an absent prelude is the empty module).
+// The sources of a world: the builtins (SRC_BASE), the module (SRC_MODULE)
+// and the preludes after it, each with the shift of its spans (an absent
+// prelude is the empty module).
 pub struct Srcs {
     base: Ast,
     module: Ast,
@@ -904,17 +944,17 @@ pub struct Srcs {
 }
 
 pub fn shift_of(in s: Srcs, src: u8) -> u32 {
-    if src == 2 {
+    if src == SRC_STRINGS {
         s.s_shift
-    } else if src == 3 {
+    } else if src == SRC_OPTION {
         s.o_shift
-    } else if src == 4 {
+    } else if src == SRC_WIDTH {
         s.w_shift
-    } else if src == 6 {
+    } else if src == SRC_ATOMICS {
         s.a_shift
-    } else if src == 7 {
+    } else if src == SRC_FLOATS {
         s.f_shift
-    } else if src == 8 {
+    } else if src == SRC_SECRET {
         s.x_shift
     } else {
         0
@@ -922,24 +962,24 @@ pub fn shift_of(in s: Srcs, src: u8) -> u32 {
 }
 
 fn dump_adt(inout o: ChunkSeq[u8], in s: Srcs, e: Entry) {
-    if e.src == 5 {
+    if e.src == SRC_BOX {
         o.extend(in box_dump().as_bytes());
         return;
     }
     let sh = shift_of(in s, e.src);
-    if e.src == 0 {
+    if e.src == SRC_BASE {
         put_adt(inout o, in s.base, e.node, sh);
-    } else if e.src == 1 {
+    } else if e.src == SRC_MODULE {
         put_adt(inout o, in s.module, e.node, sh);
-    } else if e.src == 2 {
+    } else if e.src == SRC_STRINGS {
         put_adt(inout o, in s.strings, e.node, sh);
-    } else if e.src == 4 {
+    } else if e.src == SRC_WIDTH {
         put_adt(inout o, in s.width, e.node, sh);
-    } else if e.src == 6 {
+    } else if e.src == SRC_ATOMICS {
         put_adt(inout o, in s.atomics, e.node, sh);
-    } else if e.src == 7 {
+    } else if e.src == SRC_FLOATS {
         put_adt(inout o, in s.floats, e.node, sh);
-    } else if e.src == 8 {
+    } else if e.src == SRC_SECRET {
         put_adt(inout o, in s.secret, e.node, sh);
     } else {
         put_adt(inout o, in s.option, e.node, sh);
@@ -948,21 +988,21 @@ fn dump_adt(inout o: ChunkSeq[u8], in s: Srcs, e: Entry) {
 
 fn dump_effect(inout o: ChunkSeq[u8], in s: Srcs, e: Entry) {
     let sh = shift_of(in s, e.src);
-    if e.src == 0 {
+    if e.src == SRC_BASE {
         put_effect(inout o, in s.base, e.node, sh);
-    } else if e.src == 1 {
+    } else if e.src == SRC_MODULE {
         put_effect(inout o, in s.module, e.node, sh);
-    } else if e.src == 2 {
+    } else if e.src == SRC_STRINGS {
         put_effect(inout o, in s.strings, e.node, sh);
-    } else if e.src == 4 {
+    } else if e.src == SRC_WIDTH {
         put_effect(inout o, in s.width, e.node, sh);
-    } else if e.src == 6 {
+    } else if e.src == SRC_ATOMICS {
         put_effect(inout o, in s.atomics, e.node, sh);
-    } else if e.src == 7 {
+    } else if e.src == SRC_FLOATS {
         put_effect(inout o, in s.floats, e.node, sh);
-    } else if e.src == 8 {
+    } else if e.src == SRC_SECRET {
         put_effect(inout o, in s.secret, e.node, sh);
-    } else if e.src == REGION_SOURCE {
+    } else if e.src == SRC_REGION {
         put_effect(inout o, in s.region, e.node, sh);
     } else {
         put_effect(inout o, in s.option, e.node, sh);
@@ -971,7 +1011,7 @@ fn dump_effect(inout o: ChunkSeq[u8], in s: Srcs, e: Entry) {
 
 fn dump_function(inout o: ChunkSeq[u8], in s: Srcs, e: Entry, in key: String, active: bool) {
     let sh = shift_of(in s, e.src);
-    if e.src == 0 {
+    if e.src == SRC_BASE {
         put_function(
             inout o,
             in s.base,
@@ -981,7 +1021,7 @@ fn dump_function(inout o: ChunkSeq[u8], in s: Srcs, e: Entry, in key: String, ac
             sh,
             in norm_of(in s.base, e.node, in key, active)
         );
-    } else if e.src == 1 {
+    } else if e.src == SRC_MODULE {
         put_function(
             inout o,
             in s.module,
@@ -991,7 +1031,7 @@ fn dump_function(inout o: ChunkSeq[u8], in s: Srcs, e: Entry, in key: String, ac
             sh,
             in norm_of(in s.module, e.node, in key, active)
         );
-    } else if e.src == 2 {
+    } else if e.src == SRC_STRINGS {
         put_function(
             inout o,
             in s.strings,
@@ -1001,7 +1041,7 @@ fn dump_function(inout o: ChunkSeq[u8], in s: Srcs, e: Entry, in key: String, ac
             sh,
             in norm_of(in s.strings, e.node, in key, active)
         );
-    } else if e.src == 4 {
+    } else if e.src == SRC_WIDTH {
         put_function(
             inout o,
             in s.width,
@@ -1011,7 +1051,7 @@ fn dump_function(inout o: ChunkSeq[u8], in s: Srcs, e: Entry, in key: String, ac
             sh,
             in norm_of(in s.width, e.node, in key, active)
         );
-    } else if e.src == 6 {
+    } else if e.src == SRC_ATOMICS {
         put_function(
             inout o,
             in s.atomics,
@@ -1021,7 +1061,7 @@ fn dump_function(inout o: ChunkSeq[u8], in s: Srcs, e: Entry, in key: String, ac
             sh,
             in norm_of(in s.atomics, e.node, in key, active)
         );
-    } else if e.src == 7 {
+    } else if e.src == SRC_FLOATS {
         put_function(
             inout o,
             in s.floats,
@@ -1031,7 +1071,7 @@ fn dump_function(inout o: ChunkSeq[u8], in s: Srcs, e: Entry, in key: String, ac
             sh,
             in norm_of(in s.floats, e.node, in key, active)
         );
-    } else if e.src == 8 {
+    } else if e.src == SRC_SECRET {
         put_function(
             inout o,
             in s.secret,
@@ -1060,11 +1100,11 @@ pub fn region_active(in c: Collect, in s: Srcs) -> bool {
         Option::Some(sym) => entry_at(in c.effects, sym.id()),
         Option::None => return false,
     };
-    if e.src == REGION_SOURCE {
+    if e.src == SRC_REGION {
         builtin_region(in s.region, e.node)
-    } else if e.src == 1 {
+    } else if e.src == SRC_MODULE {
         builtin_region(in s.module, e.node)
-    } else if e.src == 0 {
+    } else if e.src == SRC_BASE {
         builtin_region(in s.base, e.node)
     } else {
         false
@@ -1076,7 +1116,7 @@ pub fn region_active(in c: Collect, in s: Srcs) -> bool {
 pub fn lexical_regions_only(in w: Collected) -> bool {
     match w.c.effects.keys.lookup(in "Region") {
         Option::Some(sym) =>
-            entry_at(in w.c.effects, sym.id()).src == REGION_SOURCE
+            entry_at(in w.c.effects, sym.id()).src == SRC_REGION
                 && !signature_uses_region(in w.s.module),
         Option::None => false,
     }
@@ -1256,20 +1296,20 @@ fn collected_ast(sink module: Ast, checked: bool) -> Collected {
         region_prelude: with_region
     };
     let none_defined = interner_new();
-    collect_all(inout c, in s.base, 0, 0, false, in none_defined);
-    collect_all(inout c, in s.region, REGION_SOURCE, 0, false, in none_defined);
+    collect_all(inout c, in s.base, SRC_BASE, 0, false, in none_defined);
+    collect_all(inout c, in s.region, SRC_REGION, 0, false, in none_defined);
     if needs_box(in s.module) {
         let mut key = String::new();
         key.push_str(in "Box");
-        let was = insert(inout c.adts, in key, Entry { src: 5, node: none(), imp: none() });
+        let was = insert(inout c.adts, in key, Entry { src: SRC_BOX, node: none(), imp: none() });
     }
-    collect_all(inout c, in s.module, 1, 0, false, in none_defined);
-    collect_all(inout c, in s.secret, 8, x_shift, false, in none_defined);
-    collect_all(inout c, in s.width, 4, w_shift, false, in none_defined);
-    collect_all(inout c, in s.floats, 7, f_shift, false, in none_defined);
-    collect_all(inout c, in s.strings, 2, s_shift, true, in defined);
-    collect_all(inout c, in s.atomics, 6, a_shift, false, in none_defined);
-    collect_all(inout c, in s.option, 3, o_shift, true, in defined);
+    collect_all(inout c, in s.module, SRC_MODULE, 0, false, in none_defined);
+    collect_all(inout c, in s.secret, SRC_SECRET, x_shift, false, in none_defined);
+    collect_all(inout c, in s.width, SRC_WIDTH, w_shift, false, in none_defined);
+    collect_all(inout c, in s.floats, SRC_FLOATS, f_shift, false, in none_defined);
+    collect_all(inout c, in s.strings, SRC_STRINGS, s_shift, true, in defined);
+    collect_all(inout c, in s.atomics, SRC_ATOMICS, a_shift, false, in none_defined);
+    collect_all(inout c, in s.option, SRC_OPTION, o_shift, true, in defined);
     Collected { c: c, s: s }
 }
 
@@ -1294,13 +1334,13 @@ pub fn collect_text(in source: Str) -> ChunkSeq[u64] {
 fn w_n(inout o: ChunkSeq[u8], v: u64) {
     let mut x = v;
     loop {
-        let b = wrapping_u8(x % 128);
-        x = x / 128;
+        let b = wrapping_u8(x % LEB_RADIX);
+        x = x / LEB_RADIX;
         if x == 0 {
             o.push(b);
             return;
         }
-        o.push(wrapping_add(b, 128));
+        o.push(wrapping_add(b, LEB_CONTINUATION));
     }
 }
 
@@ -1361,12 +1401,12 @@ fn w_effects(inout o: ChunkSeq[u8], in a: Ast, e: u32) {
 // label is a row).
 fn w_ty(inout o: ChunkSeq[u8], in a: Ast, t: u32, in nm: Norm) {
     if t == none() {
-        w_n(inout o, 4);
+        w_n(inout o, W_INFER);
         return;
     }
     let n = type_at(in a, t);
-    if n.kind == 1 {
-        w_n(inout o, 0);
+    if n.kind == T_NAMED {
+        w_n(inout o, W_NAMED);
         w_name(inout o, in a, n.a);
         let count = list_len(in a, n.b);
         w_n(inout o, count);
@@ -1387,33 +1427,33 @@ fn w_ty(inout o: ChunkSeq[u8], in a: Ast, t: u32, in nm: Norm) {
                 none()
             };
             if idx != none() {
-                w_n(inout o, 3);
+                w_n(inout o, W_ROW);
             } else {
                 w_ty(inout o, in a, arg, in nm);
             }
         }
-    } else if n.kind == 2 {
-        w_n(inout o, 1);
+    } else if n.kind == T_TUPLE {
+        w_n(inout o, W_TUPLE);
         let count = list_len(in a, n.a);
         w_n(inout o, count);
         for i in 0..count {
             w_ty(inout o, in a, list_at(in a, n.a, i), in nm);
         }
-    } else if n.kind == 3 {
-        w_n(inout o, 2);
-        let pairs = list_len(in a, n.a) / 2;
+    } else if n.kind == T_FN {
+        w_n(inout o, W_FN);
+        let pairs = list_len(in a, n.a) / PAIR;
         w_n(inout o, pairs);
         for i in 0..pairs {
-            w_n(inout o, widen_u64(list_at(in a, n.a, wrapping_mul(i, 2))));
-            w_ty(inout o, in a, list_at(in a, n.a, wrapping_add(wrapping_mul(i, 2), 1)), in nm);
+            w_n(inout o, widen_u64(list_at(in a, n.a, wrapping_mul(i, PAIR))));
+            w_ty(inout o, in a, list_at(in a, n.a, wrapping_add(wrapping_mul(i, PAIR), 1)), in nm);
         }
         w_ty(inout o, in a, n.b, in nm);
         w_effects(inout o, in a, n.c);
         w_n(inout o, widen_u64(n.d));
-    } else if n.kind == 4 {
-        w_n(inout o, 3);
+    } else if n.kind == T_ROW {
+        w_n(inout o, W_ROW);
     } else {
-        w_n(inout o, 4);
+        w_n(inout o, W_INFER);
     }
 }
 
@@ -1448,7 +1488,7 @@ fn w_function(inout o: ChunkSeq[u8], in a: Ast, f: u32, imp: u32, in nm: Norm) {
                 w_name(inout o, in a, list_at(in a, path, q));
             }
         }
-        let infer = p.ty == none() || type_at(in a, p.ty).kind == 5;
+        let infer = p.ty == none() || type_at(in a, p.ty).kind == T_INFER;
         if self_ty != none() && infer && name_is(in a, p.name, "self") {
             w_ty(inout o, in a, self_ty, in nm);
         } else {
@@ -1501,14 +1541,14 @@ fn w_box(inout o: ChunkSeq[u8]) {
     w_n(inout o, 1);
     w_lit(inout o, "T");
     w_b(inout o, false);
-    w_n(inout o, 2);
+    w_n(inout o, widen_u64(MODE_LINEAR));
     w_b(inout o, false);
     w_n(inout o, 1);
     w_lit(inout o, "Box");
     w_b(inout o, false);
     w_n(inout o, 1);
     w_lit(inout o, "0");
-    w_n(inout o, 0);
+    w_n(inout o, W_NAMED);
     w_lit(inout o, "T");
     w_n(inout o, 0);
 }
@@ -1552,19 +1592,19 @@ fn bound_set(inout b: Bounds, in name: Str, m: u8) {
         if b.modes.len() > id {
             break;
         }
-        b.modes.push(255);
+        b.modes.push(MODE_NONE);
     }
     let ok = b.modes.try_set(id, m);
 }
 
-// The bound of `name`, or 255.
+// The bound of `name`, or MODE_NONE.
 fn bound_get(in b: Bounds, in name: Str) -> u8 {
     match b.keys.lookup(in name) {
         Option::Some(sym) => match b.modes.try_get(widen_u64(sym.id())) {
             Option::Some(m) => m,
-            Option::None => 255,
+            Option::None => MODE_NONE,
         },
-        Option::None => 255,
+        Option::None => MODE_NONE,
     }
 }
 
@@ -1589,7 +1629,7 @@ fn seen_new() -> Seen {
 fn mode_at(in ms: ChunkSeq[u8], i: u64) -> u8 {
     match ms.try_get(i) {
         Option::Some(m) => m,
-        Option::None => 255,
+        Option::None => MODE_NONE,
     }
 }
 
@@ -1627,15 +1667,15 @@ fn is_scalar_text(in n: Str) -> bool {
 // Bits of a vector element (`vector::Elem::from_type`), or 0.
 fn elem_bits(in a: Ast, t: u32) -> u64 {
     let n = type_at(in a, t);
-    if n.kind != 1 || list_len(in a, n.b) != 0 {
+    if n.kind != T_NAMED || list_len(in a, n.b) != 0 {
         return 0;
     }
     if name_is(in a, n.a, "u8") {
-        8
+        U8_BITS
     } else if name_is(in a, n.a, "u32") || name_is(in a, n.a, "f32") {
-        32
+        U32_BITS
     } else if name_is(in a, n.a, "u64") || name_is(in a, n.a, "i64") || name_is(in a, n.a, "f64") {
-        64
+        U64_BITS
     } else {
         0
     }
@@ -1648,7 +1688,7 @@ fn is_vector(in a: Ast, t: u32) -> bool {
         return false;
     }
     let c = type_at(in a, list_at(in a, n.b, 1));
-    if c.kind != 1 || list_len(in a, c.b) != 0 || c.a == none() {
+    if c.kind != T_NAMED || list_len(in a, c.b) != 0 || c.a == none() {
         return false;
     }
     let (s, e) = a.names.span(symbol_from_id(c.a));
@@ -1658,70 +1698,70 @@ fn is_vector(in a: Ast, t: u32) -> bool {
     let mut lanes: u64 = 0;
     for i in s..e {
         let d = name_byte(in a, i);
-        if d < 48 || d > 57 {
+        if d < DIGIT_ZERO || d > DIGIT_NINE {
             return false;
         }
-        lanes = wrapping_add(wrapping_mul(lanes, 10), widen_u64(wrapping_sub(d, 48)));
-        if lanes > 65535 {
+        lanes = wrapping_add(wrapping_mul(lanes, DECIMAL), widen_u64(wrapping_sub(d, DIGIT_ZERO)));
+        if lanes > MAX_LANES {
             return false;
         }
     }
     let bits = wrapping_mul(elem_bits(in a, list_at(in a, n.b, 0)), lanes);
-    bits == 128 || bits == 256 || bits == 512
+    bits == CHUNK_BITS || bits == AVX2_BITS || bits == AVX512_BITS
 }
 
 // The mode of a name with `nargs` arguments that needs no ADT or argument
-// (`world_mode::reference` before its ADT case), or 255.
+// (`world_mode::reference` before its ADT case), or MODE_NONE.
 fn name_mode(in name: Str, nargs: u64, in b: Bounds) -> u8 {
     let m = bound_get(in b, in name);
-    if m != 255 {
+    if m != MODE_NONE {
         return m;
     }
     if is_scalar_text(in name) {
-        return 0;
+        return MODE_COPY;
     }
     if name == "String" || name == "Str" || name == "dyn" {
-        return 1;
+        return MODE_AFFINE;
     }
     if name == "RegionBox" && nargs < 2 {
-        return 2;
+        return MODE_LINEAR;
     }
     if (name == "ChunkSeq" || name == "Slice" || name == "TiledSeq") && nargs == 0 {
-        return 1;
+        return MODE_AFFINE;
     }
-    255
+    MODE_NONE
 }
 
 // `world_mode::reference` of type `t` of `a`.
 fn mode_visit(in w: Collected, in a: Ast, t: u32, in b: Bounds, inout seen: Seen) -> u8 {
     if t == none() {
-        return 0;
+        return MODE_COPY;
     }
     let n = type_at(in a, t);
-    if n.kind == 2 {
-        let mut m: u8 = 0;
+    if n.kind == T_TUPLE {
+        let mut m: u8 = MODE_COPY;
         for i in 0..list_len(in a, n.a) {
             m = join_mode(m, mode_visit(in w, in a, list_at(in a, n.a, i), in b, inout seen));
         }
         return m;
     }
-    if n.kind == 3 {
+    if n.kind == T_FN {
         return wrapping_u8(widen_u64(n.d));
     }
-    if n.kind != 1 {
-        return 0;
+    if n.kind != T_NAMED {
+        return MODE_COPY;
     }
     let name = name_text(in a, n.a);
     let nargs = list_len(in a, n.b);
     let bound = bound_get(in b, in name.as_str());
-    if bound != 255 {
+    if bound != MODE_NONE {
         return bound;
     }
     if is_vector(in a, t) {
-        return 0;
+        return MODE_COPY;
     }
     let simple = name_mode(in name.as_str(), nargs, in b);
-    if simple != 255 {
+    if simple != MODE_NONE {
         return simple;
     }
     if name_is(in a, n.a, "RegionBox") {
@@ -1731,7 +1771,10 @@ fn mode_visit(in w: Collected, in a: Ast, t: u32, in b: Bounds, inout seen: Seen
         || name_is(in a, n.a, "Slice")
         || name_is(in a, n.a, "TiledSeq")
     {
-        return join_mode(mode_visit(in w, in a, list_at(in a, n.b, 0), in b, inout seen), 1);
+        return join_mode(
+            mode_visit(in w, in a, list_at(in a, n.b, 0), in b, inout seen),
+            MODE_AFFINE
+        );
     }
     let mut args = ChunkSeq::new[u8]();
     for i in 0..nargs {
@@ -1744,27 +1787,27 @@ fn mode_visit(in w: Collected, in a: Ast, t: u32, in b: Bounds, inout seen: Seen
 fn adt_mode(in w: Collected, in name: Str, in args: ChunkSeq[u8], inout seen: Seen) -> u8 {
     let sym = match w.c.adts.keys.lookup(in name) {
         Option::Some(sym) => sym,
-        Option::None => return 2,
+        Option::None => return MODE_LINEAR,
     };
     let e = entry_at(in w.c.adts, sym.id());
-    if e.src == 5 {
+    if e.src == SRC_BOX {
         return box_mode(in w, in args, inout seen);
     }
-    if e.src == 0 {
+    if e.src == SRC_BASE {
         adt_mode_in(in w, in w.s.base, e.node, in name, in args, inout seen)
-    } else if e.src == 1 {
+    } else if e.src == SRC_MODULE {
         adt_mode_in(in w, in w.s.module, e.node, in name, in args, inout seen)
-    } else if e.src == 2 {
+    } else if e.src == SRC_STRINGS {
         adt_mode_in(in w, in w.s.strings, e.node, in name, in args, inout seen)
-    } else if e.src == 4 {
+    } else if e.src == SRC_WIDTH {
         adt_mode_in(in w, in w.s.width, e.node, in name, in args, inout seen)
-    } else if e.src == 6 {
+    } else if e.src == SRC_ATOMICS {
         adt_mode_in(in w, in w.s.atomics, e.node, in name, in args, inout seen)
-    } else if e.src == 7 {
+    } else if e.src == SRC_FLOATS {
         adt_mode_in(in w, in w.s.floats, e.node, in name, in args, inout seen)
-    } else if e.src == 8 {
+    } else if e.src == SRC_SECRET {
         adt_mode_in(in w, in w.s.secret, e.node, in name, in args, inout seen)
-    } else if e.src == REGION_SOURCE {
+    } else if e.src == SRC_REGION {
         adt_mode_in(in w, in w.s.region, e.node, in name, in args, inout seen)
     } else {
         adt_mode_in(in w, in w.s.option, e.node, in name, in args, inout seen)
@@ -1829,7 +1872,7 @@ fn adt_mode_in(
         let g = generic_node(in a, list_at(in a, n.generics, i));
         let m = match args.try_get(i) {
             Option::Some(m) => m,
-            Option::None => 0,
+            Option::None => MODE_COPY,
         };
         bound_set(inout component, in name_text(in a, g.name).as_str(), m);
     }
@@ -1838,7 +1881,7 @@ fn adt_mode_in(
         let v = variant_node(in a, list_at(in a, n.variants, vi));
         for fi in 0..list_len(in a, v.fields) {
             let f = field_node(in a, list_at(in a, v.fields, fi));
-            if f.modality == 3 {
+            if f.modality == NO_MODALITY {
                 m = join_mode(m, mode_visit(in w, in a, f.ty, in component, inout seen));
             } else {
                 m = join_mode(m, f.modality);
@@ -1852,23 +1895,23 @@ fn adt_mode_in(
 // `Box[T]`: affine, its field `T`.
 fn box_mode(in w: Collected, in args: ChunkSeq[u8], inout seen: Seen) -> u8 {
     if seen_enter(inout seen, "Box", in args) {
-        return 1;
+        return MODE_AFFINE;
     }
     let mut component = bounds_none();
     let first = match args.try_get(0) {
         Option::Some(m) => m,
-        Option::None => 255,
+        Option::None => MODE_NONE,
     };
-    if first != 255 {
+    if first != MODE_NONE {
         bound_set(inout component, "T", first);
     }
     let mut f = name_mode("T", 0, in component);
-    if f == 255 {
+    if f == MODE_NONE {
         let none_args = ChunkSeq::new[u8]();
         f = adt_mode(in w, "T", in none_args, inout seen);
     }
     seen_leave(inout seen);
-    join_mode(1, f)
+    join_mode(MODE_AFFINE, f)
 }
 
 // `Exporter::nominal_mode`: the ADT applied to its own generics, each
@@ -1879,19 +1922,23 @@ pub fn nominal_mode(in w: Collected, in a: Ast, x: u32, in key: Str) -> u8 {
     let gn = list_len(in a, n.generics);
     for i in 0..gn {
         let g = generic_node(in a, list_at(in a, n.generics, i));
-        bound_set(inout b, in name_text(in a, g.name).as_str(), 0);
+        bound_set(inout b, in name_text(in a, g.name).as_str(), MODE_COPY);
     }
     let simple = name_mode(in key, gn, in b);
-    if simple != 255 {
+    if simple != MODE_NONE {
         return simple;
     }
     if key == "RegionBox" || key == "ChunkSeq" || key == "Slice" || key == "TiledSeq" {
         // Each argument is a generic bounded `copy`.
-        return if key == "RegionBox" { 0 } else { 1 };
+        return if key == "RegionBox" {
+            MODE_COPY
+        } else {
+            MODE_AFFINE
+        };
     }
     let mut args = ChunkSeq::new[u8]();
     for _ in 0..gn {
-        args.push(0);
+        args.push(MODE_COPY);
     }
     let mut seen = seen_new();
     adt_mode(in w, in key, in args, inout seen)
@@ -1918,8 +1965,8 @@ fn head_is(in a: Ast, sym: u32, in lit: Str) -> bool {
     }
     n == t.len()
         || (n > wrapping_add(t.len(), 1)
-            && name_byte(in a, wrapping_add(s, t.len())) == 58
-            && name_byte(in a, wrapping_add(wrapping_add(s, t.len()), 1)) == 58)
+            && name_byte(in a, wrapping_add(s, t.len())) == COLON
+            && name_byte(in a, wrapping_add(wrapping_add(s, t.len()), 1)) == COLON)
 }
 
 // A name that makes the checker elaborate the module before collecting
@@ -2020,14 +2067,14 @@ pub fn declined(in source: Str, in a: Ast) -> bool {
     for i in 0..a.m_items.len() {
         let it = item_node(in a, word32(in a.m_items, i));
         // Traits and conformances.
-        if it.kind == 5 || it.kind == 6 {
+        if it.kind == I_TRAIT || it.kind == I_CONFORMANCE {
             return true;
         }
         // Untyped value enum members (`arrays::untyped_members`).
-        if it.kind == 2 {
+        if it.kind == I_FN {
             let f = fn_node(in a, it.node);
             if head_const(in a, f.name)
-                && (f.result == none() || type_at(in a, f.result).kind == 5)
+                && (f.result == none() || type_at(in a, f.result).kind == T_INFER)
             {
                 return true;
             }
@@ -2036,7 +2083,7 @@ pub fn declined(in source: Str, in a: Ast) -> bool {
     // Function objects and `dyn` types, projections and tensor shapes.
     for t in 0..a.types.len() {
         let n = type_at(in a, wrapping_u32(t));
-        if n.kind == 1
+        if n.kind == T_NAMED
             && (name_is(in a, n.a, "dyn")
                 || name_is(in a, n.a, "$projection")
                 || name_is(in a, n.a, "[]"))
@@ -2090,26 +2137,26 @@ fn head_const(in a: Ast, sym: u32) -> bool {
 // ---------------------------------------------------------------- the stream
 
 fn w_adt_head(inout o: ChunkSeq[u8], in w: Collected, e: Entry, in key: String) {
-    if e.src == 5 {
+    if e.src == SRC_BOX {
         w_n(inout o, 1);
         w_n(inout o, widen_u64(nominal_box(in w)));
         return;
     }
-    if e.src == 0 {
+    if e.src == SRC_BASE {
         w_adt_index(inout o, in w, in w.s.base, e.node, in key);
-    } else if e.src == 1 {
+    } else if e.src == SRC_MODULE {
         w_adt_index(inout o, in w, in w.s.module, e.node, in key);
-    } else if e.src == 2 {
+    } else if e.src == SRC_STRINGS {
         w_adt_index(inout o, in w, in w.s.strings, e.node, in key);
-    } else if e.src == 4 {
+    } else if e.src == SRC_WIDTH {
         w_adt_index(inout o, in w, in w.s.width, e.node, in key);
-    } else if e.src == 6 {
+    } else if e.src == SRC_ATOMICS {
         w_adt_index(inout o, in w, in w.s.atomics, e.node, in key);
-    } else if e.src == 7 {
+    } else if e.src == SRC_FLOATS {
         w_adt_index(inout o, in w, in w.s.floats, e.node, in key);
-    } else if e.src == 8 {
+    } else if e.src == SRC_SECRET {
         w_adt_index(inout o, in w, in w.s.secret, e.node, in key);
-    } else if e.src == REGION_SOURCE {
+    } else if e.src == SRC_REGION {
         w_adt_index(inout o, in w, in w.s.region, e.node, in key);
     } else {
         w_adt_index(inout o, in w, in w.s.option, e.node, in key);
@@ -2118,7 +2165,7 @@ fn w_adt_head(inout o: ChunkSeq[u8], in w: Collected, e: Entry, in key: String) 
 
 fn nominal_box(in w: Collected) -> u8 {
     let mut args = ChunkSeq::new[u8]();
-    args.push(0);
+    args.push(MODE_COPY);
     let mut seen = seen_new();
     box_mode(in w, in args, inout seen)
 }
@@ -2129,23 +2176,23 @@ fn w_adt_index(inout o: ChunkSeq[u8], in w: Collected, in a: Ast, x: u32, in key
 }
 
 fn w_adt_entry(inout o: ChunkSeq[u8], in s: Srcs, e: Entry) {
-    if e.src == 5 {
+    if e.src == SRC_BOX {
         w_box(inout o);
-    } else if e.src == 0 {
+    } else if e.src == SRC_BASE {
         w_adt_in(inout o, in s.base, e.node);
-    } else if e.src == 1 {
+    } else if e.src == SRC_MODULE {
         w_adt_in(inout o, in s.module, e.node);
-    } else if e.src == 2 {
+    } else if e.src == SRC_STRINGS {
         w_adt_in(inout o, in s.strings, e.node);
-    } else if e.src == 4 {
+    } else if e.src == SRC_WIDTH {
         w_adt_in(inout o, in s.width, e.node);
-    } else if e.src == 6 {
+    } else if e.src == SRC_ATOMICS {
         w_adt_in(inout o, in s.atomics, e.node);
-    } else if e.src == 7 {
+    } else if e.src == SRC_FLOATS {
         w_adt_in(inout o, in s.floats, e.node);
-    } else if e.src == 8 {
+    } else if e.src == SRC_SECRET {
         w_adt_in(inout o, in s.secret, e.node);
-    } else if e.src == REGION_SOURCE {
+    } else if e.src == SRC_REGION {
         w_adt_in(inout o, in s.region, e.node);
     } else {
         w_adt_in(inout o, in s.option, e.node);
@@ -2153,21 +2200,21 @@ fn w_adt_entry(inout o: ChunkSeq[u8], in s: Srcs, e: Entry) {
 }
 
 fn effect_head(in s: Srcs, e: Entry) -> EffectDeclNode {
-    if e.src == 0 {
+    if e.src == SRC_BASE {
         effect_decl_node(in s.base, e.node)
-    } else if e.src == 1 {
+    } else if e.src == SRC_MODULE {
         effect_decl_node(in s.module, e.node)
-    } else if e.src == 2 {
+    } else if e.src == SRC_STRINGS {
         effect_decl_node(in s.strings, e.node)
-    } else if e.src == 4 {
+    } else if e.src == SRC_WIDTH {
         effect_decl_node(in s.width, e.node)
-    } else if e.src == 6 {
+    } else if e.src == SRC_ATOMICS {
         effect_decl_node(in s.atomics, e.node)
-    } else if e.src == 7 {
+    } else if e.src == SRC_FLOATS {
         effect_decl_node(in s.floats, e.node)
-    } else if e.src == 8 {
+    } else if e.src == SRC_SECRET {
         effect_decl_node(in s.secret, e.node)
-    } else if e.src == REGION_SOURCE {
+    } else if e.src == SRC_REGION {
         effect_decl_node(in s.region, e.node)
     } else {
         effect_decl_node(in s.option, e.node)
@@ -2176,21 +2223,21 @@ fn effect_head(in s: Srcs, e: Entry) -> EffectDeclNode {
 
 fn effect_generic_count(in s: Srcs, e: Entry) -> u64 {
     let n = effect_head(in s, e);
-    if e.src == 0 {
+    if e.src == SRC_BASE {
         list_len(in s.base, n.generics)
-    } else if e.src == 1 {
+    } else if e.src == SRC_MODULE {
         list_len(in s.module, n.generics)
-    } else if e.src == 2 {
+    } else if e.src == SRC_STRINGS {
         list_len(in s.strings, n.generics)
-    } else if e.src == 4 {
+    } else if e.src == SRC_WIDTH {
         list_len(in s.width, n.generics)
-    } else if e.src == 6 {
+    } else if e.src == SRC_ATOMICS {
         list_len(in s.atomics, n.generics)
-    } else if e.src == 7 {
+    } else if e.src == SRC_FLOATS {
         list_len(in s.floats, n.generics)
-    } else if e.src == 8 {
+    } else if e.src == SRC_SECRET {
         list_len(in s.secret, n.generics)
-    } else if e.src == REGION_SOURCE {
+    } else if e.src == SRC_REGION {
         list_len(in s.region, n.generics)
     } else {
         list_len(in s.option, n.generics)
@@ -2198,21 +2245,21 @@ fn effect_generic_count(in s: Srcs, e: Entry) -> u64 {
 }
 
 fn w_effect_entry(inout o: ChunkSeq[u8], in s: Srcs, e: Entry) {
-    if e.src == 0 {
+    if e.src == SRC_BASE {
         w_effect_in(inout o, in s.base, e.node);
-    } else if e.src == 1 {
+    } else if e.src == SRC_MODULE {
         w_effect_in(inout o, in s.module, e.node);
-    } else if e.src == 2 {
+    } else if e.src == SRC_STRINGS {
         w_effect_in(inout o, in s.strings, e.node);
-    } else if e.src == 4 {
+    } else if e.src == SRC_WIDTH {
         w_effect_in(inout o, in s.width, e.node);
-    } else if e.src == 6 {
+    } else if e.src == SRC_ATOMICS {
         w_effect_in(inout o, in s.atomics, e.node);
-    } else if e.src == 7 {
+    } else if e.src == SRC_FLOATS {
         w_effect_in(inout o, in s.floats, e.node);
-    } else if e.src == 8 {
+    } else if e.src == SRC_SECRET {
         w_effect_in(inout o, in s.secret, e.node);
-    } else if e.src == REGION_SOURCE {
+    } else if e.src == SRC_REGION {
         w_effect_in(inout o, in s.region, e.node);
     } else {
         w_effect_in(inout o, in s.option, e.node);
@@ -2220,21 +2267,21 @@ fn w_effect_entry(inout o: ChunkSeq[u8], in s: Srcs, e: Entry) {
 }
 
 fn w_fn_entry(inout o: ChunkSeq[u8], in s: Srcs, e: Entry, in key: String, active: bool) {
-    if e.src == 0 {
+    if e.src == SRC_BASE {
         w_fn_in(inout o, in s.base, e, in key, active);
-    } else if e.src == 1 {
+    } else if e.src == SRC_MODULE {
         w_fn_in(inout o, in s.module, e, in key, active);
-    } else if e.src == 2 {
+    } else if e.src == SRC_STRINGS {
         w_fn_in(inout o, in s.strings, e, in key, active);
-    } else if e.src == 4 {
+    } else if e.src == SRC_WIDTH {
         w_fn_in(inout o, in s.width, e, in key, active);
-    } else if e.src == 6 {
+    } else if e.src == SRC_ATOMICS {
         w_fn_in(inout o, in s.atomics, e, in key, active);
-    } else if e.src == 7 {
+    } else if e.src == SRC_FLOATS {
         w_fn_in(inout o, in s.floats, e, in key, active);
-    } else if e.src == 8 {
+    } else if e.src == SRC_SECRET {
         w_fn_in(inout o, in s.secret, e, in key, active);
-    } else if e.src == REGION_SOURCE {
+    } else if e.src == SRC_REGION {
         w_fn_in(inout o, in s.region, e, in key, active);
     } else {
         w_fn_in(inout o, in s.option, e, in key, active);

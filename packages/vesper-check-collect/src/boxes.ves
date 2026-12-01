@@ -10,6 +10,12 @@ use @vesper/ast::{
 };
 use @vesper-std/arena::{idx_from_raw};
 use @vesper-std/intern::{symbol_from_id};
+use self::codes::{
+    AP_CTOR, AP_TUPLE, COLON, I_ADT, I_EFFECT, I_FN, I_IMPL, I_TRAIT, NO_MODALITY, PAIR, ST_LET,
+    T_FN, T_NAMED, T_ROW, T_TUPLE, X_ASSIGN, X_BINARY, X_BLOCK, X_BREAK, X_CALL, X_CLOSURE, X_FIELD,
+    X_FOR, X_HANDLE, X_IF, X_INDEX, X_LOOP, X_MATCH, X_NAME, X_RANGE, X_RETURN, X_STRUCT, X_TRY,
+    X_TUPLE, X_UNARY
+};
 
 // The prelude's ADT as the collector dumps it.
 pub fn box_dump() -> Str {
@@ -62,14 +68,14 @@ fn b_effect_decl(in a: Ast, i: u32) -> EffectDeclNode {
 }
 
 fn b_methods(in a: Ast, it: ItemNode) -> u32 {
-    if it.kind == 4 {
+    if it.kind == I_IMPL {
         a.impls
             .get_or(
                 idx_from_raw[ImplNode](it.node),
                 ImplNode { ty: none(), generics: 0, methods: 0 }
             )
             .methods
-    } else if it.kind == 5 {
+    } else if it.kind == I_TRAIT {
         a.traits
             .get_or(
                 idx_from_raw[TraitNode](it.node),
@@ -105,10 +111,15 @@ fn b_methods(in a: Ast, it: ItemNode) -> u32 {
     }
 }
 
-// Whether a type's name is the mode's: `Box` (1), or `Atomic` or
-// `MemoryOrder` (2, `atomics::type_mentions`).
+// What a walk looks for: `Box` (the `fip` prelude), or `Atomic` and
+// `MemoryOrder` (the atomics prelude).
+const FOR_BOX: u8 = 1;
+const FOR_ATOMICS: u8 = 2;
+
+// Whether a type's name is the mode's: `Box` (FOR_BOX), or `Atomic` or
+// `MemoryOrder` (FOR_ATOMICS, `atomics::type_mentions`).
 fn head_is(m: u8, in a: Ast, sym: u32) -> bool {
-    if m == 1 {
+    if m == FOR_BOX {
         is(in a, sym, "Box")
     } else {
         is(in a, sym, "Atomic") || is(in a, sym, "MemoryOrder")
@@ -128,8 +139,8 @@ fn path_head(in a: Ast, sym: u32) -> bool {
         if wrapping_add(i, 1) >= e {
             break;
         }
-        if a.names.text_byte(i) == Option::Some(58)
-            && a.names.text_byte(wrapping_add(i, 1)) == Option::Some(58)
+        if a.names.text_byte(i) == Option::Some(COLON)
+            && a.names.text_byte(wrapping_add(i, 1)) == Option::Some(COLON)
         {
             end = i;
             break;
@@ -189,20 +200,20 @@ fn type_mentions(m: u8, in a: Ast, t: u32) -> bool {
         return false;
     }
     let n = type_at(in a, t);
-    if n.kind == 1 {
+    if n.kind == T_NAMED {
         head_is(m, in a, n.a) || types_mention(m, in a, n.b)
-    } else if n.kind == 2 {
+    } else if n.kind == T_TUPLE {
         types_mention(m, in a, n.a)
-    } else if n.kind == 3 {
-        let pairs = list_len(in a, n.a) / 2;
+    } else if n.kind == T_FN {
+        let pairs = list_len(in a, n.a) / PAIR;
         for i in 0..pairs {
-            if type_mentions(m, in a, list_at(in a, n.a, wrapping_add(wrapping_mul(i, 2), 1))) {
+            if type_mentions(m, in a, list_at(in a, n.a, wrapping_add(wrapping_mul(i, PAIR), 1))) {
                 return true;
             }
         }
-        type_mentions(m, in a, n.b) || (m == 1 && effects_mention(m, in a, n.c))
-    } else if n.kind == 4 {
-        m == 1 && effects_mention(m, in a, n.a)
+        type_mentions(m, in a, n.b) || (m == FOR_BOX && effects_mention(m, in a, n.c))
+    } else if n.kind == T_ROW {
+        m == FOR_BOX && effects_mention(m, in a, n.a)
     } else {
         false
     }
@@ -214,22 +225,26 @@ fn pattern_mentions(m: u8, in a: Ast, p: u32) -> bool {
         return false;
     }
     let n = pat_at(in a, p);
-    if n.kind == 4 {
+    if n.kind == AP_TUPLE {
         for i in 0..list_len(in a, n.a) {
             if pattern_mentions(m, in a, list_at(in a, n.a, i)) {
                 return true;
             }
         }
         false
-    } else if n.kind == 5 {
-        if (m == 1 && (is(in a, n.a, "Box") || is(in a, n.a, "Box::Box")))
-            || (m == 2 && path_head(in a, n.a))
+    } else if n.kind == AP_CTOR {
+        if (m == FOR_BOX && (is(in a, n.a, "Box") || is(in a, n.a, "Box::Box")))
+            || (m == FOR_ATOMICS && path_head(in a, n.a))
         {
             return true;
         }
-        let pairs = list_len(in a, n.b) / 2;
+        let pairs = list_len(in a, n.b) / PAIR;
         for i in 0..pairs {
-            if pattern_mentions(m, in a, list_at(in a, n.b, wrapping_add(wrapping_mul(i, 2), 1))) {
+            if pattern_mentions(
+                m,
+                in a,
+                list_at(in a, n.b, wrapping_add(wrapping_mul(i, PAIR), 1))
+            ) {
                 return true;
             }
         }
@@ -269,7 +284,7 @@ fn clause_uses(m: u8, in a: Ast, c: u32) -> bool {
     let n = a.clauses
         .get_or(idx_from_raw[ClauseNode](c), ClauseNode { name: none(), pats: 0, body: none() });
     for i in 0..list_len(in a, n.pats) {
-        if m == 1 && pattern_mentions(m, in a, list_at(in a, n.pats, i)) {
+        if m == FOR_BOX && pattern_mentions(m, in a, list_at(in a, n.pats, i)) {
             return true;
         }
     }
@@ -292,39 +307,39 @@ fn expr_uses(m: u8, in a: Ast, e: u32) -> bool {
     }
     let x = expr_at(in a, e);
     let k = x.kind;
-    if k == 2 {
-        if m == 2 {
+    if k == X_NAME {
+        if m == FOR_ATOMICS {
             return path_head(in a, x.a);
         }
         is(in a, x.a, "Box") || is(in a, x.a, "Box::new") || is(in a, x.a, "Box::new_in_caller")
-    } else if k == 3 {
+    } else if k == X_TUPLE {
         exprs_use(m, in a, x.a)
-    } else if k == 4 {
-        if (m == 1 && is(in a, x.a, "Box")) || (m == 2 && path_head(in a, x.a)) {
+    } else if k == X_STRUCT {
+        if (m == FOR_BOX && is(in a, x.a, "Box")) || (m == FOR_ATOMICS && path_head(in a, x.a)) {
             return true;
         }
-        let pairs = list_len(in a, x.b) / 2;
+        let pairs = list_len(in a, x.b) / PAIR;
         for i in 0..pairs {
-            if expr_uses(m, in a, list_at(in a, x.b, wrapping_add(wrapping_mul(i, 2), 1))) {
+            if expr_uses(m, in a, list_at(in a, x.b, wrapping_add(wrapping_mul(i, PAIR), 1))) {
                 return true;
             }
         }
         false
-    } else if k == 7 || k == 9 || k == 17 {
+    } else if k == X_FIELD || k == X_TRY || k == X_LOOP {
         expr_uses(m, in a, x.a)
-    } else if k == 10 {
+    } else if k == X_UNARY {
         expr_uses(m, in a, x.b)
-    } else if k == 8 || k == 19 {
+    } else if k == X_INDEX || k == X_RANGE {
         expr_uses(m, in a, x.a) || expr_uses(m, in a, x.b)
-    } else if k == 11 || k == 12 || k == 18 {
+    } else if k == X_BINARY || k == X_ASSIGN || k == X_FOR {
         expr_uses(m, in a, x.b) || expr_uses(m, in a, x.c)
-    } else if k == 5 {
+    } else if k == X_BLOCK {
         for i in 0..list_len(in a, x.a) {
             let s = a.stmts.get_or(
                 idx_from_raw[StmtNode](list_at(in a, x.a, i)),
                 StmtNode { kind: 0, pat: none(), ty: none(), value: none(), mutable: false }
             );
-            if s.kind == 1 {
+            if s.kind == ST_LET {
                 if pattern_mentions(m, in a, s.pat)
                     || type_mentions(m, in a, s.ty)
                     || expr_uses(m, in a, s.value)
@@ -336,7 +351,7 @@ fn expr_uses(m: u8, in a: Ast, e: u32) -> bool {
             }
         }
         expr_uses(m, in a, x.b)
-    } else if k == 6 {
+    } else if k == X_CALL {
         if expr_uses(m, in a, x.a) || types_mention(m, in a, x.b) {
             return true;
         }
@@ -350,26 +365,26 @@ fn expr_uses(m: u8, in a: Ast, e: u32) -> bool {
             }
         }
         false
-    } else if k == 13 {
+    } else if k == X_IF {
         expr_uses(m, in a, x.a) || expr_uses(m, in a, x.b) || expr_uses(m, in a, x.c)
-    } else if k == 14 {
+    } else if k == X_MATCH {
         if expr_uses(m, in a, x.a) {
             return true;
         }
-        let pairs = list_len(in a, x.b) / 2;
+        let pairs = list_len(in a, x.b) / PAIR;
         for i in 0..pairs {
-            let p = list_at(in a, x.b, wrapping_mul(i, 2));
-            let b = list_at(in a, x.b, wrapping_add(wrapping_mul(i, 2), 1));
+            let p = list_at(in a, x.b, wrapping_mul(i, PAIR));
+            let b = list_at(in a, x.b, wrapping_add(wrapping_mul(i, PAIR), 1));
             if pattern_mentions(m, in a, p) || expr_uses(m, in a, b) {
                 return true;
             }
         }
         false
-    } else if k == 15 {
+    } else if k == X_CLOSURE {
         params_mention(m, in a, x.a) || type_mentions(m, in a, x.c) || expr_uses(m, in a, x.e)
-    } else if k == 16 {
+    } else if k == X_HANDLE {
         if x.b != none()
-            && ((m == 1 && pattern_mentions(m, in a, x.b)) || expr_uses(m, in a, x.c))
+            && ((m == FOR_BOX && pattern_mentions(m, in a, x.b)) || expr_uses(m, in a, x.c))
         {
             return true;
         }
@@ -382,7 +397,7 @@ fn expr_uses(m: u8, in a: Ast, e: u32) -> bool {
             }
         }
         false
-    } else if k == 20 || k == 21 {
+    } else if k == X_BREAK || k == X_RETURN {
         expr_uses(m, in a, x.a)
     } else {
         false
@@ -414,7 +429,7 @@ fn needs(m: u8, in a: Ast) -> bool {
             Option::Some(v) => b_item(in a, v),
             Option::None => ItemNode { kind: 0, node: none() },
         };
-        if it.kind == 1 && head_is(m, in a, b_adt(in a, it.node).name) {
+        if it.kind == I_ADT && head_is(m, in a, b_adt(in a, it.node).name) {
             return false;
         }
     }
@@ -423,7 +438,7 @@ fn needs(m: u8, in a: Ast) -> bool {
             Option::Some(v) => b_item(in a, v),
             Option::None => ItemNode { kind: 0, node: none() },
         };
-        let need = if it.kind == 1 {
+        let need = if it.kind == I_ADT {
             let n = b_adt(in a, it.node);
             let mut found = false;
             for j in 0..list_len(in a, n.variants) {
@@ -434,7 +449,12 @@ fn needs(m: u8, in a: Ast) -> bool {
                 for k in 0..list_len(in a, v.fields) {
                     let f = a.fields.get_or(
                         idx_from_raw[FieldNode](list_at(in a, v.fields, k)),
-                        FieldNode { name: none(), ty: none(), modality: 3, temperature: 0 }
+                        FieldNode {
+                            name: none(),
+                            ty: none(),
+                            modality: NO_MODALITY,
+                            temperature: 0
+                        }
                     );
                     if type_mentions(m, in a, f.ty) {
                         found = true;
@@ -442,18 +462,18 @@ fn needs(m: u8, in a: Ast) -> bool {
                 }
             }
             found
-        } else if it.kind == 2 {
-            (m == 1 && b_fn(in a, it.node).fip) || function_uses(m, in a, it.node)
-        } else if it.kind == 4 && m == 2 {
+        } else if it.kind == I_FN {
+            (m == FOR_BOX && b_fn(in a, it.node).fip) || function_uses(m, in a, it.node)
+        } else if it.kind == I_IMPL && m == FOR_ATOMICS {
             let b = a.impls.get_or(
                 idx_from_raw[ImplNode](it.node),
                 ImplNode { ty: none(), generics: 0, methods: 0 }
             );
             type_mentions(m, in a, b.ty) || methods_need(m, in a, b.methods, false)
-        } else if it.kind == 3 {
+        } else if it.kind == I_EFFECT {
             methods_need(m, in a, b_effect_decl(in a, it.node).ops, false)
         } else {
-            methods_need(m, in a, b_methods(in a, it), m == 1)
+            methods_need(m, in a, b_methods(in a, it), m == FOR_BOX)
         };
         if need {
             return true;
@@ -464,10 +484,10 @@ fn needs(m: u8, in a: Ast) -> bool {
 
 // `fip::needs_prelude`.
 pub fn needs_box(in a: Ast) -> bool {
-    needs(1, in a)
+    needs(FOR_BOX, in a)
 }
 
 // `atomics::needs_prelude`.
 pub fn needs_atomics(in a: Ast) -> bool {
-    needs(2, in a)
+    needs(FOR_ATOMICS, in a)
 }

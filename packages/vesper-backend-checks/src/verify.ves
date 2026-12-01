@@ -7,54 +7,35 @@
 use @vesper/check-data::util::{n32};
 use self::consttime::{verify_constant_time};
 use self::detfloat::{DetPolicy, audit};
-use self::input::{Cx, ent_row, fw, iw, pw, wfw, world_fn};
+use self::input::{
+    CALLEE_NAME, CALLEE_WORDS, CAP_BITS, CAP_CT, CAP_DENORM, CAP_DF, CAP_RT, CT_DECLASSIFY,
+    CT_ROW_WORDS, CT_SECRET, CT_TRUSTED, Cx, DF_CAP_ALLOWED, DF_CAP_FMA, DF_CAP_WORDS, F_BOUND,
+    F_CALLEES, F_ID, F_INSTS, F_INST_ERR, F_INST_MSG, F_KEY, F_NINSTS, F_PARAMS, F_SOURCE, F_SRET,
+    F_SRET_MSG, F_SYMBOL, F_VERIFY_ERR, F_VERIFY_MSG, I_HAS_LOC, I_LOC, KV_ROW_WORDS,
+    LAYOUT_AGGREGATE, LAYOUT_ERROR, MODE_EMITTED, PARAM_LAYOUT, PARAM_MSG, PARAM_WORDS, ROW_KEY,
+    RT_EFFECT_WORDS, RT_ROOT_BUDGET, RT_ROOT_HAS_BUDGET, RT_ROOT_WORDS, RW, R_HAS_INST, R_INST,
+    R_MSG_AT, R_MSG_LEN, R_RULE_AT, R_RULE_LEN, V_CT, V_DF, V_RT, V_STACK, WFW, WF_CLOSURE, WF_END,
+    WF_GATE, WF_NAME, WF_OWN, WF_PARAMS, WF_SPECIALIZED, WF_START, ent_row, fw, iw, pw, wfw,
+    world_fn
+};
 use self::realtime::{verify};
 use self::report::{dnote, note};
 use self::stack::{measure_emitted};
-use self::stack_bound::{StackPol, analyze_stack, pol_new};
+use self::stack_bound::{EXTERNAL_SYMBOL, EXTERNAL_WORDS, StackPol, analyze_stack, pol_new};
 use self::util::{
-    contains, dup, filled, find_row, g, has, insert_row, intern_str, put, put_at, putn, puts,
-    set_insert, sorted_slot, spells, st, starts
+    DECIMAL, DIGIT_NINE, DIGIT_ZERO, NONE, PLUS, U32_MAX, contains, dup, filled, find_row, g, has,
+    insert_row, intern_str, put, put_at, putn, puts, set_insert, sorted_slot, spells, st, starts
 };
 
 // The key suffix of a function's outlined cold part (`name::cold#N`).
 const COLD_PART: Str = "::cold#";
-const CAP_CT: u64 = 1;
-const CAP_DENORM: u64 = 8;
-const CAP_DF: u64 = 4;
-const CAP_RT: u64 = 2;
-const FDW: u64 = 13;
-const F_BOUND: u64 = 9;
-const F_CALLEES: u64 = 7;
-const F_ID: u64 = 3;
-const F_INSTS: u64 = 33;
-const F_INST_ERR: u64 = 11;
-const F_INST_MSG: u64 = 12;
-const F_KEY: u64 = 0;
-const F_NINSTS: u64 = 34;
-const F_PARAMS: u64 = 15;
-const F_SOURCE: u64 = 1;
-const F_SRET: u64 = 13;
-const F_SRET_MSG: u64 = 14;
-const F_SYMBOL: u64 = 2;
-const F_VERIFY_ERR: u64 = 17;
-const F_VERIFY_MSG: u64 = 18;
-const I_HAS_LOC: u64 = 23;
-const I_LOC: u64 = 24;
-const RW: u64 = 7;
-const V_CT: u64 = 1;
-const V_DF: u64 = 8;
-const V_RT: u64 = 4;
-const V_STACK: u64 = 2;
-const WF_CLOSURE: u64 = 4;
-const WF_END: u64 = 2;
-const WF_GATE: u64 = 6;
-const WF_NAME: u64 = 0;
-const WF_OWN: u64 = 3;
-const WF_PARAMS: u64 = 7;
-const WF_SPECIALIZED: u64 = 5;
-const WF_START: u64 = 1;
-const NONE: u64 = 18446744073709551615;
+// A func id name, `u0:N` (or `u0:+N`), names_source reads.
+const FUNC_ID_PREFIX: Str = "u0:";
+
+// The policy tables insert_sorted keeps in key order.
+const SORTED_CONST_TIME: u64 = 0;
+const SORTED_RT_ROOTS: u64 = 1;
+const SORTED_RT_EFFECTS: u64 = 2;
 
 // ----- Names -------------------------------------------------------------------
 
@@ -67,13 +48,19 @@ pub fn build_names(inout ctx: Cx) {
     for i in 0..ctx.fn_count {
         let callees_at = fw(in ctx, i, F_CALLEES);
         for k in 0..fw(in ctx, i, wrapping_add(F_CALLEES, 1)) {
-            let id = pw(in ctx, wrapping_add(callees_at, wrapping_mul(k, 2)));
+            let id = pw(in ctx, wrapping_add(callees_at, wrapping_mul(k, CALLEE_WORDS)));
             if g(in ctx.by_id, id) == 0 {
                 put_at(
                     inout ctx.by_id,
                     id,
                     wrapping_add(
-                        pw(in ctx, wrapping_add(callees_at, wrapping_add(wrapping_mul(k, 2), 1))),
+                        pw(
+                            in ctx,
+                            wrapping_add(
+                                callees_at,
+                                wrapping_add(wrapping_mul(k, CALLEE_WORDS), CALLEE_NAME)
+                            )
+                        ),
                         1
                     )
                 );
@@ -106,14 +93,14 @@ fn by_key(in ctx: Cx, key: u64) -> u64 {
 
 // `Names::source`: `u0:N` of a known func id -> its name.
 fn names_source(in ctx: Cx, name: u64) -> u64 {
-    if !starts(in ctx.names, name, "u0:") {
+    if !starts(in ctx.names, name, FUNC_ID_PREFIX) {
         return name;
     }
     let name_id = wrapping_u32(name);
     let len = ctx.names.size(name_id);
-    let mut i: u64 = 3;
-    if i < len && ctx.names.byte(name_id, i) == 43 {
-        i = 4;
+    let mut i: u64 = FUNC_ID_PREFIX.len();
+    if i < len && ctx.names.byte(name_id, i) == PLUS {
+        i = wrapping_add(i, 1);
     }
     if i >= len {
         return name;
@@ -124,11 +111,14 @@ fn names_source(in ctx: Cx, name: u64) -> u64 {
             break;
         }
         let digit = widen_u64(ctx.names.byte(name_id, i));
-        if digit < 48 || digit > 57 {
+        if digit < widen_u64(DIGIT_ZERO) || digit > widen_u64(DIGIT_NINE) {
             return name;
         }
-        func_id = wrapping_add(wrapping_mul(func_id, 10), wrapping_sub(digit, 48));
-        if func_id > 4294967295 {
+        func_id = wrapping_add(
+            wrapping_mul(func_id, DECIMAL),
+            wrapping_sub(digit, widen_u64(DIGIT_ZERO))
+        );
+        if func_id > U32_MAX {
             return name;
         }
         i = wrapping_add(i, 1);
@@ -228,12 +218,12 @@ fn push_raw(inout ctx: Cx, verifier: u64, key: u64) {
             inout ctx,
             verifier,
             function,
-            g(in ctx.raw_findings, wrapping_add(base, 1)) == 1,
-            g(in ctx.raw_findings, wrapping_add(base, 2)),
-            g(in ctx.raw_findings, wrapping_add(base, 3)),
-            g(in ctx.raw_findings, wrapping_add(base, 4)),
-            g(in ctx.raw_findings, wrapping_add(base, 5)),
-            g(in ctx.raw_findings, wrapping_add(base, 6))
+            g(in ctx.raw_findings, wrapping_add(base, R_HAS_INST)) == 1,
+            g(in ctx.raw_findings, wrapping_add(base, R_INST)),
+            g(in ctx.raw_findings, wrapping_add(base, R_RULE_AT)),
+            g(in ctx.raw_findings, wrapping_add(base, R_RULE_LEN)),
+            g(in ctx.raw_findings, wrapping_add(base, R_MSG_AT)),
+            g(in ctx.raw_findings, wrapping_add(base, R_MSG_LEN))
         );
     }
     ctx.raw_findings.truncate(0);
@@ -276,9 +266,9 @@ fn run_const_time(inout ctx: Cx) {
         );
         note(inout ctx, message_at);
     }
-    for e in 0..ctx.policy.const_time.len() / 7 {
-        let base = wrapping_mul(e, 7);
-        let name = g(in ctx.policy.const_time, base);
+    for e in 0..ctx.policy.const_time.len() / CT_ROW_WORDS {
+        let base = wrapping_mul(e, CT_ROW_WORDS);
+        let name = g(in ctx.policy.const_time, wrapping_add(base, ROW_KEY));
         let func = by_key(in ctx, name);
         if func == NONE {
             err_sym(
@@ -295,22 +285,27 @@ fn run_const_time(inout ctx: Cx) {
             return;
         }
         let sret_code = fw(in ctx, func, F_SRET);
-        if sret_code == 2 {
+        if sret_code == LAYOUT_ERROR {
             puts(inout ctx.error_text, in ctx.names, fw(in ctx, func, F_SRET_MSG));
             ctx.failed = true;
             return;
         }
         let mut secret: ChunkSeq[u64] = ChunkSeq::new[u64]();
         let mut pointers: ChunkSeq[u64] = ChunkSeq::new[u64]();
-        let secret_at = g(in ctx.policy.const_time, wrapping_add(base, 1));
-        let secret_count = g(in ctx.policy.const_time, wrapping_add(base, 2));
+        let secret_at = g(in ctx.policy.const_time, wrapping_add(base, CT_SECRET));
+        let secret_count = g(
+            in ctx.policy.const_time,
+            wrapping_add(base, wrapping_add(CT_SECRET, 1))
+        );
         let param_at = fw(in ctx, func, F_PARAMS);
         let param_count = fw(in ctx, func, wrapping_add(F_PARAMS, 1));
         for k in 0..secret_count {
             let want = g(in ctx.policy.list_pool, wrapping_add(secret_at, k));
             let mut index = NONE;
             for q in 0..param_count {
-                if index == NONE && pw(in ctx, wrapping_add(param_at, wrapping_mul(q, 3))) == want {
+                if index == NONE
+                    && pw(in ctx, wrapping_add(param_at, wrapping_mul(q, PARAM_WORDS))) == want
+                {
                     index = q;
                 }
             }
@@ -323,26 +318,33 @@ fn run_const_time(inout ctx: Cx) {
                 ctx.failed = true;
                 return;
             }
-            let code = pw(in ctx, wrapping_add(param_at, wrapping_add(wrapping_mul(index, 3), 1)));
-            if code == 2 {
+            let param_row = wrapping_add(param_at, wrapping_mul(index, PARAM_WORDS));
+            let code = pw(in ctx, wrapping_add(param_row, PARAM_LAYOUT));
+            if code == LAYOUT_ERROR {
                 puts(
                     inout ctx.error_text,
                     in ctx.names,
-                    pw(in ctx, wrapping_add(param_at, wrapping_add(wrapping_mul(index, 3), 2)))
+                    pw(in ctx, wrapping_add(param_row, PARAM_MSG))
                 );
                 ctx.failed = true;
                 return;
             }
-            if code == 1 {
+            if code == LAYOUT_AGGREGATE {
                 pointers.push(wrapping_add(index, sret_code));
             } else {
                 secret.push(wrapping_add(index, sret_code));
             }
         }
-        let declassify_at = g(in ctx.policy.const_time, wrapping_add(base, 3));
-        let declassify_count = g(in ctx.policy.const_time, wrapping_add(base, 4));
-        let trusted_at = g(in ctx.policy.const_time, wrapping_add(base, 5));
-        let trusted_count = g(in ctx.policy.const_time, wrapping_add(base, 6));
+        let declassify_at = g(in ctx.policy.const_time, wrapping_add(base, CT_DECLASSIFY));
+        let declassify_count = g(
+            in ctx.policy.const_time,
+            wrapping_add(base, wrapping_add(CT_DECLASSIFY, 1))
+        );
+        let trusted_at = g(in ctx.policy.const_time, wrapping_add(base, CT_TRUSTED));
+        let trusted_count = g(
+            in ctx.policy.const_time,
+            wrapping_add(base, wrapping_add(CT_TRUSTED, 1))
+        );
         let callees_at = fw(in ctx, func, F_CALLEES);
         let callee_count = fw(in ctx, func, wrapping_add(F_CALLEES, 1));
         for k in 0..wrapping_add(declassify_count, trusted_count) {
@@ -359,7 +361,7 @@ fn run_const_time(inout ctx: Cx) {
             let mut called = false;
             if id != 0 {
                 for q in 0..callee_count {
-                    if pw(in ctx, wrapping_add(callees_at, wrapping_mul(q, 2)))
+                    if pw(in ctx, wrapping_add(callees_at, wrapping_mul(q, CALLEE_WORDS)))
                         == wrapping_sub(id, 1)
                     {
                         called = true;
@@ -412,13 +414,16 @@ fn run_stack(inout ctx: Cx) {
         let source_name = names_source(in ctx, g(in graph.names, i));
         st(inout graph.names, i, source_name);
     }
-    for e in 0..graph.external.len() / 4 {
-        let name_at = wrapping_add(wrapping_mul(e, 4), 1);
+    for e in 0..graph.external.len() / EXTERNAL_WORDS {
+        let name_at = wrapping_add(wrapping_mul(e, EXTERNAL_WORDS), EXTERNAL_SYMBOL);
         let source_name = names_source(in ctx, g(in graph.external, name_at));
         st(inout graph.external, name_at, source_name);
     }
-    for k in 0..ctx.policy.stack_roots.len() / 2 {
-        let root = g(in ctx.policy.stack_roots, wrapping_mul(k, 2));
+    for k in 0..ctx.policy.stack_roots.len() / KV_ROW_WORDS {
+        let root = g(
+            in ctx.policy.stack_roots,
+            wrapping_add(wrapping_mul(k, KV_ROW_WORDS), ROW_KEY)
+        );
         if by_key(in ctx, root) == NONE {
             err_sym(inout ctx, "verifier policy: stack root '", root, "' was not emitted");
             return;
@@ -428,18 +433,18 @@ fn run_stack(inout ctx: Cx) {
     stack_policy.roots.extend(in ctx.policy.stack_roots.as_slice());
     stack_policy.external_bounds.extend(in ctx.policy.stack_ext_bounds.as_slice());
     analyze_stack(in ctx.names, in graph, in stack_policy, inout ctx.report);
-    for k in 0..ctx.report.sf.len() / 7 {
-        let b = wrapping_mul(k, 7);
+    for k in 0..ctx.report.sf.len() / RW {
+        let b = wrapping_mul(k, RW);
         push(
             inout ctx,
             V_STACK,
             g(in ctx.report.sf, b),
-            g(in ctx.report.sf, wrapping_add(b, 1)) == 1,
-            g(in ctx.report.sf, wrapping_add(b, 2)),
-            g(in ctx.report.sf, wrapping_add(b, 3)),
-            g(in ctx.report.sf, wrapping_add(b, 4)),
-            g(in ctx.report.sf, wrapping_add(b, 5)),
-            g(in ctx.report.sf, wrapping_add(b, 6))
+            g(in ctx.report.sf, wrapping_add(b, R_HAS_INST)) == 1,
+            g(in ctx.report.sf, wrapping_add(b, R_INST)),
+            g(in ctx.report.sf, wrapping_add(b, R_RULE_AT)),
+            g(in ctx.report.sf, wrapping_add(b, R_RULE_LEN)),
+            g(in ctx.report.sf, wrapping_add(b, R_MSG_AT)),
+            g(in ctx.report.sf, wrapping_add(b, R_MSG_LEN))
         );
     }
 }
@@ -574,7 +579,7 @@ fn cap_verifier(cap: u64) -> u64 {
 
 pub fn capability_verifiers(in ctx: Cx) -> u64 {
     let mut verifiers: u64 = 0;
-    for i in 0..ctx.world_fns.len() / 9 {
+    for i in 0..ctx.world_fns.len() / WFW {
         let caps = wfw(in ctx, i, WF_OWN) | wfw(in ctx, i, WF_CLOSURE);
         if caps & CAP_CT != 0 {
             verifiers = verifiers | V_CT;
@@ -636,36 +641,37 @@ fn has_key(in ctx: Cx, in rows: ChunkSeq[u64], width: u64, key: u64) -> bool {
 }
 
 fn insert_sorted(inout ctx: Cx, which: u64, in row: ChunkSeq[u64]) {
-    if which == 0 {
-        let at = sorted_slot(in ctx.names, in ctx.policy.const_time, 7, g(in row, 0));
-        insert_row(inout ctx.policy.const_time, 7, at, in row);
-    } else if which == 1 {
-        let at = sorted_slot(in ctx.names, in ctx.policy.rt_roots, 3, g(in row, 0));
-        insert_row(inout ctx.policy.rt_roots, 3, at, in row);
+    let key = g(in row, ROW_KEY);
+    if which == SORTED_CONST_TIME {
+        let at = sorted_slot(in ctx.names, in ctx.policy.const_time, CT_ROW_WORDS, key);
+        insert_row(inout ctx.policy.const_time, CT_ROW_WORDS, at, in row);
+    } else if which == SORTED_RT_ROOTS {
+        let at = sorted_slot(in ctx.names, in ctx.policy.rt_roots, RT_ROOT_WORDS, key);
+        insert_row(inout ctx.policy.rt_roots, RT_ROOT_WORDS, at, in row);
     } else {
-        let at = sorted_slot(in ctx.names, in ctx.policy.rt_effects, 3, g(in row, 0));
-        insert_row(inout ctx.policy.rt_effects, 3, at, in row);
+        let at = sorted_slot(in ctx.names, in ctx.policy.rt_effects, RT_EFFECT_WORDS, key);
+        insert_row(inout ctx.policy.rt_effects, RT_EFFECT_WORDS, at, in row);
     }
 }
 
 // `realtime.roots.entry(key).or_insert(budget)` and
 // `realtime.effects.entry(key).or_insert(["Realtime"])`.
 fn realtime_root(inout ctx: Cx, key: u64, has_budget: u64, budget: u64, realtime_sym: u64) {
-    if !has_key(in ctx, in ctx.policy.rt_roots, 3, key) {
+    if !has_key(in ctx, in ctx.policy.rt_roots, RT_ROOT_WORDS, key) {
         let mut row: ChunkSeq[u64] = ChunkSeq::new[u64]();
         row.push(key);
         row.push(has_budget);
         row.push(budget);
-        insert_sorted(inout ctx, 1, in row);
+        insert_sorted(inout ctx, SORTED_RT_ROOTS, in row);
     }
-    if !has_key(in ctx, in ctx.policy.rt_effects, 3, key) {
+    if !has_key(in ctx, in ctx.policy.rt_effects, RT_EFFECT_WORDS, key) {
         let at = ctx.policy.list_pool.len();
         ctx.policy.list_pool.push(realtime_sym);
         let mut row: ChunkSeq[u64] = ChunkSeq::new[u64]();
         row.push(key);
         row.push(at);
         row.push(1);
-        insert_sorted(inout ctx, 2, in row);
+        insert_sorted(inout ctx, SORTED_RT_EFFECTS, in row);
     }
 }
 
@@ -685,9 +691,9 @@ fn verifier_name(inout r#out: ChunkSeq[u8], verifier: u64) {
 pub fn derive_policy(inout ctx: Cx, explicit_all: bool) {
     let explicit = explicit_all && !ctx.policy.df_has_functions;
     let mut emitted: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    for e in 0..ctx.cap_const_time.len() / 7 {
-        let base = wrapping_mul(e, 7);
-        let function = g(in ctx.cap_const_time, base);
+    for e in 0..ctx.cap_const_time.len() / CT_ROW_WORDS {
+        let base = wrapping_mul(e, CT_ROW_WORDS);
+        let function = g(in ctx.cap_const_time, wrapping_add(base, ROW_KEY));
         let world_row = world_fn(in ctx, function);
         if world_row == NONE {
             err_sym(inout ctx, "capability policy names unknown function '", function, "'");
@@ -702,8 +708,11 @@ pub fn derive_policy(inout ctx: Cx, explicit_all: bool) {
             continue;
         }
         let mut secret: ChunkSeq[u64] = ChunkSeq::new[u64]();
-        let cap_secret_at = g(in ctx.cap_const_time, wrapping_add(base, 1));
-        let cap_secret_count = g(in ctx.cap_const_time, wrapping_add(base, 2));
+        let cap_secret_at = g(in ctx.cap_const_time, wrapping_add(base, CT_SECRET));
+        let cap_secret_count = g(
+            in ctx.cap_const_time,
+            wrapping_add(base, wrapping_add(CT_SECRET, 1))
+        );
         let world_param_at = wfw(in ctx, world_row, WF_PARAMS);
         let world_param_count = wfw(in ctx, world_row, wrapping_add(WF_PARAMS, 1));
         for k in 0..cap_secret_count {
@@ -721,19 +730,23 @@ pub fn derive_policy(inout ctx: Cx, explicit_all: bool) {
         for q in 0..emitted.len() {
             let func = g(in emitted, q);
             let key = fw(in ctx, func, F_KEY);
-            if has_key(in ctx, in ctx.policy.const_time, 7, key)
-                || (key != function && has_key(in ctx, in ctx.policy.const_time, 7, function))
+            if has_key(in ctx, in ctx.policy.const_time, CT_ROW_WORDS, key)
+                || (key != function
+                    && has_key(in ctx, in ctx.policy.const_time, CT_ROW_WORDS, function))
             {
                 continue;
             }
             let mut declassify: ChunkSeq[u64] = ChunkSeq::new[u64]();
             let mut trusted: ChunkSeq[u64] = ChunkSeq::new[u64]();
-            let cap_declassify_at = g(in ctx.cap_const_time, wrapping_add(base, 3));
-            for k in 0..g(in ctx.cap_const_time, wrapping_add(base, 4)) {
+            let cap_declassify_at = g(in ctx.cap_const_time, wrapping_add(base, CT_DECLASSIFY));
+            for k in 0..g(
+                in ctx.cap_const_time,
+                wrapping_add(base, wrapping_add(CT_DECLASSIFY, 1))
+            ) {
                 declassify.push(pw(in ctx, wrapping_add(cap_declassify_at, k)));
             }
-            let cap_trusted_at = g(in ctx.cap_const_time, wrapping_add(base, 5));
-            for k in 0..g(in ctx.cap_const_time, wrapping_add(base, 6)) {
+            let cap_trusted_at = g(in ctx.cap_const_time, wrapping_add(base, CT_TRUSTED));
+            for k in 0..g(in ctx.cap_const_time, wrapping_add(base, wrapping_add(CT_TRUSTED, 1))) {
                 trusted.push(pw(in ctx, wrapping_add(cap_trusted_at, k)));
             }
             let bound_at = fw(in ctx, func, F_BOUND);
@@ -760,13 +773,13 @@ pub fn derive_policy(inout ctx: Cx, explicit_all: bool) {
             row.push(declassify_count);
             row.push(trusted_at);
             row.push(trusted_count);
-            insert_sorted(inout ctx, 0, in row);
+            insert_sorted(inout ctx, SORTED_CONST_TIME, in row);
         }
     }
     let realtime_sym = intern_str(inout ctx.names, "Realtime");
-    for e in 0..ctx.cap_realtime.len() / 3 {
-        let base = wrapping_mul(e, 3);
-        let function = g(in ctx.cap_realtime, base);
+    for e in 0..ctx.cap_realtime.len() / RT_ROOT_WORDS {
+        let base = wrapping_mul(e, RT_ROOT_WORDS);
+        let function = g(in ctx.cap_realtime, wrapping_add(base, ROW_KEY));
         instances(in ctx, function, inout emitted);
         if emitted.len() == 0 {
             let message_at = ctx.report.text.len();
@@ -780,8 +793,8 @@ pub fn derive_policy(inout ctx: Cx, explicit_all: bool) {
             realtime_root(
                 inout ctx,
                 key,
-                g(in ctx.cap_realtime, wrapping_add(base, 1)),
-                g(in ctx.cap_realtime, wrapping_add(base, 2)),
+                g(in ctx.cap_realtime, wrapping_add(base, RT_ROOT_HAS_BUDGET)),
+                g(in ctx.cap_realtime, wrapping_add(base, RT_ROOT_BUDGET)),
                 realtime_sym
             );
         }
@@ -790,9 +803,9 @@ pub fn derive_policy(inout ctx: Cx, explicit_all: bool) {
         ctx.policy.rt_reject_unbounded = true;
     }
     let mut det_functions: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    for e in 0..ctx.cap_det_float.len() / 4 {
-        let base = wrapping_mul(e, 4);
-        let function = g(in ctx.cap_det_float, base);
+    for e in 0..ctx.cap_det_float.len() / DF_CAP_WORDS {
+        let base = wrapping_mul(e, DF_CAP_WORDS);
+        let function = g(in ctx.cap_det_float, wrapping_add(base, ROW_KEY));
         instances(in ctx, function, inout emitted);
         if emitted.len() == 0 {
             let message_at = ctx.report.text.len();
@@ -805,8 +818,8 @@ pub fn derive_policy(inout ctx: Cx, explicit_all: bool) {
             det_functions.push(fw(in ctx, g(in emitted, q), F_KEY));
         }
         let mut allowed: ChunkSeq[u64] = ChunkSeq::new[u64]();
-        let cap_allowed_at = g(in ctx.cap_det_float, wrapping_add(base, 1));
-        for k in 0..g(in ctx.cap_det_float, wrapping_add(base, 2)) {
+        let cap_allowed_at = g(in ctx.cap_det_float, wrapping_add(base, DF_CAP_ALLOWED));
+        for k in 0..g(in ctx.cap_det_float, wrapping_add(base, wrapping_add(DF_CAP_ALLOWED, 1))) {
             allowed.push(pw(in ctx, wrapping_add(cap_allowed_at, k)));
         }
         let (allowed_at, allowed_count) = keep_emitted(inout ctx, in allowed);
@@ -816,16 +829,16 @@ pub fn derive_policy(inout ctx: Cx, explicit_all: bool) {
                 ctx.policy.df_allowed_calls.push(callee);
             }
         }
-        if g(in ctx.cap_det_float, wrapping_add(base, 3)) == 1 {
+        if g(in ctx.cap_det_float, wrapping_add(base, DF_CAP_FMA)) == 1 {
             ctx.policy.df_allow_fma = true;
         }
     }
     // Capability closures.
-    for world_index in 0..ctx.world_fns.len() / 9 {
+    for world_index in 0..ctx.world_fns.len() / WFW {
         let name = wfw(in ctx, world_index, WF_NAME);
         let own = wfw(in ctx, world_index, WF_OWN);
         let closure = wfw(in ctx, world_index, WF_CLOSURE);
-        for cap_bit in 0..4 {
+        for cap_bit in 0..CAP_BITS {
             let cap = wrapping_shl_u64(1, cap_bit);
             if closure & cap != 0 && cap != CAP_DENORM && own & cap == 0 {
                 instances(in ctx, name, inout emitted);
@@ -901,7 +914,7 @@ pub fn derive_policy(inout ctx: Cx, explicit_all: bool) {
 // `ctx.failed` is set with `ctx.error_text`.
 pub fn run(inout ctx: Cx) {
     build_names(inout ctx);
-    if ctx.mode == 0 {
+    if ctx.mode == MODE_EMITTED {
         verify_emitted(inout ctx, ctx.requested);
         return;
     }
