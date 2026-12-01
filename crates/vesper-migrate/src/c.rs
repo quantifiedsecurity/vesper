@@ -2083,11 +2083,23 @@ pub fn analyze_header(
     };
     let mut fn_names = BTreeSet::new();
     for ext in parsed.unit.0.iter().skip(PRELUDE.len()) {
+        let is_decl = matches!(&ext.node, ExternalDeclaration::Declaration(_));
+        let is_fn_def = matches!(&ext.node, ExternalDeclaration::FunctionDefinition(_));
+        #[cfg(feature = "vesper-port")]
+        let ext_kind = crate::binding::migrate_c_ext_decl_kind(is_decl, is_fn_def);
+        #[cfg(not(feature = "vesper-port"))]
+        let ext_kind = if is_decl {
+            1u8
+        } else if is_fn_def {
+            2
+        } else {
+            0
+        };
         let (specifiers, declarators): (
             &[lang_c::span::Node<DeclarationSpecifier>],
             Vec<&Declarator>,
-        ) = match &ext.node {
-            ExternalDeclaration::Declaration(d) => (
+        ) = match (ext_kind, &ext.node) {
+            (1, ExternalDeclaration::Declaration(d)) => (
                 &d.node.specifiers,
                 d.node
                     .declarators
@@ -2095,10 +2107,10 @@ pub fn analyze_header(
                     .map(|i| &i.node.declarator.node)
                     .collect(),
             ),
-            ExternalDeclaration::FunctionDefinition(f) => {
+            (2, ExternalDeclaration::FunctionDefinition(f)) => {
                 (&f.node.specifiers, vec![&f.node.declarator.node])
             }
-            ExternalDeclaration::StaticAssert(_) => continue,
+            _ => continue,
         };
         let mut storage = None;
         let mut is_const = false;

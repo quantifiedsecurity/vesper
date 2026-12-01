@@ -31,6 +31,7 @@ unsafe extern "C" {
     fn vesper_migrate_migrate_c_eval_int_radix(is_unsigned: i64, size_is_int: i64, is_imaginary: i64, base_kind: i64) -> i64;
     fn vesper_migrate_migrate_c_eval_unary(is_minus: i64, v: i64, out_val: *mut u64) -> i64;
     fn vesper_migrate_migrate_c_eval_unary_op(is_minus: i64, is_plus: i64) -> i64;
+    fn vesper_migrate_migrate_c_ext_decl_kind(is_decl: i64, is_fn_def: i64) -> i64;
     fn vesper_migrate_migrate_c_fn_proto_check(is_variadic: i64, param_count: i64, param_limit: i64, void_list: i64) -> i64;
     fn vesper_migrate_migrate_c_int_specifiers(tags: *mut u64) -> i64;
     fn vesper_migrate_migrate_c_nonnull_attr_step(current_kind: i64, empty_args: i64) -> i64;
@@ -297,6 +298,15 @@ pub fn migrate_c_eval_unary_op(is_minus: bool, is_plus: bool) -> u8 {
     // pointer is a live, writable buffer of the size the ABI requires, and
     // every handle passed is owned or borrowed as its mode requires.
     let raw = unsafe { vesper_migrate_migrate_c_eval_unary_op(is_minus as i64, is_plus as i64) };
+    raw as u8
+}
+
+/// Calls `migrate_c_ext_decl_kind` of the Vesper library `migrate` (`vesper_migrate_migrate_c_ext_decl_kind`).
+pub fn migrate_c_ext_decl_kind(is_decl: bool, is_fn_def: bool) -> u8 {
+    // SAFETY: `vesper_migrate_migrate_c_ext_decl_kind` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_migrate_migrate_c_ext_decl_kind(is_decl as i64, is_fn_def as i64) };
     raw as u8
 }
 
