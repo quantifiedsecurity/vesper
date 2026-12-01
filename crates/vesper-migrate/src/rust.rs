@@ -408,7 +408,15 @@ fn load_dir(dir: &Path, limits: Limits) -> Result<Crate, MigrateError> {
             ));
         }
         let source = fs::read_to_string(&file).map_err(|e| io(&file, e))?;
-        total = total.saturating_add(source.len());
+        #[cfg(feature = "vesper-port")]
+        {
+            total = crate::binding::migrate_saturating_add_u64(total as u64, source.len() as u64)
+                as usize;
+        }
+        #[cfg(not(feature = "vesper-port"))]
+        {
+            total = total.saturating_add(source.len());
+        }
         if crate::exceeds_budget(total as u64, limits.total_bytes as u64) {
             return Err(MigrateError::new(
                 ErrorKind::Limit,
