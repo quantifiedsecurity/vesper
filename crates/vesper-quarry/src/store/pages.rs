@@ -583,19 +583,22 @@ pub(crate) fn route(b: &[u8], key: Key) -> usize {
 pub(crate) fn internal_build(b: &mut [u8], id: u64, lvl: u8, children: &[u64], keys: &[Key]) {
     debug_assert_eq!(children.len(), keys.len() + 1);
     const KEY_WORDS: usize = 2;
-    let mut key_words = [0u64; INTERNAL_CAP * KEY_WORDS];
+    const STACK_KEYS: usize = 32;
+    let needed = keys.len() * KEY_WORDS;
+    let mut stack_words = [0u64; STACK_KEYS * KEY_WORDS];
+    let mut heap_words = Vec::new();
+    let key_words: &mut [u64] = if keys.len() <= STACK_KEYS {
+        &mut stack_words[..needed]
+    } else {
+        heap_words.resize(needed, 0);
+        &mut heap_words
+    };
     for (i, &k) in keys.iter().enumerate() {
         let base = i * KEY_WORDS;
         key_words[base] = k.rowid;
         key_words[base + 1] = k.inv_ts;
     }
-    crate::port::binding::internal_build(
-        b,
-        id,
-        u64::from(lvl),
-        children,
-        &key_words[..keys.len() * KEY_WORDS],
-    );
+    crate::port::binding::internal_build(b, id, u64::from(lvl), children, key_words);
 }
 /// Replaces separator `i` (the caller keeps the key order).
 pub(crate) fn internal_set_key(b: &mut [u8], i: usize, key: Key) {
