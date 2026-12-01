@@ -278,7 +278,11 @@ fn stage2_builds_the_rust_free_vesper() {
     let wasmtime = stage2::wasmtime();
     // The fixtures sit two levels below the crate.
     let package = std::fs::canonicalize(fixtures().join("../..").join(CLI_PACKAGE)).unwrap();
-    let scratch = std::env::temp_dir().join(format!("vesper-stage2-cli-{}", std::process::id()));
+    let scratch_dir = tempfile::Builder::new()
+        .prefix("vesper-stage2-cli-")
+        .tempdir()
+        .unwrap();
+    let scratch = scratch_dir.path();
     let object = scratch.join("vesper.o");
     let built = stage2::build_executable(&stage2::ExeRequest {
         builder: &builder,
@@ -295,14 +299,12 @@ fn stage2_builds_the_rust_free_vesper() {
     let built = match built {
         Ok(built) => built,
         Err(e) if e.contains(WASM_TRAP) => {
-            let _ = std::fs::remove_dir_all(&scratch);
             eprintln!("the Rust-free vesper: the exe builder's front end traps (#2931)");
             return;
         }
         Err(e) => panic!("{e}"),
     };
     if built.object != 0 {
-        let _ = std::fs::remove_dir_all(&scratch);
         // The Rust-free vesper reads and writes files through @vesper-std/fs's
         // `.vsys` operations, which the exe builder declines until it links
         // their host library (#2918): until then that decline is the meter's
@@ -329,7 +331,7 @@ fn stage2_builds_the_rust_free_vesper() {
         return;
     }
     let exe = scratch.join("vesper");
-    link(&object, &built.link, &scratch, &exe).unwrap();
+    link(&object, &built.link, scratch, &exe).unwrap();
     for args in CLI_ANSWERS {
         let ours = run(Command::new(&exe).args(*args)).unwrap();
         let theirs = run(Command::new(&compiler).args(*args)).unwrap();
@@ -342,7 +344,6 @@ fn stage2_builds_the_rust_free_vesper() {
     let later = run(Command::new(&exe).arg(NOT_YET_COMMAND)).unwrap();
     assert_eq!(later.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&later.stderr).contains(NOT_YET));
-    let _ = std::fs::remove_dir_all(&scratch);
 }
 
 /// The Rust-free `vesper` built for wasm32-wasip2 (`//:vesper-cli.wasm`,
