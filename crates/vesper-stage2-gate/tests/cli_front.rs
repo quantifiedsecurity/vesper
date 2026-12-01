@@ -11,6 +11,9 @@
 //! equal the shipped compiler's byte for byte: exit status, stdout and
 //! stderr.
 //!
+//! Cargo's scheduled bootstrap job supplies [`DEFAULT_COMPILER_ENV`] as
+//! the reference compiler when [`REFERENCE_ENV`] is absent.
+//!
 //! The cases are every single-file `.ves` source under the corpus roots
 //! (outside a package), as `check`, `check --json`, `emit --emit cst` and
 //! `emit --emit interface` (with and without `--package`),
@@ -119,6 +122,8 @@ const OPTIMIZE_EQUAL_COST_TIES: &[&str] = &[
 const INTERFACE_PACKAGE: &str = "@demo/corpus";
 /// Differing answers printed in full before the rest are only counted.
 const MAX_SHOWN: usize = 8;
+/// The reference compiler already built by the scheduled bootstrap job.
+const DEFAULT_COMPILER_ENV: &str = "VESPER_DEFAULT_COMPILER";
 
 /// The arguments of each case over one source path.
 fn commands(path: &str) -> Vec<Vec<String>> {
@@ -313,9 +318,17 @@ fn distinguishes_refusals_from_source_diagnostics() {
 #[test]
 fn cli_front_answers_as_the_shipped_compiler() {
     with_large_stack(|| {
-        let Some(exe) = std::env::var_os(REFERENCE_ENV).map(PathBuf::from) else {
-            assert!(!bazel(), "{REFERENCE_ENV} must be set under Bazel");
-            eprintln!("skipped: set {REFERENCE_ENV} to the shipped vesper");
+        let Some(exe) = std::env::var_os(REFERENCE_ENV)
+            .or_else(|| std::env::var_os(DEFAULT_COMPILER_ENV))
+            .map(PathBuf::from)
+        else {
+            assert!(
+                !bazel(),
+                "set {REFERENCE_ENV} or {DEFAULT_COMPILER_ENV} under Bazel"
+            );
+            eprintln!(
+                "skipped: set {REFERENCE_ENV} or {DEFAULT_COMPILER_ENV} to the shipped vesper"
+            );
             return;
         };
         let exe = std::path::absolute(&exe).unwrap();
