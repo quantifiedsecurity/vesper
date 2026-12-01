@@ -157,6 +157,91 @@ pub fn page_crc32c(in b: Slice[u8]) -> u64 {
     (crc ^ MASK_32) & MASK_32
 }
 
+const BYTE_BITS: u64 = 8;
+const BYTE_MASK: u64 = 255;
+const SLICE_BYTES: u64 = 8;
+const TABLE_ENTRIES: u64 = 256;
+const CRC_END_OFF: u64 = 20;
+const CRC_ZERO_BYTES: u64 = 4;
+const SHIFT_16: u64 = 16;
+const SHIFT_24: u64 = 24;
+const SHIFT_32: u64 = 32;
+const SLICE_0: u64 = 0;
+const SLICE_1: u64 = 1;
+const SLICE_2: u64 = 2;
+const SLICE_3: u64 = 3;
+const SLICE_4: u64 = 4;
+const SLICE_5: u64 = 5;
+const SLICE_6: u64 = 6;
+const SLICE_7: u64 = 7;
+
+fn table_word(in table: Slice[u32], idx: u64) -> u64 {
+    match table.try_get(idx) {
+        Option::Some(v) => widen_u64(v),
+        Option::None => 0,
+    }
+}
+
+fn slice_word(in table: Slice[u32], k: u64, idx: u64) -> u64 {
+    table_word(in table, wrapping_add(wrapping_mul(k, TABLE_ENTRIES), idx))
+}
+
+fn crc_step_table(crc_in: u64, byte: u64, in table: Slice[u32]) -> u64 {
+    (crc_in >> BYTE_BITS) ^ table_word(in table, (crc_in ^ byte) & BYTE_MASK)
+}
+
+fn rd_u64(in b: Slice[u8], off: u64) -> u64 {
+    match b.try_read_u64_le(off) {
+        Option::Some(v) => v,
+        Option::None => 0,
+    }
+}
+
+fn crc32c_slice_update(
+    crc_in: u64,
+    in b: Slice[u8],
+    start: u64,
+    end: u64,
+    in table: Slice[u32]
+) -> u64 {
+    let mut crc = crc_in & MASK_32;
+    let mut at: u64 = start;
+    loop {
+        if wrapping_add(at, SLICE_BYTES) > end {
+            break;
+        }
+        let w = rd_u64(in b, at);
+        let lo = (crc ^ w) & MASK_32;
+        let hi = w >> SHIFT_32;
+        crc = slice_word(in table, SLICE_7, lo & BYTE_MASK)
+            ^ slice_word(in table, SLICE_6, (lo >> BYTE_BITS) & BYTE_MASK)
+            ^ slice_word(in table, SLICE_5, (lo >> SHIFT_16) & BYTE_MASK)
+            ^ slice_word(in table, SLICE_4, lo >> SHIFT_24)
+            ^ slice_word(in table, SLICE_3, hi & BYTE_MASK)
+            ^ slice_word(in table, SLICE_2, (hi >> BYTE_BITS) & BYTE_MASK)
+            ^ slice_word(in table, SLICE_1, (hi >> SHIFT_16) & BYTE_MASK)
+            ^ slice_word(in table, SLICE_0, hi >> SHIFT_24);
+        at = wrapping_add(at, SLICE_BYTES);
+    }
+    for i in at..end {
+        crc = crc_step_table(crc, get_u8(in b, i), in table);
+    }
+    crc
+}
+
+pub fn crc32c_bytes(in b: Slice[u8], in table: Slice[u32]) -> u64 {
+    (crc32c_slice_update(MASK_32, in b, 0, b.len(), in table) ^ MASK_32) & MASK_32
+}
+
+pub fn page_crc32c_table(in b: Slice[u8], in table: Slice[u32]) -> u64 {
+    let mut crc = crc32c_slice_update(MASK_32, in b, 0, CRC_OFF, in table);
+    for _z in 0..CRC_ZERO_BYTES {
+        crc = crc_step_table(crc, 0, in table);
+    }
+    crc = crc32c_slice_update(crc, in b, CRC_END_OFF, PAGE_SIZE, in table);
+    (crc ^ MASK_32) & MASK_32
+}
+
 pub fn refresh_crc(inout b: Slice[u8]) {
     let sum = page_crc32c(in b);
     wr_u32(inout b, CRC_OFF, sum);

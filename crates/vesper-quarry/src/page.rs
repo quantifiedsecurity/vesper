@@ -129,6 +129,7 @@ const CRC_RANGE: Range<usize> = HDR_CHECKSUM..HDR_CHECKSUM + size_of::<u32>();
 /// Castagnoli polynomial, bit-reflected.
 const CRC32C_POLY_REFLECTED: u32 = 0x82f6_3b78;
 /// Initial and final XOR of CRC32C: all ones.
+#[cfg(test)]
 pub(crate) const CRC32C_XOR: u32 = !0;
 /// Entries of a byte-indexed CRC table: one per byte value.
 const CRC_TABLE_LEN: usize = 1 << u8::BITS;
@@ -187,12 +188,11 @@ pub fn page_crc32c(bytes: &[u8]) -> Result<u32, PageError> {
     if bytes.len() != PAGE_SIZE {
         return Err(PageError::Size);
     }
-    let mut crc = crc32c_update(CRC32C_XOR, &bytes[..CRC_RANGE.start]);
-    crc = crc32c_update(crc, &[0; size_of::<u32>()]);
-    Ok(CRC32C_XOR ^ crc32c_update(crc, &bytes[CRC_RANGE.end..]))
+    Ok(crate::port::binding::page_crc32c(bytes, &CRC_TABLES) as u32)
 }
 
 /// Table-driven CRC32C state update; callers apply the initial and final XOR.
+#[cfg(test)]
 pub(crate) fn crc32c_update(mut crc: u32, bytes: &[u8]) -> u32 {
     for &byte in bytes {
         crc = (crc >> u8::BITS) ^ CRC_TABLE[((crc ^ u32::from(byte)) & BYTE_MASK) as usize];
@@ -202,7 +202,7 @@ pub(crate) fn crc32c_update(mut crc: u32, bytes: &[u8]) -> u32 {
 
 /// Castagnoli CRC32C of a whole byte string (used by WAL frames and headers).
 pub fn crc32c(bytes: &[u8]) -> u32 {
-    CRC32C_XOR ^ crc32c_update(CRC32C_XOR, bytes)
+    crate::port::binding::page_crc32c_bytes(bytes, &CRC_TABLES) as u32
 }
 
 /// Validated page bytes. Mutations never expose raw mutable bytes.
@@ -410,6 +410,128 @@ mod tests {
         ratios.sort_by(|a, b| a.partial_cmp(b).unwrap());
         println!(
             "page::slot_range port/rust median {:.3}x [{:.3}, {:.3}]",
+            ratios[EPOCHS / 2],
+            ratios[0],
+            ratios[EPOCHS - 1]
+        );
+    }
+
+    fn page_crc32c_reference(bytes: &[u8]) -> Result<u32, PageError> {
+        if bytes.len() != PAGE_SIZE {
+            return Err(PageError::Size);
+        }
+        let mut crc = crc32c_update(CRC32C_XOR, &bytes[..CRC_RANGE.start]);
+        crc = crc32c_update(crc, &[0; size_of::<u32>()]);
+        Ok(CRC32C_XOR ^ crc32c_update(crc, &bytes[CRC_RANGE.end..]))
+    }
+
+    fn crc32c_reference(bytes: &[u8]) -> u32 {
+        CRC32C_XOR ^ crc32c_update(CRC32C_XOR, bytes)
+    }
+
+    #[test]
+    fn vesper_page_crc32c_matches_reference() {
+        let mut seed = 0x000c_3c32_c001_u64;
+        let mut next = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            seed
+        };
+        let mut page = [0u8; PAGE_SIZE];
+        for case in 0..32 {
+            for b in &mut page {
+                *b = (next() >> 56) as u8;
+            }
+            assert_eq!(
+                page_crc32c(&page),
+                page_crc32c_reference(&page),
+                "page case {case}"
+            );
+        }
+        assert_eq!(
+            page_crc32c(&page[..PAGE_SIZE - 1]),
+            page_crc32c_reference(&page[..PAGE_SIZE - 1])
+        );
+    }
+
+    #[test]
+    fn vesper_crc32c_matches_reference() {
+        let mut seed = 0x000c_3c32_c002_u64;
+        let mut next = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            seed
+        };
+        for len in [0usize, 1, 3, 7, 8, 9, 15, 16, 31, 64, 127, 513, 4096] {
+            let mut buf = vec![0u8; len];
+            for b in &mut buf {
+                *b = (next() >> 56) as u8;
+            }
+            assert_eq!(crc32c(&buf), crc32c_reference(&buf), "len {len}");
+        }
+    }
+
+    #[test]
+    #[ignore = "ABBA benchmark"]
+    fn abba_page_crc32c() {
+        const ITERS: usize = 2000;
+        const EPOCHS: usize = 15;
+        let mut page = [0u8; PAGE_SIZE];
+        for (i, b) in page.iter_mut().enumerate() {
+            *b = (i.wrapping_mul(131)) as u8;
+        }
+        let time = |f: &dyn Fn()| {
+            let t = std::time::Instant::now();
+            for _ in 0..ITERS {
+                f();
+            }
+            t.elapsed().as_secs_f64()
+        };
+        let port = || {
+            let _ = std::hint::black_box(page_crc32c(std::hint::black_box(&page)));
+        };
+        let rust = || {
+            let _ = std::hint::black_box(page_crc32c_reference(std::hint::black_box(&page)));
+        };
+        let mut ratios = Vec::new();
+        for _ in 0..EPOCHS {
+            let (a1, b1, b2, a2) = (time(&port), time(&rust), time(&rust), time(&port));
+            ratios.push((a1 + a2) / (b1 + b2));
+        }
+        ratios.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        println!(
+            "page::page_crc32c port/rust median {:.3}x [{:.3}, {:.3}]",
+            ratios[EPOCHS / 2],
+            ratios[0],
+            ratios[EPOCHS - 1]
+        );
+    }
+
+    #[test]
+    #[ignore = "ABBA benchmark"]
+    fn abba_crc32c() {
+        const ITERS: usize = 5000;
+        const EPOCHS: usize = 15;
+        let buf: Vec<u8> = (0..1024).map(|i| (i * 37) as u8).collect();
+        let time = |f: &dyn Fn()| {
+            let t = std::time::Instant::now();
+            for _ in 0..ITERS {
+                f();
+            }
+            t.elapsed().as_secs_f64()
+        };
+        let port = || {
+            let _ = std::hint::black_box(crc32c(std::hint::black_box(&buf)));
+        };
+        let rust = || {
+            let _ = std::hint::black_box(crc32c_reference(std::hint::black_box(&buf)));
+        };
+        let mut ratios = Vec::new();
+        for _ in 0..EPOCHS {
+            let (a1, b1, b2, a2) = (time(&port), time(&rust), time(&rust), time(&port));
+            ratios.push((a1 + a2) / (b1 + b2));
+        }
+        ratios.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        println!(
+            "page::crc32c port/rust median {:.3}x [{:.3}, {:.3}]",
             ratios[EPOCHS / 2],
             ratios[0],
             ratios[EPOCHS - 1]
