@@ -99,6 +99,7 @@ unsafe extern "C" {
     fn vesper_migrate_migrate_rust_generic_arg_kind(arg_kind: i64) -> i64;
     fn vesper_migrate_migrate_rust_impl_method_check(is_conditional: i64, receiver_refused: i64, generic_impl: i64) -> i64;
     fn vesper_migrate_migrate_rust_impl_target_ok(has_methods: i64, is_struct: i64, is_enum: i64) -> i64;
+    fn vesper_migrate_migrate_rust_is_c_abi(has_abi: i64, has_name: i64, name: *mut u64) -> i64;
     fn vesper_migrate_migrate_rust_is_cfg_attr(ident: *mut u64) -> i64;
     fn vesper_migrate_migrate_rust_is_copy_enum(is_named: i64, has_ok_carrier: i64) -> i64;
     fn vesper_migrate_migrate_rust_is_no_mangle_attr(path_ident: *mut u64, inner_tokens: *mut u64, has_inner_list: i64) -> i64;
@@ -918,6 +919,15 @@ pub fn migrate_rust_impl_target_ok(has_methods: bool, is_struct: bool, is_enum: 
     // pointer is a live, writable buffer of the size the ABI requires, and
     // every handle passed is owned or borrowed as its mode requires.
     let raw = unsafe { vesper_migrate_migrate_rust_impl_target_ok(has_methods as i64, is_struct as i64, is_enum as i64) };
+    raw != 0
+}
+
+/// Calls `migrate_rust_is_c_abi` of the Vesper library `migrate` (`vesper_migrate_migrate_rust_is_c_abi`).
+pub fn migrate_rust_is_c_abi(has_abi: bool, has_name: bool, name: &[u8]) -> bool {
+    // SAFETY: `vesper_migrate_migrate_rust_is_c_abi` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(name, |view_name| unsafe { vesper_migrate_migrate_rust_is_c_abi(has_abi as i64, has_name as i64, view_name) });
     raw != 0
 }
 

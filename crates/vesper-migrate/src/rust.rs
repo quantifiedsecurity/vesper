@@ -2925,6 +2925,18 @@ fn analyze(krate: Crate, limits: Limits) -> Result<Migration, MigrateError> {
     let mut functions = vec![];
     let mut names = BTreeSet::new();
     for (f, _) in &fns {
+        #[cfg(feature = "vesper-port")]
+        let abi_c = {
+            let (has_abi, has_name, abi_name) = match &f.sig.abi {
+                Some(abi) => match &abi.name {
+                    Some(n) => (true, true, n.value()),
+                    None => (true, false, String::new()),
+                },
+                None => (false, false, String::new()),
+            };
+            crate::binding::migrate_rust_is_c_abi(has_abi, has_name, abi_name.as_bytes())
+        };
+        #[cfg(not(feature = "vesper-port"))]
         let abi_c = f
             .sig
             .abi
