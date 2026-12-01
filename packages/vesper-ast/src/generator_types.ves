@@ -1,5 +1,8 @@
-use self::{Ast, GenericNode, list_len, list_at, type_at, TYPE_NAMED, TYPE_TUPLE};
-use self::lower::{integer_fold_bounds};
+use self::{
+    Ast, AdtNode, FieldNode, GenericNode, VariantNode, list_len, list_at, type_at, TYPE_NAMED,
+    TYPE_TUPLE
+};
+use self::lower::{integer_fold_bounds, NO_AST_MODE};
 use @vesper-std/arena::{idx_from_raw};
 use @vesper-std/intern::{symbol_from_id};
 
@@ -12,7 +15,7 @@ pub fn same_generator_type(in ast: Ast, left: u32, right: u32) -> bool {
         return false;
     }
     if a.kind == TYPE_NAMED {
-        // The standalone inference sources only provide scalar or tuple types.
+        // Inferred named types in this subset carry no type arguments.
         return a.a == b.a;
     }
     let len = list_len(in ast, a.a);
@@ -41,10 +44,14 @@ pub fn generator_copy_generics(in ast: Ast, generics: u32) -> bool {
 }
 
 pub fn generator_copy_capture(in ast: Ast, generics: u32, id: u32) -> bool {
+    copy_capture_type(in ast, generics, id, true)
+}
+
+fn copy_capture_type(in ast: Ast, generics: u32, id: u32, records: bool) -> bool {
     let t = type_at(in ast, id);
     if t.kind == TYPE_TUPLE {
         for i in 0..list_len(in ast, t.a) {
-            if !generator_copy_capture(in ast, generics, list_at(in ast, t.a, i)) {
+            if !copy_capture_type(in ast, generics, list_at(in ast, t.a, i), records) {
                 return false;
             }
         }
@@ -65,11 +72,56 @@ pub fn generator_copy_capture(in ast: Ast, generics: u32, id: u32) -> bool {
     let mut name = String::new();
     let ok = ast.names.resolve_into(symbol_from_id(t.a), inout name);
     let text = name.as_str();
-    ok
+    let scalar = ok
         && (text == "bool"
             || text == "f32"
             || text == "f64"
             || text == "i128"
             || text == "u128"
-            || integer_fold_bounds(in text).is_some())
+            || integer_fold_bounds(in text).is_some());
+    scalar || (records && local_copy_adt(in ast, t.a))
+}
+
+fn local_copy_adt(in ast: Ast, name: u32) -> bool {
+    for i in 0..ast.adts.len() {
+        let decl = match ast.adts.get(idx_from_raw[AdtNode](wrapping_u32(i))) {
+            Option::Some(decl) => decl,
+            Option::None => continue,
+        };
+        if decl.name == name {
+            return decl.mode == COPY_AST_MODE
+                && decl.generics == 0
+                && !decl.tiled
+                && copy_variants(in ast, decl.variants);
+        }
+    }
+    false
+}
+
+fn copy_variants(in ast: Ast, variants: u32) -> bool {
+    // A declaration is sufficient evidence only when each field has an
+    // independently known copy type. Indirect and recursive types are
+    // resolved later in the checker and are outside this lowering path.
+    for i in 0..list_len(in ast, variants) {
+        let variant = match ast.variants
+            .get(idx_from_raw[VariantNode](list_at(in ast, variants, i)))
+        {
+            Option::Some(variant) => variant,
+            Option::None => return false,
+        };
+        for j in 0..list_len(in ast, variant.fields) {
+            let field = match ast.fields
+                .get(idx_from_raw[FieldNode](list_at(in ast, variant.fields, j)))
+            {
+                Option::Some(field) => field,
+                Option::None => return false,
+            };
+            if (field.modality != NO_AST_MODE && field.modality != COPY_AST_MODE)
+                || !copy_capture_type(in ast, 0, field.ty, false)
+            {
+                return false;
+            }
+        }
+    }
+    true
 }

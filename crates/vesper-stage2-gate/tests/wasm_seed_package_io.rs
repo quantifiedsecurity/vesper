@@ -1249,6 +1249,15 @@ gen fn bonus[T: mod copy](sink value: T, sink another: T) {
     yield current;
 }
 
+copy struct Point { x: u64, y: u64 }
+
+gen fn coordinates(sink point: Point) {
+    let mut current: Point = point;
+    yield current;
+    current.x = current.y;
+    yield current;
+}
+
 pub fn main() -> u64 {
     let mut cursor = items(19);
     let mut total: u64 = 0;
@@ -1264,6 +1273,12 @@ pub fn main() -> u64 {
         Option::Some(true) => (),
         _ => return 0,
     };
+    let mut positions = coordinates(sink Point { x: 20, y: 22 });
+    let mut coordinate_sum: u64 = 0;
+    for point in inout positions {
+        coordinate_sum = wrapping_add(coordinate_sum, point.x);
+    }
+    if coordinate_sum != total { return 0; }
     match cursor.next() {
         Option::None => total,
         Option::Some(_) => 0,
@@ -1289,6 +1304,17 @@ pub fn main() -> u64 {
         let error = build(stem, &manifest(stem, &[], &[]), linear)
             .expect_err("reject a linear item type in a copy-bounded generator");
         assert!(error.contains("E0200"), "{error}");
+
+        let view = "copy struct View { text: Str }
+            gen fn items(sink view: View) -> u64 { yield view.text.len(); }
+            pub fn main() -> u64 { 0 }";
+        let stem = "generator-copy-record-with-view";
+        let error = build(stem, &manifest(stem, &[], &[]), view)
+            .expect_err("reject generator records that contain second-class views");
+        assert!(
+            error.contains("requires supported affine suspension points"),
+            "{error}"
+        );
     });
 }
 
