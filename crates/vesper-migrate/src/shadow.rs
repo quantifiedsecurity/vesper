@@ -194,7 +194,16 @@ impl<I, O> ShadowReport<I, O> {
     pub const LIMITATION: &'static str =
         "finite differential testing over generated inputs is not an equivalence proof";
     pub fn agreed(&self) -> bool {
-        self.divergence.is_none() && self.isolation_failure.is_none()
+        let has_divergence = self.divergence.is_some();
+        let has_isolation_failure = self.isolation_failure.is_some();
+        #[cfg(feature = "vesper-port")]
+        {
+            crate::binding::migrate_shadow_report_agreed(has_divergence, has_isolation_failure)
+        }
+        #[cfg(not(feature = "vesper-port"))]
+        {
+            !has_divergence && !has_isolation_failure
+        }
     }
 }
 
