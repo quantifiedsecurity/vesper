@@ -48,7 +48,7 @@ use super::{
     FOP_FROM_BITS_F64,
     FOP_MAX, FOP_MIN, FOP_NEAREST_F32, FOP_NEAREST_F64, FOP_ROUND, FOP_SAT_BASE, FOP_SQRT,
     FOP_TO_BITS_F32, FOP_TO_BITS_F64, FOP_TRUNC, FOP_WIDEN_F32, FOP_WIDEN_F64, Gen, get, kind_bits,
-    kind_unsigned
+    kind_unsigned, ATOMIC_CAS, ATOMIC_LOAD
 };
 use super::blocks::{layout};
 use super::fields::{NODE_STR};
@@ -592,6 +592,34 @@ pub const INST_DYN_BOX_NEW: u64 = 134;
 // `INST_PROJECT` of a field that is itself a struct or enum kept in memory:
 // the field's words copied into zeroed storage (`Codegen::expr`'s `Field` arm).
 pub const INST_PROJECT_COPY: u64 = 135;
+// An `Atomic[T]` operation (`atomics::OPS`, `Codegen::atomic_call`): one
+// Cranelift atomic on the element of the receiver's cell. The words are the
+// operation, the cell's bit width and signedness, the receiver's size, then
+// for a `compare_exchange` its `Result` storage size, `Ok` and `Err` tags and
+// payload offset (zeros otherwise), then the read kind of the receiver and
+// each value operand.
+pub const INST_ATOMIC: u64 = 136;
+// The arguments of an atomic call: the receiver, the values (none for a
+// load, two for a compare_exchange, else one) and the memory orders.
+const ATOMIC_RECEIVER_ARGS: u64 = 1;
+const ATOMIC_LOAD_VALUES: u64 = 0;
+const ATOMIC_VALUES: u64 = 1;
+const ATOMIC_CAS_VALUES: u64 = 2;
+const ATOMIC_ORDERS: u64 = 1;
+const ATOMIC_CAS_ORDERS: u64 = 2;
+// The private field of the prelude's `Atomic[T]`, which holds the cell.
+const ATOMIC_CELL_FIELD: Str = "cell";
+// A `bool` cell is one byte, as a `u8` is.
+const BOOL_BITS: u64 = 8;
+// A `compare_exchange` result's `Ok` payload offset when the layout names
+// none (`atomic_call`'s `map_or(8, ..)`).
+const ATOMIC_DEFAULT_PAYLOAD: u64 = 8;
+// The words an operation without a `Result` carries in place of the size,
+// the two tags and the payload offset.
+const ATOMIC_NO_RESULT_WORDS: u64 = 4;
+// `compare_exchange`'s result variants.
+const RESULT_OK: Str = "Ok";
+const RESULT_ERR: Str = "Err";
 // A struct field read by value (#2811): `Codegen::expr`'s `Field` arm
 // copies its words from the field's address into fresh zeroed storage.
 pub const INST_READ_FIELD_COPY: u64 = 36;
@@ -3950,6 +3978,145 @@ impl Gen {
         false
     }
 
+    // Whether `receiver` is laid out as the atomic prelude's cell type: one
+    // field `cell` holding a `ChunkSeq`.
+    fn body_atomic_shape(inout self, receiver: u32) -> bool {
+        let mark = self.layouts.mark();
+        let l = layout_of(
+            inout self.layouts,
+            inout self.ctx.types,
+            inout self.ctx.names,
+            in self.ctx.world,
+            receiver
+        );
+        let cell_name = self.ctx.names.intern(in ATOMIC_CELL_FIELD.as_bytes());
+        let mut shaped = false;
+        if l != NONE32 {
+            let node = self.layouts.node(l);
+            if node.kind == L_PRODUCT && node.n == 1 {
+                let field = self.layouts.lfield(widen_u64(node.a));
+                let ft = default_type(inout self.ctx.types, field.ty);
+                shaped = field.name == cell_name && self.ctx.types.name(ft) == self.ctx.world.k.chunk_seq;
+            }
+        }
+        self.layouts.reset(mark);
+        shaped
+    }
+
+    // An `Atomic[T]` call (`Codegen::atomic_call`): the receiver and the
+    // value operands are read (`ops`); the order arguments are not. `code`
+    // is the operation. False for a cell the walk refuses (wide integers,
+    // floats) or a call shape the walk does not intercept.
+    fn body_atomic(
+        inout self,
+        in h: Header,
+        i: InstRow,
+        code: u32,
+        inout ops: ChunkSeq[u64],
+        inout extra: ChunkSeq[u64]
+    ) -> bool {
+        let values: u64 = if code == ATOMIC_LOAD {
+            ATOMIC_LOAD_VALUES
+        } else if code == ATOMIC_CAS {
+            ATOMIC_CAS_VALUES
+        } else {
+            ATOMIC_VALUES
+        };
+        let orders: u64 = if code == ATOMIC_CAS { ATOMIC_CAS_ORDERS } else { ATOMIC_ORDERS };
+        let nargs = self.program.op(inc(i.a));
+        if nargs != add(add(ATOMIC_RECEIVER_ARGS, values), orders) {
+            return false;
+        }
+        let after = add(add(i.a, CALL_ARGS), wrapping_mul(nargs, CALL_ARG_WORDS));
+        let ntypes = self.program.op(after);
+        if self.program.op(add(inc(after), ntypes)) != 0 {
+            return false;
+        }
+        for m in 0..nargs {
+            let base = add(add(i.a, CALL_ARGS), wrapping_mul(m, CALL_ARG_WORDS));
+            if self.program.op(base) != PASS_IN || !self.body_operand(in h, inc(base), inout ops) {
+                return false;
+            }
+        }
+        let receiver = default_type(inout self.ctx.types, n32(u64_at(in h.vty, u64_at(in ops, 0))));
+        let rnode = self.ctx.types.node(receiver);
+        if rnode.kind != TyKind::Named || rnode.n != 1 {
+            return false;
+        }
+        // Only the prelude's `Atomic[T] { cell: ChunkSeq[T] }` is intercepted
+        // (`atomics::intercepted`): a program's own type of that name keeps
+        // its methods.
+        if !self.body_atomic_shape(receiver) {
+            return false;
+        }
+        let cell = default_type(inout self.ctx.types, self.ctx.types.arg(receiver, 0));
+        let ik = self.kind_of(cell);
+        let is_bool = self.ctx.types.name(cell) == self.ops.bool_;
+        if kind_wide(ik) || (ik == 0 && !is_bool) {
+            return false;
+        }
+        extra.push(widen_u64(code));
+        extra.push(if is_bool { BOOL_BITS } else { kind_bits(ik) });
+        extra.push(if ik != 0 && !kind_unsigned(ik) { 1 } else { 0 });
+        // The receiver is read as `Codegen::expr` reads a struct: its words
+        // copied into fresh storage.
+        let receiver_size = self.body_product_size(receiver);
+        if receiver_size == 0 || receiver_size % WORD_BYTES != 0 {
+            return false;
+        }
+        extra.push(receiver_size);
+        if code == ATOMIC_CAS {
+            let d = default_type(inout self.ctx.types, i.ty);
+            let mark = self.layouts.mark();
+            let l = layout_of(
+                inout self.layouts,
+                inout self.ctx.types,
+                inout self.ctx.names,
+                in self.ctx.world,
+                d
+            );
+            if l == NONE32 || self.layouts.node(l).kind != L_ENUM {
+                self.layouts.reset(mark);
+                return false;
+            }
+            let ok_name = self.ctx.names.intern(in RESULT_OK.as_bytes());
+            let err_name = self.ctx.names.intern(in RESULT_ERR.as_bytes());
+            let ok = self.body_variant(l, ok_name);
+            let err = self.body_variant(l, err_name);
+            let node = self.layouts.node(l);
+            let size = widen_u64(node.size);
+            let mut payload = ATOMIC_DEFAULT_PAYLOAD;
+            if ok != NONE64 {
+                let v = self.layouts.lvariant(add(widen_u64(node.a), ok));
+                if v.fc != 0 {
+                    payload = wrapping_u64(widen_i64(self.layouts.lfield(widen_u64(v.fa)).offset));
+                }
+            }
+            self.layouts.reset(mark);
+            if ok == NONE64 || err == NONE64 || size == 0 {
+                return false;
+            }
+            extra.push(size);
+            extra.push(ok);
+            extra.push(err);
+            extra.push(payload);
+        } else {
+            for _ in 0..ATOMIC_NO_RESULT_WORDS {
+                extra.push(0);
+            }
+        }
+        for m in 0..add(ATOMIC_RECEIVER_ARGS, values) {
+            let vt = n32(u64_at(in h.vty, u64_at(in ops, m)));
+            let vd = default_type(inout self.ctx.types, vt);
+            let read = self.body_kind(vd);
+            if read == NONE64 {
+                return false;
+            }
+            extra.push(read);
+        }
+        true
+    }
+
     // One instruction's plan words, or false to leave the function to the
     // Rust walk. `planned` is the plan's record of it (NONE64: none).
     fn body_inst(
@@ -4460,6 +4627,16 @@ impl Gen {
                 return false;
             }
             builtin_calls.push(call);
+        } else if i.op == Op::Call
+            && get(in self.tables.atomic_ops, n32(self.program.op(i.a))) != 0
+        {
+            kind = INST_ATOMIC;
+            let code = get(in self.tables.atomic_ops, n32(self.program.op(i.a)));
+            if !self.body_atomic(in h, i, code, inout ops, inout extra) {
+                return false;
+            }
+            // Emitted with no callee word, as a builtin is.
+            builtin_calls.push(call);
         } else if i.op == Op::Call && n32(self.program.op(i.a)) == self.ops.fail_raise {
             kind = INST_RAISE;
             if !self.body_raise_call(in h, i, call, inout builtin_calls, inout ops, inout extra) {
@@ -4691,6 +4868,7 @@ impl Gen {
                 && kind != INST_CALL
                 && kind != INST_INOUT_CALL
                 && kind != INST_FAIL_CALL
+                && kind != INST_ATOMIC
                 && kind != INST_FOREIGN
                 && kind != INST_TABLE
                 && kind != INST_PAIR
@@ -4711,6 +4889,7 @@ impl Gen {
                 && kind != INST_CALL
                 && kind != INST_FAIL_CALL
                 && kind != INST_INOUT_CALL
+                && kind != INST_ATOMIC
                 && kind != INST_FOREIGN
                 && kind != INST_RAISE
                 && kind != INST_WRITE_FIELD

@@ -18,6 +18,7 @@ use @vesper/cranelift::{
     cc_eq,
     declare_function,
     import_function,
+    invalid,
     ins_atomic_cas,
     ins_atomic_load,
     ins_atomic_rmw,
@@ -43,15 +44,15 @@ pub const NUM_ATOMIC: u32 = 12;
 pub const NUM_PARALLEL_FOR: u32 = 13;
 
 // `numeric::ATOMIC_*`.
-const AO_LOAD: u64 = 1;
-const AO_STORE: u64 = 2;
-const AO_SWAP: u64 = 3;
-const AO_ADD: u64 = 4;
-const AO_SUB: u64 = 5;
-const AO_AND: u64 = 6;
-const AO_OR: u64 = 7;
-const AO_XOR: u64 = 8;
-const AO_CAS: u64 = 9;
+pub const AO_LOAD: u64 = 1;
+pub const AO_STORE: u64 = 2;
+pub const AO_SWAP: u64 = 3;
+pub const AO_ADD: u64 = 4;
+pub const AO_SUB: u64 = 5;
+pub const AO_AND: u64 = 6;
+pub const AO_OR: u64 = 7;
+pub const AO_XOR: u64 = 8;
+pub const AO_CAS: u64 = 9;
 
 // The shim's `atomic_rmw` ops.
 const AR_ADD: u32 = 1;
@@ -148,30 +149,100 @@ pub fn atomic_request(
     let ty_code = wrapping_u32(call_arg(call, 1));
     let signed = call_arg(call, 2) != 0;
     let data = value_of_word(call_arg(call, 3));
+    let none = Value { id: invalid() };
+    if code == AO_LOAD {
+        return atomic_emit(
+            inout builder,
+            code,
+            ty_code,
+            signed,
+            data,
+            AtomicOperands {
+                first: none,
+                second: none,
+                ptr: none,
+                ok_tag: 0,
+                err_tag: 0,
+                offset: 0
+            }
+        );
+    }
+    if code == AO_CAS {
+        return atomic_emit(
+            inout builder,
+            code,
+            ty_code,
+            signed,
+            data,
+            AtomicOperands {
+                first: value_of_word(call_arg(call, 4)),
+                second: value_of_word(call_arg(call, 5)),
+                ptr: value_of_word(call_arg(call, 6)),
+                ok_tag: wrapping_i64(call_arg(call, 7)),
+                err_tag: wrapping_i64(call_arg(call, 8)),
+                offset: wrapping_i32(call_arg(call, 9))
+            }
+        );
+    }
+    atomic_emit(
+        inout builder,
+        code,
+        ty_code,
+        signed,
+        data,
+        AtomicOperands {
+            first: value_of_word(call_arg(call, 4)),
+            second: none,
+            ptr: none,
+            ok_tag: 0,
+            err_tag: 0,
+            offset: 0
+        }
+    )
+}
+
+// The operands of one atomic operation past the element address: a store,
+// swap or read-modify-write has `first`; `compare_exchange` has the
+// expected and replacement values, the `Result` storage `ptr`, its two tags
+// and the payload offset.
+pub struct AtomicOperands {
+    first: Value,
+    second: Value,
+    ptr: Value,
+    ok_tag: i64,
+    err_tag: i64,
+    offset: i32,
+}
+
+// One atomic of `atomics` (`Codegen::atomic_call`) on the element at `data`,
+// `ty_code` wide, its result a canonical 64-bit lane. Shared by the
+// `numeric` hook's request and the body hook's `INST_ATOMIC`.
+pub fn atomic_emit(
+    inout builder: Builder,
+    code: u64,
+    ty_code: u32,
+    signed: bool,
+    data: Value,
+    ops: AtomicOperands
+) -> Value eff [Ffi[Cranelift]] {
+    let flags = mem_trusted();
     if code == AO_LOAD {
         let loaded = ins_atomic_load(inout builder, aty(ty_code), flags, data);
         return a_widen(inout builder, loaded, ty_code, signed);
     }
     if code == AO_CAS {
-        let expected = value_of_word(call_arg(call, 4));
-        let replacement = value_of_word(call_arg(call, 5));
-        let ptr = value_of_word(call_arg(call, 6));
-        let ok_tag = wrapping_i64(call_arg(call, 7));
-        let err_tag = wrapping_i64(call_arg(call, 8));
-        let offset = wrapping_i32(call_arg(call, 9));
-        let old = ins_atomic_cas(inout builder, flags, data, expected, replacement);
-        let same = ins_icmp(inout builder, cc_eq(), old, expected);
+        let old = ins_atomic_cas(inout builder, flags, data, ops.first, ops.second);
+        let same = ins_icmp(inout builder, cc_eq(), old, ops.first);
         let old_wide = a_widen(inout builder, old, ty_code, signed);
-        let ok_value = ins_iconst(inout builder, aty(TyCode::I64), ok_tag);
-        let err_value = ins_iconst(inout builder, aty(TyCode::I64), err_tag);
+        let ok_value = ins_iconst(inout builder, aty(TyCode::I64), ops.ok_tag);
+        let err_value = ins_iconst(inout builder, aty(TyCode::I64), ops.err_tag);
         let tag = ins_select(inout builder, same, ok_value, err_value);
-        ins_store(inout builder, 0, tag, ptr, 0);
-        ins_store(inout builder, 0, old_wide, ptr, offset);
-        return ptr;
+        ins_store(inout builder, 0, tag, ops.ptr, 0);
+        ins_store(inout builder, 0, old_wide, ops.ptr, ops.offset);
+        return ops.ptr;
     }
-    let operand = value_of_word(call_arg(call, 4));
     if code == AO_STORE {
-        ins_atomic_store(inout builder, flags, operand, data);
+        ins_atomic_store(inout builder, flags, ops.first, data);
         return ins_iconst(inout builder, aty(TyCode::I64), 0);
     }
     let rmw = if code == AO_SWAP {
@@ -187,6 +258,6 @@ pub fn atomic_request(
     } else {
         AR_XOR
     };
-    let old = ins_atomic_rmw(inout builder, rmw, aty(ty_code), flags, data, operand);
+    let old = ins_atomic_rmw(inout builder, rmw, aty(ty_code), flags, data, ops.first);
     a_widen(inout builder, old, ty_code, signed)
 }

@@ -64,6 +64,7 @@ use @vesper/cranelift::{
     linkage_preemptible, seal_all_blocks
 };
 use @vesper/codegen-numeric::boxes::{define_box_runtime};
+use @vesper/codegen-numeric::atomic_ops::{AO_CAS, AtomicOperands, atomic_emit};
 use @vesper/codegen-seq-emit::{RUNTIME_ARGS, define_seq_runtime};
 use @vesper/codegen-seq-emit::seq_ops::{sub_slice};
 use @vesper/codegen-seq-emit::hoist::{bounds_guard};
@@ -539,6 +540,20 @@ const INST_DYN_BOX_NEW: u64 = 134;
 // `INST_PROJECT` of a struct or enum field: its words copied into zeroed
 // storage.
 const INST_PROJECT_COPY: u64 = 135;
+// `Codegen::atomic_call` of an `Atomic[T]` operation: the operation, the
+// cell's bit width and signedness, a `compare_exchange`'s `Result` size,
+// tags and payload offset, then the read kinds of the receiver and values.
+const INST_ATOMIC: u64 = 136;
+// An atomic cell's element widths.
+const ATOMIC_BITS_8: u64 = 8;
+const ATOMIC_BITS_16: u64 = 16;
+const ATOMIC_BITS_32: u64 = 32;
+// The offset of the element in a cell's sequence header `{len, cap, data}`
+// and of the header in the receiver (`atomic_call`'s two loads).
+const ATOMIC_HEADER_DATA: i32 = 16;
+// A call's order arguments after its values, for each operation shape.
+const ATOMIC_ORDERS: u64 = 1;
+const ATOMIC_CAS_ORDERS: u64 = 2;
 const INST_READ_FIELD_COPY: u64 = 36;
 const INST_WRITE_FIELD: u64 = 37;
 // `INST_WRITE_FIELD`'s `drop_old` word: free the field's old sequence handle.
@@ -1036,6 +1051,19 @@ fn body_operand(
 ) -> Value eff [Ffi[Cranelift]] {
     let v = use_var(inout b, var);
     body_coerce(inout b, v, kind, optimize)
+}
+
+// The Cranelift type of an atomic cell `bits` wide.
+fn atomic_cell_ty(bits: u64) -> Ty {
+    if bits == ATOMIC_BITS_8 {
+        ty_i8()
+    } else if bits == ATOMIC_BITS_16 {
+        ty_i16()
+    } else if bits == ATOMIC_BITS_32 {
+        ty_i32()
+    } else {
+        ty_i64()
+    }
 }
 
 fn word_kind_bits(kind: u64) -> u64 {
@@ -6463,6 +6491,81 @@ impl Body {
                 ins_store(inout b, PLAIN, stored, data, 0);
             }
             ptr
+        } else if kind == INST_ATOMIC {
+            // `Codegen::atomic_call` through the call's `ir_temp`s: the
+            // receiver `Atomic { cell }` -> sequence header -> element
+            // address, each value reduced to the cell's width, one atomic.
+            let code = w.next();
+            let bits = w.next();
+            let signed = w.next() != 0;
+            let receiver_size = w.next();
+            let size = w.next();
+            let ok_tag = w.next();
+            let err_tag = w.next();
+            let payload = w.next();
+            let orders = if code == AO_CAS { ATOMIC_CAS_ORDERS } else { ATOMIC_ORDERS };
+            let values = wrapping_sub(wrapping_sub(n, 1), orders);
+            let mut temps: ChunkSeq[u32] = ChunkSeq::new[u32]();
+            for k in 0..n {
+                temps.push(temp(inout b, self.value(at64(in ops, k))).id);
+            }
+            let home = self.home_pointer(inout b, in m, dest);
+            let receiver_read = w.next();
+            // `Codegen::expr` of the receiver struct copies it: fresh storage,
+            // then the variable read.
+            let receiver = self.storage(inout b, in m, receiver_size);
+            let receiver_value = body_operand(
+                inout b,
+                Var { id: at32(in temps, 0) },
+                receiver_read,
+                self.optimize
+            );
+            self.copy_words(inout b, receiver_value, receiver, receiver_size);
+            let handle = ins_load(inout b, ty_i64(), mem_trusted(), receiver, 0);
+            let data = ins_load(inout b, ty_i64(), mem_trusted(), handle, ATOMIC_HEADER_DATA);
+            let cell_ty = atomic_cell_ty(bits);
+            let mut operands: ChunkSeq[u32] = ChunkSeq::new[u32]();
+            for k in 0..values {
+                let read = w.next();
+                let raw = body_operand(
+                    inout b,
+                    Var { id: at32(in temps, wrapping_add(k, 1)) },
+                    read,
+                    self.optimize
+                );
+                operands.push(
+                    if bits == WORD_BITS {
+                        raw.id
+                    } else {
+                        ins_ireduce(inout b, cell_ty, raw).id
+                    }
+                );
+            }
+            let none = Value { id: invalid() };
+            let first = if values > 0 { Value { id: at32(in operands, 0) } } else { none };
+            let second = if values > 1 { Value { id: at32(in operands, 1) } } else { none };
+            let ptr = if code != AO_CAS {
+                none
+            } else if !is_invalid(home) {
+                home
+            } else {
+                self.zeroed(inout b, in m, size)
+            };
+            atomic_emit(
+                inout b,
+                code,
+                cell_ty.code,
+                signed,
+                data,
+                AtomicOperands {
+                    first: first,
+                    second: second,
+                    ptr: ptr,
+                    ok_tag: wrapping_i64(ok_tag),
+                    err_tag: wrapping_i64(err_tag),
+                    offset: wrapping_i32(payload)
+                }
+            )
         } else if kind == INST_PROJECT_COPY {
             // `Codegen::expr`'s `Field` arm of an aggregate field: the field's
             // address, then its words copied into zeroed storage.
