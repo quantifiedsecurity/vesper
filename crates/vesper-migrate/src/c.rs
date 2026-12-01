@@ -1876,23 +1876,32 @@ fn lift_function(
                     };
                     let nonnull = nonnull[i];
                     let shared = *pointee_const;
+                    let borrow_mode = crate::binding::migrate_borrow_mode_id(!shared);
                     let null_note = if nonnull {
                         "non-null as the header declares (`nonnull`/`_Nonnull`)"
                     } else {
                         "nullable (`Option`) because the header does not declare it `nonnull`"
                     };
                     if class == 0 {
-                        let access = if shared { Access::In } else { Access::Inout };
+                        let access = if borrow_mode == 1 {
+                            Access::In
+                        } else {
+                            Access::Inout
+                        };
                         let len_name = &params[i + 1].0;
                         assumptions.push(format!(
                             "`{pname}` + `{len_name}` lifted to a nocapture {} slice of `{}`, {null_note}; a C header cannot show that the callee does not retain the pointer",
-                            if shared { "shared" } else { "unique" },
+                            if borrow_mode == 1 { "shared" } else { "unique" },
                             element.name()
                         ));
                         let slice_ty = format!("CSlice[{}]", element.name());
                         lifted.push(LiftedParam {
                             name: pname.clone(),
-                            mode: if shared { Mode::In } else { Mode::Inout },
+                            mode: if borrow_mode == 1 {
+                                Mode::In
+                            } else {
+                                Mode::Inout
+                            },
                             footprint: None,
                             ty: if nonnull {
                                 slice_ty
@@ -1920,7 +1929,7 @@ fn lift_function(
                             ),
                         ));
                     }
-                    let access = if shared {
+                    let access = if borrow_mode == 1 {
                         PointerAccess::In
                     } else {
                         PointerAccess::Inout
@@ -1932,7 +1941,11 @@ fn lift_function(
                     ));
                     lifted.push(LiftedParam {
                         name: pname.clone(),
-                        mode: if shared { Mode::In } else { Mode::Inout },
+                        mode: if borrow_mode == 1 {
+                            Mode::In
+                        } else {
+                            Mode::Inout
+                        },
                         footprint: None,
                         ty: if nonnull {
                             element.name().to_owned()

@@ -1736,6 +1736,16 @@ impl Analyzer {
                         }
                         note
                     };
+                    #[cfg(feature = "vesper-port")]
+                    let mode =
+                        if crate::binding::migrate_borrow_mode_id(note.access != PointerAccess::In)
+                            == 1
+                        {
+                            Mode::In
+                        } else {
+                            Mode::Inout
+                        };
+                    #[cfg(not(feature = "vesper-port"))]
                     let mode = if note.access == PointerAccess::In {
                         Mode::In
                     } else {
@@ -1865,6 +1875,10 @@ impl Analyzer {
                 RTy::Ref { mutable, inner } => {
                     let footprint_type =
                         matches!(&**inner, RTy::Named(n) if self.structs.contains_key(n));
+                    #[cfg(feature = "vesper-port")]
+                    let borrow_mode = crate::binding::migrate_borrow_mode_id(*mutable);
+                    #[cfg(not(feature = "vesper-port"))]
+                    let borrow_mode = if *mutable { 2u8 } else { 1u8 };
                     let lp = if footprint_type {
                         let mut scan = Scan {
                             name: &p.name,
@@ -1889,15 +1903,19 @@ impl Analyzer {
                     } else {
                         LiftedParam {
                             name: pname.clone(),
-                            mode: if *mutable { Mode::Inout } else { Mode::In },
+                            mode: if borrow_mode == 1 {
+                                Mode::In
+                            } else {
+                                Mode::Inout
+                            },
                             footprint: None,
                             ty: inner.vesper(),
                         }
                     };
-                    let access = if *mutable {
-                        PointerAccess::Inout
-                    } else {
+                    let access = if borrow_mode == 1 {
                         PointerAccess::In
+                    } else {
+                        PointerAccess::Inout
                     };
                     #[cfg(feature = "vesper-port")]
                     {
