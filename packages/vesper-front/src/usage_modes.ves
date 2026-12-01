@@ -1,0 +1,339 @@
+// Lossless migration of legacy usage qualifiers. The surface parser keeps
+// comments, opaque sugar and script CLI ranges in their original positions.
+use self::{Diags, P};
+use self::diag::diags_new;
+use self::kinds::{k_affine, k_at, k_at_at, k_colon, k_copy, k_fn, k_linear, k_lower};
+use self::lex::{
+    lex_sugar_with_limits, max_diagnostics, max_source_bytes, max_tokens, token_end, trivia_kind
+};
+use self::parse::{hard_depth, parse_surface_tokens};
+use self::tree::{Event, NodeKind};
+use self::util::{byte, u8_at, u32_at, w32, word_at};
+
+const NO_ENTRY: u64 = 18446744073709551615;
+const SPACE: u8 = 32;
+const TAB: u8 = 9;
+const ASCII_ZERO: u8 = 48;
+const NO_QUALIFIER: u8 = 0;
+const LEGACY_BOUND_MARKER: Str = "mod";
+
+copy struct Entry {
+    kind: u32,
+    parent: u32,
+    start: u64,
+    end: u64,
+    previous: u64,
+    next: u64,
+    opaque: bool
+}
+
+const ABSENT: Entry = Entry {
+    kind: 0,
+    parent: 0,
+    start: 0,
+    end: 0,
+    previous: NO_ENTRY,
+    next: NO_ENTRY,
+    opaque: false
+};
+
+copy struct OpenNode {
+    kind: u32,
+    last: u64,
+    opaque: bool
+}
+
+copy struct Edit {
+    start: u64,
+    end: u64,
+    qualifier: u8
+}
+
+fn syntax_error(in d: Diags, rejected: bool) -> ChunkSeq[u8] {
+    let mut message = ChunkSeq::new[u8]();
+    if !rejected {
+        message.extend(in "E000".as_bytes());
+        message.push(wrapping_add(ASCII_ZERO, u8_at(in d.code, 0)));
+        message.extend(in ": ".as_bytes());
+    }
+    let end = if d.code.len() > 1 {
+        w32(in d.at, 1)
+    } else {
+        d.text.len()
+    };
+    let text = d.text.as_slice();
+    message.extend(in text[0..end]);
+    message
+}
+
+fn parse_checked(in bytes: Slice[u8]) -> Result[P, ChunkSeq[u8]] {
+    let max_diag = max_diagnostics();
+    let mut d = diags_new();
+    let t = lex_sugar_with_limits(in bytes, inout d, max_source_bytes(), max_tokens(), max_diag);
+    if t.rejected {
+        return Result::Err(syntax_error(in d, true));
+    }
+    let p = parse_surface_tokens(in bytes, sink t, sink d, max_diag, hard_depth(), true);
+    if p.d.code.len() != 0 {
+        return Result::Err(syntax_error(in p.d, false));
+    }
+    Result::Ok(p)
+}
+
+fn opaque_node(kind: u32) -> bool {
+    kind == NodeKind::SugarDecl
+        || kind == NodeKind::SugarGroup
+        || kind == NodeKind::SugarPattern
+        || kind == NodeKind::SugarTemplate
+        || kind == NodeKind::SugarContinuation
+        || kind == NodeKind::SurfaceMacroDecl
+}
+
+fn entry(in rows: ChunkSeq[Entry], id: u64) -> Entry {
+    rows.try_get(id).unwrap_or(ABSENT)
+}
+
+// Record only significant siblings. An open node's last child may be a
+// token or a complete nested node, matching Rowan's sibling iterator.
+fn append(
+    inout rows: ChunkSeq[Entry],
+    inout stack: ChunkSeq[OpenNode],
+    kind: u32,
+    start: u64,
+    end: u64
+) {
+    let mut row = ABSENT;
+    row.kind = kind;
+    row.start = start;
+    row.end = end;
+    row.opaque = opaque_node(kind);
+    if stack.len() != 0 {
+        let depth = wrapping_sub(stack.len(), 1);
+        let mut parent = stack
+            .try_get(depth)
+            .unwrap_or(OpenNode { kind: 0, last: NO_ENTRY, opaque: false });
+        row.parent = parent.kind;
+        row.opaque = row.opaque || parent.opaque;
+        row.previous = parent.last;
+        if parent.last != NO_ENTRY {
+            let mut previous = entry(in rows, parent.last);
+            previous.next = rows.len();
+            rows.try_set(parent.last, previous);
+        }
+        parent.last = rows.len();
+        stack.try_set(depth, parent);
+    }
+    rows.push(row);
+}
+
+fn siblings(in p: P) -> ChunkSeq[Entry] {
+    let mut rows = ChunkSeq::new[Entry]();
+    let mut stack = ChunkSeq::new[OpenNode]();
+    let mut cursor: u64 = 0;
+    for i in 0..p.ev.len() {
+        let event = u32_at(in p.ev, i);
+        if event == Event::NodeFinish {
+            stack.truncate(wrapping_sub(stack.len(), 1));
+        } else if event >= Event::NodeStartBase {
+            let kind = wrapping_sub(event, Event::NodeStartBase);
+            append(inout rows, inout stack, kind, cursor, cursor);
+            let node = entry(in rows, wrapping_sub(rows.len(), 1));
+            stack.push(OpenNode { kind: kind, last: NO_ENTRY, opaque: node.opaque });
+        } else {
+            let id = widen_u64(event);
+            let kind = u8_at(in p.t.kind, id);
+            let start = w32(in p.t.start, id);
+            cursor = token_end(in p.t, id);
+            if !trivia_kind(kind) {
+                append(inout rows, inout stack, widen_u32(kind), start, cursor);
+            }
+        }
+    }
+    rows
+}
+
+fn usage(kind: u32) -> u8 {
+    if kind == widen_u32(k_copy())
+        || kind == widen_u32(k_affine())
+        || kind == widen_u32(k_linear())
+    {
+        wrapping_u8(kind)
+    } else {
+        NO_QUALIFIER
+    }
+}
+
+fn horizontal(c: u8) -> bool {
+    c == SPACE || c == TAB
+}
+
+fn erase(in bytes: Slice[u8], row: Entry, inout edits: ChunkSeq[Edit]) {
+    let mut end = row.end;
+    while end < bytes.len() && horizontal(byte(in bytes, end)) {
+        end = wrapping_add(end, 1);
+    }
+    edits.push(Edit { start: row.start, end: end, qualifier: NO_QUALIFIER });
+}
+
+fn move_usage(
+    in bytes: Slice[u8],
+    marker: Entry,
+    mode: Entry,
+    target: Entry,
+    inout edits: ChunkSeq[Edit]
+) {
+    let qualifier = usage(mode.kind);
+    if qualifier != NO_QUALIFIER {
+        edits.push(Edit { start: target.start, end: target.start, qualifier: qualifier });
+        let mut contiguous = true;
+        for i in marker.end..mode.start {
+            if !horizontal(byte(in bytes, i)) {
+                contiguous = false;
+                break;
+            }
+        }
+        if contiguous {
+            let mut start = marker.start;
+            while start != 0 && horizontal(byte(in bytes, wrapping_sub(start, 1))) {
+                start = wrapping_sub(start, 1);
+            }
+            edits.push(Edit { start: start, end: mode.end, qualifier: NO_QUALIFIER });
+            return;
+        }
+        erase(in bytes, mode, inout edits);
+    }
+    erase(in bytes, marker, inout edits);
+}
+
+fn collect_edits(in bytes: Slice[u8], in rows: ChunkSeq[Entry]) -> ChunkSeq[Edit] {
+    let mut edits = ChunkSeq::new[Edit]();
+    let bound_marker = LEGACY_BOUND_MARKER.as_bytes();
+    let bound_word = word_at(in bound_marker, 0, bound_marker.len());
+    for i in 0..rows.len() {
+        let mark = entry(in rows, i);
+        if mark.opaque {
+            continue;
+        }
+        if mark.kind == widen_u32(k_lower())
+            && wrapping_sub(mark.end, mark.start) == bound_marker.len()
+            && word_at(in bytes, mark.start, bound_marker.len()) == bound_word
+        {
+            let mode = entry(in rows, mark.next);
+            if usage(mode.kind) != NO_QUALIFIER {
+                erase(in bytes, mark, inout edits);
+            }
+        } else if mark.kind == widen_u32(k_at()) && mark.parent == NodeKind::TypeNode {
+            let previous = entry(in rows, mark.previous);
+            if previous.kind == widen_u32(k_fn()) {
+                move_usage(in bytes, mark, entry(in rows, mark.next), previous, inout edits);
+            }
+        } else if mark.kind == widen_u32(k_at_at()) {
+            let previous = entry(in rows, mark.previous);
+            let annotation = if previous.kind == NodeKind::ScriptCliRange {
+                entry(in rows, previous.previous)
+            } else {
+                previous
+            };
+            if annotation.kind == NodeKind::TypeNode {
+                let colon = entry(in rows, annotation.previous);
+                if colon.kind == widen_u32(k_colon()) && colon.previous != NO_ENTRY {
+                    move_usage(
+                        in bytes,
+                        mark,
+                        entry(in rows, mark.next),
+                        entry(in rows, colon.previous),
+                        inout edits
+                    );
+                }
+            }
+        }
+    }
+    edits
+}
+
+const NO_EDIT: Edit = Edit { start: 0, end: 0, qualifier: NO_QUALIFIER };
+
+fn edit_at(in edits: ChunkSeq[Edit], id: u64) -> Edit {
+    edits.try_get(id).unwrap_or(NO_EDIT)
+}
+
+fn min(a: u64, b: u64) -> u64 {
+    if a < b { a } else { b }
+}
+
+// Stable merge order matters for multiple edits at the same original byte.
+fn sort_edits(inout edits: ChunkSeq[Edit]) {
+    let count = edits.len();
+    let mut scratch = ChunkSeq::with_capacity[Edit](count);
+    let mut width: u64 = 1;
+    while width < count {
+        scratch.clear();
+        let mut block: u64 = 0;
+        while block < count {
+            let middle = min(count, wrapping_add(block, width));
+            let end = min(count, wrapping_add(middle, width));
+            let mut left = block;
+            let mut right = middle;
+            while left < middle || right < end {
+                if left < middle
+                    && (right == end
+                        || edit_at(in edits, left).start <= edit_at(in edits, right).start)
+                {
+                    scratch.push(edit_at(in edits, left));
+                    left = wrapping_add(left, 1);
+                } else {
+                    scratch.push(edit_at(in edits, right));
+                    right = wrapping_add(right, 1);
+                }
+            }
+            block = end;
+        }
+        swap(inout edits, inout scratch);
+        width = wrapping_mul(width, 2);
+    }
+}
+
+fn replacement(kind: u8) -> Str {
+    if kind == k_copy() {
+        "copy "
+    } else if kind == k_affine() {
+        "affine "
+    } else if kind == k_linear() {
+        "linear "
+    } else {
+        ""
+    }
+}
+
+fn render(in bytes: Slice[u8], in edits: ChunkSeq[Edit]) -> ChunkSeq[u8] {
+    let mut output = ChunkSeq::with_capacity[u8](bytes.len());
+    let mut consumed: u64 = 0;
+    for i in 0..edits.len() {
+        let edit = edit_at(in edits, i);
+        output.extend(in bytes[consumed..edit.start]);
+        output.extend(in replacement(edit.qualifier).as_bytes());
+        consumed = edit.end;
+    }
+    output.extend(in bytes[consumed..]);
+    output
+}
+
+// Return the migrated UTF-8 bytes, or the first syntax diagnostic's text.
+pub fn migrate_usage_modes(in source: Str) -> Result[ChunkSeq[u8], ChunkSeq[u8]] {
+    let bytes = source.as_bytes();
+    let mut edits = match parse_checked(in bytes) {
+        Result::Ok(p) => {
+            let rows = siblings(in p);
+            collect_edits(in bytes, in rows)
+        },
+        Result::Err(message) => return Result::Err(message),
+    };
+    sort_edits(inout edits);
+    let output = render(in bytes, in edits);
+    if edits.len() != 0 {
+        if let Result::Err(message) = parse_checked(in output.as_slice()) {
+            return Result::Err(message);
+        }
+    }
+    Result::Ok(output)
+}
