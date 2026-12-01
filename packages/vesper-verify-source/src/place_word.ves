@@ -11,7 +11,10 @@ use @vesper/sundance::word_proof::{
     unsigned_division_on_nonzero
 };
 use self::{PARAMETER_WORDS, PARAM_PASS_OFFSET, PARAM_PROJECTIONS_OFFSET, PARAM_TYPE_OFFSET};
-use self::word_region::{Action, Scope, BOX_BYTES, REGION_WORD_WIDTH};
+use self::word_region::{
+    Action, Scope, Revoked, CheckpointState, BOX_BYTES, BOX_IDENTITY_WORDS, MARK_IDENTITY_WORDS,
+    NO_CHECKPOINT, REGION_WORD_WIDTH
+};
 use self::word_contract::{
     type_width, Goal, MAX_SOURCE_GATES, WRAPPING_ADD, WRAPPING_SUB, WRAPPING_MUL,
     WRAPPING_SHIFT_LEFT, WRAPPING_SHIFT_RIGHT, SATURATING_ADD, SATURATING_SUB, SIGNED_TYPE
@@ -54,6 +57,8 @@ const JUMP_PREFIX: u64 = 2;
 const DIAMOND_PREDECESSORS: u64 = 2;
 struct State {
     regions: ChunkSeq[Scope],
+    revoked: ChunkSeq[Revoked],
+    checkpoints: ChunkSeq[CheckpointState],
     region_bytes: u64,
     result_width: u64,
     bound_index: u64,
@@ -224,6 +229,8 @@ pub fn return_paths(
     writable.resize(arity, false);
     let mut state = State {
         regions: ChunkSeq::new[Scope](),
+        revoked: ChunkSeq::new[Revoked](),
+        checkpoints: ChunkSeq::new[CheckpointState](),
         region_bytes: 0,
         result_width: if optional {
             wrapping_add(width, 1)
@@ -464,7 +471,7 @@ fn region_call(
         Action::RegionClose(cap) => {
             match state.regions.pop() {
                 Option::Some(scope) => {
-                    if scope.capability != cap {
+                    if scope.capability != cap || scope.checkpoint != NO_CHECKPOINT {
                         return Option::None;
                     }
                 },
@@ -500,11 +507,13 @@ fn region_call(
             {
                 return Option::None;
             }
+            // Keep an opaque box out of word operations and record its brand.
+            bits.push(scope.identity);
+            bits.push(scope.next_box);
+            scope.next_box = wrapping_add(scope.next_box, 1);
             if !state.regions.try_set(index, scope) {
                 return Option::None;
             }
-            // Keep an opaque box out of word operations and record its brand.
-            bits.push(scope.identity);
         },
         Action::RegionGetValue(cap, key) => {
             let scope = match region_scope(in state, cap) {
@@ -515,10 +524,19 @@ fn region_call(
                 Option::Some(v) => v,
                 Option::None => return Option::None,
             };
-            if bits.len() != wrapping_add(state.width, 1)
+            if bits.len() != wrapping_add(state.width, BOX_IDENTITY_WORDS)
                 || bits.try_get(state.width) != Option::Some(scope.identity)
             {
                 return Option::None;
+            }
+            let serial = bits.try_get(wrapping_add(state.width, 1))?;
+            for revoked in state.revoked {
+                if revoked.identity == scope.identity
+                    && serial >= revoked.first
+                    && serial < revoked.after
+                {
+                    return Option::None;
+                }
             }
             bits.truncate(state.width);
         },
@@ -536,6 +554,48 @@ fn region_call(
                     }
                 );
                 used = wrapping_shr_u64(used, 1);
+            }
+        },
+        Action::RegionCheckpoint(cap) => {
+            let (index, previous) = region_scope(in state, cap)?;
+            let mut scope = previous;
+            state.checkpoints.push(CheckpointState {
+                previous: scope.checkpoint,
+                saved_bytes: scope.used,
+                first_after_checkpoint: scope.next_box
+            });
+            scope.checkpoint = state.checkpoints.len();
+            bits.push(scope.identity);
+            bits.push(scope.checkpoint);
+            if !state.regions.try_set(index, scope) {
+                return Option::None;
+            }
+        },
+        Action::RegionFinishCheckpoint(cap, key, rewind) => {
+            let (index, previous) = region_scope(in state, cap)?;
+            let mut scope = previous;
+            let mark = ssa(in state.keys, in state.words, key)?;
+            if scope.checkpoint == NO_CHECKPOINT
+                || mark.len() != MARK_IDENTITY_WORDS
+                || mark.try_get(0) != Option::Some(scope.identity)
+                || mark.try_get(1) != Option::Some(scope.checkpoint)
+            {
+                return Option::None;
+            }
+            let saved = state.checkpoints.try_get(wrapping_sub(scope.checkpoint, 1))?;
+            if rewind {
+                scope.used = saved.saved_bytes;
+                if saved.first_after_checkpoint != scope.next_box {
+                    state.revoked.push(Revoked {
+                        identity: scope.identity,
+                        first: saved.first_after_checkpoint,
+                        after: scope.next_box
+                    });
+                }
+            }
+            scope.checkpoint = saved.previous;
+            if !state.regions.try_set(index, scope) {
+                return Option::None;
             }
         },
     }
@@ -920,7 +980,20 @@ fn path(
                 Option::Some(v) => v,
                 Option::None => return Option::None,
             };
-            if bits.len() == wrapping_add(state.width, 1) && state.result_width == state.width {
+            if bits.len() == MARK_IDENTITY_WORDS && state.width == REGION_WORD_WIDTH {
+                if state.regions.len() == 0
+                    || mode != TyPass::Sink
+                    || !self::word_region::watermark_type(in l, inst.ty)
+                {
+                    return Option::None;
+                }
+                state.keys.push(widen_u64(inst.dest));
+                state.words.push(sink bits);
+                continue;
+            }
+            if bits.len() == wrapping_add(state.width, BOX_IDENTITY_WORDS)
+                && state.result_width == state.width
+            {
                 if state.regions.len() == 0
                     || mode != TyPass::In
                     || !self::word_region::box_type(in l, inst.ty)
@@ -1312,6 +1385,8 @@ fn path(
     let mut regions = ChunkSeq::new[Scope]();
     regions.extend(in state.regions.as_slice());
     let region_bytes = state.region_bytes;
+    let revoked = state.revoked.len();
+    let checkpoints = state.checkpoints.len();
     if path(in l, inout state, inout g, inout memory, inout safety, yes, yes_path, stop)
         != Option::Some(true)
     {
@@ -1326,6 +1401,8 @@ fn path(
     state.slots.truncate(locals);
     state.regions = regions;
     state.region_bytes = region_bytes;
+    state.revoked.truncate(revoked);
+    state.checkpoints.truncate(checkpoints);
     path(in l, inout state, inout g, inout memory, inout safety, no, no_path, stop)
 }
 fn comparison_wire(

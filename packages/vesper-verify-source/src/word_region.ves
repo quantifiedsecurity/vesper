@@ -12,21 +12,42 @@ use self::word_effects::{Bound, Grade};
 const BOX: Str = "Region::box";
 const GET: Str = "Region::get";
 const USED: Str = "Region::used";
+const CHECKPOINT: Str = "Region::checkpoint";
+const COMMIT: Str = "Region::commit";
+const REWIND: Str = "Region::rewind";
 const CALL_HEADER_WORDS: u64 = 2;
 const CALL_TRAILER_WORDS: u64 = 2;
 const NO_ARGUMENT_WORDS: u64 = CALL_HEADER_WORDS + CALL_TRAILER_WORDS;
 const ARGUMENT_WORDS: u64 = 4;
 const PAYLOAD_ARGUMENT: u64 = 1;
 const BOX_TYPE_ARGUMENTS: u32 = 2;
+const MARK_TYPE_ARGUMENTS: u32 = 1;
 const U64_TYPE: Str = "u64";
 pub const BOX_BYTES: u64 = 8;
 pub const REGION_WORD_WIDTH: u64 = BOX_BYTES * 8;
+pub const BOX_IDENTITY_WORDS: u64 = 2;
+pub const MARK_IDENTITY_WORDS: u64 = 2;
+pub const NO_CHECKPOINT: u64 = 0;
 
 pub copy struct Scope {
     capability: u64,
     identity: u64,
     capacity: u64,
-    used: u64
+    used: u64,
+    next_box: u64,
+    checkpoint: u64
+}
+
+pub copy struct CheckpointState {
+    previous: u64,
+    saved_bytes: u64,
+    first_after_checkpoint: u64
+}
+
+pub copy struct Revoked {
+    identity: u64,
+    first: u64,
+    after: u64
 }
 
 pub copy enum Action {
@@ -34,7 +55,14 @@ pub copy enum Action {
     RegionClose(u64),
     RegionBoxValue(u64, u64),
     RegionGetValue(u64, u64),
-    RegionUsedBytes(u64)
+    RegionUsedBytes(u64),
+    RegionCheckpoint(u64),
+    RegionFinishCheckpoint(u64, u64, bool)
+}
+
+pub fn watermark_type(in l: L, ty: u32) -> bool {
+    let t = l.ctx.types.node(ty);
+    t.kind == TyKind::Named && t.name == l.ctx.world.k.watermark && t.n == MARK_TYPE_ARGUMENTS
 }
 
 pub fn box_type(in l: L, ty: u32) -> bool {
@@ -75,11 +103,17 @@ pub fn action(in l: L, inst: InstRow) -> Option[Action] {
                     capability: cap,
                     identity: widen_u64(wrapping_add(id, 1)),
                     capacity: capacity,
-                    used: 0
+                    used: 0,
+                    next_box: 0,
+                    checkpoint: NO_CHECKPOINT
                 }));
             }
         } else if word && l.ctx.names.spells(name, in USED.as_bytes()) {
             return Option::Some(Action::RegionUsedBytes(cap));
+        } else if watermark_type(in l, inst.ty)
+            && l.ctx.names.spells(name, in CHECKPOINT.as_bytes())
+        {
+            return Option::Some(Action::RegionCheckpoint(cap));
         }
         return Option::None;
     }
@@ -100,6 +134,13 @@ pub fn action(in l: L, inst: InstRow) -> Option[Action] {
         Option::Some(Action::RegionBoxValue(cap, key))
     } else if mode == TyPass::In && l.ctx.names.spells(name, in GET.as_bytes()) && word {
         Option::Some(Action::RegionGetValue(cap, key))
+    } else if mode == TyPass::Sink && inst.ty == l.ctx.types.unit {
+        let rewind = l.ctx.names.spells(name, in REWIND.as_bytes());
+        if rewind || l.ctx.names.spells(name, in COMMIT.as_bytes()) {
+            Option::Some(Action::RegionFinishCheckpoint(cap, key, rewind))
+        } else {
+            Option::None
+        }
     } else {
         Option::None
     }
