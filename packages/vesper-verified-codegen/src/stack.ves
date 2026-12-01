@@ -1,0 +1,216 @@
+// Peak stack below the caller of the verified x86-64 Linux entry.
+// The finalized LIR frame includes locals, spills and outgoing arguments.
+use @vesper/check-data::names::{Names, names_new};
+use @vesper/check-data::input::{Ctx, Reader};
+use @vesper/check-loops-atomics::stack::{Pair, StackFn, native_graph, finite_peak};
+use @vesper/place-ir::{Op, Program};
+use @vesper-std/bytes::{push_u64_le};
+use @vesper-std/collections::flat_table::{flat_table_new};
+use self::machine::{
+    Lowered, lowered_new, LIR_BRANCH_ZERO, LIR_CALL, LIR_ENTER, LIR_JUMP, LIR_LABEL
+};
+use self::evidence::{sites_new};
+use self::exprs::{ex_new};
+use self::lower::{lower_rows};
+use self::x86_64::{STACK_WORD_BYTES, CALL_FRAME_WORDS};
+
+const MAX_FRAME_BYTES: u64 = 2147483647;
+const MAX_FUNCTION_ID: u64 = 4294967294;
+const STACK_GRAPH_FUNCTION_LIMIT: u64 = 4096;
+const STACK_GRAPH_ROW_LIMIT: u64 = 250000;
+const INPUT_WORD_BYTES: u64 = 8;
+
+fn function_name(inout names: Names, in text: Slice[u8], start: u64, end: u64) -> u32 {
+    names.intern(in text[start..end])
+}
+
+pub fn x86_linux_stack_bytes(in lo: Lowered) -> Option[u64] {
+    if lo.starts.len() < 2
+        || lo.starts.len() != lo.name_at.len()
+        || lo.starts.try_get(0) != Option::Some(0)
+        || lo.starts.last() != Option::Some(lo.rows.len())
+    {
+        return Option::None;
+    }
+    let n = wrapping_sub(lo.starts.len(), 1);
+    if n > MAX_FUNCTION_ID {
+        return Option::None;
+    }
+    let mut index = flat_table_new[u64, u64]();
+    let mut names = names_new();
+    let mut graph = native_graph();
+    for f in 0..n {
+        let start = lo.starts.try_get(f).unwrap_or(0);
+        let end = lo.starts.try_get(wrapping_add(f, 1)).unwrap_or(0);
+        if start >= end || end > lo.rows.len() || wrapping_sub(end, start) < 2 {
+            return Option::None;
+        }
+        let row = lo.rows.try_get(start);
+        let prologue = lo.rows.try_get(wrapping_add(start, 1));
+        match (row, prologue) {
+            (Option::Some(label), Option::Some(frame)) => {
+                if label.tag != LIR_LABEL
+                    || frame.tag != LIR_ENTER
+                    || frame.f1 > wrapping_sub(MAX_FRAME_BYTES / STACK_WORD_BYTES, CALL_FRAME_WORDS)
+                    || index.insert(label.f1, f) != Option::None
+                {
+                    return Option::None;
+                }
+                let name_start = lo.name_at.try_get(f).unwrap_or(0);
+                let name_end = lo.name_at.try_get(wrapping_add(f, 1)).unwrap_or(0);
+                if name_start >= name_end || name_end > lo.names.len() {
+                    return Option::None;
+                }
+                let previous_names = names.len();
+                let symbol = function_name(
+                    inout names,
+                    in lo.names.as_slice(),
+                    name_start,
+                    name_end
+                );
+                if names.len() == previous_names {
+                    return Option::None;
+                }
+                let bytes = wrapping_mul(
+                    wrapping_add(frame.f1, CALL_FRAME_WORDS),
+                    STACK_WORD_BYTES
+                );
+                graph.fns.push(StackFn {
+                    id: wrapping_u32(f),
+                    name: symbol,
+                    frame: wrapping_u32(bytes)
+                });
+                if label.f1 == lo.entry_label {
+                    graph.roots.push(Pair { key: symbol, value: 0 });
+                }
+            },
+            _ => return Option::None,
+        }
+    }
+    for f in 0..n {
+        let start = lo.starts.try_get(f).unwrap_or(0);
+        let end = lo.starts.try_get(wrapping_add(f, 1)).unwrap_or(0);
+        for i in wrapping_add(start, 2)..end {
+            let row = match lo.rows.try_get(i) {
+                Option::Some(v) => v,
+                Option::None => return Option::None,
+            };
+            if row.tag == LIR_CALL {
+                match index.get(row.f1) {
+                    Option::Some(target) => {
+                        graph.calls.push(f);
+                        graph.calls.push(target);
+                    },
+                    Option::None => return Option::None,
+                }
+            } else if row.tag == LIR_ENTER
+                || (row.tag == LIR_JUMP && index.contains_key(row.f1))
+                || (row.tag == LIR_BRANCH_ZERO && index.contains_key(row.f2))
+            {
+                return Option::None;
+            }
+        }
+    }
+    finite_peak(in graph, in names)
+}
+
+// This input comes from checked Place IR. Unresolved calls and operations
+// requiring handler expression or evidence rows are refused by this entry.
+pub fn x86_linux_stack_of_program(sink c: Ctx, sink p: Program, in entry: Str) -> Option[u64] {
+    for i in 0..p.insts.len() {
+        let op = p.inst(i).op;
+        if op == Op::Handle || op == Op::Closure || op == Op::Indirect {
+            return Option::None;
+        }
+    }
+    let mut config = ChunkSeq::new[u8]();
+    push_u64_le(inout config, entry.len());
+    config.extend(in entry.as_bytes());
+    for _ in 0..wrapping_sub(INPUT_WORD_BYTES, entry.len() % INPUT_WORD_BYTES) % INPUT_WORD_BYTES {
+        config.push(0);
+    }
+    push_u64_le(inout config, STACK_GRAPH_FUNCTION_LIMIT);
+    push_u64_le(inout config, STACK_GRAPH_ROW_LIMIT);
+    // No region prelude and no declared externals.
+    push_u64_le(inout config, 0);
+    push_u64_le(inout config, 0);
+    let mut reader = Reader { pos: 0 };
+    let mut rows = lowered_new();
+    let errors = lower_rows(
+        sink c,
+        sink p,
+        ex_new(),
+        sites_new(),
+        inout reader,
+        in config.as_slice(),
+        inout rows
+    );
+    if errors.len() != 0 {
+        return Option::None;
+    }
+    x86_linux_stack_bytes(in rows)
+}
+
+test {
+    use self::machine::{Lir, LIR_RETURN};
+
+    fn line(tag: u8, value: u64) -> Lir {
+        Lir { tag: tag, op: 0, kind: 0, f1: value, f2: 0, f3: 0 }
+    }
+
+    fn function(inout lo: Lowered, in name: Str, label: u64, words: u64) {
+        lo.starts.push(lo.rows.len());
+        lo.name_at.push(lo.names.len());
+        lo.names.extend(in name.as_bytes());
+        lo.rows.push(line(LIR_LABEL, label));
+        lo.rows.push(line(LIR_ENTER, words));
+    }
+
+    fn finish(inout lo: Lowered, entry: u64) {
+        lo.entry_label = entry;
+        lo.starts.push(lo.rows.len());
+        lo.name_at.push(lo.names.len());
+    }
+
+    fn test_stack_counts_maximum_sibling_and_nested_frames() -> bool {
+        let mut lo = lowered_new();
+        function(inout lo, in "root", 4, 4);
+        lo.rows.push(line(LIR_CALL, 5));
+        lo.rows.push(line(LIR_CALL, 6));
+        lo.rows.push(line(LIR_RETURN, 0));
+        function(inout lo, in "a", 5, 6);
+        lo.rows.push(line(LIR_CALL, 7));
+        lo.rows.push(line(LIR_RETURN, 0));
+        function(inout lo, in "b", 6, 2);
+        lo.rows.push(line(LIR_RETURN, 0));
+        function(inout lo, in "c", 7, 0);
+        lo.rows.push(line(LIR_RETURN, 0));
+        finish(inout lo, 4);
+        x86_linux_stack_bytes(in lo) == Option::Some(128)
+    }
+
+    fn test_stack_reuses_frame_across_local_backedge() -> bool {
+        let mut lo = lowered_new();
+        function(inout lo, in "root", 4, 2);
+        lo.rows.push(line(LIR_LABEL, 5));
+        lo.rows.push(line(LIR_JUMP, 5));
+        finish(inout lo, 4);
+        x86_linux_stack_bytes(in lo) == Option::Some(32)
+    }
+
+    fn test_stack_rejects_recursive_call_graph() -> bool {
+        let mut lo = lowered_new();
+        function(inout lo, in "root", 4, 2);
+        lo.rows.push(line(LIR_CALL, 4));
+        finish(inout lo, 4);
+        x86_linux_stack_bytes(in lo) == Option::None
+    }
+
+    fn test_stack_rejects_missing_callee() -> bool {
+        let mut lo = lowered_new();
+        function(inout lo, in "root", 4, 2);
+        lo.rows.push(line(LIR_CALL, 7));
+        finish(inout lo, 4);
+        x86_linux_stack_bytes(in lo) == Option::None
+    }
+}
