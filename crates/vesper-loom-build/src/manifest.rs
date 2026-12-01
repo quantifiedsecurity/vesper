@@ -36,12 +36,11 @@ impl ResultManifest {
     /// the decoded value, with the expected schema tag.
     pub fn decode(bytes: &[u8]) -> Result<Self, String> {
         let m: ResultManifest = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
-        if m.schema != RESULT_MANIFEST_SCHEMA {
-            return Err(format!("unknown manifest schema `{}`", m.schema));
+        let encoded = m.encode();
+        match crate::binding::build_manifest_decode_check(&m.schema, &encoded, bytes) {
+            0 => Ok(m),
+            1 => Err(format!("unknown manifest schema `{}`", m.schema)),
+            _ => Err("manifest is not canonically encoded".into()),
         }
-        if m.encode() != bytes {
-            return Err("manifest is not canonically encoded".into());
-        }
-        Ok(m)
     }
 }

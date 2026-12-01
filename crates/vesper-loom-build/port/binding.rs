@@ -24,6 +24,7 @@ unsafe extern "C" {
     fn vesper_loom_build_build_guest_paths_overlap(a: *mut u64, b: *mut u64) -> i64;
     fn vesper_loom_build_build_identity_missing_mask(builder_source: *mut u64, sandbox_source: *mut u64, cas_source: *mut u64, engine_dependencies: *mut u64, rustc: *mut u64, host_target: *mut u64) -> i64;
     fn vesper_loom_build_build_label_ok(value: *mut u64, allow_empty: i64) -> i64;
+    fn vesper_loom_build_build_manifest_decode_check(schema: *mut u64, encoded: *mut u64, raw: *mut u64) -> i64;
     fn vesper_loom_build_build_request_header_check(version_ok: i64, protocol_ok: i64, is_build_script: i64, network_denied: i64, component: *mut u64) -> i64;
     fn vesper_loom_build_build_zero_limit(fuel: i64, max_memory_bytes: i64, max_instances: i64, max_stdio_bytes: i64, max_output_entries: i64, wall_clock_backstop_ns: i64) -> i64;
 }
@@ -74,6 +75,15 @@ pub fn build_label_ok(value: &str, allow_empty: bool) -> bool {
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_str(value, |view_value| unsafe { vesper_loom_build_build_label_ok(view_value, allow_empty as i64) });
     raw != 0
+}
+
+/// Calls `build_manifest_decode_check` of the Vesper library `loom_build` (`vesper_loom_build_build_manifest_decode_check`).
+pub fn build_manifest_decode_check(schema: &str, encoded: &[u8], raw: &[u8]) -> u64 {
+    // SAFETY: `vesper_loom_build_build_manifest_decode_check` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw_ = vesper_port_abi::with_str(schema, |view_schema| vesper_port_abi::with_slice(encoded, |view_encoded| vesper_port_abi::with_slice(raw, |view_raw| unsafe { vesper_loom_build_build_manifest_decode_check(view_schema, view_encoded, view_raw) })));
+    raw_ as u64
 }
 
 /// Calls `build_request_header_check` of the Vesper library `loom_build` (`vesper_loom_build_build_request_header_check`).
