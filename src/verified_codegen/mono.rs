@@ -72,6 +72,17 @@ fn subst(t: &Type, vars: &Vars) -> Type {
 pub(crate) fn instantiate(f: &FunctionIr, name: String, vars: &Vars) -> FunctionIr {
     let mut g = f.clone();
     g.name = name;
+    // A `return` that leaves the function itself leaves the instance (the
+    // owner is the name `exit_to` finds the function's exit target by).
+    for b in &mut g.blocks {
+        for i in &mut b.instructions {
+            if let Op::Exit { owner, .. } = &mut i.op
+                && *owner == f.name
+            {
+                owner.clone_from(&g.name);
+            }
+        }
+    }
     if vars.is_empty() {
         return g;
     }

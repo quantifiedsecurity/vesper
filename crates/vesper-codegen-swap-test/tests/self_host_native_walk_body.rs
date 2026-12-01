@@ -5499,6 +5499,14 @@ fn tagged[T: mod copy](x: T, k: i64) -> i64 {
 fn first[T: mod copy](p: Pair[T]) -> T {
     p.a
 }
+fn early[T: mod copy](x: Option[T], k: i64) -> i64 {
+    match x {
+        Option::Some(v) => wrapping_add(k, 1),
+        _ => {
+            return 0;
+        },
+    }
+}
 fn swap[T: mod copy](p: Pair[T]) -> Pair[T] {
     Pair { a: p.b, b: p.a }
 }
@@ -5520,11 +5528,14 @@ fn main() -> i64 {
     let g: i64 = nth(p, 3);
     let q: Pair[u8] = swap(Pair { a: 1, b: 2 });
     let h: i64 = id(a);
+    let none: Option[u8] = Option::None;
+    let k1: i64 = early(Option::Some(3), 5);
+    let k2: i64 = early(none, 9);
     let dd: i64 = if d > 2.0 { 1 } else { 0 };
     let cc: i64 = if c { 1 } else { 0 };
     wrapping_add(
         wrapping_add(wrapping_add(a, widen_i64(b)), wrapping_add(cc, dd)),
-        wrapping_add(wrapping_add(e, f), wrapping_add(wrapping_add(g, h), widen_i64(q.a))),
+        wrapping_add(wrapping_add(e, f), wrapping_add(wrapping_add(g, h), wrapping_add(widen_i64(q.a), wrapping_add(k1, k2)))),
     )
 }
 ";
@@ -5565,7 +5576,7 @@ fn vesper_generic_instances_match() {
 /// four) at both optimizer settings, once per comparison (a JIT-running
 /// host compares each setting twice). The `Pair` instances wait on plain
 /// generic products in the planner (#2689).
-const MIN_GENERIC_INSTANCES: u64 = 14;
+const MIN_GENERIC_INSTANCES: u64 = 16;
 
 // #2653: a slice's `try_get` fused with its block's `match`
 // (`seq_native::fused_reads`): the bounds check and element address in
