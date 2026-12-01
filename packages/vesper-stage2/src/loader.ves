@@ -5,6 +5,7 @@
 use @vesper/ast::lower::{lower_source};
 use @vesper/check-collect::prelude::{PARALLEL_FOR, declares_workers, needs_workers, uses_of};
 use @vesper/check-data::util::{stage2_heap_mark, stage2_heap_reset};
+use @vesper/check-data::names::{GENERATED_PRELUDE_FILE, GENERATOR_TRAIT_SOURCE_PREFIX};
 use @vesper/check-names-packages::{resolve_sugar_imports_bytes};
 use @vesper/preludes::{
     atomics_source, option_source, streaming_source, strings_source, telemetrable_source,
@@ -21,8 +22,6 @@ use @vesper/sugar::driver::{
 
 use @vesper-std/fs::{IoError, kind_dir, kind_file, kind_symlink, read_path};
 use @vesper-std/fs::walk::{Entries, entry_count, entry_join, entry_kind, entry_path, list_dir_path};
-
-pub const GENERATED_PRELUDE_FILE: Str = "$string_prelude.ves";
 
 fn put_u64(inout o: ChunkSeq[u8], v: u64) {
     for k in 0..8 {
@@ -2758,9 +2757,11 @@ fn streaming_name(in tok: Slice[u8]) -> u64 {
     }
 }
 
-fn scan_streaming_names(in src: Slice[u8]) -> (u64, u64) {
+fn scan_streaming_names(in src: Slice[u8]) -> (u64, u64, bool) {
     let mut mentions: u64 = 0;
     let mut declares: u64 = 0;
+    let mut generators = false;
+    let mut after_gen = false;
     let mut pos: u64 = 0;
     let mut after_decl = false;
     let mut colons: u64 = 0;
@@ -2771,6 +2772,7 @@ fn scan_streaming_names(in src: Slice[u8]) -> (u64, u64) {
             pos = next;
             if byte == QUOTE_BYTE {
                 after_decl = false;
+                after_gen = false;
                 colons = 0;
             }
             continue;
@@ -2782,6 +2784,8 @@ fn scan_streaming_names(in src: Slice[u8]) -> (u64, u64) {
             }
             let tok = src[start..pos];
             let name = streaming_name(in tok);
+            generators = generators || (after_gen && eq_bytes(in tok, in "fn".as_bytes()));
+            after_gen = eq_bytes(in tok, in "gen".as_bytes());
             if after_decl {
                 declares = declares | name;
             } else if colons < STREAM_PATH_SEPARATOR {
@@ -2793,17 +2797,23 @@ fn scan_streaming_names(in src: Slice[u8]) -> (u64, u64) {
             pos = pos +% 1;
             if !is_space_byte(byte) {
                 after_decl = false;
+                after_gen = false;
                 colons = if byte == colon_byte() { colons +% 1 } else { 0 };
             }
         }
     }
-    (mentions, declares)
+    (mentions, declares, generators)
 }
 
 const STREAM_PATH_SEPARATOR: u64 = 2;
 const STREAM_DECL_END: Str = "}";
 
-fn append_streaming_declarations(in text: Slice[u8], wanted: u64, inout dst: ChunkSeq[u8]) {
+fn append_streaming_declarations(
+    in text: Slice[u8],
+    wanted: u64,
+    hidden: u64,
+    inout dst: ChunkSeq[u8]
+) {
     let mut line: u64 = 0;
     let mut emit = false;
     while line < text.len() {
@@ -2812,12 +2822,21 @@ fn append_streaming_declarations(in text: Slice[u8], wanted: u64, inout dst: Chu
             end = end +% 1;
         }
         let content = text[line..end];
+        let mut hide_name = false;
         if !emit {
-            let (_, declaration) = scan_streaming_names(in content);
+            let (_, declaration, _) = scan_streaming_names(in content);
             emit = declaration & wanted != 0;
+            hide_name = declaration & hidden != 0;
         }
         if emit {
-            dst.extend(in content);
+            if hide_name {
+                let head = "pub trait ".as_bytes();
+                dst.extend(in head);
+                dst.extend(in GENERATOR_TRAIT_SOURCE_PREFIX.as_bytes());
+                dst.extend(content[head.len()..content.len()]);
+            } else {
+                dst.extend(in content);
+            }
             dst.push(NEWLINE);
             if eq_bytes(in content, in STREAM_DECL_END.as_bytes()) {
                 emit = false;
@@ -2830,18 +2849,30 @@ fn append_streaming_declarations(in text: Slice[u8], wanted: u64, inout dst: Chu
 fn append_streaming_prelude(in mods: ChunkSeq[ModEntry], inout dst: ChunkSeq[u8]) -> bool {
     let mut mentions: u64 = 0;
     let mut declares: u64 = 0;
+    let mut generators = false;
     for i in 0..mods.len() {
         if let Option::Some(module) = mods.try_get(i) {
-            let (used, defined) = scan_streaming_names(in module.text.as_slice());
+            let (used, defined, generated) = scan_streaming_names(in module.text.as_slice());
             mentions = mentions | used;
             declares = declares | defined;
+            generators = generators || generated;
         }
     }
-    let wanted = mentions & ~declares;
+    let implicit = if generators {
+        StreamingName::PullStream | StreamingName::EffectfulStream | StreamingName::FallibleStream
+    } else {
+        StreamingName::NoStreamName
+    };
+    let wanted = (mentions & ~declares) | implicit;
     if wanted == 0 {
         return false;
     }
-    append_streaming_declarations(in streaming_source().as_bytes(), wanted, inout dst);
+    append_streaming_declarations(
+        in streaming_source().as_bytes(),
+        wanted,
+        implicit & declares,
+        inout dst
+    );
     true
 }
 
@@ -4398,14 +4429,15 @@ fn encode_package_graph(
 test {
     fn test_streaming_prelude_injects_only_unshadowed_names() -> bool {
         let source = "trait Stream[T] { fn read(in self) -> T; }\nfn f() eff [Emit[i64]] {} // Sink\n";
-        let (mentions, declares) = scan_streaming_names(in source.as_bytes());
+        let (mentions, declares, _) = scan_streaming_names(in source.as_bytes());
         let mut selected = ChunkSeq::new[u8]();
         append_streaming_declarations(
             in streaming_source().as_bytes(),
             mentions & ~declares,
+            StreamingName::NoStreamName,
             inout selected
         );
-        let (_, injected) = scan_streaming_names(in selected.as_slice());
+        let (_, injected, _) = scan_streaming_names(in selected.as_slice());
         declares == StreamingName::PullStream && injected == StreamingName::EmitEffect
     }
 

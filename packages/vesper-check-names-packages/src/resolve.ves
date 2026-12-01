@@ -7,12 +7,17 @@
 // `emit` or drops it.
 
 use @vesper-std/intern::{symbol_from_id};
+use @vesper/check-data::names::{
+    GENERATED_PRELUDE_FILE, GENERATOR_TRAIT_INTERNAL_PREFIX, GENERATOR_TRAIT_SOURCE_PREFIX
+};
 use self::state::{
     St, at32, at64, at8, const_of, const_prefix, intern_buf, intern_str, join_path, kind_both,
     kind_has, kind_sugar, kind_value, emit, err, find_module, hi, inc, lo, mod_path_into,
     mod_path_len, mod_seg, n32, none, pair, push_decimal, push_sym, sym_byte, sym_len, sym_less,
-    sym_path_split, sym_slice, sym_starts, w
+    sym_path_split, sym_slice, sym_starts, kind_trait, w
 };
+
+const STREAM_LIBRARY_PACKAGE: Str = "@vesper-std/stream";
 
 pub fn no_key() -> u64 {
     18446744073709551615
@@ -130,6 +135,44 @@ pub fn is_generated(in loader: St, module: u32) -> bool {
     sym_len(in loader, display) != 0 && sym_byte(in loader, display, 0) == generated_file_marker()
 }
 
+pub fn generator_trait_prelude(in loader: St, module: u32) -> bool {
+    let file = at32(in loader.mod_file, w(module));
+    let display = at32(in loader.file_display, w(file));
+    loader.interner.symbol_eq(symbol_from_id(display), in GENERATED_PRELUDE_FILE)
+}
+
+// Synthetic conformances use the library declaration when loaded, or the
+// compiler prelude. No module-local trait or import can capture this lookup.
+pub fn generator_trait(inout loader: St, name: u32) -> u32 {
+    let mut title = String::new();
+    title.push_str(in GENERATOR_TRAIT_SOURCE_PREFIX);
+    push_sym(in loader, name, inout title);
+    let hidden_name = intern_str(inout loader, in title.as_str());
+    let mut prelude = none();
+    for i in 0..loader.mod_pkg.len() {
+        let module = n32(i);
+        let key = pair(module, name);
+        if generator_trait_prelude(in loader, module) {
+            let hidden_key = pair(module, hidden_name);
+            if kind_has(loader.item_kind.get(hidden_key).unwrap_or(0), kind_trait()) {
+                prelude = name_of(inout loader, hidden_key);
+            } else if kind_has(loader.item_kind.get(key).unwrap_or(0), kind_trait()) {
+                prelude = name;
+            }
+        } else if mod_path_len(in loader, module) == 0
+            && kind_has(loader.item_kind.get(key).unwrap_or(0), kind_trait())
+            && loader.public.contains_key(key)
+        {
+            let package = at32(in loader.mod_pkg, i);
+            let package_name = at32(in loader.pkg_name, w(package));
+            if loader.interner.symbol_eq(symbol_from_id(package_name), in STREAM_LIBRARY_PACKAGE) {
+                return name_of(inout loader, key);
+            }
+        }
+    }
+    prelude
+}
+
 // `Resolver::name_of`: its root re-export name, its plain name in the root
 // package's root module or a generated prelude module, else the mangled
 // name.
@@ -145,6 +188,16 @@ pub fn name_of(inout loader: St, key: u64) -> u32 {
     }
     let module = hi(key);
     let item = lo(key);
+    if generator_trait_prelude(in loader, module)
+        && sym_starts(in loader, item, in GENERATOR_TRAIT_SOURCE_PREFIX)
+    {
+        let mut name = String::new();
+        name.push_str(in GENERATOR_TRAIT_INTERNAL_PREFIX);
+        let start = GENERATOR_TRAIT_SOURCE_PREFIX.len();
+        let short = sym_slice(inout loader, item, start, sym_len(in loader, item));
+        push_sym(in loader, short, inout name);
+        return intern_str(inout loader, in name.as_str());
+    }
     if module == loader.root_mod || is_generated(in loader, module) {
         return item;
     }

@@ -22,7 +22,7 @@
 use @vesper/check-data::util::{stage2_heap_mark, stage2_heap_reset, stage2_heap_swap};
 use @vesper/check-data::names::{
     ARRAY_LENGTH_MARKER, CHECKED_INDEX, CHECKED_INDEX_MUT, HANDLER_HEAD, HANDLER_SELECTION,
-    OR_PATTERN, PATTERN_REST, STRUCT_BASE
+    OR_PATTERN, PATTERN_REST, STRUCT_BASE, GENERATOR_STREAM_PACKAGE
 };
 use @vesper/check-data::types::{TyPass};
 use self::{
@@ -1752,6 +1752,7 @@ const NO_FIELD_TEMPERATURE: u8 = 0;
 const ADT_ITEM: u8 = 1;
 const FN_ITEM: u8 = 2;
 const IMPL_ITEM: u8 = 4;
+const CONFORMANCE_ITEM: u8 = 6;
 const EX_STRUCT: u8 = 4;
 const EX_ASSIGN: u8 = 12;
 const EX_MATCH: u8 = 14;
@@ -1767,6 +1768,7 @@ const PAT_LITERAL: u8 = 3;
 const GENERATOR_UNSUPPORTED_CODE: u8 = 2;
 const GENERATOR_INFER_CODE: u8 = 200;
 const GENERATOR_MAX_DEFAULT_I64: u64 = 9223372036854775807;
+const RESULT_TYPE_ARGUMENTS: u64 = 2;
 const INFERRED_TYPE: u8 = 5;
 
 struct GeneratorStep {
@@ -2399,17 +2401,21 @@ fn generator_option(inout l: L, start: u64, item: u32, value: u32) -> u32 {
         let absent = l.ast.names.intern(in "Option::None").id();
         return generator_name(inout l, start, absent);
     }
-    let some = l.ast.names.intern(in "Option::Some").id();
-    let callee = generator_name(inout l, start, some);
+    let types = mark(in l);
+    push(inout l, item);
+    let types = list_from(inout l, types);
+    generator_variant(inout l, start, "Option::Some", types, value)
+}
+
+fn generator_variant(inout l: L, start: u64, variant: Str, types: u32, value: u32) -> u32 {
+    let name = l.ast.names.intern(in variant).id();
+    let callee = generator_name(inout l, start, name);
     let args = mark(in l);
     let arg = l.ast
         .args
         .alloc(ArgNode { pass: TyPass::Sink, explicit: true, expr: value, projections: 0 });
     push(inout l, arg.raw());
     let arguments = list_from(inout l, args);
-    let types = mark(in l);
-    push(inout l, item);
-    let types = list_from(inout l, types);
     mk(inout l, EX_CALL, start, generator_at(in l), callee, types, arguments)
 }
 
@@ -2692,6 +2698,140 @@ fn generator_next(
     next.raw()
 }
 
+fn generator_conformance(inout l: L, state: u32, step: FnNode, args: u32, trait_name: Str) {
+    let package = l.ast.names.intern(in GENERATOR_STREAM_PACKAGE).id();
+    let name = l.ast.names.intern(in trait_name).id();
+    let trait_ref = l.ast
+        .trait_refs
+        .alloc(TraitRefNode { package, name, args, start: step.start, end: step.end });
+    let method = l.ast.fns.alloc(step);
+    let methods = mark(in l);
+    push(inout l, method.raw());
+    let methods = list_from(inout l, methods);
+    let conf = l.ast.confs.alloc(ConfNode {
+        model: none(),
+        public: false,
+        generics: 0,
+        trait_ref: trait_ref.raw(),
+        self_ty: state,
+        wheres: 0,
+        assoc: 0,
+        methods,
+        start: step.start,
+        end: step.end
+    });
+    let entry = item_node(inout l, CONFORMANCE_ITEM, conf.raw());
+    l.extra.push(entry);
+}
+
+fn generator_forwarder(inout l: L, state: u32, step: FnNode) -> FnNode {
+    let receiver = l.ast.names.intern(in "self").id();
+    let parameter = l.ast.params.alloc(ParamNode {
+        name: receiver,
+        pass: TyPass::Inout,
+        projections: 0,
+        projection_passes: 0,
+        ty: state,
+        start: step.start,
+        end: step.end
+    });
+    let params = mark(in l);
+    push(inout l, parameter.raw());
+    let params = list_from(inout l, params);
+    let start = w(step.start);
+    let self_value = generator_name(inout l, start, receiver);
+    let mode = l.ast.names.intern(in receiver_marker(EXPLICIT_PASS_BASE +% TyPass::Inout)).id();
+    let place = mk(inout l, EX_UNARY, start, generator_at(in l), mode, self_value, none());
+    let callee = mk(inout l, EX_FIELD, start, generator_at(in l), place, step.name, none());
+    let body = mk(inout l, EX_CALL, start, generator_at(in l), callee, 0, 0);
+    FnNode {
+        name: step.name,
+        fip: false,
+        generics: 0,
+        params,
+        result: step.result,
+        effects: step.effects,
+        body,
+        start: step.start,
+        end: step.end
+    }
+}
+
+fn generator_stream_conformances(inout l: L, state: u32, item: u32, next: u32) {
+    let step = fn_at(in l, next);
+    let args = mark(in l);
+    push(inout l, item);
+    let row = l.ast
+        .types
+        .alloc(TypeNode { kind: TYPE_ROW, a: step.effects, b: none(), c: none(), d: none() });
+    push(inout l, row.raw());
+    let args = list_from(inout l, args);
+    let method = generator_forwarder(inout l, state, step);
+    generator_conformance(inout l, state, method, args, "EffStream");
+    if let Option::Some(row) = l.ast.effects.get(idx_from_raw[EffectsNode](step.effects)) {
+        if row.instances == 0 && row.tail == none() {
+            let args = mark(in l);
+            push(inout l, item);
+            let args = list_from(inout l, args);
+            let method = generator_forwarder(inout l, state, step);
+            generator_conformance(inout l, state, method, args, "Stream");
+            generator_try_conformance(inout l, state, item, step);
+        }
+    }
+}
+
+fn generator_try_conformance(inout l: L, state: u32, item: u32, step: FnNode) {
+    let result = type_at(in l.ast, item);
+    if result.kind != TYPE_NAMED
+        || !l.ast.names.symbol_eq(symbol_from_id(result.a), in "Result")
+        || list_len(in l.ast, result.b) != RESULT_TYPE_ARGUMENTS
+    {
+        return;
+    }
+    let ok = list_at(in l.ast, result.b, 0);
+    let error = list_at(in l.ast, result.b, 1);
+    let optional = generator_option_type(inout l, ok);
+    let args = mark(in l);
+    push(inout l, optional);
+    push(inout l, error);
+    let args = list_from(inout l, args);
+    let mut method = generator_forwarder(inout l, state, step);
+    method.name = l.ast.names.intern(in "try_next").id();
+    method.result = named(inout l, result.a, args);
+    method.body = generator_try_body(inout l, w(step.start), method.body, ok, args);
+    generator_conformance(inout l, state, method, result.b, "TryStream");
+}
+
+fn generator_try_body(inout l: L, start: u64, step: u32, item: u32, args: u32) -> u32 {
+    let binder = l.ast.names.intern(in GENERATOR_ITEM).id();
+    let payload = mkp(inout l, PAT_BIND, start, start, binder, none(), none());
+    let (some, absent) = option_payload_patterns(inout l, payload, start);
+    let ok = single_payload_pattern(inout l, start, "Result::Ok", payload);
+    let error = single_payload_pattern(inout l, start, "Result::Err", payload);
+    let item_value = generator_name(inout l, start, binder);
+    let optional = generator_option(inout l, start, item, item_value);
+    let success = generator_variant(inout l, start, "Result::Ok", args, optional);
+    let error_value = generator_name(inout l, start, binder);
+    let fail = generator_variant(inout l, start, "Result::Err", args, error_value);
+    let arms = option_arms(inout l, ok, success, error, fail);
+    let payload_value = generator_name(inout l, start, binder);
+    let select = mk(inout l, EX_MATCH, start, generator_at(in l), payload_value, arms, none());
+    let empty = generator_option(inout l, start, item, none());
+    let done = generator_variant(inout l, start, "Result::Ok", args, empty);
+    let arms = option_arms(inout l, some, select, absent, done);
+    mk(inout l, EX_MATCH, start, generator_at(in l), step, arms, none())
+}
+
+fn single_payload_pattern(inout l: L, start: u64, variant: Str, payload: u32) -> u32 {
+    let name = l.ast.names.intern(in variant).id();
+    let field = l.ast.names.intern(in "0").id();
+    let fields = mark(in l);
+    push(inout l, field);
+    push(inout l, payload);
+    let fields = list_from(inout l, fields);
+    mkp(inout l, PAT_CONSTRUCTOR, start, start, name, fields, 0)
+}
+
 fn generator_frame(
     inout l: L,
     id: u32,
@@ -2777,6 +2917,7 @@ fn generator_frame(
     let implementation = l.ast.impls.alloc(ImplNode { ty: state_ty, generics: 0, methods });
     let implementation = item_node(inout l, IMPL_ITEM, implementation.raw());
     l.extra.push(implementation);
+    generator_stream_conformances(inout l, state_ty, frame.item, next);
     let initial = mark(in l);
     push(inout l, state);
     let zero = generator_number(inout l, frame.start, false, 0);
@@ -5999,14 +6140,8 @@ fn option_patterns(inout l: L, binder_name: u32, op_start: u64) -> (u32, u32) {
 }
 
 fn option_payload_patterns(inout l: L, payload: u32, op_start: u64) -> (u32, u32) {
-    let some_name = l.ast.names.intern(in "Option::Some").id();
+    let some = single_payload_pattern(inout l, op_start, "Option::Some", payload);
     let none_name = l.ast.names.intern(in "Option::None").id();
-    let field = l.ast.names.intern(in "0").id();
-    let fields_mark = mark(in l);
-    push(inout l, field);
-    push(inout l, payload);
-    let fields = list_from(inout l, fields_mark);
-    let some = mkp(inout l, 5, op_start, op_start, some_name, fields, 0);
     let absent = mkp(inout l, 5, op_start, op_start, none_name, 0, 0);
     (some, absent)
 }

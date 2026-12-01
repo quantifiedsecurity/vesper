@@ -17,7 +17,8 @@ use @vesper/ast::{
     PROJECTION_TRAIT, DYN_TYPE_NAME
 };
 use @vesper/ast::lower::{type_leaves};
-use @vesper/check-data::names::{ARRAY_LENGTH_MARKER};
+use @vesper/check-data::names::{ARRAY_LENGTH_MARKER, GENERATOR_STREAM_PACKAGE};
+use @vesper-std/intern::{symbol_from_id};
 use @vesper-std/arena::{idx_from_raw};
 use self::state::{
     St, CONST_FLAG_CONTAINS_PREFIX, CONST_FLAG_FUNCTION, at32, at64, at8, const_flags, const_of,
@@ -25,7 +26,9 @@ use self::state::{
     n32, none, pair, push_sym, sym_byte, sym_len, sym_path_split, sym_slice, sym_starts, w
 };
 use self::load::{adt_at, back, effect_decl_at, fn_at, tr};
-use self::resolve::{qualified, sugar_name, unknown_import};
+use self::resolve::{
+    generator_trait, generator_trait_prelude, name_of, qualified, sugar_name, unknown_import
+};
 
 fn file(in loader: St) -> u32 {
     at32(in loader.mod_file, w(loader.cur_module))
@@ -1047,7 +1050,9 @@ pub fn trait_ref(inout loader: St, inout ast: Ast, tref_id: u32) {
         node.end = wrapping_sub(node.end, loader.shift);
     }
     let name = tr(inout loader, in ast, node.name);
-    let path = if node.package == ast_none() {
+    let synthetic = node.package != ast_none()
+        && ast.names.symbol_eq(symbol_from_id(node.package), in GENERATOR_STREAM_PACKAGE);
+    let path = if node.package == ast_none() || synthetic {
         name
     } else {
         let package = tr(inout loader, in ast, node.package);
@@ -1057,8 +1062,12 @@ pub fn trait_ref(inout loader: St, inout ast: Ast, tref_id: u32) {
         push_sym(in loader, name, inout qualified_name);
         intern_str(inout loader, in qualified_name)
     };
-    let target = scoped_name(inout loader, path, node.start, node.end, kind_trait());
-    if target != path {
+    let target = if synthetic {
+        generator_trait(inout loader, name)
+    } else {
+        scoped_name(inout loader, path, node.start, node.end, kind_trait())
+    };
+    if synthetic && target != none() || !synthetic && target != path {
         node.name = back(inout loader, inout ast, target);
         node.package = ast_none();
     }
@@ -1187,7 +1196,13 @@ pub fn item(inout loader: St, inout ast: Ast, kind: u8, node: u32) {
                 end: 0
             }
         );
-        trait_node.name = own_name(inout loader, inout ast, trait_node.name);
+        trait_node.name = if generator_trait_prelude(in loader, loader.cur_module) {
+            let source = tr(inout loader, in ast, trait_node.name);
+            let target = name_of(inout loader, pair(loader.cur_module, source));
+            back(inout loader, inout ast, target)
+        } else {
+            own_name(inout loader, inout ast, trait_node.name)
+        };
         let mark = loader.types.len();
         loader.types.push(loader.self_ty_sym);
         generics(inout loader, in ast, trait_node.generics);

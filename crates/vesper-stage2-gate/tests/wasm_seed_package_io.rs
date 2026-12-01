@@ -1387,6 +1387,87 @@ pub fn main() -> u64 {
 }
 
 #[test]
+fn stage2_derives_canonical_generator_stream_conformances() {
+    const SOURCE: &str = r#"
+gen fn pure() -> u64 { yield 10; yield 12; }
+gen fn fallible() -> Result[u64, u64] { yield Result::Ok(5); yield Result::Err(7); }
+gen fn push_pull() -> u64 eff [Emit[u64]] { Emit::emit(5); yield 3; }
+
+fn pull() -> u64 {
+    let mut cursor = pure();
+    let first = match Stream::next(inout cursor) {
+        Option::Some(value) => value,
+        Option::None => 0,
+    };
+    let second = match EffStream::next(inout cursor) {
+        Option::Some(value) => value,
+        Option::None => 0,
+    };
+    wrapping_add(first, second)
+}
+
+fn try_pull() -> u64 {
+    let mut cursor = fallible();
+    let first = match TryStream::try_next(inout cursor) {
+        Result::Ok(Option::Some(value)) => value,
+        _ => 0,
+    };
+    let second = match TryStream::try_next(inout cursor) {
+        Result::Err(error) => error,
+        _ => 0,
+    };
+    match TryStream::try_next(inout cursor) {
+        Result::Ok(Option::None) => wrapping_add(first, second),
+        _ => 0,
+    }
+}
+
+fn effectful_pull() -> u64 {
+    let mut cursor = push_pull();
+    handle Emit[u64] state total = 0u64 in {
+        match EffStream::next(inout cursor) {
+            Option::Some(value) => value,
+            Option::None => 0,
+        }
+    } with {
+        return (value, total) => wrapping_add(value, total),
+        emit(item, total, resume) => resume((), wrapping_add(total, item)),
+    }
+}
+
+pub fn main() -> u64 {
+    wrapping_add(pull(), wrapping_add(try_pull(), effectful_pull()))
+}
+"#;
+    const SHADOWED: &str = r#"
+trait Stream[T] { fn read(in self) -> T; }
+
+gen fn items() -> u64 { yield 42; }
+
+pub fn main() -> u64 {
+    let mut cursor = items();
+    match EffStream::next(inout cursor) {
+        Option::Some(value) => value,
+        Option::None => 0,
+    }
+}
+"#;
+    with_large_stack(|| {
+        for (stem, source) in [
+            ("generator-stream-conformances", SOURCE),
+            ("generator-shadowed-stream", SHADOWED),
+        ] {
+            let component = build_std(stem, &[], source);
+            assert_eq!(
+                run(&component, &Ctx::default()).expect("run the generator conformances"),
+                PROBE_OK,
+                "{stem}"
+            );
+        }
+    });
+}
+
+#[test]
 fn stage2_handles_implicit_emit_with_state_and_captures() {
     const SOURCE: &str = r#"
 fn send(first: u64) -> () eff [Emit[u64]] {
