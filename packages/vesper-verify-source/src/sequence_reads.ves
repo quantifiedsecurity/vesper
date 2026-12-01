@@ -5,11 +5,11 @@ use @vesper/sundance::product_difference::{Status, Product, classify};
 use @vesper/sundance::big_lia::MAX_COLUMNS;
 use @vesper/sundance::dpll::LITERAL_RADIX;
 use @vesper/cert::arith_theory::Atoms;
-use @vesper/cert::combined_theory::{EUF_ATOM, INTEGER_ATOM};
+use @vesper/cert::combined_theory::INTEGER_ATOM;
 use @vesper/cert::mixed_receipt::Query;
 use @vesper/cert::theory::Terms;
 use @vesper/coma::discharge::PROVED;
-use @vesper/coma::receipt_stream::{MixedLimits, Receipts, try_resolve_mixed};
+use @vesper/coma::receipt_stream::{MixedLimits, Receipts, try_resolve_derived_mixed};
 use @vesper-std/verify::{Int, zero, from_i64, from_u64, copy_int, add, subtract, compare, to_i64};
 
 const MAX_ARRANGEMENTS: u64 = 64;
@@ -18,6 +18,7 @@ const MAX_MIXED_COLUMNS: u64 = 16;
 const MAX_MIXED_READS: u64 = 4;
 const MAX_MIXED_ROWS: u64 = 48;
 const MIXED_LINK_BUDGET: u64 = 2048;
+const MIXED_DERIVATION_BUDGET: u64 = 2048;
 const MIXED_LEMMA_LIMIT: u64 = 32;
 const MIXED_ARRANGEMENT_ROUNDS: u64 = 8;
 
@@ -76,14 +77,14 @@ pub fn element_bounds(in reads: ChunkSeq[Read], origin: u64, inout required: Chu
     }
 }
 
-fn add_atom(inout query: Query, kind: u64, a: u64, b: u64, bound: i64) -> u64 {
+fn add_integer_atom(inout query: Query, a: u64, b: u64, bound: i64) -> u64 {
     let atom = query.kinds.len();
-    query.kinds.push(kind);
+    query.kinds.push(INTEGER_ATOM);
     query.terms.atom_left.push(a);
     query.terms.atom_right.push(b);
     query.atoms.bounds.push(bound);
     for col in 0..query.atoms.columns {
-        let coefficient: i64 = if kind != INTEGER_ATOM || a == b {
+        let coefficient: i64 = if a == b {
             0
         } else if col == a {
             1
@@ -95,14 +96,6 @@ fn add_atom(inout query: Query, kind: u64, a: u64, b: u64, bound: i64) -> u64 {
         query.atoms.coefficients.push(coefficient);
     }
     atom
-}
-
-fn add_exchange(inout query: Query, a: u64, b: u64) {
-    if a != b {
-        let eq = add_atom(inout query, EUF_ATOM, a, b, 0);
-        let forward = add_atom(inout query, INTEGER_ATOM, a, b, 0);
-        let reverse = add_atom(inout query, INTEGER_ATOM, b, a, 0);
-    }
 }
 
 fn mixed_query(
@@ -147,7 +140,6 @@ fn mixed_query(
         query.term_columns.push(Option::Some(col));
     }
     let mut col = base;
-    let mut indices = ChunkSeq::new[u64]();
     for r in reads {
         if r.word || r.index.column >= col || compare(in r.index.offset, in zero()) != 0 {
             return Option::None;
@@ -158,7 +150,6 @@ fn mixed_query(
         query.terms.children.push(r.index.column);
         query.terms.offsets.push(query.terms.children.len());
         query.term_columns.push(Option::Some(col));
-        indices.push(r.index.column);
         col = wrapping_add(col, 1);
     }
     for row in rows {
@@ -166,27 +157,11 @@ fn mixed_query(
             return Option::None;
         }
         let bound = to_i64(in row.bound)?;
-        let atom = add_atom(inout query, INTEGER_ATOM, row.lhs, row.rhs, bound);
+        let atom = add_integer_atom(inout query, row.lhs, row.rhs, bound);
         query.literals.push(wrapping_mul(wrapping_add(atom, 1), LITERAL_RADIX));
         query.offsets.push(query.literals.len());
     }
-    let mut exchange = false;
-    for a in base..columns {
-        for b in base..a {
-            if query.terms.symbols.try_get(a) == query.terms.symbols.try_get(b) {
-                let i = indices.try_get(wrapping_sub(a, base))?;
-                let j = indices.try_get(wrapping_sub(b, base))?;
-                add_exchange(inout query, i, j);
-                add_exchange(inout query, a, b);
-                exchange = true;
-            }
-        }
-    }
-    if exchange {
-        Option::Some(query)
-    } else {
-        Option::None
-    }
+    Option::Some(query)
 }
 
 pub fn prove_mixed_reads(
@@ -209,7 +184,8 @@ pub fn prove_mixed_reads(
         search: budget,
         arrangement_rounds: MIXED_ARRANGEMENT_ROUNDS
     };
-    try_resolve_mixed(in query, in vc, limits, inout receipts) == PROVED
+    try_resolve_derived_mixed(in query, in vc, limits, MIXED_DERIVATION_BUDGET, inout receipts)
+        == PROVED
 }
 
 fn potential(in values: ChunkSeq[Int], column: u64) -> Int {
