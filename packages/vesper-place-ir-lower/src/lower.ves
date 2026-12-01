@@ -16,8 +16,8 @@
 
 use @vesper/place-ir::codes::{Lit, Op, Pat, PoolKind, Tag, Term};
 use @vesper/check-data::util::{
-    add, inc, n32, push_decimal, stage2_heap_mark, stage2_heap_reset, stage2_heap_swap, u32_at,
-    u64_at, u8_at, w
+    add, inc, n32, push_decimal, stage2_heap_limit, stage2_heap_mark, stage2_heap_reset,
+    stage2_heap_swap, u32_at, u64_at, u8_at, w
 };
 use @vesper/check-data::names::{Names, REGION_DEFAULT_CAPACITY};
 use @vesper/check-regions-seqs::regions::{box_label};
@@ -3974,6 +3974,7 @@ const LOWER_ROWS_HEADROOM: u64 = 16384;
 // The region `lower_all` keeps the lowered tables in: each batch's rebuild
 // (`rebuild_low`) copies the batch's new rows there and frees the rest.
 const LOW_PERM_BYTES: u64 = 536870912;
+const LOWER_BATCH_SIZE: u64 = 256;
 // An upper bound on the region bytes one copied row costs (the row, the
 // temporary sequence that holds it while the tail is popped, which may
 // have doubled, and an `Option` per read).
@@ -4025,7 +4026,7 @@ fn rebuild_fits(
 pub fn lower_all(inout l: L) {
     let mut low_perm_buf = ChunkSeq::new[u8]();
     low_perm_buf.reserve(LOW_PERM_BYTES);
-    let low_perm_end = stage2_heap_mark();
+    let mut low_perm_end = stage2_heap_mark();
     let mut low_perm = wrapping_sub(low_perm_end, LOW_PERM_BYTES);
     let mut max_fns = wrapping_add(l.program.fns.len(), 32768);
     let mut max_blocks = wrapping_add(l.program.blocks.len(), 131072);
@@ -4092,123 +4093,132 @@ pub fn lower_all(inout l: L) {
         let func = l.ast.function(func_index);
         if func.has_body && scalar_constant(in l, func).is_none() {
             lower_fn(inout l, func_index);
-            if (func_index & 1023) == 1023 {
-                if l.program.fns.len() < max_fns
-                    && l.program.blocks.len() < max_blocks
-                    && l.program.insts.len() < max_insts
-                    && l.program.ops.len() < max_ops
-                    && l.program.tags.len() < max_tags
-                    && l.program.paths.len() < max_paths
-                    && l.program.path_syms.len() < max_path_syms
-                    && l.program.pool.len() < max_pool
-                    && l.ast.fns.len() < max_ast_fns
-                    && l.ast.pms.len() < max_ast_params
-                    && l.ast.caps.len() < max_ast_caps
-                    && l.ast.exts.len() < max_ast_exts
-                    && l.ctx.names.mask == prev_name_mask
-                    && l.ctx.types.mask == prev_type_mask
-                    && l.ctx.types.row_mask == prev_row_mask
-                    && low_perm < low_perm_end
-                    && rebuild_fits(
-                        in l,
-                        low_perm,
-                        low_perm_end,
-                        n_fns,
-                        n_blocks,
-                        n_insts,
-                        n_paths,
-                        n_pool,
-                        n_ast_fns,
-                        n_ast_params,
-                        n_nodes,
-                        n_rows,
-                        n_effs
-                    )
-                {
-                    let mut placeholder = dummy_low();
-                    swap(inout l, inout placeholder);
-                    let (rebuilt, next_perm) = rebuild_low(
-                        sink placeholder,
-                        heap_mark,
-                        low_perm,
-                        low_perm_end,
-                        n_fns,
-                        n_blocks,
-                        n_insts,
-                        n_paths,
-                        n_pool,
-                        n_ast_fns,
-                        n_ast_params,
-                        n_nodes,
-                        n_rows,
-                        n_effs
-                    );
-                    let mut incoming = rebuilt;
-                    low_perm = next_perm;
-                    swap(inout l, inout incoming);
-                    if low_perm >= low_perm_end {
-                        low_perm = low_perm_end;
-                    }
-                    heap_mark = stage2_heap_mark();
-                } else {
-                    // The new capacity goes in the region while it has room
-                    // for it, and on the heap below the batch's mark if not.
-                    let in_perm = low_perm < low_perm_end
-                        && wrapping_sub(low_perm_end, low_perm) > RESERVE_LOWER_BYTES;
-                    let saved_heap = if in_perm {
-                        stage2_heap_swap(low_perm)
-                    } else {
-                        0
-                    };
-                    max_fns = wrapping_add(l.program.fns.len(), 32768);
-                    max_blocks = wrapping_add(l.program.blocks.len(), 131072);
-                    max_insts = wrapping_add(l.program.insts.len(), 524288);
-                    max_ops = wrapping_add(l.program.ops.len(), 2097152);
-                    max_tags = wrapping_add(l.program.tags.len(), 2097152);
-                    max_paths = wrapping_add(l.program.paths.len(), 65536);
-                    max_path_syms = wrapping_add(l.program.path_syms.len(), 131072);
-                    max_pool = wrapping_add(l.program.pool.len(), 32768);
-                    max_ast_fns = wrapping_add(l.ast.fns.len(), 16384);
-                    max_ast_params = wrapping_add(l.ast.pms.len(), 32768);
-                    max_ast_caps = wrapping_add(l.ast.caps.len(), 16384);
-                    max_ast_exts = wrapping_add(l.ast.exts.len(), 16384);
-                    l.program.reserve_lower(
-                        max_fns,
-                        max_blocks,
-                        max_insts,
-                        max_ops,
-                        max_tags,
-                        max_paths,
-                        max_path_syms,
-                        max_pool
-                    );
-                    l.ast.reserve_lower(16384, 32768, 16384, 16384);
-                    l.ctx
-                        .names
-                        .reserve_slots(wrapping_add(l.ctx.names.len(), LOWER_NAMES_HEADROOM));
-                    l.ctx.types.reserve_slots(
-                        wrapping_add(l.ctx.types.nodes.len(), LOWER_NODES_HEADROOM),
-                        wrapping_add(l.ctx.types.rows.len(), LOWER_ROWS_HEADROOM)
-                    );
-                    if in_perm {
-                        low_perm = stage2_heap_swap(saved_heap);
-                    }
-                    prev_name_mask = l.ctx.names.mask;
-                    prev_type_mask = l.ctx.types.mask;
-                    prev_row_mask = l.ctx.types.row_mask;
-                    heap_mark = stage2_heap_mark();
+        }
+        if func_index % LOWER_BATCH_SIZE == LOWER_BATCH_SIZE - 1 {
+            if l.program.fns.len() < max_fns
+                && l.program.blocks.len() < max_blocks
+                && l.program.insts.len() < max_insts
+                && l.program.ops.len() < max_ops
+                && l.program.tags.len() < max_tags
+                && l.program.paths.len() < max_paths
+                && l.program.path_syms.len() < max_path_syms
+                && l.program.pool.len() < max_pool
+                && l.ast.fns.len() < max_ast_fns
+                && l.ast.pms.len() < max_ast_params
+                && l.ast.caps.len() < max_ast_caps
+                && l.ast.exts.len() < max_ast_exts
+                && l.ctx.names.mask == prev_name_mask
+                && l.ctx.types.mask == prev_type_mask
+                && l.ctx.types.row_mask == prev_row_mask
+                && low_perm < low_perm_end
+                && rebuild_fits(
+                    in l,
+                    low_perm,
+                    low_perm_end,
+                    n_fns,
+                    n_blocks,
+                    n_insts,
+                    n_paths,
+                    n_pool,
+                    n_ast_fns,
+                    n_ast_params,
+                    n_nodes,
+                    n_rows,
+                    n_effs
+                )
+            {
+                let mut placeholder = dummy_low();
+                swap(inout l, inout placeholder);
+                let (rebuilt, next_perm) = rebuild_low(
+                    sink placeholder,
+                    heap_mark,
+                    low_perm,
+                    low_perm_end,
+                    n_fns,
+                    n_blocks,
+                    n_insts,
+                    n_paths,
+                    n_pool,
+                    n_ast_fns,
+                    n_ast_params,
+                    n_nodes,
+                    n_rows,
+                    n_effs
+                );
+                let mut incoming = rebuilt;
+                low_perm = next_perm;
+                swap(inout l, inout incoming);
+                if low_perm >= low_perm_end {
+                    low_perm = low_perm_end;
                 }
-                n_fns = l.program.fns.len();
-                n_blocks = l.program.blocks.len();
-                n_insts = l.program.insts.len();
-                n_paths = l.program.paths.len();
-                n_pool = l.program.pool.len();
-                n_ast_fns = l.ast.fns.len();
-                n_ast_params = l.ast.pms.len();
-                n_nodes = l.ctx.types.nodes.len();
-                n_rows = l.ctx.types.rows.len();
-                n_effs = l.ctx.types.effs.len();
+                heap_mark = stage2_heap_mark();
+            } else {
+                // The new capacity goes in the region while it has room
+                // for it, and on the heap below the batch's mark if not.
+                let mut in_perm = low_perm < low_perm_end
+                    && wrapping_sub(low_perm_end, low_perm) > RESERVE_LOWER_BYTES;
+                if !in_perm && low_perm_end != 0 {
+                    let top = stage2_heap_mark();
+                    let limit = stage2_heap_limit();
+                    if limit > top && wrapping_sub(limit, top) > LOW_PERM_BYTES {
+                        let mut slab = ChunkSeq::new[u8]();
+                        slab.reserve(LOW_PERM_BYTES);
+                        low_perm_end = stage2_heap_mark();
+                        low_perm = wrapping_sub(low_perm_end, LOW_PERM_BYTES);
+                        in_perm = true;
+                    }
+                }
+                let saved_heap = if in_perm {
+                    stage2_heap_swap(low_perm)
+                } else {
+                    0
+                };
+                max_fns = wrapping_add(l.program.fns.len(), 32768);
+                max_blocks = wrapping_add(l.program.blocks.len(), 131072);
+                max_insts = wrapping_add(l.program.insts.len(), 524288);
+                max_ops = wrapping_add(l.program.ops.len(), 2097152);
+                max_tags = wrapping_add(l.program.tags.len(), 2097152);
+                max_paths = wrapping_add(l.program.paths.len(), 65536);
+                max_path_syms = wrapping_add(l.program.path_syms.len(), 131072);
+                max_pool = wrapping_add(l.program.pool.len(), 32768);
+                max_ast_fns = wrapping_add(l.ast.fns.len(), 16384);
+                max_ast_params = wrapping_add(l.ast.pms.len(), 32768);
+                max_ast_caps = wrapping_add(l.ast.caps.len(), 16384);
+                max_ast_exts = wrapping_add(l.ast.exts.len(), 16384);
+                l.program.reserve_lower(
+                    max_fns,
+                    max_blocks,
+                    max_insts,
+                    max_ops,
+                    max_tags,
+                    max_paths,
+                    max_path_syms,
+                    max_pool
+                );
+                l.ast.reserve_lower(16384, 32768, 16384, 16384);
+                l.ctx.names.reserve_slots(wrapping_add(l.ctx.names.len(), LOWER_NAMES_HEADROOM));
+                l.ctx.types.reserve_slots(
+                    wrapping_add(l.ctx.types.nodes.len(), LOWER_NODES_HEADROOM),
+                    wrapping_add(l.ctx.types.rows.len(), LOWER_ROWS_HEADROOM)
+                );
+                if in_perm {
+                    low_perm = stage2_heap_swap(saved_heap);
+                }
+                prev_name_mask = l.ctx.names.mask;
+                prev_type_mask = l.ctx.types.mask;
+                prev_row_mask = l.ctx.types.row_mask;
+                heap_mark = stage2_heap_mark();
             }
+            n_fns = l.program.fns.len();
+            n_blocks = l.program.blocks.len();
+            n_insts = l.program.insts.len();
+            n_paths = l.program.paths.len();
+            n_pool = l.program.pool.len();
+            n_ast_fns = l.ast.fns.len();
+            n_ast_params = l.ast.pms.len();
+            n_nodes = l.ctx.types.nodes.len();
+            n_rows = l.ctx.types.rows.len();
+            n_effs = l.ctx.types.effs.len();
         }
         func_index = inc(func_index);
     }
