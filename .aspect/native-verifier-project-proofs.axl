@@ -1,0 +1,106 @@
+"""Verify selected contracts written alongside production Vesper functions.
+
+The current bootstrap and formatter expect ordinary function headers. Lift
+the adjacent `@verify` comment clauses into a temporary header and use the
+live body byte for byte. Each contract must also refute a deliberate mutation.
+"""
+
+load("./bounded-stdio.axl", "bounded_run", "utf8")
+load("./lib/bazel_exec.axl", "executable")
+load("./lib/process.axl", "capture", "check", "root_path", "scratch_dir")
+load("./lib/strict-json.axl", "decode_object")
+
+_CLI_TARGET = "//:cli_wasm"
+_NATIVE_REPORT = "vesper.native-verification/1"
+_CLAUSE_PREFIX = "// @verify "
+_POSTCONDITION_PREFIX = "ensures "
+_POSTCONDITION_FAILURE = "E0701"
+_VERIFIED = "verified"
+_REFUTED = "refuted"
+_CASE_TIMEOUT_SECONDS = 30
+_CASE_OUTPUT_LIMIT = 64 * 1024
+_CONTRACTS = [
+    (
+        "stdlib",
+        "packages/vesper-std/core/src/saturating.ves",
+        "pub fn saturating_sub_u64(a: u64, b: u64) -> u64",
+        "saturating_sub_underflow",
+        "if b > a { 0 }",
+        "if b > a { 1 }",
+    ),
+    (
+        "compiler",
+        "packages/vesper-compiler/src/lexer.ves",
+        "fn max_depth() -> i64",
+        "parser_depth_limit",
+        "\n    120\n",
+        "\n    0\n",
+    ),
+]
+
+def _source(ctx, root, path, signature, original, replacement):
+    module = ctx.std.fs.read_to_string(root + "/" + path)
+    parts = ("\n" + module).split("\n" + signature + " {\n")
+    if len(parts) != 2 or "\n}\n" not in parts[1]:
+        fail("Expected one standalone body for %s in %s" % (signature, path))
+    clauses = []
+    for line in reversed(parts[0].split("\n")):
+        if not line.startswith(_CLAUSE_PREFIX):
+            break
+        clauses.append(line.removeprefix(_CLAUSE_PREFIX))
+    clauses = list(reversed(clauses))
+    ensures = [clause for clause in clauses if clause.startswith(_POSTCONDITION_PREFIX)]
+    if len(ensures) != 1:
+        fail("Expected one adjacent postcondition for %s in %s" % (signature, path))
+    header = signature + "\n    " + "\n    ".join(clauses) + "\n{"
+    body = "\n" + parts[1].partition("\n}\n")[0] + "\n"
+    if len(body.split(original)) != 2:
+        fail("Expected one mutation target for %s in %s" % (signature, path))
+    return (header + body + "}\n", header + body.replace(original, replacement) + "}\n", ensures[0])
+
+def _require_outcome(ctx, directory, wasmtime, artifact, name, source, expected, postcondition = ""):
+    ctx.std.fs.write(directory + "/" + name, source)
+    result = bounded_run(
+        ctx, directory, directory, wasmtime,
+        ["run", "--allow-precompiled", "--dir", directory + "::.", "--dir", directory + "/home::/proof-home", "--env", "HOME=/proof-home", "--argv0", "vesper", artifact, "verify", name, "--json"],
+        timeout = _CASE_TIMEOUT_SECONDS, stdout_limit = _CASE_OUTPUT_LIMIT,
+        stderr_limit = _CASE_OUTPUT_LIMIT, label = name,
+    )
+    if result.code not in ([0] if expected == _VERIFIED else [0, 1]) or not utf8(result.stdout).lstrip().startswith("{"):
+        ctx.std.io.stderr.write(utf8(result.stderr))
+        fail("Could not run the verifier for " + name)
+    report = decode_object(utf8(result.stdout))
+    if report.get("schema") != _NATIVE_REPORT or report.get("status") != expected:
+        fail("Expected %s for %s, got %s" % (expected, name, utf8(result.stdout)))
+    if postcondition:
+        start = source.find(postcondition)
+        if start < 0 or report.get("code") != _POSTCONDITION_FAILURE or report.get("start") != start or report.get("end") != start + len(postcondition):
+            fail("The mutation did not refute the specified postcondition for " + name)
+
+def _verify(ctx: TaskContext) -> int:
+    root = ctx.std.env.aspect_root_dir()
+    argv = ctx.args.tool_args
+    if len(argv) > 1:
+        fail("usage: aspect ci verify-project-contracts -- [VESPER_CLI_WASM]")
+    cli = root_path(ctx.std.env.current_dir(), argv[0]) if argv else executable(ctx, root, _CLI_TARGET)
+    wasmtime = capture(ctx, ctx.std.env.current_exe(), ["bootstrap", "stage2", "--", "which"], root).strip()
+    directory = scratch_dir(ctx, "vesper-project-contracts-")
+    ctx.std.fs.create_dir_all(directory + "/home")
+    artifact = directory + "/vesper-cli.cwasm"
+    check(ctx, wasmtime, ["compile", cli, "-o", artifact], directory)
+    cases = []
+    for project, path, signature, name, original, replacement in _CONTRACTS:
+        source, mutant, postcondition = _source(ctx, root, path, signature, original, replacement)
+        _require_outcome(ctx, directory, wasmtime, artifact, name + ".ves", source, _VERIFIED)
+        _require_outcome(ctx, directory, wasmtime, artifact, name + "_mutant.ves", mutant, _REFUTED, postcondition)
+        cases.append({"project": project, "path": path, "contract": name, "status": _VERIFIED, "mutant": _REFUTED})
+    ctx.std.io.stdout.write(json.encode({"schema": "vesper.native-project-contracts/1", "contracts": cases}) + "\n")
+    return 0
+
+verify_project_contracts = task(
+    kind = "verify-project-contracts",
+    group = ["ci"],
+    summary = "Prove selected production Vesper contracts and reject their mutations",
+    implementation = _verify,
+    args = {"tool_args": args.trailing_var_args(description = "Optional packaged vesper-cli.wasm path.")},
+)
