@@ -23,6 +23,7 @@ pub mod iocp;
 pub mod kqueue;
 pub mod pool;
 mod pool_policy;
+mod pool_queue;
 mod pool_rng;
 #[cfg(vesper_port)]
 mod port;
@@ -30,6 +31,8 @@ mod port;
 mod readiness;
 pub mod scheduler;
 pub mod select;
+#[cfg(vesper_port)]
+mod slab;
 #[cfg(all(vesper_port, test))]
 mod test_rng;
 #[cfg(target_os = "linux")]

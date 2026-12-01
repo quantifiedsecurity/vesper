@@ -34,3 +34,10 @@ pub(crate) mod epoll;
 #[rustfmt::skip]
 #[path = "../port/pool_policy_binding.rs"]
 pub(crate) mod pool_policy;
+
+// The pool queue's binding (`vesper/src/pool_queue.ves`), generated and
+// committed like the others.
+#[allow(unsafe_code, missing_docs, dead_code, clippy::all)]
+#[rustfmt::skip]
+#[path = "../port/pool_queue_binding.rs"]
+pub(crate) mod pool_queue;

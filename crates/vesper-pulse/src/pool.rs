@@ -6,9 +6,10 @@
 //! workers may steal from, a pinned queue that is never stolen (the
 //! `spawn_local` half of §12.4) and a cache-hot LIFO slot for fibers spawned
 //! from inside a running fiber. Fibers that nobody spawned from a worker go
-//! to a shared injector queue. The run queues are lock-free Chase-Lev
-//! deques and the injector a lock-free queue (`crossbeam-deque`); only the
-//! worker that owns a deque pushes onto it.
+//! to a shared injector queue. The run queues and the injector are
+//! first-in first-out queues behind a lock (`crate::pool_queue`, whose order
+//! is kept in Vesper); only the worker that owns a queue pushes onto it, and
+//! a thief moves a batch without holding two locks.
 //!
 //! * A fiber's I/O request is submitted to the driver of the worker that ran
 //!   it; when it completes, the continuation is queued on that worker, where
@@ -45,9 +46,9 @@
 //! of the Vesper source typing rules for portable fibers.
 use crate::driver::{CompletionDriver, Request};
 use crate::pool_policy as policy;
+use crate::pool_queue::Queue;
 use crate::pool_rng::Rng;
 use crate::scheduler::{Event, IoEvent, Resume, Step};
-use crossbeam_deque::{Injector, Steal, Stealer, Worker as Deque};
 use std::{
     cell::Cell,
     collections::VecDeque,
@@ -316,9 +317,9 @@ const PARKED_DRIVER: u8 = 2;
 struct WorkerShared<C> {
     /// The thieves' end of this worker's run queue, a lock-free Chase-Lev
     /// deque. Only the worker itself pushes and pops at the owner's end.
-    stealer: Stealer<Ready<C>>,
+    stealer: Queue<Ready<C>>,
     /// The owner's end while no run holds it.
-    owner: Mutex<Option<Deque<Ready<C>>>>,
+    owner: Mutex<Option<Queue<Ready<C>>>>,
     /// Fibers spawned from inside a fiber that this worker is resuming and
     /// that did not stay in the LIFO slot. The worker moves them onto its
     /// deque when the resumption returns (only it can push there).
@@ -382,7 +383,7 @@ impl<C> WorkerShared<C> {
 
 struct Shared<C> {
     workers: Vec<WorkerShared<C>>,
-    injector: Injector<Ready<C>>,
+    injector: Queue<Ready<C>>,
     lifo_slot: bool,
     keep_results: bool,
     /// Live fibers, plus the [`OPEN`] bit while a [`RunningPool`] holds the
@@ -407,17 +408,6 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     // the queue itself is still consistent (every operation is one push or
     // pop), and the panic is re-raised by `run`.
     m.lock().unwrap_or_else(|e| e.into_inner())
-}
-
-/// Retry a lock-free steal until it settles.
-fn settle<T>(mut attempt: impl FnMut() -> Steal<T>) -> Option<T> {
-    loop {
-        match attempt() {
-            Steal::Success(t) => return Some(t),
-            Steal::Empty => return None,
-            Steal::Retry => std::hint::spin_loop(),
-        }
-    }
 }
 
 /// A one-shot startup barrier that can release the workers already created
@@ -602,9 +592,9 @@ impl<C> Shared<C> {
                 event: r.event,
             }))
         };
-        take(&mut std::iter::from_fn(|| settle(|| self.injector.steal())).collect());
+        take(&mut std::iter::from_fn(|| self.injector.pop()).collect());
         for w in &self.workers {
-            take(&mut std::iter::from_fn(|| settle(|| w.stealer.steal())).collect());
+            take(&mut std::iter::from_fn(|| w.stealer.pop()).collect());
             take(&mut w.take_spill().into());
             take(&mut lock(&w.pinned));
             w.pinned_len.store(0, SeqCst);
@@ -738,9 +728,9 @@ impl<C> Pool<C> {
         }
         let workers = (0..config.workers)
             .map(|_| {
-                let deque = Deque::new_fifo();
+                let deque = Queue::new();
                 WorkerShared {
-                    stealer: deque.stealer(),
+                    stealer: deque.clone(),
                     owner: Mutex::new(Some(deque)),
                     spill: Mutex::new(vec![]),
                     pinned: Mutex::new(VecDeque::new()),
@@ -758,7 +748,7 @@ impl<C> Pool<C> {
         Ok(Self {
             shared: Arc::new(Shared {
                 workers,
-                injector: Injector::new(),
+                injector: Queue::new(),
                 lifo_slot: config.lifo_slot,
                 keep_results: config.keep_results,
                 live: AtomicUsize::new(0),
@@ -802,7 +792,7 @@ struct Worker<C, D> {
     index: usize,
     driver: Option<D>,
     /// The owner's end of this worker's run queue.
-    local: Option<Deque<Ready<C>>>,
+    local: Option<Queue<Ready<C>>>,
     rng: Rng,
     ticks: u64,
     lifo_streak: u32,
@@ -855,7 +845,7 @@ impl<C: Resume, D: CompletionDriver<Task<C>>> Worker<C, D> {
             _fibers: std::marker::PhantomData,
         }
     }
-    fn local(&self) -> &Deque<Ready<C>> {
+    fn local(&self) -> &Queue<Ready<C>> {
         self.local
             .as_ref()
             .expect("a running worker owns its deque")
@@ -1047,11 +1037,10 @@ impl<C: Resume, D: CompletionDriver<Task<C>>> Worker<C, D> {
             }
             let limit = (policy::steal_extra(len) + 1) as usize;
             let before = self.local().len();
-            let Some(first) = settle(|| {
-                shared.workers[victim]
-                    .stealer
-                    .steal_batch_with_limit_and_pop(self.local(), limit)
-            }) else {
+            let Some(first) = shared.workers[victim]
+                .stealer
+                .steal_batch_with_limit_and_pop(self.local(), limit)
+            else {
                 continue;
             };
             let extra = self.local().len().saturating_sub(before);
@@ -1069,7 +1058,7 @@ impl<C: Resume, D: CompletionDriver<Task<C>>> Worker<C, D> {
         // Every so often a pick serves the injector first, so external spawns
         // are never starved by a busy local queue.
         if policy::serve_injector_first(self.ticks)
-            && let Some(r) = settle(|| shared.injector.steal())
+            && let Some(r) = shared.injector.pop()
         {
             return Some((r, None));
         }
@@ -1090,7 +1079,7 @@ impl<C: Resume, D: CompletionDriver<Task<C>>> Worker<C, D> {
         if let Some(r) = own.or_else(|| me.take_lifo()) {
             return Some((r, None));
         }
-        if let Some(r) = settle(|| shared.injector.steal()) {
+        if let Some(r) = shared.injector.pop() {
             return Some((r, None));
         }
         self.take_stolen(shared)
