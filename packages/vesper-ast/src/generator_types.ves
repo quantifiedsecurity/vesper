@@ -1,0 +1,75 @@
+use self::{Ast, GenericNode, list_len, list_at, type_at, TYPE_NAMED, TYPE_TUPLE};
+use self::lower::{integer_fold_bounds};
+use @vesper-std/arena::{idx_from_raw};
+use @vesper-std/intern::{symbol_from_id};
+
+const COPY_AST_MODE: u8 = 0;
+
+pub fn same_generator_type(in ast: Ast, left: u32, right: u32) -> bool {
+    let a = type_at(in ast, left);
+    let b = type_at(in ast, right);
+    if a.kind != b.kind {
+        return false;
+    }
+    if a.kind == TYPE_NAMED {
+        // The standalone inference sources only provide scalar or tuple types.
+        return a.a == b.a;
+    }
+    let len = list_len(in ast, a.a);
+    if a.kind != TYPE_TUPLE || len != list_len(in ast, b.a) {
+        return false;
+    }
+    for i in 0..len {
+        if !same_generator_type(in ast, list_at(in ast, a.a, i), list_at(in ast, b.a, i)) {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn generator_copy_generics(in ast: Ast, generics: u32) -> bool {
+    for i in 0..list_len(in ast, generics) {
+        if let Option::Some(g) = ast.generics
+            .get(idx_from_raw[GenericNode](list_at(in ast, generics, i)))
+        {
+            if g.row || g.bound != COPY_AST_MODE {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+pub fn generator_copy_capture(in ast: Ast, generics: u32, id: u32) -> bool {
+    let t = type_at(in ast, id);
+    if t.kind == TYPE_TUPLE {
+        for i in 0..list_len(in ast, t.a) {
+            if !generator_copy_capture(in ast, generics, list_at(in ast, t.a, i)) {
+                return false;
+            }
+        }
+        return true;
+    }
+    if t.kind != TYPE_NAMED || t.b != 0 {
+        return false;
+    }
+    for i in 0..list_len(in ast, generics) {
+        if let Option::Some(g) = ast.generics
+            .get(idx_from_raw[GenericNode](list_at(in ast, generics, i)))
+        {
+            if t.a == g.name {
+                return !g.row && g.bound == COPY_AST_MODE;
+            }
+        }
+    }
+    let mut name = String::new();
+    let ok = ast.names.resolve_into(symbol_from_id(t.a), inout name);
+    let text = name.as_str();
+    ok
+        && (text == "bool"
+            || text == "f32"
+            || text == "f64"
+            || text == "i128"
+            || text == "u128"
+            || integer_fold_bounds(in text).is_some())
+}

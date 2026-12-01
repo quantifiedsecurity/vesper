@@ -1353,6 +1353,64 @@ pub fn main() -> u64 {
 }
 
 #[test]
+fn stage2_resumes_independent_inline_generators() {
+    const SOURCE: &str = r#"
+fn gen() -> u64 { 3 }
+
+pub fn main() -> u64 {
+    let mut total = gen();
+    let mut cursor = affine gen -> u64 {
+        let mut count: u64 = 19;
+        while count < 21 {
+            yield count;
+            count = wrapping_add(count, 1);
+        }
+    };
+    for item in inout cursor { total = wrapping_add(total, item); }
+    let mut flags = gen { yield true; yield false; };
+    if let Option::Some(true) = flags.next() {} else { return 0; }
+    if let Option::Some(false) = flags.next() {} else { return 0; }
+    if let Option::Some(_) = flags.next() { return 0; }
+    if let Option::Some(_) = cursor.next() { return 0; }
+    for item in gen -> u64 { yield 0; } { total = wrapping_add(total, item); }
+    total
+}
+"#;
+    with_large_stack(|| {
+        let component = build_std("inline-generators", &[], SOURCE);
+        assert_eq!(
+            run(&component, &Ctx::default()).expect("run the Stage 2 inline generators"),
+            PROBE_OK
+        );
+
+        let unsupported = [
+            (
+                "inline-generator-capture",
+                "pub fn main(value: u64) -> u64 {
+                    let _cursor = gen -> u64 { yield value; };
+                    0
+                }",
+            ),
+            (
+                "inline-generator-generic-scope",
+                "fn items[T: mod copy]() {
+                    let _cursor = gen -> T {};
+                }
+                pub fn main() -> u64 { 0 }",
+            ),
+        ];
+        for (stem, source) in unsupported {
+            let error = build(stem, &manifest(stem, &[], &[]), source)
+                .expect_err("reject inline generators that depend on enclosing scopes");
+            assert!(
+                error.contains("standalone inline generators require an independent body"),
+                "{error}"
+            );
+        }
+    });
+}
+
+#[test]
 fn stage2_drives_owned_streams_with_inherent_next() {
     const SOURCE: &str = r#"
 gen fn items[T: mod copy](sink first: T, sink sentinel: T) -> T {

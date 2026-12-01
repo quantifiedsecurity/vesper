@@ -39,6 +39,7 @@ use self::{
 };
 use self::text::{parse_float, parse_f32, decode_string};
 use self::effect_aliases::{expand_effect_aliases};
+use self::generator_types::{same_generator_type, generator_copy_generics, generator_copy_capture};
 use @vesper-std/arena::{idx_from_raw};
 use @vesper-std/intern::{Interner, symbol_from_id};
 use @vesper/front::{P};
@@ -134,6 +135,8 @@ pub struct L {
     // End of the last consumed token (`Parser::end`).
     last: u64,
     no_struct: bool,
+    // Lifting would lose an enclosing generator or generic scope.
+    inline_blocked: bool,
     conditional_pattern: bool,
     conditional_bindings: ChunkSeq[ConditionalBinding],
     // `bound_values`: a live count per AST symbol and an undo trail.
@@ -1561,7 +1564,7 @@ fn impl_decl(inout l: L, start: u64) -> u32 {
         if !at_method(in l) {
             break;
         }
-        let f = method(inout l);
+        let f = method(inout l, gs != 0);
         push(inout l, f);
     }
     expect(inout l, k_r_brace());
@@ -1712,12 +1715,15 @@ fn function_with_result(inout l: L, op: bool, fip: bool, infer_result: bool) -> 
             push_bound(inout l, param, wn.trait_ref, w(wn.start), w(wn.end), name);
         }
     }
+    let previous = l.inline_blocked;
+    l.inline_blocked = previous || gs != 0;
     let body = if op {
         expect(inout l, k_semi());
         none()
     } else {
         block(inout l)
     };
+    l.inline_blocked = previous;
     vals_restore(inout l, old_values);
     let end = l.last;
     let f = l.ast.fns.alloc(FnNode {
@@ -1743,9 +1749,9 @@ const GENERATOR_TARGET: Str = "$generator_target";
 const GENERATOR_YIELD: Str = "$generator_yield";
 const GENERATOR_DELEGATE: Str = "$generator_yield_from";
 const GENERATOR_FRAME_PREFIX: Str = "_generator_frame_";
+const INLINE_GENERATOR_PREFIX: Str = "$inline_generator_";
 const GENERATOR_LOCAL_PREFIX: Str = "$generator_local_";
 const GENERATOR_LOCAL_UNSHADOWED: u64 = 18446744073709551615;
-const COPY_AST_MODE: u8 = 0;
 const AFFINE_AST_MODE: u8 = 1;
 const NO_AST_MODE: u8 = 3;
 const NO_FIELD_TEMPERATURE: u8 = 0;
@@ -1837,10 +1843,89 @@ fn generator_function(inout l: L, start: u64) -> u32 {
     let written_mode = mode(inout l);
     let before = l.ast.exprs.len();
     bump(inout l);
+    l.inline_blocked = true;
     let id = function_with_result(inout l, false, false, true);
+    l.inline_blocked = false;
     let mut constructor = fn_at(in l, id);
     constructor.start = n32(start);
     let item = item_node(inout l, FN_ITEM, id);
+    lower_generator(inout l, id, constructor, before, written_mode);
+    item
+}
+
+fn inline_generator(inout l: L) -> u32 {
+    let start = cur_start(in l);
+    let written_mode = mode(inout l);
+    bump(inout l);
+    let result = if eat(inout l, k_arrow()) {
+        ty(inout l)
+    } else {
+        infer(inout l)
+    };
+    let effects = effects(inout l);
+    let before = l.ast.exprs.len();
+    let blocked = l.inline_blocked;
+    l.inline_blocked = true;
+    let body = block(inout l);
+    l.inline_blocked = blocked;
+    let end = l.last;
+    // Check outer names before lifting the body into a module-level function.
+    // Until capture lowering is available, a shadow of an outer name is
+    // conservatively rejected too.
+    let mut captures = false;
+    for i in before..l.ast.exprs.len() {
+        let x = ex(in l, n32(i));
+        captures = captures || (x.kind == EX_NAME && bound(in l, x.a));
+    }
+    if blocked || captures {
+        diag_push_limit(
+            inout l.p.d,
+            GENERATOR_UNSUPPORTED_CODE,
+            start,
+            end,
+            in "standalone inline generators require an independent body".as_bytes(),
+            l.p.max_diag
+        );
+        return mk(inout l, EX_TUPLE, start, end, 0, none(), none());
+    }
+    l.buf.clear();
+    l.buf.push_str(in INLINE_GENERATOR_PREFIX);
+    push_decimal(inout l.buf, start);
+    let name = intern_buf(inout l);
+    let constructor = FnNode {
+        name,
+        fip: false,
+        generics: 0,
+        params: 0,
+        result,
+        effects,
+        body,
+        start: n32(start),
+        end: n32(end)
+    };
+    let id = l.ast.fns.alloc(constructor).raw();
+    let extra = l.extra.len();
+    if lower_generator(inout l, id, constructor, before, written_mode) {
+        let item = item_node(inout l, FN_ITEM, id);
+        l.ast.m_items.push(item);
+        for i in extra..l.extra.len() {
+            l.ast.m_items.push(u32_at(in l.extra, i));
+        }
+        l.extra.truncate(extra);
+    }
+    let callee = generator_name(inout l, start, name);
+    mk(inout l, EX_CALL, start, end, callee, 0, 0)
+}
+
+fn lower_generator(
+    inout l: L,
+    id: u32,
+    constructor: FnNode,
+    before: u64,
+    written_mode: u8
+) -> bool {
+    let mut constructor = constructor;
+    let start = w(constructor.start);
     let yield_symbol = l.ast.names.intern(in GENERATOR_YIELD).id();
     let delegate = l.ast.names.intern(in GENERATOR_DELEGATE).id();
     let mut expected: u64 = 0;
@@ -1912,7 +1997,7 @@ fn generator_function(inout l: L, start: u64) -> u32 {
             in "this standalone generator requires supported affine suspension points".as_bytes(),
             l.p.max_diag
         );
-        return item;
+        return false;
     }
     if type_at(in l.ast, constructor.result).kind == INFERRED_TYPE {
         constructor
@@ -1933,11 +2018,11 @@ fn generator_function(inout l: L, start: u64) -> u32 {
                     .as_bytes(),
                 l.p.max_diag
             );
-            return item;
+            return false;
         }
     }
     generator_frame(inout l, id, constructor, in steps, in locals, structured);
-    item
+    true
 }
 
 fn standalone_item_type(
@@ -1983,28 +2068,6 @@ fn standalone_item_type(
         return named(inout l, symbol, 0);
     }
     unit(inout l)
-}
-
-fn same_generator_type(in ast: Ast, left: u32, right: u32) -> bool {
-    let a = type_at(in ast, left);
-    let b = type_at(in ast, right);
-    if a.kind != b.kind {
-        return false;
-    }
-    if a.kind == TYPE_NAMED {
-        // The standalone inference sources only provide scalar or tuple types.
-        return a.a == b.a;
-    }
-    let len = list_len(in ast, a.a);
-    if a.kind != TYPE_TUPLE || len != list_len(in ast, b.a) {
-        return false;
-    }
-    for i in 0..len {
-        if !same_generator_type(in ast, list_at(in ast, a.a, i), list_at(in ast, b.a, i)) {
-            return false;
-        }
-    }
-    true
 }
 
 fn standalone_yield_type(
@@ -2056,53 +2119,6 @@ fn standalone_yield_type(
         return named(inout l, symbol, 0);
     }
     none()
-}
-
-fn generator_copy_generics(in ast: Ast, generics: u32) -> bool {
-    for i in 0..list_len(in ast, generics) {
-        if let Option::Some(g) = ast.generics
-            .get(idx_from_raw[GenericNode](list_at(in ast, generics, i)))
-        {
-            if g.row || g.bound != COPY_AST_MODE {
-                return false;
-            }
-        }
-    }
-    true
-}
-
-fn generator_copy_capture(in ast: Ast, generics: u32, id: u32) -> bool {
-    let t = type_at(in ast, id);
-    if t.kind == TYPE_TUPLE {
-        for i in 0..list_len(in ast, t.a) {
-            if !generator_copy_capture(in ast, generics, list_at(in ast, t.a, i)) {
-                return false;
-            }
-        }
-        return true;
-    }
-    if t.kind != TYPE_NAMED || t.b != 0 {
-        return false;
-    }
-    for i in 0..list_len(in ast, generics) {
-        if let Option::Some(g) = ast.generics
-            .get(idx_from_raw[GenericNode](list_at(in ast, generics, i)))
-        {
-            if t.a == g.name {
-                return !g.row && g.bound == COPY_AST_MODE;
-            }
-        }
-    }
-    let mut name = String::new();
-    let ok = ast.names.resolve_into(symbol_from_id(t.a), inout name);
-    let text = name.as_str();
-    ok
-        && (text == "bool"
-            || text == "f32"
-            || text == "f64"
-            || text == "i128"
-            || text == "u128"
-            || integer_fold_bounds(in text).is_some())
 }
 
 fn generator_statement(in l: L, id: u32) -> StmtNode {
@@ -3092,7 +3108,7 @@ fn at_method(in l: L) -> bool {
         || (at(in l, k_at()) && at_word(in l, 1, w_fip()))
 }
 
-fn method(inout l: L) -> u32 {
+fn method(inout l: L, generic_impl: bool) -> u32 {
     let start = cur_start(in l);
     let mut fip = fip_attr(inout l);
     let public = at_word(in l, 0, w_pub())
@@ -3104,7 +3120,9 @@ fn method(inout l: L) -> u32 {
     if !fip {
         fip = fip_attr(inout l);
     }
+    l.inline_blocked = generic_impl;
     let f = function(inout l, false, fip);
+    l.inline_blocked = false;
     if public || fip {
         set_fn_start(inout l, f, start);
     }
@@ -5110,7 +5128,7 @@ fn conformance_rest(
             push(inout l, a.raw());
         } else if at_method(in l) {
             let bm = l.ast.m_bounds.len();
-            let f = method(inout l);
+            let f = method(inout l, gs != 0);
             later.push(f);
             unsupported_owned(inout l, bm);
         }
@@ -6536,6 +6554,14 @@ fn args(inout l: L) -> u32 {
 fn primary(inout l: L) -> u32 {
     let start = cur_start(in l);
     let token_kind = kind(in l);
+    let head = if is_mode_kind(token_kind) { 1 } else { 0 };
+    let next = nth(in l, inc(head));
+    if nth(in l, head) == k_lower()
+        && at_text(in l, head, in "gen")
+        && (next == k_arrow() || next == k_eff() || (next == k_l_brace() && !l.no_struct))
+    {
+        return inline_generator(inout l);
+    }
     let li = literal(inout l);
     if li != none() {
         let end = l.last;
@@ -7413,6 +7439,7 @@ fn lower_permanent(
         pos: 0,
         last: 0,
         no_struct: false,
+        inline_blocked: false,
         conditional_pattern: false,
         conditional_bindings: ChunkSeq::new[ConditionalBinding](),
         vals: ChunkSeq::new[u32](),
@@ -7535,6 +7562,7 @@ fn lower_core_bytes(
         pos: 0,
         last: 0,
         no_struct: false,
+        inline_blocked: false,
         conditional_pattern: false,
         conditional_bindings: ChunkSeq::new[ConditionalBinding](),
         vals: ChunkSeq::new[u32](),
@@ -7638,6 +7666,7 @@ fn lower_parsed(in source: Str, sink p: P, include_tests: bool) -> L {
         pos: 0,
         last: 0,
         no_struct: false,
+        inline_blocked: false,
         conditional_pattern: false,
         conditional_bindings: ChunkSeq::new[ConditionalBinding](),
         vals: ChunkSeq::new[u32](),
