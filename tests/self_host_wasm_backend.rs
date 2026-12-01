@@ -1190,4 +1190,26 @@ fn refusal_diagnostics_match_rust() {
             assert_eq!(vesper_text, rust_text, "{label}");
         }
     }
+    let limit_parsed = vesper::parser::parse("fn main() -> i64 { 1 }");
+    assert!(limit_parsed.diagnostics.is_empty());
+    let limit_checked = vesper::check::check(&limit_parsed.module);
+    assert!(limit_checked.diagnostics.is_empty());
+    let limit_program = backend_program(&limit_checked.world, &configs()[0]).expect("program");
+    for (label, mut options) in [
+        ("max_memory_pages=0", configs()[0].clone()),
+        ("max_instructions=1", configs()[0].clone()),
+    ] {
+        if label == "max_memory_pages=0" {
+            options.max_memory_pages = 0;
+        } else {
+            options.max_instructions = 1;
+        }
+        let rust_err = wasm_backend::compile(&limit_checked.world, "main", &options)
+            .expect_err(&format!("{label}: expected Rust refusal"));
+        let rust_text = rust_err.to_string();
+        let input =
+            wasm_input(&limit_checked.world, &limit_program, "main", &options).expect("input");
+        let vesper_text = refusal_entry.text(&input);
+        assert_eq!(vesper_text, rust_text, "{label}");
+    }
 }
