@@ -26,6 +26,7 @@ unsafe extern "C" {
     fn vesper_migrate_migrate_c_decl_spec_kind(is_storage: i64, is_type_spec: i64, is_const_qual: i64) -> i64;
     fn vesper_migrate_migrate_c_declarator_check(kind: i64, has_fn_derived: i64, array_size_kind: i64, elem_is_array: i64) -> i64;
     fn vesper_migrate_migrate_c_enum_carrier_reason(has_bad_enumerator: i64) -> i64;
+    fn vesper_migrate_migrate_c_enum_has_body(enumerator_count: i64) -> i64;
     fn vesper_migrate_migrate_c_eval_binary(op: i64, l: i64, r: i64, out_val: *mut u64) -> i64;
     fn vesper_migrate_migrate_c_eval_ident_in_i32(found: i64, fits_i64: i64, val: i64) -> i64;
     fn vesper_migrate_migrate_c_eval_int_literal(radix: i64, digits: *mut u64, out_val: *mut u64) -> i64;
@@ -260,6 +261,15 @@ pub fn migrate_c_enum_carrier_reason(has_bad_enumerator: bool) -> u8 {
     // every handle passed is owned or borrowed as its mode requires.
     let raw = unsafe { vesper_migrate_migrate_c_enum_carrier_reason(has_bad_enumerator as i64) };
     raw as u8
+}
+
+/// Calls `migrate_c_enum_has_body` of the Vesper library `migrate` (`vesper_migrate_migrate_c_enum_has_body`).
+pub fn migrate_c_enum_has_body(enumerator_count: u64) -> bool {
+    // SAFETY: `vesper_migrate_migrate_c_enum_has_body` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_migrate_migrate_c_enum_has_body(enumerator_count as i64) };
+    raw != 0
 }
 
 /// Calls `migrate_c_eval_binary` of the Vesper library `migrate` (`vesper_migrate_migrate_c_eval_binary`).

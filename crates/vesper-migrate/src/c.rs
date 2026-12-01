@@ -954,7 +954,12 @@ impl Ctx {
                         format!("anon_enum_{}", self.anonymous)
                     }
                 };
-                if !et.node.enumerators.is_empty() {
+                #[cfg(feature = "vesper-port")]
+                let has_body =
+                    crate::binding::migrate_c_enum_has_body(et.node.enumerators.len() as u64);
+                #[cfg(not(feature = "vesper-port"))]
+                let has_body = !et.node.enumerators.is_empty();
+                if has_body {
                     self.define_enum(&name, &et.node)?;
                 }
                 CType::Enum(name)
