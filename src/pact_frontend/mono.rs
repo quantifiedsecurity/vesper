@@ -1053,6 +1053,7 @@ impl Elaborator {
             .map(|p| Arg {
                 pass: p.pass,
                 explicit: true,
+                projections: Vec::new(),
                 expr: Expr {
                     kind: ExprKind::Name(p.name.clone()),
                     span: span(),
@@ -1660,6 +1661,7 @@ impl Mono<'_> {
                     Arg {
                         pass,
                         explicit,
+                        projections: Vec::new(),
                         expr: operand.clone(),
                     },
                 );

@@ -2002,6 +2002,7 @@ impl<'a> Runtime<'a> {
                                     let mut actuals = vec![Arg {
                                         pass: Pass::In,
                                         explicit: false,
+                                        projections: Vec::new(),
                                         expr: *base.clone(),
                                     }];
                                     actuals.extend(args);

@@ -36,7 +36,8 @@ use @vesper/wasm-backend::ir::{CallRow, Pair};
 use @vesper/place-ir-lower::ast::{
     Ast, BLOCK_STATEMENT_PATTERN_OFFSET, BLOCK_STATEMENT_VALUE_OFFSET, BLOCK_STATEMENT_WORDS, Ef,
     Eop, Ex, FnR, Hd, PathR, Pm, Pt, CALL_ARG_VALUE_OFFSET, CALL_ARG_WORDS, MATCH_OR_LIMIT, X_CALL,
-    X_FIELD, call_arg_is_receiver, call_arg_mode_explicit, handler_parameters, handler_return_input
+    X_FIELD, call_arg_is_receiver, call_arg_mode_explicit, call_arg_projection_range,
+    handler_parameters, handler_return_input
 };
 use @vesper/place-ir-lower::ops::{resolve_seq_call, resolve_tiled, seq_element_pass};
 use self::passing_modes::{
@@ -210,6 +211,7 @@ struct Tc {
     never_binding_fault: Option[Ex],
     or_pattern_fault: Option[OrPatternFault],
     passing_mode_fault: Option[(Ex, u8)],
+    projected_args_remaining: u64,
     callable_fault: Option[Ex],
     projection_fault: Option[ProjectionFault],
     projection_child: u64,
@@ -294,6 +296,7 @@ fn tc_new(sink names: Names, sink types: Types, sink world: World, sink sugar: P
         never_binding_fault: Option::None,
         or_pattern_fault: Option::None,
         passing_mode_fault: Option::None,
+        projected_args_remaining: 0,
         callable_fault: Option::None,
         projection_fault: Option::None,
         projection_child: NONE64,
@@ -2772,6 +2775,7 @@ fn check_fn_call(
             let pi = wrapping_add(ai, p_off);
             if pi < f.param_count {
                 let pm = a.param(wrapping_add(f.param_start, pi));
+                check_argument_projection(inout tc, in a, e, ai, pm);
                 let at = check_projected_argument(inout tc, in a, av, pm.ty, pm);
                 check_argument_mode(inout tc, in a, e, ai, pm.pass, at);
                 if check_projections {
@@ -2838,6 +2842,7 @@ fn check_fn_call(
                         }
                         pt = substitute(inout tc.types, pm.ty, in hint);
                     }
+                    check_argument_projection(inout tc, in a, e, ai, pm);
                     let at = check_projected_argument(inout tc, in a, av, pt, pm);
                     check_argument_mode(inout tc, in a, e, ai, pm.pass, at);
                     if check_projections {
@@ -2935,6 +2940,63 @@ fn call_argument_is_place(in tc: Tc, in a: Ast, id: u64) -> bool {
         value = a.ex(value.a);
     }
     value.kind == X_NAME && lookup_var(in tc, n32(value.a)) != NONE32
+}
+
+fn projection_path_matches(in a: Ast, left: u64, right: u64) -> bool {
+    let l = a.path(a.proj(left));
+    let r = a.path(a.proj(right));
+    if l.n != r.n {
+        return false;
+    }
+    for i in 0..l.n {
+        if a.psym(wrapping_add(l.a, i)) != a.psym(wrapping_add(r.a, i)) {
+            return false;
+        }
+    }
+    true
+}
+
+fn argument_projection_matches(in a: Ast, range: u64, pm: Pm) -> bool {
+    let first = a.x(range);
+    let count = a.x(wrapping_add(range, 1));
+    if count != pm.proj_count {
+        return false;
+    }
+    for i in 0..count {
+        let branch = wrapping_add(first, i);
+        for j in 0..i {
+            if projection_path_matches(in a, branch, wrapping_add(first, j)) {
+                return false;
+            }
+        }
+        let mode = a.projection_pass(branch, TyPass::In);
+        let mut found = false;
+        for j in 0..count {
+            let formal = wrapping_add(pm.proj_start, j);
+            if a.projection_pass(formal, pm.pass) == mode
+                && projection_path_matches(in a, branch, formal)
+            {
+                found = true;
+                break;
+            }
+        }
+        if !found {
+            return false;
+        }
+    }
+    true
+}
+
+fn check_argument_projection(inout tc: Tc, in a: Ast, call: Ex, ai: u64, pm: Pm) {
+    if let Option::Some(range) = call_arg_projection_range(call_arg_mode(in a, call, ai)) {
+        if tc.projected_args_remaining != 0 {
+            tc.projected_args_remaining = wrapping_sub(tc.projected_args_remaining, 1);
+        }
+        if tc.passing_mode_fault.is_none() && !argument_projection_matches(in a, range, pm) {
+            let site = a.ex(call_arg_expr(in a, call, ai));
+            tc.passing_mode_fault = Option::Some((site, PassingFault::Projection));
+        }
+    }
 }
 
 fn check_argument_mode(inout tc: Tc, in a: Ast, call: Ex, ai: u64, pass: u8, ty: u32) {
@@ -4006,6 +4068,29 @@ fn check_expr(inout tc: Tc, in a: Ast, eid: u64, expected: u32) -> u32 {
         Option::Some(v) => v,
         Option::None => return tc.unit_ty,
     };
+    if e.kind != X_CALL || a.projs.len() == 0 {
+        return check_expr_value(inout tc, in a, eid, e, expected);
+    }
+    let mut projected: u64 = 0;
+    for ai in 0..e.n {
+        if call_arg_projection_range(call_arg_mode(in a, e, ai)).is_some() {
+            projected = wrapping_add(projected, 1);
+        }
+    }
+    if projected == 0 {
+        return check_expr_value(inout tc, in a, eid, e, expected);
+    }
+    let saved = tc.projected_args_remaining;
+    tc.projected_args_remaining = projected;
+    let ty = check_expr_value(inout tc, in a, eid, e, expected);
+    if tc.projected_args_remaining != 0 && tc.passing_mode_fault.is_none() {
+        tc.passing_mode_fault = Option::Some((e, PassingFault::UnresolvedProjection));
+    }
+    tc.projected_args_remaining = saved;
+    ty
+}
+
+fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> u32 {
     if e.kind == X_NAME || e.kind == X_FIELD || e.kind == X_INDEX {
         check_projection_access(inout tc, in a, eid, TyPass::In);
     }
@@ -6025,6 +6110,7 @@ fn dummy_tc(k: Known) -> Tc {
         never_binding_fault: Option::None,
         or_pattern_fault: Option::None,
         passing_mode_fault: Option::None,
+        projected_args_remaining: 0,
         callable_fault: Option::None,
         projection_fault: Option::None,
         projection_child: NONE64,
@@ -6098,6 +6184,7 @@ fn rebuild_tc(
         never_binding_fault: tc_never_binding_fault,
         or_pattern_fault: tc_or_pattern_fault,
         passing_mode_fault: tc_passing_mode_fault,
+        projected_args_remaining: tc_projected_args_remaining,
         callable_fault: tc_callable_fault,
         projection_fault: tc_projection_fault,
         projection_child: tc_projection_child,
@@ -6214,6 +6301,7 @@ fn rebuild_tc(
         never_binding_fault: tc_never_binding_fault,
         or_pattern_fault: tc_or_pattern_fault,
         passing_mode_fault: tc_passing_mode_fault,
+        projected_args_remaining: tc_projected_args_remaining,
         callable_fault: tc_callable_fault,
         projection_fault: tc_projection_fault,
         projection_child: tc_projection_child,

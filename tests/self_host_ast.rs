@@ -280,6 +280,14 @@ impl Dump {
                         d + 1,
                         &format!("arg pass={} explicit={}", pass(a.pass), b(a.explicit)),
                     );
+                    for (path, mode) in &a.projections {
+                        let fields = path
+                            .iter()
+                            .map(|field| q(field))
+                            .collect::<Vec<_>>()
+                            .join(" ");
+                        self.line(d + 2, &format!("proj pass={} {fields}", pass(*mode)));
+                    }
                     self.expr(&a.expr, d + 2);
                 }
             }
@@ -1552,6 +1560,35 @@ fn main() -> Pair[Count] { (1, 2) }
     assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
     assert_eq!(compare(source), None);
     assert_eq!(compare_crossed(&parsed.module), None);
+}
+
+#[test]
+fn projected_arguments_cross_into_vesper() {
+    let source = "
+copy struct Budget { work: u64, cap: u64 }
+fn advance(budget.{inout work, cap}: Budget) -> u64 {
+    budget.work = budget.work +% 1;
+    budget.work +% budget.cap
+}
+fn main() -> u64 {
+    let mut budget = Budget { work: 1, cap: 40 };
+    advance(budget.{cap, inout work})
+}
+";
+    let parsed = parser::parse(source);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    assert_eq!(compare(source), None);
+    assert_eq!(compare_crossed(&parsed.module), None);
+    let checked = check::check(&parsed.module);
+    assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+
+    let opposite = source.replace(".{cap, inout work}", ".{inout cap, work}");
+    let wrong = parser::parse(&opposite);
+    assert!(wrong.diagnostics.is_empty(), "{:?}", wrong.diagnostics);
+    let checked = check::check(&wrong.module);
+    assert!(checked.diagnostics.iter().any(|d| {
+        d.code == "E0308" && d.message.contains("argument projection paths and modes")
+    }));
 }
 
 #[test]

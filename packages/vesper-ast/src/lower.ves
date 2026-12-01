@@ -34,7 +34,8 @@ use self::{
     LIT_INT, LIT_BOOL, LIT_UNRESOLVED, TYPE_NAMED, TYPE_TUPLE, TYPE_FUNCTION, TYPE_ROW,
     TYPE_INT_LITERAL, FUNCTION_PARAM_WORDS, FUNCTION_PARAM_TYPE, EX_LITERAL, EX_NAME, EX_BLOCK,
     EX_CALL, EX_BINARY, PAT_CONSTRUCTOR, PAT_RANGE, EX_TUPLE, EX_IF, PROJECTION_TYPE_NAME,
-    DYN_TYPE_NAME, EX_FIELD, EX_UNARY, EXPLICIT_PASS_BASE
+    DYN_TYPE_NAME, EX_FIELD, EX_UNARY, EXPLICIT_PASS_BASE, PROJECTION_BRANCH_WORDS,
+    PROJECTION_BRANCH_PATH
 };
 use self::text::{parse_float, parse_f32, decode_string};
 use self::effect_aliases::{expand_effect_aliases};
@@ -2502,8 +2503,6 @@ fn value_enum(inout l: L, name: u32) -> u32 {
 }
 
 const PASS_MODE_MASK: u8 = 3;
-const PROJECTION_BRANCH_WORDS: u64 = 2;
-const PROJECTION_BRANCH_PATH: u64 = 1;
 
 fn params(inout l: L, end: u8) -> u32 {
     let m = mark(in l);
@@ -4537,7 +4536,10 @@ fn result_arm(inout l: L, in constructor: Str, value: u32, at: u64, start: u64, 
 }
 
 fn unary_arg_call(inout l: L, callee: u32, value: u32, start: u64, end: u64) -> u32 {
-    let arg = l.ast.args.alloc(ArgNode { pass: 0, explicit: false, expr: value }).raw();
+    let arg = l.ast
+        .args
+        .alloc(ArgNode { pass: TyPass::In, explicit: false, expr: value, projections: 0 })
+        .raw();
     let m = mark(in l);
     push(inout l, arg);
     let args = list_from(inout l, m);
@@ -4563,6 +4565,9 @@ fn postfix(inout l: L) -> u32 {
     loop {
         let k = kind(in l);
         if !(k == k_l_paren() || k == k_l_bracket() || k == k_dot() || k == k_question()) {
+            break;
+        }
+        if k == k_dot() && nth(in l, 1) == k_l_brace() {
             break;
         }
         if k == k_dot() && l.p.surface {
@@ -4667,7 +4672,31 @@ fn args(inout l: L) -> u32 {
         }
         let ps = pass(inout l);
         let value = dexpr(inout l);
-        let a = l.ast.args.alloc(ArgNode { pass: ps & 3, explicit: ps >= 4, expr: value });
+        let mut mode = ps & PASS_MODE_MASK;
+        let projections = if at(in l, k_dot()) && nth(in l, 1) == k_l_brace() {
+            bump(inout l);
+            let written = place_tree(inout l, ps);
+            let rows = mark(in l);
+            for i in 0..(list_len(in l.ast, written) / PROJECTION_BRANCH_WORDS) {
+                let at = wrapping_mul(i, PROJECTION_BRANCH_WORDS);
+                let branch = list_at(in l.ast, written, at) & widen_u32(PASS_MODE_MASK);
+                if branch == widen_u32(TyPass::Inout) {
+                    mode = TyPass::Inout;
+                }
+                let path = list_at(in l.ast, written, wrapping_add(at, PROJECTION_BRANCH_PATH));
+                push(inout l, branch);
+                push(inout l, path);
+            }
+            list_from(inout l, rows)
+        } else {
+            0
+        };
+        let a = l.ast.args.alloc(ArgNode {
+            pass: mode,
+            explicit: ps >= EXPLICIT_PASS_BASE || projections != 0,
+            expr: value,
+            projections: projections
+        });
         push(inout l, a.raw());
         if !eat(inout l, k_comma()) {
             break;

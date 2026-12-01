@@ -3501,6 +3501,7 @@ impl Generator<'_> {
                 let mut actual = vec![Arg {
                     pass: f.params.first().map(|p| p.pass).unwrap_or(Pass::In),
                     explicit: false,
+                    projections: Vec::new(),
                     expr: *base.clone(),
                 }];
                 actual.extend(args.iter().cloned());

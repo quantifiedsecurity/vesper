@@ -3972,6 +3972,7 @@ impl<M: Module> Codegen<'_, '_, M> {
             prepared.push(Arg {
                 pass: *pass,
                 explicit: true,
+                projections: Vec::new(),
                 expr: Expr {
                     kind: ExprKind::Name(name),
                     span: 0..0,
@@ -5938,6 +5939,7 @@ impl<M: Module> Codegen<'_, '_, M> {
                                     return Ok(Arg {
                                         pass: a.pass,
                                         explicit: true,
+                                        projections: Vec::new(),
                                         expr: element,
                                     });
                                 }
@@ -5964,6 +5966,7 @@ impl<M: Module> Codegen<'_, '_, M> {
                                 Ok(Arg {
                                     pass: a.pass,
                                     explicit: true,
+                                    projections: Vec::new(),
                                     expr,
                                 })
                             })
@@ -6017,6 +6020,7 @@ impl<M: Module> Codegen<'_, '_, M> {
                                     return Ok(Arg {
                                         pass: a.pass,
                                         explicit: true,
+                                        projections: Vec::new(),
                                         expr: element,
                                     });
                                 }
@@ -6033,6 +6037,7 @@ impl<M: Module> Codegen<'_, '_, M> {
                                 Ok(Arg {
                                     pass: a.pass,
                                     explicit: true,
+                                    projections: Vec::new(),
                                     expr,
                                 })
                             })
@@ -8651,6 +8656,7 @@ impl<M: Module> Codegen<'_, '_, M> {
                         let mut actual = vec![Arg {
                             pass: Pass::In,
                             explicit: false,
+                            projections: Vec::new(),
                             expr: *base.clone(),
                         }];
                         actual.extend(args.clone());

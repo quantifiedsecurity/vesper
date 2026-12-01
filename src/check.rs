@@ -463,6 +463,7 @@ impl World {
                 loans: vec![],
                 match_borrows: vec![],
                 reserved_loans: BTreeSet::new(),
+                checked_argument_projections: BTreeSet::new(),
                 lent_closures: BTreeSet::new(),
                 lent_captures: vec![],
                 lent_bodies: BTreeMap::new(),
@@ -1049,6 +1050,7 @@ pub(crate) fn check_core_with_ir(
             loans: vec![],
             match_borrows: vec![],
             reserved_loans: BTreeSet::new(),
+            checked_argument_projections: BTreeSet::new(),
             lent_closures: BTreeSet::new(),
             lent_captures: vec![],
             lent_bodies: BTreeMap::new(),
@@ -1296,6 +1298,8 @@ struct Checker<'a> {
     /// call's other arguments are evaluated, so those arguments may read the
     /// loaned place.
     reserved_loans: BTreeSet<(usize, usize)>,
+    /// Argument sites checked against a projected parameter by call dispatch.
+    checked_argument_projections: BTreeSet<(usize, usize)>,
     /// Spans of closure literals lent to a function parameter (§4.2, lent
     /// closures): written directly as the argument for an `in` parameter
     /// whose function type is not `copy`. Such a closure borrows the names
@@ -3269,6 +3273,32 @@ impl Checker<'_> {
         span: Span,
         expected: &Type,
     ) -> Type {
+        let result = self.dispatch_call(callee, types, args, env, span, expected);
+        for arg in args.iter().filter(|arg| !arg.projections.is_empty()) {
+            let site = &arg.expr.span;
+            if !self
+                .checked_argument_projections
+                .remove(&(site.start, site.end))
+            {
+                self.error(
+                    "E0308",
+                    "a projected argument requires a resolved projected parameter",
+                    site.clone(),
+                );
+            }
+        }
+        result
+    }
+
+    fn dispatch_call(
+        &mut self,
+        callee: &Expr,
+        types: &[Type],
+        args: &[Arg],
+        env: &mut Env,
+        span: Span,
+        expected: &Type,
+    ) -> Type {
         if let ExprKind::Name(name) = &callee.kind
             && !env.bindings.contains_key(name)
         {
@@ -4066,6 +4096,38 @@ impl Checker<'_> {
             let place = Place::from_expr(expr)
                 .or_else(|| self.seq_view_place(expr))
                 .or_else(|| self.boxed_element_place(expr, env, param));
+            if let Some(arg) = index
+                .checked_sub(usize::from(receiver.is_some()))
+                .and_then(|i| args.get(i))
+                .filter(|arg| !arg.projections.is_empty())
+            {
+                self.checked_argument_projections
+                    .insert((expr.span.start, expr.span.end));
+                let written: BTreeMap<_, _> = arg
+                    .projections
+                    .iter()
+                    .map(|(path, pass)| (path, *pass))
+                    .collect();
+                if written.len() != arg.projections.len()
+                    || written.len() != param.projections.len()
+                    || param.projections.iter().enumerate().any(|(index, path)| {
+                        written.get(path) != Some(&param.projection_pass(index))
+                    })
+                {
+                    self.error(
+                        "E0308",
+                        "argument projection paths and modes must match the parameter",
+                        expr.span.clone(),
+                    );
+                }
+                if place.is_none() && param.pass != Pass::Inout {
+                    self.error(
+                        "E0300",
+                        "projected argument requires a place",
+                        expr.span.clone(),
+                    );
+                }
+            }
             if param.pass == Pass::Inout && place.is_none() {
                 self.error(
                     "E0300",

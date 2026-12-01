@@ -207,6 +207,7 @@ mod tests {
         let arg = |expr| Arg {
             pass: Pass::In,
             explicit: false,
+            projections: Vec::new(),
             expr,
         };
         let second = expr(

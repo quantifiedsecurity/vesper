@@ -431,6 +431,7 @@ impl Lower<'_> {
         crate::ast::Arg {
             pass: a.pass,
             explicit: a.explicit,
+            projections: a.projections.clone(),
             expr: self.expr(&a.expr),
         }
     }
@@ -440,6 +441,7 @@ fn arg(expr: Expr) -> crate::ast::Arg {
     crate::ast::Arg {
         pass: Pass::In,
         explicit: false,
+        projections: Vec::new(),
         expr,
     }
 }

@@ -392,8 +392,8 @@ Param          ::= GhostMod? PassMode? 'self' ( '.' PlaceTree )?
 
 PassMode       ::= 'in' | 'inout' | 'out' | 'sink' ;   (* omitted defaults to 'in' *)
 
-PlaceTree      ::= BorrowMode? LowerIdent ( '.' PlaceTree )?
-                 | '{' PlaceTree ( ',' PlaceTree )* ','? '}' ;
+PlaceTree      ::= BorrowMode? ( LowerIdent ( '.' PlaceTree )?
+                 | '{' PlaceTree ( ',' PlaceTree )* ','? '}' ) ;
 BorrowMode     ::= 'in' | 'inout' ;
 IndexSel       ::= Expr ( ',' Expr )* | Expr? '..' Expr? ;
 
@@ -502,7 +502,8 @@ PostfixOp      ::= '(' ArgList? ')'                    (* value or effect call *
                  | '?' ;                               (* propagate failure or return early *)
 
 ArgList        ::= Arg ( ',' Arg )* ','? ;
-Arg            ::= GhostMod? PassMode? Expr ;
+Arg            ::= GhostMod? ( PassMode? Expr
+                 | BorrowMode? Expr '.' '{' PlaceTree ( ',' PlaceTree )* ','? '}' ) ;
 
 PrimaryExpr    ::= Literal | TaggedDelimExpr | LowerIdent | FloatBitPath | '(' ExprList? ')'
                  | ArrayExpr | Block | IfExpr | MatchExpr | RegionExpr
@@ -672,9 +673,11 @@ The following additions and migrations are design proposals. They describe how t
 
 An unmarked parameter defaults to `in`, as does an unmarked shared argument. Explicit `in` remains valid for shared parameters. The native and Stage 2 checkers require `inout` on mutating arguments and `sink` on moves from non-copy places in resolved ordinary calls. Fresh values and copy arguments can supply a sink parameter directly. A caller can mark an exclusive or consuming receiver explicitly. Stage 2 also requires `sink` when `box` moves a non-copy place, `take` consumes a unique box, or `commit` or `rewind` consumes a watermark.
 
+A call can spell out a projected borrow as `advance(budget.{inout work, cap}, budget.cap)`. The argument must name a place, and its leaf paths and passing modes must match the resolved parameter. Unmarked leaves inherit the nearest enclosing mode or default to `in`. A marker before the argument applies to all leaves. The caller can use that single marker or markers inside the braces. Writing the explicit tree keeps the same loans as the corresponding whole-place argument to the projected parameter.
+
 The host command `vesper migrate --call-modes FILE` uses checked argument types and resolved signatures to insert the explicit markers into an existing source file. It checks the edited source before printing it or updating the file with `--write`.
 
-Extend leading qualifiers and joined bounds to the portability, contention and release-order axes. A mechanical migration preserves each axis and diagnoses duplicate or inconsistent bounds. Allow per-branch passing modes at projected call sites.
+Extend leading qualifiers and joined bounds to the portability, contention and release-order axes. A mechanical migration preserves each axis and diagnoses duplicate or inconsistent bounds.
 
 ==== Control flow, patterns and updates
 

@@ -644,6 +644,7 @@ impl<'a> Builder<'a> {
                     lowered.push(Arg {
                         pass: Pass::In,
                         explicit: false,
+                        projections: Vec::new(),
                         expr: self.expr(arg, depth + 1)?,
                     });
                 }

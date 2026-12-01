@@ -562,6 +562,7 @@ impl Rewriter<'_> {
                 args: vec![Arg {
                     pass: Pass::In,
                     explicit: false,
+                    projections: Vec::new(),
                     expr: error,
                 }],
             },
@@ -586,6 +587,7 @@ impl Rewriter<'_> {
                 args: vec![Arg {
                     pass: Pass::In,
                     explicit: false,
+                    projections: Vec::new(),
                     expr: site.index,
                 }],
             },
@@ -678,6 +680,7 @@ impl Rewriter<'_> {
             Arg {
                 pass: Pass::Inout,
                 explicit: true,
+                projections: Vec::new(),
                 expr: element,
             }
         };

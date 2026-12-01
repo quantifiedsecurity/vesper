@@ -821,11 +821,13 @@ pub(super) fn build_candidate(
                     args.push(Arg {
                         pass: Pass::In,
                         explicit: false,
+                        projections: Vec::new(),
                         expr: left,
                     });
                     args.push(Arg {
                         pass: Pass::In,
                         explicit: false,
+                        projections: Vec::new(),
                         expr: right,
                     });
                     ExprKind::Call {
@@ -1246,6 +1248,7 @@ mod tests {
                     Arg {
                         pass: Pass::In,
                         explicit: false,
+                        projections: Vec::new(),
                         expr: Expr {
                             kind: ExprKind::Name("x".into()),
                             span: 16..17,
@@ -1254,6 +1257,7 @@ mod tests {
                     Arg {
                         pass: Pass::In,
                         explicit: false,
+                        projections: Vec::new(),
                         expr: Expr {
                             kind: ExprKind::Literal(Literal::Int(0)),
                             span: 18..19,

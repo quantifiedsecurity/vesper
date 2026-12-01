@@ -136,6 +136,7 @@ impl<M: Module> Codegen<'_, '_, M> {
         let arg = Arg {
             pass: Pass::In,
             explicit: false,
+            projections: Vec::new(),
             expr: operand.clone(),
         };
         self.region_perform(Some(label), "get", &[arg])

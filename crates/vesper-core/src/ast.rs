@@ -700,6 +700,9 @@ pub struct Arg {
     pub pass: Pass,
     pub explicit: bool,
     pub expr: Expr,
+    /// An explicit call-site borrow footprint, relative to `expr`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub projections: Vec<(Vec<String>, Pass)>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub enum Statement {

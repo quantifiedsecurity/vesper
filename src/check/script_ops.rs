@@ -70,6 +70,7 @@ pub(super) fn lower_pipes(
                 .map(|operand| Arg {
                     pass: Pass::Sink,
                     explicit: true,
+                    projections: Vec::new(),
                     expr: *operand,
                 })
                 .collect(),

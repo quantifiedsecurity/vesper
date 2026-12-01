@@ -311,6 +311,7 @@ fn dump(e: &Expr, o: &mut String) {
                 pass,
                 explicit,
                 expr,
+                ..
             } in args
             {
                 write!(o, " {}", pass_number(*pass)).unwrap();

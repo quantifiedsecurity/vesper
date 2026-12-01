@@ -120,11 +120,13 @@ fn source_ast(
                     Arg {
                         pass: Pass::In,
                         explicit: false,
+                        projections: Vec::new(),
                         expr: first,
                     },
                     Arg {
                         pass: Pass::In,
                         explicit: false,
+                        projections: Vec::new(),
                         expr: second,
                     },
                 ],
@@ -164,11 +166,13 @@ fn output_ast(terms: &[Term], id: TermId, span: &Span, origins: &[(IntOp, Expr)]
                 Arg {
                     pass: Pass::In,
                     explicit: false,
+                    projections: Vec::new(),
                     expr: output_ast(terms, a, span, origins),
                 },
                 Arg {
                     pass: Pass::In,
                     explicit: false,
+                    projections: Vec::new(),
                     expr: output_ast(terms, b, span, origins),
                 },
             ],

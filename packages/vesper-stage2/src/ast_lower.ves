@@ -5,7 +5,7 @@ use @vesper/ast::lower::{HANDLER_EXPR_KIND};
 use @vesper/ast::{
     ArgNode, Ast as SurfAst, ClauseNode, EffectNode, ExprNode, Lit as SurfLit, ParamNode, PatNode,
     StmtNode, expr_at, list_at, list_len, none as ast_none, pat_at, LIT_BYTE_STRING, LIT_WIDE_INT,
-    PAT_RANGE
+    PAT_RANGE, PROJECTION_BRANCH_WORDS, PROJECTION_BRANCH_PATH
 };
 use @vesper/check-data::names::{
     Names, CHECKED_INDEX, CHECKED_INDEX_MUT, HANDLER_HEAD, HANDLER_SELECTION, OR_PATTERN,
@@ -20,7 +20,7 @@ use @vesper/check-names-packages::{AssembledModule};
 use @vesper/place-ir::codes::{Lit, Pat};
 use @vesper/place-ir-lower::ast::{
     call_arg_mode_word, call_arg_receiver_word, Ast as IrAst, Cl, Ef, Eop, Ex, FnR, Gn, Hd, PathR,
-    Pm, Pt, MATCH_OR_LIMIT, MATCH_ROW_WORDS, hd_lit_tys, projected_path
+    Pm, Pt, MATCH_OR_LIMIT, MATCH_ROW_WORDS, call_arg_projected_word, hd_lit_tys, projected_path
 };
 use @vesper/place-ir-lower::lower::{wrapping_op};
 use @vesper-std/arena::{idx_from_raw};
@@ -1522,36 +1522,30 @@ fn lower_expr(inout lc: LowerCtx, in ast: SurfAst, mod_idx: u64, expr_id: u32) -
                         return idx;
                     }
                     if n == 1 && lc.names.spells(n32(ce.b), in "eq".as_bytes()) {
-                        let eop = widen_u64(lc.names.intern(in "==".as_bytes()));
-                        let (rhs, pass) = match ast.args
-                            .get(idx_from_raw[ArgNode](list_at(in ast, e.c, 0)))
-                        {
-                            Option::Some(ag) =>
-                                (
-                                    lower_expr(inout lc, in ast, mod_idx, ag.expr),
-                                    widen_u64(ag.pass)
-                                ),
-                            Option::None => (0, 0),
-                        };
-                        // The `.eq` call's callee and argument pass stay on
-                        // the node, in `x` alone (callee + 1, the pass above
-                        // bit SEQ_EQ_PASS_SHIFT): other passes read `n` of
-                        // every node. Native lowering restores a sequence
-                        // receiver's call (`SeqOp::BytesEq`, tables.ves
-                        // `restore_seq_eq`).
-                        let idx = lc.ir.exs.len();
-                        lc.ir.exs.push(Ex {
-                            kind: X_BINARY,
-                            s0: s0,
-                            s1: s1,
-                            a: eop,
-                            b: ce.a,
-                            c: rhs,
-                            n: 0,
-                            m: 0,
-                            x: wrapping_add(callee, 1) | wrapping_shl_u64(pass, SEQ_EQ_PASS_SHIFT)
-                        });
-                        return idx;
+                        let aid = list_at(in ast, e.c, 0);
+                        if let Option::Some(ag) = ast.args.get(idx_from_raw[ArgNode](aid)) {
+                            if ag.projections == 0 {
+                                let eop = widen_u64(lc.names.intern(in "==".as_bytes()));
+                                let rhs = lower_expr(inout lc, in ast, mod_idx, ag.expr);
+                                let pass = widen_u64(ag.pass);
+                                // The callee and pass stay in x so native
+                                // lowering can recover the sequence method.
+                                let idx = lc.ir.exs.len();
+                                lc.ir.exs.push(Ex {
+                                    kind: X_BINARY,
+                                    s0: s0,
+                                    s1: s1,
+                                    a: eop,
+                                    b: ce.a,
+                                    c: rhs,
+                                    n: 0,
+                                    m: 0,
+                                    x: wrapping_add(callee, 1)
+                                        | wrapping_shl_u64(pass, SEQ_EQ_PASS_SHIFT)
+                                });
+                                return idx;
+                            }
+                        }
                     }
                 }
             },
@@ -1566,7 +1560,7 @@ fn lower_expr(inout lc: LowerCtx, in ast: SurfAst, mod_idx: u64, expr_id: u32) -
                 match ast.args.get(idx_from_raw[ArgNode](aid)) {
                     Option::Some(ag) => {
                         let av = lower_expr(inout lc, in ast, mod_idx, ag.expr);
-                        args.push(call_arg_mode_word(ag.pass, ag.explicit));
+                        args.push(lower_argument_mode(inout lc, in ast, mod_idx, ag));
                         args.push(av);
                     },
                     Option::None => {},
@@ -2073,7 +2067,7 @@ fn lower_renamed_call(
         match ast.args.get(idx_from_raw[ArgNode](list_at(in ast, e.c, i))) {
             Option::Some(ag) => {
                 let av = lower_expr(inout lc, in ast, mod_idx, ag.expr);
-                args.push(call_arg_mode_word(ag.pass, ag.explicit));
+                args.push(lower_argument_mode(inout lc, in ast, mod_idx, ag));
                 args.push(av);
             },
             Option::None => {},
@@ -2153,17 +2147,39 @@ fn lower_projected_paths(
         } else {
             wrapping_u8(list_at(in surf, pm.projection_passes, i))
         };
-        let start = lc.ir.psyms.len();
-        let length = list_len(in surf, branch);
-        for j in 0..length {
-            let field = sym(inout lc, in surf, mod_idx, list_at(in surf, branch, j));
-            lc.ir.psyms.push(field);
-        }
-        let path = lc.ir.paths.len();
-        lc.ir.paths.push(PathR { a: start, n: length });
-        lc.ir.projs.push(projected_path(path, mode));
+        add_projection(inout lc, in surf, mod_idx, branch, mode);
     }
     (first, count)
+}
+
+fn add_projection(inout lc: LowerCtx, in surf: SurfAst, mod_idx: u64, leaf: u32, mode: u8) {
+    let start = lc.ir.psyms.len();
+    let length = list_len(in surf, leaf);
+    for j in 0..length {
+        let field = sym(inout lc, in surf, mod_idx, list_at(in surf, leaf, j));
+        lc.ir.psyms.push(field);
+    }
+    let path = lc.ir.paths.len();
+    lc.ir.paths.push(PathR { a: start, n: length });
+    lc.ir.projs.push(projected_path(path, mode));
+}
+
+fn lower_argument_mode(inout lc: LowerCtx, in surf: SurfAst, mod_idx: u64, arg: ArgNode) -> u64 {
+    if arg.projections == 0 {
+        return call_arg_mode_word(arg.pass, arg.explicit);
+    }
+    let first = lc.ir.projs.len();
+    let count = list_len(in surf, arg.projections) / PROJECTION_BRANCH_WORDS;
+    for i in 0..count {
+        let at = wrapping_mul(i, PROJECTION_BRANCH_WORDS);
+        let mode = wrapping_u8(list_at(in surf, arg.projections, at));
+        let leaf = list_at(in surf, arg.projections, wrapping_add(at, PROJECTION_BRANCH_PATH));
+        add_projection(inout lc, in surf, mod_idx, leaf, mode);
+    }
+    let range = lc.ir.xs.len();
+    lc.ir.xs.push(first);
+    lc.ir.xs.push(count);
+    call_arg_projected_word(arg.pass, range)
 }
 
 // `build_ir_ast_for_entry`, also returning the trait frontend's tables.

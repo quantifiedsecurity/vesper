@@ -220,6 +220,7 @@ fn rewrite_expr(
                     args: vec![Arg {
                         pass: Pass::Sink,
                         explicit: false,
+                        projections: Vec::new(),
                         expr: Expr {
                             kind: ExprKind::Name(error),
                             span: fresh(next),

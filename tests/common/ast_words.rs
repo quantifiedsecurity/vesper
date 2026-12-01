@@ -394,8 +394,19 @@ impl<'m> Writer<'m> {
                 let types = self.types(types);
                 let mut ids = Vec::with_capacity(args.len());
                 for arg in args {
+                    const PROJECTION_SHIFT: u32 = 1;
                     let ex = self.expr(&arg.expr);
-                    ids.push(self.args.push([pass(arg.pass), b(arg.explicit), ex]));
+                    let mut projections = Vec::new();
+                    for (path, mode) in &arg.projections {
+                        let names: Vec<_> = path.iter().map(|name| self.name(name)).collect();
+                        let fields = self.list(&names);
+                        projections.extend([pass(*mode), fields]);
+                    }
+                    let projected = self.list(&projections) << PROJECTION_SHIFT;
+                    ids.push(
+                        self.args
+                            .push([pass(arg.pass), b(arg.explicit) | projected, ex]),
+                    );
                 }
                 (6, callee, types, self.list(&ids), 0, 0)
             }

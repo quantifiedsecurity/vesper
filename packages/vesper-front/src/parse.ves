@@ -1577,7 +1577,7 @@ fn params(inout p: P, end: u8) {
         p.binds.push(sym);
         let projected = eat(inout p, k_dot());
         if projected {
-            let branches_marked = place_tree(inout p);
+            let (branches_marked, _) = place_tree(inout p);
             if root_mode && branches_marked {
                 err(inout p, in "put pass modes on the parameter or its projection branches");
             }
@@ -1599,23 +1599,25 @@ fn params(inout p: P, end: u8) {
     }
 }
 
-fn place_tree(inout p: P) -> bool {
+fn place_tree(inout p: P) -> (bool, bool) {
     let previous = p.depth;
     if !enter(inout p) {
-        return false;
+        return (false, false);
     }
     let consuming = at(in p, k_sink());
     let mut marked = pass(inout p);
     if marked && consuming {
         err(inout p, in "a projection branch must use in or inout");
     }
+    let mut has_leaf = false;
     if eat(inout p, k_l_brace()) {
         loop {
             if at(in p, k_r_brace()) || at(in p, k_eof()) {
                 break;
             }
-            let child_marked = place_tree(inout p);
+            let (child_marked, child_has_leaf) = place_tree(inout p);
             marked = marked || child_marked;
+            has_leaf = has_leaf || child_has_leaf;
             if !eat(inout p, k_comma()) {
                 break;
             }
@@ -1624,12 +1626,15 @@ fn place_tree(inout p: P) -> bool {
     } else {
         lower(inout p);
         if eat(inout p, k_dot()) {
-            let child_marked = place_tree(inout p);
+            let (child_marked, child_has_leaf) = place_tree(inout p);
             marked = marked || child_marked;
+            has_leaf = child_has_leaf;
+        } else {
+            has_leaf = true;
         }
     }
     p.depth = previous;
-    marked
+    (marked, has_leaf)
 }
 
 // ---------------------------------------------------------------- types
@@ -3085,6 +3090,9 @@ fn postfix_inner(inout p: P, pipe: bool) -> Ex {
         if !(k == k_l_paren() || k == k_l_bracket() || k == k_dot() || k == k_question()) {
             break;
         }
+        if k == k_dot() && nth(in p, 1) == k_l_brace() {
+            break;
+        }
         if k == k_dot() && p.surface {
             let (level, _) = surface_operator(in p);
             if level != 0 {
@@ -3228,6 +3236,7 @@ fn args(inout p: P, pipe: bool) -> u32 {
         if at(in p, k_r_paren()) || at(in p, k_eof()) {
             return h;
         }
+        let consuming = at(in p, k_sink());
         let explicit = pass(inout p);
         let a = if pipe
             && !explicit
@@ -3238,6 +3247,19 @@ fn args(inout p: P, pipe: bool) -> u32 {
         } else {
             dexpr(inout p)
         };
+        if at(in p, k_dot()) && nth(in p, 1) == k_l_brace() {
+            bump(inout p);
+            let (branches_marked, has_leaf) = place_tree(inout p);
+            if !has_leaf {
+                err(inout p, in "a projected argument needs at least one field");
+            }
+            if explicit && branches_marked {
+                err(inout p, in "put pass modes on the argument or its projection branches");
+            }
+            if consuming {
+                err(inout p, in "a projected argument must use in or inout");
+            }
+        }
         h = hmax(h, a.h);
         if !eat(inout p, k_comma()) {
             return h;

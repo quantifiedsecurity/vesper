@@ -3962,7 +3962,8 @@ impl<'a> Parser<'a> {
         let mut e = self.primary();
         loop {
             if !matches!(self.kind(), K::LParen | K::LBracket | K::Dot | K::Question)
-                || self.at(K::Dot) && self.surface_operator().is_some()
+                || self.at(K::Dot)
+                    && (self.nth(1) == K::LBrace || self.surface_operator().is_some())
             {
                 break;
             }
@@ -4049,6 +4050,7 @@ impl<'a> Parser<'a> {
                                 expr: index,
                                 pass: Pass::In,
                                 explicit: false,
+                                projections: Vec::new(),
                             }],
                         }
                     } else {
@@ -4127,10 +4129,36 @@ impl<'a> Parser<'a> {
             } else {
                 self.delimited_expr()
             };
+            let (pass, explicit, projections) = if self.at(K::Dot) && self.nth(1) == K::LBrace {
+                self.bump_token();
+                let leaves = self.place_tree(None);
+                if leaves.is_empty() {
+                    self.error("a projected argument needs at least one field");
+                }
+                if explicit && leaves.iter().any(|(_, mode)| mode.is_some()) {
+                    self.error("put pass modes on the argument or its projection branches");
+                }
+                if pass == Pass::Sink {
+                    self.error("a projected argument must use in or inout");
+                }
+                let projections = leaves
+                    .into_iter()
+                    .map(|(path, mode)| (path, mode.unwrap_or(pass)))
+                    .collect::<Vec<_>>();
+                let mode = if projections.iter().any(|(_, pass)| *pass == Pass::Inout) {
+                    Pass::Inout
+                } else {
+                    Pass::In
+                };
+                (mode, true, projections)
+            } else {
+                (pass, explicit, vec![])
+            };
             args.push(Arg {
                 pass,
                 explicit,
                 expr,
+                projections,
             });
             if !self.eat(K::Comma) {
                 break;
@@ -4762,6 +4790,7 @@ fn option_fallback(value: Expr, fallback: Expr, operator: Span, require: bool) -
                 expr,
                 pass: Pass::In,
                 explicit: false,
+                projections: Vec::new(),
             }],
         },
         span,

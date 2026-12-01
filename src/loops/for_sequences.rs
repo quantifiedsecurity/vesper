@@ -287,6 +287,7 @@ impl Rewriter<'_> {
                 .map(|expr| Arg {
                     pass: Pass::In,
                     explicit: false,
+                    projections: Vec::new(),
                     expr,
                 })
                 .collect(),

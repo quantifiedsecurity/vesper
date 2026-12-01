@@ -3486,6 +3486,7 @@ fn rewrite_expr(
                         Arg {
                             pass,
                             explicit,
+                            projections: Vec::new(),
                             expr: operand.clone(),
                         },
                     );

@@ -313,6 +313,7 @@ fn dump(e: &Expr, o: &mut String) {
                 pass,
                 explicit,
                 expr,
+                ..
             } in args
             {
                 write!(o, " {}", optimize_words::pass_word(*pass)).unwrap();

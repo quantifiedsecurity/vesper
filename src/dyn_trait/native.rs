@@ -322,6 +322,7 @@ impl<M: Module> Codegen<'_, '_, M> {
             rest.push(Arg {
                 pass: arg.pass,
                 explicit: arg.explicit,
+                projections: arg.projections.clone(),
                 expr: Expr {
                     kind: ExprKind::Name(name),
                     span: 0..0,
@@ -415,6 +416,7 @@ impl<M: Module> Codegen<'_, '_, M> {
             let mut call_args = vec![Arg {
                 pass: receiver.pass,
                 explicit: true,
+                projections: Vec::new(),
                 expr: Expr {
                     kind: ExprKind::Name(name),
                     span: 0..0,
