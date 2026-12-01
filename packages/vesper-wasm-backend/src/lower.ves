@@ -9,7 +9,9 @@ use @vesper/place-ir::codes::{Lit, Op, Pat, PoolKind, Term};
 use @vesper/check-data::util::{add, inc, n32, push_decimal, u8_at, u32_at, u64_at, w};
 use @vesper/check-data::names::{function_region_name};
 use @vesper/check-data::types::{TyKind, TyPass, Vars, vars_new};
-use self::enc::{Code, OP_I32_SHL, OP_I32_SHR_S, OP_I32_SHR_U, ValTy, code_for, function_bytes, vt};
+use self::enc::{
+    Code, OP_I32_SHL, OP_I32_SHR_S, OP_I32_SHR_U, ValTy, code_for, function_bytes, uleb, vt
+};
 use self::cfg::{Cfg, cfg_of, topological};
 use self::cps::{CpsPoint, CpsEmit, cps_emit_new, prepare_cps};
 use self::handlers::{FxTypes, abort_matches, abort_pending, emit_pending_resumes, fx_types};
@@ -359,6 +361,41 @@ fn em_new(inst: Inst, info: FnInfo, wide: bool) -> Em {
     }
 }
 
+fn em_reset(inout em: Em, inst: Inst, info: FnInfo, wide: bool) {
+    em.inst = inst;
+    em.info = info;
+    em.code.bytes.clear();
+    em.code.count = 0;
+    em.code.wide = wide;
+    em.locals.clear();
+    em.param_count = 0;
+    em.names.clear();
+    em.values.clear();
+    em.generics.clear();
+    em.vars.keys.clear();
+    em.vars.vals.clear();
+    em.heap_mark = NONE32;
+    em.cell_saved = NONE32;
+    em.cells_in_heap = false;
+    em.heap_moves = false;
+    em.frames.clear();
+    em.structured = false;
+    em.elems.clear();
+    em.elem_names.clear();
+    em.resume = NONE32;
+    em.resume_reads.clear();
+    em.clause_handler = NONE64;
+    em.continuation = NONE32;
+    em.cps.record = 0;
+    em.cps.value = 0;
+    em.cps.active = false;
+    em.cps.op = 0;
+    em.cps.prologue_at = 0;
+    em.cps.position.clear();
+    em.cps.saves.clear();
+    em.frame = NONE32;
+}
+
 copy struct Pending {
     func: u32,
     ty: u32,
@@ -682,16 +719,27 @@ fn info0() -> FnInfo {
 }
 
 // A body with one `(n, i64)` locals entry.
+const BODY_SINGLE_RUN_RESERVE: u64 = 8;
+
 pub fn body_n(n: u64, in code: Code) -> ChunkSeq[u8] {
-    let mut counts = ChunkSeq::new[u32]();
-    let mut types = ChunkSeq::new[ValTy]();
-    counts.push(wrapping_u32(n));
-    types.push(vt(VT_I64));
-    function_bytes(in counts, in types, in code)
+    let mut r#out = ChunkSeq::new[u8]();
+    r#out.reserve(wrapping_add(BODY_SINGLE_RUN_RESERVE, code.bytes.len()));
+    r#out.push(1);
+    uleb(inout r#out, n);
+    r#out.push(VT_I64);
+    r#out.extend(in code.bytes.as_slice());
+    r#out
 }
 
 // Consecutive locals of the same value type share a declaration.
 pub fn body_each(in locals: ChunkSeq[ValTy], in code: Code) -> ChunkSeq[u8] {
+    if locals.len() == 0 {
+        let mut r#out = ChunkSeq::new[u8]();
+        r#out.reserve(wrapping_add(1, code.bytes.len()));
+        r#out.push(0);
+        r#out.extend(in code.bytes.as_slice());
+        return r#out;
+    }
     let mut counts = ChunkSeq::new[u32]();
     let mut types = ChunkSeq::new[ValTy]();
     let mut previous = vt(VT_I64);
@@ -1535,7 +1583,7 @@ impl L {
         inout refusal: ChunkSeq[u8]
     ) -> ChunkSeq[u8] eff [Fail[WErr]] {
         let info = self.ctx.ir.info(inst.fn_index);
-        self.cur_fn = em_new(inst, info, self.heap_wide());
+        em_reset(inout self.cur_fn, inst, info, self.heap_wide());
         let vars = self.plan.vars(inst);
         self.cur_fn.vars = vars.vars();
         let sig_ref = self.ctx.fn_sig(inst.base);
@@ -1548,9 +1596,7 @@ impl L {
                 }
             }
         }
-        for v in 0..info.value_count {
-            self.cur_fn.values.push(0);
-        }
+        self.cur_fn.values.resize(info.value_count, 0);
         let mut mode: u8 = 255;
         if inst.role == R_OP_CLAUSE {
             let clause = self.plan.clause_of(inst.handler, inst.op);
