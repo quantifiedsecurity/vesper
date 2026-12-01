@@ -81,6 +81,18 @@ fn operation_pointer(in pointer: Slice[u8], family: JsonCompiler) -> bool {
     seen == segments && !empty
 }
 
+// For an implicit invocation the selected operation is resolved by the
+// admitted guest. The loader checks the emitted pointer's protocol shape.
+pub fn matches_inferred_operation_pointer(in request: Slice[u8], in pointer: Slice[u8]) -> bool {
+    if request.eq(in PRISM_OUTPUT.as_bytes()) {
+        return operation_pointer(in pointer, JsonCompiler::OpenApi);
+    }
+    (request.eq(in CONSUMER_OUTPUT.as_bytes())
+        || request.eq(in FLUX_OUTPUT.as_bytes())
+        || request.eq(in REPLY_OUTPUT.as_bytes()))
+        && operation_pointer(in pointer, JsonCompiler::AsyncApi)
+}
+
 fn option_is(in text: Slice[u8], option: Option[Span], in expected: Str) -> bool {
     match option {
         Option::Some(span) => text[span.start..span.end].eq(in expected.as_bytes()),
@@ -88,7 +100,11 @@ fn option_is(in text: Slice[u8], option: Option[Span], in expected: Str) -> bool
     }
 }
 
-fn select_pointer(in text: Slice[u8], options: JsonOptions, family: JsonCompiler) -> Option[Span] {
+fn select_arguments(
+    in text: Slice[u8],
+    options: JsonOptions,
+    family: JsonCompiler
+) -> Option[(Span, Span)] {
     if option_is(in text, options.emit, in TYPE_OUTPUT) {
         let schema = options.schema?;
         if options.operation != Option::None
@@ -99,14 +115,24 @@ fn select_pointer(in text: Slice[u8], options: JsonOptions, family: JsonCompiler
         {
             return Option::None;
         }
-        return Option::Some(schema);
+        return Option::Some((schema, options.record?));
     }
-    let operation = options.operation?;
-    if options.schema != Option::None
-        || !operation_pointer(in text[operation.start..operation.end], family)
-    {
+    if options.schema != Option::None {
         return Option::None;
     }
+    let selection = match (options.operation, options.record) {
+        (Option::Some(operation), Option::Some(record)) => {
+            if !operation_pointer(in text[operation.start..operation.end], family) {
+                return Option::None;
+            }
+            (operation, record)
+        },
+        (Option::None, Option::None) => {
+            let emit = options.emit?;
+            (emit, emit)
+        },
+        _ => return Option::None,
+    };
     let supported = match family {
         JsonCompiler::OpenApi =>
             option_is(in text, options.emit, in PRISM_OUTPUT)
@@ -124,7 +150,7 @@ fn select_pointer(in text: Slice[u8], options: JsonOptions, family: JsonCompiler
         },
     };
     if supported {
-        Option::Some(operation)
+        Option::Some(selection)
     } else {
         Option::None
     }
@@ -132,6 +158,8 @@ fn select_pointer(in text: Slice[u8], options: JsonOptions, family: JsonCompiler
 
 // The lifted ABI orders these arguments as source, selected JSON pointer,
 // and record name. The selector identifies either a schema or an operation.
+// In protocol mode with no explicit selector and name, both positions carry
+// the emit option. The guest selects a single operation and derives its name.
 // Flux ingestion and request-reply add a fourth mode argument.
 pub fn record_arguments(in plan: Plan, index: u64) -> Option[ChunkSeq[Span]] {
     let step = plan.steps.try_get(index)?;
@@ -185,8 +213,9 @@ pub fn record_arguments(in plan: Plan, index: u64) -> Option[ChunkSeq[Span]] {
     }
     let mut args = ChunkSeq::new[Span]();
     args.push(source);
-    args.push(select_pointer(in text, options, family)?);
-    args.push(options.record?);
+    let (pointer, record) = select_arguments(in text, options, family)?;
+    args.push(pointer);
+    args.push(record);
     let prefix = if option_is(in text, options.emit, in FLUX_OUTPUT) {
         CONSUMER_OUTPUT.len()
     } else if option_is(in text, options.emit, in REPLY_OUTPUT) {
@@ -309,6 +338,44 @@ test {
         args.len() == 4
             && argument_is(in plan, in args, JSON_POINTER_ARG, in "#/operations/e")
             && argument_is(in plan, in args, 3, in "request-reply")
+    }
+
+    fn test_missing_operation_and_record_use_the_protocol_selector() -> bool {
+        let manifest = "[package]\ncapability_ceiling=[]\n[build-dependencies]\n\"@vesper-codegen/openapi\"={version=\"1\",wasm_step=true}\n[[codegen]]\nname=\"x\"\nplugin=\"@vesper-codegen/openapi\"\nentry=\"compile-oas31\"\nmount_module=\"gen::x\"\nfuel_limit=1\nmax_output_bytes=1\ninputs=[{host=\"a\",guest=\"/in/a\"}]\nsources=[\"/in/a/e\"]\nemits_effects=[]\noptions={emit=\"types,prism-server\",problem_details=\"rfc9457\"}\n";
+        operation_arguments(in manifest, in "/in/a/e", in PRISM_OUTPUT, in PRISM_OUTPUT)
+    }
+
+    fn test_implicit_flux_keeps_the_mode_argument() -> bool {
+        let manifest = "[package]\ncapability_ceiling=[]\n[build-dependencies]\n\"@vesper-codegen/asyncapi\"={version=\"1\",wasm_step=true}\n[[codegen]]\nname=\"x\"\nplugin=\"@vesper-codegen/asyncapi\"\nentry=\"compile-asyncapi30\"\nmount_module=\"gen::x\"\nfuel_limit=1\nmax_output_bytes=1\ninputs=[{host=\"a\",guest=\"/in/a\"}]\nsources=[\"/in/a/e\"]\nemits_effects=[]\noptions={emit=\"types,consumer,flux-source\",delivery=\"linear-lease\"}\n";
+        let plan = match read_plan(in manifest.as_bytes(), manifest.len(), 1, 8, 1024) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let args = match record_arguments(in plan, 0) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        args.len() == 4
+            && argument_is(in plan, in args, JSON_POINTER_ARG, in FLUX_OUTPUT)
+            && argument_is(in plan, in args, 2, in FLUX_OUTPUT)
+            && argument_is(in plan, in args, 3, in "flux-source")
+    }
+
+    fn test_inferred_provenance_is_bound_to_the_protocol() -> bool {
+        let openapi = "#/paths/~1items/get";
+        let asyncapi = "#/operations/subscribe";
+        let schema = "#/components/schemas/Item";
+        matches_inferred_operation_pointer(in PRISM_OUTPUT.as_bytes(), in openapi.as_bytes())
+            && matches_inferred_operation_pointer(in FLUX_OUTPUT.as_bytes(), in asyncapi.as_bytes())
+            && !matches_inferred_operation_pointer(
+                in PRISM_OUTPUT.as_bytes(),
+                in asyncapi.as_bytes()
+            )
+            && !matches_inferred_operation_pointer(
+                in CONSUMER_OUTPUT.as_bytes(),
+                in schema.as_bytes()
+            )
+            && !matches_inferred_operation_pointer(in schema.as_bytes(), in asyncapi.as_bytes())
     }
 
     fn test_json_record_arguments_follow_the_guest_abi() -> bool {

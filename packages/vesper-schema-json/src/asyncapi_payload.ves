@@ -7,11 +7,12 @@ use self::asyncapi::{
     operations, operation_reply, channel_message_entries, selected_operation, ChannelMessage,
     AsyncAction
 };
-use self::schema_emit::{identifier};
+use self::schema_emit::{emit_record, identifier};
 use self::schema_all_of::{AllOfReferenceLimits, PayloadOutput, emit_payload};
 use self::typed_codec::{emit_boolean_record_codec};
 use self::typed_emit::{emit_boolean_record_decoder, emit_boolean_record_decoder_body};
 use self::asyncapi_correlation::{correlation_expression, read_correlation_location};
+use self::asyncapi_kafka::{kafka_key_schema};
 
 const ROOT: u64 = 0;
 const REF_OBJECT_TOKENS: u64 = 3;
@@ -21,6 +22,9 @@ const JSON_SCHEMA_2020: Str = "application/schema+json;version=2020-12";
 const REPLY_KEY: Str = "reply";
 const TYPE_PLACEHOLDER: u8 = 36;
 const SINGLE_MESSAGE: u64 = 1;
+const FLUX_IMPORT: Str = "use @vesper/flux-ingestion::{FrontierTicket, IngestionError, IngestionLimits, ingest_batch};\nuse @vesper/flux-ingestion::kernels::{FluxZSetError};\n";
+const FLUX_SOURCE: Str = "\npub struct Delivery$KeyedEnvelope {\n    pub delivery: Delivery$Envelope,\n    pub key: Schema$KafkaKey,\n}\n\n// The application projects the key and payload into signed columns.\n// The caller retains the ticket until it accepts the resulting Z-set.\npub fn ingest_delivery_$(in ticket: FrontierTicket, in envelope: Delivery$KeyedEnvelope, event_time: i64, in projected: Slice[i64], weight: i64, limits: IngestionLimits, inout budget: u64) -> Result[ChunkSeq[i64], IngestionError] {\n    let width = wrapping_add(projected.len(), 1);\n    let stride = wrapping_add(width, 1);\n    if width == 0 || stride == 0 { return Result::Err(IngestionError::FluxIngestionInvalidShape); }\n    if width > limits.max_columns { return Result::Err(IngestionError::FluxIngestionZSetError(FluxZSetError::FluxZSetColumns)); }\n    if limits.max_entries == 0 { return Result::Err(IngestionError::FluxIngestionZSetError(FluxZSetError::FluxZSetInputEntries)); }\n    if stride > budget { return Result::Err(IngestionError::FluxIngestionZSetError(FluxZSetError::FluxZSetWork)); }\n    let mut row = ChunkSeq::new[i64]();\n    row.push(event_time);\n    row.extend(in projected);\n    row.push(weight);\n    ingest_batch(in ticket, envelope.delivery.partition, width, in row.as_slice(), limits, inout budget)\n}\n";
+const KAFKA_KEY_SUFFIX: Str = "KafkaKey";
 const REPLY_SUFFIX: Str = "Reply";
 const CORRELATION_IMPORT: Str = "use @vesper-codegen/schema-json::asyncapi_correlation::{parse_correlation_location, extract_correlation_id};\n";
 const REQUEST_LITERAL: Str = "\nconst REQUEST_CORRELATION: Str = ";
@@ -32,6 +36,11 @@ const HEX_ESCAPE: Str = "\\x";
 const QUOTE: Str = "\"";
 const END_LITERAL: Str = "\";\n";
 const EXCHANGE_SOURCE: Str = "\npub linear struct Exchange$AwaitingReply {\n    correlation: ChunkSeq[u8],\n    pub request: Schema$,\n}\n\npub copy enum Exchange$ReplyError {\n    Exchange$MissingCorrelation,\n    Exchange$MismatchedCorrelation,\n    Exchange$InvalidReply,\n}\n\npub linear struct Exchange$RejectedReply {\n    pub reason: Exchange$ReplyError,\n    pub pending: Exchange$AwaitingReply,\n}\n\npub fn begin_exchange_$(in headers: Slice[u8], in payload: Slice[u8], budget: JsonBudget, max_fields: u64, max_declaration_bytes: u64, max_reference_bytes: u64, max_pointer_steps: u64) -> Option[Exchange$AwaitingReply] {\n    let request = decode_$(in payload, budget, max_fields, max_declaration_bytes)?;\n    let location = parse_correlation_location(in REQUEST_CORRELATION.as_bytes(), max_reference_bytes)?;\n    let correlation = extract_correlation_id(in location, in headers, in payload, budget, max_reference_bytes, max_pointer_steps)?;\n    if correlation.len() == 0 { return Option::None; }\n    Option::Some(Exchange$AwaitingReply { correlation: correlation, request: request })\n}\n\npub fn accept_reply_$(sink pending: Exchange$AwaitingReply, in headers: Slice[u8], in payload: Slice[u8], budget: JsonBudget, max_fields: u64, max_declaration_bytes: u64, max_reference_bytes: u64, max_pointer_steps: u64) -> Result[Schema$Reply, Exchange$RejectedReply] {\n    let reply_id = match parse_correlation_location(in REPLY_CORRELATION.as_bytes(), max_reference_bytes) {\n        Option::Some(location) => extract_correlation_id(in location, in headers, in payload, budget, max_reference_bytes, max_pointer_steps),\n        Option::None => Option::None,\n    };\n    let reply_id = match reply_id {\n        Option::Some(value) => value,\n        Option::None => return Result::Err(Exchange$RejectedReply { reason: Exchange$ReplyError::Exchange$MissingCorrelation, pending: pending }),\n    };\n    if !reply_id.as_slice().eq(in pending.correlation.as_slice()) {\n        return Result::Err(Exchange$RejectedReply { reason: Exchange$ReplyError::Exchange$MismatchedCorrelation, pending: pending });\n    }\n    let reply = match decode_$Reply(in payload, budget, max_fields, max_declaration_bytes) {\n        Option::Some(value) => value,\n        Option::None => return Result::Err(Exchange$RejectedReply { reason: Exchange$ReplyError::Exchange$InvalidReply, pending: pending }),\n    };\n    let Exchange$AwaitingReply { correlation: _, request: _ } = pending;\n    Result::Ok(reply)\n}\n\npub fn cancel_exchange_$(sink pending: Exchange$AwaitingReply) {\n    let Exchange$AwaitingReply { correlation: _, request: _ } = pending;\n}\n";
+
+copy struct ReceiveMessage {
+    payload: SourceRange,
+    object: SourceRange,
+}
 
 pub copy struct ReceiveProtocolLimits {
     pub max_channels: u64,
@@ -110,7 +119,7 @@ fn receive_operation(
     in pointer: Slice[u8],
     budget: JsonBudget,
     limits: ReceiveProtocolLimits
-) -> Option[SourceRange] {
+) -> Option[ReceiveMessage] {
     let (operation, selection) = selected_operation(
         in input,
         in pointer,
@@ -149,14 +158,15 @@ fn receive_operation(
         budget,
         limits
     )?;
-    payload_schema(
+    let payload = payload_schema(
         in input,
         message,
         budget,
         limits.max_reference_bytes,
         limits.max_pointer_steps,
         true
-    )
+    )?;
+    Option::Some(ReceiveMessage { payload: payload, object: message })
 }
 
 fn single_message(
@@ -337,7 +347,17 @@ pub fn emit_receive_protocol(
     if !identifier(in name) {
         return Option::None;
     }
-    let schema = receive_operation(in input, in pointer, budget, limits)?;
+    let message = receive_operation(in input, in pointer, budget, limits)?;
+    consumer_source(in input, message.payload, in name, budget, limits)
+}
+
+fn consumer_source(
+    in input: Slice[u8],
+    schema: SourceRange,
+    in name: Slice[u8],
+    budget: JsonBudget,
+    limits: ReceiveProtocolLimits
+) -> Option[ChunkSeq[u8]] {
     let mut output = emit_boolean_record_codec(
         in input,
         schema,
@@ -347,6 +367,54 @@ pub fn emit_receive_protocol(
         limits.max_output_bytes
     )?;
     if !append_consumer(inout output, in name, limits.max_output_bytes) {
+        return Option::None;
+    }
+    Option::Some(output)
+}
+
+// The optional Flux path accepts an inline message carrying a supported
+// Kafka Boolean record key and a supported receive payload.
+pub fn emit_receive_flux_protocol(
+    in input: Slice[u8],
+    in pointer: Slice[u8],
+    in name: Slice[u8],
+    budget: JsonBudget,
+    limits: ReceiveProtocolLimits
+) -> Option[ChunkSeq[u8]] {
+    if !identifier(in name) {
+        return Option::None;
+    }
+    let message = receive_operation(in input, in pointer, budget, limits)?;
+    let key = kafka_key_schema(
+        in input,
+        message.object,
+        budget,
+        limits.max_reference_bytes,
+        limits.max_pointer_steps
+    )?;
+    let mut key_name = ChunkSeq::new[u8]();
+    key_name.extend(in name);
+    key_name.extend(in KAFKA_KEY_SUFFIX.as_bytes());
+    let key_source = emit_record(
+        in input,
+        key,
+        in key_name.as_slice(),
+        budget,
+        limits.max_fields,
+        limits.max_output_bytes
+    )?;
+    let payload_source = consumer_source(in input, message.payload, in name, budget, limits)?;
+    let mut output = ChunkSeq::new[u8]();
+    if !append_source(inout output, in FLUX_IMPORT.as_bytes(), limits.max_output_bytes)
+        || !append_source(inout output, in payload_source.as_slice(), limits.max_output_bytes)
+        || !append_source(inout output, in key_source.as_slice(), limits.max_output_bytes)
+        || !append_template(
+            inout output,
+            in FLUX_SOURCE.as_bytes(),
+            in name,
+            limits.max_output_bytes
+        )
+    {
         return Option::None;
     }
     Option::Some(output)
@@ -1029,7 +1097,7 @@ test {
                 Option::Some(value) => value,
                 Option::None => return false,
             };
-            contains(in bytes[schema.start..schema.end], in "ready".as_bytes())
+            contains(in bytes[schema.payload.start..schema.payload.end], in "ready".as_bytes())
         } with {
             return result => result,
             raise(_error, _continuation) => false,

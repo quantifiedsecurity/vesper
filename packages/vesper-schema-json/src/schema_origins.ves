@@ -1,8 +1,10 @@
 pub use @vesper-codegen/json-provenance::paths::{valid_guest_path};
 use @vesper/serde::{Kind, Limits, doc_new};
 use @vesper/serde::index::{tok};
-use self::{JsonBudget, parsed, lookup_checked, decoded_string, resolve_fragment};
-use self::schema_emit::{emit_record};
+use self::{
+    JsonBudget, SourceRange, parsed, lookup_checked, decoded_string, parser_limits, resolve_fragment
+};
+use self::schema_emit::{emit_record, identifier};
 
 const ROOT: u64 = 0;
 const PROPERTIES: Str = "properties";
@@ -13,6 +15,90 @@ const FIELD_PREFIX: Str = "    pub field_";
 const FIELD_DECLARATION_PREFIX: Str = "    pub ";
 const FIELD_NAME_PREFIX: Str = "field_";
 const NEWLINE: u8 = 10;
+const ASCII_LOWER_A: u8 = 97;
+const ASCII_LOWER_Z: u8 = 122;
+const ASCII_UPPER_A: u8 = 65;
+const ASCII_UPPER_Z: u8 = 90;
+const ASCII_ZERO: u8 = 48;
+const ASCII_NINE: u8 = 57;
+const CASE_OFFSET: u8 = 32;
+const FRAGMENT_ESCAPE: u8 = 37;
+const POINTER_SEPARATOR: u8 = 47;
+const POINTER_ESCAPE: u8 = 126;
+const ESCAPED_POINTER_SEPARATOR: Str = "~1";
+const ESCAPED_POINTER_ESCAPE: Str = "~0";
+const NIBBLE_BASE: u8 = 16;
+const DECIMAL_BASE: u8 = 10;
+const HYPHEN: u8 = 45;
+const PERIOD: u8 = 46;
+const UNDERSCORE: u8 = 95;
+
+// Operation extractors retain the original quoted ranges. Decode them with
+// the same strict JSON parser used for the document, including escaped names.
+pub fn decode_string_range(
+    in input: Slice[u8],
+    range: SourceRange,
+    budget: JsonBudget
+) -> Option[ChunkSeq[u8]] {
+    if range.start >= range.end || range.end > input.len() {
+        return Option::None;
+    }
+    let source = input[range.start..range.end];
+    let mut doc = doc_new();
+    if !parsed(inout doc, in source, parser_limits(budget)) {
+        return Option::None;
+    }
+    decoded_string(in doc, in source, ROOT)
+}
+
+// Apply JSON Pointer token escaping before encoding the URI fragment bytes.
+pub fn append_fragment_token(inout pointer: ChunkSeq[u8], in name: Slice[u8]) {
+    for byte in name {
+        if byte == POINTER_SEPARATOR {
+            pointer.extend(in ESCAPED_POINTER_SEPARATOR.as_bytes());
+        } else if byte == POINTER_ESCAPE {
+            pointer.extend(in ESCAPED_POINTER_ESCAPE.as_bytes());
+        } else if uri_literal(byte) {
+            pointer.push(byte);
+        } else {
+            pointer.push(FRAGMENT_ESCAPE);
+            pointer.push(hex_digit(byte / NIBBLE_BASE));
+            pointer.push(hex_digit(byte % NIBBLE_BASE));
+        }
+    }
+}
+
+fn hex_digit(nibble: u8) -> u8 {
+    if nibble < DECIMAL_BASE {
+        wrapping_add(ASCII_ZERO, nibble)
+    } else {
+        wrapping_add(ASCII_UPPER_A, wrapping_sub(nibble, DECIMAL_BASE))
+    }
+}
+
+fn uri_literal(byte: u8) -> bool {
+    (byte >= ASCII_UPPER_A && byte <= ASCII_UPPER_Z)
+        || (byte >= ASCII_LOWER_A && byte <= ASCII_LOWER_Z)
+        || (byte >= ASCII_ZERO && byte <= ASCII_NINE)
+        || byte == HYPHEN
+        || byte == PERIOD
+        || byte == UNDERSCORE
+}
+
+pub fn operation_type_name(sink decoded: ChunkSeq[u8]) -> Option[ChunkSeq[u8]] {
+    let mut name = decoded;
+    let first = name.try_get(0)?;
+    if first >= ASCII_LOWER_A && first <= ASCII_LOWER_Z {
+        name.try_set(0, wrapping_sub(first, CASE_OFFSET));
+    } else if first < ASCII_UPPER_A || first > ASCII_UPPER_Z {
+        return Option::None;
+    }
+    if identifier(in name.as_slice()) {
+        Option::Some(name)
+    } else {
+        Option::None
+    }
+}
 // Pointer offsets index MappedRecord.pointers, and generated ranges index its
 // source. The paths and pointers are bound to the supplied JSON document.
 pub copy struct JsonOrigin {
@@ -228,6 +314,12 @@ pub fn emit_mapped_record(
 }
 
 test {
+    fn test_operation_fragment_escapes_pointer_and_uri_bytes() -> bool {
+        let mut pointer = ChunkSeq::new[u8]();
+        append_fragment_token(inout pointer, in "v1/{item}~%".as_bytes());
+        pointer.as_slice().eq(in "v1~1%7Bitem%7D~0%25".as_bytes())
+    }
+
     use @vesper/serde::Error;
     use @vesper/serde::json::{JsonWrite, json};
     fn budget() -> JsonBudget {

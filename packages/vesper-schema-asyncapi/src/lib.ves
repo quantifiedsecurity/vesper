@@ -3,20 +3,57 @@ use @vesper-codegen/json-guest::{
     read_schema_document
 };
 use @vesper-codegen/schema-json::{Family};
+use @vesper-codegen/schema-json::asyncapi::{operations};
 use @vesper-codegen/schema-json::asyncapi_payload::{
-    ReceiveProtocolLimits, emit_receive_protocol, emit_request_reply_protocol
+    ReceiveProtocolLimits, emit_receive_flux_protocol, emit_receive_protocol,
+    emit_request_reply_protocol
+};
+use @vesper-codegen/schema-json::schema_origins::{
+    append_fragment_token, decode_string_range, operation_type_name
 };
 
 const ENTRY: Str = "compile-asyncapi30";
 const REQUEST_REPLY_MODE: Str = "request-reply";
+const FLUX_SOURCE_MODE: Str = "flux-source";
+const INFER_RECEIVE_ARGUMENT: Str = "types,consumer";
+const INFER_REPLY_ARGUMENT: Str = "types,request-reply";
+const INFER_FLUX_ARGUMENT: Str = "types,consumer,flux-source";
 const OPERATION_PREFIX: Str = "#/operations/";
 const MAX_OPERATIONS: u64 = 128;
 const MAX_CHANNELS: u64 = 128;
 const MAX_MESSAGES: u64 = 128;
 
+copy enum ProtocolMode {
+    AsyncApiReceive,
+    AsyncApiRequestReply,
+    AsyncApiFluxSource,
+}
+
 fn selects_operation(in pointer: Slice[u8]) -> bool {
     pointer.len() >= OPERATION_PREFIX.len()
         && pointer[0..OPERATION_PREFIX.len()].eq(in OPERATION_PREFIX.as_bytes())
+}
+
+fn infer_selection(in input: Slice[u8]) -> Option[(ChunkSeq[u8], ChunkSeq[u8])] {
+    let bounds = file_limits();
+    let candidates = operations(
+        in input,
+        budget(),
+        MAX_CHANNELS,
+        MAX_OPERATIONS,
+        bounds.max_pointer_bytes,
+        bounds.max_pointer_steps
+    )?;
+    if candidates.len() != 1 {
+        return Option::None;
+    }
+    let selected = candidates.try_get(0)?;
+    let declared_name = decode_string_range(in input, selected.operation_name, budget())?;
+    let mut pointer = ChunkSeq::new[u8]();
+    pointer.extend(in OPERATION_PREFIX.as_bytes());
+    append_fragment_token(inout pointer, in declared_name.as_slice());
+    let name = operation_type_name(sink declared_name)?;
+    Option::Some((pointer, name))
 }
 
 // Loom's canonical ABI adapter lifts the entry and three invocation arguments.
@@ -26,7 +63,7 @@ pub fn loom_step(
     in pointer: String,
     in name: String
 ) -> u32 eff [Ffi[StdFs]] {
-    compile_step(in entry, in source, in pointer, in name, false)
+    compile_step(in entry, in source, in pointer, in name, ProtocolMode::AsyncApiReceive)
 }
 
 pub fn loom_step_with_mode(
@@ -36,11 +73,16 @@ pub fn loom_step_with_mode(
     in name: String,
     in mode: String
 ) -> u32 eff [Ffi[StdFs]] {
-    let request_reply = mode.as_bytes().eq(in REQUEST_REPLY_MODE.as_bytes());
-    if mode.len() != 0 && !request_reply {
+    let protocol = if mode.len() == 0 {
+        ProtocolMode::AsyncApiReceive
+    } else if mode.as_bytes().eq(in REQUEST_REPLY_MODE.as_bytes()) {
+        ProtocolMode::AsyncApiRequestReply
+    } else if mode.as_bytes().eq(in FLUX_SOURCE_MODE.as_bytes()) {
+        ProtocolMode::AsyncApiFluxSource
+    } else {
         return STEP_FAILURE;
-    }
-    compile_step(in entry, in source, in pointer, in name, request_reply)
+    };
+    compile_step(in entry, in source, in pointer, in name, protocol)
 }
 
 fn compile_step(
@@ -48,11 +90,19 @@ fn compile_step(
     in source: String,
     in pointer: String,
     in name: String,
-    request_reply: bool
+    protocol: ProtocolMode
 ) -> u32 eff [Ffi[StdFs]] {
-    if !selects_operation(in pointer.as_bytes()) {
-        if request_reply {
-            return STEP_FAILURE;
+    let marker = match protocol {
+        ProtocolMode::AsyncApiReceive => INFER_RECEIVE_ARGUMENT,
+        ProtocolMode::AsyncApiRequestReply => INFER_REPLY_ARGUMENT,
+        ProtocolMode::AsyncApiFluxSource => INFER_FLUX_ARGUMENT,
+    };
+    let infer = pointer.as_bytes().eq(in marker.as_bytes())
+        && name.as_bytes().eq(in marker.as_bytes());
+    if !infer && !selects_operation(in pointer.as_bytes()) {
+        match protocol {
+            ProtocolMode::AsyncApiReceive => (),
+            _ => return STEP_FAILURE,
         }
         return compile_record_step(
             Family::AsyncApi30,
@@ -66,11 +116,41 @@ fn compile_step(
     if !entry.as_bytes().eq(in ENTRY.as_bytes()) {
         return STEP_FAILURE;
     }
-    let files = file_limits();
     let input = match read_schema_document(Family::AsyncApi30, in source) {
         Option::Some(value) => value,
         Option::None => return STEP_FAILURE,
     };
+    if infer {
+        let (pointer, name) = match infer_selection(in input.as_slice()) {
+            Option::Some(value) => value,
+            Option::None => return STEP_FAILURE,
+        };
+        compile_operation(
+            in input.as_slice(),
+            in source.as_bytes(),
+            in pointer.as_slice(),
+            in name.as_slice(),
+            protocol
+        )
+    } else {
+        compile_operation(
+            in input.as_slice(),
+            in source.as_bytes(),
+            in pointer.as_bytes(),
+            in name.as_bytes(),
+            protocol
+        )
+    }
+}
+
+fn compile_operation(
+    in input: Slice[u8],
+    in source: Slice[u8],
+    in pointer: Slice[u8],
+    in name: Slice[u8],
+    protocol: ProtocolMode
+) -> u32 eff [Ffi[StdFs]] {
+    let files = file_limits();
     let limits = ReceiveProtocolLimits {
         max_channels: MAX_CHANNELS,
         max_operations: MAX_OPERATIONS,
@@ -80,31 +160,17 @@ fn compile_step(
         max_pointer_steps: files.max_pointer_steps,
         max_output_bytes: files.max_total_output_bytes,
     };
-    let generated = match if request_reply {
-        emit_request_reply_protocol(
-            in input.as_slice(),
-            in pointer.as_bytes(),
-            in name.as_bytes(),
-            budget(),
-            limits
-        )
-    } else {
-        emit_receive_protocol(
-            in input.as_slice(),
-            in pointer.as_bytes(),
-            in name.as_bytes(),
-            budget(),
-            limits
-        )
-    }
-    {
+    let result = match protocol {
+        ProtocolMode::AsyncApiRequestReply =>
+            emit_request_reply_protocol(in input, in pointer, in name, budget(), limits),
+        ProtocolMode::AsyncApiReceive =>
+            emit_receive_protocol(in input, in pointer, in name, budget(), limits),
+        ProtocolMode::AsyncApiFluxSource =>
+            emit_receive_flux_protocol(in input, in pointer, in name, budget(), limits),
+    };
+    let generated = match result {
         Option::Some(value) => value,
         Option::None => return STEP_FAILURE,
     };
-    publish_operation_source(
-        in input.as_slice(),
-        in source.as_bytes(),
-        in pointer.as_bytes(),
-        sink generated
-    )
+    publish_operation_source(in input, in source, in pointer, sink generated)
 }

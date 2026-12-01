@@ -3,15 +3,52 @@ use @vesper-codegen/json-guest::{
     read_schema_document
 };
 use @vesper-codegen/schema-json::{Family};
+use @vesper-codegen/schema-json::openapi::{HttpMethod, operations};
+use @vesper-codegen/schema-json::schema_origins::{
+    append_fragment_token, decode_string_range, operation_type_name
+};
 use self::operation::{OperationLimits, is_operation_pointer};
 use self::protocol::{emit_operation};
 
 const ENTRY: Str = "compile-oas31";
+const INFER_OPERATION_ARGUMENT: Str = "types,prism-server";
+const PATHS_FRAGMENT: Str = "#/paths/";
+const POINTER_SEPARATOR: u8 = 47;
 const MAX_PATHS: u64 = 64;
 const MAX_PATH_MEMBERS: u64 = 256;
 const MAX_OPERATIONS: u64 = 128;
 const MAX_PARAMETERS: u64 = 64;
 const MAX_RESPONSES: u64 = 32;
+
+fn method_token(method: HttpMethod) -> Str {
+    match method {
+        HttpMethod::Get => "get",
+        HttpMethod::Put => "put",
+        HttpMethod::Post => "post",
+        HttpMethod::Delete => "delete",
+        HttpMethod::Options => "options",
+        HttpMethod::Head => "head",
+        HttpMethod::Patch => "patch",
+        HttpMethod::Trace => "trace",
+    }
+}
+
+fn infer_selection(in input: Slice[u8]) -> Option[(ChunkSeq[u8], ChunkSeq[u8])] {
+    let candidates = operations(in input, budget(), MAX_PATHS, MAX_PATH_MEMBERS, MAX_OPERATIONS)?;
+    if candidates.len() != 1 {
+        return Option::None;
+    }
+    let selected = candidates.try_get(0)?;
+    let path = decode_string_range(in input, selected.path, budget())?;
+    let declared_name = decode_string_range(in input, selected.operation_id, budget())?;
+    let name = operation_type_name(sink declared_name)?;
+    let mut pointer = ChunkSeq::new[u8]();
+    pointer.extend(in PATHS_FRAGMENT.as_bytes());
+    append_fragment_token(inout pointer, in path.as_slice());
+    pointer.push(POINTER_SEPARATOR);
+    pointer.extend(in method_token(selected.method).as_bytes());
+    Option::Some((pointer, name))
+}
 
 // Loom's canonical ABI adapter lifts the entry and three invocation arguments.
 pub fn loom_step(
@@ -20,7 +57,9 @@ pub fn loom_step(
     in pointer: String,
     in name: String
 ) -> u32 eff [Ffi[StdFs]] {
-    if !is_operation_pointer(in pointer.as_bytes()) {
+    let infer = pointer.as_bytes().eq(in INFER_OPERATION_ARGUMENT.as_bytes())
+        && name.as_bytes().eq(in INFER_OPERATION_ARGUMENT.as_bytes());
+    if !infer && !is_operation_pointer(in pointer.as_bytes()) {
         return compile_record_step(
             Family::OpenApi31,
             in ENTRY,
@@ -30,17 +69,43 @@ pub fn loom_step(
             in name
         );
     }
-    if !entry.as_bytes().eq(in ENTRY.as_bytes()) {
-        return STEP_FAILURE;
-    }
-    let bounds = file_limits();
-    if pointer.len() > bounds.max_pointer_bytes {
+    if !entry.as_bytes().eq(in ENTRY.as_bytes())
+        || pointer.len() > file_limits().max_pointer_bytes
+    {
         return STEP_FAILURE;
     }
     let input = match read_schema_document(Family::OpenApi31, in source) {
         Option::Some(value) => value,
         Option::None => return STEP_FAILURE,
     };
+    if infer {
+        let (pointer, name) = match infer_selection(in input.as_slice()) {
+            Option::Some(value) => value,
+            Option::None => return STEP_FAILURE,
+        };
+        compile_operation(
+            in input.as_slice(),
+            in source.as_bytes(),
+            in pointer.as_slice(),
+            in name.as_slice()
+        )
+    } else {
+        compile_operation(
+            in input.as_slice(),
+            in source.as_bytes(),
+            in pointer.as_bytes(),
+            in name.as_bytes()
+        )
+    }
+}
+
+fn compile_operation(
+    in input: Slice[u8],
+    in source: Slice[u8],
+    in pointer: Slice[u8],
+    in name: Slice[u8]
+) -> u32 eff [Ffi[StdFs]] {
+    let bounds = file_limits();
     let limits = OperationLimits {
         paths: MAX_PATHS,
         members: MAX_PATH_MEMBERS,
@@ -52,20 +117,9 @@ pub fn loom_step(
         fields: bounds.max_fields,
         output_bytes: bounds.max_total_output_bytes,
     };
-    let output = match emit_operation(
-        in input.as_slice(),
-        in pointer.as_bytes(),
-        in name.as_bytes(),
-        budget(),
-        limits
-    ) {
+    let output = match emit_operation(in input, in pointer, in name, budget(), limits) {
         Option::Some(value) => value,
         Option::None => return STEP_FAILURE,
     };
-    publish_operation_source(
-        in input.as_slice(),
-        in source.as_bytes(),
-        in pointer.as_bytes(),
-        sink output
-    )
+    publish_operation_source(in input, in source, in pointer, sink output)
 }

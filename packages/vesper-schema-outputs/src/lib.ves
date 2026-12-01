@@ -2,7 +2,7 @@ use @vesper-codegen/planning::paths::{module_mounts_overlap, valid_module_mount}
 use @vesper-codegen/planning::plan::{Plan, Span};
 use @vesper-codegen/planning::protobuf_invocation::{read_step, PLUGIN as PROTOBUF_PLUGIN};
 use @vesper-codegen/planning::json_record_request::{
-    JSON_SOURCE_ARG, JSON_POINTER_ARG, record_arguments
+    JSON_SOURCE_ARG, JSON_POINTER_ARG, matches_inferred_operation_pointer, record_arguments
 };
 use @vesper-codegen/json-provenance::{
     DecodedMap as JsonDecodedMap, decode as decode_json_map, LOOM_RECORD_MAX_MAP_ENTRIES
@@ -147,7 +147,15 @@ fn json_map(
         return Option::None;
     }
     let root = map.entries.try_get(0)?;
-    if !bytes[root.pointer_start..root.pointer_end].eq(in selection) {
+    let valid_pointer = {
+        let pointer = bytes[root.pointer_start..root.pointer_end];
+        pointer.eq(in selection)
+            || (map.entries.len() == 1
+                && root.generated_start == 0
+                && root.generated_end == source_len
+                && matches_inferred_operation_pointer(in selection, in pointer))
+    };
+    if !valid_pointer {
         return Option::None;
     }
     Option::Some(JsonProvenance { bytes: bytes, map: map })
@@ -322,4 +330,30 @@ pub fn load_protobuf_mounts(
         mounts.push(sink ProtobufMount { module: module, source: files.source, source_map: map });
     }
     Result::Ok(mounts)
+}
+
+test {
+    fn accepts_test_json_map(source_len: u64, in expected_path: Str, in selection: Str) -> bool {
+        let encoded = "VSJM\x01\x07/in/doc\x01\x00\x08\x01\x01\x14#/operations/receive";
+        let mut bytes = ChunkSeq::new[u8]();
+        bytes.extend(in encoded.as_bytes());
+        match json_map(
+            sink bytes,
+            source_len,
+            in expected_path.as_bytes(),
+            in selection.as_bytes()
+        ) {
+            Option::Some(_) => true,
+            Option::None => false,
+        }
+    }
+
+    fn test_implicit_json_map_requires_the_same_file_and_a_whole_protocol_module() -> bool {
+        accepts_test_json_map(8, in "/in/doc", in "types,consumer")
+            && !accepts_test_json_map(9, in "/in/doc", in "types,consumer")
+            && !accepts_test_json_map(8, in "/in/other", in "types,consumer")
+            && !accepts_test_json_map(8, in "/in/doc", in "types,prism-server")
+            && accepts_test_json_map(8, in "/in/doc", in "#/operations/receive")
+            && !accepts_test_json_map(8, in "/in/doc", in "#/operations/other")
+    }
 }
