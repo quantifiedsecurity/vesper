@@ -278,6 +278,7 @@ unsafe extern "C" {
     fn vesper_pulse_epoll_epoll_submit(d: *mut u64, fd: i64, write: i64, buffer: *mut u64, offset: i64, token: i64, fail: *mut u64) -> i64;
     fn vesper_pulse_epoll_pool_futex_wait(addr: i64, expected: i64, timeout_ns: i64) -> i64;
     fn vesper_pulse_epoll_pool_futex_wake_all(addr: i64) -> i64;
+    fn vesper_pulse_epoll_pool_pin_current_thread(index: i64) -> i64;
 }
 
 /// The sequence runtime of the Vesper library `pulse_epoll`.
@@ -464,5 +465,14 @@ pub fn pool_futex_wake_all(addr: u64) -> u64 {
     // pointer is a live, writable buffer of the size the ABI requires, and
     // every handle passed is owned or borrowed as its mode requires.
     let raw = unsafe { vesper_pulse_epoll_pool_futex_wake_all(addr as i64) };
+    raw as u64
+}
+
+/// Calls `pool_pin_current_thread` of the Vesper library `pulse_epoll` (`vesper_pulse_epoll_pool_pin_current_thread`).
+pub fn pool_pin_current_thread(index: u64) -> u64 {
+    // SAFETY: `vesper_pulse_epoll_pool_pin_current_thread` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_pulse_epoll_pool_pin_current_thread(index as i64) };
     raw as u64
 }

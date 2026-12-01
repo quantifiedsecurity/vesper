@@ -46,6 +46,7 @@
 //! of the Vesper source typing rules for portable fibers.
 use crate::driver::{CompletionDriver, Request};
 use crate::parker::{Park, Parker};
+use crate::pin::pin_current_thread;
 use crate::pool_deque::{Deque, LifoSlot};
 use crate::pool_lifecycle as life;
 use crate::pool_policy as policy;
@@ -1251,14 +1252,6 @@ impl<C: Resume, D: CompletionDriver<Task<C>>> Worker<C, D> {
             }
         }
     }
-}
-
-/// Pin the calling thread to the `i`-th core (round robin). Returns the
-/// core's ID when the OS accepted the request.
-fn pin_current_thread(i: usize) -> Option<usize> {
-    let cores = core_affinity::get_core_ids()?;
-    let core = *cores.get(i % cores.len().max(1))?;
-    core_affinity::set_for_current(core).then_some(core.id)
 }
 
 fn wake_pipe() -> io::Result<(File, File)> {

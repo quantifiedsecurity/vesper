@@ -3156,3 +3156,120 @@ pub fn futex_wake_all(addr: u64) -> u64 eff [Ffi[PulseSys]] {
     }
     wrapping_u64(rc)
 }
+
+// The pool's CPU pinning (`pin_cores`). Pin the calling thread to the
+// `index`th core of the set it may run on, wrapping past the last, and return
+// that core's id, or NO_CORE when the set cannot be read or the pin fails.
+
+const CPU_SET_BITS: u64 = 1024;
+const CPU_BITS_PER_WORD: u64 = 64;
+const THIS_THREAD: i32 = 0;
+pub const NO_CORE: u64 = 0xffff_ffff_ffff_ffff;
+
+fn cpu_word(in set: CpuSet, k: u64) -> u64 {
+    match k {
+        0 => set.w0,
+        1 => set.w1,
+        2 => set.w2,
+        3 => set.w3,
+        4 => set.w4,
+        5 => set.w5,
+        6 => set.w6,
+        7 => set.w7,
+        8 => set.w8,
+        9 => set.w9,
+        10 => set.w10,
+        11 => set.w11,
+        12 => set.w12,
+        13 => set.w13,
+        14 => set.w14,
+        _ => set.w15,
+    }
+}
+
+fn cpu_is_set(in set: CpuSet, core: u64) -> bool {
+    let word = cpu_word(in set, core / CPU_BITS_PER_WORD);
+    (wrapping_shr_u64(word, wrapping_u32(core % CPU_BITS_PER_WORD)) & 1) == 1
+}
+
+// The word `k` of a set holding only `core`.
+fn cpu_only_bit(core: u64, k: u64) -> u64 {
+    if core / CPU_BITS_PER_WORD == k {
+        return wrapping_shl_u64(1, wrapping_u32(core % CPU_BITS_PER_WORD));
+    }
+    0
+}
+
+pub fn pin_current_thread(index: u64) -> u64 eff [Ffi[PulseSys]] {
+    let mut allowed = CpuSet {
+        w0: 0,
+        w1: 0,
+        w2: 0,
+        w3: 0,
+        w4: 0,
+        w5: 0,
+        w6: 0,
+        w7: 0,
+        w8: 0,
+        w9: 0,
+        w10: 0,
+        w11: 0,
+        w12: 0,
+        w13: 0,
+        w14: 0,
+        w15: 0,
+    };
+    let (rc, _err) = PulseSys::sched_getaffinity(
+        THIS_THREAD,
+        PulseSys::CPU_SET_BYTES,
+        inout allowed
+    );
+    if rc < 0 {
+        return NO_CORE;
+    }
+    let mut count: u64 = 0;
+    for core in 0..CPU_SET_BITS {
+        if cpu_is_set(in allowed, core) {
+            count = wrapping_add(count, 1);
+        }
+    }
+    if count == 0 {
+        return NO_CORE;
+    }
+    let target = index % count;
+    let mut seen: u64 = 0;
+    let mut chosen = NO_CORE;
+    for core in 0..CPU_SET_BITS {
+        if chosen == NO_CORE {
+            if cpu_is_set(in allowed, core) {
+                if seen == target {
+                    chosen = core;
+                }
+                seen = wrapping_add(seen, 1);
+            }
+        }
+    }
+    let only = CpuSet {
+        w0: cpu_only_bit(chosen, 0),
+        w1: cpu_only_bit(chosen, 1),
+        w2: cpu_only_bit(chosen, 2),
+        w3: cpu_only_bit(chosen, 3),
+        w4: cpu_only_bit(chosen, 4),
+        w5: cpu_only_bit(chosen, 5),
+        w6: cpu_only_bit(chosen, 6),
+        w7: cpu_only_bit(chosen, 7),
+        w8: cpu_only_bit(chosen, 8),
+        w9: cpu_only_bit(chosen, 9),
+        w10: cpu_only_bit(chosen, 10),
+        w11: cpu_only_bit(chosen, 11),
+        w12: cpu_only_bit(chosen, 12),
+        w13: cpu_only_bit(chosen, 13),
+        w14: cpu_only_bit(chosen, 14),
+        w15: cpu_only_bit(chosen, 15),
+    };
+    let (src, _serr) = PulseSys::sched_setaffinity(THIS_THREAD, PulseSys::CPU_SET_BYTES, in only);
+    if src < 0 {
+        return NO_CORE;
+    }
+    chosen
+}
