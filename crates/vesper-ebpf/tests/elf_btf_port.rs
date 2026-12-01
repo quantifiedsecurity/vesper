@@ -863,3 +863,53 @@ fn helpers_name_abba() {
         ratios[EPOCHS - 1]
     );
 }
+
+#[test]
+fn elf_section_name_matches_reference() {
+    use vesper_ebpf::elf::{section_name, section_name_reference};
+    use vesper_ebpf::program::ProgramType;
+    for t in [
+        ProgramType::Xdp,
+        ProgramType::SchedCls,
+        ProgramType::Tracepoint,
+        ProgramType::Kprobe,
+    ] {
+        assert_eq!(section_name(t), section_name_reference(t));
+    }
+}
+
+#[test]
+#[ignore = "ABBA benchmark"]
+fn elf_section_name_abba() {
+    use vesper_ebpf::elf::{section_name, section_name_reference};
+    use vesper_ebpf::program::ProgramType;
+    const ITERS: usize = 5000;
+    const EPOCHS: usize = 15;
+    let time = |f: &dyn Fn()| {
+        let t = std::time::Instant::now();
+        for _ in 0..ITERS {
+            f();
+        }
+        t.elapsed().as_secs_f64()
+    };
+    let port = || {
+        std::hint::black_box(section_name(std::hint::black_box(ProgramType::Tracepoint)));
+    };
+    let rust = || {
+        std::hint::black_box(section_name_reference(std::hint::black_box(
+            ProgramType::Tracepoint,
+        )));
+    };
+    let mut ratios = Vec::new();
+    for _ in 0..EPOCHS {
+        let (a1, b1, b2, a2) = (time(&port), time(&rust), time(&rust), time(&port));
+        ratios.push((a1 + a2) / (b1 + b2));
+    }
+    ratios.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    println!(
+        "elf::section_name port/rust median {:.3}x [{:.3}, {:.3}]",
+        ratios[EPOCHS / 2],
+        ratios[0],
+        ratios[EPOCHS - 1]
+    );
+}

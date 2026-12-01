@@ -55,6 +55,26 @@ impl std::error::Error for ElfError {}
 
 /// Section name for a program type (libbpf `SEC()` convention).
 pub fn section_name(t: ProgramType) -> &'static str {
+    #[cfg(vesper_port)]
+    {
+        const SECTION_NAMES: [&str; 4] = ["xdp", "classifier", "tracepoint", "kprobe"];
+        let tag = match t {
+            ProgramType::Xdp => SEC_XDP,
+            ProgramType::SchedCls => SEC_SCHED_CLS,
+            ProgramType::Tracepoint => SEC_TRACEPOINT,
+            ProgramType::Kprobe => SEC_KPROBE,
+        };
+        let idx = crate::port_binding::elf_section_name_index(tag) as usize;
+        SECTION_NAMES[idx]
+    }
+    #[cfg(not(vesper_port))]
+    {
+        section_name_reference(t)
+    }
+}
+
+#[doc(hidden)]
+pub fn section_name_reference(t: ProgramType) -> &'static str {
     match t {
         ProgramType::Xdp => "xdp",
         ProgramType::SchedCls => "classifier",
