@@ -1,4 +1,4 @@
-// Interpret the immutable word instructions of a checked, isolated function.
+// Interpret scalar word instructions of a checked, isolated function.
 // Each SSA entry holds a little-endian word of checked Boolean circuit wires.
 use @vesper/coma::contract::{INVARIANT_REFUTED, DECREASES_REFUTED, REFUTED};
 use @vesper/place-ir::{BlockRow, FnRow, InstRow, Op, Lit, Pat, Tag, Term};
@@ -619,53 +619,90 @@ fn region_scope(in state: State, capability: u64) -> Option[(u64, Scope)] {
     Option::None
 }
 
-// A straight-line arm may observe immutable words and construct checked
-// arithmetic obligations. Its local state must agree with the other arm.
-fn diamond_arm(in l: L, f: FnRow, id: u64, entry: u64) -> Option[BlockRow] {
-    if id >= f.bc || id == entry {
+// The join can carry a branch result and updated scalar places. Decline
+// instructions that change other parts of the proof state.
+fn diamond_arm(in l: L, f: FnRow, start: u64, entry: u64) -> Option[(u64, BlockRow)] {
+    if start >= f.bc || start <= entry {
         return Option::None;
     }
-    let b = l.program.block(wrapping_add(f.b0, id));
-    let predecessor = wrapping_add(b.ha, INCOMING_WORDS);
-    if b.hn != wrapping_add(HEADER_WORDS, INCOMING_WORDS)
-        || l.program.op(wrapping_add(b.ha, 1)) != 1
+    let first = l.program.block(wrapping_add(f.b0, start));
+    let predecessor = wrapping_add(first.ha, INCOMING_WORDS);
+    if first.hn != wrapping_add(HEADER_WORDS, INCOMING_WORDS)
+        || l.program.op(wrapping_add(first.ha, 1)) != 1
         || l.program.tag(predecessor) != Tag::Block
         || l.program.op(predecessor) != entry
-        || l.program.op(wrapping_sub(wrapping_add(b.ha, b.hn), 1)) != 0
-        || b.term != Term::Jump
-        || b.tn != wrapping_add(JUMP_PREFIX, 1)
-        || l.program.tag(b.ta) != Tag::Block
-        || l.program.op(wrapping_add(b.ta, 1)) != 1
+        || l.program.op(wrapping_sub(wrapping_add(first.ha, first.hn), 1)) != 0
     {
         return Option::None;
     }
-    for i in b.i0..wrapping_add(b.i0, b.ic) {
-        let op = l.program.inst(i).op;
-        if op != Op::Read && op != Op::Const && op != Op::Binary {
+    let mut id = start;
+    loop {
+        let b = l.program.block(wrapping_add(f.b0, id));
+        if b.ic > MAX_BODY_INSTRUCTIONS {
             return Option::None;
         }
+        for i in b.i0..wrapping_add(b.i0, b.ic) {
+            let op = l.program.inst(i).op;
+            if op != Op::Read
+                && op != Op::Const
+                && op != Op::Binary
+                && op != Op::Bind
+                && op != Op::Write
+                && op != Op::Unit
+            {
+                return Option::None;
+            }
+        }
+        if b.term == Term::Jump
+            && b.tn == wrapping_add(JUMP_PREFIX, 1)
+            && l.program.tag(b.ta) == Tag::Block
+            && l.program.op(wrapping_add(b.ta, 1)) == 1
+        {
+            return Option::Some((id, b));
+        }
+        let (yes, no) = branch_targets(in l, b)?;
+        // A nested diamond allocates its arms and join after the branch.
+        // Following only those forward edges bounds this shape check.
+        let (join, _parameter) = diamond_join(in l, f, id, yes, no)?;
+        id = join;
     }
-    Option::Some(b)
+}
+
+fn branch_targets(in l: L, block: BlockRow) -> Option[(u64, u64)] {
+    if block.term != Term::Branch
+        || block.tn != BRANCH_WORDS
+        || l.program.tag(block.ta) != Tag::Value
+    {
+        return Option::None;
+    }
+    let yes = wrapping_add(block.ta, 1);
+    let no = wrapping_add(block.ta, NO_TARGET);
+    if l.program.tag(yes) != Tag::Block || l.program.tag(no) != Tag::Block {
+        return Option::None;
+    }
+    Option::Some((l.program.op(yes), l.program.op(no)))
 }
 
 fn diamond_join(in l: L, f: FnRow, entry: u64, yes: u64, no: u64) -> Option[(u64, u64)] {
     if yes == no {
         return Option::None;
     }
-    let left = match diamond_arm(in l, f, yes, entry) {
+    let (left_end, left) = match diamond_arm(in l, f, yes, entry) {
         Option::Some(v) => v,
         Option::None => return Option::None,
     };
-    let right = match diamond_arm(in l, f, no, entry) {
+    let (right_end, right) = match diamond_arm(in l, f, no, entry) {
         Option::Some(v) => v,
         Option::None => return Option::None,
     };
     let target = l.program.op(left.ta);
     if l.program.op(right.ta) != target
         || target >= f.bc
-        || target == entry
+        || target <= entry
         || target == yes
         || target == no
+        || target == left_end
+        || target == right_end
     {
         return Option::None;
     }
@@ -685,14 +722,22 @@ fn diamond_join(in l: L, f: FnRow, entry: u64, yes: u64, no: u64) -> Option[(u64
     }
     let p = l.program.op(first);
     let q = l.program.op(second);
-    if (p == yes && q == no) || (p == no && q == yes) {
+    if left_end != right_end
+        && ((p == left_end && q == right_end) || (p == right_end && q == left_end))
+    {
         Option::Some((target, l.program.op(parameter)))
     } else {
         Option::None
     }
 }
 
-fn diamond_value(
+struct ArmEnd {
+    result: ChunkSeq[u64],
+    roots: ChunkSeq[u64],
+    slots: ChunkSeq[ChunkSeq[u64]]
+}
+
+fn diamond_end(
     in l: L,
     inout state: State,
     inout g: Builder,
@@ -702,17 +747,96 @@ fn diamond_value(
     guard: u64,
     join: u64,
     parameter: u64
-) -> Option[ChunkSeq[u64]] {
+) -> Option[ArmEnd] {
     let registers = state.keys.len();
+    let locals = state.roots.len();
     if path(in l, inout state, inout g, inout memory, inout safety, arm, guard, Option::Some(join))
         != Option::Some(true)
     {
         return Option::None;
     }
-    let bits = ssa(in state.keys, in state.words, parameter);
+    let result = ssa(in state.keys, in state.words, parameter)?;
+    let mut roots = ChunkSeq::new[u64]();
+    let mut slots = ChunkSeq::new[ChunkSeq[u64]]();
+    // Write appends a version of its root. A binding introduced inside the
+    // arm is private to that arm, even if it was subsequently assigned.
+    for i in locals.. state.roots.len() {
+        let root = state.roots.try_get(i)?;
+        if contains_root(in state.roots, locals, root)
+            && !contains_root(in roots, roots.len(), root)
+        {
+            roots.push(root);
+            slots.push(ssa(in state.roots, in state.slots, root)?);
+        }
+    }
     state.keys.truncate(registers);
     state.words.truncate(registers);
-    bits
+    state.roots.truncate(locals);
+    state.writable.truncate(locals);
+    state.slots.truncate(locals);
+    Option::Some(ArmEnd { result: result, roots: roots, slots: slots })
+}
+
+fn contains_root(in roots: ChunkSeq[u64], limit: u64, root: u64) -> bool {
+    for i in 0..limit {
+        if roots.try_get(i) == Option::Some(root) {
+            return true;
+        }
+    }
+    false
+}
+
+fn checked_selection(
+    inout g: Builder,
+    condition: u64,
+    in yes: ChunkSeq[u64],
+    in no: ChunkSeq[u64]
+) -> Option[ChunkSeq[u64]] {
+    // Unit arms carry no bits through their join parameter.
+    if yes.len() == 0 && no.len() == 0 {
+        return Option::Some(ChunkSeq::new[u64]());
+    }
+    let merged = select_word(inout g, condition, in yes, in no)?;
+    if !check_select(g.inputs, in g.left, in g.right, condition, in yes, in no, in merged) {
+        return Option::None;
+    }
+    Option::Some(merged)
+}
+
+fn arm_slot(in arm: ArmEnd, in state: State, root: u64) -> Option[ChunkSeq[u64]] {
+    match ssa(in arm.roots, in arm.slots, root) {
+        Option::Some(word) => Option::Some(word),
+        Option::None => ssa(in state.roots, in state.slots, root),
+    }
+}
+
+fn merge_diamond(
+    inout state: State,
+    inout g: Builder,
+    condition: u64,
+    parameter: u64,
+    in yes: ArmEnd,
+    in no: ArmEnd
+) -> Option[bool] {
+    let mut roots = ChunkSeq::new[u64]();
+    roots.extend(in yes.roots.as_slice());
+    for root in no.roots {
+        if !contains_root(in yes.roots, yes.roots.len(), root) {
+            roots.push(root);
+        }
+    }
+    for root in roots {
+        let a = arm_slot(in yes, in state, root)?;
+        let b = arm_slot(in no, in state, root)?;
+        let merged = checked_selection(inout g, condition, in a, in b)?;
+        state.roots.push(root);
+        state.writable.push(true);
+        state.slots.push(sink merged);
+    }
+    let result = checked_selection(inout g, condition, in yes.result, in no.result)?;
+    state.keys.push(parameter);
+    state.words.push(sink result);
+    Option::Some(true)
 }
 
 fn path(
@@ -1280,13 +1404,10 @@ fn path(
         }
         return path(in l, inout state, inout g, inout memory, inout safety, target, enabled, stop);
     }
-    if ((state.spec.invariants.len() != 0) && !state.entered)
-        || block.term != Term::Branch
-        || block.tn != BRANCH_WORDS
-        || l.program.tag(block.ta) != Tag::Value
-    {
+    if state.spec.invariants.len() != 0 && !state.entered {
         return Option::None;
     }
+    let (yes, no) = branch_targets(in l, block)?;
     let condition = match ssa(in state.keys, in state.words, l.program.op(block.ta)) {
         Option::Some(v) => if v.len() == 1 {
             v.try_get(0).unwrap_or(0)
@@ -1295,11 +1416,6 @@ fn path(
         },
         Option::None => return Option::None,
     };
-    let yes_at = wrapping_add(block.ta, 1);
-    let no_at = wrapping_add(block.ta, NO_TARGET);
-    if l.program.tag(yes_at) != Tag::Block || l.program.tag(no_at) != Tag::Block {
-        return Option::None;
-    }
     let yes_path = match conjunction(inout g, enabled, condition) {
         Option::Some(v) => v,
         Option::None => return Option::None,
@@ -1322,15 +1438,12 @@ fn path(
         Option::Some(v) => v,
         Option::None => return Option::None,
     };
-    let yes = l.program.op(yes_at);
-    let no = l.program.op(no_at);
-    if state.spec.invariants.len() == 0
-        && state.slice_roots.len() == 0
+    if state.slice_roots.len() == 0
         && state.result_width == state.width
         && state.regions.len() == 0
     {
         if let Option::Some((join, parameter)) = diamond_join(in l, f, id, yes, no) {
-            let a = match diamond_value(
+            let a = match diamond_end(
                 in l,
                 inout state,
                 inout g,
@@ -1344,7 +1457,7 @@ fn path(
                 Option::Some(v) => v,
                 Option::None => return Option::None,
             };
-            let b = match diamond_value(
+            let b = match diamond_end(
                 in l,
                 inout state,
                 inout g,
@@ -1358,15 +1471,11 @@ fn path(
                 Option::Some(v) => v,
                 Option::None => return Option::None,
             };
-            let merged = match select_word(inout g, condition, in a, in b) {
-                Option::Some(v) => v,
-                Option::None => return Option::None,
-            };
-            if !check_select(g.inputs, in g.left, in g.right, condition, in a, in b, in merged) {
+            if merge_diamond(inout state, inout g, condition, parameter, in a, in b)
+                != Option::Some(true)
+            {
                 return Option::None;
             }
-            state.keys.push(parameter);
-            state.words.push(sink merged);
             return path(
                 in l,
                 inout state,

@@ -477,13 +477,23 @@ fn model_bit(in model: ChunkSeq[u64], wire: u64) -> Option[u64] {
 }
 // Equal input words often witness the boundary between strict and weak
 // comparisons. Extend the candidate through every gate and replay the CNF.
-fn zero_inputs(
+fn uniform_inputs(
     in cone: self::aig::Cone,
     inputs: u64,
-    in cnf: self::aig::Cnf
+    in cnf: self::aig::Cnf,
+    bit: u64
 ) -> Option[ChunkSeq[u64]] {
     let mut model = ChunkSeq::new[u64]();
-    model.resize(inputs, 0);
+    model.resize(inputs, bit);
+    complete_model(in cone, in cnf, sink model)
+}
+
+fn complete_model(
+    in cone: self::aig::Cone,
+    in cnf: self::aig::Cnf,
+    sink initial: ChunkSeq[u64]
+) -> Option[ChunkSeq[u64]] {
+    let mut model = initial;
     for i in 0..cone.left.len() {
         let a = match model_bit(in model, cone.left.try_get(i).unwrap_or(0)) {
             Option::Some(v) => v,
@@ -556,7 +566,7 @@ pub fn checked_query(in g: Builder, lit: u64, budget: u64) -> Option[WordQuery] 
 
 pub fn solve_query(in query: WordQuery, budget: u64, seed: u64) -> SearchResult {
     if query.cnf.variables <= budget {
-        if let Option::Some(model) = zero_inputs(in query.cone, query.inputs, in query.cnf) {
+        if let Option::Some(model) = uniform_inputs(in query.cone, query.inputs, in query.cnf, 0) {
             return SearchResult { status: SAT, model: model, proof: Option::None };
         }
     }
@@ -591,6 +601,24 @@ pub fn solve_query(in query: WordQuery, budget: u64, seed: u64) -> SearchResult 
                 };
             },
             Option::None => {},
+        }
+    }
+    // The zero and maximum input words exercise opposite sides of unsigned
+    // bounds. Keep the searched model when it succeeds.
+    if query.cnf.variables <= budget {
+        if let Option::Some(model) = uniform_inputs(in query.cone, query.inputs, in query.cnf, 1) {
+            return SearchResult { status: SAT, model: model, proof: Option::None };
+        }
+        if let Option::Some(initial) = @vesper/cert::bitvec::small_input_model(
+            query.inputs,
+            in query.cone.left,
+            in query.cone.right,
+            query.cone.root,
+            budget
+        ) {
+            if let Option::Some(model) = complete_model(in query.cone, in query.cnf, sink initial) {
+                return SearchResult { status: SAT, model: model, proof: Option::None };
+            }
         }
     }
     SearchResult { status: UNKNOWN, model: ChunkSeq::new[u64](), proof: Option::None }

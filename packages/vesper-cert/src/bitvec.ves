@@ -462,8 +462,131 @@ fn table_wire(in values: ChunkSeq[u64], literal: u64) -> Option[u64] {
         Option::None => Option::None,
     }
 }
+
+struct TableSupport {
+    gates: ChunkSeq[bool],
+    inputs: ChunkSeq[u64]
+}
+
+fn table_dependency(inout support: TableSupport, inputs: u64, wire: u64) -> bool {
+    let var = wire / self::quantified::LITERAL_RADIX;
+    if var > inputs {
+        return support.gates.try_set(wrapping_sub(wrapping_sub(var, inputs), 1), true);
+    }
+    for input in support.inputs {
+        if input == var {
+            return true;
+        }
+    }
+    if support.inputs.len() == SMALL_INPUT_LIMIT {
+        return false;
+    }
+    support.inputs.push(var);
+    true
+}
+
+fn table_support(
+    inputs: u64,
+    in left: ChunkSeq[u64],
+    in right: ChunkSeq[u64],
+    root: u64
+) -> Option[TableSupport] {
+    let mut support = TableSupport { gates: ChunkSeq::new[bool](), inputs: ChunkSeq::new[u64]() };
+    support.gates.resize(left.len(), false);
+    if !table_dependency(inout support, inputs, root) {
+        return Option::None;
+    }
+    let mut remaining = left.len();
+    while remaining != 0 {
+        remaining = wrapping_sub(remaining, 1);
+        let a = at(in left, remaining);
+        let b = at(in right, remaining);
+        let var = wrapping_add(wrapping_add(inputs, remaining), 1);
+        if a < self::quantified::LITERAL_RADIX
+            || b < self::quantified::LITERAL_RADIX
+            || a / self::quantified::LITERAL_RADIX >= var
+            || b / self::quantified::LITERAL_RADIX >= var
+        {
+            return Option::None;
+        }
+        // A complementary AND is false without observing its input.
+        if support.gates.try_get(remaining) == Option::Some(true)
+            && a != negate(b)
+            && (!table_dependency(inout support, inputs, a)
+                || !table_dependency(inout support, inputs, b))
+        {
+            return Option::None;
+        }
+    }
+    Option::Some(support)
+}
+
+fn checked_table(
+    inputs: u64,
+    in left: ChunkSeq[u64],
+    in right: ChunkSeq[u64],
+    root: u64,
+    budget: u64
+) -> Option[(TableSupport, u64)] {
+    let gates = left.len();
+    let var = root / self::quantified::LITERAL_RADIX;
+    if inputs == 0
+        || inputs > MAX_INPUTS
+        || inputs > budget
+        || gates > MAX_GATES
+        || gates > budget
+        || gates != right.len()
+        || var == 0
+        || var > wrapping_add(inputs, gates)
+    {
+        return Option::None;
+    }
+    let support = table_support(inputs, in left, in right, root)?;
+    let assignments = wrapping_shl_u64(1, wrapping_u32(support.inputs.len()));
+    let blocks = wrapping_add(assignments, wrapping_sub(TABLE_LANES, 1)) / TABLE_LANES;
+    if wrapping_mul(wrapping_add(inputs, gates), blocks) > budget {
+        return Option::None;
+    }
+    Option::Some((support, blocks))
+}
+
+fn table_block(
+    inputs: u64,
+    in left: ChunkSeq[u64],
+    in right: ChunkSeq[u64],
+    in support: TableSupport,
+    root: u64,
+    block: u64
+) -> Option[u64] {
+    let mut values = ChunkSeq::new[u64]();
+    values.resize(wrapping_add(inputs, 1), 0);
+    for input in 0..support.inputs.len() {
+        let mut bits: u64 = 0;
+        for lane in 0..TABLE_LANES {
+            let assignment = wrapping_add(wrapping_mul(block, TABLE_LANES), lane);
+            let value = wrapping_shr_u64(assignment, wrapping_u32(input)) & 1;
+            bits = bits | wrapping_shl_u64(value, wrapping_u32(lane));
+        }
+        if !values.try_set(support.inputs.try_get(input)?, bits) {
+            return Option::None;
+        }
+    }
+    for i in 0..left.len() {
+        let a = at(in left, i);
+        let b = at(in right, i);
+        let value = if support.gates.try_get(i) == Option::Some(true) && a != negate(b) {
+            table_wire(in values, a)? & table_wire(in values, b)?
+        } else {
+            0
+        };
+        values.push(value);
+    }
+    table_wire(in values, root)
+}
+
 // Prove a constant-root rewrite by evaluating every possible assignment.
-// Each u64 evaluates 64 assignments in parallel. Small tables repeat lanes.
+// Each u64 evaluates 64 assignments in parallel. A proof may depend on a
+// small set of input bits even when its function has many more inputs.
 pub fn small_constant(
     inputs: u64,
     in left: ChunkSeq[u64],
@@ -471,47 +594,12 @@ pub fn small_constant(
     root: u64,
     budget: u64
 ) -> Option[u64] {
-    if inputs == 0 || inputs > SMALL_INPUT_LIMIT || left.len() != right.len() {
-        return Option::None;
-    }
-    let zero = match false_wire(inputs, in left, in right) {
-        Option::Some(v) => v,
-        Option::None => return Option::None,
-    };
-    let assignments = wrapping_shl_u64(1, wrapping_u32(inputs));
-    let blocks = wrapping_add(assignments, wrapping_sub(TABLE_LANES, 1)) / TABLE_LANES;
-    if left.len() > MAX_GATES || wrapping_mul(left.len(), blocks) > budget {
-        return Option::None;
-    }
+    let zero = false_wire(inputs, in left, in right)?;
+    let (support, blocks) = checked_table(inputs, in left, in right, root, budget)?;
     let mut ever: u64 = 0;
     let mut always = ALL_LANES;
     for block in 0..blocks {
-        let mut values = ChunkSeq::new[u64]();
-        values.push(0);
-        for input in 0..inputs {
-            let mut bits: u64 = 0;
-            for lane in 0..TABLE_LANES {
-                let assignment = wrapping_add(wrapping_mul(block, TABLE_LANES), lane);
-                let value = wrapping_shr_u64(assignment, wrapping_u32(input)) & 1;
-                bits = bits | wrapping_shl_u64(value, wrapping_u32(lane));
-            }
-            values.push(bits);
-        }
-        for i in 0..left.len() {
-            let a = match table_wire(in values, at(in left, i)) {
-                Option::Some(v) => v,
-                Option::None => return Option::None,
-            };
-            let b = match table_wire(in values, at(in right, i)) {
-                Option::Some(v) => v,
-                Option::None => return Option::None,
-            };
-            values.push(a & b);
-        }
-        let output = match table_wire(in values, root) {
-            Option::Some(v) => v,
-            Option::None => return Option::None,
-        };
+        let output = table_block(inputs, in left, in right, in support, root, block)?;
         ever = ever | output;
         always = always & output;
         if ever != 0 && always != ALL_LANES {
@@ -519,6 +607,38 @@ pub fn small_constant(
         }
     }
     Option::Some(if ever == 0 { zero } else { negate(zero) })
+}
+
+// Extract one input assignment. The caller still replays the complete CNF.
+pub fn small_input_model(
+    inputs: u64,
+    in left: ChunkSeq[u64],
+    in right: ChunkSeq[u64],
+    root: u64,
+    budget: u64
+) -> Option[ChunkSeq[u64]] {
+    let (support, blocks) = checked_table(inputs, in left, in right, root, budget)?;
+    for block in 0..blocks {
+        let mut output = table_block(inputs, in left, in right, in support, root, block)?;
+        if output == 0 {
+            continue;
+        }
+        let mut assignment = wrapping_mul(block, TABLE_LANES);
+        while output & 1 == 0 {
+            output = wrapping_shr_u64(output, 1);
+            assignment = wrapping_add(assignment, 1);
+        }
+        let mut model = ChunkSeq::new[u64]();
+        model.resize(inputs, 0);
+        for i in 0..support.inputs.len() {
+            let index = wrapping_sub(support.inputs.try_get(i)?, 1);
+            if !model.try_set(index, wrapping_shr_u64(assignment, wrapping_u32(i)) & 1) {
+                return Option::None;
+            }
+        }
+        return Option::Some(model);
+    }
+    Option::None
 }
 // Dividing an unsigned word by exactly 2^k drops k low bits.
 pub fn power_two_quotient(
@@ -883,17 +1003,57 @@ test {
         let mut right = ChunkSeq::new[u64]();
         left.push(2);
         right.push(3);
-        // Signal 20 is true only in the final block of 64 assignments.
-        left.push(14);
-        right.push(16);
-        if small_constant(8, in left, in right, 20, 100) != Option::None
+        let mut root: u64 = 2;
+        // Conjoin every input so the root is true only in the last lane.
+        for i in 1..8 {
+            left.push(root);
+            right.push(wrapping_mul(wrapping_add(i, 1), 2));
+            root = wrapping_mul(wrapping_add(8, left.len()), 2);
+        }
+        if small_constant(8, in left, in right, root, 100) != Option::None
             || small_constant(8, in left, in right, 18, 100) != Option::Some(18)
             || small_constant(8, in left, in right, 19, 100) != Option::Some(19)
         {
             return false;
         }
-        let changed = right.try_set(1, 20);
-        small_constant(8, in left, in right, 18, 100) == Option::None
+        right.try_set(wrapping_sub(right.len(), 1), root)
+            && small_constant(8, in left, in right, 18, 100) == Option::None
+    }
+
+    fn test_small_table_checks_sparse_high_numbered_inputs() -> bool {
+        let mut left = ChunkSeq::new[u64]();
+        let mut right = ChunkSeq::new[u64]();
+        left.push(2);
+        right.push(3);
+        left.push(32);
+        right.push(30);
+        left.push(36);
+        right.push(31);
+        small_constant(16, in left, in right, 38, 20) == Option::Some(34)
+            && small_constant(16, in left, in right, 39, 20) == Option::Some(35)
+            && small_constant(16, in left, in right, 36, 20) == Option::None
+            && small_constant(16, in left, in right, 38, 2) == Option::None
+    }
+
+    fn test_small_table_finds_model_in_the_last_block() -> bool {
+        let mut left = ChunkSeq::new[u64]();
+        let mut right = ChunkSeq::new[u64]();
+        let mut root: u64 = 18;
+        for i in 9..16 {
+            left.push(root);
+            right.push(wrapping_mul(wrapping_add(i, 1), 2));
+            root = wrapping_mul(wrapping_add(16, left.len()), 2);
+        }
+        let model = match small_input_model(16, in left, in right, root, 100) {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
+        for i in 0..model.len() {
+            if model.try_get(i) != Option::Some(if i < 8 { 0 } else { 1 }) {
+                return false;
+            }
+        }
+        model.len() == 16
     }
     fn test_power_two_division_requires_single_literal_one() -> bool {
         let mut left = ChunkSeq::new[u64]();
