@@ -498,11 +498,41 @@ pub fn extract_module_from_lowering(in input: Str) -> ChunkSeq[u64] {
     module_text_from_lowering(in input.as_bytes(), true)
 }
 
+const ERROR_PREFIX: Str = "error: ";
+const NEWLINE_BYTE: u8 = 10;
+
 pub fn extract_text_from_lowering(in input: Slice[u8]) -> ChunkSeq[u64] {
     module_text_from_lowering(in input, false)
 }
 
-fn module_text_from_lowering(in bytes: Slice[u8], full: bool) -> ChunkSeq[u64] {
+pub fn extract_text_bytes_from_lowering(in input: Slice[u8]) -> (bool, ChunkSeq[u8]) {
+    let r#out = module_bytes_from_lowering(in input, false);
+    let prefix = ERROR_PREFIX.as_bytes();
+    let plen = prefix.len();
+    if r#out.len() >= plen {
+        let mut is_err = true;
+        for i in 0..plen {
+            if r#out.try_get(i).unwrap_or(0) != prefix.try_get(i).unwrap_or(0) {
+                is_err = false;
+                break;
+            }
+        }
+        if is_err {
+            let mut end = r#out.len();
+            if end > plen && r#out.try_get(wrapping_sub(end, 1)).unwrap_or(0) == NEWLINE_BYTE {
+                end = wrapping_sub(end, 1);
+            }
+            let mut msg = ChunkSeq::new[u8]();
+            for i in plen..end {
+                msg.push(r#out.try_get(i).unwrap_or(0));
+            }
+            return (false, msg);
+        }
+    }
+    (true, r#out)
+}
+
+fn module_bytes_from_lowering(in bytes: Slice[u8], full: bool) -> ChunkSeq[u8] {
     let mut reader = Reader { pos: 0 };
     let ctx = read_ctx(inout reader, in bytes);
     let lower_ast = read_lower_ast(inout reader, in bytes, in ctx);
@@ -515,7 +545,7 @@ fn module_text_from_lowering(in bytes: Slice[u8], full: bool) -> ChunkSeq[u64] {
     let ast = ast_from_lowering(inout low, world_fn_count);
     let effects = effects_from_lowering(in low);
     let all_contracts = contracts_from_lowering(inout low, world_fn_count);
-    module_text_core(
+    module_bytes_core(
         sink low.ctx,
         sink low.program,
         sink fns,
@@ -526,6 +556,11 @@ fn module_text_from_lowering(in bytes: Slice[u8], full: bool) -> ChunkSeq[u64] {
     )
 }
 
+fn module_text_from_lowering(in bytes: Slice[u8], full: bool) -> ChunkSeq[u64] {
+    let r#out = module_bytes_from_lowering(in bytes, full);
+    pack_text(in r#out)
+}
+
 fn module_text(in bytes: Slice[u8], full: bool) -> ChunkSeq[u64] {
     let mut reader = Reader { pos: 0 };
     let input_ctx = read_ctx(inout reader, in bytes);
@@ -534,7 +569,7 @@ fn module_text(in bytes: Slice[u8], full: bool) -> ChunkSeq[u64] {
     let ast = read_ast(inout reader, in bytes, in input_ctx.nmap, in input_ctx.tmap);
     let effects = read_effects(inout reader, in bytes, in input_ctx.nmap, in input_ctx.tmap);
     let all_contracts = read_contracts(inout reader, in bytes, in input_ctx.nmap);
-    module_text_core(
+    let r#out = module_bytes_core(
         sink input_ctx,
         sink program,
         sink fns,
@@ -542,10 +577,11 @@ fn module_text(in bytes: Slice[u8], full: bool) -> ChunkSeq[u64] {
         sink effects,
         sink all_contracts,
         full
-    )
+    );
+    pack_text(in r#out)
 }
 
-fn module_text_core(
+fn module_bytes_core(
     sink input_ctx: Ctx,
     sink program: Program,
     sink fns: Fns,
@@ -553,7 +589,7 @@ fn module_text_core(
     sink effects: Effects,
     sink all_contracts: Contracts,
     full: bool
-) -> ChunkSeq[u64] {
+) -> ChunkSeq[u8] {
     let mut lean_builder = builder(names_new());
     lean_builder.names = input_ctx.names;
     let mut types = input_ctx.types;
@@ -563,7 +599,7 @@ fn module_text_core(
     let head_count = head_decls(inout lean_builder, in types, in world, in effects);
     if lean_builder.failed {
         put_error(inout r#out, in lean_builder.err.as_slice());
-        return pack_text(in r#out);
+        return r#out;
     }
     let mut head_words: ChunkSeq[u64] = ChunkSeq::new[u64]();
     for k in 0..lean_builder.words.len() {
@@ -620,7 +656,7 @@ fn module_text_core(
         if taken {
             if lean_builder.failed {
                 put_error(inout r#out, in lean_builder.err.as_slice());
-                return pack_text(in r#out);
+                return r#out;
             }
             lean_builder.fill(count_at, count);
             if !take_module(inout lean_builder, inout defs, i) {
@@ -628,7 +664,7 @@ fn module_text_core(
                     inout r#out,
                     in "error: Lean CFG extractor returned a non-function declaration\n"
                 );
-                return pack_text(in r#out);
+                return r#out;
             }
         } else {
             lean_builder.words.clear();
@@ -639,11 +675,11 @@ fn module_text_core(
             let def_term = function(inout lean_builder, inout types, in ctx, inout gen, i);
             if lean_builder.failed {
                 put_error(inout r#out, in lean_builder.err.as_slice());
-                return pack_text(in r#out);
+                return r#out;
             }
             if gen.skip {
                 put(inout r#out, in "skip\n");
-                return pack_text(in r#out);
+                return r#out;
             }
             // the definition module at the end of the words
             let mut words: ChunkSeq[u64] = ChunkSeq::new[u64]();
@@ -778,7 +814,7 @@ fn module_text_core(
         inout contract_err
     ) {
         put_error(inout r#out, in contract_err.as_slice());
-        return pack_text(in r#out);
+        return r#out;
     }
     let contract_count = wrapping_mul(contract_names.len(), 2);
     let none: ChunkSeq[u32] = ChunkSeq::new[u32]();
@@ -807,7 +843,7 @@ fn module_text_core(
         Option::None => String::new(),
     };
     if !render_words(inout r#out, in lean_builder, in pool.as_str()) || !full {
-        return pack_text(in r#out);
+        return r#out;
     }
     // the proof module
     put(inout r#out, in "-- proof\n");
@@ -844,7 +880,7 @@ fn module_text_core(
         Option::None => String::new(),
     };
     if !render_words(inout r#out, in lean_builder, in pool2.as_str()) {
-        return pack_text(in r#out);
+        return r#out;
     }
     // the omitted executable definitions, sorted
     put(inout r#out, in "-- omitted\n");
@@ -901,7 +937,7 @@ fn module_text_core(
         lean_builder.names.write(u32_at(in contract_names, k), inout r#out);
         put(inout r#out, in "\n");
     }
-    pack_text(in r#out)
+    r#out
 }
 
 // Byte order of two symbols' texts.
