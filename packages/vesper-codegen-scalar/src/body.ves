@@ -1484,15 +1484,23 @@ impl Gen {
         let inner = default_type(inout self.ctx.types, self.ctx.types.arg(ty, 0));
         let vty = default_type(inout self.ctx.types, n32(u64_at(in h.vty, u64_at(in ops, 0))));
         // A value coerced to `dyn T` is stored as its own type, whose vtable
-        // the block names; a type that needs a drop is left to the walk.
+        // the block names. A type that needs a drop gets the vtable's drop
+        // helper (`dyn_drop_helper`), which frees what `body_fields_tree`
+        // names; any other is left to the walk.
         let dynamic = inner != vty;
         if dynamic
             && (!self.body_is_object(inner)
                 || self.body_is_object(vty)
-                || type_needs_drop(inout self.ctx, vty)
                 || contains_box(inout self.ctx, vty))
         {
             return false;
+        }
+        let mut drop_tree: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        if dynamic && type_needs_drop(inout self.ctx, vty) {
+            let mut tree_size: u64 = 0;
+            if !self.body_fields_tree(vty, inout drop_tree, inout tree_size) {
+                return false;
+            }
         }
         let stored = if dynamic { vty } else { inner };
         let lane = self.body_lane(stored);
@@ -1519,6 +1527,11 @@ impl Gen {
             kind = INST_DYN_BOX_NEW;
             extra.push(site);
             extra.push(self.body_vtable_hash(inner, vty));
+            extra.push(self.body_debug_hash(vty));
+            extra.push(drop_tree.len());
+            for k in 0..drop_tree.len() {
+                extra.push(u64_at(in drop_tree, k));
+            }
         }
         true
     }
@@ -1574,6 +1587,18 @@ impl Gen {
             }
         }
         NONE64
+    }
+
+    // `fnv1a64` of the Rust Debug text of `t`, defaulted: the drop helper's
+    // symbol `__vesper_dyn_drop_<hash>` (`dyn_drop_helper`).
+    fn body_debug_hash(inout self, t: u32) -> u64 {
+        let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        debug_type(in self.ctx.types, in self.ctx.names, t, inout text);
+        let mut hash = FNV_OFFSET;
+        for k in 0..text.len() {
+            hash = wrapping_mul(hash ^ widen_u64(text.try_get(k).unwrap_or(0)), FNV_PRIME);
+        }
+        hash
     }
 
     // `fnv1a64` of the vtable symbol's text `{object:?}|{self_ty:?}`

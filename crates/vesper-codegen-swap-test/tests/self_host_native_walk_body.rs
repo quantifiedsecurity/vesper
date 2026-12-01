@@ -10766,3 +10766,56 @@ fn vesper_dyn_box_bodies_match() {
         assert!(total.is_clean(), "{}", total.summary());
     });
 }
+
+/// `Box::new` typed `Box[dyn Trait]` of a value whose type owns a sequence
+/// (#3987): the vtable's word 0 holds `__vesper_dyn_drop_*`, a helper that
+/// frees the value's sequence.
+const DYN_BOX_DROP_FUNCTIONS: [&str; 1] = ["delay"];
+
+const DYN_BOX_DROP: &str = "
+trait Proc {
+    fn step(inout self, x: i64) -> i64;
+}
+struct Delay {
+    line: ChunkSeq[i64]
+}
+impl Proc for Delay {
+    fn step(inout self, x: i64) -> i64 {
+        x
+    }
+}
+fn delay(n: u64) -> Box[dyn Proc] {
+    if n == 0 {
+        let mut line = ChunkSeq::new[i64]();
+        line.push(1);
+        Box::new(Delay { line: line })
+    } else {
+        delay(wrapping_sub(n, 1))
+    }
+}
+fn main() -> i64 {
+    let mut p = delay(2);
+    p.step(5)
+}
+";
+
+#[test]
+fn vesper_dyn_box_drop_bodies_match() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(DYN_BOX_DROP);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        EMITTED_NAMES.with(|n| n.borrow_mut().clear());
+        let total = both("dyn_box_drop", &checked.world, true);
+        let names = EMITTED_NAMES.with(|n| n.take());
+        eprintln!("dyn_box_drop: {}; emitted {names:?}", total.summary());
+        for f in DYN_BOX_DROP_FUNCTIONS {
+            assert!(
+                names.iter().any(|n| n == f),
+                "{f} was not emitted from Vesper ({names:?})"
+            );
+        }
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}

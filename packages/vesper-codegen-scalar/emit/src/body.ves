@@ -58,7 +58,9 @@ use @vesper/cranelift::{
     sig_param, sig_return, sig_param_ext, sig_return_ext, ty_i16, SigId, import_signature,
     ins_call_indirect, SigRef, FuncRef, ins_jump0, ins_trapz, ins_isub, ins_binary_imm, ins_isplit,
     ins_ishl_imm, ins_ushr_imm, ins_sshr_imm, vals2, ins_bswap, ins_rotl, ins_rotr, Data,
-    data_align, data_define, data_func_addr, data_new, declare_data, define_data
+    data_align, data_define, data_func_addr, data_new, declare_data, define_data,
+    append_block_params_for_function_params, block_param, builder_new, define_function,
+    linkage_preemptible, seal_all_blocks
 };
 use @vesper/codegen-numeric::boxes::{define_box_runtime};
 use @vesper/codegen-seq-emit::{RUNTIME_ARGS, define_seq_runtime};
@@ -95,6 +97,8 @@ const VIEW_STEPS_MASK: u64 = 65535;
 // alignment), the byte offsets of the self size and of the first slot, and
 // the block header a boxed object's vtable address occupies (`BOXED_HEADER`).
 const VTABLE_PREFIX: Str = "__vesper_vtable_";
+// The symbol prefix of a vtable's drop helper (`dyn_drop_helper`).
+const DROP_HELPER_PREFIX: Str = "__vesper_dyn_drop_";
 const HASH_BITS: u64 = 64;
 const HEX_BITS: u64 = 4;
 const HEX_MASK: u64 = 15;
@@ -1585,10 +1589,11 @@ impl Body {
         slots
     }
 
-    // `Codegen::dyn_vtable` (#3987) without a drop slot: the address of the
-    // data object `__vesper_vtable_<hash>` of `4 + slots` words, defined at
-    // its first use: the self size at byte 16, the alignment at byte 24 and
-    // each slot's function address from byte 32. A slot the walk reaches
+    // `Codegen::dyn_vtable` (#3987): the address of the data object
+    // `__vesper_vtable_<hash>` of `4 + slots` words, defined at its first
+    // use: the drop helper's address at byte 0 when `tree` (the self type's
+    // drop tree) is not empty, the self size at byte 16, the alignment at
+    // byte 24 and each slot's function address from byte 32. A slot the walk reaches
     // another way (`NO_CALLEE`) stays empty; a slot that needs an adapter
     // (a by-value scalar `self`) is not built here: an invalid value.
     fn dyn_table(
@@ -1597,21 +1602,14 @@ impl Body {
         inout m: Module,
         site: u64,
         hash: u64,
-        self_size: u64
+        self_size: u64,
+        drop_hash: u64,
+        in tree: Slice[u64]
     ) -> Value eff [Ffi[Cranelift]] {
         let slots = self.vtable_site(site);
         let mut sym: ChunkSeq[u8] = ChunkSeq::new[u8]();
         sym.extend(in VTABLE_PREFIX.as_bytes());
-        let mut shift: u64 = HASH_BITS;
-        loop {
-            if shift == 0 {
-                break;
-            }
-            shift = wrapping_sub(shift, HEX_BITS);
-            let digit = wrapping_shr_u64(hash, wrapping_u32(shift)) & HEX_MASK;
-            let base = if digit < HEX_LETTER_AT { ASCII_ZERO } else { ASCII_A_TEN };
-            sym.push(wrapping_u8(wrapping_add(base, digit)));
-        }
+        hex16(inout sym, hash);
         let id = match module_get_data(inout m, in sym.as_slice()) {
             Some(id) => id,
             None => {
@@ -1621,6 +1619,15 @@ impl Body {
                     if word != NO_CALLEE && (word & SLOT_BY_VALUE) != 0 {
                         return Value { id: invalid() };
                     }
+                }
+                // `dyn_drop_helper` comes before the data and the slots.
+                let drop = if tree.len() == 0 {
+                    FuncId { id: invalid() }
+                } else {
+                    self.dyn_drop_helper(inout m, drop_hash, in tree)
+                };
+                if tree.len() != 0 && drop.id == invalid() {
+                    return Value { id: invalid() };
                 }
                 let mut d: Data = match data_new() {
                     Some(d) => d,
@@ -1638,6 +1645,9 @@ impl Body {
                 }
                 data_define(inout d, in bytes.as_slice());
                 data_align(inout d, WORD_BYTES_64);
+                if tree.len() != 0 {
+                    data_func_addr(inout d, in m, 0, drop);
+                }
                 for k in 0..slots.len() {
                     let word = at64(in slots, k);
                     if word == NO_CALLEE {
@@ -1656,6 +1666,52 @@ impl Body {
         };
         let gv = import_data(inout b, in m, id);
         ins_symbol_value(inout b, module_pointer_type(in m), gv)
+    }
+
+    // `dyn_drop_helper` (#3987): `__vesper_dyn_drop_<hash>(data)`, which
+    // drops the self type stored at `data` through its drop tree (`tree`,
+    // the walk's `encode_drop_tree_world`), defined with the sequence
+    // runtime it calls at its first use. The invalid id when the module
+    // cannot build it.
+    fn dyn_drop_helper(
+        inout self,
+        inout m: Module,
+        hash: u64,
+        in tree: Slice[u64]
+    ) -> FuncId eff [Ffi[Cranelift]] {
+        let mut sym: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        sym.extend(in DROP_HELPER_PREFIX.as_bytes());
+        hex16(inout sym, hash);
+        match module_get_function(inout m, in sym.as_slice()) {
+            Some(id) => return id,
+            None => {},
+        }
+        let sig = sig_new(inout m, call_conv_default());
+        sig_param(inout m, sig, ty_i64());
+        let linkage = if module_kind(in m) == module_jit() {
+            linkage_preemptible()
+        } else {
+            linkage_local()
+        };
+        let id = declare_function(inout m, in sym.as_slice(), linkage, sig);
+        let mut h = match builder_new(in m, sig) {
+            Some(h) => h,
+            None => return FuncId { id: invalid() },
+        };
+        let entry = create_block(inout h);
+        append_block_params_for_function_params(inout h, entry);
+        switch_to_block(inout h, entry);
+        let data = block_param(inout h, entry, 0);
+        self.ensure_runtime(inout h, inout m);
+        let mut pos: u64 = 0;
+        emit_drop_tree_words(in tree, inout pos, inout h, inout m, data);
+        let empty: ChunkSeq[u32] = ChunkSeq::new[u32]();
+        ins_return(inout h, in empty.as_slice());
+        seal_all_blocks(inout h);
+        if !define_function(inout m, id, sink h) {
+            return FuncId { id: invalid() };
+        }
+        id
     }
 
     // `seq_ensure_runtime_if_hosted`: the object's runtime, defined where
@@ -6059,12 +6115,26 @@ impl Body {
             let store = w.next();
             let site = w.next();
             let hash = w.next();
+            let drop_hash = w.next();
+            let tree_len = w.next();
+            let mut tree: ChunkSeq[u64] = ChunkSeq::new[u64]();
+            for _ in 0..tree_len {
+                tree.push(w.next());
+            }
             let value = self.value(at64(in ops, 0));
             let ptr = self.box_alloc(inout b, inout m, wrapping_add(size, BOXED_HEADER));
             if is_invalid(ptr) {
                 return false;
             }
-            let table = self.dyn_table(inout b, inout m, site, hash, size);
+            let table = self.dyn_table(
+                inout b,
+                inout m,
+                site,
+                hash,
+                size,
+                drop_hash,
+                in tree.as_slice()
+            );
             if is_invalid(table) {
                 return false;
             }
@@ -7887,6 +7957,20 @@ fn push_header_word(inout words: ChunkSeq[u64], ptr: Value, offset: i32, word: V
     words.push(widen_u64(ptr.id));
     words.push(wrapping_u64(widen_i64(offset)));
     words.push(widen_u64(word.id));
+}
+
+// `hash` as 16 lowercase hex digits (`{:016x}`).
+fn hex16(inout sym: ChunkSeq[u8], hash: u64) {
+    let mut shift: u64 = HASH_BITS;
+    loop {
+        if shift == 0 {
+            break;
+        }
+        shift = wrapping_sub(shift, HEX_BITS);
+        let digit = wrapping_shr_u64(hash, wrapping_u32(shift)) & HEX_MASK;
+        let base = if digit < HEX_LETTER_AT { ASCII_ZERO } else { ASCII_A_TEN };
+        sym.push(wrapping_u8(wrapping_add(base, digit)));
+    }
 }
 
 // `x`'s eight bytes, little endian: a vtable's size and alignment words.
