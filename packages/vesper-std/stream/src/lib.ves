@@ -1,0 +1,888 @@
+pub trait Stream[T] {
+    fn next(inout self) -> Option[T];
+}
+
+pub trait EffStream[T, r: eff] {
+    fn next(inout self) -> Option[T] eff [r];
+}
+
+pub trait TryStream[T, E] {
+    fn try_next(inout self) -> Result[Option[T], E];
+}
+
+pub trait IntoStream[T, S] {
+    fn into_stream(sink self) -> S;
+}
+
+pub trait Sink[T] {
+    fn send(inout self, sink item: T) -> ();
+    fn flush(inout self) -> ();
+}
+
+pub linear effect Emit[T] {
+    fn emit(sink item: T) -> ();
+}
+
+pub struct Empty[T] {}
+
+pub fn empty[T]() -> Empty[T] {
+    Empty {}
+}
+
+impl [T] Stream[T] for Empty[T] {
+    fn next(inout self) -> Option[T] {
+        Option::None
+    }
+}
+
+pub affine struct Once[T: mod affine] {
+    item: Option[T],
+}
+
+pub fn once[T: mod affine](sink item: T) -> Once[T] {
+    Once { item: Option::Some(item) }
+}
+
+impl [T: mod affine] Stream[T] for Once[T] {
+    fn next(inout self) -> Option[T] {
+        replace(inout self.item, sink Option::None)
+    }
+}
+
+pub struct RepeatN[T: mod copy] {
+    item: T,
+    remaining: u64,
+}
+
+pub fn repeat_n[T: mod copy](item: T, count: u64) -> RepeatN[T] {
+    RepeatN { item: item, remaining: count }
+}
+
+impl [T: mod copy] Stream[T] for RepeatN[T] {
+    fn next(inout self) -> Option[T] {
+        if self.remaining == 0 {
+            return Option::None;
+        }
+        self.remaining = wrapping_sub(self.remaining, 1);
+        Option::Some(self.item)
+    }
+}
+
+pub struct Counter {
+    current: i64,
+}
+
+// Produces successive i64 values, wrapping at the signed upper bound.
+pub fn counter(first: i64) -> Counter {
+    Counter { current: first }
+}
+
+impl Stream[i64] for Counter {
+    fn next(inout self) -> Option[i64] {
+        let current = self.current;
+        self.current = wrapping_add(current, 1);
+        Option::Some(current)
+    }
+}
+
+pub affine struct SeqStream[T: mod copy] {
+    items: ChunkSeq[T],
+    index: u64,
+}
+
+pub fn seq_stream[T: mod copy](sink items: ChunkSeq[T]) -> SeqStream[T] {
+    SeqStream { items: items, index: 0 }
+}
+
+impl [T: mod copy] Stream[T] for SeqStream[T] {
+    fn next(inout self) -> Option[T] {
+        match self.items.try_get(self.index) {
+            Option::Some(item) => {
+                self.index = wrapping_add(self.index, 1);
+                Option::Some(item)
+            },
+            Option::None => Option::None,
+        }
+    }
+}
+
+pub affine struct Take[T, S: mod affine] {
+    source: S,
+    remaining: u64,
+}
+
+pub fn take[T, S: mod affine + Stream[T]](sink source: S, count: u64) -> Take[T, S] {
+    Take { source: source, remaining: count }
+}
+
+impl [T, S: mod affine + Stream[T]] Stream[T] for Take[T, S] {
+    fn next(inout self) -> Option[T] {
+        if self.remaining == 0 {
+            return Option::None;
+        }
+        match self.source.next() {
+            Option::Some(item) => {
+                self.remaining = wrapping_sub(self.remaining, 1);
+                Option::Some(item)
+            },
+            Option::None => {
+                self.remaining = 0;
+                Option::None
+            },
+        }
+    }
+}
+
+pub affine struct Skip[T: mod affine, S: mod affine] {
+    source: S,
+    remaining: u64,
+    done: bool,
+}
+
+pub fn skip[T: mod affine, S: mod affine + Stream[T]](sink source: S, count: u64) -> Skip[T, S] {
+    Skip { source: source, remaining: count, done: false }
+}
+
+impl [T: mod affine, S: mod affine + Stream[T]] Stream[T] for Skip[T, S] {
+    fn next(inout self) -> Option[T] {
+        if self.done {
+            return Option::None;
+        }
+        let remaining = self.remaining;
+        self.remaining = 0;
+        match nth[T, S](inout self.source, remaining) {
+            Option::Some(item) => Option::Some(item),
+            Option::None => {
+                self.done = true;
+                Option::None
+            },
+        }
+    }
+}
+
+pub affine struct StepBy[T: mod affine, S: mod affine] {
+    source: S,
+    stride: u64,
+    first: bool,
+}
+
+// A zero stride produces an empty stream without stepping the source.
+pub fn step_by[T: mod affine, S: mod affine + Stream[T]](
+    sink source: S,
+    stride: u64
+) -> StepBy[T, S] {
+    StepBy { source: source, stride: stride, first: true }
+}
+
+impl [T: mod affine, S: mod affine + Stream[T]] Stream[T] for StepBy[T, S] {
+    fn next(inout self) -> Option[T] {
+        if self.stride == 0 {
+            return Option::None;
+        }
+        let skip_count = if self.first {
+            0
+        } else {
+            wrapping_sub(self.stride, 1)
+        };
+        self.first = false;
+        match nth[T, S](inout self.source, skip_count) {
+            Option::Some(item) => Option::Some(item),
+            Option::None => {
+                self.stride = 0;
+                Option::None
+            },
+        }
+    }
+}
+
+pub affine struct Enumerate[T, S: mod affine] {
+    source: S,
+    index: u64,
+    done: bool,
+}
+
+// Pair each item with its zero-based index, wrapping the index at the u64 limit.
+pub fn enumerate[T, S: mod affine + Stream[T]](sink source: S) -> Enumerate[T, S] {
+    Enumerate { source: source, index: 0, done: false }
+}
+
+impl [T, S: mod affine + Stream[T]] Stream[(u64, T)] for Enumerate[T, S] {
+    fn next(inout self) -> Option[(u64, T)] {
+        if self.done {
+            return Option::None;
+        }
+        match self.source.next() {
+            Option::Some(item) => {
+                let index = self.index;
+                self.index = wrapping_add(index, 1);
+                Option::Some((index, item))
+            },
+            Option::None => {
+                self.done = true;
+                Option::None
+            },
+        }
+    }
+}
+
+pub affine struct Chain[T, L: mod affine, R: mod affine] {
+    left: L,
+    right: R,
+    left_done: bool,
+    done: bool,
+}
+
+pub fn chain[T, L: mod affine + Stream[T], R: mod affine + Stream[T]](
+    sink left: L,
+    sink right: R,
+) -> Chain[T, L, R] {
+    Chain { left: left, right: right, left_done: false, done: false }
+}
+
+impl [T, L: mod affine + Stream[T], R: mod affine + Stream[T]] Stream[T] for Chain[T, L, R] {
+    fn next(inout self) -> Option[T] {
+        if self.done {
+            return Option::None;
+        }
+        if !self.left_done {
+            match self.left.next() {
+                Option::Some(item) => return Option::Some(item),
+                Option::None => self.left_done = true,
+            }
+        }
+        match self.right.next() {
+            Option::Some(item) => Option::Some(item),
+            Option::None => {
+                self.done = true;
+                Option::None
+            },
+        }
+    }
+}
+
+pub affine struct Zip[T: mod affine, U, L: mod affine, R: mod affine] {
+    left: L,
+    right: R,
+    done: bool,
+}
+
+// Step left first. If right is exhausted, drop the unmatched left item.
+pub fn zip[T: mod affine, U, L: mod affine + Stream[T], R: mod affine + Stream[U]](
+    sink left: L,
+    sink right: R,
+) -> Zip[T, U, L, R] {
+    Zip { left: left, right: right, done: false }
+}
+
+impl [T: mod affine, U, L: mod affine + Stream[T], R: mod affine + Stream[U]] Stream[
+    (T, U)
+] for Zip[T, U, L, R] {
+    fn next(inout self) -> Option[(T, U)] {
+        if self.done {
+            return Option::None;
+        }
+        match next_item[T, L](inout self.left) {
+            Option::Some(left) => match next_item[U, R](inout self.right) {
+                Option::Some(right) => return Option::Some((left, right)),
+                Option::None => (),
+            },
+            Option::None => (),
+        }
+        self.done = true;
+        Option::None
+    }
+}
+
+fn next_item[T, S: Stream[T]](inout source: S) -> Option[T] {
+    source.next()
+}
+
+pub affine struct Peekable[T: mod copy, S: mod affine] {
+    source: S,
+    buffered: Option[T],
+    done: bool,
+}
+
+pub fn peekable[T: mod copy, S: mod affine + Stream[T]](sink source: S) -> Peekable[T, S] {
+    Peekable { source: source, buffered: Option::None, done: false }
+}
+
+impl [T: mod copy, S: mod affine + Stream[T]] Peekable[T, S] {
+    pub fn peek(inout self) -> Option[T] {
+        if self.done {
+            return Option::None;
+        }
+        match self.buffered {
+            Option::Some(item) => Option::Some(item),
+            Option::None => {
+                let item = self.source.next();
+                match item {
+                    Option::Some(_) => self.buffered = item,
+                    Option::None => self.done = true,
+                }
+                item
+            },
+        }
+    }
+}
+
+impl [T: mod copy, S: mod affine + Stream[T]] Stream[T] for Peekable[T, S] {
+    fn next(inout self) -> Option[T] {
+        let item = self.peek();
+        self.buffered = Option::None;
+        item
+    }
+}
+
+pub affine struct Chunks[T: mod affine, S: mod affine] {
+    source: S,
+    width: u64,
+}
+
+// Keep the final partial chunk. A zero width leaves the source unstepped.
+pub fn chunks[T: mod affine, S: mod affine + Stream[T]](
+    sink source: S,
+    width: u64
+) -> Chunks[T, S] {
+    Chunks { source: source, width: width }
+}
+
+impl [T: mod affine, S: mod affine + Stream[T]] Chunks[T, S] {
+    pub fn next(inout self) -> Option[ChunkSeq[T]] {
+        if self.width == 0 {
+            return Option::None;
+        }
+        let mut batch = ChunkSeq::new[T]();
+        for _ in 0..self.width {
+            match self.source.next() {
+                Option::Some(item) => batch.push(sink item),
+                Option::None => {
+                    self.width = 0;
+                    break;
+                },
+            }
+        }
+        if batch.len() == 0 {
+            Option::None
+        } else {
+            Option::Some(batch)
+        }
+    }
+}
+
+pub affine struct IntersperseSeq[T: mod copy] {
+    source: Peekable[T, SeqStream[T]],
+    separator: T,
+    needs_separator: bool,
+}
+
+pub fn intersperse_seq[T: mod copy](sink items: ChunkSeq[T], separator: T) -> IntersperseSeq[T] {
+    IntersperseSeq {
+        source: peekable[T, SeqStream[T]](seq_stream(sink items)),
+        separator: separator,
+        needs_separator: false,
+    }
+}
+
+impl [T: mod copy] Stream[T] for IntersperseSeq[T] {
+    fn next(inout self) -> Option[T] {
+        if self.needs_separator {
+            self.needs_separator = false;
+            match self.source.peek() {
+                Option::Some(_) => Option::Some(self.separator),
+                Option::None => Option::None,
+            }
+        } else {
+            self.needs_separator = true;
+            self.source.next()
+        }
+    }
+}
+
+pub affine struct SlidingPairs[T: mod copy, S: mod affine] {
+    source: S,
+    previous: Option[T],
+    done: bool,
+}
+
+pub fn sliding_pairs[T: mod copy, S: mod affine + Stream[T]](sink source: S) -> SlidingPairs[T, S] {
+    SlidingPairs { source: source, previous: Option::None, done: false }
+}
+
+impl [T: mod copy, S: mod affine + Stream[T]] Stream[(T, T)] for SlidingPairs[T, S] {
+    fn next(inout self) -> Option[(T, T)] {
+        if self.done {
+            return Option::None;
+        }
+        let previous = match self.previous {
+            Option::Some(item) => Option::Some(item),
+            Option::None => self.source.next(),
+        };
+        match previous {
+            Option::Some(first) => match self.source.next() {
+                Option::Some(second) => {
+                    self.previous = Option::Some(second);
+                    return Option::Some((first, second));
+                },
+                Option::None => (),
+            },
+            Option::None => (),
+        }
+        self.done = true;
+        Option::None
+    }
+}
+
+pub affine struct RunningSums[S: mod affine] {
+    source: S,
+    total: i64,
+    done: bool,
+}
+
+// Running totals use wrapping i64 addition and emit once per input item.
+pub fn running_sums[S: mod affine + Stream[i64]](sink source: S) -> RunningSums[S] {
+    RunningSums { source: source, total: 0, done: false }
+}
+
+impl [S: mod affine + Stream[i64]] Stream[i64] for RunningSums[S] {
+    fn next(inout self) -> Option[i64] {
+        if self.done {
+            return Option::None;
+        }
+        match next_item[i64, S](inout self.source) {
+            Option::Some(item) => {
+                self.total = wrapping_add(self.total, item);
+                Option::Some(self.total)
+            },
+            Option::None => {
+                self.done = true;
+                Option::None
+            },
+        }
+    }
+}
+
+pub fn collect_seq[T: mod affine, S: Stream[T]](inout source: S) -> ChunkSeq[T] {
+    let mut items: ChunkSeq[T] = ChunkSeq::new();
+    loop {
+        match source.next() {
+            Option::Some(item) => items.push(sink item),
+            Option::None => break,
+        }
+    }
+    items
+}
+
+// Read through item `index`, leaving the source ready for the following step.
+pub fn nth[T: mod affine, S: Stream[T]](inout source: S, index: u64) -> Option[T] {
+    for _ in 0..index {
+        match source.next() {
+            Option::Some(_) => (),
+            Option::None => return Option::None,
+        }
+    }
+    source.next()
+}
+
+pub fn last[T: mod affine, S: Stream[T]](inout source: S) -> Option[T] {
+    let mut item: Option[T] = Option::None;
+    loop {
+        match source.next() {
+            Option::Some(value) => item = Option::Some(value),
+            Option::None => break,
+        }
+    }
+    item
+}
+
+pub fn fold[T, A: mod copy, S: Stream[T]](
+    inout source: S,
+    sink initial: A,
+    step: fn(sink A, sink T) -> A,
+) -> A {
+    let mut accumulator = initial;
+    loop {
+        match source.next() {
+            Option::Some(item) => accumulator = step(sink accumulator, sink item),
+            Option::None => break,
+        }
+    }
+    accumulator
+}
+
+pub fn for_each[T, S: Stream[T]](inout source: S, visit: fn(sink T) -> ()) {
+    loop {
+        match source.next() {
+            Option::Some(item) => visit(sink item),
+            Option::None => break,
+        }
+    }
+}
+
+pub fn count[T: mod affine, S: Stream[T]](inout source: S) -> u64 eff [Fail[ArithOverflow]] {
+    let mut total: u64 = 0;
+    loop {
+        match source.next() {
+            Option::Some(_) => total += 1,
+            Option::None => return total,
+        }
+    }
+}
+
+pub fn sum_i64[S: Stream[i64]](inout source: S) -> i64 eff [Fail[ArithOverflow]] {
+    let mut total: i64 = 0;
+    loop {
+        match next_item[i64, S](inout source) {
+            Option::Some(item) => total += item,
+            Option::None => return total,
+        }
+    }
+}
+
+pub fn try_fold[T, E, A: mod copy, S: TryStream[T, E]](
+    inout source: S,
+    initial: A,
+    step: fn(sink A, sink T) -> Result[A, E],
+) -> Result[A, E] {
+    let mut accumulator = initial;
+    loop {
+        match source.try_next() {
+            Result::Ok(Option::Some(item)) => accumulator = step(sink accumulator, sink item)?,
+            Result::Ok(Option::None) => return Result::Ok(accumulator),
+            Result::Err(err) => return Result::Err(err),
+        }
+    }
+}
+
+pub fn try_collect_seq[T: mod affine, E, S: TryStream[T, E]](
+    inout source: S,
+) -> Result[ChunkSeq[T], E] {
+    let mut items = ChunkSeq::new[T]();
+    loop {
+        match source.try_next() {
+            Result::Ok(Option::Some(item)) => items.push(sink item),
+            Result::Ok(Option::None) => return Result::Ok(items),
+            Result::Err(err) => return Result::Err(err),
+        }
+    }
+}
+
+pub fn find[T: mod affine, S: Stream[T]](
+    inout source: S,
+    predicate: fn(in T) -> bool
+) -> Option[T] {
+    loop {
+        match source.next() {
+            Option::Some(item) => {
+                if predicate(in item) {
+                    return Option::Some(item);
+                }
+            },
+            Option::None => return Option::None,
+        }
+    }
+}
+
+pub fn any_stream[T: mod affine, S: Stream[T]](
+    inout source: S,
+    predicate: fn(in T) -> bool
+) -> bool {
+    match find[T, S](inout source, predicate) {
+        Option::Some(_) => true,
+        Option::None => false,
+    }
+}
+
+pub fn all_stream[T: mod affine, S: Stream[T]](
+    inout source: S,
+    predicate: fn(in T) -> bool
+) -> bool {
+    loop {
+        match source.next() {
+            Option::Some(item) => {
+                if !predicate(in item) {
+                    return false;
+                }
+            },
+            Option::None => return true,
+        }
+    }
+}
+
+pub affine struct SeqSink[T: mod affine] {
+    items: ChunkSeq[T],
+}
+
+pub fn seq_sink[T: mod affine]() -> SeqSink[T] {
+    SeqSink { items: ChunkSeq::new() }
+}
+
+impl [T: mod affine] SeqSink[T] {
+    pub fn into_seq(sink self) -> ChunkSeq[T] {
+        let SeqSink { items } = self;
+        items
+    }
+}
+
+impl [T: mod affine] Sink[T] for SeqSink[T] {
+    fn send(inout self, sink item: T) -> () {
+        self.items.push(sink item);
+    }
+
+    fn flush(inout self) -> () {}
+}
+
+pub fn pipe_to_sink[T, S: Stream[T], D: Sink[T]](inout source: S, inout destination: D) {
+    loop {
+        match source.next() {
+            Option::Some(item) => destination.send(sink item),
+            Option::None => break,
+        }
+    }
+    destination.flush();
+}
+
+pub fn filter_emitted[T: mod affine](
+    producer: fn() -> () eff [upstream: Emit[T]],
+    sink predicate: copy fn(in T) -> bool,
+) eff [Emit[T]] {
+    handle upstream: Emit[T] in {
+        producer();
+    } with {
+        emit(item, resume) => {
+            if predicate(in item) {
+                Emit::emit(sink item);
+            }
+            resume(())
+        },
+    }
+}
+
+pub fn map_emitted[T, U](
+    producer: fn() -> () eff [upstream: Emit[T]],
+    sink transform: copy fn(sink T) -> U,
+) eff [Emit[U]] {
+    handle upstream: Emit[T] in {
+        producer();
+    } with {
+        emit(item, resume) => {
+            Emit::emit(sink transform(sink item));
+            resume(())
+        },
+    }
+}
+
+pub fn take_emitted[T: mod affine](
+    producer: fn() -> () eff [upstream: Emit[T]],
+    count: u64,
+) eff [Emit[T]] {
+    handle upstream: Emit[T] state remaining = count in {
+        producer();
+    } with {
+        emit(item, remaining, resume) => {
+            if remaining == 0 {
+                resume((), 0)
+            } else {
+                Emit::emit(sink item);
+                resume((), wrapping_sub(remaining, 1))
+            }
+        },
+    }
+}
+
+pub fn fold_emitted[T, A: mod affine](
+    producer: fn() -> () eff [Emit[T]],
+    sink initial: A,
+    sink step: copy fn(sink A, sink T) -> A,
+) -> A {
+    handle Emit[T] state accumulator = initial in {
+        producer();
+    } with {
+        return (_, accumulator) => accumulator,
+        emit(item, accumulator, resume) => resume((), step(sink accumulator, sink item)),
+    }
+}
+
+pub fn collect_emitted[T: mod affine](producer: fn() -> () eff [Emit[T]]) -> ChunkSeq[T] {
+    handle Emit[T] state items = ChunkSeq::new[T]() in {
+        producer();
+    } with {
+        return (_, items) => items,
+        emit(item, items, resume) => {
+            let mut collected = items;
+            collected.push(sink item);
+            resume((), sink collected)
+        },
+    }
+}
+
+test {
+    fn test_sources_are_fused() -> bool {
+        let mut zero = empty[i64]();
+        let mut single = once[i64](42);
+        let mut repeated = repeat_n[i64](7, 2);
+        let mut bounded = take[i64, Counter](counter(8), 2);
+        let a = single.next();
+        let b = single.next();
+        let c = single.next();
+        let first = bounded.next();
+        let second = bounded.next();
+        a == Option::Some(42)
+            && b == Option::None
+            && c == Option::None
+            && zero.next() == Option::None
+            && zero.next() == Option::None
+            && repeated.next() == Option::Some(7)
+            && repeated.next() == Option::Some(7)
+            && repeated.next() == Option::None
+            && repeated.next() == Option::None
+            && first == Option::Some(8)
+            && second == Option::Some(9)
+            && bounded.next() == Option::None
+            && bounded.next() == Option::None
+    }
+
+    fn test_sink_preserves_order() -> bool {
+        let mut source = take[i64, Counter](counter(40), 3);
+        let mut sink_seq = seq_sink[i64]();
+        pipe_to_sink[i64, Take[i64, Counter], SeqSink[i64]](inout source, inout sink_seq);
+        let values = sink_seq.into_seq();
+        values.len() == 3
+            && values.try_get(0) == Option::Some(40)
+            && values.try_get(2) == Option::Some(42)
+            && source.next() == Option::None
+    }
+
+    fn test_emit_resumes_and_transfers_items() -> bool {
+        handle Emit[i64] state sum = 0 in {
+            Emit::emit(17);
+            Emit::emit(25);
+        } with {
+            return (_, sum) => sum == 42,
+            emit(item, sum, resume) => resume((), wrapping_add(sum, item)),
+        }
+    }
+
+    fn test_adapters_keep_order_and_fuse() -> bool {
+        let bigger = step_by[i64, Counter](counter(40), 2);
+        let limited = take[i64, StepBy[i64, Counter]](sink bigger, 2);
+        let mut source = peekable[i64, Take[i64, StepBy[i64, Counter]]](sink limited);
+        let peek_first = source.peek();
+        let peek_again = source.peek();
+        let first = source.next();
+        let second = source.next();
+        let end = source.peek();
+        peek_first == Option::Some(40)
+            && peek_again == peek_first
+            && first == peek_first
+            && second == Option::Some(42)
+            && end == Option::None
+            && source.next() == end
+    }
+
+    fn test_zip_uses_both_item_types_and_stops_at_shorter_source() -> bool {
+        let mut source = zip[i64, bool, Counter, Once[bool]](counter(41), once[bool](true));
+        let first = source.next();
+        let end = source.next();
+        first == Option::Some((41, true)) && end == Option::None && source.next() == end
+    }
+
+    fn test_chunks_keep_partial_tail() -> bool {
+        let source = take[i64, Counter](counter(40), 3);
+        let mut grouped = chunks[i64, Take[i64, Counter]](sink source, 2);
+        match (grouped.next(), grouped.next(), grouped.next()) {
+            (Option::Some(first), Option::Some(last_batch), Option::None) => {
+                first.len() == 2
+                    && first.try_get(0) == Option::Some(40)
+                    && first.try_get(1) == Option::Some(41)
+                    && last_batch.len() == 1
+                    && last_batch.try_get(0) == Option::Some(42)
+            },
+            _ => false,
+        }
+    }
+
+    fn test_intersperse_omits_trailing_separator() -> bool {
+        let mut input = ChunkSeq::new[i64]();
+        input.push(40);
+        input.push(42);
+        let mut source = intersperse_seq(sink input, 0);
+        let items = collect_seq[i64, IntersperseSeq[i64]](inout source);
+        items.len() == 3
+            && items.try_get(0) == Option::Some(40)
+            && items.try_get(1) == Option::Some(0)
+            && items.try_get(2) == Option::Some(42)
+            && source.next() == Option::None
+    }
+
+    struct FailingSource {
+        steps: u64,
+    }
+
+    impl TryStream[i64, bool] for FailingSource {
+        fn try_next(inout self) -> Result[Option[i64], bool] {
+            self.steps = wrapping_add(self.steps, 1);
+            if self.steps == 1 {
+                Result::Ok(Option::Some(42))
+            } else {
+                Result::Err(true)
+            }
+        }
+    }
+
+    fn test_try_collect_stops_at_the_first_error() -> bool {
+        let mut source = FailingSource { steps: 0 };
+        match try_collect_seq[i64, bool, FailingSource](inout source) {
+            Result::Err(err) => err && source.steps == 2,
+            Result::Ok(_) => false,
+        }
+    }
+
+    fn emit_items() eff [Emit[i64]] {
+        Emit::emit(40);
+        Emit::emit(42);
+        Emit::emit(44);
+    }
+
+    fn emit_first_two() eff [Emit[i64]] {
+        take_emitted[i64](emit_items, 2);
+    }
+
+    fn test_push_take_and_collect() -> bool {
+        let items = collect_emitted[i64](emit_first_two);
+        items.len() == 2
+            && items.try_get(0) == Option::Some(40)
+            && items.try_get(1) == Option::Some(42)
+    }
+
+    fn test_push_collect() -> bool {
+        let items = collect_emitted[i64](emit_items);
+        items.len() == 3
+            && items.try_get(0) == Option::Some(40)
+            && items.try_get(2) == Option::Some(44)
+    }
+
+    fn below_limit(in item: i64) -> bool {
+        item < 44
+    }
+
+    fn decrease(sink item: i64) -> i64 {
+        wrapping_sub(item, 20)
+    }
+
+    fn add(sink left: i64, sink right: i64) -> i64 {
+        wrapping_add(left, right)
+    }
+
+    fn emit_filtered() eff [Emit[i64]] {
+        filter_emitted[i64](emit_items, below_limit);
+    }
+
+    fn emit_mapped() eff [Emit[i64]] {
+        map_emitted[i64, i64](emit_filtered, decrease);
+    }
+
+    fn test_push_filter_map_and_fold() -> bool {
+        fold_emitted[i64, i64](emit_mapped, 0, add) == 42
+    }
+}

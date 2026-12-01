@@ -300,7 +300,7 @@ Attr           ::= '@' LowerIdent ( '(' AttrArgs? ')' )?
 Item           ::= Vis? ( StructDecl | EnumDecl | QuotientDecl | TypeAliasDecl
                         | EffectDecl | TraitDecl | ImplDecl | ModelDecl
                         | MeasureDecl | SugarDecl | MacroDecl | FnDecl
-                        | ConstDecl )
+                        | GenFnDecl | ConstDecl )
                  | EffectAliasDecl | ItemSugar ;
 ItemSugar      ::= LowerIdent PhraseHead* SugarGroup ;   (* `test "name" { ... }` *)
 Vis            ::= 'pub' ;
@@ -354,7 +354,8 @@ EffectOp       ::= 'fn' LowerIdent TypeParams? '(' ParamList? ')' ( '->' Type )?
 TraitDecl      ::= 'trait' UpperIdent TypeParams? '{' TraitItem* '}' ;
 TraitItem      ::= 'type' UpperIdent ( ':' ParamBounds )? ';'
                  | EffectOp ;
-ImplDecl       ::= 'impl' TypeParams? ( Path 'for' )? Type WhereClause? '{' FnDecl* '}' ;
+ImplDecl       ::= 'impl' TypeParams? ( Path 'for' )? Type WhereClause? '{' ImplItem* '}' ;
+ImplItem       ::= FnDecl | GenFnDecl ;   (* GenFnDecl only in inherent impls *)
 ModelDecl      ::= Vis? 'model' UpperIdent TypeParams? ':' Path 'for' Type
                    WhereClause? '{' FnDecl* '}' ;
 
@@ -384,6 +385,8 @@ ConstDecl      ::= 'const' UpperIdent ':' Type '=' Expr ';' ;  (* 'const' is con
 FnDecl         ::= Vis? 'fn' LowerIdent TypeParams? '(' ParamList? ')'
                    ( '->' GhostMod? Type )? EffClause?
                    WhereClause? EnsuresClause? Block ;
+GenFnDecl      ::= Vis? ( 'linear' | 'affine' )? 'gen' 'fn' LowerIdent TypeParams?
+                   '(' ParamList? ')' ( '->' Type )? EffClause? WhereClause? Block ;
 
 ParamList      ::= Param ( ',' Param )* ','? ;
 Param          ::= GhostMod? PassMode? 'self' ( '.' PlaceTree )?
@@ -440,7 +443,7 @@ UseModelStmt   ::= 'use' 'model' Path ';' ;
 
 Expr           ::= HandleExpr | ModelScopeExpr | MatchExpr | IfExpr | LoopExpr | WhileExpr | ForExpr
                  | ClauseSugarExpr | ClosureExpr | ReturnExpr | BreakExpr
-                 | ContinueExpr | GhostExpr | AssignExpr ;
+                 | ContinueExpr | GhostExpr | GenExpr | YieldExpr | AssignExpr ;
 ClauseSugarExpr ::= GhostMod? LowerIdent PhraseHead* SugarGroup
                     ( SameLine HeadWord PhraseHead* SugarGroup )* ;
 SugarGroup     ::= '{' SugarToken* '}' ;      (* token tree, enforested in Stage 2 *)
@@ -463,7 +466,9 @@ IfExpr         ::= 'if' CondHead Block ( 'else' ( IfExpr | Block ) )? ;
 CondHead       ::= HeaderExpr | 'let' Pat '=' HeaderExpr ;
 LoopExpr       ::= 'loop' Block ;
 WhileExpr      ::= 'while' CondHead Block ;
-ForExpr        ::= 'for' Pat 'in' (RangeExpr | Expr) Block ;
+ForExpr        ::= 'for' Pat 'in' ( 'inout' PostfixExpr | RangeExpr | Expr ) Block ;
+GenExpr        ::= 'linear'? 'gen' ( '->' Type )? EffClause? Block ;
+YieldExpr      ::= 'yield' ( 'from' 'inout'? Expr | Expr )? ;
 RangeExpr      ::= BinaryExpr ( '..' | '..=' ) BinaryExpr ;
 ReturnExpr     ::= 'return' Expr? ;
 BreakExpr      ::= 'break' Expr? ;
@@ -595,6 +600,10 @@ during declaration collection and type checking.
 *Loops and early exits.* `loop`, `for`, `break`, `continue` and `return` are contextual keywords outside their statement positions, and a statement-position `loop`, `while`, `for`, `if`, `match`, `handle` or `region` ending in `}` needs no `;`. At a statement start `if` and `match` begin a statement, so `if c { } -1` is two expressions; as an operand (`a && if b { x } else { y }`, `n + match k { .. }`) they are one `PrimaryExpr`, and a following `.`, `(`, `[` or `?` applies to the whole expression. `while c { .. }` checks the Boolean condition before every iteration, including after `continue`. Its result is `()` when the condition becomes false. `loop B` has the join of its `break` values as its type, or `Never` when it has no `break`; `for p in a..b B` and `a..=b` bind successive values of one integer type to the irrefutable pattern `p`, have type `()`, and accept `break` without a value only. `continue` starts the next iteration of the innermost `loop`, `while` or `for`: a `for` steps its value first, and the closed range leaves at its bound before incrementing, so `for b in 0..=255` over `u8` does not overflow, with or without `continue`. Like `break`, `continue` cannot leave a closure, handled block or handler clause (`E0213`). In a function or closure whose result is `Option[U]`, `e?` with `e: Option[T]` has type `T`: it continues with the payload of `Some` and returns `None` on `None`, under the rules of `return` (`?` on `Option` elsewhere is `E0200`). Standalone Stage 2 emits the same two paths and checks that the early return does not abandon a live linear binding. On `Result[T, E]`, postfix `?` unwraps `Ok`. On `Err` it performs `Fail[E]` if a matching effect is in scope. Otherwise it returns `Err` from an enclosing function or closure whose result is `Result[U, E]`, using the ordinary early-return checks. If neither exit is available, type checking fails. `return e` leaves the innermost function or closure, including from inside a handled block (skipping the handler's return clause), and is rejected inside handler clauses and region blocks (`E0213`). A linear value live at a `break`, `continue` or `return` that would drop it is rejected (`E0302`), as is a linear value moved by one iteration and needed by the next (`E0312`). An affine value live at a `break`, `continue` or `return`, or bound by an iteration that ends, is dropped there exactly once (boxes, §7.3). Assigning to a `let` binding, or passing it `inout`, requires `let mut` (`E0313`); parameters stay assignable, since `mut` is not part of parameter syntax. `for p in e B` where `e` is not a range iterates the elements of a fixed array `[T; N]`, a `ChunkSeq[T]` or a `Slice[T]` (a slice parameter, a bound view or a view such as `s.as_bytes()` or `xs[a..b]`), or the texts of an array literal of string literals (`for s in ["a", "b"]`; only literals, so no element has an effect), in index order; `p` is irrefutable and binds each element by value when the element type is `copy`; a non-`copy` element of a `ChunkSeq` or `Slice` place is lent to the body as an `in` element view (as `match s.try_get(i) { Some(x) => .. }` lends it), so `p` is then a name or `_` (`E0213` otherwise, and for arrays of non-`copy` elements and slice views of a place the body could change, such as `xs[a..b]` of a `let mut` sequence). The length is read once, before the first iteration, and a view's interval bounds are evaluated once. An iterable that is not a place is evaluated once into a binding the loop owns and drops. The body may read the iterated place but not write it, lend it `inout` or move it (`E0301`), so every iteration reads an element in bounds and raises nothing. Any other iterable is `E0213`.
 
 *Option fallback.* Both fallback operators evaluate the left operand once. If it is `Some`, the expression yields its payload. On `None`, `option ?? fallback` evaluates and yields the fallback, which has the payload type. On `None`, `option !? error` evaluates the error and dispatches it under the same rules as `Result::Err(error)?`. Standalone Stage 2 Wasm and packaged Stage 2 native builds support both exits. The operators associate to the right. They bind more tightly than assignment and more loosely than pipelines.
+
+*Proposed generator syntax.* `gen`, `yield`, and `from` remain contextual identifiers. At module or inherent implementation scope `gen` introduces a generator only before `fn`, optionally after `pub`, `affine`, or `linear`. `copy gen fn` is invalid. In expression position `gen` introduces a block only before `->`, `eff`, or `{`. `yield` and `yield from` introduce suspension at expression start. Identifier positions still admit names such as `fn gen(x: i64)` and `let yield = 1;`.
+
+*Stream loops.* The Rust front end accepts `for p in inout s` over a mutable local or field path with a suitable `next(inout self) -> Option[T]` method. Each step borrows the place for the duration of `next`. `continue` advances to the next step, `None` ends the loop, and `break` preserves the tail. The proposed owned form `for p in s` would also drive streams through inherent methods, Pact `Stream` or `EffStream` models including virtual dispatch, and conversions through `into_stream` or `IntoStream`. #link(<ch-5-generators>)[Section 5.6] specifies the proposed suspension and exhaustion rules.
 
 *Usage qualifiers.* Put `copy`, `affine` or `linear` before the item keyword, field name or function type, as in `copy struct Scratch`, `copy id: u32` and `linear fn()`. A field qualifier must respect the mode of the field's type. A type parameter can combine its usage bound with trait bounds, as in `T: copy + Ord`. An associated type can declare a usage bound, as in `type Out: copy;`. The existing spellings `id: u32 @@copy`, `fn @linear ()`, `T: mod copy + Ord` and `type Out: mod copy;` express the same modes. A single field, function type or type parameter may specify its usage mode at most once.
 
@@ -1120,6 +1129,66 @@ The repository proves progress, preservation, resource exhaustion, handler-state
 - *Goal 3 (Fixed-Address Fiber Stacks):* Active and suspended fiber stacks retain their virtual addresses: live machine pointers may refer to ancestor frames. A stack can be pooled only after termination and after all asynchronous operations accessing it have completed.
 - *Theorem 4 (`@0` Ghost-Erasure Bisimulation):* Erasing all $rho = 0$ bindings, `ghost` fields, and refinement indices yields an untyped operational trace bit-for-bit identical to the graded evaluation semantics.
 
+=== 5.6 Stackless Generators and Linear Push Streams
+<ch-5-generators>
+
+The proposed generator context $Xi$ is either empty or $upright("gen")(tau_y, q_g)$, where $tau_y$ is the item type and $q_g$ is `affine` or `linear`. It resets on entry to a nested closure or a `handle` body or clause. `gen fn` and `gen { ... }` default to affine mode. Construction moves the captures into a frame. The body's effect row $epsilon$ belongs to `next`, so constructing the generator does not perform the body's effects.
+
+- *`[T-Yield]`* requires a generator context and an operand of type $tau_y$. Bare `yield` supplies `()`. The expression resumes with type `()` and has the operand's effects. At each suspension, every binding needed again must be owned, first-class, and have usage mode at most $q_g$. `Slice`, `Str`, `OsStrView`, unboxed `dyn Trait`, and live `inout` loans cannot enter the frame. A copy argument may be materialized as an owned value before suspension.
+- *`[T-YieldFrom]`* applies the same suspension checks and retains the delegated source in the frame until exhaustion. The delegated item type equals $tau_y$. Evaluating the source contributes its own effects, followed by those of stepping it. An `inout` projection may be reborrowed for a step when the frame owns its root. Retaining a loan into the caller across successive `next` calls is outside this design.
+- *`[T-Gen]`* checks the body with a fresh generator context, a unit return, and the owned, first-class captures. A suspended linear obligation requires a linear frame. Every normal completion path discharges the remaining obligations. An aborting effect is subject to the ordinary resumption and resource checks.
+- *`[T-ForStream]`* evaluates or resolves the source once, then binds each `Some` payload to an irrefutable pattern. The source evaluation, the steps, and the loop body contribute their effects in execution order. An owned linear source remains an obligation until a `None` step supplies an exhaustion witness. A `break` or `return` that would drop this obligation is rejected. `for p in inout s` steps a mutable place and releases the loan when the loop leaves, preserving the unconsumed tail.
+
+Write $upright("SuspendSafe")(Gamma_l, q_g)$ for the frame condition on the surviving context $Gamma_l$. It requires, for every surviving binding $z$, ownership, a first-class type, and $u(bold(m)_z) subset.eq.sq q_g$.
+
+#_infer(
+  "[T-Yield]",
+  $Xi = upright("gen")(tau_y, q_g) quad upright("SuspendSafe")(Gamma_l, q_g) \ Delta ; Sigma ; Phi ; Gamma_1 tack.r e : tau_y @ (1, bold(m)_y) divides epsilon$,
+  $Delta ; Sigma ; Phi ; Xi ; Gamma_1 convolve.o Gamma_l tack.r upright("yield") e : () @ (1, upright("copy")) divides epsilon$,
+)
+
+#_infer(
+  "[T-YieldFrom]",
+  $Xi = upright("gen")(tau_y, q_g) quad upright("SuspendSafe")(Gamma_l, q_g) \ Delta ; Sigma ; Phi ; Gamma_1 tack.r e_s : S @ (1, bold(m)_s) divides epsilon_0 \ S : upright("EffStream")[tau_y, epsilon_s] quad upright("FirstClass")(S) quad u(bold(m)_s) subset.eq.sq q_g$,
+  $Delta ; Sigma ; Phi ; Xi ; Gamma_1 convolve.o Gamma_l tack.r upright("yield from") e_s : () @ (1, upright("copy")) divides epsilon_0 compose epsilon_s$,
+)
+
+#_infer(
+  "[T-Gen]",
+  $q_g in {upright("affine"), upright("linear")} quad upright("SuspendSafe")(Gamma, q_g) \ Delta ; Sigma ; Phi ; upright("gen")(tau_y, q_g) ; Gamma tack.r e_b : () @ (1, upright("copy")) divides epsilon$,
+  $Delta ; Sigma ; Phi ; bot ; Gamma tack.r (q_g upright("gen") arrow.r tau_y e_b) : upright("Gen")[tau_y, epsilon] @ (1, q_g) divides emptyset$,
+)
+
+#_infer(
+  "[T-ForStream]",
+  $Delta ; Sigma ; Phi ; Gamma_1 tack.r e_s : S @ (1, bold(m)_s) divides epsilon_0 \ S : upright("EffStream")[tau_y, epsilon_s] quad u(bold(m)_s) subset.eq.sq upright("res")(epsilon_s compose epsilon_b) \ Delta ; Sigma ; Phi ; Gamma_2, x : tau_y tack.r e_b : () @ (1, upright("copy")) divides epsilon_b$,
+  $Delta ; Sigma ; Phi ; Gamma_1 convolve.o Gamma_2 tack.r (upright("for") x upright("in") e_s e_b) : () @ (1, upright("copy")) divides epsilon_0 compose epsilon_s compose epsilon_b$,
+)
+
+#figure(
+  table(
+    columns: (15%, 85%),
+    align: left,
+    table.header([*Code*], [*Proposed generator diagnostic*]),
+    [`E0220`], [A generator returned a value. Use `yield e` to emit an item and bare `return` to finish.],
+    [Pending], [A `yield` crossed the lexical generator boundary or appeared outside a generator. The draft's suggested `E0221` already identifies type alias errors.],
+    [`E0320`], [A loan or second-class view would survive suspension. Materialize an owned value or finish using the view before yielding.],
+    [`E0321`], [An affine generator would suspend with a linear obligation. Discharge it before suspension or declare a linear generator.],
+    [`E0302`], [An exit would drop an unexhausted linear generator. Drive it to exhaustion or consume it with `drain`.],
+  ),
+  kind: table,
+)
+
+Push producers transfer each item to `Emit[T]`. The proposed prelude installs the following declaration on demand when user code does not supply `Emit`.
+
+```rust
+pub linear effect Emit[T] {
+    fn emit(sink item: T) -> ();
+}
+```
+
+The linear operation must resume exactly once. Its resumption grade $upright("res")({upright("Emit")[T]^upright("linear")}) = upright("linear")$ allows live linear obligations across the call under `[T-Let]`. A handler can filter or map items before resuming. A `take_emitted` handler can suppress items beyond its quota while still driving the producer to completion. `fold_emitted` accumulates state and `collect_emitted` materializes items. Inlining tail-resumptive handlers is the proposed way to compose these transducers without allocating intermediate buffers.
+
 == 6. Substructural Continuation Fission, Escrow Projections, and Reaper Calculus
 <ch-fission>
 #chapter-deck[Proposed Cancellation Paths, Escrow Custody, and Cleanup Budgets]
@@ -1598,6 +1667,25 @@ fn write_partition_ids(in ids: Slice[Uuid], inout buf: ByteSlice) -> Result[usiz
   A method call on a boxed object (`b.m(...)`, or `Trait::m(b, ...)`) is a call through its vtable slot, typed by the trait's signature at the box's trait arguments (a call through `Box[dyn Factory[i64]]` returns what `Factory[i64]` returns); a method of another trait is E0608. Whatever the method's `self` pass, the call reads the box and passes the value's address, so an `inout self` method mutates the boxed value in place and needs only an `inout` place holding the box, which may be a sequence element `s[i]` (the call then borrows the whole sequence `s` `inout`). An element is not a place, so it is lent `inout` only to reach its object, as a method receiver or to an `inout dyn` parameter, never to a parameter of the box's own type that could replace the box (E0300). A `sink self` method consumes the value and frees the box. A boxed object is lent to an `in`, `inout` or `sink` `dyn` parameter of the same instantiated trait without a new vtable (E0608 otherwise): the parameter's pair addresses the boxed value, and a `sink` lend frees the box after the call, the callee having consumed or dropped the value.
   A boxed object is one word, the address of a heap block whose first word is its vtable's address and whose value follows at offset 8, so it moves, nests in aggregates and fills sequence slots as any `Box[T]` does. Dropping it (at the end of its owner's scope, when its place is assigned, or with the sequence or aggregate that holds it) calls the vtable's drop word on the value and then frees the block. A function with loops or early exits owns boxes as any other function does, in a local, a `sink` parameter or an aggregate's fields, plain `Box[T]` and boxed objects alike: each box it owns is dropped exactly once on every path, at the end of the iteration that binds it, when its place is assigned, at a `break` or `return` that leaves it live, or after the loop, and a box moved on one path is dropped on the others; moving a box that the next iteration needs is `E0312`. A sequence element read through an index is lent, never owned, so its sequence frees it. A box consumed by a `sink` call is freed before the call's failure can leave the caller, and one lent `sink` to a function whose handler effects are specialized at the call is freed when that call returns, resumes or is aborted by its handler. The verified backend and WebAssembly refuse boxed objects (E0634); the export ABI carries them only inside a handle type (§16.6).
 + *Function Objects (`dyn Fn`, `dyn FnMut`, `dyn FnOnce`):* A function object type is written `dyn Fn(A, ..) -> R eff [E]`, `dyn FnMut(..)` or `dyn FnOnce(..)`, with the parameters (and their pass modes), result and effect row of a function type. It is a trait object whose trait has one method `call`, taking `self` `in` (`Fn`), `inout` (`FnMut`) or `sink` (`FnOnce`) and then the signature's parameters, so it obeys the two items above: unboxed it is only the whole type of an `in`, `inout` or `sink` parameter, and `Box[dyn FnMut(..)]` is an ordinary owned type. A closure literal written where a function object is expected (an argument for such a parameter, `Box::new(closure)` expecting a boxed one, or `Box::new[dyn FnMut(..)](closure)`) is coerced to it: its captures, which it owns as any closure does (`[T-Abs]`), become the object's value, and its body becomes `call`. Lent to an `in dyn Fn` or `inout dyn FnMut` parameter the value lives in the caller's frame and nothing is allocated; boxed, one block holds the vtable and the captures. A `FnMut` object's `call` mutates its own captures, which persist across its calls; mutating a capture of a `Fn` object is refused as any write through an `in` receiver is (E0307). A `dyn FnOnce` call consumes the object, and a boxed one frees its block. A closure capturing a `linear` value is linear: it may be called once only, so it is never a `Fn` or `FnMut` (E0310), and since objects may be dropped uncalled it cannot be boxed either (E0205). `f(args)` on a name, field or sequence element of function-object type calls `call`, as does `x.call(args)` on any function-object expression, and the call's effects reach the caller's row. The arity is the signature's (E0207). In Stage 1 the coercion is found before type checking, so a captured local whose type is not written where it is bound (an annotation, a literal, a struct literal, a call of a declared function) must be annotated (E0102), and a closure whose captures or signature mention its enclosing function's type parameters is refused (E0633). A plain `fn(A) -> R` value stays a specialized function value, not an object.
+
+==== Pull-stream traits
+
+The streaming interface uses explicit item types so a `dyn Stream[T]` or `dyn Sink[T]` has a complete method signature. `EffStream` carries a row on `next`, `TryStream` reports an error as a value, and `IntoStream` consumes its receiver to construct a source.
+
+```rust
+pub trait Stream[T] { fn next(inout self) -> Option[T]; }
+pub trait EffStream[T, r: eff] { fn next(inout self) -> Option[T] eff [r]; }
+pub trait TryStream[T, E] { fn try_next(inout self) -> Result[Option[T], E]; }
+pub trait IntoStream[T, S] { fn into_stream(sink self) -> S; }
+pub trait Sink[T] {
+    fn send(inout self, sink item: T) -> ();
+    fn flush(inout self) -> ();
+}
+```
+
+Import these traits and `Emit` from `@vesper-std/stream`. The proposed compiler prelude would make them available on demand. In the generator design, an affine generator conforms to `EffStream[T, r]` for its step row, and to `Stream[T]` when the row is empty. If its pure item type is `Result[U, E]`, its `TryStream[U, E]` projection maps exhaustion to `Ok(None)`, a yielded `Ok(u)` to `Ok(Some(u))`, and a yielded `Err(e)` to `Err(e)`.
+
+`@vesper-std/stream` groups operations by how they drive the source. Sources include `Empty`, `Once`, `RepeatN`, `Counter` and `SeqStream`. Lazy adapters include `Take`, `Skip`, `StepBy`, `Enumerate`, `Chain`, `Zip`, `Peekable` and `Chunks`. `Chunks` exposes an inherent `next` that returns a `ChunkSeq` batch. `intersperse_seq`, `sliding_pairs` and `running_sums` use explicit state records with ordinary `next` methods. Terminals include `fold`, `try_fold`, `for_each`, `count`, `sum_i64`, `any_stream`, `all_stream`, `find`, `nth`, `last`, `collect_seq` and `try_collect_seq`. `pipe_to_sink` sends every item in order and calls `flush` on exhaustion. `SeqSink` gathers the items in a sequence.
 
 === 7.4 Vesper Forge: Two-Way Hygiene and WASI Macro Confinement
 <ch-6-4>
@@ -2229,6 +2317,8 @@ while lo < hi
 <ch-6-read-sugar>
 
 The sugars in this section target the places where Vesper code is noisiest: resource scopes, formatting, literal data, pipelines, waiting, retries, folds, typestate changes, tests, and proof steps. Each one fits a slot defined by the disambiguation rules in #link(<ch-2-2>)[Section 2.2], and each declares the effects it introduces. Like #link(<ch-6-std-sugar>)[Sections 7.6] and #link(<ch-6-domain-sugar>)[7.7], this catalog is a design proposal. Infix word operators such as `r matches Ok(v)` are deliberately absent: the no-word-operators rule keeps parsing independent of imports, so variant tests use `guard let` or `match`.
+
+`@vesper-std/core::iter` defines the `count{ { pred } | p in src }` and `collect{ { proj }: T | p in src if { guard } }` tags. The optional guard runs before the projection. Each tag evaluates its source once and uses the ordinary `for` rules for binding `p`. Write `in inout src` to step a mutable stream place. `count` uses a checked `u64` increment per match. `collect` returns a `ChunkSeq[T]` in iteration order.
 
 #figure(
   table(
@@ -2862,6 +2952,31 @@ impl PcgState {
 }
 ```
 ]
+
+=== 8.6 Stackless Generator Lowering
+<ch-8-generator-lowering>
+
+The proposed Stage 2 lowering produces an ordinary ADT and an inherent `next` method before Stage 3 builds Place IR. It lifts inline generators innermost-first, moves owned free variables into the lifted function, and resolves omitted item types before registering generator shells and `next`, `drain`, and exhaustion witnesses for Pact. Alpha-renaming gives shadowed bindings distinct names before structured control flow becomes a graph of jumps, branches, yields, delegation steps and completion edges.
+
+A backward liveness analysis records the values needed at each resumption point. The frame holds a discriminant, the initial arguments that the body needs, and an `Option` slot for each local live across a suspension. A non-copy value moves out with `replace(inout slot, sink Option::None)` and moves back into its slot before the next suspension. Because slots keep owners and contain no loans into the frame, the frame can move between steps without a `Pin` requirement. On each `next` call, the driver reads the old discriminant and sets the frame to done before executing any step. A successful yield writes the new resumption state and returns `Some`. A completed or aborted step leaves the frame done, so later calls return `None`. Linear slots and partially executed steps still require checked discharge or unwind paths.
+
+For example, `gen fn pairs(n: i64) -> i64 { let mut i = 0; while i < n { yield i; i += 1; } }` lowers to a frame with a start state, a resume-after-yield state, and a done state. The start state initializes `i`, and the resume state advances it before rechecking the loop condition. Only the successful yield path saves the resume state. The following schematic uses the existing `Fail[ArithOverflow]` effect for the source increment.
+
+```text
+next(inout frame):
+    state = frame.state
+    if state == Done: return None
+    frame.state = Done
+    n = move_out(frame.n)
+    i = if state == Start then 0 else checked_add(move_out(frame.i), 1)
+    if i >= n: return None
+    frame.n = Some(n)
+    frame.i = Some(i)
+    frame.state = Resume
+    return Some(i)
+```
+
+The intended evaluator and native backends use regular calls and branches, including for virtual `next` dispatch. Standalone Stage 2 Wasm lowering, Lean extraction of the synthesized machines, and a state-machine safety proof remain open.
 
 == 9. Prophecy-Free Lean 4 Verification Extractor
 <ch-8>
@@ -5763,6 +5878,8 @@ missed_fip_opportunity     = "allow"
 "@vesper-game/ignis-lints" = { version = "^1.0.0", fuel_limit = 5_000_000 }
 ```
 
+Stylus support for the proposed generator syntax must preserve the contextual positions of `gen`, `yield`, and `from`, including visibility and usage modifiers, inline generator blocks, delegation, and `for p in inout s`. Rust and self-hosted formatters should agree under the existing 100-column layout and preserve ordinary identifier uses.
+
 === 19.3 Substructural Lint Autofix Showcase: Projection Narrowing and Arena Demotion
 <ch-18-3>
 The following proposed projection narrowing retains the public arity and allocation behavior. It is illustrative, not a claim that the current lint implements or proves this rewrite. A fixed-capacity arena replacement requires a proven capacity bound and compatible failure behavior:
@@ -6462,6 +6579,8 @@ fn append_verified_batch(
     }
 }
 ```
+
+The generator proposal adds contextual control-keyword highlighting for `gen` before `fn`, `->`, `eff`, or `{`, and for `yield` and `yield from` in suspension positions. Tier-0 Chroma and the TextMate grammar must preserve identifier styling for ordinary uses of those words.
 
 === 21.3 Website CSS Theme Tokens and Client-Side WASM Playground Pipeline
 <ch-20-3>
@@ -11662,6 +11781,8 @@ impl RelPlan {
 + *Exactly-Once Chandy-Lamport Checkpointing Over Krabka and Quarry (BarrierToken):* Flux aligns distributed asynchronous snapshots directly with Vesper's substructural types. Checkpoint barriers propagate across *Vesper Pulse* channels (#link(<ch-14-4>)[Section 15.4]) as `Mode::Linear` `BarrierToken` obligations; an operator cannot process post-barrier records until it flushes its incremental LSM Z-Set spine delta and upstream Krabka offset atomically inside a *Vesper Quarry* `WriteTxn` (#link(<ch-1>)[Chapter 1] and #link(<ch-35>)[Chapter 38]) over `io_uring` `O_DIRECT`.
 
 + *Lean 4 Incremental-Batch Equivalence and Watermark Monotonicity Proofs (`vesper verify`):* `vesper-verify-lean` (#link(<ch-8>)[Chapter 9]) models Z-Sets as finitely supported abelian group homomorphisms (`Tuple -> Int`) and mechanically proves that integrating Flux's incremental circuit output reproduces the exact batch query result at every timestamp (`I(Q_inc(ds)) = Q(I(ds))`), alongside zero-weight cancellation and monotonic watermark invariants.
+
+The language-level streaming proposal in #link(<ch-5-generators>)[Section 5.6] supplies single-item pull steps and push emissions. A Flux adapter would batch those items into weighted Z-set updates with explicit timestamps and frontier handling. The boundary must define how exhaustion and producer errors affect an open batch before advancing its frontier.
 
 === 39.2 wire struct CDC Deltas, AoSoA Z-Set Tiles, and Linear Frontier Capabilities
 <ch-36-2>

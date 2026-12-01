@@ -91,6 +91,35 @@ fn for_over_ranges() {
 }
 
 #[test]
+fn for_inout_stream_preserves_the_tail_after_break() {
+    let out = differential(
+        "struct Counter { current: i64 }
+         impl Counter {
+             fn next(inout self) -> Option[(i64, i64)] {
+                 if self.current == 4 { return Option::None; }
+                 let item = self.current;
+                 self.current = wrapping_add(item, 1);
+                 Option::Some((item, item))
+             }
+         }
+         struct Holder { counter: Counter }
+         fn main() -> (i64, i64) {
+             let mut holder = Holder { counter: Counter { current: 1 } };
+             let mut first = 0;
+             for (a, b) in inout holder.counter {
+                 if a == 1 { continue; }
+                 first = wrapping_add(a, b);
+                 break;
+             }
+             let mut tail = 0;
+             for (a, _) in inout holder.counter { tail = wrapping_add(tail, a); }
+             (first, tail)
+         }",
+    );
+    assert_eq!(out, "(4, 3)");
+}
+
+#[test]
 fn inclusive_range_to_the_type_maximum() {
     let out = differential(
         "fn main() -> i64 {

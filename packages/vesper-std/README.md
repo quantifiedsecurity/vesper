@@ -15,6 +15,7 @@ library half (port wave P0 lane 8, issue #897; survey in
 | `@vesper-std/cpu` | `cpu/` | CPU instructions under `eff [Ffi[StdCpu]]`, emitted by the native backend: `x86_cpuid`, `x86_has_rdrand`, `x86_rdtsc`, `x86_rdpmc`, `x86_rdrand64`, `aarch64_cntvct`, `aarch64_pmccntr`, `aarch64_pmevcntr`, `aarch64_rndr` |
 | `@vesper-std/toml` | `toml/` | `parse` (a `Doc`: the `toml` crate's tree with toml_edit's entry order and spans, or its exact error text) and `dump` (a canonical text form for differential tests) |
 | `@vesper-std/sugar` | `sugar/` | control-flow `sugar` (manuscript §7.5): `guard let PAT = e else { .. };` binds `PAT` for the rest of the block or leaves it; `when let PAT = e { .. }` runs the block only when `e` matches. Import them with `use @vesper-std/sugar::{guard, when};` |
+| `@vesper-std/stream` | `stream/` | `Stream`, `EffStream`, `TryStream`, `IntoStream`, `Sink`, and the linear `Emit` effect. Includes pull sources, lazy adapters, terminal folds, and push handlers. |
 
 `tests/` is the `@vesper-std/tests` package: unit tests for every public
 function, and Vesper ports of the Strata conformance trace generators.
@@ -44,6 +45,11 @@ fn main() -> u64 {
 Keys need the builtin `Ord` (`CacheBTree`, `OrderedSet`) or `Eq + Hash`
 (`FlatTable`, `FlatSet`). The integers, `bool`, `()` and small tuples have
 them; a struct opts in with empty impls such as `impl Ord for Point {}`.
+
+Pull-stream adapters own their sources. Terminal consumers such as `find`,
+`nth`, and `collect_seq` take an `inout` stream, so it remains available after
+the call. Import `Stream` alongside the source to call `.next()` or use
+`for item in inout source` with the Rust front end.
 
 ## Design notes
 

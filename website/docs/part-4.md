@@ -187,6 +187,8 @@ Stylus exposes zero stylistic knobs so every workspace shares identical 100-colu
     [lints.plugins]
     "@vesper-game/ignis-lints" = { version = "^1.0.0", fuel_limit = 5_000_000 }
 
+The generator proposal calls for Stylus to format generator declarations, inline blocks, suspension, delegation, and mutable stream loops under the existing layout rules.
+
 ## 19.3 Narrow a projection or shorten an allocation lifetime
 
 When a helper borrows `inout shard: WorkerShard` but writes only `shard.metrics`, `L0101` recommends narrowing the parameter to `inout shard.{metrics}` so callers retain concurrent access to sibling fields.
@@ -559,6 +561,8 @@ fn append_verified_batch(
     }
 }
 ~~~
+
+Chroma and TextMate would recognize `gen`, `yield`, and `from` in the proposed suspension syntax while preserving identifier styling in ordinary name positions.
 
 ## 21.3 Render a static example or an editable snippet
 

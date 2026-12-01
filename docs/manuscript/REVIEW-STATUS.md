@@ -10,6 +10,12 @@ Sections 2.2 and 11.6–11.9 describe single-file launch, Loom manifests and loc
 
 The revised introduction identifies the audience, prerequisites, and reading paths. Part summaries, chapter descriptions, and selected body passages now explain mechanisms more directly and distinguish proposed guarantees from demonstrated results. The grammar and metatheory summaries reflect the limitations already recorded below, and the continuation-fission comparison labels its claims as proposal requirements. Code listings, formal inference rules, document anchors, and external URLs are unchanged. This revision addresses presentation and consistency; it does not close the remaining implementation, proof, security, or bibliography findings.
 
+## Owner review requested for generators and streaming
+
+Sections 2.2, 5.6, 7.3, 7.8, 8.6, 19.2, 21.2, and 39.1 incorporate the supplied streaming proposal. The implementation and review are tracked in [issue #5189](https://github.com/robot-head/vesper/issues/5189). Review suspension ownership, linear exhaustion and unwind, and the diagnostic assignment for out-of-context `yield`. The proposed `E0221` is already assigned to type alias errors.
+
+The Rust front end supports borrowed stream loops for locals and field paths. `@vesper-std/stream` provides explicitly imported traits and `Emit`, plus stream adapters and handlers. Generator syntax, synthesized state machines, implicit stream preludes, owned stream iteration, and self-hosted and tooling parity remain open.
+
 ## Corrected in the manuscript
 
 - REPO-01: Use `.ves` for source modules and identify `.vsys` bindings.

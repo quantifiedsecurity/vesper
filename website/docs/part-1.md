@@ -624,6 +624,14 @@ Appendix A and `REVIEW-STATUS.md` distinguish proved per-fragment models (`Metat
 | Goal 3 (Fixed-Address Fiber Stacks) | Open runtime/DMA lifetime goal (`SYS-01`); stacks cannot pool during DMA |
 | Theorem 4 (`@0` Ghost-Erasure Bisimulation) | Open full-language goal; big-step fragment proved in `GhostErasure.lean` |
 
+## 5.6 Suspend and resume a generator
+
+The generator proposal saves owned values between calls to `next`. The Rust compiler can already step a mutable stream in place and leave its remaining items available after `break`. A push producer sends items to a linear `Emit[T]` handler.
+
+<!-- technical-detail -->
+
+In the proposal, `gen fn` and `gen { ... }` produce affine frames by default. `yield` supplies one item and resumes in a later step. A view or loan cannot survive suspension. A linear frame must be driven to exhaustion or drained. In the Rust front end, `for p in inout s` takes a fresh loan of the mutable place for each `next` call. Push handlers for `Emit[T]` resume once, even when suppressing an item.
+
 # 6 What happens to an outstanding operation on cancellation?
 
 Cancelling a fiber while an NVMe controller or RDMA NIC is still writing into its stack buffer risks corrupting recycled memory. Chapter 6 proposes continuation fission, `escrow` custody, and `reap` clauses—an unimplemented design extension—to give cancelled operations deterministic cleanup and DMA quarantine.
@@ -844,6 +852,8 @@ Bounded generics monomorphize per call site (rejecting unbounded polymorphic rec
 
 First-class `Box[dyn Trait[args]]` (`affine`, 1-word pointer to `[vtable_ptr, value @ +8]`) is built via `Box::new(v)` or `Box::new[dyn Trait[args]](v)` for `T <= affine` (`E0205`; no `Box(...)` unpack `E0631`), mutates `s[i]` in place on `inout self` (`E0300` if passed as replaceable `Box`), drops once across loops/exits (`E0312` on cross-iteration move), and is rejected on verified/Wasm targets (`E0634`). Function objects `dyn Fn(A) -> R eff [E]`, `dyn FnMut(..)`, and `dyn FnOnce(..)` expose one `call` method (`in`/`inout`/`sink self`, `E0307` on `Fn` capture writes, `E0207` arity), allocate nothing when lent, bar `linear` captures from `Fn`/`FnMut` (`E0310`) and `Box` (`E0205`), and in Stage 1 require typed capture bindings (`E0102`) without enclosing type parameters (`E0633`).
 
+Import the pull-stream traits from `@vesper-std/stream`. `Stream[T]` yields an `Option[T]`, `EffStream[T, r]` adds an effect row, and `TryStream[T, E]` reports errors through `Result`. `IntoStream[T, S]` consumes a receiver to make a source. `Sink[T]` accepts items and can be flushed.
+
 ## 7.4 Keep macro names and authority local
 
 Forge macros preserve two-way scope-set hygiene so generated temporaries never collide with caller locals and template paths resolve in the macro's defining module. Procedural `#[wasm_macro]` components run inside fuel-metered `wasm32-wasip2` sandboxes keyed by content digest.
@@ -1027,6 +1037,8 @@ pub sugar sum : tag {
     rule (sum{ $e:expr | $p:pat in $src:expr }) => { { let mut __acc = 0; for $p in $src { __acc += $e; } __acc } }
 }
 ~~~
+
+Import `count` or `collect` from `@vesper-std/core::iter`. `count{ { pred } | p in src }` increments a checked `u64` for each match. `collect{ { proj }: T | p in src if { guard } }` builds a `ChunkSeq[T]` in iteration order. Omit `if { guard }` to collect every item. Use `in inout src` to step a mutable stream place.
 
 ## 7.9 From a phrase to a resolved call
 

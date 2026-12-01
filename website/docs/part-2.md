@@ -209,6 +209,14 @@ After elaboration, `PlaceIr` organizes each function into basic blocks of `State
         pub fn check_return_exhaustion(&self) -> Result<(), PcgError> { /* rejects LiveOwned(Linear) and UninitializedOutSlot */ }
     }
 
+## 8.6 Lower a stackless generator
+
+The proposed compiler turns each generator into a record and a `next` method. Each yield saves a resumption state and the values the next step needs.
+
+<!-- technical-detail -->
+
+Before Place IR construction, the proposed lowering lifts inline generators, alpha-renames shadowed locals, and runs backward liveness analysis on the generator's control-flow graph. The driver marks the frame done before each step and restores a resumption state only after a successful yield. Standalone Stage 2 Wasm lowering and Lean extraction of these machines remain open.
+
 # 9 What a Lean proof verifies
 
 Prophecy-free verification translates supported sequential `PlaceIr` functions into pure state-passing Lean 4.35 definitions (`vesper emit --emit lean` and `vesper verify --extract`). Proving a theorem certifies the extracted functional model under explicit kernel-replay and axiom-hygiene checks.

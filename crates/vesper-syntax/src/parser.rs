@@ -3356,6 +3356,11 @@ impl<'a> Parser<'a> {
         self.bump_token();
         let pat = self.pattern();
         self.expect(K::In);
+        if self.at(K::Inout) {
+            let mode = self.span();
+            self.bump_token();
+            return self.for_stream_inout(start, pat, mode);
+        }
         let old = self.no_struct;
         self.no_struct = true;
         let first = self.binary(3);
@@ -3387,6 +3392,64 @@ impl<'a> Parser<'a> {
                 body,
             },
             span: start..self.end(),
+        }
+    }
+
+    /// Lower a borrowed stream loop to an ordinary loop and a match on the
+    /// result of `(inout place).next()`. The match must cover every payload.
+    fn for_stream_inout(&mut self, start: usize, pat: Pattern, mode: Span) -> Expr {
+        const NEXT_METHOD: &str = "next";
+
+        let old = std::mem::replace(&mut self.no_struct, true);
+        let place = self.postfix(false);
+        self.no_struct = old;
+        let mut root = &place;
+        while let ExprKind::Field(base, _) = &root.kind {
+            root = base;
+        }
+        if !matches!(root.kind, ExprKind::Name(_)) {
+            self.diagnostic(Diagnostic::new(
+                "E0002",
+                "expected a name or field path after 'for … in inout'",
+                place.span.clone(),
+            ));
+        }
+
+        let body = *self.condition_block(Some(&pat), vec![]);
+        let span = start..body.span.end;
+        let at = mode.start..mode.start;
+        let (some, none) = option_pattern_pair(pat, &at);
+        let receiver_span = mode.start..place.span.end;
+        let receiver = self.record_expr(Expr {
+            kind: ExprKind::Unary(Pass::Inout.receiver_marker().into(), Box::new(place)),
+            span: receiver_span.clone(),
+        });
+        let callee = self.record_expr(Expr {
+            kind: ExprKind::Field(Box::new(receiver), NEXT_METHOD.into()),
+            span: receiver_span.end..receiver_span.end,
+        });
+        let next = self.record_expr(Expr {
+            kind: ExprKind::Call {
+                callee: Box::new(callee),
+                types: vec![],
+                args: vec![],
+            },
+            span: receiver_span.clone(),
+        });
+        let exhausted = Expr {
+            kind: ExprKind::Break(None),
+            span: at,
+        };
+        let dispatch = self.record_expr(Expr {
+            kind: ExprKind::Match {
+                value: Box::new(next),
+                arms: vec![(some, body), (none, exhausted)],
+            },
+            span: receiver_span.start..span.end,
+        });
+        Expr {
+            kind: ExprKind::Loop(Box::new(dispatch)),
+            span,
         }
     }
     /// `return value?` or `break value?` (manuscript `ReturnExpr`, `BreakExpr`).
@@ -4832,6 +4895,18 @@ impl<'a> Parser<'a> {
 }
 
 fn option_patterns(bind: &str, placeholder: &Span) -> (Pattern, Pattern) {
+    option_pattern_pair(
+        Pattern {
+            kind: PatternKind::Bind(bind.into()),
+            span: placeholder.clone(),
+            integer_kind: None,
+            float_kind: None,
+        },
+        placeholder,
+    )
+}
+
+fn option_pattern_pair(payload: Pattern, placeholder: &Span) -> (Pattern, Pattern) {
     let pattern = |kind| Pattern {
         kind,
         span: placeholder.clone(),
@@ -4840,7 +4915,7 @@ fn option_patterns(bind: &str, placeholder: &Span) -> (Pattern, Pattern) {
     };
     let some = pattern(PatternKind::Constructor {
         name: "Option::Some".into(),
-        fields: vec![("0".into(), pattern(PatternKind::Bind(bind.into())))],
+        fields: vec![("0".into(), payload)],
         named: false,
     });
     let none = pattern(PatternKind::Constructor {

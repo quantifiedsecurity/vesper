@@ -145,6 +145,7 @@ LOOM_PACKAGE_DIRS = [
     "packages/vesper-std/process",
     "packages/vesper-std/script",
     "packages/vesper-std/sort",
+    "packages/vesper-std/stream",
     "packages/vesper-std/sugar",
     "packages/vesper-std/test",
     "packages/vesper-std/tests",

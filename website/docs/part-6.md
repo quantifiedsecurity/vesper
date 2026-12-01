@@ -1027,6 +1027,8 @@ A Z-Set maps each tuple to a signed 64-bit integer multiplicity (`z_weight: i64`
 
 Instead of reference-counted `Capability<Timestamp>` handles whose accidental retention stalls window emission indefinitely, Flux models event-time progress as `Mode::Linear` `FrontierTicket` obligations and Chandy-Lamport snapshot markers as `Mode::Linear` `BarrierToken` handles committed atomically with upstream Krabka offsets inside a Quarry `WriteTxn`.
 
+A proposed adapter would batch individual pull-stream steps or push emissions into timestamped Flux Z-set updates. Its batch boundary would account for both exhaustion and errors before advancing a frontier.
+
 ## 39.2 Track changes and frontiers
 
 CDC delta batches pack into `tiled(16)` AoSoA runs governed by `linear` frontier and checkpoint-barrier tickets so operators advance logical time monotonically.
