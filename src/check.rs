@@ -37,6 +37,7 @@ mod array_rules;
 mod call_facts;
 #[path = "loops/for_sequences.rs"]
 mod for_sequences;
+mod generators;
 #[path = "check/handler_groups.rs"]
 mod handler_groups;
 #[path = "check/layered.rs"]
@@ -303,6 +304,7 @@ impl World {
                 f.result = crate::regions::normalize(&f.result, &labels);
             }
         }
+        generators::remove_undrainable_methods(&mut w);
         handler_groups::expand(&mut w, &mut errors);
         (w, errors)
     }
@@ -2889,7 +2891,9 @@ impl Checker<'_> {
                 self.element_view = view.as_ref().map(|(pass, _)| *pass);
                 let t = self.expr(value, env, usage);
                 self.element_view = None;
-                self.coverage(&rows, &t, e.span.clone());
+                if !generators::is_idle_assertion(self.world, &self.current, arms, &t) {
+                    self.coverage(&rows, &t, e.span.clone());
+                }
                 let borrow_base = self.match_borrows.len();
                 match view {
                     // An element view (§13) borrows its sequence for the

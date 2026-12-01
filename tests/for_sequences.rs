@@ -77,6 +77,74 @@ fn main() -> u64 {
 }
 
 #[test]
+fn generator_resumes_suspending_operands_in_evaluation_order() {
+    let source = r#"
+gen fn items() -> u64 {
+    let flag: bool = false && { yield 100; true };
+    if !flag && { yield 2; true } {
+        match { yield 3; 0u64 } {
+            0 => { yield { yield 5; 7 }; }
+            _ => { yield 100; }
+        }
+    }
+    let flag: bool = true || { yield 100; false };
+    if flag { yield 25; }
+}
+fn main() -> u64 {
+    let mut total: u64 = 0;
+    let mut cursor = items();
+    for value in inout cursor {
+        total = wrapping_add(total, value);
+    }
+    total
+}
+"#;
+    assert_eq!(differential("generator_suspending_operands", source), 42);
+}
+
+#[test]
+fn generator_saves_evaluated_tuple_and_sink_operands_once() {
+    let source = r#"
+fn sum(sink left: u64, sink right: u64) -> u64 {
+    wrapping_add(left, right)
+}
+gen fn items() -> u64 {
+    let mut value: u64 = 3;
+    let pair: (u64, u64) = (value, { value = 9; yield value; value });
+    let (left, right) = pair;
+    yield sum(sink left, sink { yield 2; right });
+    yield sum(sink value, sink { value = 8; yield value; 2u64 });
+}
+fn main() -> u64 {
+    let mut total: u64 = 0;
+    for value in items() {
+        total = wrapping_add(total, value);
+    }
+    total
+}
+"#;
+    assert_eq!(differential("generator_owned_operands", source), 42);
+}
+
+#[test]
+fn generator_rejects_suspension_across_a_call_loan() {
+    let parsed = parser::parse(
+        r#"
+fn add(inout target: u64, sink delta: u64) { target = wrapping_add(target, delta); }
+gen fn items() -> u64 {
+    let mut value: u64 = 0;
+    add(inout value, sink { yield 1; 2u64 });
+}
+"#,
+    );
+    assert!(
+        parsed.diagnostics.iter().any(|d| d.code == "E0002"),
+        "{:#?}",
+        parsed.diagnostics
+    );
+}
+
+#[test]
 fn generator_restores_live_locals_with_shadowing() {
     let source = r#"
 gen fn items(start: u64) -> u64 {
@@ -447,6 +515,52 @@ fn main() -> u64 {
          fn main() { for _ in tickets() {} }",
     );
     assert!(discarded.diagnostics.iter().any(|d| d.code == "E0302"));
+}
+
+#[test]
+fn linear_generator_transfers_linear_items_across_resumption() {
+    const SOURCE: &str = r#"
+linear struct Ticket { amount: u64 }
+fn consume(sink ticket: Ticket) -> u64 {
+    let Ticket { amount } = ticket;
+    amount
+}
+linear gen fn tickets(sink last: Ticket) -> Ticket {
+    let mut i: u64 = 0;
+    while i < 2 {
+        yield Ticket { amount: wrapping_add(i, 10) };
+        i = wrapping_add(i, 1);
+    }
+    yield last;
+}
+linear gen fn delegated(sink last: Ticket) -> Ticket {
+    yield from tickets(sink last);
+}
+fn main() -> u64 {
+    let mut cursor = delegated(sink Ticket { amount: 21 });
+    let mut total: u64 = 0;
+    for ticket in inout cursor {
+        total = consume(sink ticket);
+        break;
+    }
+    for ticket in cursor {
+        total = wrapping_add(total, consume(sink ticket));
+    }
+    total
+}
+"#;
+    assert_eq!(differential("linear_generator_linear_items", SOURCE), 42);
+
+    let discarded = checked(
+        "linear struct Ticket {} linear gen fn tickets() -> Ticket { yield Ticket {}; }
+         fn main() { for _ in tickets() {} }",
+    );
+    assert!(discarded.diagnostics.iter().any(|d| d.code == "E0302"));
+    let drained = checked(
+        "linear struct Ticket {} linear gen fn tickets() -> Ticket { yield Ticket {}; }
+         fn main() { let cursor = tickets(); (sink cursor).drain(); }",
+    );
+    assert!(!drained.diagnostics.is_empty());
 }
 
 #[test]

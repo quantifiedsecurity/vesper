@@ -1291,7 +1291,7 @@ fn drain_method(state_type: Type, effects: Effects, span: &Span) -> Function {
         },
         span,
     );
-    consuming_method("drain", state_type, effects, body, span)
+    consuming_method(GENERATOR_DRAIN_METHOD, state_type, effects, body, span)
 }
 
 fn exhaust_method(adt: &Adt, state_type: Type, span: &Span) -> Function {

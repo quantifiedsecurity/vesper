@@ -911,16 +911,18 @@ const LOOP_PROGRAMS: &[&str] = &[
          for i in numbers(10) { total = wrapping_add(total, i); }
          total
      }"#,
-    r#"linear struct Ticket {}
-     linear gen fn child(sink ticket: Ticket) -> u64 {
-         yield 20;
-         let Ticket {} = ticket;
-         yield 22;
+    r#"linear struct Ticket { amount: u64 }
+     linear gen fn child(sink ticket: Ticket) -> Ticket {
+         yield Ticket { amount: 20 };
+         yield ticket;
      }
-     linear gen fn parent() -> u64 { yield from child(sink Ticket {}); }
+     linear gen fn parent() -> Ticket { yield from child(sink Ticket { amount: 22 }); }
      fn main() -> u64 {
          let mut total: u64 = 0;
-         for item in parent() { total = wrapping_add(total, item); }
+         for ticket in parent() {
+             let Ticket { amount } = ticket;
+             total = wrapping_add(total, amount);
+         }
          total
      }"#,
 ];

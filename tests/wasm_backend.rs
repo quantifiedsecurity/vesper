@@ -568,17 +568,19 @@ fn main() -> u64 {
     );
     differential(
         r#"
-linear gen fn child() -> u64 {
-    yield 20;
-    yield 22;
+linear struct Ticket { amount: u64 }
+linear gen fn child() -> Ticket {
+    yield Ticket { amount: 20 };
+    yield Ticket { amount: 22 };
 }
-linear gen fn parent() -> u64 {
+linear gen fn parent() -> Ticket {
     yield from child();
 }
 fn main() -> u64 {
     let mut total: u64 = 0;
-    for item in parent() {
-        total = wrapping_add(total, item);
+    for ticket in parent() {
+        let Ticket { amount } = ticket;
+        total = wrapping_add(total, amount);
     }
     total
 }

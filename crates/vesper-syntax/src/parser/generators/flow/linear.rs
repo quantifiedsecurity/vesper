@@ -24,7 +24,6 @@ impl Frame {
         slots: &[Slot],
         live: &[Vec<usize>],
         entry: BlockId,
-        effects: &Effects,
         span: &Span,
     ) -> Self {
         let Type::Named(outer_name, args) = &outer else {
@@ -71,7 +70,7 @@ impl Frame {
             &live[entry],
             span,
         );
-        let exhaust = exhaust(&outer, &state, effects.clone(), span);
+        let exhaust = exhaust(&outer, &state, span);
         Self {
             adt,
             initial,
@@ -259,7 +258,7 @@ fn outer_value(outer: &Type, state: Expr, span: &Span) -> Expr {
     )
 }
 
-fn exhaust(outer: &Type, state: &Type, effects: Effects, span: &Span) -> Function {
+fn exhaust(outer: &Type, state: &Type, span: &Span) -> Function {
     let saved = Statement::Let {
         pat: pattern(
             PatternKind::Constructor {
@@ -276,22 +275,16 @@ fn exhaust(outer: &Type, state: &Type, effects: Effects, span: &Span) -> Functio
         value: name(RECEIVER, span),
         mutable: false,
     };
-    // A successful step exchanges the idle variant. The other arm still
-    // consumes a supplied continuation through the ordinary drain path.
-    let active = outer_value(outer, name(SAVED_STATE, span), span);
+    // This private method is only called after an exchange of the idle
+    // variant or after next returns None. An active continuation violates
+    // that invariant and takes the backend's unmatched-variant trap.
     let finish = expr(
         ExprKind::Match {
             value: Box::new(name(SAVED_STATE, span)),
-            arms: vec![
-                (
-                    variant_pattern(state, &done_name(state), vec![], span),
-                    expr(ExprKind::Tuple(vec![]), span),
-                ),
-                (
-                    pattern(PatternKind::Bind(SAVED_STATE.into()), span),
-                    receiver_call(active, Pass::Sink, "drain", span),
-                ),
-            ],
+            arms: vec![(
+                variant_pattern(state, &done_name(state), vec![], span),
+                expr(ExprKind::Tuple(vec![]), span),
+            )],
         },
         span,
     );
@@ -302,5 +295,11 @@ fn exhaust(outer: &Type, state: &Type, effects: Effects, span: &Span) -> Functio
         },
         span,
     );
-    consuming_method(GENERATOR_EXHAUST_METHOD, outer.clone(), effects, body, span)
+    consuming_method(
+        GENERATOR_EXHAUST_METHOD,
+        outer.clone(),
+        Effects::default(),
+        body,
+        span,
+    )
 }
