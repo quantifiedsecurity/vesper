@@ -2116,12 +2116,29 @@ pub fn analyze_header(
         let mut is_const = false;
         let mut types = vec![];
         for s in specifiers {
-            match &s.node {
-                DeclarationSpecifier::StorageClass(c) => storage = Some(c.node.clone()),
-                DeclarationSpecifier::TypeSpecifier(t) => types.push(&t.node),
-                DeclarationSpecifier::TypeQualifier(q) => {
-                    is_const |= q.node == TypeQualifier::Const
-                }
+            let is_storage = matches!(&s.node, DeclarationSpecifier::StorageClass(_));
+            let is_type_spec = matches!(&s.node, DeclarationSpecifier::TypeSpecifier(_));
+            let is_const_qual = matches!(
+                &s.node,
+                DeclarationSpecifier::TypeQualifier(q) if q.node == TypeQualifier::Const
+            );
+            #[cfg(feature = "vesper-port")]
+            let spec_kind =
+                crate::binding::migrate_c_decl_spec_kind(is_storage, is_type_spec, is_const_qual);
+            #[cfg(not(feature = "vesper-port"))]
+            let spec_kind = if is_storage {
+                1u8
+            } else if is_type_spec {
+                2
+            } else if is_const_qual {
+                3
+            } else {
+                0
+            };
+            match (spec_kind, &s.node) {
+                (1, DeclarationSpecifier::StorageClass(c)) => storage = Some(c.node.clone()),
+                (2, DeclarationSpecifier::TypeSpecifier(t)) => types.push(&t.node),
+                (3, _) => is_const = true,
                 _ => {}
             }
         }
