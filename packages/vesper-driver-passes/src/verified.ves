@@ -13,7 +13,10 @@ use @vesper/driver-front::{
     error, error_word, io_error_text, is_failure, pass_failed, print, stdout_stream,
     step_verified_input, step_windows_link, step_with, text, value
 };
-use super::{link_with, unpack, windows_link_request};
+use super::{
+    DEFAULT_LINKER, has_lib_env, link_failed, link_with, unpack, windows_link_explicit,
+    windows_link_request
+};
 use self::emit::{word_at};
 
 // Whether `text` starts with `prefix`.
@@ -319,7 +322,7 @@ fn remove_quietly(in path: Slice[u8]) eff [Ffi[StdFs]] {
 pub fn verified_build(
     inout s: HostSession,
     in o: Options
-) -> i64 eff [Ffi[StdFs], Ffi[StdProcess], Ffi[HybridDriver]] {
+) -> i64 eff [Ffi[StdFs], Ffi[StdProcess], Ffi[StdEnv], Ffi[HybridDriver]] {
     let mut target_error: ChunkSeq[u8] = ChunkSeq::new[u8]();
     let target = verified_target(in o, inout target_error);
     let target_arch = wrapping_u8(target / VERIFIED_ARCH_STRIDE);
@@ -434,12 +437,26 @@ pub fn verified_build(
             return path_failed(in object.as_slice(), failed);
         }
         // As for the Cranelift path, the default `cc` means "find the
-        // MSVC linker".
-        let request = windows_link_request(in object.as_slice(), in path.as_slice(), in o);
-        let q = step_with(inout s, step_windows_link(), in request.as_slice());
-        remove_quietly(in object.as_slice());
-        if is_failure(q) {
-            return pass_failed(in s, q);
+        // MSVC linker". When `--linker` is explicit and `LIB` is set,
+        // run the linker directly in Vesper.
+        if !is(in o, slot_linker(), in DEFAULT_LINKER) && has_lib_env() {
+            let linker = value(in o, slot_linker());
+            let linked = windows_link_explicit(
+                in linker.as_slice(),
+                in object.as_slice(),
+                in path.as_slice()
+            );
+            remove_quietly(in object.as_slice());
+            if linked != 0 {
+                return link_failed(in linker.as_slice(), linked);
+            }
+        } else {
+            let request = windows_link_request(in object.as_slice(), in path.as_slice(), in o);
+            let q = step_with(inout s, step_windows_link(), in request.as_slice());
+            remove_quietly(in object.as_slice());
+            if is_failure(q) {
+                return pass_failed(in s, q);
+            }
         }
     }
     let line = fmt{
