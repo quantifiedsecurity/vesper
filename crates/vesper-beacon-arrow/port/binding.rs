@@ -16,6 +16,7 @@ unsafe extern "C" {
     fn vesper_beacon_arrow_otap_attr_shape_check(depth: i64, nodes: i64, max_depth: i64, max_nodes: i64) -> i64;
     fn vesper_beacon_arrow_otap_be_u128(hi: i64, lo: i64, width: i64, out: *mut u64) -> i64;
     fn vesper_beacon_arrow_otap_cbor_scan(bytes: *mut u64, budget: i64, node_weight: i64, max_depth: i64) -> i64;
+    fn vesper_beacon_arrow_otap_charge_budget(budget: *mut u64, cost: i64) -> i64;
     fn vesper_beacon_arrow_otap_check_nonneg_time(t: i64) -> i64;
     fn vesper_beacon_arrow_otap_check_signed_i64(value: i64) -> i64;
     fn vesper_beacon_arrow_otap_checked_total(counts: *mut u64, start: i64, total: *mut u64) -> i64;
@@ -32,6 +33,7 @@ unsafe extern "C" {
     fn vesper_beacon_arrow_otap_ipc_compressed_buf_len(raw: *mut u64, budget: *mut u64, decoded_len: *mut u64, is_uncompressed: *mut u64) -> i64;
     fn vesper_beacon_arrow_otap_ipc_message_prefix(bytes: *mut u64, meta_len: *mut u64) -> i64;
     fn vesper_beacon_arrow_otap_parse_tracestate(raw: *mut u64, out: *mut u64, out_len: *mut u64) -> i64;
+    fn vesper_beacon_arrow_otap_payload_signal(payload_type: i64, is_main: *mut u64) -> i64;
     fn vesper_beacon_arrow_otap_quasi_decode(values: *mut u64, same: *mut u64, max_id: i64, out: *mut u64) -> i64;
     fn vesper_beacon_arrow_otap_quasi_encode(parents: *mut u64, same: *mut u64, out: *mut u64) -> i64;
     fn vesper_beacon_arrow_otap_row_delta_decode(values: *mut u64, max_id: i64, out: *mut u64) -> i64;
@@ -94,6 +96,18 @@ pub fn otap_cbor_scan(bytes: &[u8], budget: u64, node_weight: u64, max_depth: u6
     // pointer is a live, writable buffer of the size the ABI requires, and
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_slice(bytes, |view_bytes| unsafe { vesper_beacon_arrow_otap_cbor_scan(view_bytes, budget as i64, node_weight as i64, max_depth as i64) });
+    raw as u64
+}
+
+/// Calls `otap_charge_budget` of the Vesper library `beacon_arrow` (`vesper_beacon_arrow_otap_charge_budget`).
+pub fn otap_charge_budget(budget: &mut u64, cost: u64) -> u64 {
+    let mut arg_budget = [0u64; <u64 as Abi>::WORDS];
+    Abi::put(&*budget, &mut arg_budget);
+    // SAFETY: `vesper_beacon_arrow_otap_charge_budget` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_beacon_arrow_otap_charge_budget(arg_budget.as_mut_ptr(), cost as i64) };
+    *budget = <u64 as Abi>::get(&arg_budget);
     raw as u64
 }
 
@@ -263,6 +277,18 @@ pub fn otap_parse_tracestate(raw: &[u8], out: &mut [u8], out_len: &mut u64) -> u
     let raw_ = vesper_port_abi::with_slice(raw, |view_raw| vesper_port_abi::with_slice_mut(out, |view_out| unsafe { vesper_beacon_arrow_otap_parse_tracestate(view_raw, view_out, arg_out_len.as_mut_ptr()) }));
     *out_len = <u64 as Abi>::get(&arg_out_len);
     raw_ as u64
+}
+
+/// Calls `otap_payload_signal` of the Vesper library `beacon_arrow` (`vesper_beacon_arrow_otap_payload_signal`).
+pub fn otap_payload_signal(payload_type: i64, is_main: &mut bool) -> u64 {
+    let mut arg_is_main = [0u64; <bool as Abi>::WORDS];
+    Abi::put(&*is_main, &mut arg_is_main);
+    // SAFETY: `vesper_beacon_arrow_otap_payload_signal` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_beacon_arrow_otap_payload_signal(payload_type as i64, arg_is_main.as_mut_ptr()) };
+    *is_main = <bool as Abi>::get(&arg_is_main);
+    raw as u64
 }
 
 /// Calls `otap_quasi_decode` of the Vesper library `beacon_arrow` (`vesper_beacon_arrow_otap_quasi_decode`).

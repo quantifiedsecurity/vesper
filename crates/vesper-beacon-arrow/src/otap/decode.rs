@@ -380,30 +380,20 @@ enum Signal {
     Metrics,
     Logs,
 }
+const SIGNAL_NONE: u64 = 0;
+const SIGNAL_TRACES: u64 = 1;
+const SIGNAL_METRICS: u64 = 2;
+const SIGNAL_LOGS: u64 = 3;
+
 fn signal_of(ty: ArrowPayloadType) -> Option<(Signal, bool)> {
-    use ArrowPayloadType as T;
-    Some(match ty {
-        T::Spans => (Signal::Traces, true),
-        T::SpanAttrs | T::SpanEvents | T::SpanLinks | T::SpanEventAttrs | T::SpanLinkAttrs => {
-            (Signal::Traces, false)
-        }
-        T::UnivariateMetrics => (Signal::Metrics, true),
-        T::NumberDataPoints
-        | T::NumberDpAttrs
-        | T::NumberDpExemplars
-        | T::NumberDpExemplarAttrs
-        | T::HistogramDataPoints
-        | T::HistogramDpAttrs
-        | T::HistogramDpExemplars
-        | T::HistogramDpExemplarAttrs
-        | T::ExpHistogramDataPoints
-        | T::ExpHistogramDpAttrs
-        | T::ExpHistogramDpExemplars
-        | T::ExpHistogramDpExemplarAttrs => (Signal::Metrics, false),
-        T::Logs => (Signal::Logs, true),
-        T::LogAttrs => (Signal::Logs, false),
-        _ => return None,
-    })
+    let mut is_main = false;
+    match crate::binding::otap_payload_signal(i64::from(ty as i32), &mut is_main) {
+        SIGNAL_NONE => None,
+        SIGNAL_TRACES => Some((Signal::Traces, is_main)),
+        SIGNAL_METRICS => Some((Signal::Metrics, is_main)),
+        SIGNAL_LOGS => Some((Signal::Logs, is_main)),
+        _ => unreachable!("unexpected payload signal code"),
+    }
 }
 
 impl OtapDecoder {
@@ -712,11 +702,11 @@ fn fixed(c: Option<C<'_>>, n: usize, width: usize) -> Result<Vec<Option<Vec<u8>>
     }
 }
 fn take_str(budget: &Cell<usize>, s: &str) -> Result<String, DecodeError> {
-    let left = budget
-        .get()
-        .checked_sub(s.len())
-        .ok_or(DecodeError::DecodedTooLarge)?;
-    budget.set(left);
+    let mut left = budget.get() as u64;
+    if crate::binding::otap_charge_budget(&mut left, s.len() as u64) != DOMAIN_OK {
+        return Err(DecodeError::DecodedTooLarge);
+    }
+    budget.set(left as usize);
     Ok(s.to_owned())
 }
 /// Strings from plain `Utf8` or `Dictionary<u8|u16|u32, Utf8>` columns,

@@ -55,12 +55,15 @@ pub(crate) fn encode(value: &AttributeValue) -> Vec<u8> {
     out
 }
 
+const DOMAIN_OK: u64 = 0;
+
 fn charge(budget: &Cell<usize>, bytes: usize) -> Result<(), DecodeError> {
-    let left = budget
-        .get()
-        .checked_sub(bytes.saturating_add(NODE_WEIGHT))
-        .ok_or(DecodeError::DecodedTooLarge)?;
-    budget.set(left);
+    let mut left = budget.get() as u64;
+    let cost = bytes.saturating_add(NODE_WEIGHT) as u64;
+    if crate::binding::otap_charge_budget(&mut left, cost) != DOMAIN_OK {
+        return Err(DecodeError::DecodedTooLarge);
+    }
+    budget.set(left as usize);
     Ok(())
 }
 
