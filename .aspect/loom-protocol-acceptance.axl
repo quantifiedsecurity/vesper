@@ -1,0 +1,151 @@
+"""Compile the protocol guests in Stage 2 and run them through Loom."""
+
+load("./lib/bazel_exec.axl", "VESPER", "executable")
+load("./lib/process.axl", "capture", "check", "command", "root_path", "scratch_dir")
+load("./lib/stage2_seed.axl", "SEED", "fetch_seed")
+
+LOOM_RUNNER = "//crates/vesper-loom-build:bin/vesper-loom-build"
+
+_WASMTIME = "@wasmtime//:wasmtime"
+_FIXTURE = "/tests/fixtures/loom-protocol-codegen"
+_SANDBOX_WIT = "/crates/vesper-loom-sandbox/wit/sandbox.wit"
+_GUEST_MOUNT = "/in/schema"
+_SOURCE = "mod.ves"
+_MAP = "mod.ves.map"
+_GUEST_REJECTION = "GuestFailed"
+_FUEL = 50000000
+_MAX_OUTPUT_BYTES = 65536
+
+_CASES = [
+    struct(
+        package = "protobuf",
+        module = "rpc",
+        entry = "compile-proto",
+        filename = "ledger.proto",
+        args = ["explicit-presence/1", "types,chorus-client"],
+        bad_filename = "api.json",
+        bad_args = ["explicit-presence/1", "types,chorus-client"],
+        declaration = "pub linear struct Grpctest_prpc_pDemo_pChatReply",
+        requires_map = False,
+    ),
+    struct(
+        package = "openapi",
+        module = "rest",
+        entry = "compile-oas31",
+        filename = "api.json",
+        args = ["#/paths/~1items/post", "Store"],
+        bad_filename = "api.json",
+        bad_args = ["#/paths/~1items/get", "Store"],
+        declaration = "pub linear struct OpenApiStoreResponder",
+        requires_map = True,
+    ),
+    struct(
+        package = "asyncapi",
+        module = "events",
+        entry = "compile-asyncapi30",
+        filename = "events.json",
+        args = ["#/operations/subscribe", "Event"],
+        bad_filename = "events.json",
+        bad_args = ["#/operations/missing", "Event"],
+        declaration = "pub linear struct DeliveryEventLease",
+        requires_map = True,
+    ),
+]
+
+def _require(ctx: TaskContext, condition: bool, message: str):
+    if not condition:
+        ctx.std.process.exit(1, message)
+
+def _tool(ctx: TaskContext, root: str, variable: str, target: str) -> str:
+    override = ctx.std.env.var(variable)
+    return root_path(root, override) if override else executable(ctx, root, target)
+
+def _arguments(scratch: str, request: str, destination: str) -> list[str]:
+    return ["run", "--cache", scratch + "/cache", "--request", request, "--out", destination]
+
+def _request(ctx: TaskContext, root: str, path: str, wasm: str, entry: str, filename: str, args: list[str]):
+    ctx.std.fs.write(path, json.encode({
+        "version": 1,
+        "component": wasm,
+        "entry": entry,
+        "args": [_GUEST_MOUNT + "/" + filename] + args,
+        "inputs": [{"guest_path": _GUEST_MOUNT, "host_path": root + _FIXTURE + "/schemas"}],
+        "limits": {"fuel": _FUEL, "max_output_bytes": _MAX_OUTPUT_BYTES},
+        "network": "denied",
+    }))
+
+def _case(ctx: TaskContext, root: str, scratch: str, runner: str, wasmtime: str, seed: str, case):
+    work = scratch + "/" + case.package
+    wasm = work + "/guest.wasm"
+    package = root + "/packages/vesper-schema-" + case.package
+    ctx.std.fs.create_dir_all(work)
+    check(ctx, wasmtime, [
+        "run",
+        "--dir", root,
+        "--dir", scratch,
+        "--env", "VESPER_STAGE2_SANDBOX_WIT=" + root + _SANDBOX_WIT,
+        seed, package, wasm, "loom_step",
+    ], root)
+    diagnostics = ctx.std.fs.try_read_to_string(wasm + ".err.txt")
+    _require(ctx, ctx.std.fs.exists(wasm) and not diagnostics, case.package + ": Stage 2 did not emit the guest\n" + (diagnostics or ""))
+
+    request = work + "/request.json"
+    cold = work + "/cold"
+    warm = work + "/warm"
+    _request(ctx, root, request, wasm, case.entry, case.filename, case.args)
+    first = json.decode(capture(ctx, runner, _arguments(scratch, request, cold), root))
+    second = json.decode(capture(ctx, runner, _arguments(scratch, request, warm), root))
+    _require(ctx, first["executed"] and not second["executed"], case.package + ": expected a cold run and then warm replay")
+    _require(ctx, first["output_tree"] == second["output_tree"], case.package + ": warm replay output tree differs")
+    source = ctx.std.fs.read_to_string(cold + "/" + _SOURCE)
+    _require(ctx, case.declaration in source, case.package + ": expected generated protocol declaration")
+    check(ctx, "cmp", [cold + "/" + _SOURCE, warm + "/" + _SOURCE], root)
+    has_map = ctx.std.fs.exists(cold + "/" + _MAP)
+    _require(ctx, has_map or not case.requires_map, case.package + ": missing source map")
+    if has_map:
+        check(ctx, "cmp", [cold + "/" + _MAP, warm + "/" + _MAP], root)
+
+    bad = work + "/rejected"
+    _request(ctx, root, request, wasm, case.entry, case.bad_filename, case.bad_args)
+    status = command(ctx, runner, _arguments(scratch, request, bad), root).stdout("piped").stderr("piped").spawn().wait_with_output()
+    _require(ctx, not status.status.success and _GUEST_REJECTION in status.stderr, case.package + ": expected guest rejection\n" + status.stderr)
+    for name in [_SOURCE, _MAP]:
+        _require(ctx, not ctx.std.fs.exists(bad + "/" + name), case.package + ": rejected request published " + name)
+    ctx.std.fs.copy(cold + "/" + _SOURCE, scratch + "/consumer/src/gen/" + case.module + ".ves")
+    ctx.std.io.stdout.write(case.package + " guest passed cold, warm, and rejection checks\n")
+
+def _acceptance(ctx: TaskContext) -> int:
+    root = ctx.std.env.aspect_root_dir()
+    override = ctx.std.env.var("VESPER_LOOM_ACCEPTANCE_SEED")
+    if not override:
+        fetch_seed(ctx, root)
+    seed = root_path(root, override or SEED)
+    wasmtime = _tool(ctx, root, "WASMTIME_BIN", _WASMTIME)
+    runner = _tool(ctx, root, "VESPER_LOOM_ACCEPTANCE_RUNNER", LOOM_RUNNER)
+    compiler = _tool(ctx, root, "VESPER_LOOM_ACCEPTANCE_COMPILER", VESPER)
+    scratch = scratch_dir(ctx, "vesper-loom-protocols-")
+    consumer = scratch + "/consumer"
+    ctx.std.fs.create_dir_all(consumer + "/src/gen")
+    for case in _CASES:
+        _case(ctx, root, scratch, runner, wasmtime, seed, case)
+    ctx.std.fs.copy(root + _FIXTURE + "/consumer.ves", consumer + "/src/lib.ves")
+    manifest = """[package]
+name = "@verify/loom-protocols"
+version = "0.1.0"
+edition = "2026"
+capability_ceiling = []
+
+[dependencies]
+"@vesper-codegen/core" = { version = "^0.1", path = %s }
+"@vesper-codegen/schema-json" = { version = "^0.1", path = %s }
+""" % (json.encode(root + "/packages/vesper-schema-codegen"), json.encode(root + "/packages/vesper-schema-json"))
+    ctx.std.fs.write(consumer + "/Loom.toml", manifest)
+    check(ctx, compiler, ["check", consumer], root)
+    return 0
+
+test_loom_protocol_codegen = task(
+    kind = "test-loom-protocol-codegen",
+    group = ["acceptance"],
+    summary = "Run Stage 2 protocol generators through Loom and check the mixed output",
+    implementation = _acceptance,
+)
