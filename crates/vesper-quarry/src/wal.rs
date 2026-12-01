@@ -19,9 +19,9 @@
 //! log ends at the first torn, mismatching or out-of-sequence frame.
 use crate::device::{Device, FileId};
 use crate::durable::{DbError, DbErrorKind};
-use crate::page::{CRC_TABLES, PAGE_SIZE};
 #[cfg(test)]
 use crate::page::{crc32c, crc32c_update};
+use crate::page::{CRC_TABLES, PAGE_SIZE};
 use std::mem::size_of;
 #[cfg(test)]
 use std::ops::Range;
@@ -236,18 +236,7 @@ impl LogRecord {
             DECODE_TOO_LONG => return Err(corrupt("log byte string too long")),
             _ => return Err(corrupt("truncated log record")),
         }
-        let [
-            tag,
-            txn,
-            prev,
-            page,
-            undo_next,
-            slot,
-            b1_off,
-            b1_len,
-            b2_off,
-            b2_len,
-        ] = meta;
+        let [tag, txn, prev, page, undo_next, slot, b1_off, b1_len, b2_off, b2_len] = meta;
         let b1 = payload[b1_off as usize..(b1_off + b1_len) as usize].to_vec();
         match tag {
             TAG_PAGE_IMAGE => Ok(Self::PageImage { page, bytes: b1 }),
@@ -514,6 +503,31 @@ impl Wal {
     }
     /// Buffers one record and returns its LSN. Space is checked by callers.
     pub fn append(&mut self, record: &LogRecord) -> Result<u64, DbError> {
+        const APPEND_OK: u64 = 0;
+        const APPEND_LIMIT: u64 = 1;
+        let payload = record.encode();
+        let lsn = self.next_lsn;
+        let mut header = [0u8; FRAME_HEADER];
+        match crate::port::binding::wal_prepare_append(
+            self.seq,
+            lsn,
+            &payload,
+            &CRC_TABLES,
+            &mut header,
+        ) {
+            APPEND_OK => {
+                self.buffer.extend_from_slice(&header);
+                self.buffer.extend_from_slice(&payload);
+                self.next_lsn = lsn + 1;
+                Ok(lsn)
+            }
+            APPEND_LIMIT => Err(DbError::new(DbErrorKind::Limit, "log record too large")),
+            _ => Err(DbError::new(DbErrorKind::Overflow, "LSN exhausted")),
+        }
+    }
+
+    #[cfg(test)]
+    fn append_reference(&mut self, record: &LogRecord) -> Result<u64, DbError> {
         let payload = record.encode();
         if payload.len() > MAX_PAYLOAD {
             return Err(DbError::new(DbErrorKind::Limit, "log record too large"));
@@ -925,6 +939,85 @@ mod tests {
         ratios.sort_by(|a, b| a.partial_cmp(b).unwrap());
         println!(
             "wal::reserve port/rust median {:.3}x [{:.3}, {:.3}]",
+            ratios[EPOCHS / 2],
+            ratios[0],
+            ratios[EPOCHS - 1]
+        );
+    }
+
+    #[test]
+    fn vesper_append_matches_reference() {
+        let mut a = Wal::at(3, 1, 1, HEADER_BYTES, 1_000_000);
+        let mut b = Wal::at(3, 1, 1, HEADER_BYTES, 1_000_000);
+        for rec in [
+            LogRecord::Commit { txn: 1, prev: 0 },
+            LogRecord::Insert {
+                txn: 1,
+                prev: 1,
+                page: 7,
+                slot: 0,
+                after: vec![1; 32],
+            },
+            LogRecord::Update {
+                txn: 2,
+                prev: 0,
+                page: 8,
+                slot: 1,
+                before: vec![0; MAX_PAYLOAD],
+                after: vec![1; 16],
+            },
+        ] {
+            assert_eq!(
+                a.append(&rec).map_err(|e| e.kind),
+                b.append_reference(&rec).map_err(|e| e.kind)
+            );
+            assert_eq!(a.buffer, b.buffer);
+            assert_eq!(a.next_lsn(), b.next_lsn());
+        }
+        let mut ao = Wal::at(1, 1, u64::MAX, HEADER_BYTES, 1_000_000);
+        let mut bo = Wal::at(1, 1, u64::MAX, HEADER_BYTES, 1_000_000);
+        let rec = LogRecord::Commit { txn: 9, prev: 0 };
+        assert_eq!(
+            ao.append(&rec).map_err(|e| e.kind),
+            bo.append_reference(&rec).map_err(|e| e.kind)
+        );
+    }
+
+    #[test]
+    #[ignore = "ABBA benchmark"]
+    fn abba_append() {
+        const ITERS: usize = 2000;
+        const EPOCHS: usize = 15;
+        let rec = LogRecord::Insert {
+            txn: 1,
+            prev: 0,
+            page: 7,
+            slot: 0,
+            after: vec![1; 64],
+        };
+        let time = |f: &dyn Fn()| {
+            let t = std::time::Instant::now();
+            for _ in 0..ITERS {
+                f();
+            }
+            t.elapsed().as_secs_f64()
+        };
+        let port = || {
+            let mut w = Wal::at(1, 1, 1, HEADER_BYTES, 1_000_000);
+            let _ = std::hint::black_box(w.append(std::hint::black_box(&rec)));
+        };
+        let rust = || {
+            let mut w = Wal::at(1, 1, 1, HEADER_BYTES, 1_000_000);
+            let _ = std::hint::black_box(w.append_reference(std::hint::black_box(&rec)));
+        };
+        let mut ratios = Vec::new();
+        for _ in 0..EPOCHS {
+            let (a1, b1, b2, a2) = (time(&port), time(&rust), time(&rust), time(&port));
+            ratios.push((a1 + a2) / (b1 + b2));
+        }
+        ratios.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        println!(
+            "wal::append port/rust median {:.3}x [{:.3}, {:.3}]",
             ratios[EPOCHS / 2],
             ratios[0],
             ratios[EPOCHS - 1]

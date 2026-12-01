@@ -821,6 +821,7 @@ unsafe extern "C" {
     fn vesper_quarry_wal_encode(tag: i64, txn: i64, prev: i64, page: i64, undo_next: i64, slot: i64, b1: *mut u64, b2: *mut u64, out: *mut u64) -> i64;
     fn vesper_quarry_wal_encode_header(seq: i64, base_lsn: i64, table: *mut u64, out: *mut u64) -> i64;
     fn vesper_quarry_wal_frame_header(seq: i64, lsn: i64, payload: *mut u64, table: *mut u64, out: *mut u64) -> i64;
+    fn vesper_quarry_wal_prepare_append(seq: i64, next_lsn: i64, payload: *mut u64, table: *mut u64, hdr: *mut u64) -> i64;
     fn vesper_quarry_wal_scan_frames(file: *mut u64, start: i64, seq: i64, expected: i64, table: *mut u64, out: *mut u64) -> i64;
 }
 
@@ -1391,6 +1392,15 @@ pub fn wal_frame_header(seq: u64, lsn: u64, payload: &[u8], table: &[u32], out: 
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_slice(payload, |view_payload| vesper_port_abi::with_slice(table, |view_table| vesper_port_abi::with_slice_mut(out, |view_out| unsafe { vesper_quarry_wal_frame_header(seq as i64, lsn as i64, view_payload, view_table, view_out) })));
     { let _ = raw; }
+}
+
+/// Calls `wal_prepare_append` of the Vesper library `quarry` (`vesper_quarry_wal_prepare_append`).
+pub fn wal_prepare_append(seq: u64, next_lsn: u64, payload: &[u8], table: &[u32], hdr: &mut [u8]) -> u64 {
+    // SAFETY: `vesper_quarry_wal_prepare_append` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(payload, |view_payload| vesper_port_abi::with_slice(table, |view_table| vesper_port_abi::with_slice_mut(hdr, |view_hdr| unsafe { vesper_quarry_wal_prepare_append(seq as i64, next_lsn as i64, view_payload, view_table, view_hdr) })));
+    raw as u64
 }
 
 /// Calls `wal_scan_frames` of the Vesper library `quarry` (`vesper_quarry_wal_scan_frames`).
