@@ -6165,6 +6165,59 @@ fn vesper_literal_match_arms_match() {
     });
 }
 
+/// A `match` on text with string literal arms in the body hook: each arm
+/// compares the scrutinee's bytes with the literal (`pattern_condition`).
+const STRING_ARMS: &str = "
+fn table_kind(in name: String) -> i64 {
+    match name {
+        \"anvil_test_table\" => 1,
+        \"\" => 2,
+        \"x\" => 3,
+        _ => 0,
+    }
+}
+fn is_table(in name: String) -> bool {
+    match name {
+        \"a_table\" => true,
+        \"b_table\" => true,
+        _ => false,
+    }
+}
+fn main() -> i64 {
+    let a = table_kind(\"anvil_test_table\");
+    let b = table_kind(\"\") ^ table_kind(\"x\") ^ table_kind(\"anvil_test\");
+    let c = if is_table(\"b_table\") { 5 } else { 0 };
+    a ^ b ^ c
+}
+";
+
+/// Functions of `STRING_ARMS` emitted from Vesper (4 without the string arm).
+const STRING_ARMS_MIN_EMITTED: u64 = 12;
+
+#[test]
+fn vesper_string_match_arms_match() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(STRING_ARMS);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        let before = EMITTED.load(Ordering::Relaxed);
+        let total = both("string_arms", &checked.world, true);
+        let emitted = EMITTED.load(Ordering::Relaxed) - before;
+        eprintln!(
+            "string_arms: {}; {emitted} functions emitted from Vesper",
+            total.summary()
+        );
+        let ran = if cross() { 0 } else { 2 };
+        assert_eq!((total.worlds, total.ran), (2, ran), "{}", total.summary());
+        assert!(
+            emitted >= STRING_ARMS_MIN_EMITTED,
+            "only {emitted} string-arm functions came from Vesper"
+        );
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
+
 /// `ChunkSeq::with_capacity` in the body hook (#2653): a fresh sequence
 /// from the sequence runtime (`seq_make`), of word and byte elements,
 /// pushed to and dropped, or returned.

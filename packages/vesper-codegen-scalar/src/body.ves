@@ -709,6 +709,9 @@ const MATCH_FIELDS: u64 = 16;
 // (`seq_fused_exhaustive`), and the match then has no trap.
 const MATCH_FUSED: u64 = 6;
 const MATCH_JUMP: u64 = 7;
+// An arm on a text literal (`pattern_condition`'s `Literal::String`): the
+// target, then the literal's byte count and packed words (`SEQ_LITERAL`).
+const MATCH_STR: u64 = 8;
 const FUSED_SOME: u64 = 0;
 const FUSED_NONE: u64 = 1;
 const FUSED_ANY: u64 = 2;
@@ -4251,7 +4254,10 @@ impl Gen {
                 // Rust `bind_ir` (#2830).
                 let lkind = self.program.op(add(inc(i.a), PAT_LIT_KIND_OFFSET));
                 let vlane = self.body_lane(n32(u64_at(in h.vty, u64_at(in ops, 0))));
-                if lkind == Lit::String || vlane == 0 || vlane > LANE_I128 {
+                let scrutinee = n32(u64_at(in h.vty, u64_at(in ops, 0)));
+                let sty = default_type(inout self.ctx.types, scrutinee);
+                let text = lkind == Lit::String && vlane == LANE_PRODUCT && self.is_text(sty);
+                if !text && (lkind == Lit::String || vlane == 0 || vlane > LANE_I128) {
                     return false;
                 }
                 extra.push(NO_LOCAL);
@@ -6129,6 +6135,8 @@ impl Gen {
             if vlane == 0 {
                 return false;
             }
+            let vdefault = default_type(inout self.ctx.types, vty);
+            let vtext = self.is_text(vdefault);
             let narms = self.program.op(inc(ta));
             let mut arms_words: ChunkSeq[u64] = ChunkSeq::new[u64]();
             let mut p = add(ta, 2);
@@ -6182,6 +6190,12 @@ impl Gen {
                     } else if lkind == Lit::Float && vlane == LANE_F64 {
                         akind = MATCH_F64;
                         payload = lo;
+                    } else if lkind == Lit::String
+                        && vlane == LANE_PRODUCT
+                        && vtext
+                        && self.body_words(in h, v) == 0
+                    {
+                        akind = MATCH_STR;
                     } else {
                         return false;
                     }
@@ -6197,6 +6211,14 @@ impl Gen {
                         arms_words.push(hi);
                     }
                     arms_words.push(target);
+                    if akind == MATCH_STR {
+                        // The literal's count and words, without `SEQ_LITERAL`'s form.
+                        let mut lit: ChunkSeq[u64] = ChunkSeq::new[u64]();
+                        self.body_literal(SEQ_LITERAL, n32(lo), inout lit);
+                        for k in 1..lit.len() {
+                            arms_words.push(u64_at(in lit, k));
+                        }
+                    }
                     continue;
                 } else {
                     return false;
