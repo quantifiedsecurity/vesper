@@ -1,12 +1,12 @@
 use self::proto_lexer::{ProtoToken, ProtoTokenKind, tokenize};
-use self::proto_message::{parse_message, read_header, normalize_package_span};
+use self::proto_message::{Field, parse_rpc_message, read_header, normalize_package_span};
 use self::proto_bytes::{ByteRange, write_field};
 use self::proto_scalar_codec::{ScalarKind, append_scalar_field};
 use self::proto_descriptor_graph::{
     SET_FILE, FILE_PACKAGE, FILE_MESSAGE, FILE_SERVICE, SERVICE_NAME, SERVICE_METHOD, METHOD_NAME,
     METHOD_INPUT, METHOD_OUTPUT, METHOD_CLIENT_STREAMING, METHOD_SERVER_STREAMING, MESSAGE_NAME,
-    MESSAGE_FIELD, FIELD_NAME, FIELD_NUMBER, FIELD_LABEL, FIELD_TYPE, DescriptorLabel,
-    DescriptorTypeCode
+    MESSAGE_FIELD, FIELD_NAME, FIELD_NUMBER, FIELD_LABEL, FIELD_TYPE, FIELD_TYPE_NAME,
+    DescriptorLabel, DescriptorTypeCode
 };
 
 const MESSAGE: Str = "message";
@@ -107,11 +107,50 @@ fn scalar_type(in name: Slice[u8]) -> Option[u64] {
     }
 }
 
+fn append_name_prefix(inout name: ChunkSeq[u8], in package: Slice[u8], absolute: bool) {
+    name.extend(in DOT.as_bytes());
+    if !absolute && package.len() != 0 {
+        name.extend(in package);
+        name.extend(in DOT.as_bytes());
+    }
+}
+
+fn append_field_type(
+    inout record: ChunkSeq[u8],
+    in source: Slice[u8],
+    in package: Slice[u8],
+    field: Field,
+    limit: u64
+) -> bool {
+    if let Option::Some(kind) = scalar_type(in source[field.type_start..field.type_end]) {
+        return append_number(inout record, FIELD_TYPE, kind, limit);
+    }
+    // Named repeated fields require typed sequence lowering.
+    if field.repeated {
+        return false;
+    }
+    let spelling = match normalize_package_span(in source, field.type_start, field.type_end) {
+        Option::Some(value) if value.len() != 0 => value,
+        _ => return false,
+    };
+    if !append_number(inout record, FIELD_TYPE, DescriptorTypeCode::Message, limit) {
+        return false;
+    }
+    if spelling[0..1].eq(in DOT.as_bytes()) {
+        return append_field(inout record, FIELD_TYPE_NAME, in spelling.as_slice(), limit);
+    }
+    let mut name = ChunkSeq::new[u8]();
+    append_name_prefix(inout name, in package, false);
+    name.extend(in spelling.as_slice());
+    append_field(inout record, FIELD_TYPE_NAME, in name.as_slice(), limit)
+}
+
 fn message(
     in source: Slice[u8],
     in tokens: ChunkSeq[ProtoToken],
     inout pos: u64,
     header_end: u64,
+    in package: Slice[u8],
     inout fields_left: u64,
     limit: u64
 ) -> Option[ChunkSeq[u8]] {
@@ -136,7 +175,7 @@ fn message(
     declaration.extend(in source[0..header_end]);
     declaration.extend(in source[opening.start..closing.end]);
     let bytes = declaration.as_slice();
-    let parsed = parse_message(in bytes)?;
+    let parsed = parse_rpc_message(in bytes)?;
     if parsed.fields.len() > fields_left {
         return Option::None;
     }
@@ -152,7 +191,6 @@ fn message(
     }
     for field in parsed.fields.as_slice() {
         let mut record = ChunkSeq::new[u8]();
-        let kind = scalar_type(in bytes[field.type_start..field.type_end])?;
         let label = if field.repeated {
             DescriptorLabel::Repeated
         } else {
@@ -166,7 +204,7 @@ fn message(
         )
             || !append_number(inout record, FIELD_NUMBER, field.number, limit)
             || !append_number(inout record, FIELD_LABEL, label, limit)
-            || !append_number(inout record, FIELD_TYPE, kind, limit)
+            || !append_field_type(inout record, in bytes, in package, field, limit)
             || !append_field(inout output, MESSAGE_FIELD, in record.as_slice(), limit)
         {
             return Option::None;
@@ -194,11 +232,7 @@ fn rpc_type(
     let streaming = take(in source, in tokens, inout pos, in STREAM);
     let absolute = take(in source, in tokens, inout pos, in DOT);
     let mut name = ChunkSeq::new[u8]();
-    name.extend(in DOT.as_bytes());
-    if !absolute && package.len() != 0 {
-        name.extend(in package);
-        name.extend(in DOT.as_bytes());
-    }
+    append_name_prefix(inout name, in package, absolute);
     let part = identifier(in tokens, inout pos)?;
     name.extend(in source[part.start..part.end]);
     if absolute {
@@ -261,7 +295,7 @@ fn service(
     Option::Some(output)
 }
 
-// Lower a closed, single-file service and its flat message declarations to the
+// Lower a service and its top-level message declarations to the
 // same validated descriptor compilation path used for binary input.
 pub fn rpc_source_descriptors(
     in source: Slice[u8],
@@ -304,7 +338,15 @@ pub fn rpc_source_with_origins(
         let (kind, contents) = if token_is(in source, in tokens, pos, in MESSAGE) {
             (
                 FILE_MESSAGE,
-                message(in source, in tokens, inout pos, first.start, inout fields_left, limit)?
+                message(
+                    in source,
+                    in tokens,
+                    inout pos,
+                    first.start,
+                    in package.as_slice(),
+                    inout fields_left,
+                    limit
+                )?
             )
         } else if token_is(in source, in tokens, pos, in SERVICE) {
             (

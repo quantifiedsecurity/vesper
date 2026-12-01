@@ -1,4 +1,5 @@
 use self::proto_lexer::{tokenize, ProtoToken, ProtoTokenKind};
+use self::proto_bytes::{ByteRange};
 use self::{PROTO_MAX_FIELD_NUMBER};
 use self::proto_numbers::{parse_field_number, parse_unsigned};
 
@@ -10,11 +11,10 @@ const MESSAGE_NAME_OFFSET: u64 = 1;
 const MESSAGE_OPEN_OFFSET: u64 = 2;
 const MESSAGE_BODY_OFFSET: u64 = 3;
 const MIN_MESSAGE_TOKENS: u64 = 4;
-const FIELD_NAME_OFFSET: u64 = 1;
-const FIELD_EQUALS_OFFSET: u64 = 2;
-const FIELD_NUMBER_OFFSET: u64 = 3;
-const FIELD_SEMICOLON_OFFSET: u64 = 4;
-const FIELD_TOKEN_COUNT: u64 = 5;
+const FIELD_EQUALS_OFFSET: u64 = 1;
+const FIELD_NUMBER_OFFSET: u64 = 2;
+const FIELD_SEMICOLON_OFFSET: u64 = 3;
+const FIELD_TAIL_TOKEN_COUNT: u64 = 4;
 const STRING_DELIMITER_BYTES: u64 = 2;
 
 // A narrow message syntax reader. Unrecognized declarations are rejected, not
@@ -359,6 +359,51 @@ pub fn read_header(in source: Slice[u8], in tokens: ChunkSeq[ProtoToken]) -> Opt
 // missing token, duplicate name or number, unsupported construct, or trailing
 // input rejects the entire message.
 pub fn parse_message(in source: Slice[u8]) -> Option[Message] {
+    parse_message_fields(in source, false)
+}
+
+// RPC text can defer named message resolution until descriptor linking.
+pub fn parse_rpc_message(in source: Slice[u8]) -> Option[Message] {
+    parse_message_fields(in source, true)
+}
+
+fn read_field_type(
+    in source: Slice[u8],
+    in tokens: ChunkSeq[ProtoToken],
+    inout pos: u64,
+    named: bool
+) -> Option[ByteRange] {
+    let first = at(in tokens, pos)?;
+    if is_identifier(first) && is_scalar_type(in source, first) {
+        pos = wrapping_add(pos, 1);
+        return Option::Some(ByteRange { start: first.start, end: first.end });
+    }
+    if !named {
+        return Option::None;
+    }
+    let dot = ".";
+    let absolute = text_is(in source, first, in dot.as_bytes());
+    if absolute {
+        pos = wrapping_add(pos, 1);
+    }
+    let mut part = at(in tokens, pos)?;
+    if !is_identifier(part) {
+        return Option::None;
+    }
+    pos = wrapping_add(pos, 1);
+    if absolute {
+        while token_is(in source, in tokens, pos, in dot.as_bytes()) {
+            part = at(in tokens, wrapping_add(pos, 1))?;
+            if !is_identifier(part) {
+                return Option::None;
+            }
+            pos = wrapping_add(pos, 2);
+        }
+    }
+    Option::Some(ByteRange { start: first.start, end: part.end })
+}
+
+fn parse_message_fields(in source: Slice[u8], named: bool) -> Option[Message] {
     let tokens = match tokenize(in source) {
         Option::Some(value) => value,
         Option::None => return Option::None,
@@ -448,14 +493,8 @@ pub fn parse_message(in source: Slice[u8]) -> Option[Message] {
         if repeated || optional {
             pos = wrapping_add(pos, 1);
         }
-        let field_type = match at(in tokens, pos) {
-            Option::Some(value) => value,
-            Option::None => return Option::None,
-        };
-        if !is_identifier(field_type) || !is_scalar_type(in source, field_type) {
-            return Option::None;
-        }
-        let field_name = match at(in tokens, wrapping_add(pos, FIELD_NAME_OFFSET)) {
+        let field_type = read_field_type(in source, in tokens, inout pos, named)?;
+        let field_name = match at(in tokens, pos) {
             Option::Some(value) => value,
             Option::None => return Option::None,
         };
@@ -499,7 +538,7 @@ pub fn parse_message(in source: Slice[u8]) -> Option[Message] {
             repeated: repeated,
             optional: optional,
         });
-        pos = wrapping_add(pos, FIELD_TOKEN_COUNT);
+        pos = wrapping_add(pos, FIELD_TAIL_TOKEN_COUNT);
     }
     for field in fields.as_slice() {
         for range in reserved_numbers.as_slice() {
@@ -526,6 +565,41 @@ pub fn parse_message(in source: Slice[u8]) -> Option[Message] {
 }
 
 test {
+    fn test_rpc_named_fields_are_scoped_to_the_rpc_parser() -> bool {
+        let source = "syntax=\"proto3\"; package local; message Envelope { Child local_child = 1; .shared /* trivia */ . Child remote_child = 2; }";
+        if parse_message(in source.as_bytes()) != Option::None {
+            return false;
+        }
+        let parsed = match parse_rpc_message(in source.as_bytes()) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let (first, second) = match (parsed.fields.try_get(0), parsed.fields.try_get(1)) {
+            (Option::Some(first), Option::Some(second)) => (first, second),
+            _ => return false,
+        };
+        let local = match normalize_package_span(
+            in source.as_bytes(),
+            first.type_start,
+            first.type_end
+        ) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let absolute = match normalize_package_span(
+            in source.as_bytes(),
+            second.type_start,
+            second.type_end
+        ) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        local.as_slice().eq(in "Child".as_bytes())
+            && absolute.as_slice().eq(in ".shared.Child".as_bytes())
+            && parse_rpc_message(in "message M { shared.Child child = 1; }".as_bytes())
+                == Option::None
+    }
+
     fn test_reserved_numeric_ranges() -> bool {
         let input = "message M { reserved 2, 4 to 7, 19000 to 19999, 20000 to max; bool a = 1; }";
         let message = match parse_message(in input.as_bytes()) {
