@@ -1,4 +1,4 @@
-use @vesper/serde::{Kind, Limits, doc_new, string_decode};
+use @vesper/serde::{Doc, Kind, Limits, doc_new, string_decode};
 use @vesper/serde::index::{tok};
 use self::{
     JsonBudget, SourceRange, parsed, lookup, lookup_checked, decoded_string, resolve_fragment
@@ -11,7 +11,9 @@ use self::schema_emit::{emit_record, identifier};
 use self::schema_all_of::{AllOfReferenceLimits, PayloadOutput, emit_payload};
 use self::typed_codec::{emit_boolean_record_codec};
 use self::typed_emit::{emit_boolean_record_decoder, emit_boolean_record_decoder_body};
-use self::asyncapi_correlation::{correlation_expression, read_correlation_location};
+use self::asyncapi_correlation::{
+    CorrelationLocation, correlation_expression, read_correlation_location
+};
 use self::schema_array::{emit_protocol_array};
 use self::asyncapi_kafka::{kafka_key_schema};
 use self::asyncapi_address::{emit_channel_address};
@@ -311,50 +313,22 @@ pub fn emit_request_reply_protocol(
         budget,
         limits
     )?;
-    let request_correlation = read_correlation_location(
-        in input,
-        request_message,
-        budget,
-        limits.max_reference_bytes,
-        limits.max_pointer_steps
-    )?;
-    let reply_correlation = read_correlation_location(
-        in input,
-        reply_message,
-        budget,
-        limits.max_reference_bytes,
-        limits.max_pointer_steps
-    )?;
-    let request_schema = payload_schema(
-        in input,
-        request_message,
-        budget,
-        limits.max_reference_bytes,
-        limits.max_pointer_steps,
-        false
-    )?;
-    let reply_schema = payload_schema(
-        in input,
-        reply_message,
-        budget,
-        limits.max_reference_bytes,
-        limits.max_pointer_steps,
-        false
-    )?;
+    let request = exchange_message(in input, request_message, budget, limits)?;
+    let reply = exchange_message(in input, reply_message, budget, limits)?;
     let mut reply_name = ChunkSeq::new[u8]();
     reply_name.extend(in name);
     reply_name.extend(in REPLY_SUFFIX.as_bytes());
-    let request_type = protocol_decoder(in input, request_schema, in name, budget, limits, true)?;
+    let request_type = protocol_decoder(in input, request.schema, in name, budget, limits, true)?;
     let reply_type = protocol_decoder(
         in input,
-        reply_schema,
+        reply.schema,
         in reply_name.as_slice(),
         budget,
         limits,
         !request_type.record
     )?;
-    let request_expression = correlation_expression(in request_correlation);
-    let reply_expression = correlation_expression(in reply_correlation);
+    let request_expression = correlation_expression(in request.correlation);
+    let reply_expression = correlation_expression(in reply.correlation);
     let max_bytes = limits.max_output_bytes;
     let mut source = ChunkSeq::new[u8]();
     if !append_source(inout source, in CORRELATION_IMPORT.as_bytes(), max_bytes)
@@ -697,27 +671,26 @@ fn message_selected(
     selected
 }
 
-// Resolve the selected channel entry and then its JSON Schema payload.
-// Each level follows at most one local reference.
-fn payload_schema(
+struct MessageDefinition {
+    range: SourceRange,
+    document: Doc,
+}
+
+// Resolve at most one local message reference. The entire selected message
+// supplies both its payload schema and its correlation declaration.
+fn message_definition(
     in input: Slice[u8],
     message: SourceRange,
     budget: JsonBudget,
     max_reference_bytes: u64,
     max_pointer_steps: u64,
     allow_message_reference: bool
-) -> Option[SourceRange] {
-    let limits = Limits {
-        max_input_bytes: budget.max_input_bytes,
-        max_depth: budget.max_depth,
-        max_tokens: budget.max_tokens,
-        max_string_bytes: budget.max_string_bytes,
-        max_total_string_bytes: budget.max_total_string_bytes,
-        max_work: budget.max_work,
-        max_index_bytes: budget.max_index_bytes
-    };
+) -> Option[MessageDefinition] {
+    if message.start > message.end || message.end > input.len() {
+        return Option::None;
+    }
     let mut doc = doc_new();
-    if !parsed(inout doc, in input[message.start..message.end], limits) {
+    if !parsed(inout doc, in input[message.start..message.end], self::parser_limits(budget)) {
         return Option::None;
     }
     let root = tok(in doc.tokens, ROOT);
@@ -758,17 +731,90 @@ fn payload_schema(
                 Option::Some(value) => value,
                 Option::None => return Option::None,
             };
-            return payload_schema(
+            message_definition(
                 in input,
                 target,
                 budget,
                 max_reference_bytes,
                 max_pointer_steps,
                 false
-            );
+            )
         },
-        Option::None => (),
+        Option::None => Option::Some(MessageDefinition { range: message, document: doc }),
     }
+}
+
+struct ExchangeMessage {
+    schema: SourceRange,
+    correlation: CorrelationLocation,
+}
+
+fn exchange_message(
+    in input: Slice[u8],
+    message: SourceRange,
+    budget: JsonBudget,
+    limits: ReceiveProtocolLimits
+) -> Option[ExchangeMessage] {
+    let resolved = message_definition(
+        in input,
+        message,
+        budget,
+        limits.max_reference_bytes,
+        limits.max_pointer_steps,
+        true
+    )?;
+    let schema = message_payload_schema(
+        in input,
+        resolved.range,
+        in resolved.document,
+        budget,
+        limits.max_reference_bytes,
+        limits.max_pointer_steps
+    )?;
+    let correlation = read_correlation_location(
+        in input,
+        resolved.range,
+        budget,
+        limits.max_reference_bytes,
+        limits.max_pointer_steps
+    )?;
+    Option::Some(ExchangeMessage { schema: schema, correlation: correlation })
+}
+
+fn payload_schema(
+    in input: Slice[u8],
+    message: SourceRange,
+    budget: JsonBudget,
+    max_reference_bytes: u64,
+    max_pointer_steps: u64,
+    allow_message_reference: bool
+) -> Option[SourceRange] {
+    let resolved = message_definition(
+        in input,
+        message,
+        budget,
+        max_reference_bytes,
+        max_pointer_steps,
+        allow_message_reference
+    )?;
+    message_payload_schema(
+        in input,
+        resolved.range,
+        in resolved.document,
+        budget,
+        max_reference_bytes,
+        max_pointer_steps
+    )
+}
+
+fn message_payload_schema(
+    in input: Slice[u8],
+    message: SourceRange,
+    in doc: Doc,
+    budget: JsonBudget,
+    max_reference_bytes: u64,
+    max_pointer_steps: u64
+) -> Option[SourceRange] {
     let format_index = match lookup(
         in doc,
         in input[message.start..message.end],
