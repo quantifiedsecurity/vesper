@@ -1,0 +1,338 @@
+// Correctly rounded `abs`, `sqrt` and fused multiply-add on the raw bits of
+// `f32` and `f64` lanes, in integers. The Stage 2 Wasm backend lowers none
+// of the float intrinsics `abs`, `sqrt` and `fma`, so the vector lanes
+// (vector.ves) compute them here; the results are IEEE 754 round-to-nearest
+// even, as the reference evaluator's hardware operations are. A NaN result
+// is the canonical quiet NaN.
+
+// A format: the bits of its fraction and exponent.
+pub const F32_FRACTION_BITS: u64 = 23;
+pub const F32_EXPONENT_BITS: u64 = 8;
+pub const F64_FRACTION_BITS: u64 = 52;
+pub const F64_EXPONENT_BITS: u64 = 11;
+
+use @vesper/check-data::util::{add, inc};
+
+const ONE: u128 = 1;
+const ZERO: u128 = 0;
+const ONE64: u64 = 1;
+// `sqrt` works on the mantissa shifted left by this many bits (even).
+const SQRT_SHIFT: u64 = 72;
+// The bits `sqrt`'s root keeps beyond a double's 53, and the half of them.
+const SQRT_DROP: u64 = 10;
+const SQRT_HALF: u64 = 512;
+const SQRT_LOW_MASK: u64 = 1023;
+// The exponent bias of an `f64`, and the exponent (of the root's low bit,
+// halved) that turns `e / 2` into the root's biased exponent field.
+const F64_BIAS: i64 = 1023;
+const F64_SUBNORMAL_EXPONENT: i64 = -1074;
+const F64_MANTISSA_EXPONENT: i64 = 1075;
+const SQRT_FIELD_OFFSET: i64 = 1049;
+// The bit that tops the aligned operands of `fma`.
+const FMA_TOP: u64 = 125;
+const WORD_BITS: u64 = 128;
+const HALF_WORD: u64 = 64;
+
+fn sign_bit(fraction_bits: u64, exponent_bits: u64) -> u64 {
+    wrapping_shl_u64(ONE64, wrapping_u32(add(fraction_bits, exponent_bits)))
+}
+
+fn fraction_mask(fraction_bits: u64) -> u64 {
+    wrapping_sub(wrapping_shl_u64(ONE64, wrapping_u32(fraction_bits)), 1)
+}
+
+fn exponent_all(exponent_bits: u64) -> u64 {
+    wrapping_sub(wrapping_shl_u64(ONE64, wrapping_u32(exponent_bits)), 1)
+}
+
+fn exponent_field(bits: u64, fraction_bits: u64, exponent_bits: u64) -> u64 {
+    wrapping_shr_u64(bits, wrapping_u32(fraction_bits)) & exponent_all(exponent_bits)
+}
+
+fn quiet_bit(fraction_bits: u64) -> u64 {
+    wrapping_shl_u64(ONE64, wrapping_u32(wrapping_sub(fraction_bits, 1)))
+}
+
+pub fn canonical_nan(fraction_bits: u64, exponent_bits: u64) -> u64 {
+    wrapping_shl_u64(exponent_all(exponent_bits), wrapping_u32(fraction_bits))
+        | quiet_bit(fraction_bits)
+}
+
+fn is_nan(bits: u64, fraction_bits: u64, exponent_bits: u64) -> bool {
+    exponent_field(bits, fraction_bits, exponent_bits) == exponent_all(exponent_bits)
+        && bits & fraction_mask(fraction_bits) != 0
+}
+
+fn is_inf(bits: u64, fraction_bits: u64, exponent_bits: u64) -> bool {
+    exponent_field(bits, fraction_bits, exponent_bits) == exponent_all(exponent_bits)
+        && bits & fraction_mask(fraction_bits) == 0
+}
+
+// `abs`: the sign bit cleared.
+pub fn abs_bits(bits: u64, fraction_bits: u64, exponent_bits: u64) -> u64 {
+    bits & wrapping_sub(sign_bit(fraction_bits, exponent_bits), 1)
+}
+
+// The number of bits of `x` (0 for 0).
+fn bit_length(x: u128) -> u64 {
+    let mut n: u64 = 0;
+    let mut v = x;
+    let mut step = HALF_WORD;
+    loop {
+        if step == 0 {
+            break;
+        }
+        let high = wrapping_shr_u128(v, wrapping_u32(step));
+        if high != ZERO {
+            v = high;
+            n = add(n, step);
+        }
+        step = step / 2;
+    }
+    if v != ZERO {
+        n = inc(n);
+    }
+    n
+}
+
+// The largest `r` with `r * r <= n`.
+fn isqrt(n: u128) -> u64 {
+    let mut rest = n;
+    let mut root: u128 = ZERO;
+    let mut bit = wrapping_shl_u128(ONE, wrapping_u32(wrapping_sub(WORD_BITS, 2)));
+    loop {
+        if bit <= rest {
+            break;
+        }
+        bit = wrapping_shr_u128(bit, 2);
+    }
+    loop {
+        if bit == ZERO {
+            break;
+        }
+        let trial = wrapping_add(root, bit);
+        if rest >= trial {
+            rest = wrapping_sub(rest, trial);
+            root = wrapping_add(wrapping_shr_u128(root, 1), bit);
+        } else {
+            root = wrapping_shr_u128(root, 1);
+        }
+        bit = wrapping_shr_u128(bit, 2);
+    }
+    wrapping_u64(root)
+}
+
+// `sqrt` of an `f64`'s bits.
+pub fn sqrt_f64_bits(bits: u64) -> u64 {
+    let fb = F64_FRACTION_BITS;
+    let eb = F64_EXPONENT_BITS;
+    if is_nan(bits, fb, eb) {
+        return bits | quiet_bit(fb);
+    }
+    let magnitude = abs_bits(bits, fb, eb);
+    if magnitude == 0 {
+        return bits;
+    }
+    if bits != magnitude {
+        return canonical_nan(fb, eb);
+    }
+    if is_inf(bits, fb, eb) {
+        return bits;
+    }
+    let field = exponent_field(bits, fb, eb);
+    let top = wrapping_shl_u64(ONE64, wrapping_u32(fb));
+    // The value is `m * 2^e`.
+    let mut m = bits & fraction_mask(fb);
+    let mut e: i64 = F64_SUBNORMAL_EXPONENT;
+    if field != 0 {
+        m = m | top;
+        e = wrapping_sub(wrapping_i64(field), F64_MANTISSA_EXPONENT);
+    }
+    loop {
+        if m >= top {
+            break;
+        }
+        m = wrapping_shl_u64(m, 1);
+        e = wrapping_sub(e, 1);
+    }
+    if e & 1 != 0 {
+        m = wrapping_shl_u64(m, 1);
+        e = wrapping_sub(e, 1);
+    }
+    let n = wrapping_shl_u128(widen_u128(m), wrapping_u32(SQRT_SHIFT));
+    let q = isqrt(n);
+    let sticky = wrapping_mul(widen_u128(q), widen_u128(q)) != n;
+    let low = q & SQRT_LOW_MASK;
+    let mut r = wrapping_shr_u64(q, wrapping_u32(SQRT_DROP));
+    if low > SQRT_HALF || (low == SQRT_HALF && (sticky || r & 1 == 1)) {
+        r = inc(r);
+    }
+    // The root is `r * 2^(e/2 - 26)` with `r` in `[2^52, 2^53]`; a carry
+    // into bit 53 lands in the exponent field.
+    let field_out = wrapping_add(e / 2, SQRT_FIELD_OFFSET);
+    wrapping_add(wrapping_shl_u64(wrapping_u64(wrapping_sub(field_out, 1)), wrapping_u32(fb)), r)
+}
+
+// An operand of `fma`: its magnitude `m * 2^e` and sign.
+copy struct Unpacked {
+    m: u64,
+    e: i64,
+    neg: bool,
+}
+
+fn unpack(bits: u64, fraction_bits: u64, exponent_bits: u64, bias: i64) -> Unpacked {
+    let field = exponent_field(bits, fraction_bits, exponent_bits);
+    let neg = bits & sign_bit(fraction_bits, exponent_bits) != 0;
+    let frac = bits & fraction_mask(fraction_bits);
+    let fb = wrapping_i64(fraction_bits);
+    if field == 0 {
+        return Unpacked { m: frac, e: wrapping_sub(wrapping_sub(1, bias), fb), neg: neg };
+    }
+    Unpacked {
+        m: frac | wrapping_shl_u64(ONE64, wrapping_u32(fraction_bits)),
+        e: wrapping_sub(wrapping_sub(wrapping_i64(field), bias), fb),
+        neg: neg
+    }
+}
+
+// `a * b + c` rounded once, on the bits of a format with `fraction_bits`
+// and `exponent_bits`.
+pub fn fma_bits(a: u64, b: u64, c: u64, fraction_bits: u64, exponent_bits: u64) -> u64 {
+    let fb = fraction_bits;
+    let eb = exponent_bits;
+    let bias = wrapping_i64(wrapping_sub(
+        wrapping_shl_u64(ONE64, wrapping_u32(wrapping_sub(eb, 1))),
+        1
+    ));
+    let nan = canonical_nan(fb, eb);
+    let sign = sign_bit(fb, eb);
+    let inf = wrapping_shl_u64(exponent_all(eb), wrapping_u32(fb));
+    if is_nan(a, fb, eb) || is_nan(b, fb, eb) || is_nan(c, fb, eb) {
+        return nan;
+    }
+    let ua = unpack(a, fb, eb, bias);
+    let ub = unpack(b, fb, eb, bias);
+    let uc = unpack(c, fb, eb, bias);
+    let product_neg = ua.neg != ub.neg;
+    let a_zero = ua.m == 0;
+    let b_zero = ub.m == 0;
+    let a_inf = is_inf(a, fb, eb);
+    let b_inf = is_inf(b, fb, eb);
+    let c_inf = is_inf(c, fb, eb);
+    if (a_inf && b_zero) || (b_inf && a_zero) {
+        return nan;
+    }
+    if a_inf || b_inf {
+        if c_inf && uc.neg != product_neg {
+            return nan;
+        }
+        return if product_neg { inf | sign } else { inf };
+    }
+    if c_inf {
+        return c;
+    }
+    if a_zero || b_zero {
+        if uc.m == 0 {
+            // The sum of two zeros: equal signs keep theirs.
+            return if product_neg && uc.neg { sign } else { 0 };
+        }
+        return c;
+    }
+    // The exact product and the addend as integers whose top bit is
+    // `FMA_TOP`; `*_top` is the exponent of the operand's top bit.
+    let p = wrapping_mul(widen_u128(ua.m), widen_u128(ub.m));
+    let p_len = bit_length(p);
+    let p_top = wrapping_add(wrapping_add(ua.e, ub.e), wrapping_i64(wrapping_sub(p_len, 1)));
+    let p_aligned = wrapping_shl_u128(p, wrapping_u32(wrapping_sub(inc(FMA_TOP), p_len)));
+    let c_len = bit_length(widen_u128(uc.m));
+    let mut c_aligned: u128 = ZERO;
+    let mut c_top: i64 = 0;
+    if uc.m != 0 {
+        c_top = wrapping_add(uc.e, wrapping_i64(wrapping_sub(c_len, 1)));
+        c_aligned = wrapping_shl_u128(
+            widen_u128(uc.m),
+            wrapping_u32(wrapping_sub(inc(FMA_TOP), c_len))
+        );
+    }
+    let c_larger = uc.m != 0 && (c_top > p_top || (c_top == p_top && c_aligned > p_aligned));
+    let mut big = p_aligned;
+    let mut big_top = p_top;
+    let mut big_neg = product_neg;
+    let mut small = c_aligned;
+    let mut small_top = c_top;
+    let mut small_neg = uc.neg;
+    if c_larger {
+        big = c_aligned;
+        big_top = c_top;
+        big_neg = uc.neg;
+        small = p_aligned;
+        small_top = p_top;
+        small_neg = product_neg;
+    }
+    // Shift the smaller operand down, keeping a sticky bit.
+    let gap = wrapping_u64(wrapping_sub(big_top, small_top));
+    let mut shifted: u128 = ZERO;
+    if small != ZERO {
+        if gap >= WORD_BITS {
+            shifted = ONE;
+        } else {
+            shifted = wrapping_shr_u128(small, wrapping_u32(gap));
+            if wrapping_shl_u128(shifted, wrapping_u32(gap)) != small {
+                shifted = shifted | ONE;
+            }
+        }
+    }
+    let mut s: u128 = ZERO;
+    if big_neg == small_neg {
+        s = wrapping_add(big, shifted);
+    } else {
+        s = wrapping_sub(big, shifted);
+    }
+    if s == ZERO {
+        return 0;
+    }
+    // The sum is `s * 2^(big_top - FMA_TOP)`; round it to the format.
+    let len = bit_length(s);
+    let te = wrapping_add(big_top, wrapping_i64(wrapping_sub(wrapping_sub(len, 1), FMA_TOP)));
+    let min_normal = wrapping_sub(1, bias);
+    let mut keep = inc(fb);
+    // Below half the least subnormal the result is zero whatever the bits.
+    let mut underflows = false;
+    if te < min_normal {
+        // A subnormal result keeps fewer bits.
+        let missing = wrapping_u64(wrapping_sub(min_normal, te));
+        underflows = missing > keep;
+        keep = if missing >= keep {
+            0
+        } else {
+            wrapping_sub(keep, missing)
+        };
+    }
+    let mut r: u64 = 0;
+    if underflows {
+    } else if len <= keep {
+        r = wrapping_u64(wrapping_shl_u128(s, wrapping_u32(wrapping_sub(keep, len))));
+    } else {
+        let drop = wrapping_sub(len, keep);
+        if drop < WORD_BITS {
+            let kept = wrapping_shr_u128(s, wrapping_u32(drop));
+            let rest = wrapping_sub(s, wrapping_shl_u128(kept, wrapping_u32(drop)));
+            let half = wrapping_shl_u128(ONE, wrapping_u32(wrapping_sub(drop, 1)));
+            r = wrapping_u64(kept);
+            if rest > half || (rest == half && r & 1 == 1) {
+                r = inc(r);
+            }
+        }
+    }
+    let out_sign = if big_neg { sign } else { 0 };
+    let mut bits = r;
+    if te >= min_normal {
+        // The implicit bit of `r` carries into the exponent field.
+        let field_below = wrapping_u64(wrapping_sub(wrapping_add(te, bias), 1));
+        bits = wrapping_add(wrapping_shl_u64(field_below, wrapping_u32(fb)), r);
+    }
+    if bits >= inf {
+        return inf | out_sign;
+    }
+    bits | out_sign
+}
