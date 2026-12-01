@@ -4,12 +4,15 @@ use @vesper/chrono-bundle::bundle::export_bundle;
 use @vesper-std/bytes::push_u64_le;
 use @vesper-std/hash::blake3::{blake3, digest_hex, digest_bytes};
 use @vesper/verify-source::replay::{Witness, bit};
-use @vesper/verify-source::word_replay::{WordWitness, argument, MAX_REPLAY_INPUT_BITS};
+use @vesper/verify-source::word_replay::{
+    WordWitness, argument, slice_argument, MAX_REPLAY_INPUT_BITS, MAX_REPLAY_SLICE_ELEMENTS
+};
 use @vesper/verify-source::boolean_contract::Report;
 use @vesper/front::util::push_decimal;
 
 const SCHEMA: Str = "vesper.verify-replay/1";
 const WORD_SCHEMA: Str = "vesper.verify-word-replay/1";
+const SLICE_LENGTH_SCHEMA: Str = "vesper.verify-slice-length-replay/1";
 const DIVISION_SCHEMA: Str = "vesper.verify-division-replay/1";
 const DIVISION_FAULT_OUTCOME: u64 = 1;
 const MIN_WORD_BITS: u64 = 8;
@@ -182,13 +185,40 @@ fn word_args(inout text: ChunkSeq[u8], w: WordWitness, typed: bool) {
         if i != 0 {
             text.extend(in ", ".as_bytes());
         }
-        text.extend(in "arg".as_bytes());
+        if !typed && slice_argument(w, i) {
+            text.extend(in "in slice".as_bytes());
+        } else {
+            text.extend(in "arg".as_bytes());
+        }
         push_decimal(inout text, i);
         if typed {
             text.extend(in ":u".as_bytes());
             push_decimal(inout text, w.width);
         }
     }
+}
+
+fn zero_slice_pin(inout text: ChunkSeq[u8], index: u64, width: u64) {
+    text.extend(in "        let mut values".as_bytes());
+    push_decimal(inout text, index);
+    text.extend(in " = ChunkSeq::new[u".as_bytes());
+    push_decimal(inout text, width);
+    text.extend(in "]();\n        values".as_bytes());
+    push_decimal(inout text, index);
+    text.extend(in ".resize(".as_bytes());
+    if width != MAX_REPLAY_INPUT_BITS {
+        text.extend(in "widen_u64(".as_bytes());
+    }
+    text.extend(in "arg".as_bytes());
+    push_decimal(inout text, index);
+    if width != MAX_REPLAY_INPUT_BITS {
+        text.extend(in ")".as_bytes());
+    }
+    text.extend(in ", 0);\n        let slice".as_bytes());
+    push_decimal(inout text, index);
+    text.extend(in " = values".as_bytes());
+    push_decimal(inout text, index);
+    text.extend(in ".as_slice();\n".as_bytes());
 }
 
 pub fn encode_word(in source: Str, in report: Report, w: WordWitness) -> Option[Artifact] {
@@ -201,22 +231,36 @@ pub fn encode_word(in source: Str, in report: Report, w: WordWitness) -> Option[
         || (w.width & wrapping_sub(w.width, 1)) != 0
         || w.arity > MAX_REPLAY_INPUT_BITS
         || wrapping_mul(w.arity, w.width) > MAX_REPLAY_INPUT_BITS
+        || wrapping_shr_u64(w.slice_params, wrapping_u32(w.arity)) != 0
+        || (w.slice_params != 0 && w.division_by_zero)
     {
         return Option::None;
     }
     let mut tape = ChunkSeq::new[u8]();
+    if w.slice_params != 0 {
+        push_u64_le(inout tape, w.slice_params);
+    }
     let mut pin = ChunkSeq::new[u8]();
+    let mut remaining_elements = MAX_REPLAY_SLICE_ELEMENTS;
     pin.extend(in "test {\n    @test_case(".as_bytes());
     for i in 0..w.arity {
         if i != 0 {
             pin.extend(in ", ".as_bytes());
         }
         let value = argument(w, i);
+        if slice_argument(w, i) {
+            if value > remaining_elements {
+                return Option::None;
+            }
+            remaining_elements = wrapping_sub(remaining_elements, value);
+        }
         push_decimal(inout pin, value);
         push_u64_le(inout tape, value);
     }
     let schema = if w.division_by_zero {
         DIVISION_SCHEMA
+    } else if w.slice_params != 0 {
+        SLICE_LENGTH_SCHEMA
     } else {
         WORD_SCHEMA
     };
@@ -238,6 +282,11 @@ pub fn encode_word(in source: Str, in report: Report, w: WordWitness) -> Option[
         pin.extend(in " != ".as_bytes());
         push_decimal(inout pin, argument(w, i));
         pin.extend(in " { return true; }\n".as_bytes());
+    }
+    for i in 0..w.arity {
+        if slice_argument(w, i) {
+            zero_slice_pin(inout pin, i, w.width);
+        }
     }
     let binding = if w.division_by_zero {
         "        let _observed = "
@@ -273,6 +322,28 @@ test {
     use @vesper/chrono-bundle::bundle::{open_bundle, default_limits};
     use @vesper-std/bytes::views::find;
     use @vesper/coma::contract::REFUTED;
+    fn test_sealed_slice_replay_rebuilds_the_zero_filled_argument() -> bool {
+        let source = "fn bad(in xs:Slice[u64])->u64 ensures result==0 {xs.len()}";
+        let report = Report { status: REFUTED, start: 29, end: 46 };
+        let witness = WordWitness {
+            arity: 1,
+            width: 64,
+            inputs: 3,
+            slice_params: 1,
+            result: 3,
+            division_by_zero: false,
+            name_start: 3,
+            name_end: 6
+        };
+        let artifact = match encode_word(in source, in report, witness) {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
+        let pin = artifact.pin.as_slice();
+        find(in pin, in "@test_case(3)".as_bytes()) != Option::None
+            && find(in pin, in "values0.resize(arg0, 0);".as_bytes()) != Option::None
+            && find(in pin, in "let observed = bad(in slice0);".as_bytes()) != Option::None
+    }
     fn test_sealed_division_fault_uses_a_faulting_test_pin() -> bool {
         let src = "fn bad(x:u8,d:u8)->u8 eff [Fail[RuntimeError]] {x/d}";
         let report = Report { status: REFUTED, start: 48, end: 51 };
@@ -280,6 +351,7 @@ test {
             arity: 2,
             width: 8,
             inputs: 19,
+            slice_params: 0,
             result: 0,
             division_by_zero: true,
             name_start: 3,
@@ -301,6 +373,7 @@ test {
             arity: 2,
             width: 8,
             inputs: 787,
+            slice_params: 0,
             result: 22,
             division_by_zero: false,
             name_start: 3,

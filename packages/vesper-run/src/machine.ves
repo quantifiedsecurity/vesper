@@ -5367,22 +5367,64 @@ fn unsigned_kind(kind: u8) -> bool {
 // Execute with concrete unsigned arguments using the checked parameter types
 // and the same invoke and step path as an ordinary evaluator entry.
 pub fn drive_unsigned(inout machine: M, in inputs: Slice[u64]) -> Option[u64] {
+    drive_word_args(inout machine, in inputs, 0)
+}
+
+pub const MAX_REPLAY_SLICE_ELEMENTS: u64 = 4096;
+const MAX_REPLAY_ARGUMENT_MASK_BITS: u64 = 64;
+
+// Slice arguments are zero filled; their entries in inputs carry lengths.
+pub fn drive_word_args(inout machine: M, in inputs: Slice[u64], slices: u64) -> Option[u64] {
     if machine.declined || machine.failed {
         return Option::None;
     }
     let f = func(in machine, machine.entry);
-    if f.param_count != inputs.len() {
+    if f.param_count != inputs.len()
+        || (slices != 0
+            && (inputs.len() >= MAX_REPLAY_ARGUMENT_MASK_BITS
+                || wrapping_shr_u64(slices, wrapping_u32(inputs.len())) != 0))
+    {
         return Option::None;
     }
     clear_entry_arguments(inout machine);
+    let mut available_elements = MAX_REPLAY_SLICE_ELEMENTS;
     for i in 0..inputs.len() {
         let p = param(in machine, add(f.param_start, i));
-        let kind = int_kind(inout machine, p.ty);
-        let v = widen_i128(inputs.try_get(i).unwrap_or(0));
-        if !unsigned_kind(kind) || p.pass != widen_u64(TyPass::In) || !fits(kind, v) {
+        if p.pass != widen_u64(TyPass::In) {
             return Option::None;
         }
-        machine.arg_vals.push(int_val(kind, v));
+        let input = inputs.try_get(i)?;
+        let value = if wrapping_shr_u64(slices, wrapping_u32(i)) & 1 != 0 {
+            let ty = machine.ctx.types.node(p.ty);
+            if ty.kind != TyKind::Named
+                || ty.name != machine.ctx.world.k.slice
+                || ty.n != 1
+                || input > available_elements
+            {
+                return Option::None;
+            }
+            let element = machine.ctx.types.arg(p.ty, 0);
+            let kind = int_kind(inout machine, element);
+            if !unsigned_kind(kind) {
+                return Option::None;
+            }
+            available_elements = wrapping_sub(available_elements, input);
+            let seq = new_seq(inout machine);
+            grow(inout machine, seq.payload, input);
+            let zero = int_val(kind, 0);
+            for j in 0..input {
+                push_item(inout machine, seq.payload, zero);
+            }
+            new_slice(inout machine, Sl { seq: seq.payload, start: 0, len: input })
+        } else {
+            let kind = int_kind(inout machine, p.ty);
+            let v = widen_i128(input);
+            if !unsigned_kind(kind) || !fits(kind, v) {
+                return Option::None;
+            }
+            int_val(kind, v)
+        };
+        machine.arg_vals.push(value);
     }
     drive_entry(inout machine);
     if machine.failed || machine.declined || !unsigned_kind(machine.ret_value.tag) {
