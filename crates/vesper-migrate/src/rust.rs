@@ -573,11 +573,43 @@ impl Analyzer {
     }
 
     fn rty(&self, ty: &Type, self_ty: Option<&str>, depth: usize) -> Result<RTy, Why> {
-        if depth > 32 {
-            return Err((
-                RefusalReason::UnsupportedType,
-                "type nesting too deep".into(),
-            ));
+        let type_kind = match ty {
+            Type::ImplTrait(_) | Type::TraitObject(_) => 1u8,
+            Type::BareFn(_) => 2u8,
+            _ => 0u8,
+        };
+        #[cfg(feature = "vesper-port")]
+        let gate = crate::binding::migrate_rust_rty_gate(depth, type_kind);
+        #[cfg(not(feature = "vesper-port"))]
+        let gate = if depth > 32 {
+            1u8
+        } else if type_kind == 1 {
+            2u8
+        } else if type_kind == 2 {
+            3u8
+        } else {
+            0u8
+        };
+        match gate {
+            1 => {
+                return Err((
+                    RefusalReason::UnsupportedType,
+                    "type nesting too deep".into(),
+                ));
+            }
+            2 => {
+                return Err((
+                    RefusalReason::Generic,
+                    "`impl Trait`/`dyn Trait` has no concrete layout".into(),
+                ));
+            }
+            3 => {
+                return Err((
+                    RefusalReason::FunctionPointer,
+                    "function pointers are unsupported".into(),
+                ));
+            }
+            _ => {}
         }
         Ok(match ty {
             Type::Paren(p) => self.rty(&p.elem, self_ty, depth + 1)?,
@@ -651,18 +683,6 @@ impl Analyzer {
                 ))?;
                 RTy::Array(Box::new(self.rty(&a.elem, self_ty, depth + 1)?), len)
             }
-            Type::ImplTrait(_) | Type::TraitObject(_) => {
-                return Err((
-                    RefusalReason::Generic,
-                    "`impl Trait`/`dyn Trait` has no concrete layout".into(),
-                ));
-            }
-            Type::BareFn(_) => {
-                return Err((
-                    RefusalReason::FunctionPointer,
-                    "function pointers are unsupported".into(),
-                ));
-            }
             Type::Path(p) if p.qself.is_none() => {
                 let seg = p
                     .path
@@ -692,10 +712,16 @@ impl Analyzer {
                         }
                     }
                 } else if !matches!(seg.arguments, PathArguments::None) {
-                    return Err((
-                        RefusalReason::FunctionPointer,
-                        format!("`{name}(..)` closure trait types are unsupported"),
-                    ));
+                    #[cfg(feature = "vesper-port")]
+                    let arg_gate = crate::binding::migrate_rust_rty_gate(depth, 3);
+                    #[cfg(not(feature = "vesper-port"))]
+                    let arg_gate = 4u8;
+                    if arg_gate == 4 {
+                        return Err((
+                            RefusalReason::FunctionPointer,
+                            format!("`{name}(..)` closure trait types are unsupported"),
+                        ));
+                    }
                 }
                 if args.iter().any(RTy::contains_borrow) {
                     return Err((
