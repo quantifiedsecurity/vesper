@@ -1,0 +1,131 @@
+// Delta and quasi-delta ID codecs for `vesper-beacon-arrow` (`otap/encode` and
+// `otap/decode`). IDs are stored as packed little-endian `u32` values in
+// `Slice[u8]` buffers, with `valid` / `same` boolean byte masks.
+
+const STRIDE_U32: u64 = 4;
+const ID_OK: u64 = 0;
+const ID_OVERFLOW: u64 = 1;
+const ID_BAD_LEN: u64 = 2;
+
+fn byte_at(in bytes: Slice[u8], idx: u64) -> u8 {
+    match bytes.try_get(idx) {
+        Some(b) => b,
+        None => 0
+    }
+}
+
+fn u32_at(in bytes: Slice[u8], idx: u64) -> u64 {
+    match bytes.try_read_u32_le(wrapping_mul(idx, STRIDE_U32)) {
+        Some(v) => widen_u64(v),
+        None => 0
+    }
+}
+
+fn write_u32(inout r#out: Slice[u8], idx: u64, val: u64) {
+    r#out.try_write_u32_le(wrapping_mul(idx, STRIDE_U32), wrapping_u32(val));
+}
+
+// Delta-encodes non-null IDs (`valid[i] != 0`) into `r#out` (each minus the
+// previous non-null ID). Returns `0` (`ID_OK`) or `2` (`ID_BAD_LEN`).
+pub fn delta_encode(in ids: Slice[u8], in valid: Slice[u8], inout r#out: Slice[u8]) -> u64 {
+    let n: u64 = valid.len();
+    let needed: u64 = wrapping_mul(n, STRIDE_U32);
+    if ids.len() < needed || r#out.len() < needed {
+        return ID_BAD_LEN;
+    }
+    let mut prev: u64 = 0;
+    for i in 0..n {
+        if byte_at(in valid, i) != 0 {
+            let cur: u64 = u32_at(in ids, i);
+            write_u32(inout r#out, i, wrapping_sub(cur, prev));
+            prev = cur;
+        }
+    }
+    ID_OK
+}
+
+// Delta-decodes non-null IDs (`valid[i] != 0`) into `r#out`, checking that
+// accumulated IDs do not exceed `max_id`. Returns `0` (`ID_OK`), `1`
+// (`ID_OVERFLOW`), or `2` (`ID_BAD_LEN`).
+pub fn delta_decode(
+    in values: Slice[u8],
+    in valid: Slice[u8],
+    max_id: u64,
+    inout r#out: Slice[u8]
+) -> u64 {
+    let n: u64 = valid.len();
+    let needed: u64 = wrapping_mul(n, STRIDE_U32);
+    if values.len() < needed || r#out.len() < needed {
+        return ID_BAD_LEN;
+    }
+    let mut acc: u64 = 0;
+    let mut first: bool = true;
+    for i in 0..n {
+        if byte_at(in valid, i) != 0 {
+            let d: u64 = u32_at(in values, i);
+            if first {
+                acc = d;
+                first = false;
+            } else {
+                if d > max_id || acc > wrapping_sub(max_id, d) {
+                    return ID_OVERFLOW;
+                }
+                acc = wrapping_add(acc, d);
+            }
+            write_u32(inout r#out, i, acc);
+        }
+    }
+    ID_OK
+}
+
+// Quasi-delta encodes parent IDs: difference to `parents[i - 1]` when
+// `i > 0 && same[i] != 0`, absolute otherwise.
+pub fn quasi_encode(in parents: Slice[u8], in same: Slice[u8], inout r#out: Slice[u8]) -> u64 {
+    let n: u64 = same.len();
+    let needed: u64 = wrapping_mul(n, STRIDE_U32);
+    if parents.len() < needed || r#out.len() < needed {
+        return ID_BAD_LEN;
+    }
+    let mut prev: u64 = 0;
+    for i in 0..n {
+        let cur: u64 = u32_at(in parents, i);
+        if i > 0 && byte_at(in same, i) != 0 {
+            write_u32(inout r#out, i, wrapping_sub(cur, prev));
+        } else {
+            write_u32(inout r#out, i, cur);
+        }
+        prev = cur;
+    }
+    ID_OK
+}
+
+// Quasi-delta decodes parent IDs: adds to `out[i - 1]` when
+// `i > 0 && same[i] != 0`, checking against `max_id`. Returns `0` (`ID_OK`),
+// `1` (`ID_OVERFLOW`), or `2` (`ID_BAD_LEN`).
+pub fn quasi_decode(
+    in values: Slice[u8],
+    in same: Slice[u8],
+    max_id: u64,
+    inout r#out: Slice[u8]
+) -> u64 {
+    let n: u64 = same.len();
+    let needed: u64 = wrapping_mul(n, STRIDE_U32);
+    if values.len() < needed || r#out.len() < needed {
+        return ID_BAD_LEN;
+    }
+    let mut prev: u64 = 0;
+    for i in 0..n {
+        let v: u64 = u32_at(in values, i);
+        let id: u64 = if i > 0 && byte_at(in same, i) != 0 {
+            if v > max_id || prev > wrapping_sub(max_id, v) {
+                return ID_OVERFLOW;
+            }
+            wrapping_add(prev, v)
+        } else {
+            v
+        };
+        write_u32(inout r#out, i, id);
+        prev = id;
+    }
+    ID_OK
+}

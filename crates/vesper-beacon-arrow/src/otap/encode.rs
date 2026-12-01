@@ -708,6 +708,8 @@ pub(crate) fn signed(value: u64, column: &'static str) -> Result<i64, EncodeErro
 
 // ------------------------------------------------------------------ id encodings
 
+const ID_OK: u64 = 0;
+
 /// Delta-encodes non-null ids (each minus the previous non-null id) unless
 /// the encoding is plain. Ids must be nondecreasing; Beacon assigns them in
 /// row order.
@@ -715,13 +717,25 @@ fn delta_ids(ids: Vec<Option<u32>>, encoding: IdEncoding) -> Vec<Option<u32>> {
     if encoding == IdEncoding::Plain {
         return ids;
     }
-    let mut prev = 0u32;
+    let mut raw = Vec::with_capacity(ids.len() * size_of::<u32>());
+    let mut valid = Vec::with_capacity(ids.len());
+    for id in &ids {
+        valid.push(u8::from(id.is_some()));
+        raw.extend_from_slice(&id.unwrap_or(0).to_le_bytes());
+    }
+    let mut encoded = vec![0u8; raw.len()];
+    let status = crate::binding::otap_delta_encode(&raw, &valid, &mut encoded);
+    debug_assert_eq!(status, ID_OK);
     ids.into_iter()
-        .map(|id| {
-            id.map(|id| {
-                let delta = id - prev;
-                prev = id;
-                delta
+        .enumerate()
+        .map(|(i, id)| {
+            id.map(|_| {
+                let start = i * size_of::<u32>();
+                u32::from_le_bytes(
+                    encoded[start..start + size_of::<u32>()]
+                        .try_into()
+                        .expect("4 bytes"),
+                )
             })
         })
         .collect()
@@ -733,14 +747,24 @@ fn quasi_delta(
     same_as_previous: impl Fn(usize) -> bool,
     encoding: IdEncoding,
 ) -> Vec<u32> {
-    (0..parents.len())
-        .map(|i| {
-            if encoding == IdEncoding::Transport && i > 0 && same_as_previous(i) {
-                parents[i] - parents[i - 1]
-            } else {
-                parents[i]
-            }
-        })
+    if encoding != IdEncoding::Transport {
+        return parents.to_vec();
+    }
+    let mut raw = Vec::with_capacity(size_of_val(parents));
+    let mut same = Vec::with_capacity(parents.len());
+    for (i, &p) in parents.iter().enumerate() {
+        raw.extend_from_slice(&p.to_le_bytes());
+        same.push(u8::from(i > 0 && same_as_previous(i)));
+    }
+    let mut encoded = vec![0u8; raw.len()];
+    let status = crate::binding::otap_quasi_encode(&raw, &same, &mut encoded);
+    debug_assert_eq!(status, ID_OK);
+    encoded
+        .as_chunks::<{ size_of::<u32>() }>()
+        .0
+        .iter()
+        .copied()
+        .map(u32::from_le_bytes)
         .collect()
 }
 fn to_u16(v: Vec<Option<u32>>) -> Vec<Option<u16>> {

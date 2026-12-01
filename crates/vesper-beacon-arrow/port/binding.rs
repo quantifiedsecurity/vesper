@@ -14,10 +14,14 @@ unsafe extern "C" {
     fn vesper_beacon_arrow_otap_attr_fingerprint_str(bytes: *mut u64, out: *mut u64) -> i64;
     fn vesper_beacon_arrow_otap_attr_key_check(key: *mut u64, max_key_bytes: i64) -> i64;
     fn vesper_beacon_arrow_otap_cbor_scan(bytes: *mut u64, budget: i64, node_weight: i64, max_depth: i64) -> i64;
+    fn vesper_beacon_arrow_otap_delta_decode(values: *mut u64, valid: *mut u64, max_id: i64, out: *mut u64) -> i64;
+    fn vesper_beacon_arrow_otap_delta_encode(ids: *mut u64, valid: *mut u64, out: *mut u64) -> i64;
     fn vesper_beacon_arrow_otap_frame_header_encode(len: i64, out: *mut u64) -> i64;
     fn vesper_beacon_arrow_otap_frame_header_parse(header: *mut u64, max_len: i64, body_len: *mut u64) -> i64;
     fn vesper_beacon_arrow_otap_ipc_check_buffer_desc(offset: i64, length: i64, body_len: i64) -> i64;
     fn vesper_beacon_arrow_otap_ipc_message_prefix(bytes: *mut u64, meta_len: *mut u64) -> i64;
+    fn vesper_beacon_arrow_otap_quasi_decode(values: *mut u64, same: *mut u64, max_id: i64, out: *mut u64) -> i64;
+    fn vesper_beacon_arrow_otap_quasi_encode(parents: *mut u64, same: *mut u64, out: *mut u64) -> i64;
     fn vesper_beacon_arrow_span_stream_into(wide: *mut u64, narrow: *mut u64, rows: i64, out: *mut u64) -> i64;
     fn vesper_beacon_arrow_span_stream_len(rows: i64) -> i64;
 }
@@ -61,6 +65,24 @@ pub fn otap_cbor_scan(bytes: &[u8], budget: u64, node_weight: u64, max_depth: u6
     raw as u64
 }
 
+/// Calls `otap_delta_decode` of the Vesper library `beacon_arrow` (`vesper_beacon_arrow_otap_delta_decode`).
+pub fn otap_delta_decode(values: &[u8], valid: &[u8], max_id: u64, out: &mut [u8]) -> u64 {
+    // SAFETY: `vesper_beacon_arrow_otap_delta_decode` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(values, |view_values| vesper_port_abi::with_slice(valid, |view_valid| vesper_port_abi::with_slice_mut(out, |view_out| unsafe { vesper_beacon_arrow_otap_delta_decode(view_values, view_valid, max_id as i64, view_out) })));
+    raw as u64
+}
+
+/// Calls `otap_delta_encode` of the Vesper library `beacon_arrow` (`vesper_beacon_arrow_otap_delta_encode`).
+pub fn otap_delta_encode(ids: &[u8], valid: &[u8], out: &mut [u8]) -> u64 {
+    // SAFETY: `vesper_beacon_arrow_otap_delta_encode` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(ids, |view_ids| vesper_port_abi::with_slice(valid, |view_valid| vesper_port_abi::with_slice_mut(out, |view_out| unsafe { vesper_beacon_arrow_otap_delta_encode(view_ids, view_valid, view_out) })));
+    raw as u64
+}
+
 /// Calls `otap_frame_header_encode` of the Vesper library `beacon_arrow` (`vesper_beacon_arrow_otap_frame_header_encode`).
 pub fn otap_frame_header_encode(len: u64, out: &mut [u8]) -> u64 {
     // SAFETY: `vesper_beacon_arrow_otap_frame_header_encode` has exactly this signature in the export ABI; every
@@ -100,6 +122,24 @@ pub fn otap_ipc_message_prefix(bytes: &[u8], meta_len: &mut u64) -> u64 {
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_slice(bytes, |view_bytes| unsafe { vesper_beacon_arrow_otap_ipc_message_prefix(view_bytes, arg_meta_len.as_mut_ptr()) });
     *meta_len = <u64 as Abi>::get(&arg_meta_len);
+    raw as u64
+}
+
+/// Calls `otap_quasi_decode` of the Vesper library `beacon_arrow` (`vesper_beacon_arrow_otap_quasi_decode`).
+pub fn otap_quasi_decode(values: &[u8], same: &[u8], max_id: u64, out: &mut [u8]) -> u64 {
+    // SAFETY: `vesper_beacon_arrow_otap_quasi_decode` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(values, |view_values| vesper_port_abi::with_slice(same, |view_same| vesper_port_abi::with_slice_mut(out, |view_out| unsafe { vesper_beacon_arrow_otap_quasi_decode(view_values, view_same, max_id as i64, view_out) })));
+    raw as u64
+}
+
+/// Calls `otap_quasi_encode` of the Vesper library `beacon_arrow` (`vesper_beacon_arrow_otap_quasi_encode`).
+pub fn otap_quasi_encode(parents: &[u8], same: &[u8], out: &mut [u8]) -> u64 {
+    // SAFETY: `vesper_beacon_arrow_otap_quasi_encode` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(parents, |view_parents| vesper_port_abi::with_slice(same, |view_same| vesper_port_abi::with_slice_mut(out, |view_out| unsafe { vesper_beacon_arrow_otap_quasi_encode(view_parents, view_same, view_out) })));
     raw as u64
 }
 
