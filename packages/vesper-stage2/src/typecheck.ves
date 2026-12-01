@@ -72,6 +72,10 @@ const NONE32: u32 = 4294967295;
 const NONE64: u64 = 18446744073709551615;
 // Name prefix of the effects Stage 2 declares for foreign imports.
 const FOREIGN_EFFECT_PREFIX: Str = "Ffi$";
+// Rows reserved up front for each of the trait frontend's call tables, so
+// that recording one during a function allocates nothing a reset would free
+// (`typecheck_ast_traits`).
+const TRAIT_CALL_ROWS: u64 = 65536;
 const X_LITERAL: u8 = 1;
 const X_NAME: u8 = 2;
 const X_TUPLE: u8 = 3;
@@ -6133,6 +6137,71 @@ fn dummy_tc(k: Known) -> Tc {
     }
 }
 
+// The trait frontend's rows a function recorded past `n` (the lengths of
+// `calls`, `gcalls`, `pairs` and `cos` before it), copied into the heap
+// region now active and written back over the originals, as `rebuild_tc`
+// does for spans, calls and pairs. The row types are plain data, so nothing
+// the function allocated stays referenced.
+fn keep_trait_call_rows(inout rows: TraitCalls, n: (u64, u64, u64, u64)) {
+    let (n_calls, n_gcalls, n_pairs, n_cos) = n;
+    let mut calls = ChunkSeq::new[TraitCall]();
+    for i in n_calls..rows.calls.len() {
+        if let Option::Some(r) = rows.calls.try_get(i) {
+            calls.push(TraitCall { s0: r.s0, s1: r.s1, caller: r.caller, target: r.target, recv: r.recv, stub: r.stub, boxed: r.boxed, trait_name: r.trait_name, method: r.method });
+        }
+    }
+    let mut gcalls = ChunkSeq::new[GenCall]();
+    for i in n_gcalls..rows.gcalls.len() {
+        if let Option::Some(r) = rows.gcalls.try_get(i) {
+            gcalls.push(GenCall { s0: r.s0, s1: r.s1, caller: r.caller, callee: r.callee, v0: r.v0, vn: r.vn });
+        }
+    }
+    let mut pairs = ChunkSeq::new[Pair]();
+    for i in n_pairs..rows.pairs.len() {
+        if let Option::Some(r) = rows.pairs.try_get(i) {
+            pairs.push(Pair { name: r.name, ty: r.ty });
+        }
+    }
+    let mut cos = ChunkSeq::new[BoxCo]();
+    for i in n_cos..rows.cos.len() {
+        if let Option::Some(r) = rows.cos.try_get(i) {
+            cos.push(BoxCo { caller: r.caller, self_ty: r.self_ty, object: r.object });
+        }
+    }
+    for _ in 0..calls.len() {
+        let _ = rows.calls.pop();
+    }
+    for _ in 0..gcalls.len() {
+        let _ = rows.gcalls.pop();
+    }
+    for _ in 0..pairs.len() {
+        let _ = rows.pairs.pop();
+    }
+    for _ in 0..cos.len() {
+        let _ = rows.cos.pop();
+    }
+    for i in 0..calls.len() {
+        if let Option::Some(r) = calls.try_get(i) {
+            rows.calls.push(TraitCall { s0: r.s0, s1: r.s1, caller: r.caller, target: r.target, recv: r.recv, stub: r.stub, boxed: r.boxed, trait_name: r.trait_name, method: r.method });
+        }
+    }
+    for i in 0..gcalls.len() {
+        if let Option::Some(r) = gcalls.try_get(i) {
+            rows.gcalls.push(GenCall { s0: r.s0, s1: r.s1, caller: r.caller, callee: r.callee, v0: r.v0, vn: r.vn });
+        }
+    }
+    for i in 0..pairs.len() {
+        if let Option::Some(r) = pairs.try_get(i) {
+            rows.pairs.push(Pair { name: r.name, ty: r.ty });
+        }
+    }
+    for i in 0..cos.len() {
+        if let Option::Some(r) = cos.try_get(i) {
+            rows.cos.push(BoxCo { caller: r.caller, self_ty: r.self_ty, object: r.object });
+        }
+    }
+}
+
 fn rebuild_tc(
     sink old_tc: Tc,
     m: u64,
@@ -6143,7 +6212,8 @@ fn rebuild_tc(
     n_pairs: u64,
     n_nodes: u64,
     n_rows: u64,
-    n_effs: u64
+    n_effs: u64,
+    n_tcalls: (u64, u64, u64, u64)
 ) -> (Tc, u64) {
     let Tc {
         names: tc_names,
@@ -6193,7 +6263,7 @@ fn rebuild_tc(
         sugar_generic_count: tc_sugar_generic_count,
         tr: tc_tr,
         cur_fn: tc_cur_fn,
-        trait_calls: tc_trait_calls,
+        trait_calls: tc_trait_calls_in,
         lit_open: tc_lit_open,
         lit_uses: tc_lit_uses,
         lit_hints: tc_lit_hints,
@@ -6205,6 +6275,7 @@ fn rebuild_tc(
         loop_value: tc_loop_value,
         loop_value_lit: tc_loop_value_lit,
     } = old_tc;
+    let mut tc_trait_calls = tc_trait_calls_in;
     let mut tc_spans = tc_spans_in;
     let mut tc_calls = tc_calls_in;
     let mut tc_pairs = tc_pairs_in;
@@ -6260,6 +6331,7 @@ fn rebuild_tc(
             Option::None => {},
         }
     }
+    keep_trait_call_rows(inout tc_trait_calls, n_tcalls);
     let fresh_names = tc_names.clone_in_heap();
     let fresh_types = tc_types.clone_tail_in_heap(n_nodes, n_rows, n_effs);
     let fresh_tc = Tc {
@@ -6412,6 +6484,14 @@ pub fn typecheck_ast_traits(
     tc.spans.reserve(max_spans);
     tc.calls.reserve(max_calls);
     tc.pairs.reserve(max_pairs);
+    let mut max_tcalls = TRAIT_CALL_ROWS;
+    let mut max_gcalls = TRAIT_CALL_ROWS;
+    let mut max_tpairs = TRAIT_CALL_ROWS;
+    let mut max_cos = TRAIT_CALL_ROWS;
+    tc.trait_calls.calls.reserve(max_tcalls);
+    tc.trait_calls.gcalls.reserve(max_gcalls);
+    tc.trait_calls.pairs.reserve(max_tpairs);
+    tc.trait_calls.cos.reserve(max_cos);
     tc.env.reserve(1024);
     tc.marks.reserve(256);
     tc.scratch1.reserve(1024);
@@ -6455,6 +6535,12 @@ pub fn typecheck_ast_traits(
         let n_nodes = tc.types.nodes.len();
         let n_rows = tc.types.rows.len();
         let n_effs = tc.types.effs_len();
+        let n_tc_rows = (
+            tc.trait_calls.calls.len(),
+            tc.trait_calls.gcalls.len(),
+            tc.trait_calls.pairs.len(),
+            tc.trait_calls.cos.len()
+        );
         tc.cur_fn = f.name;
         check_fn_with_literal_typing(inout tc, in a, f, n_spans, n_calls, n_pairs);
         if tc.region_fault.is_some()
@@ -6491,12 +6577,16 @@ pub fn typecheck_ast_traits(
             && tc.lit_peak <= max_lit
             && tc.spans.len() < max_spans
             && tc.calls.len() < max_calls
-            && tc.pairs.len()
-                < max_pairs
-                // The trait frontend's records (`tc.trait_calls`) do not survive
-        // the reset: its first pass keeps the heap, and lib.ves
-        // `keep_first_pass` compacts what the second pass needs.
-        && !tc.tr.active && tc_perm < tc_perm_end {
+            && tc.pairs.len() < max_pairs
+            && tc.trait_calls.calls.len() < max_tcalls
+            && tc.trait_calls.gcalls.len() < max_gcalls
+            && tc.trait_calls.pairs.len() < max_tpairs
+            && tc.trait_calls.cos.len() < max_cos
+            // The trait frontend's first pass resets too: `rebuild_tc`
+            // moves the rows a function recorded into the retained arena,
+            // and lib.ves `keep_first_pass` compacts what the second pass
+            // needs. `tc.tr` is only read while checking.
+            && tc_perm < tc_perm_end {
             let mut dtc = dummy_tc(tc.world.k);
             swap(inout tc, inout dtc);
             let (ntc, next_perm) = rebuild_tc(
@@ -6509,7 +6599,8 @@ pub fn typecheck_ast_traits(
                 n_pairs,
                 n_nodes,
                 n_rows,
-                n_effs
+                n_effs,
+                n_tc_rows
             );
             let mut mtc = ntc;
             tc_perm = next_perm;
@@ -6535,6 +6626,15 @@ pub fn typecheck_ast_traits(
             tc.spans.reserve(max_spans);
             tc.calls.reserve(max_calls);
             tc.pairs.reserve(max_pairs);
+            // Doubled, so a table that keeps growing leaves few dead copies.
+            max_tcalls = wrapping_add(tc.trait_calls.calls.len(), max_tcalls);
+            max_gcalls = wrapping_add(tc.trait_calls.gcalls.len(), max_gcalls);
+            max_tpairs = wrapping_add(tc.trait_calls.pairs.len(), max_tpairs);
+            max_cos = wrapping_add(tc.trait_calls.cos.len(), max_cos);
+            tc.trait_calls.calls.reserve(max_tcalls);
+            tc.trait_calls.gcalls.reserve(max_gcalls);
+            tc.trait_calls.pairs.reserve(max_tpairs);
+            tc.trait_calls.cos.reserve(max_cos);
             max_names = wrapping_add(tc.names.len(), 16384);
             max_text = wrapping_add(tc.names.text_len(), 262144);
             tc.names.reserve_names(max_names, max_text);
