@@ -31,7 +31,7 @@
 
 use std::ffi::CString;
 use std::fmt;
-use std::mem::{size_of, zeroed};
+use std::mem::{align_of, size_of, zeroed};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -110,6 +110,9 @@ fn setsockopt<T>(fd: RawFd, name: i32, value: &T, step: &'static str) -> Result<
     Ok(())
 }
 
+/// The descriptor `mmap(2)` takes for an anonymous mapping.
+const ANONYMOUS_MAP_FD: RawFd = -1;
+
 /// An owned memory mapping.
 struct Mmap {
     ptr: NonNull<u8>,
@@ -127,7 +130,7 @@ impl Mmap {
             Some(fd) => (libc::MAP_SHARED | libc::MAP_POPULATE, fd),
             None => (
                 libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_POPULATE,
-                -1,
+                ANONYMOUS_MAP_FD,
             ),
         };
         let offset = libc::off_t::try_from(offset).map_err(|_| AfXdpError {
@@ -249,16 +252,16 @@ impl<T: KernelEntry> KernelRing<T> {
             // SAFETY: `offset + width <= len`, inside the mapping.
             Ok(unsafe { map.ptr.add(offset) })
         };
-        let producer = at(off.producer, 4)?.cast::<AtomicU32>();
-        let consumer = at(off.consumer, 4)?.cast::<AtomicU32>();
-        let flags = at(off.flags, 4)?.cast::<AtomicU32>();
+        let producer = at(off.producer, size_of::<AtomicU32>())?.cast::<AtomicU32>();
+        let consumer = at(off.consumer, size_of::<AtomicU32>())?.cast::<AtomicU32>();
+        let flags = at(off.flags, size_of::<AtomicU32>())?.cast::<AtomicU32>();
         let desc = at(off.desc, 0)?.cast::<T::Raw>();
         for p in [
             producer.as_ptr() as usize,
             consumer.as_ptr() as usize,
             flags.as_ptr() as usize,
         ] {
-            if p % 4 != 0 {
+            if p % align_of::<AtomicU32>() != 0 {
                 return Err(AfXdpError {
                     step,
                     errno: libc::EFAULT,
@@ -742,10 +745,13 @@ struct BpfInsn {
     imm: i32,
 }
 
+/// `struct bpf_insn` keeps the source register in the high nibble of `regs`.
+const BPF_SRC_REG_SHIFT: u8 = 4;
+
 const fn insn(code: u8, dst: u8, src: u8, off: i16, imm: i32) -> BpfInsn {
     BpfInsn {
         code,
-        regs: (src << 4) | dst,
+        regs: (src << BPF_SRC_REG_SHIFT) | dst,
         off,
         imm,
     }
@@ -761,6 +767,77 @@ const BPF_XDP: u32 = 37;
 const XDP_FLAGS_SKB_MODE: u32 = 1 << 1;
 const BPF_FUNC_REDIRECT_MAP: i32 = 51;
 const XDP_PASS: i32 = 2;
+/// `BPF_OBJ_NAME_LEN`: the size of `bpf_attr`'s `prog_name`.
+const BPF_OBJ_NAME_LEN: usize = 16;
+/// `src` of a 64-bit immediate load whose immediate is a map descriptor.
+const BPF_PSEUDO_MAP_FD: u8 = 1;
+
+// eBPF opcode parts that classic BPF (and so libc) does not define
+// (`linux/bpf.h`).
+const BPF_ALU64: u32 = 0x07;
+const BPF_DW: u32 = 0x18;
+const BPF_MOV: u32 = 0xb0;
+const BPF_JNE: u32 = 0x50;
+const BPF_CALL: u32 = 0x80;
+const BPF_EXIT: u32 = 0x90;
+
+// The opcodes of the redirect program.
+const LDX_MEM_W: u8 = (libc::BPF_LDX | libc::BPF_MEM | libc::BPF_W) as u8;
+const LDX_MEM_H: u8 = (libc::BPF_LDX | libc::BPF_MEM | libc::BPF_H) as u8;
+const LDX_MEM_B: u8 = (libc::BPF_LDX | libc::BPF_MEM | libc::BPF_B) as u8;
+const LD_IMM_DW: u8 = (libc::BPF_LD | libc::BPF_IMM | BPF_DW) as u8;
+const ALU64_MOV_X: u8 = (BPF_ALU64 | BPF_MOV | libc::BPF_X) as u8;
+const ALU64_MOV_K: u8 = (BPF_ALU64 | BPF_MOV | libc::BPF_K) as u8;
+const ALU64_ADD_K: u8 = (BPF_ALU64 | libc::BPF_ADD | libc::BPF_K) as u8;
+const ALU64_AND_K: u8 = (BPF_ALU64 | libc::BPF_AND | libc::BPF_K) as u8;
+const JMP_JGT_X: u8 = (libc::BPF_JMP | libc::BPF_JGT | libc::BPF_X) as u8;
+const JMP_JNE_K: u8 = (libc::BPF_JMP | BPF_JNE | libc::BPF_K) as u8;
+const JMP_CALL: u8 = (libc::BPF_JMP | BPF_CALL) as u8;
+const JMP_EXIT: u8 = (libc::BPF_JMP | BPF_EXIT) as u8;
+
+// eBPF registers (`BPF_REG_0`..): r0 holds the return value, r1 the context
+// on entry and the first helper argument, r2 and r3 the next arguments.
+const BPF_REG_0: u8 = 0;
+const BPF_REG_1: u8 = 1;
+const BPF_REG_2: u8 = 2;
+const BPF_REG_3: u8 = 3;
+const BPF_REG_4: u8 = 4;
+const BPF_REG_5: u8 = 5;
+
+// Field offsets in `struct xdp_md`, the program's context.
+const XDP_MD_DATA: i16 = 0;
+const XDP_MD_DATA_END: i16 = 4;
+const XDP_MD_RX_QUEUE_INDEX: i16 = 16;
+
+// Packet layout the program matches: Ethernet, IPv4 without options, UDP.
+/// Offset of the EtherType, after the destination and source MACs.
+const ETHERTYPE_OFFSET: i16 = 2 * libc::ETH_ALEN as i16;
+/// Offset of the IPv4 header.
+const IPV4_OFFSET: i16 = libc::ETH_HLEN as i16;
+/// The IPv4 version, in the high nibble of the header's first byte.
+const IPV4_VERSION: i32 = 4;
+const IPV4_VERSION_SHIFT: i32 = 4;
+/// The IPv4 header length, in 32-bit words, of a header without options.
+const IPV4_MIN_IHL: i32 = 5;
+const IPV4_HEADER_LEN: i16 = (IPV4_MIN_IHL * size_of::<u32>() as i32) as i16;
+/// The first byte of an IPv4 header without options.
+const IPV4_VERSION_IHL: i32 = (IPV4_VERSION << IPV4_VERSION_SHIFT) | IPV4_MIN_IHL;
+/// Offsets of the fragment field and the protocol in the IPv4 header.
+const IPV4_FRAG_OFF_FIELD: i16 = 6;
+const IPV4_PROTOCOL_FIELD: i16 = 9;
+/// The IPv4 more-fragments flag and fragment-offset mask.
+const IP_MF: u16 = 0x2000;
+const IP_OFFMASK: u16 = 0x1fff;
+/// Offset of the destination port in the UDP header.
+const UDP_DEST_FIELD: i16 = 2;
+const UDP_DEST_OFFSET: i16 = IPV4_OFFSET + IPV4_HEADER_LEN + UDP_DEST_FIELD;
+/// Bytes the program reads: through the end of the UDP destination port.
+const MATCHED_HEADERS_LEN: i16 = UDP_DEST_OFFSET + size_of::<u16>() as i16;
+
+/// The one queue (and XSKMAP key) the redirect program serves.
+const REDIRECT_QUEUE_ID: u32 = 0;
+/// Name the program is loaded under.
+const PROG_NAME: &[u8] = b"vesper_xsk";
 
 #[repr(C)]
 #[derive(Default)]
@@ -794,7 +871,7 @@ struct ProgLoadAttr {
     log_buf: u64,
     kern_version: u32,
     prog_flags: u32,
-    prog_name: [u8; 16],
+    prog_name: [u8; BPF_OBJ_NAME_LEN],
     prog_ifindex: u32,
     expected_attach_type: u32,
 }
@@ -849,21 +926,21 @@ impl XdpRedirect {
     pub fn attach_udp_port(xsk: &AfXdpBackend, udp_dst_port: u16) -> Result<Self, AfXdpError> {
         let mut create = MapCreateAttr {
             map_type: BPF_MAP_TYPE_XSKMAP,
-            key_size: 4,
-            value_size: 4,
+            key_size: size_of::<u32>() as u32,
+            value_size: size_of::<u32>() as u32,
             max_entries: 1,
             map_flags: 0,
         };
         // The program redirects with key = rx_queue_index and the map has
         // one entry, so only queue 0 is supported.
-        if xsk.queue_id() != 0 {
+        if xsk.queue_id() != REDIRECT_QUEUE_ID {
             return Err(AfXdpError {
                 step: "XdpRedirect supports queue 0 only",
                 errno: libc::EINVAL,
             });
         }
         let map = bpf_fd(BPF_MAP_CREATE, &mut create, "bpf(BPF_MAP_CREATE, XSKMAP)")?;
-        let key: u32 = 0;
+        let key: u32 = REDIRECT_QUEUE_ID;
         let value: u32 = xsk.raw_fd() as u32;
         let mut update = MapUpdateAttr {
             map_fd: map.as_raw_fd() as u32,
@@ -874,37 +951,59 @@ impl XdpRedirect {
         bpf_raw(BPF_MAP_UPDATE_ELEM, &mut update, "bpf(BPF_MAP_UPDATE_ELEM)")?;
         let port_le = i32::from(udp_dst_port.swap_bytes());
         let map_fd = map.as_raw_fd();
+        // Header fields are loaded in network byte order on a little-endian
+        // host, so constants compared with them are byte-swapped, as is the port.
+        let ethertype_ipv4 = i32::from((libc::ETH_P_IP as u16).swap_bytes());
+        let fragment_bits = i32::from((IP_MF | IP_OFFMASK).swap_bytes());
         // Unsupported layouts (IP options, fragments) pass to the stack
-        // unchanged rather than being matched at a wrong offset.
+        // unchanged rather than being matched at a wrong offset. Each jump
+        // offset counts the instructions it skips to reach `pass`.
         let program = [
-            insn(0x61, 2, 1, 0, 0),        // r2 = ctx->data
-            insn(0x61, 3, 1, 4, 0),        // r3 = ctx->data_end
-            insn(0xbf, 4, 2, 0, 0),        // r4 = r2
-            insn(0x07, 4, 0, 0, 38),       // r4 += 38 (eth + 20-byte ipv4 + udp dst port)
-            insn(0x2d, 4, 3, 17, 0),       // if r4 > r3 goto pass
-            insn(0x69, 5, 2, 12, 0),       // r5 = ethertype
-            insn(0x55, 5, 0, 15, 0x0008),  // if r5 != htons(0x0800) goto pass
-            insn(0x71, 5, 2, 14, 0),       // r5 = version/IHL
-            insn(0x55, 5, 0, 13, 0x45),    // if r5 != (v4, IHL 5) goto pass
-            insn(0x69, 5, 2, 20, 0),       // r5 = flags/fragment offset
-            insn(0x57, 5, 0, 0, 0xff3f),   // r5 &= htons(MF | offset)
-            insn(0x55, 5, 0, 10, 0),       // if fragmented goto pass
-            insn(0x71, 5, 2, 23, 0),       // r5 = ip protocol
-            insn(0x55, 5, 0, 8, 17),       // if r5 != UDP goto pass
-            insn(0x69, 5, 2, 36, 0),       // r5 = udp dst port
-            insn(0x55, 5, 0, 6, port_le),  // if r5 != port goto pass
-            insn(0x61, 2, 1, 16, 0),       // r2 = ctx->rx_queue_index
-            insn(0x18, 1, 1, 0, map_fd),   // r1 = map (pseudo map fd), low half
-            insn(0, 0, 0, 0, 0),           //   high half
-            insn(0xb7, 3, 0, 0, XDP_PASS), // r3 = XDP_PASS on miss
-            insn(0x85, 0, 0, 0, BPF_FUNC_REDIRECT_MAP),
-            insn(0x95, 0, 0, 0, 0),        // exit
-            insn(0xb7, 0, 0, 0, XDP_PASS), // pass: r0 = XDP_PASS
-            insn(0x95, 0, 0, 0, 0),        // exit
+            insn(LDX_MEM_W, BPF_REG_2, BPF_REG_1, XDP_MD_DATA, 0), // r2 = ctx->data
+            insn(LDX_MEM_W, BPF_REG_3, BPF_REG_1, XDP_MD_DATA_END, 0), // r3 = ctx->data_end
+            insn(ALU64_MOV_X, BPF_REG_4, BPF_REG_2, 0, 0),         // r4 = r2
+            // r4 += eth + 20-byte ipv4 + udp dst port
+            insn(ALU64_ADD_K, BPF_REG_4, 0, 0, i32::from(MATCHED_HEADERS_LEN)),
+            insn(JMP_JGT_X, BPF_REG_4, BPF_REG_3, 17, 0), // if r4 > r3 goto pass
+            insn(LDX_MEM_H, BPF_REG_5, BPF_REG_2, ETHERTYPE_OFFSET, 0), // r5 = ethertype
+            insn(JMP_JNE_K, BPF_REG_5, 0, 15, ethertype_ipv4), // if r5 != htons(ETH_P_IP) goto pass
+            insn(LDX_MEM_B, BPF_REG_5, BPF_REG_2, IPV4_OFFSET, 0), // r5 = version/IHL
+            insn(JMP_JNE_K, BPF_REG_5, 0, 13, IPV4_VERSION_IHL), // if r5 != (v4, IHL 5) goto pass
+            // r5 = flags/fragment offset
+            insn(
+                LDX_MEM_H,
+                BPF_REG_5,
+                BPF_REG_2,
+                IPV4_OFFSET + IPV4_FRAG_OFF_FIELD,
+                0,
+            ),
+            insn(ALU64_AND_K, BPF_REG_5, 0, 0, fragment_bits), // r5 &= htons(MF | offset)
+            insn(JMP_JNE_K, BPF_REG_5, 0, 10, 0),              // if fragmented goto pass
+            // r5 = ip protocol
+            insn(
+                LDX_MEM_B,
+                BPF_REG_5,
+                BPF_REG_2,
+                IPV4_OFFSET + IPV4_PROTOCOL_FIELD,
+                0,
+            ),
+            insn(JMP_JNE_K, BPF_REG_5, 0, 8, libc::IPPROTO_UDP), // if r5 != UDP goto pass
+            insn(LDX_MEM_H, BPF_REG_5, BPF_REG_2, UDP_DEST_OFFSET, 0), // r5 = udp dst port
+            insn(JMP_JNE_K, BPF_REG_5, 0, 6, port_le),           // if r5 != port goto pass
+            // r2 = ctx->rx_queue_index
+            insn(LDX_MEM_W, BPF_REG_2, BPF_REG_1, XDP_MD_RX_QUEUE_INDEX, 0),
+            // r1 = map (pseudo map fd), low half
+            insn(LD_IMM_DW, BPF_REG_1, BPF_PSEUDO_MAP_FD, 0, map_fd),
+            insn(0, 0, 0, 0, 0),                          //   high half
+            insn(ALU64_MOV_K, BPF_REG_3, 0, 0, XDP_PASS), // r3 = XDP_PASS on miss
+            insn(JMP_CALL, 0, 0, 0, BPF_FUNC_REDIRECT_MAP),
+            insn(JMP_EXIT, 0, 0, 0, 0),                   // exit
+            insn(ALU64_MOV_K, BPF_REG_0, 0, 0, XDP_PASS), // pass: r0 = XDP_PASS
+            insn(JMP_EXIT, 0, 0, 0, 0),                   // exit
         ];
         let license = b"GPL\0";
-        let mut name = [0u8; 16];
-        name[..10].copy_from_slice(b"vesper_xsk");
+        let mut name = [0u8; BPF_OBJ_NAME_LEN];
+        name[..PROG_NAME.len()].copy_from_slice(PROG_NAME);
         let mut load = ProgLoadAttr {
             prog_type: BPF_PROG_TYPE_XDP,
             insn_cnt: program.len() as u32,

@@ -27,6 +27,15 @@ use crate::record::RawRecord;
 use crate::request::{MacroRequest, RequestError, RunnerLimits};
 
 const RUN_PREFIX: &str = "macro-run-";
+/// Attempts at a fresh run directory name before giving up.
+const SCRATCH_DIR_ATTEMPTS: usize = 16;
+/// The run directory mounted as the guest output directory.
+pub(crate) const OUTPUT_DIR: &str = "out";
+/// Prefix of the run directory each input snapshot is materialized into,
+/// followed by its mount index.
+pub(crate) const INPUT_DIR_PREFIX: &str = "in-";
+/// Operation named by an error creating a run directory.
+const CREATE_RUN_DIRECTORY: &str = "create run directory";
 
 /// How the execution cache is used.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -474,12 +483,12 @@ impl MacroRunner {
     fn run(&self, prepared: &PreparedExecution) -> Result<(RawRecord, Vec<u8>), RunnerError> {
         let req = &prepared.request;
         let run = ScratchDir::create(&self.scratch)?;
-        let out = run.path.join("out");
+        let out = run.path.join(OUTPUT_DIR);
         fs::create_dir(&out).map_err(io("create output", &out))?;
         let mut config = StepConfig::new(&out);
         let mut materialized = Vec::new();
         for (i, (guest, tree)) in prepared.mounts.iter().enumerate() {
-            let dir = run.path.join(format!("in-{i}"));
+            let dir = run.path.join(format!("{INPUT_DIR_PREFIX}{i}"));
             self.store
                 .materialize(tree, &dir, MaterializeOptions::default())?;
             config = config.input(&dir, guest);
@@ -575,7 +584,7 @@ struct ScratchDir {
 impl ScratchDir {
     fn create(parent: &Path) -> Result<Self, RunnerError> {
         static NEXT: AtomicU64 = AtomicU64::new(0);
-        for _ in 0..16 {
+        for _ in 0..SCRATCH_DIR_ATTEMPTS {
             let nanos = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_nanos())
@@ -589,11 +598,11 @@ impl ScratchDir {
             match fs::create_dir(&path) {
                 Ok(()) => return Ok(Self { path }),
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(e) => return Err(io("create run directory", &path)(e)),
+                Err(e) => return Err(io(CREATE_RUN_DIRECTORY, &path)(e)),
             }
         }
         Err(RunnerError::Io {
-            op: "create run directory",
+            op: CREATE_RUN_DIRECTORY,
             path: parent.to_owned(),
             source: std::io::Error::from(std::io::ErrorKind::AlreadyExists),
         })

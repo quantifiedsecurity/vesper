@@ -48,6 +48,7 @@ mod record;
 mod request;
 mod runner;
 mod session;
+mod wire;
 
 pub use error::RunnerError;
 pub use identity::HostIdentity;

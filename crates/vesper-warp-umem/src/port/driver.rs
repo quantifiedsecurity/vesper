@@ -11,8 +11,7 @@ use crate::config::UmemConfig;
 use crate::error::{Refused, RxRejected, UmemError};
 use crate::frame::{InFlightQuicPkt, Ledger, RxHarvested, Submitted, TxStaged, UmemFrame};
 
-/// Packet numbers are below 2^62 (shared wave-four vocabulary, RFC 9000 §17.1).
-pub const MAX_PACKET_NUMBER_EXCLUSIVE: u64 = 1 << 62;
+pub use crate::frame::MAX_PACKET_NUMBER_EXCLUSIVE;
 
 /// Device-side access the driver needs. Sealed: only the driver reaches the
 /// Vesper device and the UMEM bytes.

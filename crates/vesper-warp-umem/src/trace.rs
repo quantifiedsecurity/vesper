@@ -30,6 +30,13 @@ pub enum Location {
     Leaked,
 }
 
+// The `side` of a `ConservationError::SideMismatch`: the driver-side
+// location whose count the auditor compares, shared with the Vesper build's
+// code-to-name table.
+pub(crate) const FREE_LIST_SIDE: &str = "free list";
+pub(crate) const KERNEL_RX_SIDE: &str = "kernel receive side";
+pub(crate) const KERNEL_TX_SIDE: &str = "kernel transmit side";
+
 pub const LOCATIONS: [Location; 11] = [
     Location::Free,
     Location::FillRing,

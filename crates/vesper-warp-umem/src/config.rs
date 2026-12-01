@@ -14,6 +14,27 @@ pub const MAX_RING_SIZE: u32 = 1 << 20;
 /// Upper bound for the number of frames.
 pub const MAX_FRAMES: u32 = 1 << 20;
 
+/// Frame size of [`UmemConfig::with_frames`] (libxdp `XSK_UMEM__DEFAULT_FRAME_SIZE`).
+const DEFAULT_FRAME_SIZE: u32 = 4096;
+/// Rx, tx and completion ring size of [`UmemConfig::with_frames`] (libxdp
+/// `XSK_RING_CONS__DEFAULT_NUM_DESCS` and `XSK_RING_PROD__DEFAULT_NUM_DESCS`).
+const DEFAULT_RING_SIZE: u32 = 2048;
+
+/// Packets the software NIC handles per step, for each of its fill, tx and
+/// rx batches, until the caller changes them.
+pub(crate) const DEFAULT_SOFT_NIC_BATCH: u32 = 64;
+
+// The `InvalidConfig` messages of `UmemConfig::validate`, `UmemConfig::umem_len`
+// and `Xsk::new`, shared with the Vesper build's code-to-message table.
+pub(crate) const FRAME_COUNT_MESSAGE: &str = "frame_count must be in 1..=2^20";
+pub(crate) const FRAME_SIZE_MESSAGE: &str = "frame_size must be a power of two in 2048..=32768";
+pub(crate) const HEADROOM_MESSAGE: &str = "headroom leaves fewer than 64 payload bytes";
+pub(crate) const RING_SIZE_MESSAGE: &str = "ring sizes must be powers of two up to 2^20";
+pub(crate) const FILL_RING_MESSAGE: &str = "fill ring must be able to hold every frame";
+pub(crate) const UMEM_OVERFLOW_MESSAGE: &str = "UMEM size overflows";
+pub(crate) const BACKEND_GEOMETRY_MESSAGE: &str =
+    "backend UMEM or ring sizes differ from the config";
+
 /// Geometry of one UMEM and its four rings.
 ///
 /// The UMEM is `frame_count` chunks of `frame_size` bytes each (aligned-chunk
@@ -46,12 +67,12 @@ impl UmemConfig {
         let fill_size = frame_count.max(1).checked_next_power_of_two().unwrap_or(0);
         Self {
             frame_count,
-            frame_size: 4096,
+            frame_size: DEFAULT_FRAME_SIZE,
             headroom: 0,
             fill_size,
-            rx_size: 2048,
-            tx_size: 2048,
-            completion_size: 2048,
+            rx_size: DEFAULT_RING_SIZE,
+            tx_size: DEFAULT_RING_SIZE,
+            completion_size: DEFAULT_RING_SIZE,
         }
     }
 
@@ -70,16 +91,16 @@ impl UmemConfig {
     pub fn validate(&self) -> Result<(), UmemError> {
         let bad = |why| Err(UmemError::InvalidConfig(why));
         if self.frame_count == 0 || self.frame_count > MAX_FRAMES {
-            return bad("frame_count must be in 1..=2^20");
+            return bad(FRAME_COUNT_MESSAGE);
         }
         if !self.frame_size.is_power_of_two()
             || !(MIN_FRAME_SIZE..=MAX_FRAME_SIZE).contains(&self.frame_size)
         {
-            return bad("frame_size must be a power of two in 2048..=32768");
+            return bad(FRAME_SIZE_MESSAGE);
         }
         match self.frame_size.checked_sub(self.headroom) {
             Some(payload) if payload >= MIN_FRAME_PAYLOAD => {}
-            _ => return bad("headroom leaves fewer than 64 payload bytes"),
+            _ => return bad(HEADROOM_MESSAGE),
         }
         for size in [
             self.fill_size,
@@ -88,11 +109,11 @@ impl UmemConfig {
             self.completion_size,
         ] {
             if !size.is_power_of_two() || size > MAX_RING_SIZE {
-                return bad("ring sizes must be powers of two up to 2^20");
+                return bad(RING_SIZE_MESSAGE);
             }
         }
         if self.fill_size < self.frame_count {
-            return bad("fill ring must be able to hold every frame");
+            return bad(FILL_RING_MESSAGE);
         }
         self.umem_len()?;
         Ok(())
@@ -103,7 +124,7 @@ impl UmemConfig {
         u64::from(self.frame_count)
             .checked_mul(u64::from(self.frame_size))
             .and_then(|len| usize::try_from(len).ok())
-            .ok_or(UmemError::InvalidConfig("UMEM size overflows"))
+            .ok_or(UmemError::InvalidConfig(UMEM_OVERFLOW_MESSAGE))
     }
 
     pub(crate) fn frame_shift(&self) -> u32 {

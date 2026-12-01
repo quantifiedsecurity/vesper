@@ -3,14 +3,13 @@
 use std::sync::Arc;
 
 use super::ring::{ConsumerRing, ProducerRing, push_one};
-use crate::config::UmemConfig;
+use crate::config::{BACKEND_GEOMETRY_MESSAGE, UmemConfig};
 use crate::error::{DescError, Refused, RxRejected, UmemError};
 use crate::frame::{InFlightQuicPkt, Ledger, RxHarvested, Submitted, TxStaged, UmemFrame};
 use crate::trace::{Transition, TransitionKind};
 use crate::wire::XdpDesc;
 
-/// Packet numbers are below 2^62 (shared wave-four vocabulary, RFC 9000 §17.1).
-pub const MAX_PACKET_NUMBER_EXCLUSIVE: u64 = 1 << 62;
+pub use crate::frame::MAX_PACKET_NUMBER_EXCLUSIVE;
 
 /// Device-side access the driver needs. Sealed: the trait is not nameable
 /// outside this crate, so its methods (raw UMEM bytes and the rings) cannot
@@ -191,9 +190,7 @@ impl<B: XskBackend> Xsk<B> {
             && backend.tx().size() == config.tx_size
             && backend.completion().size() == config.completion_size;
         if !same_geometry {
-            return Err(UmemError::InvalidConfig(
-                "backend UMEM or ring sizes differ from the config",
-            ));
+            return Err(UmemError::InvalidConfig(BACKEND_GEOMETRY_MESSAGE));
         }
         let umem_len = config.chunk_base(config.frame_count);
         Ok(Self {

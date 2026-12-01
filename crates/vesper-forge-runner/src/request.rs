@@ -6,7 +6,10 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 use vesper_loom_sandbox::{Determinism, OUTPUT_GUEST_PATH, ResourceLimits, StepKind};
 
-use crate::record::RecordLimits;
+use crate::record::{DIAGNOSTIC, HEADER, RecordLimits, SCOPE, STDIO_STREAMS, TEXT_SECTIONS, TOKEN};
+
+/// Longest exported entry point name a request may name.
+pub(crate) const MAX_ENTRY_BYTES: usize = 256;
 
 /// The two macro step kinds. Build scripts are deliberately not
 /// representable: they belong to `vesper-loom-build`.
@@ -116,7 +119,7 @@ impl MacroRequest {
     /// lookup.
     pub fn validate(&self, caps: &RunnerLimits) -> Result<(), RequestError> {
         if self.entry.is_empty()
-            || self.entry.len() > 256
+            || self.entry.len() > MAX_ENTRY_BYTES
             || self.entry.chars().any(char::is_control)
         {
             return Err(RequestError::BadEntry);
@@ -220,12 +223,12 @@ fn is_prefix(a: &[&str], b: &[&str]) -> bool {
 
 fn worst_case_record(l: &RecordLimits) -> Option<usize> {
     let t = &l.transport;
-    (4 + 4 + 32 + 8 + 8 + 24usize)
-        .checked_add(t.max_tokens.checked_mul(31)?)?
-        .checked_add(t.max_diagnostics.checked_mul(18)?)?
-        .checked_add(t.max_total_scopes.checked_mul(4)?)?
-        .checked_add(t.max_text_bytes.checked_mul(2)?)?
-        .checked_add(l.max_stdio_bytes.checked_mul(2)?)
+    HEADER
+        .checked_add(t.max_tokens.checked_mul(TOKEN)?)?
+        .checked_add(t.max_diagnostics.checked_mul(DIAGNOSTIC)?)?
+        .checked_add(t.max_total_scopes.checked_mul(SCOPE)?)?
+        .checked_add(t.max_text_bytes.checked_mul(TEXT_SECTIONS)?)?
+        .checked_add(l.max_stdio_bytes.checked_mul(STDIO_STREAMS)?)
 }
 
 /// Upper bounds a runner accepts for any request. They bound host

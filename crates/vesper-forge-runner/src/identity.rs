@@ -22,7 +22,39 @@ use vesper_loom_sandbox::transport::{PROTOCOL_VERSION, WIT_PACKAGE, WIT_SOURCE};
 
 use crate::record::RECORD_SCHEMA_VERSION;
 
+/// Marks a value that could not be determined; `build.rs` writes the same
+/// text.
 const UNKNOWN: &str = "unknown";
+
+/// BLAKE3 derive-key contexts of the executable and mapped-object digests.
+const EXECUTABLE_CONTEXT: &str = "vesper-forge-runner 2026-11 executable";
+#[cfg(target_os = "linux")]
+const MAPPED_OBJECTS_CONTEXT: &str = "vesper-forge-runner 2026-11 mapped-objects";
+#[cfg(target_os = "linux")]
+const MAPPED_OBJECT_CONTEXT: &str = "vesper-forge-runner 2026-11 mapped-object";
+
+/// Read buffer for hashing a file.
+const DIGEST_BUFFER_BYTES: usize = 1 << 16;
+
+#[cfg(target_os = "linux")]
+const PROC_SELF_EXE: &str = "/proc/self/exe";
+#[cfg(target_os = "linux")]
+const PROC_SELF_MAPS: &str = "/proc/self/maps";
+/// Index of the permissions field of a `/proc/self/maps` line.
+#[cfg(target_os = "linux")]
+const MAPS_PERMS_FIELD: usize = 1;
+/// Fields between the permissions and the path: offset, dev, inode.
+#[cfg(target_os = "linux")]
+const MAPS_FIELDS_BEFORE_PATH: usize = 3;
+/// Permission letter of an executable mapping.
+#[cfg(target_os = "linux")]
+const EXECUTE_PERMISSION: char = 'x';
+/// Suffix the kernel appends to the path of a replaced or deleted mapping.
+#[cfg(target_os = "linux")]
+const DELETED_SUFFIX: &str = " (deleted)";
+/// Label of an executable located with `std::env::current_exe`.
+#[cfg(not(target_os = "linux"))]
+const CURRENT_EXE_SOURCE: &str = "current_exe";
 
 /// Complete identity of the executing host implementation.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -60,7 +92,7 @@ fn known(value: &'static str) -> Option<String> {
 
 fn digest_reader(context: &str, mut r: impl Read) -> std::io::Result<blake3::Hash> {
     let mut hasher = blake3::Hasher::new_derive_key(context);
-    let mut buf = vec![0u8; 1 << 16];
+    let mut buf = vec![0u8; DIGEST_BUFFER_BYTES];
     loop {
         let n = r.read(&mut buf)?;
         if n == 0 {
@@ -73,14 +105,17 @@ fn digest_reader(context: &str, mut r: impl Read) -> std::io::Result<blake3::Has
 
 fn executable_digest() -> (Option<String>, String) {
     #[cfg(target_os = "linux")]
-    let (file, source) = (File::open("/proc/self/exe"), "/proc/self/exe".to_owned());
+    let (file, source) = (File::open(PROC_SELF_EXE), PROC_SELF_EXE.to_owned());
     #[cfg(not(target_os = "linux"))]
     let (file, source) = match std::env::current_exe() {
-        Ok(p) => (File::open(&p), format!("current_exe {}", p.display())),
-        Err(e) => (Err(e), "current_exe".to_owned()),
+        Ok(p) => (
+            File::open(&p),
+            format!("{CURRENT_EXE_SOURCE} {}", p.display()),
+        ),
+        Err(e) => (Err(e), CURRENT_EXE_SOURCE.to_owned()),
     };
     let digest = file
-        .and_then(|f| digest_reader("vesper-forge-runner 2026-11 executable", f))
+        .and_then(|f| digest_reader(EXECUTABLE_CONTEXT, f))
         .ok()
         .map(|h| h.to_hex().to_string());
     (digest, source)
@@ -88,14 +123,13 @@ fn executable_digest() -> (Option<String>, String) {
 
 #[cfg(target_os = "linux")]
 fn mapped_objects_digest() -> Option<String> {
-    let maps = std::fs::read_to_string("/proc/self/maps").ok()?;
+    let maps = std::fs::read_to_string(PROC_SELF_MAPS).ok()?;
     let mut paths = std::collections::BTreeSet::new();
     for line in maps.lines() {
         let mut fields = line.split_whitespace();
-        let perms = fields.nth(1)?;
-        // offset, dev, inode
-        let path: Vec<&str> = fields.skip(3).collect();
-        if !perms.contains('x') || path.is_empty() {
+        let perms = fields.nth(MAPS_PERMS_FIELD)?;
+        let path: Vec<&str> = fields.skip(MAPS_FIELDS_BEFORE_PATH).collect();
+        if !perms.contains(EXECUTE_PERMISSION) || path.is_empty() {
             continue;
         }
         let path = path.join(" ");
@@ -108,14 +142,14 @@ fn mapped_objects_digest() -> Option<String> {
     if paths.is_empty() {
         return None;
     }
-    let mut hasher = blake3::Hasher::new_derive_key("vesper-forge-runner 2026-11 mapped-objects");
+    let mut hasher = blake3::Hasher::new_derive_key(MAPPED_OBJECTS_CONTEXT);
     for path in &paths {
         // A replaced or deleted mapping cannot be re-read faithfully.
-        if path.ends_with(" (deleted)") {
+        if path.ends_with(DELETED_SUFFIX) {
             return None;
         }
         let file = File::open(path).ok()?;
-        let digest = digest_reader("vesper-forge-runner 2026-11 mapped-object", file).ok()?;
+        let digest = digest_reader(MAPPED_OBJECT_CONTEXT, file).ok()?;
         hasher.update(&(path.len() as u64).to_le_bytes());
         hasher.update(path.as_bytes());
         hasher.update(digest.as_bytes());

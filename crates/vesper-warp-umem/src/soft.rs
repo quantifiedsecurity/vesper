@@ -24,10 +24,18 @@ use std::collections::VecDeque;
 use super::driver::sealed::BackendAccess;
 use super::driver::{Xsk, XskBackend};
 use super::ring::{ProducerRing, Ring, pop_one, push_one};
-use crate::config::UmemConfig;
+use crate::config::{DEFAULT_SOFT_NIC_BATCH, UmemConfig};
 use crate::error::UmemError;
 use crate::trace::{Transition, TransitionKind};
 use crate::wire::XdpDesc;
+
+/// Initial room for queued faults (grows if more are injected).
+const FAULT_QUEUE_CAPACITY: usize = 16;
+/// Length of the spurious rx descriptor `Fault::RxOutOfRange` publishes.
+const SPURIOUS_RX_LEN: u32 = 64;
+/// Length of a descriptor that starts on a chunk's last byte and crosses its
+/// end by one byte (`Fault::RxHeadroomOverlap` with zero headroom).
+const CHUNK_END_CROSSING_LEN: u32 = 2;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SoftNicMode {
@@ -155,12 +163,12 @@ impl SoftNic {
             rx_pool: Vec::with_capacity(frames),
             nic_tx: VecDeque::with_capacity(frames),
             ingress: VecDeque::new(),
-            faults: VecDeque::with_capacity(16),
+            faults: VecDeque::with_capacity(FAULT_QUEUE_CAPACITY),
             stall_tx: 0,
             stall_completion: 0,
-            fill_batch: 64,
-            tx_batch: 64,
-            rx_batch: 64,
+            fill_batch: DEFAULT_SOFT_NIC_BATCH,
+            tx_batch: DEFAULT_SOFT_NIC_BATCH,
+            rx_batch: DEFAULT_SOFT_NIC_BATCH,
             stats: SoftNicStats::default(),
             trace: None,
         })
@@ -318,12 +326,12 @@ impl SoftNic {
                 &mut self.rx,
                 XdpDesc {
                     addr: self.umem_len + u64::from(headroom),
-                    len: 64,
+                    len: SPURIOUS_RX_LEN,
                     options: 0,
                 },
             ),
             Fault::RxHeadroomOverlap if headroom > 0 => real(self, headroom - 1, 1),
-            Fault::RxHeadroomOverlap => real(self, frame - 1, 2),
+            Fault::RxHeadroomOverlap => real(self, frame - 1, CHUNK_END_CROSSING_LEN),
             Fault::RxOverLength => real(self, headroom, frame - headroom + 1),
             Fault::RxZeroLength => real(self, headroom, 0),
             Fault::CompletionOutOfRange => push_one(&mut self.completion, self.umem_len),

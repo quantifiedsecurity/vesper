@@ -4,7 +4,8 @@
 use crate::{
     ExecOptions, MacroKind, MacroRequest,
     quote_key::PROFILE,
-    quote_runner::{QuoteRunner, RawExecution},
+    quote_runner::{MAX_COMPONENT_BYTES, QuoteRunner, RawExecution},
+    request::MAX_ENTRY_BYTES,
 };
 use std::ops::Range;
 use vesper_forge::quote_transport as adapter;
@@ -27,9 +28,9 @@ impl ComponentBinding {
     /// A trusted host binding, not a guest-provided attestation. It is separate
     /// from flat bindings and permanently bound to the structured profile.
     pub fn new(macro_def: DefId, request: &MacroRequest) -> Result<Self, Error> {
-        if request.component.len() > 16 << 20
+        if request.component.len() > MAX_COMPONENT_BYTES
             || request.entry.is_empty()
-            || request.entry.len() > 256
+            || request.entry.len() > MAX_ENTRY_BYTES
             || request.entry.chars().any(char::is_control)
         {
             return Err(Error::Binding);
@@ -49,7 +50,7 @@ impl ComponentBinding {
         self.profile
     }
     fn check(&self, request: &MacroRequest) -> Result<(), Error> {
-        if request.component.len() > 16 << 20
+        if request.component.len() > MAX_COMPONENT_BYTES
             || self.profile != PROFILE
             || self.kind != request.kind
             || self.entry != request.entry

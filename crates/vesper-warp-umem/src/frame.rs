@@ -44,6 +44,9 @@ impl FrameState for Submitted {
     const NAME: &'static str = "Submitted";
 }
 
+/// Packet numbers are below 2^62 (shared wave-four vocabulary, RFC 9000 §17.1).
+pub const MAX_PACKET_NUMBER_EXCLUSIVE: u64 = 1 << 62;
+
 /// Records dropped owners. Shared between a driver and its live owners;
 /// cloning the `Arc` per frame is an atomic increment, not an allocation.
 #[derive(Debug)]

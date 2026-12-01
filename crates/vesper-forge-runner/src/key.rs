@@ -30,6 +30,14 @@ use crate::request::MacroRequest;
 pub const KEY_SCHEMA_VERSION: u32 = 1;
 pub const RUNNER_NAME: &str = "vesper-forge-runner";
 
+/// Derivation input naming the exact component bytes.
+pub(crate) const COMPONENT_INPUT: &str = "component";
+/// Derivation input naming the canonical flat invocation.
+const INVOCATION_INPUT: &str = "invocation";
+/// Prefix of the derivation input naming each input snapshot, followed by
+/// its guest path.
+pub(crate) const MOUNT_INPUT_PREFIX: &str = "mount:";
+
 /// Canonical bytes of an invocation: `serde_json` emits fields in
 /// declaration order and sequences in order, and the transport definition
 /// is bound through the executable digest.
@@ -61,10 +69,10 @@ pub(crate) fn derivation_inputs(
         opt(k, v);
     }
     d = d
-        .with_input("component", component)
-        .with_input("invocation", invocation);
+        .with_input(COMPONENT_INPUT, component)
+        .with_input(INVOCATION_INPUT, invocation);
     for (guest, tree) in mounts {
-        d = d.with_input(format!("mount:{guest}"), *tree);
+        d = d.with_input(format!("{MOUNT_INPUT_PREFIX}{guest}"), *tree);
     }
     d
 }

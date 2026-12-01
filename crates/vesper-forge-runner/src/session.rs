@@ -22,6 +22,9 @@ use crate::runner::{CacheStatus, ExecOptions, MacroRunner};
 /// Version of the canonical approval-context encoding.
 pub const APPROVAL_CONTEXT_SCHEMA_VERSION: u32 = 1;
 
+/// BLAKE3 derive-key context of an [`ApprovalContextId`].
+const APPROVAL_CONTEXT_ID_CONTEXT: &str = "vesper-forge-runner 2026-11 approval-context";
+
 /// A name brought into a package's top-level environment
 /// ([`HygieneHost::declare_global`]).
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -79,7 +82,7 @@ pub struct ApprovalContext {
 
 /// Digest of an [`ApprovalContext`]'s canonical encoding.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-pub struct ApprovalContextId(pub [u8; 32]);
+pub struct ApprovalContextId(pub [u8; blake3::OUT_LEN]);
 
 impl fmt::Display for ApprovalContextId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -189,7 +192,7 @@ impl ApprovalContext {
 
     pub fn id(&self) -> Result<ApprovalContextId, ContextError> {
         let bytes = self.canonical_bytes()?;
-        let mut h = blake3::Hasher::new_derive_key("vesper-forge-runner 2026-11 approval-context");
+        let mut h = blake3::Hasher::new_derive_key(APPROVAL_CONTEXT_ID_CONTEXT);
         h.update(&bytes);
         Ok(ApprovalContextId(*h.finalize().as_bytes()))
     }

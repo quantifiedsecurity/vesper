@@ -4,7 +4,9 @@
 
 use super::driver::{DriverLoc, LeaseMark, Xsk, XskBackend};
 use super::soft::SoftNic;
-use crate::trace::{LOCATIONS, Location, TransitionKind};
+use crate::trace::{
+    FREE_LIST_SIDE, KERNEL_RX_SIDE, KERNEL_TX_SIDE, LOCATIONS, Location, TransitionKind,
+};
 
 /// Per-location frame counts.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -117,7 +119,7 @@ pub fn audit_driver<B: XskBackend>(xsk: &mut Xsk<B>) -> Result<(), ConservationE
     }
     if c.free as usize != xsk.free_list().len() {
         return Err(ConservationError::SideMismatch {
-            side: "free list",
+            side: FREE_LIST_SIDE,
             driver: c.free,
             device: xsk.free_list().len() as u32,
         });
@@ -205,7 +207,7 @@ impl UmemAuditor {
         let rx_side = kernel.fill_ring + kernel.nic_rx + kernel.rx_ring;
         if rx_side != driver.fill_posted {
             return Err(ConservationError::SideMismatch {
-                side: "kernel receive side",
+                side: KERNEL_RX_SIDE,
                 driver: driver.fill_posted,
                 device: rx_side,
             });
@@ -213,7 +215,7 @@ impl UmemAuditor {
         let tx_side = kernel.tx_ring + kernel.nic_tx + kernel.completion_ring;
         if tx_side != driver.tx_posted {
             return Err(ConservationError::SideMismatch {
-                side: "kernel transmit side",
+                side: KERNEL_TX_SIDE,
                 driver: driver.tx_posted,
                 device: tx_side,
             });

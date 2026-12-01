@@ -29,19 +29,40 @@ use vesper_loom_sandbox::transport::{
     Delimiter, Diagnostic, Outcome, Severity, Span, Token, TokenKind, TransportLimits,
 };
 
+use crate::wire::{
+    ABSENT, BRACE_TAG, BRACKET_TAG, CLAIM_BYTES, CLOSE_TAG, ERROR_SEVERITY_TAG, IDENT_TAG,
+    INT_LITERAL_TAG, KEY_BYTES, MAGIC_BYTES, NO_DELIMITER, NOTE_SEVERITY_TAG, OPEN_TAG, PAREN_TAG,
+    PRESENT, PUNCT_TAG, SPAN_BYTES, STRING_LITERAL_TAG, TAG_BYTES, U32_BYTES, U64_BYTES,
+    WARNING_SEVERITY_TAG,
+};
+
 /// Version of the raw record encoding (bound into every execution key).
 pub const RECORD_SCHEMA_VERSION: u32 = 1;
 
-const MAGIC: &[u8; 4] = b"VFRX";
-const HEADER: usize = 4 + 4 + 32 + 8 + 8 + 6 * 4;
-const TOKEN: usize = 1 + 1 + 12 + 4 + 4 + 1 + 8;
-const DIAGNOSTIC: usize = 1 + 1 + 12 + 4;
+const MAGIC: &[u8; MAGIC_BYTES] = b"VFRX";
+/// Header counts: tokens, diagnostics, scopes, text, stdout, stderr.
+const HEADER_COUNTS: usize = 6;
+/// Magic, schema, key, fuel, peak memory and the header counts.
+pub(crate) const HEADER: usize =
+    MAGIC_BYTES + U32_BYTES + KEY_BYTES + U64_BYTES + U64_BYTES + HEADER_COUNTS * U32_BYTES;
+/// Kind, delimiter, span, text length, scope count, claim flag and claim.
+pub(crate) const TOKEN: usize =
+    TAG_BYTES + TAG_BYTES + SPAN_BYTES + U32_BYTES + U32_BYTES + TAG_BYTES + CLAIM_BYTES;
+/// Severity, span flag, span and message length.
+pub(crate) const DIAGNOSTIC: usize = TAG_BYTES + TAG_BYTES + SPAN_BYTES + U32_BYTES;
+/// One scope mark.
+pub(crate) const SCOPE: usize = U32_BYTES;
+/// Token text and diagnostic text are bounded separately by the transport,
+/// so their sum is at most this many times the text limit.
+pub(crate) const TEXT_SECTIONS: usize = 2;
+/// stdout and stderr are each bounded by the stdio limit.
+pub(crate) const STDIO_STREAMS: usize = 2;
 
 /// One raw execution as stored in the CAS.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RawRecord {
     /// The execution key this record was produced under.
-    pub key: [u8; 32],
+    pub key: [u8; KEY_BYTES],
     pub fuel_consumed: u64,
     pub peak_memory_bytes: u64,
     /// Untrusted wire output (no error diagnostics: failed guests are not
@@ -109,52 +130,52 @@ impl std::fmt::Display for RecordError {
 
 fn kind_tag(k: TokenKind) -> (u8, u8) {
     let d = |d: Delimiter| match d {
-        Delimiter::Paren => 0,
-        Delimiter::Bracket => 1,
-        Delimiter::Brace => 2,
+        Delimiter::Paren => PAREN_TAG,
+        Delimiter::Bracket => BRACKET_TAG,
+        Delimiter::Brace => BRACE_TAG,
     };
     match k {
-        TokenKind::Ident => (0, 0),
-        TokenKind::Punct => (1, 0),
-        TokenKind::IntLiteral => (2, 0),
-        TokenKind::StringLiteral => (3, 0),
-        TokenKind::Open(x) => (4, d(x)),
-        TokenKind::Close(x) => (5, d(x)),
+        TokenKind::Ident => (IDENT_TAG, NO_DELIMITER),
+        TokenKind::Punct => (PUNCT_TAG, NO_DELIMITER),
+        TokenKind::IntLiteral => (INT_LITERAL_TAG, NO_DELIMITER),
+        TokenKind::StringLiteral => (STRING_LITERAL_TAG, NO_DELIMITER),
+        TokenKind::Open(x) => (OPEN_TAG, d(x)),
+        TokenKind::Close(x) => (CLOSE_TAG, d(x)),
     }
 }
 
 fn tag_kind(kind: u8, delim: u8) -> Option<TokenKind> {
     let d = match delim {
-        0 => Delimiter::Paren,
-        1 => Delimiter::Bracket,
-        2 => Delimiter::Brace,
+        PAREN_TAG => Delimiter::Paren,
+        BRACKET_TAG => Delimiter::Bracket,
+        BRACE_TAG => Delimiter::Brace,
         _ => return None,
     };
-    let plain = |k| (delim == 0).then_some(k);
+    let plain = |k| (delim == NO_DELIMITER).then_some(k);
     match kind {
-        0 => plain(TokenKind::Ident),
-        1 => plain(TokenKind::Punct),
-        2 => plain(TokenKind::IntLiteral),
-        3 => plain(TokenKind::StringLiteral),
-        4 => Some(TokenKind::Open(d)),
-        5 => Some(TokenKind::Close(d)),
+        IDENT_TAG => plain(TokenKind::Ident),
+        PUNCT_TAG => plain(TokenKind::Punct),
+        INT_LITERAL_TAG => plain(TokenKind::IntLiteral),
+        STRING_LITERAL_TAG => plain(TokenKind::StringLiteral),
+        OPEN_TAG => Some(TokenKind::Open(d)),
+        CLOSE_TAG => Some(TokenKind::Close(d)),
         _ => None,
     }
 }
 
 fn severity_tag(s: Severity) -> u8 {
     match s {
-        Severity::Error => 0,
-        Severity::Warning => 1,
-        Severity::Note => 2,
+        Severity::Error => ERROR_SEVERITY_TAG,
+        Severity::Warning => WARNING_SEVERITY_TAG,
+        Severity::Note => NOTE_SEVERITY_TAG,
     }
 }
 
 fn tag_severity(t: u8) -> Option<Severity> {
     match t {
-        0 => Some(Severity::Error),
-        1 => Some(Severity::Warning),
-        2 => Some(Severity::Note),
+        ERROR_SEVERITY_TAG => Some(Severity::Error),
+        WARNING_SEVERITY_TAG => Some(Severity::Warning),
+        NOTE_SEVERITY_TAG => Some(Severity::Note),
         _ => None,
     }
 }
@@ -172,13 +193,17 @@ impl<'a> Cursor<'a> {
         Ok(s)
     }
     fn u8(&mut self) -> Result<u8, RecordError> {
-        Ok(self.take(1)?[0])
+        Ok(self.take(TAG_BYTES)?[0])
     }
     fn u32(&mut self) -> Result<u32, RecordError> {
-        Ok(u32::from_le_bytes(self.take(4)?.try_into().unwrap()))
+        Ok(u32::from_le_bytes(
+            self.take(U32_BYTES)?.try_into().unwrap(),
+        ))
     }
     fn u64(&mut self) -> Result<u64, RecordError> {
-        Ok(u64::from_le_bytes(self.take(8)?.try_into().unwrap()))
+        Ok(u64::from_le_bytes(
+            self.take(U64_BYTES)?.try_into().unwrap(),
+        ))
     }
     fn span(&mut self) -> Result<Span, RecordError> {
         Ok(Span {
@@ -209,7 +234,7 @@ impl RawRecord {
         HEADER
             + o.tokens.len() * TOKEN
             + o.diagnostics.len() * DIAGNOSTIC
-            + scopes * 4
+            + scopes * SCOPE
             + text
             + self.stdout.len()
             + self.stderr.len()
@@ -248,13 +273,13 @@ impl RawRecord {
             out.extend_from_slice(&len32(t.scopes.len()).to_le_bytes());
             match t.pre_resolved {
                 Some(def) => {
-                    out.push(1);
+                    out.push(PRESENT);
                     out.extend_from_slice(&def.package.to_le_bytes());
                     out.extend_from_slice(&def.item.to_le_bytes());
                 }
                 None => {
-                    out.push(0);
-                    out.extend_from_slice(&[0; 8]);
+                    out.push(ABSENT);
+                    out.extend_from_slice(&[0; CLAIM_BYTES]);
                 }
             }
         }
@@ -262,12 +287,12 @@ impl RawRecord {
             out.push(severity_tag(d.severity));
             match d.span {
                 Some(s) => {
-                    out.push(1);
+                    out.push(PRESENT);
                     put_span(&mut out, s);
                 }
                 None => {
-                    out.push(0);
-                    out.extend_from_slice(&[0; 12]);
+                    out.push(ABSENT);
+                    out.extend_from_slice(&[0; SPAN_BYTES]);
                 }
             }
             out.extend_from_slice(&len32(d.message.len()).to_le_bytes());
@@ -299,17 +324,17 @@ impl RawRecord {
             });
         }
         let mut c = Cursor { bytes, at: 0 };
-        if c.take(4)? != MAGIC {
+        if c.take(MAGIC_BYTES)? != MAGIC {
             return Err(RecordError::BadMagic);
         }
         let schema = c.u32()?;
         if schema != RECORD_SCHEMA_VERSION {
             return Err(RecordError::Schema { found: schema });
         }
-        let key: [u8; 32] = c.take(32)?.try_into().unwrap();
+        let key: [u8; KEY_BYTES] = c.take(KEY_BYTES)?.try_into().unwrap();
         let fuel_consumed = c.u64()?;
         let peak_memory_bytes = c.u64()?;
-        let mut counts = [0usize; 6];
+        let mut counts = [0usize; HEADER_COUNTS];
         for n in &mut counts {
             *n = c.u32()? as usize;
         }
@@ -321,7 +346,11 @@ impl RawRecord {
             ("scopes", n_scopes, t.max_total_scopes),
             // Token text and diagnostic text are bounded separately by the
             // transport; their sum is at most twice the text limit.
-            ("text", n_text, t.max_text_bytes.saturating_mul(2)),
+            (
+                "text",
+                n_text,
+                t.max_text_bytes.saturating_mul(TEXT_SECTIONS),
+            ),
             ("stdout", n_stdout, limits.max_stdio_bytes),
             ("stderr", n_stderr, limits.max_stdio_bytes),
         ] {
@@ -337,7 +366,7 @@ impl RawRecord {
             HEADER
                 .checked_add(n_tokens.checked_mul(TOKEN)?)?
                 .checked_add(n_diags.checked_mul(DIAGNOSTIC)?)?
-                .checked_add(n_scopes.checked_mul(4)?)?
+                .checked_add(n_scopes.checked_mul(SCOPE)?)?
                 .checked_add(n_text)?
                 .checked_add(n_stdout)?
                 .checked_add(n_stderr)
@@ -371,8 +400,8 @@ impl RawRecord {
             }
             scope_sum = scope_sum.saturating_add(scopes);
             let has = c.u8()?;
-            let claim = c.take(8)?;
-            if has > 1 || (has == 0 && claim != [0; 8]) {
+            let claim = c.take(CLAIM_BYTES)?;
+            if has > PRESENT || (has == ABSENT && claim != [0; CLAIM_BYTES]) {
                 return Err(RecordError::BadTag {
                     field: "claim",
                     index,
@@ -389,8 +418,8 @@ impl RawRecord {
                 return Err(RecordError::ErrorDiagnostic);
             }
             let has = c.u8()?;
-            let span = c.take(12)?;
-            if has > 1 || (has == 0 && span != [0; 12]) {
+            let span = c.take(SPAN_BYTES)?;
+            if has > PRESENT || (has == ABSENT && span != [0; SPAN_BYTES]) {
                 return Err(RecordError::BadTag {
                     field: "diagnostic span",
                     index,
@@ -416,7 +445,7 @@ impl RawRecord {
 
         // Pass 2: every size is now known to be within the limits.
         let scopes_at = c.at;
-        let text_at = scopes_at + n_scopes * 4;
+        let text_at = scopes_at + n_scopes * SCOPE;
         let mut scope_cursor = Cursor {
             bytes,
             at: scopes_at,
@@ -446,7 +475,7 @@ impl RawRecord {
                 text,
                 span,
                 scopes,
-                pre_resolved: (has == 1)
+                pre_resolved: (has == PRESENT)
                     .then_some(vesper_loom_sandbox::transport::DefId { package, item }),
             });
         }
@@ -464,7 +493,7 @@ impl RawRecord {
             diagnostics.push(Diagnostic {
                 severity,
                 message,
-                span: (has == 1).then_some(span),
+                span: (has == PRESENT).then_some(span),
             });
         }
         let stdout = text_cursor.take(n_stdout)?.to_vec();

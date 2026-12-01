@@ -20,6 +20,10 @@
 
 use crate::error::RingError;
 
+/// Largest ring the model accepts: index differences stay correct in
+/// wrapping `u32` arithmetic only while a ring holds at most 2^31 entries.
+const MAX_MODEL_RING_SIZE: u32 = 1 << 31;
+
 /// The producer half of a ring.
 pub trait ProducerRing<T: Copy> {
     fn size(&self) -> u32;
@@ -68,7 +72,7 @@ impl<T: Copy + Default> Ring<T> {
 
     /// Starts both indices at `start`, so tests can exercise `u32` wrap-around.
     pub fn with_initial_index(size: u32, start: u32) -> Result<Self, RingError> {
-        if !size.is_power_of_two() || size > 1 << 31 {
+        if !size.is_power_of_two() || size > MAX_MODEL_RING_SIZE {
             return Err(RingError::InvalidSize);
         }
         let len = usize::try_from(size).map_err(|_| RingError::InvalidSize)?;

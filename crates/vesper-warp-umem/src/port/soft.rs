@@ -4,7 +4,7 @@
 //! trace.
 
 use crate::binding::{self, Device};
-use crate::config::UmemConfig;
+use crate::config::{DEFAULT_SOFT_NIC_BATCH, UmemConfig};
 use crate::driver::sealed::BackendAccess;
 use crate::driver::{Xsk, XskBackend};
 use crate::error::UmemError;
@@ -90,6 +90,11 @@ pub struct KernelCensus {
     pub spurious_completion: u32,
 }
 
+/// The device packs trace entries and kernel chunks as `tag << 32 | chunk`
+/// (`vesper/src/soft.ves`, `vesper/src/driver.ves`): the tag (a transition
+/// kind or a location index) sits above the `u32` chunk.
+const WORD_TAG_SHIFT: u32 = u32::BITS;
+
 /// `TransitionKind` by its declaration index (the trace codes of
 /// `vesper/src/soft.ves`).
 const KINDS: [TransitionKind; 21] = [
@@ -118,7 +123,7 @@ const KINDS: [TransitionKind; 21] = [
 
 fn transition(word: u64) -> Transition {
     Transition {
-        kind: KINDS[(word >> 32) as usize % KINDS.len()],
+        kind: KINDS[(word >> WORD_TAG_SHIFT) as usize % KINDS.len()],
         chunk: word as u32,
     }
 }
@@ -145,9 +150,9 @@ impl SoftNic {
         Ok(Self {
             dev: binding::soft_nic_new(config, mode)?,
             mem: vec![0u8; len].into_boxed_slice(),
-            fill_batch: 64,
-            tx_batch: 64,
-            rx_batch: 64,
+            fill_batch: DEFAULT_SOFT_NIC_BATCH,
+            tx_batch: DEFAULT_SOFT_NIC_BATCH,
+            rx_batch: DEFAULT_SOFT_NIC_BATCH,
             trace: None,
         })
     }
@@ -217,7 +222,7 @@ impl SoftNic {
         for word in binding::device_kernel_chunks(&self.dev) {
             f(
                 word as u32,
-                LOCATIONS[(word >> 32) as usize % LOCATIONS.len()],
+                LOCATIONS[(word >> WORD_TAG_SHIFT) as usize % LOCATIONS.len()],
             );
         }
     }

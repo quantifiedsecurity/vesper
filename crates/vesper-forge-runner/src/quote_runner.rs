@@ -1,10 +1,14 @@
 //! Additive raw quotation runner. Cache hits carry no host or approval authority.
 use crate::{
     identity::HostIdentity,
+    key::{COMPONENT_INPUT, MOUNT_INPUT_PREFIX},
     quote_key,
     quote_record::{self, RawRecord},
     request::MacroRequest,
-    runner::{CachePolicy, CacheStatus, CorruptionPolicy, ExecOptions, MacroEngine, MacroRunner},
+    runner::{
+        CachePolicy, CacheStatus, CorruptionPolicy, ExecOptions, INPUT_DIR_PREFIX, MacroEngine,
+        MacroRunner, OUTPUT_DIR,
+    },
 };
 use std::{
     fs,
@@ -20,6 +24,27 @@ use vesper_loom_cas::{
     Store, blob_id,
 };
 use vesper_loom_sandbox::{StepConfig, quote_host, quote_transport as q};
+/// Builder name and version of the quotation execution key.
+const QUOTE_RUNNER_NAME: &str = "vesper-forge-quotation-runner";
+const QUOTE_RUNNER_VERSION: &str = "1";
+/// Derivation input naming the canonical quotation invocation.
+const QUOTE_INVOCATION_INPUT: &str = "quote-invocation";
+/// Fixed finite limits on request metadata the runner clones: component
+/// bytes, declared inputs and each input path.
+pub(crate) const MAX_COMPONENT_BYTES: usize = 16 << 20;
+const MAX_INPUTS: usize = 32;
+const MAX_INPUT_PATH_BYTES: usize = 4096;
+/// Read buffer for a cached raw record.
+const READ_BUFFER_BYTES: usize = 8192;
+/// Prefix of a quotation run directory, followed by the process id and a
+/// counter.
+const QUOTE_RUN_PREFIX: &str = "quote-";
+/// Attempts at a fresh run directory name before giving up.
+const RUN_DIRECTORY_ATTEMPTS: usize = 32;
+/// Owner read, write and search permission, which cleanup adds to every
+/// directory.
+#[cfg(unix)]
+const OWNER_RWX: u32 = 0o700;
 #[derive(Debug)]
 pub enum Error {
     Legacy(crate::RunnerError),
@@ -156,7 +181,7 @@ impl QuoteRunner {
         let component = legacy.component();
         let mounts = legacy.snapshots().to_vec();
         let mut inputs =
-            DerivationInputs::new(Domain::Artifact, "vesper-forge-quotation-runner", "1");
+            DerivationInputs::new(Domain::Artifact, QUOTE_RUNNER_NAME, QUOTE_RUNNER_VERSION);
         for (k, v) in self.identity().key_options() {
             inputs.options.insert(k.into(), v);
         }
@@ -194,10 +219,10 @@ impl QuoteRunner {
             inputs.options.insert(k.into(), v);
         }
         inputs = inputs
-            .with_input("component", component)
-            .with_input("quote-invocation", invocation_id);
+            .with_input(COMPONENT_INPUT, component)
+            .with_input(QUOTE_INVOCATION_INPUT, invocation_id);
         for (guest, tree) in &mounts {
-            inputs = inputs.with_input(format!("mount:{guest}"), *tree);
+            inputs = inputs.with_input(format!("{MOUNT_INPUT_PREFIX}{guest}"), *tree);
         }
         let key = inputs
             .key()
@@ -222,11 +247,13 @@ impl QuoteRunner {
         limits.validate()?;
         limits.check_invocation(inv)?;
         // Fixed additional finite limits cover cloned request metadata/components.
-        if req.component.len() > 16 << 20 || req.inputs.len() > 32 {
+        if req.component.len() > MAX_COMPONENT_BYTES || req.inputs.len() > MAX_INPUTS {
             return Err(Error::Request("component/input-count limit"));
         }
         for i in &req.inputs {
-            if i.guest_path.len() > 4096 || i.host_path.as_os_str().len() > 4096 {
+            if i.guest_path.len() > MAX_INPUT_PATH_BYTES
+                || i.host_path.as_os_str().len() > MAX_INPUT_PATH_BYTES
+            {
                 return Err(Error::Request("input path limit"));
             }
         }
@@ -339,7 +366,7 @@ impl QuoteRunner {
             return Err(Error::Corrupt("raw object is not regular".into()));
         }
         let mut bytes = Vec::new();
-        let mut buffer = [0u8; 8192];
+        let mut buffer = [0u8; READ_BUFFER_BYTES];
         loop {
             let count = file.read(&mut buffer)?;
             if count == 0 {
@@ -373,12 +400,12 @@ impl QuoteRunner {
     }
     fn run(&self, p: &Prepared) -> Result<RawRecord, Error> {
         let run = RunDirectory::new(&self.scratch)?;
-        let out = run.path.join("out");
+        let out = run.path.join(OUTPUT_DIR);
         fs::create_dir(&out)?;
         let mut config = StepConfig::new(&out);
         let mut inputs = Vec::new();
         for (i, (guest, tree)) in p.mounts.iter().enumerate() {
-            let dir = run.path.join(format!("in-{i}"));
+            let dir = run.path.join(format!("{INPUT_DIR_PREFIX}{i}"));
             self.store()
                 .materialize(tree, &dir, MaterializeOptions::default())?;
             config = config.input(&dir, guest);
@@ -426,9 +453,9 @@ struct RunDirectory {
 impl RunDirectory {
     fn new(parent: &Path) -> Result<Self, Error> {
         static NEXT: AtomicU64 = AtomicU64::new(0);
-        for _ in 0..32 {
+        for _ in 0..RUN_DIRECTORY_ATTEMPTS {
             let n = mint_counter(&NEXT)?;
-            let path = parent.join(format!("quote-{}-{n}", std::process::id()));
+            let path = parent.join(format!("{QUOTE_RUN_PREFIX}{}-{n}", std::process::id()));
             match fs::create_dir(&path) {
                 Ok(()) => return Ok(Self { path }),
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
@@ -452,7 +479,7 @@ fn writable(path: &Path) -> std::io::Result<()> {
         {
             use std::os::unix::fs::PermissionsExt;
             // Cleanup needs owner traversal/write access, not broader grants.
-            permissions.set_mode(permissions.mode() | 0o700);
+            permissions.set_mode(permissions.mode() | OWNER_RWX);
         }
         #[cfg(not(unix))]
         {

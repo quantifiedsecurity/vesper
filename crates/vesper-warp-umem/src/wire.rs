@@ -17,6 +17,11 @@ pub const XDP_DESC_WIRE: &str = "XdpDescWire";
 /// Size of one encoded descriptor.
 pub const XDP_DESC_BYTES: usize = 16;
 
+// The field names of `XdpDescWire`, the paths its views read and write.
+const UMEM_ADDR_FIELD: &str = "umem_addr";
+const PKT_BYTE_LEN_FIELD: &str = "pkt_byte_len";
+const OPTIONS_FIELD: &str = "options";
+
 /// A decoded AF_XDP descriptor (`struct xdp_desc { __u64 addr; __u32 len; __u32 options; }`).
 ///
 /// `addr` is a byte offset into the UMEM (aligned-chunk mode: chunk base plus
@@ -43,13 +48,14 @@ pub struct XdpDescWire {
 impl XdpDescWire {
     /// Declares `wire struct XdpDescWire { umem_addr: u64le, pkt_byte_len: u32le, options: u32le }`.
     pub fn new() -> Self {
-        let le = |bits| WireType::Integer(Integer::unsigned(bits, Endian::Little));
+        // A little-endian unsigned field as wide as the Rust integer `bits` names.
+        let le = |bits: u32| WireType::Integer(Integer::unsigned(bits as u16, Endian::Little));
         let registry = Registry::new([Declaration::new(
             XDP_DESC_WIRE,
             vec![
-                Field::new("umem_addr", le(64)),
-                Field::new("pkt_byte_len", le(32)),
-                Field::new("options", le(32)),
+                Field::new(UMEM_ADDR_FIELD, le(u64::BITS)),
+                Field::new(PKT_BYTE_LEN_FIELD, le(u32::BITS)),
+                Field::new(OPTIONS_FIELD, le(u32::BITS)),
             ],
         )])
         .expect("XdpDescWire declaration is well formed");
@@ -67,9 +73,9 @@ impl XdpDescWire {
     pub fn encode(&self, desc: XdpDesc) -> Result<XdpDescBytes, ViewError> {
         let mut out = XdpDescBytes::default();
         let (mut view, _) = initialize_wire(&self.layout, &mut out.0)?;
-        view.write_u64(&["umem_addr"], desc.addr)?;
-        view.write_u64(&["pkt_byte_len"], u64::from(desc.len))?;
-        view.write_u64(&["options"], u64::from(desc.options))?;
+        view.write_u64(&[UMEM_ADDR_FIELD], desc.addr)?;
+        view.write_u64(&[PKT_BYTE_LEN_FIELD], u64::from(desc.len))?;
+        view.write_u64(&[OPTIONS_FIELD], u64::from(desc.options))?;
         Ok(out)
     }
 
@@ -80,9 +86,9 @@ impl XdpDescWire {
         // mean the registry returned a wider value than declared.
         let narrow = |v: u64| u32::try_from(v).map_err(|_| ViewError::OutOfRange);
         Ok(XdpDesc {
-            addr: view.read_u64(&["umem_addr"])?,
-            len: narrow(view.read_u64(&["pkt_byte_len"])?)?,
-            options: narrow(view.read_u64(&["options"])?)?,
+            addr: view.read_u64(&[UMEM_ADDR_FIELD])?,
+            len: narrow(view.read_u64(&[PKT_BYTE_LEN_FIELD])?)?,
+            options: narrow(view.read_u64(&[OPTIONS_FIELD])?)?,
         })
     }
 }

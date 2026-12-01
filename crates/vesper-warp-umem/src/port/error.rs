@@ -3,9 +3,13 @@
 //! conversions to the crate's errors.
 
 use crate::accounting::ConservationError;
+use crate::config::{
+    BACKEND_GEOMETRY_MESSAGE, FILL_RING_MESSAGE, FRAME_COUNT_MESSAGE, FRAME_SIZE_MESSAGE,
+    HEADROOM_MESSAGE, RING_SIZE_MESSAGE, UMEM_OVERFLOW_MESSAGE,
+};
 use crate::driver::DriverLoc;
 use crate::error::{RingError, UmemError};
-use crate::trace::{LOCATIONS, Location};
+use crate::trace::{FREE_LIST_SIDE, KERNEL_RX_SIDE, KERNEL_TX_SIDE, LOCATIONS, Location};
 
 /// `UmemError` with `InvalidConfig` as a message code ([`config_message`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -76,17 +80,26 @@ pub enum AuditError {
     },
 }
 
+// The refused-config message codes of `vesper/src/config.ves`; the last one,
+// 6 (backend geometry differs), is every other code.
+const CONFIG_FRAME_COUNT: u32 = 0;
+const CONFIG_FRAME_SIZE: u32 = 1;
+const CONFIG_HEADROOM: u32 = 2;
+const CONFIG_RING_SIZE: u32 = 3;
+const CONFIG_FILL_RING: u32 = 4;
+const CONFIG_UMEM_OVERFLOW: u32 = 5;
+
 /// The messages of `UmemConfig::validate` and `Xsk::new`, by the codes of
 /// `vesper/src/config.ves`.
 pub(crate) fn config_message(code: u32) -> &'static str {
     match code {
-        0 => "frame_count must be in 1..=2^20",
-        1 => "frame_size must be a power of two in 2048..=32768",
-        2 => "headroom leaves fewer than 64 payload bytes",
-        3 => "ring sizes must be powers of two up to 2^20",
-        4 => "fill ring must be able to hold every frame",
-        5 => "UMEM size overflows",
-        _ => "backend UMEM or ring sizes differ from the config",
+        CONFIG_FRAME_COUNT => FRAME_COUNT_MESSAGE,
+        CONFIG_FRAME_SIZE => FRAME_SIZE_MESSAGE,
+        CONFIG_HEADROOM => HEADROOM_MESSAGE,
+        CONFIG_RING_SIZE => RING_SIZE_MESSAGE,
+        CONFIG_FILL_RING => FILL_RING_MESSAGE,
+        CONFIG_UMEM_OVERFLOW => UMEM_OVERFLOW_MESSAGE,
+        _ => BACKEND_GEOMETRY_MESSAGE,
     }
 }
 
@@ -115,11 +128,16 @@ impl From<PortError> for UmemError {
     }
 }
 
+// The `SideMismatch` side codes of `vesper/src/audit.ves`; the kernel
+// transmit side, 2, is every other code.
+const SIDE_FREE_LIST: u32 = 0;
+const SIDE_KERNEL_RX: u32 = 1;
+
 fn side_name(side: u32) -> &'static str {
     match side {
-        0 => "free list",
-        1 => "kernel receive side",
-        _ => "kernel transmit side",
+        SIDE_FREE_LIST => FREE_LIST_SIDE,
+        SIDE_KERNEL_RX => KERNEL_RX_SIDE,
+        _ => KERNEL_TX_SIDE,
     }
 }
 

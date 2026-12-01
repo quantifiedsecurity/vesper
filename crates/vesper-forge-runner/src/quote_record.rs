@@ -1,14 +1,43 @@
 //! Canonical bounded VFRQ/schema1 cache records: untrusted claims only.
 //! No host token, scope, nonce, resolution or approval is serialized.
+use crate::wire::{
+    ABSENT, BRACE_TAG, BRACKET_TAG, CLAIM_BYTES, CLOSE_TAG, ERROR_SEVERITY_TAG, IDENT_TAG,
+    INT_LITERAL_TAG, KEY_BYTES, MAGIC_BYTES, NO_DELIMITER, NOTE_SEVERITY_TAG, OPEN_TAG, PAREN_TAG,
+    PRESENT, PUNCT_TAG, SPAN_BYTES, STRING_LITERAL_TAG, TAG_BYTES, U32_BYTES, U64_BYTES,
+    WARNING_SEVERITY_TAG,
+};
 use vesper_loom_sandbox::{
     quote_transport as q,
     transport::{DefId, Delimiter, Diagnostic, Severity, Span, TokenKind},
 };
 pub const RECORD_SCHEMA_VERSION: u32 = 1;
-const HEADER: usize = 72;
+const MAGIC: &[u8; MAGIC_BYTES] = b"VFRQ";
+/// Header counts: items, diagnostics, stdout, stderr.
+const HEADER_COUNTS: usize = 4;
+/// Magic, schema, key, fuel, peak memory and the header counts.
+const HEADER: usize =
+    MAGIC_BYTES + U32_BYTES + KEY_BYTES + U64_BYTES + U64_BYTES + HEADER_COUNTS * U32_BYTES;
+/// Presence flag, then the span or claim (zeroed when absent).
+const OPTIONAL_SPAN_BYTES: usize = TAG_BYTES + SPAN_BYTES;
+const OPTIONAL_CLAIM_BYTES: usize = TAG_BYTES + CLAIM_BYTES;
+/// Item tag and slot index.
+const INPUT_SLOT_ITEM_BYTES: usize = TAG_BYTES + U32_BYTES;
+/// Item tag, kind, delimiter, span, claim and text length; the text follows.
+const GENERATED_ITEM_FIXED_BYTES: usize =
+    TAG_BYTES + TAG_BYTES + TAG_BYTES + OPTIONAL_SPAN_BYTES + OPTIONAL_CLAIM_BYTES + U32_BYTES;
+/// Severity, span and message length; the message follows.
+const DIAGNOSTIC_FIXED_BYTES: usize = TAG_BYTES + OPTIONAL_SPAN_BYTES + U32_BYTES;
+/// Output item tags.
+const GENERATED_ITEM_TAG: u8 = 0;
+const INPUT_SLOT_ITEM_TAG: u8 = 1;
+/// Work charged before decoding, per record byte and per item or diagnostic.
+const WORK_PER_RECORD_BYTE: usize = 4;
+const WORK_PER_NODE: usize = 2;
+/// A stored record is always a successful outcome.
+const STORED_OUTCOME_FAILED: bool = false;
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RawRecord {
-    pub key: [u8; 32],
+    pub key: [u8; KEY_BYTES],
     pub fuel_consumed: u64,
     pub peak_memory_bytes: u64,
     pub outcome: q::Outcome,
@@ -50,8 +79,12 @@ fn bound(n: usize, cap: usize, r: q::Resource) -> Result<(), Error> {
 }
 fn preflight_work(bytes: usize, nodes: usize, limits: q::Limits) -> Result<(), Error> {
     let n = bytes
-        .checked_mul(4)
-        .and_then(|n| nodes.checked_mul(2).and_then(|v| n.checked_add(v)))
+        .checked_mul(WORK_PER_RECORD_BYTE)
+        .and_then(|n| {
+            nodes
+                .checked_mul(WORK_PER_NODE)
+                .and_then(|v| n.checked_add(v))
+        })
         .ok_or(Error::Length)?;
     bound(n, limits.max_work, q::Resource::Work)
 }
@@ -69,7 +102,7 @@ impl RawRecord {
         slots: usize,
         max_stdio: usize,
     ) -> Result<Vec<u8>, Error> {
-        limits.check_outcome(&self.outcome, slots, false)?;
+        limits.check_outcome(&self.outcome, slots, STORED_OUTCOME_FAILED)?;
         if self
             .outcome
             .diagnostics
@@ -85,13 +118,13 @@ impl RawRecord {
             n = add(
                 n,
                 match item {
-                    q::Item::InputSlot(_) => 5,
-                    q::Item::Generated(t) => add(29, t.text.len())?,
+                    q::Item::InputSlot(_) => INPUT_SLOT_ITEM_BYTES,
+                    q::Item::Generated(t) => add(GENERATED_ITEM_FIXED_BYTES, t.text.len())?,
                 },
             )?;
         }
         for d in &self.outcome.diagnostics {
-            n = add(n, add(18, d.message.len())?)?;
+            n = add(n, add(DIAGNOSTIC_FIXED_BYTES, d.message.len())?)?;
         }
         bound(n, limits.max_record_bytes, q::Resource::Record)?;
         preflight_work(
@@ -100,7 +133,7 @@ impl RawRecord {
             limits,
         )?;
         let mut w = Writer::new(n)?;
-        w.bytes(b"VFRQ");
+        w.bytes(MAGIC);
         w.u32(RECORD_SCHEMA_VERSION);
         w.bytes(&self.key);
         w.u64(self.fuel_consumed);
@@ -112,11 +145,11 @@ impl RawRecord {
         for item in &self.outcome.items {
             match item {
                 q::Item::InputSlot(n) => {
-                    w.u8(1);
+                    w.u8(INPUT_SLOT_ITEM_TAG);
                     w.u32(*n);
                 }
                 q::Item::Generated(t) => {
-                    w.u8(0);
+                    w.u8(GENERATED_ITEM_TAG);
                     let (k, d) = kind(t.kind);
                     w.u8(k);
                     w.u8(d);
@@ -128,9 +161,9 @@ impl RawRecord {
         }
         for d in &self.outcome.diagnostics {
             w.u8(match d.severity {
-                Severity::Error => 0,
-                Severity::Warning => 1,
-                Severity::Note => 2,
+                Severity::Error => ERROR_SEVERITY_TAG,
+                Severity::Warning => WARNING_SEVERITY_TAG,
+                Severity::Note => NOTE_SEVERITY_TAG,
             });
             w.span(d.span);
             w.string(&d.message)?;
@@ -150,13 +183,16 @@ impl RawRecord {
         bound(slots, limits.max_slots, q::Resource::Slots)?;
         bound(bytes.len(), limits.max_record_bytes, q::Resource::Record)?;
         let mut r = Reader::new(bytes);
-        if r.take(4)? != b"VFRQ" {
+        if r.take(MAGIC_BYTES)? != MAGIC {
             return Err(Error::Magic);
         }
         if r.u32()? != RECORD_SCHEMA_VERSION {
             return Err(Error::Version);
         }
-        let key = r.take(32)?.try_into().map_err(|_| Error::Truncated)?;
+        let key = r
+            .take(KEY_BYTES)?
+            .try_into()
+            .map_err(|_| Error::Truncated)?;
         let fuel_consumed = r.u64()?;
         let peak_memory_bytes = r.u64()?;
         let items = r.count()?;
@@ -171,9 +207,14 @@ impl RawRecord {
         )?;
         bound(stdout, max_stdio, q::Resource::Record)?;
         bound(stderr, max_stdio, q::Resource::Record)?;
+        // An input slot is the smallest item.
         let minimum = items
-            .checked_mul(5)
-            .and_then(|n| diagnostics.checked_mul(18).and_then(|d| n.checked_add(d)))
+            .checked_mul(INPUT_SLOT_ITEM_BYTES)
+            .and_then(|n| {
+                diagnostics
+                    .checked_mul(DIAGNOSTIC_FIXED_BYTES)
+                    .and_then(|d| n.checked_add(d))
+            })
             .and_then(|n| n.checked_add(stdout))
             .and_then(|n| n.checked_add(stderr))
             .ok_or(Error::Length)?;
@@ -299,7 +340,7 @@ impl Writer {
         Ok(())
     }
     pub(crate) fn span(&mut self, s: Option<Span>) {
-        self.u8(u8::from(s.is_some()));
+        self.u8(if s.is_some() { PRESENT } else { ABSENT });
         let s = s.unwrap_or(Span {
             file: 0,
             start: 0,
@@ -310,7 +351,7 @@ impl Writer {
         self.u32(s.end);
     }
     pub(crate) fn claim(&mut self, d: Option<DefId>) {
-        self.u8(u8::from(d.is_some()));
+        self.u8(if d.is_some() { PRESENT } else { ABSENT });
         let d = d.unwrap_or(DefId {
             package: 0,
             item: 0,
@@ -337,16 +378,20 @@ impl<'a> Reader<'a> {
         Ok(s)
     }
     fn u8(&mut self) -> Result<u8, Error> {
-        Ok(self.take(1)?[0])
+        Ok(self.take(TAG_BYTES)?[0])
     }
     fn u32(&mut self) -> Result<u32, Error> {
         Ok(u32::from_le_bytes(
-            self.take(4)?.try_into().map_err(|_| Error::Truncated)?,
+            self.take(U32_BYTES)?
+                .try_into()
+                .map_err(|_| Error::Truncated)?,
         ))
     }
     fn u64(&mut self) -> Result<u64, Error> {
         Ok(u64::from_le_bytes(
-            self.take(8)?.try_into().map_err(|_| Error::Truncated)?,
+            self.take(U64_BYTES)?
+                .try_into()
+                .map_err(|_| Error::Truncated)?,
         ))
     }
     fn count(&mut self) -> Result<usize, Error> {
@@ -364,9 +409,9 @@ impl<'a> Reader<'a> {
             end: self.u32()?,
         };
         match flag {
-            1 => Ok(Some(s)),
-            0 if s
-                == (Span {
+            PRESENT => Ok(Some(s)),
+            ABSENT
+                if s == (Span {
                     file: 0,
                     start: 0,
                     end: 0,
@@ -374,7 +419,7 @@ impl<'a> Reader<'a> {
             {
                 Ok(None)
             }
-            0 => Err(Error::NonCanonical),
+            ABSENT => Err(Error::NonCanonical),
             _ => Err(Error::Tag),
         }
     }
@@ -385,16 +430,16 @@ impl<'a> Reader<'a> {
             item: self.u32()?,
         };
         match flag {
-            1 => Ok(Some(d)),
-            0 if d
-                == (DefId {
+            PRESENT => Ok(Some(d)),
+            ABSENT
+                if d == (DefId {
                     package: 0,
                     item: 0,
                 }) =>
             {
                 Ok(None)
             }
-            0 => Err(Error::NonCanonical),
+            ABSENT => Err(Error::NonCanonical),
             _ => Err(Error::Tag),
         }
     }
@@ -410,8 +455,8 @@ enum BorrowedItem<'a> {
 }
 fn read_item<'a>(r: &mut Reader<'a>) -> Result<BorrowedItem<'a>, Error> {
     match r.u8()? {
-        1 => Ok(BorrowedItem::Slot(r.u32()?)),
-        0 => {
+        INPUT_SLOT_ITEM_TAG => Ok(BorrowedItem::Slot(r.u32()?)),
+        GENERATED_ITEM_TAG => {
             let kind = unkind(r.u8()?, r.u8()?)?;
             let reported_span = r.span()?;
             let claimed_def = r.claim()?;
@@ -428,9 +473,9 @@ fn read_item<'a>(r: &mut Reader<'a>) -> Result<BorrowedItem<'a>, Error> {
 }
 fn read_diagnostic<'a>(r: &mut Reader<'a>) -> Result<(Severity, Option<Span>, &'a str), Error> {
     let severity = match r.u8()? {
-        0 => Severity::Error,
-        1 => Severity::Warning,
-        2 => Severity::Note,
+        ERROR_SEVERITY_TAG => Severity::Error,
+        WARNING_SEVERITY_TAG => Severity::Warning,
+        NOTE_SEVERITY_TAG => Severity::Note,
         _ => return Err(Error::Tag),
     };
     let span = r.span()?;
@@ -438,33 +483,33 @@ fn read_diagnostic<'a>(r: &mut Reader<'a>) -> Result<(Severity, Option<Span>, &'
 }
 pub(crate) fn kind(k: TokenKind) -> (u8, u8) {
     let delim = |d| match d {
-        Delimiter::Paren => 0,
-        Delimiter::Bracket => 1,
-        Delimiter::Brace => 2,
+        Delimiter::Paren => PAREN_TAG,
+        Delimiter::Bracket => BRACKET_TAG,
+        Delimiter::Brace => BRACE_TAG,
     };
     match k {
-        TokenKind::Ident => (0, 0),
-        TokenKind::Punct => (1, 0),
-        TokenKind::IntLiteral => (2, 0),
-        TokenKind::StringLiteral => (3, 0),
-        TokenKind::Open(d) => (4, delim(d)),
-        TokenKind::Close(d) => (5, delim(d)),
+        TokenKind::Ident => (IDENT_TAG, NO_DELIMITER),
+        TokenKind::Punct => (PUNCT_TAG, NO_DELIMITER),
+        TokenKind::IntLiteral => (INT_LITERAL_TAG, NO_DELIMITER),
+        TokenKind::StringLiteral => (STRING_LITERAL_TAG, NO_DELIMITER),
+        TokenKind::Open(d) => (OPEN_TAG, delim(d)),
+        TokenKind::Close(d) => (CLOSE_TAG, delim(d)),
     }
 }
 fn unkind(k: u8, d: u8) -> Result<TokenKind, Error> {
     let delim = match d {
-        0 => Delimiter::Paren,
-        1 => Delimiter::Bracket,
-        2 => Delimiter::Brace,
+        PAREN_TAG => Delimiter::Paren,
+        BRACKET_TAG => Delimiter::Bracket,
+        BRACE_TAG => Delimiter::Brace,
         _ => return Err(Error::Tag),
     };
     Ok(match k {
-        0 if d == 0 => TokenKind::Ident,
-        1 if d == 0 => TokenKind::Punct,
-        2 if d == 0 => TokenKind::IntLiteral,
-        3 if d == 0 => TokenKind::StringLiteral,
-        4 => TokenKind::Open(delim),
-        5 => TokenKind::Close(delim),
+        IDENT_TAG if d == NO_DELIMITER => TokenKind::Ident,
+        PUNCT_TAG if d == NO_DELIMITER => TokenKind::Punct,
+        INT_LITERAL_TAG if d == NO_DELIMITER => TokenKind::IntLiteral,
+        STRING_LITERAL_TAG if d == NO_DELIMITER => TokenKind::StringLiteral,
+        OPEN_TAG => TokenKind::Open(delim),
+        CLOSE_TAG => TokenKind::Close(delim),
         _ => return Err(Error::Tag),
     })
 }
