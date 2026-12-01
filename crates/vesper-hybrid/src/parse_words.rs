@@ -534,21 +534,23 @@ impl<'a> Ast<'a> {
     }
 
     fn arg(&self, a: u64) -> Arg {
-        const EXPLICIT_BIT: u64 = 1;
-        const PROJECTION_SHIFT: u32 = 1;
         let r = self.args.row(u(a));
         Arg {
             pass: pass(r[0]),
-            explicit: r[1] & EXPLICIT_BIT != 0,
+            explicit: r[1] & ARG_EXPLICIT_BIT != 0,
             expr: self.expr(r[2]),
             projections: self
-                .list(r[1] >> PROJECTION_SHIFT)
-                .as_chunks::<2>()
+                .list(r[1] >> ARG_PROJECTION_SHIFT)
+                .as_chunks::<PROJECTION_BRANCH_WORDS>()
                 .0
                 .iter()
                 .map(|branch| {
-                    let path = self.list(branch[1]).iter().map(|&n| self.name(n)).collect();
-                    (path, pass(branch[0]))
+                    let path = self
+                        .list(branch[PROJECTION_BRANCH_PATH])
+                        .iter()
+                        .map(|&n| self.name(n))
+                        .collect();
+                    (path, pass(branch[PROJECTION_BRANCH_MODE]))
                 })
                 .collect(),
         }

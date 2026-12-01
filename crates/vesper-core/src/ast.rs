@@ -695,6 +695,14 @@ pub fn bytes_from_symbol(symbol: &str) -> Option<Vec<u8>> {
         .map(|byte| u8::try_from(u32::from(byte)).ok())
         .collect()
 }
+
+/// The argument flags and projection rows in the AST word crossing.
+pub const ARG_EXPLICIT_BIT: u64 = 1;
+pub const ARG_PROJECTION_SHIFT: u32 = 1;
+pub const PROJECTION_BRANCH_WORDS: usize = 2;
+pub const PROJECTION_BRANCH_MODE: usize = 0;
+pub const PROJECTION_BRANCH_PATH: usize = 1;
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Arg {
     pub pass: Pass,
