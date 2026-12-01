@@ -341,6 +341,23 @@ fn stage2_builds_the_rust_free_vesper() {
             "vesper {args:?} answers differently"
         );
     }
+    let input = scratch.join("usage-mode.ves");
+    let source = "fn id[T: mod copy](value: T) -> T { value }\n";
+    std::fs::write(&input, source).unwrap();
+    let migrate = |binary: &Path| {
+        run(Command::new(binary)
+            .args(["migrate", "--usage-modes"])
+            .arg(&input))
+        .unwrap()
+    };
+    let ours = migrate(&exe);
+    let theirs = migrate(&compiler);
+    assert!(theirs.status.success());
+    assert_eq!(
+        (ours.status.code(), &ours.stdout, &ours.stderr),
+        (theirs.status.code(), &theirs.stdout, &theirs.stderr)
+    );
+    assert_eq!(std::fs::read_to_string(&input).unwrap(), source);
     let later = run(Command::new(&exe).arg(NOT_YET_COMMAND)).unwrap();
     assert_eq!(later.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&later.stderr).contains(NOT_YET));

@@ -1,0 +1,76 @@
+// The read-only usage-mode migration. File reads, bounds and input errors
+// follow src/lint_commands.rs::read_source, which Rust's migration shares.
+use @vesper/front::usage_modes::migrate_usage_modes;
+use @vesper-std/fs::{
+    IoError, Opened, error_text, kind_file, read_nofollow_limit, symlink_metadata_path
+};
+
+const MAX_SOURCE_BYTES: u64 = 262144;
+
+copy enum MigrationStat {
+    MigrationKind(u32),
+    MigrationStatError(IoError)
+}
+
+enum MigrationOpen {
+    MigrationOpened(Opened),
+    MigrationOpenError(IoError)
+}
+
+fn rejected(in text: Str) -> Result[ChunkSeq[u8], ChunkSeq[u8]] {
+    let mut message = ChunkSeq::new[u8]();
+    message.extend(in text.as_bytes());
+    Result::Err(message)
+}
+
+fn path_error(in path: Slice[u8], error: IoError) -> ChunkSeq[u8] eff [Ffi[StdFs]] {
+    let mut message = ChunkSeq::new[u8]();
+    message.extend(in path);
+    message.extend(in ": ".as_bytes());
+    let detail = error_text(error);
+    message.extend(in detail.as_slice());
+    message
+}
+
+pub fn migrate_usage_file(
+    in path: Slice[u8]
+) -> Result[ChunkSeq[u8], ChunkSeq[u8]] eff [Ffi[StdFs]] {
+    let kind = handle Fail[IoError] in {
+        MigrationStat::MigrationKind(symlink_metadata_path(in path).kind)
+    } with {
+        return v => v,
+        raise(error, _) => MigrationStat::MigrationStatError(error),
+    };
+    match kind {
+        MigrationStat::MigrationKind(file_kind) => {
+            if file_kind != kind_file() {
+                return rejected(in "lint input must be a regular file without final symlinks");
+            }
+        },
+        MigrationStat::MigrationStatError(error) => return Result::Err(path_error(in path, error)),
+    };
+    let opened = handle Fail[IoError] in {
+        MigrationOpen::MigrationOpened(read_nofollow_limit(
+            in path,
+            wrapping_add(MAX_SOURCE_BYTES, 1)
+        ))
+    } with {
+        return v => v,
+        raise(error, _) => MigrationOpen::MigrationOpenError(error),
+    };
+    let input = match opened {
+        MigrationOpen::MigrationOpened(v) => v,
+        MigrationOpen::MigrationOpenError(error) => return Result::Err(error_text(error)),
+    };
+    if !input.id.regular || input.id.size > MAX_SOURCE_BYTES {
+        return rejected(in "lint input is not a bounded regular file (256 KiB)");
+    }
+    if input.bytes.len() > MAX_SOURCE_BYTES {
+        return rejected(in "lint source exceeds 256 KiB");
+    }
+    let text = match String::from_utf8(in input.bytes.as_slice()) {
+        Option::Some(text) => text,
+        Option::None => return rejected(in "lint input must be UTF-8"),
+    };
+    migrate_usage_modes(in text)
+}
