@@ -393,6 +393,15 @@ pub fn parse_for_compilation(source: &str, include_tests: bool) -> Parse {
     parse_module(source, include_tests, SyntaxMode::Compilation)
 }
 
+/// Parse a module for package resolution, which binds constant names in scope.
+pub fn parse_for_package(source: &str, include_tests: bool) -> Parse {
+    if !include_tests && let Some(table) = PARSE_TABLE.get() {
+        // The installed reader still supplies the legacy checked AST.
+        return (table.parse)(source);
+    }
+    parse_module(source, include_tests, SyntaxMode::Package)
+}
+
 /// Keep names and patterns for the package resolver to interpret using
 /// the definition scopes of expanded sugar.
 pub fn parse_expanded_package(source: &str, include_tests: bool) -> Parse {
@@ -535,9 +544,10 @@ fn parse_module_profile(
     } else {
         Vec::new()
     };
+    let defer_constants = matches!(syntax, SyntaxMode::Package | SyntaxMode::ExpandedPackage);
     let mut p = Parser {
         surface,
-        defer_constants: syntax == SyntaxMode::ExpandedPackage,
+        defer_constants,
         template_scopes,
         group_ends,
         before_handler_in: false,
@@ -605,7 +615,7 @@ fn parse_module_profile(
         constants.clear();
     }
     if !surface {
-        if syntax != SyntaxMode::ExpandedPackage {
+        if !defer_constants {
             lower_const_uses(&mut module);
         }
         if !p.halted
@@ -650,6 +660,7 @@ enum BracketType {
 enum SyntaxMode {
     Lossless,
     Compilation,
+    Package,
     ExpandedPackage,
 }
 
@@ -657,7 +668,10 @@ struct SyntaxBuilder(Option<GreenNodeBuilder<'static>>);
 
 impl SyntaxBuilder {
     fn new(mode: SyntaxMode) -> Self {
-        Self((mode != SyntaxMode::Compilation).then(GreenNodeBuilder::new))
+        Self(
+            matches!(mode, SyntaxMode::Lossless | SyntaxMode::ExpandedPackage)
+                .then(GreenNodeBuilder::new),
+        )
     }
 
     fn start_node(&mut self, kind: SyntaxKind) {

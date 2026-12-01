@@ -30,3 +30,24 @@ fn constants_retain_their_source_names_and_visibility() {
         vesper_syntax::parser::ConstantDecl::from_adapters(&parsed.module)
     );
 }
+
+#[test]
+fn package_constant_reads_keep_their_names_until_resolution() {
+    use vesper_syntax::ast::{ExprKind, Item};
+
+    let parsed = vesper_syntax::parser::parse_for_package(
+        "const VALUE: u64 = 42; fn read() -> u64 { VALUE }",
+        false,
+    );
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let Item::Function(read) = &parsed.module.items[1] else {
+        panic!("expected the read function");
+    };
+    let Some(ExprKind::Block {
+        tail: Some(tail), ..
+    }) = read.body.as_ref().map(|body| &body.kind)
+    else {
+        panic!("expected the read function's tail");
+    };
+    assert_eq!(tail.kind, ExprKind::Name("VALUE".into()));
+}

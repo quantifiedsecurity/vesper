@@ -1321,7 +1321,7 @@ impl Loader<'_> {
                         diagnostics: vec![],
                     }
                 } else {
-                    crate::parser::parse_for_compilation(&text, include_tests)
+                    crate::parser::parse_for_package(&text, include_tests)
                 };
                 (text, parsed)
             };
