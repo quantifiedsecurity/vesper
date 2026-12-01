@@ -696,9 +696,15 @@ fn run_exe_builder(r: &ExeRequest<'_>, phase: Option<&str>) -> Result<ExeOutcome
         (Ok(()), Err(e)) => return Err(format!("{}: {e}", status.display())),
         // A run that trapped in native-lib (Stage 2's memory ran out)
         // leaves a status naming that.
-        (Err(e), Ok(text)) => parse_exe_status(&text)
-            .filter(|o| o.object == EXE_OBJECT_TRAPPED)
-            .ok_or(e)?,
+        (Err(e), Ok(text)) => {
+            let Some(mut trapped) =
+                parse_exe_status(&text).filter(|o| o.object == EXE_OBJECT_TRAPPED)
+            else {
+                return Err(e);
+            };
+            trapped.error = e;
+            trapped
+        }
         (Err(e), Err(_)) => return Err(e),
     };
     // The request run parks the link plan beside the object; a phase after
