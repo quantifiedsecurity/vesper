@@ -409,6 +409,47 @@ pub fn use_all(x: u64) -> u64 {
     ),
 ];
 
+/// A `ChunkSeq` handed on `sink` to a plain call (kinetic's `make`), over a
+/// struct result built from slice views (`signed_add`, `big_add`).
+const SINK_SEQS: &str = "pub struct Big {
+    neg: bool,
+    mag: ChunkSeq[u64],
+}
+fn nat_len(in a: Slice[u64]) -> u64 {
+    a.len()
+}
+fn nat_sum(in a: Slice[u64], in b: Slice[u64]) -> ChunkSeq[u64] {
+    let n = nat_len(in a);
+    let mut r: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](wrapping_add(n, 1));
+    for i in 0..n {
+        r.push(wrapping_add(i, 7));
+    }
+    r
+}
+fn make(neg: bool, sink mag: ChunkSeq[u64]) -> Big {
+    let z = nat_len(in mag.as_slice()) == 0;
+    Big { neg: neg && !z, mag: mag }
+}
+fn signed_add(an: bool, in a: Slice[u64], bn: bool, in b: Slice[u64]) -> Big {
+    if an == bn {
+        return make(an, nat_sum(in a, in b));
+    }
+    make(bn, nat_sum(in b, in a))
+}
+pub fn big_add(in a: Big, in b: Big) -> Big {
+    signed_add(a.neg, in a.mag.as_slice(), b.neg, in b.mag.as_slice())
+}";
+
+/// The package's callee words match the Rust walk's for `SINK_SEQS`.
+#[test]
+fn vesper_call_words_sink_seqs() {
+    big_stack(|| {
+        let t = library("sink_seqs", SINK_SEQS);
+        eprintln!("sink seqs: {}", t.summary());
+        assert!(t.diffs.is_empty(), "{}", t.diffs.join("\n"));
+    });
+}
+
 /// The native-walk body differential, whose test sources call plain,
 /// `fail_only`, struct-result and small-enum functions.
 const BODY_TESTS: &[&str] =

@@ -4595,6 +4595,9 @@ impl<M: Module> Codegen<'_, '_, M> {
                     // A `ChunkSeq` local lent `inout` (#2962) is lent as a
                     // scalar local is: its handle word's address.
                     || (p.pass == Pass::Inout && handle_type(&p.ty))
+                    // A `ChunkSeq` handed on `sink` is its handle word, as
+                    // `call_function_into`'s `expr` of the argument gives it.
+                    || (p.pass == Pass::Sink && handle_type(&p.ty))
             })
         {
             return None;

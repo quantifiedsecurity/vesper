@@ -8285,6 +8285,89 @@ fn vesper_array_copy_bases_match() {
 /// both settings, both comparisons of a JIT-running host.
 const MIN_ARRAY_COPY_BASES_EMITTED: u64 = 14;
 
+/// A `ChunkSeq` handed on `sink` to a plain call, a struct holding it
+/// returned from a call over two slice views (kinetic's `big_add` over
+/// `signed_add` and `make`).
+const SINK_SEQS: &str = "
+struct Big {
+    neg: bool,
+    mag: ChunkSeq[u64],
+}
+
+fn nat_len(in a: Slice[u64]) -> u64 {
+    a.len()
+}
+
+fn nat_sum(in a: Slice[u64], in b: Slice[u64]) -> ChunkSeq[u64] {
+    let n = nat_len(in a);
+    let mut r: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](wrapping_add(n, 1));
+    for i in 0..n {
+        r.push(wrapping_add(i, 7));
+    }
+    r
+}
+
+fn make(neg: bool, sink mag: ChunkSeq[u64]) -> Big {
+    let z = nat_len(in mag.as_slice()) == 0;
+    Big { neg: neg && !z, mag: mag }
+}
+
+fn signed_add(an: bool, in a: Slice[u64], bn: bool, in b: Slice[u64]) -> Big {
+    if an == bn {
+        return make(an, nat_sum(in a, in b));
+    }
+    make(bn, nat_sum(in b, in a))
+}
+
+fn big_add(in a: Big, in b: Big) -> Big {
+    signed_add(a.neg, in a.mag.as_slice(), b.neg, in b.mag.as_slice())
+}
+
+fn main() -> i64 {
+    let mut m: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    m.push(1);
+    let x = Big { neg: false, mag: m };
+    let mut m2: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    m2.push(2);
+    let y = Big { neg: true, mag: m2 };
+    let z = big_add(in x, in y);
+    wrapping_i64(z.mag.len())
+}
+";
+
+#[test]
+fn vesper_sink_seqs_match() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(SINK_SEQS);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        let before = EMITTED_HERE.with(std::cell::Cell::get);
+        let total = both("sink_seqs", &checked.world, true);
+        let emitted = EMITTED_HERE.with(std::cell::Cell::get) - before;
+        eprintln!(
+            "sink_seqs: {}; {emitted} functions emitted from Vesper",
+            total.summary()
+        );
+        let ran = if cross() { 0 } else { 2 };
+        assert_eq!((total.worlds, total.ran), (2, ran), "{}", total.summary());
+        let min_emitted = if cross() {
+            MIN_SINK_SEQS_EMITTED / 2
+        } else {
+            MIN_SINK_SEQS_EMITTED
+        };
+        assert!(
+            emitted >= min_emitted,
+            "only {emitted} sink-seq functions came from Vesper (expected {min_emitted})"
+        );
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
+
+/// `SINK_SEQS`' functions emitted from Vesper on this test's thread, both
+/// settings, both comparisons of a JIT-running host.
+const MIN_SINK_SEQS_EMITTED: u64 = 18;
+
 /// `pop` of a `ChunkSeq` whose `Option` result is dropped or kept in
 /// memory (lean_syntax's `truncate_scope`), through a field of a struct
 /// lent `inout`, and of struct elements.
