@@ -1993,38 +1993,76 @@ fn analyze(krate: Crate, limits: Limits) -> Result<Migration, MigrateError> {
                     "item budget exceeded",
                 ));
             }
-            if let Some((attrs, label)) = item_attrs(item)
-                && conditional(attrs)
-            {
-                let public = match item {
-                    Item::Struct(x) => is_pub(&x.vis),
-                    Item::Enum(x) => is_pub(&x.vis),
-                    Item::Type(x) => is_pub(&x.vis),
-                    Item::Fn(x) => is_pub(&x.vis),
-                    Item::Trait(x) => is_pub(&x.vis),
-                    Item::Const(x) => is_pub(&x.vis),
-                    Item::Static(x) => is_pub(&x.vis),
-                    Item::Union(x) => is_pub(&x.vis),
-                    Item::Impl(_) => true,
-                    _ => false,
-                };
-                if public {
-                    refusals.push(cfg_refusal(label));
+            let (item_kind, is_public, is_inherent_impl) = match item {
+                Item::Struct(x) => (1u8, is_pub(&x.vis), false),
+                Item::Enum(x) => (2u8, is_pub(&x.vis), false),
+                Item::Type(x) => (3u8, is_pub(&x.vis), false),
+                Item::Fn(x) => (4u8, is_pub(&x.vis), false),
+                Item::Impl(x) => (5u8, true, x.trait_.is_none()),
+                Item::Trait(x) => (6u8, is_pub(&x.vis), false),
+                Item::Const(x) => (7u8, is_pub(&x.vis), false),
+                Item::Static(x) => (8u8, is_pub(&x.vis), false),
+                Item::Union(x) => (9u8, is_pub(&x.vis), false),
+                _ => (0u8, false, false),
+            };
+            let is_conditional = item_attrs(item).is_some_and(|(attrs, _)| conditional(attrs));
+            #[cfg(feature = "vesper-port")]
+            let action = crate::binding::migrate_rust_item_action(
+                item_kind,
+                is_public,
+                is_conditional,
+                is_inherent_impl,
+            );
+            #[cfg(not(feature = "vesper-port"))]
+            let action = if is_conditional {
+                if is_public && item_kind != 0 {
+                    1u8
+                } else {
+                    0u8
                 }
-                continue;
-            }
-            match item {
-                Item::Struct(s) if is_pub(&s.vis) => {
+            } else if item_kind == 5 {
+                if is_inherent_impl { 6u8 } else { 0u8 }
+            } else if !is_public {
+                0u8
+            } else {
+                match item_kind {
+                    1 => 2,
+                    2 => 3,
+                    3 => 4,
+                    4 => 5,
+                    6 => 7,
+                    7 => 8,
+                    8 => 9,
+                    9 => 10,
+                    _ => 0,
+                }
+            };
+            match action {
+                1 => {
+                    if let Some((_, label)) = item_attrs(item) {
+                        refusals.push(cfg_refusal(label));
+                    }
+                }
+                2 => {
+                    let Item::Struct(s) = item else {
+                        unreachable!();
+                    };
                     if a.structs.insert(s.ident.to_string(), s.clone()).is_some() {
                         return Err(dup(&s.ident.to_string()));
                     }
                 }
-                Item::Enum(e) if is_pub(&e.vis) => {
+                3 => {
+                    let Item::Enum(e) = item else {
+                        unreachable!();
+                    };
                     if a.enums.insert(e.ident.to_string(), e.clone()).is_some() {
                         return Err(dup(&e.ident.to_string()));
                     }
                 }
-                Item::Type(t) if is_pub(&t.vis) => {
+                4 => {
+                    let Item::Type(t) = item else {
+                        unreachable!();
+                    };
                     if a.aliases.contains_key(&t.ident.to_string()) {
                         // Aliases are resolved by name without module scope,
                         // so an alias defined twice is refused, never merged.
@@ -2043,28 +2081,58 @@ fn analyze(krate: Crate, limits: Limits) -> Result<Migration, MigrateError> {
                     }
                     a.aliases.insert(t.ident.to_string(), (*t.ty).clone());
                 }
-                Item::Fn(f) if is_pub(&f.vis) => fns.push((f, None)),
-                Item::Impl(i) if i.trait_.is_none() => impls.push(i),
-                Item::Trait(t) if is_pub(&t.vis) => refusals.push(Refusal::new(
-                    format!("trait {}", t.ident),
-                    RefusalReason::UnsupportedItem,
-                    "traits are lifted by the Pact bridge, not by vesper migrate",
-                )),
-                Item::Const(c) if is_pub(&c.vis) => refusals.push(Refusal::new(
-                    format!("const {}", c.ident),
-                    RefusalReason::UnsupportedItem,
-                    "constants are not part of a migrated signature",
-                )),
-                Item::Static(s) if is_pub(&s.vis) => refusals.push(Refusal::new(
-                    format!("static {}", s.ident),
-                    RefusalReason::UnsupportedItem,
-                    "global state is not lifted",
-                )),
-                Item::Union(u) if is_pub(&u.vis) => refusals.push(Refusal::new(
-                    format!("union {}", u.ident),
-                    RefusalReason::Union,
-                    "unions have no FieldTree",
-                )),
+                5 => {
+                    let Item::Fn(f) = item else {
+                        unreachable!();
+                    };
+                    fns.push((f, None));
+                }
+                6 => {
+                    let Item::Impl(i) = item else {
+                        unreachable!();
+                    };
+                    impls.push(i);
+                }
+                7 => {
+                    let Item::Trait(t) = item else {
+                        unreachable!();
+                    };
+                    refusals.push(Refusal::new(
+                        format!("trait {}", t.ident),
+                        RefusalReason::UnsupportedItem,
+                        "traits are lifted by the Pact bridge, not by vesper migrate",
+                    ));
+                }
+                8 => {
+                    let Item::Const(c) = item else {
+                        unreachable!();
+                    };
+                    refusals.push(Refusal::new(
+                        format!("const {}", c.ident),
+                        RefusalReason::UnsupportedItem,
+                        "constants are not part of a migrated signature",
+                    ));
+                }
+                9 => {
+                    let Item::Static(s) = item else {
+                        unreachable!();
+                    };
+                    refusals.push(Refusal::new(
+                        format!("static {}", s.ident),
+                        RefusalReason::UnsupportedItem,
+                        "global state is not lifted",
+                    ));
+                }
+                10 => {
+                    let Item::Union(u) = item else {
+                        unreachable!();
+                    };
+                    refusals.push(Refusal::new(
+                        format!("union {}", u.ident),
+                        RefusalReason::Union,
+                        "unions have no FieldTree",
+                    ));
+                }
                 _ => {}
             }
         }
