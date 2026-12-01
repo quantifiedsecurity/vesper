@@ -218,14 +218,7 @@ pub fn frame_stack_push(inout stack: FrameStack, length: u32) -> FrameId eff [Fa
     let start = u64_at(in stack.seg_used, seg_idx);
     if !need_segment {
         let abs_start = wrapping_add(seg_base, start);
-        let mut off: u64 = 0;
-        loop {
-            if off >= aligned {
-                break;
-            }
-            let _ok = stack.seg_bytes.try_write_u64_le(wrapping_add(abs_start, off), 0);
-            off = wrapping_add(off, WORD_BYTES);
-        }
+        let _ok = stack.seg_bytes.try_fill(abs_start, wrapping_add(abs_start, aligned), 0);
     }
     let _ok_u = stack.seg_used.try_set(seg_idx, wrapping_add(start, aligned));
     let id = FrameId { bits: id_bits };
@@ -239,35 +232,21 @@ pub fn frame_stack_push(inout stack: FrameStack, length: u32) -> FrameId eff [Fa
     id
 }
 
+fn copy_frame_bytes(in seg_bytes: ChunkSeq[u8], abs_start: u64, length: u64) -> ChunkSeq[u8] {
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](length);
+    r#out.resize(length, 0);
+    let seg = seg_bytes.as_slice();
+    let _ok = r#out.try_copy_from(0, in seg[abs_start..wrapping_add(abs_start, length)]);
+    r#out
+}
+
 pub fn frame_stack_read(
     in stack: FrameStack,
     address: Address,
     length: u64,
 ) -> ChunkSeq[u8] eff [Fail[FrameError]] {
     let base = resolve_range(in stack, address, length);
-    let mut r#out: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](length);
-    r#out.resize(length, 0);
-    let mut i: u64 = 0;
-    let words_end = length & (~WORD_MASK);
-    loop {
-        if i >= words_end {
-            break;
-        }
-        let w = match stack.seg_bytes.try_read_u64_le(wrapping_add(base, i)) {
-            Option::Some(v) => v,
-            Option::None => 0,
-        };
-        let _ok = r#out.try_write_u64_le(i, w);
-        i = wrapping_add(i, WORD_BYTES);
-    }
-    loop {
-        if i >= length {
-            break;
-        }
-        let _ok = r#out.try_set(i, u8_at(in stack.seg_bytes, wrapping_add(base, i)));
-        i = wrapping_add(i, 1);
-    }
-    r#out
+    copy_frame_bytes(in stack.seg_bytes, base, length)
 }
 
 pub fn frame_stack_write(
@@ -277,30 +256,7 @@ pub fn frame_stack_write(
 ) -> () eff [Fail[FrameError]] {
     let len = bytes.len();
     let base = resolve_range(in stack, address, len);
-    let mut i: u64 = 0;
-    let words_end = len & (~WORD_MASK);
-    loop {
-        if i >= words_end {
-            break;
-        }
-        let w = match bytes.try_read_u64_le(i) {
-            Option::Some(v) => v,
-            Option::None => 0,
-        };
-        let _ok = stack.seg_bytes.try_write_u64_le(wrapping_add(base, i), w);
-        i = wrapping_add(i, WORD_BYTES);
-    }
-    loop {
-        if i >= len {
-            break;
-        }
-        let b = match bytes.try_get(i) {
-            Option::Some(v) => v,
-            Option::None => 0,
-        };
-        let _ok = stack.seg_bytes.try_set(wrapping_add(base, i), b);
-        i = wrapping_add(i, 1);
-    }
+    let _ok = stack.seg_bytes.try_copy_from(base, in bytes);
 }
 
 pub fn frame_stack_read_word(in stack: FrameStack, address: Address) -> u64 eff [Fail[FrameError]] {
@@ -369,28 +325,7 @@ pub fn frame_stack_pop(
     }
     let seg_base = u64_at(in stack.seg_bases, top.segment);
     let abs_start = wrapping_add(seg_base, top.start);
-    let mut owned: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](top.length);
-    owned.resize(top.length, 0);
-    let mut i: u64 = 0;
-    let words_end = top.length & (~WORD_MASK);
-    loop {
-        if i >= words_end {
-            break;
-        }
-        let w = match stack.seg_bytes.try_read_u64_le(wrapping_add(abs_start, i)) {
-            Option::Some(v) => v,
-            Option::None => 0,
-        };
-        let _ok = owned.try_write_u64_le(i, w);
-        i = wrapping_add(i, WORD_BYTES);
-    }
-    loop {
-        if i >= top.length {
-            break;
-        }
-        let _ok = owned.try_set(i, u8_at(in stack.seg_bytes, wrapping_add(abs_start, i)));
-        i = wrapping_add(i, 1);
-    }
+    let owned = copy_frame_bytes(in stack.seg_bytes, abs_start, top.length);
     let _popped = stack.frames.pop();
     let _ok_u = stack.seg_used.try_set(top.segment, top.start);
     loop {
@@ -415,25 +350,6 @@ pub fn frame_stack_relocate(inout stack: FrameStack) -> () {
     let n = stack.seg_bytes.len();
     let mut replacements: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](n);
     replacements.resize(n, 0);
-    let mut i: u64 = 0;
-    let words_end = n & (~WORD_MASK);
-    loop {
-        if i >= words_end {
-            break;
-        }
-        let w = match stack.seg_bytes.try_read_u64_le(i) {
-            Option::Some(v) => v,
-            Option::None => 0,
-        };
-        let _ok = replacements.try_write_u64_le(i, w);
-        i = wrapping_add(i, WORD_BYTES);
-    }
-    loop {
-        if i >= n {
-            break;
-        }
-        let _ok = replacements.try_set(i, u8_at(in stack.seg_bytes, i));
-        i = wrapping_add(i, 1);
-    }
+    let _ok = replacements.try_copy_from(0, in stack.seg_bytes.as_slice());
     stack.seg_bytes = replacements;
 }
