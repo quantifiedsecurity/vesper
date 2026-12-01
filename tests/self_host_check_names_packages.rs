@@ -22,6 +22,8 @@ use vesper::ast::*;
 use vesper::packages;
 use vesper_syntax::parser;
 
+#[path = "common/ast_words.rs"]
+mod ast_words;
 #[path = "common/check_harness.rs"]
 mod check_harness;
 use check_harness::{Entry, Package, abba, first_difference, repo, speed, time};
@@ -969,6 +971,11 @@ fn assembler() -> &'static Entry {
     ENTRY.get_or_init(|| package().entry("assemble_text", true))
 }
 
+fn merger() -> &'static Entry {
+    static ENTRY: OnceLock<Entry> = OnceLock::new();
+    ENTRY.get_or_init(|| package().entry("assemble_merged_words", true))
+}
+
 /// A package graph both sides can assemble: loaded with no manifest
 /// errors, and mirrored with the same files.
 struct Loaded {
@@ -1073,6 +1080,57 @@ fn corpus_packages_assemble_like_rust() {
     // included: they are most of the value enum users.
     let floor = 75;
     assert!(compared >= floor, "{compared} packages compared");
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// The first word at which two word streams differ.
+fn first_word_difference(rust: &[u64], vesper: &[u64]) -> String {
+    let at = rust
+        .iter()
+        .zip(vesper)
+        .position(|(r, v)| r != v)
+        .unwrap_or(rust.len().min(vesper.len()));
+    format!(
+        "{} Rust words, {} Vesper words, first difference at word {at} (rust {:?}, vesper {:?})",
+        rust.len(),
+        vesper.len(),
+        rust.get(at),
+        vesper.get(at)
+    )
+}
+
+/// The renamed modules of every corpus package merge, in Vesper
+/// (packages/vesper-ast/src/merge.ves), into the words of the module the
+/// Rust loader assembles. A package that the assembler of Vesper does not
+/// answer as Rust does (`compare`) is left to `corpus_packages_assemble_like_rust`.
+#[test]
+fn corpus_packages_merge_like_rust() {
+    let dirs = corpus_packages();
+    let mut compared = 0;
+    let mut failures = vec![];
+    for dir in &dirs {
+        let Some(l) = load(dir) else { continue };
+        if compare(&l).is_some() {
+            continue;
+        }
+        compared += 1;
+        let rust = ast_words::module_words(&l.assembled.module);
+        let vesper = merger().words(&encode(&l.graph, &l.assembled));
+        if rust != vesper {
+            failures.push(format!(
+                "{}: {}",
+                dir.strip_prefix(repo()).unwrap_or(dir).display(),
+                first_word_difference(&rust, &vesper)
+            ));
+        }
+    }
+    eprintln!(
+        "ast/merge: {} of {compared} packages differ ({} directories)",
+        failures.len(),
+        dirs.len()
+    );
+    let floor = 75;
+    assert!(compared >= floor, "{compared} packages merged");
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
