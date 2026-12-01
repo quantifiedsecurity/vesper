@@ -142,8 +142,16 @@ fn function_attributes<'a>(
             let lang_c::ast::Extension::Attribute(a) = &ext.node else {
                 continue;
             };
-            match a.name.node.as_str() {
-                "nonnull" | "__nonnull__" => {
+            #[cfg(feature = "vesper-port")]
+            let attr_tag = crate::binding::migrate_c_attr_tag(a.name.node.as_bytes());
+            #[cfg(not(feature = "vesper-port"))]
+            let attr_tag = match a.name.node.as_str() {
+                "nonnull" | "__nonnull__" => 1u8,
+                "returns_nonnull" | "__returns_nonnull__" => 2,
+                _ => 0,
+            };
+            match attr_tag {
+                1 => {
                     if a.arguments.is_empty() {
                         nonnull = NonnullAttr::All;
                         continue;
@@ -165,7 +173,7 @@ fn function_attributes<'a>(
                     }
                     nonnull = NonnullAttr::Indices(set);
                 }
-                "returns_nonnull" | "__returns_nonnull__" => returns_nonnull = true,
+                2 => returns_nonnull = true,
                 _ => {}
             }
         }

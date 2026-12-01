@@ -14,6 +14,7 @@ unsafe extern "C" {
     fn vesper_migrate_seq_free(seq: i64) -> i64;
     fn vesper_migrate_live_allocations() -> i64;
     fn vesper_migrate_migrate_aliasing_pair(classes: *mut u64, flags: *mut u64) -> i64;
+    fn vesper_migrate_migrate_c_attr_tag(name: *mut u64) -> i64;
     fn vesper_migrate_migrate_c_builtin_tag(name: *mut u64) -> i64;
     fn vesper_migrate_migrate_c_classify_nonptr_param(ctype_kind: i64) -> i64;
     fn vesper_migrate_migrate_c_classify_ptr_param(pointee_kind: i64, is_byte_scalar: i64, next_is_len: i64, decayed: i64) -> i64;
@@ -94,6 +95,15 @@ pub fn migrate_aliasing_pair(classes: &[u64], flags: &[u8]) -> u64 {
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_slice(classes, |view_classes| vesper_port_abi::with_slice(flags, |view_flags| unsafe { vesper_migrate_migrate_aliasing_pair(view_classes, view_flags) }));
     raw as u64
+}
+
+/// Calls `migrate_c_attr_tag` of the Vesper library `migrate` (`vesper_migrate_migrate_c_attr_tag`).
+pub fn migrate_c_attr_tag(name: &[u8]) -> u8 {
+    // SAFETY: `vesper_migrate_migrate_c_attr_tag` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(name, |view_name| unsafe { vesper_migrate_migrate_c_attr_tag(view_name) });
+    raw as u8
 }
 
 /// Calls `migrate_c_builtin_tag` of the Vesper library `migrate` (`vesper_migrate_migrate_c_builtin_tag`).
