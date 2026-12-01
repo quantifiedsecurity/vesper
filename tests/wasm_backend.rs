@@ -541,6 +541,34 @@ fn recursion_and_loops() {
 }
 
 #[test]
+fn generators_resume_in_wasm_loops() {
+    differential(
+        r#"
+gen fn items(end: u64) -> u64 {
+    let mut i: u64 = 0;
+    while i < end {
+        i = wrapping_add(i, 1);
+        if i == 2 { continue; }
+        yield i;
+    }
+}
+fn main() -> u64 {
+    let mut items = items(4);
+    let mut sum: u64 = 0;
+    for item in inout items {
+        sum = wrapping_add(sum, item);
+        break;
+    }
+    for item in items {
+        sum = wrapping_add(sum, item);
+    }
+    sum
+}
+"#,
+    );
+}
+
+#[test]
 fn tail_calls_do_not_grow_the_stack() {
     let w = world(
         "fn count(n: u64, acc: u64) -> u64 { if n == 0 { acc } else { count(wrapping_sub(n, 1), wrapping_add(acc, n)) } } fn main() -> u64 { count(10000000, 0) }",

@@ -7,7 +7,8 @@
 //!   back after the call, on every exit including an abort.
 //! * The acyclic block graph is emitted in topological order inside nested
 //!   `block`s, so every forward edge is a `br` to the end of the block that
-//!   precedes its target. Loops are recursion; a direct call in tail position
+//!   precedes its target. Cyclic non-CPS bodies dispatch their IR blocks
+//!   inside a Wasm loop. A direct call in tail position in an acyclic body
 //!   is a `return_call`.
 //! * Aborts (`Fail`, clauses that drop their continuation) set the `abort`
 //!   global to the target handler frame and return; calls that could set it check it.
@@ -2918,14 +2919,16 @@ impl<'l, 'a> Emit<'l, 'a> {
                 self.name
             )));
         }
-        if f.blocks.iter().flat_map(|b| &b.instructions).any(|i| {
-            matches!(&i.op, Op::Loop) || matches!(&i.op, Op::Exit { owner, .. } if owner != &f.name)
-        }) {
+        if f.blocks
+            .iter()
+            .flat_map(|b| &b.instructions)
+            .any(|i| matches!(&i.op, Op::Exit { owner, .. } if owner != &f.name))
+        {
             return Err(self.err(Unsupported::Operation, crate::loops::WASM_REFUSAL));
         }
-        let order = topological(f).ok_or_else(|| {
-            WasmError::Invalid(format!("{}: Place IR block graph is cyclic", self.name))
-        })?;
+        let Some(order) = topological(f) else {
+            return self.cyclic_body();
+        };
         let position: BTreeMap<usize, usize> =
             order.iter().enumerate().map(|(p, b)| (*b, p)).collect();
         // Block parameters get their locals up front: a join whose every
@@ -3018,6 +3021,111 @@ impl<'l, 'a> Emit<'l, 'a> {
         }
         self.push(I::End);
         Ok(())
+    }
+
+    fn cyclic_body(&mut self) -> Result<(), WasmError> {
+        if self.cps.is_some() {
+            return Err(self.err(Unsupported::Operation, crate::loops::WASM_REFUSAL));
+        }
+        let function = self.f;
+        let count = function.blocks.len() as u32;
+        // Loops do not give an emission order for SSA definitions. Allocate
+        // every result before emitting uses, including block arguments.
+        for block in &function.blocks {
+            for value in block
+                .params
+                .iter()
+                .copied()
+                .chain(block.instructions.iter().map(|i| i.dest))
+            {
+                self.dest(value);
+            }
+        }
+        let pc = self.local();
+        self.code.extend([
+            I::I64Const(0),
+            I::LocalSet(pc),
+            I::Block(BlockType::Empty),
+            I::Loop(BlockType::Empty),
+        ]);
+        for _ in &function.blocks {
+            self.push(I::Block(BlockType::Empty));
+        }
+        self.code.extend([
+            I::LocalGet(pc),
+            I::I32WrapI64,
+            I::BrTable((0..count).collect::<Vec<_>>().into(), count + 1),
+        ]);
+        for (index, block) in function.blocks.iter().enumerate() {
+            self.push(I::End);
+            for instruction in &block.instructions {
+                if !matches!(instruction.op, Op::Loop) {
+                    self.instruction(instruction)?;
+                }
+            }
+            let depth = count - index as u32 - 1;
+            match &block.terminator {
+                Terminator::Return(value) => self.emit_return(*value)?,
+                Terminator::Jump {
+                    block: target,
+                    args,
+                } => {
+                    let params = function
+                        .blocks
+                        .get(*target)
+                        .map(|block| &block.params)
+                        .filter(|params| params.len() == args.len())
+                        .ok_or_else(|| {
+                            WasmError::Invalid(format!(
+                                "{}: invalid Place IR jump to block {target}",
+                                self.name
+                            ))
+                        })?;
+                    // All arguments are read before any destination is
+                    // changed, so parallel assignments can swap values.
+                    for argument in args {
+                        let value = self.value(*argument)?;
+                        self.get(value);
+                    }
+                    for parameter in params.iter().rev() {
+                        let slot = self.dest(*parameter);
+                        self.push(I::LocalSet(slot));
+                    }
+                    self.dispatch_jump(pc, *target, depth);
+                }
+                Terminator::Branch { condition, yes, no } => {
+                    let condition = self.value(*condition)?;
+                    self.code.extend([
+                        I::I64Const(*yes as i64),
+                        I::I64Const(*no as i64),
+                        I::LocalGet(condition),
+                        I::I32WrapI64,
+                        I::Select,
+                        I::LocalSet(pc),
+                        I::Br(depth),
+                    ]);
+                }
+                Terminator::Match { value, arms } => {
+                    let slot = self.value(*value)?;
+                    let ty = self.vty(*value);
+                    for (pattern, target) in arms {
+                        self.condition(pattern, slot, &ty)?;
+                        self.push(I::If(BlockType::Empty));
+                        self.dispatch_jump(pc, *target, depth + 1);
+                        self.push(I::End);
+                    }
+                    self.push(I::Unreachable);
+                }
+                Terminator::Unreachable => self.push(I::Unreachable),
+            }
+        }
+        self.code.extend([I::End, I::End, I::Unreachable, I::End]);
+        Ok(())
+    }
+
+    fn dispatch_jump(&mut self, pc: u32, target: usize, depth: u32) {
+        self.code
+            .extend([I::I64Const(target as i64), I::LocalSet(pc), I::Br(depth)]);
     }
 
     /// Region reset before a tail call (see `reclaim`).
