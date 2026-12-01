@@ -37,6 +37,8 @@ mod scope;
 mod sugar_decl;
 mod sugar_ops;
 mod sugar_phrase;
+mod usage_modes;
+pub use usage_modes::migrate_usage_modes;
 
 /// Import-free surface nodes. Executable parsing does not produce these kinds.
 pub const SUGAR_ITEM: SyntaxKind = SyntaxKind(208);
@@ -2565,7 +2567,9 @@ impl<'a> Parser<'a> {
                 self.bump_token();
                 let name = self.upper();
                 let bound = if self.eat(K::Colon) {
-                    self.expect(K::Mod);
+                    if !self.at_mode(0) {
+                        self.expect(K::Mod);
+                    }
                     self.mode().unwrap_or_else(|| {
                         self.error("expected modal bound");
                         Mode::Linear

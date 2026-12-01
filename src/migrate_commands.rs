@@ -1,4 +1,4 @@
-//! Source migrations that use the compiler's resolved types and places.
+//! Source migrations for usage qualifiers and checked call markers.
 use std::collections::BTreeMap;
 use std::path::Path;
 use vesper::ast::Pass;
@@ -7,24 +7,47 @@ use vesper::lexer::{self, TokenKind as K};
 use vesper::tooling::doc::sources::{SourceLimits, package_root};
 use vesper::{ffi_lowering, packages, parser};
 
-const HELP: &str = "Usage: vesper migrate --call-modes FILE [--write]\n\nInsert explicit inout and non-copy sink argument markers using the checked signatures. Print the checked result, or update FILE with --write.\n";
+pub const CALL_MODES: &str = "--call-modes";
+pub const USAGE_MODES: &str = "--usage-modes";
+const CALL_MODES_HELP: &str = "Usage: vesper migrate --call-modes FILE [--write]\n\nInsert explicit inout and non-copy sink argument markers using the checked signatures. Print the checked result, or update FILE with --write.\n";
+const USAGE_MODES_HELP: &str = "Usage: vesper migrate --usage-modes FILE [--write]\n\nConvert legacy usage-mode bounds, function types and field annotations to leading qualifiers. Print the parsed result, or update FILE with --write.\n";
 
 pub fn run(args: Vec<String>) -> Result<(), String> {
     let [flag, rest @ ..] = args.as_slice() else {
-        return Err(HELP.into());
+        return Err(CALL_MODES_HELP.into());
     };
-    debug_assert_eq!(flag, "--call-modes");
-    if matches!(rest, [help] if matches!(help.as_str(), "--help" | "-h")) {
-        print!("{HELP}");
+    let help = match flag.as_str() {
+        CALL_MODES => CALL_MODES_HELP,
+        USAGE_MODES => USAGE_MODES_HELP,
+        _ => return Err(CALL_MODES_HELP.into()),
+    };
+    if matches!(rest, [arg] if matches!(arg.as_str(), "--help" | "-h")) {
+        print!("{help}");
         return Ok(());
     }
     let (file, write) = match rest {
         [file] => (file, false),
         [file, write] if write == "--write" => (file, true),
-        _ => return Err(HELP.into()),
+        _ => return Err(help.into()),
     };
     let path = Path::new(file);
     let (source, permissions) = crate::lint_commands::read_source(path)?;
+    let candidate = if flag == USAGE_MODES {
+        parser::migrate_usage_modes(&source)?
+    } else {
+        rewrite_call_modes(path, &source)?
+    };
+    if write {
+        if candidate != source {
+            crate::lint_commands::replace_source(path, &source, &candidate, permissions)?;
+        }
+    } else {
+        print!("{candidate}");
+    }
+    Ok(())
+}
+
+fn rewrite_call_modes(path: &Path, source: &str) -> Result<String, String> {
     let absolute = path
         .canonicalize()
         .map_err(|e| format!("{}: {e}", path.display()))?;
@@ -39,20 +62,12 @@ pub fn run(args: Vec<String>) -> Result<(), String> {
                 || absolute.starts_with(root.join(format!("src-{}", std::env::consts::OS)))
         })
         .map(|_| (root.as_path(), absolute.as_path()));
-    let candidate = rewrite(&source, |text| {
+    rewrite(source, |text| {
         owner.map_or_else(
             || checked(text),
             |(root, file)| checked_package(root, file, text),
         )
-    })?;
-    if write {
-        if candidate != source {
-            crate::lint_commands::replace_source(path, &source, &candidate, permissions)?;
-        }
-    } else {
-        print!("{candidate}");
-    }
-    Ok(())
+    })
 }
 
 fn checked(source: &str) -> Result<Vec<call_markers::MissingMarker>, String> {
