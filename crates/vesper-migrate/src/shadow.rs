@@ -332,8 +332,11 @@ fn unavailable_text(u: &Unavailable) -> &'static str {
 }
 
 // Child-to-parent progress messages: value * 4 + tag.
+#[cfg(not(feature = "vesper-port"))]
 const START: u64 = 0;
+#[cfg(not(feature = "vesper-port"))]
 const DIVERGED: u64 = 1;
+#[cfg(not(feature = "vesper-port"))]
 const DONE: u64 = 2;
 
 /// [`run`], with every legacy call executed under `domain` with its regions
@@ -377,14 +380,23 @@ pub fn run_isolated<I: Clone, O: PartialEq>(
                 Some(b) => b.clone(),
                 None => generate(&mut rng),
             };
+            #[cfg(feature = "vesper-port")]
+            tx.send(crate::binding::migrate_shadow_encode_progress(case, 0));
+            #[cfg(not(feature = "vesper-port"))]
             tx.send(case * 4 + START);
             let l = domain.with_revoked(Revoke::Write, || observe(&mut legacy, &input));
             let r = observe(&mut replacement, &input);
             if l != r {
+                #[cfg(feature = "vesper-port")]
+                tx.send(crate::binding::migrate_shadow_encode_progress(case, 1));
+                #[cfg(not(feature = "vesper-port"))]
                 tx.send(case * 4 + DIVERGED);
                 return;
             }
         }
+        #[cfg(feature = "vesper-port")]
+        tx.send(crate::binding::migrate_shadow_encode_progress(total, 2));
+        #[cfg(not(feature = "vesper-port"))]
         tx.send(total * 4 + DONE);
     });
     let contained = match contained {
