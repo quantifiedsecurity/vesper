@@ -142,17 +142,22 @@ pub const FS_DIR_NEXT: u64 = 22;
 pub const FS_DIR_CLOSE: u64 = 23;
 pub const FS_WRITE_STDOUT: u64 = 24;
 pub const FS_WRITE_STDERR: u64 = 25;
-const N_OPS: u64 = 26;
+const FS_FILE_METADATA: u64 = 26;
+const N_OPS: u64 = 27;
 
 // Helper functions, after the operations in `Host.fns`.
-const H_ERR: u64 = 26;
-const H_PREOPENS: u64 = 27;
-const H_RESOLVE: u64 = 28;
-const H_SLOT: u64 = 29;
-const H_COPYOUT: u64 = 30;
-const H_KIND: u64 = 31;
-const H_PATH_OP: u64 = 32;
-const N_FNS: u64 = 35;
+const H_ERR: u64 = N_OPS;
+const H_PREOPENS: u64 = H_ERR + 1;
+const H_RESOLVE: u64 = H_PREOPENS + 1;
+const H_SLOT: u64 = H_RESOLVE + 1;
+const H_COPYOUT: u64 = H_SLOT + 1;
+const H_KIND: u64 = H_COPYOUT + 1;
+const H_PATH_OP: u64 = H_KIND + 1;
+const N_FNS: u64 = H_PATH_OP + 3;
+
+// This read-only open mode clears the WASI path's symlink-follow flag.
+const FS_MODE_READ_NOFOLLOW: i64 = 4;
+const WASI_SYMLINK_FOLLOW: u32 = 1;
 
 // The operation's `.vsys` name, its parameter count and the passing mode
 // of each parameter (0 in, 1 inout, 2 sink: `P_*` of plan.ves), as the
@@ -194,6 +199,8 @@ fn op_name(op_code: u64) -> Str {
         "vstd_fs_create_dir"
     } else if op_code == FS_METADATA {
         "vstd_fs_metadata"
+    } else if op_code == FS_FILE_METADATA {
+        "vstd_fs_file_metadata"
     } else if op_code == FS_SYNC_DIR {
         "vstd_fs_sync_dir"
     } else if op_code == FS_PARENT_LEN {
@@ -231,6 +238,8 @@ fn op_passes(op_code: u64) -> Str {
         "i"
     } else if op_code == FS_READ || op_code == FS_DIR_NEXT {
         "ooo"
+    } else if op_code == FS_FILE_METADATA {
+        "ioo"
     } else if op_code == FS_WRITE {
         "oio"
     } else if op_code == FS_SYNC {
@@ -255,6 +264,7 @@ fn op_passes(op_code: u64) -> Str {
 // Whether parameter 0 is a handle (`FsFile` or `FsDir`).
 pub fn takes_handle(op_code: u64) -> bool {
     op_code == FS_FILE_LEN
+        || op_code == FS_FILE_METADATA
         || op_code == FS_READ
         || op_code == FS_WRITE
         || op_code == FS_SYNC
@@ -269,10 +279,15 @@ pub fn returns_handle(op_code: u64) -> bool {
     op_code == FS_OPEN || op_code == FS_READ_DIR
 }
 
-// Whether operation `op_code` takes an `inout FsMeta` (parameter 2, which the
-// shim fills in place: the call site passes a fresh copy).
-pub fn takes_meta(op_code: u64) -> bool {
-    op_code == FS_METADATA
+// The `inout FsMeta` parameter receives a fresh copy to fill in place.
+pub fn meta_param(op_code: u64) -> Option[u64] {
+    if op_code == FS_METADATA {
+        Option::Some(2)
+    } else if op_code == FS_FILE_METADATA {
+        Option::Some(1)
+    } else {
+        Option::None
+    }
 }
 
 fn byte(in bytes: Slice[u8], i: u64) -> u8 {
@@ -1957,9 +1972,9 @@ fn resolve(
 
 // path ops `create-directory-at`, `remove-directory-at`, `unlink-file-at`
 // as (path, err) -> status.
-const P_MKDIR: u64 = 32;
-const P_RMDIR: u64 = 33;
-const P_UNLINK: u64 = 34;
+const P_MKDIR: u64 = H_PATH_OP;
+const P_RMDIR: u64 = P_MKDIR + 1;
+const P_UNLINK: u64 = P_RMDIR + 1;
 
 fn emit_path_op(
     inout builder: Builder,
@@ -2270,19 +2285,27 @@ fn emit_fs(inout builder: Builder, inout host: Host, inout asm: A, op_code: u64)
         let open_flags = asm.loc();
         let desc_flags = asm.loc();
         let append_mode = asm.loc();
+        let follow = asm.loc();
         asm.setk(append_mode, 0);
         asm.setk(open_flags, 2);
         asm.setk(desc_flags, 1);
+        asm.setk(follow, widen_i64(WASI_SYMLINK_FOLLOW));
         if op_code == FS_OPEN {
-            // modes: 0 read, 1 truncate, 2 create new, 3 append
+            // Modes: 0 read, 1 truncate, 2 create new, 3 append, 4 no-follow read.
             asm.get(1);
-            asm.k(3);
+            asm.k(FS_MODE_READ_NOFOLLOW);
             asm.op(OP_I64_GT_U);
             asm.open(OP_IF);
             put_errk(inout asm, err, 7);
             asm.retk(0);
             asm.end();
             asm.setk(open_flags, 0);
+            asm.get(1);
+            asm.k(FS_MODE_READ_NOFOLLOW);
+            asm.op(OP_I64_EQ);
+            asm.open(OP_IF);
+            asm.setk(follow, 0);
+            asm.op(OP_ELSE);
             asm.get(1);
             asm.op(OP_I64_EQZ);
             asm.op(OP_I32_EQZ);
@@ -2306,11 +2329,12 @@ fn emit_fs(inout builder: Builder, inout host: Host, inout asm: A, op_code: u64)
             asm.op(OP_I64_EXTEND_I32_U);
             asm.set(append_mode);
             asm.end();
+            asm.end();
         }
         let fail: i64 = if op_code == FS_SYNC_DIR { 1 } else { 0 };
         resolve(inout builder, inout host, inout asm, 0, err, fail, desc, rel_addr, rel_len);
         asm.w32(desc);
-        asm.i32k(1);
+        asm.w32(follow);
         asm.w32(rel_addr);
         asm.w32(rel_len);
         asm.w32(open_flags);
@@ -2676,44 +2700,54 @@ fn emit_fs(inout builder: Builder, inout host: Host, inout asm: A, op_code: u64)
         asm.k(0);
         return;
     }
-    if op_code == FS_METADATA {
-        // (path, follow, meta block, err cell)
+    if op_code == FS_METADATA || op_code == FS_FILE_METADATA {
         let kind = host_fn(inout builder, inout host, H_KIND);
-        resolve(inout builder, inout host, inout asm, 0, 3, 1, desc, rel_addr, rel_len);
-        asm.w32(desc);
-        asm.get(1);
-        asm.op(OP_I64_EQZ);
-        asm.op(OP_I32_EQZ);
-        asm.w32(rel_addr);
-        asm.w32(rel_len);
-        asm.i32k(host.ret_area);
-        asm.icall(in host, host.i_stat_at);
+        let (meta, err) = if op_code == FS_FILE_METADATA {
+            // (handle, meta block, err cell)
+            slot_desc(inout asm, 0, 0, desc);
+            asm.w32(desc);
+            asm.i32k(host.ret_area);
+            asm.icall(in host, host.i_stat);
+            (1u32, 2u32)
+        } else {
+            // (path, follow, meta block, err cell)
+            resolve(inout builder, inout host, inout asm, 0, 3, 1, desc, rel_addr, rel_len);
+            asm.w32(desc);
+            asm.get(1);
+            asm.op(OP_I64_EQZ);
+            asm.op(OP_I32_EQZ);
+            asm.w32(rel_addr);
+            asm.w32(rel_len);
+            asm.i32k(host.ret_area);
+            asm.icall(in host, host.i_stat_at);
+            (2u32, 3u32)
+        };
         failed(inout asm, in host);
         asm.open(OP_IF);
-        put_wasi_err(inout builder, inout host, inout asm, 3, add(host.ret_area, 8));
+        put_wasi_err(inout builder, inout host, inout asm, err, add(host.ret_area, 8));
         asm.retk(1);
         asm.end();
-        asm.st_begin(2);
+        asm.st_begin(meta);
         asm.lda(add(host.ret_area, 24), OP_I64_LOAD);
         asm.st_end(0);
         asm.lda(add(host.ret_area, 56), OP_I64_LOAD8_U);
         asm.op(OP_I64_EQZ);
         asm.open(OP_IF);
-        asm.stk(2, 8, 0);
-        asm.stk(2, 16, 0);
+        asm.stk(meta, 8, 0);
+        asm.stk(meta, 16, 0);
         asm.op(OP_ELSE);
-        asm.st_begin(2);
+        asm.st_begin(meta);
         asm.lda(add(host.ret_area, 64), OP_I64_LOAD);
         asm.st_end(8);
-        asm.st_begin(2);
+        asm.st_begin(meta);
         asm.lda(add(host.ret_area, 72), OP_I64_LOAD32_U);
         asm.st_end(16);
         asm.end();
-        asm.st_begin(2);
+        asm.st_begin(meta);
         asm.lda(add(host.ret_area, 8), OP_I64_LOAD8_U);
         asm.call(kind);
         asm.st_end(24);
-        put_errk(inout asm, 3, 0);
+        put_errk(inout asm, err, 0);
         asm.k(0);
         return;
     }

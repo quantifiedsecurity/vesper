@@ -704,6 +704,63 @@ fn std_fs_high_level_ops_work_under_wasi() {
     });
 }
 
+#[cfg(unix)]
+#[test]
+fn std_fs_bounded_source_read_refuses_final_symlinks_under_wasi() {
+    const SOURCE: &str = r#"
+use @vesper-std/fs::{IoError, read_nofollow_limit, read_path_limit};
+
+fn probe() -> u64 eff [Ffi[StdFs], Fail[IoError]] {
+    let regular = read_nofollow_limit(in "/work/source.ves".as_bytes(), 4);
+    if !regular.id.regular || regular.id.size != 3 || regular.bytes.len() != 3 {
+        return 1;
+    }
+    if regular.bytes.try_get(0) != Option::Some(b'a') {
+        return 2;
+    }
+    let at_limit = read_nofollow_limit(in "/work/source.ves".as_bytes(), 3);
+    if !at_limit.id.regular || at_limit.id.size != 3 || at_limit.bytes.len() != 0 {
+        return 3;
+    }
+    let linked = read_path_limit(in "/work/link.ves".as_bytes(), 2);
+    if linked.len() != 2 || linked.try_get(1) != Option::Some(b'b') {
+        return 4;
+    }
+    let refused = handle Fail[IoError] in {
+        let attempted = read_nofollow_limit(in "/work/link.ves".as_bytes(), 4);
+        !attempted.id.regular && attempted.bytes.len() == 0
+    } with {
+        return ok => ok,
+        raise(_, _) => true,
+    };
+    if refused { 42 } else { 5 }
+}
+
+pub fn main() -> u64 eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        probe()
+    } with {
+        return code => code,
+        raise(_, _) => 6,
+    }
+}
+"#;
+    with_large_stack(|| {
+        let component = build_std("std-fs-nofollow", FS, SOURCE);
+        let work = fresh("std-fs-nofollow");
+        std::fs::write(work.join("source.ves"), b"abc").unwrap();
+        std::os::unix::fs::symlink("source.ves", work.join("link.ves")).unwrap();
+        let ctx = Ctx {
+            dirs: vec![(work, "/work".to_string())],
+            ..Ctx::default()
+        };
+        assert_eq!(
+            run(&component, &ctx).expect("run bounded source read probe"),
+            PROBE_OK
+        );
+    });
+}
+
 /// @vesper-std/fs's `remove_dir_all` on a nested tree.
 const REMOVE_DIR_ALL_MAIN: &str = r#"use @vesper-std/fs::{ IoError, exists, not_found, remove_dir_all };
 
