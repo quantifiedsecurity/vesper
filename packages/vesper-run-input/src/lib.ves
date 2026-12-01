@@ -18,14 +18,16 @@
 // the answer words of @vesper/run's `run_words`, or `RUN_DECLINED` and a
 // text.
 
-use @vesper/check-data::input::{put_world};
+use @vesper/check-data::input::{Ctx, put_world};
 use @vesper/check-data::names::{Names};
 use @vesper/check-data::util::{put_text_words};
 use @vesper/check-lower-input::{lowered_from_source};
 use @vesper/place-ir::{Program, put_names, put_program_section, put_types};
 use @vesper/place-ir::codes::{Op};
 use @vesper/run::{RUN_DECLINED, run_unsigned, run_words, unsigned_division_fault};
-pub use @vesper/run::DIVISION_FAULT_NAME;
+pub use @vesper/run::{DIVISION_FAULT_NAME, run_boolean};
+
+pub const DEFAULT_REPLAY_FUEL: u64 = 4096;
 
 const BYTE_BITS: u32 = 8;
 const BYTE_MASK: u64 = 255;
@@ -140,6 +142,41 @@ fn has_sites(in p: Program, in names: Names) -> bool {
     false
 }
 
+fn program_words(in ctx: Ctx, in program: Program, entry: u32, fuel: u64) -> ChunkSeq[u64] {
+    let mut o = ChunkSeq::new[u64]();
+    put_names(inout o, in ctx.names);
+    put_types(inout o, in ctx.types);
+    put_world(in ctx.world, inout o);
+    put_program_section(in program, inout o);
+    o.push(fuel);
+    o.push(widen_u64(entry));
+    o
+}
+
+fn primitive_effect_table(inout words: ChunkSeq[u64], overflow: u64, runtime_error: u64) {
+    // Primitive keys (symbol + 1, or zero), no sites, NaN mode, or flush rows.
+    words.push(overflow);
+    words.push(runtime_error);
+    words.push(0);
+    words.push(0);
+    words.push(0);
+}
+
+// Prepare the checked verifier program for repeated, effect-free Boolean runs.
+pub fn boolean_replay_input(
+    in ctx: Ctx,
+    in program: Program,
+    entry: u32,
+    fuel: u64
+) -> Option[ChunkSeq[u8]] {
+    if has_sites(in program, in ctx.names) {
+        return Option::None;
+    }
+    let mut words = program_words(in ctx, in program, entry, fuel);
+    primitive_effect_table(inout words, 0, 0);
+    Option::Some(le_bytes(in words))
+}
+
 // The input words for `source` run from `entry` with `fuel`, or None with
 // the reason in `why`.
 pub fn run_input_words(
@@ -167,20 +204,12 @@ pub fn run_input_words(
     let overflow = l.ctx.names.intern(in OVERFLOW_KEY.as_bytes());
     let runtime_error = l.ctx.names.intern(in RUNTIME_ERROR_KEY.as_bytes());
     let entry_name = l.ctx.names.intern(in entry.as_bytes());
-    let mut o = ChunkSeq::new[u64]();
-    put_names(inout o, in l.ctx.names);
-    put_types(inout o, in l.ctx.types);
-    put_world(in l.ctx.world, inout o);
-    put_program_section(in l.program, inout o);
-    o.push(fuel);
-    o.push(widen_u64(entry_name));
-    // The effect table: the two keys (+1), no sites, no NaN mode, no
-    // flushed instructions.
-    o.push(wrapping_add(widen_u64(overflow), 1));
-    o.push(wrapping_add(widen_u64(runtime_error), 1));
-    o.push(0);
-    o.push(0);
-    o.push(0);
+    let mut o = program_words(in l.ctx, in l.program, entry_name, fuel);
+    primitive_effect_table(
+        inout o,
+        wrapping_add(widen_u64(overflow), 1),
+        wrapping_add(widen_u64(runtime_error), 1)
+    );
     Option::Some(o)
 }
 

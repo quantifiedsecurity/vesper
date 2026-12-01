@@ -1,6 +1,7 @@
 // Replay concrete Boolean inputs through the actual Place IR control flow.
 // Only a completed return violating the original source truth table is evidence.
-use @vesper/place-ir::{Program, Term};
+use @vesper/place-ir::{Program, Op, Tag, Term};
+use @vesper/run-input::{DEFAULT_REPLAY_FUEL, boolean_replay_input, run_boolean};
 use @vesper/place-ir-lower::lower::L;
 use @vesper/check-data::names::Names;
 use @vesper/coma::cfg::{
@@ -63,13 +64,46 @@ fn evaluate(in formula: Formula) -> Option[ChunkSeq[u64]] {
     }
     Option::Some(values)
 }
+
+fn has_local_call(in program: Program, function: u64) -> bool {
+    let f = program.function(function);
+    for i in 0..f.bc {
+        let block = program.block(wrapping_add(f.b0, i));
+        for j in 0..block.ic {
+            let inst = program.inst(wrapping_add(block.i0, j));
+            if inst.op == Op::Call && program.tag(inst.a) == Tag::Name {
+                let callee = program.op(inst.a);
+                for k in 0..program.fn_count() {
+                    if widen_u64(program.function(k).name) == callee {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+fn returned(arity: u64, bits: u64, result: bool, block: u64) -> Witness {
+    Witness {
+        arity: arity,
+        bits: bits,
+        result: result,
+        return_block: block,
+        alternative_allowed: false,
+        name_start: 0,
+        name_end: 0
+    }
+}
+
 fn execute(
     in program: Program,
     function: u64,
     in graph: Graph,
     in names: Names,
     in roots: ChunkSeq[u64],
-    in tape: ChunkSeq[u64]
+    in tape: ChunkSeq[u64],
+    in runtime: ChunkSeq[u8]
 ) -> Option[Witness] {
     if roots.len() != tape.len() {
         return Option::None;
@@ -81,6 +115,14 @@ fn execute(
             return Option::None;
         }
         bits = bits | shl(v, wrapping_u32(i));
+    }
+    if runtime.len() != 0 {
+        if let Option::Some((value, block)) = run_boolean(
+            in runtime.as_slice(),
+            in tape.as_slice()
+        ) {
+            return Option::Some(returned(roots.len(), bits, value, block));
+        }
     }
     let mut constants = formula_new();
     constants.tags.push(ATOM);
@@ -148,15 +190,7 @@ fn execute(
                 Option::None => return Option::None
             };
             if bk.term == Term::Return {
-                return Option::Some(Witness {
-                    arity: roots.len(),
-                    bits: bits,
-                    result: value,
-                    return_block: block_id,
-                    alternative_allowed: false,
-                    name_start: 0,
-                    name_end: 0
-                });
+                return Option::Some(returned(roots.len(), bits, value, block_id));
             }
             if bk.term != Term::Branch {
                 return Option::None;
@@ -204,6 +238,12 @@ pub fn find(
     if lowered.program.op(f.ha) != arity {
         return Option::None;
     }
+    let runtime = if has_local_call(in lowered.program, function) {
+        boolean_replay_input(in lowered.ctx, in lowered.program, f.name, DEFAULT_REPLAY_FUEL)
+            .unwrap_or(ChunkSeq::new[u8]())
+    } else {
+        ChunkSeq::new[u8]()
+    };
     let mut roots = ChunkSeq::new[u64]();
     for i in 0..arity {
         roots.push(
@@ -233,7 +273,8 @@ pub fn find(
             in graph,
             in lowered.ctx.names,
             in roots,
-            in tape
+            in tape,
+            in runtime
         ) {
             Option::Some(w) => if violates(w, pre, post) {
                 let remaining = wrapping_sub(budget, runs);
@@ -252,7 +293,8 @@ pub fn find(
                         in graph,
                         in lowered.ctx.names,
                         in roots,
-                        in candidate
+                        in candidate,
+                        in runtime
                     );
                     let outcome = match result {
                         Option::Some(v) => if violates(v, pre, post) {
