@@ -37,6 +37,7 @@ STAGE2_OBJECTS = [
     "hybrid_ir_opt",
     "hybrid_layout",
     "hybrid_stack_bound",
+    "kinetic",
     "kit",
     "loom_audit",
     "lean_syntax",
