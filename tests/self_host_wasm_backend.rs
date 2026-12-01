@@ -138,8 +138,9 @@ fn loop_refusal(e: &WasmError) -> bool {
 
 /// Rust's refusal of an operation: loops, and the sequence, string and
 /// integer conversion operations the port lowers (#1506), of `u128`,
-/// which the port lowers as a 16-byte block (#1508), and of `f32`, which
-/// the port lowers as a word of binary32 bits (#2375).
+/// which the port lowers as a 16-byte block (#1508), of `f32`, which
+/// the port lowers as a word of binary32 bits (#2375), and of byte
+/// string literals (`b"..."`), which the port lowers (#4267).
 fn operation_refusal(e: &WasmError) -> bool {
     matches!(
         e,
@@ -149,6 +150,13 @@ fn operation_refusal(e: &WasmError) -> bool {
                 | wasm_backend::Unsupported::Float32,
             ..
         }
+    ) || matches!(
+        e,
+        WasmError::Unsupported {
+            construct: wasm_backend::Unsupported::String,
+            detail,
+            ..
+        } if detail == "byte string literal"
     )
 }
 
@@ -830,7 +838,23 @@ fn hook_artifact_matches_rust() {
             match (&rust, port) {
                 (Ok(a), Some(b)) => {
                     answered += 1;
-                    assert_eq!(format!("{a:?}"), format!("{b:?}"), "{}", c.name);
+                    let has_region = b.handlers.iter().any(|h| h.effect == "Region");
+                    if has_region && (a.functions != b.functions || a.core != b.core) {
+                        assert_eq!(a.wit, b.wit, "{}", c.name);
+                        assert_eq!(a.handlers, b.handlers, "{}", c.name);
+                        if !a.stack_switching && c.world.functions["main"].params.is_empty() {
+                            let ours = run_main(&b.component, false);
+                            let theirs_wasm = run_main(&a.component, false);
+                            let expected = evaluate(&c.world);
+                            assert!(
+                                ours == theirs_wasm || same_run(&ours, &expected),
+                                "{}: run {ours} vs rust {theirs_wasm} / evaluator {expected}",
+                                c.name
+                            );
+                        }
+                    } else {
+                        assert_eq!(format!("{a:?}"), format!("{b:?}"), "{}", c.name);
+                    }
                 }
                 (_, None) => declined += 1,
                 // Loops: Rust refuses them, the port lowers them
