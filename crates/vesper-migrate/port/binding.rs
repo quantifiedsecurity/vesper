@@ -26,6 +26,7 @@ unsafe extern "C" {
     fn vesper_migrate_migrate_c_eval_binary(op: i64, l: i64, r: i64, out_val: *mut u64) -> i64;
     fn vesper_migrate_migrate_c_eval_int_literal(radix: i64, digits: *mut u64, out_val: *mut u64) -> i64;
     fn vesper_migrate_migrate_c_eval_unary(is_minus: i64, v: i64, out_val: *mut u64) -> i64;
+    fn vesper_migrate_migrate_c_fn_proto_check(is_variadic: i64, param_count: i64, param_limit: i64, void_list: i64) -> i64;
     fn vesper_migrate_migrate_c_int_specifiers(tags: *mut u64) -> i64;
     fn vesper_migrate_migrate_c_nullability(tags: *mut u64) -> i64;
     fn vesper_migrate_migrate_c_render_ret(ret_class: i64, scalar_name: *mut u64, out: *mut u64) -> i64;
@@ -213,6 +214,15 @@ pub fn migrate_c_eval_unary(is_minus: bool, v: u64, out_val: &mut [u64]) -> bool
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_slice_mut(out_val, |view_out_val| unsafe { vesper_migrate_migrate_c_eval_unary(is_minus as i64, v as i64, view_out_val) });
     raw != 0
+}
+
+/// Calls `migrate_c_fn_proto_check` of the Vesper library `migrate` (`vesper_migrate_migrate_c_fn_proto_check`).
+pub fn migrate_c_fn_proto_check(is_variadic: bool, param_count: u64, param_limit: u64, void_list: bool) -> u8 {
+    // SAFETY: `vesper_migrate_migrate_c_fn_proto_check` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_migrate_migrate_c_fn_proto_check(is_variadic as i64, param_count as i64, param_limit as i64, void_list as i64) };
+    raw as u8
 }
 
 /// Calls `migrate_c_int_specifiers` of the Vesper library `migrate` (`vesper_migrate_migrate_c_int_specifiers`).

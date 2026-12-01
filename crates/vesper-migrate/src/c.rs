@@ -2120,24 +2120,51 @@ pub fn analyze_header(
                 ));
                 continue;
             }
-            if fd.node.ellipsis == Ellipsis::Some {
-                ctx.refusals.push(Refusal::new(
-                    item,
-                    RefusalReason::Variadic,
-                    "variadic functions have no fixed ABI signature",
-                ));
-                continue;
-            }
-            if fd.node.parameters.len() > limits.parameters {
-                return Err(MigrateError::new(
-                    ErrorKind::Limit,
-                    None,
-                    format!("function `{name}` exceeds the parameter budget"),
-                ));
+            #[cfg(feature = "vesper-port")]
+            let proto_status = crate::binding::migrate_c_fn_proto_check(
+                fd.node.ellipsis == Ellipsis::Some,
+                fd.node.parameters.len() as u64,
+                limits.parameters as u64,
+                false,
+            );
+            #[cfg(not(feature = "vesper-port"))]
+            let proto_status = if fd.node.ellipsis == Ellipsis::Some {
+                1u8
+            } else if fd.node.parameters.len() > limits.parameters {
+                2
+            } else if fd.node.parameters.is_empty() {
+                3
+            } else {
+                0
+            };
+            match proto_status {
+                1 => {
+                    ctx.refusals.push(Refusal::new(
+                        item,
+                        RefusalReason::Variadic,
+                        "variadic functions have no fixed ABI signature",
+                    ));
+                    continue;
+                }
+                2 => {
+                    return Err(MigrateError::new(
+                        ErrorKind::Limit,
+                        None,
+                        format!("function `{name}` exceeds the parameter budget"),
+                    ));
+                }
+                3 => {
+                    ctx.refusals.push(Refusal::new(
+                        item,
+                        RefusalReason::UnsupportedItem,
+                        "`()` declares no prototype in C; write `(void)`",
+                    ));
+                    continue;
+                }
+                _ => {}
             }
             let mut params = vec![];
             let mut decayed = vec![];
-            let mut void_list = false;
             for (index, p) in fd.node.parameters.iter().enumerate() {
                 let mut pc = false;
                 let mut pt = vec![];
@@ -2167,7 +2194,6 @@ pub fn analyze_header(
                     None => (None, pbase),
                 };
                 if fd.node.parameters.len() == 1 && pname.is_none() && pty == CType::Void {
-                    void_list = true;
                     break;
                 }
                 // Array parameters decay to pointers.
@@ -2185,14 +2211,6 @@ pub fn analyze_header(
                 }
                 decayed.push(is_array);
                 params.push((pname.unwrap_or_else(|| format!("arg{index}")), pty));
-            }
-            if !void_list && params.is_empty() {
-                ctx.refusals.push(Refusal::new(
-                    item,
-                    RefusalReason::UnsupportedItem,
-                    "`()` declares no prototype in C; write `(void)`",
-                ));
-                continue;
             }
             let mut seen = BTreeSet::new();
             if let Some((dup, _)) = params.iter().find(|(n, _)| !seen.insert(n.clone())) {
