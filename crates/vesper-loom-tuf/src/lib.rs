@@ -1993,28 +1993,44 @@ fn directory_url(path: &Path) -> Result<Url, TufError> {
     Ok(url)
 }
 
+const EXPIRY_OK: u64 = 0;
+const EXPIRY_LIMIT: u64 = 1;
+
+fn pack_targets_expiry(
+    targets: &Targets,
+    now: jiff::Timestamp,
+    depth: usize,
+    words: &mut Vec<u64>,
+) {
+    words.push(depth as u64);
+    words.push(u64::from(now >= targets.expires));
+    if let Some(delegations) = &targets.delegations {
+        for role in &delegations.roles {
+            if let Some(child) = &role.targets {
+                pack_targets_expiry(&child.signed, now, depth + 1, words);
+            }
+        }
+    }
+}
+
 fn check_targets_expiry(
     targets: &Targets,
     now: jiff::Timestamp,
     depth: usize,
-    count: &mut usize,
+    _count: &mut usize,
     limits: &Limits,
 ) -> Result<(), TufError> {
-    *count += 1;
-    if depth > limits.directory_depth || *count > limits.roles {
-        return fail("delegation traversal limit exceeded");
+    let mut words = Vec::new();
+    pack_targets_expiry(targets, now, depth, &mut words);
+    match binding::tuf_check_targets_expiry(
+        &words,
+        limits.directory_depth as u64,
+        limits.roles as u64,
+    ) {
+        EXPIRY_OK => Ok(()),
+        EXPIRY_LIMIT => fail("delegation traversal limit exceeded"),
+        _ => fail("targets or delegation expired during verification"),
     }
-    if now >= targets.expires {
-        return fail("targets or delegation expired during verification");
-    }
-    if let Some(delegations) = &targets.delegations {
-        for role in &delegations.roles {
-            if let Some(child) = &role.targets {
-                check_targets_expiry(&child.signed, now, depth + 1, count, limits)?;
-            }
-        }
-    }
-    Ok(())
 }
 
 fn snapshot_tree(
@@ -2305,5 +2321,138 @@ mod tests {
                 "{error}"
             );
         }
+    }
+
+    fn check_targets_expiry_reference(
+        targets: &Targets,
+        now: jiff::Timestamp,
+        depth: usize,
+        count: &mut usize,
+        limits: &Limits,
+    ) -> Result<(), TufError> {
+        *count += 1;
+        if depth > limits.directory_depth || *count > limits.roles {
+            return fail("delegation traversal limit exceeded");
+        }
+        if now >= targets.expires {
+            return fail("targets or delegation expired during verification");
+        }
+        if let Some(delegations) = &targets.delegations {
+            for role in &delegations.roles {
+                if let Some(child) = &role.targets {
+                    check_targets_expiry_reference(&child.signed, now, depth + 1, count, limits)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn next_u64(seed: &mut u64) -> u64 {
+        *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+        *seed
+    }
+
+    fn build_targets_tree(
+        seed: &mut u64,
+        depth: usize,
+        max_depth: usize,
+        now: jiff::Timestamp,
+    ) -> Targets {
+        let expired = next_u64(seed).is_multiple_of(7);
+        let exp = if expired {
+            now - jiff::SignedDuration::from_secs(1)
+        } else {
+            now + jiff::SignedDuration::from_secs(60)
+        };
+        let mut targets = Targets::new("1.0.0".into(), NonZeroU64::new(1).unwrap(), exp);
+        if depth < max_depth {
+            let n_roles = (next_u64(seed) % 3) as usize;
+            for i in 0..n_roles {
+                let mut role: DelegatedRole = serde_json::from_value(serde_json::json!({
+                    "name": format!("role-{depth}-{i}"),
+                    "keyids": [],
+                    "threshold": 1,
+                    "paths": ["*"],
+                    "terminating": true
+                }))
+                .unwrap();
+                if !next_u64(seed).is_multiple_of(4) {
+                    role.targets = Some(Signed {
+                        signed: build_targets_tree(seed, depth + 1, max_depth, now),
+                        signatures: vec![],
+                    });
+                }
+                targets.delegations.as_mut().unwrap().roles.push(role);
+            }
+        }
+        targets
+    }
+
+    #[test]
+    fn targets_expiry_matches_rust_reference() {
+        let now: jiff::Timestamp = "2030-01-01T00:00:00Z".parse().unwrap();
+        let mut seed = 0x70f_e491_u64;
+        for case in 0..100 {
+            let max_depth = (case % 4) + 1;
+            let tree = build_targets_tree(&mut seed, 0, max_depth, now);
+            let limits = Limits {
+                directory_depth: (case % 3) + 1,
+                roles: (case % 5) + 1,
+                ..Limits::default()
+            };
+            let got =
+                check_targets_expiry(&tree, now, 0, &mut 0, &limits).map_err(|e| e.to_string());
+            let want = check_targets_expiry_reference(&tree, now, 0, &mut 0, &limits)
+                .map_err(|e| e.to_string());
+            assert_eq!(got, want, "case {case}");
+        }
+    }
+
+    #[test]
+    #[ignore = "ABBA benchmark"]
+    fn abba_targets_expiry() {
+        const ITERS: usize = 500;
+        const EPOCHS: usize = 15;
+        let now: jiff::Timestamp = "2030-01-01T00:00:00Z".parse().unwrap();
+        let mut seed = 0x1234_5678_9abc_def0_u64;
+        let tree = build_targets_tree(&mut seed, 0, 3, now);
+        let limits = Limits::default();
+        let time = |f: &dyn Fn()| {
+            let t = std::time::Instant::now();
+            for _ in 0..ITERS {
+                f();
+            }
+            t.elapsed().as_secs_f64()
+        };
+        let port = || {
+            let _ = std::hint::black_box(check_targets_expiry(
+                std::hint::black_box(&tree),
+                now,
+                0,
+                &mut 0,
+                &limits,
+            ));
+        };
+        let rust = || {
+            let _ = std::hint::black_box(check_targets_expiry_reference(
+                std::hint::black_box(&tree),
+                now,
+                0,
+                &mut 0,
+                &limits,
+            ));
+        };
+        let mut ratios = Vec::new();
+        for _ in 0..EPOCHS {
+            let (a1, b1, b2, a2) = (time(&port), time(&rust), time(&rust), time(&port));
+            ratios.push((a1 + a2) / (b1 + b2));
+        }
+        ratios.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        println!(
+            "tuf::check_targets_expiry port/rust median {:.3}x [{:.3}, {:.3}]",
+            ratios[EPOCHS / 2],
+            ratios[0],
+            ratios[EPOCHS - 1]
+        );
     }
 }
