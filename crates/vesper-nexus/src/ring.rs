@@ -36,24 +36,47 @@ use wasmtime::{
 pub const PAGE: u32 = 65_536;
 /// Byte size of [`PluginSliceGrantWire`].
 pub const GRANT_BYTES: u32 = 24;
+/// Slot sizes are a multiple of this, so every grant's `u64` field and every
+/// payload start 8-byte aligned.
+const SLOT_ALIGN_BYTES: u32 = 8;
+/// A ring memory spans at least one page.
+const MIN_RING_PAGES: u32 = 1;
+/// The `tenant_flags` value §30.3's `apply_tenant_wasm_udf` publishes in
+/// every grant.
+const APPLY_TENANT_FLAGS: u32 = 1;
+
+/// The wire declaration name of the grant descriptor.
+const GRANT_WIRE: &str = "PluginSliceGrantWire";
+/// Field names of [`GRANT_WIRE`], as the wire view addresses them.
+const RING_OFFSET: &str = "ring_offset";
+const BYTE_LEN: &str = "byte_len";
+const SCHEMA_ID: &str = "schema_id";
+const TENANT_FLAGS: &str = "tenant_flags";
+const RECORD_TIMESTAMP_NS: &str = "record_timestamp_ns";
+/// Bit widths of the grant's integer fields.
+const U32_BITS: u16 = u32::BITS as u16;
+const U64_BITS: u16 = u64::BITS as u16;
+
+/// The export every ring filter module provides.
+pub(crate) const FILTER_EXPORT: &str = "filter";
 
 /// The §30.2 `PluginSliceGrantWire` layout: five little-endian fields, 24
 /// bytes, no padding.
 pub fn grant_layout() -> WireLayout {
-    let u32le = WireType::Integer(Integer::unsigned(32, Endian::Little));
-    let u64le = WireType::Integer(Integer::unsigned(64, Endian::Little));
+    let u32le = WireType::Integer(Integer::unsigned(U32_BITS, Endian::Little));
+    let u64le = WireType::Integer(Integer::unsigned(U64_BITS, Endian::Little));
     let decl = Declaration::new(
-        "PluginSliceGrantWire",
+        GRANT_WIRE,
         vec![
-            Field::new("ring_offset", u32le.clone()),
-            Field::new("byte_len", u32le.clone()),
-            Field::new("schema_id", u32le.clone()),
-            Field::new("tenant_flags", u32le),
-            Field::new("record_timestamp_ns", u64le),
+            Field::new(RING_OFFSET, u32le.clone()),
+            Field::new(BYTE_LEN, u32le.clone()),
+            Field::new(SCHEMA_ID, u32le.clone()),
+            Field::new(TENANT_FLAGS, u32le),
+            Field::new(RECORD_TIMESTAMP_NS, u64le),
         ],
     );
     Registry::new([decl])
-        .and_then(|r| r.compile("PluginSliceGrantWire"))
+        .and_then(|r| r.compile(GRANT_WIRE))
         .expect("PluginSliceGrantWire is a valid padding-free layout")
 }
 
@@ -129,11 +152,11 @@ impl SharedPluginRing {
     /// Create the ring memory in `store`. The memory has a fixed size (no
     /// growth), so its base address is stable for the store's lifetime.
     pub fn new<T>(store: &mut Store<T>, slots: u32, slot_bytes: u32) -> Result<Self, RingError> {
-        if slots == 0 || slot_bytes <= GRANT_BYTES || !slot_bytes.is_multiple_of(8) {
+        if slots == 0 || slot_bytes <= GRANT_BYTES || !slot_bytes.is_multiple_of(SLOT_ALIGN_BYTES) {
             return Err(RingError::Geometry);
         }
         let total = slots.checked_mul(slot_bytes).ok_or(RingError::Geometry)?;
-        let pages = total.div_ceil(PAGE).max(1);
+        let pages = total.div_ceil(PAGE).max(MIN_RING_PAGES);
         let memory = Memory::new(&mut *store, MemoryType::new(pages, Some(pages)))
             .map_err(|e| RingError::Config(format!("{e:?}")))?;
         Ok(Self {
@@ -262,11 +285,11 @@ impl SharedPluginRing {
         let at = self.grant_offset(lease) as usize;
         let bytes = &mut self.memory.data_mut(&mut store)[at..at + GRANT_BYTES as usize];
         let (mut view, _) = split_wire_mut(&self.layout, bytes)?;
-        view.write_u64(&["ring_offset"], grant.ring_offset.into())?;
-        view.write_u64(&["byte_len"], grant.byte_len.into())?;
-        view.write_u64(&["schema_id"], grant.schema_id.into())?;
-        view.write_u64(&["tenant_flags"], grant.tenant_flags.into())?;
-        view.write_u64(&["record_timestamp_ns"], grant.record_timestamp_ns)?;
+        view.write_u64(&[RING_OFFSET], grant.ring_offset.into())?;
+        view.write_u64(&[BYTE_LEN], grant.byte_len.into())?;
+        view.write_u64(&[SCHEMA_ID], grant.schema_id.into())?;
+        view.write_u64(&[TENANT_FLAGS], grant.tenant_flags.into())?;
+        view.write_u64(&[RECORD_TIMESTAMP_NS], grant.record_timestamp_ns)?;
         Ok(grant)
     }
 
@@ -285,11 +308,11 @@ impl SharedPluginRing {
                 .map_err(|_| RingError::Wire(ViewError::OutOfRange))
         };
         Ok(PluginSliceGrant {
-            ring_offset: u32f("ring_offset")?,
-            byte_len: u32f("byte_len")?,
-            schema_id: u32f("schema_id")?,
-            tenant_flags: u32f("tenant_flags")?,
-            record_timestamp_ns: view.read_u64(&["record_timestamp_ns"])?,
+            ring_offset: u32f(RING_OFFSET)?,
+            byte_len: u32f(BYTE_LEN)?,
+            schema_id: u32f(SCHEMA_ID)?,
+            tenant_flags: u32f(TENANT_FLAGS)?,
+            record_timestamp_ns: view.read_u64(&[RECORD_TIMESTAMP_NS])?,
         })
     }
 }
@@ -387,7 +410,7 @@ impl StreamFilterBroker {
                 _ => init(e),
             })?;
         let filter = instance
-            .get_typed_func::<i32, i32>(&mut self.store, "filter")
+            .get_typed_func::<i32, i32>(&mut self.store, FILTER_EXPORT)
             .map_err(init)?;
         self.tenants.push(TenantFilter {
             tenant,
@@ -480,7 +503,14 @@ pub(crate) fn run_filter(
         return Err(FilterError::UnalignedInput { len });
     }
     let grant_offset = ring.grant_offset(lease);
-    ring.publish(&mut *store, lease, len, schema_id, 1, record_timestamp_ns)?;
+    ring.publish(
+        &mut *store,
+        lease,
+        len,
+        schema_id,
+        APPLY_TENANT_FLAGS,
+        record_timestamp_ns,
+    )?;
     store
         .set_fuel(fuel)
         .map_err(|e| FilterError::InitFailed(format!("{e:?}")))?;

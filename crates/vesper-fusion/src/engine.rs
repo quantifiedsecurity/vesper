@@ -15,8 +15,10 @@
 //! asking egglog for a proof. `tests/egglog_differential.rs` compares its
 //! extractions with egglog's.
 use crate::binding;
-use crate::witness::{self, Direction, RuleSet, Step, Summary, Witness};
-use crate::{Error, MAX_EXTRACTED};
+use crate::witness::{
+    self, Direction, RuleSet, STEP_DIR_BACKWARD, STEP_DIR_FORWARD, Step, Summary, Witness,
+};
+use crate::{Error, MAX_EXTRACTED, NO_STATUS};
 
 /// Saturation iterations; every shipped rule set reaches a fixpoint sooner on
 /// the graphs the tests use, and this caps work on adversarial graphs.
@@ -95,35 +97,69 @@ pub fn run(rules: &str, bindings: &str, root: &str, saturate: bool) -> Result<Ex
     r.extracted()
 }
 
-/// Mode bits of the Vesper entry point.
+/// Mode bits of the Vesper entry point (`Mode` in `vesper/src/lib.ves`).
 const MODE_SATURATE: u64 = 1;
 const MODE_EXPLAIN: u64 = 2;
+/// The iteration limit starts at this bit of the mode.
+const MODE_LIMIT_SHIFT: u32 = 8;
+
+// Status codes of the engine output (`Code` in `vesper/src/engine.ves`).
+const CODE_OK: u64 = 0;
+const CODE_SYNTAX: u64 = 1;
+const CODE_COMMAND: u64 = 2;
+const CODE_SORT: u64 = 3;
+const CODE_CTOR: u64 = 4;
+const CODE_ARITY: u64 = 5;
+const CODE_TYPE: u64 = 6;
+const CODE_UNBOUND: u64 = 7;
+const CODE_DUP: u64 = 8;
+const CODE_ROOT: u64 = 9;
+const CODE_NODES: u64 = 10;
+const CODE_STEPS: u64 = 11;
+const CODE_NO_TERM: u64 = 13;
+const CODE_INT: u64 = 14;
+const CODE_VAR: u64 = 15;
+const CODE_LHS: u64 = 16;
+
+/// The output header: status, the error's byte offset, the saturation
+/// iterations and the e-node count.
+const HEADER_WORDS: usize = 4;
+const HEADER_WORD_ERROR_AT: usize = 1;
+
+// A node's kind in the output arenas (`Node` in `vesper/src/engine.ves`).
+const NODE_KIND_INT: u64 = 0;
+const NODE_KIND_STR: u64 = 1;
+const NODE_KIND_CTOR: u64 = 2;
 
 /// Words returned by the Vesper engine (see `vesper/src/lib.ves`).
 struct Words(Vec<u64>);
 
 impl Words {
     fn run(program: &str, root: &str, mode: u64) -> Result<Self, Error> {
-        let words = binding::fusion_run(program, root, mode | ((ITERATIONS as u64) << 8));
-        let status = words.first().copied().unwrap_or(u64::MAX);
-        let at = words.get(1).copied().unwrap_or(0);
+        let words = binding::fusion_run(
+            program,
+            root,
+            mode | ((ITERATIONS as u64) << MODE_LIMIT_SHIFT),
+        );
+        let status = words.first().copied().unwrap_or(NO_STATUS);
+        let at = words.get(HEADER_WORD_ERROR_AT).copied().unwrap_or(0);
         let what = match status {
-            0 => return Ok(Self(words)),
-            10 => return Err(Error::Limit("e-graph nodes")),
-            11 => return Err(Error::Limit("witness steps")),
-            1 => "malformed s-expression",
-            2 => "unknown or malformed command",
-            3 => "unknown or duplicate sort",
-            4 => "unknown constructor",
-            5 => "wrong number of arguments",
-            6 => "type mismatch",
-            7 => "unbound name",
-            8 => "duplicate name",
-            9 => "no binding named the root",
-            13 => "the root has no finite-cost term",
-            14 => "integer out of range",
-            15 => "right-side variable not bound by the left side",
-            16 => "a rewrite's left side is not a constructor application",
+            CODE_OK => return Ok(Self(words)),
+            CODE_NODES => return Err(Error::Limit("e-graph nodes")),
+            CODE_STEPS => return Err(Error::Limit("witness steps")),
+            CODE_SYNTAX => "malformed s-expression",
+            CODE_COMMAND => "unknown or malformed command",
+            CODE_SORT => "unknown or duplicate sort",
+            CODE_CTOR => "unknown constructor",
+            CODE_ARITY => "wrong number of arguments",
+            CODE_TYPE => "type mismatch",
+            CODE_UNBOUND => "unbound name",
+            CODE_DUP => "duplicate name",
+            CODE_ROOT => "no binding named the root",
+            CODE_NO_TERM => "the root has no finite-cost term",
+            CODE_INT => "integer out of range",
+            CODE_VAR => "right-side variable not bound by the left side",
+            CODE_LHS => "a rewrite's left side is not a constructor application",
             _ => "unexpected engine status",
         };
         Err(Error::Egglog(format!("{what} at byte {at}")))
@@ -132,7 +168,7 @@ impl Words {
     fn reader<'a>(&'a self, program: &'a str) -> Reader<'a> {
         Reader {
             words: &self.0,
-            at: 4,
+            at: HEADER_WORDS,
             program,
         }
     }
@@ -177,13 +213,13 @@ impl Reader<'_> {
         for i in 0..count {
             let kind = self.word()?;
             let node = match kind {
-                0 => {
+                NODE_KIND_INT => {
                     let v = self.word()? as i64;
                     self.word()?;
                     Node::Int(v)
                 }
-                1 => Node::Str(self.text()?),
-                2 => Node::App(self.text()?, Vec::new()),
+                NODE_KIND_STR => Node::Str(self.text()?),
+                NODE_KIND_CTOR => Node::App(self.text()?, Vec::new()),
                 _ => return Err(Error::Extraction("engine node kind".into())),
             };
             let kids = self.index()?;
@@ -249,8 +285,8 @@ impl Reader<'_> {
                 ))
             })?;
             let direction = match self.word()? {
-                0 => Direction::Forward,
-                1 => Direction::Backward,
+                STEP_DIR_FORWARD => Direction::Forward,
+                STEP_DIR_BACKWARD => Direction::Backward,
                 _ => return Err(Error::Witness("engine step direction".into())),
             };
             let depth = self.index()?;

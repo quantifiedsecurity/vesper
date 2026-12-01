@@ -21,8 +21,8 @@
 //! protection, which is not exercised here.
 
 use crate::ring::{
-    FilterError, PluginSliceGrant, RingError, SharedPluginRing, SlotLease, TenantUdfMetrics,
-    run_filter,
+    FILTER_EXPORT, FilterError, PluginSliceGrant, RingError, SharedPluginRing, SlotLease,
+    TenantUdfMetrics, run_filter,
 };
 use crate::table::TenantId;
 use std::fmt;
@@ -112,7 +112,7 @@ impl TenantRings {
                 _ => init(e),
             })?;
         let filter = instance
-            .get_typed_func::<i32, i32>(&mut store, "filter")
+            .get_typed_func::<i32, i32>(&mut store, FILTER_EXPORT)
             .map_err(init)?;
         self.tenants.push(TenantRing {
             tenant,

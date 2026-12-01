@@ -21,7 +21,7 @@
 //! module (Rust-exit wave SH6, lane 18, #1413 / #2239).
 use crate::binding;
 use crate::engine::Node;
-use crate::{Error, RULE_LEMMAS};
+use crate::{Error, NO_STATUS, RULE_LEMMAS};
 use std::collections::{BTreeSet, HashMap};
 
 /// Maximum steps in one witness; a longer witness is refused.
@@ -84,8 +84,9 @@ const NODE_TAG_INT: u64 = 0;
 const NODE_TAG_STR: u64 = 1;
 const NODE_TAG_APP: u64 = 2;
 
-const STEP_DIR_FORWARD: u64 = 0;
-const STEP_DIR_BACKWARD: u64 = 1;
+// A step's direction word; the engine's explanations use it too.
+pub(crate) const STEP_DIR_FORWARD: u64 = 0;
+pub(crate) const STEP_DIR_BACKWARD: u64 = 1;
 
 const PARSE_HEADER_WORDS: usize = 3;
 const PARSE_WORD_DETAIL: usize = 1;
@@ -189,7 +190,7 @@ impl RuleSet {
     pub fn parse(text: &str, names: &[&'static str]) -> Result<Self, Error> {
         let bad = |m: String| Error::Witness(format!("rule set: {m}"));
         let words = binding::fusion_parse_rewrites(text, PARSE_MODE_RULE_SET);
-        let status = words.first().copied().unwrap_or(u64::MAX);
+        let status = words.first().copied().unwrap_or(NO_STATUS);
         let detail = words.get(PARSE_WORD_DETAIL).copied().unwrap_or(0) as usize;
         if status != PARSE_STATUS_OK {
             return Err(match status {
@@ -272,7 +273,7 @@ fn lookup_lemma(name: &str) -> Result<&'static str, Error> {
 /// (how the engine numbers the rules of its steps).
 pub(crate) fn program_rewrites(text: &str) -> Result<Vec<(Pat, Pat)>, Error> {
     let words = binding::fusion_parse_rewrites(text, PARSE_MODE_PROGRAM);
-    let status = words.first().copied().unwrap_or(u64::MAX);
+    let status = words.first().copied().unwrap_or(NO_STATUS);
     if status != PARSE_STATUS_OK {
         return Err(match status {
             PARSE_STATUS_TOO_DEEP => Error::Witness("s-expression: too deep".into()),
@@ -347,7 +348,7 @@ fn decode_preorder_pat(text: &str, words: &[u64], at: &mut usize) -> Result<Pat,
 /// of the input graph; it does not run the saturation engine.
 pub fn source_term(bindings: &str, root: &str) -> Result<(Vec<Node>, usize), Error> {
     let words = binding::fusion_source_term(bindings, root);
-    let status = words.first().copied().unwrap_or(u64::MAX);
+    let status = words.first().copied().unwrap_or(NO_STATUS);
     if status != SOURCE_STATUS_OK {
         let span = || {
             let s = words.get(SOURCE_WORD_SPAN_START).copied().unwrap_or(0) as usize;
@@ -545,7 +546,7 @@ pub fn check(
     }
 
     let out = binding::fusion_check_witness(&words);
-    let status = out.first().copied().unwrap_or(u64::MAX);
+    let status = out.first().copied().unwrap_or(NO_STATUS);
     let detail = out.get(CHECK_WORD_DETAIL).copied().unwrap_or(0) as usize;
     match status {
         CHECK_STATUS_OK => {

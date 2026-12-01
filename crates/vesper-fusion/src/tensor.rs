@@ -17,7 +17,7 @@
 //! `sum(W[c] * (w[c] * (inv * x[c])))`; see [`rmsnorm_tolerance`].
 use crate::engine::{self, Extracted, Node};
 use crate::witness::{RuleSet, Summary, Witness};
-use crate::{Error, MAX_ELEMENTS, MAX_NODES, next_owner, valid_name};
+use crate::{Error, MAX_ELEMENTS, MAX_NODES, NO_CHILD, UNIT_ROUNDOFF, next_owner, valid_name};
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::sync::OnceLock;
@@ -63,6 +63,31 @@ pub const RULES: &str = r#"
 (rewrite (MatVec m (RmsNorm x w e)) (RmsMatVec m x w e))
 "#;
 
+/// Constructor names of [`RULES`], as extracted terms carry them.
+mod ctor {
+    pub(super) const MAT: &str = "Mat";
+    pub(super) const DEQ: &str = "Deq";
+    pub(super) const Q_VIEW: &str = "QView";
+    pub(super) const IN: &str = "In";
+    pub(super) const MAT_VEC: &str = "MatVec";
+    pub(super) const RMS_NORM: &str = "RmsNorm";
+    pub(super) const RMS_MAT_VEC: &str = "RmsMatVec";
+    pub(super) const ACT: &str = "Act";
+    pub(super) const ADD: &str = "Add";
+    pub(super) const MUL: &str = "Mul";
+    pub(super) const SCALE: &str = "Scale";
+    pub(super) const FUSE: &str = "Fuse";
+    pub(super) const LANE: &str = "Lane";
+    pub(super) const DOT: &str = "Dot";
+    pub(super) const E_ACT: &str = "EAct";
+    pub(super) const E_ADD: &str = "EAdd";
+    pub(super) const E_MUL: &str = "EMul";
+    pub(super) const E_SCALE: &str = "EScale";
+}
+
+/// Prefix of the binding that names graph node `i` (`t{i}`).
+const NODE_PREFIX: &str = "t";
+
 /// Names of the rewrites of [`RULES`], in order (each has a lemma in
 /// [`crate::RULE_LEMMAS`]).
 pub const REWRITE_NAMES: &[&str] = &[
@@ -93,17 +118,21 @@ pub enum Activation {
     Silu,
 }
 
+// An activation's integer argument in the `Act` and `EAct` constructors.
+const ACT_CODE_RELU: i64 = 0;
+const ACT_CODE_SILU: i64 = 1;
+
 impl Activation {
     fn code(self) -> i64 {
         match self {
-            Activation::Relu => 0,
-            Activation::Silu => 1,
+            Activation::Relu => ACT_CODE_RELU,
+            Activation::Silu => ACT_CODE_SILU,
         }
     }
     fn from_code(code: i64) -> Result<Self, Error> {
         match code {
-            0 => Ok(Activation::Relu),
-            1 => Ok(Activation::Silu),
+            ACT_CODE_RELU => Ok(Activation::Relu),
+            ACT_CODE_SILU => Ok(Activation::Silu),
             _ => Err(Error::Extraction(format!("unknown activation {code}"))),
         }
     }
@@ -117,6 +146,23 @@ pub enum DType {
     /// Checked two's-complement `i32`; overflow is [`Error::Overflow`].
     I32,
 }
+
+// An element type's code for the Vesper shape checks (`DTYPE_I32` in
+// `vesper/src/lib.ves`).
+const DTYPE_CODE_F32: u64 = 0;
+const DTYPE_CODE_I32: u64 = 1;
+
+fn dtype_code(d: DType) -> u64 {
+    match d {
+        DType::F32 => DTYPE_CODE_F32,
+        DType::I32 => DTYPE_CODE_I32,
+    }
+}
+
+// `fusion_check_binary_shape` results (`vesper/src/lib.ves`).
+const SHAPE_OK: u64 = 0;
+const SHAPE_DTYPE_MISMATCH: u64 = 1;
+const SHAPE_LEN_MISMATCH: u64 = 2;
 
 /// A vector value.
 #[derive(Clone, Debug, PartialEq)]
@@ -396,7 +442,13 @@ impl TensorGraph {
         if xi.dtype != DType::F32 || wi.dtype != DType::F32 {
             return Err(Error::Unsupported("rms_norm over i32"));
         }
-        if crate::binding::fusion_check_binary_shape(0, xi.len as u64, 0, wi.len as u64) != 0 {
+        if crate::binding::fusion_check_binary_shape(
+            DTYPE_CODE_F32,
+            xi.len as u64,
+            DTYPE_CODE_F32,
+            wi.len as u64,
+        ) != SHAPE_OK
+        {
             return Err(Error::Shape("rms_norm weight length"));
         }
         if !(epsilon.is_finite() && epsilon > 0.0) {
@@ -411,11 +463,7 @@ impl TensorGraph {
     }
 
     fn binary(&mut self, a: Tensor, b: Tensor, mul: bool) -> Result<Tensor, Error> {
-        const SHAPE_OK: u64 = 0;
-        const SHAPE_DTYPE_MISMATCH: u64 = 1;
-        const SHAPE_LEN_MISMATCH: u64 = 2;
         let (ai, bi) = (self.node(a)?.clone(), self.node(b)?.clone());
-        let dtype_code = |d: DType| u64::from(d == DType::I32);
         match crate::binding::fusion_check_binary_shape(
             dtype_code(ai.dtype),
             ai.len as u64,
@@ -471,10 +519,7 @@ impl TensorGraph {
     /// Elementwise activation.
     pub fn activation(&mut self, act: Activation, x: Tensor) -> Result<Tensor, Error> {
         let xi = self.node(x)?.clone();
-        if !crate::binding::fusion_check_activation(
-            act == Activation::Silu,
-            u64::from(xi.dtype == DType::I32),
-        ) {
+        if !crate::binding::fusion_check_activation(act == Activation::Silu, dtype_code(xi.dtype)) {
             return Err(Error::Unsupported("silu over i32"));
         }
         self.push(Op::Act(act, x.index as usize), xi.dtype, xi.len)
@@ -492,8 +537,8 @@ impl TensorGraph {
         let mut c1 = Vec::with_capacity(n);
         for node in &self.nodes {
             let (a, b) = match node.op {
-                Op::Input(_) => (u64::MAX, u64::MAX),
-                Op::MatVec(_, x) | Op::Act(_, x) | Op::Scale(_, x) => (x as u64, u64::MAX),
+                Op::Input(_) => (NO_CHILD, NO_CHILD),
+                Op::MatVec(_, x) | Op::Act(_, x) | Op::Scale(_, x) => (x as u64, NO_CHILD),
                 Op::Add(a, b) | Op::Mul(a, b) | Op::RmsNorm(a, b, _) => (a as u64, b as u64),
             };
             c0.push(a);
@@ -514,23 +559,29 @@ impl TensorGraph {
                 continue;
             }
             let body = match &n.op {
-                Op::Input(name) => format!("(In \"{name}\")"),
+                Op::Input(name) => format!("({} \"{name}\")", ctor::IN),
                 Op::MatVec(m, x) => {
                     let d = &self.matrices[*m];
                     let head = if d.format == WeightFormat::F32 {
-                        "Mat"
+                        ctor::MAT
                     } else {
-                        "Deq"
+                        ctor::DEQ
                     };
-                    format!("(MatVec ({head} \"{}\") t{x})", d.name)
+                    format!(
+                        "({} ({head} \"{}\") {NODE_PREFIX}{x})",
+                        ctor::MAT_VEC,
+                        d.name
+                    )
                 }
-                Op::RmsNorm(x, w, e) => format!("(RmsNorm t{x} t{w} {e})"),
-                Op::Act(a, x) => format!("(Act {} t{x})", a.code()),
-                Op::Add(a, b) => format!("(Add t{a} t{b})"),
-                Op::Mul(a, b) => format!("(Mul t{a} t{b})"),
-                Op::Scale(p, x) => format!("(Scale {p} t{x})"),
+                Op::RmsNorm(x, w, e) => {
+                    format!("({} {NODE_PREFIX}{x} {NODE_PREFIX}{w} {e})", ctor::RMS_NORM)
+                }
+                Op::Act(a, x) => format!("({} {} {NODE_PREFIX}{x})", ctor::ACT, a.code()),
+                Op::Add(a, b) => format!("({} {NODE_PREFIX}{a} {NODE_PREFIX}{b})", ctor::ADD),
+                Op::Mul(a, b) => format!("({} {NODE_PREFIX}{a} {NODE_PREFIX}{b})", ctor::MUL),
+                Op::Scale(p, x) => format!("({} {p} {NODE_PREFIX}{x})", ctor::SCALE),
             };
-            let _ = writeln!(out, "(let t{i} {body})");
+            let _ = writeln!(out, "(let {NODE_PREFIX}{i} {body})");
         }
         out
     }
@@ -558,7 +609,7 @@ impl TensorGraph {
         self.node(root)?;
         let r = root.index as usize;
         let bindings = self.bindings(r);
-        let fusion = engine::fuse(RULES, rule_set()?, &bindings, &format!("t{r}"))?;
+        let fusion = engine::fuse(RULES, rule_set()?, &bindings, &format!("{NODE_PREFIX}{r}"))?;
         let fused = FusedTensor {
             decls: self.decls.clone(),
             unfused_cost: fusion.before.cost,
@@ -826,21 +877,21 @@ impl FusedTensor {
     /// Fusion statistics.
     pub fn report(&self) -> Report {
         const PASSES: [&str; 8] = [
-            "MatVec",
-            "RmsNorm",
-            "RmsMatVec",
-            "Act",
-            "Add",
-            "Mul",
-            "Scale",
-            "Fuse",
+            ctor::MAT_VEC,
+            ctor::RMS_NORM,
+            ctor::RMS_MAT_VEC,
+            ctor::ACT,
+            ctor::ADD,
+            ctor::MUL,
+            ctor::SCALE,
+            ctor::FUSE,
         ];
         Report {
             cost_before: self.unfused_cost,
             cost_after: self.term.cost,
             kernels_before: self.unfused_kernels,
             kernels_after: PASSES.iter().map(|p| self.term.count(p)).sum(),
-            materialized_dequant: self.term.count("Deq"),
+            materialized_dequant: self.term.count(ctor::DEQ),
         }
     }
 
@@ -850,7 +901,7 @@ impl FusedTensor {
         let mut len: Vec<Option<usize>> = vec![None; t.nodes.len()];
         let rows = |m: usize| -> Result<(usize, usize), Error> {
             let (head, kids) = t.app(m)?;
-            if !matches!(head, "Mat" | "Deq" | "QView") || kids.len() != 1 {
+            if !matches!(head, ctor::MAT | ctor::DEQ | ctor::Q_VIEW) || kids.len() != 1 {
                 return Err(Error::Extraction(format!("not a matrix: {head}")));
             }
             let d = self
@@ -878,28 +929,28 @@ impl FusedTensor {
                 }
             };
             len[id] = match head.as_str() {
-                "Mat" | "Deq" | "QView" => None,
-                "In" => Some(
+                ctor::MAT | ctor::DEQ | ctor::Q_VIEW => None,
+                ctor::IN => Some(
                     self.decls
                         .inputs
                         .get(t.str(kids[0])?)
                         .ok_or_else(|| Error::Extraction("undeclared input".into()))?
                         .1,
                 ),
-                "MatVec" | "Dot" => {
+                ctor::MAT_VEC | ctor::DOT => {
                     let (r, c) = rows(kids[0])?;
                     same(k(1)?, c)?;
                     Some(r)
                 }
-                "RmsMatVec" => {
+                ctor::RMS_MAT_VEC => {
                     let (r, c) = rows(kids[0])?;
                     same(same(k(1)?, k(2)?)?, c)?;
                     Some(r)
                 }
-                "RmsNorm" => Some(same(k(0)?, k(1)?)?),
-                "Act" | "Scale" | "EAct" | "EScale" => Some(k(1)?),
-                "Add" | "Mul" | "EAdd" | "EMul" => Some(same(k(0)?, k(1)?)?),
-                "Fuse" | "Lane" => Some(k(0)?),
+                ctor::RMS_NORM => Some(same(k(0)?, k(1)?)?),
+                ctor::ACT | ctor::SCALE | ctor::E_ACT | ctor::E_SCALE => Some(k(1)?),
+                ctor::ADD | ctor::MUL | ctor::E_ADD | ctor::E_MUL => Some(same(k(0)?, k(1)?)?),
+                ctor::FUSE | ctor::LANE => Some(k(0)?),
                 other => return Err(Error::Extraction(format!("unknown constructor {other}"))),
             };
         }
@@ -946,12 +997,12 @@ impl<'a> FusedEval<'a> {
         let t = &fused.term;
         let (head, kids) = t.app(id)?;
         let v = match head {
-            "In" => input(&self.fused.decls, self.env, t.str(kids[0])?)?,
-            "MatVec" => {
+            ctor::IN => input(&self.fused.decls, self.env, t.str(kids[0])?)?,
+            ctor::MAT_VEC => {
                 let x = self.tensor(kids[1])?;
                 let (kind, m) = self.matrix(kids[0])?;
                 let mut out = vec![0.0; m.rows()];
-                if kind == "Deq" {
+                if kind == ctor::DEQ {
                     materialize(m)?.matvec(x.f32()?, &mut out)?;
                 } else {
                     // `Mat` or `QView`: dequantization happens inside the
@@ -960,7 +1011,7 @@ impl<'a> FusedEval<'a> {
                 }
                 finite(Value::F32(out))?
             }
-            "RmsNorm" => {
+            ctor::RMS_NORM => {
                 let (x, w) = (self.tensor(kids[0])?, self.tensor(kids[1])?);
                 let x = x.f32()?;
                 let mut out = vec![0.0; x.len()];
@@ -968,7 +1019,7 @@ impl<'a> FusedEval<'a> {
                 vesper_tensor::ops::rms_norm(&mut out, x, w.f32()?, e)?;
                 finite(Value::F32(out))?
             }
-            "RmsMatVec" => {
+            ctor::RMS_MAT_VEC => {
                 let (x, w) = (self.tensor(kids[1])?, self.tensor(kids[2])?);
                 let e = f32_param(&self.fused.decls, param_index(t, kids[3])?)?;
                 let (_, m) = self.matrix(kids[0])?;
@@ -980,17 +1031,17 @@ impl<'a> FusedEval<'a> {
                     &mut self.row,
                 )?))?
             }
-            "Act" => {
+            ctor::ACT => {
                 let a = Activation::from_code(t.int(kids[0])?)?;
                 map1(&self.tensor(kids[1])?, |l| act(a, l))?
             }
-            "Scale" => {
+            ctor::SCALE => {
                 let c = self.scalar(kids[0])?;
                 map1(&self.tensor(kids[1])?, |l| scale(c, l))?
             }
-            "Add" => map2(&self.tensor(kids[0])?, &self.tensor(kids[1])?, add)?,
-            "Mul" => map2(&self.tensor(kids[0])?, &self.tensor(kids[1])?, mul)?,
-            "Fuse" => {
+            ctor::ADD => map2(&self.tensor(kids[0])?, &self.tensor(kids[1])?, add)?,
+            ctor::MUL => map2(&self.tensor(kids[0])?, &self.tensor(kids[1])?, mul)?,
+            ctor::FUSE => {
                 let n = self.len[id].ok_or_else(|| Error::Extraction("Fuse length".into()))?;
                 self.prepare(kids[0])?;
                 let mut lanes = Vec::with_capacity(n);
@@ -1026,10 +1077,10 @@ impl<'a> FusedEval<'a> {
         let t = &fused.term;
         let (head, kids) = t.app(e)?;
         match head {
-            "Lane" => self.tensor(kids[0]).map(drop),
-            "Dot" => self.tensor(kids[1]).map(drop),
-            "EAct" | "EScale" => self.prepare(kids[1]),
-            "EAdd" | "EMul" => {
+            ctor::LANE => self.tensor(kids[0]).map(drop),
+            ctor::DOT => self.tensor(kids[1]).map(drop),
+            ctor::E_ACT | ctor::E_SCALE => self.prepare(kids[1]),
+            ctor::E_ADD | ctor::E_MUL => {
                 self.prepare(kids[0])?;
                 self.prepare(kids[1])
             }
@@ -1044,8 +1095,8 @@ impl<'a> FusedEval<'a> {
         let t = &fused.term;
         let (head, kids) = t.app(e)?;
         match head {
-            "Lane" => Ok(self.values[&kids[0]].lane(i)),
-            "Dot" => {
+            ctor::LANE => Ok(self.values[&kids[0]].lane(i)),
+            ctor::DOT => {
                 let (_, m) = self.matrix(kids[0])?;
                 let x = &self.values[&kids[1]];
                 // One row is dequantized into an L1 scratch row and consumed
@@ -1059,16 +1110,16 @@ impl<'a> FusedEval<'a> {
                 }
                 lane_f(sum)
             }
-            "EAct" => {
+            ctor::E_ACT => {
                 let a = Activation::from_code(t.int(kids[0])?)?;
                 act(a, self.lane(kids[1], i)?)
             }
-            "EScale" => {
+            ctor::E_SCALE => {
                 let c = self.scalar(kids[0])?;
                 scale(c, self.lane(kids[1], i)?)
             }
-            "EAdd" => add(self.lane(kids[0], i)?, self.lane(kids[1], i)?),
-            "EMul" => mul(self.lane(kids[0], i)?, self.lane(kids[1], i)?),
+            ctor::E_ADD => add(self.lane(kids[0], i)?, self.lane(kids[1], i)?),
+            ctor::E_MUL => mul(self.lane(kids[0], i)?, self.lane(kids[1], i)?),
             other => Err(Error::Extraction(format!(
                 "{other} is not a lane expression"
             ))),
@@ -1125,5 +1176,5 @@ fn rms_matvec(
 /// (standard recursive-summation bound, Higham §3.1), so their difference is
 /// within twice that; the factor 4 leaves slack for the rounded `inv`.
 pub fn rmsnorm_tolerance(abs_sum: f32, inv: f32, n: usize) -> f32 {
-    4.0 * (n as f32 + 4.0) * f32::EPSILON / 2.0 * inv * abs_sum
+    4.0 * (n as f32 + 4.0) * UNIT_ROUNDOFF * inv * abs_sum
 }

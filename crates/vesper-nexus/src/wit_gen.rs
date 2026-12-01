@@ -42,6 +42,46 @@ use wit_parser::{
 /// Largest WIT source [`generate`] accepts.
 pub const MAX_WIT_BYTES: usize = 1 << 20;
 
+/// The file name `wit-parser` gives the source in its diagnostics.
+const SOURCE_NAME: &str = "input.wit";
+/// Bound on the `use` alias chain followed when resolving a type.
+const MAX_ALIAS_DEPTH: usize = 64;
+/// Position of a method's implicit `self` receiver among its parameters.
+const RECEIVER_PARAM: usize = 0;
+
+/// Suffix of a resource constructor's operation (`blob_new`).
+const CONSTRUCTOR_OP_SUFFIX: &str = "_new";
+/// Suffix of a resource destructor's operation (`blob_drop`).
+const DROP_OP_SUFFIX: &str = "_drop";
+/// Suffix of the effect gathering a world's own imports (`PluginImports`).
+const WORLD_IMPORTS_SUFFIX: &str = "Imports";
+/// Suffix of the trait for an exported interface (`HostExport`).
+const EXPORT_TRAIT_SUFFIX: &str = "Export";
+/// Suffix of the local holding an interface export's index.
+const EXPORT_INDEX_SUFFIX: &str = "_index";
+
+/// rustfmt's default `max_width`, which the generated Rust is laid out to.
+const RUSTFMT_MAX_WIDTH: usize = 100;
+/// rustfmt's default `struct_lit_width`.
+const RUSTFMT_STRUCT_LIT_WIDTH: usize = 18;
+/// Column of an `Exports` field type broken onto its own line.
+const FIELD_TYPE_INDENT: usize = 8;
+/// Column of a `func_wrap` closure in `add_to_linker`.
+const CLOSURE_INDENT: usize = 12;
+/// Column of that closure's body.
+const CLOSURE_BODY_INDENT: usize = 16;
+/// Column of the `.ok_or_else(..)` that ends an export lookup.
+const EXPORT_CHAIN_INDENT: usize = 12;
+/// Most enum cases a `u8` and a `u16` discriminant can number.
+const U8_CASES: usize = 1 << u8::BITS;
+const U16_CASES: usize = 1 << u16::BITS;
+/// Wasmtime's component derives on every generated record, enum and variant.
+const COMPONENT_DERIVES: [&str; 3] = [
+    "wasmtime::component::ComponentType",
+    "wasmtime::component::Lift",
+    "wasmtime::component::Lower",
+];
+
 /// Both generated texts.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WitBindings {
@@ -104,7 +144,7 @@ pub fn generate(source: &str, world: Option<&str>) -> Result<WitBindings, WitGen
     }
     let mut resolve = Resolve::default();
     let pkg = resolve
-        .push_source("input.wit", source)
+        .push_source(SOURCE_NAME, source)
         .map_err(|e| WitGenError::Parse(format!("{e:#}")))?;
     let world_id = resolve
         .select_world(&[pkg], world)
@@ -318,7 +358,7 @@ impl<'a> Builder<'a> {
             qualified: None,
             wit: self.world_short.clone(),
             module,
-            upper: format!("{}Imports", upper_camel(&self.world_short)),
+            upper: format!("{}{WORLD_IMPORTS_SUFFIX}", upper_camel(&self.world_short)),
         });
         let s = self.scopes.len() - 1;
         self.world_scope = Some(s);
@@ -439,7 +479,7 @@ impl<'a> Builder<'a> {
     fn dealias(&self, mut id: TypeId) -> TypeId {
         // `use` creates alias chains; they are finite (wit-parser rejects
         // cycles), but bound the walk anyway.
-        for _ in 0..64 {
+        for _ in 0..MAX_ALIAS_DEPTH {
             match &self.resolve.types[id].kind {
                 TypeDefKind::Type(Type::Id(next)) => id = *next,
                 _ => break,
@@ -523,7 +563,9 @@ impl<'a> Builder<'a> {
         let item_name = f.item_name();
         let op = match kind {
             FnKind::Free => snake(item_name),
-            FnKind::Constructor(r) => format!("{}_new", snake(&self.resources[r].wit)),
+            FnKind::Constructor(r) => {
+                format!("{}{CONSTRUCTOR_OP_SUFFIX}", snake(&self.resources[r].wit))
+            }
             FnKind::Method(r) | FnKind::Static(r) => {
                 format!("{}_{}", snake(&self.resources[r].wit), snake(item_name))
             }
@@ -534,7 +576,7 @@ impl<'a> Builder<'a> {
             let ty = self.ty(&p.ty, &item)?;
             // A method's implicit receiver is named `self` in WIT; it is the
             // resource itself in the generated signature.
-            let name = if i == 0 && matches!(kind, FnKind::Method(_)) {
+            let name = if i == RECEIVER_PARAM && matches!(kind, FnKind::Method(_)) {
                 match kind {
                     FnKind::Method(r) => snake(&self.resources[r].wit),
                     _ => unreachable!(),
@@ -801,7 +843,7 @@ impl Model {
             let (upper, origin) = match exp.scope {
                 None => (world_upper.clone(), format!("world `{}`", world.name)),
                 Some(s) => (
-                    format!("{}Export", b.scopes[s].upper),
+                    format!("{}{EXPORT_TRAIT_SUFFIX}", b.scopes[s].upper),
                     format!("export `{}`", b.scopes[s].wit),
                 ),
             };
@@ -819,7 +861,7 @@ impl Model {
                 .chain(imp.resources.iter().map(|&r| {
                     let wit = &b.resources[r].wit;
                     (
-                        format!("{}_drop", snake(wit)),
+                        format!("{}{DROP_OP_SUFFIX}", snake(wit)),
                         format!("destructor of `{wit}`"),
                     )
                 }));
@@ -1051,7 +1093,7 @@ impl Model {
                         let res = &self.resources[r];
                         let _ = writeln!(
                             out,
-                            "    // Drops the handle; rejected while a borrow is live.\n    fn {}_drop(sink {}: {});",
+                            "    // Drops the handle; rejected while a borrow is live.\n    fn {}{DROP_OP_SUFFIX}(sink {}: {});",
                             snake(&res.wit),
                             ves_ident(&snake(&res.wit)),
                             upper_camel(&res.wit)
@@ -1090,7 +1132,7 @@ impl Model {
                         "// Exported {}, implemented by the guest.",
                         self.scope_label(s)
                     );
-                    format!("{}Export", self.scopes[s].upper)
+                    format!("{}{EXPORT_TRAIT_SUFFIX}", self.scopes[s].upper)
                 }
             };
             let _ = writeln!(out, "trait {name} {{");
@@ -1319,21 +1361,12 @@ impl Model {
         } else {
             "Debug"
         };
-        let derive = format!(
-            "    #[derive(wasmtime::component::ComponentType, wasmtime::component::Lift, wasmtime::component::Lower, {derives})]"
-        );
-        if derive.chars().count() <= 100 {
+        let derive = format!("    #[derive({}, {derives})]", COMPONENT_DERIVES.join(", "));
+        if derive.chars().count() <= RUSTFMT_MAX_WIDTH {
             let _ = writeln!(out, "{derive}");
         } else {
             out.push_str("    #[derive(\n");
-            for d in [
-                "wasmtime::component::ComponentType",
-                "wasmtime::component::Lift",
-                "wasmtime::component::Lower",
-            ]
-            .into_iter()
-            .chain(derives.split(", "))
-            {
+            for d in COMPONENT_DERIVES.into_iter().chain(derives.split(", ")) {
                 let _ = writeln!(out, "        {d},");
             }
             out.push_str("    )]\n");
@@ -1353,9 +1386,9 @@ impl Model {
             }
             Shape::Enum(cases) => {
                 out.push_str("    #[component(enum)]\n");
-                let repr = if cases.len() <= 256 {
+                let repr = if cases.len() <= U8_CASES {
                     "u8"
-                } else if cases.len() <= 65_536 {
+                } else if cases.len() <= U16_CASES {
                     "u16"
                 } else {
                     "u32"
@@ -1451,7 +1484,7 @@ impl Model {
                     write_rust_sig(
                         out,
                         "        ",
-                        &format!("fn {}_drop", snake(&res.wit)),
+                        &format!("fn {}{DROP_OP_SUFFIX}", snake(&res.wit)),
                         &params,
                         "wasmtime::Result<()>",
                         ";",
@@ -1487,7 +1520,7 @@ impl Model {
             );
             let _ = writeln!(
                 out,
-                "                get(cx.data_mut()).{}_drop(Resource::new_own(rep))",
+                "                get(cx.data_mut()).{}{DROP_OP_SUFFIX}(Resource::new_own(rep))",
                 snake(&res.wit)
             );
             out.push_str("            },\n        )?;\n");
@@ -1513,18 +1546,18 @@ impl Model {
             let closure = format!("move |mut cx: StoreContextMut<'_, T>, {pat}: {ty}|");
             // rustfmt drops the braces when the whole closure fits.
             let one = format!("            {closure} {call}{wrap},");
-            if one.chars().count() <= 100 {
+            if one.chars().count() <= RUSTFMT_MAX_WIDTH {
                 let _ = writeln!(out, "{one}");
                 out.push_str("        )?;\n");
                 continue;
             }
-            if closure.len() + 14 <= 100 {
+            if closure.len() + CLOSURE_INDENT + " {".len() <= RUSTFMT_MAX_WIDTH {
                 let _ = writeln!(out, "            {closure} {{");
             } else {
                 out.push_str("            move |mut cx: StoreContextMut<'_, T>,\n");
                 let _ = writeln!(out, "                  {pat}: {ty}| {{");
             }
-            if call.len() + wrap.len() + 16 <= 100 {
+            if call.len() + wrap.len() + CLOSURE_BODY_INDENT <= RUSTFMT_MAX_WIDTH {
                 let _ = writeln!(out, "                {call}{wrap}");
             } else {
                 let _ = writeln!(out, "                {call}\n                    {wrap}");
@@ -1553,9 +1586,9 @@ impl Model {
                 // generic argument per line.
                 let ty = format!("wasmtime::component::TypedFunc<{p}, {r}>,");
                 let one = format!("    pub {field}: {ty}");
-                if one.chars().count() <= 100 {
+                if one.chars().count() <= RUSTFMT_MAX_WIDTH {
                     let _ = writeln!(out, "{one}");
-                } else if 8 + ty.chars().count() <= 100 {
+                } else if FIELD_TYPE_INDENT + ty.chars().count() <= RUSTFMT_MAX_WIDTH {
                     let _ = writeln!(out, "    pub {field}:\n        {ty}");
                 } else {
                     let _ = writeln!(
@@ -1591,11 +1624,11 @@ impl Model {
                         let m = &self.scopes[s].module;
                         let _ = writeln!(
                             out,
-                            "        let {field}_index = instance\n            .get_export_index(&mut store, Some(&{m}), {:?})\n            {}",
+                            "        let {field}{EXPORT_INDEX_SUFFIX} = instance\n            .get_export_index(&mut store, Some(&{m}), {:?})\n            {}",
                             f.wit,
                             missing_export(&self.export_label(exp, f))
                         );
-                        format!("{field}_index")
+                        format!("{field}{EXPORT_INDEX_SUFFIX}")
                     }
                 };
                 let _ = writeln!(
@@ -1611,8 +1644,8 @@ impl Model {
             .map(|(e, f)| self.export_field(e, f))
             .collect();
         let one_line = format!("        Ok(Self {{ {} }})", fields.join(", "));
-        // rustfmt's default `struct_lit_width` is 18.
-        if fields.join(", ").len() <= 18 {
+        // rustfmt keeps a struct literal on one line up to `struct_lit_width`.
+        if fields.join(", ").len() <= RUSTFMT_STRUCT_LIT_WIDTH {
             let _ = writeln!(out, "{one_line}");
         } else {
             out.push_str("        Ok(Self {\n");
@@ -1656,7 +1689,7 @@ enum Op<'m> {
 /// a 12-column indent.
 fn missing_export(name: &str) -> String {
     let one = format!(".ok_or_else(|| wasmtime::format_err!(\"missing export {name}\"))?;");
-    if 12 + one.len() <= 100 {
+    if EXPORT_CHAIN_INDENT + one.len() <= RUSTFMT_MAX_WIDTH {
         one
     } else {
         format!(
@@ -1684,7 +1717,7 @@ fn write_rust_sig(
     tail: &str,
 ) {
     let one = format!("{indent}{head}({}) -> {ret}{tail}", params.join(", "));
-    if one.chars().count() <= 100 {
+    if one.chars().count() <= RUSTFMT_MAX_WIDTH {
         out.push_str(&one);
         out.push('\n');
         return;

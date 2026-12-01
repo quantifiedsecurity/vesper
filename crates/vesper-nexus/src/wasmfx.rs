@@ -58,6 +58,9 @@ pub const YIELD_SUM_WAT: &str = r#"
 )
 "#;
 
+/// The export of [`YIELD_SUM_WAT`] that runs the handler.
+const HANDLE_SUM_EXPORT: &str = "handle_sum";
+
 /// Result of probing WasmFX support on this host.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WasmFxSupport {
@@ -94,7 +97,7 @@ pub fn probe() -> WasmFxSupport {
         Ok(i) => i,
         Err(e) => return unavailable("instantiate", e),
     };
-    let f = match instance.get_typed_func::<(), i32>(&mut store, "handle_sum") {
+    let f = match instance.get_typed_func::<(), i32>(&mut store, HANDLE_SUM_EXPORT) {
         Ok(f) => f,
         Err(e) => return unavailable("export", e),
     };

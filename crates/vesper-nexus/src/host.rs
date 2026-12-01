@@ -16,7 +16,8 @@
 
 use crate::fuel::{QuantumScheduler, SliceEvent, TenantUsage};
 use crate::table::{
-    LeakAuditor, Obligation, TenantId, WitBorrow, WitHandle, WitResourceTable, WitTableError,
+    LeakAuditor, Obligation, TenantId, UNISSUED_GENERATION, WitBorrow, WitHandle, WitResourceTable,
+    WitTableError,
 };
 use std::fmt;
 use std::future::Future;
@@ -28,6 +29,26 @@ use wasmtime::{Config, Engine, Store, StoreContextMut, Trap};
 
 /// The interface name the host implements.
 pub const HOST_INTERFACE: &str = "vesper:nexus/host@0.1.0";
+
+/// Names [`HOST_INTERFACE`] declares in [`PLUGIN_WIT`], which guests import
+/// and the linker defines.
+mod import {
+    pub const BLOB: &str = "blob";
+    pub const BLOB_CONSTRUCTOR: &str = "[constructor]blob";
+    pub const BLOB_TAG: &str = "[method]blob.tag";
+    pub const BLOB_LEND: &str = "[method]blob.lend";
+    pub const BLOB_RAW: &str = "[method]blob.raw";
+    pub const UNLEND: &str = "unlend";
+    pub const CONSUME: &str = "consume";
+    pub const PEEK_RAW: &str = "peek-raw";
+}
+
+/// The audit operation for a guest `resource.drop` of a `blob`.
+const RESOURCE_DROP: &str = "resource.drop";
+/// The export of world `plugin` that [`NexusEngine::call_run`] invokes.
+const RUN_EXPORT: &str = "run";
+/// What `peek-raw` returns for a stale, forged or cross-tenant integer.
+const PEEK_RAW_INVALID: i32 = -1;
 
 /// The WIT world guests are written against. Test guests are hand-written
 /// component text implementing exactly this world.
@@ -123,7 +144,7 @@ impl HostShared {
             .slot_state(rep)
             .ok_or(WitTableError::InvalidOrStaleHandle(WitHandle {
                 idx: rep,
-                generation: 0,
+                generation: UNISSUED_GENERATION,
             }))?;
         let h = WitHandle {
             idx: rep,
@@ -304,7 +325,7 @@ impl NexusEngine {
     fn define_host(linker: &mut Linker<TenantState>) -> wasmtime::Result<()> {
         let mut host = linker.instance(HOST_INTERFACE)?;
         host.resource(
-            "blob",
+            import::BLOB,
             ResourceType::host::<Blob>(),
             |cx: StoreContextMut<'_, TenantState>, rep| {
                 let tenant = cx.data().tenant;
@@ -312,21 +333,21 @@ impl NexusEngine {
                 let h = match sh.handle_for_rep(tenant, rep) {
                     Ok(h) => h,
                     Err(e) => {
-                        sh.reject(tenant, "resource.drop", e.clone());
+                        sh.reject(tenant, RESOURCE_DROP, e.clone());
                         return Err(trap(e));
                     }
                 };
                 match sh.table.drop_own_raw(tenant, h) {
                     Ok(_) => Ok(()),
                     Err(e) => {
-                        sh.reject(tenant, "resource.drop", e.clone());
+                        sh.reject(tenant, RESOURCE_DROP, e.clone());
                         Err(trap(e))
                     }
                 }
             },
         )?;
         host.func_wrap(
-            "[constructor]blob",
+            import::BLOB_CONSTRUCTOR,
             |cx: StoreContextMut<'_, TenantState>, (tag,): (u32,)| {
                 let tenant = cx.data().tenant;
                 let mut sh = cx.data().shared();
@@ -339,7 +360,7 @@ impl NexusEngine {
             },
         )?;
         host.func_wrap(
-            "[method]blob.tag",
+            import::BLOB_TAG,
             |cx: StoreContextMut<'_, TenantState>, (b,): (Resource<Blob>,)| {
                 let tenant = cx.data().tenant;
                 let mut sh = cx.data().shared();
@@ -352,7 +373,7 @@ impl NexusEngine {
             },
         )?;
         host.func_wrap(
-            "[method]blob.lend",
+            import::BLOB_LEND,
             |cx: StoreContextMut<'_, TenantState>, (b,): (Resource<Blob>,)| {
                 let tenant = cx.data().tenant;
                 let mut sh = cx.data().shared();
@@ -369,7 +390,7 @@ impl NexusEngine {
             },
         )?;
         host.func_wrap(
-            "[method]blob.raw",
+            import::BLOB_RAW,
             |cx: StoreContextMut<'_, TenantState>, (b,): (Resource<Blob>,)| {
                 let tenant = cx.data().tenant;
                 let sh = cx.data().shared();
@@ -378,7 +399,7 @@ impl NexusEngine {
             },
         )?;
         host.func_wrap(
-            "unlend",
+            import::UNLEND,
             |cx: StoreContextMut<'_, TenantState>, (ticket,): (u64,)| {
                 let tenant = cx.data().tenant;
                 let mut sh = cx.data().shared();
@@ -386,7 +407,7 @@ impl NexusEngine {
                 let lend = match sh.lends.drop_own_raw(tenant, t) {
                     Ok(l) => l,
                     Err(e) => {
-                        sh.reject(tenant, "unlend", e);
+                        sh.reject(tenant, import::UNLEND, e);
                         return Ok((false,));
                     }
                 };
@@ -396,7 +417,7 @@ impl NexusEngine {
                         // Unreachable while the lend is outstanding (drop
                         // needs num_lends == 0). If the slot is gone the lend
                         // is discharged; otherwise dropping it counts a leak.
-                        sh.reject(tenant, "unlend", e);
+                        sh.reject(tenant, import::UNLEND, e);
                         let _ = sh.table.forget_reclaimed_borrow(lend);
                         Ok((false,))
                     }
@@ -404,7 +425,7 @@ impl NexusEngine {
             },
         )?;
         host.func_wrap(
-            "consume",
+            import::CONSUME,
             |cx: StoreContextMut<'_, TenantState>, (b,): (Resource<Blob>,)| {
                 let tenant = cx.data().tenant;
                 let mut sh = cx.data().shared();
@@ -412,14 +433,14 @@ impl NexusEngine {
                 match sh.table.drop_own_raw(tenant, h) {
                     Ok(blob) => Ok((blob.tag,)),
                     Err(e) => {
-                        sh.reject(tenant, "consume", e.clone());
+                        sh.reject(tenant, import::CONSUME, e.clone());
                         Err(trap(e))
                     }
                 }
             },
         )?;
         host.func_wrap(
-            "peek-raw",
+            import::PEEK_RAW,
             |cx: StoreContextMut<'_, TenantState>, (raw,): (u64,)| {
                 let tenant = cx.data().tenant;
                 let mut sh = cx.data().shared();
@@ -427,8 +448,8 @@ impl NexusEngine {
                 match sh.table.lookup(tenant, h) {
                     Ok(blob) => Ok((blob.tag as i32,)),
                     Err(e) => {
-                        sh.reject(tenant, "peek-raw", e);
-                        Ok((-1i32,))
+                        sh.reject(tenant, import::PEEK_RAW, e);
+                        Ok((PEEK_RAW_INVALID,))
                     }
                 }
             },
@@ -497,7 +518,7 @@ impl NexusEngine {
         )
         .map_err(|e| PluginError::Instantiate(format!("{e:?}")))?;
         let run = instance
-            .get_typed_func::<(u32, u64), (i64,)>(&mut store, "run")
+            .get_typed_func::<(u32, u64), (i64,)>(&mut store, RUN_EXPORT)
             .map_err(|e| PluginError::Instantiate(format!("{e:?}")))?;
         let instance_id = self.next_instance;
         self.next_instance += 1;

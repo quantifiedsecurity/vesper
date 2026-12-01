@@ -106,6 +106,20 @@ pub const MAX_ELEMENTS: usize = 1 << 22;
 /// Maximum distinct nodes in an extracted term.
 pub const MAX_EXTRACTED: usize = 1 << 16;
 
+/// Characters of a rejected name kept in [`Error::InvalidName`].
+const INVALID_NAME_ECHO_CHARS: usize = 64;
+
+/// The status read from an engine output with no status word; it matches no
+/// status code of `vesper/src`.
+pub(crate) const NO_STATUS: u64 = u64::MAX;
+
+/// An absent child in the child tables `fusion_reachable` walks (`NO_CHILD`
+/// in `vesper/src/lib.ves`).
+pub(crate) const NO_CHILD: u64 = u64::MAX;
+
+/// FP32 unit roundoff `u = 2^-24`, used by the float tolerances.
+pub(crate) const UNIT_ROUNDOFF: f32 = f32::EPSILON / 2.0;
+
 /// Rule name and the Lean theorem in `lean/FusionRules.lean` that refines it.
 pub const RULE_LEMMAS: &[(&str, &str)] = &[
     ("ew-act", "ew_act_refines"),
@@ -132,7 +146,9 @@ pub(crate) fn valid_name(name: &str) -> Result<(), Error> {
     if binding::fusion_valid_name(name.as_bytes()) {
         Ok(())
     } else {
-        Err(Error::InvalidName(name.chars().take(64).collect()))
+        Err(Error::InvalidName(
+            name.chars().take(INVALID_NAME_ECHO_CHARS).collect(),
+        ))
     }
 }
 

@@ -30,6 +30,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// A tenant tag. Tenants are host-assigned; guests never choose them.
 pub type TenantId = u64;
 
+/// The generation a never-used slot starts at.
+const FIRST_GENERATION: u32 = 1;
+/// A generation no slot ever carries (slots start at [`FIRST_GENERATION`]),
+/// for handles that name no issued slot.
+pub(crate) const UNISSUED_GENERATION: u32 = 0;
+/// Bit offset of the generation in a handle's 64-bit guest integer form.
+const GENERATION_SHIFT: u32 = u32::BITS;
+
 /// A guest-visible resource handle: slot index plus generation.
 ///
 /// This is a plain integer pair because guests hold it as one. Possessing a
@@ -43,13 +51,13 @@ pub struct WitHandle {
 impl WitHandle {
     /// The 64-bit guest integer form: generation in the high half.
     pub const fn to_bits(self) -> u64 {
-        ((self.generation as u64) << 32) | self.idx as u64
+        ((self.generation as u64) << GENERATION_SHIFT) | self.idx as u64
     }
     /// Any 64-bit integer decodes to some handle; validity is the table's job.
     pub const fn from_bits(bits: u64) -> Self {
         Self {
             idx: bits as u32,
-            generation: (bits >> 32) as u32,
+            generation: (bits >> GENERATION_SHIFT) as u32,
         }
     }
 }
@@ -230,7 +238,7 @@ impl<T> WitResourceTable<T> {
             slots: Vec::with_capacity(capacity as usize),
             free_indices: Vec::with_capacity(capacity as usize),
             capacity,
-            max_generation: max_generation.max(1),
+            max_generation: max_generation.max(FIRST_GENERATION),
             retired: 0,
             auditor: LeakAuditor::default(),
         }
@@ -298,12 +306,15 @@ impl<T> WitResourceTable<T> {
             _ => return Err((val, full)),
         };
         self.slots.push(ResourceSlot {
-            generation: 1,
+            generation: FIRST_GENERATION,
             owner_tenant: tenant,
             active_borrows: 0,
             payload: Some(val),
         });
-        Ok(WitHandle { idx, generation: 1 })
+        Ok(WitHandle {
+            idx,
+            generation: FIRST_GENERATION,
+        })
     }
 
     fn live_slot(&self, h: WitHandle) -> Result<&ResourceSlot<T>, WitTableError> {
