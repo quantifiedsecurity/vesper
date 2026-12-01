@@ -601,6 +601,7 @@ pub(crate) fn decode_fsm(b: &[u8]) -> StoreResult<BTreeSet<u64>> {
 
 /// An encoded key: the row id, then the inverted timestamp (u64 each).
 const KEY_BYTES: usize = 2 * size_of::<u64>();
+#[cfg(test)]
 const KEY_INV_TS_AT: usize = size_of::<u64>();
 
 /// A row-version key: `(row id, !commit_ts)`, so a row's newest version
@@ -625,6 +626,7 @@ impl Key {
         rowid: u64::MAX,
         inv_ts: u64::MAX,
     };
+    #[cfg(test)]
     fn read(b: &[u8], at: usize) -> Self {
         Self {
             rowid: rd64(b, at),
@@ -652,13 +654,28 @@ pub(crate) const INTERNAL_CAP: usize =
     (PAGE_SIZE - HEADER_SIZE - CHILD_BYTES) / (KEY_BYTES + CHILD_BYTES);
 /// A child page id (u32).
 const CHILD_BYTES: usize = size_of::<u32>();
+#[cfg(test)]
 const CHILD_OFF: usize = HEADER_SIZE;
+#[cfg(test)]
 const KEY_OFF: usize = CHILD_OFF + CHILD_BYTES * (INTERNAL_CAP + 1);
 
 pub(crate) fn child(b: &[u8], i: usize) -> u64 {
+    crate::port::binding::internal_child(b, i as u64)
+}
+#[cfg(test)]
+pub(crate) fn child_reference(b: &[u8], i: usize) -> u64 {
     u64::from(rd32(b, CHILD_OFF + CHILD_BYTES * i))
 }
 pub(crate) fn internal_key(b: &[u8], i: usize) -> Key {
+    let mut out = [0u64; 2];
+    crate::port::binding::internal_key(b, i as u64, &mut out);
+    Key {
+        rowid: out[0],
+        inv_ts: out[1],
+    }
+}
+#[cfg(test)]
+pub(crate) fn internal_key_reference(b: &[u8], i: usize) -> Key {
     Key::read(b, KEY_OFF + KEY_BYTES * i)
 }
 /// Child index whose subtree holds `key`: the number of separators <= key.
@@ -3944,6 +3961,101 @@ mod internal_differential {
         ratios.sort_by(f64::total_cmp);
         println!(
             "store_pages::format port/rust median {:.3}x [{:.3}, {:.3}]",
+            ratios[EPOCHS / 2],
+            ratios[0],
+            ratios[EPOCHS - 1]
+        );
+    }
+
+    #[test]
+    fn vesper_internal_child_and_key_match_reference() {
+        let mut p = new_page();
+        let children = [10u64, 20, 30, 40, 50];
+        let keys = [
+            Key::version(1, 100),
+            Key::version(5, 200),
+            Key::version(5, 50),
+            Key::version(99, u64::MAX - 1),
+        ];
+        internal_build(&mut *p, 7, 1, &children, &keys);
+        for i in 0..children.len() {
+            assert_eq!(child(&*p, i), child_reference(&*p, i));
+        }
+        for i in 0..keys.len() {
+            assert_eq!(internal_key(&*p, i), internal_key_reference(&*p, i));
+        }
+    }
+
+    #[test]
+    #[ignore = "ABBA benchmark"]
+    fn abba_internal_child() {
+        use std::hint::black_box;
+        use std::time::Instant;
+        const ITERS: usize = 50_000;
+        const EPOCHS: usize = 11;
+        let mut p = new_page();
+        let children: Vec<u64> = (10..210).collect();
+        let keys: Vec<Key> = (0..199).map(|i| Key::version(i as u64, 1000)).collect();
+        internal_build(&mut *p, 7, 1, &children, &keys);
+        let time = |f: &dyn Fn()| {
+            let t = Instant::now();
+            for _ in 0..ITERS {
+                f();
+            }
+            t.elapsed().as_secs_f64()
+        };
+        let port = || {
+            let _ = black_box(child(black_box(&*p), 100));
+        };
+        let rust = || {
+            let _ = black_box(child_reference(black_box(&*p), 100));
+        };
+        let mut ratios = Vec::new();
+        for _ in 0..EPOCHS {
+            let (a1, b1, b2, a2) = (time(&port), time(&rust), time(&rust), time(&port));
+            ratios.push((a1 + a2) / (b1 + b2));
+        }
+        ratios.sort_by(f64::total_cmp);
+        println!(
+            "store_pages::child port/rust median {:.3}x [{:.3}, {:.3}]",
+            ratios[EPOCHS / 2],
+            ratios[0],
+            ratios[EPOCHS - 1]
+        );
+    }
+
+    #[test]
+    #[ignore = "ABBA benchmark"]
+    fn abba_internal_key() {
+        use std::hint::black_box;
+        use std::time::Instant;
+        const ITERS: usize = 50_000;
+        const EPOCHS: usize = 11;
+        let mut p = new_page();
+        let children: Vec<u64> = (10..210).collect();
+        let keys: Vec<Key> = (0..199).map(|i| Key::version(i as u64, 1000)).collect();
+        internal_build(&mut *p, 7, 1, &children, &keys);
+        let time = |f: &dyn Fn()| {
+            let t = Instant::now();
+            for _ in 0..ITERS {
+                f();
+            }
+            t.elapsed().as_secs_f64()
+        };
+        let port = || {
+            let _ = black_box(internal_key(black_box(&*p), 100));
+        };
+        let rust = || {
+            let _ = black_box(internal_key_reference(black_box(&*p), 100));
+        };
+        let mut ratios = Vec::new();
+        for _ in 0..EPOCHS {
+            let (a1, b1, b2, a2) = (time(&port), time(&rust), time(&rust), time(&port));
+            ratios.push((a1 + a2) / (b1 + b2));
+        }
+        ratios.sort_by(f64::total_cmp);
+        println!(
+            "store_pages::internal_key port/rust median {:.3}x [{:.3}, {:.3}]",
             ratios[EPOCHS / 2],
             ratios[0],
             ratios[EPOCHS - 1]
