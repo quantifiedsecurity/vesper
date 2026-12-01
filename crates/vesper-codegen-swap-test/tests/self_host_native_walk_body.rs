@@ -6127,6 +6127,77 @@ fn vesper_string_building_matches() {
     });
 }
 
+/// An owned `String` local is a drop slot of its own header
+/// (`SeqDrop::Str`): bound from a call's result, freed at each exit, and
+/// two in one function.
+const STR_OWNED_SLOTS: &str = "
+fn with_room(n: u64) -> String {
+    let mut s = \"\";
+    s.reserve(n);
+    s
+}
+fn reserved(n: u64) -> u64 {
+    let s = with_room(n);
+    s.len()
+}
+fn pair(n: u64) -> u64 {
+    let a = with_room(n);
+    let b = with_room(wrapping_add(n, 100));
+    wrapping_add(a.len(), b.len())
+}
+fn early(n: u64) -> u64 {
+    let s = with_room(n);
+    if n > 5 {
+        return s.len();
+    }
+    wrapping_add(s.len(), 1)
+}
+fn looped(n: u64) -> u64 {
+    let mut total: u64 = 0;
+    for i in 0..n {
+        let s = with_room(i);
+        total = wrapping_add(total, s.len());
+    }
+    total
+}
+fn main() -> i64 {
+    wrapping_i64(reserved(7) ^ pair(3) ^ early(2) ^ early(9) ^ looped(5))
+}
+";
+
+/// `STR_OWNED_SLOTS`' functions emitted from Vesper on this test's thread,
+/// both settings, both comparisons of a JIT-running host.
+const MIN_STR_OWNED_SLOTS_EMITTED: u64 = 10;
+
+#[test]
+fn vesper_owned_string_drop_slots_match() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(STR_OWNED_SLOTS);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        let before = EMITTED_HERE.with(std::cell::Cell::get);
+        let total = both("str_owned_slots", &checked.world, true);
+        let emitted = EMITTED_HERE.with(std::cell::Cell::get) - before;
+        eprintln!(
+            "str_owned_slots: {}; {emitted} functions emitted from Vesper",
+            total.summary()
+        );
+        let ran = if cross() { 0 } else { 2 };
+        assert_eq!((total.worlds, total.ran), (2, ran), "{}", total.summary());
+        let min_emitted = if cross() {
+            MIN_STR_OWNED_SLOTS_EMITTED / 2
+        } else {
+            MIN_STR_OWNED_SLOTS_EMITTED
+        };
+        assert!(
+            emitted >= min_emitted,
+            "only {emitted} owned string slot functions came from Vesper (expected {min_emitted})"
+        );
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
+
 /// The sample std driver (crates/vesper-std-driver, #1125) over
 /// @vesper-std/fs, process and env, built from `run` (#2751).
 #[test]

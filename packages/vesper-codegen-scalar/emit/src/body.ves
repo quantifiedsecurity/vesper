@@ -490,6 +490,12 @@ const FIELD_SLOT_TREE: u64 = 2;
 const FIELD_SLOT_TREE_LEN: u64 = 3;
 const FIELD_SLOT_STORAGE: u64 = 4;
 const FIELD_SLOT_WORDS: u64 = 5;
+// A string drop slot's tree is the one `NODE_STR` word (the planner's
+// `STRING_SLOT_TREE_WORDS`); its storage is a 24-byte header, three words
+// zeroed as `DROP_SLOTS_STR` does.
+const NODE_STR: u64 = 2;
+const STRING_SLOT_TREE_WORDS: u64 = 1;
+const STRING_HEADER_WORDS: u64 = 3;
 // A read of a drop slot moved out (`seq_drop_moved`).
 const INST_READ_MOVED: u64 = 82;
 const INST_DROP_TEMP: u64 = 83;
@@ -1533,18 +1539,43 @@ impl Body {
         NO_LOCAL
     }
 
+    // Whether the struct slot at `at` is a string's: a tree of the one
+    // `NODE_STR` word.
+    fn field_slot_is_string(in self, at: u64) -> bool {
+        let start = at64(in self.field_slots, wrapping_add(at, FIELD_SLOT_TREE));
+        at64(in self.field_slots, wrapping_add(at, FIELD_SLOT_TREE_LEN)) == STRING_SLOT_TREE_WORDS
+            && at64(in self.field_trees, start) == NODE_STR
+    }
+
     // `seq_drop_free` of sequence slot `local`: unless it is empty (0),
     // `emit_drop_glue` of its handle, which tests it again and calls
     // `vesper_seq_free`.
     fn drop_free(inout self, inout b: Builder, inout m: Module, local: u64) eff [Ffi[Cranelift]] {
         self.ensure_runtime(inout b, inout m);
-        let value = self.slot_value(inout b, local);
         let at = self.field_slot(local);
+        // A string slot frees its own storage and never reads the slot's
+        // variable: an unused `use_var` shifts value numbers.
+        let string_slot = at != NO_LOCAL && self.field_slot_is_string(at);
+        let mut value = if string_slot {
+            Value { id: 0 }
+        } else {
+            self.slot_value(inout b, local)
+        };
         if at != NO_LOCAL {
             // `DROP_FREE_GUARD` of a struct slot: its drop tree unless it
             // is empty (0).
             let start = at64(in self.field_slots, wrapping_add(at, FIELD_SLOT_TREE));
             let len = at64(in self.field_slots, wrapping_add(at, FIELD_SLOT_TREE_LEN));
+            // A string slot frees its own storage, which is always there
+            // (`seq_drop_free`'s `SeqDrop::Str`).
+            if string_slot {
+                value = Value {
+                    id: wrapping_u32(at64(
+                        in self.field_slots,
+                        wrapping_add(at, FIELD_SLOT_STORAGE)
+                    ))
+                };
+            }
             let present = ins_icmp_imm(inout b, cc_ne(), value, 0);
             let free = create_block(inout b);
             let done = create_block(inout b);
@@ -6740,6 +6771,19 @@ impl Body {
                 && at64(in self.field_slots, storage_at) == widen_u64(invalid())
             {
                 let storage = alloc(inout b, in m, wrapping_u32(size));
+                // `DROP_SLOTS_STR` zeroes a string's header word by word.
+                if self.field_slot_is_string(at) {
+                    for word in 0..STRING_HEADER_WORDS {
+                        let z = ins_iconst(inout b, ty_i64(), 0);
+                        ins_store(
+                            inout b,
+                            PLAIN,
+                            z,
+                            storage,
+                            wrapping_i32(wrapping_mul(word, WORD_BYTES_64))
+                        );
+                    }
+                }
                 let _ = self.field_slots.try_set(storage_at, widen_u64(storage.id));
             }
             at = wrapping_add(at, FIELD_SLOT_WORDS);

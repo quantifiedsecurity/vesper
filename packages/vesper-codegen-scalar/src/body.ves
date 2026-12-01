@@ -51,6 +51,7 @@ use super::{
     kind_unsigned
 };
 use super::blocks::{layout};
+use super::fields::{NODE_STR};
 use super::refusals::{
     WHY_CAPTURES, WHY_DROP_SLOTS, WHY_FIELD_HOME, WHY_INST_ARM, WHY_INST_DEST, WHY_INST_LANE,
     WHY_LAYOUT, WHY_LOCAL_TYPE, WHY_NONE, WHY_NO_BLOCKS, WHY_NOT_PLAIN, WHY_RESULT_LANE,
@@ -113,6 +114,10 @@ pub const RUNTIME_FREES: u64 = 4;
 pub const DROP_SLOT: u64 = 262144;
 // With `DROP_SLOT`, a struct slot (#2909): its size and drop tree follow.
 pub const FIELDS_SLOT: u64 = 524288;
+// A string drop slot's storage (`seq::HEADER_BYTES`: length, capacity and
+// data words) and its drop tree: the one `NODE_STR` word.
+const STRING_HEADER_BYTES: u64 = 24;
+const STRING_SLOT_TREE_WORDS: u64 = 1;
 // The storage size of a struct slot that is a by-value parameter
 // (`SeqDrop::Owned`): none, as it is the parameter's own pointer.
 const OWNED_SLOT_SIZE: u64 = 0;
@@ -6326,10 +6331,16 @@ impl Gen {
                 && !self.body_static_string_local(f, name)
             {
                 // A `String` the body owns is a drop slot of its own
-                // (`fip::seq_drop_plan`'s `SeqDrop::Str`), which stays with
-                // the walk. One moved out (returned, passed by value) is
-                // no slot: the plan refuses a string read by `sink`.
-                return self.drop_refused(DROP_STRING);
+                // (`fip::seq_drop_plan`'s `SeqDrop::Str`): its header's
+                // storage, freed as a one-string struct slot is. One moved
+                // out (returned, passed by value) is no slot: the plan
+                // refuses a string read by `sink`. A `sink` parameter stays
+                // with the walk.
+                if self.body_is_param(in h, name) {
+                    return self.drop_refused(DROP_STRING);
+                }
+                slots.push(name);
+                continue;
             }
             let mut param = false;
             for j in 0..h.params.len() {
@@ -8048,7 +8059,14 @@ impl Gen {
                 0
             };
             let drop = self.body_drop_bit(name);
-            if drop != 0 && !seq && !self.body_string_type(t) {
+            if drop != 0 && self.body_string_type(t) {
+                // A string drop slot: storage for its 24-byte header and a
+                // drop tree of the one string (`NODE_STR`).
+                graph_words.push(self.body_kind(t) | home | drop | FIELDS_SLOT);
+                graph_words.push(STRING_HEADER_BYTES);
+                graph_words.push(STRING_SLOT_TREE_WORDS);
+                graph_words.push(NODE_STR);
+            } else if drop != 0 && !seq {
                 // A struct drop slot (#2909): its storage's size and its
                 // drop tree.
                 let mut tree: ChunkSeq[u64] = ChunkSeq::new[u64]();
