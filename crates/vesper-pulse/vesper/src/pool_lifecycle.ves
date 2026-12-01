@@ -114,3 +114,142 @@ pub fn notify_target(in states: Slice[u8]) -> u64 {
     }
     NO_TARGET
 }
+
+/// The bit of `live` that holds a long-lived pool open while it has no fiber.
+const LIVE_OPEN: u64 = 0x8000_0000_0000_0000;
+
+/// The pool's shared run state. Rust reads each cell in place; the
+/// transitions that must be one atomic step (reserve, finish, close, begin)
+/// run here.
+pub struct PoolFlags {
+    live: Atomic[u64],
+    started: Atomic[bool],
+    done: Atomic[bool],
+    cancelled: Atomic[bool],
+    parked: Atomic[u64],
+}
+
+pub fn flags_new() -> PoolFlags {
+    let live: Atomic[u64] = Atomic::new(0);
+    let started: Atomic[bool] = Atomic::new(false);
+    let done: Atomic[bool] = Atomic::new(false);
+    let cancelled: Atomic[bool] = Atomic::new(false);
+    let parked: Atomic[u64] = Atomic::new(0);
+    PoolFlags {
+        live: live,
+        started: started,
+        done: done,
+        cancelled: cancelled,
+        parked: parked,
+    }
+}
+
+/// Live fibers, without the open bit.
+pub fn flags_live_count(in f: PoolFlags) -> u64 {
+    live_count(f.live.load(MemoryOrder::SeqCst), LIVE_OPEN)
+}
+
+/// Hold the pool open while it has no fiber.
+pub fn flags_set_open(in f: PoolFlags) {
+    f.live.fetch_or(LIVE_OPEN, MemoryOrder::SeqCst);
+}
+
+/// Stop holding the pool open, without ending the run.
+pub fn flags_clear_open(in f: PoolFlags) {
+    f.live.fetch_and(~LIVE_OPEN, MemoryOrder::SeqCst);
+}
+
+/// Reserve a live slot; false once a started pool that is not held open has
+/// drained.
+pub fn flags_reserve(in f: PoolFlags) -> bool {
+    let mut allowed = true;
+    let mut settled = false;
+    loop {
+        if settled {
+            break;
+        }
+        let n = f.live.load(MemoryOrder::SeqCst);
+        if !reserve_allowed(n, f.started.load(MemoryOrder::SeqCst)) {
+            allowed = false;
+            settled = true;
+        } else {
+            match f.live
+                .compare_exchange(n, wrapping_add(n, 1), MemoryOrder::SeqCst, MemoryOrder::SeqCst)
+            {
+                Result::Ok(_) => {
+                    settled = true;
+                },
+                Result::Err(_) => {},
+            }
+        }
+    }
+    allowed
+}
+
+/// Retire `n` fibers. True when that ended the run (the count reached zero
+/// with the pool not held open): `done` is set and the caller wakes everyone.
+pub fn flags_finish(in f: PoolFlags, n: u64) -> bool {
+    if n == 0 {
+        return false;
+    }
+    let before = f.live.fetch_sub(n, MemoryOrder::SeqCst);
+    if finish_completes(before, n) {
+        f.done.store(true, MemoryOrder::SeqCst);
+        return true;
+    }
+    false
+}
+
+/// Close a long-lived pool: once no fiber is live the run ends. True when
+/// that ended it now.
+pub fn flags_close_open(in f: PoolFlags) -> bool {
+    let before = f.live.fetch_and(~LIVE_OPEN, MemoryOrder::SeqCst);
+    if close_completes(before, LIVE_OPEN, f.started.load(MemoryOrder::SeqCst)) {
+        f.done.store(true, MemoryOrder::SeqCst);
+        return true;
+    }
+    false
+}
+
+/// A run begins: reservations are bounded from now on, and a pool with no
+/// fiber and not held open is already done.
+pub fn flags_begin(in f: PoolFlags) {
+    f.started.store(true, MemoryOrder::SeqCst);
+    if f.live.load(MemoryOrder::SeqCst) == 0 {
+        f.done.store(true, MemoryOrder::SeqCst);
+    }
+}
+
+/// A run that failed to start leaves no trace.
+pub fn flags_reset(in f: PoolFlags) {
+    f.started.store(false, MemoryOrder::SeqCst);
+    f.done.store(false, MemoryOrder::SeqCst);
+}
+
+pub fn flags_done(in f: PoolFlags) -> bool {
+    f.done.load(MemoryOrder::SeqCst)
+}
+
+pub fn flags_set_done(in f: PoolFlags) {
+    f.done.store(true, MemoryOrder::SeqCst);
+}
+
+pub fn flags_cancelled(in f: PoolFlags) -> bool {
+    f.cancelled.load(MemoryOrder::SeqCst)
+}
+
+pub fn flags_set_cancelled(in f: PoolFlags) {
+    f.cancelled.store(true, MemoryOrder::SeqCst);
+}
+
+pub fn flags_parked(in f: PoolFlags) -> u64 {
+    f.parked.load(MemoryOrder::SeqCst)
+}
+
+pub fn flags_parked_add(in f: PoolFlags) {
+    f.parked.fetch_add(1, MemoryOrder::SeqCst);
+}
+
+pub fn flags_parked_sub(in f: PoolFlags) {
+    f.parked.fetch_sub(1, MemoryOrder::SeqCst);
+}

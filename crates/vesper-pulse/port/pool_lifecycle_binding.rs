@@ -5,6 +5,76 @@
 
 use vesper_port_abi::Abi;
 
+/// Owned handle of a Vesper `PoolFlags` value: its words, which own the Vesper
+/// allocations they point to. Dropping it calls `vesper_pulse_pool_lifecycle_PoolFlags_drop`.
+pub struct PoolFlags {
+    words: [u64; 5],
+}
+
+impl PoolFlags {
+    /// # Safety
+    /// `words` must hold a `PoolFlags` value of this library that the caller owns.
+    unsafe fn from_words(words: &[u64]) -> Self {
+        let mut owned = [0u64; 5];
+        owned.copy_from_slice(&words[..5]);
+        Self { words: owned }
+    }
+
+    /// A borrowed view of the value.
+    pub fn as_ref(&self) -> PoolFlagsRef<'_> {
+        PoolFlagsRef { words: &self.words }
+    }
+}
+
+impl Drop for PoolFlags {
+    fn drop(&mut self) {
+        // SAFETY: the handle owns its words and is dropped once.
+        unsafe { vesper_pulse_pool_lifecycle_PoolFlags_drop(self.words.as_mut_ptr()) };
+    }
+}
+
+impl core::fmt::Debug for PoolFlags {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("PoolFlags { .. }")
+    }
+}
+
+// SAFETY: the handle owns its Vesper allocations exclusively (no Vesper
+// code keeps a reference to them), and they are plain heap memory.
+unsafe impl Send for PoolFlags {}
+// SAFETY: shared access only reads the words and the memory they own.
+unsafe impl Sync for PoolFlags {}
+
+/// A borrowed view of a Vesper `PoolFlags` value, read in place.
+#[derive(Clone, Copy)]
+pub struct PoolFlagsRef<'a> {
+    words: &'a [u64],
+}
+
+impl<'a> PoolFlagsRef<'a> {
+    pub fn live(&self) -> &'a core::sync::atomic::AtomicU64 {
+        let w: &'a [u64] = self.words;
+        unsafe { vesper_port_abi::atomic_cell::<core::sync::atomic::AtomicU64>(w[0]) }
+    }
+    pub fn started(&self) -> &'a core::sync::atomic::AtomicBool {
+        let w: &'a [u64] = self.words;
+        unsafe { vesper_port_abi::atomic_cell::<core::sync::atomic::AtomicBool>(w[1]) }
+    }
+    pub fn done(&self) -> &'a core::sync::atomic::AtomicBool {
+        let w: &'a [u64] = self.words;
+        unsafe { vesper_port_abi::atomic_cell::<core::sync::atomic::AtomicBool>(w[2]) }
+    }
+    pub fn cancelled(&self) -> &'a core::sync::atomic::AtomicBool {
+        let w: &'a [u64] = self.words;
+        unsafe { vesper_port_abi::atomic_cell::<core::sync::atomic::AtomicBool>(w[3]) }
+    }
+    pub fn parked(&self) -> &'a core::sync::atomic::AtomicU64 {
+        let w: &'a [u64] = self.words;
+        unsafe { vesper_port_abi::atomic_cell::<core::sync::atomic::AtomicU64>(w[4]) }
+    }
+}
+
+const _: () = assert!(<() as Abi>::WORDS == 1);
 const _: () = assert!(<bool as Abi>::WORDS == 1);
 const _: () = assert!(<u64 as Abi>::WORDS == 1);
 
@@ -12,8 +82,25 @@ unsafe extern "C" {
     fn vesper_pulse_pool_lifecycle_seq_new(capacity: i64, stride: i64) -> i64;
     fn vesper_pulse_pool_lifecycle_seq_free(seq: i64) -> i64;
     fn vesper_pulse_pool_lifecycle_live_allocations() -> i64;
+    fn vesper_pulse_pool_lifecycle_PoolFlags_drop(value: *mut u64) -> i64;
     fn vesper_pulse_pool_lifecycle_close_completes(before: i64, open: i64, started: i64) -> i64;
     fn vesper_pulse_pool_lifecycle_finish_completes(before: i64, n: i64) -> i64;
+    fn vesper_pulse_pool_lifecycle_flags_begin(f: *mut u64) -> i64;
+    fn vesper_pulse_pool_lifecycle_flags_cancelled(f: *mut u64) -> i64;
+    fn vesper_pulse_pool_lifecycle_flags_clear_open(f: *mut u64) -> i64;
+    fn vesper_pulse_pool_lifecycle_flags_close_open(f: *mut u64) -> i64;
+    fn vesper_pulse_pool_lifecycle_flags_done(f: *mut u64) -> i64;
+    fn vesper_pulse_pool_lifecycle_flags_finish(f: *mut u64, n: i64) -> i64;
+    fn vesper_pulse_pool_lifecycle_flags_live_count(f: *mut u64) -> i64;
+    fn vesper_pulse_pool_lifecycle_flags_new(result: *mut u64) -> i64;
+    fn vesper_pulse_pool_lifecycle_flags_parked(f: *mut u64) -> i64;
+    fn vesper_pulse_pool_lifecycle_flags_parked_add(f: *mut u64) -> i64;
+    fn vesper_pulse_pool_lifecycle_flags_parked_sub(f: *mut u64) -> i64;
+    fn vesper_pulse_pool_lifecycle_flags_reserve(f: *mut u64) -> i64;
+    fn vesper_pulse_pool_lifecycle_flags_reset(f: *mut u64) -> i64;
+    fn vesper_pulse_pool_lifecycle_flags_set_cancelled(f: *mut u64) -> i64;
+    fn vesper_pulse_pool_lifecycle_flags_set_done(f: *mut u64) -> i64;
+    fn vesper_pulse_pool_lifecycle_flags_set_open(f: *mut u64) -> i64;
     fn vesper_pulse_pool_lifecycle_live_count(live: i64, open: i64) -> i64;
     fn vesper_pulse_pool_lifecycle_notify_target(states: *mut u64) -> i64;
     fn vesper_pulse_pool_lifecycle_park_timeout_ms(io_in_flight: i64) -> i64;
@@ -51,6 +138,166 @@ pub fn finish_completes(before: u64, n: u64) -> bool {
     // every handle passed is owned or borrowed as its mode requires.
     let raw = unsafe { vesper_pulse_pool_lifecycle_finish_completes(before as i64, n as i64) };
     raw != 0
+}
+
+/// Calls `flags_begin` of the Vesper library `pulse_pool_lifecycle` (`vesper_pulse_pool_lifecycle_flags_begin`).
+pub fn flags_begin(f: &PoolFlags) -> () {
+    let mut arg_f = f.words;
+    // SAFETY: `vesper_pulse_pool_lifecycle_flags_begin` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_pulse_pool_lifecycle_flags_begin(arg_f.as_mut_ptr()) };
+    { let _ = raw; }
+}
+
+/// Calls `flags_cancelled` of the Vesper library `pulse_pool_lifecycle` (`vesper_pulse_pool_lifecycle_flags_cancelled`).
+pub fn flags_cancelled(f: &PoolFlags) -> bool {
+    let mut arg_f = f.words;
+    // SAFETY: `vesper_pulse_pool_lifecycle_flags_cancelled` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_pulse_pool_lifecycle_flags_cancelled(arg_f.as_mut_ptr()) };
+    raw != 0
+}
+
+/// Calls `flags_clear_open` of the Vesper library `pulse_pool_lifecycle` (`vesper_pulse_pool_lifecycle_flags_clear_open`).
+pub fn flags_clear_open(f: &PoolFlags) -> () {
+    let mut arg_f = f.words;
+    // SAFETY: `vesper_pulse_pool_lifecycle_flags_clear_open` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_pulse_pool_lifecycle_flags_clear_open(arg_f.as_mut_ptr()) };
+    { let _ = raw; }
+}
+
+/// Calls `flags_close_open` of the Vesper library `pulse_pool_lifecycle` (`vesper_pulse_pool_lifecycle_flags_close_open`).
+pub fn flags_close_open(f: &PoolFlags) -> bool {
+    let mut arg_f = f.words;
+    // SAFETY: `vesper_pulse_pool_lifecycle_flags_close_open` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_pulse_pool_lifecycle_flags_close_open(arg_f.as_mut_ptr()) };
+    raw != 0
+}
+
+/// Calls `flags_done` of the Vesper library `pulse_pool_lifecycle` (`vesper_pulse_pool_lifecycle_flags_done`).
+pub fn flags_done(f: &PoolFlags) -> bool {
+    let mut arg_f = f.words;
+    // SAFETY: `vesper_pulse_pool_lifecycle_flags_done` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_pulse_pool_lifecycle_flags_done(arg_f.as_mut_ptr()) };
+    raw != 0
+}
+
+/// Calls `flags_finish` of the Vesper library `pulse_pool_lifecycle` (`vesper_pulse_pool_lifecycle_flags_finish`).
+pub fn flags_finish(f: &PoolFlags, n: u64) -> bool {
+    let mut arg_f = f.words;
+    // SAFETY: `vesper_pulse_pool_lifecycle_flags_finish` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_pulse_pool_lifecycle_flags_finish(arg_f.as_mut_ptr(), n as i64) };
+    raw != 0
+}
+
+/// Calls `flags_live_count` of the Vesper library `pulse_pool_lifecycle` (`vesper_pulse_pool_lifecycle_flags_live_count`).
+pub fn flags_live_count(f: &PoolFlags) -> u64 {
+    let mut arg_f = f.words;
+    // SAFETY: `vesper_pulse_pool_lifecycle_flags_live_count` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_pulse_pool_lifecycle_flags_live_count(arg_f.as_mut_ptr()) };
+    raw as u64
+}
+
+/// Calls `flags_new` of the Vesper library `pulse_pool_lifecycle` (`vesper_pulse_pool_lifecycle_flags_new`).
+pub fn flags_new() -> PoolFlags {
+    let mut result = [0u64; 5];
+    // SAFETY: `vesper_pulse_pool_lifecycle_flags_new` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_pulse_pool_lifecycle_flags_new(result.as_mut_ptr()) };
+    unsafe { PoolFlags::from_words(&result[0..]) }
+}
+
+/// Calls `flags_parked` of the Vesper library `pulse_pool_lifecycle` (`vesper_pulse_pool_lifecycle_flags_parked`).
+pub fn flags_parked(f: &PoolFlags) -> u64 {
+    let mut arg_f = f.words;
+    // SAFETY: `vesper_pulse_pool_lifecycle_flags_parked` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_pulse_pool_lifecycle_flags_parked(arg_f.as_mut_ptr()) };
+    raw as u64
+}
+
+/// Calls `flags_parked_add` of the Vesper library `pulse_pool_lifecycle` (`vesper_pulse_pool_lifecycle_flags_parked_add`).
+pub fn flags_parked_add(f: &PoolFlags) -> () {
+    let mut arg_f = f.words;
+    // SAFETY: `vesper_pulse_pool_lifecycle_flags_parked_add` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_pulse_pool_lifecycle_flags_parked_add(arg_f.as_mut_ptr()) };
+    { let _ = raw; }
+}
+
+/// Calls `flags_parked_sub` of the Vesper library `pulse_pool_lifecycle` (`vesper_pulse_pool_lifecycle_flags_parked_sub`).
+pub fn flags_parked_sub(f: &PoolFlags) -> () {
+    let mut arg_f = f.words;
+    // SAFETY: `vesper_pulse_pool_lifecycle_flags_parked_sub` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_pulse_pool_lifecycle_flags_parked_sub(arg_f.as_mut_ptr()) };
+    { let _ = raw; }
+}
+
+/// Calls `flags_reserve` of the Vesper library `pulse_pool_lifecycle` (`vesper_pulse_pool_lifecycle_flags_reserve`).
+pub fn flags_reserve(f: &PoolFlags) -> bool {
+    let mut arg_f = f.words;
+    // SAFETY: `vesper_pulse_pool_lifecycle_flags_reserve` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_pulse_pool_lifecycle_flags_reserve(arg_f.as_mut_ptr()) };
+    raw != 0
+}
+
+/// Calls `flags_reset` of the Vesper library `pulse_pool_lifecycle` (`vesper_pulse_pool_lifecycle_flags_reset`).
+pub fn flags_reset(f: &PoolFlags) -> () {
+    let mut arg_f = f.words;
+    // SAFETY: `vesper_pulse_pool_lifecycle_flags_reset` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_pulse_pool_lifecycle_flags_reset(arg_f.as_mut_ptr()) };
+    { let _ = raw; }
+}
+
+/// Calls `flags_set_cancelled` of the Vesper library `pulse_pool_lifecycle` (`vesper_pulse_pool_lifecycle_flags_set_cancelled`).
+pub fn flags_set_cancelled(f: &PoolFlags) -> () {
+    let mut arg_f = f.words;
+    // SAFETY: `vesper_pulse_pool_lifecycle_flags_set_cancelled` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_pulse_pool_lifecycle_flags_set_cancelled(arg_f.as_mut_ptr()) };
+    { let _ = raw; }
+}
+
+/// Calls `flags_set_done` of the Vesper library `pulse_pool_lifecycle` (`vesper_pulse_pool_lifecycle_flags_set_done`).
+pub fn flags_set_done(f: &PoolFlags) -> () {
+    let mut arg_f = f.words;
+    // SAFETY: `vesper_pulse_pool_lifecycle_flags_set_done` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_pulse_pool_lifecycle_flags_set_done(arg_f.as_mut_ptr()) };
+    { let _ = raw; }
+}
+
+/// Calls `flags_set_open` of the Vesper library `pulse_pool_lifecycle` (`vesper_pulse_pool_lifecycle_flags_set_open`).
+pub fn flags_set_open(f: &PoolFlags) -> () {
+    let mut arg_f = f.words;
+    // SAFETY: `vesper_pulse_pool_lifecycle_flags_set_open` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_pulse_pool_lifecycle_flags_set_open(arg_f.as_mut_ptr()) };
+    { let _ = raw; }
 }
 
 /// Calls `live_count` of the Vesper library `pulse_pool_lifecycle` (`vesper_pulse_pool_lifecycle_live_count`).

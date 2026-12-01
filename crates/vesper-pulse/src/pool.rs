@@ -122,9 +122,6 @@ pub struct PoolConfig {
     pub keep_results: bool,
 }
 
-/// The bit of `Shared::live` that holds a long-lived pool open.
-const OPEN: usize = 1 << (usize::BITS - 1);
-
 /// Upper bound on [`PoolConfig::workers`].
 pub const MAX_WORKERS: usize = 1024;
 /// A worker gives up after this many consecutive failed polls.
@@ -388,17 +385,12 @@ struct Shared<C> {
     injector: Queue<Ready<C>>,
     lifo_slot: bool,
     keep_results: bool,
-    /// Live fibers, plus the [`OPEN`] bit while a [`RunningPool`] holds the
-    /// pool open (an idle open pool keeps running and accepting spawns).
-    /// One word, so reserving the first slot and closing the pool are
-    /// ordered by the same compare-and-swap.
-    live: AtomicUsize,
+    /// Live fibers (plus the open bit while a [`RunningPool`] holds the pool
+    /// open, so an idle open pool keeps running and accepting spawns) and the
+    /// run state: started, done, cancelled and parked.
+    flags: life::PoolFlags,
     active: AtomicUsize,
     next_id: AtomicU64,
-    started: AtomicBool,
-    done: AtomicBool,
-    cancelled: AtomicBool,
-    parked: AtomicUsize,
     parker: Parker,
     first_error: Mutex<Option<(usize, io::Error)>>,
     trace_step: AtomicU64,
@@ -468,34 +460,23 @@ impl<C> Shared<C> {
             .with(|c| c.get())
             .and_then(|(p, w)| (p == me).then_some(w))
     }
-    /// Live fibers, without the [`OPEN`] bit.
+    /// Live fibers, without the open bit.
     fn live_count(&self) -> usize {
-        life::live_count(self.live.load(SeqCst) as u64, OPEN as u64) as usize
+        self.flags.live_count() as usize
     }
     fn set_open(&self) {
-        self.live.fetch_or(OPEN, SeqCst);
+        self.flags.set_open();
     }
     /// Reserve a live slot; fails once a started pool that is not held
     /// open has drained.
     fn reserve(&self) -> bool {
-        let mut n = self.live.load(SeqCst);
-        loop {
-            if !life::reserve_allowed(n as u64, self.started.load(SeqCst)) {
-                return false;
-            }
-            match self.live.compare_exchange(n, n + 1, SeqCst, SeqCst) {
-                Ok(_) => return true,
-                Err(now) => n = now,
-            }
-        }
+        self.flags.reserve()
     }
     fn finish_one(&self) {
         self.finish(1);
     }
     fn finish(&self, n: usize) {
-        // `== n` only when the count reaches zero with the pool not open.
-        if n > 0 && life::finish_completes(self.live.fetch_sub(n, SeqCst) as u64, n as u64) {
-            self.done.store(true, SeqCst);
+        if self.flags.finish(n as u64) {
             self.wake_all();
         }
     }
@@ -503,9 +484,7 @@ impl<C> Shared<C> {
     /// spawn racing with this either reserved first (and shutdown waits for
     /// its fiber) or sees the closed, empty pool and is refused.
     fn close_open(&self) {
-        let before = self.live.fetch_and(!OPEN, SeqCst);
-        if life::close_completes(before as u64, OPEN as u64, self.started.load(SeqCst)) {
-            self.done.store(true, SeqCst);
+        if self.flags.close_open() {
             self.wake_all();
         }
     }
@@ -546,7 +525,7 @@ impl<C> Shared<C> {
     }
     /// Wake one parked worker, if any, to pick up newly published work.
     fn notify_one(&self) {
-        if self.parked.load(SeqCst) == 0 {
+        if self.flags.parked() == 0 {
             return;
         }
         let states: Vec<u8> = self.workers.iter().map(|w| w.state.load(SeqCst)).collect();
@@ -570,7 +549,7 @@ impl<C> Shared<C> {
         self.cancel();
     }
     fn cancel(&self) {
-        self.cancelled.store(true, SeqCst);
+        self.flags.set_cancelled();
         self.wake_all();
     }
     fn drain_stranded(&self) -> Vec<Stranded<C>> {
@@ -694,9 +673,7 @@ impl<C> Spawner<C> {
         }
     }
     pub fn is_cancelled(&self) -> bool {
-        self.shared
-            .upgrade()
-            .is_some_and(|s| s.cancelled.load(SeqCst))
+        self.shared.upgrade().is_some_and(|s| s.flags.cancelled())
     }
     /// The pool's worker count, or 0 once the pool is gone.
     pub fn workers(&self) -> usize {
@@ -741,13 +718,9 @@ impl<C> Pool<C> {
                 injector: Queue::new(),
                 lifo_slot: config.lifo_slot,
                 keep_results: config.keep_results,
-                live: AtomicUsize::new(0),
+                flags: life::PoolFlags::new(),
                 active: AtomicUsize::new(0),
                 next_id: AtomicU64::new(1),
-                started: AtomicBool::new(false),
-                done: AtomicBool::new(false),
-                cancelled: AtomicBool::new(false),
-                parked: AtomicUsize::new(0),
                 parker: Parker::new(),
                 first_error: Mutex::new(None),
                 trace_step: AtomicU64::new(0),
@@ -864,7 +837,7 @@ impl<C: Resume, D: CompletionDriver<Task<C>>> Worker<C, D> {
         d.pending() - usize::from(self.wake_inflight)
     }
     fn observe_cancel(&mut self, shared: &Shared<C>) {
-        if self.cancel_seen || !shared.cancelled.load(SeqCst) {
+        if self.cancel_seen || !shared.flags.cancelled() {
             return;
         }
         self.cancel_seen = true;
@@ -1002,7 +975,7 @@ impl<C: Resume, D: CompletionDriver<Task<C>>> Worker<C, D> {
                 self.local().push(r);
             }
             // Nobody is left to run anything: end the run.
-            shared.done.store(true, SeqCst);
+            shared.flags.set_done();
         }
         shared.wake_all();
     }
@@ -1080,7 +1053,7 @@ impl<C: Resume, D: CompletionDriver<Task<C>>> Worker<C, D> {
             continuation,
             mut event,
         } = ready;
-        let cancelled = shared.cancelled.load(SeqCst);
+        let cancelled = shared.flags.cancelled();
         if cancelled && !matches!(event, Event::Cancelled(_)) {
             event = Event::Cancelled(Box::new(event));
         }
@@ -1152,7 +1125,7 @@ impl<C: Resume, D: CompletionDriver<Task<C>>> Worker<C, D> {
                 self.stats.submitted += 1;
                 match self.driver().submit(request) {
                     Ok(rid) => {
-                        if shared.cancelled.load(SeqCst)
+                        if shared.flags.cancelled()
                             && let Err(e) = self.driver().cancel(rid)
                         {
                             shared.record_error(self.index, e);
@@ -1218,11 +1191,11 @@ impl<C: Resume, D: CompletionDriver<Task<C>>> Worker<C, D> {
             self.arm_wake(shared);
             if self.wake_inflight {
                 me.state.store(PARKED_DRIVER, SeqCst);
-                shared.parked.fetch_add(1, SeqCst);
+                shared.flags.parked_add();
                 if !self.should_wake(shared) {
                     self.harvest(shared, true);
                 }
-                shared.parked.fetch_sub(1, SeqCst);
+                shared.flags.parked_sub();
                 me.state.store(RUNNING, SeqCst);
                 return;
             }
@@ -1231,20 +1204,20 @@ impl<C: Resume, D: CompletionDriver<Task<C>>> Worker<C, D> {
         // makes the wait below return at once.
         let seen = shared.parker.epoch();
         me.state.store(PARKED_CV, SeqCst);
-        shared.parked.fetch_add(1, SeqCst);
+        shared.flags.parked_add();
         if !self.should_wake(shared) {
             // The timeout is a safety net only; wake-ups are explicit. With
             // in-flight I/O and no driver wake-up, it is the poll interval.
             let timeout = Duration::from_millis(life::park_timeout_ms(io));
             shared.parker.wait(seen, timeout);
         }
-        shared.parked.fetch_sub(1, SeqCst);
+        shared.flags.parked_sub();
         me.state.store(RUNNING, SeqCst);
     }
     fn should_wake(&self, shared: &Shared<C>) -> bool {
         life::should_wake(
-            shared.done.load(SeqCst),
-            shared.cancelled.load(SeqCst),
+            shared.flags.done(),
+            shared.flags.cancelled(),
             self.cancel_seen,
             shared.has_own(self.index),
             shared.has_stealable(self.index),
@@ -1393,10 +1366,7 @@ impl<C: Resume> Pool<C> {
         let startup = StartupGate::new(n);
         let setup: Mutex<Option<(usize, io::Error)>> = Mutex::new(None);
         shared.active.store(n, SeqCst);
-        shared.started.store(true, SeqCst);
-        if shared.live.load(SeqCst) == 0 {
-            shared.done.store(true, SeqCst);
-        }
+        shared.flags.begin();
         let results: Vec<_> = std::thread::scope(|scope| {
             let mut handles = Vec::with_capacity(n);
             for i in 0..n {
@@ -1455,14 +1425,14 @@ impl<C: Resume> Pool<C> {
                         }
                         worker.wake_reader = reader;
                         let outcome = panic::catch_unwind(AssertUnwindSafe(|| {
-                            while !shared.done.load(SeqCst) && !worker.gave_up {
-                                if !worker.step(shared) && !shared.done.load(SeqCst) {
+                            while !shared.flags.done() && !worker.gave_up {
+                                if !worker.step(shared) && !shared.flags.done() {
                                     worker.park(shared, wakeup);
                                 }
                             }
                         }));
                         if let Err(payload) = outcome {
-                            shared.done.store(true, SeqCst);
+                            shared.flags.set_done();
                             shared.wake_all();
                             // Let the driver's own Drop protocol release
                             // what it still owns.
@@ -1499,8 +1469,7 @@ impl<C: Resume> Pool<C> {
         if let Some((worker, error)) = lock(&setup).take() {
             // Workers that never ran left their deques in place; nothing was
             // pushed onto them.
-            shared.started.store(false, SeqCst);
-            shared.done.store(false, SeqCst);
+            shared.flags.reset();
             return Err(RunError::Setup {
                 worker,
                 error,
@@ -1539,14 +1508,11 @@ impl<C: Resume> Pool<C> {
         }
         let shared = self.shared.clone();
         shared.active.store(n, SeqCst);
-        shared.started.store(true, SeqCst);
-        if shared.live.load(SeqCst) == 0 {
-            shared.done.store(true, SeqCst);
-        }
+        shared.flags.begin();
         let mut chooser = Rng::new(self.config.seed, 0);
         let mut order = vec![];
         let mut idle_rounds = 0usize;
-        while !shared.done.load(SeqCst) {
+        while !shared.flags.done() {
             let w = chooser.below(n);
             let before = workers[w].completed.len();
             if workers[w].step(&shared) {
@@ -1619,7 +1585,7 @@ impl<C: Resume + Send + 'static> Pool<C> {
         let supervisor = match supervisor {
             Ok(handle) => handle,
             Err(error) => {
-                shared.live.fetch_and(!OPEN, SeqCst);
+                shared.flags.clear_open();
                 let pool = Pool { config, shared };
                 return Err(RunError::Setup {
                     worker: 0,
@@ -1645,7 +1611,7 @@ impl<C: Resume + Send + 'static> Pool<C> {
                 error,
                 pool,
             }) => {
-                pool.shared.live.fetch_and(!OPEN, SeqCst);
+                pool.shared.flags.clear_open();
                 Err(RunError::Setup {
                     worker,
                     error,

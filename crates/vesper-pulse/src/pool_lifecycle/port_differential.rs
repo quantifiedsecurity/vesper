@@ -132,6 +132,7 @@ fn port_matches_the_rust_lifecycle() {
         );
     }
     notify_cases(&mut c);
+    flag_sequences(&mut c);
     println!(
         "flip-gate differential differences={} cases={}",
         c.differences, c.cases
@@ -183,6 +184,8 @@ macro_rules! rounds {
     ($life:ident) => {{
         let open = 1u64 << 63;
         let mut sum = 0u64;
+        let flags = $life::PoolFlags::new();
+        flags.set_open();
         for i in 1..=BENCH_ROUNDS {
             sum += $life::wake_action(i % 3);
             sum += $life::park_timeout_ms(i % 2 == 0);
@@ -199,6 +202,8 @@ macro_rules! rounds {
                 sum += u64::from($life::close_completes(open | (i % 3), open, true));
                 sum += $life::live_count(open | i, open);
                 sum += $life::notify_target(&BENCH_STATES);
+                sum += u64::from(flags.reserve());
+                sum += u64::from(flags.finish(1));
             }
         }
         sum
@@ -259,5 +264,180 @@ fn abba_pool_lifecycle() {
             i.upper.candidate_total() as f64 / i.upper.baseline_total() as f64,
             analysis.decision
         );
+    }
+}
+
+const FLAG_SEQUENCES: u64 = 3_000;
+const FLAG_SEQUENCE_STEPS: usize = 40;
+const FLAG_OPERATIONS: u64 = 14;
+const FLAG_MAX_FINISH: u64 = 4;
+const STRESS_THREADS: usize = 4;
+const STRESS_ROUNDS: u64 = 20_000;
+const STRESS_REPEATS: usize = 20;
+
+/// Every observable of a `PoolFlags`, so two of them can be compared whole.
+macro_rules! observe {
+    ($f:expr) => {
+        (
+            $f.live_count(),
+            $f.done(),
+            $f.cancelled(),
+            $f.started(),
+            $f.parked(),
+        )
+    };
+}
+
+/// Random operation sequences over both implementations, comparing every
+/// result and the whole observable state after each step.
+fn flag_sequences(c: &mut Counter) {
+    let mut state = 7u64;
+    for _ in 0..FLAG_SEQUENCES {
+        let rust = reference::PoolFlags::new();
+        let vesper = port::PoolFlags::new();
+        for step in 0..FLAG_SEQUENCE_STEPS {
+            let op = mix(&mut state) % FLAG_OPERATIONS;
+            let n = 1 + mix(&mut state) % FLAG_MAX_FINISH;
+            let (a, b): (u64, u64) = match op {
+                0 => (u64::from(rust.reserve()), u64::from(vesper.reserve())),
+                1 => (u64::from(rust.finish(n)), u64::from(vesper.finish(n))),
+                2 => (u64::from(rust.finish(0)), u64::from(vesper.finish(0))),
+                3 => (u64::from(rust.close_open()), u64::from(vesper.close_open())),
+                4 => {
+                    rust.set_open();
+                    vesper.set_open();
+                    (0, 0)
+                }
+                5 => {
+                    rust.clear_open();
+                    vesper.clear_open();
+                    (0, 0)
+                }
+                6 => {
+                    rust.begin();
+                    vesper.begin();
+                    (0, 0)
+                }
+                7 => {
+                    rust.reset();
+                    vesper.reset();
+                    (0, 0)
+                }
+                8 => {
+                    rust.set_done();
+                    vesper.set_done();
+                    (0, 0)
+                }
+                9 => {
+                    rust.set_cancelled();
+                    vesper.set_cancelled();
+                    (0, 0)
+                }
+                10 => {
+                    rust.parked_add();
+                    vesper.parked_add();
+                    (0, 0)
+                }
+                11 => {
+                    // Only subtract what was added, as the pool does.
+                    if rust.parked() > 0 {
+                        rust.parked_sub();
+                    }
+                    if vesper.parked() > 0 {
+                        vesper.parked_sub();
+                    }
+                    (0, 0)
+                }
+                12 => (u64::from(rust.started()), u64::from(vesper.started())),
+                _ => (rust.live_count(), vesper.live_count()),
+            };
+            c.check("flags op", format!("op {op} step {step}"), a, b);
+            c.check(
+                "flags state",
+                format!("op {op} step {step}"),
+                observe!(rust),
+                observe!(vesper),
+            );
+            // `live` never goes below zero in the pool: stop a sequence that
+            // retired more fibers than it reserved.
+            if rust.live_count() > u64::MAX / 2 {
+                break;
+            }
+        }
+    }
+}
+
+/// The Vesper reservation protocol under real threads: each thread reserves
+/// and retires fibers while the main thread holds one; exactly one finish
+/// ends the run, and the count returns to zero.
+#[test]
+fn threaded_reserve_and_finish_end_the_run_exactly_once() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
+    for _ in 0..STRESS_REPEATS {
+        let flags = Arc::new(port::PoolFlags::new());
+        let ended = Arc::new(AtomicU64::new(0));
+        assert!(flags.reserve());
+        flags.begin();
+        let workers: Vec<_> = (0..STRESS_THREADS)
+            .map(|_| {
+                let flags = flags.clone();
+                let ended = ended.clone();
+                std::thread::spawn(move || {
+                    for _ in 0..STRESS_ROUNDS {
+                        if flags.reserve() && flags.finish(1) {
+                            ended.fetch_add(1, SeqCst);
+                        }
+                    }
+                })
+            })
+            .collect();
+        if flags.finish(1) {
+            ended.fetch_add(1, SeqCst);
+        }
+        for w in workers {
+            w.join().unwrap();
+        }
+        assert_eq!(ended.load(SeqCst), 1, "the run ended once");
+        assert!(flags.done());
+        assert_eq!(flags.live_count(), 0);
+        assert!(!flags.reserve(), "a drained started pool refuses spawns");
+    }
+}
+
+/// A pool held open ends only when closed, and only once, however spawns race
+/// with the close.
+#[test]
+fn threaded_close_races_with_spawns() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
+    for _ in 0..STRESS_REPEATS {
+        let flags = Arc::new(port::PoolFlags::new());
+        let ended = Arc::new(AtomicU64::new(0));
+        flags.set_open();
+        flags.begin();
+        assert!(!flags.done(), "an open pool with no fiber keeps running");
+        let workers: Vec<_> = (0..STRESS_THREADS)
+            .map(|_| {
+                let flags = flags.clone();
+                let ended = ended.clone();
+                std::thread::spawn(move || {
+                    for _ in 0..STRESS_ROUNDS {
+                        if flags.reserve() && flags.finish(1) {
+                            ended.fetch_add(1, SeqCst);
+                        }
+                    }
+                })
+            })
+            .collect();
+        if flags.close_open() {
+            ended.fetch_add(1, SeqCst);
+        }
+        for w in workers {
+            w.join().unwrap();
+        }
+        assert_eq!(ended.load(SeqCst), 1, "the run ended once");
+        assert!(flags.done());
+        assert_eq!(flags.live_count(), 0);
     }
 }
