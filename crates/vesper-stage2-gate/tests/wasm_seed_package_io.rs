@@ -1233,16 +1233,16 @@ fn boxes_and_recursive_enums_run_like_the_evaluator() {
 #[test]
 fn stage2_resumes_straight_line_generator_and_fuses_after_exhaustion() {
     const SOURCE: &str = r#"
-pub gen fn items(first: i64) -> i64 {
-    let mut value: i64 = first;
+pub gen fn items(first: u64) -> u64 {
+    let mut value: u64 = first;
     yield value;
     value = wrapping_add(value, 2);
     yield value;
 }
 
-pub fn main() -> i64 {
+pub fn main() -> u64 {
     let mut cursor = items(20);
-    let mut total: i64 = 0;
+    let mut total: u64 = 0;
     for item in inout cursor {
         total = wrapping_add(total, item);
     }
@@ -1254,7 +1254,39 @@ pub fn main() -> i64 {
 "#;
     with_large_stack(|| {
         let component = build_std("generator-resumption", &[], SOURCE);
-        assert_eq!(answer(&component, &Ctx::default()), PROBE_OK.to_string());
+        assert_eq!(
+            run(&component, &Ctx::default()).expect("run the Stage 2 generator"),
+            PROBE_OK
+        );
+    });
+}
+
+#[test]
+fn stage2_handles_implicit_emit_with_state_and_captures() {
+    const SOURCE: &str = r#"
+fn send(first: u64) -> () eff [Emit[u64]] {
+    Emit::emit(sink first);
+    Emit::emit(12);
+}
+
+pub fn main() -> u64 {
+    let first: u64 = 10;
+    let increment: u64 = 2;
+    let final_adjustment: u64 = 8;
+    handle Emit[u64] state total = 8u64 in {
+        send(first);
+    } with {
+        return (_, total) => wrapping_add(total, final_adjustment),
+        emit(item, total, resume) => resume((), wrapping_add(total, wrapping_add(item, increment))),
+    }
+}
+"#;
+    with_large_stack(|| {
+        let component = build_std("stateful-emit", &[], SOURCE);
+        assert_eq!(
+            run(&component, &Ctx::default()).expect("run the Stage 2 Emit handler"),
+            PROBE_OK
+        );
     });
 }
 

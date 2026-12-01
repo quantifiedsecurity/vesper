@@ -12,7 +12,7 @@ use @vesper/check-data::world::{World, set_by_symbol};
 use @vesper/check-lower-input::{OptimizerTypes, optimizer_rows};
 use @vesper/optimize::{optimize_checked};
 use @vesper/place-ir::{Program};
-use @vesper/place-ir-lower::ast::{Ast as IrAst};
+use @vesper/place-ir-lower::ast::{Ast as IrAst, Cl};
 use @vesper/check-names-packages::{
     AssembledModule, Assembly, AssemblyMetadata, append_parse_diagnostics, assemble_next_bytes,
     assembly_begin_bytes, assembly_file_is, assembly_metadata, assembly_parse_errors
@@ -24,7 +24,7 @@ use @vesper/wit-component::wit::parse as parse_wit;
 use @vesper/wit-component::{wit_component_sandbox_command};
 use @vesper/wasm-backend::err::{WErr, format_werr, werr};
 use @vesper/wasm-backend::ir::{
-    CallRow, Pair, add_eff_decl, add_fn_sig, empty_facts, push_hop, set_expr_closure,
+    CallRow, Facts, Pair, add_eff_decl, add_fn_sig, empty_facts, push_hop, set_expr_closure,
     set_expr_handler
 };
 use @vesper/place-ir::codes::{Op, Pat, PoolKind};
@@ -194,6 +194,64 @@ fn nested_sym(inout c: Ctx, in prefix: Str, s0: u64, s1: u64) -> u32 {
     b.push(95);
     push_dec(inout b, s1);
     c.names.intern(in b.as_slice())
+}
+
+const HANDLER_PATTERN_FIELD_WORDS: u64 = 2;
+
+// The Wasm planner flattens clause inputs in the same order as Place IR
+// introduces the bindings in the nested functions.
+fn wasm_handler_pattern(in ast: IrAst, id: u64, inout facts: Facts, inout bindings: u64) {
+    let pat = ast.pt(id);
+    push_hop(inout facts, widen_u64(pat.kind));
+    push_hop(inout facts, pat.s0);
+    push_hop(inout facts, pat.s1);
+    if pat.kind == Pat::Bind {
+        push_hop(inout facts, pat.a);
+        bindings = inc(bindings);
+    } else if pat.kind == Pat::Literal {
+        push_hop(inout facts, pat.a);
+        push_hop(inout facts, pat.b);
+        push_hop(inout facts, pat.c);
+    } else if pat.kind == Pat::Range {
+        wasm_handler_pattern(in ast, pat.a, inout facts, inout bindings);
+        wasm_handler_pattern(in ast, pat.b, inout facts, inout bindings);
+    } else if pat.kind == Pat::Tuple {
+        push_hop(inout facts, pat.n);
+        for i in 0..pat.n {
+            wasm_handler_pattern(in ast, ast.px(add(pat.b, i)), inout facts, inout bindings);
+        }
+    } else if pat.kind == Pat::Constructor {
+        push_hop(inout facts, pat.a);
+        push_hop(inout facts, pat.c);
+        push_hop(inout facts, pat.n);
+        for i in 0..pat.n {
+            let at = add(pat.b, wrapping_mul(i, HANDLER_PATTERN_FIELD_WORDS));
+            push_hop(inout facts, ast.px(at));
+            wasm_handler_pattern(in ast, ast.px(inc(at)), inout facts, inout bindings);
+        }
+    }
+}
+
+fn wasm_handler_clause(in ast: IrAst, clause: Cl, in params: ChunkSeq[u32], inout facts: Facts) {
+    push_hop(inout facts, clause.pattern_count);
+    let mut bindings: u64 = 0;
+    for i in 0..clause.pattern_count {
+        wasm_handler_pattern(
+            in ast,
+            ast.x(add(clause.pattern_start, i)),
+            inout facts,
+            inout bindings
+        );
+    }
+    let captures = if params.len() > bindings {
+        wrapping_sub(params.len(), bindings)
+    } else {
+        0
+    };
+    push_hop(inout facts, captures);
+    for i in 0..captures {
+        push_hop(inout facts, w(u32_at(in params, i)));
+    }
 }
 
 fn write_sidecar(in out_wasm: Str, in suffix: Str, in data: Slice[u8]) eff [Ffi[StdFs]] {
@@ -1921,36 +1979,8 @@ fn stage2_compile_dir_impl(
                 let rx = low.ast.ex(rc.body);
                 let ret_fn = nested_sym(inout c2, in "$handler_clause_", rx.s0, rx.s1);
                 push_hop(inout facts, widen_u64(ret_fn));
-                push_hop(inout facts, rc.pattern_count);
-                let mut r_binds: u64 = if h.has_state { 1 } else { 0 };
-                for pi in 0..rc.pattern_count {
-                    let pid = match low.ast.xs.try_get(wrapping_add(rc.pattern_start, pi)) {
-                        Option::Some(v) => v,
-                        Option::None => 0,
-                    };
-                    let pt = low.ast.pt(pid);
-                    if pt.kind == Pat::Bind {
-                        push_hop(inout facts, 1);
-                        push_hop(inout facts, pt.s0);
-                        push_hop(inout facts, pt.s1);
-                        push_hop(inout facts, pt.a);
-                        r_binds = inc(r_binds);
-                    } else {
-                        push_hop(inout facts, 0);
-                        push_hop(inout facts, pt.s0);
-                        push_hop(inout facts, pt.s1);
-                    }
-                }
                 let r_ps = prog_fn_params(in prog, in fn_by_sym, ret_fn);
-                let r_nfree = if r_ps.len() > r_binds {
-                    wrapping_sub(r_ps.len(), r_binds)
-                } else {
-                    0
-                };
-                push_hop(inout facts, r_nfree);
-                for fi in 0..r_nfree {
-                    push_hop(inout facts, widen_u64(u32_at(in r_ps, fi)));
-                }
+                wasm_handler_clause(in low.ast, rc, in r_ps, inout facts);
                 push_hop(inout facts, h.op_count);
                 for oi in 0..h.op_count {
                     let oc = low.ast.clause(wrapping_add(h.return_clause, wrapping_add(oi, 1)));
@@ -1958,48 +1988,10 @@ fn stage2_compile_dir_impl(
                     let ox = low.ast.ex(oc.body);
                     let op_fn = nested_sym(inout c2, in "$handler_clause_", ox.s0, ox.s1);
                     push_hop(inout facts, widen_u64(op_fn));
-                    push_hop(inout facts, oc.pattern_count);
-                    let mut o_binds: u64 = if h.has_state { 1 } else { 0 };
-                    for pi in 0..oc.pattern_count {
-                        let pid = match low.ast.xs.try_get(wrapping_add(oc.pattern_start, pi)) {
-                            Option::Some(v) => v,
-                            Option::None => 0,
-                        };
-                        let pt = low.ast.pt(pid);
-                        if pt.kind == Pat::Bind {
-                            push_hop(inout facts, 1);
-                            push_hop(inout facts, pt.s0);
-                            push_hop(inout facts, pt.s1);
-                            push_hop(inout facts, pt.a);
-                            o_binds = inc(o_binds);
-                        } else {
-                            push_hop(inout facts, 0);
-                            push_hop(inout facts, pt.s0);
-                            push_hop(inout facts, pt.s1);
-                        }
-                    }
                     let o_ps = prog_fn_params(in prog, in fn_by_sym, op_fn);
-                    let o_nfree = if o_ps.len() > o_binds {
-                        wrapping_sub(o_ps.len(), o_binds)
-                    } else {
-                        0
-                    };
-                    push_hop(inout facts, o_nfree);
-                    for fi in 0..o_nfree {
-                        push_hop(inout facts, widen_u64(u32_at(in o_ps, fi)));
-                    }
+                    wasm_handler_clause(in low.ast, oc, in o_ps, inout facts);
                 }
-                let b_ps = prog_fn_params(in prog, in fn_by_sym, body_fn);
-                let b_non = if h.has_state { 1 } else { 0 };
-                let b_nfree = if b_ps.len() > b_non {
-                    wrapping_sub(b_ps.len(), b_non)
-                } else {
-                    0
-                };
-                let mut h_free = ChunkSeq::new[u32]();
-                for fi in 0..b_nfree {
-                    h_free.push(u32_at(in b_ps, fi));
-                }
+                let h_free = prog_fn_params(in prog, in fn_by_sym, body_fn);
                 set_expr_handler(inout facts, h.pool, h0, in h_free);
             },
             Option::None => {},
