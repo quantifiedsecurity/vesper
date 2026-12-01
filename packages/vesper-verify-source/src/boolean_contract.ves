@@ -1143,7 +1143,11 @@ copy struct ExecutableBody {
 // Let the ordinary parser distinguish executable helpers from annotated
 // declarations. Keep original tokens for ghost-name resolution after all
 // declarations are known, including forward references.
-fn plain_function(inout p: Parser, in source: Slice[u8]) -> Option[ExecutableBody] {
+fn plain_function(
+    inout p: Parser,
+    in source: Slice[u8],
+    require_unannotated: bool
+) -> Option[ExecutableBody] {
     let start = p.pos;
     let last = p.last_end;
     let public = take_word(inout p, in source, in "pub");
@@ -1174,7 +1178,10 @@ fn plain_function(inout p: Parser, in source: Slice[u8]) -> Option[ExecutableBod
     }
     let bytes = w32(in p.tokens.start, start);
     let valid = match String::from_utf8(in source[bytes..p.last_end]) {
-        Option::Some(text) => depth == 0 && ordinary_module(in text.as_str()),
+        Option::Some(text) =>
+            depth == 0
+                && (!require_unannotated || unannotated(in p.tokens, in source, start, p.pos))
+                && ordinary_module(in text.as_str()),
         Option::None => false,
     };
     if valid {
@@ -1191,6 +1198,22 @@ fn plain_function(inout p: Parser, in source: Slice[u8]) -> Option[ExecutableBod
     p.pos = start;
     p.last_end = last;
     Option::None
+}
+
+fn unannotated(in tokens: Tokens, in source: Slice[u8], start: u64, end: u64) -> bool {
+    for i in start..end {
+        if token_spells(in tokens, i, in source, in REQUIRES)
+            || token_spells(in tokens, i, in source, in ENSURES)
+            || token_spells(in tokens, i, in source, in "try_ensures")
+            || token_spells(in tokens, i, in source, in self::scoped_assertion::GHOST)
+            || token_spells(in tokens, i, in source, in "invariant")
+            || token_spells(in tokens, i, in source, in "decreases")
+            || self::word_contract::at_region_grade(in tokens, in source, i)
+        {
+            return false;
+        }
+    }
+    true
 }
 fn check_file(
     in source: Str,
@@ -1399,6 +1422,7 @@ fn check_executable_file(
         domain: 1
     };
     skip(inout p);
+    let has_stack = self::stack_contract::present(in p.tokens, in src);
     if self::quotient_module::detected(in p.tokens, in src) {
         if !all {
             return unlocated(INVALID);
@@ -1666,8 +1690,32 @@ fn check_executable_file(
             }
             continue;
         }
+        let attached_stack = if has_stack {
+            self::stack_contract::attached_grade(inout p, in src, inout erased)
+        } else {
+            Option::None
+        };
+        if let Option::Some((function_name, report)) = self::stack_contract::check(
+            inout p,
+            in src,
+            inout erased
+        ) {
+            if report.status != VERIFIED {
+                return report;
+            }
+            if all || same_name(in function_name.as_str(), in name) {
+                proved = true;
+            }
+            continue;
+        }
         let width = self::word_contract::signature_width(in p, in src);
         if width != 0 {
+            if has_stack {
+                if let Option::Some(body) = plain_function(inout p, in src, true) {
+                    bodies.push(body);
+                    continue;
+                }
+            }
             let (function_name, report) = self::word_contract::verify(
                 inout p,
                 in src,
@@ -1682,12 +1730,25 @@ fn check_executable_file(
             if report.status != VERIFIED {
                 return report;
             }
+            if let Option::Some(grade) = attached_stack {
+                let bytes = erased.as_slice();
+                let entry = function_name.as_str();
+                let stack = self::stack_contract::check_attached(
+                    grade,
+                    in bytes,
+                    p.last_end,
+                    in entry
+                );
+                if stack.status != VERIFIED {
+                    return stack;
+                }
+            }
             if all || same_name(in function_name.as_str(), in name) {
                 proved = true;
             }
             continue;
         }
-        match plain_function(inout p, in src) {
+        match plain_function(inout p, in src, false) {
             Option::Some(body) => {
                 bodies.push(body);
                 continue;
@@ -1706,6 +1767,14 @@ fn check_executable_file(
         erase_span(inout erased, contract.start, contract.end);
         for c in contract.loops {
             erase_span(inout erased, c.start, c.end);
+        }
+        if let Option::Some(grade) = attached_stack {
+            let bytes = erased.as_slice();
+            let entry = contract.name.as_str();
+            let stack = self::stack_contract::check_attached(grade, in bytes, p.last_end, in entry);
+            if stack.status != VERIFIED {
+                return stack;
+            }
         }
         bodies.push(ExecutableBody { start: contract.body_start, end: contract.body_end });
         contracts.push(sink contract);
@@ -2108,7 +2177,8 @@ pub fn has_contract(in bytes: Slice[u8]) -> bool {
         && find(in bytes, in "proof".as_bytes()) == Option::None
         && find(in bytes, in REQUIRES.as_bytes()) == Option::None
         && find(in bytes, in ENSURES.as_bytes()) == Option::None
-        && (find(in bytes, in self::word_effects::REGION.as_bytes()) == Option::None
+        && ((find(in bytes, in self::word_effects::REGION.as_bytes()) == Option::None
+            && find(in bytes, in self::stack_contract::STACK.as_bytes()) == Option::None)
             || find(in bytes, in "@".as_bytes()) == Option::None)
     {
         return false;
@@ -2137,6 +2207,7 @@ pub fn has_contract(in bytes: Slice[u8]) -> bool {
         if self::ghost_linear::marker(in tokens, in bytes, i)
             || self::scoped_assertion::executable_marker(in tokens, in bytes, i)
             || self::word_contract::at_region_grade(in tokens, in bytes, i)
+            || self::stack_contract::at_effect(in tokens, in bytes, i)
         {
             return true;
         }

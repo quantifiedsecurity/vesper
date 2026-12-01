@@ -1,0 +1,248 @@
+// Source Stack ceilings for the verified Unix calling conventions.
+use @vesper/check-lower-input::{lowered_from_source};
+use @vesper/coma::contract::{INVALID, REFUTED, UNKNOWN, VERIFIED};
+use @vesper/front::{Tokens};
+use @vesper/front::kinds::{
+    k_at, k_eof, k_fn, k_int, k_l_brace, k_l_bracket, k_l_paren, k_le, k_lower, k_r_brace,
+    k_r_bracket, k_r_paren, k_semi, k_whitespace
+};
+use @vesper/front::lex::{token_end, trivia_kind};
+use @vesper/front::parse::{integer_word};
+use @vesper/front::util::{w32};
+use @vesper/verified-codegen::stack::{verified_unix_stack_of_program};
+use self::boolean_contract::{
+    Parser, Report, advance, erase_span, kind, take, take_word, token_spells, unlocated
+};
+use self::word_effects::{EFFECT_ROW};
+
+pub const STACK: Str = "Stack";
+const REQUIRES: Str = "requires";
+const ENSURES: Str = "ensures";
+
+pub copy struct Attached {
+    start: u64,
+    end: u64,
+    limit: u64
+}
+
+pub fn present(in tokens: Tokens, in src: Slice[u8]) -> bool {
+    for i in 0..tokens.kind.len() {
+        if at_effect(in tokens, in src, i) {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn at_effect(in tokens: Tokens, in src: Slice[u8], i: u64) -> bool {
+    if !token_spells(in tokens, i, in src, in EFFECT_ROW) {
+        return false;
+    }
+    let open = next(in tokens, i);
+    let resource = next(in tokens, open);
+    let grade = next(in tokens, resource);
+    at(in tokens, open) == k_l_bracket()
+        && token_spells(in tokens, resource, in src, in STACK)
+        && at(in tokens, grade) == k_at()
+        && at(in tokens, next(in tokens, grade)) == k_le()
+}
+
+fn at(in tokens: Tokens, i: u64) -> u8 {
+    tokens.kind.try_get(i).unwrap_or(k_eof())
+}
+
+fn next(in tokens: Tokens, i: u64) -> u64 {
+    let mut j = wrapping_add(i, 1);
+    while trivia_kind(at(in tokens, j)) {
+        j = wrapping_add(j, 1);
+    }
+    j
+}
+
+fn grade_at(in p: Parser, in src: Slice[u8], name_pos: u64) -> Option[u64] {
+    let mut pos = next(in p.tokens, name_pos);
+    let mut parens = 0u64;
+    let mut brackets = 0u64;
+    loop {
+        let k = at(in p.tokens, pos);
+        if k == k_l_brace() || k == k_r_brace() || k == k_semi() || k == k_eof() {
+            return Option::None;
+        }
+        if k == k_l_paren() {
+            parens = wrapping_add(parens, 1);
+        } else if k == k_r_paren() && parens != 0 {
+            parens = wrapping_sub(parens, 1);
+        } else if k == k_l_bracket() {
+            brackets = wrapping_add(brackets, 1);
+        } else if k == k_r_bracket() && brackets != 0 {
+            brackets = wrapping_sub(brackets, 1);
+        } else if parens == 0
+            && brackets == 0
+            && token_spells(in p.tokens, pos, in src, in EFFECT_ROW)
+        {
+            let open = next(in p.tokens, pos);
+            let resource = next(in p.tokens, open);
+            if at(in p.tokens, open) == k_l_bracket()
+                && token_spells(in p.tokens, resource, in src, in STACK)
+            {
+                return Option::Some(pos);
+            }
+            return Option::None;
+        }
+        pos = next(in p.tokens, pos);
+    }
+}
+
+fn body_end(inout p: Parser) -> bool {
+    if !take(inout p, k_l_brace()) {
+        return false;
+    }
+    let mut depth = 1u64;
+    while kind(in p) != k_eof() {
+        let token = kind(in p);
+        advance(inout p);
+        if token == k_l_brace() {
+            depth = wrapping_add(depth, 1);
+        } else if token == k_r_brace() {
+            depth = wrapping_sub(depth, 1);
+            if depth == 0 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn ceiling(inout p: Parser, in src: Slice[u8]) -> Option[u64] {
+    if !take_word(inout p, in src, in EFFECT_ROW)
+        || !take(inout p, k_l_bracket())
+        || !take_word(inout p, in src, in STACK)
+        || !take(inout p, k_at())
+        || !take(inout p, k_le())
+        || kind(in p) != k_int()
+    {
+        return Option::None;
+    }
+    let (valid, bytes) = integer_word(
+        in src,
+        w32(in p.tokens.start, p.pos),
+        token_end(in p.tokens, p.pos)
+    );
+    advance(inout p);
+    if valid && take(inout p, k_r_bracket()) {
+        Option::Some(bytes)
+    } else {
+        Option::None
+    }
+}
+
+fn measure(in source: Slice[u8], in entry: Str) -> Option[u64] {
+    let text = match String::from_utf8(in source) {
+        Option::Some(s) => s,
+        Option::None => return Option::None,
+    };
+    let mut code = 0u64;
+    match lowered_from_source(in text.as_str(), inout code) {
+        Option::Some(l) => verified_unix_stack_of_program(sink l.ctx, sink l.program, in entry),
+        Option::None => Option::None,
+    }
+}
+
+pub fn attached_grade(
+    inout p: Parser,
+    in src: Slice[u8],
+    inout erased: ChunkSeq[u8]
+) -> Option[Attached] {
+    let mut function = p.pos;
+    if token_spells(in p.tokens, function, in src, in "pub") {
+        function = next(in p.tokens, function);
+    }
+    if at(in p.tokens, function) != k_fn() {
+        return Option::None;
+    }
+    let name_pos = next(in p.tokens, function);
+    let grade = grade_at(in p, in src, name_pos)?;
+    let saved_pos = p.pos;
+    let saved_end = p.last_end;
+    p.pos = grade;
+    let limit = ceiling(inout p, in src);
+    let after = p.pos;
+    let end = p.last_end;
+    let clause = token_spells(in p.tokens, after, in src, in REQUIRES)
+        || token_spells(in p.tokens, after, in src, in ENSURES);
+    p.pos = saved_pos;
+    p.last_end = saved_end;
+    if !clause {
+        return Option::None;
+    }
+    let bound = limit?;
+    let start = w32(in p.tokens.start, grade);
+    // Keep byte and token offsets stable for the ordinary contract parser.
+    erase_span(inout erased, start, end);
+    for token in grade..after {
+        let changed = p.tokens.kind.try_set(token, k_whitespace());
+    }
+    Option::Some(Attached { start: start, end: end, limit: bound })
+}
+
+pub fn check_attached(grade: Attached, in source: Slice[u8], end: u64, in entry: Str) -> Report {
+    let status = match measure(in source[0..end], in entry) {
+        Option::Some(bytes) => if bytes <= grade.limit {
+            VERIFIED
+        } else {
+            REFUTED
+        },
+        Option::None => UNKNOWN,
+    };
+    Report { status: status, start: grade.start, end: grade.end }
+}
+
+// The standalone grade sees earlier executable declarations in the same
+// file. The ordinary checker owns typing. The backend owns frame layout.
+pub fn check(
+    inout p: Parser,
+    in src: Slice[u8],
+    inout erased: ChunkSeq[u8]
+) -> Option[(String, Report)] {
+    let mut function = p.pos;
+    if token_spells(in p.tokens, function, in src, in "pub") {
+        function = next(in p.tokens, function);
+    }
+    if at(in p.tokens, function) != k_fn() {
+        return Option::None;
+    }
+    let name_pos = next(in p.tokens, function);
+    if at(in p.tokens, name_pos) != k_lower() {
+        return Option::None;
+    }
+    let grade = match grade_at(in p, in src, name_pos) {
+        Option::Some(v) => v,
+        Option::None => return Option::None,
+    };
+    let start = w32(in p.tokens.start, name_pos);
+    let end = token_end(in p.tokens, name_pos);
+    let name = match String::from_utf8(in src[start..end]) {
+        Option::Some(v) => v,
+        Option::None => return Option::Some((String::new(), unlocated(INVALID))),
+    };
+    p.pos = grade;
+    let start = w32(in p.tokens.start, grade);
+    let limit = match ceiling(inout p, in src) {
+        Option::Some(v) => v,
+        Option::None => return Option::Some((name, unlocated(INVALID))),
+    };
+    let end = p.last_end;
+    if !body_end(inout p) {
+        return Option::Some((name, unlocated(INVALID)));
+    }
+    erase_span(inout erased, start, end);
+    let bytes = erased.as_slice();
+    let entry = name.as_str();
+    let report = check_attached(
+        Attached { start: start, end: end, limit: limit },
+        in bytes,
+        p.last_end,
+        in entry
+    );
+    Option::Some((name, report))
+}
