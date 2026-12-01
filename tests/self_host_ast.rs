@@ -2139,3 +2139,19 @@ fn template_scopes_match_the_rust_ast_on_the_fuzzed_corpus() {
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
+
+#[test]
+fn parenthesized_pass_modes_match_the_rust_ast() {
+    let cases = [
+        "fn f() { (in z).m(); }",
+        "fn f() { (inout z).m(); (sink z).m(); }",
+        "fn f() { (in z).f; }",
+        "fn f() { (in z) }",
+        "fn f() { (in z).m(); (inout z).m(); (sink z).m(); (in z).f; (in z) }",
+    ];
+    for src in cases {
+        if let Some(d) = compare(src) {
+            panic!("{src}: {d}");
+        }
+    }
+}

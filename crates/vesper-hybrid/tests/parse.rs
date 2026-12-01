@@ -378,6 +378,7 @@ fn desugarings_and_limits_parse_the_same() {
         "const A u8 ticket1;const A=1",
         "fn f() { while.a }",
         "fn f() { (in x }",
+        "fn f() { (in z).m(); (inout z).m(); (sink z).m(); (in z).f; (in z) }",
         "fn>{handle Fail]{()=:>",
         "fn f() { handle Fail[] in { 1 } with { return v => v, zzz::raise(e, _) => 1 } }",
         "fn f() { handle Fail[] in { f( } with { return v => v, raise(e, _) =self::> -1, } }",
