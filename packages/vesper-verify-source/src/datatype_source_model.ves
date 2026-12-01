@@ -1,0 +1,198 @@
+// Concrete source witnesses for the restricted datatype proof lane. The
+// sample search never turns failure to find a model into a proof.
+use @vesper/cert::datatype::{Arena, at, head, count, child, constructor, MAX_FIELDS};
+
+pub const BOOLEAN_SORT: u64 = 0;
+pub const WORD_SORT: u64 = 1;
+pub const FIRST_NOMINAL_SORT: u64 = 2;
+pub const FALSE_HEAD: u64 = 0;
+pub const TRUE_HEAD: u64 = 1;
+pub const FIRST_CONSTRUCTOR_HEAD: u64 = 2;
+const BOOLEAN_VALUES: u64 = 2;
+const SAMPLES_PER_VARIANT: u64 = 4;
+const MAX_WITNESS_ROWS: u64 = 512;
+const MAX_GROUND_NODES: u64 = 256;
+
+pub struct Variant {
+    pub name: u32,
+    pub head: u64,
+    pub fields: ChunkSeq[u64]
+}
+
+pub struct Layout {
+    pub name: u32,
+    pub variants: ChunkSeq[Variant]
+}
+
+pub copy struct Numeral {
+    pub value: u64,
+    pub head: u64
+}
+
+pub copy struct Condition {
+    pub atom: u64,
+    pub equal: bool
+}
+
+struct Ground {
+    heads: ChunkSeq[u64],
+    offsets: ChunkSeq[u64],
+    children: ChunkSeq[u64]
+}
+
+fn empty() -> Ground {
+    let mut offsets = ChunkSeq::new[u64]();
+    offsets.push(0);
+    Ground { heads: ChunkSeq::new[u64](), offsets: offsets, children: ChunkSeq::new[u64]() }
+}
+
+fn intern(inout g: Ground, head: u64, in fields: ChunkSeq[u64]) -> Option[u64] {
+    for i in 0..g.heads.len() {
+        let first = at(in g.offsets, i);
+        let end = at(in g.offsets, wrapping_add(i, 1));
+        if at(in g.heads, i) != head || wrapping_sub(end, first) != fields.len() {
+            continue;
+        }
+        let mut same = true;
+        for j in 0..fields.len() {
+            same = same && at(in g.children, wrapping_add(first, j)) == at(in fields, j);
+        }
+        if same {
+            return Option::Some(i);
+        }
+    }
+    let node = g.heads.len();
+    if node >= MAX_GROUND_NODES || wrapping_add(g.children.len(), fields.len()) > MAX_FIELDS {
+        return Option::None;
+    }
+    g.heads.push(head);
+    g.children.extend(in fields.as_slice());
+    g.offsets.push(g.children.len());
+    Option::Some(node)
+}
+
+fn sample_count(in layouts: ChunkSeq[Layout], in numbers: ChunkSeq[Numeral], sort: u64) -> u64 {
+    if sort == BOOLEAN_SORT {
+        return BOOLEAN_VALUES;
+    }
+    if sort == WORD_SORT {
+        return numbers.len();
+    }
+    match layouts.try_get(wrapping_sub(sort, FIRST_NOMINAL_SORT)) {
+        Option::Some(layout) => wrapping_mul(layout.variants.len(), SAMPLES_PER_VARIANT),
+        Option::None => 0,
+    }
+}
+
+fn sample(
+    inout g: Ground,
+    in layouts: ChunkSeq[Layout],
+    in numbers: ChunkSeq[Numeral],
+    sort: u64,
+    seed: u64
+) -> Option[u64] {
+    let mut fields = ChunkSeq::new[u64]();
+    let head = if sort == BOOLEAN_SORT {
+        if seed == 0 { FALSE_HEAD } else { TRUE_HEAD }
+    } else if sort == WORD_SORT {
+        numbers.try_get(seed)?.head
+    } else {
+        let layout = layouts.try_get(wrapping_sub(sort, FIRST_NOMINAL_SORT))?;
+        let alternatives = layout.variants.len();
+        if alternatives == 0 {
+            return Option::None;
+        }
+        let variant = layout.variants.try_get(seed % alternatives)?;
+        let mut payload = seed / alternatives;
+        for field_sort in variant.fields {
+            // The source lane admits only payload types declared earlier.
+            if field_sort >= sort {
+                return Option::None;
+            }
+            let radix = sample_count(in layouts, in numbers, field_sort);
+            if radix == 0 {
+                return Option::None;
+            }
+            fields.push(sample(inout g, in layouts, in numbers, field_sort, payload % radix)?);
+            payload = payload / radix;
+        }
+        variant.head
+    };
+    intern(inout g, head, in fields)
+}
+
+fn evaluate(
+    in layouts: ChunkSeq[Layout],
+    in numbers: ChunkSeq[Numeral],
+    in a: Arena,
+    seed: u64
+) -> Option[ChunkSeq[u64]] {
+    let mut ground = empty();
+    let mut values = ChunkSeq::new[u64]();
+    let mut assignment = seed;
+    for i in 0..a.sorts.len() {
+        let value = if constructor(in a, i) {
+            let mut args = ChunkSeq::new[u64]();
+            for j in 0..count(in a, i) {
+                args.push(values.try_get(child(in a, i, j))?);
+            }
+            intern(inout ground, head(in a, i), in args)?
+        } else {
+            let sort = at(in a.sorts, i);
+            let radix = sample_count(in layouts, in numbers, sort);
+            if radix == 0 {
+                return Option::None;
+            }
+            let value = sample(inout ground, in layouts, in numbers, sort, assignment % radix)?;
+            assignment = assignment / radix;
+            value
+        };
+        values.push(value);
+    }
+    Option::Some(values)
+}
+
+fn holds(in a: Arena, in values: ChunkSeq[u64], fact: Condition) -> bool {
+    let x = at(in a.terms.atom_left, fact.atom);
+    let y = at(in a.terms.atom_right, fact.atom);
+    match (values.try_get(x), values.try_get(y)) {
+        (Option::Some(left), Option::Some(right)) => (left == right) == fact.equal,
+        _ => false,
+    }
+}
+
+pub fn witnessed(
+    in layouts: ChunkSeq[Layout],
+    in numbers: ChunkSeq[Numeral],
+    in a: Arena,
+    in required: ChunkSeq[Condition],
+    extra: Option[Condition],
+    budget: u64
+) -> bool {
+    let affordable = budget / wrapping_add(a.sorts.len(), 1);
+    let rounds = if affordable < MAX_WITNESS_ROWS {
+        affordable
+    } else {
+        MAX_WITNESS_ROWS
+    };
+    for row in 0..rounds {
+        match evaluate(in layouts, in numbers, in a, row) {
+            Option::Some(values) => {
+                let mut valid = true;
+                for fact in required {
+                    valid = valid && holds(in a, in values, fact);
+                }
+                if valid {
+                    match extra {
+                        Option::Some(fact) => if holds(in a, in values, fact) {
+                            return true;
+                        },
+                        Option::None => return true,
+                    }
+                }
+            },
+            Option::None => {},
+        }
+    }
+    false
+}
