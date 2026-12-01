@@ -805,9 +805,21 @@ fn eval(e: &Expression, consts: &BTreeMap<String, i128>) -> Option<i128> {
         }
         Expression::UnaryOperator(u) => {
             let v = eval(&u.node.operand.node, consts)?;
-            match u.node.operator.node {
-                UnaryOperator::Minus => eval_unary(true, v),
-                UnaryOperator::Plus => eval_unary(false, v),
+            let is_minus = matches!(u.node.operator.node, UnaryOperator::Minus);
+            let is_plus = matches!(u.node.operator.node, UnaryOperator::Plus);
+            #[cfg(feature = "vesper-port")]
+            let op_kind = crate::binding::migrate_c_eval_unary_op(is_minus, is_plus);
+            #[cfg(not(feature = "vesper-port"))]
+            let op_kind = if is_minus {
+                1u8
+            } else if is_plus {
+                2
+            } else {
+                0
+            };
+            match op_kind {
+                1 => eval_unary(true, v),
+                2 => eval_unary(false, v),
                 _ => None,
             }
         }
