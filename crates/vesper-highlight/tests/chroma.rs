@@ -723,10 +723,15 @@ fn f(sink x: S, inout y: T) -> u64 { handle E in { g(sink x, inout y) } with { r
 
 #[test]
 fn highlights_mod_according_to_its_context() {
-    let src = "fn mod[T: mod copy](mod: T) -> T { mod }";
-    let spans = highlight_tier0(src).unwrap();
-    assert_eq!(class_of(src, &spans, "mod", 0), C::FunctionIdent);
-    assert_eq!(class_of(src, &spans, "mod", 1), C::ModalSpecifier);
-    assert_ne!(class_of(src, &spans, "mod", 2), C::ModalSpecifier);
-    assert_ne!(class_of(src, &spans, "mod", 3), C::ModalSpecifier);
+    let src = "fn mod[T: mod copy, U: Ord + mod affine](mod: T) -> T { mod }";
+    for spans in [
+        highlight_tier0(src).unwrap(),
+        highlight_tier0_tokens(src).unwrap(),
+    ] {
+        assert_eq!(class_of(src, &spans, "mod", 0), C::FunctionIdent);
+        assert_eq!(class_of(src, &spans, "mod", 1), C::ModalSpecifier);
+        assert_eq!(class_of(src, &spans, "mod", 2), C::ModalSpecifier);
+        assert_ne!(class_of(src, &spans, "mod", 3), C::ModalSpecifier);
+        assert_ne!(class_of(src, &spans, "mod", 4), C::ModalSpecifier);
+    }
 }

@@ -503,7 +503,7 @@ fn classify(src: &str, toks: &[Tok], token_mode: bool) -> Vec<HighlightSpan> {
                     && after == Some(K::Lower)
                     && lookahead(2) == Some(K::Colon);
                 if word == parser::LEGACY_USAGE_MARKER
-                    && before == Some(K::Colon)
+                    && matches!(before, Some(K::Colon | K::Plus))
                     && matches!(after, Some(K::Copy | K::Affine | K::Linear))
                 {
                     C::ModalSpecifier
