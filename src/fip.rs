@@ -3051,8 +3051,52 @@ pub fn seq_drop_plan(world: &World, f: &crate::ir::FunctionIr) -> BTreeMap<Strin
             }
         }
     }
+    refused.extend(
+        plan.iter()
+            .filter(|(name, kind)| {
+                **kind == SeqDrop::Str
+                    && f.params.iter().all(|p| &p.name != *name)
+                    && static_string_local(f, name)
+            })
+            .map(|(name, _)| name.clone()),
+    );
     plan.retain(|name, _| !refused.contains(name));
     plan
+}
+
+/// Literal headers point at static bytes with capacity zero. A local bound
+/// directly to such a header needs no drop if every read borrows it and no
+/// write, closure or handler can replace or grow it. The Vesper body hook
+/// applies the same rule (`body_static_string_local`).
+fn static_string_local(f: &crate::ir::FunctionIr, name: &str) -> bool {
+    use crate::ir::Op;
+    let mut bound = false;
+    for block in &f.blocks {
+        let mut literal = None;
+        for inst in &block.instructions {
+            match &inst.op {
+                Op::Closure { .. } | Op::Handle { .. } => return false,
+                Op::Write { place, .. } if place.split('.').next() == Some(name) => return false,
+                Op::Read { root, pass, .. } if root == name && *pass != Pass::In => return false,
+                Op::Bind { pattern, value } => {
+                    let mut names = BTreeSet::new();
+                    pattern_bound_names(pattern, &mut names);
+                    if names.contains(name) {
+                        if bound
+                            || !matches!(&pattern.kind, PatternKind::Bind(n) if n == name)
+                            || literal != Some(*value)
+                        {
+                            return false;
+                        }
+                        bound = true;
+                    }
+                }
+                _ => {}
+            }
+            literal = matches!(&inst.op, Op::Constant(Literal::String(_))).then_some(inst.dest);
+        }
+    }
+    bound
 }
 
 /// Where a native graph drops an owned temporary ([`temporary_drops`]).
