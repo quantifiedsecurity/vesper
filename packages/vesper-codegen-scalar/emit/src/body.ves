@@ -65,7 +65,8 @@ use @vesper/codegen-seq-emit::seq_ops::{sub_slice};
 use @vesper/codegen-seq-emit::hoist::{bounds_guard};
 use @vesper/codegen-seq-emit::strings::{emit_str_order, str_append, str_push_char, str_sub_str};
 use @vesper/codegen-seq-emit::bytes::{
-    compare_bytes, find_bytes, find_not_in_bytes, seq_fill_elems, seq_move_overlapping
+    byte_scans_vectorized, compare_bytes, find_bytes, find_not_in_bytes, lowercase_copy,
+    seq_fill_elems, seq_move_overlapping
 };
 use @vesper/codegen-seq-emit::common::{
     ElemDesc, NO_VALUE_WORD, alloc, copy_bytes, runtime_call, seq_move, seq_set_len_if, seq_set_word,
@@ -290,6 +291,17 @@ const SEQ_STR_RESERVE: u64 = 40;
 const BYTE_STRIDE: i64 = 1;
 // `s[lo..hi]` of a `String` or `Str`: `str_sub_str`.
 const SEQ_STR_SUB_STR: u64 = 65;
+<<<<<<< HEAD
+// `swap` of two `ChunkSeq` places (#4621): the plan's place tags, and the
+// local a field place has none of.
+const SEQ_SWAP: u64 = 66;
+const SWAP_OPERANDS: u64 = 2;
+const SWAP_LOCAL: u64 = 0;
+const NO_SWAP_LOCAL: u64 = 18446744073709551615;
+// `extend_ascii_lowercase` of a byte `ChunkSeq` (#4621).
+const SEQ_EXTEND_LOWER: u64 = 67;
+=======
+>>>>>>> origin/main
 // A `String`'s `push_str` of a `Str` (#2653): `str_append` of its bytes.
 const SEQ_STR_PUSH_STR: u64 = 53;
 // A `String`'s `push_char` (#3407): `str_push_char`'s UTF-8 bytes appended,
@@ -3144,6 +3156,15 @@ impl Body {
             let at = self.value(at64(in ops, COPY_WITHIN_AT));
             return self.seq_copy_within(inout b, inout m, inout w, x, y, z, at);
         }
+<<<<<<< HEAD
+        if form == SEQ_EXTEND_LOWER {
+            return self.seq_extend_lower(inout b, inout m, inout w, x, y);
+        }
+        if form == SEQ_SWAP {
+            return self.seq_swap(inout b, inout w);
+        }
+=======
+>>>>>>> origin/main
         if form == SEQ_STR_SUB_STR {
             self.ensure_runtime(inout b, inout m);
             return str_sub_str(inout b, inout m, x, y, z);
@@ -3877,6 +3898,105 @@ impl Body {
         };
         self.reserve_then(inout b, inout m, x, next, local, in steps, t);
         ins_iconst(inout b, ty_i64(), 0)
+    }
+
+    // `seq_place_primitive` of `swap(inout a, inout b)` on two sequence
+    // handles (#4621): the places' addresses, each handle loaded, then
+    // stored into the other place, a local kept in a register restored from
+    // its place afterwards. Invalid for a local with no home.
+    fn seq_swap(inout self, inout b: Builder, inout w: Words) -> Value eff [Ffi[Cranelift]] {
+        let mut ptrs: ChunkSeq[u32] = ChunkSeq::new[u32]();
+        let mut locals: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        for _ in 0..SWAP_OPERANDS {
+            let tag = w.next();
+            let l = w.next();
+            if tag == SWAP_LOCAL {
+                let address = at32(in self.addresses, l);
+                if address == invalid() {
+                    return Value { id: invalid() };
+                }
+                ptrs.push(use_var(inout b, Var { id: address }).id);
+                locals.push(l);
+            } else {
+                ptrs.push(self.place(inout b, inout w, l).id);
+                locals.push(NO_SWAP_LOCAL);
+            }
+        }
+        let pa = Value { id: at32(in ptrs, 0) };
+        let pb = Value { id: at32(in ptrs, 1) };
+        let old = ins_load(inout b, ty_i64(), PLAIN, pa, 0);
+        let other = ins_load(inout b, ty_i64(), PLAIN, pb, 0);
+        ins_store(inout b, PLAIN, other, pa, 0);
+        ins_store(inout b, PLAIN, old, pb, 0);
+        let zero = ins_iconst(inout b, ty_i64(), 0);
+        for k in 0..SWAP_OPERANDS {
+            let l = at64(in locals, k);
+            if l != NO_SWAP_LOCAL {
+                let value = ins_load(inout b, ty_i64(), PLAIN, Value { id: at32(in ptrs, k) }, 0);
+                self.def_local(inout b, l, value);
+            }
+        }
+        zero
+    }
+
+    // `extend_ascii_lowercase` of a byte `ChunkSeq` (#4621): `seq_reserve`
+    // with the receiver written back (the grown handle joined at a block),
+    // then the source's bytes copied lowercased past the old length.
+    fn seq_extend_lower(
+        inout self,
+        inout b: Builder,
+        inout m: Module,
+        inout w: Words,
+        x: Value,
+        y: Value
+    ) -> Value eff [Ffi[Cranelift]] {
+        let local = w.next();
+        let from_seq = w.next() != 0;
+        let mut steps: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        for _ in 0..w.next() {
+            steps.push(w.next());
+        }
+        self.ensure_runtime(inout b, inout m);
+        let (h, start, _) = self.chunk_view(inout b, x);
+        let zero = ins_iconst(inout b, ty_i64(), 0);
+        let _p = self.seq_elem_addr(inout b, h, start, zero, STRIDE_BYTE);
+        let len = self.seq_word(inout b, h, HEADER_LEN);
+        let (sh, sstart, slen) = if from_seq {
+            self.chunk_view(inout b, y)
+        } else {
+            self.seq_view(inout b, y)
+        };
+        let needed = ins_iadd(inout b, len, slen);
+        let cap = self.seq_word(inout b, h, HEADER_CAP);
+        let fits = ins_icmp(inout b, cc_ule(), needed, cap);
+        let grow = create_block(inout b);
+        let done = create_block(inout b);
+        let h2 = append_block_param(inout b, done, ty_i64());
+        let hargs = vals1(h);
+        let none: ChunkSeq[u32] = ChunkSeq::new[u32]();
+        ins_brif(inout b, fits, done, in hargs.as_slice(), grow, in none.as_slice());
+        switch_to_block(inout b, grow);
+        let sv = ins_iconst(inout b, ty_i64(), BYTE_STRIDE);
+        let mut rargs: ChunkSeq[u32] = ChunkSeq::new[u32]();
+        rargs.push(h.id);
+        rargs.push(sv.id);
+        rargs.push(needed.id);
+        let grown = runtime_call(inout b, inout m, in SEQ_GROW, in rargs.as_slice());
+        if steps.len() == 0 {
+            self.write_back(inout b, local, grown);
+        } else {
+            self.write_back_field(inout b, local, in steps, grown);
+        }
+        let gargs = vals1(grown);
+        ins_jump(inout b, done, in gargs.as_slice());
+        switch_to_block(inout b, done);
+        let dst = self.seq_elem_addr(inout b, h2, zero, len, STRIDE_BYTE);
+        let src = self.seq_elem_addr(inout b, sh, sstart, zero, STRIDE_BYTE);
+        let simd = byte_scans_vectorized(in m, self.optimize);
+        lowercase_copy(inout b, dst, src, slen, simd);
+        let some = ins_icmp_imm(inout b, cc_ne(), slen, 0);
+        seq_set_len_if(inout b, h2, some, needed);
+        zero
     }
 
     // `SeqOp::BoundsGuard` (`hoisted_seq_op`): the guarded sequence's

@@ -7960,6 +7960,157 @@ fn vesper_float_stores_match() {
 /// both settings, both comparisons of a JIT-running host.
 const MIN_FLOAT_STORES_EMITTED: u64 = 12;
 
+<<<<<<< HEAD
+/// `swap` of two `ChunkSeq` places (ebpf's `interp_run`, forge's
+/// `fg_resolve`): a local with a field of a struct lent `inout`, and two
+/// locals.
+const SEQ_SWAPS: &str = "
+struct Mach {
+    words: ChunkSeq[u64],
+    bytes: ChunkSeq[u8],
+}
+
+fn exchange(inout m: Mach) -> u64 {
+    let mut w: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut bytes: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    w.push(7);
+    bytes.push(1);
+    bytes.push(2);
+    swap(inout w, inout m.words);
+    swap(inout bytes, inout m.bytes);
+    wrapping_add(w.len(), bytes.len())
+}
+
+fn pair(n: u64) -> u64 {
+    let mut a: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut b: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for i in 0..n {
+        a.push(i);
+    }
+    b.push(1);
+    swap(inout a, inout b);
+    wrapping_add(wrapping_mul(a.len(), 10), b.len())
+}
+
+fn main() -> i64 {
+    let mut m = Mach { words: ChunkSeq::new[u64](), bytes: ChunkSeq::new[u8]() };
+    m.words.push(1);
+    m.words.push(2);
+    m.words.push(3);
+    let r = exchange(inout m);
+    wrapping_i64(wrapping_add(r, wrapping_add(pair(4), m.words.len())))
+}
+";
+
+#[test]
+fn vesper_seq_swaps_match() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(SEQ_SWAPS);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        let before = EMITTED_HERE.with(std::cell::Cell::get);
+        let total = both("seq_swaps", &checked.world, true);
+        let emitted = EMITTED_HERE.with(std::cell::Cell::get) - before;
+        eprintln!(
+            "seq_swaps: {}; {emitted} functions emitted from Vesper",
+            total.summary()
+        );
+        let ran = if cross() { 0 } else { 2 };
+        assert_eq!((total.worlds, total.ran), (2, ran), "{}", total.summary());
+        let min_emitted = if cross() {
+            MIN_SEQ_SWAPS_EMITTED / 2
+        } else {
+            MIN_SEQ_SWAPS_EMITTED
+        };
+        assert!(
+            emitted >= min_emitted,
+            "only {emitted} swap functions came from Vesper (expected {min_emitted})"
+        );
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
+
+/// `SEQ_SWAPS`' functions emitted from Vesper on this test's thread,
+/// both settings, both comparisons of a JIT-running host.
+const MIN_SEQ_SWAPS_EMITTED: u64 = 3;
+
+/// `extend_ascii_lowercase` into a byte `ChunkSeq` that is lent `inout`, a
+/// local and a struct's field (response's `response_plan_header`), from a
+/// slice and a `ChunkSeq`, with and without room.
+const EXTEND_LOWERS: &str = "
+struct Head {
+    name: ChunkSeq[u8],
+}
+
+fn lower_into(inout s: ChunkSeq[u8], in src: Slice[u8]) -> u64 {
+    s.extend_ascii_lowercase(in src);
+    s.len()
+}
+
+fn lower_field(inout h: Head, in src: Slice[u8]) -> u64 {
+    h.name.extend_ascii_lowercase(in src);
+    h.name.len()
+}
+
+fn lower_local(in src: Slice[u8], n: u64) -> u64 {
+    let mut s: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    for i in 0..n {
+        s.push(65);
+    }
+    s.extend_ascii_lowercase(in src);
+    s.len()
+}
+
+fn main() -> i64 {
+    let mut src: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    src.push(72);
+    src.push(105);
+    src.push(90);
+    let mut s: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut h = Head { name: ChunkSeq::new[u8]() };
+    let a = lower_into(inout s, in src.as_slice());
+    let b = lower_field(inout h, in src.as_slice());
+    let c = lower_local(in src.as_slice(), 20);
+    wrapping_i64(wrapping_add(a, wrapping_add(b, c)))
+}
+";
+
+#[test]
+fn vesper_extend_lowers_match() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(EXTEND_LOWERS);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        let before = EMITTED_HERE.with(std::cell::Cell::get);
+        let total = both("extend_lowers", &checked.world, true);
+        let emitted = EMITTED_HERE.with(std::cell::Cell::get) - before;
+        eprintln!(
+            "extend_lowers: {}; {emitted} functions emitted from Vesper",
+            total.summary()
+        );
+        let ran = if cross() { 0 } else { 2 };
+        assert_eq!((total.worlds, total.ran), (2, ran), "{}", total.summary());
+        let min_emitted = if cross() {
+            MIN_EXTEND_LOWERS_EMITTED / 2
+        } else {
+            MIN_EXTEND_LOWERS_EMITTED
+        };
+        assert!(
+            emitted >= min_emitted,
+            "only {emitted} lowercase extend functions came from Vesper (expected {min_emitted})"
+        );
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
+
+/// `EXTEND_LOWERS`' functions emitted from Vesper on this test's thread,
+/// both settings, both comparisons of a JIT-running host.
+const MIN_EXTEND_LOWERS_EMITTED: u64 = 4;
+
+=======
+>>>>>>> origin/main
 /// `copy_from` and `try_copy_from` (#2653): resonance's `p_copy` (into a
 /// slice lent `inout`, raising `IndexOutOfBounds` when it does not fit),
 /// aegis's `sig_structure` (`try_copy_from` of a literal's bytes and of a

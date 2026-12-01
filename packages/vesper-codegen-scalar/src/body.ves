@@ -376,6 +376,18 @@ const SUB_SLICE_LABEL: Str = "SubSlice";
 // `s[lo..hi]` of a `String` or `Str` (`StrOp::SubStr`, reached through
 // `SeqOp::SubSlice`): `str_sub_str`, which also faults off a char boundary.
 const SEQ_STR_SUB_STR: u64 = 65;
+// `swap(inout a, inout b)` of two `ChunkSeq` places (#4621): the form, then
+// each place as `body_swap_place` writes it.
+const SEQ_SWAP: u64 = 66;
+const SWAP_LABEL: Str = "Swap";
+const SWAP_OPERANDS: u64 = 2;
+const SWAP_LOCAL: u64 = 0;
+const SWAP_FIELD: u64 = 1;
+// `extend_ascii_lowercase` of a `ChunkSeq[u8]` (#4621): the form, the
+// receiver's local, whether the source is a `ChunkSeq`, then the receiver
+// field's offsets (as `SEQ_EXTEND`'s).
+const SEQ_EXTEND_LOWER: u64 = 67;
+const EXTEND_LOWER_LABEL: Str = "ExtendAsciiLowercase";
 const SUB_SLICE_OPERANDS: u64 = 3;
 // `SeqOp::BoundsGuard` (#2653), after its sequence-ness flag:
 // `guard_form`'s fields, then whether an earlier guard's verdict is its
@@ -4889,6 +4901,20 @@ impl Gen {
             extra.extend(in steps.as_slice());
             return true;
         }
+        if chunk && n == SWAP_OPERANDS && self.ctx.names.spells(label, in SWAP_LABEL.as_bytes()) {
+            // `swap(inout a, inout b)` of two sequence places
+            // (`seq_place_primitive`): each a local or a field of one.
+            if kept != 0 {
+                return false;
+            }
+            extra.push(SEQ_SWAP);
+            for k in 0..SWAP_OPERANDS {
+                if !self.body_swap_place(in h, i, k, inout extra) {
+                    return false;
+                }
+            }
+            return true;
+        }
         if chunk && n == 1 && self.ctx.names.spells(label, in CLEAR_LABEL.as_bytes()) {
             let (stride, _) = self.body_elem(receiver);
             if stride == 0 {
@@ -4990,6 +5016,40 @@ impl Gen {
             }
             extra.push(SEQ_EXTEND);
             extra.push(stride);
+            extra.push(l);
+            extra.push(if from_seq { 1 } else { 0 });
+            extra.push(steps.len());
+            extra.extend(in steps.as_slice());
+            return true;
+        }
+        if chunk
+            && n == 2
+            && self.ctx.names.spells(label, in EXTEND_LOWER_LABEL.as_bytes())
+        {
+            // `extend_ascii_lowercase` (#4621): `extend` of bytes, each
+            // copied lowercased.
+            let (stride, _) = self.body_elem(receiver);
+            let source = default_type(
+                inout self.ctx.types,
+                n32(u64_at(in h.vty, u64_at(in ops, 1)))
+            );
+            let sn = self.ctx.types.node(source);
+            let from_seq = sn.kind == TyKind::Named && sn.n == 1 && sn.name == k.chunk_seq;
+            let from_slice = sn.kind == TyKind::Named && sn.n == 1 && sn.name == k.slice;
+            let (src_stride, _) = self.body_elem(source);
+            let mut steps: ChunkSeq[u64] = ChunkSeq::new[u64]();
+            let mut l = self.body_receiver_local(in h, i);
+            if l == NONE64 {
+                l = self.body_receiver_field(in h, i, inout steps);
+            }
+            if stride != STRIDE_BYTE
+                || src_stride != STRIDE_BYTE
+                || l == NONE64
+                || !(from_seq || from_slice)
+            {
+                return false;
+            }
+            extra.push(SEQ_EXTEND_LOWER);
             extra.push(l);
             extra.push(if from_seq { 1 } else { 0 });
             extra.push(steps.len());
@@ -6281,6 +6341,54 @@ impl Gen {
         false
     }
 
+    // One place of a `swap` (#4621): `SWAP_LOCAL` and its local, or
+    // `SWAP_FIELD`, its root local and the field offsets of its path.
+    fn body_swap_place(
+        inout self,
+        in h: Header,
+        i: InstRow,
+        k: u64,
+        inout extra: ChunkSeq[u64]
+    ) -> bool {
+        let at = add(add(i.a, CALL_ARGS), wrapping_mul(k, CALL_ARG_WORDS));
+        let root = self.program.op(add(at, CALL_ARG_ROOT_OFFSET));
+        let p = self.program.op(add(at, CALL_ARG_PATH_OFFSET));
+        let path = self.program.path(p);
+        if root == 0 {
+            return false;
+        }
+        let l = self.body_local(in h, wrapping_sub(root, 1));
+        if l == NONE64 {
+            return false;
+        }
+        let local_ty = self.body_local_type(in h, l);
+        if path.n == 0 {
+            if !self.body_seq_type(local_ty) {
+                return false;
+            }
+            extra.push(SWAP_LOCAL);
+            extra.push(l);
+            return true;
+        }
+        if self.body_lane(local_ty) != LANE_PRODUCT {
+            return false;
+        }
+        let mut fields: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        for s in 0..path.n {
+            fields.push(widen_u64(self.program.path_name(p, s)));
+        }
+        let mut steps: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        if self.body_field_offsets(local_ty, in fields, inout steps) == NONE32 {
+            return false;
+        }
+        extra.push(SWAP_FIELD);
+        extra.push(l);
+        extra.push(steps.len());
+        extra.extend(in steps.as_slice());
+        true
+    }
+
+
     // The local a growing sequence operation `i` writes its grown handle
     // back to (`seq_write_back`): its receiver's place, a whole local.
     // NONE64 for any other receiver.
@@ -6358,6 +6466,7 @@ impl Gen {
                     || pool.label == self.ops.seq_with_capacity
                     || self.ctx.names.spells(pool.label, in SUB_SLICE_LABEL.as_bytes())
                     || self.ctx.names.spells(pool.label, in PUSH_STR_LABEL.as_bytes())
+                    || self.ctx.names.spells(pool.label, in EXTEND_LOWER_LABEL.as_bytes())
                 {
                     uses = uses | RUNTIME_GROWS;
                 } else if pool.label == self.ops.seq_new {
