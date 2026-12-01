@@ -48,7 +48,7 @@
 // Rust's (`atomics_from_source` and its mutants).
 
 use @vesper/ast::{Ast, ListRef, TypeNode, expr_at, none, type_at};
-use @vesper/check-collect::{Collected, checked_collected, region_active};
+use @vesper/check-collect::{Collected, checked_collected, lexical_regions_only, region_active};
 use @vesper/check-core-typing::exprs::{Ck, check_exprs, ck_new};
 use @vesper/check-core-typing::handlers::{handler_row};
 use @vesper/check-core-typing::moves::{moves_end, moves_exact, moves_len, moves_names, moves_start};
@@ -63,7 +63,7 @@ use @vesper/check-loops-atomics::{check_atomics_bytes, check_atomics_split_bytes
 use @vesper/check-regions-seqs::{
     post_world_bytes, regions_seqs_isa_bytes, regions_seqs_world_bytes
 };
-use @vesper/check-world::{typing_input_words};
+use @vesper/check-world::{typing_input_words, verification_typing_input_words};
 use @vesper/ir-check::{ir_check_task};
 use @vesper/place-ir::{Program, program_new, put_names, put_program, put_types};
 use @vesper/place-ir-lower::ast::{read_ast};
@@ -255,7 +255,15 @@ struct Typed {
 // built-in `Region` effect is declined for the fip stream too: its
 // normalized signatures are not written.
 fn typed(in source: Str, inout code: u64) -> Option[Typed] {
-    let typing = typing_input_words(in source);
+    typed_for_lowering(in source, false, inout code)
+}
+
+fn typed_for_lowering(in source: Str, verification: bool, inout code: u64) -> Option[Typed] {
+    let typing = if verification {
+        verification_typing_input_words(in source)
+    } else {
+        typing_input_words(in source)
+    };
     if word_at(in typing, 0) != PRODUCED {
         code = DECLINED_WORLD;
         return Option::None;
@@ -267,7 +275,7 @@ fn typed(in source: Str, inout code: u64) -> Option[Typed] {
         code = DECLINED_COLLECT;
         return Option::None;
     }
-    if region_active(in w.c, in w.s) {
+    if region_active(in w.c, in w.s) && !(verification && lexical_regions_only(in w)) {
         code = DECLINED_REGION;
         return Option::None;
     }
@@ -537,7 +545,12 @@ fn atomics_stream(
 // The lowered program of a typed world (`lower_check_words`' lowering),
 // or None with the decline code in `code` (`lower_input_words`' codes, or
 // `DECLINED_LOWERING`).
-fn lowered_world(inout t: Typed, verification_matches: bool, inout code: u64) -> Option[L] {
+fn lowered_world(
+    inout t: Typed,
+    verification_matches: bool,
+    verification_regions: bool,
+    inout code: u64
+) -> Option[L] {
     let lowering = lower_typed(inout t);
     let first = word_at(in lowering.words, 0);
     if first != PRODUCED {
@@ -551,6 +564,7 @@ fn lowered_world(inout t: Typed, verification_matches: bool, inout code: u64) ->
     let ast = read_ast(inout reader, in bytes, in ctx);
     let mut l = l_new(sink ctx, sink ast);
     l.verification_matches = verification_matches;
+    l.verification_regions = verification_regions && lexical_regions_only(in t.w);
     lower_all(inout l);
     if l.skipped != 0 {
         code = DECLINED_LOWERING;
@@ -586,7 +600,7 @@ pub fn atomics_input_words(in source: Str) -> ChunkSeq[u64] {
             false
         );
     }
-    let mut l = match lowered_world(inout t, false, inout code) {
+    let mut l = match lowered_world(inout t, false, false, inout code) {
         Option::Some(l) => l,
         Option::None => return status(code),
     };
@@ -670,7 +684,7 @@ pub fn atomics_mutants_from_source(in source: Str) -> ChunkSeq[u64] {
         }
         return r#out;
     }
-    let mut l = match lowered_world(inout t, false, inout code) {
+    let mut l = match lowered_world(inout t, false, false, inout code) {
         Option::Some(l) => l,
         Option::None => return status(code),
     };
@@ -932,7 +946,7 @@ pub fn post_checks_from_source(in source: Str) -> CheckedFields {
     post.add_diags(in world.strings);
     let p = preludes(in t.w);
     let atomics = if p.atomic {
-        let mut l = match lowered_world(inout t, false, inout code) {
+        let mut l = match lowered_world(inout t, false, false, inout code) {
             Option::Some(l) => l,
             Option::None => return post_declined_code(code),
         };
@@ -995,19 +1009,28 @@ pub fn post_checks_packed(in source: Str) -> ChunkSeq[u64] {
 // The lowered program of `source` (`lowered_world` of its typed world), or
 // None with the decline code in `code`: @vesper/run-input's start.
 pub fn lowered_from_source(in source: Str, inout code: u64) -> Option[L] {
-    lowered_source(in source, false, inout code)
+    lowered_source(in source, false, false, inout code)
 }
 
 pub fn lowered_for_verification(in source: Str, inout code: u64) -> Option[L] {
-    lowered_source(in source, true, inout code)
+    lowered_source(in source, true, false, inout code)
 }
 
-fn lowered_source(in source: Str, verification_matches: bool, inout code: u64) -> Option[L] {
-    let mut t = match typed(in source, inout code) {
+pub fn lowered_with_region_accounting(in source: Str, inout code: u64) -> Option[L] {
+    lowered_source(in source, true, true, inout code)
+}
+
+fn lowered_source(
+    in source: Str,
+    verification_matches: bool,
+    verification_regions: bool,
+    inout code: u64
+) -> Option[L] {
+    let mut t = match typed_for_lowering(in source, verification_matches, inout code) {
         Option::Some(t) => t,
         Option::None => return Option::None,
     };
-    lowered_world(inout t, verification_matches, inout code)
+    lowered_world(inout t, verification_matches, verification_regions, inout code)
 }
 
 // ---------------------------------------------------------------- AST optimizer

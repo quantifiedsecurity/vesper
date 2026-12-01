@@ -1,0 +1,174 @@
+use @vesper/check-data::types::{TyKind, TyPass};
+use @vesper/check-data::names::{region_identity_lookup};
+use @vesper/place-ir::{InstRow, Tag};
+use @vesper/place-ir-lower::lower::{L, VERIFICATION_REGION_END, verification_region_capacity};
+use @vesper/coma::contract::{REFUTED};
+use @vesper/sundance::bitvec::{Builder};
+use @vesper/sundance::word_proof::{input_bit, opposite, predicate};
+use self::place_word::{ReturnPath, obligation};
+use self::word_contract::{Goal};
+use self::word_effects::{Bound, Grade};
+
+const BOX: Str = "Region::box";
+const GET: Str = "Region::get";
+const CALL_HEADER_WORDS: u64 = 2;
+const CALL_TRAILER_WORDS: u64 = 2;
+const NO_ARGUMENT_WORDS: u64 = CALL_HEADER_WORDS + CALL_TRAILER_WORDS;
+const ARGUMENT_WORDS: u64 = 4;
+const PAYLOAD_ARGUMENT: u64 = 1;
+const BOX_TYPE_ARGUMENTS: u32 = 2;
+const U64_TYPE: Str = "u64";
+pub const BOX_BYTES: u64 = 8;
+pub const REGION_WORD_WIDTH: u64 = BOX_BYTES * 8;
+
+pub copy struct Scope {
+    capability: u64,
+    identity: u64,
+    capacity: u64,
+    used: u64
+}
+
+pub copy enum Action {
+    RegionOpen(Scope),
+    RegionClose(u64),
+    RegionBoxValue(u64, u64),
+    RegionGetValue(u64, u64)
+}
+
+pub fn box_type(in l: L, ty: u32) -> bool {
+    let t = l.ctx.types.node(ty);
+    if t.kind != TyKind::Named || t.name != l.ctx.world.k.region_box || t.n != BOX_TYPE_ARGUMENTS {
+        return false;
+    }
+    let payload = l.ctx.types.node(l.ctx.types.arg(ty, PAYLOAD_ARGUMENT));
+    payload.kind == TyKind::Named
+        && payload.n == 0
+        && l.ctx.names.spells(payload.name, in U64_TYPE.as_bytes())
+}
+
+pub fn action(in l: L, inst: InstRow) -> Option[Action] {
+    let at = inst.a;
+    if inst.n < NO_ARGUMENT_WORDS || l.program.tag(at) != Tag::Name {
+        return Option::None;
+    }
+    let name = wrapping_u32(l.program.op(at));
+    let cap_at = wrapping_sub(wrapping_add(at, inst.n), 1);
+    let cap = l.program.op(cap_at);
+    if cap == 0
+        || l.program.tag(cap_at) != Tag::OptName
+        || l.program.op(wrapping_sub(cap_at, 1)) != 0
+    {
+        return Option::None;
+    }
+    let argc = l.program.op(wrapping_add(at, 1));
+    if argc == 0 && inst.n == NO_ARGUMENT_WORDS && inst.ty == l.ctx.types.unit {
+        if l.ctx.names.spells(name, in VERIFICATION_REGION_END.as_bytes()) {
+            return Option::Some(Action::RegionClose(cap));
+        }
+        if let Option::Some(capacity) = verification_region_capacity(in l.ctx.names, name) {
+            let id = region_identity_lookup(in l.ctx.names, widen_u64(inst.s0));
+            return Option::Some(Action::RegionOpen(Scope {
+                capability: cap,
+                identity: widen_u64(wrapping_add(id, 1)),
+                capacity: capacity,
+                used: 0
+            }));
+        }
+        return Option::None;
+    }
+    if argc != 1 || inst.n != wrapping_add(NO_ARGUMENT_WORDS, ARGUMENT_WORDS) {
+        return Option::None;
+    }
+    let arg = wrapping_add(at, CALL_HEADER_WORDS);
+    let value = wrapping_add(arg, 1);
+    if l.program.tag(value) != Tag::Value {
+        return Option::None;
+    }
+    let key = l.program.op(value);
+    let mode = l.program.op(arg);
+    if (mode == TyPass::In || mode == TyPass::Sink)
+        && l.ctx.names.spells(name, in BOX.as_bytes())
+        && box_type(in l, inst.ty)
+    {
+        Option::Some(Action::RegionBoxValue(cap, key))
+    } else if mode == TyPass::In
+        && l.ctx.names.spells(name, in GET.as_bytes())
+        && l.ctx.types.name(inst.ty) == l.ctx.world.k.u64_
+        && l.ctx.types.arity(inst.ty) == 0
+    {
+        Option::Some(Action::RegionGetValue(cap, key))
+    } else {
+        Option::None
+    }
+}
+
+pub fn grade_goals(
+    inout g: Builder,
+    inout goals: ChunkSeq[Goal],
+    grade: Grade,
+    in paths: ChunkSeq[ReturnPath],
+    width: u64,
+    falsity: u64
+) -> bool {
+    for path in paths {
+        if path.region_bytes == 0 {
+            continue;
+        }
+        let wire = match grade.bound {
+            Bound::NoRegionBound => return true,
+            Bound::ConstantRegionBound(limit) => {
+                if path.region_bytes <= limit {
+                    opposite(falsity)
+                } else {
+                    falsity
+                }
+            },
+            Bound::ScaledRegionBound(index, scale) => {
+                // k * x >= used iff x >= ceil(used / k), in natural arithmetic.
+                match scaled_wire(inout g, index, scale, path.region_bytes, width, falsity) {
+                    Option::Some(v) => v,
+                    Option::None => return false,
+                }
+            },
+        };
+        if !obligation(inout g, inout goals, path.guard, wire, grade.start, grade.end, REFUTED) {
+            return false;
+        }
+    }
+    true
+}
+
+fn scaled_wire(
+    inout g: Builder,
+    index: u64,
+    scale: u64,
+    used: u64,
+    width: u64,
+    falsity: u64
+) -> Option[u64] {
+    if scale == 0 {
+        return Option::Some(falsity);
+    }
+    let mut minimum = wrapping_add(wrapping_sub(used, 1) / scale, 1);
+    let base = wrapping_mul(index, width);
+    let mut parameter = ChunkSeq::new[u64]();
+    let mut bound = ChunkSeq::new[u64]();
+    for bit in 0..width {
+        parameter.push(input_bit(wrapping_add(base, bit)));
+        bound.push(
+            if (minimum & 1) == 1 {
+                opposite(falsity)
+            } else {
+                falsity
+            }
+        );
+        minimum = wrapping_shr_u64(minimum, 1);
+    }
+    if minimum != 0 {
+        return Option::Some(falsity);
+    }
+    match predicate(inout g, in parameter, in bound, true) {
+        Option::Some(less) => Option::Some(opposite(less)),
+        Option::None => Option::None,
+    }
+}

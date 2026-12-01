@@ -1,10 +1,150 @@
 // Only the verification copy admits these primitive failures. Each checked
 // IR operation contributes a safety obligation at its original source span.
-use self::boolean_contract::{Parser, take_word};
+use self::boolean_contract::{Parser, advance, erase_span, kind, take, take_word};
 use self::record_layout::{append, name};
-use @vesper/front::kinds::{k_upper, k_lower};
+use @vesper/front::kinds::{
+    k_at, k_comma, k_int, k_l_bracket, k_le, k_lower, k_r_bracket, k_star, k_upper
+};
+use @vesper/front::lex::{token_end, token_sym};
+use @vesper/front::parse::integer_word;
+use @vesper/front::util::w32;
 
 const PRIMITIVE_ROW: Str = " eff [Fail[ArithOverflow],Fail[RuntimeError]] ";
+pub const REGION: Str = "Region";
+pub const EFFECT_ROW: Str = "eff";
+const FAIL_EFFECT: Str = "Fail";
+const OVERFLOW_TYPE: Str = "ArithOverflow";
+
+pub copy enum Bound {
+    NoRegionBound,
+    ConstantRegionBound(u64),
+    ScaledRegionBound(u64, u64)
+}
+
+pub copy struct Grade {
+    bound: Bound,
+    start: u64,
+    end: u64
+}
+
+pub fn no_grade() -> Grade {
+    Grade { bound: Bound::NoRegionBound, start: 0, end: 0 }
+}
+
+fn unsigned_parameter(inout p: Parser, signed: bool) -> Option[u64] {
+    if signed || kind(in p) != k_lower() {
+        return Option::None;
+    }
+    let symbol = token_sym(in p.tokens, p.pos);
+    for i in 0..p.params.len() {
+        if p.params.try_get(i) == Option::Some(symbol)
+            && p.sequence_params.try_get(i) == Option::Some(false)
+        {
+            advance(inout p);
+            return Option::Some(i);
+        }
+    }
+    Option::None
+}
+
+fn natural_literal(inout p: Parser, in src: Slice[u8]) -> Option[u64] {
+    if kind(in p) != k_int() {
+        return Option::None;
+    }
+    let (ok, value) = integer_word(
+        in src,
+        w32(in p.tokens.start, p.pos),
+        token_end(in p.tokens, p.pos)
+    );
+    if ok {
+        advance(inout p);
+        return Option::Some(value);
+    }
+    Option::None
+}
+
+// Unsigned parameters and literal scales denote nonnegative mathematical
+// bounds. The grade expression is erased and never uses wrapping arithmetic.
+fn region_bound(inout p: Parser, in src: Slice[u8], signed: bool) -> Option[Bound] {
+    if !take(inout p, k_at()) || !take(inout p, k_le()) {
+        return Option::None;
+    }
+    if kind(in p) == k_int() {
+        let literal = match natural_literal(inout p, in src) {
+            Option::Some(v) => v,
+            Option::None => return Option::None,
+        };
+        if !take(inout p, k_star()) {
+            return Option::Some(Bound::ConstantRegionBound(literal));
+        }
+        return match unsigned_parameter(inout p, signed) {
+            Option::Some(index) => Option::Some(Bound::ScaledRegionBound(index, literal)),
+            Option::None => Option::None,
+        };
+    }
+    let index = match unsigned_parameter(inout p, signed) {
+        Option::Some(v) => v,
+        Option::None => return Option::None,
+    };
+    if !take(inout p, k_star()) {
+        return Option::Some(Bound::ScaledRegionBound(index, 1));
+    }
+    match natural_literal(inout p, in src) {
+        Option::Some(scale) => Option::Some(Bound::ScaledRegionBound(index, scale)),
+        Option::None => Option::None,
+    }
+}
+
+pub fn admitted_row(
+    inout p: Parser,
+    in src: Slice[u8],
+    signed: bool,
+    inout erased: ChunkSeq[u8]
+) -> Option[Grade] {
+    let start = w32(in p.tokens.start, p.pos);
+    if !take_word(inout p, in src, in EFFECT_ROW) {
+        return Option::Some(no_grade());
+    }
+    if !take(inout p, k_l_bracket()) {
+        return Option::None;
+    }
+    if take_word(inout p, in src, in REGION) {
+        let bound = match region_bound(inout p, in src, signed) {
+            Option::Some(v) => v,
+            Option::None => return Option::None,
+        };
+        if !take(inout p, k_r_bracket()) {
+            return Option::None;
+        }
+        erase_span(inout erased, start, p.last_end);
+        return Option::Some(Grade { bound: bound, start: start, end: p.last_end });
+    }
+    let mut overflow = false;
+    let mut bounds = false;
+    while kind(in p) != k_r_bracket() {
+        if !take_word(inout p, in src, in FAIL_EFFECT) || !take(inout p, k_l_bracket()) {
+            return Option::None;
+        }
+        if !overflow && take_word(inout p, in src, in OVERFLOW_TYPE) {
+            overflow = true;
+        } else if !bounds && take_word(inout p, in src, in self::slice_word::BOUNDS_TYPE) {
+            bounds = true;
+        } else {
+            return Option::None;
+        }
+        if !take(inout p, k_r_bracket()) {
+            return Option::None;
+        }
+        if !take(inout p, k_comma()) {
+            break;
+        }
+    }
+    if take(inout p, k_r_bracket()) {
+        Option::Some(no_grade())
+    } else {
+        Option::None
+    }
+}
 
 // Retain the original declaration so normal source checking resolves the
 // operation before the verification lowering specializes its local handler.

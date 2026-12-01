@@ -29,6 +29,7 @@ use @vesper/check-collect::{
     name_is, name_text, norm_of, region_active, shift_of, sorted_keys, source_name, word32
 };
 use @vesper/check-data::util::{put_text_words};
+use @vesper/check-data::names::{REGION_DEREF_WORD};
 use @vesper-std/arena::{idx_from_raw};
 use @vesper-std/collections::flat_table::{FlatTable, flat_table_new};
 use @vesper-std/intern::{Interner, interner_new, symbol_from_id};
@@ -220,14 +221,16 @@ copy struct TypeRow {
 }
 
 struct Enc {
+    verification: bool,
     names: Interner,
     type_heads: FlatTable[u64, u64],
     type_rows: ChunkSeq[TypeRow],
     type_words: ChunkSeq[u64]
 }
 
-fn enc_new() -> Enc {
+fn enc_new(verification: bool) -> Enc {
     Enc {
+        verification: verification,
         names: interner_new(),
         type_heads: flat_table_new[u64, u64](),
         type_rows: ChunkSeq::new[TypeRow](),
@@ -1049,13 +1052,15 @@ fn has_name_prefix(in name: Slice[u8], in prefix: Str) -> bool {
     true
 }
 
-fn unary_code(in a: Ast, op: u32) -> u64 {
+fn unary_code(in a: Ast, op: u32, verification: bool) -> u64 {
     if name_is(in a, op, "!") {
         OP_NOT
     } else if name_is(in a, op, "-") {
         OP_NEGATE
     } else if name_is(in a, op, "~") {
         OP_COMPLEMENT
+    } else if verification && name_is(in a, op, "*") {
+        widen_u64(REGION_DEREF_WORD)
     } else {
         let name = name_text(in a, op);
         let bytes = name.as_bytes();
@@ -1277,9 +1282,9 @@ fn expr(inout e: Enc, in a: Ast, x: u32, shift: u32, fip: bool, inout r#out: Chu
         head(E_FIELD, s, t, inout r#out);
         r#out.push(ast_name(inout e, in a, n.b));
         expr(inout e, in a, n.a, shift, fip, inout r#out);
-    } else if n.kind == X_UNARY && unary_code(in a, n.a) != OP_NONE {
+    } else if n.kind == X_UNARY && unary_code(in a, n.a, e.verification) != OP_NONE {
         head(E_UNARY, s, t, inout r#out);
-        let op = unary_code(in a, n.a);
+        let op = unary_code(in a, n.a, e.verification);
         r#out.push(op);
         if op == OP_CONVERT {
             r#out.push(ast_name(inout e, in a, n.a));
@@ -1604,9 +1609,18 @@ pub fn typing_input_words(in source: Str) -> ChunkSeq[u64] {
     typing_input_words_of(in source, in probe)
 }
 
+pub fn verification_typing_input_words(in source: Str) -> ChunkSeq[u64] {
+    let probe = lower_source(in source).ast;
+    typing_words_of(in source, in probe, true)
+}
+
 // `typing_input_words` of the module `module` the caller lowered (a
 // package graph's merged module), `source` being the text its spans index.
 pub fn typing_input_words_of(in source: Str, in module: Ast) -> ChunkSeq[u64] {
+    typing_words_of(in source, in module, false)
+}
+
+fn typing_words_of(in source: Str, in module: Ast, verification: bool) -> ChunkSeq[u64] {
     let mut r#out = ChunkSeq::new[u64]();
     if declined(in source, in module) {
         r#out.push(0);
@@ -1614,7 +1628,7 @@ pub fn typing_input_words_of(in source: Str, in module: Ast) -> ChunkSeq[u64] {
     }
     r#out.push(1);
     let w = checked_collected_of(in module);
-    let mut e = enc_new();
+    let mut e = enc_new(verification);
     let mut world = ChunkSeq::new[u64]();
     world_section(inout e, in w, inout world);
     let mut tail = ChunkSeq::new[u64]();

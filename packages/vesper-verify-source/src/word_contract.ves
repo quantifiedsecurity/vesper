@@ -4,14 +4,14 @@ use self::boolean_contract::{
 };
 use @vesper/front::lex::{token_sym, token_end, trivia_kind};
 use @vesper/check-data::names::Names;
-use @vesper/check-lower-input::lowered_for_verification;
+use @vesper/check-lower-input::lowered_with_region_accounting;
 use @vesper/place-ir::dump_program;
 use @vesper/coma::receipt_stream::{Receipts, bind_program, seeded_trial, resolve_word};
 use @vesper/front::util::{w32, integer_suffix_start};
 use @vesper/front::kinds::{
     k_eof, k_colon, k_lower, k_l_brace, k_r_brace, k_l_paren, k_r_paren, k_eq_eq, k_ne, k_lt, k_le,
     k_gt, k_ge, k_int, k_suffixed_int, k_amp, k_pipe, k_caret, k_wrap_add, k_and, k_comma, k_dot,
-    k_l_bracket, k_r_bracket, k_or, k_minus, k_arrow
+    k_l_bracket, k_r_bracket, k_or, k_minus, k_arrow, k_at
 };
 use @vesper/front::parse::{precedence, integer_word};
 use @vesper/sundance::bitvec::{Builder, new};
@@ -46,9 +46,7 @@ pub const WRAPPING_SUB: Str = "wrapping_sub";
 const PRE: Str = "requires";
 const POST: Str = "ensures";
 pub const RESULT_NAME: Str = "result";
-const EFFECT_ROW: Str = "eff";
-const FAIL_EFFECT: Str = "Fail";
-const OVERFLOW_TYPE: Str = "ArithOverflow";
+use self::word_effects::{EFFECT_ROW, admitted_row};
 
 pub fn type_width(in names: Names, symbol: u32) -> u64 {
     if names.spells(symbol, in BYTE_TYPE.as_bytes()) {
@@ -93,6 +91,31 @@ fn following(in tokens: @vesper/front::Tokens, index: u64) -> u64 {
         next = wrapping_add(next, 1);
     }
     next
+}
+pub fn at_region_grade(in tokens: @vesper/front::Tokens, in src: Slice[u8], index: u64) -> bool {
+    if tokens.kind.try_get(index) != Option::Some(k_at())
+        || tokens.kind.try_get(following(in tokens, index)) != Option::Some(k_le())
+    {
+        return false;
+    }
+    let region = preceding(in tokens, index);
+    if !self::boolean_contract::token_spells(
+        in tokens,
+        region,
+        in src,
+        in self::word_effects::REGION
+    ) {
+        return false;
+    }
+    let bracket = preceding(in tokens, region);
+    bracket < region
+        && tokens.kind.try_get(bracket) == Option::Some(k_l_bracket())
+        && self::boolean_contract::token_spells(
+            in tokens,
+            preceding(in tokens, bracket),
+            in src,
+            in EFFECT_ROW
+        )
 }
 fn return_word(in tokens: @vesper/front::Tokens, in src: Slice[u8], arrow: u64) -> WordType {
     let missing = WordType { width: 0, signed: false };
@@ -205,7 +228,8 @@ fn signature_word(in p: Parser, in src: Slice[u8]) -> WordType {
             }
             if zero_arg_result.width != 0
                 && (self::boolean_contract::token_spells(in p.tokens, i, in src, in PRE)
-                    || self::boolean_contract::token_spells(in p.tokens, i, in src, in POST))
+                    || self::boolean_contract::token_spells(in p.tokens, i, in src, in POST)
+                    || at_region_grade(in p.tokens, in src, i))
             {
                 has_contract = true;
             }
@@ -839,45 +863,23 @@ pub fn verify(
     let mut end_byte = p.last_end;
     let mut goals = ChunkSeq::new[Goal]();
     let mut scoped = 0u64;
+    let mut region_grade = self::word_effects::no_grade();
     let mut outcomes = ChunkSeq::new[self::place_word::ReturnPath]();
     if proof {
         outcomes.push(
-            self::place_word::ReturnPath { guard: opposite(falsity), value: ChunkSeq::new[u64]() }
+            self::place_word::ReturnPath {
+                guard: opposite(falsity),
+                value: ChunkSeq::new[u64](),
+                region_bytes: 0
+            }
         );
     }
     if !proof {
         let type_end = p.last_end;
-        let mut overflow_effect = false;
-        let mut bounds_effect = false;
-        let effect_row = take_word(inout p, in src, in EFFECT_ROW);
-        if effect_row {
-            if !take(inout p, k_l_bracket()) {
-                return (name, invalid);
-            }
-            while kind(in p) != k_r_bracket() {
-                if !take_word(inout p, in src, in FAIL_EFFECT) || !take(inout p, k_l_bracket()) {
-                    return (name, invalid);
-                }
-                if !overflow_effect && take_word(inout p, in src, in OVERFLOW_TYPE) {
-                    overflow_effect = true;
-                } else if !bounds_effect
-                    && take_word(inout p, in src, in self::slice_word::BOUNDS_TYPE)
-                {
-                    bounds_effect = true;
-                } else {
-                    return (name, invalid);
-                }
-                if !take(inout p, k_r_bracket()) {
-                    return (name, invalid);
-                }
-                if !take(inout p, k_comma()) {
-                    break;
-                }
-            }
-            if !take(inout p, k_r_bracket()) {
-                return (name, invalid);
-            }
-        }
+        region_grade = match admitted_row(inout p, in src, signed, inout erased) {
+            Option::Some(v) => v,
+            Option::None => return (name, invalid),
+        };
         let clauses_at = p.pos;
         let signature_end = p.last_end;
         let clause_byte = w32(in p.tokens.start, p.pos);
@@ -1025,7 +1027,7 @@ pub fn verify(
             Option::None => return (name, invalid),
         };
         let mut code: u64 = 0;
-        let lowered = match lowered_for_verification(in source.as_str(), inout code) {
+        let lowered = match lowered_with_region_accounting(in source.as_str(), inout code) {
             Option::Some(v) => v,
             Option::None => return (name, invalid),
         };
@@ -1055,6 +1057,16 @@ pub fn verify(
             Option::Some(v) => v,
             Option::None => return (name, invalid),
         };
+        if !self::word_region::grade_goals(
+            inout w.g,
+            inout goals,
+            region_grade,
+            in outcomes,
+            width,
+            falsity
+        ) {
+            return (name, invalid);
+        }
         p.pos = clauses_at;
         p.last_end = signature_end;
     }
@@ -1177,7 +1189,10 @@ pub fn verify(
             return (name, invalid);
         }
     }
-    if goals.len() == safety_count && scoped == 0 {
+    if goals.len() == safety_count
+        && scoped == 0
+        && region_grade.bound == self::word_effects::Bound::NoRegionBound
+    {
         return (name, invalid);
     }
     if !proof {

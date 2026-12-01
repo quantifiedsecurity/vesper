@@ -11,6 +11,7 @@ use @vesper/sundance::word_proof::{
     unsigned_division_on_nonzero
 };
 use self::{PARAMETER_WORDS, PARAM_PASS_OFFSET, PARAM_PROJECTIONS_OFFSET, PARAM_TYPE_OFFSET};
+use self::word_region::{Action, Scope, BOX_BYTES, REGION_WORD_WIDTH};
 use self::word_contract::{
     type_width, Goal, MAX_SOURCE_GATES, WRAPPING_ADD, WRAPPING_SUB, WRAPPING_MUL,
     WRAPPING_SHIFT_LEFT, WRAPPING_SHIFT_RIGHT, SATURATING_ADD, SATURATING_SUB, SIGNED_TYPE
@@ -52,6 +53,8 @@ const NO_TARGET: u64 = 2;
 const JUMP_PREFIX: u64 = 2;
 const DIAMOND_PREDECESSORS: u64 = 2;
 struct State {
+    region: Option[Scope],
+    region_bytes: u64,
     result_width: u64,
     bound_index: u64,
     first_head: u64,
@@ -156,7 +159,8 @@ fn ssa(
 }
 pub struct ReturnPath {
     pub guard: u64,
-    pub value: ChunkSeq[u64]
+    pub value: ChunkSeq[u64],
+    pub region_bytes: u64
 }
 pub fn return_paths(
     in l: L,
@@ -219,6 +223,8 @@ pub fn return_paths(
     let mut writable = ChunkSeq::new[bool]();
     writable.resize(arity, false);
     let mut state = State {
+        region: Option::None,
+        region_bytes: 0,
         result_width: if optional {
             wrapping_add(width, 1)
         } else {
@@ -419,11 +425,106 @@ fn return_value(inout state: State, enabled: u64, key: u64) -> Option[bool] {
 }
 
 fn record_return(inout state: State, enabled: u64, sink value: ChunkSeq[u64]) -> Option[bool] {
-    if value.len() != state.result_width {
+    if value.len() != state.result_width || state.region != Option::None {
         return Option::None;
     }
-    state.outcomes.push(ReturnPath { guard: enabled, value: value });
+    state
+        .outcomes
+        .push(ReturnPath { guard: enabled, value: value, region_bytes: state.region_bytes });
     Option::Some(true)
+}
+
+fn region_call(
+    in l: L,
+    inout state: State,
+    inout g: Builder,
+    inout safety: ChunkSeq[Goal],
+    inst: InstRow,
+    enabled: u64
+) -> Option[bool] {
+    if state.width != REGION_WORD_WIDTH
+        || state.result_width != state.width
+        || state.signed
+        || state.spec.invariants.len() != 0
+    {
+        return Option::None;
+    }
+    let action = match self::word_region::action(in l, inst) {
+        Option::Some(v) => v,
+        Option::None => return Option::None,
+    };
+    let mut bits = ChunkSeq::new[u64]();
+    match action {
+        Action::RegionOpen(scope) => {
+            if state.region != Option::None {
+                return Option::None;
+            }
+            state.region = Option::Some(scope);
+        },
+        Action::RegionClose(cap) => {
+            if region_scope(in state, cap) == Option::None {
+                return Option::None;
+            }
+            state.region = Option::None;
+        },
+        Action::RegionBoxValue(cap, key) => {
+            let mut scope = match region_scope(in state, cap) {
+                Option::Some(s) => s,
+                Option::None => return Option::None,
+            };
+            bits = match ssa(in state.keys, in state.words, key) {
+                Option::Some(v) => v,
+                Option::None => return Option::None,
+            };
+            if bits.len() != state.width {
+                return Option::None;
+            }
+            // The instruction and visit limits bound the sum for the whole path.
+            scope.used = wrapping_add(scope.used, BOX_BYTES);
+            state.region_bytes = wrapping_add(state.region_bytes, BOX_BYTES);
+            if scope.used > scope.capacity
+                && !obligation(
+                    inout g,
+                    inout safety,
+                    enabled,
+                    state.falsity,
+                    source_position(in state, widen_u64(inst.s0)),
+                    source_position(in state, widen_u64(inst.s1)),
+                    REFUTED
+                )
+            {
+                return Option::None;
+            }
+            state.region = Option::Some(scope);
+            // Box payloads carry an extra bit to keep them out of word operations.
+            bits.push(opposite(state.falsity));
+        },
+        Action::RegionGetValue(cap, key) => {
+            if region_scope(in state, cap) == Option::None {
+                return Option::None;
+            }
+            bits = match ssa(in state.keys, in state.words, key) {
+                Option::Some(v) => v,
+                Option::None => return Option::None,
+            };
+            if bits.len() != wrapping_add(state.width, 1) {
+                return Option::None;
+            }
+            bits.truncate(state.width);
+        },
+    }
+    state.keys.push(widen_u64(inst.dest));
+    state.words.push(sink bits);
+    Option::Some(true)
+}
+
+fn region_scope(in state: State, capability: u64) -> Option[Scope] {
+    if let Option::Some(scope) = state.region {
+        if scope.capability == capability || scope.identity == capability {
+            return Option::Some(scope);
+        }
+    }
+    Option::None
 }
 
 // A straight-line arm may observe immutable words and construct checked
@@ -545,6 +646,14 @@ fn path(
     let mut at_header = false;
     for i in block.i0..wrapping_add(block.i0, block.ic) {
         let inst = l.program.inst(i);
+        if inst.op == Op::Call {
+            if region_call(in l, inout state, inout g, inout safety, inst, enabled)
+                != Option::Some(true)
+            {
+                return Option::None;
+            }
+            continue;
+        }
         if inst.op == Op::Exit {
             let owner = wrapping_add(inst.a, 1);
             if block.term != Term::Unreachable
@@ -779,6 +888,17 @@ fn path(
                 Option::Some(v) => v,
                 Option::None => return Option::None,
             };
+            if bits.len() == wrapping_add(state.width, 1) && state.result_width == state.width {
+                if state.region == Option::None
+                    || mode != TyPass::In
+                    || !self::word_region::box_type(in l, inst.ty)
+                {
+                    return Option::None;
+                }
+                state.keys.push(widen_u64(inst.dest));
+                state.words.push(sink bits);
+                continue;
+            }
             if state.result_width != state.width && bits.len() == state.result_width {
                 if !self::word_option::typed_option(in l, inst.ty, state.width) {
                     return Option::None;
@@ -1101,6 +1221,7 @@ fn path(
     if state.spec.invariants.len() == 0
         && state.slice_roots.len() == 0
         && state.result_width == state.width
+        && state.region == Option::None
     {
         if let Option::Some((join, parameter)) = diamond_join(in l, f, id, yes, no) {
             let a = match diamond_value(
@@ -1155,6 +1276,8 @@ fn path(
     let registers = state.keys.len();
     let locals = state.roots.len();
     let reads = state.read_values.len();
+    let region = state.region;
+    let region_bytes = state.region_bytes;
     if path(in l, inout state, inout g, inout memory, inout safety, yes, yes_path, stop)
         != Option::Some(true)
     {
@@ -1167,6 +1290,8 @@ fn path(
     state.roots.truncate(locals);
     state.writable.truncate(locals);
     state.slots.truncate(locals);
+    state.region = region;
+    state.region_bytes = region_bytes;
     path(in l, inout state, inout g, inout memory, inout safety, no, no_path, stop)
 }
 fn comparison_wire(
@@ -1222,7 +1347,7 @@ fn nonzero_divisor(
     )
 }
 
-fn obligation(
+pub fn obligation(
     inout g: Builder,
     inout goals: ChunkSeq[Goal],
     on_path: u64,

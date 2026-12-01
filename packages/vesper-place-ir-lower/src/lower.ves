@@ -19,7 +19,7 @@ use @vesper/check-data::util::{
     add, inc, n32, push_decimal, stage2_heap_mark, stage2_heap_reset, stage2_heap_swap, u32_at,
     u64_at, u8_at, w
 };
-use @vesper/check-data::names::{Names};
+use @vesper/check-data::names::{Names, REGION_DEFAULT_CAPACITY};
 use @vesper/check-regions-seqs::regions::{box_label};
 use @vesper/check-data::types::{
     Types, Vars, default_type, substitute, vars_new, TyKind, TyPass, RESULT_NAME, RESULT_ARITY,
@@ -162,6 +162,13 @@ copy struct ActiveResume {
 }
 
 const VERIFICATION_STATE_PREFIX: Str = "$proof_handler_state";
+const REGION_RETURN: Str = "$region";
+const REGION_CAPACITY_PREFIX: Str = "$region:";
+const ASCII_PLUS: u8 = 43;
+const ASCII_ZERO: u8 = 48;
+const ASCII_NINE: u8 = 57;
+const DECIMAL_RADIX: u64 = 10;
+pub const VERIFICATION_REGION_END: Str = "$proof_region_end";
 const SCALAR_STATE_PAIR: u64 = 2;
 const INTEGER_SUFFIX_PREFIX: Str = "widen_";
 const MAX_SCALAR_CLAUSE_DEPTH: u64 = 32;
@@ -170,11 +177,42 @@ pub fn verification_handler_state(in names: Names, symbol: u32) -> bool {
     names.has_prefix(symbol, in VERIFICATION_STATE_PREFIX.as_bytes())
 }
 
+pub fn verification_region_capacity(in names: Names, symbol: u32) -> Option[u64] {
+    if names.spells(symbol, in REGION_RETURN.as_bytes()) {
+        return Option::Some(REGION_DEFAULT_CAPACITY);
+    }
+    if !names.has_prefix(symbol, in REGION_CAPACITY_PREFIX.as_bytes()) {
+        return Option::None;
+    }
+    let end = names.size(symbol);
+    let mut i = REGION_CAPACITY_PREFIX.as_bytes().len();
+    if i < end && names.byte(symbol, i) == ASCII_PLUS {
+        i = inc(i);
+    }
+    if i == end {
+        return Option::None;
+    }
+    let mut capacity = 0u64;
+    for at in i..end {
+        let byte = names.byte(symbol, at);
+        if byte < ASCII_ZERO || byte > ASCII_NINE {
+            return Option::None;
+        }
+        let digit = widen_u64(wrapping_sub(byte, ASCII_ZERO));
+        if capacity > wrapping_sub(NONE64, digit) / DECIMAL_RADIX {
+            return Option::None;
+        }
+        capacity = wrapping_add(wrapping_mul(capacity, DECIMAL_RADIX), digit);
+    }
+    Option::Some(capacity)
+}
+
 pub struct L {
     ctx: Ctx,
     ast: Ast,
     program: Program,
     verification_matches: bool,
+    verification_regions: bool,
     expand_effect_tries: bool,
     scalar_resume: Option[ActiveResume],
     // Symbols the rules compare against.
@@ -267,6 +305,7 @@ pub fn l_new(sink ctx: Ctx, sink ast: Ast) -> L {
     let empty_path = program.add_path(in empty);
     L {
         verification_matches: false,
+        verification_regions: false,
         expand_effect_tries: false,
         scalar_resume: Option::None,
         and_sym: intern(inout ctx, "&&"),
@@ -1036,6 +1075,11 @@ pub fn expr(inout l: L, id: u64) -> u32 {
         return closure(inout l, ex);
     }
     if kind == X_HANDLE {
+        if l.verification_regions {
+            if let Option::Some(marker) = region_begin(in l, ex) {
+                return lower_verification_region(inout l, ex, marker);
+            }
+        }
         if l.verification_matches {
             if let Option::Some(plan) = scalar_resume(in l, ex) {
                 return lower_scalar_handler(inout l, ex, plan);
@@ -3540,6 +3584,57 @@ fn lower_scalar_handler(inout l: L, at: Ex, plan: ScalarHandler) -> u32 {
     }
 }
 
+fn region_begin(in l: L, ex: Ex) -> Option[u32] {
+    let h = l.ast.handler(ex.a);
+    if h.label == 0
+        || h.has_state
+        || h.op_count != 0
+        || h.arg_ty_count != 0
+        || h.move_count != 0
+        || !l.ctx.names.spells(h.eff_name, in "Region".as_bytes())
+    {
+        return Option::None;
+    }
+    let ret = l.ast.clause(h.return_clause);
+    if ret.pattern_count != 1 {
+        return Option::None;
+    }
+    let binder = l.ast.pt(l.ast.x(ret.pattern_start));
+    let returned = l.ast.ex(ret.body);
+    if binder.kind != Pat::Bind || returned.kind != X_NAME || binder.a != returned.a {
+        return Option::None;
+    }
+    let marker = n32(binder.a);
+    match verification_region_capacity(in l.ctx.names, marker) {
+        Option::Some(_) => Option::Some(marker),
+        Option::None => Option::None,
+    }
+}
+
+// These verification-only calls carry the lexical boundary and capability
+// through Place IR. Calls to Region operations keep their ordinary operands.
+fn region_boundary(inout l: L, marker: u32, label: u32, start: u64, end: u64) {
+    let at = l.operands.len();
+    put(inout l, w(marker), Tag::Name);
+    put(inout l, 0, Tag::Raw);
+    put(inout l, 0, Tag::Raw);
+    put(inout l, w(label), Tag::OptName);
+    let _boundary = emit_at(inout l, Op::Call, at, start, end, l.ctx.types.unit);
+}
+
+fn lower_verification_region(inout l: L, ex: Ex, marker: u32) -> u32 {
+    let h = l.ast.handler(ex.a);
+    let label = wrapping_sub(h.label, 1);
+    let saved = u32_at(in l.cap_effects, w(label));
+    set_by_symbol(inout l.cap_effects, label, wrapping_add(h.eff_name, 1));
+    region_boundary(inout l, marker, h.label, ex.s0, ex.s1);
+    let value = expr(inout l, h.body);
+    let end = l.ctx.names.intern(in VERIFICATION_REGION_END.as_bytes());
+    region_boundary(inout l, end, h.label, ex.s0, ex.s1);
+    set_by_symbol(inout l.cap_effects, label, saved);
+    value
+}
+
 fn handler(inout l: L, ex: Ex) -> u32 {
     prepare_handler(inout l, ex);
     let handler_row = l.ast.handler(ex.a);
@@ -3652,6 +3747,7 @@ fn dummy_low() -> L {
     let program = program_new();
     L {
         verification_matches: false,
+        verification_regions: false,
         expand_effect_tries: false,
         scalar_resume: Option::None,
         and_sym: 0,
@@ -3725,6 +3821,7 @@ fn rebuild_low(
 ) -> (L, u64) {
     let L {
         verification_matches,
+        verification_regions,
         expand_effect_tries,
         scalar_resume,
         and_sym,
@@ -3801,6 +3898,7 @@ fn rebuild_low(
     }
     let r#out = L {
         verification_matches: verification_matches,
+        verification_regions: verification_regions,
         expand_effect_tries: expand_effect_tries,
         scalar_resume: scalar_resume,
         and_sym: and_sym,
