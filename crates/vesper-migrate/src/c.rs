@@ -1072,15 +1072,31 @@ impl Ctx {
             }
             let (base, base_const) = self.base_type(specs, is_const, None)?;
             for sd in &f.node.declarators {
-                let Some(decl) = &sd.node.declarator else {
+                #[cfg(feature = "vesper-port")]
+                let field_status = crate::binding::migrate_c_struct_field_check(
+                    sd.node.declarator.is_some(),
+                    sd.node.bit_width.is_some(),
+                );
+                #[cfg(not(feature = "vesper-port"))]
+                let field_status = if sd.node.declarator.is_none() {
+                    1u8
+                } else if sd.node.bit_width.is_some() {
+                    2
+                } else {
+                    0
+                };
+                if field_status == 1 {
                     refusal.get_or_insert_with(|| {
                         Refusal::new(&item, RefusalReason::UnsupportedType, "anonymous member")
                     });
                     continue;
+                }
+                let Some(decl) = &sd.node.declarator else {
+                    unreachable!("status != 1 requires declarator");
                 };
                 let (fname, ty) = self.declarator(&decl.node, base.clone(), base_const);
                 let fname = fname.unwrap_or_default();
-                if sd.node.bit_width.is_some() {
+                if field_status == 2 {
                     refusal.get_or_insert_with(|| {
                         Refusal::new(
                             &item,
