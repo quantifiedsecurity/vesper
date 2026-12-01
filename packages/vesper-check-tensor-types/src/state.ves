@@ -9,23 +9,28 @@
 
 use @vesper/check-data::names::{Names, names_new};
 use @vesper/check-data::util::{add, fold, inc, inc32, n32, push_decimal, u32_at, u64_at, u8_at, w};
+use self::codes::{
+    NONE, MAX_DIM, DIM_OVERFLOW, DIM_ZERO, DIM_FACTORS, T_TENSOR, T_LEASE, T_SEQ, T_ADT, T_TUPLE,
+    T_FN, T_VAR, T_BASE, T_UNKNOWN, ARG_TY, ARG_DIM, DT_F32, DT_BF16, DT_BLOCK, C_KIND, C_DIM, PAIR,
+    PATH_SEPARATOR_LEN, DIGIT_ZERO, DIGIT_NINE, COLON, OPEN_PAREN, CLOSE_PAREN, OPEN_BRACKET,
+    CLOSE_BRACKET, UNDERSCORE
+};
 
-// `u32::MAX`: an absent id, or a failed conversion (its text is `St.err`).
-const NONE: u32 = 4294967295;
-// `dim::MAX_DIM` and `dim::MAX_FACTORS`.
-const MAX_DIM: u64 = 1099511627776;
+// `dim::MAX_FACTORS`.
 const MAX_FACTORS: u64 = 16;
+// The FNV-1a offset basis that seeds the node hashes.
+const FNV_OFFSET: u64 = 14695981039346656037;
+// A hash table's first size and its index mask; it grows `GROWTH_FACTOR`
+// times once its entries fill more than one in `SLOTS_PER_ENTRY` slots.
+const INITIAL_SLOTS: u64 = 1024;
+const INITIAL_SLOT_MASK: u64 = 1023;
+const SLOTS_PER_ENTRY: u64 = 2;
+const GROWTH_FACTOR: u64 = 2;
 
-// Ty kinds (`types::Ty`).
-const T_TENSOR: u8 = 1;
-const T_LEASE: u8 = 2;
-const T_SEQ: u8 = 3;
-const T_ADT: u8 = 4;
-const T_TUPLE: u8 = 5;
-const T_FN: u8 = 6;
-const T_VAR: u8 = 7;
-const T_BASE: u8 = 8;
-const T_UNKNOWN: u8 = 9;
+// `impl Display for DimError`.
+const OVERFLOW_TEXT: Str = "dimension exceeds 1099511627776";
+const ZERO_TEXT: Str = "dimensions must be positive";
+const FACTORS_TEXT: Str = "dimension has more than 16 factors";
 
 // `coeff * Π var^exp`: `factor_count` (var, exp) pairs at
 // `dim_factors[factors_start..]`, sorted by
@@ -147,15 +152,15 @@ pub fn st_new() -> St {
         dim_nodes: ChunkSeq::new[DimN](),
         dim_factors: ChunkSeq::new[u32](),
         dim_hashes: ChunkSeq::new[u64](),
-        dim_slots: zero_slots(1024),
-        dim_mask: 1023,
+        dim_slots: zero_slots(INITIAL_SLOTS),
+        dim_mask: INITIAL_SLOT_MASK,
         dim_error: 0,
         one_dim: 0,
         ty_nodes: ChunkSeq::new[TyN](),
         ty_item_pool: ChunkSeq::new[u32](),
         ty_hashes: ChunkSeq::new[u64](),
-        ty_slots: zero_slots(1024),
-        ty_mask: 1023,
+        ty_slots: zero_slots(INITIAL_SLOTS),
+        ty_mask: INITIAL_SLOT_MASK,
         unknown: 0,
         unit: 0,
         err: ChunkSeq::new[u8](),
@@ -233,7 +238,7 @@ pub fn is_digits(in state: St, name: u32) -> bool {
     }
     for i in 0..n {
         let byte = state.names.byte(name, i);
-        if byte < 48 || byte > 57 {
+        if byte < DIGIT_ZERO || byte > DIGIT_NINE {
             return false;
         }
     }
@@ -272,7 +277,7 @@ pub fn first_colons(in state: St, name: u32) -> u64 {
         if inc(i) >= n {
             return n;
         }
-        if state.names.byte(name, i) == 58 && state.names.byte(name, inc(i)) == 58 {
+        if state.names.byte(name, i) == COLON && state.names.byte(name, inc(i)) == COLON {
             return i;
         }
         i = inc(i);
@@ -289,8 +294,8 @@ pub fn last_segment(inout state: St, name: u32) -> u32 {
         if inc(i) >= n {
             break;
         }
-        if state.names.byte(name, i) == 58 && state.names.byte(name, inc(i)) == 58 {
-            cut = wrapping_add(i, 2);
+        if state.names.byte(name, i) == COLON && state.names.byte(name, inc(i)) == COLON {
+            cut = wrapping_add(i, PATH_SEPARATOR_LEN);
             found = true;
         }
         i = inc(i);
@@ -323,19 +328,19 @@ pub fn dim_node(in state: St, dim: u32) -> DimN {
 
 pub fn dim_var_at(in state: St, dim: u32, i: u64) -> u32 {
     let node = dim_node(in state, dim);
-    u32_at(in state.dim_factors, wrapping_add(widen_u64(node.factors_start), wrapping_mul(i, 2)))
+    u32_at(in state.dim_factors, wrapping_add(widen_u64(node.factors_start), wrapping_mul(i, PAIR)))
 }
 
 pub fn dim_exp_at(in state: St, dim: u32, i: u64) -> u32 {
     let node = dim_node(in state, dim);
     u32_at(
         in state.dim_factors,
-        wrapping_add(widen_u64(node.factors_start), inc(wrapping_mul(i, 2)))
+        wrapping_add(widen_u64(node.factors_start), inc(wrapping_mul(i, PAIR)))
     )
 }
 
 fn dim_hash(coeff: u64, in items: ChunkSeq[u32]) -> u64 {
-    let mut hash = fold(14695981039346656037, coeff);
+    let mut hash = fold(FNV_OFFSET, coeff);
     for i in 0..items.len() {
         hash = fold(hash, widen_u64(u32_at(in items, i)));
     }
@@ -344,7 +349,7 @@ fn dim_hash(coeff: u64, in items: ChunkSeq[u32]) -> u64 {
 
 fn dim_same(in state: St, id: u32, coeff: u64, in items: ChunkSeq[u32]) -> bool {
     let node = dim_node(in state, id);
-    if node.coeff != coeff || wrapping_mul(widen_u64(node.factor_count), 2) != items.len() {
+    if node.coeff != coeff || wrapping_mul(widen_u64(node.factor_count), PAIR) != items.len() {
         return false;
     }
     for i in 0..items.len() {
@@ -358,7 +363,7 @@ fn dim_same(in state: St, id: u32, coeff: u64, in items: ChunkSeq[u32]) -> bool 
 }
 
 fn grow_dims(inout state: St) {
-    let cap = wrapping_mul(wrapping_add(state.dim_mask, 1), 2);
+    let cap = wrapping_mul(wrapping_add(state.dim_mask, 1), GROWTH_FACTOR);
     let mut slots = zero_slots(cap);
     let mask = wrapping_sub(cap, 1);
     for id in 0.. state.dim_hashes.len() {
@@ -402,7 +407,7 @@ pub fn mk_dim(inout state: St, coeff: u64, in items: ChunkSeq[u32]) -> u32 {
     });
     state.dim_hashes.push(hash);
     let ok = state.dim_slots.try_set(at, inc32(id));
-    if wrapping_mul(state.dim_hashes.len(), 2) > state.dim_mask {
+    if wrapping_mul(state.dim_hashes.len(), SLOTS_PER_ENTRY) > state.dim_mask {
         grow_dims(inout state);
     }
     id
@@ -411,11 +416,11 @@ pub fn mk_dim(inout state: St, coeff: u64, in items: ChunkSeq[u32]) -> u32 {
 // `Dim::constant`: NONE with `dim_error` on zero or overflow.
 pub fn dim_const(inout state: St, value: u64) -> u32 {
     if value == 0 {
-        state.dim_error = 2;
+        state.dim_error = DIM_ZERO;
         return NONE;
     }
     if value > MAX_DIM {
-        state.dim_error = 1;
+        state.dim_error = DIM_OVERFLOW;
         return NONE;
     }
     let none: ChunkSeq[u32] = ChunkSeq::new[u32]();
@@ -448,12 +453,12 @@ pub fn dim_mul(inout state: St, lhs: u32, rhs: u32) -> u32 {
     let coeff = match checked_mul_u64(lhs_node.coeff, rhs_node.coeff) {
         Option::Some(product) => product,
         Option::None => {
-            state.dim_error = 1;
+            state.dim_error = DIM_OVERFLOW;
             return NONE;
         },
     };
     if coeff > MAX_DIM {
-        state.dim_error = 1;
+        state.dim_error = DIM_OVERFLOW;
         return NONE;
     }
     let mut items = ChunkSeq::new[u32]();
@@ -496,7 +501,7 @@ pub fn dim_mul(inout state: St, lhs: u32, rhs: u32) -> u32 {
         }
     }
     if total > MAX_FACTORS {
-        state.dim_error = 3;
+        state.dim_error = DIM_FACTORS;
         return NONE;
     }
     mk_dim(inout state, coeff, in items)
@@ -627,12 +632,12 @@ pub fn cmp_dim(in state: St, lhs: u32, rhs: u32) -> i64 {
 
 // `impl Display for DimError`.
 pub fn put_dim_error(inout r#out: ChunkSeq[u8], code: u8) {
-    if code == 1 {
-        put(inout r#out, in "dimension exceeds 1099511627776");
-    } else if code == 2 {
-        put(inout r#out, in "dimensions must be positive");
+    if code == DIM_OVERFLOW {
+        put(inout r#out, in OVERFLOW_TEXT);
+    } else if code == DIM_ZERO {
+        put(inout r#out, in ZERO_TEXT);
     } else {
-        put(inout r#out, in "dimension has more than 16 factors");
+        put(inout r#out, in FACTORS_TEXT);
     }
 }
 
@@ -666,14 +671,14 @@ pub fn put_dim(in state: St, inout r#out: ChunkSeq[u8], dim: u32) {
 
 // A shape is a list of dims: `n` ids at `items[a..]`. `display_shape`.
 pub fn put_shape(in state: St, inout r#out: ChunkSeq[u8], in items: ChunkSeq[u32]) {
-    r#out.push(91);
+    r#out.push(OPEN_BRACKET);
     for i in 0..items.len() {
         if i > 0 {
             put(inout r#out, in ", ");
         }
         put_dim(in state, inout r#out, u32_at(in items, i));
     }
-    r#out.push(93);
+    r#out.push(CLOSE_BRACKET);
 }
 
 // ----- dtypes --------------------------------------------------------------------
@@ -681,12 +686,12 @@ pub fn put_shape(in state: St, inout r#out: ChunkSeq[u8], in items: ChunkSeq[u32
 // dtype variable.
 
 pub fn put_dtype(in state: St, inout r#out: ChunkSeq[u8], dtype: u32) {
-    if dtype == 0 {
+    if dtype == DT_F32 {
         put(inout r#out, in "F32");
-    } else if dtype == 1 {
+    } else if dtype == DT_BF16 {
         put(inout r#out, in "Bf16");
     } else {
-        state.names.write((wrapping_sub(dtype, 2) >> 1), inout r#out);
+        state.names.write((wrapping_sub(dtype, DT_BLOCK) >> 1), inout r#out);
     }
 }
 
@@ -712,7 +717,7 @@ pub fn ty_items(in state: St, ty: u32) -> ChunkSeq[u32] {
     let mut r#out = ChunkSeq::with_capacity[u32](widen_u64(node.arity));
     let mut item_count = widen_u64(node.arity);
     if node.kind == T_ADT {
-        item_count = wrapping_mul(item_count, 2);
+        item_count = wrapping_mul(item_count, PAIR);
     }
     for i in 0..item_count {
         r#out.push(u32_at(in state.ty_item_pool, wrapping_add(widen_u64(node.items_start), i)));
@@ -721,7 +726,7 @@ pub fn ty_items(in state: St, ty: u32) -> ChunkSeq[u32] {
 }
 
 fn ty_hash(kind: u8, primary: u32, secondary: u32, in items: ChunkSeq[u32]) -> u64 {
-    let mut hash = fold(14695981039346656037, widen_u64(kind));
+    let mut hash = fold(FNV_OFFSET, widen_u64(kind));
     hash = fold(hash, widen_u64(primary));
     hash = fold(hash, widen_u64(secondary));
     for i in 0..items.len() {
@@ -741,7 +746,7 @@ fn ty_same(
     let node = ty_node(in state, id);
     let mut item_count = widen_u64(node.arity);
     if node.kind == T_ADT {
-        item_count = wrapping_mul(item_count, 2);
+        item_count = wrapping_mul(item_count, PAIR);
     }
     if node.kind != kind
         || node.primary != primary
@@ -761,7 +766,7 @@ fn ty_same(
 }
 
 fn grow_tys(inout state: St) {
-    let cap = wrapping_mul(wrapping_add(state.ty_mask, 1), 2);
+    let cap = wrapping_mul(wrapping_add(state.ty_mask, 1), GROWTH_FACTOR);
     let mut slots = zero_slots(cap);
     let mask = wrapping_sub(cap, 1);
     for id in 0.. state.ty_hashes.len() {
@@ -818,7 +823,7 @@ pub fn mk_ty(
     });
     state.ty_hashes.push(hash);
     let ok = state.ty_slots.try_set(at, inc32(id));
-    if wrapping_mul(state.ty_hashes.len(), 2) > state.ty_mask {
+    if wrapping_mul(state.ty_hashes.len(), SLOTS_PER_ENTRY) > state.ty_mask {
         grow_tys(inout state);
     }
     id
@@ -842,11 +847,11 @@ pub fn has_tensor(in state: St, ty: u32) -> bool {
     }
     if node.kind == T_ADT {
         for i in 0..widen_u64(node.arity) {
-            let tag = ty_item(in state, ty, wrapping_mul(i, 2));
-            if tag != 0 {
+            let tag = ty_item(in state, ty, wrapping_mul(i, PAIR));
+            if tag != ARG_TY {
                 return true;
             }
-            if has_tensor(in state, ty_item(in state, ty, inc(wrapping_mul(i, 2)))) {
+            if has_tensor(in state, ty_item(in state, ty, inc(wrapping_mul(i, PAIR)))) {
                 return true;
             }
         }
@@ -872,7 +877,7 @@ pub fn put_ty(in state: St, inout r#out: ChunkSeq[u8], ty: u32) {
         put(inout r#out, in "Tensor[");
         put_dtype(in state, inout r#out, node.primary);
         put(inout r#out, in ", ");
-        r#out.push(91);
+        r#out.push(OPEN_BRACKET);
         for i in 0..widen_u64(node.arity) {
             if i > 0 {
                 put(inout r#out, in ", ");
@@ -889,36 +894,36 @@ pub fn put_ty(in state: St, inout r#out: ChunkSeq[u8], ty: u32) {
         put_dim(in state, inout r#out, node.primary);
         put(inout r#out, in ", ");
         put_dim(in state, inout r#out, node.secondary);
-        r#out.push(93);
+        r#out.push(CLOSE_BRACKET);
     } else if node.kind == T_ADT {
         state.names.write(node.primary, inout r#out);
         if node.arity > 0 {
-            r#out.push(91);
+            r#out.push(OPEN_BRACKET);
             for i in 0..widen_u64(node.arity) {
                 if i > 0 {
                     put(inout r#out, in ", ");
                 }
-                let tag = ty_item(in state, ty, wrapping_mul(i, 2));
-                let id = ty_item(in state, ty, inc(wrapping_mul(i, 2)));
-                if tag == 0 {
+                let tag = ty_item(in state, ty, wrapping_mul(i, PAIR));
+                let id = ty_item(in state, ty, inc(wrapping_mul(i, PAIR)));
+                if tag == ARG_TY {
                     put_ty(in state, inout r#out, id);
-                } else if tag == 1 {
+                } else if tag == ARG_DIM {
                     put_dim(in state, inout r#out, id);
                 } else {
                     put_dtype(in state, inout r#out, id);
                 }
             }
-            r#out.push(93);
+            r#out.push(CLOSE_BRACKET);
         }
     } else if node.kind == T_TUPLE {
-        r#out.push(40);
+        r#out.push(OPEN_PAREN);
         for i in 0..widen_u64(node.arity) {
             if i > 0 {
                 put(inout r#out, in ", ");
             }
             put_ty(in state, inout r#out, ty_item(in state, ty, i));
         }
-        r#out.push(41);
+        r#out.push(CLOSE_PAREN);
     } else if node.kind == T_FN {
         put(inout r#out, in "fn(");
         for i in 0..widen_u64(node.arity) {
@@ -932,7 +937,7 @@ pub fn put_ty(in state: St, inout r#out: ChunkSeq[u8], ty: u32) {
     } else if node.kind == T_VAR || node.kind == T_BASE {
         state.names.write(node.primary, inout r#out);
     } else {
-        r#out.push(95);
+        r#out.push(UNDERSCORE);
     }
 }
 
@@ -1021,16 +1026,16 @@ pub fn err_contains(in state: St, in needle: Str) -> bool {
     false
 }
 
-// `types::error_code` of `err`: 762 for dimension range and rank errors,
-// else 761.
+// `types::error_code` of `err`: C_DIM for dimension range and rank errors,
+// else C_KIND.
 pub fn err_code(in state: St) -> u32 {
-    if err_contains(in state, in "dimension exceeds 1099511627776")
-        || err_contains(in state, in "dimensions must be positive")
-        || err_contains(in state, in "dimension has more than 16 factors")
+    if err_contains(in state, in OVERFLOW_TEXT)
+        || err_contains(in state, in ZERO_TEXT)
+        || err_contains(in state, in FACTORS_TEXT)
         || err_contains(in state, in "exceeds the supported rank")
     {
-        762
+        C_DIM
     } else {
-        761
+        C_KIND
     }
 }

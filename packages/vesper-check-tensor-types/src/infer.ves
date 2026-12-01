@@ -102,34 +102,39 @@ use self::subst::{
     binds_dim,
 };
 
-const NONE: u32 = 4294967295;
+use self::codes::{
+    NONE, T_TENSOR, T_LEASE, T_SEQ, T_ADT, T_TUPLE, T_FN, T_VAR, T_BASE, T_UNKNOWN, KD_DIM,
+    KD_DTYPE, KD_NONE, ARG_TY, ARG_DIM, ARG_DTYPE, DT_F32, DT_BF16, DT_BLOCK, DT_VAR,
+    DT_NAME_STRIDE, DT_VAR_BIT, C_KIND, C_DIM, C_SHAPE, C_INFER, C_OBLIGATION, C_DTYPE, C_WIRE,
+    C_OPAQUE, C_HANDLER, C_UNSUPPORTED, C_POOL, OB_EVEN, OB_DIVIDES, OB_FAILED, ELAB_DIMS,
+    ELAB_SHAPE, WIRE_ABSENT, WIRE_MISMATCH, KV_ARGS, ITEM_ADT, ITEM_FN, ITEM_EFFECT, ITEM_IMPL,
+    ITEM_TRAIT, ITEM_CONFORMANCE, EX_LITERAL, EX_NAME, EX_TUPLE, EX_STRUCT, EX_BLOCK, EX_CALL,
+    EX_FIELD, EX_INDEX, EX_TRY, EX_UNARY, EX_BINARY, EX_ASSIGN, EX_IF, EX_MATCH, EX_CLOSURE,
+    EX_HANDLE, EX_LOOP, EX_FOR, EX_RANGE, EX_BREAK, EX_RETURN, PAT_BIND, PAT_TUPLE, PAT_CONSTRUCTOR,
+    TYPE_INFER, LIT_INT, LIT_FLOAT, LIT_BOOL, LIT_WIDE_INT, STMT_LET, MODE_LINEAR, PAIR,
+    PATH_SEPARATOR_LEN, DECIMAL, APOSTROPHE, CLOSE_PAREN, DIGIT_ZERO, DIGIT_NINE, QUESTION,
+    CLOSE_BRACKET
+};
 
-const T_TENSOR: u8 = 1;
-const T_LEASE: u8 = 2;
-const T_SEQ: u8 = 3;
-const T_ADT: u8 = 4;
-const T_TUPLE: u8 = 5;
-const T_FN: u8 = 6;
-const T_VAR: u8 = 7;
-const T_BASE: u8 = 8;
-const T_UNKNOWN: u8 = 9;
+// The results of `decide`.
+const DECIDE_FALSE: u8 = 0;
+const DECIDE_TRUE: u8 = 1;
+const DECIDE_OPEN: u8 = 2;
 
-const KD_DIM: u8 = 0;
-const KD_DTYPE: u8 = 1;
-const KD_TYPE: u8 = 2;
+// The rank of a matrix, the elements of a quantized block
+// (`wire::BLOCK_ELEMENTS`), the most dimension preconditions a function
+// may infer and the rounds that find them (`analyze`).
+const MATRIX_RANK: u64 = 2;
+const BLOCK_ELEMENTS: u64 = 32;
+const MAX_PRECONDITIONS: u64 = 64;
+const PRECONDITION_ROUNDS: u64 = 16;
 
-// Diagnostic codes (`tensor_types::codes`).
-const C_KIND: u32 = 761;
-const C_DIM: u32 = 762;
-const C_SHAPE: u32 = 763;
-const C_INFER: u32 = 764;
-const C_OBLIGATION: u32 = 765;
-const C_DTYPE: u32 = 766;
-const C_WIRE: u32 = 767;
-const C_OPAQUE: u32 = 768;
-const C_HANDLER: u32 = 769;
-const C_UNSUPPORTED: u32 = 770;
-const C_POOL: u32 = 771;
+// `pool_arity` of an unknown operation.
+const UNKNOWN_POOL_OP: u64 = 9;
+
+// `field_index`: no index, and the most digits it reads.
+const NO_INDEX: u64 = 18446744073709551615;
+const MAX_INDEX_DIGITS: u64 = 18;
 
 // ----- small helpers ------------------------------------------------------------------
 
@@ -157,16 +162,16 @@ fn name_s(inout state: St, in text: Str) -> u32 {
 
 fn adt1(inout state: St, name: u32, arg: u32) -> u32 {
     let mut items = ChunkSeq::new[u32]();
-    items.push(0);
+    items.push(ARG_TY);
     items.push(arg);
     mk_ty(inout state, T_ADT, name, 0, in items)
 }
 
 fn adt2(inout state: St, name: u32, arg0: u32, arg1: u32) -> u32 {
     let mut items = ChunkSeq::new[u32]();
-    items.push(0);
+    items.push(ARG_TY);
     items.push(arg0);
-    items.push(0);
+    items.push(ARG_TY);
     items.push(arg1);
     mk_ty(inout state, T_ADT, name, 0, in items)
 }
@@ -177,10 +182,10 @@ fn adt_ty_arg(in state: St, ty: u32, i: u64) -> u32 {
     if node.kind != T_ADT || i >= widen_u64(node.arity) {
         return NONE;
     }
-    if ty_item(in state, ty, wrapping_mul(i, 2)) != 0 {
+    if ty_item(in state, ty, wrapping_mul(i, PAIR)) != ARG_TY {
         return NONE;
     }
-    ty_item(in state, ty, inc(wrapping_mul(i, 2)))
+    ty_item(in state, ty, inc(wrapping_mul(i, PAIR)))
 }
 
 fn or_unknown(in state: St, ty: u32) -> u32 {
@@ -192,7 +197,7 @@ fn or_unknown(in state: St, ty: u32) -> u32 {
 fn put_ob(in state: St, inout r#out: ChunkSeq[u8], ob: Ob) {
     state.names.write(ob.reason, inout r#out);
     put(inout r#out, in ": ");
-    if ob.kind == 0 {
+    if ob.kind == OB_EVEN {
         put_dim(in state, inout r#out, ob.dim);
         put(inout r#out, in " must be even");
     } else {
@@ -214,7 +219,7 @@ fn cmp_ob(in state: St, lhs: Ob, rhs: Ob) -> i64 {
     if order != 0 {
         return order;
     }
-    if lhs.kind == 1 {
+    if lhs.kind == OB_DIVIDES {
         let multiple_order = cmp_dim(in state, lhs.multiple, rhs.multiple);
         if multiple_order != 0 {
             return multiple_order;
@@ -223,39 +228,39 @@ fn cmp_ob(in state: St, lhs: Ob, rhs: Ob) -> i64 {
     cmp_names(in state, lhs.reason, rhs.reason)
 }
 
-// `Obligation::decide`: 1 true, 0 false, 2 depends on variables.
+// `Obligation::decide`: DECIDE_TRUE, DECIDE_FALSE, or DECIDE_OPEN when it depends on variables.
 fn decide(in state: St, ob: Ob) -> u8 {
-    if ob.kind == 0 {
+    if ob.kind == OB_EVEN {
         if dim_node(in state, ob.dim).coeff % 2 == 0 {
-            return 1;
+            return DECIDE_TRUE;
         }
         if (dim_node(in state, ob.dim).factor_count == 0) {
-            return 0;
+            return DECIDE_FALSE;
         }
-        return 2;
+        return DECIDE_OPEN;
     }
     if dim_divides(in state, ob.dim, ob.multiple) {
-        return 1;
+        return DECIDE_TRUE;
     }
     if (dim_node(in state, ob.dim).factor_count == 0)
         && (dim_node(in state, ob.multiple).factor_count == 0)
     {
-        return 0;
+        return DECIDE_FALSE;
     }
-    2
+    DECIDE_OPEN
 }
 
 fn ob_get(in ctx: Cx, i: u64) -> Ob {
     match ctx.obs.try_get(i) {
         Option::Some(ob) => ob,
-        Option::None => Ob { kind: 0, dim: 0, multiple: 0, reason: 0 },
+        Option::None => Ob { kind: OB_EVEN, dim: 0, multiple: 0, reason: 0 },
     }
 }
 
 fn bo_get(in ctx: Cx, i: u64) -> Ob {
     match ctx.body_obs.try_get(i) {
         Option::Some(ob) => ob,
-        Option::None => Ob { kind: 0, dim: 0, multiple: 0, reason: 0 },
+        Option::None => Ob { kind: OB_EVEN, dim: 0, multiple: 0, reason: 0 },
     }
 }
 
@@ -454,7 +459,7 @@ fn signature(inout state: St, inout ctx: Cx, in ast: Ast, fn_id: u32) {
             if nm(in state, effect.name) == state.kv_pool_name
                 && list_len(in ast, effect.args) > 0
             {
-                if list_len(in ast, effect.args) != 2 {
+                if list_len(in ast, effect.args) != KV_ARGS {
                     err_s(
                         inout state,
                         C_KIND,
@@ -566,11 +571,11 @@ fn adt_subst(in state: St, in ctx: Cx, info_row: u32, ty: u32) -> Subst {
             in ctx.info_generic_names,
             wrapping_add(widen_u64(u32_at(in ctx.info_generic_starts, widen_u64(info_row))), i)
         );
-        let tag = ty_item(in state, ty, wrapping_mul(i, 2));
-        let id = ty_item(in state, ty, inc(wrapping_mul(i, 2)));
-        if tag == 1 {
+        let tag = ty_item(in state, ty, wrapping_mul(i, PAIR));
+        let id = ty_item(in state, ty, inc(wrapping_mul(i, PAIR)));
+        if tag == ARG_DIM {
             set_dim(inout subst, generic, id);
-        } else if tag == 2 {
+        } else if tag == ARG_DTYPE {
             set_dtype(inout subst, generic, id);
         } else {
             set_ty(inout subst, generic, id);
@@ -584,7 +589,7 @@ fn adt_infos(inout state: St, inout ctx: Cx, in ast: Ast) {
     let wire = state.wire_name;
     for i in 0..ast.m_items.len() {
         let item = item_at(in ast, i);
-        if item.kind != 1 {
+        if item.kind != ITEM_ADT {
             continue;
         }
         let adt = adtn(in ast, item.node);
@@ -629,7 +634,7 @@ fn adt_infos(inout state: St, inout ctx: Cx, in ast: Ast) {
                 let field_ty = scope_ty(inout state, in ctx, in ast, field.ty);
                 if field_ty != NONE {
                     let field_kind = ty_node(in state, field_ty).kind;
-                    if adt.mode != 2 && (field_kind == T_LEASE || field_kind == T_SEQ) {
+                    if adt.mode != MODE_LINEAR && (field_kind == T_LEASE || field_kind == T_SEQ) {
                         let mut message = ChunkSeq::new[u8]();
                         put(inout message, in "field '");
                         state.names.write(field_name, inout message);
@@ -747,7 +752,7 @@ fn scope_kind_of(in ctx: Cx, name: u32) -> u8 {
     let mut i = ctx.scope_names.len();
     loop {
         if i == 0 {
-            return 9;
+            return KD_NONE;
         }
         i = wrapping_sub(i, 1);
         if u32_at(in ctx.scope_names, i) == name {
@@ -778,7 +783,7 @@ fn expect(
         if state.err.len() > 0 {
             put(inout message, in " (");
             message.extend(in state.err.as_slice());
-            message.push(41);
+            message.push(CLOSE_PAREN);
         }
         push_diag(inout state, code, start, end, in message);
     }
@@ -810,17 +815,17 @@ fn ob_all_dims(in state: St, in ctx: Cx, dim: u32) -> bool {
 // `Body::require`.
 fn require(inout state: St, inout ctx: Cx, ob: Ob, start: u64, end: u64) {
     let decision = decide(in state, ob);
-    if decision == 1 {
+    if decision == DECIDE_TRUE {
         return;
     }
     let mut message = ChunkSeq::new[u8]();
-    if decision == 0 {
+    if decision == DECIDE_FALSE {
         put_ob(in state, inout message, ob);
         push_diag(inout state, C_OBLIGATION, start, end, in message);
         return;
     }
     let mut all = ob_all_dims(in state, in ctx, ob.dim);
-    if ob.kind == 1 && all {
+    if ob.kind == OB_DIVIDES && all {
         all = ob_all_dims(in state, in ctx, ob.multiple);
     }
     if all {
@@ -916,7 +921,7 @@ fn opaque(inout state: St, name: u32, start: u64, end: u64, in what: Str) -> boo
         || base_name == state.dims_name
     {
         let mut message = ChunkSeq::new[u8]();
-        message.push(39);
+        message.push(APOSTROPHE);
         state.names.write(base_name, inout message);
         put(
             inout message,
@@ -992,9 +997,9 @@ fn variant_fields(
 // `Body::pattern`.
 fn pattern(inout state: St, inout ctx: Cx, in ast: Ast, pat_id: u32, ty: u32) {
     let node = pat_at(in ast, pat_id);
-    if node.kind == 2 {
+    if node.kind == PAT_BIND {
         bind(inout ctx, nm(in state, node.a), ty);
-    } else if node.kind == 4 {
+    } else if node.kind == PAT_TUPLE {
         let tuple_node = ty_node(in state, ty);
         for i in 0..list_len(in ast, node.a) {
             let mut elem_ty = state.unknown;
@@ -1003,7 +1008,7 @@ fn pattern(inout state: St, inout ctx: Cx, in ast: Ast, pat_id: u32, ty: u32) {
             }
             pattern(inout state, inout ctx, in ast, list_at(in ast, node.a, i), elem_ty);
         }
-    } else if node.kind == 5 {
+    } else if node.kind == PAT_CONSTRUCTOR {
         let name = nm(in state, node.a);
         if opaque(inout state, name, widen_u64(node.start), widen_u64(node.end), in "destructure") {
             return;
@@ -1013,8 +1018,8 @@ fn pattern(inout state: St, inout ctx: Cx, in ast: Ast, pat_id: u32, ty: u32) {
         variant_fields(inout state, in ctx, name, ty, inout field_names, inout field_tys);
         let field_count = list_len(in ast, node.b) >> 1;
         for i in 0..field_count {
-            let field_name = nm(in state, list_at(in ast, node.b, wrapping_mul(i, 2)));
-            let sub_pat = list_at(in ast, node.b, inc(wrapping_mul(i, 2)));
+            let field_name = nm(in state, list_at(in ast, node.b, wrapping_mul(i, PAIR)));
+            let sub_pat = list_at(in ast, node.b, inc(wrapping_mul(i, PAIR)));
             let mut field_ty = state.unknown;
             for j in 0..field_names.len() {
                 if u32_at(in field_names, j) == field_name {
@@ -1027,19 +1032,22 @@ fn pattern(inout state: St, inout ctx: Cx, in ast: Ast, pat_id: u32, ty: u32) {
     }
 }
 
-// A tuple field name as an index (`f.parse::<usize>()`), or NONE64.
+// A tuple field name as an index (`f.parse::<usize>()`), or NO_INDEX.
 fn field_index(in state: St, field_name: u32) -> u64 {
     let n = state.names.size(field_name);
-    if n == 0 || n > 18 {
-        return 18446744073709551615;
+    if n == 0 || n > MAX_INDEX_DIGITS {
+        return NO_INDEX;
     }
     let mut value: u64 = 0;
     for i in 0..n {
         let byte = state.names.byte(field_name, i);
-        if byte < 48 || byte > 57 {
-            return 18446744073709551615;
+        if byte < DIGIT_ZERO || byte > DIGIT_NINE {
+            return NO_INDEX;
         }
-        value = wrapping_add(wrapping_mul(value, 10), wrapping_sub(widen_u64(byte), 48));
+        value = wrapping_add(
+            wrapping_mul(value, DECIMAL),
+            wrapping_sub(widen_u64(byte), widen_u64(DIGIT_ZERO))
+        );
     }
     value
 }
@@ -1117,7 +1125,7 @@ fn fresh_generics(
     for i in 0..names.len() {
         ctx.fresh_count = inc(ctx.fresh_count);
         let mut text = ChunkSeq::new[u8]();
-        text.push(63);
+        text.push(QUESTION);
         push_decimal(inout text, ctx.fresh_count);
         let fresh_name = state.names.intern(in text.as_slice());
         let generic = u32_at(in names, i);
@@ -1126,7 +1134,11 @@ fn fresh_generics(
             let dim = dim_var(inout state, fresh_name);
             set_dim(inout subst, generic, dim);
         } else if kind == KD_DTYPE {
-            set_dtype(inout subst, generic, wrapping_add(3, wrapping_mul(fresh_name, 2)));
+            set_dtype(
+                inout subst,
+                generic,
+                wrapping_add(DT_VAR, wrapping_mul(fresh_name, DT_NAME_STRIDE))
+            );
         } else {
             let var_ty = ty_named(inout state, T_VAR, fresh_name);
             set_ty(inout subst, generic, var_ty);
@@ -1153,7 +1165,7 @@ fn exprs_none(inout state: St, inout ctx: Cx, in ast: Ast, list: u32, pairs: boo
                 inout state,
                 inout ctx,
                 in ast,
-                list_at(in ast, list, inc(wrapping_mul(i, 2))),
+                list_at(in ast, list, inc(wrapping_mul(i, PAIR))),
                 NONE
             );
         }
@@ -1200,7 +1212,7 @@ fn struct_literal(
     let mut variant = name;
     if colons < state.names.size(name) {
         adt = name_prefix(inout state, name, colons);
-        variant = name_suffix(inout state, name, wrapping_add(colons, 2));
+        variant = name_suffix(inout state, name, wrapping_add(colons, PATH_SEPARATOR_LEN));
     }
     let mut info_row = at32(in ctx.info_rows, adt);
     if info_row == NONE {
@@ -1239,13 +1251,13 @@ fn struct_literal(
         let generic = u32_at(in generic_names, i);
         let kind = u8_at(in generic_kinds, i);
         if kind == KD_DIM {
-            items.push(1);
+            items.push(ARG_DIM);
             items.push(find(in renaming.dim_keys, in renaming.dim_values, generic));
         } else if kind == KD_DTYPE {
-            items.push(2);
+            items.push(ARG_DTYPE);
             items.push(find(in renaming.dtype_keys, in renaming.dtype_values, generic));
         } else {
-            items.push(0);
+            items.push(ARG_TY);
             items.push(find(in renaming.ty_keys, in renaming.ty_values, generic));
         }
     }
@@ -1277,8 +1289,8 @@ fn struct_literal(
     }
     let field_count = list_len(in ast, fields) >> 1;
     for i in 0..field_count {
-        let field_name = nm(in state, list_at(in ast, fields, wrapping_mul(i, 2)));
-        let field_expr = list_at(in ast, fields, inc(wrapping_mul(i, 2)));
+        let field_name = nm(in state, list_at(in ast, fields, wrapping_mul(i, PAIR)));
+        let field_expr = list_at(in ast, fields, inc(wrapping_mul(i, PAIR)));
         let mut field_ty = state.unknown;
         if variant_row != NONE {
             for j in 0..widen_u64(u32_at(in ctx.variant_field_counts, widen_u64(variant_row))) {
@@ -1328,7 +1340,7 @@ fn struct_literal(
             put_ty(in state, inout message, got);
             put(inout message, in " (");
             message.extend(in reason.as_slice());
-            message.push(41);
+            message.push(CLOSE_PAREN);
             push_diag(
                 inout state,
                 code,
@@ -1341,7 +1353,7 @@ fn struct_literal(
     let code = settle(inout state, inout subst);
     if code != 0 {
         let mut message = ChunkSeq::new[u8]();
-        message.push(39);
+        message.push(APOSTROPHE);
         state.names.write(adt, inout message);
         put(inout message, in "' literal: ");
         message.extend(in state.err.as_slice());
@@ -1395,7 +1407,7 @@ fn function_value(inout state: St, in ctx: Cx, name: u32, start: u64, end: u64) 
     }
     if widen_u64(u32_at(in ctx.sig_generic_counts, widen_u64(row))) > 0 {
         let mut message = ChunkSeq::new[u8]();
-        message.push(39);
+        message.push(APOSTROPHE);
         state.names.write(name, inout message);
         put(
             inout message,
@@ -1459,17 +1471,17 @@ fn indirect(
 fn strip_flexible(inout state: St, ty: u32) -> u32 {
     let node = ty_node(in state, ty);
     if node.kind == T_VAR
-        && (state.names.size(node.primary) > 0 && state.names.byte(node.primary, 0) == 63)
+        && (state.names.size(node.primary) > 0 && state.names.byte(node.primary, 0) == QUESTION)
     {
         return state.unknown;
     }
     if node.kind == T_ADT {
         let mut items = ChunkSeq::new[u32]();
         for i in 0..widen_u64(node.arity) {
-            let tag = ty_item(in state, ty, wrapping_mul(i, 2));
-            let id = ty_item(in state, ty, inc(wrapping_mul(i, 2)));
+            let tag = ty_item(in state, ty, wrapping_mul(i, PAIR));
+            let id = ty_item(in state, ty, inc(wrapping_mul(i, PAIR)));
             items.push(tag);
-            if tag == 0 {
+            if tag == ARG_TY {
                 items.push(strip_flexible(inout state, id));
             } else {
                 items.push(id);
@@ -1491,16 +1503,16 @@ fn strip_flexible(inout state: St, ty: u32) -> u32 {
     ty
 }
 
-// `Obligation::subst` with the one-pass environment `env`: NONE `kind` (255)
+// `Obligation::subst` with the one-pass environment `env`: `kind` OB_FAILED
 // on overflow.
 fn ob_subst(inout state: St, in env: Subst, ob: Ob) -> Ob {
     let dim = dim_subst1(inout state, in env, ob.dim);
     let mut multiple = ob.multiple;
-    if ob.kind == 1 && dim != NONE {
+    if ob.kind == OB_DIVIDES && dim != NONE {
         multiple = dim_subst1(inout state, in env, ob.multiple);
     }
     if dim == NONE || multiple == NONE {
-        return Ob { kind: 255, dim: 0, multiple: 0, reason: 0 };
+        return Ob { kind: OB_FAILED, dim: 0, multiple: 0, reason: 0 };
     }
     Ob { kind: ob.kind, dim: dim, multiple: multiple, reason: ob.reason }
 }
@@ -1593,7 +1605,7 @@ fn apply(
             let callee_kv_solved = sub_dim_or(inout state, in subst, callee_kv);
             let callee_hd_solved = sub_dim_or(inout state, in subst, callee_hd);
             let mut message = ChunkSeq::new[u8]();
-            message.push(39);
+            message.push(APOSTROPHE);
             state.names.write(name, inout message);
             put(inout message, in "' uses KvCachePool[");
             put_dim(in state, inout message, callee_kv_solved);
@@ -1603,7 +1615,7 @@ fn apply(
             put_dim(in state, inout message, caller_kv);
             put(inout message, in ", ");
             put_dim(in state, inout message, caller_hd);
-            message.push(93);
+            message.push(CLOSE_BRACKET);
             push_diag(inout state, C_POOL, start, end, in message);
         }
     }
@@ -1649,7 +1661,7 @@ fn apply(
             if reason.len() > 0 {
                 put(inout message, in " (");
                 message.extend(in reason.as_slice());
-                message.push(41);
+                message.push(CLOSE_PAREN);
             }
             push_diag(
                 inout state,
@@ -1696,16 +1708,16 @@ fn apply(
     for i in 0..obs.len() {
         let raw_ob = match obs.try_get(i) {
             Option::Some(ob) => ob,
-            Option::None => Ob { kind: 0, dim: 0, multiple: 0, reason: 0 },
+            Option::None => Ob { kind: OB_EVEN, dim: 0, multiple: 0, reason: 0 },
         };
         let ob = ob_subst(inout state, in env, raw_ob);
-        if ob.kind == 255 {
+        if ob.kind == OB_FAILED {
             let mut message = ChunkSeq::new[u8]();
             put_dim_error(inout message, state.dim_error);
             push_diag(inout state, C_DIM, start, end, in message);
             continue;
         }
-        if decide(in state, ob) == 0 {
+        if decide(in state, ob) == DECIDE_FALSE {
             let mut message = ChunkSeq::new[u8]();
             put(inout message, in "call of '");
             state.names.write(name, inout message);
@@ -1716,7 +1728,7 @@ fn apply(
             require(inout state, inout ctx, ob, start, end);
         }
     }
-    elab_insert(inout ctx, start, end, 1, in dims);
+    elab_insert(inout ctx, start, end, ELAB_DIMS, in dims);
     let r#out = sub_ty_or(inout state, in subst, result, state.unknown);
     strip_flexible(inout state, r#out)
 }
@@ -1785,7 +1797,7 @@ fn call(inout state: St, inout ctx: Cx, in ast: Ast, expr_id: u32, expected: u32
     let type_args = node.b;
     let args = node.c;
     let callee_node = expr_at(in ast, callee);
-    if callee_node.kind != 2 {
+    if callee_node.kind != EX_NAME {
         let fn_ty = expr(inout state, inout ctx, in ast, callee, NONE);
         return indirect(inout state, inout ctx, in ast, expr_id, fn_ty, args, expected);
     }
@@ -1871,13 +1883,13 @@ fn call(inout state: St, inout ctx: Cx, in ast: Ast, expr_id: u32, expected: u32
             generic_names.push(generic);
             generic_kinds.push(kind);
             if kind == KD_DIM {
-                items.push(1);
+                items.push(ARG_DIM);
                 items.push(dim_var(inout state, generic));
             } else if kind == KD_DTYPE {
-                items.push(2);
-                items.push(wrapping_add(3, wrapping_mul(generic, 2)));
+                items.push(ARG_DTYPE);
+                items.push(wrapping_add(DT_VAR, wrapping_mul(generic, DT_NAME_STRIDE)));
             } else {
-                items.push(0);
+                items.push(ARG_TY);
                 items.push(ty_named(inout state, T_VAR, generic));
             }
         }
@@ -2111,7 +2123,7 @@ fn tensor_op(
         let mut message = ChunkSeq::new[u8]();
         put(inout message, in "unknown tensor operation 'Tensor::");
         state.names.write(op, inout message);
-        message.push(39);
+        message.push(APOSTROPHE);
         push_diag(inout state, C_UNSUPPORTED, start, end, in message);
         return state.unknown;
     }
@@ -2148,7 +2160,7 @@ fn tensor_op(
         ) {
             return state.unknown;
         }
-        elab_insert(inout ctx, start, end, 2, in shape);
+        elab_insert(inout ctx, start, end, ELAB_SHAPE, in shape);
         return mk_ty(inout state, T_TENSOR, 0, 0, in shape);
     }
     let arg_tys = args_none(inout state, inout ctx, in ast, args);
@@ -2206,9 +2218,9 @@ fn tensor_op(
         if is_matmul || spells(in state, op, in "matvec") {
             let mut rhs_rank: u64 = 1;
             if is_matmul {
-                rhs_rank = 2;
+                rhs_rank = MATRIX_RANK;
             }
-            if lhs_shape.len() != 2 || rhs_shape.len() != rhs_rank {
+            if lhs_shape.len() != MATRIX_RANK || rhs_shape.len() != rhs_rank {
                 let mut message = ChunkSeq::new[u8]();
                 put(inout message, in "expected ranks 2 and ");
                 push_decimal(inout message, rhs_rank);
@@ -2300,7 +2312,7 @@ fn tensor_op(
             put_dim(in state, inout message, target_count);
             return mismatch(inout state, op, start, end, in message);
         }
-        elab_insert(inout ctx, start, end, 2, in target);
+        elab_insert(inout ctx, start, end, ELAB_SHAPE, in target);
         return mk_ty(inout state, T_TENSOR, dtype, 0, in target);
     }
     if spells(in state, op, in "transpose")
@@ -2318,7 +2330,7 @@ fn tensor_op(
         }
         let arg_shape = ty_items(in state, arg0_ty);
         if spells(in state, op, in "transpose") {
-            if arg_shape.len() != 2 {
+            if arg_shape.len() != MATRIX_RANK {
                 let message = rank_msg(in state, in "rank 2", in arg_shape);
                 return mismatch(inout state, op, start, end, in message);
             }
@@ -2331,7 +2343,7 @@ fn tensor_op(
             return arg0_ty;
         }
         if spells(in state, op, in "rope") {
-            if arg_shape.len() != 2 {
+            if arg_shape.len() != MATRIX_RANK {
                 let message = rank_msg(in state, in "[Heads, HeadDim]", in arg_shape);
                 return mismatch(inout state, op, start, end, in message);
             }
@@ -2339,7 +2351,7 @@ fn tensor_op(
             require(
                 inout state,
                 inout ctx,
-                Ob { kind: 0, dim: u32_at(in arg_shape, 1), multiple: 0, reason: reason },
+                Ob { kind: OB_EVEN, dim: u32_at(in arg_shape, 1), multiple: 0, reason: reason },
                 start,
                 end
             );
@@ -2359,11 +2371,11 @@ fn tensor_op(
             return state.unknown;
         }
         let dtype = (ty_node(in state, arg0_ty).primary);
-        let mut from_dtype: u32 = 1;
-        let mut to_dtype: u32 = 0;
+        let mut from_dtype = DT_BF16;
+        let mut to_dtype = DT_F32;
         if spells(in state, op, in "to_bf16") {
-            from_dtype = 0;
-            to_dtype = 1;
+            from_dtype = DT_F32;
+            to_dtype = DT_BF16;
         }
         if dtype != from_dtype {
             let mut message = ChunkSeq::new[u8]();
@@ -2420,7 +2432,7 @@ fn tensor_op(
         return state.unknown;
     }
     let weight_dtype = (ty_node(in state, arg0_ty).primary);
-    if !(weight_dtype >= 2 && (weight_dtype & 1) == 0) {
+    if !(weight_dtype >= DT_BLOCK && (weight_dtype & DT_VAR_BIT) == 0) {
         let mut message = ChunkSeq::new[u8]();
         put(inout message, in "argument 1 of Tensor::");
         state.names.write(op, inout message);
@@ -2429,13 +2441,13 @@ fn tensor_op(
         push_diag(inout state, C_DTYPE, arg0_start, arg0_end, in message);
         return state.unknown;
     }
-    let block = (wrapping_sub(weight_dtype, 2) >> 1);
+    let block = (wrapping_sub(weight_dtype, DT_BLOCK) >> 1);
     let wire_status = at32(in ctx.wire_status, block);
-    if wire_status == NONE || wire_status == 0 {
+    if wire_status == NONE || wire_status == WIRE_ABSENT {
         return state.unknown;
     }
-    if wire_status >= 2 {
-        let row = widen_u64(wrapping_sub(wire_status, 2));
+    if wire_status >= WIRE_MISMATCH {
+        let row = widen_u64(wrapping_sub(wire_status, WIRE_MISMATCH));
         let msg_start = u64_at(in ctx.wire_msg_starts, row);
         let msg_end = u64_at(in ctx.wire_msg_ends, row);
         let mut message = ChunkSeq::new[u8]();
@@ -2446,7 +2458,7 @@ fn tensor_op(
         return state.unknown;
     }
     let weight_shape = ty_items(in state, arg0_ty);
-    if weight_shape.len() != 2 {
+    if weight_shape.len() != MATRIX_RANK {
         let message = rank_msg(in state, in "[Rows, Cols]", in weight_shape);
         return mismatch(inout state, op, start, end, in message);
     }
@@ -2455,11 +2467,16 @@ fn tensor_op(
     state.names.write(block, inout reason_text);
     put(inout reason_text, in " blocks per row");
     let reason = state.names.intern(in reason_text.as_slice());
-    let block_width = dim_const(inout state, 32);
+    let block_width = dim_const(inout state, BLOCK_ELEMENTS);
     require(
         inout state,
         inout ctx,
-        Ob { kind: 1, dim: block_width, multiple: u32_at(in weight_shape, 1), reason: reason },
+        Ob {
+            kind: OB_DIVIDES,
+            dim: block_width,
+            multiple: u32_at(in weight_shape, 1),
+            reason: reason
+        },
         start,
         end
     );
@@ -2512,7 +2529,7 @@ fn pool_dims(inout state: St, in ctx: Cx, kv_heads: u32, head_dim: u32, start: u
         put_dim(in state, inout message, row_kv);
         put(inout message, in ", ");
         put_dim(in state, inout message, row_hd);
-        message.push(93);
+        message.push(CLOSE_BRACKET);
         push_diag(inout state, C_POOL, start, end, in message);
     }
 }
@@ -2537,7 +2554,7 @@ fn pool_arity(in state: St, op: u32) -> u64 {
     {
         return 1;
     }
-    9
+    UNKNOWN_POOL_OP
 }
 
 fn result_of(inout state: St, ty: u32) -> u32 {
@@ -2559,12 +2576,12 @@ fn pool_op(
     let end = widen_u64(expr_at(in ast, expr_id).end);
     let op_arity = pool_arity(in state, op);
     let arg_count = list_len(in ast, args);
-    if op_arity == 9 {
+    if op_arity == UNKNOWN_POOL_OP {
         let arg_tys = args_none(inout state, inout ctx, in ast, args);
         let mut message = ChunkSeq::new[u8]();
         put(inout message, in "unknown pool operation 'KvCachePool::");
         state.names.write(op, inout message);
-        message.push(39);
+        message.push(APOSTROPHE);
         push_diag(inout state, C_UNSUPPORTED, start, end, in message);
         return state.unknown;
     }
@@ -2695,7 +2712,7 @@ fn pool_op(
                 return state.unknown;
             }
             let dtype = (ty_node(in state, arg_ty).primary);
-            if dtype != 1 {
+            if dtype != DT_BF16 {
                 let mut message = ChunkSeq::new[u8]();
                 message.extend(in what.as_slice());
                 put(inout message, in " must be a Bf16 K/V step, found ");
@@ -2712,7 +2729,7 @@ fn pool_op(
             let mut want_shape = ChunkSeq::new[u32]();
             want_shape.push(kv_heads);
             want_shape.push(head_dim);
-            let same = step_shape.len() == 2
+            let same = step_shape.len() == MATRIX_RANK
                 && u32_at(in step_shape, 0) == kv_heads
                 && u32_at(in step_shape, 1) == head_dim;
             if !same {
@@ -2757,7 +2774,7 @@ fn pool_op(
             return state.unknown;
         }
         let query_shape = ty_items(in state, arg1_ty);
-        if query_shape.len() != 2 || u32_at(in query_shape, 1) != head_dim {
+        if query_shape.len() != MATRIX_RANK || u32_at(in query_shape, 1) != head_dim {
             let mut message = ChunkSeq::new[u8]();
             put(inout message, in "KvCachePool::attend: queries must be [QHeads, ");
             put_dim(in state, inout message, head_dim);
@@ -2798,7 +2815,7 @@ fn let_statement(
     value: u32
 ) {
     let mut annotated = NONE;
-    if type_at(in ast, annotation).kind != 5 {
+    if type_at(in ast, annotation).kind != TYPE_INFER {
         let declared = scope_ty(inout state, in ctx, in ast, annotation);
         if declared == NONE {
             let code = err_code(in state);
@@ -2845,21 +2862,21 @@ pub fn expr(inout state: St, inout ctx: Cx, in ast: Ast, expr_id: u32, expected:
     let kind = node.kind;
     let start = widen_u64(node.start);
     let end = widen_u64(node.end);
-    if kind == 1 {
+    if kind == EX_LITERAL {
         let lit = lit_at(in ast, node.a);
         // Int, or WideInt past `i128::MAX` (both "int" to Rust).
-        if lit.kind == 1 || lit.kind == 5 {
+        if lit.kind == LIT_INT || lit.kind == LIT_WIDE_INT {
             return ty_named(inout state, T_BASE, state.int_name);
         }
-        if lit.kind == 2 {
+        if lit.kind == LIT_FLOAT {
             return ty_named(inout state, T_BASE, state.f64_name);
         }
-        if lit.kind == 3 {
+        if lit.kind == LIT_BOOL {
             return ty_named(inout state, T_BASE, state.bool_name);
         }
         return ty_named(inout state, T_BASE, state.string_name);
     }
-    if kind == 2 {
+    if kind == EX_NAME {
         let name = nm(in state, node.a);
         let local_ty = lookup(in ctx, name);
         if local_ty != NONE {
@@ -2867,7 +2884,7 @@ pub fn expr(inout state: St, inout ctx: Cx, in ast: Ast, expr_id: u32, expected:
         }
         return function_value(inout state, in ctx, name, start, end);
     }
-    if kind == 3 {
+    if kind == EX_TUPLE {
         let count = list_len(in ast, node.a);
         let expected_node = ty_node(in state, expected);
         let match_expected = expected != NONE
@@ -2884,7 +2901,7 @@ pub fn expr(inout state: St, inout ctx: Cx, in ast: Ast, expr_id: u32, expected:
         }
         return mk_ty(inout state, T_TUPLE, 0, 0, in items);
     }
-    if kind == 4 {
+    if kind == EX_STRUCT {
         return struct_literal(
             inout state,
             inout ctx,
@@ -2895,11 +2912,11 @@ pub fn expr(inout state: St, inout ctx: Cx, in ast: Ast, expr_id: u32, expected:
             expected
         );
     }
-    if kind == 5 {
+    if kind == EX_BLOCK {
         ctx.env_marks.push(ctx.env_names.len());
         for i in 0..list_len(in ast, node.a) {
             let stmt = stmtn(in ast, list_at(in ast, node.a, i));
-            if stmt.kind == 1 {
+            if stmt.kind == STMT_LET {
                 let_statement(inout state, inout ctx, in ast, stmt.pat, stmt.ty, stmt.value);
             } else {
                 let stmt_ty = expr(inout state, inout ctx, in ast, stmt.value, NONE);
@@ -2912,14 +2929,14 @@ pub fn expr(inout state: St, inout ctx: Cx, in ast: Ast, expr_id: u32, expected:
         env_pop(inout ctx);
         return block_ty;
     }
-    if kind == 6 {
+    if kind == EX_CALL {
         return call(inout state, inout ctx, in ast, expr_id, expected);
     }
-    if kind == 7 {
+    if kind == EX_FIELD {
         let base_ty = expr(inout state, inout ctx, in ast, node.a, NONE);
         return field(inout state, in ctx, base_ty, nm(in state, node.b), start, end);
     }
-    if kind == 8 {
+    if kind == EX_INDEX {
         let base_ty = expr(inout state, inout ctx, in ast, node.a, NONE);
         let index_ty = expr(inout state, inout ctx, in ast, node.b, NONE);
         if has_tensor(in state, base_ty) {
@@ -2933,7 +2950,7 @@ pub fn expr(inout state: St, inout ctx: Cx, in ast: Ast, expr_id: u32, expected:
         }
         return state.unknown;
     }
-    if kind == 9 {
+    if kind == EX_TRY {
         let operand_ty = expr(inout state, inout ctx, in ast, node.a, NONE);
         let inner_node = ty_node(in state, operand_ty);
         if inner_node.kind == T_ADT
@@ -2944,12 +2961,12 @@ pub fn expr(inout state: St, inout ctx: Cx, in ast: Ast, expr_id: u32, expected:
         }
         return state.unknown;
     }
-    if kind == 10 {
+    if kind == EX_UNARY {
         let operand_ty = expr(inout state, inout ctx, in ast, node.b, NONE);
         no_operator(inout state, operand_ty, start, end);
         return state.unknown;
     }
-    if kind == 11 {
+    if kind == EX_BINARY {
         let lhs_ty = expr(inout state, inout ctx, in ast, node.b, NONE);
         let rhs_ty = expr(inout state, inout ctx, in ast, node.c, NONE);
         no_operator(inout state, lhs_ty, start, end);
@@ -2959,7 +2976,7 @@ pub fn expr(inout state: St, inout ctx: Cx, in ast: Ast, expr_id: u32, expected:
         }
         return state.unknown;
     }
-    if kind == 12 {
+    if kind == EX_ASSIGN {
         let target_ty = expr(inout state, inout ctx, in ast, node.b, NONE);
         let value_ty = expr(inout state, inout ctx, in ast, node.c, target_ty);
         expect_s(
@@ -2973,7 +2990,7 @@ pub fn expr(inout state: St, inout ctx: Cx, in ast: Ast, expr_id: u32, expected:
         );
         return state.unit;
     }
-    if kind == 13 {
+    if kind == EX_IF {
         let cond_ty = expr(inout state, inout ctx, in ast, node.a, NONE);
         let then_ty = expr(inout state, inout ctx, in ast, node.b, expected);
         if node.c == NONE {
@@ -2994,13 +3011,13 @@ pub fn expr(inout state: St, inout ctx: Cx, in ast: Ast, expr_id: u32, expected:
             in "the else branch"
         );
     }
-    if kind == 14 {
+    if kind == EX_MATCH {
         let scrutinee = expr(inout state, inout ctx, in ast, node.a, NONE);
         let mut result = NONE;
         let arm_count = list_len(in ast, node.b) >> 1;
         for i in 0..arm_count {
-            let arm_pat = list_at(in ast, node.b, wrapping_mul(i, 2));
-            let body = list_at(in ast, node.b, inc(wrapping_mul(i, 2)));
+            let arm_pat = list_at(in ast, node.b, wrapping_mul(i, PAIR));
+            let body = list_at(in ast, node.b, inc(wrapping_mul(i, PAIR)));
             ctx.env_marks.push(ctx.env_names.len());
             pattern(inout state, inout ctx, in ast, arm_pat, scrutinee);
             let mut want = expected;
@@ -3025,11 +3042,11 @@ pub fn expr(inout state: St, inout ctx: Cx, in ast: Ast, expr_id: u32, expected:
         }
         return or_unknown(in state, result);
     }
-    if kind == 17 {
+    if kind == EX_LOOP {
         let operand_ty = expr(inout state, inout ctx, in ast, node.a, NONE);
         return state.unknown;
     }
-    if kind == 18 {
+    if kind == EX_FOR {
         let element = expr(inout state, inout ctx, in ast, node.b, NONE);
         ctx.env_marks.push(ctx.env_names.len());
         pattern(inout state, inout ctx, in ast, node.a, element);
@@ -3037,7 +3054,7 @@ pub fn expr(inout state: St, inout ctx: Cx, in ast: Ast, expr_id: u32, expected:
         env_pop(inout ctx);
         return state.unit;
     }
-    if kind == 19 {
+    if kind == EX_RANGE {
         let range_start_ty = expr(inout state, inout ctx, in ast, node.a, NONE);
         let range_end_ty = expr(inout state, inout ctx, in ast, node.b, range_start_ty);
         return join(
@@ -3050,13 +3067,13 @@ pub fn expr(inout state: St, inout ctx: Cx, in ast: Ast, expr_id: u32, expected:
             in "the range end"
         );
     }
-    if kind == 20 || kind == 21 {
+    if kind == EX_BREAK || kind == EX_RETURN {
         if node.a != NONE {
             let value_ty = expr(inout state, inout ctx, in ast, node.a, NONE);
         }
         return state.unknown;
     }
-    if kind == 15 {
+    if kind == EX_CLOSURE {
         ctx.env_marks.push(ctx.env_names.len());
         let mut param_tys = ChunkSeq::new[u32]();
         for i in 0..list_len(in ast, node.a) {
@@ -3088,12 +3105,12 @@ pub fn expr(inout state: St, inout ctx: Cx, in ast: Ast, expr_id: u32, expected:
         }
         return mk_ty(inout state, T_FN, 0, fn_ret_ty, in param_tys);
     }
-    if kind == 16 {
+    if kind == EX_HANDLE {
         let handled_effect = effectn(in ast, node.a);
         let effect_name = nm(in state, handled_effect.name);
         if effect_name == state.tensor_name || effect_name == state.kv_pool_name {
             let mut message = ChunkSeq::new[u8]();
-            message.push(39);
+            message.push(APOSTROPHE);
             state.names.write(effect_name, inout message);
             put(
                 inout message,
@@ -3169,7 +3186,7 @@ fn check_body(inout state: St, inout ctx: Cx, in ast: Ast, fn_id: u32, row: u32)
         let mut context = ChunkSeq::new[u8]();
         put(inout context, in "body of '");
         state.names.write(nm(in state, func.name), inout context);
-        context.push(39);
+        context.push(APOSTROPHE);
         expect(
             inout state,
             in ctx,
@@ -3213,7 +3230,7 @@ pub fn analyze(inout state: St, inout ctx: Cx, in ast: Ast) {
     adt_kinds(inout state, inout ctx, in ast);
     for i in 0..ast.m_items.len() {
         let item = item_at(in ast, i);
-        if item.kind == 3 {
+        if item.kind == ITEM_EFFECT {
             let effect_decl = effdecln(in ast, item.node);
             let mut mentions = fns_mention(inout state, in ast, effect_decl.ops);
             for generic_idx in 0..list_len(in ast, effect_decl.generics) {
@@ -3245,7 +3262,7 @@ pub fn analyze(inout state: St, inout ctx: Cx, in ast: Ast) {
                     in message
                 );
             }
-        } else if item.kind == 4 {
+        } else if item.kind == ITEM_IMPL {
             let impl_node = impln(in ast, item.node);
             if type_mentions(in state, in ast, impl_node.ty)
                 || fns_mention(inout state, in ast, impl_node.methods)
@@ -3265,7 +3282,7 @@ pub fn analyze(inout state: St, inout ctx: Cx, in ast: Ast) {
                     in "impl blocks may not mention tensor types; use top-level functions (this slice)"
                 );
             }
-        } else if item.kind == 6 {
+        } else if item.kind == ITEM_CONFORMANCE {
             let conf = confn(in ast, item.node);
             if fns_mention(inout state, in ast, conf.methods)
                 || type_mentions(in state, in ast, conf.self_ty)
@@ -3278,7 +3295,7 @@ pub fn analyze(inout state: St, inout ctx: Cx, in ast: Ast) {
                     in "trait implementations may not mention tensor types (this slice)"
                 );
             }
-        } else if item.kind == 5 {
+        } else if item.kind == ITEM_TRAIT {
             let trait_node = traitn(in ast, item.node);
             if fns_mention(inout state, in ast, trait_node.methods) {
                 err_s(
@@ -3294,7 +3311,7 @@ pub fn analyze(inout state: St, inout ctx: Cx, in ast: Ast) {
     adt_infos(inout state, inout ctx, in ast);
     for i in 0..ast.m_items.len() {
         let item = item_at(in ast, i);
-        if item.kind == 2 {
+        if item.kind == ITEM_FN {
             signature(inout state, inout ctx, in ast, item.node);
         }
     }
@@ -3302,14 +3319,14 @@ pub fn analyze(inout state: St, inout ctx: Cx, in ast: Ast) {
     let mut fns = ChunkSeq::new[u32]();
     for i in 0..ast.m_items.len() {
         let item = item_at(in ast, i);
-        if item.kind == 2
+        if item.kind == ITEM_FN
             && at32(in ctx.sig_rows, (nm(in state, fnn(in ast, item.node).name))) != NONE
         {
             fns.push(item.node);
         }
     }
     let base = state.diag_codes.len();
-    for round in 0..17 {
+    for round in 0..inc(PRECONDITION_ROUNDS) {
         diag_truncate_to(inout state, base);
         elab_clear(inout ctx);
         let mut changed = false;
@@ -3318,9 +3335,9 @@ pub fn analyze(inout state: St, inout ctx: Cx, in ast: Ast) {
             let func = fnn(in ast, fn_id);
             let row = at32(in ctx.sig_rows, (nm(in state, func.name)));
             check_body(inout state, inout ctx, in ast, fn_id, row);
-            if ctx.body_obs.len() > 64 {
+            if ctx.body_obs.len() > MAX_PRECONDITIONS {
                 let mut message = ChunkSeq::new[u8]();
-                message.push(39);
+                message.push(APOSTROPHE);
                 state.names.write(nm(in state, func.name), inout message);
                 put(inout message, in "' infers more than 64 dimension preconditions");
                 push_diag(
@@ -3346,7 +3363,7 @@ pub fn analyze(inout state: St, inout ctx: Cx, in ast: Ast) {
         if !changed {
             break;
         }
-        if round == 16 {
+        if round == PRECONDITION_ROUNDS {
             let mut span_start: u64 = 0;
             let mut span_end: u64 = 0;
             if fns.len() > 0 {

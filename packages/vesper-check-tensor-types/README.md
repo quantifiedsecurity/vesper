@@ -25,6 +25,7 @@ its generics, parameters, result, KV pool and obligations.
 | `src/subst.ves` | `infer.rs` `Subst`, `unify`, `settle` | association-list substitution with mark/undo instead of clone |
 | `src/infer.ves` | `infer.rs` signatures, bodies, tensor and pool ops, `analyze` | the same arms in the same order |
 | `src/lib.ves` | | input decoder and report writer |
+| `src/codes.ves` | `codes`, `dim::MAX_DIM` | the named values the modules share (kinds, tags, codes, ASCII bytes) |
 
 ## Tests
 

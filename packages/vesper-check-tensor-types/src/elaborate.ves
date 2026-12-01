@@ -13,10 +13,19 @@ use self::kinds::{
     clausen, effdecln, impln, traitn, confn, item_at, is_wire_integer, elab_find
 };
 
-const NONE: u32 = 4294967295;
-const NONE64: u64 = 4294967295;
-const KD_DIM: u8 = 0;
-const KD_TYPE: u8 = 2;
+use self::codes::{
+    NONE, NONE64, MAX_RANK, KD_DIM, KD_TYPE, ELAB_REMOVED, ELAB_DIMS, ELAB_SHAPE, ITEM_ADT, ITEM_FN,
+    ITEM_EFFECT, ITEM_IMPL, ITEM_TRAIT, ITEM_CONFORMANCE, EX_LITERAL, EX_NAME, EX_TUPLE, EX_STRUCT,
+    EX_BLOCK, EX_CALL, EX_FIELD, EX_INDEX, EX_TRY, EX_UNARY, EX_BINARY, EX_ASSIGN, EX_IF, EX_MATCH,
+    EX_CLOSURE, EX_HANDLE, EX_LOOP, EX_FOR, EX_RANGE, EX_BREAK, EX_RETURN, TYPE_NAMED, TYPE_TUPLE,
+    TYPE_FUNCTION, TYPE_ROW, TYPE_INFER, STMT_LET, PAIR, OPEN_PAREN, CLOSE_PAREN, OPEN_BRACKET,
+    CLOSE_BRACKET, NEWLINE
+};
+
+// Synthetic spans start this far past the module's last span (`1 << 20` in
+// elaborate.rs), and each takes `SPAN_STRIDE` offsets.
+const SYNTHETIC_BASE_OFFSET: u64 = 1048576;
+const SPAN_STRIDE: u64 = 2;
 
 struct ElabOut {
     next: u64,
@@ -38,7 +47,7 @@ fn elab_out_new(base: u64) -> ElabOut {
 
 fn alloc_span(inout elab: ElabOut, orig_start: u64, orig_end: u64) -> u64 {
     let syn_start = elab.next;
-    elab.next = add(syn_start, 2);
+    elab.next = add(syn_start, SPAN_STRIDE);
     elab.syn_starts.push(syn_start);
     elab.orig_starts.push(orig_start);
     elab.orig_ends.push(orig_end);
@@ -60,22 +69,22 @@ fn is_erased_adt_kind(in ctx: Cx, name_sym: u32, idx: u64) -> bool {
 
 fn put_raw_ty(in state: St, in ast: Ast, ty: u32, inout r#out: ChunkSeq[u8]) {
     let node = type_at(in ast, ty);
-    if node.kind == 1 {
+    if node.kind == TYPE_NAMED {
         let name = nm(in state, node.a);
         state.names.write(name, inout r#out);
         let arg_count = list_len(in ast, node.b);
         if arg_count > 0 {
-            r#out.push(91);
+            r#out.push(OPEN_BRACKET);
             for i in 0..arg_count {
                 if i > 0 {
                     put(inout r#out, in ", ");
                 }
                 put_raw_ty(in state, in ast, list_at(in ast, node.b, i), inout r#out);
             }
-            r#out.push(93);
+            r#out.push(CLOSE_BRACKET);
         }
-    } else if node.kind == 2 {
-        r#out.push(40);
+    } else if node.kind == TYPE_TUPLE {
+        r#out.push(OPEN_PAREN);
         let elem_count = list_len(in ast, node.a);
         for i in 0..elem_count {
             if i > 0 {
@@ -83,11 +92,11 @@ fn put_raw_ty(in state: St, in ast: Ast, ty: u32, inout r#out: ChunkSeq[u8]) {
             }
             put_raw_ty(in state, in ast, list_at(in ast, node.a, i), inout r#out);
         }
-        r#out.push(41);
-    } else if node.kind == 5 {
-        r#out.push(91);
-        r#out.push(93);
-        r#out.push(91);
+        r#out.push(CLOSE_PAREN);
+    } else if node.kind == TYPE_INFER {
+        r#out.push(OPEN_BRACKET);
+        r#out.push(CLOSE_BRACKET);
+        r#out.push(OPEN_BRACKET);
         let elem_count = list_len(in ast, node.a);
         for i in 0..elem_count {
             if i > 0 {
@@ -95,7 +104,7 @@ fn put_raw_ty(in state: St, in ast: Ast, ty: u32, inout r#out: ChunkSeq[u8]) {
             }
             put_raw_ty(in state, in ast, list_at(in ast, node.a, i), inout r#out);
         }
-        r#out.push(93);
+        r#out.push(CLOSE_BRACKET);
     } else {
         put(inout r#out, in "_");
     }
@@ -103,7 +112,7 @@ fn put_raw_ty(in state: St, in ast: Ast, ty: u32, inout r#out: ChunkSeq[u8]) {
 
 fn put_erased_ty(in state: St, in ctx: Cx, in ast: Ast, ty: u32, inout r#out: ChunkSeq[u8]) {
     let node = type_at(in ast, ty);
-    if node.kind == 1 {
+    if node.kind == TYPE_NAMED {
         let name = nm(in state, node.a);
         let arg_count = list_len(in ast, node.b);
         if spells(in state, name, in "Tensor")
@@ -128,7 +137,7 @@ fn put_erased_ty(in state: St, in ctx: Cx, in ast: Ast, ty: u32, inout r#out: Ch
                 continue;
             }
             if first {
-                r#out.push(91);
+                r#out.push(OPEN_BRACKET);
                 first = false;
             } else {
                 put(inout r#out, in ", ");
@@ -136,10 +145,10 @@ fn put_erased_ty(in state: St, in ctx: Cx, in ast: Ast, ty: u32, inout r#out: Ch
             put_erased_ty(in state, in ctx, in ast, list_at(in ast, node.b, i), inout r#out);
         }
         if !first {
-            r#out.push(93);
+            r#out.push(CLOSE_BRACKET);
         }
-    } else if node.kind == 2 {
-        r#out.push(40);
+    } else if node.kind == TYPE_TUPLE {
+        r#out.push(OPEN_PAREN);
         let elem_count = list_len(in ast, node.a);
         for i in 0..elem_count {
             if i > 0 {
@@ -147,8 +156,8 @@ fn put_erased_ty(in state: St, in ctx: Cx, in ast: Ast, ty: u32, inout r#out: Ch
             }
             put_erased_ty(in state, in ctx, in ast, list_at(in ast, node.a, i), inout r#out);
         }
-        r#out.push(41);
-    } else if node.kind == 3 {
+        r#out.push(CLOSE_PAREN);
+    } else if node.kind == TYPE_FUNCTION {
         put(inout r#out, in "fn(");
         let param_count = list_len(in ast, node.a) >> 1;
         for i in 0..param_count {
@@ -159,7 +168,7 @@ fn put_erased_ty(in state: St, in ctx: Cx, in ast: Ast, ty: u32, inout r#out: Ch
                 in state,
                 in ctx,
                 in ast,
-                list_at(in ast, node.a, inc(wrapping_mul(i, 2))),
+                list_at(in ast, node.a, inc(wrapping_mul(i, PAIR))),
                 inout r#out
             );
         }
@@ -172,7 +181,7 @@ fn put_erased_ty(in state: St, in ctx: Cx, in ast: Ast, ty: u32, inout r#out: Ch
                 put_erased_row(in state, in ctx, in ast, node.c, inout r#out);
             }
         }
-    } else if node.kind == 4 {
+    } else if node.kind == TYPE_ROW {
         put_erased_row(in state, in ctx, in ast, node.a, inout r#out);
     } else {
         put(inout r#out, in "_");
@@ -196,14 +205,20 @@ fn put_erased_effect(
     if !spells(in state, effect_name, in "KvCachePool") {
         let arg_count = list_len(in ast, effect.args);
         if arg_count > 0 {
-            r#out.push(91);
+            r#out.push(OPEN_BRACKET);
             for j in 0..arg_count {
                 if j > 0 {
                     put(inout r#out, in ", ");
                 }
-                put_erased_ty(in state, in ctx, in ast, list_at(in ast, effect.args, j), inout r#out);
+                put_erased_ty(
+                    in state,
+                    in ctx,
+                    in ast,
+                    list_at(in ast, effect.args, j),
+                    inout r#out
+                );
             }
-            r#out.push(93);
+            r#out.push(CLOSE_BRACKET);
         }
     }
 }
@@ -236,13 +251,13 @@ fn max_end(in ast: Ast) -> u64 {
     for i in 0..ast.m_items.len() {
         let item = item_at(in ast, i);
         let mut end: u64 = 0;
-        if item.kind == 1 {
+        if item.kind == ITEM_ADT {
             end = widen_u64(adtn(in ast, item.node).end);
-        } else if item.kind == 2 {
+        } else if item.kind == ITEM_FN {
             end = widen_u64(fnn(in ast, item.node).end);
-        } else if item.kind == 3 {
+        } else if item.kind == ITEM_EFFECT {
             end = widen_u64(effdecln(in ast, item.node).end);
-        } else if item.kind == 4 {
+        } else if item.kind == ITEM_IMPL {
             let impl_node = impln(in ast, item.node);
             for j in 0..list_len(in ast, impl_node.methods) {
                 let method_end = widen_u64(fnn(in ast, list_at(in ast, impl_node.methods, j)).end);
@@ -250,9 +265,9 @@ fn max_end(in ast: Ast) -> u64 {
                     end = method_end;
                 }
             }
-        } else if item.kind == 5 {
+        } else if item.kind == ITEM_TRAIT {
             end = widen_u64(traitn(in ast, item.node).end);
-        } else if item.kind == 6 {
+        } else if item.kind == ITEM_CONFORMANCE {
             end = widen_u64(confn(in ast, item.node).end);
         }
         if end > latest_end {
@@ -339,7 +354,7 @@ fn emit_dims_value(
     push_decimal(inout r#out, rank_span);
     put(inout r#out, in "..");
     push_decimal(inout r#out, inc(rank_span));
-    for i in 0..4 {
+    for i in 0..MAX_RANK {
         put(inout r#out, in ", d");
         push_decimal(inout r#out, i);
         put(inout r#out, in ": ");
@@ -368,7 +383,7 @@ fn emit_expr(in state: St, in ctx: Cx, in ast: Ast, expr_id: u32, inout elab: El
     let kind = node.kind;
     let expr_start = widen_u64(node.start);
     let expr_end = widen_u64(node.end);
-    if kind == 1 || kind == 2 {
+    if kind == EX_LITERAL || kind == EX_NAME {
         put(inout elab.r#out, in "E");
         push_decimal(inout elab.r#out, widen_u64(kind));
         put(inout elab.r#out, in "@");
@@ -377,7 +392,7 @@ fn emit_expr(in state: St, in ctx: Cx, in ast: Ast, expr_id: u32, inout elab: El
         push_decimal(inout elab.r#out, expr_end);
         return;
     }
-    if kind == 3 {
+    if kind == EX_TUPLE {
         put(inout elab.r#out, in "(");
         let elem_count = list_len(in ast, node.a);
         for i in 0..elem_count {
@@ -392,7 +407,7 @@ fn emit_expr(in state: St, in ctx: Cx, in ast: Ast, expr_id: u32, inout elab: El
         push_decimal(inout elab.r#out, expr_end);
         return;
     }
-    if kind == 4 {
+    if kind == EX_STRUCT {
         state.names.write(nm(in state, node.a), inout elab.r#out);
         put(inout elab.r#out, in "{");
         let field_count = list_len(in ast, node.b) >> 1;
@@ -400,15 +415,16 @@ fn emit_expr(in state: St, in ctx: Cx, in ast: Ast, expr_id: u32, inout elab: El
             if i > 0 {
                 put(inout elab.r#out, in ", ");
             }
-            state
-                .names
-                .write(nm(in state, list_at(in ast, node.b, wrapping_mul(i, 2))), inout elab.r#out);
+            state.names.write(
+                nm(in state, list_at(in ast, node.b, wrapping_mul(i, PAIR))),
+                inout elab.r#out
+            );
             put(inout elab.r#out, in ": ");
             emit_expr(
                 in state,
                 in ctx,
                 in ast,
-                list_at(in ast, node.b, inc(wrapping_mul(i, 2))),
+                list_at(in ast, node.b, inc(wrapping_mul(i, PAIR))),
                 inout elab
             );
         }
@@ -418,14 +434,14 @@ fn emit_expr(in state: St, in ctx: Cx, in ast: Ast, expr_id: u32, inout elab: El
         push_decimal(inout elab.r#out, expr_end);
         return;
     }
-    if kind == 5 {
+    if kind == EX_BLOCK {
         put(inout elab.r#out, in "{");
         for i in 0..list_len(in ast, node.a) {
             if i > 0 {
                 put(inout elab.r#out, in "; ");
             }
             let stmt = stmtn(in ast, list_at(in ast, node.a, i));
-            if stmt.kind == 1 {
+            if stmt.kind == STMT_LET {
                 put(inout elab.r#out, in "let:");
                 put_erased_ty(in state, in ctx, in ast, stmt.ty, inout elab.r#out);
                 put(inout elab.r#out, in "=");
@@ -442,20 +458,20 @@ fn emit_expr(in state: St, in ctx: Cx, in ast: Ast, expr_id: u32, inout elab: El
         push_decimal(inout elab.r#out, expr_end);
         return;
     }
-    if kind == 6 {
+    if kind == EX_CALL {
         let elab_idx = elab_find(in ctx, expr_start, expr_end);
         let elab_kind = if elab_idx == NONE64 {
-            0
+            ELAB_REMOVED
         } else {
             u8_at(in ctx.elab_kinds, elab_idx)
         };
         put(inout elab.r#out, in "call(");
         emit_expr(in state, in ctx, in ast, node.a, inout elab);
         let type_arg_count = list_len(in ast, node.b);
-        if elab_kind == 1 {
+        if elab_kind == ELAB_DIMS {
             let callee = expr_at(in ast, node.a);
             let mut filtered = false;
-            if callee.kind == 2 {
+            if callee.kind == EX_NAME {
                 let row = at32(in ctx.sig_rows, nm(in state, callee.a));
                 if row != NONE {
                     let generic_count = w(u32_at(in ctx.sig_generic_counts, w(row)));
@@ -479,9 +495,9 @@ fn emit_expr(in state: St, in ctx: Cx, in ast: Ast, expr_id: u32, inout elab: El
                             }
                         }
                         if !first {
-                            elab.r#out.push(91);
+                            elab.r#out.push(OPEN_BRACKET);
                             elab.r#out.extend(in type_args_text.as_slice());
-                            elab.r#out.push(93);
+                            elab.r#out.push(CLOSE_BRACKET);
                         }
                         filtered = true;
                     }
@@ -526,7 +542,7 @@ fn emit_expr(in state: St, in ctx: Cx, in ast: Ast, expr_id: u32, inout elab: El
                     inout elab
                 );
             }
-        } else if elab_kind == 2 {
+        } else if elab_kind == ELAB_SHAPE {
             for i in 0..list_len(in ast, node.c) {
                 put(inout elab.r#out, in ", ");
                 emit_expr(
@@ -584,7 +600,7 @@ fn emit_expr(in state: St, in ctx: Cx, in ast: Ast, expr_id: u32, inout elab: El
         push_decimal(inout elab.r#out, expr_end);
         return;
     }
-    if kind == 7 || kind == 9 || kind == 17 {
+    if kind == EX_FIELD || kind == EX_TRY || kind == EX_LOOP {
         put(inout elab.r#out, in "U");
         push_decimal(inout elab.r#out, widen_u64(kind));
         put(inout elab.r#out, in "(");
@@ -595,7 +611,7 @@ fn emit_expr(in state: St, in ctx: Cx, in ast: Ast, expr_id: u32, inout elab: El
         push_decimal(inout elab.r#out, expr_end);
         return;
     }
-    if kind == 10 {
+    if kind == EX_UNARY {
         put(inout elab.r#out, in "Un(");
         emit_expr(in state, in ctx, in ast, node.b, inout elab);
         put(inout elab.r#out, in ")@");
@@ -604,7 +620,7 @@ fn emit_expr(in state: St, in ctx: Cx, in ast: Ast, expr_id: u32, inout elab: El
         push_decimal(inout elab.r#out, expr_end);
         return;
     }
-    if kind == 8 || kind == 19 {
+    if kind == EX_INDEX || kind == EX_RANGE {
         put(inout elab.r#out, in "B");
         push_decimal(inout elab.r#out, widen_u64(kind));
         put(inout elab.r#out, in "(");
@@ -617,7 +633,7 @@ fn emit_expr(in state: St, in ctx: Cx, in ast: Ast, expr_id: u32, inout elab: El
         push_decimal(inout elab.r#out, expr_end);
         return;
     }
-    if kind == 11 || kind == 12 {
+    if kind == EX_BINARY || kind == EX_ASSIGN {
         put(inout elab.r#out, in "Op");
         push_decimal(inout elab.r#out, widen_u64(kind));
         put(inout elab.r#out, in "(");
@@ -630,7 +646,7 @@ fn emit_expr(in state: St, in ctx: Cx, in ast: Ast, expr_id: u32, inout elab: El
         push_decimal(inout elab.r#out, expr_end);
         return;
     }
-    if kind == 13 {
+    if kind == EX_IF {
         put(inout elab.r#out, in "if(");
         emit_expr(in state, in ctx, in ast, node.a, inout elab);
         put(inout elab.r#out, in ", ");
@@ -645,7 +661,7 @@ fn emit_expr(in state: St, in ctx: Cx, in ast: Ast, expr_id: u32, inout elab: El
         push_decimal(inout elab.r#out, expr_end);
         return;
     }
-    if kind == 14 {
+    if kind == EX_MATCH {
         put(inout elab.r#out, in "match(");
         emit_expr(in state, in ctx, in ast, node.a, inout elab);
         let arm_count = list_len(in ast, node.b) >> 1;
@@ -655,7 +671,7 @@ fn emit_expr(in state: St, in ctx: Cx, in ast: Ast, expr_id: u32, inout elab: El
                 in state,
                 in ctx,
                 in ast,
-                list_at(in ast, node.b, inc(wrapping_mul(i, 2))),
+                list_at(in ast, node.b, inc(wrapping_mul(i, PAIR))),
                 inout elab
             );
         }
@@ -665,7 +681,7 @@ fn emit_expr(in state: St, in ctx: Cx, in ast: Ast, expr_id: u32, inout elab: El
         push_decimal(inout elab.r#out, expr_end);
         return;
     }
-    if kind == 18 {
+    if kind == EX_FOR {
         put(inout elab.r#out, in "for(");
         emit_expr(in state, in ctx, in ast, node.b, inout elab);
         put(inout elab.r#out, in ", ");
@@ -676,7 +692,7 @@ fn emit_expr(in state: St, in ctx: Cx, in ast: Ast, expr_id: u32, inout elab: El
         push_decimal(inout elab.r#out, expr_end);
         return;
     }
-    if kind == 20 || kind == 21 {
+    if kind == EX_BREAK || kind == EX_RETURN {
         put(inout elab.r#out, in "J");
         push_decimal(inout elab.r#out, widen_u64(kind));
         put(inout elab.r#out, in "(");
@@ -689,7 +705,7 @@ fn emit_expr(in state: St, in ctx: Cx, in ast: Ast, expr_id: u32, inout elab: El
         push_decimal(inout elab.r#out, expr_end);
         return;
     }
-    if kind == 15 {
+    if kind == EX_CLOSURE {
         put(inout elab.r#out, in "fn(");
         for i in 0..list_len(in ast, node.a) {
             if i > 0 {
@@ -720,7 +736,7 @@ fn emit_expr(in state: St, in ctx: Cx, in ast: Ast, expr_id: u32, inout elab: El
         push_decimal(inout elab.r#out, expr_end);
         return;
     }
-    if kind == 16 {
+    if kind == EX_HANDLE {
         put(inout elab.r#out, in "handle(");
         put_erased_effect(in state, in ctx, in ast, node.a, inout elab.r#out);
         if node.b != NONE {
@@ -752,14 +768,14 @@ fn emit_expr(in state: St, in ctx: Cx, in ast: Ast, expr_id: u32, inout elab: El
 }
 
 pub fn elaborate_report(in state: St, in ctx: Cx, in ast: Ast) -> ChunkSeq[u8] {
-    let base = add(max_end(in ast), 1048576);
+    let base = add(max_end(in ast), SYNTHETIC_BASE_OFFSET);
     let mut elab = elab_out_new(base);
     put(inout elab.r#out, in "base ");
     push_decimal(inout elab.r#out, base);
-    elab.r#out.push(10);
+    elab.r#out.push(NEWLINE);
     for i in 0..ast.m_items.len() {
         let item = item_at(in ast, i);
-        if item.kind == 1 {
+        if item.kind == ITEM_ADT {
             let adt = adtn(in ast, item.node);
             let adt_name = nm(in state, adt.name);
             put(inout elab.r#out, in "ADT ");
@@ -772,7 +788,7 @@ pub fn elaborate_report(in state: St, in ctx: Cx, in ast: Ast) -> ChunkSeq[u8] {
                     state.names.write(nm(in state, generic.name), inout elab.r#out);
                 }
             }
-            elab.r#out.push(10);
+            elab.r#out.push(NEWLINE);
             for variant_idx in 0..list_len(in ast, adt.variants) {
                 let variant = variantn(in ast, list_at(in ast, adt.variants, variant_idx));
                 put(inout elab.r#out, in " V ");
@@ -782,21 +798,21 @@ pub fn elaborate_report(in state: St, in ctx: Cx, in ast: Ast) -> ChunkSeq[u8] {
                     put(inout elab.r#out, in " ");
                     put_erased_ty(in state, in ctx, in ast, field.ty, inout elab.r#out);
                 }
-                elab.r#out.push(10);
+                elab.r#out.push(NEWLINE);
             }
-        } else if item.kind == 2 {
+        } else if item.kind == ITEM_FN {
             let func = fnn(in ast, item.node);
             let fn_name = nm(in state, func.name);
             put(inout elab.r#out, in "FN ");
             state.names.write(fn_name, inout elab.r#out);
-            elab.r#out.push(10);
+            elab.r#out.push(NEWLINE);
             let row = at32(in ctx.sig_rows, fn_name);
             if row == NONE {
                 for generic_idx in 0..list_len(in ast, func.generics) {
                     let generic = genericn(in ast, list_at(in ast, func.generics, generic_idx));
                     put(inout elab.r#out, in " G ");
                     state.names.write(nm(in state, generic.name), inout elab.r#out);
-                    elab.r#out.push(10);
+                    elab.r#out.push(NEWLINE);
                 }
                 for param_idx in 0..list_len(in ast, func.params) {
                     let param = paramn(in ast, list_at(in ast, func.params, param_idx));
@@ -808,15 +824,15 @@ pub fn elaborate_report(in state: St, in ctx: Cx, in ast: Ast) -> ChunkSeq[u8] {
                     push_decimal(inout elab.r#out, widen_u64(param.start));
                     put(inout elab.r#out, in "..");
                     push_decimal(inout elab.r#out, widen_u64(param.end));
-                    elab.r#out.push(10);
+                    elab.r#out.push(NEWLINE);
                 }
                 put(inout elab.r#out, in " R ");
                 put_raw_ty(in state, in ast, func.result, inout elab.r#out);
-                elab.r#out.push(10);
+                elab.r#out.push(NEWLINE);
                 if func.body != NONE {
                     put(inout elab.r#out, in " B ");
                     emit_expr(in state, in ctx, in ast, func.body, inout elab);
-                    elab.r#out.push(10);
+                    elab.r#out.push(NEWLINE);
                 }
                 continue;
             }
@@ -844,7 +860,7 @@ pub fn elaborate_report(in state: St, in ctx: Cx, in ast: Ast) -> ChunkSeq[u8] {
                 if keep {
                     put(inout elab.r#out, in " G ");
                     state.names.write(generic_name, inout elab.r#out);
-                    elab.r#out.push(10);
+                    elab.r#out.push(NEWLINE);
                 }
             }
             for k in 0..sig_generic_count {
@@ -859,7 +875,7 @@ pub fn elaborate_report(in state: St, in ctx: Cx, in ast: Ast) -> ChunkSeq[u8] {
                     push_decimal(inout elab.r#out, span);
                     put(inout elab.r#out, in "..");
                     push_decimal(inout elab.r#out, inc(span));
-                    elab.r#out.push(10);
+                    elab.r#out.push(NEWLINE);
                 }
             }
             for param_idx in 0..list_len(in ast, func.params) {
@@ -872,23 +888,23 @@ pub fn elaborate_report(in state: St, in ctx: Cx, in ast: Ast) -> ChunkSeq[u8] {
                 push_decimal(inout elab.r#out, widen_u64(param.start));
                 put(inout elab.r#out, in "..");
                 push_decimal(inout elab.r#out, widen_u64(param.end));
-                elab.r#out.push(10);
+                elab.r#out.push(NEWLINE);
             }
             put(inout elab.r#out, in " R ");
             put_erased_ty(in state, in ctx, in ast, func.result, inout elab.r#out);
-            elab.r#out.push(10);
+            elab.r#out.push(NEWLINE);
             if func.effects != NONE {
                 let effects_row = effectsn(in ast, func.effects);
                 if list_len(in ast, effects_row.instances) > 0 || effects_row.tail != NONE {
                     put(inout elab.r#out, in " E ");
                     put_erased_row(in state, in ctx, in ast, func.effects, inout elab.r#out);
-                    elab.r#out.push(10);
+                    elab.r#out.push(NEWLINE);
                 }
             }
             if func.body != NONE {
                 put(inout elab.r#out, in " B ");
                 emit_expr(in state, in ctx, in ast, func.body, inout elab);
-                elab.r#out.push(10);
+                elab.r#out.push(NEWLINE);
             }
         }
     }
@@ -899,7 +915,7 @@ pub fn elaborate_report(in state: St, in ctx: Cx, in ast: Ast) -> ChunkSeq[u8] {
         push_decimal(inout elab.r#out, u64_at(in elab.orig_starts, i));
         put(inout elab.r#out, in "..");
         push_decimal(inout elab.r#out, u64_at(in elab.orig_ends, i));
-        elab.r#out.push(10);
+        elab.r#out.push(NEWLINE);
     }
     elab.r#out
 }

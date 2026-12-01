@@ -28,16 +28,14 @@ use self::state::{
     has_tensor,
 };
 
-const NONE: u32 = 4294967295;
+use self::codes::{
+    NONE, T_TENSOR, T_LEASE, T_SEQ, T_ADT, T_TUPLE, T_FN, T_VAR, T_UNKNOWN, ARG_TY, ARG_DIM,
+    ARG_DTYPE, DT_BLOCK, DT_VAR_BIT, C_DIM, C_SHAPE, C_INFER, C_DTYPE, PAIR, QUESTION
+};
 
-const T_TENSOR: u8 = 1;
-const T_LEASE: u8 = 2;
-const T_SEQ: u8 = 3;
-const T_ADT: u8 = 4;
-const T_TUPLE: u8 = 5;
-const T_FN: u8 = 6;
-const T_VAR: u8 = 7;
-const T_UNKNOWN: u8 = 9;
+// `Subst::dim` and `Subst::settle` give up after these many rounds.
+const DIM_SUBST_ROUNDS: u64 = 32;
+const SETTLE_ROUNDS: u64 = 16;
 
 pub struct Subst {
     dim_keys: ChunkSeq[u32],
@@ -123,7 +121,7 @@ pub fn set_ty(inout subst: Subst, var: u32, ty: u32) {
 pub fn dim_flexible(in state: St, dim: u32) -> bool {
     for i in 0..widen_u64(dim_node(in state, dim).factor_count) {
         if (state.names.size((dim_var_at(in state, dim, i))) > 0
-            && state.names.byte((dim_var_at(in state, dim, i)), 0) == 63)
+            && state.names.byte((dim_var_at(in state, dim, i)), 0) == QUESTION)
         {
             return true;
         }
@@ -157,7 +155,7 @@ pub fn dim_subst1(inout state: St, in subst: Subst, dim: u32) -> u32 {
 // `Subst::dim`: NONE with `err` set.
 pub fn sub_dim(inout state: St, in subst: Subst, initial: u32) -> u32 {
     let mut dim = initial;
-    for i in 0..32 {
+    for i in 0..DIM_SUBST_ROUNDS {
         let next = dim_subst1(inout state, in subst, dim);
         if next == NONE {
             state.err.clear();
@@ -185,11 +183,11 @@ pub fn sub_dim_or(inout state: St, in subst: Subst, dim: u32) -> u32 {
 }
 
 pub fn sub_dtype(in subst: Subst, dtype: u32) -> u32 {
-    if (dtype >= 2 && (dtype & 1) == 1) {
+    if (dtype >= DT_BLOCK && (dtype & DT_VAR_BIT) == DT_VAR_BIT) {
         let bound = find(
             in subst.dtype_keys,
             in subst.dtype_values,
-            ((wrapping_sub(dtype, 2) >> 1))
+            ((wrapping_sub(dtype, DT_BLOCK) >> 1))
         );
         if bound != NONE {
             return bound;
@@ -227,12 +225,12 @@ pub fn sub_ty(inout state: St, in subst: Subst, ty: u32) -> u32 {
     if node.kind == T_ADT {
         let mut items = ChunkSeq::new[u32]();
         for i in 0..widen_u64(node.arity) {
-            let tag = ty_item(in state, ty, wrapping_mul(i, 2));
-            let id = ty_item(in state, ty, inc(wrapping_mul(i, 2)));
+            let tag = ty_item(in state, ty, wrapping_mul(i, PAIR));
+            let id = ty_item(in state, ty, inc(wrapping_mul(i, PAIR)));
             let mut arg = id;
-            if tag == 0 {
+            if tag == ARG_TY {
                 arg = sub_ty(inout state, in subst, id);
-            } else if tag == 1 {
+            } else if tag == ARG_DIM {
                 arg = sub_dim(inout state, in subst, id);
             } else {
                 arg = sub_dtype(in subst, id);
@@ -296,18 +294,18 @@ pub fn unify_dtype(inout state: St, inout subst: Subst, lhs_raw: u32, rhs_raw: u
     if lhs == rhs {
         return 0;
     }
-    if (lhs >= 2 && (lhs & 1) == 1)
-        && (state.names.size(((wrapping_sub(lhs, 2) >> 1))) > 0
-            && state.names.byte(((wrapping_sub(lhs, 2) >> 1)), 0) == 63)
+    if (lhs >= DT_BLOCK && (lhs & DT_VAR_BIT) == DT_VAR_BIT)
+        && (state.names.size(((wrapping_sub(lhs, DT_BLOCK) >> 1))) > 0
+            && state.names.byte(((wrapping_sub(lhs, DT_BLOCK) >> 1)), 0) == QUESTION)
     {
-        set_dtype(inout subst, (wrapping_sub(lhs, 2) >> 1), rhs);
+        set_dtype(inout subst, (wrapping_sub(lhs, DT_BLOCK) >> 1), rhs);
         return 0;
     }
-    if (rhs >= 2 && (rhs & 1) == 1)
-        && (state.names.size(((wrapping_sub(rhs, 2) >> 1))) > 0
-            && state.names.byte(((wrapping_sub(rhs, 2) >> 1)), 0) == 63)
+    if (rhs >= DT_BLOCK && (rhs & DT_VAR_BIT) == DT_VAR_BIT)
+        && (state.names.size(((wrapping_sub(rhs, DT_BLOCK) >> 1))) > 0
+            && state.names.byte(((wrapping_sub(rhs, DT_BLOCK) >> 1)), 0) == QUESTION)
     {
-        set_dtype(inout subst, (wrapping_sub(rhs, 2) >> 1), lhs);
+        set_dtype(inout subst, (wrapping_sub(rhs, DT_BLOCK) >> 1), lhs);
         return 0;
     }
     let mut message = ChunkSeq::new[u8]();
@@ -316,7 +314,7 @@ pub fn unify_dtype(inout state: St, inout subst: Subst, lhs_raw: u32, rhs_raw: u
     put(inout message, in " differs from ");
     put_dtype(in state, inout message, rhs);
     state.err = message;
-    766
+    C_DTYPE
 }
 
 // `Subst::solve`: bind the single flexible variable of `a` so `a == b`.
@@ -326,7 +324,7 @@ fn solve(inout state: St, inout subst: Subst, a: u32, b: u32) -> bool {
     let mut exp: u32 = 0;
     for i in 0..widen_u64(dim_node(in state, a).factor_count) {
         let var = dim_var_at(in state, a, i);
-        if (state.names.size(var) > 0 && state.names.byte(var, 0) == 63) {
+        if (state.names.size(var) > 0 && state.names.byte(var, 0) == QUESTION) {
             count = inc(count);
             flex_var = var;
             exp = dim_exp_at(in state, a, i);
@@ -350,11 +348,11 @@ fn solve(inout state: St, inout subst: Subst, a: u32, b: u32) -> bool {
 pub fn unify_dim(inout state: St, inout subst: Subst, lhs_raw: u32, rhs_raw: u32) -> u32 {
     let lhs = sub_dim(inout state, in subst, lhs_raw);
     if lhs == NONE {
-        return 762;
+        return C_DIM;
     }
     let rhs = sub_dim(inout state, in subst, rhs_raw);
     if rhs == NONE {
-        return 762;
+        return C_DIM;
     }
     if lhs == rhs {
         return 0;
@@ -372,7 +370,7 @@ pub fn unify_dim(inout state: St, inout subst: Subst, lhs_raw: u32, rhs_raw: u32
     put(inout message, in " differs from ");
     put_dim(in state, inout message, rhs);
     state.err = message;
-    763
+    C_SHAPE
 }
 
 // Prefixes `err` with `prefix` (and a number when `with_n`) and ": ".
@@ -391,11 +389,11 @@ fn prefix_err(inout state: St, in prefix: Str, with_n: bool, n: u64) {
 pub fn unify(inout state: St, inout subst: Subst, exp_raw: u32, act_raw: u32) -> u32 {
     let exp = sub_ty(inout state, in subst, exp_raw);
     if exp == NONE {
-        return 762;
+        return C_DIM;
     }
     let act = sub_ty(inout state, in subst, act_raw);
     if act == NONE {
-        return 762;
+        return C_DIM;
     }
     let exp_node = ty_node(in state, exp);
     let act_node = ty_node(in state, act);
@@ -403,13 +401,15 @@ pub fn unify(inout state: St, inout subst: Subst, exp_raw: u32, act_raw: u32) ->
         return 0;
     }
     if exp_node.kind == T_VAR
-        && (state.names.size(exp_node.primary) > 0 && state.names.byte(exp_node.primary, 0) == 63)
+        && (state.names.size(exp_node.primary) > 0
+            && state.names.byte(exp_node.primary, 0) == QUESTION)
     {
         set_ty(inout subst, exp_node.primary, act);
         return 0;
     }
     if act_node.kind == T_VAR
-        && (state.names.size(act_node.primary) > 0 && state.names.byte(act_node.primary, 0) == 63)
+        && (state.names.size(act_node.primary) > 0
+            && state.names.byte(act_node.primary, 0) == QUESTION)
     {
         set_ty(inout subst, act_node.primary, exp);
         return 0;
@@ -426,7 +426,7 @@ pub fn unify(inout state: St, inout subst: Subst, exp_raw: u32, act_raw: u32) ->
             put(inout message, in " differs from rank ");
             push_decimal(inout message, widen_u64(act_node.arity));
             state.err = message;
-            return 763;
+            return C_SHAPE;
         }
         for i in 0..widen_u64(exp_node.arity) {
             let axis_code = unify_dim(
@@ -468,16 +468,16 @@ pub fn unify(inout state: St, inout subst: Subst, exp_raw: u32, act_raw: u32) ->
         && exp_node.arity == act_node.arity
     {
         for i in 0..widen_u64(exp_node.arity) {
-            let exp_tag = ty_item(in state, exp, wrapping_mul(i, 2));
-            let act_tag = ty_item(in state, act, wrapping_mul(i, 2));
-            let exp_arg = ty_item(in state, exp, inc(wrapping_mul(i, 2)));
-            let act_arg = ty_item(in state, act, inc(wrapping_mul(i, 2)));
+            let exp_tag = ty_item(in state, exp, wrapping_mul(i, PAIR));
+            let act_tag = ty_item(in state, act, wrapping_mul(i, PAIR));
+            let exp_arg = ty_item(in state, exp, inc(wrapping_mul(i, PAIR)));
+            let act_arg = ty_item(in state, act, inc(wrapping_mul(i, PAIR)));
             let mut code: u32 = 0;
-            if exp_tag == 0 && act_tag == 0 {
+            if exp_tag == ARG_TY && act_tag == ARG_TY {
                 code = unify(inout state, inout subst, exp_arg, act_arg);
-            } else if exp_tag == 1 && act_tag == 1 {
+            } else if exp_tag == ARG_DIM && act_tag == ARG_DIM {
                 code = unify_dim(inout state, inout subst, exp_arg, act_arg);
-            } else if exp_tag == 2 && act_tag == 2 {
+            } else if exp_tag == ARG_DTYPE && act_tag == ARG_DTYPE {
                 code = unify_dtype(inout state, inout subst, exp_arg, act_arg);
             }
             if code != 0 {
@@ -512,12 +512,12 @@ pub fn unify(inout state: St, inout subst: Subst, exp_raw: u32, act_raw: u32) ->
         return 0;
     }
     state.err.clear();
-    763
+    C_SHAPE
 }
 
 // `Subst::settle`.
 pub fn settle(inout state: St, inout subst: Subst) -> u32 {
-    for round in 0..16 {
+    for round in 0..SETTLE_ROUNDS {
         if subst.pending_lhs.len() == 0 {
             return 0;
         }
@@ -556,7 +556,7 @@ pub fn settle(inout state: St, inout subst: Subst) -> u32 {
     put(inout message, in " = ");
     put_dim(in state, inout message, rhs_dim);
     state.err = message;
-    764
+    C_INFER
 }
 
 // `unify(..).and_then(|_| settle())`.

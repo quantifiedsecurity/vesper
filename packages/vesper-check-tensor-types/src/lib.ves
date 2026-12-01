@@ -37,7 +37,14 @@ use self::infer::{
 use self::ast_input::{read_ast};
 use self::elaborate::{elaborate_report};
 
-const NONE: u32 = 4294967295;
+use self::codes::{
+    NONE, KD_DIM, KD_DTYPE, OB_EVEN, WIRE_QUANTIZED, WIRE_MISMATCH, PASS_IN, PASS_INOUT, NEWLINE,
+    SPACE
+};
+
+// Input words are 8 bytes; a byte string is padded to a whole word.
+const WORD_BYTES: u64 = 8;
+const WORD_PAD: u64 = 7;
 
 // Reads a length-prefixed byte string into `out`.
 fn read_bytes(inout reader: Reader, in bytes: Slice[u8], inout r#out: ChunkSeq[u8]) {
@@ -47,13 +54,17 @@ fn read_bytes(inout reader: Reader, in bytes: Slice[u8], inout r#out: ChunkSeq[u
         let byte = bytes.try_get(wrapping_add(start, i)).unwrap_or(0);
         r#out.push(byte);
     }
-    reader.pos = wrapping_add(start, wrapping_mul(wrapping_add(n, 7) / 8, 8));
+    reader
+        .pos = wrapping_add(
+            start,
+            wrapping_mul(wrapping_add(n, WORD_PAD) / WORD_BYTES, WORD_BYTES)
+        );
 }
 
 fn put_kind(inout r#out: ChunkSeq[u8], kind: u8) {
-    if kind == 0 {
+    if kind == KD_DIM {
         put(inout r#out, in "Dim");
-    } else if kind == 1 {
+    } else if kind == KD_DTYPE {
         put(inout r#out, in "DType");
     } else {
         put(inout r#out, in "Type");
@@ -93,7 +104,7 @@ fn contains(in list: ChunkSeq[u32], value: u32) -> bool {
 fn put_ob(in state: St, inout r#out: ChunkSeq[u8], ob: Ob) {
     state.names.write(ob.reason, inout r#out);
     put(inout r#out, in ": ");
-    if ob.kind == 0 {
+    if ob.kind == OB_EVEN {
         put_dim(in state, inout r#out, ob.dim);
         put(inout r#out, in " must be even");
     } else {
@@ -115,13 +126,13 @@ fn report(in state: St, in ctx: Cx, inout r#out: ChunkSeq[u8]) {
         push_decimal(inout r#out, u64_at(in state.diag_starts, i));
         put(inout r#out, in "..");
         push_decimal(inout r#out, u64_at(in state.diag_ends, i));
-        r#out.push(32);
+        r#out.push(SPACE);
         let text_start = u64_at(in state.diag_msg_starts, i);
         let text_end = u64_at(in state.diag_msg_ends, i);
         for k in text_start..text_end {
             r#out.push(u8_at(in state.diag_text, k));
         }
-        r#out.push(10);
+        r#out.push(NEWLINE);
     }
     let mut names = ChunkSeq::new[u32]();
     for i in 0..ctx.adt_kind_rows.len() {
@@ -136,7 +147,7 @@ fn report(in state: St, in ctx: Cx, inout r#out: ChunkSeq[u8]) {
         put(inout r#out, in "K ");
         state.names.write(name, inout r#out);
         for k in 0..widen_u64(u32_at(in ctx.adt_kind_counts, widen_u64(row))) {
-            r#out.push(32);
+            r#out.push(SPACE);
             put_kind(
                 inout r#out,
                 u8_at(
@@ -145,7 +156,7 @@ fn report(in state: St, in ctx: Cx, inout r#out: ChunkSeq[u8]) {
                 )
             );
         }
-        r#out.push(10);
+        r#out.push(NEWLINE);
     }
     let mut sigs = ChunkSeq::new[u32]();
     for i in 0..ctx.sig_rows.len() {
@@ -159,7 +170,7 @@ fn report(in state: St, in ctx: Cx, inout r#out: ChunkSeq[u8]) {
         let row = widen_u64(at32(in ctx.sig_rows, name));
         put(inout r#out, in "S ");
         state.names.write(name, inout r#out);
-        r#out.push(10);
+        r#out.push(NEWLINE);
         let generics_start = widen_u64(u32_at(in ctx.sig_generic_starts, row));
         for generic_idx in 0..widen_u64(u32_at(in ctx.sig_generic_counts, row)) {
             put(inout r#out, in " G ");
@@ -167,19 +178,19 @@ fn report(in state: St, in ctx: Cx, inout r#out: ChunkSeq[u8]) {
                 u32_at(in ctx.sig_generic_names, wrapping_add(generics_start, generic_idx)),
                 inout r#out
             );
-            r#out.push(32);
+            r#out.push(SPACE);
             put_kind(
                 inout r#out,
                 u8_at(in ctx.sig_generic_kinds, wrapping_add(generics_start, generic_idx))
             );
-            r#out.push(10);
+            r#out.push(NEWLINE);
         }
         let params_start = widen_u64(u32_at(in ctx.sig_param_starts, row));
         for param_idx in 0..widen_u64(u32_at(in ctx.sig_param_counts, row)) {
             let pass = u8_at(in ctx.sig_param_passes, wrapping_add(params_start, param_idx));
-            if pass == 0 {
+            if pass == PASS_IN {
                 put(inout r#out, in " P In ");
-            } else if pass == 1 {
+            } else if pass == PASS_INOUT {
                 put(inout r#out, in " P Inout ");
             } else {
                 put(inout r#out, in " P Sink ");
@@ -189,27 +200,27 @@ fn report(in state: St, in ctx: Cx, inout r#out: ChunkSeq[u8]) {
                 inout r#out,
                 u32_at(in ctx.sig_param_tys, wrapping_add(params_start, param_idx))
             );
-            r#out.push(10);
+            r#out.push(NEWLINE);
         }
         put(inout r#out, in " R ");
         put_ty(in state, inout r#out, u32_at(in ctx.sig_results, row));
-        r#out.push(10);
+        r#out.push(NEWLINE);
         if u8_at(in ctx.sig_uses_pool, row) == 1 {
             put(inout r#out, in " L ");
             put_dim(in state, inout r#out, u32_at(in ctx.sig_kv_heads, row));
             put(inout r#out, in ", ");
             put_dim(in state, inout r#out, u32_at(in ctx.sig_head_dims, row));
-            r#out.push(10);
+            r#out.push(NEWLINE);
         }
         let obs_start = widen_u64(u32_at(in ctx.sig_ob_starts, row));
         for k in 0..widen_u64(u32_at(in ctx.sig_ob_counts, row)) {
             let ob = match ctx.obs.try_get(wrapping_add(obs_start, k)) {
                 Option::Some(entry) => entry,
-                Option::None => Ob { kind: 0, dim: 0, multiple: 0, reason: 0 },
+                Option::None => Ob { kind: OB_EVEN, dim: 0, multiple: 0, reason: 0 },
             };
             put(inout r#out, in " O ");
             put_ob(in state, inout r#out, ob);
-            r#out.push(10);
+            r#out.push(NEWLINE);
         }
     }
 }
@@ -228,8 +239,13 @@ fn setup_and_analyze(in input: Str) -> (bool, St, Cx, Ast) {
     let bytes = input.as_bytes();
     let mut reader = Reader { pos: 0 };
     let source_len = reader.word(in bytes);
-    let lowered = lower_source(in input[8..wrapping_add(8, source_len)]);
-    reader.pos = wrapping_add(8, wrapping_mul(wrapping_add(source_len, 7) / 8, 8));
+    let source_start = WORD_BYTES;
+    let lowered = lower_source(in input[source_start..wrapping_add(source_start, source_len)]);
+    reader
+        .pos = wrapping_add(
+            source_start,
+            wrapping_mul(wrapping_add(source_len, WORD_PAD) / WORD_BYTES, WORD_BYTES)
+        );
     let mut state = st_new();
     map_names(inout state, in lowered.ast);
     let mut ctx = cx_new(inout state);
@@ -259,13 +275,13 @@ fn setup_and_analyze(in input: Str) -> (bool, St, Cx, Ast) {
         let mut message = ChunkSeq::new[u8]();
         read_bytes(inout reader, in bytes, inout message);
         if has_format == 1 {
-            set32(inout ctx.wire_status, wire_name, 1);
+            set32(inout ctx.wire_status, wire_name, WIRE_QUANTIZED);
         } else {
             let row = wrapping_u32(ctx.wire_msg_starts.len());
             ctx.wire_msg_starts.push(ctx.wire_text.len());
             ctx.wire_text.extend(in message.as_slice());
             ctx.wire_msg_ends.push(ctx.wire_text.len());
-            set32(inout ctx.wire_status, wire_name, wrapping_add(row, 2));
+            set32(inout ctx.wire_status, wire_name, wrapping_add(row, WIRE_MISMATCH));
         }
     }
     analyze(inout state, inout ctx, in lowered.ast);
@@ -331,13 +347,13 @@ pub fn check_tensor_types_diags_bytes(in names: Str, in bytes: Slice[u8]) -> Chu
         let mut message = ChunkSeq::new[u8]();
         read_bytes(inout reader, in bytes, inout message);
         if has_format == 1 {
-            set32(inout ctx.wire_status, wire_name, 1);
+            set32(inout ctx.wire_status, wire_name, WIRE_QUANTIZED);
         } else {
             let row = wrapping_u32(ctx.wire_msg_starts.len());
             ctx.wire_msg_starts.push(ctx.wire_text.len());
             ctx.wire_text.extend(in message.as_slice());
             ctx.wire_msg_ends.push(ctx.wire_text.len());
-            set32(inout ctx.wire_status, wire_name, wrapping_add(row, 2));
+            set32(inout ctx.wire_status, wire_name, wrapping_add(row, WIRE_MISMATCH));
         }
     }
     analyze(inout state, inout ctx, in ast);
