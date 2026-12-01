@@ -5,6 +5,7 @@
 
 use vesper_port_abi::Abi;
 
+const _: () = assert!(<bool as Abi>::WORDS == 1);
 
 unsafe extern "C" {
     fn vesper_fusion_seq_new(capacity: i64, stride: i64) -> i64;
@@ -14,6 +15,7 @@ unsafe extern "C" {
     fn vesper_fusion_fusion_parse_rewrites(text: *mut u64, mode: i64) -> i64;
     fn vesper_fusion_fusion_run(program: *mut u64, root: *mut u64, mode: i64) -> i64;
     fn vesper_fusion_fusion_source_term(bindings: *mut u64, root: *mut u64) -> i64;
+    fn vesper_fusion_fusion_valid_name(name: *mut u64) -> i64;
 }
 
 /// The sequence runtime of the Vesper library `fusion`.
@@ -62,4 +64,13 @@ pub fn fusion_source_term(bindings: &str, root: &str) -> Vec<u64> {
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_str(bindings, |view_bindings| vesper_port_abi::with_str(root, |view_root| unsafe { vesper_fusion_fusion_source_term(view_bindings, view_root) }));
     unsafe { vesper_port_abi::seq_take::<u64>(RUNTIME, raw as u64) }
+}
+
+/// Calls `fusion_valid_name` of the Vesper library `fusion` (`vesper_fusion_fusion_valid_name`).
+pub fn fusion_valid_name(name: &[u8]) -> bool {
+    // SAFETY: `vesper_fusion_fusion_valid_name` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(name, |view_name| unsafe { vesper_fusion_fusion_valid_name(view_name) });
+    raw != 0
 }

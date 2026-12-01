@@ -129,10 +129,7 @@ pub const RULE_LEMMAS: &[(&str, &str)] = &[
 ];
 
 pub(crate) fn valid_name(name: &str) -> Result<(), Error> {
-    if !name.is_empty()
-        && name.len() <= 128
-        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-    {
+    if binding::fusion_valid_name(name.as_bytes()) {
         Ok(())
     } else {
         Err(Error::InvalidName(name.chars().take(64).collect()))
