@@ -229,7 +229,10 @@ fn remaining_output(in tape: Receipts) -> u64 {
 fn record_hit(inout tape: Receipts, entry: Record) {
     tape.hits = wrapping_add(tape.hits, 1);
     if tape.complete && wrapping_sub(entry.end, entry.start) <= remaining_output(in tape) {
-        tape.output.extend(in tape.input.as_slice()[entry.start..entry.end]);
+        for i in entry.start..entry.end {
+            let byte = tape.input.try_get(i).unwrap_or(0);
+            tape.output.push(byte);
+        }
     } else {
         tape.complete = false;
     }
@@ -257,8 +260,21 @@ fn replay(
         Option::Some(value) => value,
         Option::None => return UNKNOWN,
     };
+    let status = replay_status(in tape, entry, variables, in literals, in offsets);
+    if status != UNKNOWN {
+        record_hit(inout tape, entry);
+    }
+    status
+}
+fn replay_status(
+    in tape: Receipts,
+    entry: Record,
+    variables: u64,
+    in literals: ChunkSeq[u64],
+    in offsets: ChunkSeq[u64]
+) -> u64 {
     let data = tape.input.as_slice();
-    let status = if entry.tag == MODEL && wrapping_sub(entry.end, entry.payload) == variables {
+    if entry.tag == MODEL && wrapping_sub(entry.end, entry.payload) == variables {
         let mut model = ChunkSeq::new[u64]();
         for i in entry.payload..entry.end {
             model.push(widen_u64(data.try_get(i).unwrap_or(0)));
@@ -274,11 +290,7 @@ fn replay(
         PROVED
     } else {
         UNKNOWN
-    };
-    if status != UNKNOWN {
-        record_hit(inout tape, entry);
     }
-    status
 }
 pub fn resolve(
     in tags: ChunkSeq[u64],
@@ -604,6 +616,32 @@ pub fn try_resolve_derived_mixed(
     mixed_refutation(in context, in query, in vc, limits, derivation_budget, inout tape, true)
 }
 
+fn mixed_hit(in query: MixedQuery, in tape: Receipts, entry: Record) -> bool {
+    let input = tape.input.as_slice();
+    entry.tag == MIXED_REFUTATION && check_mixed(in query, in input[entry.payload..entry.end])
+}
+
+fn integer_hit(
+    columns: u64,
+    in coefficients: ChunkSeq[Int],
+    in bounds: ChunkSeq[Int],
+    in tape: Receipts,
+    entry: Record,
+    budget: u64
+) -> bool {
+    let rounded = entry.tag == ROUNDED_INTEGER_REFUTATION;
+    let input = tape.input.as_slice();
+    (rounded || entry.tag == INTEGER_REFUTATION)
+        && check_integer(
+            columns,
+            in coefficients,
+            in bounds,
+            rounded,
+            in input[entry.payload..entry.end],
+            budget
+        )
+}
+
 fn mixed_refutation(
     in query: MixedQuery,
     in original: MixedQuery,
@@ -622,10 +660,7 @@ fn mixed_refutation(
         );
         match record(inout tape, in token.as_slice()) {
             Option::Some(entry) => {
-                let input = tape.input.as_slice();
-                if entry.tag == MIXED_REFUTATION
-                    && check_mixed(in query, in input[entry.payload..entry.end])
-                {
+                if mixed_hit(in query, in tape, entry) {
                     record_hit(inout tape, entry);
                     return PROVED;
                 }
@@ -770,17 +805,14 @@ pub fn resolve_integer(
                 token = key_bytes;
                 match record(inout tape, in token.as_slice()) {
                     Option::Some(entry) => {
-                        let rounded = entry.tag == ROUNDED_INTEGER_REFUTATION;
-                        if (rounded || entry.tag == INTEGER_REFUTATION)
-                            && check_integer(
-                                columns,
-                                in coefficients,
-                                in bounds,
-                                rounded,
-                                in tape.input.as_slice()[entry.payload..entry.end],
-                                budget
-                            )
-                        {
+                        if integer_hit(
+                            columns,
+                            in coefficients,
+                            in bounds,
+                            in tape,
+                            entry,
+                            budget
+                        ) {
                             record_hit(inout tape, entry);
                             return PROVED;
                         }
