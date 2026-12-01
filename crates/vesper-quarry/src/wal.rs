@@ -43,8 +43,11 @@ const FIRST_GENERATION: u64 = 1;
 pub(crate) const FIRST_LSN: u64 = 1;
 /// `[len u32][lsn u64][crc u32]` before each frame's payload.
 pub(crate) const FRAME_HEADER: usize = 16;
+#[cfg(test)]
 pub(crate) const FRAME_LEN: Range<usize> = 0..4;
+#[cfg(test)]
 pub(crate) const FRAME_LSN: Range<usize> = 4..12;
+#[cfg(test)]
 pub(crate) const FRAME_CRC: Range<usize> = 12..16;
 /// Room for a record's fixed fields (tag, ids, slot and length prefixes)
 /// beside its byte strings.

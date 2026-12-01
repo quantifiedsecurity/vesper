@@ -794,6 +794,7 @@ unsafe extern "C" {
     fn vesper_quarry_set_rows(result: *mut u64, prog: *mut u64, text: *mut u64) -> i64;
     fn vesper_quarry_store_log_header_decode(h: *mut u64, out_fields: *mut u64) -> i64;
     fn vesper_quarry_store_log_header_encode(fields: *mut u64, out: *mut u64) -> i64;
+    fn vesper_quarry_store_log_read_frames(file: *mut u64, r#gen: i64, base: i64, table: *mut u64, out: *mut u64) -> i64;
     fn vesper_quarry_store_log_record_decode(payload: *mut u64, out_hdr: *mut u64, out_ranges: *mut u64) -> i64;
     fn vesper_quarry_store_log_record_encode(meta: *mut u64, ranges_meta: *mut u64, data: *mut u64, out: *mut u64) -> i64;
     fn vesper_quarry_vaggregate_rows(result: *mut u64, prog: *mut u64, text: *mut u64) -> i64;
@@ -1136,6 +1137,15 @@ pub fn store_log_header_encode(fields: &[u64], out: &mut [u8]) -> () {
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_slice(fields, |view_fields| vesper_port_abi::with_slice_mut(out, |view_out| unsafe { vesper_quarry_store_log_header_encode(view_fields, view_out) }));
     { let _ = raw; }
+}
+
+/// Calls `store_log_read_frames` of the Vesper library `quarry` (`vesper_quarry_store_log_read_frames`).
+pub fn store_log_read_frames(file: &[u8], r#gen: u64, base: u64, table: &[u32], out: &mut [u64]) -> u64 {
+    // SAFETY: `vesper_quarry_store_log_read_frames` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(file, |view_file| vesper_port_abi::with_slice(table, |view_table| vesper_port_abi::with_slice_mut(out, |view_out| unsafe { vesper_quarry_store_log_read_frames(view_file, r#gen as i64, base as i64, view_table, view_out) })));
+    raw as u64
 }
 
 /// Calls `store_log_record_decode` of the Vesper library `quarry` (`vesper_quarry_store_log_record_decode`).
