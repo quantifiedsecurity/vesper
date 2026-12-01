@@ -19,6 +19,9 @@ const PAGE_BYTES: u64 = 65536;
 /// them after the write-back, so a heap reset in the callee never frees a
 /// cell the caller still reads (#4633). 4 MiB is 524,288 eight-byte cells.
 pub(crate) const CELL_STACK_BYTES: u64 = 4_194_304;
+/// A small memory gives the cell stack at most this fraction of its bytes,
+/// so the reservation never decides whether a program fits `max_pages`.
+const CELL_STACK_SHARE: u64 = 16;
 /// The cell stack pointer and limit globals follow the heap global.
 pub(crate) const CELL_SP_AFTER_HEAP: u32 = 1;
 pub(crate) const CELL_LIMIT_AFTER_HEAP: u32 = 2;
@@ -126,11 +129,17 @@ impl Builder {
     fn data_end(&self) -> u64 {
         DATA_START + self.data.len().next_multiple_of(DATA_ALIGN) as u64
     }
-    pub(crate) fn heap_start(&self) -> u64 {
+    /// The cell stack's bytes under a memory of `max_pages` pages: all of
+    /// [`CELL_STACK_BYTES`] unless that is over a [`CELL_STACK_SHARE`]th of it.
+    fn cell_stack_bytes(max_pages: u32) -> u64 {
+        let share = u64::from(max_pages) * PAGE_BYTES / CELL_STACK_SHARE;
+        share.min(CELL_STACK_BYTES) / DATA_ALIGN as u64 * DATA_ALIGN as u64
+    }
+    pub(crate) fn heap_start(&self, max_pages: u32) -> u64 {
         if self.heap_global.is_none() {
             return self.data_end();
         }
-        self.data_end() + CELL_STACK_BYTES
+        self.data_end() + Self::cell_stack_bytes(max_pages)
     }
     /// A mutable `i64` global with the given initial value.
     pub(crate) fn global(&mut self, init: i64) -> u32 {
@@ -198,7 +207,7 @@ impl Builder {
             shared: false,
         });
         module.section(&tables);
-        let heap_start = self.heap_start();
+        let heap_start = self.heap_start(max_pages);
         let min_pages = heap_start.div_ceil(PAGE_BYTES).max(1);
         if min_pages > u64::from(max_pages) {
             return Err("static data exceeds max_memory_pages".into());
@@ -302,6 +311,6 @@ mod tests {
         assert_eq!(builder.packed_data(b"abc"), DATA_START);
         assert_eq!(builder.packed_data(b"def"), DATA_START + 3);
         assert_eq!(builder.data, b"abcdef");
-        assert_eq!(builder.heap_start(), DATA_START + DATA_ALIGN as u64);
+        assert_eq!(builder.heap_start(1), DATA_START + DATA_ALIGN as u64);
     }
 }

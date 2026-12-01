@@ -19,6 +19,10 @@ pub const PAGE_BYTES: u64 = 65536;
 // after the write-back, so a heap reset in the callee never frees a cell the
 // caller still reads (#4633). 4 MiB is 524,288 eight-byte cells.
 pub const CELL_STACK_BYTES: u64 = 4194304;
+// A small memory gives the cell stack at most this fraction of its bytes, so
+// the reservation never decides whether a program fits `max_pages`.
+const CELL_STACK_SHARE: u64 = 16;
+const CELL_SLOT_BYTES: u64 = 8;
 // The cell stack pointer and limit globals follow the heap global.
 const CELL_SP_AFTER_HEAP: u32 = 1;
 const CELL_LIMIT_AFTER_HEAP: u32 = 2;
@@ -398,11 +402,19 @@ impl Builder {
         wrapping_add(wrapping_add(DATA_START, aligned_data_len(self.data.len())), self.gap)
     }
 
-    pub fn heap_start(in self) -> u64 {
+    // The cell stack's bytes under a memory of `max_pages` pages: all of
+    // `CELL_STACK_BYTES` unless that is over a `CELL_STACK_SHARE`th of it.
+    fn cell_stack_bytes(in self, max_pages: u64) -> u64 {
+        let share = wrapping_mul(max_pages, PAGE_BYTES) / CELL_STACK_SHARE;
+        let bytes = if share < CELL_STACK_BYTES { share } else { CELL_STACK_BYTES };
+        bytes - bytes % CELL_SLOT_BYTES
+    }
+
+    pub fn heap_start(in self, max_pages: u64) -> u64 {
         if self.heap_global == NONE32 {
             return self.data_end();
         }
-        wrapping_add(self.data_end(), CELL_STACK_BYTES)
+        wrapping_add(self.data_end(), self.cell_stack_bytes(max_pages))
     }
 
     // Reserve `bytes` (a multiple of 8) of zeroed static memory after the
@@ -543,7 +555,7 @@ impl Builder {
         uleb(inout body, self.table.len());
         uleb(inout body, self.table.len());
         section(inout r#out, S_TABLE, in body);
-        let heap_start = self.heap_start();
+        let heap_start = self.heap_start(max_pages);
         let mut min_pages = wrapping_add(heap_start, wrapping_sub(PAGE_BYTES, 1)) / PAGE_BYTES;
         if min_pages == 0 {
             min_pages = 1;

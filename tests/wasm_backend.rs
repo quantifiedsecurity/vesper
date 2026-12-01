@@ -568,8 +568,9 @@ fn deep_non_tail_recursion_traps_instead_of_corrupting() {
 fn call_polls_require_a_reachable_aborting_handler() {
     use wasm_encoder::{BlockType, Encode, Instruction};
 
-    // The heap global is declared first, followed by the abort frame.
-    const ABORT_GLOBAL: u32 = 1;
+    // The heap global is declared first, followed by the cell stack's
+    // pointer and limit, then the abort frame.
+    const ABORT_GLOBAL: u32 = 3;
     let mut poll = Vec::new();
     for inst in [
         Instruction::GlobalGet(ABORT_GLOBAL),
