@@ -23,4 +23,5 @@ STAGE2_OBJECTS = [
     "hybrid_layout",
     "pilot",
     "port_build",
+    "semver",
 ]

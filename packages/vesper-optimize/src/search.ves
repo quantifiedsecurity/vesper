@@ -131,6 +131,32 @@ fn term_get(in terms: ChunkSeq[TermRow], i: u32) -> TermRow {
     }
 }
 
+// The saturated size of a term too large to count.
+const SIZE_MAX: u64 = 18446744073709551615;
+
+fn saturating_add(a: u64, b: u64) -> u64 {
+    let sum = wrapping_add(a, b);
+    if sum < a { SIZE_MAX } else { sum }
+}
+
+// The size of term `id` as a tree (a node is one plus its children's
+// sizes), the cost the search minimizes; `certificate.rs`'s `tree_size`.
+fn tree_size(in terms: ChunkSeq[TermRow], id: u32) -> u64 {
+    let last = widen_u64(id);
+    let mut sizes: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](wrapping_add(last, 1));
+    for index in 0..wrapping_add(last, 1) {
+        let term = term_get(in terms, wrapping_u32(index));
+        let mut size: u64 = 1;
+        if is_binary(term) {
+            let left = sizes.try_get(widen_u64(term.a)).unwrap_or(0);
+            let right = sizes.try_get(widen_u64(term.b)).unwrap_or(0);
+            size = saturating_add(saturating_add(1, left), right);
+        }
+        sizes.push(size);
+    }
+    sizes.try_get(last).unwrap_or(0)
+}
+
 fn proof_get(in proofs: ChunkSeq[ProofRow], i: u32) -> ProofRow {
     match proofs.try_get(widen_u64(i)) {
         Option::Some(v) => v,
@@ -1907,6 +1933,12 @@ fn search(
         return E_INVALID_TERM_INDEX;
     }
     best = id_at(in best_map, wrapping_sub(best_map.len(), 1));
+    // Only a strictly smaller term replaces the folded one (see
+    // `certificate.rs`): an equal-cost choice follows the extractor's class
+    // order, which Rust's egg and this port do not share.
+    if tree_size(in builder.terms, best) >= tree_size(in builder.terms, folded) {
+        best = folded;
+    }
     if best != folded {
         let mut graph_nodes: ChunkSeq[MathNode] = ChunkSeq::with_capacity[MathNode](raw);
         for k in 0..raw {

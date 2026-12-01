@@ -545,6 +545,21 @@ fn children(node: TermNode) -> Option<[TermId; 2]> {
         _ => None,
     }
 }
+/// The size of the term `id` as a tree (a node is one plus its children's
+/// sizes), which is the cost the search minimizes.
+fn tree_size(terms: &[Term], id: TermId) -> u64 {
+    let mut sizes = Vec::with_capacity(id as usize + 1);
+    for term in &terms[..=id as usize] {
+        let size = match children(term.node) {
+            Some([a, b]) => 1u64
+                .saturating_add(sizes[a as usize])
+                .saturating_add(sizes[b as usize]),
+            None => 1,
+        };
+        sizes.push(size);
+    }
+    sizes[id as usize]
+}
 fn with_children(node: TermNode, children: [TermId; 2]) -> Result<TermNode, WitnessError> {
     match node {
         TermNode::Checked { op, .. } => Ok(TermNode::Checked { op, children }),
@@ -1244,7 +1259,14 @@ pub(super) fn propose_rewrite(
             budget = remaining;
             let best_map =
                 translate_math(best.as_ref(), variable_count, &mut builder, &mut budget)?;
-            let best = *best_map.last().ok_or(WitnessError::InvalidTermIndex)?;
+            let mut best = *best_map.last().ok_or(WitnessError::InvalidTermIndex)?;
+            // Equal-cost alternatives are not preferred: which one an
+            // extractor finds depends on its class order, which another
+            // implementation cannot match. Only a strictly smaller term
+            // replaces the folded one.
+            if tree_size(&builder.terms, best) >= tree_size(&builder.terms, folded) {
+                best = folded;
+            }
             if best != folded {
                 let raw = translate_math(graph.nodes(), variable_count, &mut builder, &mut budget)?;
                 explain_records(&mut builder, &raw, &records, folded, best, &mut budget)?;

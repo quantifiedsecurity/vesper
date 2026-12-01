@@ -373,6 +373,8 @@ fn module_optimization_matches_rust() {
         "fn main() -> i64 { let x = wrapping_add(40, 2); x }",
         "fn f(x: i64) -> i64 { if x == 0 { wrapping_mul(6, 7) } else { wrapping_add(x, 0) } }",
         "fn f(x: i64) -> (i64, i64) { (wrapping_add(x, 0), wrapping_mul(6, 7)) }",
+        // An equal-cost reassociation is not installed (`tree_size` in certificate.rs).
+        "fn f(start: u64, acc: u64, seg: u64) -> u64 { wrapping_add(wrapping_add(start, acc), seg) }",
     ] {
         let parsed = vesper::parser::parse(source);
         assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
