@@ -360,12 +360,21 @@ fn stage2_port_builder_matches_rust() {
     // Each declined object's first error line, so each refusal can go to
     // the lane that owns it.
     let mut refusals: Vec<(&'static str, String)> = Vec::new();
+    // Libraries whose Rust-side inputs or build failed. They are skipped,
+    // so one failure cannot hide the comparisons of the other libraries;
+    // the test fails at the end listing every one.
+    let mut failed: Vec<(&'static str, String)> = Vec::new();
     for port in &ports {
         let (_, library, _, rust_types, _) = **port;
         let dir = scratch.join(library);
         std::fs::create_dir_all(dir.join("input")).unwrap();
-        let input = port_input(port, &repo, &dir.join("input"))
-            .unwrap_or_else(|e| panic!("{library}: {e}"));
+        let input = match port_input(port, &repo, &dir.join("input")) {
+            Ok(input) => input,
+            Err(e) => {
+                failed.push((library, format!("input: {e}")));
+                continue;
+            }
+        };
         let rust = Outputs::under(&dir.join("rust"), library);
         let ours = Outputs::under(&dir.join("stage2"), library);
         for d in [dir.join("rust"), dir.join("stage2")] {
@@ -386,8 +395,11 @@ fn stage2_port_builder_matches_rust() {
             .as_ref()
             .is_some_and(|c| copy_outputs(c, &rust).is_ok());
         if !hit {
-            rust_build(&compiler, port, &input, &rust)
-                .unwrap_or_else(|e| panic!("{library}: the Rust compiler failed: {e}"));
+            if let Err(e) = rust_build(&compiler, port, &input, &rust) {
+                failed.push((library, format!("the Rust compiler failed: {e}")));
+                let _ = std::fs::remove_dir_all(&dir);
+                continue;
+            }
             if let Some(c) = &cached {
                 // A cache that cannot be written only costs a rebuild.
                 let _ = publish_cache(&rust, c, library);
@@ -455,6 +467,18 @@ fn stage2_port_builder_matches_rust() {
     for (library, error) in &refusals {
         eprintln!("  {library}: {error}");
     }
+    for (library, error) in &failed {
+        eprintln!("  {library} FAILED: {error}");
+    }
+    assert!(
+        failed.is_empty(),
+        "{} libraries failed before they could be compared: {:?}",
+        failed.len(),
+        failed
+            .iter()
+            .map(|(library, _)| *library)
+            .collect::<Vec<_>>()
+    );
     assert!(
         interface.differ.is_empty() && binding.differ.is_empty() && object.differ.is_empty(),
         "the port builder wrote outputs that differ from the Rust compiler's"
