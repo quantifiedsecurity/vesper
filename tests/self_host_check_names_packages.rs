@@ -1134,6 +1134,35 @@ fn corpus_packages_merge_like_rust() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
+#[test]
+fn projected_arguments_survive_module_merge() {
+    let app = manifest("@test/merge-projections", "");
+    let files = [
+        (
+            "lib.ves",
+            "use self::work::{Budget, advance};\n\
+             pub fn main() -> u64 {\n\
+                 let mut budget = Budget { work: 1, cap: 40 };\n\
+                 advance(budget.{cap, inout work})\n\
+             }",
+        ),
+        (
+            "work.ves",
+            "pub copy struct Budget { work: u64, cap: u64 }\n\
+             pub fn advance(budget.{inout work, cap}: Budget) -> u64 {\n\
+                 budget.work = budget.work +% 1;\n\
+                 budget.work +% budget.cap\n\
+             }",
+        ),
+    ];
+    let temp = graph("projected-arguments", &[("app", &app, &files)]);
+    let loaded = load(&temp.0.join("app")).expect("load projected-argument package");
+    assert!(loaded.assembled.diagnostics.is_empty());
+    let rust = ast_words::module_words(&loaded.assembled.module);
+    let vesper = merger().words(&encode(&loaded.graph, &loaded.assembled));
+    assert!(rust == vesper, "{}", first_word_difference(&rust, &vesper));
+}
+
 // ---------------------------------------------------------------- mutants
 
 /// A temporary package graph: `(package dir, Loom.toml, [(path, source)])`.

@@ -22,7 +22,8 @@ use self::{
     ConfNode, ItemNode, ModelUseNode, BoundNode, list_len, list_at, expr_at, pat_at, type_at,
     lit_at, LIT_BYTE_STRING, PAT_RANGE, PAT_CONSTRUCTOR, TYPE_NAMED, TYPE_TUPLE, TYPE_FUNCTION,
     TYPE_ROW, TYPE_INT_LITERAL, FUNCTION_PARAM_WORDS, FUNCTION_PARAM_TYPE, EX_LITERAL, EX_NAME,
-    EX_TUPLE, EX_BLOCK, EX_CALL, EX_FIELD, EX_UNARY, EX_BINARY, EX_IF
+    EX_TUPLE, EX_BLOCK, EX_CALL, EX_FIELD, EX_UNARY, EX_BINARY, EX_IF, PROJECTION_BRANCH_WORDS,
+    PROJECTION_BRANCH_PATH
 };
 use @vesper-std/arena::{idx_from_raw};
 use @vesper-std/intern::{Interner, symbol_from_id};
@@ -260,12 +261,23 @@ fn stmt_at(in a: Ast, s: u32) -> StmtNode {
 }
 
 fn arg_at(in a: Ast, g: u32) -> ArgNode {
-    a.args.get_or(idx_from_raw[ArgNode](g), ArgNode { pass: 0, explicit: false, expr: none() })
+    a.args.get_or(
+        idx_from_raw[ArgNode](g),
+        ArgNode { pass: 0, explicit: false, expr: none(), projections: 0 }
+    )
 }
 
 fn clause_at(in a: Ast, c: u32) -> ClauseNode {
     a.clauses
         .get_or(idx_from_raw[ClauseNode](c), ClauseNode { name: none(), pats: 0, body: none() })
+}
+
+fn copy_projection_path(inout m: Merger, in a: Ast, path: u32) -> u32 {
+    let mut names = ChunkSeq::new[u32]();
+    for i in 0..list_len(in a, path) {
+        names.push(name(inout m, in a, list_at(in a, path, i)));
+    }
+    make_list(inout m, in names)
 }
 
 // A parameter: its projection paths (a list of lists of names), then its
@@ -276,11 +288,7 @@ fn copy_param(inout m: Merger, in a: Ast, p: u32) -> u32 {
     let mut paths = ChunkSeq::new[u32]();
     for i in 0..list_len(in a, n.projections) {
         let path = list_at(in a, n.projections, i);
-        let mut names = ChunkSeq::new[u32]();
-        for j in 0..list_len(in a, path) {
-            names.push(name(inout m, in a, list_at(in a, path, j)));
-        }
-        paths.push(make_list(inout m, in names));
+        paths.push(copy_projection_path(inout m, in a, path));
     }
     let projections = make_list(inout m, in paths);
     let mut passes = ChunkSeq::new[u32]();
@@ -396,10 +404,32 @@ fn copy_expr(inout m: Merger, in a: Ast, e: u32) -> u32 {
         for i in 0..list_len(in a, n.c) {
             let arg = arg_at(in a, list_at(in a, n.c, i));
             let expr = copy_expr(inout m, in a, arg.expr);
+            let projections = if arg.projections == 0 {
+                0
+            } else {
+                let mut branches = ChunkSeq::new[u32]();
+                for j in 0..(list_len(in a, arg.projections) / PROJECTION_BRANCH_WORDS) {
+                    let at = wrapping_mul(j, PROJECTION_BRANCH_WORDS);
+                    let pass = list_at(in a, arg.projections, at);
+                    let path = list_at(
+                        in a,
+                        arg.projections,
+                        wrapping_add(at, PROJECTION_BRANCH_PATH)
+                    );
+                    branches.push(pass);
+                    branches.push(copy_projection_path(inout m, in a, path));
+                }
+                make_list(inout m, in branches)
+            };
             ids.push(
                 m.ast
                     .args
-                    .alloc(ArgNode { pass: arg.pass, explicit: arg.explicit, expr: expr })
+                    .alloc(ArgNode {
+                        pass: arg.pass,
+                        explicit: arg.explicit,
+                        expr: expr,
+                        projections: projections
+                    })
                     .raw()
             );
         }
