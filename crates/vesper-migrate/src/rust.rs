@@ -1185,18 +1185,34 @@ impl Analyzer {
         for input in &sig.inputs {
             match input {
                 FnArg::Receiver(r) => {
-                    let Some(st) = self_ty else {
-                        return Err(refuse((
-                            RefusalReason::UnsupportedItem,
-                            "receiver outside impl".into(),
-                        )));
+                    #[cfg(feature = "vesper-port")]
+                    let recv_status = crate::binding::migrate_rust_receiver_check(
+                        self_ty.is_some(),
+                        r.colon_token.is_some(),
+                    );
+                    #[cfg(not(feature = "vesper-port"))]
+                    let recv_status = if self_ty.is_none() {
+                        1u8
+                    } else if r.colon_token.is_some() {
+                        2
+                    } else {
+                        0
                     };
-                    if r.colon_token.is_some() {
-                        return Err(refuse((
-                            RefusalReason::UnsupportedType,
-                            "typed `self` receivers are not lifted".into(),
-                        )));
-                    }
+                    let st = match recv_status {
+                        0 => self_ty.expect("status 0 has self_ty"),
+                        1 => {
+                            return Err(refuse((
+                                RefusalReason::UnsupportedItem,
+                                "receiver outside impl".into(),
+                            )));
+                        }
+                        _ => {
+                            return Err(refuse((
+                                RefusalReason::UnsupportedType,
+                                "typed `self` receivers are not lifted".into(),
+                            )));
+                        }
+                    };
                     let base = RTy::Named(st.to_owned());
                     let ty = match &r.reference {
                         Some(_) => RTy::Ref {
@@ -1220,18 +1236,41 @@ impl Analyzer {
                     });
                 }
                 FnArg::Typed(t) => {
-                    let Pat::Ident(pi) = &*t.pat else {
-                        return Err(refuse((
-                            RefusalReason::UnsupportedItem,
-                            "destructuring parameters are not lifted".into(),
-                        )));
+                    #[cfg(feature = "vesper-port")]
+                    let pat_status = match &*t.pat {
+                        Pat::Ident(pi) => crate::binding::migrate_rust_pat_check(
+                            true,
+                            pi.by_ref.is_some(),
+                            pi.subpat.is_some(),
+                        ),
+                        _ => crate::binding::migrate_rust_pat_check(false, false, false),
                     };
-                    if pi.by_ref.is_some() || pi.subpat.is_some() {
-                        return Err(refuse((
-                            RefusalReason::UnsupportedItem,
-                            "binding-mode parameters are not lifted".into(),
-                        )));
-                    }
+                    #[cfg(not(feature = "vesper-port"))]
+                    let pat_status = match &*t.pat {
+                        Pat::Ident(pi) if pi.by_ref.is_some() || pi.subpat.is_some() => 2u8,
+                        Pat::Ident(_) => 0,
+                        _ => 1,
+                    };
+                    let pi = match pat_status {
+                        0 => {
+                            let Pat::Ident(pi) = &*t.pat else {
+                                unreachable!("status 0 requires Pat::Ident");
+                            };
+                            pi
+                        }
+                        1 => {
+                            return Err(refuse((
+                                RefusalReason::UnsupportedItem,
+                                "destructuring parameters are not lifted".into(),
+                            )));
+                        }
+                        _ => {
+                            return Err(refuse((
+                                RefusalReason::UnsupportedItem,
+                                "binding-mode parameters are not lifted".into(),
+                            )));
+                        }
+                    };
                     let ty = self
                         .rty(&t.ty, self_ty, 0)
                         .map_err(|(r, d)| refuse((r, format!("parameter `{}`: {d}", pi.ident))))?;
