@@ -220,11 +220,21 @@ pub enum Mode {
 
 impl Mode {
     pub fn keyword(self) -> Option<&'static str> {
-        match self {
-            Self::In => Some("in"),
-            Self::Inout => Some("inout"),
-            Self::Sink => Some("sink"),
-            Self::Value => None,
+        let mode = match self {
+            Self::Value => 0u8,
+            Self::In => 1,
+            Self::Inout => 2,
+            Self::Sink => 3,
+        };
+        #[cfg(feature = "vesper-port")]
+        let kw_id = crate::binding::migrate_mode_keyword_id(mode);
+        #[cfg(not(feature = "vesper-port"))]
+        let kw_id = mode;
+        match kw_id {
+            1 => Some("in"),
+            2 => Some("inout"),
+            3 => Some("sink"),
+            _ => None,
         }
     }
 }

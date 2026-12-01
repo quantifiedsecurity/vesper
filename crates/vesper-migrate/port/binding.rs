@@ -46,6 +46,7 @@ unsafe extern "C" {
     fn vesper_migrate_migrate_filter_directives(src: *mut u64, out: *mut u64) -> i64;
     fn vesper_migrate_migrate_hex_encode(src: *mut u64, out: *mut u64) -> i64;
     fn vesper_migrate_migrate_lift_mode(is_owned_move: i64, is_unique_borrow: i64, whole_value_access: i64, has_reads: i64, has_muts: i64) -> i64;
+    fn vesper_migrate_migrate_mode_keyword_id(mode: i64) -> i64;
     fn vesper_migrate_migrate_package_name(manifest: *mut u64, out: *mut u64) -> i64;
     fn vesper_migrate_migrate_parse_annotation_line(line: *mut u64, out_spans: *mut u64) -> i64;
     fn vesper_migrate_migrate_redefines(text: *mut u64, name: *mut u64) -> i64;
@@ -422,6 +423,15 @@ pub fn migrate_lift_mode(is_owned_move: bool, is_unique_borrow: bool, whole_valu
     // pointer is a live, writable buffer of the size the ABI requires, and
     // every handle passed is owned or borrowed as its mode requires.
     let raw = unsafe { vesper_migrate_migrate_lift_mode(is_owned_move as i64, is_unique_borrow as i64, whole_value_access as i64, has_reads as i64, has_muts as i64) };
+    raw as u8
+}
+
+/// Calls `migrate_mode_keyword_id` of the Vesper library `migrate` (`vesper_migrate_migrate_mode_keyword_id`).
+pub fn migrate_mode_keyword_id(mode: u8) -> u8 {
+    // SAFETY: `vesper_migrate_migrate_mode_keyword_id` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_migrate_migrate_mode_keyword_id(mode as i64) };
     raw as u8
 }
 
