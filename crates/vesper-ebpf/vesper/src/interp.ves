@@ -70,7 +70,18 @@ const BPF_MAX_LOOPS: u64 = 8388608;
 const RINGBUF_BUSY_BIT: u64 = 2147483648;
 const RINGBUF_DISCARD_BIT: u64 = 1073741824;
 const RINGBUF_LEN_MASK: u64 = 2147483647;
+const RINGBUF_LEN_BITS: u64 = 1073741823;
+const RINGBUF_LEN_SZ: u64 = 4;
 const RINGBUF_HDR_SZ: u64 = 8;
+const RINGBUF_RECORD_ALIGN: u64 = 8;
+const RINGBUF_RECORD_ALIGN_SHIFT: u64 = 3;
+const RINGBUF_CHECK_OK: u64 = 0;
+const RINGBUF_CHECK_BAD_SIZE: u64 = 1;
+const RINGBUF_CHECK_CORRUPT: u64 = 2;
+const RINGBUF_STATUS_NONE: u64 = 0;
+const RINGBUF_STATUS_SOME: u64 = 1;
+const RINGBUF_STATUS_CORRUPT: u64 = 2;
+const RINGBUF_BYTE_SHIFT: u64 = 8;
 
 // Region addresses: the first base (0x1000_0000), then page-aligned bases
 // with a guard page between regions.
@@ -2317,5 +2328,69 @@ pub fn map_key_spans(in m: Mach, map: u64) -> ChunkSeq[u64] {
             r#out.push(gw(in m.i.ent, add(b, 2)));
         }
     }
+    r#out
+}
+
+pub fn ringbuf_reader_check(data_len: u64, consumer: u64, producer: u64) -> u64 {
+    if data_len == 0 || (data_len & sub(data_len, 1)) != 0 {
+        return RINGBUF_CHECK_BAD_SIZE;
+    }
+    if consumer > producer || sub(producer, consumer) > data_len {
+        return RINGBUF_CHECK_CORRUPT;
+    }
+    RINGBUF_CHECK_OK
+}
+
+pub fn ringbuf_next_record(
+    in data: Slice[u8],
+    inout consumer: u64,
+    producer: u64,
+    inout status: u64
+) -> ChunkSeq[u8] {
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mask = sub(data.len(), 1);
+    while consumer < producer {
+        let at = consumer & mask;
+        let mut hl: u64 = 0;
+        let mut i: u64 = 0;
+        while i < RINGBUF_LEN_SZ {
+            let b = match data.try_get(add(at, i) & mask) {
+                Option::Some(v) => widen_u64(v),
+                Option::None => 0,
+            };
+            hl = hl | shl(b, mul(i, RINGBUF_BYTE_SHIFT));
+            i = add(i, 1);
+        }
+        if (hl & RINGBUF_BUSY_BIT) != 0 {
+            status = RINGBUF_STATUS_NONE;
+            return r#out;
+        }
+        let len = hl & RINGBUF_LEN_BITS;
+        let raw_total = add(len, RINGBUF_HDR_SZ);
+        let total = shl(
+            shr(add(raw_total, sub(RINGBUF_RECORD_ALIGN, 1)), RINGBUF_RECORD_ALIGN_SHIFT),
+            RINGBUF_RECORD_ALIGN_SHIFT
+        );
+        if total > sub(producer, consumer) {
+            status = RINGBUF_STATUS_CORRUPT;
+            return r#out;
+        }
+        let mut j: u64 = 0;
+        if (hl & RINGBUF_DISCARD_BIT) == 0 {
+            while j < len {
+                let b = match data.try_get(add(add(at, RINGBUF_HDR_SZ), j) & mask) {
+                    Option::Some(v) => v,
+                    Option::None => 0,
+                };
+                r#out.push(b);
+                j = add(j, 1);
+            }
+            consumer = add(consumer, total);
+            status = RINGBUF_STATUS_SOME;
+            return r#out;
+        }
+        consumer = add(consumer, total);
+    }
+    status = RINGBUF_STATUS_NONE;
     r#out
 }

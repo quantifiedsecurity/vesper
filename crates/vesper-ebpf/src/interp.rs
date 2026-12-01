@@ -248,6 +248,36 @@ pub struct RingBufReader<'a> {
 
 impl<'a> RingBufReader<'a> {
     pub fn new(data: &'a [u8], consumer: u64, producer: u64) -> Result<Self, RingReadError> {
+        #[cfg(vesper_port)]
+        {
+            const CHECK_OK: u64 = 0;
+            const CHECK_BAD_SIZE: u64 = 1;
+            match crate::port_binding::interp_ringbuf_reader_check(
+                data.len() as u64,
+                consumer,
+                producer,
+            ) {
+                CHECK_OK => Ok(Self {
+                    data,
+                    producer,
+                    consumer,
+                }),
+                CHECK_BAD_SIZE => Err(RingReadError::BadSize),
+                _ => Err(RingReadError::Corrupt),
+            }
+        }
+        #[cfg(not(vesper_port))]
+        {
+            Self::new_reference(data, consumer, producer)
+        }
+    }
+
+    #[cfg(any(test, not(vesper_port)))]
+    pub fn new_reference(
+        data: &'a [u8],
+        consumer: u64,
+        producer: u64,
+    ) -> Result<Self, RingReadError> {
         if data.is_empty() || !data.len().is_power_of_two() {
             return Err(RingReadError::BadSize);
         }
@@ -268,6 +298,31 @@ impl<'a> RingBufReader<'a> {
     /// Next committed record payload, skipping discarded ones. Stops at a
     /// busy (not yet committed) record.
     pub fn next_record(&mut self) -> Result<Option<Vec<u8>>, RingReadError> {
+        #[cfg(vesper_port)]
+        {
+            const STATUS_NONE: u64 = 0;
+            const STATUS_SOME: u64 = 1;
+            let mut status = 0u64;
+            let payload = crate::port_binding::interp_ringbuf_next_record(
+                self.data,
+                &mut self.consumer,
+                self.producer,
+                &mut status,
+            );
+            match status {
+                STATUS_NONE => Ok(None),
+                STATUS_SOME => Ok(Some(payload)),
+                _ => Err(RingReadError::Corrupt),
+            }
+        }
+        #[cfg(not(vesper_port))]
+        {
+            self.next_record_reference()
+        }
+    }
+
+    #[cfg(any(test, not(vesper_port)))]
+    pub fn next_record_reference(&mut self) -> Result<Option<Vec<u8>>, RingReadError> {
         let mask = self.data.len() as u64 - 1;
         while self.consumer < self.producer {
             let at = (self.consumer & mask) as usize;
@@ -1705,5 +1760,105 @@ mod port {
             ctx: bytes[plen..plen + clen].to_vec(),
             tail_calls: w[run_word::TAIL_CALLS] as u32,
         })
+    }
+}
+
+#[cfg(test)]
+mod ringbuf_reader_differential {
+    use super::*;
+
+    fn write_rec(buf: &mut [u8], at: usize, hdr_word: u32, payload: &[u8]) -> usize {
+        let mask = buf.len() - 1;
+        for (i, &b) in hdr_word.to_le_bytes().iter().enumerate() {
+            buf[(at + i) & mask] = b;
+        }
+        for (i, &b) in payload.iter().enumerate() {
+            buf[(at + RINGBUF_HDR_SZ + i) & mask] = b;
+        }
+        (payload.len() + RINGBUF_HDR_SZ).div_ceil(RINGBUF_RECORD_ALIGN) * RINGBUF_RECORD_ALIGN
+    }
+
+    #[test]
+    fn vesper_ringbuf_reader_matches_reference() {
+        assert_eq!(
+            RingBufReader::new(&[], 0, 0).err(),
+            RingBufReader::new_reference(&[], 0, 0).err()
+        );
+        assert_eq!(
+            RingBufReader::new(&[0u8; 30], 0, 0).err(),
+            RingBufReader::new_reference(&[0u8; 30], 0, 0).err()
+        );
+        assert_eq!(
+            RingBufReader::new(&[0u8; 64], 10, 5).err(),
+            RingBufReader::new_reference(&[0u8; 64], 10, 5).err()
+        );
+        assert_eq!(
+            RingBufReader::new(&[0u8; 64], 0, 65).err(),
+            RingBufReader::new_reference(&[0u8; 64], 0, 65).err()
+        );
+
+        let mut buf = [0u8; 64];
+        let mut pos = 56usize;
+        let t1 = write_rec(&mut buf, pos, RINGBUF_DISCARD_BIT | 3, b"old");
+        pos += t1;
+        let t2 = write_rec(&mut buf, pos, 5, b"hello");
+        pos += t2;
+        let t3 = write_rec(&mut buf, pos, RINGBUF_BUSY_BIT | 4, b"wait");
+        let producer = (pos + t3) as u64;
+
+        let mut r_port = RingBufReader::new(&buf, 56, producer).unwrap();
+        let mut r_rust = RingBufReader::new_reference(&buf, 56, producer).unwrap();
+        for _ in 0..3 {
+            assert_eq!(r_port.next_record(), r_rust.next_record_reference());
+            assert_eq!(r_port.consumer(), r_rust.consumer());
+        }
+
+        // Corrupt length past producer
+        let mut bad = [0u8; 64];
+        write_rec(&mut bad, 0, 100, &[]);
+        let mut rp = RingBufReader::new(&bad, 0, 16).unwrap();
+        let mut rr = RingBufReader::new_reference(&bad, 0, 16).unwrap();
+        assert_eq!(rp.next_record(), rr.next_record_reference());
+    }
+
+    #[test]
+    #[ignore]
+    fn abba_ringbuf_reader() {
+        const WARMUP: usize = 200;
+        const ITERS: usize = 20_000;
+        const EPOCHS: usize = 7;
+        let mut buf = [0u8; 64];
+        let t1 = write_rec(&mut buf, 0, 5, b"hello");
+        let producer = t1 as u64;
+        let time = |f: &dyn Fn()| -> f64 {
+            for _ in 0..WARMUP {
+                f();
+            }
+            let t = std::time::Instant::now();
+            for _ in 0..ITERS {
+                f();
+            }
+            t.elapsed().as_secs_f64()
+        };
+        let port = || {
+            let mut r = RingBufReader::new(&buf, 0, producer).unwrap();
+            let _ = std::hint::black_box(r.next_record());
+        };
+        let rust = || {
+            let mut r = RingBufReader::new_reference(&buf, 0, producer).unwrap();
+            let _ = std::hint::black_box(r.next_record_reference());
+        };
+        let mut ratios = Vec::new();
+        for _ in 0..EPOCHS {
+            let (a1, b1, b2, a2) = (time(&port), time(&rust), time(&rust), time(&port));
+            ratios.push((a1 + a2) / (b1 + b2));
+        }
+        ratios.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        println!(
+            "interp::RingBufReader port/rust median {:.3}x [{:.3}, {:.3}]",
+            ratios[EPOCHS / 2],
+            ratios[0],
+            ratios[EPOCHS - 1]
+        );
     }
 }

@@ -1222,6 +1222,8 @@ unsafe extern "C" {
     fn vesper_ebpf_interp_map_key_spans(m: *mut u64, map: i64) -> i64;
     fn vesper_ebpf_interp_map_value(m: *mut u64, map: i64, key: *mut u64) -> i64;
     fn vesper_ebpf_interp_new_env(result: *mut u64, maps: *mut u64) -> i64;
+    fn vesper_ebpf_interp_ringbuf_next_record(data: *mut u64, consumer: *mut u64, producer: i64, status: *mut u64) -> i64;
+    fn vesper_ebpf_interp_ringbuf_reader_check(data_len: i64, consumer: i64, producer: i64) -> i64;
     fn vesper_ebpf_interp_run(slots: *mut u64, kf: *mut u64, ptype: i64, input: i64, pkt: *mut u64, ctx: *mut u64, cfg: *mut u64, maps: *mut u64, nmain: i64, tails: *mut u64, tslots: *mut u64, taux: *mut u64, reuse: i64, m: *mut u64) -> i64;
     fn vesper_ebpf_mitigator_reference_decision(result: *mut u64, packet: *mut u64, prior_count: *mut u64, threshold: i64) -> i64;
     fn vesper_ebpf_program_has_packet(p: *mut u64) -> i64;
@@ -1977,6 +1979,30 @@ pub fn interp_new_env(maps: &[u64]) -> vesper__ebpf__interp__Mach {
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_slice(maps, |view_maps| unsafe { vesper_ebpf_interp_new_env(result.as_mut_ptr(), view_maps) });
     unsafe { vesper__ebpf__interp__Mach::from_words(&result[0..]) }
+}
+
+/// Calls `interp_ringbuf_next_record` of the Vesper library `ebpf` (`vesper_ebpf_interp_ringbuf_next_record`).
+pub fn interp_ringbuf_next_record(data: &[u8], consumer: &mut u64, producer: u64, status: &mut u64) -> Vec<u8> {
+    let mut arg_consumer = [0u64; <u64 as Abi>::WORDS];
+    Abi::put(&*consumer, &mut arg_consumer);
+    let mut arg_status = [0u64; <u64 as Abi>::WORDS];
+    Abi::put(&*status, &mut arg_status);
+    // SAFETY: `vesper_ebpf_interp_ringbuf_next_record` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(data, |view_data| unsafe { vesper_ebpf_interp_ringbuf_next_record(view_data, arg_consumer.as_mut_ptr(), producer as i64, arg_status.as_mut_ptr()) });
+    *consumer = <u64 as Abi>::get(&arg_consumer);
+    *status = <u64 as Abi>::get(&arg_status);
+    unsafe { vesper_port_abi::seq_take::<u8>(RUNTIME, raw as u64) }
+}
+
+/// Calls `interp_ringbuf_reader_check` of the Vesper library `ebpf` (`vesper_ebpf_interp_ringbuf_reader_check`).
+pub fn interp_ringbuf_reader_check(data_len: u64, consumer: u64, producer: u64) -> u64 {
+    // SAFETY: `vesper_ebpf_interp_ringbuf_reader_check` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_ebpf_interp_ringbuf_reader_check(data_len as i64, consumer as i64, producer as i64) };
+    raw as u64
 }
 
 /// Calls `interp_run` of the Vesper library `ebpf` (`vesper_ebpf_interp_run`).
