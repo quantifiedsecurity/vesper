@@ -20,7 +20,7 @@ use @vesper/export-build::calls_input::{
 use @vesper/native-lib::{
     executable_inline_apply, executable_inline_input, executable_inline_words, executable_object,
     executable_facts, executable_main, executable_object_walked, executable_walk,
-    executable_walk_hoist
+    executable_walk_hoist, executable_instance_batch, executable_object_batched
 };
 use @vesper/stage2::{Lowered, profile_heap};
 use @vesper-std/fs::{IoError, append_path, read_path, remove_staged, rename_path, write_path};
@@ -333,6 +333,10 @@ pub fn object_from_request(in object: Slice[u8]) -> Built eff [Ffi[StdFs], Ffi[C
 //   `<object>.facts` (`executable_facts`);
 // - `main`: that planning's answers, at `<object>.main`
 //   (`executable_main`);
+// - `generics`: one batch of specialized instances, using the cursor at
+//   `<object>.instance-cursor` and parking `<object>.instance-batch`;
+// - `object-batched`: consumes the batches concatenated at
+//   `<object>.instances` alongside the same inputs as `object`;
 // - `object`: the object from the request, the walk file and the main
 //   file, written at `<object>` as `object_from_request` writes it.
 // A native `vesper build` (packages/vesper-cli) has no 4 GiB memory and
@@ -347,6 +351,8 @@ pub const PHASE_OBJECT: u64 = 6;
 // builder's own phase codes (lib.ves).
 pub const PHASE_FACTS: u64 = 10;
 pub const PHASE_MAIN: u64 = 11;
+pub const PHASE_GENERICS: u64 = 12;
+pub const PHASE_OBJECT_BATCHED: u64 = 13;
 const WALK_SUFFIX: Str = ".walk";
 const WALK_PENDING_SUFFIX: Str = ".pending";
 // The link plan of a program with foreign operations: `lib <name> <s|d>`
@@ -357,6 +363,10 @@ const INLINE_SUFFIX: Str = ".inline";
 const WORDS_SUFFIX: Str = ".words";
 const FACTS_SUFFIX: Str = ".facts";
 const MAIN_SUFFIX: Str = ".main";
+const INSTANCE_CURSOR_SUFFIX: Str = ".instance-cursor";
+const INSTANCE_BATCH_SUFFIX: Str = ".instance-batch";
+const INSTANCES_SUFFIX: Str = ".instances";
+const BATCH_PROTOCOL: Str = "generic-batches-v1";
 
 // `object` with `suffix` appended: a phase's file beside the object.
 pub fn beside(in object: Slice[u8], in suffix: Str) -> ChunkSeq[u8] {
@@ -414,6 +424,7 @@ pub fn object_phase(in object: Slice[u8], phase: u64) -> Built eff [Ffi[StdFs], 
     let words_path = beside(in object, in WORDS_SUFFIX);
     let facts_path = beside(in object, in FACTS_SUFFIX);
     let main_path = beside(in object, in MAIN_SUFFIX);
+    let emits_object = phase == PHASE_OBJECT || phase == PHASE_OBJECT_BATCHED;
     handle Fail[IoError] in {
         // Only the phases that read the parked request read it.
         let answer = if phase == PHASE_WALK {
@@ -436,11 +447,31 @@ pub fn object_phase(in object: Slice[u8], phase: u64) -> Built eff [Ffi[StdFs], 
         } else if phase == PHASE_MAIN {
             let facts = read_path(in facts_path.as_slice());
             executable_main(in facts.as_slice())
+        } else if phase == PHASE_GENERICS {
+            let cursor_path = beside(in object, in INSTANCE_CURSOR_SUFFIX);
+            let cursor = read_path(in cursor_path.as_slice());
+            if cursor.len() != WORD_BYTES {
+                return Built { reason: STEP_IO, error: ChunkSeq::new[u8]() };
+            }
+            let walk = read_path(in walk_path.as_slice());
+            let start = cursor.as_slice().try_read_u64_le(0).unwrap_or(0);
+            executable_instance_batch(in walk.as_slice(), start)
         } else {
             let req = read_path(in object);
             let walk = read_path(in walk_path.as_slice());
             let main = read_path(in main_path.as_slice());
-            executable_object_walked(in req.as_slice(), in walk.as_slice(), in main.as_slice())
+            if phase == PHASE_OBJECT_BATCHED {
+                let path = beside(in object, in INSTANCES_SUFFIX);
+                let batches = read_path(in path.as_slice());
+                executable_object_batched(
+                    in req.as_slice(),
+                    in walk.as_slice(),
+                    in main.as_slice(),
+                    in batches.as_slice()
+                )
+            } else {
+                executable_object_walked(in req.as_slice(), in walk.as_slice(), in main.as_slice())
+            }
         };
         // Written from where the bytes are: a compiler-sized walk file is
         // hundreds of MiB.
@@ -454,17 +485,23 @@ pub fn object_phase(in object: Slice[u8], phase: u64) -> Built eff [Ffi[StdFs], 
             facts_path
         } else if phase == PHASE_MAIN {
             main_path
+        } else if phase == PHASE_GENERICS {
+            beside(in object, in INSTANCE_BATCH_SUFFIX)
         } else {
             walk_path
         };
-        if built && phase != PHASE_OBJECT {
+        if built && !emits_object {
             write_path(in parked.as_slice(), in bytes);
-            Built { reason: OBJECT_PARKED, error: ChunkSeq::new[u8]() }
+            let mut report: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            if phase == PHASE_MAIN {
+                report.extend(in BATCH_PROTOCOL.as_bytes());
+            }
+            Built { reason: OBJECT_PARKED, error: report }
         } else if built {
             write_path(in object, in bytes);
             Built { reason: OBJECT_BUILT, error: ChunkSeq::new[u8]() }
         } else {
-            if phase == PHASE_OBJECT {
+            if emits_object {
                 let empty: ChunkSeq[u8] = ChunkSeq::new[u8]();
                 write_path(in object, in empty.as_slice());
             }

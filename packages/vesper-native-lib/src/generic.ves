@@ -16,21 +16,23 @@
 use @vesper/check-data::util::{add, inc, n32, stage2_heap_mark, stage2_heap_reset, u32_at, w};
 use @vesper/check-data::names::{Names};
 use @vesper/check-data::types::{Types, Vars, display, vars_new};
-use @vesper/check-data::input::{Ctx, Reader, put_world, read_ctx};
+use @vesper/check-data::input::{Ctx, Reader, put_world_declarations, read_ctx};
+use @vesper/check-data::world::{SpanRow, World, find_span, set_by_symbol};
 use @vesper/place-ir::{Op, Program, Tag, put_names, put_types, read_program_sized};
 use @vesper/codegen-calls::data::{Calls, read_calls};
 use @vesper/codegen-calls::instances::{
     IVars, Syms, cmp_names, discover_roots, program_facts, syms_new
 };
 use @vesper/codegen-scalar::{
-    NESTED_CALLS_ENTRY, codegen_scalar_body_plan_bytes_why, codegen_scalar_body_plan_prefix_why,
+    NESTED_CALLS_ENTRY, codegen_scalar_body_plan_prefix_why,
     codegen_scalar_body_plan_bytes_with_homes
 };
 use @vesper/codegen-scalar::refusals::{
     WHY_ENUM_FACTS, WHY_HEADER_HOIST, WHY_INSTANCE, WHY_NO_GRAPH, why_of
 };
 use @vesper/bounds-hoist::hoists::{HOIST_NONE};
-use @vesper/codegen-aggregates::homes::{HOMES_UNPLANNED, result_home_words_of};
+use @vesper/bounds-hoist::plans::{sort_u64};
+use @vesper/codegen-aggregates::homes::{HOMES_UNPLANNED};
 use @vesper/check-layout::{layouts_new};
 use super::facts::{Abis, instance_abis, plannable, put_facts, subst};
 use super::views::{graph_views};
@@ -46,6 +48,7 @@ const NO_FOREIGN_FACTS: Str = "";
 const INSTANCE_WORDS_RESERVE: u64 = 1048576;
 // The entry view words `instance_plans` reserves the same way.
 const INSTANCE_VIEWS_RESERVE: u64 = 262144;
+const INSTANCE_RESERVE_LOW_SHARE: u64 = 2;
 // The reason words of an instance whose header hoist the walk keeps: this
 // plus the hoist reason (`HOIST_*`).
 const VIEWS_WHY_BASE: u64 = 7770;
@@ -95,6 +98,9 @@ pub struct InstancePlans {
     // Per program function, why `main` has no plan for it (refusals.ves
     // `WHY_*`).
     pub main_why: ChunkSeq[u64],
+    pub use_main_file: bool,
+    // The first instance outside a completed batch, or NO_INSTANCE_PLAN.
+    pub next: u64,
     pub words: ChunkSeq[u64],
     pub at: ChunkSeq[u64],
     pub generic: ChunkSeq[u64],
@@ -118,6 +124,11 @@ pub struct InstancePlans {
 pub const INSTANCE_ALL: u64 = 0;
 pub const INSTANCE_FACTS: u64 = 1;
 pub const INSTANCE_GIVEN: u64 = 2;
+const INSTANCE_BATCH: u64 = 3;
+const INSTANCE_BATCH_JOBS: u64 = 1024;
+const INSTANCE_BATCH_HEAP_BYTES: u64 = 512 * 1024 * 1024;
+const BATCH_HEADER_WORDS: u64 = 5;
+const BATCH_ROW_WORDS: u64 = 4;
 // A facts or main file's first word: whether the optimize path plans the
 // whole program (the rest of the file follows) or not (the file ends).
 const MAIN_NONE: u64 = 0;
@@ -221,31 +232,34 @@ fn word_of(in bytes: Slice[u8], pos: u64) -> u64 {
     }
 }
 
-// `main_plans`' answers from main file `main` (`main_file`); `ok` false
-// when the file does not hold them.
-fn main_of(in main: Slice[u8]) -> (bool, ChunkSeq[u64], ChunkSeq[u64]) {
-    let mut plans: ChunkSeq[u64] = ChunkSeq::new[u64]();
+const MAIN_PLAN_START: u64 = 2 * WORD_BYTES;
+
+pub fn main_plan_word(in main: Slice[u8], i: u64) -> u64 {
+    word_of(in main, add(MAIN_PLAN_START, wrapping_mul(i, WORD_BYTES)))
+}
+
+// Index the parked body plans in place. Only their refusal reasons are
+// materialized here; the emitter reads the selected bodies as needed.
+pub fn main_plan_index(in main: Slice[u8]) -> (u64, ChunkSeq[u64]) {
     let mut why: ChunkSeq[u64] = ChunkSeq::new[u64]();
     if word_of(in main, 0) != MAIN_PLANNED {
-        return (false, plans, why);
+        return (0, why);
     }
     let n = word_of(in main, WORD_BYTES);
-    let plans_at = wrapping_mul(2, WORD_BYTES);
-    let why_n_at = add(plans_at, wrapping_mul(n, WORD_BYTES));
+    if main.len() < MAIN_PLAN_START || n > wrapping_sub(main.len(), MAIN_PLAN_START) / WORD_BYTES {
+        return (0, why);
+    }
+    let why_n_at = add(MAIN_PLAN_START, wrapping_mul(n, WORD_BYTES));
     let m = word_of(in main, why_n_at);
     let why_at = add(why_n_at, WORD_BYTES);
-    if add(why_at, wrapping_mul(m, WORD_BYTES)) > main.len() {
-        return (false, plans, why);
-    }
-    plans.reserve(n);
-    for i in 0..n {
-        plans.push(word_of(in main, add(plans_at, wrapping_mul(i, WORD_BYTES))));
+    if why_at > main.len() || m > wrapping_sub(main.len(), why_at) / WORD_BYTES {
+        return (0, why);
     }
     why.reserve(m);
     for i in 0..m {
         why.push(word_of(in main, add(why_at, wrapping_mul(i, WORD_BYTES))));
     }
-    (true, plans, why)
+    (n, why)
 }
 
 // The generic instances' plans over the walk's calls input `walk`, whose
@@ -258,12 +272,17 @@ pub fn instance_plans(
     count: u64,
     optimize: bool,
     executable: bool,
-    mode: u64,
-    in main_given: Slice[u8]
+    mode: u64
 ) -> InstancePlans {
+    instance_plans_from(in walk, in foreign, count, optimize, executable, mode, 0)
+}
+
+fn empty_instance_plans(count: u64) -> InstancePlans {
     let mut r#out = InstancePlans {
         main: ChunkSeq::new[u64](),
         main_why: ChunkSeq::new[u64](),
+        use_main_file: false,
+        next: NO_INSTANCE_PLAN,
         words: ChunkSeq::new[u64](),
         at: ChunkSeq::new[u64](),
         generic: ChunkSeq::new[u64](),
@@ -276,6 +295,19 @@ pub fn instance_plans(
     r#out.view_at.resize(count, NO_INSTANCE_PLAN);
     r#out.generic.resize(count, 0);
     r#out.why.resize(count, why_of(WHY_INSTANCE, 0));
+    r#out
+}
+
+fn instance_plans_from(
+    in walk: Slice[u8],
+    in foreign: Slice[u8],
+    expected: u64,
+    optimize: bool,
+    executable: bool,
+    mode: u64,
+    start: u64
+) -> InstancePlans {
+    let mut r#out = empty_instance_plans(expected);
     let mut r = Reader { pos: 0 };
     let mut c = read_ctx(inout r, in walk);
     let p = read_program_sized(inout r, in walk, in c);
@@ -320,7 +352,9 @@ pub fn instance_plans(
         in roots,
         false
     );
-    if found.err.len() != 0 || found.insts.len() != count {
+    let batch = mode == INSTANCE_BATCH;
+    let count = if batch { found.insts.len() } else { expected };
+    if found.err.len() != 0 || found.insts.len() != count || start > count {
         // Not the declared instances: every generic one stays unplanned.
         for i in 0..found.insts.len() {
             if found.vars_of(found.inst(i)).len() != 0 {
@@ -328,6 +362,9 @@ pub fn instance_plans(
             }
         }
         return r#out;
+    }
+    if batch {
+        r#out = empty_instance_plans(count);
     }
     let mut ls = layouts_new();
     let abis = instance_abis(inout ls, inout c, in calls, k, in found, in roots, optimize);
@@ -339,12 +376,8 @@ pub fn instance_plans(
     if mode == INSTANCE_FACTS {
         return r#out;
     }
-    if optimize && mode == INSTANCE_GIVEN {
-        let (ok, main, main_why) = main_of(in main_given);
-        if ok {
-            r#out.main = main;
-            r#out.main_why = main_why;
-        }
+    if optimize && (mode == INSTANCE_GIVEN || batch) {
+        r#out.use_main_file = true;
     } else if optimize {
         let (main, main_why) = main_plans(
             inout c,
@@ -360,15 +393,34 @@ pub fn instance_plans(
     }
     r#out.words.reserve(INSTANCE_WORDS_RESERVE);
     r#out.views.reserve(INSTANCE_VIEWS_RESERVE);
-    for i in 0..count {
+    let mut words_room = INSTANCE_WORDS_RESERVE;
+    let mut views_room = INSTANCE_VIEWS_RESERVE;
+    let rows_by_name = graph_rows_by_name(in p, c.names.len());
+    let mut fixed_input = InstanceStaticInput {
+        declarations: ChunkSeq::new[u8](),
+        pool: ChunkSeq::new[u8]()
+    };
+    let batch_base = stage2_heap_mark();
+    let mut jobs: u64 = 0;
+    r#out.next = start;
+    for i in start..count {
+        if batch
+            && jobs != 0
+            && (jobs >= INSTANCE_BATCH_JOBS
+                || wrapping_sub(stage2_heap_mark(), batch_base) >= INSTANCE_BATCH_HEAP_BYTES)
+        {
+            break;
+        }
+        r#out.next = inc(i);
         let inst = found.inst(i);
         let vars = found.vars_of(inst);
         if vars.len() == 0 {
             continue;
         }
+        jobs = inc(jobs);
         let ok = r#out.generic.try_set(i, 1);
-        let fi = graph_index(in p, inst.name);
-        if fi == p.fn_count() {
+        let fi = graph_index(in rows_by_name, inst.name);
+        if fi == NO_INSTANCE_PLAN {
             let ok = r#out.why.try_set(i, why_of(WHY_NO_GRAPH, 0));
             continue;
         }
@@ -377,6 +429,24 @@ pub fn instance_plans(
         if optimize && !plannable(inout c.names, in calls, in p, fi) {
             let ok = r#out.why.try_set(i, why_of(WHY_ENUM_FACTS, 0));
             continue;
+        }
+        if fixed_input.pool.len() == 0 {
+            // The world declarations and the original pool stay fixed.
+            fixed_input = instance_fixed_input(in c, in p);
+        }
+        // Renew each reserve before measuring the instance's scratch.
+        // Crossing the first reserve must not disable later resets.
+        if add(r#out.words.len(), INSTANCE_WORDS_RESERVE / INSTANCE_RESERVE_LOW_SHARE)
+            > words_room
+        {
+            r#out.words.reserve(INSTANCE_WORDS_RESERVE);
+            words_room = add(r#out.words.len(), INSTANCE_WORDS_RESERVE);
+        }
+        if add(r#out.views.len(), INSTANCE_VIEWS_RESERVE / INSTANCE_RESERVE_LOW_SHARE)
+            > views_room
+        {
+            r#out.views.reserve(INSTANCE_VIEWS_RESERVE);
+            views_room = add(r#out.views.len(), INSTANCE_VIEWS_RESERVE);
         }
         // The instance's name and substituted types go into `c` first, so
         // that `instance_input` mostly looks them up and everything from the
@@ -389,6 +459,8 @@ pub fn instance_plans(
         let (input, row) = instance_input(
             inout c,
             in p,
+            in rows_by_name,
+            in fixed_input,
             fi,
             in vars,
             inst.key,
@@ -397,10 +469,17 @@ pub fn instance_plans(
             k,
             in abis
         );
-        let (plans, whys) = if optimize {
-            codegen_scalar_body_plan_bytes_why(in input.as_slice(), in NO_FOREIGN_FACTS.as_bytes())
+        let (plans, whys, homes) = if optimize {
+            codegen_scalar_body_plan_bytes_with_homes(
+                in input.as_slice(),
+                in NO_FOREIGN_FACTS.as_bytes()
+            )
         } else {
-            codegen_scalar_body_plan_prefix_why(in input.as_slice(), in NO_FOREIGN_FACTS.as_bytes())
+            let (plans, whys) = codegen_scalar_body_plan_prefix_why(
+                in input.as_slice(),
+                in NO_FOREIGN_FACTS.as_bytes()
+            );
+            (plans, whys, ChunkSeq::new[u64]())
         };
         match whys.try_get(row) {
             Option::Some(why) => {
@@ -412,16 +491,10 @@ pub fn instance_plans(
         // The instance's result homes entry, which follows its plan words.
         let mut home: ChunkSeq[u64] = ChunkSeq::new[u64]();
         if optimize {
-            let mut want: ChunkSeq[u8] = ChunkSeq::new[u8]();
-            want.resize(inc(row), 0);
-            let ok = want.try_set(row, 1);
-            let all = result_home_words_of(in input.as_slice(), in want.as_slice(), true);
-            let entry = home_entry(in all, row);
-            if entry < all.len() {
-                let n = add(u64_of(in all, inc(entry)), HOME_HEADER_WORDS);
-                for x in entry..add(entry, n) {
-                    home.push(u64_of(in all, x));
-                }
+            let entry = home_entry(in homes, row);
+            if entry < homes.len() {
+                let n = add(u64_of(in homes, inc(entry)), HOME_HEADER_WORDS);
+                home.extend(in homes[entry..add(entry, n)]);
             } else {
                 home.push(HOMES_UNPLANNED);
                 home.push(0);
@@ -439,7 +512,7 @@ pub fn instance_plans(
                 // Words past the reserve grow `out.words` in the scratch,
                 // which then stays.
                 let size = add(add(PLAN_HEADER_WORDS, n), home.len());
-                if add(r#out.words.len(), size) > INSTANCE_WORDS_RESERVE {
+                if add(r#out.words.len(), size) > words_room {
                     fits = false;
                 }
                 r#out.words.push(function);
@@ -480,7 +553,7 @@ pub fn instance_plans(
                 let ok = r#out.at.try_set(i, NO_INSTANCE_PLAN);
                 let ok = r#out.why.try_set(i, wrapping_add(VIEWS_WHY_BASE, hoist));
             }
-            if r#out.views.len() > INSTANCE_VIEWS_RESERVE {
+            if r#out.views.len() > views_room {
                 fits = false;
             }
         }
@@ -489,6 +562,114 @@ pub fn instance_plans(
         }
     }
     r#out
+}
+
+// A batch is total, first, next, plan words, view words, followed by
+// one index row per instance and the two payloads. Every offset is local
+// to the batch. The host concatenates the records in discovery order.
+pub fn instance_batch(in walk: Slice[u8], optimize: bool, start: u64) -> (bool, ChunkSeq[u8]) {
+    let batch = instance_plans_from(
+        in walk,
+        in "".as_bytes(),
+        0,
+        optimize,
+        true,
+        INSTANCE_BATCH,
+        start
+    );
+    if batch.next == NO_INSTANCE_PLAN {
+        return (false, ChunkSeq::new[u8]());
+    }
+    let rows = wrapping_mul(wrapping_sub(batch.next, start), BATCH_ROW_WORDS);
+    let mut header = ChunkSeq::with_capacity[u64](add(BATCH_HEADER_WORDS, rows));
+    header.push(batch.at.len());
+    header.push(start);
+    header.push(batch.next);
+    header.push(batch.words.len());
+    header.push(batch.views.len());
+    for i in start..batch.next {
+        header.push(u64_of(in batch.at, i));
+        header.push(u64_of(in batch.view_at, i));
+        header.push(u64_of(in batch.generic, i));
+        header.push(u64_of(in batch.why, i));
+    }
+    let size = add(header.len(), add(batch.words.len(), batch.views.len()));
+    let mut bytes = ChunkSeq::with_capacity[u8](wrapping_mul(size, WORD_BYTES));
+    put_words_raw(inout bytes, in header);
+    put_words_raw(inout bytes, in batch.words);
+    put_words_raw(inout bytes, in batch.views);
+    (true, bytes)
+}
+
+pub fn read_instance_batches(
+    in bytes: Slice[u8],
+    count: u64,
+    optimize: bool
+) -> (bool, InstancePlans) {
+    let mut plans = empty_instance_plans(count);
+    plans.use_main_file = optimize;
+    let mut first: u64 = 0;
+    let mut pos: u64 = 0;
+    loop {
+        let left = wrapping_sub(bytes.len(), pos) / WORD_BYTES;
+        if left < BATCH_HEADER_WORDS {
+            return (false, plans);
+        }
+        let mut reader = Reader { pos: pos };
+        let total = reader.word(in bytes);
+        let start = reader.word(in bytes);
+        let next = reader.word(in bytes);
+        let n = reader.word(in bytes);
+        let m = reader.word(in bytes);
+        if total != count
+            || start != first
+            || next < start
+            || next > count
+            || (next == start && next != count)
+        {
+            return (false, plans);
+        }
+        let left = wrapping_sub(left, BATCH_HEADER_WORDS);
+        let rows = wrapping_sub(next, start);
+        if rows > left / BATCH_ROW_WORDS {
+            return (false, plans);
+        }
+        let payload = wrapping_sub(left, wrapping_mul(rows, BATCH_ROW_WORDS));
+        if n > payload || m > wrapping_sub(payload, n) {
+            return (false, plans);
+        }
+        for i in start..next {
+            let at = reader.word(in bytes);
+            let view = reader.word(in bytes);
+            let generic = reader.word(in bytes);
+            let why = reader.word(in bytes);
+            if (at != NO_INSTANCE_PLAN && (at == 0 || at >= n))
+                || (view != NO_INSTANCE_PLAN && view >= m)
+                || generic > 1
+            {
+                return (false, plans);
+            }
+            if at != NO_INSTANCE_PLAN {
+                let ok = plans.at.try_set(i, add(plans.words.len(), at));
+            }
+            if view != NO_INSTANCE_PLAN {
+                let ok = plans.view_at.try_set(i, add(plans.views.len(), view));
+            }
+            let ok = plans.generic.try_set(i, generic);
+            let ok2 = plans.why.try_set(i, why);
+        }
+        for _ in 0..n {
+            plans.words.push(reader.word(in bytes));
+        }
+        for _ in 0..m {
+            plans.views.push(reader.word(in bytes));
+        }
+        pos = reader.pos;
+        if next == count {
+            return (pos == bytes.len(), plans);
+        }
+        first = next;
+    }
 }
 
 // The start of graph `row`'s entry in `result_home_words` output `words`
@@ -518,19 +699,24 @@ fn u64_of(in s: ChunkSeq[u64], i: u64) -> u64 {
     }
 }
 
-// The program row of the graph named `name`, or the function count.
-fn graph_index(in p: Program, name: u32) -> u64 {
-    for fi in 0..p.fn_count() {
-        if p.function(fi).name == name {
-            return fi;
-        }
+// Name symbol to function row plus one. The first row wins when a name
+// repeats, as it does in the program's linear lookup.
+pub fn graph_rows_by_name(in p: Program, names: u64) -> ChunkSeq[u32] {
+    let mut rows = ChunkSeq::with_capacity[u32](names);
+    for i in 0..p.fn_count() {
+        let after = wrapping_sub(p.fn_count(), i);
+        set_by_symbol(inout rows, p.function(wrapping_sub(after, 1)).name, n32(after));
     }
-    p.fn_count()
+    rows
+}
+
+pub fn graph_index(in rows: ChunkSeq[u32], name: u32) -> u64 {
+    wrapping_sub(w(u32_at(in rows, w(name))), 1)
 }
 
 // The direct callees of graph `fi` that the program has graphs for, in
 // first-call order, without repeats (`instance_program`'s `functions`).
-fn callees(in p: Program, fi: u64) -> ChunkSeq[u64] {
+fn callees(in p: Program, in rows_by_name: ChunkSeq[u32], fi: u64) -> ChunkSeq[u64] {
     let mut r#out: ChunkSeq[u64] = ChunkSeq::new[u64]();
     let f = p.function(fi);
     for bi in f.b0..add(f.b0, f.bc) {
@@ -540,8 +726,8 @@ fn callees(in p: Program, fi: u64) -> ChunkSeq[u64] {
             if inst.op != Op::Call {
                 continue;
             }
-            let callee = graph_index(in p, n32(p.op(inst.a)));
-            if callee == p.fn_count() {
+            let callee = graph_index(in rows_by_name, n32(p.op(inst.a)));
+            if callee == NO_INSTANCE_PLAN {
                 continue;
             }
             let mut seen = false;
@@ -698,6 +884,8 @@ fn instance_prepare(inout c: Ctx, in p: Program, fi: u64, in vars: IVars) {
 fn instance_input(
     inout c: Ctx,
     in p: Program,
+    in rows_by_name: ChunkSeq[u32],
+    in fixed_input: InstanceStaticInput,
     fi: u64,
     in vars: IVars,
     key: u32,
@@ -709,7 +897,7 @@ fn instance_input(
     let text = instance_name(in c, p.function(fi).name, in vars);
     let name = c.names.intern(in text.as_slice());
     let subst_vars = vars.vars();
-    let all = callees(in p, fi);
+    let all = callees(in p, in rows_by_name, fi);
     // The callees by name, with the instance at its place among them.
     let mut rows: ChunkSeq[u64] = ChunkSeq::new[u64]();
     for j in 0..all.len() {
@@ -741,7 +929,6 @@ fn instance_input(
         }
     }
     let mut section: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    put_pool_and_paths(inout section, in p);
     section.push(inc(rows.len()));
     for q in 0..rows.len() {
         if q == row {
@@ -787,14 +974,132 @@ fn instance_input(
     let mut o: ChunkSeq[u64] = ChunkSeq::new[u64]();
     put_names(inout o, in c.names);
     put_types(inout o, in c.types);
-    put_world(in c.world, inout o);
-    o.extend(in section.as_slice());
-    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    r#out.resize(wrapping_mul(o.len(), WORD_BYTES), 0);
-    for i in 0..o.len() {
-        let ok = r#out.try_write_u64_le(wrapping_mul(i, WORD_BYTES), u64_of(in o, i));
-    }
+    let spans = instance_span_words(in c.world, in p, fi, in rows);
+    let fixed_bytes = add(fixed_input.declarations.len(), fixed_input.pool.len());
+    let words = add(add(o.len(), spans.len()), section.len());
+    let bytes = add(fixed_bytes, wrapping_mul(words, WORD_BYTES));
+    let mut r#out = ChunkSeq::with_capacity[u8](bytes);
+    put_words_raw(inout r#out, in o);
+    r#out.extend(in fixed_input.declarations.as_slice());
+    put_words_raw(inout r#out, in spans);
+    r#out.extend(in fixed_input.pool.as_slice());
+    put_words_raw(inout r#out, in section);
     (r#out, row)
+}
+
+struct InstanceStaticInput {
+    declarations: ChunkSeq[u8],
+    pool: ChunkSeq[u8],
+}
+
+fn instance_fixed_input(in c: Ctx, in p: Program) -> InstanceStaticInput {
+    let mut words: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    put_world_declarations(in c.world, inout words);
+    let mut declarations = ChunkSeq::with_capacity[u8](wrapping_mul(words.len(), WORD_BYTES));
+    put_words_raw(inout declarations, in words);
+    words.clear();
+    put_pool_and_paths(inout words, in p);
+    let mut pool = ChunkSeq::with_capacity[u8](wrapping_mul(words.len(), WORD_BYTES));
+    put_words_raw(inout pool, in words);
+    InstanceStaticInput { declarations: declarations, pool: pool }
+}
+
+struct InstanceSpans {
+    expr: ChunkSeq[u64],
+    partial: ChunkSeq[u64],
+    overflow: ChunkSeq[u64],
+}
+
+impl InstanceSpans {
+    fn add(inout self, in world: World, start: u64, end: u64) {
+        let expr = world.expr_type_index(start, end);
+        if expr < world.expr_types.len() {
+            self.expr.push(expr);
+        }
+        let partial = find_span(in world.partial_ops, start, end);
+        if partial < world.partial_ops.len() {
+            self.partial.push(partial);
+        }
+        let overflow = find_span(in world.overflow_ops, start, end);
+        if overflow < world.overflow_ops.len() {
+            self.overflow.push(overflow);
+        }
+    }
+
+    fn graph(inout self, in world: World, in p: Program, fi: u64) {
+        let f = p.function(fi);
+        for bi in f.b0..add(f.b0, f.bc) {
+            let b = p.block(bi);
+            for ii in b.i0..add(b.i0, b.ic) {
+                let inst = p.inst(ii);
+                self.add(in world, inst.s0, inst.s1);
+            }
+        }
+    }
+}
+
+// Scalar planning looks up checked facts at instruction spans. Preserve
+// the original table order for the instantiated graph and its callees.
+fn instance_span_words(
+    in world: World,
+    in p: Program,
+    fi: u64,
+    in callees: ChunkSeq[u64]
+) -> ChunkSeq[u64] {
+    let mut spans = InstanceSpans {
+        expr: ChunkSeq::new[u64](),
+        partial: ChunkSeq::new[u64](),
+        overflow: ChunkSeq::new[u64]()
+    };
+    spans.add(in world, 0, 0);
+    spans.graph(in world, in p, fi);
+    for i in 0..callees.len() {
+        spans.graph(in world, in p, u64_of(in callees, i));
+    }
+    let mut words: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    sort_u64(inout spans.expr);
+    let mut prev = NO_INSTANCE_PLAN;
+    words.push(0);
+    let mut count: u64 = 0;
+    for i in 0..spans.expr.len() {
+        let index = u64_of(in spans.expr, i);
+        if index != prev {
+            let row = world.expr_type_span(index);
+            words.push(row.start);
+            words.push(row.end);
+            words.push(w(row.ty));
+            prev = index;
+            count = inc(count);
+        }
+    }
+    let ok = words.try_set(0, count);
+    put_instance_flags(inout words, in world.partial_ops, inout spans.partial);
+    put_instance_flags(inout words, in world.overflow_ops, inout spans.overflow);
+    words
+}
+
+fn put_instance_flags(
+    inout words: ChunkSeq[u64],
+    in rows: ChunkSeq[SpanRow],
+    inout selected: ChunkSeq[u64]
+) {
+    sort_u64(inout selected);
+    let count_at = words.len();
+    words.push(0);
+    let mut count: u64 = 0;
+    let mut prev = NO_INSTANCE_PLAN;
+    for i in 0..selected.len() {
+        let index = u64_of(in selected, i);
+        if index != prev {
+            if let Option::Some(row) = rows.try_get(index) {
+                words.push(row.start);
+                words.push(row.end);
+                count = inc(count);
+            }
+            prev = index;
+        }
+    }
+    let ok = words.try_set(count_at, count);
 }
 
 // The plans of the walk's whole program with the small-enum facts, the

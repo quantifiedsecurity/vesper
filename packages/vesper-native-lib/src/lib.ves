@@ -65,7 +65,7 @@ use @vesper/codegen-scalar::{codegen_scalar_body_plan_prefix_why};
 use @vesper/codegen-scalar::refusals::{WHY_HEADER_HOIST, WHY_NO_GRAPH, push_why, why_of};
 use @vesper/codegen-calls::data::{calls_input_round_trip};
 use @vesper/check-data::input::{Ctx, Reader as IrReader, read_ctx};
-use @vesper/place-ir::{Program, read_program};
+use @vesper/place-ir::{Program, read_program_sized};
 use @vesper/codegen-aggregates::homes::{HOMES_ELSEWHERE, HOMES_LISTED, HOMES_UNPLANNED};
 use @vesper/native-walk::{native_walk_call_words_nested_bytes};
 use @vesper/native-walk::frame::{graph_plain};
@@ -80,7 +80,8 @@ use self::declare::{
 use @vesper/check-data::util::{le_word_at, stage2_heap_mark, stage2_heap_reset};
 use self::generic::{
     HOMES_ENTRY, HOME_HEADER_WORDS, INSTANCE_ALL, INSTANCE_FACTS, INSTANCE_GIVEN, InstancePlans,
-    NO_INSTANCE_PLAN, home_entry, instance_plans, main_file
+    NO_INSTANCE_PLAN, graph_index, graph_rows_by_name, instance_plans, main_file, main_plan_index,
+    main_plan_word, instance_batch, read_instance_batches
 };
 use self::views::{graph_views};
 use self::clif_log::{ClifLog, clif_log_definition, clif_log_new, clif_log_text, clif_mark};
@@ -261,6 +262,7 @@ fn define_one(
     locations: u64,
     in d: Declared,
     in plans: Plans,
+    in main: Slice[u8],
     in calls: CallWords,
     in runtime: Slice[u64],
     inout pending: ChunkSeq[Builder],
@@ -321,7 +323,8 @@ fn define_one(
         push_why(at64(in plans.why, index), inout err);
         return err;
     }
-    let plan_end = wrapping_add(at, at64(in plans.words, wrapping_sub(at, 1)));
+    let parked = (at & PARKED_PLAN) != 0;
+    let at = at & ~PARKED_PLAN;
     let sig_id = SigId { id: wrapping_u32(sig) };
     let mut b = match builder_new(in m, sig_id) {
         Option::Some(b) => b,
@@ -442,7 +445,14 @@ fn define_one(
     // walk does.
     args.push(runtime.len());
     args.extend(in runtime);
-    args.extend(in plans.words[at..plan_end]);
+    append_plan_words(
+        inout args,
+        in plans.words,
+        in main,
+        parked,
+        at,
+        wrapping_add(at, plan_word(in plans.words, in main, parked, wrapping_sub(at, 1)))
+    );
     let mut why: u64 = 0;
     let answer = emit_body_words_why(sink args, inout b, inout m, inout why);
     if answer != HANDLED {
@@ -641,11 +651,12 @@ fn optimize_function(inout b: Builder, in m: Module) -> ChunkSeq[u8] eff [Ffi[Cr
         let segment_from = stage2_heap_mark();
         let words = function_words(inout b, flags, NO_POINTER_TYPE);
         let script = run_steps(in words.as_slice(), in segment.as_slice());
-        if words.len() == 0 || !apply_edits(inout b, in script.as_slice()) {
+        let applied = words.len() != 0 && apply_edits(inout b, in script.as_slice());
+        stage2_heap_reset(segment_from);
+        if !applied {
             err.extend(in PASS_FAILED.as_bytes());
             return err;
         }
-        stage2_heap_reset(segment_from);
     }
     let arch = isa_triple_arch(in m);
     if arch == arch_x86_64() || arch == arch_aarch64() {
@@ -655,11 +666,12 @@ fn optimize_function(inout b: Builder, in m: Module) -> ChunkSeq[u8] eff [Ffi[Cr
         // The answer is the number of loops vectorized, then the script.
         let end = answer.len();
         let start = if end == 0 { 0 } else { 1 };
-        if words.len() == 0 || !apply_edits(inout b, in answer[start..end]) {
+        let applied = words.len() != 0 && apply_edits(inout b, in answer[start..end]);
+        stage2_heap_reset(simd_from);
+        if !applied {
             err.extend(in PASS_FAILED.as_bytes());
             return err;
         }
-        stage2_heap_reset(simd_from);
     }
     err
 }
@@ -668,6 +680,34 @@ fn optimize_function(inout b: Builder, in m: Module) -> ChunkSeq[u8] eff [Ffi[Cr
 // #2349): the words of @vesper/codegen-scalar's `[function, n, n words]`
 // entries, and for each instance the start of its function's plan words
 // (`NO_PLAN` when it has none).
+const PARKED_PLAN: u64 = 9223372036854775808;
+
+fn plan_word(in words: ChunkSeq[u64], in main: Slice[u8], parked: bool, i: u64) -> u64 {
+    if parked {
+        main_plan_word(in main, i)
+    } else {
+        at64(in words, i)
+    }
+}
+
+fn append_plan_words(
+    inout dest: ChunkSeq[u64],
+    in words: ChunkSeq[u64],
+    in main: Slice[u8],
+    parked: bool,
+    start: u64,
+    end: u64
+) {
+    if parked {
+        dest.reserve(wrapping_sub(end, start));
+        for i in start..end {
+            dest.push(main_plan_word(in main, i));
+        }
+    } else {
+        dest.extend(in words[start..end]);
+    }
+}
+
 pub struct Plans {
     // the functions' nested calls (the `NESTED_CALLS_ENTRY` entries), each
     // `[function, n, n instructions]`
@@ -765,8 +805,9 @@ fn plans_of(
     in foreign: Slice[u8],
     in d: Declared,
     executable: bool,
-    in main: Slice[u8]
-) -> Plans {
+    in main: Slice[u8],
+    in batches: Slice[u8]
+) -> Option[Plans] {
     // A generic instance takes the plan of its own substituted graph
     // (generic.ves), never its generic graph's. On the optimize path every
     // graph is planned with the small-enum facts (facts.ves).
@@ -778,28 +819,51 @@ fn plans_of(
     } else {
         INSTANCE_GIVEN
     };
-    let all = instance_plans(
-        in program,
-        in foreign,
-        d.name_at.len(),
-        d.optimize,
-        executable,
-        mode,
-        in main
-    );
+    let prepared = if batches.len() == 0 {
+        let all = instance_plans(
+            in program,
+            in foreign,
+            d.name_at.len(),
+            d.optimize,
+            executable,
+            mode
+        );
+        keep_instance_plans(in all, from)
+    } else {
+        let (ok, all) = read_instance_batches(in batches, d.name_at.len(), d.optimize);
+        if !ok {
+            return Option::None;
+        }
+        all
+    };
     // The instance planner's own read of the walk is dead now (GiBs on a
     // compiler-sized program, #2931).
-    let generic = keep_instance_plans(in all, from);
-    let mut words: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let mut row_whys: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    if d.optimize {
-        words.extend(in generic.main.as_slice());
-        row_whys.extend(in generic.main_why.as_slice());
+    let InstancePlans {
+        main: main_words,
+        main_why,
+        use_main_file,
+        next: _next,
+        words: instance_words,
+        at: instance_at,
+        generic,
+        why: instance_why,
+        views: instance_views,
+        view_at: instance_view_at,
+        facts: _facts
+    } = prepared;
+    let (body_words, row_whys) = if d.optimize {
+        (main_words, main_why)
     } else {
-        let (plan_words, whys) = codegen_scalar_body_plan_prefix_why(in program, in foreign);
-        words = plan_words;
-        row_whys = whys;
-    }
+        codegen_scalar_body_plan_prefix_why(in program, in foreign)
+    };
+    let (parked_count, parked_whys) = main_plan_index(in main);
+    let row_whys = if use_main_file { parked_whys } else { row_whys };
+    let mut words = body_words;
+    let body_count = if use_main_file {
+        parked_count
+    } else {
+        words.len()
+    };
     // per program function: the start of its plan words
     let mut by_row: ChunkSeq[u64] = ChunkSeq::new[u64]();
     let mut nested: ChunkSeq[u64] = ChunkSeq::new[u64]();
@@ -807,25 +871,26 @@ fn plans_of(
     let mut main_homes: ChunkSeq[u64] = ChunkSeq::new[u64]();
     let mut k: u64 = 0;
     loop {
-        if wrapping_add(k, PLAN_HEADER_WORDS) > words.len() {
+        if wrapping_add(k, PLAN_HEADER_WORDS) > body_count {
             break;
         }
-        let row = at64(in words, k);
-        let n = at64(in words, wrapping_add(k, 1));
+        let row = plan_word(in words, in main, use_main_file, k);
+        let n = plan_word(in words, in main, use_main_file, wrapping_add(k, 1));
+        let start = wrapping_add(k, PLAN_HEADER_WORDS);
+        if n > wrapping_sub(body_count, start) {
+            break;
+        }
+        let end = wrapping_add(start, n);
         if row == HOMES_ENTRY {
-            let start = wrapping_add(k, PLAN_HEADER_WORDS);
-            let end = wrapping_add(start, n);
-            main_homes.extend(in words[start..end]);
+            append_plan_words(inout main_homes, in words, in main, use_main_file, start, end);
             k = end;
             continue;
         }
         // A function's nested calls, for `call_words_of`.
         if row >= NESTED_CALLS_ENTRY {
-            let start = wrapping_add(k, PLAN_HEADER_WORDS);
-            let end = wrapping_add(start, n);
             nested.push(wrapping_sub(row, NESTED_CALLS_ENTRY));
             nested.push(n);
-            nested.extend(in words[start..end]);
+            append_plan_words(inout nested, in words, in main, use_main_file, start, end);
             k = end;
             continue;
         }
@@ -835,13 +900,27 @@ fn plans_of(
             }
             by_row.push(NO_PLAN);
         }
-        let start = wrapping_add(k, PLAN_HEADER_WORDS);
-        let ok = by_row.try_set(row, start);
-        k = wrapping_add(start, n);
+        let at = if use_main_file {
+            start | PARKED_PLAN
+        } else {
+            start
+        };
+        let ok = by_row.try_set(row, at);
+        k = end;
     }
     let mut r = IrReader { pos: 0 };
     let mut c = read_ctx(inout r, in program);
-    let p = read_program(inout r, in program, in c);
+    let p = read_program_sized(inout r, in program, in c);
+    let rows_by_name = graph_rows_by_name(in p, c.names.len());
+    let mut homes_by_row = ChunkSeq::with_capacity[u64](p.fn_count());
+    let mut home_pos: u64 = 0;
+    for _ in 0..p.fn_count() {
+        homes_by_row.push(home_pos);
+        home_pos = wrapping_add(
+            wrapping_add(home_pos, HOME_HEADER_WORDS),
+            at64(in main_homes, wrapping_add(home_pos, 1))
+        );
+    }
     let mut at: ChunkSeq[u64] = ChunkSeq::new[u64]();
     let mut graph: ChunkSeq[u64] = ChunkSeq::new[u64]();
     let mut home_at: ChunkSeq[u64] = ChunkSeq::new[u64]();
@@ -867,32 +946,30 @@ fn plans_of(
         let mut from_instance = false;
         let mut view = NO_PLAN;
         let mut reason = why_of(WHY_NO_GRAPH, 0);
-        for j in 0..p.fn_count() {
-            if p.function(j).name == sym {
-                reason = at64(in row_whys, j);
-                plan = match by_row.try_get(j) {
-                    Option::Some(v) => v,
-                    Option::None => NO_PLAN,
-                };
-                plain = if graph_plain(in p, j) { SET } else { 0 };
-                home = home_entry(in main_homes, j);
-                // The slice parameters the optimize path reads once at
-                // entry (`entry_views`); any other header hoist leaves the
-                // graph to the walk.
-                if d.optimize && plan != NO_PLAN {
-                    view = views.len();
-                    let hoist = graph_views(inout c, in p, j, inout views);
-                    if hoist != HOIST_NONE {
-                        plan = NO_PLAN;
-                        view = NO_PLAN;
-                        reason = why_of(WHY_HEADER_HOIST, hoist);
-                    }
+        let j = graph_index(in rows_by_name, sym);
+        if j != NO_INSTANCE_PLAN {
+            reason = at64(in row_whys, j);
+            plan = match by_row.try_get(j) {
+                Option::Some(v) => v,
+                Option::None => NO_PLAN,
+            };
+            plain = if graph_plain(in p, j) { SET } else { 0 };
+            home = at64(in homes_by_row, j);
+            // The slice parameters the optimize path reads once at
+            // entry (`entry_views`); any other header hoist leaves the
+            // graph to the walk.
+            if d.optimize && plan != NO_PLAN {
+                view = views.len();
+                let hoist = graph_views(inout c, in p, j, inout views);
+                if hoist != HOIST_NONE {
+                    plan = NO_PLAN;
+                    view = NO_PLAN;
+                    reason = why_of(WHY_HEADER_HOIST, hoist);
                 }
-                break;
             }
         }
-        if at64(in generic.generic, i) == SET {
-            let own = at64(in generic.at, i);
+        if at64(in generic, i) == SET {
+            let own = at64(in instance_at, i);
             plan = if own == NO_INSTANCE_PLAN {
                 NO_PLAN
             } else {
@@ -901,17 +978,17 @@ fn plans_of(
             home = if own == NO_INSTANCE_PLAN || !d.optimize {
                 NO_PLAN
             } else {
-                wrapping_add(own, at64(in generic.words, wrapping_sub(own, 1)))
+                wrapping_add(own, at64(in instance_words, wrapping_sub(own, 1)))
             };
             from_instance = true;
-            reason = at64(in generic.why, i);
+            reason = at64(in instance_why, i);
             // The instance's entry views (generic.ves), copied after the
             // main graphs' own.
-            let row = at64(in generic.view_at, i);
+            let row = at64(in instance_view_at, i);
             if d.optimize && plan != NO_PLAN && row != NO_INSTANCE_PLAN {
                 view = views.len();
-                for x in 0..at64(in generic.views, row) {
-                    views.push(at64(in generic.views, wrapping_add(wrapping_add(row, 1), x)));
+                for x in 0..at64(in instance_views, row) {
+                    views.push(at64(in instance_views, wrapping_add(wrapping_add(row, 1), x)));
                 }
             }
         }
@@ -919,7 +996,7 @@ fn plans_of(
         graph.push(plain);
         home_at.push(
             if from_instance {
-                copy_homes(in generic.words, home, inout homes)
+                copy_homes(in instance_words, home, inout homes)
             } else {
                 copy_homes(in main_homes, home, inout homes)
             }
@@ -927,8 +1004,8 @@ fn plans_of(
         view_at.push(view);
         why.push(reason);
     }
-    words.extend(in generic.words.as_slice());
-    Plans {
+    words.extend(in instance_words.as_slice());
+    Option::Some(Plans {
         words: words,
         at: at,
         graph: graph,
@@ -938,7 +1015,7 @@ fn plans_of(
         views: views,
         nested: nested,
         why: why
-    }
+    })
 }
 
 // Copies the result homes entry at `at` of `from` (`status, n, n
@@ -1212,6 +1289,50 @@ pub fn executable_object_walked(
     serialized(ok, in bytes, in clif)
 }
 
+pub fn executable_object_batched(
+    in req: Slice[u8],
+    in walk: Slice[u8],
+    in main: Slice[u8],
+    in batches: Slice[u8]
+) -> ChunkSeq[u8] eff [Ffi[Cranelift]] {
+    if batches.len() == 0 {
+        return failed(in MALFORMED_BATCHES.as_bytes());
+    }
+    let (ok, bytes, clif) = object_of_with_batches(
+        in req,
+        true,
+        true,
+        false,
+        PHASE_DEFINE,
+        in walk,
+        in main,
+        false,
+        in batches
+    );
+    serialized(ok, in bytes, in clif)
+}
+
+pub fn executable_instance_batch(in walk: Slice[u8], start: u64) -> ChunkSeq[u8] {
+    let from = wrapping_mul(WALK_FILE_WORDS, WORD_BYTES);
+    if walk.len() < from {
+        return failed(in MALFORMED_WALK.as_bytes());
+    }
+    let optimize = walk.try_read_u64_le(WORD_BYTES).unwrap_or(0) != 0;
+    let (ok, bytes) = instance_batch(in walk[from..walk.len()], optimize, start);
+    if !ok {
+        return failed(in MALFORMED_BATCHES.as_bytes());
+    }
+    serialized(true, in bytes, in ChunkSeq::new[u8]())
+}
+
+const MALFORMED_BATCHES: Str = "invalid generic specialization checkpoint";
+
+fn malformed_batches() -> ChunkSeq[u8] {
+    let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    message.extend(in MALFORMED_BATCHES.as_bytes());
+    message
+}
+
 // The body plans' heaviest step in runs of its own (#2931): from the
 // request and the last walk file, `executable_facts` answers the facts
 // file (@vesper/native-lib generic.ves `facts_answer`: the optimize path's
@@ -1444,6 +1565,8 @@ fn copy_instance_plans(in g: InstancePlans) -> InstancePlans {
     InstancePlans {
         main: dup_words(in g.main),
         main_why: dup_words(in g.main_why),
+        use_main_file: g.use_main_file,
+        next: g.next,
         words: dup_words(in g.words),
         at: dup_words(in g.at),
         generic: dup_words(in g.generic),
@@ -1479,6 +1602,30 @@ fn object_of(
     in walk_in: Slice[u8],
     in main_in: Slice[u8],
     publish: bool
+) -> (bool, ChunkSeq[u8], ChunkSeq[u8]) eff [Ffi[Cranelift]] {
+    object_of_with_batches(
+        in req,
+        executable,
+        read_clif,
+        split_sections,
+        phase,
+        in walk_in,
+        in main_in,
+        publish,
+        in NO_WALK.as_bytes()
+    )
+}
+
+fn object_of_with_batches(
+    in req: Slice[u8],
+    executable: bool,
+    read_clif: bool,
+    split_sections: bool,
+    phase: u64,
+    in walk_in: Slice[u8],
+    in main_in: Slice[u8],
+    publish: bool,
+    in batches: Slice[u8]
 ) -> (bool, ChunkSeq[u8], ChunkSeq[u8]) eff [Ffi[Cranelift]] {
     let mut r = Reader { pos: 0, bad: false };
     let triple = r.bytes(in req);
@@ -1554,12 +1701,13 @@ fn object_of(
                 d.name_at.len(),
                 d.optimize,
                 executable,
-                INSTANCE_FACTS,
-                in NO_WALK.as_bytes()
+                INSTANCE_FACTS
             );
             let InstancePlans {
                 main: _main,
                 main_why: _main_why,
+                use_main_file: _use_main_file,
+                next: _next,
                 words: _words,
                 at: _at,
                 generic: _generic,
@@ -1587,7 +1735,8 @@ fn object_of(
             executable,
             keep,
             in main_in,
-            publish
+            publish,
+            in batches
         );
     }
     if phase == PHASE_WALK {
@@ -1624,7 +1773,8 @@ fn object_of(
         executable,
         keep,
         in NO_WALK.as_bytes(),
-        publish
+        publish,
+        in NO_WALK.as_bytes()
     )
 }
 
@@ -1646,7 +1796,8 @@ fn define_walked(
     executable: bool,
     keep: bool,
     in main: Slice[u8],
-    publish: bool
+    publish: bool,
+    in batches: Slice[u8]
 ) -> (bool, ChunkSeq[u8], ChunkSeq[u8]) eff [Ffi[Cranelift]] {
     let from = if rest > calls.len() {
         calls.len()
@@ -1656,7 +1807,20 @@ fn define_walked(
     // Each step reads the walk's program again and leaves that read
     // behind: only its answer is kept (#2931).
     let plans_from = stage2_heap_mark();
-    let all_plans = plans_of(in walk, in calls[from..calls.len()], in d, executable, in main);
+    let all_plans = match plans_of(
+        in walk,
+        in calls[from..calls.len()],
+        in d,
+        executable,
+        in main,
+        in batches
+    ) {
+        Option::Some(plans) => plans,
+        Option::None => {
+            module_free(sink m);
+            return failure(malformed_batches());
+        },
+    };
     let plans = keep_plans(in all_plans, plans_from);
     let count = d.ids.len();
     let callees_from = stage2_heap_mark();
@@ -1685,6 +1849,7 @@ fn define_walked(
             locations,
             in d,
             in plans,
+            in main,
             in callees,
             in runtime.as_slice(),
             inout pending,

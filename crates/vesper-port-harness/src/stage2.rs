@@ -410,9 +410,19 @@ const EXE_REQUEST_PHASE: &str = "request";
 const EXE_INLINE_PHASE: &str = "inline";
 const EXE_INLINE_APPLY_PHASE: &str = "inline-apply";
 const EXE_MAIN_PHASE: &str = "main";
+const EXE_OBJECT_PHASE: &str = "object";
+const EXE_GENERICS_PHASE: &str = "generics";
+const EXE_BATCHED_OBJECT_PHASE: &str = "object-batched";
+const EXE_BATCH_PROTOCOL: &str = "generic-batches-v1";
 const EXE_INLINE_SUFFIX: &str = ".inline";
 const EXE_WORDS_SUFFIX: &str = ".words";
 const EXE_FACTS_SUFFIX: &str = ".facts";
+const EXE_INSTANCE_CURSOR_SUFFIX: &str = ".instance-cursor";
+const EXE_INSTANCE_BATCH_SUFFIX: &str = ".instance-batch";
+const EXE_INSTANCES_SUFFIX: &str = ".instances";
+const INSTANCE_BATCH_HEADER_WORDS: usize = 5;
+const INSTANCE_BATCH_ROW_WORDS: u64 = 4;
+const INSTANCE_WORD_BYTES: usize = size_of::<u64>();
 
 /// The exe builder's phases after `request`, in order (#2931): each is one
 /// run of the builder that reads the files the phases before it parked
@@ -426,16 +436,19 @@ pub const EXE_PHASES: [&str; 8] = [
     "hoist",
     "facts",
     EXE_MAIN_PHASE,
-    "object",
+    EXE_OBJECT_PHASE,
 ];
 
 /// The files the phases park beside the object (`<object><suffix>`).
-pub const EXE_PHASE_SUFFIXES: [&str; 5] = [
+pub const EXE_PHASE_SUFFIXES: [&str; 8] = [
     ".walk",
     EXE_INLINE_SUFFIX,
     EXE_WORDS_SUFFIX,
     EXE_FACTS_SUFFIX,
     ".main",
+    EXE_INSTANCE_CURSOR_SUFFIX,
+    EXE_INSTANCE_BATCH_SUFFIX,
+    EXE_INSTANCES_SUFFIX,
 ];
 
 // Forward this explicitly because Wasmtime does not inherit host variables.
@@ -582,8 +595,21 @@ pub fn build_executable(r: &ExeRequest<'_>) -> Result<ExeOutcome, String> {
     finish_exe_phases(r, whole)
 }
 
-fn finish_exe_phases(r: &ExeRequest<'_>, mut outcome: ExeOutcome) -> Result<ExeOutcome, String> {
+fn finish_exe_phases(r: &ExeRequest<'_>, outcome: ExeOutcome) -> Result<ExeOutcome, String> {
+    let result = run_exe_phases(r, outcome);
+    for suffix in EXE_PHASE_SUFFIXES {
+        remove_exe_sidecar(r.object, suffix);
+    }
+    result
+}
+
+fn run_exe_phases(r: &ExeRequest<'_>, mut outcome: ExeOutcome) -> Result<ExeOutcome, String> {
+    let mut batches = false;
     for phase in EXE_PHASES {
+        if phase == EXE_OBJECT_PHASE && batches {
+            outcome = run_exe_instance_batches(r)?;
+            break;
+        }
         outcome = run_exe_builder(r, Some(phase))?;
         if outcome.object != EXE_OBJECT_PARKED {
             break;
@@ -598,9 +624,9 @@ fn finish_exe_phases(r: &ExeRequest<'_>, mut outcome: ExeOutcome) -> Result<ExeO
         if let Some(suffix) = consumed {
             remove_exe_sidecar(r.object, suffix);
         }
-    }
-    for suffix in EXE_PHASE_SUFFIXES {
-        remove_exe_sidecar(r.object, suffix);
+        if phase == EXE_MAIN_PHASE {
+            batches = outcome.error.trim() == EXE_BATCH_PROTOCOL;
+        }
     }
     if outcome.object == EXE_OBJECT_PARKED {
         return Err(format!(
@@ -612,17 +638,111 @@ fn finish_exe_phases(r: &ExeRequest<'_>, mut outcome: ExeOutcome) -> Result<ExeO
 }
 
 fn remove_exe_sidecar(object: &Path, suffix: &str) {
+    let _ = std::fs::remove_file(exe_sidecar(object, suffix));
+}
+
+fn exe_sidecar(object: &Path, suffix: &str) -> PathBuf {
     let mut path = object.as_os_str().to_owned();
     path.push(suffix);
-    let _ = std::fs::remove_file(path);
+    PathBuf::from(path)
+}
+
+fn run_exe_instance_batches(r: &ExeRequest<'_>) -> Result<ExeOutcome, String> {
+    use std::fs::{self, File};
+    use std::io::{self, Read, Write};
+
+    let cursor = exe_sidecar(r.object, EXE_INSTANCE_CURSOR_SUFFIX);
+    let batch = exe_sidecar(r.object, EXE_INSTANCE_BATCH_SUFFIX);
+    let instances = exe_sidecar(r.object, EXE_INSTANCES_SUFFIX);
+    let package = materialize_exe_package(r)?;
+    let mut merged =
+        File::create(&instances).map_err(|e| format!("{}: {e}", instances.display()))?;
+    let mut first = 0_u64;
+    let mut expected_total = None;
+    loop {
+        fs::write(&cursor, first.to_le_bytes())
+            .map_err(|e| format!("{}: {e}", cursor.display()))?;
+        remove_exe_sidecar(r.object, EXE_INSTANCE_BATCH_SUFFIX);
+        let outcome = run_exe_builder_for(r, Some(EXE_GENERICS_PHASE), &package)?;
+        if outcome.object != EXE_OBJECT_PARKED {
+            return Ok(outcome);
+        }
+        let invalid = || {
+            format!(
+                "{}: invalid generic specialization batch at {first}",
+                batch.display()
+            )
+        };
+        let mut source = File::open(&batch).map_err(|e| format!("{}: {e}", batch.display()))?;
+        let mut header = [0; INSTANCE_BATCH_HEADER_WORDS * INSTANCE_WORD_BYTES];
+        source
+            .read_exact(&mut header)
+            .map_err(|e| format!("{}: {e}", batch.display()))?;
+        let mut fields = [0; INSTANCE_BATCH_HEADER_WORDS];
+        for (field, word) in fields
+            .iter_mut()
+            .zip(header.as_chunks::<INSTANCE_WORD_BYTES>().0)
+        {
+            *field = u64::from_le_bytes(*word);
+        }
+        let [total, start, next, plan_words, view_words] = fields;
+        if start != first
+            || next < start
+            || next > total
+            || (next == start && next != total)
+            || expected_total.is_some_and(|expected| expected != total)
+        {
+            return Err(invalid());
+        }
+        let remaining = (next - start)
+            .checked_mul(INSTANCE_BATCH_ROW_WORDS)
+            .and_then(|words| words.checked_add(plan_words))
+            .and_then(|words| words.checked_add(view_words))
+            .and_then(|words| words.checked_mul(INSTANCE_WORD_BYTES as u64))
+            .ok_or_else(invalid)?;
+        let len = source
+            .metadata()
+            .map_err(|e| format!("{}: {e}", batch.display()))?
+            .len();
+        if len.checked_sub(header.len() as u64) != Some(remaining) {
+            return Err(invalid());
+        }
+        merged
+            .write_all(&header)
+            .map_err(|e| format!("{}: {e}", instances.display()))?;
+        let copied = io::copy(&mut source, &mut merged)
+            .map_err(|e| format!("{}: {e}", instances.display()))?;
+        if copied != remaining {
+            return Err(invalid());
+        }
+        if next == total {
+            drop(merged);
+            remove_exe_sidecar(r.object, EXE_INSTANCE_BATCH_SUFFIX);
+            return run_exe_builder_for(r, Some(EXE_BATCHED_OBJECT_PHASE), &package);
+        }
+        expected_total = Some(total);
+        first = next;
+    }
 }
 
 /// One run of the exe builder: the whole build, or one phase.
 fn run_exe_builder(r: &ExeRequest<'_>, phase: Option<&str>) -> Result<ExeOutcome, String> {
+    let package = materialize_exe_package(r)?;
+    run_exe_builder_for(r, phase, &package)
+}
+
+fn materialize_exe_package(r: &ExeRequest<'_>) -> Result<PathBuf, String> {
     std::fs::create_dir_all(r.scratch).map_err(|e| format!("{}: {e}", r.scratch.display()))?;
     // Regular files only, as for the port builder.
     let copy = crate::copy_package(r.package, &r.scratch.join("input"))?;
-    let package = std::fs::canonicalize(&copy).map_err(|e| format!("{}: {e}", copy.display()))?;
+    std::fs::canonicalize(&copy).map_err(|e| format!("{}: {e}", copy.display()))
+}
+
+fn run_exe_builder_for(
+    r: &ExeRequest<'_>,
+    phase: Option<&str>,
+    package: &Path,
+) -> Result<ExeOutcome, String> {
     let status = r.scratch.join("vesper_exe.status");
     let _ = std::fs::remove_file(&status);
     if matches!(phase, None | Some(EXE_REQUEST_PHASE)) {
@@ -638,7 +758,7 @@ fn run_exe_builder(r: &ExeRequest<'_>, phase: Option<&str>) -> Result<ExeOutcome
         .into_iter()
         .map(absolute)
         .collect::<Result<Vec<_>, _>>()?;
-    let mut dirs = crate::package_closure(&package)?;
+    let mut dirs = crate::package_closure(package)?;
     dirs.extend(
         outputs
             .iter()
@@ -666,7 +786,7 @@ fn run_exe_builder(r: &ExeRequest<'_>, phase: Option<&str>) -> Result<ExeOutcome
         .arg(format!("{}::{GUEST_ROOT}", base.display()))
         .args(["--argv0", "exe-builder"])
         .arg(r.builder)
-        .arg(guest(&package)?)
+        .arg(guest(package)?)
         .arg(r.target);
     for out in &outputs {
         command.arg(guest(out)?);

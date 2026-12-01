@@ -38,6 +38,7 @@ const FOREIGN_FIXTURES: &[(&str, bool)] = &[("vsys_argc", true), ("vsys_blake3",
 /// The target both compilers build for (an explicit triple with no extra
 /// CPU features, so objects do not depend on the machine).
 const TRIPLE: &str = "x86_64-unknown-linux-gnu";
+const BATCH_FIXTURE: &str = "vsys_blake3";
 /// `vesper build`'s linker on this target.
 const LINKER: &str = "cc";
 /// Why @vesper/exe-builder declines the object (`OBJECT_*`).
@@ -136,6 +137,23 @@ fn compare(
     }
     let stage2_exe = dir.join("stage2");
     link(&object, &built.link, &dir, &stage2_exe)?;
+    if name == BATCH_FIXTURE {
+        let phased = dir.join("phased");
+        stage2::build_shipped(
+            builder,
+            wasmtime,
+            &package,
+            TRIPLE,
+            &dir.join("shipped"),
+            &phased,
+        )?;
+        let phased_object = phased.join("shipped.o");
+        let read =
+            |path: &Path| std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()));
+        if read(&object)? != read(&phased_object)? {
+            return Err("phased and monolithic Stage 2 objects differ".to_owned());
+        }
+    }
     let rust_object = dir.join("rust.o");
     if compare_objects {
         checked(
