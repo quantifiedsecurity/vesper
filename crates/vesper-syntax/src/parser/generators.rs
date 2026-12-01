@@ -1,6 +1,7 @@
 //! Lower straight-line generator bodies to ordinary constructors and methods.
 use super::{K, Parser};
 use crate::ast::*;
+use std::collections::{BTreeMap, BTreeSet};
 
 const GEN: &str = "gen";
 const YIELD: &str = "yield";
@@ -139,24 +140,32 @@ impl Parser<'_> {
             }
         }
 
-        let Some(steps) = split_steps(body, suspensions) else {
+        let Some(mut steps) = split_steps(body, suspensions) else {
             self.diagnostic(Diagnostic::new(
                 "E0002",
-                "this generator requires control-flow or local-state lowering",
+                "this generator requires control-flow lowering",
                 span,
             ));
             return constructor;
         };
+        let slots = match plan_slots(&mut steps) {
+            Ok(slots) => slots,
+            Err(diagnostic) => {
+                self.diagnostic(diagnostic);
+                return constructor;
+            }
+        };
         let item_type = constructor.result.clone();
         let state_name = format!("Gen${}", constructor.name);
         let state_type = Type::named(&state_name);
-        let (adt, mut initial) = state(&state_name, &constructor.params, &span);
+        let (adt, mut initial) = state(&state_name, &constructor.params, &slots, &span);
         let mut next = next_method(
             state_type.clone(),
             &constructor.params,
             item_type,
             header.effects,
             steps,
+            &slots,
             &span,
         );
         // Checked types, calls and moves use expression spans as keys. Keep
@@ -185,8 +194,15 @@ impl Parser<'_> {
 
 fn is_view(ty: &Type) -> bool {
     match ty {
+        Type::Named(name, args)
+            if name == "Box"
+                && matches!(args.as_slice(), [Type::Named(name, _)] if name == DYN_TYPE) =>
+        {
+            false
+        }
         Type::Named(name, args) => {
-            matches!(name.as_str(), "Slice" | "Str" | "OsStrView") || args.iter().any(is_view)
+            matches!(name.as_str(), "Slice" | "Str" | OS_STR_VIEW_TYPE | DYN_TYPE)
+                || args.iter().any(is_view)
         }
         Type::Tuple(types) => types.iter().any(is_view),
         _ => false,
@@ -204,6 +220,8 @@ fn copy_parameter(ty: &Type) -> bool {
 struct Step {
     statements: Vec<Statement>,
     item: Option<Expr>,
+    before: Vec<usize>,
+    after: Vec<usize>,
 }
 
 fn split_steps(body: Expr, suspensions: usize) -> Option<Vec<Step>> {
@@ -230,15 +248,11 @@ fn split_steps(body: Expr, suspensions: usize) -> Option<Vec<Step>> {
                 kind: ExprKind::Unary(op, item),
                 ..
             }) if op == YIELD_MARKER => {
-                if pending
-                    .iter()
-                    .any(|stmt| matches!(stmt, Statement::Let { .. }))
-                {
-                    return None;
-                }
                 steps.push(Step {
                     statements: std::mem::take(&mut pending),
                     item: Some(*item),
+                    before: vec![],
+                    after: vec![],
                 });
             }
             other => pending.push(other),
@@ -250,8 +264,101 @@ fn split_steps(body: Expr, suspensions: usize) -> Option<Vec<Step>> {
     steps.push(Step {
         statements: pending,
         item: None,
+        before: vec![],
+        after: vec![],
     });
     Some(steps)
+}
+
+struct Slot {
+    name: String,
+    field: String,
+    ty: Type,
+    mutable: bool,
+}
+
+struct Local {
+    span: Span,
+    ty: Type,
+    mutable: bool,
+    simple: bool,
+    slot: Option<usize>,
+}
+
+/// Compute live names backwards, then resolve each name to the binding in
+/// scope at its suspension. Shadowed bindings receive independent slots.
+fn plan_slots(steps: &mut [Step]) -> Result<Vec<Slot>, Diagnostic> {
+    let mut live = BTreeSet::new();
+    let mut live_after = Vec::with_capacity(steps.len());
+    for step in steps.iter().rev() {
+        live_after.push(live.clone());
+        if let Some(item) = &step.item {
+            live.extend(free_names(item));
+        }
+        for stmt in step.statements.iter().rev() {
+            let value = match stmt {
+                Statement::Let { pat, value, .. } => {
+                    for bound in pattern_names(pat) {
+                        live.remove(&bound);
+                    }
+                    value
+                }
+                Statement::Expr(value) => value,
+            };
+            live.extend(free_names(value));
+        }
+    }
+
+    let mut slots = Vec::new();
+    let mut active = BTreeMap::new();
+    let mut saved = Vec::new();
+    for (step, live) in steps.iter_mut().zip(live_after.into_iter().rev()) {
+        step.before = std::mem::take(&mut saved);
+        for stmt in &step.statements {
+            if let Statement::Let {
+                pat, ty, mutable, ..
+            } = stmt
+            {
+                for name in pattern_names(pat) {
+                    active.insert(
+                        name,
+                        Local {
+                            span: pat.span.clone(),
+                            ty: ty.clone(),
+                            mutable: *mutable,
+                            simple: matches!(pat.kind, PatternKind::Bind(_)),
+                            slot: None,
+                        },
+                    );
+                }
+            }
+        }
+        for name in live {
+            let Some(local) = active.get_mut(&name) else {
+                continue;
+            };
+            if !local.simple || !copy_parameter(&local.ty) {
+                return Err(Diagnostic::new(
+                    if is_view(&local.ty) { "E0320" } else { "E0002" },
+                    "a local live across `yield` currently needs a scalar or tuple type annotation and a simple binding",
+                    local.span.clone(),
+                ));
+            }
+            let index = *local.slot.get_or_insert_with(|| {
+                let index = slots.len();
+                slots.push(Slot {
+                    name,
+                    field: format!("$generator_slot_{index}"),
+                    ty: local.ty.clone(),
+                    mutable: local.mutable,
+                });
+                index
+            });
+            saved.push(index);
+        }
+        step.after.clone_from(&saved);
+    }
+    Ok(slots)
 }
 
 fn expr(kind: ExprKind, span: &Span) -> Expr {
@@ -294,7 +401,27 @@ fn bind(binding: &str, ty: Type, value: Expr, span: &Span) -> Statement {
     }
 }
 
-fn state(state_name: &str, params: &[Param], span: &Span) -> (Adt, Expr) {
+fn option(ty: Type) -> Type {
+    Type::Named("Option".into(), vec![ty])
+}
+
+fn some(value: Expr, ty: Type, span: &Span) -> Expr {
+    expr(
+        ExprKind::Call {
+            callee: Box::new(name(OPTION_SOME, span)),
+            types: vec![ty],
+            args: vec![Arg {
+                pass: Pass::Sink,
+                explicit: true,
+                expr: value,
+                projections: vec![],
+            }],
+        },
+        span,
+    )
+}
+
+fn state(state_name: &str, params: &[Param], slots: &[Slot], span: &Span) -> (Adt, Expr) {
     let mut fields = vec![Field {
         name: STATE.into(),
         ty: Type::named("i64"),
@@ -310,6 +437,15 @@ fn state(state_name: &str, params: &[Param], span: &Span) -> (Adt, Expr) {
             temperature: None,
         });
         initial.push((param.name.clone(), name(&param.name, span)));
+    }
+    for slot in slots {
+        fields.push(Field {
+            name: slot.field.clone(),
+            ty: option(slot.ty.clone()),
+            modality: None,
+            temperature: None,
+        });
+        initial.push((slot.field.clone(), none(span.clone())));
     }
     (
         Adt {
@@ -341,6 +477,7 @@ fn next_method(
     item_type: Type,
     effects: Effects,
     steps: Vec<Step>,
+    slots: &[Slot],
     span: &Span,
 ) -> Function {
     let mut body = vec![
@@ -360,6 +497,11 @@ fn next_method(
                 )
             })
             .collect::<Vec<_>>();
+        statements.extend(
+            step.before
+                .iter()
+                .map(|&index| restore(&slots[index], span)),
+        );
         statements.extend(step.statements);
         let value = if let Some(item) = step.item {
             let item_span = item.span.clone();
@@ -367,20 +509,16 @@ fn next_method(
             // the resumption state only after the operand has completed.
             const ITEM: &str = "$generator_item";
             statements.push(bind(ITEM, item_type.clone(), item, &item_span));
+            statements.extend(step.after.iter().map(|&index| {
+                let slot = &slots[index];
+                assign_field(
+                    &slot.field,
+                    some(name(&slot.name, span), slot.ty.clone(), span),
+                    span,
+                )
+            }));
             statements.push(set_state(pc + 1, span));
-            expr(
-                ExprKind::Call {
-                    callee: Box::new(name(OPTION_SOME, span)),
-                    types: vec![item_type.clone()],
-                    args: vec![Arg {
-                        pass: Pass::Sink,
-                        explicit: true,
-                        expr: name(ITEM, span),
-                        projections: vec![],
-                    }],
-                },
-                span,
-            )
+            some(name(ITEM, span), item_type.clone(), span)
         } else {
             none(span.clone())
         };
@@ -422,7 +560,7 @@ fn next_method(
             ty: state_type,
             span: span.clone(),
         }],
-        result: Type::Named("Option".into(), vec![item_type]),
+        result: option(item_type),
         effects,
         body: Some(expr(
             ExprKind::Block {
@@ -435,13 +573,55 @@ fn next_method(
     }
 }
 
+fn restore(slot: &Slot, span: &Span) -> Statement {
+    const VALUE: &str = "$generator_slot_value";
+    let pattern = |kind| Pattern {
+        kind,
+        span: span.clone(),
+        integer_kind: None,
+        float_kind: None,
+    };
+    let variant = |name: &str, fields| {
+        pattern(PatternKind::Constructor {
+            name: name.into(),
+            fields,
+            named: false,
+        })
+    };
+    let value = expr(
+        ExprKind::Match {
+            value: Box::new(field(&slot.field, span)),
+            arms: vec![
+                (
+                    variant(
+                        OPTION_SOME,
+                        vec![("0".into(), pattern(PatternKind::Bind(VALUE.into())))],
+                    ),
+                    name(VALUE, span),
+                ),
+                (
+                    variant(OPTION_NONE, vec![]),
+                    expr(ExprKind::Return(Some(Box::new(none(span.clone())))), span),
+                ),
+            ],
+        },
+        span,
+    );
+    Statement::Let {
+        pat: pattern(PatternKind::Bind(slot.name.clone())),
+        ty: slot.ty.clone(),
+        value,
+        mutable: slot.mutable,
+    }
+}
+
 fn set_state(pc: i128, span: &Span) -> Statement {
+    assign_field(STATE, integer(pc, span), span)
+}
+
+fn assign_field(target: &str, value: Expr, span: &Span) -> Statement {
     Statement::Expr(expr(
-        ExprKind::Assign(
-            "=".into(),
-            Box::new(field(STATE, span)),
-            Box::new(integer(pc, span)),
-        ),
+        ExprKind::Assign("=".into(), Box::new(field(target, span)), Box::new(value)),
         span,
     ))
 }

@@ -77,6 +77,30 @@ fn main() -> u64 {
 }
 
 #[test]
+fn generator_restores_live_locals_with_shadowing() {
+    let source = r#"
+gen fn items(start: u64) -> u64 {
+    let mut n: u64 = start;
+    let once = 7;
+    yield wrapping_add(n, once);
+    n = wrapping_add(n, 1);
+    yield n;
+    let n: u64 = wrapping_mul(n, 2);
+    yield 3;
+    yield n;
+}
+fn main() -> u64 {
+    let mut total: u64 = 0;
+    for value in items(20) {
+        total = wrapping_add(total, value);
+    }
+    total
+}
+"#;
+    assert_eq!(differential("generator_locals", source), 93);
+}
+
+#[test]
 fn generator_fuses_on_failure() {
     let source = r#"
 gen fn quotient(divisor: u64) -> u64 eff [Fail[RuntimeError]] {
@@ -115,9 +139,18 @@ fn generator_lexical_boundaries() {
     assert!(parser::parse(ordinary).diagnostics.is_empty());
     for (source, code) in [
         ("fn f() { yield 1; }", "E0221"),
+        ("fn f() { yield from inout source; }", "E0221"),
         ("gen fn f() -> i64 { let k = || { yield 1; }; }", "E0221"),
+        (
+            "gen fn f() -> i64 { handle Fail[i64] in { yield 1; } with { raise(_, _) => (), }; }",
+            "E0221",
+        ),
         ("gen fn f() -> i64 { return 1; }", "E0220"),
         ("gen fn f(inout n: i64) -> i64 { yield n; }", "E0320"),
+        (
+            "gen fn f() -> u64 { let s: Str = \"name\"; yield 1; yield s.len(); }",
+            "E0320",
+        ),
     ] {
         let parsed = parser::parse(source);
         assert!(
