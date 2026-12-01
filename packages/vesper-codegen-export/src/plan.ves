@@ -20,7 +20,7 @@ use @vesper-std/bytes::ascii::{
 use self::iface::{
     ABI_V1_TAG, ABI_V2_TAG, ABI_V3, ABI_V3_TAG, ABI_V4, ABI_V4_TAG, K_BOX, K_CALLBACK, K_EXTERN,
     K_NAMED, K_OBJECT, K_SCALAR, K_SEQ, K_SLICE, K_STR, K_TUPLE, M_CONVERTED, M_NONE, M_REPR_C,
-    RESULT_ARGS
+    RESULT_ARGS, atomic_rust_type
 };
 use self::text::{WORD_BYTES, WORD_ROUND_UP};
 
@@ -285,6 +285,7 @@ struct Planner {
     s_result: u32,
     s_arith: u32,
     s_runtime: u32,
+    s_atomic: u32,
 }
 
 fn tnode_none() -> TNode {
@@ -544,6 +545,7 @@ pub fn read_planner(in b: Slice[u8]) -> Planner {
     let s_result = intern_text(inout names, "Result");
     let s_arith = intern_text(inout names, "ArithOverflow");
     let s_runtime = intern_text(inout names, "RuntimeError");
+    let s_atomic = intern_text(inout names, "Atomic");
     Planner {
         names: names,
         library: library,
@@ -585,6 +587,7 @@ pub fn read_planner(in b: Slice[u8]) -> Planner {
         s_result: s_result,
         s_arith: s_arith,
         s_runtime: s_runtime,
+        s_atomic: s_atomic,
     }
 }
 
@@ -655,6 +658,21 @@ impl Planner {
         self.refuse3(E_TYPE, function, d, r)
     }
 
+    // Whether `a` is an exportable `Atomic[T]`: the handle of a one-element
+    // sequence (native_export.rs `is_atomic`).
+    fn is_atomic(in self, a: u32) -> bool {
+        let n = self.anode(a);
+        if n.kind != K_NAMED || n.name != self.s_atomic || n.n != 1 {
+            return false;
+        }
+        let c = self.anode(self.akid(n, 0));
+        if c.kind != K_SCALAR {
+            return false;
+        }
+        let rust = atomic_rust_type(in self.names, c.name);
+        rust.len() > 0
+    }
+
     // `owning`: whether a value of `a` owns memory.
     fn owning(in self, a: u32) -> bool {
         let n = self.anode(a);
@@ -670,6 +688,9 @@ impl Planner {
             return false;
         }
         if n.kind == K_NAMED && self.handle_type(n.name) {
+            return true;
+        }
+        if self.is_atomic(a) {
             return true;
         }
         for i in 0..n.n {
@@ -707,6 +728,9 @@ impl Planner {
         }
         if n.kind == K_STR {
             return n.owned;
+        }
+        if self.is_atomic(a) {
+            return true;
         }
         if n.kind == K_NAMED {
             let d = self.decl_of(n.name);
@@ -807,6 +831,9 @@ impl Planner {
             return 0;
         }
         if n.kind == K_NAMED && self.handle_type(n.name) {
+            return 0;
+        }
+        if self.is_atomic(a) {
             return 0;
         }
         if n.kind == K_NAMED && n.name == self.s_option {
@@ -1056,6 +1083,24 @@ impl Planner {
                 kids.push(k);
             }
             return self.push_anode(K_NAMED, n, false, in kids);
+        }
+        if n == self.s_atomic && nd.n == 1 {
+            let cell = self.ty(function, self.tkid(nd, 0));
+            if cell == FAIL {
+                return FAIL;
+            }
+            let mut kids = ChunkSeq::new[u32]();
+            kids.push(cell);
+            let a = self.push_anode(K_NAMED, n, false, in kids);
+            if !self.is_atomic(a) {
+                return self.refuse(
+                    function,
+                    t,
+                    "has a cell kind this ABI cannot view as a Rust atomic (use bool or an integer up to 64 bits)"
+                );
+            }
+            self.v2 = true;
+            return a;
         }
         if nd.n != 0 {
             return self.refuse(

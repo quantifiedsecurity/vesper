@@ -236,7 +236,12 @@ fn drop_at<M: Module>(
             b.ins().jump(done, &[]);
             b.switch_to_block(done);
         }
+        // The cell of an `Atomic[T]` is a one-element sequence of scalars.
         AbiType::Seq { .. } => {
+            let handle = b.ins().load(types::I64, MemFlags::trusted(), base, at);
+            call(b, m, rt.seq_free, &[handle]);
+        }
+        ty if is_atomic(ty) => {
             let handle = b.ins().load(types::I64, MemFlags::trusted(), base, at);
             call(b, m, rt.seq_free, &[handle]);
         }

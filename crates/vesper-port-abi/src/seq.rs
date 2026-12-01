@@ -258,6 +258,52 @@ pub fn with_seq_mut<T: Abi + 'static, R>(
     }
 }
 
+mod atomic_sealed {
+    pub trait Sealed {}
+}
+
+/// A `core::sync::atomic` type that views the cell of a Vesper `Atomic[T]`
+/// (manuscript §14.4): `AtomicBool` for `bool` and the atomic of the same
+/// width and signedness for each integer kind up to 64 bits.
+pub trait AtomicCell: atomic_sealed::Sealed + Sized + Sync {}
+
+macro_rules! atomic_cells {
+    ($($cfg:literal $atomic:ident),* $(,)?) => {$(
+        #[cfg(target_has_atomic = $cfg)]
+        impl atomic_sealed::Sealed for core::sync::atomic::$atomic {}
+        #[cfg(target_has_atomic = $cfg)]
+        impl AtomicCell for core::sync::atomic::$atomic {}
+    )*};
+}
+atomic_cells! {
+    "8" AtomicBool, "8" AtomicU8, "8" AtomicI8,
+    "16" AtomicU16, "16" AtomicI16,
+    "32" AtomicU32, "32" AtomicI32,
+    "64" AtomicU64, "64" AtomicI64,
+    "ptr" AtomicUsize, "ptr" AtomicIsize,
+}
+
+/// The cell of a live `Atomic[T]` handle, as the Rust atomic `A`.
+///
+/// The cell is the one element of a one-element sequence, stored at offset
+/// 0 of the sequence data at the kind's own width; Vesper aligns the data to
+/// eight bytes, so it is aligned for every atomic, and every supported
+/// target is little-endian. Vesper's own operations on the cell are
+/// sequentially consistent, which satisfies every order Rust picks.
+///
+/// # Safety
+/// `handle` must be a live `Atomic[T]` of this library whose cell kind
+/// matches `A`, and it must stay alive for `'a`.
+pub unsafe fn atomic_cell<'a, A: AtomicCell>(handle: u64) -> &'a A {
+    // SAFETY: forwarded from the caller.
+    let (_, data) = unsafe { header(handle) };
+    debug_assert!((data as usize).is_multiple_of(core::mem::align_of::<A>()));
+    // SAFETY: the data holds the cell at offset 0, aligned, and an atomic
+    // has the size and bit validity of its integer; shared access is the
+    // point of an atomic.
+    unsafe { &*data.cast::<A>() }
+}
+
 /// A borrowed view of a sequence that an owned handle holds. It reads the
 /// Vesper buffer in place; the borrow keeps the handle alive and unchanged.
 pub struct SeqRef<'a, T> {

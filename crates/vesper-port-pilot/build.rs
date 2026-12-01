@@ -41,6 +41,12 @@ fn main() {
         vesper_port_harness::Port::new("arrays", "vesper/arrays.ves")
             .binding("port/arrays.rs")
             .build();
+        // The `Atomic[T]` library (#4536): handles whose fields are atomic
+        // cells that Rust reaches as `core::sync::atomic` types. Vesper
+        // build only.
+        vesper_port_harness::Port::new("atoms", "vesper/atoms.ves")
+            .binding("port/atoms.rs")
+            .build();
         // The callback-handle library (#1502): copy structs holding `.vsys`
         // callback handles cross as opaque words. Vesper build only.
         vesper_port_harness::Port::new("fnptrs", "vesper/fnptrs.ves")

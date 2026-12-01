@@ -257,6 +257,24 @@ impl Gen<'_> {
                 "vesper_port_abi::OpaqueSeq<'a>".into(),
                 format!("unsafe {{ vesper_port_abi::OpaqueSeq::from_handle({base}[{offset}]) }}"),
             ),
+            // An `Atomic[T]` (manuscript §14.4) is a one-element sequence
+            // whose element Rust reaches through the matching
+            // `core::sync::atomic` type, in place and shared.
+            AbiType::Named { args, .. } if is_atomic(ty) => {
+                let AbiType::Scalar { name: kind } = &args[0] else {
+                    unreachable!("is_atomic checked the cell kind");
+                };
+                let atomic = format!(
+                    "core::sync::atomic::{}",
+                    atomic_rust_type(kind).expect("is_atomic checked the cell kind")
+                );
+                (
+                    format!("&'a {atomic}"),
+                    format!(
+                        "unsafe {{ vesper_port_abi::atomic_cell::<{atomic}>({base}[{offset}]) }}"
+                    ),
+                )
+            }
             AbiType::Box { inner } if matches!(**inner, AbiType::Object { .. }) => (
                 "vesper_port_abi::OpaqueObject<'a>".into(),
                 format!("vesper_port_abi::OpaqueObject::from_word({base}[{offset}])"),

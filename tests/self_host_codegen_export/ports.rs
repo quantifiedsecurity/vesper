@@ -141,6 +141,13 @@ pub const PORTS: &[Port] = &[
     ),
     (
         "vesper-port-pilot",
+        "atoms",
+        Source::Path("vesper/atoms.ves"),
+        None,
+        "port/atoms.rs",
+    ),
+    (
+        "vesper-port-pilot",
         "fnptrs",
         Source::Path("vesper/fnptrs.ves"),
         None,

@@ -158,6 +158,40 @@ const BUILTIN_TYPES: [(&str, &[&str]); 4] = [
     ("RuntimeError", &["DivisionByZero", "IndexOutOfBounds"]),
 ];
 
+/// The cell kinds an exported `Atomic[T]` may have, with the
+/// `core::sync::atomic` type that views the cell from Rust (manuscript
+/// §14.4). The cell is the one element of a one-element `ChunkSeq`, stored
+/// at offset 0 of the sequence data at the kind's own width.
+pub(crate) const ATOMIC_CELLS: [(&str, &str); 11] = [
+    ("bool", "AtomicBool"),
+    ("u8", "AtomicU8"),
+    ("u16", "AtomicU16"),
+    ("u32", "AtomicU32"),
+    ("u64", "AtomicU64"),
+    ("usize", "AtomicUsize"),
+    ("i8", "AtomicI8"),
+    ("i16", "AtomicI16"),
+    ("i32", "AtomicI32"),
+    ("i64", "AtomicI64"),
+    ("isize", "AtomicIsize"),
+];
+
+/// The Rust atomic type of cell kind `kind`, when it is exportable.
+pub(crate) fn atomic_rust_type(kind: &str) -> Option<&'static str> {
+    ATOMIC_CELLS
+        .iter()
+        .find(|(name, _)| *name == kind)
+        .map(|(_, rust)| *rust)
+}
+
+/// Whether `ty` is an exportable `Atomic[T]`: one word, the handle of a
+/// one-element sequence, that only a handle type may hold as a field.
+pub(crate) fn is_atomic(ty: &AbiType) -> bool {
+    matches!(ty, AbiType::Named { name, args }
+        if name == crate::atomics::ATOMIC_TYPE
+            && matches!(args.as_slice(), [AbiType::Scalar { name }] if atomic_rust_type(name).is_some()))
+}
+
 /// Why a library cannot be exported. Every refusal names the function.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExportError {
@@ -870,6 +904,7 @@ impl Planner<'_> {
             _ if !self.owning(ty) => Ok(()),
             AbiType::Seq { .. } | AbiType::Str { owned: true } => Ok(()),
             AbiType::Named { name, .. } if self.handle(name) => Ok(()),
+            _ if is_atomic(ty) => Ok(()),
             AbiType::Named { name, args } if name == "Option" => self.field_shape(&args[0]),
             AbiType::Box { inner } if matches!(**inner, AbiType::Object { .. }) => Ok(()),
             AbiType::Box { inner } => self.field_shape(inner),
@@ -1023,6 +1058,20 @@ impl Planner<'_> {
                             .map(|t| self.ty(function, t))
                             .collect::<Result<_, _>>()?,
                     });
+                }
+                if n == crate::atomics::ATOMIC_TYPE && args.len() == 1 {
+                    let cell = self.ty(function, &args[0])?;
+                    let atomic = AbiType::Named {
+                        name: n.clone(),
+                        args: vec![cell],
+                    };
+                    if !is_atomic(&atomic) {
+                        return Err(refuse(
+                            "has a cell kind this ABI cannot view as a Rust atomic (use bool or an integer up to 64 bits)",
+                        ));
+                    }
+                    self.v2 = true;
+                    return Ok(atomic);
                 }
                 if !args.is_empty() {
                     return Err(refuse(
@@ -1203,6 +1252,8 @@ fn holds_sequence(ty: &AbiType, types: &BTreeMap<String, TypeDecl>) -> bool {
         AbiType::Object { .. } | AbiType::Extern { .. } => false,
         AbiType::Tuple { items } => items.iter().any(|t| holds_sequence(t, types)),
         AbiType::Box { inner } => holds_sequence(inner, types),
+        // The cell of an `Atomic[T]` is a one-element sequence.
+        ty if is_atomic(ty) => true,
         AbiType::Named { name, args } => {
             types.get(name).is_some_and(|d| d.owns_sequence)
                 || args.iter().any(|t| holds_sequence(t, types))
@@ -1221,6 +1272,8 @@ pub(crate) fn owning(ty: &AbiType, types: &BTreeMap<String, TypeDecl>) -> bool {
         // Lent by Rust, never owned by the value that holds it.
         AbiType::Scalar { .. } | AbiType::Extern { .. } | AbiType::Callback { .. } => false,
         AbiType::Tuple { items } => items.iter().any(|t| owning(t, types)),
+        // The cell of an `Atomic[T]` is a one-element sequence.
+        ty if is_atomic(ty) => true,
         AbiType::Named { name, args } => {
             types.get(name).is_some_and(|d| d.handle) || args.iter().any(|t| owning(t, types))
         }

@@ -291,3 +291,62 @@ fn binding_locals_avoid_parameter_names() {
     assert!(text.contains("|view_xs_| unsafe { vesper_t_f(result_.as_mut_ptr(), view_xs_, view_xs as i64, result as i64, raw as i64) }"), "{text}");
     assert!(text.contains("let raw_ = "), "{text}");
 }
+
+const ATOMIC_HANDLE: &str = "pub struct Latch {\n    hits: Atomic[u64],\n    open: Atomic[bool]\n}\n\npub fn latch_new() -> Latch {\n    let hits: Atomic[u64] = Atomic::new(0);\n    let open: Atomic[bool] = Atomic::new(false);\n    Latch { hits: hits, open: open }\n}\n\npub fn latch_hit(in l: Latch) -> u64 {\n    l.hits.fetch_add(1, MemoryOrder::SeqCst)\n}\n";
+
+/// A handle may hold monomorphic `Atomic[T]` cells (#4536): its view hands
+/// Rust each cell as the matching `core::sync::atomic` type, and a consuming
+/// call is refused because native code does not free the cells.
+#[test]
+fn atomic_cells_export_inside_handles() {
+    let lib = compile_source("t.ves", ATOMIC_HANDLE, &options("t", None)).unwrap();
+    let latch = &lib.interface.types["Latch"];
+    assert!(latch.handle && latch.owns_sequence && latch.words == 2);
+    let cell = |i: usize| &latch.variants[0].fields[i].ty;
+    for (i, kind) in [(0, "u64"), (1, "bool")] {
+        assert!(matches!(cell(i), AbiType::Named { name, args }
+            if name == "Atomic" && args == &[AbiType::Scalar { name: kind.into() }]));
+    }
+    let binding = rust_binding(&lib.interface, &BindingOptions { types_path: None });
+    assert!(
+        binding.contains("&'a core::sync::atomic::AtomicU64"),
+        "{binding}"
+    );
+    assert!(
+        binding.contains("&'a core::sync::atomic::AtomicBool"),
+        "{binding}"
+    );
+    assert!(
+        binding.contains("vesper_port_abi::atomic_cell::<core::sync::atomic::AtomicU64>(w[0])")
+    );
+    // The interface round-trips.
+    let json = export::interface_json(&lib.interface).unwrap();
+    let back: export::LibraryInterface = serde_json::from_str(&json).unwrap();
+    assert_eq!(back, lib.interface);
+}
+
+/// A bare `Atomic[T]` has no home outside a handle, and a handle that holds
+/// one is not taken by value.
+#[test]
+fn atomic_cells_cross_only_inside_handles() {
+    for (extra, expected) in [
+        (
+            "pub fn bare(in a: Atomic[u64]) -> u64 {\n    a.load(MemoryOrder::SeqCst)\n}\n",
+            "owns memory; only sequences, slices, strings and handle types cross as parameters",
+        ),
+        (
+            "pub fn make() -> Atomic[u64] {\n    Atomic::new(0)\n}\n",
+            "owns memory in a form no result can carry",
+        ),
+        (
+            "pub fn eat(sink l: Latch) -> u64 {\n    0\n}\n",
+            "is a handle that owns a sequence, taken by value",
+        ),
+    ] {
+        let message = refusal(&format!("{ATOMIC_HANDLE}\n{extra}"));
+        assert!(
+            message.contains(expected),
+            "{extra}\nexpected '{expected}', got: {message}"
+        );
+    }
+}
