@@ -4953,13 +4953,27 @@ impl<M: Module> Codegen<'_, '_, M> {
         let scalar_graph = self.scalar_graph(body, join.as_ref());
         let graph = scalar_graph.as_ref().map_or(body, |s| &s.f);
         let drops = self.drops_enabled()
-            && (!crate::fip::replace_drops(self.world, graph, None).is_empty()
+            && (!self.replace_drops_plain(graph)
                 || !self.seq_temporaries_plain(graph)
                 || !crate::fip::fail_exit_drops(self.world, graph).is_empty());
         !drops
             && self.seq_slots_plain(graph)
             && !self.fused_element_view(graph)
             && self.entry_views(body).is_some()
+    }
+    /// Whether every write of graph `f` that frees what it replaces
+    /// (`fip::replace_drops`) assigns a field, which the body hook frees
+    /// from the old value's drop tree (`INST_WRITE_FIELD`) where it plans
+    /// the write, and leaves to the walk where it does not.
+    fn replace_drops_plain(&self, f: &crate::ir::FunctionIr) -> bool {
+        crate::fip::replace_drops(self.world, f, None)
+            .iter()
+            .all(|&(block, inst)| {
+                matches!(
+                    f.blocks.get(block).and_then(|b| b.instructions.get(inst)).map(|i| &i.op),
+                    Some(crate::ir::Op::Write { place, .. }) if place.contains('.')
+                )
+            })
     }
     /// Whether graph `f` fuses a `try_get` that is an element view (§13),
     /// whose bind names the element in place and stays with the walk. A
@@ -5034,7 +5048,17 @@ impl<M: Module> Codegen<'_, '_, M> {
                         .any(|p| &p.name == *name && p.pass != Pass::Sink)
             })
             .collect::<Vec<_>>();
-        plan.len() == seqs.len()
+        // A `String` slot stays with the walk; a struct or `sink` aggregate
+        // slot (`Fields`, `Owned`) is the hook's when its drop tree is one
+        // it plans, and the walk's when it is not.
+        if plan.values().any(|k| *k == crate::fip::SeqDrop::Str) {
+            return false;
+        }
+        let planned = plan
+            .values()
+            .filter(|k| **k == crate::fip::SeqDrop::Seq)
+            .count();
+        planned == seqs.len()
             && seqs.iter().all(|(name, ty)| {
                 plan.get(*name) == Some(&crate::fip::SeqDrop::Seq)
                     && crate::seq::elem(ty).is_some_and(|e| !self.needs_drop(e))

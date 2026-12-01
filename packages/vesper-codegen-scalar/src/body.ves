@@ -55,8 +55,9 @@ use super::refusals::{
     WHY_CAPTURES, WHY_DROP_SLOTS, WHY_FIELD_HOME, WHY_INST_ARM, WHY_INST_DEST, WHY_INST_LANE,
     WHY_LAYOUT, WHY_LOCAL_TYPE, WHY_NONE, WHY_NO_BLOCKS, WHY_NOT_PLAIN, WHY_RESULT_LANE,
     WHY_TEMPORARIES, WHY_TERMINATOR, WHY_SPLIT_LOCAL, WHY_TRAILER, WHY_VALUE_LANE, DROP_ELEMENTS,
-    DROP_SINK_PARAM, DROP_INST, DROP_WRITE, DROP_READ_PATH, DROP_BIND, DROP_BIND_LENT,
+    DROP_SINK_PARAM, DROP_INST, DROP_READ_PATH, DROP_BIND, DROP_BIND_LENT,
     DROP_BIND_SCRUTINEE, DROP_ARM_BINDS, DROP_ARM_PATTERN, DROP_OWNED_AGGREGATE, DROP_STRING,
+    DROP_WRITE_COMPOUND, DROP_WRITE_OWNING, DROP_WRITE_UNRESOLVED,
     TEMP_NO_VALUE,
     TEMP_AT_ENTRY, TEMP_NOT_SEQ, TEMP_ELEMENTS, why_of, SEQ_RECEIVER_CHUNK, SEQ_RECEIVER_NONE,
     SEQ_RECEIVER_OTHER, SEQ_RECEIVER_SLICE, SEQ_RECEIVER_TEXT, SEQ_WHY_COUNT_SHIFT,
@@ -3377,22 +3378,27 @@ impl Gen {
             return false;
         }
         // A place that owns something frees what it replaces first
-        // (`drop_replaced`), which the plan does not emit; a whole drop
-        // slot is freed by the write itself (`seq_drop_overwrite`).
+        // (`drop_replaced`); a whole drop slot is freed by the write itself
+        // (`seq_drop_overwrite`).
         let whole_slot = fields.len() == 0 && self.body_drop_bit(u64_at(in parts, 0)) != 0;
         let owned_ty = default_type(inout self.ctx.types, field_ty);
         let mut drop_old = WRITE_KEEP_OLD;
         let mut drop_tree: ChunkSeq[u64] = ChunkSeq::new[u64]();
         if !whole_slot && type_needs_drop(inout self.ctx, owned_ty) {
-            // A sequence field of an `inout` parameter always holds
-            // something to free (`replace_drops` counts a borrowed root as
-            // replaced), so the write frees its handle first. Other
-            // owners stay with the walk.
-            if self.body_free_replaced(in h, u64_at(in parts, 0), fields.len(), owned_ty) {
+            // The write frees the old value only where `replace_drops`
+            // says it holds one (a moved-out local's place holds none); an
+            // input without the facts cannot tell.
+            let known = self.enums.has_temporaries();
+            if known && !self.body_replaced(i) {
+                drop_old = WRITE_KEEP_OLD;
+            } else if self.body_free_replaced(in h, u64_at(in parts, 0), fields.len(), owned_ty, known) {
+                // A sequence field of an `inout` parameter always holds
+                // something to free (`replace_drops` counts a borrowed root
+                // as replaced), so the write frees its handle first.
                 drop_old = WRITE_FREE_OLD;
-            } else if self.body_inout_root(in h, u64_at(in parts, 0)) {
-                // An `inout` root holds the old value to free through the
-                // drop tree of its owning fields (`drop_in_place`).
+            } else if known || self.body_inout_root(in h, u64_at(in parts, 0)) {
+                // The place holds the old value to free through the drop
+                // tree of its owning fields (`drop_in_place`).
                 let mut tree_size: u64 = 0;
                 if !self.body_fields_tree(owned_ty, inout drop_tree, inout tree_size) {
                     return false;
@@ -3444,6 +3450,22 @@ impl Gen {
     // `owned_ty` that owns memory frees the old value with one handle free:
     // the root is an `inout` parameter and the field a `ChunkSeq` whose
     // elements own nothing.
+    // Whether write `i` of the function frees what it replaces
+    // (`EnumWords::replaced`, by the block and instruction defining its
+    // value).
+    fn body_replaced(in self, i: InstRow) -> bool {
+        let f = self.program.function(self.fi);
+        for bi in 0..f.bc {
+            let row = self.program.block(add(f.b0, bi));
+            for ii in 0..row.ic {
+                if self.program.inst(add(row.i0, ii)).dest == i.dest {
+                    return self.enums.replaced(self.fi, bi, ii);
+                }
+            }
+        }
+        false
+    }
+
     // Whether local `root` is an `inout` parameter, which a write always
     // replaces a held value through (`replace_drops`).
     fn body_inout_root(in self, in h: Header, root: u64) -> bool {
@@ -3455,11 +3477,20 @@ impl Gen {
         false
     }
 
-    fn body_free_replaced(inout self, in h: Header, root: u64, depth: u64, owned_ty: u32) -> bool {
+    fn body_free_replaced(
+        inout self,
+        in h: Header,
+        root: u64,
+        depth: u64,
+        owned_ty: u32,
+        known: bool
+    ) -> bool {
         if depth == 0 || !self.body_seq_type(owned_ty) {
             return false;
         }
-        if !self.body_inout_root(in h, root) {
+        // The `replace_drops` facts say the place holds a sequence to
+        // free whatever its root is; without them only an `inout` root does.
+        if !known && !self.body_inout_root(in h, root) {
             return false;
         }
         let elem = default_type(inout self.ctx.types, self.ctx.types.arg(owned_ty, 0));
@@ -6399,24 +6430,30 @@ impl Gen {
                         // write does as a binding does); an owning field
                         // stays with the walk.
                         let place = n32(self.program.op(i.a));
-                        let mut plain = false;
                         if !self.body_has_dot(place) {
-                            plain = n32(self.program.op(inc(i.a))) == self.ops.assign;
+                            if n32(self.program.op(inc(i.a))) != self.ops.assign {
+                                return self.drop_refused(DROP_WRITE_COMPOUND);
+                            }
                         } else {
                             let written = self.body_value(
                                 in h,
                                 self.program.op(add(i.a, WRITE_VALUE))
                             );
-                            if written != NONE64 {
-                                let written_ty = default_type(
-                                    inout self.ctx.types,
-                                    n32(u64_at(in h.vty, written))
-                                );
-                                plain = !type_needs_drop(inout self.ctx, written_ty);
+                            if written == NONE64 {
+                                return self.drop_refused(DROP_WRITE_UNRESOLVED);
                             }
-                        }
-                        if !plain {
-                            return self.drop_refused(DROP_WRITE);
+                            let written_ty = default_type(
+                                inout self.ctx.types,
+                                n32(u64_at(in h.vty, written))
+                            );
+                            // The write arm frees what an owning field holds
+                            // where `replace_drops` says so; without those
+                            // facts it stays with the walk.
+                            if type_needs_drop(inout self.ctx, written_ty)
+                                && !self.enums.has_temporaries()
+                            {
+                                return self.drop_refused(DROP_WRITE_OWNING);
+                            }
                         }
                     }
                     // A struct slot's fields are read in place, one that

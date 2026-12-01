@@ -3,14 +3,14 @@
 // temporaries are entries tbase[fi]..tbase[fi]+tcount[fi] of `EnumWords`'
 // (block, instruction or `AT_ENTRY`, value).
 use @vesper/check-data::input::{Ctx};
-use @vesper/check-data::util::{add, u32_at, u64_at, w};
+use @vesper/check-data::util::{add, u32_at, u64_at, u8_at, w};
 use @vesper/place-ir::{Program};
 use super::room::{
     ROOM_ROWS, before_graph, enter, keep_room, leave, respine_pass, room_new, scratch
 };
 use super::{
     EnumWords, Env, FN_FIP, NONE32_64, Syms, graph_of, holds_sequence, needs_drop, seq_drop_plan,
-    set8, temporary_drops
+    replace_drops, set8, temporary_drops
 };
 
 // No graph rewritten (an input without the facts, or the unoptimized path).
@@ -27,6 +27,7 @@ pub fn enum_words_none() -> EnumWords {
         tb: ChunkSeq::new[u64](),
         ti: ChunkSeq::new[u64](),
         tv: ChunkSeq::new[u32](),
+        rep: ChunkSeq::new[u64](),
     }
 }
 
@@ -58,6 +59,19 @@ pub fn graph_temporaries(
                 inout r#out.ti,
                 inout r#out.tv
             );
+            // The writes that free what they replace, by their place in the
+            // graph (`replace_drops` flags each by its instruction).
+            let replaced = replace_drops(inout e, inout c, in p, in g, in syms);
+            for bi in 0..g.nb {
+                let blk = p.block(add(g.b0, bi));
+                for ii in 0..blk.ic {
+                    if u8_at(in replaced, add(wrapping_sub(blk.i0, g.i0), ii)) != 0 {
+                        r#out.rep.push(fi);
+                        r#out.rep.push(bi);
+                        r#out.rep.push(ii);
+                    }
+                }
+            }
             syms.reset();
         }
         r#out.tcount.push(wrapping_sub(r#out.tb.len(), before));
@@ -75,6 +89,11 @@ pub fn graph_temporaries(
     }
 }
 
+// A `rep` entry's words: function, block, instruction (offsets).
+const REPLACE_WORDS: u64 = 3;
+const REPLACE_BLOCK: u64 = 1;
+const REPLACE_INST: u64 = 2;
+
 impl EnumWords {
     // Whether the temporaries of the graphs were computed (an input with
     // the facts).
@@ -88,6 +107,22 @@ impl EnumWords {
             return 0;
         }
         u64_at(in self.tcount, fi)
+    }
+
+    // Whether instruction `ii` of block `bi` of function `fi` is a write
+    // that frees what it replaces (`fip::replace_drops`).
+    pub fn replaced(in self, fi: u64, bi: u64, ii: u64) -> bool {
+        let mut k: u64 = 0;
+        for _ in 0..self.rep.len() / REPLACE_WORDS {
+            if u64_at(in self.rep, k) == fi
+                && u64_at(in self.rep, add(k, REPLACE_BLOCK)) == bi
+                && u64_at(in self.rep, add(k, REPLACE_INST)) == ii
+            {
+                return true;
+            }
+            k = add(k, REPLACE_WORDS);
+        }
+        false
     }
 
     // Temporary `k` of function `fi`: its block, the instruction it is
