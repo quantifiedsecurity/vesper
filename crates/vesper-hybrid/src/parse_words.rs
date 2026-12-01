@@ -10,7 +10,7 @@
 //! A malformed stream is a bug in the Vesper module, so it panics.
 use rowan::{GreenNodeBuilder, SyntaxKind};
 use vesper_syntax::ast::*;
-use vesper_syntax::parser::{ARRAY_LENGTH_MARKER, Parse};
+use vesper_syntax::parser::{ARRAY_LENGTH_MARKER, ConstantDecl, Parse};
 
 /// The layout version this reader understands (`format()` in lib.ves).
 pub const FORMAT: u64 = 1;
@@ -135,6 +135,7 @@ pub fn decode(source: &str, words: &[u64]) -> Parse {
     };
     assert_eq!(r.at, words.len(), "vesper-hybrid: trailing parse words");
     Parse {
+        constants: ConstantDecl::from_adapters(&module),
         module,
         green,
         diagnostics,

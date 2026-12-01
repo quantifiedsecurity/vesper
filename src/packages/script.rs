@@ -565,6 +565,7 @@ pub fn load(
             path: vec![],
             file,
             parsed: parsed.module,
+            constants: parsed.constants,
             disk_path: path.to_owned(),
             sugar,
         }],

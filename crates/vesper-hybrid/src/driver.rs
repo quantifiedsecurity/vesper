@@ -467,6 +467,7 @@ impl Session {
         // runs no `Parse` for a package (#1893).
         self.parsed = Some(parser::Parse {
             module: std::mem::take(&mut assembled.module),
+            constants: vec![],
             green: parser::parse("").green,
             diagnostics: vec![],
         });

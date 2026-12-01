@@ -316,6 +316,7 @@ impl Loader<'_> {
                             let old = std::mem::replace(&mut file.text, text);
                             originals.push((m.file, file.display.clone(), old));
                             m.parsed = parsed.module;
+                            m.constants = parsed.constants;
                             self.diagnostics.extend(parsed.diagnostics.into_iter().map(
                                 |diagnostic| PackageDiagnostic {
                                     file: Some(m.file),
@@ -352,6 +353,7 @@ impl Loader<'_> {
                     }
                     prepared.module.sugar_origins = std::mem::take(&mut m.parsed.sugar_origins);
                     m.parsed = prepared.module;
+                    m.constants = prepared.constants;
                     self.diagnostics.retain(|d| d.file != Some(m.file));
                     self.diagnostics
                         .extend(prepared.diagnostics.into_iter().map(|diagnostic| {

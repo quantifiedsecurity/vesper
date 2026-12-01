@@ -34,7 +34,7 @@ pub mod script;
 mod sugar;
 
 use crate::ast::*;
-use crate::parser::CONST_PREFIX;
+use crate::parser::{CONST_PREFIX, ConstantDecl};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
@@ -540,6 +540,7 @@ struct ModuleSource {
     path: Vec<String>,
     file: usize,
     parsed: Module,
+    constants: Vec<ConstantDecl>,
     disk_path: PathBuf,
     sugar: sugar::ModuleSugar,
 }
@@ -1315,6 +1316,7 @@ impl Loader<'_> {
                 let parsed = if self.defer_parse {
                     crate::parser::Parse {
                         module: Module::default(),
+                        constants: vec![],
                         green: crate::parser::parse("").green,
                         diagnostics: vec![],
                     }
@@ -1344,6 +1346,7 @@ impl Loader<'_> {
                 path: segments,
                 file,
                 parsed: parsed.module,
+                constants: parsed.constants,
                 disk_path: path,
                 sugar,
             });
@@ -1732,10 +1735,8 @@ impl Loader<'_> {
         let mut untyped = BTreeSet::new();
         for (p, package) in packages.iter().enumerate() {
             for m in &package.modules {
-                for item in &m.parsed.items {
-                    if let Item::Function(f) = item
-                        && f.name.starts_with(CONST_PREFIX)
-                    {
+                for declaration in &m.constants {
+                    if let Some(f) = declaration.adapter(&m.parsed) {
                         let name = resolver.name_of(&(p, m.path.clone(), f.name.clone()));
                         if f.result == Type::Infer {
                             untyped.insert(name.clone());
@@ -2202,22 +2203,25 @@ impl<'a> Resolver<'a> {
                             )
                             .collect(),
                         constants: m
-                            .parsed
-                            .items
+                            .constants
                             .iter()
-                            .filter_map(|item| match item {
-                                Item::Function(f) => f
-                                    .name
-                                    .strip_prefix(CONST_PREFIX)
-                                    .map(|name| (name.to_owned(), f.name.clone())),
-                                _ => None,
+                            .filter_map(|declaration| {
+                                let f = declaration.adapter(&m.parsed)?;
+                                Some((declaration.name.clone(), f.name.clone()))
                             })
                             .collect(),
                         public: m
                             .parsed
                             .public_items
                             .iter()
+                            .filter(|name| !name.starts_with(CONST_PREFIX))
                             .cloned()
+                            .chain(
+                                m.constants
+                                    .iter()
+                                    .filter(|c| c.public)
+                                    .filter_map(|c| c.adapter(&m.parsed).map(|f| f.name.clone())),
+                            )
                             .chain(m.parsed.items.iter().filter_map(|item| match item {
                                 Item::Trait(t) if t.public => Some(t.name.clone()),
                                 Item::Conformance(Conformance {

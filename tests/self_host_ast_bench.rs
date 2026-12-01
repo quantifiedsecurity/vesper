@@ -285,10 +285,11 @@ fn memory_per_node() {
         rust_total += TOTAL.load(Ordering::Relaxed) - t0;
         let vesper_syntax::parser::Parse {
             module,
+            constants,
             green,
             diagnostics,
         } = parse;
-        drop((green, diagnostics));
+        drop((constants, green, diagnostics));
         rust_module += LIVE.load(Ordering::Relaxed) - base;
         drop(module);
         let rows = take_words(call(&b.rows, s));

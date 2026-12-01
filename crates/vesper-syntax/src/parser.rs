@@ -208,8 +208,54 @@ struct TraceSite {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Parse {
     pub module: Module,
+    pub constants: Vec<ConstantDecl>,
     pub green: GreenNode,
     pub diagnostics: Vec<Diagnostic>,
+}
+
+/// A source constant's name and visibility. The item index refers to its
+/// type and initializer in the current module's checked representation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConstantDecl {
+    pub name: String,
+    pub public: bool,
+    pub item: usize,
+}
+
+impl ConstantDecl {
+    pub fn adapter<'a>(&self, module: &'a Module) -> Option<&'a Function> {
+        let Item::Function(function) = module.items.get(self.item)? else {
+            return None;
+        };
+        Some(function)
+    }
+
+    /// Rebuild declaration metadata for the older parser wire format.
+    pub fn from_adapters(module: &Module) -> Vec<Self> {
+        let mut public_names = None;
+        module
+            .items
+            .iter()
+            .enumerate()
+            .filter_map(|(item, node)| {
+                let Item::Function(function) = node else {
+                    return None;
+                };
+                let name = function.name.strip_prefix(CONST_PREFIX)?.to_owned();
+                let public = public_names.get_or_insert_with(|| {
+                    module
+                        .public_items
+                        .iter()
+                        .collect::<std::collections::BTreeSet<_>>()
+                });
+                Some(Self {
+                    name,
+                    public: public.contains(&function.name),
+                    item,
+                })
+            })
+            .collect()
+    }
 }
 impl Parse {
     pub fn syntax(&self) -> SyntaxNode {
@@ -368,6 +414,7 @@ fn parse_module(source: &str, include_tests: bool, syntax: SyntaxMode) -> Parse 
             builder.finish_node();
             Parse {
                 module: Module::default(),
+                constants: vec![],
                 green: builder.finish(),
                 diagnostics: vec![limit.diagnostic(retained)],
             }
@@ -477,6 +524,7 @@ fn parse_module_profile(
         builder.finish_node();
         return Ok(Parse {
             module: Module::default(),
+            constants: vec![],
             green: builder.finish(),
             diagnostics,
         });
@@ -510,6 +558,7 @@ fn parse_module_profile(
         effect_aliases: vec![],
         conditional_bindings: None,
         extra_items: vec![],
+        new_constants: vec![],
         pending_bounds: vec![],
         limits,
         depth: 0,
@@ -525,6 +574,7 @@ fn parse_module_profile(
     };
     p.builder.start_node(MODULE);
     let mut module = Module::default();
+    let mut constants = vec![];
     while !p.at(K::Eof) {
         if include_tests && p.at_test_block() {
             p.builder.start_node(ITEM);
@@ -534,12 +584,12 @@ fn parse_module_profile(
                 if p.at_test_block() {
                     p.error("test blocks must be at module scope");
                 }
-                p.push_item(&mut module.items);
+                p.push_item(&mut module.items, &mut constants);
             }
             p.expect(K::RBrace);
             p.builder.finish_node();
         } else {
-            p.push_item(&mut module.items);
+            p.push_item(&mut module.items, &mut constants);
         }
     }
     p.trivia();
@@ -552,6 +602,7 @@ fn parse_module_profile(
     module.symbolic_array_lengths = p.symbolic_array_lengths;
     if p.halted {
         module = Module::default();
+        constants.clear();
     }
     if !surface {
         if syntax != SyntaxMode::ExpandedPackage {
@@ -583,6 +634,7 @@ fn parse_module_profile(
     }
     Ok(Parse {
         module,
+        constants,
         green,
         diagnostics: p.diagnostics,
     })
@@ -671,6 +723,7 @@ struct Parser<'a> {
     /// Further items of the latest declaration: the member constants of a
     /// value enum after its first (see [`Parser::value_enum`]).
     extra_items: Vec<Item>,
+    new_constants: Vec<(String, bool)>,
     /// Trait bounds read by the latest `generics` call (`[T: Trait]`).
     pending_bounds: Vec<TraitBoundSyntax>,
     limits: ParseLimits,
@@ -1344,13 +1397,21 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn push_item(&mut self, items: &mut Vec<Item>) {
+    fn push_item(&mut self, items: &mut Vec<Item>, constants: &mut Vec<ConstantDecl>) {
         let before = self.pos;
+        let first = items.len();
         self.builder.start_node(ITEM);
         if let Some(item) = self.item() {
             items.push(item);
         }
         items.append(&mut self.extra_items);
+        constants.extend(self.new_constants.drain(..).enumerate().map(
+            |(offset, (name, public))| ConstantDecl {
+                name,
+                public,
+                item: first + offset,
+            },
+        ));
         self.builder.finish_node();
         if self.pos == before {
             self.error("expected a declaration");
@@ -1514,7 +1575,10 @@ impl<'a> Parser<'a> {
             self.error("@cli must precede a non-generic struct");
         }
         if self.at_word(0, "const") && self.nth(1) == K::Upper {
-            return Some((Item::Function(Box::new(self.const_item(start))), public));
+            return Some((
+                Item::Function(Box::new(self.const_item(start, public))),
+                public,
+            ));
         }
         if self.at_word(0, "type") {
             let alias = self.type_alias(start);
@@ -1632,7 +1696,7 @@ impl<'a> Parser<'a> {
                     if bracket {
                         self.error("a value enum takes no type parameters");
                     }
-                    let mut members = self.value_enum(&name);
+                    let mut members = self.value_enum(&name, public);
                     if members.is_empty() {
                         return None;
                     }
@@ -1942,7 +2006,7 @@ impl<'a> Parser<'a> {
     /// [`CONST_PREFIX`]`Name::A` and read as `Name::A`. A member without a
     /// value is the previous member's plus one (the first is 0), folded to a
     /// literal when the previous value is one.
-    fn value_enum(&mut self, name: &str) -> Vec<Item> {
+    fn value_enum(&mut self, name: &str, public: bool) -> Vec<Item> {
         // `enum Name: _ { .. }`: untyped members, integer literals that
         // take their type from each use.
         let repr = if self.at_word(0, "_") {
@@ -2005,8 +2069,11 @@ impl<'a> Parser<'a> {
             }
             previous = Some((member.clone(), n));
             let span = start..self.end();
+            let source_name = format!("{name}::{member}");
+            let adapter_name = format!("{CONST_PREFIX}{source_name}");
+            self.new_constants.push((source_name, public));
             members.push(Item::Function(Box::new(Function {
-                name: format!("{CONST_PREFIX}{name}::{member}"),
+                name: adapter_name,
                 fip: false,
                 generics: vec![],
                 params: vec![],
@@ -2031,7 +2098,7 @@ impl<'a> Parser<'a> {
     /// `const NAME: T = expr;` (§2.2 `ConstDecl`): the parameterless
     /// function [`CONST_PREFIX`]`NAME`, whose every use the checker reads
     /// as a call (`vesper::arrays`).
-    fn const_item(&mut self, start: usize) -> Function {
+    fn const_item(&mut self, start: usize, public: bool) -> Function {
         self.bump_token();
         let name = self.upper();
         self.expect(K::Colon);
@@ -2040,8 +2107,10 @@ impl<'a> Parser<'a> {
         let value = self.expr();
         self.expect(K::Semi);
         let span = start..self.end();
+        let adapter_name = format!("{CONST_PREFIX}{name}");
+        self.new_constants.push((name, public));
         Function {
-            name: format!("{CONST_PREFIX}{name}"),
+            name: adapter_name,
             fip: false,
             generics: vec![],
             params: vec![],

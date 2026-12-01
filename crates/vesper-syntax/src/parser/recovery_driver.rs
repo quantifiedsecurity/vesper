@@ -75,6 +75,7 @@ fn parser<'a>(source: &'a str, tokens: Vec<Token>, limits: Limits) -> Parser<'a>
         effect_aliases: vec![],
         conditional_bindings: None,
         extra_items: vec![],
+        new_constants: vec![],
         pending_bounds: vec![],
         limits: limits.parse,
         depth: 0,
