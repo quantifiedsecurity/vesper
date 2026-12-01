@@ -28,7 +28,9 @@
 //! then *drops* the previous region from the header.
 use super::error::{corrupt, overflow, StoreError, StoreErrorKind, StoreResult};
 use crate::device::{Device, FileId};
-use crate::page::{crc32c, crc32c_update, CRC32C_XOR, CRC_TABLES, PAGE_SIZE};
+use crate::page::{crc32c, CRC_TABLES, PAGE_SIZE};
+#[cfg(test)]
+use crate::page::{crc32c_update, CRC32C_XOR};
 use crate::wal::FRAME_HEADER;
 #[cfg(test)]
 use crate::wal::{FRAME_CRC, FRAME_LEN, FRAME_LSN};
@@ -298,6 +300,7 @@ impl Header {
     }
 }
 
+#[cfg(test)]
 fn frame_crc(gen: u64, len: u32, lsn: u64, payload: &[u8]) -> u32 {
     let mut c = crc32c_update(CRC32C_XOR, &gen.to_le_bytes());
     c = crc32c_update(c, &len.to_le_bytes());
@@ -581,11 +584,15 @@ impl StoreLog {
         let mut lsns = Vec::with_capacity(payloads.len());
         for payload in payloads {
             let lsn = self.next_lsn;
-            let len = payload.len() as u32;
-            self.buffer.extend_from_slice(&len.to_le_bytes());
-            self.buffer.extend_from_slice(&lsn.to_le_bytes());
-            self.buffer
-                .extend_from_slice(&frame_crc(self.cur_gen, len, lsn, &payload).to_le_bytes());
+            let mut hdr = [0u8; FRAME_HEADER];
+            crate::port::binding::wal_frame_header(
+                self.cur_gen,
+                lsn,
+                &payload,
+                &CRC_TABLES,
+                &mut hdr,
+            );
+            self.buffer.extend_from_slice(&hdr);
             self.buffer.extend_from_slice(&payload);
             self.next_lsn += 1;
             lsns.push(lsn);
@@ -1094,6 +1101,85 @@ mod header_differential {
         ratios.sort_by(f64::total_cmp);
         println!(
             "ABBA store_log_read_frames: median {:.3}x",
+            ratios[ratios.len() / 2]
+        );
+    }
+
+    fn frame_header_reference(gen: u64, lsn: u64, payload: &[u8]) -> [u8; FRAME_HEADER] {
+        let len = payload.len() as u32;
+        let crc = frame_crc(gen, len, lsn, payload);
+        let mut hdr = [0u8; FRAME_HEADER];
+        hdr[FRAME_LEN].copy_from_slice(&len.to_le_bytes());
+        hdr[FRAME_LSN].copy_from_slice(&lsn.to_le_bytes());
+        hdr[FRAME_CRC].copy_from_slice(&crc.to_le_bytes());
+        hdr
+    }
+
+    #[test]
+    fn store_log_frame_header_matches_reference() {
+        let payload = vec![0xab; 256];
+        let mut hdr = [0u8; FRAME_HEADER];
+        crate::port::binding::wal_frame_header(7, 42, &payload, &CRC_TABLES, &mut hdr);
+        assert_eq!(hdr, frame_header_reference(7, 42, &payload));
+    }
+
+    #[test]
+    #[ignore = "ABBA benchmark; run in release with --ignored --nocapture"]
+    fn abba_store_log_frame_header() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        const ABBA_EPOCHS: usize = 30;
+        const ABBA_WARMUP: usize = 2;
+        const ABBA_ITERS: usize = 2000;
+
+        let payload = vec![0xab; 256];
+        let mut hdr = [0u8; FRAME_HEADER];
+        let mut ratios = Vec::with_capacity(ABBA_EPOCHS);
+        for epoch in 0..(ABBA_WARMUP + ABBA_EPOCHS) {
+            let t0 = Instant::now();
+            for _ in 0..ABBA_ITERS {
+                black_box(frame_header_reference(7, 42, black_box(&payload)));
+            }
+            let r1 = t0.elapsed().as_nanos();
+
+            let t1 = Instant::now();
+            for _ in 0..ABBA_ITERS {
+                crate::port::binding::wal_frame_header(
+                    7,
+                    42,
+                    black_box(&payload),
+                    &CRC_TABLES,
+                    black_box(&mut hdr),
+                );
+            }
+            let p1 = t1.elapsed().as_nanos();
+
+            let t2 = Instant::now();
+            for _ in 0..ABBA_ITERS {
+                crate::port::binding::wal_frame_header(
+                    7,
+                    42,
+                    black_box(&payload),
+                    &CRC_TABLES,
+                    black_box(&mut hdr),
+                );
+            }
+            let p2 = t2.elapsed().as_nanos();
+
+            let t3 = Instant::now();
+            for _ in 0..ABBA_ITERS {
+                black_box(frame_header_reference(7, 42, black_box(&payload)));
+            }
+            let r2 = t3.elapsed().as_nanos();
+
+            if epoch >= ABBA_WARMUP {
+                ratios.push((p1 + p2) as f64 / (r1 + r2) as f64);
+            }
+        }
+        ratios.sort_by(f64::total_cmp);
+        println!(
+            "ABBA store_log_frame_header: median {:.3}x",
             ratios[ratios.len() / 2]
         );
     }
