@@ -1531,20 +1531,23 @@ impl MetricPoint<'_> {
 /// Data-point `parent_id`: the metric id, delta-encoded row by row (upstream
 /// number, histogram and exponential histogram decoders).
 fn point_parents(metric_of: &[u32], encoding: IdEncoding) -> Col {
-    let mut prev = 0;
+    if encoding == IdEncoding::Plain {
+        return Col::U16(metric_of.iter().map(|p| Some(*p as u16)).collect());
+    }
+    let mut raw = Vec::with_capacity(size_of_val(metric_of));
+    for &p in metric_of {
+        raw.extend_from_slice(&p.to_le_bytes());
+    }
+    let mut encoded = vec![0u8; raw.len()];
+    let status = crate::binding::otap_row_delta_encode(&raw, &mut encoded);
+    debug_assert_eq!(status, ID_OK);
     Col::U16(
-        metric_of
+        encoded
+            .as_chunks::<{ size_of::<u32>() }>()
+            .0
             .iter()
-            .map(|p| {
-                let v = if encoding == IdEncoding::Plain {
-                    *p
-                } else {
-                    let d = p - prev;
-                    prev = *p;
-                    d
-                };
-                Some(v as u16)
-            })
+            .copied()
+            .map(|b| Some(u32::from_le_bytes(b) as u16))
             .collect(),
     )
 }

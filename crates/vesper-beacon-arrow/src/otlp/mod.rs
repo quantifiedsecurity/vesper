@@ -69,14 +69,18 @@ fn scope(s: &Scope) -> InstrumentationScope {
     }
 }
 
+const DOMAIN_OK: u64 = 0;
+
 fn span(s: &OtapSpan) -> Result<Span, EncodeError> {
     let r = &s.record;
-    let end = r
-        .start_unix_ns
-        .checked_add(r.duration_ns)
-        .ok_or(EncodeError::ValueOutOfRange {
+    let mut end = 0u64;
+    if crate::binding::otap_checked_end_time_ns(r.start_unix_ns, r.duration_ns, &mut end)
+        != DOMAIN_OK
+    {
+        return Err(EncodeError::ValueOutOfRange {
             column: "end_time_unix_nano",
-        })?;
+        });
+    }
     let status = match r.status {
         SpanStatus::Ok => Status {
             message: String::new(),
