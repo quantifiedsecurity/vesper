@@ -41,6 +41,8 @@ const SIGNED_MAGNITUDE: u64 = 9223372036854775808;
 const MAX_DEPTH: u64 = 32;
 pub const MAX_SOURCE_GATES: u64 = 32768;
 const MAX_WORD_INPUT_BITS: u64 = 256;
+// Induction introduces symbolic state beyond the function's actual inputs.
+const MAX_WORD_INDUCTION_INPUT_BITS: u64 = 512;
 const MAX_CLAUSES: u64 = 64;
 pub const WRAPPING_SHIFT_LEFT: Str = "<<%";
 pub const WRAPPING_SHIFT_RIGHT: Str = ">>%";
@@ -1144,7 +1146,6 @@ fn verify_with_joins(
         let mut loops = ChunkSeq::new[self::word_loop::Spec]();
         let mut symbols = ChunkSeq::new[u32]();
         let mut ambiguous = false;
-        let mut nonsequential = false;
         while depth != 0 {
             if kind(in p) == k_eof() {
                 return (name, invalid);
@@ -1159,16 +1160,12 @@ fn verify_with_joins(
                 if signed || mutable_bindings.len() == 0 {
                     return (name, invalid);
                 }
-                nonsequential = nonsequential || depth != 1;
                 let spec = match self::word_loop::parse(inout p, in src, in symbols, inout erased) {
                     Option::Some(v) => v,
                     Option::None => return (name, invalid),
                 };
                 loops.push(sink spec);
                 continue;
-            }
-            if loops.len() != 0 && !nonsequential {
-                nonsequential = self::word_loop::nonsequential_control(in p, in src);
             }
             if kind(in p) == @vesper/front::kinds::k_let() {
                 advance(inout p);
@@ -1184,7 +1181,7 @@ fn verify_with_joins(
                             ambiguous = true;
                         }
                     }
-                    if loops.len() != 0 {
+                    if loops.len() != 0 || depth != 1 {
                         ambiguous = true;
                     }
                     symbols.push(symbol);
@@ -1196,9 +1193,6 @@ fn verify_with_joins(
         }
         let reads = self::word_memory::demand(in p, clauses_at, p.pos);
         let has_loop = loops.len() != 0;
-        if loops.len() > 1 && (nonsequential || p.option_result) {
-            return (name, invalid);
-        }
         if loops.len() == 1 {
             let spec = match loops.try_get(0) {
                 Option::Some(v) => v,
@@ -1212,7 +1206,6 @@ fn verify_with_joins(
                 }
             }
         }
-        // Reserve disjoint symbolic head words for each annotated loop.
         let head_bits = wrapping_mul(wrapping_mul(width, symbols.len()), loops.len());
         w.bound_index = wrapping_add(bits, head_bits);
         let mut first_read = w.bound_index;
@@ -1228,7 +1221,7 @@ fn verify_with_joins(
             }
         }
         if has_loop || reads != 0 {
-            if (has_loop && ambiguous) || w.bound_index > MAX_WORD_INPUT_BITS {
+            if (has_loop && ambiguous) || w.bound_index > MAX_WORD_INDUCTION_INPUT_BITS {
                 return (name, invalid);
             }
             let inputs = wrapping_add(first_read, wrapping_mul(width, reads));
