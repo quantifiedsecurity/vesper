@@ -456,7 +456,7 @@ fn run() -> u64 eff [Fail[RuntimeError]] {
     let mut nested = ChunkSeq::new[String]();
     let mut s1 = String::new();
     s1.push_str(in "one");
-    nested.push(s1);
+    nested.push(sink s1);
     let it = Item::Full(p.s, nested);
     let n = match it {
         Item::Empty => 0,
