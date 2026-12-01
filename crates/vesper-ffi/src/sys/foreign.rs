@@ -1,5 +1,8 @@
 use super::*;
 
+/// Most error sentinels `ForeignValue::validate_non_error` accepts.
+const MAX_ERROR_CODES: usize = 256;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ValidationError {
     Width {
@@ -124,7 +127,7 @@ impl<O> ForeignValue<O> {
         self,
         codes: &[u64],
     ) -> Result<ValidatedReturn<O>, InvalidForeignValue<O>> {
-        if codes.len() > 256 {
+        if codes.len() > MAX_ERROR_CODES {
             return Err(InvalidForeignValue {
                 error: ValidationError::ErrorCodeBudget,
                 value: self,
@@ -172,22 +175,25 @@ impl<O> ValidatedReturn<O> {
 }
 fn scalar(s: Scalar, bits: u64) -> Result<ValidatedValue, ValidationError> {
     let width = s.bits();
-    if width < 64 && bits >= 1u64 << width {
+    if u32::from(width) < crate::CARRIER_BITS && bits >= 1u64 << width {
         return Err(ValidationError::Width { bits: width });
     }
     Ok(if s.signed() {
-        ValidatedValue::Signed(((bits << (64 - width)) as i64) >> (64 - width))
+        let shift = crate::CARRIER_BITS - u32::from(width);
+        ValidatedValue::Signed(((bits << shift) as i64) >> shift)
     } else {
         ValidatedValue::Unsigned(bits)
     })
 }
 fn address(bits: u64, pointee: Scalar, nullable: bool) -> Result<CheckedAddress, ValidationError> {
-    let alignment = pointee.bits() / 8;
+    let alignment = pointee.bytes();
     if bits == 0 && !nullable {
         return Err(ValidationError::NullAddress);
     }
     if !bits.is_multiple_of(alignment as u64) {
-        return Err(ValidationError::MisalignedAddress { alignment });
+        return Err(ValidationError::MisalignedAddress {
+            alignment: alignment as u8,
+        });
     }
     Ok(CheckedAddress {
         address: bits,
@@ -205,7 +211,7 @@ pub(super) fn validate(contract: &ValueType, bits: u64) -> Result<ValidatedValue
         }
         ValueType::Scalar(s) => scalar(*s, bits)?,
         ValueType::Float(f) => {
-            if f.bits() < 64 && bits >> f.bits() != 0 {
+            if f.bits() < crate::CARRIER_BITS && bits >> f.bits() != 0 {
                 return Err(ValidationError::Width {
                     bits: f.bits() as u8,
                 });

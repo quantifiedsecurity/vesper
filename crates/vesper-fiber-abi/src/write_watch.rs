@@ -233,8 +233,22 @@ mod sys {
     use std::sync::Once;
     use std::sync::atomic::{AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 
+    /// `Slot::state`: unused.
+    const SLOT_FREE: usize = 0;
+    /// `Slot::state`: owned by `create` or `destroy`, invisible to the
+    /// handler.
+    const SLOT_CLAIMED: usize = 1;
+    /// `Slot::state`: published to the handler.
+    const SLOT_LIVE: usize = 2;
+    /// Smallest page of any supported host: the page size assumed if
+    /// `sysconf` cannot report one, and the granularity of the handler's
+    /// instruction-fetch check.
+    const MIN_PAGE_SIZE: usize = 4096;
+    /// Pages tracked by one word of the dirty bitmap.
+    const PAGES_PER_WORD: usize = u64::BITS as usize;
+
     /// One handler-visible region. `start == 0` is a free slot. A slot is
-    /// claimed by CAS on `state` (0 free, 1 being set up, 2 live).
+    /// claimed by CAS on `state` (`SLOT_FREE`, `SLOT_CLAIMED`, `SLOT_LIVE`).
     struct Slot {
         state: AtomicUsize,
         start: AtomicUsize,
@@ -251,7 +265,7 @@ mod sys {
 
     #[allow(clippy::declare_interior_mutable_const)]
     const FREE: Slot = Slot {
-        state: AtomicUsize::new(0),
+        state: AtomicUsize::new(SLOT_FREE),
         start: AtomicUsize::new(0),
         len: AtomicUsize::new(0),
         page: AtomicUsize::new(0),
@@ -262,8 +276,8 @@ mod sys {
     static SLOTS: [Slot; MAX_REGIONS] = [FREE; MAX_REGIONS];
 
     /// Previous dispositions of SIGSEGV and SIGBUS, saved once.
-    static mut PREVIOUS: [std::mem::MaybeUninit<libc::sigaction>; 2] =
-        [std::mem::MaybeUninit::uninit(); 2];
+    static mut PREVIOUS: [std::mem::MaybeUninit<libc::sigaction>; SIGNALS.len()] =
+        [std::mem::MaybeUninit::uninit(); SIGNALS.len()];
     static INSTALL: Once = Once::new();
     static INSTALL_ERROR: AtomicUsize = AtomicUsize::new(0);
     const SIGNALS: [libc::c_int; 2] = [libc::SIGSEGV, libc::SIGBUS];
@@ -271,7 +285,7 @@ mod sys {
     pub(super) fn page_size() -> usize {
         // SAFETY: sysconf has no preconditions.
         let p = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
-        if p > 0 { p as usize } else { 4096 }
+        if p > 0 { p as usize } else { MIN_PAGE_SIZE }
     }
 
     fn install() -> io::Result<()> {
@@ -324,7 +338,7 @@ mod sys {
         // the instruction pointer, and unmapped-address faults are not
         // protection faults: making the page writable would not fix
         // either, so they go to the previous handler instead of looping.
-        let executing = pc / 4096 == address / 4096;
+        let executing = pc / MIN_PAGE_SIZE == address / MIN_PAGE_SIZE;
         if protection && !executing && service(address) {
             return;
         }
@@ -359,7 +373,7 @@ mod sys {
         for slot in &SLOTS {
             slot.readers.fetch_add(1, Ordering::SeqCst);
             let mut done = None;
-            if slot.state.load(Ordering::SeqCst) == 2 {
+            if slot.state.load(Ordering::SeqCst) == SLOT_LIVE {
                 let start = slot.start.load(Ordering::Relaxed);
                 let len = slot.len.load(Ordering::Relaxed);
                 if address >= start && address < start + len {
@@ -370,7 +384,8 @@ mod sys {
                     // `destroy` from freeing the bitmap or unmapping the
                     // region; the page is inside the mapping.
                     unsafe {
-                        (*bits.add(index / 64)).fetch_or(1 << (index % 64), Ordering::Relaxed);
+                        (*bits.add(index / PAGES_PER_WORD))
+                            .fetch_or(1 << (index % PAGES_PER_WORD), Ordering::Relaxed);
                         slot.faults.fetch_add(1, Ordering::Relaxed);
                         let at = (start + index * page) as *mut libc::c_void;
                         done =
@@ -454,7 +469,7 @@ mod sys {
 
     pub(super) fn create(len: usize, page: usize) -> io::Result<TrackedRegion> {
         install()?;
-        let words = (len / page).div_ceil(64);
+        let words = (len / page).div_ceil(PAGES_PER_WORD);
         let bits: Box<[AtomicU64]> = (0..words).map(|_| AtomicU64::new(0)).collect();
         // SAFETY: anonymous private mapping; checked for MAP_FAILED.
         let base = unsafe {
@@ -472,7 +487,7 @@ mod sys {
         }
         let Some(slot) = SLOTS.iter().position(|s| {
             s.state
-                .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Relaxed)
+                .compare_exchange(SLOT_FREE, SLOT_CLAIMED, Ordering::AcqRel, Ordering::Relaxed)
                 .is_ok()
         }) else {
             // SAFETY: unmapping the mapping created above.
@@ -488,7 +503,7 @@ mod sys {
         s.faults.store(0, Ordering::Relaxed);
         s.bits
             .store(Box::into_raw(bits).cast::<AtomicU64>(), Ordering::Relaxed);
-        s.state.store(2, Ordering::Release);
+        s.state.store(SLOT_LIVE, Ordering::Release);
         Ok(TrackedRegion {
             base: base.cast(),
             len,
@@ -500,7 +515,7 @@ mod sys {
     }
 
     fn bits(region: &TrackedRegion) -> &'static [AtomicU64] {
-        let words = region.pages().div_ceil(64);
+        let words = region.pages().div_ceil(PAGES_PER_WORD);
         let ptr = SLOTS[region.slot].bits.load(Ordering::Relaxed);
         // SAFETY: allocated in `create` with `words` entries, freed only in
         // `destroy` after the slot is released.
@@ -531,7 +546,7 @@ mod sys {
             while word != 0 {
                 let bit = word.trailing_zeros() as usize;
                 word &= word - 1;
-                dirty.push(i * 64 + bit);
+                dirty.push(i * PAGES_PER_WORD + bit);
             }
         }
         if rearm {
@@ -554,7 +569,7 @@ mod sys {
         // Unpublish, then wait for handlers already reading the slot: after
         // that none can see this region's fields, so unmapping, freeing the
         // bitmap and reusing the slot are safe.
-        s.state.store(1, Ordering::SeqCst);
+        s.state.store(SLOT_CLAIMED, Ordering::SeqCst);
         while s.readers.load(Ordering::SeqCst) != 0 {
             std::hint::spin_loop();
         }
@@ -565,12 +580,12 @@ mod sys {
         // slot and nothing else refers to them now.
         unsafe {
             libc::munmap(region.base.cast(), region.len);
-            let words = region.pages().div_ceil(64);
+            let words = region.pages().div_ceil(PAGES_PER_WORD);
             drop(Box::from_raw(std::ptr::slice_from_raw_parts_mut(
                 bits, words,
             )));
         }
-        s.state.store(0, Ordering::Release);
+        s.state.store(SLOT_FREE, Ordering::Release);
     }
 
     /// Faults the handler serviced for `region` (for tests and probes).

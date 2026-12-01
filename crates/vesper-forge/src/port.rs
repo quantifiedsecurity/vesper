@@ -32,18 +32,70 @@ pub(crate) fn live_allocations() -> i64 {
     binding::live_allocations()
 }
 
+// The kernels' word encodings mirror the enums and constants of
+// vesper/src/util.ves, lib.ves and resolve.ves: `Enum::Variant` there is
+// `ENUM_VARIANT` here.
+
+// Token kinds (`Tk`). A closing delimiter's kind is its opening one's plus
+// `TK_CLOSE`.
+const TK_IDENT: u64 = 1;
+const TK_PUNCT: u64 = 2;
+const TK_INT: u64 = 3;
+const TK_STR: u64 = 4;
+const TK_OPEN_PAREN: u64 = 5;
+const TK_OPEN_BRACKET: u64 = 6;
+const TK_OPEN_BRACE: u64 = 7;
+const TK_CLOSE: u64 = 3;
+
+// Definition kinds (`DefKind`) and visibilities (`Vis`) of a definition row.
+const DEF_KIND_FUNCTION: u64 = 0;
+const DEF_KIND_EFFECT: u64 = 1;
+const DEF_KIND_EFFECT_OP: u64 = 2;
+const DEF_KIND_HANDLER: u64 = 3;
+const DEF_KIND_MACRO: u64 = 4;
+const VIS_PUBLIC: u64 = 0;
+const VIS_PACKAGE: u64 = 1;
+
+// The error codes of `fg_delimiters`, `fg_parse` and `fg_resolve` (`Code`;
+// 0 is success). `Code::Parse` and `Code::Parameter` take the last arm of
+// their matches.
+const CODE_OK: u64 = 0;
+const CODE_DEPTH: u64 = 1;
+const CODE_UNBALANCED: u64 = 2;
+const CODE_EXHAUSTED: u64 = 4;
+const CODE_PRERESOLVED_BINDER: u64 = 5;
+const CODE_MIXED_PATH: u64 = 6;
+const CODE_UNBOUND: u64 = 7;
+const CODE_AMBIGUOUS: u64 = 8;
+const CODE_WRONG_KIND: u64 = 9;
+const CODE_EXPECTED_GLOBAL: u64 = 10;
+const CODE_UNKNOWN_DEFINITION: u64 = 11;
+const CODE_UNKNOWN_PACKAGE: u64 = 12;
+const CODE_NOT_A_DEPENDENCY: u64 = 13;
+const CODE_PRIVATE: u64 = 14;
+const CODE_PRINTED_MISMATCH: u64 = 15;
+
+// Term node tags (`Node`): post-order out of `fg_parse`, pre-order in `w`.
+const NODE_REF: u64 = 1;
+const NODE_LIT: u64 = 2;
+const NODE_LET: u64 = 3;
+const NODE_CALL: u64 = 4;
+const NODE_HANDLE: u64 = 5;
+const NODE_BLOCK: u64 = 6;
+
+/// A token's kind code (`Tk`).
 fn kind(k: TokenKind) -> u64 {
     match k {
-        TokenKind::Ident => 1,
-        TokenKind::Punct => 2,
-        TokenKind::Int => 3,
-        TokenKind::Str => 4,
-        TokenKind::Open(Delim::Paren) => 5,
-        TokenKind::Open(Delim::Bracket) => 6,
-        TokenKind::Open(Delim::Brace) => 7,
-        TokenKind::Close(Delim::Paren) => 8,
-        TokenKind::Close(Delim::Bracket) => 9,
-        TokenKind::Close(Delim::Brace) => 10,
+        TokenKind::Ident => TK_IDENT,
+        TokenKind::Punct => TK_PUNCT,
+        TokenKind::Int => TK_INT,
+        TokenKind::Str => TK_STR,
+        TokenKind::Open(Delim::Paren) => TK_OPEN_PAREN,
+        TokenKind::Open(Delim::Bracket) => TK_OPEN_BRACKET,
+        TokenKind::Open(Delim::Brace) => TK_OPEN_BRACE,
+        TokenKind::Close(Delim::Paren) => TK_OPEN_PAREN + TK_CLOSE,
+        TokenKind::Close(Delim::Bracket) => TK_OPEN_BRACKET + TK_CLOSE,
+        TokenKind::Close(Delim::Brace) => TK_OPEN_BRACE + TK_CLOSE,
     }
 }
 
@@ -64,21 +116,21 @@ fn def(package: u64, item: u64) -> DefId {
 
 fn def_kind(k: u64) -> DefKind {
     match k {
-        0 => DefKind::Function,
-        1 => DefKind::Effect,
-        2 => DefKind::EffectOp,
-        3 => DefKind::Handler,
+        DEF_KIND_FUNCTION => DefKind::Function,
+        DEF_KIND_EFFECT => DefKind::Effect,
+        DEF_KIND_EFFECT_OP => DefKind::EffectOp,
+        DEF_KIND_HANDLER => DefKind::Handler,
         _ => DefKind::Macro,
     }
 }
 
 fn def_kind_code(k: DefKind) -> u64 {
     match k {
-        DefKind::Function => 0,
-        DefKind::Effect => 1,
-        DefKind::EffectOp => 2,
-        DefKind::Handler => 3,
-        DefKind::Macro => 4,
+        DefKind::Function => DEF_KIND_FUNCTION,
+        DefKind::Effect => DEF_KIND_EFFECT,
+        DefKind::EffectOp => DEF_KIND_EFFECT_OP,
+        DefKind::Handler => DEF_KIND_HANDLER,
+        DefKind::Macro => DEF_KIND_MACRO,
     }
 }
 
@@ -93,12 +145,20 @@ fn depth_error(max_depth: usize) -> ForgeError {
 pub(crate) fn check_delimiters(tokens: &[HostToken], max_depth: usize) -> Result<(), ForgeError> {
     let kinds: Vec<u64> = tokens.iter().map(|t| kind(t.kind)).collect();
     match binding::fg_delimiters(&kinds, w(max_depth)) {
-        0 => Ok(()),
-        1 => Err(depth_error(max_depth)),
-        e => Err(ForgeError::UnbalancedDelimiters { token: u(e - 2) }),
+        CODE_OK => Ok(()),
+        CODE_DEPTH => Err(depth_error(max_depth)),
+        e => Err(ForgeError::UnbalancedDelimiters {
+            token: u(e - CODE_UNBALANCED),
+        }),
     }
 }
 
+/// The first `Want` code; `fg_parse` reports what it expected as `Want`
+/// codes counted from it.
+const WANT_END: u64 = 1;
+
+/// The `expected` texts of `ForgeError::Parse`, by `Want` code from
+/// `WANT_END`.
 const EXPECTED: [&str; 8] = [
     "end of input",
     "=",
@@ -110,13 +170,35 @@ const EXPECTED: [&str; 8] = [
     "identifier",
 ];
 
+// `fg_parse`'s result header: error, e1, e2, paths, path words.
+const PARSE_ERROR: usize = 0;
+const PARSE_E1: usize = 1;
+const PARSE_E2: usize = 2;
+const PARSE_PATHS: usize = 3;
+const PARSE_HEADER: usize = 5;
+
+/// Words of a token row of `fg_parse` (`Row`): kind, text start, text len.
+const ROW_WORDS: usize = 3;
+
+// Words of a post-order node out of `fg_parse`: a tag and one operand, or a
+// call's or a handle's tag and three operands (`Call` in resolve.ves).
+const NODE_WORDS: usize = 2;
+const CALL_OPEN: usize = 1;
+const CALL_CLOSE: usize = 2;
+const CALL_NARGS: usize = 3;
+const CALL_WORDS: usize = 4;
+const HANDLE_KEYWORD: usize = 1;
+const HANDLE_EFFECT: usize = 2;
+const HANDLE_HANDLER: usize = 3;
+const HANDLE_WORDS: usize = 4;
+
 /// `check_delimiters` followed by `syntax::parse`.
 pub(crate) fn check_and_parse(
     host: &mut HygieneHost,
     tokens: &[HostToken],
 ) -> Result<Term, ForgeError> {
     let max_depth = host.quote_limits.max_depth;
-    let mut rows = Vec::with_capacity(tokens.len() * 3);
+    let mut rows = Vec::with_capacity(tokens.len() * ROW_WORDS);
     let mut text = Vec::new();
     for t in tokens {
         let s = host.text(t.text).as_bytes();
@@ -124,14 +206,14 @@ pub(crate) fn check_and_parse(
         text.extend_from_slice(s);
     }
     let out = binding::fg_parse(&rows, &text, w(max_depth));
-    let (err, e1, e2) = (out[0], out[1], out[2]);
+    let (err, e1, e2) = (out[PARSE_ERROR], out[PARSE_E1], out[PARSE_E2]);
     // Intern every finished path in creation order, as the parser does,
     // then report the error the parse stopped at (a failed delimiter check
     // finishes no path).
-    let mut at = 5;
-    let mut paths = Vec::with_capacity(u(out[3]));
+    let mut at = PARSE_HEADER;
+    let mut paths = Vec::with_capacity(u(out[PARSE_PATHS]));
     let mut joined = String::new();
-    for _ in 0..out[3] {
+    for _ in 0..out[PARSE_PATHS] {
         let n = u(out[at]);
         let toks: Vec<usize> = out[at + 1..at + 1 + n].iter().map(|&t| u(t)).collect();
         at += 1 + n;
@@ -149,13 +231,13 @@ pub(crate) fn check_and_parse(
         });
     }
     match err {
-        0 => {}
-        1 => return Err(depth_error(max_depth)),
-        2 => return Err(ForgeError::UnbalancedDelimiters { token: u(e1) }),
+        CODE_OK => {}
+        CODE_DEPTH => return Err(depth_error(max_depth)),
+        CODE_UNBALANCED => return Err(ForgeError::UnbalancedDelimiters { token: u(e1) }),
         _ => {
             return Err(ForgeError::Parse {
                 token: u(e1),
-                expected: EXPECTED[u(e2) - 1],
+                expected: EXPECTED[u(e2 - WANT_END)],
             });
         }
     }
@@ -163,15 +245,15 @@ pub(crate) fn check_and_parse(
     let pop = |stack: &mut Vec<Term>| stack.pop().expect("post-order term");
     while at < out.len() {
         match out[at] {
-            1 => {
+            NODE_REF => {
                 stack.push(Term::Ref(paths[u(out[at + 1])].clone()));
-                at += 2;
+                at += NODE_WORDS;
             }
-            2 => {
+            NODE_LIT => {
                 stack.push(Term::Lit(u(out[at + 1])));
-                at += 2;
+                at += NODE_WORDS;
             }
-            3 => {
+            NODE_LET => {
                 let body = pop(&mut stack);
                 let value = pop(&mut stack);
                 stack.push(Term::Let {
@@ -179,35 +261,35 @@ pub(crate) fn check_and_parse(
                     value: Box::new(value),
                     body: Box::new(body),
                 });
-                at += 2;
+                at += NODE_WORDS;
             }
-            4 => {
-                let nargs = u(out[at + 3]);
+            NODE_CALL => {
+                let nargs = u(out[at + CALL_NARGS]);
                 let args = stack.split_off(stack.len() - nargs);
                 let callee = pop(&mut stack);
                 stack.push(Term::Call {
                     callee: Box::new(callee),
-                    open: u(out[at + 1]),
-                    close: u(out[at + 2]),
+                    open: u(out[at + CALL_OPEN]),
+                    close: u(out[at + CALL_CLOSE]),
                     args,
                 });
-                at += 4;
+                at += CALL_WORDS;
             }
-            5 => {
+            NODE_HANDLE => {
                 let body = pop(&mut stack);
                 stack.push(Term::Handle {
-                    keyword: u(out[at + 1]),
-                    effect: paths[u(out[at + 2])].clone(),
-                    handler: paths[u(out[at + 3])].clone(),
+                    keyword: u(out[at + HANDLE_KEYWORD]),
+                    effect: paths[u(out[at + HANDLE_EFFECT])].clone(),
+                    handler: paths[u(out[at + HANDLE_HANDLER])].clone(),
                     body: Box::new(body),
                 });
-                at += 4;
+                at += HANDLE_WORDS;
             }
             _ => {
                 let n = u(out[at + 1]);
                 let items = stack.split_off(stack.len() - n);
                 stack.push(Term::Block(items));
-                at += 2;
+                at += NODE_WORDS;
             }
         }
     }
@@ -224,16 +306,16 @@ fn encode_path(p: &Path, out: &mut Vec<u64>) {
 fn encode_term(t: &Term, out: &mut Vec<u64>) {
     match t {
         Term::Ref(p) => {
-            out.push(1);
+            out.push(NODE_REF);
             encode_path(p, out);
         }
-        Term::Lit(i) => out.extend([2, w(*i)]),
+        Term::Lit(i) => out.extend([NODE_LIT, w(*i)]),
         Term::Let {
             binder,
             value,
             body,
         } => {
-            out.extend([3, w(*binder)]);
+            out.extend([NODE_LET, w(*binder)]);
             encode_term(value, out);
             encode_term(body, out);
         }
@@ -243,7 +325,7 @@ fn encode_term(t: &Term, out: &mut Vec<u64>) {
             close,
             args,
         } => {
-            out.extend([4, w(*open), w(*close), w(args.len())]);
+            out.extend([NODE_CALL, w(*open), w(*close), w(args.len())]);
             encode_term(callee, out);
             for a in args {
                 encode_term(a, out);
@@ -255,19 +337,32 @@ fn encode_term(t: &Term, out: &mut Vec<u64>) {
             handler,
             body,
         } => {
-            out.extend([5, w(*keyword)]);
+            out.extend([NODE_HANDLE, w(*keyword)]);
             encode_path(effect, out);
             encode_path(handler, out);
             encode_term(body, out);
         }
         Term::Block(items) => {
-            out.extend([6, w(items.len())]);
+            out.extend([NODE_BLOCK, w(items.len())]);
             for i in items {
                 encode_term(i, out);
             }
         }
     }
 }
+
+// The header of the host table `g` (`G`) and the widths of its rows
+// (`Global`, `Package`; `Def` for the definition rows of `g` and `w`).
+const G_GLOBALS: usize = 0;
+const G_GLOBAL_BASE: usize = 1;
+const G_DEFS: usize = 2;
+const G_DEF_BASE: usize = 3;
+const G_PACKAGES: usize = 4;
+const G_PACKAGE_BASE: usize = 5;
+const G_HEADER: usize = 6;
+const GLOBAL_WORDS: usize = 5;
+const PACKAGE_WORDS: usize = 3;
+const DEF_WORDS: usize = 6;
 
 /// The resolver kernel's host table: the globals, their definitions and
 /// the registry's packages (layout in vesper/src/resolve.ves), for a host
@@ -290,27 +385,27 @@ fn host_tables(host: &HygieneHost) -> HostTables {
         .filter(|&d| host.registry.definition(d).is_some())
         .collect();
     let packages: Vec<_> = host.registry.packages().collect();
-    let mut words = vec![0u64; 6];
+    let mut words = vec![0u64; G_HEADER];
     let mut text = Vec::new();
-    words[0] = w(host.globals.len());
-    words[1] = w(words.len());
+    words[G_GLOBALS] = w(host.globals.len());
+    words[G_GLOBAL_BASE] = w(words.len());
     let global_base = words.len();
-    words.resize(global_base + host.globals.len() * 5, 0);
-    words[2] = w(defs.len());
-    words[3] = w(words.len());
+    words.resize(global_base + host.globals.len() * GLOBAL_WORDS, 0);
+    words[G_DEFS] = w(defs.len());
+    words[G_DEF_BASE] = w(words.len());
     for &d in &defs {
         let info = host.registry.definition(d).expect("registered definition");
         words.extend(def_row(info, &mut text));
     }
-    words[4] = w(packages.len());
-    words[5] = w(words.len());
+    words[G_PACKAGES] = w(packages.len());
+    words[G_PACKAGE_BASE] = w(words.len());
     let pkg_base = words.len();
-    words.resize(pkg_base + packages.len() * 3, 0);
+    words.resize(pkg_base + packages.len() * PACKAGE_WORDS, 0);
     for (i, g) in host.globals.iter().enumerate() {
         let f = w(words.len());
         words.extend(g.scopes.iter().map(|s| u64::from(s.index)));
-        let row = global_base + i * 5;
-        words[row..row + 5].copy_from_slice(&[
+        let row = global_base + i * GLOBAL_WORDS;
+        words[row..row + GLOBAL_WORDS].copy_from_slice(&[
             u64::from(g.symbol.0),
             f,
             w(g.scopes.len()),
@@ -321,8 +416,12 @@ fn host_tables(host: &HygieneHost) -> HostTables {
     for (i, p) in packages.iter().enumerate() {
         let f = w(words.len());
         words.extend(p.dependencies.iter().map(|d| u64::from(d.0)));
-        let row = pkg_base + i * 3;
-        words[row..row + 3].copy_from_slice(&[u64::from(p.id.0), f, w(p.dependencies.len())]);
+        let row = pkg_base + i * PACKAGE_WORDS;
+        words[row..row + PACKAGE_WORDS].copy_from_slice(&[
+            u64::from(p.id.0),
+            f,
+            w(p.dependencies.len()),
+        ]);
     }
     HostTables {
         globals: host.globals.len(),
@@ -332,10 +431,10 @@ fn host_tables(host: &HygieneHost) -> HostTables {
     }
 }
 
-fn def_row(info: &crate::registry::DefInfo, text: &mut Vec<u8>) -> [u64; 6] {
+fn def_row(info: &crate::registry::DefInfo, text: &mut Vec<u8>) -> [u64; DEF_WORDS] {
     let vis = match info.visibility {
-        Visibility::Public => 0,
-        Visibility::Package => 1,
+        Visibility::Public => VIS_PUBLIC,
+        Visibility::Package => VIS_PACKAGE,
     };
     let row = [
         u64::from(info.id.package.0),
@@ -348,6 +447,63 @@ fn def_row(info: &crate::registry::DefInfo, text: &mut Vec<u8>) -> [u64; 6] {
     text.extend_from_slice(info.path.as_bytes());
     row
 }
+
+// The header of the resolver's input table `w` (`W`) and the widths of its
+// token and origin rows (`Token`, `Origin`).
+const W_MAX_DEPTH: usize = 0;
+const W_NEXT_SCOPE: usize = 1;
+const W_SCOPE_LIMIT: usize = 2;
+const W_NEXT_BINDER: usize = 3;
+const W_BINDER_LIMIT: usize = 4;
+const W_TOKENS: usize = 5;
+const W_TOKEN_BASE: usize = 6;
+const W_ORIGINS: usize = 7;
+const W_ORIGIN_BASE: usize = 8;
+const W_DEFS: usize = 11;
+const W_DEF_BASE: usize = 12;
+const W_PARAMS: usize = 15;
+const W_PARAM_BASE: usize = 16;
+const W_TERM: usize = 17;
+const W_HEADER: usize = 18;
+const TOKEN_WORDS: usize = 10;
+const ORIGIN_WORDS: usize = 2;
+/// Words reserved per token for `w`: its row and the runs that follow it.
+const TOKEN_CAPACITY_WORDS: usize = 16;
+/// The emitting package of an origin the host cannot attribute.
+const NO_PACKAGE: PackageId = PackageId(u32::MAX);
+
+// The header of `fg_resolve`'s result (`Out`).
+const OUT_ERROR: usize = 0;
+const OUT_SCOPES: usize = 1;
+const OUT_BINDERS: usize = 2;
+const OUT_E1: usize = 3;
+const OUT_E2: usize = 4;
+const OUT_E3: usize = 5;
+const OUT_E4: usize = 6;
+const OUT_EXTRA: usize = 7;
+const OUT_WORDS: usize = 8;
+
+// The records of `fg_resolve`'s result (`Rec`; `Rec::Operation` takes the
+// last arm) and their fixed words, tag included: a binder's before its
+// scopes, a reference's, and an operation's before its origins.
+const REC_BINDER: u64 = 1;
+const REC_REFERENCE: u64 = 2;
+const BINDER_WORDS: usize = 4;
+const REFERENCE_WORDS: usize = 7;
+const OPERATION_WORDS: usize = 8;
+// An operation record's kind (`Op`; `Op::IndirectCall` takes the last arm).
+const OP_USE: u64 = 1;
+const OP_HANDLER: u64 = 2;
+// A resolution's tag (`Tag`; `Tag::Global` takes the last arm), and the
+// words of an ambiguous candidate (`Triple`): tag, a, b.
+const TAG_LOCAL: u64 = 0;
+const TRIPLE_WORDS: usize = 3;
+/// The identity kind of `Code::Exhausted` that is a scope (`Identity`);
+/// otherwise it is a binder.
+const IDENTITY_SCOPE: u64 = 0;
+/// The `Code::Parameter` detail of a parameter index with no token;
+/// otherwise the parameter is not a distinct source identifier.
+const PARAMETER_MISSING: u64 = 0;
 
 /// What the resolver kernel returns on success.
 pub(crate) struct Resolved {
@@ -399,42 +555,44 @@ fn resolve_with(
 
     let text_len: usize = tokens.iter().map(|t| host.text(t.text).len()).sum();
     let mut text = Vec::with_capacity(text_len);
-    let mut words = Vec::with_capacity(18 + tokens.len() * 16 + origins.len() * 2);
-    words.resize(18, 0);
+    let mut words = Vec::with_capacity(
+        W_HEADER + tokens.len() * TOKEN_CAPACITY_WORDS + origins.len() * ORIGIN_WORDS,
+    );
+    words.resize(W_HEADER, 0);
     let (next_scope, scope_limit) = host.scope_counter();
     let (next_binder, binder_limit) = host.binder_counter();
-    words[0] = w(max_depth);
-    words[1] = u64::from(next_scope);
-    words[2] = u64::from(scope_limit);
-    words[3] = u64::from(next_binder);
-    words[4] = u64::from(binder_limit);
+    words[W_MAX_DEPTH] = w(max_depth);
+    words[W_NEXT_SCOPE] = u64::from(next_scope);
+    words[W_SCOPE_LIMIT] = u64::from(scope_limit);
+    words[W_NEXT_BINDER] = u64::from(next_binder);
+    words[W_BINDER_LIMIT] = u64::from(binder_limit);
     let tok_base = words.len();
-    words[5] = w(tokens.len());
-    words[6] = w(tok_base);
-    words.resize(tok_base + tokens.len() * 10, 0);
-    words[7] = w(origins.len());
-    words[8] = w(words.len());
+    words[W_TOKENS] = w(tokens.len());
+    words[W_TOKEN_BASE] = w(tok_base);
+    words.resize(tok_base + tokens.len() * TOKEN_WORDS, 0);
+    words[W_ORIGINS] = w(origins.len());
+    words[W_ORIGIN_BASE] = w(words.len());
     for &o in &origins {
         let rank = match o {
             Origin::Source { .. } => 0,
             Origin::Expansion(x) => u64::from(x.index) + 1,
         };
-        let p = host.emitting_package(o).unwrap_or(PackageId(u32::MAX));
+        let p = host.emitting_package(o).unwrap_or(NO_PACKAGE);
         words.extend([rank, u64::from(p.0)]);
     }
-    words[11] = w(claimed.len());
-    words[12] = w(words.len());
+    words[W_DEFS] = w(claimed.len());
+    words[W_DEF_BASE] = w(words.len());
     for &d in &claimed {
         if let Some(info) = host.registry.definition(d) {
             words.extend(def_row(info, &mut text));
         }
     }
     // Claims of unknown definitions have no row.
-    words[11] = (w(words.len()) - words[12]) / 6;
-    words[15] = w(parameters.len());
-    words[16] = w(words.len());
+    words[W_DEFS] = (w(words.len()) - words[W_DEF_BASE]) / w(DEF_WORDS);
+    words[W_PARAMS] = w(parameters.len());
+    words[W_PARAM_BASE] = w(words.len());
     words.extend(parameters.iter().map(|&p| w(p)));
-    words[17] = w(words.len());
+    words[W_TERM] = w(words.len());
     encode_term(term, &mut words);
     for (i, t) in tokens.iter().enumerate() {
         let f = w(words.len());
@@ -444,8 +602,8 @@ fn resolve_with(
             Some(d) => (1, u64::from(d.package.0), u64::from(d.item)),
             None => (0, 0, 0),
         };
-        let row = tok_base + i * 10;
-        words[row..row + 10].copy_from_slice(&[
+        let row = tok_base + i * TOKEN_WORDS;
+        words[row..row + TOKEN_WORDS].copy_from_slice(&[
             kind(t.kind),
             u64::from(t.text.0),
             origin_index(t.origin),
@@ -462,26 +620,26 @@ fn resolve_with(
 
     let out = binding::fg_resolve(&words, &text, &tables.words, &tables.text);
     // Replay the identities the kernel minted.
-    for _ in 0..out[1] {
+    for _ in 0..out[OUT_SCOPES] {
         host.fresh_scope()?;
     }
-    for _ in 0..out[2] {
+    for _ in 0..out[OUT_BINDERS] {
         host.fresh_binder()?;
     }
-    let (e1, e2, e3, e4) = (out[3], out[4], out[5], out[6]);
-    let extra = &out[out.len() - u(out[7])..];
+    let (e1, e2, e3, e4) = (out[OUT_E1], out[OUT_E2], out[OUT_E3], out[OUT_E4]);
+    let extra = &out[out.len() - u(out[OUT_EXTRA])..];
     let res = |tag: u64, a: u64, b: u64| match tag {
-        0 => Resolution::Local(BinderId(a as u32)),
+        TAG_LOCAL => Resolution::Local(BinderId(a as u32)),
         _ => Resolution::Global(def(a, b)),
     };
     let name = |host: &HygieneHost, s: u64| host.text(Symbol(s as u32)).to_owned();
-    match out[0] {
-        0 => {}
-        1 => return Err(depth_error(max_depth)),
-        2 => return Err(ForgeError::UnbalancedDelimiters { token: u(e1) }),
-        4 => {
+    match out[OUT_ERROR] {
+        CODE_OK => {}
+        CODE_DEPTH => return Err(depth_error(max_depth)),
+        CODE_UNBALANCED => return Err(ForgeError::UnbalancedDelimiters { token: u(e1) }),
+        CODE_EXHAUSTED => {
             return Err(ForgeError::IdentityExhausted {
-                kind: if e1 == 0 {
+                kind: if e1 == IDENTITY_SCOPE {
                     IdentityKind::Scope
                 } else {
                     IdentityKind::Binder
@@ -489,49 +647,52 @@ fn resolve_with(
                 limit: e2 as u32,
             });
         }
-        5 => {
+        CODE_PRERESOLVED_BINDER => {
             return Err(ForgeError::PreResolvedBinder {
                 token: u(e1),
                 def: def(e2, e3),
             });
         }
-        6 => return Err(ForgeError::MixedPath { token: u(e1) }),
-        7 => {
+        CODE_MIXED_PATH => return Err(ForgeError::MixedPath { token: u(e1) }),
+        CODE_UNBOUND => {
             return Err(ForgeError::Unbound {
                 token: u(e1),
                 name: name(host, e2),
             });
         }
-        8 => {
+        CODE_AMBIGUOUS => {
             return Err(ForgeError::Ambiguous {
                 token: u(e1),
                 name: name(host, e2),
-                candidates: extra.chunks(3).map(|c| res(c[0], c[1], c[2])).collect(),
+                candidates: extra
+                    .chunks(TRIPLE_WORDS)
+                    .map(|c| res(c[0], c[1], c[2]))
+                    .collect(),
             });
         }
-        9 => {
+        CODE_WRONG_KIND => {
             return Err(ForgeError::WrongDefinitionKind {
                 token: u(e1),
                 def: def(e2, e3),
                 expected: def_kind(e4),
             });
         }
-        10 => return Err(ForgeError::ExpectedGlobal { token: u(e1) }),
-        11 => return Err(ForgeError::UnknownDefinition(def(e1, e2))),
-        12 => return Err(ForgeError::UnknownPackage(PackageId(e1 as u32))),
-        13 => {
+        CODE_EXPECTED_GLOBAL => return Err(ForgeError::ExpectedGlobal { token: u(e1) }),
+        CODE_UNKNOWN_DEFINITION => return Err(ForgeError::UnknownDefinition(def(e1, e2))),
+        CODE_UNKNOWN_PACKAGE => return Err(ForgeError::UnknownPackage(PackageId(e1 as u32))),
+        CODE_NOT_A_DEPENDENCY => {
             return Err(ForgeError::NotADependency {
                 from: PackageId(e1 as u32),
                 def: def(e2, e3),
             });
         }
-        14 => {
+        CODE_PRIVATE => {
             return Err(ForgeError::PrivateDefinition {
                 from: PackageId(e1 as u32),
                 def: def(e2, e3),
             });
         }
-        15 => {
+        CODE_PRINTED_MISMATCH => {
             let d = def(e1, e2);
             return Err(ForgeError::PrintedNameMismatch {
                 def: d,
@@ -546,7 +707,7 @@ fn resolve_with(
         _ => {
             return Err(ForgeError::Parse {
                 token: u(e1),
-                expected: if e2 == 0 {
+                expected: if e2 == PARAMETER_MISSING {
                     "source parameter identifier"
                 } else {
                     "distinct source parameter identifier"
@@ -568,54 +729,60 @@ fn resolve_with(
     let mut binders = Vec::new();
     let mut references = Vec::new();
     let mut operations = Vec::new();
-    let mut at = 8;
+    let mut at = OUT_WORDS;
     while at < out.len() {
         match out[at] {
-            1 => {
-                let (id, token, k) = (out[at + 1], u(out[at + 2]), u(out[at + 3]));
+            REC_BINDER => {
+                let &[id, token, k] = &out[at + 1..at + BINDER_WORDS] else {
+                    unreachable!("binder record")
+                };
+                let (token, k) = (u(token), u(k));
                 let t = &tokens[token];
                 binders.push(BinderInfo {
                     id: BinderId(id as u32),
                     token,
                     name: host.text(t.text).to_owned(),
                     origin: t.origin,
-                    scopes: scope_set(&out[at + 4..at + 4 + k]),
+                    scopes: scope_set(&out[at + BINDER_WORDS..at + BINDER_WORDS + k]),
                 });
-                at += 4 + k;
+                at += BINDER_WORDS + k;
             }
-            2 => {
-                let r = &out[at + 1..at + 7];
+            REC_REFERENCE => {
+                let &[token, symbol, tag, a, b, pre_resolved] = &out[at + 1..at + REFERENCE_WORDS]
+                else {
+                    unreachable!("reference record")
+                };
                 references.push(ResolvedRef {
-                    token: u(r[0]),
-                    name: name(host, r[1]),
-                    origin: tokens[u(r[0])].origin,
-                    resolution: res(r[2], r[3], r[4]),
-                    pre_resolved: r[5] != 0,
+                    token: u(token),
+                    name: name(host, symbol),
+                    origin: tokens[u(token)].origin,
+                    resolution: res(tag, a, b),
+                    pre_resolved: pre_resolved != 0,
                 });
-                at += 7;
+                at += REFERENCE_WORDS;
             }
             _ => {
-                let r = &out[at + 1..at + 8];
-                let kind = match r[0] {
-                    1 => OperationKind::Use {
-                        def: def(r[1], r[2]),
-                    },
-                    2 => OperationKind::Handler {
-                        effect: def(r[1], r[2]),
-                        handler: def(r[3], r[4]),
+                let &[op, a, b, c, d, token, k] = &out[at + 1..at + OPERATION_WORDS] else {
+                    unreachable!("operation record")
+                };
+                let kind = match op {
+                    OP_USE => OperationKind::Use { def: def(a, b) },
+                    OP_HANDLER => OperationKind::Handler {
+                        effect: def(a, b),
+                        handler: def(c, d),
                     },
                     _ => OperationKind::IndirectCall,
                 };
-                let k = u(r[6]);
+                let k = u(k);
                 operations.push(EmittedOperation {
                     kind,
-                    token: u(r[5]),
-                    origins: out[at + 8..at + 8 + k]
+                    token: u(token),
+                    origins: out[at + OPERATION_WORDS..at + OPERATION_WORDS + k]
                         .iter()
                         .map(|&o| origins[u(o)])
                         .collect(),
                 });
-                at += 8 + k;
+                at += OPERATION_WORDS + k;
             }
         }
     }
@@ -626,6 +793,31 @@ fn resolve_with(
     })
 }
 
+// `fg_requirements`: the operation kinds it takes and the edge tags of its
+// graph table (`op_kind` and `ek` in authority.ves).
+const AUTH_OP_USE: u64 = 0;
+const AUTH_OP_HANDLER: u64 = 1;
+const EDGE_CALL: u64 = 0;
+const EDGE_HANDLER: u64 = 1;
+const EDGE_UNRESOLVED: u64 = 2;
+// Its result: a code, then on success a count of (authority, path) records
+// from `REQ_RECORDS`, or the faulting definition, the unresolved edge's
+// note and the path to it (an unresolved edge, code 4, takes the last
+// arm). A path is a count of (package, item) steps.
+const REQ_CODE: usize = 0;
+const REQ_OK: u64 = 0;
+const REQ_UNKNOWN_CALLEE: u64 = 1;
+const REQ_MISSING_NODE: u64 = 2;
+const REQ_MISSING_HANDLER_RULE: u64 = 3;
+const REQ_COUNT: usize = 1;
+const REQ_RECORDS: usize = 2;
+const FAULT_PACKAGE: usize = 1;
+const FAULT_ITEM: usize = 2;
+const FAULT_PATH: usize = 3;
+const UNRESOLVED_NOTE: usize = 3;
+const UNRESOLVED_PATH: usize = 4;
+const PATH_STEP_WORDS: usize = 2;
+
 pub(crate) fn graph_requirements(
     graph: &crate::authority::AuthorityGraph,
     op: &OperationKind,
@@ -634,9 +826,15 @@ pub(crate) fn graph_requirements(
     use std::collections::BTreeMap;
 
     let (op_kind, op_a, op_b, op_c, op_d) = match *op {
-        OperationKind::Use { def } => (0, u64::from(def.package.0), u64::from(def.item), 0, 0),
+        OperationKind::Use { def } => (
+            AUTH_OP_USE,
+            u64::from(def.package.0),
+            u64::from(def.item),
+            0,
+            0,
+        ),
         OperationKind::Handler { effect, handler } => (
-            1,
+            AUTH_OP_HANDLER,
             u64::from(effect.package.0),
             u64::from(effect.item),
             u64::from(handler.package.0),
@@ -674,12 +872,12 @@ pub(crate) fn graph_requirements(
         for e in &node.edges {
             match e {
                 GraphEdge::Call(c) => {
-                    words.push(0);
+                    words.push(EDGE_CALL);
                     words.push(u64::from(c.package.0));
                     words.push(u64::from(c.item));
                 }
                 GraphEdge::Handler { effect, handler } => {
-                    words.push(1);
+                    words.push(EDGE_HANDLER);
                     words.push(u64::from(effect.package.0));
                     words.push(u64::from(effect.item));
                     words.push(u64::from(handler.package.0));
@@ -688,7 +886,7 @@ pub(crate) fn graph_requirements(
                 GraphEdge::Unresolved { note } => {
                     let nid = notes.len() as u64;
                     notes.push(note.clone());
-                    words.push(2);
+                    words.push(EDGE_UNRESOLVED);
                     words.push(nid);
                 }
             }
@@ -710,14 +908,14 @@ pub(crate) fn graph_requirements(
         let mut p = Vec::with_capacity(len);
         for _ in 0..len {
             p.push(def(out[*at], out[*at + 1]));
-            *at += 2;
+            *at += PATH_STEP_WORDS;
         }
         p
     };
-    match out[0] {
-        0 => {
-            let n = u(out[1]);
-            let mut at = 2;
+    match out[REQ_CODE] {
+        REQ_OK => {
+            let n = u(out[REQ_COUNT]);
+            let mut at = REQ_RECORDS;
             let mut reqs = Requirements::new();
             for _ in 0..n {
                 let aid = u(out[at]);
@@ -727,27 +925,27 @@ pub(crate) fn graph_requirements(
             }
             Ok(reqs)
         }
-        1 => Err(GraphFault::UnknownCallee),
-        2 => {
-            let d = def(out[1], out[2]);
-            let mut at = 3;
+        REQ_UNKNOWN_CALLEE => Err(GraphFault::UnknownCallee),
+        REQ_MISSING_NODE => {
+            let d = def(out[FAULT_PACKAGE], out[FAULT_ITEM]);
+            let mut at = FAULT_PATH;
             Err(GraphFault::MissingNode {
                 def: d,
                 path: read_path(&mut at),
             })
         }
-        3 => {
-            let eff = def(out[1], out[2]);
-            let mut at = 3;
+        REQ_MISSING_HANDLER_RULE => {
+            let eff = def(out[FAULT_PACKAGE], out[FAULT_ITEM]);
+            let mut at = FAULT_PATH;
             Err(GraphFault::MissingHandlerRule {
                 effect: eff,
                 path: read_path(&mut at),
             })
         }
         _ => {
-            let d = def(out[1], out[2]);
-            let nid = u(out[3]);
-            let mut at = 4;
+            let d = def(out[FAULT_PACKAGE], out[FAULT_ITEM]);
+            let nid = u(out[UNRESOLVED_NOTE]);
+            let mut at = UNRESOLVED_PATH;
             Err(GraphFault::Unresolved {
                 at: d,
                 note: notes[nid].clone(),

@@ -16,6 +16,11 @@ const MAP_FLAGS: libc::c_int = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::M
 #[cfg(target_os = "macos")]
 const MAP_FLAGS: libc::c_int = libc::MAP_PRIVATE | libc::MAP_ANON;
 
+/// Page size assumed if `sysconf` cannot report one (the smallest host page).
+const FALLBACK_PAGE_SIZE: usize = 4096;
+/// Smallest usable stack, in pages.
+const MIN_STACK_PAGES: usize = 4;
+
 pub struct FiberStack {
     mapping: *mut u8,
     mapping_len: usize,
@@ -28,7 +33,11 @@ pub struct FiberStack {
 fn page_size() -> usize {
     // SAFETY: sysconf has no preconditions.
     let n = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
-    if n <= 0 { 4096 } else { n as usize }
+    if n <= 0 {
+        FALLBACK_PAGE_SIZE
+    } else {
+        n as usize
+    }
 }
 
 fn usable_len(size: usize, page: usize) -> io::Result<usize> {
@@ -36,7 +45,7 @@ fn usable_len(size: usize, page: usize) -> io::Result<usize> {
         .checked_add(page - 1)
         .ok_or_else(|| io::Error::other("stack size overflow"))?
         & !(page - 1);
-    if usable < 4 * page {
+    if usable < MIN_STACK_PAGES * page {
         return Err(io::Error::other("fiber stack must be at least four pages"));
     }
     Ok(usable)

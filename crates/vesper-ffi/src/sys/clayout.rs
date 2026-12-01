@@ -16,6 +16,14 @@ use super::*;
 pub const C_LAYOUT_SCHEMA: &str = "vesper-c-layout/1";
 /// Largest accepted probe output.
 pub const MAX_PROBE_OUTPUT: usize = 64 * 1024;
+/// Keys of the probe output lines after the schema line.
+const PROBE_SIZE: &str = "size";
+const PROBE_ALIGN: &str = "align";
+const PROBE_FIELD: &str = "field";
+/// `Malformed` line number for the output as a whole.
+const WHOLE_OUTPUT: usize = 0;
+/// Line number of the schema line, the first line of the output.
+const SCHEMA_LINE: usize = 1;
 
 /// One way the C compiler's layout differs from the wire layout.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -96,7 +104,7 @@ impl WireStructDescriptor {
         let mut fields = vec![];
         paths(self.layout(), "", 0, &mut fields);
         let mut src = format!(
-            "#include <stddef.h>\n#include <stdio.h>\n#include \"{include}\"\nint main(void) {{\n    printf(\"{C_LAYOUT_SCHEMA}\\n\");\n    printf(\"size %zu\\n\", sizeof({c_type}));\n    printf(\"align %zu\\n\", (size_t)_Alignof({c_type}));\n"
+            "#include <stddef.h>\n#include <stdio.h>\n#include \"{include}\"\nint main(void) {{\n    printf(\"{C_LAYOUT_SCHEMA}\\n\");\n    printf(\"{PROBE_SIZE} %zu\\n\", sizeof({c_type}));\n    printf(\"{PROBE_ALIGN} %zu\\n\", (size_t)_Alignof({c_type}));\n"
         );
         for (path, _, _) in &fields {
             if !path.split('.').all(c_ident) {
@@ -107,7 +115,7 @@ impl WireStructDescriptor {
                 ));
             }
             src.push_str(&format!(
-                "    printf(\"field {path} %zu %zu\\n\", offsetof({c_type}, {path}), sizeof((({c_type} *)0)->{path}));\n"
+                "    printf(\"{PROBE_FIELD} {path} %zu %zu\\n\", offsetof({c_type}, {path}), sizeof((({c_type} *)0)->{path}));\n"
             ));
         }
         src.push_str("    return 0;\n}\n");
@@ -118,11 +126,11 @@ impl WireStructDescriptor {
     pub fn check_c_layout(&self, output: &str) -> Result<(), Vec<CLayoutMismatch>> {
         use CLayoutMismatch::*;
         if output.len() > MAX_PROBE_OUTPUT {
-            return Err(vec![Malformed { line: 0 }]);
+            return Err(vec![Malformed { line: WHOLE_OUTPUT }]);
         }
         let mut lines = output.lines().enumerate();
         if lines.next().map(|(_, l)| l) != Some(C_LAYOUT_SCHEMA) {
-            return Err(vec![Malformed { line: 1 }]);
+            return Err(vec![Malformed { line: SCHEMA_LINE }]);
         }
         let mut size = None;
         let mut align = None;
@@ -131,13 +139,13 @@ impl WireStructDescriptor {
             let words: Vec<&str> = line.split(' ').collect();
             let num = |w: &str| w.parse::<usize>().ok();
             match words.as_slice() {
-                ["size", v] if size.is_none() => {
+                [PROBE_SIZE, v] if size.is_none() => {
                     size = Some(num(v).ok_or(vec![Malformed { line: n + 1 }])?)
                 }
-                ["align", v] if align.is_none() => {
+                [PROBE_ALIGN, v] if align.is_none() => {
                     align = Some(num(v).ok_or(vec![Malformed { line: n + 1 }])?)
                 }
-                ["field", name, off, sz] if !c_fields.iter().any(|f| f.0 == *name) => {
+                [PROBE_FIELD, name, off, sz] if !c_fields.iter().any(|f| f.0 == *name) => {
                     match (num(off), num(sz)) {
                         (Some(o), Some(s)) => c_fields.push(((*name).to_owned(), o, s)),
                         _ => return Err(vec![Malformed { line: n + 1 }]),
@@ -148,7 +156,7 @@ impl WireStructDescriptor {
             }
         }
         let (Some(c_size), Some(c_align)) = (size, align) else {
-            return Err(vec![Malformed { line: 0 }]);
+            return Err(vec![Malformed { line: WHOLE_OUTPUT }]);
         };
         let layout = self.layout();
         let mut problems = vec![];

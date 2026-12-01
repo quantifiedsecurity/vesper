@@ -28,7 +28,7 @@
 //! switch never touches it, so a Darwin context keeps whatever the kernel
 //! maintains there). The trampolines carry no CFI: unwinding across a switch is not
 //! supported, and panics abort at the `extern "C"` boundaries.
-use crate::abi::FiberContext;
+use crate::abi::{FiberContext, STACK_ALIGN};
 
 unsafe extern "C" {
     /// See module docs. `save_sp` must be writable; `load_sp` must be a stack
@@ -178,6 +178,10 @@ std::arch::global_asm!(
 /// Size of the saved switch frame in bytes (ABI v2).
 #[cfg(target_arch = "x86_64")]
 pub const SWITCH_FRAME_BYTES: usize = 64;
+/// Zeroed bytes above a new fiber's first return address, which end an
+/// unwinder's walk at the stack top.
+#[cfg(target_arch = "x86_64")]
+const START_TERMINATOR_BYTES: usize = 16;
 /// Size of the saved switch frame in bytes (ABI v2).
 #[cfg(target_arch = "aarch64")]
 pub const SWITCH_FRAME_BYTES: usize = 192;
@@ -197,18 +201,20 @@ pub unsafe fn initial_stack(
     ctx: *mut FiberContext,
     main: unsafe extern "C" fn(*mut FiberContext, u64) -> !,
 ) -> u64 {
-    debug_assert_eq!(top % 16, 0);
+    debug_assert_eq!(top % STACK_ALIGN, 0);
     let start = vesper_fiber_start as *const () as u64;
     let main = main as *const () as u64;
     let ctx = ctx as u64;
     #[cfg(target_arch = "x86_64")]
     {
+        use crate::abi::WORD_BYTES;
         // [sp]: fpenv r15 r14 r13 r12 rbx rbp ret ; after `ret`,
         // rsp = sp + 64, which must be 16-byte aligned for the `call` in
         // vesper_fiber_start.
-        let sp = top - 80;
+        let sp = top - (SWITCH_FRAME_BYTES + START_TERMINATOR_BYTES) as u64;
         let env = crate::fpenv::FpEnv::DEFAULT;
-        let fp_word = u64::from(env.mxcsr) | (u64::from(env.x87_control) << 32);
+        // The x87 control word sits above the 32-bit MXCSR in the first word.
+        let fp_word = u64::from(env.mxcsr) | (u64::from(env.x87_control) << u32::BITS);
         let words = [fp_word, 0, 0, 0, ctx, main, 0, start];
         let p = sp as *mut u64;
         for (i, w) in words.iter().enumerate() {
@@ -216,11 +222,12 @@ pub unsafe fn initial_stack(
             unsafe { p.add(i).write(*w) };
         }
         // Zero the 16 bytes above the return address (terminates unwinders).
-        unsafe {
-            p.add(8).write(0);
-            p.add(9).write(0);
+        let above = SWITCH_FRAME_BYTES / WORD_BYTES;
+        for i in 0..START_TERMINATOR_BYTES / WORD_BYTES {
+            // SAFETY: inside the caller-provided stack.
+            unsafe { p.add(above + i).write(0) };
         }
-        debug_assert_eq!((sp + 64) % 16, 0);
+        debug_assert_eq!((sp + SWITCH_FRAME_BYTES as u64) % STACK_ALIGN, 0);
         sp
     }
     #[cfg(target_arch = "aarch64")]

@@ -73,13 +73,16 @@ impl Pairing {
     }
 }
 
+/// The six fields of a [`SubresourceRange`], in declaration order.
+type RangeKey = [u32; 6];
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Key {
     Buffer(usize),
-    Texture(usize, [u32; 6]),
+    Texture(usize, RangeKey),
 }
 
-fn range_key(r: SubresourceRange) -> [u32; 6] {
+fn range_key(r: SubresourceRange) -> RangeKey {
     [
         r.first_mip,
         r.mip_count,

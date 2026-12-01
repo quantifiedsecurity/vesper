@@ -16,6 +16,17 @@ pub mod sys;
 
 use std::{collections::BTreeMap, fmt};
 
+/// Bits in one byte of a wire buffer.
+pub(crate) const BITS_PER_BYTE: usize = u8::BITS as usize;
+/// Bits of the `u64` carrier that wire integers and raw foreign values travel in.
+pub(crate) const CARRIER_BITS: u32 = u64::BITS;
+/// The integer widths a wire field may declare.
+const WIRE_INTEGER_BITS: [u16; 4] = [8, 16, 32, 64];
+/// Deepest chain of nested wire structs `Registry::compile` follows.
+const MAX_LAYOUT_DEPTH: usize = 128;
+/// Fields `Registry::compile` visits, counting every nested expansion.
+const LAYOUT_FIELD_BUDGET: usize = 65_536;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Endian {
     Native,
@@ -288,7 +299,8 @@ impl Registry {
         })
     }
     pub fn compile(&self, root: &str) -> Result<WireLayout, LayoutError> {
-        self.visit(root, &mut Vec::new(), &mut 65_536)
+        let mut budget = LAYOUT_FIELD_BUDGET;
+        self.visit(root, &mut Vec::new(), &mut budget)
     }
     fn visit(
         &self,
@@ -306,7 +318,7 @@ impl Registry {
             cycle.push(name.into());
             return Err(error(None, LayoutErrorKind::RecursiveStruct(cycle)));
         }
-        if visiting.len() >= 128 {
+        if visiting.len() >= MAX_LAYOUT_DEPTH {
             return Err(error(None, LayoutErrorKind::DepthLimit));
         }
         let declaration = self
@@ -331,13 +343,13 @@ impl Registry {
             }
             let (field_size, field_align, kind) = match &field.ty {
                 WireType::Integer(integer) => {
-                    if !matches!(integer.bits, 8 | 16 | 32 | 64) {
+                    if !WIRE_INTEGER_BITS.contains(&integer.bits) {
                         return Err(error(
                             Some(&field.name),
                             LayoutErrorKind::InvalidIntegerWidth(integer.bits),
                         ));
                     }
-                    let width = integer.bits as usize / 8;
+                    let width = integer.bits as usize / BITS_PER_BYTE;
                     (
                         width,
                         if integer.endian == Endian::Native {
@@ -537,7 +549,7 @@ impl<'l, 'b> WireView<'l, 'b> {
                 i
             } else {
                 bytes.len() - i - 1
-            } * 8;
+            } * BITS_PER_BYTE;
             value |= u64::from(*byte) << shift;
         }
         Ok((integer, value))
@@ -555,7 +567,7 @@ impl<'l, 'b> WireView<'l, 'b> {
         if !integer.signed {
             return Err(ViewError::SignednessMismatch);
         }
-        let shift = 64 - integer.bits;
+        let shift = CARRIER_BITS - u32::from(integer.bits);
         Ok(((value << shift) as i64) >> shift)
     }
 }
@@ -597,13 +609,13 @@ impl<'l> WireViewMut<'l, '_> {
         Ok(view)
     }
     fn write_integer(&mut self, offset: usize, integer: Integer, value: u64) {
-        let size = integer.bits as usize / 8;
+        let size = integer.bits as usize / BITS_PER_BYTE;
         for i in 0..size {
             let shift = if integer.endian.little() {
                 i
             } else {
                 size - i - 1
-            } * 8;
+            } * BITS_PER_BYTE;
             self.bytes[offset + i] = (value >> shift) as u8;
         }
     }
@@ -615,7 +627,7 @@ impl<'l> WireViewMut<'l, '_> {
         if integer.signed {
             return Err(ViewError::SignednessMismatch);
         }
-        if integer.bits < 64 && value >= 1u64 << integer.bits {
+        if u32::from(integer.bits) < CARRIER_BITS && value >= 1u64 << integer.bits {
             return Err(ViewError::OutOfRange);
         }
         self.write_integer(offset, integer, value);
@@ -629,7 +641,7 @@ impl<'l> WireViewMut<'l, '_> {
         if !integer.signed {
             return Err(ViewError::SignednessMismatch);
         }
-        let shift = 64 - integer.bits;
+        let shift = CARRIER_BITS - u32::from(integer.bits);
         if (value << shift) >> shift != value {
             return Err(ViewError::OutOfRange);
         }

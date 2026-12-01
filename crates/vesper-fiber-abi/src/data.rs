@@ -6,6 +6,7 @@
 //! [`crate::abi::ResumeSignal::data_base`]; code must reload it. Under that
 //! invariant the frame may be copied to any 8-aligned allocation while the
 //! fiber is parked.
+use crate::abi::WORD_BYTES;
 use vesper_pulse::frames::{Address, FrameError, FrameStack};
 
 /// Poison written into a retired allocation after relocation. Generated code
@@ -22,7 +23,7 @@ pub struct DataFrame {
 
 impl DataFrame {
     pub fn new(bytes: usize) -> Self {
-        let words = bytes.div_ceil(8).max(1);
+        let words = bytes.div_ceil(WORD_BYTES).max(1);
         Self {
             words: vec![0; words].into_boxed_slice(),
             retired: vec![],
@@ -33,7 +34,7 @@ impl DataFrame {
         self.words.as_ptr() as u64
     }
     pub fn len(&self) -> usize {
-        self.words.len() * 8
+        self.words.len() * WORD_BYTES
     }
     pub fn is_empty(&self) -> bool {
         false
@@ -79,7 +80,7 @@ impl DataFrame {
             frames.relocate()?;
             let image = frames.read(at, self.len())?;
             let fresh: Box<[u64]> = image
-                .as_chunks::<8>()
+                .as_chunks::<WORD_BYTES>()
                 .0
                 .iter()
                 .map(|c| u64::from_le_bytes(*c))

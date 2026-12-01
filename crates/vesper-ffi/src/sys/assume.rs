@@ -492,8 +492,8 @@ impl FunctionDescriptor {
                         name,
                         *address,
                         *length,
-                        u64::from(element.bits()) / 8,
-                        usize::from(element.bits()) / 8,
+                        element.bytes() as u64,
+                        element.bytes(),
                         *access == Access::Inout,
                         true,
                     );
@@ -510,8 +510,8 @@ impl FunctionDescriptor {
                         name,
                         *address,
                         *length,
-                        u64::from(elem.bits()) / 8,
-                        usize::from(elem.bits()) / 8,
+                        elem.bytes() as u64,
+                        elem.bytes(),
                         *access != HandleAccess::In,
                         false,
                     );

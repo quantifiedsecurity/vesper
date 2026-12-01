@@ -26,7 +26,7 @@
 //!   continuation simply leaks its stack, code share and evidence share.
 use crate::abi::{
     ABI_VERSION, CONTEXT_MAGIC, EvidenceId, FLAG_FP_ENV_SAVED, FLAG_STACK_PINNED, FiberContext,
-    FiberState, ParkRequest, ResumeKind, ResumeSignal, exit,
+    FiberState, ParkRequest, ResumeKind, ResumeSignal, WORD_BYTES, exit,
 };
 use crate::data::DataFrame;
 use crate::evidence::EvidenceVector;
@@ -628,7 +628,8 @@ impl Exit {
         self.status == exit::COMPLETE
     }
     pub fn word(&self, index: usize) -> u64 {
-        u64::from_le_bytes(self.data[index * 8..index * 8 + 8].try_into().unwrap())
+        let start = index * WORD_BYTES;
+        u64::from_le_bytes(self.data[start..start + WORD_BYTES].try_into().unwrap())
     }
 }
 
@@ -787,13 +788,14 @@ impl Parked {
         let top = self.fiber.stack.top() as u64;
         let mut found = vec![];
         let mut at = sp;
-        while at + 8 <= top {
+        let word = WORD_BYTES as u64;
+        while at + word <= top {
             // SAFETY: [saved_sp, top) is initialized, mapped, and not running.
             let value = unsafe { (at as *const u64).read() };
             if self.fiber.stack.contains(value) {
                 found.push((at, value));
             }
-            at += 8;
+            at += word;
         }
         found
     }

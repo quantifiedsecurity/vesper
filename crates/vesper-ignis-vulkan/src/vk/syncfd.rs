@@ -102,6 +102,9 @@ impl std::fmt::Debug for SyncFdExporter {
 
 /// Bridge threads re-check for cancellation this often.
 const BRIDGE_SLICE_NS: u64 = 20_000_000;
+/// How long a failed export waits for its submission before abandoning its
+/// objects (1 s).
+const RECLAIM_TIMEOUT_NS: u64 = 1_000_000_000;
 
 impl SyncFdExporter {
     /// Whether the native `SYNC_FD` path is available on this device.
@@ -337,7 +340,7 @@ impl Reclaim {
     /// completes within a second, and otherwise abandons them (a counted
     /// leak). Returns whether they were released.
     fn reclaim_soon(&self, inner: &Inner) -> bool {
-        match self.try_finish(inner, 1_000_000_000) {
+        match self.try_finish(inner, RECLAIM_TIMEOUT_NS) {
             Ok(true) => true,
             _ => {
                 count_leak();

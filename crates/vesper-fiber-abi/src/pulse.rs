@@ -39,7 +39,7 @@
 //! [`NativeRuntime`] the task's live owner is retained, not dropped, and can
 //! be recovered with [`NativeRuntime::take_retained`].
 use crate::abi::exit;
-use crate::abi::{OP_READ, OP_YIELD};
+use crate::abi::{OP_READ, OP_YIELD, WORD_BYTES};
 use crate::fiber::{Exit, Fiber, Outcome, Parked, Resumption};
 use std::cell::RefCell;
 use std::collections::BTreeSet;
@@ -247,9 +247,14 @@ impl NativeTask {
     }
 }
 
+/// Offset of the result word in a completion payload, after the status byte.
+const COMPLETION_RESULT_OFFSET: usize = 1;
+/// Bytes before the data frame image in a completion payload.
+const COMPLETION_HEADER_BYTES: usize = COMPLETION_RESULT_OFFSET + WORD_BYTES;
+
 /// Completion payload: `[status, result (8 bytes LE), data frame image...]`.
 pub fn encode_exit(e: &Exit) -> Vec<u8> {
-    let mut out = Vec::with_capacity(9 + e.data.len());
+    let mut out = Vec::with_capacity(COMPLETION_HEADER_BYTES + e.data.len());
     out.push(e.status as u8);
     out.extend_from_slice(&e.result.to_le_bytes());
     out.extend_from_slice(&e.data);
@@ -266,17 +271,22 @@ pub struct Completed {
 
 impl Completed {
     pub fn decode(bytes: &[u8]) -> Option<Self> {
-        if bytes.len() < 9 {
+        if bytes.len() < COMPLETION_HEADER_BYTES {
             return None;
         }
         Some(Self {
             status: u64::from(bytes[0]),
-            result: u64::from_le_bytes(bytes[1..9].try_into().ok()?),
-            data: bytes[9..].to_vec(),
+            result: u64::from_le_bytes(
+                bytes[COMPLETION_RESULT_OFFSET..COMPLETION_HEADER_BYTES]
+                    .try_into()
+                    .ok()?,
+            ),
+            data: bytes[COMPLETION_HEADER_BYTES..].to_vec(),
         })
     }
     pub fn word(&self, index: usize) -> u64 {
-        u64::from_le_bytes(self.data[index * 8..index * 8 + 8].try_into().unwrap())
+        let start = index * WORD_BYTES;
+        u64::from_le_bytes(self.data[start..start + WORD_BYTES].try_into().unwrap())
     }
 }
 

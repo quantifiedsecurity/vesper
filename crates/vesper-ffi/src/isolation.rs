@@ -365,6 +365,20 @@ mod hw {
     /// Message tag preceding a fault record (never a progress value the
     /// shadow harness sends, which are case numbers below 2^63).
     const FAULT_TAG: u64 = u64::MAX;
+    /// Words in a fault record: the tag, the signal, the `si_code` and the address.
+    const FAULT_RECORD_WORDS: usize = 4;
+    /// Positions of the signal, the `si_code` and the address in a fault record.
+    const FAULT_SIGNAL: usize = 1;
+    const FAULT_CODE: usize = 2;
+    const FAULT_ADDRESS: usize = 3;
+    /// Bytes of one report message, a little-endian `u64`.
+    const MESSAGE_BYTES: usize = size_of::<u64>();
+    /// Page size assumed when `sysconf` cannot report one.
+    const FALLBACK_PAGE_BYTES: usize = 4096;
+    /// Bytes the parent reads from the report pipe at a time.
+    const READ_CHUNK_BYTES: usize = 4096;
+    /// First descriptor after stdin, stdout and stderr.
+    const FIRST_NON_STDIO_FD: i32 = 3;
 
     fn errno() -> i32 {
         std::io::Error::last_os_error().raw_os_error().unwrap_or(0)
@@ -374,27 +388,43 @@ mod hw {
     mod arch {
         use super::*;
         pub const MECHANISM: Mechanism = Mechanism::IntelPku;
+        /// CPUID leaf reporting the highest basic leaf in EAX.
+        const CPUID_MAX_LEAF: u32 = 0;
+        /// CPUID structured extended feature flags leaf, and its subleaf.
+        const CPUID_EXTENDED_FEATURES: u32 = 7;
+        const CPUID_EXTENDED_FEATURES_SUBLEAF: u32 = 0;
+        /// ECX bits of that leaf: PKU, and OSPKE.
+        const CPUID_ECX_PKU: u32 = 1 << 3;
+        const CPUID_ECX_OSPKE: u32 = 1 << 4;
+        /// PKRU bits per key, and each key's access-disable and write-disable bits.
+        const PKRU_BITS_PER_KEY: u64 = 2;
+        const PKRU_ACCESS_DISABLE: u64 = 0b01;
+        const PKRU_WRITE_DISABLE: u64 = 0b10;
         /// CPUID.(EAX=7,ECX=0):ECX bit 3 is PKU, bit 4 is OSPKE (the OS set
         /// CR4.PKE, so RDPKRU/WRPKRU do not fault with #UD).
         pub fn feature() -> Result<(), Unavailable> {
             #[allow(unused_unsafe)]
             // SAFETY: CPUID is available on every x86_64 CPU and has no side effects.
             let (max, ecx) = unsafe {
-                let max = std::arch::x86_64::__cpuid(0).eax;
-                let ecx = if max >= 7 {
-                    std::arch::x86_64::__cpuid_count(7, 0).ecx
+                let max = std::arch::x86_64::__cpuid(CPUID_MAX_LEAF).eax;
+                let ecx = if max >= CPUID_EXTENDED_FEATURES {
+                    std::arch::x86_64::__cpuid_count(
+                        CPUID_EXTENDED_FEATURES,
+                        CPUID_EXTENDED_FEATURES_SUBLEAF,
+                    )
+                    .ecx
                 } else {
                     0
                 };
                 (max, ecx)
             };
-            if max < 7 || ecx & (1 << 3) == 0 {
+            if max < CPUID_EXTENDED_FEATURES || ecx & CPUID_ECX_PKU == 0 {
                 return Err(Unavailable {
                     reason: UnavailableReason::CpuLacksFeature,
                     detail: "CPUID reports no PKU (memory protection keys)".into(),
                 });
             }
-            if ecx & (1 << 4) == 0 {
+            if ecx & CPUID_ECX_OSPKE == 0 {
                 return Err(Unavailable {
                     reason: UnavailableReason::KernelLacksSupport,
                     detail: "CPU has PKU but the kernel has not enabled it (OSPKE clear)".into(),
@@ -433,17 +463,18 @@ mod hw {
         }
         /// PKRU: bit 2k is access-disable, bit 2k+1 write-disable.
         pub fn revoked(saved: u64, key: i32, revoke: Revoke) -> u64 {
-            let shift = 2 * key as u64;
+            let shift = PKRU_BITS_PER_KEY * key as u64;
             saved
                 | match revoke {
-                    Revoke::Write => 0b10 << shift,
-                    Revoke::Access => 0b11 << shift,
+                    Revoke::Write => PKRU_WRITE_DISABLE << shift,
+                    Revoke::Access => (PKRU_ACCESS_DISABLE | PKRU_WRITE_DISABLE) << shift,
                 }
         }
         pub fn rights(value: u64, key: i32) -> Rights {
-            let bits = (value >> (2 * key as u64)) & 0b11;
+            let bits = (value >> (PKRU_BITS_PER_KEY * key as u64))
+                & (PKRU_ACCESS_DISABLE | PKRU_WRITE_DISABLE);
             Rights {
-                read: bits & 0b01 == 0,
+                read: bits & PKRU_ACCESS_DISABLE == 0,
                 write: bits == 0,
             }
         }
@@ -551,7 +582,7 @@ mod hw {
         let page = usize::try_from(page)
             .ok()
             .filter(|p| *p > 0)
-            .unwrap_or(4096);
+            .unwrap_or(FALLBACK_PAGE_BYTES);
         let mapped = len.div_ceil(page) * page;
         // SAFETY: a fresh private anonymous mapping; it aliases nothing.
         let base = unsafe {
@@ -634,7 +665,9 @@ mod hw {
         let fd = FAULT_FD.load(Ordering::Relaxed);
         // SAFETY: the kernel passes a valid siginfo for SA_SIGINFO handlers.
         let (code, address) = unsafe { ((*info).si_code, (*info).si_addr() as u64) };
-        for v in [FAULT_TAG, signal as u64, code as u32 as u64, address] {
+        let record: [u64; FAULT_RECORD_WORDS] =
+            [FAULT_TAG, signal as u64, code as u32 as u64, address];
+        for v in record {
             send(fd, v);
         }
         // SAFETY: terminates the child immediately without unwinding.
@@ -678,7 +711,7 @@ mod hw {
         unsafe { libc::close(write_fd) };
         let deadline = std::time::Instant::now() + timeout;
         let mut bytes = vec![];
-        let mut buf = [0u8; 4096];
+        let mut buf = [0u8; READ_CHUNK_BYTES];
         let mut timed_out = false;
         loop {
             let left = deadline.saturating_duration_since(std::time::Instant::now());
@@ -729,18 +762,22 @@ mod hw {
             }
         }
         let mut messages: Vec<u64> = bytes
-            .as_chunks::<8>()
+            .as_chunks::<MESSAGE_BYTES>()
             .0
             .iter()
             .map(|c| u64::from_le_bytes(*c))
             .collect();
         let fault = messages
             .len()
-            .checked_sub(4)
+            .checked_sub(FAULT_RECORD_WORDS)
             .filter(|i| messages[*i] == FAULT_TAG)
             .map(|i| {
                 let record = messages.split_off(i);
-                (record[1] as i32, record[2] as u32 as i32, record[3])
+                (
+                    record[FAULT_SIGNAL] as i32,
+                    record[FAULT_CODE] as u32 as i32,
+                    record[FAULT_ADDRESS],
+                )
             });
         let exit = if timed_out {
             ChildExit::TimedOut
@@ -771,8 +808,13 @@ mod hw {
         // calls. close_range errors (old kernels) are harmless.
         unsafe {
             libc::close(read_fd);
-            if write_fd > 3 {
-                libc::syscall(libc::SYS_close_range, 3u32, (write_fd - 1) as u32, 0u32);
+            if write_fd > FIRST_NON_STDIO_FD {
+                libc::syscall(
+                    libc::SYS_close_range,
+                    FIRST_NON_STDIO_FD as u32,
+                    (write_fd - 1) as u32,
+                    0u32,
+                );
             }
             libc::syscall(libc::SYS_close_range, (write_fd + 1) as u32, u32::MAX, 0u32);
             FAULT_FD.store(write_fd, Ordering::Relaxed);

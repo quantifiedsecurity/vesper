@@ -26,6 +26,13 @@ pub const OP_READ: u32 = 3;
 /// `b"VFIB"` little endian. A context with another magic is not a fiber.
 pub const CONTEXT_MAGIC: u32 = u32::from_le_bytes(*b"VFIB");
 
+/// Bytes in one machine word: a stack slot, a data-frame word or a pointer
+/// stored as `u64` (ABI v1/v2 are 64-bit only).
+pub(crate) const WORD_BYTES: usize = size_of::<u64>();
+/// Stack-pointer alignment every supported target ABI requires at a call.
+#[cfg(vesper_direct_fibers)]
+pub(crate) const STACK_ALIGN: u64 = 16;
+
 /// Nonzero, never reused handler-installation identity (`EvidenceId`).
 /// Zero is reserved for "no evidence".
 pub type EvidenceId = u64;
@@ -84,14 +91,15 @@ pub enum FiberState {
 
 impl FiberState {
     pub fn from_raw(raw: u32) -> Option<Self> {
-        Some(match raw {
-            0 => Self::Created,
-            1 => Self::Running,
-            2 => Self::Parked,
-            3 => Self::Exited,
-            4 => Self::Poisoned,
-            _ => return None,
-        })
+        [
+            Self::Created,
+            Self::Running,
+            Self::Parked,
+            Self::Exited,
+            Self::Poisoned,
+        ]
+        .into_iter()
+        .find(|state| *state as u32 == raw)
     }
 }
 
@@ -293,4 +301,4 @@ const _: () = assert!(size_of::<ResumeSignal>() == 32);
 const _: () = assert!(size_of::<EvidenceSlot>() == offsets::SLOT_SIZE as usize);
 const _: () = assert!(size_of::<EvidenceVectorHeader>() == 16);
 // ABI v1/v2 are defined for 64-bit targets only; pointers are stored as u64.
-const _: () = assert!(size_of::<usize>() == 8);
+const _: () = assert!(size_of::<usize>() == WORD_BYTES);

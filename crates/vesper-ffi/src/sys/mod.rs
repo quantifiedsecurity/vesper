@@ -21,6 +21,21 @@ pub use foreign::{
 use std::{collections::BTreeSet, fmt, ops::Range, sync::Arc};
 
 pub const SCHEMA: &str = "vesper.vsys/1";
+/// Prefix naming the digest algorithm of an artifact digest or a descriptor identity.
+const BLAKE3_DIGEST_PREFIX: &str = "blake3:";
+/// Bytes of the little-endian `u32` length that prefixes each canonical field.
+const CANONICAL_LENGTH_BYTES: usize = size_of::<u32>();
+/// Canonical tags of a nullable and a non-null pointer or slice.
+const CANONICAL_OPTION: &str = "option";
+const CANONICAL_NONNULL: &str = "nonnull";
+/// Canonical tags of a scalar and a `wire struct` pointee or element.
+const CANONICAL_SCALAR: &str = "scalar";
+const CANONICAL_WIRE_STRUCT: &str = "wire-struct";
+/// Target triples a `.vsys` library may declare, as `Target::triple` spells them.
+const TRIPLE_LINUX_X86_64: &str = "x86_64-unknown-linux-gnu";
+const TRIPLE_LINUX_AARCH64: &str = "aarch64-unknown-linux-gnu";
+const TRIPLE_DARWIN_AARCH64: &str = "aarch64-apple-darwin";
+const TRIPLE_WINDOWS_X86_64: &str = "x86_64-pc-windows-msvc";
 
 /// Work/allocation limits. Limits may be lowered, never raised above defaults.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -122,10 +137,10 @@ pub enum Target {
 impl Target {
     pub fn triple(self) -> &'static str {
         match self {
-            Self::LinuxX86_64 => "x86_64-unknown-linux-gnu",
-            Self::LinuxAarch64 => "aarch64-unknown-linux-gnu",
-            Self::DarwinAarch64 => "aarch64-apple-darwin",
-            Self::WindowsX86_64 => "x86_64-pc-windows-msvc",
+            Self::LinuxX86_64 => TRIPLE_LINUX_X86_64,
+            Self::LinuxAarch64 => TRIPLE_LINUX_AARCH64,
+            Self::DarwinAarch64 => TRIPLE_DARWIN_AARCH64,
+            Self::WindowsX86_64 => TRIPLE_WINDOWS_X86_64,
         }
     }
     pub fn convention(self) -> CallingConvention {
@@ -194,7 +209,7 @@ pub enum LinkMode {
 pub struct LinkDescriptor {
     mode: LinkMode,
     name: String,
-    artifact_blake3: [u8; 32],
+    artifact_blake3: [u8; blake3::OUT_LEN],
     header: Option<String>,
     pkg_config: Option<String>,
 }
@@ -206,7 +221,7 @@ impl LinkDescriptor {
         &self.name
     }
     /// Expected artifact content hash, not a proof of origin or actual linkage.
-    pub fn artifact_blake3(&self) -> &[u8; 32] {
+    pub fn artifact_blake3(&self) -> &[u8; blake3::OUT_LEN] {
         &self.artifact_blake3
     }
     pub fn header(&self) -> Option<&str> {
@@ -231,8 +246,8 @@ impl LinkDescriptor {
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ArtifactMismatch {
-    pub expected: [u8; 32],
-    pub actual: [u8; 32],
+    pub expected: [u8; blake3::OUT_LEN],
+    pub actual: [u8; blake3::OUT_LEN],
 }
 impl fmt::Display for ArtifactMismatch {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -283,6 +298,10 @@ impl Scalar {
             Self::U32 | Self::I32 => 32,
             Self::U64 | Self::I64 | Self::Usize => 64,
         }
+    }
+    /// Bytes of the carrier: its size, and its alignment as a pointee.
+    pub(crate) fn bytes(self) -> usize {
+        usize::from(self.bits()) / crate::BITS_PER_BYTE
     }
     pub fn signed(self) -> bool {
         matches!(self, Self::I8 | Self::I16 | Self::I32 | Self::I64)
@@ -467,6 +486,14 @@ pub enum Access {
     In,
     Inout,
 }
+impl Access {
+    fn keyword(self) -> &'static str {
+        match self {
+            Self::In => "in",
+            Self::Inout => "inout",
+        }
+    }
+}
 /// Direction of a single-element `nocapture` pointer parameter.
 ///
 /// `In` is a shared (const) pointee the callee only reads. `Out` is a unique
@@ -529,14 +556,14 @@ impl Pointee {
     /// Exact byte size of the pointee.
     pub fn size(&self) -> usize {
         match self {
-            Self::Scalar(s) => usize::from(s.bits() / 8),
+            Self::Scalar(s) => s.bytes(),
             Self::Struct(w) => w.layout().size(),
         }
     }
     /// Required address alignment of the pointee.
     pub fn alignment(&self) -> usize {
         match self {
-            Self::Scalar(s) => usize::from(s.bits() / 8),
+            Self::Scalar(s) => s.bytes(),
             Self::Struct(w) => w.layout().alignment(),
         }
     }
@@ -845,15 +872,15 @@ fn carrier(t: &ValueType) -> Option<AbiType> {
     })
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct DescriptorId([u8; 32]);
+pub struct DescriptorId([u8; blake3::OUT_LEN]);
 impl DescriptorId {
-    pub fn digest(&self) -> &[u8; 32] {
+    pub fn digest(&self) -> &[u8; blake3::OUT_LEN] {
         &self.0
     }
 }
 impl fmt::Display for DescriptorId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{SCHEMA}:blake3:")?;
+        write!(f, "{SCHEMA}:{BLAKE3_DIGEST_PREFIX}")?;
         for b in self.0 {
             write!(f, "{b:02x}")?;
         }
@@ -943,7 +970,7 @@ fn canonicalize(library: &LibraryDescriptor, limit: usize) -> Result<Vec<u8>, Er
             if self
                 .bytes
                 .len()
-                .checked_add(4)
+                .checked_add(CANONICAL_LENGTH_BYTES)
                 .and_then(|n| n.checked_add(bytes.len()))
                 .is_none_or(|n| n > self.limit)
             {
@@ -988,10 +1015,7 @@ fn canonicalize(library: &LibraryDescriptor, limit: usize) -> Result<Vec<u8>, Er
                         access,
                         nullable,
                     } => {
-                        let access = match access {
-                            Access::In => "in",
-                            Access::Inout => "inout",
-                        };
+                        let access = access.keyword();
                         match (element, nullable) {
                             // The original form keeps its exact canonical bytes.
                             (Pointee::Scalar(s), false) => {
@@ -1002,14 +1026,18 @@ fn canonicalize(library: &LibraryDescriptor, limit: usize) -> Result<Vec<u8>, Er
                             _ => {
                                 e.text("nocapture-slice/2")?;
                                 e.text(access)?;
-                                e.text(if *nullable { "option" } else { "nonnull" })?;
+                                e.text(if *nullable {
+                                    CANONICAL_OPTION
+                                } else {
+                                    CANONICAL_NONNULL
+                                })?;
                                 match element {
                                     Pointee::Scalar(s) => {
-                                        e.text("scalar")?;
+                                        e.text(CANONICAL_SCALAR)?;
                                         e.text(s.name())?;
                                     }
                                     Pointee::Struct(w) => {
-                                        e.text("wire-struct")?;
+                                        e.text(CANONICAL_WIRE_STRUCT)?;
                                         e.text(w.name())?;
                                     }
                                 }
@@ -1023,14 +1051,18 @@ fn canonicalize(library: &LibraryDescriptor, limit: usize) -> Result<Vec<u8>, Er
                     } => {
                         e.text("nocapture-pointer")?;
                         e.text(access.keyword())?;
-                        e.text(if *nullable { "option" } else { "nonnull" })?;
+                        e.text(if *nullable {
+                            CANONICAL_OPTION
+                        } else {
+                            CANONICAL_NONNULL
+                        })?;
                         match pointee {
                             Pointee::Scalar(s) => {
-                                e.text("scalar")?;
+                                e.text(CANONICAL_SCALAR)?;
                                 e.text(s.name())?;
                             }
                             Pointee::Struct(w) => {
-                                e.text("wire-struct")?;
+                                e.text(CANONICAL_WIRE_STRUCT)?;
                                 e.text(w.name())?;
                             }
                         }
@@ -1050,10 +1082,7 @@ fn canonicalize(library: &LibraryDescriptor, limit: usize) -> Result<Vec<u8>, Er
                     }
                     ParameterType::Pinned { element, access } => {
                         e.text("pinned-buffer")?;
-                        e.text(match access {
-                            Access::In => "in",
-                            Access::Inout => "inout",
-                        })?;
+                        e.text(access.keyword())?;
                         e.text(element.name())?;
                     }
                 }
@@ -1082,7 +1111,7 @@ fn canonicalize(library: &LibraryDescriptor, limit: usize) -> Result<Vec<u8>, Er
             match t {
                 ValueType::Unit => self.text("unit"),
                 ValueType::Scalar(s) => {
-                    self.text("scalar")?;
+                    self.text(CANONICAL_SCALAR)?;
                     self.text(s.name())
                 }
                 ValueType::Float(f) => {

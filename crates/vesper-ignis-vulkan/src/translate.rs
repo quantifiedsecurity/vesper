@@ -251,7 +251,7 @@ pub fn subresource_range(
     if range.first_plane >= total || range.plane_count == 0 {
         return Err(err);
     }
-    let last = if range.plane_count == u32::MAX {
+    let last = if range.plane_count == SubresourceRange::ALL.plane_count {
         total
     } else {
         range

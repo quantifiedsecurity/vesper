@@ -16,6 +16,30 @@ pub struct Image {
 /// Largest accepted golden dimension.
 pub const MAX_DIMENSION: u32 = 4096;
 
+/// Bytes per pixel: one 8-bit channel each of red, green, blue and alpha
+/// (the PAM `DEPTH`).
+pub(crate) const PIXEL_BYTES: usize = 4;
+/// Channel indices within an RGBA pixel.
+const RED: usize = 0;
+const BLUE: usize = 2;
+/// The PAM `MAXVAL` of 8-bit channels.
+const MAXVAL: u32 = 255;
+
+/// PAM magic line.
+const MAGIC: &str = "P7";
+/// PAM header keys.
+const WIDTH_KEY: &str = "WIDTH";
+const HEIGHT_KEY: &str = "HEIGHT";
+const DEPTH_KEY: &str = "DEPTH";
+const MAXVAL_KEY: &str = "MAXVAL";
+const TUPLTYPE_KEY: &str = "TUPLTYPE";
+/// The only PAM `TUPLTYPE` supported.
+const TUPLE_TYPE: &str = "RGB_ALPHA";
+/// The line that ends a PAM header.
+const END_HEADER: &str = "ENDHDR\n";
+/// How far into a file [`END_HEADER`] is searched for.
+const MAX_HEADER_BYTES: usize = 1024;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum GoldenError {
     /// Not a PAM file this module writes (the string says what is wrong).
@@ -40,7 +64,7 @@ impl Image {
         if width == 0 || height == 0 || width > MAX_DIMENSION || height > MAX_DIMENSION {
             return Err(GoldenError::Size);
         }
-        if rgba.len() as u64 != u64::from(width) * u64::from(height) * 4 {
+        if rgba.len() as u64 != u64::from(width) * u64::from(height) * PIXEL_BYTES as u64 {
             return Err(GoldenError::Size);
         }
         Ok(Image {
@@ -52,23 +76,24 @@ impl Image {
 
     /// Converts BGRA bytes (a `B8G8R8A8` swapchain or X11 image) to RGBA.
     pub fn from_bgra(width: u32, height: u32, mut bgra: Vec<u8>) -> Result<Self, GoldenError> {
-        for px in bgra.as_chunks_mut::<4>().0 {
-            px.swap(0, 2);
+        for px in bgra.as_chunks_mut::<PIXEL_BYTES>().0 {
+            px.swap(RED, BLUE);
         }
         Self::new(width, height, bgra)
     }
 
-    pub fn pixel(&self, x: u32, y: u32) -> Option<[u8; 4]> {
+    pub fn pixel(&self, x: u32, y: u32) -> Option<[u8; PIXEL_BYTES]> {
         if x >= self.width || y >= self.height {
             return None;
         }
-        let i = ((y * self.width + x) * 4) as usize;
-        self.rgba.get(i..i + 4)?.try_into().ok()
+        let i = ((y * self.width + x) * PIXEL_BYTES as u32) as usize;
+        self.rgba.get(i..i + PIXEL_BYTES)?.try_into().ok()
     }
 
     pub fn to_pam(&self) -> Vec<u8> {
         let mut out = format!(
-            "P7\nWIDTH {}\nHEIGHT {}\nDEPTH 4\nMAXVAL 255\nTUPLTYPE RGB_ALPHA\nENDHDR\n",
+            "{MAGIC}\n{WIDTH_KEY} {}\n{HEIGHT_KEY} {}\n{DEPTH_KEY} {PIXEL_BYTES}\n\
+             {MAXVAL_KEY} {MAXVAL}\n{TUPLTYPE_KEY} {TUPLE_TYPE}\n{END_HEADER}",
             self.width, self.height
         )
         .into_bytes();
@@ -77,16 +102,16 @@ impl Image {
     }
 
     pub fn from_pam(bytes: &[u8]) -> Result<Self, GoldenError> {
-        const END: &[u8] = b"ENDHDR\n";
+        const END: &[u8] = END_HEADER.as_bytes();
         let header_len = bytes
             .windows(END.len())
-            .take(1024)
+            .take(MAX_HEADER_BYTES)
             .position(|w| w == END)
             .ok_or(GoldenError::Malformed("no ENDHDR in the first 1 KiB"))?;
         let header = std::str::from_utf8(&bytes[..header_len])
             .map_err(|_| GoldenError::Malformed("header is not UTF-8"))?;
         let mut lines = header.lines();
-        if lines.next() != Some("P7") {
+        if lines.next() != Some(MAGIC) {
             return Err(GoldenError::Malformed("missing P7 magic"));
         }
         let (mut w, mut h, mut depth, mut maxval, mut tuple) = (None, None, None, None, None);
@@ -101,15 +126,16 @@ impl Image {
                     .map_err(|_| GoldenError::Malformed("non-numeric header value"))
             };
             match key {
-                "WIDTH" => w = Some(number()?),
-                "HEIGHT" => h = Some(number()?),
-                "DEPTH" => depth = Some(number()?),
-                "MAXVAL" => maxval = Some(number()?),
-                "TUPLTYPE" => tuple = Some(value),
+                WIDTH_KEY => w = Some(number()?),
+                HEIGHT_KEY => h = Some(number()?),
+                DEPTH_KEY => depth = Some(number()?),
+                MAXVAL_KEY => maxval = Some(number()?),
+                TUPLTYPE_KEY => tuple = Some(value),
                 _ => return Err(GoldenError::Malformed("unknown header key")),
             }
         }
-        if depth != Some(4) || maxval != Some(255) || tuple != Some("RGB_ALPHA") {
+        if depth != Some(PIXEL_BYTES as u32) || maxval != Some(MAXVAL) || tuple != Some(TUPLE_TYPE)
+        {
             return Err(GoldenError::Malformed("only 8-bit RGB_ALPHA is supported"));
         }
         let (Some(w), Some(h)) = (w, h) else {
@@ -142,10 +168,10 @@ pub fn diff(actual: &Image, expected: &Image, tolerance: u8) -> Option<Diff> {
     };
     for (a, e) in actual
         .rgba
-        .as_chunks::<4>()
+        .as_chunks::<PIXEL_BYTES>()
         .0
         .iter()
-        .zip(expected.rgba.as_chunks::<4>().0)
+        .zip(expected.rgba.as_chunks::<PIXEL_BYTES>().0)
     {
         let delta = a
             .iter()

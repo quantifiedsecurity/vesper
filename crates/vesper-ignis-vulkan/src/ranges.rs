@@ -14,7 +14,11 @@
 //! barrier stays whole.
 
 use vesper_ignis::lifecycle::QueueCommand;
-use vesper_ignis::{Barrier, BufferHandle, PassId};
+use vesper_ignis::{Barrier, BufferHandle, ByteRange, PassId};
+
+/// `Bytes::size` of a range that runs to the end of the buffer (the graph's
+/// `ByteRange` convention).
+pub(crate) const TO_END: u64 = ByteRange::WHOLE.size;
 
 /// A byte range `offset..offset + size`; `size == u64::MAX` is the rest of
 /// the buffer.
@@ -27,13 +31,13 @@ pub struct Bytes {
 impl Bytes {
     pub const WHOLE: Bytes = Bytes {
         offset: 0,
-        size: u64::MAX,
+        size: TO_END,
     };
     pub fn is_whole(self) -> bool {
-        self.offset == 0 && self.size == u64::MAX
+        self.offset == 0 && self.size == TO_END
     }
     fn end(self) -> Option<u64> {
-        (self.size != u64::MAX).then(|| self.offset.saturating_add(self.size))
+        (self.size != TO_END).then(|| self.offset.saturating_add(self.size))
     }
 }
 

@@ -31,6 +31,19 @@ pub(crate) fn count_leak() {
 
 const VALIDATION_LAYER: &CStr = c"VK_LAYER_KHRONOS_validation";
 
+/// Most queues created in one queue family.
+const MAX_QUEUES_PER_FAMILY: u32 = 4;
+/// Largest buffer `create_buffer` accepts (1 GiB).
+const MAX_BUFFER_BYTES: u64 = 1 << 30;
+/// Cap on texture width and height, below the device's own limit.
+const MAX_TEXTURE_EXTENT: u32 = 16_384;
+/// Most array layers of one texture.
+const MAX_ARRAY_LAYERS: u32 = 64;
+/// Stencil compare and write masks: every bit of the 8-bit stencil plane.
+const STENCIL_MASK_ALL: u32 = 0xff;
+/// Most split-barrier events one command allocator holds.
+const MAX_SPLIT_EVENTS: usize = 4096;
+
 /// Whether to load `VK_LAYER_KHRONOS_validation` (with synchronization
 /// validation enabled).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -441,7 +454,7 @@ impl Device {
                 .find(|(_, f)| f.queue_flags.contains(want) && !f.queue_flags.intersects(avoid))
                 .map(|(i, f)| Family {
                     index: i as u32,
-                    count: f.queue_count.clamp(1, 4),
+                    count: f.queue_count.clamp(1, MAX_QUEUES_PER_FAMILY),
                     flags: f.queue_flags,
                 })
         };
@@ -462,7 +475,7 @@ impl Device {
                 sharing.push(f);
             }
         }
-        let priorities = [1.0f32; 4];
+        let priorities = [1.0f32; MAX_QUEUES_PER_FAMILY as usize];
         let queue_infos: Vec<_> = sharing
             .iter()
             .map(|index| {
@@ -659,7 +672,7 @@ impl Device {
     /// storage buffer and copy source/destination. Contents start zeroed.
     pub fn create_buffer(&self, size: u64) -> Result<GpuBuffer, VulkanError> {
         self.inner.ensure_live("vkCreateBuffer")?;
-        if size == 0 || size > (1 << 30) {
+        if size == 0 || size > MAX_BUFFER_BYTES {
             return Err(VulkanError::InvalidDesc("buffer size must be in 1..=1 GiB"));
         }
         let d = &self.inner.device;
@@ -784,15 +797,19 @@ impl Device {
     /// [`VulkanError::UnsupportedFormat`].
     pub fn create_texture(&self, desc: TextureInfo) -> Result<GpuTexture, VulkanError> {
         self.inner.ensure_live("vkCreateImage")?;
-        let max = self.inner.limits.max_image_dimension2_d.min(16_384);
+        let max = self
+            .inner
+            .limits
+            .max_image_dimension2_d
+            .min(MAX_TEXTURE_EXTENT);
         if desc.width == 0 || desc.height == 0 || desc.width > max || desc.height > max {
             return Err(VulkanError::InvalidDesc("texture extent"));
         }
-        let max_mips = 32 - desc.width.max(desc.height).leading_zeros();
+        let max_mips = u32::BITS - desc.width.max(desc.height).leading_zeros();
         if desc.mip_levels == 0 || desc.mip_levels > max_mips {
             return Err(VulkanError::InvalidDesc("mip levels"));
         }
-        if desc.array_layers == 0 || desc.array_layers > 64 {
+        if desc.array_layers == 0 || desc.array_layers > MAX_ARRAY_LAYERS {
             return Err(VulkanError::InvalidDesc("array layers"));
         }
         let usage = self.format_usage(desc.format);
@@ -1016,8 +1033,8 @@ impl Device {
                 .pass_op(s.pass)
                 .depth_fail_op(vk::StencilOp::KEEP)
                 .compare_op(s.compare)
-                .compare_mask(0xff)
-                .write_mask(0xff)
+                .compare_mask(STENCIL_MASK_ALL)
+                .write_mask(STENCIL_MASK_ALL)
         });
         let depth_stencil = vk::PipelineDepthStencilStateCreateInfo::default()
             .depth_test_enable(desc.depth_test.is_some())
@@ -1638,7 +1655,7 @@ impl CommandAllocator {
     /// lifecycle runtime returns allocators after retirement), so no
     /// pending command uses them.
     pub(crate) fn events(&self, n: usize) -> Result<Vec<vk::Event>, VulkanError> {
-        if n > 4096 {
+        if n > MAX_SPLIT_EVENTS {
             return Err(VulkanError::Limit("split barrier events"));
         }
         let mut events = self.events.borrow_mut();

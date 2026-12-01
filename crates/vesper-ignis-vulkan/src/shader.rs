@@ -99,6 +99,8 @@ pub struct CompiledShader {
 pub const MAX_WGSL_BYTES: usize = 1 << 20;
 /// Upper bound on the binding index this backend reflects.
 pub const MAX_BINDINGS: u32 = 16;
+/// SPIR-V version emitted, as (major, minor).
+const SPIRV_VERSION: (u8, u8) = (1, 3);
 
 /// Parses, validates and compiles one entry point of `source` to SPIR-V 1.3.
 pub fn compile_wgsl(
@@ -128,7 +130,7 @@ pub fn compile_wgsl(
     }
     let bindings = reflect(&module)?;
     let options = spv::Options {
-        lang_version: (1, 3),
+        lang_version: SPIRV_VERSION,
         ..spv::Options::default()
     };
     let pipeline = spv::PipelineOptions {

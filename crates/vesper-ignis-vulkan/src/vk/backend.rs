@@ -5,7 +5,7 @@ use super::device::{
     descriptor_type,
 };
 use crate::error::VulkanError;
-use crate::ranges::{Bytes, barrier_range};
+use crate::ranges::{Bytes, TO_END, barrier_range};
 use crate::schedule::{Segment, schedule};
 use crate::shader::BindingKind;
 use crate::split::{self, Role};
@@ -19,6 +19,20 @@ use vesper_ignis::lifecycle::{
     Submission, TimelineId,
 };
 use vesper_ignis::{Barrier, BufferHandle, PassId, QueueKind, TextureHandle};
+
+/// Bytes of the color texels `CopyTextureToBuffer` copies.
+const COLOR_TEXEL_BYTES: u32 = 4;
+/// Alignment, in bytes, of `vkCmdFillBuffer` offsets and sizes and of the
+/// image-to-buffer copy offsets this backend accepts.
+const BUFFER_WORD_BYTES: u64 = 4;
+/// Most timelines one backend drives.
+const MAX_TIMELINES: usize = 64;
+/// Largest vertex count of one draw.
+const MAX_DRAW_VERTICES: u32 = 1 << 24;
+/// Largest instance count of one draw.
+const MAX_DRAW_INSTANCES: u32 = 1 << 16;
+/// Most command buffers one stream records in a submission.
+const MAX_STREAM_COMMAND_BUFFERS: usize = 4096;
 
 /// Index of a pipeline in [`FrameResources`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -143,8 +157,10 @@ impl PassWork {
                 })
                 .collect(),
             PassWork::CopyTextureToBuffer { src, dst } => {
-                let bytes = r.texture(*src).map_or(u64::MAX, |t| {
-                    u64::from(t.info().width) * u64::from(t.info().height) * 4
+                let bytes = r.texture(*src).map_or(TO_END, |t| {
+                    u64::from(t.info().width)
+                        * u64::from(t.info().height)
+                        * u64::from(COLOR_TEXEL_BYTES)
                 });
                 vec![(*dst, at(0, bytes))]
             }
@@ -172,7 +188,7 @@ impl PassWork {
                 let bytes = r
                     .texture(*src)
                     .and_then(|t| plane_copy_bytes(t, *plane, *mip))
-                    .unwrap_or(u64::MAX);
+                    .unwrap_or(TO_END);
                 vec![(*dst, at(*offset, bytes))]
             }
         }
@@ -381,7 +397,7 @@ impl VulkanBackend {
     /// are spread over that family's queues; on devices with fewer queues
     /// (lavapipe has one) several timelines share a `VkQueue`.
     pub fn new(device: &Device, queues: &[QueueKind]) -> Result<Self, VulkanError> {
-        if queues.is_empty() || queues.len() > 64 {
+        if queues.is_empty() || queues.len() > MAX_TIMELINES {
             return Err(VulkanError::Limit("timelines"));
         }
         device.inner.ensure_live("vkCreateSemaphore")?;
@@ -1252,7 +1268,9 @@ impl VulkanBackend {
                     .filter(|e| *e <= buf.size() && size > 0)
                     .ok_or(VulkanError::OutOfBounds("buffer range"))?;
                 let _ = end;
-                if !offset.is_multiple_of(align) || (whole_words && !size.is_multiple_of(4)) {
+                if !offset.is_multiple_of(align)
+                    || (whole_words && !size.is_multiple_of(BUFFER_WORD_BYTES))
+                {
                     return Err(VulkanError::OutOfBounds("buffer range alignment"));
                 }
                 Ok(buf)
@@ -1401,13 +1419,17 @@ impl VulkanBackend {
             PassWork::CopyTextureToBuffer { src, dst } => {
                 let (i, layout) = layouts.require(r, *src, 0, &COPY_READ)?;
                 let tex = &r.textures[i].1;
-                if tex.format().copy_texel_bytes(0) != Some(4) || !tex.format().is_color() {
+                if tex.format().copy_texel_bytes(0) != Some(COLOR_TEXEL_BYTES)
+                    || !tex.format().is_color()
+                {
                     return Err(VulkanError::InvalidDesc(
                         "CopyTextureToBuffer copies 4-byte color texels; use CopyPlaneToBuffer",
                     ));
                 }
                 let buf = find_buffer(r, *dst)?;
-                let bytes = u64::from(tex.info().width) * u64::from(tex.info().height) * 4;
+                let bytes = u64::from(tex.info().width)
+                    * u64::from(tex.info().height)
+                    * u64::from(COLOR_TEXEL_BYTES);
                 if bytes > buf.size() {
                     return Err(VulkanError::OutOfBounds("readback buffer too small"));
                 }
@@ -1448,7 +1470,7 @@ impl VulkanBackend {
                     .ok_or(VulkanError::RangeOutOfBounds((*src).into()))?;
                 let bytes = plane_copy_bytes(tex, *plane, *mip)
                     .ok_or(VulkanError::RangeOutOfBounds((*src).into()))?;
-                let buf = buffer_span(*dst, *offset, bytes, 4, false)?;
+                let buf = buffer_span(*dst, *offset, bytes, BUFFER_WORD_BYTES, false)?;
                 Cmd::CopyImageToBuffer {
                     image: tex.image,
                     layout,
@@ -1471,7 +1493,7 @@ impl VulkanBackend {
                 size,
                 value,
             } => Cmd::Fill {
-                buffer: buffer_span(*dst, *offset, *size, 4, true)?.buffer,
+                buffer: buffer_span(*dst, *offset, *size, BUFFER_WORD_BYTES, true)?.buffer,
                 offset: *offset,
                 size: *size,
                 value: *value,
@@ -1528,7 +1550,7 @@ impl VulkanBackend {
         let PipelineKind::Graphics(desc) = &p.kind else {
             return Err(VulkanError::BadPipeline { pass });
         };
-        if vertices > (1 << 24) || instances == 0 || instances > (1 << 16) {
+        if vertices > MAX_DRAW_VERTICES || instances == 0 || instances > MAX_DRAW_INSTANCES {
             return Err(VulkanError::OutOfBounds("vertex or instance count"));
         }
         let mut extent = None;
@@ -2007,7 +2029,7 @@ impl VulkanBackend {
             // Reuse the pool's reset command buffers; allocate only the rest.
             let mut cached = alloc.buffers.borrow_mut();
             if cached.len() < list.len() {
-                if list.len() > 4096 {
+                if list.len() > MAX_STREAM_COMMAND_BUFFERS {
                     return Err((0, VulkanError::Limit("command buffers per stream")));
                 }
                 let info = vk::CommandBufferAllocateInfo::default()

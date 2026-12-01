@@ -54,6 +54,17 @@ impl FpEnv {
         x87_control: 0x027F,
     };
     const MXCSR_STATUS: u32 = 0x3F;
+    /// Lowest bit of the MXCSR rounding-control (RC) field.
+    const MXCSR_RC_SHIFT: u32 = 13;
+    /// Lowest bit of the x87 control word's rounding-control (RC) field.
+    const X87_RC_SHIFT: u32 = 10;
+    /// The two-bit RC field, before shifting into place.
+    const RC_MASK: u32 = 0b11;
+    /// RC field encodings, shared by MXCSR and the x87 control word.
+    const RC_NEAREST: u32 = 0;
+    const RC_DOWN: u32 = 1;
+    const RC_UP: u32 = 2;
+    const RC_TOWARD_ZERO: u32 = 3;
     /// The callee-saved part only (status flags cleared).
     pub fn control(self) -> Self {
         Self {
@@ -62,24 +73,26 @@ impl FpEnv {
         }
     }
     pub fn rounding(self) -> Rounding {
-        match (self.mxcsr >> 13) & 3 {
-            0 => Rounding::Nearest,
-            1 => Rounding::Down,
-            2 => Rounding::Up,
+        match (self.mxcsr >> Self::MXCSR_RC_SHIFT) & Self::RC_MASK {
+            Self::RC_NEAREST => Rounding::Nearest,
+            Self::RC_DOWN => Rounding::Down,
+            Self::RC_UP => Rounding::Up,
             _ => Rounding::TowardZero,
         }
     }
     /// The same environment with SSE and x87 rounding set to `r`.
     pub fn with_rounding(self, r: Rounding) -> Self {
         let bits = match r {
-            Rounding::Nearest => 0,
-            Rounding::Down => 1,
-            Rounding::Up => 2,
-            Rounding::TowardZero => 3,
+            Rounding::Nearest => Self::RC_NEAREST,
+            Rounding::Down => Self::RC_DOWN,
+            Rounding::Up => Self::RC_UP,
+            Rounding::TowardZero => Self::RC_TOWARD_ZERO,
         };
         Self {
-            mxcsr: (self.mxcsr & !(3 << 13)) | (bits << 13),
-            x87_control: (self.x87_control & !(3 << 10)) | ((bits as u16) << 10),
+            mxcsr: (self.mxcsr & !(Self::RC_MASK << Self::MXCSR_RC_SHIFT))
+                | (bits << Self::MXCSR_RC_SHIFT),
+            x87_control: (self.x87_control & !((Self::RC_MASK as u16) << Self::X87_RC_SHIFT))
+                | ((bits as u16) << Self::X87_RC_SHIFT),
         }
     }
 }
@@ -196,8 +209,24 @@ pub fn exception_flags() -> u32 {
             );
         }
         // MXCSR: IE ZE OE UE PE in bits 0,2,3,4,5 and DE in bit 1.
+        const IE: u32 = 0;
+        const DE: u32 = 1;
+        const ZE: u32 = 2;
+        const OE: u32 = 3;
+        const UE: u32 = 4;
+        const PE: u32 = 5;
+        // The portable flags without a public name.
+        const FLAG_INVALID: u32 = 1;
+        const FLAG_OVERFLOW: u32 = 1 << 2;
+        const FLAG_UNDERFLOW: u32 = 1 << 3;
+        const FLAG_DENORMAL: u32 = 1 << 5;
         let bit = |b: u32| (mxcsr >> b) & 1;
-        bit(0) | (bit(2) << 1) | (bit(3) << 2) | (bit(4) << 3) | (bit(5) << 4) | (bit(1) << 5)
+        (bit(IE) * FLAG_INVALID)
+            | (bit(ZE) * FLAG_DIVIDE_BY_ZERO)
+            | (bit(OE) * FLAG_OVERFLOW)
+            | (bit(UE) * FLAG_UNDERFLOW)
+            | (bit(PE) * FLAG_INEXACT)
+            | (bit(DE) * FLAG_DENORMAL)
     }
     #[cfg(target_arch = "aarch64")]
     {
@@ -222,7 +251,7 @@ pub fn clear_exception_flags() {
                 m = in(reg) &mut mxcsr,
                 options(nostack, preserves_flags),
             );
-            mxcsr &= !0x3F;
+            mxcsr &= !FpEnv::MXCSR_STATUS;
             std::arch::asm!(
                 "ldmxcsr [{m}]",
                 m = in(reg) &mxcsr,

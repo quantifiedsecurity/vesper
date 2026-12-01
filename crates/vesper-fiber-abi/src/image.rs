@@ -35,7 +35,7 @@
 //! only those can be restored safely; the seal is a binding and integrity
 //! check against foreign or edited bytes, not a cryptographic MAC against an
 //! adversary inside the process.
-use crate::abi::{ABI_VERSION, EvidenceId, ParkRequest};
+use crate::abi::{ABI_VERSION, EvidenceId, ParkRequest, STACK_ALIGN, WORD_BYTES};
 use crate::evidence::EvidenceVector;
 use crate::switch::SWITCH_FRAME_BYTES;
 use std::any::Any;
@@ -43,6 +43,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::hash_map::RandomState;
 use std::fmt;
 use std::hash::{BuildHasher, Hasher};
+use std::ops::Range;
 use std::rc::{Rc, Weak};
 
 /// The stack bytes of a parked fiber: `bytes` is the memory in
@@ -68,7 +69,7 @@ impl StackImage {
     /// The 64-bit little-endian word at absolute address `address`.
     pub fn word_at(&self, address: u64) -> Option<u64> {
         let offset = address.checked_sub(self.saved_sp)? as usize;
-        let bytes = self.bytes.get(offset..offset.checked_add(8)?)?;
+        let bytes = self.bytes.get(offset..offset.checked_add(WORD_BYTES)?)?;
         Some(u64::from_le_bytes(bytes.try_into().ok()?))
     }
     /// Decode the saved switch frame at the bottom of the image.
@@ -98,7 +99,59 @@ impl FrameAbi {
             Self::WindowsX64 => 3,
         }
     }
+    /// Size of this layout's switch frame.
+    const fn frame_bytes(self) -> usize {
+        match self {
+            Self::SysVX86_64 => SYSV_FRAME_BYTES,
+            Self::Aarch64 => AARCH64_FRAME_BYTES,
+            Self::WindowsX64 => WINDOWS_FRAME_BYTES,
+        }
+    }
 }
+
+const _: () = assert!(FrameAbi::HOST.frame_bytes() == SWITCH_FRAME_BYTES);
+
+// ABI v2 switch-frame layouts: sizes, and byte offsets from the saved stack
+// pointer (see `switch.rs` and `switch_windows.rs`).
+
+/// x86 frames (System V and Windows) start with MXCSR, then the x87 control
+/// word.
+const X86_MXCSR: Range<usize> = 0..4;
+const X86_X87_CW: Range<usize> = 4..6;
+
+/// System V x86_64 switch frame size.
+const SYSV_FRAME_BYTES: usize = 64;
+/// System V x86_64: r15 r14 r13 r12 rbx rbp, one word each.
+const SYSV_GENERAL: usize = 8;
+const SYSV_RBP: usize = 48;
+const SYSV_RETURN_ADDRESS: usize = 56;
+
+/// AArch64 switch frame size.
+const AARCH64_FRAME_BYTES: usize = 192;
+/// AArch64: x19..x30 from the frame start, one word each.
+const AARCH64_GENERAL: usize = 0;
+const AARCH64_X29: usize = 80;
+const AARCH64_X30: usize = 88;
+/// AArch64: the low 64 bits of d8..d15, one word each.
+const AARCH64_VECTOR: usize = 96;
+const AARCH64_FPCR: usize = 160;
+const AARCH64_FPSR: usize = 168;
+
+/// Windows x64 switch frame size.
+const WINDOWS_FRAME_BYTES: usize = 288;
+/// Windows x64: the TEB stack fields switched with the context.
+const WINDOWS_GUARANTEED_STACK_BYTES: usize = 8;
+const WINDOWS_DEALLOCATION_STACK: usize = 16;
+const WINDOWS_STACK_LIMIT: usize = 24;
+const WINDOWS_STACK_BASE: usize = 32;
+/// Windows x64: xmm6..xmm15, all 128 bits each.
+const WINDOWS_VECTOR: usize = 48;
+/// Windows x64: r15 r14 r13 r12 rsi rdi rbx rbp, one word each.
+const WINDOWS_GENERAL: usize = 216;
+const WINDOWS_RBP: usize = 272;
+const WINDOWS_RETURN_ADDRESS: usize = 280;
+/// Bytes of one saved xmm register.
+const XMM_BYTES: usize = size_of::<u128>();
 
 const fn host_abi() -> FrameAbi {
     #[cfg(all(target_arch = "x86_64", not(windows)))]
@@ -139,10 +192,10 @@ pub struct RegisterFrame {
 }
 
 fn le64(b: &[u8], at: usize) -> u64 {
-    u64::from_le_bytes(b[at..at + 8].try_into().unwrap())
+    u64::from_le_bytes(b[at..at + WORD_BYTES].try_into().unwrap())
 }
 fn le128(b: &[u8], at: usize) -> u128 {
-    u128::from_le_bytes(b[at..at + 16].try_into().unwrap())
+    u128::from_le_bytes(b[at..at + XMM_BYTES].try_into().unwrap())
 }
 
 impl RegisterFrame {
@@ -153,23 +206,18 @@ impl RegisterFrame {
 
     /// Decode a switch frame of any supported layout.
     pub fn parse_as(abi: FrameAbi, b: &[u8]) -> Option<Self> {
-        let need = match abi {
-            FrameAbi::SysVX86_64 => 64,
-            FrameAbi::Aarch64 => 192,
-            FrameAbi::WindowsX64 => 288,
-        };
-        if b.len() != need {
+        if b.len() != abi.frame_bytes() {
             return None;
         }
         let x86_env = |b: &[u8]| {
             vec![
                 (
                     "mxcsr",
-                    u64::from(u32::from_le_bytes(b[0..4].try_into().unwrap())),
+                    u64::from(u32::from_le_bytes(b[X86_MXCSR].try_into().unwrap())),
                 ),
                 (
                     "x87_cw",
-                    u64::from(u16::from_le_bytes(b[4..6].try_into().unwrap())),
+                    u64::from(u16::from_le_bytes(b[X86_X87_CW].try_into().unwrap())),
                 ),
             ]
         };
@@ -179,12 +227,12 @@ impl RegisterFrame {
                 let general: Vec<_> = names
                     .iter()
                     .enumerate()
-                    .map(|(i, n)| (*n, le64(b, 8 + 8 * i)))
+                    .map(|(i, n)| (*n, le64(b, SYSV_GENERAL + WORD_BYTES * i)))
                     .collect();
                 Self {
                     abi,
-                    frame_pointer: le64(b, 48),
-                    return_address: le64(b, 56),
+                    frame_pointer: le64(b, SYSV_RBP),
+                    return_address: le64(b, SYSV_RETURN_ADDRESS),
                     general,
                     vector: vec![],
                     fp_env: x86_env(b),
@@ -202,17 +250,20 @@ impl RegisterFrame {
                     general: NAMES
                         .iter()
                         .enumerate()
-                        .map(|(i, n)| (*n, le64(b, 8 * i)))
+                        .map(|(i, n)| (*n, le64(b, AARCH64_GENERAL + WORD_BYTES * i)))
                         .collect(),
                     vector: D
                         .iter()
                         .enumerate()
-                        .map(|(i, n)| (*n, u128::from(le64(b, 96 + 8 * i))))
+                        .map(|(i, n)| (*n, u128::from(le64(b, AARCH64_VECTOR + WORD_BYTES * i))))
                         .collect(),
-                    fp_env: vec![("fpcr", le64(b, 160)), ("fpsr", le64(b, 168))],
+                    fp_env: vec![
+                        ("fpcr", le64(b, AARCH64_FPCR)),
+                        ("fpsr", le64(b, AARCH64_FPSR)),
+                    ],
                     teb: vec![],
-                    frame_pointer: le64(b, 80),
-                    return_address: le64(b, 88),
+                    frame_pointer: le64(b, AARCH64_X29),
+                    return_address: le64(b, AARCH64_X30),
                 }
             }
             FrameAbi::WindowsX64 => {
@@ -226,22 +277,25 @@ impl RegisterFrame {
                     general: G
                         .iter()
                         .enumerate()
-                        .map(|(i, n)| (*n, le64(b, 216 + 8 * i)))
+                        .map(|(i, n)| (*n, le64(b, WINDOWS_GENERAL + WORD_BYTES * i)))
                         .collect(),
                     vector: X
                         .iter()
                         .enumerate()
-                        .map(|(i, n)| (*n, le128(b, 48 + 16 * i)))
+                        .map(|(i, n)| (*n, le128(b, WINDOWS_VECTOR + XMM_BYTES * i)))
                         .collect(),
                     fp_env: x86_env(b),
                     teb: vec![
-                        ("guaranteed_stack_bytes", le64(b, 8)),
-                        ("deallocation_stack", le64(b, 16)),
-                        ("stack_limit", le64(b, 24)),
-                        ("stack_base", le64(b, 32)),
+                        (
+                            "guaranteed_stack_bytes",
+                            le64(b, WINDOWS_GUARANTEED_STACK_BYTES),
+                        ),
+                        ("deallocation_stack", le64(b, WINDOWS_DEALLOCATION_STACK)),
+                        ("stack_limit", le64(b, WINDOWS_STACK_LIMIT)),
+                        ("stack_base", le64(b, WINDOWS_STACK_BASE)),
                     ],
-                    frame_pointer: le64(b, 272),
-                    return_address: le64(b, 280),
+                    frame_pointer: le64(b, WINDOWS_RBP),
+                    return_address: le64(b, WINDOWS_RETURN_ADDRESS),
                 }
             }
         })
@@ -382,6 +436,11 @@ fn seal(body: &[u8]) -> u64 {
         h.finish()
     })
 }
+/// Bytes of the seal that ends an encoded image.
+const SEAL_BYTES: usize = size_of::<u64>();
+/// Initial capacity reserved for an encoded image's fixed-size fields; the
+/// stack and data bytes are added to it.
+const ENCODED_FIELDS_CAPACITY: usize = 160;
 
 /// Image magic and format version.
 pub const IMAGE_MAGIC: [u8; 8] = *b"VFIMAGE\x01";
@@ -437,13 +496,19 @@ impl Reader<'_> {
         Ok(s)
     }
     fn u16(&mut self) -> Result<u16, ImageError> {
-        Ok(u16::from_le_bytes(self.take(2)?.try_into().unwrap()))
+        Ok(u16::from_le_bytes(
+            self.take(size_of::<u16>())?.try_into().unwrap(),
+        ))
     }
     fn u32(&mut self) -> Result<u32, ImageError> {
-        Ok(u32::from_le_bytes(self.take(4)?.try_into().unwrap()))
+        Ok(u32::from_le_bytes(
+            self.take(size_of::<u32>())?.try_into().unwrap(),
+        ))
     }
     fn u64(&mut self) -> Result<u64, ImageError> {
-        Ok(u64::from_le_bytes(self.take(8)?.try_into().unwrap()))
+        Ok(u64::from_le_bytes(
+            self.take(size_of::<u64>())?.try_into().unwrap(),
+        ))
     }
     fn bytes(&mut self, max: usize) -> Result<Vec<u8>, ImageError> {
         let n = self.u64()?;
@@ -499,7 +564,8 @@ impl FiberImage {
 
     /// Versioned little-endian encoding ending in this thread's seal.
     pub fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(160 + self.stack.bytes.len() + self.data.len());
+        let mut out =
+            Vec::with_capacity(ENCODED_FIELDS_CAPACITY + self.stack.bytes.len() + self.data.len());
         out.extend_from_slice(&IMAGE_MAGIC);
         out.extend_from_slice(&IMAGE_VERSION.to_le_bytes());
         out.extend_from_slice(&FrameAbi::HOST.tag().to_le_bytes());
@@ -545,17 +611,20 @@ impl FiberImage {
     /// Decode an image sealed by this thread. Foreign or modified images are
     /// rejected with [`ImageError::BadSeal`] before any field is trusted.
     pub fn decode(bytes: &[u8]) -> Result<Self, ImageError> {
-        if bytes.len() < IMAGE_MAGIC.len() + 8 {
+        if bytes.len() < IMAGE_MAGIC.len() + SEAL_BYTES {
             return Err(ImageError::Truncated);
         }
-        if bytes[..8] != IMAGE_MAGIC {
+        if bytes[..IMAGE_MAGIC.len()] != IMAGE_MAGIC {
             return Err(ImageError::BadMagic);
         }
-        let (body, tag) = bytes.split_at(bytes.len() - 8);
+        let (body, tag) = bytes.split_at(bytes.len() - SEAL_BYTES);
         if seal(body) != u64::from_le_bytes(tag.try_into().unwrap()) {
             return Err(ImageError::BadSeal);
         }
-        let mut r = Reader { b: body, at: 8 };
+        let mut r = Reader {
+            b: body,
+            at: IMAGE_MAGIC.len(),
+        };
         let version = r.u16()?;
         if version != IMAGE_VERSION {
             return Err(ImageError::UnsupportedVersion(version));
@@ -583,7 +652,7 @@ impl FiberImage {
         let saved_sp = r.u64()?;
         let top = r.u64()?;
         let n = r.u64()?;
-        if n > (body.len() / 8) as u64 {
+        if n > (body.len() / size_of::<EvidenceId>()) as u64 {
             return Err(ImageError::Malformed("evidence length exceeds the image"));
         }
         let mut evidence = Vec::with_capacity(n as usize);
@@ -629,7 +698,7 @@ impl FiberImage {
         if s.top != end || s.saved_sp >= s.top || s.saved_sp < self.reservation_base {
             return Err(ImageError::Malformed("stack range outside the reservation"));
         }
-        if !s.saved_sp.is_multiple_of(16) || !s.top.is_multiple_of(16) {
+        if !s.saved_sp.is_multiple_of(STACK_ALIGN) || !s.top.is_multiple_of(STACK_ALIGN) {
             return Err(ImageError::Malformed("misaligned stack pointer"));
         }
         if s.top - s.saved_sp != s.bytes.len() as u64 || s.bytes.len() < SWITCH_FRAME_BYTES {

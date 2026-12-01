@@ -1,5 +1,25 @@
 use super::*;
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, ops::RangeInclusive};
+
+/// Radixes of `0b`, `0o`, plain and `0x` integer literals.
+const BINARY_RADIX: u32 = 2;
+const OCTAL_RADIX: u32 = 8;
+const DECIMAL_RADIX: u32 = 10;
+const HEX_RADIX: u32 = 16;
+/// Bytes of a radix prefix (`0b`, `0o`, `0x`).
+const RADIX_PREFIX_BYTES: usize = 2;
+/// Value of the hex digit `a` or `A`.
+const HEX_LETTER_VALUE: u8 = 10;
+/// Hex digits that spell one byte (`\xNN`, one byte of a digest).
+const HEX_DIGITS_PER_BYTE: usize = 2;
+/// Most hex digits a `\u{...}` escape may hold.
+const MAX_UNICODE_ESCAPE_DIGITS: usize = 6;
+/// Longest identifier the lexer accepts.
+const MAX_IDENTIFIER_BYTES: usize = 128;
+/// Characters a manifest string may contain: printable ASCII.
+const PRINTABLE_ASCII: RangeInclusive<u32> = 0x20..=0x7e;
+/// Components of a `pkg_config` version (`A.B.C`).
+const PKG_CONFIG_VERSION_COMPONENTS: usize = 3;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum TokenKind {
@@ -22,21 +42,21 @@ fn lex_number(bytes: &[u8], start: usize) -> Result<(u64, usize), Error> {
     let radix = if bytes[at] == b'0' {
         match bytes.get(at + 1) {
             Some(b'x' | b'X') => {
-                at += 2;
-                16
+                at += RADIX_PREFIX_BYTES;
+                HEX_RADIX
             }
             Some(b'o' | b'O') => {
-                at += 2;
-                8
+                at += RADIX_PREFIX_BYTES;
+                OCTAL_RADIX
             }
             Some(b'b' | b'B') => {
-                at += 2;
-                2
+                at += RADIX_PREFIX_BYTES;
+                BINARY_RADIX
             }
-            _ => 10,
+            _ => DECIMAL_RADIX,
         }
     } else {
-        10
+        DECIMAL_RADIX
     };
     let mut value: u64 = 0;
     let mut digits = 0usize;
@@ -47,11 +67,12 @@ fn lex_number(bytes: &[u8], start: usize) -> Result<(u64, usize), Error> {
             continue;
         }
         let digit = match (radix, b) {
-            (2, b'0'..=b'1') | (8, b'0'..=b'7') | (10, b'0'..=b'9') | (16, b'0'..=b'9') => {
-                (b - b'0') as u64
-            }
-            (16, b'a'..=b'f') => (b - b'a' + 10) as u64,
-            (16, b'A'..=b'F') => (b - b'A' + 10) as u64,
+            (BINARY_RADIX, b'0'..=b'1')
+            | (OCTAL_RADIX, b'0'..=b'7')
+            | (DECIMAL_RADIX, b'0'..=b'9')
+            | (HEX_RADIX, b'0'..=b'9') => (b - b'0') as u64,
+            (HEX_RADIX, b'a'..=b'f') => (b - b'a' + HEX_LETTER_VALUE) as u64,
+            (HEX_RADIX, b'A'..=b'F') => (b - b'A' + HEX_LETTER_VALUE) as u64,
             _ if b.is_ascii_alphanumeric() => {
                 return Err(Error::new(
                     ErrorKind::Syntax,
@@ -63,7 +84,7 @@ fn lex_number(bytes: &[u8], start: usize) -> Result<(u64, usize), Error> {
         };
         digits += 1;
         value = value
-            .checked_mul(radix)
+            .checked_mul(u64::from(radix))
             .and_then(|v| v.checked_add(digit))
             .ok_or_else(|| {
                 Error::new(
@@ -94,7 +115,10 @@ fn manifest_escape(bytes: &[u8], start: usize) -> Option<(u32, usize)> {
         b't' => u32::from(b'\t'),
         b'x' | b'u' => {
             let (digits, end) = if code == b'x' {
-                (bytes.get(next..next + 2)?, next + 2)
+                (
+                    bytes.get(next..next + HEX_DIGITS_PER_BYTE)?,
+                    next + HEX_DIGITS_PER_BYTE,
+                )
             } else {
                 if bytes.get(next) != Some(&b'{') {
                     return None;
@@ -103,7 +127,8 @@ fn manifest_escape(bytes: &[u8], start: usize) -> Option<(u32, usize)> {
                 let width = bytes
                     .get(first..)?
                     .iter()
-                    .take(7)
+                    // The digits and the closing brace.
+                    .take(MAX_UNICODE_ESCAPE_DIGITS + 1)
                     .position(|byte| *byte == b'}')?;
                 if width == 0 {
                     return None;
@@ -111,7 +136,7 @@ fn manifest_escape(bytes: &[u8], start: usize) -> Option<(u32, usize)> {
                 (bytes.get(first..first + width)?, first + width + 1)
             };
             let scalar = digits.iter().try_fold(0, |value, byte| {
-                Some(value * 16 + char::from(*byte).to_digit(16)?)
+                Some(value * HEX_RADIX + char::from(*byte).to_digit(HEX_RADIX)?)
             })?;
             return char::from_u32(scalar).map(|_| (scalar, end));
         }
@@ -156,7 +181,7 @@ fn lex(source: &str, limits: Limits) -> Result<Vec<Token>, Error> {
                 while at < bytes.len() && (bytes[at].is_ascii_alphanumeric() || bytes[at] == b'_') {
                     at += 1;
                 }
-                if at - start > 128 {
+                if at - start > MAX_IDENTIFIER_BYTES {
                     return Err(Error::new(
                         ErrorKind::Limit,
                         start..at,
@@ -191,7 +216,7 @@ fn lex(source: &str, limits: Limits) -> Result<Vec<Token>, Error> {
                     } else {
                         (u32::from(bytes[at]), at + 1)
                     };
-                    if !(0x20..=0x7e).contains(&scalar) {
+                    if !PRINTABLE_ASCII.contains(&scalar) {
                         return Err(Error::new(
                             ErrorKind::Syntax,
                             start..next,
@@ -360,7 +385,7 @@ impl Parser {
         } else {
             let max_pos = if scalar.signed() {
                 (1u64 << (scalar.bits() - 1)) - 1
-            } else if scalar.bits() == 64 {
+            } else if u32::from(scalar.bits()) == crate::CARRIER_BITS {
                 u64::MAX
             } else {
                 (1u64 << scalar.bits()) - 1
@@ -407,7 +432,7 @@ impl Parser {
             let name = self.word()?;
             self.expect(b'=')?;
             let value = self.number()?;
-            if scalar.bits() < 64 && value >= 1u64 << scalar.bits() {
+            if u32::from(scalar.bits()) < crate::CARRIER_BITS && value >= 1u64 << scalar.bits() {
                 return Err(self.error(ErrorKind::Type, "enum discriminant exceeds carrier width"));
             }
             if !values.insert(value) {
@@ -605,7 +630,7 @@ impl Parser {
                     "wire struct fields use fixed-width integers, not usize",
                 ));
             }
-            if endian != Endian::Native && s.bits() == 8 {
+            if endian != Endian::Native && s.bytes() == 1 {
                 return Err(self.error(
                     ErrorKind::Unsupported,
                     "8-bit wire integers have no byte order; write u8/i8",
@@ -1439,7 +1464,7 @@ fn pkg_config(n: &str) -> bool {
     }
     let version = version.strip_prefix(['=', '^', '~']).unwrap_or("");
     let components: Vec<_> = version.split('.').collect();
-    components.len() == 3
+    components.len() == PKG_CONFIG_VERSION_COMPONENTS
         && components.iter().all(|n| {
             !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) && n.parse::<u32>().is_ok()
         })
@@ -1474,10 +1499,10 @@ pub(super) fn parse(source: &str, limits: Limits) -> Result<LibraryDescriptor, E
         }
     }
     let target = match option(&options, "target")? {
-        "x86_64-unknown-linux-gnu" => Target::LinuxX86_64,
-        "aarch64-unknown-linux-gnu" => Target::LinuxAarch64,
-        "aarch64-apple-darwin" => Target::DarwinAarch64,
-        "x86_64-pc-windows-msvc" => Target::WindowsX86_64,
+        TRIPLE_LINUX_X86_64 => Target::LinuxX86_64,
+        TRIPLE_LINUX_AARCH64 => Target::LinuxAarch64,
+        TRIPLE_DARWIN_AARCH64 => Target::DarwinAarch64,
+        TRIPLE_WINDOWS_X86_64 => Target::WindowsX86_64,
         _ => return Err(p.error(ErrorKind::Target, "unsupported explicit target triple")),
     };
     if option(&options, "abi")? != target.convention().name() {
@@ -1511,23 +1536,25 @@ pub(super) fn parse(source: &str, limits: Limits) -> Result<LibraryDescriptor, E
         ));
     }
     let digest = option(&options, "artifact")?
-        .strip_prefix("blake3:")
+        .strip_prefix(BLAKE3_DIGEST_PREFIX)
         .ok_or_else(|| {
             p.error(
                 ErrorKind::Link,
                 "artifact requires blake3: plus 64 lowercase hex digits",
             )
         })?;
-    if digest.len() != 64
+    if digest.len() != blake3::OUT_LEN * HEX_DIGITS_PER_BYTE
         || !digest
             .bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
     {
         return Err(p.error(ErrorKind::Link, "invalid canonical artifact digest"));
     }
-    let mut artifact_blake3 = [0u8; 32];
+    let mut artifact_blake3 = [0u8; blake3::OUT_LEN];
     for (i, b) in artifact_blake3.iter_mut().enumerate() {
-        *b = u8::from_str_radix(&digest[i * 2..i * 2 + 2], 16).expect("checked hex");
+        let hex = i * HEX_DIGITS_PER_BYTE;
+        *b = u8::from_str_radix(&digest[hex..hex + HEX_DIGITS_PER_BYTE], HEX_RADIX)
+            .expect("checked hex");
     }
     let link = LinkDescriptor {
         mode,
@@ -1811,7 +1838,7 @@ pub(super) fn parse(source: &str, limits: Limits) -> Result<LibraryDescriptor, E
             // at its promoted, word-sized type.
             if f.variadic.is_some_and(|v| index >= v) {
                 let word = match &ty {
-                    ParameterType::Value(ValueType::Scalar(s)) => s.bits() == 64,
+                    ParameterType::Value(ValueType::Scalar(s)) => s.bits() == target.pointer_bits(),
                     ParameterType::Value(_) => false,
                     _ => true,
                 };
@@ -1966,7 +1993,7 @@ pub(super) fn parse(source: &str, limits: Limits) -> Result<LibraryDescriptor, E
         functions,
         consts,
         canonical: vec![],
-        identity: DescriptorId([0; 32]),
+        identity: DescriptorId([0; blake3::OUT_LEN]),
     };
     library.canonical = canonicalize(&library, limits.canonical_bytes)?;
     library.identity = DescriptorId(*blake3::hash(&library.canonical).as_bytes());

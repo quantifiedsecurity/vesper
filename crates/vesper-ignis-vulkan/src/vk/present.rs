@@ -12,7 +12,7 @@
 
 use super::device::{Device, GpuTexture, Inner, count_leak};
 use crate::error::VulkanError;
-use crate::golden::Image;
+use crate::golden::{Image, PIXEL_BYTES};
 use ash::vk;
 use std::ffi::{CString, c_char, c_int, c_uint, c_void};
 use std::mem::ManuallyDrop;
@@ -163,12 +163,30 @@ impl std::fmt::Debug for XcbWindow {
 const XCB_WINDOW_CLASS_INPUT_OUTPUT: u16 = 1;
 const XCB_CW_BACK_PIXEL: u32 = 2;
 const XCB_IMAGE_FORMAT_Z_PIXMAP: u8 = 2;
+/// `xcb_get_image` plane mask selecting every plane.
+const XCB_ALL_PLANES: u32 = u32::MAX;
+/// Smallest image depth `read_pixels` accepts (24-bit color, read as BGRX).
+const MIN_VISUAL_DEPTH: u8 = 24;
+/// Index of the unused X byte of a BGRX pixel, which becomes alpha.
+const ALPHA: usize = 3;
+/// Alpha of a fully opaque pixel.
+const OPAQUE: u8 = u8::MAX;
+/// Largest window width or height.
+const MAX_WINDOW_EXTENT: u32 = 8192;
+/// Most swapchain images requested beyond the surface minimum.
+const MAX_EXTRA_IMAGES: u32 = 8;
+/// `currentExtent.width` of a surface whose size the swapchain sets.
+const EXTENT_FROM_SWAPCHAIN: u32 = u32::MAX;
+/// How long presenting waits to acquire a swapchain image (5 s).
+const ACQUIRE_TIMEOUT_NS: u64 = 5_000_000_000;
+/// How long presenting waits for the previous copy's fence (10 s).
+const COPY_FENCE_TIMEOUT_NS: u64 = 10_000_000_000;
 
 impl XcbWindow {
     /// Connects to `display` (or `$DISPLAY`) and maps a `width` x `height`
     /// window on the default screen with a black background.
     pub fn open(display: Option<&str>, width: u32, height: u32) -> Result<Self, VulkanError> {
-        if width == 0 || height == 0 || width > 8192 || height > 8192 {
+        if width == 0 || height == 0 || width > MAX_WINDOW_EXTENT || height > MAX_WINDOW_EXTENT {
             return Err(VulkanError::InvalidDesc("window extent"));
         }
         let xcb = Xcb::load()?;
@@ -265,7 +283,7 @@ impl XcbWindow {
                 0,
                 self.width as u16,
                 self.height as u16,
-                u32::MAX,
+                XCB_ALL_PLANES,
             );
             let mut err: *mut c_void = std::ptr::null_mut();
             let reply = (self.xcb.get_image_reply)(self.conn, cookie, &mut err);
@@ -278,8 +296,8 @@ impl XcbWindow {
             let depth = (*reply).depth;
             let len = (self.xcb.get_image_data_length)(reply).max(0) as usize;
             let data = (self.xcb.get_image_data)(reply);
-            let want = (self.width * self.height * 4) as usize;
-            let bytes = if data.is_null() || len < want || depth < 24 {
+            let want = (self.width * self.height * PIXEL_BYTES as u32) as usize;
+            let bytes = if data.is_null() || len < want || depth < MIN_VISUAL_DEPTH {
                 None
             } else {
                 Some(std::slice::from_raw_parts(data, want).to_vec())
@@ -287,8 +305,8 @@ impl XcbWindow {
             (self.xcb.free)(reply as *mut c_void);
             let mut bgrx = bytes
                 .ok_or_else(|| VulkanError::Window(format!("unexpected image (depth {depth})")))?;
-            for px in bgrx.as_chunks_mut::<4>().0 {
-                px[3] = 255;
+            for px in bgrx.as_chunks_mut::<PIXEL_BYTES>().0 {
+                px[ALPHA] = OPAQUE;
             }
             Image::from_bgra(self.width, self.height, bgrx)
                 .map_err(|e| VulkanError::Window(e.to_string()))
@@ -478,7 +496,7 @@ impl Swapchain {
             .or_else(|| formats.first())
             .copied()
             .ok_or(VulkanError::Unsupported("surface formats"))?;
-        let extent = if caps.current_extent.width == u32::MAX {
+        let extent = if caps.current_extent.width == EXTENT_FROM_SWAPCHAIN {
             vk::Extent2D {
                 width: window
                     .width
@@ -492,7 +510,7 @@ impl Swapchain {
         };
         let mut count = caps
             .min_image_count
-            .saturating_add(desc.extra_images.min(8));
+            .saturating_add(desc.extra_images.min(MAX_EXTRA_IMAGES));
         if caps.max_image_count != 0 {
             count = count.min(caps.max_image_count);
         }
@@ -632,7 +650,7 @@ impl Swapchain {
         let index = unsafe {
             let index = match swap.acquire_next_image(
                 self.swapchain,
-                5_000_000_000,
+                ACQUIRE_TIMEOUT_NS,
                 self.acquire,
                 vk::Fence::null(),
             ) {
@@ -809,7 +827,7 @@ impl Swapchain {
         // SAFETY: our fence; it is reset only after the wait proves the
         // submission that signals it has completed.
         unsafe {
-            match d.wait_for_fences(&[self.fence], true, 10_000_000_000) {
+            match d.wait_for_fences(&[self.fence], true, COPY_FENCE_TIMEOUT_NS) {
                 Err(vk::Result::TIMEOUT) => return Err(VulkanError::Pending),
                 r => inner.check("vkWaitForFences", r)?,
             }
