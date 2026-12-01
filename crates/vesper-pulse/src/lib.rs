@@ -22,6 +22,7 @@ pub mod iocp;
 #[cfg(target_os = "macos")]
 pub mod kqueue;
 pub mod pool;
+mod pool_rng;
 #[cfg(vesper_port)]
 mod port;
 #[cfg(any(target_os = "linux", target_os = "macos"))]

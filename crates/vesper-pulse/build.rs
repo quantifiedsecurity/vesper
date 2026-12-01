@@ -9,4 +9,7 @@ fn main() {
     vesper_port_harness::Port::new("pulse_scheduler", "vesper/src/scheduler.ves")
         .binding("port/scheduler_binding.rs")
         .build();
+    vesper_port_harness::Port::new("pulse_pool_rng", "vesper/src/pool_rng.ves")
+        .binding("port/pool_rng_binding.rs")
+        .build();
 }

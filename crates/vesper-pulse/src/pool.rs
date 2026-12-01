@@ -44,6 +44,7 @@
 //! Rust ownership here is runtime evidence only; it is not an implementation
 //! of the Vesper source typing rules for portable fibers.
 use crate::driver::{CompletionDriver, Request};
+use crate::pool_rng::Rng;
 use crate::scheduler::{Event, IoEvent, Resume, Step};
 use crossbeam_deque::{Injector, Steal, Stealer, Worker as Deque};
 use std::{
@@ -795,26 +796,6 @@ impl<C> Pool<C> {
     }
     pub fn cancel(&self) {
         self.shared.cancel();
-    }
-}
-
-/// SplitMix64: a tiny, well-mixed, seedable stream.
-struct Rng(u64);
-impl Rng {
-    fn new(seed: u64, stream: u64) -> Self {
-        let mut r = Rng(seed ^ stream.wrapping_mul(0xA076_1D64_78BD_642F));
-        r.next();
-        r
-    }
-    fn next(&mut self) -> u64 {
-        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut z = self.0;
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        z ^ (z >> 31)
-    }
-    fn below(&mut self, n: usize) -> usize {
-        (self.next() % n as u64) as usize
     }
 }
 
