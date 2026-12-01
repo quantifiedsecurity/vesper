@@ -955,22 +955,42 @@ impl Ctx {
                 format!("anon_struct_{}", self.anonymous)
             }
         };
-        if st.kind.node == StructKind::Union {
-            if st.declarations.is_some() {
+        let is_union = st.kind.node == StructKind::Union;
+        let has_decls = st.declarations.is_some();
+        #[cfg(feature = "vesper-port")]
+        let action = crate::binding::migrate_c_struct_kind_action(is_union, has_decls);
+        #[cfg(not(feature = "vesper-port"))]
+        let action = if is_union {
+            if has_decls { 1u8 } else { 2u8 }
+        } else if has_decls {
+            0u8
+        } else {
+            3u8
+        };
+        match action {
+            1 => {
                 self.count_item()?;
                 self.refusals.push(Refusal::new(
                     format!("union {name}"),
                     RefusalReason::Union,
                     "unions overlay fields and have no FieldTree or wire layout",
                 ));
+                return Ok(CType::Refused(
+                    RefusalReason::Union,
+                    format!("union `{name}`"),
+                ));
             }
-            return Ok(CType::Refused(
-                RefusalReason::Union,
-                format!("union `{name}`"),
-            ));
+            2 => {
+                return Ok(CType::Refused(
+                    RefusalReason::Union,
+                    format!("union `{name}`"),
+                ));
+            }
+            3 => return Ok(CType::Struct(name)),
+            _ => {}
         }
         let Some(decls) = &st.declarations else {
-            return Ok(CType::Struct(name));
+            unreachable!("action 0 requires declarations");
         };
         self.count_item()?;
         if !self.struct_names.insert(name.clone()) {
