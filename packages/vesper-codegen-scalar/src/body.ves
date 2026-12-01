@@ -42,7 +42,7 @@ use @vesper/check-data::types::{TyKind, debug_type, default_type};
 use @vesper/check-layout::{L_ENUM, L_PRODUCT, layout_of};
 use @vesper/codegen-aggregates::{AT_ENTRY, contains_box, short_name, type_needs_drop};
 use @vesper/place-ir::{FnRow, InstRow, Program};
-use @vesper/place-ir::codes::{Lit, Op, Pat, PoolKind, Term};
+use @vesper/place-ir::codes::{Lit, Op, Pat, PoolKind, Tag, Term};
 use super::{
     CONV_NARROW, CONV_SATURATING, FOP_ABS, FOP_CEIL, FOP_FLOOR, FOP_FMA, FOP_FROM_BITS_F32,
     FOP_FROM_BITS_F64,
@@ -5891,6 +5891,22 @@ impl Gen {
         }
     }
 
+    // Whether a terminator of `f` names block `target`, or it is the entry.
+    fn body_block_reached(in self, f: FnRow, target: u64) -> bool {
+        if target == 0 {
+            return true;
+        }
+        for b in 0..f.bc {
+            let row = self.program.block(add(f.b0, b));
+            for i in row.ta..add(row.ta, row.tn) {
+                if self.program.tag(i) == Tag::Block && self.program.op(i) == target {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     // A block's terminator, or false to leave the function to Rust.
     fn body_terminator(
         inout self,
@@ -5930,8 +5946,17 @@ impl Gen {
             let vt = n32(u64_at(in h.vty, v));
             let d = self.body_default(vt, h.result);
             if self.body_lane(h.result) == LANE_PRODUCT && self.nested_depth == 0 {
+                // A `()` returned from a function with a product result is
+                // the tail of an endless `loop`: no edge reaches the block,
+                // and the walk copies from the zero value there, code
+                // Cranelift drops with the block but whose values it numbers.
+                let vd = default_type(inout self.ctx.types, vt);
+                let vnode = self.ctx.types.node(vd);
+                let dead_unit = vnode.kind == TyKind::Tuple
+                    && vnode.n == 0
+                    && !self.body_block_reached(f, bi);
                 // Copied to the result pointer unless built in it.
-                if d != 0 || self.body_lane(vt) != LANE_PRODUCT {
+                if d != 0 || (self.body_lane(vt) != LANE_PRODUCT && !dead_unit) {
                     return false;
                 }
                 o.push(TERM_RETURN_SRET);
