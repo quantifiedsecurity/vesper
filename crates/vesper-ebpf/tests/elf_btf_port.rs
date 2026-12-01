@@ -5,7 +5,10 @@
 mod common;
 
 use common::Rng;
-use vesper_ebpf::elf::{maps_btf_reference, maps_btf_vesper as maps_btf};
+use vesper_ebpf::elf::{
+    maps_btf_reference, maps_btf_vesper as maps_btf, parse_maps_btf_reference,
+    parse_maps_btf_vesper as parse_maps_btf,
+};
 use vesper_ebpf::program::{MapDef, MapKind};
 
 const CASES: u64 = 4_000;
@@ -103,6 +106,98 @@ fn maps_btf_abba() {
     ratios.sort_by(|a, b| a.partial_cmp(b).unwrap());
     println!(
         "maps_btf port/rust median {:.2}x [{:.2}, {:.2}]",
+        ratios[EPOCHS / 2],
+        ratios[0],
+        ratios[EPOCHS - 1]
+    );
+}
+
+#[test]
+fn parse_maps_btf_matches_the_rust_parser() {
+    let mut rng = Rng(0x51ce_b7f1);
+    for case in 0..500 {
+        let maps: Vec<MapDef> = (0..rng.below(MAX_MAPS + 1))
+            .map(|_| random_map(&mut rng))
+            .collect();
+        let (btf, _, _) = maps_btf(&maps);
+        assert_eq!(
+            parse_maps_btf(&btf),
+            parse_maps_btf_reference(&btf),
+            "case {case}"
+        );
+        if case < 20 {
+            for cut in 0..btf.len() {
+                assert_eq!(
+                    parse_maps_btf(&btf[..cut]).is_ok(),
+                    parse_maps_btf_reference(&btf[..cut]).is_ok(),
+                    "case {case} cut={cut}"
+                );
+            }
+            if !btf.is_empty() {
+                let mut bad = btf.clone();
+                bad[0] ^= 1;
+                assert_eq!(
+                    parse_maps_btf(&bad).is_ok(),
+                    parse_maps_btf_reference(&bad).is_ok()
+                );
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "ABBA benchmark"]
+fn parse_maps_btf_abba() {
+    const ITERS: usize = 500;
+    const EPOCHS: usize = 15;
+    let maps = vec![
+        MapDef {
+            name: "events".into(),
+            kind: MapKind::RingBuf,
+            key_size: 0,
+            value_size: 0,
+            max_entries: 4096,
+            flags: 0,
+        },
+        MapDef {
+            name: "counts".into(),
+            kind: MapKind::Hash,
+            key_size: 8,
+            value_size: 16,
+            max_entries: 1024,
+            flags: 0,
+        },
+        MapDef {
+            name: "arr".into(),
+            kind: MapKind::Array,
+            key_size: 4,
+            value_size: 16,
+            max_entries: 8,
+            flags: 1,
+        },
+    ];
+    let (btf, _, _) = maps_btf(&maps);
+    let time = |f: &dyn Fn()| {
+        let t = std::time::Instant::now();
+        for _ in 0..ITERS {
+            f();
+        }
+        t.elapsed().as_secs_f64()
+    };
+    let port = || {
+        std::hint::black_box(parse_maps_btf(std::hint::black_box(&btf)).unwrap());
+    };
+    let rust = || {
+        std::hint::black_box(parse_maps_btf_reference(std::hint::black_box(&btf)).unwrap());
+    };
+    let mut ratios = Vec::new();
+    for _ in 0..EPOCHS {
+        let (a1, b1, b2, a2) = (time(&port), time(&rust), time(&rust), time(&port));
+        ratios.push((a1 + a2) / (b1 + b2));
+    }
+    ratios.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    println!(
+        "parse_maps_btf port/rust median {:.2}x [{:.2}, {:.2}]",
         ratios[EPOCHS / 2],
         ratios[0],
         ratios[EPOCHS - 1]

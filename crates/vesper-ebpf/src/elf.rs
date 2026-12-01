@@ -281,8 +281,65 @@ pub fn maps_btf_reference(maps: &[MapDef]) -> (Vec<u8>, Vec<u64>, u64) {
 }
 
 /// Parse the `.maps` definitions back out of a `.BTF` blob. Returns
-/// `(name, offset in .maps, def)` per map variable.
+/// `(offset in .maps, def)` per map variable.
 pub fn parse_maps_btf(btf: &[u8]) -> Result<Vec<(u64, MapDef)>, ElfError> {
+    #[cfg(vesper_port)]
+    {
+        parse_maps_btf_vesper(btf)
+    }
+    #[cfg(not(vesper_port))]
+    {
+        parse_maps_btf_reference(btf)
+    }
+}
+
+#[cfg(vesper_port)]
+#[doc(hidden)]
+pub fn parse_maps_btf_vesper(btf: &[u8]) -> Result<Vec<(u64, MapDef)>, ElfError> {
+    const PARSE_MAP_WORDS: usize = 8;
+    let bad = |m: &str| ElfError::Malformed(format!("BTF: {m}"));
+    let mut words = Vec::new();
+    let status = crate::port::ffi::elf_parse_maps_btf(btf, &mut words);
+    if status != 0 {
+        let msg = match status {
+            1 => "bad header",
+            2 => "truncated",
+            3 => "section out of range",
+            4 => "unsupported kind",
+            5 => "type id out of range",
+            6 => "datasec entry is not a VAR",
+            7 => "map variable is not a struct",
+            8 | 9 => "map member is not __uint()",
+            10 => "map without type",
+            11 => "invalid name",
+            _ => "malformed BTF",
+        };
+        return Err(bad(msg));
+    }
+    let mut out = Vec::with_capacity(words.len() / PARSE_MAP_WORDS);
+    for chunk in words.as_chunks::<PARSE_MAP_WORDS>().0 {
+        let off = chunk[0];
+        let name_start = chunk[1] as usize;
+        let name_len = chunk[2] as usize;
+        let name = std::str::from_utf8(&btf[name_start..name_start + name_len])
+            .map_err(|_| bad("non-UTF-8 name"))?;
+        let kind = MapKind::from_kernel_type(chunk[3] as u32)
+            .ok_or_else(|| bad(&format!("unsupported map type {}", chunk[3])))?;
+        let mut def = MapDef::new(
+            name,
+            kind,
+            chunk[4] as u32,
+            chunk[5] as u32,
+            chunk[6] as u32,
+        );
+        def.flags = chunk[7] as u32;
+        out.push((off, def));
+    }
+    Ok(out)
+}
+
+#[doc(hidden)]
+pub fn parse_maps_btf_reference(btf: &[u8]) -> Result<Vec<(u64, MapDef)>, ElfError> {
     let bad = |m: &str| ElfError::Malformed(format!("BTF: {m}"));
     let rd = |b: &[u8], at: usize| -> Result<u32, ElfError> {
         b.get(at..at + 4)
