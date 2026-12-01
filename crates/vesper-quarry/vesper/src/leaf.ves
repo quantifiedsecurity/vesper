@@ -706,6 +706,64 @@ fn write_one(
     top
 }
 
+// Inserts one entry at directory position `pos` in place: reuses the lowest
+// free physical slot and compacts the heap first when holes would make room.
+// Returns `1` on success, `0` when there is no free slot or heap space.
+pub fn insert(
+    inout b: Slice[u8],
+    c: u64,
+    dir: u64,
+    used: u64,
+    keys: u64,
+    tomb: u64,
+    end_off: u64,
+    in cols: Slice[u64],
+    in var_cols: Slice[u64],
+    inout scratch: Slice[u8],
+    pos: u64,
+    need: u64,
+    in flat: Slice[u64],
+    in pool: Slice[u8]
+) -> u64 {
+    let n = rd16(in b, OFF_COUNT);
+    if n >= c {
+        return 0;
+    }
+    let mut hstart = rd16(in b, OFF_FREE_OFFSET);
+    if wrapping_sub(hstart, end_off) < need {
+        if wrapping_add(wrapping_sub(hstart, end_off), garbage(in b, dir, in var_cols)) < need {
+            return 0;
+        }
+        compact(inout b, dir, end_off, in var_cols, inout scratch);
+        hstart = rd16(in b, OFF_FREE_OFFSET);
+    }
+    let mut slot = c;
+    for s in 0..c {
+        if !bit(in b, used, s) {
+            slot = s;
+            break;
+        }
+    }
+    if slot >= c {
+        return 0;
+    }
+    let top = write_one(inout b, used, keys, tomb, in cols, in flat, in pool, slot, 0, hstart);
+    wr16(inout b, OFF_FREE_OFFSET, top);
+    let mut k = n;
+    loop {
+        if k <= pos {
+            break;
+        }
+        let prev = wrapping_sub(k, 1);
+        let s_prev = rd16(in b, wrapping_add(dir, wrapping_mul(DIR_STRIDE, prev)));
+        wr16(inout b, wrapping_add(dir, wrapping_mul(DIR_STRIDE, k)), s_prev);
+        k = prev;
+    }
+    wr16(inout b, wrapping_add(dir, wrapping_mul(DIR_STRIDE, pos)), slot);
+    wr16(inout b, OFF_COUNT, wrapping_add(n, 1));
+    1
+}
+
 // Writes `slots.len()` entries, entry `i` into physical slot `slots[i]`,
 // growing the heap down from `top`. Returns the new heap top.
 pub fn write_entries(

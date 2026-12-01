@@ -770,6 +770,7 @@ unsafe extern "C" {
     fn vesper_quarry_leaf_check(b: *mut u64, seen: *mut u64, mask: *mut u64, cols: *mut u64) -> i64;
     fn vesper_quarry_leaf_compact(b: *mut u64, dir: i64, end_off: i64, var_cols: *mut u64, scratch: *mut u64) -> i64;
     fn vesper_quarry_leaf_garbage(b: *mut u64, dir: i64, var_cols: *mut u64) -> i64;
+    fn vesper_quarry_leaf_insert(b: *mut u64, c: i64, dir: i64, used: i64, keys: i64, tomb: i64, end_off: i64, cols: *mut u64, var_cols: *mut u64, scratch: *mut u64, pos: i64, need: i64, flat: *mut u64, pool: *mut u64) -> i64;
     fn vesper_quarry_leaf_max_capacity(type_tags: *mut u64) -> i64;
     fn vesper_quarry_leaf_read_entries(b: *mut u64, dir: i64, keys: i64, tomb: i64, cols: *mut u64, n: i64, out: *mut u64) -> i64;
     fn vesper_quarry_leaf_remove(b: *mut u64, dir: i64, used: i64, keys: i64, tomb: i64, end_off: i64, cols: *mut u64, pos: i64) -> i64;
@@ -906,6 +907,15 @@ pub fn leaf_garbage(b: &[u8], dir: u64, var_cols: &[u64]) -> u64 {
     // pointer is a live, writable buffer of the size the ABI requires, and
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_slice(b, |view_b| vesper_port_abi::with_slice(var_cols, |view_var_cols| unsafe { vesper_quarry_leaf_garbage(view_b, dir as i64, view_var_cols) }));
+    raw as u64
+}
+
+/// Calls `leaf_insert` of the Vesper library `quarry` (`vesper_quarry_leaf_insert`).
+pub fn leaf_insert(b: &mut [u8], c: u64, dir: u64, used: u64, keys: u64, tomb: u64, end_off: u64, cols: &[u64], var_cols: &[u64], scratch: &mut [u8], pos: u64, need: u64, flat: &[u64], pool: &[u8]) -> u64 {
+    // SAFETY: `vesper_quarry_leaf_insert` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice_mut(b, |view_b| vesper_port_abi::with_slice(cols, |view_cols| vesper_port_abi::with_slice(var_cols, |view_var_cols| vesper_port_abi::with_slice_mut(scratch, |view_scratch| vesper_port_abi::with_slice(flat, |view_flat| vesper_port_abi::with_slice(pool, |view_pool| unsafe { vesper_quarry_leaf_insert(view_b, c as i64, dir as i64, used as i64, keys as i64, tomb as i64, end_off as i64, view_cols, view_var_cols, view_scratch, pos as i64, need as i64, view_flat, view_pool) }))))));
     raw as u64
 }
 
