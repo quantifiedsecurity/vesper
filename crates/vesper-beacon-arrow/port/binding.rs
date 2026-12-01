@@ -24,6 +24,7 @@ unsafe extern "C" {
     fn vesper_beacon_arrow_otap_id_codec(encoding: *mut u64, default_codec: i64) -> i64;
     fn vesper_beacon_arrow_otap_ipc_check_buffer_desc(offset: i64, length: i64, body_len: i64) -> i64;
     fn vesper_beacon_arrow_otap_ipc_message_prefix(bytes: *mut u64, meta_len: *mut u64) -> i64;
+    fn vesper_beacon_arrow_otap_parse_tracestate(raw: *mut u64, out: *mut u64, out_len: *mut u64) -> i64;
     fn vesper_beacon_arrow_otap_quasi_decode(values: *mut u64, same: *mut u64, max_id: i64, out: *mut u64) -> i64;
     fn vesper_beacon_arrow_otap_quasi_encode(parents: *mut u64, same: *mut u64, out: *mut u64) -> i64;
     fn vesper_beacon_arrow_otap_row_delta_decode(values: *mut u64, max_id: i64, out: *mut u64) -> i64;
@@ -171,6 +172,18 @@ pub fn otap_ipc_message_prefix(bytes: &[u8], meta_len: &mut u64) -> u64 {
     let raw = vesper_port_abi::with_slice(bytes, |view_bytes| unsafe { vesper_beacon_arrow_otap_ipc_message_prefix(view_bytes, arg_meta_len.as_mut_ptr()) });
     *meta_len = <u64 as Abi>::get(&arg_meta_len);
     raw as u64
+}
+
+/// Calls `otap_parse_tracestate` of the Vesper library `beacon_arrow` (`vesper_beacon_arrow_otap_parse_tracestate`).
+pub fn otap_parse_tracestate(raw: &[u8], out: &mut [u8], out_len: &mut u64) -> u64 {
+    let mut arg_out_len = [0u64; <u64 as Abi>::WORDS];
+    Abi::put(&*out_len, &mut arg_out_len);
+    // SAFETY: `vesper_beacon_arrow_otap_parse_tracestate` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw_ = vesper_port_abi::with_slice(raw, |view_raw| vesper_port_abi::with_slice_mut(out, |view_out| unsafe { vesper_beacon_arrow_otap_parse_tracestate(view_raw, view_out, arg_out_len.as_mut_ptr()) }));
+    *out_len = <u64 as Abi>::get(&arg_out_len);
+    raw_ as u64
 }
 
 /// Calls `otap_quasi_decode` of the Vesper library `beacon_arrow` (`vesper_beacon_arrow_otap_quasi_decode`).

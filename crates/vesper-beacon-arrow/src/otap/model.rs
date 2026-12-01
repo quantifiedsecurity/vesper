@@ -101,6 +101,14 @@ pub enum TraceStateError {
 /// without the optional whitespace around commas.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TraceState(String);
+const TS_OK: u64 = 0;
+const TS_TOO_LONG: u64 = 1;
+const TS_TOO_MANY_MEMBERS: u64 = 2;
+const TS_EMPTY_MEMBER: u64 = 3;
+const TS_BAD_KEY: u64 = 4;
+const TS_BAD_VALUE: u64 = 5;
+const TS_DUPLICATE_KEY: u64 = 6;
+
 impl TraceState {
     pub const MAX_BYTES: usize = 512;
     pub const MAX_MEMBERS: usize = 32;
@@ -109,65 +117,27 @@ impl TraceState {
     /// Longest member value.
     pub const MAX_VALUE_BYTES: usize = 256;
     pub fn parse(raw: &str) -> Result<Self, TraceStateError> {
-        if raw.len() > Self::MAX_BYTES {
-            return Err(TraceStateError::TooLong);
+        let mut out = vec![0u8; raw.len()];
+        let mut out_len = 0u64;
+        match crate::binding::otap_parse_tracestate(raw.as_bytes(), &mut out, &mut out_len) {
+            TS_OK => {
+                out.truncate(out_len as usize);
+                Ok(Self(
+                    String::from_utf8(out).expect("validated ASCII tracestate"),
+                ))
+            }
+            TS_TOO_LONG => Err(TraceStateError::TooLong),
+            TS_TOO_MANY_MEMBERS => Err(TraceStateError::TooManyMembers),
+            TS_EMPTY_MEMBER => Err(TraceStateError::EmptyMember),
+            TS_BAD_KEY => Err(TraceStateError::BadKey),
+            TS_BAD_VALUE => Err(TraceStateError::BadValue),
+            TS_DUPLICATE_KEY => Err(TraceStateError::DuplicateKey),
+            _ => unreachable!("unexpected tracestate parse code"),
         }
-        let mut members: Vec<&str> = Vec::new();
-        let mut keys: Vec<&str> = Vec::new();
-        for member in raw.split(',') {
-            let member = member.trim_matches([' ', '\t']);
-            if member.is_empty() {
-                // The grammar allows empty list elements; they carry nothing.
-                continue;
-            }
-            let (key, value) = member.split_once('=').ok_or(TraceStateError::EmptyMember)?;
-            if !valid_key(key) {
-                return Err(TraceStateError::BadKey);
-            }
-            if !valid_value(value) {
-                return Err(TraceStateError::BadValue);
-            }
-            if keys.contains(&key) {
-                return Err(TraceStateError::DuplicateKey);
-            }
-            keys.push(key);
-            members.push(member);
-            if members.len() > Self::MAX_MEMBERS {
-                return Err(TraceStateError::TooManyMembers);
-            }
-        }
-        Ok(Self(members.join(",")))
     }
     pub fn as_str(&self) -> &str {
         &self.0
     }
-}
-fn valid_key(key: &str) -> bool {
-    let b = key.as_bytes();
-    if b.is_empty()
-        || b.len() > TraceState::MAX_KEY_BYTES
-        || b.iter().filter(|c| **c == b'@').count() > 1
-    {
-        return false;
-    }
-    let first = b[0];
-    (first.is_ascii_lowercase() || first.is_ascii_digit())
-        && b.iter().all(|c| {
-            c.is_ascii_lowercase()
-                || c.is_ascii_digit()
-                || matches!(c, b'_' | b'-' | b'*' | b'/' | b'@')
-        })
-        && !key.ends_with('@')
-}
-/// Bytes allowed in a `tracestate` value (besides the excluded `,` and `=`).
-const PRINTABLE_ASCII: core::ops::RangeInclusive<u8> = 0x20..=0x7e;
-fn valid_value(value: &str) -> bool {
-    let b = value.as_bytes();
-    !b.is_empty()
-        && b.len() <= TraceState::MAX_VALUE_BYTES
-        && b.iter()
-            .all(|c| PRINTABLE_ASCII.contains(c) && *c != b',' && *c != b'=')
-        && b[b.len() - 1] != b' '
 }
 
 /// A timestamped event inside a span (OTLP `Span.Event`).

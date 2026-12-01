@@ -1,0 +1,199 @@
+// W3C Trace Context `tracestate` parser and validator for `vesper-beacon-arrow`.
+
+const TS_OK: u64 = 0;
+const TS_TOO_LONG: u64 = 1;
+const TS_TOO_MANY_MEMBERS: u64 = 2;
+const TS_EMPTY_MEMBER: u64 = 3;
+const TS_BAD_KEY: u64 = 4;
+const TS_BAD_VALUE: u64 = 5;
+const TS_DUPLICATE_KEY: u64 = 6;
+
+const MAX_BYTES: u64 = 512;
+const MAX_MEMBERS: u64 = 32;
+const MAX_KEY_BYTES: u64 = 256;
+const MAX_VALUE_BYTES: u64 = 256;
+
+const ASCII_TAB: u8 = 0x09;
+const ASCII_SPACE: u8 = 0x20;
+const ASCII_STAR: u8 = 0x2a;
+const ASCII_COMMA: u8 = 0x2c;
+const ASCII_DASH: u8 = 0x2d;
+const ASCII_SLASH: u8 = 0x2f;
+const ASCII_ZERO: u8 = 0x30;
+const ASCII_NINE: u8 = 0x39;
+const ASCII_EQ: u8 = 0x3d;
+const ASCII_AT: u8 = 0x40;
+const ASCII_UNDERSCORE: u8 = 0x5f;
+const ASCII_LOWER_A: u8 = 0x61;
+const ASCII_LOWER_Z: u8 = 0x7a;
+const ASCII_TILDE: u8 = 0x7e;
+
+fn byte_at(in bytes: Slice[u8], idx: u64) -> u8 {
+    match bytes.try_get(idx) {
+        Some(b) => b,
+        None => 0
+    }
+}
+
+fn u64_at(in seq: ChunkSeq[u64], idx: u64) -> u64 {
+    match seq.try_get(idx) {
+        Some(v) => v,
+        None => 0
+    }
+}
+
+fn is_ows(b: u8) -> bool {
+    b == ASCII_SPACE || b == ASCII_TAB
+}
+
+fn is_lower_or_digit(b: u8) -> bool {
+    (b >= ASCII_LOWER_A && b <= ASCII_LOWER_Z) || (b >= ASCII_ZERO && b <= ASCII_NINE)
+}
+
+fn is_key_char(b: u8) -> bool {
+    is_lower_or_digit(b)
+        || b == ASCII_UNDERSCORE
+        || b == ASCII_DASH
+        || b == ASCII_STAR
+        || b == ASCII_SLASH
+        || b == ASCII_AT
+}
+
+fn valid_key_range(in raw: Slice[u8], start: u64, end: u64) -> bool {
+    let len: u64 = wrapping_sub(end, start);
+    if len == 0 || len > MAX_KEY_BYTES {
+        return false;
+    }
+    if !is_lower_or_digit(byte_at(in raw, start)) {
+        return false;
+    }
+    if byte_at(in raw, wrapping_sub(end, 1)) == ASCII_AT {
+        return false;
+    }
+    let mut at_count: u64 = 0;
+    for i in start..end {
+        let b: u8 = byte_at(in raw, i);
+        if !is_key_char(b) {
+            return false;
+        }
+        if b == ASCII_AT {
+            at_count = wrapping_add(at_count, 1);
+            if at_count > 1 {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn valid_value_range(in raw: Slice[u8], start: u64, end: u64) -> bool {
+    let len: u64 = wrapping_sub(end, start);
+    if len == 0 || len > MAX_VALUE_BYTES {
+        return false;
+    }
+    if byte_at(in raw, wrapping_sub(end, 1)) == ASCII_SPACE {
+        return false;
+    }
+    for i in start..end {
+        let b: u8 = byte_at(in raw, i);
+        if b < ASCII_SPACE || b > ASCII_TILDE || b == ASCII_COMMA || b == ASCII_EQ {
+            return false;
+        }
+    }
+    true
+}
+
+fn keys_equal(in raw: Slice[u8], a_start: u64, b_start: u64, len: u64) -> bool {
+    for i in 0..len {
+        if byte_at(in raw, wrapping_add(a_start, i)) != byte_at(in raw, wrapping_add(b_start, i)) {
+            return false;
+        }
+    }
+    true
+}
+
+// Parses and validates a W3C `tracestate` header into `r#out` (members
+// joined by `,` without surrounding OWS) and writes its byte length to
+// `out_len`.
+pub fn parse_tracestate(in raw: Slice[u8], inout r#out: Slice[u8], inout out_len: u64) -> u64 {
+    let n: u64 = raw.len();
+    if n > MAX_BYTES {
+        return TS_TOO_LONG;
+    }
+    if r#out.len() < n {
+        return TS_TOO_LONG;
+    }
+    let mut key_starts: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut key_lens: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut out_pos: u64 = 0;
+    let mut seg_start: u64 = 0;
+    loop {
+        let mut seg_end: u64 = seg_start;
+        loop {
+            if seg_end >= n || byte_at(in raw, seg_end) == ASCII_COMMA {
+                break;
+            }
+            seg_end = wrapping_add(seg_end, 1);
+        }
+        let mut start: u64 = seg_start;
+        let mut end: u64 = seg_end;
+        loop {
+            if start >= end || !is_ows(byte_at(in raw, start)) {
+                break;
+            }
+            start = wrapping_add(start, 1);
+        }
+        loop {
+            if end <= start || !is_ows(byte_at(in raw, wrapping_sub(end, 1))) {
+                break;
+            }
+            end = wrapping_sub(end, 1);
+        }
+        if start < end {
+            let mut eq: u64 = start;
+            let mut found_eq: bool = false;
+            for i in start..end {
+                if byte_at(in raw, i) == ASCII_EQ {
+                    eq = i;
+                    found_eq = true;
+                    break;
+                }
+            }
+            if !found_eq {
+                return TS_EMPTY_MEMBER;
+            }
+            if !valid_key_range(in raw, start, eq) {
+                return TS_BAD_KEY;
+            }
+            if !valid_value_range(in raw, wrapping_add(eq, 1), end) {
+                return TS_BAD_VALUE;
+            }
+            let klen: u64 = wrapping_sub(eq, start);
+            for j in 0..key_starts.len() {
+                if u64_at(in key_lens, j) == klen
+                    && keys_equal(in raw, u64_at(in key_starts, j), start, klen)
+                {
+                    return TS_DUPLICATE_KEY;
+                }
+            }
+            key_starts.push(start);
+            key_lens.push(klen);
+            if key_starts.len() > MAX_MEMBERS {
+                return TS_TOO_MANY_MEMBERS;
+            }
+            if out_pos > 0 {
+                r#out.try_fill(out_pos, wrapping_add(out_pos, 1), ASCII_COMMA);
+                out_pos = wrapping_add(out_pos, 1);
+            }
+            let member_len: u64 = wrapping_sub(end, start);
+            r#out.try_copy_from(out_pos, in raw[start..end]);
+            out_pos = wrapping_add(out_pos, member_len);
+        }
+        if seg_end >= n {
+            break;
+        }
+        seg_start = wrapping_add(seg_end, 1);
+    }
+    out_len = out_pos;
+    TS_OK
+}
