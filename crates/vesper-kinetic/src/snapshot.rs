@@ -131,6 +131,12 @@ pub fn hash_world(tick: u64, bodies: &TiledBodies) -> WorldHashes {
             bodies.collider(i),
             bodies.layer_mask(i),
         ];
+        #[cfg(vesper_port)]
+        {
+            let ok = crate::port::snapshot_body_record_encode(&words, &mut record);
+            debug_assert!(ok);
+        }
+        #[cfg(not(vesper_port))]
         for (chunk, w) in record.as_chunks_mut::<4>().0.iter_mut().zip(words) {
             chunk.copy_from_slice(&w.to_le_bytes());
         }

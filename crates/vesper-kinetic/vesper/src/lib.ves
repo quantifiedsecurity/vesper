@@ -909,3 +909,96 @@ pub fn snapshot_header_decode(
     }
     true
 }
+
+// ---------------------------------------------------------------------------
+// snapshot.rs `hash_world`: 40-byte little-endian body record packing (10 u32 words).
+
+const SNAPSHOT_BODY_WORDS: u64 = 10;
+const SNAPSHOT_BODY_RECORD_LEN: u64 = 40;
+
+pub fn snapshot_body_record_encode(in words: Slice[u32], inout dst: Slice[u8]) -> bool {
+    if words.len() != SNAPSHOT_BODY_WORDS || dst.len() != SNAPSHOT_BODY_RECORD_LEN {
+        return false;
+    }
+    let mut i: u64 = 0;
+    loop {
+        if i >= SNAPSHOT_BODY_WORDS {
+            break;
+        }
+        let w = match words.try_get(i) {
+            Option::Some(x) => x,
+            Option::None => 0,
+        };
+        snap_write_le_u64(inout dst, wrapping_mul(i, 4), widen_u64(w), 4);
+        i = wrapping_add(i, 1);
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// rollback.rs `SnapshotRing`: capacity, world validation, and ring slot selection.
+
+const ROLLBACK_MAX_CAPACITY: u64 = 65536;
+const ROLLBACK_OK: u8 = 0;
+const ROLLBACK_FOREIGN_WORLD: u8 = 1;
+const ROLLBACK_WORLD_SHAPE: u8 = 2;
+const ROLLBACK_RING_FULL: u64 = 0xffffffffffffffff;
+
+pub fn rollback_capacity_ok(capacity: u64) -> bool {
+    capacity != 0 && capacity <= ROLLBACK_MAX_CAPACITY
+}
+
+pub fn rollback_check_world(
+    world_id: u64,
+    ring_world_id: u64,
+    body_count: u64,
+    ring_body_count: u64
+) -> u8 {
+    if world_id != ring_world_id {
+        return ROLLBACK_FOREIGN_WORLD;
+    }
+    if body_count != ring_body_count {
+        return ROLLBACK_WORLD_SHAPE;
+    }
+    ROLLBACK_OK
+}
+
+pub fn rollback_find_free_slot(in occupied: Slice[u8], next: u64) -> u64 {
+    let n = occupied.len();
+    if n == 0 {
+        return ROLLBACK_RING_FULL;
+    }
+    let start = if next >= n { 0 } else { next };
+    let mut s: u64 = start;
+    loop {
+        if s >= n {
+            break;
+        }
+        if snap_g8(in occupied, s) == 0 {
+            return s;
+        }
+        s = wrapping_add(s, 1);
+    }
+    s = 0;
+    loop {
+        if s >= start {
+            break;
+        }
+        if snap_g8(in occupied, s) == 0 {
+            return s;
+        }
+        s = wrapping_add(s, 1);
+    }
+    ROLLBACK_RING_FULL
+}
+
+pub fn rollback_next_slot(slot: u64, capacity: u64) -> u64 {
+    if capacity == 0 {
+        return 0;
+    }
+    let next = wrapping_add(slot, 1);
+    if next >= capacity {
+        return 0;
+    }
+    next
+}

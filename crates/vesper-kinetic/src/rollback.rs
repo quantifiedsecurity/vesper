@@ -121,7 +121,11 @@ impl SnapshotRing {
     /// restores that world, so restored collider ids and joint indices always
     /// refer to the tables they were captured with.
     pub fn new(world: &World, capacity: usize) -> Result<Self, RollbackError> {
-        if capacity == 0 || capacity > usize::from(u16::MAX) + 1 {
+        #[cfg(vesper_port)]
+        let cap_ok = crate::port::rollback_capacity_ok(capacity as u64);
+        #[cfg(not(vesper_port))]
+        let cap_ok = capacity != 0 && capacity <= usize::from(u16::MAX) + 1;
+        if !cap_ok {
             return Err(RollbackError::InvalidCapacity(capacity));
         }
         let tiles = world.bodies.tiles.len();
@@ -142,22 +146,54 @@ impl SnapshotRing {
     }
 
     fn check_world(&self, world: &World) -> Result<(), RollbackError> {
-        if world.id != self.world_id {
-            return Err(RollbackError::ForeignWorld);
+        #[cfg(vesper_port)]
+        {
+            match crate::port::rollback_check_world(
+                world.id,
+                self.world_id,
+                world.bodies.len() as u64,
+                self.body_count as u64,
+            ) {
+                0 => Ok(()),
+                1 => Err(RollbackError::ForeignWorld),
+                _ => Err(RollbackError::WorldShape {
+                    expected: self.body_count,
+                    found: world.bodies.len(),
+                }),
+            }
         }
-        if world.bodies.len() != self.body_count {
-            return Err(RollbackError::WorldShape {
-                expected: self.body_count,
-                found: world.bodies.len(),
-            });
+        #[cfg(not(vesper_port))]
+        {
+            if world.id != self.world_id {
+                return Err(RollbackError::ForeignWorld);
+            }
+            if world.bodies.len() != self.body_count {
+                return Err(RollbackError::WorldShape {
+                    expected: self.body_count,
+                    found: world.bodies.len(),
+                });
+            }
+            Ok(())
         }
-        Ok(())
     }
 
     /// Copy `world` into a free slot (`capture_checkpoint`).
     pub fn capture(&mut self, world: &World) -> Result<RollbackTicket, RollbackError> {
         self.check_world(world)?;
         let n = self.slots.len();
+        #[cfg(vesper_port)]
+        let slot = {
+            let mut occupied = [0u8; 65536];
+            for (i, s) in self.slots.iter().enumerate() {
+                occupied[i] = u8::from(s.occupied);
+            }
+            let found = crate::port::rollback_find_free_slot(&occupied[..n], self.next as u64);
+            if found == u64::MAX {
+                return Err(RollbackError::RingFull);
+            }
+            found as usize
+        };
+        #[cfg(not(vesper_port))]
         let slot = (0..n)
             .map(|k| (self.next + k) % n)
             .find(|&s| !self.slots[s].occupied)
@@ -166,7 +202,14 @@ impl SnapshotRing {
         entry.tiles.copy_from_slice(&world.bodies.tiles);
         entry.tick = world.tick;
         entry.occupied = true;
-        self.next = (slot + 1) % n;
+        #[cfg(vesper_port)]
+        {
+            self.next = crate::port::rollback_next_slot(slot as u64, n as u64) as usize;
+        }
+        #[cfg(not(vesper_port))]
+        {
+            self.next = (slot + 1) % n;
+        }
         Ok(RollbackTicket {
             saved_tick: world.tick,
             ring_slot: slot as u16,
