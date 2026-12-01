@@ -34,8 +34,8 @@ use @vesper/ast::{
     Ast, AdtNode, EffectDeclNode, FnNode, ItemNode, TraitNode, UseNameNode, UseNode, VariantNode,
     list_at, list_len, none as ast_none
 };
-use @vesper/check-data::util::{stage2_heap_mark, stage2_heap_reset, stage2_heap_swap};
-use @vesper/ast::lower::{L, lower_source, lower_package_source_perm, lower_package_source_tests};
+use @vesper/check-data::util::{stage2_heap_limit, stage2_heap_mark, stage2_heap_reset, stage2_heap_swap};
+use @vesper/ast::lower::{L, PARSE_AST_MIN_ROOM, lower_source, lower_package_source_perm, lower_package_source_tests};
 use @vesper-std/arena::{idx_from_raw};
 use @vesper-std/intern::{symbol_from_id};
 use self::constants::{collect_constants};
@@ -552,20 +552,12 @@ pub fn collect_all(inout loader: St, in input: Str) {
     collect_all_bytes(inout loader, in input.as_bytes());
 }
 
+const PARSE_AST_SLAB_BYTES: u64 = 256 * 1024 * 1024;
+
 pub fn collect_all_bytes(inout loader: St, in input: Slice[u8]) {
     let has_perm = stage2_heap_mark() != 0;
-    let mut ast_perm_buf = ChunkSeq::new[u8]();
-    let ast_perm_end = if has_perm {
-        ast_perm_buf.reserve(268435456);
-        stage2_heap_mark()
-    } else {
-        0
-    };
-    let mut ast_perm = if has_perm {
-        wrapping_sub(ast_perm_end, 268435456)
-    } else {
-        0
-    };
+    let mut ast_perm: u64 = 0;
+    let mut ast_perm_end: u64 = 0;
     for module in 0..loader.mod_pkg.len() {
         let maybe_start = loader.mod_text_start.try_get(module);
         let maybe_end = loader.mod_text_end.try_get(module);
@@ -583,6 +575,18 @@ pub fn collect_all_bytes(inout loader: St, in input: Slice[u8]) {
                 Option::None => lower_source(in ""),
             }
         } else {
+            // Keep earlier ASTs in place. Once their slab is full, a fresh
+            // slab lets subsequent parses keep reclaiming their scratch.
+            if has_perm && wrapping_sub(ast_perm_end, ast_perm) < PARSE_AST_MIN_ROOM {
+                let top = stage2_heap_mark();
+                let limit = stage2_heap_limit();
+                if limit > top && wrapping_sub(limit, top) > PARSE_AST_SLAB_BYTES {
+                    let mut slab = ChunkSeq::new[u8]();
+                    slab.reserve(PARSE_AST_SLAB_BYTES);
+                    ast_perm_end = stage2_heap_mark();
+                    ast_perm = wrapping_sub(ast_perm_end, PARSE_AST_SLAB_BYTES);
+                }
+            }
             lower_package_source_perm(
                 in input[start..end],
                 inout ast_perm,
