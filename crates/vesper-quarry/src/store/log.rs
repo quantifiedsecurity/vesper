@@ -558,6 +558,10 @@ impl StoreLog {
     }
     /// Bytes used in the current region, including the unflushed buffer.
     pub fn region_used(&self) -> u64 {
+        crate::port::binding::sl_region_used(self.cur_end, self.buffer.len() as u64)
+    }
+    #[cfg(test)]
+    fn region_used_reference(&self) -> u64 {
         self.cur_end + self.buffer.len() as u64
     }
     /// Buffers a group of records atomically (all or none fit the region)
@@ -1341,6 +1345,69 @@ mod header_differential {
         ratios.sort_by(|a, b| a.partial_cmp(b).unwrap());
         println!(
             "store_log::offsets port/rust median {:.3}x [{:.3}, {:.3}]",
+            ratios[EPOCHS / 2],
+            ratios[0],
+            ratios[EPOCHS - 1]
+        );
+    }
+
+    #[test]
+    fn vesper_region_used_matches_reference() {
+        let mut l = StoreLog::recovering(
+            &LogScan {
+                records: Vec::new(),
+                tail: None,
+                prev_needed: false,
+                hseq: 1,
+                next_lsn: 1,
+                cur_gen: 1,
+            },
+            1 << 20,
+        );
+        l.buffer.extend_from_slice(&[0u8; 64]);
+        assert_eq!(l.region_used(), l.region_used_reference());
+    }
+
+    #[test]
+    #[ignore = "ABBA benchmark"]
+    fn abba_region_used() {
+        use std::hint::black_box;
+        use std::time::Instant;
+        const ITERS: usize = 50_000;
+        const EPOCHS: usize = 11;
+        let mut l = StoreLog::recovering(
+            &LogScan {
+                records: Vec::new(),
+                tail: None,
+                prev_needed: false,
+                hseq: 1,
+                next_lsn: 1,
+                cur_gen: 1,
+            },
+            1 << 20,
+        );
+        l.buffer.extend_from_slice(&[0u8; 64]);
+        let time = |f: &dyn Fn()| {
+            let t = Instant::now();
+            for _ in 0..ITERS {
+                f();
+            }
+            t.elapsed().as_secs_f64()
+        };
+        let port = || {
+            let _ = black_box(black_box(&l).region_used());
+        };
+        let rust = || {
+            let _ = black_box(black_box(&l).region_used_reference());
+        };
+        let mut ratios = Vec::new();
+        for _ in 0..EPOCHS {
+            let (a1, b1, b2, a2) = (time(&port), time(&rust), time(&rust), time(&port));
+            ratios.push((a1 + a2) / (b1 + b2));
+        }
+        ratios.sort_by(f64::total_cmp);
+        println!(
+            "store_log::region_used port/rust median {:.3}x [{:.3}, {:.3}]",
             ratios[EPOCHS / 2],
             ratios[0],
             ratios[EPOCHS - 1]

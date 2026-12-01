@@ -426,6 +426,12 @@ impl Wal {
         ))
     }
     pub fn resume(scan: &Scan, max_bytes: u64) -> Self {
+        let next =
+            crate::port::binding::wal_resume_next_lsn(scan.base_lsn, scan.records.len() as u64);
+        Self::at(scan.seq, scan.base_lsn, next, scan.valid_end, max_bytes)
+    }
+    #[cfg(test)]
+    fn resume_reference(scan: &Scan, max_bytes: u64) -> Self {
         let next = scan.base_lsn + scan.records.len() as u64;
         Self::at(scan.seq, scan.base_lsn, next, scan.valid_end, max_bytes)
     }
@@ -1118,6 +1124,67 @@ mod tests {
         ratios.sort_by(|a, b| a.partial_cmp(b).unwrap());
         println!(
             "wal::release port/rust median {:.3}x [{:.3}, {:.3}]",
+            ratios[EPOCHS / 2],
+            ratios[0],
+            ratios[EPOCHS - 1]
+        );
+    }
+
+    #[test]
+    fn vesper_wal_resume_matches_reference() {
+        let scan = Scan {
+            seq: 3,
+            base_lsn: 10,
+            valid_end: HEADER_BYTES + 128,
+            file_len: 1024,
+            tail: None,
+            records: vec![
+                (10, LogRecord::Commit { txn: 1, prev: 0 }),
+                (11, LogRecord::End { txn: 1, prev: 10 }),
+            ],
+        };
+        let a = Wal::resume(&scan, 1024);
+        let b = Wal::resume_reference(&scan, 1024);
+        assert_eq!(a.next_lsn(), b.next_lsn());
+        assert_eq!(a.durable_lsn(), b.durable_lsn());
+        assert_eq!(a.base_lsn(), b.base_lsn());
+        assert_eq!(a.used(), b.used());
+    }
+
+    #[test]
+    #[ignore = "ABBA benchmark"]
+    fn abba_wal_resume() {
+        const ITERS: usize = 50_000;
+        const EPOCHS: usize = 11;
+        let scan = Scan {
+            seq: 3,
+            base_lsn: 10,
+            valid_end: HEADER_BYTES + 128,
+            file_len: 1024,
+            tail: None,
+            records: vec![(10, LogRecord::Commit { txn: 1, prev: 0 })],
+        };
+        let time = |f: &dyn Fn()| {
+            let t = std::time::Instant::now();
+            for _ in 0..ITERS {
+                f();
+            }
+            t.elapsed().as_secs_f64()
+        };
+        let port = || {
+            let _ = std::hint::black_box(Wal::resume(std::hint::black_box(&scan), 1024));
+        };
+        let rust = || {
+            let _ = std::hint::black_box(Wal::resume_reference(std::hint::black_box(&scan), 1024));
+        };
+        let mut ratios = Vec::new();
+        for _ in 0..EPOCHS {
+            let (a1, b1, b2, a2) = (time(&port), time(&rust), time(&rust), time(&port));
+            ratios.push((a1 + a2) / (b1 + b2));
+        }
+        ratios.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        println!(
+            "wal::resume port/rust median {:.3}x [{:.3}, {:.3}]",
             ratios[EPOCHS / 2],
             ratios[0],
             ratios[EPOCHS - 1]
