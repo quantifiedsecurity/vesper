@@ -127,6 +127,29 @@ fn main() -> u64 {
 }
 
 #[test]
+fn generator_initializes_range_and_delegate_sources_once() {
+    let source = r#"
+gen fn child(value: u64) -> u64 { yield value; }
+gen fn parent() -> u64 {
+    let mut start: u64 = 9;
+    for value in start..{ start = 12; yield start; 11u64 } {
+        yield value;
+    }
+    yield from { yield 1; child(10) };
+}
+fn main() -> u64 {
+    let mut total: u64 = 0;
+    for value in parent() { total = wrapping_add(total, value); }
+    total
+}
+"#;
+    assert_eq!(
+        differential("generator_range_and_delegate_sources", source),
+        42
+    );
+}
+
+#[test]
 fn generator_rejects_suspension_across_a_call_loan() {
     let parsed = parser::parse(
         r#"

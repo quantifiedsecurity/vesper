@@ -1050,12 +1050,15 @@ impl<'a> Bindings<'a> {
             }
             ExprKind::Loop(body) => self.rename(body, names),
             ExprKind::For { pat, iter, body }
-                if contains_yield(body) && matches!(iter.kind, ExprKind::Range { .. }) =>
+                if matches!(iter.kind, ExprKind::Range { .. })
+                    && (contains_yield(body) || contains_yield(iter)) =>
             {
-                walk_names(iter, &mut visit, &mut |_| true, names);
-                let ExprKind::Range { start, end, .. } = &iter.kind else {
+                let ExprKind::Range { start, end, .. } = &mut iter.kind else {
                     unreachable!()
                 };
+                let prefix = [&**start, &**end].into_iter().rposition(contains_yield);
+                let prelude =
+                    self.split_operands([&mut **start, &mut **end].into_iter(), prefix, names);
                 let ty = if matches!(start.kind, ExprKind::Literal(Literal::Int(_))) {
                     self.simple_type(end)
                 } else {
@@ -1074,6 +1077,7 @@ impl<'a> Bindings<'a> {
                 let mut names = names.clone();
                 self.rename_pattern(pat, &mut names, &ty, false);
                 self.rename(body, &names);
+                self.prepend(value, prelude);
             }
             ExprKind::For { pat, iter, body } if contains_yield(body) => {
                 walk_names(iter, &mut visit, &mut |_| true, names);
@@ -1122,7 +1126,11 @@ impl<'a> Bindings<'a> {
                 };
             }
             ExprKind::Unary(op, operand) if op == DELEGATE_MARKER => {
-                walk_names(operand, &mut visit, &mut |_| true, names);
+                if contains_yield(operand) {
+                    self.rename(operand, names);
+                } else {
+                    walk_names(operand, &mut visit, &mut |_| true, names);
+                }
                 let ty = self.simple_type(operand);
                 let span = value.span.clone();
                 let source = self.local(&ty, true, &span);
