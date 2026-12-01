@@ -600,8 +600,9 @@ fn oversized_sources_match_the_default_compiler() {
     assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
 }
 
-/// A `Loom.toml` the loader cannot decode: `vesper check` prints the manifest
-/// error `Loom.toml: <message>` the default compiler prints, for the root
+/// A `Loom.toml` the loader cannot decode or validate: `vesper check` prints the
+/// manifest errors (`Loom.toml: <message>`, or `<subject>: <message>` per
+/// validation diagnostic) the default compiler prints, for the root
 /// package and for a dependency, with the graph read in Vesper (none handed
 /// back).
 #[test]
@@ -619,6 +620,22 @@ fn manifest_syntax_errors_match_the_default_compiler() {
         (
             "unknown_field",
             "[package]\nname = \"@bad/dep\"\nversion = \"0.1.0\"\nbogus = true\n",
+        ),
+        (
+            "network_sandbox",
+            "[package]\nname = \"@bad/dep\"\nversion = \"0.1.0\"\n\n[build-sandbox]\nallow_network = true\n",
+        ),
+        (
+            "invalid_feature_name",
+            "[package]\nname = \"@bad/dep\"\nversion = \"0.1.0\"\n\n[features.\"Bad Name\"]\n",
+        ),
+        (
+            "undeclared_feature_dependency",
+            "[package]\nname = \"@bad/dep\"\nversion = \"0.1.0\"\n\n[features.f]\ndeps = [\"@nope/x\"]\n",
+        ),
+        (
+            "several_errors",
+            "[package]\nname = \"@bad/dep\"\nversion = \"0.1.0\"\n\n[build-sandbox]\nallow_network = true\n\n[features.\"Bad Name\"]\ndeps = [\"@nope/x\"]\nfeatures = [\"missing\"]\n",
         ),
     ];
     let mut mismatches = vec![];
