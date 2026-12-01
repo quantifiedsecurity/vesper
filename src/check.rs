@@ -995,11 +995,37 @@ pub(crate) fn check_core(
     check_core_with_ir(module, traits, None)
 }
 
+/// One round of [`check_core_with_ir`]: the result, or the module a
+/// desugaring rewrote it into, to check next.
+enum Round {
+    Done((Checked, SourceTable<String>)),
+    Again(Module),
+}
+
+/// Checks `module`, re-checking each desugared rewrite of it until none
+/// applies. Each round's world and checker state are dropped before the
+/// next round starts, so only one round is live at a time.
 pub(crate) fn check_core_with_ir(
     module: &Module,
     traits: Option<&dyn TraitCalls>,
-    retained: Option<&mut Option<crate::ir::Program>>,
+    mut retained: Option<&mut Option<crate::ir::Program>>,
 ) -> (Checked, SourceTable<String>) {
+    let mut round = check_core_round(module, traits, retained.as_deref_mut());
+    loop {
+        match round {
+            Round::Done(result) => return result,
+            Round::Again(next) => {
+                round = check_core_round(&next, traits, retained.as_deref_mut());
+            }
+        }
+    }
+}
+
+fn check_core_round(
+    module: &Module,
+    traits: Option<&dyn TraitCalls>,
+    retained: Option<&mut Option<crate::ir::Program>>,
+) -> Round {
     // Module constants (§2.2): every use is a call of the constant.
     let with_consts = crate::arrays::lower_consts(module);
     let module = with_consts.as_ref().unwrap_or(module);
@@ -1132,7 +1158,7 @@ pub(crate) fn check_core_with_ir(
         .iter()
         .any(|d| matches!(d.code.as_str(), "E0143" | "E0144"))
     {
-        return (finish_check(world, diagnostics), resolved);
+        return Round::Done((finish_check(world, diagnostics), resolved));
     }
     if !for_plans.is_empty() {
         // Check the index loops `for` over a sequence means instead
@@ -1145,17 +1171,13 @@ pub(crate) fn check_core_with_ir(
             .max()
             .unwrap_or(0)
             + 1;
-        return check_core_with_ir(
-            &for_sequences::desugar(module, &for_plans, after),
-            traits,
-            retained,
-        );
+        return Round::Again(for_sequences::desugar(module, &for_plans, after));
     }
     if let Some(module) = script_pipes
         .as_ref()
         .and_then(|sites| script_ops::lower_pipes(module, sites))
     {
-        return check_core_with_ir(&module, traits, retained);
+        return Round::Again(module);
     }
     if !view_args.is_empty() {
         let after = world
@@ -1167,7 +1189,7 @@ pub(crate) fn check_core_with_ir(
             .unwrap_or(0)
             + 1;
         if let Some(module) = script_ops::lower_view_args(module, &view_args, after) {
-            return check_core_with_ir(&module, traits, retained);
+            return Round::Again(module);
         }
     }
     if !early_tries.is_empty() {
@@ -1180,11 +1202,7 @@ pub(crate) fn check_core_with_ir(
             .max()
             .unwrap_or(0)
             + 1;
-        return check_core_with_ir(
-            &try_option::desugar(module, &early_tries, after),
-            traits,
-            retained,
-        );
+        return Round::Again(try_option::desugar(module, &early_tries, after));
     }
     // Field paths through sequence elements and calls that borrow two
     // elements of one sequence mean element views (§13): check those
@@ -1199,7 +1217,7 @@ pub(crate) fn check_core_with_ir(
         + 1;
     if struct_updates && diagnostics.is_empty() {
         match struct_updates::desugar(module, &world, after) {
-            Ok(Some(rewritten)) => return check_core_with_ir(&rewritten, traits, retained),
+            Ok(Some(rewritten)) => return Round::Again(rewritten),
             Ok(None) => diagnostics.push(Diagnostic::new(
                 "E0204",
                 "struct update could not be lowered",
@@ -1210,7 +1228,7 @@ pub(crate) fn check_core_with_ir(
     }
     if let Some(rewritten) = crate::seq::element_paths::desugar(module, &world, &world.types, after)
     {
-        return check_core_with_ir(&rewritten, traits, retained);
+        return Round::Again(rewritten);
     }
     if traits.is_none() {
         {
@@ -1244,7 +1262,7 @@ pub(crate) fn check_core_with_ir(
             }
         }
     }
-    (finish_check(world, diagnostics), resolved)
+    Round::Done((finish_check(world, diagnostics), resolved))
 }
 
 fn finish_check(world: World, mut diagnostics: Vec<Diagnostic>) -> Checked {
