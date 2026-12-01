@@ -541,7 +541,7 @@ fn closure_sink_parameters_and_function_value_calls_follow_checker_modes() {
     let mut client = Client::start(LensConfig::default());
     let uri = "untitled:closure.ves";
     let text = with_main(
-        "    let f: fn @copy (sink WriteTxn) -> u64 = | sink t: WriteTxn | t.commit();\n    let tx = open_txn(1);\n    f(tx)\n",
+        "    let f: fn @copy (sink WriteTxn) -> u64 = | sink t: WriteTxn | t.commit();\n    let tx = open_txn(1);\n    f(sink tx)\n",
     );
     let published = client.open(uri, &text);
     assert_eq!(published["vesper"]["status"], "checked", "{published}");
@@ -557,7 +557,7 @@ fn closure_sink_parameters_and_function_value_calls_follow_checker_modes() {
             "end":{"line":200,"character":0}}}),
     );
     let response = client.response(id);
-    let (call_line, _) = position_of(&text, "f(tx)");
+    let (call_line, _) = position_of(&text, "f(sink tx)");
     let labels: Vec<_> = response["result"]
         .as_array()
         .unwrap()

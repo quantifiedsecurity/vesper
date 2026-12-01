@@ -195,6 +195,7 @@ mod tests {
         assert!(denied.iter().any(|d| d.code == "E0143"), "{denied:?}");
         let allowed = source
             .replace("alter $p:place", "alter inout $p:place")
+            .replace("change($p)", "change(inout $p)")
             .replace("alter n {}", "alter inout n {}");
         let errors = diagnostics(&allowed);
         assert!(errors.is_empty(), "{errors:?}");
