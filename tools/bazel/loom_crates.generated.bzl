@@ -93,18 +93,6 @@ LOOM_CRATES = {
             directory = "vesper",
         ),
     ],
-    "crates/vesper-chrono": [
-        struct(
-            name = "perf_package_aarch64",
-            directory = "vesper-perf/aarch64",
-            vsys = ["perf.vsys"],
-        ),
-        struct(
-            name = "perf_package_x86_64",
-            directory = "vesper-perf/x86_64",
-            vsys = ["perf.vsys"],
-        ),
-    ],
     "crates/vesper-chrono/vesper": [
         struct(
             name = "package",
@@ -118,6 +106,18 @@ LOOM_CRATES = {
             name = "bundle_package",
             directory = "bundle",
             deps = ["//packages/vesper-std/hash:package"],
+        ),
+    ],
+    "crates/vesper-chrono": [
+        struct(
+            name = "perf_package_aarch64",
+            directory = "vesper-perf/aarch64",
+            vsys = ["perf.vsys"],
+        ),
+        struct(
+            name = "perf_package_x86_64",
+            directory = "vesper-perf/x86_64",
+            vsys = ["perf.vsys"],
         ),
     ],
     "crates/vesper-crucible": [
@@ -683,11 +683,6 @@ LOOM_CRATES = {
     ],
     "crates/vesper-pulse/vesper": [
         struct(
-            name = "epoll_package",
-            directory = "epoll",
-            deps = ["//crates/vesper-pulse/vesper:package"],
-        ),
-        struct(
             name = "package",
             directory = "",
             vsys = [
@@ -696,6 +691,11 @@ LOOM_CRATES = {
                 "pulse-macos-aarch64.vsys",
                 "pulse-windows-x86_64.vsys",
             ],
+        ),
+        struct(
+            name = "epoll_package",
+            directory = "epoll",
+            deps = ["//crates/vesper-pulse/vesper:package"],
         ),
     ],
     "crates/vesper-quarry": [
