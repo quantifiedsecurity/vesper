@@ -1922,40 +1922,95 @@ fn analyze(krate: Crate, limits: Limits) -> Result<Migration, MigrateError> {
         let carrier = if let Some(d) = bad {
             Err(Refusal::new(&item, RefusalReason::UnsupportedType, d))
         } else {
-            let unsigned = reprs.iter().find_map(|r| match r.as_str() {
-                "u8" => Some(Scalar::U8),
-                "u16" => Some(Scalar::U16),
-                "u32" => Some(Scalar::U32),
-                "u64" => Some(Scalar::U64),
-                _ => None,
-            });
-            match unsigned {
-                Some(s) => {
-                    let max = if s.bits() == 64 {
-                        u64::MAX as i128
-                    } else {
-                        (1i128 << s.bits()) - 1
-                    };
-                    if variants.iter().all(|(_, v)| (0..=max).contains(v)) {
-                        Ok(s)
-                    } else {
-                        Err(Refusal::new(
-                            &item,
-                            RefusalReason::UnsupportedType,
-                            "discriminant outside the carrier range",
-                        ))
+            #[cfg(feature = "vesper-port")]
+            {
+                let mut buf = Vec::new();
+                let mut starts = Vec::with_capacity(reprs.len());
+                let mut lens = Vec::with_capacity(reprs.len());
+                for r in &reprs {
+                    starts.push(buf.len() as u64);
+                    lens.push(r.len() as u64);
+                    buf.extend_from_slice(r.as_bytes());
+                }
+                let mut discr_u64 = Vec::with_capacity(variants.len());
+                let mut discr_in_u64 = Vec::with_capacity(variants.len());
+                for (_, v) in &variants {
+                    match u64::try_from(*v) {
+                        Ok(u) => {
+                            discr_u64.push(u);
+                            discr_in_u64.push(1);
+                        }
+                        Err(_) => {
+                            discr_u64.push(0);
+                            discr_in_u64.push(0);
+                        }
                     }
                 }
-                None if reprs.iter().any(|r| r.starts_with('i')) => Err(Refusal::new(
-                    &item,
-                    RefusalReason::ImplementationDefinedCarrier,
-                    "signed #[repr] carriers are not .vsys enum carriers (they must be unsigned)",
-                )),
-                None => Err(Refusal::new(
-                    &item,
-                    RefusalReason::ImplementationDefinedCarrier,
-                    "a Rust enum without #[repr(u8|u16|u32|u64)] has no stable ABI carrier",
-                )),
+                match crate::binding::migrate_rust_enum_carrier(
+                    &buf,
+                    &starts,
+                    &lens,
+                    &discr_u64,
+                    &discr_in_u64,
+                ) {
+                    1 => Ok(Scalar::U8),
+                    2 => Ok(Scalar::U16),
+                    3 => Ok(Scalar::U32),
+                    4 => Ok(Scalar::U64),
+                    5 => Err(Refusal::new(
+                        &item,
+                        RefusalReason::UnsupportedType,
+                        "discriminant outside the carrier range",
+                    )),
+                    6 => Err(Refusal::new(
+                        &item,
+                        RefusalReason::ImplementationDefinedCarrier,
+                        "signed #[repr] carriers are not .vsys enum carriers (they must be unsigned)",
+                    )),
+                    _ => Err(Refusal::new(
+                        &item,
+                        RefusalReason::ImplementationDefinedCarrier,
+                        "a Rust enum without #[repr(u8|u16|u32|u64)] has no stable ABI carrier",
+                    )),
+                }
+            }
+            #[cfg(not(feature = "vesper-port"))]
+            {
+                let unsigned = reprs.iter().find_map(|r| match r.as_str() {
+                    "u8" => Some(Scalar::U8),
+                    "u16" => Some(Scalar::U16),
+                    "u32" => Some(Scalar::U32),
+                    "u64" => Some(Scalar::U64),
+                    _ => None,
+                });
+                match unsigned {
+                    Some(s) => {
+                        let max = if s.bits() == 64 {
+                            u64::MAX as i128
+                        } else {
+                            (1i128 << s.bits()) - 1
+                        };
+                        if variants.iter().all(|(_, v)| (0..=max).contains(v)) {
+                            Ok(s)
+                        } else {
+                            Err(Refusal::new(
+                                &item,
+                                RefusalReason::UnsupportedType,
+                                "discriminant outside the carrier range",
+                            ))
+                        }
+                    }
+                    None if reprs.iter().any(|r| r.starts_with('i')) => Err(Refusal::new(
+                        &item,
+                        RefusalReason::ImplementationDefinedCarrier,
+                        "signed #[repr] carriers are not .vsys enum carriers (they must be unsigned)",
+                    )),
+                    None => Err(Refusal::new(
+                        &item,
+                        RefusalReason::ImplementationDefinedCarrier,
+                        "a Rust enum without #[repr(u8|u16|u32|u64)] has no stable ABI carrier",
+                    )),
+                }
             }
         };
         a.enum_carriers.insert(name.clone(), carrier.clone());

@@ -53,6 +53,7 @@ unsafe extern "C" {
     fn vesper_migrate_migrate_rust_classify_ref_param(static_ref: i64, inner_kind: i64, is_known_struct: i64) -> i64;
     fn vesper_migrate_migrate_rust_classify_repr(buf: *mut u64, starts: *mut u64, lens: *mut u64) -> i64;
     fn vesper_migrate_migrate_rust_classify_sys_value(rty_kind: i64, enum_state: i64) -> i64;
+    fn vesper_migrate_migrate_rust_enum_carrier(buf: *mut u64, starts: *mut u64, lens: *mut u64, discr_u64: *mut u64, discr_in_u64: *mut u64) -> i64;
     fn vesper_migrate_migrate_safe_idents_underscores(buf: *mut u64, starts: *mut u64, lens: *mut u64, out_underscores: *mut u64) -> i64;
     fn vesper_migrate_migrate_sorted_paths_antichain(buf: *mut u64, starts: *mut u64, lens: *mut u64, out_indices: *mut u64) -> i64;
     fn vesper_migrate_migrate_splitmix64_below_or_eq(state_buf: *mut u64, max: i64) -> i64;
@@ -432,6 +433,15 @@ pub fn migrate_rust_classify_sys_value(rty_kind: u8, enum_state: u8) -> u8 {
     // pointer is a live, writable buffer of the size the ABI requires, and
     // every handle passed is owned or borrowed as its mode requires.
     let raw = unsafe { vesper_migrate_migrate_rust_classify_sys_value(rty_kind as i64, enum_state as i64) };
+    raw as u8
+}
+
+/// Calls `migrate_rust_enum_carrier` of the Vesper library `migrate` (`vesper_migrate_migrate_rust_enum_carrier`).
+pub fn migrate_rust_enum_carrier(buf: &[u8], starts: &[u64], lens: &[u64], discr_u64: &[u64], discr_in_u64: &[u8]) -> u8 {
+    // SAFETY: `vesper_migrate_migrate_rust_enum_carrier` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(buf, |view_buf| vesper_port_abi::with_slice(starts, |view_starts| vesper_port_abi::with_slice(lens, |view_lens| vesper_port_abi::with_slice(discr_u64, |view_discr_u64| vesper_port_abi::with_slice(discr_in_u64, |view_discr_in_u64| unsafe { vesper_migrate_migrate_rust_enum_carrier(view_buf, view_starts, view_lens, view_discr_u64, view_discr_in_u64) })))));
     raw as u8
 }
 

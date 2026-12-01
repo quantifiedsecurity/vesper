@@ -2822,3 +2822,93 @@ pub fn migrate_synth_pointee_matches(
     }
     false
 }
+
+// Rust enum carrier selection & discriminant range check:
+// Returns:
+// 1: U8, 2: U16, 3: U32, 4: U64
+// 5: UnsupportedType (discriminant outside carrier range)
+// 6: ImplementationDefinedCarrier (signed #[repr(i*)])
+// 7: ImplementationDefinedCarrier (missing #[repr(u8|u16|u32|u64)])
+pub fn migrate_rust_enum_carrier(
+    in buf: Slice[u8],
+    in starts: Slice[u64],
+    in lens: Slice[u64],
+    in discr_u64: Slice[u64],
+    in discr_in_u64: Slice[u8],
+) -> u8 {
+    let mut carrier: u8 = 0;
+    let mut has_signed_i = false;
+    let n = starts.len();
+    let mut i: u64 = 0;
+    while i < n {
+        let start = match starts.try_get(i) {
+            Some(v) => v,
+            None => 0,
+        };
+        let len = match lens.try_get(i) {
+            Some(v) => v,
+            None => 0,
+        };
+        let b0 = match buf.try_get(start) {
+            Some(v) => v,
+            None => 0,
+        };
+        if len >= 1 && b0 == 105 {
+            has_signed_i = true;
+        }
+        if carrier == 0 && b0 == 117 {
+            let b1 = match buf.try_get(wrapping_add(start, 1)) {
+                Some(v) => v,
+                None => 0,
+            };
+            if len == 2 && b1 == 56 {
+                carrier = 1;
+            } else if len == 3 {
+                let b2 = match buf.try_get(wrapping_add(start, 2)) {
+                    Some(v) => v,
+                    None => 0,
+                };
+                if b1 == 49 && b2 == 54 {
+                    carrier = 2;
+                } else if b1 == 51 && b2 == 50 {
+                    carrier = 3;
+                } else if b1 == 54 && b2 == 52 {
+                    carrier = 4;
+                }
+            }
+        }
+        i = wrapping_add(i, 1);
+    }
+    if carrier == 0 {
+        if has_signed_i {
+            return 6;
+        }
+        return 7;
+    }
+    let max_val: u64 = if carrier == 1 {
+        255
+    } else if carrier == 2 {
+        65535
+    } else if carrier == 3 {
+        4294967295
+    } else {
+        18446744073709551615
+    };
+    let m = discr_in_u64.len();
+    let mut j: u64 = 0;
+    while j < m {
+        let ok_u64 = match discr_in_u64.try_get(j) {
+            Some(v) => v,
+            None => 0,
+        };
+        let v = match discr_u64.try_get(j) {
+            Some(x) => x,
+            None => 0,
+        };
+        if ok_u64 == 0 || v > max_val {
+            return 5;
+        }
+        j = wrapping_add(j, 1);
+    }
+    carrier
+}
