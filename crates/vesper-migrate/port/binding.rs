@@ -59,6 +59,8 @@ unsafe extern "C" {
     fn vesper_migrate_migrate_splitmix64_bytes(state_buf: *mut u64, max_len: i64, prefix: *mut u64, out: *mut u64) -> i64;
     fn vesper_migrate_migrate_splitmix64_next_u64(state_buf: *mut u64) -> i64;
     fn vesper_migrate_migrate_strip_comments(src: *mut u64, out: *mut u64) -> i64;
+    fn vesper_migrate_migrate_synth_pointee_matches(parsed_is_struct: i64, rendered_is_struct: i64, names_eq: i64, decls_match: i64) -> i64;
+    fn vesper_migrate_migrate_synth_value_matches(rendered_kind: i64, parsed_kind: i64, names_eq: i64, nullable_eq: i64) -> i64;
 }
 
 /// The sequence runtime of the Vesper library `migrate`.
@@ -485,4 +487,22 @@ pub fn migrate_strip_comments(src: &[u8], out: &mut [u8]) -> u64 {
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_slice(src, |view_src| vesper_port_abi::with_slice_mut(out, |view_out| unsafe { vesper_migrate_migrate_strip_comments(view_src, view_out) }));
     raw as u64
+}
+
+/// Calls `migrate_synth_pointee_matches` of the Vesper library `migrate` (`vesper_migrate_migrate_synth_pointee_matches`).
+pub fn migrate_synth_pointee_matches(parsed_is_struct: bool, rendered_is_struct: bool, names_eq: bool, decls_match: bool) -> bool {
+    // SAFETY: `vesper_migrate_migrate_synth_pointee_matches` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_migrate_migrate_synth_pointee_matches(parsed_is_struct as i64, rendered_is_struct as i64, names_eq as i64, decls_match as i64) };
+    raw != 0
+}
+
+/// Calls `migrate_synth_value_matches` of the Vesper library `migrate` (`vesper_migrate_migrate_synth_value_matches`).
+pub fn migrate_synth_value_matches(rendered_kind: u8, parsed_kind: u8, names_eq: bool, nullable_eq: bool) -> bool {
+    // SAFETY: `vesper_migrate_migrate_synth_value_matches` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_migrate_migrate_synth_value_matches(rendered_kind as i64, parsed_kind as i64, names_eq as i64, nullable_eq as i64) };
+    raw != 0
 }

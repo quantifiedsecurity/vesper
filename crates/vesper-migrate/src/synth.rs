@@ -519,6 +519,42 @@ fn hex(bytes: &[u8]) -> String {
         })
 }
 
+#[cfg(feature = "vesper-port")]
+fn value_matches(rendered: &SysValue, parsed: &ValueType) -> bool {
+    let rendered_kind = match rendered {
+        SysValue::Unit => 0u8,
+        SysValue::Bool => 1,
+        SysValue::Scalar(_) => 2,
+        SysValue::Enum(_) => 3,
+        SysValue::Address { .. } => 4,
+    };
+    let parsed_kind = match parsed {
+        ValueType::Unit => 0u8,
+        ValueType::Bool => 1,
+        ValueType::Scalar(_) => 2,
+        ValueType::Enum(_) => 3,
+        ValueType::Address { .. } => 4,
+        _ => 5,
+    };
+    let (names_eq, nullable_eq) = match (rendered, parsed) {
+        (SysValue::Scalar(a), ValueType::Scalar(b)) => (a == b, false),
+        (SysValue::Enum(a), ValueType::Enum(b)) => (a == b.name(), false),
+        (
+            SysValue::Address {
+                pointee: a,
+                nullable: x,
+            },
+            ValueType::Address {
+                pointee: b,
+                nullable: y,
+            },
+        ) => (a == b, x == y),
+        _ => (false, false),
+    };
+    crate::binding::migrate_synth_value_matches(rendered_kind, parsed_kind, names_eq, nullable_eq)
+}
+
+#[cfg(not(feature = "vesper-port"))]
 fn value_matches(rendered: &SysValue, parsed: &ValueType) -> bool {
     match (rendered, parsed) {
         (SysValue::Unit, ValueType::Unit) | (SysValue::Bool, ValueType::Bool) => true,
@@ -538,6 +574,32 @@ fn value_matches(rendered: &SysValue, parsed: &ValueType) -> bool {
     }
 }
 
+#[cfg(feature = "vesper-port")]
+fn pointee_matches(
+    parsed: &Pointee,
+    rendered: &SysPointee,
+    decls: &std::collections::BTreeMap<&str, &Declaration>,
+) -> bool {
+    let (parsed_is_struct, rendered_is_struct, names_eq, decls_match) = match (parsed, rendered) {
+        (Pointee::Scalar(x), SysPointee::Scalar(y)) => (false, false, x == y, false),
+        (Pointee::Struct(x), SysPointee::Struct(y)) => (
+            true,
+            true,
+            x.name() == y,
+            decls.get(y.as_str()).is_some_and(|d| x.declaration() == *d),
+        ),
+        (Pointee::Struct(_), SysPointee::Scalar(_)) => (true, false, false, false),
+        (Pointee::Scalar(_), SysPointee::Struct(_)) => (false, true, false, false),
+    };
+    crate::binding::migrate_synth_pointee_matches(
+        parsed_is_struct,
+        rendered_is_struct,
+        names_eq,
+        decls_match,
+    )
+}
+
+#[cfg(not(feature = "vesper-port"))]
 fn pointee_matches(
     parsed: &Pointee,
     rendered: &SysPointee,
