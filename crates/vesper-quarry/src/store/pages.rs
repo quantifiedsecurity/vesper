@@ -223,14 +223,59 @@ const META_BODY_AT: usize = META_LEN_AT + size_of::<u32>();
 const META_BODY_CAPACITY: usize = 256;
 
 // Column type tags of the meta page and of leaves.
+#[cfg(test)]
 const TAG_U64: u8 = 1;
+#[cfg(test)]
 const TAG_I64: u8 = 2;
+#[cfg(test)]
 const TAG_F64: u8 = 3;
+#[cfg(test)]
 const TAG_BOOL: u8 = 4;
+#[cfg(test)]
 const TAG_TEXT: u8 = 5;
+#[cfg(test)]
 const TAG_BYTES: u8 = 6;
 
+const SCALAR_U64: u64 = 0;
+const SCALAR_I64: u64 = 1;
+const SCALAR_F64: u64 = 2;
+const SCALAR_BOOL: u64 = 3;
+const SCALAR_TEXT: u64 = 4;
+const SCALAR_BYTES: u64 = 5;
+
+const TYPE_TAG_U64: u64 = 1;
+const TYPE_TAG_I64: u64 = 2;
+const TYPE_TAG_F64: u64 = 3;
+const TYPE_TAG_BOOL: u64 = 4;
+const TYPE_TAG_TEXT: u64 = 5;
+const TYPE_TAG_BYTES: u64 = 6;
+
 pub(crate) fn type_tag(t: ScalarType) -> u8 {
+    let code = match t {
+        ScalarType::U64 => SCALAR_U64,
+        ScalarType::I64 => SCALAR_I64,
+        ScalarType::F64 => SCALAR_F64,
+        ScalarType::Bool => SCALAR_BOOL,
+        ScalarType::Text => SCALAR_TEXT,
+        ScalarType::Bytes => SCALAR_BYTES,
+    };
+    crate::port::binding::store_pages_type_tag(code) as u8
+}
+pub(crate) fn tag_type(t: u8) -> Option<ScalarType> {
+    Some(
+        match crate::port::binding::store_pages_tag_type(u64::from(t)) {
+            TYPE_TAG_U64 => ScalarType::U64,
+            TYPE_TAG_I64 => ScalarType::I64,
+            TYPE_TAG_F64 => ScalarType::F64,
+            TYPE_TAG_BOOL => ScalarType::Bool,
+            TYPE_TAG_TEXT => ScalarType::Text,
+            TYPE_TAG_BYTES => ScalarType::Bytes,
+            _ => return None,
+        },
+    )
+}
+#[cfg(test)]
+pub(crate) fn type_tag_reference(t: ScalarType) -> u8 {
     match t {
         ScalarType::U64 => TAG_U64,
         ScalarType::I64 => TAG_I64,
@@ -240,7 +285,8 @@ pub(crate) fn type_tag(t: ScalarType) -> u8 {
         ScalarType::Bytes => TAG_BYTES,
     }
 }
-pub(crate) fn tag_type(t: u8) -> Option<ScalarType> {
+#[cfg(test)]
+pub(crate) fn tag_type_reference(t: u8) -> Option<ScalarType> {
     Some(match t {
         TAG_U64 => ScalarType::U64,
         TAG_I64 => ScalarType::I64,
@@ -4170,6 +4216,91 @@ mod internal_differential {
         ratios.sort_by(f64::total_cmp);
         println!(
             "store_pages::check_disk port/rust median {:.3}x [{:.3}, {:.3}]",
+            ratios[EPOCHS / 2],
+            ratios[0],
+            ratios[EPOCHS - 1]
+        );
+    }
+
+    #[test]
+    fn vesper_type_tag_and_tag_type_match_reference() {
+        for &s in &[
+            ScalarType::U64,
+            ScalarType::I64,
+            ScalarType::F64,
+            ScalarType::Bool,
+            ScalarType::Text,
+            ScalarType::Bytes,
+        ] {
+            assert_eq!(type_tag(s), type_tag_reference(s));
+        }
+        for t in 0u8..=10u8 {
+            assert_eq!(tag_type(t), tag_type_reference(t));
+        }
+    }
+
+    #[test]
+    #[ignore = "ABBA benchmark"]
+    fn abba_type_tag() {
+        use std::hint::black_box;
+        use std::time::Instant;
+        const ITERS: usize = 50_000;
+        const EPOCHS: usize = 11;
+        let time = |f: &dyn Fn()| {
+            let t = Instant::now();
+            for _ in 0..ITERS {
+                f();
+            }
+            t.elapsed().as_secs_f64()
+        };
+        let port = || {
+            let _ = black_box(type_tag(black_box(ScalarType::Text)));
+        };
+        let rust = || {
+            let _ = black_box(type_tag_reference(black_box(ScalarType::Text)));
+        };
+        let mut ratios = Vec::new();
+        for _ in 0..EPOCHS {
+            let (a1, b1, b2, a2) = (time(&port), time(&rust), time(&rust), time(&port));
+            ratios.push((a1 + a2) / (b1 + b2));
+        }
+        ratios.sort_by(f64::total_cmp);
+        println!(
+            "store_pages::type_tag port/rust median {:.3}x [{:.3}, {:.3}]",
+            ratios[EPOCHS / 2],
+            ratios[0],
+            ratios[EPOCHS - 1]
+        );
+    }
+
+    #[test]
+    #[ignore = "ABBA benchmark"]
+    fn abba_tag_type() {
+        use std::hint::black_box;
+        use std::time::Instant;
+        const ITERS: usize = 50_000;
+        const EPOCHS: usize = 11;
+        let time = |f: &dyn Fn()| {
+            let t = Instant::now();
+            for _ in 0..ITERS {
+                f();
+            }
+            t.elapsed().as_secs_f64()
+        };
+        let port = || {
+            let _ = black_box(tag_type(black_box(TAG_TEXT)));
+        };
+        let rust = || {
+            let _ = black_box(tag_type_reference(black_box(TAG_TEXT)));
+        };
+        let mut ratios = Vec::new();
+        for _ in 0..EPOCHS {
+            let (a1, b1, b2, a2) = (time(&port), time(&rust), time(&rust), time(&port));
+            ratios.push((a1 + a2) / (b1 + b2));
+        }
+        ratios.sort_by(f64::total_cmp);
+        println!(
+            "store_pages::tag_type port/rust median {:.3}x [{:.3}, {:.3}]",
             ratios[EPOCHS / 2],
             ratios[0],
             ratios[EPOCHS - 1]

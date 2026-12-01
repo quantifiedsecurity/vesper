@@ -828,6 +828,8 @@ unsafe extern "C" {
     fn vesper_quarry_store_pages_check_disk_route(b: *mut u64, id: i64, table: *mut u64, dst: *mut u64) -> i64;
     fn vesper_quarry_store_pages_format(b: *mut u64, id: i64, kind: i64, level: i64) -> i64;
     fn vesper_quarry_store_pages_seal(b: *mut u64, table: *mut u64) -> i64;
+    fn vesper_quarry_store_pages_tag_type(tag: i64) -> i64;
+    fn vesper_quarry_store_pages_type_tag(scalar_type: i64) -> i64;
     fn vesper_quarry_vaggregate_rows(result: *mut u64, prog: *mut u64, text: *mut u64) -> i64;
     fn vesper_quarry_vexecute(result: *mut u64, prog: *mut u64, text: *mut u64, extra: *mut u64) -> i64;
     fn vesper_quarry_wal_check_reserve(used: i64, reserved: i64, need: i64, reserve: i64, max_bytes: i64) -> i64;
@@ -1468,6 +1470,24 @@ pub fn store_pages_seal(b: &mut [u8], table: &[u32]) -> () {
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_slice_mut(b, |view_b| vesper_port_abi::with_slice(table, |view_table| unsafe { vesper_quarry_store_pages_seal(view_b, view_table) }));
     { let _ = raw; }
+}
+
+/// Calls `store_pages_tag_type` of the Vesper library `quarry` (`vesper_quarry_store_pages_tag_type`).
+pub fn store_pages_tag_type(tag: u64) -> u64 {
+    // SAFETY: `vesper_quarry_store_pages_tag_type` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_quarry_store_pages_tag_type(tag as i64) };
+    raw as u64
+}
+
+/// Calls `store_pages_type_tag` of the Vesper library `quarry` (`vesper_quarry_store_pages_type_tag`).
+pub fn store_pages_type_tag(scalar_type: u64) -> u64 {
+    // SAFETY: `vesper_quarry_store_pages_type_tag` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_quarry_store_pages_type_tag(scalar_type as i64) };
+    raw as u64
 }
 
 /// Calls `vaggregate_rows` of the Vesper library `quarry` (`vesper_quarry_vaggregate_rows`).
