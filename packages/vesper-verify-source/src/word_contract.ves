@@ -7,6 +7,8 @@ use @vesper/check-data::names::Names;
 use @vesper/check-lower-input::lowered_with_region_accounting;
 use @vesper/place-ir::dump_program;
 use @vesper/coma::receipt_stream::{Receipts, bind_program, seeded_trial, resolve_word};
+use self::replay::{Capture};
+use self::word_replay::{WordWitness, MAX_REPLAY_INPUT_BITS};
 use @vesper/front::util::{w32, integer_suffix_start};
 use @vesper/front::kinds::{
     k_eof, k_colon, k_lower, k_l_brace, k_r_brace, k_l_paren, k_r_paren, k_eq_eq, k_ne, k_lt, k_le,
@@ -820,6 +822,7 @@ pub fn check(
     let mut unused = ChunkSeq::new[u8]();
     let declarations = ChunkSeq::new[u8]();
     let mut receipts = seeded_trial(seed);
+    let mut capture = Capture::Disabled;
     verify(
         inout p,
         in src,
@@ -828,7 +831,8 @@ pub fn check(
         true,
         in declarations.as_slice(),
         inout unused,
-        inout receipts
+        inout receipts,
+        inout capture
     )
 }
 pub fn verify(
@@ -839,11 +843,18 @@ pub fn verify(
     proof: bool,
     in declarations: Slice[u8],
     inout erased: ChunkSeq[u8],
-    inout receipts: Receipts
+    inout receipts: Receipts,
+    inout capture: Capture
 ) -> (String, Report) {
     let invalid = unlocated(INVALID);
     let seed = receipts.seed;
     let function_start = w32(in p.tokens.start, p.pos);
+    let declaration = if self::boolean_contract::spells(in p, in src, in "pub") {
+        following(in p.tokens, p.pos)
+    } else {
+        p.pos
+    };
+    let name_start = w32(in p.tokens.start, following(in p.tokens, declaration));
     let signed = signature_word(in p, in src).signed;
     let name = match typed_signature(inout p, in src, proof, false, width, signed) {
         Option::Some(v) => v,
@@ -865,6 +876,7 @@ pub fn verify(
     let mut scoped = 0u64;
     let mut region_grade = self::word_effects::no_grade();
     let mut outcomes = ChunkSeq::new[self::place_word::ReturnPath]();
+    let mut runtime_source = String::new();
     if proof {
         outcomes.push(
             self::place_word::ReturnPath {
@@ -1067,6 +1079,15 @@ pub fn verify(
         ) {
             return (name, invalid);
         }
+        if capture == Capture::Requested
+            && !signed
+            && !p.option_result
+            && !has_loop
+            && w.g.inputs == (if bits == 0 { 1 } else { bits })
+            && bits <= MAX_REPLAY_INPUT_BITS
+        {
+            runtime_source = source;
+        }
         p.pos = clauses_at;
         p.last_end = signature_end;
     }
@@ -1202,6 +1223,7 @@ pub fn verify(
     if budget == 0 {
         return (name, unlocated(UNKNOWN));
     }
+    let post_end = goals.len();
     for bound in w.bounds {
         let active = bound.activation;
         let bad = match conjunction(inout w.g, active, opposite(bound.wire)) {
@@ -1248,7 +1270,11 @@ pub fn verify(
         budget,
         MAX_SOURCE_GATES
     );
-    for goal in goals {
+    for i in 0..goals.len() {
+        let goal = match goals.try_get(i) {
+            Option::Some(v) => v,
+            Option::None => return (name, invalid),
+        };
         if goal.wire == opposite(falsity) || goal.unconditional_wire == opposite(falsity) {
             continue;
         }
@@ -1317,6 +1343,28 @@ pub fn verify(
         }
         let result = resolve_word(in w.g, bad, budget, inout receipts);
         if result != UNSAT {
+            if result == SAT && i >= safety_count && i < post_end && runtime_source.len() != 0 {
+                let draft = WordWitness {
+                    arity: p.params.len(),
+                    width: width,
+                    inputs: 0,
+                    result: 0,
+                    name_start: name_start,
+                    name_end: wrapping_add(name_start, name.len())
+                };
+                if let Option::Some(witness) = self::word_replay::confirm(
+                    in runtime_source.as_str(),
+                    in name.as_str(),
+                    in w.g,
+                    bad,
+                    in outcomes,
+                    budget,
+                    seed,
+                    draft
+                ) {
+                    capture = Capture::RecordedWord(witness);
+                }
+            }
             return (
                 name,
                 Report {

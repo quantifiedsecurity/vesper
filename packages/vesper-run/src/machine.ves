@@ -18,7 +18,7 @@
 
 use @vesper/check-data::util::{add, inc, n32, push_decimal, u32_at, u64_at, u8_at, w};
 use @vesper/check-data::names::{Names};
-use @vesper/check-data::types::{TyKind, Types};
+use @vesper/check-data::types::{TyKind, TyPass, Types};
 use @vesper/check-data::world::{Adt, constructor};
 use @vesper/check-layout::{Layouts, layout_of, layouts_new};
 use @vesper/check-data::input::{Ctx, Reader};
@@ -5254,11 +5254,53 @@ fn resume(inout machine: M) -> bool {
 
 // `Runtime::run` of the entry with no arguments: the value's text in
 // `message`, or the error in `message` with `failed`.
-pub fn drive(inout machine: M) {
+fn clear_entry_arguments(inout machine: M) {
     machine.arg_vals.clear();
     machine.arg_elems.clear();
     machine.arg_roots.clear();
     machine.arg_paths.clear();
+    machine.arg_passes.clear();
+    machine.arg_elem_segs.clear();
+}
+
+pub fn drive(inout machine: M) {
+    clear_entry_arguments(inout machine);
+    drive_entry(inout machine);
+}
+
+fn unsigned_kind(kind: u8) -> bool {
+    kind == K_U8 || kind == K_U16 || kind == K_U32 || kind == K_U64
+}
+
+// Execute with concrete unsigned arguments using the checked parameter types
+// and the same invoke and step path as an ordinary evaluator entry.
+pub fn drive_unsigned(inout machine: M, in inputs: Slice[u64]) -> Option[u64] {
+    if machine.declined || machine.failed {
+        return Option::None;
+    }
+    let f = func(in machine, machine.entry);
+    if f.param_count != inputs.len() {
+        return Option::None;
+    }
+    clear_entry_arguments(inout machine);
+    for i in 0..inputs.len() {
+        let p = param(in machine, add(f.param_start, i));
+        let kind = int_kind(inout machine, p.ty);
+        let v = widen_i128(inputs.try_get(i).unwrap_or(0));
+        if !unsigned_kind(kind) || p.pass != widen_u64(TyPass::In) || !fits(kind, v) {
+            return Option::None;
+        }
+        machine.arg_vals.push(int_val(kind, v));
+    }
+    drive_entry(inout machine);
+    if machine.failed || machine.declined || !unsigned_kind(machine.ret_value.tag) {
+        Option::None
+    } else {
+        Option::Some(machine.ret_value.payload)
+    }
+}
+
+fn drive_entry(inout machine: M) {
     machine.frame = fr_zero();
     invoke(inout machine, machine.entry);
     machine.control = C_IR;

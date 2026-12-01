@@ -4,10 +4,13 @@ use @vesper/chrono-bundle::bundle::export_bundle;
 use @vesper-std/bytes::push_u64_le;
 use @vesper-std/hash::blake3::{blake3, digest_hex, digest_bytes};
 use @vesper/verify-source::replay::{Witness, bit};
+use @vesper/verify-source::word_replay::{WordWitness, argument, MAX_REPLAY_INPUT_BITS};
 use @vesper/verify-source::boolean_contract::Report;
 use @vesper/front::util::push_decimal;
 
 const SCHEMA: Str = "vesper.verify-replay/1";
+const WORD_SCHEMA: Str = "vesper.verify-word-replay/1";
+const MIN_WORD_BITS: u64 = 8;
 const EFFECT_VERIFY: u16 = 1793;
 const OP_CHOICES: u16 = 1;
 const OP_RETURN: u16 = 2;
@@ -39,8 +42,34 @@ fn args(inout text: ChunkSeq[u8], arity: u64, typed: bool) {
     }
 }
 fn append_name(inout text: ChunkSeq[u8], in bytes: Slice[u8], witness: Witness) {
-    text.extend(in bytes[witness.name_start..witness.name_end]);
+    append_span(inout text, in bytes, witness.name_start, witness.name_end);
 }
+fn append_span(inout text: ChunkSeq[u8], in bytes: Slice[u8], start: u64, end: u64) {
+    text.extend(in bytes[start..end]);
+}
+
+fn replay_metadata(
+    in schema: Str,
+    in source: Str,
+    in report: Report,
+    name_start: u64,
+    name_end: u64
+) -> ChunkSeq[u8] {
+    let mut metadata = ChunkSeq::new[u8]();
+    metadata.extend(in schema.as_bytes());
+    metadata.extend(in "\n".as_bytes());
+    let mut hash_text = String::new();
+    digest_hex(blake3(in source.as_bytes()), inout hash_text);
+    metadata.extend(in hash_text.as_bytes());
+    metadata.extend(in "\n".as_bytes());
+    append_span(inout metadata, in source.as_bytes(), name_start, name_end);
+    metadata.extend(in "\n".as_bytes());
+    push_decimal(inout metadata, report.start);
+    metadata.extend(in "..".as_bytes());
+    push_decimal(inout metadata, report.end);
+    metadata
+}
+
 pub fn encode(in source: Str, in report: Report, witness: Witness) -> Option[Artifact] {
     if witness.name_start >= witness.name_end
         || witness.name_end > source.len()
@@ -59,21 +88,15 @@ pub fn encode(in source: Str, in report: Report, witness: Witness) -> Option[Art
         boolean(inout pin, b);
         push_u64_le(inout tape, if b { 1 } else { 0 });
     }
-    let mut metadata = ChunkSeq::new[u8]();
-    metadata.extend(in SCHEMA.as_bytes());
-    metadata.extend(in "\n".as_bytes());
-    let mut hash_text = String::new();
-    digest_hex(blake3(in source.as_bytes()), inout hash_text);
-    metadata.extend(in hash_text.as_bytes());
-    metadata.extend(in "\n".as_bytes());
-    append_name(inout metadata, in source.as_bytes(), witness);
-    metadata.extend(in "\n".as_bytes());
-    push_decimal(inout metadata, report.start);
-    metadata.extend(in "..".as_bytes());
-    push_decimal(inout metadata, report.end);
-    let key_digest = blake3(in metadata.as_slice());
+    let metadata = replay_metadata(
+        in SCHEMA,
+        in source,
+        in report,
+        witness.name_start,
+        witness.name_end
+    );
     let mut key = String::new();
-    digest_hex(key_digest, inout key);
+    digest_hex(blake3(in metadata.as_slice()), inout key);
     pin.extend(in ")\n    fn test_verify_".as_bytes());
     pin.extend(in key.as_bytes());
     pin.extend(in "(".as_bytes());
@@ -100,6 +123,19 @@ pub fn encode(in source: Str, in report: Report, witness: Witness) -> Option[Art
         pin.extend(in "false".as_bytes());
     }
     pin.extend(in "\n    }\n}\n".as_bytes());
+    let mut returned = ChunkSeq::new[u8]();
+    push_u64_le(inout returned, witness.return_block);
+    push_u64_le(inout returned, if witness.result { 1 } else { 0 });
+    seal(in metadata, in tape, in returned, sink key, sink pin)
+}
+
+fn seal(
+    in metadata: ChunkSeq[u8],
+    in tape: ChunkSeq[u8],
+    in returned: ChunkSeq[u8],
+    sink key: String,
+    sink pin: ChunkSeq[u8]
+) -> Option[Artifact] {
     let mut recorder = match new_recorder(small_config()) {
         Result::Ok(v) => v,
         Result::Err(_) => return Option::None,
@@ -115,9 +151,6 @@ pub fn encode(in source: Str, in report: Report, witness: Witness) -> Option[Art
         Result::Ok(_) => {},
         Result::Err(_) => return Option::None,
     }
-    let mut returned = ChunkSeq::new[u8]();
-    push_u64_le(inout returned, witness.return_block);
-    push_u64_le(inout returned, if witness.result { 1 } else { 0 });
     match record_effect(
         inout recorder,
         MAIN_FIBER,
@@ -130,7 +163,7 @@ pub fn encode(in source: Str, in report: Report, witness: Witness) -> Option[Art
         Result::Err(_) => return Option::None,
     }
     let mut key_bytes = ChunkSeq::new[u8]();
-    digest_bytes(key_digest, inout key_bytes);
+    digest_bytes(blake3(in metadata.as_slice()), inout key_bytes);
     match export_bundle(
         in recorder,
         in new_policy(),
@@ -141,10 +174,118 @@ pub fn encode(in source: Str, in report: Report, witness: Witness) -> Option[Art
         Result::Err(_) => Option::None,
     }
 }
+
+fn word_args(inout text: ChunkSeq[u8], w: WordWitness, typed: bool) {
+    for i in 0..w.arity {
+        if i != 0 {
+            text.extend(in ", ".as_bytes());
+        }
+        text.extend(in "arg".as_bytes());
+        push_decimal(inout text, i);
+        if typed {
+            text.extend(in ":u".as_bytes());
+            push_decimal(inout text, w.width);
+        }
+    }
+}
+
+pub fn encode_word(in source: Str, in report: Report, w: WordWitness) -> Option[Artifact] {
+    if w.name_start >= w.name_end
+        || w.name_end > source.len()
+        || report.start >= report.end
+        || report.end > source.len()
+        || w.width < MIN_WORD_BITS
+        || w.width > MAX_REPLAY_INPUT_BITS
+        || (w.width & wrapping_sub(w.width, 1)) != 0
+        || w.arity > MAX_REPLAY_INPUT_BITS
+        || wrapping_mul(w.arity, w.width) > MAX_REPLAY_INPUT_BITS
+    {
+        return Option::None;
+    }
+    let mut tape = ChunkSeq::new[u8]();
+    let mut pin = ChunkSeq::new[u8]();
+    pin.extend(in "test {\n    @test_case(".as_bytes());
+    for i in 0..w.arity {
+        if i != 0 {
+            pin.extend(in ", ".as_bytes());
+        }
+        let value = argument(w, i);
+        push_decimal(inout pin, value);
+        push_u64_le(inout tape, value);
+    }
+    let metadata = replay_metadata(in WORD_SCHEMA, in source, in report, w.name_start, w.name_end);
+    let mut key = String::new();
+    digest_hex(blake3(in metadata.as_slice()), inout key);
+    pin.extend(in ")\n    fn test_verify_".as_bytes());
+    pin.extend(in key.as_bytes());
+    pin.extend(in "(".as_bytes());
+    word_args(inout pin, w, true);
+    pin.extend(in ")->bool {\n".as_bytes());
+    for i in 0..w.arity {
+        pin.extend(in "        if arg".as_bytes());
+        push_decimal(inout pin, i);
+        pin.extend(in " != ".as_bytes());
+        push_decimal(inout pin, argument(w, i));
+        pin.extend(in " { return true; }\n".as_bytes());
+    }
+    pin.extend(in "        let observed = ".as_bytes());
+    append_span(inout pin, in source.as_bytes(), w.name_start, w.name_end);
+    pin.extend(in "(".as_bytes());
+    word_args(inout pin, w, false);
+    // Pin the concrete failing return for these arguments.
+    pin.extend(in ");\n        observed != ".as_bytes());
+    push_decimal(inout pin, w.result);
+    pin.extend(in "\n    }\n}\n".as_bytes());
+    let mut returned = ChunkSeq::new[u8]();
+    push_u64_le(inout returned, w.width);
+    push_u64_le(inout returned, w.result);
+    seal(in metadata, in tape, in returned, sink key, sink pin)
+}
 test {
     use @vesper/chrono-bundle::bundle::{open_bundle, default_limits};
     use @vesper-std/bytes::views::find;
     use @vesper/coma::contract::REFUTED;
+    fn test_sealed_word_replay_carries_typed_arguments() -> bool {
+        let src = "fn bad(x:u8,y:u8)->u8 ensures result==0 {wrapping_add(x,y)}";
+        let report = Report { status: REFUTED, start: 22, end: 39 };
+        let w = WordWitness {
+            arity: 2,
+            width: 8,
+            inputs: 787,
+            result: 22,
+            name_start: 3,
+            name_end: 6
+        };
+        let artifact = match encode_word(in src, in report, w) {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
+        let metadata = replay_metadata(in WORD_SCHEMA, in src, in report, w.name_start, w.name_end);
+        let mut key = ChunkSeq::new[u8]();
+        digest_bytes(blake3(in metadata.as_slice()), inout key);
+        let opened = match open_bundle(
+            in artifact.bundle.as_slice(),
+            in key.as_slice(),
+            default_limits()
+        ) {
+            Result::Ok(v) => v,
+            Result::Err(_) => return false,
+        };
+        let choices = opened.records.try_get(0);
+        let returned = opened.records.try_get(1);
+        match (choices, returned) {
+            (Option::Some(a), Option::Some(b)) =>
+                a.payload.as_slice().try_read_u64_le(0) == Option::Some(19)
+                    && a.payload.as_slice().try_read_u64_le(8) == Option::Some(3)
+                    && b.payload.as_slice().try_read_u64_le(0) == Option::Some(8)
+                    && b.payload.as_slice().try_read_u64_le(8) == Option::Some(22)
+                    && find(in artifact.pin.as_slice(), in "@test_case(19, 3)".as_bytes())
+                        != Option::None
+                    && find(in artifact.pin.as_slice(), in "observed != 22".as_bytes())
+                        != Option::None,
+            _ => false,
+        }
+    }
     fn test_sealed_replay_tape_and_regression_pin() -> bool {
         let src = "fn bad(x:bool)->bool ensures result!=x {x}";
         let report = Report { status: REFUTED, start: 21, end: 38 };

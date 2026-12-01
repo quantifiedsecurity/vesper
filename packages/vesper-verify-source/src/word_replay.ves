@@ -1,0 +1,78 @@
+// Compare a checked AIG counterexample's return value with the ordinary
+// evaluator's execution for the same concrete unsigned arguments.
+use @vesper/run-input::{run_unsigned_source};
+use @vesper/sundance::bitvec::{Builder};
+use @vesper/sundance::word_proof::{concrete_word_model, concrete_wire};
+use self::place_word::{ReturnPath};
+
+pub const MAX_REPLAY_INPUT_BITS: u64 = 64;
+const EVALUATOR_FUEL: u64 = 4096;
+
+pub copy struct WordWitness {
+    pub arity: u64,
+    pub width: u64,
+    pub inputs: u64,
+    pub result: u64,
+    pub name_start: u64,
+    pub name_end: u64
+}
+
+pub fn argument(w: WordWitness, index: u64) -> u64 {
+    let shifted = wrapping_shr_u64(w.inputs, wrapping_u32(wrapping_mul(w.width, index)));
+    if w.width == MAX_REPLAY_INPUT_BITS {
+        shifted
+    } else {
+        let mask = wrapping_sub(wrapping_shl_u64(1, wrapping_u32(w.width)), 1);
+        shifted & mask
+    }
+}
+
+pub fn confirm(
+    in src: Str,
+    in name: Str,
+    in g: Builder,
+    bad: u64,
+    in paths: ChunkSeq[ReturnPath],
+    budget: u64,
+    seed: u64,
+    draft: WordWitness
+) -> Option[WordWitness] {
+    let n = wrapping_mul(draft.width, draft.arity);
+    if n > MAX_REPLAY_INPUT_BITS {
+        return Option::None;
+    }
+    let model = match concrete_word_model(in g, bad, budget, seed) {
+        Option::Some(v) => v,
+        Option::None => return Option::None,
+    };
+    let mut w = draft;
+    w.inputs = 0;
+    w.result = 0;
+    for i in 0..n {
+        let bit = model.try_get(i).unwrap_or(0);
+        w.inputs = w.inputs | wrapping_shl_u64(bit, wrapping_u32(i));
+    }
+    for path in paths {
+        if concrete_wire(in model, path.guard) != Option::Some(1) || path.value.len() != w.width {
+            continue;
+        }
+        for i in 0..w.width {
+            let bit = match concrete_wire(in model, path.value.try_get(i).unwrap_or(0)) {
+                Option::Some(v) => v,
+                Option::None => return Option::None,
+            };
+            w.result = w.result | wrapping_shl_u64(bit, wrapping_u32(i));
+        }
+        let mut inputs = ChunkSeq::new[u64]();
+        for i in 0..w.arity {
+            inputs.push(argument(w, i));
+        }
+        if run_unsigned_source(in src, in name, in inputs.as_slice(), EVALUATOR_FUEL)
+            == Option::Some(w.result)
+        {
+            return Option::Some(w);
+        }
+        return Option::None;
+    }
+    Option::None
+}
