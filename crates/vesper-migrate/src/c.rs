@@ -1258,8 +1258,20 @@ impl Ctx {
         let mut ty = base;
         let mut cur_const = base_const;
         for part in &d.derived {
-            ty = match &part.node {
-                DerivedDeclarator::Pointer(quals) => {
+            let is_ptr = matches!(&part.node, DerivedDeclarator::Pointer(_));
+            let is_array = matches!(&part.node, DerivedDeclarator::Array(_));
+            #[cfg(feature = "vesper-port")]
+            let derived_kind = crate::binding::migrate_c_derived_decl_kind(is_ptr, is_array);
+            #[cfg(not(feature = "vesper-port"))]
+            let derived_kind = if is_ptr {
+                0u8
+            } else if is_array {
+                1
+            } else {
+                2
+            };
+            ty = match (derived_kind, &part.node) {
+                (0, DerivedDeclarator::Pointer(quals)) => {
                     let t = CType::Pointer {
                         pointee: Box::new(ty),
                         pointee_const: cur_const,
@@ -1268,7 +1280,7 @@ impl Ctx {
                     cur_const = quals.iter().any(|q| matches!(&q.node, PointerQualifier::TypeQualifier(t) if t.node == TypeQualifier::Const));
                     t
                 }
-                DerivedDeclarator::Array(a) => {
+                (1, DerivedDeclarator::Array(a)) => {
                     let (size_variant, len) = match &a.node.size {
                         ArraySize::Unknown => (0u8, None),
                         ArraySize::VariableExpression(e) | ArraySize::StaticExpression(e) => (
@@ -1346,9 +1358,9 @@ impl Ctx {
                         elem_const: cur_const,
                     }
                 }
-                DerivedDeclarator::Function(_)
-                | DerivedDeclarator::KRFunction(_)
-                | DerivedDeclarator::Block(_) => {
+                (2, DerivedDeclarator::Function(_))
+                | (2, DerivedDeclarator::KRFunction(_))
+                | (2, DerivedDeclarator::Block(_)) => {
                     #[cfg(feature = "vesper-port")]
                     let status = crate::binding::migrate_c_declarator_check(2, false, 0, false);
                     #[cfg(not(feature = "vesper-port"))]
@@ -1364,6 +1376,7 @@ impl Ctx {
                     }
                     unreachable!();
                 }
+                _ => unreachable!("derived_kind matches DerivedDeclarator"),
             };
         }
         (name, ty)
