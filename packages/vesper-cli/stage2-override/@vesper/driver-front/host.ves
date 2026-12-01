@@ -10,7 +10,8 @@ use @vesper/driver::cli::{cli_help};
 use @vesper-std/fs::{IoError, write_stderr, write_stdout};
 use @vesper/check-diagnostics::{CheckedFields, checked_fields, checked_fields_of, is_clean_decline};
 use @vesper/check-lower-input::{
-    emit_ir_input_words, optimizer_types, post_checks_from_source, post_checks_of
+    emit_ir_input_words, emit_ir_input_words_of, optimizer_types, post_checks_from_source,
+    post_checks_of
 };
 use @vesper/optimize::{optimize_checked};
 use @vesper/ast::{Ast, StmtNode, none, type_at};
@@ -279,14 +280,28 @@ fn push_word_bytes(inout bytes: ChunkSeq[u8], in words: ChunkSeq[u64], from: u64
 // module's `let` bindings carry types, so a `let` without one is `NOT_YET`,
 // as are a sugar expansion and the test blocks.
 fn hir_input(inout s: HostSession) -> i64 {
-    if s.packaged || s.expansion.len() != 0 || s.include_tests {
+    if s.expansion.len() != 0 || s.include_tests {
         return not_yet(inout s);
     }
-    let text = match String::from_utf8(in s.source.as_slice()) {
-        Option::Some(t) => t,
-        Option::None => return not_yet(inout s),
+    let (text, parsed) = if s.packaged {
+        // The package graph's merged module and the joined source its
+        // spans index.
+        let joined = graph_text(in s.graph.as_slice()).joined;
+        let text = match String::from_utf8(in joined.as_slice()) {
+            Option::Some(t) => t,
+            Option::None => return not_yet(inout s),
+        };
+        let bytes = word_bytes(in s.merged.as_slice());
+        let mut r = word_reader();
+        (text, read_ast_words(inout r, in bytes.as_slice()))
+    } else {
+        let text = match String::from_utf8(in s.source.as_slice()) {
+            Option::Some(t) => t,
+            Option::None => return not_yet(inout s),
+        };
+        let parsed = lower_source(in text.as_str()).ast;
+        (text, parsed)
     };
-    let parsed = lower_source(in text.as_str()).ast;
     let ast = if s.ast_optimize {
         match optimized_ast(in text.as_str(), sink parsed) {
             Option::Some((a, _)) => a,
@@ -312,6 +327,29 @@ fn hir_input(inout s: HostSession) -> i64 {
     PASS_DONE
 }
 
+// The text the session's spans index and its module as parsed: the
+// package graph's joined source and merged module, or the standalone
+// source and its parse; None when the text is not UTF-8.
+fn session_module(in s: HostSession) -> Option[(String, Ast)] {
+    if s.packaged {
+        let joined = graph_text(in s.graph.as_slice()).joined;
+        let text = match String::from_utf8(in joined.as_slice()) {
+            Option::Some(t) => t,
+            Option::None => return Option::None,
+        };
+        let bytes = word_bytes(in s.merged.as_slice());
+        let mut r = word_reader();
+        let merged = read_ast_words(inout r, in bytes.as_slice());
+        return Option::Some((text, merged));
+    }
+    let text = match String::from_utf8(in s.source.as_slice()) {
+        Option::Some(t) => t,
+        Option::None => return Option::None,
+    };
+    let parsed = lower_source(in text.as_str()).ast;
+    Option::Some((text, parsed))
+}
+
 // `EmitIr`'s answer: the lowering input of the session's standalone source
 // (@vesper/check-lower-input) as the session's text, for the driver's
 // Vesper lowering (`EMIT_IR_LOWER_INPUT` of @vesper/driver-front). The
@@ -321,16 +359,19 @@ fn hir_input(inout s: HostSession) -> i64 {
 // the module it checked, as without the optimizer); `NOT_YET` for a program
 // the optimizer rewrites, a sugar expansion and the test blocks.
 fn emit_ir_input(inout s: HostSession) -> i64 {
-    if s.packaged || s.expansion.len() != 0 || s.include_tests {
+    if s.expansion.len() != 0 || s.include_tests {
         return not_yet(inout s);
     }
-    let text = match String::from_utf8(in s.source.as_slice()) {
-        Option::Some(t) => t,
+    let (text, parsed) = match session_module(in s) {
+        Option::Some(m) => m,
         Option::None => return not_yet(inout s),
     };
     if s.ast_optimize {
-        let parsed = lower_source(in text.as_str()).ast;
-        let changed = match optimized_ast(in text.as_str(), sink parsed) {
+        let (_, again) = match session_module(in s) {
+            Option::Some(m) => m,
+            Option::None => return not_yet(inout s),
+        };
+        let changed = match optimized_ast(in text.as_str(), sink again) {
             Option::Some((_, c)) => c,
             Option::None => return not_yet(inout s),
         };
@@ -338,7 +379,11 @@ fn emit_ir_input(inout s: HostSession) -> i64 {
             return not_yet(inout s);
         }
     }
-    let words = emit_ir_input_words(in text.as_str());
+    let words = if s.packaged {
+        emit_ir_input_words_of(in text.as_str(), in parsed)
+    } else {
+        emit_ir_input_words(in text.as_str())
+    };
     let first = match words.try_get(0) {
         Option::Some(w) => w,
         Option::None => 0,
