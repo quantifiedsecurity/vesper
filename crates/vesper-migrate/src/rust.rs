@@ -220,10 +220,14 @@ struct Crate {
 }
 
 fn file_error(path: &Path, e: syn::Error) -> MigrateError {
-    let line = e.span().start().line;
+    let raw_line = e.span().start().line as u64;
+    #[cfg(feature = "vesper-port")]
+    let line = crate::binding::migrate_clamp_line_1based(raw_line) as usize;
+    #[cfg(not(feature = "vesper-port"))]
+    let line = (raw_line as usize).max(1);
     MigrateError::new(
         ErrorKind::Syntax,
-        Some(line.max(1)),
+        Some(line),
         format!("{}: {e}", path.display()),
     )
 }
