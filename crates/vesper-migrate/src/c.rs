@@ -2080,15 +2080,25 @@ pub fn analyze_header(
             }
         }
         // An anonymous struct/enum in a typedef takes the typedef's name.
-        let hint = match (&storage, declarators.as_slice()) {
-            (Some(StorageClassSpecifier::Typedef), [d]) if d.derived.is_empty() => {
-                match &d.kind.node {
-                    DeclaratorKind::Identifier(i) => Some(i.node.name.clone()),
-                    _ => None,
-                }
-            }
+        let is_typedef_storage = storage == Some(StorageClassSpecifier::Typedef);
+        let first_derived_empty = declarators.first().is_some_and(|d| d.derived.is_empty());
+        let first_ident = declarators.first().and_then(|d| match &d.kind.node {
+            DeclaratorKind::Identifier(i) => Some(i.node.name.clone()),
             _ => None,
-        };
+        });
+        #[cfg(feature = "vesper-port")]
+        let use_hint = crate::binding::migrate_c_typedef_hint_ok(
+            is_typedef_storage,
+            declarators.len() as u64,
+            first_derived_empty,
+            first_ident.is_some(),
+        );
+        #[cfg(not(feature = "vesper-port"))]
+        let use_hint = is_typedef_storage
+            && declarators.len() == 1
+            && first_derived_empty
+            && first_ident.is_some();
+        let hint = if use_hint { first_ident } else { None };
         let (base, base_const) = ctx.base_type(types, is_const, hint.as_deref())?;
         for d in declarators {
             let is_kr_fn = matches!(
@@ -2255,10 +2265,27 @@ pub fn analyze_header(
                     }
                 }
                 let (mut pbase, pconst) = ctx.base_type(pt, pc, None)?;
-                if let CType::Pointer { nullability, .. } = &mut pbase
-                    && spec_null != Nullability::Unspecified
-                {
-                    *nullability = spec_null;
+                if let CType::Pointer { nullability, .. } = &mut pbase {
+                    let spec_tag = match spec_null {
+                        Nullability::Unspecified => 0u8,
+                        Nullability::Nonnull => 1,
+                        Nullability::Nullable => 2,
+                    };
+                    let ptr_tag = match *nullability {
+                        Nullability::Unspecified => 0u8,
+                        Nullability::Nonnull => 1,
+                        Nullability::Nullable => 2,
+                    };
+                    #[cfg(feature = "vesper-port")]
+                    let next_tag =
+                        crate::binding::migrate_c_apply_spec_null(true, spec_tag, ptr_tag);
+                    #[cfg(not(feature = "vesper-port"))]
+                    let next_tag = if spec_tag != 0 { spec_tag } else { ptr_tag };
+                    *nullability = match next_tag {
+                        1 => Nullability::Nonnull,
+                        2 => Nullability::Nullable,
+                        _ => Nullability::Unspecified,
+                    };
                 }
                 let (pname, mut pty) = match &p.node.declarator {
                     Some(decl) => ctx.declarator(&decl.node, pbase, pconst),
