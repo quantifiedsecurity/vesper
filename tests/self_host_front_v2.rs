@@ -1711,8 +1711,8 @@ fn compare_template(source: &str) -> Option<String> {
 /// Sources that exercise the surface grammar: sugar declarations with
 /// every sort, hole and repetition form, phrases with heads,
 /// continuations and `ghost`, pattern phrases, pipelines with
-/// placeholders, dotted operators, tagged literals and expression macros,
-/// with their error paths.
+/// placeholders, dotted operators, tagged literals, expression macros and
+/// script CLI declarations, with their error paths.
 const SURFACE_CASES: &[&str] = &[
     "sugar unless: stmt { rule (unless $c:expr $body:block) => { if !$c $body } }\nfn f(x: bool) { unless x { g(); } }",
     "pub sugar twice: expr { rule (twice $e:expr) => { $e + $e } } fn f() -> i64 { twice 3 }",
@@ -1815,6 +1815,14 @@ const SURFACE_CASES: &[&str] = &[
     "fn _() { _ }",
     "fn f() { let x = _; }",
     "fn f() { linear x { } state y { } with z { } eff w { } }",
+    "/// Options\n@cli\nstruct Config { count: i8 is -4..=12, quiet: bool }",
+    "@cli copy struct Config { count: i8 /* bound */ is -12..=-4 @@copy }",
+    "@cli struct Config { count: i8 is 0..8 }",
+    "@cli struct Config { count: i8 is 0..= }",
+    "@cli struct Config[T] { input: T }",
+    "@cli fn f() {}",
+    "@ /* space */ cli struct Config { count: i8 }",
+    "struct Config { count: i8 is 0..=8 }",
 ];
 
 /// The surface profile of `@vesper/front` against the Rust surface
