@@ -4,8 +4,9 @@ use @vesper-codegen/schema-json::{
     JsonBudget, SourceRange, decoded_string, lookup_checked, parsed, parser_limits, resolve_fragment
 };
 use @vesper-codegen/schema-json::openapi::{
-    Operation, StatusPattern, operations, response_statuses_with_references
+    HttpMethod, Operation, StatusPattern, operations, response_statuses_with_references
 };
+use @vesper-codegen/schema-json::openapi_patch::{MERGE_PATCH_MEDIA_TYPE};
 use @vesper-codegen/schema-json::openapi_payload::{resolve_payload_schema};
 use @vesper-codegen/schema-json::openapi_problem::{PROBLEM_MEDIA_TYPE};
 use @vesper-codegen/schema-json::openapi_security::{OperationSecurity, security_requirement};
@@ -43,6 +44,7 @@ pub copy struct OperationLimits {
 
 pub copy enum OpenApiMedia {
     OpenApiJson,
+    OpenApiMergePatchJson,
     OpenApiProblemJson,
 }
 
@@ -72,6 +74,7 @@ pub fn is_operation_pointer(in pointer: Slice[u8]) -> bool {
 pub fn media_type(media: OpenApiMedia) -> Str {
     match media {
         OpenApiMedia::OpenApiJson => JSON_MEDIA_TYPE,
+        OpenApiMedia::OpenApiMergePatchJson => MERGE_PATCH_MEDIA_TYPE,
         OpenApiMedia::OpenApiProblemJson => PROBLEM_MEDIA_TYPE,
     }
 }
@@ -119,15 +122,30 @@ fn reference_target(
     }
 }
 
-// A selected response has no content or one supported media type and an
-// object schema. Reject unspecified transport obligations before emission.
+fn payload_media(in label: Slice[u8], request: Option[HttpMethod]) -> Option[OpenApiMedia] {
+    if label.eq(in JSON_MEDIA_TYPE.as_bytes()) {
+        Option::Some(OpenApiMedia::OpenApiJson)
+    } else if request == Option::Some(HttpMethod::Patch)
+        && label.eq(in MERGE_PATCH_MEDIA_TYPE.as_bytes())
+    {
+        Option::Some(OpenApiMedia::OpenApiMergePatchJson)
+    } else if request == Option::None && label.eq(in PROBLEM_MEDIA_TYPE.as_bytes()) {
+        Option::Some(OpenApiMedia::OpenApiProblemJson)
+    } else {
+        Option::None
+    }
+}
+
+// Read one supported payload media and its schema. Only a PATCH request can
+// select JSON Merge Patch; responses may instead choose problem JSON.
 fn payload(
     in input: Slice[u8],
     original: SourceRange,
-    request: bool,
+    request_method: Option[HttpMethod],
     budget: JsonBudget,
     limits: OperationLimits
 ) -> Option[Option[OpenApiPayload]] {
+    let request = request_method != Option::None;
     let resolved = reference_target(in input, original, budget, limits)?;
     let source = input[resolved.start..resolved.end];
     let mut doc = doc_new();
@@ -197,13 +215,7 @@ fn payload(
         return Option::None;
     }
     let label = decoded_string(in doc, in source, key)?;
-    let media = if label.as_slice().eq(in JSON_MEDIA_TYPE.as_bytes()) {
-        OpenApiMedia::OpenApiJson
-    } else if !request && label.as_slice().eq(in PROBLEM_MEDIA_TYPE.as_bytes()) {
-        OpenApiMedia::OpenApiProblemJson
-    } else {
-        return Option::None;
-    };
+    let media = payload_media(in label.as_slice(), request_method)?;
     let schema = resolve_payload_schema(
         in input,
         resolved,
@@ -298,7 +310,7 @@ fn operation_contract(
             payload(
                 in input,
                 relocate(operation.object, token.start, token.end),
-                true,
+                Option::Some(operation.method),
                 budget,
                 limits
             )?
@@ -317,7 +329,7 @@ fn operation_contract(
             StatusPattern::Exact(value) => value,
             _ => return Option::None,
         };
-        let body = payload(in input, response.value, false, budget, limits)?;
+        let body = payload(in input, response.value, Option::None, budget, limits)?;
         if !supported_reply(status, body != Option::None) {
             return Option::None;
         }
@@ -413,6 +425,17 @@ test {
             return value => value,
             raise(_error, _resume) => false,
         }
+    }
+
+    fn test_selects_merge_patch_media_only_on_patch_requests() -> bool {
+        let merge_patch = MERGE_PATCH_MEDIA_TYPE.as_bytes();
+        let json = JSON_MEDIA_TYPE.as_bytes();
+        payload_media(in merge_patch, Option::Some(HttpMethod::Patch))
+            == Option::Some(OpenApiMedia::OpenApiMergePatchJson)
+            && payload_media(in merge_patch, Option::Some(HttpMethod::Post)) == Option::None
+            && payload_media(in merge_patch, Option::None) == Option::None
+            && payload_media(in json, Option::Some(HttpMethod::Patch))
+                == Option::Some(OpenApiMedia::OpenApiJson)
     }
 
     fn test_fail_closed_for_authentication_and_wildcard_status() -> bool {
