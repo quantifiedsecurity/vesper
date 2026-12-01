@@ -31,8 +31,10 @@ unsafe extern "C" {
     fn vesper_loom_build_build_runner_cache_lookup_action(cache_policy: i64, identity_complete: i64) -> i64;
     fn vesper_loom_build_build_runner_corrupt_action(on_corrupt: i64) -> i64;
     fn vesper_loom_build_build_runner_dest_check(exists: i64, is_dir: i64, create_new: i64) -> i64;
+    fn vesper_loom_build_build_runner_divergent_output(cache_policy: i64, has_prev: i64, ids_equal: i64) -> i64;
     fn vesper_loom_build_build_runner_exec_status(cache_policy: i64, repaired: i64) -> i64;
     fn vesper_loom_build_build_runner_hit_ok(cache_policy: i64, has_existing: i64) -> i64;
+    fn vesper_loom_build_build_str_known(s: *mut u64) -> i64;
     fn vesper_loom_build_build_zero_limit(fuel: i64, max_memory_bytes: i64, max_instances: i64, max_stdio_bytes: i64, max_output_entries: i64, wall_clock_backstop_ns: i64) -> i64;
 }
 
@@ -138,6 +140,15 @@ pub fn build_runner_dest_check(exists: bool, is_dir: bool, create_new: bool) -> 
     raw as u8
 }
 
+/// Calls `build_runner_divergent_output` of the Vesper library `loom_build` (`vesper_loom_build_build_runner_divergent_output`).
+pub fn build_runner_divergent_output(cache_policy: u8, has_prev: bool, ids_equal: bool) -> bool {
+    // SAFETY: `vesper_loom_build_build_runner_divergent_output` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_loom_build_build_runner_divergent_output(cache_policy as i64, has_prev as i64, ids_equal as i64) };
+    raw != 0
+}
+
 /// Calls `build_runner_exec_status` of the Vesper library `loom_build` (`vesper_loom_build_build_runner_exec_status`).
 pub fn build_runner_exec_status(cache_policy: u8, repaired: bool) -> u8 {
     // SAFETY: `vesper_loom_build_build_runner_exec_status` has exactly this signature in the export ABI; every
@@ -153,6 +164,15 @@ pub fn build_runner_hit_ok(cache_policy: u8, has_existing: bool) -> bool {
     // pointer is a live, writable buffer of the size the ABI requires, and
     // every handle passed is owned or borrowed as its mode requires.
     let raw = unsafe { vesper_loom_build_build_runner_hit_ok(cache_policy as i64, has_existing as i64) };
+    raw != 0
+}
+
+/// Calls `build_str_known` of the Vesper library `loom_build` (`vesper_loom_build_build_str_known`).
+pub fn build_str_known(s: &str) -> bool {
+    // SAFETY: `vesper_loom_build_build_str_known` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_str(s, |view_s| unsafe { vesper_loom_build_build_str_known(view_s) });
     raw != 0
 }
 

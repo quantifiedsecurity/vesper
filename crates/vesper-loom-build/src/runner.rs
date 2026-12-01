@@ -389,16 +389,22 @@ impl Runner {
 
         let fresh = self.run_step(prepared)?;
         let mut newly_recorded = false;
+        let ids_equal = existing
+            .as_ref()
+            .is_some_and(|prev| prev.manifest_id == fresh.manifest_id);
+        if crate::binding::build_runner_divergent_output(
+            cache_policy,
+            existing.is_some(),
+            ids_equal,
+        ) {
+            let prev = existing.as_ref().expect("divergent output requires prev");
+            return Err(BuildError::DivergentOutput {
+                key,
+                existing: prev.manifest_id,
+                proposed: fresh.manifest_id,
+            });
+        }
         if options.cache != CachePolicy::Uncached {
-            if let Some(prev) = &existing
-                && prev.manifest_id != fresh.manifest_id
-            {
-                return Err(BuildError::DivergentOutput {
-                    key,
-                    existing: prev.manifest_id,
-                    proposed: fresh.manifest_id,
-                });
-            }
             match self
                 .store
                 .publish_derivation(&prepared.inputs, fresh.manifest_id)

@@ -49,7 +49,7 @@ pub struct ExecutionIdentity {
 }
 
 fn known(value: &'static str) -> Option<String> {
-    (value != UNKNOWN && !value.is_empty()).then(|| value.to_owned())
+    binding::build_str_known(value).then(|| value.to_owned())
 }
 
 impl ExecutionIdentity {
