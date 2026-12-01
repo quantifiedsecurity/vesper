@@ -4,7 +4,7 @@
 use crate::{
     ast::*,
     check::{Place, World},
-    ir::{Argument, FunctionIr, Op, Terminator, ValueId},
+    ir::{Argument, Block, FunctionIr, Op, Terminator, ValueId},
     lean_nodes as nodes,
 };
 use std::collections::{BTreeMap, BTreeSet};
@@ -170,6 +170,19 @@ fn arm_bindings(f: &FunctionIr) -> BTreeMap<usize, &Pattern> {
         })
         .collect()
 }
+
+fn local_exit(f: &FunctionIr, block: &Block) -> Option<Terminator> {
+    let last = block.instructions.last()?;
+    match &last.op {
+        Op::Exit { value, owner }
+            if owner == &f.name && matches!(block.terminator, Terminator::Unreachable) =>
+        {
+            Some(Terminator::Return(*value))
+        }
+        _ => None,
+    }
+}
+
 fn liveness(world: &World, f: &FunctionIr) -> Vec<BTreeSet<Local>> {
     let arms = arm_bindings(f);
     let mut live = vec![BTreeSet::new(); f.blocks.len()];
@@ -177,7 +190,8 @@ fn liveness(world: &World, f: &FunctionIr) -> Vec<BTreeSet<Local>> {
         let mut changed = false;
         for (id, block) in f.blocks.iter().enumerate().rev() {
             let mut required = BTreeSet::new();
-            match &block.terminator {
+            let exit = local_exit(f, block);
+            match exit.as_ref().unwrap_or(&block.terminator) {
                 Terminator::Return(v) => {
                     required.insert(Local::Value(*v));
                     required.extend(
@@ -216,7 +230,12 @@ fn liveness(world: &World, f: &FunctionIr) -> Vec<BTreeSet<Local>> {
                 }
                 Terminator::Unreachable => {}
             }
-            for (index, i) in block.instructions.iter().enumerate().rev() {
+            let instruction_count = block.instructions.len() - usize::from(exit.is_some());
+            for (index, i) in block.instructions[..instruction_count]
+                .iter()
+                .enumerate()
+                .rev()
+            {
                 required.remove(&Local::Value(i.dest));
                 if index == 0 && arms.contains_key(&id) {
                     continue;
@@ -506,7 +525,9 @@ impl Emitter<'_> {
                 ));
             }
             let mut statements = vec![];
-            for (index, i) in block.instructions.iter().enumerate() {
+            let exit = local_exit(self.f, block);
+            let instruction_count = block.instructions.len() - usize::from(exit.is_some());
+            for (index, i) in block.instructions[..instruction_count].iter().enumerate() {
                 if index == 0 && arms.contains_key(&b) {
                     statements.push(let_value(
                         syntax::Pattern::Bind(nodes::ident(&Local::Value(i.dest).raw_name())?),
@@ -517,7 +538,7 @@ impl Emitter<'_> {
                     self.instruction(i, &mut statements)?;
                 }
             }
-            let result = match &block.terminator {
+            let result = match exit.as_ref().unwrap_or(&block.terminator) {
                 Terminator::Return(v) => {
                     let mut values = vec![value(*v)?];
                     values.extend(

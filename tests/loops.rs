@@ -332,8 +332,7 @@ fn backends_respect_loop_and_early_exit_support() {
     let c = world(&fixture("count.ves"));
     vesper::lean::extract(&c.world).expect("extract the pure loop CFG");
     let early_return = world("fn main() -> u64 { if true { return 42; } 0 }");
-    let lean = vesper::lean::extract(&early_return.world).unwrap_err();
-    assert_eq!(lean, vesper::loops::LEAN_REFUSAL);
+    vesper::lean::extract(&early_return.world).expect("extract a pure early return");
     vesper::wasm_backend::compile(&c.world, "main", &Default::default())
         .expect("compile the pure loop CFG to Wasm");
     let verified = vesper::verified_codegen::compile(

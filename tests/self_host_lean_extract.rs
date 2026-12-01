@@ -685,9 +685,24 @@ fn cyclic_generator_cfg_matches_rust() {
             let parsed = vesper::parser::parse(
                 "gen fn items(start: i64) -> i64 {
                      let mut value: i64 = start;
-                     while value < 22 { yield value; value = wrapping_add(value, 1); }
+                     while value < 22 {
+                         if value == 21 { return; }
+                         yield value;
+                         value = wrapping_add(value, 1);
+                     }
                  }
-                 fn main() -> Option[i64] { let mut source = items(20); source.next() }",
+                 fn finish(inout state: i64, early: bool) -> i64 {
+                     state = wrapping_add(state, 20);
+                     if early { return 22; }
+                     state = 100;
+                     0
+                 }
+                 fn main() -> Option[i64] {
+                     let mut state: i64 = 0;
+                     let offset = finish(inout state, true);
+                     let mut source = items(wrapping_sub(offset, 2));
+                     source.next()
+                 }",
             );
             assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
             let checked = vesper::check::check(&parsed.module);
