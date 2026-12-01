@@ -1150,9 +1150,14 @@ impl Ctx {
                 });
             }
         }
-        let wire = match refusal {
-            Some(r) => Err(r),
-            None => Ok(Declaration::new(name.clone(), wire_fields)),
+        #[cfg(feature = "vesper-port")]
+        let wire_ok = crate::binding::migrate_wire_layout_ok(refusal.is_some());
+        #[cfg(not(feature = "vesper-port"))]
+        let wire_ok = refusal.is_none();
+        let wire = if wire_ok {
+            Ok(Declaration::new(name.clone(), wire_fields))
+        } else {
+            Err(refusal.expect("wire_ok == false requires refusal"))
         };
         self.structs.push(LiftedStruct {
             name: name.clone(),

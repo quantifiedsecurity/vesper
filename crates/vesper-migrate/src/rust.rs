@@ -2858,9 +2858,14 @@ fn analyze(krate: Crate, limits: Limits) -> Result<Migration, MigrateError> {
                 ty: ty.vesper(),
             });
         }
-        let wire = match wire_err {
-            Some(r) => Err(r),
-            None => Ok(Declaration::new(name.clone(), wire_fields)),
+        #[cfg(feature = "vesper-port")]
+        let wire_ok = crate::binding::migrate_wire_layout_ok(wire_err.is_some());
+        #[cfg(not(feature = "vesper-port"))]
+        let wire_ok = wire_err.is_none();
+        let wire = if wire_ok {
+            Ok(Declaration::new(name.clone(), wire_fields))
+        } else {
+            Err(wire_err.expect("wire_ok == false requires wire_err"))
         };
         structs.push(LiftedStruct {
             name: name.clone(),

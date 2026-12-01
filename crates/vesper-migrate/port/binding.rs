@@ -128,6 +128,7 @@ unsafe extern "C" {
     fn vesper_migrate_migrate_synth_value_matches(rendered_kind: i64, parsed_kind: i64, names_eq: i64, nullable_eq: i64) -> i64;
     fn vesper_migrate_migrate_sys_param_slice_kind(param_kind: i64) -> i64;
     fn vesper_migrate_migrate_sys_param_use_scalar_slice(is_scalar: i64, nullable: i64) -> i64;
+    fn vesper_migrate_migrate_wire_layout_ok(has_err: i64) -> i64;
 }
 
 /// The sequence runtime of the Vesper library `migrate`.
@@ -1174,5 +1175,14 @@ pub fn migrate_sys_param_use_scalar_slice(is_scalar: bool, nullable: bool) -> bo
     // pointer is a live, writable buffer of the size the ABI requires, and
     // every handle passed is owned or borrowed as its mode requires.
     let raw = unsafe { vesper_migrate_migrate_sys_param_use_scalar_slice(is_scalar as i64, nullable as i64) };
+    raw != 0
+}
+
+/// Calls `migrate_wire_layout_ok` of the Vesper library `migrate` (`vesper_migrate_migrate_wire_layout_ok`).
+pub fn migrate_wire_layout_ok(has_err: bool) -> bool {
+    // SAFETY: `vesper_migrate_migrate_wire_layout_ok` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_migrate_migrate_wire_layout_ok(has_err as i64) };
     raw != 0
 }
