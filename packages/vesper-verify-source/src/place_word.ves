@@ -69,7 +69,8 @@ struct State {
     bound_index: u64,
     first_head: u64,
     slice_joins: SliceJoins,
-    slice_roots: ChunkSeq[u64],
+    sequence_roots: ChunkSeq[u64],
+    chunk_roots: ChunkSeq[u64],
     read_values: ChunkSeq[u64],
     read_roots: ChunkSeq[u64],
     loops: ChunkSeq[self::word_loop::Spec],
@@ -187,7 +188,8 @@ pub fn return_paths(
     optional: bool,
     bound_index: u64,
     inout memory: self::word_memory::Memory,
-    in slices: ChunkSeq[bool],
+    in sequences: ChunkSeq[bool],
+    chunk_parameters: u64,
     inout slice_joins: SliceJoins,
     sink mutable_bindings: ChunkSeq[u64],
     sink loops: ChunkSeq[self::word_loop::Spec],
@@ -208,7 +210,8 @@ pub fn return_paths(
     }
     let mut roots = ChunkSeq::new[u64]();
     let mut slots = ChunkSeq::new[ChunkSeq[u64]]();
-    let mut slice_roots = ChunkSeq::new[u64]();
+    let mut sequence_roots = ChunkSeq::new[u64]();
+    let mut chunk_roots = ChunkSeq::new[u64]();
     for i in 0..arity {
         let at = wrapping_add(wrapping_add(f.ha, 1), wrapping_mul(i, PARAMETER_WORDS));
         if l.program.tag(at) != Tag::Name
@@ -218,11 +221,16 @@ pub fn return_paths(
             return Option::None;
         }
         let ty = l.program.op(wrapping_add(at, PARAM_TYPE_OFFSET));
-        if slices.try_get(i) == Option::Some(true) {
-            if !self::slice_word::parameter(in l, ty, width) {
+        if sequences.try_get(i) == Option::Some(true) {
+            if (chunk_parameters & wrapping_shl_u64(1, wrapping_u32(i))) != 0 {
+                if !self::slice_word::chunk_parameter(in l, ty) {
+                    return Option::None;
+                }
+                chunk_roots.push(l.program.op(at));
+            } else if !self::slice_word::parameter(in l, ty, width) {
                 return Option::None;
             }
-            slice_roots.push(l.program.op(at));
+            sequence_roots.push(l.program.op(at));
         } else if !matches_word(in l, ty, width, signed) {
             return Option::None;
         }
@@ -248,7 +256,8 @@ pub fn return_paths(
         bound_index: bound_index,
         first_head: wrapping_mul(width, arity),
         slice_joins: slice_joins,
-        slice_roots: slice_roots,
+        sequence_roots: sequence_roots,
+        chunk_roots: chunk_roots,
         read_values: ChunkSeq::new[u64](),
         read_roots: ChunkSeq::new[u64](),
         loops: loops,
@@ -1135,17 +1144,28 @@ fn path(
             if mode != TyPass::In && mode != TyPass::Sink {
                 return Option::None;
             }
-            let mut slice = false;
-            for root in state.slice_roots {
+            let mut sequence = false;
+            for root in state.sequence_roots {
                 if root == l.program.op(at) {
-                    slice = true;
+                    sequence = true;
                     break;
                 }
             }
-            if slice {
-                if mode != TyPass::In
-                    || !self::slice_word::parameter(in l, widen_u64(inst.ty), state.width)
-                {
+            if sequence {
+                let ty = widen_u64(inst.ty);
+                let mut chunk = false;
+                for root in state.chunk_roots {
+                    if root == l.program.op(at) {
+                        chunk = true;
+                        break;
+                    }
+                }
+                let typed = if chunk {
+                    self::slice_word::chunk_parameter(in l, ty)
+                } else {
+                    self::slice_word::parameter(in l, ty, state.width)
+                };
+                if mode != TyPass::In || !typed {
                     return Option::None;
                 }
                 state.read_values.push(widen_u64(inst.dest));
@@ -1206,7 +1226,8 @@ fn path(
                 at,
                 get,
                 in state.read_values,
-                in state.read_roots
+                in state.read_roots,
+                in state.chunk_roots
             ) {
                 Option::Some(v) => v,
                 Option::None => return Option::None,
@@ -1490,7 +1511,7 @@ fn path(
         Option::Some(v) => v,
         Option::None => return Option::None,
     };
-    if (state.slice_roots.len() == 0
+    if (state.sequence_roots.len() == 0
         || (state.slice_joins != SliceJoins::SeparateSlicePaths
             && state.result_width == state.width))
         && state.regions.len() == 0
@@ -1529,7 +1550,7 @@ fn path(
             {
                 return Option::None;
             }
-            if state.slice_roots.len() != 0 {
+            if state.sequence_roots.len() != 0 {
                 state.slice_joins = SliceJoins::UsedSliceJoin;
             }
             return path(

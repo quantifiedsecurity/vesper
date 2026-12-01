@@ -219,7 +219,7 @@ copy struct WordType {
 fn signature_word(in p: Parser, in src: Slice[u8]) -> WordType {
     let missing = WordType { width: 0, signed: false };
     let mut colon = false;
-    let mut slice = false;
+    let mut sequence = false;
     let mut width: u64 = 0;
     let mut signed = false;
     let mut zero_arg_result = missing;
@@ -235,7 +235,7 @@ fn signature_word(in p: Parser, in src: Slice[u8]) -> WordType {
             };
         }
         // A logical view denotes an unbounded integer, even for a word receiver.
-        if k == k_dot() && !slice {
+        if k == k_dot() && !sequence {
             return missing;
         }
         if !trivia_kind(k) {
@@ -258,8 +258,10 @@ fn signature_word(in p: Parser, in src: Slice[u8]) -> WordType {
             }
             if colon {
                 let spelling = src[w32(in p.tokens.start, i)..token_end(in p.tokens, i)];
-                let next = if spelling.eq(in self::slice_word::SLICE.as_bytes()) {
-                    slice = true;
+                let next = if spelling.eq(in self::slice_word::SLICE.as_bytes())
+                    || spelling.eq(in self::slice_word::CHUNK_SEQ.as_bytes())
+                {
+                    sequence = true;
                     DOUBLE_BITS
                 } else {
                     word_width(in spelling)
@@ -344,10 +346,11 @@ fn expression(
             if p.sequence_params.try_get(index) == Option::Some(true) {
                 let pos = p.pos;
                 let end = p.last_end;
-                if !self::slice_word::length(inout p, in src) {
+                let chunk = self::boolean_contract::chunk_sequence(in p, index);
+                if !self::slice_word::length(inout p, in src, chunk) {
                     p.pos = pos;
                     p.last_end = end;
-                    if !w.allow_result || !self::slice_word::index_start(inout p, in src) {
+                    if chunk || !w.allow_result || !self::slice_word::index_start(inout p, in src) {
                         return Option::None;
                     }
                     let sub = match expression(
@@ -1278,6 +1281,7 @@ fn verify_with_joins(
             w.bound_index,
             inout w.memory,
             in p.sequence_params,
+            p.chunk_sequence_params,
             inout slice_joins,
             sink mutable_bindings,
             sink loops,
@@ -1298,8 +1302,10 @@ fn verify_with_joins(
         }
         // An abstract loop head can add inputs for mutable scalar bindings.
         // Replay has only slice lengths, with no observed elements or binders.
+        // Replay has no runtime representation for a borrowed ChunkSeq argument.
         if (capture == Capture::Requested || has_loop)
             && !signed
+            && p.chunk_sequence_params == 0
             && !p.option_result
             && replayable_slices
             && w.g.inputs == (if w.bound_index == 0 { 1 } else { w.bound_index })
