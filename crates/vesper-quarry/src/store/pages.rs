@@ -109,6 +109,11 @@ fn heap_start(b: &[u8]) -> usize {
 }
 /// Zeroes the page and writes id, kind and level.
 pub(crate) fn format(b: &mut [u8], id: u64, kind: u8, level: u8) {
+    crate::port::binding::store_pages_format(b, id, u64::from(kind), u64::from(level));
+}
+
+#[cfg(test)]
+pub(crate) fn format_reference(b: &mut [u8], id: u64, kind: u8, level: u8) {
     b.fill(0);
     wr64(b, HDR_PAGE_ID, id);
     b[HDR_KIND] = kind;
@@ -3890,6 +3895,55 @@ mod internal_differential {
         ratios.sort_by(f64::total_cmp);
         println!(
             "store_pages::internal_parts port/rust median {:.3}x [{:.3}, {:.3}]",
+            ratios[EPOCHS / 2],
+            ratios[0],
+            ratios[EPOCHS - 1]
+        );
+    }
+
+    #[test]
+    fn vesper_format_matches_reference() {
+        for &(id, k, lvl) in &[
+            (0, KIND_META, 0),
+            (1, KIND_FSM, 0),
+            (42, KIND_LEAF, 0),
+            (u64::MAX, KIND_INTERNAL, 3),
+        ] {
+            let mut a = vec![0xAAu8; PAGE_SIZE];
+            let mut b = vec![0x55u8; PAGE_SIZE];
+            format(&mut a, id, k, lvl);
+            format_reference(&mut b, id, k, lvl);
+            assert_eq!(a, b);
+        }
+    }
+
+    #[test]
+    #[ignore = "ABBA benchmark"]
+    fn abba_format() {
+        use std::hint::black_box;
+        use std::time::Instant;
+        const ITERS: usize = 5000;
+        const EPOCHS: usize = 11;
+        let mut p_port = new_page();
+        let mut p_rust = new_page();
+        let time = |f: &mut dyn FnMut()| {
+            let t = Instant::now();
+            for _ in 0..ITERS {
+                f();
+            }
+            t.elapsed().as_secs_f64()
+        };
+        let mut ratios = Vec::new();
+        for _ in 0..EPOCHS {
+            let a1 = time(&mut || format(black_box(&mut *p_port), 42, KIND_INTERNAL, 2));
+            let b1 = time(&mut || format_reference(black_box(&mut *p_rust), 42, KIND_INTERNAL, 2));
+            let b2 = time(&mut || format_reference(black_box(&mut *p_rust), 42, KIND_INTERNAL, 2));
+            let a2 = time(&mut || format(black_box(&mut *p_port), 42, KIND_INTERNAL, 2));
+            ratios.push((a1 + a2) / (b1 + b2));
+        }
+        ratios.sort_by(f64::total_cmp);
+        println!(
+            "store_pages::format port/rust median {:.3}x [{:.3}, {:.3}]",
             ratios[EPOCHS / 2],
             ratios[0],
             ratios[EPOCHS - 1]
