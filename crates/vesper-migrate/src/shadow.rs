@@ -527,7 +527,14 @@ pub fn shrink_bytes(input: &[u8], mut diverges: impl FnMut(&[u8]) -> bool) -> Ve
                 i += 1;
             }
         }
-        chunk /= 2;
+        #[cfg(feature = "vesper-port")]
+        {
+            chunk = crate::binding::migrate_shadow_shrink_halve_chunk(chunk as u64) as usize;
+        }
+        #[cfg(not(feature = "vesper-port"))]
+        {
+            chunk /= 2;
+        }
     }
     for i in 0..best.len() {
         let (mut lo, mut hi) = (0u8, best[i]);

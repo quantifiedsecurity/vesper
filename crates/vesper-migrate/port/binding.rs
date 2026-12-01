@@ -136,6 +136,7 @@ unsafe extern "C" {
     fn vesper_migrate_migrate_shadow_encode_progress(val: i64, tag: i64) -> i64;
     fn vesper_migrate_migrate_shadow_report_agreed(has_divergence: i64, has_isolation_failure: i64) -> i64;
     fn vesper_migrate_migrate_shadow_shrink_byte_mid(lo: i64, hi: i64) -> i64;
+    fn vesper_migrate_migrate_shadow_shrink_halve_chunk(chunk: i64) -> i64;
     fn vesper_migrate_migrate_shadow_shrink_init_chunk(len: i64) -> i64;
     fn vesper_migrate_migrate_sorted_paths_antichain(buf: *mut u64, starts: *mut u64, lens: *mut u64, out_indices: *mut u64) -> i64;
     fn vesper_migrate_migrate_splitmix64_below_or_eq(state_buf: *mut u64, max: i64) -> i64;
@@ -1259,6 +1260,15 @@ pub fn migrate_shadow_shrink_byte_mid(lo: u64, hi: u64) -> u64 {
     // pointer is a live, writable buffer of the size the ABI requires, and
     // every handle passed is owned or borrowed as its mode requires.
     let raw = unsafe { vesper_migrate_migrate_shadow_shrink_byte_mid(lo as i64, hi as i64) };
+    raw as u64
+}
+
+/// Calls `migrate_shadow_shrink_halve_chunk` of the Vesper library `migrate` (`vesper_migrate_migrate_shadow_shrink_halve_chunk`).
+pub fn migrate_shadow_shrink_halve_chunk(chunk: u64) -> u64 {
+    // SAFETY: `vesper_migrate_migrate_shadow_shrink_halve_chunk` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_migrate_migrate_shadow_shrink_halve_chunk(chunk as i64) };
     raw as u64
 }
 
