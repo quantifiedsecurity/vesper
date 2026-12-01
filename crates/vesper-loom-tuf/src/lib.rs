@@ -295,15 +295,13 @@ impl Checkpoint {
         ))
     }
     pub fn root_version(&self) -> Result<u64, TufError> {
-        Ok(parse_root(
+        Ok(parse_root_document(
             self.state
                 .roots
                 .last()
                 .ok_or_else(|| TufError("empty root chain".into()))?,
         )?
-        .signed
-        .version
-        .get())
+        .version)
     }
 }
 
@@ -1357,10 +1355,8 @@ async fn verify_target_inner(
         &limits,
     )?;
     let current = roots.last().expect("root chain is nonempty");
-    if parse_root(current)?
-        .signed
+    if parse_root_document(current)?
         .version
-        .get()
         .checked_add(limits.root_updates as u64)
         .is_none()
     {
@@ -1448,7 +1444,7 @@ async fn verify_target_inner(
             }
         }
     }
-    let start_root = parse_root(current)?.signed.version.get();
+    let start_root = parse_root_document(current)?.version;
     let final_root = repo.root().signed.version.get();
     for version in start_root + 1..=final_root {
         let bytes = fs::read(metadata.join(format!("{version}.root.json")))?;
@@ -1692,10 +1688,8 @@ fn reserve_checkpoint_budget(
     limits: &Limits,
 ) -> Result<(), TufError> {
     let mut upper = previous.clone();
-    let current_root = parse_root(upper.roots.last().expect("validated root chain"))?
-        .signed
-        .version
-        .get();
+    let current_root =
+        parse_root_document(upper.roots.last().expect("validated root chain"))?.version;
     for entry in fs::read_dir(metadata)? {
         let path = entry?.path();
         if let Some(version) = path
