@@ -332,7 +332,7 @@ fn check_lowered_package(
             return fail(d, bindings);
         }
     };
-    let (mut first, resolved) = check::check_core(&pass1, Some(&fe));
+    let (mut first, resolved, pass1) = check::check_core_for_pact(pass1, &fe);
     fe.spans.drop_stub_errors(&mut first.diagnostics);
     if first.diagnostics.is_empty() {
         first.diagnostics = crate::dyn_trait::check_forwards(&dyn_lowered, &first.world, &resolved);
@@ -693,7 +693,7 @@ fn prepare_mono_probe(
         return None;
     }
     let pass1 = elab.pass1_module().ok()?;
-    let (mut first, resolved) = check::check_core(&pass1, Some(&elab));
+    let (mut first, resolved, pass1) = check::check_core_for_pact(pass1, &elab);
     elab.spans.drop_stub_errors(&mut first.diagnostics);
     if first.diagnostics.is_empty() {
         first.diagnostics = crate::dyn_trait::check_forwards(&dyn_lowered, &first.world, &resolved);

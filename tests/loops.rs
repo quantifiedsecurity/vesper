@@ -120,6 +120,117 @@ fn for_inout_stream_preserves_the_tail_after_break() {
 }
 
 #[test]
+fn owned_stream_loops_step_once_per_iteration() {
+    let out = differential(
+        "affine struct Counter { current: i64 }
+         trait Stream[T] { fn next(inout self) -> Option[T]; }
+         impl Stream[i64] for Counter {
+             fn next(inout self) -> Option[i64] {
+                 if self.current == 4 { return Option::None; }
+                 let item = self.current;
+                 self.current = wrapping_add(item, 1);
+                 Option::Some(item)
+             }
+         }
+         affine struct Source { first: i64 }
+         trait IntoStream[T, S] { fn into_stream(sink self) -> S; }
+         impl IntoStream[i64, Counter] for Source {
+             fn into_stream(sink self) -> Counter {
+                 let Source { first } = self;
+                 Counter { current: first }
+             }
+         }
+         fn source(inout calls: i64) -> Source {
+             calls = wrapping_add(calls, 1);
+             Source { first: 1 }
+         }
+         fn main() -> (i64, i64, i64) {
+             let mut calls = 0;
+             let mut sum = 0;
+             for n in source(inout calls) {
+                 if n == 2 { continue; }
+                 sum = wrapping_add(sum, n);
+             }
+             let counter = Counter { current: 2 };
+             let mut first = 0;
+             for n in counter {
+                 first = n;
+                 break;
+             }
+             (calls, sum, first)
+         }",
+    );
+    assert_eq!(out, "(1, 4, 2)");
+}
+
+#[test]
+fn owned_stream_loop_respects_lexical_models() {
+    let out = differential(
+        "affine struct Source { ready: bool }
+         trait Stream[T] { fn next(inout self) -> Option[T]; }
+         impl Stream[i64] for Source {
+             fn next(inout self) -> Option[i64] { Option::None }
+         }
+         model Once: Stream[i64] for Source {
+             fn next(inout self) -> Option[i64] {
+                 if !self.ready { return Option::None; }
+                 self.ready = false;
+                 Option::Some(42)
+             }
+         }
+         fn main() -> i64 {
+             let mut sum = 0;
+             use model Once;
+             let source = Source { ready: true };
+             for n in source { sum = wrapping_add(sum, n); }
+             sum
+         }",
+    );
+    assert_eq!(out, "42");
+}
+
+#[test]
+fn owned_boxed_stream_preserves_its_item_type() {
+    let out = differential(
+        "affine struct Source { ready: bool }
+         trait Stream[T] { fn next(inout self) -> Option[T]; }
+         impl Stream[i64] for Source {
+             fn next(inout self) -> Option[i64] {
+                 if !self.ready { return Option::None; }
+                 self.ready = false;
+                 Option::Some(42)
+             }
+         }
+         fn main() -> i64 {
+             let source: Box[dyn Stream[i64]] = Box::new(Source { ready: true });
+             let mut total = 0;
+             for item in source { total = wrapping_add(total, item); }
+             total
+         }",
+    );
+    assert_eq!(out, "42");
+}
+
+#[test]
+fn owned_linear_stream_requires_an_exhaustion_witness() {
+    let input = parser::parse(
+        "linear struct Counter {}
+         impl Counter { fn next(inout self) -> Option[i64] { Option::None } }
+         fn drive(sink source: Counter) { for _ in source {} }",
+    );
+    assert!(input.diagnostics.is_empty(), "{:?}", input.diagnostics);
+    let checked = check::check(&input.module);
+    assert!(
+        checked
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "E0302" && d.message.contains("exhaustion witness")),
+        "{:?}",
+        checked.diagnostics
+    );
+}
+
+#[test]
 fn inclusive_range_to_the_type_maximum() {
     let out = differential(
         "fn main() -> i64 {

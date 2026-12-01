@@ -1,5 +1,4 @@
-//! `for` over arrays, sequences and slices (self-hosting wave SH3 lane 4,
-//! #1243; manuscript `ForExpr`).
+//! `for` over arrays, sequences, slices and owned streams (manuscript `ForExpr`).
 //!
 //! `for pat in e { body }` iterates the elements of `e` in index order when
 //! `e` is a fixed array `[T; N]`, a `ChunkSeq[T]` or a `Slice[T]` (a slice
@@ -27,12 +26,19 @@
 //! element of a sequence is lent to the body as an `in` element view (§13),
 //! so the pattern is a name or `_`; arrays and views of non-`copy` elements
 //! are refused for now (`E0213`).
-use super::{Checker, Env, Place, Usage};
+//!
+//! An owned stream is moved into a hidden mutable binding, after a consuming
+//! `into_stream` conversion if needed. The lowered loop matches `next()`
+//! until it returns `None`. A linear stream needs an exhaustion witness
+//! before it can be owned by a loop.
+use super::{Checker, Env, Place, TraitCall, Usage, infer, substitute};
 use crate::ast::*;
 use std::collections::BTreeMap;
 
 /// Prefix of the hidden bindings of a rewritten loop.
 pub(super) const HIDDEN_PREFIX: &str = "$for";
+const NEXT: &str = "next";
+const INTO_STREAM: &str = "into_stream";
 
 /// How a `for` over a sequence is rewritten.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -50,6 +56,8 @@ pub(super) enum Plan {
     /// read with `try_get` on the view; `interval` when its bounds are
     /// evaluated once into hidden bindings.
     View { interval: bool, lend: bool },
+    /// Drive an owned, discardable stream, optionally via a consuming conversion.
+    Stream { convert: bool },
 }
 
 /// The place a view expression borrows, and its interval bounds.
@@ -64,8 +72,55 @@ fn view_base(e: &Expr) -> Option<(&Expr, Option<(&Expr, &Expr)>)> {
 }
 
 impl Checker<'_> {
-    /// Types the iterable of `for pat in iter { body }` over an array or a
-    /// sequence: its element type and rewrite. `iter` is not a range.
+    fn stream_method_result(
+        &self,
+        method: &str,
+        receiver: &Type,
+        pass: Pass,
+        span: &Span,
+    ) -> Option<Type> {
+        let inherent = format!("{}::{method}", receiver.name());
+        let mut function = if let Some(function) = self.world.functions.get(&inherent) {
+            function.clone()
+        } else {
+            let name = self
+                .traits?
+                .resolve(&TraitCall {
+                    callee: method,
+                    path: false,
+                    receiver: receiver.clone(),
+                    generics: &self.generics,
+                    function: &self.current,
+                    span: span.clone(),
+                })?
+                .ok()?;
+            self.world.functions.get(&name)?.clone()
+        };
+        crate::pact_frontend::specialize_boxed_stub(&mut function, receiver);
+        let [param] = function.params.as_slice() else {
+            return None;
+        };
+        if param.pass != pass {
+            return None;
+        }
+        let mut vars = BTreeMap::new();
+        infer(&param.ty, receiver, &function.generics, &mut vars);
+        Some(substitute(&function.result, &vars))
+    }
+
+    fn stream_plan(&self, ty: &Type, span: &Span) -> Option<(Type, Type, Plan)> {
+        let next = |source| match self.stream_method_result(NEXT, source, Pass::Inout, span)? {
+            Type::Named(name, mut args) if name == "Option" && args.len() == 1 => args.pop(),
+            _ => None,
+        };
+        if let Some(item) = next(ty) {
+            return Some((item, ty.clone(), Plan::Stream { convert: false }));
+        }
+        let source = self.stream_method_result(INTO_STREAM, ty, Pass::Sink, span)?;
+        Some((next(&source)?, source, Plan::Stream { convert: true }))
+    }
+
+    /// Types a non-range iterable and records the appropriate loop rewrite.
     pub(super) fn for_sequence(
         &mut self,
         pat: &Pattern,
@@ -147,13 +202,21 @@ impl Checker<'_> {
                 return Some((t.clone(), plan));
             }
             (t.clone(), plan)
+        } else if let Some((item, source, plan)) = self.stream_plan(&ty, &iter.span) {
+            if self.mode(&source) == Mode::Linear {
+                self.error(
+                    "E0302",
+                    "an owned linear stream needs an exhaustion witness; iterate it with 'inout'",
+                    iter.span.clone(),
+                );
+                return None;
+            }
+            return Some((item, plan));
         } else {
             if !super::unresolved(&ty) {
                 self.error(
                     "E0213",
-                    format!(
-                        "'for' iterates an integer range, a fixed array, a ChunkSeq or a Slice, found {ty}"
-                    ),
+                    format!("'for' iterates a range, array, sequence, slice or stream, found {ty}"),
                     iter.span.clone(),
                 );
             }
@@ -293,6 +356,72 @@ impl Rewriter<'_> {
                 .collect(),
         })
     }
+
+    fn stream(
+        &mut self,
+        k: usize,
+        pat: Pattern,
+        iter: Expr,
+        body: Expr,
+        convert: bool,
+        loop_start: usize,
+    ) -> ExprKind {
+        let source = seq_name(k);
+        // Attribute the calls to the loop header, within its lexical model
+        // scope and outside the iterable expression or its sugar capture.
+        let conversion_end = iter.span.start;
+        let value = if convert {
+            let receiver = self.node(ExprKind::Unary(
+                Pass::Sink.receiver_marker().into(),
+                Box::new(iter),
+            ));
+            let mut call = self.method(receiver, INTO_STREAM, vec![]);
+            call.span = loop_start..conversion_end;
+            call
+        } else {
+            iter
+        };
+        let bind_source = Statement::Let {
+            pat: Pattern {
+                kind: PatternKind::Bind(source.clone()),
+                span: self.fresh(),
+                integer_kind: None,
+                float_kind: None,
+            },
+            ty: Type::Infer,
+            value,
+            mutable: true,
+        };
+        let source = self.name(&source);
+        let receiver = self.node(ExprKind::Unary(
+            Pass::Inout.receiver_marker().into(),
+            Box::new(source),
+        ));
+        let mut next = self.method(receiver, NEXT, vec![]);
+        next.span = loop_start..loop_start;
+        let mut variant = |name: &str, fields| Pattern {
+            kind: PatternKind::Constructor {
+                name: name.into(),
+                fields,
+                named: false,
+            },
+            span: self.fresh(),
+            integer_kind: None,
+            float_kind: None,
+        };
+        let some = variant("Option::Some", vec![("0".into(), pat)]);
+        let none = variant("Option::None", vec![]);
+        let stop = self.node(ExprKind::Break(None));
+        let step = self.node(ExprKind::Match {
+            value: Box::new(next),
+            arms: vec![(some, body), (none, stop)],
+        });
+        let loop_expr = self.node(ExprKind::Loop(Box::new(step)));
+        ExprKind::Block {
+            statements: vec![bind_source, Statement::Expr(loop_expr)],
+            tail: None,
+        }
+    }
     /// A copy of a place or view expression with fresh spans.
     fn respan(&mut self, e: &Expr) -> Expr {
         let mut copy = e.clone();
@@ -323,6 +452,10 @@ impl Rewriter<'_> {
         };
         let k = self.count;
         self.count += 1;
+        if let Plan::Stream { convert } = plan {
+            e.kind = self.stream(k, pat, *iter, *body, convert, e.span.start);
+            return;
+        }
         let index = index_name(k);
         let read_index = |r: &mut Self| r.name(&index);
         // The iterated place (the iterable itself, a view with hidden
@@ -403,6 +536,7 @@ impl Rewriter<'_> {
                 });
                 self.name(&name)
             }
+            Plan::Stream { .. } => unreachable!("stream already lowered"),
         };
         let body_stmt = Statement::Expr(*body);
         let (bound, inner) = match plan {
@@ -536,6 +670,7 @@ impl Rewriter<'_> {
                 };
                 (bound, inner)
             }
+            Plan::Stream { .. } => unreachable!("stream already lowered"),
         };
         let zero = self.node(ExprKind::Literal(Literal::Int(0)));
         let range = self.node(ExprKind::Range {

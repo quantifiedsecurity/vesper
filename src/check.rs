@@ -1011,15 +1011,31 @@ enum Round {
 pub(crate) fn check_core_with_ir(
     module: &Module,
     traits: Option<&dyn TraitCalls>,
-    mut retained: Option<&mut Option<crate::ir::Program>>,
+    retained: Option<&mut Option<crate::ir::Program>>,
 ) -> (Checked, SourceTable<String>) {
-    let mut round = check_core_round(module, traits, retained.as_deref_mut());
+    check_core_after_desugaring(std::borrow::Cow::Borrowed(module), traits, retained).0
+}
+
+/// Keep the desugared module for Pact so call evidence created by a rewrite
+/// can be applied to the corresponding generated expressions.
+pub(crate) fn check_core_for_pact(
+    module: Module,
+    traits: &dyn TraitCalls,
+) -> (Checked, SourceTable<String>, Module) {
+    let ((checked, resolved), lowered) =
+        check_core_after_desugaring(std::borrow::Cow::Owned(module), Some(traits), None);
+    (checked, resolved, lowered.into_owned())
+}
+
+fn check_core_after_desugaring<'a>(
+    mut module: std::borrow::Cow<'a, Module>,
+    traits: Option<&dyn TraitCalls>,
+    mut retained: Option<&mut Option<crate::ir::Program>>,
+) -> ((Checked, SourceTable<String>), std::borrow::Cow<'a, Module>) {
     loop {
-        match round {
-            Round::Done(result) => return result,
-            Round::Again(next) => {
-                round = check_core_round(&next, traits, retained.as_deref_mut());
-            }
+        match check_core_round(&module, traits, retained.as_deref_mut()) {
+            Round::Done(result) => return (result, module),
+            Round::Again(next) => module = std::borrow::Cow::Owned(next),
         }
     }
 }
@@ -1165,8 +1181,7 @@ fn check_core_round(
         return Round::Done((finish_check(world, diagnostics), resolved));
     }
     if !for_plans.is_empty() {
-        // Check the index loops `for` over a sequence means instead
-        // (`for_sequences`).
+        // Check the lowered loops over sequences and streams (`for_sequences`).
         let after = world
             .functions
             .values()
@@ -3400,6 +3415,24 @@ impl Checker<'_> {
                 return t;
             }
             if let Some(f) = self.world.functions.get(name) {
+                if name.starts_with(crate::dyn_trait::VTABLE_STUB)
+                    && let Some(receiver) = args.first()
+                {
+                    // Elaboration rewrites the virtual method into a direct
+                    // stub call. Its result still uses the box's trait args.
+                    let receiver = self.receiver_type(&receiver.expr, env);
+                    let mut stub = f.clone();
+                    let trait_args =
+                        crate::pact_frontend::specialize_boxed_stub(&mut stub, &receiver);
+                    let key = (span.start, span.end);
+                    let result = self.apply(&stub, types, args, None, env, span, expected);
+                    if !trait_args.is_empty() {
+                        let mut call_args = self.calls.get(&key).cloned().unwrap_or_default();
+                        call_args.extend(trait_args);
+                        self.calls.insert(key, call_args);
+                    }
+                    return result;
+                }
                 return self.apply(f, types, args, None, env, span, expected);
             }
             // Bitwise intrinsics behind the built-in secret operations

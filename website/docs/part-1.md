@@ -626,7 +626,7 @@ Appendix A and `REVIEW-STATUS.md` distinguish proved per-fragment models (`Metat
 
 ## 5.6 Suspend and resume a generator
 
-The generator proposal saves owned values between calls to `next`. The Rust compiler can already step a mutable stream in place and leave its remaining items available after `break`. A push producer sends items to a linear `Emit[T]` handler.
+The generator proposal saves owned values between calls to `next`. The Rust compiler supports owning a discardable stream for a loop or stepping a mutable stream in place and preserving its remaining items after `break`. A push producer sends items to a linear `Emit[T]` handler.
 
 <!-- technical-detail -->
 
@@ -1038,7 +1038,7 @@ pub sugar sum : tag {
 }
 ~~~
 
-Import `count` or `collect` from `@vesper-std/core::iter`. `count{ { pred } | p in src }` increments a checked `u64` for each match. `collect{ { proj }: T | p in src if { guard } }` builds a `ChunkSeq[T]` in iteration order. Omit `if { guard }` to collect every item. Use `in inout src` to step a mutable stream place.
+Import `count` or `collect` from `@vesper-std/core::iter`. `count{ { pred } | p in src }` increments a checked `u64` for each match. `collect{ { proj }: T | p in src if { guard } }` builds a `ChunkSeq[T]` in iteration order. Omit `if { guard }` to collect every item. Use `in inout src` to step a mutable stream place or `in sink src` to transfer ownership of the place to the comprehension.
 
 ## 7.9 From a phrase to a resolved call
 

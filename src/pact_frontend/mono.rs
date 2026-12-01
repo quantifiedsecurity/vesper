@@ -295,9 +295,9 @@ fn closed(t: &Type) -> bool {
 /// Binds a vtable stub's trait parameters to the trait arguments of a
 /// boxed receiver `Box[dyn Trait[args]]` (§7.3): the stored vtable was made
 /// for those arguments, so a call through the box may not infer others.
-pub(crate) fn specialize_boxed_stub(f: &mut Function, receiver: &Type) {
+pub(crate) fn specialize_boxed_stub(f: &mut Function, receiver: &Type) -> BTreeMap<String, Type> {
     let Some(Type::Named(tr, args)) = crate::dyn_trait::boxed_trait(receiver) else {
-        return;
+        return BTreeMap::new();
     };
     if args.is_empty()
         || f.body.is_some()
@@ -307,7 +307,7 @@ pub(crate) fn specialize_boxed_stub(f: &mut Function, receiver: &Type) {
             .is_some_and(|m| !m.is_empty())
         || f.generics.first().is_none_or(|g| g.name != "$Self")
     {
-        return;
+        return BTreeMap::new();
     }
     let vars: BTreeMap<String, Type> = f.generics[1..]
         .iter()
@@ -315,6 +315,7 @@ pub(crate) fn specialize_boxed_stub(f: &mut Function, receiver: &Type) {
         .map(|(g, a)| (g.name.clone(), a.clone()))
         .collect();
     substitute_function(f, &vars);
+    vars
 }
 
 fn substitute_function(f: &mut Function, vars: &BTreeMap<String, Type>) {
