@@ -76,6 +76,7 @@ unsafe extern "C" {
     fn vesper_migrate_migrate_rust_fn_sig_check(is_async: i64, is_variadic: i64, has_non_lifetime_generic: i64, has_where_clause: i64, param_count: i64, param_limit: i64) -> i64;
     fn vesper_migrate_migrate_rust_generic_arg_kind(arg_kind: i64) -> i64;
     fn vesper_migrate_migrate_rust_impl_method_check(is_conditional: i64, receiver_refused: i64, generic_impl: i64) -> i64;
+    fn vesper_migrate_migrate_rust_impl_target_ok(has_methods: i64, is_struct: i64, is_enum: i64) -> i64;
     fn vesper_migrate_migrate_rust_item_action(item_kind: i64, is_public: i64, is_conditional: i64, is_inherent_impl: i64) -> i64;
     fn vesper_migrate_migrate_rust_local_path_action(is_local_path: i64, is_refused: i64, is_alias: i64, is_known_item: i64, has_args: i64) -> i64;
     fn vesper_migrate_migrate_rust_mod_action(is_pub_mod: i64, has_path: i64, is_conditional: i64, has_inline: i64, resolve: i64, flat_is_file: i64) -> i64;
@@ -88,6 +89,7 @@ unsafe extern "C" {
     fn vesper_migrate_migrate_rust_receiver_check(has_self_ty: i64, has_colon_token: i64) -> i64;
     fn vesper_migrate_migrate_rust_ref_check(has_non_static_lt: i64, elem_mentions_lt: i64, inner_contains_borrow: i64) -> i64;
     fn vesper_migrate_migrate_rust_ref_retention_step(depth: i64, ty_kind: i64, lt_static_or_bounded: i64, is_local_path: i64, has_alias: i64) -> i64;
+    fn vesper_migrate_migrate_rust_refused_item_kind(is_enum: i64, is_struct: i64) -> i64;
     fn vesper_migrate_migrate_rust_return_check(is_raw_ptr: i64, contains_borrow: i64) -> i64;
     fn vesper_migrate_migrate_rust_rty_gate(depth: i64, type_kind: i64) -> i64;
     fn vesper_migrate_migrate_rust_scan_action(expr_kind: i64, is_compound_binop: i64, is_ref_mut: i64, is_unique: i64) -> i64;
@@ -686,6 +688,15 @@ pub fn migrate_rust_impl_method_check(is_conditional: bool, receiver_refused: bo
     raw as u8
 }
 
+/// Calls `migrate_rust_impl_target_ok` of the Vesper library `migrate` (`vesper_migrate_migrate_rust_impl_target_ok`).
+pub fn migrate_rust_impl_target_ok(has_methods: bool, is_struct: bool, is_enum: bool) -> bool {
+    // SAFETY: `vesper_migrate_migrate_rust_impl_target_ok` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_migrate_migrate_rust_impl_target_ok(has_methods as i64, is_struct as i64, is_enum as i64) };
+    raw != 0
+}
+
 /// Calls `migrate_rust_item_action` of the Vesper library `migrate` (`vesper_migrate_migrate_rust_item_action`).
 pub fn migrate_rust_item_action(item_kind: u8, is_public: bool, is_conditional: bool, is_inherent_impl: bool) -> u8 {
     // SAFETY: `vesper_migrate_migrate_rust_item_action` has exactly this signature in the export ABI; every
@@ -791,6 +802,15 @@ pub fn migrate_rust_ref_retention_step(depth: usize, ty_kind: u8, lt_static_or_b
     // pointer is a live, writable buffer of the size the ABI requires, and
     // every handle passed is owned or borrowed as its mode requires.
     let raw = unsafe { vesper_migrate_migrate_rust_ref_retention_step(depth as i64, ty_kind as i64, lt_static_or_bounded as i64, is_local_path as i64, has_alias as i64) };
+    raw as u8
+}
+
+/// Calls `migrate_rust_refused_item_kind` of the Vesper library `migrate` (`vesper_migrate_migrate_rust_refused_item_kind`).
+pub fn migrate_rust_refused_item_kind(is_enum: bool, is_struct: bool) -> u8 {
+    // SAFETY: `vesper_migrate_migrate_rust_refused_item_kind` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_migrate_migrate_rust_refused_item_kind(is_enum as i64, is_struct as i64) };
     raw as u8
 }
 

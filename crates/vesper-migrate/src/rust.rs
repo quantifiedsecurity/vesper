@@ -2762,12 +2762,22 @@ fn analyze(krate: Crate, limits: Limits) -> Result<Migration, MigrateError> {
     }
     crate::synth::check_wire_layouts(&mut structs);
     for (name, (r, d)) in &a.refused {
-        let kind = if a.enums.contains_key(name) {
-            "enum"
-        } else if a.structs.contains_key(name) {
-            "struct"
+        let is_enum = a.enums.contains_key(name);
+        let is_struct = a.structs.contains_key(name);
+        #[cfg(feature = "vesper-port")]
+        let kind_id = crate::binding::migrate_rust_refused_item_kind(is_enum, is_struct);
+        #[cfg(not(feature = "vesper-port"))]
+        let kind_id = if is_enum {
+            0u8
+        } else if is_struct {
+            1
         } else {
-            "type"
+            2
+        };
+        let kind = match kind_id {
+            0 => "enum",
+            1 => "struct",
+            _ => "type",
         };
         refusals.push(Refusal::new(format!("{kind} {name}"), *r, d.clone()));
     }
@@ -2828,9 +2838,15 @@ fn analyze(krate: Crate, limits: Limits) -> Result<Migration, MigrateError> {
                 _ => None,
             })
             .collect();
-        if methods.is_empty()
-            || !a.structs.contains_key(&ty_name) && !a.enums.contains_key(&ty_name)
-        {
+        let has_methods = !methods.is_empty();
+        let is_struct = a.structs.contains_key(&ty_name);
+        let is_enum = a.enums.contains_key(&ty_name);
+        #[cfg(feature = "vesper-port")]
+        let target_ok =
+            crate::binding::migrate_rust_impl_target_ok(has_methods, is_struct, is_enum);
+        #[cfg(not(feature = "vesper-port"))]
+        let target_ok = has_methods && (is_struct || is_enum);
+        if !target_ok {
             continue;
         }
         for m in methods {
