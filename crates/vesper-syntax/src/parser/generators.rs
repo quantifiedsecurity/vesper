@@ -503,10 +503,17 @@ fn next_method(
     slots: &[Slot],
     span: &Span,
 ) -> Function {
-    let mut body = vec![
+    let body = vec![
         bind(PC, Type::named("i64"), field(STATE, span), span),
         set_state(DONE, span),
     ];
+    let pattern = |kind| Pattern {
+        kind,
+        span: span.clone(),
+        integer_kind: None,
+        float_kind: None,
+    };
+    let mut arms = Vec::with_capacity(steps.len() + 1);
     for (pc, step) in steps.into_iter().enumerate() {
         let pc = pc as i128;
         let mut statements = params
@@ -520,11 +527,7 @@ fn next_method(
                 )
             })
             .collect::<Vec<_>>();
-        statements.extend(
-            step.before
-                .iter()
-                .map(|&index| restore(&slots[index], span)),
-        );
+        let saved = restore_slots(&step.before, slots, &mut statements, span);
         statements.extend(step.statements);
         let value = if let Some(item) = step.item {
             let item_span = item.span.clone();
@@ -545,32 +548,37 @@ fn next_method(
         } else {
             none(span.clone())
         };
-        statements.push(Statement::Expr(expr(
-            ExprKind::Return(Some(Box::new(value))),
-            span,
-        )));
-        body.push(Statement::Expr(expr(
-            ExprKind::If {
-                condition: Box::new(expr(
-                    ExprKind::Binary(
-                        "==".into(),
-                        Box::new(name(PC, span)),
-                        Box::new(integer(pc, span)),
-                    ),
-                    span,
-                )),
-                then: Box::new(expr(
-                    ExprKind::Block {
-                        statements,
-                        tail: None,
-                    },
-                    span,
-                )),
-                otherwise: None,
+        let body = expr(
+            ExprKind::Block {
+                statements,
+                tail: Some(Box::new(value)),
             },
             span,
-        )));
+        );
+        let body = if let Some((value, saved)) = saved {
+            expr(
+                ExprKind::Match {
+                    value: Box::new(value),
+                    arms: vec![
+                        (saved, body),
+                        (pattern(PatternKind::Wild), none(span.clone())),
+                    ],
+                },
+                span,
+            )
+        } else {
+            body
+        };
+        arms.push((pattern(PatternKind::Literal(Literal::Int(pc))), body));
     }
+    arms.push((pattern(PatternKind::Wild), none(span.clone())));
+    let dispatch = expr(
+        ExprKind::Match {
+            value: Box::new(name(PC, span)),
+            arms,
+        },
+        span,
+    );
     Function {
         name: "next".into(),
         fip: false,
@@ -588,7 +596,7 @@ fn next_method(
         body: Some(expr(
             ExprKind::Block {
                 statements: body,
-                tail: Some(Box::new(none(span.clone()))),
+                tail: Some(Box::new(dispatch)),
             },
             span,
         )),
@@ -596,46 +604,45 @@ fn next_method(
     }
 }
 
-fn restore(slot: &Slot, span: &Span) -> Statement {
-    const VALUE: &str = "$generator_slot_value";
+/// Match saved copy slots together. A missing slot finishes the step
+/// without entering its body.
+fn restore_slots(
+    saved: &[usize],
+    slots: &[Slot],
+    statements: &mut Vec<Statement>,
+    span: &Span,
+) -> Option<(Expr, Pattern)> {
+    if saved.is_empty() {
+        return None;
+    }
     let pattern = |kind| Pattern {
         kind,
         span: span.clone(),
         integer_kind: None,
         float_kind: None,
     };
-    let variant = |name: &str, fields| {
-        pattern(PatternKind::Constructor {
-            name: name.into(),
-            fields,
+    let mut values = Vec::with_capacity(saved.len());
+    let mut patterns = Vec::with_capacity(saved.len());
+    for &index in saved {
+        let slot = &slots[index];
+        let temp = format!("$generator_saved_{index}");
+        values.push(field(&slot.field, span));
+        patterns.push(pattern(PatternKind::Constructor {
+            name: OPTION_SOME.into(),
+            fields: vec![("0".into(), pattern(PatternKind::Bind(temp.clone())))],
             named: false,
-        })
-    };
-    let value = expr(
-        ExprKind::Match {
-            value: Box::new(field(&slot.field, span)),
-            arms: vec![
-                (
-                    variant(
-                        OPTION_SOME,
-                        vec![("0".into(), pattern(PatternKind::Bind(VALUE.into())))],
-                    ),
-                    name(VALUE, span),
-                ),
-                (
-                    variant(OPTION_NONE, vec![]),
-                    expr(ExprKind::Return(Some(Box::new(none(span.clone())))), span),
-                ),
-            ],
-        },
-        span,
-    );
-    Statement::Let {
-        pat: pattern(PatternKind::Bind(slot.name.clone())),
-        ty: slot.ty.clone(),
-        value,
-        mutable: slot.mutable,
+        }));
+        statements.push(Statement::Let {
+            pat: pattern(PatternKind::Bind(slot.name.clone())),
+            ty: slot.ty.clone(),
+            value: name(&temp, span),
+            mutable: slot.mutable,
+        });
     }
+    Some((
+        expr(ExprKind::Tuple(values), span),
+        pattern(PatternKind::Tuple(patterns)),
+    ))
 }
 
 fn set_state(pc: i128, span: &Span) -> Statement {

@@ -81,9 +81,10 @@ fn generator_restores_live_locals_with_shadowing() {
     let source = r#"
 gen fn items(start: u64) -> u64 {
     let mut n: u64 = start;
+    let delta: u64 = 1;
     let once = 7;
     yield wrapping_add(n, once);
-    n = wrapping_add(n, 1);
+    n = wrapping_add(n, delta);
     yield n;
     let n: u64 = wrapping_mul(n, 2);
     yield 3;
