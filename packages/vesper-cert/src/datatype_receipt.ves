@@ -1,0 +1,185 @@
+// Verify a datatype refutation against a caller-supplied clause database and
+// term arena. Only proof evidence comes from the receipt.
+use self::datatype::{Arena, Clash, Edge, Proof, Rule, Step, MAX_ATOMS, MAX_TERMS};
+use self::datatype_theory::{Lemma, checked_clauses, MAX_LEMMAS};
+use self::lrat_binary::{check_rup, MAX_BYTES};
+use self::receipt_words::{read_word, write_word};
+
+const CONGRUENCE: u64 = 0;
+const PROJECTION: u64 = 1;
+const CONSTRUCTOR_CLASH: u64 = 0;
+const NEGATIVE_ATOM: u64 = 1;
+const CYCLE: u64 = 2;
+
+fn write_proof(inout data: ChunkSeq[u8], in proof: Proof, terms: u64) -> bool {
+    if proof.steps.len() >= terms {
+        return false;
+    }
+    write_word(inout data, proof.steps.len());
+    for step in proof.steps {
+        match step.rule {
+            Rule::ApplyCongruence => {
+                write_word(inout data, CONGRUENCE);
+                write_word(inout data, step.a);
+                write_word(inout data, step.b);
+            },
+            Rule::ProjectField => {
+                write_word(inout data, PROJECTION);
+                write_word(inout data, step.a);
+                write_word(inout data, step.b);
+                write_word(inout data, step.field);
+            },
+        }
+    }
+    match proof.clash {
+        Clash::DistinctConstructors(a, b) => {
+            write_word(inout data, CONSTRUCTOR_CLASH);
+            write_word(inout data, a);
+            write_word(inout data, b);
+        },
+        Clash::NegativeAtom(atom) => {
+            write_word(inout data, NEGATIVE_ATOM);
+            write_word(inout data, atom);
+        },
+        Clash::InfiniteTerm(path) => {
+            if path.len() == 0 || path.len() > terms {
+                return false;
+            }
+            write_word(inout data, CYCLE);
+            write_word(inout data, path.len());
+            for edge in path {
+                write_word(inout data, edge.parent);
+                write_word(inout data, edge.field);
+            }
+        },
+    }
+    true
+}
+
+// One bounded lemma count, then each model (one byte per original arena
+// atom) and its proof. The remaining bytes are a complete binary LRAT stream
+// over the input clauses plus the checked lemmas' blocking clauses.
+pub fn encode(in a: Arena, in lemmas: ChunkSeq[Lemma], in lrat: Slice[u8]) -> Option[ChunkSeq[u8]] {
+    let terms = a.terms.symbols.len();
+    let atoms = a.terms.atom_left.len();
+    if terms > MAX_TERMS || atoms > MAX_ATOMS || lemmas.len() > MAX_LEMMAS {
+        return Option::None;
+    }
+    let mut data = ChunkSeq::new[u8]();
+    write_word(inout data, lemmas.len());
+    for lemma in lemmas {
+        if lemma.model.len() != atoms {
+            return Option::None;
+        }
+        for bit in lemma.model {
+            if bit > 1 {
+                return Option::None;
+            }
+            data.push(wrapping_u8(bit));
+        }
+        if !write_proof(inout data, in lemma.proof, terms) {
+            return Option::None;
+        }
+    }
+    if data.len() > MAX_BYTES || lrat.len() > wrapping_sub(MAX_BYTES, data.len()) {
+        return Option::None;
+    }
+    data.extend(in lrat);
+    Option::Some(data)
+}
+
+fn read_step(in data: Slice[u8], inout pos: u64) -> Option[Step] {
+    let rule = read_word(in data, inout pos)?;
+    let a = read_word(in data, inout pos)?;
+    let b = read_word(in data, inout pos)?;
+    if rule == CONGRUENCE {
+        Option::Some(Step { rule: Rule::ApplyCongruence, a: a, b: b, field: 0 })
+    } else if rule == PROJECTION {
+        let field = read_word(in data, inout pos)?;
+        Option::Some(Step { rule: Rule::ProjectField, a: a, b: b, field: field })
+    } else {
+        Option::None
+    }
+}
+fn read_clash(in data: Slice[u8], inout pos: u64, terms: u64) -> Option[Clash] {
+    let kind = read_word(in data, inout pos)?;
+    if kind == CONSTRUCTOR_CLASH {
+        let a = read_word(in data, inout pos)?;
+        let b = read_word(in data, inout pos)?;
+        Option::Some(Clash::DistinctConstructors(a, b))
+    } else if kind == NEGATIVE_ATOM {
+        let atom = read_word(in data, inout pos)?;
+        Option::Some(Clash::NegativeAtom(atom))
+    } else if kind == CYCLE {
+        let count = read_word(in data, inout pos)?;
+        if count == 0 || count > terms {
+            return Option::None;
+        }
+        let mut path = ChunkSeq::new[Edge]();
+        for _ in 0..count {
+            let parent = read_word(in data, inout pos)?;
+            let field = read_word(in data, inout pos)?;
+            path.push(Edge { parent: parent, field: field });
+        }
+        Option::Some(Clash::InfiniteTerm(path))
+    } else {
+        Option::None
+    }
+}
+fn read_lemmas(
+    in data: Slice[u8],
+    inout pos: u64,
+    terms: u64,
+    atoms: u64
+) -> Option[ChunkSeq[Lemma]] {
+    let count = read_word(in data, inout pos)?;
+    if count > MAX_LEMMAS {
+        return Option::None;
+    }
+    let mut lemmas = ChunkSeq::new[Lemma]();
+    for _ in 0..count {
+        let mut model = ChunkSeq::new[u64]();
+        for _ in 0..atoms {
+            let bit = data.try_get(pos)?;
+            if bit > 1 {
+                return Option::None;
+            }
+            model.push(widen_u64(bit));
+            pos = wrapping_add(pos, 1);
+        }
+        let step_count = read_word(in data, inout pos)?;
+        if step_count >= terms {
+            return Option::None;
+        }
+        let mut steps = ChunkSeq::new[Step]();
+        for _ in 0..step_count {
+            steps.push(read_step(in data, inout pos)?);
+        }
+        let clash = read_clash(in data, inout pos, terms)?;
+        lemmas.push(Lemma { model: model, proof: Proof { steps: steps, clash: clash } });
+    }
+    Option::Some(lemmas)
+}
+
+pub fn check(
+    in input: ChunkSeq[u64],
+    in offsets: ChunkSeq[u64],
+    in a: Arena,
+    in data: Slice[u8]
+) -> bool {
+    let terms = a.terms.symbols.len();
+    let atoms = a.terms.atom_left.len();
+    if data.len() > MAX_BYTES || terms > MAX_TERMS || atoms > MAX_ATOMS {
+        return false;
+    }
+    let mut pos = 0u64;
+    let lemmas = match read_lemmas(in data, inout pos, terms, atoms) {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    let database = match checked_clauses(in input, in offsets, in a, in lemmas) {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    check_rup(in database.literals, in database.offsets, in data[pos..data.len()])
+}

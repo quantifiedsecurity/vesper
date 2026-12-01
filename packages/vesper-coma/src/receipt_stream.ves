@@ -4,6 +4,9 @@ use @vesper-std/hash::blake3::{Digest, blake3, digest_bytes};
 use @vesper-std/verify::Int;
 use @vesper/cert::{check_model};
 use @vesper/cert::arrangement::Link;
+use @vesper/cert::datatype::Arena as DatatypeArena;
+use @vesper/cert::datatype_receipt::{check as check_datatype, encode as encode_datatype};
+use @vesper/cert::datatype_theory::{checked_clauses as datatype_clauses, Receipt as DatatypeProof};
 use @vesper/cert::integer_receipt::{check as check_integer, valid_shape, write_values};
 use @vesper/cert::lrat_binary::check_rup;
 use @vesper/cert::mixed_receipt::{
@@ -12,6 +15,7 @@ use @vesper/cert::mixed_receipt::{
 };
 use @vesper/sundance::lrat::{encode, encode_arrays};
 use @vesper/sundance::combined_search::Witness as MixedProofs;
+use @vesper/sundance::datatype_search::refute as refute_datatype;
 use @vesper/sundance::shared_equality::{refute as refute_mixed, refute_lazy};
 use @vesper/sundance::big_lia::{find_integer_conflict, find_linear_conflict};
 use @vesper/sundance::bitvec::Builder;
@@ -29,6 +33,7 @@ const WORD_KERNEL_VERSION: Str = "vesper-cert/aig-rup-model/1";
 const MIXED_KERNEL_VERSION: Str = "vesper-cert/euf-lia-rup/1";
 const DERIVED_MIXED_VERSION: Str = "vesper-cert/euf-lia-derived-rup/1";
 const INTEGER_KERNEL_VERSION: Str = "vesper-cert/exact-farkas/1";
+const DATATYPE_KERNEL_VERSION: Str = "vesper-cert/datatype-rup/1";
 const SOURCE_FORMAT: Str = "vesper-source/boolean-contract/1";
 const COMPONENT_FORMAT: Str = "vesper-source/component/1";
 const WORD_BYTES: u64 = 8;
@@ -39,6 +44,7 @@ const REFUTATION: u8 = 2;
 const MIXED_REFUTATION: u8 = 3;
 const INTEGER_REFUTATION: u8 = 4;
 const ROUNDED_INTEGER_REFUTATION: u8 = 5;
+const DATATYPE_REFUTATION: u8 = 6;
 const HEADER_BYTES: u64 = DIGEST_BYTES + 1 + WORD_BYTES;
 
 pub copy struct MixedLimits {
@@ -48,6 +54,12 @@ pub copy struct MixedLimits {
     pub search: u64,
     // Zero keeps the eager arrangement policy and its existing cache key.
     pub arrangement_rounds: u64
+}
+
+pub copy struct DatatypeLimits {
+    pub lemmas: u64,
+    pub theory: u64,
+    pub search: u64
 }
 
 copy struct Record {
@@ -847,6 +859,123 @@ pub fn resolve_integer(
     }
 }
 
+fn datatype_token(
+    in literals: ChunkSeq[u64],
+    in offsets: ChunkSeq[u64],
+    in a: DatatypeArena,
+    in vc: Slice[u8],
+    limits: DatatypeLimits,
+    in tape: Receipts
+) -> ChunkSeq[u8] {
+    let mut formula = ChunkSeq::new[u8]();
+    word(inout formula, vc.len());
+    formula.extend(in vc);
+    words(inout formula, in literals);
+    words(inout formula, in offsets);
+    words(inout formula, in a.terms.symbols);
+    words(inout formula, in a.terms.offsets);
+    words(inout formula, in a.terms.children);
+    words(inout formula, in a.terms.atom_left);
+    words(inout formula, in a.terms.atom_right);
+    words(inout formula, in a.sorts);
+    word(inout formula, a.constructors.len());
+    for flag in a.constructors {
+        formula.push(if flag { 1 } else { 0 });
+    }
+    let mut config = ChunkSeq::new[u8]();
+    word(inout config, limits.lemmas);
+    word(inout config, limits.theory);
+    word(inout config, limits.search);
+    config.extend(in tape.source.as_slice());
+    let digest = key(
+        in formula.as_slice(),
+        in tape.program.as_slice(),
+        in tape.logic.as_slice(),
+        in tape.trust.as_slice(),
+        in config.as_slice(),
+        in DATATYPE_KERNEL_VERSION.as_bytes()
+    );
+    let mut token = ChunkSeq::new[u8]();
+    digest_bytes(digest, inout token);
+    token
+}
+
+fn datatype_bytes(
+    in literals: ChunkSeq[u64],
+    in offsets: ChunkSeq[u64],
+    in a: DatatypeArena,
+    in proof: DatatypeProof
+) -> Option[ChunkSeq[u8]] {
+    let db = datatype_clauses(in literals, in offsets, in a, in proof.lemmas)?;
+    let lrat = encode_arrays(
+        in db.literals,
+        in db.offsets,
+        in proof.refutation.literals,
+        in proof.refutation.offsets,
+        in proof.refutation.hints,
+        in proof.refutation.hint_offsets
+    )?;
+    encode_datatype(in a, in proof.lemmas, in lrat.as_slice())
+}
+
+// Lowering must supply the original obligation bytes and reconstruct the
+// exact clause and typed term tables. No cached clauses or terms are trusted.
+pub fn resolve_datatype(
+    in literals: ChunkSeq[u64],
+    in offsets: ChunkSeq[u64],
+    in a: DatatypeArena,
+    in vc: Slice[u8],
+    limits: DatatypeLimits,
+    inout tape: Receipts
+) -> u64 {
+    let mut token = ChunkSeq::new[u8]();
+    if tape.enabled {
+        token = datatype_token(in literals, in offsets, in a, in vc, limits, in tape);
+        if let Option::Some(entry) = record(inout tape, in token.as_slice()) {
+            if entry.tag == DATATYPE_REFUTATION
+                && check_datatype(
+                    in literals,
+                    in offsets,
+                    in a,
+                    in tape.input.as_slice()[entry.payload..entry.end]
+                )
+            {
+                record_hit(inout tape, entry);
+                return PROVED;
+            }
+        }
+    }
+    let proof = match refute_datatype(
+        in literals,
+        in offsets,
+        in a,
+        limits.lemmas,
+        limits.theory,
+        limits.search
+    ) {
+        Option::Some(value) => value,
+        Option::None => {
+            tape.complete = false;
+            return UNKNOWN;
+        },
+    };
+    if tape.enabled && tape.complete {
+        match datatype_bytes(in literals, in offsets, in a, in proof) {
+            Option::Some(data) =>
+                store_record(
+                    inout tape,
+                    in token.as_slice(),
+                    DATATYPE_REFUTATION,
+                    in data.as_slice()
+                ),
+            Option::None => {
+                tape.complete = false;
+            },
+        }
+    }
+    PROVED
+}
+
 test {
     use self::{ATOM, IMPLIES};
     use @vesper/sundance::word_proof::{conjunction, input_bit, opposite};
@@ -856,6 +985,167 @@ test {
     use @vesper/cert::arith_theory::Atoms;
 
     use @vesper-std/verify::{from_i64, from_u64, subtract, zero};
+
+    fn datatype_arena() -> DatatypeArena {
+        let mut a = DatatypeArena {
+            terms: Terms {
+                symbols: ChunkSeq::new[u64](),
+                offsets: ChunkSeq::new[u64](),
+                children: ChunkSeq::new[u64](),
+                atom_left: ChunkSeq::new[u64](),
+                atom_right: ChunkSeq::new[u64]()
+            },
+            sorts: ChunkSeq::new[u64](),
+            constructors: ChunkSeq::new[bool]()
+        };
+        // x, y, C(x), C(y), and a distinct nullary constructor Z.
+        a.terms.symbols.push(0);
+        a.terms.symbols.push(1);
+        a.terms.symbols.push(2);
+        a.terms.symbols.push(2);
+        a.terms.symbols.push(3);
+        a.sorts.resize(a.terms.symbols.len(), 0);
+        a.constructors.push(false);
+        a.constructors.push(false);
+        a.constructors.push(true);
+        a.constructors.push(true);
+        a.constructors.push(true);
+        a.terms.offsets.resize(3, 0);
+        a.terms.offsets.push(1);
+        a.terms.offsets.push(2);
+        a.terms.offsets.push(2);
+        a.terms.children.push(0);
+        a.terms.children.push(1);
+        a.terms.atom_left.push(2);
+        a.terms.atom_right.push(3);
+        a.terms.atom_left.push(0);
+        a.terms.atom_right.push(1);
+        a.terms.atom_left.push(2);
+        a.terms.atom_right.push(4);
+        a.terms.atom_left.push(0);
+        a.terms.atom_right.push(2);
+        a
+    }
+
+    fn test_datatype_receipts_replay_congruence_injectivity_disjointness_and_cycles() -> bool {
+        let a = datatype_arena();
+        let mut offsets = ChunkSeq::new[u64]();
+        for i in 0..5 {
+            offsets.push(i);
+        }
+        let limits = DatatypeLimits { lemmas: 8, theory: 2048, search: 4096 };
+        let source = "typed constructors".as_bytes();
+        let vc = "original typed obligation".as_bytes();
+        for case in 0..4 {
+            let mut input = ChunkSeq::new[u64]();
+            // Force respectively C(x)=C(y) with x!=y, x=y with C(x)!=C(y),
+            // C(x)=Z, or x=C(x). Leave every other equality false.
+            input.push(if case == 0 { 2 } else { 3 });
+            input.push(if case == 1 { 4 } else { 5 });
+            input.push(if case == 2 { 6 } else { 7 });
+            input.push(if case == 3 { 8 } else { 9 });
+            let mut cold = begin(in source, ChunkSeq::new[u8]());
+            if resolve_datatype(in input, in offsets, in a, in vc, limits, inout cold) != PROVED
+                || cold.output.try_get(DIGEST_BYTES) != Option::Some(DATATYPE_REFUTATION)
+            {
+                return false;
+            }
+            let mut warm = begin(in source, sink cold.output);
+            if resolve_datatype(in input, in offsets, in a, in vc, limits, inout warm) != PROVED
+                || warm.hits != 1
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn test_datatype_receipt_rejects_changed_projection_lrat_and_inputs() -> bool {
+        let mut a = datatype_arena();
+        let mut offsets = ChunkSeq::new[u64]();
+        for i in 0..5 {
+            offsets.push(i);
+        }
+        let mut input = ChunkSeq::new[u64]();
+        input.push(2);
+        input.push(5);
+        input.push(7);
+        input.push(9);
+        let limits = DatatypeLimits { lemmas: 8, theory: 2048, search: 4096 };
+        let source = "typed constructors".as_bytes();
+        let vc = "original typed obligation".as_bytes();
+        let mut cold = begin(in source, ChunkSeq::new[u8]());
+        if resolve_datatype(in input, in offsets, in a, in vc, limits, inout cold) != PROVED
+            || cold.output.len() == 0
+        {
+            return false;
+        }
+        // Skip the lemma count, valuation, step count, rule and term IDs.
+        // C has only field zero, so changing the projection to field one fails.
+        let projection = wrapping_add(
+            HEADER_BYTES,
+            wrapping_add(wrapping_mul(5, WORD_BYTES), a.terms.atom_left.len())
+        );
+        let mut corrupt = cold.output;
+        if !corrupt.try_set(projection, 1) {
+            return false;
+        }
+        let mut repaired = begin(in source, sink corrupt);
+        if resolve_datatype(in input, in offsets, in a, in vc, limits, inout repaired) != PROVED
+            || repaired.hits != 0
+        {
+            return false;
+        }
+        let mut damaged_lrat = repaired.output;
+        let last = wrapping_sub(damaged_lrat.len(), 1);
+        if !damaged_lrat.try_set(last, 1) {
+            return false;
+        }
+        let mut rejected = begin(in source, sink damaged_lrat);
+        if resolve_datatype(in input, in offsets, in a, in vc, limits, inout rejected) != PROVED
+            || rejected.hits != 0
+        {
+            return false;
+        }
+        // Reinterpreting C as an ordinary function permits C(x)=C(y), x!=y.
+        let first = a.constructors.try_set(2, false);
+        let second = a.constructors.try_set(3, false);
+        let raw = rejected.output.as_slice();
+        let payload = HEADER_BYTES;
+        if check_datatype(in input, in offsets, in a, in raw[payload..raw.len()]) {
+            return false;
+        }
+        let mut changed = begin(in source, sink rejected.output);
+        first
+            && second
+            && resolve_datatype(in input, in offsets, in a, in vc, limits, inout changed) == UNKNOWN
+            && changed.hits == 0
+            && changed.output.len() == 0
+    }
+
+    fn test_datatype_receipt_composes_multiple_lemmas() -> bool {
+        let a = datatype_arena();
+        let mut input = ChunkSeq::new[u64]();
+        // Distinct constructors cannot be equal and a finite term cannot
+        // equal its own child. This clause cannot hold in either valuation.
+        input.push(6);
+        input.push(8);
+        let mut offsets = ChunkSeq::new[u64]();
+        offsets.push(0);
+        offsets.push(2);
+        let limits = DatatypeLimits { lemmas: 32, theory: 2048, search: 4096 };
+        let source = "typed constructors".as_bytes();
+        let vc = "disjoint constructor or finite cycle".as_bytes();
+        let mut cold = begin(in source, ChunkSeq::new[u8]());
+        if resolve_datatype(in input, in offsets, in a, in vc, limits, inout cold) != PROVED
+            || cold.output.as_slice().try_read_u64_le(HEADER_BYTES).unwrap_or(0) <= 1
+        {
+            return false;
+        }
+        let mut warm = begin(in source, sink cold.output);
+        resolve_datatype(in input, in offsets, in a, in vc, limits, inout warm) == PROVED
+            && warm.hits == 1
+    }
 
     fn test_exact_integer_receipt_rechecks_wide_bounds() -> bool {
         let mut coefficients = ChunkSeq::new[Int]();

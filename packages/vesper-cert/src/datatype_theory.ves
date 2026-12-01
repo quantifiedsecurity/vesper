@@ -2,7 +2,7 @@
 use self::datatype::{Arena, Proof, valid, replay};
 use self::theory::Refutation;
 use self::quantified::LITERAL_RADIX;
-use self::{valid_offsets, check_refutation};
+use self::{valid_offsets, check_refutation, ClauseDatabase};
 
 pub const MAX_LEMMAS: u64 = 256;
 
@@ -24,33 +24,43 @@ pub fn blocking_clause(in model: ChunkSeq[u64]) -> ChunkSeq[u64] {
     clause
 }
 
+pub fn checked_clauses(
+    in input: ChunkSeq[u64],
+    in offsets: ChunkSeq[u64],
+    in a: Arena,
+    in lemmas: ChunkSeq[Lemma]
+) -> Option[ClauseDatabase] {
+    if !valid(in a) || !valid_offsets(in offsets, input.len()) || lemmas.len() > MAX_LEMMAS {
+        return Option::None;
+    }
+    let mut extended = ChunkSeq::new[u64]();
+    extended.extend(in input.as_slice());
+    let mut ends = ChunkSeq::new[u64]();
+    ends.extend(in offsets.as_slice());
+    for lemma in lemmas {
+        if !replay(in a, in lemma.model, in lemma.proof) {
+            return Option::None;
+        }
+        let clause = blocking_clause(in lemma.model);
+        extended.extend(in clause.as_slice());
+        ends.push(extended.len());
+    }
+    Option::Some(ClauseDatabase { literals: extended, offsets: ends })
+}
+
 pub fn check(
     in input: ChunkSeq[u64],
     in offsets: ChunkSeq[u64],
     in a: Arena,
     in receipt: Receipt
 ) -> bool {
-    if !valid(in a)
-        || !valid_offsets(in offsets, input.len())
-        || receipt.lemmas.len() > MAX_LEMMAS
-    {
-        return false;
-    }
-    let mut extended = ChunkSeq::new[u64]();
-    extended.extend(in input.as_slice());
-    let mut ends = ChunkSeq::new[u64]();
-    ends.extend(in offsets.as_slice());
-    for lemma in receipt.lemmas {
-        if !replay(in a, in lemma.model, in lemma.proof) {
-            return false;
-        }
-        let clause = blocking_clause(in lemma.model);
-        extended.extend(in clause.as_slice());
-        ends.push(extended.len());
-    }
+    let database = match checked_clauses(in input, in offsets, in a, in receipt.lemmas) {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
     check_refutation(
-        in extended,
-        in ends,
+        in database.literals,
+        in database.offsets,
         in receipt.refutation.literals,
         in receipt.refutation.offsets,
         in receipt.refutation.hints,
