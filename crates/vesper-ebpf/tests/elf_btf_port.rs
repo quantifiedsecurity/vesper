@@ -380,3 +380,93 @@ fn btf_ext_build_abba() {
         ratios[EPOCHS - 1]
     );
 }
+
+#[test]
+fn btf_c_identifier_and_func_info_bytes_match_rust() {
+    use vesper_ebpf::btf::{FuncInfo, c_identifier, c_identifier_reference};
+
+    let cases = [
+        "",
+        "0abc",
+        "9",
+        "_valid_123",
+        "prog-name.v1/test",
+        "café_0",
+        "αβγ",
+        "123-α-test",
+    ];
+    for s in cases {
+        assert_eq!(c_identifier(s), c_identifier_reference(s), "input={s:?}");
+    }
+
+    let mut rng = Rng(0xc1de_f00c);
+    for case in 0..100 {
+        let n = rng.below(12) as usize;
+        let infos: Vec<FuncInfo> = (0..n)
+            .map(|_| FuncInfo {
+                insn_off: rng.next() as u32,
+                type_id: rng.next() as u32,
+            })
+            .collect();
+        assert_eq!(
+            FuncInfo::bytes(&infos),
+            FuncInfo::bytes_reference(&infos),
+            "case {case}"
+        );
+    }
+}
+
+#[test]
+#[ignore = "ABBA benchmark"]
+fn btf_func_helpers_abba() {
+    use vesper_ebpf::btf::{FuncInfo, c_identifier, c_identifier_reference};
+
+    const ITERS: usize = 1000;
+    const EPOCHS: usize = 15;
+    let names = ["0_xdp-syn-flood.v1", "prog_main", "sub_helper_2"];
+    let infos = vec![
+        FuncInfo {
+            insn_off: 0,
+            type_id: 3,
+        },
+        FuncInfo {
+            insn_off: 32,
+            type_id: 5,
+        },
+        FuncInfo {
+            insn_off: 64,
+            type_id: 7,
+        },
+    ];
+    let time = |f: &dyn Fn()| {
+        let t = std::time::Instant::now();
+        for _ in 0..ITERS {
+            f();
+        }
+        t.elapsed().as_secs_f64()
+    };
+    let port = || {
+        for n in &names {
+            std::hint::black_box(c_identifier(std::hint::black_box(n)));
+        }
+        std::hint::black_box(FuncInfo::bytes(std::hint::black_box(&infos)));
+    };
+    let rust = || {
+        for n in &names {
+            std::hint::black_box(c_identifier_reference(std::hint::black_box(n)));
+        }
+        std::hint::black_box(FuncInfo::bytes_reference(std::hint::black_box(&infos)));
+    };
+    let mut ratios = Vec::new();
+    for _ in 0..EPOCHS {
+        let (a1, b1, b2, a2) = (time(&port), time(&rust), time(&rust), time(&port));
+        ratios.push((a1 + a2) / (b1 + b2));
+    }
+    ratios.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    println!(
+        "btf::func_helpers port/rust median {:.2}x [{:.2}, {:.2}]",
+        ratios[EPOCHS / 2],
+        ratios[0],
+        ratios[EPOCHS - 1]
+    );
+}
