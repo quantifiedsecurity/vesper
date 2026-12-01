@@ -275,14 +275,19 @@ impl TensorGraph {
     }
 
     fn node(&self, t: Tensor) -> Result<&NodeInfo, Error> {
-        if t.owner != self.owner {
+        if !crate::binding::fusion_check_handle(
+            t.owner,
+            self.owner,
+            u64::from(t.index),
+            self.nodes.len() as u64,
+        ) {
             return Err(Error::InvalidNode);
         }
-        self.nodes.get(t.index as usize).ok_or(Error::InvalidNode)
+        Ok(&self.nodes[t.index as usize])
     }
 
     fn push(&mut self, op: Op, dtype: DType, len: usize) -> Result<Tensor, Error> {
-        if self.nodes.len() >= MAX_NODES {
+        if !crate::binding::fusion_has_capacity(self.nodes.len() as u64, MAX_NODES as u64) {
             return Err(Error::Limit("graph nodes"));
         }
         self.nodes.push(NodeInfo { op, dtype, len });
@@ -293,7 +298,7 @@ impl TensorGraph {
     }
 
     fn param(&mut self, s: Scalar) -> Result<usize, Error> {
-        if self.decls.params.len() >= MAX_NODES {
+        if !crate::binding::fusion_has_capacity(self.decls.params.len() as u64, MAX_NODES as u64) {
             return Err(Error::Limit("graph parameters"));
         }
         self.decls.params.push(s);
@@ -303,7 +308,7 @@ impl TensorGraph {
     /// Declares a named input vector.
     pub fn input(&mut self, name: &str, dtype: DType, len: usize) -> Result<Tensor, Error> {
         valid_name(name)?;
-        if len == 0 || len > MAX_ELEMENTS {
+        if !crate::binding::fusion_valid_dim(len as u64, MAX_ELEMENTS as u64) {
             return Err(Error::Limit("vector length"));
         }
         if self.decls.inputs.contains_key(name) {

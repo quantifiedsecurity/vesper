@@ -230,14 +230,19 @@ impl DspGraph {
     }
 
     fn index(&self, s: Signal) -> Result<usize, Error> {
-        if s.owner != self.owner || s.index as usize >= self.nodes.len() {
+        if !crate::binding::fusion_check_handle(
+            s.owner,
+            self.owner,
+            u64::from(s.index),
+            self.nodes.len() as u64,
+        ) {
             return Err(Error::InvalidNode);
         }
         Ok(s.index as usize)
     }
 
     fn push(&mut self, op: Op) -> Result<Signal, Error> {
-        if self.nodes.len() >= MAX_NODES {
+        if !crate::binding::fusion_has_capacity(self.nodes.len() as u64, MAX_NODES as u64) {
             return Err(Error::Limit("graph nodes"));
         }
         self.nodes.push(op);
@@ -248,7 +253,7 @@ impl DspGraph {
     }
 
     fn param<T>(list: &mut Vec<T>, v: T) -> Result<usize, Error> {
-        if list.len() >= MAX_NODES {
+        if !crate::binding::fusion_has_capacity(list.len() as u64, MAX_NODES as u64) {
             return Err(Error::Limit("graph parameters"));
         }
         list.push(v);
