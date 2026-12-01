@@ -19,16 +19,47 @@ const END_HEADERS: u8 = 4;
 const CANCEL_ERROR: u32 = 8;
 
 const HPACK_INDEXED_STATUS_200: u8 = 136;
+const HPACK_INDEXED_METHOD_POST: u8 = 131;
+const HPACK_INDEXED_SCHEME_HTTP: u8 = 134;
+const HPACK_INDEXED_SCHEME_HTTPS: u8 = 135;
+const HPACK_LITERAL_AUTHORITY_NAME: u8 = 1;
+const HPACK_LITERAL_PATH_NAME: u8 = 4;
 const HPACK_LITERAL_NAME_INDEX_PREFIX: u8 = 15;
 const HPACK_CONTENT_TYPE_INDEX_REMAINDER: u8 = 16;
 const HPACK_LITERAL_NEW_NAME: u8 = 0;
-const RESPONSE_PREFIX_BYTES: u64 = 4;
+const HPACK_INTEGER_MASK: u64 = 127;
+const HPACK_CONTINUATION_BIT: u8 = 128;
+const HPACK_INTEGER_BITS: u32 = 7;
+const CONTENT_TYPE_NAME_BYTES: u64 = 2;
 const TRAILER_PREFIX_BYTES: u64 = 3;
+// Method, scheme, authority and path name indexes, and te's literal marker.
+const REQUEST_PREFIX_BYTES: u64 = 5;
 const CONTENT_TYPE: Str = "application/grpc";
 const STATUS_NAME: Str = "grpc-status";
+const TE_NAME: Str = "te";
+const TE_VALUE: Str = "trailers";
 const MAX_GRPC_STATUS: u32 = 16;
 const DECIMAL_RADIX: u32 = 10;
 const ASCII_ZERO: u8 = 48;
+const ASCII_NINE: u8 = 57;
+const ASCII_UPPER_A: u8 = 65;
+const ASCII_UPPER_Z: u8 = 90;
+const ASCII_LOWER_A: u8 = 97;
+const ASCII_LOWER_Z: u8 = 122;
+const ASCII_UNDERSCORE: u8 = 95;
+const ASCII_SLASH: u8 = 47;
+const ASCII_DOT: u8 = 46;
+const ASCII_SPACE: u8 = 32;
+const ASCII_DELETE: u8 = 127;
+const ASCII_AT: u8 = 64;
+const ASCII_QUESTION: u8 = 63;
+const ASCII_HASH: u8 = 35;
+const ASCII_BACKSLASH: u8 = 92;
+
+pub copy enum GrpcHttp2Scheme {
+    GrpcHttp,
+    GrpcHttps,
+}
 
 // The connection must already own this open, client-initiated stream.
 // The handle owns response framing. The connection owns writes, peer settings,
@@ -52,26 +83,178 @@ fn frame_header(inout output: ChunkSeq[u8], stream_id: u32, length: u64, kind: u
     push_be(inout output, widen_u64(stream_id), STREAM_FIELD_BYTES);
 }
 
+fn client_stream_id(stream_id: u32) -> bool {
+    stream_id <= MAX_STREAM_ID && stream_id & CLIENT_STREAM_BIT != 0
+}
+
+fn valid_frame_size(max_frame_payload: u64) -> bool {
+    max_frame_payload >= MIN_FRAME_PAYLOAD && max_frame_payload <= MAX_FRAME_PAYLOAD
+}
+
+fn hpack_string_size(length: u64) -> u64 {
+    if length < HPACK_INTEGER_MASK {
+        return wrapping_add(length, 1);
+    }
+    let mut remaining = wrapping_sub(length, HPACK_INTEGER_MASK);
+    let mut size = wrapping_add(length, 2);
+    while remaining > HPACK_INTEGER_MASK {
+        remaining = wrapping_shr_u64(remaining, HPACK_INTEGER_BITS);
+        size = wrapping_add(size, 1);
+    }
+    size
+}
+
+fn hpack_string(inout output: ChunkSeq[u8], in bytes: Slice[u8]) {
+    let length = bytes.len();
+    if length < HPACK_INTEGER_MASK {
+        output.push(wrapping_u8(length));
+    } else {
+        output.push(wrapping_u8(HPACK_INTEGER_MASK));
+        let mut remaining = wrapping_sub(length, HPACK_INTEGER_MASK);
+        while remaining > HPACK_INTEGER_MASK {
+            output.push(wrapping_u8(remaining & HPACK_INTEGER_MASK) | HPACK_CONTINUATION_BIT);
+            remaining = wrapping_shr_u64(remaining, HPACK_INTEGER_BITS);
+        }
+        output.push(wrapping_u8(remaining));
+    }
+    output.extend(in bytes);
+}
+
+fn content_type(inout output: ChunkSeq[u8]) {
+    output.push(HPACK_LITERAL_NAME_INDEX_PREFIX);
+    output.push(HPACK_CONTENT_TYPE_INDEX_REMAINDER);
+    hpack_string(inout output, in CONTENT_TYPE.as_bytes());
+}
+
+fn content_type_size() -> u64 {
+    wrapping_add(CONTENT_TYPE_NAME_BYTES, hpack_string_size(CONTENT_TYPE.len()))
+}
+
+fn valid_authority_bytes(in authority: Slice[u8]) -> bool {
+    if authority.len() == 0 {
+        return false;
+    }
+    for byte in authority {
+        if byte <= ASCII_SPACE
+            || byte >= ASCII_DELETE
+            || byte == ASCII_AT
+            || byte == ASCII_SLASH
+            || byte == ASCII_QUESTION
+            || byte == ASCII_HASH
+            || byte == ASCII_BACKSLASH
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn identifier_start(byte: u8) -> bool {
+    (byte >= ASCII_UPPER_A && byte <= ASCII_UPPER_Z)
+        || (byte >= ASCII_LOWER_A && byte <= ASCII_LOWER_Z)
+        || byte == ASCII_UNDERSCORE
+}
+
+fn valid_rpc_path(in path: Slice[u8]) -> bool {
+    if path.try_get(0) != Option::Some(ASCII_SLASH) {
+        return false;
+    }
+    let mut method = false;
+    let mut start = true;
+    for byte in path[1..path.len()] {
+        if !method && !start && (byte == ASCII_SLASH || byte == ASCII_DOT) {
+            method = byte == ASCII_SLASH;
+            start = true;
+        } else {
+            if !identifier_start(byte) && (start || byte < ASCII_ZERO || byte > ASCII_NINE) {
+                return false;
+            }
+            start = false;
+        }
+    }
+    method && !start
+}
+
+// Emit one unary request for the caller-owned client stream. Pass the generated
+// RPC path, connection authority (host and optional port), and complete
+// uncompressed request envelope. The caller supplies the current peer frame
+// limit and the smaller flow-control window, writes the bytes, and accounts
+// for the envelope length in each window. Headers must fit one frame.
+pub fn encode_unary_grpc_http2_request(
+    stream_id: u32,
+    scheme: GrpcHttp2Scheme,
+    in authority: Str,
+    in path: Str,
+    in envelope: Slice[u8],
+    max_frame_payload: u64,
+    available_window: u64,
+    max_output_bytes: u64
+) -> Option[ChunkSeq[u8]] {
+    if !client_stream_id(stream_id)
+        || !valid_frame_size(max_frame_payload)
+        || authority.len() > max_frame_payload
+        || path.len() > max_frame_payload
+    {
+        return Option::None;
+    }
+    let static_size = wrapping_add(
+        wrapping_add(REQUEST_PREFIX_BYTES, content_type_size()),
+        wrapping_add(hpack_string_size(TE_NAME.len()), hpack_string_size(TE_VALUE.len()))
+    );
+    let length = wrapping_add(
+        static_size,
+        wrapping_add(hpack_string_size(authority.len()), hpack_string_size(path.len()))
+    );
+    if length > max_frame_payload
+        || wrapping_add(FRAME_HEADER_BYTES, length) > max_output_bytes
+        || !valid_authority_bytes(in authority.as_bytes())
+        || !valid_rpc_path(in path.as_bytes())
+    {
+        return Option::None;
+    }
+    let mut output = ChunkSeq::new[u8]();
+    frame_header(inout output, stream_id, length, HEADERS_FRAME, END_HEADERS);
+    output.push(HPACK_INDEXED_METHOD_POST);
+    output.push(match scheme {
+        GrpcHttp2Scheme::GrpcHttp => HPACK_INDEXED_SCHEME_HTTP,
+        GrpcHttp2Scheme::GrpcHttps => HPACK_INDEXED_SCHEME_HTTPS,
+    });
+    output.push(HPACK_LITERAL_AUTHORITY_NAME);
+    hpack_string(inout output, in authority.as_bytes());
+    output.push(HPACK_LITERAL_PATH_NAME);
+    hpack_string(inout output, in path.as_bytes());
+    content_type(inout output);
+    output.push(HPACK_LITERAL_NEW_NAME);
+    hpack_string(inout output, in TE_NAME.as_bytes());
+    hpack_string(inout output, in TE_VALUE.as_bytes());
+    if !append_grpc_http2_data(
+        inout output,
+        stream_id,
+        in envelope,
+        max_frame_payload,
+        available_window,
+        max_output_bytes,
+        END_STREAM
+    ) {
+        return Option::None;
+    }
+    Option::Some(output)
+}
+
 // Emit HTTP status 200 and the gRPC content type in one HEADERS frame.
 pub fn open_grpc_http2_response(
     stream_id: u32,
     max_output_bytes: u64
 ) -> Option[(GrpcHttp2Response, ChunkSeq[u8])] {
     // Indexed :status, literal content-type name index, and a string length.
-    let length = wrapping_add(RESPONSE_PREFIX_BYTES, CONTENT_TYPE.len());
-    if stream_id > MAX_STREAM_ID
-        || stream_id & CLIENT_STREAM_BIT == 0
-        || wrapping_add(FRAME_HEADER_BYTES, length) > max_output_bytes
-    {
+    let length = wrapping_add(1, content_type_size());
+    if !client_stream_id(stream_id) || wrapping_add(FRAME_HEADER_BYTES, length) > max_output_bytes {
         return Option::None;
     }
     let mut output = ChunkSeq::new[u8]();
     frame_header(inout output, stream_id, length, HEADERS_FRAME, END_HEADERS);
     output.push(HPACK_INDEXED_STATUS_200);
-    output.push(HPACK_LITERAL_NAME_INDEX_PREFIX);
-    output.push(HPACK_CONTENT_TYPE_INDEX_REMAINDER);
-    output.push(wrapping_u8(CONTENT_TYPE.len()));
-    output.extend(in CONTENT_TYPE.as_bytes());
+    content_type(inout output);
     Option::Some((GrpcHttp2Response { stream_id: stream_id }, output))
 }
 
@@ -86,22 +269,44 @@ pub fn grpc_http2_data(
     available_window: u64,
     max_output_bytes: u64
 ) -> Option[ChunkSeq[u8]] {
-    let length = envelope.len();
-    if max_frame_payload < MIN_FRAME_PAYLOAD
-        || max_frame_payload > MAX_FRAME_PAYLOAD
-        || length > available_window
-        || length > max_output_bytes
-    {
-        return Option::None;
-    }
-    let (_, tail) = match decode_grpc_frame(in envelope, 0, length) {
-        Option::Some(value) => value,
-        Option::None => return Option::None,
-    };
-    if assert_exact_eof(sink tail) != Result::Ok(()) {
+    if !valid_frame_size(max_frame_payload) {
         return Option::None;
     }
     let mut output = ChunkSeq::new[u8]();
+    if !append_grpc_http2_data(
+        inout output,
+        response.stream_id,
+        in envelope,
+        max_frame_payload,
+        available_window,
+        max_output_bytes,
+        NO_FLAGS
+    ) {
+        return Option::None;
+    }
+    Option::Some(output)
+}
+
+fn append_grpc_http2_data(
+    inout output: ChunkSeq[u8],
+    stream_id: u32,
+    in envelope: Slice[u8],
+    max_frame_payload: u64,
+    available_window: u64,
+    max_output_bytes: u64,
+    last_flags: u8
+) -> bool {
+    let length = envelope.len();
+    if length > available_window || length > wrapping_sub(max_output_bytes, output.len()) {
+        return false;
+    }
+    let (_, tail) = match decode_grpc_frame(in envelope, 0, length) {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    if assert_exact_eof(sink tail) != Result::Ok(()) {
+        return false;
+    }
     let mut cursor = 0;
     while cursor < length {
         let remaining = wrapping_sub(length, cursor);
@@ -112,14 +317,15 @@ pub fn grpc_http2_data(
         };
         let budget = wrapping_sub(max_output_bytes, output.len());
         if budget < FRAME_HEADER_BYTES || chunk > wrapping_sub(budget, FRAME_HEADER_BYTES) {
-            return Option::None;
+            return false;
         }
         let end = wrapping_add(cursor, chunk);
-        frame_header(inout output, response.stream_id, chunk, DATA_FRAME, NO_FLAGS);
+        let flags = if end == length { last_flags } else { NO_FLAGS };
+        frame_header(inout output, stream_id, chunk, DATA_FRAME, flags);
         output.extend(in envelope[cursor..end]);
         cursor = end;
     }
-    Option::Some(output)
+    true
 }
 
 fn decimal_digit(value: u32) -> u8 {
@@ -163,6 +369,111 @@ pub fn reset_grpc_http2_response(sink response: GrpcHttp2Response) -> ChunkSeq[u
 }
 
 test {
+    fn test_unary_request_headers_and_end_stream() -> bool {
+        let envelope = "\x00\x00\x00\x00\x02\x08\x01";
+        let expected_header = "\x00\x00\x3c\x01\x04\x00\x00\x00\x03";
+        let expected_fields = "\x01\x08svc:8443\x04\x0e/pkg.Echo/Call\x0f\x10\x10application/grpc\x00\x02te\x08trailers";
+        let expected_data = "\x00\x00\x07\x00\x01\x00\x00\x00\x03\x00\x00\x00\x00\x02\x08\x01";
+        match encode_unary_grpc_http2_request(
+            3,
+            GrpcHttp2Scheme::GrpcHttps,
+            in "svc:8443",
+            in "/pkg.Echo/Call",
+            in envelope.as_bytes(),
+            16384,
+            7,
+            85
+        ) {
+            Option::Some(wire) =>
+                wire.len() == 85
+                    && wire[0..9].eq(in expected_header.as_bytes())
+                    && wire.try_get(9) == Option::Some(131)
+                    && wire.try_get(10) == Option::Some(135)
+                    && wire[11..69].eq(in expected_fields.as_bytes())
+                    && wire[69..85].eq(in expected_data.as_bytes()),
+            Option::None => false,
+        }
+    }
+
+    fn test_unary_request_ends_only_after_last_data_frame() -> bool {
+        let mut envelope = ChunkSeq::new[u8]();
+        envelope.extend(in "\x00\x00\x00\x3f".as_bytes());
+        envelope.push(252);
+        envelope.resize(16385, 0);
+        let wire = match encode_unary_grpc_http2_request(
+            1,
+            GrpcHttp2Scheme::GrpcHttp,
+            in "svc",
+            in "/Echo/Call",
+            in envelope.as_slice(),
+            16384,
+            16385,
+            16463
+        ) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let first_data = "\x00\x40\x00\x00\x00\x00\x00\x00\x01";
+        let last_data = "\x00\x00\x01\x00\x01\x00\x00\x00\x01\x00";
+        wire.len() == 16463
+            && wire[60..69].eq(in first_data.as_bytes())
+            && wire[69..16453].eq(in envelope[0..16384])
+            && wire[16453..16463].eq(in last_data.as_bytes())
+    }
+
+    fn test_rejects_invalid_unary_requests() -> bool {
+        let envelope = "\x00\x00\x00\x00\x00";
+        let extra_bytes = "\x00\x00\x00\x00\x00\x01";
+        rejects_request(2, in "svc", in "/Echo/Call", in envelope.as_bytes(), 5, 128)
+            && rejects_request(1, in "svc\r\n", in "/Echo/Call", in envelope.as_bytes(), 5, 128)
+            && rejects_request(1, in "svc", in "/pkg..Echo/Call", in envelope.as_bytes(), 5, 128)
+            && rejects_request(1, in "svc", in "/Echo/Call?x", in envelope.as_bytes(), 5, 128)
+            && rejects_request(1, in "svc", in "/Echo/Call", in extra_bytes.as_bytes(), 6, 128)
+            && rejects_request(1, in "svc", in "/Echo/Call", in envelope.as_bytes(), 4, 128)
+            && rejects_request(1, in "svc", in "/Echo/Call", in envelope.as_bytes(), 5, 71)
+    }
+
+    fn rejects_request(
+        stream_id: u32,
+        in authority: Str,
+        in path: Str,
+        in envelope: Slice[u8],
+        window: u64,
+        budget: u64
+    ) -> bool {
+        match encode_unary_grpc_http2_request(
+            stream_id,
+            GrpcHttp2Scheme::GrpcHttp,
+            in authority,
+            in path,
+            in envelope,
+            16384,
+            window,
+            budget
+        ) {
+            Option::Some(_) => false,
+            Option::None => true,
+        }
+    }
+
+    fn test_hpack_string_length_at_prefix_boundary() -> bool {
+        let mut input = ChunkSeq::new[u8]();
+        for _ in 0..255 {
+            input.push(65);
+        }
+        let mut output = ChunkSeq::new[u8]();
+        hpack_string(inout output, in input[0..126]);
+        hpack_string(inout output, in input[0..127]);
+        hpack_string(inout output, in input.as_slice());
+        output.len() == 514
+            && output.try_get(0) == Option::Some(126)
+            && output.try_get(127) == Option::Some(127)
+            && output.try_get(128) == Option::Some(0)
+            && output.try_get(256) == Option::Some(127)
+            && output.try_get(257) == Option::Some(128)
+            && output.try_get(258) == Option::Some(1)
+    }
+
     fn test_headers_data_and_terminal_trailers() -> bool {
         let (response, headers) = match open_grpc_http2_response(3, 29) {
             Option::Some(value) => value,
