@@ -1,14 +1,27 @@
-"""Exercise contracts through the packaged Vesper CLI."""
+"""Check native verifier source fixtures and report sampled project coverage.
 
-load("./lib/process.axl", "capture", "check", "command", "exit_code", "root_path", "scratch_dir")
+Project cases check one contract against a live function body at a time. The
+counts measure the selected contracts and keep unsupported inputs distinct
+from solver unknowns and successful proofs.
+"""
+
+load("./bounded-stdio.axl", "bounded_run", "utf8")
+load("./lib/process.axl", "capture", "check", "root_path", "scratch_dir")
+load("./lib/strict-json.axl", "decode_object")
 
 _CLI_TARGET = "//:cli_wasm"
 _CLI_ARTIFACT = "bazel-bin/vesper-cli.wasm"
 _NATIVE_SCHEMA = "vesper.native-verification/1"
 _VERIFIED = "verified"
 _REFUTED = "refuted"
+_VACUOUS = "vacuous"
+_UNKNOWN = "unknown"
+_INVALID = "invalid"
+_VALID_PROBE_OUTCOMES = [_VERIFIED, _UNKNOWN, _INVALID]
 _POSTCONDITION = "E0701"
 _INVARIANT = "E0702"
+_CASE_TIMEOUT_SECONDS = 30
+_CASE_OUTPUT_LIMIT = 64 * 1024
 
 _BINARY_SEARCH = """use @vesper-std/verify::{Int, Seq, LogicalView, forall, old, assert_by, ghost_calc};
 
@@ -97,6 +110,45 @@ _WORD_STABILITY = """fn masked(x:u8)->u8
 }
 """
 
+# Source fixture data for the native verifier. The executable-source formatter
+# does not yet parse the contract clauses used by these files.
+_FINITE_MAP = """use @vesper-std/verify::Map;
+
+@proof
+fn inserted_lookup(m: Map[bool, bool], k: bool)
+    ensures match m.inserted(k, true).get(k) {
+        Option::Some(v) => v,
+        Option::None => false,
+    }
+{}
+"""
+
+_DIVISION_FAULT = """fn quotient(x: u8, y: u8) -> u8 eff [Fail[RuntimeError]]
+    requires y == 0
+    ensures result == result
+{
+    x / y
+}
+"""
+
+_VACUOUS_CONTROL = """fn unreachable(flag: bool) -> bool
+    requires flag && !flag
+    ensures !result
+{
+    flag
+}
+"""
+
+_AFFINE_BOUND = """use @vesper-std/verify::Int;
+
+@proof
+fn sum_order(a: Int, b: Int, c: Int, d: Int)
+    requires a + b <= c
+    requires c <= d
+    ensures a + b <= d
+{}
+"""
+
 def _outcome(ctx, binary, artifact, directory, name, source, expected, diagnostic = "", marker = "", stable = False):
     ctx.std.fs.write(directory + "/" + name, source)
     args = [
@@ -111,21 +163,102 @@ def _outcome(ctx, binary, artifact, directory, name, source, expected, diagnosti
     ]
     if stable:
         args.append("--check-stability")
-    result = command(ctx, binary, args, directory).stdout("piped").stderr("piped").spawn().wait_with_output()
-    allowed_codes = [0, 1] if expected == _REFUTED else [0]
-    if exit_code(result.status) not in allowed_codes:
-        ctx.std.io.stderr.write(result.stderr)
+    result = bounded_run(
+        ctx, directory, directory, binary, args,
+        timeout = _CASE_TIMEOUT_SECONDS, stdout_limit = _CASE_OUTPUT_LIMIT,
+        stderr_limit = _CASE_OUTPUT_LIMIT, label = name,
+    )
+    if result.code not in [0, 1]:
+        ctx.std.io.stderr.write(utf8(result.stderr))
         ctx.std.process.exit(1, "Could not run verifier for " + name)
-    report = json.decode(result.stdout)
-    if report.get("schema") != _NATIVE_SCHEMA or report.get("status") != expected:
-        ctx.std.io.stderr.write(result.stdout)
-        ctx.std.process.exit(1, "Unexpected verification outcome for " + name)
+    stdout = utf8(result.stdout)
+    if not stdout.strip().startswith("{"):
+        ctx.std.io.stderr.write(utf8(result.stderr))
+        ctx.std.io.stderr.write(stdout)
+        ctx.std.process.exit(1, "Verifier returned no JSON object for " + name)
+    report = decode_object(stdout)
+    status = report.get("status")
+    if report.get("schema") != _NATIVE_SCHEMA or status not in expected or (status == _VERIFIED and result.code != 0):
+        ctx.std.io.stderr.write(utf8(result.stdout))
+        ctx.std.process.exit(1, "Expected %s for %s" % (" or ".join(expected), name))
     if diagnostic:
         start = source.find(marker)
         if start < 0 or report.get("code") != diagnostic or report.get("start") != start or report.get("end") != start + len(marker):
-            ctx.std.io.stderr.write(result.stdout)
+            ctx.std.io.stderr.write(utf8(result.stdout))
             ctx.std.process.exit(1, "Unexpected diagnostic code or span for " + name)
-    ctx.std.io.stdout.write(name + " " + expected + "\n")
+    ctx.std.io.stdout.write(name + " " + status + "\n")
+    return status
+
+def _source_probe(ctx, root, path, signature, contract):
+    # The coverage probes use standalone top-level functions. A changed header
+    # must be reviewed with its contract before the probe can run again.
+    module = ctx.std.fs.read_to_string(root + "/" + path)
+    header = "\n" + signature + " {\n"
+    parts = ("\n" + module).split(header)
+    if len(parts) != 2 or "\n}\n" not in parts[1]:
+        fail("Expected one standalone function for %s in %s" % (signature, path))
+    body = parts[1].partition("\n}\n")[0]
+    return signature + "\n    " + contract + "\n{\n" + body + "\n}\n"
+
+def _project_outcomes(ctx, root, binary, artifact, directory, probes):
+    counts = {_VERIFIED: 0, _UNKNOWN: 0, _INVALID: 0}
+    for name, path, signature, contract in probes:
+        source = _source_probe(ctx, root, path, signature, contract)
+        status = _outcome(ctx, binary, artifact, directory, name, source, _VALID_PROBE_OUTCOMES)
+        counts[status] += 1
+    return {"total": len(probes), "outcomes": counts}
+
+def _corpus_outcomes(ctx, root, binary, artifact, directory):
+    changed = _TRANSFER.replace("        Fail::raise", "        src.id = amount;\n        Fail::raise")
+    fixtures = [
+        ("binary_search.ves", _BINARY_SEARCH, [_VERIFIED], "", "", False),
+        ("transfer.ves", _TRANSFER, [_VERIFIED], "", "", False),
+        ("transfer_mutant.ves", changed, [_REFUTED], _POSTCONDITION, _TRANSFER_FAILURE, False),
+        ("loop_mutant.ves", _LOOP_MUTANT, [_REFUTED], _INVARIANT, "while", False),
+        ("masked.ves", _WORD_STABILITY, [_VERIFIED], "", "", True),
+        ("finite_map.ves", _FINITE_MAP, [_VERIFIED], "", "", False),
+        ("division_fault.ves", _DIVISION_FAULT, [_REFUTED], _POSTCONDITION, "x / y", False),
+        ("vacuous.ves", _VACUOUS_CONTROL, [_VACUOUS], "", "", False),
+        ("affine_bound.ves", _AFFINE_BOUND, _VALID_PROBE_OUTCOMES, "", "", False),
+    ]
+    counts = {_VERIFIED: 0, _REFUTED: 0, _VACUOUS: 0, _UNKNOWN: 0, _INVALID: 0}
+    for name, source, expected, diagnostic, marker, stable in fixtures:
+        status = _outcome(ctx, binary, artifact, directory, name, source, expected, diagnostic, marker, stable)
+        counts[status] += 1
+
+    library = [
+        (
+            "chunk_seq_filled.ves", "packages/vesper-std/graph/src/util.ves",
+            "pub fn filled32(n: u64, v: u32) -> ChunkSeq[u32]", "ensures result.len() == n",
+        ),
+        (
+            "flat_table_mix.ves", "packages/vesper-std/collections/src/flat_table.ves",
+            "fn mix(h: u64) -> u64", "requires h == 0\n    ensures result == 0",
+        ),
+        (
+            "btree_default_read.ves", "packages/vesper-std/collections/src/btree.ves",
+            "fn at[T: mod copy](in s: Slice[T], i: u64, fallback: T) -> T",
+            "requires i >= s.len()\n    ensures result == fallback",
+        ),
+        (
+            "sort_minimum.ves", "packages/vesper-std/sort/src/stable.ves",
+            "fn min_u64(a: u64, b: u64) -> u64", "ensures result <= a && result <= b",
+        ),
+    ]
+    compiler = [
+        (
+            "lexer_digit.ves", "packages/vesper-compiler/src/lexer.ves",
+            "fn is_digit(c: i64) -> bool", "ensures result == (48 <= c && c < 58)",
+        ),
+    ]
+    library_counts = _project_outcomes(ctx, root, binary, artifact, directory, library)
+    compiler_counts = _project_outcomes(ctx, root, binary, artifact, directory, compiler)
+
+    ctx.std.io.stdout.write(json.encode({
+        "schema": "vesper.native-verification-corpus/1",
+        "source_fixture_files": {"total": len(fixtures), "outcomes": counts},
+        "sampled_project_contracts": {"stdlib": library_counts, "compiler": compiler_counts},
+    }) + "\n")
 
 def _verify_native_source(ctx: TaskContext) -> int:
     root = ctx.std.env.aspect_root_dir()
@@ -146,18 +279,13 @@ def _verify_native_source(ctx: TaskContext) -> int:
     packaged = directory + "/vesper-cli.cwasm"
     check(ctx, binary, ["compile", artifact, "-o", packaged], directory)
 
-    _outcome(ctx, binary, packaged, directory, "binary_search.ves", _BINARY_SEARCH, _VERIFIED)
-    _outcome(ctx, binary, packaged, directory, "transfer.ves", _TRANSFER, _VERIFIED)
-    changed = _TRANSFER.replace("        Fail::raise", "        src.id = amount;\n        Fail::raise")
-    _outcome(ctx, binary, packaged, directory, "transfer_mutant.ves", changed, _REFUTED, _POSTCONDITION, _TRANSFER_FAILURE)
-    _outcome(ctx, binary, packaged, directory, "loop_mutant.ves", _LOOP_MUTANT, _REFUTED, _INVARIANT, "while")
-    _outcome(ctx, binary, packaged, directory, "masked.ves", _WORD_STABILITY, _VERIFIED, stable = True)
+    _corpus_outcomes(ctx, root, binary, packaged, directory)
     return 0
 
 verify_native_source = task(
     kind = "verify-native-source",
     group = ["ci"],
-    summary = "Check source verification through the packaged Vesper CLI",
+    summary = "Check and report the packaged native verifier corpus",
     implementation = _verify_native_source,
     args = {"tool_args": args.trailing_var_args(description = "An optional prebuilt vesper-cli.wasm path.")},
 )
