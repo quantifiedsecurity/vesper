@@ -11025,3 +11025,56 @@ fn vesper_project_copy_bodies_match() {
         assert!(total.is_clean(), "{}", total.summary());
     });
 }
+
+/// An `inout` borrow of a split local that inlining left unused
+/// (codegen-export `read_iface`, #4667): an inlined cursor method reads and
+/// advances its `self.pos`, so the cursor splits into its word and the
+/// `inout` Read of it lends nothing. The walk still stores the words of that
+/// read; so does the Vesper plan, with 0 CLIF/object/run differences.
+const INOUT_SPLIT_CURSOR_READ: &str = "
+struct Cursor {
+    pos: u64,
+}
+impl Cursor {
+    fn word(inout self, in bytes: Slice[u8]) -> u64 {
+        let value = wrapping_add(bytes.len(), self.pos);
+        self.pos = wrapping_add(self.pos, 8);
+        value
+    }
+}
+fn read_cursor(in b: Slice[u8]) -> u64 {
+    let mut r = Cursor { pos: 0 };
+    let count = r.word(in b);
+    let total = r.word(in b);
+    wrapping_add(count, total)
+}
+fn main() -> u64 {
+    read_cursor(in \"abcd\".as_bytes())
+}
+";
+
+#[test]
+fn vesper_inout_split_cursor_reads_match() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(INOUT_SPLIT_CURSOR_READ);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        if let Err(e) = build(&checked.world, "main", true) {
+            panic!("the split cursor program does not build: {e}");
+        }
+        EMITTED_NAMES.with(|n| n.borrow_mut().clear());
+        EMITTED_OPTIMIZED.with(|n| n.borrow_mut().clear());
+        let total = both("inout_split_cursor_read", &checked.world, true);
+        eprintln!("inout_split_cursor_read: {}", total.summary());
+        let names = EMITTED_NAMES.with(|n| n.take());
+        let optimized = EMITTED_OPTIMIZED.with(|n| n.take());
+        for list in [&names, &optimized] {
+            assert!(
+                list.iter().any(|f| f == "read_cursor"),
+                "read_cursor should come from Vesper: {list:?}"
+            );
+        }
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}

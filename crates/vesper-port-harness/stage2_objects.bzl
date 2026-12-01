@@ -21,6 +21,7 @@ STAGE2_OBJECTS = [
     "hybrid_codegen",
     "hybrid_codegen_calls",
     "hybrid_codegen_control",
+    "hybrid_codegen_export",
     "hybrid_fip",
     "hybrid_layout",
     "loom_audit",
