@@ -1,0 +1,438 @@
+//! The Vesper perf capture edge (`vesper-perf/<arch>/src/lib.ves`) against
+//! the Rust capture it replaces (`capture::linux`): the ring drains on
+//! generated ring contents, and the system calls on generated arguments, with
+//! ABBA timings that print the flip gate's `flip-gate pairs` line
+//! (crates/vesper-chrono/flip-gate.toml). No trace PMU is needed: the rings
+//! are anonymous memory laid out like the kernel's.
+#![allow(unsafe_code)]
+
+use std::hint::black_box;
+use vesper_bench::{BenchCase, Invocation, RunConfig, analyze_pairs, run_abba};
+
+use crate::capture::{linux, linux_vesper};
+use crate::port::perf;
+
+const PAGE: usize = 4096;
+/// `struct perf_event_mmap_page` ring header fields (uapi/linux/perf_event.h).
+const DATA_HEAD: usize = 1024;
+const DATA_TAIL: usize = 1032;
+const AUX_HEAD: usize = 1056;
+const AUX_TAIL: usize = 1064;
+const PERF_RECORD_LOST: u64 = 2;
+const PERF_RECORD_AUX: u64 = 11;
+const CASES: usize = 20_000;
+/// A `perf_event_attr` is 14 words; `flags` is word 5.
+const ATTR_WORDS: usize = 14;
+const ATTR_FLAGS_WORD: usize = 5;
+const ATTR_SIZE: u64 = 112;
+const FLAG_DISABLED: u64 = 1;
+const FLAG_ENABLE_ON_EXEC: u64 = 1 << 12;
+const FLAG_EXCLUDE_KERNEL: u64 = 1 << 5;
+const FLAG_EXCLUDE_HV: u64 = 1 << 6;
+const PERF_FLAG_FD_CLOEXEC: libc::c_ulong = 1 << 3;
+/// Pids no process has: the kernel refuses them with ESRCH.
+const NO_SUCH_PID: u64 = 0x7fff_fff0;
+
+/// xorshift64*, so every run sees the same inputs.
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        self.0 = x;
+        x.wrapping_mul(0x2545_f491_4f6c_dd1d)
+    }
+    fn below(&mut self, n: u64) -> u64 {
+        self.next() % n
+    }
+}
+
+fn anonymous(len: usize) -> linux::Mapping {
+    // SAFETY: a fresh private anonymous mapping, owned by the Mapping.
+    let ptr = unsafe {
+        libc::mmap(
+            std::ptr::null_mut(),
+            len,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+            -1,
+            0,
+        )
+    };
+    assert_ne!(ptr, libc::MAP_FAILED);
+    linux::Mapping {
+        ptr: ptr.cast(),
+        len,
+    }
+}
+
+#[allow(clippy::mut_from_ref)]
+fn bytes_mut(m: &linux::Mapping) -> &mut [u8] {
+    // SAFETY: the mapping is `len` readable and writable bytes; the tests
+    // touch one mapping from one thread at a time.
+    unsafe { std::slice::from_raw_parts_mut(m.ptr, m.len) }
+}
+
+fn put_u64(m: &linux::Mapping, at: usize, v: u64) {
+    bytes_mut(m)[at..at + 8].copy_from_slice(&v.to_le_bytes());
+}
+
+/// One ring layout: a header page then the data ring, and the AUX area.
+struct Case {
+    data_pages: usize,
+    aux_pages: usize,
+    base: linux::Mapping,
+    aux: linux::Mapping,
+}
+
+impl Case {
+    fn new(data_pages: usize, aux_pages: usize) -> Self {
+        Self {
+            data_pages,
+            aux_pages,
+            base: anonymous((1 + data_pages) * PAGE),
+            aux: anonymous(aux_pages * PAGE),
+        }
+    }
+    fn aux_size(&self) -> u64 {
+        (self.aux_pages * PAGE) as u64
+    }
+    fn data_size(&self) -> u64 {
+        (self.data_pages * PAGE) as u64
+    }
+    fn copy_from(&self, other: &Case) {
+        bytes_mut(&self.base).copy_from_slice(bytes_mut(&other.base));
+        bytes_mut(&self.aux).copy_from_slice(bytes_mut(&other.aux));
+    }
+}
+
+/// Fill a case with random ring contents: random AUX bytes, a random
+/// header page, and a data ring whose records run from `data_tail` to
+/// `data_head` (types AUX, LOST and others, with odd sizes and flags).
+fn generate(r: &mut Rng) -> Case {
+    let case = Case::new(1 << r.below(4), 1 << r.below(5));
+    for b in bytes_mut(&case.aux) {
+        *b = r.next() as u8;
+    }
+    for b in bytes_mut(&case.base) {
+        *b = r.next() as u8;
+    }
+    let aux_size = case.aux_size();
+    let head = r.below(3 * aux_size + 1);
+    let tail = match r.below(32) {
+        0 => head + r.below(64),
+        1..=8 => r.below(head + 1),
+        _ => head.saturating_sub(r.below(aux_size / 2 + 1)),
+    };
+    put_u64(&case.base, AUX_HEAD, head);
+    put_u64(&case.base, AUX_TAIL, tail);
+
+    let data_size = case.data_size();
+    let data_tail = r.below(4 * data_size) & !7;
+    let mut at = data_tail;
+    let end = data_tail + r.below(data_size + 1);
+    while at + 8 <= end {
+        let size = match r.below(16) {
+            0 => r.below(8),
+            1 => 8 + r.below(12) * 8,
+            _ => 8 + r.below(8) * 8,
+        };
+        let kind = match r.below(4) {
+            0 => PERF_RECORD_LOST,
+            1 | 2 => PERF_RECORD_AUX,
+            _ => 1 + r.below(16),
+        };
+        let header = kind | (r.below(65_536) << 32) | (size << 48);
+        write_ring(&case, at, header);
+        for k in 1..(size / 8) {
+            let word = if k == 3 && r.below(2) == 0 {
+                r.next() & !1
+            } else {
+                r.next()
+            };
+            write_ring(&case, at + 8 * k, word);
+        }
+        at += size.max(1);
+        if size < 8 {
+            break;
+        }
+    }
+    let head_slack = if r.below(8) == 0 { r.below(8) } else { 0 };
+    put_u64(&case.base, DATA_HEAD, end + head_slack);
+    put_u64(&case.base, DATA_TAIL, data_tail);
+    case
+}
+
+fn write_ring(case: &Case, at: u64, word: u64) {
+    let size = case.data_size();
+    for (i, b) in word.to_le_bytes().iter().enumerate() {
+        let off = PAGE + ((at + i as u64) % size) as usize;
+        bytes_mut(&case.base)[off] = *b;
+    }
+}
+
+fn drain_rust(case: &Case) -> (Vec<u8>, bool) {
+    let mut rings = linux::Rings {
+        base: &case.base,
+        aux: &case.aux,
+        aux_size: case.aux_size(),
+        data_offset: PAGE,
+        data_size: case.data_size(),
+        bytes: Vec::new(),
+        truncated: false,
+    };
+    rings.drain();
+    (rings.bytes, rings.truncated)
+}
+
+fn drain_port(case: &Case) -> (Vec<u8>, bool) {
+    let mut rings = linux_vesper::Rings {
+        base: case.base.ptr as u64,
+        aux: case.aux.ptr as u64,
+        aux_size: case.aux_size(),
+        data_offset: PAGE as u64,
+        data_size: case.data_size(),
+        bytes: Vec::new(),
+        truncated: false,
+        chunk: Vec::new(),
+    };
+    rings.drain();
+    (rings.bytes, rings.truncated)
+}
+
+#[test]
+fn ring_drains_agree_on_generated_rings() {
+    let mut r = Rng(0x9e37_79b9_7f4a_7c15);
+    let (mut lapped, mut lost_or_cut, mut empty) = (0, 0, 0);
+    for case in 0..CASES {
+        let rust_case = generate(&mut r);
+        let port_case = Case::new(rust_case.data_pages, rust_case.aux_pages);
+        port_case.copy_from(&rust_case);
+        let rust = drain_rust(&rust_case);
+        let port = drain_port(&port_case);
+        assert_eq!(rust.1, port.1, "case {case}: truncated");
+        assert!(rust.0 == port.0, "case {case}: AUX bytes differ");
+        // The kernel-visible header: both advanced the same tails.
+        assert!(
+            bytes_mut(&rust_case.base) == bytes_mut(&port_case.base),
+            "case {case}: ring header or data ring differ"
+        );
+        lapped += usize::from(rust.1);
+        lost_or_cut += usize::from(rust.1 && rust.0.len() as u64 <= rust_case.aux_size());
+        empty += usize::from(rust.0.is_empty());
+    }
+    // Truncation, plain drains and empty drains are all well covered.
+    assert!((2_000..18_000).contains(&lapped), "{lapped} truncated");
+    assert!(lost_or_cut > 500, "{lost_or_cut} truncated within one lap");
+    assert!(empty > 500, "{empty} empty");
+}
+
+/// The raw `perf_event_open` of the Rust capture, as `linux::trace_child`
+/// makes it: the descriptor, or `-errno`.
+fn open_rust(event_type: u64, config: u64, user_only: bool, pid: u64) -> i64 {
+    let mut attr = [0u64; ATTR_WORDS];
+    attr[0] = event_type | (ATTR_SIZE << 32);
+    attr[1] = config;
+    let mut flags = FLAG_DISABLED | FLAG_ENABLE_ON_EXEC;
+    if user_only {
+        flags |= FLAG_EXCLUDE_KERNEL | FLAG_EXCLUDE_HV;
+    }
+    attr[ATTR_FLAGS_WORD] = flags;
+    // SAFETY: a fully initialised 112-byte attribute that declares its size.
+    let fd = unsafe {
+        libc::syscall(
+            libc::SYS_perf_event_open,
+            attr.as_ptr(),
+            pid as libc::pid_t,
+            -1 as libc::c_int,
+            -1 as libc::c_int,
+            PERF_FLAG_FD_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        -i64::from(std::io::Error::last_os_error().raw_os_error().unwrap_or(0))
+    } else {
+        fd
+    }
+}
+
+fn close_fd(fd: i64) {
+    if fd >= 0 {
+        // SAFETY: a descriptor this test opened.
+        unsafe { libc::close(fd as libc::c_int) };
+    }
+}
+
+#[test]
+fn perf_event_open_agrees_with_the_system_call() {
+    let mut r = Rng(0x1234_5678_9abc_def1);
+    let me = u64::from(std::process::id());
+    let mut errors = std::collections::BTreeSet::new();
+    for case in 0..2_000 {
+        let event_type = match r.below(8) {
+            0..=3 => r.below(4),
+            4 => 9_999,
+            5 => 0xffff_fff0,
+            _ => r.below(16),
+        };
+        let config = if r.below(2) == 0 { 0 } else { r.below(1 << 12) };
+        let user_only = r.below(2) == 0;
+        let pid = if r.below(4) == 0 { NO_SUCH_PID } else { me };
+        let rust = open_rust(event_type, config, user_only, pid);
+        let port = perf::perf_open(event_type, config, u64::from(user_only), pid);
+        assert_eq!(
+            rust < 0,
+            port < 0,
+            "case {case}: type {event_type} config {config} pid {pid}: {rust} vs {port}"
+        );
+        if rust < 0 {
+            assert_eq!(rust, port, "case {case}: errno");
+            errors.insert(-rust);
+        }
+        close_fd(rust);
+        close_fd(port);
+    }
+    eprintln!("perf_event_open errnos seen on this host: {errors:?}");
+}
+
+#[test]
+fn perf_map_agrees_with_mmap() {
+    let path = std::env::temp_dir().join(format!("vesper-chrono-perf-map-{}", std::process::id()));
+    let file = std::fs::File::create(&path).unwrap();
+    file.set_len((4 * PAGE) as u64).unwrap();
+    drop(file);
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&path)
+        .unwrap();
+    use std::os::fd::AsRawFd;
+    let fd = i64::from(file.as_raw_fd());
+    let mut r = Rng(0x0bad_cafe_f00d_0001);
+    for case in 0..500 {
+        let fd = if r.below(8) == 0 { -1 } else { fd };
+        let len = [0, 1, PAGE as u64, 2 * PAGE as u64, 8 * PAGE as u64][r.below(5) as usize];
+        let offset = [0, PAGE as u64, 3 * PAGE as u64, 1, 64 * PAGE as u64][r.below(5) as usize];
+        // SAFETY: a plain mmap whose result is checked and unmapped below.
+        let rust = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                len as usize,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                fd as libc::c_int,
+                offset as libc::off_t,
+            )
+        };
+        let rust_errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+        let port = perf::perf_map(fd as u64, len, offset);
+        assert_eq!(
+            rust == libc::MAP_FAILED,
+            port < 0,
+            "case {case}: fd {fd} len {len} offset {offset}"
+        );
+        if port < 0 {
+            assert_eq!(-port, i64::from(rust_errno), "case {case}: errno");
+        } else {
+            perf::perf_unmap(port as u64, len);
+        }
+        if rust != libc::MAP_FAILED {
+            // SAFETY: the mapping made above.
+            unsafe { libc::munmap(rust, len as usize) };
+        }
+    }
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn page_size_agrees_with_sysconf() {
+    // SAFETY: sysconf has no preconditions.
+    let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as u64;
+    assert_eq!(perf::perf_page_size(), page);
+}
+
+struct Arm<F: FnMut() -> u64>(F);
+
+impl<F: FnMut() -> u64> BenchCase for Arm<F> {
+    type Input = ();
+    type Output = u64;
+    type Error = ();
+    fn setup(&mut self, _: Invocation) -> Result<(), ()> {
+        Ok(())
+    }
+    fn run(&mut self, (): ()) -> Result<u64, ()> {
+        Ok((self.0)())
+    }
+}
+
+fn report(name: &str, run: RunConfig, rust: impl FnMut() -> u64, port: impl FnMut() -> u64) {
+    let report = run_abba(run, &mut Arm(rust), &mut Arm(port)).expect("ABBA run");
+    let pairs = report.pairs();
+    let line: Vec<String> = pairs
+        .iter()
+        .map(|p| format!("{}:{}", p.baseline_total(), p.candidate_total()))
+        .collect();
+    println!("flip-gate pairs {name} {}", line.join(" "));
+    let analysis = analyze_pairs(pairs, 5_000).expect("analysis");
+    if let Some(i) = analysis.interval {
+        println!("{name}: Vesper/Rust 95% median interval {i:?}");
+    }
+}
+
+/// Drain 128 KiB of a 1 MiB AUX area (the default capture's rings) and its
+/// data ring, resetting the header each call.
+#[test]
+#[ignore = "timing; run by the flip gate"]
+fn abba_drain() {
+    const ABBA_DATA_PAGES: usize = 8;
+    const ABBA_AUX_PAGES: usize = 256;
+    const ABBA_PENDING_BYTES: u64 = 128 * 1024;
+    let mut r = Rng(0xfeed_beef_0000_0007);
+    let case = Case::new(ABBA_DATA_PAGES, ABBA_AUX_PAGES);
+    for b in bytes_mut(&case.aux) {
+        *b = r.next() as u8;
+    }
+    for k in 0..(case.data_size() / 8) {
+        write_ring(&case, 8 * k, 0x0020_0000_0000_0001);
+    }
+    let reset = |case: &Case| {
+        put_u64(
+            &case.base,
+            AUX_HEAD,
+            3 * case.aux_size() / 2 + ABBA_PENDING_BYTES,
+        );
+        put_u64(&case.base, AUX_TAIL, 3 * case.aux_size() / 2);
+        put_u64(&case.base, DATA_HEAD, case.data_size());
+        put_u64(&case.base, DATA_TAIL, 0);
+    };
+    reset(&case);
+    assert_eq!(drain_rust(&case), {
+        reset(&case);
+        drain_port(&case)
+    });
+    let run = RunConfig {
+        epochs: 30,
+        warmup_epochs: 2,
+        operations_per_window: 8,
+        max_total_calls: 100_000,
+        max_elapsed_nanos: 600_000_000_000,
+        layout_seed: 1,
+    };
+    report(
+        "drain",
+        run,
+        || {
+            reset(&case);
+            let (bytes, truncated) = drain_rust(black_box(&case));
+            bytes.len() as u64 ^ u64::from(truncated)
+        },
+        || {
+            reset(&case);
+            let (bytes, truncated) = drain_port(black_box(&case));
+            bytes.len() as u64 ^ u64::from(truncated)
+        },
+    );
+}

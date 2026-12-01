@@ -211,7 +211,11 @@ pub fn capture_command(
             "ring sizes must be powers of two",
         ));
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(vesper_perf)]
+    {
+        linux_vesper::capture(&probe, program, args, config)
+    }
+    #[cfg(all(target_os = "linux", not(vesper_perf)))]
     {
         linux::capture(&probe, program, args, config)
     }
@@ -224,9 +228,13 @@ pub fn capture_command(
     }
 }
 
+// The Rust capture. It is the seed copy's capture and, in the port-backed
+// package, the differential reference of `linux_vesper` (the compiler links
+// the seed; every other build uses the Vesper edge).
 #[cfg(target_os = "linux")]
 #[allow(unsafe_code)]
-mod linux {
+#[cfg_attr(vesper_perf, allow(dead_code))]
+pub(crate) mod linux {
     use super::{CaptureConfig, CaptureError, CapturedTrace, PmuProbe};
     use std::io::Write;
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
@@ -274,9 +282,9 @@ mod linux {
     const AUX_OFFSET: usize = 1072;
     const AUX_SIZE: usize = 1080;
 
-    struct Mapping {
-        ptr: *mut u8,
-        len: usize,
+    pub(crate) struct Mapping {
+        pub(crate) ptr: *mut u8,
+        pub(crate) len: usize,
     }
     impl Drop for Mapping {
         fn drop(&mut self) {
@@ -325,14 +333,14 @@ mod linux {
     const PERF_RECORD_LOST: u32 = 2;
     const PERF_AUX_FLAG_TRUNCATED: u64 = 1;
 
-    struct Rings<'m> {
-        base: &'m Mapping,
-        aux: &'m Mapping,
-        aux_size: u64,
-        data_offset: usize,
-        data_size: u64,
-        bytes: Vec<u8>,
-        truncated: bool,
+    pub(crate) struct Rings<'m> {
+        pub(crate) base: &'m Mapping,
+        pub(crate) aux: &'m Mapping,
+        pub(crate) aux_size: u64,
+        pub(crate) data_offset: usize,
+        pub(crate) data_size: u64,
+        pub(crate) bytes: Vec<u8>,
+        pub(crate) truncated: bool,
     }
 
     impl Rings<'_> {
@@ -362,7 +370,7 @@ mod linux {
         }
 
         /// Copy new AUX bytes and consume data-ring records.
-        fn drain(&mut self) {
+        pub(crate) fn drain(&mut self) {
             let head = self.read_u64(AUX_HEAD);
             fence(Ordering::Acquire);
             let mut at = self.read_u64(AUX_TAIL);
@@ -409,13 +417,32 @@ mod linux {
         }
     }
 
-    pub(super) fn capture(
-        probe: &PmuProbe,
+    /// The error for a refused `perf_event_open` with `e` as `errno`.
+    pub(crate) fn open_error(e: i32) -> CaptureError {
+        match e {
+            libc::EACCES | libc::EPERM => CaptureError::Unavailable {
+                reason: format!(
+                    "perf_event_open denied (errno {e}); needs CAP_PERFMON or perf_event_paranoid <= 1"
+                ),
+            },
+            libc::ENOENT | libc::ENODEV | libc::EOPNOTSUPP | libc::EINVAL => {
+                CaptureError::Unavailable {
+                    reason: format!("the kernel rejected the trace event (errno {e})"),
+                }
+            }
+            _ => CaptureError::Os {
+                call: "perf_event_open",
+                errno: e,
+            },
+        }
+    }
+
+    /// Start `program args...` waiting on its stdin for the release byte.
+    pub(crate) fn spawn_child(
         program: &str,
         args: &[&str],
-        config: CaptureConfig,
-    ) -> Result<CapturedTrace, CaptureError> {
-        let mut child = Command::new("/bin/sh")
+    ) -> Result<std::process::Child, CaptureError> {
+        Command::new("/bin/sh")
             .arg("-c")
             .arg("read _ ; exec \"$0\" \"$@\"")
             .arg(program)
@@ -424,7 +451,30 @@ mod linux {
             .spawn()
             .map_err(|e| CaptureError::Child {
                 detail: e.to_string(),
-            })?;
+            })
+    }
+
+    /// Release the child into `exec` with a newline on its stdin.
+    pub(crate) fn release_child(child: &mut std::process::Child) -> Result<(), CaptureError> {
+        child
+            .stdin
+            .take()
+            .ok_or_else(|| CaptureError::Child {
+                detail: "child stdin missing".into(),
+            })?
+            .write_all(b"\n")
+            .map_err(|e| CaptureError::Child {
+                detail: e.to_string(),
+            })
+    }
+
+    pub(super) fn capture(
+        probe: &PmuProbe,
+        program: &str,
+        args: &[&str],
+        config: CaptureConfig,
+    ) -> Result<CapturedTrace, CaptureError> {
+        let mut child = spawn_child(program, args)?;
         let result = trace_child(probe, &mut child, config);
         if result.is_err() {
             let _ = child.kill();
@@ -462,23 +512,7 @@ mod linux {
             )
         };
         if fd < 0 {
-            let e = errno();
-            return Err(match e {
-                libc::EACCES | libc::EPERM => CaptureError::Unavailable {
-                    reason: format!(
-                        "perf_event_open denied (errno {e}); needs CAP_PERFMON or perf_event_paranoid <= 1"
-                    ),
-                },
-                libc::ENOENT | libc::ENODEV | libc::EOPNOTSUPP | libc::EINVAL => {
-                    CaptureError::Unavailable {
-                        reason: format!("the kernel rejected the trace event (errno {e})"),
-                    }
-                }
-                _ => CaptureError::Os {
-                    call: "perf_event_open",
-                    errno: e,
-                },
-            });
+            return Err(open_error(errno()));
         }
         // SAFETY: a new descriptor returned by the kernel, owned here.
         let fd = unsafe { OwnedFd::from_raw_fd(fd as libc::c_int) };
@@ -502,16 +536,7 @@ mod linux {
         let aux = map(&fd, aux_len, base_len, "mmap(perf aux)")?;
 
         // Release the child into `exec`, which enables the event.
-        child
-            .stdin
-            .take()
-            .ok_or_else(|| CaptureError::Child {
-                detail: "child stdin missing".into(),
-            })?
-            .write_all(b"\n")
-            .map_err(|e| CaptureError::Child {
-                detail: e.to_string(),
-            })?;
+        release_child(child)?;
         // The AUX mapping is writable, so the kernel never overwrites unread
         // data: drain it (advancing aux_tail) while the child runs, and read
         // PERF_RECORD_AUX records to learn whether the kernel had to stop.
@@ -538,6 +563,171 @@ mod linux {
         };
         // SAFETY: an ioctl without argument on our perf fd.
         unsafe { libc::ioctl(fd.as_raw_fd(), PERF_EVENT_IOC_DISABLE, 0) };
+        ring.drain();
+        let (bytes, wrapped) = (std::mem::take(&mut ring.bytes), ring.truncated);
+        drop(aux);
+        drop(base);
+        Ok(CapturedTrace {
+            pmu: probe.pmu,
+            aux: bytes,
+            wrapped,
+            exit_code: status.code(),
+        })
+    }
+}
+
+/// The capture over the Vesper edge (`vesper-perf/<arch>/src/lib.ves`): the
+/// system call, the two mmaps, the ring header and the ring drains are
+/// Vesper code over direct C library imports; the child process, the wait
+/// loop and the error values stay here.
+#[cfg(vesper_perf)]
+pub(crate) mod linux_vesper {
+    use super::linux::{open_error, release_child, spawn_child};
+    use super::{CaptureConfig, CaptureError, CapturedTrace, PmuProbe};
+    use crate::port::perf;
+    use std::time::Duration;
+
+    /// Bytes of AUX data copied per call into Vesper.
+    const COPY_CHUNK_BYTES: usize = 64 * 1024;
+    /// Pause between drains while the child runs.
+    const DRAIN_PAUSE: Duration = Duration::from_millis(1);
+    /// `perf_aux_plan` words: head, first unread position, lapped flag.
+    const PLAN_WORDS: usize = 3;
+    const PLAN_HEAD: usize = 0;
+    const PLAN_AT: usize = 1;
+    const PLAN_LAPPED: usize = 2;
+    /// A `-errno` result: every value in `-4095..0`.
+    fn failed(result: i64) -> Option<i32> {
+        (result < 0).then(|| (-result) as i32)
+    }
+
+    struct Fd(u64);
+    impl Drop for Fd {
+        fn drop(&mut self) {
+            perf::perf_close(self.0);
+        }
+    }
+
+    struct Mapping {
+        address: u64,
+        len: u64,
+    }
+    impl Drop for Mapping {
+        fn drop(&mut self) {
+            perf::perf_unmap(self.address, self.len);
+        }
+    }
+
+    fn map(fd: &Fd, len: u64, offset: u64, call: &'static str) -> Result<Mapping, CaptureError> {
+        let address = perf::perf_map(fd.0, len, offset);
+        match failed(address) {
+            Some(errno) => Err(CaptureError::Os { call, errno }),
+            None => Ok(Mapping {
+                address: address as u64,
+                len,
+            }),
+        }
+    }
+
+    /// The two rings of an open event.
+    pub(crate) struct Rings {
+        pub(crate) base: u64,
+        pub(crate) aux: u64,
+        pub(crate) aux_size: u64,
+        pub(crate) data_offset: u64,
+        pub(crate) data_size: u64,
+        pub(crate) bytes: Vec<u8>,
+        pub(crate) truncated: bool,
+        /// Scratch for `perf_aux_copy`, kept between drains.
+        pub(crate) chunk: Vec<u8>,
+    }
+
+    impl Rings {
+        /// Copy new AUX bytes and consume data-ring records.
+        pub(crate) fn drain(&mut self) {
+            let mut plan = [0u64; PLAN_WORDS];
+            perf::perf_aux_plan(self.base, self.aux_size, &mut plan);
+            self.truncated |= plan[PLAN_LAPPED] != 0;
+            let head = plan[PLAN_HEAD];
+            let mut at = plan[PLAN_AT];
+            self.chunk.resize(COPY_CHUNK_BYTES, 0);
+            while at < head {
+                let copied =
+                    perf::perf_aux_copy(self.aux, self.aux_size, at, head, &mut self.chunk);
+                if copied == 0 {
+                    break;
+                }
+                self.bytes.extend_from_slice(&self.chunk[..copied as usize]);
+                at += copied;
+            }
+            perf::perf_aux_commit(self.base, head);
+            self.truncated |=
+                perf::perf_data_scan(self.base, self.data_offset, self.data_size) != 0;
+        }
+    }
+
+    pub(super) fn capture(
+        probe: &PmuProbe,
+        program: &str,
+        args: &[&str],
+        config: CaptureConfig,
+    ) -> Result<CapturedTrace, CaptureError> {
+        let mut child = spawn_child(program, args)?;
+        let result = trace_child(probe, &mut child, config);
+        if result.is_err() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        result
+    }
+
+    fn trace_child(
+        probe: &PmuProbe,
+        child: &mut std::process::Child,
+        config: CaptureConfig,
+    ) -> Result<CapturedTrace, CaptureError> {
+        let opened = perf::perf_open(
+            u64::from(probe.event_type),
+            probe.config,
+            u64::from(config.user_only),
+            u64::from(child.id()),
+        );
+        if let Some(errno) = failed(opened) {
+            return Err(open_error(errno));
+        }
+        let fd = Fd(opened as u64);
+        let page = perf::perf_page_size();
+        let base_len = (1 + config.data_pages as u64) * page;
+        let aux_len = config.aux_pages as u64 * page;
+        let base = map(&fd, base_len, 0, "mmap(perf data)")?;
+        perf::perf_set_aux(base.address, base_len, aux_len);
+        let aux = map(&fd, aux_len, base_len, "mmap(perf aux)")?;
+
+        // Release the child into `exec`, which enables the event.
+        release_child(child)?;
+        let mut ring = Rings {
+            base: base.address,
+            aux: aux.address,
+            aux_size: aux_len,
+            data_offset: page,
+            data_size: config.data_pages as u64 * page,
+            bytes: Vec::new(),
+            truncated: false,
+            chunk: Vec::new(),
+        };
+        let status = loop {
+            ring.drain();
+            match child.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) => std::thread::sleep(DRAIN_PAUSE),
+                Err(e) => {
+                    return Err(CaptureError::Child {
+                        detail: e.to_string(),
+                    });
+                }
+            }
+        };
+        perf::perf_disable(fd.0);
         ring.drain();
         let (bytes, wrapped) = (std::mem::take(&mut ring.bytes), ring.truncated);
         drop(aux);

@@ -6,3 +6,11 @@
 #[rustfmt::skip]
 #[path = "../port/binding.rs"]
 pub(crate) mod vesper;
+
+// The perf_event_open capture edge (`vesper-perf/<arch>/src/lib.ves`), one
+// package per Linux architecture with the same binding.
+#[cfg(vesper_perf)]
+#[allow(unsafe_code, missing_docs, dead_code, clippy::all)]
+#[rustfmt::skip]
+#[path = "../port/perf_binding.rs"]
+pub(crate) mod perf;

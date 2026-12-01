@@ -1,0 +1,261 @@
+// @export abi 3
+//
+// @vesper/chrono-perf for Linux aarch64.
+// The Vesper side of vesper-chrono's `perf_event_open` capture
+// (src/capture.rs, Linux): the system call, the two mmaps, the ring header
+// and the AUX and data ring drains, through direct C library imports (no
+// Rust shim). The Rust crate keeps the child process, the sysfs probe and
+// the wait loop. Errors come back as `-errno` in an i64; addresses and
+// descriptors are plain integers the caller owns.
+
+// `struct perf_event_attr`: its size (PERF_ATTR_SIZE_VER5) and the flag bits
+// the capture sets (`disabled`, `exclude_kernel`, `exclude_hv`,
+// `enable_on_exec`).
+const ATTR_SIZE: u32 = 112;
+const FLAG_DISABLED: u64 = 1;
+const FLAG_EXCLUDE_KERNEL: u64 = 32;
+const FLAG_EXCLUDE_HV: u64 = 64;
+const FLAG_ENABLE_ON_EXEC: u64 = 4096;
+
+// Offsets in `struct perf_event_mmap_page` (uapi/linux/perf_event.h).
+const DATA_HEAD: u64 = 1024;
+const DATA_TAIL: u64 = 1032;
+const AUX_HEAD: u64 = 1056;
+const AUX_TAIL: u64 = 1064;
+const AUX_OFFSET: u64 = 1072;
+const AUX_SIZE: u64 = 1080;
+
+// Data ring record types and the AUX record's truncation flag.
+const PERF_RECORD_LOST: u32 = 2;
+const PERF_RECORD_AUX: u32 = 11;
+const PERF_AUX_FLAG_TRUNCATED: u64 = 1;
+// A record header: `type` (u32) at 0, `size` (u16) at bits 48..63 of the
+// first word; the AUX record's flags are the word at byte 24.
+const RECORD_HEADER_BYTES: u64 = 8;
+const RECORD_SIZE_SHIFT: u32 = 48;
+const AUX_RECORD_MIN_SIZE: u64 = 32;
+const AUX_RECORD_FLAGS_AT: u64 = 24;
+const U16_MASK: u64 = 65535;
+const U32_MASK: u64 = 4294967295;
+const BYTE_BITS: u64 = 8;
+const WORD_BYTES: u64 = 8;
+
+// `perf_aux_plan` fills this many words of its `w`.
+const PLAN_HEAD: u64 = 0;
+const PLAN_AT: u64 = 1;
+const PLAN_TRUNCATED: u64 = 2;
+
+fn neg_errno(e: u32) -> i64 {
+    wrapping_i64(wrapping_sub(0, widen_u64(e)))
+}
+
+fn read_word(address: u64, size: u64) -> u64 eff [Ffi[ChronoPerfSys]] {
+    let mut w = Word { v: 0 };
+    let _ = ChronoPerfSys::get_word(inout w, address, size);
+    w.v
+}
+
+fn write_u64(address: u64, value: u64) eff [Ffi[ChronoPerfSys]] {
+    let w = Word { v: value };
+    let _ = ChronoPerfSys::put_word(address, in w, WORD_BYTES);
+}
+
+// The ring sizes are powers of two (capture_command checks), so `x % size` is a mask.
+// A little-endian u64 at `at` of the data ring: one read when it lies inside
+// the ring, byte by byte when it straddles the end.
+fn data_u64(base: u64, data_offset: u64, data_size: u64, at: u64) -> u64 eff [Ffi[ChronoPerfSys]] {
+    let start = at & wrapping_sub(data_size, 1);
+    if wrapping_add(start, WORD_BYTES) <= data_size {
+        return read_word(wrapping_add(base, wrapping_add(data_offset, start)), WORD_BYTES);
+    }
+    let mut v: u64 = 0;
+    let mut i: u64 = 0;
+    loop {
+        if i >= WORD_BYTES {
+            break;
+        }
+        let pos = wrapping_add(data_offset, wrapping_add(at, i) & wrapping_sub(data_size, 1));
+        let b = read_word(wrapping_add(base, pos), 1);
+        v = v | wrapping_shl_u64(b, wrapping_u32(wrapping_mul(BYTE_BITS, i)));
+        i = wrapping_add(i, 1);
+    }
+    v
+}
+
+pub fn perf_page_size() -> u64 eff [Ffi[ChronoPerfSys]] {
+    wrapping_u64(ChronoPerfSys::sysconf(ChronoPerfSys::SC_PAGESIZE))
+}
+
+// The trace event of `pid` (disabled until its `exec` when `enable_on_exec`
+// is set by the flags below): the descriptor, or `-errno`.
+pub fn perf_open(
+    event_type: u64,
+    config: u64,
+    user_only: u64,
+    pid: u64
+) -> i64 eff [Ffi[ChronoPerfSys]] {
+    let mut flags = FLAG_DISABLED | FLAG_ENABLE_ON_EXEC;
+    if user_only != 0 {
+        flags = flags | FLAG_EXCLUDE_KERNEL | FLAG_EXCLUDE_HV;
+    }
+    let attr = PerfAttr {
+        event_type: wrapping_u32(event_type),
+        size: ATTR_SIZE,
+        config: config,
+        sample_period: 0,
+        sample_type: 0,
+        read_format: 0,
+        flags: flags,
+        wakeup_events: 0,
+        bp_type: 0,
+        config1: 0,
+        config2: 0,
+        branch_sample_type: 0,
+        sample_regs_user: 0,
+        sample_stack_user: 0,
+        clockid: 0,
+        sample_regs_intr: 0,
+        aux_watermark: 0,
+        tail: 0,
+    };
+    let (fd, e) = ChronoPerfSys::perf_event_open(
+        ChronoPerfSys::SYS_PERF_EVENT_OPEN,
+        in attr,
+        wrapping_i64(pid),
+        -1,
+        -1,
+        ChronoPerfSys::PERF_FLAG_FD_CLOEXEC
+    );
+    if fd < 0 {
+        return neg_errno(e);
+    }
+    fd
+}
+
+// A shared read-write mapping of `len` bytes at `offset` of `fd`: its
+// address, or `-errno`.
+pub fn perf_map(fd: u64, len: u64, offset: u64) -> i64 eff [Ffi[ChronoPerfSys]] {
+    let (address, e) = ChronoPerfSys::mmap(
+        0,
+        len,
+        ChronoPerfSys::PROT_READ_WRITE,
+        ChronoPerfSys::MAP_SHARED,
+        wrapping_i32(wrapping_i64(fd)),
+        wrapping_i64(offset)
+    );
+    if address == ChronoPerfSys::MAP_FAILED {
+        return neg_errno(e);
+    }
+    wrapping_i64(address)
+}
+
+pub fn perf_unmap(address: u64, len: u64) eff [Ffi[ChronoPerfSys]] {
+    if len > 0 {
+        let _ = ChronoPerfSys::munmap(address, len);
+    }
+}
+
+pub fn perf_disable(fd: u64) eff [Ffi[ChronoPerfSys]] {
+    let _ = ChronoPerfSys::ioctl(
+        wrapping_i32(wrapping_i64(fd)),
+        ChronoPerfSys::PERF_EVENT_IOC_DISABLE,
+        0
+    );
+}
+
+pub fn perf_close(fd: u64) eff [Ffi[ChronoPerfSys]] {
+    let _ = ChronoPerfSys::close(wrapping_i32(wrapping_i64(fd)));
+}
+
+// Tell the kernel where the AUX area is (the header fields it reads at
+// the AUX mmap).
+pub fn perf_set_aux(base: u64, aux_offset: u64, aux_size: u64) eff [Ffi[ChronoPerfSys]] {
+    write_u64(wrapping_add(base, AUX_OFFSET), aux_offset);
+    write_u64(wrapping_add(base, AUX_SIZE), aux_size);
+}
+
+// Where to read the AUX area from: `w` gets the head, the first unread
+// position (the tail, or the oldest byte kept when the kernel lapped it)
+// and whether it lapped it.
+pub fn perf_aux_plan(base: u64, aux_size: u64, inout w: Slice[u64]) eff [Ffi[ChronoPerfSys]] {
+    let head = read_word(wrapping_add(base, AUX_HEAD), WORD_BYTES);
+    ChronoPerfSys::ring_fence();
+    let mut at = read_word(wrapping_add(base, AUX_TAIL), WORD_BYTES);
+    let mut truncated: u64 = 0;
+    if head > at && wrapping_sub(head, at) > aux_size {
+        truncated = 1;
+        at = wrapping_sub(head, aux_size);
+    }
+    w.try_set(PLAN_HEAD, head);
+    w.try_set(PLAN_AT, at);
+    w.try_set(PLAN_TRUNCATED, truncated);
+}
+
+// Copy the contiguous run of the AUX area that starts at `at` (and ends at
+// the wrap, `head` or the room in `out`): the bytes copied.
+pub fn perf_aux_copy(
+    aux: u64,
+    aux_size: u64,
+    at: u64,
+    head: u64,
+    inout r#out: Slice[u8]
+) -> u64 eff [Ffi[ChronoPerfSys]] {
+    if at >= head {
+        return 0;
+    }
+    let off = at & wrapping_sub(aux_size, 1);
+    let mut run = wrapping_sub(aux_size, off);
+    let left = wrapping_sub(head, at);
+    if left < run {
+        run = left;
+    }
+    if r#out.len() < run {
+        run = r#out.len();
+    }
+    ChronoPerfSys::get_bytes(wrapping_add(aux, off), inout r#out[0..run]);
+    run
+}
+
+// Hand the AUX bytes up to `head` back to the kernel.
+pub fn perf_aux_commit(base: u64, head: u64) eff [Ffi[ChronoPerfSys]] {
+    ChronoPerfSys::ring_fence();
+    write_u64(wrapping_add(base, AUX_TAIL), head);
+}
+
+// Consume the data ring's records: 1 when one reports a truncated AUX
+// record or lost records.
+pub fn perf_data_scan(base: u64, data_offset: u64, data_size: u64) -> u64 eff [Ffi[ChronoPerfSys]] {
+    let head = read_word(wrapping_add(base, DATA_HEAD), WORD_BYTES);
+    ChronoPerfSys::ring_fence();
+    let mut at = read_word(wrapping_add(base, DATA_TAIL), WORD_BYTES);
+    let mut truncated: u64 = 0;
+    loop {
+        if wrapping_add(at, RECORD_HEADER_BYTES) > head {
+            break;
+        }
+        let header = data_u64(base, data_offset, data_size, at);
+        let kind = wrapping_u32(header & U32_MASK);
+        let size = wrapping_shr_u64(header, RECORD_SIZE_SHIFT) & U16_MASK;
+        if size < RECORD_HEADER_BYTES {
+            break;
+        }
+        if kind == PERF_RECORD_AUX && size >= AUX_RECORD_MIN_SIZE {
+            let flags = data_u64(
+                base,
+                data_offset,
+                data_size,
+                wrapping_add(at, AUX_RECORD_FLAGS_AT)
+            );
+            if (flags & PERF_AUX_FLAG_TRUNCATED) != 0 {
+                truncated = 1;
+            }
+        }
+        if kind == PERF_RECORD_LOST {
+            truncated = 1;
+        }
+        at = wrapping_add(at, size);
+    }
+    ChronoPerfSys::ring_fence();
+    write_u64(wrapping_add(base, DATA_TAIL), if at < head { at } else { head });
+    truncated
+}
