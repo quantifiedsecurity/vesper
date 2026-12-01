@@ -1995,15 +1995,61 @@ fn directory_url(path: &Path) -> Result<Url, TufError> {
 
 const EXPIRY_OK: u64 = 0;
 const EXPIRY_LIMIT: u64 = 1;
+const EXPIRY_DEPTH_SHIFT: u32 = 1;
+const STACK_EXPIRY_NODES: usize = 16;
+
+enum ExpiryWords {
+    Stack {
+        buf: [u64; STACK_EXPIRY_NODES],
+        len: usize,
+    },
+    Heap(Vec<u64>),
+}
+
+impl ExpiryWords {
+    #[inline]
+    fn new() -> Self {
+        Self::Stack {
+            buf: [0; STACK_EXPIRY_NODES],
+            len: 0,
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, word: u64) {
+        match self {
+            Self::Stack { buf, len } => {
+                if *len < STACK_EXPIRY_NODES {
+                    buf[*len] = word;
+                    *len += 1;
+                } else {
+                    let mut vec = Vec::with_capacity(STACK_EXPIRY_NODES * 2);
+                    vec.extend_from_slice(&buf[..]);
+                    vec.push(word);
+                    *self = Self::Heap(vec);
+                }
+            }
+            Self::Heap(vec) => vec.push(word),
+        }
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[u64] {
+        match self {
+            Self::Stack { buf, len } => &buf[..*len],
+            Self::Heap(vec) => vec.as_slice(),
+        }
+    }
+}
 
 fn pack_targets_expiry(
     targets: &Targets,
     now: jiff::Timestamp,
     depth: usize,
-    words: &mut Vec<u64>,
+    words: &mut ExpiryWords,
 ) {
-    words.push(depth as u64);
-    words.push(u64::from(now >= targets.expires));
+    let packed = ((depth as u64) << EXPIRY_DEPTH_SHIFT) | u64::from(now >= targets.expires);
+    words.push(packed);
     if let Some(delegations) = &targets.delegations {
         for role in &delegations.roles {
             if let Some(child) = &role.targets {
@@ -2020,10 +2066,10 @@ fn check_targets_expiry(
     _count: &mut usize,
     limits: &Limits,
 ) -> Result<(), TufError> {
-    let mut words = Vec::new();
+    let mut words = ExpiryWords::new();
     pack_targets_expiry(targets, now, depth, &mut words);
     match binding::tuf_check_targets_expiry(
-        &words,
+        words.as_slice(),
         limits.directory_depth as u64,
         limits.roles as u64,
     ) {
