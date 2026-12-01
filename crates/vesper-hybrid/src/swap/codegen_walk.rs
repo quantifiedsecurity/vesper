@@ -229,7 +229,7 @@ fn library_tasks(roots: &[&str], optimize: bool) -> Vec<(String, u64)> {
 
 /// The flip-gate rows of this file's swaps (`swaps::on`).
 pub(super) const SWAPS: &[Swap] = &[
-    open("register_locals", "0 diffs; no flip-gate configuration"),
+    pass("register_locals", "native-walk-register-locals", "#5012"),
     pass("entry_plans", "native-walk", "#2056"),
     pass("export_plans", "native-walk", "#2056"),
     pass("block_plan", "block-plan", "#2617"),
