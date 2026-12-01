@@ -809,6 +809,24 @@ impl BtfBuilder {
     }
 
     pub fn func_proto(&mut self, ret: u32, params: &[(&str, u32)]) -> u32 {
+        #[cfg(vesper_port)]
+        {
+            let names: Vec<u64> = params.iter().map(|p| u64::from(self.str(p.0))).collect();
+            let types: Vec<u64> = params.iter().map(|p| u64::from(p.1)).collect();
+            let encoded =
+                crate::port_binding::btf_encode_func_proto(u64::from(ret), &names, &types);
+            self.types.extend_from_slice(&encoded);
+            self.count += 1;
+            self.count
+        }
+        #[cfg(not(vesper_port))]
+        {
+            self.func_proto_reference(ret, params)
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn func_proto_reference(&mut self, ret: u32, params: &[(&str, u32)]) -> u32 {
         let names: Vec<u32> = params.iter().map(|p| self.str(p.0)).collect();
         let t = self.header(0, KIND_FUNC_PROTO, params.len() as u32, false, ret);
         for (p, nm) in params.iter().zip(names) {
@@ -832,6 +850,31 @@ impl BtfBuilder {
 
     /// `vars`: (var type id, offset, size).
     pub fn datasec(&mut self, name: &str, size: u32, vars: &[(u32, u32, u32)]) -> u32 {
+        #[cfg(vesper_port)]
+        {
+            let var_ids: Vec<u64> = vars.iter().map(|v| u64::from(v.0)).collect();
+            let offsets: Vec<u64> = vars.iter().map(|v| u64::from(v.1)).collect();
+            let sizes: Vec<u64> = vars.iter().map(|v| u64::from(v.2)).collect();
+            let n = u64::from(self.str(name));
+            let encoded = crate::port_binding::btf_encode_datasec(
+                n,
+                u64::from(size),
+                &var_ids,
+                &offsets,
+                &sizes,
+            );
+            self.types.extend_from_slice(&encoded);
+            self.count += 1;
+            self.count
+        }
+        #[cfg(not(vesper_port))]
+        {
+            self.datasec_reference(name, size, vars)
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn datasec_reference(&mut self, name: &str, size: u32, vars: &[(u32, u32, u32)]) -> u32 {
         let n = self.str(name);
         let t = self.header(n, KIND_DATASEC, vars.len() as u32, false, size);
         for v in vars {

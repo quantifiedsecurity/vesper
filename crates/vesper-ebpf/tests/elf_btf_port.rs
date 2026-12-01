@@ -1079,3 +1079,74 @@ fn btf_aggregate_abba() {
         ratios[EPOCHS - 1]
     );
 }
+
+#[test]
+fn btf_proto_and_datasec_match_reference() {
+    use vesper_ebpf::btf::BtfBuilder;
+    type ProtoCase<'a> = (u32, &'a [(&'a str, u32)]);
+    type DatasecCase<'a> = (&'a str, u32, &'a [(u32, u32, u32)]);
+    let proto_cases: &[ProtoCase<'_>] = &[
+        (0, &[]),
+        (1, &[("ctx", 2)]),
+        (3, &[("", 1), ("len", 4), ("flags", 5)]),
+    ];
+    let datasec_cases: &[DatasecCase<'_>] = &[
+        (".bss", 0, &[]),
+        (".data", 16, &[(10, 0, 8), (11, 8, 8)]),
+        ("license", 4, &[(12, 0, 4)]),
+    ];
+    let mut a = BtfBuilder::new();
+    let mut b = BtfBuilder::new();
+    for &(ret, params) in proto_cases {
+        assert_eq!(
+            a.func_proto(ret, params),
+            b.func_proto_reference(ret, params)
+        );
+    }
+    for &(name, size, vars) in datasec_cases {
+        assert_eq!(
+            a.datasec(name, size, vars),
+            b.datasec_reference(name, size, vars)
+        );
+    }
+    assert_eq!(a.finish(), b.finish());
+}
+
+#[test]
+#[ignore = "ABBA benchmark"]
+fn btf_proto_and_datasec_abba() {
+    use vesper_ebpf::btf::BtfBuilder;
+    const ITERS: usize = 2000;
+    const EPOCHS: usize = 15;
+    let params: &[(&str, u32)] = &[("ctx", 1), ("len", 2), ("flags", 3)];
+    let vars: &[(u32, u32, u32)] = &[(10, 0, 8), (11, 8, 8), (12, 16, 4)];
+    let time = |f: &dyn Fn()| {
+        let t = std::time::Instant::now();
+        for _ in 0..ITERS {
+            f();
+        }
+        t.elapsed().as_secs_f64()
+    };
+    let port = || {
+        let mut b = BtfBuilder::new();
+        std::hint::black_box(b.func_proto(1, params));
+        std::hint::black_box(b.datasec(".data", 20, vars));
+    };
+    let rust = || {
+        let mut b = BtfBuilder::new();
+        std::hint::black_box(b.func_proto_reference(1, params));
+        std::hint::black_box(b.datasec_reference(".data", 20, vars));
+    };
+    let mut ratios = Vec::new();
+    for _ in 0..EPOCHS {
+        let (a1, b1, b2, a2) = (time(&port), time(&rust), time(&rust), time(&port));
+        ratios.push((a1 + a2) / (b1 + b2));
+    }
+    ratios.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    println!(
+        "btf::func_proto+datasec port/rust median {:.3}x [{:.3}, {:.3}]",
+        ratios[EPOCHS / 2],
+        ratios[0],
+        ratios[EPOCHS - 1]
+    );
+}
