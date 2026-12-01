@@ -1044,3 +1044,48 @@ fn loops_run_like_the_evaluator() {
     }
     eprintln!("{ran} loop compilations ran like the evaluator");
 }
+
+#[test]
+fn refusal_diagnostics_match_rust() {
+    let refusal_entry = package().entry("wasm_backend_refusal_text", true);
+    let cases = [
+        ("float32 export", "fn main(x: f32) -> f32 { x }"),
+        (
+            "unknown ir operation",
+            "fn main() -> u64 { if Isa::supported[Baseline128]() { let v: Vec[i64, 2] = Vec::splat(1); } 0 }",
+        ),
+        (
+            "first class continuation",
+            "linear effect Ask { fn ask() -> i64; }
+             fn main() -> i64 {
+                 handle Ask in { Ask::ask() } with {
+                     return x => x,
+                     ask(k) => { let j = k; j(7) },
+                 }
+             }",
+        ),
+    ];
+    for (label, source) in cases {
+        let parsed = vesper::parser::parse(source);
+        assert!(
+            parsed.diagnostics.is_empty(),
+            "{label}: {:?}",
+            parsed.diagnostics
+        );
+        let checked = vesper::check::check(&parsed.module);
+        assert!(
+            checked.diagnostics.is_empty(),
+            "{label}: {:?}",
+            checked.diagnostics
+        );
+        for options in configs() {
+            let rust_err = wasm_backend::compile(&checked.world, "main", &options)
+                .expect_err(&format!("{label}: expected Rust refusal"));
+            let rust_text = rust_err.to_string();
+            let program = backend_program(&checked.world, &options).expect("program");
+            let input = wasm_input(&checked.world, &program, "main", &options).expect("input");
+            let vesper_text = refusal_entry.text(&input);
+            assert_eq!(vesper_text, rust_text, "{label}");
+        }
+    }
+}
