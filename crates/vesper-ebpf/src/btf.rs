@@ -725,6 +725,29 @@ impl BtfBuilder {
     }
 
     pub fn finish(self) -> Vec<u8> {
+        #[cfg(vesper_port)]
+        {
+            let mut out =
+                Vec::with_capacity(BTF_HDR_LEN as usize + self.types.len() + self.strings.len());
+            let mut hdr = [0u8; BTF_HDR_LEN as usize];
+            crate::port_binding::btf_encode_header(
+                self.types.len() as u64,
+                self.strings.len() as u64,
+                &mut hdr,
+            );
+            out.extend_from_slice(&hdr);
+            out.extend_from_slice(&self.types);
+            out.extend_from_slice(&self.strings);
+            out
+        }
+        #[cfg(not(vesper_port))]
+        {
+            self.finish_reference()
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn finish_reference(self) -> Vec<u8> {
         let mut out = Vec::new();
         out.extend_from_slice(&BTF_MAGIC.to_le_bytes());
         out.push(BTF_VERSION);

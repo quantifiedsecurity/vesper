@@ -1150,6 +1150,7 @@ unsafe extern "C" {
     fn vesper_ebpf_vesper__ebpf__verifier__Outcome_drop(value: *mut u64) -> i64;
     fn vesper_ebpf_vesper__ebpf__verifier__Pools_drop(value: *mut u64) -> i64;
     fn vesper_ebpf_btf_c_identifier(s: *mut u64) -> i64;
+    fn vesper_ebpf_btf_encode_header(type_len: i64, str_len: i64, dst: *mut u64) -> i64;
     fn vesper_ebpf_btf_ext_build_ext(sec: i64, fi: *mut u64, lines: *mut u64, core: *mut u64) -> i64;
     fn vesper_ebpf_btf_ext_local_type(tab: *mut u64, idx: *mut u64, id: i64) -> i64;
     fn vesper_ebpf_btf_ext_maps_from_btf(tab: *mut u64, idx: *mut u64, strs: *mut u64) -> i64;
@@ -1262,6 +1263,15 @@ pub fn btf_c_identifier(s: &[u8]) -> Vec<u8> {
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_slice(s, |view_s| unsafe { vesper_ebpf_btf_c_identifier(view_s) });
     unsafe { vesper_port_abi::seq_take::<u8>(RUNTIME, raw as u64) }
+}
+
+/// Calls `btf_encode_header` of the Vesper library `ebpf` (`vesper_ebpf_btf_encode_header`).
+pub fn btf_encode_header(type_len: u64, str_len: u64, dst: &mut [u8]) -> () {
+    // SAFETY: `vesper_ebpf_btf_encode_header` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice_mut(dst, |view_dst| unsafe { vesper_ebpf_btf_encode_header(type_len as i64, str_len as i64, view_dst) });
+    { let _ = raw; }
 }
 
 /// Calls `btf_ext_build_ext` of the Vesper library `ebpf` (`vesper_ebpf_btf_ext_build_ext`).

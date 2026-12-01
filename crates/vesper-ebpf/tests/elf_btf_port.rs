@@ -644,3 +644,60 @@ fn elf_section_meta_abba() {
         ratios[EPOCHS - 1]
     );
 }
+
+#[test]
+fn btf_finish_matches_reference() {
+    use vesper_ebpf::btf::BtfBuilder;
+    let build = || {
+        let mut b = BtfBuilder::new();
+        let i = b.int("int", 4, true);
+        let p = b.ptr(i);
+        let proto = b.func_proto(i, &[("x", p)]);
+        let _ = b.func("f", proto, 1);
+        b
+    };
+    assert_eq!(build().finish(), build().finish_reference());
+    assert_eq!(
+        BtfBuilder::new().finish(),
+        BtfBuilder::new().finish_reference()
+    );
+}
+
+#[test]
+#[ignore = "ABBA benchmark"]
+fn btf_finish_abba() {
+    use vesper_ebpf::btf::BtfBuilder;
+    const ITERS: usize = 2000;
+    const EPOCHS: usize = 15;
+    let time = |f: &dyn Fn()| {
+        let t = std::time::Instant::now();
+        for _ in 0..ITERS {
+            f();
+        }
+        t.elapsed().as_secs_f64()
+    };
+    let port = || {
+        let mut b = BtfBuilder::new();
+        let i = b.int("int", 4, true);
+        let _ = b.ptr(i);
+        std::hint::black_box(b.finish());
+    };
+    let rust = || {
+        let mut b = BtfBuilder::new();
+        let i = b.int("int", 4, true);
+        let _ = b.ptr(i);
+        std::hint::black_box(b.finish_reference());
+    };
+    let mut ratios = Vec::new();
+    for _ in 0..EPOCHS {
+        let (a1, b1, b2, a2) = (time(&port), time(&rust), time(&rust), time(&port));
+        ratios.push((a1 + a2) / (b1 + b2));
+    }
+    ratios.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    println!(
+        "btf::finish port/rust median {:.3}x [{:.3}, {:.3}]",
+        ratios[EPOCHS / 2],
+        ratios[0],
+        ratios[EPOCHS - 1]
+    );
+}
