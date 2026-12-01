@@ -15,6 +15,20 @@ use std::{
 
 const LOCK: &str = "checkpoint.lock";
 const STATE: &str = "checkpoint.json";
+/// Name prefix of a staging file, followed by `PID-COUNTER`.
+const TEMPORARY_PREFIX: &str = ".checkpoint-tmp-";
+/// Separates the pid and counter of a staging file name.
+const TEMPORARY_SEPARATOR: char = '-';
+/// Mode of the state directory: owner-only access.
+const PRIVATE_DIR_MODE: u32 = 0o700;
+/// Mode of a state file: owner read and write only.
+const PRIVATE_FILE_MODE: u32 = 0o600;
+/// Any group or other permission bit.
+const GROUP_OTHER_BITS: u32 = 0o077;
+/// Most entries a state directory may hold before `open` refuses it.
+const MAX_STATE_ENTRIES: usize = 4096;
+/// Staging file names tried before a write gives up on collisions.
+const MAX_TEMPORARY_ATTEMPTS: usize = 128;
 
 /// Exclusive transaction over a private Unix state directory.
 ///
@@ -52,7 +66,7 @@ fn absolute(path: &Path) -> Result<PathBuf, TufError> {
 fn private_owner(info: &Metadata) -> Result<(), TufError> {
     // SAFETY: geteuid has no arguments or memory preconditions.
     let uid = unsafe { libc::geteuid() };
-    if info.uid() != uid || info.permissions().mode() & 0o077 != 0 {
+    if info.uid() != uid || info.permissions().mode() & GROUP_OTHER_BITS != 0 {
         return Err(error(
             "state must be owned by this user with no group/other permissions",
         ));
@@ -66,7 +80,7 @@ fn open_private(path: &Path, create: bool) -> Result<File, TufError> {
         .read(true)
         .write(create)
         .create_new(create)
-        .mode(0o600);
+        .mode(PRIVATE_FILE_MODE);
     options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     let file = options.open(path).map_err(error)?;
     let info = file.metadata().map_err(error)?;
@@ -83,7 +97,7 @@ impl CheckpointStore {
     pub fn create(directory: impl AsRef<Path>) -> Result<Self, TufError> {
         let directory = absolute(directory.as_ref())?;
         fs::DirBuilder::new()
-            .mode(0o700)
+            .mode(PRIVATE_DIR_MODE)
             .create(&directory)
             .map_err(error)?;
         let store = Self::acquire(&directory, true)?;
@@ -120,15 +134,15 @@ impl CheckpointStore {
         if !create {
             let mut removed = false;
             for (index, entry) in fs::read_dir(directory).map_err(error)?.enumerate() {
-                if index >= 4096 {
+                if index >= MAX_STATE_ENTRIES {
                     return Err(error("state directory entry limit exceeded"));
                 }
                 let entry = entry.map_err(error)?;
                 let name = entry.file_name();
                 let temporary = name
                     .to_str()
-                    .and_then(|n| n.strip_prefix(".checkpoint-tmp-"))
-                    .and_then(|n| n.split_once('-'))
+                    .and_then(|n| n.strip_prefix(TEMPORARY_PREFIX))
+                    .and_then(|n| n.split_once(TEMPORARY_SEPARATOR))
                     .is_some_and(|(pid, counter)| {
                         !pid.is_empty()
                             && !counter.is_empty()
@@ -203,10 +217,10 @@ impl CheckpointStore {
         }
         self.usable = false;
         static NEXT: AtomicU64 = AtomicU64::new(0);
-        let (mut file, temporary) = (0..128)
+        let (mut file, temporary) = (0..MAX_TEMPORARY_ATTEMPTS)
             .find_map(|_| {
                 let path = self.directory.join(format!(
-                    ".checkpoint-tmp-{}-{}",
+                    "{TEMPORARY_PREFIX}{}{TEMPORARY_SEPARATOR}{}",
                     std::process::id(),
                     NEXT.fetch_add(1, Ordering::Relaxed)
                 ));

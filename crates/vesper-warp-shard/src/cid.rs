@@ -5,8 +5,14 @@ use core::fmt;
 /// Longest connection ID allowed by QUIC version 1 (RFC 9000 §17.2).
 pub const MAX_CID_LEN: usize = 20;
 
+/// Bytes in one stored CID word (a little-endian `u32`).
+const CID_WORD_BYTES: usize = size_of::<u32>();
+
 /// Number of 32-bit words used to store a lane's CID (`ceil(20 / 4)`).
-pub const CID_WORDS: usize = MAX_CID_LEN.div_ceil(4);
+pub const CID_WORDS: usize = MAX_CID_LEN.div_ceil(CID_WORD_BYTES);
+
+/// Length of a CID built by [`ConnectionId::from_u64`]: one `u64`.
+const U64_CID_LEN: usize = size_of::<u64>();
 
 /// A connection ID of 0..=20 bytes, stored inline without allocation.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -24,7 +30,11 @@ pub struct CidTooLong {
 
 impl fmt::Display for CidTooLong {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "connection ID of {} bytes exceeds 20", self.len)
+        write!(
+            f,
+            "connection ID of {} bytes exceeds {MAX_CID_LEN}",
+            self.len
+        )
     }
 }
 
@@ -52,8 +62,9 @@ impl ConnectionId {
     /// An 8-byte connection ID from a big-endian integer (test convenience).
     pub fn from_u64(v: u64) -> ConnectionId {
         let mut out = ConnectionId::EMPTY;
-        out.bytes[..8].copy_from_slice(&v.to_be_bytes());
-        out.len = 8;
+        out.bytes[..U64_CID_LEN].copy_from_slice(&v.to_be_bytes());
+        // A u64 is 8 bytes, below MAX_CID_LEN.
+        out.len = U64_CID_LEN as u8;
         out
     }
 
@@ -75,7 +86,7 @@ impl ConnectionId {
     /// The CID as little-endian 32-bit words, zero padded to 20 bytes.
     pub(crate) fn words(&self) -> [u32; CID_WORDS] {
         let mut w = [0u32; CID_WORDS];
-        let (chunks, _) = self.bytes.as_chunks::<4>();
+        let (chunks, _) = self.bytes.as_chunks::<CID_WORD_BYTES>();
         for (word, chunk) in w.iter_mut().zip(chunks) {
             *word = u32::from_le_bytes(*chunk);
         }
@@ -85,7 +96,8 @@ impl ConnectionId {
     pub(crate) fn from_words(words: &[u32; CID_WORDS], len: u8) -> ConnectionId {
         let mut out = ConnectionId::EMPTY;
         for (i, w) in words.iter().enumerate() {
-            out.bytes[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+            let at = i * CID_WORD_BYTES;
+            out.bytes[at..at + CID_WORD_BYTES].copy_from_slice(&w.to_le_bytes());
         }
         out.len = len;
         out

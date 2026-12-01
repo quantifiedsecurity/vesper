@@ -15,7 +15,7 @@
 //! holding the occupancy mask; an idle scan reads two cold lines and the
 //! occupancy line. The total is 1728 bytes per 16 connections (108 B each).
 
-use crate::cid::CID_WORDS;
+use crate::cid::{CID_WORDS, MAX_CID_LEN};
 use crate::simd::LANES;
 use core::mem::{align_of, offset_of, size_of};
 
@@ -62,7 +62,7 @@ pub struct ColdTile {
     /// Slot generation, bumped every time the slot is vacated.
     pub generation: [u32; LANES],
     /// Peer CID bytes (the DCID we put on outgoing packets), zero padded.
-    pub peer_cid: [[u8; 20]; LANES],
+    pub peer_cid: [[u8; MAX_CID_LEN]; LANES],
     /// Peer CID lengths.
     pub peer_cid_len: [u8; LANES],
 }
@@ -70,28 +70,77 @@ pub struct ColdTile {
 /// Bytes of tile storage per tile (all three arrays).
 pub const TILE_BYTES: usize = size_of::<HotTile>() + size_of::<KeyTile>() + size_of::<ColdTile>();
 
+/// Cache lines of one `u64` lane array (`u64` x16).
+const U64_LANES_LINES: usize = 2;
+
+/// Cache lines of one `u32` lane array (`u32` x16).
+const U32_LANES_LINES: usize = 1;
+
+/// Cache lines of a [`HotTile`].
+const HOT_TILE_LINES: usize = 12;
+
+/// Cache lines of a [`KeyTile`].
+const KEY_TILE_LINES: usize = 6;
+
+/// Cache lines of a [`ColdTile`].
+const COLD_TILE_LINES: usize = 9;
+
+/// Bytes of one `u64` lane array.
+const U64_LANES_BYTES: usize = size_of::<[u64; LANES]>();
+
+/// Bytes of one `u32` lane array.
+const U32_LANES_BYTES: usize = size_of::<[u32; LANES]>();
+
+/// Bytes of the peer CID lane array.
+const PEER_CID_LANES_BYTES: usize = size_of::<[[u8; MAX_CID_LEN]; LANES]>();
+
+// Each field starts where the one before it ends, so every lane array starts
+// on a line boundary.
 const _: () = {
-    assert!(size_of::<HotTile>() == 768);
+    assert!(U64_LANES_BYTES == U64_LANES_LINES * CACHE_LINE);
+    assert!(U32_LANES_BYTES == U32_LANES_LINES * CACHE_LINE);
+
+    assert!(size_of::<HotTile>() == HOT_TILE_LINES * CACHE_LINE);
     assert!(align_of::<HotTile>() == CACHE_LINE);
     assert!(offset_of!(HotTile, largest_rx_pn_p1) == 0);
-    assert!(offset_of!(HotTile, next_tx_pn) == 128);
-    assert!(offset_of!(HotTile, bbr_bw_bytes_per_sec) == 256);
-    assert!(offset_of!(HotTile, bbr_min_rtt_ns) == 384);
-    assert!(offset_of!(HotTile, next_edt_ns) == 512);
-    assert!(offset_of!(HotTile, cwnd_bytes) == 640);
-    assert!(offset_of!(HotTile, bytes_in_flight) == 704);
+    assert!(
+        offset_of!(HotTile, next_tx_pn) == offset_of!(HotTile, largest_rx_pn_p1) + U64_LANES_BYTES
+    );
+    assert!(
+        offset_of!(HotTile, bbr_bw_bytes_per_sec)
+            == offset_of!(HotTile, next_tx_pn) + U64_LANES_BYTES
+    );
+    assert!(
+        offset_of!(HotTile, bbr_min_rtt_ns)
+            == offset_of!(HotTile, bbr_bw_bytes_per_sec) + U64_LANES_BYTES
+    );
+    assert!(
+        offset_of!(HotTile, next_edt_ns) == offset_of!(HotTile, bbr_min_rtt_ns) + U64_LANES_BYTES
+    );
+    assert!(offset_of!(HotTile, cwnd_bytes) == offset_of!(HotTile, next_edt_ns) + U64_LANES_BYTES);
+    assert!(
+        offset_of!(HotTile, bytes_in_flight) == offset_of!(HotTile, cwnd_bytes) + U32_LANES_BYTES
+    );
 
-    assert!(size_of::<KeyTile>() == 384);
+    assert!(size_of::<KeyTile>() == KEY_TILE_LINES * CACHE_LINE);
     assert!(align_of::<KeyTile>() == CACHE_LINE);
     assert!(offset_of!(KeyTile, cid_words) == 0);
-    assert!(offset_of!(KeyTile, occupied) == 320);
+    assert!(
+        offset_of!(KeyTile, occupied)
+            == offset_of!(KeyTile, cid_words) + CID_WORDS * U32_LANES_BYTES
+    );
 
-    assert!(size_of::<ColdTile>() == 576);
+    assert!(size_of::<ColdTile>() == COLD_TILE_LINES * CACHE_LINE);
     assert!(align_of::<ColdTile>() == CACHE_LINE);
     assert!(offset_of!(ColdTile, idle_deadline_ns) == 0);
-    assert!(offset_of!(ColdTile, generation) == 128);
-    assert!(offset_of!(ColdTile, peer_cid) == 192);
-    assert!(offset_of!(ColdTile, peer_cid_len) == 512);
+    assert!(
+        offset_of!(ColdTile, generation)
+            == offset_of!(ColdTile, idle_deadline_ns) + U64_LANES_BYTES
+    );
+    assert!(offset_of!(ColdTile, peer_cid) == offset_of!(ColdTile, generation) + U32_LANES_BYTES);
+    assert!(
+        offset_of!(ColdTile, peer_cid_len) == offset_of!(ColdTile, peer_cid) + PEER_CID_LANES_BYTES
+    );
 
-    assert!(TILE_BYTES == 1728);
+    assert!(TILE_BYTES == (HOT_TILE_LINES + KEY_TILE_LINES + COLD_TILE_LINES) * CACHE_LINE);
 };

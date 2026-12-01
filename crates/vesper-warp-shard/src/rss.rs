@@ -8,16 +8,28 @@
 use core::fmt;
 use std::net::IpAddr;
 
+/// Length in bytes of a Toeplitz RSS key.
+pub const RSS_KEY_LEN: usize = 40;
+
 /// The default 40-byte key from Microsoft's RSS verification suite, also the
 /// default of many NIC drivers.
-pub const MICROSOFT_RSS_KEY: [u8; 40] = [
+pub const MICROSOFT_RSS_KEY: [u8; RSS_KEY_LEN] = [
     0x6d, 0x5a, 0x56, 0xda, 0x25, 0x5b, 0x0e, 0xc2, 0x41, 0x67, 0x25, 0x3d, 0x43, 0xa3, 0x8f, 0xb0,
     0xd0, 0xca, 0x2b, 0xcb, 0xae, 0x7b, 0x30, 0xb4, 0x77, 0xcb, 0x2d, 0xa3, 0x80, 0x30, 0xf2, 0x0c,
     0x6a, 0x42, 0xb7, 0x3b, 0xbe, 0xac, 0x01, 0xfa,
 ];
 
+/// Bytes of an IPv4 address in the hash input.
+const IPV4_ADDR_LEN: usize = 4;
+
+/// Bytes of an IPv6 address in the hash input.
+const IPV6_ADDR_LEN: usize = 16;
+
+/// Bytes of a port in the hash input.
+const PORT_LEN: usize = size_of::<u16>();
+
 /// Longest hash input: IPv6 source and destination plus two ports.
-pub const MAX_RSS_INPUT: usize = 36;
+pub const MAX_RSS_INPUT: usize = 2 * IPV6_ADDR_LEN + 2 * PORT_LEN;
 
 /// Largest indirection table.
 pub const MAX_INDIRECTION: usize = 512;
@@ -105,23 +117,23 @@ impl RssInput {
         let mut bytes = [0u8; MAX_RSS_INPUT];
         let mut len = match (t.src, t.dst) {
             (IpAddr::V4(s), IpAddr::V4(d)) => {
-                bytes[..4].copy_from_slice(&s.octets());
-                bytes[4..8].copy_from_slice(&d.octets());
-                8
+                bytes[..IPV4_ADDR_LEN].copy_from_slice(&s.octets());
+                bytes[IPV4_ADDR_LEN..2 * IPV4_ADDR_LEN].copy_from_slice(&d.octets());
+                2 * IPV4_ADDR_LEN
             }
             (IpAddr::V6(s), IpAddr::V6(d)) => {
-                bytes[..16].copy_from_slice(&s.octets());
-                bytes[16..32].copy_from_slice(&d.octets());
-                32
+                bytes[..IPV6_ADDR_LEN].copy_from_slice(&s.octets());
+                bytes[IPV6_ADDR_LEN..2 * IPV6_ADDR_LEN].copy_from_slice(&d.octets());
+                2 * IPV6_ADDR_LEN
             }
             _ => return Err(RssError::MixedFamilies),
         };
         let ports = fields == HashFields::AddressesAndPorts
             && (t.protocol == IPPROTO_TCP || t.protocol == IPPROTO_UDP);
         if ports {
-            bytes[len..len + 2].copy_from_slice(&t.src_port.to_be_bytes());
-            bytes[len + 2..len + 4].copy_from_slice(&t.dst_port.to_be_bytes());
-            len += 4;
+            bytes[len..len + PORT_LEN].copy_from_slice(&t.src_port.to_be_bytes());
+            bytes[len + PORT_LEN..len + 2 * PORT_LEN].copy_from_slice(&t.dst_port.to_be_bytes());
+            len += 2 * PORT_LEN;
         }
         // len <= 36 fits u8.
         Ok(RssInput {

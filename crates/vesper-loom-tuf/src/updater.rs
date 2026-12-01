@@ -17,6 +17,8 @@ use std::{
 /// Process-wide admission ceiling; no unbounded background-worker manager is created.
 pub const MAX_WORKERS: usize = 2;
 static ACTIVE: AtomicUsize = AtomicUsize::new(0);
+/// Blocking-pool thread ceiling of an owned worker's Tokio runtime.
+const WORKER_BLOCKING_THREADS: usize = 2;
 
 /// Previous state is deliberately absent: the worker loads it from its owned locked store.
 pub struct UpdateRequest {
@@ -266,7 +268,7 @@ fn run_owned(store: CheckpointStore, request: UpdateRequest) -> Result<VerifiedU
     let sink = Arc::new(DurableSink::new(store, request.limits.clone())?);
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
-        .max_blocking_threads(2)
+        .max_blocking_threads(WORKER_BLOCKING_THREADS)
         .build()
         .map_err(|error| TufError(format!("failed to start owned updater runtime: {error}")))?;
     let attempt = runtime.block_on(verify_target_attempt_with_sink(

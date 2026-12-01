@@ -1,7 +1,9 @@
 //! Shared-nothing shard set: RSS steering of 5-tuples to per-shard tables.
 
 use crate::error::ConfigError;
-use crate::rss::{FiveTuple, HashFields, IndirectionTable, RssError, RssInput, Toeplitz};
+use crate::rss::{
+    FiveTuple, HashFields, IndirectionTable, RSS_KEY_LEN, RssError, RssInput, Toeplitz,
+};
 use crate::table::{ConnTable, TableConfig};
 use core::fmt;
 use std::hash::BuildHasher;
@@ -61,7 +63,7 @@ impl<S: BuildHasher> ShardSet<S> {
     /// Builds `indirection.shards()` shards; `hasher(id)` supplies each
     /// shard's index hasher.
     pub fn new(
-        key: &[u8; 40],
+        key: &[u8; RSS_KEY_LEN],
         indirection: IndirectionTable,
         fields: HashFields,
         table: TableConfig,

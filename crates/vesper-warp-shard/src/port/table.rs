@@ -53,12 +53,30 @@ fn cid_of(k: CidKey, len: u8) -> ConnectionId {
     ConnectionId::from_words(&words, len)
 }
 
+/// Peer CID bytes in each of `CoreState::peer0` and `peer1` (a `u64`).
+const PEER_WORD_BYTES: usize = size_of::<u64>();
+
+/// Offset in the peer CID of the bytes held in `CoreState::peer1`.
+const PEER1_AT: usize = PEER_WORD_BYTES;
+
+/// Offset in the peer CID of the bytes held in `CoreState::peer2`.
+const PEER2_AT: usize = 2 * PEER_WORD_BYTES;
+
+/// Peer CID bytes in `CoreState::peer2` (a `u32`): the rest of the CID.
+const PEER2_BYTES: usize = size_of::<u32>();
+
+const _: () = assert!(PEER2_AT + PEER2_BYTES == MAX_CID_LEN);
+
 fn core_state(s: &ConnState) -> CoreState {
     let mut peer = [0u8; MAX_CID_LEN];
     peer[..s.peer_cid.len()].copy_from_slice(s.peer_cid.as_bytes());
-    let (p0, rest) = peer.split_first_chunk::<8>().expect("20 bytes");
-    let (p1, p2) = rest.split_first_chunk::<8>().expect("12 bytes");
-    let p2: [u8; 4] = *p2.first_chunk::<4>().expect("4 bytes");
+    let (p0, rest) = peer
+        .split_first_chunk::<PEER_WORD_BYTES>()
+        .expect("20 bytes");
+    let (p1, p2) = rest
+        .split_first_chunk::<PEER_WORD_BYTES>()
+        .expect("12 bytes");
+    let p2: [u8; PEER2_BYTES] = *p2.first_chunk::<PEER2_BYTES>().expect("4 bytes");
     CoreState {
         // `pn + 1` cannot overflow below 2^62; a larger pn is rejected by
         // Vesper (rx_p1 > 2^62), and `u64::MAX` saturates so it still is.
@@ -79,10 +97,10 @@ fn core_state(s: &ConnState) -> CoreState {
 
 fn conn_state(c: CoreState) -> ConnState {
     let mut peer = [0u8; MAX_CID_LEN];
-    peer[..8].copy_from_slice(&c.peer0.to_le_bytes());
-    peer[8..16].copy_from_slice(&c.peer1.to_le_bytes());
+    peer[..PEER1_AT].copy_from_slice(&c.peer0.to_le_bytes());
+    peer[PEER1_AT..PEER2_AT].copy_from_slice(&c.peer1.to_le_bytes());
     // Vesper stores peer2 as u32.
-    peer[16..20].copy_from_slice(&(c.peer2 as u32).to_le_bytes());
+    peer[PEER2_AT..MAX_CID_LEN].copy_from_slice(&(c.peer2 as u32).to_le_bytes());
     let len = (c.peer_len as usize).min(MAX_CID_LEN);
     ConnState {
         largest_rx_pn: c.rx_p1.checked_sub(1),
@@ -119,6 +137,13 @@ impl ConnTable<RandomState> {
 
 /// The core's "no slot" index.
 const NO_INDEX: u64 = u64::MAX;
+
+/// Handles per idle-scan call into the core (the stack buffer it fills).
+const IDLE_SCAN_CHUNK: usize = 64;
+
+/// Shift of the slot index in the core's packed `index << 32 | generation`
+/// idle-scan handles; the generation is the low `u32`.
+const PACKED_INDEX_SHIFT: u32 = u32::BITS;
 
 impl<S: BuildHasher> ConnTable<S> {
     /// Table with a caller-supplied index hasher.
@@ -374,7 +399,7 @@ impl<S: BuildHasher> ConnTable<S> {
         let vector = Self::vector(kernels);
         // The core writes packed handles into a stack buffer lent in place,
         // a chunk of `out` at a time.
-        let mut buf = [0u64; 64];
+        let mut buf = [0u64; IDLE_SCAN_CHUNK];
         let mut written = 0;
         let mut from = u64::from(start);
         loop {
@@ -383,7 +408,7 @@ impl<S: BuildHasher> ConnTable<S> {
             let n = n as usize;
             for (dst, &packed) in out[written..written + n].iter_mut().zip(&buf[..n]) {
                 // Indices and generations are below 2^32.
-                *dst = SlotHandle::from_raw((packed >> 32) as u32, packed as u32);
+                *dst = SlotHandle::from_raw((packed >> PACKED_INDEX_SHIFT) as u32, packed as u32);
             }
             written += n;
             if resume == NO_INDEX {

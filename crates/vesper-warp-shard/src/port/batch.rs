@@ -9,19 +9,36 @@ use crate::port::types::CoreBatchFault;
 use crate::simd::{IsaPath, Kernels};
 use std::hash::BuildHasher;
 
-fn encode(batch: &[ConnEventDesc], words: &mut [u64; MAX_BATCH * 4]) {
-    for (d, w) in batch.iter().zip(words.as_chunks_mut::<4>().0) {
+/// Words per lent descriptor: slot, generation, event kind, value.
+const DESC_WORDS: usize = 4;
+
+/// Words of the largest batch.
+const BATCH_WORDS: usize = MAX_BATCH * DESC_WORDS;
+
+/// The event-kind word of a descriptor (`EV_*` in `vesper/src/batch.ves`).
+#[repr(u64)]
+#[derive(Clone, Copy)]
+enum EventKind {
+    PacketReceived = 0,
+    PacketSent = 1,
+    BytesAcked = 2,
+    BytesLost = 3,
+    CwndUpdate = 4,
+}
+
+fn encode(batch: &[ConnEventDesc], words: &mut [u64; BATCH_WORDS]) {
+    for (d, w) in batch.iter().zip(words.as_chunks_mut::<DESC_WORDS>().0) {
         let (kind, value) = match d.event {
-            ConnEvent::PacketReceived { pn } => (0, pn),
-            ConnEvent::PacketSent { bytes } => (1, u64::from(bytes)),
-            ConnEvent::BytesAcked { bytes } => (2, u64::from(bytes)),
-            ConnEvent::BytesLost { bytes } => (3, u64::from(bytes)),
-            ConnEvent::CwndUpdate { cwnd_bytes } => (4, u64::from(cwnd_bytes)),
+            ConnEvent::PacketReceived { pn } => (EventKind::PacketReceived, pn),
+            ConnEvent::PacketSent { bytes } => (EventKind::PacketSent, u64::from(bytes)),
+            ConnEvent::BytesAcked { bytes } => (EventKind::BytesAcked, u64::from(bytes)),
+            ConnEvent::BytesLost { bytes } => (EventKind::BytesLost, u64::from(bytes)),
+            ConnEvent::CwndUpdate { cwnd_bytes } => (EventKind::CwndUpdate, u64::from(cwnd_bytes)),
         };
         w.copy_from_slice(&[
             u64::from(d.slot.index()),
             u64::from(d.slot.generation()),
-            kind,
+            kind as u64,
             value,
         ]);
     }
@@ -67,12 +84,12 @@ impl<S: BuildHasher> ConnTable<S> {
         if batch.len() > MAX_BATCH {
             return Err(BatchError::TooLong { len: batch.len() });
         }
-        let mut words = [0u64; MAX_BATCH * 4];
+        let mut words = [0u64; BATCH_WORDS];
         encode(batch, &mut words);
-        match self
-            .core
-            .apply_batch(&words[..batch.len() * 4], kernels.path() != IsaPath::Scalar)
-        {
+        match self.core.apply_batch(
+            &words[..batch.len() * DESC_WORDS],
+            kernels.path() != IsaPath::Scalar,
+        ) {
             None => Ok(()),
             Some(e) => Err(fault(e)),
         }

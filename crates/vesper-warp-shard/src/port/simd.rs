@@ -5,9 +5,17 @@
 use crate::port::binding as b;
 use crate::simd::{IsaPath, Kernels, LANES};
 
-const MAX: u64 = 0;
-const ADD: u64 = 1;
-const SUB: u64 = 2;
+/// The `op` word of `kernel_lanes_op` in `vesper/src/kernels.ves`.
+#[repr(u64)]
+#[derive(Clone, Copy)]
+enum LaneOp {
+    /// Unsigned lane maximum.
+    Max = 0,
+    /// Wrapping lane add.
+    Add = 1,
+    /// Wrapping lane subtract.
+    Sub = 2,
+}
 
 fn vector(k: Kernels) -> bool {
     k.path() != IsaPath::Scalar
@@ -32,17 +40,17 @@ impl Kernels {
 
     /// `acc[i] = max(acc[i], other[i])` (unsigned).
     pub fn max_u64(self, acc: &mut [u64; LANES], other: &[u64; LANES]) {
-        b::kernel_lanes_op(acc, other, MAX, vector(self));
+        b::kernel_lanes_op(acc, other, LaneOp::Max as u64, vector(self));
     }
 
     /// `acc[i] = acc[i].wrapping_add(other[i])`.
     pub fn add_u64(self, acc: &mut [u64; LANES], other: &[u64; LANES]) {
-        b::kernel_lanes_op(acc, other, ADD, vector(self));
+        b::kernel_lanes_op(acc, other, LaneOp::Add as u64, vector(self));
     }
 
     /// `acc[i] = acc[i].wrapping_sub(other[i])`.
     pub fn sub_u64(self, acc: &mut [u64; LANES], other: &[u64; LANES]) {
-        b::kernel_lanes_op(acc, other, SUB, vector(self));
+        b::kernel_lanes_op(acc, other, LaneOp::Sub as u64, vector(self));
     }
 }
 
