@@ -19,6 +19,17 @@ const DONE: i128 = -1;
 const OPTION_NONE: &str = "Option::None";
 const OPTION_SOME: &str = "Option::Some";
 pub(super) const INLINE_PREFIX: &str = "_generator_inline_";
+const FRAME_PREFIX: &str = "_generator_";
+
+pub(super) fn is_generated_adt(adt: &Adt) -> bool {
+    flow::is_hidden_state(adt)
+        || adt.variants.iter().any(|variant| {
+            variant
+                .fields
+                .iter()
+                .any(|field| field.name == GENERATOR_STATE_FIELD)
+        })
+}
 
 struct GeneratorBody {
     mode: Mode,
@@ -256,6 +267,8 @@ impl Parser<'_> {
             && (!matches!(self.nth(1), K::LParen | K::LBracket)
                 || self.tokens[self.index(1)].span.start != self.span().end)
             && (!self.bound_values.contains(YIELD)
+                || self.generator_suspensions.is_some()
+                    && matches!(self.nth(1), K::LParen | K::LBracket)
                 || matches!(
                     self.nth(1),
                     K::Lower
@@ -397,14 +410,6 @@ impl Parser<'_> {
             ));
             return constructor;
         }
-        if mode == Mode::Linear && !is_copy_scalar_or_tuple(&constructor.result) {
-            self.diagnostic(Diagnostic::new(
-                "E0002",
-                "this linear generator requires typed exhaustion lowering for its yielded item",
-                span,
-            ));
-            return constructor;
-        }
         for param in &constructor.params {
             if param.pass == Pass::Inout || is_view(&param.ty) || !param.projections.is_empty() {
                 self.diagnostic(Diagnostic::new(
@@ -414,9 +419,7 @@ impl Parser<'_> {
                 ));
                 return constructor;
             }
-            if param.ty == Type::Infer
-                || (mode == Mode::Linear && !is_copy_scalar_or_tuple(&param.ty))
-            {
+            if param.ty == Type::Infer {
                 self.diagnostic(Diagnostic::new(
                     "E0002",
                     "this generator parameter requires a known type and supported capture mode",
@@ -436,7 +439,10 @@ impl Parser<'_> {
                     .bytes()
                     .map(|byte| format!("{byte:02x}"))
                     .collect::<String>();
-                format!("_generator_method_frame_{identifier}_{}", constructor.name)
+                format!(
+                    "{FRAME_PREFIX}method_frame_{identifier}_{}",
+                    constructor.name
+                )
             }
             None => frame_name(&constructor.name),
         };
@@ -480,12 +486,18 @@ impl Parser<'_> {
                 &slots,
                 &span,
             );
-            Ok((0, slots, next))
+            Ok(flow::Lowered {
+                entry: 0,
+                slots,
+                next,
+                linear: None,
+            })
         } else {
             flow::lower(
                 flow::Header {
                     state_type: state_type.clone(),
                     params: &constructor.params,
+                    generics: &constructor.generics,
                     item_type,
                     effects,
                     mode,
@@ -495,16 +507,29 @@ impl Parser<'_> {
                 &self.function_results,
             )
         };
-        let (entry, slots, next) = match lowered {
+        let flow::Lowered {
+            entry,
+            slots,
+            next,
+            linear,
+        } = match lowered {
             Ok(lowered) => lowered,
             Err(diagnostic) => {
                 self.diagnostic(diagnostic);
                 return constructor;
             }
         };
-        let (mut adt, mut initial) =
-            state(&state_name, mode, &constructor.params, &slots, entry, &span);
+        let frame_params = if linear.is_some() {
+            &[][..]
+        } else {
+            &constructor.params
+        };
+        let (mut adt, mut initial) = state(&state_name, mode, frame_params, &slots, entry, &span);
         adt.generics = constructor.generics.clone();
+        if constructor.generics.is_empty() {
+            self.function_results
+                .insert(format!("{state_name}::{}", next.name), next.result.clone());
+        }
         let mut methods = vec![next];
         let mut conformances = Vec::new();
         if mode == Mode::Linear {
@@ -513,7 +538,17 @@ impl Parser<'_> {
                 methods[0].effects.clone(),
                 &span,
             ));
-            methods.push(exhaust_method(&adt, state_type.clone(), &span));
+            if let Some(linear) = linear {
+                adt.variants[0].fields[0].ty = linear.state;
+                let ExprKind::Struct { fields, .. } = &mut initial.kind else {
+                    unreachable!()
+                };
+                fields[0].1 = linear.initial;
+                methods.push(linear.exhaust);
+                self.extra_items.push(Item::Adt(linear.adt));
+            } else {
+                methods.push(exhaust_method(&adt, state_type.clone(), &span));
+            }
         } else {
             conformances =
                 stream_conformances(&state_type, &constructor.generics, &methods[0], &span);
@@ -537,6 +572,12 @@ impl Parser<'_> {
         }
         constructor.result = state_type.clone();
         constructor.body = Some(initial);
+        if constructor.generics.is_empty() && mode == Mode::Linear {
+            self.function_results.insert(
+                format!("{state_name}::{GENERATOR_EXHAUST_METHOD}"),
+                Type::unit(),
+            );
+        }
         self.extra_items.push(Item::Adt(adt));
         self.extra_items.push(Item::Impl {
             ty: state_type,
@@ -550,7 +591,7 @@ impl Parser<'_> {
 }
 
 fn frame_name(constructor: &str) -> String {
-    format!("_generator_frame_{constructor}")
+    format!("{FRAME_PREFIX}frame_{constructor}")
 }
 
 fn is_view(ty: &Type) -> bool {
@@ -787,14 +828,18 @@ fn payload_constructor(constructor: &str, types: Vec<Type>, value: Expr, span: &
 }
 
 fn step_source(place: Expr, span: &Span) -> Expr {
+    receiver_call(place, Pass::Inout, "next", span)
+}
+
+fn receiver_call(place: Expr, pass: Pass, method: &str, span: &Span) -> Expr {
     let receiver = expr(
-        ExprKind::Unary(Pass::Inout.receiver_marker().into(), Box::new(place)),
+        ExprKind::Unary(pass.receiver_marker().into(), Box::new(place)),
         span,
     );
     expr(
         ExprKind::Call {
             callee: Box::new(expr(
-                ExprKind::Field(Box::new(receiver), "next".into()),
+                ExprKind::Field(Box::new(receiver), method.into()),
                 span,
             )),
             types: vec![],

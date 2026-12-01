@@ -254,6 +254,61 @@ fn main() -> u64 {
 }
 
 #[test]
+fn generator_suspends_in_borrowed_and_owned_stream_loops() {
+    let source = r#"
+gen fn child() -> u64 { yield 20; yield 22; }
+gen fn parent() {
+    let mut source = child();
+    for value in inout source {
+        yield value;
+        break;
+    }
+    yield from inout source;
+}
+gen fn owned() {
+    for value in child() {
+        yield value;
+    }
+}
+fn main() -> u64 {
+    let mut total: u64 = 0;
+    for value in parent() {
+        total = wrapping_add(total, value);
+    }
+    for value in owned() {
+        total = wrapping_add(total, value);
+    }
+    total
+}
+"#;
+    assert_eq!(differential("generator_stream_loop", source), 84);
+}
+
+#[test]
+fn generator_suspends_in_range_loops_and_stops_at_the_integer_limit() {
+    let source = r#"
+gen fn items() -> u64 {
+    for value in 254u8..=255u8 {
+        if value == 254 { continue; }
+        yield widen_u64(value);
+    }
+    for value in 0u64..3 {
+        if value == 2 { break; }
+        yield value;
+    }
+}
+fn main() -> u64 {
+    let mut total: u64 = 0;
+    for value in items() {
+        total = wrapping_add(total, value);
+    }
+    total
+}
+"#;
+    assert_eq!(differential("generator_range", source), 256);
+}
+
+#[test]
 fn generator_resumes_through_branches_and_loops() {
     let source = r#"
 gen fn items(limit: i64) -> i64 {
@@ -351,6 +406,59 @@ fn generator_rejects_a_borrowed_affine_capture() {
         "{:#?}",
         checked.diagnostics
     );
+}
+
+#[test]
+fn linear_generator_rejects_aborting_with_a_live_capture() {
+    let source = r#"
+linear struct Ticket {}
+fn finish(sink ticket: Ticket) {
+    let Ticket {} = ticket;
+}
+linear gen fn items(sink ticket: Ticket, abort: bool) -> u64 eff [Fail[RuntimeError]] {
+    yield 1;
+    if abort { Fail::raise(RuntimeError::DivisionByZero); }
+    finish(sink ticket);
+}
+"#;
+    let checked = checked(source);
+    assert!(
+        checked.diagnostics.iter().any(|d| d.code == "E0402"
+            && source
+                .get(d.span.clone())
+                .is_some_and(|text| text.contains("Fail::raise"))),
+        "{:#?}",
+        checked.diagnostics
+    );
+}
+
+#[test]
+fn linear_generator_discharges_linear_captures_and_locals() {
+    let source = r#"
+linear struct Ticket { value: u64 }
+fn finish(sink ticket: Ticket) -> u64 {
+    let Ticket { value } = ticket;
+    value
+}
+linear gen fn items(sink ticket: Ticket) -> u64 {
+    let local: Ticket = Ticket { value: 2 };
+    yield 20;
+    yield finish(sink ticket);
+    yield finish(sink local);
+}
+fn main() -> u64 {
+    let mut total: u64 = 0;
+    let ticket = Ticket { value: 20 };
+    for value in items(sink ticket) {
+        total = wrapping_add(total, value);
+    }
+    let mut another = items(sink Ticket { value: 50 });
+    for _ in inout another { break; }
+    (sink another).drain();
+    total
+}
+"#;
+    assert_eq!(differential("generator_linear_captures", source), 42);
 }
 
 #[test]

@@ -1429,11 +1429,24 @@ impl<'a> Parser<'a> {
         let first = items.len();
         self.builder.start_node(ITEM);
         if let Some(item) = self.item() {
-            if let Item::Function(function) = &item
-                && function.generics.is_empty()
-            {
-                self.function_results
-                    .insert(function.name.clone(), function.result.clone());
+            match &item {
+                Item::Function(function) if function.generics.is_empty() => {
+                    self.function_results
+                        .insert(function.name.clone(), function.result.clone());
+                }
+                Item::Impl {
+                    ty,
+                    generics,
+                    methods,
+                } if generics.is_empty() => {
+                    for method in methods.iter().filter(|method| method.generics.is_empty()) {
+                        self.function_results.insert(
+                            format!("{}::{}", ty.name(), method.name),
+                            method.result.clone(),
+                        );
+                    }
+                }
+                _ => {}
             }
             items.push(item);
         }
@@ -1494,14 +1507,7 @@ impl<'a> Parser<'a> {
         if public {
             for (index, item) in std::iter::once(&item).chain(&self.extra_items).enumerate() {
                 match item {
-                    Item::Adt(a)
-                        if !a.variants.iter().any(|variant| {
-                            variant
-                                .fields
-                                .iter()
-                                .any(|field| field.name == GENERATOR_STATE_FIELD)
-                        }) =>
-                    {
+                    Item::Adt(a) if !generators::is_generated_adt(a) => {
                         self.public_items.push(a.name.clone());
                     }
                     Item::Function(f)

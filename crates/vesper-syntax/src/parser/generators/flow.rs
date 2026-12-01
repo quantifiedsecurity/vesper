@@ -2,6 +2,9 @@
 use super::*;
 use std::collections::VecDeque;
 
+mod linear;
+pub(super) use linear::is_hidden_state;
+
 type BlockId = usize;
 
 enum Exit {
@@ -54,36 +57,70 @@ struct LoopTargets {
     finish: BlockId,
 }
 
-#[derive(Default)]
-struct Graph {
+struct RangeState {
+    cursor: String,
+    upper: String,
+    ty: Type,
+}
+
+struct Graph<'a> {
     blocks: Vec<Block>,
+    ranges: &'a BTreeMap<usize, RangeState>,
+    generated_at: &'a Span,
 }
 
 pub(super) struct Header<'a> {
     pub(super) state_type: Type,
     pub(super) params: &'a [Param],
+    pub(super) generics: &'a [Generic],
     pub(super) item_type: Type,
     pub(super) effects: Effects,
     pub(super) mode: Mode,
     pub(super) span: &'a Span,
 }
 
+pub(super) struct Lowered {
+    pub(super) entry: i128,
+    pub(super) slots: Vec<Slot>,
+    pub(super) next: Function,
+    pub(super) linear: Option<linear::Frame>,
+}
+
 pub(super) fn lower(
     header: Header<'_>,
     mut body: Expr,
     function_results: &BTreeMap<String, Type>,
-) -> Result<(i128, Vec<Slot>, Function), Diagnostic> {
+) -> Result<Lowered, Diagnostic> {
     let Header {
         state_type,
         params,
+        generics,
         item_type,
         effects,
         mode,
         span,
     } = header;
-    let mut bindings = Bindings::new(params, function_results);
+    let mut bindings = Bindings::new(params, function_results, span);
+    if mode == Mode::Linear {
+        for p in params {
+            bindings
+                .locals
+                .entry(p.name.clone())
+                .or_insert_with(|| Local {
+                    span: p.span.clone(),
+                    ty: p.ty.clone(),
+                    mutable: false,
+                    simple: true,
+                    slot: None,
+                });
+        }
+    }
     bindings.rename(&mut body, &BTreeMap::new());
-    let mut graph = Graph::default();
+    let mut graph = Graph {
+        blocks: vec![],
+        ranges: &bindings.ranges,
+        generated_at: span,
+    };
     let done = graph.push(vec![], Exit::Done);
     let entry = graph.expression(body, done, None)?;
     graph.merge_jumps(entry);
@@ -98,10 +135,7 @@ pub(super) fn lower(
             if local.slot.is_some() {
                 continue;
             }
-            if local.ty == Type::Infer
-                || is_view(&local.ty)
-                || (mode == Mode::Linear && !is_copy_scalar_or_tuple(&local.ty))
-            {
+            if local.ty == Type::Infer || is_view(&local.ty) {
                 return Err(Diagnostic::new(
                     if is_view(&local.ty) { "E0320" } else { "E0002" },
                     "a local crossing a generator control-flow edge needs a known, owned type with a supported usage mode",
@@ -127,11 +161,34 @@ pub(super) fn lower(
                 .collect()
         })
         .collect::<Vec<Vec<_>>>();
+    if mode == Mode::Linear {
+        let linear = linear::Frame::new(
+            state_type.clone(),
+            generics,
+            &slots,
+            &live,
+            entry,
+            &effects,
+            span,
+        );
+        let next = linear.next_method(graph, &slots, &live, item_type, effects, span);
+        return Ok(Lowered {
+            entry: 0,
+            slots: vec![],
+            next,
+            linear: Some(linear),
+        });
+    }
     let next = graph.next_method(state_type, params, item_type, effects, &slots, &live, span);
-    Ok((entry as i128, slots, next))
+    Ok(Lowered {
+        entry: entry as i128,
+        slots,
+        next,
+        linear: None,
+    })
 }
 
-impl Graph {
+impl Graph<'_> {
     fn push(&mut self, statements: Vec<Statement>, exit: Exit) -> BlockId {
         let id = self.blocks.len();
         self.blocks.push(Block { statements, exit });
@@ -222,6 +279,19 @@ impl Graph {
                 self.blocks[repeat].exit = Exit::Jump(start);
                 repeat
             }
+            ExprKind::For { pat, iter, body } if self.ranges.contains_key(&span.start) => {
+                let ExprKind::Range {
+                    start,
+                    end,
+                    inclusive,
+                } = iter.kind
+                else {
+                    unreachable!()
+                };
+                validate_ordinary(&start, targets)?;
+                validate_ordinary(&end, targets)?;
+                self.range(pat, (*start, *end), inclusive, *body, next, &span)?
+            }
             ExprKind::Break(None) if targets.is_some() => targets.unwrap().finish,
             ExprKind::Continue if targets.is_some() => targets.unwrap().repeat,
             kind => {
@@ -230,6 +300,81 @@ impl Graph {
                 self.push(vec![Statement::Expr(value)], Exit::Jump(next))
             }
         })
+    }
+
+    fn range(
+        &mut self,
+        pat: Pattern,
+        (start, end): (Expr, Expr),
+        inclusive: bool,
+        body: Expr,
+        finish: BlockId,
+        origin: &Span,
+    ) -> Result<BlockId, Diagnostic> {
+        let range = &self.ranges[&origin.start];
+        if vesper_core::numeric::IntegerKind::from_type(&range.ty).is_none() {
+            return Err(Diagnostic::new(
+                "E0200",
+                "a suspending range loop needs known integer bounds",
+                origin.clone(),
+            ));
+        }
+        let span = self.generated_at;
+        let compare = |op: &str| {
+            expr(
+                ExprKind::Binary(
+                    op.into(),
+                    Box::new(name(&range.cursor, span)),
+                    Box::new(name(&range.upper, span)),
+                ),
+                span,
+            )
+        };
+        let header = self.push(vec![], Exit::Done);
+        // A closed range exits before incrementing its last value, even
+        // when that value is the maximum of the index type.
+        let successor = expr(
+            ExprKind::Binary(
+                "+%".into(),
+                Box::new(name(&range.cursor, span)),
+                Box::new(integer(1, span)),
+            ),
+            span,
+        );
+        let increment = expr(
+            ExprKind::Assign(
+                "=".into(),
+                Box::new(name(&range.cursor, span)),
+                Box::new(successor),
+            ),
+            span,
+        );
+        let advance = self.push(vec![Statement::Expr(increment)], Exit::Jump(header));
+        let repeat = if inclusive {
+            self.push(vec![], Exit::Branch(compare("=="), finish, advance))
+        } else {
+            advance
+        };
+        let body = self.expression(body, repeat, Some(LoopTargets { repeat, finish }))?;
+        let enter = self.push(
+            vec![Statement::Let {
+                pat,
+                ty: range.ty.clone(),
+                value: name(&range.cursor, span),
+                mutable: false,
+            }],
+            Exit::Jump(body),
+        );
+        self.blocks[header].exit =
+            Exit::Branch(compare(if inclusive { "<=" } else { "<" }), enter, finish);
+        let mut initialize = bind(&range.cursor, range.ty.clone(), start, span);
+        if let Statement::Let { mutable, .. } = &mut initialize {
+            *mutable = true;
+        }
+        Ok(self.push(
+            vec![initialize, bind(&range.upper, range.ty.clone(), end, span)],
+            Exit::Jump(header),
+        ))
     }
 
     fn flush(&mut self, pending: &mut Vec<Statement>, next: BlockId) -> BlockId {
@@ -341,6 +486,7 @@ impl Graph {
             live,
             item_type: &item_type,
             span,
+            linear: None,
         };
         let mut arms = Vec::with_capacity(self.blocks.len() + 1);
         for (pc, block) in self.blocks.into_iter().enumerate() {
@@ -409,6 +555,7 @@ struct Dispatch<'a> {
     live: &'a [Vec<usize>],
     item_type: &'a Type,
     span: &'a Span,
+    linear: Option<&'a linear::Frame>,
 }
 
 impl Dispatch<'_> {
@@ -459,8 +606,15 @@ impl Dispatch<'_> {
     }
 
     fn suspend(&self, mut statements: Vec<Statement>, target: BlockId) -> Expr {
-        statements.extend(self.save(target));
-        statements.push(set_state(target as i128, self.span));
+        if let Some(frame) = self.linear {
+            let saved = frame.state_at(target, self.slots, &self.live[target], self.span);
+            statements.push(Statement::Expr(
+                frame.discharge(frame.exchange(saved, self.span), self.span),
+            ));
+        } else {
+            statements.extend(self.save(target));
+            statements.push(set_state(target as i128, self.span));
+        }
         let item = some(name(ITEM, self.span), self.item_type.clone(), self.span);
         self.block(statements, self.finish(item))
     }
@@ -472,12 +626,22 @@ impl Dispatch<'_> {
     }
 
     fn jump(&self, target: BlockId) -> Expr {
-        let mut statements = self.save(target).collect::<Vec<_>>();
+        let (mut statements, destination) = if let Some(frame) = self.linear {
+            (
+                vec![],
+                frame.state_at(target, self.slots, &self.live[target], self.span),
+            )
+        } else {
+            (
+                self.save(target).collect::<Vec<_>>(),
+                integer(target as i128, self.span),
+            )
+        };
         statements.push(Statement::Expr(expr(
             ExprKind::Assign(
                 "=".into(),
                 Box::new(name(PC, self.span)),
-                Box::new(integer(target as i128, self.span)),
+                Box::new(destination),
             ),
             self.span,
         )));
@@ -587,6 +751,8 @@ struct Bindings<'a> {
     locals: BTreeMap<String, Local>,
     params: BTreeMap<String, Type>,
     function_results: &'a BTreeMap<String, Type>,
+    ranges: BTreeMap<usize, RangeState>,
+    generated_at: &'a Span,
 }
 
 pub(super) fn infer_item_type(
@@ -594,7 +760,8 @@ pub(super) fn infer_item_type(
     params: &[Param],
     function_results: &BTreeMap<String, Type>,
 ) -> Result<Type, Diagnostic> {
-    let mut bindings = Bindings::new(params, function_results);
+    let span = body.span.clone();
+    let mut bindings = Bindings::new(params, function_results, &span);
     bindings.rename(&mut body, &BTreeMap::new());
     let mut item_type = None;
     let mut integer = false;
@@ -612,7 +779,14 @@ pub(super) fn infer_item_type(
                 return;
             }
             YIELD_MARKER => bindings.simple_type(operand),
-            BORROW_DELEGATE_MARKER => Type::Infer,
+            BORROW_DELEGATE_MARKER => {
+                match bindings.simple_type(&step_source((**operand).clone(), &value.span)) {
+                    Type::Named(name, mut args) if name == "Option" && args.len() == 1 => {
+                        args.remove(0)
+                    }
+                    _ => Type::Infer,
+                }
+            }
             _ => return,
         };
         if ty == Type::Infer || item_type.as_ref().is_some_and(|prior| *prior != ty) {
@@ -638,7 +812,11 @@ pub(super) fn infer_item_type(
 }
 
 impl<'a> Bindings<'a> {
-    fn new(params: &[Param], function_results: &'a BTreeMap<String, Type>) -> Self {
+    fn new(
+        params: &[Param],
+        function_results: &'a BTreeMap<String, Type>,
+        generated_at: &'a Span,
+    ) -> Self {
         Self {
             locals: params
                 .iter()
@@ -661,6 +839,8 @@ impl<'a> Bindings<'a> {
                 .map(|p| (p.name.clone(), p.ty.clone()))
                 .collect(),
             function_results,
+            ranges: BTreeMap::new(),
+            generated_at,
         }
     }
     fn rename(&mut self, value: &mut Expr, names: &Names) {
@@ -718,6 +898,78 @@ impl<'a> Bindings<'a> {
                 }
             }
             ExprKind::Loop(body) => self.rename(body, names),
+            ExprKind::For { pat, iter, body }
+                if contains_yield(body) && matches!(iter.kind, ExprKind::Range { .. }) =>
+            {
+                walk_names(iter, &mut visit, &mut |_| true, names);
+                let ExprKind::Range { start, end, .. } = &iter.kind else {
+                    unreachable!()
+                };
+                let ty = if matches!(start.kind, ExprKind::Literal(Literal::Int(_))) {
+                    self.simple_type(end)
+                } else {
+                    self.simple_type(start)
+                };
+                let cursor = self.local(&ty, true, &iter.span);
+                let upper = self.local(&ty, false, &iter.span);
+                self.ranges.insert(
+                    value.span.start,
+                    RangeState {
+                        cursor,
+                        upper,
+                        ty: ty.clone(),
+                    },
+                );
+                let mut names = names.clone();
+                self.rename_pattern(pat, &mut names, &ty, false);
+                self.rename(body, &names);
+            }
+            ExprKind::For { pat, iter, body } if contains_yield(body) => {
+                walk_names(iter, &mut visit, &mut |_| true, names);
+                let span = self.generated_at;
+                let mut ty = self.simple_type(iter);
+                let mut produced = self.method_result(&ty, "next");
+                if produced == Type::Infer {
+                    let stream = self.method_result(&ty, "into_stream");
+                    if stream != Type::Infer {
+                        let source =
+                            std::mem::replace(iter, Box::new(expr(ExprKind::Tuple(vec![]), span)));
+                        *iter = Box::new(receiver_call(*source, Pass::Sink, "into_stream", span));
+                        ty = stream;
+                        produced = self.method_result(&ty, "next");
+                    }
+                }
+                let Type::Named(option, args) = produced else {
+                    return;
+                };
+                let [item] = args.as_slice() else { return };
+                if option != "Option" {
+                    return;
+                }
+                let mut names = names.clone();
+                self.rename_pattern(pat, &mut names, item, false);
+                self.rename(body, &names);
+                let source = self.local(&ty, true, span);
+                let iter = std::mem::replace(iter, Box::new(expr(ExprKind::Tuple(vec![]), span)));
+                let mut initialize = bind(&source, ty.clone(), *iter, span);
+                if let Statement::Let { mutable, .. } = &mut initialize {
+                    *mutable = true;
+                }
+                let (some, absent) = super::super::option_pattern_pair(pat.clone(), span);
+                let body = std::mem::replace(body, Box::new(expr(ExprKind::Tuple(vec![]), span)));
+                let finish = self.owned_loop_finish(&ty, &source, span);
+                let dispatch = expr(
+                    ExprKind::Match {
+                        value: Box::new(step_source(name(&source, span), span)),
+                        arms: vec![(some, *body), (absent, finish)],
+                    },
+                    span,
+                );
+                value.kind = ExprKind::Block {
+                    statements: vec![initialize],
+                    tail: Some(Box::new(expr(ExprKind::Loop(Box::new(dispatch)), span))),
+                };
+            }
             ExprKind::Unary(op, operand) if op == DELEGATE_MARKER => {
                 walk_names(operand, &mut visit, &mut |_| true, names);
                 let ty = self.simple_type(operand);
@@ -779,7 +1031,19 @@ impl<'a> Bindings<'a> {
                 }
             }
             PatternKind::Constructor { name, fields, .. } => {
-                let child_ty = if name == OR_PATTERN { ty } else { &Type::Infer };
+                let child_ty = match (name.as_str(), ty) {
+                    (OR_PATTERN, _) => ty,
+                    ("Option::Some" | "Some", Type::Named(name, args)) if name == "Option" => {
+                        args.first().unwrap_or(&Type::Infer)
+                    }
+                    ("Result::Ok" | "Ok", Type::Named(name, args)) if name == "Result" => {
+                        args.first().unwrap_or(&Type::Infer)
+                    }
+                    ("Result::Err" | "Err", Type::Named(name, args)) if name == "Result" => {
+                        args.get(1).unwrap_or(&Type::Infer)
+                    }
+                    _ => &Type::Infer,
+                };
                 for (_, child) in fields {
                     self.rename_pattern_bindings(child, names, bound, child_ty, mutable);
                 }
@@ -801,6 +1065,33 @@ impl<'a> Bindings<'a> {
             },
         );
         fresh
+    }
+
+    fn method_result(&self, receiver: &Type, method: &str) -> Type {
+        self.function_results
+            .get(&format!("{}::{method}", receiver.name()))
+            .cloned()
+            .unwrap_or(Type::Infer)
+    }
+
+    fn owned_loop_finish(&self, ty: &Type, source: &str, span: &Span) -> Expr {
+        let finish = expr(ExprKind::Break(None), span);
+        if self.method_result(ty, GENERATOR_EXHAUST_METHOD) == Type::Infer {
+            return finish;
+        }
+        let close = receiver_call(
+            name(source, span),
+            Pass::Sink,
+            GENERATOR_EXHAUST_METHOD,
+            span,
+        );
+        expr(
+            ExprKind::Block {
+                statements: vec![Statement::Expr(close)],
+                tail: Some(Box::new(finish)),
+            },
+            span,
+        )
     }
 
     fn simple_type(&self, value: &Expr) -> Type {
@@ -829,8 +1120,10 @@ pub(super) fn estimate_type(
         ExprKind::Literal(Literal::Bool(_)) => Type::named("bool"),
         ExprKind::Literal(Literal::Float(_)) => Type::named("f64"),
         ExprKind::Struct { name, .. } => Type::named(name),
-        ExprKind::Unary(op, _) => {
-            if let Some((_, kind)) = vesper_core::numeric::conversion(op) {
+        ExprKind::Unary(op, operand) => {
+            if Pass::from_receiver_marker(op).is_some() {
+                estimate_type(operand, binding_type, function_results)
+            } else if let Some((_, kind)) = vesper_core::numeric::conversion(op) {
                 Type::named(kind.name())
             } else if let Some((_, kind)) = vesper_core::numeric::float::float_conversion(op) {
                 Type::named(kind.name())
@@ -838,14 +1131,20 @@ pub(super) fn estimate_type(
                 Type::Infer
             }
         }
-        ExprKind::Call { callee, .. } => {
-            if let ExprKind::Name(function) = &callee.kind
-                && let Some(ty) = function_results.get(function)
-            {
-                return ty.clone();
+        ExprKind::Call { callee, .. } => match &callee.kind {
+            ExprKind::Name(function) => function_results
+                .get(function)
+                .cloned()
+                .unwrap_or(Type::Infer),
+            ExprKind::Field(receiver, method) => {
+                let ty = estimate_type(receiver, binding_type, function_results);
+                function_results
+                    .get(&format!("{}::{method}", ty.name()))
+                    .cloned()
+                    .unwrap_or(Type::Infer)
             }
-            Type::Infer
-        }
+            _ => Type::Infer,
+        },
         ExprKind::Tuple(values) => Type::Tuple(
             values
                 .iter()
