@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 #[path = "../../port/codegen_drops.rs"]
 mod codegen_drops_binding;
 
-use super::{Registry, Swap, env_off, lend_codegen_op, on, open};
+use super::{Registry, Swap, lend_codegen_op, on, pass};
 
 /// `drops` requests (`DROP_BOX`) the Vesper module emitted, and declined.
 static DROPS_CALLS: AtomicU64 = AtomicU64::new(0);
@@ -25,10 +25,10 @@ fn vesper_drops(lent: &mut vesper::codegen_swap::Lent<'_, '_>) -> Result<bool, S
 }
 
 /// The flip-gate rows of this file's swaps (`swaps::on`).
-pub(super) const SWAPS: &[Swap] = &[open("drops", "0 diffs; no flip-gate configuration")];
+pub(super) const SWAPS: &[Swap] = &[pass("drops", "codegen-drops", "#5270")];
 
 pub(super) fn register(r: &mut Registry) {
-    if on("drops") && !env_off("VESPER_HYBRID_DROPS") {
+    if on("drops") {
         r.codegen.drops = Some(vesper_drops);
     }
 }
