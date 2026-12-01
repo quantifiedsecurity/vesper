@@ -758,3 +758,64 @@ fn btf_header_abba() {
         ratios[EPOCHS - 1]
     );
 }
+
+#[test]
+fn elf_map_fields_matches_reference() {
+    use vesper_ebpf::elf::{map_fields, map_fields_reference};
+    use vesper_ebpf::program::{MapDef, MapKind};
+    for kind in [MapKind::Hash, MapKind::Array, MapKind::RingBuf] {
+        for flags in [0u32, 1, 0x10] {
+            let m = MapDef {
+                name: "m".into(),
+                kind,
+                key_size: 4,
+                value_size: 8,
+                max_entries: 1024,
+                flags,
+            };
+            assert_eq!(map_fields(&m), map_fields_reference(&m));
+        }
+    }
+}
+
+#[test]
+#[ignore = "ABBA benchmark"]
+fn elf_map_fields_abba() {
+    use vesper_ebpf::elf::{map_fields, map_fields_reference};
+    use vesper_ebpf::program::{MapDef, MapKind};
+    const ITERS: usize = 2000;
+    const EPOCHS: usize = 15;
+    let m = MapDef {
+        name: "m".into(),
+        kind: MapKind::Hash,
+        key_size: 4,
+        value_size: 8,
+        max_entries: 1024,
+        flags: 1,
+    };
+    let time = |f: &dyn Fn()| {
+        let t = std::time::Instant::now();
+        for _ in 0..ITERS {
+            f();
+        }
+        t.elapsed().as_secs_f64()
+    };
+    let port = || {
+        std::hint::black_box(map_fields(std::hint::black_box(&m)));
+    };
+    let rust = || {
+        std::hint::black_box(map_fields_reference(std::hint::black_box(&m)));
+    };
+    let mut ratios = Vec::new();
+    for _ in 0..EPOCHS {
+        let (a1, b1, b2, a2) = (time(&port), time(&rust), time(&rust), time(&port));
+        ratios.push((a1 + a2) / (b1 + b2));
+    }
+    ratios.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    println!(
+        "elf::map_fields port/rust median {:.3}x [{:.3}, {:.3}]",
+        ratios[EPOCHS / 2],
+        ratios[0],
+        ratios[EPOCHS - 1]
+    );
+}
