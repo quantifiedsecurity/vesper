@@ -1212,3 +1212,74 @@ fn btf_int_array_var_abba() {
         ratios[EPOCHS - 1]
     );
 }
+
+#[test]
+fn core_access_string_matches_reference() {
+    use vesper_ebpf::core::{CoreKind, CoreSpec, LocalType};
+    let root = LocalType::int("u32", 4, false);
+    for path in [
+        &[][..],
+        &["a"],
+        &["a", "b", "c"],
+        &["a", "b", "c", "d", "e"],
+    ] {
+        let mut s = root.clone();
+        for &name in path.iter().rev() {
+            s = LocalType::structure("S", 32, vec![(name, s, 0)]);
+        }
+        let spec = if path.is_empty() {
+            CoreSpec::of_type(CoreKind::TypeExists, s).unwrap()
+        } else {
+            CoreSpec::field(CoreKind::FieldByteOffset, s, path).unwrap()
+        };
+        assert_eq!(spec.access_string(), spec.access_string_reference());
+    }
+    let members: Vec<(&str, LocalType, u32)> = [
+        "f0", "f1", "f2", "f3", "f4", "f5", "f6", "f7", "f8", "f9", "f10", "f11", "f12",
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(i, n)| (n, root.clone(), i as u32 * 32))
+    .collect();
+    let big = LocalType::structure("Big", 512, members);
+    let spec = CoreSpec::field(CoreKind::FieldByteOffset, big, &["f12"]).unwrap();
+    assert_eq!(spec.access_string(), "0:12");
+    assert_eq!(spec.access_string(), spec.access_string_reference());
+}
+
+#[test]
+#[ignore = "ABBA benchmark"]
+fn core_access_string_abba() {
+    use vesper_ebpf::core::{CoreKind, CoreSpec, LocalType};
+    const ITERS: usize = 5000;
+    const EPOCHS: usize = 15;
+    let t0 = LocalType::int("u32", 4, false);
+    let t1 = LocalType::structure("A", 8, vec![("x", t0.clone(), 0), ("y", t0, 32)]);
+    let t2 = LocalType::structure("B", 16, vec![("a", t1.clone(), 0), ("b", t1, 64)]);
+    let spec = CoreSpec::field(CoreKind::FieldByteOffset, t2, &["b", "y"]).unwrap();
+    let time = |f: &dyn Fn()| {
+        let t = std::time::Instant::now();
+        for _ in 0..ITERS {
+            f();
+        }
+        t.elapsed().as_secs_f64()
+    };
+    let port = || {
+        std::hint::black_box(std::hint::black_box(&spec).access_string());
+    };
+    let rust = || {
+        std::hint::black_box(std::hint::black_box(&spec).access_string_reference());
+    };
+    let mut ratios = Vec::new();
+    for _ in 0..EPOCHS {
+        let (a1, b1, b2, a2) = (time(&port), time(&rust), time(&rust), time(&port));
+        ratios.push((a1 + a2) / (b1 + b2));
+    }
+    ratios.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    println!(
+        "core::access_string port/rust median {:.3}x [{:.3}, {:.3}]",
+        ratios[EPOCHS / 2],
+        ratios[0],
+        ratios[EPOCHS - 1]
+    );
+}

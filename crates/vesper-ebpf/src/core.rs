@@ -447,6 +447,20 @@ impl CoreSpec {
 
     /// The libbpf access string ("0:1:2").
     pub fn access_string(&self) -> String {
+        #[cfg(vesper_port)]
+        {
+            let words: Vec<u64> = self.access.iter().map(|&x| u64::from(x)).collect();
+            let bytes = crate::port_binding::core_access_string(&words);
+            String::from_utf8(bytes).unwrap_or_default()
+        }
+        #[cfg(not(vesper_port))]
+        {
+            self.access_string_reference()
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn access_string_reference(&self) -> String {
         self.access
             .iter()
             .map(u32::to_string)

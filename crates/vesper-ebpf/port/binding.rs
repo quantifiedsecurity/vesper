@@ -1167,6 +1167,7 @@ unsafe extern "C" {
     fn vesper_ebpf_btf_subprog_starts(slots: *mut u64) -> i64;
     fn vesper_ebpf_btf_type_header(name: i64, kind: i64, vlen: i64, kflag: i64, size_or_type: i64, dst: *mut u64) -> i64;
     fn vesper_ebpf_callgraph_check_stack(ids: *mut u64, frames: *mut u64, calls: *mut u64, indirect: *mut u64, root: i64, limit: i64, max_frames: i64) -> i64;
+    fn vesper_ebpf_core_access_string(access: *mut u64) -> i64;
     fn vesper_ebpf_core_candidates(lt: *mut u64, tab: *mut u64, idx: *mut u64, ids: *mut u64, from: i64) -> i64;
     fn vesper_ebpf_core_combine(kind: i64, values: *mut u64) -> i64;
     fn vesper_ebpf_core_essential_name_len(n: *mut u64) -> i64;
@@ -1427,6 +1428,15 @@ pub fn callgraph_check_stack(ids: &[u64], frames: &[u32], calls: &[u64], indirec
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_slice(ids, |view_ids| vesper_port_abi::with_slice(frames, |view_frames| vesper_port_abi::with_slice(calls, |view_calls| vesper_port_abi::with_slice(indirect, |view_indirect| unsafe { vesper_ebpf_callgraph_check_stack(view_ids, view_frames, view_calls, view_indirect, root as i64, limit as i64, max_frames as i64) }))));
     unsafe { vesper_port_abi::seq_take::<u64>(RUNTIME, raw as u64) }
+}
+
+/// Calls `core_access_string` of the Vesper library `ebpf` (`vesper_ebpf_core_access_string`).
+pub fn core_access_string(access: &[u64]) -> Vec<u8> {
+    // SAFETY: `vesper_ebpf_core_access_string` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(access, |view_access| unsafe { vesper_ebpf_core_access_string(view_access) });
+    unsafe { vesper_port_abi::seq_take::<u8>(RUNTIME, raw as u64) }
 }
 
 /// Calls `core_candidates` of the Vesper library `ebpf` (`vesper_ebpf_core_candidates`).
