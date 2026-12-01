@@ -348,6 +348,39 @@ fn main() -> u64 {
 }
 
 #[test]
+fn generator_resumes_inside_value_producing_bindings() {
+    let source = r#"
+gen fn items(enabled: bool) -> i64 {
+    let base: i64 = if enabled {
+        let number: i64 = 5;
+        let _: () = yield number;
+        wrapping_add(number, 10)
+    } else {
+        15
+    };
+    let selected: Option[i64] = Option::Some(7);
+    let total: i64 = match selected {
+        Option::Some(amount) => {
+            yield amount;
+            wrapping_add(base, amount)
+        },
+        Option::None => base,
+    };
+    yield wrapping_add(total, 8);
+}
+
+fn main() -> i64 {
+    let mut total: i64 = 0;
+    for item in items(true) {
+        total = wrapping_add(total, item);
+    }
+    total
+}
+"#;
+    assert_eq!(differential("generator_binding", source), 42);
+}
+
+#[test]
 fn generator_moves_affine_captures_and_locals_through_slots() {
     let source = r#"
 gen fn lengths(sink input: ChunkSeq[u64]) -> u64 {
@@ -735,8 +768,8 @@ fn main() -> u64 {
     a.push_str("ab");
     let mut b = String::new();
     b.push_str("cde");
-    q.push(a);
-    q.push(b);
+    q.push(sink a);
+    q.push(sink b);
     let mut n: u64 = 0;
     for s in q {
         n = wrapping_add(n, count(s));

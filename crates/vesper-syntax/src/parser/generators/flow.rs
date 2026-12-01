@@ -51,6 +51,12 @@ struct Block {
     exit: Exit,
 }
 
+struct Destination {
+    pattern: Pattern,
+    ty: Type,
+    mutable: bool,
+}
+
 #[derive(Clone, Copy)]
 struct LoopTargets {
     repeat: BlockId,
@@ -215,21 +221,7 @@ impl Graph<'_> {
                         statements.push(bind(BODY_RESULT, Type::unit(), *tail, &span));
                     }
                 }
-                let mut target = next;
-                let mut pending = Vec::new();
-                for statement in statements.into_iter().rev() {
-                    match statement {
-                        Statement::Expr(value) if needs_edges(&value, targets) => {
-                            target = self.flush(&mut pending, target);
-                            target = self.expression(value, target, targets)?;
-                        }
-                        statement => {
-                            validate_statement(&statement, targets)?;
-                            pending.push(statement);
-                        }
-                    }
-                }
-                self.flush(&mut pending, target)
+                self.statements(statements, next, targets)?
             }
             ExprKind::Unary(op, item) if op == YIELD_MARKER => {
                 validate_ordinary(&item, targets)?;
@@ -294,10 +286,112 @@ impl Graph<'_> {
             }
             ExprKind::Break(None) if targets.is_some() => targets.unwrap().finish,
             ExprKind::Continue if targets.is_some() => targets.unwrap().repeat,
+            ExprKind::Return(_) => self.push(vec![], Exit::Done),
             kind => {
                 let value = Expr { kind, span };
                 validate_ordinary(&value, targets)?;
                 self.push(vec![Statement::Expr(value)], Exit::Jump(next))
+            }
+        })
+    }
+
+    fn statements(
+        &mut self,
+        statements: Vec<Statement>,
+        mut target: BlockId,
+        targets: Option<LoopTargets>,
+    ) -> Result<BlockId, Diagnostic> {
+        let mut pending = Vec::new();
+        for statement in statements.into_iter().rev() {
+            match statement {
+                Statement::Expr(value) if needs_edges(&value, targets) => {
+                    target = self.flush(&mut pending, target);
+                    target = self.expression(value, target, targets)?;
+                }
+                Statement::Let {
+                    pat,
+                    ty,
+                    value,
+                    mutable,
+                } if needs_edges(&value, targets) => {
+                    if ty == Type::Infer {
+                        return Err(Diagnostic::new(
+                            "E0200",
+                            "a binding initialized across generator suspension needs a type annotation",
+                            pat.span,
+                        ));
+                    }
+                    target = self.flush(&mut pending, target);
+                    target = self.initialize(
+                        value,
+                        &Destination {
+                            pattern: pat,
+                            ty,
+                            mutable,
+                        },
+                        target,
+                        targets,
+                    )?;
+                }
+                statement => pending.push(statement),
+            }
+        }
+        Ok(self.flush(&mut pending, target))
+    }
+
+    fn initialize(
+        &mut self,
+        value: Expr,
+        dest: &Destination,
+        next: BlockId,
+        targets: Option<LoopTargets>,
+    ) -> Result<BlockId, Diagnostic> {
+        let span = value.span.clone();
+        let unit = || expr(ExprKind::Tuple(vec![]), &span);
+        Ok(match value.kind {
+            ExprKind::Block { statements, tail } => {
+                let tail = tail.map_or_else(unit, |value| *value);
+                let after = self.initialize(tail, dest, next, targets)?;
+                self.statements(statements, after, targets)?
+            }
+            ExprKind::If {
+                condition,
+                then,
+                otherwise,
+            } => {
+                validate_ordinary(&condition, targets)?;
+                let yes = self.initialize(*then, dest, next, targets)?;
+                let no = otherwise.map_or_else(unit, |value| *value);
+                let no = self.initialize(no, dest, next, targets)?;
+                self.push(vec![], Exit::Branch(*condition, yes, no))
+            }
+            ExprKind::Match { value, arms } => {
+                validate_ordinary(&value, targets)?;
+                let arms = arms
+                    .into_iter()
+                    .map(|(pattern, arm)| Ok((pattern, self.initialize(arm, dest, next, targets)?)))
+                    .collect::<Result<_, Diagnostic>>()?;
+                self.push(vec![], Exit::Match(*value, arms))
+            }
+            ExprKind::Unary(ref op, _) if op == YIELD_MARKER || op == BORROW_DELEGATE_MARKER => {
+                let after = self.initialize(unit(), dest, next, targets)?;
+                self.expression(value, after, targets)?
+            }
+            ExprKind::Return(_) | ExprKind::Break(None) | ExprKind::Continue => {
+                self.expression(value, next, targets)?
+            }
+            kind => {
+                let value = Expr { kind, span };
+                validate_ordinary(&value, targets)?;
+                self.push(
+                    vec![Statement::Let {
+                        pat: dest.pattern.clone(),
+                        ty: dest.ty.clone(),
+                        value,
+                        mutable: dest.mutable,
+                    }],
+                    Exit::Jump(next),
+                )
             }
         })
     }
@@ -730,15 +824,6 @@ fn validate_ordinary(value: &Expr, targets: Option<LoopTargets>) -> Result<(), D
     Ok(())
 }
 
-fn validate_statement(
-    statement: &Statement,
-    targets: Option<LoopTargets>,
-) -> Result<(), Diagnostic> {
-    match statement {
-        Statement::Let { value, .. } | Statement::Expr(value) => validate_ordinary(value, targets),
-    }
-}
-
 type Names = BTreeMap<String, String>;
 
 fn hide(pattern: &Pattern, names: &mut Names) {
@@ -863,7 +948,11 @@ impl<'a> Bindings<'a> {
                             value,
                             mutable,
                         } => {
-                            walk_names(value, &mut visit, &mut |_| true, &names);
+                            if needs_edges(value, None) {
+                                self.rename(value, &names);
+                            } else {
+                                walk_names(value, &mut visit, &mut |_| true, &names);
+                            }
                             let inferred = if *ty == Type::Infer {
                                 self.simple_type(value)
                             } else {
