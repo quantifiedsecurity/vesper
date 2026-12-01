@@ -893,10 +893,41 @@ fn row_versions(p: &mut dyn Pager, root: u64, rowid: u64) -> StoreResult<Vec<(Ke
 /// snapshot (not yet visible) or is the newest version at or below some
 /// snapshot; then kept tombstones with nothing older are dropped too.
 fn collectable(versions: &[(Key, bool)], snapshots: &BTreeSet<u64>) -> Vec<Key> {
-    let ts: Vec<u64> = versions.iter().map(|(k, _)| k.ts()).collect();
-    let tomb: Vec<u64> = versions.iter().map(|(_, t)| u64::from(*t)).collect();
-    let snaps: Vec<u64> = snapshots.iter().copied().collect();
-    crate::port::binding::gc_collectable(&ts, &tomb, &snaps)
+    const STACK_GC_VERSIONS: usize = 32;
+    const STACK_GC_SNAPS: usize = 16;
+    let n = versions.len();
+    let m = snapshots.len();
+    let mut ts_stack = [0u64; STACK_GC_VERSIONS];
+    let mut tomb_stack = [0u64; STACK_GC_VERSIONS];
+    let mut ts_heap = Vec::new();
+    let mut tomb_heap = Vec::new();
+    let (ts, tomb): (&[u64], &[u64]) = if n <= STACK_GC_VERSIONS {
+        for (i, (k, t)) in versions.iter().enumerate() {
+            ts_stack[i] = k.ts();
+            tomb_stack[i] = u64::from(*t);
+        }
+        (&ts_stack[..n], &tomb_stack[..n])
+    } else {
+        ts_heap.reserve_exact(n);
+        tomb_heap.reserve_exact(n);
+        for (k, t) in versions {
+            ts_heap.push(k.ts());
+            tomb_heap.push(u64::from(*t));
+        }
+        (&ts_heap, &tomb_heap)
+    };
+    let mut snaps_stack = [0u64; STACK_GC_SNAPS];
+    let mut snaps_heap = Vec::new();
+    let snaps: &[u64] = if m <= STACK_GC_SNAPS {
+        for (i, &s) in snapshots.iter().enumerate() {
+            snaps_stack[i] = s;
+        }
+        &snaps_stack[..m]
+    } else {
+        snaps_heap.extend(snapshots.iter().copied());
+        &snaps_heap
+    };
+    crate::port::binding::gc_collectable(ts, tomb, snaps)
         .into_iter()
         .map(|i| versions[i as usize].0)
         .collect()

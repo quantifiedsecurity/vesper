@@ -1,5 +1,7 @@
 // @vesper/quarry::gc: MVCC version garbage collection selector (`src/store/mod.rs`).
 
+const BITMASK_MAX_VERSIONS: u64 = 64;
+
 fn g64(in s: Slice[u64], i: u64) -> u64 {
     match s.try_get(i) {
         Option::Some(v) => v,
@@ -7,11 +9,84 @@ fn g64(in s: Slice[u64], i: u64) -> u64 {
     }
 }
 
+fn collectable_small(
+    in ts: Slice[u64],
+    in tomb: Slice[u64],
+    in snaps: Slice[u64],
+    n: u64,
+    m: u64,
+    newest: u64
+) -> ChunkSeq[u64] {
+    let mut keep_mask: u64 = 0;
+    let mut i: u64 = 0;
+    let mut bit: u64 = 1;
+    loop {
+        if i >= n {
+            break;
+        }
+        if g64(in ts, i) > newest {
+            keep_mask = keep_mask | bit;
+        }
+        bit = bit << 1;
+        i = wrapping_add(i, 1);
+    }
+    let mut si: u64 = 0;
+    loop {
+        if si >= m {
+            break;
+        }
+        let s = g64(in snaps, si);
+        let mut vi: u64 = 0;
+        let mut vbit: u64 = 1;
+        loop {
+            if vi >= n {
+                break;
+            }
+            if g64(in ts, vi) <= s {
+                keep_mask = keep_mask | vbit;
+                break;
+            }
+            vbit = vbit << 1;
+            vi = wrapping_add(vi, 1);
+        }
+        si = wrapping_add(si, 1);
+    }
+    let mut ri = n;
+    let mut rbit = wrapping_shl_u64(1, wrapping_u32(wrapping_sub(n, 1)));
+    loop {
+        if ri == 0 {
+            break;
+        }
+        ri = wrapping_sub(ri, 1);
+        if (keep_mask & rbit) != 0 {
+            if g64(in tomb, ri) != 0 {
+                keep_mask = keep_mask & (~rbit);
+            } else {
+                break;
+            }
+        }
+        rbit = rbit >> 1;
+    }
+    let mut out_idx: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](n);
+    let mut di: u64 = 0;
+    let mut dbit: u64 = 1;
+    loop {
+        if di >= n {
+            break;
+        }
+        if (keep_mask & dbit) == 0 {
+            out_idx.push(di);
+        }
+        dbit = dbit << 1;
+        di = wrapping_add(di, 1);
+    }
+    out_idx
+}
+
 pub fn collectable(in ts: Slice[u64], in tomb: Slice[u64], in snaps: Slice[u64]) -> ChunkSeq[u64] {
     let n = ts.len();
-    let mut out_idx: ChunkSeq[u64] = ChunkSeq::new[u64]();
     if n == 0 {
-        return out_idx;
+        return ChunkSeq::new[u64]();
     }
     let m = snaps.len();
     let newest = if m == 0 {
@@ -19,6 +94,10 @@ pub fn collectable(in ts: Slice[u64], in tomb: Slice[u64], in snaps: Slice[u64])
     } else {
         g64(in snaps, wrapping_sub(m, 1))
     };
+    if n <= BITMASK_MAX_VERSIONS {
+        return collectable_small(in ts, in tomb, in snaps, n, m, newest);
+    }
+    let mut out_idx: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](n);
     let mut keep: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](n);
     let mut i: u64 = 0;
     loop {
