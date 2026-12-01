@@ -2520,18 +2520,29 @@ fn analyze(krate: Crate, limits: Limits) -> Result<Migration, MigrateError> {
         let mut variants = vec![];
         let mut bad = None;
         for v in &e.variants {
-            let value = match &v.discriminant {
-                Some((_, x)) => match discriminant(x) {
-                    Some(d) => d,
-                    None => {
-                        bad = Some(format!(
-                            "discriminant of `{}` is not an integer literal",
-                            v.ident
-                        ));
-                        break;
-                    }
-                },
-                None => next,
+            let parsed = v.discriminant.as_ref().and_then(|(_, x)| discriminant(x));
+            let has_explicit = v.discriminant.is_some();
+            #[cfg(feature = "vesper-port")]
+            let discr_action =
+                crate::binding::migrate_rust_enum_discr_action(has_explicit, parsed.is_some());
+            #[cfg(not(feature = "vesper-port"))]
+            let discr_action = if !has_explicit {
+                0u8
+            } else if parsed.is_some() {
+                1
+            } else {
+                2
+            };
+            let value = match discr_action {
+                0 => next,
+                1 => parsed.expect("action 1 requires parsed discriminant"),
+                _ => {
+                    bad = Some(format!(
+                        "discriminant of `{}` is not an integer literal",
+                        v.ident
+                    ));
+                    break;
+                }
             };
             variants.push((v.ident.to_string(), value));
             next = value.saturating_add(1);

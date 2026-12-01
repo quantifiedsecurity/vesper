@@ -74,6 +74,7 @@ unsafe extern "C" {
     fn vesper_migrate_migrate_rust_classify_repr(buf: *mut u64, starts: *mut u64, lens: *mut u64) -> i64;
     fn vesper_migrate_migrate_rust_classify_sys_value(rty_kind: i64, enum_state: i64) -> i64;
     fn vesper_migrate_migrate_rust_enum_carrier(buf: *mut u64, starts: *mut u64, lens: *mut u64, discr_u64: *mut u64, discr_in_u64: *mut u64) -> i64;
+    fn vesper_migrate_migrate_rust_enum_discr_action(has_explicit: i64, parsed_ok: i64) -> i64;
     fn vesper_migrate_migrate_rust_enum_shape_check(has_generics: i64, has_data_variant: i64, is_empty: i64) -> i64;
     fn vesper_migrate_migrate_rust_fn_sig_check(is_async: i64, is_variadic: i64, has_non_lifetime_generic: i64, has_where_clause: i64, param_count: i64, param_limit: i64) -> i64;
     fn vesper_migrate_migrate_rust_generic_arg_kind(arg_kind: i64) -> i64;
@@ -673,6 +674,15 @@ pub fn migrate_rust_enum_carrier(buf: &[u8], starts: &[u64], lens: &[u64], discr
     // pointer is a live, writable buffer of the size the ABI requires, and
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_slice(buf, |view_buf| vesper_port_abi::with_slice(starts, |view_starts| vesper_port_abi::with_slice(lens, |view_lens| vesper_port_abi::with_slice(discr_u64, |view_discr_u64| vesper_port_abi::with_slice(discr_in_u64, |view_discr_in_u64| unsafe { vesper_migrate_migrate_rust_enum_carrier(view_buf, view_starts, view_lens, view_discr_u64, view_discr_in_u64) })))));
+    raw as u8
+}
+
+/// Calls `migrate_rust_enum_discr_action` of the Vesper library `migrate` (`vesper_migrate_migrate_rust_enum_discr_action`).
+pub fn migrate_rust_enum_discr_action(has_explicit: bool, parsed_ok: bool) -> u8 {
+    // SAFETY: `vesper_migrate_migrate_rust_enum_discr_action` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_migrate_migrate_rust_enum_discr_action(has_explicit as i64, parsed_ok as i64) };
     raw as u8
 }
 
