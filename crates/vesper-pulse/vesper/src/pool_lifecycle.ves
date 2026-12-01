@@ -1,0 +1,88 @@
+//! The pool's lifecycle and wake decisions: when a fiber may be reserved,
+//! when the live count reaching zero ends the run, what waking a worker
+//! means in each of its states, how long it parks, and when it stops
+//! waiting. The Rust pool owns the atomic cells and the threads and asks
+//! these functions at every transition.
+
+/// A worker running fibers (its `state` cell).
+const STATE_RUNNING: u64 = 0;
+/// A worker asleep on the parker.
+const STATE_PARKED_CV: u64 = 1;
+/// A worker asleep waiting on its driver's wake pipe.
+const STATE_PARKED_DRIVER: u64 = 2;
+
+/// What waking a worker does.
+const WAKE_NOTHING: u64 = 0;
+/// Wake every sleeper on the parker.
+const WAKE_PARKER: u64 = 1;
+/// Write the worker's wake pipe, once per arm.
+const WAKE_PIPE: u64 = 2;
+
+/// A parked worker with in-flight I/O and no driver wake-up polls this often.
+const PARK_TIMEOUT_IO_MS: u64 = 1;
+/// A parked worker with nothing in flight sleeps at most this long; wake-ups
+/// are explicit, so this is only a safety net.
+const PARK_TIMEOUT_IDLE_MS: u64 = 50;
+
+/// A worker gives up after this many consecutive failed polls.
+const MAX_POLL_FAILURES: u64 = 3;
+
+/// Live fibers in `live`, without the bit `open` that holds a long-lived pool
+/// open.
+pub fn live_count(live: u64, open: u64) -> u64 {
+    live ^ (live & open)
+}
+
+/// May a spawn reserve a live slot? Not once a started pool that is not held
+/// open has drained.
+pub fn reserve_allowed(live: u64, started: bool) -> bool {
+    !(live == 0 && started)
+}
+
+/// Does retiring `n` fibers from a count that held `before` end the run? Only
+/// when the count reaches zero with the pool not held open.
+pub fn finish_completes(before: u64, n: u64) -> bool {
+    n > 0 && before == n
+}
+
+/// Does clearing the open bit end the run? Only when the count was exactly
+/// the open bit (no fiber live) in a started pool.
+pub fn close_completes(before: u64, open: u64, started: bool) -> bool {
+    before == open && started
+}
+
+/// What waking a worker in `state` does.
+pub fn wake_action(state: u64) -> u64 {
+    if state == STATE_PARKED_CV {
+        return WAKE_PARKER;
+    }
+    if state == STATE_PARKED_DRIVER {
+        return WAKE_PIPE;
+    }
+    WAKE_NOTHING
+}
+
+/// How long a worker parked on the parker sleeps, in milliseconds.
+pub fn park_timeout_ms(io_in_flight: bool) -> u64 {
+    if io_in_flight {
+        PARK_TIMEOUT_IO_MS
+    } else {
+        PARK_TIMEOUT_IDLE_MS
+    }
+}
+
+/// Should a worker about to park return to its loop instead?
+pub fn should_wake(
+    done: bool,
+    cancelled: bool,
+    cancel_seen: bool,
+    has_own: bool,
+    has_stealable: bool,
+) -> bool {
+    done || (cancelled && !cancel_seen) || has_own || has_stealable
+}
+
+/// Have `failures` consecutive failed polls retired the worker?
+pub fn poll_failures_exhausted(failures: u64) -> bool {
+    failures >= MAX_POLL_FAILURES
+}

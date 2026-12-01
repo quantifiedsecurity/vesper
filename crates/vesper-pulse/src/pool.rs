@@ -46,6 +46,7 @@
 //! of the Vesper source typing rules for portable fibers.
 use crate::driver::{CompletionDriver, Request};
 use crate::parker::{Park, Parker};
+use crate::pool_lifecycle as life;
 use crate::pool_policy as policy;
 use crate::pool_queue::Queue;
 use crate::pool_rng::Rng;
@@ -127,7 +128,7 @@ const OPEN: usize = 1 << (usize::BITS - 1);
 /// Upper bound on [`PoolConfig::workers`].
 pub const MAX_WORKERS: usize = 1024;
 /// A worker gives up after this many consecutive failed polls.
-pub const MAX_POLL_FAILURES: u32 = 3;
+pub const MAX_POLL_FAILURES: u32 = life::MAX_POLL_FAILURES as u32;
 
 impl PoolConfig {
     pub fn new(workers: usize) -> Self {
@@ -311,9 +312,9 @@ struct Ready<C> {
     event: Event,
 }
 
-const RUNNING: u8 = 0;
-const PARKED_CV: u8 = 1;
-const PARKED_DRIVER: u8 = 2;
+const RUNNING: u8 = life::STATE_RUNNING as u8;
+const PARKED_CV: u8 = life::STATE_PARKED_CV as u8;
+const PARKED_DRIVER: u8 = life::STATE_PARKED_DRIVER as u8;
 
 struct WorkerShared<C> {
     /// The thieves' end of this worker's run queue, a lock-free Chase-Lev
@@ -469,7 +470,7 @@ impl<C> Shared<C> {
     }
     /// Live fibers, without the [`OPEN`] bit.
     fn live_count(&self) -> usize {
-        self.live.load(SeqCst) & !OPEN
+        life::live_count(self.live.load(SeqCst) as u64, OPEN as u64) as usize
     }
     fn set_open(&self) {
         self.live.fetch_or(OPEN, SeqCst);
@@ -479,7 +480,7 @@ impl<C> Shared<C> {
     fn reserve(&self) -> bool {
         let mut n = self.live.load(SeqCst);
         loop {
-            if n == 0 && self.started.load(SeqCst) {
+            if !life::reserve_allowed(n as u64, self.started.load(SeqCst)) {
                 return false;
             }
             match self.live.compare_exchange(n, n + 1, SeqCst, SeqCst) {
@@ -493,7 +494,7 @@ impl<C> Shared<C> {
     }
     fn finish(&self, n: usize) {
         // `== n` only when the count reaches zero with the pool not open.
-        if n > 0 && self.live.fetch_sub(n, SeqCst) == n {
+        if n > 0 && life::finish_completes(self.live.fetch_sub(n, SeqCst) as u64, n as u64) {
             self.done.store(true, SeqCst);
             self.wake_all();
         }
@@ -503,7 +504,7 @@ impl<C> Shared<C> {
     /// its fiber) or sees the closed, empty pool and is refused.
     fn close_open(&self) {
         let before = self.live.fetch_and(!OPEN, SeqCst);
-        if before == OPEN && self.started.load(SeqCst) {
+        if life::close_completes(before as u64, OPEN as u64, self.started.load(SeqCst)) {
             self.done.store(true, SeqCst);
             self.wake_all();
         }
@@ -528,9 +529,9 @@ impl<C> Shared<C> {
     }
     fn wake_worker(&self, i: usize) {
         let w = &self.workers[i];
-        match w.state.load(SeqCst) {
-            PARKED_CV => self.parker.wake_all(),
-            PARKED_DRIVER => {
+        match life::wake_action(u64::from(w.state.load(SeqCst))) {
+            life::WAKE_PARKER => self.parker.wake_all(),
+            life::WAKE_PIPE => {
                 if !w.wake_armed.swap(true, SeqCst)
                     && let Some(writer) = lock(&w.wake).as_mut()
                 {
@@ -974,7 +975,7 @@ impl<C: Resume, D: CompletionDriver<Task<C>>> Worker<C, D> {
             Some(e) => {
                 self.poll_failures += 1;
                 shared.record_error(self.index, e);
-                if self.poll_failures >= MAX_POLL_FAILURES {
+                if life::poll_failures_exhausted(u64::from(self.poll_failures)) {
                     self.give_up(shared);
                 }
             }
@@ -1241,21 +1242,20 @@ impl<C: Resume, D: CompletionDriver<Task<C>>> Worker<C, D> {
         if !self.should_wake(shared) {
             // The timeout is a safety net only; wake-ups are explicit. With
             // in-flight I/O and no driver wake-up, it is the poll interval.
-            let timeout = if io {
-                Duration::from_millis(1)
-            } else {
-                Duration::from_millis(50)
-            };
+            let timeout = Duration::from_millis(life::park_timeout_ms(io));
             shared.parker.wait(seen, timeout);
         }
         shared.parked.fetch_sub(1, SeqCst);
         me.state.store(RUNNING, SeqCst);
     }
     fn should_wake(&self, shared: &Shared<C>) -> bool {
-        shared.done.load(SeqCst)
-            || (shared.cancelled.load(SeqCst) && !self.cancel_seen)
-            || shared.has_own(self.index)
-            || shared.has_stealable(self.index)
+        life::should_wake(
+            shared.done.load(SeqCst),
+            shared.cancelled.load(SeqCst),
+            self.cancel_seen,
+            shared.has_own(self.index),
+            shared.has_stealable(self.index),
+        )
     }
     /// Release the driver (cancel the wake read, drain whatever is left)
     /// and keep only the results.
