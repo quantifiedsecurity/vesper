@@ -6,7 +6,10 @@ use @vesper/front::lex::{token_sym, token_end, trivia_kind};
 use @vesper/check-data::names::Names;
 use @vesper/check-lower-input::lowered_with_region_accounting;
 use @vesper/place-ir::dump_program;
-use @vesper/coma::receipt_stream::{Receipts, bind_program, seeded_trial, resolve_word};
+use @vesper/coma::receipt_stream::{
+    Receipts, bind_program, seeded_trial, resolve_word, checkpoint, rewind
+};
+use self::place_word::SliceJoins;
 use self::replay::{Capture};
 use self::premise_core::{GuardSpan, Premises, premises, observed_trigger_growth};
 use self::word_replay::{WordWitness, MAX_REPLAY_INPUT_BITS};
@@ -953,6 +956,74 @@ pub fn verify_with_evidence(
     inout capture: Capture,
     inout evidence: Premises
 ) -> (String, Report) {
+    let declaration_token = p.pos;
+    let declaration_end = p.last_end;
+    let declarations_seen = p.declared.len();
+    let cursor = checkpoint(in receipts);
+    let warnings = evidence.trigger_growth.len();
+    let mut slice_joins = SliceJoins::EnableSliceJoins;
+    let (name, report) = verify_with_joins(
+        inout p,
+        in src,
+        width,
+        budget,
+        proof,
+        in declarations,
+        inout erased,
+        inout receipts,
+        inout capture,
+        inout slice_joins,
+        inout evidence
+    );
+    if report.status != UNKNOWN || slice_joins != SliceJoins::UsedSliceJoin || budget == 0 {
+        return (name, report);
+    }
+    // Unfold once if the factored VC exhausts proof search. The second
+    // attempt checks separate VCs with the original per-query budget.
+    let end_token = p.pos;
+    let end_byte = p.last_end;
+    p.pos = declaration_token;
+    p.last_end = declaration_end;
+    p.declared.truncate(declarations_seen);
+    rewind(inout receipts, cursor);
+    evidence.trigger_growth.truncate(warnings);
+    slice_joins = SliceJoins::SeparateSlicePaths;
+    let (fallback_name, fallback) = verify_with_joins(
+        inout p,
+        in src,
+        width,
+        budget,
+        proof,
+        in declarations,
+        inout erased,
+        inout receipts,
+        inout capture,
+        inout slice_joins,
+        inout evidence
+    );
+    if fallback.status == INVALID {
+        p.pos = end_token;
+        p.last_end = end_byte;
+        receipts.complete = false;
+        evidence.trigger_growth.truncate(warnings);
+        return (name, report);
+    }
+    (fallback_name, fallback)
+}
+
+fn verify_with_joins(
+    inout p: Parser,
+    in src: Slice[u8],
+    width: u64,
+    budget: u64,
+    proof: bool,
+    in declarations: Slice[u8],
+    inout erased: ChunkSeq[u8],
+    inout receipts: Receipts,
+    inout capture: Capture,
+    inout slice_joins: SliceJoins,
+    inout evidence: Premises
+) -> (String, Report) {
     let invalid = unlocated(INVALID);
     let seed = receipts.seed;
     let function_start = w32(in p.tokens.start, p.pos);
@@ -1179,6 +1250,7 @@ pub fn verify_with_evidence(
             w.bound_index,
             inout w.memory,
             in p.sequence_params,
+            inout slice_joins,
             sink mutable_bindings,
             sink spec,
             inout goals
@@ -1455,8 +1527,15 @@ pub fn verify_with_evidence(
                 Option::Some(v) => v,
                 Option::None => return (name, invalid),
             };
-            if resolve_word(in w.g, unrestricted, budget, inout receipts) == UNSAT {
+            let probe = checkpoint(in receipts);
+            let unrestricted_result = resolve_word(in w.g, unrestricted, budget, inout receipts);
+            if unrestricted_result == UNSAT {
                 continue;
+            }
+            if unrestricted_result == UNKNOWN {
+                // This probe can only discharge the goal early. Its
+                // exhausted search must not spoil a later exact receipt.
+                rewind(inout receipts, probe);
             }
         }
         let bad = match conjunction(inout w.g, pre, opposite(goal.wire)) {

@@ -55,6 +55,11 @@ const BRANCH_WORDS: u64 = 3;
 const NO_TARGET: u64 = 2;
 const JUMP_PREFIX: u64 = 2;
 const DIAMOND_PREDECESSORS: u64 = 2;
+pub copy enum SliceJoins {
+    EnableSliceJoins,
+    SeparateSlicePaths,
+    UsedSliceJoin
+}
 struct State {
     regions: ChunkSeq[Scope],
     revoked: ChunkSeq[Revoked],
@@ -63,6 +68,7 @@ struct State {
     result_width: u64,
     bound_index: u64,
     first_head: u64,
+    slice_joins: SliceJoins,
     slice_roots: ChunkSeq[u64],
     read_values: ChunkSeq[u64],
     read_roots: ChunkSeq[u64],
@@ -181,6 +187,7 @@ pub fn return_paths(
     bound_index: u64,
     inout memory: self::word_memory::Memory,
     in slices: ChunkSeq[bool],
+    inout slice_joins: SliceJoins,
     sink mutable_bindings: ChunkSeq[u64],
     sink spec: self::word_loop::Spec,
     inout safety: ChunkSeq[Goal]
@@ -239,6 +246,7 @@ pub fn return_paths(
         },
         bound_index: bound_index,
         first_head: wrapping_mul(width, arity),
+        slice_joins: slice_joins,
         slice_roots: slice_roots,
         read_values: ChunkSeq::new[u64](),
         read_roots: ChunkSeq::new[u64](),
@@ -278,6 +286,7 @@ pub fn return_paths(
     {
         return Option::None;
     }
+    slice_joins = state.slice_joins;
     Option::Some(state.outcomes)
 }
 enum LoopStep {
@@ -619,8 +628,8 @@ fn region_scope(in state: State, capability: u64) -> Option[(u64, Scope)] {
     Option::None
 }
 
-// The join can carry a branch result and updated scalar places. Decline
-// instructions that change other parts of the proof state.
+// The join can carry a branch result and updated scalar places. Immutable
+// slice reads can add observations, but the arms must not change the slice.
 fn diamond_arm(in l: L, f: FnRow, start: u64, entry: u64) -> Option[(u64, BlockRow)] {
     if start >= f.bc || start <= entry {
         return Option::None;
@@ -650,6 +659,7 @@ fn diamond_arm(in l: L, f: FnRow, start: u64, entry: u64) -> Option[(u64, BlockR
                 && op != Op::Write
                 && op != Op::Unit
                 && op != Op::Data
+                && op != Op::Seq
             {
                 return Option::None;
             }
@@ -751,6 +761,7 @@ fn diamond_end(
 ) -> Option[ArmEnd] {
     let registers = state.keys.len();
     let locals = state.roots.len();
+    let reads = state.read_values.len();
     if path(in l, inout state, inout g, inout memory, inout safety, arm, guard, Option::Some(join))
         != Option::Some(true)
     {
@@ -772,6 +783,10 @@ fn diamond_end(
     }
     state.keys.truncate(registers);
     state.words.truncate(registers);
+    // Slice receiver aliases follow SSA scope. The immutable array
+    // observations they produced stay in the shared memory proof.
+    state.read_values.truncate(reads);
+    state.read_roots.truncate(reads);
     state.roots.truncate(locals);
     state.writable.truncate(locals);
     state.slots.truncate(locals);
@@ -1471,7 +1486,11 @@ fn path(
         Option::Some(v) => v,
         Option::None => return Option::None,
     };
-    if state.slice_roots.len() == 0 && state.regions.len() == 0 {
+    if (state.slice_roots.len() == 0
+        || (state.slice_joins != SliceJoins::SeparateSlicePaths
+            && state.result_width == state.width))
+        && state.regions.len() == 0
+    {
         if let Option::Some((join, parameter)) = diamond_join(in l, f, id, yes, no) {
             let a = match diamond_end(
                 in l,
@@ -1505,6 +1524,9 @@ fn path(
                 != Option::Some(true)
             {
                 return Option::None;
+            }
+            if state.slice_roots.len() != 0 {
+                state.slice_joins = SliceJoins::UsedSliceJoin;
             }
             return path(
                 in l,
