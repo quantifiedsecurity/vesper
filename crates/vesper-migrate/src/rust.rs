@@ -735,14 +735,32 @@ impl Analyzer {
             },
             Type::Slice(s) => RTy::Slice(Box::new(self.rty(&s.elem, self_ty, depth + 1)?)),
             Type::Array(a) => {
+                #[cfg(feature = "vesper-port")]
+                let len = {
+                    let (is_lit_int, digits) = match &a.len {
+                        Expr::Lit(l) => match &l.lit {
+                            syn::Lit::Int(i) => (true, i.base10_digits()),
+                            _ => (false, ""),
+                        },
+                        _ => (false, ""),
+                    };
+                    let mut out = [0u64; 1];
+                    crate::binding::migrate_rust_parse_array_len(
+                        is_lit_int,
+                        digits.as_bytes(),
+                        &mut out,
+                    )
+                    .then_some(out[0])
+                };
+                #[cfg(not(feature = "vesper-port"))]
                 let len = match &a.len {
                     Expr::Lit(l) => match &l.lit {
                         syn::Lit::Int(i) => i.base10_parse::<u64>().ok(),
                         _ => None,
                     },
                     _ => None,
-                }
-                .ok_or((
+                };
+                let len = len.ok_or((
                     RefusalReason::UnsupportedType,
                     "array length is not an integer literal".into(),
                 ))?;

@@ -73,6 +73,7 @@ unsafe extern "C" {
     fn vesper_migrate_migrate_rust_local_path_action(is_local_path: i64, is_refused: i64, is_alias: i64, is_known_item: i64, has_args: i64) -> i64;
     fn vesper_migrate_migrate_rust_mod_action(is_pub_mod: i64, has_path: i64, is_conditional: i64, has_inline: i64, resolve: i64, flat_is_file: i64) -> i64;
     fn vesper_migrate_migrate_rust_owned_param_mode(is_copy_value: i64, is_copy_enum: i64) -> i64;
+    fn vesper_migrate_migrate_rust_parse_array_len(is_lit_int: i64, digits: *mut u64, out_val: *mut u64) -> i64;
     fn vesper_migrate_migrate_rust_pat_check(is_ident: i64, has_by_ref: i64, has_subpat: i64) -> i64;
     fn vesper_migrate_migrate_rust_path_arity_check(path_tag: i64, arg_count: i64, args_contain_borrow: i64, has_self_ty: i64) -> i64;
     fn vesper_migrate_migrate_rust_path_type_tag(name: *mut u64) -> i64;
@@ -646,6 +647,15 @@ pub fn migrate_rust_owned_param_mode(is_copy_value: bool, is_copy_enum: bool) ->
     // every handle passed is owned or borrowed as its mode requires.
     let raw = unsafe { vesper_migrate_migrate_rust_owned_param_mode(is_copy_value as i64, is_copy_enum as i64) };
     raw as u8
+}
+
+/// Calls `migrate_rust_parse_array_len` of the Vesper library `migrate` (`vesper_migrate_migrate_rust_parse_array_len`).
+pub fn migrate_rust_parse_array_len(is_lit_int: bool, digits: &[u8], out_val: &mut [u64]) -> bool {
+    // SAFETY: `vesper_migrate_migrate_rust_parse_array_len` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(digits, |view_digits| vesper_port_abi::with_slice_mut(out_val, |view_out_val| unsafe { vesper_migrate_migrate_rust_parse_array_len(is_lit_int as i64, view_digits, view_out_val) }));
+    raw != 0
 }
 
 /// Calls `migrate_rust_pat_check` of the Vesper library `migrate` (`vesper_migrate_migrate_rust_pat_check`).
