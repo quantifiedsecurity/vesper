@@ -60,10 +60,10 @@ fn starts3(in code: Slice[u8], i: u64, a: u64, b: u64, c: u64) -> bool {
 }
 
 fn le32(in code: Slice[u8], i: u64) -> u64 {
-    at(in code, i)
-        | (at(in code, wrapping_add(i, 1)) << 8)
-        | (at(in code, wrapping_add(i, 2)) << 16)
-        | (at(in code, wrapping_add(i, 3)) << 24)
+    match code.try_read_u32_le(i) {
+        Option::Some(v) => widen_u64(v),
+        Option::None => 0,
+    }
 }
 
 // x64_modrm_rsp_disp at `i` with `len` bytes left: the length of
@@ -76,7 +76,7 @@ fn modrm_rsp_disp(in code: Slice[u8], i: u64, len: u64) -> u64 {
     if at(in code, wrapping_add(i, 1)) != SIB_RSP {
         return NO_LEN;
     }
-    let mode = modrm >> 6;
+    let mode = wrapping_shr_u64(modrm, MODRM_MODE_SHIFT);
     if mode == 0 {
         2
     } else if mode == 1 {
@@ -187,6 +187,8 @@ pub fn m_measure_x86_64(in code: Slice[u8]) -> Prologue {
 
 // AArch64 encodings (instruction words and masks).
 const INSN_BYTES: u64 = 4;
+const INSN_BYTES_SHIFT: u32 = 2;
+const MODRM_MODE_SHIFT: u32 = 6;
 const PACIASP: u64 = 0xd503233f;
 const PACIBSP: u64 = 0xd503237f;
 const BTI_MASK: u64 = 0xffffff3f;
@@ -223,7 +225,7 @@ const HW_MASK: u64 = 3;
 const HW_BITS: u64 = 16;
 
 pub fn m_measure_aarch64(in code: Slice[u8]) -> Prologue {
-    let words = code.len() / INSN_BYTES;
+    let words = wrapping_shr_u64(code.len(), INSN_BYTES_SHIFT);
     let mut frame: u64 = 0;
     let mut clobber: u64 = 0;
     let mut sub: u64 = 0;
@@ -231,8 +233,8 @@ pub fn m_measure_aarch64(in code: Slice[u8]) -> Prologue {
     let mut x16_known = false;
     let mut x16: u64 = 0;
     for k in 0..words {
-        let w = le32(in code, wrapping_mul(k, INSN_BYTES));
-        let rn = (w >> 5) & REG_MASK;
+        let w = le32(in code, wrapping_shl_u64(k, INSN_BYTES_SHIFT));
+        let rn = wrapping_shr_u64(w, 5) & REG_MASK;
         if w == PACIASP || w == PACIBSP || (w & BTI_MASK) == BTI {} else if w == STP_FP_LR_PRE {
             frame = sat32(wrapping_add(frame, FRAME_RECORD_BYTES));
         } else if w == MOV_FP_SP {} else if (w & STP_PRE_MASK) == STP_X_PRE
@@ -241,7 +243,7 @@ pub fn m_measure_aarch64(in code: Slice[u8]) -> Prologue {
             if rn != REG_SP {
                 break;
             }
-            let imm7 = (w >> 15) & IMM7_MASK;
+            let imm7 = wrapping_shr_u64(w, 15) & IMM7_MASK;
             if (imm7 & IMM7_SIGN) == 0 {
                 break;
             }
@@ -253,31 +255,35 @@ pub fn m_measure_aarch64(in code: Slice[u8]) -> Prologue {
             if rn != REG_SP {
                 break;
             }
-            let imm9 = (w >> 12) & IMM9_MASK;
+            let imm9 = wrapping_shr_u64(w, 12) & IMM9_MASK;
             if (imm9 & IMM9_SIGN) == 0 {
                 break;
             }
             clobber = sat32(wrapping_add(clobber, wrapping_sub(IMM9_RANGE, imm9)));
         } else if (w & SUB_SP_MASK) == SUB_SP_IMM && rn == REG_SP && (w & REG_MASK) == REG_SP {
-            let imm12 = (w >> 10) & IMM12_MASK;
-            let shift = if ((w >> IMM12_SHIFT_BIT) & 1) == 1 {
+            let imm12 = wrapping_shr_u64(w, 10) & IMM12_MASK;
+            let shift = if (wrapping_shr_u64(w, wrapping_u32(IMM12_SHIFT_BIT)) & 1) == 1 {
                 IMM12_SHIFT
             } else {
                 0
             };
             sub = sat32(wrapping_add(sub, wrapping_shl_u64(imm12, wrapping_u32(shift))));
         } else if (w & MOVZ_MASK) == MOVZ_X16 {
-            let hw = (w >> 21) & HW_MASK;
-            x16 = wrapping_shl_u64((w >> 5) & IMM16_MASK, wrapping_u32(wrapping_mul(HW_BITS, hw)));
+            let hw = wrapping_shr_u64(w, 21) & HW_MASK;
+            x16 = wrapping_shl_u64(
+                wrapping_shr_u64(w, 5) & IMM16_MASK,
+                wrapping_u32(wrapping_mul(HW_BITS, hw))
+            );
             x16_known = true;
         } else if (w & MOVZ_MASK) == MOVK_X16 {
-            let hw = (w >> 21) & HW_MASK;
+            let hw = wrapping_shr_u64(w, 21) & HW_MASK;
             if !x16_known {
                 break;
             }
             let at_hw = wrapping_mul(HW_BITS, hw);
             let keep = ~wrapping_shl_u64(IMM16_MASK, wrapping_u32(at_hw));
-            x16 = (x16 & keep) | wrapping_shl_u64((w >> 5) & IMM16_MASK, wrapping_u32(at_hw));
+            x16 = (x16 & keep)
+                | wrapping_shl_u64(wrapping_shr_u64(w, 5) & IMM16_MASK, wrapping_u32(at_hw));
         } else if w == SUB_SP_X16 {
             if !x16_known {
                 break;
