@@ -15,7 +15,7 @@ mod wasm_backend_binding;
 mod wasm_words;
 
 // The word encoders read the shared ones through `super::`.
-use super::{Registry, Swap, check_words, ir_words, on, open, pass};
+use super::{Registry, Swap, check_words, ir_words, on, pass};
 
 /// Programs the Vesper wasm backend compiled, and left to Rust.
 static WASM_CALLS: AtomicU64 = AtomicU64::new(0);
@@ -215,7 +215,7 @@ pub(crate) fn wasm_build_input(
 
 /// The flip-gate rows of this file's swaps (`swaps::on`).
 pub(super) const SWAPS: &[Swap] = &[
-    open("wasm", "0 diffs; no flip-gate configuration"),
+    pass("wasm", "wasm-backend", "#5197"),
     pass("component", "wit-component", "#1334"),
 ];
 
