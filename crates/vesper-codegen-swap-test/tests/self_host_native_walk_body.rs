@@ -11760,3 +11760,75 @@ fn vesper_inout_enum_words_match() {
         assert!(total.is_clean(), "{}", total.summary());
     });
 }
+
+/// Tuple patterns over a call result whose fields are a copy enum
+/// (`(decision, reason)`) or a struct holding sequences, enums and a
+/// nested struct (`(rebuilt, next)`), as `do_analyze_pairs` and
+/// `compile_with_facts_core` write them.
+const BIND_AGGREGATES: &str = "
+copy enum Verdict {
+    Pass,
+    Regression,
+    Inconclusive
+}
+struct Inner {
+    a: u64,
+    b: u64
+}
+struct Big {
+    names: ChunkSeq[u8],
+    verdict: Verdict,
+    inner: Inner,
+    n: u64
+}
+fn judge(n: u64) -> (Verdict, u64) {
+    if n > 5 { (Verdict::Regression, n) } else { (Verdict::Pass, 1) }
+}
+fn rebuild(sink n: u64) -> (Big, u64) {
+    let mut names = ChunkSeq::new[u8]();
+    names.push(1);
+    (Big { names: names, verdict: Verdict::Inconclusive, inner: Inner { a: n, b: 2 }, n: n }, n)
+}
+fn first(n: u64) -> u64 {
+    let (v, r) = judge(n);
+    let k = match v {
+        Verdict::Pass => 1,
+        Verdict::Regression => 2,
+        Verdict::Inconclusive => 3,
+    };
+    wrapping_add(k, r)
+}
+fn second(n: u64) -> u64 {
+    let (big, next) = rebuild(n);
+    wrapping_add(wrapping_add(big.n, big.names.len()), wrapping_add(big.inner.a, next))
+}
+fn main() -> u64 {
+    wrapping_add(wrapping_add(first(3), first(9)), wrapping_add(second(4), second(7)))
+}
+";
+
+/// `second` also runs through the differential, but its `Big` local owns a
+/// sequence, a drop slot the Rust gate keeps on the walk (`seq_slots_plain`),
+/// so only Stage 2 plans it.
+const BIND_AGGREGATES_FUNCTIONS: &[&str] = &["first"];
+
+#[test]
+fn vesper_bind_aggregate_fields_match() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(BIND_AGGREGATES);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        EMITTED_NAMES.with(|n| n.borrow_mut().clear());
+        let total = both("bind_aggregates", &checked.world, true);
+        let names = EMITTED_NAMES.with(|n| n.take());
+        eprintln!("bind_aggregates: {}; emitted {names:?}", total.summary());
+        for f in BIND_AGGREGATES_FUNCTIONS {
+            assert!(
+                names.iter().any(|n| n == f),
+                "{f} was not emitted from Vesper ({names:?})"
+            );
+        }
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
