@@ -43,6 +43,7 @@ def _stage2_shipped_impl(ctx):
         "".join(["%s\t%s\n" % (f.path, f.short_path) for f in files]),
     )
     builder = ctx.file.exe_builder
+    archive = ctx.file.cranelift_archive
     args = ctx.actions.args()
     args.add("--stage2-exe")
     args.add(ctx.executable._wasmtime)
@@ -54,8 +55,11 @@ def _stage2_shipped_impl(ctx):
         executable = ctx.executable._port_tool,
         tools = [ctx.executable._wasmtime],
         arguments = [args],
-        inputs = files + [builder, manifest],
+        inputs = files + [archive, builder, manifest],
         outputs = [ctx.outputs.out],
+        # The host linker resolves the static name from the guest's link plan
+        # in this declared archive directory.
+        env = {"LIBRARY_PATH": archive.dirname},
         mnemonic = "Stage2Shipped",
         progress_message = "Building %s with the Stage 2 exe builder" % ctx.attr.package.label,
         resource_set = _stage2_shipped_resources,
@@ -69,6 +73,12 @@ stage2_shipped = rule(
     attrs = {
         "out": attr.output(mandatory = True, doc = "The executable (`shipped-stage2/vesper`)."),
         "package": attr.label(providers = [VesperPackageInfo], mandatory = True, doc = "//packages/vesper-cli:package."),
+        "cranelift_archive": attr.label(
+            allow_single_file = [".a", ".lib"],
+            cfg = "exec",
+            mandatory = True,
+            doc = "Native Cranelift C-ABI static library for the host linker.",
+        ),
         "exe_builder": attr.label(
             allow_single_file = [".wasm"],
             mandatory = True,
