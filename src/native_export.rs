@@ -523,6 +523,19 @@ pub fn plan_with(
     library: &str,
     directives: &Directives,
 ) -> Result<LibraryInterface, Vec<ExportError>> {
+    // A scalar constant has no lowered body, so it is never an export (the
+    // hook and the Rust planner both see only the callable names).
+    let callable: BTreeSet<String> = public
+        .iter()
+        .filter(|name| {
+            !world
+                .functions
+                .get(*name)
+                .is_some_and(|f| crate::arrays::scalar_constant(f).is_some())
+        })
+        .cloned()
+        .collect();
+    let public = &callable;
     // SH4 swap point (#1286): the `plan` hook may plan the interface.
     if let Some(hook) = crate::codegen_swap::installed().plan
         && let Some(r) = hook(world, public, library, directives)
@@ -572,9 +585,12 @@ fn plan_native_impl(
     let mut errors = vec![];
     let mut functions = vec![];
     for (name, f) in &world.functions {
+        // A scalar constant has no lowered body (`ir::lower_functions` reads
+        // it as its value), so it is not a callable export.
         if name.contains("::")
             || world.elaboration.generated.contains_key(name)
             || !public.contains(name)
+            || crate::arrays::scalar_constant(f).is_some()
         {
             continue;
         }
