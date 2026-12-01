@@ -1055,6 +1055,10 @@ fn refusal_diagnostics_match_rust() {
             "fn main() -> u64 { if Isa::supported[Baseline128]() { let v: Vec[i64, 2] = Vec::splat(1); } 0 }",
         ),
         (
+            "equality generic op",
+            "fn id(x: i64) -> i64 { x } fn main() -> u64 { let a = id; let b = id; if a == b { 1 } else { 0 } }",
+        ),
+        (
             "first class continuation",
             "linear effect Ask { fn ask() -> i64; }
              fn main() -> i64 {
