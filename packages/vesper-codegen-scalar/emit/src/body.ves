@@ -7395,6 +7395,19 @@ fn has_runtime(inout m: Module) -> bool eff [Ffi[Cranelift]] {
     }
 }
 
+// Why `emit_body_words_why` declined a body: the check that did.
+pub const DECLINE_RETURNED_WORDS: u64 = 1;
+pub const DECLINE_EMPTY_HEADER_JIT: u64 = 2;
+pub const DECLINE_EMPTY_HEADER_FREESTANDING: u64 = 3;
+pub const DECLINE_EMPTY_HEADER_NO_RUNTIME: u64 = 4;
+pub const DECLINE_BOX_FREESTANDING: u64 = 5;
+pub const DECLINE_VTABLE_BY_VALUE: u64 = 6;
+pub const DECLINE_GROWS_FREESTANDING: u64 = 7;
+pub const DECLINE_GROWS_NO_RUNTIME: u64 = 8;
+pub const DECLINE_NO_CALLEE: u64 = 9;
+pub const DECLINE_FREES_FREESTANDING: u64 = 10;
+pub const DECLINE_FREES_NO_RUNTIME: u64 = 11;
+
 // The whole body of one planned function on the lent builder, whose
 // current block is the function's entry: HANDLED, DECLINED when a non-builtin
 // call is not one the walk makes directly, or BODY_ERROR when the words are
@@ -7411,6 +7424,18 @@ pub fn emit_body_words(
     sink args: ChunkSeq[u64],
     inout b: Builder,
     inout m: Module
+) -> u64 eff [Ffi[Cranelift]] {
+    let mut why: u64 = 0;
+    emit_body_words_why(sink args, inout b, inout m, inout why)
+}
+
+// `emit_body_words`, also naming in `why` the `DECLINE_*` check that
+// declined the body (0 when it did not).
+pub fn emit_body_words_why(
+    sink args: ChunkSeq[u64],
+    inout b: Builder,
+    inout m: Module,
+    inout why: u64
 ) -> u64 eff [Ffi[Cranelift]] {
     let count = args.len();
     let mut w = Words { args: args, at: 0 };
@@ -7573,6 +7598,7 @@ pub fn emit_body_words(
     let returned = w.next();
     let frame_words = if sret == invalid() { result_words } else { 0 };
     if returned != frame_words && returned != 0 {
+        why = DECLINE_RETURNED_WORDS;
         return DECLINED;
     }
     // A body that grows a sequence calls the sequence runtime (#2750): in
@@ -7611,6 +7637,7 @@ pub fn emit_body_words(
     }
     let jit = module_kind(in m) == module_jit();
     if (runtime & RUNTIME_EMPTY_HEADER) != 0 && jit {
+        why = DECLINE_EMPTY_HEADER_JIT;
         return DECLINED;
     }
     // A body that grows one, or reads the empty header first, defines the
@@ -7618,15 +7645,18 @@ pub fn emit_body_words(
     // #2909), as the walk does in a hosted object.
     if (runtime & RUNTIME_EMPTY_HEADER) != 0 && !jit {
         if module_kind(in m) == module_freestanding() {
+            why = DECLINE_EMPTY_HEADER_FREESTANDING;
             return DECLINED;
         }
         if nruntime == 0 && !has_runtime(inout m) {
+            why = DECLINE_EMPTY_HEADER_NO_RUNTIME;
             return DECLINED;
         }
     }
     // `fip_box_alloc` declines a freestanding image (no box runtime); a
     // hosted object gets it defined at the first allocation (`box_alloc`).
     if (runtime & RUNTIME_BOX) != 0 && !jit && module_kind(in m) == module_freestanding() {
+        why = DECLINE_BOX_FREESTANDING;
         return DECLINED;
     }
     // A vtable slot that needs an adapter (a by-value scalar `self`) is left
@@ -7634,19 +7664,23 @@ pub fn emit_body_words(
     for k in 0..vtable_words.len() {
         let word = at64(in vtable_words, k);
         if word != NO_CALLEE && (word & VTABLE_SITE) == 0 && (word & SLOT_BY_VALUE) != 0 {
+            why = DECLINE_VTABLE_BY_VALUE;
             return DECLINED;
         }
     }
     if (runtime & RUNTIME_GROWS) != 0 && !jit {
         if module_kind(in m) == module_freestanding() {
+            why = DECLINE_GROWS_FREESTANDING;
             return DECLINED;
         }
         if nruntime == 0 && !has_runtime(inout m) {
+            why = DECLINE_GROWS_NO_RUNTIME;
             return DECLINED;
         }
     }
     for k in 0..nc {
         if at64(in callees, k) == NO_CALLEE && !has_call(in builtin_calls, k) {
+            why = DECLINE_NO_CALLEE;
             return DECLINED;
         }
     }
@@ -7721,9 +7755,11 @@ pub fn emit_body_words(
     // its words. Without them, or in a freestanding image, the walk frees.
     if (runtime & RUNTIME_FREES) != 0 && module_kind(in m) != module_jit() {
         if module_kind(in m) == module_freestanding() {
+            why = DECLINE_FREES_FREESTANDING;
             return DECLINED;
         }
         if nruntime == 0 && !has_runtime(inout m) {
+            why = DECLINE_FREES_NO_RUNTIME;
             return DECLINED;
         }
     }
