@@ -1483,36 +1483,47 @@ pub fn plan(inout ctx: Cx, inout refusal: ChunkSeq[u8]) -> Plan eff [Fail[WErr]]
         ln: entry_labels.len()
     });
     let mut seen = ChunkSeq::new[u32]();
-    p_insts.reserve(8192);
-    p_vkeys.reserve(32768);
-    p_vvals.reserve(32768);
-    p_by_key.reserve(262144);
-    p_calls.reserve(262144);
-    p_labels.reserve(16384);
-    p_keys.reserve(8192);
-    p_host.reserve(4096);
-    p_handlers.reserve(2048);
-    p_clauses.reserve(4096);
-    p_hw.reserve(8192);
-    queue.reserve(262144);
-    qkeys.reserve(131072);
-    qvals.reserve(131072);
-    qlabels.reserve(131072);
-    seen.reserve(262144);
-    let max_names = add(ctx.names.len(), 32768);
-    let max_text = add(ctx.names.text_len(), 524288);
-    ctx.names.reserve_names(max_names, max_text);
-    let max_nodes = add(ctx.types.nodes.len(), 16384);
-    let max_items = add(ctx.types.items_len(), 32768);
-    let max_rows = add(ctx.types.rows.len(), 8192);
-    let max_effs = add(ctx.types.effs_len(), 16384);
-    ctx.types.reserve_types(max_nodes, max_items, max_rows, max_effs);
-    let mut scratch = ChunkSeq::new[u8]();
-    scratch.reserve(33554432);
     let scratch_end = stage2_heap_mark();
-    let scratch_base = wrapping_sub(scratch_end, 33554432);
-    let mut perm = stage2_heap_swap(scratch_base);
-    let mut scratch_mark = scratch_base;
+    let has_stage2_heap = scratch_end != 0;
+    let mut max_names: u64 = 0;
+    let mut max_text: u64 = 0;
+    let mut max_nodes: u64 = 0;
+    let mut max_items: u64 = 0;
+    let mut max_rows: u64 = 0;
+    let mut max_effs: u64 = 0;
+    let mut scratch = ChunkSeq::new[u8]();
+    let mut perm: u64 = 0;
+    let mut scratch_mark: u64 = 0;
+    if has_stage2_heap {
+        p_insts.reserve(8192);
+        p_vkeys.reserve(32768);
+        p_vvals.reserve(32768);
+        p_by_key.reserve(262144);
+        p_calls.reserve(262144);
+        p_labels.reserve(16384);
+        p_keys.reserve(8192);
+        p_host.reserve(4096);
+        p_handlers.reserve(2048);
+        p_clauses.reserve(4096);
+        p_hw.reserve(8192);
+        queue.reserve(262144);
+        qkeys.reserve(131072);
+        qvals.reserve(131072);
+        qlabels.reserve(131072);
+        seen.reserve(262144);
+        max_names = add(ctx.names.len(), 32768);
+        max_text = add(ctx.names.text_len(), 524288);
+        ctx.names.reserve_names(max_names, max_text);
+        max_nodes = add(ctx.types.nodes.len(), 16384);
+        max_items = add(ctx.types.items_len(), 32768);
+        max_rows = add(ctx.types.rows.len(), 8192);
+        max_effs = add(ctx.types.effs_len(), 16384);
+        ctx.types.reserve_types(max_nodes, max_items, max_rows, max_effs);
+        scratch.reserve(33554432);
+        let scratch_base = wrapping_sub(stage2_heap_mark(), 33554432);
+        perm = stage2_heap_swap(scratch_base);
+        scratch_mark = scratch_base;
+    }
     let mut head: u64 = 0;
     loop {
         if head >= queue.len() {
@@ -1765,70 +1776,90 @@ pub fn plan(inout ctx: Cx, inout refusal: ChunkSeq[u8]) -> Plan eff [Fail[WErr]]
             }
         }
         let inst_index = p_insts.len();
-        let scratch_at_inst = stage2_heap_swap(perm);
-        p_insts.push(Inst {
-            key: queued.key,
-            base: queued.base,
-            fn_index: fn_index,
-            v0: var_start,
-            vn: vars.len(),
-            role: queued.role,
-            handler: queued.handler,
-            op: queued.op,
-            c0: call_start,
-            cn: wrapping_sub(p_calls.len(), call_start),
-            l0: label_start,
-            ln: queued.ln
-        });
-        perm = stage2_heap_swap(scratch_at_inst);
-        set_by_symbol(inout p_by_key, queued.key, n32(inc(inst_index)));
-        if scratch_end != 0 && stage2_heap_mark() >= scratch_end {
-            Fail::raise(werr(K_LIMIT, 96, stage2_heap_mark()));
-        }
-        if ctx.names.mask_val() == n_mask
-            && ctx.names.len() < max_names
-            && ctx.names.text_len() < max_text
-            && ctx.types.t_mask() == n_tmask
-            && ctx.types.r_mask() == n_rmask
-            && ctx.types.nodes.len() < max_nodes
-            && ctx.types.items_len() < max_items
-            && ctx.types.rows.len() < max_rows
-            && ctx.types.effs_len() < max_effs
-            && p_insts.len() <= 8000
-            && p_vkeys.len() <= 32000
-            && p_vvals.len() <= 32000
-            && p_by_key.len() <= 260000
-            && p_calls.len() <= 260000
-            && p_labels.len() <= 16000
-            && p_keys.len() <= 8000
-            && p_host.len() <= 4000
-            && p_handlers.len() <= 2000
-            && p_clauses.len() <= 4000
-            && p_hw.len() <= 8000
-            && queue.len() <= 260000
-            && qkeys.len() <= 130000
-            && qvals.len() <= 130000
-            && qlabels.len() <= 130000
-            && seen.len() <= 260000
-        {
-            let mut old_cx = dummy_cx(ctx.known, ctx.syms);
-            swap(inout ctx, inout old_cx);
-            let (rebuilt, next_perm) = rebuild_cx(
-                sink old_cx,
-                scratch_mark,
-                perm,
-                n_nodes,
-                n_rows,
-                n_effs
-            );
-            let mut new_cx = rebuilt;
-            perm = next_perm;
-            swap(inout ctx, inout new_cx);
+        if has_stage2_heap {
+            let scratch_at_inst = stage2_heap_swap(perm);
+            p_insts.push(Inst {
+                key: queued.key,
+                base: queued.base,
+                fn_index: fn_index,
+                v0: var_start,
+                vn: vars.len(),
+                role: queued.role,
+                handler: queued.handler,
+                op: queued.op,
+                c0: call_start,
+                cn: wrapping_sub(p_calls.len(), call_start),
+                l0: label_start,
+                ln: queued.ln
+            });
+            perm = stage2_heap_swap(scratch_at_inst);
+            set_by_symbol(inout p_by_key, queued.key, n32(inc(inst_index)));
+            if stage2_heap_mark() >= scratch_end {
+                Fail::raise(werr(K_LIMIT, 96, stage2_heap_mark()));
+            }
+            if ctx.names.mask_val() == n_mask
+                && ctx.names.len() < max_names
+                && ctx.names.text_len() < max_text
+                && ctx.types.t_mask() == n_tmask
+                && ctx.types.r_mask() == n_rmask
+                && ctx.types.nodes.len() < max_nodes
+                && ctx.types.items_len() < max_items
+                && ctx.types.rows.len() < max_rows
+                && ctx.types.effs_len() < max_effs
+                && p_insts.len() <= 8000
+                && p_vkeys.len() <= 32000
+                && p_vvals.len() <= 32000
+                && p_by_key.len() <= 260000
+                && p_calls.len() <= 260000
+                && p_labels.len() <= 16000
+                && p_keys.len() <= 8000
+                && p_host.len() <= 4000
+                && p_handlers.len() <= 2000
+                && p_clauses.len() <= 4000
+                && p_hw.len() <= 8000
+                && queue.len() <= 260000
+                && qkeys.len() <= 130000
+                && qvals.len() <= 130000
+                && qlabels.len() <= 130000
+                && seen.len() <= 260000
+            {
+                let mut old_cx = dummy_cx(ctx.known, ctx.syms);
+                swap(inout ctx, inout old_cx);
+                let (rebuilt, next_perm) = rebuild_cx(
+                    sink old_cx,
+                    scratch_mark,
+                    perm,
+                    n_nodes,
+                    n_rows,
+                    n_effs
+                );
+                let mut new_cx = rebuilt;
+                perm = next_perm;
+                swap(inout ctx, inout new_cx);
+            } else {
+                scratch_mark = stage2_heap_mark();
+            }
         } else {
-            scratch_mark = stage2_heap_mark();
+            p_insts.push(Inst {
+                key: queued.key,
+                base: queued.base,
+                fn_index: fn_index,
+                v0: var_start,
+                vn: vars.len(),
+                role: queued.role,
+                handler: queued.handler,
+                op: queued.op,
+                c0: call_start,
+                cn: wrapping_sub(p_calls.len(), call_start),
+                l0: label_start,
+                ln: queued.ln
+            });
+            set_by_symbol(inout p_by_key, queued.key, n32(inc(inst_index)));
         }
     }
-    let _ = stage2_heap_swap(perm);
+    if has_stage2_heap {
+        let _ = stage2_heap_swap(perm);
+    }
     Plan {
         insts: p_insts,
         vkeys: p_vkeys,
