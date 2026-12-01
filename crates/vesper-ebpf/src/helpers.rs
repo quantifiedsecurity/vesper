@@ -70,6 +70,19 @@ pub fn gpl_compatible(license: &str) -> bool {
 }
 
 pub fn name(id: i32) -> Option<&'static str> {
+    #[cfg(vesper_port)]
+    {
+        let idx = crate::port_binding::helpers_name_index(id) as usize;
+        SUPPORTED.get(idx).map(|(_, n)| *n)
+    }
+    #[cfg(not(vesper_port))]
+    {
+        name_reference(id)
+    }
+}
+
+#[doc(hidden)]
+pub fn name_reference(id: i32) -> Option<&'static str> {
     SUPPORTED.iter().find(|(i, _)| *i == id).map(|(_, n)| *n)
 }
 

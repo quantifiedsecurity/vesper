@@ -819,3 +819,47 @@ fn elf_map_fields_abba() {
         ratios[EPOCHS - 1]
     );
 }
+
+#[test]
+fn helpers_name_matches_reference() {
+    use vesper_ebpf::helpers::{SUPPORTED, name, name_reference};
+    for &(id, _) in SUPPORTED {
+        assert_eq!(name(id), name_reference(id), "id={id}");
+    }
+    for id in [-1, 0, 4, 6, 9, 45, 99, 180, 182, 999] {
+        assert_eq!(name(id), name_reference(id), "id={id}");
+    }
+}
+
+#[test]
+#[ignore = "ABBA benchmark"]
+fn helpers_name_abba() {
+    use vesper_ebpf::helpers::{LOOP, name, name_reference};
+    const ITERS: usize = 5000;
+    const EPOCHS: usize = 15;
+    let time = |f: &dyn Fn()| {
+        let t = std::time::Instant::now();
+        for _ in 0..ITERS {
+            f();
+        }
+        t.elapsed().as_secs_f64()
+    };
+    let port = || {
+        std::hint::black_box(name(std::hint::black_box(LOOP)));
+    };
+    let rust = || {
+        std::hint::black_box(name_reference(std::hint::black_box(LOOP)));
+    };
+    let mut ratios = Vec::new();
+    for _ in 0..EPOCHS {
+        let (a1, b1, b2, a2) = (time(&port), time(&rust), time(&rust), time(&port));
+        ratios.push((a1 + a2) / (b1 + b2));
+    }
+    ratios.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    println!(
+        "helpers::name port/rust median {:.3}x [{:.3}, {:.3}]",
+        ratios[EPOCHS / 2],
+        ratios[0],
+        ratios[EPOCHS - 1]
+    );
+}

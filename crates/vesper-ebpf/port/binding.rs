@@ -1178,6 +1178,7 @@ unsafe extern "C" {
     fn vesper_ebpf_elf_program_section(prog_type: i64, attach: *mut u64) -> i64;
     fn vesper_ebpf_helpers_allowed(prog_type: *mut u64, id: i64) -> i64;
     fn vesper_ebpf_helpers_gpl_compatible(license: *mut u64) -> i64;
+    fn vesper_ebpf_helpers_name_index(id: i64) -> i64;
     fn vesper_ebpf_insn_decode(result: *mut u64, pc: i64, len: i64, lo: *mut u64, hi: *mut u64, fail: *mut u64) -> i64;
     fn vesper_ebpf_insn_decode_all(slots: *mut u64, fail: *mut u64) -> i64;
     fn vesper_ebpf_insn_encode(result: *mut u64, i: *mut u64) -> i64;
@@ -1525,6 +1526,15 @@ pub fn helpers_gpl_compatible(license: &str) -> bool {
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_str(license, |view_license| unsafe { vesper_ebpf_helpers_gpl_compatible(view_license) });
     raw != 0
+}
+
+/// Calls `helpers_name_index` of the Vesper library `ebpf` (`vesper_ebpf_helpers_name_index`).
+pub fn helpers_name_index(id: i32) -> u64 {
+    // SAFETY: `vesper_ebpf_helpers_name_index` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_ebpf_helpers_name_index(id as i64) };
+    raw as u64
 }
 
 /// Calls `insn_decode` of the Vesper library `ebpf` (`vesper_ebpf_insn_decode`).
