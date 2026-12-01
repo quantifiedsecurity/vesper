@@ -163,6 +163,7 @@ copy struct ActiveResume {
 
 const VERIFICATION_STATE_PREFIX: Str = "$proof_handler_state";
 const SCALAR_STATE_PAIR: u64 = 2;
+const INTEGER_SUFFIX_PREFIX: Str = "widen_";
 const MAX_SCALAR_CLAUSE_DEPTH: u64 = 32;
 
 pub fn verification_handler_state(in names: Names, symbol: u32) -> bool {
@@ -978,6 +979,40 @@ fn put_args(inout l: L, in args: ChunkSeq[Arg]) {
 
 // ----- expressions ------------------------------------------------------------------
 
+// The parser represents a suffixed integer literal as a unary widening
+// wrapper. Its checked result type determines the interpretation of the word.
+fn suffixed_word(in l: L, ex: Ex) -> Option[(Ex, u32)] {
+    let literal = l.ast.ex(ex.b);
+    if literal.kind != X_LITERAL
+        || (literal.a != Lit::Int && literal.a != Lit::WideInt)
+        || literal.c != 0
+    {
+        return Option::None;
+    }
+    let ty = span_type(in l, ex.s0, ex.s1);
+    if l.ctx.types.kind(ty) != TyKind::Named || l.ctx.types.arity(ty) != 0 {
+        return Option::None;
+    }
+    let name = l.ctx.types.name(ty);
+    let known = l.ctx.world.k;
+    if name != known.u8_
+        && name != known.u16_
+        && name != known.u32_
+        && name != known.u64_
+        && name != known.i64_
+    {
+        return Option::None;
+    }
+    let mut spelling = ChunkSeq::new[u8]();
+    spelling.extend(in INTEGER_SUFFIX_PREFIX.as_bytes());
+    name_bytes(in l, name, inout spelling);
+    if l.ctx.names.spells(n32(ex.a), in spelling.as_slice()) {
+        Option::Some((literal, ty))
+    } else {
+        Option::None
+    }
+}
+
 // `Lower::expr`.
 pub fn expr(inout l: L, id: u64) -> u32 {
     let ex = l.ast.ex(id);
@@ -1118,6 +1153,13 @@ pub fn expr(inout l: L, id: u64) -> u32 {
         return emit(inout l, Op::Index, ops_start, ex.s0, ex.s1);
     }
     if kind == X_UNARY {
+        if l.verification_matches {
+            if let Option::Some((literal, ty)) = suffixed_word(in l, ex) {
+                let start = l.operands.len();
+                put_literal(inout l, literal.a, literal.b, literal.c);
+                return emit_at(inout l, Op::Const, start, ex.s0, ex.s1, ty);
+            }
+        }
         if l.ctx.names.spells(n32(ex.a), in "*".as_bytes()) {
             let operand = l.ast.ex(ex.b);
             let ty = span_type(in l, operand.s0, operand.s1);
