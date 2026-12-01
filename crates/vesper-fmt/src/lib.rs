@@ -995,6 +995,14 @@ fn gap(previous: Piece<'_>, current: Piece<'_>, block: bool, after_block: bool) 
     // Calls, tuple-struct patterns, macro invocations and generic arguments
     // attach to what they apply to; after a keyword or operator they are a
     // separate parenthesized/bracketed operand.
+    if previous.kind == K::Lower
+        && previous.text == "yield"
+        && !current.glued
+        && matches!(current.kind, K::LParen | K::LBracket)
+    {
+        // Adjacency distinguishes a call or index from a suspension.
+        return Gap::Space;
+    }
     if matches!(current.kind, K::LParen | K::LBracket)
         && (ends_operand(previous.kind) || matches!(previous.kind, K::Bang | K::Fn))
     {

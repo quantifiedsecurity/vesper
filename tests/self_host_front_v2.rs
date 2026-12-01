@@ -91,6 +91,8 @@ fn tree_rows(
             "E0001" => 1,
             "E0002" => 2,
             "E0003" => 3,
+            "E0220" => 220,
+            "E0222" => 222,
             other => panic!("unexpected parser code {other}"),
         };
         t.diagnostics.push((
@@ -303,6 +305,25 @@ fn compare(source: &str) -> Option<String> {
     let rust = rust_tables(source);
     let vesper = vesper_tables(source);
     (rust != vesper).then(|| first_difference(source, &rust, &vesper))
+}
+
+#[test]
+fn generator_syntax_matches_the_rust_cst() {
+    for source in [
+        "pub affine gen fn values() -> i64 { yield 1; }",
+        "gen fn children() -> i64 { yield 1; } gen fn f() -> i64 { yield from children(); }",
+        "fn f() { let g = gen -> i64 { yield 1; }; let mut g = g; for n in inout g { n; } }",
+        "copy struct Holder { value: i64 } impl Holder { pub gen fn one(in self) -> i64 { yield self.value; } }",
+        "fn gen() -> i64 { let yield = 1; yield }",
+        "fn yield(x: i64) -> i64 { x } gen fn f() -> (i64, i64) { yield (1, 2); }",
+        "fn f() { yield 1; }",
+        "gen fn f() -> i64 { return 1; }",
+        "gen fn f() { let call = || { yield; }; }",
+        "gen fn f() { handle Ping in { yield; } with { ping(k) => k(()), } }",
+    ] {
+        let difference = compare(source);
+        assert!(difference.is_none(), "{source}: {difference:?}");
+    }
 }
 
 /// Every `.ves` file under the repository root, sorted.

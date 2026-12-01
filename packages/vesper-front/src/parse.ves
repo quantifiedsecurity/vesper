@@ -1134,6 +1134,7 @@ fn import_root(in p: P, n: u64) -> bool {
 // The item kinds `pub` may precede in `Parser::declaration`.
 fn pub_item_follows(in p: P) -> bool {
     at_word(in p, 1, w_trait())
+        || at_generator_item(in p, 1)
         || (at_word(in p, 1, w_const()) && nth(in p, 2) == k_upper())
         || (at_word(in p, 1, w_type()) && nth(in p, 2) == k_upper())
         || at_word(in p, 1, w_model())
@@ -1308,6 +1309,10 @@ fn declaration(inout p: P) -> bool {
         model_decl(inout p);
         return true;
     }
+    if at_generator_item(in p, 0) {
+        generator_function(inout p);
+        return true;
+    }
     let mut tiled = false;
     if at_word(in p, 0, w_tiled()) && nth(in p, 1) == k_l_paren() {
         bump(inout p);
@@ -1457,10 +1462,17 @@ fn declaration(inout p: P) -> bool {
         }
         expect(inout p, k_l_brace());
         loop {
-            if !at_method(in p) {
+            let public_generator = at_word(in p, 0, w_pub()) && at_generator_item(in p, 1);
+            if public_generator || at_generator_item(in p, 0) {
+                if public_generator {
+                    bump(inout p);
+                }
+                generator_function(inout p);
+            } else if at_method(in p) {
+                method(inout p);
+            } else {
                 break;
             }
-            method(inout p);
         }
         expect(inout p, k_r_brace());
         rows_restore(inout p, rows);
@@ -1468,6 +1480,90 @@ fn declaration(inout p: P) -> bool {
     } else {
         false
     }
+}
+
+fn generator_keyword(inout p: P) {
+    trivia(inout p);
+    start_node(inout p, NodeKind::GeneratorKeyword);
+    bump(inout p);
+    finish_node(inout p);
+}
+
+fn generator_head(in p: P, at: u64) -> u64 {
+    if is_mode_kind(nth(in p, at)) {
+        inc(at)
+    } else {
+        at
+    }
+}
+
+fn at_generator_item(in p: P, at: u64) -> bool {
+    let head = generator_head(in p, at);
+    at_lower(in p, head, in "gen") && nth(in p, inc(head)) == k_fn()
+}
+
+fn at_generator_expression(in p: P) -> bool {
+    let head = generator_head(in p, 0);
+    let next = nth(in p, inc(head));
+    at_lower(in p, head, in "gen")
+        && (next == k_arrow() || next == k_eff() || (next == k_l_brace() && !p.no_struct))
+}
+
+const SYNTAX_DIAGNOSTIC: u8 = 2;
+const GENERATOR_RETURN_DIAGNOSTIC: u8 = 220;
+const YIELD_CONTEXT_DIAGNOSTIC: u8 = 222;
+
+fn generator_diagnostic(inout p: P, code: u8, start: u64, end: u64, in message: String) {
+    if diag_open(inout p, start, end) {
+        p.d.code.try_set(p.d.code.len() -% 1, code);
+        p.d.text.extend(in message.as_bytes());
+    }
+}
+
+fn generator_mode(inout p: P) {
+    let start = cur_start(in p);
+    let end = tend(in p, idx(in p, 0));
+    let copy_mode = at(in p, k_copy());
+    mode(inout p);
+    generator_keyword(inout p);
+    if copy_mode {
+        generator_diagnostic(
+            inout p,
+            SYNTAX_DIAGNOSTIC,
+            start,
+            end,
+            in "a generator must be affine or linear"
+        );
+    }
+}
+
+fn generator_block(inout p: P) -> Ex {
+    let saved = p.in_generator;
+    p.in_generator = true;
+    let body = block(inout p);
+    p.in_generator = saved;
+    body
+}
+
+fn generator_function(inout p: P) {
+    generator_mode(inout p);
+    let rows = p.rows_trail.len();
+    let values = p.vals_trail.len();
+    function_header(inout p);
+    generator_block(inout p);
+    rows_restore(inout p, rows);
+    vals_restore(inout p, values);
+}
+
+fn inline_generator(inout p: P) -> Ex {
+    let start = cur_start(in p);
+    generator_mode(inout p);
+    if eat(inout p, k_arrow()) {
+        ty(inout p);
+    }
+    effects(inout p);
+    let body = generator_block(inout p);
+    ex(x_closure(), start, last_end(in p), body.h)
 }
 
 // `Parser::function_header`; whether the function is generic.
@@ -2504,7 +2600,11 @@ fn expr_inner(inout p: P) -> Ex {
     let k = tk(in p, cur);
     let w = if k == k_lower() { tword(in p, cur) } else { 0 };
     let e = if k == k_handle() && handle_starts(in p) {
-        handle_expr(inout p)
+        let saved = p.in_generator;
+        p.in_generator = false;
+        let body = handle_expr(inout p);
+        p.in_generator = saved;
+        body
     } else if scoped_model_starts(in p) {
         let start = cur_start(in p);
         bump(inout p);
@@ -2534,6 +2634,8 @@ fn expr_inner(inout p: P) -> Ex {
         let start = cur_start(in p);
         bump(inout p);
         ex(x_continue(), start, last_end(in p), 0)
+    } else if at_yield(in p) {
+        yield_expr(inout p)
     } else if k == k_return() {
         jump_expr(inout p, true)
     } else if k == k_pipe() || k == k_or() {
@@ -2549,6 +2651,67 @@ fn expr_inner(inout p: P) -> Ex {
 
 fn scoped_model_starts(in p: P) -> bool {
     at(in p, k_with()) && at_word(in p, 1, w_model())
+}
+
+fn yield_operand_after_binding(k: u8) -> bool {
+    k == k_lower()
+        || k == k_upper()
+        || k == k_self_kw()
+        || k == k_int()
+        || k == k_suffixed_int()
+        || k == k_float()
+        || k == k_suffixed_float()
+        || k == k_string()
+        || k == k_true()
+        || k == k_false()
+        || k == k_l_brace()
+        || k == k_if()
+        || k == k_match()
+}
+
+fn at_yield(in p: P) -> bool {
+    if !at_lower(in p, 0, in "yield") {
+        return false;
+    }
+    let next = nth(in p, 1);
+    if next == k_dot() || next == k_colon_colon() || next == k_eq() {
+        return false;
+    }
+    let token = idx(in p, 0);
+    if (next == k_l_paren() || next == k_l_bracket())
+        && tstart(in p, idx(in p, 1)) == tend(in p, token)
+    {
+        return false;
+    }
+    ! bound(in p, tsym(in p, token))
+        || p.in_generator && (next == k_l_paren() || next == k_l_bracket())
+        || yield_operand_after_binding(next)
+}
+
+fn yield_expr(inout p: P) -> Ex {
+    let start = cur_start(in p);
+    generator_keyword(inout p);
+    if at_lower(in p, 0, in "from") && !jump_end(nth(in p, 1)) {
+        generator_keyword(inout p);
+        eat(inout p, k_inout());
+    }
+    let height = if jump_end(kind(in p)) {
+        0
+    } else {
+        let value = expr(inout p);
+        value.h
+    };
+    let end = last_end(in p);
+    if !p.in_generator {
+        generator_diagnostic(
+            inout p,
+            YIELD_CONTEXT_DIAGNOSTIC,
+            start,
+            end,
+            in "`yield` is only allowed in a generator body outside closures and handlers"
+        );
+    }
+    ex(x_unary(), start, end, height)
 }
 
 fn loop_expr(inout p: P) -> Ex {
@@ -2631,6 +2794,23 @@ fn for_expr(inout p: P) -> Ex {
     let mark = p.binds.len();
     pattern(inout p);
     expect(inout p, k_in());
+    if eat(inout p, k_inout()) {
+        let old = p.no_struct;
+        p.no_struct = true;
+        let place = postfix(inout p, false);
+        p.no_struct = old;
+        if place.k != x_name() && (place.k != x_field() || place.path == 0) {
+            generator_diagnostic(
+                inout p,
+                SYNTAX_DIAGNOSTIC,
+                widen_u64(place.start),
+                widen_u64(place.end),
+                in "expected a name or field path after 'for … in inout'"
+            );
+        }
+        let body = condition_block(inout p, mark);
+        return ex(x_loop(), start, last_end(in p), hmax(place.h, body.h));
+    }
     let old = p.no_struct;
     p.no_struct = true;
     let first = binary(inout p, 3);
@@ -2658,6 +2838,15 @@ fn jump_expr(inout p: P, ret: bool) -> Ex {
         0
     } else {
         let v = expr(inout p);
+        if ret && p.in_generator {
+            generator_diagnostic(
+                inout p,
+                GENERATOR_RETURN_DIAGNOSTIC,
+                widen_u64(v.start),
+                widen_u64(v.end),
+                in "a generator can only return without a value. Use `yield` to produce an item."
+            );
+        }
         v.h
     };
     ex(if ret { x_return() } else { x_break() }, start, last_end(in p), h)
@@ -2772,7 +2961,10 @@ fn closure(inout p: P) -> Ex {
     }
     let outer = p.vals_trail.len();
     bind_values(inout p, mark);
+    let saved = p.in_generator;
+    p.in_generator = false;
     let body = expr(inout p);
+    p.in_generator = saved;
     vals_restore(inout p, outer);
     ex(x_closure(), start, last_end(in p), body.h)
 }
@@ -3381,6 +3573,9 @@ fn primary(inout p: P) -> Ex {
 
 fn primary_inner(inout p: P) -> Ex {
     let start = cur_start(in p);
+    if at_generator_expression(in p) {
+        return inline_generator(inout p);
+    }
     let k = kind(in p);
     let (lit, _) = literal(inout p);
     if lit != 0 {
@@ -3889,6 +4084,7 @@ fn parse_tokens_new(
         pos: 0,
         ev: ChunkSeq::with_capacity[u32](add(ntok, ntok >> 1)),
         no_struct: false,
+        in_generator: false,
         conditional_pattern: false,
         rows: ChunkSeq::new[u32](),
         rows_trail: ChunkSeq::new[u32](),

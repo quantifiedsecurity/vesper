@@ -146,6 +146,18 @@ fn is_macro_source(source: &str) -> bool {
 }
 
 #[test]
+fn generator_formatting_preserves_yield_and_call_adjacency() {
+    let source = "fn yield(x:i64)->i64{x} pub gen fn pair()->(i64,i64){yield (1,2);} fn f(){let g=gen -> (i64,i64){yield (3,4);};let mut g=g;for (a,_) in inout g{yield(a);}}";
+    let limits = Limits::default();
+    let seed = fmt_seed::format_source(source, seed_limits(limits)).unwrap();
+    let port = port_format_source(source, limits).unwrap().unwrap();
+    assert_eq!(port.output, seed.output);
+    assert!(port.output.contains("yield (1, 2)"));
+    assert!(port.output.contains("yield (3, 4)"));
+    assert!(port.output.contains("yield(a)"));
+}
+
+#[test]
 fn imported_call_sugar_formats_in_the_port() {
     let source = "use self::helpers::{twice};fn f()->u64{twice!(21)}";
     let limits = Limits::default();

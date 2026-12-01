@@ -1238,6 +1238,16 @@ fn pattern_conditions_match_rust_parse() {
 }
 
 #[test]
+fn borrowed_stream_loops_lower_like_rust() {
+    for source in [
+        "fn f(inout source: Source) { for item in inout source { item; } }",
+        "fn f(inout source: Sources) { for (a, b) in inout source.field { a; b; break; } }",
+    ] {
+        assert_eq!(compare(source), None);
+    }
+}
+
+#[test]
 fn core_while_matches_rust_parse() {
     assert_eq!(
         compare("fn f(x: u64, limit: u64) { while x < limit && x != 0 { x -= 1; } }"),
