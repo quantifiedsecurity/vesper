@@ -16,10 +16,10 @@ use @vesper/ast::lower::{
 use self::{bind};
 use self::load::{fn_at, tr};
 use self::rename::{constant_definition};
-use self::resolve::{qualified, sugar_name};
+use self::resolve::{name_of, qualified, sugar_name};
 use self::state::{
     St, at8, at32, at64, const_of, const_prefix, inc, kind_value, n32, none, pair, push_sym,
-    sym_len, sym_path_split, sym_slice, sym_starts, w
+    sym_byte, sym_len, sym_path_split, sym_slice, sym_starts, w
 };
 
 const STEP_LITERAL: u8 = 1;
@@ -263,6 +263,40 @@ fn expression(
 }
 
 const BOOLEAN_TYPE: Str = "bool";
+const PATH_SEPARATOR_BYTE: u8 = b':';
+const PATH_SEPARATOR_LEN: u64 = 2;
+
+fn register_constant(inout loader: St, module: u32, source: u32, lowered: u32) {
+    if loader.constant_items.insert(pair(module, source), lowered).is_some() {
+        return;
+    }
+    let len = sym_len(in loader, source);
+    let mut last = len;
+    let mut i: u64 = 0;
+    while inc(i) < len {
+        if sym_byte(in loader, source, i) == PATH_SEPARATOR_BYTE
+            && sym_byte(in loader, source, inc(i)) == PATH_SEPARATOR_BYTE
+        {
+            let prefix = sym_slice(inout loader, source, 0, i);
+            loader.own_prefix.insert(pair(module, prefix), 1);
+            last = i;
+            i = wrapping_add(i, PATH_SEPARATOR_LEN);
+        } else {
+            i = inc(i);
+        }
+    }
+    if last < len {
+        let group = sym_slice(inout loader, source, 0, last);
+        let first = wrapping_add(last, PATH_SEPARATOR_LEN);
+        let member = sym_slice(inout loader, source, first, len);
+        let key = pair(module, group);
+        let next = loader.group_head.get(key).unwrap_or(none());
+        loader.group_head.insert(key, n32(loader.group_member.len()));
+        loader.group_member.push(member);
+        loader.group_const.push(lowered);
+        loader.group_next.push(next);
+    }
+}
 
 pub fn collect_constants(inout loader: St, in lowered: L, module: u32) {
     if lowered.constants.len() == 0 {
@@ -281,6 +315,8 @@ pub fn collect_constants(inout loader: St, in lowered: L, module: u32) {
         };
         let f = fn_at(in lowered.ast, declaration.function);
         let name = tr(inout loader, in lowered.ast, f.name);
+        let source = tr(inout loader, in lowered.ast, declaration.name);
+        register_constant(inout loader, module, source, name);
         let local_ty = type_name(in lowered.ast, declaration.ty);
         let ty = tr(inout loader, in lowered.ast, local_ty);
         let untyped = if declaration.untyped { 1 } else { 0 };
@@ -355,12 +391,15 @@ pub fn collect_constants(inout loader: St, in lowered: L, module: u32) {
 
 // Resolve in the same module scope used by the renamer.
 fn reference(inout loader: St, module: u32, name: u32, definition: u32) -> u32 {
-    let local = const_of(inout loader, name);
     let scope = if definition == none() {
         module
     } else {
         definition
     };
+    if let Option::Some(symbol) = loader.constant_items.get(pair(scope, name)) {
+        return name_of(inout loader, pair(scope, symbol));
+    }
+    let local = const_of(inout loader, name);
     if definition == none() {
         match loader.names.get(local) {
             Option::Some(binding) => return binding.lowered,

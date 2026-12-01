@@ -2122,19 +2122,19 @@ impl Kind {
 /// One module's declared names.
 struct Table {
     items: BTreeMap<String, Kind>,
+    constants: BTreeMap<String, String>,
     public: BTreeSet<String>,
 }
 impl Table {
-    /// The members `M` of the value enum `group` (its constants
-    /// `const$group::M`), or `None` when the module declares no such enum.
-    fn group(&self, group: &str) -> Option<Vec<String>> {
-        let prefix = format!("{CONST_PREFIX}{group}::");
+    /// The names and backend symbols of a value enum's members.
+    fn group(&self, group: &str) -> Option<Vec<(&str, &str)>> {
+        let prefix = format!("{group}::");
         let members = self
-            .items
+            .constants
             .range(prefix.clone()..)
             .take_while(|(n, _)| n.starts_with(&prefix))
-            .map(|(n, _)| n[prefix.len()..].to_owned())
-            .filter(|m| !m.contains("::"))
+            .map(|(n, symbol)| (&n[prefix.len()..], symbol.as_str()))
+            .filter(|(m, _)| !m.contains("::"))
             .collect::<Vec<_>>();
         (!members.is_empty()).then_some(members)
     }
@@ -2200,6 +2200,18 @@ impl<'a> Resolver<'a> {
                                     .keys()
                                     .map(|n| (n.clone(), Kind::Sugar)),
                             )
+                            .collect(),
+                        constants: m
+                            .parsed
+                            .items
+                            .iter()
+                            .filter_map(|item| match item {
+                                Item::Function(f) => f
+                                    .name
+                                    .strip_prefix(CONST_PREFIX)
+                                    .map(|name| (name.to_owned(), f.name.clone())),
+                                _ => None,
+                            })
                             .collect(),
                         public: m
                             .parsed
@@ -2463,17 +2475,14 @@ impl<'a> Resolver<'a> {
         span: Span,
     ) -> Result<(ItemKey, Kind), Diagnostic> {
         let key = (pkg, path.to_vec());
-        // A constant `NAME` (or a value enum member `E::M`) is the function
-        // `const$NAME`.
-        let constant = format!("{CONST_PREFIX}{name}");
-        let item = match self.tables.get(&key) {
-            Some(t) if !t.items.contains_key(name) && t.items.contains_key(&constant) => {
-                constant.as_str()
-            }
-            _ => name,
-        };
         if let Some(table) = self.tables.get(&key)
-            && let Some(&kind) = table.items.get(item)
+            && let Some((item, kind)) =
+                table.items.get(name).map(|kind| (name, *kind)).or_else(|| {
+                    table
+                        .constants
+                        .get(name)
+                        .map(|symbol| (symbol.as_str(), Kind::Value))
+                })
         {
             if !same_module && !table.public.contains(item) {
                 return Err(Diagnostic::new(
@@ -2528,9 +2537,8 @@ impl<'a> Resolver<'a> {
             && let Some(members) = table.group(name)
         {
             let mut out = vec![];
-            for m in members {
-                let item = format!("{CONST_PREFIX}{name}::{m}");
-                if !same_module && !table.public.contains(&item) {
+            for (member, item) in members {
+                if !same_module && !table.public.contains(item) {
                     return Some(Err(Diagnostic::new(
                         PRIVATE_ITEM,
                         format!("value enum '{name}' is private to module {module_shown}"),
@@ -2538,7 +2546,7 @@ impl<'a> Resolver<'a> {
                     )
                     .with_help("mark the enum `pub` to export it")));
                 }
-                out.push((m, (pkg, path.to_vec(), item)));
+                out.push((member.to_owned(), (pkg, path.to_vec(), item.to_owned())));
             }
             return Some(Ok(out));
         }
@@ -2679,10 +2687,9 @@ impl<'a> Resolver<'a> {
         written: &str,
     ) -> Option<String> {
         let name = written.strip_prefix(CONST_PREFIX).unwrap_or(written);
-        let local = format!("{CONST_PREFIX}{name}");
         let module_key = (package, module.path.clone());
-        if self.tables[&module_key].items.contains_key(&local) {
-            return Some(self.name_of(&(package, module.path.clone(), local)));
+        if let Some(local) = self.tables[&module_key].constants.get(name) {
+            return Some(self.name_of(&(package, module.path.clone(), local.clone())));
         }
         if is_qualified(name)
             || name
