@@ -1397,6 +1397,95 @@ impl Analyzer {
                     } else {
                         PointerAccess::In
                     };
+                    #[cfg(feature = "vesper-port")]
+                    {
+                        let inner_kind = match &**inner {
+                            RTy::Scalar(_) => 0u8,
+                            RTy::Named(_) => 1,
+                            RTy::Slice(_) | RTy::Str => 2,
+                            _ => 3,
+                        };
+                        let is_known_struct =
+                            matches!(&**inner, RTy::Named(n) if self.structs.contains_key(n));
+                        match crate::binding::migrate_rust_classify_ref_param(
+                            p.static_ref,
+                            inner_kind,
+                            is_known_struct,
+                        ) {
+                            0 => sys_refuse(
+                                (
+                                    RefusalReason::PointerParameter,
+                                    format!(
+                                        "`{}`: a static or lifetime-bounded borrow may be kept by the callee, so it is not a `nocapture` pointer",
+                                        p.name
+                                    ),
+                                ),
+                                &mut sys_err,
+                            ),
+                            1 => {
+                                let RTy::Scalar(e) = &**inner else {
+                                    unreachable!("class 1 requires RTy::Scalar");
+                                };
+                                sys_params.push((
+                                    pname.clone(),
+                                    SysParam::Pointer {
+                                        pointee: SysPointee::Scalar(*e),
+                                        access,
+                                        nullable: false,
+                                    },
+                                ));
+                            }
+                            2 => {
+                                let RTy::Named(n) = &**inner else {
+                                    unreachable!("class 2 requires RTy::Named");
+                                };
+                                sys_params.push((
+                                    pname.clone(),
+                                    SysParam::Pointer {
+                                        pointee: SysPointee::Struct(n.clone()),
+                                        access,
+                                        nullable: false,
+                                    },
+                                ));
+                            }
+                            3 => {
+                                let RTy::Named(n) = &**inner else {
+                                    unreachable!("class 3 requires RTy::Named");
+                                };
+                                sys_refuse(
+                                    (
+                                        RefusalReason::PointerParameter,
+                                        format!(
+                                            "`{}`: borrowed `{n}` is not an integer or wire struct; point to its integer carrier",
+                                            p.name
+                                        ),
+                                    ),
+                                    &mut sys_err,
+                                );
+                            }
+                            4 => sys_refuse(
+                                (
+                                    RefusalReason::NotCAbi,
+                                    format!(
+                                        "`{}`: Rust slices are fat pointers, not C ABI values; use an annotated pointer and length",
+                                        p.name
+                                    ),
+                                ),
+                                &mut sys_err,
+                            ),
+                            _ => sys_refuse(
+                                (
+                                    RefusalReason::Aggregate,
+                                    format!(
+                                        "`{}`: borrowed aggregates are not modelled by .vsys",
+                                        p.name
+                                    ),
+                                ),
+                                &mut sys_err,
+                            ),
+                        }
+                    }
+                    #[cfg(not(feature = "vesper-port"))]
                     match &**inner {
                         _ if p.static_ref => sys_refuse(
                             (
@@ -1515,6 +1604,71 @@ impl Analyzer {
         matches!(t, RTy::Named(n) if self.enum_carriers.get(n).is_some_and(|c| c.is_ok()))
     }
 
+    #[cfg(feature = "vesper-port")]
+    fn sys_value(&self, t: &RTy) -> Result<SysValue, Why> {
+        let (rty_kind, enum_state) = match t {
+            RTy::Unit => (0u8, 0u8),
+            RTy::Scalar(_) => (1, 0),
+            RTy::Bool => (2, 0),
+            RTy::Prim(_, _) => (3, 0),
+            RTy::Named(n) => match self.enum_carriers.get(n) {
+                Some(Ok(_)) => (4, 1),
+                Some(Err(_)) => (4, 2),
+                None => (4, 0),
+            },
+            _ => (5, 0),
+        };
+        Ok(
+            match crate::binding::migrate_rust_classify_sys_value(rty_kind, enum_state) {
+                0 => SysValue::Unit,
+                1 => {
+                    let RTy::Scalar(s) = t else {
+                        unreachable!("class 1 requires RTy::Scalar");
+                    };
+                    SysValue::Scalar(*s)
+                }
+                2 => SysValue::Bool,
+                3 => {
+                    let RTy::Prim(p, r) = t else {
+                        unreachable!("class 3 requires RTy::Prim");
+                    };
+                    return Err((*r, format!("`{p}` has no .vsys carrier")));
+                }
+                4 => {
+                    let RTy::Named(n) = t else {
+                        unreachable!("class 4 requires RTy::Named");
+                    };
+                    SysValue::Enum(n.clone())
+                }
+                5 => {
+                    let RTy::Named(n) = t else {
+                        unreachable!("class 5 requires RTy::Named");
+                    };
+                    let Some(Err(r)) = self.enum_carriers.get(n) else {
+                        unreachable!("class 5 requires Err enum carrier");
+                    };
+                    return Err((r.reason, format!("enum `{n}`: {}", r.detail)));
+                }
+                6 => {
+                    let RTy::Named(n) = t else {
+                        unreachable!("class 6 requires RTy::Named");
+                    };
+                    return Err((
+                        RefusalReason::Aggregate,
+                        format!("struct `{n}` by value is not modelled by .vsys"),
+                    ));
+                }
+                _ => {
+                    return Err((
+                        RefusalReason::NotCAbi,
+                        format!("`{}` is not a C ABI value", t.vesper()),
+                    ));
+                }
+            },
+        )
+    }
+
+    #[cfg(not(feature = "vesper-port"))]
     fn sys_value(&self, t: &RTy) -> Result<SysValue, Why> {
         Ok(match t {
             RTy::Unit => SysValue::Unit,
