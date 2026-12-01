@@ -2107,22 +2107,53 @@ impl Analyzer {
 
     #[cfg(not(feature = "vesper-port"))]
     fn sys_value(&self, t: &RTy) -> Result<SysValue, Why> {
-        Ok(match t {
-            RTy::Unit => SysValue::Unit,
-            RTy::Scalar(s) => SysValue::Scalar(*s),
-            RTy::Bool => SysValue::Bool,
-            RTy::Prim(p, r) => return Err((*r, format!("`{p}` has no .vsys carrier"))),
+        let ty_kind = match t {
+            RTy::Unit => 0u8,
+            RTy::Scalar(_) => 1,
+            RTy::Bool => 2,
+            RTy::Prim(_, _) => 3,
+            RTy::Named(_) => 4,
+            _ => 5,
+        };
+        let enum_carrier_state = match t {
             RTy::Named(n) => match self.enum_carriers.get(n) {
-                Some(Ok(_)) => SysValue::Enum(n.clone()),
-                Some(Err(r)) => return Err((r.reason, format!("enum `{n}`: {}", r.detail))),
-                None => {
-                    return Err((
-                        RefusalReason::Aggregate,
-                        format!("struct `{n}` by value is not modelled by .vsys"),
-                    ));
-                }
+                None => 0u8,
+                Some(Ok(_)) => 1,
+                Some(Err(_)) => 2,
             },
-            _ => {
+            _ => 0u8,
+        };
+        #[cfg(feature = "vesper-port")]
+        let action = crate::binding::migrate_rust_sys_value_action(ty_kind, enum_carrier_state);
+        #[cfg(not(feature = "vesper-port"))]
+        let action = match ty_kind {
+            0..=3 => ty_kind,
+            4 => match enum_carrier_state {
+                1 => 4,
+                2 => 5,
+                _ => 6,
+            },
+            _ => 7,
+        };
+        Ok(match (action, t) {
+            (0, _) => SysValue::Unit,
+            (1, RTy::Scalar(s)) => SysValue::Scalar(*s),
+            (2, _) => SysValue::Bool,
+            (3, RTy::Prim(p, r)) => return Err((*r, format!("`{p}` has no .vsys carrier"))),
+            (4, RTy::Named(n)) => SysValue::Enum(n.clone()),
+            (5, RTy::Named(n)) => {
+                let Some(Err(r)) = self.enum_carriers.get(n) else {
+                    unreachable!("enum_carrier_state == 2 implies Some(Err)")
+                };
+                return Err((r.reason, format!("enum `{n}`: {}", r.detail)));
+            }
+            (6, RTy::Named(n)) => {
+                return Err((
+                    RefusalReason::Aggregate,
+                    format!("struct `{n}` by value is not modelled by .vsys"),
+                ));
+            }
+            (_, t) => {
                 return Err((
                     RefusalReason::NotCAbi,
                     format!("`{}` is not a C ABI value", t.vesper()),
