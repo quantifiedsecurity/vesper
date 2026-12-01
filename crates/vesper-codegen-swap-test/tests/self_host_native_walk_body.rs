@@ -8599,6 +8599,80 @@ fn vesper_sink_seqs_match() {
 /// settings, both comparisons of a JIT-running host.
 const MIN_SINK_SEQS_EMITTED: u64 = 18;
 
+/// `Get` of a `ChunkSeq` element that is a struct: an `Atomic[bool]` cell
+/// read for its receiver (the port pilot's `mark_load`) and a plain struct
+/// copied out. The Rust walk copies the element to fresh storage.
+const STRUCT_GETS: &str = "
+copy struct Pt {
+    a: u64,
+    b: u64,
+}
+
+struct Ring {
+    marks: ChunkSeq[Atomic[bool]],
+    slots: ChunkSeq[Atomic[u64]],
+    mask: u64,
+}
+
+fn mark_load(in r: Ring, i: u64) -> bool eff [Fail[RuntimeError]] {
+    r.marks[i & r.mask].load(MemoryOrder::SeqCst)
+}
+
+fn slot_load(in r: Ring, i: u64) -> u64 eff [Fail[RuntimeError]] {
+    r.slots[i & r.mask].load(MemoryOrder::Acquire)
+}
+
+fn pt_sum(in v: ChunkSeq[Pt], i: u64) -> u64 eff [Fail[RuntimeError]] {
+    let p = v[i];
+    wrapping_add(p.a, p.b)
+}
+
+fn main() -> i64 {
+    let mut v: ChunkSeq[Pt] = ChunkSeq::new[Pt]();
+    v.push(Pt { a: 1, b: 2 });
+    v.push(Pt { a: 3, b: 4 });
+    let mut marks: ChunkSeq[Atomic[bool]] = ChunkSeq::new[Atomic[bool]]();
+    let mut slots: ChunkSeq[Atomic[u64]] = ChunkSeq::new[Atomic[u64]]();
+    for i in 0..4 {
+        let m: Atomic[bool] = Atomic::new(true);
+        marks.push(sink m);
+        let c: Atomic[u64] = Atomic::new(wrapping_u64(i));
+        slots.push(sink c);
+    }
+    let r = Ring { marks: marks, slots: slots, mask: 3 };
+    let s = handle Fail[RuntimeError] in {
+        let a = pt_sum(in v, 1);
+        let b = if mark_load(in r, 2) { 1 } else { 0 };
+        wrapping_add(a, wrapping_add(b, slot_load(in r, 5)))
+    } with {
+        return x => x,
+        raise(e, k) => 0
+    };
+    wrapping_i64(s)
+}
+";
+
+#[test]
+fn vesper_struct_gets_match() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(STRUCT_GETS);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        EMITTED_NAMES.with(|n| n.borrow_mut().clear());
+        let total = both("struct_gets", &checked.world, true);
+        let names = EMITTED_NAMES.with(|n| n.take());
+        eprintln!("struct_gets: {}; emitted {names:?}", total.summary());
+        for f in ["mark_load", "slot_load", "pt_sum"] {
+            assert!(
+                names.iter().any(|n| n == f),
+                "{f} was not emitted from Vesper ({names:?})"
+            );
+        }
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
+
 /// `pop` of a `ChunkSeq` whose `Option` result is dropped or kept in
 /// memory (lean_syntax's `truncate_scope`), through a field of a struct
 /// lent `inout`, and of struct elements.
