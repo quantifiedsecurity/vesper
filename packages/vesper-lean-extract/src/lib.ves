@@ -30,27 +30,27 @@
 // - module.ves: the whole module: ordering, companions, the proof module.
 // - contract.ves: `f$contract` and `f$admissible`.
 
-use @vesper/check-data::input::{Reader, read_ctx};
+use @vesper/check-data::input::{Ctx, Reader, read_ctx};
 use @vesper/check-data::{pack_text};
 use @vesper/lean-syntax::{LeanError, render_module};
 use @vesper/check-data::names::{names_new};
 use self::build::{B, D_NAMESPACE, D_OPTION, K_DEF, K_PARTIAL, builder};
 use self::head::{adt_groups, effect_classes, effect_lifts, has_fail_model};
 use self::input::{read_effects};
-use self::fn_input::{fns_from_lowering, format_fns_summary, read_fns};
+use self::fn_input::{Fns, fns_from_lowering, format_fns_summary, read_calls, read_fns};
 use self::closure_lift::{format_lifted_closures, lift_closures};
 use self::emit::{X, extract};
 use self::head::{recursive_structs};
-use @vesper/place-ir::{read_program};
+use @vesper/place-ir::{Program, read_program};
 use @vesper/place-ir-lower::ast::{read_ast as read_lower_ast};
 use @vesper/place-ir-lower::lower::{l_new, lower_all};
 use @vesper/check-data::world::{set_by_symbol};
 use @vesper/check-data::util::{add, inc, n32, push_decimal, u32_at, u64_at};
-use self::ast::{read_ast};
-use self::contract::{contracts, read_contracts};
+use self::ast::{Ast, read_ast};
+use self::contract::{Contracts, contracts, read_contracts};
 use self::module::{defs_new, K_NONCOMPUTABLE, emit_ordered, order, references_symbol, take_module};
 use self::input::{Effects};
-use @vesper/check-data::types::{Types};
+use @vesper/check-data::types::{TyKind, Types};
 use @vesper/check-data::world::{World};
 use self::gen::{G, Y, function, gen_new};
 use self::prelude::{
@@ -62,6 +62,7 @@ use self::prelude::{
 // set, the semantics tag, inI64 and the four divergence declarations.
 const PRELUDE_DECLARATIONS: u64 = 10;
 const FAIL_MODEL_DECLARATIONS: u64 = 2;
+const NONE32: u32 = 4294967295;
 
 // The head module as printer words.
 fn head(in input: Str) -> B {
@@ -492,6 +493,38 @@ pub fn extract_text(in input: Slice[u8]) -> ChunkSeq[u64] {
 }
 
 // [`extract_module`], or with `full` false only its module.
+pub fn extract_module_from_lowering(in input: Str) -> ChunkSeq[u64] {
+    module_text_from_lowering(in input.as_bytes(), true)
+}
+
+pub fn extract_text_from_lowering(in input: Slice[u8]) -> ChunkSeq[u64] {
+    module_text_from_lowering(in input, false)
+}
+
+fn module_text_from_lowering(in bytes: Slice[u8], full: bool) -> ChunkSeq[u64] {
+    let mut reader = Reader { pos: 0 };
+    let ctx = read_ctx(inout reader, in bytes);
+    let lower_ast = read_lower_ast(inout reader, in bytes, in ctx);
+    let world_fn_count = lower_ast.fns.len();
+    let mut low = l_new(sink ctx, sink lower_ast);
+    lower_all(inout low);
+    let lifted = lift_closures(inout low, world_fn_count);
+    let mut fns = fns_from_lowering(in low, in lifted, world_fn_count);
+    read_calls(inout fns, inout reader, in bytes, in low.ctx.nmap, in low.ctx.tmap);
+    let ast = read_ast(inout reader, in bytes, in low.ctx.nmap, in low.ctx.tmap);
+    let effects = read_effects(inout reader, in bytes, in low.ctx.nmap, in low.ctx.tmap);
+    let all_contracts = read_contracts(inout reader, in bytes, in low.ctx.nmap);
+    module_text_core(
+        sink low.ctx,
+        sink low.program,
+        sink fns,
+        sink ast,
+        sink effects,
+        sink all_contracts,
+        full
+    )
+}
+
 fn module_text(in bytes: Slice[u8], full: bool) -> ChunkSeq[u64] {
     let mut reader = Reader { pos: 0 };
     let input_ctx = read_ctx(inout reader, in bytes);
@@ -500,6 +533,26 @@ fn module_text(in bytes: Slice[u8], full: bool) -> ChunkSeq[u64] {
     let ast = read_ast(inout reader, in bytes, in input_ctx.nmap, in input_ctx.tmap);
     let effects = read_effects(inout reader, in bytes, in input_ctx.nmap, in input_ctx.tmap);
     let all_contracts = read_contracts(inout reader, in bytes, in input_ctx.nmap);
+    module_text_core(
+        sink input_ctx,
+        sink program,
+        sink fns,
+        sink ast,
+        sink effects,
+        sink all_contracts,
+        full
+    )
+}
+
+fn module_text_core(
+    sink input_ctx: Ctx,
+    sink program: Program,
+    sink fns: Fns,
+    sink ast: Ast,
+    sink effects: Effects,
+    sink all_contracts: Contracts,
+    full: bool
+) -> ChunkSeq[u64] {
     let mut lean_builder = builder(names_new());
     lean_builder.names = input_ctx.names;
     let mut types = input_ctx.types;
@@ -538,6 +591,13 @@ fn module_text(in bytes: Slice[u8], full: bool) -> ChunkSeq[u64] {
     // the executable definitions
     for i in 0..fn_count {
         let func = ctx.ast.function(i);
+        let scalar_const = lean_builder.names.is_constant(func.name)
+            && types.kind(func.result) == TyKind::Named
+            && types.node(func.result).n == 0
+            && ctx.env.world.lookup(types.name(func.result)) == NONE32;
+        if scalar_const {
+            continue;
+        }
         let program_entry = u32_at(in ctx.env.fn_by_name, widen_u64(func.name));
         lean_builder.words.clear();
         lean_builder.failed = false;

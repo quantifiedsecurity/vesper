@@ -279,6 +279,26 @@ pub fn cfg_input_full(world: &World, structured: bool, effects: bool) -> Option<
             tail.push(enc.name(c));
         }
     }
+    let enc = &mut t.enc;
+    push_ast_and_effects(enc, world, structured, effects, &mut tail);
+    // The extractor reads expression types from the AST section, so the
+    // world's own table is left empty.
+    let w = enc.world_untyped(&l.world);
+    // A literal type past 64 bits cannot be encoded (`ir_words::encodable`,
+    // checked here on what was interned, not by a walk of its own).
+    if enc.unfit {
+        return None;
+    }
+    Some(enc.finish(&w, &tail))
+}
+
+pub fn push_ast_and_effects(
+    enc: &mut check_words::Enc,
+    world: &World,
+    structured: bool,
+    effects: bool,
+    tail: &mut Vec<u64>,
+) {
     if structured {
         let mut a = Ast {
             enc,
@@ -293,7 +313,6 @@ pub fn cfg_input_full(world: &World, structured: bool, effects: bool) -> Option<
     }
     if effects {
         // `effect_task` over this encoder
-        let enc = &mut t.enc;
         tail.push(world.effects.len() as u64);
         for e in world.effects.values() {
             tail.push(enc.name(&e.name));
@@ -346,16 +365,6 @@ pub fn cfg_input_full(world: &World, structured: bool, effects: bool) -> Option<
             }
         }
     }
-    let enc = &mut t.enc;
-    // The extractor reads expression types from the AST section, so the
-    // world's own table is left empty.
-    let w = enc.world_untyped(&l.world);
-    // A literal type past 64 bits cannot be encoded (`ir_words::encodable`,
-    // checked here on what was interned, not by a walk of its own).
-    if enc.unfit {
-        return None;
-    }
-    Some(enc.finish(&w, &tail))
 }
 
 // ---------------------------------------------------------------------------
