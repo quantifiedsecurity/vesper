@@ -152,6 +152,8 @@ fn set64(inout seq: ChunkSeq[u64], i: u64, value: u64) {
 // `Tables` of inline_words.rs: everything interned so far and the words
 // being written.
 struct Enc {
+    // Apply repeats the interning traversal without writing its input.
+    emit_wire: bool,
     r#out: ChunkSeq[u64],
     // symbol -> name index + 1, and name index -> symbol
     name_of: ChunkSeq[u32],
@@ -185,8 +187,9 @@ struct Enc {
     handler_rows_ready: bool,
 }
 
-fn enc_new() -> Enc {
+fn enc_new(emit_wire: bool) -> Enc {
     Enc {
+        emit_wire: emit_wire,
         r#out: ChunkSeq::new[u64](),
         name_of: ChunkSeq::new[u32](),
         name_syms: ChunkSeq::new[u32](),
@@ -214,7 +217,9 @@ fn enc_new() -> Enc {
 
 impl Enc {
     fn put(inout self, x: u64) {
-        self.r#out.push(x);
+        if self.emit_wire {
+            self.r#out.push(x);
+        }
     }
 
     fn name_index(inout self, sym: u32) -> u64 {
@@ -1221,13 +1226,15 @@ fn sites_section(
             }
             let substituted = substitute(inout t, ty, in vars);
             let to = e.ty_index(in t, substituted);
-            if to != ti {
+            if e.emit_wire && to != ti {
                 pairs.push(ti);
                 pairs.push(to);
             }
         }
-        e.put(pairs.len() / 2);
-        e.r#out.extend(in pairs.as_slice());
+        if e.emit_wire {
+            e.put(pairs.len() / 2);
+            e.r#out.extend(in pairs.as_slice());
+        }
         let callee = p.function(wrapping_sub(w(u32_at(in fn_of, w(s.callee))), 1));
         let effects = t.node(header(in p, callee).effects).r2;
         let substituted = substitute_row(inout t, effects, in vars);
@@ -1279,15 +1286,20 @@ fn encode(
     let fn_of = functions_by_name(in p);
     sites_section(inout e, inout t, in names, in p, in calls, in fn_of);
     let mut ls = layouts_new();
-    let mut bytes: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    push_word(inout bytes, e.name_syms.len());
     // Facts may intern names (layout's tuple field names), which the name
-    // table never holds; compute them before writing it.
+    // table never holds. Apply still needs those interning side effects.
     let mut facts: ChunkSeq[u64] = ChunkSeq::new[u64]();
     for k in 0..e.type_ids.len() {
         let fact = type_facts(inout t, inout names, in wd, inout ls, u32_at(in e.type_ids, k));
-        facts.push(fact);
+        if e.emit_wire {
+            facts.push(fact);
+        }
     }
+    if !e.emit_wire {
+        return ChunkSeq::new[u8]();
+    }
+    let mut bytes: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    push_word(inout bytes, e.name_syms.len());
     for k in 0..e.name_syms.len() {
         let sym = u32_at(in e.name_syms, k);
         let n = names.size(sym);
@@ -1827,7 +1839,7 @@ pub fn inline_program(
     in wd: World,
     in calls: Calls
 ) -> bool {
-    let mut e = enc_new();
+    let mut e = enc_new(true);
     let bytes = encode(inout e, inout names, inout t, in wd, in p, in calls);
     let words = inline_for_program_words(in bytes.as_slice());
     let word_bytes = words_as_bytes(in words);
@@ -1845,7 +1857,7 @@ pub fn inline_input_bytes(
     in wd: World,
     in calls: Calls
 ) -> ChunkSeq[u8] {
-    let mut e = enc_new();
+    let mut e = enc_new(true);
     encode(inout e, inout names, inout t, in wd, in p, in calls)
 }
 
@@ -1860,7 +1872,7 @@ pub fn inline_program_from_words(
     in calls: Calls,
     in words: ChunkSeq[u64]
 ) -> bool {
-    let mut e = enc_new();
+    let mut e = enc_new(true);
     let _bytes = encode(inout e, inout names, inout t, in wd, in p, in calls);
     let word_bytes = words_as_bytes(in words);
     inline_apply(inout p, inout names, in e, in word_bytes.as_slice())
@@ -1877,8 +1889,8 @@ fn words_as_bytes(in words: ChunkSeq[u64]) -> ChunkSeq[u8] {
     r#out
 }
 
-// The encoder's tables that `inline_apply` reads, after encoding the
-// program as `inline_input` does (which interns into `names` and `t`).
+// The encoder's tables that `inline_apply` reads, after interning the
+// program's names and types in the same order as `inline_input`.
 pub struct ApplyTables {
     e: Enc,
 }
@@ -1890,15 +1902,15 @@ pub fn apply_tables(
     in p: Program,
     in calls: Calls
 ) -> ApplyTables {
-    let mut e = enc_new();
-    let _bytes = encode(inout e, inout names, inout t, in wd, in p, in calls);
+    let mut e = enc_new(false);
+    let _wire = encode(inout e, inout names, inout t, in wd, in p, in calls);
     ApplyTables { e: e }
 }
 
 // A copy with only what `inline_apply` reads (`type_ids`, `opq_inst`,
 // `opq_lit`), each one bulk copy.
 pub fn apply_tables_kept(in a: ApplyTables) -> ApplyTables {
-    let mut e = enc_new();
+    let mut e = enc_new(false);
     e.type_ids = dup_u32(in a.e.type_ids);
     e.opq_inst = dup_u64(in a.e.opq_inst);
     e.opq_lit = dup_u64(in a.e.opq_lit);
@@ -2141,7 +2153,7 @@ pub fn inline_input_words(
     in wd: World,
     in calls: Calls
 ) -> ChunkSeq[u64] {
-    let mut e = enc_new();
+    let mut e = enc_new(true);
     let bytes = encode(inout e, inout names, inout t, in wd, in p, in calls);
     let mut r#out: ChunkSeq[u64] = ChunkSeq::new[u64]();
     r#out.push(bytes.len());
