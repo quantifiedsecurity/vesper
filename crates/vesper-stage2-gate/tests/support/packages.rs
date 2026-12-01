@@ -626,7 +626,7 @@ pub fn compiler_package_probe(
         "[package]\nname = \"@vesper-test/probe-{stem}\"\nversion = \"0.1.0\"\nedition = \"2026\"\n\n[dependencies]\n\"{pkg_name}\" = {{ version = \"^0.1\", path = \"{dep_guest}\" }}\n"
     );
     let fn_name = expr
-        .split(&['(', ' '][..])
+        .split(&['(', ' ', '.'][..])
         .find(|s| !s.is_empty() && *s != "{" && *s != "let" && *s != "_" && *s != "=")
         .unwrap_or("");
     let use_line = if expr.starts_with("widen_u64(") {
