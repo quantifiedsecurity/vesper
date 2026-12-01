@@ -19,6 +19,8 @@ pub mod frames;
 pub mod io_driver;
 #[cfg(windows)]
 pub mod iocp;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod iocp_policy;
 #[cfg(target_os = "macos")]
 pub mod kqueue;
 mod parker;

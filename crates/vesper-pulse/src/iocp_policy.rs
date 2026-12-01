@@ -1,0 +1,34 @@
+//! Windows IOCP driver policy decisions: the Rust reference (also the
+//! in-crate differential reference and what the compiler's seed copy runs),
+//! or the Vesper port (`vesper/src/iocp_policy.ves`) when `build.rs` sets
+//! `cfg(vesper_port)`.
+
+pub(crate) const BIND_KEEP: u64 = 0;
+pub(crate) const BIND_ERR_OTHER_IN_FLIGHT: u64 = 1;
+pub(crate) const BIND_ASSOCIATED: u64 = 2;
+pub(crate) const BIND_ERR_ASSOCIATE: u64 = 3;
+pub(crate) const BIND_ERR_FOREIGN_PORT: u64 = 4;
+pub(crate) const BIND_REBIND: u64 = 5;
+pub(crate) const BIND_ERR_CANNOT_REBIND: u64 = 6;
+pub(crate) const BIND_ASSUME_OWNED: u64 = 7;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct IocpResult {
+    pub is_ok: bool,
+    pub value: u64,
+}
+
+#[cfg_attr(vesper_port, allow(dead_code))]
+mod reference;
+#[cfg(not(vesper_port))]
+pub(crate) use reference::{
+    iocp_binding_step, iocp_can_offload, iocp_poll_timeout_ms, iocp_result,
+};
+
+#[cfg(vesper_port)]
+mod port;
+#[cfg(vesper_port)]
+pub(crate) use port::{iocp_binding_step, iocp_can_offload, iocp_poll_timeout_ms, iocp_result};
+
+#[cfg(all(test, vesper_port))]
+mod port_differential;

@@ -24,6 +24,9 @@ fn main() {
     vesper_port_harness::Port::new("pulse_pool_deque", "vesper/src/pool_deque.ves")
         .binding("port/pool_deque_binding.rs")
         .build();
+    vesper_port_harness::Port::new("pulse_iocp_policy", "vesper/src/iocp_policy.ves")
+        .binding("port/iocp_policy_binding.rs")
+        .build();
     // The Linux epoll and io_uring drivers: libraries that import libc directly.
     // The build script runs on the host, so the target is asked for.
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux") {

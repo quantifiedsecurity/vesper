@@ -53,9 +53,9 @@ use windows_sys::Wdk::Storage::FileSystem::{
     NtQueryInformationFile, NtSetInformationFile,
 };
 use windows_sys::Win32::Foundation::{
-    ERROR_BROKEN_PIPE, ERROR_HANDLE_EOF, ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER,
-    ERROR_IO_PENDING, ERROR_NOT_FOUND, GENERIC_WRITE, GetLastError, HANDLE, INVALID_HANDLE_VALUE,
-    STATUS_INVALID_DEVICE_REQUEST, STATUS_INVALID_INFO_CLASS, STATUS_NOT_IMPLEMENTED, WAIT_TIMEOUT,
+    ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER, ERROR_IO_PENDING, ERROR_NOT_FOUND,
+    GENERIC_WRITE, GetLastError, HANDLE, INVALID_HANDLE_VALUE, STATUS_INVALID_DEVICE_REQUEST,
+    STATUS_INVALID_INFO_CLASS, STATUS_NOT_IMPLEMENTED, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Networking::WinSock::SOCKET;
 use windows_sys::Win32::Storage::FileSystem::{
@@ -81,11 +81,6 @@ const BATCH: usize = 64;
 const KEY_KERNEL: usize = 1;
 /// Completion key of packets this driver (or an offload thread) posts.
 const KEY_POSTED: usize = 2;
-const INFINITE: u32 = u32::MAX;
-/// While a synchronous offloaded operation is being cancelled, `poll(true)`
-/// wakes this often to re-issue `CancelSynchronousIo`, which cannot reach an
-/// operation that has not entered the kernel yet.
-const CANCEL_RETRY_MS: u32 = 5;
 const ERROR_OPERATION_ABORTED: i32 = 995;
 
 /// Pinned per-request state; the kernel sees `ov` (and `poll`) while the
@@ -252,13 +247,17 @@ fn is_disk(file: &File) -> bool {
 /// Map a finished operation's Win32 error: end of file and a closed pipe read
 /// as zero bytes, like `read(2)`.
 fn result(op: Operation, ok: bool, bytes: u32, code: u32) -> io::Result<usize> {
-    if ok {
-        return Ok(bytes as usize);
+    let res = crate::iocp_policy::iocp_result(
+        op == Operation::Read,
+        ok,
+        u64::from(bytes),
+        u64::from(code),
+    );
+    if res.is_ok {
+        Ok(res.value as usize)
+    } else {
+        Err(io::Error::from_raw_os_error(res.value as i32))
     }
-    if op == Operation::Read && (code == ERROR_HANDLE_EOF || code == ERROR_BROKEN_PIPE) {
-        return Ok(0);
-    }
-    Err(io::Error::from_raw_os_error(code as i32))
 }
 
 /// A positional transfer on a synchronous handle; blocks until it finishes.
@@ -404,8 +403,11 @@ impl<T> IocpDriver<T> {
         self.offload_limit
     }
     fn can_offload(&self) -> bool {
-        self.offloaders.iter().any(|o| o.busy.is_none())
-            || self.offloaders.len() < self.offload_limit
+        crate::iocp_policy::iocp_can_offload(
+            self.offloaders.iter().any(|o| o.busy.is_none()),
+            self.offloaders.len() as u64,
+            self.offload_limit as u64,
+        )
     }
     pub fn offload_threads(&self) -> usize {
         self.offloaders.len()
@@ -417,57 +419,77 @@ impl<T> IocpDriver<T> {
         let me = self.port() as usize;
         let mut table = bindings();
         let known = table.get(&(h as usize)).map(|b| (b.port, b.in_flight));
-        match known {
-            // A request this driver owns holds this very handle open, so it
-            // is the file bound here; nothing can have reused the value.
-            Some((port, n)) if port == me && n > 0 => {}
-            Some((_, n)) if n > 0 => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "handle has I/O in flight on another Pulse completion port",
-                ));
-            }
-            _ => {
-                // SAFETY: associating a live handle with our live port.
-                let rc = unsafe { CreateIoCompletionPort(h, self.port(), KEY_KERNEL, 0) };
-                if rc.is_null() {
-                    let e = last_error();
-                    if e.raw_os_error() != Some(ERROR_INVALID_PARAMETER as i32) {
-                        return Err(io::Error::new(
-                            e.kind(),
-                            format!("cannot associate handle with the completion port: {e}"),
-                        ));
-                    }
-                    // Already bound to some port. Only a value a Pulse
-                    // driver bound, with nothing in flight on it, may move:
-                    // it is either a sibling's file (a stolen fiber's) or a
-                    // closed value reused by a file another port owns.
-                    let Some((port, _)) = known else {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidInput,
-                            "handle is bound to another completion port",
-                        ));
-                    };
-                    if rebinds_reused_handles() {
-                        self.rebind(h)?;
-                    } else if port != me {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidInput,
-                            "handle is bound to another Pulse completion port and this OS cannot rebind it",
-                        ));
-                    }
-                    // Without rebinding, a value bound here before is assumed
-                    // to still be this driver's file (see
-                    // `rebinds_reused_handles`).
+        let (known_found, known_same_port, known_in_flight) = match known {
+            Some((port, n)) => (true, port == me, n as u64),
+            None => (false, false, 0),
+        };
+        if known_found && known_in_flight > 0 {
+            match crate::iocp_policy::iocp_binding_step(
+                true,
+                known_same_port,
+                known_in_flight,
+                false,
+                false,
+                false,
+            ) {
+                crate::iocp_policy::BIND_KEEP => {}
+                _ => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "handle has I/O in flight on another Pulse completion port",
+                    ));
                 }
-                table.insert(
-                    h as usize,
-                    Binding {
-                        port: me,
-                        in_flight: 0,
-                    },
-                );
             }
+        } else {
+            // SAFETY: associating a live handle with our live port.
+            let rc = unsafe { CreateIoCompletionPort(h, self.port(), KEY_KERNEL, 0) };
+            let (create_ok, create_err_invalid_param, err) = if rc.is_null() {
+                let e = last_error();
+                let invalid = e.raw_os_error() == Some(ERROR_INVALID_PARAMETER as i32);
+                (false, invalid, Some(e))
+            } else {
+                (true, false, None)
+            };
+            match crate::iocp_policy::iocp_binding_step(
+                known_found,
+                known_same_port,
+                known_in_flight,
+                create_ok,
+                create_err_invalid_param,
+                rebinds_reused_handles(),
+            ) {
+                crate::iocp_policy::BIND_ASSOCIATED => {}
+                crate::iocp_policy::BIND_ERR_ASSOCIATE => {
+                    let e = err.expect("create failed");
+                    return Err(io::Error::new(
+                        e.kind(),
+                        format!("cannot associate handle with the completion port: {e}"),
+                    ));
+                }
+                crate::iocp_policy::BIND_ERR_FOREIGN_PORT => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "handle is bound to another completion port",
+                    ));
+                }
+                crate::iocp_policy::BIND_REBIND => {
+                    self.rebind(h)?;
+                }
+                crate::iocp_policy::BIND_ASSUME_OWNED => {}
+                _ => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "handle is bound to another Pulse completion port and this OS cannot rebind it",
+                    ));
+                }
+            }
+            table.insert(
+                h as usize,
+                Binding {
+                    port: me,
+                    in_flight: 0,
+                },
+            );
         }
         table.get_mut(&(h as usize)).expect("bound above").in_flight += 1;
         drop(table);
@@ -982,11 +1004,7 @@ impl<T> CompletionDriver<T> for IocpDriver<T> {
             if retrying {
                 self.retry_sync_cancels();
             }
-            let timeout = match (wait, retrying) {
-                (false, _) => 0,
-                (true, false) => INFINITE,
-                (true, true) => CANCEL_RETRY_MS,
-            };
+            let timeout = crate::iocp_policy::iocp_poll_timeout_ms(wait, retrying) as u32;
             let mut n = 0u32;
             // SAFETY: events has BATCH entries for the kernel to fill.
             let ok = unsafe {

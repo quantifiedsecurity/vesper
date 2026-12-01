@@ -67,3 +67,10 @@ pub(crate) mod kqueue;
 #[rustfmt::skip]
 #[path = "../port/pool_deque_binding.rs"]
 pub(crate) mod pool_deque;
+
+// The IOCP policy's binding (`vesper/src/iocp_policy.ves`), generated and
+// committed like the others.
+#[allow(unsafe_code, missing_docs, dead_code, clippy::all)]
+#[rustfmt::skip]
+#[path = "../port/iocp_policy_binding.rs"]
+pub(crate) mod iocp_policy;

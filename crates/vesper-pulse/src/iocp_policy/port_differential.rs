@@ -1,0 +1,172 @@
+//! Differential and ABBA tests for the Vesper IOCP policy port against the
+//! Rust reference.
+
+use super::{port, reference};
+use std::hint::black_box;
+use vesper_bench::{BenchCase, Invocation, RunConfig, analyze_pairs, run_abba};
+
+const ERROR_CODES: [u64; 6] = [0, 5, 38, 87, 109, 995];
+const BYTE_COUNTS: [u64; 4] = [0, 1, 4096, u32::MAX as u64];
+const OFFLOAD_COUNTS: [u64; 5] = [0, 1, 2, 16, 64];
+const IN_FLIGHT_COUNTS: [u64; 4] = [0, 1, 2, 64];
+
+const BENCH_ROUNDS: u64 = 1_000;
+const BENCH_EPOCHS: usize = 30;
+const BENCH_WARMUP_EPOCHS: usize = 2;
+const BENCH_OPERATIONS_PER_WINDOW: usize = 8;
+const BENCH_MAX_TOTAL_CALLS: usize = 100_000;
+const BENCH_MAX_ELAPSED_NANOS: u64 = 600_000_000_000;
+const BENCH_MAX_REGRESSION_BP: i64 = 5_000;
+
+#[test]
+fn port_matches_the_rust_iocp_policy() {
+    for is_read in [false, true] {
+        for ok in [false, true] {
+            for &bytes in &BYTE_COUNTS {
+                for &code in &ERROR_CODES {
+                    assert_eq!(
+                        port::iocp_result(is_read, ok, bytes, code),
+                        reference::iocp_result(is_read, ok, bytes, code),
+                        "iocp_result({is_read}, {ok}, {bytes}, {code})"
+                    );
+                }
+            }
+        }
+    }
+
+    for any_idle in [false, true] {
+        for &len in &OFFLOAD_COUNTS {
+            for &limit in &OFFLOAD_COUNTS {
+                assert_eq!(
+                    port::iocp_can_offload(any_idle, len, limit),
+                    reference::iocp_can_offload(any_idle, len, limit),
+                    "iocp_can_offload({any_idle}, {len}, {limit})"
+                );
+            }
+        }
+    }
+
+    for wait in [false, true] {
+        for retrying in [false, true] {
+            assert_eq!(
+                port::iocp_poll_timeout_ms(wait, retrying),
+                reference::iocp_poll_timeout_ms(wait, retrying),
+                "iocp_poll_timeout_ms({wait}, {retrying})"
+            );
+        }
+    }
+
+    for known_found in [false, true] {
+        for known_same_port in [false, true] {
+            for &known_in_flight in &IN_FLIGHT_COUNTS {
+                for create_ok in [false, true] {
+                    for create_err_invalid_param in [false, true] {
+                        for can_rebind in [false, true] {
+                            assert_eq!(
+                                port::iocp_binding_step(
+                                    known_found,
+                                    known_same_port,
+                                    known_in_flight,
+                                    create_ok,
+                                    create_err_invalid_param,
+                                    can_rebind,
+                                ),
+                                reference::iocp_binding_step(
+                                    known_found,
+                                    known_same_port,
+                                    known_in_flight,
+                                    create_ok,
+                                    create_err_invalid_param,
+                                    can_rebind,
+                                ),
+                                "iocp_binding_step({known_found}, {known_same_port}, {known_in_flight}, {create_ok}, {create_err_invalid_param}, {can_rebind})"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+struct Arm<F: FnMut() -> u64>(F);
+
+impl<F: FnMut() -> u64> BenchCase for Arm<F> {
+    type Input = ();
+    type Output = u64;
+    type Error = ();
+    fn setup(&mut self, _: Invocation) -> Result<(), ()> {
+        Ok(())
+    }
+    fn run(&mut self, (): ()) -> Result<u64, ()> {
+        Ok((self.0)())
+    }
+}
+
+fn rust_cycle() -> u64 {
+    let mut acc = 0u64;
+    for i in 0..BENCH_ROUNDS {
+        let r = reference::iocp_result(i & 1 == 0, i & 2 == 0, i, ERROR_CODES[(i % 6) as usize]);
+        acc ^= (r.is_ok as u64) ^ r.value;
+        acc ^= reference::iocp_can_offload(i & 4 != 0, i % 16, 8) as u64;
+        acc ^= reference::iocp_poll_timeout_ms(i & 8 != 0, i & 16 != 0);
+        acc ^= reference::iocp_binding_step(
+            i & 1 != 0,
+            i & 2 != 0,
+            i % 4,
+            i & 4 != 0,
+            i & 8 != 0,
+            i & 16 != 0,
+        );
+    }
+    acc
+}
+
+fn port_cycle() -> u64 {
+    let mut acc = 0u64;
+    for i in 0..BENCH_ROUNDS {
+        let r = port::iocp_result(i & 1 == 0, i & 2 == 0, i, ERROR_CODES[(i % 6) as usize]);
+        acc ^= (r.is_ok as u64) ^ r.value;
+        acc ^= port::iocp_can_offload(i & 4 != 0, i % 16, 8) as u64;
+        acc ^= port::iocp_poll_timeout_ms(i & 8 != 0, i & 16 != 0);
+        acc ^= port::iocp_binding_step(
+            i & 1 != 0,
+            i & 2 != 0,
+            i % 4,
+            i & 4 != 0,
+            i & 8 != 0,
+            i & 16 != 0,
+        );
+    }
+    acc
+}
+
+#[ignore = "benchmark; run in release with --ignored --nocapture"]
+#[test]
+fn abba_iocp_policy() {
+    assert_eq!(rust_cycle(), port_cycle());
+    let run = RunConfig {
+        epochs: BENCH_EPOCHS,
+        warmup_epochs: BENCH_WARMUP_EPOCHS,
+        operations_per_window: BENCH_OPERATIONS_PER_WINDOW,
+        max_total_calls: BENCH_MAX_TOTAL_CALLS,
+        max_elapsed_nanos: BENCH_MAX_ELAPSED_NANOS,
+        layout_seed: 1,
+    };
+    let report = run_abba(
+        run,
+        &mut Arm(|| black_box(rust_cycle())),
+        &mut Arm(|| black_box(port_cycle())),
+    )
+    .expect("ABBA run");
+    let pairs = report.pairs();
+    let analysis = analyze_pairs(pairs, BENCH_MAX_REGRESSION_BP).expect("analysis");
+    if let Some(i) = analysis.interval {
+        println!(
+            "iocp_policy: 95% median interval of Vesper/Rust [{:.3}, {:.3}], {:?}",
+            i.lower.candidate_total() as f64 / i.lower.baseline_total() as f64,
+            i.upper.candidate_total() as f64 / i.upper.baseline_total() as f64,
+            analysis.decision
+        );
+    }
+}

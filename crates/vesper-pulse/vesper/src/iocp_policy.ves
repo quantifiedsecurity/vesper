@@ -1,0 +1,91 @@
+//! Windows IOCP driver policy decisions: error-to-EOF mapping, offload
+//! capacity, poll timeout, and handle-to-port binding transitions.
+
+const ERROR_HANDLE_EOF: u64 = 38;
+const ERROR_BROKEN_PIPE: u64 = 109;
+const INFINITE_TIMEOUT_MS: u64 = 0xffff_ffff;
+const CANCEL_RETRY_MS: u64 = 5;
+
+pub const BIND_KEEP: u64 = 0;
+pub const BIND_ERR_OTHER_IN_FLIGHT: u64 = 1;
+pub const BIND_ASSOCIATED: u64 = 2;
+pub const BIND_ERR_ASSOCIATE: u64 = 3;
+pub const BIND_ERR_FOREIGN_PORT: u64 = 4;
+pub const BIND_REBIND: u64 = 5;
+pub const BIND_ERR_CANNOT_REBIND: u64 = 6;
+pub const BIND_ASSUME_OWNED: u64 = 7;
+
+pub copy struct IocpResult {
+    pub is_ok: bool,
+    pub value: u64,
+}
+
+/// Map a finished Win32 operation result: EOF and broken pipe on a read
+/// complete as zero bytes, like `read(2)`.
+pub fn iocp_result(is_read: bool, ok: bool, bytes: u64, code: u64) -> IocpResult {
+    if ok {
+        return IocpResult {
+            is_ok: true,
+            value: bytes,
+        };
+    }
+    if is_read && (code == ERROR_HANDLE_EOF || code == ERROR_BROKEN_PIPE) {
+        return IocpResult {
+            is_ok: true,
+            value: 0,
+        };
+    }
+    IocpResult {
+        is_ok: false,
+        value: code,
+    }
+}
+
+/// Whether the driver can accept another synchronous offload operation.
+pub fn iocp_can_offload(any_idle: bool, offloaders_len: u64, offload_limit: u64) -> bool {
+    any_idle || offloaders_len < offload_limit
+}
+
+/// Timeout in milliseconds for `GetQueuedCompletionStatusEx`.
+pub fn iocp_poll_timeout_ms(wait: bool, retrying: bool) -> u64 {
+    if !wait {
+        return 0;
+    }
+    if retrying {
+        return CANCEL_RETRY_MS;
+    }
+    INFINITE_TIMEOUT_MS
+}
+
+/// Decide the next handle-to-port binding action for `associate`.
+pub fn iocp_binding_step(
+    known_found: bool,
+    known_same_port: bool,
+    known_in_flight: u64,
+    create_ok: bool,
+    create_err_invalid_param: bool,
+    can_rebind: bool,
+) -> u64 {
+    if known_found && known_in_flight > 0 {
+        if known_same_port {
+            return BIND_KEEP;
+        }
+        return BIND_ERR_OTHER_IN_FLIGHT;
+    }
+    if create_ok {
+        return BIND_ASSOCIATED;
+    }
+    if !create_err_invalid_param {
+        return BIND_ERR_ASSOCIATE;
+    }
+    if !known_found {
+        return BIND_ERR_FOREIGN_PORT;
+    }
+    if can_rebind {
+        return BIND_REBIND;
+    }
+    if known_same_port {
+        return BIND_ASSUME_OWNED;
+    }
+    BIND_ERR_CANNOT_REBIND
+}
