@@ -2,7 +2,9 @@
 // maps additionally store a Boolean value in each present cell.
 // Each word below is one proposition over the bounded Boolean input table.
 use self::boolean_contract::{
-    Parser, Report, Postcondition, advance, kind, spells, take, take_word, token_spells, unlocated
+    EXISTENTIAL, UNIVERSAL, Parser, Report, Postcondition, advance, bound_boolean,
+    finish_boolean_binders, kind, select_boolean_binders, spells, take, take_boolean_binders,
+    take_word, token_spells, unlocated
 };
 use self::standard_import::{SORT_MAP, SORT_SET};
 use self::{MAX_BOOLEAN_PARAMETERS, check_boolean_lemma_with_receipts};
@@ -304,7 +306,14 @@ fn element(inout p: Parser, in src: Slice[u8], in env: Environment) -> Option[u6
     if take_word(inout p, in src, in "false") {
         return Option::Some(0);
     }
-    match binding(in env, token_sym(in p.tokens, p.pos)) {
+    let symbol = token_sym(in p.tokens, p.pos);
+    if let Option::Some(value) = bound_boolean(in p, symbol) {
+        if !take(inout p, k_lower()) {
+            return Option::None;
+        }
+        return Option::Some(if value { env.domain } else { 0 });
+    }
+    match binding(in env, symbol) {
         Option::Some(b) => {
             if b.sort != Sort::FiniteBooleanKey || !take(inout p, k_lower()) {
                 Option::None
@@ -318,6 +327,9 @@ fn element(inout p: Parser, in src: Slice[u8], in env: Environment) -> Option[u6
 
 fn term(inout p: Parser, in src: Slice[u8], in env: Environment, depth: u64) -> Option[Collection] {
     if depth >= MAX_DEPTH {
+        return Option::None;
+    }
+    if bound_boolean(in p, token_sym(in p.tokens, p.pos)) != Option::None {
         return Option::None;
     }
     let nested = wrapping_add(depth, 1);
@@ -508,6 +520,10 @@ fn atom(inout p: Parser, in src: Slice[u8], in env: Environment, depth: u64) -> 
         return Option::None;
     }
     let nested = wrapping_add(depth, 1);
+    let universal = take_word(inout p, in src, in UNIVERSAL);
+    if universal || take_word(inout p, in src, in EXISTENTIAL) {
+        return quantified(inout p, in src, in env, nested, universal);
+    }
     if take(inout p, k_l_paren()) {
         let result = formula(inout p, in src, in env, IMPLICATION, nested);
         return if take(inout p, k_r_paren()) {
@@ -575,6 +591,33 @@ fn atom(inout p: Parser, in src: Slice[u8], in env: Environment, depth: u64) -> 
         },
         Option::None => Option::None,
     }
+}
+
+fn quantified(
+    inout p: Parser,
+    in src: Slice[u8],
+    in env: Environment,
+    depth: u64,
+    universal: bool
+) -> Option[u64] {
+    if !take(inout p, k_l_paren()) {
+        return Option::None;
+    }
+    let binders = take_boolean_binders(inout p, in src)?;
+    let mut combined = if universal { env.domain } else { 0 };
+    for row in 0..binders.count {
+        select_boolean_binders(inout p, binders, row);
+        let value = formula(inout p, in src, in env, IMPLICATION, depth)?;
+        combined = if universal {
+            combined & value
+        } else {
+            combined | value
+        };
+    }
+    if !finish_boolean_binders(inout p, binders) {
+        return Option::None;
+    }
+    Option::Some(combined)
 }
 
 fn compare_optional(

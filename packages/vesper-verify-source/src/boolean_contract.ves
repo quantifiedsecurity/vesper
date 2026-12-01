@@ -302,18 +302,9 @@ pub fn expression(
                 },
                 Option::None => {},
             }
-            let mut n = p.bound_names.len();
-            while n > 0 {
-                n = wrapping_sub(n, 1);
-                if p.bound_names.try_get(n) == Option::Some(sym) {
-                    found = true;
-                    bits = if p.bound_values.try_get(n).unwrap_or(false) {
-                        p.domain
-                    } else {
-                        0
-                    };
-                    break;
-                }
+            if let Option::Some(value) = bound_boolean(in p, sym) {
+                found = true;
+                bits = if value { p.domain } else { 0 };
             }
             if !found {
                 return Option::None;
@@ -357,15 +348,25 @@ pub fn expression(
     }
 }
 
-// Boolean binders have a finite, exhaustive semantics. Re-read the body
-// for each valuation while preserving the surrounding arguments and result.
-fn quantified(
-    inout p: Parser,
-    in src: Slice[u8],
-    post: bool,
-    depth: u64,
-    universal: bool
-) -> Option[u64] {
+pub fn bound_boolean(in p: Parser, symbol: u32) -> Option[bool] {
+    let mut n = p.bound_names.len();
+    while n > 0 {
+        n = wrapping_sub(n, 1);
+        if p.bound_names.try_get(n) == Option::Some(symbol) {
+            return p.bound_values.try_get(n);
+        }
+    }
+    Option::None
+}
+
+pub copy struct BooleanBinders {
+    base: u64,
+    body: u64,
+    last_end: u64,
+    count: u64
+}
+
+pub fn take_boolean_binders(inout p: Parser, in src: Slice[u8]) -> Option[BooleanBinders] {
     if !take(inout p, k_pipe()) {
         return Option::None;
     }
@@ -396,18 +397,41 @@ fn quantified(
     if !take(inout p, k_pipe()) {
         return Option::None;
     }
-    let body = p.pos;
     let count = shl(1, wrapping_sub(p.bound_names.len(), base));
     if count > p.binder_budget {
         return Option::None;
     }
     p.binder_budget = wrapping_sub(p.binder_budget, count);
+    Option::Some(BooleanBinders { base: base, body: p.pos, last_end: p.last_end, count: count })
+}
+
+pub fn select_boolean_binders(inout p: Parser, binders: BooleanBinders, row: u64) {
+    for i in binders.base..p.bound_values.len() {
+        let ok = p.bound_values.try_set(i, (row & shl(1, wrapping_sub(i, binders.base))) != 0);
+    }
+    p.pos = binders.body;
+    p.last_end = binders.last_end;
+}
+
+pub fn finish_boolean_binders(inout p: Parser, binders: BooleanBinders) -> bool {
+    p.bound_names.truncate(binders.base);
+    p.bound_values.truncate(binders.base);
+    take(inout p, k_r_paren())
+}
+
+// Re-read the body for every Boolean valuation while preserving the
+// surrounding arguments and result.
+fn quantified(
+    inout p: Parser,
+    in src: Slice[u8],
+    post: bool,
+    depth: u64,
+    universal: bool
+) -> Option[u64] {
+    let binders = take_boolean_binders(inout p, in src)?;
     let mut combined = if universal { ALL } else { 0 };
-    for row in 0..count {
-        for i in base..p.bound_values.len() {
-            let ok = p.bound_values.try_set(i, (row & shl(1, wrapping_sub(i, base))) != 0);
-        }
-        p.pos = body;
+    for row in 0..binders.count {
+        select_boolean_binders(inout p, binders, row);
         let value = match expression(inout p, in src, post, IMPLICATION_PRECEDENCE, depth) {
             Option::Some(v) => v,
             Option::None => return Option::None,
@@ -418,9 +442,7 @@ fn quantified(
             combined | value
         };
     }
-    p.bound_names.truncate(base);
-    p.bound_values.truncate(base);
-    if !take(inout p, k_r_paren()) {
+    if !finish_boolean_binders(inout p, binders) {
         return Option::None;
     }
     Option::Some(combined)
