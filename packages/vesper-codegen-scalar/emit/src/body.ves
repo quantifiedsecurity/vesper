@@ -3437,6 +3437,16 @@ impl Body {
         inout m: Module,
         inout w: Words
     ) -> Value eff [Ffi[Cranelift]] {
+        let (ptr, _) = self.literal_len(inout b, inout m, inout w);
+        ptr
+    }
+
+    fn literal_len(
+        inout self,
+        inout b: Builder,
+        inout m: Module,
+        inout w: Words
+    ) -> (Value, u64) eff [Ffi[Cranelift]] {
         let n = w.next();
         let len = ins_iconst(inout b, ty_i64(), wrapping_i64(n));
         let zero = ins_iconst(inout b, ty_i64(), 0);
@@ -3454,7 +3464,7 @@ impl Body {
             }
             let id = intern_readonly_data(inout m, in bytes.as_slice(), STRING_ALIGNMENT);
             if id.id == invalid() {
-                return Value { id: invalid() };
+                return (Value { id: invalid() }, 0);
             }
             let gv = import_data(inout b, in m, id);
             ins_symbol_value(inout b, module_pointer_type(in m), gv)
@@ -3474,7 +3484,7 @@ impl Body {
         ins_store(inout b, PLAIN, len, ptr, STR_LEN);
         ins_store(inout b, PLAIN, zero, ptr, STR_CAP);
         ins_store(inout b, PLAIN, data, ptr, STR_DATA);
-        ptr
+        (ptr, n)
     }
 
     // `Codegen::seq_op` of a string or slice operation (#2653) on
@@ -3638,16 +3648,21 @@ impl Body {
         }
         if form == SEQ_AS_BYTES || form == SEQ_BYTE_LITERAL {
             // A byte literal uses a zero-capacity header over read-only
-            // data. Both forms return the view `{handle, 0, len}`.
-            let handle = if form == SEQ_BYTE_LITERAL {
-                self.literal(inout b, inout m, inout w)
+            // data. Both forms return the view `{handle, 0, len}`, with a
+            // byte literal keeping its known constant length (`byte_string_literal`).
+            let (handle, literal_n) = if form == SEQ_BYTE_LITERAL {
+                self.literal_len(inout b, inout m, inout w)
             } else {
-                x
+                (x, 0)
             };
             if is_invalid(handle) {
                 return handle;
             }
-            let len = ins_load(inout b, ty_i64(), PLAIN, handle, STR_LEN);
+            let len = if form == SEQ_BYTE_LITERAL {
+                ins_iconst(inout b, ty_i64(), wrapping_i64(literal_n))
+            } else {
+                ins_load(inout b, ty_i64(), PLAIN, handle, STR_LEN)
+            };
             let zero = ins_iconst(inout b, ty_i64(), 0);
             let slot = create_stack_slot(inout b, VIEW_BYTES, SLOT_ALIGN_SHIFT);
             let ptr = ins_stack_addr(inout b, module_pointer_type(in m), slot, 0);
