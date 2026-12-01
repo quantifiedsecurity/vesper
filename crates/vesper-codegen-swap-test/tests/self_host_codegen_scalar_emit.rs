@@ -629,3 +629,49 @@ fn vesper_rewritten_graphs_stay_on_rust() {
         assert!(total.is_clean(), "{}", total.summary());
     });
 }
+
+/// ABBA for the `scalar` swap: native codegen of corpus worlds in Rust
+/// against the `@vesper/codegen-scalar-emit` `scalar` hook.
+#[test]
+#[ignore = "timing; CHECK_HARNESS_SPEED=1"]
+fn scalar_cost() {
+    if !check_harness::speed() {
+        return;
+    }
+    big_stack(|| {
+        let hooks = hooks();
+        let all_worlds: Vec<&vesper::check::World> = check_harness::corpus()
+            .iter()
+            .filter(|c| c.world.functions.contains_key("main"))
+            .step_by(step() * 4)
+            .map(|c| &c.world)
+            .collect();
+        if let Some(first) = all_worlds.first() {
+            codegen_swap::with_hooks(hooks, || {
+                PLAN.with(|p| *p.borrow_mut() = None);
+                let _ = build(first, "main", true);
+            });
+        }
+        eprintln!("scalar_cost: {} worlds", all_worlds.len());
+        check_harness::abba(
+            "codegen-scalar",
+            &mut || {
+                check_harness::time(|| {
+                    for w in &all_worlds {
+                        let _ = std::hint::black_box(build(w, "main", true));
+                    }
+                })
+            },
+            &mut || {
+                check_harness::time(|| {
+                    codegen_swap::with_hooks(hooks, || {
+                        for w in &all_worlds {
+                            PLAN.with(|p| *p.borrow_mut() = None);
+                            let _ = std::hint::black_box(build(w, "main", true));
+                        }
+                    });
+                })
+            },
+        );
+    });
+}
