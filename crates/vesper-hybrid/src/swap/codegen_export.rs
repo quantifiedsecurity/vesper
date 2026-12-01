@@ -104,7 +104,7 @@ fn vesper_export(
 /// The flip-gate rows of this file's swaps (`swaps::on`).
 pub(super) const SWAPS: &[Swap] = &[
     pass("export", "codegen-export", "#2647"),
-    open("plan", "no flip-gate configuration"),
+    pass("plan", "codegen-export-plan", "#4819"),
     open("interface_json", "no flip-gate configuration"),
 ];
 
