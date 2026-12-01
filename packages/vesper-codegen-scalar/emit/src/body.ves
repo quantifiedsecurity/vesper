@@ -6238,7 +6238,21 @@ impl Body {
             // `exit_to` of a struct result, then a block nothing reaches.
             self.drop_all(inout b, inout m);
             let size = w.next();
-            if !self.return_sret(inout b, inout m, at64(in ops, 0), size, false) {
+            let shape_words = w.next();
+            let mut offsets: ChunkSeq[u64] = ChunkSeq::new[u64]();
+            for k in 0..shape_words {
+                if k != 0 {
+                    offsets.push(w.next());
+                }
+            }
+            if self.sret == invalid() && self.result_words != 0 {
+                self.return_kept_words(
+                    inout b,
+                    self.value(at64(in ops, 0)),
+                    shape_words,
+                    in offsets
+                );
+            } else if !self.return_sret(inout b, inout m, at64(in ops, 0), size, false) {
                 return false;
             }
             let dead = create_block(inout b);
@@ -7620,6 +7634,29 @@ impl Body {
         true
     }
 
+    // A register result kept in memory, its words read from the value's
+    // storage `from`: by its shape on the optimize path
+    // (`Codegen::enum_words`), else a word at a time
+    // (`Codegen::return_value`), then returned.
+    fn return_kept_words(
+        inout self,
+        inout b: Builder,
+        from: Value,
+        shape_words: u64,
+        in offsets: ChunkSeq[u64]
+    ) eff [Ffi[Cranelift]] {
+        if self.optimize && shape_words == self.result_words {
+            self.return_shape_words(inout b, from, in offsets);
+            return;
+        }
+        let mut r#out: ChunkSeq[u32] = ChunkSeq::new[u32]();
+        for k in 0..self.result_words {
+            let offset = wrapping_mul(k, widen_u64(WORD_BYTES));
+            r#out.push(ins_load(inout b, ty_i64(), PLAIN, from, wrapping_i32(offset)).id);
+        }
+        ins_return(inout b, in r#out.as_slice());
+    }
+
     // A small enum's words read from its storage `from` by its shape
     // (`Codegen::enum_words`: the tag, then each field word at its
     // offset), returned.
@@ -7706,16 +7743,7 @@ impl Body {
                 } else {
                     self.value(i)
                 };
-                if self.optimize && shape_words == self.result_words {
-                    self.return_shape_words(inout b, from, in offsets);
-                    return true;
-                }
-                let mut r#out: ChunkSeq[u32] = ChunkSeq::new[u32]();
-                for k in 0..self.result_words {
-                    let offset = wrapping_mul(k, widen_u64(WORD_BYTES));
-                    r#out.push(ins_load(inout b, ty_i64(), PLAIN, from, wrapping_i32(offset)).id);
-                }
-                ins_return(inout b, in r#out.as_slice());
+                self.return_kept_words(inout b, from, shape_words, in offsets);
                 return true;
             }
             return self.return_sret(inout b, inout m, i, size, code == TERM_RETURN_NEVER);
