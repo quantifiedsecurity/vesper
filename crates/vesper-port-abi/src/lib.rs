@@ -54,6 +54,31 @@ pub use host::HostCall;
 pub use mirror::*;
 pub use seq::*;
 
+/// Bytes in one export-ABI word.
+const WORD_BYTES: usize = 8;
+/// Bits in one export-ABI word: the shift between the low and high words
+/// of a wide integer.
+const WORD_BITS: u32 = u64::BITS;
+/// Sequence stride of a one-byte element (`u8`, `bool`).
+const BYTE_STRIDE: usize = 1;
+/// Sequence stride of a four-byte element (`u32`).
+const U32_STRIDE: usize = 4;
+
+/// Words of an enum's tag, which comes first; the payload follows it.
+const TAG_WORDS: usize = 1;
+/// Tag of `None` in Vesper's builtin `Option[T]`.
+const NONE_TAG: u64 = 0;
+/// Tag of `Some` in Vesper's builtin `Option[T]`.
+const SOME_TAG: u64 = 1;
+/// Tag of `Ok` in Vesper's builtin `Result[T, E]`.
+const OK_TAG: u64 = 0;
+/// Tag of `Err` in Vesper's builtin `Result[T, E]`.
+const ERR_TAG: u64 = 1;
+/// Tag of `DivisionByZero` in Vesper's builtin `RuntimeError`.
+const DIVISION_BY_ZERO_TAG: u64 = 0;
+/// Tag of `IndexOutOfBounds` in Vesper's builtin `RuntimeError`.
+const INDEX_OUT_OF_BOUNDS_TAG: u64 = 1;
+
 /// A value with a fixed word layout at the export boundary.
 pub trait Abi: Sized {
     /// Size in eight-byte words (at least 1).
@@ -68,7 +93,7 @@ pub trait Abi: Sized {
     /// check it against [`Abi::WORDS`] before any raw access (a stride of 1
     /// or 4 needs one word, any other stride is `WORDS * 8`) and panic on a
     /// mismatch, so a wrong implementation cannot reach out of bounds.
-    const STRIDE: usize = Self::WORDS * 8;
+    const STRIDE: usize = Self::WORDS * WORD_BYTES;
     /// Whether the value is only the low four bytes of its one word, as an
     /// `f32` is. Vesper stores only those bytes into a sequence slot, so
     /// sequence reads must not touch the high half (it may be
@@ -99,8 +124,9 @@ macro_rules! integer {
 // type does that), unsigned ones zero-extended; `usize`/`isize` are 64-bit
 // on every target the export ABI supports.
 integer!(
-    u8 => 1; u16 => 8; u32 => 4; u64 => 8; usize => 8;
-    i8 => 8; i16 => 8; i32 => 8; i64 => 8; isize => 8
+    u8 => BYTE_STRIDE; u16 => WORD_BYTES; u32 => U32_STRIDE; u64 => WORD_BYTES;
+    usize => WORD_BYTES; i8 => WORD_BYTES; i16 => WORD_BYTES; i32 => WORD_BYTES;
+    i64 => WORD_BYTES; isize => WORD_BYTES
 );
 
 // `i128` and `u128` (SH4 lane 3, #1277) are two words, low word first, as
@@ -113,10 +139,10 @@ macro_rules! wide {
             const WORDS: usize = 2;
             fn put(&self, out: &mut [u64]) {
                 out[0] = *self as u64;
-                out[1] = (*self >> 64) as u64;
+                out[1] = (*self >> WORD_BITS) as u64;
             }
             fn get(words: &[u64]) -> Self {
-                ((u128::from(words[1]) << 64) | u128::from(words[0])) as $t
+                ((u128::from(words[1]) << WORD_BITS) | u128::from(words[0])) as $t
             }
         }
     )*};
@@ -125,7 +151,7 @@ wide!(u128, i128);
 
 impl Abi for bool {
     const WORDS: usize = 1;
-    const STRIDE: usize = 1;
+    const STRIDE: usize = BYTE_STRIDE;
     fn put(&self, out: &mut [u64]) {
         out[0] = u64::from(*self);
     }
@@ -224,20 +250,20 @@ tuple!(A 0, B 1, C 2, D 3, E 4, F 5, G 6, H 7);
 
 /// Vesper `copy enum Option[T] { None, Some(T) }`.
 impl<T: Abi> Abi for Option<T> {
-    const WORDS: usize = 1 + T::WORDS;
+    const WORDS: usize = TAG_WORDS + T::WORDS;
     fn put(&self, out: &mut [u64]) {
         match self {
-            None => out[0] = 0,
+            None => out[0] = NONE_TAG,
             Some(value) => {
-                out[0] = 1;
-                value.put(&mut out[1..]);
+                out[0] = SOME_TAG;
+                value.put(&mut out[TAG_WORDS..]);
             }
         }
     }
     fn get(words: &[u64]) -> Self {
         match words[0] {
-            0 => None,
-            1 => Some(T::get(&words[1..])),
+            NONE_TAG => None,
+            SOME_TAG => Some(T::get(&words[TAG_WORDS..])),
             tag => panic!("invalid Option tag {tag} from Vesper"),
         }
     }
@@ -245,23 +271,23 @@ impl<T: Abi> Abi for Option<T> {
 
 /// Vesper `copy enum Result[T, E] { Ok(T), Err(E) }`.
 impl<T: Abi, E: Abi> Abi for Result<T, E> {
-    const WORDS: usize = 1 + max(T::WORDS, E::WORDS);
+    const WORDS: usize = TAG_WORDS + max(T::WORDS, E::WORDS);
     fn put(&self, out: &mut [u64]) {
         match self {
             Ok(value) => {
-                out[0] = 0;
-                value.put(&mut out[1..]);
+                out[0] = OK_TAG;
+                value.put(&mut out[TAG_WORDS..]);
             }
             Err(error) => {
-                out[0] = 1;
-                error.put(&mut out[1..]);
+                out[0] = ERR_TAG;
+                error.put(&mut out[TAG_WORDS..]);
             }
         }
     }
     fn get(words: &[u64]) -> Self {
         match words[0] {
-            0 => Ok(T::get(&words[1..])),
-            1 => Err(E::get(&words[1..])),
+            OK_TAG => Ok(T::get(&words[TAG_WORDS..])),
+            ERR_TAG => Err(E::get(&words[TAG_WORDS..])),
             tag => panic!("invalid Result tag {tag} from Vesper"),
         }
     }
@@ -299,14 +325,14 @@ impl Abi for RuntimeError {
     const WORDS: usize = 1;
     fn put(&self, out: &mut [u64]) {
         out[0] = match self {
-            RuntimeError::DivisionByZero => 0,
-            RuntimeError::IndexOutOfBounds => 1,
+            RuntimeError::DivisionByZero => DIVISION_BY_ZERO_TAG,
+            RuntimeError::IndexOutOfBounds => INDEX_OUT_OF_BOUNDS_TAG,
         };
     }
     fn get(words: &[u64]) -> Self {
         match words[0] {
-            0 => RuntimeError::DivisionByZero,
-            1 => RuntimeError::IndexOutOfBounds,
+            DIVISION_BY_ZERO_TAG => RuntimeError::DivisionByZero,
+            INDEX_OUT_OF_BOUNDS_TAG => RuntimeError::IndexOutOfBounds,
             tag => panic!("invalid RuntimeError tag {tag} from Vesper"),
         }
     }

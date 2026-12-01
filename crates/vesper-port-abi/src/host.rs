@@ -10,6 +10,7 @@
 //!     HostCall::new().str(source).seq(RUNTIME, |args| entry(args[0]))
 //! };
 //! ```
+use crate::seq::{BORROWED_CAP, HEADER_WORDS, VIEW_WORDS};
 use crate::{Abi, SeqRuntime, seq_take, string_take};
 use alloc::{string::String, vec::Vec};
 
@@ -58,21 +59,21 @@ impl<'a> HostCall<'a> {
     pub fn with_words<R>(&self, call: impl FnOnce(&[u64]) -> R) -> R {
         // Every value block is made before any address is taken, so none
         // moves while `call` runs.
-        let mut values: Vec<[u64; 3]> = self
+        let mut values: Vec<[u64; HEADER_WORDS]> = self
             .args
             .iter()
             .map(|a| match *a {
-                Arg::Word(_) => [0; 3],
-                Arg::Str(s) => [s.len() as u64, 0, s.as_ptr() as usize as u64],
+                Arg::Word(_) => [0; HEADER_WORDS],
+                Arg::Str(s) => [s.len() as u64, BORROWED_CAP, s.as_ptr() as usize as u64],
                 Arg::Bytes(b) => [b.len() as u64, b.len() as u64, b.as_ptr() as usize as u64],
             })
             .collect();
-        let mut views: Vec<[u64; 3]> = values
+        let mut views: Vec<[u64; VIEW_WORDS]> = values
             .iter_mut()
             .zip(&self.args)
             .map(|(v, a)| match *a {
                 Arg::Bytes(b) => [v.as_mut_ptr() as usize as u64, 0, b.len() as u64],
-                _ => [0; 3],
+                _ => [0; VIEW_WORDS],
             })
             .collect();
         let words: Vec<u64> = self
@@ -115,7 +116,7 @@ impl<'a> HostCall<'a> {
     /// As for [`HostCall::seq`]; on return the buffer holds a live, owned
     /// Vesper string of `rt`'s library.
     pub unsafe fn string(&self, rt: SeqRuntime, call: impl FnOnce(*mut u64, &[u64])) -> String {
-        let mut result = [0u64; 3];
+        let mut result = [0u64; HEADER_WORDS];
         self.with_words(|words| call(result.as_mut_ptr(), words));
         // SAFETY: forwarded from the caller.
         unsafe { string_take(rt, &result) }

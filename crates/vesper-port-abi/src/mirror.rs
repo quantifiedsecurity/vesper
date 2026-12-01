@@ -94,7 +94,7 @@ pub unsafe trait Mirror: Copy + 'static {
 
 /// The words of a mirror, read in place.
 pub fn mirror_words<T: Mirror>(value: &T) -> &[u64] {
-    assert_eq!(core::mem::size_of::<T>(), T::WORDS * 8);
+    assert_eq!(core::mem::size_of::<T>(), T::WORDS * WORD_BYTES);
     // SAFETY: a `Mirror` is `WORDS` initialized, aligned words (the trait's
     // contract), and the borrow keeps it alive.
     unsafe { core::slice::from_raw_parts((value as *const T).cast::<u64>(), T::WORDS) }
@@ -107,7 +107,7 @@ pub fn mirror_words<T: Mirror>(value: &T) -> &[u64] {
 /// unsafe for Rust, but Vesper code reading them computes garbage.
 pub fn mirror_from_words<T: Mirror>(words: &[u64]) -> T {
     assert!(words.len() >= T::WORDS);
-    assert_eq!(core::mem::size_of::<T>(), T::WORDS * 8);
+    assert_eq!(core::mem::size_of::<T>(), T::WORDS * WORD_BYTES);
     // SAFETY: a `Mirror` is plain words (the trait's contract), so any
     // `WORDS` words are a value of it; `read_unaligned` needs no alignment.
     unsafe { words.as_ptr().cast::<T>().read_unaligned() }
@@ -303,7 +303,7 @@ pub struct OptionMirror<T: Mirror> {
 // SAFETY: `repr(C)` of a word and a mirror, so `1 + T::WORDS` words with no
 // padding, eight-byte aligned, and any bits are a value.
 unsafe impl<T: Mirror> Mirror for OptionMirror<T> {
-    const WORDS: usize = 1 + T::WORDS;
+    const WORDS: usize = TAG_WORDS + T::WORDS;
 }
 
 /// All-zero words of a mirror.
@@ -317,14 +317,17 @@ impl<T: Mirror> OptionMirror<T> {
     /// `None`.
     pub fn none() -> Self {
         Self {
-            tag: 0,
+            tag: NONE_TAG,
             value: zeroed(),
         }
     }
 
     /// `Some(value)`.
     pub fn some(value: T) -> Self {
-        Self { tag: 1, value }
+        Self {
+            tag: SOME_TAG,
+            value,
+        }
     }
 
     /// The tag word as Vesper wrote it.
@@ -346,8 +349,8 @@ impl<T: Mirror> OptionMirror<T> {
     /// When the tag is neither 0 nor 1 (not a value Vesper writes).
     pub fn as_ref(&self) -> Option<&T> {
         match self.tag {
-            0 => None,
-            1 => Some(&self.value),
+            NONE_TAG => None,
+            SOME_TAG => Some(&self.value),
             tag => panic!("invalid Option tag {tag}"),
         }
     }
@@ -355,8 +358,8 @@ impl<T: Mirror> OptionMirror<T> {
     /// The payload, mutably borrowed in place.
     pub fn as_mut(&mut self) -> Option<&mut T> {
         match self.tag {
-            0 => None,
-            1 => Some(&mut self.value),
+            NONE_TAG => None,
+            SOME_TAG => Some(&mut self.value),
             tag => panic!("invalid Option tag {tag}"),
         }
     }
@@ -429,11 +432,7 @@ pub struct ResultMirror<T: Mirror, E: Mirror> {
 // padding. Rust-built values are zeroed before a cell is written, so every
 // word is initialized, and any bits are a value of either cell.
 unsafe impl<T: Mirror, E: Mirror> Mirror for ResultMirror<T, E> {
-    const WORDS: usize = 1 + if T::WORDS > E::WORDS {
-        T::WORDS
-    } else {
-        E::WORDS
-    };
+    const WORDS: usize = TAG_WORDS + max(T::WORDS, E::WORDS);
 }
 
 impl<T: Mirror, E: Mirror> ResultMirror<T, E> {
@@ -446,14 +445,14 @@ impl<T: Mirror, E: Mirror> ResultMirror<T, E> {
 
     /// `Ok(value)`.
     pub fn ok(value: T) -> Self {
-        let mut out = Self::zeroed_with(0);
+        let mut out = Self::zeroed_with(OK_TAG);
         out.payload.ok = value;
         out
     }
 
     /// `Err(error)`.
     pub fn err(error: E) -> Self {
-        let mut out = Self::zeroed_with(1);
+        let mut out = Self::zeroed_with(ERR_TAG);
         out.payload.err = error;
         out
     }
@@ -480,8 +479,8 @@ impl<T: Mirror, E: Mirror> ResultMirror<T, E> {
         // either reading is a value; the tag says which one Vesper wrote.
         unsafe {
             match self.tag {
-                0 => Ok(&self.payload.ok),
-                1 => Err(&self.payload.err),
+                OK_TAG => Ok(&self.payload.ok),
+                ERR_TAG => Err(&self.payload.err),
                 tag => panic!("invalid Result tag {tag}"),
             }
         }

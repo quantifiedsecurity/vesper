@@ -6,9 +6,33 @@
 
 use crate::cc::CongestionController;
 use crate::conn::{Connection, Event, SendView, State, TcpError};
-use crate::wire::{IpPair, Segment};
+use crate::wire::{IpPair, MAX_HEADER_LEN, Segment};
+use crate::{NANOS_PER_MILLISECOND, NANOS_PER_SECOND};
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
+
+/// The scale of [`LinkConfig`]'s probabilities: parts per million.
+const PPM: u64 = 1_000_000;
+
+/// SplitMix64's Weyl-sequence increment (the 64-bit golden ratio).
+const SPLITMIX_GAMMA: u64 = 0x9e37_79b9_7f4a_7c15;
+/// SplitMix64's first finalizer multiplier.
+const SPLITMIX_MIX1: u64 = 0xbf58_476d_1ce4_e5b9;
+/// SplitMix64's second finalizer multiplier.
+const SPLITMIX_MIX2: u64 = 0x94d0_49bb_1331_11eb;
+/// SplitMix64's finalizer shifts, in the order applied.
+const FIRST_MIX_SHIFT: u32 = 30;
+const SECOND_MIX_SHIFT: u32 = 27;
+const FINAL_MIX_SHIFT: u32 = 31;
+
+/// Mixed with the link seed into B's (the listener's) ISN base.
+const LISTENER_ISS_SALT: u32 = 0x5eed_0000;
+/// Mixed with the high half of the link seed into A's (the connector's) ISN
+/// base.
+const CONNECTOR_ISS_SALT: u32 = 0x1234_5678;
+
+/// Link directions (A → B and B → A), each with its own serializer.
+const DIRECTIONS: usize = 2;
 
 /// Which endpoint.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -39,7 +63,7 @@ pub struct LinkConfig {
 impl Default for LinkConfig {
     fn default() -> Self {
         LinkConfig {
-            delay_ns: 5_000_000,
+            delay_ns: 5 * NANOS_PER_MILLISECOND,
             jitter_ns: 0,
             loss_ppm: 0,
             dup_ppm: 0,
@@ -79,11 +103,11 @@ impl Rng {
 
     /// Next 64 random bits.
     pub fn next_u64(&mut self) -> u64 {
-        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        self.0 = self.0.wrapping_add(SPLITMIX_GAMMA);
         let mut z = self.0;
-        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        z ^ (z >> 31)
+        z = (z ^ (z >> FIRST_MIX_SHIFT)).wrapping_mul(SPLITMIX_MIX1);
+        z = (z ^ (z >> SECOND_MIX_SHIFT)).wrapping_mul(SPLITMIX_MIX2);
+        z ^ (z >> FINAL_MIX_SHIFT)
     }
 
     /// Uniform in `0..n` (0 when `n == 0`).
@@ -93,7 +117,7 @@ impl Rng {
 
     /// True with probability `ppm / 10^6`.
     pub fn chance(&mut self, ppm: u32) -> bool {
-        self.below(1_000_000) < u64::from(ppm)
+        self.below(PPM) < u64::from(ppm)
     }
 }
 
@@ -223,7 +247,7 @@ pub struct Harness<C: CongestionController> {
     rng: Rng,
     queue: BinaryHeap<Reverse<InFlight>>,
     order: u64,
-    busy_until: [u64; 2],
+    busy_until: [u64; DIRECTIONS],
     out: Vec<u8>,
 }
 
@@ -253,10 +277,15 @@ impl<C: CongestionController> Harness<C> {
         link: LinkConfig,
         ips_a: IpPair,
     ) -> Result<Harness<C>, TcpError> {
-        b.listen(0x5eed_0000 ^ link.seed as u32)?;
+        b.listen(LISTENER_ISS_SALT ^ link.seed as u32)?;
         let b_port = b.config().local_port;
-        a.connect(0, ips_a, b_port, 0x1234_5678 ^ (link.seed >> 32) as u32)?;
-        let mtu = 60 + usize::from(a.config().mss.max(b.config().mss));
+        a.connect(
+            0,
+            ips_a,
+            b_port,
+            CONNECTOR_ISS_SALT ^ (link.seed >> u32::BITS) as u32,
+        )?;
+        let mtu = MAX_HEADER_LEN + usize::from(a.config().mss.max(b.config().mss));
         Ok(Harness {
             now: 0,
             a: Peer::new(a, ips_a),
@@ -268,7 +297,7 @@ impl<C: CongestionController> Harness<C> {
             rng: Rng::new(link.seed),
             queue: BinaryHeap::new(),
             order: 0,
-            busy_until: [0; 2],
+            busy_until: [0; DIRECTIONS],
             out: vec![0; mtu],
         })
     }
@@ -307,7 +336,7 @@ impl<C: CongestionController> Harness<C> {
             let depart = t.edt_ns.max(now).max(self.busy_until[dir]);
             let tx_ns = match self.link.rate_bytes_per_sec {
                 0 => 0,
-                r => (pkt.len() as u64).saturating_mul(1_000_000_000) / r,
+                r => (pkt.len() as u64).saturating_mul(NANOS_PER_SECOND) / r,
             };
             self.busy_until[dir] = depart + tx_ns;
             if drop || self.rng.chance(self.link.loss_ppm) {

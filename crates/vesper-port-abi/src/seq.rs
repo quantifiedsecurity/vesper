@@ -7,6 +7,21 @@
 //! one documents what it requires of the pointers it is given.
 use super::*;
 
+/// Words of a sequence header `{len, cap, data}`. A string value has the
+/// same three words.
+pub(crate) const HEADER_WORDS: usize = 3;
+/// Word index of the element (or byte) count in a header or string value.
+const HEADER_LEN: usize = 0;
+/// Word index of the capacity in a header or string value.
+const HEADER_CAP: usize = 1;
+/// Word index of the data pointer in a header or string value.
+const HEADER_DATA: usize = 2;
+/// The capacity of a header or string value that borrows its bytes:
+/// Vesper never writes them in place, and `seq_free` leaves them alone.
+pub(crate) const BORROWED_CAP: u64 = 0;
+/// Words of a slice view `{header, start, len}`.
+pub(crate) const VIEW_WORDS: usize = 3;
+
 /// The two sequence entry points every v2 library exports
 /// (`vesper_<lib>_seq_new` and `vesper_<lib>_seq_free`).
 #[derive(Clone, Copy)]
@@ -41,8 +56,8 @@ fn native<T: Abi + 'static>() -> bool {
 /// raw access below relies on.
 fn check_layout<T: Abi>() {
     let ok = match T::STRIDE {
-        1 | 4 => T::WORDS == 1,
-        stride => T::WORDS >= 1 && stride == T::WORDS * 8,
+        BYTE_STRIDE | U32_STRIDE => T::WORDS == 1,
+        stride => T::WORDS >= 1 && stride == T::WORDS * WORD_BYTES,
     };
     assert!(
         ok,
@@ -63,11 +78,11 @@ pub unsafe fn read_elem<T: Abi>(data: *const u8, i: usize) -> T {
     unsafe {
         let at = data.add(i * T::STRIDE);
         match T::STRIDE {
-            1 => T::get(&[u64::from(*at)]),
-            4 => T::get(&[u64::from(at.cast::<u32>().read_unaligned())]),
+            BYTE_STRIDE => T::get(&[u64::from(*at)]),
+            U32_STRIDE => T::get(&[u64::from(at.cast::<u32>().read_unaligned())]),
             // Only the low half of the slot was written (little-endian
             // targets put it first); never read the other four bytes.
-            8 if T::LOW_HALF => T::get(&[u64::from(at.cast::<u32>().read())]),
+            WORD_BYTES if T::LOW_HALF => T::get(&[u64::from(at.cast::<u32>().read())]),
             _ => T::get(core::slice::from_raw_parts(at.cast::<u64>(), T::WORDS)),
         }
     }
@@ -83,10 +98,10 @@ pub unsafe fn write_elem<T: Abi>(data: *mut u8, i: usize, value: &T) {
     unsafe {
         let at = data.add(i * T::STRIDE);
         match T::STRIDE {
-            1 | 4 => {
+            BYTE_STRIDE | U32_STRIDE => {
                 let mut word = [0u64];
                 value.put(&mut word);
-                if T::STRIDE == 1 {
+                if T::STRIDE == BYTE_STRIDE {
                     *at = word[0] as u8;
                 } else {
                     at.cast::<u32>().write_unaligned(word[0] as u32);
@@ -105,13 +120,18 @@ pub unsafe fn write_elem<T: Abi>(data: *mut u8, i: usize, value: &T) {
 unsafe fn header(handle: u64) -> (usize, *mut u8) {
     let h = handle as usize as *const u64;
     // SAFETY: a live handle points at its three header words.
-    unsafe { (*h as usize, *h.add(2) as usize as *mut u8) }
+    unsafe {
+        (
+            *h.add(HEADER_LEN) as usize,
+            *h.add(HEADER_DATA) as usize as *mut u8,
+        )
+    }
 }
 
 /// A packed scratch buffer holding a copy of `items`, for element types
 /// whose Rust layout differs from the Vesper one.
 fn packed<T: Abi>(items: &[T]) -> Vec<u64> {
-    let mut words = alloc::vec![0u64; (items.len() * T::STRIDE).div_ceil(8)];
+    let mut words = alloc::vec![0u64; (items.len() * T::STRIDE).div_ceil(WORD_BYTES)];
     for (i, item) in items.iter().enumerate() {
         // SAFETY: `words` holds `items.len()` elements of `T::STRIDE` bytes.
         unsafe { write_elem(words.as_mut_ptr().cast::<u8>(), i, item) };
@@ -184,7 +204,7 @@ pub unsafe fn seq_from<T: Abi + 'static>(rt: SeqRuntime, items: &[T]) -> u64 {
     unsafe {
         let handle = (rt.new)(items.len() as i64, T::STRIDE as i64) as u64;
         let h = handle as usize as *mut u64;
-        let data = *h.add(2) as usize as *mut u8;
+        let data = *h.add(HEADER_DATA) as usize as *mut u8;
         if native::<T>() {
             // The Rust layout is the packed one: one block copy (#1502).
             if !items.is_empty() {
@@ -199,7 +219,7 @@ pub unsafe fn seq_from<T: Abi + 'static>(rt: SeqRuntime, items: &[T]) -> u64 {
                 write_elem(data, i, item);
             }
         }
-        *h = items.len() as u64;
+        *h.add(HEADER_LEN) = items.len() as u64;
         handle
     }
 }
@@ -560,7 +580,7 @@ pub unsafe fn box_words<'a>(pointer: u64, words: usize) -> &'a [u64] {
 /// in place (capacity 0 marks borrowed bytes; Vesper never writes them).
 #[inline]
 pub fn with_str<R>(s: &str, call: impl FnOnce(*mut u64) -> R) -> R {
-    let mut words = [s.len() as u64, 0, s.as_ptr() as usize as u64];
+    let mut words = [s.len() as u64, BORROWED_CAP, s.as_ptr() as usize as u64];
     call(words.as_mut_ptr())
 }
 
@@ -574,14 +594,14 @@ pub fn with_string_owned<R>(rt: SeqRuntime, s: &str, call: impl FnOnce(*mut u64)
     // capacity to 0 before `seq_free` frees only the header, so the buffer
     // passes to the callee.
     let mut words = unsafe {
-        let handle = (rt.new)(s.len() as i64, 1) as u64;
+        let handle = (rt.new)(s.len() as i64, BYTE_STRIDE as i64) as u64;
         let h = handle as usize as *mut u64;
-        let data = *h.add(2) as usize as *mut u8;
+        let data = *h.add(HEADER_DATA) as usize as *mut u8;
         if !s.is_empty() {
             core::ptr::copy_nonoverlapping(s.as_ptr(), data, s.len());
         }
-        let words = [s.len() as u64, *h.add(1), *h.add(2)];
-        *h.add(1) = 0;
+        let words = [s.len() as u64, *h.add(HEADER_CAP), *h.add(HEADER_DATA)];
+        *h.add(HEADER_CAP) = BORROWED_CAP;
         (rt.free)(handle as i64);
         words
     };
@@ -601,13 +621,13 @@ pub fn with_string_mut<R>(rt: SeqRuntime, s: &mut String, call: impl FnOnce(*mut
     // borrows it for the call. `seq_free` frees the header and, when the
     // capacity is not 0, the buffer Vesper allocated.
     unsafe {
-        let handle = (rt.new)(0, 1) as u64;
+        let handle = (rt.new)(0, BYTE_STRIDE as i64) as u64;
         let h = handle as usize as *mut u64;
-        *h = s.len() as u64;
-        *h.add(1) = 0;
-        *h.add(2) = s.as_ptr() as usize as u64;
+        *h.add(HEADER_LEN) = s.len() as u64;
+        *h.add(HEADER_CAP) = BORROWED_CAP;
+        *h.add(HEADER_DATA) = s.as_ptr() as usize as u64;
         let result = call(h);
-        let text = string_copy(core::slice::from_raw_parts(h, 3));
+        let text = string_copy(core::slice::from_raw_parts(h, HEADER_WORDS));
         (rt.free)(handle as i64);
         *s = text;
         result
@@ -626,9 +646,9 @@ pub unsafe fn string_take(rt: SeqRuntime, words: &[u64]) -> String {
     // bytes, whose capacity is 0).
     unsafe {
         let text = string_copy(words);
-        let handle = (rt.new)(0, 1) as u64;
+        let handle = (rt.new)(0, BYTE_STRIDE as i64) as u64;
         let h = handle as usize as *mut u64;
-        for (i, word) in words[..3].iter().enumerate() {
+        for (i, word) in words[..HEADER_WORDS].iter().enumerate() {
             *h.add(i) = *word;
         }
         (rt.free)(handle as i64);
@@ -664,12 +684,12 @@ pub unsafe fn str_view(words: &[u64]) -> &str {
 /// `words` must be a live Vesper string.
 #[inline]
 unsafe fn string_bytes(words: &[u64]) -> &[u8] {
-    let len = words[0] as usize;
+    let len = words[HEADER_LEN] as usize;
     if len == 0 {
         return &[];
     }
     // SAFETY: forwarded from the caller.
-    unsafe { core::slice::from_raw_parts(words[2] as usize as *const u8, len) }
+    unsafe { core::slice::from_raw_parts(words[HEADER_DATA] as usize as *const u8, len) }
 }
 
 /// Copy a string value into a Rust `String`.

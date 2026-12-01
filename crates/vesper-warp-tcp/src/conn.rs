@@ -16,12 +16,21 @@
 
 use crate::rtt::RtoConfig;
 use crate::wire::{IpPair, WireError};
+use crate::{NANOS_PER_MILLISECOND, NANOS_PER_MINUTE};
 
 pub use crate::ported::conn::Connection;
 
 /// Smallest sender MSS accepted from a peer; smaller advertisements are
 /// clamped up so that a hostile MSS option cannot stall the sender.
 pub const MIN_SEND_MSS: u16 = 64;
+
+/// Maximum Segment Lifetime: RFC 9293 §3.4.2 suggests 2 minutes.
+const MSL_NS: u64 = 2 * NANOS_PER_MINUTE;
+/// TIME-WAIT lasts twice the MSL (RFC 9293 §3.3.2).
+const TIME_WAIT_NS: u64 = 2 * MSL_NS;
+/// Default delayed-ACK timeout: 40 ms, well under the 0.5 s bound of RFC
+/// 9293 §3.8.6.3.
+const DELAYED_ACK_NS: u64 = 40 * NANOS_PER_MILLISECOND;
 
 /// Connection states (RFC 9293 §3.3.2).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -100,8 +109,8 @@ impl Default for Config {
             timestamps: true,
             rto: RtoConfig::default(),
             max_retransmits: 15,
-            time_wait_ns: 240_000_000_000,
-            delayed_ack_ns: 40_000_000,
+            time_wait_ns: TIME_WAIT_NS,
+            delayed_ack_ns: DELAYED_ACK_NS,
             max_in_flight_segments: 1024,
             max_ooo_ranges: 32,
             challenge_ack_limit: 1000,

@@ -5,12 +5,17 @@ use super::binding as b;
 use super::types::{Blk, Hdr, Ips, Opts};
 use crate::seq::Seq;
 use crate::wire::{
-    Flags, HeaderFields, IpPair, MAX_SACK_BLOCKS, SackBlock, Segment, TcpOptions, WireError,
+    Flags, HeaderFields, IPV6_ADDR_LEN, IpPair, MAX_SACK_BLOCKS, SackBlock, Segment, TcpOptions,
+    WireError,
 };
+
+/// Bytes of one of the two big-endian `u64` words an IPv6 address crosses
+/// the export ABI as (high word first).
+const IPV6_WORD_LEN: usize = size_of::<u64>();
 
 pub(crate) fn ips_to(ips: IpPair) -> Ips {
     let w64 = |b: &[u8]| {
-        let mut a = [0u8; 8];
+        let mut a = [0u8; IPV6_WORD_LEN];
         a.copy_from_slice(b);
         u64::from_be_bytes(a)
     };
@@ -20,19 +25,19 @@ pub(crate) fn ips_to(ips: IpPair) -> Ips {
             dst: u32::from_be_bytes(dst),
         },
         IpPair::V6 { src, dst } => Ips::V6 {
-            s0: w64(&src[..8]),
-            s1: w64(&src[8..]),
-            d0: w64(&dst[..8]),
-            d1: w64(&dst[8..]),
+            s0: w64(&src[..IPV6_WORD_LEN]),
+            s1: w64(&src[IPV6_WORD_LEN..]),
+            d0: w64(&dst[..IPV6_WORD_LEN]),
+            d1: w64(&dst[IPV6_WORD_LEN..]),
         },
     }
 }
 
 pub(crate) fn ips_from(ips: Ips) -> IpPair {
     let a16 = |hi: u64, lo: u64| {
-        let mut a = [0u8; 16];
-        a[..8].copy_from_slice(&hi.to_be_bytes());
-        a[8..].copy_from_slice(&lo.to_be_bytes());
+        let mut a = [0u8; IPV6_ADDR_LEN];
+        a[..IPV6_WORD_LEN].copy_from_slice(&hi.to_be_bytes());
+        a[IPV6_WORD_LEN..].copy_from_slice(&lo.to_be_bytes());
         a
     };
     match ips {

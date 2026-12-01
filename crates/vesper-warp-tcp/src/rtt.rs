@@ -1,5 +1,17 @@
 //! RFC 6298 retransmission-timeout estimation.
 
+use crate::{NANOS_PER_MILLISECOND, NANOS_PER_SECOND};
+
+/// RTO before the first RTT measurement: 1 second (RFC 6298 §2.1).
+const INITIAL_RTO_NS: u64 = NANOS_PER_SECOND;
+/// Lower bound on the RTO: 1 second (RFC 6298 §2.4).
+const MIN_RTO_NS: u64 = NANOS_PER_SECOND;
+/// Upper bound on the RTO: RFC 6298 §2.5 permits any maximum of at least
+/// 60 seconds.
+const MAX_RTO_NS: u64 = 60 * NANOS_PER_SECOND;
+/// Default clock granularity G (RFC 6298 §2.3): 1 millisecond.
+const CLOCK_GRANULARITY_NS: u64 = NANOS_PER_MILLISECOND;
+
 /// RTO parameters. RFC 6298 recommends a 1 s initial and minimum RTO and
 /// permits a maximum of at least 60 s; tests shorten them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -17,10 +29,10 @@ pub struct RtoConfig {
 impl Default for RtoConfig {
     fn default() -> Self {
         RtoConfig {
-            initial_ns: 1_000_000_000,
-            min_ns: 1_000_000_000,
-            max_ns: 60_000_000_000,
-            granularity_ns: 1_000_000,
+            initial_ns: INITIAL_RTO_NS,
+            min_ns: MIN_RTO_NS,
+            max_ns: MAX_RTO_NS,
+            granularity_ns: CLOCK_GRANULARITY_NS,
         }
     }
 }

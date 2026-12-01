@@ -30,6 +30,13 @@ pub mod wire;
 /// (`vesper/*.ves`).
 mod ported;
 
+/// Nanoseconds in a millisecond: the crate's clocks are virtual nanoseconds.
+pub(crate) const NANOS_PER_MILLISECOND: u64 = 1_000_000;
+/// Nanoseconds in a second.
+pub(crate) const NANOS_PER_SECOND: u64 = 1_000 * NANOS_PER_MILLISECOND;
+/// Nanoseconds in a minute.
+pub(crate) const NANOS_PER_MINUTE: u64 = 60 * NANOS_PER_SECOND;
+
 pub use cc::{CongestionController, CongestionEvent, NewReno};
 pub use conn::{
     CloseReason, Config, Connection, Event, Received, Released, SendView, State, Stats, TcpError,

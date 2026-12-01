@@ -247,6 +247,11 @@ pub struct HeaderFields {
     pub urgent: u16,
 }
 
+/// Bytes of an IPv4 address.
+pub(crate) const IPV4_ADDR_LEN: usize = 4;
+/// Bytes of an IPv6 address.
+pub(crate) const IPV6_ADDR_LEN: usize = 16;
+
 /// Source and destination addresses for the pseudo-header, as seen by the
 /// sender of the segment.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -254,16 +259,16 @@ pub enum IpPair {
     /// IPv4 addresses.
     V4 {
         /// Source address.
-        src: [u8; 4],
+        src: [u8; IPV4_ADDR_LEN],
         /// Destination address.
-        dst: [u8; 4],
+        dst: [u8; IPV4_ADDR_LEN],
     },
     /// IPv6 addresses.
     V6 {
         /// Source address.
-        src: [u8; 16],
+        src: [u8; IPV6_ADDR_LEN],
         /// Destination address.
-        dst: [u8; 16],
+        dst: [u8; IPV6_ADDR_LEN],
     },
 }
 
