@@ -27,8 +27,8 @@
 //! (`namespace << 32 | index`, 5: read-back only). The words a read-back
 //! gives are the words `vcl_define_function_bytes` takes.
 use crate::{
-    INVALID, Module, codes, copy_out, data_id, data_index, func_id, func_index, sig_mut, slice,
-    slice_mut, ty, with_module,
+    INVALID, Module, STATUS_FAILED, STATUS_OK, UNKNOWN_WORD, codes, copy_out, data_id, data_index,
+    func_id, func_index, sig_mut, slice, slice_mut, ty, with_module,
 };
 use cranelift_codegen::FinalizedMachReloc;
 use cranelift_codegen::FinalizedRelocTarget;
@@ -37,12 +37,27 @@ use cranelift_module::{DataId, FuncId, ModuleReloc, ModuleRelocTarget};
 
 /// Words per relocation.
 pub const RELOC_WORDS: usize = 5;
-const TARGET_FUNCTION: u64 = 0;
-const TARGET_DATA: u64 = 1;
-const TARGET_LIBCALL: u64 = 2;
-const TARGET_KNOWN_SYMBOL: u64 = 3;
-const TARGET_FUNCTION_OFFSET: u64 = 4;
-const TARGET_USER_NAME: u64 = 5;
+/// The word offsets within a relocation.
+const RELOC_OFFSET: usize = 0;
+const RELOC_KIND: usize = 1;
+const RELOC_TARGET_KIND: usize = 2;
+const RELOC_TARGET: usize = 3;
+const RELOC_ADDEND: usize = 4;
+/// The target kinds ([`codes::RELOC_TARGET`]) as relocation words.
+const TARGET_FUNCTION: u64 = codes::reloc_target::FUNCTION as u64;
+const TARGET_DATA: u64 = codes::reloc_target::DATA as u64;
+const TARGET_LIBCALL: u64 = codes::reloc_target::LIBCALL as u64;
+const TARGET_KNOWN_SYMBOL: u64 = codes::reloc_target::KNOWN_SYMBOL as u64;
+const TARGET_FUNCTION_OFFSET: u64 = codes::reloc_target::FUNCTION_OFFSET as u64;
+const TARGET_USER_NAME: u64 = codes::reloc_target::USER_NAME as u64;
+/// The `KnownSymbol` target words.
+const KNOWN_SYMBOL_ELF_GOT: u64 = 0;
+const KNOWN_SYMBOL_COFF_TLS_INDEX: u64 = 1;
+/// Where a user-name target word keeps the namespace (the index is below).
+const USER_NAME_NAMESPACE_SHIFT: u32 = 32;
+/// `vcl_module_data_linkage`'s bits above the linkage code.
+const DATA_WRITABLE_SHIFT: u32 = 8;
+const DATA_TLS_SHIFT: u32 = 9;
 /// The user-name namespaces `cranelift_module` gives functions and data.
 const FUNCTION_NAMESPACE: u32 = 0;
 const DATA_NAMESPACE: u32 = 1;
@@ -61,7 +76,7 @@ pub(crate) fn reloc_words(func: &ir::Function, relocs: &[FinalizedMachReloc]) ->
                     DATA_NAMESPACE => (TARGET_DATA, u64::from(name.index)),
                     ns => (
                         TARGET_USER_NAME,
-                        u64::from(ns) << 32 | u64::from(name.index),
+                        u64::from(ns) << USER_NAME_NAMESPACE_SHIFT | u64::from(name.index),
                     ),
                 }
             }
@@ -70,27 +85,27 @@ pub(crate) fn reloc_words(func: &ir::Function, relocs: &[FinalizedMachReloc]) ->
                 LibCall::all_libcalls()
                     .iter()
                     .position(|x| x == l)
-                    .map_or(u64::MAX, |i| i as u64),
+                    .map_or(UNKNOWN_WORD, |i| i as u64),
             ),
             FinalizedRelocTarget::ExternalName(ExternalName::KnownSymbol(k)) => (
                 TARGET_KNOWN_SYMBOL,
                 match k {
-                    KnownSymbol::ElfGlobalOffsetTable => 0,
-                    KnownSymbol::CoffTlsIndex => 1,
+                    KnownSymbol::ElfGlobalOffsetTable => KNOWN_SYMBOL_ELF_GOT,
+                    KnownSymbol::CoffTlsIndex => KNOWN_SYMBOL_COFF_TLS_INDEX,
                 },
             ),
             FinalizedRelocTarget::ExternalName(ExternalName::TestCase(_)) => {
-                (TARGET_USER_NAME, u64::MAX)
+                (TARGET_USER_NAME, UNKNOWN_WORD)
             }
             FinalizedRelocTarget::Func(offset) => (TARGET_FUNCTION_OFFSET, u64::from(*offset)),
         };
-        out.extend([
-            u64::from(r.offset),
-            u64::from(codes::reloc_code(r.kind)),
-            kind,
-            target,
-            r.addend as u64,
-        ]);
+        let mut words = [0; RELOC_WORDS];
+        words[RELOC_OFFSET] = u64::from(r.offset);
+        words[RELOC_KIND] = u64::from(codes::reloc_code(r.kind));
+        words[RELOC_TARGET_KIND] = kind;
+        words[RELOC_TARGET] = target;
+        words[RELOC_ADDEND] = r.addend as u64;
+        out.extend(words);
     }
     out
 }
@@ -98,10 +113,11 @@ pub(crate) fn reloc_words(func: &ir::Function, relocs: &[FinalizedMachReloc]) ->
 /// [`reloc_words`] with Cranelift ids replaced by `m`'s indices.
 pub(crate) fn reloc_handles(m: &mut Module, mut words: Vec<u64>) -> Vec<u64> {
     for r in words.as_chunks_mut::<RELOC_WORDS>().0 {
-        r[3] = match r[2] {
-            TARGET_FUNCTION => u64::from(func_index(m, FuncId::from_u32(r[3] as u32))),
-            TARGET_DATA => u64::from(data_index(m, DataId::from_u32(r[3] as u32))),
-            _ => r[3],
+        let target = r[RELOC_TARGET];
+        r[RELOC_TARGET] = match r[RELOC_TARGET_KIND] {
+            TARGET_FUNCTION => u64::from(func_index(m, FuncId::from_u32(target as u32))),
+            TARGET_DATA => u64::from(data_index(m, DataId::from_u32(target as u32))),
+            _ => target,
         };
     }
     words
@@ -120,15 +136,16 @@ fn module_relocs(m: &Module, func: FuncId, words: &[u64]) -> Result<Vec<ModuleRe
         .0
         .iter()
         .map(|r| {
-            let offset = u32::try_from(r[0]).map_err(|_| format!("offset {} too large", r[0]))?;
-            let kind = u32::try_from(r[1])
+            let offset = u32::try_from(r[RELOC_OFFSET])
+                .map_err(|_| format!("offset {} too large", r[RELOC_OFFSET]))?;
+            let kind = u32::try_from(r[RELOC_KIND])
                 .ok()
                 .and_then(codes::reloc)
-                .ok_or_else(|| format!("unknown relocation kind {}", r[1]))?;
-            let t = r[3];
+                .ok_or_else(|| format!("unknown relocation kind {}", r[RELOC_KIND]))?;
+            let t = r[RELOC_TARGET];
             let small =
                 |what: &str| u32::try_from(t).map_err(|_| format!("{what} {t} out of range"));
-            let name = match r[2] {
+            let name = match r[RELOC_TARGET_KIND] {
                 TARGET_FUNCTION => ModuleRelocTarget::from(func_id(m, small("function")?)?),
                 TARGET_DATA => ModuleRelocTarget::from(data_id(m, small("data")?)?),
                 TARGET_LIBCALL => ModuleRelocTarget::LibCall(
@@ -138,8 +155,8 @@ fn module_relocs(m: &Module, func: FuncId, words: &[u64]) -> Result<Vec<ModuleRe
                         .ok_or_else(|| format!("unknown libcall {t}"))?,
                 ),
                 TARGET_KNOWN_SYMBOL => ModuleRelocTarget::KnownSymbol(match t {
-                    0 => KnownSymbol::ElfGlobalOffsetTable,
-                    1 => KnownSymbol::CoffTlsIndex,
+                    KNOWN_SYMBOL_ELF_GOT => KnownSymbol::ElfGlobalOffsetTable,
+                    KNOWN_SYMBOL_COFF_TLS_INDEX => KnownSymbol::CoffTlsIndex,
                     _ => return Err(format!("unknown known symbol {t}")),
                 }),
                 TARGET_FUNCTION_OFFSET => {
@@ -151,7 +168,7 @@ fn module_relocs(m: &Module, func: FuncId, words: &[u64]) -> Result<Vec<ModuleRe
                 offset,
                 kind,
                 name,
-                addend: r[4] as i64,
+                addend: r[RELOC_ADDEND] as i64,
             })
         })
         .collect()
@@ -208,7 +225,7 @@ pub unsafe extern "C" fn vcl_define_function_bytes(
 ) -> u32 {
     // SAFETY: the `.vsys` CSlice contract.
     let (bytes, words) = unsafe { (slice(bytes, bytes_len), slice(relocs, relocs_len)) };
-    with_module(m, 1, |m| {
+    with_module(m, STATUS_FAILED, |m| {
         let id = func_id(m, func)?;
         let relocs = module_relocs(m, id, words)?;
         m.get_mut()
@@ -224,7 +241,7 @@ pub unsafe extern "C" fn vcl_define_function_bytes(
         m.last_call_sites.clear();
         m.last_frame_size = 0;
         m.last_clif.clear();
-        Ok(0)
+        Ok(STATUS_OK)
     })
 }
 
@@ -317,7 +334,9 @@ pub unsafe extern "C" fn vcl_module_data_linkage(m: *mut Module, data: u32) -> u
             return Err(format!("data {data} is not declared"));
         }
         let d = decls.get_data_decl(id);
-        Ok(codes::linkage_code(d.linkage) | u32::from(d.writable) << 8 | u32::from(d.tls) << 9)
+        Ok(codes::linkage_code(d.linkage)
+            | u32::from(d.writable) << DATA_WRITABLE_SHIFT
+            | u32::from(d.tls) << DATA_TLS_SHIFT)
     })
 }
 

@@ -99,11 +99,25 @@ pub const INVALID: u32 = u32::MAX;
 /// A `vcl_emit` operand with this bit set names the result of an earlier
 /// instruction of the same batch (the low 32 bits are its index).
 pub const BATCH_RESULT: u64 = 1 << 63;
+/// The bits of a [`BATCH_RESULT`] operand that hold the instruction index.
+pub const BATCH_RESULT_INDEX_MASK: u64 = 0xffff_ffff;
+
+/// A consuming call's status: done.
+pub(crate) const STATUS_OK: u32 = 0;
+/// A consuming call's status: failed, with the handle's error set.
+pub(crate) const STATUS_FAILED: u32 = 1;
+/// A read-back word the backend gives no value for (an unknown frame
+/// offset or relocation target).
+pub(crate) const UNKNOWN_WORD: u64 = u64::MAX;
+/// What `vcl_compile` returns when it fails.
+const COMPILE_FAILED: u64 = u64::MAX;
 
 // ---------------------------------------------------------------------------
 // Live-handle counters: the leak tests read them through `live_handles()`.
 
-static LIVE: [AtomicI64; 4] = [
+/// The handle kinds: [`Module`], [`Builder`], [`Data`] and [`Object`].
+const HANDLE_KINDS: usize = 4;
+static LIVE: [AtomicI64; HANDLE_KINDS] = [
     AtomicI64::new(0),
     AtomicI64::new(0),
     AtomicI64::new(0),
@@ -115,7 +129,7 @@ const DATA: usize = 2;
 const OBJECT: usize = 3;
 
 /// Live handles of each kind: `[modules, builders, datas, objects]`.
-pub fn live_handles() -> [i64; 4] {
+pub fn live_handles() -> [i64; HANDLE_KINDS] {
     std::array::from_fn(|i| LIVE[i].load(Ordering::SeqCst))
 }
 fn born(kind: usize) {
@@ -805,6 +819,10 @@ fn copy_out(src: &[u8], offset: u64, out: *mut u8, len: usize) -> u64 {
 const SKIP_DEFINITION_READBACK: &str = "vesper_definition_readback=false";
 const TRAP_DEFINITION_READBACK: &str = "vesper_definition_readback=traps";
 const SPLIT_FUNCTION_SECTIONS: &str = "vesper_function_sections=true";
+/// What separates the `key=value` pairs of a module's flags.
+const FLAG_SEPARATORS: [char; 2] = [';', '\n'];
+/// The object name of a module created without one.
+const DEFAULT_MODULE_NAME: &str = "vesper";
 
 /// The ISA for `triple` (empty: the host) with Cranelift `flags`.
 fn isa_for(triple: &str, flags: &str) -> Result<cranelift_codegen::isa::OwnedTargetIsa, String> {
@@ -815,7 +833,7 @@ fn isa_for(triple: &str, flags: &str) -> Result<cranelift_codegen::isa::OwnedTar
         let t: target_lexicon::Triple = triple.parse().map_err(|e| format!("triple: {e}"))?;
         cranelift_codegen::isa::lookup(t).map_err(|e| e.to_string())?
     };
-    for line in flags.split([';', '\n']).map(str::trim).filter(|l| {
+    for line in flags.split(FLAG_SEPARATORS).map(str::trim).filter(|l| {
         !l.is_empty()
             && ![
                 SKIP_DEFINITION_READBACK,
@@ -857,9 +875,13 @@ fn host_isa_builder() -> Result<cranelift_codegen::isa::Builder, String> {
 
 fn new_module(triple: &str, flags: &str, name: &str) -> Result<Module, String> {
     let isa = isa_for(triple, flags)?;
-    let name = if name.is_empty() { "vesper" } else { name };
+    let name = if name.is_empty() {
+        DEFAULT_MODULE_NAME
+    } else {
+        name
+    };
     let is_windows = isa.triple().operating_system == target_lexicon::OperatingSystem::Windows;
-    let has_flag = |flag| flags.split([';', '\n']).any(|part| part.trim() == flag);
+    let has_flag = |flag| flags.split(FLAG_SEPARATORS).any(|part| part.trim() == flag);
     let split = !is_windows && has_flag(SPLIT_FUNCTION_SECTIONS);
     let backend = if let Some(writer) = OBJECT_FACTORY
         .get()
@@ -1156,11 +1178,11 @@ fn data_id(m: &Module, d: u32) -> Result<DataId, String> {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn vcl_define_function(m: *mut Module, func: u32, b: *mut Builder) -> u32 {
     let Some(b) = (unsafe { take_builder(b) }) else {
-        return with_module(m, 1, |_| {
+        return with_module(m, STATUS_FAILED, |_| {
             Err("a lent or null builder cannot be defined".into())
         });
     };
-    with_module(m, 1, |m| {
+    with_module(m, STATUS_FAILED, |m| {
         let id = func_id(m, func)?;
         let f = b.finish()?;
         let keep_clif = m.keep_clif;
@@ -1192,7 +1214,7 @@ pub unsafe extern "C" fn vcl_define_function(m: *mut Module, func: u32, b: *mut 
         let done = r?;
         m.code_bytes += done.code_size;
         m.keep_last(done, clif);
-        Ok(0)
+        Ok(STATUS_OK)
     })
 }
 
@@ -1294,7 +1316,7 @@ fn finished(
                     .flat_map(|s| {
                         [
                             u64::from(s.ret_addr),
-                            s.frame_offset.map_or(u64::MAX, u64::from),
+                            s.frame_offset.map_or(UNKNOWN_WORD, u64::from),
                         ]
                     })
                     .collect(),
@@ -1315,7 +1337,7 @@ fn finished(
 pub unsafe extern "C" fn vcl_define_data(m: *mut Module, data: u32, d: *mut Data) -> u32 {
     // SAFETY: the sink import consumes the description exactly once.
     let d = (!d.is_null()).then(|| unsafe { Box::from_raw(d) });
-    with_module(m, 1, |m| {
+    with_module(m, STATUS_FAILED, |m| {
         let id = data_id(m, data)?;
         let mut d = d.ok_or("null data")?;
         if let Some(e) = d.error.take() {
@@ -1324,7 +1346,7 @@ pub unsafe extern "C" fn vcl_define_data(m: *mut Module, data: u32, d: *mut Data
         m.get_mut()
             .define_data(id, &d.d)
             .map_err(|e| e.to_string())?;
-        Ok(0)
+        Ok(STATUS_OK)
     })
 }
 
@@ -1879,46 +1901,47 @@ fn binary(
     x: ir::Value,
     y: ir::Value,
 ) -> Result<ir::Value, String> {
+    use codes::binary as c;
     let i = fb.ins();
     Ok(match op {
-        1 => i.iadd(x, y),
-        2 => i.isub(x, y),
-        3 => i.imul(x, y),
-        4 => i.udiv(x, y),
-        5 => i.sdiv(x, y),
-        6 => i.urem(x, y),
-        7 => i.srem(x, y),
-        8 => i.umulhi(x, y),
-        9 => i.smulhi(x, y),
-        10 => i.band(x, y),
-        11 => i.bor(x, y),
-        12 => i.bxor(x, y),
-        13 => i.band_not(x, y),
-        14 => i.bor_not(x, y),
-        15 => i.bxor_not(x, y),
-        16 => i.ishl(x, y),
-        17 => i.ushr(x, y),
-        18 => i.sshr(x, y),
-        19 => i.rotl(x, y),
-        20 => i.rotr(x, y),
-        21 => i.umin(x, y),
-        22 => i.umax(x, y),
-        23 => i.smin(x, y),
-        24 => i.smax(x, y),
-        25 => i.fadd(x, y),
-        26 => i.fsub(x, y),
-        27 => i.fmul(x, y),
-        28 => i.fdiv(x, y),
-        29 => i.fmin(x, y),
-        30 => i.fmax(x, y),
-        31 => i.fcopysign(x, y),
-        32 => i.swizzle(x, y),
-        33 => i.iadd_pairwise(x, y),
-        34 => i.avg_round(x, y),
-        35 => i.uadd_sat(x, y),
-        36 => i.sadd_sat(x, y),
-        37 => i.usub_sat(x, y),
-        38 => i.ssub_sat(x, y),
+        c::IADD => i.iadd(x, y),
+        c::ISUB => i.isub(x, y),
+        c::IMUL => i.imul(x, y),
+        c::UDIV => i.udiv(x, y),
+        c::SDIV => i.sdiv(x, y),
+        c::UREM => i.urem(x, y),
+        c::SREM => i.srem(x, y),
+        c::UMULHI => i.umulhi(x, y),
+        c::SMULHI => i.smulhi(x, y),
+        c::BAND => i.band(x, y),
+        c::BOR => i.bor(x, y),
+        c::BXOR => i.bxor(x, y),
+        c::BAND_NOT => i.band_not(x, y),
+        c::BOR_NOT => i.bor_not(x, y),
+        c::BXOR_NOT => i.bxor_not(x, y),
+        c::ISHL => i.ishl(x, y),
+        c::USHR => i.ushr(x, y),
+        c::SSHR => i.sshr(x, y),
+        c::ROTL => i.rotl(x, y),
+        c::ROTR => i.rotr(x, y),
+        c::UMIN => i.umin(x, y),
+        c::UMAX => i.umax(x, y),
+        c::SMIN => i.smin(x, y),
+        c::SMAX => i.smax(x, y),
+        c::FADD => i.fadd(x, y),
+        c::FSUB => i.fsub(x, y),
+        c::FMUL => i.fmul(x, y),
+        c::FDIV => i.fdiv(x, y),
+        c::FMIN => i.fmin(x, y),
+        c::FMAX => i.fmax(x, y),
+        c::FCOPYSIGN => i.fcopysign(x, y),
+        c::SWIZZLE => i.swizzle(x, y),
+        c::IADD_PAIRWISE => i.iadd_pairwise(x, y),
+        c::AVG_ROUND => i.avg_round(x, y),
+        c::UADD_SAT => i.uadd_sat(x, y),
+        c::SADD_SAT => i.sadd_sat(x, y),
+        c::USUB_SAT => i.usub_sat(x, y),
+        c::SSUB_SAT => i.ssub_sat(x, y),
         _ => return Err(unknown("binary", op)),
     })
 }
@@ -1928,50 +1951,52 @@ fn binary_imm(
     x: ir::Value,
     imm: i64,
 ) -> Result<ir::Value, String> {
+    use codes::binary_imm as c;
     let i = fb.ins();
     Ok(match op {
-        1 => i.iadd_imm(x, imm),
-        2 => i.imul_imm(x, imm),
-        3 => i.udiv_imm(x, imm),
-        4 => i.sdiv_imm(x, imm),
-        5 => i.urem_imm(x, imm),
-        6 => i.srem_imm(x, imm),
-        7 => i.irsub_imm(x, imm),
-        10 => i.band_imm(x, imm),
-        11 => i.bor_imm(x, imm),
-        12 => i.bxor_imm(x, imm),
-        16 => i.ishl_imm(x, imm),
-        17 => i.ushr_imm(x, imm),
-        18 => i.sshr_imm(x, imm),
-        19 => i.rotl_imm(x, imm),
-        20 => i.rotr_imm(x, imm),
+        c::IADD_IMM => i.iadd_imm(x, imm),
+        c::IMUL_IMM => i.imul_imm(x, imm),
+        c::UDIV_IMM => i.udiv_imm(x, imm),
+        c::SDIV_IMM => i.sdiv_imm(x, imm),
+        c::UREM_IMM => i.urem_imm(x, imm),
+        c::SREM_IMM => i.srem_imm(x, imm),
+        c::IRSUB_IMM => i.irsub_imm(x, imm),
+        c::BAND_IMM => i.band_imm(x, imm),
+        c::BOR_IMM => i.bor_imm(x, imm),
+        c::BXOR_IMM => i.bxor_imm(x, imm),
+        c::ISHL_IMM => i.ishl_imm(x, imm),
+        c::USHR_IMM => i.ushr_imm(x, imm),
+        c::SSHR_IMM => i.sshr_imm(x, imm),
+        c::ROTL_IMM => i.rotl_imm(x, imm),
+        c::ROTR_IMM => i.rotr_imm(x, imm),
         _ => return Err(unknown("binary_imm", op)),
     })
 }
 fn unary(fb: &mut FunctionBuilder<'static>, op: u32, x: ir::Value) -> Result<ir::Value, String> {
+    use codes::unary as c;
     let i = fb.ins();
     Ok(match op {
-        1 => i.ineg(x),
-        2 => i.bnot(x),
-        3 => i.clz(x),
-        4 => i.ctz(x),
-        5 => i.popcnt(x),
-        6 => i.bswap(x),
-        7 => i.bitrev(x),
-        8 => i.cls(x),
-        9 => i.iabs(x),
-        10 => i.fneg(x),
-        11 => i.fabs(x),
-        12 => i.sqrt(x),
-        13 => i.ceil(x),
-        14 => i.floor(x),
-        15 => i.trunc(x),
-        16 => i.nearest(x),
-        18 => i.vany_true(x),
-        19 => i.vall_true(x),
+        c::INEG => i.ineg(x),
+        c::BNOT => i.bnot(x),
+        c::CLZ => i.clz(x),
+        c::CTZ => i.ctz(x),
+        c::POPCNT => i.popcnt(x),
+        c::BSWAP => i.bswap(x),
+        c::BITREV => i.bitrev(x),
+        c::CLS => i.cls(x),
+        c::IABS => i.iabs(x),
+        c::FNEG => i.fneg(x),
+        c::FABS => i.fabs(x),
+        c::SQRT => i.sqrt(x),
+        c::CEIL => i.ceil(x),
+        c::FLOOR => i.floor(x),
+        c::TRUNC => i.trunc(x),
+        c::NEAREST => i.nearest(x),
+        c::VANY_TRUE => i.vany_true(x),
+        c::VALL_TRUE => i.vall_true(x),
         // SH5 lane 2 (#1325): the vector float conversions.
-        20 => i.fvpromote_low(x),
-        21 => i.fvdemote(x),
+        c::FVPROMOTE_LOW => i.fvpromote_low(x),
+        c::FVDEMOTE => i.fvdemote(x),
         _ => return Err(unknown("unary", op)),
     })
 }
@@ -1981,23 +2006,24 @@ fn convert(
     t: ir::Type,
     x: ir::Value,
 ) -> Result<ir::Value, String> {
+    use codes::convert as c;
     let i = fb.ins();
     Ok(match op {
-        1 => i.uextend(t, x),
-        2 => i.sextend(t, x),
-        3 => i.ireduce(t, x),
-        4 => i.bitcast(t, MemFlags::new(), x),
-        5 => i.fpromote(t, x),
-        6 => i.fdemote(t, x),
-        7 => i.fcvt_to_uint(t, x),
-        8 => i.fcvt_to_sint(t, x),
-        9 => i.fcvt_to_uint_sat(t, x),
-        10 => i.fcvt_to_sint_sat(t, x),
-        11 => i.fcvt_from_uint(t, x),
-        12 => i.fcvt_from_sint(t, x),
-        13 => i.splat(t, x),
-        14 => i.vhigh_bits(t, x),
-        15 => {
+        c::UEXTEND => i.uextend(t, x),
+        c::SEXTEND => i.sextend(t, x),
+        c::IREDUCE => i.ireduce(t, x),
+        c::BITCAST => i.bitcast(t, MemFlags::new(), x),
+        c::FPROMOTE => i.fpromote(t, x),
+        c::FDEMOTE => i.fdemote(t, x),
+        c::FCVT_TO_UINT => i.fcvt_to_uint(t, x),
+        c::FCVT_TO_SINT => i.fcvt_to_sint(t, x),
+        c::FCVT_TO_UINT_SAT => i.fcvt_to_uint_sat(t, x),
+        c::FCVT_TO_SINT_SAT => i.fcvt_to_sint_sat(t, x),
+        c::FCVT_FROM_UINT => i.fcvt_from_uint(t, x),
+        c::FCVT_FROM_SINT => i.fcvt_from_sint(t, x),
+        c::SPLAT => i.splat(t, x),
+        c::VHIGH_BITS => i.vhigh_bits(t, x),
+        c::BITCAST_LE => {
             let mut f = MemFlags::new();
             f.set_endianness(ir::Endianness::Little);
             i.bitcast(t, f, x)
@@ -2034,12 +2060,13 @@ fn ternary(
     y: ir::Value,
     z: ir::Value,
 ) -> Result<ir::Value, String> {
+    use codes::ternary as c;
     let i = fb.ins();
     Ok(match op {
-        1 => i.select(x, y, z),
-        2 => i.bitselect(x, y, z),
-        3 => i.fma(x, y, z),
-        4 => i.select_spectre_guard(x, y, z),
+        c::SELECT => i.select(x, y, z),
+        c::BITSELECT => i.bitselect(x, y, z),
+        c::FMA => i.fma(x, y, z),
+        c::SELECT_SPECTRE_GUARD => i.select_spectre_guard(x, y, z),
         _ => return Err(unknown("ternary", op)),
     })
 }
@@ -2056,15 +2083,16 @@ fn load(
 ) -> Result<ir::Value, String> {
     let t = ty(ty_code)?;
     let f = flags(fl)?;
+    use codes::load as c;
     let i = fb.ins();
     Ok(match op {
-        1 => i.load(t, f, addr, offset),
-        2 => i.uload8(t, f, addr, offset),
-        3 => i.sload8(t, f, addr, offset),
-        4 => i.uload16(t, f, addr, offset),
-        5 => i.sload16(t, f, addr, offset),
-        6 => i.uload32(f, addr, offset),
-        7 => i.sload32(f, addr, offset),
+        c::LOAD => i.load(t, f, addr, offset),
+        c::ULOAD8 => i.uload8(t, f, addr, offset),
+        c::SLOAD8 => i.sload8(t, f, addr, offset),
+        c::ULOAD16 => i.uload16(t, f, addr, offset),
+        c::SLOAD16 => i.sload16(t, f, addr, offset),
+        c::ULOAD32 => i.uload32(f, addr, offset),
+        c::SLOAD32 => i.sload32(f, addr, offset),
         _ => return Err(unknown("load", op)),
     })
 }
@@ -2077,12 +2105,13 @@ fn store(
     offset: i32,
 ) -> Result<ir::Inst, String> {
     let f = flags(fl)?;
+    use codes::store as c;
     let i = fb.ins();
     Ok(match op {
-        1 => i.store(f, x, addr, offset),
-        2 => i.istore8(f, x, addr, offset),
-        3 => i.istore16(f, x, addr, offset),
-        4 => i.istore32(f, x, addr, offset),
+        c::STORE => i.store(f, x, addr, offset),
+        c::ISTORE8 => i.istore8(f, x, addr, offset),
+        c::ISTORE16 => i.istore16(f, x, addr, offset),
+        c::ISTORE32 => i.istore32(f, x, addr, offset),
         _ => return Err(unknown("store", op)),
     })
 }
@@ -2228,15 +2257,16 @@ pub unsafe extern "C" fn vcl_ternary(b: *mut Builder, op: u32, x: u32, y: u32, z
 pub unsafe extern "C" fn vcl_overflow(b: *mut Builder, op: u32, x: u32, y: u32) -> u32 {
     let answer: u32 = {
         with_builder(b, INVALID, |b| {
+            use codes::overflow as c;
             let (x, y) = (value(x), value(y));
             let i = b.fb().ins();
             let (v, _) = match op {
-                1 => i.uadd_overflow(x, y),
-                2 => i.sadd_overflow(x, y),
-                3 => i.usub_overflow(x, y),
-                4 => i.ssub_overflow(x, y),
-                5 => i.umul_overflow(x, y),
-                6 => i.smul_overflow(x, y),
+                c::UADD_OVERFLOW => i.uadd_overflow(x, y),
+                c::SADD_OVERFLOW => i.sadd_overflow(x, y),
+                c::USUB_OVERFLOW => i.usub_overflow(x, y),
+                c::SSUB_OVERFLOW => i.ssub_overflow(x, y),
+                c::UMUL_OVERFLOW => i.umul_overflow(x, y),
+                c::SMUL_OVERFLOW => i.smul_overflow(x, y),
                 _ => return Err(unknown("overflow", op)),
             };
             Ok(defined(b, v))
@@ -2505,6 +2535,8 @@ pub unsafe extern "C" fn vcl_vconst(
     );
     answer
 }
+/// The bytes of a `shuffle` lane mask.
+const SHUFFLE_MASK_BYTES: usize = 16;
 /// `shuffle(x, y, mask)` with a 16-byte lane mask.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn vcl_shuffle(
@@ -2518,7 +2550,7 @@ pub unsafe extern "C" fn vcl_shuffle(
         // SAFETY: the `.vsys` CSlice contract.
         let data = unsafe { slice(mask, len) }.to_vec();
         with_builder(b, INVALID, |b| {
-            if data.len() != 16 {
+            if data.len() != SHUFFLE_MASK_BYTES {
                 return Err(format!("a shuffle mask has 16 bytes, not {}", data.len()));
             }
             let fb = b.fb();
@@ -2542,7 +2574,7 @@ pub unsafe extern "C" fn vcl_shuffle(
     answer
 }
 /// `atomic_rmw` with op 1 add, 2 sub, 3 and, 4 nand, 5 or, 6 xor, 7 xchg,
-/// 8 umin, 9 umax, 10 smin, 11 smax.
+/// 8 umin, 9 umax, 10 smin, 11 smax ([`codes::ATOMIC_RMW`]).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn vcl_atomic_rmw(
     b: *mut Builder,
@@ -2554,19 +2586,20 @@ pub unsafe extern "C" fn vcl_atomic_rmw(
 ) -> u32 {
     let answer: u32 = {
         with_builder(b, INVALID, |b| {
+            use codes::atomic_rmw as c;
             use ir::AtomicRmwOp as A;
             let rmw = match op {
-                1 => A::Add,
-                2 => A::Sub,
-                3 => A::And,
-                4 => A::Nand,
-                5 => A::Or,
-                6 => A::Xor,
-                7 => A::Xchg,
-                8 => A::Umin,
-                9 => A::Umax,
-                10 => A::Smin,
-                11 => A::Smax,
+                c::ADD => A::Add,
+                c::SUB => A::Sub,
+                c::AND => A::And,
+                c::NAND => A::Nand,
+                c::OR => A::Or,
+                c::XOR => A::Xor,
+                c::XCHG => A::Xchg,
+                c::UMIN => A::Umin,
+                c::UMAX => A::Umax,
+                c::SMIN => A::Smin,
+                c::SMAX => A::Smax,
                 _ => return Err(unknown("atomic_rmw", op)),
             };
             let (t, f) = (ty(ty_code)?, flags(fl)?);
@@ -3013,11 +3046,11 @@ pub unsafe extern "C" fn vcl_jit_module_new(
 /// module's error set (also for an object or lent module).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn vcl_module_finalize(m: *mut Module) -> u32 {
-    with_module(m, 1, |m| match &mut m.m {
+    with_module(m, STATUS_FAILED, |m| match &mut m.m {
         #[cfg(not(target_family = "wasm"))]
         Backend::Jit(j) => {
             j.finalize()?;
-            Ok(0)
+            Ok(STATUS_OK)
         }
         _ => Err("only a JIT module is finalized".into()),
     })
@@ -3138,11 +3171,11 @@ pub unsafe extern "C" fn vcl_module_kind(m: *const Module) -> u32 {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn vcl_compile(m: *mut Module, b: *mut Builder) -> u64 {
     let Some(b) = (unsafe { take_builder(b) }) else {
-        return with_module(m, u64::MAX, |_| {
+        return with_module(m, COMPILE_FAILED, |_| {
             Err("a lent or null builder cannot be compiled".into())
         });
     };
-    with_module(m, u64::MAX, |m| {
+    with_module(m, COMPILE_FAILED, |m| {
         let f = b.finish()?;
         let clif = m.keep_clif.then(|| f.display().to_string());
         let (module, ctx) = m.parts();
@@ -3396,9 +3429,30 @@ pub mod batch {
     pub const LOAD: u64 = 9; // [head, flags, addr, offset]
     pub const STORE: u64 = 10; // [head, flags, x, addr, offset] (no result)
 
+    /// The words of each kind's instruction, its head included.
+    pub const ICONST_WORDS: usize = 2;
+    pub const BINARY_WORDS: usize = 3;
+    pub const BINARY_IMM_WORDS: usize = 3;
+    pub const UNARY_WORDS: usize = 2;
+    pub const ICMP_WORDS: usize = 3;
+    pub const ICMP_IMM_WORDS: usize = 3;
+    pub const CONVERT_WORDS: usize = 2;
+    pub const TERNARY_WORDS: usize = 4;
+    pub const LOAD_WORDS: usize = 4;
+    pub const STORE_WORDS: usize = 5;
+
+    /// The kind's bits of an instruction's first word.
+    pub const KIND_MASK: u64 = 0xff;
+    /// Where the first word keeps the opcode or condition code.
+    pub const OP_SHIFT: u32 = 8;
+    /// The opcode's bits, after [`OP_SHIFT`].
+    pub const OP_MASK: u64 = 0xffff;
+    /// Where the first word keeps the type code.
+    pub const TYPE_SHIFT: u32 = 32;
+
     /// The first word of an instruction.
     pub const fn head(kind: u64, op: u32, ty: u32) -> u64 {
-        kind | ((op as u64) << 8) | ((ty as u64) << 32)
+        kind | ((op as u64) << OP_SHIFT) | ((ty as u64) << TYPE_SHIFT)
     }
 }
 
@@ -3445,15 +3499,15 @@ fn emit(b: &mut Builder, code: &[u64], out: &mut [u32]) -> Result<u32, String> {
         }
         let head = code[pc];
         let (kind, op, t) = (
-            head & 0xff,
-            ((head >> 8) & 0xffff) as u32,
-            (head >> 32) as u32,
+            head & batch::KIND_MASK,
+            ((head >> batch::OP_SHIFT) & batch::OP_MASK) as u32,
+            (head >> batch::TYPE_SHIFT) as u32,
         );
         let arg = |k: usize| code.get(pc + k).copied().ok_or_else(short);
         let val = |k: usize, out: &[u32]| -> Result<ir::Value, String> {
             let w = arg(k)?;
             if w & BATCH_RESULT != 0 {
-                let i = (w & 0xffff_ffff) as usize;
+                let i = (w & BATCH_RESULT_INDEX_MASK) as usize;
                 out.get(..n)
                     .and_then(|done| done.get(i))
                     .map(|&v| value(v))
@@ -3464,16 +3518,31 @@ fn emit(b: &mut Builder, code: &[u64], out: &mut [u32]) -> Result<u32, String> {
         };
         let fb = b.fb();
         let (v, width) = match kind {
-            batch::ICONST => (Some(iconst(fb, t, arg(1)? as i64)?), 2),
-            batch::BINARY => (Some(binary(fb, op, val(1, out)?, val(2, out)?)?), 3),
-            batch::BINARY_IMM => (Some(binary_imm(fb, op, val(1, out)?, arg(2)? as i64)?), 3),
-            batch::UNARY => (Some(unary(fb, op, val(1, out)?)?), 2),
-            batch::ICMP => (Some(icmp(fb, op, val(1, out)?, val(2, out)?)?), 3),
-            batch::ICMP_IMM => (Some(icmp_imm(fb, op, val(1, out)?, arg(2)? as i64)?), 3),
-            batch::CONVERT => (Some(convert(fb, op, ty(t)?, val(1, out)?)?), 2),
+            batch::ICONST => (Some(iconst(fb, t, arg(1)? as i64)?), batch::ICONST_WORDS),
+            batch::BINARY => (
+                Some(binary(fb, op, val(1, out)?, val(2, out)?)?),
+                batch::BINARY_WORDS,
+            ),
+            batch::BINARY_IMM => (
+                Some(binary_imm(fb, op, val(1, out)?, arg(2)? as i64)?),
+                batch::BINARY_IMM_WORDS,
+            ),
+            batch::UNARY => (Some(unary(fb, op, val(1, out)?)?), batch::UNARY_WORDS),
+            batch::ICMP => (
+                Some(icmp(fb, op, val(1, out)?, val(2, out)?)?),
+                batch::ICMP_WORDS,
+            ),
+            batch::ICMP_IMM => (
+                Some(icmp_imm(fb, op, val(1, out)?, arg(2)? as i64)?),
+                batch::ICMP_IMM_WORDS,
+            ),
+            batch::CONVERT => (
+                Some(convert(fb, op, ty(t)?, val(1, out)?)?),
+                batch::CONVERT_WORDS,
+            ),
             batch::TERNARY => (
                 Some(ternary(fb, op, val(1, out)?, val(2, out)?, val(3, out)?)?),
-                4,
+                batch::TERNARY_WORDS,
             ),
             batch::LOAD => (
                 Some(load(
@@ -3484,7 +3553,7 @@ fn emit(b: &mut Builder, code: &[u64], out: &mut [u32]) -> Result<u32, String> {
                     val(2, out)?,
                     arg(3)? as i32,
                 )?),
-                4,
+                batch::LOAD_WORDS,
             ),
             batch::STORE => {
                 let i = store(
@@ -3496,7 +3565,7 @@ fn emit(b: &mut Builder, code: &[u64], out: &mut [u32]) -> Result<u32, String> {
                     arg(4)? as i32,
                 )?;
                 b.last = Some(i);
-                (None, 5)
+                (None, batch::STORE_WORDS)
             }
             _ => return Err(format!("unknown batch kind {kind} at word {pc}")),
         };

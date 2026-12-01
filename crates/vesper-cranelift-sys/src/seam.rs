@@ -10,7 +10,7 @@
 //! reads the function and `vcl_apply_edits` replays a script on it, with
 //! the same Cranelift calls the Rust passes make, so Stage 2 runs the
 //! passes on its own functions without the Rust compiler.
-use crate::{Builder, clif_words, codes, copy_out, slice};
+use crate::{Builder, STATUS_FAILED, STATUS_OK, clif_words, codes, copy_out, slice};
 use cranelift_codegen::ir::Function;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
@@ -19,6 +19,8 @@ pub const WORDS_SIMD: u32 = 1;
 /// `vcl_function_words` flag: append the shapes section
 /// (`clif_words::shapes`, which `merge_tails` reads).
 pub const WORDS_SHAPES: u32 = 2;
+/// `vcl_function_words`'s `ptr_ty` when there is no pointer type.
+const NO_POINTER_TYPE: u32 = 0;
 
 /// A builder's last [`vcl_function_words`] encoding and the `(flags,
 /// ptr_ty)` it was made with (`None`: none, or edited since).
@@ -68,20 +70,20 @@ fn with_function<T>(
 pub unsafe extern "C" fn vcl_builder_finalize(b: *mut Builder) -> u32 {
     // SAFETY: the `.vsys` contract: `b` is a live handle from vcl_builder_new.
     let Some(b) = (unsafe { b.as_mut() }) else {
-        return 1;
+        return STATUS_FAILED;
     };
     if b.error.is_some() {
-        return 1;
+        return STATUS_FAILED;
     }
     if b.lent.is_some() {
         b.error = Some("a lent builder stays with its host".into());
-        return 1;
+        return STATUS_FAILED;
     }
     match b.finalize() {
-        Ok(()) => 0,
+        Ok(()) => STATUS_OK,
         Err(e) => {
             b.error = Some(e);
-            1
+            STATUS_FAILED
         }
     }
 }
@@ -106,7 +108,7 @@ pub unsafe extern "C" fn vcl_function_words(
         let key = Some((flags, ptr_ty));
         if words.key != key {
             let ptr = match ptr_ty {
-                0 => None,
+                NO_POINTER_TYPE => None,
                 code => Some(codes::ty(code).ok_or_else(|| format!("unknown type {code}"))?),
             };
             words.bytes = clif_words::encode_with(func, flags & WORDS_SIMD != 0, ptr);
@@ -126,9 +128,9 @@ pub unsafe extern "C" fn vcl_function_words(
 pub unsafe extern "C" fn vcl_apply_edits(b: *mut Builder, edits: *const u64, len: usize) -> u32 {
     // SAFETY: the `.vsys` CSlice contract.
     let edits = unsafe { slice(edits, len) };
-    with_function(b, 1, |func, words| {
+    with_function(b, STATUS_FAILED, |func, words| {
         words.key = None;
-        clif_words::apply(func, edits).map(|()| 0)
+        clif_words::apply(func, edits).map(|()| STATUS_OK)
     })
 }
 
@@ -226,8 +228,8 @@ pub unsafe extern "C" fn vcl_define_with_cold_helpers(
         .map(|b| std::mem::take(&mut b.cold))
         .unwrap_or_default();
     // SAFETY: as above; `b` is consumed here.
-    if unsafe { crate::vcl_define_function(m, func, b) } != 0 {
-        return 1;
+    if unsafe { crate::vcl_define_function(m, func, b) } != STATUS_OK {
+        return STATUS_FAILED;
     }
     // The kept CLIF text of `src/native.rs`'s `emit_clif_text`: a blank line
     // ends each function, and each helper has a `; <key>` line of its own
@@ -249,8 +251,8 @@ pub unsafe extern "C" fn vcl_define_with_cold_helpers(
             }
         }
         // SAFETY: `helper` is a fresh owned handle.
-        if unsafe { crate::vcl_define_function(m, helper_func, helper) } != 0 {
-            return 1;
+        if unsafe { crate::vcl_define_function(m, helper_func, helper) } != STATUS_OK {
+            return STATUS_FAILED;
         }
         if keep {
             // SAFETY: as above.
@@ -259,5 +261,5 @@ pub unsafe extern "C" fn vcl_define_with_cold_helpers(
             }
         }
     }
-    0
+    STATUS_OK
 }

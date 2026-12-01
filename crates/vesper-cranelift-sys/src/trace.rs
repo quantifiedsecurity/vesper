@@ -136,23 +136,25 @@ pub(crate) fn push(trace: &mut Vec<u64>, call: Call, args: &[u64], answer: u64) 
 
 /// The calling convention's code (the inverse of `codes::call_conv`).
 pub fn call_conv_code(cc: CallConv) -> u64 {
-    match cc {
-        CallConv::SystemV => 1,
-        CallConv::WindowsFastcall => 2,
-        CallConv::AppleAarch64 => 3,
-        CallConv::Tail => 4,
-        CallConv::Fast => 5,
-        CallConv::Cold => 6,
-        _ => 0,
-    }
+    use crate::codes::callconv;
+    u64::from(match cc {
+        CallConv::SystemV => callconv::SYSTEM_V,
+        CallConv::WindowsFastcall => callconv::WINDOWS_FASTCALL,
+        CallConv::AppleAarch64 => callconv::APPLE_AARCH64,
+        CallConv::Tail => callconv::TAIL,
+        CallConv::Fast => callconv::FAST,
+        CallConv::Cold => callconv::COLD,
+        _ => callconv::DEFAULT,
+    })
 }
 
 fn ext_code(ext: ArgumentExtension) -> u64 {
-    match ext {
-        ArgumentExtension::None => 0,
-        ArgumentExtension::Uext => 1,
-        ArgumentExtension::Sext => 2,
-    }
+    use crate::codes::ext as code;
+    u64::from(match ext {
+        ArgumentExtension::None => code::NONE,
+        ArgumentExtension::Uext => code::UEXT,
+        ArgumentExtension::Sext => code::SEXT,
+    })
 }
 
 /// A signature's words (see the module docs).
