@@ -466,3 +466,47 @@ fn tied_mann_whitney_handles_asymmetric_tails_limits_and_untied_inputs() {
         Err(Error::Limit("exact rank sample size"))
     );
 }
+
+/// The basis-point bounds against `u128` arithmetic on the values where the
+/// quotient and the remainder of `|candidate - baseline| * 10000 / baseline`
+/// are exact or not: zero, ties, one apart and the largest words.
+const BP_SCALE_CHECK: u128 = 10_000;
+const BP_EDGE_WORDS: [u64; 8] = [1, 2, 3, 7, 10_000, u64::MAX - 1, u64::MAX, 1 << 63];
+
+#[test]
+fn regression_bp_bounds_match_exact_u128_division() {
+    for baseline in BP_EDGE_WORDS {
+        for candidate in [0u64].into_iter().chain(BP_EDGE_WORDS).chain([
+            baseline,
+            baseline.wrapping_add(1),
+            baseline.wrapping_sub(1),
+        ]) {
+            // A sample the contract refuses (a zero word) has no bounds.
+            let Ok(sample) = PairedSample::new(baseline, candidate, 1) else {
+                continue;
+            };
+            let up = candidate >= baseline;
+            let magnitude = u128::from(candidate.abs_diff(baseline)) * BP_SCALE_CHECK;
+            let q = magnitude / u128::from(baseline);
+            let exact = magnitude % u128::from(baseline) == 0;
+            let down = q as i128;
+            let away = if exact { down } else { down + 1 };
+            let expected = if up {
+                BasisPointBounds {
+                    floor: down,
+                    ceil: away,
+                }
+            } else {
+                BasisPointBounds {
+                    floor: -away,
+                    ceil: -down,
+                }
+            };
+            assert_eq!(
+                sample.regression_bp_bounds(),
+                expected,
+                "baseline {baseline}, candidate {candidate}"
+            );
+        }
+    }
+}
