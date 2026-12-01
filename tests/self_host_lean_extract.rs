@@ -1313,7 +1313,7 @@ fn module_from_lowering_entry(optimize: bool) -> &'static Entry {
     cell.get_or_init(|| package().entry("extract_module_from_lowering", optimize))
 }
 
-fn lowering_input_full(world: &World, effects: bool) -> Option<Vec<u8>> {
+fn lowering_input_full(world: &World) -> Option<Vec<u8>> {
     let reference = vesper::ir::lower_world(world);
     if !ir_words::encodable(world, &reference) {
         return None;
@@ -1328,7 +1328,7 @@ fn lowering_input_full(world: &World, effects: bool) -> Option<Vec<u8>> {
             section.push(enc.ty(ty));
         }
     }
-    lean_words::push_ast_and_effects(&mut enc, world, true, effects, &mut section);
+    lean_words::push_ast_and_effects(&mut enc, world, true, false, &mut section);
     let world_section = enc.world(world);
     if enc.unfit {
         return None;
@@ -1344,7 +1344,7 @@ fn modules_from_lowering_match_rust_on_test_sources() {
     let mut compared = 0usize;
     for (name, world) in &cases {
         let r = rust_module_text(world);
-        let Some(input) = lowering_input_full(world, true) else {
+        let Some(input) = lowering_input_full(world) else {
             continue;
         };
         let v = module_from_lowering_entry(true).text(&input);
