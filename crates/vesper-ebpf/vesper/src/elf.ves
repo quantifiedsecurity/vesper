@@ -614,18 +614,52 @@ pub fn parse_maps_btf(in btf: Slice[u8], inout out_maps: ChunkSeq[u64]) -> u64 {
 }
 
 const ASCII_SLASH: u8 = 47;
+const ASCII_P: u8 = 112;
 const SEC_XDP: u64 = 0;
 const SEC_SCHED_CLS: u64 = 1;
 const SEC_TRACEPOINT: u64 = 2;
 const SEC_KPROBE: u64 = 3;
 const SEC_NONE: u64 = 255;
+const SEC_SCAN_LIMIT: u64 = 11;
+const SEC_LEN_2: u64 = 2;
+const SEC_LEN_3: u64 = 3;
+const SEC_LEN_6: u64 = 6;
+const SEC_LEN_10: u64 = 10;
+const SEC_TC_LE16: u64 = 25460;
+const SEC_TP_LE16: u64 = 28788;
+const SEC_XD_LE16: u64 = 25720;
+const SEC_KPRO_LE32: u64 = 1869770859;
+const SEC_BE_LE16: u64 = 25954;
+const SEC_CLASSIFI_LE64: u64 = 7594873766184840291;
+const SEC_ER_LE16: u64 = 29285;
+const SEC_TRACEPOI_LE64: u64 = 7597414677158654580;
+const SEC_NT_LE16: u64 = 29806;
+
+fn rd16_le(in b: Slice[u8], off: u64) -> u64 {
+    match b.try_read_u16_le(off) {
+        Option::Some(v) => widen_u64(v),
+        Option::None => 0,
+    }
+}
+
+fn rd64_le(in b: Slice[u8], off: u64) -> u64 {
+    match b.try_read_u64_le(off) {
+        Option::Some(v) => v,
+        Option::None => 0,
+    }
+}
 
 pub fn parse_section(in name: Slice[u8], inout r#out: Slice[u64]) -> u64 {
     let n = name.len();
+    let scan_end = if n < SEC_SCAN_LIMIT {
+        n
+    } else {
+        SEC_SCAN_LIMIT
+    };
     let mut slash = n;
     let mut i: u64 = 0;
     loop {
-        if i >= n {
+        if i >= scan_end {
             break;
         }
         if byte_of(in name, i) == ASCII_SLASH {
@@ -634,22 +668,44 @@ pub fn parse_section(in name: Slice[u8], inout r#out: Slice[u64]) -> u64 {
         }
         i = wrapping_add(i, 1);
     }
+    if slash > SEC_LEN_10 {
+        return 0;
+    }
     let attach_start = if slash < n { wrapping_add(slash, 1) } else { n };
-    let t = if slice_eq_str(in name, 0, slash, "xdp") {
+    let t = if slash == SEC_LEN_2 {
+        let w = rd16_le(in name, 0);
+        if w == SEC_TC_LE16 {
+            SEC_SCHED_CLS
+        } else if w == SEC_TP_LE16 {
+            SEC_TRACEPOINT
+        } else {
+            SEC_NONE
+        }
+    } else if slash == SEC_LEN_3 {
         if attach_start < n {
             return 0;
         }
-        SEC_XDP
-    } else if slice_eq_str(in name, 0, slash, "tc")
-        || slice_eq_str(in name, 0, slash, "classifier")
-    {
-        SEC_SCHED_CLS
-    } else if slice_eq_str(in name, 0, slash, "tracepoint")
-        || slice_eq_str(in name, 0, slash, "tp")
-    {
-        SEC_TRACEPOINT
-    } else if slice_eq_str(in name, 0, slash, "kprobe") {
-        SEC_KPROBE
+        if rd16_le(in name, 0) == SEC_XD_LE16 && byte_of(in name, 2) == ASCII_P {
+            SEC_XDP
+        } else {
+            SEC_NONE
+        }
+    } else if slash == SEC_LEN_6 {
+        if rd32(in name, 0) == SEC_KPRO_LE32 && rd16_le(in name, 4) == SEC_BE_LE16 {
+            SEC_KPROBE
+        } else {
+            SEC_NONE
+        }
+    } else if slash == SEC_LEN_10 {
+        let w0 = rd64_le(in name, 0);
+        let w1 = rd16_le(in name, 8);
+        if w0 == SEC_CLASSIFI_LE64 && w1 == SEC_ER_LE16 {
+            SEC_SCHED_CLS
+        } else if w0 == SEC_TRACEPOI_LE64 && w1 == SEC_NT_LE16 {
+            SEC_TRACEPOINT
+        } else {
+            SEC_NONE
+        }
     } else {
         SEC_NONE
     };
