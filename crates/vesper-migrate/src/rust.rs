@@ -2385,25 +2385,45 @@ fn analyze(krate: Crate, limits: Limits) -> Result<Migration, MigrateError> {
         }
         for m in methods {
             let display = format!("{ty_name}::{}", m.sig.ident);
-            if conditional(&m.attrs) {
-                refusals.push(cfg_refusal(format!("fn {display}")));
-                continue;
-            }
-            if let Some((r, d)) = a.refused.get(&ty_name) {
-                refusals.push(Refusal::new(
-                    format!("fn {display}"),
-                    *r,
-                    format!("receiver type `{ty_name}` was refused: {d}"),
-                ));
-                continue;
-            }
-            if !i.generics.params.is_empty() {
-                refusals.push(Refusal::new(
-                    format!("fn {display}"),
-                    RefusalReason::Generic,
-                    "generic impl block",
-                ));
-                continue;
+            #[cfg(feature = "vesper-port")]
+            let method_status = crate::binding::migrate_rust_impl_method_check(
+                conditional(&m.attrs),
+                a.refused.contains_key(&ty_name),
+                !i.generics.params.is_empty(),
+            );
+            #[cfg(not(feature = "vesper-port"))]
+            let method_status = if conditional(&m.attrs) {
+                1u8
+            } else if a.refused.contains_key(&ty_name) {
+                2
+            } else if !i.generics.params.is_empty() {
+                3
+            } else {
+                0
+            };
+            match method_status {
+                0 => {}
+                1 => {
+                    refusals.push(cfg_refusal(format!("fn {display}")));
+                    continue;
+                }
+                2 => {
+                    let (r, d) = &a.refused[&ty_name];
+                    refusals.push(Refusal::new(
+                        format!("fn {display}"),
+                        *r,
+                        format!("receiver type `{ty_name}` was refused: {d}"),
+                    ));
+                    continue;
+                }
+                _ => {
+                    refusals.push(Refusal::new(
+                        format!("fn {display}"),
+                        RefusalReason::Generic,
+                        "generic impl block",
+                    ));
+                    continue;
+                }
             }
             if !names.insert(display.clone()) {
                 return Err(dup(&display));

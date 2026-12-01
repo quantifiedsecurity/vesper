@@ -59,6 +59,7 @@ unsafe extern "C" {
     fn vesper_migrate_migrate_rust_classify_sys_value(rty_kind: i64, enum_state: i64) -> i64;
     fn vesper_migrate_migrate_rust_enum_carrier(buf: *mut u64, starts: *mut u64, lens: *mut u64, discr_u64: *mut u64, discr_in_u64: *mut u64) -> i64;
     fn vesper_migrate_migrate_rust_fn_sig_check(is_async: i64, is_variadic: i64, has_non_lifetime_generic: i64, has_where_clause: i64, param_count: i64, param_limit: i64) -> i64;
+    fn vesper_migrate_migrate_rust_impl_method_check(is_conditional: i64, receiver_refused: i64, generic_impl: i64) -> i64;
     fn vesper_migrate_migrate_rust_owned_param_mode(is_copy_value: i64, is_copy_enum: i64) -> i64;
     fn vesper_migrate_migrate_rust_path_type_tag(name: *mut u64) -> i64;
     fn vesper_migrate_migrate_safe_idents_underscores(buf: *mut u64, starts: *mut u64, lens: *mut u64, out_underscores: *mut u64) -> i64;
@@ -495,6 +496,15 @@ pub fn migrate_rust_fn_sig_check(is_async: bool, is_variadic: bool, has_non_life
     // pointer is a live, writable buffer of the size the ABI requires, and
     // every handle passed is owned or borrowed as its mode requires.
     let raw = unsafe { vesper_migrate_migrate_rust_fn_sig_check(is_async as i64, is_variadic as i64, has_non_lifetime_generic as i64, has_where_clause as i64, param_count as i64, param_limit as i64) };
+    raw as u8
+}
+
+/// Calls `migrate_rust_impl_method_check` of the Vesper library `migrate` (`vesper_migrate_migrate_rust_impl_method_check`).
+pub fn migrate_rust_impl_method_check(is_conditional: bool, receiver_refused: bool, generic_impl: bool) -> u8 {
+    // SAFETY: `vesper_migrate_migrate_rust_impl_method_check` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_migrate_migrate_rust_impl_method_check(is_conditional as i64, receiver_refused as i64, generic_impl as i64) };
     raw as u8
 }
 
