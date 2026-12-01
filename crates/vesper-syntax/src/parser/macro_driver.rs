@@ -44,6 +44,7 @@ fn parser<'a>(
         effect_aliases: vec![],
         conditional_bindings: None,
         extra_items: vec![],
+        generator_suspensions: None,
         new_constants: vec![],
         pending_bounds: vec![],
         limits: ParseLimits {

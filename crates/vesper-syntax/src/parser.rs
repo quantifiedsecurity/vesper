@@ -27,6 +27,7 @@ pub const BLOCK: SyntaxKind = SyntaxKind(205);
 pub const ERROR_NODE: SyntaxKind = SyntaxKind(206);
 pub const INCOMPLETE: SyntaxKind = SyntaxKind(207);
 mod effect_aliases;
+mod generators;
 mod macro_driver;
 mod surface_macro;
 pub use surface_macro::{SURFACE_MACRO_ARG, SURFACE_MACRO_CALL, SURFACE_MACRO_DECL};
@@ -568,6 +569,7 @@ fn parse_module_profile(
         effect_aliases: vec![],
         conditional_bindings: None,
         extra_items: vec![],
+        generator_suspensions: None,
         new_constants: vec![],
         pending_bounds: vec![],
         limits,
@@ -737,6 +739,8 @@ struct Parser<'a> {
     /// Further items of the latest declaration: the member constants of a
     /// value enum after its first (see [`Parser::value_enum`]).
     extra_items: Vec<Item>,
+    /// The number of suspensions in the current generator, if any.
+    generator_suspensions: Option<usize>,
     new_constants: Vec<(String, bool)>,
     /// Trait bounds read by the latest `generics` call (`[T: Trait]`).
     pending_bounds: Vec<TraitBoundSyntax>,
@@ -1547,6 +1551,7 @@ impl<'a> Parser<'a> {
             if !public
                 && self.at_word(0, "pub")
                 && (self.at_word(1, "trait")
+                    || self.at_generator_item(1)
                     || (self.at_word(1, "const") && self.nth(2) == K::Upper)
                     || (self.at_word(1, "type") && self.nth(2) == K::Upper)
                     || self.at_word(1, "model")
@@ -1624,6 +1629,12 @@ impl<'a> Parser<'a> {
         }
         if self.at_word(0, "model") {
             return Some((Item::Conformance(self.model_decl(start, public)), public));
+        }
+        if self.at_generator_item(0) {
+            return Some((
+                Item::Function(Box::new(self.generator_function(start))),
+                public,
+            ));
         }
         let tile_width = if self.at_word(0, "tiled") && self.nth(1) == K::LParen {
             self.bump_token();
@@ -3223,7 +3234,12 @@ impl<'a> Parser<'a> {
     fn expr_inner(&mut self) -> Expr {
         self.builder.start_node(EXPR);
         let e = match self.kind() {
-            K::Handle if self.handle_starts() => self.handle(),
+            K::Handle if self.handle_starts() => {
+                let outer = self.generator_suspensions.take();
+                let body = self.handle();
+                self.generator_suspensions = outer;
+                body
+            }
             K::With if self.scoped_model_starts() => self.scoped_model(),
             K::Lower
                 if self.at_word(0, "region")
@@ -3241,6 +3257,7 @@ impl<'a> Parser<'a> {
                 self.jump_expr(false)
             }
             K::Lower if self.at_continue() => self.continue_expr(),
+            K::Lower if self.at_yield() => self.yield_expr(),
             K::Return => self.jump_expr(true),
             K::Pipe | K::Or => self.closure(),
             _ if self.surface && self.at_sugar_phrase() => self.sugar_phrase(SUGAR_EXPR),
@@ -3463,6 +3480,18 @@ impl<'a> Parser<'a> {
             None
         } else {
             Some(Box::new(self.expr()))
+        };
+        let value = if ret && self.generator_suspensions.is_some() {
+            if let Some(value) = value {
+                self.diagnostic(Diagnostic::new(
+                    "E0220",
+                    "a generator can only return without a value; use `yield` to produce an item",
+                    value.span,
+                ));
+            }
+            Some(Box::new(generators::none(start..start)))
+        } else {
+            value
         };
         Expr {
             kind: if ret {
@@ -3694,7 +3723,9 @@ impl<'a> Parser<'a> {
         let outer_values = self.bound_values.mark();
         self.bound_values
             .extend(params.iter().map(|p| p.name.clone()));
+        let outer_generator = self.generator_suspensions.take();
         let body = Box::new(self.expr());
+        self.generator_suspensions = outer_generator;
         self.bound_values.restore(outer_values);
         Expr {
             kind: ExprKind::Closure {

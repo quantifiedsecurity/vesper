@@ -51,6 +51,83 @@ fn links() -> bool {
             .is_ok_and(|o| o.status.success())
 }
 
+#[test]
+fn generator_resumes_and_fuses() {
+    let source = r#"
+gen fn items(start: u64) -> u64 {
+    yield start;
+    yield wrapping_add(start, 1);
+    return;
+}
+fn main() -> u64 {
+    let mut g = items(20);
+    let mut total: u64 = 0;
+    for value in inout g {
+        total = wrapping_add(total, value);
+        break;
+    }
+    for value in inout g {
+        total = wrapping_add(total, value);
+    }
+    for _ in inout g { total = 0; }
+    total
+}
+"#;
+    assert_eq!(differential("generator", source), 41);
+}
+
+#[test]
+fn generator_fuses_on_failure() {
+    let source = r#"
+gen fn quotient(divisor: u64) -> u64 eff [Fail[RuntimeError]] {
+    yield 84 / divisor;
+    yield 42;
+}
+fn main() -> u64 {
+    let mut source = quotient(0);
+    let first = handle Fail[RuntimeError] in {
+        match (inout source).next() {
+            Option::Some(_) => 0,
+            Option::None => 1,
+        }
+    } with {
+        return value => value,
+        raise(error, _) => 40,
+    };
+    let second = handle Fail[RuntimeError] in {
+        match (inout source).next() {
+            Option::Some(_) => 0,
+            Option::None => 2,
+        }
+    } with {
+        return value => value,
+        raise(error, _) => 0,
+    };
+    wrapping_add(first, second)
+}
+"#;
+    assert_eq!(differential("generator_fusion", source), 42);
+}
+
+#[test]
+fn generator_lexical_boundaries() {
+    let ordinary = "fn gen(n: i64) -> i64 { let yield = n; yield }";
+    assert!(parser::parse(ordinary).diagnostics.is_empty());
+    for (source, code) in [
+        ("fn f() { yield 1; }", "E0221"),
+        ("gen fn f() -> i64 { let k = || { yield 1; }; }", "E0221"),
+        ("gen fn f() -> i64 { return 1; }", "E0220"),
+        ("gen fn f(inout n: i64) -> i64 { yield n; }", "E0320"),
+    ] {
+        let parsed = parser::parse(source);
+        assert!(
+            parsed.diagnostics.iter().any(|d| d.code == code),
+            "{source}: expected {code}: {:#?}",
+            parsed.diagnostics
+        );
+    }
+}
+
 /// Runs `main` in the evaluator, the JIT (optimizer on and off) and, where
 /// a C compiler links, an executable; all must agree. The JIT must free
 /// every sequence itself and never free one that is not live.
