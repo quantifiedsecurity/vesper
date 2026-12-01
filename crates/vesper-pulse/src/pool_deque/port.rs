@@ -145,3 +145,57 @@ unsafe impl<T: Send> Send for Inner<T> {}
 // overflow mutex.
 #[allow(unsafe_code)]
 unsafe impl<T: Send> Sync for Inner<T> {}
+
+/// A worker's LIFO slot in Vesper: one atomic cell holding a boxed value as a
+/// nonzero word. `put` and `take` are single swaps.
+pub struct LifoSlot<T> {
+    slot: port::Slot,
+    _value: std::marker::PhantomData<fn(T) -> T>,
+}
+
+impl<T> Default for LifoSlot<T> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<T> LifoSlot<T> {
+    pub fn new() -> Self {
+        Self {
+            slot: port::slot_new(),
+            _value: std::marker::PhantomData,
+        }
+    }
+    /// The value behind a word the slot handed back.
+    fn open(word: u64) -> Option<T> {
+        // SAFETY: a nonzero word came from `into_word` in `put` and is handed
+        // back by exactly one swap.
+        #[allow(unsafe_code)]
+        (word != 0).then(|| unsafe { from_word(word) })
+    }
+    /// Put `value` in the slot and return what it held.
+    pub fn put(&self, value: T) -> Option<T> {
+        Self::open(port::slot_put(&self.slot, into_word(value)))
+    }
+    /// Empty the slot and return what it held.
+    pub fn take(&self) -> Option<T> {
+        Self::open(port::slot_take(&self.slot))
+    }
+    pub fn is_full(&self) -> bool {
+        port::slot_is_full(&self.slot)
+    }
+}
+
+impl<T> Drop for LifoSlot<T> {
+    fn drop(&mut self) {
+        drop(self.take());
+    }
+}
+
+// SAFETY: the slot owns at most one boxed `T`, moved between threads as
+// `T: Send` allows, through an atomic cell.
+#[allow(unsafe_code)]
+unsafe impl<T: Send> Send for LifoSlot<T> {}
+// SAFETY: as for `Send`; every shared operation is one atomic swap or load.
+#[allow(unsafe_code)]
+unsafe impl<T: Send> Sync for LifoSlot<T> {}

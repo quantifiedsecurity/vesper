@@ -1,7 +1,10 @@
 //! The Vesper ring against the Rust mutex queue (random operation sequences,
 //! including pushes past the ring's capacity), and the ring under threads (every
 //! value handed out exactly once, many iterations).
-use super::{port::Deque as Port, port::RING_CAPACITY};
+use super::{
+    port::{Deque as Port, LifoSlot as PortSlot, RING_CAPACITY},
+    reference::LifoSlot as ReferenceSlot,
+};
 use crate::pool_queue::Queue as Reference;
 use std::{
     hint::black_box,
@@ -289,6 +292,142 @@ fn abba_pool_deque() {
     if let Some(i) = analysis.interval {
         println!(
             "pool_deque: 95% median interval of Vesper/Rust [{:.3}, {:.3}], {:?}",
+            i.lower.candidate_total() as f64 / i.lower.baseline_total() as f64,
+            i.upper.candidate_total() as f64 / i.upper.baseline_total() as f64,
+            analysis.decision
+        );
+    }
+}
+
+const SLOT_SEQUENCES: u64 = 2000;
+const SLOT_STEPS: u64 = 60;
+const SLOT_STRESS_THREADS: usize = 4;
+const SLOT_STRESS_ROUNDS: usize = 20_000;
+const SLOT_STRESS_REPEATS: usize = 10;
+
+/// Random put / take / is_full sequences against the Rust mutex slot.
+#[test]
+fn lifo_slot_matches_the_rust_slot() {
+    let mut differences = 0u64;
+    let mut cases = 0u64;
+    for seed in 0..SLOT_SEQUENCES {
+        let mut rng = Rng(seed);
+        let a: ReferenceSlot<u64> = ReferenceSlot::new();
+        let b: PortSlot<u64> = PortSlot::new();
+        for step in 0..SLOT_STEPS {
+            cases += 1;
+            let (x, y) = match rng.below(3) {
+                0 => {
+                    let v = rng.next() | 1;
+                    (a.put(v), b.put(v))
+                }
+                1 => (a.take(), b.take()),
+                _ => (Some(u64::from(a.is_full())), Some(u64::from(b.is_full()))),
+            };
+            if x != y {
+                differences += 1;
+                if differences <= MAX_REPORTED {
+                    eprintln!("slot (sequence {seed}, step {step}): Rust {x:?}, Vesper {y:?}");
+                }
+            }
+        }
+    }
+    println!("flip-gate differential differences={differences} cases={cases}");
+    assert_eq!(differences, 0, "the Vesper slot differs from the Rust slot");
+}
+
+/// Threads put and take on one slot: every value put in comes out exactly once,
+/// either returned by a later put or taken (or left for the final take).
+#[test]
+fn threads_hand_out_every_slot_value_once() {
+    for _ in 0..SLOT_STRESS_REPEATS {
+        let slot: Arc<PortSlot<usize>> = Arc::new(PortSlot::new());
+        let total = SLOT_STRESS_THREADS * SLOT_STRESS_ROUNDS;
+        let seen: Arc<Vec<AtomicUsize>> =
+            Arc::new((0..total).map(|_| AtomicUsize::new(0)).collect());
+        let handles: Vec<_> = (0..SLOT_STRESS_THREADS)
+            .map(|me| {
+                let slot = slot.clone();
+                let seen = seen.clone();
+                thread::spawn(move || {
+                    for k in 0..SLOT_STRESS_ROUNDS {
+                        if let Some(v) = slot.put(me * SLOT_STRESS_ROUNDS + k) {
+                            seen[v].fetch_add(1, SeqCst);
+                        }
+                        if k % 2 == 0
+                            && let Some(v) = slot.take()
+                        {
+                            seen[v].fetch_add(1, SeqCst);
+                        }
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().expect("a slot thread panicked");
+        }
+        if let Some(v) = slot.take() {
+            seen[v].fetch_add(1, SeqCst);
+        }
+        for (v, n) in seen.iter().enumerate() {
+            assert_eq!(n.load(SeqCst), 1, "slot value {v} handed out wrongly");
+        }
+        assert!(!slot.is_full());
+    }
+}
+
+const SLOT_BENCH_ROUNDS: u64 = 1000;
+
+/// The LIFO slot's pattern: a child fiber put in, the previous one (every
+/// third round) handed on, then the slot emptied.
+macro_rules! slot_cycle {
+    ($slot:ident) => {{
+        let slot: $slot<u64> = $slot::new();
+        let mut sum = 0u64;
+        for v in 1..=SLOT_BENCH_ROUNDS {
+            if let Some(prev) = slot.put(v) {
+                sum = sum.wrapping_add(prev);
+            }
+            if v % 3 == 0
+                && let Some(w) = slot.take()
+            {
+                sum = sum.wrapping_add(w);
+            }
+        }
+        sum
+    }};
+}
+
+#[test]
+#[ignore = "benchmark; run in release with --ignored --nocapture"]
+fn abba_pool_slot() {
+    let rust_slot = || slot_cycle!(ReferenceSlot);
+    let port_slot = || slot_cycle!(PortSlot);
+    assert_eq!(rust_slot(), port_slot());
+    let run = RunConfig {
+        epochs: BENCH_EPOCHS,
+        warmup_epochs: BENCH_WARMUP_EPOCHS,
+        operations_per_window: BENCH_OPERATIONS_PER_WINDOW,
+        max_total_calls: BENCH_MAX_TOTAL_CALLS,
+        max_elapsed_nanos: BENCH_MAX_ELAPSED_NANOS,
+        layout_seed: 1,
+    };
+    let report = run_abba(
+        run,
+        &mut Arm(|| black_box(rust_slot())),
+        &mut Arm(|| black_box(port_slot())),
+    )
+    .expect("ABBA run");
+    let pairs = report.pairs();
+    let line: Vec<String> = pairs
+        .iter()
+        .map(|p| format!("{}:{}", p.baseline_total(), p.candidate_total()))
+        .collect();
+    println!("flip-gate pairs pool_slot {}", line.join(" "));
+    let analysis = analyze_pairs(pairs, BENCH_MAX_REGRESSION_BP).expect("analysis");
+    if let Some(i) = analysis.interval {
+        println!(
+            "pool_slot: 95% median interval of Vesper/Rust [{:.3}, {:.3}], {:?}",
             i.lower.candidate_total() as f64 / i.lower.baseline_total() as f64,
             i.upper.candidate_total() as f64 / i.upper.baseline_total() as f64,
             analysis.decision

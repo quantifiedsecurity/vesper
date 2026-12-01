@@ -9,10 +9,10 @@
 #[cfg_attr(vesper_port, allow(dead_code, unused_imports))]
 mod reference;
 #[cfg(not(vesper_port))]
-pub(crate) use reference::Deque;
+pub(crate) use reference::{Deque, LifoSlot};
 #[cfg(vesper_port)]
 mod port;
 #[cfg(vesper_port)]
-pub(crate) use port::Deque;
+pub(crate) use port::{Deque, LifoSlot};
 #[cfg(all(test, vesper_port))]
 mod port_differential;

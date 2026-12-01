@@ -70,6 +70,59 @@ impl<'a> DequeRef<'a> {
     }
 }
 
+/// Owned handle of a Vesper `Slot` value: its words, which own the Vesper
+/// allocations they point to. Dropping it calls `vesper_pulse_pool_deque_Slot_drop`.
+pub struct Slot {
+    words: [u64; 1],
+}
+
+impl Slot {
+    /// # Safety
+    /// `words` must hold a `Slot` value of this library that the caller owns.
+    unsafe fn from_words(words: &[u64]) -> Self {
+        let mut owned = [0u64; 1];
+        owned.copy_from_slice(&words[..1]);
+        Self { words: owned }
+    }
+
+    /// A borrowed view of the value.
+    pub fn as_ref(&self) -> SlotRef<'_> {
+        SlotRef { words: &self.words }
+    }
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        // SAFETY: the handle owns its words and is dropped once.
+        unsafe { vesper_pulse_pool_deque_Slot_drop(self.words.as_mut_ptr()) };
+    }
+}
+
+impl core::fmt::Debug for Slot {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("Slot { .. }")
+    }
+}
+
+// SAFETY: the handle owns its Vesper allocations exclusively (no Vesper
+// code keeps a reference to them), and they are plain heap memory.
+unsafe impl Send for Slot {}
+// SAFETY: shared access only reads the words and the memory they own.
+unsafe impl Sync for Slot {}
+
+/// A borrowed view of a Vesper `Slot` value, read in place.
+#[derive(Clone, Copy)]
+pub struct SlotRef<'a> {
+    words: &'a [u64],
+}
+
+impl<'a> SlotRef<'a> {
+    pub fn cell(&self) -> &'a core::sync::atomic::AtomicU64 {
+        let w: &'a [u64] = self.words;
+        unsafe { vesper_port_abi::atomic_cell::<core::sync::atomic::AtomicU64>(w[0]) }
+    }
+}
+
 const _: () = assert!(<bool as Abi>::WORDS == 1);
 const _: () = assert!(<u64 as Abi>::WORDS == 1);
 
@@ -78,10 +131,15 @@ unsafe extern "C" {
     fn vesper_pulse_pool_deque_seq_free(seq: i64) -> i64;
     fn vesper_pulse_pool_deque_live_allocations() -> i64;
     fn vesper_pulse_pool_deque_Deque_drop(value: *mut u64) -> i64;
+    fn vesper_pulse_pool_deque_Slot_drop(value: *mut u64) -> i64;
     fn vesper_pulse_pool_deque_deque_len(d: *mut u64) -> i64;
     fn vesper_pulse_pool_deque_deque_new(result: *mut u64, cap: i64) -> i64;
     fn vesper_pulse_pool_deque_deque_push(d: *mut u64, v: i64, fail: *mut u64) -> i64;
     fn vesper_pulse_pool_deque_deque_take(d: *mut u64, fail: *mut u64) -> i64;
+    fn vesper_pulse_pool_deque_slot_is_full(s: *mut u64) -> i64;
+    fn vesper_pulse_pool_deque_slot_new(result: *mut u64) -> i64;
+    fn vesper_pulse_pool_deque_slot_put(s: *mut u64, v: i64) -> i64;
+    fn vesper_pulse_pool_deque_slot_take(s: *mut u64) -> i64;
 }
 
 /// The sequence runtime of the Vesper library `pulse_pool_deque`.
@@ -146,6 +204,46 @@ pub fn deque_take(d: &Deque) -> Result<u64, vesper_port_abi::RuntimeError> {
     }
 }
 
+/// Calls `slot_is_full` of the Vesper library `pulse_pool_deque` (`vesper_pulse_pool_deque_slot_is_full`).
+pub fn slot_is_full(s: &Slot) -> bool {
+    let mut arg_s = s.words;
+    // SAFETY: `vesper_pulse_pool_deque_slot_is_full` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_pulse_pool_deque_slot_is_full(arg_s.as_mut_ptr()) };
+    raw != 0
+}
+
+/// Calls `slot_new` of the Vesper library `pulse_pool_deque` (`vesper_pulse_pool_deque_slot_new`).
+pub fn slot_new() -> Slot {
+    let mut result = [0u64; 1];
+    // SAFETY: `vesper_pulse_pool_deque_slot_new` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_pulse_pool_deque_slot_new(result.as_mut_ptr()) };
+    unsafe { Slot::from_words(&result[0..]) }
+}
+
+/// Calls `slot_put` of the Vesper library `pulse_pool_deque` (`vesper_pulse_pool_deque_slot_put`).
+pub fn slot_put(s: &Slot, v: u64) -> u64 {
+    let mut arg_s = s.words;
+    // SAFETY: `vesper_pulse_pool_deque_slot_put` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_pulse_pool_deque_slot_put(arg_s.as_mut_ptr(), v as i64) };
+    raw as u64
+}
+
+/// Calls `slot_take` of the Vesper library `pulse_pool_deque` (`vesper_pulse_pool_deque_slot_take`).
+pub fn slot_take(s: &Slot) -> u64 {
+    let mut arg_s = s.words;
+    // SAFETY: `vesper_pulse_pool_deque_slot_take` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_pulse_pool_deque_slot_take(arg_s.as_mut_ptr()) };
+    raw as u64
+}
+
 impl Deque {
     /// `deque_len` (`vesper_pulse_pool_deque_deque_len`).
     pub fn len(&self) -> u64 {
@@ -165,5 +263,27 @@ impl Deque {
     /// `deque_take` (`vesper_pulse_pool_deque_deque_take`).
     pub fn take(&self) -> Result<u64, vesper_port_abi::RuntimeError> {
         deque_take(self)
+    }
+}
+
+impl Slot {
+    /// `slot_is_full` (`vesper_pulse_pool_deque_slot_is_full`).
+    pub fn is_full(&self) -> bool {
+        slot_is_full(self)
+    }
+
+    /// `slot_new` (`vesper_pulse_pool_deque_slot_new`).
+    pub fn new() -> Slot {
+        slot_new()
+    }
+
+    /// `slot_put` (`vesper_pulse_pool_deque_slot_put`).
+    pub fn put(&self, v: u64) -> u64 {
+        slot_put(self, v)
+    }
+
+    /// `slot_take` (`vesper_pulse_pool_deque_slot_take`).
+    pub fn take(&self) -> u64 {
+        slot_take(self)
     }
 }

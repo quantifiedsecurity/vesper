@@ -46,7 +46,7 @@
 //! of the Vesper source typing rules for portable fibers.
 use crate::driver::{CompletionDriver, Request};
 use crate::parker::{Park, Parker};
-use crate::pool_deque::Deque;
+use crate::pool_deque::{Deque, LifoSlot};
 use crate::pool_lifecycle as life;
 use crate::pool_policy as policy;
 use crate::pool_queue::Queue;
@@ -325,33 +325,25 @@ struct WorkerShared<C> {
     /// deque when the resumption returns (only it can push there).
     spill: Mutex<Vec<Ready<C>>>,
     pinned: Mutex<VecDeque<Ready<C>>>,
-    lifo: Mutex<Option<Ready<C>>>,
+    lifo: LifoSlot<Ready<C>>,
     state: AtomicU8,
     wake: Mutex<Option<File>>,
     wake_armed: AtomicBool,
     /// Set (under the `pinned` lock) when this worker's driver failed.
     gone: AtomicBool,
-    /// Lengths of `spill`, `pinned` and `lifo`, updated under their locks,
+    /// Lengths of `spill` and `pinned`, updated under their locks,
     /// so the worker's hot path skips empty side queues without locking.
     /// The park/notify recheck ([`Shared::has_own`]) locks for real.
     spill_len: AtomicUsize,
     pinned_len: AtomicUsize,
-    lifo_full: AtomicBool,
 }
 
 impl<C> WorkerShared<C> {
     fn take_lifo(&self) -> Option<Ready<C>> {
-        if !self.lifo_full.load(SeqCst) {
-            return None;
-        }
-        let mut slot = lock(&self.lifo);
-        self.lifo_full.store(false, SeqCst);
-        slot.take()
+        self.lifo.take()
     }
     fn put_lifo(&self, ready: Ready<C>) -> Option<Ready<C>> {
-        let mut slot = lock(&self.lifo);
-        self.lifo_full.store(true, SeqCst);
-        slot.replace(ready)
+        self.lifo.put(ready)
     }
     fn push_spill(&self, ready: Ready<C>) {
         let mut spill = lock(&self.spill);
@@ -502,7 +494,7 @@ impl<C> Shared<C> {
     }
     fn has_own(&self, me: usize) -> bool {
         let w = &self.workers[me];
-        lock(&w.lifo).is_some()
+        w.lifo.is_full()
             || !lock(&w.pinned).is_empty()
             || !w.stealer.is_empty()
             || !lock(&w.spill).is_empty()
@@ -585,7 +577,7 @@ impl<C> Drop for Shared<C> {
             n += w.stealer.len()
                 + lock(&w.spill).len()
                 + lock(&w.pinned).len()
-                + usize::from(lock(&w.lifo).is_some());
+                + usize::from(w.lifo.is_full());
         }
         crate::driver::note_abandoned(n);
     }
@@ -702,14 +694,13 @@ impl<C> Pool<C> {
                     owner: Mutex::new(Some(deque)),
                     spill: Mutex::new(vec![]),
                     pinned: Mutex::new(VecDeque::new()),
-                    lifo: Mutex::new(None),
+                    lifo: LifoSlot::new(),
                     state: AtomicU8::new(RUNNING),
                     wake: Mutex::new(None),
                     wake_armed: AtomicBool::new(false),
                     gone: AtomicBool::new(false),
                     spill_len: AtomicUsize::new(0),
                     pinned_len: AtomicUsize::new(0),
-                    lifo_full: AtomicBool::new(false),
                 }
             })
             .collect();
