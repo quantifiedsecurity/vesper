@@ -7,7 +7,9 @@ use @vesper/cert::arrangement::Link;
 use @vesper/cert::datatype::Arena as DatatypeArena;
 use @vesper/cert::datatype_receipt::{check as check_datatype, encode as encode_datatype};
 use @vesper/cert::datatype_theory::{checked_clauses as datatype_clauses, Receipt as DatatypeProof};
-use @vesper/cert::integer_receipt::{check as check_integer, valid_shape, write_values};
+use @vesper/cert::integer_receipt::{
+    IntegerSplit, check as check_integer, check_split, valid_shape, write_values, write_split
+};
 use @vesper/cert::lrat_binary::check_rup;
 use @vesper/cert::mixed_receipt::{
     Query as MixedQuery, check as check_mixed, database as mixed_database, encode as encode_mixed,
@@ -18,6 +20,7 @@ use @vesper/sundance::combined_search::Witness as MixedProofs;
 use @vesper/sundance::datatype_search::refute as refute_datatype;
 use @vesper/sundance::shared_equality::{refute as refute_mixed, refute_lazy};
 use @vesper/sundance::big_lia::{find_integer_conflict, find_linear_conflict};
+use @vesper/sundance::split_integer::refute as refute_split;
 use @vesper/sundance::bitvec::Builder;
 use @vesper/sundance::word_proof::{checked_query, constant_status, satisfiable_seeded, solve_query};
 use @vesper/sundance::cdcl::{SAT, UNSAT};
@@ -641,17 +644,14 @@ fn integer_hit(
     entry: Record,
     budget: u64
 ) -> bool {
-    let rounded = entry.tag == ROUNDED_INTEGER_REFUTATION;
-    let input = tape.input.as_slice();
-    (rounded || entry.tag == INTEGER_REFUTATION)
-        && check_integer(
-            columns,
-            in coefficients,
-            in bounds,
-            rounded,
-            in input[entry.payload..entry.end],
-            budget
-        )
+    replay_integer(
+        entry.tag,
+        columns,
+        in coefficients,
+        in bounds,
+        in tape.input.as_slice()[entry.payload..entry.end],
+        budget
+    )
 }
 
 fn mixed_refutation(
@@ -737,6 +737,8 @@ fn mixed_refutation(
     PROVED
 }
 
+const INTEGER_SPLIT_REFUTATION: u8 = 7;
+
 fn integer_token(
     columns: u64,
     in coefficients: ChunkSeq[Int],
@@ -796,6 +798,34 @@ fn store_integer(
     store_record(inout tape, in token, tag, in data.as_slice());
 }
 
+fn replay_integer(
+    tag: u8,
+    columns: u64,
+    in coefficients: ChunkSeq[Int],
+    in bounds: ChunkSeq[Int],
+    in data: Slice[u8],
+    budget: u64
+) -> bool {
+    if tag == INTEGER_SPLIT_REFUTATION {
+        return check_split(columns, in coefficients, in bounds, in data, budget);
+    }
+    let rounded = tag == ROUNDED_INTEGER_REFUTATION;
+    (rounded || tag == INTEGER_REFUTATION)
+        && check_integer(columns, in coefficients, in bounds, rounded, in data, budget)
+}
+
+fn store_integer_split(inout tape: Receipts, in token: Slice[u8], in proof: IntegerSplit) {
+    if !tape.enabled || !tape.complete {
+        return;
+    }
+    let mut data = ChunkSeq::new[u8]();
+    if !write_split(inout data, in proof) {
+        tape.complete = false;
+        return;
+    }
+    store_record(inout tape, in token, INTEGER_SPLIT_REFUTATION, in data.as_slice());
+}
+
 // Prove infeasibility of exactly the supplied inequalities, each of the form
 // sum(coefficients[row,j] * x_j) <= bounds[row]. The caller supplies the
 // original obligation bytes, including the goal before negation.
@@ -847,16 +877,23 @@ pub fn resolve_integer(
         store_integer(inout tape, in token.as_slice(), in weights, in ChunkSeq::new[Int]());
         return PROVED;
     }
-    match find_integer_conflict(columns, in coefficients, in bounds, budget, budget, budget) {
-        Option::Some(proof) => {
-            store_integer(inout tape, in token.as_slice(), in proof.weights, in proof.divisors);
-            PROVED
-        },
-        Option::None => {
-            tape.complete = false;
-            UNKNOWN
-        },
+    if let Option::Some(proof) = find_integer_conflict(
+        columns,
+        in coefficients,
+        in bounds,
+        budget,
+        budget,
+        budget
+    ) {
+        store_integer(inout tape, in token.as_slice(), in proof.weights, in proof.divisors);
+        return PROVED;
     }
+    if let Option::Some(proof) = refute_split(columns, in coefficients, in bounds, budget, budget) {
+        store_integer_split(inout tape, in token.as_slice(), in proof);
+        return PROVED;
+    }
+    tape.complete = false;
+    UNKNOWN
 }
 
 fn datatype_token(
@@ -1145,6 +1182,54 @@ test {
         let mut warm = begin(in source, sink cold.output);
         resolve_datatype(in input, in offsets, in a, in vc, limits, inout warm) == PROVED
             && warm.hits == 1
+    }
+
+    fn test_integer_split_receipt_rejects_an_invalid_pivot_and_changed_rows() -> bool {
+        // x+y = 0 and x-y = 1 have a rational solution but no integer one.
+        let mut coefficients = ChunkSeq::new[Int]();
+        coefficients.push(from_i64(1));
+        coefficients.push(from_i64(1));
+        coefficients.push(from_i64(-1));
+        coefficients.push(from_i64(-1));
+        coefficients.push(from_i64(1));
+        coefficients.push(from_i64(-1));
+        coefficients.push(from_i64(-1));
+        coefficients.push(from_i64(1));
+        let mut bounds = ChunkSeq::new[Int]();
+        bounds.push(zero());
+        bounds.push(zero());
+        bounds.push(from_i64(1));
+        bounds.push(from_i64(-1));
+        let source = "primitive parity gap".as_bytes();
+        let vc = "x+y=0 and x-y=1".as_bytes();
+        let mut cold = begin(in source, ChunkSeq::new[u8]());
+        if resolve_integer(2, in coefficients, in bounds, in vc, 65536, inout cold) != PROVED
+            || cold.output.try_get(DIGEST_BYTES) != Option::Some(INTEGER_SPLIT_REFUTATION)
+        {
+            return false;
+        }
+        let mut warm = begin(in source, sink cold.output);
+        if resolve_integer(2, in coefficients, in bounds, in vc, 65536, inout warm) != PROVED
+            || warm.hits != 1
+        {
+            return false;
+        }
+        let mut damaged = warm.output;
+        let changed = damaged.try_set(HEADER_BYTES, 99);
+        let mut repaired = begin(in source, sink damaged);
+        if !changed
+            || resolve_integer(2, in coefficients, in bounds, in vc, 65536, inout repaired)
+                != PROVED
+            || repaired.hits != 0
+        {
+            return false;
+        }
+        let changed = bounds.try_set(3, zero());
+        let mut feasible = begin(in source, sink repaired.output);
+        changed
+            && resolve_integer(2, in coefficients, in bounds, in vc, 65536, inout feasible)
+                == UNKNOWN
+            && feasible.hits == 0
     }
 
     fn test_exact_integer_receipt_rechecks_wide_bounds() -> bool {
