@@ -16,7 +16,9 @@ use @vesper/sundance::big_lia::MAX_COLUMNS;
 use @vesper/sundance::difference::{Edge, copy_edge};
 use @vesper/sundance::product_difference::{Product, Status, intern};
 use self::sequence_reads::{Endpoint, observe, at_most, less, element_bounds, decide};
-use @vesper-std/verify::{Int, zero, from_decimal, from_i64, subtract, copy_int, add as add_int};
+use @vesper-std/verify::{
+    Int, zero, from_decimal, from_i64, to_i64, subtract, copy_int, multiply, div_rem, add as add_int
+};
 
 const MAX_NESTING: u64 = 32;
 const MAX_CONSTRAINTS: u64 = 256;
@@ -291,6 +293,39 @@ fn coefficient(inout expr: Affine, column: u64, factor: i64) -> bool {
         Option::None => false,
     }
 }
+
+fn decimal(inout p: Parser, in src: Slice[u8]) -> Option[Int] {
+    if kind(in p) != k_int() {
+        return Option::None;
+    }
+    let start = w32(in p.tokens.start, p.pos);
+    let end = token_end(in p.tokens, p.pos);
+    if wrapping_sub(end, start) > MAX_LITERAL_DIGITS {
+        return Option::None;
+    }
+    let value = from_decimal(in src[start..end]);
+    advance(inout p);
+    value
+}
+
+fn accumulate(in total: Int, in delta: Int, factor: i64) -> Int {
+    if factor == 1 {
+        return add_int(in total, in delta);
+    }
+    if factor == -1 {
+        return subtract(in total, in delta);
+    }
+    let scale = from_i64(factor);
+    let scaled = multiply(in delta, in scale);
+    add_int(in total, in scaled)
+}
+
+fn scaled_factor(factor: i64, in literal: Int) -> Option[i64] {
+    match to_i64(in literal) {
+        Option::Some(v) => checked_mul_i64(factor, v),
+        Option::None => Option::None,
+    }
+}
 fn add(
     inout p: Parser,
     in src: Slice[u8],
@@ -306,7 +341,10 @@ fn add(
     let mut factor = sign;
     loop {
         if take(inout p, k_minus()) {
-            factor = wrapping_sub(0, factor);
+            factor = match checked_sub_i64(0, factor) {
+                Option::Some(v) => v,
+                Option::None => return false,
+            };
         }
         if take(inout p, k_l_paren()) {
             if !add(
@@ -325,7 +363,20 @@ fn add(
         } else if kind(in p) == k_lower() {
             match term(inout p, in src, inout guards) {
                 Option::Some(Term::Column(x)) => {
-                    let column = if take(inout p, k_star()) {
+                    let mut weight = factor;
+                    let column = if !take(inout p, k_star()) {
+                        x
+                    } else if kind(in p) == k_int() {
+                        let literal = match decimal(inout p, in src) {
+                            Option::Some(v) => v,
+                            Option::None => return false,
+                        };
+                        weight = match scaled_factor(factor, in literal) {
+                            Option::Some(v) => v,
+                            Option::None => return false,
+                        };
+                        x
+                    } else {
                         let y = match term(inout p, in src, inout guards) {
                             Option::Some(Term::Column(v)) => v,
                             _ => return false
@@ -334,16 +385,18 @@ fn add(
                             Option::Some(v) => v,
                             Option::None => return false
                         }
-                    } else {
-                        x
                     };
-                    if !coefficient(inout expr, column, factor) {
+                    if !coefficient(inout expr, column, weight) {
                         return false;
                     }
                 },
                 Option::Some(Term::SpanLength(lo, hi)) => {
+                    let low_factor = match checked_sub_i64(0, factor) {
+                        Option::Some(v) => v,
+                        Option::None => return false,
+                    };
                     if lo.column != p.integer_origin
-                        && !coefficient(inout expr, lo.column, wrapping_sub(0, factor))
+                        && !coefficient(inout expr, lo.column, low_factor)
                     {
                         return false;
                     }
@@ -353,42 +406,114 @@ fn add(
                         return false;
                     }
                     let delta = subtract(in hi.offset, in lo.offset);
-                    expr.value = if factor == 1 {
-                        add_int(in expr.value, in delta)
-                    } else {
-                        subtract(in expr.value, in delta)
-                    };
+                    expr.value = accumulate(in expr.value, in delta, factor);
                 },
                 Option::None => return false,
             }
         } else if kind(in p) == k_int() {
-            let start = w32(in p.tokens.start, p.pos);
-            let end = token_end(in p.tokens, p.pos);
-            if wrapping_sub(end, start) > MAX_LITERAL_DIGITS {
-                return false;
-            }
-            let v = match from_decimal(in src[start..end]) {
+            let v = match decimal(inout p, in src) {
                 Option::Some(v) => v,
                 Option::None => return false,
             };
-            expr.value = if factor == 1 {
-                add_int(in expr.value, in v)
+            if take(inout p, k_star()) {
+                let weight = match scaled_factor(factor, in v) {
+                    Option::Some(s) => s,
+                    Option::None => return false,
+                };
+                if take(inout p, k_l_paren()) {
+                    if !add(
+                        inout p,
+                        in src,
+                        inout expr,
+                        inout products,
+                        inout guards,
+                        weight,
+                        wrapping_add(depth, 1)
+                    )
+                        || !take(inout p, k_r_paren())
+                    {
+                        return false;
+                    }
+                } else {
+                    match term(inout p, in src, inout guards) {
+                        Option::Some(Term::Column(column)) =>
+                            if !coefficient(inout expr, column, weight)
+                        {
+                            return false;
+                        },
+                        _ => return false,
+                    }
+                }
             } else {
-                subtract(in expr.value, in v)
-            };
-            advance(inout p);
+                expr.value = accumulate(in expr.value, in v, factor);
+            }
         } else {
             return false;
         }
         if take(inout p, k_plus()) {
             factor = sign;
         } else if take(inout p, k_minus()) {
-            factor = wrapping_sub(0, sign);
+            factor = match checked_sub_i64(0, sign) {
+                Option::Some(v) => v,
+                Option::None => return false,
+            };
         } else {
             return true;
         }
     }
 }
+copy struct ScaledDifference {
+    plus: u64,
+    minus: u64,
+    scale: i64
+}
+
+fn difference_scale(in coeff: ChunkSeq[i64], origin: u64) -> Option[ScaledDifference] {
+    let mut d = ScaledDifference { plus: origin, minus: origin, scale: 0 };
+    for i in 0..coeff.len() {
+        let value = coeff.try_get(i).unwrap_or(0);
+        if value == 0 {
+            continue;
+        }
+        if value > 0 && d.plus == origin {
+            d.plus = i;
+        } else if value < 0 && d.minus == origin {
+            d.minus = i;
+        } else {
+            return Option::None;
+        }
+        let magnitude = if value > 0 {
+            value
+        } else {
+            match checked_sub_i64(0, value) {
+                Option::Some(v) => v,
+                Option::None => return Option::None,
+            }
+        };
+        if d.scale != 0 && d.scale != magnitude {
+            return Option::None;
+        }
+        d.scale = magnitude;
+    }
+    if d.scale == 0 {
+        d.scale = 1;
+    }
+    Option::Some(d)
+}
+
+fn rounded_bound(sink bound: Int, positive_scale: i64) -> Option[Int] {
+    if positive_scale == 1 {
+        return Option::Some(bound);
+    }
+    let divisor = from_i64(positive_scale);
+    // For integer v and positive c, c*v <= b iff v <= floor(b/c).
+    // Euclidean division supplies this floor for negative bounds as well.
+    match div_rem(in bound, in divisor) {
+        Option::Some((quotient, _)) => Option::Some(quotient),
+        Option::None => Option::None,
+    }
+}
+
 fn comparison(
     inout p: Parser,
     in src: Slice[u8],
@@ -412,22 +537,17 @@ fn comparison(
     if !add(inout p, in src, inout expr, inout products, inout guards, -1, 0) {
         return false;
     }
-    let mut plus = p.integer_origin;
-    let mut minus = p.integer_origin;
-    for i in 0..expr.coeff.len() {
-        let a = expr.coeff.try_get(i).unwrap_or(0);
-        if a == 1 && plus == p.integer_origin {
-            plus = i;
-        } else if a == -1 && minus == p.integer_origin {
-            minus = i;
-        } else if a != 0 {
-            return false;
-        }
-    }
+    let scaled = match difference_scale(in expr.coeff, p.integer_origin) {
+        Option::Some(v) => v,
+        Option::None => return false,
+    };
     if op == k_le() || op == k_lt() || op == k_eq_eq() {
         let strict = from_i64(if op == k_lt() { -1 } else { 0 });
-        let bound = subtract(in strict, in expr.value);
-        rows.push(Edge { lhs: plus, rhs: minus, bound: bound });
+        let bound = match rounded_bound(subtract(in strict, in expr.value), scaled.scale) {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
+        rows.push(Edge { lhs: scaled.plus, rhs: scaled.minus, bound: bound });
     }
     if op == k_ge() || op == k_gt() || op == k_eq_eq() {
         let bound = if op == k_gt() {
@@ -436,7 +556,11 @@ fn comparison(
         } else {
             expr.value
         };
-        rows.push(Edge { lhs: minus, rhs: plus, bound: bound });
+        let bound = match rounded_bound(sink bound, scaled.scale) {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
+        rows.push(Edge { lhs: scaled.minus, rhs: scaled.plus, bound: bound });
     }
     true
 }
