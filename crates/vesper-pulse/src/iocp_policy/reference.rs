@@ -2,14 +2,18 @@
 
 use super::{
     BIND_ASSOCIATED, BIND_ASSUME_OWNED, BIND_ERR_ASSOCIATE, BIND_ERR_CANNOT_REBIND,
-    BIND_ERR_FOREIGN_PORT, BIND_ERR_OTHER_IN_FLIGHT, BIND_KEEP, BIND_REBIND, IocpResult,
-    SOCKET_POLL_CANCELLED, SOCKET_POLL_LOCAL_CLOSE, SOCKET_POLL_STATUS_ERR, SOCKET_POLL_TRANSFER,
-    SOCKET_WOULD_BLOCK_CANCEL, SOCKET_WOULD_BLOCK_REARM,
+    BIND_ERR_FOREIGN_PORT, BIND_ERR_OTHER_IN_FLIGHT, BIND_KEEP, BIND_REBIND, CANCEL_IO_ERR,
+    CANCEL_IO_NOT_FOUND, CANCEL_IO_OK, IocpResult, ROUTE_ERR_OFFLOAD_BUSY, ROUTE_OFFLOAD,
+    ROUTE_OVERLAPPED, ROUTE_SYNC_DISK, SOCKET_POLL_CANCELLED, SOCKET_POLL_LOCAL_CLOSE,
+    SOCKET_POLL_STATUS_ERR, SOCKET_POLL_TRANSFER, SOCKET_WOULD_BLOCK_CANCEL,
+    SOCKET_WOULD_BLOCK_REARM, SUBMIT_ERR_BUFFER_TOO_LARGE, SUBMIT_ERR_IDS_EXHAUSTED,
+    SUBMIT_ERR_QUEUE_FULL, SUBMIT_OK,
 };
 
 const ERROR_HANDLE_EOF: u64 = 38;
 const ERROR_BROKEN_PIPE: u64 = 109;
 const INFINITE_TIMEOUT_MS: u64 = u32::MAX as u64;
+const MAX_BUFFER_BYTES: u64 = u32::MAX as u64;
 const CANCEL_RETRY_MS: u64 = 5;
 
 const AFD_POLL_RECEIVE: u64 = 0x0001;
@@ -115,4 +119,45 @@ pub(crate) fn iocp_socket_would_block_action(cancelling: bool) -> u64 {
         return SOCKET_WOULD_BLOCK_CANCEL;
     }
     SOCKET_WOULD_BLOCK_REARM
+}
+
+pub(crate) fn iocp_submit_precheck(
+    entries_len: u64,
+    capacity: u64,
+    buffer_len: u64,
+    next_id: u64,
+) -> u64 {
+    if entries_len >= capacity {
+        return SUBMIT_ERR_QUEUE_FULL;
+    }
+    if buffer_len > MAX_BUFFER_BYTES {
+        return SUBMIT_ERR_BUFFER_TOO_LARGE;
+    }
+    if next_id == u64::MAX {
+        return SUBMIT_ERR_IDS_EXHAUSTED;
+    }
+    SUBMIT_OK
+}
+
+pub(crate) fn iocp_submit_handle_route(sync: bool, is_disk: bool, can_offload: bool) -> u64 {
+    if sync && is_disk {
+        return ROUTE_SYNC_DISK;
+    }
+    if sync {
+        if can_offload {
+            return ROUTE_OFFLOAD;
+        }
+        return ROUTE_ERR_OFFLOAD_BUSY;
+    }
+    ROUTE_OVERLAPPED
+}
+
+pub(crate) fn iocp_cancel_io_ex_result(ok: bool, err_not_found: bool) -> u64 {
+    if ok {
+        return CANCEL_IO_OK;
+    }
+    if err_not_found {
+        return CANCEL_IO_NOT_FOUND;
+    }
+    CANCEL_IO_ERR
 }

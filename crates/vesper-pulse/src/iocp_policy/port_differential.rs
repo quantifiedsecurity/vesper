@@ -11,6 +11,9 @@ const OFFLOAD_COUNTS: [u64; 5] = [0, 1, 2, 16, 64];
 const IN_FLIGHT_COUNTS: [u64; 4] = [0, 1, 2, 64];
 const AFD_HANDLE_COUNTS: [u64; 3] = [0, 1, 2];
 const AFD_EVENT_MASKS: [u64; 6] = [0, 0x0001, 0x0004, 0x0020, 0x0021, 0x0118];
+const SUBMIT_COUNTS: [u64; 4] = [0, 1, 64, 65];
+const BUFFER_LENS: [u64; 4] = [0, 4096, u32::MAX as u64, (u32::MAX as u64) + 1];
+const NEXT_IDS: [u64; 3] = [1, 42, u64::MAX];
 
 const BENCH_ROUNDS: u64 = 1_000;
 const BENCH_EPOCHS: usize = 30;
@@ -129,6 +132,42 @@ fn port_matches_the_rust_iocp_policy() {
             "iocp_socket_would_block_action({cancelling})"
         );
     }
+
+    for &entries_len in &SUBMIT_COUNTS {
+        for &capacity in &SUBMIT_COUNTS {
+            for &buffer_len in &BUFFER_LENS {
+                for &next_id in &NEXT_IDS {
+                    assert_eq!(
+                        port::iocp_submit_precheck(entries_len, capacity, buffer_len, next_id),
+                        reference::iocp_submit_precheck(entries_len, capacity, buffer_len, next_id),
+                        "iocp_submit_precheck({entries_len}, {capacity}, {buffer_len}, {next_id})"
+                    );
+                }
+            }
+        }
+    }
+
+    for sync in [false, true] {
+        for is_disk in [false, true] {
+            for can_offload in [false, true] {
+                assert_eq!(
+                    port::iocp_submit_handle_route(sync, is_disk, can_offload),
+                    reference::iocp_submit_handle_route(sync, is_disk, can_offload),
+                    "iocp_submit_handle_route({sync}, {is_disk}, {can_offload})"
+                );
+            }
+        }
+    }
+
+    for ok in [false, true] {
+        for err_not_found in [false, true] {
+            assert_eq!(
+                port::iocp_cancel_io_ex_result(ok, err_not_found),
+                reference::iocp_cancel_io_ex_result(ok, err_not_found),
+                "iocp_cancel_io_ex_result({ok}, {err_not_found})"
+            );
+        }
+    }
 }
 
 struct Arm<F: FnMut() -> u64>(F);
@@ -168,6 +207,14 @@ fn rust_cycle() -> u64 {
             AFD_EVENT_MASKS[(i % 6) as usize],
         );
         acc ^= reference::iocp_socket_would_block_action(i & 8 != 0);
+        acc ^= reference::iocp_submit_precheck(
+            i % 4,
+            2,
+            BUFFER_LENS[(i % 4) as usize],
+            NEXT_IDS[(i % 3) as usize],
+        );
+        acc ^= reference::iocp_submit_handle_route(i & 1 != 0, i & 2 != 0, i & 4 != 0);
+        acc ^= reference::iocp_cancel_io_ex_result(i & 1 != 0, i & 2 != 0);
     }
     acc
 }
@@ -195,6 +242,14 @@ fn port_cycle() -> u64 {
             AFD_EVENT_MASKS[(i % 6) as usize],
         );
         acc ^= port::iocp_socket_would_block_action(i & 8 != 0);
+        acc ^= port::iocp_submit_precheck(
+            i % 4,
+            2,
+            BUFFER_LENS[(i % 4) as usize],
+            NEXT_IDS[(i % 3) as usize],
+        );
+        acc ^= port::iocp_submit_handle_route(i & 1 != 0, i & 2 != 0, i & 4 != 0);
+        acc ^= port::iocp_cancel_io_ex_result(i & 1 != 0, i & 2 != 0);
     }
     acc
 }

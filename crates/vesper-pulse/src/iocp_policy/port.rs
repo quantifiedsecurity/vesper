@@ -53,3 +53,20 @@ pub(crate) fn iocp_socket_poll_action(
 pub(crate) fn iocp_socket_would_block_action(cancelling: bool) -> u64 {
     ffi::iocp_socket_would_block_action(cancelling)
 }
+
+pub(crate) fn iocp_submit_precheck(
+    entries_len: u64,
+    capacity: u64,
+    buffer_len: u64,
+    next_id: u64,
+) -> u64 {
+    ffi::iocp_submit_precheck(entries_len, capacity, buffer_len, next_id)
+}
+
+pub(crate) fn iocp_submit_handle_route(sync: bool, is_disk: bool, can_offload: bool) -> u64 {
+    ffi::iocp_submit_handle_route(sync, is_disk, can_offload)
+}
+
+pub(crate) fn iocp_cancel_io_ex_result(ok: bool, err_not_found: bool) -> u64 {
+    ffi::iocp_cancel_io_ex_result(ok, err_not_found)
+}

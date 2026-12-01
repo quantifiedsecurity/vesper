@@ -835,17 +835,23 @@ impl<T> CompletionDriver<T> for IocpDriver<T> {
         self.entries.len()
     }
     fn submit(&mut self, mut request: Request<T>) -> Result<RequestId, Rejected<T>> {
-        if self.entries.len() >= self.capacity {
-            return Err((queue_full(), request));
-        }
-        if request.buffer.len() > u32::MAX as usize {
-            return Err((
-                io::Error::new(io::ErrorKind::InvalidInput, "I/O buffer exceeds u32 length"),
-                request,
-            ));
-        }
-        if self.next == u64::MAX {
-            return Err((io::Error::other("I/O request IDs exhausted"), request));
+        match crate::iocp_policy::iocp_submit_precheck(
+            self.entries.len() as u64,
+            self.capacity as u64,
+            request.buffer.len() as u64,
+            self.next,
+        ) {
+            crate::iocp_policy::SUBMIT_OK => {}
+            crate::iocp_policy::SUBMIT_ERR_QUEUE_FULL => return Err((queue_full(), request)),
+            crate::iocp_policy::SUBMIT_ERR_BUFFER_TOO_LARGE => {
+                return Err((
+                    io::Error::new(io::ErrorKind::InvalidInput, "I/O buffer exceeds u32 length"),
+                    request,
+                ));
+            }
+            _ => {
+                return Err((io::Error::other("I/O request IDs exhausted"), request));
+            }
         }
         let id = RequestId(self.next);
         let mut slot = Box::new(Slot {
@@ -882,12 +888,18 @@ impl<T> CompletionDriver<T> for IocpDriver<T> {
                 Ok(sync) => sync,
                 Err(e) => return Err((e, request)),
             };
-            if sync && is_disk(&request.file) {
-                let op = request.operation;
-                let h = handle(&request.file);
-                State::Posted(sync_transfer(h, op, &mut request.buffer, request.offset))
-            } else if sync {
-                if !self.can_offload() {
+            match crate::iocp_policy::iocp_submit_handle_route(
+                sync,
+                sync && is_disk(&request.file),
+                sync && self.can_offload(),
+            ) {
+                crate::iocp_policy::ROUTE_SYNC_DISK => {
+                    let op = request.operation;
+                    let h = handle(&request.file);
+                    State::Posted(sync_transfer(h, op, &mut request.buffer, request.offset))
+                }
+                crate::iocp_policy::ROUTE_OFFLOAD => State::Offloaded(usize::MAX),
+                crate::iocp_policy::ROUTE_ERR_OFFLOAD_BUSY => {
                     return Err((
                         io::Error::new(
                             io::ErrorKind::WouldBlock,
@@ -899,15 +911,15 @@ impl<T> CompletionDriver<T> for IocpDriver<T> {
                         request,
                     ));
                 }
-                State::Offloaded(usize::MAX)
-            } else {
-                if let Err(e) = self.associate(&request.file) {
-                    return Err((e, request));
-                }
-                bound = true;
-                match Self::start(&mut request, &mut slot) {
-                    None => State::Kernel,
-                    Some(result) => State::Posted(result),
+                _ => {
+                    if let Err(e) = self.associate(&request.file) {
+                        return Err((e, request));
+                    }
+                    bound = true;
+                    match Self::start(&mut request, &mut slot) {
+                        None => State::Kernel,
+                        Some(result) => State::Posted(result),
+                    }
                 }
             }
         };
@@ -961,28 +973,44 @@ impl<T> CompletionDriver<T> for IocpDriver<T> {
                 // socket not ready completes cancelled instead of re-arming.
                 self.cancelling.insert(id);
                 // SAFETY: cancels only the poll identified by this OVERLAPPED.
-                if unsafe { CancelIoEx(afd, &entry.slot.ov) } == 0 {
+                let ok = unsafe { CancelIoEx(afd, &entry.slot.ov) } != 0;
+                let (err_not_found, err) = if ok {
+                    (false, None)
+                } else {
                     let e = last_error();
-                    if e.raw_os_error() == Some(ERROR_NOT_FOUND as i32) {
-                        return Ok(false);
+                    let not_found = e.raw_os_error() == Some(ERROR_NOT_FOUND as i32);
+                    (not_found, Some(e))
+                };
+                match crate::iocp_policy::iocp_cancel_io_ex_result(ok, err_not_found) {
+                    crate::iocp_policy::CANCEL_IO_OK => Ok(true),
+                    crate::iocp_policy::CANCEL_IO_NOT_FOUND => Ok(false),
+                    _ => {
+                        self.cancelling.remove(&id);
+                        Err(err.expect("cancel failed"))
                     }
-                    self.cancelling.remove(&id);
-                    return Err(e);
                 }
-                Ok(true)
             }
             State::Kernel => {
                 // SAFETY: cancels only the operation identified by this OVERLAPPED.
-                if unsafe { CancelIoEx(handle(&entry.request.file), &entry.slot.ov) } == 0 {
+                let ok = unsafe { CancelIoEx(handle(&entry.request.file), &entry.slot.ov) } != 0;
+                let (err_not_found, err) = if ok {
+                    (false, None)
+                } else {
                     let e = last_error();
-                    if e.raw_os_error() == Some(ERROR_NOT_FOUND as i32) {
-                        // Already finished; its packet is on the way.
-                        return Ok(false);
+                    let not_found = e.raw_os_error() == Some(ERROR_NOT_FOUND as i32);
+                    (not_found, Some(e))
+                };
+                match crate::iocp_policy::iocp_cancel_io_ex_result(ok, err_not_found) {
+                    crate::iocp_policy::CANCEL_IO_OK => {
+                        self.cancelling.insert(id);
+                        Ok(true)
                     }
-                    return Err(e);
+                    crate::iocp_policy::CANCEL_IO_NOT_FOUND => {
+                        // Already finished; its packet is on the way.
+                        Ok(false)
+                    }
+                    _ => Err(err.expect("cancel failed")),
                 }
-                self.cancelling.insert(id);
-                Ok(true)
             }
         }
     }

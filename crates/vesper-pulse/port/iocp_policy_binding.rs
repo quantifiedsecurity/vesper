@@ -27,10 +27,13 @@ unsafe extern "C" {
     fn vesper_pulse_iocp_policy_iocp_afd_interest(is_read: i64) -> i64;
     fn vesper_pulse_iocp_policy_iocp_binding_step(known_found: i64, known_same_port: i64, known_in_flight: i64, create_ok: i64, create_err_invalid_param: i64, can_rebind: i64) -> i64;
     fn vesper_pulse_iocp_policy_iocp_can_offload(any_idle: i64, offloaders_len: i64, offload_limit: i64) -> i64;
+    fn vesper_pulse_iocp_policy_iocp_cancel_io_ex_result(ok: i64, err_not_found: i64) -> i64;
     fn vesper_pulse_iocp_policy_iocp_poll_timeout_ms(wait: i64, retrying: i64) -> i64;
     fn vesper_pulse_iocp_policy_iocp_result(result: *mut u64, is_read: i64, ok: i64, bytes: i64, code: i64) -> i64;
     fn vesper_pulse_iocp_policy_iocp_socket_poll_action(status_negative: i64, status_cancelled: i64, number_of_handles: i64, events: i64) -> i64;
     fn vesper_pulse_iocp_policy_iocp_socket_would_block_action(cancelling: i64) -> i64;
+    fn vesper_pulse_iocp_policy_iocp_submit_handle_route(sync: i64, is_disk: i64, can_offload: i64) -> i64;
+    fn vesper_pulse_iocp_policy_iocp_submit_precheck(entries_len: i64, capacity: i64, buffer_len: i64, next_id: i64) -> i64;
 }
 
 /// Calls `iocp_afd_interest` of the Vesper library `pulse_iocp_policy` (`vesper_pulse_iocp_policy_iocp_afd_interest`).
@@ -55,6 +58,14 @@ pub fn iocp_can_offload(any_idle: bool, offloaders_len: u64, offload_limit: u64)
     // pointer is a live, writable buffer of the size the ABI requires.
     let raw = unsafe { vesper_pulse_iocp_policy_iocp_can_offload(any_idle as i64, offloaders_len as i64, offload_limit as i64) };
     raw != 0
+}
+
+/// Calls `iocp_cancel_io_ex_result` of the Vesper library `pulse_iocp_policy` (`vesper_pulse_iocp_policy_iocp_cancel_io_ex_result`).
+pub fn iocp_cancel_io_ex_result(ok: bool, err_not_found: bool) -> u64 {
+    // SAFETY: `vesper_pulse_iocp_policy_iocp_cancel_io_ex_result` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires.
+    let raw = unsafe { vesper_pulse_iocp_policy_iocp_cancel_io_ex_result(ok as i64, err_not_found as i64) };
+    raw as u64
 }
 
 /// Calls `iocp_poll_timeout_ms` of the Vesper library `pulse_iocp_policy` (`vesper_pulse_iocp_policy_iocp_poll_timeout_ms`).
@@ -87,5 +98,21 @@ pub fn iocp_socket_would_block_action(cancelling: bool) -> u64 {
     // SAFETY: `vesper_pulse_iocp_policy_iocp_socket_would_block_action` has exactly this signature in the export ABI; every
     // pointer is a live, writable buffer of the size the ABI requires.
     let raw = unsafe { vesper_pulse_iocp_policy_iocp_socket_would_block_action(cancelling as i64) };
+    raw as u64
+}
+
+/// Calls `iocp_submit_handle_route` of the Vesper library `pulse_iocp_policy` (`vesper_pulse_iocp_policy_iocp_submit_handle_route`).
+pub fn iocp_submit_handle_route(sync: bool, is_disk: bool, can_offload: bool) -> u64 {
+    // SAFETY: `vesper_pulse_iocp_policy_iocp_submit_handle_route` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires.
+    let raw = unsafe { vesper_pulse_iocp_policy_iocp_submit_handle_route(sync as i64, is_disk as i64, can_offload as i64) };
+    raw as u64
+}
+
+/// Calls `iocp_submit_precheck` of the Vesper library `pulse_iocp_policy` (`vesper_pulse_iocp_policy_iocp_submit_precheck`).
+pub fn iocp_submit_precheck(entries_len: u64, capacity: u64, buffer_len: u64, next_id: u64) -> u64 {
+    // SAFETY: `vesper_pulse_iocp_policy_iocp_submit_precheck` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires.
+    let raw = unsafe { vesper_pulse_iocp_policy_iocp_submit_precheck(entries_len as i64, capacity as i64, buffer_len as i64, next_id as i64) };
     raw as u64
 }
