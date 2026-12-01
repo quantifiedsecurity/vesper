@@ -265,7 +265,7 @@ const HANDWRITTEN: [(&str, &str); 6] = [
         "traced call",
         "fn step(n: u64) -> u64 eff [Trace] {\n\
              let s = Trace::start_span(0, \"step\");\n\
-             Trace::emit_ok(s, n);\n\
+             Trace::emit_ok(sink s, n);\n\
              n\n\
          }\n\
          fn main() -> u64 eff [Trace] {\n\
