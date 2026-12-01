@@ -1242,10 +1242,19 @@ pub gen fn items(value: u64) -> u64 {
     yield wrapping_u64(value);
 }
 
+gen fn bonus(value: u64) {
+    yield value;
+    yield 1;
+}
+
 pub fn main() -> u64 {
-    let mut cursor = items(20);
+    let mut cursor = items(19);
     let mut total: u64 = 0;
     for item in inout cursor {
+        total = wrapping_add(total, item);
+    }
+    let mut extra = bonus(2);
+    for item in inout extra {
         total = wrapping_add(total, item);
     }
     match cursor.next() {

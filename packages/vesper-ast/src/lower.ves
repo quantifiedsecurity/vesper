@@ -529,7 +529,7 @@ fn named(inout l: L, name: u32, args: u32) -> u32 {
 }
 
 fn infer(inout l: L) -> u32 {
-    mkt(inout l, 5, 0, 0, 0, 0)
+    mkt(inout l, INFERRED_TYPE, 0, 0, 0, 0)
 }
 
 fn unit(inout l: L) -> u32 {
@@ -1667,6 +1667,10 @@ fn lower_type_alias(inout l: L, start: u64, public: bool) {
 
 // `Parser::function_header` and `Parser::function`: a FnNode index.
 fn function(inout l: L, op: bool, fip: bool) -> u32 {
+    function_with_result(inout l, op, fip, false)
+}
+
+fn function_with_result(inout l: L, op: bool, fip: bool, infer_result: bool) -> u32 {
     let old_values = vals_mark(in l);
     let start = cur_start(in l);
     expect(inout l, k_fn());
@@ -1690,6 +1694,8 @@ fn function(inout l: L, op: bool, fip: bool) -> u32 {
     expect(inout l, k_r_paren());
     let result = if eat(inout l, k_arrow()) {
         ty(inout l)
+    } else if infer_result {
+        infer(inout l)
     } else {
         unit(inout l)
     };
@@ -1755,6 +1761,9 @@ const PAT_WILD: u8 = 1;
 const PAT_BIND: u8 = 2;
 const PAT_LITERAL: u8 = 3;
 const GENERATOR_UNSUPPORTED_CODE: u8 = 2;
+const GENERATOR_INFER_CODE: u8 = 200;
+const GENERATOR_MAX_DEFAULT_I64: u64 = 9223372036854775807;
+const INFERRED_TYPE: u8 = 5;
 
 struct GeneratorStep {
     statements: ChunkSeq[u32],
@@ -1806,7 +1815,7 @@ fn generator_function(inout l: L, start: u64) -> u32 {
     let written_mode = mode(inout l);
     let before = l.ast.exprs.len();
     bump(inout l);
-    let id = function(inout l, false, false);
+    let id = function_with_result(inout l, false, false, true);
     let mut constructor = fn_at(in l, id);
     constructor.start = n32(start);
     let item = item_node(inout l, FN_ITEM, id);
@@ -1852,8 +1861,125 @@ fn generator_function(inout l: L, start: u64) -> u32 {
         );
         return item;
     }
+    if type_at(in l.ast, constructor.result).kind == INFERRED_TYPE {
+        constructor.result = standalone_item_type(inout l, constructor.params, in steps, in locals);
+        if constructor.result == none() {
+            diag_push_limit(
+                inout l.p.d,
+                GENERATOR_INFER_CODE,
+                start,
+                l.last,
+                in "cannot infer a common generator item type; add a result type to the generator"
+                    .as_bytes(),
+                l.p.max_diag
+            );
+            return item;
+        }
+    }
     generator_frame(inout l, id, constructor, in steps, in locals);
     item
+}
+
+fn standalone_item_type(
+    inout l: L,
+    params: u32,
+    in steps: ChunkSeq[GeneratorStep],
+    in locals: ChunkSeq[GeneratorLocal]
+) -> u32 {
+    let mut item = none();
+    let mut has_integer = false;
+    let mut unsigned_default = false;
+    for i in 0..steps.len() {
+        let (yielded, live) = match steps.try_get(i) {
+            Option::Some(step) => (step.item, step.save),
+            Option::None => continue,
+        };
+        if yielded == none() {
+            continue;
+        }
+        let node = ex(in l, yielded);
+        if node.kind == EX_LITERAL {
+            let literal = lit_at(in l.ast, node.a);
+            if literal.kind == LIT_INT && literal.hi == 0 {
+                has_integer = true;
+                unsigned_default = unsigned_default
+                    || (!literal.neg && literal.bits > GENERATOR_MAX_DEFAULT_I64);
+                continue;
+            }
+        }
+        let value = standalone_yield_type(inout l, params, node, live, in locals);
+        if value == none() || (item != none() && !same_generator_type(in l.ast, item, value)) {
+            return none();
+        }
+        item = value;
+    }
+    if item != none() {
+        return item;
+    }
+    if has_integer {
+        let kind = if unsigned_default { "u64" } else { "i64" };
+        let symbol = l.ast.names.intern(in kind).id();
+        return named(inout l, symbol, 0);
+    }
+    unit(inout l)
+}
+
+fn same_generator_type(in ast: Ast, left: u32, right: u32) -> bool {
+    let a = type_at(in ast, left);
+    let b = type_at(in ast, right);
+    if a.kind != b.kind {
+        return false;
+    }
+    if a.kind == TYPE_NAMED {
+        // The standalone inference sources only provide scalar or tuple types.
+        return a.a == b.a;
+    }
+    let len = list_len(in ast, a.a);
+    if a.kind != TYPE_TUPLE || len != list_len(in ast, b.a) {
+        return false;
+    }
+    for i in 0..len {
+        if !same_generator_type(in ast, list_at(in ast, a.a, i), list_at(in ast, b.a, i)) {
+            return false;
+        }
+    }
+    true
+}
+
+fn standalone_yield_type(
+    inout l: L,
+    params: u32,
+    value: ExprNode,
+    live: u64,
+    in locals: ChunkSeq[GeneratorLocal]
+) -> u32 {
+    if value.kind == EX_NAME {
+        for i in 0..live {
+            if let Option::Some(local) = locals.try_get(i) {
+                if local.name == value.a && local.shadowed_at >= live {
+                    return local.ty;
+                }
+            }
+        }
+        for i in 0..list_len(in l.ast, params) {
+            if let Option::Some(param) = l.ast
+                .params
+                .get(idx_from_raw[ParamNode](list_at(in l.ast, params, i)))
+            {
+                if param.name == value.a {
+                    return param.ty;
+                }
+            }
+        }
+    }
+    if value.kind == EX_TUPLE && list_len(in l.ast, value.a) == 0 {
+        return unit(inout l);
+    }
+    if value.kind == EX_LITERAL && lit_at(in l.ast, value.a).kind == LIT_BOOL {
+        let symbol = l.ast.names.intern(in "bool").id();
+        return named(inout l, symbol, 0);
+    }
+    none()
 }
 
 fn generator_copy_capture(in ast: Ast, id: u32) -> bool {

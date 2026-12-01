@@ -428,6 +428,28 @@ fn main() -> u64 {
 }
 
 #[test]
+fn affine_generator_transfers_linear_items_to_consumers() {
+    let source = r#"
+linear struct Ticket { amount: u64 }
+gen fn tickets() -> Ticket { yield Ticket { amount: 42 }; }
+fn main() -> u64 {
+    let mut amount: u64 = 0;
+    for ticket in tickets() {
+        let Ticket { amount: value } = ticket;
+        amount = value;
+    }
+    amount
+}
+"#;
+    assert_eq!(differential("generator_yields_linear_item", source), 42);
+    let discarded = checked(
+        "linear struct Ticket {} gen fn tickets() -> Ticket { yield Ticket {}; }
+         fn main() { for _ in tickets() {} }",
+    );
+    assert!(discarded.diagnostics.iter().any(|d| d.code == "E0302"));
+}
+
+#[test]
 fn affine_generator_rejects_a_suspended_linear_local() {
     let checked = checked(
         r#"
