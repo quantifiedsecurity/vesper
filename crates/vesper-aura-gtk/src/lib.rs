@@ -119,6 +119,10 @@ pub fn width_request(width: i64) -> Result<i32, GtkError> {
     i32::try_from(width).map_err(|_| GtkError::Unsupported("width exceeds i32::MAX"))
 }
 
+/// The [`GtkError::Unsupported`] reason for text GTK cannot take because it
+/// contains NUL (a transaction value or a stylesheet).
+pub(crate) const TEXT_CONTAINS_NUL: &str = "text contains NUL";
+
 /// GTK-specific checks that the core contract does not impose. They run before
 /// the shadow model so a rejected transaction changes nothing.
 pub fn validate_transaction(transaction: &Transaction) -> Result<(), GtkError> {
@@ -134,7 +138,7 @@ pub fn validate_transaction(transaction: &Transaction) -> Result<(), GtkError> {
             }
             // GTK's string setters take NUL-terminated C strings.
             Value::Text(text) if text.contains('\0') => {
-                return Err(GtkError::Unsupported("text contains NUL"));
+                return Err(GtkError::Unsupported(TEXT_CONTAINS_NUL));
             }
             _ => {}
         }

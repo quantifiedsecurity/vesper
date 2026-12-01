@@ -136,7 +136,7 @@ impl GtkHost {
         if rows > crate::MAX_VIRTUAL_ROWS {
             return Err(HostError::Style {
                 key,
-                error: GtkError::Unsupported("too many virtual rows"),
+                error: GtkError::Unsupported(crate::backend::TOO_MANY_VIRTUAL_ROWS),
             });
         }
         if let Some(widget) = self.lists.get(&key).and_then(|s| s.attached) {
@@ -185,7 +185,7 @@ impl GtkHost {
             {
                 return Err(HostError::Style {
                     key: *key,
-                    error: GtkError::Unsupported("layout on a non-container"),
+                    error: GtkError::Unsupported(crate::backend::LAYOUT_ON_NON_CONTAINER),
                 });
             }
         }
@@ -302,7 +302,7 @@ impl GtkHost {
             {
                 return Ok(collected);
             }
-            std::thread::sleep(Duration::from_millis(1));
+            std::thread::sleep(crate::mainloop::PUMP_POLL_INTERVAL);
         }
     }
 

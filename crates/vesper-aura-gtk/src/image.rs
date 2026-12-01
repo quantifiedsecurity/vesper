@@ -7,6 +7,13 @@
 /// Largest accepted image side, in pixels.
 pub const MAX_SIDE: u32 = 8192;
 
+/// Bytes per RGBA8 pixel, one per channel (`BYTES_PER_PIXEL` in the Vesper
+/// GTK probe, `vesper/anvil/src/main.ves`).
+const BYTES_PER_PIXEL: usize = 4;
+
+/// [`Tolerance::max_differing_per_million`]'s scale.
+const PER_MILLION: u64 = 1_000_000;
+
 /// Unpremultiplied RGBA, 8 bits per channel, rows top to bottom, no padding.
 #[derive(Clone, PartialEq, Eq)]
 pub struct RgbaImage {
@@ -26,7 +33,7 @@ impl std::fmt::Debug for RgbaImage {
 pub enum ImageError {
     /// Zero or above [`MAX_SIDE`].
     BadSize { width: u32, height: u32 },
-    /// `pixels.len()` is not `width * height * 4`.
+    /// `pixels.len()` is not `width * height * BYTES_PER_PIXEL` (4).
     BadLength { expected: usize, actual: usize },
     /// Decoding or encoding failed (GDK's message).
     Codec(String),
@@ -39,7 +46,7 @@ impl RgbaImage {
         }
         // Both sides are at most 8192, so this cannot overflow usize on any
         // 64-bit or 32-bit target (8192 * 8192 * 4 = 2^28).
-        let expected = width as usize * height as usize * 4;
+        let expected = width as usize * height as usize * BYTES_PER_PIXEL;
         if pixels.len() != expected {
             return Err(ImageError::BadLength {
                 expected,
@@ -62,17 +69,14 @@ impl RgbaImage {
         &self.pixels
     }
     /// The RGBA value at `(x, y)`, or `None` outside the image.
-    pub fn pixel(&self, x: u32, y: u32) -> Option<[u8; 4]> {
+    pub fn pixel(&self, x: u32, y: u32) -> Option<[u8; BYTES_PER_PIXEL]> {
         if x >= self.width || y >= self.height {
             return None;
         }
-        let i = (y as usize * self.width as usize + x as usize) * 4;
-        Some([
-            self.pixels[i],
-            self.pixels[i + 1],
-            self.pixels[i + 2],
-            self.pixels[i + 3],
-        ])
+        let i = (y as usize * self.width as usize + x as usize) * BYTES_PER_PIXEL;
+        let mut rgba = [0; BYTES_PER_PIXEL];
+        rgba.copy_from_slice(&self.pixels[i..i + BYTES_PER_PIXEL]);
+        Some(rgba)
     }
 }
 
@@ -131,8 +135,8 @@ pub fn compare(
     let pixels = u64::from(golden.width) * u64::from(golden.height);
     let mut differing = 0u64;
     let mut max_delta = 0u8;
-    let (golden_px, _) = golden.pixels.as_chunks::<4>();
-    let (actual_px, _) = actual.pixels.as_chunks::<4>();
+    let (golden_px, _) = golden.pixels.as_chunks::<BYTES_PER_PIXEL>();
+    let (actual_px, _) = actual.pixels.as_chunks::<BYTES_PER_PIXEL>();
     for (g, a) in golden_px.iter().zip(actual_px) {
         let delta = g
             .iter()
@@ -145,7 +149,7 @@ pub fn compare(
             differing += 1;
         }
     }
-    let allowed = pixels * u64::from(tolerance.max_differing_per_million) / 1_000_000;
+    let allowed = pixels * u64::from(tolerance.max_differing_per_million) / PER_MILLION;
     let diff = ImageDiff {
         pixels,
         differing,
@@ -161,7 +165,7 @@ pub fn compare(
 
 #[cfg(feature = "gtk")]
 mod gdk_io {
-    use super::{ImageError, RgbaImage};
+    use super::{BYTES_PER_PIXEL, ImageError, RgbaImage};
     use gtk4::{gdk, glib, prelude::*};
     use std::path::Path;
 
@@ -177,7 +181,7 @@ mod gdk_io {
         let mut downloader = gdk::TextureDownloader::new(texture);
         downloader.set_format(gdk::MemoryFormat::R8g8b8a8);
         let (bytes, stride) = downloader.download_bytes();
-        let row = w as usize * 4;
+        let row = w as usize * BYTES_PER_PIXEL;
         if stride < row || bytes.len() < stride * (h as usize).saturating_sub(1) + row {
             return Err(ImageError::BadLength {
                 expected: stride * h as usize,
@@ -199,7 +203,7 @@ mod gdk_io {
                 self.height as i32,
                 gdk::MemoryFormat::R8g8b8a8,
                 &glib::Bytes::from(self.pixels.as_slice()),
-                self.width as usize * 4,
+                self.width as usize * BYTES_PER_PIXEL,
             );
             texture
                 .save_to_png(path)

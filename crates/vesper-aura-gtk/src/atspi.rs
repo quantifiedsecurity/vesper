@@ -17,6 +17,41 @@ const ACCESSIBLE: &str = "org.a11y.atspi.Accessible";
 const REGISTRY: &str = "org.a11y.atspi.Registry";
 const ROOT: &str = "/org/a11y/atspi/accessible/root";
 
+/// at-spi2-core's launcher on the session bus: bus name and interface, its
+/// object path, and the method that returns the accessibility bus address.
+const A11Y_BUS: &str = "org.a11y.Bus";
+const A11Y_BUS_PATH: &str = "/org/a11y/bus";
+const GET_ADDRESS: &str = "GetAddress";
+
+/// `org.a11y.atspi.Accessible` methods and the property read through
+/// `org.freedesktop.DBus.Properties.Get`.
+const GET_CHILDREN: &str = "GetChildren";
+const GET_ROLE_NAME: &str = "GetRoleName";
+const GET_STATE: &str = "GetState";
+const NAME_PROPERTY: &str = "Name";
+const DBUS_PROPERTIES: &str = "org.freedesktop.DBus.Properties";
+const PROPERTIES_GET: &str = "Get";
+
+/// D-Bus reply signatures: one string (`GetAddress`, `GetRoleName`), the
+/// children as object references, one variant (`Properties.Get`) and the
+/// state set.
+const STRING_REPLY: &str = "(s)";
+const CHILDREN_REPLY: &str = "(a(so))";
+const VARIANT_REPLY: &str = "(v)";
+const STATE_REPLY: &str = "(au)";
+/// Field index of the one value each of those reply tuples holds.
+const REPLY_BODY: usize = 0;
+/// An object reference: the owning bus name and the object path, at these
+/// field indices.
+const OBJECT_REF: &str = "so";
+const OBJECT_REF_BUS: usize = 0;
+const OBJECT_REF_PATH: usize = 1;
+/// The state set's element signature; it is [`STATE_WORDS`] 32-bit words,
+/// low word first.
+const STATE_WORD_ARRAY: &str = "au";
+const STATE_WORDS: usize = 2;
+const STATE_WORD_BITS: usize = u32::BITS as usize;
+
 /// AT-SPI state bits used by the checks (`AtspiStateType`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -125,21 +160,21 @@ impl AtspiClient {
             .map_err(|e| AtspiError::Unavailable(e.to_string()))?;
         let reply = session
             .call_sync(
-                Some("org.a11y.Bus"),
-                "/org/a11y/bus",
-                "org.a11y.Bus",
-                "GetAddress",
+                Some(A11Y_BUS),
+                A11Y_BUS_PATH,
+                A11Y_BUS,
+                GET_ADDRESS,
                 None,
-                Some(glib::VariantTy::new("(s)").expect("static type")),
+                Some(glib::VariantTy::new(STRING_REPLY).expect("static type")),
                 gio::DBusCallFlags::NONE,
                 timeout_ms,
                 gio::Cancellable::NONE,
             )
             .map_err(|e| AtspiError::Unavailable(e.to_string()))?;
         let address: String = reply
-            .child_value(0)
+            .child_value(REPLY_BODY)
             .get()
-            .ok_or(AtspiError::Malformed("GetAddress"))?;
+            .ok_or(AtspiError::Malformed(GET_ADDRESS))?;
         let bus = gio::DBusConnection::for_address_sync(
             &address,
             gio::DBusConnectionFlags::AUTHENTICATION_CLIENT
@@ -176,19 +211,19 @@ impl AtspiClient {
     }
 
     fn children(&self, dest: &str, path: &str) -> Result<Vec<(String, String)>, AtspiError> {
-        let reply = self.call(dest, path, ACCESSIBLE, "GetChildren", None, "(a(so))")?;
-        let array = reply.child_value(0);
+        let reply = self.call(dest, path, ACCESSIBLE, GET_CHILDREN, None, CHILDREN_REPLY)?;
+        let array = reply.child_value(REPLY_BODY);
         (0..array.n_children())
             .map(|i| {
                 let item = array.child_value(i);
                 let bus: String = item
-                    .child_value(0)
+                    .child_value(OBJECT_REF_BUS)
                     .get()
-                    .ok_or(AtspiError::Malformed("so"))?;
+                    .ok_or(AtspiError::Malformed(OBJECT_REF))?;
                 let path = item
-                    .child_value(1)
+                    .child_value(OBJECT_REF_PATH)
                     .str()
-                    .ok_or(AtspiError::Malformed("so"))?
+                    .ok_or(AtspiError::Malformed(OBJECT_REF))?
                     .to_string();
                 Ok((bus, path))
             })
@@ -199,16 +234,18 @@ impl AtspiClient {
         let reply = self.call(
             dest,
             path,
-            "org.freedesktop.DBus.Properties",
-            "Get",
-            Some(&(ACCESSIBLE, "Name").to_variant()),
-            "(v)",
+            DBUS_PROPERTIES,
+            PROPERTIES_GET,
+            Some(&(ACCESSIBLE, NAME_PROPERTY).to_variant()),
+            VARIANT_REPLY,
         )?;
         let inner = reply
-            .child_value(0)
+            .child_value(REPLY_BODY)
             .as_variant()
-            .ok_or(AtspiError::Malformed("Name"))?;
-        inner.get::<String>().ok_or(AtspiError::Malformed("Name"))
+            .ok_or(AtspiError::Malformed(NAME_PROPERTY))?;
+        inner
+            .get::<String>()
+            .ok_or(AtspiError::Malformed(NAME_PROPERTY))
     }
 
     fn node(
@@ -224,19 +261,19 @@ impl AtspiClient {
         }
         *budget -= 1;
         let role: String = self
-            .call(dest, path, ACCESSIBLE, "GetRoleName", None, "(s)")?
-            .child_value(0)
+            .call(dest, path, ACCESSIBLE, GET_ROLE_NAME, None, STRING_REPLY)?
+            .child_value(REPLY_BODY)
             .get()
-            .ok_or(AtspiError::Malformed("GetRoleName"))?;
-        let states = self.call(dest, path, ACCESSIBLE, "GetState", None, "(au)")?;
-        let words = states.child_value(0);
+            .ok_or(AtspiError::Malformed(GET_ROLE_NAME))?;
+        let states = self.call(dest, path, ACCESSIBLE, GET_STATE, None, STATE_REPLY)?;
+        let words = states.child_value(REPLY_BODY);
         let mut bits = 0u64;
-        for i in 0..words.n_children().min(2) {
+        for i in 0..words.n_children().min(STATE_WORDS) {
             let word: u32 = words
                 .child_value(i)
                 .get()
-                .ok_or(AtspiError::Malformed("au"))?;
-            bits |= u64::from(word) << (32 * i);
+                .ok_or(AtspiError::Malformed(STATE_WORD_ARRAY))?;
+            bits |= u64::from(word) << (STATE_WORD_BITS * i);
         }
         let name = self.name(dest, path)?;
         let children = self

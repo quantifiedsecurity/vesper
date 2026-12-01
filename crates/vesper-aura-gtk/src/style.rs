@@ -16,6 +16,12 @@ pub const MAX_GRID_COLUMNS: u16 = 256;
 pub const MAX_CLASSES: usize = 16;
 pub const MAX_CLASS_LEN: usize = 64;
 
+/// [`GtkError::Unsupported`] reasons shared by the layout checks.
+const SPACING_TOO_LARGE: &str = "layout spacing too large";
+const GRID_COLUMNS_OUT_OF_RANGE: &str = "grid columns out of range";
+/// A grid cell coordinate does not fit GTK's `i32`.
+const GRID_INDEX_OUT_OF_RANGE: &str = "grid index";
+
 /// How a container arranges its children.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Layout {
@@ -43,17 +49,17 @@ impl Layout {
         let spacing_ok = |s: u16| s <= MAX_SPACING;
         match self {
             Layout::VStack { spacing } | Layout::HStack { spacing } if !spacing_ok(spacing) => {
-                Err(GtkError::Unsupported("layout spacing too large"))
+                Err(GtkError::Unsupported(SPACING_TOO_LARGE))
             }
             Layout::Grid { columns, .. } if columns == 0 || columns > MAX_GRID_COLUMNS => {
-                Err(GtkError::Unsupported("grid columns out of range"))
+                Err(GtkError::Unsupported(GRID_COLUMNS_OUT_OF_RANGE))
             }
             Layout::Grid {
                 row_spacing,
                 column_spacing,
                 ..
             } if !spacing_ok(row_spacing) || !spacing_ok(column_spacing) => {
-                Err(GtkError::Unsupported("layout spacing too large"))
+                Err(GtkError::Unsupported(SPACING_TOO_LARGE))
             }
             _ => Ok(self),
         }
@@ -64,10 +70,12 @@ impl Layout {
 pub fn grid_cell(index: usize, columns: u16) -> Result<(i32, i32), GtkError> {
     let columns = usize::from(columns);
     if columns == 0 {
-        return Err(GtkError::Unsupported("grid columns out of range"));
+        return Err(GtkError::Unsupported(GRID_COLUMNS_OUT_OF_RANGE));
     }
-    let col = i32::try_from(index % columns).map_err(|_| GtkError::Unsupported("grid index"))?;
-    let row = i32::try_from(index / columns).map_err(|_| GtkError::Unsupported("grid index"))?;
+    let col = i32::try_from(index % columns)
+        .map_err(|_| GtkError::Unsupported(GRID_INDEX_OUT_OF_RANGE))?;
+    let row = i32::try_from(index / columns)
+        .map_err(|_| GtkError::Unsupported(GRID_INDEX_OUT_OF_RANGE))?;
     Ok((col, row))
 }
 

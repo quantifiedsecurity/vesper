@@ -46,13 +46,20 @@
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicI64, Ordering};
 
-use aes::cipher::{BlockEncrypt, KeyInit, KeyIvInit, StreamCipherCore, StreamCipherSeekCore};
+use aes::cipher::typenum::Unsigned;
+use aes::cipher::{
+    BlockEncrypt, BlockSizeUser, IvSizeUser, KeyInit, KeyIvInit, KeySizeUser, StreamCipherCore,
+    StreamCipherSeekCore,
+};
 use aes_gcm::aead::AeadInPlace;
 use aes_gcm::{Aes128Gcm, Aes256Gcm};
 use chacha20::ChaChaCore;
 use chacha20::cipher::consts::U10;
 use chacha20poly1305::ChaCha20Poly1305;
+use ed25519_dalek::{PUBLIC_KEY_LENGTH, SECRET_KEY_LENGTH, SIGNATURE_LENGTH};
 use hmac::{Hmac, Mac};
+use libcrux_ml_kem::{ENCAPS_SEED_SIZE, KEY_GENERATION_SEED_SIZE, SHARED_SECRET_SIZE};
+use sha2::digest::OutputSizeUser;
 use sha2::{Digest, Sha256, Sha384, Sha512};
 use subtle::ConstantTimeEq;
 use zeroize::Zeroize;
@@ -119,26 +126,61 @@ pub const MLKEM768_EK_LEN: usize = 1184;
 pub const MLKEM768_DK_LEN: usize = 2400;
 pub const MLKEM768_CT_LEN: usize = 1088;
 
+/// SHA-2 digest lengths (also the HMAC output and HKDF PRK lengths).
+const SHA256_LEN: usize = <Sha256 as OutputSizeUser>::OutputSize::USIZE;
+const SHA384_LEN: usize = <Sha384 as OutputSizeUser>::OutputSize::USIZE;
+const SHA512_LEN: usize = <Sha512 as OutputSizeUser>::OutputSize::USIZE;
+/// What [`vcr_hash_len`] reports for an unknown hash code.
+const UNKNOWN_HASH_LEN: u64 = 0;
+
+/// AES key lengths and the AES block length.
+const AES128_KEY_LEN: usize = <aes::Aes128 as KeySizeUser>::KeySize::USIZE;
+const AES256_KEY_LEN: usize = <aes::Aes256 as KeySizeUser>::KeySize::USIZE;
+const AES_BLOCK_LEN: usize = <aes::Aes128 as BlockSizeUser>::BlockSize::USIZE;
+
+/// ChaCha20 (20 rounds, 10 double rounds) block core, and its key, nonce and
+/// keystream block lengths (RFC 8439 §2.3).
+type ChaCha20Core = ChaChaCore<U10>;
+const CHACHA20_KEY_LEN: usize = <ChaCha20Core as KeySizeUser>::KeySize::USIZE;
+const CHACHA20_NONCE_LEN: usize = <ChaCha20Core as IvSizeUser>::IvSize::USIZE;
+const CHACHA20_BLOCK_LEN: usize = <ChaCha20Core as BlockSizeUser>::BlockSize::USIZE;
+
+/// The length of an X25519 scalar, point and shared secret (RFC 7748 §5).
+const X25519_LEN: usize = 32;
+
 // ---------------------------------------------------------------------------
 // Live-handle counters: the leak tests read them through `live_handles()`.
 
-static LIVE: [AtomicI64; 3] = [AtomicI64::new(0), AtomicI64::new(0), AtomicI64::new(0)];
-
-/// Live `(Aead, Block, Hash)` handles, for leak tests.
-pub fn live_handles() -> [i64; 3] {
-    [0, 1, 2].map(|i| LIVE[i].load(Ordering::SeqCst))
+/// The kinds of handle, each indexing its counter in [`LIVE`] in
+/// [`live_handles`] order.
+#[derive(Clone, Copy)]
+enum HandleKind {
+    Aead,
+    Block,
+    Hash,
 }
 
-fn born<T>(kind: usize, value: T) -> *mut T {
-    LIVE[kind].fetch_add(1, Ordering::SeqCst);
+/// The number of [`HandleKind`]s.
+const HANDLE_KINDS: usize = HandleKind::Hash as usize + 1;
+
+static LIVE: [AtomicI64; HANDLE_KINDS] = [const { AtomicI64::new(0) }; HANDLE_KINDS];
+
+/// Live `(Aead, Block, Hash)` handles, for leak tests.
+pub fn live_handles() -> [i64; HANDLE_KINDS] {
+    [HandleKind::Aead, HandleKind::Block, HandleKind::Hash]
+        .map(|kind| LIVE[kind as usize].load(Ordering::SeqCst))
+}
+
+fn born<T>(kind: HandleKind, value: T) -> *mut T {
+    LIVE[kind as usize].fetch_add(1, Ordering::SeqCst);
     Box::into_raw(Box::new(value))
 }
 
 /// # Safety
 /// `p` is null or a live handle of kind `kind` made by [`born`].
-unsafe fn die<T>(kind: usize, p: *mut T) {
+unsafe fn die<T>(kind: HandleKind, p: *mut T) {
     if !p.is_null() {
-        LIVE[kind].fetch_sub(1, Ordering::SeqCst);
+        LIVE[kind as usize].fetch_sub(1, Ordering::SeqCst);
         // SAFETY: the sink import consumes the handle exactly once.
         drop(unsafe { Box::from_raw(p) });
     }
@@ -212,16 +254,16 @@ pub unsafe extern "C" fn vcr_zeroize(buf: *mut u8, buf_len: usize) {
 #[unsafe(no_mangle)]
 pub extern "C" fn vcr_hash_len(alg: u32) -> u64 {
     match alg {
-        hash::SHA256 => 32,
-        hash::SHA384 => 48,
-        hash::SHA512 => 64,
-        _ => 0,
+        hash::SHA256 => SHA256_LEN as u64,
+        hash::SHA384 => SHA384_LEN as u64,
+        hash::SHA512 => SHA512_LEN as u64,
+        _ => UNKNOWN_HASH_LEN,
     }
 }
 
 fn digest_len(alg: u32) -> Option<usize> {
     match vcr_hash_len(alg) {
-        0 => None,
+        UNKNOWN_HASH_LEN => None,
         n => Some(n as usize),
     }
 }
@@ -270,7 +312,7 @@ pub extern "C" fn vcr_hash_new(alg: u32) -> *mut Hash {
         hash::SHA512 => Hash::Sha512(Sha512::new()),
         _ => return std::ptr::null_mut(),
     };
-    born(2, h)
+    born(HandleKind::Hash, h)
 }
 
 /// A copy of a running hash (null if `h` is null).
@@ -278,7 +320,7 @@ pub extern "C" fn vcr_hash_new(alg: u32) -> *mut Hash {
 pub unsafe extern "C" fn vcr_hash_clone(h: *const Hash) -> *mut Hash {
     // SAFETY: a live handle or null.
     match unsafe { h.as_ref() } {
-        Some(h) => born(2, h.clone()),
+        Some(h) => born(HandleKind::Hash, h.clone()),
         None => std::ptr::null_mut(),
     }
 }
@@ -305,9 +347,9 @@ pub unsafe extern "C" fn vcr_hash_digest(h: *const Hash, out: *mut u8, out_len: 
     guard(|| {
         let Some(h) = h else { return FAILED };
         let want = match h {
-            Hash::Sha256(_) => 32,
-            Hash::Sha384(_) => 48,
-            Hash::Sha512(_) => 64,
+            Hash::Sha256(_) => SHA256_LEN,
+            Hash::Sha384(_) => SHA384_LEN,
+            Hash::Sha512(_) => SHA512_LEN,
         };
         if out.len() != want {
             return LENGTH;
@@ -325,7 +367,7 @@ pub unsafe extern "C" fn vcr_hash_digest(h: *const Hash, out: *mut u8, out_len: 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn vcr_hash_free(h: *mut Hash) {
     // SAFETY: the `.vsys` contract (sink).
-    unsafe { die(2, h) }
+    unsafe { die(HandleKind::Hash, h) }
 }
 
 /// `out = HMAC-H(key, data)`; `out` must be exactly the digest length.
@@ -494,14 +536,14 @@ impl Aead {
 pub unsafe extern "C" fn vcr_aead_new(alg: u32, key: *const u8, key_len: usize) -> *mut Aead {
     // SAFETY: the `.vsys` contract.
     let key = unsafe { slice(key, key_len) };
-    Aead::new(alg, key).map_or(std::ptr::null_mut(), |a| born(0, a))
+    Aead::new(alg, key).map_or(std::ptr::null_mut(), |a| born(HandleKind::Aead, a))
 }
 
 /// Releases an AEAD key.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn vcr_aead_free(a: *mut Aead) {
     // SAFETY: the `.vsys` contract (sink).
-    unsafe { die(0, a) }
+    unsafe { die(HandleKind::Aead, a) }
 }
 
 /// Seals in place over the record layout `buf = aad || plaintext || tag`:
@@ -611,8 +653,8 @@ impl Block {
     /// counted by [`live_handles`].
     pub fn new(key: &[u8]) -> Option<Self> {
         match key.len() {
-            16 => aes::Aes128::new_from_slice(key).ok().map(Block::Aes128),
-            32 => aes::Aes256::new_from_slice(key).ok().map(Block::Aes256),
+            AES128_KEY_LEN => aes::Aes128::new_from_slice(key).ok().map(Block::Aes128),
+            AES256_KEY_LEN => aes::Aes256::new_from_slice(key).ok().map(Block::Aes256),
             _ => None,
         }
     }
@@ -623,14 +665,14 @@ impl Block {
 pub unsafe extern "C" fn vcr_aes_new(key: *const u8, key_len: usize) -> *mut Block {
     // SAFETY: the `.vsys` contract.
     let key = unsafe { slice(key, key_len) };
-    Block::new(key).map_or(std::ptr::null_mut(), |b| born(1, b))
+    Block::new(key).map_or(std::ptr::null_mut(), |b| born(HandleKind::Block, b))
 }
 
 /// Releases an AES key.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn vcr_aes_free(b: *mut Block) {
     // SAFETY: the `.vsys` contract (sink).
-    unsafe { die(1, b) }
+    unsafe { die(HandleKind::Block, b) }
 }
 
 /// Encrypts one 16-byte block in place.
@@ -644,7 +686,7 @@ pub unsafe extern "C" fn vcr_aes_encrypt_block(
     let (b, block) = unsafe { (b.as_ref(), slice_mut(block, block_len)) };
     guard(|| {
         let Some(b) = b else { return FAILED };
-        if block.len() != 16 {
+        if block.len() != AES_BLOCK_LEN {
             return LENGTH;
         }
         let blk = aes::Block::from_mut_slice(block);
@@ -679,14 +721,17 @@ pub unsafe extern "C" fn vcr_chacha20_block(
         )
     };
     guard(|| {
-        let (Some(k), Some(n)) = (array::<32>(key), array::<12>(nonce)) else {
+        let (Some(k), Some(n)) = (
+            array::<CHACHA20_KEY_LEN>(key),
+            array::<CHACHA20_NONCE_LEN>(nonce),
+        ) else {
             return LENGTH;
         };
-        if out.len() != 64 {
+        if out.len() != CHACHA20_BLOCK_LEN {
             return LENGTH;
         }
         let mut k = k;
-        let mut core = ChaChaCore::<U10>::new((&k).into(), (&n).into());
+        let mut core = ChaCha20Core::new((&k).into(), (&n).into());
         core.set_block_pos(counter);
         let mut block = Default::default();
         core.write_keystream_block(&mut block);
@@ -720,10 +765,10 @@ pub unsafe extern "C" fn vcr_x25519(
         )
     };
     guard(|| {
-        let (Some(mut s), Some(p)) = (array::<32>(s), array::<32>(p)) else {
+        let (Some(mut s), Some(p)) = (array::<X25519_LEN>(s), array::<X25519_LEN>(p)) else {
             return LENGTH;
         };
-        if out.len() != 32 {
+        if out.len() != X25519_LEN {
             return LENGTH;
         }
         let sk = x25519_dalek::StaticSecret::from(s);
@@ -748,10 +793,10 @@ pub unsafe extern "C" fn vcr_x25519_base(
     // SAFETY: the `.vsys` contract.
     let (s, out) = unsafe { (slice(scalar, scalar_len), slice_mut(out, out_len)) };
     guard(|| {
-        let Some(mut s) = array::<32>(s) else {
+        let Some(mut s) = array::<X25519_LEN>(s) else {
             return LENGTH;
         };
-        if out.len() != 32 {
+        if out.len() != X25519_LEN {
             return LENGTH;
         }
         let sk = x25519_dalek::StaticSecret::from(s);
@@ -775,10 +820,10 @@ pub unsafe extern "C" fn vcr_ed25519_public(
     // SAFETY: the `.vsys` contract.
     let (seed, out) = unsafe { (slice(seed, seed_len), slice_mut(out, out_len)) };
     guard(|| {
-        let Some(mut s) = array::<32>(seed) else {
+        let Some(mut s) = array::<SECRET_KEY_LENGTH>(seed) else {
             return LENGTH;
         };
-        if out.len() != 32 {
+        if out.len() != PUBLIC_KEY_LENGTH {
             return LENGTH;
         }
         let k = ed25519_dalek::SigningKey::from_bytes(&s);
@@ -808,10 +853,10 @@ pub unsafe extern "C" fn vcr_ed25519_sign(
     };
     guard(|| {
         use ed25519_dalek::Signer;
-        let Some(mut s) = array::<32>(seed) else {
+        let Some(mut s) = array::<SECRET_KEY_LENGTH>(seed) else {
             return LENGTH;
         };
-        if out.len() != 64 {
+        if out.len() != SIGNATURE_LENGTH {
             return LENGTH;
         }
         let k = ed25519_dalek::SigningKey::from_bytes(&s);
@@ -842,7 +887,10 @@ pub unsafe extern "C" fn vcr_ed25519_verify(
         )
     };
     guard(|| {
-        let (Some(pk), Some(sig)) = (array::<32>(pk), array::<64>(sig)) else {
+        let (Some(pk), Some(sig)) = (
+            array::<PUBLIC_KEY_LENGTH>(pk),
+            array::<SIGNATURE_LENGTH>(sig),
+        ) else {
             return LENGTH;
         };
         let Ok(key) = ed25519_dalek::VerifyingKey::from_bytes(&pk) else {
@@ -864,7 +912,7 @@ pub unsafe extern "C" fn vcr_ed25519_check_public(public: *const u8, public_len:
     // SAFETY: the `.vsys` contract.
     let pk = unsafe { slice(public, public_len) };
     guard(|| {
-        let Some(pk) = array::<32>(pk) else {
+        let Some(pk) = array::<PUBLIC_KEY_LENGTH>(pk) else {
             return LENGTH;
         };
         match ed25519_dalek::VerifyingKey::from_bytes(&pk) {
@@ -934,7 +982,7 @@ pub unsafe extern "C" fn vcr_mlkem768_keygen(
         if !isa_available(isa) {
             return UNSUPPORTED;
         }
-        let Some(s) = array::<64>(seed) else {
+        let Some(s) = array::<KEY_GENERATION_SEED_SIZE>(seed) else {
             return LENGTH;
         };
         if ek.len() != MLKEM768_EK_LEN || dk.len() != MLKEM768_DK_LEN {
@@ -998,10 +1046,11 @@ pub unsafe extern "C" fn vcr_mlkem768_encaps(
         if !isa_available(isa) {
             return UNSUPPORTED;
         }
-        let (Some(ek), Some(mut r)) = (array::<MLKEM768_EK_LEN>(ek), array::<32>(m)) else {
+        let (Some(ek), Some(mut r)) = (array::<MLKEM768_EK_LEN>(ek), array::<ENCAPS_SEED_SIZE>(m))
+        else {
             return LENGTH;
         };
-        if ct.len() != MLKEM768_CT_LEN || ss.len() != 32 {
+        if ct.len() != MLKEM768_CT_LEN || ss.len() != SHARED_SECRET_SIZE {
             return LENGTH;
         }
         let pk = libcrux_ml_kem::mlkem768::MlKem768PublicKey::from(ek);
@@ -1037,7 +1086,7 @@ pub unsafe extern "C" fn vcr_mlkem768_decaps(
         else {
             return LENGTH;
         };
-        if ss.len() != 32 {
+        if ss.len() != SHARED_SECRET_SIZE {
             return LENGTH;
         }
         let mut sk = libcrux_ml_kem::mlkem768::MlKem768PrivateKey::from(d);

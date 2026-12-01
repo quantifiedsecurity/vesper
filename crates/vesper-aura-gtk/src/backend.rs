@@ -1,5 +1,5 @@
 use crate::{
-    EventBatch, GtkError, Payload, UiEvent,
+    EventBatch, GtkError, Payload, TEXT_CONTAINS_NUL, UiEvent,
     image::RgbaImage,
     style::{Layout, Style, grid_cell},
     validate_transaction, width_request,
@@ -46,6 +46,28 @@ pub const MAX_CSS_BYTES: usize = 64 * 1024;
 /// left out of [`NativeNode::css_classes`], which reports host classes only.
 pub const GTK_INTRINSIC_CLASSES: &[&str] =
     &["text-button", "image-button", "vertical", "horizontal"];
+
+/// GTK's `width-request` for "no request": the widget's natural width.
+const UNSET_WIDTH_REQUEST: i32 = -1;
+
+/// `GtkLabel:xalign` of virtual-list row labels: start (left) aligned.
+const START_XALIGN: f32 = 0.0;
+
+/// How long one [`GtkBackend::pump`] (or the final drain of
+/// [`GtkBackend::close`]) may spend dispatching ready GLib sources.
+const DRAIN_BUDGET: Duration = Duration::from_millis(250);
+
+/// Sleep between redraw requests while [`GtkBackend::settle`] waits for
+/// frames.
+const SETTLE_POLL_INTERVAL: Duration = Duration::from_millis(2);
+
+/// [`NativeLayout::Other`] of a container with no layout manager.
+const NO_LAYOUT_MANAGER: &str = "none";
+
+/// [`GtkError`] reasons used at more than one site.
+pub(crate) const TOO_MANY_VIRTUAL_ROWS: &str = "too many virtual rows";
+pub(crate) const LAYOUT_ON_NON_CONTAINER: &str = "layout on a non-container";
+const MOVE_CHILD_POSITION: &str = "move child position";
 
 /// Number of [`GtkBackend`]s dropped while still holding a mounted tree. A
 /// backend owns native widgets and must be released through
@@ -334,7 +356,7 @@ impl GtkBackend {
     pub fn pump(&self, thread: &UiThread) -> Result<(), GtkError> {
         self.check(thread)?;
         let context = glib::MainContext::default();
-        crate::mainloop::drain_bounded(&context, Instant::now() + Duration::from_millis(250));
+        crate::mainloop::drain_bounded(&context, Instant::now() + DRAIN_BUDGET);
         Ok(())
     }
 
@@ -456,7 +478,7 @@ impl GtkBackend {
         }
         self.release_window();
         let context = glib::MainContext::default();
-        crate::mainloop::drain_bounded(&context, Instant::now() + Duration::from_millis(250));
+        crate::mainloop::drain_bounded(&context, Instant::now() + DRAIN_BUDGET);
         let tracked = std::mem::take(&mut self.tracked);
         Ok(TeardownReport {
             created: self.created,
@@ -485,7 +507,7 @@ impl GtkBackend {
         let style = style.validate()?;
         let native = self.widgets.get(&widget).ok_or(GtkError::StaleWidget)?;
         if style.layout.is_some() && native.kind != Kind::Container {
-            return Err(GtkError::Unsupported("layout on a non-container"));
+            return Err(GtkError::Unsupported(LAYOUT_ON_NON_CONTAINER));
         }
         let w = native.widget.clone();
         let old = self.decor.get(&widget).cloned().unwrap_or_default();
@@ -546,7 +568,7 @@ impl GtkBackend {
             return Err(GtkError::Unsupported("stylesheet too large"));
         }
         if css.contains('\0') {
-            return Err(GtkError::Unsupported("text contains NUL"));
+            return Err(GtkError::Unsupported(TEXT_CONTAINS_NUL));
         }
         let display = gtk::prelude::WidgetExt::display(self.window());
         let provider = gtk::CssProvider::new();
@@ -607,7 +629,7 @@ impl GtkBackend {
     ) -> Result<(), GtkError> {
         self.check(thread)?;
         if rows > MAX_VIRTUAL_ROWS {
-            return Err(GtkError::Unsupported("too many virtual rows"));
+            return Err(GtkError::Unsupported(TOO_MANY_VIRTUAL_ROWS));
         }
         let native = self.widgets.get(&widget).ok_or(GtkError::StaleWidget)?;
         if native.kind != Kind::Container {
@@ -633,7 +655,7 @@ impl GtkBackend {
                 return;
             };
             let label = gtk::Label::new(None);
-            label.set_xalign(0.0);
+            label.set_xalign(START_XALIGN);
             item.set_child(Some(&label));
             setup_stats.borrow_mut().row_widgets += 1;
         });
@@ -678,10 +700,11 @@ impl GtkBackend {
         scrolled.set_hexpand(true);
         scrolled.set_child(Some(&list));
         container.append(&scrolled);
-        for object in [scrolled.upcast_ref::<glib::Object>(), list.upcast_ref()] {
+        let island_objects = [scrolled.upcast_ref::<glib::Object>(), list.upcast_ref()];
+        for object in island_objects {
             self.tracked.push(object.downgrade());
         }
-        self.created = self.created.saturating_add(2);
+        self.created = self.created.saturating_add(island_objects.len());
         self.islands.insert(
             widget,
             Island {
@@ -705,7 +728,7 @@ impl GtkBackend {
     ) -> Result<(), GtkError> {
         self.check(thread)?;
         if rows > MAX_VIRTUAL_ROWS {
-            return Err(GtkError::Unsupported("too many virtual rows"));
+            return Err(GtkError::Unsupported(TOO_MANY_VIRTUAL_ROWS));
         }
         let island = self.islands.get(&widget).ok_or(GtkError::StaleWidget)?;
         splice_rows(&island.model, rows);
@@ -806,7 +829,7 @@ impl GtkBackend {
             if Instant::now() >= deadline {
                 return Err(GtkError::Timeout("no frame drawn"));
             }
-            thread::sleep(Duration::from_millis(2));
+            thread::sleep(SETTLE_POLL_INTERVAL);
         }
     }
 
@@ -1011,7 +1034,7 @@ impl GtkBackend {
                 let container = self.container(parent)?;
                 let child = self.native(child)?.widget.clone();
                 if nth_child(&container, *from).as_ref() != Some(&child) {
-                    return Err(GtkError::Desynchronized("move child position"));
+                    return Err(GtkError::Desynchronized(MOVE_CHILD_POSITION));
                 }
                 let others: Vec<gtk::Widget> =
                     children(&container).filter(|w| *w != child).collect();
@@ -1021,7 +1044,7 @@ impl GtkBackend {
                         others
                             .get(i)
                             .cloned()
-                            .ok_or(GtkError::Desynchronized("move child position"))?,
+                            .ok_or(GtkError::Desynchronized(MOVE_CHILD_POSITION))?,
                     ),
                 };
                 container.reorder_child_after(&child, after.as_ref());
@@ -1053,7 +1076,7 @@ impl GtkBackend {
             (_, Property::Enabled) => w.set_sensitive(flag(value)?),
             (_, Property::Visible) => w.set_visible(flag(value)?),
             (_, Property::Width) => w.set_width_request(match value {
-                None => -1,
+                None => UNSET_WIDTH_REQUEST,
                 Some(Value::Int(width)) => width_request(*width)?,
                 Some(_) => return Err(GtkError::Desynchronized("width property type")),
             }),
@@ -1181,7 +1204,7 @@ impl GtkBackend {
             visible: flag(Property::Visible),
             width_request: match value(Property::Width) {
                 Some(Value::Int(w)) => i32::try_from(*w).unwrap_or(i32::MAX),
-                _ => -1,
+                _ => UNSET_WIDTH_REQUEST,
             },
             aura_controllers: usize::from(node.subscriptions.contains_key(&Event::Focused)),
             layout: (node.kind == Kind::Container).then(|| NativeLayout::of(layout)),
@@ -1319,7 +1342,7 @@ fn read_native(widget: &gtk::Widget) -> NativeNode {
             }
         }
         Some(m) => NativeLayout::Other(m.type_().name().to_string()),
-        None => NativeLayout::Other("none".into()),
+        None => NativeLayout::Other(NO_LAYOUT_MANAGER.into()),
     });
     let mut virtual_rows = None;
     let children = match widget.downcast_ref::<gtk::Box>() {

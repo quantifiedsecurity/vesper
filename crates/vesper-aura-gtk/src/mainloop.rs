@@ -37,6 +37,21 @@ use std::{
 use vesper_aura::UiThread;
 use vesper_pulse::scheduler::{Driver, Resume, Scheduler};
 
+/// Sleep between rounds of non-blocking GLib iteration while a caller waits
+/// for a condition.
+pub(crate) const PUMP_POLL_INTERVAL: Duration = Duration::from_millis(1);
+
+/// Each idle round of a polling backoff doubles the wait, up to its cap.
+const BACKOFF_FACTOR: u32 = 2;
+
+/// [`spawn_pulse_worker`]'s sleep before retrying a send to a full inbox.
+const FULL_INBOX_RETRY: Duration = Duration::from_micros(200);
+
+/// First and largest sleep of [`spawn_pulse_worker`]'s backoff while
+/// nothing is runnable.
+const WORKER_MIN_BACKOFF: Duration = Duration::from_micros(50);
+const WORKER_MAX_BACKOFF: Duration = Duration::from_millis(2);
+
 fn on_gtk_thread(_thread: &UiThread) -> Result<glib::MainContext, GtkError> {
     if !gtk4::is_initialized_main_thread() {
         return Err(GtkError::WrongThread);
@@ -279,7 +294,7 @@ where
                 stats.io_waits += 1;
                 task.stats.set(stats);
                 glib::timeout_future(wait).await;
-                wait = (wait * 2).min(config.max_wait);
+                wait = (wait * BACKOFF_FACTOR).min(config.max_wait);
             }
         }
     });
@@ -317,7 +332,7 @@ where
                 }
                 Err(DispatchError::Full(m)) => {
                     message = m;
-                    thread::sleep(Duration::from_micros(200));
+                    thread::sleep(FULL_INBOX_RETRY);
                 }
                 Err(DispatchError::Closed(_)) => {
                     let _ = scheduler.cancel_all();
@@ -325,17 +340,17 @@ where
                 }
             }
         };
-        let mut backoff = Duration::from_micros(50);
+        let mut backoff = WORKER_MIN_BACKOFF;
         while !scheduler.is_idle() {
             if !dispatcher.is_open() {
                 let _ = scheduler.cancel_all();
                 return Err(io::Error::from(io::ErrorKind::BrokenPipe));
             }
             if scheduler.tick(false)? {
-                backoff = Duration::from_micros(50);
+                backoff = WORKER_MIN_BACKOFF;
             } else {
                 thread::sleep(backoff);
-                backoff = (backoff * 2).min(Duration::from_millis(2));
+                backoff = (backoff * BACKOFF_FACTOR).min(WORKER_MAX_BACKOFF);
             }
             while let Some(value) = scheduler.take_completed() {
                 post(&mut scheduler, PulseOutput::Completed(value))?;
@@ -380,7 +395,7 @@ pub fn pump_until(
         if Instant::now() >= deadline {
             return Err(GtkError::Timeout("main-loop condition"));
         }
-        thread::sleep(Duration::from_millis(1));
+        thread::sleep(PUMP_POLL_INTERVAL);
     }
 }
 
