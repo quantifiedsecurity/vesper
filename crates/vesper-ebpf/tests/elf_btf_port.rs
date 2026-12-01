@@ -1385,3 +1385,66 @@ fn core_local_type_size_abba() {
         ratios[EPOCHS - 1]
     );
 }
+
+#[test]
+fn core_enumval_and_array_index_match_reference() {
+    use vesper_ebpf::core::{CoreKind, CoreSpec, LocalType, parse_array_index_reference};
+    for code in 0..=12u32 {
+        let kind = CoreKind::from_code(code).unwrap();
+        assert_eq!(kind.kind_flags(), kind.kind_flags_reference());
+    }
+    let arr = LocalType::Array {
+        elem: Box::new(LocalType::int("u32", 4, false)),
+        len: 10,
+    };
+    for s in ["0", "9", "+3", "10", "", "+", "-1", "abc", "4294967296"] {
+        let port_res = CoreSpec::field(CoreKind::FieldByteOffset, arr.clone(), &[s])
+            .map(|spec| spec.access[1]);
+        let ref_res = parse_array_index_reference(s, 10);
+        assert_eq!(port_res.is_ok(), ref_res.is_ok());
+        if let (Ok(a), Ok(b)) = (port_res, ref_res) {
+            assert_eq!(a, b);
+        }
+    }
+}
+
+#[test]
+#[ignore = "ABBA benchmark"]
+fn core_parse_array_index_abba() {
+    use vesper_ebpf::core::{CoreKind, CoreSpec, LocalType, parse_array_index_reference};
+    const ITERS: usize = 5000;
+    const EPOCHS: usize = 15;
+    let arr = LocalType::Array {
+        elem: Box::new(LocalType::int("u32", 4, false)),
+        len: 1000,
+    };
+    let time = |f: &dyn Fn()| {
+        let t = std::time::Instant::now();
+        for _ in 0..ITERS {
+            f();
+        }
+        t.elapsed().as_secs_f64()
+    };
+    let port = || {
+        let _ = std::hint::black_box(CoreSpec::field(
+            CoreKind::FieldByteOffset,
+            arr.clone(),
+            &["123"],
+        ));
+    };
+    let rust = || {
+        let _ = std::hint::black_box(parse_array_index_reference("123", 1000));
+    };
+    let mut ratios = Vec::new();
+    for _ in 0..EPOCHS {
+        let (a1, b1, b2, a2) = (time(&port), time(&rust), time(&rust), time(&port));
+        ratios.push((a1 + a2) / (b1 + b2));
+    }
+    ratios.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    println!(
+        "core::parse_array_index port/rust median {:.3}x [{:.3}, {:.3}]",
+        ratios[EPOCHS / 2],
+        ratios[0],
+        ratios[EPOCHS - 1]
+    );
+}

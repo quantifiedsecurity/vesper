@@ -310,6 +310,7 @@ impl CoreKind {
         const FLAG_TYPE: u64 = 2;
         const FLAG_NEEDS_LOCAL_ID: u64 = 4;
         const FLAG_EXISTS: u64 = 8;
+        const FLAG_ENUMVAL: u64 = 16;
         let mut f = 0;
         if matches!(
             self,
@@ -344,6 +345,9 @@ impl CoreKind {
         ) {
             f |= FLAG_EXISTS;
         }
+        if matches!(self, CoreKind::EnumvalExists | CoreKind::EnumvalValue) {
+            f |= FLAG_ENUMVAL;
+        }
         f
     }
 
@@ -369,7 +373,8 @@ impl CoreKind {
     }
 
     fn is_enumval(self) -> bool {
-        matches!(self, CoreKind::EnumvalExists | CoreKind::EnumvalValue)
+        const FLAG_ENUMVAL: u64 = 16;
+        (self.kind_flags() & FLAG_ENUMVAL) != 0
     }
 }
 
@@ -441,6 +446,34 @@ pub struct CoreRelo {
     pub spec: CoreSpec,
 }
 
+fn parse_array_index(p: &str, len: u32) -> Result<u32, CoreError> {
+    #[cfg(vesper_port)]
+    {
+        const ARR_BAD_INDEX: u64 = u64::MAX;
+        const ARR_OUT_OF_RANGE: u64 = u64::MAX - 1;
+        match crate::port_binding::core_parse_array_index(p.as_bytes(), u64::from(len)) {
+            ARR_BAD_INDEX => Err(CoreError::BadAccess(format!("array index {p}"))),
+            ARR_OUT_OF_RANGE => Err(CoreError::BadAccess(format!("index {p} >= {len}"))),
+            i => Ok(i as u32),
+        }
+    }
+    #[cfg(not(vesper_port))]
+    {
+        parse_array_index_reference(p, len)
+    }
+}
+
+#[doc(hidden)]
+pub fn parse_array_index_reference(p: &str, len: u32) -> Result<u32, CoreError> {
+    let i: u32 = p
+        .parse()
+        .map_err(|_| CoreError::BadAccess(format!("array index {p}")))?;
+    if i >= len {
+        return Err(CoreError::BadAccess(format!("index {i} >= {len}")));
+    }
+    Ok(i)
+}
+
 impl CoreSpec {
     /// A field relocation for `root.path[0].path[1]...` (member names;
     /// a decimal component indexes an array).
@@ -463,12 +496,7 @@ impl CoreSpec {
                     cur = &members[i].ty;
                 }
                 LocalType::Array { elem, len } => {
-                    let i: u32 = p
-                        .parse()
-                        .map_err(|_| CoreError::BadAccess(format!("array index {p}")))?;
-                    if i >= *len {
-                        return Err(CoreError::BadAccess(format!("index {i} >= {len}")));
-                    }
+                    let i = parse_array_index(p, *len)?;
                     access.push(i);
                     cur = elem;
                 }
