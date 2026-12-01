@@ -376,8 +376,16 @@ fn is_dw(s: Size) -> bool {
     }
 }
 
+const NIBBLE_SHIFT: u32 = 4;
+const BYTE_BITS_U32: u32 = 8;
+const HALF_WORD_SHIFT: u32 = 16;
+const WORD_HALF_SHIFT: u32 = 32;
+const INSN_BYTES_SHIFT: u32 = 3;
+const INSN_BYTES: u64 = 8;
+const INSN_BYTES_MASK: u64 = 7;
+
 fn jmp_from_code(op: u8) -> Option[JmpOp] {
-    match op >> 4 {
+    match wrapping_shr_u8(op, NIBBLE_SHIFT) {
         1 => Option::Some(JmpOp::Eq),
         2 => Option::Some(JmpOp::Gt),
         3 => Option::Some(JmpOp::Ge),
@@ -474,7 +482,7 @@ fn atomic_imm(op: AtomicOp) -> i32 {
 // sign-extending forms), or None.
 fn alu_op(opc: u8, off: i16, wide: bool) -> Option[AluOp] {
     if off == 0 {
-        return match opc >> 4 {
+        return match wrapping_shr_u8(opc, NIBBLE_SHIFT) {
             0 => Option::Some(AluOp::Add),
             1 => Option::Some(AluOp::Sub),
             2 => Option::Some(AluOp::Mul),
@@ -641,7 +649,7 @@ fn decode_ld(pc: usize, r: RawInsn, has_hi: bool, hi: RawInsn) -> Insn eff [Fail
         let imm = if r.src == 0 {
             let lo = widen_u64(wrapping_u32(r.imm));
             let up = widen_u64(wrapping_u32(hi.imm));
-            Imm64::Value(lo | (up << 32))
+            Imm64::Value(lo | wrapping_shl_u64(up, WORD_HALF_SHIFT))
         } else if r.src == PseudoLd::Fd {
             if hi.imm != 0 {
                 broken(pc);
@@ -860,7 +868,8 @@ pub fn encode(i: Insn) -> Encoded {
         Insn::Exit => one(raw(BpfClass::Jmp | BpfJmp::Exit, 0, 0, 0, 0)),
         Insn::LdImm64 { dst, imm } => {
             let (src, lo, up): (u8, i32, i32) = match imm {
-                Imm64::Value(v) => (0, wrapping_i32(v), wrapping_i32(v >> 32)),
+                Imm64::Value(v) =>
+                    (0, wrapping_i32(v), wrapping_i32(wrapping_shr_u64(v, WORD_HALF_SHIFT))),
                 Imm64::MapFd(fd) => (PseudoLd::Fd, fd, 0),
                 Imm64::Pseudo { src, imm_lo, imm_hi } => (src, imm_lo, imm_hi),
             };
@@ -900,19 +909,21 @@ pub fn encode(i: Insn) -> Encoded {
 
 // Little-endian wire bytes of every slot (insn::slots_to_bytes).
 pub fn slots_to_bytes(in slots: Slice[RawInsn]) -> ChunkSeq[u8] {
-    let mut r#out: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](slots.len() << 3);
+    let total = wrapping_shl_u64(slots.len(), INSN_BYTES_SHIFT);
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](total);
+    r#out.resize(total, 0);
     for i in 0..slots.len() {
         let r = slot_at(in slots, narrow_usize(i));
-        let off = wrapping_u16(r.off);
-        let imm = wrapping_u32(r.imm);
-        r#out.push(r.code);
-        r#out.push((r.dst & REG_NIBBLE) | ((r.src & REG_NIBBLE) << 4));
-        r#out.push(wrapping_u8(off));
-        r#out.push(wrapping_u8(off >> 8));
-        r#out.push(wrapping_u8(imm));
-        r#out.push(wrapping_u8(imm >> 8));
-        r#out.push(wrapping_u8(imm >> 16));
-        r#out.push(wrapping_u8(imm >> 24));
+        let regs = widen_u64(
+            (r.dst & REG_NIBBLE) | wrapping_shl_u8(r.src & REG_NIBBLE, NIBBLE_SHIFT)
+        );
+        let off = widen_u64(wrapping_u16(r.off));
+        let imm = widen_u64(wrapping_u32(r.imm));
+        let word = widen_u64(r.code)
+            | wrapping_shl_u64(regs, BYTE_BITS_U32)
+            | wrapping_shl_u64(off, HALF_WORD_SHIFT)
+            | wrapping_shl_u64(imm, WORD_HALF_SHIFT);
+        let _ok = r#out.try_write_u64_le(wrapping_shl_u64(i, INSN_BYTES_SHIFT), word);
     }
     r#out
 }
@@ -921,10 +932,13 @@ pub fn slots_to_bytes(in slots: Slice[RawInsn]) -> ChunkSeq[u8] {
 // (insn::slots_from_bytes).
 pub fn slots_from_bytes(in bytes: Slice[u8]) -> ChunkSeq[RawInsn] eff [Fail[DecodeError]] {
     let n = bytes.len();
-    if n & 7 != 0 {
+    if (n & INSN_BYTES_MASK) != 0 {
         Fail::raise(DecodeError::TruncatedProgram { len: narrow_usize(n) });
     }
-    let mut r#out: ChunkSeq[RawInsn] = ChunkSeq::with_capacity[RawInsn](n >> 3);
+    let mut r#out: ChunkSeq[RawInsn] = ChunkSeq::with_capacity[RawInsn](wrapping_shr_u64(
+        n,
+        INSN_BYTES_SHIFT
+    ));
     let mut at: u64 = 0;
     loop {
         if !(at < n) {
@@ -935,11 +949,11 @@ pub fn slots_from_bytes(in bytes: Slice[u8]) -> ChunkSeq[RawInsn] eff [Fail[Deco
             Option::None => 0,
         };
         let code = wrapping_u8(w);
-        let b1 = wrapping_u8(w >> 8);
-        let off = wrapping_i16(wrapping_u16(w >> 16));
-        let imm = wrapping_i32(wrapping_u32(w >> 32));
-        r#out.push(raw(code, b1 & REG_NIBBLE, b1 >> 4, off, imm));
-        at = wrapping_add(at, 8);
+        let b1 = wrapping_u8(wrapping_shr_u64(w, BYTE_BITS_U32));
+        let off = wrapping_i16(wrapping_u16(wrapping_shr_u64(w, HALF_WORD_SHIFT)));
+        let imm = wrapping_i32(wrapping_u32(wrapping_shr_u64(w, WORD_HALF_SHIFT)));
+        r#out.push(raw(code, b1 & REG_NIBBLE, wrapping_shr_u8(b1, NIBBLE_SHIFT), off, imm));
+        at = wrapping_add(at, INSN_BYTES);
     }
     r#out
 }
