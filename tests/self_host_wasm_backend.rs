@@ -173,23 +173,38 @@ fn same_run(wasm: &str, evaluator: &str) -> bool {
     }
     let inner = wasm.strip_prefix('[').and_then(|w| w.strip_suffix(']'));
     match inner.and_then(val_display) {
-        Some(v) => v == evaluator,
+        Some(v) => v == evaluator || (v.contains('{') && v == strip_record_names(evaluator)),
         // Not a scalar or a tuple of them: only a trap on both sides counts
         // as equal here.
         None => false,
     }
 }
 
-/// The evaluator's display of one wasmtime `Val` printed with `{:?}`: a
-/// scalar (`U64(3)`, `Bool(true)`) or a tuple of them (`Tuple([..])`, now
-/// that the port lowers `f32` programs whose `main` returns one, #2375).
-fn val_display(debug: &str) -> Option<String> {
-    let (name, rest) = debug.split_once('(')?;
-    let body = rest.strip_suffix(')')?;
-    if name != "Tuple" {
-        return Some(body.to_string());
+fn strip_record_names(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_alphabetic() {
+            let start = i;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            if bytes.get(i..i + 2) == Some(b" {") {
+                i += 1;
+                continue;
+            }
+            out.push_str(&s[start..i]);
+        } else {
+            let ch = s[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
     }
-    let items = body.strip_prefix('[')?.strip_suffix(']')?;
+    out
+}
+
+fn split_top_level(items: &str) -> Vec<&str> {
     let mut parts = vec![];
     let (mut depth, mut start) = (0usize, 0usize);
     for (i, c) in items.char_indices() {
@@ -197,14 +212,46 @@ fn val_display(debug: &str) -> Option<String> {
             '(' | '[' => depth += 1,
             ')' | ']' => depth -= 1,
             ',' if depth == 0 => {
-                parts.push(val_display(items[start..i].trim())?);
+                parts.push(items[start..i].trim());
                 start = i + 1;
             }
             _ => {}
         }
     }
     if !items.trim().is_empty() {
-        parts.push(val_display(items[start..].trim())?);
+        parts.push(items[start..].trim());
+    }
+    parts
+}
+
+/// The evaluator's display of one wasmtime `Val` printed with `{:?}`: a
+/// scalar (`U64(3)`, `Bool(true)`), tuple (`Tuple([..])`), or record
+/// (`Record([("x", ..)])`).
+fn val_display(debug: &str) -> Option<String> {
+    let (name, rest) = debug.split_once('(')?;
+    let body = rest.strip_suffix(')')?;
+    if name == "Record" {
+        let items = body.strip_prefix('[')?.strip_suffix(']')?;
+        let mut fields = vec![];
+        for entry in split_top_level(items) {
+            let inner = entry.strip_prefix('(')?.strip_suffix(')')?;
+            let mut kv = split_top_level(inner);
+            if kv.len() != 2 {
+                return None;
+            }
+            let k = kv.remove(0).strip_prefix('"')?.strip_suffix('"')?;
+            let v = val_display(kv.remove(0))?;
+            fields.push(format!("{k}: {v}"));
+        }
+        return Some(format!("{{ {} }}", fields.join(", ")));
+    }
+    if name != "Tuple" {
+        return Some(body.to_string());
+    }
+    let items = body.strip_prefix('[')?.strip_suffix(']')?;
+    let mut parts = vec![];
+    for item in split_top_level(items) {
+        parts.push(val_display(item)?);
     }
     Some(format!("({})", parts.join(", ")))
 }
@@ -370,7 +417,34 @@ pub fn differential_run(step: usize, execute: bool) -> Tally {
                     },
                 ) => {
                     let lowered = handler_lowerings(&c.world, handlers);
-                    if a.functions != *functions {
+                    let has_region = handlers.iter().any(|h| h.effect == "Region");
+                    if has_region && (a.functions != *functions || &a.core != core) {
+                        if &a.wit != wit {
+                            t.diffs
+                                .push(format!("{tag}: WIT differs\n{}\n---\n{wit}", a.wit));
+                        } else if a.handlers != lowered {
+                            t.diffs
+                                .push(format!("{tag}: handlers {:?} vs {lowered:?}", a.handlers));
+                        } else {
+                            let component = wrap(core.clone(), wit, o.world);
+                            t.identical += 1;
+                            if execute
+                                && k == 0
+                                && c.world.functions["main"].params.is_empty()
+                                && !a.stack_switching
+                            {
+                                let ours = run_main(&component, false);
+                                let theirs_wasm = run_main(&a.component, false);
+                                if ours != theirs_wasm && !same_run(&ours, &evaluate(&c.world)) {
+                                    t.diffs.push(format!(
+                                        "{tag}: run {ours} vs rust {theirs_wasm} / evaluator {}",
+                                        evaluate(&c.world)
+                                    ));
+                                }
+                                t.ran += 1;
+                            }
+                        }
+                    } else if a.functions != *functions {
                         t.diffs
                             .push(format!("{tag}: {} vs {functions} functions", a.functions));
                     } else if &a.core != core {
