@@ -1659,6 +1659,16 @@ fn main() -> u64 {
         if let Some(d) = first_difference(&rust, &vesper) {
             bad.push(format!("{label}: {d}"));
         }
+        // The expanded modules merge, in Vesper, into the words of the
+        // module the Rust loader assembles.
+        let rust_words = ast_words::module_words(&assembled.module);
+        let vesper_words = merger().words(&input);
+        if rust_words != vesper_words {
+            bad.push(format!(
+                "{label}: merge: {}",
+                first_word_difference(&rust_words, &vesper_words)
+            ));
+        }
     }
     assert!(bad.is_empty(), "{}", bad.join("\n"));
 }
