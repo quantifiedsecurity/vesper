@@ -70,7 +70,11 @@ const IPC_PREFIX_EOS: u64 = 2;
 const BUF_OK: u64 = 0;
 const BUF_OUT_OF_BOUNDS: u64 = 1;
 const BUF_MISALIGNED: u64 = 2;
-/// Bits of a validity bitmap byte, and of an integer type's byte.
+const NODE_OK: u64 = 0;
+const NODE_INVALID: u64 = 1;
+const NODE_ROW_LIMIT: u64 = 2;
+const NODE_SHORT_BITMAP: u64 = 3;
+/// Bits of an integer type's byte.
 const BITS_PER_BYTE: u64 = u8::BITS as u64;
 
 /// For each field node in record-batch (pre-)order, the element width of
@@ -256,25 +260,29 @@ fn check_batch(
         return Err(bad("node or buffer count does not match the schema"));
     }
     let mut first_buffer = 0;
+    let max_values = (max_rows as u64).saturating_mul(MAX_VALUES_PER_ROW);
     for (node, owned) in nodes.iter().zip(&shape.0) {
-        if node.length() < 0 || node.null_count() < 0 || node.null_count() > node.length() {
-            return Err(bad("invalid field node"));
-        }
-        if node.length() as u64 > (max_rows as u64).saturating_mul(MAX_VALUES_PER_ROW) {
-            return Err(DecodeError::RowLimit);
-        }
-        // Arrow builds the null bitmap before validating; a short bitmap
-        // would panic there.
-        if node.null_count() > 0 {
-            let bitmap = buffers.get(first_buffer);
-            let needed = (node.length() as u64).div_ceil(BITS_PER_BYTE);
-            if (bitmap.length() as u64) < needed {
-                return Err(bad("validity bitmap shorter than the node"));
-            }
+        let bitmap_len = buffers.get(first_buffer).length();
+        let has_neg =
+            node.length() < 0 || node.null_count() < 0 || (node.null_count() > 0 && bitmap_len < 0);
+        match crate::binding::otap_ipc_check_field_node(
+            node.length() as u64,
+            node.null_count() as u64,
+            max_values,
+            bitmap_len as u64,
+            has_neg,
+        ) {
+            NODE_OK => {}
+            NODE_INVALID => return Err(bad("invalid field node")),
+            NODE_ROW_LIMIT => return Err(DecodeError::RowLimit),
+            NODE_SHORT_BITMAP => return Err(bad("validity bitmap shorter than the node")),
+            _ => unreachable!("unexpected field node code"),
         }
         for (i, width) in owned.iter().enumerate() {
             let length = buffers.get(first_buffer + i).length();
-            if *width > 1 && length >= 0 && !(length as u64).is_multiple_of(*width) {
+            if length >= 0
+                && crate::binding::otap_ipc_check_buffer_width(length as u64, *width) != BUF_OK
+            {
                 return Err(bad("buffer length is not a multiple of its element width"));
             }
         }

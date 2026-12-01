@@ -27,6 +27,8 @@ unsafe extern "C" {
     fn vesper_beacon_arrow_otap_histogram_used_bins(counts: *mut u64) -> i64;
     fn vesper_beacon_arrow_otap_id_codec(encoding: *mut u64, default_codec: i64) -> i64;
     fn vesper_beacon_arrow_otap_ipc_check_buffer_desc(offset: i64, length: i64, body_len: i64) -> i64;
+    fn vesper_beacon_arrow_otap_ipc_check_buffer_width(length: i64, width: i64) -> i64;
+    fn vesper_beacon_arrow_otap_ipc_check_field_node(node_len: i64, null_count: i64, max_values: i64, bitmap_len: i64, has_neg: i64) -> i64;
     fn vesper_beacon_arrow_otap_ipc_message_prefix(bytes: *mut u64, meta_len: *mut u64) -> i64;
     fn vesper_beacon_arrow_otap_parse_tracestate(raw: *mut u64, out: *mut u64, out_len: *mut u64) -> i64;
     fn vesper_beacon_arrow_otap_quasi_decode(values: *mut u64, same: *mut u64, max_id: i64, out: *mut u64) -> i64;
@@ -199,6 +201,24 @@ pub fn otap_ipc_check_buffer_desc(offset: u64, length: u64, body_len: u64) -> u6
     // pointer is a live, writable buffer of the size the ABI requires, and
     // every handle passed is owned or borrowed as its mode requires.
     let raw = unsafe { vesper_beacon_arrow_otap_ipc_check_buffer_desc(offset as i64, length as i64, body_len as i64) };
+    raw as u64
+}
+
+/// Calls `otap_ipc_check_buffer_width` of the Vesper library `beacon_arrow` (`vesper_beacon_arrow_otap_ipc_check_buffer_width`).
+pub fn otap_ipc_check_buffer_width(length: u64, width: u64) -> u64 {
+    // SAFETY: `vesper_beacon_arrow_otap_ipc_check_buffer_width` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_beacon_arrow_otap_ipc_check_buffer_width(length as i64, width as i64) };
+    raw as u64
+}
+
+/// Calls `otap_ipc_check_field_node` of the Vesper library `beacon_arrow` (`vesper_beacon_arrow_otap_ipc_check_field_node`).
+pub fn otap_ipc_check_field_node(node_len: u64, null_count: u64, max_values: u64, bitmap_len: u64, has_neg: bool) -> u64 {
+    // SAFETY: `vesper_beacon_arrow_otap_ipc_check_field_node` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_beacon_arrow_otap_ipc_check_field_node(node_len as i64, null_count as i64, max_values as i64, bitmap_len as i64, has_neg as i64) };
     raw as u64
 }
 
