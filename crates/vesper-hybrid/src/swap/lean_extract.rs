@@ -70,7 +70,7 @@ pub(super) fn register(_r: &mut Registry) {
 }
 
 pub(crate) fn driver_lean_lower_input(world: &vesper::check::World) -> Option<Vec<u8>> {
-    if env_off("VESPER_HYBRID_DRIVER_LEAN") {
+    if cfg!(feature = "divergent-lean-extract") || env_off("VESPER_HYBRID_DRIVER_LEAN") {
         return None;
     }
     let mut enc = check_words::Enc::default();
@@ -87,6 +87,7 @@ pub(crate) fn driver_lean_lower_input(world: &vesper::check::World) -> Option<Ve
     if enc.unfit {
         return None;
     }
+    LEAN_EXTRACT_CALLS.fetch_add(1, Relaxed);
     Some(enc.finish(&world_section, &section))
 }
 
