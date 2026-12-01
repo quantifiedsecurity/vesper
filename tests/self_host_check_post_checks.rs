@@ -284,6 +284,8 @@ const VECTOR_SOURCES: &[&str] = &[
     "fn f(a: Vec[u32, 8]) -> u32 eff [Isa[Avx2]] { let g = |v: Vec[u32, 8]| Vec::reduce_add(v); g(a) }",
     "fn wide(a: Vec[u32, 8]) -> u32 eff [Isa[Avx2]] { Vec::reduce_add(a) }\nfn f(a: Vec[u32, 8]) -> u32 eff [Isa[Baseline128]] { wide(a) }",
     "struct P { v: Vec[u32, 4] }\nimpl P { fn sum(self) -> u32 eff [Isa[Avx2]] { Vec::reduce_add(self.v) } }\nfn f(p: P) -> u32 { p.sum() }",
+    "fn wide(a: Vec[u32, 8]) -> u32 eff [Isa[Avx512]] { Vec::reduce_add(a) }\nfn f(a: Vec[u32, 8], g: fn(Vec[u32, 8]) -> u32 eff [Isa[Avx2]]) -> u32 { g(a) }",
+    "copy struct P[T] { v: T }\nfn f(a: P[Vec[u32, 4]], b: P[Vec[u32, 4]]) -> bool { a == b }",
     "fn f(a: (Vec[u32, 4], u64), b: (Vec[u32, 4], u64)) -> bool { a != b }",
     "fn f(a: Vec[f32, 4]) -> Vec[f64, 4] eff [Isa[Baseline128]] { Vec::widen_f64(a) }",
     "fn f(a: Vec[u32, 16]) -> u32 eff [Isa[Avx2]] { Vec::extract(a, 3) }",
@@ -294,18 +296,12 @@ const VECTOR_SOURCES: &[&str] = &[
     "fn f(a: Mask[u32, 8]) -> bool { Mask::any(a) }",
 ];
 
-/// Vector sources the front end still declines for its ownership rules (not
-/// for a type): the post-checks are not reached.
-const OWNERSHIP_DECLINED_VECTOR_SOURCES: &[(&str, &str)] = &[
-    (
-        "ownership-call",
-        "fn wide(a: Vec[u32, 8]) -> u32 eff [Isa[Avx512]] { Vec::reduce_add(a) }\nfn f(a: Vec[u32, 8], g: fn(Vec[u32, 8]) -> u32 eff [Isa[Avx2]]) -> u32 { g(a) }",
-    ),
-    (
-        "ownership-move",
-        "struct P[T] { v: T }\nfn f(a: P[Vec[u32, 4]], b: P[Vec[u32, 4]]) -> bool { a == b }",
-    ),
-];
+/// A vector source Rust rejects with E0305 (a non-`copy` aggregate moved
+/// through an `in` parameter): the ownership rule the front end declines on.
+const OWNERSHIP_DECLINED_VECTOR_SOURCES: &[(&str, &str)] = &[(
+    "ownership-move",
+    "struct P[T] { v: T }\nfn f(a: P[Vec[u32, 4]], b: P[Vec[u32, 4]]) -> bool { a == b }",
+)];
 
 #[test]
 fn vector_sources_match_rust() {
