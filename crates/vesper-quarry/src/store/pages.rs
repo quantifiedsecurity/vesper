@@ -754,8 +754,10 @@ const LEAF_CAPACITY_AT: usize = HDR_FLAGS;
 /// Leaves are the tree's level 0.
 pub(crate) const LEAF_LEVEL: u8 = 0;
 /// A directory entry: one u16 physical slot.
+#[cfg(test)]
 const DIR_ENTRY_BYTES: usize = size_of::<u16>();
 /// A tombstone flag: one byte per slot.
+#[cfg(test)]
 const TOMB_BYTES: usize = 1;
 /// A variable-width cell: u16 heap offset and u16 length.
 const VAR_CELL_BYTES: usize = 2 * size_of::<u16>();
@@ -839,15 +841,19 @@ pub(crate) fn var_bytes(e: &Entry) -> usize {
 }
 /// Bytes one entry adds to a page with a tight capacity (for split choice).
 pub(crate) fn entry_bytes(types: &[ScalarType], e: &Entry) -> usize {
-    let fixed: usize = types
-        .iter()
-        .map(|&t| match store_of(t) {
-            Store::Fixed(w) => w,
-            Store::Var => VAR_CELL_BYTES,
-        })
-        .sum();
-    // dir + key + tomb + one bit per bitmap rounded up to a byte each.
-    DIR_ENTRY_BYTES + KEY_BYTES + TOMB_BYTES + fixed + 1 + types.len() + var_bytes(e)
+    let mut tags_stack = [0u8; LEAF_MAX_COLS];
+    let n = types.len();
+    let mut tags_heap = Vec::new();
+    let tags = if n <= LEAF_MAX_COLS {
+        &mut tags_stack[..n]
+    } else {
+        tags_heap.resize(n, 0);
+        tags_heap.as_mut_slice()
+    };
+    for (slot, &t) in tags.iter_mut().zip(types.iter()) {
+        *slot = type_tag(t);
+    }
+    crate::port::binding::leaf_entry_bytes(tags, var_bytes(e) as u64) as usize
 }
 
 pub(crate) fn leaf_types(b: &[u8]) -> StoreResult<Vec<ScalarType>> {
@@ -3528,6 +3534,114 @@ mod internal_differential {
         ratios.sort_by(f64::total_cmp);
         println!(
             "ABBA leaf_layout: median {:.3}x [{:.3}, {:.3}]",
+            ratios[ratios.len() / 2],
+            ratios[0],
+            ratios[ratios.len() - 1]
+        );
+    }
+
+    fn entry_bytes_reference(types: &[ScalarType], e: &Entry) -> usize {
+        let fixed: usize = types
+            .iter()
+            .map(|&t| match store_of(t) {
+                Store::Fixed(w) => w,
+                Store::Var => VAR_CELL_BYTES,
+            })
+            .sum();
+        DIR_ENTRY_BYTES + KEY_BYTES + TOMB_BYTES + fixed + 1 + types.len() + var_bytes(e)
+    }
+
+    #[test]
+    fn vesper_entry_bytes_matches_reference() {
+        let types = [
+            ScalarType::U64,
+            ScalarType::I64,
+            ScalarType::F64,
+            ScalarType::Bool,
+            ScalarType::Text,
+            ScalarType::Bytes,
+        ];
+        let e = Entry {
+            key: Key::version(1, 2),
+            tomb: false,
+            values: vec![
+                Value::U64(10),
+                Value::I64(-5),
+                Value::F64(1.5),
+                Value::Bool(true),
+                Value::Text("hello".into()),
+                Value::Bytes(vec![1, 2, 3]),
+            ],
+        };
+        assert_eq!(entry_bytes(&types, &e), entry_bytes_reference(&types, &e));
+        let empty = Entry {
+            key: Key::version(2, 3),
+            tomb: true,
+            values: Vec::new(),
+        };
+        assert_eq!(
+            entry_bytes(&[ScalarType::U64], &empty),
+            entry_bytes_reference(&[ScalarType::U64], &empty)
+        );
+    }
+
+    #[test]
+    #[ignore = "ABBA benchmark"]
+    fn abba_entry_bytes() {
+        use std::hint::black_box;
+        use std::time::Instant;
+        const ITERS: usize = 5000;
+        const EPOCHS: usize = 15;
+        const WARMUP: usize = 3;
+        let types = [
+            ScalarType::U64,
+            ScalarType::I64,
+            ScalarType::Bool,
+            ScalarType::Text,
+        ];
+        let e = Entry {
+            key: Key::version(1, 2),
+            tomb: false,
+            values: vec![
+                Value::U64(10),
+                Value::I64(-5),
+                Value::Bool(true),
+                Value::Text("hello".into()),
+            ],
+        };
+        let mut ratios = Vec::with_capacity(EPOCHS);
+        for epoch in 0..(WARMUP + EPOCHS) {
+            let t0 = Instant::now();
+            for _ in 0..ITERS {
+                black_box(entry_bytes_reference(black_box(&types), black_box(&e)));
+            }
+            let r1 = t0.elapsed().as_nanos();
+
+            let t1 = Instant::now();
+            for _ in 0..ITERS {
+                black_box(entry_bytes(black_box(&types), black_box(&e)));
+            }
+            let p1 = t1.elapsed().as_nanos();
+
+            let t2 = Instant::now();
+            for _ in 0..ITERS {
+                black_box(entry_bytes(black_box(&types), black_box(&e)));
+            }
+            let p2 = t2.elapsed().as_nanos();
+
+            let t3 = Instant::now();
+            for _ in 0..ITERS {
+                black_box(entry_bytes_reference(black_box(&types), black_box(&e)));
+            }
+            let r2 = t3.elapsed().as_nanos();
+
+            if epoch >= WARMUP {
+                ratios.push((p1 + p2) as f64 / (r1 + r2) as f64);
+            }
+        }
+        ratios.sort_by(f64::total_cmp);
+        println!(
+            "ABBA entry_bytes: median {:.3}x [{:.3}, {:.3}]",
             ratios[ratios.len() / 2],
             ratios[0],
             ratios[ratios.len() - 1]

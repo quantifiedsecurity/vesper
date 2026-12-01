@@ -780,6 +780,7 @@ unsafe extern "C" {
     fn vesper_quarry_leaf_build(b: *mut u64, id: i64, type_tags: *mut u64, n: i64, max_entries: i64, var_bytes: i64, flat: *mut u64, pool: *mut u64, cols: *mut u64) -> i64;
     fn vesper_quarry_leaf_check(b: *mut u64, seen: *mut u64, mask: *mut u64, cols: *mut u64) -> i64;
     fn vesper_quarry_leaf_compact(b: *mut u64, dir: i64, end_off: i64, var_cols: *mut u64, scratch: *mut u64) -> i64;
+    fn vesper_quarry_leaf_entry_bytes(type_tags: *mut u64, var_len: i64) -> i64;
     fn vesper_quarry_leaf_garbage(b: *mut u64, dir: i64, var_cols: *mut u64) -> i64;
     fn vesper_quarry_leaf_insert(b: *mut u64, c: i64, dir: i64, used: i64, keys: i64, tomb: i64, end_off: i64, cols: *mut u64, var_cols: *mut u64, scratch: *mut u64, pos: i64, need: i64, flat: *mut u64, pool: *mut u64) -> i64;
     fn vesper_quarry_leaf_layout(type_tags: *mut u64, c: i64, dst: *mut u64) -> i64;
@@ -1012,6 +1013,15 @@ pub fn leaf_compact(b: &mut [u8], dir: u64, end_off: u64, var_cols: &[u64], scra
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_slice_mut(b, |view_b| vesper_port_abi::with_slice(var_cols, |view_var_cols| vesper_port_abi::with_slice_mut(scratch, |view_scratch| unsafe { vesper_quarry_leaf_compact(view_b, dir as i64, end_off as i64, view_var_cols, view_scratch) })));
     { let _ = raw; }
+}
+
+/// Calls `leaf_entry_bytes` of the Vesper library `quarry` (`vesper_quarry_leaf_entry_bytes`).
+pub fn leaf_entry_bytes(type_tags: &[u8], var_len: u64) -> u64 {
+    // SAFETY: `vesper_quarry_leaf_entry_bytes` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(type_tags, |view_type_tags| unsafe { vesper_quarry_leaf_entry_bytes(view_type_tags, var_len as i64) });
+    raw as u64
 }
 
 /// Calls `leaf_garbage` of the Vesper library `quarry` (`vesper_quarry_leaf_garbage`).
