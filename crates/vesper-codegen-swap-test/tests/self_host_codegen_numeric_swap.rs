@@ -12,6 +12,9 @@
 //! Each program is compiled by the native backend with no hook and with
 //! the Vesper hook, with the optimizer on and off; every function's CLIF
 //! text, the object bytes and the JIT result must be equal.
+#[path = "../../../tests/common/check_harness.rs"]
+mod check_harness;
+
 use std::sync::OnceLock;
 use std::sync::atomic::Ordering;
 use vesper::codegen_swap::{self, CodegenHooks, INSTRUCTION, Lent};
@@ -946,4 +949,57 @@ fn runtime_definitions_match_the_rust_lowering() {
     ] {
         assert_ne!(kinds & (1u64 << kind), 0, "{label} was not exercised");
     }
+}
+
+/// ABBA for the `numeric` swap: native codegen of float, atomic, tiled, and
+/// region programs in Rust against the `@vesper/codegen-numeric` `numeric` hook.
+#[test]
+#[ignore = "timing; CHECK_HARNESS_SPEED=1"]
+fn numeric_cost() {
+    if !check_harness::speed() {
+        return;
+    }
+    let _ = hook();
+    let hooks = hooks();
+    let mut all_worlds: Vec<vesper::check::World> = vec![];
+    for (_, src, _) in float_programs() {
+        if let Some(w) = accepted(&src) {
+            all_worlds.push(w);
+        }
+    }
+    for (_, src) in atomic_programs() {
+        if let Some(w) = accepted(&src) {
+            all_worlds.push(w);
+        }
+    }
+    for (_, src) in tiled_rs_programs() {
+        if let Some(w) = accepted(&src) {
+            all_worlds.push(w);
+        }
+    }
+    for (_, src) in region_programs() {
+        if let Some(w) = accepted(&src) {
+            all_worlds.push(w);
+        }
+    }
+    eprintln!("numeric_cost: {} worlds", all_worlds.len());
+    check_harness::abba(
+        "codegen-numeric",
+        &mut || {
+            check_harness::time(|| {
+                for w in &all_worlds {
+                    let _ = std::hint::black_box(build(w, "main", true));
+                }
+            })
+        },
+        &mut || {
+            check_harness::time(|| {
+                codegen_swap::with_hooks(hooks, || {
+                    for w in &all_worlds {
+                        let _ = std::hint::black_box(build(w, "main", true));
+                    }
+                });
+            })
+        },
+    );
 }
