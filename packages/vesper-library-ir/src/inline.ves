@@ -180,6 +180,9 @@ struct Enc {
     opq_inst: ChunkSeq[u64],
     opq_lit: ChunkSeq[u64],
     key: ChunkSeq[u64],
+    // Calls expression rows for handlers, in their original order.
+    handler_rows: ChunkSeq[u64],
+    handler_rows_ready: bool,
 }
 
 fn enc_new() -> Enc {
@@ -204,6 +207,8 @@ fn enc_new() -> Enc {
         opq_inst: ChunkSeq::new[u64](),
         opq_lit: ChunkSeq::new[u64](),
         key: ChunkSeq::new[u64](),
+        handler_rows: ChunkSeq::new[u64](),
+        handler_rows_ready: false,
     }
 }
 
@@ -615,6 +620,16 @@ fn nested_name(inout names: Names, in kind: Slice[u8], s0: u64, s1: u64) -> u32 
     names.intern(in text.as_slice())
 }
 
+fn handler_rows(in calls: Calls) -> ChunkSeq[u64] {
+    let mut rows: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for i in 0..calls.exprs.len() {
+        if calls.expr(i).kind == E_HANDLE {
+            rows.push(i);
+        }
+    }
+    rows
+}
+
 // `handler_graphs`: the graphs the handle at span (s0, s1) lowers, from
 // the handled expression's row in the calls section: its children are the
 // state (when it has one), the body, the return clause and the operation
@@ -622,16 +637,18 @@ fn nested_name(inout names: Names, in kind: Slice[u8], s0: u64, s1: u64) -> u32 
 fn handler_graphs(
     inout names: Names,
     in calls: Calls,
+    in rows: ChunkSeq[u64],
     s0: u64,
     s1: u64,
     has_state: bool
 ) -> ChunkSeq[u32] {
     let mut r#out: ChunkSeq[u32] = ChunkSeq::new[u32]();
     let mut at = NONE64;
-    for i in 0..calls.exprs.len() {
-        let e = calls.expr(i);
-        if e.kind == E_HANDLE && e.s0 == s0 && e.s1 == s1 {
-            at = i;
+    for i in 0..rows.len() {
+        let row = u64_at(in rows, i);
+        let e = calls.expr(row);
+        if e.s0 == s0 && e.s1 == s1 {
+            at = row;
             break;
         }
     }
@@ -801,7 +818,18 @@ fn instruction(
             e.path(in p, p.op(inc(at)));
             at = add(at, 2);
         }
-        let graphs = handler_graphs(inout names, in calls, inst.s0, inst.s1, has != 0);
+        if !e.handler_rows_ready {
+            e.handler_rows = handler_rows(in calls);
+            e.handler_rows_ready = true;
+        }
+        let graphs = handler_graphs(
+            inout names,
+            in calls,
+            in e.handler_rows,
+            inst.s0,
+            inst.s1,
+            has != 0
+        );
         e.put(graphs.len());
         for k in 0..graphs.len() {
             e.name(u32_at(in graphs, k));
