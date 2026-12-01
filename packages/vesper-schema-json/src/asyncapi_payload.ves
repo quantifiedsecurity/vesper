@@ -14,6 +14,7 @@ use self::typed_emit::{emit_boolean_record_decoder, emit_boolean_record_decoder_
 use self::asyncapi_correlation::{correlation_expression, read_correlation_location};
 use self::schema_array::{emit_protocol_array};
 use self::asyncapi_kafka::{kafka_key_schema};
+use self::asyncapi_address::{emit_channel_address};
 
 const ROOT: u64 = 0;
 const REF_OBJECT_TOKENS: u64 = 3;
@@ -42,6 +43,7 @@ const EXCHANGE_SOURCE: Str = "\npub linear struct Exchange$AwaitingReply {\n    
 copy struct ReceiveMessage {
     payload: SourceRange,
     object: SourceRange,
+    channel: SourceRange,
 }
 
 pub copy struct ReceiveProtocolLimits {
@@ -216,7 +218,7 @@ fn receive_operation(
         limits.max_pointer_steps,
         true
     )?;
-    Option::Some(ReceiveMessage { payload: payload, object: message })
+    Option::Some(ReceiveMessage { payload: payload, object: message, channel: operation.channel })
 }
 
 fn single_message(
@@ -394,19 +396,19 @@ pub fn emit_receive_protocol(
         return Option::None;
     }
     let message = receive_operation(in input, in pointer, budget, limits)?;
-    consumer_source(in input, message.payload, in name, budget, limits)
+    consumer_source(in input, message, in name, budget, limits)
 }
 
 fn consumer_source(
     in input: Slice[u8],
-    schema: SourceRange,
+    message: ReceiveMessage,
     in name: Slice[u8],
     budget: JsonBudget,
     limits: ReceiveProtocolLimits
 ) -> Option[ChunkSeq[u8]] {
     let mut output = match emit_boolean_record_codec(
         in input,
-        schema,
+        message.payload,
         in name,
         budget,
         limits.max_fields,
@@ -414,9 +416,25 @@ fn consumer_source(
     ) {
         Option::Some(value) => value,
         Option::None =>
-            emit_protocol_array(in input, schema, in name, budget, limits.max_output_bytes, true)?,
+            emit_protocol_array(
+                in input,
+                message.payload,
+                in name,
+                budget,
+                limits.max_output_bytes,
+                true
+            )?,
     };
-    if !append_consumer(inout output, in name, limits.max_output_bytes) {
+    let address = emit_channel_address(
+        in input,
+        message.channel,
+        in name,
+        budget,
+        limits.max_output_bytes
+    )?;
+    if !append_consumer(inout output, in name, limits.max_output_bytes)
+        || !append_source(inout output, in address.as_slice(), limits.max_output_bytes)
+    {
         return Option::None;
     }
     Option::Some(output)
@@ -453,7 +471,7 @@ pub fn emit_receive_flux_protocol(
         limits.max_fields,
         limits.max_output_bytes
     )?;
-    let payload_source = consumer_source(in input, message.payload, in name, budget, limits)?;
+    let payload_source = consumer_source(in input, message, in name, budget, limits)?;
     let mut output = ChunkSeq::new[u8]();
     if !append_source(inout output, in FLUX_IMPORT.as_bytes(), limits.max_output_bytes)
         || !append_source(inout output, in payload_source.as_slice(), limits.max_output_bytes)

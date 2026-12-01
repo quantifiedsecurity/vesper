@@ -1,6 +1,8 @@
-use @vesper/serde::{Doc, Kind, Limits, doc_new, string_equals};
-use @vesper/serde::index::{tok};
+use @vesper/serde::{Doc, Kind, doc_new, string_equals};
+use @vesper/serde::index::{tok, utf8_valid_up_to};
 use self::{JsonBudget, SourceRange, decoded_string, lookup_checked, parsed};
+use self::schema_emit::{identifier};
+use self::typed_emit::{put_literal};
 
 const ROOT: u64 = 0;
 const ADDRESS_KEY: Str = "address";
@@ -17,6 +19,9 @@ const ZERO: u8 = 48;
 const NINE: u8 = 57;
 const HYPHEN: u8 = 45;
 const UNDERSCORE: u8 = 95;
+const RESOLVER_PREFIX: Str = "\npub fn resolve_channel_";
+const RESOLVER_ARGUMENTS: Str = "(in binding_bytes: Slice[u8], in bindings: Slice[@vesper-codegen/schema-json::asyncapi_address::AddressBinding], budget: @vesper-codegen/schema-json::JsonBudget, limits: @vesper-codegen/schema-json::asyncapi_address::AddressLimits) -> Option[String] {\n    let channel = ";
+const RESOLVER_BODY: Str = ";\n    @vesper-codegen/schema-json::asyncapi_address::bind_channel_address(in channel.as_bytes(), @vesper-codegen/schema-json::SourceRange { start: 0, end: channel.len() }, in binding_bytes, in bindings, budget, limits)\n}\n";
 
 pub copy struct AddressBinding {
     // Both ranges index the caller's bindings buffer.
@@ -42,11 +47,18 @@ fn charge(inout work: u64, amount: u64) -> bool {
 }
 
 fn append(inout output: ChunkSeq[u8], in bytes: Slice[u8], limit: u64) -> bool {
-    if bytes.len() > wrapping_sub(limit, output.len()) {
+    if output.len() > limit || bytes.len() > wrapping_sub(limit, output.len()) {
         return false;
     }
     output.extend(in bytes);
     true
+}
+
+fn append_member(inout output: ChunkSeq[u8], in key: Str, in value: Slice[u8], limit: u64) -> bool {
+    append(inout output, in "\"".as_bytes(), limit)
+        && append(inout output, in key.as_bytes(), limit)
+        && append(inout output, in "\":".as_bytes(), limit)
+        && append(inout output, in value, limit)
 }
 
 fn name_byte(byte: u8) -> bool {
@@ -160,24 +172,15 @@ pub fn bind_channel_address(
             || !within(binding.value, binding_bytes.len())
             || wrapping_sub(binding.value.end, binding.value.start) > limits.max_output_bytes
             || !charge(inout work, wrapping_sub(binding.value.end, binding.value.start))
-            || String::from_utf8(in binding_bytes[binding.value.start..binding.value.end])
-                == Option::None
+            || utf8_valid_up_to(in binding_bytes, binding.value.start, binding.value.end)
+                != binding.value.end
         {
             return Option::None;
         }
     }
     let source = input[channel.start..channel.end];
-    let parse_limits = Limits {
-        max_input_bytes: budget.max_input_bytes,
-        max_depth: budget.max_depth,
-        max_tokens: budget.max_tokens,
-        max_string_bytes: budget.max_string_bytes,
-        max_total_string_bytes: budget.max_total_string_bytes,
-        max_work: budget.max_work,
-        max_index_bytes: budget.max_index_bytes,
-    };
     let mut doc = doc_new();
-    if !parsed(inout doc, in source, parse_limits) {
+    if !parsed(inout doc, in source, self::parser_limits(budget)) {
         return Option::None;
     }
     let (checked, reference) = lookup_checked(
@@ -313,6 +316,85 @@ pub fn bind_channel_address(
         return Option::None;
     }
     String::from_utf8(in output.as_slice())
+}
+
+// Emit a resolver only for explicitly addressed channels. Keep the embedded
+// data to the address and its parameter declarations.
+pub fn emit_channel_address(
+    in input: Slice[u8],
+    channel: SourceRange,
+    in name: Slice[u8],
+    budget: JsonBudget,
+    max_output_bytes: u64
+) -> Option[ChunkSeq[u8]] {
+    if !within(channel, input.len()) || !identifier(in name) {
+        return Option::None;
+    }
+    let source = input[channel.start..channel.end];
+    let mut doc = doc_new();
+    if !parsed(inout doc, in source, self::parser_limits(budget)) {
+        return Option::None;
+    }
+    let mut output = ChunkSeq::new[u8]();
+    let address = match lookup_checked(
+        in doc,
+        in source,
+        ROOT,
+        in ADDRESS_KEY.as_bytes(),
+        budget.max_work
+    ) {
+        (true, Option::Some(index)) => tok(in doc.tokens, index),
+        (true, Option::None) => return Option::Some(output),
+        _ => return Option::None,
+    };
+    match address.kind {
+        Kind::Null => return Option::Some(output),
+        Kind::String => (),
+        _ => return Option::None,
+    }
+    match lookup_checked(in doc, in source, ROOT, in REFERENCE_KEY.as_bytes(), budget.max_work) {
+        (true, Option::None) => (),
+        _ => return Option::None,
+    }
+    let mut channel_data = ChunkSeq::new[u8]();
+    if !append(inout channel_data, in "{".as_bytes(), max_output_bytes)
+        || !append_member(
+            inout channel_data,
+            in ADDRESS_KEY,
+            in source[address.start..address.end],
+            max_output_bytes
+        )
+    {
+        return Option::None;
+    }
+    match lookup_checked(in doc, in source, ROOT, in PARAMETERS_KEY.as_bytes(), budget.max_work) {
+        (true, Option::Some(index)) => {
+            let definitions = tok(in doc.tokens, index);
+            if definitions.kind != Kind::Object
+                || !append(inout channel_data, in ",".as_bytes(), max_output_bytes)
+                || !append_member(
+                    inout channel_data,
+                    in PARAMETERS_KEY,
+                    in source[definitions.start..definitions.end],
+                    max_output_bytes
+                )
+            {
+                return Option::None;
+            }
+        },
+        (true, Option::None) => (),
+        _ => return Option::None,
+    }
+    if !append(inout channel_data, in "}".as_bytes(), max_output_bytes)
+        || !append(inout output, in RESOLVER_PREFIX.as_bytes(), max_output_bytes)
+        || !append(inout output, in name, max_output_bytes)
+        || !append(inout output, in RESOLVER_ARGUMENTS.as_bytes(), max_output_bytes)
+        || !put_literal(inout output, in channel_data.as_slice())
+        || !append(inout output, in RESOLVER_BODY.as_bytes(), max_output_bytes)
+    {
+        return Option::None;
+    }
+    Option::Some(output)
 }
 
 test {
