@@ -10668,6 +10668,46 @@ fn vesper_fused_reads_around_handler_match() {
     });
 }
 
+/// A partial `u128` `/` inside a `Fail[RuntimeError]` handler (kinetic's
+/// `bignum::div128`): the plan tests the divisor and raises
+/// `DivisionByZero` before the one wide division, as `check_divisor` does.
+const WIDE_PARTIAL_DIVISION: &str = "
+fn div128(hi: u64, lo: u64, d: u64) -> u64 {
+    let n = wrapping_shl_u128(widen_u128(hi), 64) | widen_u128(lo);
+    handle Fail[RuntimeError] in {
+        wrapping_u64(n / widen_u128(d))
+    } with {
+        return v => v,
+        raise(e, k) => 7,
+    }
+}
+fn main() -> u64 {
+    wrapping_add(div128(3, 5, 9), div128(1, 2, 0))
+}
+";
+
+#[test]
+fn vesper_wide_partial_division_matches() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(WIDE_PARTIAL_DIVISION);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        EMITTED_NAMES.with(|n| n.borrow_mut().clear());
+        let total = both("wide_partial_division", &checked.world, true);
+        let names = EMITTED_NAMES.with(|n| n.take());
+        eprintln!(
+            "wide_partial_division: {}; emitted from Vesper: {names:?}",
+            total.summary()
+        );
+        assert!(
+            names.iter().any(|n| n == "div128"),
+            "div128 was not emitted from Vesper ({names:?})"
+        );
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
+
 /// A narrow field projected out of a call's struct result (lint `act_path`,
 /// #3985): the walk coerces it once more where it is used, so the Vesper
 /// plan does too, with 0 CLIF/object/run differences.
