@@ -539,13 +539,17 @@ impl TensorGraph {
     /// non-input node writes one intermediate vector.
     pub fn kernels(&self, root: Tensor) -> Result<usize, Error> {
         self.node(root)?;
-        let live = self.reachable(root.index as usize);
-        Ok(self
+        let live: Vec<u8> = self
+            .reachable(root.index as usize)
+            .into_iter()
+            .map(u8::from)
+            .collect();
+        let is_input: Vec<u8> = self
             .nodes
             .iter()
-            .zip(&live)
-            .filter(|(n, live)| **live && !matches!(n.op, Op::Input(_)))
-            .count())
+            .map(|n| u8::from(matches!(n.op, Op::Input(_))))
+            .collect();
+        Ok(crate::binding::fusion_count_live_non_inputs(&live, &is_input) as usize)
     }
 
     /// Saturates the graph rooted at `root` with [`RULES`] and extracts the
