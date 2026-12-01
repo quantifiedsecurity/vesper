@@ -29,11 +29,11 @@ use @vesper/check-data::input::{Reader, read_ctx};
 use @vesper/check-layout::{L_PRODUCT, L_SCALAR, Layouts, layout_of, layouts_new};
 use @vesper/place-ir::{FnRow, Program, read_program_sized};
 use @vesper/place-ir::codes::{Op};
-use @vesper/codegen-calls::data::{Calls, ParamInfo, VarsRow, read_calls};
+use @vesper/codegen-calls::data::{Calls, FnInfo, ParamInfo, VarsRow, read_calls};
 use @vesper/codegen-calls::instances::{
-    Conc, boxed_object, is_object, vtable, Found, IVars, Syms, capability_only, concrete, contains_function, discover_roots,
-    fail_only, function_value_instance, instance_key, is_root, ivars_new, program_facts,
-    specialized, syms_new
+    Conc, boxed_object, is_object, vtable, Found, IVars, Syms, capability_only, concrete,
+    contains_function, discover_roots, fail_only, function_value_instance, instance_key, is_root,
+    ivars_new, program_facts, specialized, syms_new
 };
 use @vesper/codegen-calls::abi::{
     Errs, FnAbi, default_abi, internal, layout_facts, scalar, trace_entry_ok, uses_caller_slot
@@ -508,12 +508,32 @@ fn plain_call(
         let ty = substitute(inout t, d.pair_ty(at), in subst);
         inst.insert(in names, d.pair_key(at), ty);
     }
-    if inst.len() != w(info.generic_count) || d.dyn_row(callee).pair_count > 0 {
+    if !d.is_stub(callee)
+        && (inst.len() != w(info.generic_count) || d.dyn_row(callee).pair_count > 0)
+    {
         return NO_CALLEE;
     }
     let f = concrete(inout t, inout names, in d, callee, in inst);
     let fails = fail_only(inout t, in names, in wd, k, in f);
     let row = t.row(info.row);
+    if d.is_stub(callee) {
+        return dyn_call_word(
+            inout ls,
+            inout t,
+            inout names,
+            in wd,
+            in d,
+            k,
+            b,
+            in p,
+            in f,
+            info,
+            fails,
+            capability,
+            a,
+            callee
+        );
+    }
     if capability != 0
         || (!capability_only(in t, in names, k, info.row) && !fails)
         || row.tail != 0
@@ -667,6 +687,64 @@ fn plain_call(
     } else {
         id | FAIL_CALL
     }
+}
+
+// `Codegen::dyn_call_word` of src/dyn_trait/native.rs: the callee word of a
+// call of vtable stub `callee`: `DYN_CALL` and its slot when the body hook
+// can emit the call (a boxed receiver passed `in` or `inout`, scalar `in`
+// arguments and a scalar result, no failure or handler effect).
+fn dyn_call_word(
+    inout ls: Layouts,
+    inout t: Types,
+    inout names: Names,
+    in wd: World,
+    in d: Calls,
+    k: Syms,
+    b: Builtins,
+    in p: Program,
+    in f: Conc,
+    info: FnInfo,
+    fails: bool,
+    capability: u64,
+    a: u64,
+    callee: u32
+) -> u64 {
+    let nargs = p.op(inc(a));
+    let row = t.row(info.row);
+    if capability != 0
+        || row.tail != 0
+        || row.n != 0
+        || fails
+        || nargs != w(info.param_count)
+        || nargs == 0
+        || specialized(inout t, in names, in wd, k, in f)
+        || uses_caller_slot(in d, info)
+    {
+        return NO_CALLEE;
+    }
+    if !scalar_type(inout ls, inout t, inout names, in wd, in d, k, b, in f, f.result) {
+        return NO_CALLEE;
+    }
+    for j in 0..nargs {
+        let at = add(add(a, CALL_ARGS_AT), wrapping_mul(j, ARG_WORDS));
+        let pass = p.op(at);
+        let param = f.param(j);
+        if widen_u64(param.pass) != pass {
+            return NO_CALLEE;
+        }
+        if j == 0 {
+            let receiver = default_type(inout t, param.ty);
+            let boxed = boxed_object(in t, k, receiver);
+            if boxed == NONE32 || (pass != PASS_IN && pass != PASS_INOUT) {
+                return NO_CALLEE;
+            }
+        } else if pass != PASS_IN
+            || !scalar_type(inout ls, inout t, inout names, in wd, in d, k, b, in f, param.ty)
+        {
+            return NO_CALLEE;
+        }
+    }
+    DYN_CALL | d.stub_slot(callee)
 }
 
 // A struct or enum parameter passed `in` by value (#2841), such as the
@@ -889,7 +967,8 @@ fn graph_calls(
     let vtable_words = wrapping_sub(o.len(), vtables_from);
     let ok = o.try_set(
         at,
-        n | wrapping_shl_u64(nested.len(), NESTED_CALLS_SHIFT)
+        n
+            | wrapping_shl_u64(nested.len(), NESTED_CALLS_SHIFT)
             | wrapping_shl_u64(vtable_words, VTABLE_WORDS_SHIFT)
     );
 }
@@ -1077,6 +1156,9 @@ pub fn call_words_nested_bytes(in bytes: Slice[u8], in nested: Slice[u64]) -> Ch
 const VTABLE_WORDS_SHIFT: u32 = 48;
 const VTABLE_SITE: u64 = 1152921504606846976;
 const SLOT_BY_VALUE: u64 = 1099511627776;
+// `codegen_swap::body::DYN_CALL` (#3987): a call through a vtable stub, its
+// slot in the low bits.
+const DYN_CALL: u64 = 2199023255552;
 // The pool label of `Box::new`'s `Op::Fip` (`fip::BOX_NEW`).
 const BOX_NEW_LABEL: Str = "BoxNew";
 

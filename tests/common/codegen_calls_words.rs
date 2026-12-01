@@ -219,8 +219,9 @@ fn calls_section(e: &mut Enc, w: &World, tasks: &[(String, u64)]) -> Vec<u64> {
         pairs(e, vs, &mut out);
     }
     out.push(d.stubs.len() as u64);
-    for s in d.stubs.keys() {
+    for (s, (_, slot)) in &d.stubs {
         out.push(e.name(s));
+        out.push(*slot as u64);
     }
     out.push(d.vtables.len() as u64);
     for v in &d.vtables {

@@ -476,6 +476,8 @@ const RUNTIME_EMPTY_HEADER: u64 = 2;
 const RUNTIME_BOX: u64 = 8;
 // The pool label of a `Box::new` (`FipOp::BoxNew`).
 const BOX_NEW_LABEL: Str = "BoxNew";
+// A vtable stub's name starts `vtable$` (`dyn_trait::VTABLE_STUB`).
+const VTABLE_STUB: Str = "vtable$";
 // `fnv1a64` (src/native.rs) and the `|` between the vtable key's types.
 const FNV_OFFSET: u64 = 14695981039346656037;
 const FNV_PRIME: u64 = 1099511628211;
@@ -4416,7 +4418,22 @@ impl Gen {
                     }
                     extra.push(call);
                     let mut n = self.program.op(inc(i.a));
-                    if self.body_has_inout(i, n) {
+                    // A call through a vtable stub (#3987) lends its boxed
+                    // receiver as the block, `inout` or not: the arguments
+                    // are plain operands, and the scalar result's lane
+                    // follows the size word.
+                    let dyn_stub = self.ctx.names.has_prefix(
+                        n32(self.program.op(i.a)),
+                        in VTABLE_STUB.as_bytes()
+                    );
+                    if dyn_stub
+                        && (kind != INST_CALL
+                            || self.body_lane(i.ty) == LANE_PRODUCT
+                            || self.body_kind(i.ty) != 0)
+                    {
+                        return false;
+                    }
+                    if !dyn_stub && self.body_has_inout(i, n) {
                         // A pure callee that borrows scalar locals `inout`
                         // (#2563): the `In` arguments are operands; each
                         // `inout` one names its local and lane.
@@ -4454,7 +4471,7 @@ impl Gen {
                             return false;
                         }
                         let read = self.body_kind(n32(u64_at(in h.vty, u64_at(in ops, k))));
-                        if read == NONE64 {
+                        if read == NONE64 || (dyn_stub && read != 0) {
                             return false;
                         }
                         extra.push(read);
@@ -4482,6 +4499,29 @@ impl Gen {
                                 0
                             }
                         );
+                        if dyn_stub {
+                            extra.push(self.body_lane(i.ty));
+                            // An `inout` receiver that names a whole local is
+                            // read again at the call (`Codegen::expr` of the
+                            // argument; an `in` one is its temporary): that
+                            // local, or `NONE64`.
+                            let first = add(i.a, CALL_ARGS);
+                            let root = self.program.op(add(first, CALL_ARG_ROOT_OFFSET));
+                            let path = self.program.path(
+                                self.program.op(add(first, CALL_ARG_PATH_OFFSET))
+                            );
+                            let mut reread = NONE64;
+                            if root != 0
+                                && path.n == 0
+                                && self.program.op(first) == PASS_INOUT
+                            {
+                                reread = self.body_local(in h, wrapping_sub(root, 1));
+                                if reread == NONE64 {
+                                    return false;
+                                }
+                            }
+                            extra.push(reread);
+                        }
                     }
                     if kind == INST_FAIL_CALL
                         && !self.body_reraise(in h, in callee_fails, inout extra)

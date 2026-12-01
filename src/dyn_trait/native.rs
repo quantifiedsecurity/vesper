@@ -495,6 +495,63 @@ impl<M: Module> Codegen<'_, '_, M> {
         out
     }
 
+    /// The callee word of a call of vtable stub `callee` (slot `slot`) with
+    /// arguments `args`: [`DYN_CALL`] and the slot when the body hook can
+    /// emit the call (a boxed receiver, scalar `in` arguments and a scalar
+    /// result, no failure or handler effect), else `None`.
+    pub(super) fn dyn_call_word(
+        &self,
+        callee: &str,
+        slot: usize,
+        args: &[crate::ir::Argument],
+        capability: Option<&str>,
+        span: &crate::ast::Span,
+    ) -> Option<u64> {
+        let source = self.world.functions.get(callee)?;
+        if capability.is_some()
+            || source.effects.tail.is_some()
+            || !source.effects.instances.is_empty()
+            || args.len() != source.params.len()
+        {
+            return None;
+        }
+        let site = Expr {
+            kind: ExprKind::Tuple(vec![]),
+            span: span.clone(),
+        };
+        let raw_vars = call_vars(self.world, &site, &self.generic_vars);
+        let vars = self.world.dyn_objects.erase(callee, &raw_vars);
+        let f = concrete(self.world, callee, &vars).ok()?;
+        if specialized_function(self.world, &f)
+            || fail_only(self.world, &f)
+            || crate::fip::uses_caller_slot(self.world, &f)
+        {
+            return None;
+        }
+        let scalar_type = |t: &Type| {
+            !crate::seq::is_seq_type(t)
+                && !crate::seq::is_slice_type(t)
+                && !matches!(t, Type::Function { .. })
+                && !contains_function(self.world, t)
+                && Layout::of(self.world, t).is_ok_and(|l| !l.aggregate())
+                && scalar(t, &[]).is_ok()
+        };
+        let (receiver, rest) = f.params.split_first()?;
+        let (receiver_arg, rest_args) = args.split_first()?;
+        if !crate::dyn_trait::is_boxed(&receiver.ty)
+            || !matches!(receiver.pass, Pass::In | Pass::Inout)
+            || receiver_arg.pass != receiver.pass
+            || !scalar_type(&f.result)
+            || !rest
+                .iter()
+                .zip(rest_args)
+                .all(|(p, a)| p.pass == Pass::In && a.pass == Pass::In && scalar_type(&p.ty))
+        {
+            return None;
+        }
+        Some(crate::codegen_swap::body::DYN_CALL | slot as u64)
+    }
+
     /// The address of `vtable`'s data object, emitted once per compilation
     /// (layout in [`crate::dyn_trait`]).
     fn dyn_vtable(&mut self, vtable: &VTable) -> Result<ir::Value, String> {

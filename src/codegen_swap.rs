@@ -1463,6 +1463,13 @@ pub mod body {
     /// scalar, so the table holds an adapter that loads it first.
     pub const SLOT_BY_VALUE: u64 = 1 << 40;
 
+    /// A callee word's flag for a call through a vtable stub (#3987): the
+    /// receiver is a `Box[dyn T]` lent as its block, the call loads the
+    /// function from the table at the block's start and the slot index is
+    /// the low 32 bits. Only a scalar-argument, scalar-result slot that
+    /// cannot fail and performs no handler effect has one.
+    pub const DYN_CALL: u64 = 1 << 41;
+
     /// The callee words of a [`FUNCTION`] request's arguments (after the
     /// parameters and the callee count), or `None` when the arguments do
     /// not have that layout.

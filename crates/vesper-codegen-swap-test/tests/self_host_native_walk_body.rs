@@ -11171,3 +11171,101 @@ fn vesper_handled_head_wrapper_matches() {
         assert!(total.is_clean(), "{}", total.summary());
     });
 }
+
+/// A call through the vtable of a `Box[dyn Trait]` receiver (#3987): the
+/// slot is loaded from the table at the block's start and called with the
+/// value's address. A receiver read from a sequence element (`step_at`,
+/// `run_from`: still declined by the sequence arm) and a handler-effectful
+/// slot stay with the walk.
+const DYN_CALL_FUNCTIONS: [&str; 3] = ["apply", "twice", "look"];
+
+const DYN_CALL: &str = "
+trait Proc {
+    fn step(inout self, x: i64) -> i64;
+    fn peek(in self, x: i64) -> i64;
+}
+struct Gain {
+    k: i64
+}
+impl Proc for Gain {
+    fn step(inout self, x: i64) -> i64 {
+        wrapping_mul(x, self.k)
+    }
+    fn peek(in self, x: i64) -> i64 {
+        wrapping_add(x, self.k)
+    }
+}
+struct Bias {
+    b: i64
+}
+impl Proc for Bias {
+    fn step(inout self, x: i64) -> i64 {
+        wrapping_add(x, self.b)
+    }
+    fn peek(in self, x: i64) -> i64 {
+        wrapping_sub(x, self.b)
+    }
+}
+fn apply(inout p: Box[dyn Proc], x: i64) -> i64 {
+    p.step(x)
+}
+fn look(inout p: Box[dyn Proc], x: i64) -> i64 {
+    p.peek(x)
+}
+fn twice(inout p: Box[dyn Proc], x: i64) -> i64 {
+    let y = p.step(x);
+    p.step(y)
+}
+struct Graph {
+    procs: ChunkSeq[Box[dyn Proc]],
+    runs: u64
+}
+fn step_at(inout g: Graph, i: u64, v: i64) -> i64 eff [Fail[RuntimeError]] {
+    g.procs[i].step(v)
+}
+fn run_from(inout g: Graph, i: u64, v: i64) -> i64 eff [Fail[RuntimeError]] {
+    if i < g.procs.len() {
+        let w = g.procs[i].step(v);
+        run_from(inout g, wrapping_add(i, 1), w)
+    } else {
+        v
+    }
+}
+fn main() -> i64 {
+    let mut a: Box[dyn Proc] = Box::new(Gain { k: 3 });
+    let mut b: Box[dyn Proc] = Box::new(Bias { b: 4 });
+    let x = wrapping_add(wrapping_add(apply(inout a, 5), twice(inout b, 1)), look(inout a, 2));
+    let mut procs = ChunkSeq::with_capacity[Box[dyn Proc]](2);
+    procs.push(Box::new(Gain { k: 2 }));
+    procs.push(Box::new(Bias { b: 7 }));
+    let mut g = Graph { procs: procs, runs: 0 };
+    let y = handle Fail[RuntimeError] in {
+        wrapping_add(step_at(inout g, 1, 6), run_from(inout g, 0, 6))
+    } with {
+        return v => v,
+        raise(e, k) => 0
+    };
+    wrapping_add(x, y)
+}
+";
+
+#[test]
+fn vesper_dyn_call_bodies_match() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(DYN_CALL);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        EMITTED_NAMES.with(|n| n.borrow_mut().clear());
+        let total = both("dyn_call", &checked.world, true);
+        let names = EMITTED_NAMES.with(|n| n.take());
+        eprintln!("dyn_call: {}; emitted {names:?}", total.summary());
+        for f in DYN_CALL_FUNCTIONS {
+            assert!(
+                names.iter().any(|n| n == f),
+                "{f} was not emitted from Vesper ({names:?})"
+            );
+        }
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}

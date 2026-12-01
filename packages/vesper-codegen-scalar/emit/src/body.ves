@@ -110,6 +110,8 @@ const VTABLE_HEADER_WORDS: u64 = 4;
 const VTABLE_SELF_SIZE_OFFSET: u64 = 16;
 const VTABLE_SLOT_OFFSET: u64 = 32;
 const BOXED_HEADER: u64 = 8;
+// `codegen_swap::body::DYN_CALL`: a call through a vtable stub.
+const DYN_CALL: u64 = 2199023255552;
 // `codegen_swap::body::VTABLE_SITE` and `SLOT_BY_VALUE`.
 const VTABLE_SITE: u64 = 1152921504606846976;
 const SLOT_BY_VALUE: u64 = 1099511627776;
@@ -1700,6 +1702,68 @@ impl Body {
         };
         let gv = import_data(inout b, in m, id);
         ins_symbol_value(inout b, module_pointer_type(in m), gv)
+    }
+
+    // A call through a boxed receiver's vtable (#3987, `dyn_dispatch_boxed`
+    // and the indirect call of `call_function_into`): the arguments read
+    // back, the table at the block's start, the value after the block's
+    // header, the slot's function from the table, then `call_indirect` with
+    // the slot's signature. The slot is the low bits of the callee `word`.
+    fn dyn_call(
+        inout self,
+        inout b: Builder,
+        inout m: Module,
+        inout w: Words,
+        in temps: ChunkSeq[u32],
+        n: u64,
+        word: u64
+    ) -> Value eff [Ffi[Cranelift]] {
+        let mut args: ChunkSeq[u32] = ChunkSeq::new[u32]();
+        for k in 0..n {
+            let read = w.next();
+            if read != 0 {
+                return Value { id: invalid() };
+            }
+            let tv = Var { id: at32(in temps, k) };
+            args.push(body_operand(inout b, tv, read, self.optimize).id);
+        }
+        if w.next() != 0 {
+            return Value { id: invalid() };
+        }
+        let lane = w.next();
+        // The receiver is read again when it names a whole local.
+        let reread = w.next();
+        let block = if reread == NONE64 {
+            Value { id: at32(in args, 0) }
+        } else {
+            self.use_local(inout b, reread)
+        };
+        let table = ins_load(inout b, ty_i64(), mem_trusted(), block, 0);
+        let data = ins_iadd_imm(inout b, block, wrapping_i64(BOXED_HEADER));
+        let slot_offset = wrapping_add(
+            VTABLE_SLOT_OFFSET,
+            wrapping_mul(WORD_BYTES_64, word & CALLEE_ID_MASK)
+        );
+        let target = ins_load(
+            inout b,
+            ty_i64(),
+            mem_trusted() | mem_readonly(),
+            table,
+            wrapping_i32(slot_offset)
+        );
+        let sig = sig_new(inout m, call_conv_default());
+        let mut passed: ChunkSeq[u32] = ChunkSeq::new[u32]();
+        passed.push(data.id);
+        sig_param(inout m, sig, module_pointer_type(in m));
+        for k in 1..n {
+            let v = Value { id: at32(in args, k) };
+            passed.push(v.id);
+            sig_param(inout m, sig, value_type(inout b, v));
+        }
+        sig_return(inout m, sig, lane_type(lane));
+        let sig_ref = import_signature(inout b, in m, sig);
+        let _ = ins_call_indirect(inout b, sig_ref, target, in passed.as_slice());
+        inst_result(inout b, 0)
     }
 
     // `dyn_drop_helper` (#3987): `__vesper_dyn_drop_<hash>(data)`, which
@@ -5194,23 +5258,31 @@ impl Body {
                 return false;
             }
             let callee = FuncId { id: wrapping_u32(word & CALLEE_ID_MASK) };
+            let dynamic = (word & DYN_CALL) != 0;
+            if dynamic && (fails || words_call || (word & SRET_CALL) != 0 || n == 0) {
+                return false;
+            }
             let mut temps: ChunkSeq[u32] = ChunkSeq::new[u32]();
             for k in 0..n {
                 temps.push(temp(inout b, self.value(at64(in ops, k))).id);
             }
             // `call_function_into`'s storage, resolved before its arguments.
-            let home = if fails {
+            let home = if fails || dynamic {
                 Value { id: invalid() }
             } else {
                 self.home_pointer(inout b, in m, dest)
             };
             let mut args: ChunkSeq[u32] = ChunkSeq::new[u32]();
-            for k in 0..n {
-                let read = w.next();
-                let tv = Var { id: at32(in temps, k) };
-                args.push(body_operand(inout b, tv, read, self.optimize).id);
+            if !dynamic {
+                for k in 0..n {
+                    let read = w.next();
+                    let tv = Var { id: at32(in temps, k) };
+                    args.push(body_operand(inout b, tv, read, self.optimize).id);
+                }
             }
-            if words_call {
+            if dynamic {
+                self.dyn_call(inout b, inout m, inout w, in temps, n, word)
+            } else if words_call {
                 // A callee that returns its small aggregate result in
                 // registers, kept in memory here: the call, then its words
                 // stored to the caller's result pointer when it is the

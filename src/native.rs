@@ -4426,6 +4426,9 @@ impl<M: Module> Codegen<'_, '_, M> {
         locals: &BTreeMap<String, Type>,
     ) -> Option<u64> {
         let source = self.world.functions.get(callee)?;
+        if let Some((_, slot)) = self.world.dyn_objects.stubs.get(callee) {
+            return self.dyn_call_word(callee, *slot, args, capability, span);
+        }
         let fails = fail_only(self.world, source);
         if capability.is_some()
             || (!capability_only(source) && !fails)
