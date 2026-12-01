@@ -706,3 +706,78 @@ fn core_kind_compatible_abba() {
         ratios[EPOCHS - 1]
     );
 }
+
+#[test]
+fn core_field_value_matches_reference() {
+    use vesper_ebpf::core::{CoreKind, field_value, field_value_reference};
+    let kinds = [
+        CoreKind::FieldByteOffset,
+        CoreKind::FieldByteSize,
+        CoreKind::FieldExists,
+        CoreKind::FieldSigned,
+        CoreKind::FieldLshiftU64,
+        CoreKind::FieldRshiftU64,
+    ];
+    for kind in kinds {
+        for bits in [0u64, 1, 7, 8, 12, 16, 31, 32, 63, 64, 128] {
+            for width in [0u32, 1, 3, 7, 8, 16, 32, 64] {
+                for size in [0u64, 1, 2, 4, 8, 16] {
+                    for signed in [false, true] {
+                        assert_eq!(
+                            field_value(kind, bits, width, size, signed, "f"),
+                            field_value_reference(kind, bits, width, size, signed, "f"),
+                            "kind={kind:?} bits={bits} width={width} size={size} signed={signed}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "ABBA benchmark"]
+fn core_field_value_abba() {
+    use vesper_ebpf::core::{CoreKind, field_value, field_value_reference};
+    const ITERS: usize = 5000;
+    const EPOCHS: usize = 15;
+    let time = |f: &dyn Fn()| {
+        let t = std::time::Instant::now();
+        for _ in 0..ITERS {
+            f();
+        }
+        t.elapsed().as_secs_f64()
+    };
+    let port = || {
+        let _ = std::hint::black_box(field_value(
+            CoreKind::FieldLshiftU64,
+            std::hint::black_box(19),
+            std::hint::black_box(5),
+            std::hint::black_box(4),
+            false,
+            "bf",
+        ));
+    };
+    let rust = || {
+        let _ = std::hint::black_box(field_value_reference(
+            CoreKind::FieldLshiftU64,
+            std::hint::black_box(19),
+            std::hint::black_box(5),
+            std::hint::black_box(4),
+            false,
+            "bf",
+        ));
+    };
+    let mut ratios = Vec::new();
+    for _ in 0..EPOCHS {
+        let (a1, b1, b2, a2) = (time(&port), time(&rust), time(&rust), time(&port));
+        ratios.push((a1 + a2) / (b1 + b2));
+    }
+    ratios.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    println!(
+        "core::field_value port/rust median {:.3}x [{:.3}, {:.3}]",
+        ratios[EPOCHS / 2],
+        ratios[0],
+        ratios[EPOCHS - 1]
+    );
+}

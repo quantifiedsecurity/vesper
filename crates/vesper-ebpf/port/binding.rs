@@ -1161,6 +1161,7 @@ unsafe extern "C" {
     fn vesper_ebpf_core_candidates(lt: *mut u64, tab: *mut u64, idx: *mut u64, ids: *mut u64, from: i64) -> i64;
     fn vesper_ebpf_core_combine(kind: i64, values: *mut u64) -> i64;
     fn vesper_ebpf_core_essential_name_len(n: *mut u64) -> i64;
+    fn vesper_ebpf_core_field_value(kind: i64, bits: i64, width: i64, size: i64, signed: i64, dst: *mut u64) -> i64;
     fn vesper_ebpf_core_kind_compatible(local_tag: i64, local_union: i64, target_kind: i64) -> i64;
     fn vesper_ebpf_core_local_value(kind: i64, lt: *mut u64, access: *mut u64, local_id: i64) -> i64;
     fn vesper_ebpf_core_names_match(local: *mut u64, target: *mut u64) -> i64;
@@ -1359,6 +1360,15 @@ pub fn core_essential_name_len(n: &[u8]) -> u64 {
     // pointer is a live, writable buffer of the size the ABI requires, and
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_slice(n, |view_n| unsafe { vesper_ebpf_core_essential_name_len(view_n) });
+    raw as u64
+}
+
+/// Calls `core_field_value` of the Vesper library `ebpf` (`vesper_ebpf_core_field_value`).
+pub fn core_field_value(kind: u64, bits: u64, width: u64, size: u64, signed: bool, dst: &mut [u64]) -> u64 {
+    // SAFETY: `vesper_ebpf_core_field_value` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice_mut(dst, |view_dst| unsafe { vesper_ebpf_core_field_value(kind as i64, bits as i64, width as i64, size as i64, signed as i64, view_dst) });
     raw as u64
 }
 

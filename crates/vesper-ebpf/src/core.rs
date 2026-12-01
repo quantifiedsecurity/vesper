@@ -678,7 +678,43 @@ impl CoreSpec {
 /// of width `width` (0 = not a bitfield) whose type is `size` bytes: a
 /// bitfield is loaded with the smallest naturally aligned power-of-two
 /// load (from its type's size up to 8 bytes) that covers it.
-fn field_value(
+#[doc(hidden)]
+pub fn field_value(
+    kind: CoreKind,
+    bits: u64,
+    width: u32,
+    size: u64,
+    signed: bool,
+    what: &str,
+) -> Result<u64, CoreError> {
+    #[cfg(vesper_port)]
+    {
+        const FIELD_VALUE_OK: u64 = 0;
+        let mut out = [0u64; 1];
+        let status = crate::port_binding::core_field_value(
+            u64::from(kind.code()),
+            bits,
+            u64::from(width),
+            size,
+            signed,
+            &mut out,
+        );
+        if status == FIELD_VALUE_OK {
+            Ok(out[0])
+        } else {
+            Err(CoreError::Bitfield(what.to_owned()))
+        }
+    }
+    #[cfg(not(vesper_port))]
+    {
+        field_value_reference(kind, bits, width, size, signed, what)
+    }
+}
+
+/// Rust reference `field_value`, kept for differential tests and
+/// `#[cfg(not(vesper_port))]` builds.
+#[doc(hidden)]
+pub fn field_value_reference(
     kind: CoreKind,
     bits: u64,
     width: u32,
