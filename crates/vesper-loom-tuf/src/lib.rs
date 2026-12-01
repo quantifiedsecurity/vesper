@@ -1970,25 +1970,14 @@ fn validate_root_chain(
     if roots.is_empty() || roots.len() > limits.root_updates || roots[0] != bootstrap {
         return fail("invalid checkpoint root chain");
     }
-    let mut old = bounded_root(bootstrap, limits)?;
-    old.signed
-        .verify_role(&old)
-        .map_err(|e| TufError(e.to_string()))?;
+    bound_json_bytes(bootstrap, limits, "invalid root JSON")?;
+    let mut old = verify_trusted_root(bootstrap)?;
     for bytes in &roots[1..] {
         if bytes.len() as u64 > limits.metadata_file_bytes {
             return fail("checkpoint root exceeds limit");
         }
-        let new = bounded_root(bytes, limits)?;
-        if old.signed.version.get().checked_add(1) != Some(new.signed.version.get()) {
-            return fail("nonconsecutive checkpoint roots");
-        }
-        old.signed
-            .verify_role(&new)
-            .map_err(|e| TufError(format!("root chain old threshold: {e}")))?;
-        new.signed
-            .verify_role(&new)
-            .map_err(|e| TufError(format!("root chain new threshold: {e}")))?;
-        old = new;
+        bound_json_bytes(bytes, limits, "invalid root JSON")?;
+        old = verify_root_update(&old, bytes)?;
     }
     Ok(())
 }
