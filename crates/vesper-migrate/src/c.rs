@@ -1233,6 +1233,36 @@ fn resolve_nonnull(
     Ok(nonnull)
 }
 
+#[cfg(feature = "vesper-port")]
+fn classify_ptr_param(pointee: &CType, next_is_len: bool, decayed: bool) -> u8 {
+    let (kind, is_byte) = match pointee {
+        CType::Scalar(s) => (0, matches!(s, Scalar::U8 | Scalar::I8)),
+        CType::Struct(_) => (1, false),
+        CType::Refused(_, _) => (2, false),
+        _ => (3, false),
+    };
+    crate::binding::migrate_c_classify_ptr_param(kind, is_byte, next_is_len, decayed)
+}
+
+#[cfg(not(feature = "vesper-port"))]
+fn classify_ptr_param(pointee: &CType, next_is_len: bool, decayed: bool) -> u8 {
+    match pointee {
+        CType::Scalar(_) | CType::Struct(_) => {}
+        CType::Refused(_, _) => return 2,
+        _ => return 3,
+    }
+    if next_is_len {
+        return 0;
+    }
+    if decayed {
+        return 4;
+    }
+    if matches!(pointee, CType::Scalar(Scalar::U8 | Scalar::I8)) {
+        return 5;
+    }
+    1
+}
+
 /// Map a C parameter list onto `.vsys` parameters and Vesper parameters.
 fn lift_function(
     name: &str,
@@ -1269,18 +1299,27 @@ fn lift_function(
             } => {
                 let next_is_len =
                     matches!(params.get(i + 1), Some((_, CType::Scalar(Scalar::Usize))));
-                let element = match &**pointee {
-                    CType::Scalar(e) => SysPointee::Scalar(*e),
-                    CType::Struct(n) => SysPointee::Struct(n.clone()),
-                    CType::Refused(r, d) => {
+                let class = classify_ptr_param(
+                    pointee,
+                    next_is_len,
+                    decayed.get(i).copied().unwrap_or(false),
+                );
+                let element = match (&**pointee, class) {
+                    (_, 2) => {
+                        let CType::Refused(r, d) = &**pointee else {
+                            unreachable!("class 2 requires CType::Refused");
+                        };
                         return Err(refuse(*r, format!("parameter `{pname}`: {d}")));
                     }
-                    _ => {
+                    (_, 3) => {
                         return Err(refuse(
                             RefusalReason::OpaquePointer,
                             format!("parameter `{pname}` has an opaque, void or nested pointee"),
                         ));
                     }
+                    (CType::Scalar(e), _) => SysPointee::Scalar(*e),
+                    (CType::Struct(n), _) => SysPointee::Struct(n.clone()),
+                    _ => unreachable!("classify_ptr_param handles non-scalar/non-struct"),
                 };
                 let nonnull = nonnull[i];
                 let shared = *pointee_const;
@@ -1289,7 +1328,7 @@ fn lift_function(
                 } else {
                     "nullable (`Option`) because the header does not declare it `nonnull`"
                 };
-                if next_is_len {
+                if class == 0 {
                     let access = if shared { Access::In } else { Access::Inout };
                     let len_name = &params[i + 1].0;
                     assumptions.push(format!(
@@ -1312,7 +1351,7 @@ fn lift_function(
                     i += 2;
                     continue;
                 }
-                if decayed.get(i).copied().unwrap_or(false) {
+                if class == 4 {
                     return Err(refuse(
                         RefusalReason::ArrayWithoutLength,
                         format!(
@@ -1320,7 +1359,7 @@ fn lift_function(
                         ),
                     ));
                 }
-                if matches!(element, SysPointee::Scalar(Scalar::U8 | Scalar::I8)) {
+                if class == 5 {
                     return Err(refuse(
                         RefusalReason::ArrayWithoutLength,
                         format!(
