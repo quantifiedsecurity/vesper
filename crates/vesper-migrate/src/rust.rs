@@ -543,30 +543,56 @@ impl Analyzer {
         bounded: &BTreeSet<String>,
         depth: usize,
     ) -> bool {
-        if depth > 32 {
-            // `rty` independently refuses excessive alias depth.
-            return true;
-        }
-        match ty {
-            Type::Paren(p) => self.reference_may_be_retained(&p.elem, bounded, depth + 1),
-            Type::Group(g) => self.reference_may_be_retained(&g.elem, bounded, depth + 1),
-            Type::Reference(r) => r
-                .lifetime
-                .as_ref()
-                .is_some_and(|l| l.ident == "static" || bounded.contains(&l.ident.to_string())),
+        let (ty_kind, elem, lt_static_or_bounded, is_local_path, alias) = match ty {
+            Type::Paren(p) => (1u8, Some(&*p.elem), false, false, None),
+            Type::Group(g) => (1u8, Some(&*g.elem), false, false, None),
+            Type::Reference(r) => (
+                2u8,
+                None,
+                r.lifetime
+                    .as_ref()
+                    .is_some_and(|l| l.ident == "static" || bounded.contains(&l.ident.to_string())),
+                false,
+                None,
+            ),
             Type::Path(p) if p.qself.is_none() => {
                 let local = p.path.segments.len() == 1
                     || p.path.segments.first().is_some_and(|s| {
                         s.ident == "crate" || s.ident == "self" || s.ident == "super"
                     });
-                local
-                    && p.path.segments.last().is_some_and(|segment| {
-                        self.aliases
-                            .get(&segment.ident.to_string())
-                            .is_some_and(|alias| {
-                                self.reference_may_be_retained(alias, bounded, depth + 1)
-                            })
-                    })
+                let found = p
+                    .path
+                    .segments
+                    .last()
+                    .and_then(|segment| self.aliases.get(&segment.ident.to_string()));
+                (3u8, None, false, local, found)
+            }
+            _ => (0u8, None, false, false, None),
+        };
+        #[cfg(feature = "vesper-port")]
+        let step = crate::binding::migrate_rust_ref_retention_step(
+            depth,
+            ty_kind,
+            lt_static_or_bounded,
+            is_local_path,
+            alias.is_some(),
+        );
+        #[cfg(not(feature = "vesper-port"))]
+        let step = if depth > 32 {
+            1u8
+        } else {
+            match ty_kind {
+                1 => 2,
+                2 => u8::from(lt_static_or_bounded),
+                3 if is_local_path && alias.is_some() => 3,
+                _ => 0,
+            }
+        };
+        match step {
+            1 => true,
+            2 => self.reference_may_be_retained(elem.expect("step 2 has elem"), bounded, depth + 1),
+            3 => {
+                self.reference_may_be_retained(alias.expect("step 3 has alias"), bounded, depth + 1)
             }
             _ => false,
         }
