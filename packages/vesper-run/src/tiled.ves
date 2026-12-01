@@ -1,0 +1,365 @@
+// `TiledSeq[T]` of the evaluator (src/tiled/eval.rs): a sequence of whole
+// rows (the `Data` of a `tiled(N) struct`), whose columns `col_get` and
+// `col_set` address by field name. A tiled sequence is a `T_SEQ` value; one
+// built `with_region` also has a `Ts` row that charges its region
+// (`charge_tiled_region`). The operands come from `arg_vals`, the struct,
+// column and tile width from the instruction's `SITE_TILED` row
+// (run_words.rs `tiled_row`).
+
+use @vesper/check-data::util::{add, inc, n32, push_decimal, u32_at};
+use self::arith::{K_I64, K_U16, K_U32, K_U64, K_U8, is_signed};
+use self::machine::{
+    NONE32, NONE64, M, Sl, Val, SITE_TILED, T_DATA, T_SEQ, agg, fail, find_labelled, item, kid,
+    make, new_seq, push_item, push_kid, put, put_sym, set_item, site, site_word, sq_at, stack_at,
+    unit, u64_val, val_at
+};
+use self::regions::{region_charge, region_ensure_open, region_is_open};
+
+// The `TiledOp`s of a tiled site's code word (run_words.rs `TILED_*`).
+pub const TL_NEW: u64 = 1;
+pub const TL_WITH_CAPACITY: u64 = 2;
+pub const TL_WITH_REGION: u64 = 3;
+pub const TL_LEN: u64 = 4;
+pub const TL_TILE_COUNT: u64 = 5;
+pub const TL_PUSH: u64 = 6;
+pub const TL_GET: u64 = 7;
+pub const TL_SET: u64 = 8;
+pub const TL_COL_GET: u64 = 9;
+pub const TL_COL_SET: u64 = 10;
+
+// The supported tile widths (`tiled::SUPPORTED_WIDTHS`).
+const TILE_WIDTH_8: u64 = 8;
+const TILE_WIDTH_16: u64 = 16;
+const TILE_WIDTH_32: u64 = 32;
+const TILE_WIDTH_64: u64 = 64;
+
+// The words of a tiled site after its instruction and kind.
+const TS_CODE: u64 = 2;
+const TS_ADT: u64 = 3;
+const TS_FIELD: u64 = 4;
+const TS_WIDTH: u64 = 5;
+const TS_CHARGE: u64 = 6;
+const TS_LABEL: u64 = 7;
+
+// A region-bound tiled sequence: its sequence, its region (the handler's
+// serial), the bytes of rows charged so far and one row's charge.
+pub copy struct Ts {
+    seq: u64,
+    adt: u32,
+    bound: bool,
+    region: u64,
+    charged: u64,
+    row_charge: u64,
+}
+
+fn ts_index(in machine: M, seq: u64) -> u64 {
+    for i in 0..machine.tiles.len() {
+        let row = ts_at(in machine, i);
+        if row.seq == seq {
+            return i;
+        }
+    }
+    NONE64
+}
+
+fn ts_at(in machine: M, index: u64) -> Ts {
+    match machine.tiles.try_get(index) {
+        Option::Some(found) => found,
+        Option::None => Ts { seq: 0, adt: 0, bound: false, region: 0, charged: 0, row_charge: 0 },
+    }
+}
+
+// A new tiled sequence of struct `adt`, not bound to a region.
+fn new_tiled(inout machine: M, adt: u32) -> Val {
+    let seq = new_seq(inout machine);
+    machine.tiles.push(Ts {
+        seq: seq.payload,
+        adt: adt,
+        bound: false,
+        region: 0,
+        charged: 0,
+        row_charge: 0
+    });
+    seq
+}
+
+// The struct of tiled sequence `seq`, or NONE32 for a `ChunkSeq`.
+pub fn tiled_adt(in machine: M, seq: u64) -> u32 {
+    let index = ts_index(in machine, seq);
+    if index == NONE64 {
+        return NONE32;
+    }
+    ts_at(in machine, index).adt
+}
+
+// The sequence of a `TiledSeq` operand.
+fn tiled_seq(inout machine: M, value: Val) -> u64 {
+    if value.tag == T_SEQ {
+        return value.payload;
+    }
+    fail(inout machine, "expected a TiledSeq value");
+    NONE64
+}
+
+// `as_usize`: a non-negative integer operand.
+fn tiled_usize(inout machine: M, value: Val, in what: Str) -> u64 {
+    let unsigned = value.tag == K_U8
+        || value.tag == K_U16
+        || value.tag == K_U32
+        || value.tag == K_U64;
+    if unsigned || (is_signed(value.tag) && wrapping_i64(value.payload) >= 0) {
+        return value.payload;
+    }
+    fail(inout machine, "expected non-negative integer for ");
+    put(inout machine.message, what);
+    0
+}
+
+// `div_ceil(len, width)` for a supported tile width (8, 16, 32 or 64).
+fn tile_count(len: u64, width: u64) -> u64 {
+    let padded = add(len, wrapping_sub(width, 1));
+    if width == TILE_WIDTH_16 {
+        padded / TILE_WIDTH_16
+    } else if width == TILE_WIDTH_32 {
+        padded / TILE_WIDTH_32
+    } else if width == TILE_WIDTH_64 {
+        padded / TILE_WIDTH_64
+    } else {
+        padded / TILE_WIDTH_8
+    }
+}
+
+// `ensure_tiled_region_active`.
+fn ensure_active(inout machine: M, seq: u64) {
+    let index = ts_index(in machine, seq);
+    let ts = ts_at(in machine, index);
+    if index == NONE64 || !ts.bound || region_is_open(in machine, ts.region) {
+        return;
+    }
+    fail(inout machine, "tiled sequence region is no longer active");
+}
+
+// `charge_tiled_region`: rows up to `needed` are paid for, in whole.
+fn charge(inout machine: M, seq: u64, needed: u64) {
+    let index = ts_index(in machine, seq);
+    if index == NONE64 {
+        return;
+    }
+    let ts = ts_at(in machine, index);
+    if !ts.bound {
+        return;
+    }
+    if !region_is_open(in machine, ts.region) {
+        fail(inout machine, "tiled sequence region is no longer active");
+        return;
+    }
+    let target = wrapping_mul(needed, ts.row_charge);
+    if target > ts.charged {
+        region_charge(inout machine, ts.region, wrapping_sub(target, ts.charged));
+        if machine.failed {
+            return;
+        }
+        let ok = machine.tiles.try_set(
+            index,
+            Ts {
+                seq: ts.seq,
+                adt: ts.adt,
+                bound: true,
+                region: ts.region,
+                charged: target,
+                row_charge: ts.row_charge
+            }
+        );
+    }
+}
+
+// `"<prefix><index> out of bounds (len <len>)"`.
+fn fail_bounds(inout machine: M, in prefix: Str, index: u64, len: u64) {
+    fail(inout machine, prefix);
+    push_decimal(inout machine.message, index);
+    put(inout machine.message, " out of bounds (len ");
+    push_decimal(inout machine.message, len);
+    put(inout machine.message, ")");
+}
+
+// A row operand: a value of the site's struct, else fails.
+fn expect_row(inout machine: M, value: Val, adt: u32, in what: Str) -> bool {
+    if value.tag != T_DATA {
+        fail(inout machine, what);
+        put(inout machine.message, " expected struct '");
+        put_sym(inout machine.message, in machine.ctx.names, adt);
+        put(inout machine.message, "'");
+        return false;
+    }
+    let found = agg(in machine, value).ctor;
+    if found != adt {
+        fail(inout machine, what);
+        put(inout machine.message, " expected '");
+        put_sym(inout machine.message, in machine.ctx.names, adt);
+        put(inout machine.message, "', found '");
+        put_sym(inout machine.message, in machine.ctx.names, found);
+        put(inout machine.message, "'");
+        return false;
+    }
+    true
+}
+
+// The site of instruction `inst_id` when it is a tiled operation the machine
+// runs, else NONE64.
+pub fn tiled_site(in machine: M, inst_id: u64) -> u64 {
+    site(in machine, inst_id, SITE_TILED)
+}
+
+// `tiled_op` of the tiled site `at`: its value.
+pub fn tiled_op(inout machine: M, at: u64) -> Val {
+    let code = site_word(in machine, add(at, TS_CODE));
+    let adt = n32(site_word(in machine, add(at, TS_ADT)));
+    let arg0 = val_at(in machine.arg_vals, 0);
+    let arg1 = val_at(in machine.arg_vals, 1);
+    let arg2 = val_at(in machine.arg_vals, 2);
+    if code == TL_NEW {
+        return new_tiled(inout machine, adt);
+    }
+    if code == TL_WITH_CAPACITY {
+        let cap = tiled_usize(inout machine, arg0, "capacity");
+        return new_tiled(inout machine, adt);
+    }
+    if code == TL_WITH_REGION {
+        let cap = tiled_usize(inout machine, arg0, "capacity");
+        if machine.failed {
+            return unit();
+        }
+        let label = site_word(in machine, add(at, TS_LABEL));
+        let found = find_labelled(inout machine, label);
+        if machine.declined {
+            return unit();
+        }
+        if found == NONE64 {
+            fail(inout machine, "region capability '");
+            put_sym(inout machine.message, in machine.ctx.names, n32(wrapping_sub(label, 1)));
+            put(inout machine.message, "' is not active");
+            return unit();
+        }
+        if !region_ensure_open(inout machine, found) {
+            return unit();
+        }
+        let seq = new_seq(inout machine);
+        machine.tiles.push(Ts {
+            seq: seq.payload,
+            adt: adt,
+            bound: true,
+            region: stack_at(in machine, found).serial,
+            charged: 0,
+            row_charge: site_word(in machine, add(at, TS_CHARGE))
+        });
+        if cap > 0 {
+            charge(inout machine, seq.payload, cap);
+        }
+        return seq;
+    }
+    let seq = tiled_seq(inout machine, arg0);
+    if machine.failed {
+        return unit();
+    }
+    let len = sq_at(in machine, seq).len;
+    let view = Sl { seq: seq, start: 0, len: len };
+    if code == TL_LEN {
+        ensure_active(inout machine, seq);
+        return u64_val(len);
+    }
+    if code == TL_TILE_COUNT {
+        ensure_active(inout machine, seq);
+        let width = site_word(in machine, add(at, TS_WIDTH));
+        let tile_width = if width == 0 { 1 } else { width };
+        return u64_val(tile_count(len, tile_width));
+    }
+    if code == TL_PUSH {
+        if !expect_row(inout machine, arg1, adt, "TiledSeq::push") {
+            return unit();
+        }
+        charge(inout machine, seq, inc(len));
+        if !machine.failed {
+            push_item(inout machine, seq, arg1);
+        }
+        return unit();
+    }
+    let index = tiled_usize(inout machine, arg1, "index");
+    if machine.failed {
+        return unit();
+    }
+    if code == TL_GET {
+        ensure_active(inout machine, seq);
+        if machine.failed {
+            return unit();
+        }
+        if index >= len {
+            fail_bounds(inout machine, "TiledSeq::get index ", index, len);
+            return unit();
+        }
+        return item(in machine, view, index);
+    }
+    if code == TL_SET {
+        if !expect_row(inout machine, arg2, adt, "TiledSeq::set") {
+            return unit();
+        }
+        ensure_active(inout machine, seq);
+        if machine.failed {
+            return unit();
+        }
+        if index >= len {
+            fail_bounds(inout machine, "TiledSeq::set index ", index, len);
+            return unit();
+        }
+        set_item(inout machine, view, index, arg2);
+        return unit();
+    }
+    // `col_get` and `col_set`: one column of row `index`.
+    ensure_active(inout machine, seq);
+    if machine.failed {
+        return unit();
+    }
+    let column = wrapping_sub(site_word(in machine, add(at, TS_FIELD)), 1);
+    if index >= len {
+        if code == TL_COL_GET {
+            fail_bounds(inout machine, "TiledSeq::col_get index ", index, len);
+        } else {
+            fail_bounds(inout machine, "TiledSeq::col_set index ", index, len);
+        }
+        return unit();
+    }
+    let row = item(in machine, view, index);
+    let aggregate = agg(in machine, row);
+    let mut found = NONE64;
+    for j in 0..aggregate.kid_count {
+        if u32_at(in machine.kid_names, add(aggregate.kid_start, j)) == n32(column) {
+            found = j;
+        }
+    }
+    if found == NONE64 {
+        fail(inout machine, "unknown tiled field '");
+        put_sym(inout machine.message, in machine.ctx.names, n32(column));
+        put(inout machine.message, "'");
+        return unit();
+    }
+    if code == TL_COL_GET {
+        return kid(in machine, add(aggregate.kid_start, found));
+    }
+    // The row is a value that others may hold: the column's new value goes in
+    // a copy.
+    let kid_start = machine.kids.len();
+    for j in 0..aggregate.kid_count {
+        let name = u32_at(in machine.kid_names, add(aggregate.kid_start, j));
+        push_kid(
+            inout machine,
+            name,
+            if j == found {
+                arg2
+            } else {
+                kid(in machine, add(aggregate.kid_start, j))
+            }
+        );
+    }
+    let updated = make(inout machine, T_DATA, aggregate.ctor, kid_start);
+    set_item(inout machine, view, index, updated);
+    unit()
+}

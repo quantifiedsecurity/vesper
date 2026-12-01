@@ -55,12 +55,7 @@ fn lane_from_value(elem: Elem, v: Option<&Value>) -> Result<Value, String> {
 }
 
 fn row_charge_bytes(world: &crate::check::World, adt: &crate::ast::Adt) -> Result<usize, String> {
-    let layout = layout_of_adt(world, adt)?;
-    let hot_per_row = layout
-        .tile_stride_bytes
-        .div_ceil(layout.tile_width as usize);
-    let cold_per_row = layout.cold_words_per_row * 8;
-    Ok((hot_per_row + cold_per_row).max(8))
+    Ok(crate::tiled::row_charge_bytes(&layout_of_adt(world, adt)?))
 }
 
 impl Runtime<'_> {

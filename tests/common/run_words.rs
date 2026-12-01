@@ -103,6 +103,19 @@ const SITE_DYN_CALL: u64 = 5;
 const SITE_STUB_CALL: u64 = 6;
 const SITE_BOX: u64 = 7;
 const SITE_ELEMENT_BIND: u64 = 8;
+const SITE_TILED: u64 = 9;
+// The `TiledOp`s the machine runs, in a tiled site's code word. (`load_tile_vec`
+// builds a vector, so it has no site and the machine declines it.)
+const TILED_NEW: u64 = 1;
+const TILED_WITH_CAPACITY: u64 = 2;
+const TILED_WITH_REGION: u64 = 3;
+const TILED_LEN: u64 = 4;
+const TILED_TILE_COUNT: u64 = 5;
+const TILED_PUSH: u64 = 6;
+const TILED_GET: u64 = 7;
+const TILED_SET: u64 = 8;
+const TILED_COL_GET: u64 = 9;
+const TILED_COL_SET: u64 = 10;
 // A boxed object whose vtable the world lacks (`Runtime` fails the box).
 const BOX_UNRESOLVED: u64 = u64::MAX;
 // An element view's `Some(..)` pattern that is neither a binding nor `_`.
@@ -141,6 +154,7 @@ const PAT_PAIR: u64 = u64::MAX - 1;
 ///   effect call: effect op instance-key+1 label+1 region-op payload-size+1
 ///   try:     instance-key+1
 ///   element view bind: base value, index value, name+1 (0 for `_`)
+///   tiled:   code adt field+1 tile-width row-charge-bytes region-label+1
 ///   box:     vtable index (a boxed object's vtable; `u64::MAX` when unresolved)
 ///   dyn call, stub call: see `dyn_call_row`
 ///   closure: coerce free-count free-name... body-fn+1 param-count
@@ -387,6 +401,11 @@ fn sites(world: &World, program: &Program, t: &mut Tables) -> Vec<u64> {
                             payload,
                         ]);
                     }
+                    Op::Tiled { op, .. } => {
+                        if let Some(row) = tiled_row(world, t, at, op) {
+                            rows.push(row);
+                        }
+                    }
                     Op::Closure { expr, .. } => {
                         let ExprKind::Closure { params, body, .. } = &expr.kind else {
                             continue;
@@ -523,6 +542,60 @@ fn vtab_index(vtabs: &mut Vec<Vec<u64>>, slots: Vec<u64>) -> u64 {
         vtabs.len() - 1
     });
     index as u64
+}
+
+/// The site row of a `TiledSeq` operation (`SITE_TILED`): its code, the
+/// struct and column it names, the tile width and a row's region charge
+/// (`tiled::row_charge_bytes`), and the region label of `with_region`. None
+/// for the operations the machine declines, or a struct whose layout fails
+/// (`Runtime` fails those at run time, so the machine declines them too).
+fn tiled_row(
+    world: &World,
+    t: &mut Tables,
+    at: u64,
+    op: &vesper::tiled::TiledOp,
+) -> Option<Vec<u64>> {
+    use vesper::tiled::TiledOp;
+    let (code, adt, field, label) = match op {
+        TiledOp::New { adt } => (TILED_NEW, Some(adt), None, None),
+        TiledOp::WithCapacity { adt } => (TILED_WITH_CAPACITY, Some(adt), None, None),
+        TiledOp::WithRegion { adt, region_label } => {
+            (TILED_WITH_REGION, Some(adt), None, Some(region_label))
+        }
+        TiledOp::Len => (TILED_LEN, None, None, None),
+        TiledOp::TileCount { tile_width } => {
+            return Some(vec![
+                at,
+                SITE_TILED,
+                TILED_TILE_COUNT,
+                0,
+                0,
+                u64::from(*tile_width),
+                0,
+                0,
+            ]);
+        }
+        TiledOp::Push { adt } => (TILED_PUSH, Some(adt), None, None),
+        TiledOp::Get { adt } => (TILED_GET, Some(adt), None, None),
+        TiledOp::Set { adt } => (TILED_SET, Some(adt), None, None),
+        TiledOp::ColGet { adt, field } => (TILED_COL_GET, Some(adt), Some(field), None),
+        TiledOp::ColSet { adt, field } => (TILED_COL_SET, Some(adt), Some(field), None),
+        TiledOp::LoadTileVec { .. } => return None,
+    };
+    let (mut width, mut charge) = (0, 0);
+    let mut adt_name = 0;
+    if let Some(adt) = adt {
+        let decl = world.adts.get(adt)?;
+        width = u64::from(decl.tile_width?);
+        let layout = vesper::tiled::layout_of_adt(world, decl).ok()?;
+        charge = vesper::tiled::row_charge_bytes(&layout) as u64;
+        adt_name = t.enc.name(adt);
+    }
+    let field = field.map_or(0, |f| t.enc.name(f) + 1);
+    let label = label.map_or(0, |l| t.enc.name(l) + 1);
+    Some(vec![
+        at, SITE_TILED, code, adt_name, field, width, charge, label,
+    ])
 }
 
 /// The effect-table row of a call of a function with `dyn` parameters, or of

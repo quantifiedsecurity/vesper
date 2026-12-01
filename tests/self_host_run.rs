@@ -31,6 +31,10 @@ use std::collections::BTreeMap;
 use std::sync::OnceLock;
 use vesper::check::World;
 
+/// Set to run only [`PROGRAMS`], not the corpus (a quick check of a new
+/// program).
+const PROGRAMS_ONLY_ENV: &str = "VESPER_RUN_PROGRAMS_ONLY";
+
 /// The flip gate's workload name for [`run_cost`]
 /// (scripts/ci/flip-gate/run.json).
 const GATE_WORKLOAD: &str = "run";
@@ -801,6 +805,203 @@ const PROGRAMS: &[(&str, &str)] = &[
          fn main() -> (u64, u64, u64, i64, i64) { (take(sink Note { tag: 3 }), look(in Plain { v: 9 }), take(sink Plain { v: 4 }), \
          apply(in Plain { v: 1 }, 10), apply(in Note { tag: 0 }, 10)) }",
     ),
+    (
+        // A tiled sequence returned from `main` prints as `<TiledSeq[Cell] len=N>`.
+        "tiled_result_display",
+        r#"
+tiled(8) copy struct Cell { hot v: u64, cold note: u64 }
+
+fn main() -> (TiledSeq[Cell], u64) {
+    let mut s: TiledSeq[Cell] = TiledSeq::new[Cell]();
+    s.push(Cell { v: 1, note: 2 });
+    s.push(Cell { v: 3, note: 4 });
+    (s, 7)
+}
+"#,
+    ),
+    (
+        // Tiled sequences (§12.5): rows pushed across several tiles, whole-row
+        // `get`/`set`, and the `col_get`/`col_set` columns.
+        "tiled_core_ops",
+        r#"
+copy struct Pair { a: u64, b: u64 }
+
+tiled(8) copy struct Particle {
+    hot mass: u64,
+    hot tag: u32,
+    hot active: bool,
+    cold payload: Pair,
+    cold epoch: u8,
+}
+
+fn push_range(inout s: TiledSeq[Particle], count: u64) {
+    push_rec(inout s, 0, count);
+}
+
+fn push_rec(inout s: TiledSeq[Particle], i: u64, count: u64) {
+    if i < count {
+        s.push(Particle {
+            mass: wrapping_add(i, 10),
+            tag: 1,
+            active: (i == 0 || i == 2 || i == 4),
+            payload: Pair { a: wrapping_mul(i, 2), b: wrapping_add(wrapping_mul(i, 3), 1) },
+            epoch: 7,
+        });
+        push_rec(inout s, wrapping_add(i, 1), count);
+    } else {
+        ()
+    }
+}
+
+fn main() -> u64 {
+    let mut s: TiledSeq[Particle] = TiledSeq::with_capacity[Particle](4);
+    push_range(inout s, 20);
+    s.col_set[@mass](17, 50);
+    s.col_set[@payload](17, Pair { a: 3, b: 9 });
+    let p = s.get(17);
+    let mut_row = Particle {
+        mass: wrapping_add(p.mass, wrapping_add(p.payload.a, p.payload.b)),
+        tag: 2,
+        active: false,
+        payload: Pair { a: 1, b: 1 },
+        epoch: 4,
+    };
+    s.set(0, mut_row);
+    let r0 = s.get(0);
+    let active17 = s.col_get[@active](17);
+    let bonus: u64 = if active17 { 10 } else { 5 };
+    wrapping_add(
+        wrapping_add(s.len(), s.tile_count()),
+        wrapping_add(r0.mass, wrapping_add(widen_u64(r0.epoch), wrapping_add(s.col_get[@mass](18), bonus))),
+    )
+}
+"#,
+    ),
+    (
+        // A region-bound tiled sequence charges its region for its rows.
+        "tiled_with_region",
+        r#"
+copy struct Pair { a: u64, b: u64 }
+
+tiled(8) copy struct Entry {
+    hot key: u64,
+    hot hits: u32,
+    cold meta: Pair,
+}
+
+fn bump_key(inout s.{key}: TiledSeq[Entry, arena], idx: u64, delta: u64) eff [arena: Region] {
+    let cur = s.col_get[@key](idx);
+    s.col_set[@key](idx, wrapping_add(cur, delta));
+}
+
+fn read_hits(in s.{hits}: TiledSeq[Entry, arena], idx: u64) -> u64 eff [arena: Region] {
+    wrapping_add(widen_u64(s.col_get[@hits](idx)), wrapping_add(s.len(), s.tile_count()))
+}
+
+fn main() -> u64 {
+    region arena(4096) {
+        let mut s: TiledSeq[Entry, arena] = TiledSeq::with_region[Entry](arena, 12);
+        s.push(Entry { key: 10, hits: 3, meta: Pair { a: 100, b: 200 } });
+        s.push(Entry { key: 20, hits: 4, meta: Pair { a: 300, b: 400 } });
+        bump_key(inout s, 1, 7);
+        wrapping_sub(
+            wrapping_add(s.col_get[@key](1), wrapping_add(read_hits(in s, 0), s.col_get[@meta](1).a)),
+            250
+        )
+    }
+}
+"#,
+    ),
+    (
+        // A tiled struct that is not Copy: columns read and write, rows stay put.
+        "tiled_non_copy_columns",
+        r#"
+affine struct Token { v: u64 }
+tiled(8) affine struct Slot {
+    hot id: u64,
+    hot weight: u64,
+    cold tok: Option[Token],
+}
+
+fn main() -> u64 {
+    let mut s: TiledSeq[Slot] = TiledSeq::new[Slot]();
+    s.push(Slot { id: 11, weight: 22, tok: Option::None });
+    s.col_set[@weight](0, 33);
+    wrapping_add(s.col_get[@id](0), s.col_get[@weight](0))
+}
+"#,
+    ),
+    (
+        // `get` past the end fails the run with the tiled sequence's own text.
+        "tiled_get_out_of_bounds",
+        r#"
+tiled(8) copy struct Cell { hot v: u64, cold note: u64 }
+
+fn main() -> u64 {
+    let mut s: TiledSeq[Cell] = TiledSeq::new[Cell]();
+    s.push(Cell { v: 1, note: 2 });
+    s.get(3).v
+}
+"#,
+    ),
+    (
+        "tiled_col_get_out_of_bounds",
+        r#"
+tiled(16) copy struct Cell { hot v: u64, cold note: u64 }
+
+fn main() -> u64 {
+    let s: TiledSeq[Cell] = TiledSeq::with_capacity[Cell](2);
+    s.col_get[@v](0)
+}
+"#,
+    ),
+    (
+        "tiled_set_out_of_bounds",
+        r#"
+tiled(8) copy struct Cell { hot v: u64, cold note: u64 }
+
+fn main() -> u64 {
+    let mut s: TiledSeq[Cell] = TiledSeq::new[Cell]();
+    s.set(1, Cell { v: 1, note: 2 });
+    s.len()
+}
+"#,
+    ),
+    (
+        "tiled_col_set_out_of_bounds",
+        r#"
+tiled(8) copy struct Cell { hot v: u64, cold note: u64 }
+
+fn main() -> u64 {
+    let mut s: TiledSeq[Cell] = TiledSeq::new[Cell]();
+    s.col_set[@v](0, 5);
+    s.len()
+}
+"#,
+    ),
+    (
+        // The region's bound ends the run when the rows no longer fit.
+        "tiled_region_exhausted",
+        r#"
+copy struct Pair { a: u64, b: u64 }
+
+tiled(8) copy struct Entry {
+    hot key: u64,
+    hot hits: u32,
+    cold meta: Pair,
+}
+
+fn main() -> u64 {
+    region arena(64) {
+        let mut s: TiledSeq[Entry, arena] = TiledSeq::with_region[Entry](arena, 0);
+        s.push(Entry { key: 1, hits: 1, meta: Pair { a: 1, b: 1 } });
+        s.push(Entry { key: 2, hits: 2, meta: Pair { a: 2, b: 2 } });
+        s.push(Entry { key: 3, hits: 3, meta: Pair { a: 3, b: 3 } });
+        s.len()
+    }
+}
+"#,
+    ),
 ];
 
 /// Whether the driver's `run` entry checks accept `main`
@@ -841,11 +1042,13 @@ fn programs() -> Vec<(String, World)> {
 /// `f` returns, where keeping them all took 12.3 GiB, too much for a
 /// Claude cloud session (#3050).
 fn for_each_case(mut f: impl FnMut(&str, &World)) {
-    for_each_corpus_case(|_, c| {
-        if runnable(&c.world) {
-            f(&c.name, &c.world);
-        }
-    });
+    if std::env::var_os(PROGRAMS_ONLY_ENV).is_none() {
+        for_each_corpus_case(|_, c| {
+            if runnable(&c.world) {
+                f(&c.name, &c.world);
+            }
+        });
+    }
     for (name, world) in programs() {
         f(&name, &world);
     }

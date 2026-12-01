@@ -26,6 +26,10 @@ pub const TILED_SEQ_TYPE: &str = "TiledSeq";
 pub const SUPPORTED_WIDTHS: [u32; 4] = [8, 16, 32, 64];
 /// Cache-line alignment for each hot column inside a tile.
 pub const CACHE_LINE_BYTES: usize = 64;
+/// Bytes in a cold slab word.
+pub const COLD_WORD_BYTES: usize = 8;
+/// The least a row charges its region.
+pub const MIN_ROW_CHARGE_BYTES: usize = 8;
 
 /// Compiled AoSoA layout of one `tiled(N) struct`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -157,6 +161,16 @@ pub fn hot_vector_shape(elem_ty: &Type, tile_width: u32) -> Option<Shape> {
 
 pub fn round_up_64(bytes: usize) -> usize {
     (bytes + (CACHE_LINE_BYTES - 1)) & !(CACHE_LINE_BYTES - 1)
+}
+
+/// The bytes one row of a tiled struct charges its region: its share of a
+/// tile's hot columns plus its cold words, at least one slot.
+pub fn row_charge_bytes(layout: &TiledLayout) -> usize {
+    let hot_per_row = layout
+        .tile_stride_bytes
+        .div_ceil(layout.tile_width as usize);
+    let cold_per_row = layout.cold_words_per_row * COLD_WORD_BYTES;
+    (hot_per_row + cold_per_row).max(MIN_ROW_CHARGE_BYTES)
 }
 
 /// Derive the 64-byte cache-line AoSoA layout and segregated cold slab layout

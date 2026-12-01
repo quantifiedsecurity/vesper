@@ -162,6 +162,78 @@ pub fn region_end(inout machine: M, handler: Fr) {
     machine.book_ids.truncate(wrapping_sub(machine.book_ids.len(), 1));
 }
 
+// `Regions::open` of block `id` of the handler at stack index `found` when
+// it is not open yet; false after failing when the handler has no region.
+pub fn region_ensure_open(inout machine: M, found: u64) -> bool {
+    let handler = stack_at(in machine, found);
+    if book_of(in machine, handler.serial) != NONE64 {
+        return true;
+    }
+    let capacity = site_word(in machine, add(handler.func_index, HS_REGION));
+    if capacity == 0 {
+        fail(inout machine, "region capability is no longer active");
+        return false;
+    }
+    region_open(inout machine, handler.serial, capacity);
+    true
+}
+
+// Whether region `id` is open (`Regions::is_open`).
+pub fn region_is_open(in machine: M, id: u64) -> bool {
+    book_of(in machine, id) != NONE64
+}
+
+// `Regions::alloc(id, size, None)` for the rows of a tiled sequence: reserves
+// `slot_bytes(size)` bytes of the open region `id`. The block's box table
+// gains an entry for them, as the Rust store's does, which holds no payload.
+pub fn region_charge(inout machine: M, id: u64, size: u64) {
+    let index = book_of(in machine, id);
+    if index == NONE64 {
+        fail(inout machine, "region capability is no longer active");
+        return;
+    }
+    lift_book(inout machine, index);
+    let mut book = match machine.books.pop() {
+        Option::Some(found_book) => found_book,
+        Option::None => {
+            fail(inout machine, "region capability is no longer active");
+            return;
+        },
+    };
+    let bytes = slot_bytes(size);
+    let mut placed = book_alloc(inout book, bytes, SLOT_ALIGN, KIND_BYTES, 0, false, 0, 0);
+    match placed {
+        Placed::Need { cap, align } => {
+            placed = book_alloc(
+                inout book,
+                bytes,
+                SLOT_ALIGN,
+                KIND_BYTES,
+                0,
+                false,
+                REGION_CHUNK_BASE,
+                cap
+            );
+        },
+        _ => {},
+    }
+    match placed {
+        Placed::Done { slot, serial, addr, pending } => {
+            machine.rboxes.push(Rb {
+                region: id,
+                slot: slot,
+                serial: serial,
+                value: undef(),
+                present: true
+            });
+        },
+        Placed::Need { cap, align } =>
+            region_fail(inout machine, "region bound exhausted: ", Fault::SizeOverflow, false),
+        Placed::Fail(f) => region_fail(inout machine, "region bound exhausted: ", f, false),
+    }
+    machine.books.push(sink book);
+}
+
 // `{e:?}` of the `AllocError` (or, from `checkpoint`, the `RegionError`) a
 // book fault stands for (`port::region_error`).
 fn put_fault(inout r#out: ChunkSeq[u8], f: Fault, from_checkpoint: bool) {

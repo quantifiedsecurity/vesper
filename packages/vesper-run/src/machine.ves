@@ -43,6 +43,7 @@ use self::wide::{
     shift_wide, signed_of
 };
 use self::regions::{Rb, Rm, region_end, region_perform, value_layout_size};
+use self::tiled::{Ts, tiled_adt, tiled_op, tiled_site};
 use self::bytes::{
     SQ_SUM_BE16, SQ_BYTES_EQ, SQ_BYTES_CMP, SQ_FIND_BYTE, SQ_FIND_EITHER, SQ_FIND_NOT_IN,
     SQ_EQ_IGNORE_CASE, SQ_EXTEND_LOWERCASE, SQ_MAKE_LOWERCASE, SQ_TRY_MAKE_LOWERCASE,
@@ -153,6 +154,7 @@ const SITE_DYN_CALL: u64 = 5;
 const SITE_STUB_CALL: u64 = 6;
 const SITE_BOX: u64 = 7;
 const SITE_ELEMENT_BIND: u64 = 8;
+pub const SITE_TILED: u64 = 9;
 // `#` starts an element segment; no index past this fits a sequence.
 const ELEMENT_MARK: u8 = 35;
 pub const ASCII_ZERO: u8 = 48;
@@ -418,6 +420,8 @@ pub struct M {
     book_ids: ChunkSeq[u64],
     rboxes: ChunkSeq[Rb],
     rmarks: ChunkSeq[Rm],
+    // Region-bound tiled sequences (`TiledSeq[T, r]`).
+    tiles: ChunkSeq[Ts],
     region_sym: u32,
     index_field_sym: u32,
     // Layouts of region payloads whose call type does not fix their size.
@@ -546,6 +550,7 @@ pub fn machine_new(sink ctx: Ctx, sink program: Program, fuel: u64) -> M {
         book_ids: ChunkSeq::new[u64](),
         rboxes: ChunkSeq::new[Rb](),
         rmarks: ChunkSeq::new[Rm](),
+        tiles: ChunkSeq::new[Ts](),
         region_sym: 0,
         index_field_sym: 0,
         layouts: layouts_new(),
@@ -832,6 +837,16 @@ pub fn read_sites(inout machine: M, inout reader: Reader, in bytes: Slice[u8]) {
                     opt_name_word(in machine, raw_name)
                 }
             );
+        } else if kind == SITE_TILED {
+            machine.sites.push(reader.word(in bytes));
+            let adt = name_word(in machine, reader.word(in bytes));
+            machine.sites.push(adt);
+            let field = opt_name_word(in machine, reader.word(in bytes));
+            machine.sites.push(field);
+            machine.sites.push(reader.word(in bytes));
+            machine.sites.push(reader.word(in bytes));
+            let label = opt_name_word(in machine, reader.word(in bytes));
+            machine.sites.push(label);
         } else if kind == SITE_BOX {
             machine.sites.push(reader.word(in bytes));
         } else if kind == SITE_STUB_CALL {
@@ -2165,11 +2180,7 @@ fn type_ok(in machine: M, ty: u32, depth: u64) -> bool {
     if node.kind == TyKind::Named {
         let name = node.name;
         let known = machine.ctx.world.k;
-        if name == known.tiled_seq
-            || name == known.vec
-            || name == known.mask
-            || name == known.dyn_
-        {
+        if name == known.vec || name == known.mask || name == known.dyn_ {
             return false;
         }
     }
@@ -2912,8 +2923,12 @@ pub fn scan(inout machine: M) {
                             );
                         }
                     }
+                } else if op == Op::Tiled {
+                    if tiled_site(in machine, inst_id) == NONE64 {
+                        decline(inout machine, "a tiled operation in ", fn_info.name);
+                    }
                 } else {
-                    decline(inout machine, "a vector or tiled operation in ", fn_info.name);
+                    decline(inout machine, "a vector operation in ", fn_info.name);
                 }
             }
             if block.term == Term::Match {
@@ -3046,7 +3061,14 @@ fn display(in machine: M, value: Val, inout r#out: ChunkSeq[u8], depth: u64) {
     } else if value.tag == T_CLOS {
         put(inout r#out, "<closure>");
     } else if value.tag == T_SEQ {
-        put(inout r#out, "<ChunkSeq len=");
+        let adt = tiled_adt(in machine, value.payload);
+        if adt == NONE32 {
+            put(inout r#out, "<ChunkSeq len=");
+        } else {
+            put(inout r#out, "<TiledSeq[");
+            put_sym(inout r#out, in machine.ctx.names, adt);
+            put(inout r#out, "] len=");
+        }
         push_decimal(inout r#out, sq_at(in machine, value.payload).len);
         put(inout r#out, ">");
     } else if value.tag == T_SLICE {
@@ -4986,6 +5008,15 @@ fn step(inout machine: M) {
             raise(inout machine, P_INDEX);
             return;
         }
+    } else if op == Op::Tiled {
+        let n = collect_args(inout machine, inc(operand_at));
+        if machine.failed {
+            return;
+        }
+        result = tiled_op(inout machine, tiled_site(in machine, inst_id));
+        if machine.failed || machine.declined {
+            return;
+        }
     } else if op == Op::Index {
         let index_value = get(inout machine, machine.program.op(inc(operand_at)));
         if machine.failed {
@@ -5581,7 +5612,7 @@ fn sl_at(in machine: M, id: u64) -> Sl {
     }
 }
 
-fn new_seq(inout machine: M) -> Val {
+pub fn new_seq(inout machine: M) -> Val {
     let id = machine.seqs.len();
     machine.seqs.push(Sq { at: machine.seq_items.len(), len: 0, cap: 0 });
     Val { tag: T_SEQ, payload: id }
@@ -6458,7 +6489,7 @@ fn find_handler(inout machine: M, key: u64, effect: u32) -> u64 {
 // innermost handler installed with that label, where an evidence frame's
 // whole-handler entries come before the frames below it. NONE64 when there
 // is none.
-fn find_labelled(inout machine: M, label: u64) -> u64 {
+pub fn find_labelled(inout machine: M, label: u64) -> u64 {
     let mut i = machine.stack.len();
     loop {
         if i == 0 {
