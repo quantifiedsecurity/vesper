@@ -90,6 +90,7 @@ unsafe extern "C" {
     fn vesper_migrate_migrate_rust_mod_action(is_pub_mod: i64, has_path: i64, is_conditional: i64, has_inline: i64, resolve: i64, flat_is_file: i64) -> i64;
     fn vesper_migrate_migrate_rust_note_targets_raw_ptr(name_matches: i64, is_raw_ptr: i64) -> i64;
     fn vesper_migrate_migrate_rust_owned_param_mode(is_copy_value: i64, is_copy_enum: i64) -> i64;
+    fn vesper_migrate_migrate_rust_param_use_safe_name(is_receiver: i64) -> i64;
     fn vesper_migrate_migrate_rust_parse_array_len(is_lit_int: i64, digits: *mut u64, out_val: *mut u64) -> i64;
     fn vesper_migrate_migrate_rust_pat_check(is_ident: i64, has_by_ref: i64, has_subpat: i64) -> i64;
     fn vesper_migrate_migrate_rust_path_arity_check(path_tag: i64, arg_count: i64, args_contain_borrow: i64, has_self_ty: i64) -> i64;
@@ -827,6 +828,15 @@ pub fn migrate_rust_owned_param_mode(is_copy_value: bool, is_copy_enum: bool) ->
     // every handle passed is owned or borrowed as its mode requires.
     let raw = unsafe { vesper_migrate_migrate_rust_owned_param_mode(is_copy_value as i64, is_copy_enum as i64) };
     raw as u8
+}
+
+/// Calls `migrate_rust_param_use_safe_name` of the Vesper library `migrate` (`vesper_migrate_migrate_rust_param_use_safe_name`).
+pub fn migrate_rust_param_use_safe_name(is_receiver: bool) -> bool {
+    // SAFETY: `vesper_migrate_migrate_rust_param_use_safe_name` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_migrate_migrate_rust_param_use_safe_name(is_receiver as i64) };
+    raw != 0
 }
 
 /// Calls `migrate_rust_parse_array_len` of the Vesper library `migrate` (`vesper_migrate_migrate_rust_parse_array_len`).

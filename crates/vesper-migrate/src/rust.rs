@@ -1622,10 +1622,14 @@ impl Analyzer {
                 skip_len = None;
                 continue;
             }
-            let pname = if p.receiver {
-                p.name.clone()
-            } else {
+            #[cfg(feature = "vesper-port")]
+            let use_safe = crate::binding::migrate_rust_param_use_safe_name(p.receiver);
+            #[cfg(not(feature = "vesper-port"))]
+            let use_safe = !p.receiver;
+            let pname = if use_safe {
                 safe[index].clone()
+            } else {
+                p.name.clone()
             };
             match &p.ty {
                 RTy::Raw { mutable, inner } => {
