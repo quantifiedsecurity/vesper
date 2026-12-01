@@ -500,6 +500,10 @@ const SEQ_FREE: Str = "vesper_seq_free";
 const DISPATCH_TRAP: u32 = 4;
 // No slot.
 const NONE64: u64 = 18446744073709551615;
+
+// The size word of an `inout` call whose small enum result is kept in
+// registers (`scalar_call_words`): the planner's result words follow.
+const KEPT_RESULT: u64 = 18446744073709551614;
 const INST_ICONST: u64 = 16;
 const INST_F64CONST: u64 = 17;
 const INST_ISA_SUPPORTED: u64 = 18;
@@ -5571,6 +5575,9 @@ impl Body {
                 return false;
             }
             let mut result = Value { id: invalid() };
+            let mut kept_results: ChunkSeq[u32] = ChunkSeq::new[u32]();
+            let mut kept_index: ChunkSeq[u64] = ChunkSeq::new[u64]();
+            let mut kept_kind: ChunkSeq[u64] = ChunkSeq::new[u64]();
             if sret_call {
                 let home = self.home_pointer(inout b, in m, dest);
                 result = if !is_invalid(home) {
@@ -5604,6 +5611,21 @@ impl Body {
                 } else {
                     let _ = ins_call(inout b, fun, in args.as_slice());
                 }
+            } else if words_call && size == KEPT_RESULT {
+                // A kept enum result (`scalar_call_words`): the call, then
+                // the borrowed locals restored below, then the words coerced
+                // and defined as `INST_WORDS_CALL` does.
+                let fun = import_function(inout b, inout m, callee);
+                let _ = ins_call(inout b, fun, in args.as_slice());
+                let nw = w.next();
+                for k in 0..nw {
+                    kept_results.push(inst_result(inout b, wrapping_u32(k)).id);
+                    kept_index.push(w.next());
+                    kept_kind.push(w.next());
+                }
+                // The walk's zero for the call's own value comes before the
+                // restores.
+                result = ins_iconst(inout b, ty_i64(), 0);
             } else if words_call {
                 let fun = import_function(inout b, inout m, callee);
                 let _ = ins_call(inout b, fun, in args.as_slice());
@@ -5655,6 +5677,15 @@ impl Body {
                 if address != invalid() {
                     let destination = use_var(inout b, Var { id: address });
                     ins_store(inout b, PLAIN, value, destination, 0);
+                }
+            }
+            if kept_results.len() != 0 {
+                for k in 0..kept_results.len() {
+                    let raw = Value { id: at32(in kept_results, k) };
+                    let v = body_coerce(inout b, raw, at64(in kept_kind, k), self.optimize);
+                    let index = at64(in kept_index, k);
+                    let ok = self.values.try_set(index, v.id);
+                    def_var(inout b, var_at(in self.registers, index), v);
                 }
             }
             result

@@ -839,6 +839,10 @@ pub const FUSED_SPLIT_LOCAL: u64 = 18446744073709551614;
 const NONE32: u32 = 4294967295;
 const NONE64: u64 = 18446744073709551615;
 
+// The size word of an `inout` call whose small enum result is kept in
+// registers (`scalar_call_words`): no storage, the result words follow.
+const KEPT_RESULT: u64 = 18446744073709551614;
+
 // The terminator codes (`Term`) the plan writes.
 const TERM_RETURN: u64 = 0;
 const TERM_JUMP: u64 = 1;
@@ -4460,16 +4464,18 @@ impl Gen {
                         // a scalar result).
                         let fails = kind == INST_FAIL_CALL;
                         let product = self.body_lane(i.ty) == LANE_PRODUCT;
-                        if kind == INST_WORDS_CALL {
-                            return false;
-                        }
+                        // A kept enum result (`scalar_call_words`) is no stored
+                        // aggregate: its size word is KEPT_RESULT, the words follow.
+                        let kept_call = kind == INST_WORDS_CALL;
 
                         kind = INST_INOUT_CALL;
                         if !self.body_inout_args(in h, i, n, inout ops, inout extra) {
                             return false;
                         }
                         extra.push(
-                            if product {
+                            if kept_call {
+                                KEPT_RESULT
+                            } else if product {
                                 self.body_product_size(i.ty)
                             } else {
                                 0
@@ -4545,7 +4551,7 @@ impl Gen {
                     }
                     // The result's words (`Codegen::scalar_call_words`): each
                     // word value and the kind it is coerced to.
-                    if kind == INST_WORDS_CALL {
+                    if kind == INST_WORDS_CALL || (kind == INST_INOUT_CALL && kept != 0) {
                         extra.push(kept);
                         for k in 0..kept {
                             let word = self.body_word(in h, dest, k);
@@ -4564,7 +4570,11 @@ impl Gen {
         // A kept enum is only made by a call or an `Option` result of a
         // sequence operation (`body_option`) and returned: any other
         // instruction that names one is left to the walk.
-        if kept != 0 && kind != INST_WORDS_CALL && kind != INST_SEQ {
+        if kept != 0
+            && kind != INST_WORDS_CALL
+            && kind != INST_INOUT_CALL
+            && kind != INST_SEQ
+        {
             return false;
         }
         for k in 0..ops.len() {

@@ -11426,3 +11426,77 @@ fn vesper_bind_fields_bodies_match() {
         assert!(total.is_clean(), "{}", total.summary());
     });
 }
+
+/// A callee that borrows a scalar local `inout` and returns a small enum as
+/// words in registers (why-marker 11, ignis `graph_plan`): the call, the
+/// borrowed local restored, then the words defined. Recursion keeps the
+/// calls from being inlined.
+const INOUT_ENUM_WORDS: &str = "
+enum Step {
+    Done,
+    Next(u64)
+}
+fn advance(inout count: u64, x: u64, depth: u64) -> Step {
+    count = wrapping_add(count, 1);
+    if depth > 0 {
+        advance(inout count, x, wrapping_sub(depth, 1))
+    } else if x > 100 {
+        Step::Done
+    } else {
+        Step::Next(wrapping_mul(x, 2))
+    }
+}
+fn find(inout count: u64, x: u64) -> Option[u64] {
+    count = wrapping_add(count, 2);
+    if x > 50 {
+        Option::None
+    } else if x > 3 {
+        Option::Some(wrapping_add(x, count))
+    } else {
+        find(inout count, wrapping_add(x, 5))
+    }
+}
+fn walk(n: u64) -> u64 {
+    let mut count: u64 = 0;
+    let first = match advance(inout count, n, 2) {
+        Step::Done => 1,
+        Step::Next(v) => v,
+    };
+    let second = match find(inout count, n) {
+        Option::Some(v) => v,
+        Option::None => 0,
+    };
+    wrapping_add(wrapping_add(first, second), count)
+}
+fn main() -> u64 {
+    wrapping_add(walk(2), wrapping_add(walk(70), walk(200)))
+}
+";
+
+const INOUT_ENUM_WORDS_FUNCTIONS: &[&str] = &["walk"];
+
+/// Builds of `walk`: two worlds, each optimized and not. The kept words
+/// exist on the optimize path only, so the others were emitted before.
+const INOUT_ENUM_WORDS_BUILDS: usize = 4;
+
+#[test]
+fn vesper_inout_enum_words_match() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(INOUT_ENUM_WORDS);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        EMITTED_NAMES.with(|n| n.borrow_mut().clear());
+        let total = both("inout_enum_words", &checked.world, true);
+        let names = EMITTED_NAMES.with(|n| n.take());
+        eprintln!("inout_enum_words: {}; emitted {names:?}", total.summary());
+        for f in INOUT_ENUM_WORDS_FUNCTIONS {
+            let builds = names.iter().filter(|n| *n == f).count();
+            assert!(
+                builds >= INOUT_ENUM_WORDS_BUILDS,
+                "{f} came from Vesper in {builds} builds ({names:?})"
+            );
+        }
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
