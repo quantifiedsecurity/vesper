@@ -788,19 +788,6 @@ impl Analyzer {
                         ));
                     }
                 }
-                if args.iter().any(RTy::contains_borrow) {
-                    return Err((
-                        RefusalReason::BorrowingType,
-                        format!("`{name}` holds a borrow"),
-                    ));
-                }
-                let scalar = |s| {
-                    if args.is_empty() {
-                        Ok(RTy::Scalar(s))
-                    } else {
-                        Err((RefusalReason::UnsupportedType, "generic scalar".to_string()))
-                    }
-                };
                 #[cfg(feature = "vesper-port")]
                 let path_tag = crate::binding::migrate_rust_path_type_tag(name.as_bytes());
                 #[cfg(not(feature = "vesper-port"))]
@@ -831,39 +818,72 @@ impl Analyzer {
                         }
                     }
                 };
-                match path_tag {
+                let args_contain_borrow = args.iter().any(RTy::contains_borrow);
+                #[cfg(feature = "vesper-port")]
+                let arity_status = crate::binding::migrate_rust_path_arity_check(
+                    path_tag,
+                    args.len() as u64,
+                    args_contain_borrow,
+                    self_ty.is_some(),
+                );
+                #[cfg(not(feature = "vesper-port"))]
+                let arity_status = if args_contain_borrow {
+                    1u8
+                } else if (1..=9).contains(&path_tag) && !args.is_empty() {
+                    2
+                } else if (path_tag == 15 && !args.is_empty())
+                    || (path_tag == 16 && args.len() != 1)
+                    || (path_tag == 17 && args.len() != 2)
+                {
+                    4
+                } else if path_tag == 18 && self_ty.is_none() {
+                    3
+                } else {
+                    0
+                };
+                match arity_status {
+                    1 => {
+                        return Err((
+                            RefusalReason::BorrowingType,
+                            format!("`{name}` holds a borrow"),
+                        ));
+                    }
+                    2 => {
+                        return Err((RefusalReason::UnsupportedType, "generic scalar".to_string()));
+                    }
+                    3 => {
+                        return Err((
+                            RefusalReason::UnsupportedType,
+                            "`Self` outside an impl".into(),
+                        ));
+                    }
+                    _ => {}
+                }
+                let effective_tag = if arity_status == 4 { 19 } else { path_tag };
+                match effective_tag {
                     0 => {
                         return Err((
                             RefusalReason::InteriorMutability,
                             format!("`{name}` permits mutation through a shared reference"),
                         ));
                     }
-                    1 => scalar(Scalar::U8)?,
-                    2 => scalar(Scalar::I8)?,
-                    3 => scalar(Scalar::U16)?,
-                    4 => scalar(Scalar::I16)?,
-                    5 => scalar(Scalar::U32)?,
-                    6 => scalar(Scalar::I32)?,
-                    7 => scalar(Scalar::U64)?,
-                    8 => scalar(Scalar::I64)?,
-                    9 => scalar(Scalar::Usize)?,
+                    1 => RTy::Scalar(Scalar::U8),
+                    2 => RTy::Scalar(Scalar::I8),
+                    3 => RTy::Scalar(Scalar::U16),
+                    4 => RTy::Scalar(Scalar::I16),
+                    5 => RTy::Scalar(Scalar::U32),
+                    6 => RTy::Scalar(Scalar::I32),
+                    7 => RTy::Scalar(Scalar::U64),
+                    8 => RTy::Scalar(Scalar::I64),
+                    9 => RTy::Scalar(Scalar::Usize),
                     10 => RTy::Bool,
                     11 => RTy::Str,
                     12 => RTy::Prim("isize".into(), RefusalReason::PlatformDependentWidth),
                     13 => RTy::Prim(name.clone(), RefusalReason::UnsupportedType),
                     14 => RTy::Prim(name.clone(), RefusalReason::Floating),
-                    15 if args.is_empty() => RTy::Std("String".into(), vec![]),
-                    16 if args.len() == 1 => RTy::Std(name.clone(), args),
-                    17 if args.len() == 2 => RTy::Std(name.clone(), args),
-                    18 => match self_ty {
-                        Some(s) => RTy::Named(s.to_owned()),
-                        None => {
-                            return Err((
-                                RefusalReason::UnsupportedType,
-                                "`Self` outside an impl".into(),
-                            ));
-                        }
-                    },
+                    15 => RTy::Std("String".into(), vec![]),
+                    16 | 17 => RTy::Std(name.clone(), args),
+                    18 => RTy::Named(self_ty.expect("arity_status checked self_ty").to_owned()),
                     _ => {
                         let is_local_path = p.path.segments.len() == 1
                             || p.path.segments.first().is_some_and(|s| {
