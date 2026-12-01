@@ -2053,7 +2053,10 @@ impl MetadataLengthCheck<'_> {
 }
 
 fn hex_digest(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+    const HEX_PAIR_STRIDE: usize = 2;
+    let mut out = vec![0u8; bytes.len() * HEX_PAIR_STRIDE];
+    binding::tuf_hex_digest(bytes, &mut out);
+    String::from_utf8(out).unwrap_or_default()
 }
 fn validate_checkpoint(
     old: &Checkpoint,
@@ -2714,6 +2717,56 @@ mod tests {
         ratios.sort_by(|a, b| a.partial_cmp(b).unwrap());
         println!(
             "tuf::normalize_expires port/rust median {:.3}x [{:.3}, {:.3}]",
+            ratios[EPOCHS / 2],
+            ratios[0],
+            ratios[EPOCHS - 1]
+        );
+    }
+
+    fn hex_digest_reference(bytes: &[u8]) -> String {
+        bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+    }
+
+    #[test]
+    fn vesper_hex_digest_matches_reference() {
+        let cases: [&[u8]; 4] = [
+            b"",
+            b"\x00",
+            b"\x01\x09\x0a\x0f\x10\x9f\xa0\xff",
+            &[0x5a; 32],
+        ];
+        for bytes in cases {
+            assert_eq!(hex_digest(bytes), hex_digest_reference(bytes));
+        }
+    }
+
+    #[test]
+    #[ignore = "ABBA benchmark"]
+    fn abba_hex_digest() {
+        const ITERS: usize = 5000;
+        const EPOCHS: usize = 15;
+        let bytes = [0xab_u8; 32];
+        let time = |f: &dyn Fn()| {
+            let t = std::time::Instant::now();
+            for _ in 0..ITERS {
+                f();
+            }
+            t.elapsed().as_secs_f64()
+        };
+        let port = || {
+            std::hint::black_box(hex_digest(std::hint::black_box(&bytes)));
+        };
+        let rust = || {
+            std::hint::black_box(hex_digest_reference(std::hint::black_box(&bytes)));
+        };
+        let mut ratios = Vec::new();
+        for _ in 0..EPOCHS {
+            let (a1, b1, b2, a2) = (time(&port), time(&rust), time(&rust), time(&port));
+            ratios.push((a1 + a2) / (b1 + b2));
+        }
+        ratios.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        println!(
+            "tuf::hex_digest port/rust median {:.3}x [{:.3}, {:.3}]",
             ratios[EPOCHS / 2],
             ratios[0],
             ratios[EPOCHS - 1]
