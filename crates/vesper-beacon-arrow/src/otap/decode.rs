@@ -818,9 +818,17 @@ fn lists<T: ArrowPrimitiveType>(
         _ => Err(DecodeError::ColumnType(c.name)),
     }
 }
+const DOMAIN_OK: u64 = 0;
+
 fn time(v: Option<i64>, name: &'static str) -> Result<Option<u64>, DecodeError> {
-    v.map(|t| u64::try_from(t).map_err(|_| DecodeError::NegativeTime(name)))
-        .transpose()
+    v.map(|t| {
+        if crate::binding::otap_check_nonneg_time(t) != DOMAIN_OK {
+            Err(DecodeError::NegativeTime(name))
+        } else {
+            Ok(t as u64)
+        }
+    })
+    .transpose()
 }
 
 // ------------------------------------------------------------------ ids

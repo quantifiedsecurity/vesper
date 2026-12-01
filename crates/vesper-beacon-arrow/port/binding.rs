@@ -14,7 +14,10 @@ unsafe extern "C" {
     fn vesper_beacon_arrow_otap_attr_fingerprint_str(bytes: *mut u64, out: *mut u64) -> i64;
     fn vesper_beacon_arrow_otap_attr_key_check(key: *mut u64, max_key_bytes: i64) -> i64;
     fn vesper_beacon_arrow_otap_attr_shape_check(depth: i64, nodes: i64, max_depth: i64, max_nodes: i64) -> i64;
+    fn vesper_beacon_arrow_otap_be_u128(hi: i64, lo: i64, width: i64, out: *mut u64) -> i64;
     fn vesper_beacon_arrow_otap_cbor_scan(bytes: *mut u64, budget: i64, node_weight: i64, max_depth: i64) -> i64;
+    fn vesper_beacon_arrow_otap_check_nonneg_time(t: i64) -> i64;
+    fn vesper_beacon_arrow_otap_check_signed_i64(value: i64) -> i64;
     fn vesper_beacon_arrow_otap_checked_total(counts: *mut u64, start: i64, total: *mut u64) -> i64;
     fn vesper_beacon_arrow_otap_delta_decode(values: *mut u64, valid: *mut u64, max_id: i64, out: *mut u64) -> i64;
     fn vesper_beacon_arrow_otap_delta_encode(ids: *mut u64, valid: *mut u64, out: *mut u64) -> i64;
@@ -73,12 +76,39 @@ pub fn otap_attr_shape_check(depth: u64, nodes: u64, max_depth: u64, max_nodes: 
     raw as u64
 }
 
+/// Calls `otap_be_u128` of the Vesper library `beacon_arrow` (`vesper_beacon_arrow_otap_be_u128`).
+pub fn otap_be_u128(hi: u64, lo: u64, width: u64, out: &mut [u8]) -> u64 {
+    // SAFETY: `vesper_beacon_arrow_otap_be_u128` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice_mut(out, |view_out| unsafe { vesper_beacon_arrow_otap_be_u128(hi as i64, lo as i64, width as i64, view_out) });
+    raw as u64
+}
+
 /// Calls `otap_cbor_scan` of the Vesper library `beacon_arrow` (`vesper_beacon_arrow_otap_cbor_scan`).
 pub fn otap_cbor_scan(bytes: &[u8], budget: u64, node_weight: u64, max_depth: u64) -> u64 {
     // SAFETY: `vesper_beacon_arrow_otap_cbor_scan` has exactly this signature in the export ABI; every
     // pointer is a live, writable buffer of the size the ABI requires, and
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_slice(bytes, |view_bytes| unsafe { vesper_beacon_arrow_otap_cbor_scan(view_bytes, budget as i64, node_weight as i64, max_depth as i64) });
+    raw as u64
+}
+
+/// Calls `otap_check_nonneg_time` of the Vesper library `beacon_arrow` (`vesper_beacon_arrow_otap_check_nonneg_time`).
+pub fn otap_check_nonneg_time(t: i64) -> u64 {
+    // SAFETY: `vesper_beacon_arrow_otap_check_nonneg_time` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_beacon_arrow_otap_check_nonneg_time(t as i64) };
+    raw as u64
+}
+
+/// Calls `otap_check_signed_i64` of the Vesper library `beacon_arrow` (`vesper_beacon_arrow_otap_check_signed_i64`).
+pub fn otap_check_signed_i64(value: u64) -> u64 {
+    // SAFETY: `vesper_beacon_arrow_otap_check_signed_i64` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_beacon_arrow_otap_check_signed_i64(value as i64) };
     raw as u64
 }
 

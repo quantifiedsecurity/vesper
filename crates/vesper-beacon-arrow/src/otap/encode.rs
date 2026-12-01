@@ -702,8 +702,13 @@ impl StreamSet {
     }
 }
 
+const DOMAIN_OK: u64 = 0;
+
 pub(crate) fn signed(value: u64, column: &'static str) -> Result<i64, EncodeError> {
-    i64::try_from(value).map_err(|_| EncodeError::ValueOutOfRange { column })
+    if crate::binding::otap_check_signed_i64(value) != DOMAIN_OK {
+        return Err(EncodeError::ValueOutOfRange { column });
+    }
+    Ok(value as i64)
 }
 
 // ------------------------------------------------------------------ id encodings
@@ -1112,7 +1117,13 @@ fn default_group<T: Clone>(items: &[T]) -> [ResourceGroup<T>; 1] {
 
 /// The low `width` bytes of `v`, big-endian (an id column value).
 pub(crate) fn be(v: impl Into<u128>, width: usize) -> Vec<u8> {
-    v.into().to_be_bytes()[size_of::<u128>() - width..].to_vec()
+    let v = v.into();
+    let hi = (v >> u64::BITS) as u64;
+    let lo = v as u64;
+    let mut out = vec![0u8; width];
+    let written = crate::binding::otap_be_u128(hi, lo, width as u64, &mut out);
+    debug_assert_eq!(written as usize, width);
+    out
 }
 
 fn plan_traces(
