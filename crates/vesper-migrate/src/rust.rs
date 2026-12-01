@@ -296,11 +296,29 @@ fn item_attrs(item: &Item) -> Option<(&[Attribute], String)> {
 
 fn no_mangle(attrs: &[Attribute]) -> bool {
     attrs.iter().any(|a| {
-        a.path().is_ident("no_mangle")
-            || (a.path().is_ident("unsafe")
-                && a.meta
-                    .require_list()
-                    .is_ok_and(|l| l.tokens.to_string().trim() == "no_mangle"))
+        let Some(ident) = a.path().get_ident() else {
+            return false;
+        };
+        let path_s = ident.to_string();
+        let inner = a
+            .meta
+            .require_list()
+            .ok()
+            .map(|l| l.tokens.to_string().trim().to_owned());
+        let has_inner = inner.is_some();
+        let inner_s = inner.as_deref().unwrap_or("");
+        #[cfg(feature = "vesper-port")]
+        {
+            crate::binding::migrate_rust_is_no_mangle_attr(
+                path_s.as_bytes(),
+                inner_s.as_bytes(),
+                has_inner,
+            )
+        }
+        #[cfg(not(feature = "vesper-port"))]
+        {
+            path_s == "no_mangle" || (path_s == "unsafe" && has_inner && inner_s == "no_mangle")
+        }
     })
 }
 
