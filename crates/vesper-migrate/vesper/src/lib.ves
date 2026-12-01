@@ -2353,3 +2353,110 @@ pub fn migrate_render_vsys_wire_struct(
     );
     copy_str(in " }\n", inout r#out, pos)
 }
+
+fn c_eval_u64_in_i32(v: u64) -> bool {
+    // 0xFFFF_FFFF_8000_0000 == -2147483648 in two's complement u64.
+    v <= 2147483647 || v >= 18446744071562067968
+}
+
+pub fn migrate_c_eval_int_literal(
+    radix: u8,
+    in digits: Slice[u8],
+    inout out_val: Slice[u64],
+) -> bool {
+    if out_val.len() == 0 {
+        return false;
+    }
+    if radix != 2 && radix != 8 && radix != 10 && radix != 16 {
+        return false;
+    }
+    let r = widen_u64(radix);
+    let max_i32: u64 = 2147483647;
+    let mut acc: u64 = 0;
+    let mut i: u64 = 0;
+    while i < digits.len() {
+        let b = match digits.try_get(i) {
+            Some(v) => v,
+            None => {
+                return false;
+            }
+        };
+        let mut valid = true;
+        let mut d: u64 = 0;
+        if b >= 48 && b <= 57 {
+            d = wrapping_sub(widen_u64(b), 48);
+        } else if b >= 97 && b <= 102 {
+            d = wrapping_sub(widen_u64(b), 87);
+        } else if b >= 65 && b <= 70 {
+            d = wrapping_sub(widen_u64(b), 55);
+        } else {
+            valid = false;
+        }
+        if !valid || d >= r {
+            return false;
+        }
+        let next_acc = wrapping_add(wrapping_mul(acc, r), d);
+        if next_acc > max_i32 {
+            return false;
+        }
+        acc = next_acc;
+        i = wrapping_add(i, 1);
+    }
+    let _ = out_val.try_set(0, acc);
+    true
+}
+
+pub fn migrate_c_eval_unary(
+    is_minus: bool,
+    v: u64,
+    inout out_val: Slice[u64],
+) -> bool {
+    if out_val.len() == 0 || !c_eval_u64_in_i32(v) {
+        return false;
+    }
+    let res = if is_minus { wrapping_sub(0, v) } else { v };
+    if !c_eval_u64_in_i32(res) {
+        return false;
+    }
+    let _ = out_val.try_set(0, res);
+    true
+}
+
+pub fn migrate_c_eval_binary(
+    op: u8,
+    l: u64,
+    r: u64,
+    inout out_val: Slice[u64],
+) -> bool {
+    if out_val.len() == 0 || !c_eval_u64_in_i32(l) || !c_eval_u64_in_i32(r) {
+        return false;
+    }
+    let mut res: u64 = 0;
+    if op == 0 {
+        res = wrapping_add(l, r);
+    } else if op == 1 {
+        res = wrapping_sub(l, r);
+    } else if op == 2 {
+        res = wrapping_mul(l, r);
+    } else if op == 3 {
+        if l > 2147483647 || r >= 31 {
+            return false;
+        }
+        let mut s = l;
+        let mut k: u64 = 0;
+        while k < r {
+            s = wrapping_mul(s, 2);
+            k = wrapping_add(k, 1);
+        }
+        res = s;
+    } else if op == 4 {
+        res = l | r;
+    } else {
+        return false;
+    }
+    if !c_eval_u64_in_i32(res) {
+        return false;
+    }
+    let _ = out_val.try_set(0, res);
+    true
+}

@@ -15,6 +15,9 @@ unsafe extern "C" {
     fn vesper_migrate_live_allocations() -> i64;
     fn vesper_migrate_migrate_aliasing_pair(classes: *mut u64, flags: *mut u64) -> i64;
     fn vesper_migrate_migrate_c_builtin_tag(name: *mut u64) -> i64;
+    fn vesper_migrate_migrate_c_eval_binary(op: i64, l: i64, r: i64, out_val: *mut u64) -> i64;
+    fn vesper_migrate_migrate_c_eval_int_literal(radix: i64, digits: *mut u64, out_val: *mut u64) -> i64;
+    fn vesper_migrate_migrate_c_eval_unary(is_minus: i64, v: i64, out_val: *mut u64) -> i64;
     fn vesper_migrate_migrate_c_int_specifiers(tags: *mut u64) -> i64;
     fn vesper_migrate_migrate_c_nullability(tags: *mut u64) -> i64;
     fn vesper_migrate_migrate_filter_directives(src: *mut u64, out: *mut u64) -> i64;
@@ -78,6 +81,33 @@ pub fn migrate_c_builtin_tag(name: &[u8]) -> u8 {
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_slice(name, |view_name| unsafe { vesper_migrate_migrate_c_builtin_tag(view_name) });
     raw as u8
+}
+
+/// Calls `migrate_c_eval_binary` of the Vesper library `migrate` (`vesper_migrate_migrate_c_eval_binary`).
+pub fn migrate_c_eval_binary(op: u8, l: u64, r: u64, out_val: &mut [u64]) -> bool {
+    // SAFETY: `vesper_migrate_migrate_c_eval_binary` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice_mut(out_val, |view_out_val| unsafe { vesper_migrate_migrate_c_eval_binary(op as i64, l as i64, r as i64, view_out_val) });
+    raw != 0
+}
+
+/// Calls `migrate_c_eval_int_literal` of the Vesper library `migrate` (`vesper_migrate_migrate_c_eval_int_literal`).
+pub fn migrate_c_eval_int_literal(radix: u8, digits: &[u8], out_val: &mut [u64]) -> bool {
+    // SAFETY: `vesper_migrate_migrate_c_eval_int_literal` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(digits, |view_digits| vesper_port_abi::with_slice_mut(out_val, |view_out_val| unsafe { vesper_migrate_migrate_c_eval_int_literal(radix as i64, view_digits, view_out_val) }));
+    raw != 0
+}
+
+/// Calls `migrate_c_eval_unary` of the Vesper library `migrate` (`vesper_migrate_migrate_c_eval_unary`).
+pub fn migrate_c_eval_unary(is_minus: bool, v: u64, out_val: &mut [u64]) -> bool {
+    // SAFETY: `vesper_migrate_migrate_c_eval_unary` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice_mut(out_val, |view_out_val| unsafe { vesper_migrate_migrate_c_eval_unary(is_minus as i64, v as i64, view_out_val) });
+    raw != 0
 }
 
 /// Calls `migrate_c_int_specifiers` of the Vesper library `migrate` (`vesper_migrate_migrate_c_int_specifiers`).
