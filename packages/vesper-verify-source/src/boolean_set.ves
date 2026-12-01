@@ -1,9 +1,9 @@
 // A Boolean collection has one cell per key. Sets use only membership;
-// maps additionally store a Boolean value in each present cell. For Int
-// keys, the true cell denotes the designated key (if any) and the false cell
-// one arbitrary outside key. Positive extensional conjuncts constrain both points; a
-// failing extensional claim needs just one disagreeing point. Any two-point
-// model extends by making every remaining point absent in every collection.
+// maps additionally store a Boolean value in each present cell. Int keys
+// use one cell per distinct named key and one cell for an arbitrary outside
+// point. Positive extensional conjuncts hold at every represented point; a
+// failing extensional goal needs one disagreement. A finite assignment can
+// be extended by making every unrepresented point absent in all collections.
 // Each word below is one proposition over the bounded Boolean input table.
 use self::boolean_contract::{
     EXISTENTIAL, UNIVERSAL, Parser, Report, Postcondition, advance, bound_boolean,
@@ -46,6 +46,7 @@ const TRUE_VALUE_OFFSET: u64 = 3;
 const MAX_FINITE_BITS: u64 = 8;
 const MAX_COLLECTION_PREDICATES: u64 = 64;
 const MAX_DEPTH: u64 = 48;
+const TWO_KEY_PARTITIONS: u64 = 2;
 const IMPLICATION: u64 = 1;
 const DISJUNCTION: u64 = 2;
 const CONJUNCTION: u64 = 3;
@@ -74,7 +75,19 @@ copy struct Cell {
 copy struct Collection {
     sort: Sort,
     on_false: Cell,
-    on_true: Cell
+    on_true: Cell,
+    on_second: Cell
+}
+
+copy struct KeySelection {
+    on_false: u64,
+    on_true: u64,
+    on_second: u64
+}
+
+copy enum IntegerKeySlot {
+    PrimaryIntKey,
+    SecondaryIntKey
 }
 
 struct Environment {
@@ -84,7 +97,9 @@ struct Environment {
     tabulated: u64,
     fixed: u64,
     integer_keys: bool,
-    integer_key: Option[u32]
+    integer_key: Option[u32],
+    second_integer_key: Option[u32],
+    distinct_keys: bool
 }
 
 pub struct Predicate {
@@ -260,6 +275,35 @@ fn has_integer_collections(in p: Parser, in src: Slice[u8]) -> bool {
     false
 }
 
+fn binding_width(sort: Sort, second_key: bool) -> u64 {
+    match sort {
+        Sort::FiniteBooleanKey => 1,
+        Sort::FiniteBooleanOption => OPTIONAL_CELL_BITS,
+        Sort::FiniteBooleanSet => wrapping_add(MEMBERSHIP_BITS, if second_key { 1 } else { 0 }),
+        Sort::FiniteBooleanMap =>
+            wrapping_add(MAP_BITS, if second_key { OPTIONAL_CELL_BITS } else { 0 }),
+    }
+}
+
+fn layout_bindings(inout env: Environment) -> Option[u64] {
+    let second_key = env.second_integer_key != Option::None;
+    let mut arity = 0u64;
+    for i in 0..env.bindings.len() {
+        match env.bindings.try_get_mut(i) {
+            Option::Some(b) => {
+                b.index = arity;
+                arity = wrapping_add(arity, binding_width(b.sort, second_key));
+            },
+            Option::None => return Option::None,
+        }
+    }
+    if arity > MAX_FINITE_BITS {
+        Option::None
+    } else {
+        Option::Some(arity)
+    }
+}
+
 fn signature(inout p: Parser, in src: Slice[u8], allow_integer: bool) -> Option[Signature] {
     let _public = take_word(inout p, in src, in "pub");
     if !take(inout p, k_fn()) || kind(in p) != k_lower() {
@@ -288,24 +332,29 @@ fn signature(inout p: Parser, in src: Slice[u8], allow_integer: bool) -> Option[
         tabulated: 0,
         fixed: 0,
         integer_keys: allow_integer && has_integer_collections(in p, in src),
-        integer_key: Option::None
+        integer_key: Option::None,
+        second_integer_key: Option::None,
+        distinct_keys: false
     };
-    let mut arity = 0u64;
     while kind(in p) != k_r_paren() {
         let _borrow = take_word(inout p, in src, in "in");
         let name = token_sym(in p.tokens, p.pos);
         if binding(in env, name) != Option::None
             || env.integer_key == Option::Some(name)
+            || env.second_integer_key == Option::Some(name)
             || !take(inout p, k_lower())
             || !take(inout p, k_colon())
         {
             return Option::None;
         }
         if env.integer_keys && take_word(inout p, in src, in INT_TYPE) {
-            if env.integer_key != Option::None {
+            if env.integer_key == Option::None {
+                env.integer_key = Option::Some(name);
+            } else if env.second_integer_key == Option::None {
+                env.second_integer_key = Option::Some(name);
+            } else {
                 return Option::None;
             }
-            env.integer_key = Option::Some(name);
         } else {
             let sort = if take_word(inout p, in src, in SORT_SET) {
                 Sort::FiniteBooleanSet
@@ -319,19 +368,10 @@ fn signature(inout p: Parser, in src: Slice[u8], allow_integer: bool) -> Option[
             if !read_sort(inout p, in src, sort, env.integer_keys) {
                 return Option::None;
             }
-            env.bindings.push(Binding { name: name, index: arity, sort: sort });
-            arity = wrapping_add(
-                arity,
-                match sort {
-                    Sort::FiniteBooleanSet => MEMBERSHIP_BITS,
-                    Sort::FiniteBooleanMap => MAP_BITS,
-                    Sort::FiniteBooleanOption => OPTIONAL_CELL_BITS,
-                    Sort::FiniteBooleanKey => 1,
-                }
-            );
-            if arity > MAX_FINITE_BITS {
+            if env.bindings.len() >= MAX_FINITE_BITS {
                 return Option::None;
             }
+            env.bindings.push(Binding { name: name, index: 0, sort: sort });
         }
         if !take(inout p, k_comma()) {
             break;
@@ -340,6 +380,7 @@ fn signature(inout p: Parser, in src: Slice[u8], allow_integer: bool) -> Option[
     if !take(inout p, k_r_paren()) {
         return Option::None;
     }
+    let arity = layout_bindings(inout env)?;
     env.tabulated = if arity > MAX_BOOLEAN_PARAMETERS {
         MAX_BOOLEAN_PARAMETERS
     } else {
@@ -385,17 +426,25 @@ pub fn check(
     let previous = p.last_end;
     let mut admitted = false;
     let mut vacuous = invalid;
-    for slice in 0..slices(in sig) {
-        p.pos = start;
-        p.last_end = previous;
-        sig.environment.fixed = slice;
-        let outcome = check_slice(inout p, in src, in sig.environment, budget, inout receipts);
-        if outcome.status == VACUOUS {
-            vacuous = outcome;
-        } else if outcome.status == VERIFIED {
-            admitted = true;
-        } else {
-            return (sig.name, outcome);
+    let partitions = if sig.environment.second_integer_key == Option::None {
+        1
+    } else {
+        TWO_KEY_PARTITIONS
+    };
+    for partition in 0..partitions {
+        sig.environment.distinct_keys = partition != 0;
+        for slice in 0..slices(in sig) {
+            p.pos = start;
+            p.last_end = previous;
+            sig.environment.fixed = slice;
+            let outcome = check_slice(inout p, in src, in sig.environment, budget, inout receipts);
+            if outcome.status == VACUOUS {
+                vacuous = outcome;
+            } else if outcome.status == VERIFIED {
+                admitted = true;
+            } else {
+                return (sig.name, outcome);
+            }
         }
     }
     if !admitted {
@@ -536,7 +585,7 @@ fn term(inout p: Parser, in src: Slice[u8], in env: Environment, depth: u64) -> 
         {
             return Option::None;
         }
-        Collection { sort: sort, on_false: empty, on_true: empty }
+        Collection { sort: sort, on_false: empty, on_true: empty, on_second: empty }
     } else {
         match binding(in env, token_sym(in p.tokens, p.pos)) {
             Option::Some(b) => {
@@ -546,6 +595,7 @@ fn term(inout p: Parser, in src: Slice[u8], in env: Environment, depth: u64) -> 
                     return Option::None;
                 }
                 let is_map = b.sort == Sort::FiniteBooleanMap;
+                let second = wrapping_add(b.index, binding_width(b.sort, false));
                 Collection {
                     sort: b.sort,
                     on_false: Cell {
@@ -563,6 +613,18 @@ fn term(inout p: Parser, in src: Slice[u8], in env: Environment, depth: u64) -> 
                         } else {
                             0
                         }
+                    },
+                    on_second: if env.distinct_keys {
+                        Cell {
+                            present: input(in env, second),
+                            value: if is_map {
+                                input(in env, wrapping_add(second, 1))
+                            } else {
+                                0
+                            }
+                        }
+                    } else {
+                        empty
                     }
                 }
             },
@@ -584,29 +646,21 @@ fn term(inout p: Parser, in src: Slice[u8], in env: Environment, depth: u64) -> 
             if !take(inout p, k_l_paren()) {
                 return Option::None;
             }
-            let v = match key_element(inout p, in src, in env) {
+            let key = match key_element(inout p, in src, in env) {
                 Option::Some(x) => x,
                 Option::None => return Option::None,
             };
-            let not_v = env.domain ^ v;
-            if insert {
-                if members.sort == Sort::FiniteBooleanMap {
-                    if !take(inout p, k_comma()) {
-                        return Option::None;
-                    }
-                    let value = match element(inout p, in src, in env) {
-                        Option::Some(x) => x,
-                        Option::None => return Option::None,
-                    };
-                    members.on_true.value = select(v, value, members.on_true.value, env.domain);
-                    members.on_false.value = select(v, members.on_false.value, value, env.domain);
+            let value = if insert && members.sort == Sort::FiniteBooleanMap {
+                if !take(inout p, k_comma()) {
+                    return Option::None;
                 }
-                members.on_true.present = members.on_true.present | v;
-                members.on_false.present = members.on_false.present | not_v;
+                element(inout p, in src, in env)?
             } else {
-                members.on_true.present = members.on_true.present & not_v;
-                members.on_false.present = members.on_false.present & v;
-            }
+                0
+            };
+            members.on_true = update(members.on_true, key.on_true, insert, value, env.domain);
+            members.on_false = update(members.on_false, key.on_false, insert, value, env.domain);
+            members.on_second = update(members.on_second, key.on_second, insert, value, env.domain);
         } else {
             if members.sort != Sort::FiniteBooleanSet {
                 return Option::None;
@@ -626,18 +680,33 @@ fn term(inout p: Parser, in src: Slice[u8], in env: Environment, depth: u64) -> 
             if rhs.sort != Sort::FiniteBooleanSet {
                 return Option::None;
             }
-            if union {
-                members.on_false.present = members.on_false.present | rhs.on_false.present;
-                members.on_true.present = members.on_true.present | rhs.on_true.present;
-            } else if intersection {
-                members.on_false.present = members.on_false.present & rhs.on_false.present;
-                members.on_true.present = members.on_true.present & rhs.on_true.present;
-            } else {
-                members.on_false.present = members.on_false.present
-                    & (env.domain ^ rhs.on_false.present);
-                members.on_true.present = members.on_true.present
-                    & (env.domain ^ rhs.on_true.present);
-            }
+            members
+                .on_false
+                .present = algebra(
+                    members.on_false.present,
+                    rhs.on_false.present,
+                    union,
+                    intersection,
+                    env.domain
+                );
+            members
+                .on_true
+                .present = algebra(
+                    members.on_true.present,
+                    rhs.on_true.present,
+                    union,
+                    intersection,
+                    env.domain
+                );
+            members
+                .on_second
+                .present = algebra(
+                    members.on_second.present,
+                    rhs.on_second.present,
+                    union,
+                    intersection,
+                    env.domain
+                );
         }
         if !take(inout p, k_r_paren()) {
             return Option::None;
@@ -650,18 +719,69 @@ fn select(condition: u64, yes: u64, no: u64, domain: u64) -> u64 {
     (condition & yes) | ((domain ^ condition) & no)
 }
 
-fn key_element(inout p: Parser, in src: Slice[u8], in env: Environment) -> Option[u64] {
-    if !env.integer_keys {
-        return element(inout p, in src, in env);
+fn update(cell: Cell, selected: u64, insert: bool, value: u64, domain: u64) -> Cell {
+    if insert {
+        Cell {
+            present: cell.present | selected,
+            value: select(selected, value, cell.value, domain)
+        }
+    } else {
+        Cell { present: cell.present & (domain ^ selected), value: cell.value }
     }
-    if kind(in p) != k_lower() || env.integer_key != Option::Some(token_sym(in p.tokens, p.pos)) {
-        return Option::None;
-    }
-    advance(inout p);
-    Option::Some(env.domain)
 }
 
-fn read_key(inout p: Parser, in src: Slice[u8], in env: Environment) -> Option[u64] {
+fn algebra(left: u64, right: u64, union: bool, intersection: bool, domain: u64) -> u64 {
+    if union {
+        left | right
+    } else if intersection {
+        left & right
+    } else {
+        left & (domain ^ right)
+    }
+}
+
+fn integer_key_slot(in p: Parser, in env: Environment) -> Option[IntegerKeySlot] {
+    if !env.integer_keys || kind(in p) != k_lower() {
+        return Option::None;
+    }
+    let symbol = Option::Some(token_sym(in p.tokens, p.pos));
+    if env.integer_key == symbol {
+        Option::Some(IntegerKeySlot::PrimaryIntKey)
+    } else if env.second_integer_key == symbol {
+        Option::Some(IntegerKeySlot::SecondaryIntKey)
+    } else {
+        Option::None
+    }
+}
+
+fn key_comparison(inout p: Parser, in env: Environment, left: IntegerKeySlot) -> Option[u64] {
+    advance(inout p);
+    let equality = take(inout p, k_eq_eq());
+    if !equality && !take(inout p, k_ne()) {
+        return Option::None;
+    }
+    let right = integer_key_slot(in p, in env)?;
+    advance(inout p);
+    let equal = left == right || !env.distinct_keys;
+    Option::Some(if equal == equality { env.domain } else { 0 })
+}
+
+fn key_element(inout p: Parser, in src: Slice[u8], in env: Environment) -> Option[KeySelection] {
+    if !env.integer_keys {
+        let v = element(inout p, in src, in env)?;
+        return Option::Some(KeySelection { on_false: env.domain ^ v, on_true: v, on_second: 0 });
+    }
+    let slot = integer_key_slot(in p, in env)?;
+    advance(inout p);
+    let second = slot == IntegerKeySlot::SecondaryIntKey && env.distinct_keys;
+    Option::Some(KeySelection {
+        on_false: 0,
+        on_true: if second { 0 } else { env.domain },
+        on_second: if second { env.domain } else { 0 }
+    })
+}
+
+fn read_key(inout p: Parser, in src: Slice[u8], in env: Environment) -> Option[KeySelection] {
     if !take(inout p, k_l_paren()) {
         return Option::None;
     }
@@ -673,10 +793,14 @@ fn read_key(inout p: Parser, in src: Slice[u8], in env: Environment) -> Option[u
     }
 }
 
-fn lookup(collection: Collection, key: u64, domain: u64) -> Cell {
+fn lookup(collection: Collection, key: KeySelection) -> Cell {
     Cell {
-        present: select(key, collection.on_true.present, collection.on_false.present, domain),
-        value: select(key, collection.on_true.value, collection.on_false.value, domain)
+        present: (key.on_true & collection.on_true.present)
+            | (key.on_false & collection.on_false.present)
+            | (key.on_second & collection.on_second.present),
+        value: (key.on_true & collection.on_true.value)
+            | (key.on_false & collection.on_false.value)
+            | (key.on_second & collection.on_second.value)
     }
 }
 
@@ -727,7 +851,7 @@ fn optional(inout p: Parser, in src: Slice[u8], in env: Environment, depth: u64)
         return Option::None;
     }
     match read_key(inout p, in src, in env) {
-        Option::Some(key) => Option::Some(lookup(collection, key, env.domain)),
+        Option::Some(key) => Option::Some(lookup(collection, key)),
         Option::None => Option::None,
     }
 }
@@ -953,7 +1077,7 @@ fn atom(inout p: Parser, in src: Slice[u8], in env: Environment, depth: u64) -> 
                 return Option::None;
             }
             let key = read_key(inout p, in src, in env)?;
-            return Option::Some(env.domain ^ lookup(collection, key, env.domain).present);
+            return Option::Some(env.domain ^ lookup(collection, key).present);
         }
         return match atom(inout p, in src, in env, nested) {
             Option::Some(v) => Option::Some(env.domain ^ v),
@@ -974,6 +1098,9 @@ fn atom(inout p: Parser, in src: Slice[u8], in env: Environment, depth: u64) -> 
             }
             return call_predicate(inout p, in src, in env, id, nested);
         }
+    }
+    if let Option::Some(key) = integer_key_slot(in p, in env) {
+        return key_comparison(inout p, in env, key);
     }
     if let Option::Some(v) = element(inout p, in src, in env) {
         return Option::Some(v);
@@ -1000,7 +1127,7 @@ fn atom(inout p: Parser, in src: Slice[u8], in env: Environment, depth: u64) -> 
             Option::Some(v) => v,
             Option::None => return Option::None,
         };
-        let cell = lookup(a, key, env.domain);
+        let cell = lookup(a, key);
         return if membership {
             Option::Some(cell.present)
         } else {
@@ -1020,7 +1147,10 @@ fn atom(inout p: Parser, in src: Slice[u8], in env: Environment, depth: u64) -> 
         Option::Some(b) => {
             if a.sort == b.sort {
                 Option::Some(
-                    env.domain ^ (differs(a.on_false, b.on_false) | differs(a.on_true, b.on_true))
+                    env.domain
+                        ^ (differs(a.on_false, b.on_false)
+                            | differs(a.on_true, b.on_true)
+                            | differs(a.on_second, b.on_second))
                 )
             } else {
                 Option::None
