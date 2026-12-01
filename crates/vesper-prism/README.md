@@ -73,6 +73,18 @@ cancellation, allocator integration, SIMD acceleration, source ownership typing
 or proof/performance claim. The connection, target and routing layers below are
 built on this decoder without changing its behavior.
 
+## HTTP/2 frame boundaries
+
+The pure Vesper `@vesper/prism-http2` package reads one bounded HTTP/2
+frame from a byte buffer. `read_http2_frame` returns its stream ID and next
+offset for connection routing. `read_http2_stream_frame` accepts routed
+HEADERS, CONTINUATION, and DATA for one stream and returns the payload range
+after removing padding and any HEADERS priority field. A partial frame
+leaves the reader unchanged. The reader reports END_STREAM after the final
+fragment of a terminal header block.
+
+The connection routes frames, enforces connection-wide CONTINUATION order,
+and manages stream lifecycle, flow control, and HPACK decoding.
 
 ## Fixed-length responses
 

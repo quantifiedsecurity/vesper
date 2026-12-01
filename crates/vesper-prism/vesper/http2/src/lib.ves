@@ -1,0 +1,402 @@
+// HTTP/2 frame boundaries and HEADERS/DATA ingestion for one routed stream.
+// The connection owns preface, SETTINGS, flow control, stream registration,
+// the shared HPACK decoder, and connection-wide CONTINUATION exclusivity.
+pub const HTTP2_FRAME_HEADER_BYTES: u64 = 9;
+pub const HTTP2_STREAM_ID_MASK: u32 = 2147483647;
+pub const HTTP2_DATA_FRAME: u8 = 0;
+pub const HTTP2_HEADERS_FRAME: u8 = 1;
+pub const HTTP2_RESET_FRAME: u8 = 3;
+pub const HTTP2_CONTINUATION_FRAME: u8 = 9;
+pub const HTTP2_END_STREAM: u8 = 1;
+pub const HTTP2_END_HEADERS: u8 = 4;
+
+const LENGTH_FIELD_BYTES: u64 = 3;
+const STREAM_FIELD_BYTES: u64 = 4;
+const BITS_PER_BYTE: u32 = 8;
+const TYPE_OFFSET: u64 = LENGTH_FIELD_BYTES;
+const FLAGS_OFFSET: u64 = TYPE_OFFSET + 1;
+const STREAM_OFFSET: u64 = FLAGS_OFFSET + 1;
+const MIN_FRAME_PAYLOAD: u64 = 16384;
+const MAX_FRAME_PAYLOAD: u64 = 16777215;
+const PADDED: u8 = 8;
+const PRIORITY: u8 = 32;
+const PRIORITY_BYTES: u64 = 5;
+
+pub copy enum Http2FrameError {
+    Http2InvalidFrameLimit,
+    Http2FrameTooLarge,
+    Http2WrongStream,
+    Http2UnsupportedStreamFrame,
+    Http2FrameAfterEnd,
+    Http2DataBeforeHeaders,
+    Http2ExpectedContinuation,
+    Http2UnexpectedContinuation,
+    Http2InvalidPadding,
+    Http2InvalidPriority,
+}
+
+pub copy struct Http2Frame {
+    pub stream_id: u32,
+    pub kind: u8,
+    pub flags: u8,
+    pub next: u64,
+}
+
+pub copy enum Http2StreamFrameKind {
+    Http2HeaderBlock,
+    Http2HeaderContinuation,
+    Http2Data,
+}
+
+pub copy struct Http2StreamFrame {
+    pub kind: Http2StreamFrameKind,
+    pub payload_start: u64,
+    pub payload_end: u64,
+    pub next: u64,
+    pub end_headers: bool,
+    pub end_stream: bool,
+}
+
+pub struct Http2StreamReader {
+    stream_id: u32,
+    max_frame_payload: u64,
+    seen_headers: bool,
+    pending_headers: bool,
+    end_after_headers: bool,
+    ended: bool,
+}
+
+pub fn valid_http2_frame_size(max_frame_payload: u64) -> bool {
+    max_frame_payload >= MIN_FRAME_PAYLOAD && max_frame_payload <= MAX_FRAME_PAYLOAD
+}
+
+fn push_be(inout output: ChunkSeq[u8], value: u64, width: u64) {
+    for index in 0..width {
+        let remaining = wrapping_sub(width, wrapping_add(index, 1));
+        let shift = wrapping_mul(wrapping_u32(remaining), BITS_PER_BYTE);
+        output.push(wrapping_u8(wrapping_shr_u64(value, shift)));
+    }
+}
+
+// Append a frame header for a caller-validated payload length and stream ID.
+pub fn append_http2_frame_header(
+    inout output: ChunkSeq[u8],
+    stream_id: u32,
+    length: u64,
+    kind: u8,
+    flags: u8
+) {
+    push_be(inout output, length, LENGTH_FIELD_BYTES);
+    output.push(kind);
+    output.push(flags);
+    push_be(inout output, widen_u64(stream_id), STREAM_FIELD_BYTES);
+}
+
+fn read_be(in bytes: Slice[u8]) -> u32 {
+    let mut value: u32 = 0;
+    for byte in bytes {
+        value = wrapping_shl_u32(value, BITS_PER_BYTE) | widen_u32(byte);
+    }
+    value
+}
+
+// Read one complete frame at the start of bytes without copying it. Some
+// frames have a connection-level stream ID of zero. The connection can use
+// this function to route frames and keep any bytes after frame.next.
+// Ok(None) asks for more bytes. An oversized frame fails as soon as its header
+// is available, independent of how much payload is buffered.
+pub fn read_http2_frame(
+    in bytes: Slice[u8],
+    max_frame_payload: u64
+) -> Result[Option[Http2Frame], Http2FrameError] {
+    if !valid_http2_frame_size(max_frame_payload) {
+        return Result::Err(Http2FrameError::Http2InvalidFrameLimit);
+    }
+    if bytes.len() < HTTP2_FRAME_HEADER_BYTES {
+        return Result::Ok(Option::None);
+    }
+    let length = widen_u64(read_be(in bytes[0..LENGTH_FIELD_BYTES]));
+    if length > max_frame_payload {
+        return Result::Err(Http2FrameError::Http2FrameTooLarge);
+    }
+    let next = wrapping_add(HTTP2_FRAME_HEADER_BYTES, length);
+    if bytes.len() < next {
+        return Result::Ok(Option::None);
+    }
+    let stream_start = STREAM_OFFSET;
+    let stream_id = read_be(in bytes[stream_start..HTTP2_FRAME_HEADER_BYTES]);
+    let (kind, flags) = match (bytes.try_get(TYPE_OFFSET), bytes.try_get(FLAGS_OFFSET)) {
+        (Option::Some(kind), Option::Some(flags)) => (kind, flags),
+        _ => return Result::Ok(Option::None),
+    };
+    // RFC 9113 section 4.1 directs receivers to ignore the reserved bit.
+    Result::Ok(Option::Some(Http2Frame {
+        stream_id: stream_id & HTTP2_STREAM_ID_MASK,
+        kind: kind,
+        flags: flags,
+        next: next,
+    }))
+}
+
+pub fn http2_stream_reader(stream_id: u32, max_frame_payload: u64) -> Option[Http2StreamReader] {
+    if stream_id == 0
+        || stream_id > HTTP2_STREAM_ID_MASK
+        || !valid_http2_frame_size(max_frame_payload)
+    {
+        return Option::None;
+    }
+    Option::Some(Http2StreamReader {
+        stream_id: stream_id,
+        max_frame_payload: max_frame_payload,
+        seen_headers: false,
+        pending_headers: false,
+        end_after_headers: false,
+        ended: false,
+    })
+}
+
+pub fn http2_stream_awaits_continuation(in reader: Http2StreamReader) -> bool {
+    reader.pending_headers
+}
+
+pub fn http2_stream_ended(in reader: Http2StreamReader) -> bool {
+    reader.ended
+}
+
+fn stream_frame_payload(
+    frame: Http2Frame,
+    in bytes: Slice[u8]
+) -> Result[(u64, u64), Http2FrameError] {
+    let mut start = HTTP2_FRAME_HEADER_BYTES;
+    let mut end = frame.next;
+    if frame.kind != HTTP2_CONTINUATION_FRAME && frame.flags & PADDED != 0 {
+        let padding = match bytes.try_get(start) {
+            Option::Some(value) => widen_u64(value),
+            Option::None => return Result::Err(Http2FrameError::Http2InvalidPadding),
+        };
+        if start == end || padding >= wrapping_sub(end, start) {
+            return Result::Err(Http2FrameError::Http2InvalidPadding);
+        }
+        start = wrapping_add(start, 1);
+        end = wrapping_sub(end, padding);
+    }
+    if frame.kind == HTTP2_HEADERS_FRAME && frame.flags & PRIORITY != 0 {
+        if wrapping_sub(end, start) < PRIORITY_BYTES {
+            return Result::Err(Http2FrameError::Http2InvalidPriority);
+        }
+        let dep_end = wrapping_add(start, STREAM_FIELD_BYTES);
+        let dependency = read_be(in bytes[start..dep_end]) & HTTP2_STREAM_ID_MASK;
+        if dependency == frame.stream_id {
+            return Result::Err(Http2FrameError::Http2InvalidPriority);
+        }
+        start = wrapping_add(start, PRIORITY_BYTES);
+    }
+    Result::Ok((start, end))
+}
+
+// Consume one routed HEADERS, CONTINUATION, or DATA frame. The returned
+// range skips padding and the optional priority field. Offsets refer to the
+// provided buffer. Ok(None) and Err leave the reader unchanged.
+// When a HEADERS frame carries END_STREAM without END_HEADERS, end_stream
+// becomes true on the continuation that completes that header block.
+pub fn read_http2_stream_frame(
+    inout reader: Http2StreamReader,
+    in bytes: Slice[u8]
+) -> Result[Option[Http2StreamFrame], Http2FrameError] {
+    let frame = match read_http2_frame(in bytes, reader.max_frame_payload)? {
+        Option::Some(value) => value,
+        Option::None => return Result::Ok(Option::None),
+    };
+    if frame.stream_id != reader.stream_id {
+        return Result::Err(Http2FrameError::Http2WrongStream);
+    }
+    if reader.ended {
+        return Result::Err(Http2FrameError::Http2FrameAfterEnd);
+    }
+    if reader.pending_headers && frame.kind != HTTP2_CONTINUATION_FRAME {
+        return Result::Err(Http2FrameError::Http2ExpectedContinuation);
+    }
+    if !reader.pending_headers && frame.kind == HTTP2_CONTINUATION_FRAME {
+        return Result::Err(Http2FrameError::Http2UnexpectedContinuation);
+    }
+    let kind = match frame.kind {
+        HTTP2_HEADERS_FRAME => Http2StreamFrameKind::Http2HeaderBlock,
+        HTTP2_CONTINUATION_FRAME => Http2StreamFrameKind::Http2HeaderContinuation,
+        HTTP2_DATA_FRAME => {
+            if !reader.seen_headers {
+                return Result::Err(Http2FrameError::Http2DataBeforeHeaders);
+            }
+            Http2StreamFrameKind::Http2Data
+        },
+        _ => return Result::Err(Http2FrameError::Http2UnsupportedStreamFrame),
+    };
+    let (payload_start, payload_end) = stream_frame_payload(frame, in bytes)?;
+    let headers = kind != Http2StreamFrameKind::Http2Data;
+    let end_headers = headers && frame.flags & HTTP2_END_HEADERS != 0;
+    let frame_ends_stream = frame.flags & HTTP2_END_STREAM != 0;
+    if kind == Http2StreamFrameKind::Http2HeaderBlock {
+        reader.end_after_headers = frame_ends_stream;
+    }
+    let end_stream = if headers {
+        reader.pending_headers = !end_headers;
+        reader.seen_headers = end_headers;
+        end_headers && reader.end_after_headers
+    } else {
+        frame_ends_stream
+    };
+    reader.ended = end_stream;
+    Result::Ok(Option::Some(Http2StreamFrame {
+        kind: kind,
+        payload_start: payload_start,
+        payload_end: payload_end,
+        next: frame.next,
+        end_headers: end_headers,
+        end_stream: end_stream,
+    }))
+}
+
+test {
+    fn test_frame_bounds_and_reserved_bit() -> bool {
+        let partial_header = "\x00\x00\x01";
+        let partial_payload = "\x00\x00\x03\x01\x04\x00\x00\x00\x01ab";
+        let oversized = "\x00\x40\x01\x01\x04\x00\x00\x00\x01";
+        let mut wire = ChunkSeq::new[u8]();
+        wire.extend(in "\x00\x00\x01\x00\x00".as_bytes());
+        wire.push(128);
+        wire.extend(in "\x00\x00\x01xtrailing".as_bytes());
+        read_http2_frame(in partial_header.as_bytes(), 16384) == Result::Ok(Option::None)
+            && read_http2_frame(in partial_payload.as_bytes(), 16384) == Result::Ok(Option::None)
+            && read_http2_frame(in oversized.as_bytes(), 16384)
+                == Result::Err(Http2FrameError::Http2FrameTooLarge)
+            && read_http2_frame(in wire.as_slice(), 16384)
+                == Result::Ok(
+                    Option::Some(Http2Frame { stream_id: 1, kind: 0, flags: 0, next: 10 })
+                )
+    }
+
+    fn test_routed_frame_payload_and_header_order() -> bool {
+        let mut reader = match http2_stream_reader(1, 16384) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let data = "\x00\x00\x04\x00\x09\x00\x00\x00\x01\x01xy\x00";
+        let headers = "\x00\x00\x09\x01\x28\x00\x00\x00\x01\x01\x00\x00\x00\x00\x2fab\x00";
+        let continuation = "\x00\x00\x01\x09\x04\x00\x00\x00\x01c";
+        let first = Http2StreamFrame {
+            kind: Http2StreamFrameKind::Http2HeaderBlock,
+            payload_start: 15,
+            payload_end: 17,
+            next: 18,
+            end_headers: false,
+            end_stream: false,
+        };
+        if read_http2_stream_frame(inout reader, in data.as_bytes())
+            != Result::Err(Http2FrameError::Http2DataBeforeHeaders)
+            || read_http2_stream_frame(inout reader, in headers.as_bytes())
+                != Result::Ok(Option::Some(first))
+            || !http2_stream_awaits_continuation(in reader)
+            || read_http2_stream_frame(inout reader, in data.as_bytes())
+                != Result::Err(Http2FrameError::Http2ExpectedContinuation)
+        {
+            return false;
+        }
+        read_http2_stream_frame(inout reader, in continuation.as_bytes())
+            == Result::Ok(
+                Option::Some(Http2StreamFrame {
+                    kind: Http2StreamFrameKind::Http2HeaderContinuation,
+                    payload_start: 9,
+                    payload_end: 10,
+                    next: 10,
+                    end_headers: true,
+                    end_stream: false,
+                })
+            )
+            && !http2_stream_awaits_continuation(in reader)
+            && read_http2_stream_frame(inout reader, in data.as_bytes())
+                == Result::Ok(
+                    Option::Some(Http2StreamFrame {
+                        kind: Http2StreamFrameKind::Http2Data,
+                        payload_start: 10,
+                        payload_end: 12,
+                        next: 13,
+                        end_headers: false,
+                        end_stream: true,
+                    })
+                )
+            && http2_stream_ended(in reader)
+            && read_http2_stream_frame(inout reader, in data.as_bytes())
+                == Result::Err(Http2FrameError::Http2FrameAfterEnd)
+    }
+
+    fn test_terminal_headers_wait_for_continuation() -> bool {
+        let mut reader = match http2_stream_reader(1, 16384) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let headers = "\x00\x00\x01\x01\x01\x00\x00\x00\x01a";
+        let wrong_stream = "\x00\x00\x01\x09\x04\x00\x00\x00\x03b";
+        let continuation = "\x00\x00\x01\x09\x04\x00\x00\x00\x01b";
+        let first = Http2StreamFrame {
+            kind: Http2StreamFrameKind::Http2HeaderBlock,
+            payload_start: 9,
+            payload_end: 10,
+            next: 10,
+            end_headers: false,
+            end_stream: false,
+        };
+        if read_http2_stream_frame(inout reader, in continuation.as_bytes())
+            != Result::Err(Http2FrameError::Http2UnexpectedContinuation)
+            || read_http2_stream_frame(inout reader, in headers.as_bytes())
+                != Result::Ok(Option::Some(first))
+            || http2_stream_ended(in reader)
+            || read_http2_stream_frame(inout reader, in wrong_stream.as_bytes())
+                != Result::Err(Http2FrameError::Http2WrongStream)
+        {
+            return false;
+        }
+        read_http2_stream_frame(inout reader, in continuation.as_bytes())
+            == Result::Ok(
+                Option::Some(Http2StreamFrame {
+                    kind: Http2StreamFrameKind::Http2HeaderContinuation,
+                    payload_start: 9,
+                    payload_end: 10,
+                    next: 10,
+                    end_headers: true,
+                    end_stream: true,
+                })
+            )
+            && http2_stream_ended(in reader)
+    }
+
+    fn test_invalid_optional_fields_leave_reader_unchanged() -> bool {
+        let mut reader = match http2_stream_reader(1, 16384) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let excess_padding = "\x00\x00\x02\x01\x08\x00\x00\x00\x01\x02a";
+        let empty_padded_frame = "\x00\x00\x00\x01\x08\x00\x00\x00\x01trailing";
+        let priority_self = "\x00\x00\x05\x01\x20\x00\x00\x00\x01\x00\x00\x00\x01\x00";
+        let priority_short = "\x00\x00\x04\x01\x20\x00\x00\x00\x01\x00\x00\x00\x01";
+        let valid_headers = "\x00\x00\x00\x01\x05\x00\x00\x00\x01";
+        read_http2_stream_frame(inout reader, in excess_padding.as_bytes())
+            == Result::Err(Http2FrameError::Http2InvalidPadding)
+            && read_http2_stream_frame(inout reader, in empty_padded_frame.as_bytes())
+                == Result::Err(Http2FrameError::Http2InvalidPadding)
+            && read_http2_stream_frame(inout reader, in priority_self.as_bytes())
+                == Result::Err(Http2FrameError::Http2InvalidPriority)
+            && read_http2_stream_frame(inout reader, in priority_short.as_bytes())
+                == Result::Err(Http2FrameError::Http2InvalidPriority)
+            && read_http2_stream_frame(inout reader, in valid_headers.as_bytes())
+                == Result::Ok(
+                    Option::Some(Http2StreamFrame {
+                        kind: Http2StreamFrameKind::Http2HeaderBlock,
+                        payload_start: 9,
+                        payload_end: 9,
+                        next: 9,
+                        end_headers: true,
+                        end_stream: true,
+                    })
+                )
+            && http2_stream_ended(in reader)
+    }
+}
