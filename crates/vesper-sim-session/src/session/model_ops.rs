@@ -787,7 +787,11 @@ impl<'w> Session<'w> {
                     }
                     let mut tasks = vec![];
                     for spec in specs {
-                        let name = format!("{}@{epoch}", self.plan.tasks[*spec].name);
+                        let name = format!(
+                            "{}{}{epoch}",
+                            self.plan.tasks[*spec].name,
+                            crate::scenario::INSTANCE_SEPARATOR
+                        );
                         tasks.push(name.clone());
                         actions.push(SimAction::SpawnTask {
                             spec: *spec,

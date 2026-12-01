@@ -21,7 +21,7 @@ use std::fmt;
 use vesper_warp_bbr::{self as bbr, BbrConfig, BbrError, Bbrv3, PacketDeliveryState};
 use vesper_warp_tcp::cc as tcp;
 
-use crate::{PnSpace, recovery};
+use crate::{PN_SPACES, PnSpace, recovery};
 
 /// Lane 1 → lane 2 conversion of a sent packet.
 pub const fn bbr_sent(p: recovery::SentPacket) -> bbr::SentPacket {
@@ -160,6 +160,11 @@ impl Snapshots {
 /// Default [`QuicBbr::with_max_lead_ns`]: one second.
 pub const DEFAULT_MAX_LEAD_NS: u64 = 1_000_000_000;
 
+/// [`QuicBbr`] snapshot buffer of each space; application data comes first.
+const APP_SNAPSHOTS: usize = 0;
+const INITIAL_SNAPSHOTS: usize = 1;
+const HANDSHAKE_SNAPSHOTS: usize = 2;
+
 /// BBRv3 driven by lane 1's [`recovery::LossRecovery`] events.
 ///
 /// Per ACK frame: [`QuicBbr::begin_ack`], every event the recovery sink
@@ -176,7 +181,7 @@ pub const DEFAULT_MAX_LEAD_NS: u64 = 1_000_000_000;
 pub struct QuicBbr {
     bbr: Bbrv3,
     /// Application-data, Initial and Handshake snapshots (by `PnSpace`).
-    spaces: [Snapshots; 3],
+    spaces: [Snapshots; PN_SPACES],
     acked: Vec<bbr::Delivered>,
     /// Longest lead BBR's EDT schedule may have over the clock before the
     /// adapter paces from the clock instead (see [`QuicBbr::schedule_edt_ns`]).
@@ -234,9 +239,9 @@ impl QuicBbr {
     fn snaps(&mut self, space: PnSpace) -> &mut Snapshots {
         // Index 0 is the application space, so the original API keeps it.
         &mut self.spaces[match space {
-            PnSpace::ApplicationData => 0,
-            PnSpace::Initial => 1,
-            PnSpace::Handshake => 2,
+            PnSpace::ApplicationData => APP_SNAPSHOTS,
+            PnSpace::Initial => INITIAL_SNAPSHOTS,
+            PnSpace::Handshake => HANDSHAKE_SNAPSHOTS,
         }]
     }
 

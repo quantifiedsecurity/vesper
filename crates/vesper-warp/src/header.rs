@@ -38,6 +38,8 @@ use crate::{PacketType, TransportErrorCode};
 use vesper_ffi::{Declaration, Endian, Field, Integer, Registry, ViewError, WireLayout, WireType};
 
 pub const QUIC_V1: u32 = 0x0000_0001;
+/// Bytes of a Version field (and of each Version Negotiation entry).
+pub(crate) const VERSION_LEN: usize = 4;
 pub const MAX_CID_LEN: usize = 20;
 /// RFC 9001 §5.4.2 header-protection sample length.
 pub const HP_SAMPLE_LEN: usize = 16;
@@ -56,6 +58,14 @@ pub(crate) const LONG_RESERVED: u8 = 0x0c;
 /// five of a short header, the low four of a long one.
 pub(crate) const SHORT_PROTECTED_BITS: u8 = 0x1f;
 pub(crate) const LONG_PROTECTED_BITS: u8 = 0x0f;
+/// The two-bit Long Packet Type field of a long header's first byte.
+pub(crate) const LONG_TYPE_SHIFT: u8 = 4;
+pub(crate) const LONG_TYPE_MASK: u8 = 0x03;
+/// Long Packet Type values (RFC 9000 §17.2, Table 5).
+pub(crate) const LONG_TYPE_INITIAL: u8 = 0;
+pub(crate) const LONG_TYPE_ZERO_RTT: u8 = 1;
+pub(crate) const LONG_TYPE_HANDSHAKE: u8 = 2;
+pub(crate) const LONG_TYPE_RETRY: u8 = 3;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HeaderError {
@@ -139,17 +149,17 @@ pub enum LongPacketType {
 impl LongPacketType {
     pub(crate) const fn bits(self) -> u8 {
         match self {
-            Self::Initial => 0,
-            Self::ZeroRtt => 1,
-            Self::Handshake => 2,
-            Self::Retry => 3,
+            Self::Initial => LONG_TYPE_INITIAL,
+            Self::ZeroRtt => LONG_TYPE_ZERO_RTT,
+            Self::Handshake => LONG_TYPE_HANDSHAKE,
+            Self::Retry => LONG_TYPE_RETRY,
         }
     }
     pub(crate) const fn from_first(first: u8) -> Self {
-        match (first >> 4) & 0x03 {
-            0 => Self::Initial,
-            1 => Self::ZeroRtt,
-            2 => Self::Handshake,
+        match (first >> LONG_TYPE_SHIFT) & LONG_TYPE_MASK {
+            LONG_TYPE_INITIAL => Self::Initial,
+            LONG_TYPE_ZERO_RTT => Self::ZeroRtt,
+            LONG_TYPE_HANDSHAKE => Self::Handshake,
             _ => Self::Retry,
         }
     }
@@ -255,6 +265,14 @@ pub struct HeaderParser {
     pub(crate) dcid_len: usize,
 }
 
+/// `vesper-ffi` declaration names of the two header layouts.
+pub(crate) const SHORT_LAYOUT: &str = "QuicShortHdrWire";
+pub(crate) const LONG_PREFIX_LAYOUT: &str = "QuicLongHdrPrefixWire";
+/// Bit widths of the layouts' integer fields: one-byte fields (first byte,
+/// DCID length) and four-byte ones (version, packet-number window).
+const BYTE_FIELD_BITS: u16 = u8::BITS as u16;
+const WORD_FIELD_BITS: u16 = u32::BITS as u16;
+
 pub(crate) const SHORT_FIELDS: [&str; 3] = ["flags_spin_keyphase", "dest_conn_id", "pkt_num_trunc"];
 
 impl HeaderParser {
@@ -264,26 +282,26 @@ impl HeaderParser {
         if short_dcid_len > MAX_CID_LEN {
             return Err(HeaderError::BadConfiguredCidLen(short_dcid_len));
         }
-        let u8_ = WireType::Integer(Integer::unsigned(8, Endian::Big));
+        let u8_ = WireType::Integer(Integer::unsigned(BYTE_FIELD_BITS, Endian::Big));
         let registry = Registry::new([
             Declaration::new(
-                "QuicShortHdrWire",
+                SHORT_LAYOUT,
                 vec![
                     Field::new(SHORT_FIELDS[0], u8_.clone()),
                     Field::new(SHORT_FIELDS[1], WireType::ByteArray(short_dcid_len)),
                     Field::new(
                         SHORT_FIELDS[2],
-                        WireType::Integer(Integer::unsigned(32, Endian::Big)),
+                        WireType::Integer(Integer::unsigned(WORD_FIELD_BITS, Endian::Big)),
                     ),
                 ],
             ),
             Declaration::new(
-                "QuicLongHdrPrefixWire",
+                LONG_PREFIX_LAYOUT,
                 vec![
                     Field::new("first", u8_.clone()),
                     Field::new(
                         "version",
-                        WireType::Integer(Integer::unsigned(32, Endian::Big)),
+                        WireType::Integer(Integer::unsigned(WORD_FIELD_BITS, Endian::Big)),
                     ),
                     Field::new("dcid_len", u8_),
                 ],
@@ -291,10 +309,10 @@ impl HeaderParser {
         ])
         .map_err(|e| HeaderError::Layout(e.to_string()))?;
         let short = registry
-            .compile("QuicShortHdrWire")
+            .compile(SHORT_LAYOUT)
             .map_err(|e| HeaderError::Layout(e.to_string()))?;
         let long_prefix = registry
-            .compile("QuicLongHdrPrefixWire")
+            .compile(LONG_PREFIX_LAYOUT)
             .map_err(|e| HeaderError::Layout(e.to_string()))?;
         Ok(Self {
             short,

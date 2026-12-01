@@ -47,6 +47,8 @@ pub(crate) const NEW_CONNECTION_ID: u64 = 0x18;
 pub(crate) const RETIRE_CONNECTION_ID: u64 = 0x19;
 pub(crate) const PATH_CHALLENGE: u64 = 0x1a;
 pub(crate) const PATH_RESPONSE: u64 = 0x1b;
+/// PATH_CHALLENGE and PATH_RESPONSE data length (RFC 9000 §19.17).
+pub const PATH_DATA_LEN: usize = 8;
 /// Stateless reset token length (RFC 9000 §10.3).
 pub const RESET_TOKEN_LEN: usize = 16;
 pub(crate) const CLOSE_TRANSPORT: u64 = 0x1c;
@@ -244,9 +246,9 @@ pub enum Frame<'a> {
         seq: u64,
     },
     /// PATH_CHALLENGE (§19.17).
-    PathChallenge([u8; 8]),
+    PathChallenge([u8; PATH_DATA_LEN]),
     /// PATH_RESPONSE (§19.18).
-    PathResponse([u8; 8]),
+    PathResponse([u8; PATH_DATA_LEN]),
 }
 
 pub use crate::ported::frame::{

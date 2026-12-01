@@ -64,8 +64,11 @@ pub enum PnSpace {
     ApplicationData,
 }
 
+/// Number of packet-number spaces (RFC 9000 §12.3).
+pub(crate) const PN_SPACES: usize = 3;
+
 impl PnSpace {
-    pub const ALL: [PnSpace; 3] = [Self::Initial, Self::Handshake, Self::ApplicationData];
+    pub const ALL: [PnSpace; PN_SPACES] = [Self::Initial, Self::Handshake, Self::ApplicationData];
     pub const fn index(self) -> usize {
         match self {
             Self::Initial => 0,
@@ -95,8 +98,11 @@ impl PacketType {
     }
 }
 
+/// Bits of a packet number or varint value: both stay below 2^62.
+pub(crate) const PN_LIMIT_BITS: u32 = 62;
+
 /// Largest packet number plus one, and largest varint plus one (2^62).
-pub const PN_LIMIT: u64 = 1 << 62;
+pub const PN_LIMIT: u64 = 1 << PN_LIMIT_BITS;
 
 /// RFC 9000 §20.1 transport error codes used by this crate's typed errors.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

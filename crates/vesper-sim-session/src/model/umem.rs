@@ -55,6 +55,8 @@ use vesper_warp_umem::{
 
 /// QUIC short header: flags byte, 8-byte DCID, 4-byte truncated PN.
 pub const SHORT_HEADER_BYTES: u32 = 13;
+/// The port's success code for `parse_short_header` and `parse_ack`.
+pub(crate) const QUIC_OK: u32 = 0;
 /// `split_short_header` / `on_ack` error codes delivered to source as `Err(code)`.
 pub const ERR_TRUNCATED: u32 = 1;
 pub const ERR_LONG_HEADER: u32 = 2;
@@ -71,6 +73,18 @@ pub const ACK_FRAME_TYPE: u8 = 0x02;
 pub const ACK_FRAME_FIXED_BYTES: u32 = 1 + 8 + 8 + 4 + 8;
 /// Each additional ACK range: gap and length.
 pub const ACK_RANGE_BYTES: u32 = 16;
+
+/// Word offsets in `port::parse_ack`'s result: the status code, then (when it
+/// is [`QUIC_OK`]) the DCID, the largest acknowledged, the ACK delay and the
+/// `(lo, hi)` range pairs.
+const ACK_CODE_AT: usize = 0;
+const ACK_DCID_AT: usize = 1;
+const ACK_LARGEST_AT: usize = 2;
+const ACK_DELAY_AT: usize = 3;
+const ACK_RANGES_AT: usize = 4;
+
+/// Hex digits per byte in [`hex`] text (`head_hex`, `bytes_hex`).
+pub const HEX_DIGITS_PER_BYTE: usize = 2;
 
 /// A datagram as it is delivered to the NIC. Only the first bytes (the
 /// header, and an ACK frame for ACK datagrams) are materialised in the
@@ -89,8 +103,11 @@ pub struct Datagram {
 }
 impl Datagram {
     pub fn head(&self) -> Vec<u8> {
-        (0..self.head_hex.len() / 2)
-            .map(|i| u8::from_str_radix(&self.head_hex[2 * i..2 * i + 2], 16).unwrap_or(0))
+        (0..self.head_hex.len() / HEX_DIGITS_PER_BYTE)
+            .map(|i| {
+                let at = HEX_DIGITS_PER_BYTE * i;
+                u8::from_str_radix(&self.head_hex[at..at + HEX_DIGITS_PER_BYTE], 16).unwrap_or(0)
+            })
             .collect()
     }
     /// The full datagram bytes: the head, zero-padded to `len`.
@@ -1056,7 +1073,7 @@ impl Umem {
 /// `(first_byte, dcid, truncated pn)` of a short header, or the error code.
 fn parse_short_header(bytes: &[u8]) -> Result<(u8, u64, u32), u32> {
     match crate::port::parse_short_header(bytes) {
-        (0, first, dcid, pn) => Ok((first, dcid, pn)),
+        (QUIC_OK, first, dcid, pn) => Ok((first, dcid, pn)),
         (code, ..) => Err(code),
     }
 }
@@ -1065,20 +1082,21 @@ fn parse_short_header(bytes: &[u8]) -> Result<(u8, u64, u32), u32> {
 /// (RFC 9000 §19.3 fields, big-endian integers instead of varints).
 pub fn parse_ack(bytes: &[u8]) -> Result<AckFrame, u32> {
     let words = crate::port::parse_ack(bytes);
-    match words[0] {
-        0 => Ok(AckFrame {
-            dcid: words[1],
-            largest: words[2],
-            ack_delay_ns: words[3],
-            ranges: words[4..]
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|r| (r[0], r[1]))
-                .collect(),
-        }),
-        code => Err(code as u32),
+    let code = words[ACK_CODE_AT];
+    if code != u64::from(QUIC_OK) {
+        return Err(code as u32);
     }
+    Ok(AckFrame {
+        dcid: words[ACK_DCID_AT],
+        largest: words[ACK_LARGEST_AT],
+        ack_delay_ns: words[ACK_DELAY_AT],
+        ranges: words[ACK_RANGES_AT..]
+            .as_chunks::<{ super::PAIR_WORDS }>()
+            .0
+            .iter()
+            .map(|&[lo, hi]| (lo, hi))
+            .collect(),
+    })
 }
 
 /// Encode an ACK frame for inclusive ranges given largest first, disjoint

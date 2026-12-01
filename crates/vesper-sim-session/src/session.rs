@@ -1250,7 +1250,7 @@ impl<'w> Session<'w> {
             let duration = match &bound.action {
                 Action::Sleep { duration_argument } => {
                     match request.arguments[*duration_argument] {
-                        Value::UInt(n, 64) => Some(n),
+                        Value::UInt(n, u64::BITS) => Some(n),
                         _ => None,
                     }
                 }
@@ -1291,7 +1291,7 @@ impl<'w> Session<'w> {
             let action = bound.action.clone();
             let mut spawn = vec![];
             let immediate = match &action {
-                Action::Clock => Some(Value::UInt(at_ns, 64)),
+                Action::Clock => Some(Value::UInt(at_ns, u64::BITS)),
                 Action::CancelRequested => {
                     Some(Value::Bool(self.sim.cancel_requested(id).unwrap_or(false)))
                 }

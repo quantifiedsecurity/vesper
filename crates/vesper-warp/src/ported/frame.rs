@@ -7,7 +7,7 @@ use super::packet_type_to;
 use crate::PacketType;
 use crate::frame::{
     AckFrame, AckRange, AckRangeIter, ConnectionClose, EcnCounts, Frame, FrameError, Frames,
-    RESET_TOKEN_LEN, Ranges, StreamFrame,
+    RESET_TOKEN_LEN, Ranges, STREAM_FIN, STREAM_LEN, STREAM_OFF, StreamFrame,
 };
 use crate::varint::Reader;
 
@@ -348,36 +348,69 @@ fn advanced(buf: &[u8], pos: usize) -> Reader<'_> {
     r
 }
 
-/// The frame's kind (its variant index) and the bits its wire type adds
-/// (see `fr_kind_type` in vesper/src/frame.ves).
-fn kind(f: &Frame<'_>) -> (u64, u64) {
-    match f {
-        Frame::Padding { .. } => (0, 0),
-        Frame::Ping => (1, 0),
-        Frame::Ack(a) => (2, u64::from(a.ecn.is_some())),
-        Frame::Crypto { .. } => (3, 0),
-        Frame::Stream(s) => (
-            4,
-            u64::from(s.fin) | u64::from(s.has_length) << 1 | u64::from(s.offset != 0) << 2,
-        ),
-        Frame::MaxData(_) => (5, 0),
-        Frame::MaxStreamData { .. } => (6, 0),
-        Frame::ResetStream { .. } => (7, 0),
-        Frame::StopSending { .. } => (8, 0),
-        Frame::MaxStreams { uni, .. } => (9, u64::from(*uni)),
-        Frame::DataBlocked(_) => (10, 0),
-        Frame::StreamDataBlocked { .. } => (11, 0),
-        Frame::StreamsBlocked { uni, .. } => (12, u64::from(*uni)),
-        Frame::ConnectionClose(c) => (13, u64::from(c.frame_type.is_some())),
-        Frame::HandshakeDone => (14, 0),
-        Frame::NewToken { .. } => (15, 0),
-        Frame::NewConnectionId { .. } => (16, 0),
-        Frame::RetireConnectionId { .. } => (17, 0),
-        Frame::PathChallenge(_) => (18, 0),
-        Frame::PathResponse(_) => (19, 0),
-    }
+/// A frame's kind as the Vesper package numbers it (the `K_*` constants of
+/// vesper/src/frame.ves): the variant index of [`Frame`].
+#[derive(Clone, Copy)]
+#[repr(u64)]
+enum FrameKind {
+    Padding = 0,
+    Ping = 1,
+    Ack = 2,
+    Crypto = 3,
+    Stream = 4,
+    MaxData = 5,
+    MaxStreamData = 6,
+    ResetStream = 7,
+    StopSending = 8,
+    MaxStreams = 9,
+    DataBlocked = 10,
+    StreamDataBlocked = 11,
+    StreamsBlocked = 12,
+    ConnectionClose = 13,
+    HandshakeDone = 14,
+    NewToken = 15,
+    NewConnectionId = 16,
+    RetireConnectionId = 17,
+    PathChallenge = 18,
+    PathResponse = 19,
 }
 
+/// `flag` when `set`, else no bits.
+fn bit(set: bool, flag: u64) -> u64 {
+    if set { flag } else { 0 }
+}
+
+/// The frame's kind and the bits its wire type adds (see `fr_kind_type` in
+/// vesper/src/frame.ves).
+fn kind(f: &Frame<'_>) -> (u64, u64) {
+    use FrameKind as K;
+    let (k, bits) = match f {
+        Frame::Padding { .. } => (K::Padding, 0),
+        Frame::Ping => (K::Ping, 0),
+        Frame::Ack(a) => (K::Ack, u64::from(a.ecn.is_some())),
+        Frame::Crypto { .. } => (K::Crypto, 0),
+        Frame::Stream(s) => (
+            K::Stream,
+            bit(s.fin, STREAM_FIN) | bit(s.has_length, STREAM_LEN) | bit(s.offset != 0, STREAM_OFF),
+        ),
+        Frame::MaxData(_) => (K::MaxData, 0),
+        Frame::MaxStreamData { .. } => (K::MaxStreamData, 0),
+        Frame::ResetStream { .. } => (K::ResetStream, 0),
+        Frame::StopSending { .. } => (K::StopSending, 0),
+        Frame::MaxStreams { uni, .. } => (K::MaxStreams, u64::from(*uni)),
+        Frame::DataBlocked(_) => (K::DataBlocked, 0),
+        Frame::StreamDataBlocked { .. } => (K::StreamDataBlocked, 0),
+        Frame::StreamsBlocked { uni, .. } => (K::StreamsBlocked, u64::from(*uni)),
+        Frame::ConnectionClose(c) => (K::ConnectionClose, u64::from(c.frame_type.is_some())),
+        Frame::HandshakeDone => (K::HandshakeDone, 0),
+        Frame::NewToken { .. } => (K::NewToken, 0),
+        Frame::NewConnectionId { .. } => (K::NewConnectionId, 0),
+        Frame::RetireConnectionId { .. } => (K::RetireConnectionId, 0),
+        Frame::PathChallenge(_) => (K::PathChallenge, 0),
+        Frame::PathResponse(_) => (K::PathResponse, 0),
+    };
+    (k as u64, bits)
+}
 impl Frame<'_> {
     /// RFC 9002 §2: everything but ACK, PADDING and CONNECTION_CLOSE.
     pub fn is_ack_eliciting(&self) -> bool {

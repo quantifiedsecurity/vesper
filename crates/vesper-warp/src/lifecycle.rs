@@ -17,7 +17,8 @@
 
 use std::net::{IpAddr, SocketAddr, SocketAddrV4, SocketAddrV6};
 
-use crate::frame::RESET_TOKEN_LEN;
+use crate::TransportErrorCode;
+use crate::frame::{PATH_DATA_LEN, RESET_TOKEN_LEN};
 use crate::header::MAX_CID_LEN;
 
 /// A peer's UDP address, supplied by the caller's driver.
@@ -105,10 +106,10 @@ impl PreferredAddressConfig {
     ) -> vesper_warp_tls::PreferredAddress {
         let (ipv4, ipv4_port) = self
             .ipv4
-            .map_or(([0; 4], 0), |a| (a.ip().octets(), a.port()));
+            .map_or(([0; IPV4_LEN], 0), |a| (a.ip().octets(), a.port()));
         let (ipv6, ipv6_port) = self
             .ipv6
-            .map_or(([0; 16], 0), |a| (a.ip().octets(), a.port()));
+            .map_or(([0; IPV6_LEN], 0), |a| (a.ip().octets(), a.port()));
         vesper_warp_tls::PreferredAddress {
             ipv4,
             ipv4_port,
@@ -128,9 +129,9 @@ pub(crate) fn choose_preferred(
     pa: &vesper_warp_tls::PreferredAddress,
     current: Option<PeerAddr>,
 ) -> Option<PeerAddr> {
-    let v4 = (pa.ipv4 != [0; 4] && pa.ipv4_port != 0)
+    let v4 = (pa.ipv4 != [0; IPV4_LEN] && pa.ipv4_port != 0)
         .then(|| SocketAddr::V4(SocketAddrV4::new(pa.ipv4.into(), pa.ipv4_port)));
-    let v6 = (pa.ipv6 != [0; 16] && pa.ipv6_port != 0)
+    let v6 = (pa.ipv6 != [0; IPV6_LEN] && pa.ipv6_port != 0)
         .then(|| SocketAddr::V6(SocketAddrV6::new(pa.ipv6.into(), pa.ipv6_port, 0, 0)));
     match current {
         Some(SocketAddr::V6(_)) => v6.or(v4),
@@ -157,12 +158,26 @@ impl Default for LifecycleConfig {
 /// Largest `active_connection_id_limit` we store CIDs for.
 pub const MAX_ACTIVE_CIDS: usize = 8;
 
+/// A token's leading kind byte (also the AEAD's associated data).
+pub(crate) const TOKEN_KIND_LEN: usize = 1;
 pub(crate) const TOKEN_RETRY: u8 = 1;
 pub(crate) const TOKEN_NEW: u8 = 2;
 pub(crate) const NONCE_LEN: usize = 12;
 pub(crate) const TAG_LEN: usize = 16;
 /// The address bytes a token binds: family, 16 address bytes and the port.
-pub(crate) const ADDR_LEN: usize = 1 + 16 + 2;
+pub(crate) const ADDR_LEN: usize = ADDR_PORT + PORT_LEN;
+/// Offsets in those bytes: the family tag, then the address (an IPv4 one
+/// zero-padded to IPv6 length), then the big-endian port.
+const ADDR_FAMILY: usize = 0;
+const ADDR_IP: usize = ADDR_FAMILY + 1;
+const ADDR_PORT: usize = ADDR_IP + IPV6_LEN;
+const IPV4_LEN: usize = 4;
+const IPV6_LEN: usize = 16;
+const PORT_LEN: usize = 2;
+/// Family tags of an IPv4 and an IPv6 address (no address leaves all the
+/// bytes zero).
+const ADDR_FAMILY_V4: u8 = 4;
+const ADDR_FAMILY_V6: u8 = 6;
 /// The plain text's layout: issued_ns (8 bytes), the address, the ODCID
 /// length byte and the ODCID.
 pub(crate) const PLAIN_ADDR: usize = 8;
@@ -171,7 +186,7 @@ pub(crate) const PLAIN_ODCID: usize = PLAIN_ODCID_LEN + 1;
 /// The longest plain text: the fixed fields and a full-length ODCID.
 pub(crate) const TOKEN_PLAIN_MAX: usize = PLAIN_ODCID + MAX_CID_LEN;
 /// Longest token this endpoint issues.
-pub const MAX_TOKEN_LEN: usize = 1 + NONCE_LEN + TOKEN_PLAIN_MAX + TAG_LEN;
+pub const MAX_TOKEN_LEN: usize = TOKEN_KIND_LEN + NONCE_LEN + TOKEN_PLAIN_MAX + TAG_LEN;
 
 /// Whether a token claims to come from our Retry (its kind byte is not
 /// secret); such a token must validate or the Initial is dropped.
@@ -206,15 +221,15 @@ pub(crate) fn encode_addr(addr: Option<PeerAddr>, out: &mut [u8; ADDR_LEN]) {
     if let Some(a) = addr {
         match a.ip() {
             IpAddr::V4(ip) => {
-                out[0] = 4;
-                out[1..5].copy_from_slice(&ip.octets());
+                out[ADDR_FAMILY] = ADDR_FAMILY_V4;
+                out[ADDR_IP..ADDR_IP + IPV4_LEN].copy_from_slice(&ip.octets());
             }
             IpAddr::V6(ip) => {
-                out[0] = 6;
-                out[1..17].copy_from_slice(&ip.octets());
+                out[ADDR_FAMILY] = ADDR_FAMILY_V6;
+                out[ADDR_IP..ADDR_IP + IPV6_LEN].copy_from_slice(&ip.octets());
             }
         }
-        out[17..19].copy_from_slice(&a.port().to_be_bytes());
+        out[ADDR_PORT..ADDR_PORT + PORT_LEN].copy_from_slice(&a.port().to_be_bytes());
     }
 }
 
@@ -224,6 +239,10 @@ pub use crate::imp::lifecycle::{ResetKey, TokenKey};
 /// Smallest stateless reset we send, and smallest datagram we treat as a
 /// possible reset (RFC 9000 §10.3: 5 unpredictable bytes and the token).
 pub const MIN_STATELESS_RESET: usize = 21;
+
+/// Sequence number of the connection ID a `preferred_address` carries
+/// (RFC 9000 §5.1.1).
+pub(crate) const PREFERRED_ADDRESS_CID_SEQ: u64 = 1;
 
 /// A connection ID we issued (RFC 9000 §5.1.1).
 #[derive(Debug, Clone, Copy)]
@@ -290,7 +309,11 @@ impl Cids {
         for e in self.peer.iter().flatten() {
             if e.seq == c.seq {
                 // §19.15: the same sequence number must carry the same ID.
-                return if e.cid == c.cid { Ok(()) } else { Err(0x0a) };
+                return if e.cid == c.cid {
+                    Ok(())
+                } else {
+                    Err(TransportErrorCode::ProtocolViolation.code())
+                };
             }
         }
         if c.seq < self.peer_retire_prior_to {
@@ -299,13 +322,13 @@ impl Cids {
         }
         let live = self.peer.iter().flatten().count();
         if live >= limit {
-            return Err(0x09);
+            return Err(TransportErrorCode::ConnectionIdLimitError.code());
         }
         if let Some(slot) = self.peer.iter_mut().find(|s| s.is_none()) {
             *slot = Some(c);
             Ok(())
         } else {
-            Err(0x09)
+            Err(TransportErrorCode::ConnectionIdLimitError.code())
         }
     }
 
@@ -350,7 +373,7 @@ impl Cids {
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct PathProbe {
     pub addr: Option<PeerAddr>,
-    pub challenge: [u8; 8],
+    pub challenge: [u8; PATH_DATA_LEN],
     /// When to give up.
     pub deadline_ns: u64,
     /// The validated path to return to if validation fails (server-side

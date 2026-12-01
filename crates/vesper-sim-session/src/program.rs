@@ -1,5 +1,5 @@
 //! Parsed and checked source owned independently of every session borrowing it.
-use crate::machine::{Connection, Host};
+use crate::machine::{Connection, Host, REPLY_LOADED, REPLY_REJECTED};
 use crate::world::World;
 use serde_json::json;
 
@@ -37,7 +37,7 @@ impl CheckedProgram {
         let reply = connection
             .call(&json!({ "load": { "source": source } }))
             .map_err(rejected)?;
-        if let Some(diagnostics) = reply.get("rejected").and_then(|d| d.as_array()) {
+        if let Some(diagnostics) = reply.get(REPLY_REJECTED).and_then(|d| d.as_array()) {
             return Err(SourceRejected {
                 diagnostics: diagnostics
                     .iter()
@@ -45,7 +45,7 @@ impl CheckedProgram {
                     .collect(),
             });
         }
-        let Some(facts) = reply.get("loaded") else {
+        let Some(facts) = reply.get(REPLY_LOADED) else {
             return Err(rejected(format!("unexpected sim-host load reply {reply}")));
         };
         let world = World::from_facts(facts.clone()).map_err(rejected)?;

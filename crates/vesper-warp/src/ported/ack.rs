@@ -6,6 +6,12 @@ use crate::PnSpace;
 use crate::ack::{AckError, Ecn, Received, ReceivedPackets};
 use crate::frame::{AckFrame, AckRange, EcnCounts};
 
+/// ECN codepoints as the Vesper ack tracker numbers them.
+const ECN_NOT_ECT: u8 = 0;
+const ECN_ECT0: u8 = 1;
+const ECN_ECT1: u8 = 2;
+const ECN_CE: u8 = 3;
+
 fn ack_error(e: b::AckErr) -> AckError {
     match e {
         b::AckErr::Duplicate { pn } => AckError::Duplicate(pn),
@@ -68,10 +74,10 @@ impl<const N: usize> ReceivedPackets<N> {
         ecn: Ecn,
     ) -> Result<Received, AckError> {
         let ecn = match ecn {
-            Ecn::NotEct => 0,
-            Ecn::Ect0 => 1,
-            Ecn::Ect1 => 2,
-            Ecn::Ce => 3,
+            Ecn::NotEct => ECN_NOT_ECT,
+            Ecn::Ect0 => ECN_ECT0,
+            Ecn::Ect1 => ECN_ECT1,
+            Ecn::Ce => ECN_CE,
         };
         let r = b::received_on_packet(
             &mut self.state,

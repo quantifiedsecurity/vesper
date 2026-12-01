@@ -31,6 +31,10 @@ pub enum PnError {
 /// The longest truncated packet number, in bytes.
 pub const PN_MAX_LEN: usize = 4;
 
+/// The Packet Number Length bits of an unprotected first byte (the length
+/// in bytes minus one).
+pub(crate) const PN_LEN_MASK: u8 = 0x03;
+
 /// A truncated packet-number length, 1 to [`PN_MAX_LEN`] bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct PnLen(pub(crate) u8);
@@ -45,13 +49,13 @@ impl PnLen {
     }
     /// From the low two bits of an unprotected first byte.
     pub const fn from_first_byte(first: u8) -> Self {
-        Self((first & 0x03) + 1)
+        Self((first & PN_LEN_MASK) + 1)
     }
     pub const fn bytes(self) -> usize {
         self.0 as usize
     }
     pub const fn bits(self) -> u32 {
-        self.0 as u32 * 8
+        self.0 as u32 * u8::BITS
     }
     /// The two-bit Packet Number Length field value.
     pub const fn first_byte_bits(self) -> u8 {

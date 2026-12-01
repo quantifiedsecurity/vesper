@@ -41,6 +41,21 @@ pub const MAX_FUEL: u64 = 1_000_000_000;
 pub const MAX_OPERATIONS: u64 = 1_000_000;
 pub const MAX_DISPATCHES: u64 = 1_000_000;
 
+/// Separates a restarted task's name from its epoch (`name@epoch`), so no task
+/// or process name may contain it.
+pub(crate) const INSTANCE_SEPARATOR: char = '@';
+
+/// The NIC roles a Warp binding fixes a source type for.
+const ROLE_RX_FRAME: &str = "rx_frame";
+const ROLE_TX_FRAME: &str = "tx_frame";
+const ROLE_LEASE: &str = "lease";
+const ROLE_VIEW: &str = "view";
+const ROLE_HEADER: &str = "header";
+const ROLE_ACK: &str = "ack";
+
+/// The lease field that holds the submitted TX frame.
+const HELD_FRAME_FIELD: &str = "held_frame";
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Scenario {
@@ -541,8 +556,8 @@ pub(crate) fn validate(world: &World, scenario: Scenario) -> Result<Plan, Scenar
         .flat_map(|w| &w.nics)
     {
         if let (Some(rx), Some(tx)) = (
-            warp_roles.get(&(nic.name.clone(), "rx_frame")),
-            warp_roles.get(&(nic.name.clone(), "tx_frame")),
+            warp_roles.get(&(nic.name.clone(), ROLE_RX_FRAME)),
+            warp_roles.get(&(nic.name.clone(), ROLE_TX_FRAME)),
         ) && rx == tx
         {
             return fail(format!(
@@ -556,7 +571,7 @@ pub(crate) fn validate(world: &World, scenario: Scenario) -> Result<Plan, Scenar
     // never be passed to another's operations.
     let mut role_owner: BTreeMap<&String, &String> = BTreeMap::new();
     for ((nic, role), ty) in &warp_roles {
-        if *role == "header" || *role == "ack" {
+        if *role == ROLE_HEADER || *role == ROLE_ACK {
             continue;
         }
         if let Some(other) = role_owner.insert(ty, nic)
@@ -768,14 +783,14 @@ fn lease_type(world: &World, ty: &Type) -> Result<(String, String), String> {
     let fields = struct_fields(world, ty, true).ok_or_else(err)?;
     let held = fields
         .iter()
-        .find(|(n, _)| n == "held_frame")
+        .find(|(n, _)| n == HELD_FRAME_FIELD)
         .map(|(_, t)| t.clone())
         .ok_or_else(err)?;
     if !has_fields(
         Some(fields),
         &[
             ("edt_departure_ns", "u64"),
-            ("held_frame", held.as_str()),
+            (HELD_FRAME_FIELD, held.as_str()),
             ("pkt_num_full", "u64"),
         ],
     ) {
@@ -797,7 +812,7 @@ fn lease_type(world: &World, ty: &Type) -> Result<(String, String), String> {
     let field_ty = adt.variants[0]
         .fields
         .iter()
-        .find(|f| f.name == "held_frame")
+        .find(|f| f.name == HELD_FRAME_FIELD)
         .map(|f| crate::world::substitute(&f.ty, &vars))
         .ok_or_else(err)?;
     Ok((type_name(ty), frame_type(world, &field_ty)?))
@@ -856,26 +871,26 @@ pub(crate) fn warp_signature(
     Ok(match (op, params) {
         (WarpOp::Harvest, []) => match result {
             Type::Named(n, args) if n == "Option" && args.len() == 1 => {
-                vec![("rx_frame", frame_type(world, &args[0])?)]
+                vec![(ROLE_RX_FRAME, frame_type(world, &args[0])?)]
             }
             _ => return Err("harvest must return Option[<RX frame>]".into()),
         },
         (WarpOp::View, [frame]) => {
             shape(frame.0 == Pass::In)?;
             vec![
-                ("rx_frame", frame_type(world, &frame.1)?),
-                ("view", view_type(world, result)?),
+                (ROLE_RX_FRAME, frame_type(world, &frame.1)?),
+                (ROLE_VIEW, view_type(world, result)?),
             ]
         }
         (WarpOp::Recycle, [frame]) => {
             shape(frame.0 == Pass::Sink && unit)?;
-            vec![("rx_frame", frame_type(world, &frame.1)?)]
+            vec![(ROLE_RX_FRAME, frame_type(world, &frame.1)?)]
         }
         (WarpOp::TurnAround, [frame, len]) => {
             shape(frame.0 == Pass::Sink && scalar(len, "u32"))?;
             vec![
-                ("rx_frame", frame_type(world, &frame.1)?),
-                ("tx_frame", frame_type(world, result)?),
+                (ROLE_RX_FRAME, frame_type(world, &frame.1)?),
+                (ROLE_TX_FRAME, frame_type(world, result)?),
             ]
         }
         (WarpOp::Submit, [frame, pn, edt]) => {
@@ -885,12 +900,12 @@ pub(crate) fn warp_signature(
             if held != tx {
                 return Err(format!("the lease holds {held}, not the submitted {tx}"));
             }
-            vec![("tx_frame", tx), ("lease", lease)]
+            vec![(ROLE_TX_FRAME, tx), (ROLE_LEASE, lease)]
         }
         (WarpOp::Park, [lease]) => {
             shape(lease.0 == Pass::Sink && unit)?;
             let (lease, held) = lease_type(world, &lease.1)?;
-            vec![("lease", lease), ("tx_frame", held)]
+            vec![(ROLE_LEASE, lease), (ROLE_TX_FRAME, held)]
         }
         (WarpOp::SplitShortHeader, [view]) => {
             shape(view.0 == Pass::In)?;
@@ -902,7 +917,10 @@ pub(crate) fn warp_signature(
                 }
                 _ => return Err("split_short_header must return Result[<header>, u32]".into()),
             };
-            vec![("view", view_type(world, &view.1)?), ("header", header)]
+            vec![
+                (ROLE_VIEW, view_type(world, &view.1)?),
+                (ROLE_HEADER, header),
+            ]
         }
         (WarpOp::OnAck, [view]) => {
             shape(view.0 == Pass::In)?;
@@ -914,7 +932,7 @@ pub(crate) fn warp_signature(
                 }
                 _ => return Err("on_ack must return Result[<ACK summary>, u32]".into()),
             };
-            vec![("view", view_type(world, &view.1)?), ("ack", summary)]
+            vec![(ROLE_VIEW, view_type(world, &view.1)?), (ROLE_ACK, summary)]
         }
         (WarpOp::WaitRx, [timeout]) => {
             shape(scalar(timeout, "u64") && type_name(result) == "u64")?;
@@ -933,7 +951,10 @@ fn task_plan(
     restart: bool,
     names: &mut BTreeSet<String>,
 ) -> Result<TaskPlan, ScenarioError> {
-    if task.name.is_empty() || task.name.contains('@') || !names.insert(task.name.clone()) {
+    if task.name.is_empty()
+        || task.name.contains(INSTANCE_SEPARATOR)
+        || !names.insert(task.name.clone())
+    {
         return fail(format!(
             "task names must be unique, non-empty and free of '@': {:?}",
             task.name

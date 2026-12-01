@@ -63,11 +63,11 @@ fn decode_at(world: &World, ty: &Type, json: &Json, depth: usize) -> Result<Valu
             "u8" | "u32" | "u64" => {
                 let n = json.as_u64().ok_or_else(mismatch)?;
                 let bits = match name.as_str() {
-                    "u8" => 8,
-                    "u32" => 32,
-                    _ => 64,
+                    "u8" => u8::BITS,
+                    "u32" => u32::BITS,
+                    _ => u64::BITS,
                 };
-                if bits < 64 && n >> bits != 0 {
+                if bits < u64::BITS && n >> bits != 0 {
                     return Err(format!("{n} is out of range for {name}"));
                 }
                 Ok(Value::UInt(n, bits))
@@ -204,9 +204,9 @@ fn encode_at(world: &World, ty: &Type, value: &Value, depth: usize) -> Result<Js
             .collect::<Result<_, _>>()
             .map(Json::Array),
         (Type::Named(name, args), value) => match (name.as_str(), value) {
-            ("u8", Value::UInt(n, 8))
-            | ("u32", Value::UInt(n, 32))
-            | ("u64", Value::UInt(n, 64)) => Ok(Json::from(*n)),
+            ("u8", Value::UInt(n, u8::BITS))
+            | ("u32", Value::UInt(n, u32::BITS))
+            | ("u64", Value::UInt(n, u64::BITS)) => Ok(Json::from(*n)),
             ("i64", Value::Int(n)) => Ok(Json::from(*n)),
             ("f64", Value::Float(f)) => Number::from_f64(*f)
                 .map(Json::Number)

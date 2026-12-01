@@ -31,6 +31,12 @@ use serde::{Deserialize, Serialize};
 
 pub const PPM: u32 = 1_000_000;
 
+/// The port's loss-cause codes (port/src/lib.ves), in the order of
+/// [`LossCause`].
+const CAUSE_GILBERT_ELLIOTT: u8 = 0;
+const CAUSE_INDEPENDENT: u8 = 1;
+const CAUSE_QUEUE_OVERFLOW: u8 = 2;
+
 /// SplitMix64: a tiny, well-mixed deterministic generator.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SplitMix64(u64);
@@ -206,9 +212,9 @@ impl Link {
                 ge_bad,
                 fate: Fate::Lost {
                     cause: match cause {
-                        0 => LossCause::GilbertElliott,
-                        1 => LossCause::Independent,
-                        2 => LossCause::QueueOverflow,
+                        CAUSE_GILBERT_ELLIOTT => LossCause::GilbertElliott,
+                        CAUSE_INDEPENDENT => LossCause::Independent,
+                        CAUSE_QUEUE_OVERFLOW => LossCause::QueueOverflow,
                         other => panic!("invalid loss cause {other} from Vesper"),
                     },
                 },

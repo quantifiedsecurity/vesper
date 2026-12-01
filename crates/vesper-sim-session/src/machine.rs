@@ -41,6 +41,14 @@ const TAG_TUPLE: &str = "t";
 const TAG_DATA: &str = "d";
 const TAG_OPAQUE: &str = "o";
 
+/// Kinds of the host's replies (`src/sim_host.rs`).
+const REPLY_ERROR: &str = "error";
+const REPLY_COMPLETE: &str = "complete";
+const REPLY_SUSPENDED: &str = "suspended";
+const REPLY_WRITTEN: &str = "written";
+pub(crate) const REPLY_REJECTED: &str = "rejected";
+pub(crate) const REPLY_LOADED: &str = "loaded";
+
 /// An evaluator value. Values the session cannot build (functions,
 /// sequences, wide integers, ...) arrive as [`Value::Opaque`] with their
 /// evaluator `Display` text.
@@ -143,12 +151,14 @@ impl Value {
             .and_then(|m| m.iter().next())
             .ok_or_else(bad)?;
         let pair = || -> Result<(&Json, u32), String> {
-            let items = body.as_array().filter(|a| a.len() == 2).ok_or_else(bad)?;
-            let bits = items[1]
+            let Some([n, bits]) = body.as_array().map(Vec::as_slice) else {
+                return Err(bad());
+            };
+            let bits = bits
                 .as_u64()
                 .and_then(|b| u32::try_from(b).ok())
                 .ok_or_else(bad)?;
-            Ok((&items[0], bits))
+            Ok((n, bits))
         };
         Ok(match tag.as_str() {
             TAG_INT => Self::Int(body.as_i64().ok_or_else(bad)?),
@@ -171,17 +181,20 @@ impl Value {
                     .collect::<Result<_, _>>()?,
             ),
             TAG_DATA => {
-                let items = body.as_array().filter(|a| a.len() == 4).ok_or_else(bad)?;
+                let Some([ty, constructor, fields, tracked]) = body.as_array().map(Vec::as_slice)
+                else {
+                    return Err(bad());
+                };
                 Self::Data {
-                    ty: items[0].as_str().ok_or_else(bad)?.to_owned(),
-                    constructor: items[1].as_str().ok_or_else(bad)?.to_owned(),
-                    fields: items[2]
+                    ty: ty.as_str().ok_or_else(bad)?.to_owned(),
+                    constructor: constructor.as_str().ok_or_else(bad)?.to_owned(),
+                    fields: fields
                         .as_object()
                         .ok_or_else(bad)?
                         .iter()
                         .map(|(k, v)| Ok((k.clone(), Self::from_wire(v)?)))
                         .collect::<Result<_, String>>()?,
-                    tracked: items[3].as_bool().ok_or_else(bad)?,
+                    tracked: tracked.as_bool().ok_or_else(bad)?,
                 }
             }
             TAG_OPAQUE => Self::Opaque(body.as_str().ok_or_else(bad)?.to_owned()),
@@ -415,9 +428,9 @@ fn execution<'w>(
         .and_then(|m| m.iter().next())
         .ok_or_else(bad)?;
     match kind.as_str() {
-        "error" => Err(body.as_str().ok_or_else(bad)?.to_owned()),
-        "complete" => Ok(Execution::Complete(Value::from_wire(body)?)),
-        "suspended" => {
+        REPLY_ERROR => Err(body.as_str().ok_or_else(bad)?.to_owned()),
+        REPLY_COMPLETE => Ok(Execution::Complete(Value::from_wire(body)?)),
+        REPLY_SUSPENDED => {
             let (Some(effect), Some(operation), Some(arguments)) = (
                 body["effect"].as_str(),
                 body["operation"].as_str(),
@@ -465,9 +478,9 @@ impl<'w> Suspension<'w> {
             "index": index,
             "value": value.to_wire(),
         }}))?;
-        match reply.get("error").and_then(Json::as_str) {
+        match reply.get(REPLY_ERROR).and_then(Json::as_str) {
             Some(message) => Err(message.to_owned()),
-            None if reply.get("written").is_some() => Ok(()),
+            None if reply.get(REPLY_WRITTEN).is_some() => Ok(()),
             None => Err(format!("malformed {HOST_COMMAND} reply {reply}")),
         }
     }

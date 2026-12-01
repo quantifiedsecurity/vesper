@@ -6,7 +6,10 @@
 //! length is forced with [`encode_with_len`].
 
 /// Largest encodable value, 2^62 − 1.
-pub const MAX: u64 = (1 << 62) - 1;
+pub const MAX: u64 = crate::PN_LIMIT - 1;
+
+/// Longest varint encoding, in bytes.
+pub(crate) const MAX_LEN: usize = 8;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VarIntError {

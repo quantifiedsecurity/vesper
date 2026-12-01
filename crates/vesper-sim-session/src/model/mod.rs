@@ -55,6 +55,33 @@ pub const MAX_LOG_RECORDS: u64 = 1 << 16;
 pub const MAX_QUEUE: u64 = 4096;
 pub const MAX_MESSAGE_BYTES: u64 = 1 << 16;
 
+/// Words in each `(a, b)` pair the port packs into a flat word sequence:
+/// partitions and ACK ranges.
+pub(crate) const PAIR_WORDS: usize = 2;
+
+/// The success code of the port's validators and process-table transitions.
+pub(crate) const PORT_OK: u8 = 0;
+/// `sim_validate_model_bounds` failures; any other code is a count bound.
+const MODEL_BOUNDS_EVENTS: u8 = 1;
+const MODEL_BOUNDS_EPOCHS: u8 = 2;
+const MODEL_BOUNDS_INSTANCES: u8 = 3;
+/// `sim_validate_network_bounds` failure for a limit; any other code is an
+/// error code that does not fit `i32`.
+const NETWORK_BOUNDS_LIMITS: u8 = 1;
+/// `sim_process_table_crash` failure for a process that is already down; any
+/// other code is the epoch limit.
+const CRASH_ALREADY_DOWN: u8 = 1;
+
+/// The port's failure-injection operation codes, one per [`FailOp`].
+const FAIL_OP_APPEND: u64 = 0;
+const FAIL_OP_FLUSH: u64 = 1;
+const FAIL_OP_SEND: u64 = 2;
+/// Words per failure rule: target id, operation code, occurrence, error code.
+const FAILURE_RULE_WORDS: usize = 4;
+/// Words per process timeline event: time, then 1 for a crash or 0 for a
+/// restart.
+const TIMELINE_EVENT_WORDS: usize = 2;
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ModelSpec {
@@ -473,9 +500,9 @@ impl Clone for PortFailureTable {
 
 fn fail_op_code(op: FailOp) -> u64 {
     match op {
-        FailOp::Append => 0,
-        FailOp::Flush => 1,
-        FailOp::Send => 2,
+        FailOp::Append => FAIL_OP_APPEND,
+        FailOp::Flush => FAIL_OP_FLUSH,
+        FailOp::Send => FAIL_OP_SEND,
     }
 }
 
@@ -509,8 +536,8 @@ impl ModelState {
             let (code, epoch) =
                 crate::port::sim_process_table_crash(&mut self.process_table.0, p as u64);
             match code {
-                0 => Ok(epoch as u32),
-                1 => Err(ProcessCrashError::AlreadyDown),
+                PORT_OK => Ok(epoch as u32),
+                CRASH_ALREADY_DOWN => Err(ProcessCrashError::AlreadyDown),
                 _ => Err(ProcessCrashError::EpochLimit),
             }
         }
@@ -520,7 +547,11 @@ impl ModelState {
         {
             let (code, epoch) =
                 crate::port::sim_process_table_restart(&mut self.process_table.0, p as u64);
-            if code == 0 { Ok(epoch as u32) } else { Err(()) }
+            if code == PORT_OK {
+                Ok(epoch as u32)
+            } else {
+                Err(())
+            }
         }
     }
 
@@ -606,7 +637,7 @@ impl ModelState {
             .map(|(i, name)| (name, i as u64))
             .collect();
         let failure_table = {
-            let mut rules = Vec::with_capacity(plan.failures.len() * 4);
+            let mut rules = Vec::with_capacity(plan.failures.len() * FAILURE_RULE_WORDS);
             for ((target, op, occ), code) in &plan.failures {
                 let target_id = failure_targets[target];
                 rules.extend_from_slice(&[target_id, fail_op_code(*op), *occ, u64::from(*code)]);
@@ -728,10 +759,14 @@ pub(crate) fn validate(
         spec.faults.len() as u64,
         spec.failures.len() as u64,
     ) {
-        0 => {}
-        1 => return fail(format!("model max_events must be in 1..={MAX_EVENTS}")),
-        2 => return fail(format!("model max_epochs must be at most {MAX_EPOCHS}")),
-        3 => {
+        PORT_OK => {}
+        MODEL_BOUNDS_EVENTS => {
+            return fail(format!("model max_events must be in 1..={MAX_EVENTS}"));
+        }
+        MODEL_BOUNDS_EPOCHS => {
+            return fail(format!("model max_epochs must be at most {MAX_EPOCHS}"));
+        }
+        MODEL_BOUNDS_INSTANCES => {
             return fail(format!(
                 "model max_instances must be in 1..={MAX_INSTANCES}"
             ));
@@ -746,7 +781,7 @@ pub(crate) fn validate(
     let mut addresses: BTreeMap<&str, BTreeSet<u64>> = BTreeMap::new();
     for (i, process) in spec.processes.iter().enumerate() {
         if process.name.is_empty()
-            || process.name.contains('@')
+            || process.name.contains(crate::scenario::INSTANCE_SEPARATOR)
             || process_index.insert(process.name.clone(), i).is_some()
         {
             return fail(format!(
@@ -800,8 +835,8 @@ pub(crate) fn validate(
             u64::from(network.timeout_code),
             u64::from(network.unreachable_code),
         ) {
-            0 => {}
-            1 => {
+            PORT_OK => {}
+            NETWORK_BOUNDS_LIMITS => {
                 return fail(format!(
                     "network {} bounds must be positive, queues <= {MAX_QUEUE}, messages <= {MAX_MESSAGE_BYTES} bytes",
                     network.name
@@ -879,7 +914,7 @@ pub(crate) fn validate(
     let mut instances = initial_tasks;
     for (process, events) in timeline {
         {
-            let mut words = Vec::with_capacity(events.len() * 2);
+            let mut words = Vec::with_capacity(events.len() * TIMELINE_EVENT_WORDS);
             for (at, crash) in events {
                 words.push(at);
                 words.push(u64::from(crash));

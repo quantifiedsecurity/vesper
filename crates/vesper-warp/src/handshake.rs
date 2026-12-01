@@ -15,9 +15,10 @@ use std::collections::VecDeque;
 use vesper_warp_crypto::{Opener, Sealer};
 use vesper_warp_tls::{QuicTls, Space, TransportParameters};
 
-use crate::PnSpace;
 use crate::ack::ReceivedPackets;
+use crate::header::MAX_CID_LEN;
 use crate::stream::PeerParams;
+use crate::{PN_SPACES, PnSpace};
 
 pub use vesper_warp_tls::{self as tls, ClientSetup, ServerSetup, TlsError};
 
@@ -220,20 +221,25 @@ impl Amplification {
     }
 }
 
+/// TLS encryption levels with CRYPTO streams: one per packet-number space.
+const TLS_SPACES: usize = PN_SPACES;
+/// Long-header packet-number spaces: Initial and Handshake.
+const LONG_SPACES: usize = 2;
+
 /// One connection's handshake state.
 pub(crate) struct Hs {
     pub tls: QuicTls,
     /// Initial and Handshake.
-    pub spaces: [LongSpace; 2],
+    pub spaces: [LongSpace; LONG_SPACES],
     /// CRYPTO bytes handed to TLS, per TLS space.
-    pub rx_offset: [u64; 3],
+    pub rx_offset: [u64; TLS_SPACES],
     /// CRYPTO bytes TLS produced, per TLS space.
-    pub tx_offset: [u64; 3],
+    pub tx_offset: [u64; TLS_SPACES],
     /// TLS output that did not fit the CRYPTO send buffer yet.
-    pub pending: [VecDeque<u8>; 3],
+    pub pending: [VecDeque<u8>; TLS_SPACES],
     /// Server only.
     pub amp: Option<Amplification>,
-    local_cid: [u8; 20],
+    local_cid: [u8; MAX_CID_LEN],
     local_cid_len: u8,
     /// Client: the server's Initial SCID was seen and adopted.
     pub peer_scid_known: bool,
@@ -269,7 +275,7 @@ impl Hs {
         tracked: usize,
         crypto_buffer: usize,
     ) -> Box<Self> {
-        let mut cid = [0u8; 20];
+        let mut cid = [0u8; MAX_CID_LEN];
         cid[..local_cid.len()].copy_from_slice(local_cid);
         let server = tls.side() == vesper_warp_tls::Side::Server;
         let pending = || VecDeque::with_capacity(crypto_buffer);
@@ -279,8 +285,8 @@ impl Hs {
                 LongSpace::new(PnSpace::Initial, max_ack_delay_ns, tracked),
                 LongSpace::new(PnSpace::Handshake, max_ack_delay_ns, tracked),
             ],
-            rx_offset: [0; 3],
-            tx_offset: [0; 3],
+            rx_offset: [0; TLS_SPACES],
+            tx_offset: [0; TLS_SPACES],
             pending: [pending(), pending(), pending()],
             amp: server.then(Amplification::default),
             local_cid: cid,
@@ -321,8 +327,8 @@ impl Hs {
     /// The long space of `space` (Initial or Handshake).
     pub fn long(&mut self, space: PnSpace) -> Option<&mut LongSpace> {
         match space {
-            PnSpace::Initial => Some(&mut self.spaces[0]),
-            PnSpace::Handshake => Some(&mut self.spaces[1]),
+            PnSpace::Initial => Some(&mut self.spaces[PnSpace::Initial.index()]),
+            PnSpace::Handshake => Some(&mut self.spaces[PnSpace::Handshake.index()]),
             PnSpace::ApplicationData => None,
         }
     }

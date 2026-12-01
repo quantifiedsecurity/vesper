@@ -5,20 +5,32 @@
 //! sink in the order Vesper wrote them.
 
 use super::binding::{self as b, repr};
-use crate::PnSpace;
 use crate::frame::{AckFrame, Ranges};
 use crate::recovery::{
     AckOutcome, AckedPacket, CongestionEvent, HandshakeStatus, LostPacket, RecoveryConfig,
     RecoveryError, RttSample, SentPacket, TimeoutAction, Timer, TimerKind,
 };
+use crate::{PN_SPACES, PnSpace};
 use vesper_port_abi::Word;
 
+/// `RecEvent::kind` values written by vesper/src/recovery.ves.
+const EV_ACKED: u8 = 0;
+const EV_LOST: u8 = 1;
+const EV_ECN_CE: u8 = 2;
+/// `TimeoutOut::kind` values: no action, a loss pass, else a probe.
+const TIMEOUT_NONE: u8 = 0;
+const TIMEOUT_LOSS: u8 = 1;
+/// Events of one call beyond one per record: ECN-CE and persistent
+/// congestion.
+const EXTRA_EVENTS_PER_CALL: usize = 2;
+
+/// The space of a `PnSpace::index` value (anything past the last is
+/// application data).
 fn space_of(i: u8) -> PnSpace {
-    match i {
-        0 => PnSpace::Initial,
-        1 => PnSpace::Handshake,
-        _ => PnSpace::ApplicationData,
-    }
+    PnSpace::ALL
+        .get(usize::from(i))
+        .copied()
+        .unwrap_or(PnSpace::ApplicationData)
 }
 
 fn recovery_error(e: b::RecErr) -> RecoveryError {
@@ -88,7 +100,7 @@ impl RttEstimator {
 pub struct LossRecovery {
     state: repr::RecState,
     rtt: RttEstimator,
-    spaces: [repr::RecSpace; 3],
+    spaces: [repr::RecSpace; PN_SPACES],
     /// Space `i`'s ring is `entries[i * cap..(i + 1) * cap]`.
     entries: Vec<repr::RecEntry>,
     /// One call's events: at most one per record of a space, plus ECN-CE
@@ -100,21 +112,21 @@ pub struct LossRecovery {
 fn replay(events: &[repr::RecEvent], sink: &mut impl FnMut(CongestionEvent)) {
     for e in events {
         sink(match e.kind.get() {
-            0 => CongestionEvent::Acked {
+            EV_ACKED => CongestionEvent::Acked {
                 packet: AckedPacket {
                     pn: e.pn,
                     sent_ns: e.sent_ns,
                     bytes: e.bytes.get(),
                 },
             },
-            1 => CongestionEvent::Lost {
+            EV_LOST => CongestionEvent::Lost {
                 packet: LostPacket {
                     pn: e.pn,
                     sent_ns: e.sent_ns,
                     bytes: e.bytes.get(),
                 },
             },
-            2 => CongestionEvent::EcnCe { count: e.count },
+            EV_ECN_CE => CongestionEvent::EcnCe { count: e.count },
             _ => CongestionEvent::PersistentCongestion,
         });
     }
@@ -151,9 +163,9 @@ impl LossRecovery {
         Self {
             state,
             rtt: RttEstimator::new(config.initial_rtt_ns),
-            spaces: [space; 3],
-            entries: vec![entry; cap.saturating_mul(3)],
-            events: vec![event; cap.saturating_add(2)],
+            spaces: [space; PN_SPACES],
+            entries: vec![entry; cap.saturating_mul(PN_SPACES)],
+            events: vec![event; cap.saturating_add(EXTRA_EVENTS_PER_CALL)],
             timer: None,
         }
     }
@@ -351,8 +363,8 @@ impl LossRecovery {
         replay(&self.events[..self.state.n_events as usize], sink);
         let space = space_of(out.space.get());
         match out.kind.get() {
-            0 => TimeoutAction::None,
-            1 => TimeoutAction::LossDetected {
+            TIMEOUT_NONE => TimeoutAction::None,
+            TIMEOUT_LOSS => TimeoutAction::LossDetected {
                 space,
                 lost: out.lost.get(),
             },

@@ -5,8 +5,11 @@
 use super::binding::{self as b, repr};
 use crate::stream::WindowExceeded;
 
+/// Ring bytes one bitmap word covers.
+const BITS_PER_WORD: usize = u64::BITS as usize;
+
 fn words(cap: usize) -> Box<[u64]> {
-    vec![0; cap.div_ceil(64)].into_boxed_slice()
+    vec![0; cap.div_ceil(BITS_PER_WORD)].into_boxed_slice()
 }
 
 /// The bytes of one stream (or CRYPTO stream) the peer has not

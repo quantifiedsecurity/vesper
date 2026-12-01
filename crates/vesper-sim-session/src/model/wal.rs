@@ -21,6 +21,21 @@ use std::borrow::Cow;
 
 pub const FRAME_HEADER_BYTES: usize = 20;
 
+/// The port's damage codes (port/src/wal.ves), in the order of [`TailDamage`].
+const DAMAGE_NONE: u8 = 0;
+const DAMAGE_TORN_HEADER: u8 = 1;
+const DAMAGE_TORN_PAYLOAD: u8 = 2;
+const DAMAGE_BAD_CHECK: u8 = 3;
+const DAMAGE_OUT_OF_ORDER: u8 = 4;
+const DAMAGE_BAD_PAYLOAD: u8 = 5;
+
+/// Words per accepted record in a port scan: LSN, payload offset, payload
+/// length.
+const RECORD_WORDS: usize = 3;
+
+/// The port's "past the end" LSN; real LSNs start at 1.
+const NO_LSN: u64 = 0;
+
 /// One record as appended by source: its LSN and canonical JSON payload.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -64,12 +79,12 @@ pub struct Recovery {
 /// The port's damage code, expected LSN and found LSN.
 fn damage(code: (u8, u64, u64)) -> Option<TailDamage> {
     match code {
-        (0, _, _) => None,
-        (1, _, _) => Some(TailDamage::TornHeader),
-        (2, _, _) => Some(TailDamage::TornPayload),
-        (3, _, _) => Some(TailDamage::BadCheck),
-        (4, expected, found) => Some(TailDamage::OutOfOrder { expected, found }),
-        (5, _, _) => Some(TailDamage::BadPayload),
+        (DAMAGE_NONE, _, _) => None,
+        (DAMAGE_TORN_HEADER, _, _) => Some(TailDamage::TornHeader),
+        (DAMAGE_TORN_PAYLOAD, _, _) => Some(TailDamage::TornPayload),
+        (DAMAGE_BAD_CHECK, _, _) => Some(TailDamage::BadCheck),
+        (DAMAGE_OUT_OF_ORDER, expected, found) => Some(TailDamage::OutOfOrder { expected, found }),
+        (DAMAGE_BAD_PAYLOAD, _, _) => Some(TailDamage::BadPayload),
         (other, _, _) => panic!("invalid tail damage {other} from Vesper"),
     }
 }
@@ -79,13 +94,13 @@ fn damage(code: (u8, u64, u64)) -> Option<TailDamage> {
 pub fn scan(bytes: &[u8]) -> Recovery {
     let result = crate::port::wal_scan(bytes);
     let records = crate::port::scan_result_records(&result)
-        .as_chunks::<3>()
+        .as_chunks::<RECORD_WORDS>()
         .0
         .iter()
-        .map(|r| {
-            let (start, len) = (r[1] as usize, r[2] as usize);
+        .map(|&[lsn, start, len]| {
+            let (start, len) = (start as usize, len as usize);
             WalRecord {
-                lsn: r[0],
+                lsn,
                 payload: std::str::from_utf8(&bytes[start..start + len])
                     .expect("the port validated the payload")
                     .into(),
@@ -240,9 +255,8 @@ impl Wal {
     /// The `index`th durable record visible to this epoch (none before
     /// recovery).
     pub fn record(&self, index: usize) -> Option<WalRecord> {
-        // LSNs start at 1; 0 is the port's "past the end".
         match crate::port::wal_state_view_lsn(&self.state, index as u64) {
-            0 => None,
+            NO_LSN => None,
             lsn => self.records(vec![lsn]).pop(),
         }
     }
@@ -261,13 +275,13 @@ impl Wal {
         }
         let durable = self.durable_bytes();
         let records: Vec<WalRecord> = crate::port::wal_recovery_records(&recovery)
-            .as_chunks::<3>()
+            .as_chunks::<RECORD_WORDS>()
             .0
             .iter()
-            .map(|r| {
-                let (start, len) = (r[1] as usize, r[2] as usize);
+            .map(|&[lsn, start, len]| {
+                let (start, len) = (start as usize, len as usize);
                 WalRecord {
-                    lsn: r[0],
+                    lsn,
                     payload: std::str::from_utf8(&durable[start..start + len])
                         .expect("the port validated the payload")
                         .into(),

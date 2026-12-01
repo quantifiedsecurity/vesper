@@ -57,6 +57,22 @@ pub const MAX_ACK_EVERY: u32 = 1024;
 pub const MAX_FLOW_PACKETS: u64 = 1 << 20;
 pub const MAX_IN_FLIGHT: u64 = 1 << 16;
 
+/// `sim_validate_warp_bounds` failure for the limits; any other code is a
+/// NIC, link, flow or event count bound.
+const WARP_BOUNDS_LIMITS: u8 = 1;
+/// `sim_validate_warp_link_params` failure for a probability; any other code
+/// is the bottleneck.
+const LINK_PARAMS_PROBABILITY: u8 = 1;
+
+/// Salt (`"WARP"` in ASCII) mixed into the scenario seed for flow generators.
+const FLOW_SEED_SALT: u64 = 0x5741_5250;
+/// First byte of an emitted short header: fixed bit set, 4-byte packet number.
+const SHORT_HEADER_FIRST_BYTE: u8 = 0x43;
+/// [`SHORT_HEADER_FIRST_BYTE`] with the long-header form bit set.
+const LONG_HEADER_FIRST_BYTE: u8 = 0xc3;
+/// Bytes kept of a deliberately truncated datagram, short of a full header.
+const TRUNCATED_DATAGRAM_BYTES: u32 = 7;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WarpSpec {
@@ -516,8 +532,8 @@ pub(crate) fn validate(
         spec.flows.len() as u64,
         spec.events.len() as u64,
     ) {
-        0 => {}
-        1 => {
+        super::PORT_OK => {}
+        WARP_BOUNDS_LIMITS => {
             return fail(format!(
                 "warp limits must be positive, in-flight <= {MAX_IN_FLIGHT}, leases <= {MAX_FRAMES}"
             ));
@@ -531,27 +547,30 @@ pub(crate) fn validate(
         }
         {
             let reorder_ppm = link.reorder.map_or(0, |r| u64::from(r.ppm));
-            let ge = link.gilbert_elliott.map_or([0u64; 4], |g| {
-                [
-                    u64::from(g.good_to_bad_ppm),
-                    u64::from(g.bad_to_good_ppm),
-                    u64::from(g.loss_good_ppm),
-                    u64::from(g.loss_bad_ppm),
-                ]
-            });
+            let [good_to_bad, bad_to_good, loss_good, loss_bad] =
+                link.gilbert_elliott.map_or([0u64; 4], |g| {
+                    [
+                        u64::from(g.good_to_bad_ppm),
+                        u64::from(g.bad_to_good_ppm),
+                        u64::from(g.loss_good_ppm),
+                        u64::from(g.loss_bad_ppm),
+                    ]
+                });
             match crate::port::sim_validate_warp_link_params(
                 u64::from(link.loss_ppm),
                 u64::from(link.duplicate_ppm),
                 reorder_ppm,
-                ge[0],
-                ge[1],
-                ge[2],
-                ge[3],
+                good_to_bad,
+                bad_to_good,
+                loss_good,
+                loss_bad,
                 u64::from(link.bottleneck.buffer_packets),
                 link.bottleneck.rate_bytes_per_sec,
             ) {
-                0 => {}
-                1 => return fail(format!("link {}: probabilities are ppm <= 10^6", link.name)),
+                super::PORT_OK => {}
+                LINK_PARAMS_PROBABILITY => {
+                    return fail(format!("link {}: probabilities are ppm <= 10^6", link.name));
+                }
                 _ => {
                     return fail(format!(
                         "link {}: the bottleneck needs a positive buffer and rate",
@@ -718,10 +737,10 @@ pub fn ack_datagram_len(ranges: u32) -> u32 {
 fn record_pn(ranges: &mut Vec<(u64, u64)>, pn: u64, max: usize) {
     let words: Vec<u64> = ranges.iter().flat_map(|&(lo, hi)| [lo, hi]).collect();
     *ranges = crate::port::record_pn(&words, pn, max as u64)
-        .as_chunks::<2>()
+        .as_chunks::<{ super::PAIR_WORDS }>()
         .0
         .iter()
-        .map(|r| (r[0], r[1]))
+        .map(|&[lo, hi]| (lo, hi))
         .collect();
 }
 
@@ -756,7 +775,7 @@ impl WarpState {
                 .flows
                 .iter()
                 .map(|f| FlowState {
-                    rng: SplitMix64::new(name_seed(seed ^ 0x5741_5250, &f.name)),
+                    rng: SplitMix64::new(name_seed(seed ^ FLOW_SEED_SALT, &f.name)),
                     src: (f.src_addr, f.src_port),
                     next_pn: f.first_pn,
                 })
@@ -977,7 +996,7 @@ impl WarpState {
         }
         state.next_pn += 1;
         let src = state.src;
-        let mut head = umem::short_header(0x43, f.cid, pkt_num);
+        let mut head = umem::short_header(SHORT_HEADER_FIRST_BYTE, f.cid, pkt_num);
         head.extend(umem::ack_frame_bytes(&ranges, delay));
         let len = head.len() as u32;
         let packet = self.next_packet;
@@ -1023,23 +1042,23 @@ impl WarpState {
                     let unknown = state.rng.chance(f.unknown_cid_ppm);
                     let (kind, first, dcid) = if malformed {
                         if which.is_multiple_of(2) {
-                            (PacketKind::Truncated, 0x43, f.cid)
+                            (PacketKind::Truncated, SHORT_HEADER_FIRST_BYTE, f.cid)
                         } else {
-                            (PacketKind::LongHeader, 0xc3, f.cid)
+                            (PacketKind::LongHeader, LONG_HEADER_FIRST_BYTE, f.cid)
                         }
                     } else if unknown {
                         let mut other = which;
                         if other == f.cid {
                             other ^= 1;
                         }
-                        (PacketKind::UnknownCid, 0x43, other)
+                        (PacketKind::UnknownCid, SHORT_HEADER_FIRST_BYTE, other)
                     } else {
-                        (PacketKind::Valid, 0x43, f.cid)
+                        (PacketKind::Valid, SHORT_HEADER_FIRST_BYTE, f.cid)
                     };
                     let mut head = umem::short_header(first, dcid, pkt_num);
                     let len = if kind == PacketKind::Truncated {
-                        head.truncate(7);
-                        7
+                        head.truncate(TRUNCATED_DATAGRAM_BYTES as usize);
+                        TRUNCATED_DATAGRAM_BYTES
                     } else {
                         f.payload_bytes + umem::SHORT_HEADER_BYTES
                     };

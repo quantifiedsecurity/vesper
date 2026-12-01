@@ -120,23 +120,24 @@ use vesper_warp_wheel::{
     EdtLaunchQueue, PacketNumberSpace, RetransmitLeases, TimerHandle, Wheel, WheelConfig,
 };
 
-use crate::ack::{AckError, Ecn, ReceivedPackets};
+use crate::ack::{AckError, Ecn, MAX_ACK_DELAY_EXPONENT, ReceivedPackets};
 use crate::cc::{CcError, QuicBbr};
-use crate::frame::{Frame, FrameError, StreamFrame, scan_payload};
+use crate::frame::{Frame, FrameError, PATH_DATA_LEN, RESET_TOKEN_LEN, StreamFrame, scan_payload};
 use crate::handshake::{
-    ClientSetup, ConnectionEvent, HandshakePhase, Hs, Listener, MIN_INITIAL_DATAGRAM,
-    MIN_ORIGINAL_DCID, NO_CREDIT, TlsError, peer_params, pn_space,
+    AMPLIFICATION_FACTOR, ClientSetup, ConnectionEvent, HandshakePhase, Hs, Listener,
+    MIN_INITIAL_DATAGRAM, MIN_ORIGINAL_DCID, NO_CREDIT, TlsError, peer_params, pn_space,
 };
 use crate::header::{
-    HeaderError, HeaderParser, LongHeader, LongPacketType, ParsedPacket, ProtectedHeader, QUIC_V1,
-    RETRY_TAG_LEN, write_long, write_retry, write_version_negotiation,
+    FIXED_BIT, HEADER_FORM, HP_SAMPLE_OFFSET, HeaderError, HeaderParser, LongHeader,
+    LongPacketType, MAX_CID_LEN, ParsedPacket, ProtectedHeader, QUIC_V1, RETRY_TAG_LEN,
+    VERSION_LEN, write_long, write_retry, write_version_negotiation,
 };
 use crate::lifecycle::{
     AddressValidation, Cids, LifecycleConfig, LocalCid, MAX_ACTIVE_CIDS, MAX_TOKEN_LEN,
-    MIN_STATELESS_RESET, Path, PathProbe, PeerAddr, PeerCid, ResetKey, TokenError, TokenKey,
-    TokenKind,
+    MIN_STATELESS_RESET, PREFERRED_ADDRESS_CID_SEQ, Path, PathProbe, PeerAddr, PeerCid, ResetKey,
+    TokenError, TokenKey, TokenKind,
 };
-use crate::packet_number::{PnLen, TruncatedPn, encoded_len};
+use crate::packet_number::{PN_MAX_LEN, PnLen, TruncatedPn, encoded_len};
 use crate::recovery::{
     self, CongestionEvent, HandshakeStatus, LossRecovery, RecoveryConfig, RecoveryError,
     TimeoutAction,
@@ -154,18 +155,24 @@ pub const LEASE_PN_BITS: u32 = 40;
 /// Largest connection packet number this endpoint sends, plus one.
 pub const MAX_SEND_PN: u64 = 1 << LEASE_PN_BITS;
 /// Largest number of connections (slot indices) a lease key can name.
-pub const MAX_CONNECTIONS: u32 = 1 << (62 - LEASE_PN_BITS);
+pub const MAX_CONNECTIONS: u32 = 1 << (crate::PN_LIMIT_BITS - LEASE_PN_BITS);
 
 /// Largest short header: first byte, 20-byte DCID, 4-byte packet number.
-const MAX_SHORT_HEADER: usize = 1 + 20 + 4;
+const MAX_SHORT_HEADER: usize = 1 + MAX_CID_LEN + PN_MAX_LEN;
 /// Largest long header we write: first byte, version, two 20-byte CIDs
 /// with their lengths, an empty token's length, a 2-byte Length and a
 /// 4-byte packet number.
-const MAX_LONG_HEADER: usize = 1 + 4 + 1 + 20 + 1 + 20 + 1 + 2 + 4;
+const MAX_LONG_HEADER: usize =
+    1 + VERSION_LEN + 1 + MAX_CID_LEN + 1 + MAX_CID_LEN + 1 + LENGTH_FIELD_LEN + PN_MAX_LEN;
+/// The 2-byte Length field we write in long headers.
+const LENGTH_FIELD_LEN: usize = 2;
+/// Room for a non-empty token's Length varint beyond the one byte
+/// [`MAX_LONG_HEADER`] counts.
+const TOKEN_LENGTH_ROOM: usize = crate::varint::MAX_LEN;
 /// ACK ranges kept per connection and space.
 pub(crate) const ACK_RANGES: usize = 32;
 /// CONNECTION_CLOSE frame type for transport errors.
-const CLOSE_FRAME_CRYPTO: u64 = 0x06;
+const CLOSE_FRAME_CRYPTO: u64 = crate::frame::CRYPTO;
 /// Marker frame type for an application close (sent as frame 0x1d).
 const APP_CLOSE: u64 = u64::MAX;
 /// NEW_TOKEN tokens a client keeps (one per server name, newest kept).
@@ -185,6 +192,45 @@ const _: () = assert!(MAX_TOKEN_LEN <= crate::stream::MAX_NEW_TOKEN_LEN);
 /// back unchanged, so a Retry with a longer one is refused, not truncated.
 const MAX_RETRY_TOKEN_LEN: usize = 512;
 const _: () = assert!(crate::stream::MAX_NEW_TOKEN_LEN <= MAX_RETRY_TOKEN_LEN);
+/// RFC 9000 §20.1 TRANSPORT_PARAMETER_ERROR.
+const TRANSPORT_PARAMETER_ERROR: u64 = 0x08;
+/// Smallest `active_connection_id_limit` (RFC 9000 §18.2).
+const MIN_ACTIVE_CONNECTION_ID_LIMIT: u8 = 2;
+/// Fresh connection IDs drawn before giving up on one not in use.
+const CID_ATTEMPTS: usize = 8;
+/// Closing and draining periods, path validation, the idle-timeout floor
+/// and how long old 1-RTT and 0-RTT keys are kept, in PTOs (RFC 9000
+/// §8.2.4, §10.1, §10.2; RFC 9001 §4.9.3, §6.5).
+const PTO_MULTIPLE: u64 = 3;
+/// The initial PTO in initial RTTs: smoothed RTT plus four times an
+/// rttvar of half the RTT (RFC 9002 §6.2.2).
+const INITIAL_PTO_RTTS: u64 = 3;
+/// Largest PTO backoff exponent applied to pacing.
+const MAX_PTO_BACKOFF_SHIFT: u32 = 30;
+/// Rounds of PADDING adjustment while the packet-number length settles.
+const PAD_ROUNDS: usize = 4;
+/// Frame room a 0-RTT packet must exceed after a maximal long header and
+/// the AEAD tag.
+const MIN_ZERO_RTT_FRAMES: usize = 8;
+/// Congestion-event capacity beyond one per tracked packet.
+const CONGESTION_EVENT_SLACK: usize = 8;
+/// Connection events queued per connection slot.
+const CONN_EVENTS_PER_CONNECTION: usize = 4;
+/// Nanoseconds per millisecond, for transport parameters in ms.
+const NS_PER_MS: u64 = 1_000_000;
+/// Version Negotiation (RFC 8999 §5.1): the DCID length byte follows the
+/// first byte and version; the DCID follows it. A CID there may be up to
+/// 255 bytes.
+const VN_DCID_LEN_AT: usize = 1 + VERSION_LEN;
+const VN_DCID_AT: usize = VN_DCID_LEN_AT + 1;
+const MAX_VN_CID_LEN: usize = u8::MAX as usize;
+/// Each of the two CIDs a Version Negotiation reply copies gets a slot
+/// this long.
+const VN_CID_SLOT: usize = 256;
+/// Bytes of an unsupported-version datagram kept to answer it.
+const VN_COPY_LEN: usize = 600;
+/// A reserved version advertised for greasing (RFC 9000 §15).
+const GREASE_VERSION: u32 = 0x1a2a_3a4a;
 
 /// Which §35.3 CID lookup to use.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -736,8 +782,8 @@ struct Conn {
     probe: Option<PathProbe>,
     /// A PATH_CHALLENGE to answer, where it came from and which local
     /// address it reached.
-    challenge_rx: Option<([u8; 8], Option<PeerAddr>, Option<PeerAddr>)>,
-    path_response_rx: Option<[u8; 8]>,
+    challenge_rx: Option<([u8; PATH_DATA_LEN], Option<PeerAddr>, Option<PeerAddr>)>,
+    path_response_rx: Option<[u8; PATH_DATA_LEN]>,
     cids: Cids,
     /// Our sequence numbers the peer retired in the packet being processed.
     retired_rx: [Option<u64>; MAX_ACTIVE_CIDS],
@@ -951,7 +997,7 @@ impl<B: XskBackend, R: Responder, T: TxTap> WarpEndpoint<B, R, T> {
         conns.resize_with(config.max_connections as usize, || None);
         let buf = usize::from(config.max_datagram) + TAG_LEN;
         // Long-header frames are built after a maximal header gap.
-        let scratch_len = buf + MAX_LONG_HEADER + MAX_RETRY_TOKEN_LEN + 8;
+        let scratch_len = buf + MAX_LONG_HEADER + MAX_RETRY_TOKEN_LEN + TOKEN_LENGTH_ROOM;
         let rx_frame = xsk.config().frame_size as usize;
         let mut endpoint = Self {
             config,
@@ -963,7 +1009,7 @@ impl<B: XskBackend, R: Responder, T: TxTap> WarpEndpoint<B, R, T> {
             launch,
             timers,
             deferred_acks: Vec::with_capacity(config.max_connections as usize),
-            events: Vec::with_capacity(config.max_tracked_per_conn + 8),
+            events: Vec::with_capacity(config.max_tracked_per_conn + CONGESTION_EVENT_SLACK),
             scratch: vec![0u8; scratch_len].into_boxed_slice(),
             app_out: vec![0u8; buf].into_boxed_slice(),
             app_saved: vec![0u8; buf].into_boxed_slice(),
@@ -974,7 +1020,7 @@ impl<B: XskBackend, R: Responder, T: TxTap> WarpEndpoint<B, R, T> {
             listener: None,
             initial_dcids: Vec::with_capacity(config.max_connections as usize),
             conn_events: std::collections::VecDeque::with_capacity(
-                4 * config.max_connections as usize,
+                CONN_EVENTS_PER_CONNECTION * config.max_connections as usize,
             ),
             rx_copy: vec![0u8; rx_frame].into_boxed_slice(),
             tls_buf: vec![0u8; config.streams.crypto_buffer as usize].into_boxed_slice(),
@@ -1008,7 +1054,7 @@ impl<B: XskBackend, R: Responder, T: TxTap> WarpEndpoint<B, R, T> {
             next_dcid: None,
             path_frame_unpadded: false,
         };
-        if config.lifecycle.active_connection_id_limit < 2
+        if config.lifecycle.active_connection_id_limit < MIN_ACTIVE_CONNECTION_ID_LIMIT
             || usize::from(config.lifecycle.active_connection_id_limit) > MAX_ACTIVE_CIDS
         {
             return Err(WarpError::Config(
@@ -1365,9 +1411,9 @@ impl<B: XskBackend, R: Responder, T: TxTap> WarpEndpoint<B, R, T> {
             if self.alt_cids.len() >= self.alt_cids.capacity() {
                 return;
             }
-            let mut cid = [0u8; 20];
+            let mut cid = [0u8; MAX_CID_LEN];
             let mut fresh = false;
-            for _ in 0..8 {
+            for _ in 0..CID_ATTEMPTS {
                 match self.listener.as_mut() {
                     Some(l) => l.cids.next_cid(&mut cid[..n]),
                     None => self.cid_source.next_cid(&mut cid[..n]),
@@ -1462,11 +1508,22 @@ impl<B: XskBackend, R: Responder, T: TxTap> WarpEndpoint<B, R, T> {
         let Some(addr) = c.preferred_remote else {
             return;
         };
-        if c.error.is_some() || c.cids.peer_cid(1).is_none() || c.path.remote == Some(addr) {
+        if c.error.is_some()
+            || c.cids.peer_cid(PREFERRED_ADDRESS_CID_SEQ).is_none()
+            || c.path.remote == Some(addr)
+        {
             return;
         }
         let back = c.path.remote;
-        self.start_probe_from(slot, Some(addr), Some(back), None, Some(1), true, now_ns);
+        self.start_probe_from(
+            slot,
+            Some(addr),
+            Some(back),
+            None,
+            Some(PREFERRED_ADDRESS_CID_SEQ),
+            true,
+            now_ns,
+        );
     }
 
     /// Sends to the peer connection ID `seq` from now on and retires the
@@ -1554,11 +1611,11 @@ impl<B: XskBackend, R: Responder, T: TxTap> WarpEndpoint<B, R, T> {
         preferred: bool,
         now_ns: u64,
     ) {
-        let initial_pto = 3 * self.config.initial_rtt_ns;
+        let initial_pto = INITIAL_PTO_RTTS * self.config.initial_rtt_ns;
         let Ok(c) = self.conn_mut(slot) else {
             return;
         };
-        let mut challenge = [0u8; 8];
+        let mut challenge = [0u8; PATH_DATA_LEN];
         crate::lifecycle::random(&mut challenge);
         // RFC 9000 §8.2.4: three times the larger of the current PTO and
         // the initial one.
@@ -1566,7 +1623,7 @@ impl<B: XskBackend, R: Responder, T: TxTap> WarpEndpoint<B, R, T> {
         c.probe = Some(PathProbe {
             addr,
             challenge,
-            deadline_ns: now_ns.saturating_add(pto.saturating_mul(3)),
+            deadline_ns: now_ns.saturating_add(pto.saturating_mul(PTO_MULTIPLE)),
             fallback,
             sent_ns: now_ns,
             local,
@@ -1846,7 +1903,7 @@ impl<B: XskBackend, R: Responder, T: TxTap> WarpEndpoint<B, R, T> {
         }
         if let Some((data, to, at)) = challenge {
             // Padded unless that would exceed 3× what the path sent us.
-            let pad = datagram_len >= MIN_INITIAL_DATAGRAM / 3;
+            let pad = datagram_len >= MIN_INITIAL_DATAGRAM / AMPLIFICATION_FACTOR as usize;
             // On the path the challenge came in on (RFC 9000 §8.2.2): from
             // the local address it reached.
             self.next_from = server.then_some(at);
@@ -1934,7 +1991,9 @@ impl<B: XskBackend, R: Responder, T: TxTap> WarpEndpoint<B, R, T> {
             u64::MAX
         } else {
             // At least three PTOs, so probes can run first.
-            now_ns.saturating_add(timeout.max(c.recovery.rtt().pto_base_ns().saturating_mul(3)))
+            now_ns.saturating_add(
+                timeout.max(c.recovery.rtt().pto_base_ns().saturating_mul(PTO_MULTIPLE)),
+            )
         };
         if let Ok(mut st) = self.table.get(slot) {
             st.idle_deadline_ns = deadline;
@@ -1964,7 +2023,7 @@ impl<B: XskBackend, R: Responder, T: TxTap> WarpEndpoint<B, R, T> {
             .pto_base_ns()
             .saturating_add(c.recovery.max_ack_delay_ns());
         if c.error.is_some() && c.close_deadline_ns.is_none() {
-            c.close_deadline_ns = Some(now_ns.saturating_add(pto.saturating_mul(3)));
+            c.close_deadline_ns = Some(now_ns.saturating_add(pto.saturating_mul(PTO_MULTIPLE)));
         }
         if let Some(d) = c.zero_rtt_discard_ns
             && (now_ns >= d || c.error.is_some())
@@ -2101,7 +2160,7 @@ impl<B: XskBackend, R: Responder, T: TxTap> WarpEndpoint<B, R, T> {
         let buf = &mut self.stateless_buf;
         crate::lifecycle::random(&mut buf[..len - crate::frame::RESET_TOKEN_LEN]);
         // A short header's first bits: form 0, fixed bit 1.
-        buf[0] = 0x40 | (buf[0] & 0x3f);
+        buf[0] = FIXED_BIT | (buf[0] & !(HEADER_FORM | FIXED_BIT));
         buf[len - crate::frame::RESET_TOKEN_LEN..len].copy_from_slice(&token);
         if self.send_stateless(len, now_ns) {
             self.stats.stateless_resets_sent += 1;
@@ -2147,10 +2206,10 @@ impl<B: XskBackend, R: Responder, T: TxTap> WarpEndpoint<B, R, T> {
             return false;
         }
         // The version-independent invariants (RFC 8999 §5.1).
-        let Some(&dcid_len) = datagram.get(5) else {
+        let Some(&dcid_len) = datagram.get(VN_DCID_LEN_AT) else {
             return false;
         };
-        let d0 = 6;
+        let d0 = VN_DCID_AT;
         let d1 = d0 + usize::from(dcid_len);
         let Some(&scid_len) = datagram.get(d1) else {
             return false;
@@ -2159,20 +2218,20 @@ impl<B: XskBackend, R: Responder, T: TxTap> WarpEndpoint<B, R, T> {
         if s1 > datagram.len() {
             return false;
         }
-        let mut cids = [0u8; 512];
+        let mut cids = [0u8; 2 * VN_CID_SLOT];
         let dcid_n = usize::from(dcid_len);
         let scid_n = usize::from(scid_len);
         cids[..dcid_n].copy_from_slice(&datagram[d0..d1]);
-        cids[256..256 + scid_n].copy_from_slice(&datagram[d1 + 1..s1]);
+        cids[VN_CID_SLOT..VN_CID_SLOT + scid_n].copy_from_slice(&datagram[d1 + 1..s1]);
         let mut unused = [0u8; 1];
         crate::lifecycle::random(&mut unused);
         // Our version plus a reserved greasing one (RFC 9000 §15).
-        let versions = [QUIC_V1, 0x1a2a_3a4a];
+        let versions = [QUIC_V1, GREASE_VERSION];
         // Reply's DCID is the client's SCID and vice versa.
         let Ok(n) = write_version_negotiation(
             &mut self.stateless_buf,
             unused[0],
-            &cids[256..256 + scid_n],
+            &cids[VN_CID_SLOT..VN_CID_SLOT + scid_n],
             &cids[..dcid_n],
             &versions,
         ) else {
@@ -2191,11 +2250,11 @@ impl<B: XskBackend, R: Responder, T: TxTap> WarpEndpoint<B, R, T> {
         let odcid = header.dcid(pkt);
         let client_scid = header.scid(pkt);
         let n = usize::from(self.config.cid_len);
-        let mut scid = [0u8; 20];
+        let mut scid = [0u8; MAX_CID_LEN];
         if let Some(l) = self.listener.as_mut() {
             l.cids.next_cid(&mut scid[..n]);
         }
-        let mut od = [0u8; 20];
+        let mut od = [0u8; MAX_CID_LEN];
         od[..odcid.len()].copy_from_slice(odcid);
         let mut token = [0u8; MAX_TOKEN_LEN];
         let token_len = self.token_key.seal(
@@ -2257,7 +2316,7 @@ impl<B: XskBackend, R: Responder, T: TxTap> WarpEndpoint<B, R, T> {
         hs.retried = true;
         hs.token = Some(token.into());
         // Every Initial CRYPTO byte goes again under the new keys.
-        let ls = &mut hs.spaces[0];
+        let ls = &mut hs.spaces[PnSpace::Initial.index()];
         let resend: Vec<(u64, u32)> = ls.sent.drain(..).map(|(_, o, l)| (o, l)).collect();
         for (off, len) in resend {
             c.streams
@@ -2337,7 +2396,7 @@ impl<B: XskBackend, R: Responder, T: TxTap> WarpEndpoint<B, R, T> {
             };
             self.rx_from = src;
             self.stats.datagrams_replayed += 1;
-            let out = if buf.first().is_some_and(|b| b & 0x80 != 0) {
+            let out = if buf.first().is_some_and(|b| b & HEADER_FORM != 0) {
                 self.process_long_datagram(&mut buf[..len], now_ns)
                     .map(|_| ())
             } else {
@@ -2425,7 +2484,8 @@ impl<B: XskBackend, R: Responder, T: TxTap> WarpEndpoint<B, R, T> {
             match open_bytes(c, pkt, &header, largest, now_ns) {
                 Ok(v) => v,
                 Err(DropReason::Crypto(e)) => {
-                    if c.cids.reset_matches(&pkt[pkt.len().saturating_sub(16)..])
+                    if c.cids
+                        .reset_matches(&pkt[pkt.len().saturating_sub(RESET_TOKEN_LEN)..])
                         && pkt.len() >= MIN_STATELESS_RESET
                     {
                         self.on_stateless_reset(slot, now_ns);
@@ -2560,7 +2620,7 @@ impl<B: XskBackend, R: Responder, T: TxTap> WarpEndpoint<B, R, T> {
             return Err(WarpError::Config("connect needs a client endpoint"));
         }
         self.check_handshake_config()?;
-        if original_dcid.len() < MIN_ORIGINAL_DCID || original_dcid.len() > 20 {
+        if original_dcid.len() < MIN_ORIGINAL_DCID || original_dcid.len() > MAX_CID_LEN {
             return Err(WarpError::Config(
                 "the original destination connection ID must have 8 to 20 bytes",
             ));
@@ -2717,10 +2777,10 @@ impl<B: XskBackend, R: Responder, T: TxTap> WarpEndpoint<B, R, T> {
             return Err(DropReason::AcceptRefused);
         }
         let n = usize::from(self.config.cid_len);
-        let mut local = [0u8; 20];
+        let mut local = [0u8; MAX_CID_LEN];
         let listener = self.listener.as_mut().expect("checked");
         let mut fresh = false;
-        for _ in 0..8 {
+        for _ in 0..CID_ATTEMPTS {
             listener.cids.next_cid(&mut local[..n]);
             if self.table.lookup(&local[..n]).ok().flatten().is_none() {
                 fresh = true;
@@ -2742,8 +2802,8 @@ impl<B: XskBackend, R: Responder, T: TxTap> WarpEndpoint<B, R, T> {
         if let Some(pa) = self.config.lifecycle.preferred_address
             && self.alt_cids.len() < self.alt_cids.capacity()
         {
-            let mut cid = [0u8; 20];
-            for _ in 0..8 {
+            let mut cid = [0u8; MAX_CID_LEN];
+            for _ in 0..CID_ATTEMPTS {
                 let listener = self.listener.as_mut().expect("checked");
                 listener.cids.next_cid(&mut cid[..n]);
                 if cid[..n] != local[..n] && self.lookup(&cid[..n]).is_none() {
@@ -2794,8 +2854,11 @@ impl<B: XskBackend, R: Responder, T: TxTap> WarpEndpoint<B, R, T> {
         if let Some(id) = preferred_cid
             && let Some(Some(c)) = self.conns.get_mut(slot.index() as usize)
         {
-            c.cids.local[0] = Some(LocalCid { seq: 1, cid: id });
-            c.cids.next_local_seq = 2;
+            c.cids.local[0] = Some(LocalCid {
+                seq: PREFERRED_ADDRESS_CID_SEQ,
+                cid: id,
+            });
+            c.cids.next_local_seq = PREFERRED_ADDRESS_CID_SEQ + 1;
             self.alt_cids.push((id, slot));
             self.stats.cids_issued += 1;
         }
@@ -2866,14 +2929,20 @@ impl<B: XskBackend, R: Responder, T: TxTap> WarpEndpoint<B, R, T> {
             let header = match self.parser.parse(rest) {
                 Ok(ParsedPacket::Protected(h)) => h,
                 Ok(ParsedPacket::Retry(r)) if first && self.config.role == Role::Client => {
-                    let mut ids = [0u8; 40];
+                    let mut ids = [0u8; 2 * MAX_CID_LEN];
                     let (d, sc) = (r.dcid.len(), r.scid.len());
                     ids[..d].copy_from_slice(r.dcid);
-                    ids[20..20 + sc].copy_from_slice(r.scid);
+                    ids[MAX_CID_LEN..MAX_CID_LEN + sc].copy_from_slice(r.scid);
                     let token_at = rest.len() - RETRY_TAG_LEN - r.token.len();
                     let token_len = r.token.len();
                     let (pkt, token) = (&*rest, &rest[token_at..token_at + token_len]);
-                    match self.on_retry(pkt, &ids[..d], &ids[20..20 + sc], token, now_ns) {
+                    match self.on_retry(
+                        pkt,
+                        &ids[..d],
+                        &ids[MAX_CID_LEN..MAX_CID_LEN + sc],
+                        token,
+                        now_ns,
+                    ) {
                         Ok(slot) => processed = Some((slot, 0)),
                         Err(reason) => {
                             dropped.get_or_insert(reason);
@@ -2884,7 +2953,7 @@ impl<B: XskBackend, R: Responder, T: TxTap> WarpEndpoint<B, R, T> {
                 Ok(ParsedPacket::VersionNegotiation(vn))
                     if first && self.config.role == Role::Client =>
                 {
-                    let mut dcid = [0u8; 255];
+                    let mut dcid = [0u8; MAX_VN_CID_LEN];
                     let d = vn.dcid.len();
                     dcid[..d].copy_from_slice(vn.dcid);
                     let lists_v1 = vn.versions().any(|v| v == QUIC_V1);
@@ -2899,7 +2968,7 @@ impl<B: XskBackend, R: Responder, T: TxTap> WarpEndpoint<B, R, T> {
                 }
                 Err(HeaderError::UnsupportedVersion(_)) if first => {
                     let total_bytes = &*rest;
-                    let mut copy = [0u8; 600];
+                    let mut copy = [0u8; VN_COPY_LEN];
                     let n = total_bytes.len().min(copy.len());
                     copy[..n].copy_from_slice(&total_bytes[..n]);
                     let sent = self.send_version_negotiation(&copy[..n], total, now_ns);
@@ -3093,7 +3162,9 @@ impl<B: XskBackend, R: Responder, T: TxTap> WarpEndpoint<B, R, T> {
         if client && space == PnSpace::Initial {
             let scid = header.scid(pkt);
             if hs.tls.set_peer_initial_scid(scid).is_err() {
-                return Err(fail(DropReason::Handshake(0x0a)));
+                return Err(fail(DropReason::Handshake(
+                    crate::TransportErrorCode::ProtocolViolation.code(),
+                )));
             }
             if !hs.peer_scid_known {
                 hs.peer_scid_known = true;
@@ -3311,7 +3382,7 @@ impl<B: XskBackend, R: Responder, T: TxTap> WarpEndpoint<B, R, T> {
             match ev {
                 TlsEvent::KeysReady(k) => match k.space() {
                     Space::Data => {
-                        let retire = c.recovery.rtt().pto_base_ns().saturating_mul(3);
+                        let retire = c.recovery.rtt().pto_base_ns().saturating_mul(PTO_MULTIPLE);
                         match k.into_one_rtt(retire) {
                             Ok(keys) => c.keys = Some(keys),
                             Err(e) => {
@@ -3346,10 +3417,11 @@ impl<B: XskBackend, R: Responder, T: TxTap> WarpEndpoint<B, R, T> {
                     // was accepted (`EarlyData`).
                     // RFC 9000 §18.2: TRANSPORT_PARAMETER_ERROR.
                     if !hs.zero_rtt_params && c.streams.set_peer_params(peer_params(&p)).is_err() {
-                        return Err(self.fail_handshake(slot, 0x08, now_ns));
+                        return Err(self.fail_handshake(slot, TRANSPORT_PARAMETER_ERROR, now_ns));
                     }
                     // Values above 20 are rejected by lane 12's decoder.
-                    c.peer_ack_exponent = u8::try_from(p.ack_delay_exponent).unwrap_or(20);
+                    c.peer_ack_exponent =
+                        u8::try_from(p.ack_delay_exponent).unwrap_or(MAX_ACK_DELAY_EXPONENT);
                     hs.peer_params_applied = true;
                     apply_lifecycle_params(c, &p, &self.config, now_ns);
                 }
@@ -3380,7 +3452,11 @@ impl<B: XskBackend, R: Responder, T: TxTap> WarpEndpoint<B, R, T> {
                     if let Some(p) = fresh
                         && c.streams.raise_peer_params(p).is_err()
                     {
-                        return Err(self.fail_handshake(slot, 0x0a, now_ns));
+                        return Err(self.fail_handshake(
+                            slot,
+                            crate::TransportErrorCode::ProtocolViolation.code(),
+                            now_ns,
+                        ));
                     }
                     self.push_conn_event(ConnectionEvent::ZeroRttAccepted(slot));
                 }
@@ -3393,7 +3469,11 @@ impl<B: XskBackend, R: Responder, T: TxTap> WarpEndpoint<B, R, T> {
                         // gone; streams start afresh under the real limits.
                         let p = fresh.unwrap_or(NO_CREDIT);
                         if c.streams.reset_streams(p).is_err() {
-                            return Err(self.fail_handshake(slot, 0x08, now_ns));
+                            return Err(self.fail_handshake(
+                                slot,
+                                TRANSPORT_PARAMETER_ERROR,
+                                now_ns,
+                            ));
                         }
                         c.recovery.reset_space(PnSpace::ApplicationData, now_ns);
                         let _ = self.reset_cc(slot, now_ns);
@@ -3415,7 +3495,8 @@ impl<B: XskBackend, R: Responder, T: TxTap> WarpEndpoint<B, R, T> {
                             .rtt()
                             .pto_base_ns()
                             .saturating_add(c.recovery.max_ack_delay_ns());
-                        c.zero_rtt_discard_ns = Some(now_ns.saturating_add(pto.saturating_mul(3)));
+                        c.zero_rtt_discard_ns =
+                            Some(now_ns.saturating_add(pto.saturating_mul(PTO_MULTIPLE)));
                     }
                     self.push_conn_event(ConnectionEvent::HandshakeConfirmed(slot));
                     self.issue_cids(slot);
@@ -3483,7 +3564,8 @@ impl<B: XskBackend, R: Responder, T: TxTap> WarpEndpoint<B, R, T> {
         let status = HandshakeStatus {
             confirmed,
             peer_completed_address_validation: hs.is_server() || confirmed || hs.handshake_acked,
-            has_handshake_keys: hs.spaces[1].sealer.is_some() || hs.spaces[1].discarded,
+            has_handshake_keys: hs.spaces[PnSpace::Handshake.index()].sealer.is_some()
+                || hs.spaces[PnSpace::Handshake.index()].discarded,
             at_amplification_limit: hs.amp.is_some_and(|a| !a.allows(max)),
         };
         c.recovery.set_handshake_status(status, now_ns);
@@ -3512,7 +3594,11 @@ impl<B: XskBackend, R: Responder, T: TxTap> WarpEndpoint<B, R, T> {
         let Some(hs) = c.hs.as_ref() else {
             return false;
         };
-        let ls = &hs.spaces[if space == PnSpace::Initial { 0 } else { 1 }];
+        let ls = &hs.spaces[if space == PnSpace::Initial {
+            PnSpace::Initial.index()
+        } else {
+            PnSpace::Handshake.index()
+        }];
         ls.sealer.is_some()
             && (ls.received.ack_deadline().is_some() || c.streams.crypto(space).has_data())
     }
@@ -3651,7 +3737,7 @@ impl<B: XskBackend, R: Responder, T: TxTap> WarpEndpoint<B, R, T> {
             return Err(WarpError::AmplificationLimited);
         }
         let client = !hs.is_server();
-        let mut scid = [0u8; 20];
+        let mut scid = [0u8; MAX_CID_LEN];
         let scid_len = hs.local_cid().len();
         scid[..scid_len].copy_from_slice(hs.local_cid());
         let mut token = [0u8; MAX_RETRY_TOKEN_LEN];
@@ -3680,7 +3766,7 @@ impl<B: XskBackend, R: Responder, T: TxTap> WarpEndpoint<B, R, T> {
 
         // Frames after a maximal header, moved once its length is known.
         let scratch = &mut self.scratch;
-        let base = MAX_LONG_HEADER + token_len + 8;
+        let base = MAX_LONG_HEADER + token_len + TOKEN_LENGTH_ROOM;
         let header_max = base;
         let limit = (base + room.saturating_sub(header_max + TAG_LEN)).min(scratch.len());
         if limit <= base {
@@ -3773,7 +3859,7 @@ impl<B: XskBackend, R: Responder, T: TxTap> WarpEndpoint<B, R, T> {
         let dgram_len = self.dgram_len;
         let layout: Result<_, WarpError> = 'layout: {
             // The header-protection sample needs pn_len + payload >= 4.
-            let mut pn_bytes = shortest.max(4usize.saturating_sub(frames_len));
+            let mut pn_bytes = shortest.max(HP_SAMPLE_OFFSET.saturating_sub(frames_len));
             let mut pad = 0;
             if pad_to > 0 {
                 pn_bytes = shortest;
@@ -4006,7 +4092,7 @@ impl<B: XskBackend, R: Responder, T: TxTap> WarpEndpoint<B, R, T> {
             ack_len = Frame::Ack(ack).encode(&mut self.scratch).unwrap_or(0);
         }
         let max = usize::from(c.max_datagram).min(self.dgram.len());
-        let fixed = 1 + tile.peer_cid.as_bytes().len() + 4 + TAG_LEN;
+        let fixed = 1 + tile.peer_cid.as_bytes().len() + PN_MAX_LEN + TAG_LEN;
         let budget = max
             .saturating_sub(self.dgram_len + fixed + ack_len)
             .min(self.app_out.len());
@@ -4080,7 +4166,7 @@ impl<B: XskBackend, R: Responder, T: TxTap> WarpEndpoint<B, R, T> {
         // encoding, so this settles within a few rounds.
         let mut pad = 0;
         let mut layout = self.write_plaintext(slot, &tile, with_ack, data_len, now_ns);
-        for _ in 0..4 {
+        for _ in 0..PAD_ROUNDS {
             let Ok((plain_len, _, _)) = layout else {
                 break;
             };
@@ -4197,10 +4283,10 @@ impl<B: XskBackend, R: Responder, T: TxTap> WarpEndpoint<B, R, T> {
         let c = self.conns[idx].as_mut().ok_or(WarpError::StaleConnection)?;
         let max = usize::from(c.max_datagram).min(self.dgram.len());
         let room = max.saturating_sub(self.dgram_len);
-        if room <= MAX_LONG_HEADER + TAG_LEN + 8 {
+        if room <= MAX_LONG_HEADER + TAG_LEN + MIN_ZERO_RTT_FRAMES {
             return Ok(false);
         }
-        let mut scid = [0u8; 20];
+        let mut scid = [0u8; MAX_CID_LEN];
         let scid_len = match c.hs.as_ref() {
             Some(hs) => {
                 let l = hs.local_cid();
@@ -4248,7 +4334,7 @@ impl<B: XskBackend, R: Responder, T: TxTap> WarpEndpoint<B, R, T> {
         let scratch = &mut self.scratch;
         let dgram_len = self.dgram_len;
         let layout: Result<_, WarpError> = 'layout: {
-            let mut pn_bytes = shortest.max(4usize.saturating_sub(len));
+            let mut pn_bytes = shortest.max(HP_SAMPLE_OFFSET.saturating_sub(len));
             let mut pad = 0;
             if pad_to > 0 {
                 pn_bytes = shortest;
@@ -4371,7 +4457,8 @@ impl<B: XskBackend, R: Responder, T: TxTap> WarpEndpoint<B, R, T> {
             .into_iter()
             .enumerate()
         {
-            let last = (i == 1 || !spaces[1]) && !one_rtt;
+            let handshake = PnSpace::Handshake.index();
+            let last = (i == handshake || !spaces[handshake]) && !one_rtt;
             if spaces[i]
                 && self
                     .send_long(slot, space, long_close, last, now_ns)
@@ -4704,7 +4791,7 @@ impl<B: XskBackend, R: Responder, T: TxTap> WarpEndpoint<B, R, T> {
             Err(e) => Err(DropReason::Umem(e)),
             Ok(bytes) => match self.parser.parse(bytes) {
                 Ok(ParsedPacket::Protected(h)) if h.packet_type == PacketType::OneRtt => {
-                    let mut dcid = [0u8; 20];
+                    let mut dcid = [0u8; MAX_CID_LEN];
                     let d = h.dcid(bytes);
                     dcid[..d.len()].copy_from_slice(d);
                     Ok(Some((h, dcid, d.len())))
@@ -4792,7 +4879,7 @@ impl<B: XskBackend, R: Responder, T: TxTap> WarpEndpoint<B, R, T> {
                     b.len() >= MIN_STATELESS_RESET
                         && self
                             .conn(slot)
-                            .is_ok_and(|c| c.cids.reset_matches(&b[b.len() - 16..]))
+                            .is_ok_and(|c| c.cids.reset_matches(&b[b.len() - RESET_TOKEN_LEN..]))
                 });
                 if reset {
                     self.on_stateless_reset(slot, now_ns);
@@ -5011,7 +5098,7 @@ impl<B: XskBackend, R: Responder, T: TxTap> WarpEndpoint<B, R, T> {
             .map_or(usize::from(self.config.cid_len), |t| {
                 t.peer_cid.as_bytes().len()
             });
-        let fixed = 1 + peer_cid + 4 + TAG_LEN;
+        let fixed = 1 + peer_cid + PN_MAX_LEN + TAG_LEN;
         let mut ack_len = 0;
         if with_ack
             && let Some(Some(c)) = self.conns.get(slot.index() as usize)
@@ -5943,7 +6030,7 @@ impl<B: XskBackend, R: Responder, T: TxTap> WarpEndpoint<B, R, T> {
             .pto_base_ns()
             .saturating_add(self.config.max_ack_delay_ns);
         let backoff = base
-            .checked_shl(c.recovery.pto_count().min(30))
+            .checked_shl(c.recovery.pto_count().min(MAX_PTO_BACKOFF_SHIFT))
             .unwrap_or(u64::MAX);
         edt_ns.saturating_add(backoff)
     }
@@ -6282,7 +6369,9 @@ fn on_new_cid(
     };
     match conn.cids.add_peer(entry, rx.cid_limit) {
         Ok(()) => {}
-        Err(0x09) => return Err(violation(crate::TransportErrorCode::ConnectionIdLimitError)),
+        Err(code) if code == crate::TransportErrorCode::ConnectionIdLimitError.code() => {
+            return Err(violation(crate::TransportErrorCode::ConnectionIdLimitError));
+        }
         Err(_) => return Err(violation(crate::TransportErrorCode::ProtocolViolation)),
     }
     if seq < conn.cids.peer_retire_prior_to {
@@ -6374,7 +6463,7 @@ fn local_transport_params(
         stateless_reset_token: reset,
         active_connection_id_limit: u64::from(config.lifecycle.active_connection_id_limit),
         initial_source_connection_id: vesper_warp_tls::ConnectionId::new(local_cid).ok(),
-        max_idle_timeout_ms: config.idle_timeout_ns / 1_000_000,
+        max_idle_timeout_ms: config.idle_timeout_ns / NS_PER_MS,
         max_udp_payload_size: u64::from(config.max_datagram),
         initial_max_data: config.streams.conn_window,
         initial_max_stream_data_bidi_local: w,
@@ -6383,7 +6472,7 @@ fn local_transport_params(
         initial_max_streams_bidi: config.streams.max_streams_bidi,
         initial_max_streams_uni: config.streams.max_streams_uni,
         ack_delay_exponent: u64::from(config.ack_delay_exponent),
-        max_ack_delay_ms: config.max_ack_delay_ns.div_ceil(1_000_000),
+        max_ack_delay_ms: config.max_ack_delay_ns.div_ceil(NS_PER_MS),
         disable_active_migration: !config.lifecycle.migration,
         ..TransportParameters::default()
     }
@@ -6399,20 +6488,23 @@ fn apply_lifecycle_params(
     now_ns: u64,
 ) {
     // RFC 9000 §10.1: the smaller of the two non-zero timeouts.
-    let peer_idle = p.max_idle_timeout_ms.saturating_mul(1_000_000);
+    let peer_idle = p.max_idle_timeout_ms.saturating_mul(NS_PER_MS);
     let ours = config.idle_timeout_ns;
     c.idle_timeout_ns = match (ours, peer_idle) {
         (0, x) | (x, 0) => x,
         (a, b) => a.min(b),
     };
     c.recovery
-        .set_max_ack_delay_ns(p.max_ack_delay_ms.saturating_mul(1_000_000), now_ns);
+        .set_max_ack_delay_ns(p.max_ack_delay_ms.saturating_mul(NS_PER_MS), now_ns);
     let peer_max = u16::try_from(p.max_udp_payload_size).unwrap_or(u16::MAX);
     c.max_datagram = config
         .max_datagram
         .min(peer_max.max(MIN_INITIAL_DATAGRAM as u16));
     let ours = u64::from(config.lifecycle.active_connection_id_limit);
-    c.cids.issue_limit = ours.min(p.active_connection_id_limit.max(2));
+    c.cids.issue_limit = ours.min(
+        p.active_connection_id_limit
+            .max(u64::from(MIN_ACTIVE_CONNECTION_ID_LIMIT)),
+    );
     c.peer_disables_migration = p.disable_active_migration;
     if config.role == Role::Client
         && let Some(pa) = &p.preferred_address
@@ -6421,7 +6513,7 @@ fn apply_lifecycle_params(
         // RFC 9000 §5.1.1: the preferred address's connection ID has
         // sequence number 1.
         let entry = PeerCid {
-            seq: 1,
+            seq: PREFERRED_ADDRESS_CID_SEQ,
             cid,
             token: Some(pa.stateless_reset_token),
         };

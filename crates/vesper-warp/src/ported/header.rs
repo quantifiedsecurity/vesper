@@ -7,8 +7,8 @@ use super::packet_type_to;
 use super::varint::varint_error;
 use crate::PacketType;
 use crate::header::{
-    HeaderError, HeaderParser, LongHeader, LongPacketType, ParsedPacket, ProtectedHeader,
-    RETRY_TAG_LEN, RetryPacket, Span, UnprotectedHeader, VersionNegotiation, WrittenLongHeader,
+    HeaderError, HeaderParser, LongHeader, ParsedPacket, ProtectedHeader, RETRY_TAG_LEN,
+    RetryPacket, Span, UnprotectedHeader, VERSION_LEN, VersionNegotiation, WrittenLongHeader,
 };
 use crate::packet_number::{PnLen, TruncatedPn};
 use vesper_port_abi::Word;
@@ -150,7 +150,8 @@ impl ProtectedHeader {
 impl<'a> VersionNegotiation<'a> {
     pub fn versions(&self) -> impl Iterator<Item = u32> + 'a {
         let versions = self.versions;
-        (0..versions.len() / 4).map(move |i| b::header_vn_version(versions, i as u64 * 4))
+        (0..versions.len() / VERSION_LEN)
+            .map(move |i| b::header_vn_version(versions, (i * VERSION_LEN) as u64))
     }
 }
 
@@ -247,12 +248,7 @@ impl HeaderParser {
 
 /// Writes an unprotected version 1 long header (not Retry).
 pub fn write_long(out: &mut [u8], h: &LongHeader<'_>) -> Result<WrittenLongHeader, HeaderError> {
-    let ty = match h.ty {
-        LongPacketType::Initial => 0,
-        LongPacketType::ZeroRtt => 1,
-        LongPacketType::Handshake => 2,
-        LongPacketType::Retry => 3,
-    };
+    let ty = h.ty.bits();
     let w = b::header_write_long(
         out,
         ty,

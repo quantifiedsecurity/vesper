@@ -18,6 +18,16 @@ use crate::lifecycle::{
     random,
 };
 
+/// AES-256-GCM token key and HMAC-SHA-256 reset key length, in bytes.
+const KEY_LEN: usize = 32;
+
+/// `TokenOpened::code` values from `token_open` in vesper/src/lib.ves
+/// (anything else, 2 included, is an invalid token).
+const OPENED_RETRY: u64 = 0;
+const OPENED_NEW_TOKEN: u64 = 1;
+const OPENED_EXPIRED: u64 = 3;
+const OPENED_WRONG_ADDRESS: u64 = 4;
+
 /// Seals and opens address-validation tokens (AES-256-GCM, random
 /// 96-bit nonces). Every endpoint that should accept another's tokens
 /// must share the key ([`TokenKey::from_bytes`]).
@@ -33,12 +43,12 @@ impl std::fmt::Debug for TokenKey {
 
 impl TokenKey {
     pub fn random() -> Self {
-        let mut k = Zeroizing::new([0u8; 32]);
+        let mut k = Zeroizing::new([0u8; KEY_LEN]);
         random(&mut k[..]);
         Self::from_bytes(&k)
     }
 
-    pub fn from_bytes(key: &[u8; 32]) -> Self {
+    pub fn from_bytes(key: &[u8; KEY_LEN]) -> Self {
         Self {
             aead: Arc::new(Aes256Gcm::new(key.into())),
         }
@@ -85,13 +95,13 @@ impl TokenKey {
             b::token_open(buf, &a, now_ns, lifetimes.0, lifetimes.1, &mut odcid)
         });
         match r.code {
-            0 => Ok(TokenKind::Retry {
+            OPENED_RETRY => Ok(TokenKind::Retry {
                 odcid,
                 len: r.len as u8,
             }),
-            1 => Ok(TokenKind::NewToken),
-            3 => Err(TokenError::Expired),
-            4 => Err(TokenError::WrongAddress),
+            OPENED_NEW_TOKEN => Ok(TokenKind::NewToken),
+            OPENED_EXPIRED => Err(TokenError::Expired),
+            OPENED_WRONG_ADDRESS => Err(TokenError::WrongAddress),
             _ => Err(TokenError::Invalid),
         }
     }
@@ -101,7 +111,7 @@ impl TokenKey {
 /// truncated to 16 bytes (RFC 9000 §10.3.2). Endpoints behind one
 /// address must share the key so any of them can reset for the others.
 pub struct ResetKey {
-    key: Zeroizing<[u8; 32]>,
+    key: Zeroizing<[u8; KEY_LEN]>,
 }
 
 impl std::fmt::Debug for ResetKey {
@@ -112,12 +122,12 @@ impl std::fmt::Debug for ResetKey {
 
 impl ResetKey {
     pub fn random() -> Self {
-        let mut k = Zeroizing::new([0u8; 32]);
+        let mut k = Zeroizing::new([0u8; KEY_LEN]);
         random(&mut k[..]);
         Self { key: k }
     }
 
-    pub fn from_bytes(key: &[u8; 32]) -> Self {
+    pub fn from_bytes(key: &[u8; KEY_LEN]) -> Self {
         Self {
             key: Zeroizing::new(*key),
         }
@@ -148,7 +158,12 @@ pub(crate) mod keys {
     use hkdf::hmac::{Hmac, Mac};
     use sha2::Sha256;
 
-    use crate::lifecycle::{NONCE_LEN, TAG_LEN};
+    use crate::lifecycle::{NONCE_LEN, TAG_LEN, TOKEN_KIND_LEN};
+
+    /// Status codes of the seal and open calls, which the Vesper caller
+    /// compares with 0.
+    const KEYS_OK: u32 = 0;
+    const KEYS_FAILED: u32 = 1;
 
     thread_local! {
         static KEY: RefCell<Option<Arc<Aes256Gcm>>> = const { RefCell::new(None) };
@@ -195,11 +210,11 @@ pub(crate) mod keys {
 
     /// Splits a token into its [`Parts`].
     fn parts(token: &mut [u8]) -> Option<Parts<'_>> {
-        if token.len() < 1 + NONCE_LEN + TAG_LEN {
+        if token.len() < TOKEN_KIND_LEN + NONCE_LEN + TAG_LEN {
             return None;
         }
-        let (head, rest) = token.split_at_mut(1 + NONCE_LEN);
-        let (aad, nonce) = head.split_at(1);
+        let (head, rest) = token.split_at_mut(TOKEN_KIND_LEN + NONCE_LEN);
+        let (aad, nonce) = head.split_at(TOKEN_KIND_LEN);
         let at = rest.len() - TAG_LEN;
         let (body, tag) = rest.split_at_mut(at);
         Some((aad, nonce, body, tag))
@@ -211,19 +226,19 @@ pub(crate) mod keys {
     pub extern "C" fn vesper_warp_keys_seal(ptr: *mut u8, len: usize) -> u32 {
         let token = lent(ptr, len);
         let Some((aad, nonce, body, tag)) = parts(token) else {
-            return 1;
+            return KEYS_FAILED;
         };
         KEY.with(|k| {
             let k = k.borrow();
             let Some(aead) = k.as_ref() else {
-                return 1;
+                return KEYS_FAILED;
             };
             match aead.encrypt_in_place_detached(Nonce::from_slice(nonce), aad, body) {
                 Ok(t) => {
                     tag.copy_from_slice(&t);
-                    0
+                    KEYS_OK
                 }
-                Err(_) => 1,
+                Err(_) => KEYS_FAILED,
             }
         })
     }
@@ -234,17 +249,17 @@ pub(crate) mod keys {
     pub extern "C" fn vesper_warp_keys_open(ptr: *mut u8, len: usize) -> u32 {
         let token = lent(ptr, len);
         let Some((aad, nonce, body, tag)) = parts(token) else {
-            return 1;
+            return KEYS_FAILED;
         };
         KEY.with(|k| {
             let k = k.borrow();
             let Some(aead) = k.as_ref() else {
-                return 1;
+                return KEYS_FAILED;
             };
             let tag = Tag::clone_from_slice(tag);
             match aead.decrypt_in_place_detached(Nonce::from_slice(nonce), aad, body, &tag) {
-                Ok(()) => 0,
-                Err(_) => 1,
+                Ok(()) => KEYS_OK,
+                Err(_) => KEYS_FAILED,
             }
         })
     }

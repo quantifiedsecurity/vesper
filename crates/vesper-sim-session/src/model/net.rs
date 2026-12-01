@@ -79,6 +79,9 @@ use crate::port;
 
 const DROP_REASONS: [DropReason; 2] = [DropReason::Partitioned, DropReason::DestinationDown];
 
+/// The port's empty-inbox message id; real ids start at 1.
+const NO_MESSAGE: u64 = 0;
+
 impl Clone for Network {
     fn clone(&self) -> Self {
         Self {
@@ -169,10 +172,10 @@ impl Network {
     /// Partitioned links as (min, max) pairs, ascending.
     pub fn partitions(&self) -> Vec<(u64, u64)> {
         port::net_state_partitions(&self.state)
-            .as_chunks::<2>()
+            .as_chunks::<{ super::PAIR_WORDS }>()
             .0
             .iter()
-            .map(|p| (p[0], p[1]))
+            .map(|&[a, b]| (a, b))
             .collect()
     }
     pub fn is_partitioned(&self, a: u64, b: u64) -> bool {
@@ -258,9 +261,8 @@ impl Network {
 
     /// Take the oldest queued message for an immediate receive.
     pub fn take_queued(&mut self, endpoint: u64) -> Option<Message> {
-        // Message ids start at 1; 0 is the port's empty inbox.
         match port::net_state_take_queued(&mut self.state, endpoint) {
-            0 => None,
+            NO_MESSAGE => None,
             id => Some(self.take(id)),
         }
     }

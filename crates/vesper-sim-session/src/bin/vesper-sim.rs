@@ -8,9 +8,13 @@
 //! scenarios also print lost tasks and the final durable log bytes; version 3
 //! scenarios print each NIC's final UMEM frame accounting.
 use std::process::ExitCode;
+use vesper_sim_session::model::umem::HEX_DIGITS_PER_BYTE;
 use vesper_sim_session::{CheckedProgram, Recording, RunResult, Scenario, Session};
 
 const STEPS_PER_CALL: u64 = 1024;
+/// The command-line modes.
+const MODE_RECORD: &str = "record";
+const MODE_REPLAY: &str = "replay";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -29,8 +33,8 @@ fn read(path: &str) -> Result<String, String> {
 
 fn run(args: &[String]) -> Result<(), String> {
     let (mode, source, scenario, recording) = match args {
-        [mode, source, scenario] if mode == "record" => (mode, source, scenario, None),
-        [mode, source, scenario, recording] if mode == "record" || mode == "replay" => {
+        [mode, source, scenario] if mode == MODE_RECORD => (mode, source, scenario, None),
+        [mode, source, scenario, recording] if mode == MODE_RECORD || mode == MODE_REPLAY => {
             (mode, source, scenario, Some(recording))
         }
         _ => {
@@ -42,7 +46,7 @@ fn run(args: &[String]) -> Result<(), String> {
     };
     let program = CheckedProgram::new(read(source)?).map_err(|e| e.to_string())?;
     let scenario = Scenario::from_json(&read(scenario)?).map_err(|e| e.to_string())?;
-    let session = if mode == "replay" {
+    let session = if mode == MODE_REPLAY {
         let path = recording.expect("replay has a recording path");
         let recording = Recording::from_json(&read(path)?).map_err(|e| e.to_string())?;
         Session::replay(&program, scenario, recording)
@@ -64,7 +68,7 @@ fn run(args: &[String]) -> Result<(), String> {
             for (log, durable) in &report.recording.durable {
                 println!(
                     "durable {log}: {} bytes sha256 {}",
-                    durable.bytes_hex.len() / 2,
+                    durable.bytes_hex.len() / HEX_DIGITS_PER_BYTE,
                     durable.sha256
                 );
             }
@@ -82,7 +86,7 @@ fn run(args: &[String]) -> Result<(), String> {
             if !report.recording.model_trace.is_empty() {
                 println!("model events: {}", report.recording.model_trace.len());
             }
-            if mode == "replay" {
+            if mode == MODE_REPLAY {
                 println!("replay matched the recording");
             } else if let Some(path) = recording {
                 std::fs::write(path, report.recording.to_json())

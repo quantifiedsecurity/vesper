@@ -35,7 +35,8 @@
 use std::collections::VecDeque;
 
 use crate::frame::{self, Frame};
-use crate::{PnSpace, TransportErrorCode, varint};
+use crate::header::MAX_CID_LEN;
+use crate::{PN_SPACES, PnSpace, TransportErrorCode, varint};
 
 /// A peer protocol violation, for CONNECTION_CLOSE.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -80,19 +81,27 @@ impl Role {
     const fn initiator_bit(self) -> u64 {
         match self {
             Self::Client => 0,
-            Self::Server => 1,
+            Self::Server => STREAM_ID_INITIATOR_BIT,
         }
     }
 }
 
+/// The low two bits of a stream ID (RFC 9000 §2.1): who opened it, and
+/// whether it is unidirectional; the stream's index is above them.
+const STREAM_ID_INITIATOR_BIT: u64 = 0x01;
+const STREAM_ID_UNI_BIT: u64 = 0x02;
+const STREAM_ID_INDEX_SHIFT: u32 = 2;
+
 /// Bit 1 of a stream ID: unidirectional.
 pub const fn is_uni(stream_id: u64) -> bool {
-    stream_id & 2 != 0
+    stream_id & STREAM_ID_UNI_BIT != 0
 }
 
 /// The stream ID of the `index`-th stream of a kind (§2.1).
 pub const fn stream_id(initiator: Role, uni: bool, index: u64) -> u64 {
-    index << 2 | (uni as u64) << 1 | initiator.initiator_bit()
+    index << STREAM_ID_INDEX_SHIFT
+        | if uni { STREAM_ID_UNI_BIT } else { 0 }
+        | initiator.initiator_bit()
 }
 
 /// Transport parameters that govern streams (RFC 9000 §18.2). Without a
@@ -147,6 +156,11 @@ impl Default for StreamConfig {
     }
 }
 
+/// Smallest CRYPTO buffer (RFC 9000 §7.5).
+const MIN_CRYPTO_BUFFER: u32 = 4096;
+/// Most concurrent streams per direction, both kinds together.
+const MAX_CONCURRENT_STREAMS: u64 = 1 << 16;
+
 impl StreamConfig {
     /// The transport parameters this configuration advertises.
     pub const fn local_params(&self) -> PeerParams {
@@ -165,7 +179,7 @@ impl StreamConfig {
         if self.stream_window == 0 || self.send_buffer == 0 {
             return Err("stream buffers must be non-empty");
         }
-        if self.crypto_buffer < 4096 {
+        if self.crypto_buffer < MIN_CRYPTO_BUFFER {
             return Err("crypto_buffer must be at least 4096 bytes (RFC 9000 §7.5)");
         }
         if self.max_streams_bidi > frame::MAX_STREAM_COUNT
@@ -174,7 +188,7 @@ impl StreamConfig {
         {
             return Err("stream limits out of range");
         }
-        if self.max_streams_bidi.saturating_add(self.max_streams_uni) > 1 << 16 {
+        if self.max_streams_bidi.saturating_add(self.max_streams_uni) > MAX_CONCURRENT_STREAMS {
             return Err("at most 65536 concurrent streams per direction");
         }
         if self.tracked_frames < MAX_FRAMES_PER_PACKET {
@@ -531,8 +545,13 @@ pub struct Priority {
 
 impl Priority {
     /// RFC 9218 §4: `u=3`, not incremental.
+    /// Largest RFC 9218 urgency (least urgent).
+    pub(crate) const MAX_URGENCY: u8 = 7;
+    /// RFC 9218 §4 default urgency.
+    const DEFAULT_URGENCY: u8 = 3;
+
     pub const DEFAULT: Priority = Priority {
-        urgency: 3,
+        urgency: Self::DEFAULT_URGENCY,
         incremental: false,
     };
 }
@@ -552,7 +571,7 @@ pub const MAX_CID_FRAMES: usize = 8;
 struct NewCidFrame {
     seq: u64,
     retire_prior_to: u64,
-    cid: [u8; 20],
+    cid: [u8; MAX_CID_LEN],
     len: u8,
     token: [u8; frame::RESET_TOKEN_LEN],
     pending: bool,
@@ -716,8 +735,19 @@ struct Stream {
     priority: Priority,
 }
 
+/// Per-kind arrays: bidirectional, then unidirectional streams.
 const BIDI: usize = 0;
 const UNI: usize = 1;
+const STREAM_KINDS: usize = 2;
+/// Both endpoints open streams up to the per-kind limits.
+const INITIATORS: usize = 2;
+/// Credit is re-advertised once `1 / CREDIT_UPDATE_DIVISOR` of a window
+/// was consumed.
+const CREDIT_UPDATE_DIVISOR: u64 = 2;
+/// Frame room below which a packet takes no more stream data.
+const MIN_STREAM_FRAME_ROOM: usize = 8;
+/// Streams the refusal bitmap of one packet build tracks.
+const REFUSED_BITS: usize = u64::BITS as usize;
 
 /// One connection's streams. See the module docs.
 pub struct StreamSet {
@@ -728,15 +758,15 @@ pub struct StreamSet {
     send_pool: Vec<SendBuf>,
     recv_pool: Vec<RecvBuf>,
     /// Streams we opened, per kind (next index), and the peer's MAX_STREAMS.
-    local_opened: [u64; 2],
-    local_open_now: [u64; 2],
-    peer_max_streams: [u64; 2],
-    streams_blocked_pending: [bool; 2],
-    streams_blocked_at: [Option<u64>; 2],
+    local_opened: [u64; STREAM_KINDS],
+    local_open_now: [u64; STREAM_KINDS],
+    peer_max_streams: [u64; STREAM_KINDS],
+    streams_blocked_pending: [bool; STREAM_KINDS],
+    streams_blocked_at: [Option<u64>; STREAM_KINDS],
     /// Streams the peer opened, per kind, and our MAX_STREAMS for them.
-    remote_opened: [u64; 2],
-    local_max_streams: [u64; 2],
-    max_streams_pending: [bool; 2],
+    remote_opened: [u64; STREAM_KINDS],
+    local_max_streams: [u64; STREAM_KINDS],
+    max_streams_pending: [bool; STREAM_KINDS],
     /// Connection flow control, sending: the peer's MAX_DATA and the sum
     /// of our streams' highest sent offsets.
     tx_max_data: u64,
@@ -752,7 +782,7 @@ pub struct StreamSet {
     /// HANDSHAKE_DONE queued by the handshake layer, and acknowledged.
     handshake_done_pending: bool,
     handshake_done_acked: bool,
-    crypto: [CryptoStream; 3],
+    crypto: [CryptoStream; PN_SPACES],
     /// (packet number, frame) in packet-number order.
     sent: VecDeque<(u64, SentFrame)>,
     events: VecDeque<StreamEvent>,
@@ -783,7 +813,7 @@ fn kind(uni: bool) -> usize {
 impl StreamSet {
     pub fn new(role: Role, cfg: StreamConfig, peer: PeerParams) -> Result<Self, &'static str> {
         cfg.validate()?;
-        let slots = 2 * (cfg.max_streams_bidi + cfg.max_streams_uni) as usize;
+        let slots = INITIATORS * (cfg.max_streams_bidi + cfg.max_streams_uni) as usize;
         let crypto = || CryptoStream::new(cfg.crypto_buffer as usize);
         Ok(Self {
             role,
@@ -792,14 +822,14 @@ impl StreamSet {
             streams: Vec::with_capacity(slots),
             send_pool: Vec::with_capacity(slots),
             recv_pool: Vec::with_capacity(slots),
-            local_opened: [0; 2],
-            local_open_now: [0; 2],
+            local_opened: [0; STREAM_KINDS],
+            local_open_now: [0; STREAM_KINDS],
             peer_max_streams: [peer.initial_max_streams_bidi, peer.initial_max_streams_uni],
-            streams_blocked_pending: [false; 2],
-            streams_blocked_at: [None; 2],
-            remote_opened: [0; 2],
+            streams_blocked_pending: [false; STREAM_KINDS],
+            streams_blocked_at: [None; STREAM_KINDS],
+            remote_opened: [0; STREAM_KINDS],
             local_max_streams: [cfg.max_streams_bidi, cfg.max_streams_uni],
-            max_streams_pending: [false; 2],
+            max_streams_pending: [false; STREAM_KINDS],
             tx_max_data: peer.initial_max_data,
             tx_sent: 0,
             data_blocked_at: None,
@@ -846,7 +876,7 @@ impl StreamSet {
         (self.rx_max_data, self.rx_highest)
     }
     /// The peer's MAX_STREAMS for (bidi, uni) and our MAX_STREAMS for it.
-    pub const fn stream_limits(&self) -> ([u64; 2], [u64; 2]) {
+    pub const fn stream_limits(&self) -> ([u64; STREAM_KINDS], [u64; STREAM_KINDS]) {
         (self.peer_max_streams, self.local_max_streams)
     }
     /// Frame records held for packets in flight.
@@ -883,7 +913,7 @@ impl StreamSet {
     }
 
     fn is_local(&self, id: u64) -> bool {
-        id & 1 == self.role.initiator_bit()
+        id & STREAM_ID_INITIATOR_BIT == self.role.initiator_bit()
     }
 
     fn event(&mut self, ev: StreamEvent) {
@@ -933,7 +963,7 @@ impl StreamSet {
 
     /// Sets a stream's RFC 9218 priority (any stream with a send half).
     pub fn set_priority(&mut self, id: u64, priority: Priority) -> Result<(), StreamError> {
-        if priority.urgency > 7 {
+        if priority.urgency > Priority::MAX_URGENCY {
             return Err(StreamError::BadPriority(priority.urgency));
         }
         let i = self.lookup_local_api(id)?;
@@ -960,13 +990,13 @@ impl StreamSet {
         cid: &[u8],
         reset_token: [u8; frame::RESET_TOKEN_LEN],
     ) -> bool {
-        if cid.is_empty() || cid.len() > 20 || retire_prior_to > seq {
+        if cid.is_empty() || cid.len() > MAX_CID_LEN || retire_prior_to > seq {
             return false;
         }
         let Some(slot) = self.new_cids.iter_mut().find(|f| f.is_none()) else {
             return false;
         };
-        let mut bytes = [0u8; 20];
+        let mut bytes = [0u8; MAX_CID_LEN];
         bytes[..cid.len()].copy_from_slice(cid);
         *slot = Some(NewCidFrame {
             seq,
@@ -1040,14 +1070,14 @@ impl StreamSet {
             .retain(|(_, f)| matches!(f, SentFrame::Crypto { .. } | SentFrame::HandshakeDone));
         self.events.clear();
         self.peer = peer;
-        self.local_opened = [0; 2];
-        self.local_open_now = [0; 2];
+        self.local_opened = [0; STREAM_KINDS];
+        self.local_open_now = [0; STREAM_KINDS];
         self.peer_max_streams = [peer.initial_max_streams_bidi, peer.initial_max_streams_uni];
-        self.streams_blocked_pending = [false; 2];
-        self.streams_blocked_at = [None; 2];
-        self.remote_opened = [0; 2];
+        self.streams_blocked_pending = [false; STREAM_KINDS];
+        self.streams_blocked_at = [None; STREAM_KINDS];
+        self.remote_opened = [0; STREAM_KINDS];
         self.local_max_streams = [self.cfg.max_streams_bidi, self.cfg.max_streams_uni];
-        self.max_streams_pending = [false; 2];
+        self.max_streams_pending = [false; STREAM_KINDS];
         self.tx_max_data = peer.initial_max_data;
         self.tx_sent = 0;
         self.data_blocked_at = None;
@@ -1086,7 +1116,7 @@ impl StreamSet {
         self.tx_max_data = self.tx_max_data.max(peer.initial_max_data);
         let role_bit = self.role.initiator_bit();
         for s in &mut self.streams {
-            let local = s.id & 1 == role_bit;
+            let local = s.id & STREAM_ID_INITIATOR_BIT == role_bit;
             let credit = match (local, is_uni(s.id)) {
                 (true, false) => peer.initial_max_stream_data_bidi_remote,
                 (true, true) => peer.initial_max_stream_data_uni,
@@ -1242,7 +1272,9 @@ impl StreamSet {
             r.all_read = true;
         }
         // Stream credit: re-advertise once half the window was consumed.
-        if r.final_size.is_none() && r.buf.read_offset() + window - r.max_data >= window / 2 {
+        if r.final_size.is_none()
+            && r.buf.read_offset() + window - r.max_data >= window / CREDIT_UPDATE_DIVISOR
+        {
             r.max_data = r.buf.read_offset() + window;
             r.max_data_pending = true;
         }
@@ -1267,7 +1299,7 @@ impl StreamSet {
     fn consume(&mut self, n: u64) {
         self.rx_consumed += n;
         let w = self.cfg.conn_window;
-        if self.rx_consumed + w - self.rx_max_data >= w / 2 {
+        if self.rx_consumed + w - self.rx_max_data >= w / CREDIT_UPDATE_DIVISOR {
             self.rx_max_data = self.rx_consumed + w;
             self.max_data_pending = true;
         }
@@ -1318,7 +1350,7 @@ impl StreamSet {
         let err = |code| TransportError { code, frame_type };
         let uni = is_uni(id);
         let k = kind(uni);
-        let index = id >> 2;
+        let index = id >> STREAM_ID_INDEX_SHIFT;
         if self.is_local(id) {
             if index >= self.local_opened[k] || (uni && !wants_send) {
                 return Err(err(TransportErrorCode::StreamStateError));
@@ -1461,7 +1493,10 @@ impl StreamSet {
         {
             return Err("peer stream limits out of range");
         }
-        if !self.streams.is_empty() || self.local_opened != [0; 2] || self.remote_opened != [0; 2] {
+        if !self.streams.is_empty()
+            || self.local_opened != [0; STREAM_KINDS]
+            || self.remote_opened != [0; STREAM_KINDS]
+        {
             return Err("peer transport parameters after streams were opened");
         }
         self.peer = peer;
@@ -1501,7 +1536,7 @@ impl StreamSet {
             .on_frame(offset, data)
             .map_err(|code| TransportError {
                 code,
-                frame_type: 0x06,
+                frame_type: frame::CRYPTO,
             })
     }
 
@@ -1748,7 +1783,7 @@ impl StreamSet {
         // (bounded: one bit per stream, at most 64 tracked; beyond that the
         // loop stops at the first refusal).
         let mut refused: u64 = 0;
-        while !record.is_full() && out.len() - at >= 8 {
+        while !record.is_full() && out.len() - at >= MIN_STREAM_FRAME_ROOM {
             let Some(i) = self.next_stream(refused) else {
                 break;
             };
@@ -1760,7 +1795,7 @@ impl StreamSet {
                         self.rr = (i + 1) % count;
                     }
                 }
-                None if i < 64 => refused |= 1 << i,
+                None if i < REFUSED_BITS => refused |= 1 << i,
                 None => break,
             }
         }
@@ -1778,7 +1813,7 @@ impl StreamSet {
             // Visit from the cursor so ties among incremental streams go
             // round-robin.
             let i = (self.rr + k) % count;
-            if i < 64 && refused & (1 << i) != 0 {
+            if i < REFUSED_BITS && refused & (1 << i) != 0 {
                 continue;
             }
             let s = &self.streams[i];
