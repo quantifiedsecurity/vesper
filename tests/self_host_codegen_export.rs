@@ -469,6 +469,16 @@ type Seen = (
 
 thread_local! {
     static SEEN: std::cell::RefCell<Vec<Seen>> = const { std::cell::RefCell::new(vec![]) };
+    static PLAN_FULL: std::cell::RefCell<Vec<PlanCase>> = const { std::cell::RefCell::new(vec![]) };
+}
+
+/// Owned inputs for one `plan_native` call, for the `plan_cost` ABBA test.
+struct PlanCase {
+    world: vesper::check::World,
+    public: std::collections::BTreeSet<String>,
+    library: String,
+    directives: vesper::native::export::Directives,
+    input: Vec<u8>,
 }
 
 /// The `plan` hook of [`planned`]: records the inputs and the Rust answer,
@@ -485,21 +495,57 @@ fn record_plan(
     Some(Err(vec![]))
 }
 
-/// The plans `vesper build --lib` makes compiling `source` as `library`.
-fn planned(source: &str, library: &str) -> Vec<Seen> {
+/// The `plan` hook of [`plan_cost`]: records owned planner inputs.
+fn record_plan_case(
+    world: &vesper::check::World,
+    public: &std::collections::BTreeSet<String>,
+    library: &str,
+    directives: &vesper::native::export::Directives,
+) -> Option<Result<LibraryInterface, Vec<vesper::native::export::ExportError>>> {
+    let input = plan_words::plan_input(world, public, library, directives);
+    PLAN_FULL.with(|s| {
+        s.borrow_mut().push(PlanCase {
+            world: world.clone(),
+            public: public.clone(),
+            library: library.to_string(),
+            directives: directives.clone(),
+            input,
+        });
+    });
+    Some(Err(vec![]))
+}
+
+/// Runs `compile_source_with` under a `plan` hook for `source` as `library`.
+fn run_plan_hook(
+    source: &str,
+    library: &str,
+    hook: fn(
+        &vesper::check::World,
+        &std::collections::BTreeSet<String>,
+        &str,
+        &vesper::native::export::Directives,
+    ) -> Option<Result<LibraryInterface, Vec<vesper::native::export::ExportError>>>,
+) -> Result<(), String> {
     let options = vesper::native::export::LibraryOptions {
         library,
         target: None,
         optimize: false,
     };
     let hooks = vesper::codegen_swap::CodegenHooks {
-        plan: Some(record_plan),
+        plan: Some(hook),
         ..Default::default()
     };
-    SEEN.with(|s| s.borrow_mut().clear());
-    let r = vesper::codegen_swap::with_hooks(hooks, || {
+    vesper::codegen_swap::with_hooks(hooks, || {
         vesper::native::export::compile_source_with("plan.ves", source, &options, &[])
-    });
+    })
+    .map(|_| ())
+    .map_err(|e| e.to_string())
+}
+
+/// The plans `vesper build --lib` makes compiling `source` as `library`.
+fn planned(source: &str, library: &str) -> Vec<Seen> {
+    SEEN.with(|s| s.borrow_mut().clear());
+    let r = run_plan_hook(source, library, record_plan);
     let seen = SEEN.with(|s| std::mem::take(&mut *s.borrow_mut()));
     if seen.is_empty()
         && let Err(e) = r
@@ -654,6 +700,80 @@ fn vesper_plans_match_rust() {
         none.len()
     );
     assert_eq!(bad, 0);
+}
+
+/// ABBA over every `plan_sources` compilation: the Rust planner against the
+/// Vesper planner alone (encoded beforehand) and with input encoding + decode.
+#[test]
+#[ignore = "timing; CHECK_HARNESS_SPEED=1"]
+fn plan_cost() {
+    if !speed() {
+        return;
+    }
+    let entry = package().entry("export_plan", true);
+    let mut cases: Vec<PlanCase> = vec![];
+    for (library, source) in &plan_sources() {
+        PLAN_FULL.with(|s| s.borrow_mut().clear());
+        let _ = run_plan_hook(source, library, record_plan_case);
+        cases.extend(PLAN_FULL.with(|s| std::mem::take(&mut *s.borrow_mut())));
+    }
+    let encode = time(|| {
+        for c in &cases {
+            std::hint::black_box(plan_words::plan_input(
+                &c.world,
+                &c.public,
+                &c.library,
+                &c.directives,
+            ));
+        }
+    });
+    eprintln!("plan encode: {encode:?} for {} plans", cases.len());
+    abba(
+        "planner",
+        &mut || {
+            time(|| {
+                for c in &cases {
+                    let _ = std::hint::black_box(vesper::native::export::plan_native(
+                        &c.world,
+                        &c.public,
+                        &c.library,
+                        &c.directives,
+                    ));
+                }
+            })
+        },
+        &mut || {
+            time(|| {
+                for c in &cases {
+                    std::hint::black_box(entry.words(&c.input));
+                }
+            })
+        },
+    );
+    abba(
+        "planner with encode and decode",
+        &mut || {
+            time(|| {
+                for c in &cases {
+                    let _ = std::hint::black_box(vesper::native::export::plan_native(
+                        &c.world,
+                        &c.public,
+                        &c.library,
+                        &c.directives,
+                    ));
+                }
+            })
+        },
+        &mut || {
+            time(|| {
+                for c in &cases {
+                    let input =
+                        plan_words::plan_input(&c.world, &c.public, &c.library, &c.directives);
+                    let _ = std::hint::black_box(plan_words::decode_plan(&entry.words(&input)));
+                }
+            })
+        },
+    );
 }
 
 /// A word of the harness's inputs and answers, in bytes.
