@@ -807,6 +807,8 @@ unsafe extern "C" {
     fn vesper_quarry_prepare(result: *mut u64, tabs: *mut u64, cols: *mut u64, meta: *mut u64, text: *mut u64, sql: *mut u64, limits: *mut u64) -> i64;
     fn vesper_quarry_set_rows(result: *mut u64, prog: *mut u64, text: *mut u64) -> i64;
     fn vesper_quarry_sl_check_append_group(payload_lens: *mut u64, region_used: i64, region_bytes: i64, next_lsn: i64) -> i64;
+    fn vesper_quarry_sl_header_slot_offset(hseq: i64) -> i64;
+    fn vesper_quarry_sl_region_offset(region: i64, region_bytes: i64) -> i64;
     fn vesper_quarry_store_limits_validate(pool_frames: i64, max_pages: i64, log_region_bytes: i64, max_active_txns: i64, max_txn_writes: i64, max_group_pages: i64, checkpoint_step_pages: i64, btree_fanout: i64, leaf_max_versions: i64) -> i64;
     fn vesper_quarry_store_log_header_decode(h: *mut u64, out_fields: *mut u64) -> i64;
     fn vesper_quarry_store_log_header_encode(fields: *mut u64, out: *mut u64) -> i64;
@@ -1263,6 +1265,24 @@ pub fn sl_check_append_group(payload_lens: &[u64], region_used: u64, region_byte
     // pointer is a live, writable buffer of the size the ABI requires, and
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_slice(payload_lens, |view_payload_lens| unsafe { vesper_quarry_sl_check_append_group(view_payload_lens, region_used as i64, region_bytes as i64, next_lsn as i64) });
+    raw as u64
+}
+
+/// Calls `sl_header_slot_offset` of the Vesper library `quarry` (`vesper_quarry_sl_header_slot_offset`).
+pub fn sl_header_slot_offset(hseq: u64) -> u64 {
+    // SAFETY: `vesper_quarry_sl_header_slot_offset` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_quarry_sl_header_slot_offset(hseq as i64) };
+    raw as u64
+}
+
+/// Calls `sl_region_offset` of the Vesper library `quarry` (`vesper_quarry_sl_region_offset`).
+pub fn sl_region_offset(region: u64, region_bytes: u64) -> u64 {
+    // SAFETY: `vesper_quarry_sl_region_offset` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_quarry_sl_region_offset(region as i64, region_bytes as i64) };
     raw as u64
 }
 

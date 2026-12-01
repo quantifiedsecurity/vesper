@@ -41,6 +41,7 @@ pub const LOG_HEADER_BYTES: u64 = 128;
 const MAGIC: &[u8; 8] = b"QRYWAL02";
 const LOG_HDR_SLOT_LEN: usize = 64;
 /// Header slots; header sequences alternate between them.
+#[cfg(test)]
 const LOG_HDR_SLOTS: u64 = 2;
 const LOG_HDR_CRC_OFF: usize = 60;
 const LOG_HDR_FIELD_LEN: usize = 8;
@@ -390,7 +391,7 @@ pub(crate) struct StoreLog {
 }
 
 fn region_offset(region: u8, region_bytes: u64) -> u64 {
-    LOG_HEADER_BYTES + u64::from(region) * region_bytes
+    crate::port::binding::sl_region_offset(u64::from(region), region_bytes)
 }
 
 /// Reads the log. `Ok(None)`: no valid header (a new or destroyed log).
@@ -536,7 +537,7 @@ impl StoreLog {
         };
         dev.write_at(
             FileId::Wal,
-            (hseq % LOG_HDR_SLOTS) * LOG_HDR_SLOT_LEN as u64,
+            crate::port::binding::sl_header_slot_offset(hseq),
             &header.encode(),
         )?;
         dev.sync(FileId::Wal)?;
@@ -1278,6 +1279,68 @@ mod header_differential {
         ratios.sort_by(|a, b| a.partial_cmp(b).unwrap());
         println!(
             "store_log::append_group_check port/rust median {:.3}x [{:.3}, {:.3}]",
+            ratios[EPOCHS / 2],
+            ratios[0],
+            ratios[EPOCHS - 1]
+        );
+    }
+
+    fn region_offset_reference(region: u8, region_bytes: u64) -> u64 {
+        LOG_HEADER_BYTES + u64::from(region) * region_bytes
+    }
+
+    fn header_slot_offset_reference(hseq: u64) -> u64 {
+        (hseq % LOG_HDR_SLOTS) * LOG_HDR_SLOT_LEN as u64
+    }
+
+    #[test]
+    fn vesper_offsets_match_reference() {
+        for region in [0u8, 1] {
+            for rbytes in [0u64, 4096, 1 << 20] {
+                assert_eq!(
+                    region_offset(region, rbytes),
+                    region_offset_reference(region, rbytes)
+                );
+            }
+        }
+        for hseq in 0..8u64 {
+            assert_eq!(
+                crate::port::binding::sl_header_slot_offset(hseq),
+                header_slot_offset_reference(hseq)
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "ABBA benchmark"]
+    fn abba_offsets() {
+        use std::hint::black_box;
+        use std::time::Instant;
+        const ITERS: usize = 5000;
+        const EPOCHS: usize = 15;
+        let time = |f: &dyn Fn()| {
+            let t = Instant::now();
+            for _ in 0..ITERS {
+                f();
+            }
+            t.elapsed().as_secs_f64()
+        };
+        let port = || {
+            let _ = black_box(region_offset(black_box(1), black_box(1 << 20)));
+            let _ = black_box(crate::port::binding::sl_header_slot_offset(black_box(7)));
+        };
+        let rust = || {
+            let _ = black_box(region_offset_reference(black_box(1), black_box(1 << 20)));
+            let _ = black_box(header_slot_offset_reference(black_box(7)));
+        };
+        let mut ratios = Vec::new();
+        for _ in 0..EPOCHS {
+            let (a1, b1, b2, a2) = (time(&port), time(&rust), time(&rust), time(&port));
+            ratios.push((a1 + a2) / (b1 + b2));
+        }
+        ratios.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        println!(
+            "store_log::offsets port/rust median {:.3}x [{:.3}, {:.3}]",
             ratios[EPOCHS / 2],
             ratios[0],
             ratios[EPOCHS - 1]
