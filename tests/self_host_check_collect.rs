@@ -698,6 +698,62 @@ fn decls_match_rust() {
     assert_eq!(differ.len(), 0);
 }
 
+/// ABBA for the `world` swap (`WorldDecls` from `@vesper/check-collect`):
+/// Rust `world_words::encode` against Vesper `decls_words` on all
+/// checked, non-declined sources.
+#[test]
+#[ignore = "timing; CHECK_HARNESS_SPEED=1"]
+fn world_decls_cost() {
+    if !speed() {
+        return;
+    }
+    let _quiet = quiet_panics();
+    let mut sources: Vec<String> = CASES.iter().map(|s| (*s).to_owned()).collect();
+    let mut files = vec![];
+    for d in ["examples", "tests", "packages", "src"] {
+        ves_files(&repo().join(d), &mut files);
+    }
+    for p in files {
+        if let Ok(s) = std::fs::read_to_string(&p)
+            && s.len() <= 1 << 20
+        {
+            sources.push(s);
+        }
+    }
+    let mut cases: Vec<(String, World)> = vec![];
+    for source in sources {
+        let parsed = vesper::parser::parse(&source);
+        if !parsed.diagnostics.is_empty() {
+            continue;
+        }
+        let checked = vesper::check::check(&parsed.module);
+        if !checked.diagnostics.is_empty() {
+            continue;
+        }
+        if vesper_decls(&source).first() != Some(&0) {
+            cases.push((source, checked.world));
+        }
+    }
+    eprintln!("world_decls_cost: {} cases", cases.len());
+    abba(
+        "world decls",
+        &mut || {
+            time(|| {
+                for (_, w) in &cases {
+                    std::hint::black_box(world_words::encode(w));
+                }
+            })
+        },
+        &mut || {
+            time(|| {
+                for (s, _) in &cases {
+                    std::hint::black_box(vesper_decls(s));
+                }
+            })
+        },
+    );
+}
+
 // ------------------------------------------------------------ prelude sources
 
 /// The package lowers the checker's preludes from @vesper/preludes, whose
