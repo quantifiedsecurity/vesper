@@ -1282,14 +1282,16 @@ gen fn items(start: u64) {
         count = wrapping_add(count, 1);
         if count == 2 { continue; }
         if count == 5 { break; }
-        if count == 3 {
-            let total: u64 = {
-                total = wrapping_add(total, 2);
-                7
-            };
-            yield total;
-        } else {
-            yield count;
+        match count {
+            3 => {
+                let total: u64 = {
+                    total = wrapping_add(total, 2);
+                    7
+                };
+                if count == 3 { yield total; }
+            },
+            1 | 4 => { yield count; },
+            _ => { yield 100; },
         }
     }
     yield total;

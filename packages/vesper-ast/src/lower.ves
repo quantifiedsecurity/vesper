@@ -1765,6 +1765,9 @@ const STMT_EXPR: u8 = 2;
 const PAT_WILD: u8 = 1;
 const PAT_BIND: u8 = 2;
 const PAT_LITERAL: u8 = 3;
+const PAT_TUPLE: u8 = 4;
+const GENERATOR_MATCH_ARM_WORDS: u64 = 2;
+const NAMED_PATTERN_FIELD_WORDS: u64 = 2;
 const GENERATOR_UNSUPPORTED_CODE: u8 = 2;
 const GENERATOR_INFER_CODE: u8 = 200;
 const GENERATOR_MAX_DEFAULT_I64: u64 = 9223372036854775807;
@@ -1785,7 +1788,7 @@ copy enum GeneratorAction {
     JumpGenerator(u64),
     BindGenerator(u64, u64),
     YieldGenerator(u64),
-    BranchGenerator(u32, u64, u64)
+    SelectGenerator(u32)
 }
 
 copy struct GeneratorLocal {
@@ -1843,6 +1846,7 @@ fn generator_function(inout l: L, start: u64) -> u32 {
     let mut expected: u64 = 0;
     let mut jumps: u64 = 0;
     let mut returns: u64 = 0;
+    let mut control_nodes = ChunkSeq::new[u32]();
     let mut supported = (written_mode == NO_AST_MODE || written_mode == AFFINE_AST_MODE)
         && constructor.generics == 0;
     for i in 0..list_len(in l.ast, constructor.params) {
@@ -1861,6 +1865,7 @@ fn generator_function(inout l: L, start: u64) -> u32 {
         if x.kind == EX_UNARY {
             if x.a == yield_symbol {
                 expected = inc(expected);
+                control_nodes.push(n32(i));
             } else if x.a == delegate {
                 supported = false;
             }
@@ -1873,6 +1878,7 @@ fn generator_function(inout l: L, start: u64) -> u32 {
         }
         if x.kind == EX_RETURN || x.kind == EX_BREAK || x.kind == EX_CONTINUE {
             jumps = inc(jumps);
+            control_nodes.push(n32(i));
         }
     }
     let mut locals = ChunkSeq::new[GeneratorLocal]();
@@ -1888,7 +1894,7 @@ fn generator_function(inout l: L, start: u64) -> u32 {
     );
     let structured = supported && (steps.len() != inc(expected) || flat_returns != returns);
     if structured {
-        let flow = plan_generator_flow(inout l, constructor, yield_symbol);
+        let flow = plan_generator_flow(inout l, constructor, yield_symbol, sink control_nodes);
         // Jumps hidden in an unplanned expression must not target the dispatch
         // loop. Compare against the complete expression walk before emitting it.
         supported = flow.supported && flow.controls == expected +% jumps;
@@ -2194,6 +2200,7 @@ fn generator_steps(
 struct GeneratorFlow {
     steps: ChunkSeq[GeneratorStep],
     locals: ChunkSeq[GeneratorLocal],
+    control_nodes: ChunkSeq[u32],
     controls: u64,
     supported: bool
 }
@@ -2221,10 +2228,16 @@ fn close_generator_step(inout flow: GeneratorFlow, pc: u64, action: GeneratorAct
     }
 }
 
-fn plan_generator_flow(inout l: L, original: FnNode, yield_symbol: u32) -> GeneratorFlow {
+fn plan_generator_flow(
+    inout l: L,
+    original: FnNode,
+    yield_symbol: u32,
+    sink control_nodes: ChunkSeq[u32]
+) -> GeneratorFlow {
     let mut flow = GeneratorFlow {
         steps: ChunkSeq::new[GeneratorStep](),
         locals: ChunkSeq::new[GeneratorLocal](),
+        control_nodes,
         controls: 0,
         supported: true
     };
@@ -2277,6 +2290,7 @@ fn plan_generator_block(
     if block.b == none()
         || tail.kind == EX_BLOCK
         || tail.kind == EX_IF
+        || generator_match_flow(in l, in flow, tail)
         || tail.kind == EX_LOOP
         || tail.kind == EX_BREAK
         || tail.kind == EX_CONTINUE
@@ -2316,9 +2330,30 @@ fn plan_generator_value(
     } else if node.kind == EX_IF {
         let yes = open_generator_step(inout flow, live);
         let no = open_generator_step(inout flow, live);
-        close_generator_step(inout flow, entry, GeneratorAction::BranchGenerator(node.a, yes, no));
+        let start = w(node.start);
+        let yes_pc = generator_number(inout l, start, false, yes);
+        let no_pc = generator_number(inout l, start, false, no);
+        let select = mk(inout l, EX_IF, start, generator_at(in l), node.a, yes_pc, no_pc);
+        close_generator_step(inout flow, entry, GeneratorAction::SelectGenerator(select));
         plan_generator_value(inout l, inout flow, yes, node.b, target, loop_, yield_symbol);
         plan_generator_value(inout l, inout flow, no, node.c, target, loop_, yield_symbol);
+    } else if generator_match_flow(in l, in flow, node) {
+        let arms = mark(in l);
+        let start = w(node.start);
+        for index in 0..(list_len(in l.ast, node.b) / GENERATOR_MATCH_ARM_WORDS) {
+            let pattern = index *% GENERATOR_MATCH_ARM_WORDS;
+            let pat = list_at(in l.ast, node.b, pattern);
+            let body = list_at(in l.ast, node.b, inc(pattern));
+            let pc = open_generator_step(inout flow, live);
+            let next = generator_number(inout l, start, false, pc);
+            push(inout l, pat);
+            push(inout l, next);
+            let body = mk(inout l, EX_BLOCK, start, generator_at(in l), 0, body, none());
+            plan_generator_value(inout l, inout flow, pc, body, target, loop_, yield_symbol);
+        }
+        let arms = list_from(inout l, arms);
+        let select = mk(inout l, EX_MATCH, start, generator_at(in l), node.a, arms, none());
+        close_generator_step(inout flow, entry, GeneratorAction::SelectGenerator(select));
     } else if node.kind == EX_LOOP {
         let header = open_generator_step(inout flow, live);
         close_generator_step(inout flow, entry, GeneratorAction::JumpGenerator(header));
@@ -2351,6 +2386,52 @@ fn plan_generator_value(
             step.action = GeneratorAction::JumpGenerator(target);
         }
     }
+}
+
+fn generator_match_flow(in l: L, in flow: GeneratorFlow, node: ExprNode) -> bool {
+    if node.kind != EX_MATCH || !generator_patterns_without_bindings(in l.ast, node.b) {
+        return false;
+    }
+    // Ordinary matches stay in one step and keep their value typing.
+    for index in 0..flow.control_nodes.len() {
+        let control = ex(in l, u32_at(in flow.control_nodes, index));
+        if node.start <= control.start && control.end <= node.end {
+            return true;
+        }
+    }
+    false
+}
+
+fn generator_patterns_without_bindings(in ast: Ast, arms: u32) -> bool {
+    for index in 0..(list_len(in ast, arms) / GENERATOR_MATCH_ARM_WORDS) {
+        let pat = list_at(in ast, arms, index *% GENERATOR_MATCH_ARM_WORDS);
+        if generator_pattern_binds(in ast, pat) {
+            return false;
+        }
+    }
+    true
+}
+
+fn generator_pattern_binds(in ast: Ast, id: u32) -> bool {
+    let pat = pat_at(in ast, id);
+    if pat.kind == PAT_BIND {
+        return true;
+    }
+    if pat.kind == PAT_TUPLE {
+        for index in 0..list_len(in ast, pat.a) {
+            if generator_pattern_binds(in ast, list_at(in ast, pat.a, index)) {
+                return true;
+            }
+        }
+    } else if pat.kind == PAT_CONSTRUCTOR {
+        for index in 0..(list_len(in ast, pat.b) / NAMED_PATTERN_FIELD_WORDS) {
+            let child = inc(index *% NAMED_PATTERN_FIELD_WORDS);
+            if generator_pattern_binds(in ast, list_at(in ast, pat.b, child)) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn generator_at(in l: L) -> u64 {
@@ -2598,10 +2679,7 @@ fn generator_flow_action(
             let item = generator_name(inout l, frame.start, temporary);
             return generator_flow_stop(inout l, frame, item);
         },
-        GeneratorAction::BranchGenerator(condition, yes, no) => {
-            let yes = generator_number(inout l, frame.start, false, yes);
-            let no = generator_number(inout l, frame.start, false, no);
-            let choose = mk(inout l, EX_IF, frame.start, generator_at(in l), condition, yes, no);
+        GeneratorAction::SelectGenerator(choose) => {
             let bind = generator_binding(inout l, frame.start, temporary, frame.pc_type, choose);
             push(inout l, bind);
             generator_flow_scope(inout l, frame, in locals, step.save, true);
