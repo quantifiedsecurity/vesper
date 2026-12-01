@@ -1263,6 +1263,159 @@ fn classify_ptr_param(pointee: &CType, next_is_len: bool, decayed: bool) -> u8 {
     1
 }
 
+#[cfg(feature = "vesper-port")]
+fn lift_return(
+    item: &str,
+    ret: CType,
+    returns_nonnull: bool,
+) -> Result<(String, SysValue), Refusal> {
+    let refuse = |reason, detail: String| Refusal::new(item, reason, detail);
+    let (ret_kind, ptr_is_scalar, ptr_nonnull_qual) = match &ret {
+        CType::Void => (0u8, false, false),
+        CType::Scalar(_) => (1, false, false),
+        CType::Pointer {
+            pointee,
+            nullability,
+            ..
+        } => (
+            2,
+            matches!(**pointee, CType::Scalar(_)),
+            *nullability == Nullability::Nonnull,
+        ),
+        CType::Struct(_) => (3, false, false),
+        CType::CBool | CType::Enum(_) => (4, false, false),
+        CType::Array { .. } => (5, false, false),
+        CType::Refused(_, _) => (6, false, false),
+    };
+    let class = crate::binding::migrate_c_classify_ret(
+        ret_kind,
+        ptr_is_scalar,
+        ptr_nonnull_qual,
+        returns_nonnull,
+    );
+    match class {
+        0 => {
+            let mut buf = [0u8; 32];
+            let n = crate::binding::migrate_c_render_ret(0, &[], &mut buf) as usize;
+            Ok((
+                String::from_utf8_lossy(&buf[..n]).into_owned(),
+                SysValue::Unit,
+            ))
+        }
+        1 => {
+            let CType::Scalar(s) = ret else {
+                unreachable!("class 1 requires CType::Scalar");
+            };
+            let sname = s.name();
+            let mut buf = vec![0u8; sname.len() + 24];
+            let n = crate::binding::migrate_c_render_ret(1, sname.as_bytes(), &mut buf) as usize;
+            buf.truncate(n);
+            Ok((
+                String::from_utf8(buf).unwrap_or_default(),
+                SysValue::Scalar(s),
+            ))
+        }
+        2 | 3 => {
+            let CType::Pointer { pointee, .. } = ret else {
+                unreachable!("class 2/3 requires CType::Pointer");
+            };
+            let CType::Scalar(e) = *pointee else {
+                unreachable!("class 2/3 requires scalar pointee");
+            };
+            let sname = e.name();
+            let mut buf = vec![0u8; sname.len() + 32];
+            let n =
+                crate::binding::migrate_c_render_ret(class, sname.as_bytes(), &mut buf) as usize;
+            buf.truncate(n);
+            Ok((
+                String::from_utf8(buf).unwrap_or_default(),
+                SysValue::Address {
+                    pointee: e,
+                    nullable: class == 3,
+                },
+            ))
+        }
+        4 => Err(refuse(
+            RefusalReason::OpaquePointer,
+            "returns a non-scalar pointer".into(),
+        )),
+        5 => {
+            let CType::Struct(n) = ret else {
+                unreachable!("class 5 requires CType::Struct");
+            };
+            Err(refuse(
+                RefusalReason::Aggregate,
+                format!("returns struct `{n}` by value"),
+            ))
+        }
+        6 => Err(refuse(
+            RefusalReason::ImplementationDefinedCarrier,
+            "returns a C `_Bool`/enum".into(),
+        )),
+        7 => Err(refuse(
+            RefusalReason::UnsupportedType,
+            "returns an array".into(),
+        )),
+        8 => {
+            let CType::Refused(r, d) = ret else {
+                unreachable!("class 8 requires CType::Refused");
+            };
+            Err(refuse(r, format!("return type: {d}")))
+        }
+        _ => unreachable!("unexpected migrate_c_classify_ret class: {class}"),
+    }
+}
+
+#[cfg(not(feature = "vesper-port"))]
+fn lift_return(
+    item: &str,
+    ret: CType,
+    returns_nonnull: bool,
+) -> Result<(String, SysValue), Refusal> {
+    let refuse = |reason, detail: String| Refusal::new(item, reason, detail);
+    match ret {
+        CType::Void => Ok(("ForeignVal[Unit]".to_string(), SysValue::Unit)),
+        CType::Scalar(s) => Ok((format!("ForeignVal[{}]", s.name()), SysValue::Scalar(s))),
+        CType::Pointer {
+            pointee,
+            nullability,
+            ..
+        } => match *pointee {
+            CType::Scalar(e) => {
+                let nonnull = returns_nonnull || nullability == Nullability::Nonnull;
+                Ok((
+                    format!(
+                        "ForeignVal[{}[{}]]",
+                        if nonnull { "Ptr" } else { "NullablePtr" },
+                        e.name()
+                    ),
+                    SysValue::Address {
+                        pointee: e,
+                        nullable: !nonnull,
+                    },
+                ))
+            }
+            _ => Err(refuse(
+                RefusalReason::OpaquePointer,
+                "returns a non-scalar pointer".into(),
+            )),
+        },
+        CType::Struct(n) => Err(refuse(
+            RefusalReason::Aggregate,
+            format!("returns struct `{n}` by value"),
+        )),
+        CType::CBool | CType::Enum(_) => Err(refuse(
+            RefusalReason::ImplementationDefinedCarrier,
+            "returns a C `_Bool`/enum".into(),
+        )),
+        CType::Array { .. } => Err(refuse(
+            RefusalReason::UnsupportedType,
+            "returns an array".into(),
+        )),
+        CType::Refused(r, d) => Err(refuse(r, format!("return type: {d}"))),
+    }
+}
+
 /// Map a C parameter list onto `.vsys` parameters and Vesper parameters.
 fn lift_function(
     name: &str,
@@ -1424,55 +1577,7 @@ fn lift_function(
     if let Some(why) = crate::synth::aliasing_pair(&sys) {
         return Err(refuse(RefusalReason::AliasingPointers, why));
     }
-    let (result, sys_result) = match ret {
-        CType::Void => ("ForeignVal[Unit]".to_string(), SysValue::Unit),
-        CType::Scalar(s) => (format!("ForeignVal[{}]", s.name()), SysValue::Scalar(s)),
-        CType::Pointer {
-            pointee,
-            nullability,
-            ..
-        } => match *pointee {
-            CType::Scalar(e) => {
-                let nonnull = *returns_nonnull || nullability == Nullability::Nonnull;
-                (
-                    format!(
-                        "ForeignVal[{}[{}]]",
-                        if nonnull { "Ptr" } else { "NullablePtr" },
-                        e.name()
-                    ),
-                    SysValue::Address {
-                        pointee: e,
-                        nullable: !nonnull,
-                    },
-                )
-            }
-            _ => {
-                return Err(refuse(
-                    RefusalReason::OpaquePointer,
-                    "returns a non-scalar pointer".into(),
-                ));
-            }
-        },
-        CType::Struct(n) => {
-            return Err(refuse(
-                RefusalReason::Aggregate,
-                format!("returns struct `{n}` by value"),
-            ));
-        }
-        CType::CBool | CType::Enum(_) => {
-            return Err(refuse(
-                RefusalReason::ImplementationDefinedCarrier,
-                "returns a C `_Bool`/enum".into(),
-            ));
-        }
-        CType::Array { .. } => {
-            return Err(refuse(
-                RefusalReason::UnsupportedType,
-                "returns an array".into(),
-            ));
-        }
-        CType::Refused(r, d) => return Err(refuse(r, format!("return type: {d}"))),
-    };
+    let (result, sys_result) = lift_return(&item, ret, *returns_nonnull)?;
     Ok(LiftedFunction {
         name: name.to_owned(),
         params: lifted,
