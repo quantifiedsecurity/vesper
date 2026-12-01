@@ -763,13 +763,25 @@ fn lower_dir_with_modules(
         },
     };
     let front = assemble_native_front(in encoded.as_slice(), true, sink foreign);
+    // The lowerings reset the heap, so they answer their error text by
+    // value; `err`'s cell was made before the front's mark and survives.
     if ast_optimize && generated.len() == 0 {
-        return match optimize_library_front(sink front, inout err) {
-            Option::Some(f) => stage2_lower_library_front(sink f, inout err),
-            Option::None => Option::None,
+        let (optimized, optimize_why) = optimize_library_front(sink front);
+        return match optimized {
+            Option::Some(f) => {
+                let (lowered, why) = stage2_lower_library_front(sink f);
+                err.extend(in why.as_slice());
+                lowered
+            },
+            Option::None => {
+                err.extend(in optimize_why.as_slice());
+                Option::None
+            },
         };
     }
-    lower_assembled_dir(sink front, in generated, in generated_indices, inout err)
+    let (lowered, why) = lower_assembled_dir(sink front, in generated, in generated_indices);
+    err.extend(in why.as_slice());
+    lowered
 }
 
 pub struct LibraryFront {
@@ -846,14 +858,13 @@ pub fn library_declarations_shared(in front: LibraryFront) -> bool {
 }
 
 /// Consume the front end kept by export planning before reading the parked
-/// request inputs. The successful lower may reclaim its assembly arena.
-pub fn stage2_lower_library_front(
-    sink front: LibraryFront,
-    inout err: ChunkSeq[u8]
-) -> Option[Lowered] {
+/// request inputs. The lower reclaims its assembly arena, which frees the
+/// cell of an `inout` argument made at the call, so the error text (empty
+/// when it succeeds) is answered by value.
+pub fn stage2_lower_library_front(sink front: LibraryFront) -> (Option[Lowered], ChunkSeq[u8]) {
     let generated = ChunkSeq::new[GeneratedModule]();
     let indices = ChunkSeq::new[u64]();
-    lower_assembled_dir(sink front, in generated, in indices, inout err)
+    lower_assembled_dir(sink front, in generated, in indices)
 }
 
 /// The front of a library built with the AST optimizer on (`vesper build
@@ -863,10 +874,7 @@ pub fn stage2_lower_library_front(
 /// (its checked world gives the types), and the answer is the same
 /// package assembled again with each module's AST optimized
 /// (`optimize_checked`), its shared declarations collected afresh.
-pub fn optimize_library_front(
-    sink front: LibraryFront,
-    inout err: ChunkSeq[u8]
-) -> Option[LibraryFront] {
+pub fn optimize_library_front(sink front: LibraryFront) -> (Option[LibraryFront], ChunkSeq[u8]) {
     let shared = has_declarations(in front);
     let retain = front.scratch != 0;
     // The first lowering resets the heap to the front's mark, which frees
@@ -888,9 +896,10 @@ pub fn optimize_library_front(
         scratch: mark,
         encoded: ChunkSeq::new[u8]()
     };
-    let mut first = match stage2_lower_library_front(sink unmarked, inout err) {
+    let (first_lowered, first_why) = stage2_lower_library_front(sink unmarked);
+    let mut first = match first_lowered {
         Option::Some(l) => l,
-        Option::None => return Option::None,
+        Option::None => return (Option::None, first_why),
     };
     // The same assembly as `assemble_native_front`, each module optimized
     // as it is read.
@@ -917,8 +926,9 @@ pub fn optimize_library_front(
                 ) {
                     Option::Some(r) => r,
                     Option::None => {
-                        err.extend(in AST_OPTIMIZER_TYPES.as_bytes());
-                        return Option::None;
+                        let mut why = ChunkSeq::new[u8]();
+                        why.extend(in AST_OPTIMIZER_TYPES.as_bytes());
+                        return (Option::None, why);
                     },
                 };
                 let OptimizerTypes { ast: typed_ast, codes: codes, inferred: inferred } = rows;
@@ -934,14 +944,15 @@ pub fn optimize_library_front(
     } else {
         Option::None
     };
-    Option::Some(LibraryFront {
+    let front = LibraryFront {
         assembly: a,
         modules: mods,
         declarations: declarations,
         foreign: foreign,
         scratch: scratch,
         encoded: encoded
-    })
+    };
+    (Option::Some(front), ChunkSeq::new[u8]())
 }
 
 fn has_declarations(in front: LibraryFront) -> bool {
@@ -954,9 +965,13 @@ fn has_declarations(in front: LibraryFront) -> bool {
 fn lower_assembled_dir(
     sink front: LibraryFront,
     in generated: ChunkSeq[GeneratedModule],
-    in generated_indices: ChunkSeq[u64],
-    inout err: ChunkSeq[u8]
-) -> Option[Lowered] {
+    in generated_indices: ChunkSeq[u64]
+) -> (Option[Lowered], ChunkSeq[u8]) {
+    // The error text is answered by value: `move_lowered_front` resets the
+    // heap to the front's mark, which frees the cell of an `inout` argument
+    // a caller made above it. Errors before the reset go to `err`; those
+    // after it to a fresh `err` made once the heap is reset.
+    let mut err = ChunkSeq::new[u8]();
     let LibraryFront {
         assembly: a0,
         modules: mods,
@@ -970,7 +985,7 @@ fn lower_assembled_dir(
     let mut foreign = foreign;
     if assembly_parse_errors(in a) != 0 {
         append_parse_diagnostics(in a, inout err);
-        return Option::None;
+        return (Option::None, err);
     }
     let mut policy_problem: Option[PolicyFailure] = Option::None;
     let mut sugar = match policy_inputs(in a, in mods, inout policy_problem) {
@@ -980,7 +995,7 @@ fn lower_assembled_dir(
                 Option::Some(problem) => write_policy_diagnostic(problem, inout err),
                 Option::None => err.extend(in INVALID_SUGAR_POLICY.as_bytes()),
             }
-            return Option::None;
+            return (Option::None, err);
         },
     };
     let prepared = match declarations {
@@ -990,17 +1005,17 @@ fn lower_assembled_dir(
     };
     let (ir_ast0, names_seed, types_seed, world0, dyn_out) = match prepared {
         Option::Some(front) => front,
-        Option::None => return Option::None,
+        Option::None => return (Option::None, err),
     };
     if contains_byte_strings(in ir_ast0)
         && !byte_views_valid(in ir_ast0, in names_seed, in types_seed)
     {
         err.extend(in BYTE_STRING_VIEW_CHECK.as_bytes());
-        return Option::None;
+        return (Option::None, err);
     }
     if contains_pattern_rests(in ir_ast0, in names_seed) {
         err.extend(in PATTERN_REST_CHECK.as_bytes());
-        return Option::None;
+        return (Option::None, err);
     }
     let mut names0 = names_seed;
     let mut ir_ast = ir_ast0;
@@ -1009,7 +1024,7 @@ fn lower_assembled_dir(
     let mut types0 = types_seed;
     if !resolve_rows(inout sugar, inout a, inout names0, inout types0) {
         err.extend(in INVALID_SUGAR_POLICY.as_bytes());
-        return Option::None;
+        return (Option::None, err);
     }
     if !install_codegen_policies(
         in generated,
@@ -1021,12 +1036,12 @@ fn lower_assembled_dir(
         inout sugar,
         inout err
     ) {
-        return Option::None;
+        return (Option::None, err);
     }
     let meta = assembly_metadata(sink a);
     if meta.diagnostics.len() > 0 {
         err.extend(in meta.diagnostics.as_slice());
-        return Option::None;
+        return (Option::None, err);
     }
     let (ir_ast, names0, types0, world0, sugar, dyn_out) = move_lowered_front(
         sink ir_ast,
@@ -1038,6 +1053,7 @@ fn lower_assembled_dir(
         front_perm,
         m_front
     );
+    let mut err = ChunkSeq::new[u8]();
     let (names, types, world, call_rows, call_pairs, bad_sugar) = typecheck_ast(
         in ir_ast,
         sink names0,
@@ -1047,12 +1063,12 @@ fn lower_assembled_dir(
         inout err
     );
     if err.len() != 0 {
-        return Option::None;
+        return (Option::None, err);
     }
     match bad_sugar {
         Option::Some(problem) => {
             write_policy_diagnostic(problem, inout err);
-            return Option::None;
+            return (Option::None, err);
         },
         Option::None => {},
     }
@@ -1087,7 +1103,7 @@ fn lower_assembled_dir(
     let linear_fault = check_region_linear(in ir_ast, inout c);
     if linear_fault.code != LinearCode::None {
         write_linear_fault(in c.names, linear_fault, inout err);
-        return Option::None;
+        return (Option::None, err);
     }
     let top_fns = ir_ast.fns.len();
     let mut low = l_new(sink c, sink ir_ast);
@@ -1095,17 +1111,18 @@ fn lower_assembled_dir(
     low.expand_effect_tries = true;
     check_region_rewinds(inout low, inout err);
     if err.len() != 0 {
-        return Option::None;
+        return (Option::None, err);
     }
     lower_all(inout low);
     rows_of_nested(inout low, top_fns);
-    Option::Some(Lowered {
+    let lowered = Lowered {
         low: low,
         call_rows: call_rows,
         call_pairs: call_pairs,
         foreign: foreign,
         dyn_out: dyn_out
-    })
+    };
+    (Option::Some(lowered), ChunkSeq::new[u8]())
 }
 
 // Stage 2's function rows hold a row id, which the calls input writes as
