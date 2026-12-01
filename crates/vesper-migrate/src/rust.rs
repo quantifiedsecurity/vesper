@@ -1975,29 +1975,97 @@ fn analyze(krate: Crate, limits: Limits) -> Result<Migration, MigrateError> {
         let mut fields = vec![];
         let mut wire_fields = vec![];
         let reprs = repr(&s.attrs);
-        let mut wire_err: Option<Refusal> = if reprs.iter().all(|r| r == "C") && !reprs.is_empty() {
-            None
+        #[cfg(feature = "vesper-port")]
+        let repr_class = {
+            let mut buf = Vec::new();
+            let mut starts = Vec::with_capacity(reprs.len());
+            let mut lens = Vec::with_capacity(reprs.len());
+            for r in &reprs {
+                starts.push(buf.len() as u64);
+                lens.push(r.len() as u64);
+                buf.extend_from_slice(r.as_bytes());
+            }
+            crate::binding::migrate_rust_classify_repr(&buf, &starts, &lens)
+        };
+        #[cfg(not(feature = "vesper-port"))]
+        let repr_class = if reprs.iter().all(|r| r == "C") && !reprs.is_empty() {
+            0u8
         } else if reprs.iter().any(|r| r == "C") {
-            Some(Refusal::new(
+            1u8
+        } else {
+            2u8
+        };
+        let mut wire_err: Option<Refusal> = match repr_class {
+            0 => None,
+            1 => Some(Refusal::new(
                 &item,
                 RefusalReason::WireLayout,
                 format!(
                     "#[repr({})] modifiers change size or alignment, which the wire declaration does not model",
                     reprs.join(", ")
                 ),
-            ))
-        } else {
-            Some(Refusal::new(
+            )),
+            _ => Some(Refusal::new(
                 &item,
                 RefusalReason::WireLayout,
                 "no #[repr(C)]: Rust struct layout is unspecified",
-            ))
+            )),
         };
         for f in s.fields.iter() {
             let fname = f.ident.as_ref().map(|i| i.to_string()).unwrap_or_default();
             let ty = a
                 .rty(&f.ty, Some(name), 0)
                 .expect("refused structs were filtered");
+            #[cfg(feature = "vesper-port")]
+            let wire = {
+                let (kind, is_byte_elem, has_len, len_fits_usize) = match &ty {
+                    RTy::Scalar(_) => (0u8, false, false, false),
+                    RTy::Bool => (1, false, false, false),
+                    RTy::Named(n) if a.structs.contains_key(n) => (2, false, false, false),
+                    RTy::Array(e, n) => (
+                        3,
+                        matches!(**e, RTy::Scalar(Scalar::U8 | Scalar::I8)),
+                        true,
+                        usize::try_from(*n).is_ok(),
+                    ),
+                    _ => (6, false, false, false),
+                };
+                match crate::binding::migrate_c_classify_wire_type(
+                    kind,
+                    is_byte_elem,
+                    has_len,
+                    len_fits_usize,
+                ) {
+                    0 => {
+                        let RTy::Scalar(sc) = &ty else {
+                            unreachable!("class 0 requires RTy::Scalar");
+                        };
+                        let bits = u16::from(sc.bits());
+                        Some(WireType::Integer(if sc.signed() {
+                            Integer::signed(bits, Endian::Native)
+                        } else {
+                            Integer::unsigned(bits, Endian::Native)
+                        }))
+                    }
+                    1 => Some(WireType::Bool),
+                    2 => {
+                        let RTy::Named(n) = &ty else {
+                            unreachable!("class 2 requires RTy::Named");
+                        };
+                        Some(WireType::Struct(n.clone()))
+                    }
+                    3 => {
+                        let RTy::Array(_, n) = &ty else {
+                            unreachable!("class 3 requires RTy::Array");
+                        };
+                        Some(WireType::ByteArray(
+                            usize::try_from(*n).expect("len_fits_usize checked"),
+                        ))
+                    }
+                    _ => None,
+                }
+            };
+            #[cfg(not(feature = "vesper-port"))]
             let wire = match &ty {
                 RTy::Scalar(sc) => {
                     let bits = u16::from(sc.bits());
