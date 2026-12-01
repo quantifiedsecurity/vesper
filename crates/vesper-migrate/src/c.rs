@@ -1212,10 +1212,22 @@ impl Ctx {
         base: CType,
         base_const: bool,
     ) -> (Option<String>, CType) {
-        let name = match &d.kind.node {
-            DeclaratorKind::Identifier(i) => Some(i.node.name.clone()),
-            DeclaratorKind::Abstract => None,
-            DeclaratorKind::Declarator(inner) => {
+        let is_ident = matches!(&d.kind.node, DeclaratorKind::Identifier(_));
+        let is_abstract = matches!(&d.kind.node, DeclaratorKind::Abstract);
+        #[cfg(feature = "vesper-port")]
+        let decl_kind = crate::binding::migrate_c_declarator_kind(is_ident, is_abstract);
+        #[cfg(not(feature = "vesper-port"))]
+        let decl_kind = if is_ident {
+            0u8
+        } else if is_abstract {
+            1
+        } else {
+            2
+        };
+        let name = match (decl_kind, &d.kind.node) {
+            (0, DeclaratorKind::Identifier(i)) => Some(i.node.name.clone()),
+            (1, _) => None,
+            (_, DeclaratorKind::Declarator(inner)) => {
                 let is_fn = d
                     .derived
                     .iter()
@@ -1241,6 +1253,7 @@ impl Ctx {
                 };
                 return (n, CType::Refused(why.0, why.1.into()));
             }
+            _ => unreachable!("decl_kind matches DeclaratorKind"),
         };
         let mut ty = base;
         let mut cur_const = base_const;
