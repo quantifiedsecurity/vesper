@@ -26,7 +26,7 @@ rows (`proof_lens::outcome_rows`) go to `out_path`.
 Modules:
 
 - `lib.ves`: the job, files, children, cache, stages and the entry.
-- `json.ves`: serde_json's `from_slice` into a value, with its error
+- `json.ves` (now in `@vesper/json-doc`): serde_json's `from_slice` into a value, with its error
   messages and positions, and its string writer.
 - `text.ves`: lossy UTF-8, `str::trim`, `first_error`, `io::Error` and
   `ExitStatus` displays.
