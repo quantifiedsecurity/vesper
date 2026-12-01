@@ -89,8 +89,36 @@ pub struct PageHeader {
     pub flags: u16,
     pub right_sibling_page: u32,
 }
+const HDR_OUT_LSN: usize = 0;
+const HDR_OUT_PAGE_ID: usize = 1;
+const HDR_OUT_CHECKSUM: usize = 2;
+const HDR_OUT_SLOT_COUNT: usize = 3;
+const HDR_OUT_FREE_SPACE: usize = 4;
+const HDR_OUT_KIND: usize = 5;
+const HDR_OUT_LEVEL: usize = 6;
+const HDR_OUT_FLAGS: usize = 7;
+const HDR_OUT_RIGHT_SIBLING: usize = 8;
+const HDR_OUT_WORDS: usize = 9;
+
 impl PageHeader {
     fn decode(bytes: &[u8]) -> Self {
+        let mut out = [0u64; HDR_OUT_WORDS];
+        binding::page_decode_header(bytes, &mut out);
+        Self {
+            page_lsn: out[HDR_OUT_LSN],
+            page_id: out[HDR_OUT_PAGE_ID],
+            checksum_crc32c: out[HDR_OUT_CHECKSUM] as u32,
+            slot_count: out[HDR_OUT_SLOT_COUNT] as u16,
+            free_space_offset: out[HDR_OUT_FREE_SPACE] as u16,
+            page_kind_tag: out[HDR_OUT_KIND] as u8,
+            level: out[HDR_OUT_LEVEL] as u8,
+            flags: out[HDR_OUT_FLAGS] as u16,
+            right_sibling_page: out[HDR_OUT_RIGHT_SIBLING] as u32,
+        }
+    }
+
+    #[cfg(test)]
+    fn decode_reference(bytes: &[u8]) -> Self {
         Self {
             page_lsn: u64::from_le_bytes(
                 bytes[HDR_LSN..HDR_PAGE_ID].try_into().expect("fixed field"),
@@ -113,6 +141,7 @@ impl PageHeader {
 fn read_u16(bytes: &[u8], offset: usize) -> u16 {
     u16::from_le_bytes([bytes[offset], bytes[offset + 1]])
 }
+#[cfg(test)]
 fn read_u32(bytes: &[u8], offset: usize) -> u32 {
     u32::from_le_bytes([
         bytes[offset],
@@ -641,6 +670,55 @@ mod tests {
         ratios.sort_by(|a, b| a.partial_cmp(b).unwrap());
         println!(
             "page::SlottedPage::new port/rust median {:.3}x [{:.3}, {:.3}]",
+            ratios[EPOCHS / 2],
+            ratios[0],
+            ratios[EPOCHS - 1]
+        );
+    }
+
+    #[test]
+    fn vesper_page_header_decode_matches_reference() {
+        let mut p = SlottedPage::new(42, 99);
+        p.set_lsn(123456789);
+        p.insert(b"hello").unwrap();
+        assert_eq!(
+            PageHeader::decode(p.as_bytes()),
+            PageHeader::decode_reference(p.as_bytes())
+        );
+        let raw = [0xABu8; PAGE_SIZE];
+        assert_eq!(PageHeader::decode(&raw), PageHeader::decode_reference(&raw));
+    }
+
+    #[test]
+    #[ignore = "ABBA benchmark"]
+    fn abba_page_header_decode() {
+        const ITERS: usize = 50_000;
+        const EPOCHS: usize = 11;
+        let mut p = SlottedPage::new(42, 99);
+        p.set_lsn(123456789);
+        let time = |f: &dyn Fn()| {
+            let t = std::time::Instant::now();
+            for _ in 0..ITERS {
+                f();
+            }
+            t.elapsed().as_secs_f64()
+        };
+        let port = || {
+            let _ = std::hint::black_box(PageHeader::decode(std::hint::black_box(p.as_bytes())));
+        };
+        let rust = || {
+            let _ = std::hint::black_box(PageHeader::decode_reference(std::hint::black_box(
+                p.as_bytes(),
+            )));
+        };
+        let mut ratios = Vec::new();
+        for _ in 0..EPOCHS {
+            let (a1, b1, b2, a2) = (time(&port), time(&rust), time(&rust), time(&port));
+            ratios.push((a1 + a2) / (b1 + b2));
+        }
+        ratios.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        println!(
+            "page::PageHeader::decode port/rust median {:.3}x [{:.3}, {:.3}]",
             ratios[EPOCHS / 2],
             ratios[0],
             ratios[EPOCHS - 1]

@@ -799,6 +799,7 @@ unsafe extern "C" {
     fn vesper_quarry_optimize(result: *mut u64, plan: *mut u64) -> i64;
     fn vesper_quarry_page_crc32c(b: *mut u64, table: *mut u64) -> i64;
     fn vesper_quarry_page_crc32c_bytes(b: *mut u64, table: *mut u64) -> i64;
+    fn vesper_quarry_page_decode_header(b: *mut u64, out: *mut u64) -> i64;
     fn vesper_quarry_page_diff_ranges(before: *mut u64, after: *mut u64) -> i64;
     fn vesper_quarry_page_free_bytes(b: *mut u64) -> i64;
     fn vesper_quarry_page_insert(b: *mut u64, record: *mut u64) -> i64;
@@ -1200,6 +1201,15 @@ pub fn page_crc32c_bytes(b: &[u8], table: &[u32]) -> u64 {
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_slice(b, |view_b| vesper_port_abi::with_slice(table, |view_table| unsafe { vesper_quarry_page_crc32c_bytes(view_b, view_table) }));
     raw as u64
+}
+
+/// Calls `page_decode_header` of the Vesper library `quarry` (`vesper_quarry_page_decode_header`).
+pub fn page_decode_header(b: &[u8], out: &mut [u64]) -> () {
+    // SAFETY: `vesper_quarry_page_decode_header` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(b, |view_b| vesper_port_abi::with_slice_mut(out, |view_out| unsafe { vesper_quarry_page_decode_header(view_b, view_out) }));
+    { let _ = raw; }
 }
 
 /// Calls `page_diff_ranges` of the Vesper library `quarry` (`vesper_quarry_page_diff_ranges`).
