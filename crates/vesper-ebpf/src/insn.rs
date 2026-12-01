@@ -102,14 +102,20 @@ pub mod atomic {
 
 /// Width of a register field (`dst` is the low nibble of byte 1, `src` the
 /// high one).
+#[cfg(test)]
 const REG_NIBBLE: u8 = 0x0f;
 /// Shift of the `src` register nibble within byte 1.
+#[cfg(test)]
 const SRC_REG_SHIFT: u32 = 4;
 
 /// Byte offsets of the fields of a wire slot (`struct bpf_insn`).
+#[cfg(test)]
 const CODE_AT: usize = 0;
+#[cfg(test)]
 const REGS_AT: usize = 1;
+#[cfg(test)]
 const OFF_AT: usize = 2;
+#[cfg(test)]
 const IMM_AT: usize = OFF_AT + size_of::<i16>();
 
 /// `BPF_LD | BPF_IMM | BPF_DW`, the first slot of a 64-bit immediate load.
@@ -161,6 +167,13 @@ impl RawInsn {
     /// Little-endian wire bytes (the only byte order this crate targets).
     pub fn to_bytes(self) -> [u8; Self::SIZE] {
         let mut b = [0u8; Self::SIZE];
+        crate::port_binding::insn_raw_to_bytes(self, &mut b);
+        b
+    }
+
+    #[cfg(test)]
+    pub fn to_bytes_reference(self) -> [u8; Self::SIZE] {
+        let mut b = [0u8; Self::SIZE];
         b[CODE_AT] = self.code;
         b[REGS_AT] = (self.dst & REG_NIBBLE) | ((self.src & REG_NIBBLE) << SRC_REG_SHIFT);
         b[OFF_AT..IMM_AT].copy_from_slice(&self.off.to_le_bytes());
@@ -169,6 +182,11 @@ impl RawInsn {
     }
 
     pub fn from_bytes(b: [u8; Self::SIZE]) -> Self {
+        crate::port_binding::insn_raw_from_bytes(&b)
+    }
+
+    #[cfg(test)]
+    pub fn from_bytes_reference(b: [u8; Self::SIZE]) -> Self {
         Self {
             code: b[CODE_AT],
             dst: b[REGS_AT] & REG_NIBBLE,
@@ -179,6 +197,11 @@ impl RawInsn {
     }
 
     pub fn class(self) -> u8 {
+        crate::port_binding::insn_raw_class(self)
+    }
+
+    #[cfg(test)]
+    pub fn class_reference(self) -> u8 {
         self.code & class::MASK
     }
 }
@@ -569,4 +592,90 @@ pub fn disassemble(slots: &[RawInsn]) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod raw_insn_differential {
+    use super::*;
+
+    #[test]
+    fn vesper_raw_insn_bytes_and_class_match_reference() {
+        for r in [
+            RawInsn::new(0x07, 1, 0, 0, 42),
+            RawInsn::new(0x79, 3, 10, -16, 0),
+            RawInsn::new(0x18, 2, 1, 0, -1),
+            RawInsn::new(0x95, 0, 0, 0, 0),
+        ] {
+            let b = r.to_bytes();
+            assert_eq!(b, r.to_bytes_reference());
+            assert_eq!(RawInsn::from_bytes(b), RawInsn::from_bytes_reference(b));
+            assert_eq!(r.class(), r.class_reference());
+        }
+    }
+
+    #[test]
+    #[ignore = "ABBA benchmark"]
+    fn abba_raw_insn_to_bytes() {
+        const ITERS: usize = 50_000;
+        const EPOCHS: usize = 11;
+        let r = RawInsn::new(0x79, 3, 10, -16, 12345);
+        let time = |f: &dyn Fn()| {
+            let t = std::time::Instant::now();
+            for _ in 0..ITERS {
+                f();
+            }
+            t.elapsed().as_secs_f64()
+        };
+        let port = || {
+            let _ = std::hint::black_box(std::hint::black_box(r).to_bytes());
+        };
+        let rust = || {
+            let _ = std::hint::black_box(std::hint::black_box(r).to_bytes_reference());
+        };
+        let mut ratios = Vec::new();
+        for _ in 0..EPOCHS {
+            let (a1, b1, b2, a2) = (time(&port), time(&rust), time(&rust), time(&port));
+            ratios.push((a1 + a2) / (b1 + b2));
+        }
+        ratios.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        println!(
+            "insn::RawInsn::to_bytes port/rust median {:.3}x [{:.3}, {:.3}]",
+            ratios[EPOCHS / 2],
+            ratios[0],
+            ratios[EPOCHS - 1]
+        );
+    }
+
+    #[test]
+    #[ignore = "ABBA benchmark"]
+    fn abba_raw_insn_from_bytes() {
+        const ITERS: usize = 50_000;
+        const EPOCHS: usize = 11;
+        let b = RawInsn::new(0x79, 3, 10, -16, 12345).to_bytes();
+        let time = |f: &dyn Fn()| {
+            let t = std::time::Instant::now();
+            for _ in 0..ITERS {
+                f();
+            }
+            t.elapsed().as_secs_f64()
+        };
+        let port = || {
+            let _ = std::hint::black_box(RawInsn::from_bytes(std::hint::black_box(b)));
+        };
+        let rust = || {
+            let _ = std::hint::black_box(RawInsn::from_bytes_reference(std::hint::black_box(b)));
+        };
+        let mut ratios = Vec::new();
+        for _ in 0..EPOCHS {
+            let (a1, b1, b2, a2) = (time(&port), time(&rust), time(&rust), time(&port));
+            ratios.push((a1 + a2) / (b1 + b2));
+        }
+        ratios.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        println!(
+            "insn::RawInsn::from_bytes port/rust median {:.3}x [{:.3}, {:.3}]",
+            ratios[EPOCHS / 2],
+            ratios[0],
+            ratios[EPOCHS - 1]
+        );
+    }
 }

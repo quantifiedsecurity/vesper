@@ -1140,6 +1140,7 @@ const _: () = assert!(<crate::port::vesper__ebpf__wire__SynDropAlertWire as Abi>
 const _: () = assert!(<crate::port::vesper__ebpf__wire__WireError as Abi>::WORDS == 3);
 const _: () = assert!(<u32 as Abi>::WORDS == 1);
 const _: () = assert!(<u64 as Abi>::WORDS == 1);
+const _: () = assert!(<u8 as Abi>::WORDS == 1);
 
 unsafe extern "C" {
     fn vesper_ebpf_seq_new(capacity: i64, stride: i64) -> i64;
@@ -1194,6 +1195,9 @@ unsafe extern "C" {
     fn vesper_ebpf_insn_decode(result: *mut u64, pc: i64, len: i64, lo: *mut u64, hi: *mut u64, fail: *mut u64) -> i64;
     fn vesper_ebpf_insn_decode_all(slots: *mut u64, fail: *mut u64) -> i64;
     fn vesper_ebpf_insn_encode(result: *mut u64, i: *mut u64) -> i64;
+    fn vesper_ebpf_insn_raw_class(r: *mut u64) -> i64;
+    fn vesper_ebpf_insn_raw_from_bytes(result: *mut u64, b: *mut u64) -> i64;
+    fn vesper_ebpf_insn_raw_to_bytes(r: *mut u64, b: *mut u64) -> i64;
     fn vesper_ebpf_insn_slots_from_bytes(bytes: *mut u64, fail: *mut u64) -> i64;
     fn vesper_ebpf_insn_slots_to_bytes(slots: *mut u64) -> i64;
     fn vesper_ebpf_interp_alu_concrete(op: *mut u64, wide: i64, a: i64, b: i64) -> i64;
@@ -1700,6 +1704,38 @@ pub fn insn_encode(i: crate::port::vesper__ebpf__insn__Insn) -> crate::port::ves
     // every handle passed is owned or borrowed as its mode requires.
     let raw = unsafe { vesper_ebpf_insn_encode(result.as_mut_ptr(), arg_i.as_mut_ptr()) };
     <crate::port::vesper__ebpf__insn__Encoded as Abi>::get(&result[0..])
+}
+
+/// Calls `insn_raw_class` of the Vesper library `ebpf` (`vesper_ebpf_insn_raw_class`).
+pub fn insn_raw_class(r: crate::port::vesper__ebpf__insn__RawInsn) -> u8 {
+    let mut arg_r = [0u64; <crate::port::vesper__ebpf__insn__RawInsn as Abi>::WORDS];
+    Abi::put(&r, &mut arg_r);
+    // SAFETY: `vesper_ebpf_insn_raw_class` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_ebpf_insn_raw_class(arg_r.as_mut_ptr()) };
+    raw as u8
+}
+
+/// Calls `insn_raw_from_bytes` of the Vesper library `ebpf` (`vesper_ebpf_insn_raw_from_bytes`).
+pub fn insn_raw_from_bytes(b: &[u8]) -> crate::port::vesper__ebpf__insn__RawInsn {
+    let mut result = [0u64; 5];
+    // SAFETY: `vesper_ebpf_insn_raw_from_bytes` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(b, |view_b| unsafe { vesper_ebpf_insn_raw_from_bytes(result.as_mut_ptr(), view_b) });
+    <crate::port::vesper__ebpf__insn__RawInsn as Abi>::get(&result[0..])
+}
+
+/// Calls `insn_raw_to_bytes` of the Vesper library `ebpf` (`vesper_ebpf_insn_raw_to_bytes`).
+pub fn insn_raw_to_bytes(r: crate::port::vesper__ebpf__insn__RawInsn, b: &mut [u8]) -> () {
+    let mut arg_r = [0u64; <crate::port::vesper__ebpf__insn__RawInsn as Abi>::WORDS];
+    Abi::put(&r, &mut arg_r);
+    // SAFETY: `vesper_ebpf_insn_raw_to_bytes` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice_mut(b, |view_b| unsafe { vesper_ebpf_insn_raw_to_bytes(arg_r.as_mut_ptr(), view_b) });
+    { let _ = raw; }
 }
 
 /// Calls `insn_slots_from_bytes` of the Vesper library `ebpf` (`vesper_ebpf_insn_slots_from_bytes`).

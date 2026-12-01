@@ -907,22 +907,31 @@ pub fn encode(i: Insn) -> Encoded {
     }
 }
 
+fn encode_raw_word(r: RawInsn) -> u64 {
+    let regs = widen_u64((r.dst & REG_NIBBLE) | wrapping_shl_u8(r.src & REG_NIBBLE, NIBBLE_SHIFT));
+    let off = widen_u64(wrapping_u16(r.off));
+    let imm = widen_u64(wrapping_u32(r.imm));
+    widen_u64(r.code)
+        | wrapping_shl_u64(regs, BYTE_BITS_U32)
+        | wrapping_shl_u64(off, HALF_WORD_SHIFT)
+        | wrapping_shl_u64(imm, WORD_HALF_SHIFT)
+}
+
+fn decode_raw_word(w: u64) -> RawInsn {
+    let code = wrapping_u8(w);
+    let b1 = wrapping_u8(wrapping_shr_u64(w, BYTE_BITS_U32));
+    let off = wrapping_i16(wrapping_u16(wrapping_shr_u64(w, HALF_WORD_SHIFT)));
+    let imm = wrapping_i32(wrapping_u32(wrapping_shr_u64(w, WORD_HALF_SHIFT)));
+    raw(code, b1 & REG_NIBBLE, wrapping_shr_u8(b1, NIBBLE_SHIFT), off, imm)
+}
+
 // Little-endian wire bytes of every slot (insn::slots_to_bytes).
 pub fn slots_to_bytes(in slots: Slice[RawInsn]) -> ChunkSeq[u8] {
     let total = wrapping_shl_u64(slots.len(), INSN_BYTES_SHIFT);
     let mut r#out: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](total);
     r#out.resize(total, 0);
     for i in 0..slots.len() {
-        let r = slot_at(in slots, narrow_usize(i));
-        let regs = widen_u64(
-            (r.dst & REG_NIBBLE) | wrapping_shl_u8(r.src & REG_NIBBLE, NIBBLE_SHIFT)
-        );
-        let off = widen_u64(wrapping_u16(r.off));
-        let imm = widen_u64(wrapping_u32(r.imm));
-        let word = widen_u64(r.code)
-            | wrapping_shl_u64(regs, BYTE_BITS_U32)
-            | wrapping_shl_u64(off, HALF_WORD_SHIFT)
-            | wrapping_shl_u64(imm, WORD_HALF_SHIFT);
+        let word = encode_raw_word(slot_at(in slots, narrow_usize(i)));
         let _ok = r#out.try_write_u64_le(wrapping_shl_u64(i, INSN_BYTES_SHIFT), word);
     }
     r#out
@@ -948,12 +957,24 @@ pub fn slots_from_bytes(in bytes: Slice[u8]) -> ChunkSeq[RawInsn] eff [Fail[Deco
             Option::Some(v) => v,
             Option::None => 0,
         };
-        let code = wrapping_u8(w);
-        let b1 = wrapping_u8(wrapping_shr_u64(w, BYTE_BITS_U32));
-        let off = wrapping_i16(wrapping_u16(wrapping_shr_u64(w, HALF_WORD_SHIFT)));
-        let imm = wrapping_i32(wrapping_u32(wrapping_shr_u64(w, WORD_HALF_SHIFT)));
-        r#out.push(raw(code, b1 & REG_NIBBLE, wrapping_shr_u8(b1, NIBBLE_SHIFT), off, imm));
+        r#out.push(decode_raw_word(w));
         at = wrapping_add(at, INSN_BYTES);
     }
     r#out
+}
+
+pub fn raw_to_bytes(r: RawInsn, inout b: Slice[u8]) {
+    let _ok = b.try_write_u64_le(0, encode_raw_word(r));
+}
+
+pub fn raw_from_bytes(in b: Slice[u8]) -> RawInsn {
+    let w = match b.try_read_u64_le(0) {
+        Option::Some(v) => v,
+        Option::None => 0,
+    };
+    decode_raw_word(w)
+}
+
+pub fn raw_class(r: RawInsn) -> u8 {
+    r.code & BpfClass::Mask
 }
