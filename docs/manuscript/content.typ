@@ -664,10 +664,10 @@ ShebangLine  ::= '#!' (![\r\n] ANY)* ('\r'? '\n' | EOF) ;
 
 Stage 1 records the BOM and shebang as lossless `TokenKind::Bom` and `TokenKind::Shebang` trivia. Chroma classifies the shebang as `CommentTrivia`, and `vesper fmt` preserves the header bytes. The script loader reads the TOML fence before processing `use` declarations or items. It reports `E0115` for duplicate or malformed fences and misplaced inner doc comments. POSIX kernel launch requires `#!` at byte zero and an LF-terminated interpreter line. The Vesper reader also accepts a BOM and CRLF when invoked explicitly.
 
-=== 2.3 Proposed Surface Revision
+=== 2.3 Surface Revisions and Proposals
 <ch-2-surface-revision>
 
-The following additions and migrations are design proposals. They describe how the revised syntax would elaborate into existing operations and where it needs new checking or lowering rules. Sections 2.1 and 2.2 describe the earlier surface.
+This section describes the revised syntax, the available migration commands and proposals that still need checking or lowering rules.
 
 ==== Parameter modes, projections and effects
 
@@ -677,19 +677,19 @@ A call can spell out a projected borrow as `advance(budget.{inout work, cap}, bu
 
 The host command `vesper migrate --call-modes FILE` uses checked argument types and resolved signatures to insert the explicit markers into an existing source file. It checks the edited source before printing it or updating the file with `--write`.
 
-The host command `vesper migrate --usage-modes FILE` converts legacy `T: mod copy`, `fn @linear()` and `field: T @@affine` spellings to leading usage qualifiers. It preserves comments and opaque sugar text and reparses the result before printing it or updating the file with `--write`.
+The host command `vesper migrate --usage-modes FILE` converts legacy `T: mod copy`, `type Out: mod copy;`, `fn @linear()` and `field: T @@affine` spellings to leading usage qualifiers. It preserves comments and opaque sugar text and reparses the result before printing it or updating the file with `--write`.
 
-Extend leading qualifiers and joined bounds to the portability, contention and release-order axes. A mechanical migration preserves each axis and diagnoses duplicate or inconsistent bounds.
+The proposal for the remaining axes extends leading qualifiers and joined bounds to portability, contention and release order. A mechanical migration would preserve each axis and diagnose duplicate or inconsistent bounds.
 
 ==== Control flow, patterns and updates
 
-Extend the integer interval syntax with an exclusive upper bound written `..`.
+An exclusive upper bound written `..` is proposed for integer interval patterns.
 
 The checked `field_shorthand` lint (L0104) changes `{ field: field }` to `{ field }` for a local of the same name. The fix preserves intervening comments by leaving those expressions intact.
 
 ==== Names, generics, macros and FFI
 
-Represent every constant declaration directly in a scoped item table. The current compilers fold supported integer initializer dependencies and use the resulting values in patterns, symbolic array lengths and ordinary reads. The proposed representation extends that table to other initializer forms and removes the internal functions from name resolution.
+Constant names resolve in their declaring module or through imports and re-exports. The Vesper module AST tracks each declaration's source name, type, initializer and visibility. The compilers fold supported initializer dependencies and use those values in patterns, symbolic array lengths and ordinary reads. Extending the declaration representation through checking and lowering would remove the internal callable adapters.
 
 Use call sugar for hygienic expression expansion. Legacy `macro` and `quote` declarations in compiler input require conversion with `vesper forge migrate`.
 

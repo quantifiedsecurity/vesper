@@ -28,12 +28,12 @@ use @vesper/check-data::types::{TyPass};
 use self::{
     Ast, ast_clone_in_heap, ast_with_name_capacity, none, ListRef, Lit, ExprNode, PatNode, TypeNode,
     StmtNode, ArgNode, ClauseNode, ParamNode, EffectsNode, EffectNode, GenericNode, FieldNode,
-    VariantNode, TypeAliasNode, AdtNode, FnNode, EffectDeclNode, ImplNode, TraitNode, AssocDeclNode,
-    TraitRefNode, WhereNode, AssocBindNode, ConfNode, ItemNode, ModelUseNode, BoundNode, UseNode,
-    UseNameNode, list_len, list_at, expr_at, pat_at, type_at, lit_at, type_name, LIT_BYTE_STRING,
-    LIT_INT, LIT_BOOL, LIT_UNRESOLVED, TYPE_NAMED, TYPE_TUPLE, TYPE_FUNCTION, TYPE_ROW,
-    TYPE_INT_LITERAL, FUNCTION_PARAM_WORDS, FUNCTION_PARAM_TYPE, EX_LITERAL, EX_NAME, EX_BLOCK,
-    EX_CALL, EX_BINARY, PAT_CONSTRUCTOR, PAT_RANGE, EX_TUPLE, EX_IF, PROJECTION_TYPE_NAME,
+    ConstantDecl, VariantNode, TypeAliasNode, AdtNode, FnNode, EffectDeclNode, ImplNode, TraitNode,
+    AssocDeclNode, TraitRefNode, WhereNode, AssocBindNode, ConfNode, ItemNode, ModelUseNode,
+    BoundNode, UseNode, UseNameNode, list_len, list_at, expr_at, pat_at, type_at, lit_at, type_name,
+    LIT_BYTE_STRING, LIT_INT, LIT_BOOL, LIT_UNRESOLVED, TYPE_NAMED, TYPE_TUPLE, TYPE_FUNCTION,
+    TYPE_ROW, TYPE_INT_LITERAL, FUNCTION_PARAM_WORDS, FUNCTION_PARAM_TYPE, EX_LITERAL, EX_NAME,
+    EX_BLOCK, EX_CALL, EX_BINARY, PAT_CONSTRUCTOR, PAT_RANGE, EX_TUPLE, EX_IF, PROJECTION_TYPE_NAME,
     DYN_TYPE_NAME, EX_FIELD, EX_UNARY, EXPLICIT_PASS_BASE, PROJECTION_BRANCH_WORDS,
     PROJECTION_BRANCH_PATH
 };
@@ -114,18 +114,6 @@ copy struct ConditionalBinding {
     end: u64
 }
 
-// A declaration in this module's value namespace. The initializer and
-// annotation are source AST indices. The function index keeps the
-// existing checked representation available to the downstream backends.
-pub copy struct ConstantDecl {
-    name: u32,
-    ty: u32,
-    initializer: u32,
-    function: u32,
-    literal: u32,
-    untyped: bool,
-}
-
 // The lowering state.
 pub struct L {
     // The front end's parse: tokens, CST events, `halted`.
@@ -149,7 +137,6 @@ pub struct L {
     stk: ChunkSeq[u32],
     // `pending_bounds`: BoundNode indices.
     pending: ChunkSeq[u32],
-    constants: ChunkSeq[ConstantDecl],
     aliases: ChunkSeq[EffectAlias],
     // Further items of the latest declaration: the member constants of a
     // value enum after its first (`Parser::extra_items`).
@@ -1748,13 +1735,14 @@ fn const_item(inout l: L, start: u64) -> u32 {
         start: n32(start),
         end: n32(end)
     });
-    l.constants.push(ConstantDecl {
+    l.ast.constants.push(ConstantDecl {
         name: name,
         ty: result,
         initializer: value,
         function: f.raw(),
         literal: cl,
-        untyped: false
+        untyped: false,
+        public: l.decl_public,
     });
     f.raw()
 }
@@ -2756,13 +2744,14 @@ fn value_enum(inout l: L, name: u32) -> u32 {
             start: n32(start),
             end: n32(end)
         });
-        l.constants.push(ConstantDecl {
+        l.ast.constants.push(ConstantDecl {
             name: full,
             ty: repr,
             initializer: value,
             function: f.raw(),
             literal: cl,
-            untyped: untyped
+            untyped: untyped,
+            public: l.decl_public,
         });
         let it = item_node(inout l, 2, f.raw());
         if first == none() {
@@ -5511,7 +5500,7 @@ fn constant_references(in l: L, expr: u32, inout refs: ChunkSeq[u32]) {
 }
 
 fn constant_at(in l: L, row: u64) -> ConstantDecl {
-    match l.constants.try_get(row) {
+    match l.ast.constants.try_get(row) {
         Option::Some(declaration) => declaration,
         Option::None =>
             ConstantDecl {
@@ -5521,6 +5510,7 @@ fn constant_at(in l: L, row: u64) -> ConstantDecl {
                 function: none(),
                 literal: none(),
                 untyped: false,
+                public: false,
             },
     }
 }
@@ -5545,7 +5535,7 @@ fn operand(in l: L, declaration: ConstantDecl) -> ConstantOperand {
 // operand by symbol, and a completed row releases only its dependents.
 fn fold_local_constants(inout l: L) {
     let ops = fold_operators(inout l.ast.names);
-    let count = l.constants.len();
+    let count = l.ast.constants.len();
     let mut known = ChunkSeq::new[ConstantOperand]();
     let mut rows = ChunkSeq::new[u32]();
     rows.resize(l.ast.names.len(), none());
@@ -5597,7 +5587,7 @@ fn fold_local_constants(inout l: L) {
         );
         if literal != none() {
             declaration.literal = literal;
-            l.constants.try_set(row, declaration);
+            l.ast.constants.try_set(row, declaration);
             let value = operand(in l, declaration);
             set_operand(inout known, declaration.name, value);
         }
@@ -5657,7 +5647,7 @@ pub fn fold_constant_body(inout ast: Ast, body: u32, literal: u32) {
 // `lower_const_uses`: every use `NAME` of a constant this module declares
 // becomes a call of `const$NAME` (with an empty callee span).
 fn lower_const_uses(inout l: L) {
-    if l.constants.len() == 0 {
+    if l.ast.constants.len() == 0 {
         return;
     }
     fold_local_constants(inout l);
@@ -5669,7 +5659,7 @@ fn lower_const_uses(inout l: L) {
     lit_of.resize(l.ast.names.len(), none());
     let mut untyped_of = ChunkSeq::new[u8]();
     untyped_of.resize(l.ast.names.len(), 0);
-    for i in 0..l.constants.len() {
+    for i in 0..l.ast.constants.len() {
         let declaration = constant_at(in l, i);
         let c = w(declaration.name);
         is_const.try_set(c, 1);
@@ -5790,21 +5780,6 @@ pub fn lower_source_perm(
     let et = lex(in "".as_bytes(), inout ed);
     let ep = parse_tokens(in "".as_bytes(), sink et, sink ed, 0, 0);
     let out_ast = ast_clone_in_heap(in raw.ast, inout tmp);
-    // Stage 2 stores aggregate sequence entries by address. Rebuild each
-    // declaration in the permanent heap before resetting the parse heap.
-    let mut out_constants = ChunkSeq::with_capacity[ConstantDecl](raw.constants.len());
-    for row in 0..raw.constants.len() {
-        if let Option::Some(declaration) = raw.constants.try_get(row) {
-            out_constants.push(ConstantDecl {
-                name: declaration.name,
-                ty: declaration.ty,
-                initializer: declaration.initializer,
-                function: declaration.function,
-                literal: declaration.literal,
-                untyped: declaration.untyped,
-            });
-        }
-    }
     let out_s = Syms {
         widen_character: raw.s.widen_character,
         widen_byte: raw.s.widen_byte,
@@ -5843,7 +5818,6 @@ pub fn lower_source_perm(
         vals_trail: ChunkSeq::new[u32](),
         stk: ChunkSeq::new[u32](),
         pending: ChunkSeq::new[u32](),
-        constants: out_constants,
         aliases: ChunkSeq::new[EffectAlias](),
         extra: ChunkSeq::new[u32](),
         evpos: ChunkSeq::new[u32](),
@@ -5923,7 +5897,6 @@ fn lower_core_bytes(
         vals_trail: ChunkSeq::new[u32](),
         stk: ChunkSeq::new[u32](),
         pending: ChunkSeq::new[u32](),
-        constants: ChunkSeq::new[ConstantDecl](),
         aliases: ChunkSeq::new[EffectAlias](),
         extra: ChunkSeq::new[u32](),
         evpos: ChunkSeq::new[u32](),
@@ -6027,7 +6000,6 @@ fn lower_parsed(in source: Str, sink p: P, include_tests: bool) -> L {
         vals_trail: ChunkSeq::new[u32](),
         stk: ChunkSeq::new[u32](),
         pending: ChunkSeq::new[u32](),
-        constants: ChunkSeq::new[ConstantDecl](),
         aliases: ChunkSeq::new[EffectAlias](),
         extra: ChunkSeq::new[u32](),
         evpos: ChunkSeq::new[u32](),
