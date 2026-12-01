@@ -452,6 +452,10 @@ impl Wal {
     }
     /// Log bytes after the headers, including the unflushed buffer.
     pub fn used(&self) -> u64 {
+        crate::port::binding::wal_used(self.end_offset, self.buffer.len() as u64)
+    }
+    #[cfg(test)]
+    fn used_reference(&self) -> u64 {
         self.end_offset - HEADER_BYTES + self.buffer.len() as u64
     }
     pub fn reserved(&self) -> u64 {
@@ -499,6 +503,10 @@ impl Wal {
         Ok(())
     }
     pub fn release(&mut self, bytes: u64) {
+        self.reserved = crate::port::binding::wal_release(self.reserved, bytes);
+    }
+    #[cfg(test)]
+    fn release_reference(&mut self, bytes: u64) {
         self.reserved = self.reserved.saturating_sub(bytes);
     }
     /// Buffers one record and returns its LSN. Space is checked by callers.
@@ -1018,6 +1026,98 @@ mod tests {
         ratios.sort_by(|a, b| a.partial_cmp(b).unwrap());
         println!(
             "wal::append port/rust median {:.3}x [{:.3}, {:.3}]",
+            ratios[EPOCHS / 2],
+            ratios[0],
+            ratios[EPOCHS - 1]
+        );
+    }
+
+    #[test]
+    fn vesper_wal_used_and_release_match_reference() {
+        let mut w1 = Wal::at(1, 1, 1, HEADER_BYTES + 256, 1_000_000);
+        w1.buffer.extend_from_slice(&[0u8; 48]);
+        assert_eq!(w1.used(), w1.used_reference());
+        w1.reserve(0, 500).unwrap();
+        let mut w2 = Wal::at(1, 1, 1, HEADER_BYTES + 256, 1_000_000);
+        w2.reserved = 500;
+        for &d in &[0u64, 100, 400, 1000] {
+            w1.release(d);
+            w2.release_reference(d);
+            assert_eq!(w1.reserved(), w2.reserved());
+        }
+    }
+
+    #[test]
+    #[ignore = "ABBA benchmark"]
+    fn abba_wal_used() {
+        const ITERS: usize = 50_000;
+        const EPOCHS: usize = 11;
+        let mut w = Wal::at(1, 1, 1, HEADER_BYTES + 256, 1_000_000);
+        w.buffer.extend_from_slice(&[0u8; 48]);
+        let time = |f: &dyn Fn()| {
+            let t = std::time::Instant::now();
+            for _ in 0..ITERS {
+                f();
+            }
+            t.elapsed().as_secs_f64()
+        };
+        let port = || {
+            let _ = std::hint::black_box(std::hint::black_box(&w).used());
+        };
+        let rust = || {
+            let _ = std::hint::black_box(std::hint::black_box(&w).used_reference());
+        };
+        let mut ratios = Vec::new();
+        for _ in 0..EPOCHS {
+            let (a1, b1, b2, a2) = (time(&port), time(&rust), time(&rust), time(&port));
+            ratios.push((a1 + a2) / (b1 + b2));
+        }
+        ratios.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        println!(
+            "wal::used port/rust median {:.3}x [{:.3}, {:.3}]",
+            ratios[EPOCHS / 2],
+            ratios[0],
+            ratios[EPOCHS - 1]
+        );
+    }
+
+    #[test]
+    #[ignore = "ABBA benchmark"]
+    fn abba_wal_release() {
+        const ITERS: usize = 50_000;
+        const EPOCHS: usize = 11;
+        let mut w_port = Wal::at(1, 1, 1, HEADER_BYTES, 1_000_000);
+        let mut w_rust = Wal::at(1, 1, 1, HEADER_BYTES, 1_000_000);
+        let time = |f: &mut dyn FnMut()| {
+            let t = std::time::Instant::now();
+            for _ in 0..ITERS {
+                f();
+            }
+            t.elapsed().as_secs_f64()
+        };
+        let mut ratios = Vec::new();
+        for _ in 0..EPOCHS {
+            let a1 = time(&mut || {
+                w_port.reserved = 500;
+                std::hint::black_box(&mut w_port).release(200);
+            });
+            let b1 = time(&mut || {
+                w_rust.reserved = 500;
+                std::hint::black_box(&mut w_rust).release_reference(200);
+            });
+            let b2 = time(&mut || {
+                w_rust.reserved = 500;
+                std::hint::black_box(&mut w_rust).release_reference(200);
+            });
+            let a2 = time(&mut || {
+                w_port.reserved = 500;
+                std::hint::black_box(&mut w_port).release(200);
+            });
+            ratios.push((a1 + a2) / (b1 + b2));
+        }
+        ratios.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        println!(
+            "wal::release port/rust median {:.3}x [{:.3}, {:.3}]",
             ratios[EPOCHS / 2],
             ratios[0],
             ratios[EPOCHS - 1]

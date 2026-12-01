@@ -846,7 +846,9 @@ unsafe extern "C" {
     fn vesper_quarry_wal_encode_header(seq: i64, base_lsn: i64, table: *mut u64, out: *mut u64) -> i64;
     fn vesper_quarry_wal_frame_header(seq: i64, lsn: i64, payload: *mut u64, table: *mut u64, out: *mut u64) -> i64;
     fn vesper_quarry_wal_prepare_append(seq: i64, next_lsn: i64, payload: *mut u64, table: *mut u64, hdr: *mut u64) -> i64;
+    fn vesper_quarry_wal_release(reserved: i64, bytes: i64) -> i64;
     fn vesper_quarry_wal_scan_frames(file: *mut u64, start: i64, seq: i64, expected: i64, table: *mut u64, out: *mut u64) -> i64;
+    fn vesper_quarry_wal_used(end_offset: i64, buf_len: i64) -> i64;
 }
 
 /// The sequence runtime of the Vesper library `quarry`.
@@ -1643,11 +1645,29 @@ pub fn wal_prepare_append(seq: u64, next_lsn: u64, payload: &[u8], table: &[u32]
     raw as u64
 }
 
+/// Calls `wal_release` of the Vesper library `quarry` (`vesper_quarry_wal_release`).
+pub fn wal_release(reserved: u64, bytes: u64) -> u64 {
+    // SAFETY: `vesper_quarry_wal_release` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_quarry_wal_release(reserved as i64, bytes as i64) };
+    raw as u64
+}
+
 /// Calls `wal_scan_frames` of the Vesper library `quarry` (`vesper_quarry_wal_scan_frames`).
 pub fn wal_scan_frames(file: &[u8], start: u64, seq: u64, expected: u64, table: &[u32], out: &mut [u64]) -> u64 {
     // SAFETY: `vesper_quarry_wal_scan_frames` has exactly this signature in the export ABI; every
     // pointer is a live, writable buffer of the size the ABI requires, and
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_slice(file, |view_file| vesper_port_abi::with_slice(table, |view_table| vesper_port_abi::with_slice_mut(out, |view_out| unsafe { vesper_quarry_wal_scan_frames(view_file, start as i64, seq as i64, expected as i64, view_table, view_out) })));
+    raw as u64
+}
+
+/// Calls `wal_used` of the Vesper library `quarry` (`vesper_quarry_wal_used`).
+pub fn wal_used(end_offset: u64, buf_len: u64) -> u64 {
+    // SAFETY: `vesper_quarry_wal_used` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_quarry_wal_used(end_offset as i64, buf_len as i64) };
     raw as u64
 }
