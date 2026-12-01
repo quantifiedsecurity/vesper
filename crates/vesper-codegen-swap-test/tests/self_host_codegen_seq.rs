@@ -549,3 +549,47 @@ fn main() -> u64 { "hello".len() }
         assert!(!diff.is_clean(), "a wrong seq emission went unnoticed");
     });
 }
+
+/// ABBA for the `seq` swap: native codegen of `targeted_worlds` and `worlds`
+/// in Rust against the `@vesper/codegen-seq-emit` `seq` hook.
+#[test]
+#[ignore = "timing; CHECK_HARNESS_SPEED=1"]
+fn seq_cost() {
+    if !check_harness::speed() {
+        return;
+    }
+    big_stack(|| {
+        let _ = hook();
+        let hooks = CodegenHooks {
+            seq: Some(seq),
+            ..CodegenHooks::default()
+        };
+        let mut all_worlds: Vec<vesper::check::World> = targeted_worlds()
+            .into_iter()
+            .map(|(name, src)| check_source(name, src))
+            .collect();
+        for case in worlds() {
+            all_worlds.push(case.world.clone());
+        }
+        eprintln!("seq_cost: {} worlds", all_worlds.len());
+        check_harness::abba(
+            "codegen-seq",
+            &mut || {
+                check_harness::time(|| {
+                    for w in &all_worlds {
+                        let _ = std::hint::black_box(build(w, "main", true));
+                    }
+                })
+            },
+            &mut || {
+                check_harness::time(|| {
+                    codegen_swap::with_hooks(hooks, || {
+                        for w in &all_worlds {
+                            let _ = std::hint::black_box(build(w, "main", true));
+                        }
+                    });
+                })
+            },
+        );
+    });
+}
