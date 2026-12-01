@@ -18,6 +18,7 @@ STAGE2_OBJECTS = [
     "arrays",
     "atoms",
     "aura",
+    "beacon",
     "bbr",
     "bench",
     "crucible",
