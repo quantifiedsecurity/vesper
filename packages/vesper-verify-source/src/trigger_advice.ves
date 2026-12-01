@@ -1,0 +1,200 @@
+// Static self-instantiation of a singleton sequence trigger in open logic.
+use @vesper/front::{Tokens};
+use @vesper/front::diag::{diags_new};
+use @vesper/front::kinds::{
+    k_at, k_colon, k_colon_colon, k_dot, k_eof, k_int, k_l_brace, k_l_bracket, k_l_paren, k_lower,
+    k_minus, k_pipe, k_plus, k_r_brace, k_r_bracket, k_r_paren, k_semi, k_spec_hash
+};
+use @vesper/front::lex::{
+    lex_spec_with_limits, max_diagnostics, max_source_bytes, max_tokens, token_end, token_sym,
+    trivia_kind
+};
+use @vesper/front::parse::{integer_word};
+use @vesper/front::util::{w32};
+use @vesper-std/bytes::views::{find};
+use self::boolean_contract::{token_spells};
+use self::integer_binders::{TRIGGER, UNIVERSAL};
+use self::integer_contract::{INT_TYPE};
+
+pub const MATCHING_LOOP_CODE: Str = "W0704";
+pub const MATCHING_LOOP_MESSAGE: Str = "matching loop in trigger. This quantified body produces the same sequence read at a shifted index";
+pub const MATCHING_LOOP_HELP: Str = "choose a trigger whose instances do not produce new matches of the same trigger";
+pub const MAX_TRIGGER_WARNINGS: u64 = 32;
+
+pub copy struct Warning {
+    pub start: u64,
+    pub end: u64
+}
+
+fn kind(in tokens: Tokens, at: u64) -> u8 {
+    tokens.kind.try_get(at).unwrap_or(k_eof())
+}
+
+fn next(in tokens: Tokens, at: u64) -> u64 {
+    let mut pos = wrapping_add(at, 1);
+    while trivia_kind(kind(in tokens, pos)) {
+        pos = wrapping_add(pos, 1);
+    }
+    pos
+}
+
+fn take(in tokens: Tokens, inout pos: u64, expected: u8) -> bool {
+    if kind(in tokens, pos) != expected {
+        return false;
+    }
+    pos = next(in tokens, pos);
+    true
+}
+
+fn word(in tokens: Tokens, inout pos: u64, in src: Slice[u8], in expected: Str) -> bool {
+    if !token_spells(in tokens, pos, in src, in expected) {
+        return false;
+    }
+    pos = next(in tokens, pos);
+    true
+}
+
+fn open_logic(in tokens: Tokens, in src: Slice[u8], at: u64) -> Option[u64] {
+    let mut pos = next(in tokens, at);
+    if !word(in tokens, inout pos, in src, in "logic")
+        || !take(in tokens, inout pos, k_l_paren())
+        || !word(in tokens, inout pos, in src, in "open")
+        || !take(in tokens, inout pos, k_r_paren())
+    {
+        return Option::None;
+    }
+    let _visibility = word(in tokens, inout pos, in src, in "pub");
+    if word(in tokens, inout pos, in src, in "fn") {
+        Option::Some(pos)
+    } else {
+        Option::None
+    }
+}
+
+fn matching_loop(in tokens: Tokens, in src: Slice[u8], at: u64) -> Option[Warning] {
+    let mut pos = next(in tokens, at);
+    if !take(in tokens, inout pos, k_l_paren()) || !take(in tokens, inout pos, k_pipe()) {
+        return Option::None;
+    }
+    let index = token_sym(in tokens, pos);
+    if !take(in tokens, inout pos, k_lower())
+        || !take(in tokens, inout pos, k_colon())
+        || !word(in tokens, inout pos, in src, in INT_TYPE)
+        || !take(in tokens, inout pos, k_pipe())
+    {
+        return Option::None;
+    }
+    let start = w32(in tokens.start, pos);
+    if !take(in tokens, inout pos, k_spec_hash())
+        || !take(in tokens, inout pos, k_l_bracket())
+        || !word(in tokens, inout pos, in src, in TRIGGER)
+        || !take(in tokens, inout pos, k_l_paren())
+    {
+        return Option::None;
+    }
+    let base = token_sym(in tokens, pos);
+    if !take(in tokens, inout pos, k_lower())
+        || !take(in tokens, inout pos, k_l_bracket())
+        || token_sym(in tokens, pos) != index
+        || !take(in tokens, inout pos, k_lower())
+        || !take(in tokens, inout pos, k_r_bracket())
+        || !take(in tokens, inout pos, k_r_paren())
+        || kind(in tokens, pos) != k_r_bracket()
+    {
+        return Option::None;
+    }
+    let end = token_end(in tokens, pos);
+    pos = next(in tokens, pos);
+    let mut depth = 1u64;
+    let mut previous = k_r_bracket();
+    loop {
+        let k = kind(in tokens, pos);
+        if k == k_eof()
+            || k == k_l_brace()
+            || k == k_r_brace()
+            || token_spells(in tokens, pos, in src, in UNIVERSAL)
+        {
+            return Option::None;
+        }
+        if k == k_l_paren() {
+            depth = wrapping_add(depth, 1);
+        } else if k == k_r_paren() {
+            depth = wrapping_sub(depth, 1);
+            if depth == 0 {
+                return Option::None;
+            }
+        } else if k == k_lower()
+            && previous != k_dot()
+            && previous != k_colon_colon()
+            && token_sym(in tokens, pos) == base
+            && shifted_read(in tokens, in src, pos, index)
+        {
+            return Option::Some(Warning { start: start, end: end });
+        }
+        previous = k;
+        pos = next(in tokens, pos);
+    }
+}
+
+fn shifted_read(in tokens: Tokens, in src: Slice[u8], at: u64, index: u32) -> bool {
+    let mut pos = next(in tokens, at);
+    if !take(in tokens, inout pos, k_l_bracket())
+        || token_sym(in tokens, pos) != index
+        || !take(in tokens, inout pos, k_lower())
+        || !(take(in tokens, inout pos, k_plus()) || take(in tokens, inout pos, k_minus()))
+        || kind(in tokens, pos) != k_int()
+    {
+        return false;
+    }
+    let (ok, offset) = integer_word(in src, w32(in tokens.start, pos), token_end(in tokens, pos));
+    ok && offset != 0 && kind(in tokens, next(in tokens, pos)) == k_r_bracket()
+}
+
+pub fn warnings(in source: Str) -> ChunkSeq[Warning] {
+    let mut result = ChunkSeq::new[Warning]();
+    let bytes = source.as_bytes();
+    if find(in bytes, in TRIGGER.as_bytes()) == Option::None {
+        return result;
+    }
+    let mut diagnostics = diags_new();
+    let tokens = lex_spec_with_limits(
+        in bytes,
+        inout diagnostics,
+        max_source_bytes(),
+        max_tokens(),
+        max_diagnostics()
+    );
+    if diagnostics.code.len() != 0 {
+        return result;
+    }
+    let mut depth = 0u64;
+    let mut pending = false;
+    let mut active = false;
+    for pos in 0..tokens.kind.len() {
+        let k = kind(in tokens, pos);
+        if k == k_at() && depth == 0 {
+            pending = open_logic(in tokens, in bytes, pos) != Option::None;
+        } else if k == k_semi() && depth == 0 {
+            pending = false;
+        } else if k == k_l_brace() {
+            if depth == 0 {
+                active = pending;
+                pending = false;
+            }
+            depth = wrapping_add(depth, 1);
+        } else if k == k_r_brace() && depth != 0 {
+            depth = wrapping_sub(depth, 1);
+            if depth == 0 {
+                active = false;
+            }
+        } else if active && token_spells(in tokens, pos, in bytes, in UNIVERSAL) {
+            if let Option::Some(warning) = matching_loop(in tokens, in bytes, pos) {
+                result.push(warning);
+                if result.len() == MAX_TRIGGER_WARNINGS {
+                    break;
+                }
+            }
+        }
+    }
+    result
+}
