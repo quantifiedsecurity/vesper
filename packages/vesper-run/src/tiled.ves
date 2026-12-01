@@ -7,12 +7,13 @@
 // (run_words.rs `tiled_row`).
 
 use @vesper/check-data::util::{add, inc, n32, push_decimal, u32_at};
-use self::arith::{K_I64, K_U16, K_U32, K_U64, K_U8, is_signed};
+use self::arith::{K_I32, K_I64, K_U16, K_U32, K_U64, K_U8, is_signed};
 use self::machine::{
-    NONE32, NONE64, M, Sl, Val, SITE_TILED, T_DATA, T_SEQ, agg, fail, find_labelled, item, kid,
-    make, new_seq, push_item, push_kid, put, put_sym, set_item, site, site_word, sq_at, stack_at,
-    unit, u64_val, val_at
+    NONE32, NONE64, M, Sl, Val, SITE_TILED, T_BOOL, T_DATA, T_F64, T_SEQ, agg, fail, find_labelled,
+    item, kid, make, new_seq, push_item, push_kid, put, put_sym, set_item, site, site_word, sq_at,
+    stack_at, unit, u64_val, val_at
 };
+use self::vector::{U32_MASK, U8_MASK, VE_F32, VE_F64, VE_I64, VE_U32, VE_U8, make_vector};
 use self::regions::{region_charge, region_ensure_open, region_is_open};
 
 // The `TiledOp`s of a tiled site's code word (run_words.rs `TILED_*`).
@@ -26,6 +27,7 @@ pub const TL_GET: u64 = 7;
 pub const TL_SET: u64 = 8;
 pub const TL_COL_GET: u64 = 9;
 pub const TL_COL_SET: u64 = 10;
+pub const TL_LOAD_TILE_VEC: u64 = 11;
 
 // The supported tile widths (`tiled::SUPPORTED_WIDTHS`).
 const TILE_WIDTH_8: u64 = 8;
@@ -40,6 +42,10 @@ const TS_FIELD: u64 = 4;
 const TS_WIDTH: u64 = 5;
 const TS_CHARGE: u64 = 6;
 const TS_LABEL: u64 = 7;
+// `load_tile_vec`: the lane type word (vector.ves `VE_*`) and whether the
+// column holds `bool`s.
+const TS_ELEM: u64 = 8;
+const TS_BOOL: u64 = 9;
 
 // A region-bound tiled sequence: its sequence, its region (the handler's
 // serial), the bytes of rows charged so far and one row's charge.
@@ -263,6 +269,9 @@ pub fn tiled_op(inout machine: M, at: u64) -> Val {
     }
     let len = sq_at(in machine, seq).len;
     let view = Sl { seq: seq, start: 0, len: len };
+    if code == TL_LOAD_TILE_VEC {
+        return load_tile_vec(inout machine, at, seq, arg1);
+    }
     if code == TL_LEN {
         ensure_active(inout machine, seq);
         return u64_val(len);
@@ -362,4 +371,90 @@ pub fn tiled_op(inout machine: M, at: u64) -> Val {
     let updated = make(inout machine, T_DATA, aggregate.ctor, kid_start);
     set_item(inout machine, view, index, updated);
     unit()
+}
+
+// The raw lane bits of a hot column's value `value` for lane type `elem`
+// (`lane_from_value`); `None` rows and columns read as zero.
+fn tile_lane(inout machine: M, elem: u64, is_bool: bool, found: bool, value: Val) -> u64 {
+    if is_bool {
+        if !found {
+            return 0;
+        }
+        if value.tag != T_BOOL {
+            fail(inout machine, "expected bool in bool hot column");
+            return 0;
+        }
+        return value.payload;
+    }
+    if !found {
+        return 0;
+    }
+    if elem == VE_F64 {
+        if value.tag == T_F64 {
+            return value.payload;
+        }
+    } else if value.tag <= K_I32 {
+        if elem == VE_I64 {
+            return value.payload;
+        }
+        if elem == VE_U8 {
+            return value.payload & U8_MASK;
+        }
+        if elem == VE_F32 || elem == VE_U32 {
+            return value.payload & U32_MASK;
+        }
+        return value.payload;
+    } else if elem == VE_U8 && value.tag == T_BOOL {
+        return value.payload;
+    }
+    fail(inout machine, "tiled hot column value does not match vector lane type");
+    0
+}
+
+// `TiledOp::LoadTileVec`: the lanes of one tile of a hot column as a vector.
+fn load_tile_vec(inout machine: M, at: u64, seq: u64, tile: Val) -> Val {
+    let tile_index = tiled_usize(inout machine, tile, "tile_idx");
+    if machine.failed {
+        return unit();
+    }
+    ensure_active(inout machine, seq);
+    if machine.failed {
+        return unit();
+    }
+    let len = sq_at(in machine, seq).len;
+    let width = site_word(in machine, add(at, TS_WIDTH));
+    let tile_total = tile_count(len, width);
+    if tile_index >= tile_total {
+        fail(inout machine, "TiledSeq::load_tile_vec tile index ");
+        push_decimal(inout machine.message, tile_index);
+        put(inout machine.message, " out of bounds (tile_count ");
+        push_decimal(inout machine.message, tile_total);
+        put(inout machine.message, ")");
+        return unit();
+    }
+    let elem = site_word(in machine, add(at, TS_ELEM));
+    let is_bool = site_word(in machine, add(at, TS_BOOL)) != 0;
+    let column = n32(wrapping_sub(site_word(in machine, add(at, TS_FIELD)), 1));
+    let view = Sl { seq: seq, start: 0, len: len };
+    let base = wrapping_mul(tile_index, width);
+    let mut lanes: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for lane in 0..width {
+        let row_index = add(base, lane);
+        let mut found = false;
+        let mut value = unit();
+        if row_index < len {
+            let aggregate = agg(in machine, item(in machine, view, row_index));
+            for j in 0..aggregate.kid_count {
+                if u32_at(in machine.kid_names, add(aggregate.kid_start, j)) == column {
+                    found = true;
+                    value = kid(in machine, add(aggregate.kid_start, j));
+                }
+            }
+        }
+        lanes.push(tile_lane(inout machine, elem, is_bool, found, value));
+        if machine.failed {
+            return unit();
+        }
+    }
+    make_vector(inout machine, if is_bool { VE_U8 } else { elem }, in lanes)
 }

@@ -1067,6 +1067,86 @@ fn main() -> u64 {
 "#,
     ),
     (
+        // `load_tile_vec` of full and partial tiles of integer, float and bool columns.
+        "tiled_load_tile_vec",
+        r#"
+tiled(16) copy struct Bytes { hot bytes: u8, hot lows: u8, cold note: u64 }
+tiled(8) copy struct Batch { hot vals: u32, hot weights: f64, hot signed: i64, cold tag: u64 }
+
+fn fill_bytes(inout s: TiledSeq[Bytes], i: u64) {
+    if i < 21 {
+        s.push(Bytes { bytes: wrapping_u8(wrapping_add(i, 1)), lows: wrapping_u8(i % 3), note: i });
+        fill_bytes(inout s, wrapping_add(i, 1));
+    } else {
+        ()
+    }
+}
+
+fn fill(inout s: TiledSeq[Batch], i: u64) {
+    if i < 11 {
+        s.push(Batch {
+            vals: wrapping_u32(wrapping_add(i, 1)),
+            weights: 1.5,
+            signed: wrapping_sub(0, wrapping_i64(i)),
+            tag: i,
+        });
+        fill(inout s, wrapping_add(i, 1));
+    } else {
+        ()
+    }
+}
+
+fn byte_sums(in s.{bytes, lows}: TiledSeq[Bytes], tile: u64) -> (u64, u64) eff [Isa[Baseline128]] {
+    let v: Vec[u8, 16] = s.load_tile_vec[Baseline128, @bytes](tile);
+    let f: Vec[u8, 16] = s.load_tile_vec[Baseline128, @lows](tile);
+    (widen_u64(Vec::reduce_add(v)), widen_u64(Vec::reduce_add(f)))
+}
+
+fn vals_sum(in s.{vals}: TiledSeq[Batch], tile: u64) -> u64 eff [Isa[Avx2]] {
+    let v: Vec[u32, 8] = s.load_tile_vec[Avx2, vals](tile);
+    widen_u64(Vec::reduce_add(v))
+}
+
+fn wide_sums(in s.{weights, signed}: TiledSeq[Batch], tile: u64) -> (f64, i64) eff [Isa[Avx512]] {
+    let w: Vec[f64, 8] = s.load_tile_vec[Avx512, weights](tile);
+    let g: Vec[i64, 8] = s.load_tile_vec[Avx512, signed](tile);
+    (Vec::reduce_add(w), Vec::reduce_add(g))
+}
+
+fn main() -> ((u64, u64), (u64, u64), u64, u64, (f64, i64), (f64, i64)) {
+    let mut b: TiledSeq[Bytes] = TiledSeq::new[Bytes]();
+    fill_bytes(inout b, 0);
+    let mut s: TiledSeq[Batch] = TiledSeq::new[Batch]();
+    fill(inout s, 0);
+    let a0 = if Isa::supported[Baseline128]() { byte_sums(in b, 0) } else { (0, 0) };
+    let a1 = if Isa::supported[Baseline128]() { byte_sums(in b, 1) } else { (0, 0) };
+    let v0 = if Isa::supported[Avx2]() { vals_sum(in s, 0) } else { 0 };
+    let v1 = if Isa::supported[Avx2]() { vals_sum(in s, 1) } else { 0 };
+    let w0 = if Isa::supported[Avx512]() { wide_sums(in s, 0) } else { (0.0, 0) };
+    let w1 = if Isa::supported[Avx512]() { wide_sums(in s, 1) } else { (0.0, 0) };
+    (a0, a1, v0, v1, w0, w1)
+}
+"#,
+    ),
+    (
+        // A tile index past the last tile fails with the tiled sequence's text.
+        "tiled_load_tile_vec_out_of_bounds",
+        r#"
+tiled(16) copy struct Cell { hot v: u8, cold note: u64 }
+
+fn load(in s.{v}: TiledSeq[Cell], tile: u64) -> u64 eff [Isa[Baseline128]] {
+    let v: Vec[u8, 16] = s.load_tile_vec[Baseline128, v](tile);
+    widen_u64(Vec::reduce_add(v))
+}
+
+fn main() -> u64 {
+    let mut s: TiledSeq[Cell] = TiledSeq::new[Cell]();
+    s.push(Cell { v: 1, note: 2 });
+    if Isa::supported[Baseline128]() { load(in s, 1) } else { 0 }
+}
+"#,
+    ),
+    (
         "tiled_col_get_out_of_bounds",
         r#"
 tiled(16) copy struct Cell { hot v: u64, cold note: u64 }

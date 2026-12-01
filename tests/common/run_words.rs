@@ -116,6 +116,7 @@ const TILED_GET: u64 = 7;
 const TILED_SET: u64 = 8;
 const TILED_COL_GET: u64 = 9;
 const TILED_COL_SET: u64 = 10;
+const TILED_LOAD_TILE_VEC: u64 = 11;
 // A vector operation (`Op::Vector`): the intrinsic, its operation code, the
 // lane type and count, the result's, the literal lane indices; or, with
 // `SITE_VECTOR_IO`, a vector load or store of a sequence (`SeqOp::Vector`).
@@ -597,6 +598,8 @@ fn tiled_row(
                 u64::from(*tile_width),
                 0,
                 0,
+                0,
+                0,
             ]);
         }
         TiledOp::Push { adt } => (TILED_PUSH, Some(adt), None, None),
@@ -604,7 +607,27 @@ fn tiled_row(
         TiledOp::Set { adt } => (TILED_SET, Some(adt), None, None),
         TiledOp::ColGet { adt, field } => (TILED_COL_GET, Some(adt), Some(field), None),
         TiledOp::ColSet { adt, field } => (TILED_COL_SET, Some(adt), Some(field), None),
-        TiledOp::LoadTileVec { .. } => return None,
+        TiledOp::LoadTileVec { adt, field, shape } => {
+            let decl = world.adts.get(adt)?;
+            let layout = vesper::tiled::layout_of_adt(world, decl).ok()?;
+            let is_bool = decl
+                .variants
+                .first()
+                .and_then(|v| v.fields.iter().find(|f| &f.name == field))
+                .is_some_and(|f| matches!(&f.ty, vesper::ast::Type::Named(n, a) if n == "bool" && a.is_empty()));
+            return Some(vec![
+                at,
+                SITE_TILED,
+                TILED_LOAD_TILE_VEC,
+                t.enc.name(adt),
+                t.enc.name(field) + 1,
+                u64::from(decl.tile_width?),
+                vesper::tiled::row_charge_bytes(&layout) as u64,
+                0,
+                vector_elem_word(shape.elem),
+                u64::from(is_bool),
+            ]);
+        }
     };
     let (mut width, mut charge) = (0, 0);
     let mut adt_name = 0;
@@ -618,7 +641,7 @@ fn tiled_row(
     let field = field.map_or(0, |f| t.enc.name(f) + 1);
     let label = label.map_or(0, |l| t.enc.name(l) + 1);
     Some(vec![
-        at, SITE_TILED, code, adt_name, field, width, charge, label,
+        at, SITE_TILED, code, adt_name, field, width, charge, label, 0, 0,
     ])
 }
 
