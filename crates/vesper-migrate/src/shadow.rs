@@ -424,6 +424,48 @@ pub fn run_isolated<I: Clone, O: PartialEq>(
         isolation_failure: None,
     };
     let last = contained.messages.last().copied();
+    #[cfg(feature = "vesper-port")]
+    {
+        let mut out_vals = [0u64; 2];
+        let kind = crate::binding::migrate_shadow_decode_isolated_outcome(
+            last.is_some(),
+            last.unwrap_or(0),
+            matches!(&contained.exit, ChildExit::Returned),
+            &mut out_vals,
+        );
+        report.cases_run = out_vals[0];
+        match kind {
+            0 => {}
+            1 => {
+                let k = out_vals[1];
+                let input = input_at(k);
+                let l = observe(&mut legacy, &input);
+                let r = observe(&mut replacement, &input);
+                report.divergence = Some(Divergence {
+                    case: k,
+                    input,
+                    legacy: l,
+                    replacement: r,
+                });
+            }
+            2 => {
+                report.isolation_failure = Some(IsolationFailure {
+                    case: None,
+                    input: None,
+                    exit: contained.exit.clone(),
+                });
+            }
+            _ => {
+                let k = out_vals[1];
+                report.isolation_failure = Some(IsolationFailure {
+                    case: Some(k),
+                    input: Some(input_at(k)),
+                    exit: contained.exit.clone(),
+                });
+            }
+        }
+    }
+    #[cfg(not(feature = "vesper-port"))]
     match (last.map(|m| (m / 4, m % 4)), &contained.exit) {
         (Some((n, DONE)), ChildExit::Returned) => report.cases_run = n,
         (Some((k, DIVERGED)), ChildExit::Returned) => {
