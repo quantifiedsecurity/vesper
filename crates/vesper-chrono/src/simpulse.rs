@@ -123,16 +123,19 @@ fn task_of(event: &TraceEvent) -> u64 {
     }
 }
 
-/// Seed metadata: `b"simpulse-seed:"` followed by the seed as `u64le`.
+/// The prefix of a bundle's seed metadata.
+const SEED_METADATA_PREFIX: &[u8] = b"simpulse-seed:";
+
+/// Seed metadata: [`SEED_METADATA_PREFIX`] followed by the seed as `u64le`.
 pub fn seed_metadata(seed: u64) -> Vec<u8> {
-    let mut out = b"simpulse-seed:".to_vec();
+    let mut out = SEED_METADATA_PREFIX.to_vec();
     out.extend_from_slice(&seed.to_le_bytes());
     out
 }
 
 pub fn seed_from_metadata(metadata: &[u8]) -> Result<u64, SimPulseError> {
     let rest = metadata
-        .strip_prefix(b"simpulse-seed:")
+        .strip_prefix(SEED_METADATA_PREFIX)
         .ok_or(SimPulseError::BadMetadata)?;
     let bytes: [u8; 8] = rest.try_into().map_err(|_| SimPulseError::BadMetadata)?;
     Ok(u64::from_le_bytes(bytes))

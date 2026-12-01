@@ -25,7 +25,7 @@ use std::io;
 
 use vesper_fiber_abi::write_watch::{Mechanism, TrackedRegion};
 
-use crate::arena::{ArenaDelta, ArenaError};
+use crate::arena::{ArenaDelta, ArenaError, MAX_SHARD_LEN, MIN_SHARD_LEN};
 use crate::ring::{FlightRecorder, RecordError};
 
 /// Errors of a [`TrackedArena`].
@@ -85,8 +85,8 @@ impl TrackedArena {
     pub fn new(len: usize, shard_len: usize) -> Result<Self, TrackedArenaError> {
         let page = vesper_fiber_abi::write_watch::page_size();
         if !shard_len.is_power_of_two()
-            || shard_len < page.max(64)
-            || shard_len > 1 << 20
+            || shard_len < page.max(MIN_SHARD_LEN)
+            || shard_len > MAX_SHARD_LEN
             || len == 0
             || u32::try_from(len.div_ceil(shard_len)).is_err()
         {

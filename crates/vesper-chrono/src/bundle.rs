@@ -28,14 +28,17 @@ use crate::wire::{
 
 pub const MAGIC: &[u8; 8] = b"VCHRONO1";
 pub const VERSION: u32 = 1;
-const MAC_BYTES: usize = 32;
+const MAC_BYTES: usize = blake3::OUT_LEN;
+/// Caps on the entries preallocated before the bytes that hold them are read.
+const PREALLOC_ENTRIES: usize = 4096;
+const PREALLOC_SNAPSHOTS: usize = 256;
 
 /// 32-byte key for the bundle MAC. Generated and held by the caller.
 #[derive(Clone)]
-pub struct BundleKey([u8; 32]);
+pub struct BundleKey([u8; blake3::KEY_LEN]);
 
 impl BundleKey {
-    pub fn new(bytes: [u8; 32]) -> Self {
+    pub fn new(bytes: [u8; blake3::KEY_LEN]) -> Self {
         Self(bytes)
     }
 }
@@ -307,7 +310,7 @@ impl Bundle {
         let next_seq = r.u64()?;
         let evicted_records = r.u64()?;
         let record_count = r.len(limits.max_records, "records")?;
-        let mut records = Vec::with_capacity(record_count.min(4096));
+        let mut records = Vec::with_capacity(record_count.min(PREALLOC_ENTRIES));
         for _ in 0..record_count {
             let header = EventHeader::decode(&layouts, r.peek(HEADER_BYTES)?)
                 .map_err(|_| BundleError::Malformed("record header"))?;
@@ -328,7 +331,7 @@ impl Bundle {
             });
         }
         let snapshot_count = r.len(limits.max_snapshots, "snapshots")?;
-        let mut snapshots = Vec::with_capacity(snapshot_count.min(256));
+        let mut snapshots = Vec::with_capacity(snapshot_count.min(PREALLOC_SNAPSHOTS));
         for _ in 0..snapshot_count {
             let epoch_id = r.u32()?;
             let start_lamport_seq = r.u64()?;
@@ -343,7 +346,7 @@ impl Bundle {
             });
         }
         let redaction_count = r.len(limits.max_redactions, "redactions")?;
-        let mut redactions = Vec::with_capacity(redaction_count.min(4096));
+        let mut redactions = Vec::with_capacity(redaction_count.min(PREALLOC_ENTRIES));
         for _ in 0..redaction_count {
             let tag = r.u8()?;
             let value = r.u64()?;
@@ -409,7 +412,7 @@ impl Bundle {
                     crate::lineage::HopKind::from_record(&decoded)
                         .map_err(|_| malformed("obligation hop kind"))?;
                 }
-                EFFECT_SNAPSHOT if record.payload.len() != 4 || record.digest => {
+                EFFECT_SNAPSHOT if record.payload.len() != size_of::<u32>() || record.digest => {
                     return Err(malformed("snapshot marker payload size"));
                 }
                 EFFECT_SCHEDULER if record.digest => {
@@ -506,10 +509,14 @@ impl<'a> Reader<'a> {
         Ok(self.take(1)?[0])
     }
     fn u32(&mut self) -> Result<u32, BundleError> {
-        Ok(u32::from_le_bytes(self.take(4)?.try_into().expect("4")))
+        Ok(u32::from_le_bytes(
+            self.take(size_of::<u32>())?.try_into().expect("4"),
+        ))
     }
     fn u64(&mut self) -> Result<u64, BundleError> {
-        Ok(u64::from_le_bytes(self.take(8)?.try_into().expect("8")))
+        Ok(u64::from_le_bytes(
+            self.take(size_of::<u64>())?.try_into().expect("8"),
+        ))
     }
     fn len(&mut self, max: usize, what: &'static str) -> Result<usize, BundleError> {
         let n = self.u32()? as usize;

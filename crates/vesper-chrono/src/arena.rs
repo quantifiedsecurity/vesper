@@ -26,7 +26,24 @@ use crate::ring::{FlightRecorder, RecordError};
 
 /// Delta image magic and version.
 pub const ARENA_DELTA_MAGIC: [u8; 8] = *b"VARENA\0\x02";
-const DIGEST_LEN: usize = 32;
+const DIGEST_LEN: usize = blake3::OUT_LEN;
+
+/// The shard lengths an arena allows (powers of two in between).
+pub(crate) const MIN_SHARD_LEN: usize = 64;
+pub(crate) const MAX_SHARD_LEN: usize = 1 << 20;
+
+// An encoded delta: the magic, then epoch `u64`, len `u64`, shard_len `u32`,
+// keyframe `u32` and the shard count `u32` at these offsets, then per shard
+// its index `u32` and bytes, then the digest.
+const DELTA_EPOCH_AT: usize = ARENA_DELTA_MAGIC.len();
+const DELTA_LEN_AT: usize = DELTA_EPOCH_AT + size_of::<u64>();
+const DELTA_SHARD_LEN_AT: usize = DELTA_LEN_AT + size_of::<u64>();
+const DELTA_KEYFRAME_AT: usize = DELTA_SHARD_LEN_AT + size_of::<u32>();
+const DELTA_COUNT_AT: usize = DELTA_KEYFRAME_AT + size_of::<u32>();
+const DELTA_HEADER_BYTES: usize = DELTA_COUNT_AT + size_of::<u32>();
+const SHARD_INDEX_BYTES: usize = size_of::<u32>();
+/// Header bytes assumed when reserving the encode buffer.
+const DELTA_PREALLOC_HEADER_BYTES: usize = 32;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ArenaError {
@@ -150,7 +167,10 @@ impl ArenaCheckpoint {
 impl ShardArena {
     pub fn new(len: usize, shard_len: usize) -> Result<Self, ArenaError> {
         let bad = ArenaError::BadGeometry { len, shard_len };
-        if !shard_len.is_power_of_two() || !(64..=1 << 20).contains(&shard_len) || len == 0 {
+        if !shard_len.is_power_of_two()
+            || !(MIN_SHARD_LEN..=MAX_SHARD_LEN).contains(&shard_len)
+            || len == 0
+        {
             return Err(bad);
         }
         let count = len.div_ceil(shard_len);
@@ -298,8 +318,11 @@ pub struct ArenaDelta {
 impl ArenaDelta {
     /// Versioned little-endian image with a BLAKE3 trailer.
     pub fn encode(&self) -> Vec<u8> {
-        let mut out =
-            Vec::with_capacity(32 + self.shards.len() * (4 + self.shard_len as usize) + DIGEST_LEN);
+        let mut out = Vec::with_capacity(
+            DELTA_PREALLOC_HEADER_BYTES
+                + self.shards.len() * (SHARD_INDEX_BYTES + self.shard_len as usize)
+                + DIGEST_LEN,
+        );
         out.extend_from_slice(&ARENA_DELTA_MAGIC);
         out.extend_from_slice(&self.epoch.to_le_bytes());
         out.extend_from_slice(&self.len.to_le_bytes());
@@ -318,29 +341,33 @@ impl ArenaDelta {
     /// Parse a delta image. Every shard must lie inside the arena and
     /// appear once; `max_shards` bounds the count before any allocation.
     pub fn decode(bytes: &[u8], max_shards: usize) -> Result<Self, ArenaError> {
-        const HEADER: usize = 8 + 8 + 8 + 4 + 4 + 4;
-        if bytes.len() < HEADER + DIGEST_LEN {
+        if bytes.len() < DELTA_HEADER_BYTES + DIGEST_LEN {
             return Err(ArenaError::Truncated);
         }
-        if bytes[..8] != ARENA_DELTA_MAGIC {
+        if bytes[..ARENA_DELTA_MAGIC.len()] != ARENA_DELTA_MAGIC {
             return Err(ArenaError::BadMagic);
         }
         let (body, digest) = bytes.split_at(bytes.len() - DIGEST_LEN);
         if blake3::hash(body).as_bytes() != digest {
             return Err(ArenaError::Corrupt);
         }
-        let u64_at = |at: usize| u64::from_le_bytes(body[at..at + 8].try_into().unwrap());
-        let u32_at = |at: usize| u32::from_le_bytes(body[at..at + 4].try_into().unwrap());
-        let epoch = u64_at(8);
-        let len = u64_at(16);
-        let shard_len = u32_at(24);
-        let keyframe = match u32_at(28) {
+        let u64_at =
+            |at: usize| u64::from_le_bytes(body[at..at + size_of::<u64>()].try_into().unwrap());
+        let u32_at =
+            |at: usize| u32::from_le_bytes(body[at..at + size_of::<u32>()].try_into().unwrap());
+        let epoch = u64_at(DELTA_EPOCH_AT);
+        let len = u64_at(DELTA_LEN_AT);
+        let shard_len = u32_at(DELTA_SHARD_LEN_AT);
+        let keyframe = match u32_at(DELTA_KEYFRAME_AT) {
             0 => false,
             1 => true,
             _ => return Err(ArenaError::BadMagic),
         };
-        let count = u32_at(32) as usize;
-        if !shard_len.is_power_of_two() || !(64..=1 << 20).contains(&shard_len) || len == 0 {
+        let count = u32_at(DELTA_COUNT_AT) as usize;
+        if !shard_len.is_power_of_two()
+            || !(MIN_SHARD_LEN..=MAX_SHARD_LEN).contains(&(shard_len as usize))
+            || len == 0
+        {
             return Err(ArenaError::BadGeometry {
                 len: len as usize,
                 shard_len: shard_len as usize,
@@ -350,10 +377,10 @@ impl ArenaDelta {
         if count > max_shards || count as u64 > total || (keyframe && count as u64 != total) {
             return Err(ArenaError::BadShard(count as u32));
         }
-        let entry = 4 + shard_len as usize;
+        let entry = SHARD_INDEX_BYTES + shard_len as usize;
         let expected = count
             .checked_mul(entry)
-            .and_then(|n| n.checked_add(HEADER))
+            .and_then(|n| n.checked_add(DELTA_HEADER_BYTES))
             .ok_or(ArenaError::Truncated)?;
         if body.len() < expected {
             return Err(ArenaError::Truncated);
@@ -364,12 +391,12 @@ impl ArenaDelta {
         let mut seen = std::collections::BTreeSet::new();
         let mut shards = Vec::with_capacity(count);
         for k in 0..count {
-            let at = HEADER + k * entry;
+            let at = DELTA_HEADER_BYTES + k * entry;
             let i = u32_at(at);
             if u64::from(i) >= total || !seen.insert(i) {
                 return Err(ArenaError::BadShard(i));
             }
-            shards.push((i, body[at + 4..at + entry].to_vec()));
+            shards.push((i, body[at + SHARD_INDEX_BYTES..at + entry].to_vec()));
         }
         Ok(Self {
             keyframe,
@@ -583,11 +610,24 @@ mod linux {
     use super::{TrackingProbe, WriteTracking};
     use std::io::{Read, Seek, SeekFrom, Write};
 
+    /// `CAP_SYS_PTRACE`, a bit of the `CapEff` mask.
+    const CAP_SYS_PTRACE: u32 = 19;
+    /// The page size the soft-dirty probe assumes (4 KiB).
+    const PAGE_BYTES: usize = 4096;
+    /// One `/proc/self/pagemap` entry per page.
+    const PAGEMAP_ENTRY_BYTES: usize = size_of::<u64>();
+    /// The soft-dirty bit of a pagemap entry.
+    const PM_SOFT_DIRTY_SHIFT: u32 = 55;
+    /// Written to `/proc/self/clear_refs`: clear the soft-dirty bits.
+    const CLEAR_REFS_SOFT_DIRTY: &[u8] = b"4";
+    /// An smaps line of a mapping with 4 KiB kernel pages.
+    const SMAPS_4K_PAGES: &str = "KernelPageSize:        4 kB";
+
     fn cap_sys_ptrace() -> Option<bool> {
         let status = std::fs::read_to_string("/proc/self/status").ok()?;
         let line = status.lines().find(|l| l.starts_with("CapEff:"))?;
         let caps = u64::from_str_radix(line.split_whitespace().nth(1)?, 16).ok()?;
-        Some(caps & (1 << 19) != 0)
+        Some(caps & (1 << CAP_SYS_PTRACE) != 0)
     }
 
     pub(super) fn userfaultfd() -> TrackingProbe {
@@ -614,33 +654,35 @@ mod linux {
     }
 
     #[repr(C, align(4096))]
-    struct Page([u8; 4096]);
+    struct Page([u8; PAGE_BYTES]);
 
     fn pagemap_entry(address: usize) -> std::io::Result<u64> {
         let mut f = std::fs::File::open("/proc/self/pagemap")?;
-        f.seek(SeekFrom::Start((address / 4096 * 8) as u64))?;
-        let mut b = [0u8; 8];
+        f.seek(SeekFrom::Start(
+            (address / PAGE_BYTES * PAGEMAP_ENTRY_BYTES) as u64,
+        ))?;
+        let mut b = [0u8; PAGEMAP_ENTRY_BYTES];
         f.read_exact(&mut b)?;
         Ok(u64::from_le_bytes(b))
     }
 
     pub(super) fn soft_dirty() -> TrackingProbe {
-        let mut page = Box::new(Page([0; 4096]));
+        let mut page = Box::new(Page([0; PAGE_BYTES]));
         page.0[0] = 1;
         let address = page.0.as_ptr() as usize;
         let result = (|| -> std::io::Result<(bool, bool)> {
             std::fs::OpenOptions::new()
                 .write(true)
                 .open("/proc/self/clear_refs")?
-                .write_all(b"4")?;
-            let cleared = pagemap_entry(address)? >> 55 & 1;
+                .write_all(CLEAR_REFS_SOFT_DIRTY)?;
+            let cleared = pagemap_entry(address)? >> PM_SOFT_DIRTY_SHIFT & 1;
             page.0[1] = std::hint::black_box(2);
-            let written = pagemap_entry(address)? >> 55 & 1;
+            let written = pagemap_entry(address)? >> PM_SOFT_DIRTY_SHIFT & 1;
             Ok((cleared == 0, written == 1))
         })();
         std::hint::black_box(&page);
         let page_size_ok = std::fs::read_to_string("/proc/self/smaps")
-            .map(|s| s.contains("KernelPageSize:        4 kB"))
+            .map(|s| s.contains(SMAPS_4K_PAGES))
             .unwrap_or(false);
         let (host_permits, detail) = match result {
             Ok((true, true)) => (

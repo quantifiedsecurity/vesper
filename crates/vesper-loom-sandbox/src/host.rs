@@ -27,6 +27,18 @@ mod bindings {
 use bindings::SandboxedStep;
 use bindings::vesper::sandbox::types as wit;
 
+/// Maximum native stack a guest may use, in bytes.
+const MAX_WASM_STACK_BYTES: usize = 1 << 20;
+
+/// SplitMix64 state increment (the golden-ratio "gamma").
+const SPLITMIX64_GAMMA: u64 = 0x9E37_79B9_7F4A_7C15;
+/// SplitMix64 finalizer: shift, multiplier, shift, multiplier, shift.
+const SPLITMIX64_SHIFT1: u32 = 30;
+const SPLITMIX64_MIX1: u64 = 0xBF58_476D_1CE4_E5B9;
+const SPLITMIX64_SHIFT2: u32 = 27;
+const SPLITMIX64_MIX2: u64 = 0x94D0_49BB_1331_11EB;
+const SPLITMIX64_SHIFT3: u32 = 31;
+
 /// Structured failure of a sandboxed step.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SandboxError {
@@ -155,7 +167,7 @@ impl SandboxHost {
             // enabled, so shared memories and atomics.wait are unavailable.
             .cranelift_nan_canonicalization(true)
             .relaxed_simd_deterministic(true)
-            .max_wasm_stack(1 << 20);
+            .max_wasm_stack(MAX_WASM_STACK_BYTES);
         let engine = Engine::new(&cfg).map_err(host_err)?;
         let mut linker = Linker::new(&engine);
         // All of WASI p2 is linked so that std-built components instantiate;
@@ -565,11 +577,11 @@ impl SplitMix64 {
     }
 
     pub(crate) fn next(&mut self) -> u64 {
-        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        self.0 = self.0.wrapping_add(SPLITMIX64_GAMMA);
         let mut z = self.0;
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        z ^ (z >> 31)
+        z = (z ^ (z >> SPLITMIX64_SHIFT1)).wrapping_mul(SPLITMIX64_MIX1);
+        z = (z ^ (z >> SPLITMIX64_SHIFT2)).wrapping_mul(SPLITMIX64_MIX2);
+        z ^ (z >> SPLITMIX64_SHIFT3)
     }
 }
 
@@ -577,7 +589,7 @@ impl rand_core::TryRng for SplitMix64 {
     type Error = Infallible;
 
     fn try_next_u32(&mut self) -> Result<u32, Infallible> {
-        Ok((self.next() >> 32) as u32)
+        Ok((self.next() >> u32::BITS) as u32)
     }
 
     fn try_next_u64(&mut self) -> Result<u64, Infallible> {
@@ -585,7 +597,7 @@ impl rand_core::TryRng for SplitMix64 {
     }
 
     fn try_fill_bytes(&mut self, dst: &mut [u8]) -> Result<(), Infallible> {
-        for chunk in dst.chunks_mut(8) {
+        for chunk in dst.chunks_mut(size_of::<u64>()) {
             let v = self.next().to_le_bytes();
             chunk.copy_from_slice(&v[..chunk.len()]);
         }
@@ -599,7 +611,7 @@ fn apply_determinism(b: &mut WasiCtxBuilder, d: &Determinism) {
     let mut seeds = SplitMix64::new(d.random_seed);
     let secure = seeds.next();
     let insecure = seeds.next();
-    let seed = (u128::from(seeds.next()) << 64) | u128::from(seeds.next());
+    let seed = (u128::from(seeds.next()) << u64::BITS) | u128::from(seeds.next());
     b.wall_clock(FixedWallClock(Duration::from_nanos(d.wall_clock_ns)))
         .monotonic_clock(FixedMonotonicClock(d.monotonic_ns))
         .secure_random(SplitMix64::new(secure))

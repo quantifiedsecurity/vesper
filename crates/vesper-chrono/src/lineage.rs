@@ -32,16 +32,24 @@ pub enum HopKind {
     Leak,
 }
 
+/// `hop_kind_tag` values: 0–3 are the design's; 4 and 5 are added here.
+const TAG_MINT: u8 = 0;
+const TAG_SINK_MOVE: u8 = 1;
+const TAG_CHANNEL_HANDOFF: u8 = 2;
+const TAG_UNPACK_DISCHARGE: u8 = 3;
+const TAG_PROJECTION: u8 = 4;
+const TAG_LEAK: u8 = 5;
+
 impl HopKind {
     /// Tags 0–3 are the design's `hop_kind_tag`; 4 and 5 are added here.
     pub fn tag(self) -> u8 {
         match self {
-            Self::Mint { .. } => 0,
-            Self::SinkMove => 1,
-            Self::ChannelHandoff { .. } => 2,
-            Self::UnpackDischarge => 3,
-            Self::Projection { .. } => 4,
-            Self::Leak => 5,
+            Self::Mint { .. } => TAG_MINT,
+            Self::SinkMove => TAG_SINK_MOVE,
+            Self::ChannelHandoff { .. } => TAG_CHANNEL_HANDOFF,
+            Self::UnpackDischarge => TAG_UNPACK_DISCHARGE,
+            Self::Projection { .. } => TAG_PROJECTION,
+            Self::Leak => TAG_LEAK,
         }
     }
     fn aux(self) -> u64 {
@@ -67,14 +75,14 @@ impl HopKind {
             }
         };
         match record.hop_kind_tag {
-            0 => Ok(Self::Mint {
+            TAG_MINT => Ok(Self::Mint {
                 parent: (aux != 0).then_some(aux),
             }),
-            1 => zero(Self::SinkMove),
-            2 => Ok(Self::ChannelHandoff { to_fiber: aux }),
-            3 => zero(Self::UnpackDischarge),
-            4 => Ok(Self::Projection { place_hash: aux }),
-            5 => zero(Self::Leak),
+            TAG_SINK_MOVE => zero(Self::SinkMove),
+            TAG_CHANNEL_HANDOFF => Ok(Self::ChannelHandoff { to_fiber: aux }),
+            TAG_UNPACK_DISCHARGE => zero(Self::UnpackDischarge),
+            TAG_PROJECTION => Ok(Self::Projection { place_hash: aux }),
+            TAG_LEAK => zero(Self::Leak),
             _ => Err(LineageError::MalformedRecord {
                 reason: "unknown hop kind tag",
             }),

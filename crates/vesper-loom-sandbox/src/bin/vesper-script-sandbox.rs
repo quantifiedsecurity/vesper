@@ -10,6 +10,13 @@ const ENTRY_INTERFACE: &str = "vesper:program/entry@0.1.0";
 const MAX_MEMORY_BYTES: usize = 64 * 1024 * 1024;
 const MAX_TABLE_ELEMENTS: usize = 100_000;
 const MAX_INSTANCES: usize = 16;
+/// Separates sandbox flags from the script's own arguments.
+const ARGS_SEPARATOR: &str = "--";
+const ALLOW_READ_FLAG: &str = "--allow-read";
+const ALLOW_WRITE_FLAG: &str = "--allow-write";
+const ALLOW_ENV_FLAG: &str = "--allow-env";
+/// Function exported by [`ENTRY_INTERFACE`] that runs the script.
+const ENTRY_MAIN_EXPORT: &str = "main";
 
 struct Host {
     ctx: WasiCtx,
@@ -57,23 +64,23 @@ fn run() -> Result<i32, String> {
     let mut mounts = std::collections::BTreeMap::new();
     loop {
         let flag = args.next().ok_or("missing -- before script arguments")?;
-        if flag == "--" {
+        if flag == ARGS_SEPARATOR {
             break;
         }
         let value = args
             .next()
             .ok_or_else(|| format!("{} requires a value", flag.to_string_lossy()))?;
         match flag.to_str() {
-            Some("--allow-read" | "--allow-write") => {
+            Some(ALLOW_READ_FLAG | ALLOW_WRITE_FLAG) => {
                 let host_path = PathBuf::from(value);
                 let guest = host_path
                     .to_str()
                     .ok_or("WASI preopen path is not UTF-8")?
                     .to_owned();
                 let write = mounts.entry(guest).or_insert(false);
-                *write |= flag == "--allow-write";
+                *write |= flag == ALLOW_WRITE_FLAG;
             }
-            Some("--allow-env") => {
+            Some(ALLOW_ENV_FLAG) => {
                 let key = utf8(value)?;
                 if key.is_empty() || key.contains(['=', '\0']) {
                     return Err("invalid environment name".into());
@@ -123,7 +130,7 @@ fn run() -> Result<i32, String> {
         .get_export_index(&mut store, None, ENTRY_INTERFACE)
         .ok_or("missing Vesper entry interface")?;
     let func = instance
-        .get_export_index(&mut store, Some(&interface), "main")
+        .get_export_index(&mut store, Some(&interface), ENTRY_MAIN_EXPORT)
         .and_then(|main| instance.get_func(&mut store, main))
         .ok_or("missing script main export")?;
     let mut results = vec![Val::Bool(false); func.ty(&store).results().len()];

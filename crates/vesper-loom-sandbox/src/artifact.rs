@@ -9,6 +9,11 @@
 use serde::{Deserialize, Serialize};
 use wasmparser::{Encoding, Parser, Payload};
 
+/// Import namespace of WASI preview1 (`wasm32-wasip1`) core modules.
+const WASI_PREVIEW1_MODULE: &str = "wasi_snapshot_preview1";
+/// Import namespace of the pre-preview1 WASI snapshot.
+const WASI_UNSTABLE_MODULE: &str = "wasi_unstable";
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ArtifactKind {
     /// A component-model binary (the only kind this host runs).
@@ -46,7 +51,8 @@ pub fn classify(bytes: &[u8]) -> ArtifactKind {
             Payload::ImportSection(reader) => {
                 for import in reader.into_imports() {
                     let Ok(import) = import else { break };
-                    if import.module == "wasi_snapshot_preview1" || import.module == "wasi_unstable"
+                    if import.module == WASI_PREVIEW1_MODULE
+                        || import.module == WASI_UNSTABLE_MODULE
                     {
                         return ArtifactKind::Preview1Module;
                     }

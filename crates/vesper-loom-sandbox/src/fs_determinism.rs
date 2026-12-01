@@ -33,6 +33,9 @@ use wasmtime_wasi::p2::bindings::filesystem::types::{
 /// registers, or the definitions would not shadow it (checked by tests).
 pub(crate) const FILESYSTEM_TYPES: &str = "wasi:filesystem/types@0.2.12";
 
+/// Nanoseconds in one second, for splitting the wall clock into a `Datetime`.
+const NANOS_PER_SECOND: u64 = 1_000_000_000;
+
 /// Per-run state backing the normalized views.
 #[derive(Default)]
 pub(crate) struct FsNormalizer {
@@ -45,8 +48,8 @@ impl FsNormalizer {
     pub(crate) fn new(wall_clock_ns: u64) -> Self {
         Self {
             timestamp: Some(Datetime {
-                seconds: wall_clock_ns / 1_000_000_000,
-                nanoseconds: (wall_clock_ns % 1_000_000_000) as u32,
+                seconds: wall_clock_ns / NANOS_PER_SECOND,
+                nanoseconds: (wall_clock_ns % NANOS_PER_SECOND) as u32,
             }),
             ..Self::default()
         }

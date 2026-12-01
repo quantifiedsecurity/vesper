@@ -62,7 +62,14 @@ pub const CHECKPOINT_MAGIC: [u8; 8] = *b"VCHKPT\0\x01";
 pub const CHECKPOINT_VERSION: u16 = 2;
 /// Images of this version carry no byte image; still decoded.
 pub const CHECKPOINT_VERSION_1: u16 = 1;
-const DIGEST_LEN: usize = 32;
+const DIGEST_LEN: usize = blake3::OUT_LEN;
+/// The byte before an optional section (the stack shape, the image).
+const SECTION_ABSENT: u8 = 0;
+const SECTION_PRESENT: u8 = 1;
+/// A stack-shape word: slot `u64` and target `i64`.
+const STACK_WORD_BYTES: usize = 2 * size_of::<u64>();
+/// Bytes per journal entry assumed when bounding the journal's preallocation.
+const JOURNAL_PREALLOC_ENTRY_BYTES: usize = 45;
 
 /// A park request with its evidence slot named by depth.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -82,19 +89,24 @@ pub enum ResumeTag {
     Cancelled,
 }
 
+/// The image's tags for a [`ResumeTag`].
+const RESUME_VALUE: u8 = 0;
+const RESUME_ERROR: u8 = 1;
+const RESUME_CANCELLED: u8 = 2;
+
 impl ResumeTag {
     fn to_u8(self) -> u8 {
         match self {
-            Self::Value => 0,
-            Self::Error => 1,
-            Self::Cancelled => 2,
+            Self::Value => RESUME_VALUE,
+            Self::Error => RESUME_ERROR,
+            Self::Cancelled => RESUME_CANCELLED,
         }
     }
     fn from_u8(b: u8) -> Option<Self> {
         Some(match b {
-            0 => Self::Value,
-            1 => Self::Error,
-            2 => Self::Cancelled,
+            RESUME_VALUE => Self::Value,
+            RESUME_ERROR => Self::Error,
+            RESUME_CANCELLED => Self::Cancelled,
             _ => return None,
         })
     }
@@ -291,13 +303,19 @@ impl Reader<'_> {
         Ok(self.take(1)?[0])
     }
     fn u16(&mut self) -> Result<u16, CheckpointError> {
-        Ok(u16::from_le_bytes(self.take(2)?.try_into().unwrap()))
+        Ok(u16::from_le_bytes(
+            self.take(size_of::<u16>())?.try_into().unwrap(),
+        ))
     }
     fn u32(&mut self) -> Result<u32, CheckpointError> {
-        Ok(u32::from_le_bytes(self.take(4)?.try_into().unwrap()))
+        Ok(u32::from_le_bytes(
+            self.take(size_of::<u32>())?.try_into().unwrap(),
+        ))
     }
     fn u64(&mut self) -> Result<u64, CheckpointError> {
-        Ok(u64::from_le_bytes(self.take(8)?.try_into().unwrap()))
+        Ok(u64::from_le_bytes(
+            self.take(size_of::<u64>())?.try_into().unwrap(),
+        ))
     }
     fn len(&mut self, what: &'static str, max: usize) -> Result<usize, CheckpointError> {
         let len = self.u32()? as usize;
@@ -340,9 +358,9 @@ impl ActivationCheckpoint {
             out.extend_from_slice(frame);
         }
         match &self.stack {
-            None => out.push(0),
+            None => out.push(SECTION_ABSENT),
             Some(shape) => {
-                out.push(1);
+                out.push(SECTION_PRESENT);
                 out.extend_from_slice(&shape.anchor.to_le_bytes());
                 out.extend_from_slice(&(shape.words.len() as u32).to_le_bytes());
                 for (slot, target) in &shape.words {
@@ -360,9 +378,9 @@ impl ActivationCheckpoint {
             out.extend_from_slice(&e.data);
         }
         match &self.image {
-            None => out.push(0),
+            None => out.push(SECTION_ABSENT),
             Some(image) => {
-                out.push(1);
+                out.push(SECTION_PRESENT);
                 out.extend_from_slice(&(image.len() as u32).to_le_bytes());
                 out.extend_from_slice(image);
             }
@@ -389,7 +407,10 @@ impl ActivationCheckpoint {
         if blake3::hash(body).as_bytes() != digest {
             return Err(CheckpointError::Corrupt);
         }
-        let mut r = Reader { bytes: body, at: 8 };
+        let mut r = Reader {
+            bytes: body,
+            at: CHECKPOINT_MAGIC.len(),
+        };
         let version = r.u16()?;
         if version != CHECKPOINT_VERSION && version != CHECKPOINT_VERSION_1 {
             return Err(CheckpointError::UnsupportedVersion(version));
@@ -405,11 +426,11 @@ impl ActivationCheckpoint {
         let n = r.len("data", limits.max_data_bytes)?;
         let data = r.take(n)?.to_vec();
         let stack = match r.u8()? {
-            0 => None,
-            1 => {
+            SECTION_ABSENT => None,
+            SECTION_PRESENT => {
                 let anchor = r.u64()?;
                 let n = r.len("stack words", limits.max_stack_words)?;
-                let mut words = Vec::with_capacity(n.min(r.bytes.len() / 16));
+                let mut words = Vec::with_capacity(n.min(r.bytes.len() / STACK_WORD_BYTES));
                 for _ in 0..n {
                     words.push((r.u64()?, r.u64()? as i64));
                 }
@@ -418,7 +439,7 @@ impl ActivationCheckpoint {
             b => return Err(CheckpointError::BadFlag(b)),
         };
         let n = r.len("journal", limits.max_journal)?;
-        let mut journal = Vec::with_capacity(n.min(r.bytes.len() / 45));
+        let mut journal = Vec::with_capacity(n.min(r.bytes.len() / JOURNAL_PREALLOC_ENTRY_BYTES));
         for _ in 0..n {
             let park = r.park()?;
             let tag = r.u8()?;
@@ -437,8 +458,8 @@ impl ActivationCheckpoint {
             None
         } else {
             match r.u8()? {
-                0 => None,
-                1 => {
+                SECTION_ABSENT => None,
+                SECTION_PRESENT => {
                     let n = r.len("image", limits.max_image_bytes)?;
                     Some(r.take(n)?.to_vec())
                 }

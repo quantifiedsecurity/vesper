@@ -58,16 +58,20 @@ const FLOWS: [Flow; 10] = [
 #[cfg(vesper_port)]
 pub(crate) fn decode(bitness: u32, bytes: &[u8], ip: u64) -> Option<Insn> {
     /// Words of the Vesper result: length, flow class, far flag, target.
+    const RESULT_LEN: usize = 0;
+    const RESULT_FLOW: usize = 1;
+    const RESULT_FAR: usize = 2;
+    const RESULT_TARGET: usize = 3;
     const RESULT_WORDS: usize = 4;
     let mut w = [0u64; RESULT_WORDS];
     if crate::port::vesper::x86_decode(bytes, u64::from(bitness), ip, &mut w) == 0 {
         return None;
     }
     Some(Insn {
-        len: w[0] as u8,
-        flow: FLOWS[w[1] as usize],
-        far: w[2] != 0,
-        target: w[3],
+        len: w[RESULT_LEN] as u8,
+        flow: FLOWS[w[RESULT_FLOW] as usize],
+        far: w[RESULT_FAR] != 0,
+        target: w[RESULT_TARGET],
     })
 }
 

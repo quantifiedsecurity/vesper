@@ -24,6 +24,99 @@ pub const PSB_BYTES: [u8; 16] = [
     0x02, 0x82, 0x02, 0x82, 0x02, 0x82, 0x02, 0x82, 0x02, 0x82, 0x02, 0x82, 0x02, 0x82, 0x02, 0x82,
 ];
 
+// Packet header bytes (Intel SDM Vol. 3C, "Intel Processor Trace", packet
+// definitions).
+/// PAD.
+const PT_PAD: u8 = 0x00;
+/// The escape of the extended (two-byte) opcodes.
+const PT_EXT: u8 = 0x02;
+const PT_TSC: u8 = 0x19;
+const PT_MTC: u8 = 0x59;
+const PT_MODE: u8 = 0x99;
+/// Bit 0 of a short TNT header is 0.
+const SHORT_TNT_MASK: u8 = 0b1;
+/// A CYC header has bits 1:0 set.
+const CYC_MASK: u8 = 0b11;
+/// The Exp bit of a CYC header: another CYC byte follows.
+const CYC_EXP: u8 = 0b100;
+/// Where the cycle count starts in a CYC header.
+const CYC_HEADER_SHIFT: u32 = 3;
+/// Cycle-count bits in a CYC header.
+const CYC_HEADER_BITS: u32 = 5;
+/// Cycle-count bits in each further CYC byte (bits 7:1).
+const CYC_CHUNK_BITS: u32 = 7;
+/// Bit 0 of a further CYC byte: another byte follows.
+const CYC_MORE: u8 = 1;
+
+/// The opcode bits of an IP packet header (bits 4:0).
+const IP_OPCODE_MASK: u8 = 0x1f;
+/// IPBytes, bits 7:5 of an IP packet header.
+const IP_BYTES_SHIFT: u32 = 5;
+const PT_TIP: u8 = 0x0d;
+const PT_TIP_PGE: u8 = 0x11;
+const PT_TIP_PGD: u8 = 0x01;
+const PT_FUP: u8 = 0x1d;
+
+// Extended opcodes (the byte after [`PT_EXT`]).
+const EXT_PSB: u8 = 0x82;
+const EXT_PSBEND: u8 = 0x23;
+const EXT_OVF: u8 = 0xf3;
+const EXT_TRACE_STOP: u8 = 0x83;
+const EXT_LONG_TNT: u8 = 0xa3;
+const EXT_PIP: u8 = 0x43;
+const EXT_CBR: u8 = 0x03;
+const EXT_TMA: u8 = 0x73;
+
+// Packet lengths in bytes.
+const TSC_LEN: usize = 8;
+const MTC_LEN: usize = 2;
+const MODE_LEN: usize = 2;
+/// An extended packet's two opcode bytes, the whole of PSBEND, OVF and
+/// TraceStop.
+const EXT_LEN: usize = 2;
+const LONG_TNT_LEN: usize = 8;
+const PIP_LEN: usize = 8;
+const CBR_LEN: usize = 4;
+const TMA_LEN: usize = 7;
+
+/// The header of a packet without an extended opcode; its payload follows.
+const HEADER_LEN: usize = 1;
+/// The byte of an extended packet that holds its opcode.
+const EXT_OPCODE_BYTE: usize = 1;
+/// The leaf of a MODE packet, bits 7:5 of its payload.
+const MODE_LEAF_SHIFT: u32 = 5;
+const MODE_LEAF_EXEC: u8 = 0b000;
+const MODE_LEAF_TSX: u8 = 0b001;
+/// Reserved bits 4:2 of a MODE.Exec or MODE.TSX payload.
+const MODE_RESERVED: u8 = 0b1_1100;
+/// MODE.Exec CS.L and CS.D; MODE.TSX InTX and TXAbort.
+const MODE_CS_L: u8 = 1 << 0;
+const MODE_CS_D: u8 = 1 << 1;
+const MODE_IN_TX: u8 = 1 << 0;
+const MODE_TX_ABORT: u8 = 1 << 1;
+/// The NR (non-root) bit of a PIP payload; bits 47:1 are CR3\[51:5\].
+const PIP_NR: u64 = 1;
+const PIP_CR3_SHIFT: u32 = 4;
+/// CBR: the core:bus ratio byte and the reserved byte after it.
+const CBR_RATIO: usize = 2;
+const CBR_RESERVED: usize = 3;
+/// TMA: CTC\[15:0\], a reserved byte, then the fast counter's low byte and
+/// its bit 8.
+const TMA_CTC_LO: usize = 2;
+const TMA_CTC_HI: usize = 3;
+const TMA_RESERVED: usize = 4;
+const TMA_FC_LO: usize = 5;
+const TMA_FC_HI: usize = 6;
+/// The fast counter's bit 8, bit 0 of [`TMA_FC_HI`]; the rest is reserved.
+const TMA_FC_BIT8: u8 = 1;
+
+/// The most branches a long TNT carries.
+const MAX_LONG_TNT_BITS: usize = 47;
+/// The IP bits a 48-bit IP payload carries.
+const IP48_MASK: u64 = 0xffff_ffff_ffff;
+/// Sign-extends a 48-bit IP to 64 bits.
+const SEXT48_SHIFT: u32 = 16;
+
 /// Which IP-carrying packet a [`PtPacket::Ip`] is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum IpPacketKind {
@@ -91,10 +184,10 @@ impl IpCompression {
     pub fn apply(self, payload: u64, last_ip: u64) -> Option<u64> {
         Some(match self {
             Self::Suppressed => return None,
-            Self::Update16 => (last_ip & !0xffff) | (payload & 0xffff),
-            Self::Update32 => (last_ip & !0xffff_ffff) | (payload & 0xffff_ffff),
-            Self::Sext48 => (((payload << 16) as i64) >> 16) as u64,
-            Self::Update48 => (last_ip & !0xffff_ffff_ffff) | (payload & 0xffff_ffff_ffff),
+            Self::Update16 => (last_ip & !u64::from(u16::MAX)) | (payload & u64::from(u16::MAX)),
+            Self::Update32 => (last_ip & !u64::from(u32::MAX)) | (payload & u64::from(u32::MAX)),
+            Self::Sext48 => (((payload << SEXT48_SHIFT) as i64) >> SEXT48_SHIFT) as u64,
+            Self::Update48 => (last_ip & !IP48_MASK) | (payload & IP48_MASK),
             Self::Full => payload,
         })
     }
@@ -116,7 +209,7 @@ impl Tnt {
             .map(move |i| (self.bits >> i) & 1 == 1)
     }
     pub fn from_bools(taken: &[bool]) -> Option<Self> {
-        if taken.is_empty() || taken.len() > 47 {
+        if taken.is_empty() || taken.len() > MAX_LONG_TNT_BITS {
             return None;
         }
         let bits = taken.iter().fold(0u64, |acc, t| (acc << 1) | u64::from(*t));
@@ -308,20 +401,20 @@ impl<'a> PtDecoder<'a> {
         bytes
             .iter()
             .rev()
-            .fold(0u64, |acc, b| (acc << 8) | u64::from(*b))
+            .fold(0u64, |acc, b| (acc << u8::BITS) | u64::from(*b))
     }
 
     fn decode_one(&mut self) -> Result<PtPacketAt, PtError> {
         let offset = self.pos;
         let b0 = self.bytes[offset];
         let (packet, len) = match b0 {
-            0x00 => (PtPacket::Pad, 1),
-            0x02 => self.decode_extended(offset)?,
-            b if b & 1 == 0 => {
+            PT_PAD => (PtPacket::Pad, 1),
+            PT_EXT => self.decode_extended(offset)?,
+            b if b & SHORT_TNT_MASK == 0 => {
                 // Short TNT: payload bits [7:1], stop bit is the highest set
                 // bit; `b != 0x02` and `b != 0` leave at least one TNT bit.
                 let payload = b >> 1;
-                let stop = 7 - payload.leading_zeros() as u8; // bit index in payload
+                let stop = (u8::BITS - 1) as u8 - payload.leading_zeros() as u8; // bit index in payload
                 if stop == 0 {
                     return Err(PtError::UnknownPacket { offset, byte: b });
                 }
@@ -331,60 +424,61 @@ impl<'a> PtDecoder<'a> {
                 };
                 (PtPacket::Tnt { tnt, long: false }, 1)
             }
-            b if b & 0b11 == 0b11 => self.decode_cyc(offset)?,
-            0x19 => {
-                let p = self.need(offset, 8)?;
+            b if b & CYC_MASK == CYC_MASK => self.decode_cyc(offset)?,
+            PT_TSC => {
+                let p = self.need(offset, TSC_LEN)?;
                 (
                     PtPacket::Tsc {
-                        tsc: Self::le(&p[1..8]),
+                        tsc: Self::le(&p[HEADER_LEN..TSC_LEN]),
                     },
-                    8,
+                    TSC_LEN,
                 )
             }
-            0x59 => {
-                let p = self.need(offset, 2)?;
-                (PtPacket::Mtc { ctc: p[1] }, 2)
+            PT_MTC => {
+                let p = self.need(offset, MTC_LEN)?;
+                (PtPacket::Mtc { ctc: p[HEADER_LEN] }, MTC_LEN)
             }
-            0x99 => {
-                let p = self.need(offset, 2)?;
-                let leaf = p[1] >> 5;
+            PT_MODE => {
+                let p = self.need(offset, MODE_LEN)?;
+                let mode = p[HEADER_LEN];
+                let leaf = mode >> MODE_LEAF_SHIFT;
                 let packet = match leaf {
-                    0b000 => {
-                        if p[1] & 0b1_1100 != 0 {
+                    MODE_LEAF_EXEC => {
+                        if mode & MODE_RESERVED != 0 {
                             return Err(PtError::ReservedBits { offset });
                         }
                         PtPacket::ModeExec {
-                            cs_l: p[1] & 1 == 1,
-                            cs_d: p[1] & 2 == 2,
+                            cs_l: mode & MODE_CS_L == MODE_CS_L,
+                            cs_d: mode & MODE_CS_D == MODE_CS_D,
                         }
                     }
-                    0b001 => {
-                        if p[1] & 0b1_1100 != 0 {
+                    MODE_LEAF_TSX => {
+                        if mode & MODE_RESERVED != 0 {
                             return Err(PtError::ReservedBits { offset });
                         }
                         PtPacket::ModeTsx {
-                            in_tx: p[1] & 1 == 1,
-                            tx_abort: p[1] & 2 == 2,
+                            in_tx: mode & MODE_IN_TX == MODE_IN_TX,
+                            tx_abort: mode & MODE_TX_ABORT == MODE_TX_ABORT,
                         }
                     }
                     leaf => return Err(PtError::ReservedMode { offset, leaf }),
                 };
-                (packet, 2)
+                (packet, MODE_LEN)
             }
             b => {
-                let kind = match b & 0x1f {
-                    0x0d => IpPacketKind::Tip,
-                    0x11 => IpPacketKind::TipPge,
-                    0x01 => IpPacketKind::TipPgd,
-                    0x1d => IpPacketKind::Fup,
+                let kind = match b & IP_OPCODE_MASK {
+                    PT_TIP => IpPacketKind::Tip,
+                    PT_TIP_PGE => IpPacketKind::TipPge,
+                    PT_TIP_PGD => IpPacketKind::TipPgd,
+                    PT_FUP => IpPacketKind::Fup,
                     _ => return Err(PtError::UnknownPacket { offset, byte: b }),
                 };
-                let ip_bytes = b >> 5;
+                let ip_bytes = b >> IP_BYTES_SHIFT;
                 let compression = IpCompression::from_ip_bytes(ip_bytes)
                     .ok_or(PtError::ReservedIpBytes { offset, ip_bytes })?;
                 let n = compression.payload_len();
-                let p = self.need(offset, 1 + n)?;
-                let ip = compression.apply(Self::le(&p[1..]), self.last_ip);
+                let p = self.need(offset, HEADER_LEN + n)?;
+                let ip = compression.apply(Self::le(&p[HEADER_LEN..]), self.last_ip);
                 if let Some(ip) = ip {
                     self.last_ip = ip;
                 }
@@ -394,7 +488,7 @@ impl<'a> PtDecoder<'a> {
                         compression,
                         ip,
                     },
-                    1 + n,
+                    HEADER_LEN + n,
                 )
             }
         };
@@ -406,26 +500,26 @@ impl<'a> PtDecoder<'a> {
     }
 
     fn decode_extended(&mut self, offset: usize) -> Result<(PtPacket, usize), PtError> {
-        let p = self.need(offset, 2)?;
-        Ok(match p[1] {
-            0x82 => {
-                let p = self.need(offset, 16)?;
+        let p = self.need(offset, EXT_LEN)?;
+        Ok(match p[EXT_OPCODE_BYTE] {
+            EXT_PSB => {
+                let p = self.need(offset, PSB_BYTES.len())?;
                 if p != PSB_BYTES {
                     return Err(PtError::MalformedPsb { offset });
                 }
                 self.last_ip = 0;
-                (PtPacket::Psb, 16)
+                (PtPacket::Psb, PSB_BYTES.len())
             }
-            0x23 => (PtPacket::PsbEnd, 2),
-            0xf3 => (PtPacket::Ovf, 2),
-            0x83 => (PtPacket::TraceStop, 2),
-            0xa3 => {
-                let p = self.need(offset, 8)?;
-                let payload = Self::le(&p[2..8]);
+            EXT_PSBEND => (PtPacket::PsbEnd, EXT_LEN),
+            EXT_OVF => (PtPacket::Ovf, EXT_LEN),
+            EXT_TRACE_STOP => (PtPacket::TraceStop, EXT_LEN),
+            EXT_LONG_TNT => {
+                let p = self.need(offset, LONG_TNT_LEN)?;
+                let payload = Self::le(&p[EXT_LEN..LONG_TNT_LEN]);
                 if payload == 0 {
                     return Err(PtError::EmptyTnt { offset });
                 }
-                let stop = 63 - payload.leading_zeros() as u8;
+                let stop = (u64::BITS - 1) as u8 - payload.leading_zeros() as u8;
                 if stop == 0 {
                     return Err(PtError::EmptyTnt { offset });
                 }
@@ -433,37 +527,43 @@ impl<'a> PtDecoder<'a> {
                     bits: payload & ((1u64 << stop) - 1),
                     count: stop,
                 };
-                (PtPacket::Tnt { tnt, long: true }, 8)
+                (PtPacket::Tnt { tnt, long: true }, LONG_TNT_LEN)
             }
-            0x43 => {
-                let p = self.need(offset, 8)?;
-                let payload = Self::le(&p[2..8]);
+            EXT_PIP => {
+                let p = self.need(offset, PIP_LEN)?;
+                let payload = Self::le(&p[EXT_LEN..PIP_LEN]);
                 (
                     PtPacket::Pip {
-                        cr3: (payload & !1) << 4,
-                        non_root: payload & 1 == 1,
+                        cr3: (payload & !PIP_NR) << PIP_CR3_SHIFT,
+                        non_root: payload & PIP_NR == PIP_NR,
                     },
-                    8,
+                    PIP_LEN,
                 )
             }
-            0x03 => {
-                let p = self.need(offset, 4)?;
-                if p[3] != 0 {
+            EXT_CBR => {
+                let p = self.need(offset, CBR_LEN)?;
+                if p[CBR_RESERVED] != 0 {
                     return Err(PtError::ReservedBits { offset });
                 }
-                (PtPacket::Cbr { ratio: p[2] }, 4)
+                (
+                    PtPacket::Cbr {
+                        ratio: p[CBR_RATIO],
+                    },
+                    CBR_LEN,
+                )
             }
-            0x73 => {
-                let p = self.need(offset, 7)?;
-                if p[4] != 0 || p[6] & !1 != 0 {
+            EXT_TMA => {
+                let p = self.need(offset, TMA_LEN)?;
+                if p[TMA_RESERVED] != 0 || p[TMA_FC_HI] & !TMA_FC_BIT8 != 0 {
                     return Err(PtError::ReservedBits { offset });
                 }
                 (
                     PtPacket::Tma {
-                        ctc: u16::from_le_bytes([p[2], p[3]]),
-                        fast_counter: u16::from(p[5]) | (u16::from(p[6] & 1) << 8),
+                        ctc: u16::from_le_bytes([p[TMA_CTC_LO], p[TMA_CTC_HI]]),
+                        fast_counter: u16::from(p[TMA_FC_LO])
+                            | (u16::from(p[TMA_FC_HI] & TMA_FC_BIT8) << u8::BITS),
                     },
-                    7,
+                    TMA_LEN,
                 )
             }
             opcode => return Err(PtError::UnknownExtended { offset, opcode }),
@@ -472,21 +572,23 @@ impl<'a> PtDecoder<'a> {
 
     fn decode_cyc(&self, offset: usize) -> Result<(PtPacket, usize), PtError> {
         let b0 = self.bytes[offset];
-        let mut cycles = u64::from(b0 >> 3);
-        let mut shift = 5u32;
+        let mut cycles = u64::from(b0 >> CYC_HEADER_SHIFT);
+        let mut shift = CYC_HEADER_BITS;
         let mut len = 1usize;
-        let mut more = b0 & 0b100 != 0;
+        let mut more = b0 & CYC_EXP != 0;
         while more {
             let p = self.need(offset, len + 1)?;
             let b = p[len];
             let chunk = u64::from(b >> 1);
-            if shift >= 64 || (shift > 57 && chunk >> (64 - shift) != 0) {
+            if shift >= u64::BITS
+                || (shift > u64::BITS - CYC_CHUNK_BITS && chunk >> (u64::BITS - shift) != 0)
+            {
                 return Err(PtError::CycOverflow { offset });
             }
             cycles |= chunk << shift;
-            shift += 7;
+            shift += CYC_CHUNK_BITS;
             len += 1;
-            more = b & 1 == 1;
+            more = b & CYC_MORE == CYC_MORE;
         }
         Ok((PtPacket::Cyc { cycles }, len))
     }

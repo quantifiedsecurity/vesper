@@ -41,7 +41,14 @@ pub const TRACE_CURSOR_BYTES: usize = 12;
 pub const OBLIGATION_HOP_BYTES: usize = 24;
 pub const INOUT_WRITE_BYTES: usize = 16;
 pub const OBLIGATION_RECORD_BYTES: usize = 24;
-pub const DIGEST_BYTES: usize = 32;
+pub const DIGEST_BYTES: usize = blake3::OUT_LEN;
+
+/// The names of the wire layouts.
+const HEADER_LAYOUT: &str = "ChronoEventWireHeader";
+const CURSOR_LAYOUT: &str = "TraceCursorWire";
+const HOP_LAYOUT: &str = "ObligationHopWire";
+const INOUT_LAYOUT: &str = "InoutWriteWire";
+const OBLIGATION_LAYOUT: &str = "ObligationRecordWire";
 
 fn u(bits: u16) -> WireType {
     WireType::Integer(Integer::unsigned(bits, Endian::Little))
@@ -51,7 +58,7 @@ fn u(bits: u16) -> WireType {
 pub fn declarations() -> Vec<Declaration> {
     vec![
         Declaration::new(
-            "ChronoEventWireHeader",
+            HEADER_LAYOUT,
             vec![
                 Field::new("lamport_seq", u(64)),
                 Field::new("fiber_id", u(64)),
@@ -62,14 +69,14 @@ pub fn declarations() -> Vec<Declaration> {
             ],
         ),
         Declaration::new(
-            "TraceCursorWire",
+            CURSOR_LAYOUT,
             vec![
                 Field::new("epoch_id", u(32)),
                 Field::new("lamport_seq", u(64)),
             ],
         ),
         Declaration::new(
-            "ObligationHopWire",
+            HOP_LAYOUT,
             vec![
                 Field::new("lamport_seq", u(64)),
                 Field::new("fiber_id", u(64)),
@@ -79,7 +86,7 @@ pub fn declarations() -> Vec<Declaration> {
             ],
         ),
         Declaration::new(
-            "InoutWriteWire",
+            INOUT_LAYOUT,
             vec![
                 Field::new("place_hash", u(64)),
                 Field::new("source_span_id", u(32)),
@@ -87,7 +94,7 @@ pub fn declarations() -> Vec<Declaration> {
             ],
         ),
         Declaration::new(
-            "ObligationRecordWire",
+            OBLIGATION_LAYOUT,
             vec![
                 Field::new("obligation_id", u(64)),
                 Field::new("aux", u(64)),
@@ -114,11 +121,11 @@ impl ChronoLayouts {
         let registry = Registry::new(declarations()).expect("Chrono wire declarations are valid");
         let compile = |name: &str| registry.compile(name).expect("Chrono wire layout compiles");
         Self {
-            header: compile("ChronoEventWireHeader"),
-            cursor: compile("TraceCursorWire"),
-            hop: compile("ObligationHopWire"),
-            inout: compile("InoutWriteWire"),
-            obligation: compile("ObligationRecordWire"),
+            header: compile(HEADER_LAYOUT),
+            cursor: compile(CURSOR_LAYOUT),
+            hop: compile(HOP_LAYOUT),
+            inout: compile(INOUT_LAYOUT),
+            obligation: compile(OBLIGATION_LAYOUT),
         }
     }
 }

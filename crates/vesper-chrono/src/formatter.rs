@@ -42,6 +42,22 @@ use std::fmt;
 pub const FRAME_LEN: usize = 16;
 /// A full-frame synchronisation packet.
 pub const FSYNC: [u8; 4] = [0xFF, 0xFF, 0xFF, 0x7F];
+/// The null trace source ID (padding).
+const NULL_ID: u8 = 0x00;
+/// The flush-response trace source ID.
+const FLUSH_ID: u8 = 0x7B;
+/// The trigger trace source ID.
+const TRIGGER_ID: u8 = 0x7D;
+/// The reserved trace source IDs, apart from [`FLUSH_ID`] and [`TRIGGER_ID`].
+const RESERVED_IDS: std::ops::RangeInclusive<u8> = 0x70..=0x7F;
+/// Bit 0 of a flag-carrying byte: set for an ID change.
+const ID_CHANGE_FLAG: u8 = 1;
+/// The flag-carrying bytes 0, 2, …, 12, each followed by a data byte.
+const PAIRED_FLAG_BYTES: usize = 7;
+/// The last flag-carrying byte, with no data byte after it.
+const LAST_FLAG_BYTE: usize = 14;
+/// The byte of a frame that holds the auxiliary bits.
+const AUX_BYTE: usize = 15;
 
 /// Where frames start in the input.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -130,8 +146,8 @@ impl State<'_> {
     fn emit(&mut self, byte: u8) -> Result<(), FormatterError> {
         match self.id {
             None => self.out.unattributed += 1,
-            Some(0) => self.out.padding += 1,
-            Some(0x7B | 0x7D) => self.out.control += 1,
+            Some(NULL_ID) => self.out.padding += 1,
+            Some(FLUSH_ID | TRIGGER_ID) => self.out.control += 1,
             Some(id) => {
                 self.total += 1;
                 if self.total > self.limits.max_output {
@@ -146,18 +162,18 @@ impl State<'_> {
     }
     fn set_id(&mut self, offset: usize, byte: u8) -> Result<(), FormatterError> {
         let id = byte >> 1;
-        if (0x70..=0x7F).contains(&id) && id != 0x7B && id != 0x7D {
+        if RESERVED_IDS.contains(&id) && id != FLUSH_ID && id != TRIGGER_ID {
             return Err(FormatterError::ReservedId { offset, id });
         }
         self.id = Some(id);
         Ok(())
     }
     fn frame(&mut self, at: usize, f: &[u8]) -> Result<(), FormatterError> {
-        let aux = f[15];
-        for n in 0..7 {
+        let aux = f[AUX_BYTE];
+        for n in 0..PAIRED_FLAG_BYTES {
             let b = f[2 * n];
             let flag = (aux >> n) & 1;
-            if b & 1 == 1 {
+            if b & ID_CHANGE_FLAG != 0 {
                 if flag == 1 {
                     // The next byte still belongs to the previous ID.
                     self.emit(f[2 * n + 1])?;
@@ -167,23 +183,61 @@ impl State<'_> {
                     self.emit(f[2 * n + 1])?;
                 }
             } else {
-                self.emit((b & 0xFE) | flag)?;
+                self.emit((b & !ID_CHANGE_FLAG) | flag)?;
                 self.emit(f[2 * n + 1])?;
             }
         }
-        let b = f[14];
-        let flag = aux >> 7;
-        if b & 1 == 1 {
+        let b = f[LAST_FLAG_BYTE];
+        let flag = aux >> PAIRED_FLAG_BYTES;
+        if b & ID_CHANGE_FLAG != 0 {
             if flag != 0 {
-                return Err(FormatterError::BadAuxBit { offset: at + 15 });
+                return Err(FormatterError::BadAuxBit {
+                    offset: at + AUX_BYTE,
+                });
             }
-            self.set_id(at + 14, b)?;
+            self.set_id(at + LAST_FLAG_BYTE, b)?;
         } else {
-            self.emit((b & 0xFE) | flag)?;
+            self.emit((b & !ID_CHANGE_FLAG) | flag)?;
         }
         self.out.frames += 1;
         Ok(())
     }
+}
+
+/// The calling convention of the port's `deformat_into`, as its comment and
+/// `DeformatResult` document it.
+#[cfg(vesper_port)]
+mod port_abi {
+    /// `mode` for [`super::FormatterMode::Frames`].
+    pub const MODE_FRAMES: u64 = 0;
+    /// `mode` for [`super::FormatterMode::FrameSync`].
+    pub const MODE_FRAME_SYNC: u64 = 1;
+
+    /// Result codes; 5 is [`super::FormatterError::OutputBudget`].
+    pub const OK: u64 = 0;
+    pub const PARTIAL_FRAME: u64 = 1;
+    pub const NO_SYNC: u64 = 2;
+    pub const RESERVED_ID: u64 = 3;
+    pub const BAD_AUX_BIT: u64 = 4;
+    /// `runs` was too short; retry with the bound.
+    pub const RUNS_FULL: u64 = 6;
+
+    /// Counter words of `w`.
+    pub const W_FRAMES: usize = 0;
+    pub const W_SYNCS: usize = 1;
+    pub const W_UNATTRIBUTED: usize = 2;
+    pub const W_PADDING: usize = 3;
+    pub const W_CONTROL: usize = 4;
+    /// The bytes emitted into `data`.
+    pub const W_EMITTED: usize = 5;
+    pub const W_ERR_OFFSET: usize = 6;
+    pub const W_ERR_VALUE: usize = 7;
+    /// The run words written.
+    pub const W_RUNS: usize = 8;
+    pub const W_LEN: usize = 9;
+
+    /// A run word is `id | start << RUN_START_SHIFT`.
+    pub const RUN_START_SHIFT: u32 = u8::BITS;
 }
 
 /// Remove the formatter framing from `bytes`.
@@ -199,12 +253,12 @@ pub fn deformat(
     // flag-carrying byte).
     let mut data = vec![0u8; bytes.len()];
     let mode_code = match mode {
-        FormatterMode::Frames => 0,
-        FormatterMode::FrameSync => 1,
+        FormatterMode::Frames => port_abi::MODE_FRAMES,
+        FormatterMode::FrameSync => port_abi::MODE_FRAME_SYNC,
     };
-    let mut w = [0u64; 9];
+    let mut w = [0u64; port_abi::W_LEN];
     let mut runs = vec![0u64; bytes.len() / FRAME_LEN + 1];
-    let mut code = 6;
+    let mut code = port_abi::RUNS_FULL;
     for words in [runs.len(), bytes.len() / 2 + 1] {
         runs.resize(words, 0);
         code = crate::port::vesper::deformat(
@@ -215,31 +269,36 @@ pub fn deformat(
             &mut runs,
             &mut w,
         );
-        if code != 6 {
+        if code != port_abi::RUNS_FULL {
             break;
         }
     }
-    let (offset, val) = (w[6] as usize, w[7] as usize);
+    let (offset, val) = (
+        w[port_abi::W_ERR_OFFSET] as usize,
+        w[port_abi::W_ERR_VALUE] as usize,
+    );
     match code {
-        0 => {}
-        1 => return Err(FormatterError::PartialFrame { offset, len: val }),
-        2 => return Err(FormatterError::NoSync),
-        3 => {
+        port_abi::OK => {}
+        port_abi::PARTIAL_FRAME => return Err(FormatterError::PartialFrame { offset, len: val }),
+        port_abi::NO_SYNC => return Err(FormatterError::NoSync),
+        port_abi::RESERVED_ID => {
             return Err(FormatterError::ReservedId {
                 offset,
                 id: val as u8,
             });
         }
-        4 => return Err(FormatterError::BadAuxBit { offset }),
+        port_abi::BAD_AUX_BIT => return Err(FormatterError::BadAuxBit { offset }),
         _ => return Err(FormatterError::OutputBudget { limit: val }),
     }
     let mut streams: BTreeMap<u8, Vec<u8>> = BTreeMap::new();
-    let runs = &runs[..w[8] as usize];
+    let runs = &runs[..w[port_abi::W_RUNS] as usize];
     for (i, &run) in runs.iter().enumerate() {
-        let start = (run >> 8) as usize;
+        let start = (run >> port_abi::RUN_START_SHIFT) as usize;
         let end = runs
             .get(i + 1)
-            .map_or(w[5] as usize, |next| (next >> 8) as usize);
+            .map_or(w[port_abi::W_EMITTED] as usize, |next| {
+                (next >> port_abi::RUN_START_SHIFT) as usize
+            });
         streams
             .entry(run as u8)
             .or_default()
@@ -247,11 +306,11 @@ pub fn deformat(
     }
     Ok(Deformatted {
         streams,
-        frames: w[0] as usize,
-        syncs: w[1] as usize,
-        unattributed: w[2] as usize,
-        padding: w[3] as usize,
-        control: w[4] as usize,
+        frames: w[port_abi::W_FRAMES] as usize,
+        syncs: w[port_abi::W_SYNCS] as usize,
+        unattributed: w[port_abi::W_UNATTRIBUTED] as usize,
+        padding: w[port_abi::W_PADDING] as usize,
+        control: w[port_abi::W_CONTROL] as usize,
     })
 }
 

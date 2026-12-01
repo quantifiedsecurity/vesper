@@ -70,21 +70,26 @@ pub enum RedactionTarget {
     Metadata,
 }
 
+/// The bundle's tags for a [`RedactionTarget`].
+const TAG_RECORD: u8 = 0;
+const TAG_SNAPSHOT: u8 = 1;
+const TAG_METADATA: u8 = 2;
+
 impl RedactionTarget {
     pub(crate) fn tag(self) -> (u8, u64) {
         match self {
-            Self::Record { lamport_seq } => (0, lamport_seq),
-            Self::Snapshot { epoch_id } => (1, epoch_id.into()),
-            Self::Metadata => (2, 0),
+            Self::Record { lamport_seq } => (TAG_RECORD, lamport_seq),
+            Self::Snapshot { epoch_id } => (TAG_SNAPSHOT, epoch_id.into()),
+            Self::Metadata => (TAG_METADATA, 0),
         }
     }
     pub(crate) fn from_tag(tag: u8, value: u64) -> Option<Self> {
         match (tag, value) {
-            (0, lamport_seq) => Some(Self::Record { lamport_seq }),
-            (1, epoch) => u32::try_from(epoch)
+            (TAG_RECORD, lamport_seq) => Some(Self::Record { lamport_seq }),
+            (TAG_SNAPSHOT, epoch) => u32::try_from(epoch)
                 .ok()
                 .map(|epoch_id| Self::Snapshot { epoch_id }),
-            (2, 0) => Some(Self::Metadata),
+            (TAG_METADATA, 0) => Some(Self::Metadata),
             _ => None,
         }
     }

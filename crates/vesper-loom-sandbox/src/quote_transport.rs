@@ -7,6 +7,40 @@ pub const PROTOCOL_VERSION: u32 = 1;
 pub const WIT_PACKAGE: &str = "vesper:forge-quote@0.1.0";
 pub const QUOTATION_INTERFACE: &str = "vesper:forge-quote/quotation@0.1.0";
 pub const WIT_SOURCE: &str = include_str!("../wit/forge-quote/quotation.wit");
+
+/// Longest accepted macro entry-point name, in bytes.
+const MAX_ENTRY_BYTES: usize = 256;
+/// Most arguments one invocation may carry.
+const MAX_ARGUMENTS: usize = 64;
+/// Work units charged per byte of token text checked on input or outcome.
+const CHECKED_TEXT_WORK_PER_BYTE: usize = 2;
+/// Work units charged per byte of packed guest text (bounds, UTF-8, copy).
+const PACKED_TEXT_WORK_PER_BYTE: usize = 4;
+/// The one multi-character punctuation token (path separator).
+const PATH_SEPARATOR: &str = "::";
+/// Last ASCII control byte, which JSON strings must escape.
+const LAST_ASCII_CONTROL: u8 = 0x1f;
+/// UTF-16 high (leading) surrogate code units.
+const HIGH_SURROGATES: std::ops::RangeInclusive<u16> = 0xd800..=0xdbff;
+/// UTF-16 low (trailing) surrogate code units.
+const LOW_SURROGATES: std::ops::RangeInclusive<u16> = 0xdc00..=0xdfff;
+/// Introduces a `\uXXXX` escape inside a string literal.
+const UNICODE_ESCAPE_PREFIX: &[u8] = b"\\u";
+/// Hex digits in a `\uXXXX` escape.
+const UNICODE_ESCAPE_DIGITS: usize = 4;
+const HEX_PREFIX: &str = "0x";
+const HEX_RADIX: u64 = 16;
+const DECIMAL_RADIX: u64 = 10;
+/// VFQI/schema1 fixed bytes: magic (4), schema version (4), macro kind (1),
+/// slot count (4), argument count (4) and the entry's length prefix (4).
+const VFQI_HEADER_BYTES: usize = 21;
+/// VFQI/schema1 length prefix of each string.
+const VFQI_STRING_PREFIX_BYTES: usize = 4;
+/// VFQI/schema1 fixed bytes per slot: category (1) and token count (4).
+const VFQI_SLOT_BYTES: usize = 5;
+/// VFQI/schema1 fixed bytes per token: kind, delimiter, span and the text's
+/// length prefix.
+const VFQI_TOKEN_BYTES: usize = 19;
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum MacroKind {
     ProcMacro,
@@ -170,12 +204,14 @@ impl Limits {
         if inv.protocol_version != PROTOCOL_VERSION {
             return Err(Error::Protocol);
         }
-        if inv.entry.is_empty() || inv.entry.len() > 256 || inv.entry.chars().any(char::is_control)
+        if inv.entry.is_empty()
+            || inv.entry.len() > MAX_ENTRY_BYTES
+            || inv.entry.chars().any(char::is_control)
         {
             return Err(Error::Entry);
         }
         bound(inv.slots.len(), self.max_slots, Resource::Slots)?;
-        bound(inv.args.len(), 64, Resource::Arguments)?;
+        bound(inv.args.len(), MAX_ARGUMENTS, Resource::Arguments)?;
         let mut work = Budget::new(self.max_work);
         work.charge(inv.entry.len())?;
         let mut text = inv.entry.len();
@@ -197,7 +233,7 @@ impl Limits {
                     token
                         .text
                         .len()
-                        .checked_mul(2)
+                        .checked_mul(CHECKED_TEXT_WORK_PER_BYTE)
                         .and_then(|n| n.checked_add(1))
                         .ok_or(Error::Budget(Resource::Work))?,
                 )?;
@@ -238,7 +274,7 @@ impl Limits {
                     work.charge(
                         t.text
                             .len()
-                            .checked_mul(2)
+                            .checked_mul(CHECKED_TEXT_WORK_PER_BYTE)
                             .ok_or(Error::Budget(Resource::Work))?,
                     )?;
                     if !valid_token(t.kind, &t.text) {
@@ -303,7 +339,7 @@ impl Limits {
                     work.charge(
                         bytes
                             .len()
-                            .checked_mul(4)
+                            .checked_mul(PACKED_TEXT_WORK_PER_BYTE)
                             .ok_or(Error::Budget(Resource::Work))?,
                     )?;
                     let s = std::str::from_utf8(bytes).map_err(|_| Error::Utf8)?;
@@ -331,7 +367,7 @@ impl Limits {
             work.charge(
                 bytes
                     .len()
-                    .checked_mul(4)
+                    .checked_mul(PACKED_TEXT_WORK_PER_BYTE)
                     .and_then(|n| n.checked_add(1))
                     .ok_or(Error::Budget(Resource::Work))?,
             )?;
@@ -459,7 +495,7 @@ pub fn valid_token(kind: TokenKind, text: &str) -> bool {
         }
         TokenKind::IntLiteral => valid_int(text),
         TokenKind::Punct => {
-            text == "::"
+            text == PATH_SEPARATOR
                 || (text.len() == 1
                     && text.as_bytes()[0].is_ascii_punctuation()
                     && !matches!(
@@ -492,7 +528,7 @@ fn valid_string(s: &str) -> bool {
     let mut i = 1;
     while i < b.len() - 1 {
         match b[i] {
-            0..=31 | b'"' => return false,
+            0..=LAST_ASCII_CONTROL | b'"' => return false,
             b'\\' => {
                 i += 1;
                 if i >= b.len() - 1 {
@@ -504,19 +540,21 @@ fn valid_string(s: &str) -> bool {
                         let Some(unit) = hex4(b, i + 1) else {
                             return false;
                         };
-                        i += 4;
-                        if (0xd800..=0xdbff).contains(&unit) {
-                            if b.get(i + 1..i + 3) != Some(b"\\u") {
+                        i += UNICODE_ESCAPE_DIGITS;
+                        if HIGH_SURROGATES.contains(&unit) {
+                            if b.get(i + 1..i + 1 + UNICODE_ESCAPE_PREFIX.len())
+                                != Some(UNICODE_ESCAPE_PREFIX)
+                            {
                                 return false;
                             }
-                            let Some(low) = hex4(b, i + 3) else {
+                            let Some(low) = hex4(b, i + 1 + UNICODE_ESCAPE_PREFIX.len()) else {
                                 return false;
                             };
-                            if !(0xdc00..=0xdfff).contains(&low) {
+                            if !LOW_SURROGATES.contains(&low) {
                                 return false;
                             }
-                            i += 6;
-                        } else if (0xdc00..=0xdfff).contains(&unit) {
+                            i += UNICODE_ESCAPE_PREFIX.len() + UNICODE_ESCAPE_DIGITS;
+                        } else if LOW_SURROGATES.contains(&unit) {
                             return false;
                         }
                     }
@@ -530,10 +568,10 @@ fn valid_string(s: &str) -> bool {
     i == b.len() - 1
 }
 fn hex4(b: &[u8], at: usize) -> Option<u16> {
-    let digits = b.get(at..at.checked_add(4)?)?;
+    let digits = b.get(at..at.checked_add(UNICODE_ESCAPE_DIGITS)?)?;
     let mut n = 0u16;
     for digit in digits {
-        n = n.checked_mul(16)?.checked_add(match digit {
+        n = n.checked_mul(HEX_RADIX as u16)?.checked_add(match digit {
             b'0'..=b'9' => (*digit - b'0') as u16,
             b'a'..=b'f' => (*digit - b'a' + 10) as u16,
             b'A'..=b'F' => (*digit - b'A' + 10) as u16,
@@ -547,10 +585,10 @@ fn valid_int(text: &str) -> bool {
     if !text.as_bytes().first().is_some_and(u8::is_ascii_digit) {
         return false;
     }
-    let (text, base) = if let Some(s) = text.strip_prefix("0x") {
-        (s, 16u64)
+    let (text, base) = if let Some(s) = text.strip_prefix(HEX_PREFIX) {
+        (s, HEX_RADIX)
     } else {
-        (text, 10u64)
+        (text, DECIMAL_RADIX)
     };
     let mut value = 0u64;
     let mut digits = 0;
@@ -560,8 +598,8 @@ fn valid_int(text: &str) -> bool {
         }
         let digit = match b {
             b'0'..=b'9' => (b - b'0') as u64,
-            b'a'..=b'f' if base == 16 => (b - b'a' + 10) as u64,
-            b'A'..=b'F' if base == 16 => (b - b'A' + 10) as u64,
+            b'a'..=b'f' if base == HEX_RADIX => (b - b'a' + 10) as u64,
+            b'A'..=b'F' if base == HEX_RADIX => (b - b'A' + 10) as u64,
             _ => return false,
         };
         if digit >= base {
@@ -579,20 +617,20 @@ fn valid_int(text: &str) -> bool {
 /// Exact VFQI/schema1 canonical invocation length used by the raw runner.
 /// Structural count/text validation is performed by check_invocation first.
 pub fn invocation_size(inv: &Invocation) -> Result<usize, Error> {
-    let mut n = add(21, inv.entry.len(), Resource::Invocation)?;
+    let mut n = add(VFQI_HEADER_BYTES, inv.entry.len(), Resource::Invocation)?;
     for arg in &inv.args {
         n = add(
             n,
-            add(4, arg.len(), Resource::Invocation)?,
+            add(VFQI_STRING_PREFIX_BYTES, arg.len(), Resource::Invocation)?,
             Resource::Invocation,
         )?;
     }
     for slot in &inv.slots {
-        n = add(n, 5, Resource::Invocation)?;
+        n = add(n, VFQI_SLOT_BYTES, Resource::Invocation)?;
         for token in &slot.tokens {
             n = add(
                 n,
-                add(19, token.text.len(), Resource::Invocation)?,
+                add(VFQI_TOKEN_BYTES, token.text.len(), Resource::Invocation)?,
                 Resource::Invocation,
             )?;
         }

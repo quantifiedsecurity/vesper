@@ -134,6 +134,96 @@ pub struct EteElementAt {
 
 /// Length of an A-Sync packet.
 pub const ASYNC_LEN: usize = 12;
+/// The last byte of an A-Sync, after `ASYNC_LEN - 1` zero bytes.
+const ASYNC_END: u8 = 0x80;
+
+// Packet headers (ETMv4 / ETE packet names).
+/// An extension packet: A-Sync, Discard or Overflow, by its second byte.
+const HDR_EXTENSION: u8 = 0x00;
+const HDR_TRACE_INFO: u8 = 0x01;
+const HDR_TIMESTAMP: u8 = 0x02;
+/// A timestamp with a cycle count.
+const HDR_TIMESTAMP_CC: u8 = 0x03;
+const HDR_TRACE_ON: u8 = 0x04;
+const HDR_EXCEPTION: u8 = 0x06;
+const HDR_EXCEPTION_RETURN: u8 = 0x07;
+const HDR_IGNORE: u8 = 0x70;
+/// Event packets; the low four bits are the event mask.
+const HDR_EVENT_FIRST: u8 = 0x71;
+const HDR_EVENT_LAST: u8 = 0x7f;
+const EVENT_MASK: u8 = 0x0f;
+/// Context, same as the previous one.
+const HDR_CONTEXT_SAME: u8 = 0x80;
+const HDR_CONTEXT: u8 = 0x81;
+const HDR_ADDR_CTX_32_IS0: u8 = 0x82;
+const HDR_ADDR_CTX_32_IS1: u8 = 0x83;
+const HDR_ADDR_CTX_64_IS0: u8 = 0x85;
+const HDR_ADDR_CTX_64_IS1: u8 = 0x86;
+/// Exact-match address packets, one per address history entry.
+const HDR_EXACT_MATCH_FIRST: u8 = 0x90;
+const HDR_EXACT_MATCH_LAST: u8 = 0x92;
+const HDR_SHORT_ADDR_IS0: u8 = 0x95;
+const HDR_SHORT_ADDR_IS1: u8 = 0x96;
+const HDR_LONG_ADDR_32_IS0: u8 = 0x9a;
+const HDR_LONG_ADDR_32_IS1: u8 = 0x9b;
+const HDR_LONG_ADDR_64_IS0: u8 = 0x9d;
+const HDR_LONG_ADDR_64_IS1: u8 = 0x9e;
+
+// The second byte of an extension packet.
+const EXT_DISCARD: u8 = 0x03;
+const EXT_OVERFLOW: u8 = 0x05;
+/// A zero second byte starts an A-Sync.
+const EXT_ASYNC: u8 = 0x00;
+
+/// A continuation-encoded byte: seven payload bits and a "more" bit.
+const CONT_PAYLOAD: u8 = 0x7f;
+const CONT_MORE: u8 = 0x80;
+const CONT_BITS: u32 = 7;
+
+/// Trace Info: a one-byte PLCTL, then up to four fields of at most five
+/// bytes each (INFO, KEY, SPEC, CYCT).
+const TRACE_INFO_PLCTL_MAX: usize = 1;
+const TRACE_INFO_FIELDS: usize = 4;
+const TRACE_INFO_FIELD_MAX: usize = 5;
+/// A timestamp has up to eight continuation bytes, then a full ninth byte.
+const TIMESTAMP_MAX_BYTES: usize = 9;
+const TIMESTAMP_LAST_SHIFT: u32 = (TIMESTAMP_MAX_BYTES as u32 - 1) * CONT_BITS;
+/// The most bytes of a timestamp packet's cycle count.
+const CYCLE_COUNT_MAX: usize = 3;
+
+/// The address history exact-match packets refer to.
+const ADDRESS_HISTORY: usize = 3;
+/// Address bits below the first payload bit: IS0 addresses are 4-byte
+/// aligned, IS1 addresses 2-byte aligned.
+const IS0_SHIFT: u32 = 2;
+const IS1_SHIFT: u32 = 1;
+/// The bits a one- or two-byte short address replaces.
+const SHORT_IS0_MASK_1: u64 = 0x1fc;
+const SHORT_IS0_MASK_2: u64 = 0x1_fffc;
+const SHORT_IS1_MASK_1: u64 = 0xfe;
+const SHORT_IS1_MASK_2: u64 = 0xfffe;
+/// Payload bytes of a 32-bit and a 64-bit long address.
+const LONG_ADDR_32_LEN: usize = 4;
+const LONG_ADDR_64_LEN: usize = 8;
+
+/// Context info: the exception level, SF (AArch64), NS (non-secure), and
+/// whether a VMID byte and a four-byte context ID follow.
+const CTX_EL_MASK: u8 = 0b11;
+const CTX_SF: u8 = 0x10;
+const CTX_NS: u8 = 0x20;
+const CTX_VMID: u8 = 0x40;
+const CTX_CONTEXT_ID: u8 = 0x80;
+const CONTEXT_ID_LEN: usize = 4;
+
+/// Exception type: bits 5:1 of the first byte, then bits 4:0 of the second.
+const EXC_TYPE_SHIFT: u32 = 1;
+const EXC_TYPE_MASK: u8 = 0x1f;
+const EXC_TYPE_HI_SHIFT: u32 = 5;
+
+/// Atom format 6: COUNT in bits 4:0 (plus a bias), and the A bit.
+const ATOM_F6_COUNT_MASK: u8 = 0x1f;
+const ATOM_F6_COUNT_BIAS: u32 = 3;
+const ATOM_F6_A: u8 = 0x20;
 
 #[derive(Debug, Clone)]
 pub struct EteDecoder<'a> {
@@ -142,14 +232,16 @@ pub struct EteDecoder<'a> {
     synced: bool,
     failed: bool,
     /// Most recent first.
-    history: [Option<(u64, InstructionSet)>; 3],
+    history: [Option<(u64, InstructionSet)>; ADDRESS_HISTORY],
     timestamp: u64,
     context: EteContext,
     pending: std::collections::VecDeque<EteElementAt>,
 }
 
 fn is_async(bytes: &[u8]) -> bool {
-    bytes.len() >= ASYNC_LEN && bytes[..11].iter().all(|b| *b == 0) && bytes[11] == 0x80
+    bytes.len() >= ASYNC_LEN
+        && bytes[..ASYNC_LEN - 1].iter().all(|b| *b == 0)
+        && bytes[ASYNC_LEN - 1] == ASYNC_END
 }
 
 impl<'a> EteDecoder<'a> {
@@ -160,7 +252,7 @@ impl<'a> EteDecoder<'a> {
             pos: 0,
             synced: false,
             failed: false,
-            history: [None; 3],
+            history: [None; ADDRESS_HISTORY],
             timestamp: 0,
             context: EteContext::default(),
             pending: Default::default(),
@@ -195,8 +287,8 @@ impl<'a> EteDecoder<'a> {
         let mut value = 0u64;
         for i in 0..max {
             let b = self.need(at, i + 1)?[i];
-            value |= u64::from(b & 0x7f) << (7 * i);
-            if b & 0x80 == 0 {
+            value |= u64::from(b & CONT_PAYLOAD) << (CONT_BITS as usize * i);
+            if b & CONT_MORE == 0 {
                 return Ok((value, i + 1));
             }
         }
@@ -221,15 +313,19 @@ impl<'a> EteDecoder<'a> {
         let prev = self.latest();
         let (isa, len, addr) = match h {
             // Short address: one byte, or two when bit 7 continues.
-            0x95 | 0x96 => {
+            HDR_SHORT_ADDR_IS0 | HDR_SHORT_ADDR_IS1 => {
                 let b1 = self.need(at, 1)?[0];
-                let two = b1 & 0x80 != 0;
+                let two = b1 & CONT_MORE != 0;
                 let b2 = if two { self.need(at, 2)?[1] } else { 0 };
-                if h == 0x95 {
+                if h == HDR_SHORT_ADDR_IS0 {
                     let (mask, low) = if two {
-                        (0x1_fffc, (u64::from(b1 & 0x7f) << 2) | (u64::from(b2) << 9))
+                        (
+                            SHORT_IS0_MASK_2,
+                            (u64::from(b1 & CONT_PAYLOAD) << IS0_SHIFT)
+                                | (u64::from(b2) << (IS0_SHIFT + CONT_BITS)),
+                        )
                     } else {
-                        (0x1fc, u64::from(b1 & 0x7f) << 2)
+                        (SHORT_IS0_MASK_1, u64::from(b1 & CONT_PAYLOAD) << IS0_SHIFT)
                     };
                     (
                         InstructionSet::Is0,
@@ -238,9 +334,13 @@ impl<'a> EteDecoder<'a> {
                     )
                 } else {
                     let (mask, low) = if two {
-                        (0xfffe, (u64::from(b1 & 0x7f) << 1) | (u64::from(b2) << 8))
+                        (
+                            SHORT_IS1_MASK_2,
+                            (u64::from(b1 & CONT_PAYLOAD) << IS1_SHIFT)
+                                | (u64::from(b2) << (IS1_SHIFT + CONT_BITS)),
+                        )
                     } else {
-                        (0xfe, u64::from(b1 & 0x7f) << 1)
+                        (SHORT_IS1_MASK_1, u64::from(b1 & CONT_PAYLOAD) << IS1_SHIFT)
                     };
                     (
                         InstructionSet::Is1,
@@ -249,30 +349,49 @@ impl<'a> EteDecoder<'a> {
                     )
                 }
             }
-            0x9a | 0x82 | 0x9d | 0x85 => {
-                let wide = matches!(h, 0x9d | 0x85);
-                let n = if wide { 8 } else { 4 };
+            HDR_LONG_ADDR_32_IS0 | HDR_ADDR_CTX_32_IS0 | HDR_LONG_ADDR_64_IS0
+            | HDR_ADDR_CTX_64_IS0 => {
+                let wide = matches!(h, HDR_LONG_ADDR_64_IS0 | HDR_ADDR_CTX_64_IS0);
+                let n = if wide {
+                    LONG_ADDR_64_LEN
+                } else {
+                    LONG_ADDR_32_LEN
+                };
                 let p = self.need(at, n)?;
-                let mut a = (u64::from(p[0] & 0x7f) << 2) | (u64::from(p[1] & 0x7f) << 9);
+                let mut a = (u64::from(p[0] & CONT_PAYLOAD) << IS0_SHIFT)
+                    | (u64::from(p[1] & CONT_PAYLOAD) << (IS0_SHIFT + CONT_BITS));
                 for (i, b) in p.iter().enumerate().skip(2) {
-                    a |= u64::from(*b) << (8 * i);
+                    a |= u64::from(*b) << (u8::BITS as usize * i);
                 }
-                let addr = if wide { a } else { (prev & !0xffff_ffff) | a };
+                let addr = if wide {
+                    a
+                } else {
+                    (prev & !u64::from(u32::MAX)) | a
+                };
                 (InstructionSet::Is0, n, addr)
             }
-            0x9b | 0x83 | 0x9e | 0x86 => {
-                let wide = matches!(h, 0x9e | 0x86);
-                let n = if wide { 8 } else { 4 };
+            HDR_LONG_ADDR_32_IS1 | HDR_ADDR_CTX_32_IS1 | HDR_LONG_ADDR_64_IS1
+            | HDR_ADDR_CTX_64_IS1 => {
+                let wide = matches!(h, HDR_LONG_ADDR_64_IS1 | HDR_ADDR_CTX_64_IS1);
+                let n = if wide {
+                    LONG_ADDR_64_LEN
+                } else {
+                    LONG_ADDR_32_LEN
+                };
                 let p = self.need(at, n)?;
-                let mut a = u64::from(p[0] & 0x7f) << 1;
+                let mut a = u64::from(p[0] & CONT_PAYLOAD) << IS1_SHIFT;
                 for (i, b) in p.iter().enumerate().skip(1) {
-                    a |= u64::from(*b) << (8 * i);
+                    a |= u64::from(*b) << (u8::BITS as usize * i);
                 }
-                let addr = if wide { a } else { (prev & !0xffff_ffff) | a };
+                let addr = if wide {
+                    a
+                } else {
+                    (prev & !u64::from(u32::MAX)) | a
+                };
                 (InstructionSet::Is1, n, addr)
             }
-            0x90..=0x92 => {
-                let (a, isa) = self.history[usize::from(h - 0x90)]
+            HDR_EXACT_MATCH_FIRST..=HDR_EXACT_MATCH_LAST => {
+                let (a, isa) = self.history[usize::from(h - HDR_EXACT_MATCH_FIRST)]
                     .ok_or(EteError::EmptyAddressHistory { offset })?;
                 return {
                     // Exact match re-pushes the matched entry.
@@ -292,25 +411,25 @@ impl<'a> EteDecoder<'a> {
         let info = self.need(at, 1)?[0];
         let mut len = 1;
         let mut ctx = EteContext {
-            el: info & 0b11,
-            sixty_four: info & 0x10 != 0,
-            non_secure: info & 0x20 != 0,
+            el: info & CTX_EL_MASK,
+            sixty_four: info & CTX_SF != 0,
+            non_secure: info & CTX_NS != 0,
             vmid: self.context.vmid,
             context_id: self.context.context_id,
         };
-        if info & 0x40 != 0 {
+        if info & CTX_VMID != 0 {
             ctx.vmid = Some(u32::from(self.need(at, len + 1)?[len]));
             len += 1;
         }
-        if info & 0x80 != 0 {
-            let p = self.need(at, len + 4)?;
+        if info & CTX_CONTEXT_ID != 0 {
+            let p = self.need(at, len + CONTEXT_ID_LEN)?;
             ctx.context_id = Some(u32::from_le_bytes([
                 p[len],
                 p[len + 1],
                 p[len + 2],
                 p[len + 3],
             ]));
-            len += 4;
+            len += CONTEXT_ID_LEN;
         }
         self.context = ctx;
         Ok(len)
@@ -345,21 +464,21 @@ impl<'a> EteDecoder<'a> {
             return Err(EteError::NotSynchronized { offset });
         }
         Ok(match h {
-            0x00 => {
+            HDR_EXTENSION => {
                 if is_async(&self.bytes[offset..]) {
                     self.emit(offset, EteElement::Sync);
                     ASYNC_LEN
                 } else {
                     match self.need(offset, 2)?[1] {
-                        0x03 => {
+                        EXT_DISCARD => {
                             self.emit(offset, EteElement::Discard);
                             2
                         }
-                        0x05 => {
+                        EXT_OVERFLOW => {
                             self.emit(offset, EteElement::Overflow);
                             2
                         }
-                        0x00 => {
+                        EXT_ASYNC => {
                             // A run of zeros must complete an A-Sync.
                             self.need(offset, ASYNC_LEN)?;
                             return Err(EteError::MalformedExtension { offset });
@@ -368,12 +487,12 @@ impl<'a> EteDecoder<'a> {
                     }
                 }
             }
-            0x01 => {
-                let (plctl, mut len) = self.uleb(at, 1, offset)?;
-                let mut fields = [0u64; 4];
+            HDR_TRACE_INFO => {
+                let (plctl, mut len) = self.uleb(at, TRACE_INFO_PLCTL_MAX, offset)?;
+                let mut fields = [0u64; TRACE_INFO_FIELDS];
                 for (bit, field) in fields.iter_mut().enumerate() {
                     if plctl & (1 << bit) != 0 {
-                        let (v, n) = self.uleb(at + len, 5, offset)?;
+                        let (v, n) = self.uleb(at + len, TRACE_INFO_FIELD_MAX, offset)?;
                         *field = v;
                         len += n;
                     }
@@ -389,7 +508,7 @@ impl<'a> EteDecoder<'a> {
                 );
                 1 + len
             }
-            0x02 | 0x03 => {
+            HDR_TIMESTAMP | HDR_TIMESTAMP_CC => {
                 // Up to 8 continuation bytes of 7 bits, then a full 9th byte.
                 let mut value = 0u64;
                 let mut len = 0usize;
@@ -397,24 +516,24 @@ impl<'a> EteDecoder<'a> {
                 loop {
                     let b = self.need(at, len + 1)?[len];
                     len += 1;
-                    if len == 9 {
-                        value |= u64::from(b) << 56;
-                        bits = 64;
+                    if len == TIMESTAMP_MAX_BYTES {
+                        value |= u64::from(b) << TIMESTAMP_LAST_SHIFT;
+                        bits = u64::BITS;
                         break;
                     }
-                    value |= u64::from(b & 0x7f) << bits;
-                    bits += 7;
-                    if b & 0x80 == 0 {
+                    value |= u64::from(b & CONT_PAYLOAD) << bits;
+                    bits += CONT_BITS;
+                    if b & CONT_MORE == 0 {
                         break;
                     }
                 }
-                self.timestamp = if bits >= 64 {
+                self.timestamp = if bits >= u64::BITS {
                     value
                 } else {
                     (self.timestamp & !((1u64 << bits) - 1)) | value
                 };
-                let cycle_count = if h == 0x03 {
-                    let (cc, n) = self.uleb(at + len, 3, offset)?;
+                let cycle_count = if h == HDR_TIMESTAMP_CC {
+                    let (cc, n) = self.uleb(at + len, CYCLE_COUNT_MAX, offset)?;
                     len += n;
                     Some(cc)
                 } else {
@@ -429,20 +548,20 @@ impl<'a> EteDecoder<'a> {
                 );
                 1 + len
             }
-            0x04 => {
+            HDR_TRACE_ON => {
                 self.emit(offset, EteElement::TraceOn);
                 1
             }
-            0x06 => {
+            HDR_EXCEPTION => {
                 let b1 = self.need(at, 1)?[0];
-                let mut exception_type = u16::from((b1 >> 1) & 0x1f);
+                let mut exception_type = u16::from((b1 >> EXC_TYPE_SHIFT) & EXC_TYPE_MASK);
                 let mut len = 1;
-                if b1 & 0x80 != 0 {
+                if b1 & CONT_MORE != 0 {
                     let b2 = self.need(at, 2)?[1];
-                    if b2 & 0x80 != 0 {
+                    if b2 & CONT_MORE != 0 {
                         return Err(EteError::FieldTooLong { offset });
                     }
-                    exception_type |= u16::from(b2 & 0x1f) << 5;
+                    exception_type |= u16::from(b2 & EXC_TYPE_MASK) << EXC_TYPE_HI_SHIFT;
                     len = 2;
                 }
                 let addr_at = at + len;
@@ -450,9 +569,24 @@ impl<'a> EteDecoder<'a> {
                     .bytes
                     .get(addr_at)
                     .ok_or(EteError::ExceptionWithoutAddress { offset })?;
-                let with_context = matches!(ah, 0x82 | 0x83 | 0x85 | 0x86);
-                if !matches!(ah, 0x90..=0x92 | 0x95 | 0x96 | 0x9a | 0x9b | 0x9d | 0x9e)
-                    && !with_context
+                let with_context = matches!(
+                    ah,
+                    HDR_ADDR_CTX_32_IS0
+                        | HDR_ADDR_CTX_32_IS1
+                        | HDR_ADDR_CTX_64_IS0
+                        | HDR_ADDR_CTX_64_IS1
+                );
+                if !matches!(
+                    ah,
+                    HDR_EXACT_MATCH_FIRST
+                        ..=HDR_EXACT_MATCH_LAST
+                            | HDR_SHORT_ADDR_IS0
+                            | HDR_SHORT_ADDR_IS1
+                            | HDR_LONG_ADDR_32_IS0
+                            | HDR_LONG_ADDR_32_IS1
+                            | HDR_LONG_ADDR_64_IS0
+                            | HDR_LONG_ADDR_64_IS1
+                ) && !with_context
                 {
                     return Err(EteError::ExceptionWithoutAddress { offset });
                 }
@@ -473,27 +607,33 @@ impl<'a> EteDecoder<'a> {
                 );
                 1 + total
             }
-            0x07 => {
+            HDR_EXCEPTION_RETURN => {
                 self.emit(offset, EteElement::ExceptionReturn);
                 1
             }
-            0x70 => 1,
-            0x71..=0x7f => {
-                self.emit(offset, EteElement::Event { mask: h & 0x0f });
+            HDR_IGNORE => 1,
+            HDR_EVENT_FIRST..=HDR_EVENT_LAST => {
+                self.emit(
+                    offset,
+                    EteElement::Event {
+                        mask: h & EVENT_MASK,
+                    },
+                );
                 1
             }
-            0x80 => {
+            HDR_CONTEXT_SAME => {
                 let ctx = self.context;
                 self.emit(offset, EteElement::Context(ctx));
                 1
             }
-            0x81 => {
+            HDR_CONTEXT => {
                 let n = self.context_info(at)?;
                 let ctx = self.context;
                 self.emit(offset, EteElement::Context(ctx));
                 1 + n
             }
-            0x82 | 0x83 | 0x85 | 0x86 => {
+            HDR_ADDR_CTX_32_IS0 | HDR_ADDR_CTX_32_IS1 | HDR_ADDR_CTX_64_IS0
+            | HDR_ADDR_CTX_64_IS1 => {
                 let (address, isa, n) = self.address(h, at, offset)?;
                 let c = self.context_info(at + n)?;
                 let ctx = self.context;
@@ -501,7 +641,13 @@ impl<'a> EteDecoder<'a> {
                 self.emit(offset, EteElement::Address { address, isa });
                 1 + n + c
             }
-            0x90..=0x92 | 0x95 | 0x96 | 0x9a | 0x9b | 0x9d | 0x9e => {
+            HDR_EXACT_MATCH_FIRST..=HDR_EXACT_MATCH_LAST
+            | HDR_SHORT_ADDR_IS0
+            | HDR_SHORT_ADDR_IS1
+            | HDR_LONG_ADDR_32_IS0
+            | HDR_LONG_ADDR_32_IS1
+            | HDR_LONG_ADDR_64_IS0
+            | HDR_LONG_ADDR_64_IS1 => {
                 let (address, isa, n) = self.address(h, at, offset)?;
                 self.emit(offset, EteElement::Address { address, isa });
                 1 + n
@@ -540,8 +686,8 @@ impl<'a> EteDecoder<'a> {
             }
             // Format 6: COUNT+3 E atoms, then E (A = 0) or N (A = 1).
             0xc0..=0xd4 | 0xe0..=0xf4 => {
-                let count = u32::from(h & 0x1f) + 3;
-                let last_n = h & 0x20 != 0;
+                let count = u32::from(h & ATOM_F6_COUNT_MASK) + ATOM_F6_COUNT_BIAS;
+                let last_n = h & ATOM_F6_A != 0;
                 let pattern = ((1u32 << count) - 1) | if last_n { 0 } else { 1 << count };
                 self.atoms(offset, pattern, count + 1);
                 1

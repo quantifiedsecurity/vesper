@@ -93,9 +93,12 @@ impl std::error::Error for CaptureError {}
 
 /// Parse a sysfs format file such as `config:10` or `config:0-3`, returning
 /// the mask it selects in `config` (other config words are ignored).
+/// The prefix of a sysfs format that selects bits of `config`.
+const CONFIG_FORMAT_PREFIX: &str = "config:";
+
 pub fn parse_format(text: &str) -> Option<u64> {
     let text = text.trim();
-    let bits = text.strip_prefix("config:")?;
+    let bits = text.strip_prefix(CONFIG_FORMAT_PREFIX)?;
     let (lo, hi) = match bits.split_once('-') {
         Some((a, b)) => (a.parse::<u32>().ok()?, b.parse::<u32>().ok()?),
         None => {
@@ -103,11 +106,11 @@ pub fn parse_format(text: &str) -> Option<u64> {
             (b, b)
         }
     };
-    if lo > hi || hi > 63 {
+    if lo > hi || hi >= u64::BITS {
         return None;
     }
     let width = hi - lo + 1;
-    let mask = if width == 64 {
+    let mask = if width == u64::BITS {
         u64::MAX
     } else {
         (1u64 << width) - 1
@@ -266,7 +269,9 @@ pub(crate) mod linux {
         sample_max_stack: u16,
         reserved: u16,
     }
-    const _: () = assert!(std::mem::size_of::<Attr>() == 112);
+    /// `PERF_ATTR_SIZE_VER5`.
+    const PERF_ATTR_SIZE_VER5: usize = 112;
+    const _: () = assert!(std::mem::size_of::<Attr>() == PERF_ATTR_SIZE_VER5);
 
     const FLAG_DISABLED: u64 = 1 << 0;
     const FLAG_EXCLUDE_KERNEL: u64 = 1 << 5;
@@ -275,6 +280,11 @@ pub(crate) mod linux {
     const PERF_FLAG_FD_CLOEXEC: libc::c_ulong = 1 << 3;
     // _IO('$', 1)
     const PERF_EVENT_IOC_DISABLE: libc::c_ulong = 0x2401;
+    /// `perf_event_open`'s `cpu` for any CPU and `group_fd` for no group.
+    const ANY_CPU: libc::c_int = -1;
+    const NO_GROUP_FD: libc::c_int = -1;
+    /// Pause between drains while the child runs.
+    pub(crate) const DRAIN_PAUSE: std::time::Duration = std::time::Duration::from_millis(1);
 
     // Offsets in `struct perf_event_mmap_page` (uapi/linux/perf_event.h).
     const AUX_HEAD: usize = 1056;
@@ -332,6 +342,12 @@ pub(crate) mod linux {
     const PERF_RECORD_AUX: u32 = 11;
     const PERF_RECORD_LOST: u32 = 2;
     const PERF_AUX_FLAG_TRUNCATED: u64 = 1;
+    /// `struct perf_event_header`: type `u32`, misc `u16`, size `u16`.
+    const PERF_EVENT_HEADER_BYTES: u64 = 8;
+    const PERF_EVENT_HEADER_SIZE_SHIFT: u32 = 48;
+    /// `PERF_RECORD_AUX`: the header, aux_offset, aux_size, then flags.
+    const PERF_RECORD_AUX_FLAGS_AT: u64 = 24;
+    const PERF_RECORD_AUX_BYTES: u64 = 32;
 
     pub(crate) struct Rings<'m> {
         pub(crate) base: &'m Mapping,
@@ -364,8 +380,8 @@ pub(crate) mod linux {
             unsafe { self.base.ptr.add(off).read_volatile() }
         }
         fn data_u64(&self, at: u64) -> u64 {
-            (0..8).fold(0u64, |v, i| {
-                v | (u64::from(self.data_byte(at + i)) << (8 * i))
+            (0..size_of::<u64>() as u64).fold(0u64, |v, i| {
+                v | (u64::from(self.data_byte(at + i)) << (u64::from(u8::BITS) * i))
             })
         }
 
@@ -393,17 +409,17 @@ pub(crate) mod linux {
             let head = self.read_u64(DATA_HEAD);
             fence(Ordering::Acquire);
             let mut at = self.read_u64(DATA_TAIL);
-            while at + 8 <= head {
+            while at + PERF_EVENT_HEADER_BYTES <= head {
                 let header = self.data_u64(at);
                 let kind = header as u32;
-                let size = u64::from((header >> 48) as u16);
-                if size < 8 {
+                let size = u64::from((header >> PERF_EVENT_HEADER_SIZE_SHIFT) as u16);
+                if size < PERF_EVENT_HEADER_BYTES {
                     break;
                 }
                 // PERF_RECORD_AUX: aux_offset, aux_size, flags.
                 if kind == PERF_RECORD_AUX
-                    && size >= 32
-                    && self.data_u64(at + 24) & PERF_AUX_FLAG_TRUNCATED != 0
+                    && size >= PERF_RECORD_AUX_BYTES
+                    && self.data_u64(at + PERF_RECORD_AUX_FLAGS_AT) & PERF_AUX_FLAG_TRUNCATED != 0
                 {
                     self.truncated = true;
                 }
@@ -506,8 +522,8 @@ pub(crate) mod linux {
                 libc::SYS_perf_event_open,
                 &attr as *const Attr,
                 child.id() as libc::pid_t,
-                -1 as libc::c_int,
-                -1 as libc::c_int,
+                ANY_CPU,
+                NO_GROUP_FD,
                 PERF_FLAG_FD_CLOEXEC,
             )
         };
@@ -553,7 +569,7 @@ pub(crate) mod linux {
             ring.drain();
             match child.try_wait() {
                 Ok(Some(status)) => break status,
-                Ok(None) => std::thread::sleep(std::time::Duration::from_millis(1)),
+                Ok(None) => std::thread::sleep(DRAIN_PAUSE),
                 Err(e) => {
                     return Err(CaptureError::Child {
                         detail: e.to_string(),
@@ -582,15 +598,12 @@ pub(crate) mod linux {
 /// loop and the error values stay here.
 #[cfg(vesper_perf)]
 pub(crate) mod linux_vesper {
-    use super::linux::{open_error, release_child, spawn_child};
+    use super::linux::{DRAIN_PAUSE, open_error, release_child, spawn_child};
     use super::{CaptureConfig, CaptureError, CapturedTrace, PmuProbe};
     use crate::port::perf;
-    use std::time::Duration;
 
     /// Bytes of AUX data copied per call into Vesper.
     const COPY_CHUNK_BYTES: usize = 64 * 1024;
-    /// Pause between drains while the child runs.
-    const DRAIN_PAUSE: Duration = Duration::from_millis(1);
     /// `perf_aux_plan` words: head, first unread position, lapped flag.
     const PLAN_WORDS: usize = 3;
     const PLAN_HEAD: usize = 0;

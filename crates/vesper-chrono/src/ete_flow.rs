@@ -56,8 +56,46 @@ pub enum A64Flow {
     ExceptionReturn,
 }
 
+/// Every A64 instruction is four bytes, at a four-byte-aligned address.
+const A64_INSN_BYTES: usize = 4;
+
+// A64 branch encodings (Arm ARM, "Branches, Exception Generating and System
+// instructions"): each class's fixed bits and the immediate fields.
+/// `B` / `BL`, with imm26 at bits 25:0 and the link bit at bit 31.
+const B_MASK: u32 = 0x7C00_0000;
+const B_BITS: u32 = 0x1400_0000;
+const IMM26_BITS: u32 = 26;
+const IMM26_MASK: u32 = (1 << IMM26_BITS) - 1;
+const BL_LINK_SHIFT: u32 = 31;
+/// `B.cond` / `BC.cond`, with imm19 at bits 23:5.
+const B_COND_MASK: u32 = 0xFF00_0000;
+const B_COND_BITS: u32 = 0x5400_0000;
+/// `CBZ` / `CBNZ` (imm19) and `TBZ` / `TBNZ` (imm14), both at bit 5.
+const CB_TB_MASK: u32 = 0x7E00_0000;
+const CB_BITS: u32 = 0x3400_0000;
+const TB_BITS: u32 = 0x3600_0000;
+const IMM_SHIFT: u32 = 5;
+const IMM19_BITS: u32 = 19;
+const IMM19_MASK: u32 = (1 << IMM19_BITS) - 1;
+const IMM14_BITS: u32 = 14;
+const IMM14_MASK: u32 = (1 << IMM14_BITS) - 1;
+/// Unconditional branch (register), with opc at bits 24:21.
+const BR_REG_MASK: u32 = 0xFE1F_0000;
+const BR_REG_BITS: u32 = 0xD61F_0000;
+const OPC_SHIFT: u32 = 21;
+const OPC_MASK: u32 = 0xF;
+const OPC_BR: u32 = 0b0000;
+const OPC_BLR: u32 = 0b0001;
+const OPC_RET: u32 = 0b0010;
+const OPC_ERET: u32 = 0b0100;
+/// `BRAA` / `BRAB`.
+const OPC_BRA: u32 = 0b1000;
+/// `BLRAA` / `BLRAB`.
+const OPC_BLRA: u32 = 0b1001;
+
 fn sext(value: u32, bits: u32) -> i64 {
-    let shift = 64 - bits;
+    let shift = u64::BITS - bits;
+
     ((u64::from(value) << shift) as i64) >> shift
 }
 
@@ -65,31 +103,32 @@ fn sext(value: u32, bits: u32) -> i64 {
 /// the unconditional-branch-(register) class that this module does not
 /// model (`DRPS` and reserved forms).
 pub fn classify(pc: u64, insn: u32) -> Option<A64Flow> {
-    let rel = |imm: u32, bits: u32| pc.wrapping_add((sext(imm, bits) * 4) as u64);
+    let rel =
+        |imm: u32, bits: u32| pc.wrapping_add((sext(imm, bits) * A64_INSN_BYTES as i64) as u64);
     Some(match insn {
         // B / BL: op 0x14 / 0x94, imm26.
-        i if i & 0x7C00_0000 == 0x1400_0000 => A64Flow::Direct {
-            target: rel(i & 0x03FF_FFFF, 26),
-            call: i >> 31 == 1,
+        i if i & B_MASK == B_BITS => A64Flow::Direct {
+            target: rel(i & IMM26_MASK, IMM26_BITS),
+            call: i >> BL_LINK_SHIFT == 1,
         },
         // B.cond / BC.cond: 0101_0100, imm19 at [23:5].
-        i if i & 0xFF00_0000 == 0x5400_0000 => A64Flow::Conditional {
-            target: rel((i >> 5) & 0x7FFFF, 19),
+        i if i & B_COND_MASK == B_COND_BITS => A64Flow::Conditional {
+            target: rel((i >> IMM_SHIFT) & IMM19_MASK, IMM19_BITS),
         },
         // CBZ / CBNZ: x011_010x, imm19.
-        i if i & 0x7E00_0000 == 0x3400_0000 => A64Flow::Conditional {
-            target: rel((i >> 5) & 0x7FFFF, 19),
+        i if i & CB_TB_MASK == CB_BITS => A64Flow::Conditional {
+            target: rel((i >> IMM_SHIFT) & IMM19_MASK, IMM19_BITS),
         },
         // TBZ / TBNZ: x011_011x, imm14 at [18:5].
-        i if i & 0x7E00_0000 == 0x3600_0000 => A64Flow::Conditional {
-            target: rel((i >> 5) & 0x3FFF, 14),
+        i if i & CB_TB_MASK == TB_BITS => A64Flow::Conditional {
+            target: rel((i >> IMM_SHIFT) & IMM14_MASK, IMM14_BITS),
         },
         // Unconditional branch (register): 1101_011 opc op2=11111.
-        i if i & 0xFE1F_0000 == 0xD61F_0000 => match (i >> 21) & 0xF {
-            0 | 8 => A64Flow::Indirect { call: false },
-            1 | 9 => A64Flow::Indirect { call: true },
-            2 => A64Flow::Return,
-            4 => A64Flow::ExceptionReturn,
+        i if i & BR_REG_MASK == BR_REG_BITS => match (i >> OPC_SHIFT) & OPC_MASK {
+            OPC_BR | OPC_BRA => A64Flow::Indirect { call: false },
+            OPC_BLR | OPC_BLRA => A64Flow::Indirect { call: true },
+            OPC_RET => A64Flow::Return,
+            OPC_ERET => A64Flow::ExceptionReturn,
             _ => return None,
         },
         _ => A64Flow::Sequential,
@@ -176,11 +215,11 @@ struct Walker<'i> {
 impl Walker<'_> {
     fn insn(&self, ip: u64, element_index: usize) -> Result<u32, EteFlowError> {
         let outside = EteFlowError::IpOutsideImage { ip, element_index };
-        if !ip.is_multiple_of(4) {
+        if !ip.is_multiple_of(A64_INSN_BYTES as u64) {
             return Err(outside);
         }
         let bytes = self.image.at(ip).ok_or(outside.clone())?;
-        let word = bytes.get(..4).ok_or(outside)?;
+        let word = bytes.get(..A64_INSN_BYTES).ok_or(outside)?;
         Ok(u32::from_le_bytes(word.try_into().unwrap()))
     }
     fn step(&mut self) -> Result<(), EteFlowError> {
@@ -209,7 +248,7 @@ impl Walker<'_> {
             let insn = self.insn(ip, element_index)?;
             self.step()?;
             match classify(ip, insn).ok_or(EteFlowError::Unsupported { ip, insn })? {
-                A64Flow::Sequential => ip = ip.wrapping_add(4),
+                A64Flow::Sequential => ip = ip.wrapping_add(A64_INSN_BYTES as u64),
                 flow => return Ok((ip, flow)),
             }
         }
@@ -223,7 +262,11 @@ impl Walker<'_> {
         match flow {
             A64Flow::Sequential => unreachable!("walk_to_branch stops at branches"),
             A64Flow::Conditional { target } => {
-                let to = if executed { target } else { ip.wrapping_add(4) };
+                let to = if executed {
+                    target
+                } else {
+                    ip.wrapping_add(A64_INSN_BYTES as u64)
+                };
                 self.push(ip, Some(to), BranchKind::Conditional { taken: executed }, i);
                 self.pc = Some(to);
             }
@@ -268,7 +311,7 @@ impl Walker<'_> {
                 match classify(ip, insn).ok_or(EteFlowError::Unsupported { ip, insn })? {
                     A64Flow::Sequential => {
                         self.step()?;
-                        ip = ip.wrapping_add(4);
+                        ip = ip.wrapping_add(A64_INSN_BYTES as u64);
                     }
                     _ => {
                         return Err(EteFlowError::ExceptionPastBranch {
