@@ -449,6 +449,7 @@ fn absolute_dependency_paths_match_the_default_compiler() {
         ),
         ("missing", base.join("nowhere").display().to_string(), "0.1"),
         ("version", dep.display().to_string(), "9.0"),
+        ("version_caret", dep.display().to_string(), "^9.0"),
     ];
     let mut mismatches = vec![];
     for (name, path, version) in cases {
@@ -477,7 +478,7 @@ fn absolute_dependency_paths_match_the_default_compiler() {
             ));
         }
         let (_, back) = read(&report);
-        if back != 0 {
+        if !report.contains("vesper-hybrid: load read ") || back != 0 {
             mismatches.push(format!("{name}: the graph was handed back to Rust"));
         }
         if let Some(n) = differ(&report).filter(|n| *n != 0) {
