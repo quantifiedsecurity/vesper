@@ -2976,7 +2976,7 @@ next(inout frame):
     return Some(i)
 ```
 
-The Rust front end lowers named generators, supported inherent generator methods, and inline generators with known capture types. It can infer omitted item types from literals, known bindings and functions. Suspension in statement-position blocks, conditionals, matches, and `while` and `loop` bodies uses distinct local names for shadowed bindings and computes liveness before generating the dispatch loop. Known affine slot types move through `replace`. Delegation polls an owned source or a mutable place in the frame once per delegated item and continues the enclosing generator when the source is exhausted. The straight-line copy subset also supports Lean extraction. Full type inference, suspension in `for` bodies, standalone Stage 2 Wasm lowering, typed linear slots, extraction of cyclic state machines, and a proof connecting the lowering to compiled execution remain open.
+The Rust front end lowers named generators, supported inherent generator methods, and inline generators with known capture types. It can infer omitted item types from literals, known bindings and functions. It supports suspension in statement-position blocks, conditionals, matches, basic loops, integer ranges, and borrowed or owned stream loops with a known item type. It gives shadowed bindings distinct names and computes liveness before generating the dispatch loop. Known affine slots move through `replace`. Linear frames can store the owners of a continuation in a typed enum variant. Resumption exchanges that variant for an idle variant, and completion must discharge the owners in the restored variant. Delegation polls an owned source or a mutable place in the frame once per delegated item and continues when the source is exhausted. The Rust and Vesper Wasm backends agree on the tested cyclic programs lowered from the Rust front end. Standalone Stage 2 lowers straight-line named affine generators with explicit item types, scalar or tuple copy captures and explicitly typed copy locals. It can consume these generators through borrowed iteration. The straight-line copy subset supports Lean extraction. Broader item inference, general suspension in expressions and owned iterators, structured suspension and generated stream conformances in standalone Stage 2, cyclic Lean extraction, and a proof connecting the lowering to compiled execution remain open.
 
 == 9. Prophecy-Free Lean 4 Verification Extractor
 <ch-8>
@@ -5878,7 +5878,7 @@ missed_fip_opportunity     = "allow"
 "@vesper-game/ignis-lints" = { version = "^1.0.0", fuel_limit = 5_000_000 }
 ```
 
-Stylus support for the proposed generator syntax must preserve the contextual positions of `gen`, `yield`, and `from`, including visibility and usage modifiers, inline generator blocks, delegation, and `for p in inout s`. Rust and self-hosted formatters should agree under the existing 100-column layout and preserve ordinary identifier uses.
+Stylus preserves the contextual positions of `gen`, `yield`, and `from`, including visibility and usage modifiers, inline generator blocks, delegation, and `for p in inout s`. Rust and Vesper formatter tests cover the token boundary that distinguishes a suspension written `yield (x)` from an ordinary call written `yield(x)`.
 
 === 19.3 Substructural Lint Autofix Showcase: Projection Narrowing and Arena Demotion
 <ch-18-3>
