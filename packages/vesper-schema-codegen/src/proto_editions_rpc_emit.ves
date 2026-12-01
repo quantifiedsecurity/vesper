@@ -1,0 +1,363 @@
+use self::proto_descriptor_emit::{append_descriptor_message_name};
+use self::proto_descriptor_graph::{
+    DescriptorCardinality, DescriptorField, DescriptorGraph, DescriptorRpcMode, DescriptorTypeCode,
+    read_default_rpc_syntax, read_descriptor_fields
+};
+use self::proto_emit::{emit_decimal};
+use self::proto_grpc_routes::{grpc_routes};
+use self::proto_message::{Syntax};
+use self::proto_rpc_emit::{RpcEmitLimits, emit_rpc_api};
+use @vesper-codegen/protobuf-contract::{PRESERVE_UNKNOWN_POLICY};
+
+const IMPORTS: Str = "use @vesper-codegen/core::proto_interop_u64::{decode as editions_decode_u64, encode as editions_encode_u64};\n\n";
+
+fn append(inout output: ChunkSeq[u8], in bytes: Slice[u8], limit: u64) -> bool {
+    if output.len() > limit || bytes.len() > wrapping_sub(limit, output.len()) {
+        return false;
+    }
+    output.extend(in bytes);
+    true
+}
+
+fn append_named(
+    inout output: ChunkSeq[u8],
+    in graph: DescriptorGraph,
+    id: u32,
+    in prefix: Str,
+    in suffix: Str,
+    limit: u64
+) -> bool {
+    append(inout output, in prefix.as_bytes(), limit)
+        && append_descriptor_message_name(inout output, in graph, id, limit)
+        && append(inout output, in suffix.as_bytes(), limit)
+}
+
+fn append_number(inout output: ChunkSeq[u8], value: u64, limit: u64) -> bool {
+    let mut digits = ChunkSeq::new[u8]();
+    emit_decimal(inout digits, value);
+    append(inout output, in digits.as_slice(), limit)
+}
+
+fn ordered_fields(
+    in fields: Slice[DescriptorField],
+    inout work: u64
+) -> Option[ChunkSeq[DescriptorField]] {
+    let mut ordered = ChunkSeq::new[DescriptorField]();
+    for field in fields {
+        if field.kind != DescriptorTypeCode::Uint64
+            || field.cardinality != DescriptorCardinality::SingularOptional
+        {
+            return Option::None;
+        }
+        let mut index = ordered.len();
+        ordered.push(field);
+        while index > 0 {
+            if work == 0 {
+                return Option::None;
+            }
+            work = wrapping_sub(work, 1);
+            let previous = wrapping_sub(index, 1);
+            let prior = ordered.try_get(previous)?;
+            if prior.number < field.number {
+                break;
+            }
+            if !ordered.try_set(index, prior) || !ordered.try_set(previous, field) {
+                return Option::None;
+            }
+            index = previous;
+        }
+    }
+    Option::Some(ordered)
+}
+
+fn append_record_and_schema(
+    inout source: ChunkSeq[u8],
+    in descriptors: Slice[u8],
+    in graph: DescriptorGraph,
+    id: u32,
+    in fields: Slice[DescriptorField],
+    explicit: bool,
+    limit: u64
+) -> bool {
+    if !append_named(inout source, in graph, id, in "pub struct ", in " {\n", limit) {
+        return false;
+    }
+    let member = if explicit {
+        ": Option[u64],\n"
+    } else {
+        ": u64,\n"
+    };
+    for field in fields {
+        if !append(inout source, in "    pub field_".as_bytes(), limit)
+            || !append(inout source, in descriptors[field.name.start..field.name.end], limit)
+            || !append(inout source, in member.as_bytes(), limit)
+        {
+            return false;
+        }
+    }
+    if !append_named(
+        inout source,
+        in graph,
+        id,
+        in "    pub unknown_fields: ChunkSeq[u8],\n}\n\nfn editions_schema_",
+        in "() -> ChunkSeq[u64] {\n    let mut numbers = ChunkSeq::new[u64]();\n",
+        limit
+    ) {
+        return false;
+    }
+    for field in fields {
+        if !append(inout source, in "    numbers.push(".as_bytes(), limit)
+            || !append_number(inout source, field.number, limit)
+            || !append(inout source, in ");\n".as_bytes(), limit)
+        {
+            return false;
+        }
+    }
+    append(inout source, in "    numbers\n}\n".as_bytes(), limit)
+}
+
+fn append_encoder(
+    inout source: ChunkSeq[u8],
+    in descriptors: Slice[u8],
+    in graph: DescriptorGraph,
+    id: u32,
+    in fields: Slice[DescriptorField],
+    explicit: bool,
+    limit: u64
+) -> bool {
+    if !append_named(inout source, in graph, id, in "\npub fn encode_", in "(in record: ", limit)
+        || !append_named(
+            inout source,
+            in graph,
+            id,
+            in "",
+            in ", max_bytes: u64) -> Option[ChunkSeq[u8]] {\n    let numbers = editions_schema_",
+            limit
+        )
+        || !append_named(
+            inout source,
+            in graph,
+            id,
+            in "",
+            in "();\n    let mut values = ChunkSeq::new[Option[u64]]();\n",
+            limit
+        )
+    {
+        return false;
+    }
+    let prefix = if explicit {
+        "    values.push(record.field_"
+    } else {
+        "    let value = record.field_"
+    };
+    let suffix = if explicit {
+        ");\n"
+    } else {
+        ";\n    values.push(if value == 0 { Option::None } else { Option::Some(value) });\n"
+    };
+    for field in fields {
+        if !append(inout source, in prefix.as_bytes(), limit)
+            || !append(inout source, in descriptors[field.name.start..field.name.end], limit)
+            || !append(inout source, in suffix.as_bytes(), limit)
+        {
+            return false;
+        }
+    }
+    append(
+        inout source,
+        in "    editions_encode_u64(in numbers.as_slice(), in values.as_slice(), in record.unknown_fields.as_slice(), max_bytes, max_bytes, numbers.len())\n}\n"
+            .as_bytes(),
+        limit
+    )
+}
+
+fn append_decoder(
+    inout source: ChunkSeq[u8],
+    in descriptors: Slice[u8],
+    in graph: DescriptorGraph,
+    id: u32,
+    in fields: Slice[DescriptorField],
+    explicit: bool,
+    limit: u64
+) -> bool {
+    if !append_named(
+        inout source,
+        in graph,
+        id,
+        in "\npub fn decode_",
+        in "(in bytes: Slice[u8], max_bytes: u64, max_fields: u64) -> Option[",
+        limit
+    )
+        || !append_named(
+            inout source,
+            in graph,
+            id,
+            in "",
+            in "] {\n    let numbers = editions_schema_",
+            limit
+        )
+        || !append_named(
+            inout source,
+            in graph,
+            id,
+            in "",
+            in "();\n    let decoded = editions_decode_u64(in bytes, in numbers.as_slice(), max_bytes, max_fields, numbers.len(), max_bytes)?;\n    Option::Some(",
+            limit
+        )
+        || !append_named(inout source, in graph, id, in "", in " {\n", limit)
+    {
+        return false;
+    }
+    let prefix = if explicit {
+        ": decoded.values.try_get("
+    } else {
+        ": match decoded.values.try_get("
+    };
+    let suffix = if explicit {
+        ")?,\n"
+    } else {
+        ")? { Option::Some(value) => value, Option::None => 0 },\n"
+    };
+    let mut index: u64 = 0;
+    for field in fields {
+        if !append(inout source, in "        field_".as_bytes(), limit)
+            || !append(inout source, in descriptors[field.name.start..field.name.end], limit)
+            || !append(inout source, in prefix.as_bytes(), limit)
+            || !append_number(inout source, index, limit)
+            || !append(inout source, in suffix.as_bytes(), limit)
+        {
+            return false;
+        }
+        index = wrapping_add(index, 1);
+    }
+    append(
+        inout source,
+        in "        unknown_fields: decoded.unknown,\n    })\n}\n".as_bytes(),
+        limit
+    )
+}
+
+// Standalone binary editions-wire generation. A caller must ask to preserve
+// unknown fields. The bounded profile uses defaults for singular uint64 and
+// emits unary APIs only.
+pub fn emit_editions_unary_rpc(
+    in descriptors: Slice[u8],
+    in unknown_policy: Slice[u8],
+    limits: RpcEmitLimits
+) -> Option[ChunkSeq[u8]] {
+    if !unknown_policy.eq(in PRESERVE_UNKNOWN_POLICY.as_bytes()) {
+        return Option::None;
+    }
+    let syntax = read_default_rpc_syntax(in descriptors, limits.descriptors)?;
+    let explicit = syntax != Syntax::Proto3;
+    let table = grpc_routes(
+        in descriptors,
+        limits.descriptors,
+        limits.max_services,
+        limits.max_methods,
+        limits.max_path_bytes
+    )?;
+    if table.routes.len() == 0 {
+        return Option::None;
+    }
+    for route in table.routes.as_slice() {
+        if route.mode != DescriptorRpcMode::Unary {
+            return Option::None;
+        }
+    }
+    let fields = read_descriptor_fields(
+        in descriptors,
+        in table.graph,
+        limits.descriptors,
+        limits.max_fields
+    )?;
+    let limit = limits.max_output_bytes;
+    let mut source = ChunkSeq::new[u8]();
+    if !append(inout source, in IMPORTS.as_bytes(), limit) {
+        return Option::None;
+    }
+    let mut first: u64 = 0;
+    let mut work = limits.max_order_work;
+    for ordinal in 0..table.graph.messages.len() {
+        let id = wrapping_u32(ordinal);
+        let mut end = first;
+        while end < fields.len() {
+            let field = fields.try_get(end)?;
+            if field.parent != id {
+                break;
+            }
+            end = wrapping_add(end, 1);
+        }
+        let ordered = ordered_fields(in fields[first..end], inout work)?;
+        if !append_record_and_schema(
+            inout source,
+            in descriptors,
+            in table.graph,
+            id,
+            in ordered.as_slice(),
+            explicit,
+            limit
+        )
+            || !append_encoder(
+                inout source,
+                in descriptors,
+                in table.graph,
+                id,
+                in ordered.as_slice(),
+                explicit,
+                limit
+            )
+            || !append_decoder(
+                inout source,
+                in descriptors,
+                in table.graph,
+                id,
+                in ordered.as_slice(),
+                explicit,
+                limit
+            )
+        {
+            return Option::None;
+        }
+        first = end;
+    }
+    let generated = emit_rpc_api(sink source, in table, limit)?;
+    Option::Some(generated.source)
+}
+
+test {
+    use self::proto_descriptor_graph::{DescriptorLimits};
+
+    fn test_binary_unary_requires_an_explicit_preserve_policy() -> bool {
+        // protoc 32.1, min.proto with a single uint64 message and unary method.
+        let descriptor = "\x0aK\x0a\x09min.proto\x12\x02ex\x22\x11\x0a\x01M\x12\x0c\x0a\x01a\x18\x01\x20\x01\x28\x04\x52\x01a\x32\x1f\x0a\x07Service\x12\x14\x0a\x04Read\x12\x05.ex.M\x1a\x05.ex.M\x62\x06proto3";
+        let limits = RpcEmitLimits {
+            descriptors: DescriptorLimits {
+                max_bytes: 128,
+                max_fields_per_record: 16,
+                max_messages: 2,
+                max_message_depth: 2,
+                max_references: 2,
+                max_name_bytes: 64,
+                max_name_lookups: 32,
+            },
+            max_fields: 2,
+            max_cycle_work: 16,
+            max_order_work: 16,
+            max_services: 2,
+            max_methods: 2,
+            max_path_bytes: 64,
+            max_output_bytes: 8192,
+        };
+        emit_editions_unary_rpc(
+            in descriptor.as_bytes(),
+            in PRESERVE_UNKNOWN_POLICY.as_bytes(),
+            limits
+        )
+            != Option::None
+            && emit_editions_unary_rpc(in descriptor.as_bytes(), in "".as_bytes(), limits)
+                == Option::None
+            && emit_editions_unary_rpc(in descriptor.as_bytes(), in "discard".as_bytes(), limits)
+                == Option::None
+    }
+}

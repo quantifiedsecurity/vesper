@@ -1,7 +1,7 @@
 use self::invocation::{encode};
 use self::plan::{Plan, Span};
 use @vesper-codegen/protobuf-contract::{
-    EDITIONS_WIRE_PROFILE, EXPLICIT_PRESENCE_PROFILE, valid_guest_path
+    EDITIONS_WIRE_PROFILE, EXPLICIT_PRESENCE_PROFILE, PRESERVE_UNKNOWN_POLICY, valid_guest_path
 };
 
 pub const PLUGIN: Str = "@vesper-codegen/protobuf";
@@ -10,13 +10,14 @@ const PROFILE_OPTION: Str = "profile";
 const UNKNOWN_POLICY_OPTION: Str = "unknown_policy";
 const EMIT_OPTION: Str = "emit";
 const RPC_EMIT: Str = "types,chorus-client";
-const PRESERVE_UNKNOWN_POLICY: Str = "preserve";
-const MAX_PROTO_OPTIONS: u64 = 2;
+const MAX_PROTO_OPTIONS: u64 = 3;
 const SOURCE_ARG: u64 = 0;
 const PROFILE_ARG: u64 = 1;
 const POLICY_ARG: u64 = 2;
+const RPC_ARG: u64 = 3;
 const REQUIRED_ARGS: u64 = POLICY_ARG;
-const MAX_ARGS: u64 = REQUIRED_ARGS + 1;
+const SINGLE_OPTION_ARGS: u64 = RPC_ARG;
+const MAX_ARGS: u64 = RPC_ARG + 1;
 
 pub copy struct ProtobufArguments {
     pub source: Span,
@@ -61,7 +62,7 @@ pub fn decode_protobuf_args(
     }
     let mut policy: Option[Span] = Option::None;
     let mut emit_rpc = false;
-    if args.len() == MAX_ARGS {
+    if args.len() >= SINGLE_OPTION_ARGS {
         let span = match argument(in text, in args, POLICY_ARG) {
             Option::Some(value) => value,
             Option::None => return Option::None,
@@ -69,7 +70,17 @@ pub fn decode_protobuf_args(
         let option = text[span.start..span.end];
         if editions && option.eq(in PRESERVE_UNKNOWN_POLICY.as_bytes()) {
             policy = Option::Some(span);
-        } else if !editions && option.eq(in RPC_EMIT.as_bytes()) {
+            if args.len() == MAX_ARGS {
+                let rpc = argument(in text, in args, RPC_ARG)?;
+                if !text[rpc.start..rpc.end].eq(in RPC_EMIT.as_bytes()) {
+                    return Option::None;
+                }
+                emit_rpc = true;
+            }
+        } else if !editions
+            && args.len() == SINGLE_OPTION_ARGS
+            && option.eq(in RPC_EMIT.as_bytes())
+        {
             emit_rpc = true;
         } else {
             return Option::None;
@@ -170,7 +181,7 @@ pub fn read_step(in plan: Plan, step_index: u64) -> Option[ProtobufStep] {
     let explicit = profile_name.eq(in EXPLICIT_PRESENCE_PROFILE.as_bytes());
     if (!editions && !explicit)
         || (unknown_policy != Option::None && !editions)
-        || (emit_rpc != Option::None && !explicit)
+        || (editions && emit_rpc != Option::None && unknown_policy == Option::None)
     {
         return Option::None;
     }
@@ -184,8 +195,8 @@ pub fn read_step(in plan: Plan, step_index: u64) -> Option[ProtobufStep] {
     })
 }
 
-// The compile-proto guest receives the source path and profile, followed by
-// the optional profile-specific switch. The order does not depend on TOML order.
+// Compile-proto receives source and profile, followed by unknown policy
+// and RPC emission when declared. The order does not depend on TOML order.
 pub fn encode_protobuf_step(
     in plan: Plan,
     step_index: u64,
@@ -228,6 +239,47 @@ pub fn step_arguments(in plan: Plan, step_index: u64) -> Option[(ProtobufStep, C
 }
 
 test {
+    use self::plan::{read_plan};
+
+    fn test_editions_rpc_lifts_policy_before_the_emission_mode() -> bool {
+        let manifest = "[package]\ncapability_ceiling=[]\n[build-dependencies]\n\"@vesper-codegen/protobuf\"={version=\"1\",wasm_step=true}\n[[codegen]]\nname=\"rpc\"\nplugin=\"@vesper-codegen/protobuf\"\nentry=\"compile-proto\"\nmount_module=\"gen::rpc\"\nfuel_limit=1\nmax_output_bytes=1\ninputs=[{host=\"a\",guest=\"/in/a\"}]\nsources=[\"/in/a/d.pb\"]\nemits_effects=[]\noptions={emit=\"types,chorus-client\",unknown_policy=\"preserve\",profile=\"editions-wire/1\"}\n";
+        let plan = match read_plan(in manifest.as_bytes(), manifest.len(), 1, 8, 1024) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let (step, args) = match step_arguments(in plan, 0) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let mut args = args;
+        let text = plan.text.as_slice();
+        let decoded = match decode_protobuf_args(in ENTRY.as_bytes(), in text, in args.as_slice()) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let mode = match args.try_get(RPC_ARG) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        if args.len() != MAX_ARGS
+            || decoded.unknown_policy != step.unknown_policy
+            || !decoded.emit_rpc
+            || !text[mode.start..mode.end].eq(in RPC_EMIT.as_bytes())
+        {
+            return false;
+        }
+        args.truncate(SINGLE_OPTION_ARGS);
+        let without_mode = decode_protobuf_args(in ENTRY.as_bytes(), in text, in args.as_slice());
+        args.try_set(POLICY_ARG, mode);
+        match without_mode {
+            Option::Some(legacy) =>
+                !legacy.emit_rpc
+                    && decode_protobuf_args(in ENTRY.as_bytes(), in text, in args.as_slice())
+                        == Option::None,
+            Option::None => false,
+        }
+    }
+
     fn test_guest_arguments_reject_paths_outside_input_and_incompatible_policies() -> bool {
         let text = "/in/a.proto/in/../a.protoexplicit-presence/1preserve";
         let source = Span { start: 0, end: "/in/a.proto".len() };

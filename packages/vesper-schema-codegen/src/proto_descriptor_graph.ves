@@ -7,6 +7,7 @@ use self::proto_message::{Syntax};
 use self::proto_enum_features::{EnumType, resolve as resolve_enum_type};
 
 pub const SET_FILE: u64 = 1;
+const FILE_NAME: u64 = 1;
 pub const FILE_PACKAGE: u64 = 2;
 pub const FILE_MESSAGE: u64 = 4;
 pub const FILE_SERVICE: u64 = 6;
@@ -32,6 +33,7 @@ pub const FIELD_LABEL: u64 = 4;
 pub const FIELD_TYPE: u64 = 5;
 const FIELD_TYPE_NAME: u64 = 6;
 const FIELD_ONEOF_INDEX: u64 = 9;
+const FIELD_JSON_NAME: u64 = 10;
 const FIELD_PROTO3_OPTIONAL: u64 = 17;
 const MESSAGE_RESERVED_RANGE: u64 = 9;
 const MESSAGE_RESERVED_NAME: u64 = 10;
@@ -1275,6 +1277,7 @@ const ENUM_VALUE_NAME: u64 = 1;
 const ENUM_VALUE_NUMBER: u64 = 2;
 const ENUM_ALLOW_ALIAS: u64 = 2;
 const FILE_OPTIONS: u64 = 8;
+const FILE_SOURCE_CODE_INFO: u64 = 9;
 const FILE_SYNTAX: u64 = 12;
 const FILE_EDITION: u64 = 14;
 const FILE_FEATURES: u64 = 50;
@@ -1708,6 +1711,84 @@ fn enum_file_scope(
         return Option::None;
     }
     Option::Some(EnumFileScope { descriptor: file, syntax: syntax, enum_type: enum_type })
+}
+
+// This projection accepts only fields whose scalar presence can be taken
+// from the file dialect without applying options or descriptor features.
+fn default_rpc_message(in bytes: Slice[u8], limits: DescriptorLimits) -> Option[()] {
+    let record = fields(in bytes, limits)?;
+    for item in record.as_slice() {
+        match item.number {
+            MESSAGE_NAME | MESSAGE_RESERVED_RANGE | MESSAGE_RESERVED_NAME => (),
+            MESSAGE_FIELD => {
+                let span = payload(in bytes, item, 0)?;
+                let members = fields(in bytes[span.start..span.end], limits)?;
+                for member in members.as_slice() {
+                    match member.number {
+                        FIELD_NAME | FIELD_NUMBER | FIELD_LABEL | FIELD_TYPE | FIELD_JSON_NAME =>
+                            (),
+                        _ => return Option::None,
+                    }
+                }
+            },
+            _ => return Option::None,
+        }
+    }
+    Option::Some(())
+}
+
+fn default_rpc_service(in bytes: Slice[u8], limits: DescriptorLimits) -> Option[()] {
+    let record = fields(in bytes, limits)?;
+    for item in record.as_slice() {
+        match item.number {
+            SERVICE_NAME => (),
+            SERVICE_METHOD => {
+                let span = payload(in bytes, item, 0)?;
+                let members = fields(in bytes[span.start..span.end], limits)?;
+                for member in members.as_slice() {
+                    match member.number {
+                        METHOD_NAME | METHOD_INPUT | METHOD_OUTPUT | METHOD_CLIENT_STREAMING
+                        | METHOD_SERVER_STREAMING =>
+                            (),
+                        _ => return Option::None,
+                    }
+                }
+            },
+            _ => return Option::None,
+        }
+    }
+    Option::Some(())
+}
+
+// Check the supported standalone FileDescriptorSet shape before using the
+// ordinary descriptor readers to validate fields and link RPC routes.
+pub fn read_default_rpc_syntax(in data: Slice[u8], limits: DescriptorLimits) -> Option[Syntax] {
+    let set = fields(in data, limits)?;
+    let item = set.try_get(0)?;
+    if set.len() != 1 || item.number != SET_FILE {
+        return Option::None;
+    }
+    let file = payload(in data, item, 0)?;
+    let record = fields(in data[file.start..file.end], limits)?;
+    for item in record.as_slice() {
+        match item.number {
+            FILE_NAME | FILE_PACKAGE | FILE_SOURCE_CODE_INFO | FILE_SYNTAX | FILE_EDITION => (),
+            FILE_MESSAGE => {
+                let span = payload(in data, item, file.start)?;
+                default_rpc_message(in data[span.start..span.end], limits)?;
+            },
+            FILE_SERVICE => {
+                let span = payload(in data, item, file.start)?;
+                default_rpc_service(in data[span.start..span.end], limits)?;
+            },
+            _ => return Option::None,
+        }
+    }
+    let scope = enum_file_scope(in data, file, in record.as_slice(), limits)?;
+    match scope.syntax {
+        Syntax::Proto3 | Syntax::Editions | Syntax::Editions2024 => Option::Some(scope.syntax),
+        _ => Option::None,
+    }
 }
 
 fn enum_options(
