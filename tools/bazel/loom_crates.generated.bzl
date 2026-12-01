@@ -698,6 +698,11 @@ LOOM_CRATES = {
             deps = ["//crates/vesper-pulse/vesper:package"],
         ),
         struct(
+            name = "kqueue_package",
+            directory = "kqueue",
+            deps = ["//crates/vesper-pulse/vesper:package"],
+        ),
+        struct(
             name = "uring_package",
             directory = "uring",
             deps = ["//crates/vesper-pulse/vesper:package"],

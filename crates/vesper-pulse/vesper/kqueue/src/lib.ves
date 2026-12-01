@@ -1,0 +1,139 @@
+//! The export surface of the macOS kqueue completion driver (#4497).
+//!
+//! The driver itself is `@vesper/pulse`'s `kqueue_driver_*` (it calls libc
+//! through `PulseSys`, with no Rust shim). This package gives it a C-ABI shape
+//! `vesper build --lib` can export: the driver is a handle, the request
+//! direction and ids are plain words, and a failed call raises `IoFail`
+//! (an errno, or one of the `io_error_*` codes below 1000000-plus) instead of
+//! returning a `Result` that owns memory. Rust keeps each request's `File`,
+//! buffer and continuation in a slab and gives Vesper only the descriptor,
+//! the bytes and a token.
+use @vesper/pulse::{
+    KqueueDriver,
+    KqueuePoll,
+    Operation,
+    RequestId,
+    kqueue_driver_cancel,
+    kqueue_driver_cancel_all,
+    kqueue_driver_close,
+    kqueue_driver_fd,
+    kqueue_driver_has_ready,
+    kqueue_driver_in_flight,
+    kqueue_driver_new,
+    kqueue_driver_pending,
+    kqueue_driver_poll,
+    kqueue_driver_submit,
+    io_error_ids_exhausted,
+    io_error_invalid_entries,
+    io_error_invalid_length,
+    io_error_queue_full,
+    io_error_unknown_event,
+};
+
+// A failed call: an errno, or one of the `io_error_*` codes below, which stand
+// for the failures Rust reports without one.
+pub copy struct IoFail {
+    pub errno: u32,
+}
+
+fn fail(errno: u32) -> IoFail {
+    IoFail { errno: errno }
+}
+
+// A driver of `entries` requests at most.
+pub fn kqueue_open(entries: u32) -> KqueueDriver eff [Fail[IoFail], Ffi[PulseSys]] {
+    match kqueue_driver_new(entries) {
+        Result::Ok(d) => d,
+        Result::Err(e) => Fail::raise(fail(e)),
+    }
+}
+
+// The kqueue instance's descriptor.
+pub fn kqueue_instance_fd(in d: KqueueDriver) -> i32 {
+    kqueue_driver_fd(in d)
+}
+
+// Requests the driver owns: waiting and finished but not yet polled.
+pub fn kqueue_pending(in d: KqueueDriver) -> u64 {
+    kqueue_driver_pending(in d)
+}
+
+// Requests registered with kqueue.
+pub fn kqueue_in_flight(in d: KqueueDriver) -> u64 {
+    kqueue_driver_in_flight(in d)
+}
+
+// Whether the next poll returns completions without waiting.
+pub fn kqueue_has_ready(in d: KqueueDriver) -> bool {
+    kqueue_driver_has_ready(in d)
+}
+
+fn operation(write: bool) -> Operation {
+    if write {
+        Operation::Write
+    } else {
+        Operation::Read
+    }
+}
+
+// Submit a read into a buffer of `buffer.len()` bytes or a write of
+// `buffer`; the request's id (never 0).
+pub fn kqueue_submit(
+    inout d: KqueueDriver,
+    fd: i32,
+    write: bool,
+    in buffer: Slice[u8],
+    offset: u64,
+    token: u64,
+) -> u64 eff [Fail[IoFail], Ffi[PulseSys]] {
+    match kqueue_driver_submit(inout d, fd, operation(write), in buffer, offset, token) {
+        Result::Ok(id) => id.bits,
+        Result::Err(e) => Fail::raise(fail(e)),
+    }
+}
+
+// Cancel request `id`: whether it was waiting.
+pub fn kqueue_cancel(inout d: KqueueDriver, id: u64) -> bool eff [Fail[IoFail], Ffi[PulseSys]] {
+    let rid = RequestId { bits: id };
+    match kqueue_driver_cancel(inout d, rid) {
+        Result::Ok(was_waiting) => was_waiting,
+        Result::Err(e) => Fail::raise(fail(e)),
+    }
+}
+
+// Cancel every waiting request: 0 or the first errno.
+pub fn kqueue_cancel_all(inout d: KqueueDriver) -> u32 eff [Ffi[PulseSys]] {
+    kqueue_driver_cancel_all(inout d)
+}
+
+// Collect what finished; see `kqueue_driver_poll`.
+pub fn kqueue_poll(inout d: KqueueDriver, wait: bool) -> KqueuePoll eff [Ffi[PulseSys]] {
+    kqueue_driver_poll(inout d, wait)
+}
+
+// Forget every registration and close the kqueue instance: the requests
+// abandoned.
+pub fn kqueue_shut(in d: KqueueDriver) -> u64 eff [Ffi[PulseSys]] {
+    kqueue_driver_close(in d)
+}
+
+// The codes `IoFail` and a polled completion use for failures with no errno.
+pub fn kqueue_code_queue_full() -> u32 {
+    io_error_queue_full()
+}
+
+pub fn kqueue_code_ids_exhausted() -> u32 {
+    io_error_ids_exhausted()
+}
+
+pub fn kqueue_code_invalid_length() -> u32 {
+    io_error_invalid_length()
+}
+
+pub fn kqueue_code_unknown_event() -> u32 {
+    io_error_unknown_event()
+}
+
+pub fn kqueue_code_invalid_entries() -> u32 {
+    io_error_invalid_entries()
+}

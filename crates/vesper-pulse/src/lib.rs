@@ -31,7 +31,7 @@ mod pool_rng;
 mod port;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod readiness;
-#[cfg(all(vesper_port, target_os = "linux"))]
+#[cfg(all(vesper_port, any(target_os = "linux", target_os = "macos")))]
 mod request_slab;
 pub mod scheduler;
 pub mod select;

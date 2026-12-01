@@ -31,4 +31,11 @@ fn main() {
             .binding("port/uring_binding.rs")
             .build();
     }
+    // The macOS kqueue driver, likewise over libc imports. Unverified: written
+    // on Linux and cross-checked only (#4497).
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
+        vesper_port_harness::Port::new("pulse_kqueue", "vesper/kqueue")
+            .binding("port/kqueue_binding.rs")
+            .build();
+    }
 }

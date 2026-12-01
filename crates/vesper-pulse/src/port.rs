@@ -1,5 +1,5 @@
 //! The generated bindings of the Vesper ports: `vesper/src/frames.ves` and,
-//! on Linux, the epoll driver (`vesper/epoll`).
+//! on Linux, the epoll and io_uring drivers (`vesper/epoll`, `vesper/uring`) and, on macOS, the kqueue driver (`vesper/kqueue`).
 
 // Generated and committed, but kept outside src/ so formatters, which
 // check every file under src/, never reflow them (see the porting recipe).
@@ -54,3 +54,9 @@ pub(crate) mod pool_lifecycle;
 #[rustfmt::skip]
 #[path = "../port/uring_binding.rs"]
 pub(crate) mod uring;
+
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code, missing_docs, dead_code, clippy::all, non_camel_case_types)]
+#[rustfmt::skip]
+#[path = "../port/kqueue_binding.rs"]
+pub(crate) mod kqueue;
