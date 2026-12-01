@@ -21,12 +21,14 @@ use std::cell::Cell;
 /// Deepest nesting accepted on decode (upstream does not bound it; this is
 /// Beacon's own limit, well above [`super::MAX_VALUE_DEPTH`]).
 pub const MAX_DECODE_DEPTH: usize = 32;
+/// Smallest per-value budget charge, whatever the size of a `ciborium` value.
+const MIN_NODE_WEIGHT: usize = 16;
 /// Budget charge per decoded value besides its string bytes: at least the
 /// memory one `ciborium` value takes.
-const NODE_WEIGHT: usize = if core::mem::size_of::<Value>() > 16 {
+const NODE_WEIGHT: usize = if core::mem::size_of::<Value>() > MIN_NODE_WEIGHT {
     core::mem::size_of::<Value>()
 } else {
-    16
+    MIN_NODE_WEIGHT
 };
 
 fn to_cbor(value: &AttributeValue) -> Value {

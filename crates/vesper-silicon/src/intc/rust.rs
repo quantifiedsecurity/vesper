@@ -7,7 +7,7 @@
 use std::collections::BTreeMap;
 
 use super::*;
-use crate::aia::{AplicDomain, ImsicFile};
+use crate::aia::{APLIC_SETIPNUM, APLIC_SETIPNUM_LE, AplicDomain, ImsicFile};
 use crate::dtb::MemRange;
 
 /// Most MSI rounds one operation may cause (an MSI written to an APLIC's
@@ -59,11 +59,11 @@ struct ImsicBlock {
 
 impl ImsicBlock {
     fn locate(&self, addr: u64) -> Option<(usize, usize, u64)> {
-        let stride = 0x1000u64 << self.info.guest_index_bits;
+        let stride = IMSIC_PAGE << self.info.guest_index_bits;
         self.info.files.iter().enumerate().find_map(|(k, &f)| {
             (addr >= f && addr - f < stride).then(|| {
                 let rel = addr - f;
-                (k, (rel / 0x1000) as usize, rel % 0x1000)
+                (k, (rel / IMSIC_PAGE) as usize, rel % IMSIC_PAGE)
             })
         })
     }
@@ -359,7 +359,7 @@ impl Core {
             }
             VSEIP => {
                 let h = self.hyp.get(&hart).copied().unwrap_or_default();
-                h.vgein < 64 && self.hgeip(hart) >> h.vgein & 1 != 0
+                h.vgein < u64::BITS && self.hgeip(hart) >> h.vgein & 1 != 0
             }
             MSIP | SSIP => self
                 .blocks
@@ -519,7 +519,7 @@ impl Core {
             }
         }
         for d in &mut self.aplics {
-            if d.contains(addr) && addr - d.base() == 0x2000 {
+            if d.contains(addr) && addr - d.base() == APLIC_SETIPNUM_LE {
                 return d.write32(addr, data).map_err(IntcError::from);
             }
         }
@@ -546,7 +546,7 @@ impl Core {
             return Ok(v);
         }
         if self.imsics.iter().any(|m| m.locate(addr).is_some()) {
-            if !addr.is_multiple_of(4) {
+            if !addr.is_multiple_of(REG_BYTES) {
                 return Err(IntcError::Misaligned { addr });
             }
             // seteipnum_le/_be read as zero.
@@ -565,7 +565,7 @@ impl Core {
             return Ok(());
         }
         if self.imsics.iter().any(|m| m.locate(addr).is_some()) {
-            if !addr.is_multiple_of(4) {
+            if !addr.is_multiple_of(REG_BYTES) {
                 return Err(IntcError::Misaligned { addr });
             }
             self.deliver_msi(addr, v)?;
@@ -578,45 +578,53 @@ impl Core {
         let (b, r, off) = self.block_at(addr)?;
         let blk = &self.blocks[b];
         let mtime = blk.mtime_addr().map_or(0, |a| self.mtime_at(a));
-        let half = |v: u64, hi: bool| if hi { (v >> 32) as u32 } else { v as u32 };
+        let half = |v: u64, hi: bool| {
+            if hi {
+                (v >> u32::BITS) as u32
+            } else {
+                v as u32
+            }
+        };
         let unmapped = Err(IntcError::Unmapped { addr });
         match (blk.info.kind, r) {
             (ClintKind::Clint, _) if off < CLINT_MTIMECMP => {
-                match blk.sip.get((off / 4) as usize) {
+                match blk.sip.get((off / CLINT_SIP_BYTES) as usize) {
                     Some(&s) => Ok(u32::from(s)),
                     None => unmapped,
                 }
             }
             (ClintKind::Clint, _) if off >= CLINT_MTIME => match off - CLINT_MTIME {
                 0 => Ok(half(mtime, false)),
-                4 => Ok(half(mtime, true)),
+                HIGH_HALF => Ok(half(mtime, true)),
                 _ => unmapped,
             },
             (ClintKind::Clint, _) => {
                 let rel = off - CLINT_MTIMECMP;
-                match blk.mtimecmp.get((rel / 8) as usize) {
-                    Some(&v) => Ok(half(v, rel % 8 == 4)),
+                match blk.mtimecmp.get((rel / CLINT_MTIMECMP_BYTES) as usize) {
+                    Some(&v) => Ok(half(v, rel % CLINT_MTIMECMP_BYTES == HIGH_HALF)),
                     None => unmapped,
                 }
             }
-            (ClintKind::AclintMswi, _) => match blk.sip.get((off / 4) as usize) {
+            (ClintKind::AclintMswi, _) => match blk.sip.get((off / CLINT_SIP_BYTES) as usize) {
                 Some(&s) => Ok(u32::from(s)),
                 None => unmapped,
             },
-            (ClintKind::AclintSswi, _) => match blk.sip.get((off / 4) as usize) {
+            (ClintKind::AclintSswi, _) => match blk.sip.get((off / CLINT_SIP_BYTES) as usize) {
                 // SETSSIP reads as 0.
                 Some(_) => Ok(0),
                 None => unmapped,
             },
-            (ClintKind::AclintMtimer, 0) => match off {
+            (ClintKind::AclintMtimer, ACLINT_MTIMER_MTIME_REG) => match off {
                 0 => Ok(half(mtime, false)),
-                4 => Ok(half(mtime, true)),
+                HIGH_HALF => Ok(half(mtime, true)),
                 _ => unmapped,
             },
-            (ClintKind::AclintMtimer, _) => match blk.mtimecmp.get((off / 8) as usize) {
-                Some(&v) => Ok(half(v, off % 8 == 4)),
-                None => unmapped,
-            },
+            (ClintKind::AclintMtimer, _) => {
+                match blk.mtimecmp.get((off / CLINT_MTIMECMP_BYTES) as usize) {
+                    Some(&v) => Ok(half(v, off % CLINT_MTIMECMP_BYTES == HIGH_HALF)),
+                    None => unmapped,
+                }
+            }
         }
     }
 
@@ -624,9 +632,9 @@ impl Core {
         let (b, r, off) = self.block_at(addr)?;
         let set_half = |old: u64, hi: bool| {
             if hi {
-                (old & 0xffff_ffff) | (u64::from(v) << 32)
+                (old & u64::from(u32::MAX)) | (u64::from(v) << u32::BITS)
             } else {
-                (old & !0xffff_ffff) | u64::from(v)
+                (old & !u64::from(u32::MAX)) | u64::from(v)
             }
         };
         let unmapped = Err(IntcError::Unmapped { addr });
@@ -641,37 +649,39 @@ impl Core {
             (ClintKind::Clint | ClintKind::AclintMswi, _)
                 if kind == ClintKind::AclintMswi || off < CLINT_MTIMECMP =>
             {
-                match blk.sip.get_mut((off / 4) as usize) {
+                match blk.sip.get_mut((off / CLINT_SIP_BYTES) as usize) {
                     Some(s) => *s = v & 1 != 0,
                     None => return unmapped,
                 }
             }
             (ClintKind::Clint, _) if off >= CLINT_MTIME => match off - CLINT_MTIME {
                 0 => *mtime = set_half(*mtime, false),
-                4 => *mtime = set_half(*mtime, true),
+                HIGH_HALF => *mtime = set_half(*mtime, true),
                 _ => return unmapped,
             },
             (ClintKind::Clint, _) => {
                 let rel = off - CLINT_MTIMECMP;
-                match blk.mtimecmp.get_mut((rel / 8) as usize) {
-                    Some(c) => *c = set_half(*c, rel % 8 == 4),
+                match blk.mtimecmp.get_mut((rel / CLINT_MTIMECMP_BYTES) as usize) {
+                    Some(c) => *c = set_half(*c, rel % CLINT_MTIMECMP_BYTES == HIGH_HALF),
                     None => return unmapped,
                 }
             }
-            (ClintKind::AclintSswi, _) => match blk.sip.get_mut((off / 4) as usize) {
+            (ClintKind::AclintSswi, _) => match blk.sip.get_mut((off / CLINT_SIP_BYTES) as usize) {
                 // Writing 1 sets SSIP; writing 0 does nothing.
                 Some(s) => *s |= v & 1 != 0,
                 None => return unmapped,
             },
-            (ClintKind::AclintMtimer, 0) => match off {
+            (ClintKind::AclintMtimer, ACLINT_MTIMER_MTIME_REG) => match off {
                 0 => *mtime = set_half(*mtime, false),
-                4 => *mtime = set_half(*mtime, true),
+                HIGH_HALF => *mtime = set_half(*mtime, true),
                 _ => return unmapped,
             },
-            (ClintKind::AclintMtimer, _) => match blk.mtimecmp.get_mut((off / 8) as usize) {
-                Some(c) => *c = set_half(*c, off % 8 == 4),
-                None => return unmapped,
-            },
+            (ClintKind::AclintMtimer, _) => {
+                match blk.mtimecmp.get_mut((off / CLINT_MTIMECMP_BYTES) as usize) {
+                    Some(c) => *c = set_half(*c, off % CLINT_MTIMECMP_BYTES == HIGH_HALF),
+                    None => return unmapped,
+                }
+            }
             (ClintKind::AclintMswi, _) => return unmapped,
         }
         Ok(())
@@ -722,7 +732,7 @@ impl Core {
 
     /// The block, region index and offset holding `addr`.
     fn block_at(&self, addr: u64) -> Result<(usize, usize, u64), IntcError> {
-        if !addr.is_multiple_of(4) {
+        if !addr.is_multiple_of(REG_BYTES) {
             return Err(IntcError::Misaligned { addr });
         }
         for (b, blk) in self.blocks.iter().enumerate() {
@@ -771,7 +781,7 @@ impl Core {
         if let Some((b, k)) = self.imsic_file(hart, cause) {
             let f = &mut self.imsics[b].files[k][0];
             if f.asserted() {
-                return Some((Ctl::Imsic(b, k), f.claim() >> 16));
+                return Some((Ctl::Imsic(b, k), f.claim() >> AIA_TOP_ID_SHIFT));
             }
             if !f.delivers_external() {
                 // The file, not the PLIC/APLIC, supplies this level.
@@ -782,7 +792,7 @@ impl Core {
             for (i, t) in self.aplic_info[d].idcs.iter().enumerate() {
                 if *t == want && self.aplics[d].idc_asserted(i) {
                     let v = self.aplics[d].claimi(i);
-                    return Some((Ctl::Aplic(d), v >> 16));
+                    return Some((Ctl::Aplic(d), v >> AIA_TOP_ID_SHIFT));
                 }
             }
         }
@@ -829,7 +839,7 @@ impl Core {
                     )
                 {
                     let base = self.aplics[d].base();
-                    let _ = self.aplics[d].write32(base + 0x1cdc, s);
+                    let _ = self.aplics[d].write32(base + APLIC_SETIPNUM, s);
                     self.settle();
                 }
             }

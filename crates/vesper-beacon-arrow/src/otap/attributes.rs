@@ -21,6 +21,18 @@ pub const REDACTED_MARKER: &str = "[REDACTED]";
 /// Prefix of a fingerprinted attribute, followed by 16 lowercase hex digits
 /// (the first 8 bytes of HMAC-SHA256 under the exporter's key) and `]`.
 pub const FINGERPRINT_PREFIX: &str = "[REDACTED:hmac-sha256:";
+/// Closing character of a fingerprinted attribute.
+const FINGERPRINT_SUFFIX: char = ']';
+/// Bytes of a fingerprint: the HMAC-SHA256 prefix that is exported.
+pub const FINGERPRINT_BYTES: usize = 8;
+/// Bytes of a fingerprinting HMAC key.
+pub const FINGERPRINT_KEY_BYTES: usize = 32;
+/// Lowercase hex digits a fingerprint byte is written as.
+const HEX_DIGITS_PER_BYTE: usize = 2;
+/// Bits of one hex digit.
+const NIBBLE_BITS: u32 = 4;
+/// Mask of a byte's low hex digit.
+const LOW_NIBBLE: u8 = 0x0f;
 /// Keys starting with this prefix are reserved for Beacon's own attributes.
 pub const RESERVED_KEY_PREFIX: &str = "vesper.";
 pub const MAX_KEY_BYTES: usize = 128;
@@ -31,9 +43,9 @@ pub type Attributes = SpanAttributes;
 
 /// HMAC key for fingerprinting. No `Debug`, `Clone` or accessor; it is not
 /// zeroized on drop.
-pub struct FingerprintKey([u8; 32]);
+pub struct FingerprintKey([u8; FINGERPRINT_KEY_BYTES]);
 impl FingerprintKey {
-    pub fn new(bytes: [u8; 32]) -> Self {
+    pub fn new(bytes: [u8; FINGERPRINT_KEY_BYTES]) -> Self {
         Self(bytes)
     }
 }
@@ -83,7 +95,7 @@ pub enum AttributeValue {
     Double(f64),
     Static(&'static str),
     Redacted,
-    Fingerprint([u8; 8]),
+    Fingerprint([u8; FINGERPRINT_BYTES]),
     /// OTLP `bytes_value`: static bytes (sensitive bytes go through a
     /// [`PiiPolicy`] like any other sensitive value).
     Bytes(&'static [u8]),
@@ -174,14 +186,18 @@ impl AttributeValue {
             Self::Static(s) => Some((*s).to_owned()),
             Self::Redacted => Some(REDACTED_MARKER.to_owned()),
             Self::Fingerprint(bytes) => {
-                let mut out = String::with_capacity(FINGERPRINT_PREFIX.len() + 17);
+                let mut out = String::with_capacity(
+                    FINGERPRINT_PREFIX.len()
+                        + HEX_DIGITS_PER_BYTE * FINGERPRINT_BYTES
+                        + FINGERPRINT_SUFFIX.len_utf8(),
+                );
                 out.push_str(FINGERPRINT_PREFIX);
                 for b in bytes {
                     const HEX: &[u8; 16] = b"0123456789abcdef";
-                    out.push(HEX[usize::from(b >> 4)] as char);
-                    out.push(HEX[usize::from(b & 15)] as char);
+                    out.push(HEX[usize::from(b >> NIBBLE_BITS)] as char);
+                    out.push(HEX[usize::from(b & LOW_NIBBLE)] as char);
                 }
-                out.push(']');
+                out.push(FINGERPRINT_SUFFIX);
                 Some(out)
             }
             Self::Bool(_)
@@ -286,12 +302,12 @@ impl SpanAttributes {
     }
 }
 
-fn fingerprint(key: &FingerprintKey, value: &impl Sensitive) -> [u8; 8] {
+fn fingerprint(key: &FingerprintKey, value: &impl Sensitive) -> [u8; FINGERPRINT_BYTES] {
     let mut mac =
         <Hmac<Sha256> as Mac>::new_from_slice(&key.0).expect("HMAC accepts any key length");
     mac.update(value.fingerprint_input());
     let tag = mac.finalize().into_bytes();
-    let mut out = [0; 8];
-    out.copy_from_slice(&tag[..8]);
+    let mut out = [0; FINGERPRINT_BYTES];
+    out.copy_from_slice(&tag[..FINGERPRINT_BYTES]);
     out
 }

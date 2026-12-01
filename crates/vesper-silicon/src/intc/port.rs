@@ -11,15 +11,23 @@ use crate::binding;
 
 /// No index (the port's `none()`).
 const NONE: u64 = u64::MAX;
+/// The port packs two 32-bit values in one word, the first in the high half
+/// (`hart << 32 | cause`, `b << 32 | k`).
+const PAIR_HIGH_SHIFT: u32 = 32;
+const PAIR_LOW: u64 = 0xffff_ffff;
+/// The port's controller kind codes (`Ctl` without its indices).
+const KIND_PLIC: u64 = 0;
+const KIND_APLIC: u64 = 1;
+const KIND_IMSIC: u64 = 2;
 
 /// A hart target as the port's word: `hart << 32 | cause`, cause
 /// `0xffffffff` when the tree marks the output unused.
 fn enc(t: &HartTarget) -> u64 {
-    (u64::from(t.hart) << 32) | u64::from(t.cause.unwrap_or(u32::MAX))
+    (u64::from(t.hart) << PAIR_HIGH_SHIFT) | u64::from(t.cause.unwrap_or(u32::MAX))
 }
 
 fn want(hart: u32, cause: u32) -> u64 {
-    (u64::from(hart) << 32) | u64::from(cause)
+    (u64::from(hart) << PAIR_HIGH_SHIFT) | u64::from(cause)
 }
 
 fn fault(f: binding::IntcFault) -> IntcError {
@@ -211,7 +219,7 @@ impl Core {
     /// The IMSIC and file of `(hart, cause)`.
     pub(super) fn imsic_file(&self, hart: u32, cause: u32) -> Option<(usize, usize)> {
         let bk = binding::fabric_imsic_file(&self.0, want(hart, cause));
-        (bk != NONE).then_some(((bk >> 32) as usize, (bk & 0xffff_ffff) as usize))
+        (bk != NONE).then_some(((bk >> PAIR_HIGH_SHIFT) as usize, (bk & PAIR_LOW) as usize))
     }
 
     /// The implemented files (guest 0 and the guest files) behind file `k`
@@ -278,8 +286,8 @@ impl Core {
     pub(super) fn locate_file(&self, addr: u64) -> Option<(usize, usize, usize)> {
         let l = binding::fabric_locate_file(&self.0, addr).to_value();
         (l.k != NONE).then_some((
-            (l.k >> 32) as usize,
-            (l.k & 0xffff_ffff) as usize,
+            (l.k >> PAIR_HIGH_SHIFT) as usize,
+            (l.k & PAIR_LOW) as usize,
             l.g as usize,
         ))
     }
@@ -298,8 +306,8 @@ impl Core {
     pub(super) fn guest_files(&self, hart: u32) -> Option<(usize, usize, u32)> {
         let l = binding::fabric_guest_files(&self.0, u64::from(hart)).to_value();
         (l.k != NONE).then_some((
-            (l.k >> 32) as usize,
-            (l.k & 0xffff_ffff) as usize,
+            (l.k >> PAIR_HIGH_SHIFT) as usize,
+            (l.k & PAIR_LOW) as usize,
             l.g as u32,
         ))
     }
@@ -431,8 +439,8 @@ impl Core {
     /// the wire enters the root and every domain sees it).
     pub(super) fn set_wire(&mut self, ctl: Ctl, src: u32, high: bool) -> Result<(), IntcError> {
         let (kind, a) = match ctl {
-            Ctl::Plic(p) => (0, p),
-            Ctl::Aplic(d) => (1, d),
+            Ctl::Plic(p) => (KIND_PLIC, p),
+            Ctl::Aplic(d) => (KIND_APLIC, d),
             Ctl::Imsic(..) => return Err(IntcError::NoSuchSource(src)),
         };
         binding::fabric_set_wire(&mut self.0, kind, a as u64, u64::from(src), high).map_err(fault)
@@ -449,8 +457,8 @@ impl Core {
             return None;
         }
         let ctl = match c.kind {
-            0 => Ctl::Plic(c.a as usize),
-            1 => Ctl::Aplic(c.a as usize),
+            KIND_PLIC => Ctl::Plic(c.a as usize),
+            KIND_APLIC => Ctl::Aplic(c.a as usize),
             _ => Ctl::Imsic(c.a as usize, c.b as usize),
         };
         Some((ctl, c.number as u32))
@@ -467,9 +475,9 @@ impl Core {
         forwarded: Option<(usize, u32)>,
     ) {
         let (kind, a) = match ctl {
-            Ctl::Plic(p) => (0, p),
-            Ctl::Aplic(d) => (1, d),
-            Ctl::Imsic(b, _) => (2, b),
+            Ctl::Plic(p) => (KIND_PLIC, p),
+            Ctl::Aplic(d) => (KIND_APLIC, d),
+            Ctl::Imsic(b, _) => (KIND_IMSIC, b),
         };
         let (fd, fs) = forwarded.map_or((NONE, 0), |(d, s)| (d as u64, u64::from(s)));
         binding::fabric_complete_external(

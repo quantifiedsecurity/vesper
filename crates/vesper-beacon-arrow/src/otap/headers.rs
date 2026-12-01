@@ -19,6 +19,9 @@ use super::decode::DecodeError;
 
 /// Default dynamic table limit (the HTTP/2 default the Go encoder uses).
 pub const DEFAULT_HPACK_TABLE_BYTES: usize = 4096;
+/// Per-field overhead RFC 7541 (section 4.1) adds to a header entry's size,
+/// charged against `max_decoded_bytes` with the name and value.
+const HPACK_ENTRY_OVERHEAD: usize = 32;
 
 /// One decoded header field: a name and its raw value bytes (values of
 /// `-bin` keys are binary).
@@ -67,7 +70,7 @@ impl HeaderDecoder {
                     used = used
                         .saturating_add(name.len())
                         .saturating_add(value.len())
-                        .saturating_add(32);
+                        .saturating_add(HPACK_ENTRY_OVERHEAD);
                     if used > max {
                         over = true;
                         return;

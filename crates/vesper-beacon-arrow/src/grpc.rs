@@ -88,6 +88,30 @@ pub const DEFAULT_MAX_HEADER_BYTES: usize = 64 << 10;
 /// Default ceiling for one gRPC message in either direction.
 pub const DEFAULT_MAX_MESSAGE_BYTES: usize = 16 << 20;
 
+/// How long a client waits to establish a connection.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// Worker threads of the blocking wrappers' own runtime.
+const BLOCKING_RUNTIME_WORKERS: usize = 1;
+/// URI scheme of an endpoint that needs a client TLS configuration.
+const HTTPS_SCHEME: &str = "https://";
+/// Request metadata key carrying the bearer token.
+const AUTHORIZATION_KEY: &str = "authorization";
+/// `authorization` value prefix of a bearer token (RFC 6750); the scheme
+/// matches without regard to case.
+const BEARER_PREFIX: &str = "Bearer ";
+/// Characters of an RFC 6750 `b64token` besides ASCII letters and digits.
+const B64TOKEN_SYMBOLS: &[u8] = b"-._~+/";
+/// Padding that may end an RFC 6750 `b64token`.
+const B64TOKEN_PADDING: char = '=';
+/// gRPC message encoding header.
+const GRPC_ENCODING_HEADER: &str = "grpc-encoding";
+/// Prefix of upstream's `zstdarrowN` encodings; N is a zstd level.
+const ZSTDARROW_PREFIX: &str = "zstdarrow";
+/// Levels upstream's `zstdarrowN` encodings name.
+const ZSTDARROW_LEVELS: std::ops::RangeInclusive<u8> = 1..=10;
+/// The encoding tonic knows `zstdarrowN` frames as.
+const ZSTD_ENCODING: &str = "zstd";
+
 /// The three OTAP streams.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum OtapSignal {
@@ -178,11 +202,11 @@ impl BearerToken {
     /// `-._~+/`, followed by any number of `=`.
     pub fn new(token: impl Into<String>) -> Result<Self, GrpcError> {
         let token = token.into();
-        let body = token.trim_end_matches('=');
+        let body = token.trim_end_matches(B64TOKEN_PADDING);
         let ok = !body.is_empty()
             && body
                 .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"-._~+/".contains(&b));
+                .all(|b| b.is_ascii_alphanumeric() || B64TOKEN_SYMBOLS.contains(&b));
         if ok {
             Ok(Self(token))
         } else {
@@ -190,7 +214,7 @@ impl BearerToken {
         }
     }
     fn header(&self) -> tonic::metadata::MetadataValue<tonic::metadata::Ascii> {
-        format!("Bearer {}", self.0)
+        format!("{BEARER_PREFIX}{}", self.0)
             .parse()
             .expect("b64token characters are valid metadata")
     }
@@ -245,7 +269,7 @@ impl Connection {
         Self::connect(endpoint, &ConnectOptions::default()).await
     }
     pub async fn connect(endpoint: &str, options: &ConnectOptions) -> Result<Self, GrpcError> {
-        let https = endpoint.starts_with("https://");
+        let https = endpoint.starts_with(HTTPS_SCHEME);
         if https != options.tls.is_some() {
             return Err(GrpcError::TlsMismatch);
         }
@@ -254,7 +278,7 @@ impl Connection {
         }
         let mut ep = Endpoint::from_shared(endpoint.to_owned())
             .map_err(|_| GrpcError::InvalidEndpoint(endpoint.to_owned()))?
-            .connect_timeout(Duration::from_secs(10));
+            .connect_timeout(CONNECT_TIMEOUT);
         if let Some(tls) = &options.tls {
             ensure_crypto_provider();
             let mut config =
@@ -282,7 +306,9 @@ impl Connection {
     }
     fn authorize<T>(&self, request: &mut tonic::Request<T>) {
         if let Some(auth) = &self.auth {
-            request.metadata_mut().insert("authorization", auth.clone());
+            request
+                .metadata_mut()
+                .insert(AUTHORIZATION_KEY, auth.clone());
         }
     }
 }
@@ -454,7 +480,7 @@ impl OtapStream {
 
 fn runtime() -> Result<tokio::runtime::Runtime, GrpcError> {
     tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(1)
+        .worker_threads(BLOCKING_RUNTIME_WORKERS)
         .enable_all()
         .build()
         .map_err(GrpcError::Runtime)
@@ -587,9 +613,9 @@ impl ServerConfig {
         };
         let value = value.as_bytes();
         let Some(token) = value
-            .get(..7)
-            .filter(|scheme| scheme.eq_ignore_ascii_case(b"bearer "))
-            .map(|_| &value[7..])
+            .get(..BEARER_PREFIX.len())
+            .filter(|scheme| scheme.eq_ignore_ascii_case(BEARER_PREFIX.as_bytes()))
+            .map(|_| &value[BEARER_PREFIX.len()..])
         else {
             return false;
         };
@@ -605,13 +631,16 @@ impl ServerConfig {
 fn normalize_encoding<B>(req: &mut http::Request<B>) {
     let headers = req.headers_mut();
     let is_zstdarrow = headers
-        .get("grpc-encoding")
+        .get(GRPC_ENCODING_HEADER)
         .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("zstdarrow"))
+        .and_then(|v| v.strip_prefix(ZSTDARROW_PREFIX))
         .and_then(|level| level.parse::<u8>().ok())
-        .is_some_and(|level| (1..=10).contains(&level));
+        .is_some_and(|level| ZSTDARROW_LEVELS.contains(&level));
     if is_zstdarrow {
-        headers.insert("grpc-encoding", http::HeaderValue::from_static("zstd"));
+        headers.insert(
+            GRPC_ENCODING_HEADER,
+            http::HeaderValue::from_static(ZSTD_ENCODING),
+        );
     }
 }
 

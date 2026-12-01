@@ -10,6 +10,7 @@
 //! exported as is.
 
 use super::attributes::{AttributeValue, Attributes, PiiPolicy};
+use super::schema::{TEMPORALITY_CUMULATIVE, TEMPORALITY_DELTA};
 use vesper_beacon::{Sensitive, Telemetrable};
 
 /// The entity producing telemetry (OTLP `Resource`). `schema_url` is the
@@ -70,16 +71,16 @@ pub enum SpanKind {
     Consumer = 5,
 }
 impl SpanKind {
+    const ALL: [Self; 6] = [
+        Self::Unspecified,
+        Self::Internal,
+        Self::Server,
+        Self::Client,
+        Self::Producer,
+        Self::Consumer,
+    ];
     pub fn from_i32(v: i32) -> Option<Self> {
-        Some(match v {
-            0 => Self::Unspecified,
-            1 => Self::Internal,
-            2 => Self::Server,
-            3 => Self::Client,
-            4 => Self::Producer,
-            5 => Self::Consumer,
-            _ => return None,
-        })
+        Self::ALL.into_iter().find(|kind| *kind as i32 == v)
     }
 }
 
@@ -103,6 +104,10 @@ pub struct TraceState(String);
 impl TraceState {
     pub const MAX_BYTES: usize = 512;
     pub const MAX_MEMBERS: usize = 32;
+    /// Longest member key.
+    pub const MAX_KEY_BYTES: usize = 256;
+    /// Longest member value.
+    pub const MAX_VALUE_BYTES: usize = 256;
     pub fn parse(raw: &str) -> Result<Self, TraceStateError> {
         if raw.len() > Self::MAX_BYTES {
             return Err(TraceStateError::TooLong);
@@ -139,7 +144,10 @@ impl TraceState {
 }
 fn valid_key(key: &str) -> bool {
     let b = key.as_bytes();
-    if b.is_empty() || b.len() > 256 || b.iter().filter(|c| **c == b'@').count() > 1 {
+    if b.is_empty()
+        || b.len() > TraceState::MAX_KEY_BYTES
+        || b.iter().filter(|c| **c == b'@').count() > 1
+    {
         return false;
     }
     let first = b[0];
@@ -151,12 +159,14 @@ fn valid_key(key: &str) -> bool {
         })
         && !key.ends_with('@')
 }
+/// Bytes allowed in a `tracestate` value (besides the excluded `,` and `=`).
+const PRINTABLE_ASCII: core::ops::RangeInclusive<u8> = 0x20..=0x7e;
 fn valid_value(value: &str) -> bool {
     let b = value.as_bytes();
     !b.is_empty()
-        && b.len() <= 256
+        && b.len() <= TraceState::MAX_VALUE_BYTES
         && b.iter()
-            .all(|c| (0x20..=0x7e).contains(c) && *c != b',' && *c != b'=')
+            .all(|c| PRINTABLE_ASCII.contains(c) && *c != b',' && *c != b'=')
         && b[b.len() - 1] != b' '
 }
 
@@ -208,6 +218,8 @@ impl SpanLink {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Severity(u8);
 impl Severity {
+    /// Highest severity number (`FATAL4`).
+    const MAX_NUMBER: u8 = 24;
     pub const UNSPECIFIED: Self = Self(0);
     pub const TRACE: Self = Self(1);
     pub const DEBUG: Self = Self(5);
@@ -216,7 +228,7 @@ impl Severity {
     pub const ERROR: Self = Self(17);
     pub const FATAL: Self = Self(21);
     pub fn new(number: u8) -> Option<Self> {
-        (number <= 24).then_some(Self(number))
+        (number <= Self::MAX_NUMBER).then_some(Self(number))
     }
     pub fn number(self) -> u8 {
         self.0
@@ -286,15 +298,15 @@ impl Exemplar {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 #[repr(i32)]
 pub enum Temporality {
-    Delta = 1,
+    Delta = TEMPORALITY_DELTA,
     #[default]
-    Cumulative = 2,
+    Cumulative = TEMPORALITY_CUMULATIVE,
 }
 impl Temporality {
     pub fn from_i32(v: i32) -> Option<Self> {
         match v {
-            1 => Some(Self::Delta),
-            2 => Some(Self::Cumulative),
+            TEMPORALITY_DELTA => Some(Self::Delta),
+            TEMPORALITY_CUMULATIVE => Some(Self::Cumulative),
             _ => None,
         }
     }

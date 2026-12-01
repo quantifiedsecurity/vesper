@@ -13,12 +13,13 @@
 
 pub mod proto;
 
+use crate::otap::schema::{SPAN_ID_BYTES, TRACE_ID_BYTES};
+use crate::otap::{be, error_message, schema, span_name};
 use crate::otap::{
     buckets, exported_attributes, to_metric_groups, AttributeValue, Attributes, EncodeError,
     Exemplar, ExpBuckets, ExpHistogramPoint, HistogramPoint, LogRecord, MetricKey, MetricPoint,
     NumberPoint, NumberValue, OtapSpan, Resource, ResourceGroup, Scope,
 };
-use crate::otap::{error_message, schema, span_name};
 use proto::*;
 use vesper_beacon::SpanStatus;
 
@@ -67,9 +68,6 @@ fn scope(s: &Scope) -> InstrumentationScope {
         dropped_attributes_count: s.dropped_attributes_count,
     }
 }
-fn be(v: impl Into<u128>, width: usize) -> Vec<u8> {
-    v.into().to_be_bytes()[16 - width..].to_vec()
-}
 
 fn span(s: &OtapSpan) -> Result<Span, EncodeError> {
     let r = &s.record;
@@ -90,8 +88,8 @@ fn span(s: &OtapSpan) -> Result<Span, EncodeError> {
         },
     };
     Ok(Span {
-        trace_id: be(r.context.trace_id(), 16),
-        span_id: be(r.context.span_id(), 8),
+        trace_id: be(r.context.trace_id(), TRACE_ID_BYTES),
+        span_id: be(r.context.span_id(), SPAN_ID_BYTES),
         trace_state: s
             .trace_state
             .as_ref()
@@ -99,7 +97,7 @@ fn span(s: &OtapSpan) -> Result<Span, EncodeError> {
         parent_span_id: if r.parent_span_id == 0 {
             Vec::new()
         } else {
-            be(r.parent_span_id, 8)
+            be(r.parent_span_id, SPAN_ID_BYTES)
         },
         flags: u32::from(r.context.trace_flags()),
         name: span_name(r.schema).to_owned(),
@@ -123,8 +121,8 @@ fn span(s: &OtapSpan) -> Result<Span, EncodeError> {
             .links
             .iter()
             .map(|l| span::Link {
-                trace_id: be(l.trace_id, 16),
-                span_id: be(l.span_id, 8),
+                trace_id: be(l.trace_id, TRACE_ID_BYTES),
+                span_id: be(l.span_id, SPAN_ID_BYTES),
                 trace_state: l
                     .trace_state
                     .as_ref()
@@ -170,8 +168,8 @@ fn exemplar(e: &Exemplar) -> proto::Exemplar {
             NumberValue::Int(v) => exemplar::Value::AsInt(v),
             NumberValue::Double(v) => exemplar::Value::AsDouble(v),
         }),
-        span_id: e.span_id.map_or(Vec::new(), |s| be(s, 8)),
-        trace_id: e.trace_id.map_or(Vec::new(), |t| be(t, 16)),
+        span_id: e.span_id.map_or(Vec::new(), |s| be(s, SPAN_ID_BYTES)),
+        trace_id: e.trace_id.map_or(Vec::new(), |t| be(t, TRACE_ID_BYTES)),
     }
 }
 
@@ -233,7 +231,7 @@ fn exp_point(p: &ExpHistogramPoint) -> ExponentialHistogramDataPoint {
 
 /// A new, empty `Metric` for the row `key` describes.
 fn metric_for(key: MetricKey) -> Metric {
-    let temporality = key.temporality.unwrap_or(0);
+    let temporality = key.temporality.unwrap_or(schema::TEMPORALITY_UNSPECIFIED);
     Metric {
         name: key.name.to_owned(),
         description: key.description.unwrap_or("").to_owned(),
@@ -328,8 +326,8 @@ fn log(l: &LogRecord) -> proto::LogRecord {
         attributes: key_values(&l.attributes),
         dropped_attributes_count: l.dropped_attributes_count,
         flags: l.flags,
-        trace_id: l.trace_id.map_or(Vec::new(), |t| be(t, 16)),
-        span_id: l.span_id.map_or(Vec::new(), |s| be(s, 8)),
+        trace_id: l.trace_id.map_or(Vec::new(), |t| be(t, TRACE_ID_BYTES)),
+        span_id: l.span_id.map_or(Vec::new(), |s| be(s, SPAN_ID_BYTES)),
         event_name: l.event_name.unwrap_or("").to_owned(),
     }
 }

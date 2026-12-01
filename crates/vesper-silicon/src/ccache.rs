@@ -19,6 +19,18 @@ pub const CCACHE_CONFIG: u64 = 0x000;
 pub const CCACHE_WAY_ENABLE: u64 = 0x008;
 pub const CCACHE_FLUSH64: u64 = 0x200;
 pub const CCACHE_FLUSH32: u64 = 0x240;
+/// Bytes of the 64-bit registers (`Config`, `WayEnable`, `FLUSH64`) and of
+/// the 32-bit `FLUSH32`.
+pub(crate) const CCACHE_REG64_BYTES: u64 = 8;
+const CCACHE_REG32_BYTES: u64 = 4;
+/// `FLUSH32` takes the physical address shifted right by this.
+const CCACHE_FLUSH32_SHIFT: u32 = 4;
+// `Config` fields, one byte each: banks (the model has one), ways, log2
+// sets and log2 block bytes.
+const CONFIG_BANKS: u64 = 1;
+const CONFIG_WAYS_SHIFT: u32 = 8;
+const CONFIG_LG_SETS_SHIFT: u32 = 16;
+const CONFIG_LG_BLOCK_BYTES_SHIFT: u32 = 24;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CcacheError {
@@ -87,11 +99,12 @@ impl SifiveCcache {
 
     pub fn read64(&self, addr: u64) -> Result<u64, CcacheError> {
         let log2 = |v: Option<u32>| v.map_or(0, |v| u64::from(v.trailing_zeros()));
-        match self.off(addr, 8)? {
-            CCACHE_CONFIG => Ok(1
-                | (u64::from(self.ways) << 8)
-                | (log2(self.info.sets) << 16)
-                | (u64::from(self.info.line_bytes.trailing_zeros()) << 24)),
+        match self.off(addr, CCACHE_REG64_BYTES)? {
+            CCACHE_CONFIG => Ok(CONFIG_BANKS
+                | (u64::from(self.ways) << CONFIG_WAYS_SHIFT)
+                | (log2(self.info.sets) << CONFIG_LG_SETS_SHIFT)
+                | (u64::from(self.info.line_bytes.trailing_zeros())
+                    << CONFIG_LG_BLOCK_BYTES_SHIFT)),
             CCACHE_WAY_ENABLE => Ok(self.way_enable),
             _ => Err(CcacheError::Unmapped { addr }),
         }
@@ -120,7 +133,7 @@ impl SifiveCcache {
                 cache: cache.block_bytes(),
             });
         }
-        match self.off(addr, 8)? {
+        match self.off(addr, CCACHE_REG64_BYTES)? {
             CCACHE_FLUSH64 => self.flush(cache, v),
             CCACHE_WAY_ENABLE => {
                 self.way_enable = self.way_enable.max(v.min(u64::from(self.ways) - 1));
@@ -137,8 +150,8 @@ impl SifiveCcache {
         addr: u64,
         v: u32,
     ) -> Result<(), CcacheError> {
-        match self.off(addr, 4)? {
-            CCACHE_FLUSH32 => self.flush(cache, u64::from(v) << 4),
+        match self.off(addr, CCACHE_REG32_BYTES)? {
+            CCACHE_FLUSH32 => self.flush(cache, u64::from(v) << CCACHE_FLUSH32_SHIFT),
             _ => Err(CcacheError::Unmapped { addr }),
         }
     }

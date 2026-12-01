@@ -89,11 +89,20 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
 use crate::Arch;
-use crate::aia::{AiaError, Msi, MsiAddrCfg, SourceMode};
+use crate::aia::{
+    AIA_REG_BYTES, AIA_TOP_ID_SHIFT, APLIC_DOMAINCFG_DM, APLIC_DOMAINCFG_IE, APLIC_IDC,
+    APLIC_IDC_BYTES, APLIC_IDC_IDELIVERY, APLIC_MMSIADDRCFG, APLIC_MMSIADDRCFGH, APLIC_SETIENUM,
+    APLIC_SMSIADDRCFG, APLIC_SMSIADDRCFGH, APLIC_SOURCECFG_D, APLIC_TARGET_ARRAY,
+    APLIC_TARGET_HART_SHIFT, AiaError, EIDELIVERY_EXTERNAL, EIDELIVERY_ON, IMSIC_IDS_PER_WORD,
+    IMSIC_ISELS_PER_WORD, IMSIC_PAGE, ISEL_EIDELIVERY, ISEL_EIE0, ISEL_EIP0, MSIADDRCFGH_HHXS,
+    MSIADDRCFGH_HHXW, MSIADDRCFGH_LHXW, Msi, MsiAddrCfg, SourceMode,
+};
 use crate::dtb::{
-    AplicInfo, ClintInfo, ClintKind, ControllerKind, DtbError, HartTarget, ImsicInfo, IrqLine,
+    ACLINT_MTIMER_MTIME_REG, ACLINT_MTIMER_MTIMECMP_REG, AplicInfo, ClintInfo, ClintKind,
+    ControllerKind, DtbError, HartTarget, IMSIC_MIN_GROUP_INDEX_SHIFT, ImsicInfo, IrqLine,
     Platform, PlicInfo, Trigger,
 };
+use crate::frames::PAGE_SHIFT;
 use crate::irq::{Cpu, IsrCtx};
 use crate::ledger::Ledger;
 
@@ -126,10 +135,34 @@ const PLIC_ENABLE: u64 = 0x2000;
 const PLIC_ENABLE_STRIDE: u64 = 0x80;
 const PLIC_CONTEXT: u64 = 0x20_0000;
 const PLIC_CONTEXT_STRIDE: u64 = 0x1000;
+/// Context-relative offsets of a PLIC context's threshold and
+/// claim/complete registers.
+const PLIC_THRESHOLD: u64 = 0;
+const PLIC_CLAIM: u64 = 4;
+/// Sources per 32-bit word of the PLIC pending and enable bit arrays.
+const PLIC_SOURCES_PER_WORD: u32 = 32;
+/// Priority levels a PLIC priority (and an IMSIC identity band) spans,
+/// `0..=PLIC_MAX_PRIORITY`.
+const PLIC_PRIORITY_LEVELS: u32 = PLIC_MAX_PRIORITY + 1;
+/// Interrupt cells of a PLIC specifier that carries trigger flags (the
+/// form that can describe an edge-triggered source).
+const PLIC_FLAGS_SPECIFIER_CELLS: usize = 2;
+/// Bytes of one 32-bit MMIO register (every modelled access is one).
+const REG_BYTES: u64 = 4;
+/// The high half of a 64-bit register sits one 32-bit register above the
+/// low half.
+const HIGH_HALF: u64 = 4;
 const CLINT_MTIMECMP: u64 = 0x4000;
 const CLINT_MTIME: u64 = 0xbff8;
-const APLIC_DOMAINCFG_IE: u32 = 1 << 8;
-const APLIC_DOMAINCFG_DM: u32 = 1 << 2;
+/// Bytes per index of an MSIP / SETSSIP array.
+const CLINT_SIP_BYTES: u64 = 4;
+/// Bytes per index of an MTIMECMP array (64-bit registers).
+const CLINT_MTIMECMP_BYTES: u64 = 8;
+/// A CLINT's `interrupts-extended` lists two outputs per hart, MSIP then
+/// MTIP.
+const CLINT_TARGETS_PER_HART: usize = 2;
+/// The `hstatus.VGEIN` field.
+const HSTATUS_VGEIN: u32 = 0x3f;
 
 /// The privilege the modelled software runs at.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -437,18 +470,18 @@ impl Plic {
     }
 
     fn words(&self) -> u64 {
-        u64::from(self.ndev) / 32 + 1
+        u64::from(self.ndev / PLIC_SOURCES_PER_WORD) + 1
     }
 
     fn decode(&self, addr: u64) -> Result<PlicReg, IntcError> {
         let off = addr.wrapping_sub(self.base);
-        if !addr.is_multiple_of(4) {
+        if !addr.is_multiple_of(REG_BYTES) {
             return Err(IntcError::Misaligned { addr });
         }
         let nctx = self.contexts.len() as u64;
         let unmapped = Err(IntcError::Unmapped { addr });
         if off < PLIC_PENDING {
-            let s = off / 4;
+            let s = off / REG_BYTES;
             return if s <= u64::from(self.ndev) {
                 Ok(PlicReg::Priority(s as usize))
             } else {
@@ -456,7 +489,7 @@ impl Plic {
             };
         }
         if off < PLIC_ENABLE {
-            let w = (off - PLIC_PENDING) / 4;
+            let w = (off - PLIC_PENDING) / REG_BYTES;
             return if w < self.words() {
                 Ok(PlicReg::Pending(w))
             } else {
@@ -465,7 +498,10 @@ impl Plic {
         }
         if off < PLIC_CONTEXT {
             let rel = off - PLIC_ENABLE;
-            let (ctx, w) = (rel / PLIC_ENABLE_STRIDE, (rel % PLIC_ENABLE_STRIDE) / 4);
+            let (ctx, w) = (
+                rel / PLIC_ENABLE_STRIDE,
+                (rel % PLIC_ENABLE_STRIDE) / REG_BYTES,
+            );
             return if ctx < nctx && w < self.words() {
                 Ok(PlicReg::Enable(ctx as usize, w))
             } else {
@@ -475,15 +511,16 @@ impl Plic {
         let rel = off - PLIC_CONTEXT;
         let (ctx, r) = (rel / PLIC_CONTEXT_STRIDE, rel % PLIC_CONTEXT_STRIDE);
         match (ctx < nctx, r) {
-            (true, 0) => Ok(PlicReg::Threshold(ctx as usize)),
-            (true, 4) => Ok(PlicReg::Claim(ctx as usize)),
+            (true, PLIC_THRESHOLD) => Ok(PlicReg::Threshold(ctx as usize)),
+            (true, PLIC_CLAIM) => Ok(PlicReg::Claim(ctx as usize)),
             _ => unmapped,
         }
     }
 
     fn bits(&self, v: &[bool], w: u64) -> u32 {
-        (0..32)
-            .filter(|b| v.get((w * 32 + b) as usize).copied().unwrap_or(false))
+        let per_word = u64::from(PLIC_SOURCES_PER_WORD);
+        (0..per_word)
+            .filter(|b| v.get((w * per_word + b) as usize).copied().unwrap_or(false))
             .fold(0, |acc, b| acc | (1 << b))
     }
 
@@ -506,8 +543,9 @@ impl Plic {
             PlicReg::Priority(s) => self.priority[s] = v & PLIC_MAX_PRIORITY,
             PlicReg::Pending(_) => return Err(IntcError::ReadOnly { addr }),
             PlicReg::Enable(c, w) => {
-                for b in 0..32u64 {
-                    let s = (w * 32 + b) as usize;
+                let per_word = u64::from(PLIC_SOURCES_PER_WORD);
+                for b in 0..per_word {
+                    let s = (w * per_word + b) as usize;
                     if s != 0 && s <= self.ndev as usize {
                         self.enable[c][s] = v & (1 << b) != 0;
                     }
@@ -616,7 +654,7 @@ pub struct PciMsi {
 /// registers, one per index.
 fn clint_slots(info: &ClintInfo) -> usize {
     match info.kind {
-        ClintKind::Clint => info.targets.len().div_ceil(2),
+        ClintKind::Clint => info.targets.len().div_ceil(CLINT_TARGETS_PER_HART),
         _ => info.targets.len(),
     }
 }
@@ -624,7 +662,7 @@ fn clint_slots(info: &ClintInfo) -> usize {
 /// Software-interrupt target of index `k`.
 fn sw_target(info: &ClintInfo, k: usize) -> Option<HartTarget> {
     match info.kind {
-        ClintKind::Clint => info.targets.get(2 * k).copied(),
+        ClintKind::Clint => info.targets.get(CLINT_TARGETS_PER_HART * k).copied(),
         ClintKind::AclintMswi | ClintKind::AclintSswi => info.targets.get(k).copied(),
         ClintKind::AclintMtimer => None,
     }
@@ -632,7 +670,7 @@ fn sw_target(info: &ClintInfo, k: usize) -> Option<HartTarget> {
 
 fn timer_target(info: &ClintInfo, k: usize) -> Option<HartTarget> {
     match info.kind {
-        ClintKind::Clint => info.targets.get(2 * k + 1).copied(),
+        ClintKind::Clint => info.targets.get(CLINT_TARGETS_PER_HART * k + 1).copied(),
         ClintKind::AclintMtimer => info.targets.get(k).copied(),
         _ => None,
     }
@@ -643,7 +681,7 @@ fn timer_target(info: &ClintInfo, k: usize) -> Option<HartTarget> {
 fn mtime_addr_of(info: &ClintInfo) -> Option<u64> {
     match info.kind {
         ClintKind::Clint => Some(info.regs[0].base + CLINT_MTIME),
-        ClintKind::AclintMtimer => Some(info.regs[0].base),
+        ClintKind::AclintMtimer => Some(info.regs[ACLINT_MTIMER_MTIME_REG].base),
         _ => None,
     }
 }
@@ -711,11 +749,11 @@ impl State {
     /// delivery.
     fn enable_identity(&mut self, b: usize, k: usize, g: usize, id: u32) -> Result<(), IntcError> {
         self.core
-            .file_csr_write(b, k, g, crate::aia::ISEL_EIDELIVERY, 1)?;
-        let isel = crate::aia::ISEL_EIE0 + 2 * (id / 64);
+            .file_csr_write(b, k, g, ISEL_EIDELIVERY, u64::from(EIDELIVERY_ON))?;
+        let isel = ISEL_EIE0 + IMSIC_ISELS_PER_WORD * (id / IMSIC_IDS_PER_WORD);
         let old = self.core.file_csr_read(b, k, g, isel)?;
         self.core
-            .file_csr_write(b, k, g, isel, old | 1 << (id % 64))
+            .file_csr_write(b, k, g, isel, old | 1 << (id % IMSIC_IDS_PER_WORD))
     }
 }
 
@@ -753,13 +791,13 @@ impl IntcHandle {
     /// A 64-bit access as two 32-bit ones, low word first.
     pub fn write64(&self, addr: u64, v: u64) -> Result<(), IntcError> {
         self.write32(addr, v as u32)?;
-        self.write32(addr + 4, (v >> 32) as u32)
+        self.write32(addr + HIGH_HALF, (v >> u32::BITS) as u32)
     }
 
     pub fn read64(&self, addr: u64) -> Result<u64, IntcError> {
         let lo = self.read32(addr)?;
-        let hi = self.read32(addr + 4)?;
-        Ok(u64::from(lo) | (u64::from(hi) << 32))
+        let hi = self.read32(addr + HIGH_HALF)?;
+        Ok(u64::from(lo) | (u64::from(hi) << u32::BITS))
     }
 
     /// The device drives source `src` of the platform's first PLIC (or,
@@ -791,7 +829,7 @@ impl IntcHandle {
     /// APLIC's `setipnum_le`).
     pub fn msi_write(&self, addr: u64, data: u32) -> Result<(), IntcError> {
         let mut st = self.state.borrow_mut();
-        if !addr.is_multiple_of(4) {
+        if !addr.is_multiple_of(REG_BYTES) {
             return Err(IntcError::Misaligned { addr });
         }
         st.core.deliver_msi(addr, data)?;
@@ -858,7 +896,10 @@ impl IntcHandle {
 
     /// A write of `hstatus.VGEIN`.
     pub fn set_vgein(&self, hart: u32, vgein: u32) {
-        self.state.borrow_mut().core.set_vgein(hart, vgein & 0x3f);
+        self.state
+            .borrow_mut()
+            .core
+            .set_vgein(hart, vgein & HSTATUS_VGEIN);
     }
 
     /// `hgeie`: bits `GEILEN:1` are writable, bit 0 and the rest read zero.
@@ -951,15 +992,18 @@ pub fn msi_addr_cfg(m: &ImsicInfo, s: Option<&ImsicInfo>) -> Result<MsiAddrCfg, 
         imsic: imsic.path.clone(),
         detail,
     };
-    let hhxs = m.group_index_shift - 24;
-    if hhxs > 31 || m.hart_index_bits > 15 || m.group_index_bits > 7 {
+    let hhxs = m.group_index_shift - IMSIC_MIN_GROUP_INDEX_SHIFT;
+    if hhxs > MSIADDRCFGH_HHXS
+        || m.hart_index_bits > MSIADDRCFGH_LHXW
+        || m.group_index_bits > MSIADDRCFGH_HHXW
+    {
         return Err(layout(m, "index fields too wide".into()));
     }
     let mask = |w: u32| (1u64 << w) - 1;
     let base_ppn = |i: &ImsicInfo| {
-        let ppn = i.files[0] >> 12;
+        let ppn = i.files[0] >> PAGE_SHIFT;
         ppn & !(mask(i.hart_index_bits) << i.guest_index_bits)
-            & !(mask(m.group_index_bits) << (hhxs + 12))
+            & !(mask(m.group_index_bits) << (hhxs + PAGE_SHIFT))
     };
     let mut cfg = MsiAddrCfg {
         m_ppn: base_ppn(m),
@@ -1067,21 +1111,12 @@ impl RiscvIntc {
                 let mut cfg = msi_addr_cfg(m, child_s)?;
                 cfg.locked = privilege == Privilege::Supervisor;
                 let base = info.base;
-                let high_m = (u32::from(cfg.locked) << 31)
-                    | (cfg.hhxs << 24)
-                    | (cfg.lhxs_m << 20)
-                    | (cfg.hhxw << 16)
-                    | (cfg.lhxw << 12)
-                    | ((cfg.m_ppn >> 32) as u32 & 0xfff);
+                let high_m = cfg.high_m();
                 let core = &mut st.core;
-                core.aplic_write32(d, base + 0x1bc0, cfg.m_ppn as u32)?;
-                core.aplic_write32(d, base + 0x1bc8, cfg.s_ppn as u32)?;
-                core.aplic_write32(
-                    d,
-                    base + 0x1bcc,
-                    (cfg.lhxs_s << 20) | ((cfg.s_ppn >> 32) as u32 & 0xfff),
-                )?;
-                core.aplic_write32(d, base + 0x1bc4, high_m)?;
+                core.aplic_write32(d, base + APLIC_MMSIADDRCFG, cfg.m_ppn as u32)?;
+                core.aplic_write32(d, base + APLIC_SMSIADDRCFG, cfg.s_ppn as u32)?;
+                core.aplic_write32(d, base + APLIC_SMSIADDRCFGH, cfg.high_s())?;
+                core.aplic_write32(d, base + APLIC_MMSIADDRCFGH, high_m)?;
             }
         }
         if privilege == Privilege::Supervisor {
@@ -1112,8 +1147,11 @@ impl RiscvIntc {
                     };
                     let base = info.base;
                     for s in del.first..=del.last.min(st.core.aplic_sources(d)) {
-                        st.core
-                            .aplic_write32(d, base + 4 * u64::from(s), (1 << 10) | ci as u32)?;
+                        st.core.aplic_write32(
+                            d,
+                            base + AIA_REG_BYTES * u64::from(s),
+                            APLIC_SOURCECFG_D | ci as u32,
+                        )?;
                     }
                 }
                 st.core.settle();
@@ -1320,7 +1358,7 @@ impl RiscvIntc {
             Ctl::Plic(p) => {
                 let edge_capable = platform.controllers.iter().any(|c| {
                     c.path == line.controller && matches!(c.kind, ControllerKind::Plic { .. })
-                }) && line.specifier.len() == 2;
+                }) && line.specifier.len() == PLIC_FLAGS_SPECIFIER_CELLS;
                 let edge = match trigger {
                     Trigger::LevelHigh => false,
                     Trigger::EdgeRising if edge_capable => true,
@@ -1351,11 +1389,15 @@ impl RiscvIntc {
                     .plic_set_edge(p, src, edge)?;
                 self.ensure_external(hart)?;
                 self.isrs.borrow_mut().insert((ctl, src), Box::new(handler));
-                self.handle.write32(base + 4 * u64::from(src), priority)?;
-                let word =
-                    base + PLIC_ENABLE + PLIC_ENABLE_STRIDE * ctx as u64 + 4 * u64::from(src / 32);
+                self.handle
+                    .write32(base + REG_BYTES * u64::from(src), priority)?;
+                let word = base
+                    + PLIC_ENABLE
+                    + PLIC_ENABLE_STRIDE * ctx as u64
+                    + REG_BYTES * u64::from(src / PLIC_SOURCES_PER_WORD);
                 let old = self.handle.read32(word)?;
-                self.handle.write32(word, old | (1 << (src % 32)))?;
+                self.handle
+                    .write32(word, old | (1 << (src % PLIC_SOURCES_PER_WORD)))?;
             }
             Ctl::Aplic(named) => {
                 let mode = match trigger {
@@ -1452,8 +1494,11 @@ impl RiscvIntc {
             self.retire_msi_route(d, src)?;
             let id = self.allocate_identity(b, k, hart, priority)?;
             h.write32(base, APLIC_DOMAINCFG_IE | APLIC_DOMAINCFG_DM)?;
-            h.write32(base + 4 * u64::from(src), mode.bits())?;
-            h.write32(base + 0x3000 + 4 * u64::from(src), (hart_index << 18) | id)?;
+            h.write32(base + AIA_REG_BYTES * u64::from(src), mode.bits())?;
+            h.write32(
+                base + APLIC_TARGET_ARRAY + AIA_REG_BYTES * u64::from(src),
+                (hart_index << APLIC_TARGET_HART_SHIFT) | id,
+            )?;
             {
                 let mut st = h.state.borrow_mut();
                 st.enable_identity(b, k, 0, id)?;
@@ -1463,7 +1508,7 @@ impl RiscvIntc {
             self.isrs
                 .borrow_mut()
                 .insert((Ctl::Imsic(b, k), id), Box::new(handler));
-            h.write32(base + 0x1edc, src)?;
+            h.write32(base + APLIC_SETIENUM, src)?;
         } else {
             let idc = info
                 .idcs
@@ -1472,18 +1517,21 @@ impl RiscvIntc {
                 .ok_or(IntcError::NoContext { hart, cause })?;
             self.select_wired_delivery(hart, cause)?;
             h.write32(base, APLIC_DOMAINCFG_IE)?;
-            h.write32(base + 4 * u64::from(src), mode.bits())?;
-            let iprio = 8 - priority.max(1);
+            h.write32(base + AIA_REG_BYTES * u64::from(src), mode.bits())?;
+            let iprio = PLIC_PRIORITY_LEVELS - priority.max(1);
             h.write32(
-                base + 0x3000 + 4 * u64::from(src),
-                ((idc as u32) << 18) | iprio,
+                base + APLIC_TARGET_ARRAY + AIA_REG_BYTES * u64::from(src),
+                ((idc as u32) << APLIC_TARGET_HART_SHIFT) | iprio,
             )?;
-            h.write32(base + crate::aia::APLIC_IDC + 32 * idc as u64, 1)?;
+            h.write32(
+                base + APLIC_IDC + APLIC_IDC_BYTES * idc as u64 + APLIC_IDC_IDELIVERY,
+                1,
+            )?;
             self.ensure_external(hart)?;
             self.isrs
                 .borrow_mut()
                 .insert((Ctl::Aplic(d), src), Box::new(handler));
-            h.write32(base + 0x1edc, src)?;
+            h.write32(base + APLIC_SETIENUM, src)?;
         }
         Ok(())
     }
@@ -1497,18 +1545,13 @@ impl RiscvIntc {
         let Some((b, k)) = st.core.imsic_file(hart, cause) else {
             return Ok(());
         };
-        if st.core.file_eidelivery(b, k) == crate::aia::EIDELIVERY_ON
+        if st.core.file_eidelivery(b, k) == EIDELIVERY_ON
             || !st.core.file_supports_external_delivery(b, k)
         {
             return Err(IntcError::ImsicOwnsLevel { hart, cause });
         }
-        st.core.file_csr_write(
-            b,
-            k,
-            0,
-            crate::aia::ISEL_EIDELIVERY,
-            u64::from(crate::aia::EIDELIVERY_EXTERNAL),
-        )
+        st.core
+            .file_csr_write(b, k, 0, ISEL_EIDELIVERY, u64::from(EIDELIVERY_EXTERNAL))
     }
 
     /// Frees the IMSIC identity (and its handler, enable and pending bits)
@@ -1527,11 +1570,9 @@ impl RiscvIntc {
                 let mut st = self.handle.state.borrow_mut();
                 st.msi_sources.remove(&(b, k, id));
                 st.used[b][k].remove(&id);
-                let bit = 1u64 << (id % 64);
-                for isel in [
-                    crate::aia::ISEL_EIE0 + 2 * (id / 64),
-                    crate::aia::ISEL_EIP0 + 2 * (id / 64),
-                ] {
+                let bit = 1u64 << (id % IMSIC_IDS_PER_WORD);
+                let word = IMSIC_ISELS_PER_WORD * (id / IMSIC_IDS_PER_WORD);
+                for isel in [ISEL_EIE0 + word, ISEL_EIP0 + word] {
                     let v = st.core.file_csr_read(b, k, 0, isel)?;
                     st.core.file_csr_write(b, k, 0, isel, v & !bit)?;
                 }
@@ -1552,7 +1593,7 @@ impl RiscvIntc {
     ) -> Result<u32, IntcError> {
         let mut st = self.handle.state.borrow_mut();
         let ids = st.imsic_info[b].ids;
-        let band = (ids + 1) / 8;
+        let band = (ids + 1) / PLIC_PRIORITY_LEVELS;
         let lo = 1 + (PLIC_MAX_PRIORITY - priority.clamp(1, PLIC_MAX_PRIORITY)) * band;
         let used = &mut st.used[b][k];
         let id = (lo..=ids)
@@ -1826,18 +1867,20 @@ impl RiscvIntc {
                 let k64 = k as u64;
                 match (b.kind, cause) {
                     (ClintKind::Clint, MSIP) if sw_target(b, k) == want => {
-                        return Ok(b.regs[0].base + 4 * k64);
+                        return Ok(b.regs[0].base + CLINT_SIP_BYTES * k64);
                     }
                     (ClintKind::Clint, MTIP) if timer_target(b, k) == want => {
-                        return Ok(b.regs[0].base + CLINT_MTIMECMP + 8 * k64);
+                        return Ok(b.regs[0].base + CLINT_MTIMECMP + CLINT_MTIMECMP_BYTES * k64);
                     }
                     (ClintKind::AclintMswi | ClintKind::AclintSswi, MSIP | SSIP)
                         if sw_target(b, k) == want =>
                     {
-                        return Ok(b.regs[0].base + 4 * k64);
+                        return Ok(b.regs[0].base + CLINT_SIP_BYTES * k64);
                     }
                     (ClintKind::AclintMtimer, MTIP) if timer_target(b, k) == want => {
-                        return Ok(b.regs[1].base + 8 * k64);
+                        return Ok(
+                            b.regs[ACLINT_MTIMER_MTIMECMP_REG].base + CLINT_MTIMECMP_BYTES * k64
+                        );
                     }
                     _ => {}
                 }
@@ -1973,7 +2016,7 @@ impl RiscvIntc {
         if guest == 0 || guest > n {
             return Err(IntcError::NoSuchGuest { hart, guest });
         }
-        Ok(st.imsic_info[b].files[k] + u64::from(guest) * crate::aia::IMSIC_PAGE)
+        Ok(st.imsic_info[b].files[k] + u64::from(guest) * IMSIC_PAGE)
     }
 
     /// Installs a VS-level `handler` for an MSI to guest file `guest` of
@@ -2055,7 +2098,9 @@ impl RiscvIntc {
                 // guest claims through vstopei (its stopei).
                 let saved = handle.vgein(hart);
                 handle.set_vgein(hart, guest);
-                let id = handle.claim_vstopei(hart).map_or(0, |v| v >> 16);
+                let id = handle
+                    .claim_vstopei(hart)
+                    .map_or(0, |v| v >> AIA_TOP_ID_SHIFT);
                 if id == 0 {
                     handle.set_vgein(hart, saved);
                     break;
@@ -2106,10 +2151,10 @@ impl RiscvIntc {
         data: u32,
     ) -> Result<PciMsi, IntcError> {
         let route = platform.pci_msi_route(host, rid)?;
-        if !bus_addr.is_multiple_of(4) {
+        if !bus_addr.is_multiple_of(REG_BYTES) {
             return Err(IntcError::Misaligned { addr: bus_addr });
         }
-        let cpu_addr = platform.pci_cpu_address(host, bus_addr, 4)?;
+        let cpu_addr = platform.pci_cpu_address(host, bus_addr, REG_BYTES)?;
         let rec = {
             let mut st = self.handle.state.borrow_mut();
             if !st.imsic_info.iter().any(|m| m.path == route.controller) {

@@ -30,6 +30,11 @@ pub const PLAIN_ENCODING: &str = "plain";
 pub const DELTA_ENCODING: &str = "delta";
 pub const QUASI_DELTA_ENCODING: &str = "quasidelta";
 
+/// Bytes of a trace id (`trace_id` columns, big-endian).
+pub(crate) const TRACE_ID_BYTES: usize = 16;
+/// Bytes of a span id (`span_id` and `parent_span_id` columns, big-endian).
+pub(crate) const SPAN_ID_BYTES: usize = 8;
+
 /// How an id column of an emitted schema is encoded.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum IdEncoding {
@@ -53,6 +58,12 @@ fn with_encoding(field: Field, encoding: IdEncoding) -> Field {
 }
 pub(crate) fn dict(key: DataType) -> DataType {
     DataType::Dictionary(Box::new(key), Box::new(DataType::Utf8))
+}
+fn trace_id_type() -> DataType {
+    DataType::FixedSizeBinary(TRACE_ID_BYTES as i32)
+}
+fn span_id_type() -> DataType {
+    DataType::FixedSizeBinary(SPAN_ID_BYTES as i32)
 }
 pub(crate) fn timestamp() -> DataType {
     DataType::Timestamp(TimeUnit::Nanosecond, None)
@@ -113,10 +124,10 @@ pub fn spans_schema_with(encoding: IdEncoding) -> Schema {
             DataType::Duration(TimeUnit::Nanosecond),
             false,
         ),
-        Field::new("trace_id", DataType::FixedSizeBinary(16), false),
-        Field::new("span_id", DataType::FixedSizeBinary(8), false),
+        Field::new("trace_id", trace_id_type(), false),
+        Field::new("span_id", span_id_type(), false),
         Field::new("trace_state", DataType::Utf8, true),
-        Field::new("parent_span_id", DataType::FixedSizeBinary(8), true),
+        Field::new("parent_span_id", span_id_type(), true),
         Field::new("flags", DataType::UInt32, true),
         Field::new("name", dict(DataType::UInt8), false),
         Field::new("kind", DataType::Int32, true),
@@ -183,8 +194,8 @@ pub fn span_links_schema_with(encoding: IdEncoding) -> Schema {
     Schema::new(vec![
         with_encoding(Field::new("id", DataType::UInt32, true), encoding),
         with_encoding(Field::new("parent_id", DataType::UInt16, false), encoding),
-        Field::new("trace_id", DataType::FixedSizeBinary(16), false),
-        Field::new("span_id", DataType::FixedSizeBinary(8), false),
+        Field::new("trace_id", trace_id_type(), false),
+        Field::new("span_id", span_id_type(), false),
         Field::new("trace_state", DataType::Utf8, true),
         Field::new("dropped_attributes_count", DataType::UInt32, true),
         Field::new("flags", DataType::UInt32, true),
@@ -292,8 +303,8 @@ pub fn exemplars_schema_with(encoding: IdEncoding) -> Schema {
         Field::new("time_unix_nano", timestamp(), false),
         Field::new("int_value", DataType::Int64, true),
         Field::new("double_value", DataType::Float64, true),
-        Field::new("span_id", DataType::FixedSizeBinary(8), true),
-        Field::new("trace_id", DataType::FixedSizeBinary(16), true),
+        Field::new("span_id", span_id_type(), true),
+        Field::new("trace_id", trace_id_type(), true),
     ])
 }
 pub fn exemplars_schema() -> Schema {
@@ -323,8 +334,8 @@ pub fn logs_schema_with(encoding: IdEncoding) -> Schema {
         schema_url,
         Field::new("time_unix_nano", timestamp(), true),
         Field::new("observed_time_unix_nano", timestamp(), true),
-        Field::new("trace_id", DataType::FixedSizeBinary(16), true),
-        Field::new("span_id", DataType::FixedSizeBinary(8), true),
+        Field::new("trace_id", trace_id_type(), true),
+        Field::new("span_id", span_id_type(), true),
         Field::new("severity_number", DataType::Int32, true),
         Field::new("severity_text", dict(DataType::UInt8), true),
         Field::new("body", DataType::Struct(body_fields()), true),
@@ -355,6 +366,8 @@ pub const METRIC_TYPE_SUM: u8 = 2;
 pub const METRIC_TYPE_HISTOGRAM: u8 = 3;
 pub const METRIC_TYPE_EXP_HISTOGRAM: u8 = 4;
 pub const METRIC_TYPE_SUMMARY: u8 = 5;
+/// OTLP `AGGREGATION_TEMPORALITY_UNSPECIFIED`.
+pub const TEMPORALITY_UNSPECIFIED: i32 = 0;
 /// OTLP `AGGREGATION_TEMPORALITY_DELTA`.
 pub const TEMPORALITY_DELTA: i32 = 1;
 /// OTLP `AGGREGATION_TEMPORALITY_CUMULATIVE`.

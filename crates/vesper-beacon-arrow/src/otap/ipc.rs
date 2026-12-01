@@ -43,6 +43,29 @@ use std::sync::Arc;
 pub const MAX_FIELDS: usize = 64;
 pub const MAX_DEPTH: usize = 4;
 const CONTINUATION: [u8; 4] = [0xff; 4];
+/// Continuation marker plus the little-endian `u32` metadata length.
+const MESSAGE_PREFIX_BYTES: usize = CONTINUATION.len() + size_of::<u32>();
+/// Alignment of IPC buffers within a message body.
+pub(crate) const IPC_ALIGNMENT: usize = 8;
+/// Little-endian `i64` uncompressed length in front of each compressed buffer.
+const COMPRESSED_LENGTH_PREFIX_BYTES: usize = size_of::<i64>();
+/// Length prefix value marking a buffer stored without compression.
+const UNCOMPRESSED_BUFFER: i64 = -1;
+/// Element width of a buffer that has none: a validity bitmap, a boolean
+/// values bitmap or raw bytes.
+const NO_WIDTH: u64 = 0;
+/// Width of the `i32` offsets of utf8, binary and list arrays.
+const OFFSET_WIDTH: u64 = size_of::<i32>() as u64;
+const F32_WIDTH: u64 = size_of::<f32>() as u64;
+const F64_WIDTH: u64 = size_of::<f64>() as u64;
+/// Width of `i64` timestamp and duration values.
+const TEMPORAL_WIDTH: u64 = size_of::<i64>() as u64;
+/// Widest fixed-size binary accepted.
+const MAX_FIXED_SIZE_BINARY_WIDTH: i32 = 64;
+/// Child values a nested node may hold per batch row.
+const MAX_VALUES_PER_ROW: u64 = 1024;
+/// Bits of a validity bitmap byte, and of an integer type's byte.
+const BITS_PER_BYTE: u64 = u8::BITS as u64;
 
 /// For each field node in record-batch (pre-)order, the element width of
 /// each of its buffers (0: bitmap or raw bytes). The first buffer of every
@@ -70,7 +93,7 @@ fn bad(what: &'static str) -> DecodeError {
 fn check_int(int: Option<arrow_ipc::Int<'_>>) -> Result<u64, DecodeError> {
     let int = int.ok_or(bad("int type without parameters"))?;
     match int.bitWidth() {
-        w @ (8 | 16 | 32 | 64) => Ok(w as u64 / 8),
+        w @ (8 | 16 | 32 | 64) => Ok(w as u64 / BITS_PER_BYTE),
         _ => Err(bad("unsupported integer width")),
     }
 }
@@ -96,29 +119,29 @@ fn value_shape(
 ) -> Result<Shape, DecodeError> {
     let leaf = Shape::leaf;
     Ok(match field.type_type() {
-        Type::Bool => leaf(&[0, 0]),
-        Type::Int => leaf(&[0, check_int(field.type_as_int())?]),
+        Type::Bool => leaf(&[NO_WIDTH, NO_WIDTH]),
+        Type::Int => leaf(&[NO_WIDTH, check_int(field.type_as_int())?]),
         Type::FloatingPoint => {
             let p = field
                 .type_as_floating_point()
                 .ok_or(bad("float without parameters"))?
                 .precision();
             match p {
-                Precision::SINGLE => leaf(&[0, 4]),
-                Precision::DOUBLE => leaf(&[0, 8]),
+                Precision::SINGLE => leaf(&[NO_WIDTH, F32_WIDTH]),
+                Precision::DOUBLE => leaf(&[NO_WIDTH, F64_WIDTH]),
                 _ => return Err(bad("unsupported float precision")),
             }
         }
-        Type::Utf8 | Type::Binary => leaf(&[0, 4, 0]),
+        Type::Utf8 | Type::Binary => leaf(&[NO_WIDTH, OFFSET_WIDTH, NO_WIDTH]),
         Type::FixedSizeBinary => {
             let width = field
                 .type_as_fixed_size_binary()
                 .ok_or(bad("fixed-size binary without width"))?
                 .byteWidth();
-            if !(1..=64).contains(&width) {
+            if !(1..=MAX_FIXED_SIZE_BINARY_WIDTH).contains(&width) {
                 return Err(bad("unsupported fixed-size binary width"));
             }
-            leaf(&[0, width as u64])
+            leaf(&[NO_WIDTH, width as u64])
         }
         Type::Timestamp => {
             check_unit(
@@ -127,7 +150,7 @@ fn value_shape(
                     .ok_or(bad("timestamp without unit"))?
                     .unit(),
             )?;
-            leaf(&[0, 8])
+            leaf(&[NO_WIDTH, TEMPORAL_WIDTH])
         }
         Type::Duration => {
             check_unit(
@@ -136,17 +159,22 @@ fn value_shape(
                     .ok_or(bad("duration without unit"))?
                     .unit(),
             )?;
-            leaf(&[0, 8])
+            leaf(&[NO_WIDTH, TEMPORAL_WIDTH])
         }
         Type::List => {
             let children = field.children().ok_or(bad("list without child"))?;
             if children.len() != 1 {
                 return Err(bad("list must have one child"));
             }
-            leaf(&[0, 4]).add(field_shape(children.get(0), depth + 1, dicts, fields)?)
+            leaf(&[NO_WIDTH, OFFSET_WIDTH]).add(field_shape(
+                children.get(0),
+                depth + 1,
+                dicts,
+                fields,
+            )?)
         }
         Type::Struct_ => {
-            let mut shape = leaf(&[0]);
+            let mut shape = leaf(&[NO_WIDTH]);
             if let Some(children) = field.children() {
                 for child in children {
                     shape = shape.add(field_shape(child, depth + 1, dicts, fields)?);
@@ -194,7 +222,7 @@ fn field_shape(
             if dicts.insert(dictionary.id(), values).is_some() {
                 return Err(bad("dictionary id used twice"));
             }
-            Ok(Shape::leaf(&[0, key_width]))
+            Ok(Shape::leaf(&[NO_WIDTH, key_width]))
         }
     }
 }
@@ -226,14 +254,14 @@ fn check_batch(
         if node.length() < 0 || node.null_count() < 0 || node.null_count() > node.length() {
             return Err(bad("invalid field node"));
         }
-        if node.length() as u64 > (max_rows as u64).saturating_mul(1024) {
+        if node.length() as u64 > (max_rows as u64).saturating_mul(MAX_VALUES_PER_ROW) {
             return Err(DecodeError::RowLimit);
         }
         // Arrow builds the null bitmap before validating; a short bitmap
         // would panic there.
         if node.null_count() > 0 {
             let bitmap = buffers.get(first_buffer);
-            let needed = (node.length() as u64).div_ceil(8);
+            let needed = (node.length() as u64).div_ceil(BITS_PER_BYTE);
             if (bitmap.length() as u64) < needed {
                 return Err(bad("validity bitmap shorter than the node"));
             }
@@ -257,7 +285,7 @@ fn check_batch(
         }
         // The IPC format pads buffers to 8 bytes; arrow-data panics on
         // misaligned offsets buffers instead of returning an error.
-        if buffer.offset() % 8 != 0 {
+        if buffer.offset() % IPC_ALIGNMENT as i64 != 0 {
             return Err(bad("misaligned buffer"));
         }
     }
@@ -296,12 +324,12 @@ fn decompress_body(
         let raw = &body[start..end];
         let offset = out.len();
         if !raw.is_empty() {
-            if raw.len() < 8 {
+            if raw.len() < COMPRESSED_LENGTH_PREFIX_BYTES {
                 return Err(bad("compressed buffer without a length prefix"));
             }
-            let declared = i64::from_le_bytes(raw[..8].try_into().expect("8 bytes"));
-            let data = &raw[8..];
-            let decoded_len = if declared == -1 {
+            let (prefix, data) = raw.split_at(COMPRESSED_LENGTH_PREFIX_BYTES);
+            let declared = i64::from_le_bytes(prefix.try_into().expect("8 bytes"));
+            let decoded_len = if declared == UNCOMPRESSED_BUFFER {
                 data.len()
             } else {
                 usize::try_from(declared).map_err(|_| bad("negative uncompressed length"))?
@@ -309,7 +337,7 @@ fn decompress_body(
             *budget = budget
                 .checked_sub(decoded_len)
                 .ok_or(DecodeError::DecompressedTooLarge)?;
-            if declared == -1 {
+            if declared == UNCOMPRESSED_BUFFER {
                 out.extend_from_slice(data);
             } else {
                 let decoded = zstd::bulk::decompress(data, decoded_len)
@@ -321,7 +349,7 @@ fn decompress_body(
             }
         }
         let length = out.len() - offset;
-        out.resize(out.len().next_multiple_of(8), 0);
+        out.resize(out.len().next_multiple_of(IPC_ALIGNMENT), 0);
         descriptors.push(arrow_ipc::Buffer::new(offset as i64, length as i64));
     }
     Ok((descriptors, out))
@@ -411,14 +439,18 @@ impl IpcReader {
         let mut batches = Vec::new();
         let mut budget = max_decompressed;
         while !bytes.is_empty() {
-            if bytes.len() < 8 || bytes[..4] != CONTINUATION {
+            if bytes.len() < MESSAGE_PREFIX_BYTES || bytes[..CONTINUATION.len()] != CONTINUATION {
                 return Err(DecodeError::TruncatedMessage);
             }
-            let len = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) as usize;
+            let len = u32::from_le_bytes(
+                bytes[CONTINUATION.len()..MESSAGE_PREFIX_BYTES]
+                    .try_into()
+                    .expect("4 bytes"),
+            ) as usize;
             if len == 0 {
                 return Err(bad("end-of-stream marker inside a payload"));
             }
-            let rest = &bytes[8..];
+            let rest = &bytes[MESSAGE_PREFIX_BYTES..];
             if rest.len() < len {
                 return Err(DecodeError::TruncatedMessage);
             }

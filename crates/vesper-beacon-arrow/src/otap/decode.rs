@@ -19,10 +19,11 @@
 //! typed error, and any error drops all stream state, mirroring the
 //! producer's reset-on-error.
 
+use super::encode::EXP_SCALE_RANGE;
 use super::ipc::IpcReader;
 use super::model::{ExpBuckets, NumberValue};
 use super::proto::{ArrowPayloadType, BatchArrowRecords};
-use super::schema::{self, value_type};
+use super::schema::{self, value_type, SPAN_ID_BYTES, TRACE_ID_BYTES};
 use arrow_array::{
     cast::AsArray,
     types::{
@@ -696,13 +697,13 @@ fn bools(c: Option<C<'_>>, n: usize) -> Result<Vec<Option<bool>>, DecodeError> {
         _ => Err(DecodeError::ColumnType(c.name)),
     }
 }
-fn fixed(c: Option<C<'_>>, n: usize, width: i32) -> Result<Vec<Option<Vec<u8>>>, DecodeError> {
+fn fixed(c: Option<C<'_>>, n: usize, width: usize) -> Result<Vec<Option<Vec<u8>>>, DecodeError> {
     let Some(c) = c else {
         return Ok(vec![None; n]);
     };
     let a = plain(&c)?;
     match a.data_type() {
-        DataType::FixedSizeBinary(w) if *w == width => Ok(a
+        DataType::FixedSizeBinary(w) if usize::try_from(*w) == Ok(width) => Ok(a
             .as_fixed_size_binary()
             .iter()
             .map(|v| v.map(<[u8]>::to_vec))
@@ -1012,6 +1013,19 @@ impl<T: Clone + Weight> ByParent<T> {
     }
 }
 
+/// A value column of an attribute payload or of the log `body` struct, in
+/// schema order (its index in [`Values::names`]).
+#[derive(Clone, Copy)]
+enum ValueColumn {
+    Str,
+    Int,
+    Double,
+    Bool,
+    Bytes,
+    Ser,
+}
+const VALUE_COLUMNS: usize = ValueColumn::Ser as usize + 1;
+
 /// The value columns of an attribute payload or of the log `body` struct.
 struct Values {
     strs: Vec<Option<String>>,
@@ -1020,11 +1034,15 @@ struct Values {
     bools: Vec<Option<bool>>,
     bytes: Vec<Option<Vec<u8>>>,
     sers: Vec<Option<Vec<u8>>>,
-    names: [&'static str; 6],
+    names: [&'static str; VALUE_COLUMNS],
 }
 impl Values {
     /// Columns `str`, `int`, `double`, `bool`, `bytes`, `ser`.
-    fn read(n: usize, budget: &Cell<usize>, cols: [Option<C<'_>>; 6]) -> Result<Self, DecodeError> {
+    fn read(
+        n: usize,
+        budget: &Cell<usize>,
+        cols: [Option<C<'_>>; VALUE_COLUMNS],
+    ) -> Result<Self, DecodeError> {
         let [s, i, d, b, y, z] = cols;
         let name = |c: &Option<C<'_>>, default| c.as_ref().map_or(default, |c| c.name);
         let names = [
@@ -1052,15 +1070,21 @@ impl Values {
         ty: u8,
         budget: &Cell<usize>,
     ) -> Result<Option<DecodedValue>, DecodeError> {
-        let null = |k: usize| DecodeError::NullValue(self.names[k]);
+        let null = |k: ValueColumn| DecodeError::NullValue(self.names[k as usize]);
         Ok(Some(match ty {
-            value_type::STR => DecodedValue::Str(self.strs[i].take().ok_or(null(0))?),
-            value_type::INT => DecodedValue::Int(self.ints[i].ok_or(null(1))?),
-            value_type::DOUBLE => DecodedValue::Double(self.doubles[i].ok_or(null(2))?),
-            value_type::BOOL => DecodedValue::Bool(self.bools[i].ok_or(null(3))?),
-            value_type::BYTES => DecodedValue::Bytes(self.bytes[i].take().ok_or(null(4))?),
+            value_type::STR => {
+                DecodedValue::Str(self.strs[i].take().ok_or(null(ValueColumn::Str))?)
+            }
+            value_type::INT => DecodedValue::Int(self.ints[i].ok_or(null(ValueColumn::Int))?),
+            value_type::DOUBLE => {
+                DecodedValue::Double(self.doubles[i].ok_or(null(ValueColumn::Double))?)
+            }
+            value_type::BOOL => DecodedValue::Bool(self.bools[i].ok_or(null(ValueColumn::Bool))?),
+            value_type::BYTES => {
+                DecodedValue::Bytes(self.bytes[i].take().ok_or(null(ValueColumn::Bytes))?)
+            }
             value_type::SLICE | value_type::MAP => {
-                let ser = self.sers[i].take().ok_or(null(5))?;
+                let ser = self.sers[i].take().ok_or(null(ValueColumn::Ser))?;
                 let value = super::cbor::decode(&ser, budget)?;
                 match (ty, &value) {
                     (value_type::SLICE, DecodedValue::Slice(_))
@@ -1265,8 +1289,8 @@ fn exemplars(
         same_number(values[i], values[i - 1])
     })?;
     let times = prim::<TimestampNanosecondType>(&need(batch, "time_unix_nano")?, is_time)?;
-    let span_ids = fixed(find(batch, "span_id"), n, 8)?;
-    let trace_ids = fixed(find(batch, "trace_id"), n, 16)?;
+    let span_ids = fixed(find(batch, "span_id"), n, SPAN_ID_BYTES)?;
+    let trace_ids = fixed(find(batch, "trace_id"), n, TRACE_ID_BYTES)?;
     let mut seen = HashSet::new();
     for i in 0..n {
         let filtered_attributes = match ids[i] {
@@ -1469,10 +1493,10 @@ impl Cx<'_> {
             prim::<TimestampNanosecondType>(&need(&batch, "start_time_unix_nano")?, is_time)?;
         let duration =
             prim::<DurationNanosecondType>(&need(&batch, "duration_time_unix_nano")?, is_duration)?;
-        let trace_id = fixed(Some(need(&batch, "trace_id")?), n, 16)?;
-        let span_id = fixed(Some(need(&batch, "span_id")?), n, 8)?;
+        let trace_id = fixed(Some(need(&batch, "trace_id")?), n, TRACE_ID_BYTES)?;
+        let span_id = fixed(Some(need(&batch, "span_id")?), n, SPAN_ID_BYTES)?;
         let trace_state = strings(find(&batch, "trace_state"), n, budget)?;
-        let parent = fixed(find(&batch, "parent_span_id"), n, 8)?;
+        let parent = fixed(find(&batch, "parent_span_id"), n, SPAN_ID_BYTES)?;
         let flags = opt_prim::<UInt32Type>(find(&batch, "flags"), n, is(DataType::UInt32))?;
         let names = strings(Some(need(&batch, "name")?), n, budget)?;
         let kinds = opt_prim::<Int32Type>(find(&batch, "kind"), n, is(DataType::Int32))?;
@@ -1622,11 +1646,11 @@ impl Cx<'_> {
             Some(c) => delta_ids(&c)?,
             None => vec![None; n],
         };
-        let trace_ids: Vec<Vec<u8>> = fixed(Some(need(&batch, "trace_id")?), n, 16)?
+        let trace_ids: Vec<Vec<u8>> = fixed(Some(need(&batch, "trace_id")?), n, TRACE_ID_BYTES)?
             .into_iter()
             .map(|t| t.ok_or(DecodeError::NullValue("span_links.trace_id")))
             .collect::<Result<_, _>>()?;
-        let span_ids = fixed(Some(need(&batch, "span_id")?), n, 8)?;
+        let span_ids = fixed(Some(need(&batch, "span_id")?), n, SPAN_ID_BYTES)?;
         let parents = quasi_ids(&need(&batch, "parent_id")?, |i| {
             trace_ids[i] == trace_ids[i - 1]
         })?;
@@ -1886,7 +1910,7 @@ impl Cx<'_> {
                 let zero_count = zero_counts[i].unwrap_or(0);
                 let zero_threshold = thresholds[i].unwrap_or(0.0);
                 let (pos, neg) = (positive[i].clone(), negative[i].clone());
-                if !(-10..=20).contains(&scale)
+                if !EXP_SCALE_RANGE.contains(&scale)
                     || !(zero_threshold >= 0.0 && zero_threshold.is_finite())
                     || [&pos, &neg].iter().any(|b| {
                         i32::try_from(b.counts.len())
@@ -1952,8 +1976,8 @@ impl Cx<'_> {
             n,
             is_time,
         )?;
-        let trace_ids = fixed(find(&batch, "trace_id"), n, 16)?;
-        let span_ids = fixed(find(&batch, "span_id"), n, 8)?;
+        let trace_ids = fixed(find(&batch, "trace_id"), n, TRACE_ID_BYTES)?;
+        let span_ids = fixed(find(&batch, "span_id"), n, SPAN_ID_BYTES)?;
         let severity =
             opt_prim::<Int32Type>(find(&batch, "severity_number"), n, is(DataType::Int32))?;
         let severity_text = strings(find(&batch, "severity_text"), n, budget)?;

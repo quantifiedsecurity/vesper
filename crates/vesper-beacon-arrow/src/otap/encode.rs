@@ -23,12 +23,13 @@
 
 use super::attributes::{AttributeValue, Attributes, SpanAttributes};
 use super::cbor;
+use super::ipc::IPC_ALIGNMENT;
 use super::model::{
     Exemplar, ExpHistogramPoint, LogRecord, NumberKind, NumberPoint, NumberValue, Resource,
     ResourceGroup, Scope, ScopeGroup, SpanEvent, SpanKind, SpanLink, TraceState,
 };
 use super::proto::{ArrowPayload, ArrowPayloadType, BatchArrowRecords};
-use super::schema::{self, value_type, IdEncoding};
+use super::schema::{self, value_type, IdEncoding, SPAN_ID_BYTES, TRACE_ID_BYTES};
 use arrow_array::{
     builder::{Float64Builder, ListBuilder, UInt64Builder},
     types::{UInt16Type, UInt8Type},
@@ -218,8 +219,8 @@ enum Key {
 impl Key {
     fn cap(self) -> usize {
         match self {
-            Key::U8 => 256,
-            Key::U16 => 65_536,
+            Key::U8 => usize::from(u8::MAX) + 1,
+            Key::U16 => usize::from(u16::MAX) + 1,
         }
     }
 }
@@ -618,7 +619,7 @@ impl StreamSet {
             IpcCompression::None => None,
             IpcCompression::Zstd => Some(arrow_ipc::CompressionType::ZSTD),
         };
-        let options = IpcWriteOptions::try_new(8, false, MetadataVersion::V5)?
+        let options = IpcWriteOptions::try_new(IPC_ALIGNMENT, false, MetadataVersion::V5)?
             .with_dictionary_handling(DictionaryHandling::Delta)
             .try_with_compression(compression)?;
         let writer = StreamWriter::try_new_with_options(Vec::new(), &schema, options)?;
@@ -1085,8 +1086,9 @@ fn default_group<T: Clone>(items: &[T]) -> [ResourceGroup<T>; 1] {
 
 // ------------------------------------------------------------------ traces
 
-fn be(v: impl Into<u128>, width: usize) -> Vec<u8> {
-    v.into().to_be_bytes()[16 - width..].to_vec()
+/// The low `width` bytes of `v`, big-endian (an id column value).
+pub(crate) fn be(v: impl Into<u128>, width: usize) -> Vec<u8> {
+    v.into().to_be_bytes()[size_of::<u128>() - width..].to_vec()
 }
 
 fn plan_traces(
@@ -1105,11 +1107,9 @@ fn plan_traces(
     let mut flags = Vec::with_capacity(n);
     let mut names = Vec::with_capacity(n);
     let mut kinds = Vec::with_capacity(n);
-    let mut dropped = [
-        Vec::with_capacity(n),
-        Vec::with_capacity(n),
-        Vec::with_capacity(n),
-    ];
+    let mut dropped_attrs = Vec::with_capacity(n);
+    let mut dropped_events = Vec::with_capacity(n);
+    let mut dropped_links = Vec::with_capacity(n);
     let mut codes = Vec::with_capacity(n);
     let mut messages = Vec::with_capacity(n);
     let mut attrs = Vec::new();
@@ -1125,16 +1125,16 @@ fn plan_traces(
         let id = i as u32;
         start.push(Some(signed(r.start_unix_ns, "start_time_unix_nano")?));
         duration.push(Some(signed(r.duration_ns, "duration_time_unix_nano")?));
-        trace_ids.push(Some(be(r.context.trace_id(), 16)));
-        span_ids.push(Some(be(r.context.span_id(), 8)));
+        trace_ids.push(Some(be(r.context.trace_id(), TRACE_ID_BYTES)));
+        span_ids.push(Some(be(r.context.span_id(), SPAN_ID_BYTES)));
         trace_states.push(span.trace_state.as_ref().map(|t| t.as_str().to_owned()));
-        parents.push((r.parent_span_id != 0).then(|| be(r.parent_span_id, 8)));
+        parents.push((r.parent_span_id != 0).then(|| be(r.parent_span_id, SPAN_ID_BYTES)));
         flags.push(Some(u32::from(r.context.trace_flags())));
         names.push(Some(span_name(r.schema).to_owned()));
         kinds.push(Some(span.kind as i32));
-        dropped[0].push(nonzero(span.dropped_attributes_count));
-        dropped[1].push(nonzero(span.dropped_events_count));
-        dropped[2].push(nonzero(span.dropped_links_count));
+        dropped_attrs.push(nonzero(span.dropped_attributes_count));
+        dropped_events.push(nonzero(span.dropped_events_count));
+        dropped_links.push(nonzero(span.dropped_links_count));
         match r.status {
             SpanStatus::Ok => {
                 codes.push(Some(schema::STATUS_CODE_OK));
@@ -1153,7 +1153,6 @@ fn plan_traces(
         }
     }
     let [resource, scope, schema_url] = rs_cols;
-    let [dropped_attrs, dropped_events, dropped_links] = dropped;
     let spans = Plan {
         kind: &SPANS,
         rows: n,
@@ -1230,8 +1229,8 @@ fn plan_traces(
     let mut l_dropped = Vec::with_capacity(links.len());
     let mut l_flags = Vec::with_capacity(links.len());
     for (k, (_, l)) in links.iter().enumerate() {
-        l_trace.push(Some(be(l.trace_id, 16)));
-        l_span.push(Some(be(l.span_id, 8)));
+        l_trace.push(Some(be(l.trace_id, TRACE_ID_BYTES)));
+        l_span.push(Some(be(l.span_id, SPAN_ID_BYTES)));
         l_state.push(l.trace_state.as_ref().map(|t| t.as_str().to_owned()));
         l_dropped.push(nonzero(l.dropped_attributes_count));
         l_flags.push(l.flags);
@@ -1593,8 +1592,8 @@ fn exemplar_plans(
         };
         ints.push(iv);
         doubles.push(dv);
-        span_ids.push(e.span_id.map(|s| be(s, 8)));
-        trace_ids.push(e.trace_id.map(|t| be(t, 16)));
+        span_ids.push(e.span_id.map(|s| be(s, SPAN_ID_BYTES)));
+        trace_ids.push(e.trace_id.map(|t| be(t, TRACE_ID_BYTES)));
         push_attrs(&mut attrs, i as u32, &e.filtered_attributes);
         if attrs.len() > MAX_BATCH_ROWS {
             return Err(EncodeError::AttributeRowLimit);
@@ -2072,8 +2071,8 @@ fn plan_logs(
                 .map(|t| signed(t, "observed_time_unix_nano"))
                 .transpose()?,
         );
-        trace_ids.push(l.trace_id.map(|t| be(t, 16)));
-        span_ids.push(l.span_id.map(|s| be(s, 8)));
+        trace_ids.push(l.trace_id.map(|t| be(t, TRACE_ID_BYTES)));
+        span_ids.push(l.span_id.map(|s| be(s, SPAN_ID_BYTES)));
         severities.push(Some(i32::from(l.severity.number())));
         severity_texts.push(opt_str(l.severity_text));
         body.push(l.body.as_ref().map(AttrCell::of));

@@ -44,6 +44,20 @@ const BYTES_PER_ROW: usize = 61; // Seven u64 + five u8 columns.
 const BUFFER_PADDING: usize = 24 * 63; // Values and validity buffers aligned to 64-byte offsets.
 const WIDE_COLUMNS: usize = 7; // The u64 columns, in the order spans.ves expects.
 const NARROW_COLUMNS: usize = 5; // The u8 columns.
+/// All columns of the span schema.
+const COLUMNS: usize = WIDE_COLUMNS + NARROW_COLUMNS;
+/// Bytes of an `ItemCount` or `ByteCount` primary attribute payload (a u64).
+const COUNT_PAYLOAD_BYTES: usize = core::mem::size_of::<u64>();
+/// Rows one validity bitmap byte covers.
+const BITS_PER_BYTE: usize = u8::BITS as usize;
+/// Fixed metadata allowances held while encoding: schema representation,
+/// flatbuffer builders, batch metadata, and control descriptors.
+const INTERMEDIATE_METADATA_ALLOWANCES: usize = 4;
+/// Fixed metadata allowances in the output: schema message and batch message.
+const OUTPUT_METADATA_ALLOWANCES: usize = 2;
+/// Continuation and length prefixes of the schema and batch messages plus the
+/// end-of-stream marker (three 8-byte words).
+const OUTPUT_FRAMING_BYTES: usize = 24;
 
 #[derive(Clone, Copy, Debug)]
 pub struct ExportLimits {
@@ -101,7 +115,7 @@ fn mul(a: usize, b: usize) -> Result<usize, ExportError> {
 fn payload_bytes(attribute: PrimaryAttribute) -> usize {
     match attribute {
         PrimaryAttribute::None => 0,
-        PrimaryAttribute::ItemCount(_) | PrimaryAttribute::ByteCount(_) => 8,
+        PrimaryAttribute::ItemCount(_) | PrimaryAttribute::ByteCount(_) => COUNT_PAYLOAD_BYTES,
         PrimaryAttribute::Redacted(marker) => marker.as_bytes().len(),
     }
 }
@@ -122,16 +136,21 @@ fn plan(
     }
     let values_bytes = mul(rows, BYTES_PER_ROW)?;
     // Pinned Apache writer emits an all-valid bitmap for each primitive column.
-    let bitmap_bytes = add(rows, 7)? / 8;
-    let body = add(add(values_bytes, mul(12, bitmap_bytes)?)?, BUFFER_PADDING)?;
-    // Reserve four fixed metadata allowances: schema representation, flatbuffer
-    // builders, batch metadata, and control descriptors. Values and body coexist.
+    let bitmap_bytes = add(rows, BITS_PER_BYTE - 1)? / BITS_PER_BYTE;
+    let body = add(
+        add(values_bytes, mul(COLUMNS, bitmap_bytes)?)?,
+        BUFFER_PADDING,
+    )?;
+    // Reserve the fixed metadata allowances. Values and body coexist.
     let intermediate_reservation = add(
         add(add(values_bytes, body)?, bitmap_bytes)?,
-        mul(4, METADATA_ALLOWANCE)?,
+        mul(INTERMEDIATE_METADATA_ALLOWANCES, METADATA_ALLOWANCE)?,
     )?;
     // Schema message + batch message + continuation/EOS framing and values.
-    let output_reservation = add(add(body, mul(2, METADATA_ALLOWANCE)?)?, 24)?;
+    let output_reservation = add(
+        add(body, mul(OUTPUT_METADATA_ALLOWANCES, METADATA_ALLOWANCE)?)?,
+        OUTPUT_FRAMING_BYTES,
+    )?;
     if intermediate_reservation > limits.max_intermediate_bytes {
         return Err(ExportError::IntermediateLimit);
     }
@@ -202,7 +221,10 @@ pub fn span_schema() -> Schema {
             "vesper.attribute_codes".into(),
             "0=none,1=item_count,2=byte_count,3=redacted;inactive_value=0".into(),
         ),
-        ("vesper.redacted_marker".into(), "[REDACTED]".into()),
+        (
+            "vesper.redacted_marker".into(),
+            otap::REDACTED_MARKER.into(),
+        ),
     ]);
     Schema::new_with_metadata(fields, metadata)
 }
@@ -317,7 +339,7 @@ fn encode(plan: ExportPlan, rows: impl Iterator<Item = Row>) -> Result<Vec<u8>, 
         let (status, error) = status_codes(row.status);
         let (attribute, value) = attribute_codes(row.attribute);
         for (c, value) in [
-            (row.trace_id >> 64) as u64,
+            (row.trace_id >> u64::BITS) as u64,
             row.trace_id as u64,
             row.span_id,
             row.parent,

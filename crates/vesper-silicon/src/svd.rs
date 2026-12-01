@@ -17,6 +17,9 @@ use svd_parser::svd::{
     self, Access, ModifiedWriteValues, ReadAction, RegisterCluster, RegisterProperties,
 };
 
+/// Register widths in bits the model supports.
+const REGISTER_SIZES: [u32; 4] = [8, 16, 32, 64];
+
 /// Access kind of one bitfield.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum FieldAccess {
@@ -85,7 +88,7 @@ pub struct FieldModel {
 
 impl FieldModel {
     pub fn mask(&self) -> u64 {
-        let ones = if self.width >= 64 {
+        let ones = if self.width >= u64::BITS {
             u64::MAX
         } else {
             (1u64 << self.width) - 1
@@ -134,7 +137,7 @@ impl RegisterModel {
     }
 
     pub fn width_mask(&self) -> u64 {
-        if self.size_bits >= 64 {
+        if self.size_bits >= u64::BITS {
             u64::MAX
         } else {
             (1u64 << self.size_bits) - 1
@@ -309,7 +312,7 @@ fn collect(
                 let size = rp.size.ok_or_else(|| SvdError::MissingSize {
                     register: path.clone(),
                 })?;
-                if !matches!(size, 8 | 16 | 32 | 64) {
+                if !REGISTER_SIZES.contains(&size) {
                     return Err(SvdError::UnsupportedSize {
                         register: path,
                         bits: size,

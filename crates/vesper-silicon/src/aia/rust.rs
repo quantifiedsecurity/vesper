@@ -8,26 +8,15 @@ use crate::dtb::MemRange;
 // Register offsets and bits of the APLIC (AIA §4.5).
 const DOMAINCFG: u64 = 0x0000;
 const SOURCECFG: u64 = 0x0004;
-const MMSIADDRCFG: u64 = 0x1bc0;
-const MMSIADDRCFGH: u64 = 0x1bc4;
-const SMSIADDRCFG: u64 = 0x1bc8;
-const SMSIADDRCFGH: u64 = 0x1bcc;
 const SETIP: u64 = 0x1c00;
-const SETIPNUM: u64 = 0x1cdc;
 const IN_CLRIP: u64 = 0x1d00;
 const CLRIPNUM: u64 = 0x1ddc;
 const SETIE: u64 = 0x1e00;
-const SETIENUM: u64 = 0x1edc;
 const CLRIE: u64 = 0x1f00;
 const CLRIENUM: u64 = 0x1fdc;
-const SETIPNUM_LE: u64 = 0x2000;
 const SETIPNUM_BE: u64 = 0x2004;
 const GENMSI: u64 = 0x3000;
 const TARGET: u64 = 0x3004;
-const IDC_BYTES: u64 = 32;
-const SOURCECFG_D: u32 = 1 << 10;
-const DOMAINCFG_IE: u32 = 1 << 8;
-const DOMAINCFG_DM: u32 = 1 << 2;
 const MSIADDRCFGH_L: u32 = 1 << MSIADDRCFGH_L_SHIFT;
 // `domaincfg` bits 31:24 read as 0x80 (§4.5.1).
 const DOMAINCFG_READ_ONE: u32 = 0x8000_0000;
@@ -36,11 +25,8 @@ const SOURCECFG_CHILD: u32 = 0x3ff;
 // Last `*iselect` of the `eip` and `eie` arrays (eip63, eie63; §3.8).
 const ISEL_EIP63: u32 = 0xbf;
 const ISEL_EIE63: u32 = 0xff;
-// `topei`/`topi`/`claimi`: the identity sits at bit 16 (§3.9, §4.8.1.4).
-const TOP_ID_SHIFT: u32 = 16;
 // `target[i]` fields (§4.5.16): Hart Index 31:18, Guest Index 17:12, EIID
 // 10:0 in MSI mode, IPRIO 7:0 in direct mode.
-const TARGET_HART_SHIFT: u32 = 18;
 const TARGET_HART: u32 = 0xfffc_0000;
 const TARGET_GUEST_SHIFT: u32 = 12;
 const TARGET_GUEST: u32 = 0x3f;
@@ -48,7 +34,6 @@ const TARGET_GUEST_FIELD: u32 = TARGET_GUEST << TARGET_GUEST_SHIFT;
 const TARGET_EIID: u32 = 0x7ff;
 const TARGET_IPRIO: u32 = 0xff;
 // IDC register offsets (§4.8.1).
-const IDC_IDELIVERY: u64 = 0x00;
 const IDC_IFORCE: u64 = 0x04;
 const IDC_ITHRESHOLD: u64 = 0x08;
 const IDC_TOPI: u64 = 0x18;
@@ -71,10 +56,12 @@ pub struct ImsicFile {
 impl ImsicFile {
     /// A file with identities `1..=ids` (`riscv,num-ids`).
     pub fn new(ids: u32) -> Result<Self, AiaError> {
-        if !(IMSIC_MIN_IDS..=IMSIC_MAX_IDS).contains(&ids) || !(ids + 1).is_multiple_of(64) {
+        if !(IMSIC_MIN_IDS..=IMSIC_MAX_IDS).contains(&ids)
+            || !(ids + 1).is_multiple_of(IMSIC_IDS_PER_WORD)
+        {
             return Err(AiaError::BadIdCount(ids));
         }
-        let words = (ids as usize + 1) / 64;
+        let words = (ids + 1) as usize / IMSIC_IDS_PER_WORD as usize;
         Ok(Self {
             ids,
             delivery: EIDELIVERY_OFF,
@@ -116,16 +103,16 @@ impl ImsicFile {
     }
 
     fn bit(v: &[u64], id: u32) -> bool {
-        v.get(id as usize / 64)
-            .is_some_and(|w| w >> (id % 64) & 1 != 0)
+        v.get((id / IMSIC_IDS_PER_WORD) as usize)
+            .is_some_and(|w| w >> (id % IMSIC_IDS_PER_WORD) & 1 != 0)
     }
 
     fn set(v: &mut [u64], id: u32, on: bool) {
-        if let Some(w) = v.get_mut(id as usize / 64) {
+        if let Some(w) = v.get_mut((id / IMSIC_IDS_PER_WORD) as usize) {
             if on {
-                *w |= 1 << (id % 64);
+                *w |= 1 << (id % IMSIC_IDS_PER_WORD);
             } else {
-                *w &= !(1 << (id % 64));
+                *w &= !(1 << (id % IMSIC_IDS_PER_WORD));
             }
         }
     }
@@ -151,8 +138,8 @@ impl ImsicFile {
     /// are reserved: writes are ignored, as on hardware.
     pub fn mmio_write32(&mut self, off: u64, v: u32) {
         match off {
-            0 => self.seteipnum(v),
-            4 => self.seteipnum(v.swap_bytes()),
+            IMSIC_SETEIPNUM_LE => self.seteipnum(v),
+            IMSIC_SETEIPNUM_BE => self.seteipnum(v.swap_bytes()),
             _ => {}
         }
     }
@@ -160,10 +147,10 @@ impl ImsicFile {
     fn word(&self, isel: u32, base: u32) -> Result<usize, AiaError> {
         let k = isel - base;
         // RV64: only even-numbered eip/eie registers exist.
-        if !k.is_multiple_of(2) {
+        if !k.is_multiple_of(IMSIC_ISELS_PER_WORD) {
             return Err(AiaError::BadIselect(isel));
         }
-        Ok((k / 2) as usize)
+        Ok((k / IMSIC_ISELS_PER_WORD) as usize)
     }
 
     /// `*ireg` read with `*iselect = isel`.
@@ -193,11 +180,11 @@ impl ImsicFile {
                 self.delivery = if self.external && v == u64::from(EIDELIVERY_EXTERNAL) {
                     EIDELIVERY_EXTERNAL
                 } else {
-                    (v & 1) as u32
+                    (v & u64::from(EIDELIVERY_ON)) as u32
                 }
             }
             ISEL_EITHRESHOLD => {
-                let bits = 32 - self.ids.leading_zeros();
+                let bits = u32::BITS - self.ids.leading_zeros();
                 self.threshold = (v as u32) & ((1u32 << bits) - 1);
             }
             ISEL_EIP0..=ISEL_EIP63 => {
@@ -223,7 +210,7 @@ impl ImsicFile {
         for (w, (&p, &e)) in self.eip.iter().zip(&self.eie).enumerate() {
             let m = p & e;
             if m != 0 {
-                let id = w as u32 * 64 + m.trailing_zeros();
+                let id = w as u32 * IMSIC_IDS_PER_WORD + m.trailing_zeros();
                 return if self.threshold == 0 || id < self.threshold {
                     id
                 } else {
@@ -238,7 +225,7 @@ impl ImsicFile {
     /// bits 10:0, or 0.
     pub fn topei(&self) -> u32 {
         let id = self.top();
-        (id << TOP_ID_SHIFT) | id
+        (id << AIA_TOP_ID_SHIFT) | id
     }
 
     /// A write to `*topei` (any value): clears the pending bit of the
@@ -246,7 +233,7 @@ impl ImsicFile {
     /// `csrrw rd, *topei, x0` claim idiom).
     pub fn claim(&mut self) -> u32 {
         let v = self.topei();
-        let id = v >> TOP_ID_SHIFT;
+        let id = v >> AIA_TOP_ID_SHIFT;
         if id != 0 {
             Self::set(&mut self.eip, id, false);
         }
@@ -315,7 +302,7 @@ impl AplicDomain {
                 domain: path.to_string(),
             });
         }
-        let needed = APLIC_IDC + IDC_BYTES * idcs as u64;
+        let needed = APLIC_IDC + APLIC_IDC_BYTES * idcs as u64;
         if window.size < needed {
             return Err(AiaError::WindowTooSmall {
                 size: window.size,
@@ -372,7 +359,7 @@ impl AplicDomain {
 
     /// The window the registers occupy.
     pub fn contains(&self, addr: u64) -> bool {
-        let end = APLIC_IDC + IDC_BYTES * self.idcs.len() as u64;
+        let end = APLIC_IDC + APLIC_IDC_BYTES * self.idcs.len() as u64;
         addr >= self.base && addr - self.base < end.max(APLIC_IDC)
     }
 
@@ -384,7 +371,7 @@ impl AplicDomain {
             return SourceMode::Inactive;
         }
         let cfg = self.sourcecfg[s];
-        if cfg & SOURCECFG_D != 0 {
+        if cfg & APLIC_SOURCECFG_D != 0 {
             SourceMode::Inactive
         } else {
             SourceMode::of(cfg)
@@ -398,7 +385,7 @@ impl AplicDomain {
             return None;
         }
         let cfg = self.sourcecfg[s];
-        (cfg & SOURCECFG_D != 0).then_some(cfg & SOURCECFG_CHILD)
+        (cfg & APLIC_SOURCECFG_D != 0).then_some(cfg & SOURCECFG_CHILD)
     }
 
     /// Whether `src` belongs to this domain: always in the root, else when
@@ -516,16 +503,16 @@ impl AplicDomain {
     }
 
     fn word_bits(&self, w: u64, f: impl Fn(u32) -> bool) -> u32 {
-        (0..32u32)
+        (0..APLIC_SOURCES_PER_WORD)
             .filter(|b| {
-                let s = w as u32 * 32 + b;
+                let s = w as u32 * APLIC_SOURCES_PER_WORD + b;
                 s != 0 && s <= self.sources && f(s)
             })
             .fold(0, |acc, b| acc | (1 << b))
     }
 
     fn words(&self) -> u64 {
-        u64::from(self.sources) / 32 + 1
+        u64::from(self.sources / APLIC_SOURCES_PER_WORD) + 1
     }
 
     /// The root's MSI address configuration (also the copy a child uses).
@@ -554,7 +541,7 @@ impl AplicDomain {
                 continue;
             }
             let t = self.target[i];
-            if (t >> TARGET_HART_SHIFT) as usize != idc {
+            if (t >> APLIC_TARGET_HART_SHIFT) as usize != idc {
                 continue;
             }
             let prio = t & TARGET_IPRIO;
@@ -565,7 +552,7 @@ impl AplicDomain {
                 best = Some((prio, s));
             }
         }
-        best.map_or(0, |(p, s)| (s << TOP_ID_SHIFT) | p)
+        best.map_or(0, |(p, s)| (s << AIA_TOP_ID_SHIFT) | p)
     }
 
     /// `claimi` read.
@@ -577,7 +564,7 @@ impl AplicDomain {
             }
             return 0;
         }
-        let s = (v >> TOP_ID_SHIFT) as usize;
+        let s = (v >> AIA_TOP_ID_SHIFT) as usize;
         let mode = self.mode(s as u32);
         if mode.level() {
             // Direct mode: the bit is the rectified input.
@@ -603,7 +590,7 @@ impl AplicDomain {
             for s in 1..=self.sources as usize {
                 if self.pending[s] && self.enabled[s] {
                     let t = self.target[s];
-                    let hart = t >> TARGET_HART_SHIFT;
+                    let hart = t >> APLIC_TARGET_HART_SHIFT;
                     let guest = (t >> TARGET_GUEST_SHIFT) & TARGET_GUEST;
                     let addr = self.msicfg.address(self.supervisor, hart, guest);
                     self.outbox.push(Msi {
@@ -618,7 +605,7 @@ impl AplicDomain {
     }
 
     fn decode(&self, addr: u64) -> Result<u64, AiaError> {
-        if !addr.is_multiple_of(4) {
+        if !addr.is_multiple_of(AIA_REG_BYTES) {
             return Err(AiaError::Misaligned { addr });
         }
         if !self.contains(addr) {
@@ -634,14 +621,14 @@ impl AplicDomain {
     /// A 32-bit MMIO read.
     pub fn read32(&mut self, addr: u64) -> Result<u32, AiaError> {
         let off = self.decode(addr)?;
-        let w = |base: u64| (off - base) / 4;
+        let w = |base: u64| (off - base) / AIA_REG_BYTES;
         Ok(match off {
             DOMAINCFG => {
                 DOMAINCFG_READ_ONE
-                    | if self.ie { DOMAINCFG_IE } else { 0 }
-                    | if self.dm { DOMAINCFG_DM } else { 0 }
+                    | if self.ie { APLIC_DOMAINCFG_IE } else { 0 }
+                    | if self.dm { APLIC_DOMAINCFG_DM } else { 0 }
             }
-            o if (SOURCECFG..SOURCECFG + 4 * u64::from(self.sources)).contains(&o) => {
+            o if (SOURCECFG..SOURCECFG + AIA_REG_BYTES * u64::from(self.sources)).contains(&o) => {
                 let s = (w(SOURCECFG) + 1) as usize;
                 if self.active_here[s] {
                     self.sourcecfg[s]
@@ -649,30 +636,31 @@ impl AplicDomain {
                     0
                 }
             }
-            MMSIADDRCFG if self.root && self.msi_capable => self.msicfg.m_ppn as u32,
-            MMSIADDRCFGH if self.root && self.msi_capable => self.msicfg.high_m(),
-            SMSIADDRCFG if self.root && self.msi_capable => self.msicfg.s_ppn as u32,
-            SMSIADDRCFGH if self.root && self.msi_capable => self.msicfg.high_s(),
-            MMSIADDRCFG..=SMSIADDRCFGH => 0,
-            o if (SETIP..SETIP + 4 * self.words()).contains(&o) => {
+            APLIC_MMSIADDRCFG if self.root && self.msi_capable => self.msicfg.m_ppn as u32,
+            APLIC_MMSIADDRCFGH if self.root && self.msi_capable => self.msicfg.high_m(),
+            APLIC_SMSIADDRCFG if self.root && self.msi_capable => self.msicfg.s_ppn as u32,
+            APLIC_SMSIADDRCFGH if self.root && self.msi_capable => self.msicfg.high_s(),
+            APLIC_MMSIADDRCFG..=APLIC_SMSIADDRCFGH => 0,
+            o if (SETIP..SETIP + AIA_REG_BYTES * self.words()).contains(&o) => {
                 self.word_bits(w(SETIP), |s| self.pending[s as usize])
             }
-            o if (IN_CLRIP..IN_CLRIP + 4 * self.words()).contains(&o) => {
+            o if (IN_CLRIP..IN_CLRIP + AIA_REG_BYTES * self.words()).contains(&o) => {
                 self.word_bits(w(IN_CLRIP), |s| self.rectified(s))
             }
-            o if (SETIE..SETIE + 4 * self.words()).contains(&o) => {
+            o if (SETIE..SETIE + AIA_REG_BYTES * self.words()).contains(&o) => {
                 self.word_bits(w(SETIE), |s| self.enabled[s as usize])
             }
-            SETIPNUM | CLRIPNUM | SETIENUM | CLRIENUM | SETIPNUM_LE | SETIPNUM_BE => 0,
-            o if (CLRIE..CLRIE + 4 * self.words()).contains(&o) => 0,
+            APLIC_SETIPNUM | CLRIPNUM | APLIC_SETIENUM | CLRIENUM | APLIC_SETIPNUM_LE
+            | SETIPNUM_BE => 0,
+            o if (CLRIE..CLRIE + AIA_REG_BYTES * self.words()).contains(&o) => 0,
             GENMSI => 0,
-            o if (TARGET..TARGET + 4 * u64::from(self.sources)).contains(&o) => {
+            o if (TARGET..TARGET + AIA_REG_BYTES * u64::from(self.sources)).contains(&o) => {
                 self.target[(w(TARGET) + 1) as usize]
             }
             o if o >= APLIC_IDC && self.direct_capable => {
-                let i = ((o - APLIC_IDC) / IDC_BYTES) as usize;
-                match (o - APLIC_IDC) % IDC_BYTES {
-                    IDC_IDELIVERY => u32::from(self.idcs[i].delivery),
+                let i = ((o - APLIC_IDC) / APLIC_IDC_BYTES) as usize;
+                match (o - APLIC_IDC) % APLIC_IDC_BYTES {
+                    APLIC_IDC_IDELIVERY => u32::from(self.idcs[i].delivery),
                     IDC_IFORCE => u32::from(self.idcs[i].force),
                     IDC_ITHRESHOLD => self.idcs[i].threshold,
                     IDC_TOPI => self.topi(i),
@@ -687,63 +675,63 @@ impl AplicDomain {
     /// A 32-bit MMIO write.
     pub fn write32(&mut self, addr: u64, v: u32) -> Result<(), AiaError> {
         let off = self.decode(addr)?;
-        let w = |base: u64| (off - base) / 4;
+        let w = |base: u64| (off - base) / AIA_REG_BYTES;
         match off {
             DOMAINCFG => {
-                self.ie = v & DOMAINCFG_IE != 0;
+                self.ie = v & APLIC_DOMAINCFG_IE != 0;
                 if self.msi_capable && self.direct_capable {
-                    self.dm = v & DOMAINCFG_DM != 0;
+                    self.dm = v & APLIC_DOMAINCFG_DM != 0;
                     for s in 1..=self.sources as usize {
                         self.settle(s);
                     }
                 }
             }
-            o if (SOURCECFG..SOURCECFG + 4 * u64::from(self.sources)).contains(&o) => {
+            o if (SOURCECFG..SOURCECFG + AIA_REG_BYTES * u64::from(self.sources)).contains(&o) => {
                 let s = (w(SOURCECFG) + 1) as usize;
                 if !self.active_here[s] {
                     return Ok(());
                 }
-                self.sourcecfg[s] = if v & SOURCECFG_D != 0 && self.children > 0 {
-                    SOURCECFG_D | (v & SOURCECFG_CHILD)
+                self.sourcecfg[s] = if v & APLIC_SOURCECFG_D != 0 && self.children > 0 {
+                    APLIC_SOURCECFG_D | (v & SOURCECFG_CHILD)
                 } else {
                     SourceMode::of(v).bits()
                 };
                 self.settle(s);
             }
-            MMSIADDRCFG..=SMSIADDRCFGH => {
+            APLIC_MMSIADDRCFG..=APLIC_SMSIADDRCFGH => {
                 if !self.root || !self.msi_capable || self.msicfg.locked {
                     return Ok(());
                 }
                 let c = &mut self.msicfg;
                 match off {
-                    MMSIADDRCFG => c.m_ppn = (c.m_ppn & !u64::from(u32::MAX)) | u64::from(v),
-                    MMSIADDRCFGH => {
+                    APLIC_MMSIADDRCFG => c.m_ppn = (c.m_ppn & !u64::from(u32::MAX)) | u64::from(v),
+                    APLIC_MMSIADDRCFGH => {
                         c.m_ppn = (c.m_ppn & u64::from(u32::MAX))
-                            | (u64::from(v & MSIADDRCFGH_PPN) << 32);
+                            | (u64::from(v & MSIADDRCFGH_PPN) << MSIADDRCFGH_PPN_SHIFT);
                         c.lhxw = (v >> MSIADDRCFGH_LHXW_SHIFT) & MSIADDRCFGH_LHXW;
                         c.hhxw = (v >> MSIADDRCFGH_HHXW_SHIFT) & MSIADDRCFGH_HHXW;
                         c.lhxs_m = (v >> MSIADDRCFGH_LHXS_SHIFT) & MSIADDRCFGH_LHXS;
                         c.hhxs = (v >> MSIADDRCFGH_HHXS_SHIFT) & MSIADDRCFGH_HHXS;
                         c.locked = v & MSIADDRCFGH_L != 0;
                     }
-                    SMSIADDRCFG => c.s_ppn = (c.s_ppn & !u64::from(u32::MAX)) | u64::from(v),
+                    APLIC_SMSIADDRCFG => c.s_ppn = (c.s_ppn & !u64::from(u32::MAX)) | u64::from(v),
                     _ => {
                         c.s_ppn = (c.s_ppn & u64::from(u32::MAX))
-                            | (u64::from(v & MSIADDRCFGH_PPN) << 32);
+                            | (u64::from(v & MSIADDRCFGH_PPN) << MSIADDRCFGH_PPN_SHIFT);
                         c.lhxs_s = (v >> MSIADDRCFGH_LHXS_SHIFT) & MSIADDRCFGH_LHXS;
                     }
                 }
             }
-            o if (SETIP..SETIP + 4 * self.words()).contains(&o) => {
-                for b in 0..32 {
+            o if (SETIP..SETIP + AIA_REG_BYTES * self.words()).contains(&o) => {
+                for b in 0..APLIC_SOURCES_PER_WORD {
                     if v >> b & 1 != 0
-                        && let Some(s) = self.num(w(SETIP) as u32 * 32 + b)
+                        && let Some(s) = self.num(w(SETIP) as u32 * APLIC_SOURCES_PER_WORD + b)
                     {
                         self.set_pending(s);
                     }
                 }
             }
-            SETIPNUM | SETIPNUM_LE => {
+            APLIC_SETIPNUM | APLIC_SETIPNUM_LE => {
                 if let Some(s) = self.num(v) {
                     self.set_pending(s);
                 }
@@ -753,10 +741,10 @@ impl AplicDomain {
                     self.set_pending(s);
                 }
             }
-            o if (IN_CLRIP..IN_CLRIP + 4 * self.words()).contains(&o) => {
-                for b in 0..32 {
+            o if (IN_CLRIP..IN_CLRIP + AIA_REG_BYTES * self.words()).contains(&o) => {
+                for b in 0..APLIC_SOURCES_PER_WORD {
                     if v >> b & 1 != 0
-                        && let Some(s) = self.num(w(IN_CLRIP) as u32 * 32 + b)
+                        && let Some(s) = self.num(w(IN_CLRIP) as u32 * APLIC_SOURCES_PER_WORD + b)
                     {
                         self.clear_pending(s);
                     }
@@ -767,24 +755,24 @@ impl AplicDomain {
                     self.clear_pending(s);
                 }
             }
-            o if (SETIE..SETIE + 4 * self.words()).contains(&o) => {
-                for b in 0..32 {
+            o if (SETIE..SETIE + AIA_REG_BYTES * self.words()).contains(&o) => {
+                for b in 0..APLIC_SOURCES_PER_WORD {
                     if v >> b & 1 != 0
-                        && let Some(s) = self.num(w(SETIE) as u32 * 32 + b)
+                        && let Some(s) = self.num(w(SETIE) as u32 * APLIC_SOURCES_PER_WORD + b)
                     {
                         self.set_enable(s, true);
                     }
                 }
             }
-            SETIENUM => {
+            APLIC_SETIENUM => {
                 if let Some(s) = self.num(v) {
                     self.set_enable(s, true);
                 }
             }
-            o if (CLRIE..CLRIE + 4 * self.words()).contains(&o) => {
-                for b in 0..32 {
+            o if (CLRIE..CLRIE + AIA_REG_BYTES * self.words()).contains(&o) => {
+                for b in 0..APLIC_SOURCES_PER_WORD {
                     if v >> b & 1 != 0
-                        && let Some(s) = self.num(w(CLRIE) as u32 * 32 + b)
+                        && let Some(s) = self.num(w(CLRIE) as u32 * APLIC_SOURCES_PER_WORD + b)
                     {
                         self.set_enable(s, false);
                     }
@@ -797,7 +785,7 @@ impl AplicDomain {
             }
             GENMSI => {
                 if self.dm {
-                    let hart = v >> TARGET_HART_SHIFT;
+                    let hart = v >> APLIC_TARGET_HART_SHIFT;
                     let addr = self.msicfg.address(self.supervisor, hart, 0);
                     self.outbox.push(Msi {
                         addr,
@@ -805,7 +793,7 @@ impl AplicDomain {
                     });
                 }
             }
-            o if (TARGET..TARGET + 4 * u64::from(self.sources)).contains(&o) => {
+            o if (TARGET..TARGET + AIA_REG_BYTES * u64::from(self.sources)).contains(&o) => {
                 let s = (w(TARGET) + 1) as usize;
                 if self.mode(s as u32) == SourceMode::Inactive {
                     return Ok(());
@@ -826,9 +814,9 @@ impl AplicDomain {
                 };
             }
             o if o >= APLIC_IDC && self.direct_capable => {
-                let i = ((o - APLIC_IDC) / IDC_BYTES) as usize;
-                match (o - APLIC_IDC) % IDC_BYTES {
-                    IDC_IDELIVERY => self.idcs[i].delivery = v & 1 != 0,
+                let i = ((o - APLIC_IDC) / APLIC_IDC_BYTES) as usize;
+                match (o - APLIC_IDC) % APLIC_IDC_BYTES {
+                    APLIC_IDC_IDELIVERY => self.idcs[i].delivery = v & 1 != 0,
                     IDC_IFORCE => self.idcs[i].force = v & 1 != 0,
                     IDC_ITHRESHOLD => self.idcs[i].threshold = v & ((1 << APLIC_IPRIOLEN) - 1),
                     IDC_TOPI | IDC_CLAIMI => {}

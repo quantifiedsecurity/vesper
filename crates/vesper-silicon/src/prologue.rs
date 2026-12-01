@@ -87,8 +87,8 @@ pub fn measure_riscv64(code: &[u8]) -> MeasuredPrologue {
         instructions: 0,
     };
     let insts = decode_riscv(code);
-    let mut regs: [Option<i64>; 32] = [None; 32];
-    regs[0] = Some(0);
+    let mut regs: [Option<i64>; RV_REGS] = [None; RV_REGS];
+    regs[ZERO as usize] = Some(0);
     let mut decrements = 0u32;
     for (k, inst) in insts.iter().enumerate() {
         let dec: Option<i64> = match *inst {
@@ -115,16 +115,16 @@ pub fn measure_riscv64(code: &[u8]) -> MeasuredPrologue {
             }
             | RvInst::AddReg {
                 rd: S0,
-                rs1: 0,
+                rs1: ZERO,
                 rs2: SP,
                 sub: false,
             } => None, // mv fp, sp
             RvInst::Store { base: SP, .. } => None,
-            RvInst::Lui { rd, value } if rd != SP && rd != 0 => {
+            RvInst::Lui { rd, value } if rd != SP && rd != ZERO => {
                 regs[rd as usize] = Some(value);
                 None
             }
-            RvInst::AddImm { rd, rs1, imm, word } if rd != SP && rd != 0 && rd != S0 => {
+            RvInst::AddImm { rd, rs1, imm, word } if rd != SP && rd != ZERO && rd != S0 => {
                 let Some(base) = regs[rs1 as usize] else {
                     break;
                 };
@@ -163,9 +163,76 @@ pub fn measure_riscv64(code: &[u8]) -> MeasuredPrologue {
     m
 }
 
+/// `x0`, hard-wired to zero.
+const ZERO: u8 = 0;
 const RA: u8 = 1;
 const SP: u8 = 2;
 const S0: u8 = 8;
+/// Integer registers `x0..=x31`.
+const RV_REGS: usize = 32;
+
+/// Instruction lengths in bytes: compressed and base encodings.
+const RVC_LEN: usize = 2;
+const RV32_LEN: usize = 4;
+/// The two low bits are the compressed quadrant; `0b11` marks a 32-bit or
+/// longer encoding, and `0b11111` in the five low bits one longer than 32
+/// bits.
+const RV_QUADRANT_MASK: u16 = 0b11;
+const RV_BASE_QUADRANT: u16 = 0b11;
+const RV_LONG_MASK: u16 = 0b1_1111;
+
+// Base-encoding fields (R, I, S and U formats).
+const RV_OPCODE_MASK: u32 = 0x7f;
+const RV_REG_MASK: u32 = 0x1f;
+const RV_FUNCT3_MASK: u32 = 0x7;
+const RV_RD_SHIFT: u32 = 7;
+const RV_FUNCT3_SHIFT: u32 = 12;
+const RV_RS1_SHIFT: u32 = 15;
+const RV_RS2_SHIFT: u32 = 20;
+const RV_FUNCT7_SHIFT: u32 = 25;
+/// The I-type immediate (bits 31:20); I- and S-type immediates are 12 bits.
+const RV_IMM_I_SHIFT: u32 = 20;
+const RV_IMM12_BITS: u32 = 12;
+/// The S-type immediate keeps imm\[4:0\] in the rd field.
+const RV_IMM_S_LOW_BITS: u32 = 5;
+/// The U-type immediate (`lui`): bits 31:12, also where `c.lui` puts its own.
+const RV_IMM_U_MASK: u32 = 0xffff_f000;
+const RV_IMM_U_SHIFT: u32 = 12;
+// Major opcodes, and the funct3/funct7 values the decoder matches.
+const RV_OP_IMM: u32 = 0x13;
+const RV_OP_IMM_32: u32 = 0x1b;
+const RV_STORE: u32 = 0x23;
+const RV_STORE_FP: u32 = 0x27;
+const RV_OP: u32 = 0x33;
+const RV_LUI: u32 = 0x37;
+/// `addi`, `addiw`, `add` and `sub`.
+const RV_FUNCT3_ADD: u32 = 0;
+/// `sw`/`fsw` and `sd`/`fsd`.
+const RV_FUNCT3_WORD: u32 = 2;
+const RV_FUNCT3_DOUBLE: u32 = 3;
+const RV_FUNCT7_ADD: u32 = 0;
+const RV_FUNCT7_SUB: u32 = 0x20;
+
+// Compressed encodings: the quadrant, and funct3 in bits 15:13.
+const RVC_FUNCT3_SHIFT: u32 = 13;
+const RVC_RS2_SHIFT: u32 = 2;
+const RVC_Q1: u32 = 1;
+const RVC_Q2: u32 = 2;
+// Quadrant 1.
+const RVC_ADDI: u32 = 0;
+const RVC_ADDIW: u32 = 1;
+const RVC_LI: u32 = 2;
+const RVC_LUI_ADDI16SP: u32 = 3;
+// Quadrant 2.
+const RVC_MV_ADD: u32 = 4;
+const RVC_FSDSP: u32 = 5;
+const RVC_SWSP: u32 = 6;
+const RVC_SDSP: u32 = 7;
+/// Bit 12 tells `c.add` from `c.mv`.
+const RVC_ADD_BIT: u32 = 12;
+/// Widths of the CI-format immediate and of `c.addi16sp`'s.
+const RVC_IMM6_BITS: u32 = 6;
+const RVC_ADDI16SP_IMM_BITS: u32 = 10;
 
 /// The riscv64 instruction forms the prologue decoder distinguishes. All
 /// compressed forms are expanded to their base equivalents.
@@ -194,7 +261,7 @@ pub enum RvInst {
 }
 
 fn sext(value: u32, bits: u32) -> i64 {
-    let shift = 32 - bits;
+    let shift = u32::BITS - bits;
     i64::from(((value << shift) as i32) >> shift)
 }
 
@@ -203,89 +270,96 @@ fn sext(value: u32, bits: u32) -> i64 {
 pub fn decode_riscv(code: &[u8]) -> Vec<RvInst> {
     let mut out = Vec::new();
     let mut i = 0usize;
-    while i + 2 <= code.len() {
+    while i + RVC_LEN <= code.len() {
         let half = u16::from_le_bytes([code[i], code[i + 1]]);
-        if half & 3 != 3 {
+        if half & RV_QUADRANT_MASK != RV_BASE_QUADRANT {
             out.push(decode_rvc(half));
-            i += 2;
+            i += RVC_LEN;
             continue;
         }
-        if half & 0x1f == 0x1f || i + 4 > code.len() {
+        if half & RV_LONG_MASK == RV_LONG_MASK || i + RV32_LEN > code.len() {
             // 48-bit and longer encodings are not used by Cranelift.
             break;
         }
         let w = u32::from_le_bytes([code[i], code[i + 1], code[i + 2], code[i + 3]]);
         out.push(decode_rv32(w));
-        i += 4;
+        i += RV32_LEN;
     }
     out
 }
 
 fn decode_rv32(w: u32) -> RvInst {
-    let opcode = w & 0x7f;
-    let rd = ((w >> 7) & 31) as u8;
-    let funct3 = (w >> 12) & 7;
-    let rs1 = ((w >> 15) & 31) as u8;
-    let rs2 = ((w >> 20) & 31) as u8;
-    let funct7 = w >> 25;
+    let opcode = w & RV_OPCODE_MASK;
+    let rd = ((w >> RV_RD_SHIFT) & RV_REG_MASK) as u8;
+    let funct3 = (w >> RV_FUNCT3_SHIFT) & RV_FUNCT3_MASK;
+    let rs1 = ((w >> RV_RS1_SHIFT) & RV_REG_MASK) as u8;
+    let rs2 = ((w >> RV_RS2_SHIFT) & RV_REG_MASK) as u8;
+    let funct7 = w >> RV_FUNCT7_SHIFT;
     match (opcode, funct3) {
-        (0x13, 0) | (0x1b, 0) => RvInst::AddImm {
+        (RV_OP_IMM, RV_FUNCT3_ADD) | (RV_OP_IMM_32, RV_FUNCT3_ADD) => RvInst::AddImm {
             rd,
             rs1,
-            imm: sext(w >> 20, 12),
-            word: opcode == 0x1b,
+            imm: sext(w >> RV_IMM_I_SHIFT, RV_IMM12_BITS),
+            word: opcode == RV_OP_IMM_32,
         },
-        (0x37, _) => RvInst::Lui {
+        (RV_LUI, _) => RvInst::Lui {
             rd,
-            value: i64::from((w & 0xffff_f000) as i32),
+            value: i64::from((w & RV_IMM_U_MASK) as i32),
         },
-        (0x33, 0) if funct7 == 0 || funct7 == 0x20 => RvInst::AddReg {
-            rd,
-            rs1,
-            rs2,
-            sub: funct7 == 0x20,
-        },
-        (0x23, 2) | (0x23, 3) | (0x27, 2) | (0x27, 3) => RvInst::Store {
+        (RV_OP, RV_FUNCT3_ADD) if funct7 == RV_FUNCT7_ADD || funct7 == RV_FUNCT7_SUB => {
+            RvInst::AddReg {
+                rd,
+                rs1,
+                rs2,
+                sub: funct7 == RV_FUNCT7_SUB,
+            }
+        }
+        (RV_STORE | RV_STORE_FP, RV_FUNCT3_WORD | RV_FUNCT3_DOUBLE) => RvInst::Store {
             base: rs1,
             src: rs2,
-            offset: sext(((w >> 25) << 5) | ((w >> 7) & 31), 12),
-            float: opcode == 0x27,
+            offset: sext(
+                ((w >> RV_FUNCT7_SHIFT) << RV_IMM_S_LOW_BITS) | ((w >> RV_RD_SHIFT) & RV_REG_MASK),
+                RV_IMM12_BITS,
+            ),
+            float: opcode == RV_STORE_FP,
         },
-        _ => RvInst::Other { len: 4 },
+        _ => RvInst::Other {
+            len: RV32_LEN as u8,
+        },
     }
 }
 
 fn decode_rvc(h: u16) -> RvInst {
     let h = u32::from(h);
-    let op = h & 3;
-    let funct3 = h >> 13;
-    let rd = ((h >> 7) & 31) as u8;
-    let rs2 = ((h >> 2) & 31) as u8;
+    let op = h & u32::from(RV_QUADRANT_MASK);
+    let funct3 = h >> RVC_FUNCT3_SHIFT;
+    let rd = ((h >> RV_RD_SHIFT) & RV_REG_MASK) as u8;
+    let rs2 = ((h >> RVC_RS2_SHIFT) & RV_REG_MASK) as u8;
     let imm6 = ((h >> 7) & 0x20) | ((h >> 2) & 0x1f);
     match (op, funct3) {
         // c.addi rd, nzimm  (rd == 0 is c.nop)
-        (1, 0) => RvInst::AddImm {
+        (RVC_Q1, RVC_ADDI) => RvInst::AddImm {
             rd,
             rs1: rd,
-            imm: sext(imm6, 6),
+            imm: sext(imm6, RVC_IMM6_BITS),
             word: false,
         },
         // c.addiw rd, imm
-        (1, 1) if rd != 0 => RvInst::AddImm {
+        (RVC_Q1, RVC_ADDIW) if rd != ZERO => RvInst::AddImm {
             rd,
             rs1: rd,
-            imm: sext(imm6, 6),
+            imm: sext(imm6, RVC_IMM6_BITS),
             word: true,
         },
         // c.li rd, imm
-        (1, 2) => RvInst::AddImm {
+        (RVC_Q1, RVC_LI) => RvInst::AddImm {
             rd,
-            rs1: 0,
-            imm: sext(imm6, 6),
+            rs1: ZERO,
+            imm: sext(imm6, RVC_IMM6_BITS),
             word: false,
         },
         // c.addi16sp
-        (1, 3) if rd == SP => {
+        (RVC_Q1, RVC_LUI_ADDI16SP) if rd == SP => {
             let nz = ((h >> 3) & 0x200)
                 | ((h >> 2) & 0x10)
                 | ((h << 1) & 0x40)
@@ -294,25 +368,29 @@ fn decode_rvc(h: u16) -> RvInst {
             RvInst::AddImm {
                 rd: SP,
                 rs1: SP,
-                imm: sext(nz, 10),
+                imm: sext(nz, RVC_ADDI16SP_IMM_BITS),
                 word: false,
             }
         }
         // c.lui rd, nzimm
-        (1, 3) if rd != 0 => RvInst::Lui {
+        (RVC_Q1, RVC_LUI_ADDI16SP) if rd != ZERO => RvInst::Lui {
             rd,
-            value: sext(imm6, 6) << 12,
+            value: sext(imm6, RVC_IMM6_BITS) << RV_IMM_U_SHIFT,
         },
         // c.mv / c.add (c.jr / c.jalr / c.ebreak when rs2 == 0)
-        (2, 4) if rs2 != 0 && rd != 0 => RvInst::AddReg {
+        (RVC_Q2, RVC_MV_ADD) if rs2 != ZERO && rd != ZERO => RvInst::AddReg {
             rd,
-            rs1: if (h >> 12) & 1 == 1 { rd } else { 0 },
+            rs1: if (h >> RVC_ADD_BIT) & 1 == 1 {
+                rd
+            } else {
+                ZERO
+            },
             rs2,
             sub: false,
         },
         // c.fsdsp / c.swsp / c.sdsp
-        (2, 5) | (2, 6) | (2, 7) => {
-            let offset = if funct3 == 6 {
+        (RVC_Q2, RVC_FSDSP | RVC_SWSP | RVC_SDSP) => {
+            let offset = if funct3 == RVC_SWSP {
                 ((h >> 7) & 0x3c) | ((h >> 1) & 0xc0)
             } else {
                 ((h >> 7) & 0x38) | ((h >> 1) & 0x1c0)
@@ -321,10 +399,10 @@ fn decode_rvc(h: u16) -> RvInst {
                 base: SP,
                 src: rs2,
                 offset: i64::from(offset),
-                float: funct3 == 5,
+                float: funct3 == RVC_FSDSP,
             }
         }
-        _ => RvInst::Other { len: 2 },
+        _ => RvInst::Other { len: RVC_LEN as u8 },
     }
 }
 

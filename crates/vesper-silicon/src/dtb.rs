@@ -63,8 +63,11 @@
 use std::collections::BTreeMap;
 
 use crate::Arch;
+use crate::aia::{APLIC_MAX_SOURCES, IMSIC_IDS_PER_WORD, IMSIC_MAX_IDS, IMSIC_MIN_IDS, IMSIC_PAGE};
+use crate::ccache::{CCACHE_FLUSH64, CCACHE_REG64_BYTES};
 pub use crate::dma::DmaCoherence;
 use crate::frames::{FrameAllocator, FrameError, PAGE_BYTES};
+use crate::intc::{MEIP, SEIP};
 use crate::irq::{Cpu, IsrCtx};
 use crate::ledger::Ledger;
 
@@ -90,6 +93,53 @@ const HEADER_BYTES: usize = 40;
 #[cfg(not(vesper_port))]
 /// A version-16 header lacks the trailing `size_dt_struct` field.
 const HEADER_V16_BYTES: usize = 36;
+/// The oldest format version accepted (earlier ones encode node names
+/// differently).
+#[cfg(not(vesper_port))]
+const FDT_FIRST_VERSION: u32 = 16;
+/// The newest format version known; it adds `size_dt_struct`, and a blob
+/// must be readable by it (`last_comp_version` at most this).
+#[cfg(not(vesper_port))]
+const FDT_LATEST_VERSION: u32 = 17;
+/// The memory reservation block is aligned to its 64-bit entries.
+#[cfg(not(vesper_port))]
+const RSV_ALIGN: usize = 8;
+/// A reservation entry: a 64-bit address, then a 64-bit size.
+#[cfg(not(vesper_port))]
+const RSV_SIZE_AT: usize = 8;
+#[cfg(not(vesper_port))]
+const RSV_ENTRY_BYTES: usize = 16;
+/// An `FDT_PROP` header: value length, then the name's string offset.
+#[cfg(not(vesper_port))]
+const PROP_NAMEOFF_AT: usize = CELL_BYTES;
+#[cfg(not(vesper_port))]
+const PROP_HEADER_BYTES: usize = 8;
+
+/// The header's 32-bit fields, by word index (devicetree specification
+/// §5.2).
+#[cfg(not(vesper_port))]
+#[derive(Clone, Copy)]
+enum HeaderWord {
+    Magic = 0,
+    TotalSize = 1,
+    OffDtStruct = 2,
+    OffDtStrings = 3,
+    OffMemRsvmap = 4,
+    Version = 5,
+    LastCompVersion = 6,
+    BootCpuidPhys = 7,
+    SizeDtStrings = 8,
+    /// Version 17 and later only.
+    SizeDtStruct = 9,
+}
+
+/// Bytes of one devicetree cell; structure-block tokens are cell-aligned.
+const CELL_BYTES: usize = 4;
+/// `#address-cells` and `#size-cells` when a node does not state them.
+const DEFAULT_ADDRESS_CELLS: u32 = 2;
+const DEFAULT_SIZE_CELLS: u32 = 1;
+/// Most `#interrupt-cells` accepted.
+const MAX_INTERRUPT_CELLS: u32 = 4;
 
 /// Parser budgets. Real trees are far below these.
 pub const MAX_DEPTH: usize = 64;
@@ -104,10 +154,67 @@ pub const MAX_CELLS: u32 = 4;
 pub const MAX_NEXUS_HOPS: usize = 16;
 /// PCI `phys.hi` address-space bits (`ss`), compared when matching `ranges`.
 const PCI_SPACE_MASK: u32 = 0x0300_0000;
+const PCI_SPACE_SHIFT: u32 = 24;
+/// PCI `phys.hi` prefetchable bit (`p`).
+const PCI_PREFETCHABLE: u32 = 0x4000_0000;
+/// PCI `phys.hi` bus, device and function fields (`bbbbbbbb dddddfff`).
+const PCI_PHYS_HI_BUS_SHIFT: u32 = 16;
+const PCI_PHYS_HI_DEVICE_SHIFT: u32 = 11;
+const PCI_PHYS_HI_FUNCTION_SHIFT: u32 = 8;
+/// Address cells of a PCI bus (`phys.hi`, `phys.mid`, `phys.lo`).
+const PCI_ADDRESS_CELLS: u32 = 3;
+/// Devices per PCI bus, functions per device and INTx pins (INTA..INTD).
+const PCI_DEVICES: u8 = 32;
+const PCI_FUNCTIONS: u8 = 8;
+const PCI_INTX_PINS: u8 = 4;
+/// Requester ID fields: `bus << 8 | device << 3 | function`.
+const PCI_RID_BUS_SHIFT: u32 = 8;
+const PCI_RID_DEVICE_SHIFT: u32 = 3;
+/// Largest requester ID (16 bits).
+const PCI_MAX_RID: u32 = 0xffff;
+/// Cells of one `msi-map` entry: rid-base, msi-controller, msi-base, length.
+const MSI_MAP_ENTRY_CELLS: usize = 4;
+/// Cells of one `riscv,delegation` entry: child phandle, first, last.
+const APLIC_DELEGATION_CELLS: usize = 3;
+/// Largest `riscv,ndev` of a PLIC.
+const PLIC_MAX_SOURCES: u32 = 1023;
+/// RISC-V hart-local interrupt causes (`mip` is 64 bits wide).
+const RISCV_CAUSES: u32 = 64;
+/// Interrupt trigger flags of a specifier (Linux `IRQ_TYPE_*`).
+const IRQ_TYPE_SENSE_MASK: u32 = 0xf;
+const IRQ_TYPE_NONE: u32 = 0;
+const IRQ_TYPE_EDGE_RISING: u32 = 1;
+const IRQ_TYPE_EDGE_FALLING: u32 = 2;
+const IRQ_TYPE_LEVEL_HIGH: u32 = 4;
+const IRQ_TYPE_LEVEL_LOW: u32 = 8;
+/// The flags cell of a two-cell (PLIC, APLIC) specifier.
+const SPECIFIER_FLAGS_CELL: usize = 1;
+/// The GIC specifier: type (SPI or PPI), number, flags.
+const GIC_SPECIFIER_CELLS: usize = 3;
+const GIC_FLAGS_CELL: usize = 2;
+const GIC_SPI: u32 = 0;
+const GIC_PPI: u32 = 1;
+/// SPIs are interrupt IDs 32..=1019, PPIs 16..=31.
+const GIC_SPI_BASE: u32 = 32;
+const GIC_SPI_COUNT: u32 = 988;
+const GIC_PPI_BASE: u32 = 16;
+const GIC_PPI_COUNT: u32 = 16;
+/// An ACLINT MTIMER's `reg` regions: MTIME, then the MTIMECMP array.
+pub(crate) const ACLINT_MTIMER_MTIME_REG: usize = 0;
+pub(crate) const ACLINT_MTIMER_MTIMECMP_REG: usize = 1;
+/// IMSIC binding limits on `riscv,guest-index-bits`,
+/// `riscv,hart-index-bits` and `riscv,group-index-bits`.
+const IMSIC_MAX_GUEST_INDEX_BITS: u32 = 7;
+const IMSIC_MAX_HART_INDEX_BITS: u32 = 15;
+const IMSIC_MAX_GROUP_INDEX_BITS: u32 = 7;
+/// `riscv,group-index-shift` range; the minimum is also the default.
+pub(crate) const IMSIC_MIN_GROUP_INDEX_SHIFT: u32 = 24;
+const IMSIC_MAX_GROUP_INDEX_SHIFT: u32 = 55;
 
 /// Big-endian cells as one number (at most [`MAX_CELLS`] cells, so it fits).
 fn join_cells(c: &[u32]) -> u128 {
-    c.iter().fold(0u128, |v, &x| (v << 32) | u128::from(x))
+    c.iter()
+        .fold(0u128, |v, &x| (v << u32::BITS) | u128::from(x))
 }
 
 /// A physical address range.
@@ -321,7 +428,11 @@ impl std::error::Error for DtbError {}
 #[cfg(not(vesper_port))]
 fn be32(b: &[u8], at: usize, what: &'static str) -> Result<u32, DtbError> {
     let s = b
-        .get(at..at.checked_add(4).ok_or(DtbError::Truncated { what })?)
+        .get(
+            at..at
+                .checked_add(CELL_BYTES)
+                .ok_or(DtbError::Truncated { what })?,
+        )
         .ok_or(DtbError::Truncated { what })?;
     Ok(u32::from_be_bytes([s[0], s[1], s[2], s[3]]))
 }
@@ -331,10 +442,11 @@ fn be64(b: &[u8], at: usize, what: &'static str) -> Result<u64, DtbError> {
     let hi = be32(b, at, what)?;
     let lo = be32(
         b,
-        at.checked_add(4).ok_or(DtbError::Truncated { what })?,
+        at.checked_add(CELL_BYTES)
+            .ok_or(DtbError::Truncated { what })?,
         what,
     )?;
-    Ok((u64::from(hi) << 32) | u64::from(lo))
+    Ok((u64::from(hi) << u32::BITS) | u64::from(lo))
 }
 
 #[cfg(not(vesper_port))]
@@ -353,7 +465,7 @@ fn cstr(b: &[u8], at: usize, base: usize) -> Result<&str, DtbError> {
 
 #[cfg(not(vesper_port))]
 fn align4(n: usize) -> Option<usize> {
-    n.checked_add(3).map(|v| v & !3)
+    n.checked_add(CELL_BYTES - 1).map(|v| v & !(CELL_BYTES - 1))
 }
 
 /// A parsed devicetree.
@@ -393,26 +505,29 @@ impl DeviceTree {
         if blob.len() < HEADER_V16_BYTES {
             return Err(DtbError::Truncated { what: "header" });
         }
-        let h = |i: usize| be32(blob, i * 4, "header");
-        let magic = h(0)?;
+        let h = |w: HeaderWord| be32(blob, w as usize * CELL_BYTES, "header");
+        let magic = h(HeaderWord::Magic)?;
         if magic != FDT_MAGIC {
             return Err(DtbError::BadMagic(magic));
         }
-        let total = h(1)? as usize;
-        let off_struct = h(2)? as usize;
-        let off_strings = h(3)? as usize;
-        let off_rsv = h(4)? as usize;
-        let version = h(5)?;
-        let last_compatible = h(6)?;
-        let boot_cpuid = h(7)?;
-        let size_strings = h(8)? as usize;
-        if version < 16 || last_compatible > 17 || last_compatible > version {
+        let total = h(HeaderWord::TotalSize)? as usize;
+        let off_struct = h(HeaderWord::OffDtStruct)? as usize;
+        let off_strings = h(HeaderWord::OffDtStrings)? as usize;
+        let off_rsv = h(HeaderWord::OffMemRsvmap)? as usize;
+        let version = h(HeaderWord::Version)?;
+        let last_compatible = h(HeaderWord::LastCompVersion)?;
+        let boot_cpuid = h(HeaderWord::BootCpuidPhys)?;
+        let size_strings = h(HeaderWord::SizeDtStrings)? as usize;
+        if version < FDT_FIRST_VERSION
+            || last_compatible > FDT_LATEST_VERSION
+            || last_compatible > version
+        {
             return Err(DtbError::UnsupportedVersion {
                 version,
                 last_compatible,
             });
         }
-        let header = if version >= 17 {
+        let header = if version >= FDT_LATEST_VERSION {
             HEADER_BYTES
         } else {
             HEADER_V16_BYTES
@@ -420,8 +535,8 @@ impl DeviceTree {
         if total < header || total > blob.len() {
             return Err(DtbError::Truncated { what: "totalsize" });
         }
-        let size_struct = if version >= 17 {
-            h(9)? as usize
+        let size_struct = if version >= FDT_LATEST_VERSION {
+            h(HeaderWord::SizeDtStruct)? as usize
         } else {
             total
                 .checked_sub(off_struct)
@@ -437,12 +552,12 @@ impl DeviceTree {
             }
             Ok(&blob[off..end])
         };
-        if !off_struct.is_multiple_of(4) {
+        if !off_struct.is_multiple_of(CELL_BYTES) {
             return Err(DtbError::Misaligned {
                 what: "structure block",
             });
         }
-        if !off_rsv.is_multiple_of(8) {
+        if !off_rsv.is_multiple_of(RSV_ALIGN) {
             return Err(DtbError::Misaligned {
                 what: "memory reservation block",
             });
@@ -461,8 +576,8 @@ impl DeviceTree {
         let mut at = off_rsv;
         loop {
             let base = be64(blob, at, "memory reservation")?;
-            let size = be64(blob, at + 8, "memory reservation")?;
-            at += 16;
+            let size = be64(blob, at + RSV_SIZE_AT, "memory reservation")?;
+            at += RSV_ENTRY_BYTES;
             if base == 0 && size == 0 {
                 break;
             }
@@ -479,7 +594,7 @@ impl DeviceTree {
         loop {
             let token = be32(structs, i, "structure token")?;
             let tok_at = i;
-            i += 4;
+            i += CELL_BYTES;
             match token {
                 FDT_NOP => {}
                 FDT_BEGIN_NODE => {
@@ -521,8 +636,8 @@ impl DeviceTree {
                 }
                 FDT_PROP => {
                     let len = be32(structs, i, "property header")? as usize;
-                    let nameoff = be32(structs, i + 4, "property header")? as usize;
-                    i += 8;
+                    let nameoff = be32(structs, i + PROP_NAMEOFF_AT, "property header")? as usize;
+                    i += PROP_HEADER_BYTES;
                     let end = i.checked_add(len).filter(|&e| e <= structs.len()).ok_or(
                         DtbError::Truncated {
                             what: "property value",
@@ -655,7 +770,7 @@ impl DeviceTree {
         let Some(v) = self.prop(id, name) else {
             return Ok(None);
         };
-        let (cells, rest) = v.as_chunks::<4>();
+        let (cells, rest) = v.as_chunks::<CELL_BYTES>();
         if !rest.is_empty() {
             return Err(self.bad(id, name, format!("{} bytes is not whole cells", v.len())));
         }
@@ -721,8 +836,12 @@ impl DeviceTree {
     /// cells); `#address-cells = 0` is allowed here and rejected where an
     /// address is needed.
     pub fn bus_cells(&self, bus: usize) -> Result<(u32, u32), DtbError> {
-        let a = self.prop_u32(bus, "#address-cells")?.unwrap_or(2);
-        let s = self.prop_u32(bus, "#size-cells")?.unwrap_or(1);
+        let a = self
+            .prop_u32(bus, "#address-cells")?
+            .unwrap_or(DEFAULT_ADDRESS_CELLS);
+        let s = self
+            .prop_u32(bus, "#size-cells")?
+            .unwrap_or(DEFAULT_SIZE_CELLS);
         for c in [a, s] {
             if c > MAX_CELLS {
                 return Err(DtbError::UnsupportedCells {
@@ -738,7 +857,7 @@ impl DeviceTree {
     /// parent's, defaulting to 2 and 1).
     pub fn reg_cells(&self, id: usize) -> Result<(u32, u32), DtbError> {
         let Some(p) = self.nodes[id].parent else {
-            return Ok((2, 1));
+            return Ok((DEFAULT_ADDRESS_CELLS, DEFAULT_SIZE_CELLS));
         };
         let (a, s) = self.bus_cells(p)?;
         if a == 0 {
@@ -823,7 +942,7 @@ impl DeviceTree {
         Ok(matches!(
             self.prop_str(bus, "device_type")?.as_deref(),
             Some("pci") | Some("pciex")
-        ) && self.bus_cells(bus)?.0 == 3)
+        ) && self.bus_cells(bus)?.0 == PCI_ADDRESS_CELLS)
     }
 
     /// Splits a bus address into (PCI `phys.hi`, numeric address).
@@ -875,7 +994,7 @@ impl DeviceTree {
             };
             if ranges.is_empty() {
                 // Identity: the parent sees the same number.
-                if pna == 0 || (pna < 4 && value >> (32 * pna) != 0) {
+                if pna == 0 || (pna < MAX_CELLS && value >> (u32::BITS * pna) != 0) {
                     return Err(overflow());
                 }
                 hi = if self.is_pci_bus(parent)? { hi } else { None };
@@ -1017,7 +1136,7 @@ impl DeviceTree {
             .map(|(d, a, s)| {
                 // Both ends of the window must lie in the 64-bit address
                 // space, so translation inside it cannot overflow.
-                let top = |x: u128| x.checked_add(s).is_none_or(|e| e > 1u128 << 64);
+                let top = |x: u128| x.checked_add(s).is_none_or(|e| e > 1u128 << u64::BITS);
                 if top(d) || top(a) {
                     return Err(overflow());
                 }
@@ -1046,12 +1165,15 @@ impl DeviceTree {
         let cells = self
             .prop_cells(host, "ranges")?
             .ok_or_else(|| self.bad(host, "ranges", "missing"))?;
-        let per = (3 + pna + ns) as usize;
+        let per = (PCI_ADDRESS_CELLS + pna + ns) as usize;
         if pna == 0 || ns == 0 || cells.is_empty() || !cells.len().is_multiple_of(per) {
             return Err(self.bad(
                 host,
                 "ranges",
-                format!("{} cells is not a multiple of 3+{pna}+{ns}", cells.len()),
+                format!(
+                    "{} cells is not a multiple of {PCI_ADDRESS_CELLS}+{pna}+{ns}",
+                    cells.len()
+                ),
             ));
         }
         let overflow = || DtbError::AddressOverflow {
@@ -1062,8 +1184,9 @@ impl DeviceTree {
             .map(|e| {
                 let hi = e[0];
                 let pna = pna as usize;
-                let size = join_cells(&e[3 + pna..]);
-                let space = match (hi >> 24) & 3 {
+                let child = PCI_ADDRESS_CELLS as usize;
+                let size = join_cells(&e[child + pna..]);
+                let space = match (hi & PCI_SPACE_MASK) >> PCI_SPACE_SHIFT {
                     0 => PciSpace::Config,
                     1 => PciSpace::Io,
                     2 => PciSpace::Mem32,
@@ -1071,9 +1194,9 @@ impl DeviceTree {
                 };
                 Ok(PciWindow {
                     space,
-                    prefetchable: hi & 0x4000_0000 != 0,
-                    pci_addr: u64::try_from(join_cells(&e[1..3])).map_err(|_| overflow())?,
-                    cpu_addr: self.translate(parent, &e[3..3 + pna], size, host)?,
+                    prefetchable: hi & PCI_PREFETCHABLE != 0,
+                    pci_addr: u64::try_from(join_cells(&e[1..child])).map_err(|_| overflow())?,
+                    cpu_addr: self.translate(parent, &e[child..child + pna], size, host)?,
                     size: u64::try_from(size).map_err(|_| overflow())?,
                 })
             })
@@ -1118,7 +1241,7 @@ impl DeviceTree {
         let cells = self
             .prop_u32(ctl, "#interrupt-cells")?
             .ok_or_else(|| self.bad(ctl, "#interrupt-cells", "missing"))?;
-        if !(1..=4).contains(&cells) {
+        if !(1..=MAX_INTERRUPT_CELLS).contains(&cells) {
             return Err(self.bad(ctl, "#interrupt-cells", format!("{cells} cells")));
         }
         Ok(cells)
@@ -1141,7 +1264,7 @@ impl DeviceTree {
             }
             cur = self.nodes[n].parent;
         }
-        Ok(2)
+        Ok(DEFAULT_ADDRESS_CELLS)
     }
 
     /// The unit address `user` presents to an interrupt nexus: the first
@@ -1533,7 +1656,7 @@ pub struct ImsicInfo {
 impl ImsicInfo {
     /// Whether these are S-level (SEIP) files.
     pub fn supervisor(&self) -> bool {
-        self.targets.iter().any(|t| t.cause == Some(9))
+        self.targets.iter().any(|t| t.cause == Some(SEIP))
     }
 
     /// The file address of `hart`'s file, guest `guest` (0 = the hart's own).
@@ -1542,7 +1665,7 @@ impl ImsicInfo {
             return None;
         }
         let k = self.targets.iter().position(|t| t.hart == hart)?;
-        Some(self.files[k] + u64::from(guest) * 0x1000)
+        Some(self.files[k] + u64::from(guest) * IMSIC_PAGE)
     }
 }
 
@@ -1600,13 +1723,15 @@ pub struct MsiRoute {
 
 /// A PCI requester ID: `bus << 8 | device << 3 | function`.
 pub fn requester_id(bus: u8, device: u8, function: u8) -> Result<u32, DtbError> {
-    if device >= 32 || function >= 8 {
+    if device >= PCI_DEVICES || function >= PCI_FUNCTIONS {
         return Err(DtbError::BadInterruptSpecifier {
             node: String::new(),
             detail: format!("PCI {bus:02x}:{device:02x}.{function} does not exist"),
         });
     }
-    Ok((u32::from(bus) << 8) | (u32::from(device) << 3) | u32::from(function))
+    Ok((u32::from(bus) << PCI_RID_BUS_SHIFT)
+        | (u32::from(device) << PCI_RID_DEVICE_SHIFT)
+        | u32::from(function))
 }
 
 /// What the Silicon models take from a devicetree.
@@ -1806,7 +1931,7 @@ impl Platform {
                 let ndev = tree
                     .prop_u32(id, "riscv,ndev")?
                     .ok_or_else(|| tree.bad(id, "riscv,ndev", "missing on a PLIC"))?;
-                if ndev == 0 || ndev > 1023 {
+                if ndev == 0 || ndev > PLIC_MAX_SOURCES {
                     return Err(tree.bad(id, "riscv,ndev", format!("{ndev} sources")));
                 }
                 ControllerKind::Plic { ndev }
@@ -1814,7 +1939,7 @@ impl Platform {
                 let sources = tree
                     .prop_u32(id, "riscv,num-sources")?
                     .ok_or_else(|| tree.bad(id, "riscv,num-sources", "missing on an APLIC"))?;
-                if sources == 0 || sources > 1023 {
+                if sources == 0 || sources > APLIC_MAX_SOURCES {
                     return Err(tree.bad(id, "riscv,num-sources", format!("{sources} sources")));
                 }
                 ControllerKind::Aplic { sources }
@@ -1822,7 +1947,9 @@ impl Platform {
                 let ids = tree
                     .prop_u32(id, "riscv,num-ids")?
                     .ok_or_else(|| tree.bad(id, "riscv,num-ids", "missing on an IMSIC"))?;
-                if !(63..=2047).contains(&ids) || !(ids + 1).is_multiple_of(64) {
+                if !(IMSIC_MIN_IDS..=IMSIC_MAX_IDS).contains(&ids)
+                    || !(ids + 1).is_multiple_of(IMSIC_IDS_PER_WORD)
+                {
                     return Err(tree.bad(id, "riscv,num-ids", format!("{ids} identities")));
                 }
                 ControllerKind::Imsic { ids }
@@ -1911,7 +2038,8 @@ impl Platform {
             .find(host)
             .ok_or_else(|| DtbError::NoSuchNode(host.to_string()))?;
         let path = self.tree.path(h);
-        if device >= 32 || function >= 8 || !(1..=4).contains(&pin) {
+        if device >= PCI_DEVICES || function >= PCI_FUNCTIONS || !(1..=PCI_INTX_PINS).contains(&pin)
+        {
             return Err(DtbError::BadInterruptSpecifier {
                 node: path,
                 detail: format!("PCI {bus:02x}:{device:02x}.{function} INT{pin} does not exist"),
@@ -1920,8 +2048,11 @@ impl Platform {
         if !self.tree.is_pci_bus(h)? {
             return Err(self.tree.bad(h, "device_type", "not a PCI bus"));
         }
-        let mut unit =
-            vec![(u32::from(bus) << 16) | (u32::from(device) << 11) | (u32::from(function) << 8)];
+        let mut unit = vec![
+            (u32::from(bus) << PCI_PHYS_HI_BUS_SHIFT)
+                | (u32::from(device) << PCI_PHYS_HI_DEVICE_SHIFT)
+                | (u32::from(function) << PCI_PHYS_HI_FUNCTION_SHIFT),
+        ];
         unit.resize(self.tree.nexus_address_cells(h)? as usize, 0);
         let (ctl, spec) = self.tree.map_interrupt(h, h, unit, vec![u32::from(pin)])?;
         let c = self
@@ -2116,17 +2247,17 @@ impl Platform {
             node: line.device.clone(),
             detail,
         };
-        let flags = |f: u32| match f & 0xf {
-            0 => Ok(Trigger::Unspecified),
-            1 => Ok(Trigger::EdgeRising),
-            2 => Ok(Trigger::EdgeFalling),
-            4 => Ok(Trigger::LevelHigh),
-            8 => Ok(Trigger::LevelLow),
+        let flags = |f: u32| match f & IRQ_TYPE_SENSE_MASK {
+            IRQ_TYPE_NONE => Ok(Trigger::Unspecified),
+            IRQ_TYPE_EDGE_RISING => Ok(Trigger::EdgeRising),
+            IRQ_TYPE_EDGE_FALLING => Ok(Trigger::EdgeFalling),
+            IRQ_TYPE_LEVEL_HIGH => Ok(Trigger::LevelHigh),
+            IRQ_TYPE_LEVEL_LOW => Ok(Trigger::LevelLow),
             f => Err(bad(format!("trigger flags {f:#x}"))),
         };
         match c.kind {
             ControllerKind::RiscvHartIntc { .. } => Ok(Trigger::LevelHigh),
-            ControllerKind::Plic { .. } => match line.specifier.get(1) {
+            ControllerKind::Plic { .. } => match line.specifier.get(SPECIFIER_FLAGS_CELL) {
                 None => Ok(Trigger::LevelHigh),
                 Some(&f) => match flags(f)? {
                     t @ (Trigger::EdgeRising | Trigger::LevelHigh) => Ok(t),
@@ -2136,13 +2267,13 @@ impl Platform {
             ControllerKind::Aplic { .. } => flags(
                 *line
                     .specifier
-                    .get(1)
+                    .get(SPECIFIER_FLAGS_CELL)
                     .ok_or_else(|| bad("no flags cell".into()))?,
             ),
             ControllerKind::Gic { .. } => flags(
                 *line
                     .specifier
-                    .get(2)
+                    .get(GIC_FLAGS_CELL)
                     .ok_or_else(|| bad("no flags cell".into()))?,
             ),
             ControllerKind::Imsic { .. } => Err(bad("IMSICs have no wired lines".into())),
@@ -2182,16 +2313,19 @@ impl Platform {
         let Some(cells) = self.tree.prop_cells(n, "msi-map")? else {
             return Ok(None);
         };
-        if cells.is_empty() || !cells.len().is_multiple_of(4) {
+        if cells.is_empty() || !cells.len().is_multiple_of(MSI_MAP_ENTRY_CELLS) {
             return Err(self.tree.bad(
                 n,
                 "msi-map",
-                format!("{} cells is not a multiple of 4", cells.len()),
+                format!(
+                    "{} cells is not a multiple of {MSI_MAP_ENTRY_CELLS}",
+                    cells.len()
+                ),
             ));
         }
         let mask = self.tree.prop_u32(n, "msi-map-mask")?.unwrap_or(u32::MAX);
         let mut out = Vec::new();
-        for &[rid_base, ph, msi_base, length] in cells.as_chunks::<4>().0 {
+        for &[rid_base, ph, msi_base, length] in cells.as_chunks::<MSI_MAP_ENTRY_CELLS>().0 {
             if rid_base & !mask != 0 {
                 return Err(self.tree.bad(
                     n,
@@ -2240,7 +2374,7 @@ impl Platform {
         if !self.tree.is_pci_bus(h)? {
             return Err(self.tree.bad(h, "device_type", "not a PCI bus"));
         }
-        if rid > 0xffff {
+        if rid > PCI_MAX_RID {
             return Err(DtbError::BadInterruptSpecifier {
                 node: self.tree.path(h),
                 detail: format!("requester ID {rid:#x} is wider than 16 bits"),
@@ -2427,8 +2561,8 @@ fn resolve(
             if cause == HIDDEN_CAUSE {
                 return Ok(None);
             }
-            if cause >= 64 {
-                return Err(out_of_range(cause, 63));
+            if cause >= RISCV_CAUSES {
+                return Err(out_of_range(cause, RISCV_CAUSES - 1));
             }
             Ok(Some(cause))
         }
@@ -2450,17 +2584,17 @@ fn resolve(
             "an IMSIC receives MSIs, not wired interrupts".to_string()
         )),
         ControllerKind::Gic { .. } => {
-            if spec.len() < 3 {
+            if spec.len() < GIC_SPECIFIER_CELLS {
                 return Err(bad(format!(
-                    "GIC specifier has {} cells, expected 3",
+                    "GIC specifier has {} cells, expected {GIC_SPECIFIER_CELLS}",
                     spec.len()
                 )));
             }
             match spec[0] {
-                0 if spec[1] < 988 => Ok(Some(32 + spec[1])),
-                0 => Err(out_of_range(spec[1], 987)),
-                1 if spec[1] < 16 => Ok(Some(16 + spec[1])),
-                1 => Err(out_of_range(spec[1], 15)),
+                GIC_SPI if spec[1] < GIC_SPI_COUNT => Ok(Some(GIC_SPI_BASE + spec[1])),
+                GIC_SPI => Err(out_of_range(spec[1], GIC_SPI_COUNT - 1)),
+                GIC_PPI if spec[1] < GIC_PPI_COUNT => Ok(Some(GIC_PPI_BASE + spec[1])),
+                GIC_PPI => Err(out_of_range(spec[1], GIC_PPI_COUNT - 1)),
                 t => Err(bad(format!("GIC interrupt type {t}"))),
             }
         }
@@ -2597,7 +2731,7 @@ fn hart_targets(
             };
             Ok(match spec[0] {
                 HIDDEN_CAUSE => HartTarget { hart, cause: None },
-                cause if cause < 64 => HartTarget {
+                cause if cause < RISCV_CAUSES => HartTarget {
                     hart,
                     cause: Some(cause),
                 },
@@ -2606,7 +2740,7 @@ fn hart_targets(
                         node: tree.path(id),
                         controller: tree.path(ctl),
                         irq: cause,
-                        limit: 63,
+                        limit: RISCV_CAUSES - 1,
                     });
                 }
             })
@@ -2658,7 +2792,7 @@ fn riscv_blocks(
         }
         let regs = tree.reg_translated(id)?;
         let want = if kind == ClintKind::AclintMtimer {
-            2
+            ACLINT_MTIMER_MTIMECMP_REG + 1
         } else {
             1
         };
@@ -2702,7 +2836,7 @@ fn aia_blocks(
             return Err(tree.bad(id, "interrupts-extended", "no hart files"));
         }
         let cause = targets[0].cause;
-        if targets.iter().any(|t| t.cause != cause) || !matches!(cause, Some(9) | Some(11)) {
+        if targets.iter().any(|t| t.cause != cause) || !matches!(cause, Some(SEIP) | Some(MEIP)) {
             return Err(tree.bad(
                 id,
                 "interrupts-extended",
@@ -2718,25 +2852,33 @@ fn aia_blocks(
         };
         let n = targets.len() as u32;
         // Linux: enough hart-index bits for every file by default.
-        let default_hart_bits = 32 - (n - 1).leading_zeros();
-        let guest_index_bits = get("riscv,guest-index-bits", 0, 7)?;
-        let hart_index_bits = get("riscv,hart-index-bits", default_hart_bits, 15)?;
-        let group_index_bits = get("riscv,group-index-bits", 0, 7)?;
-        let group_index_shift = get("riscv,group-index-shift", 24, 55)?;
-        if group_index_shift < 24 {
+        let default_hart_bits = u32::BITS - (n - 1).leading_zeros();
+        let guest_index_bits = get("riscv,guest-index-bits", 0, IMSIC_MAX_GUEST_INDEX_BITS)?;
+        let hart_index_bits = get(
+            "riscv,hart-index-bits",
+            default_hart_bits,
+            IMSIC_MAX_HART_INDEX_BITS,
+        )?;
+        let group_index_bits = get("riscv,group-index-bits", 0, IMSIC_MAX_GROUP_INDEX_BITS)?;
+        let group_index_shift = get(
+            "riscv,group-index-shift",
+            IMSIC_MIN_GROUP_INDEX_SHIFT,
+            IMSIC_MAX_GROUP_INDEX_SHIFT,
+        )?;
+        if group_index_shift < IMSIC_MIN_GROUP_INDEX_SHIFT {
             return Err(tree.bad(
                 id,
                 "riscv,group-index-shift",
-                format!("{group_index_shift} is below 24"),
+                format!("{group_index_shift} is below {IMSIC_MIN_GROUP_INDEX_SHIFT}"),
             ));
         }
-        let stride = 0x1000u64 << guest_index_bits;
+        let stride = IMSIC_PAGE << guest_index_bits;
         let mut files = Vec::new();
         for k in 0..u64::from(n) {
             let mut rel = k * stride;
             let mut at = None;
             for r in &regs {
-                if !r.base.is_multiple_of(0x1000) {
+                if !r.base.is_multiple_of(IMSIC_PAGE) {
                     return Err(tree.bad(id, "reg", format!("{:#x} is not page aligned", r.base)));
                 }
                 if rel < r.size {
@@ -2826,10 +2968,10 @@ fn aia_blocks(
             let Some(cells) = tree.prop_cells(id, name)? else {
                 continue;
             };
-            if !cells.len().is_multiple_of(3) {
+            if !cells.len().is_multiple_of(APLIC_DELEGATION_CELLS) {
                 return Err(tree.bad(id, name, "not 3-tuples"));
             }
-            for &[ph, first, last] in cells.as_chunks::<3>().0 {
+            for &[ph, first, last] in cells.as_chunks::<APLIC_DELEGATION_CELLS>().0 {
                 let child = phandle_path(name, ph)?;
                 if !children.contains(&child) {
                     return Err(tree.bad(id, name, format!("{child} is not a child")));
@@ -2921,10 +3063,10 @@ fn ccache_blocks(tree: &DeviceTree) -> Result<Vec<CcacheInfo>, DtbError> {
             return Err(tree.bad(id, "cache-block-size", format!("{line_bytes}")));
         }
         let dma_flush64 = if has("starfive,jh7100-ccache") {
-            if r.size < 0x208 {
+            if r.size < CCACHE_FLUSH64 + CCACHE_REG64_BYTES {
                 return Err(tree.bad(id, "reg", "window lacks FLUSH64"));
             }
-            Some(r.base + 0x200)
+            Some(r.base + CCACHE_FLUSH64)
         } else {
             None
         };

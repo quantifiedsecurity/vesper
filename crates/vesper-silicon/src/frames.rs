@@ -15,6 +15,8 @@ use crate::Arch;
 use crate::ledger::{Ledger, OwnerKind, Token};
 
 pub const PAGE_BYTES: u64 = 4096;
+/// log2 of [`PAGE_BYTES`]: a page number is an address shifted right by it.
+pub(crate) const PAGE_SHIFT: u32 = PAGE_BYTES.trailing_zeros();
 
 /// A physical 4 KiB frame. Linear: its exits are [`FrameAllocator::free`],
 /// [`PageTable::map`] (which stores it) and DMA submission.
@@ -244,11 +246,17 @@ pub enum TlbInst {
     },
 }
 
+/// `TLBI VAE1IS` operand fields: ASID in bits 63:48, VA\[55:12\] in bits
+/// 43:0.
+const TLBI_ASID_SHIFT: u32 = 48;
+const TLBI_VA_BITS: u32 = 44;
+
 /// Invalidation sequence one core executes for a 4 KiB leaf.
 pub fn tlb_invalidate_sequence(arch: Arch, vaddr: u64, asid: u16) -> Vec<TlbInst> {
     match arch {
         Arch::Aarch64 => {
-            let operand = (u64::from(asid) << 48) | ((vaddr >> 12) & ((1u64 << 44) - 1));
+            let operand = (u64::from(asid) << TLBI_ASID_SHIFT)
+                | ((vaddr >> PAGE_SHIFT) & ((1u64 << TLBI_VA_BITS) - 1));
             vec![
                 TlbInst::DsbIshst,
                 TlbInst::TlbiVae1is(operand),

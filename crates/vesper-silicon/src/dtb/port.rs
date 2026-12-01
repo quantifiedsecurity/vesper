@@ -34,6 +34,29 @@ const STRUCTURE: [&str; 6] = [
 ];
 const PHANDLE_PROPS: [&str; 2] = ["phandle", "linux,phandle"];
 
+// Words per record of the port's tapes, and the field positions within one.
+/// Reservation: base, size.
+const RSV_WORDS: usize = 2;
+/// Node: name offset, name length, parent + 1 (0 for the root).
+const NODE_WORDS: usize = 3;
+const NODE_NAME_AT: usize = 0;
+const NODE_NAME_LEN: usize = 1;
+const NODE_PARENT: usize = 2;
+/// Property: node, name offset, name length, value offset, value length.
+const PROP_WORDS: usize = 5;
+const PROP_NODE: usize = 0;
+const PROP_NAME_AT: usize = 1;
+const PROP_NAME_LEN: usize = 2;
+const PROP_VALUE_AT: usize = 3;
+const PROP_VALUE_LEN: usize = 4;
+/// Phandle: phandle, node.
+const PHANDLE_WORDS: usize = 2;
+/// `ph_fault` codes: none, a malformed phandle property, a duplicate.
+const PH_FAULT_NONE: u64 = 0;
+const PH_FAULT_BAD_PROPERTY: u64 = 1;
+/// Bytes per devicetree cell.
+const CELL_BYTES: u64 = 4;
+
 fn fault(f: binding::DtbFault) -> DtbError {
     use binding::DtbFault as F;
     match f {
@@ -85,7 +108,7 @@ pub(super) fn parse(blob: &[u8]) -> Result<DeviceTree, DtbError> {
     let reservations = v
         .rsv()
         .as_slice()
-        .as_chunks::<2>()
+        .as_chunks::<RSV_WORDS>()
         .0
         .iter()
         .map(|r| MemRange {
@@ -95,11 +118,11 @@ pub(super) fn parse(blob: &[u8]) -> Result<DeviceTree, DtbError> {
         .collect();
     let words = v.nodes();
     let words = words.as_slice();
-    let mut nodes: Vec<Node> = Vec::with_capacity(words.len() / 3);
-    for (id, n) in words.as_chunks::<3>().0.iter().enumerate() {
-        let parent = n[2].checked_sub(1).map(|p| p as usize);
+    let mut nodes: Vec<Node> = Vec::with_capacity(words.len() / NODE_WORDS);
+    for (id, n) in words.as_chunks::<NODE_WORDS>().0.iter().enumerate() {
+        let parent = n[NODE_PARENT].checked_sub(1).map(|p| p as usize);
         nodes.push(Node {
-            name: text(blob, n[0], n[1]),
+            name: text(blob, n[NODE_NAME_AT], n[NODE_NAME_LEN]),
             parent,
             children: Vec::new(),
             props: Vec::new(),
@@ -108,17 +131,18 @@ pub(super) fn parse(blob: &[u8]) -> Result<DeviceTree, DtbError> {
             nodes[p].children.push(id);
         }
     }
-    for p in v.props().as_slice().as_chunks::<5>().0 {
-        let value = &blob[p[3] as usize..(p[3] + p[4]) as usize];
-        nodes[p[0] as usize].props.push(Prop {
-            name: text(blob, p[1], p[2]),
+    for p in v.props().as_slice().as_chunks::<PROP_WORDS>().0 {
+        let value =
+            &blob[p[PROP_VALUE_AT] as usize..(p[PROP_VALUE_AT] + p[PROP_VALUE_LEN]) as usize];
+        nodes[p[PROP_NODE] as usize].props.push(Prop {
+            name: text(blob, p[PROP_NAME_AT], p[PROP_NAME_LEN]),
             value: value.to_vec(),
         });
     }
     let phandles: BTreeMap<u32, usize> = v
         .phandles()
         .as_slice()
-        .as_chunks::<2>()
+        .as_chunks::<PHANDLE_WORDS>()
         .0
         .iter()
         .map(|e| (e[0] as u32, e[1] as usize))
@@ -131,14 +155,14 @@ pub(super) fn parse(blob: &[u8]) -> Result<DeviceTree, DtbError> {
         phandles,
     };
     match v.ph_fault() {
-        0 => Ok(tree),
-        1 => {
+        PH_FAULT_NONE => Ok(tree),
+        PH_FAULT_BAD_PROPERTY => {
             let node = v.ph_a() as usize;
             let len = v.ph_c();
-            let detail = if len % 4 != 0 {
+            let detail = if len % CELL_BYTES != 0 {
                 format!("{len} bytes is not whole cells")
             } else {
-                format!("{} cells, expected 1", len / 4)
+                format!("{} cells, expected 1", len / CELL_BYTES)
             };
             Err(DtbError::BadProperty {
                 node: tree.path(node),

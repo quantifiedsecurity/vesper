@@ -91,30 +91,36 @@ pub struct SgDmaDescWire {
     pub next_idx: u16,
 }
 
+// Byte ranges of the `SgDmaDescWire` fields.
+const DESC_PHYS_ADDR: std::ops::Range<usize> = 0..8;
+const DESC_BYTE_LEN: std::ops::Range<usize> = 8..12;
+const DESC_FLAGS: std::ops::Range<usize> = 12..14;
+const DESC_NEXT_IDX: std::ops::Range<usize> = 14..16;
+
 impl SgDmaDescWire {
     pub const SIZE: usize = 16;
     pub const FLAG_DEVICE_WRITES: u16 = 1 << 1;
     pub const FLAG_NEXT: u16 = 1 << 0;
 
-    pub fn to_bytes(&self) -> [u8; 16] {
-        let mut b = [0u8; 16];
-        b[0..8].copy_from_slice(&self.phys_addr.to_le_bytes());
-        b[8..12].copy_from_slice(&self.byte_len.to_le_bytes());
-        b[12..14].copy_from_slice(&self.flags.to_le_bytes());
-        b[14..16].copy_from_slice(&self.next_idx.to_le_bytes());
+    pub fn to_bytes(&self) -> [u8; Self::SIZE] {
+        let mut b = [0u8; Self::SIZE];
+        b[DESC_PHYS_ADDR].copy_from_slice(&self.phys_addr.to_le_bytes());
+        b[DESC_BYTE_LEN].copy_from_slice(&self.byte_len.to_le_bytes());
+        b[DESC_FLAGS].copy_from_slice(&self.flags.to_le_bytes());
+        b[DESC_NEXT_IDX].copy_from_slice(&self.next_idx.to_le_bytes());
         b
     }
 
     /// Parses exactly 16 bytes; any other length is an error.
     pub fn from_bytes(b: &[u8]) -> Result<Self, DmaError> {
-        let b: &[u8; 16] = b
+        let b: &[u8; Self::SIZE] = b
             .try_into()
             .map_err(|_| DmaError::BadDescriptorLength(b.len()))?;
         Ok(Self {
-            phys_addr: u64::from_le_bytes(b[0..8].try_into().expect("8")),
-            byte_len: u32::from_le_bytes(b[8..12].try_into().expect("4")),
-            flags: u16::from_le_bytes(b[12..14].try_into().expect("2")),
-            next_idx: u16::from_le_bytes(b[14..16].try_into().expect("2")),
+            phys_addr: u64::from_le_bytes(b[DESC_PHYS_ADDR].try_into().expect("8")),
+            byte_len: u32::from_le_bytes(b[DESC_BYTE_LEN].try_into().expect("4")),
+            flags: u16::from_le_bytes(b[DESC_FLAGS].try_into().expect("2")),
+            next_idx: u16::from_le_bytes(b[DESC_NEXT_IDX].try_into().expect("2")),
         })
     }
 }
@@ -201,6 +207,12 @@ pub enum Cbie {
 
 /// `CBIE` field shift in `menvcfg` / `senvcfg`.
 pub const ENVCFG_CBIE_SHIFT: u32 = 4;
+/// The two-bit `CBIE` field, and its encodings.
+const ENVCFG_CBIE_MASK: u64 = 0b11;
+const CBIE_ILLEGAL: u64 = 0b00;
+const CBIE_FLUSH: u64 = 0b01;
+const CBIE_RESERVED: u64 = 0b10;
+const CBIE_INVALIDATE: u64 = 0b11;
 /// `CBCFE` (bit 6): enables `CBO.CLEAN` / `CBO.FLUSH` in less-privileged
 /// modes.
 pub const ENVCFG_CBCFE: u64 = 1 << 6;
@@ -208,10 +220,10 @@ pub const ENVCFG_CBCFE: u64 = 1 << 6;
 impl Cbie {
     /// The field of an `envcfg` value.
     pub fn of(envcfg: u64) -> Self {
-        match (envcfg >> ENVCFG_CBIE_SHIFT) & 3 {
-            0 => Cbie::Illegal,
-            1 => Cbie::Flush,
-            2 => Cbie::Reserved,
+        match (envcfg >> ENVCFG_CBIE_SHIFT) & ENVCFG_CBIE_MASK {
+            CBIE_ILLEGAL => Cbie::Illegal,
+            CBIE_FLUSH => Cbie::Flush,
+            CBIE_RESERVED => Cbie::Reserved,
             _ => Cbie::Invalidate,
         }
     }
@@ -219,10 +231,10 @@ impl Cbie {
     /// The field value placed in an `envcfg` word.
     pub fn bits(self) -> u64 {
         let v = match self {
-            Cbie::Illegal => 0,
-            Cbie::Flush => 1,
-            Cbie::Reserved => 2,
-            Cbie::Invalidate => 3,
+            Cbie::Illegal => CBIE_ILLEGAL,
+            Cbie::Flush => CBIE_FLUSH,
+            Cbie::Reserved => CBIE_RESERVED,
+            Cbie::Invalidate => CBIE_INVALIDATE,
         };
         v << ENVCFG_CBIE_SHIFT
     }
@@ -548,7 +560,7 @@ pub struct DmaEngine {
     line: u32,
     coherence: DmaCoherence,
     channels: Vec<Channel>,
-    ring: Vec<[u8; 16]>,
+    ring: Vec<[u8; SgDmaDescWire::SIZE]>,
     /// Slot owned by an in-flight (or completed, unpolled) transfer.
     slot_busy: Vec<bool>,
     next_slot: u16,
@@ -601,7 +613,7 @@ impl DmaEngine {
             line,
             coherence,
             channels: vec![Channel::Idle; channels as usize],
-            ring: vec![[0; 16]; slots],
+            ring: vec![[0; SgDmaDescWire::SIZE]; slots],
             slot_busy: vec![false; slots],
             next_slot: 0,
             barriers: Vec::new(),

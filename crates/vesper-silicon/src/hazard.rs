@@ -206,8 +206,11 @@ pub struct MmioReport {
     pub non_constant_accesses: usize,
 }
 
+/// Deepest chain of instructions [`const_value`] folds before giving up.
+const MAX_CONST_DEPTH: u32 = 16;
+
 fn const_value(func: &Function, v: Value, depth: u32) -> Option<i64> {
-    if depth > 16 {
+    if depth > MAX_CONST_DEPTH {
         return None;
     }
     let ValueDef::Result(inst, _) = func.dfg.value_def(func.dfg.resolve_aliases(v)) else {
@@ -401,7 +404,7 @@ pub fn check_function(func: &Function, model: &DeviceModel, policy: &MmioPolicy)
                         out.extend(rmw_finding(r));
                     }
                     if let Some(v) = const_value(func, value, 0) {
-                        let v = if acc.bits >= 64 {
+                        let v = if acc.bits >= u64::BITS {
                             v as u64
                         } else {
                             (v as u64) & ((1u64 << acc.bits) - 1)

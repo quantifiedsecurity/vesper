@@ -23,6 +23,12 @@ use vesper_beacon::TelemetryRing;
 
 /// Default ceiling for one received frame body.
 pub const DEFAULT_MAX_FRAME: usize = 16 << 20;
+/// gRPC message prefix: the compressed-flag byte and the 4-byte big-endian
+/// body length.
+const FRAME_HEADER_BYTES: usize = size_of::<u8>() + size_of::<u32>();
+/// Compressed-flag values of the gRPC message prefix.
+const FLAG_UNCOMPRESSED: u8 = 0;
+const FLAG_COMPRESSED: u8 = 1;
 
 #[derive(Debug)]
 pub enum TransportError {
@@ -65,8 +71,8 @@ pub fn write_frame(out: &mut impl Write, message: &impl Message) -> Result<(), T
         len,
         max: u32::MAX as usize,
     })?;
-    let mut frame = Vec::with_capacity(5 + len);
-    frame.push(0);
+    let mut frame = Vec::with_capacity(FRAME_HEADER_BYTES + len);
+    frame.push(FLAG_UNCOMPRESSED);
     frame.extend_from_slice(&len32.to_be_bytes());
     message
         .encode(&mut frame)
@@ -79,7 +85,7 @@ pub fn write_frame(out: &mut impl Write, message: &impl Message) -> Result<(), T
 /// Reads one frame body. `Ok(None)` means a clean end of stream before any
 /// byte of a new frame. The length is checked before any allocation.
 pub fn read_frame(input: &mut impl Read, max: usize) -> Result<Option<Vec<u8>>, TransportError> {
-    let mut header = [0u8; 5];
+    let mut header = [0u8; FRAME_HEADER_BYTES];
     let mut got = 0;
     while got < header.len() {
         match input.read(&mut header[got..]) {
@@ -90,12 +96,13 @@ pub fn read_frame(input: &mut impl Read, max: usize) -> Result<Option<Vec<u8>>, 
             Err(e) => return Err(e.into()),
         }
     }
-    match header[0] {
-        0 => {}
-        1 => return Err(TransportError::CompressedFrame),
+    let [flag, length @ ..] = header;
+    match flag {
+        FLAG_UNCOMPRESSED => {}
+        FLAG_COMPRESSED => return Err(TransportError::CompressedFrame),
         flag => return Err(TransportError::BadCompressionFlag(flag)),
     }
-    let len = u32::from_be_bytes([header[1], header[2], header[3], header[4]]) as usize;
+    let len = u32::from_be_bytes(length) as usize;
     if len > max {
         return Err(TransportError::FrameTooLarge { len, max });
     }

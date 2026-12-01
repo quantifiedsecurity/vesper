@@ -42,6 +42,10 @@
 //! [`crate::intc`] models `hstatus.VGEIN`, `hgeie`, `hgeip`, `vsiselect` /
 //! `vsireg` and `vstopei` over them.
 
+// An MSI target address is a page number shifted by the 4 KiB page size.
+#[cfg(not(vesper_port))]
+use crate::frames::PAGE_SHIFT;
+
 /// IMSIC interrupt-file page size.
 pub const IMSIC_PAGE: u64 = 0x1000;
 /// `*iselect` numbers of the IMSIC indirect registers.
@@ -62,8 +66,56 @@ pub const APLIC_MAX_SOURCES: u32 = 1023;
 /// Implemented interrupt-priority bits of the APLIC IDCs.
 pub const APLIC_IPRIOLEN: u32 = 8;
 
-/// First IDC; each is 32 bytes.
+/// First IDC; each is [`APLIC_IDC_BYTES`] bytes.
 pub const APLIC_IDC: u64 = 0x4000;
+/// Bytes of one APLIC interrupt delivery control.
+pub(crate) const APLIC_IDC_BYTES: u64 = 32;
+/// `idelivery`, the first register of an IDC (§4.8.1).
+pub(crate) const APLIC_IDC_IDELIVERY: u64 = 0x00;
+
+/// Bytes of one APLIC or IMSIC MMIO register (all are 32 bits wide).
+/// `sourcecfg[i]` is at offset `4 * i`, and `target[i]` at
+/// [`APLIC_TARGET_ARRAY`] `+ 4 * i` (§4.5).
+pub(crate) const AIA_REG_BYTES: u64 = 4;
+/// Sources per 32-bit word of the APLIC pending and enable bit arrays.
+#[cfg_attr(vesper_port, allow(dead_code))]
+pub(crate) const APLIC_SOURCES_PER_WORD: u32 = 32;
+/// Identities per 64-bit `eip`/`eie` register of an RV64 IMSIC file; an
+/// identity count is one below a multiple of it.
+pub(crate) const IMSIC_IDS_PER_WORD: u32 = 64;
+/// `*iselect` numbers per `eip`/`eie` word: RV64 has only the
+/// even-numbered registers (§3.8).
+pub(crate) const IMSIC_ISELS_PER_WORD: u32 = 2;
+/// `seteipnum_le` and `seteipnum_be` offsets in an interrupt file's page.
+#[cfg_attr(vesper_port, allow(dead_code))]
+pub(crate) const IMSIC_SETEIPNUM_LE: u64 = 0x0;
+#[cfg_attr(vesper_port, allow(dead_code))]
+pub(crate) const IMSIC_SETEIPNUM_BE: u64 = 0x4;
+
+// APLIC register offsets and bits (§4.5) that firmware setup and the
+// interrupt fabric use as well as the register model.
+pub(crate) const APLIC_MMSIADDRCFG: u64 = 0x1bc0;
+pub(crate) const APLIC_MMSIADDRCFGH: u64 = 0x1bc4;
+pub(crate) const APLIC_SMSIADDRCFG: u64 = 0x1bc8;
+pub(crate) const APLIC_SMSIADDRCFGH: u64 = 0x1bcc;
+#[cfg_attr(vesper_port, allow(dead_code))]
+pub(crate) const APLIC_SETIPNUM: u64 = 0x1cdc;
+pub(crate) const APLIC_SETIENUM: u64 = 0x1edc;
+#[cfg_attr(vesper_port, allow(dead_code))]
+pub(crate) const APLIC_SETIPNUM_LE: u64 = 0x2000;
+/// `target[i]` is at `APLIC_TARGET_ARRAY + 4 * i` (`genmsi` occupies the
+/// slot `target[0]` would).
+pub(crate) const APLIC_TARGET_ARRAY: u64 = 0x3000;
+pub(crate) const APLIC_DOMAINCFG_IE: u32 = 1 << 8;
+pub(crate) const APLIC_DOMAINCFG_DM: u32 = 1 << 2;
+/// `sourcecfg.D`: the source is delegated to a child domain (§4.5.2).
+pub(crate) const APLIC_SOURCECFG_D: u32 = 1 << 10;
+/// `target[i]` Hart Index (or, in direct mode, IDC index) position
+/// (§4.5.16).
+pub(crate) const APLIC_TARGET_HART_SHIFT: u32 = 18;
+/// `topei`/`topi`/`claimi`/`vstopei`: the identity sits at bit 16 (§3.9,
+/// §4.8.1.4).
+pub(crate) const AIA_TOP_ID_SHIFT: u32 = 16;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AiaError {
@@ -111,27 +163,37 @@ pub enum SourceMode {
     LevelLow,
 }
 
+// `sourcecfg.SM` encodings (§4.5.2); 2 and 3 are reserved.
+const SM_INACTIVE: u32 = 0;
+const SM_DETACHED: u32 = 1;
+const SM_EDGE_RISING: u32 = 4;
+const SM_EDGE_FALLING: u32 = 5;
+const SM_LEVEL_HIGH: u32 = 6;
+const SM_LEVEL_LOW: u32 = 7;
+/// The `sourcecfg.SM` field.
+const SOURCECFG_SM: u32 = 0x7;
+
 impl SourceMode {
     pub fn bits(self) -> u32 {
         match self {
-            SourceMode::Inactive => 0,
-            SourceMode::Detached => 1,
-            SourceMode::EdgeRising => 4,
-            SourceMode::EdgeFalling => 5,
-            SourceMode::LevelHigh => 6,
-            SourceMode::LevelLow => 7,
+            SourceMode::Inactive => SM_INACTIVE,
+            SourceMode::Detached => SM_DETACHED,
+            SourceMode::EdgeRising => SM_EDGE_RISING,
+            SourceMode::EdgeFalling => SM_EDGE_FALLING,
+            SourceMode::LevelHigh => SM_LEVEL_HIGH,
+            SourceMode::LevelLow => SM_LEVEL_LOW,
         }
     }
 
     /// The mode a `sourcecfg.SM` value selects (reserved 2 and 3 are stored
     /// as Inactive).
     pub fn of(sm: u32) -> Self {
-        match sm & 7 {
-            1 => SourceMode::Detached,
-            4 => SourceMode::EdgeRising,
-            5 => SourceMode::EdgeFalling,
-            6 => SourceMode::LevelHigh,
-            7 => SourceMode::LevelLow,
+        match sm & SOURCECFG_SM {
+            SM_DETACHED => SourceMode::Detached,
+            SM_EDGE_RISING => SourceMode::EdgeRising,
+            SM_EDGE_FALLING => SourceMode::EdgeFalling,
+            SM_LEVEL_HIGH => SourceMode::LevelHigh,
+            SM_LEVEL_LOW => SourceMode::LevelLow,
             _ => SourceMode::Inactive,
         }
     }
@@ -153,29 +215,19 @@ impl SourceMode {
 
 // `mmsiaddrcfgh`/`smsiaddrcfgh` fields (§4.5.4, §4.5.5): the PPN's bits
 // 43:32, LHXW, HHXW, LHXS and HHXS, and the Lock bit.
-#[cfg_attr(vesper_port, allow(dead_code))]
 const MSIADDRCFGH_PPN: u32 = 0xfff;
-#[cfg_attr(vesper_port, allow(dead_code))]
+/// The PPN bits the high register holds start at bit 32 of the PPN.
+const MSIADDRCFGH_PPN_SHIFT: u32 = 32;
 const MSIADDRCFGH_LHXW_SHIFT: u32 = 12;
-#[cfg_attr(vesper_port, allow(dead_code))]
-const MSIADDRCFGH_LHXW: u32 = 0xf;
-#[cfg_attr(vesper_port, allow(dead_code))]
+pub(crate) const MSIADDRCFGH_LHXW: u32 = 0xf;
 const MSIADDRCFGH_HHXW_SHIFT: u32 = 16;
-#[cfg_attr(vesper_port, allow(dead_code))]
-const MSIADDRCFGH_HHXW: u32 = 0x7;
-#[cfg_attr(vesper_port, allow(dead_code))]
+pub(crate) const MSIADDRCFGH_HHXW: u32 = 0x7;
 const MSIADDRCFGH_LHXS_SHIFT: u32 = 20;
 #[cfg_attr(vesper_port, allow(dead_code))]
 const MSIADDRCFGH_LHXS: u32 = 0x7;
-#[cfg_attr(vesper_port, allow(dead_code))]
 const MSIADDRCFGH_HHXS_SHIFT: u32 = 24;
-#[cfg_attr(vesper_port, allow(dead_code))]
-const MSIADDRCFGH_HHXS: u32 = 0x1f;
-#[cfg_attr(vesper_port, allow(dead_code))]
+pub(crate) const MSIADDRCFGH_HHXS: u32 = 0x1f;
 const MSIADDRCFGH_L_SHIFT: u32 = 31;
-// An MSI target address is a page number shifted by the 4 KiB page size.
-#[cfg_attr(vesper_port, allow(dead_code))]
-const PAGE_SHIFT: u32 = 12;
 
 /// The `mmsiaddrcfg[h]` / `smsiaddrcfg[h]` fields (§4.5.3–4.5.4).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -218,19 +270,20 @@ impl MsiAddrCfg {
         (0..harts).find(|&h| self.address(supervisor, h, 0) == addr)
     }
 
-    #[cfg_attr(vesper_port, allow(dead_code))]
-    fn high_m(&self) -> u32 {
+    /// The `mmsiaddrcfgh` value.
+    pub(crate) fn high_m(&self) -> u32 {
         (u32::from(self.locked) << MSIADDRCFGH_L_SHIFT)
             | (self.hhxs << MSIADDRCFGH_HHXS_SHIFT)
             | (self.lhxs_m << MSIADDRCFGH_LHXS_SHIFT)
             | (self.hhxw << MSIADDRCFGH_HHXW_SHIFT)
             | (self.lhxw << MSIADDRCFGH_LHXW_SHIFT)
-            | ((self.m_ppn >> 32) as u32 & MSIADDRCFGH_PPN)
+            | ((self.m_ppn >> MSIADDRCFGH_PPN_SHIFT) as u32 & MSIADDRCFGH_PPN)
     }
 
-    #[cfg_attr(vesper_port, allow(dead_code))]
-    fn high_s(&self) -> u32 {
-        (self.lhxs_s << MSIADDRCFGH_LHXS_SHIFT) | ((self.s_ppn >> 32) as u32 & MSIADDRCFGH_PPN)
+    /// The `smsiaddrcfgh` value.
+    pub(crate) fn high_s(&self) -> u32 {
+        (self.lhxs_s << MSIADDRCFGH_LHXS_SHIFT)
+            | ((self.s_ppn >> MSIADDRCFGH_PPN_SHIFT) as u32 & MSIADDRCFGH_PPN)
     }
 }
 

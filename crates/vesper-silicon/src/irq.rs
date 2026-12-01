@@ -56,16 +56,20 @@ use crate::ledger::{Ledger, OwnerKind, Token};
 
 static NEXT_CPU: AtomicU64 = AtomicU64::new(1);
 
+/// DAIF as read by `mrs x0, daif`: D=9, A=8, I=7, F=6. I set = masked.
+const DAIF_I: u64 = 1 << 7;
+/// RFLAGS.IF, set = enabled.
+const RFLAGS_IF: u64 = 1 << 9;
+/// mstatus.MIE, set = enabled.
+const MSTATUS_MIE: u64 = 1 << 3;
+
 /// Bit of the modelled flags word that enables local interrupts. On AArch64
 /// the bit is DAIF.I and *set* means masked; elsewhere set means enabled.
 pub fn irq_enable_bit(arch: Arch) -> (u64, bool) {
     match arch {
-        // DAIF as read by `mrs x0, daif`: D=9, A=8, I=7, F=6. I set = masked.
-        Arch::Aarch64 => (1 << 7, false),
-        // RFLAGS.IF = bit 9, set = enabled.
-        Arch::X86_64 => (1 << 9, true),
-        // mstatus.MIE = bit 3, set = enabled.
-        Arch::Riscv64 => (1 << 3, true),
+        Arch::Aarch64 => (DAIF_I, false),
+        Arch::X86_64 => (RFLAGS_IF, true),
+        Arch::Riscv64 => (MSTATUS_MIE, true),
     }
 }
 

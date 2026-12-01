@@ -459,7 +459,7 @@ impl Spi<MasterReady> {
         if self.regs.sr.read() & self.regs.rxne == 0 {
             return Err(SpiError::RxEmpty);
         }
-        Ok((self.regs.dr.read() & 0xff) as u8)
+        Ok((self.regs.dr.read() & u64::from(u8::MAX)) as u8)
     }
 
     pub fn disable(self) -> Spi<Disabled> {
