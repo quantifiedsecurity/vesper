@@ -763,41 +763,54 @@ const VAR_CELL_BYTES: usize = 2 * size_of::<u16>();
 #[cfg(test)]
 const LEAF_BUILD_SPARE: usize = 4;
 
+#[cfg(test)]
 fn bitmap(c: usize) -> usize {
     c.div_ceil(BYTE_BITS)
 }
+
+const LAYOUT_DIR_OFF: usize = 0;
+const LAYOUT_USED_OFF: usize = 1;
+const LAYOUT_KEYS_OFF: usize = 2;
+const LAYOUT_TOMB_OFF: usize = 3;
+const LAYOUT_END_OFF: usize = 4;
+const LAYOUT_COLS_OFF: usize = 5;
+const LAYOUT_COL_PAIR: usize = 2;
+const LAYOUT_MAX_WORDS: usize = LAYOUT_COLS_OFF + LEAF_MAX_COLS * LAYOUT_COL_PAIR;
+
 pub(crate) fn leaf_layout(types: &[ScalarType], c: usize) -> LeafLayout {
-    let mut at = LEAF_TYPES_AT + types.len();
-    at += at % DIR_ENTRY_BYTES;
-    let dir = at;
-    at += DIR_ENTRY_BYTES * c;
-    let used = at;
-    at += bitmap(c);
-    let keys = at;
-    at += KEY_BYTES * c;
-    let tomb = at;
-    at += TOMB_BYTES * c;
-    let mut cols = Vec::with_capacity(types.len());
-    for &t in types {
-        let nulls = at;
-        at += bitmap(c);
-        let s = store_of(t);
-        let data = at;
-        at += c * match s {
-            Store::Fixed(w) => w,
-            Store::Var => VAR_CELL_BYTES,
-        };
-        cols.push((nulls, data, s));
+    let n = types.len();
+    let mut tags_stack = [0u8; LEAF_MAX_COLS];
+    let mut words_stack = [0u64; LAYOUT_MAX_WORDS];
+    let mut tags_heap = Vec::new();
+    let mut words_heap = Vec::new();
+    let (tags, words) = if n <= LEAF_MAX_COLS {
+        (
+            &mut tags_stack[..n],
+            &mut words_stack[..LAYOUT_COLS_OFF + n * LAYOUT_COL_PAIR],
+        )
+    } else {
+        tags_heap.resize(n, 0);
+        words_heap.resize(LAYOUT_COLS_OFF + n * LAYOUT_COL_PAIR, 0);
+        (tags_heap.as_mut_slice(), words_heap.as_mut_slice())
+    };
+    for (slot, &t) in tags.iter_mut().zip(types.iter()) {
+        *slot = type_tag(t);
+    }
+    crate::port::binding::leaf_layout(tags, c as u64, words);
+    let mut cols = Vec::with_capacity(n);
+    for (i, &t) in types.iter().enumerate() {
+        let base = LAYOUT_COLS_OFF + i * LAYOUT_COL_PAIR;
+        cols.push((words[base] as usize, words[base + 1] as usize, store_of(t)));
     }
     LeafLayout {
         c,
         types: types.to_vec(),
-        dir,
-        used,
-        keys,
-        tomb,
+        dir: words[LAYOUT_DIR_OFF] as usize,
+        used: words[LAYOUT_USED_OFF] as usize,
+        keys: words[LAYOUT_KEYS_OFF] as usize,
+        tomb: words[LAYOUT_TOMB_OFF] as usize,
         cols,
-        end: at,
+        end: words[LAYOUT_END_OFF] as usize,
     }
 }
 const LEAF_MAX_COLS: usize = 128;
@@ -3403,6 +3416,121 @@ mod internal_differential {
         println!(
             "ABBA internal_set_key: median {:.3}x",
             ratios[ratios.len() / 2]
+        );
+    }
+
+    fn leaf_layout_reference(types: &[ScalarType], c: usize) -> LeafLayout {
+        let mut at = LEAF_TYPES_AT + types.len();
+        at += at % DIR_ENTRY_BYTES;
+        let dir = at;
+        at += DIR_ENTRY_BYTES * c;
+        let used = at;
+        at += bitmap(c);
+        let keys = at;
+        at += KEY_BYTES * c;
+        let tomb = at;
+        at += TOMB_BYTES * c;
+        let mut cols = Vec::with_capacity(types.len());
+        for &t in types {
+            let nulls = at;
+            at += bitmap(c);
+            let s = store_of(t);
+            let data = at;
+            at += c * match s {
+                Store::Fixed(w) => w,
+                Store::Var => VAR_CELL_BYTES,
+            };
+            cols.push((nulls, data, s));
+        }
+        LeafLayout {
+            c,
+            types: types.to_vec(),
+            dir,
+            used,
+            keys,
+            tomb,
+            cols,
+            end: at,
+        }
+    }
+
+    #[test]
+    fn vesper_leaf_layout_matches_reference() {
+        let all_types = [
+            ScalarType::U64,
+            ScalarType::I64,
+            ScalarType::F64,
+            ScalarType::Bool,
+            ScalarType::Text,
+            ScalarType::Bytes,
+        ];
+        for ncols in 1..=all_types.len() {
+            let types = &all_types[..ncols];
+            for c in [1usize, 7, 8, 9, 16, 63, 64, 250] {
+                let port = leaf_layout(types, c);
+                let ref_lay = leaf_layout_reference(types, c);
+                assert_eq!(port.c, ref_lay.c);
+                assert_eq!(port.types, ref_lay.types);
+                assert_eq!(port.dir, ref_lay.dir);
+                assert_eq!(port.used, ref_lay.used);
+                assert_eq!(port.keys, ref_lay.keys);
+                assert_eq!(port.tomb, ref_lay.tomb);
+                assert_eq!(port.cols, ref_lay.cols);
+                assert_eq!(port.end, ref_lay.end);
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "ABBA benchmark"]
+    fn abba_leaf_layout() {
+        use std::hint::black_box;
+        use std::time::Instant;
+        const ITERS: usize = 5000;
+        const EPOCHS: usize = 15;
+        const WARMUP: usize = 3;
+        let types = [
+            ScalarType::U64,
+            ScalarType::I64,
+            ScalarType::Bool,
+            ScalarType::Text,
+        ];
+        let mut ratios = Vec::with_capacity(EPOCHS);
+        for epoch in 0..(WARMUP + EPOCHS) {
+            let t0 = Instant::now();
+            for _ in 0..ITERS {
+                black_box(leaf_layout_reference(black_box(&types), 64));
+            }
+            let r1 = t0.elapsed().as_nanos();
+
+            let t1 = Instant::now();
+            for _ in 0..ITERS {
+                black_box(leaf_layout(black_box(&types), 64));
+            }
+            let p1 = t1.elapsed().as_nanos();
+
+            let t2 = Instant::now();
+            for _ in 0..ITERS {
+                black_box(leaf_layout(black_box(&types), 64));
+            }
+            let p2 = t2.elapsed().as_nanos();
+
+            let t3 = Instant::now();
+            for _ in 0..ITERS {
+                black_box(leaf_layout_reference(black_box(&types), 64));
+            }
+            let r2 = t3.elapsed().as_nanos();
+
+            if epoch >= WARMUP {
+                ratios.push((p1 + p2) as f64 / (r1 + r2) as f64);
+            }
+        }
+        ratios.sort_by(f64::total_cmp);
+        println!(
+            "ABBA leaf_layout: median {:.3}x [{:.3}, {:.3}]",
+            ratios[ratios.len() / 2],
+            ratios[0],
+            ratios[ratios.len() - 1]
         );
     }
 }
