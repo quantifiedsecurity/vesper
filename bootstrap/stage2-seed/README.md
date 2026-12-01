@@ -46,6 +46,8 @@ it enters each phase. `heap_cursor_bytes` is the position of the Wasm
 bump allocator. Compare adjacent checkpoints to see where the cursor
 grew or where an arena reset moved it back. The last checkpoint marks
 the phase in progress if the builder stopped before writing an object.
+During AST construction, `functions_processed` counts function rows
+visited in the current pass.
 
 On Linux the launcher also reports sampled `host_peak_rss_kib` for
 Wasmtime. This measures the process's high-water resident set, including

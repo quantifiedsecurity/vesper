@@ -32,6 +32,7 @@ use self::float_math::{
     FloatMath, NEAREST_PREFIX, SATURATING_PREFIX, UNARY_FLOAT_ARGUMENTS, math_arity, math_op
 };
 use self::rest_borrows::{borrowed_patterns};
+use self::memory_profile::{profile_heap, profile_heap_progress};
 use self::traits::{
     MonoPlan, ProjectionSite, Rename, TraitInfo, find_rename, inst_at, inst_vars,
     normalize_associated, projection_owner, split_last_colon, thunk_at
@@ -2113,7 +2114,7 @@ fn last_colon_seg(inout names: Names, sym: u32) -> u32 {
 pub fn build_ir_ast(
     sink prog: CollectedProgram,
     in mods: ChunkSeq[AssembledModule]
-) -> (IrAst, Names, Types, World) {
+) -> (IrAst, Names, Types, World) eff [Ffi[StdFs]] {
     build_ir_ast_for_entry(sink prog, in mods, in "")
 }
 
@@ -2121,11 +2122,12 @@ pub fn build_ir_ast_for_entry(
     sink prog: CollectedProgram,
     in mods: ChunkSeq[AssembledModule],
     in entry_name: Str
-) -> (IrAst, Names, Types, World) {
+) -> (IrAst, Names, Types, World) eff [Ffi[StdFs]] {
     let (ir, names, types, world, _tr, _alias_error) = build_ir_ast_traits(
         sink prog,
         in mods,
-        in entry_name
+        in entry_name,
+        false
     );
     (ir, names, types, world)
 }
@@ -2181,12 +2183,15 @@ fn lower_argument_mode(inout lc: LowerCtx, in surf: SurfAst, mod_idx: u64, arg: 
     call_arg_projected_word(arg.pass, range)
 }
 
+const PROFILE_IR_FUNCTION_BATCH: u64 = 128;
+
 // `build_ir_ast_for_entry`, also returning the trait frontend's tables.
 pub fn build_ir_ast_traits(
     sink prog: CollectedProgram,
     in mods: ChunkSeq[AssembledModule],
-    in entry_name: Str
-) -> (IrAst, Names, Types, World, TraitInfo, bool) {
+    in entry_name: Str,
+    profile: bool
+) -> (IrAst, Names, Types, World, TraitInfo, bool) eff [Ffi[StdFs]] {
     let CollectedProgram {
         names: prog_names,
         types: prog_types,
@@ -2271,6 +2276,7 @@ pub fn build_ir_ast_traits(
             set_by_symbol(inout constant_names, name, 1);
         }
     }
+    profile_heap(profile, in "lower_ir_effect_declarations");
     // Handler groups use the declared operation names while lowering bodies.
     for ei in 0..prog_eff_decls.len() {
         let ed = match prog_eff_decls.try_get(ei) {
@@ -2328,6 +2334,9 @@ pub fn build_ir_ast_traits(
     let mut ex_start = ChunkSeq::new[u64]();
     let mut ex_end = ChunkSeq::new[u64]();
     for fi in 0..prog_fns.len() {
+        if profile && fi % PROFILE_IR_FUNCTION_BATCH == 0 {
+            profile_heap_progress(in "lower_ir_function_bodies", fi);
+        }
         let f = match prog_fns.try_get(fi) {
             Option::Some(v) => v,
             Option::None => continue,
@@ -2443,6 +2452,7 @@ pub fn build_ir_ast_traits(
         });
         set_by_symbol(inout lc.ir.fn_by_key, f.name, n32(wrapping_add(fidx, 1)));
     }
+    profile_heap(profile, in "finish_ir_ast");
     if entry_name.len() > 0 {
         let entry_sym = lc.names.intern(in entry_name.as_bytes());
         let n_fns = lc.ir.fns.len();

@@ -28,7 +28,7 @@ use @vesper/wasm-backend::ir::{
 };
 use @vesper/place-ir::codes::{Op, Pat, PoolKind};
 use @vesper-std/env::{arg, arg_count, var};
-use @vesper-std/fs::{IoError, write_path, read_path, write_stderr};
+use @vesper-std/fs::{IoError, write_path, read_path};
 use self::ast_lower::{
     build_ir_ast, build_ir_ast_traits, contains_byte_strings, contains_pattern_rests
 };
@@ -62,6 +62,7 @@ use self::sugar_policy::{
 };
 use self::typecheck::{typecheck_ast, typecheck_ast_traits};
 use self::linear::{LinearCode, check_linear, check_region_linear, write_linear_fault};
+pub use self::memory_profile::{profile_heap};
 use self::region_flow::{builtin_region, check_region_rewinds};
 use self::region_signatures::{check_region_signatures};
 
@@ -90,7 +91,7 @@ pub fn sugar_policy_access_valid(
 pub fn sugar_policy_exports_valid(
     inout assembly: Assembly,
     in mods: ChunkSeq[AssembledModule]
-) -> bool {
+) -> bool eff [Ffi[StdFs]] {
     let mut problem: Option[PolicyFailure] = Option::None;
     let mut sugar = match policy_inputs(in assembly, in mods, inout problem) {
         Option::Some(sugar) => sugar,
@@ -290,28 +291,6 @@ pub fn write_err_header(in out_wasm: Str, in stage: Str, in detail: Slice[u8]) e
     msg.extend(in detail);
     msg.push(10);
     write_sidecar(in out_wasm, in ".err.txt", in msg.as_slice());
-}
-
-/// Print a checkpoint before expensive work, so it survives a guest trap or
-/// a host kill. The heap cursor can fall after arena resets and is distinct
-/// from the Wasmtime process's resident memory.
-pub fn profile_heap(enabled: bool, in stage: Str) eff [Ffi[StdFs]] {
-    if !enabled {
-        return;
-    }
-    let cursor = stage2_heap_mark();
-    let mut line = ChunkSeq::new[u8]();
-    line.extend(in "stage2 memory phase=".as_bytes());
-    line.extend(in stage.as_bytes());
-    line.extend(in " heap_cursor_bytes=".as_bytes());
-    push_decimal(inout line, cursor);
-    line.extend(in "\n".as_bytes());
-    handle Fail[IoError] in {
-        write_stderr(in line.as_slice());
-    } with {
-        return v => v,
-        raise(_e, _k) => (),
-    }
 }
 
 fn write_policy_diagnostic(problem: PolicyFailure, inout msg: ChunkSeq[u8]) {
@@ -1041,7 +1020,8 @@ fn lower_assembled_dir(
     };
     profile_heap(profile, in "collect_and_elaborate_traits");
     let prepared = match declarations {
-        Option::Some(p) => plain_traits_front(sink p, in mods, inout foreign, in "", inout err),
+        Option::Some(p) =>
+            plain_traits_front(sink p, in mods, inout foreign, in "", profile, inout err),
         Option::None =>
             front_with_traits(
                 in mods,
@@ -1235,12 +1215,20 @@ fn front_with_traits(
     profile_heap(profile, in "build_first_ir_ast");
     if !instances {
         record_native_prelude(inout first, prelude);
-        return lower_plain_traits(sink first, in mods, inout foreign, in entry_name, inout err);
+        return lower_plain_traits(
+            sink first,
+            in mods,
+            inout foreign,
+            in entry_name,
+            profile,
+            inout err
+        );
     }
     let (ir1, names1, types1, world1, tr1, invalid_alias) = build_ir_ast_traits(
         sink first,
         in mods,
-        in ""
+        in "",
+        profile
     );
     if invalid_alias {
         err.extend(in INVALID_TYPE_ALIAS.as_bytes());
@@ -1286,7 +1274,8 @@ fn front_with_traits(
     let (ir, n, t, wd, _tr, invalid_alias) = build_ir_ast_traits(
         sink second,
         in mods,
-        in entry_name
+        in entry_name,
+        profile
     );
     if invalid_alias {
         err.extend(in INVALID_TYPE_ALIAS.as_bytes());
@@ -1300,15 +1289,16 @@ fn plain_traits_front(
     in mods: ChunkSeq[AssembledModule],
     inout foreign: Foreign,
     in entry_name: Str,
+    profile: bool,
     inout err: ChunkSeq[u8]
-) -> Option[(IrAst, Names, Types, World, DynOut)] {
+) -> Option[(IrAst, Names, Types, World, DynOut)] eff [Ffi[StdFs]] {
     let mut first = collected;
     first.tr.active = true;
     check_region_signatures(inout first, inout err);
     if err.len() != 0 {
         return Option::None;
     }
-    lower_plain_traits(sink first, in mods, inout foreign, in entry_name, inout err)
+    lower_plain_traits(sink first, in mods, inout foreign, in entry_name, profile, inout err)
 }
 
 fn lower_plain_traits(
@@ -1316,14 +1306,16 @@ fn lower_plain_traits(
     in mods: ChunkSeq[AssembledModule],
     inout foreign: Foreign,
     in entry_name: Str,
+    profile: bool,
     inout err: ChunkSeq[u8]
-) -> Option[(IrAst, Names, Types, World, DynOut)] {
+) -> Option[(IrAst, Names, Types, World, DynOut)] eff [Ffi[StdFs]] {
     let mut first = collected;
     add_foreign_decls(inout first, inout foreign);
     let (ir, n, t, wd, _tr, invalid_alias) = build_ir_ast_traits(
         sink first,
         in mods,
-        in entry_name
+        in entry_name,
+        profile
     );
     if invalid_alias {
         err.extend(in INVALID_TYPE_ALIAS.as_bytes());
