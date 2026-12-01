@@ -428,6 +428,8 @@ pub const EXE_PHASE_SUFFIXES: [&str; 5] = [".walk", ".inline", ".words", ".facts
 // Forward this explicitly because Wasmtime does not inherit host variables.
 const EXE_MEMORY_PROFILE: &str = "VESPER_STAGE2_MEMORY_PROFILE";
 const EXE_MEMORY_PROFILE_ON: &str = "1";
+// Match the shipping executable builder's 16 GiB memory64 ceiling.
+const EXE_MEMORY_RESERVATION_BYTES: u64 = 16 * 1024 * 1024 * 1024;
 
 #[cfg(target_os = "linux")]
 fn wait_for_profiled_exe(
@@ -617,6 +619,13 @@ fn run_exe_builder(r: &ExeRequest<'_>, phase: Option<&str>) -> Result<ExeOutcome
     let mut command = Command::new(r.wasmtime);
     let profile = std::env::var(EXE_MEMORY_PROFILE).as_deref() == Ok(EXE_MEMORY_PROFILE_ON);
     command.arg("run");
+    if cfg!(target_pointer_width = "64") {
+        // Reserve address space, without committing RAM. Otherwise a growing
+        // heap can move and briefly make both mappings resident.
+        command
+            .arg("-O")
+            .arg(format!("memory-reservation={EXE_MEMORY_RESERVATION_BYTES}"));
+    }
     if profile {
         command
             .arg("--env")
