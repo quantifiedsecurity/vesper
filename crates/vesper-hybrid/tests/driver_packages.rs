@@ -554,10 +554,8 @@ const MAX_SOURCE_BYTES: usize = 1024 * 1024;
 
 /// A module over the parse's source byte budget: `vesper check` prints what
 /// the default compiler prints (the parse refuses the source with E0003 and the
-/// diagnostic display profile's "rendering unavailable" line). The Vesper read
-/// hands this graph back to the Rust loader (`text.len() > max_src` in
-/// packages/vesper-driver-front/src/load.ves) until it reports that limit
-/// itself, so only the output is compared.
+/// diagnostic display profile's "rendering unavailable" line), with the graph
+/// read in Vesper (none handed back).
 #[test]
 fn oversized_sources_match_the_default_compiler() {
     let default = default_compiler();
@@ -585,7 +583,7 @@ fn oversized_sources_match_the_default_compiler() {
         let argv = ["check", name];
         let d = run(&default, &base, &argv, None);
         let h = run(&hybrid, &base, &argv, Some("time"));
-        let (_, stderr) = split_report(&h.stderr);
+        let (report, stderr) = split_report(&h.stderr);
         if d.status.code() != h.status.code() || d.stdout != h.stdout || d.stderr != stderr {
             mismatches.push(format!(
                 "{name}: default {:?} {:?}, hybrid {:?} {:?}",
@@ -594,6 +592,10 @@ fn oversized_sources_match_the_default_compiler() {
                 h.status.code(),
                 String::from_utf8_lossy(&stderr)
             ));
+        }
+        let (_, back) = read(&report);
+        if !report.contains("vesper-hybrid: load read ") || back != 0 {
+            mismatches.push(format!("{name}: the graph was handed back to Rust"));
         }
     }
     let _ = std::fs::remove_dir_all(&base);
@@ -632,6 +634,14 @@ fn manifest_syntax_errors_match_the_default_compiler() {
         (
             "undeclared_feature_dependency",
             "[package]\nname = \"@bad/dep\"\nversion = \"0.1.0\"\n\n[features.f]\ndeps = [\"@nope/x\"]\n",
+        ),
+        (
+            "bad_version",
+            "[package]\nname = \"@bad/dep\"\nversion = \"not.a.version\"\n",
+        ),
+        (
+            "bad_requirement",
+            "[package]\nname = \"@bad/dep\"\nversion = \"0.1.0\"\n\n[dependencies]\n\"@bad/x\" = { version = \"~~1\" }\n",
         ),
         (
             "several_errors",
