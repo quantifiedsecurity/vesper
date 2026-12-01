@@ -1122,9 +1122,10 @@ fn verify_with_joins(
         }
         let mut depth: u64 = 1;
         let mut mutable_bindings = ChunkSeq::new[u64]();
-        let mut spec = self::word_loop::absent();
+        let mut loops = ChunkSeq::new[self::word_loop::Spec]();
         let mut symbols = ChunkSeq::new[u32]();
         let mut ambiguous = false;
+        let mut nonsequential = false;
         while depth != 0 {
             if kind(in p) == k_eof() {
                 return (name, invalid);
@@ -1136,14 +1137,19 @@ fn verify_with_joins(
                 depth = wrapping_sub(depth, 1);
             }
             if self::boolean_contract::spells(in p, in src, in self::word_loop::LOOP_WORD) {
-                if signed || mutable_bindings.len() == 0 || spec.invariants.len() != 0 {
+                if signed || mutable_bindings.len() == 0 {
                     return (name, invalid);
                 }
-                spec = match self::word_loop::parse(inout p, in src, in symbols, inout erased) {
+                nonsequential = nonsequential || depth != 1;
+                let spec = match self::word_loop::parse(inout p, in src, in symbols, inout erased) {
                     Option::Some(v) => v,
                     Option::None => return (name, invalid),
                 };
+                loops.push(sink spec);
                 continue;
+            }
+            if loops.len() != 0 && !nonsequential {
+                nonsequential = self::word_loop::nonsequential_control(in p, in src);
             }
             if kind(in p) == @vesper/front::kinds::k_let() {
                 advance(inout p);
@@ -1159,7 +1165,7 @@ fn verify_with_joins(
                             ambiguous = true;
                         }
                     }
-                    if spec.invariants.len() != 0 {
+                    if loops.len() != 0 {
                         ambiguous = true;
                     }
                     symbols.push(symbol);
@@ -1170,8 +1176,15 @@ fn verify_with_joins(
             advance(inout p);
         }
         let reads = self::word_memory::demand(in p, clauses_at, p.pos);
-        let has_loop = spec.invariants.len() != 0;
-        let head_bits = if has_loop {
+        let has_loop = loops.len() != 0;
+        if loops.len() > 1 && (nonsequential || p.option_result) {
+            return (name, invalid);
+        }
+        if loops.len() == 1 {
+            let spec = match loops.try_get(0) {
+                Option::Some(v) => v,
+                Option::None => return (name, invalid),
+            };
             if let Option::Some(first) = spec.invariants.try_get(0) {
                 if let Option::Some(last) = spec.invariants
                     .try_get(wrapping_sub(spec.invariants.len(), 1))
@@ -1179,10 +1192,9 @@ fn verify_with_joins(
                     invariant_span = Option::Some((first.start, last.end));
                 }
             }
-            wrapping_mul(width, symbols.len())
-        } else {
-            0
-        };
+        }
+        // Reserve disjoint symbolic head words for each annotated loop.
+        let head_bits = wrapping_mul(wrapping_mul(width, symbols.len()), loops.len());
         w.bound_index = wrapping_add(bits, head_bits);
         let mut first_read = w.bound_index;
         for at in clauses_at..p.pos {
@@ -1252,7 +1264,7 @@ fn verify_with_joins(
             in p.sequence_params,
             inout slice_joins,
             sink mutable_bindings,
-            sink spec,
+            sink loops,
             inout goals
         ) {
             Option::Some(v) => v,

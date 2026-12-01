@@ -72,7 +72,8 @@ struct State {
     slice_roots: ChunkSeq[u64],
     read_values: ChunkSeq[u64],
     read_roots: ChunkSeq[u64],
-    spec: self::word_loop::Spec,
+    loops: ChunkSeq[self::word_loop::Spec],
+    loop_index: u64,
     loop_roots: ChunkSeq[u64],
     entered: bool,
     initial_rank: ChunkSeq[u64],
@@ -189,7 +190,7 @@ pub fn return_paths(
     in slices: ChunkSeq[bool],
     inout slice_joins: SliceJoins,
     sink mutable_bindings: ChunkSeq[u64],
-    sink spec: self::word_loop::Spec,
+    sink loops: ChunkSeq[self::word_loop::Spec],
     inout safety: ChunkSeq[Goal]
 ) -> Option[ChunkSeq[ReturnPath]] {
     if l.program.fn_count() != 1 {
@@ -250,7 +251,8 @@ pub fn return_paths(
         slice_roots: slice_roots,
         read_values: ChunkSeq::new[u64](),
         read_roots: ChunkSeq::new[u64](),
-        spec: spec,
+        loops: loops,
+        loop_index: 0,
         loop_roots: ChunkSeq::new[u64](),
         entered: false,
         initial_rank: ChunkSeq::new[u64](),
@@ -281,7 +283,8 @@ pub fn return_paths(
         Option::None
     )
         != Option::Some(true)
-        || (state.spec.invariants.len() != 0 && !state.entered)
+        || (state.loops.len() == 1 && !state.entered)
+        || (state.loops.len() > 1 && state.loop_index != state.loops.len())
         || state.outcomes.len() == 0
     {
         return Option::None;
@@ -302,9 +305,9 @@ fn loop_step(
     entry: u64
 ) -> Option[LoopStep] {
     let mut enabled = entry;
-    // The source descriptor and its sole writable local must both match
-    // the IR. The fresh word is independent of all formal parameters.
-    if state.spec.header != header {
+    let spec = state.loops.try_get(state.loop_index)?;
+    // Check that the source descriptor belongs to this Place IR header.
+    if spec.header != header {
         return Option::None;
     }
     if state.loop_roots.len() != state.mutable_bindings.len() {
@@ -322,7 +325,7 @@ fn loop_step(
             Option::None => return Option::None,
         }
     }
-    for c in state.spec.invariants {
+    for c in spec.invariants {
         let wire = match self::word_loop::invariant(
             inout g,
             c,
@@ -342,7 +345,7 @@ fn loop_step(
     if state.entered {
         let descends = match self::word_loop::same_endpoint_descent(
             inout g,
-            in state.spec,
+            in spec,
             in state.head_words,
             in current,
             state.width,
@@ -352,7 +355,7 @@ fn loop_step(
             Option::None => {
                 let next = match self::word_loop::measure(
                     inout g,
-                    in state.spec,
+                    in spec,
                     in current,
                     state.width,
                     state.falsity
@@ -376,8 +379,8 @@ fn loop_step(
             inout safety,
             enabled,
             descends,
-            state.spec.rank_start,
-            state.spec.rank_end,
+            spec.rank_start,
+            spec.rank_end,
             DECREASES_REFUTED
         ) {
             return Option::None;
@@ -387,7 +390,8 @@ fn loop_step(
     }
     state.entered = true;
     let mut fresh = ChunkSeq::new[u64]();
-    let first = state.first_head;
+    let head_stride = wrapping_mul(state.width, state.loop_roots.len());
+    let first = wrapping_add(state.first_head, wrapping_mul(state.loop_index, head_stride));
     for root in state.loop_roots {
         let mut bits = ChunkSeq::new[u64]();
         for bit in 0.. state.width {
@@ -398,7 +402,7 @@ fn loop_step(
         state.writable.push(true);
         state.slots.push(sink bits);
     }
-    for c in state.spec.invariants {
+    for c in spec.invariants {
         let wire = match self::word_loop::invariant(
             inout g,
             c,
@@ -418,7 +422,7 @@ fn loop_step(
     }
     let rank = match self::word_loop::measure(
         inout g,
-        in state.spec,
+        in spec,
         in fresh,
         state.width,
         state.falsity
@@ -461,7 +465,7 @@ fn region_call(
     if state.width != REGION_WORD_WIDTH
         || state.result_width != state.width
         || state.signed
-        || state.spec.invariants.len() != 0
+        || state.loops.len() != 0
     {
         return Option::None;
     }
@@ -1097,7 +1101,7 @@ fn path(
             state.roots.push(root);
             let start = source_position(in state, l.program.op(wrapping_add(at, BIND_START)));
             let handler_state = verification_handler_state(in l.ctx.names, wrapping_u32(root));
-            if handler_state && state.spec.invariants.len() != 0 {
+            if handler_state && state.loops.len() != 0 {
                 return Option::None;
             }
             let mut writable = handler_state;
@@ -1107,7 +1111,7 @@ fn path(
                     break;
                 }
             }
-            if state.spec.invariants.len() != 0 && !state.entered {
+            if state.loops.len() != 0 && state.loop_index == 0 && !state.entered {
                 if !writable
                     || state.mutable_bindings.try_get(state.loop_roots.len()) != Option::Some(start)
                 {
@@ -1452,7 +1456,7 @@ fn path(
         }
         return path(in l, inout state, inout g, inout memory, inout safety, target, enabled, stop);
     }
-    if state.spec.invariants.len() != 0 && !state.entered {
+    if state.loop_index < state.loops.len() && !state.entered {
         return Option::None;
     }
     let (yes, no) = branch_targets(in l, block)?;
@@ -1468,19 +1472,19 @@ fn path(
         Option::Some(v) => v,
         Option::None => return Option::None,
     };
-    if at_header
-        && state.rank_negative != state.falsity
-        && !obligation(
+    if at_header && state.rank_negative != state.falsity {
+        let spec = state.loops.try_get(state.loop_index)?;
+        if !obligation(
             inout g,
             inout safety,
             yes_path,
             opposite(state.rank_negative),
-            state.spec.rank_start,
-            state.spec.rank_end,
+            spec.rank_start,
+            spec.rank_end,
             DECREASES_REFUTED
-        )
-    {
-        return Option::None;
+        ) {
+            return Option::None;
+        }
     }
     let no_path = match conjunction(inout g, enabled, opposite(condition)) {
         Option::Some(v) => v,
@@ -1548,8 +1552,10 @@ fn path(
     let region_bytes = state.region_bytes;
     let revoked = state.revoked.len();
     let checkpoints = state.checkpoints.len();
+    let enclosing_loop = state.loop_index;
     if path(in l, inout state, inout g, inout memory, inout safety, yes, yes_path, stop)
         != Option::Some(true)
+        || state.loop_index != enclosing_loop
     {
         return Option::None;
     }
@@ -1564,6 +1570,12 @@ fn path(
     state.region_bytes = region_bytes;
     state.revoked.truncate(revoked);
     state.checkpoints.truncate(checkpoints);
+    // The true arm of a sequential loop closes against its own backedge.
+    // Its false arm leaves this induction scope before the next header.
+    if at_header && state.loops.len() > 1 {
+        state.loop_index = wrapping_add(state.loop_index, 1);
+        state.entered = false;
+    }
     path(in l, inout state, inout g, inout memory, inout safety, no, no_path, stop)
 }
 fn comparison_wire(
