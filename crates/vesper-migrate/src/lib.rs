@@ -295,13 +295,32 @@ pub enum SysParam {
 impl SysParam {
     /// Element, access and nullability of either slice form.
     pub fn slice_parts(&self) -> Option<(SysPointee, Access, bool)> {
-        match self {
-            Self::Slice { element, access } => Some((SysPointee::Scalar(*element), *access, false)),
-            Self::ElementSlice {
-                element,
-                access,
-                nullable,
-            } => Some((element.clone(), *access, *nullable)),
+        let param_kind = match self {
+            Self::Value(_) => 0u8,
+            Self::Slice { .. } => 1,
+            Self::Pointer { .. } => 2,
+            Self::ElementSlice { .. } => 3,
+        };
+        #[cfg(feature = "vesper-port")]
+        let slice_kind = crate::binding::migrate_sys_param_slice_kind(param_kind);
+        #[cfg(not(feature = "vesper-port"))]
+        let slice_kind = match param_kind {
+            1 => 1u8,
+            3 => 2,
+            _ => 0,
+        };
+        match (slice_kind, self) {
+            (1, Self::Slice { element, access }) => {
+                Some((SysPointee::Scalar(*element), *access, false))
+            }
+            (
+                2,
+                Self::ElementSlice {
+                    element,
+                    access,
+                    nullable,
+                },
+            ) => Some((element.clone(), *access, *nullable)),
             _ => None,
         }
     }
