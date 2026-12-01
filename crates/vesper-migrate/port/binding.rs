@@ -104,6 +104,7 @@ unsafe extern "C" {
     fn vesper_migrate_migrate_rust_is_copy_enum(is_named: i64, has_ok_carrier: i64) -> i64;
     fn vesper_migrate_migrate_rust_is_no_mangle_attr(path_ident: *mut u64, inner_tokens: *mut u64, has_inner_list: i64) -> i64;
     fn vesper_migrate_migrate_rust_item_action(item_kind: i64, is_public: i64, is_conditional: i64, is_inherent_impl: i64) -> i64;
+    fn vesper_migrate_migrate_rust_lifetime_may_retain(name: *mut u64, in_bounded: i64) -> i64;
     fn vesper_migrate_migrate_rust_local_path_action(is_local_path: i64, is_refused: i64, is_alias: i64, is_known_item: i64, has_args: i64) -> i64;
     fn vesper_migrate_migrate_rust_mod_action(is_pub_mod: i64, has_path: i64, is_conditional: i64, has_inline: i64, resolve: i64, flat_is_file: i64) -> i64;
     fn vesper_migrate_migrate_rust_note_targets_raw_ptr(name_matches: i64, is_raw_ptr: i64) -> i64;
@@ -965,6 +966,15 @@ pub fn migrate_rust_item_action(item_kind: u8, is_public: bool, is_conditional: 
     // every handle passed is owned or borrowed as its mode requires.
     let raw = unsafe { vesper_migrate_migrate_rust_item_action(item_kind as i64, is_public as i64, is_conditional as i64, is_inherent_impl as i64) };
     raw as u8
+}
+
+/// Calls `migrate_rust_lifetime_may_retain` of the Vesper library `migrate` (`vesper_migrate_migrate_rust_lifetime_may_retain`).
+pub fn migrate_rust_lifetime_may_retain(name: &[u8], in_bounded: bool) -> bool {
+    // SAFETY: `vesper_migrate_migrate_rust_lifetime_may_retain` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(name, |view_name| unsafe { vesper_migrate_migrate_rust_lifetime_may_retain(view_name, in_bounded as i64) });
+    raw != 0
 }
 
 /// Calls `migrate_rust_local_path_action` of the Vesper library `migrate` (`vesper_migrate_migrate_rust_local_path_action`).

@@ -651,9 +651,21 @@ impl Analyzer {
             Type::Reference(r) => (
                 2u8,
                 None,
-                r.lifetime
-                    .as_ref()
-                    .is_some_and(|l| l.ident == "static" || bounded.contains(&l.ident.to_string())),
+                r.lifetime.as_ref().is_some_and(|l| {
+                    let lname = l.ident.to_string();
+                    let in_bounded = bounded.contains(&lname);
+                    #[cfg(feature = "vesper-port")]
+                    {
+                        crate::binding::migrate_rust_lifetime_may_retain(
+                            lname.as_bytes(),
+                            in_bounded,
+                        )
+                    }
+                    #[cfg(not(feature = "vesper-port"))]
+                    {
+                        lname == "static" || in_bounded
+                    }
+                }),
                 false,
                 None,
             ),
@@ -1503,7 +1515,19 @@ impl Analyzer {
                         .as_ref()
                         .and_then(|(_, l)| l.as_ref())
                         .is_some_and(|l| {
-                            l.ident == "static" || bounded_lifetimes.contains(&l.ident.to_string())
+                            let lname = l.ident.to_string();
+                            let in_bounded = bounded_lifetimes.contains(&lname);
+                            #[cfg(feature = "vesper-port")]
+                            {
+                                crate::binding::migrate_rust_lifetime_may_retain(
+                                    lname.as_bytes(),
+                                    in_bounded,
+                                )
+                            }
+                            #[cfg(not(feature = "vesper-port"))]
+                            {
+                                lname == "static" || in_bounded
+                            }
                         });
                     raw.push(RawParam {
                         name: "self".into(),
