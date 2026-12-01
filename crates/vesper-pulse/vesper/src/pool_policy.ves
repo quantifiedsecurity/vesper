@@ -1,0 +1,75 @@
+//! The pool's scheduling policy: which queue a worker looks at next, and how
+//! much a steal takes. The Rust pool owns the queues themselves and asks these
+//! functions every decision, in the threaded run and the seeded one.
+
+/// Every this-many picks a worker serves the injector first, so external
+/// spawns are never starved by a busy local queue.
+const INJECTOR_PERIOD: u64 = 61;
+
+/// A worker takes at most this many fibers in a row from its LIFO slot
+/// before it looks at its queues.
+const MAX_LIFO_STREAK: u32 = 3;
+
+/// A steal never takes more than this many fibers (one returned to run, the
+/// rest moved to the thief's queue). crossbeam's batch limit.
+const MAX_STEAL_BATCH: u64 = 32;
+
+fn mod_u64(a: u64, b: u64) -> u64 {
+    if b == 0 {
+        return 0;
+    }
+    handle Fail[RuntimeError] in {
+        a % b
+    } with {
+        return x => x,
+        raise(e, k) => 0,
+    }
+}
+
+fn div_u64(a: u64, b: u64) -> u64 {
+    if b == 0 {
+        return 0;
+    }
+    handle Fail[RuntimeError] in {
+        a / b
+    } with {
+        return x => x,
+        raise(e, k) => 0,
+    }
+}
+
+/// Does the pick numbered `ticks` try the injector before anything else?
+pub fn serve_injector_first(ticks: u64) -> bool {
+    mod_u64(ticks, INJECTOR_PERIOD) == 0
+}
+
+/// May a worker that has taken `streak` fibers in a row from its LIFO slot
+/// take another?
+pub fn lifo_allowed(streak: u32) -> bool {
+    streak < MAX_LIFO_STREAK
+}
+
+/// Does the pick numbered `ticks` try the worker's pinned queue before its
+/// run queue? The two alternate, so neither starves the other.
+pub fn pinned_first(ticks: u64) -> bool {
+    mod_u64(ticks, 2) == 0
+}
+
+/// How many fibers beyond the one it runs a steal moves from a queue holding
+/// `len`: about half the queue, at most one batch.
+pub fn steal_extra(len: u64) -> u64 {
+    if len == 0 {
+        return 0;
+    }
+    let half = div_u64(wrapping_sub(len, 1), 2);
+    if half < wrapping_sub(MAX_STEAL_BATCH, 1) {
+        half
+    } else {
+        wrapping_sub(MAX_STEAL_BATCH, 1)
+    }
+}
+
+/// The `k`-th victim a thief tries, starting from `start`, among `workers`.
+pub fn steal_victim(start: u64, k: u64, workers: u64) -> u64 {
+    mod_u64(wrapping_add(start, k), workers)
+}

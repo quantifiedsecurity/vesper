@@ -27,3 +27,10 @@ pub(crate) mod pool_rng;
 #[rustfmt::skip]
 #[path = "../port/epoll_binding.rs"]
 pub(crate) mod epoll;
+
+// The pool policy's binding (`vesper/src/pool_policy.ves`), generated and
+// committed like the others.
+#[allow(unsafe_code, missing_docs, dead_code, clippy::all)]
+#[rustfmt::skip]
+#[path = "../port/pool_policy_binding.rs"]
+pub(crate) mod pool_policy;

@@ -44,6 +44,7 @@
 //! Rust ownership here is runtime evidence only; it is not an implementation
 //! of the Vesper source typing rules for portable fibers.
 use crate::driver::{CompletionDriver, Request};
+use crate::pool_policy as policy;
 use crate::pool_rng::Rng;
 use crate::scheduler::{Event, IoEvent, Resume, Step};
 use crossbeam_deque::{Injector, Steal, Stealer, Worker as Deque};
@@ -125,8 +126,6 @@ const OPEN: usize = 1 << (usize::BITS - 1);
 pub const MAX_WORKERS: usize = 1024;
 /// A worker gives up after this many consecutive failed polls.
 pub const MAX_POLL_FAILURES: u32 = 3;
-/// Consecutive LIFO-slot runs before the worker serves its queues again.
-const MAX_LIFO_STREAK: u32 = 3;
 
 impl PoolConfig {
     pub fn new(workers: usize) -> Self {
@@ -1034,19 +1033,24 @@ impl<C: Resume, D: CompletionDriver<Task<C>>> Worker<C, D> {
             return None;
         }
         self.stats.steal_attempts += 1;
-        let start = self.rng.below(n);
-        for k in 0..n {
-            let victim = (start + k) % n;
+        let start = self.rng.below(n) as u64;
+        for k in 0..n as u64 {
+            let victim = policy::steal_victim(start, k, n as u64) as usize;
             if victim == self.index {
                 continue;
             }
-            // Takes about half of the victim's queue (at most 32), runs the
-            // first and keeps the rest on this worker's deque.
+            // Takes about half of the victim's queue (at most one batch),
+            // runs the first and keeps the rest on this worker's deque.
+            let len = shared.workers[victim].stealer.len() as u64;
+            if len == 0 {
+                continue;
+            }
+            let limit = (policy::steal_extra(len) + 1) as usize;
             let before = self.local().len();
             let Some(first) = settle(|| {
                 shared.workers[victim]
                     .stealer
-                    .steal_batch_and_pop(self.local())
+                    .steal_batch_with_limit_and_pop(self.local(), limit)
             }) else {
                 continue;
             };
@@ -1062,14 +1066,14 @@ impl<C: Resume, D: CompletionDriver<Task<C>>> Worker<C, D> {
     fn next_job(&mut self, shared: &Shared<C>) -> Option<(Ready<C>, Option<usize>)> {
         self.ticks += 1;
         let me = &shared.workers[self.index];
-        // Every 61st pick serves the injector first, so external spawns are
-        // never starved by a busy local queue.
-        if self.ticks.is_multiple_of(61)
+        // Every so often a pick serves the injector first, so external spawns
+        // are never starved by a busy local queue.
+        if policy::serve_injector_first(self.ticks)
             && let Some(r) = settle(|| shared.injector.steal())
         {
             return Some((r, None));
         }
-        if self.lifo_streak < MAX_LIFO_STREAK
+        if policy::lifo_allowed(self.lifo_streak)
             && let Some(r) = me.take_lifo()
         {
             self.lifo_streak += 1;
@@ -1078,7 +1082,7 @@ impl<C: Resume, D: CompletionDriver<Task<C>>> Worker<C, D> {
         self.lifo_streak = 0;
         let local = || self.local().pop();
         let pinned = || me.pop_pinned();
-        let own = if self.ticks.is_multiple_of(2) {
+        let own = if policy::pinned_first(self.ticks) {
             pinned().or_else(local)
         } else {
             local().or_else(pinned)
