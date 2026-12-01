@@ -152,26 +152,46 @@ fn function_attributes<'a>(
             };
             match attr_tag {
                 1 => {
-                    if a.arguments.is_empty() {
-                        nonnull = NonnullAttr::All;
-                        continue;
-                    }
-                    let mut set = match std::mem::replace(&mut nonnull, NonnullAttr::None) {
-                        NonnullAttr::Indices(set) => set,
-                        NonnullAttr::All => {
-                            nonnull = NonnullAttr::All;
-                            continue;
-                        }
-                        NonnullAttr::None => BTreeSet::new(),
+                    let current_kind = match &nonnull {
+                        NonnullAttr::None => 0u8,
+                        NonnullAttr::All => 1,
+                        NonnullAttr::Indices(_) => 2,
                     };
-                    for arg in &a.arguments {
-                        let i = eval(&arg.node, consts)
-                            .and_then(|v| usize::try_from(v).ok())
-                            .filter(|v| *v >= 1)
-                            .ok_or("`nonnull` arguments must be 1-based parameter indices")?;
-                        set.insert(i);
+                    #[cfg(feature = "vesper-port")]
+                    let step = crate::binding::migrate_c_nonnull_attr_step(
+                        current_kind,
+                        a.arguments.is_empty(),
+                    );
+                    #[cfg(not(feature = "vesper-port"))]
+                    let step = if a.arguments.is_empty() {
+                        0u8
+                    } else if current_kind == 1 {
+                        1
+                    } else {
+                        2
+                    };
+                    match step {
+                        0 => {
+                            nonnull = NonnullAttr::All;
+                        }
+                        1 => {}
+                        _ => {
+                            let mut set = match std::mem::replace(&mut nonnull, NonnullAttr::None) {
+                                NonnullAttr::Indices(set) => set,
+                                _ => BTreeSet::new(),
+                            };
+                            for arg in &a.arguments {
+                                let i = eval(&arg.node, consts)
+                                    .and_then(|v| usize::try_from(v).ok())
+                                    .filter(|v| *v >= 1)
+                                    .ok_or(
+                                        "`nonnull` arguments must be 1-based parameter indices",
+                                    )?;
+                                set.insert(i);
+                            }
+                            nonnull = NonnullAttr::Indices(set);
+                        }
                     }
-                    nonnull = NonnullAttr::Indices(set);
                 }
                 2 => returns_nonnull = true,
                 _ => {}

@@ -28,6 +28,7 @@ unsafe extern "C" {
     fn vesper_migrate_migrate_c_eval_unary(is_minus: i64, v: i64, out_val: *mut u64) -> i64;
     fn vesper_migrate_migrate_c_fn_proto_check(is_variadic: i64, param_count: i64, param_limit: i64, void_list: i64) -> i64;
     fn vesper_migrate_migrate_c_int_specifiers(tags: *mut u64) -> i64;
+    fn vesper_migrate_migrate_c_nonnull_attr_step(current_kind: i64, empty_args: i64) -> i64;
     fn vesper_migrate_migrate_c_nullability(tags: *mut u64) -> i64;
     fn vesper_migrate_migrate_c_render_ret(ret_class: i64, scalar_name: *mut u64, out: *mut u64) -> i64;
     fn vesper_migrate_migrate_c_resolve_nonnull(is_pointer: *mut u64, qual_nullability: *mut u64, nonnull_all: i64, nonnull_indices: *mut u64, out_nonnull: *mut u64) -> i64;
@@ -241,6 +242,15 @@ pub fn migrate_c_int_specifiers(tags: &[u8]) -> u8 {
     // pointer is a live, writable buffer of the size the ABI requires, and
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_slice(tags, |view_tags| unsafe { vesper_migrate_migrate_c_int_specifiers(view_tags) });
+    raw as u8
+}
+
+/// Calls `migrate_c_nonnull_attr_step` of the Vesper library `migrate` (`vesper_migrate_migrate_c_nonnull_attr_step`).
+pub fn migrate_c_nonnull_attr_step(current_kind: u8, empty_args: bool) -> u8 {
+    // SAFETY: `vesper_migrate_migrate_c_nonnull_attr_step` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_migrate_migrate_c_nonnull_attr_step(current_kind as i64, empty_args as i64) };
     raw as u8
 }
 
