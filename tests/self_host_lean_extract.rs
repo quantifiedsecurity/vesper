@@ -1328,7 +1328,6 @@ fn lowering_input_full(world: &World) -> Option<Vec<u8>> {
             section.push(enc.ty(ty));
         }
     }
-    lean_words::push_ast_and_effects(&mut enc, world, true, false, &mut section);
     let world_section = enc.world(world);
     if enc.unfit {
         return None;

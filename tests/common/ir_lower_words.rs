@@ -480,7 +480,12 @@ impl<'a> Lw<'a> {
                 X_RETURN
             }
             ExprKind::Continue => X_CONTINUE,
-            ExprKind::Closure { params, body, .. } => {
+            ExprKind::Closure {
+                params,
+                body,
+                effects,
+                ..
+            } => {
                 let b = self.expr(body);
                 w.push(self.payload(e));
                 w.push(params.len() as u64);
@@ -489,6 +494,7 @@ impl<'a> Lw<'a> {
                 }
                 w.push(b);
                 self.moves(key, &mut w);
+                w.push(self.enc.ty(&Type::Row(effects.clone())));
                 X_CLOSURE
             }
             ExprKind::Handle {

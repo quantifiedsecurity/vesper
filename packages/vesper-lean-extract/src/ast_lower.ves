@@ -1,0 +1,2124 @@
+// Builds `Ast` (ast.ves) directly from `@vesper/place-ir-lower::L` so the
+// driver-side lowering path needs no separate AST word section from Rust.
+
+use @vesper/check-data::input::{Ctx};
+use @vesper/check-data::names::{Names};
+use @vesper/check-data::types::{Types, TyKind, TyMode, TyPass, default_type, display};
+use @vesper/check-data::util::{add, inc, n32, u32_at, u64_at, u8_at, w};
+use @vesper/check-data::world::{set_by_symbol};
+use @vesper/place-ir::codes::{Lit, Pat};
+use @vesper/place-ir-lower::ast::{
+    Ast as LowerAst,
+    BLOCK_STATEMENT_PATTERN_OFFSET,
+    BLOCK_STATEMENT_VALUE_OFFSET,
+    BLOCK_STATEMENT_WORDS,
+    CALL_ARG_VALUE_OFFSET,
+    CALL_ARG_WORDS,
+    Cl,
+    Ef,
+    Eop,
+    Ex,
+    FnR,
+    Hd,
+    MATCH_ROW_WORDS,
+    PathR,
+    Pm,
+    Pt,
+};
+use @vesper/place-ir-lower::lower::{L, clause_free_names, closure_free_names, free_names_new};
+use @vesper/place-ir-lower::ops::{is_seq_type, is_slice_type, resolve_seq_call, resolve_tiled};
+use self::ast::{
+    Ast,
+    EffDecl,
+    EffOp,
+    EffParam,
+    L_BOOL,
+    L_FLOAT,
+    L_INT,
+    L_STRING,
+    L_WIDE,
+    NONE,
+    NONE32,
+    PK_BIND,
+    PK_CTOR,
+    PK_LITERAL,
+    PK_TUPLE,
+    PK_WILD,
+    Q_AS_SLICE,
+    Q_CLEAR,
+    Q_EXTEND,
+    Q_FINISH,
+    Q_GET,
+    Q_LAST,
+    Q_LEN,
+    Q_NEW,
+    Q_POP,
+    Q_PUSH,
+    Q_RESERVE,
+    Q_SET,
+    Q_SUB_SLICE,
+    Q_TRUNCATE,
+    Q_TRY_GET,
+    Q_TRY_SET,
+    Q_WITH_CAPACITY,
+    Range,
+    SrcFn,
+    TO_COL_GET,
+    TO_COL_SET,
+    TO_GET,
+    TO_LEN,
+    TO_LOAD_TILE_VEC,
+    TO_NEW,
+    TO_PUSH,
+    TO_SET,
+    TO_TILE_COUNT,
+    TO_WITH_CAPACITY,
+    TO_WITH_REGION,
+    X_ASSIGN,
+    X_BINARY,
+    X_BLOCK,
+    X_CALL,
+    X_CLOSURE,
+    X_FIELD,
+    X_HANDLE,
+    X_IF,
+    X_INDEX,
+    X_LITERAL,
+    X_LOOP,
+    X_MATCH,
+    X_NAME,
+    X_STRUCT,
+    X_TRY,
+    X_TUPLE,
+    X_UNARY,
+};
+
+// LowerAst expression kinds not in `self::ast`.
+const LOWER_X_FOR: u8 = 16;
+const LOWER_X_RANGE: u8 = 17;
+const LOWER_X_BREAK: u8 = 18;
+const LOWER_X_CONTINUE: u8 = 19;
+const LOWER_X_RETURN: u8 = 20;
+
+const UNSUPPORTED_RANGE_PAT: u64 = 5;
+const LOW_BYTE_MASK: u64 = 255;
+
+const STMT_EXPR: u64 = 0;
+const STMT_LET: u64 = 1;
+
+const INDEX_NONE: u64 = 0;
+const INDEX_ELEM: u64 = 1;
+const INDEX_INTERVAL: u64 = 3;
+const INDEX_REFUSAL: u64 = 4;
+
+const ROUTE_NONE: u64 = 0;
+const ROUTE_CODE: u64 = 1;
+const ROUTE_REFUSAL: u64 = 2;
+
+const PLACE_NONE: u64 = 0;
+const PLACE_RECEIVER: u64 = 1;
+const PLACE_FIRST_ARG: u64 = 2;
+
+const HANDLE_ENTRY_NAME: u64 = 1;
+const HANDLE_ENTRY_METHOD: u64 = 2;
+const HANDLE_ENTRY_OTHER: u64 = 3;
+
+const INOUT_SLICE_MSG: Str = "Lean extraction does not model inout Slice arguments: they write through to their sequence";
+const STR_SUBSTR_MSG: Str = "Lean extraction does not model the string operation 'substr' yet (strings are modeled as Lean String literals only)";
+const FLOAT_REFUSAL_PREFIX: Str = "Lean extraction does not model the float intrinsic '";
+const FLOAT_REFUSAL_SUFFIX: Str = "' yet (vesper.float.ieee754/1: only + - * /, negation and comparisons of f32 and f64 are modeled)";
+
+fn intern_str(inout ctx: Ctx, in s: Str) -> u32 {
+    ctx.names.intern(in s.as_bytes())
+}
+
+fn spells(in names: Names, sym: u32, in s: Str) -> bool {
+    names.spells(sym, in s.as_bytes())
+}
+
+fn has_prefix_str(in names: Names, sym: u32, in s: Str) -> bool {
+    names.has_prefix(sym, in s.as_bytes())
+}
+
+fn sym_ends_with(in names: Names, sym: u32, in suffix: Slice[u8]) -> bool {
+    let n = names.size(sym);
+    let m = suffix.len();
+    if n < m {
+        return false;
+    }
+    let start = wrapping_sub(n, m);
+    for i in 0..m {
+        if names.byte(sym, add(start, i)) != suffix.try_get(i).unwrap_or(0) {
+            return false;
+        }
+    }
+    true
+}
+
+fn effectful_arrow(in types: Types, ty: u32) -> bool {
+    if ty == NONE32 {
+        return false;
+    }
+    let node = types.node(ty);
+    if node.kind == TyKind::Fn {
+        let row = types.row(node.r2);
+        if row.n > 0 || row.tail != 0 {
+            return true;
+        }
+        for i in 0..w(node.n) {
+            if effectful_arrow(in types, types.arg(ty, i)) {
+                return true;
+            }
+        }
+        return effectful_arrow(in types, node.r);
+    }
+    if node.kind == TyKind::Named || node.kind == TyKind::Tuple {
+        for i in 0..w(node.n) {
+            if effectful_arrow(in types, types.arg(ty, i)) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn row_holder(inout types: Types, effects_row: u32) -> u32 {
+    let empty_items = ChunkSeq::new[u32]();
+    let empty_passes = ChunkSeq::new[u8]();
+    types.mk_with(
+        TyKind::Fn,
+        TyMode::Affine,
+        0,
+        in empty_items,
+        in empty_passes,
+        types.unit,
+        effects_row,
+        0
+    )
+}
+
+fn expr_type_word(inout ctx: Ctx, s0: u64, s1: u64) -> u64 {
+    let ty = ctx.world.expr_type(s0, s1);
+    if ty == NONE32 {
+        NONE
+    } else {
+        w(default_type(inout ctx.types, ty))
+    }
+}
+
+fn expr_type_id(inout ctx: Ctx, s0: u64, s1: u64) -> u32 {
+    let ty = ctx.world.expr_type(s0, s1);
+    if ty == NONE32 {
+        NONE32
+    } else {
+        default_type(inout ctx.types, ty)
+    }
+}
+
+fn is_box_pattern(in ctx: Ctx, in lower: LowerAst, pt: Pt) -> bool {
+    if !ctx.world.box_active || pt.kind != Pat::Constructor || pt.n != 1 {
+        return false;
+    }
+    let is_box_name = spells(in ctx.names, n32(pt.a), in "Box")
+        || spells(in ctx.names, n32(pt.a), in "Box::Box");
+    if !is_box_name {
+        return false;
+    }
+    let field0 = n32(u64_at(in lower.pxs, pt.b));
+    spells(in ctx.names, field0, in "0")
+}
+
+fn push_pattern(in ctx: Ctx, in lower: LowerAst, pt: Pt, inout r#out: ChunkSeq[u64]) {
+    let kind = widen_u64(pt.kind);
+    r#out.push(kind);
+    r#out.push(pt.s0);
+    r#out.push(pt.s1);
+    r#out.push(
+        if is_box_pattern(in ctx, in lower, pt) {
+            1
+        } else {
+            0
+        }
+    );
+    if kind == PK_BIND {
+        r#out.push(w(n32(pt.a)));
+    } else if kind == PK_LITERAL {
+        r#out.push(pt.a);
+        r#out.push(pt.b);
+        r#out.push(pt.c);
+    } else if kind == PK_TUPLE {
+        r#out.push(pt.n);
+        for i in 0..pt.n {
+            r#out.push(u64_at(in lower.pxs, add(pt.b, i)));
+        }
+    } else if kind == PK_CTOR {
+        r#out.push(pt.a);
+        r#out.push(pt.c);
+        r#out.push(pt.n);
+        let pairs = add(pt.n, pt.n);
+        for i in 0..pairs {
+            r#out.push(u64_at(in lower.pxs, add(pt.b, i)));
+        }
+    }
+}
+
+fn seq_code_from_label(in names: Names, label: u32) -> u64 {
+    if spells(in names, label, in "New") {
+        return Q_NEW;
+    }
+    if spells(in names, label, in "WithCapacity") {
+        return Q_WITH_CAPACITY;
+    }
+    if spells(in names, label, in "Len") || spells(in names, label, in "SliceLen") {
+        return Q_LEN;
+    }
+    if spells(in names, label, in "Push") {
+        return Q_PUSH;
+    }
+    if spells(in names, label, in "Pop") {
+        return Q_POP;
+    }
+    if spells(in names, label, in "Get") || spells(in names, label, in "SliceGet") {
+        return Q_GET;
+    }
+    if spells(in names, label, in "Set") {
+        return Q_SET;
+    }
+    if spells(in names, label, in "TryGet") {
+        return Q_TRY_GET;
+    }
+    if spells(in names, label, in "Last") {
+        return Q_LAST;
+    }
+    if spells(in names, label, in "TrySet") {
+        return Q_TRY_SET;
+    }
+    if spells(in names, label, in "Clear") {
+        return Q_CLEAR;
+    }
+    if spells(in names, label, in "Truncate") {
+        return Q_TRUNCATE;
+    }
+    if spells(in names, label, in "Reserve") {
+        return Q_RESERVE;
+    }
+    if spells(in names, label, in "Extend") {
+        return Q_EXTEND;
+    }
+    if spells(in names, label, in "Finish") {
+        return Q_FINISH;
+    }
+    if spells(in names, label, in "AsSlice") {
+        return Q_AS_SLICE;
+    }
+    if spells(in names, label, in "SubSlice") {
+        return Q_SUB_SLICE;
+    }
+    0
+}
+
+fn str_op_name(in names: Names, label: u32) -> Str {
+    if spells(in names, label, in "Str(Len)") {
+        return "len";
+    }
+    if spells(in names, label, in "Str(ByteAt)") {
+        return "byte_at";
+    }
+    if spells(in names, label, in "Str(TryByteAt)") {
+        return "try_byte_at";
+    }
+    if spells(in names, label, in "Str(AsStr)") {
+        return "as_str";
+    }
+    if spells(in names, label, in "Str(AsBytes)") {
+        return "as_bytes";
+    }
+    if spells(in names, label, in "Str(PushStr)") {
+        return "push_str";
+    }
+    if spells(in names, label, in "Str(PushChar)") {
+        return "push_char";
+    }
+    if spells(in names, label, in "Str(Clear)") {
+        return "clear";
+    }
+    if spells(in names, label, in "Str(Reserve)") {
+        return "reserve";
+    }
+    ""
+}
+
+fn seq_unsupported_name(in names: Names, label: u32) -> Str {
+    if has_prefix_str(in names, label, in "CopyFrom") {
+        return "copy_from";
+    }
+    if has_prefix_str(in names, label, in "CopyWithin") {
+        return "copy_within";
+    }
+    if spells(in names, label, in "Fill") {
+        return "fill";
+    }
+    if spells(in names, label, in "Resize") {
+        return "resize";
+    }
+    if has_prefix_str(in names, label, in "FillRange") {
+        return "fill_range";
+    }
+    if has_prefix_str(in names, label, in "ExtendFromWithin") {
+        return "extend_from_within";
+    }
+    if spells(in names, label, in "ExtendReversed") {
+        return "extend_reversed";
+    }
+    if spells(in names, label, in "Swap") {
+        return "swap";
+    }
+    if spells(in names, label, in "Replace") {
+        return "replace";
+    }
+    if spells(in names, label, in "SumBe16") {
+        return "sum_be16";
+    }
+    if spells(in names, label, in "BytesEq") {
+        return "bytes_eq";
+    }
+    if spells(in names, label, in "BytesCmp") {
+        return "bytes_cmp";
+    }
+    if spells(in names, label, in "FindByte") {
+        return "find_byte";
+    }
+    if spells(in names, label, in "FindEither") {
+        return "find_either";
+    }
+    if spells(in names, label, in "FindNotIn") {
+        return "find_not_in";
+    }
+    if has_prefix_str(in names, label, in "AtomicLoad") {
+        return "atomic_load";
+    }
+    if has_prefix_str(in names, label, in "AtomicStore") {
+        return "atomic_store";
+    }
+    if spells(in names, label, in "EqIgnoreAsciiCase") {
+        return "eq_ignore_ascii_case";
+    }
+    if has_prefix_str(in names, label, in "MakeAsciiLowercase") {
+        return "make_ascii_lowercase";
+    }
+    if spells(in names, label, in "ExtendAsciiLowercase") {
+        return "extend_ascii_lowercase";
+    }
+    ""
+}
+
+fn push_bytes(in s: Str, inout r#out: ChunkSeq[u8]) {
+    let b = s.as_bytes();
+    for i in 0..b.len() {
+        r#out.push(b.try_get(i).unwrap_or(0));
+    }
+}
+
+fn is_text_ty(in ctx: Ctx, ty: u32) -> bool {
+    ty != NONE32
+        && ctx.types.kind(ty) == TyKind::Named
+        && ctx.types.arity(ty) == 0
+        && (ctx.types.name(ty) == ctx.world.k.str_ || ctx.types.name(ty) == ctx.world.k.string)
+}
+
+fn push_seq_refusal(inout ctx: Ctx, label: u32, first_ty: u32, inout r#out: ChunkSeq[u64]) {
+    if has_prefix_str(in ctx.names, label, in "Str(") {
+        let op = str_op_name(in ctx.names, label);
+        let mut msg = ChunkSeq::new[u8]();
+        push_bytes(in "Lean extraction does not model the string operation '", inout msg);
+        push_bytes(in op, inout msg);
+        push_bytes(in "' yet (strings are modeled as Lean String literals only)", inout msg);
+        let sym = ctx.names.intern(in msg.as_slice());
+        r#out.push(ROUTE_REFUSAL);
+        r#out.push(w(sym));
+        return;
+    }
+    if spells(in ctx.names, label, in "SliceSet")
+        || (spells(in ctx.names, label, in "TrySet") && is_slice_type(in ctx, first_ty))
+    {
+        let sym = intern_str(inout ctx, in INOUT_SLICE_MSG);
+        r#out.push(ROUTE_REFUSAL);
+        r#out.push(w(sym));
+        return;
+    }
+    if spells(in ctx.names, label, in "SubSlice") && is_text_ty(in ctx, first_ty) {
+        let sym = intern_str(inout ctx, in STR_SUBSTR_MSG);
+        r#out.push(ROUTE_REFUSAL);
+        r#out.push(w(sym));
+        return;
+    }
+    let unsup = seq_unsupported_name(in ctx.names, label);
+    if unsup.as_bytes().len() > 0 {
+        let mut msg = ChunkSeq::new[u8]();
+        push_bytes(in "the Lean model of sequences has no ChunkSeq::", inout msg);
+        push_bytes(in unsup, inout msg);
+        push_bytes(in " yet", inout msg);
+        let sym = ctx.names.intern(in msg.as_slice());
+        r#out.push(ROUTE_REFUSAL);
+        r#out.push(w(sym));
+        return;
+    }
+    let code = seq_code_from_label(in ctx.names, label);
+    if code != 0 {
+        r#out.push(ROUTE_CODE);
+        r#out.push(code);
+    } else {
+        r#out.push(ROUTE_NONE);
+        r#out.push(0);
+    }
+}
+
+fn push_seq_route(
+    inout ctx: Ctx,
+    in lower: LowerAst,
+    ex: Ex,
+    callee: Ex,
+    inout r#out: ChunkSeq[u64]
+) {
+    let res = resolve_seq_call(inout ctx, in lower, ex, callee, false);
+    if !res.matched {
+        r#out.push(ROUTE_NONE);
+        r#out.push(0);
+        return;
+    }
+    let mut first_ty = NONE32;
+    if widen_u64(callee.kind) == X_FIELD {
+        let base = lower.ex(callee.a);
+        first_ty = expr_type_id(inout ctx, base.s0, base.s1);
+    } else if ex.n > 0 {
+        let arg0 = lower.ex(lower.x(add(ex.b, CALL_ARG_VALUE_OFFSET)));
+        first_ty = expr_type_id(inout ctx, arg0.s0, arg0.s1);
+    }
+    push_seq_refusal(inout ctx, res.label, first_ty, inout r#out);
+}
+
+fn is_tiled_seq_ty(in ctx: Ctx, ty: u32) -> bool {
+    ty != NONE32
+        && ctx.types.kind(ty) == TyKind::Named
+        && ctx.types.name(ty) == ctx.world.k.tiled_seq
+        && (ctx.types.arity(ty) == 1 || ctx.types.arity(ty) == 2)
+}
+
+fn parse_decimal_after(in names: Names, sym: u32, start: u64) -> u64 {
+    let mut val: u64 = 0;
+    let n = names.size(sym);
+    for i in start..n {
+        let c = names.byte(sym, i);
+        if c >= 48 && c <= 57 {
+            val = add(wrapping_mul(val, 10), widen_u64(wrapping_sub(c, 48)));
+        } else {
+            break;
+        }
+    }
+    val
+}
+
+const TILE_COUNT_PREFIX_LEN: u64 = 24;
+
+fn push_tiled_route(
+    inout ctx: Ctx,
+    in lower: LowerAst,
+    ex: Ex,
+    callee: Ex,
+    inout r#out: ChunkSeq[u64]
+) {
+    let mut name: u32 = NONE32;
+    let mut receiver: u64 = NONE;
+    if widen_u64(callee.kind) == X_NAME {
+        name = n32(callee.a);
+    } else if widen_u64(callee.kind) == X_FIELD {
+        let base = lower.ex(callee.a);
+        let base_ty = expr_type_id(inout ctx, base.s0, base.s1);
+        if is_tiled_seq_ty(in ctx, base_ty) {
+            name = n32(callee.b);
+            receiver = callee.a;
+        }
+    }
+    if name == NONE32 {
+        r#out.push(0);
+        r#out.push(0);
+        r#out.push(0);
+        r#out.push(0);
+        return;
+    }
+    let res = resolve_tiled(inout ctx, in lower, ex, name, receiver);
+    if !res.matched {
+        r#out.push(0);
+        r#out.push(0);
+        r#out.push(0);
+        r#out.push(0);
+        return;
+    }
+    let label = res.label;
+    let mut code: u64 = 0;
+    let mut extra: u64 = 0;
+    let mut skip_first: u64 = 0;
+    let mut creates = false;
+    if has_prefix_str(in ctx.names, label, in "New ") {
+        code = TO_NEW;
+        creates = true;
+    } else if has_prefix_str(in ctx.names, label, in "WithCapacity ") {
+        code = TO_WITH_CAPACITY;
+        creates = true;
+    } else if has_prefix_str(in ctx.names, label, in "WithRegion ") {
+        code = TO_WITH_REGION;
+        skip_first = 1;
+        creates = true;
+    } else if spells(in ctx.names, label, in "Len") {
+        code = TO_LEN;
+    } else if has_prefix_str(in ctx.names, label, in "TileCount { tile_width: ") {
+        code = TO_TILE_COUNT;
+        extra = parse_decimal_after(in ctx.names, label, TILE_COUNT_PREFIX_LEN);
+    } else if has_prefix_str(in ctx.names, label, in "Get ") {
+        code = TO_GET;
+    } else if has_prefix_str(in ctx.names, label, in "ColGet ") {
+        code = TO_COL_GET;
+        extra = w(res.receiver_proj);
+    } else if has_prefix_str(in ctx.names, label, in "Push ") {
+        code = TO_PUSH;
+    } else if has_prefix_str(in ctx.names, label, in "Set ") {
+        code = TO_SET;
+    } else if has_prefix_str(in ctx.names, label, in "ColSet ") {
+        code = TO_COL_SET;
+        extra = w(res.receiver_proj);
+    } else if has_prefix_str(in ctx.names, label, in "LoadTileVec ") {
+        code = TO_LOAD_TILE_VEC;
+    }
+    let place = if receiver != NONE {
+        PLACE_RECEIVER
+    } else if !creates && ex.n > 0 {
+        PLACE_FIRST_ARG
+    } else {
+        PLACE_NONE
+    };
+    r#out.push(code);
+    r#out.push(extra);
+    r#out.push(skip_first);
+    r#out.push(place);
+}
+
+fn is_float_intrinsic(in names: Names, sym: u32) -> bool {
+    if spells(in names, sym, in "sqrt_f32")
+        || spells(in names, sym, in "sqrt_f64")
+        || spells(in names, sym, in "abs_f32")
+        || spells(in names, sym, in "abs_f64")
+        || spells(in names, sym, in "min_f32")
+        || spells(in names, sym, in "min_f64")
+        || spells(in names, sym, in "max_f32")
+        || spells(in names, sym, in "max_f64")
+        || spells(in names, sym, in "floor_f32")
+        || spells(in names, sym, in "floor_f64")
+        || spells(in names, sym, in "ceil_f32")
+        || spells(in names, sym, in "ceil_f64")
+        || spells(in names, sym, in "round_f32")
+        || spells(in names, sym, in "round_f64")
+        || spells(in names, sym, in "trunc_f32")
+        || spells(in names, sym, in "trunc_f64")
+        || spells(in names, sym, in "fma_f32")
+        || spells(in names, sym, in "fma_f64")
+        || spells(in names, sym, in "f32_to_bits")
+        || spells(in names, sym, in "f64_to_bits")
+        || spells(in names, sym, in "f32_from_bits")
+        || spells(in names, sym, in "f64_from_bits")
+        || spells(in names, sym, in "i64_to_f32")
+        || spells(in names, sym, in "i64_to_f64")
+        || spells(in names, sym, in "u64_to_f32")
+        || spells(in names, sym, in "u64_to_f64")
+        || spells(in names, sym, in "f32_to_i64")
+        || spells(in names, sym, in "f64_to_i64")
+        || spells(in names, sym, in "f32_to_u64")
+        || spells(in names, sym, in "f64_to_u64")
+        || spells(in names, sym, in "f32_to_f64")
+        || spells(in names, sym, in "f64_to_f32")
+        || spells(in names, sym, in "sin_f32")
+        || spells(in names, sym, in "sin_f64")
+        || spells(in names, sym, in "cos_f32")
+        || spells(in names, sym, in "cos_f64")
+        || spells(in names, sym, in "tan_f32")
+        || spells(in names, sym, in "tan_f64")
+        || spells(in names, sym, in "asin_f32")
+        || spells(in names, sym, in "asin_f64")
+        || spells(in names, sym, in "acos_f32")
+        || spells(in names, sym, in "acos_f64")
+        || spells(in names, sym, in "atan_f32")
+        || spells(in names, sym, in "atan_f64")
+        || spells(in names, sym, in "atan2_f32")
+        || spells(in names, sym, in "atan2_f64")
+        || spells(in names, sym, in "exp_f32")
+        || spells(in names, sym, in "exp_f64")
+        || spells(in names, sym, in "exp2_f32")
+        || spells(in names, sym, in "exp2_f64")
+        || spells(in names, sym, in "ln_f32")
+        || spells(in names, sym, in "ln_f64")
+        || spells(in names, sym, in "log2_f32")
+        || spells(in names, sym, in "log2_f64")
+        || spells(in names, sym, in "log10_f32")
+        || spells(in names, sym, in "log10_f64")
+        || spells(in names, sym, in "pow_f32")
+        || spells(in names, sym, in "pow_f64")
+        || spells(in names, sym, in "sinh_f32")
+        || spells(in names, sym, in "sinh_f64")
+        || spells(in names, sym, in "cosh_f32")
+        || spells(in names, sym, in "cosh_f64")
+        || spells(in names, sym, in "tanh_f32")
+        || spells(in names, sym, in "tanh_f64")
+    {
+        return true;
+    }
+    false
+}
+
+fn is_int_conv_or_rot(in names: Names, sym: u32) -> bool {
+    if has_prefix_str(in names, sym, in "widen_")
+        || has_prefix_str(in names, sym, in "narrow_")
+        || has_prefix_str(in names, sym, in "wrapping_")
+        || has_prefix_str(in names, sym, in "cast_")
+        || has_prefix_str(in names, sym, in "sign_extend_")
+        || has_prefix_str(in names, sym, in "zero_extend_")
+        || spells(in names, sym, in "rotate_left_u8")
+        || spells(in names, sym, in "rotate_left_u16")
+        || spells(in names, sym, in "rotate_left_u32")
+        || spells(in names, sym, in "rotate_left_u64")
+        || spells(in names, sym, in "rotate_right_u8")
+        || spells(in names, sym, in "rotate_right_u16")
+        || spells(in names, sym, in "rotate_right_u32")
+        || spells(in names, sym, in "rotate_right_u64")
+    {
+        // Note: `wrapping_add`/`wrapping_sub`/`wrapping_mul`/`wrapping_shl` etc. are wrapping intrinsics,
+        // while `wrapping_i8`..`wrapping_u64` are conversions. `wrapping_op` handles the operators.
+        if spells(in names, sym, in "widen_i16")
+            || spells(in names, sym, in "widen_i32")
+            || spells(in names, sym, in "widen_i64")
+            || spells(in names, sym, in "widen_u16")
+            || spells(in names, sym, in "widen_u32")
+            || spells(in names, sym, in "widen_u64")
+            || spells(in names, sym, in "narrow_i8")
+            || spells(in names, sym, in "narrow_i16")
+            || spells(in names, sym, in "narrow_i32")
+            || spells(in names, sym, in "narrow_u8")
+            || spells(in names, sym, in "narrow_u16")
+            || spells(in names, sym, in "narrow_u32")
+            || spells(in names, sym, in "wrapping_i8")
+            || spells(in names, sym, in "wrapping_i16")
+            || spells(in names, sym, in "wrapping_i32")
+            || spells(in names, sym, in "wrapping_u8")
+            || spells(in names, sym, in "wrapping_u16")
+            || spells(in names, sym, in "wrapping_u32")
+            || spells(in names, sym, in "cast_i8")
+            || spells(in names, sym, in "cast_i16")
+            || spells(in names, sym, in "cast_i32")
+            || spells(in names, sym, in "cast_i64")
+            || spells(in names, sym, in "cast_u8")
+            || spells(in names, sym, in "cast_u16")
+            || spells(in names, sym, in "cast_u32")
+            || spells(in names, sym, in "cast_u64")
+            || spells(in names, sym, in "sign_extend_i8")
+            || spells(in names, sym, in "sign_extend_i16")
+            || spells(in names, sym, in "sign_extend_i32")
+            || spells(in names, sym, in "zero_extend_u8")
+            || spells(in names, sym, in "zero_extend_u16")
+            || spells(in names, sym, in "zero_extend_u32")
+            || has_prefix_str(in names, sym, in "rotate_")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn wrapping_intrinsic_op(in names: Names, sym: u32) -> Str {
+    if spells(in names, sym, in "wrapping_add") {
+        return "+";
+    }
+    if spells(in names, sym, in "wrapping_sub") {
+        return "-";
+    }
+    if spells(in names, sym, in "wrapping_mul") {
+        return "*";
+    }
+    ""
+}
+
+fn push_name_class(inout ctx: Ctx, sym: u32, inout r#out: ChunkSeq[u64]) {
+    let float_word = if is_float_intrinsic(in ctx.names, sym) {
+        let mut msg = ChunkSeq::new[u8]();
+        push_bytes(in FLOAT_REFUSAL_PREFIX, inout msg);
+        ctx.names.write(sym, inout msg);
+        push_bytes(in FLOAT_REFUSAL_SUFFIX, inout msg);
+        w(ctx.names.intern(in msg.as_slice()))
+    } else {
+        NONE
+    };
+    let int_word: u64 = if is_int_conv_or_rot(in ctx.names, sym) {
+        1
+    } else {
+        0
+    };
+    let wrap_op = wrapping_intrinsic_op(in ctx.names, sym);
+    let wrap_word = if wrap_op.as_bytes().len() > 0 {
+        w(intern_str(inout ctx, in wrap_op))
+    } else {
+        NONE
+    };
+    let boxed: u64 = if spells(in ctx.names, sym, in "Box::new")
+        || spells(in ctx.names, sym, in "Box::new_in_caller")
+    {
+        1
+    } else {
+        0
+    };
+    r#out.push(float_word);
+    r#out.push(int_word);
+    r#out.push(wrap_word);
+    r#out.push(boxed);
+}
+
+fn is_open_type(in types: Types, ty: u32) -> bool {
+    if ty == NONE32 {
+        return true;
+    }
+    let node = types.node(ty);
+    if node.kind == TyKind::Infer || node.kind == TyKind::Row || node.kind == TyKind::Fn {
+        return true;
+    }
+    if node.kind == TyKind::Named || node.kind == TyKind::Tuple {
+        for i in 0..w(node.n) {
+            if is_open_type(in types, types.arg(ty, i)) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn call_instance_key(inout ctx: Ctx, in lower: LowerAst, ex: Ex) -> u64 {
+    if ex.m == 0 {
+        return NONE;
+    }
+    let callee = lower.ex(ex.a);
+    if widen_u64(callee.kind) != X_NAME {
+        return NONE;
+    }
+    let sym = n32(callee.a);
+    let n = ctx.names.size(sym);
+    let mut split: u64 = n;
+    let mut i: u64 = 0;
+    while add(i, 1) < n {
+        if ctx.names.byte(sym, i) == 58 && ctx.names.byte(sym, inc(i)) == 58 {
+            split = i;
+            break;
+        }
+        i = inc(i);
+    }
+    if split == n {
+        return NONE;
+    }
+    let mut eff_buf = ChunkSeq::new[u8]();
+    for j in 0..split {
+        eff_buf.push(ctx.names.byte(sym, j));
+    }
+    let eff_sym = ctx.names.lookup(in eff_buf.as_slice());
+    if eff_sym == NONE32 || lower.effect_index(eff_sym) == NONE {
+        return NONE;
+    }
+    for j in 0..ex.m {
+        let ty = n32(lower.x(add(ex.c, j)));
+        if is_open_type(in ctx.types, ty) {
+            return NONE;
+        }
+    }
+    let mut out_bytes = ChunkSeq::new[u8]();
+    push_bytes(in "$effect:", inout out_bytes);
+    for j in 0..split {
+        out_bytes.push(ctx.names.byte(sym, j));
+    }
+    out_bytes
+        .push(91); // '['
+    for j in 0..ex.m {
+        if j > 0 {
+            out_bytes
+                .push(44); // ','
+            out_bytes
+                .push(32); // ' '
+        }
+        let ty = default_type(inout ctx.types, n32(lower.x(add(ex.c, j))));
+        display(in ctx.types, in ctx.names, ty, inout out_bytes);
+    }
+    out_bytes
+        .push(93); // ']'
+    w(ctx.names.intern(in out_bytes.as_slice()))
+}
+
+fn push_clause_names_walk(in lower: LowerAst, expr_id: u64, inout r#out: ChunkSeq[u64]) {
+    let ex = lower.ex(expr_id);
+    let ek = widen_u64(ex.kind);
+    if ek == X_NAME {
+        r#out.push(ex.a);
+        r#out.push(ex.s0);
+        r#out.push(ex.s1);
+        return;
+    }
+    if ek == X_TUPLE {
+        for i in 0..ex.n {
+            push_clause_names_walk(in lower, lower.x(add(ex.a, i)), inout r#out);
+        }
+    } else if ek == X_STRUCT {
+        for i in 0..ex.n {
+            push_clause_names_walk(in lower, lower.x(add(ex.b, inc(add(i, i)))), inout r#out);
+        }
+    } else if ek == X_FIELD || ek == X_TRY || ek == X_LOOP {
+        push_clause_names_walk(in lower, ex.a, inout r#out);
+    } else if ek == X_INDEX {
+        push_clause_names_walk(in lower, ex.a, inout r#out);
+        push_clause_names_walk(in lower, ex.b, inout r#out);
+    } else if ek == X_UNARY {
+        push_clause_names_walk(in lower, ex.b, inout r#out);
+    } else if ek == X_BINARY || ek == X_ASSIGN {
+        push_clause_names_walk(in lower, ex.b, inout r#out);
+        push_clause_names_walk(in lower, ex.c, inout r#out);
+    } else if ek == X_BLOCK {
+        for i in 0..ex.n {
+            let base = add(ex.a, wrapping_mul(i, BLOCK_STATEMENT_WORDS));
+            push_clause_names_walk(
+                in lower,
+                lower.x(add(base, BLOCK_STATEMENT_VALUE_OFFSET)),
+                inout r#out
+            );
+        }
+        if ex.b != NONE {
+            push_clause_names_walk(in lower, ex.b, inout r#out);
+        }
+    } else if ek == X_CALL {
+        push_clause_names_walk(in lower, ex.a, inout r#out);
+        for i in 0..ex.n {
+            let base = add(ex.b, wrapping_mul(i, CALL_ARG_WORDS));
+            push_clause_names_walk(
+                in lower,
+                lower.x(add(base, CALL_ARG_VALUE_OFFSET)),
+                inout r#out
+            );
+        }
+    } else if ek == X_IF {
+        push_clause_names_walk(in lower, ex.a, inout r#out);
+        push_clause_names_walk(in lower, ex.b, inout r#out);
+        if ex.c != NONE {
+            push_clause_names_walk(in lower, ex.c, inout r#out);
+        }
+    } else if ek == X_MATCH {
+        push_clause_names_walk(in lower, ex.a, inout r#out);
+        for i in 0..ex.n {
+            push_clause_names_walk(in lower, lower.x(add(ex.b, inc(add(i, i)))), inout r#out);
+        }
+    } else if ex.kind == LOWER_X_FOR {
+        push_clause_names_walk(in lower, ex.b, inout r#out);
+        push_clause_names_walk(in lower, ex.c, inout r#out);
+    } else if ex.kind == LOWER_X_RANGE {
+        push_clause_names_walk(in lower, ex.a, inout r#out);
+        push_clause_names_walk(in lower, ex.b, inout r#out);
+    } else if ex.kind == LOWER_X_BREAK || ex.kind == LOWER_X_RETURN {
+        if ex.a != NONE {
+            push_clause_names_walk(in lower, ex.a, inout r#out);
+        }
+    } else if ek == X_CLOSURE {
+        push_clause_names_walk(in lower, ex.c, inout r#out);
+    } else if ek == X_HANDLE {
+        let h = lower.handler(ex.a);
+        if h.has_state {
+            push_clause_names_walk(in lower, h.state_expr, inout r#out);
+        }
+        push_clause_names_walk(in lower, h.body, inout r#out);
+        let ret = lower.clause(h.return_clause);
+        push_clause_names_walk(in lower, ret.body, inout r#out);
+        for i in 0..h.op_count {
+            let op_cl = lower.clause(add(inc(h.return_clause), i));
+            push_clause_names_walk(in lower, op_cl.body, inout r#out);
+        }
+    }
+}
+
+fn push_clause(inout low: L, clause_id: u64, with_names: bool, inout r#out: ChunkSeq[u64]) {
+    let cl = low.ast.clause(clause_id);
+    r#out.push(w(cl.name));
+    r#out.push(cl.pattern_count);
+    for i in 0..cl.pattern_count {
+        r#out.push(low.ast.x(add(cl.pattern_start, i)));
+    }
+    r#out.push(cl.body);
+    let mut free = ChunkSeq::new[u32]();
+    let _ = clause_free_names(inout low, clause_id, inout free);
+    r#out.push(free.len());
+    for i in 0..free.len() {
+        r#out.push(w(u32_at(in free, i)));
+    }
+    if with_names {
+        let mut found = ChunkSeq::new[u64]();
+        push_clause_names_walk(in low.ast, cl.body, inout found);
+        let n = found.len() / 3;
+        r#out.push(n);
+        for i in 0..found.len() {
+            r#out.push(u64_at(in found, i));
+        }
+    }
+}
+
+fn place_root(in lower: LowerAst, expr_id: u64) -> u32 {
+    let mut cur = expr_id;
+    loop {
+        let ex = lower.ex(cur);
+        if widen_u64(ex.kind) == X_NAME {
+            return n32(ex.a);
+        }
+        if widen_u64(ex.kind) == X_FIELD {
+            cur = ex.a;
+        } else {
+            return NONE32;
+        }
+    }
+}
+
+fn push_unique_sym(inout seq: ChunkSeq[u32], sym: u32) {
+    if sym == NONE32 {
+        return;
+    }
+    for i in 0..seq.len() {
+        if u32_at(in seq, i) == sym {
+            return;
+        }
+    }
+    seq.push(sym);
+}
+
+fn collect_written_names(
+    in ctx: Ctx,
+    in lower: LowerAst,
+    expr_id: u64,
+    world_fn_count: u64,
+    inout r#out: ChunkSeq[u32]
+) {
+    let ex = lower.ex(expr_id);
+    let ek = widen_u64(ex.kind);
+    if ek == X_CLOSURE {
+        return;
+    }
+    if ek == X_HANDLE {
+        let h = lower.handler(ex.a);
+        if h.has_state {
+            collect_written_names(in ctx, in lower, h.state_expr, world_fn_count, inout r#out);
+        }
+        collect_written_names(in ctx, in lower, h.body, world_fn_count, inout r#out);
+        return;
+    }
+    if ek == X_ASSIGN {
+        push_unique_sym(inout r#out, place_root(in lower, ex.b));
+        collect_written_names(in ctx, in lower, ex.c, world_fn_count, inout r#out);
+        return;
+    }
+    if ek == X_CALL {
+        let callee = lower.ex(ex.a);
+        let ck = widen_u64(callee.kind);
+        let arrow = ctx.world.expr_type(callee.s0, callee.s1);
+        for k in 0..ex.n {
+            let arg_base = add(ex.b, wrapping_mul(k, CALL_ARG_WORDS));
+            let arg_pass = lower.x(arg_base) & LOW_BYTE_MASK;
+            let arg_ex = lower.x(add(arg_base, CALL_ARG_VALUE_OFFSET));
+            let mut is_inout = arg_pass == widen_u64(TyPass::Inout);
+            if !is_inout {
+                if ck == X_NAME {
+                    let sym = n32(callee.a);
+                    let fn_idx = lower.fn_index(sym);
+                    if fn_idx != NONE && fn_idx < world_fn_count {
+                        let f = lower.function(fn_idx);
+                        if k < f.param_count
+                            && lower.param(add(f.param_start, k)).pass == TyPass::Inout
+                        {
+                            is_inout = true;
+                        }
+                    } else {
+                        let mut matched_eff = false;
+                        let n = ctx.names.size(sym);
+                        let mut split: u64 = n;
+                        let mut i: u64 = 0;
+                        while add(i, 1) < n {
+                            if ctx.names.byte(sym, i) == 58 && ctx.names.byte(sym, inc(i)) == 58 {
+                                split = i;
+                                break;
+                            }
+                            i = inc(i);
+                        }
+                        if split < n {
+                            let mut eff_buf = ChunkSeq::new[u8]();
+                            for j in 0..split {
+                                eff_buf.push(ctx.names.byte(sym, j));
+                            }
+                            let eff_sym = ctx.names.lookup(in eff_buf.as_slice());
+                            if eff_sym != NONE32 && lower.effect_index(eff_sym) != NONE {
+                                let mut op_buf = ChunkSeq::new[u8]();
+                                for j in add(split, 2)..n {
+                                    op_buf.push(ctx.names.byte(sym, j));
+                                }
+                                let op_sym = ctx.names.lookup(in op_buf.as_slice());
+                                if op_sym != NONE32 {
+                                    let ef = lower.effect_decl(lower.effect_index(eff_sym));
+                                    for j in 0..ef.op_count {
+                                        let eop = lower.eop(add(ef.op_start, j));
+                                        if eop.name == op_sym {
+                                            matched_eff = true;
+                                            if k < eop.param_count
+                                                && lower.param(add(eop.param_start, k)).pass
+                                                    == TyPass::Inout
+                                            {
+                                                is_inout = true;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if !matched_eff
+                            && arrow != NONE32
+                            && ctx.types.node(arrow).kind == TyKind::Fn
+                        {
+                            if k < ctx.types.arity(arrow)
+                                && ctx.types.param_pass(arrow, k) == TyPass::Inout
+                            {
+                                is_inout = true;
+                            }
+                        }
+                    }
+                } else if ck == X_FIELD {
+                    if arrow != NONE32 && ctx.types.node(arrow).kind == TyKind::Fn {
+                        if k < ctx.types.arity(arrow)
+                            && ctx.types.param_pass(arrow, k) == TyPass::Inout
+                        {
+                            is_inout = true;
+                        }
+                    } else {
+                        let op = n32(callee.b);
+                        for i in 0..lower.effs.len() {
+                            let ef = lower.effect_decl(i);
+                            for j in 0..ef.op_count {
+                                let eop = lower.eop(add(ef.op_start, j));
+                                if eop.name == op
+                                    && k < eop.param_count
+                                    && lower.param(add(eop.param_start, k)).pass == TyPass::Inout
+                                {
+                                    is_inout = true;
+                                }
+                            }
+                        }
+                        let mut suffix_buf = ChunkSeq::new[u8]();
+                        push_bytes(in "::", inout suffix_buf);
+                        ctx.names.write(op, inout suffix_buf);
+                        for i in 0..world_fn_count {
+                            let f = lower.function(i);
+                            if sym_ends_with(in ctx.names, f.name, in suffix_buf.as_slice())
+                                && inc(k) < f.param_count
+                                && lower.param(add(f.param_start, inc(k))).pass == TyPass::Inout
+                            {
+                                is_inout = true;
+                            }
+                        }
+                    }
+                } else if arrow != NONE32 && ctx.types.node(arrow).kind == TyKind::Fn {
+                    if k < ctx.types.arity(arrow)
+                        && ctx.types.param_pass(arrow, k) == TyPass::Inout
+                    {
+                        is_inout = true;
+                    }
+                }
+            }
+            if is_inout {
+                push_unique_sym(inout r#out, place_root(in lower, arg_ex));
+            }
+            collect_written_names(in ctx, in lower, arg_ex, world_fn_count, inout r#out);
+        }
+        if ck == X_FIELD {
+            push_unique_sym(inout r#out, place_root(in lower, callee.a));
+            collect_written_names(in ctx, in lower, callee.a, world_fn_count, inout r#out);
+        } else {
+            collect_written_names(in ctx, in lower, ex.a, world_fn_count, inout r#out);
+        }
+        return;
+    }
+    // Generic recursion over children
+    if ek == X_TUPLE {
+        for i in 0..ex.n {
+            collect_written_names(
+                in ctx,
+                in lower,
+                lower.x(add(ex.a, i)),
+                world_fn_count,
+                inout r#out
+            );
+        }
+    } else if ek == X_STRUCT {
+        for i in 0..ex.n {
+            collect_written_names(
+                in ctx,
+                in lower,
+                lower.x(add(ex.b, inc(add(i, i)))),
+                world_fn_count,
+                inout r#out
+            );
+        }
+    } else if ek == X_FIELD || ek == X_TRY || ek == X_LOOP {
+        collect_written_names(in ctx, in lower, ex.a, world_fn_count, inout r#out);
+    } else if ek == X_INDEX {
+        collect_written_names(in ctx, in lower, ex.a, world_fn_count, inout r#out);
+        collect_written_names(in ctx, in lower, ex.b, world_fn_count, inout r#out);
+    } else if ek == X_UNARY {
+        collect_written_names(in ctx, in lower, ex.b, world_fn_count, inout r#out);
+    } else if ek == X_BINARY {
+        collect_written_names(in ctx, in lower, ex.b, world_fn_count, inout r#out);
+        collect_written_names(in ctx, in lower, ex.c, world_fn_count, inout r#out);
+    } else if ek == X_BLOCK {
+        for i in 0..ex.n {
+            let base = add(ex.a, wrapping_mul(i, BLOCK_STATEMENT_WORDS));
+            collect_written_names(
+                in ctx,
+                in lower,
+                lower.x(add(base, BLOCK_STATEMENT_VALUE_OFFSET)),
+                world_fn_count,
+                inout r#out
+            );
+        }
+        if ex.b != NONE {
+            collect_written_names(in ctx, in lower, ex.b, world_fn_count, inout r#out);
+        }
+    } else if ek == X_IF {
+        collect_written_names(in ctx, in lower, ex.a, world_fn_count, inout r#out);
+        collect_written_names(in ctx, in lower, ex.b, world_fn_count, inout r#out);
+        if ex.c != NONE {
+            collect_written_names(in ctx, in lower, ex.c, world_fn_count, inout r#out);
+        }
+    } else if ek == X_MATCH {
+        collect_written_names(in ctx, in lower, ex.a, world_fn_count, inout r#out);
+        for i in 0..ex.n {
+            collect_written_names(
+                in ctx,
+                in lower,
+                lower.x(add(ex.b, inc(add(i, i)))),
+                world_fn_count,
+                inout r#out
+            );
+        }
+    } else if ex.kind == LOWER_X_FOR {
+        collect_written_names(in ctx, in lower, ex.b, world_fn_count, inout r#out);
+        collect_written_names(in ctx, in lower, ex.c, world_fn_count, inout r#out);
+    } else if ex.kind == LOWER_X_RANGE {
+        collect_written_names(in ctx, in lower, ex.a, world_fn_count, inout r#out);
+        collect_written_names(in ctx, in lower, ex.b, world_fn_count, inout r#out);
+    } else if ex.kind == LOWER_X_BREAK || ex.kind == LOWER_X_RETURN {
+        if ex.a != NONE {
+            collect_written_names(in ctx, in lower, ex.a, world_fn_count, inout r#out);
+        }
+    }
+}
+
+fn collect_lexical(in lower: LowerAst, expr_id: u64, inout lexical: ChunkSeq[u32]) {
+    let ex = lower.ex(expr_id);
+    let ek = widen_u64(ex.kind);
+    if ek == X_HANDLE {
+        let h = lower.handler(ex.a);
+        if h.label != 0 {
+            push_unique_sym(inout lexical, n32(wrapping_sub(w(h.label), 1)));
+        }
+        for i in 0..h.op_count {
+            let cl = lower.clause(add(inc(h.return_clause), i));
+            if cl.pattern_count > 0 {
+                let last_pat = lower
+                    .pt(lower.x(add(cl.pattern_start, wrapping_sub(cl.pattern_count, 1))));
+                if last_pat.kind == Pat::Bind {
+                    push_unique_sym(inout lexical, n32(last_pat.a));
+                }
+            }
+        }
+        if h.has_state {
+            collect_lexical(in lower, h.state_expr, inout lexical);
+        }
+        collect_lexical(in lower, h.body, inout lexical);
+        let ret = lower.clause(h.return_clause);
+        collect_lexical(in lower, ret.body, inout lexical);
+        for i in 0..h.op_count {
+            let op_cl = lower.clause(add(inc(h.return_clause), i));
+            collect_lexical(in lower, op_cl.body, inout lexical);
+        }
+        return;
+    }
+    if ek == X_TUPLE {
+        for i in 0..ex.n {
+            collect_lexical(in lower, lower.x(add(ex.a, i)), inout lexical);
+        }
+    } else if ek == X_STRUCT {
+        for i in 0..ex.n {
+            collect_lexical(in lower, lower.x(add(ex.b, inc(add(i, i)))), inout lexical);
+        }
+    } else if ek == X_FIELD || ek == X_TRY || ek == X_LOOP {
+        collect_lexical(in lower, ex.a, inout lexical);
+    } else if ek == X_INDEX {
+        collect_lexical(in lower, ex.a, inout lexical);
+        collect_lexical(in lower, ex.b, inout lexical);
+    } else if ek == X_UNARY {
+        collect_lexical(in lower, ex.b, inout lexical);
+    } else if ek == X_BINARY || ek == X_ASSIGN {
+        collect_lexical(in lower, ex.b, inout lexical);
+        collect_lexical(in lower, ex.c, inout lexical);
+    } else if ek == X_BLOCK {
+        for i in 0..ex.n {
+            let base = add(ex.a, wrapping_mul(i, BLOCK_STATEMENT_WORDS));
+            collect_lexical(
+                in lower,
+                lower.x(add(base, BLOCK_STATEMENT_VALUE_OFFSET)),
+                inout lexical
+            );
+        }
+        if ex.b != NONE {
+            collect_lexical(in lower, ex.b, inout lexical);
+        }
+    } else if ek == X_CALL {
+        collect_lexical(in lower, ex.a, inout lexical);
+        for i in 0..ex.n {
+            let base = add(ex.b, wrapping_mul(i, CALL_ARG_WORDS));
+            collect_lexical(in lower, lower.x(add(base, CALL_ARG_VALUE_OFFSET)), inout lexical);
+        }
+    } else if ek == X_IF {
+        collect_lexical(in lower, ex.a, inout lexical);
+        collect_lexical(in lower, ex.b, inout lexical);
+        if ex.c != NONE {
+            collect_lexical(in lower, ex.c, inout lexical);
+        }
+    } else if ek == X_MATCH {
+        collect_lexical(in lower, ex.a, inout lexical);
+        for i in 0..ex.n {
+            collect_lexical(in lower, lower.x(add(ex.b, inc(add(i, i)))), inout lexical);
+        }
+    } else if ex.kind == LOWER_X_FOR {
+        collect_lexical(in lower, ex.b, inout lexical);
+        collect_lexical(in lower, ex.c, inout lexical);
+    } else if ex.kind == LOWER_X_RANGE {
+        collect_lexical(in lower, ex.a, inout lexical);
+        collect_lexical(in lower, ex.b, inout lexical);
+    } else if ex.kind == LOWER_X_BREAK || ex.kind == LOWER_X_RETURN {
+        if ex.a != NONE {
+            collect_lexical(in lower, ex.a, inout lexical);
+        }
+    } else if ek == X_CLOSURE {
+        collect_lexical(in lower, ex.c, inout lexical);
+    }
+}
+
+fn has_sym(in seq: ChunkSeq[u32], sym: u32) -> bool {
+    for i in 0..seq.len() {
+        if u32_at(in seq, i) == sym {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_eff_op_name(in ctx: Ctx, in lower: LowerAst, sym: u32) -> bool {
+    let n = ctx.names.size(sym);
+    let mut split: u64 = n;
+    let mut i: u64 = 0;
+    while add(i, 1) < n {
+        if ctx.names.byte(sym, i) == 58 && ctx.names.byte(sym, inc(i)) == 58 {
+            split = i;
+            break;
+        }
+        i = inc(i);
+    }
+    if split == n {
+        return false;
+    }
+    let mut eff_buf = ChunkSeq::new[u8]();
+    for j in 0..split {
+        eff_buf.push(ctx.names.byte(sym, j));
+    }
+    let eff_sym = ctx.names.lookup(in eff_buf.as_slice());
+    eff_sym != NONE32 && lower.effect_index(eff_sym) != NONE
+}
+
+fn collect_handle_routes(
+    in ctx: Ctx,
+    in lower: LowerAst,
+    expr_id: u64,
+    world_fn_count: u64,
+    label_sym: u32,
+    in lexical: ChunkSeq[u32],
+    inout has_closure: bool,
+    inout entries: ChunkSeq[u64],
+    inout entry_count: u64
+) {
+    let ex = lower.ex(expr_id);
+    let ek = widen_u64(ex.kind);
+    if ek == X_CLOSURE {
+        has_closure = true;
+        collect_handle_routes(
+            in ctx,
+            in lower,
+            ex.c,
+            world_fn_count,
+            label_sym,
+            in lexical,
+            inout has_closure,
+            inout entries,
+            inout entry_count
+        );
+        return;
+    }
+    if ek == X_CALL {
+        let callee = lower.ex(ex.a);
+        let ck = widen_u64(callee.kind);
+        if ck == X_NAME {
+            let n = n32(callee.a);
+            if !has_sym(in lexical, n) && !is_eff_op_name(in ctx, in lower, n) {
+                let cty = ctx.world.expr_type(callee.s0, callee.s1);
+                let mut arrow: u64 = 0;
+                if cty != NONE32 && ctx.types.node(cty).kind == TyKind::Fn {
+                    let row = ctx.types.row(ctx.types.node(cty).r2);
+                    if row.n > 0 || row.tail != 0 {
+                        arrow = 1;
+                    }
+                }
+                let fn_idx = lower.fn_index(n);
+                let f_word = if fn_idx != NONE && fn_idx < world_fn_count {
+                    w(n)
+                } else {
+                    NONE
+                };
+                entries.push(HANDLE_ENTRY_NAME);
+                entries.push(f_word);
+                entries.push(arrow);
+                entry_count = inc(entry_count);
+            }
+        } else if ck == X_FIELD {
+            let base = lower.ex(callee.a);
+            let mut receiver_word = NONE;
+            let mut skip = false;
+            if widen_u64(base.kind) == X_NAME {
+                let l = n32(base.a);
+                if has_sym(in lexical, l) || (label_sym != NONE32 && l == label_sym) {
+                    skip = true;
+                } else {
+                    receiver_word = w(l);
+                }
+            }
+            if !skip {
+                let m = n32(callee.b);
+                let mut suffix_buf = ChunkSeq::new[u8]();
+                push_bytes(in "::", inout suffix_buf);
+                ctx.names.write(m, inout suffix_buf);
+                let mut matches = ChunkSeq::new[u32]();
+                for i in 0..world_fn_count {
+                    let f = lower.function(i);
+                    if sym_ends_with(in ctx.names, f.name, in suffix_buf.as_slice()) {
+                        matches.push(f.name);
+                    }
+                }
+                entries.push(HANDLE_ENTRY_METHOD);
+                entries.push(receiver_word);
+                entries.push(matches.len());
+                for i in 0..matches.len() {
+                    entries.push(w(u32_at(in matches, i)));
+                }
+                entry_count = inc(entry_count);
+            }
+        } else {
+            entries.push(HANDLE_ENTRY_OTHER);
+            entries.push(NONE);
+            entry_count = inc(entry_count);
+        }
+        collect_handle_routes(
+            in ctx,
+            in lower,
+            ex.a,
+            world_fn_count,
+            label_sym,
+            in lexical,
+            inout has_closure,
+            inout entries,
+            inout entry_count
+        );
+        for i in 0..ex.n {
+            let arg_ex = lower
+                .x(add(ex.b, add(wrapping_mul(i, CALL_ARG_WORDS), CALL_ARG_VALUE_OFFSET)));
+            collect_handle_routes(
+                in ctx,
+                in lower,
+                arg_ex,
+                world_fn_count,
+                label_sym,
+                in lexical,
+                inout has_closure,
+                inout entries,
+                inout entry_count
+            );
+        }
+        return;
+    }
+    if ek == X_TUPLE {
+        for i in 0..ex.n {
+            collect_handle_routes(
+                in ctx,
+                in lower,
+                lower.x(add(ex.a, i)),
+                world_fn_count,
+                label_sym,
+                in lexical,
+                inout has_closure,
+                inout entries,
+                inout entry_count
+            );
+        }
+    } else if ek == X_STRUCT {
+        for i in 0..ex.n {
+            collect_handle_routes(
+                in ctx,
+                in lower,
+                lower.x(add(ex.b, inc(add(i, i)))),
+                world_fn_count,
+                label_sym,
+                in lexical,
+                inout has_closure,
+                inout entries,
+                inout entry_count
+            );
+        }
+    } else if ek == X_FIELD || ek == X_TRY || ek == X_LOOP {
+        collect_handle_routes(
+            in ctx,
+            in lower,
+            ex.a,
+            world_fn_count,
+            label_sym,
+            in lexical,
+            inout has_closure,
+            inout entries,
+            inout entry_count
+        );
+    } else if ek == X_INDEX {
+        collect_handle_routes(
+            in ctx,
+            in lower,
+            ex.a,
+            world_fn_count,
+            label_sym,
+            in lexical,
+            inout has_closure,
+            inout entries,
+            inout entry_count
+        );
+        collect_handle_routes(
+            in ctx,
+            in lower,
+            ex.b,
+            world_fn_count,
+            label_sym,
+            in lexical,
+            inout has_closure,
+            inout entries,
+            inout entry_count
+        );
+    } else if ek == X_UNARY {
+        collect_handle_routes(
+            in ctx,
+            in lower,
+            ex.b,
+            world_fn_count,
+            label_sym,
+            in lexical,
+            inout has_closure,
+            inout entries,
+            inout entry_count
+        );
+    } else if ek == X_BINARY || ek == X_ASSIGN {
+        collect_handle_routes(
+            in ctx,
+            in lower,
+            ex.b,
+            world_fn_count,
+            label_sym,
+            in lexical,
+            inout has_closure,
+            inout entries,
+            inout entry_count
+        );
+        collect_handle_routes(
+            in ctx,
+            in lower,
+            ex.c,
+            world_fn_count,
+            label_sym,
+            in lexical,
+            inout has_closure,
+            inout entries,
+            inout entry_count
+        );
+    } else if ek == X_BLOCK {
+        for i in 0..ex.n {
+            let base = add(ex.a, wrapping_mul(i, BLOCK_STATEMENT_WORDS));
+            collect_handle_routes(
+                in ctx,
+                in lower,
+                lower.x(add(base, BLOCK_STATEMENT_VALUE_OFFSET)),
+                world_fn_count,
+                label_sym,
+                in lexical,
+                inout has_closure,
+                inout entries,
+                inout entry_count
+            );
+        }
+        if ex.b != NONE {
+            collect_handle_routes(
+                in ctx,
+                in lower,
+                ex.b,
+                world_fn_count,
+                label_sym,
+                in lexical,
+                inout has_closure,
+                inout entries,
+                inout entry_count
+            );
+        }
+    } else if ek == X_IF {
+        collect_handle_routes(
+            in ctx,
+            in lower,
+            ex.a,
+            world_fn_count,
+            label_sym,
+            in lexical,
+            inout has_closure,
+            inout entries,
+            inout entry_count
+        );
+        collect_handle_routes(
+            in ctx,
+            in lower,
+            ex.b,
+            world_fn_count,
+            label_sym,
+            in lexical,
+            inout has_closure,
+            inout entries,
+            inout entry_count
+        );
+        if ex.c != NONE {
+            collect_handle_routes(
+                in ctx,
+                in lower,
+                ex.c,
+                world_fn_count,
+                label_sym,
+                in lexical,
+                inout has_closure,
+                inout entries,
+                inout entry_count
+            );
+        }
+    } else if ek == X_MATCH {
+        collect_handle_routes(
+            in ctx,
+            in lower,
+            ex.a,
+            world_fn_count,
+            label_sym,
+            in lexical,
+            inout has_closure,
+            inout entries,
+            inout entry_count
+        );
+        for i in 0..ex.n {
+            collect_handle_routes(
+                in ctx,
+                in lower,
+                lower.x(add(ex.b, inc(add(i, i)))),
+                world_fn_count,
+                label_sym,
+                in lexical,
+                inout has_closure,
+                inout entries,
+                inout entry_count
+            );
+        }
+    } else if ex.kind == LOWER_X_FOR {
+        collect_handle_routes(
+            in ctx,
+            in lower,
+            ex.b,
+            world_fn_count,
+            label_sym,
+            in lexical,
+            inout has_closure,
+            inout entries,
+            inout entry_count
+        );
+        collect_handle_routes(
+            in ctx,
+            in lower,
+            ex.c,
+            world_fn_count,
+            label_sym,
+            in lexical,
+            inout has_closure,
+            inout entries,
+            inout entry_count
+        );
+    } else if ex.kind == LOWER_X_RANGE {
+        collect_handle_routes(
+            in ctx,
+            in lower,
+            ex.a,
+            world_fn_count,
+            label_sym,
+            in lexical,
+            inout has_closure,
+            inout entries,
+            inout entry_count
+        );
+        collect_handle_routes(
+            in ctx,
+            in lower,
+            ex.b,
+            world_fn_count,
+            label_sym,
+            in lexical,
+            inout has_closure,
+            inout entries,
+            inout entry_count
+        );
+    } else if ex.kind == LOWER_X_BREAK || ex.kind == LOWER_X_RETURN {
+        if ex.a != NONE {
+            collect_handle_routes(
+                in ctx,
+                in lower,
+                ex.a,
+                world_fn_count,
+                label_sym,
+                in lexical,
+                inout has_closure,
+                inout entries,
+                inout entry_count
+            );
+        }
+    } else if ek == X_HANDLE {
+        let h = lower.handler(ex.a);
+        if h.has_state {
+            collect_handle_routes(
+                in ctx,
+                in lower,
+                h.state_expr,
+                world_fn_count,
+                label_sym,
+                in lexical,
+                inout has_closure,
+                inout entries,
+                inout entry_count
+            );
+        }
+        collect_handle_routes(
+            in ctx,
+            in lower,
+            h.body,
+            world_fn_count,
+            label_sym,
+            in lexical,
+            inout has_closure,
+            inout entries,
+            inout entry_count
+        );
+        let ret = lower.clause(h.return_clause);
+        collect_handle_routes(
+            in ctx,
+            in lower,
+            ret.body,
+            world_fn_count,
+            label_sym,
+            in lexical,
+            inout has_closure,
+            inout entries,
+            inout entry_count
+        );
+        for i in 0..h.op_count {
+            let op_cl = lower.clause(add(inc(h.return_clause), i));
+            collect_handle_routes(
+                in ctx,
+                in lower,
+                op_cl.body,
+                world_fn_count,
+                label_sym,
+                in lexical,
+                inout has_closure,
+                inout entries,
+                inout entry_count
+            );
+        }
+    }
+}
+
+fn push_expr(inout low: L, ex: Ex, world_fn_count: u64, inout r#out: ChunkSeq[u64]) {
+    let raw_kind = widen_u64(ex.kind);
+    let out_kind = if ex.kind == LOWER_X_FOR
+        || ex.kind == LOWER_X_RANGE
+        || ex.kind == LOWER_X_BREAK
+        || ex.kind == LOWER_X_CONTINUE
+        || ex.kind == LOWER_X_RETURN
+    {
+        X_LOOP
+    } else {
+        raw_kind
+    };
+    r#out.push(out_kind);
+    r#out.push(ex.s0);
+    r#out.push(ex.s1);
+    r#out.push(expr_type_word(inout low.ctx, ex.s0, ex.s1));
+    if out_kind == X_LITERAL {
+        r#out.push(ex.a);
+        r#out.push(ex.b);
+        r#out.push(ex.c);
+    } else if out_kind == X_NAME || out_kind == X_TRY {
+        r#out.push(ex.a);
+    } else if out_kind == X_TUPLE {
+        r#out.push(ex.n);
+        for i in 0..ex.n {
+            r#out.push(low.ast.x(add(ex.a, i)));
+        }
+    } else if out_kind == X_STRUCT {
+        r#out.push(ex.a);
+        r#out.push(ex.n);
+        let pairs = add(ex.n, ex.n);
+        for i in 0..pairs {
+            r#out.push(low.ast.x(add(ex.b, i)));
+        }
+    } else if out_kind == X_FIELD {
+        r#out.push(ex.a);
+        r#out.push(ex.b);
+    } else if out_kind == X_INDEX {
+        r#out.push(ex.a);
+        r#out.push(ex.b);
+        let idx_ex = low.ast.ex(ex.b);
+        if idx_ex.kind == LOWER_X_RANGE {
+            let base = low.ast.ex(ex.a);
+            let base_ty = expr_type_id(inout low.ctx, base.s0, base.s1);
+            if is_text_ty(in low.ctx, base_ty) {
+                r#out.push(INDEX_REFUSAL);
+                r#out.push(w(intern_str(inout low.ctx, in STR_SUBSTR_MSG)));
+            } else {
+                r#out.push(INDEX_INTERVAL);
+            }
+        } else {
+            let base = low.ast.ex(ex.a);
+            let base_ty = expr_type_id(inout low.ctx, base.s0, base.s1);
+            if is_seq_type(in low.ctx, base_ty) || is_slice_type(in low.ctx, base_ty) {
+                r#out.push(INDEX_ELEM);
+            } else {
+                r#out.push(INDEX_NONE);
+            }
+        }
+    } else if out_kind == X_UNARY {
+        r#out.push(ex.a);
+        r#out.push(ex.b);
+    } else if out_kind == X_BINARY || out_kind == X_ASSIGN {
+        r#out.push(ex.a);
+        r#out.push(ex.b);
+        r#out.push(ex.c);
+    } else if out_kind == X_BLOCK {
+        r#out.push(ex.n);
+        for i in 0..ex.n {
+            let base = add(ex.a, wrapping_mul(i, BLOCK_STATEMENT_WORDS));
+            let is_let = low.ast.x(base);
+            if is_let == 0 {
+                r#out.push(STMT_EXPR);
+                r#out.push(low.ast.x(add(base, BLOCK_STATEMENT_VALUE_OFFSET)));
+            } else {
+                let pat = low.ast.x(add(base, BLOCK_STATEMENT_PATTERN_OFFSET));
+                let val_id = low.ast.x(add(base, BLOCK_STATEMENT_VALUE_OFFSET));
+                let val_ex = low.ast.ex(val_id);
+                let mut fallback = NONE;
+                if widen_u64(val_ex.kind) == X_STRUCT {
+                    let empty_items = ChunkSeq::new[u32]();
+                    let empty_passes = ChunkSeq::new[u8]();
+                    fallback = w(
+                        low.ctx.types.mk_with(
+                            TyKind::Named,
+                            TyMode::Affine,
+                            n32(val_ex.a),
+                            in empty_items,
+                            in empty_passes,
+                            0,
+                            0,
+                            0
+                        )
+                    );
+                }
+                r#out.push(STMT_LET);
+                r#out.push(pat);
+                r#out.push(NONE);
+                r#out.push(fallback);
+                r#out.push(val_id);
+            }
+        }
+        r#out.push(ex.b);
+    } else if out_kind == X_CALL {
+        r#out.push(ex.a);
+        r#out.push(ex.n);
+        for i in 0..ex.n {
+            let base = add(ex.b, wrapping_mul(i, CALL_ARG_WORDS));
+            r#out.push(low.ast.x(base) & LOW_BYTE_MASK);
+            r#out.push(low.ast.x(add(base, CALL_ARG_VALUE_OFFSET)));
+        }
+        r#out.push(ex.m);
+        for i in 0..ex.m {
+            r#out.push(low.ast.x(add(ex.c, i)));
+        }
+        let callee = low.ast.ex(ex.a);
+        push_seq_route(inout low.ctx, in low.ast, ex, callee, inout r#out);
+        push_tiled_route(inout low.ctx, in low.ast, ex, callee, inout r#out);
+        if widen_u64(callee.kind) == X_NAME {
+            push_name_class(inout low.ctx, n32(callee.a), inout r#out);
+        } else {
+            r#out.push(NONE);
+            r#out.push(0);
+            r#out.push(NONE);
+            r#out.push(0);
+        }
+        r#out.push(call_instance_key(inout low.ctx, in low.ast, ex));
+    } else if out_kind == X_IF {
+        r#out.push(ex.a);
+        r#out.push(ex.b);
+        r#out.push(ex.c);
+    } else if out_kind == X_MATCH {
+        r#out.push(ex.a);
+        r#out.push(ex.n);
+        let pairs = add(ex.n, ex.n);
+        for i in 0..pairs {
+            r#out.push(low.ast.x(add(ex.b, i)));
+        }
+    } else if out_kind == X_CLOSURE {
+        let arrow = low.ctx.world.expr_type(ex.s0, ex.s1);
+        r#out.push(if arrow == NONE32 { NONE } else { w(arrow) });
+        r#out.push(ex.n);
+        for i in 0..ex.n {
+            r#out.push(w(low.ast.param(add(ex.b, i)).name));
+        }
+        r#out.push(ex.c);
+        let (free, _) = closure_free_names(in low.ast, in low.ctx.names, inout low.free_names, ex);
+        r#out.push(free.len());
+        for i in 0..free.len() {
+            r#out.push(w(u32_at(in free, i)));
+        }
+        let declared_row_ty = n32(low.ast.x(add(ex.x, add(ex.m, ex.m))));
+        let declared = row_holder(inout low.ctx.types, low.ctx.types.node(declared_row_ty).r2);
+        r#out.push(w(declared));
+    } else if out_kind == X_HANDLE {
+        let h = low.ast.handler(ex.a);
+        r#out.push(w(h.eff_name));
+        r#out.push(
+            if h.label == 0 {
+                NONE
+            } else {
+                w(wrapping_sub(h.label, 1))
+            }
+        );
+        r#out.push(h.arg_ty_count);
+        for i in 0..h.arg_ty_count {
+            r#out.push(low.ast.x(add(h.arg_ty_start, i)));
+        }
+        let mut hkey = NONE;
+        if h.arg_ty_count > 0 {
+            let mut open = false;
+            for i in 0..h.arg_ty_count {
+                if is_open_type(in low.ctx.types, n32(low.ast.x(add(h.arg_ty_start, i)))) {
+                    open = true;
+                }
+            }
+            if !open {
+                let mut out_bytes = ChunkSeq::new[u8]();
+                push_bytes(in "$effect:", inout out_bytes);
+                low.ctx.names.write(h.eff_name, inout out_bytes);
+                out_bytes.push(91);
+                for i in 0..h.arg_ty_count {
+                    if i > 0 {
+                        out_bytes.push(44);
+                        out_bytes.push(32);
+                    }
+                    let ty = default_type(
+                        inout low.ctx.types,
+                        n32(low.ast.x(add(h.arg_ty_start, i)))
+                    );
+                    display(in low.ctx.types, in low.ctx.names, ty, inout out_bytes);
+                }
+                out_bytes.push(93);
+                hkey = w(low.ctx.names.intern(in out_bytes.as_slice()));
+            }
+        }
+        r#out.push(hkey);
+        if h.has_state {
+            r#out.push(h.state_pattern);
+            r#out.push(h.state_expr);
+        } else {
+            r#out.push(NONE);
+            r#out.push(NONE);
+        }
+        r#out.push(h.body);
+        push_clause(inout low, h.return_clause, false, inout r#out);
+        r#out.push(h.op_count);
+        for i in 0..h.op_count {
+            push_clause(inout low, add(inc(h.return_clause), i), true, inout r#out);
+        }
+        let mut written = ChunkSeq::new[u32]();
+        collect_written_names(in low.ctx, in low.ast, h.body, world_fn_count, inout written);
+        r#out.push(written.len());
+        for i in 0..written.len() {
+            r#out.push(w(u32_at(in written, i)));
+        }
+        let mut lexical = ChunkSeq::new[u32]();
+        collect_lexical(in low.ast, h.body, inout lexical);
+        let label_sym = if h.label == 0 {
+            NONE32
+        } else {
+            n32(wrapping_sub(w(h.label), 1))
+        };
+        let mut has_closure = false;
+        let mut entries = ChunkSeq::new[u64]();
+        let mut entry_count: u64 = 0;
+        collect_handle_routes(
+            in low.ctx,
+            in low.ast,
+            h.body,
+            world_fn_count,
+            label_sym,
+            in lexical,
+            inout has_closure,
+            inout entries,
+            inout entry_count
+        );
+        r#out.push(if has_closure { 1 } else { 0 });
+        r#out.push(entry_count);
+        for i in 0..entries.len() {
+            r#out.push(u64_at(in entries, i));
+        }
+    }
+}
+
+pub fn ast_from_lowering(inout low: L, world_fn_count: u64) -> Ast {
+    let mut ast = Ast {
+        fip: low.ctx.world.box_active,
+        direct: true,
+        fns: ChunkSeq::new[SrcFn](),
+        param_names: ChunkSeq::new[u32](),
+        param_passes: ChunkSeq::new[u64](),
+        param_tys: ChunkSeq::new[u32](),
+        pat_words: ChunkSeq::new[u64](),
+        pat_at: ChunkSeq::new[u64](),
+        expr_words: ChunkSeq::new[u64](),
+        expr_at: ChunkSeq::new[u64](),
+        nmap: ChunkSeq::new[u32](),
+        tmap: ChunkSeq::new[u32](),
+        fn_by_name: ChunkSeq::new[u32](),
+        eff_decls: ChunkSeq::new[EffDecl](),
+        eff_generics: ChunkSeq::new[u32](),
+        eff_ops: ChunkSeq::new[EffOp](),
+        eff_params: ChunkSeq::new[EffParam](),
+        eff_projs: ChunkSeq::new[Range](),
+        eff_proj_syms: ChunkSeq::new[u32](),
+        eff_by_name: ChunkSeq::new[u32](),
+    };
+    for i in 0..world_fn_count {
+        let f = low.ast.function(i);
+        let param_start = ast.param_names.len();
+        let mut param_effectful = false;
+        for j in 0..f.param_count {
+            let p = low.ast.param(add(f.param_start, j));
+            ast.param_names.push(p.name);
+            ast.param_passes.push(widen_u64(p.pass));
+            ast.param_tys.push(p.ty);
+            if effectful_arrow(in low.ctx.types, p.ty) {
+                param_effectful = true;
+            }
+        }
+        let eff_row_id = low.ctx.types.node(f.effects).r2;
+        let eff_row = low.ctx.types.row(eff_row_id);
+        let polymorphic = eff_row.n > 0
+            || eff_row.tail != 0
+            || effectful_arrow(in low.ctx.types, f.result)
+            || param_effectful;
+        let row = row_holder(inout low.ctx.types, eff_row_id);
+        ast.fns.push(SrcFn {
+            name: f.name,
+            body: if f.has_body { f.body } else { NONE },
+            param_start: param_start,
+            param_count: f.param_count,
+            result: f.result,
+            polymorphic: polymorphic,
+            row: row,
+            req_result: f.result,
+        });
+        set_by_symbol(inout ast.fn_by_name, f.name, n32(inc(i)));
+    }
+    let pat_count = low.ast.pts.len();
+    for i in 0..pat_count {
+        ast.pat_at.push(ast.pat_words.len());
+        push_pattern(in low.ctx, in low.ast, low.ast.pt(i), inout ast.pat_words);
+    }
+    let expr_count = low.ast.exs.len();
+    for i in 0..expr_count {
+        ast.expr_at.push(ast.expr_words.len());
+        let ex = low.ast.ex(i);
+        push_expr(inout low, ex, world_fn_count, inout ast.expr_words);
+    }
+    let decl_count = low.ast.effs.len();
+    for i in 0..decl_count {
+        let ef = low.ast.effect_decl(i);
+        let generic_start = ast.eff_generics.len();
+        for j in 0..ef.generic_count {
+            ast.eff_generics.push(low.ast.egen(add(ef.generic_start, j)));
+        }
+        let op_start = ast.eff_ops.len();
+        for j in 0..ef.op_count {
+            let eop = low.ast.eop(add(ef.op_start, j));
+            let op_param_start = ast.eff_params.len();
+            for k in 0..eop.param_count {
+                let pm = low.ast.param(add(eop.param_start, k));
+                let proj_start = ast.eff_projs.len();
+                for q in 0..pm.proj_count {
+                    let path = low.ast.path(low.ast.proj(add(pm.proj_start, q)));
+                    let segment_start = ast.eff_proj_syms.len();
+                    for z in 0..path.n {
+                        ast.eff_proj_syms.push(low.ast.psym(add(path.a, z)));
+                    }
+                    ast.eff_projs.push(Range { a: segment_start, n: path.n });
+                }
+                ast.eff_params.push(EffParam {
+                    pass: widen_u64(pm.pass),
+                    proj_start: proj_start,
+                    proj_count: pm.proj_count,
+                    ty: pm.ty,
+                });
+            }
+            ast.eff_ops.push(EffOp {
+                name: eop.name,
+                param_start: op_param_start,
+                param_count: eop.param_count,
+                result: eop.result,
+            });
+        }
+        ast.eff_decls.push(EffDecl {
+            name: ef.name,
+            linear: ef.linear,
+            ga: generic_start,
+            gn: ef.generic_count,
+            op_start: op_start,
+            op_count: ef.op_count,
+        });
+        set_by_symbol(inout ast.eff_by_name, ef.name, n32(inc(i)));
+    }
+    ast
+}
