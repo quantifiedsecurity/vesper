@@ -500,9 +500,15 @@ impl Runner {
         match fs::symlink_metadata(dest) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(e) => Err(bad(&e.to_string())),
-            Ok(_) if policy == DestinationPolicy::CreateNew => Err(bad("already exists")),
-            Ok(m) if m.is_dir() => Ok(()),
-            Ok(_) => Err(bad("exists and is not a directory")),
+            Ok(m) => match crate::binding::build_runner_dest_check(
+                true,
+                m.is_dir(),
+                policy == DestinationPolicy::CreateNew,
+            ) {
+                0 => Ok(()),
+                1 => Err(bad("already exists")),
+                _ => Err(bad("exists and is not a directory")),
+            },
         }
     }
 
@@ -689,7 +695,12 @@ impl Runner {
                 Err(e) => Err(e.into()),
             };
         }
-        if policy == DestinationPolicy::CreateNew {
+        if crate::binding::build_runner_dest_check(
+            true,
+            true,
+            policy == DestinationPolicy::CreateNew,
+        ) == 1
+        {
             return Err(BuildError::Destination {
                 path: dest.to_owned(),
                 reason: "appeared during the build".into(),
