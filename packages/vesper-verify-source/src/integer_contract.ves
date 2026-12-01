@@ -3,7 +3,8 @@
 // on differences, so any model can be translated to put this variable at zero.
 use self::scalar_view::{ScalarDomain, domain, bounds, take_view};
 use self::boolean_contract::{
-    Parser, Report, signature, unlocated, advance, kind, spells, take, take_word, token_spells
+    Parser, Report, signature, unlocated, advance, kind, spells, take, take_word, token_spells,
+    EXISTENTIAL
 };
 use @vesper/front::lex::{token_sym, token_end, trivia_kind};
 use @vesper/front::util::{w32};
@@ -1687,12 +1688,24 @@ fn check_body(
         let mut rows = ChunkSeq::new[Row]();
         let condition_start = conditions.len();
         let linear_condition_start = linear_conditions.len();
-        let quantified = post && take_word(inout p, in src, in self::integer_binders::UNIVERSAL);
+        let universal = post && take_word(inout p, in src, in self::integer_binders::UNIVERSAL);
+        let existential = post && !universal && take_word(inout p, in src, in EXISTENTIAL);
+        let quantified = universal || existential;
         if quantified {
             if p.integer_option_count != 0 || !self::integer_binders::bind(inout p, in src) {
                 return (name, invalid);
             }
-            if take(inout p, k_l_paren()) {
+            if existential {
+                if p.params.len() != wrapping_add(base, 1) {
+                    return (name, invalid);
+                }
+                for sequence in p.sequence_params {
+                    if sequence {
+                        return (name, invalid);
+                    }
+                }
+            }
+            if universal && take(inout p, k_l_paren()) {
                 loop {
                     let mut defined = ChunkSeq::new[Edge]();
                     if !comparison_rows(
@@ -1722,6 +1735,7 @@ fn check_body(
                 advance(inout p);
             }
         }
+        let product_start = products.len();
         loop {
             let mut guards = ChunkSeq::new[Edge]();
             if starts_extensional(in p) {
@@ -1822,10 +1836,6 @@ fn check_body(
                 break;
             }
         }
-        linear_active = linear_active
-            || linear_required.len() != 0
-            || rows.len() != 0
-            || linear_conditions.len() != 0;
         if post {
             if quantified {
                 if !take(inout p, k_r_paren()) {
@@ -1835,6 +1845,28 @@ fn check_body(
                 p.sequence_params.truncate(base);
                 p.word_elements.truncate(base);
                 p.integer_domains.truncate(base);
+            }
+            if existential {
+                if rows.len() != 0 || products.len() != product_start {
+                    return (name, invalid);
+                }
+                let used = wrapping_add(
+                    wrapping_add(required.len(), linear_required.len()),
+                    goals.len()
+                );
+                if used >= MAX_CONSTRAINTS {
+                    return (name, Report { status: UNKNOWN, start: start, end: p.last_end });
+                }
+                edges = match self::integer_binders::project_exists(
+                    in edges,
+                    base,
+                    p.integer_origin,
+                    wrapping_sub(MAX_CONSTRAINTS, used)
+                ) {
+                    Option::Some(v) => v,
+                    Option::None =>
+                        return (name, Report { status: UNKNOWN, start: start, end: p.last_end }),
+                };
             }
             let condition_end = conditions.len();
             let linear_condition_end = linear_conditions.len();
@@ -1862,6 +1894,10 @@ fn check_body(
                 });
             }
         }
+        linear_active = linear_active
+            || linear_required.len() != 0
+            || rows.len() != 0
+            || linear_conditions.len() != 0;
     }
     if linear_active {
         // Integer assignments to abstract products or sequence observations
