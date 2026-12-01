@@ -47,8 +47,11 @@
 // tests/self_host_check_atomics_input.rs the atomics checks' diagnostics to
 // Rust's (`atomics_from_source` and its mutants).
 
+use @vesper/ast::lower::{lower_source};
 use @vesper/ast::{Ast, ListRef, TypeNode, expr_at, none, type_at};
-use @vesper/check-collect::{Collected, checked_collected, lexical_regions_only, region_active};
+use @vesper/check-collect::{
+    Collected, checked_collected, checked_collected_of, lexical_regions_only, region_active
+};
 use @vesper/check-core-typing::exprs::{Ck, check_exprs, ck_new};
 use @vesper/check-core-typing::handlers::{handler_row};
 use @vesper/check-core-typing::moves::{moves_end, moves_exact, moves_len, moves_names, moves_start};
@@ -63,7 +66,9 @@ use @vesper/check-loops-atomics::{check_atomics_bytes, check_atomics_split_bytes
 use @vesper/check-regions-seqs::{
     post_world_bytes, regions_seqs_isa_bytes, regions_seqs_world_bytes
 };
-use @vesper/check-world::{typing_input_words, verification_typing_input_words};
+use @vesper/check-world::{
+    typing_input_words, typing_input_words_of, verification_typing_input_words
+};
 use @vesper/ir-check::{ir_check_task};
 use @vesper/place-ir::{Program, program_new, put_names, put_program, put_types};
 use @vesper/place-ir-lower::ast::{read_ast};
@@ -271,14 +276,29 @@ fn typed_for_lowering(in source: Str, verification: bool, inout code: u64) -> Op
     // The world `check::check` collects, as check-world's typing input
     // does: with the Beacon prelude when the module names `Trace`.
     let w = checked_collected(in source);
-    if w.c.diags.len() != 0 {
-        code = DECLINED_COLLECT;
+    typed_from(sink w, in typing, verification, inout code)
+}
+
+// `typed` over the module `a` the caller lowered (a package graph's merged
+// module), `source` being the text its spans index.
+fn typed_of(in source: Str, in a: Ast, inout code: u64) -> Option[Typed] {
+    let typing = typing_input_words_of(in source, in a);
+    if word_at(in typing, 0) != PRODUCED {
+        code = DECLINED_WORLD;
         return Option::None;
     }
-    if region_active(in w.c, in w.s) && !(verification && lexical_regions_only(in w)) {
-        code = DECLINED_REGION;
-        return Option::None;
-    }
+    let w = checked_collected_of(in a);
+    typed_from(sink w, in typing, false, inout code)
+}
+
+// The typed world of the collected world `w` and its typing input
+// `typing` (produced).
+fn typed_from(
+    sink w: Collected,
+    in typing: ChunkSeq[u64],
+    verification: bool,
+    inout code: u64
+) -> Option[Typed] {
     let buf = le_bytes(in typing, 1);
     let bytes = buf.as_slice();
     let mut reader = Reader { pos: 0 };
@@ -907,8 +927,15 @@ fn packed_bytes(in words: ChunkSeq[u64], from: u64) -> ChunkSeq[u8] {
 // The caller (@vesper/cli's front end) asks only when the front end found
 // no diagnostics (`checked_fields`' "post-checks" decline).
 pub fn post_checks_from_source(in source: Str) -> CheckedFields {
+    let a = lower_source(in source).ast;
+    post_checks_of(in source, in a)
+}
+
+// `post_checks_from_source` over the module `a` the caller lowered (a
+// package graph's merged module), `source` being the text its spans index.
+pub fn post_checks_of(in source: Str, in a: Ast) -> CheckedFields {
     let mut code = PRODUCED;
-    let mut t = match typed(in source, inout code) {
+    let mut t = match typed_of(in source, in a, inout code) {
         Option::Some(t) => t,
         Option::None => return post_declined_code(code),
     };

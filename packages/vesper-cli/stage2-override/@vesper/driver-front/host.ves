@@ -9,7 +9,9 @@ use @vesper/driver::{parse, parsed_ok, slot_input};
 use @vesper/driver::cli::{cli_help};
 use @vesper-std/fs::{IoError, write_stderr, write_stdout};
 use @vesper/check-diagnostics::{CheckedFields, checked_fields, checked_fields_of, is_clean_decline};
-use @vesper/check-lower-input::{emit_ir_input_words, optimizer_types, post_checks_from_source};
+use @vesper/check-lower-input::{
+    emit_ir_input_words, optimizer_types, post_checks_from_source, post_checks_of
+};
 use @vesper/optimize::{optimize_checked};
 use @vesper/ast::{Ast, StmtNode, none, type_at};
 use @vesper/ast::lower::{lower_source};
@@ -768,9 +770,9 @@ fn graph_text(in graph: Slice[u8]) -> GraphText {
 
 // `CheckFrontend` of a package graph: the diagnostics of the checker over
 // the merged module (@vesper/check-diagnostics), in the session's fields
-// with their spans in the joined source; `NOT_YET` when the checker
-// declines the module or reports none (the checks after the front end
-// do not run over a package yet).
+// with their spans in the joined source (the post-checks of
+// @vesper/check-lower-input decide a package the front end finds clean);
+// `NOT_YET` when the checker declines the module.
 fn check_package(inout s: HostSession) -> i64 {
     if s.include_tests {
         return not_yet(inout s);
@@ -792,7 +794,20 @@ fn check_package(inout s: HostSession) -> i64 {
             s.fields = fields;
             PASS_DONE
         },
-        CheckedFields::Declined(_) => not_yet(inout s),
+        CheckedFields::Declined(reason) => {
+            if !is_clean_decline(in reason.as_slice()) {
+                return not_yet(inout s);
+            }
+            // No diagnostics so far: the checks after the front end decide.
+            match post_checks_of(in text.as_str(), in merged) {
+                CheckedFields::Fields(count, fields) => {
+                    s.count = count;
+                    s.fields = fields;
+                    PASS_DONE
+                },
+                CheckedFields::Declined(_) => not_yet(inout s),
+            }
+        },
     }
 }
 
@@ -800,6 +815,9 @@ fn check_package(inout s: HostSession) -> i64 {
 // their files (`localize_diagnostics_stream`) and printed as
 // `package_diagnostics` prints them, as JSON or against each file's text.
 fn package_report(inout s: HostSession) -> i64 eff [Ffi[StdFs]] {
+    if s.count == 0 {
+        return PASS_DONE;
+    }
     let graph = graph_text(in s.graph.as_slice());
     let localized = localize_diagnostics_stream(
         in graph.files.as_slice(),
