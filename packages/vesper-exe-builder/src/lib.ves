@@ -35,12 +35,13 @@
 // object) each read the files the ones before parked. A parking phase's
 // status is `object 7` (`OBJECT_PARKED`); with no phase, one run does
 // them all.
-use @vesper-std/env::{arg_bytes, arg_count};
+use @vesper/stage2::{profile_heap};
+use @vesper-std/env::{arg_bytes, arg_count, var_bytes};
 use @vesper-std/fs::{IoError, write_path};
 use self::object::{
     OBJECT_BUILT, OBJECT_PARKED, OBJECT_TRAPPED, PHASE_FACTS, PHASE_HOIST, PHASE_INLINE,
     PHASE_INLINE_APPLY, PHASE_INLINE_INPUT, PHASE_MAIN, PHASE_OBJECT, PHASE_WALK, STEP_IO,
-    object_from_request, object_phase, park_request, parked_text
+    object_from_request, object_phase, park_request_profiled, parked_text
 };
 
 // The positional arguments, after the program name.
@@ -67,6 +68,8 @@ const PHASE_MAIN_ARG: Str = "main";
 const PHASE_OBJECT_ARG: Str = "object";
 const TAG_OBJECT: Str = "object ";
 const NEWLINE: u8 = 10;
+const MEMORY_PROFILE_ENV: Str = "VESPER_STAGE2_MEMORY_PROFILE";
+const MEMORY_PROFILE_ON: Str = "1";
 
 // Exit statuses.
 const EXIT_OK: u64 = 0;
@@ -105,7 +108,8 @@ fn finish_build(
     reason: u64,
     phase: u64,
     in object: Slice[u8],
-    in status: Slice[u8]
+    in status: Slice[u8],
+    profile: bool
 ) -> u64 eff [Ffi[StdFs], Ffi[Cranelift], Fail[IoError]] {
     let mut report: ChunkSeq[u8] = ChunkSeq::new[u8]();
     if reason == OBJECT_BUILT {
@@ -115,11 +119,13 @@ fn finish_build(
         let mut pending: ChunkSeq[u8] = ChunkSeq::new[u8]();
         status_line(inout pending, OBJECT_TRAPPED);
         write_path(in status, in pending.as_slice());
+        profile_heap(profile, in "emit_native_object");
         let built = if phase == PHASE_ALL {
             object_from_request(in object)
         } else {
             object_phase(in object, phase)
         };
+        profile_heap(profile, in "native_object_finished");
         if built.reason == STEP_IO {
             return EXIT_IO;
         }
@@ -154,9 +160,19 @@ pub fn main() -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[Cranelift]] {
     if phase == PHASE_UNKNOWN {
         return EXIT_USAGE;
     }
+    let profile = match var_bytes(in MEMORY_PROFILE_ENV) {
+        Option::Some(value) => same_bytes(in value.as_slice(), in MEMORY_PROFILE_ON.as_bytes()),
+        Option::None => false,
+    };
+    profile_heap(profile, in "exe_builder_start");
     // A later phase reads the request an earlier run parked.
     let reason = if phase == PHASE_ALL || phase == PHASE_REQUEST {
-        park_request(in root.as_slice(), in triple.as_slice(), in object.as_slice())
+        park_request_profiled(
+            in root.as_slice(),
+            in triple.as_slice(),
+            in object.as_slice(),
+            profile
+        )
     } else {
         OBJECT_BUILT
     };
@@ -170,7 +186,7 @@ pub fn main() -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[Cranelift]] {
             write_path(in status.as_slice(), in report.as_slice());
             EXIT_OK
         } else {
-            finish_build(reason, phase, in object.as_slice(), in status.as_slice())
+            finish_build(reason, phase, in object.as_slice(), in status.as_slice(), profile)
         }
     } with {
         return v => v,

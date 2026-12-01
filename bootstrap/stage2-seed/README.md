@@ -34,3 +34,21 @@ source growth made the seed run out of memory: Stage 2 reports that as a
 bare `unreachable` trap (#4612). Build the seed with
 `VESPER_STAGE2_HEAP_PAGES=262144` (a 64-bit heap, as `//:stage2_compiler`
 uses) so stage A has room.
+
+## Profile the native shipping build
+
+```sh
+bazel build --action_env=VESPER_STAGE2_MEMORY_PROFILE=1 //:vesper_shipped_stage2
+```
+
+The executable builder writes `stage2 memory` checkpoints to stderr as
+it enters each phase. `heap_cursor_bytes` is the position of the Wasm
+bump allocator. Compare adjacent checkpoints to see where the cursor
+grew or where an arena reset moved it back. The last checkpoint marks
+the phase in progress if the builder stopped before writing an object.
+
+On Linux the launcher also reports sampled `host_peak_rss_kib` for
+Wasmtime. This measures the process's high-water resident set, including
+memory outside the guest heap. Compare it with the guest checkpoints
+when diagnosing a container memory limit. For a direct Wasmtime run,
+pass `--env VESPER_STAGE2_MEMORY_PROFILE=1` before the component path.

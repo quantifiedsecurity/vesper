@@ -425,6 +425,50 @@ pub const EXE_PHASES: [&str; 8] = [
 /// The files the phases park beside the object (`<object><suffix>`).
 pub const EXE_PHASE_SUFFIXES: [&str; 5] = [".walk", ".inline", ".words", ".facts", ".main"];
 
+// Forward this explicitly because Wasmtime does not inherit host variables.
+const EXE_MEMORY_PROFILE: &str = "VESPER_STAGE2_MEMORY_PROFILE";
+const EXE_MEMORY_PROFILE_ON: &str = "1";
+
+#[cfg(target_os = "linux")]
+fn wait_for_profiled_exe(
+    mut child: std::process::Child,
+) -> std::io::Result<std::process::ExitStatus> {
+    const SAMPLE_INTERVAL: std::time::Duration = std::time::Duration::from_millis(250);
+    const REPORT_STEP_KIB: u64 = 128 * 1024;
+    let proc_status = format!("/proc/{}/status", child.id());
+    let elapsed = std::time::Instant::now();
+    let mut reported = 0;
+    loop {
+        if let Ok(status) = std::fs::read_to_string(&proc_status) {
+            let peak = status.lines().find_map(|line| {
+                line.strip_prefix("VmHWM:")?
+                    .split_whitespace()
+                    .next()?
+                    .parse::<u64>()
+                    .ok()
+            });
+            if let Some(peak) = peak.filter(|peak| *peak >= reported + REPORT_STEP_KIB) {
+                eprintln!(
+                    "stage2 memory host_peak_rss_kib={peak} elapsed_ms={}",
+                    elapsed.elapsed().as_millis()
+                );
+                reported = peak;
+            }
+        }
+        if let Some(status) = child.try_wait()? {
+            return Ok(status);
+        }
+        std::thread::sleep(SAMPLE_INTERVAL);
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn wait_for_profiled_exe(
+    mut child: std::process::Child,
+) -> std::io::Result<std::process::ExitStatus> {
+    child.wait()
+}
+
 /// One executable object the exe builder makes: `vesper build`'s object
 /// for the package's `main`, before the link.
 #[derive(Debug, Clone)]
@@ -571,8 +615,14 @@ fn run_exe_builder(r: &ExeRequest<'_>, phase: Option<&str>) -> Result<ExeOutcome
     let base = crate::common_ancestor(&dirs);
     let guest = |p: &Path| guest_path(&base, p);
     let mut command = Command::new(r.wasmtime);
+    let profile = std::env::var(EXE_MEMORY_PROFILE).as_deref() == Ok(EXE_MEMORY_PROFILE_ON);
+    command.arg("run");
+    if profile {
+        command
+            .arg("--env")
+            .arg(format!("{EXE_MEMORY_PROFILE}={EXE_MEMORY_PROFILE_ON}"));
+    }
     command
-        .arg("run")
         .arg("--dir")
         .arg(format!("{}::{GUEST_ROOT}", base.display()))
         .args(["--argv0", "exe-builder"])
@@ -583,7 +633,23 @@ fn run_exe_builder(r: &ExeRequest<'_>, phase: Option<&str>) -> Result<ExeOutcome
         command.arg(guest(out)?);
     }
     command.args(phase);
-    let ran = crate::run(&mut command, r.wasmtime);
+    let ran = if profile {
+        // Stream guest checkpoints rather than collecting them until exit.
+        // The parent may be killed along with the guest by a memory guard.
+        eprintln!("stage2 memory run={}", phase.unwrap_or("whole"));
+        command
+            .spawn()
+            .and_then(wait_for_profiled_exe)
+            .map_err(|e| format!("{}: {e}", r.wasmtime.display()))
+            .and_then(|status| {
+                status
+                    .success()
+                    .then_some(())
+                    .ok_or_else(|| format!("{command:?} failed ({status})"))
+            })
+    } else {
+        crate::run(&mut command, r.wasmtime)
+    };
     let text = std::fs::read_to_string(&status);
     let mut outcome = match (ran, text) {
         (Ok(()), Ok(text)) => parse_exe_status(&text)
