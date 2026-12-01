@@ -391,8 +391,19 @@ fn load_dir(dir: &Path, limits: Limits) -> Result<Crate, MigrateError> {
         "crate".into(),
     )];
     while let Some((file, child_dir, _)) = queue.pop() {
-        files += 1;
-        if crate::exceeds_budget(files as u64, limits.files as u64) {
+        #[cfg(feature = "vesper-port")]
+        let files_exceeded = {
+            let mut c = [files as u64];
+            let res = crate::binding::migrate_bump_exceeds_budget(&mut c, limits.files as u64);
+            files = c[0] as usize;
+            res
+        };
+        #[cfg(not(feature = "vesper-port"))]
+        let files_exceeded = {
+            files += 1;
+            crate::exceeds_budget(files as u64, limits.files as u64)
+        };
+        if files_exceeded {
             return Err(MigrateError::new(
                 ErrorKind::Limit,
                 None,
@@ -2376,8 +2387,19 @@ fn analyze(krate: Crate, limits: Limits) -> Result<Migration, MigrateError> {
     };
     for m in &krate.modules {
         for item in &m.items {
-            count += 1;
-            if crate::exceeds_budget(count as u64, limits.items as u64) {
+            #[cfg(feature = "vesper-port")]
+            let items_exceeded = {
+                let mut c = [count as u64];
+                let res = crate::binding::migrate_bump_exceeds_budget(&mut c, limits.items as u64);
+                count = c[0] as usize;
+                res
+            };
+            #[cfg(not(feature = "vesper-port"))]
+            let items_exceeded = {
+                count += 1;
+                crate::exceeds_budget(count as u64, limits.items as u64)
+            };
+            if items_exceeded {
                 return Err(MigrateError::new(
                     ErrorKind::Limit,
                     None,

@@ -587,8 +587,19 @@ struct Ctx {
 
 impl Ctx {
     fn count_item(&mut self) -> Result<(), MigrateError> {
-        self.items += 1;
-        if crate::exceeds_budget(self.items as u64, self.limits.items as u64) {
+        #[cfg(feature = "vesper-port")]
+        let exceeded = {
+            let mut c = [self.items as u64];
+            let res = crate::binding::migrate_bump_exceeds_budget(&mut c, self.limits.items as u64);
+            self.items = c[0] as usize;
+            res
+        };
+        #[cfg(not(feature = "vesper-port"))]
+        let exceeded = {
+            self.items += 1;
+            crate::exceeds_budget(self.items as u64, self.limits.items as u64)
+        };
+        if exceeded {
             return Err(MigrateError::new(
                 ErrorKind::Limit,
                 None,

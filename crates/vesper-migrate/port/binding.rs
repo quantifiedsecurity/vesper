@@ -16,6 +16,7 @@ unsafe extern "C" {
     fn vesper_migrate_live_allocations() -> i64;
     fn vesper_migrate_migrate_aliasing_pair(classes: *mut u64, flags: *mut u64) -> i64;
     fn vesper_migrate_migrate_borrow_mode_id(is_mutable: i64) -> i64;
+    fn vesper_migrate_migrate_bump_exceeds_budget(count: *mut u64, limit: i64) -> i64;
     fn vesper_migrate_migrate_c_adjust_prelude_line(raw_line: i64) -> i64;
     fn vesper_migrate_migrate_c_apply_spec_null(is_ptr: i64, spec_null: i64, ptr_null: i64) -> i64;
     fn vesper_migrate_migrate_c_array_size_kind(size_variant: i64, eval_ok: i64) -> i64;
@@ -184,6 +185,15 @@ pub fn migrate_borrow_mode_id(is_mutable: bool) -> u8 {
     // every handle passed is owned or borrowed as its mode requires.
     let raw = unsafe { vesper_migrate_migrate_borrow_mode_id(is_mutable as i64) };
     raw as u8
+}
+
+/// Calls `migrate_bump_exceeds_budget` of the Vesper library `migrate` (`vesper_migrate_migrate_bump_exceeds_budget`).
+pub fn migrate_bump_exceeds_budget(count: &mut [u64], limit: u64) -> bool {
+    // SAFETY: `vesper_migrate_migrate_bump_exceeds_budget` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice_mut(count, |view_count| unsafe { vesper_migrate_migrate_bump_exceeds_budget(view_count, limit as i64) });
+    raw != 0
 }
 
 /// Calls `migrate_c_adjust_prelude_line` of the Vesper library `migrate` (`vesper_migrate_migrate_c_adjust_prelude_line`).
