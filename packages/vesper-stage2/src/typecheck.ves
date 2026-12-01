@@ -45,7 +45,9 @@ use @vesper/place-ir-lower::ast::{
     X_FIELD, call_arg_is_receiver, call_arg_mode_explicit, call_arg_projection_range,
     handler_parameters, handler_return_input
 };
-use @vesper/place-ir-lower::ops::{owned_stream, resolve_seq_call, resolve_tiled, seq_element_pass};
+use @vesper/place-ir-lower::ops::{
+    generator_copy_arguments, owned_stream, resolve_seq_call, resolve_tiled, seq_element_pass
+};
 use self::box_types::{
     check_box_call, exact_nullary_argument, record_box_coercion, refine_nullary_arguments
 };
@@ -4049,25 +4051,32 @@ pub fn check_expr(inout tc: Tc, in a: Ast, eid: u64, expected: u32) -> u32 {
         Option::Some(v) => v,
         Option::None => return tc.unit_ty,
     };
-    if e.kind != X_CALL || a.projs.len() == 0 {
+    if e.kind != X_CALL {
         return check_expr_value(inout tc, in a, eid, e, expected);
     }
     let mut projected: u64 = 0;
-    for ai in 0..e.n {
-        if call_arg_projection_range(call_arg_mode(in a, e, ai)).is_some() {
-            projected = wrapping_add(projected, 1);
+    if a.projs.len() != 0 {
+        for ai in 0..e.n {
+            if call_arg_projection_range(call_arg_mode(in a, e, ai)).is_some() {
+                projected = wrapping_add(projected, 1);
+            }
         }
     }
-    if projected == 0 {
-        return check_expr_value(inout tc, in a, eid, e, expected);
+    let ty = if projected == 0 {
+        check_expr_value(inout tc, in a, eid, e, expected)
+    } else {
+        let saved = tc.projected_args_remaining;
+        tc.projected_args_remaining = projected;
+        let ty = check_expr_value(inout tc, in a, eid, e, expected);
+        if tc.projected_args_remaining != 0 && tc.passing_mode_fault.is_none() {
+            tc.passing_mode_fault = Option::Some((e, PassingFault::UnresolvedProjection));
+        }
+        tc.projected_args_remaining = saved;
+        ty
+    };
+    if !generator_copy_arguments(inout tc.types, in tc.names, in tc.world, ty) {
+        note_callable_fault(inout tc, e);
     }
-    let saved = tc.projected_args_remaining;
-    tc.projected_args_remaining = projected;
-    let ty = check_expr_value(inout tc, in a, eid, e, expected);
-    if tc.projected_args_remaining != 0 && tc.passing_mode_fault.is_none() {
-        tc.passing_mode_fault = Option::Some((e, PassingFault::UnresolvedProjection));
-    }
-    tc.projected_args_remaining = saved;
     ty
 }
 

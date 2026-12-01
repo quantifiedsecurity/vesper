@@ -1242,9 +1242,11 @@ pub gen fn items(value: u64) -> u64 {
     yield wrapping_u64(value);
 }
 
-gen fn bonus(value: u64) {
-    yield value;
-    yield 1;
+gen fn bonus[T: mod copy](sink value: T, sink another: T) {
+    let mut current: T = value;
+    yield current;
+    current = another;
+    yield current;
 }
 
 pub fn main() -> u64 {
@@ -1253,10 +1255,15 @@ pub fn main() -> u64 {
     for item in inout cursor {
         total = wrapping_add(total, item);
     }
-    let mut extra = bonus(2);
+    let mut extra = bonus(2u64, 1u64);
     for item in inout extra {
         total = wrapping_add(total, item);
     }
+    let mut flags = bonus(true, false);
+    match Stream::next(inout flags) {
+        Option::Some(true) => (),
+        _ => return 0,
+    };
     match cursor.next() {
         Option::None => total,
         Option::Some(_) => 0,
@@ -1269,6 +1276,19 @@ pub fn main() -> u64 {
             run(&component, &Ctx::default()).expect("run the Stage 2 generator"),
             PROBE_OK
         );
+        let linear = "linear struct Ticket { value: u64 }
+            gen fn items[T: mod copy](sink value: T) -> T { yield value; }
+            pub fn main() -> u64 {
+                let mut cursor = items(sink Ticket { value: 42 });
+                match cursor.next() {
+                    Option::Some(ticket) => { let Ticket { value } = ticket; value },
+                    Option::None => 0,
+                }
+            }";
+        let stem = "generator-copy-bound";
+        let error = build(stem, &manifest(stem, &[], &[]), linear)
+            .expect_err("reject a linear item type in a copy-bounded generator");
+        assert!(error.contains("E0200"), "{error}");
     });
 }
 
@@ -1335,10 +1355,10 @@ pub fn main() -> u64 {
 #[test]
 fn stage2_drives_owned_streams_with_inherent_next() {
     const SOURCE: &str = r#"
-gen fn items(first: u64) -> u64 {
+gen fn items[T: mod copy](sink first: T, sink sentinel: T) -> T {
     yield first;
     yield first;
-    yield 50;
+    yield sentinel;
 }
 
 copy struct Cursor { current: u64 }
@@ -1361,7 +1381,7 @@ impl Pack {
 
 pub fn main() -> u64 {
     let mut total: u64 = 0;
-    for item in items(19) {
+    for item in items(19u64, 50u64) {
         if item == 50 { break; }
         total = wrapping_add(total, item);
         continue;

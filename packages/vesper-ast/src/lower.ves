@@ -22,7 +22,7 @@
 use @vesper/check-data::util::{stage2_heap_mark, stage2_heap_reset, stage2_heap_swap};
 use @vesper/check-data::names::{
     ARRAY_LENGTH_MARKER, CHECKED_INDEX, CHECKED_INDEX_MUT, HANDLER_HEAD, HANDLER_SELECTION,
-    OR_PATTERN, PATTERN_REST, STRUCT_BASE, GENERATOR_STREAM_PACKAGE
+    OR_PATTERN, PATTERN_REST, STRUCT_BASE, GENERATOR_STATE_FIELD, GENERATOR_STREAM_PACKAGE
 };
 use @vesper/check-data::types::{TyPass};
 use self::{
@@ -1738,7 +1738,6 @@ const GENERATOR_KEYWORD_NODE: u32 = 229;
 const GENERATOR_BODY: Str = "$generator_body_result";
 const GENERATOR_ITEM: Str = "$generator_item";
 const GENERATOR_RECEIVER: Str = "$generator_self";
-const GENERATOR_STATE: Str = "$generator_state";
 const GENERATOR_PC: Str = "$generator_pc";
 const GENERATOR_TARGET: Str = "$generator_target";
 const GENERATOR_YIELD: Str = "$generator_yield";
@@ -1746,6 +1745,7 @@ const GENERATOR_DELEGATE: Str = "$generator_yield_from";
 const GENERATOR_FRAME_PREFIX: Str = "_generator_frame_";
 const GENERATOR_LOCAL_PREFIX: Str = "$generator_local_";
 const GENERATOR_LOCAL_UNSHADOWED: u64 = 18446744073709551615;
+const COPY_AST_MODE: u8 = 0;
 const AFFINE_AST_MODE: u8 = 1;
 const NO_AST_MODE: u8 = 3;
 const NO_FIELD_TEMPERATURE: u8 = 0;
@@ -1848,7 +1848,7 @@ fn generator_function(inout l: L, start: u64) -> u32 {
     let mut returns: u64 = 0;
     let mut control_nodes = ChunkSeq::new[u32]();
     let mut supported = (written_mode == NO_AST_MODE || written_mode == AFFINE_AST_MODE)
-        && constructor.generics == 0;
+        && generator_copy_generics(in l.ast, constructor.generics);
     for i in 0..list_len(in l.ast, constructor.params) {
         let param = l.ast
             .params
@@ -1857,7 +1857,7 @@ fn generator_function(inout l: L, start: u64) -> u32 {
             supported = supported
                 && param.pass != TyPass::Inout
                 && param.projections == 0
-                && generator_copy_capture(in l.ast, param.ty);
+                && generator_copy_capture(in l.ast, constructor.generics, param.ty);
         }
     }
     for i in before..l.ast.exprs.len() {
@@ -2058,11 +2058,24 @@ fn standalone_yield_type(
     none()
 }
 
-fn generator_copy_capture(in ast: Ast, id: u32) -> bool {
+fn generator_copy_generics(in ast: Ast, generics: u32) -> bool {
+    for i in 0..list_len(in ast, generics) {
+        if let Option::Some(g) = ast.generics
+            .get(idx_from_raw[GenericNode](list_at(in ast, generics, i)))
+        {
+            if g.row || g.bound != COPY_AST_MODE {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn generator_copy_capture(in ast: Ast, generics: u32, id: u32) -> bool {
     let t = type_at(in ast, id);
     if t.kind == TYPE_TUPLE {
         for i in 0..list_len(in ast, t.a) {
-            if !generator_copy_capture(in ast, list_at(in ast, t.a, i)) {
+            if !generator_copy_capture(in ast, generics, list_at(in ast, t.a, i)) {
                 return false;
             }
         }
@@ -2070,6 +2083,15 @@ fn generator_copy_capture(in ast: Ast, id: u32) -> bool {
     }
     if t.kind != TYPE_NAMED || t.b != 0 {
         return false;
+    }
+    for i in 0..list_len(in ast, generics) {
+        if let Option::Some(g) = ast.generics
+            .get(idx_from_raw[GenericNode](list_at(in ast, generics, i)))
+        {
+            if t.a == g.name {
+                return !g.row && g.bound == COPY_AST_MODE;
+            }
+        }
     }
     let mut name = String::new();
     let ok = ast.names.resolve_into(symbol_from_id(t.a), inout name);
@@ -2093,7 +2115,8 @@ fn generator_statement(in l: L, id: u32) -> StmtNode {
 fn register_generator_locals(
     inout l: L,
     in statements: ChunkSeq[u32],
-    inout locals: ChunkSeq[GeneratorLocal]
+    inout locals: ChunkSeq[GeneratorLocal],
+    generics: u32
 ) -> bool {
     for i in 0..statements.len() {
         let node = generator_statement(in l, u32_at(in statements, i));
@@ -2101,7 +2124,7 @@ fn register_generator_locals(
             continue;
         }
         let pattern = pat_at(in l.ast, node.pat);
-        if pattern.kind != PAT_BIND || !generator_copy_capture(in l.ast, node.ty) {
+        if pattern.kind != PAT_BIND || !generator_copy_capture(in l.ast, generics, node.ty) {
             return false;
         }
         let slot_index = locals.len();
@@ -2166,7 +2189,12 @@ fn generator_steps(
             let statements = replace(inout pending, sink ChunkSeq::new[u32]());
             let restore = locals.len();
             if supported {
-                supported = register_generator_locals(inout l, in statements, inout locals);
+                supported = register_generator_locals(
+                    inout l,
+                    in statements,
+                    inout locals,
+                    original.generics
+                );
             }
             steps.push(sink GeneratorStep {
                 statements,
@@ -2201,6 +2229,7 @@ struct GeneratorFlow {
     steps: ChunkSeq[GeneratorStep],
     locals: ChunkSeq[GeneratorLocal],
     control_nodes: ChunkSeq[u32],
+    generics: u32,
     controls: u64,
     supported: bool
 }
@@ -2238,6 +2267,7 @@ fn plan_generator_flow(
         steps: ChunkSeq::new[GeneratorStep](),
         locals: ChunkSeq::new[GeneratorLocal](),
         control_nodes,
+        generics: original.generics,
         controls: 0,
         supported: true
     };
@@ -2267,7 +2297,9 @@ fn plan_generator_block(
         };
         if node.kind == STMT_LET {
             let pattern = pat_at(in l.ast, node.pat);
-            if pattern.kind != PAT_BIND || !generator_copy_capture(in l.ast, node.ty) {
+            if pattern.kind != PAT_BIND
+                || !generator_copy_capture(in l.ast, flow.generics, node.ty)
+            {
                 flow.supported = false;
                 return;
             }
@@ -2776,7 +2808,14 @@ fn generator_next(
     next.raw()
 }
 
-fn generator_conformance(inout l: L, state: u32, step: FnNode, args: u32, trait_name: Str) {
+fn generator_conformance(
+    inout l: L,
+    state: u32,
+    generics: u32,
+    step: FnNode,
+    args: u32,
+    trait_name: Str
+) {
     let package = l.ast.names.intern(in GENERATOR_STREAM_PACKAGE).id();
     let name = l.ast.names.intern(in trait_name).id();
     let trait_ref = l.ast
@@ -2789,7 +2828,7 @@ fn generator_conformance(inout l: L, state: u32, step: FnNode, args: u32, trait_
     let conf = l.ast.confs.alloc(ConfNode {
         model: none(),
         public: false,
-        generics: 0,
+        generics,
         trait_ref: trait_ref.raw(),
         self_ty: state,
         wheres: 0,
@@ -2835,7 +2874,7 @@ fn generator_forwarder(inout l: L, state: u32, step: FnNode) -> FnNode {
     }
 }
 
-fn generator_stream_conformances(inout l: L, state: u32, item: u32, next: u32) {
+fn generator_stream_conformances(inout l: L, state: u32, generics: u32, item: u32, next: u32) {
     let step = fn_at(in l, next);
     let args = mark(in l);
     push(inout l, item);
@@ -2845,20 +2884,20 @@ fn generator_stream_conformances(inout l: L, state: u32, item: u32, next: u32) {
     push(inout l, row.raw());
     let args = list_from(inout l, args);
     let method = generator_forwarder(inout l, state, step);
-    generator_conformance(inout l, state, method, args, "EffStream");
+    generator_conformance(inout l, state, generics, method, args, "EffStream");
     if let Option::Some(row) = l.ast.effects.get(idx_from_raw[EffectsNode](step.effects)) {
         if row.instances == 0 && row.tail == none() {
             let args = mark(in l);
             push(inout l, item);
             let args = list_from(inout l, args);
             let method = generator_forwarder(inout l, state, step);
-            generator_conformance(inout l, state, method, args, "Stream");
-            generator_try_conformance(inout l, state, item, step);
+            generator_conformance(inout l, state, generics, method, args, "Stream");
+            generator_try_conformance(inout l, state, generics, item, step);
         }
     }
 }
 
-fn generator_try_conformance(inout l: L, state: u32, item: u32, step: FnNode) {
+fn generator_try_conformance(inout l: L, state: u32, generics: u32, item: u32, step: FnNode) {
     let result = type_at(in l.ast, item);
     if result.kind != TYPE_NAMED
         || !l.ast.names.symbol_eq(symbol_from_id(result.a), in "Result")
@@ -2877,7 +2916,7 @@ fn generator_try_conformance(inout l: L, state: u32, item: u32, step: FnNode) {
     method.name = l.ast.names.intern(in "try_next").id();
     method.result = named(inout l, result.a, args);
     method.body = generator_try_body(inout l, w(step.start), method.body, ok, args);
-    generator_conformance(inout l, state, method, result.b, "TryStream");
+    generator_conformance(inout l, state, generics, method, result.b, "TryStream");
 }
 
 fn generator_try_body(inout l: L, start: u64, step: u32, item: u32, args: u32) -> u32 {
@@ -2923,11 +2962,22 @@ fn generator_frame(
     l.buf.push_str(in GENERATOR_FRAME_PREFIX);
     push_name(inout l, original.name);
     let frame_name = intern_buf(inout l);
-    let state_ty = named(inout l, frame_name, 0);
+    let generic_args = mark(in l);
+    for i in 0..list_len(in l.ast, original.generics) {
+        if let Option::Some(g) = l.ast
+            .generics
+            .get(idx_from_raw[GenericNode](list_at(in l.ast, original.generics, i)))
+        {
+            let arg = named(inout l, g.name, 0);
+            push(inout l, arg);
+        }
+    }
+    let generic_args = list_from(inout l, generic_args);
+    let state_ty = named(inout l, frame_name, generic_args);
     let i64_name = l.ast.names.intern(in "i64").id();
     let pc_type = named(inout l, i64_name, 0);
     let result = generator_option_type(inout l, original.result);
-    let state = l.ast.names.intern(in GENERATOR_STATE).id();
+    let state = l.ast.names.intern(in GENERATOR_STATE_FIELD).id();
     let receiver = l.ast.names.intern(in GENERATOR_RECEIVER).id();
     let frame = GeneratorFrame {
         start: w(original.start),
@@ -2978,7 +3028,7 @@ fn generator_frame(
     let adt = l.ast.adts.alloc(AdtNode {
         name: frame_name,
         mode: AFFINE_AST_MODE,
-        generics: 0,
+        generics: original.generics,
         variants,
         is_enum: false,
         tiled: false,
@@ -2992,10 +3042,12 @@ fn generator_frame(
     let methods = mark(in l);
     push(inout l, next);
     let methods = list_from(inout l, methods);
-    let implementation = l.ast.impls.alloc(ImplNode { ty: state_ty, generics: 0, methods });
+    let implementation = l.ast
+        .impls
+        .alloc(ImplNode { ty: state_ty, generics: original.generics, methods });
     let implementation = item_node(inout l, IMPL_ITEM, implementation.raw());
     l.extra.push(implementation);
-    generator_stream_conformances(inout l, state_ty, frame.item, next);
+    generator_stream_conformances(inout l, state_ty, original.generics, frame.item, next);
     let initial = mark(in l);
     push(inout l, state);
     let zero = generator_number(inout l, frame.start, false, 0);

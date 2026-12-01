@@ -4,8 +4,8 @@
 // `src/ir.rs`.
 
 use @vesper/check-data::input::{Ctx};
-use @vesper/check-data::names::{Names};
-use @vesper/check-data::types::{Types, TyKind, TyMode, TyPass};
+use @vesper/check-data::names::{GENERATOR_STATE_FIELD, Names};
+use @vesper/check-data::types::{Types, TyKind, TyMode, TyPass, substitute, vars_new};
 use @vesper/check-data::util::{add, inc, n32, push_decimal, u32_at, u8_at, w};
 use @vesper/check-data::world::{World, bounds_new, mode_of};
 use self::ast::{Ast, Ex, FnR, X_CALL};
@@ -65,6 +65,7 @@ pub copy struct OwnedStream {
     convert: u32,
     cursor: u32,
     next: u32,
+    next_args: u64,
     result: u32,
     item: u32,
 }
@@ -76,12 +77,13 @@ const STREAM_RESULT: Str = "Option";
 fn stream_method(
     in a: Ast,
     in names: Names,
-    in types: Types,
+    inout types: Types,
+    in world: World,
     ty: u32,
     in member: Str,
     pass: u8
 ) -> Option[FnR] {
-    if ty == NONE32 || types.kind(ty) != TyKind::Named || types.arity(ty) != 0 {
+    if ty == NONE32 || types.kind(ty) != TyKind::Named {
         return Option::None;
     }
     let mut qualified = ChunkSeq::new[u8]();
@@ -92,28 +94,103 @@ fn stream_method(
     if index == NONE64 {
         return Option::None;
     }
-    let method = a.function(index);
-    if method.param_count != 1 || method.generic_count != 0 || method.effects != types.empty_row {
+    let mut method = a.function(index);
+    if method.param_count != 1 || method.effects != types.empty_row {
         return Option::None;
     }
     let receiver = a.param(method.param_start);
-    if receiver.pass != pass || receiver.ty != ty || receiver.proj_count != 0 {
+    if receiver.pass != pass || receiver.proj_count != 0 {
         return Option::None;
     }
+    if method.generic_count == 0 {
+        return if receiver.ty == ty {
+            Option::Some(method)
+        } else {
+            Option::None
+        };
+    }
+    // The generated frame and its next method share a parameter list of
+    // copy types. Arbitrary generic methods also need proof of their
+    // additional trait bounds, which this implicit call does not construct.
+    if member != STREAM_NEXT
+        || !generator_cursor(in names, in world, types.name(ty))
+        || types.kind(receiver.ty) != TyKind::Named
+        || types.name(receiver.ty) != types.name(ty)
+        || types.arity(receiver.ty) != method.generic_count
+        || types.arity(ty) != method.generic_count
+        || !generator_copy_arguments(inout types, in names, in world, ty)
+    {
+        return Option::None;
+    }
+    let mut vars = vars_new();
+    for i in 0..method.generic_count {
+        let generic = a.generic(add(method.generic_start, i));
+        let formal = types.node(types.arg(receiver.ty, i));
+        let actual = types.arg(ty, i);
+        if generic.is_row
+            || generic.bound != TyMode::Copy
+            || formal.kind != TyKind::Named
+            || formal.n != 0
+            || formal.name != generic.name
+        {
+            return Option::None;
+        }
+        vars.set(generic.name, actual);
+    }
+    method.result = substitute(inout types, method.result, in vars);
     Option::Some(method)
+}
+
+fn generator_cursor(in names: Names, in world: World, name: u32) -> bool {
+    let field = names.lookup(in GENERATOR_STATE_FIELD.as_bytes());
+    let id = world.lookup(name);
+    if field == NONE32 || id == NONE32 {
+        return false;
+    }
+    let adt = world.adt(id);
+    !adt.is_enum && adt.vn != 0 && world.find_field(world.variant(w(adt.va)), field) != NONE32
+}
+
+// Validate concrete frame construction after inference. A generic caller
+// cannot forward unverified type arguments into a copy slot.
+pub fn generator_copy_arguments(
+    inout types: Types,
+    in names: Names,
+    in world: World,
+    ty: u32
+) -> bool {
+    if ty == NONE32
+        || types.kind(ty) != TyKind::Named
+        || types.arity(ty) == 0
+        || !generator_cursor(in names, in world, types.name(ty))
+    {
+        return true;
+    }
+    let bounds = bounds_new();
+    for i in 0..types.arity(ty) {
+        let arg = types.arg(ty, i);
+        if types.kind(arg) == TyKind::Infer
+            || mode_of(inout types, in names, in world, arg, in bounds) != TyMode::Copy
+        {
+            return false;
+        }
+    }
+    true
 }
 
 fn pull_stream(
     in a: Ast,
     in names: Names,
-    in types: Types,
+    inout types: Types,
+    in world: World,
     cursor: u32,
     convert: u32
 ) -> Option[OwnedStream] {
     let method = match stream_method(
         in a,
         in names,
-        in types,
+        inout types,
+        in world,
         cursor,
         in STREAM_NEXT,
         TyPass::Inout
@@ -132,6 +209,7 @@ fn pull_stream(
         convert,
         cursor,
         next: method.name,
+        next_args: method.generic_count,
         result,
         item: types.arg(result, 0)
     })
@@ -148,13 +226,14 @@ pub fn owned_stream(
     iter: Ex,
     ty: u32
 ) -> Option[OwnedStream] {
-    let found = match pull_stream(in a, in names, in types, ty, NONE32) {
+    let found = match pull_stream(in a, in names, inout types, in world, ty, NONE32) {
         Option::Some(stream) => Option::Some(stream),
         Option::None => {
             let convert = match stream_method(
                 in a,
                 in names,
-                in types,
+                inout types,
+                in world,
                 ty,
                 in INTO_STREAM,
                 TyPass::Sink
@@ -162,7 +241,7 @@ pub fn owned_stream(
                 Option::Some(method) => method,
                 Option::None => return Option::None,
             };
-            pull_stream(in a, in names, in types, convert.result, convert.name)
+            pull_stream(in a, in names, inout types, in world, convert.result, convert.name)
         },
     };
     let stream = match found {
