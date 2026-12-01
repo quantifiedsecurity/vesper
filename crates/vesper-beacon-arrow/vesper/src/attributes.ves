@@ -1,0 +1,79 @@
+// Key validation and PII fingerprint formatting for `vesper-beacon-arrow`.
+
+const ATTR_KEY_OK: u64 = 0;
+const ATTR_KEY_EMPTY: u64 = 1;
+const ATTR_KEY_TOO_LONG: u64 = 2;
+const ATTR_KEY_RESERVED: u64 = 3;
+
+const FINGERPRINT_BYTES: u64 = 8;
+const FINGERPRINT_SUFFIX_LEN: u64 = 1;
+const HEX_DIGITS_PER_BYTE: u64 = 2;
+const NIBBLE_BITS: u8 = 4;
+const LOW_NIBBLE: u8 = 0x0f;
+const HEX_DECIMAL_BASE: u8 = 10;
+const ASCII_ZERO: u8 = 0x30;
+const ASCII_LOWER_A: u8 = 0x61;
+const SUFFIX_BYTE: u8 = 0x5d;
+
+fn hex_char(nibble: u8) -> u8 {
+    if nibble < HEX_DECIMAL_BASE {
+        return wrapping_add(ASCII_ZERO, nibble);
+    }
+    wrapping_add(ASCII_LOWER_A, wrapping_sub(nibble, HEX_DECIMAL_BASE))
+}
+
+fn byte_at(in bytes: Slice[u8], idx: u64) -> u8 {
+    match bytes.try_get(idx) {
+        Some(b) => b,
+        None => 0
+    }
+}
+
+// Validates an attribute key against emptiness, `max_key_bytes`, and the
+// reserved `vesper.` prefix.
+pub fn check_attr_key(in key: Slice[u8], max_key_bytes: u64) -> u64 {
+    let key_len: u64 = key.len();
+    if key_len == 0 {
+        return ATTR_KEY_EMPTY;
+    }
+    if key_len > max_key_bytes {
+        return ATTR_KEY_TOO_LONG;
+    }
+    let prefix = "vesper.".as_bytes();
+    if key_len >= prefix.len() {
+        let mut matched: bool = true;
+        for i in 0..prefix.len() {
+            if byte_at(in key, i) != byte_at(in prefix, i) {
+                matched = false;
+                break;
+            }
+        }
+        if matched {
+            return ATTR_KEY_RESERVED;
+        }
+    }
+    ATTR_KEY_OK
+}
+
+// Formats an 8-byte HMAC-SHA256 fingerprint as `[REDACTED:hmac-sha256:<16 hex>]`
+// into `r#out`. Returns the total bytes written, or 0 on invalid slice lengths.
+pub fn format_fingerprint_str(in bytes: Slice[u8], inout r#out: Slice[u8]) -> u64 {
+    let prefix = "[REDACTED:hmac-sha256:".as_bytes();
+    let hex_len: u64 = wrapping_mul(HEX_DIGITS_PER_BYTE, FINGERPRINT_BYTES);
+    let total_len: u64 = wrapping_add(wrapping_add(prefix.len(), hex_len), FINGERPRINT_SUFFIX_LEN);
+    if bytes.len() != FINGERPRINT_BYTES || r#out.len() < total_len {
+        return 0;
+    }
+    r#out.try_copy_from(0, in prefix);
+    let mut pos: u64 = prefix.len();
+    for i in 0..FINGERPRINT_BYTES {
+        let b: u8 = byte_at(in bytes, i);
+        let next: u64 = wrapping_add(pos, 1);
+        r#out.try_fill(pos, next, hex_char(b >> NIBBLE_BITS));
+        let after: u64 = wrapping_add(next, 1);
+        r#out.try_fill(next, after, hex_char(b & LOW_NIBBLE));
+        pos = after;
+    }
+    r#out.try_fill(pos, wrapping_add(pos, 1), SUFFIX_BYTE);
+    total_len
+}

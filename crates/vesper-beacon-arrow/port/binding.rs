@@ -11,6 +11,8 @@ unsafe extern "C" {
     fn vesper_beacon_arrow_seq_new(capacity: i64, stride: i64) -> i64;
     fn vesper_beacon_arrow_seq_free(seq: i64) -> i64;
     fn vesper_beacon_arrow_live_allocations() -> i64;
+    fn vesper_beacon_arrow_otap_attr_fingerprint_str(bytes: *mut u64, out: *mut u64) -> i64;
+    fn vesper_beacon_arrow_otap_attr_key_check(key: *mut u64, max_key_bytes: i64) -> i64;
     fn vesper_beacon_arrow_otap_cbor_scan(bytes: *mut u64, budget: i64, node_weight: i64, max_depth: i64) -> i64;
     fn vesper_beacon_arrow_span_stream_into(wide: *mut u64, narrow: *mut u64, rows: i64, out: *mut u64) -> i64;
     fn vesper_beacon_arrow_span_stream_len(rows: i64) -> i64;
@@ -26,6 +28,24 @@ pub const RUNTIME: vesper_port_abi::SeqRuntime = vesper_port_abi::SeqRuntime {
 pub fn live_allocations() -> i64 {
     // SAFETY: the function only reads two counters.
     unsafe { vesper_beacon_arrow_live_allocations() }
+}
+
+/// Calls `otap_attr_fingerprint_str` of the Vesper library `beacon_arrow` (`vesper_beacon_arrow_otap_attr_fingerprint_str`).
+pub fn otap_attr_fingerprint_str(bytes: &[u8], out: &mut [u8]) -> u64 {
+    // SAFETY: `vesper_beacon_arrow_otap_attr_fingerprint_str` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(bytes, |view_bytes| vesper_port_abi::with_slice_mut(out, |view_out| unsafe { vesper_beacon_arrow_otap_attr_fingerprint_str(view_bytes, view_out) }));
+    raw as u64
+}
+
+/// Calls `otap_attr_key_check` of the Vesper library `beacon_arrow` (`vesper_beacon_arrow_otap_attr_key_check`).
+pub fn otap_attr_key_check(key: &[u8], max_key_bytes: u64) -> u64 {
+    // SAFETY: `vesper_beacon_arrow_otap_attr_key_check` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(key, |view_key| unsafe { vesper_beacon_arrow_otap_attr_key_check(view_key, max_key_bytes as i64) });
+    raw as u64
 }
 
 /// Calls `otap_cbor_scan` of the Vesper library `beacon_arrow` (`vesper_beacon_arrow_otap_cbor_scan`).
