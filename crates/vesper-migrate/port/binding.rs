@@ -101,6 +101,7 @@ unsafe extern "C" {
     fn vesper_migrate_migrate_rust_scan_action(expr_kind: i64, is_compound_binop: i64, is_ref_mut: i64, is_unique: i64) -> i64;
     fn vesper_migrate_migrate_rust_struct_field_check(rty_ok: i64, contains_borrow: i64) -> i64;
     fn vesper_migrate_migrate_rust_struct_shape_check(has_lifetimes: i64, has_generics: i64, is_tuple: i64) -> i64;
+    fn vesper_migrate_migrate_rust_sys_result_ok(has_err: i64, has_result: i64) -> i64;
     fn vesper_migrate_migrate_rust_sys_value_action(ty_kind: i64, enum_carrier_state: i64) -> i64;
     fn vesper_migrate_migrate_safe_idents_underscores(buf: *mut u64, starts: *mut u64, lens: *mut u64, out_underscores: *mut u64) -> i64;
     fn vesper_migrate_migrate_shadow_report_agreed(has_divergence: i64, has_isolation_failure: i64) -> i64;
@@ -920,6 +921,15 @@ pub fn migrate_rust_struct_shape_check(has_lifetimes: bool, has_generics: bool, 
     // every handle passed is owned or borrowed as its mode requires.
     let raw = unsafe { vesper_migrate_migrate_rust_struct_shape_check(has_lifetimes as i64, has_generics as i64, is_tuple as i64) };
     raw as u8
+}
+
+/// Calls `migrate_rust_sys_result_ok` of the Vesper library `migrate` (`vesper_migrate_migrate_rust_sys_result_ok`).
+pub fn migrate_rust_sys_result_ok(has_err: bool, has_result: bool) -> bool {
+    // SAFETY: `vesper_migrate_migrate_rust_sys_result_ok` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_migrate_migrate_rust_sys_result_ok(has_err as i64, has_result as i64) };
+    raw != 0
 }
 
 /// Calls `migrate_rust_sys_value_action` of the Vesper library `migrate` (`vesper_migrate_migrate_rust_sys_value_action`).

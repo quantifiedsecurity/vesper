@@ -2042,13 +2042,23 @@ impl Analyzer {
                 None
             }
         };
-        let sys = match (sys_err, sys_result) {
-            (None, Some(result)) => Ok(SysSignature {
+        #[cfg(feature = "vesper-port")]
+        let sys_ok =
+            crate::binding::migrate_rust_sys_result_ok(sys_err.is_some(), sys_result.is_some());
+        #[cfg(not(feature = "vesper-port"))]
+        let sys_ok = sys_err.is_none() && sys_result.is_some();
+        let sys = if sys_ok {
+            let Some(result) = sys_result else {
+                unreachable!("sys_ok requires sys_result");
+            };
+            Ok(SysSignature {
                 params: sys_params,
                 result,
-            }),
-            (Some(r), _) => Err(r),
-            (None, None) => unreachable!("sys_result error is recorded in sys_err"),
+            })
+        } else if let Some(r) = sys_err {
+            Err(r)
+        } else {
+            unreachable!("sys_result error is recorded in sys_err")
         };
         Ok(LiftedFunction {
             name: display.to_owned(),
