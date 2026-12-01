@@ -1,0 +1,112 @@
+// Checked receipt for a conjunction of exact integer inequalities. The
+// verifier supplies the original matrix and bounds independently of the proof.
+use @vesper-std/verify::{Int, decimal_bytes, from_decimal, limb_count};
+use self::big_farkas::{
+    check_conflict, check_rounded_conflict, MAX_COLUMNS, MAX_INPUT_LIMBS, MAX_ROWS
+};
+use self::lrat_binary::MAX_BYTES;
+
+const WORD_BYTES: u64 = 8;
+const BYTE_RADIX: u64 = 256;
+// At most ten decimal digits per 32-bit limb, plus a sign.
+const DECIMAL_DIGITS_PER_LIMB: u64 = 10;
+const MAX_MEMBER_BYTES: u64 = MAX_INPUT_LIMBS * DECIMAL_DIGITS_PER_LIMB + 1;
+
+pub fn valid_shape(columns: u64, in coefficients: ChunkSeq[Int], in bounds: ChunkSeq[Int]) -> bool {
+    columns <= MAX_COLUMNS
+        && bounds.len() > 0
+        && bounds.len() <= MAX_ROWS
+        && coefficients.len() == wrapping_mul(columns, bounds.len())
+}
+
+fn write_word(inout data: ChunkSeq[u8], value: u64) {
+    let mut rest = value;
+    for _ in 0..WORD_BYTES {
+        data.push(wrapping_u8(rest % BYTE_RADIX));
+        rest = rest / BYTE_RADIX;
+    }
+}
+
+// Length-frame canonical signed integer bytes. This also binds the exact
+// integer matrix in the receipt key, with no lossy machine-width conversion.
+pub fn write_values(inout data: ChunkSeq[u8], in values: ChunkSeq[Int]) -> bool {
+    if data.len() > wrapping_sub(MAX_BYTES, WORD_BYTES) {
+        return false;
+    }
+    write_word(inout data, values.len());
+    for value in values {
+        if limb_count(in value) > MAX_INPUT_LIMBS {
+            return false;
+        }
+        let text = decimal_bytes(in value);
+        let need = wrapping_add(WORD_BYTES, text.len());
+        if need > wrapping_sub(MAX_BYTES, data.len()) {
+            return false;
+        }
+        write_word(inout data, text.len());
+        data.extend(in text.as_slice());
+    }
+    true
+}
+
+fn read_word(in data: Slice[u8], inout pos: u64) -> Option[u64] {
+    let value = data.try_read_u64_le(pos)?;
+    pos = wrapping_add(pos, WORD_BYTES);
+    Option::Some(value)
+}
+fn read_values(in data: Slice[u8], inout pos: u64, rows: u64) -> Option[ChunkSeq[Int]] {
+    let count = read_word(in data, inout pos)?;
+    if count != rows {
+        return Option::None;
+    }
+    let mut values = ChunkSeq::new[Int]();
+    for _ in 0..count {
+        let size = read_word(in data, inout pos)?;
+        if size == 0 || size > MAX_MEMBER_BYTES || size > wrapping_sub(data.len(), pos) {
+            return Option::None;
+        }
+        let stop = wrapping_add(pos, size);
+        let value = from_decimal(in data[pos..stop])?;
+        if limb_count(in value) > MAX_INPUT_LIMBS {
+            return Option::None;
+        }
+        values.push(sink value);
+        pos = stop;
+    }
+    Option::Some(values)
+}
+
+pub fn check(
+    columns: u64,
+    in coefficients: ChunkSeq[Int],
+    in bounds: ChunkSeq[Int],
+    rounded: bool,
+    in data: Slice[u8],
+    budget: u64
+) -> bool {
+    if data.len() > MAX_BYTES || !valid_shape(columns, in coefficients, in bounds) {
+        return false;
+    }
+    let mut pos = 0u64;
+    let weights = match read_values(in data, inout pos, bounds.len()) {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    if !rounded {
+        return pos == data.len()
+            && check_conflict(columns, in coefficients, in bounds, in weights, budget);
+    }
+    let divisors = match read_values(in data, inout pos, bounds.len()) {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    pos == data.len()
+        && check_rounded_conflict(
+            columns,
+            in coefficients,
+            in bounds,
+            in divisors,
+            in weights,
+            budget
+        )
+}

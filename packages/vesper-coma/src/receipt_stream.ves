@@ -1,9 +1,18 @@
 // One stream contains the obligations encountered in deterministic source
 // order. Each record is independently keyed and replayed on regenerated CNF.
 use @vesper-std/hash::blake3::{Digest, blake3, digest_bytes};
+use @vesper-std/verify::Int;
 use @vesper/cert::{check_model};
+use @vesper/cert::arrangement::Link;
+use @vesper/cert::integer_receipt::{check as check_integer, valid_shape, write_values};
 use @vesper/cert::lrat_binary::check_rup;
-use @vesper/sundance::lrat::encode;
+use @vesper/cert::mixed_receipt::{
+    Query as MixedQuery, check as check_mixed, database as mixed_database, encode as encode_mixed
+};
+use @vesper/sundance::lrat::{encode, encode_arrays};
+use @vesper/sundance::combined_search::Witness as MixedProofs;
+use @vesper/sundance::shared_equality::refute as refute_mixed;
+use @vesper/sundance::big_lia::{find_integer_conflict, find_linear_conflict};
 use @vesper/sundance::bitvec::Builder;
 use @vesper/sundance::word_proof::{checked_query, constant_status, satisfiable_seeded, solve_query};
 use @vesper/sundance::cdcl::{SAT, UNSAT};
@@ -16,6 +25,8 @@ use self::receipt_key::{hash_formula, key};
 pub const MAX_RECEIPT_BYTES: u64 = 16777216;
 pub const KERNEL_VERSION: Str = "vesper-cert/boolean-rup-model/1";
 const WORD_KERNEL_VERSION: Str = "vesper-cert/aig-rup-model/1";
+const MIXED_KERNEL_VERSION: Str = "vesper-cert/euf-lia-rup/1";
+const INTEGER_KERNEL_VERSION: Str = "vesper-cert/exact-farkas/1";
 const SOURCE_FORMAT: Str = "vesper-source/boolean-contract/1";
 const COMPONENT_FORMAT: Str = "vesper-source/component/1";
 const WORD_BYTES: u64 = 8;
@@ -23,6 +34,24 @@ const BYTE_BITS: u32 = 8;
 const DIGEST_BYTES: u64 = 32;
 const MODEL: u8 = 1;
 const REFUTATION: u8 = 2;
+const MIXED_REFUTATION: u8 = 3;
+const INTEGER_REFUTATION: u8 = 4;
+const ROUNDED_INTEGER_REFUTATION: u8 = 5;
+const HEADER_BYTES: u64 = DIGEST_BYTES + 1 + WORD_BYTES;
+
+pub copy struct MixedLimits {
+    pub links: u64,
+    pub lemmas: u64,
+    pub theory: u64,
+    pub search: u64
+}
+
+copy struct Record {
+    tag: u8,
+    start: u64,
+    payload: u64,
+    end: u64
+}
 
 pub struct Receipts {
     trial: bool,
@@ -139,6 +168,55 @@ pub fn bind_trusted_declaration(inout tape: Receipts, digest: Digest) {
     }
 }
 
+fn record(inout tape: Receipts, in digest: Slice[u8]) -> Option[Record] {
+    let start = tape.pos;
+    let tag_at = wrapping_add(start, DIGEST_BYTES);
+    let size_at = wrapping_add(tag_at, 1);
+    let payload = wrapping_add(start, HEADER_BYTES);
+    if payload > tape.input.len() {
+        return Option::None;
+    }
+    let size = tape.input.as_slice().try_read_u64_le(size_at).unwrap_or(MAX_RECEIPT_BYTES);
+    if size > wrapping_sub(tape.input.len(), payload) {
+        return Option::None;
+    }
+    let end = wrapping_add(payload, size);
+    tape.pos = end;
+    for i in 0..DIGEST_BYTES {
+        if tape.input.try_get(wrapping_add(start, i)) != digest.try_get(i) {
+            return Option::None;
+        }
+    }
+    let tag = tape.input.try_get(tag_at).unwrap_or(0);
+    Option::Some(Record { tag: tag, start: start, payload: payload, end: end })
+}
+fn remaining_output(in tape: Receipts) -> u64 {
+    if tape.output.len() > tape.output_limit {
+        0
+    } else {
+        wrapping_sub(tape.output_limit, tape.output.len())
+    }
+}
+fn record_hit(inout tape: Receipts, entry: Record) {
+    tape.hits = wrapping_add(tape.hits, 1);
+    if tape.complete && wrapping_sub(entry.end, entry.start) <= remaining_output(in tape) {
+        tape.output.extend(in tape.input.as_slice()[entry.start..entry.end]);
+    } else {
+        tape.complete = false;
+    }
+}
+fn store_record(inout tape: Receipts, in token: Slice[u8], tag: u8, in data: Slice[u8]) {
+    let size = wrapping_add(HEADER_BYTES, data.len());
+    if tape.complete && size <= remaining_output(in tape) {
+        tape.output.extend(in token);
+        tape.output.push(tag);
+        word(inout tape.output, data.len());
+        tape.output.extend(in data);
+    } else {
+        tape.complete = false;
+    }
+}
+
 fn replay(
     inout tape: Receipts,
     in digest: Slice[u8],
@@ -146,29 +224,14 @@ fn replay(
     in literals: ChunkSeq[u64],
     in offsets: ChunkSeq[u64]
 ) -> u64 {
-    let start = tape.pos;
-    let tag_at = wrapping_add(start, DIGEST_BYTES);
-    let size_at = wrapping_add(tag_at, 1);
-    let payload = wrapping_add(size_at, WORD_BYTES);
-    if payload > tape.input.len() {
-        return UNKNOWN;
-    }
-    let size = tape.input.as_slice().try_read_u64_le(size_at).unwrap_or(MAX_RECEIPT_BYTES);
-    if size > wrapping_sub(tape.input.len(), payload) {
-        return UNKNOWN;
-    }
-    let end = wrapping_add(payload, size);
-    tape.pos = end;
-    for i in 0..DIGEST_BYTES {
-        if tape.input.try_get(wrapping_add(start, i)) != digest.try_get(i) {
-            return UNKNOWN;
-        }
-    }
-    let tag = tape.input.try_get(tag_at).unwrap_or(0);
+    let entry = match record(inout tape, in digest) {
+        Option::Some(value) => value,
+        Option::None => return UNKNOWN,
+    };
     let data = tape.input.as_slice();
-    let status = if tag == MODEL && size == variables {
+    let status = if entry.tag == MODEL && wrapping_sub(entry.end, entry.payload) == variables {
         let mut model = ChunkSeq::new[u64]();
-        for i in payload..end {
+        for i in entry.payload..entry.end {
             model.push(widen_u64(data.try_get(i).unwrap_or(0)));
         }
         if check_model(in literals, in offsets, in model) {
@@ -176,20 +239,15 @@ fn replay(
         } else {
             UNKNOWN
         }
-    } else if tag == REFUTATION && check_rup(in literals, in offsets, in data[payload..end]) {
+    } else if entry.tag == REFUTATION
+        && check_rup(in literals, in offsets, in data[entry.payload..entry.end])
+    {
         PROVED
     } else {
         UNKNOWN
     };
     if status != UNKNOWN {
-        tape.hits = wrapping_add(tape.hits, 1);
-        if tape.complete
-            && wrapping_sub(end, start) <= wrapping_sub(tape.output_limit, tape.output.len())
-        {
-            tape.output.extend(in data[start..end]);
-        } else {
-            tape.complete = false;
-        }
+        record_hit(inout tape, entry);
     }
     status
 }
@@ -307,15 +365,7 @@ fn store(
         tape.complete = false;
         return result.status;
     };
-    let size = wrapping_add(wrapping_add(wrapping_add(DIGEST_BYTES, 1), WORD_BYTES), data.len());
-    if tape.complete && size <= wrapping_sub(tape.output_limit, tape.output.len()) {
-        tape.output.extend(in token);
-        tape.output.push(tag);
-        word(inout tape.output, data.len());
-        tape.output.extend(in data.as_slice());
-    } else {
-        tape.complete = false;
-    }
+    store_record(inout tape, in token, tag, in data.as_slice());
     result.status
 }
 
@@ -390,9 +440,489 @@ pub fn resolve_word(in g: Builder, root: u64, budget: u64, inout tape: Receipts)
     status
 }
 
+fn words(inout data: ChunkSeq[u8], in values: ChunkSeq[u64]) {
+    word(inout data, values.len());
+    for value in values {
+        word(inout data, value);
+    }
+}
+fn signed_words(inout data: ChunkSeq[u8], in values: ChunkSeq[i64]) {
+    word(inout data, values.len());
+    for value in values {
+        word(inout data, wrapping_u64(value));
+    }
+}
+fn mixed_digest(
+    in query: MixedQuery,
+    in vc: Slice[u8],
+    limits: MixedLimits,
+    in tape: Receipts
+) -> Digest {
+    let mut formula = ChunkSeq::new[u8]();
+    word(inout formula, vc.len());
+    formula.extend(in vc);
+    words(inout formula, in query.literals);
+    words(inout formula, in query.offsets);
+    words(inout formula, in query.kinds);
+    words(inout formula, in query.terms.symbols);
+    words(inout formula, in query.terms.offsets);
+    words(inout formula, in query.terms.children);
+    words(inout formula, in query.terms.atom_left);
+    words(inout formula, in query.terms.atom_right);
+    word(inout formula, query.atoms.columns);
+    signed_words(inout formula, in query.atoms.coefficients);
+    signed_words(inout formula, in query.atoms.bounds);
+    word(inout formula, query.term_columns.len());
+    for column in query.term_columns {
+        match column {
+            Option::Some(value) => {
+                formula.push(1);
+                word(inout formula, value);
+            },
+            Option::None => formula.push(0),
+        }
+    }
+    let mut config = ChunkSeq::new[u8]();
+    word(inout config, limits.links);
+    word(inout config, limits.lemmas);
+    word(inout config, limits.theory);
+    word(inout config, limits.search);
+    config.extend(in tape.source.as_slice());
+    key(
+        in formula.as_slice(),
+        in tape.program.as_slice(),
+        in tape.logic.as_slice(),
+        in tape.trust.as_slice(),
+        in config.as_slice(),
+        in MIXED_KERNEL_VERSION.as_bytes()
+    )
+}
+fn mixed_bytes(
+    in query: MixedQuery,
+    in links: ChunkSeq[Link],
+    in proofs: MixedProofs
+) -> Option[ChunkSeq[u8]] {
+    let database = mixed_database(
+        in query,
+        in links,
+        in proofs.euf,
+        in proofs.integer,
+        in proofs.order_kinds,
+        in proofs.order_indices
+    )?;
+    let lrat = encode_arrays(
+        in database.literals,
+        in database.offsets,
+        in proofs.refutation.literals,
+        in proofs.refutation.offsets,
+        in proofs.refutation.hints,
+        in proofs.refutation.hint_offsets
+    )?;
+    encode_mixed(
+        in links,
+        in proofs.euf,
+        in proofs.integer,
+        in proofs.order_kinds,
+        in proofs.order_indices,
+        in lrat.as_slice()
+    )
+}
+
+// The lowering caller must supply the exact VC before clausification and a
+// freshly reconstructed mapping of its atoms. A miss searches for a checked
+// refutation, and failure to find one leaves the obligation unresolved.
+pub fn resolve_mixed(
+    in query: MixedQuery,
+    in vc: Slice[u8],
+    limits: MixedLimits,
+    inout tape: Receipts
+) -> u64 {
+    let mut token = ChunkSeq::new[u8]();
+    if tape.enabled {
+        digest_bytes(mixed_digest(in query, in vc, limits, in tape), inout token);
+        match record(inout tape, in token.as_slice()) {
+            Option::Some(entry) => {
+                let input = tape.input.as_slice();
+                if entry.tag == MIXED_REFUTATION
+                    && check_mixed(in query, in input[entry.payload..entry.end])
+                {
+                    record_hit(inout tape, entry);
+                    return PROVED;
+                }
+            },
+            Option::None => {},
+        }
+    }
+    let witness = match refute_mixed(
+        in query.literals,
+        in query.offsets,
+        in query.kinds,
+        in query.terms,
+        in query.atoms,
+        in query.term_columns,
+        limits.links,
+        limits.lemmas,
+        limits.theory,
+        limits.search
+    ) {
+        Option::Some(value) => value,
+        Option::None => {
+            tape.complete = false;
+            return UNKNOWN;
+        },
+    };
+    if tape.enabled && tape.complete {
+        match mixed_bytes(in query, in witness.links, in witness.mixed) {
+            Option::Some(bytes) => {
+                store_record(
+                    inout tape,
+                    in token.as_slice(),
+                    MIXED_REFUTATION,
+                    in bytes.as_slice()
+                );
+            },
+            Option::None => {
+                tape.complete = false;
+            },
+        }
+    }
+    PROVED
+}
+
+fn integer_token(
+    columns: u64,
+    in coefficients: ChunkSeq[Int],
+    in bounds: ChunkSeq[Int],
+    in vc: Slice[u8],
+    budget: u64,
+    in tape: Receipts
+) -> Option[ChunkSeq[u8]] {
+    if vc.len() > wrapping_sub(MAX_RECEIPT_BYTES, wrapping_mul(WORD_BYTES, 2)) {
+        return Option::None;
+    }
+    let mut formula = ChunkSeq::new[u8]();
+    word(inout formula, vc.len());
+    formula.extend(in vc);
+    word(inout formula, columns);
+    if !write_values(inout formula, in coefficients) || !write_values(inout formula, in bounds) {
+        return Option::None;
+    }
+    let mut config = ChunkSeq::new[u8]();
+    word(inout config, budget);
+    config.extend(in tape.source.as_slice());
+    let digest = key(
+        in formula.as_slice(),
+        in tape.program.as_slice(),
+        in tape.logic.as_slice(),
+        in tape.trust.as_slice(),
+        in config.as_slice(),
+        in INTEGER_KERNEL_VERSION.as_bytes()
+    );
+    let mut token = ChunkSeq::new[u8]();
+    digest_bytes(digest, inout token);
+    Option::Some(token)
+}
+
+fn store_integer(
+    inout tape: Receipts,
+    in token: Slice[u8],
+    in weights: ChunkSeq[Int],
+    in divisors: ChunkSeq[Int]
+) {
+    if !tape.enabled || !tape.complete {
+        return;
+    }
+    let rounded = divisors.len() != 0;
+    let mut data = ChunkSeq::new[u8]();
+    if !write_values(inout data, in weights)
+        || (rounded && !write_values(inout data, in divisors))
+    {
+        tape.complete = false;
+        return;
+    }
+    let tag = if rounded {
+        ROUNDED_INTEGER_REFUTATION
+    } else {
+        INTEGER_REFUTATION
+    };
+    store_record(inout tape, in token, tag, in data.as_slice());
+}
+
+// Prove infeasibility of exactly the supplied inequalities, each of the form
+// sum(coefficients[row,j] * x_j) <= bounds[row]. The caller supplies the
+// original obligation bytes, including the goal before negation.
+pub fn resolve_integer(
+    columns: u64,
+    in coefficients: ChunkSeq[Int],
+    in bounds: ChunkSeq[Int],
+    in vc: Slice[u8],
+    budget: u64,
+    inout tape: Receipts
+) -> u64 {
+    if !valid_shape(columns, in coefficients, in bounds) {
+        return UNKNOWN;
+    }
+    let mut token = ChunkSeq::new[u8]();
+    if tape.enabled {
+        match integer_token(columns, in coefficients, in bounds, in vc, budget, in tape) {
+            Option::Some(key_bytes) => {
+                token = key_bytes;
+                match record(inout tape, in token.as_slice()) {
+                    Option::Some(entry) => {
+                        let rounded = entry.tag == ROUNDED_INTEGER_REFUTATION;
+                        if (rounded || entry.tag == INTEGER_REFUTATION)
+                            && check_integer(
+                                columns,
+                                in coefficients,
+                                in bounds,
+                                rounded,
+                                in tape.input.as_slice()[entry.payload..entry.end],
+                                budget
+                            )
+                        {
+                            record_hit(inout tape, entry);
+                            return PROVED;
+                        }
+                    },
+                    Option::None => {},
+                }
+            },
+            Option::None => {
+                tape.complete = false;
+            },
+        }
+    }
+    if let Option::Some(weights) = find_linear_conflict(
+        columns,
+        in coefficients,
+        in bounds,
+        budget,
+        budget
+    ) {
+        store_integer(inout tape, in token.as_slice(), in weights, in ChunkSeq::new[Int]());
+        return PROVED;
+    }
+    match find_integer_conflict(columns, in coefficients, in bounds, budget, budget, budget) {
+        Option::Some(proof) => {
+            store_integer(inout tape, in token.as_slice(), in proof.weights, in proof.divisors);
+            PROVED
+        },
+        Option::None => {
+            tape.complete = false;
+            UNKNOWN
+        },
+    }
+}
+
 test {
     use self::{ATOM, IMPLIES};
     use @vesper/sundance::word_proof::{conjunction, input_bit, opposite};
+
+    use @vesper/cert::combined_theory::{EUF_ATOM, INTEGER_ATOM};
+    use @vesper/cert::theory::Terms;
+    use @vesper/cert::arith_theory::Atoms;
+
+    use @vesper-std/verify::{from_i64, from_u64, subtract, zero};
+
+    fn test_exact_integer_receipt_rechecks_wide_bounds() -> bool {
+        let mut coefficients = ChunkSeq::new[Int]();
+        let scale = from_u64(9223372036854775808);
+        coefficients.push(subtract(in zero(), in scale));
+        coefficients.push(sink scale);
+        let mut bounds = ChunkSeq::new[Int]();
+        bounds.push(zero());
+        bounds.push(from_i64(-1));
+        let source = "wide arithmetic".as_bytes();
+        let vc = "wide arithmetic obligation".as_bytes();
+        let mut cold = begin(in source, ChunkSeq::new[u8]());
+        if resolve_integer(1, in coefficients, in bounds, in vc, 65536, inout cold) != PROVED
+            || cold.output.try_get(DIGEST_BYTES) != Option::Some(INTEGER_REFUTATION)
+        {
+            return false;
+        }
+        let mut warm = begin(in source, sink cold.output);
+        if resolve_integer(1, in coefficients, in bounds, in vc, 65536, inout warm) != PROVED
+            || warm.hits != 1
+        {
+            return false;
+        }
+        let mut corrupted = warm.output;
+        // Skip the count and length words to replace a decimal weight by zero.
+        let weight = wrapping_add(HEADER_BYTES, wrapping_mul(WORD_BYTES, 2));
+        let ok = corrupted.try_set(weight, 48);
+        let mut repaired = begin(in source, sink corrupted);
+        if !ok
+            || resolve_integer(1, in coefficients, in bounds, in vc, 65536, inout repaired)
+                != PROVED
+            || repaired.hits != 0
+        {
+            return false;
+        }
+        let changed = bounds.try_set(1, zero());
+        let mut stale = begin(in source, sink repaired.output);
+        changed
+            && resolve_integer(1, in coefficients, in bounds, in vc, 65536, inout stale) == UNKNOWN
+            && stale.hits == 0
+            && stale.output.len() == 0
+    }
+
+    fn test_rounded_integer_receipt_for_noninteger_solution() -> bool {
+        // The two inequalities admit x=1/2 over rationals.
+        let mut coefficients = ChunkSeq::new[Int]();
+        coefficients.push(from_i64(2));
+        coefficients.push(from_i64(-2));
+        let mut bounds = ChunkSeq::new[Int]();
+        bounds.push(from_i64(1));
+        bounds.push(from_i64(-1));
+        let source = "integer rounding".as_bytes();
+        let vc = "rounded arithmetic obligation".as_bytes();
+        let mut cold = begin(in source, ChunkSeq::new[u8]());
+        if resolve_integer(1, in coefficients, in bounds, in vc, 65536, inout cold) != PROVED
+            || cold.output.try_get(DIGEST_BYTES) != Option::Some(ROUNDED_INTEGER_REFUTATION)
+        {
+            return false;
+        }
+        let mut warm = begin(in source, sink cold.output);
+        if resolve_integer(1, in coefficients, in bounds, in vc, 65536, inout warm) != PROVED
+            || warm.hits != 1
+        {
+            return false;
+        }
+        let mut wrong_kind = warm.output;
+        let ok = wrong_kind.try_set(DIGEST_BYTES, INTEGER_REFUTATION);
+        let mut rejected = begin(in source, sink wrong_kind);
+        ok
+            && resolve_integer(1, in coefficients, in bounds, in vc, 65536, inout rejected)
+                == PROVED
+            && rejected.hits == 0
+    }
+
+    fn mixed_query() -> MixedQuery {
+        // a <= b, b <= a, and either f(a) != f(b) or !(0 <= 0).
+        // Equality exchange, congruence and arithmetic are all needed.
+        let mut input = ChunkSeq::new[u64]();
+        input.push(4);
+        input.push(6);
+        input.push(9);
+        input.push(11);
+        let mut offsets = ChunkSeq::new[u64]();
+        offsets.push(0);
+        offsets.push(1);
+        offsets.push(2);
+        offsets.push(4);
+        let mut kinds = ChunkSeq::new[u64]();
+        kinds.push(EUF_ATOM);
+        kinds.push(INTEGER_ATOM);
+        kinds.push(INTEGER_ATOM);
+        kinds.push(EUF_ATOM);
+        kinds.push(INTEGER_ATOM);
+        let mut terms = Terms {
+            symbols: ChunkSeq::new[u64](),
+            offsets: ChunkSeq::new[u64](),
+            children: ChunkSeq::new[u64](),
+            atom_left: ChunkSeq::new[u64](),
+            atom_right: ChunkSeq::new[u64]()
+        };
+        terms.symbols.push(10);
+        terms.symbols.push(11);
+        terms.symbols.push(12);
+        terms.symbols.push(12);
+        terms.offsets.push(0);
+        terms.offsets.push(0);
+        terms.offsets.push(0);
+        terms.offsets.push(1);
+        terms.offsets.push(2);
+        terms.children.push(0);
+        terms.children.push(1);
+        terms.atom_left.resize(kinds.len(), 0);
+        terms.atom_right.resize(kinds.len(), 0);
+        let ok = terms.atom_right.try_set(0, 1);
+        let ok = terms.atom_left.try_set(3, 2);
+        let ok = terms.atom_right.try_set(3, 3);
+        let mut term_columns = ChunkSeq::new[Option[u64]]();
+        term_columns.push(Option::Some(0));
+        term_columns.push(Option::Some(1));
+        term_columns.push(Option::None);
+        term_columns.push(Option::None);
+        let mut atoms = Atoms {
+            columns: 2,
+            coefficients: ChunkSeq::new[i64](),
+            bounds: ChunkSeq::new[i64]()
+        };
+        atoms.coefficients.resize(wrapping_mul(kinds.len(), atoms.columns), 0);
+        atoms.bounds.resize(kinds.len(), 0);
+        let ok = atoms.coefficients.try_set(2, 1);
+        let ok = atoms.coefficients.try_set(3, -1);
+        let ok = atoms.coefficients.try_set(4, -1);
+        let ok = atoms.coefficients.try_set(5, 1);
+        MixedQuery {
+            literals: input,
+            offsets: offsets,
+            kinds: kinds,
+            terms: terms,
+            atoms: atoms,
+            term_columns: term_columns
+        }
+    }
+
+    fn test_mixed_receipt_rechecks_theories_and_exact_inputs() -> bool {
+        let mut query = mixed_query();
+        let limits = MixedLimits { links: 16, lemmas: 16, theory: 2048, search: 2048 };
+        let source = "source closure".as_bytes();
+        let vc = "original VC".as_bytes();
+        let mut cold = begin(in source, ChunkSeq::new[u8]());
+        if resolve_mixed(in query, in vc, limits, inout cold) != PROVED || cold.output.len() == 0 {
+            return false;
+        }
+        let mut warm = begin(in source, sink cold.output);
+        if resolve_mixed(in query, in vc, limits, inout warm) != PROVED || warm.hits != 1 {
+            return false;
+        }
+        let mut damaged_link = warm.output;
+        let ok = damaged_link.try_set(wrapping_add(HEADER_BYTES, WORD_BYTES), 1);
+        let mut repaired_link = begin(in source, sink damaged_link);
+        if !ok
+            || resolve_mixed(in query, in vc, limits, inout repaired_link) != PROVED
+            || repaired_link.hits != 0
+        {
+            return false;
+        }
+        let mut damaged_lrat = repaired_link.output;
+        let last = wrapping_sub(damaged_lrat.len(), 1);
+        let ok = damaged_lrat.try_set(last, 1);
+        let mut repaired_lrat = begin(in source, sink damaged_lrat);
+        if !ok
+            || resolve_mixed(in query, in vc, limits, inout repaired_lrat) != PROVED
+            || repaired_lrat.hits != 0
+        {
+            return false;
+        }
+        let mut shifted_vc = begin(in source, sink repaired_lrat.output);
+        let new_vc = "changed VC".as_bytes();
+        if resolve_mixed(in query, in new_vc, limits, inout shifted_vc) != PROVED
+            || shifted_vc.hits != 0
+        {
+            return false;
+        }
+        let mut changed_axioms = begin(in source, sink shifted_vc.output);
+        bind_trusted_declaration(inout changed_axioms, blake3(in "extra trust input".as_bytes()));
+        if resolve_mixed(in query, in new_vc, limits, inout changed_axioms) != PROVED
+            || changed_axioms.hits != 0
+        {
+            return false;
+        }
+        let mut mixed_counterexample = begin(in source, sink changed_axioms.output);
+        bind_trusted_declaration(
+            inout mixed_counterexample,
+            blake3(in "extra trust input".as_bytes())
+        );
+        // a-b <= 1 permits a != b and therefore f(a) != f(b).
+        let changed = query.atoms.bounds.try_set(1, 1);
+        changed
+            && resolve_mixed(in query, in new_vc, limits, inout mixed_counterexample) == UNKNOWN
+            && mixed_counterexample.hits == 0
+            && mixed_counterexample.output.len() == 0
+    }
 
     fn test_word_receipt_replays_and_refutes() -> bool {
         let mut g = match @vesper/sundance::bitvec::new(16) {
