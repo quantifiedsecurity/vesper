@@ -368,13 +368,19 @@ impl Runner {
         if lookup_action == 2 {
             match self.lookup_verified(prepared) {
                 Ok(found) => existing = found,
-                Err(reason) => match options.on_corrupt {
-                    CorruptionPolicy::Fail => return Err(BuildError::CorruptCache { key, reason }),
-                    CorruptionPolicy::Rebuild => repaired = true,
-                },
+                Err(reason) => {
+                    let on_corrupt = match options.on_corrupt {
+                        CorruptionPolicy::Fail => 0u8,
+                        CorruptionPolicy::Rebuild => 1,
+                    };
+                    if crate::binding::build_runner_corrupt_action(on_corrupt) == 0 {
+                        return Err(BuildError::CorruptCache { key, reason });
+                    }
+                    repaired = true;
+                }
             }
         }
-        if options.cache == CachePolicy::ReadWrite
+        if crate::binding::build_runner_hit_ok(cache_policy, existing.is_some())
             && let Some(hit) = existing.take()
         {
             self.place(&hit.tree, dest, options.destination)?;
@@ -508,7 +514,10 @@ impl Runner {
             Ok(Some(id)) => id,
             Err(e) => return Err(format!("derivation record: {e}")),
         };
-        if id.domain != Domain::Artifact || id.kind != ObjectKind::Blob {
+        if !crate::binding::build_runner_artifact_id_ok(
+            id.domain == Domain::Artifact,
+            id.kind == ObjectKind::Blob,
+        ) {
             return Err(format!("record names {id}, not an artifact blob"));
         }
         let bytes = self
@@ -741,7 +750,8 @@ fn parse_id(text: &str, kind: ObjectKind) -> Result<ObjectId, String> {
     let id: ObjectId = text
         .parse()
         .map_err(|_| format!("invalid object id `{text}`"))?;
-    if id.domain != Domain::Artifact || id.kind != kind {
+    if !crate::binding::build_runner_artifact_id_ok(id.domain == Domain::Artifact, id.kind == kind)
+    {
         return Err(format!("{id} is not an artifact {}", kind.as_str()));
     }
     Ok(id)

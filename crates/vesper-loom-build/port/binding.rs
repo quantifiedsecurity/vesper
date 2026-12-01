@@ -27,8 +27,11 @@ unsafe extern "C" {
     fn vesper_loom_build_build_label_ok(value: *mut u64, allow_empty: i64) -> i64;
     fn vesper_loom_build_build_manifest_decode_check(schema: *mut u64, encoded: *mut u64, raw: *mut u64) -> i64;
     fn vesper_loom_build_build_request_header_check(version_ok: i64, protocol_ok: i64, is_build_script: i64, network_denied: i64, component: *mut u64) -> i64;
+    fn vesper_loom_build_build_runner_artifact_id_ok(is_artifact_domain: i64, kind_matches: i64) -> i64;
     fn vesper_loom_build_build_runner_cache_lookup_action(cache_policy: i64, identity_complete: i64) -> i64;
+    fn vesper_loom_build_build_runner_corrupt_action(on_corrupt: i64) -> i64;
     fn vesper_loom_build_build_runner_exec_status(cache_policy: i64, repaired: i64) -> i64;
+    fn vesper_loom_build_build_runner_hit_ok(cache_policy: i64, has_existing: i64) -> i64;
     fn vesper_loom_build_build_zero_limit(fuel: i64, max_memory_bytes: i64, max_instances: i64, max_stdio_bytes: i64, max_output_entries: i64, wall_clock_backstop_ns: i64) -> i64;
 }
 
@@ -98,12 +101,30 @@ pub fn build_request_header_check(version_ok: bool, protocol_ok: bool, is_build_
     raw as u64
 }
 
+/// Calls `build_runner_artifact_id_ok` of the Vesper library `loom_build` (`vesper_loom_build_build_runner_artifact_id_ok`).
+pub fn build_runner_artifact_id_ok(is_artifact_domain: bool, kind_matches: bool) -> bool {
+    // SAFETY: `vesper_loom_build_build_runner_artifact_id_ok` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_loom_build_build_runner_artifact_id_ok(is_artifact_domain as i64, kind_matches as i64) };
+    raw != 0
+}
+
 /// Calls `build_runner_cache_lookup_action` of the Vesper library `loom_build` (`vesper_loom_build_build_runner_cache_lookup_action`).
 pub fn build_runner_cache_lookup_action(cache_policy: u8, identity_complete: bool) -> u8 {
     // SAFETY: `vesper_loom_build_build_runner_cache_lookup_action` has exactly this signature in the export ABI; every
     // pointer is a live, writable buffer of the size the ABI requires, and
     // every handle passed is owned or borrowed as its mode requires.
     let raw = unsafe { vesper_loom_build_build_runner_cache_lookup_action(cache_policy as i64, identity_complete as i64) };
+    raw as u8
+}
+
+/// Calls `build_runner_corrupt_action` of the Vesper library `loom_build` (`vesper_loom_build_build_runner_corrupt_action`).
+pub fn build_runner_corrupt_action(on_corrupt: u8) -> u8 {
+    // SAFETY: `vesper_loom_build_build_runner_corrupt_action` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_loom_build_build_runner_corrupt_action(on_corrupt as i64) };
     raw as u8
 }
 
@@ -114,6 +135,15 @@ pub fn build_runner_exec_status(cache_policy: u8, repaired: bool) -> u8 {
     // every handle passed is owned or borrowed as its mode requires.
     let raw = unsafe { vesper_loom_build_build_runner_exec_status(cache_policy as i64, repaired as i64) };
     raw as u8
+}
+
+/// Calls `build_runner_hit_ok` of the Vesper library `loom_build` (`vesper_loom_build_build_runner_hit_ok`).
+pub fn build_runner_hit_ok(cache_policy: u8, has_existing: bool) -> bool {
+    // SAFETY: `vesper_loom_build_build_runner_hit_ok` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_loom_build_build_runner_hit_ok(cache_policy as i64, has_existing as i64) };
+    raw != 0
 }
 
 /// Calls `build_zero_limit` of the Vesper library `loom_build` (`vesper_loom_build_build_zero_limit`).
