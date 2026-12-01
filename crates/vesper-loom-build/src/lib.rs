@@ -39,9 +39,10 @@
 
 #![warn(missing_debug_implementations)]
 
+#[doc(hidden)]
 #[rustfmt::skip]
 #[path = "../port/binding.rs"]
-mod binding;
+pub mod binding;
 mod error;
 mod fsx;
 mod identity;

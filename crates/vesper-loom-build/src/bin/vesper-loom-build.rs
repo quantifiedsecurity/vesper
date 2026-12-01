@@ -51,19 +51,23 @@ fn parse() -> Result<Args, String> {
             "--out" => args.out = Some(value()?.into()),
             "--replace" => args.options.destination = DestinationPolicy::Replace,
             "--policy" => {
-                args.options.cache = match value()?.as_str() {
-                    "read-write" => CachePolicy::ReadWrite,
-                    "verify" => CachePolicy::Verify,
-                    "uncached" => CachePolicy::Uncached,
-                    other => return Err(format!("unknown policy `{other}`")),
-                }
+                let raw = value()?;
+                args.options.cache =
+                    match vesper_loom_build::binding::build_cli_cache_policy_id(&raw) {
+                        0 => CachePolicy::ReadWrite,
+                        1 => CachePolicy::Verify,
+                        2 => CachePolicy::Uncached,
+                        _ => return Err(format!("unknown policy `{raw}`")),
+                    }
             }
             "--on-corrupt" => {
-                args.options.on_corrupt = match value()?.as_str() {
-                    "fail" => CorruptionPolicy::Fail,
-                    "rebuild" => CorruptionPolicy::Rebuild,
-                    other => return Err(format!("unknown corruption policy `{other}`")),
-                }
+                let raw = value()?;
+                args.options.on_corrupt =
+                    match vesper_loom_build::binding::build_cli_corrupt_policy_id(&raw) {
+                        0 => CorruptionPolicy::Fail,
+                        1 => CorruptionPolicy::Rebuild,
+                        _ => return Err(format!("unknown corruption policy `{raw}`")),
+                    }
             }
             "--min-age-secs" => {
                 let secs: u64 = value()?.parse().map_err(|_| "bad --min-age-secs")?;
@@ -89,17 +93,17 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    let result = match args.command.as_str() {
-        "identity" => {
+    let result = match vesper_loom_build::binding::build_cli_command_id(&args.command) {
+        0 => {
             println!(
                 "{}",
                 serde_json::to_string_pretty(&ExecutionIdentity::current()).unwrap()
             );
             Ok(())
         }
-        "run" | "key" | "sweep" => run(&args),
-        other => {
-            eprintln!("usage error: unknown command `{other}`");
+        1..=3 => run(&args),
+        _ => {
+            eprintln!("usage error: unknown command `{}`", args.command);
             return ExitCode::from(2);
         }
     };

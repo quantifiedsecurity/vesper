@@ -22,6 +22,9 @@ unsafe extern "C" {
     fn vesper_loom_build_live_allocations() -> i64;
     fn vesper_loom_build_box_new(size: i64) -> i64;
     fn vesper_loom_build_build_clamp_u32(val: i64) -> i64;
+    fn vesper_loom_build_build_cli_cache_policy_id(policy: *mut u64) -> i64;
+    fn vesper_loom_build_build_cli_command_id(cmd: *mut u64) -> i64;
+    fn vesper_loom_build_build_cli_corrupt_policy_id(policy: *mut u64) -> i64;
     fn vesper_loom_build_build_guest_path_ok(path: *mut u64) -> i64;
     fn vesper_loom_build_build_guest_paths_overlap(a: *mut u64, b: *mut u64) -> i64;
     fn vesper_loom_build_build_identity_missing_mask(builder_source: *mut u64, sandbox_source: *mut u64, cas_source: *mut u64, engine_dependencies: *mut u64, rustc: *mut u64, host_target: *mut u64) -> i64;
@@ -39,6 +42,7 @@ unsafe extern "C" {
     fn vesper_loom_build_build_runner_exec_status(cache_policy: i64, repaired: i64) -> i64;
     fn vesper_loom_build_build_runner_guest_outcome_ok(result_ok: i64, has_error_diag: i64) -> i64;
     fn vesper_loom_build_build_runner_hit_ok(cache_policy: i64, has_existing: i64) -> i64;
+    fn vesper_loom_build_build_runner_manifest_key_ok(manifest_key: *mut u64, expected_key: *mut u64) -> i64;
     fn vesper_loom_build_build_runner_sweep_entry_ok(name: *mut u64, age_ok: i64) -> i64;
     fn vesper_loom_build_build_str_known(s: *mut u64) -> i64;
     fn vesper_loom_build_build_zero_limit(fuel: i64, max_memory_bytes: i64, max_instances: i64, max_stdio_bytes: i64, max_output_entries: i64, wall_clock_backstop_ns: i64) -> i64;
@@ -63,6 +67,33 @@ pub fn build_clamp_u32(val: u64) -> u64 {
     // every handle passed is owned or borrowed as its mode requires.
     let raw = unsafe { vesper_loom_build_build_clamp_u32(val as i64) };
     raw as u64
+}
+
+/// Calls `build_cli_cache_policy_id` of the Vesper library `loom_build` (`vesper_loom_build_build_cli_cache_policy_id`).
+pub fn build_cli_cache_policy_id(policy: &str) -> u8 {
+    // SAFETY: `vesper_loom_build_build_cli_cache_policy_id` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_str(policy, |view_policy| unsafe { vesper_loom_build_build_cli_cache_policy_id(view_policy) });
+    raw as u8
+}
+
+/// Calls `build_cli_command_id` of the Vesper library `loom_build` (`vesper_loom_build_build_cli_command_id`).
+pub fn build_cli_command_id(cmd: &str) -> u8 {
+    // SAFETY: `vesper_loom_build_build_cli_command_id` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_str(cmd, |view_cmd| unsafe { vesper_loom_build_build_cli_command_id(view_cmd) });
+    raw as u8
+}
+
+/// Calls `build_cli_corrupt_policy_id` of the Vesper library `loom_build` (`vesper_loom_build_build_cli_corrupt_policy_id`).
+pub fn build_cli_corrupt_policy_id(policy: &str) -> u8 {
+    // SAFETY: `vesper_loom_build_build_cli_corrupt_policy_id` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_str(policy, |view_policy| unsafe { vesper_loom_build_build_cli_corrupt_policy_id(view_policy) });
+    raw as u8
 }
 
 /// Calls `build_guest_path_ok` of the Vesper library `loom_build` (`vesper_loom_build_build_guest_path_ok`).
@@ -215,6 +246,15 @@ pub fn build_runner_hit_ok(cache_policy: u8, has_existing: bool) -> bool {
     // pointer is a live, writable buffer of the size the ABI requires, and
     // every handle passed is owned or borrowed as its mode requires.
     let raw = unsafe { vesper_loom_build_build_runner_hit_ok(cache_policy as i64, has_existing as i64) };
+    raw != 0
+}
+
+/// Calls `build_runner_manifest_key_ok` of the Vesper library `loom_build` (`vesper_loom_build_build_runner_manifest_key_ok`).
+pub fn build_runner_manifest_key_ok(manifest_key: &str, expected_key: &str) -> bool {
+    // SAFETY: `vesper_loom_build_build_runner_manifest_key_ok` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_str(manifest_key, |view_manifest_key| vesper_port_abi::with_str(expected_key, |view_expected_key| unsafe { vesper_loom_build_build_runner_manifest_key_ok(view_manifest_key, view_expected_key) }));
     raw != 0
 }
 

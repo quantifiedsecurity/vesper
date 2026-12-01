@@ -535,7 +535,8 @@ impl Runner {
             .read_blob(&id)
             .map_err(|e| format!("manifest {id}: {e}"))?;
         let manifest = ResultManifest::decode(&bytes).map_err(|e| format!("manifest {id}: {e}"))?;
-        if manifest.key != prepared.key.to_string() {
+        let expected_key = prepared.key.to_string();
+        if !crate::binding::build_runner_manifest_key_ok(&manifest.key, &expected_key) {
             return Err(format!("manifest {id} belongs to {}", manifest.key));
         }
         let tree = parse_id(&manifest.output_tree, ObjectKind::Tree)?;
