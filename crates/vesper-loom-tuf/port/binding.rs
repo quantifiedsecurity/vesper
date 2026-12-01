@@ -30,6 +30,7 @@ unsafe extern "C" {
     fn vesper_loom_tuf_tuf_parse_meta_role(doc: i64, nums: *mut u64, blob: *mut u64) -> i64;
     fn vesper_loom_tuf_tuf_parse_root(doc: i64, nums: *mut u64, blob: *mut u64) -> i64;
     fn vesper_loom_tuf_tuf_parse_signatures(doc: i64, nums: *mut u64, blob: *mut u64) -> i64;
+    fn vesper_loom_tuf_tuf_parse_targets(doc: i64, nums: *mut u64, blob: *mut u64) -> i64;
     fn vesper_loom_tuf_tuf_percent_decode_role(encoded: *mut u64) -> i64;
     fn vesper_loom_tuf_tuf_percent_encode_role(name: *mut u64) -> i64;
     fn vesper_loom_tuf_tuf_safe_component(part: *mut u64) -> i64;
@@ -140,6 +141,15 @@ pub fn tuf_parse_signatures(doc: &[u8], nums: &mut Vec<u64>, blob: &mut Vec<u8>)
     // pointer is a live, writable buffer of the size the ABI requires, and
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_seq(doc, |seq_doc| vesper_port_abi::with_seq_mut(RUNTIME, nums, |seq_nums| vesper_port_abi::with_seq_mut(RUNTIME, blob, |seq_blob| unsafe { vesper_loom_tuf_tuf_parse_signatures(seq_doc as i64, seq_nums, seq_blob) })));
+    raw as u64
+}
+
+/// Calls `tuf_parse_targets` of the Vesper library `loom_tuf` (`vesper_loom_tuf_tuf_parse_targets`).
+pub fn tuf_parse_targets(doc: &[u8], nums: &mut Vec<u64>, blob: &mut Vec<u8>) -> u64 {
+    // SAFETY: `vesper_loom_tuf_tuf_parse_targets` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_seq(doc, |seq_doc| vesper_port_abi::with_seq_mut(RUNTIME, nums, |seq_nums| vesper_port_abi::with_seq_mut(RUNTIME, blob, |seq_blob| unsafe { vesper_loom_tuf_tuf_parse_targets(seq_doc as i64, seq_nums, seq_blob) })));
     raw as u64
 }
 

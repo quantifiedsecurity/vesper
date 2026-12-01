@@ -973,6 +973,234 @@ pub fn verify_snapshot(root: &ParsedRoot, doc: &[u8]) -> Result<ParsedMetaRole, 
     verify_meta_role(root, RootRole::Snapshot, doc)
 }
 
+/// One target entry of a `targets` or delegated role document.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TargetEntry {
+    pub name: String,
+    pub length: u64,
+    /// Hex-decoded `hashes.sha256`, of any length.
+    pub sha256: Vec<u8>,
+}
+
+/// Path scope of a delegated role (`paths` vs `path_hash_prefixes`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DelegatedPathSet {
+    None,
+    Paths(Vec<String>),
+    PathHashPrefixes(Vec<String>),
+}
+
+/// One delegated role entry under `targets.delegations.roles`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ParsedDelegatedRole {
+    pub name: String,
+    pub threshold: u64,
+    pub terminating: bool,
+    pub keyids: Vec<[u8; KEYID_LEN]>,
+    pub paths: DelegatedPathSet,
+}
+
+/// `delegations` of a parsed `targets` document.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ParsedDelegations {
+    pub keys: Vec<DecodedKey>,
+    pub roles: Vec<ParsedDelegatedRole>,
+}
+
+/// The `signed` part of a `targets` or delegated targets document.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ParsedTargets {
+    pub version: u64,
+    pub expires: jiff::Timestamp,
+    /// The canonical bytes of `signed`, which the signatures cover.
+    pub payload: Vec<u8>,
+    pub targets: Vec<TargetEntry>,
+    pub delegations: Option<ParsedDelegations>,
+}
+
+const TGT_OK: u64 = 0;
+const TGT_HEAD_WORDS: usize = 7;
+const TGT_ENTRY_WORDS: usize = 3;
+const TGT_KEY_WORDS: usize = 2;
+const TGT_ROLE_WORDS: usize = 6;
+
+const TGT_PATH_NONE: u64 = 0;
+const TGT_PATH_PATHS: u64 = 1;
+const TGT_PATH_PREFIXES: u64 = 2;
+
+/// Parses a `targets` (or delegated role) document with `@vesper/loom-tuf`,
+/// as `tough` reads `Signed<Targets>`. Duplicate target names and explicit
+/// `null` delegations/paths are refused so canonical bytes match `tough`.
+pub fn parse_targets_document(doc: &[u8]) -> Result<ParsedTargets, TufError> {
+    let bad = || TufError("invalid targets metadata".into());
+    let mut nums = Vec::new();
+    let mut blob = Vec::new();
+    if binding::tuf_parse_targets(doc, &mut nums, &mut blob) != TGT_OK
+        || nums.len() < TGT_HEAD_WORDS
+    {
+        return Err(bad());
+    }
+    let version = nums[0];
+    let expires_len = nums[1] as usize;
+    let payload_len = nums[2] as usize;
+    let target_count = nums[3] as usize;
+    let has_delegations = nums[4] != 0;
+    let key_count = nums[5] as usize;
+    let role_count = nums[6] as usize;
+
+    let entry_start = TGT_HEAD_WORDS;
+    let key_start = entry_start + TGT_ENTRY_WORDS * target_count;
+    let role_start = key_start + TGT_KEY_WORDS * key_count;
+    let path_lens_start = role_start + TGT_ROLE_WORDS * role_count;
+    if nums.len() < path_lens_start {
+        return Err(bad());
+    }
+    let total_paths: usize = nums[role_start..path_lens_start]
+        .chunks(TGT_ROLE_WORDS)
+        .map(|r| r[5] as usize)
+        .sum();
+    if nums.len() != path_lens_start + total_paths {
+        return Err(bad());
+    }
+
+    let take = |rest: &mut &[u8], n: usize| -> Result<Vec<u8>, TufError> {
+        if rest.len() < n {
+            return Err(bad());
+        }
+        let (head, tail) = rest.split_at(n);
+        *rest = tail;
+        Ok(head.to_vec())
+    };
+
+    let mut rest = blob.as_slice();
+    let payload = take(&mut rest, payload_len)?;
+    let raw_expires_bytes = take(&mut rest, expires_len)?;
+    let raw_expires = std::str::from_utf8(&raw_expires_bytes).map_err(|_| bad())?;
+    let expires: jiff::Timestamp = raw_expires
+        .parse()
+        .map_err(|e| TufError(format!("invalid expiry: {e}")))?;
+    let payload = normalize_expires(payload, raw_expires, expires);
+
+    let mut targets = Vec::with_capacity(target_count);
+    for entry in nums[entry_start..key_start].chunks(TGT_ENTRY_WORDS) {
+        let name_len = entry[0] as usize;
+        let length = entry[1];
+        let sha_len = entry[2] as usize;
+        let name = String::from_utf8(take(&mut rest, name_len)?).map_err(|_| bad())?;
+        let sha256 = take(&mut rest, sha_len)?;
+        targets.push(TargetEntry {
+            name,
+            length,
+            sha256,
+        });
+    }
+
+    let delegations = if has_delegations {
+        let mut keyids = Vec::with_capacity(key_count);
+        for _ in 0..key_count {
+            let id: [u8; KEYID_LEN] = take(&mut rest, KEYID_LEN)?.try_into().map_err(|_| bad())?;
+            keyids.push(id);
+        }
+        let mut keys = Vec::with_capacity(key_count);
+        for (id, kfields) in keyids
+            .into_iter()
+            .zip(nums[key_start..role_start].chunks(TGT_KEY_WORDS))
+        {
+            let kind = match kfields[0] {
+                KEY_KIND_ED25519 => RoleKeyKind::Ed25519,
+                KEY_KIND_ECDSA_P256 => RoleKeyKind::EcdsaP256,
+                KEY_KIND_RSA_PSS_SHA256 => RoleKeyKind::RsaPssSha256,
+                _ => return Err(bad()),
+            };
+            keys.push(DecodedKey {
+                id,
+                kind,
+                public: take(&mut rest, kfields[1] as usize)?,
+            });
+        }
+        let path_lens = &nums[path_lens_start..];
+        let mut path_idx = 0usize;
+        let mut roles = Vec::with_capacity(role_count);
+        for rfields in nums[role_start..path_lens_start].chunks(TGT_ROLE_WORDS) {
+            let name_len = rfields[0] as usize;
+            let threshold = rfields[1];
+            let terminating = rfields[2] != 0;
+            let rkid_count = rfields[3] as usize;
+            let path_kind = rfields[4];
+            let path_count = rfields[5] as usize;
+            let name = String::from_utf8(take(&mut rest, name_len)?).map_err(|_| bad())?;
+            let mut rkeyids = Vec::with_capacity(rkid_count);
+            for _ in 0..rkid_count {
+                rkeyids.push(take(&mut rest, KEYID_LEN)?.try_into().map_err(|_| bad())?);
+            }
+            let mut pstrs = Vec::with_capacity(path_count);
+            for _ in 0..path_count {
+                let plen = path_lens[path_idx] as usize;
+                path_idx += 1;
+                pstrs.push(String::from_utf8(take(&mut rest, plen)?).map_err(|_| bad())?);
+            }
+            let paths = match path_kind {
+                TGT_PATH_NONE => DelegatedPathSet::None,
+                TGT_PATH_PATHS => DelegatedPathSet::Paths(pstrs),
+                TGT_PATH_PREFIXES => DelegatedPathSet::PathHashPrefixes(pstrs),
+                _ => return Err(bad()),
+            };
+            roles.push(ParsedDelegatedRole {
+                name,
+                threshold,
+                terminating,
+                keyids: rkeyids,
+                paths,
+            });
+        }
+        Some(ParsedDelegations { keys, roles })
+    } else {
+        None
+    };
+
+    if !rest.is_empty() {
+        return Err(bad());
+    }
+    Ok(ParsedTargets {
+        version,
+        expires,
+        payload,
+        targets,
+        delegations,
+    })
+}
+
+/// Checks top-level `targets.json` signatures against the root's `targets` role.
+pub fn verify_targets(root: &ParsedRoot, doc: &[u8]) -> Result<ParsedTargets, TufError> {
+    let parsed = parse_targets_document(doc)?;
+    let sigs = parse_signatures(doc)?;
+    verify_role_signatures(
+        &parsed.payload,
+        root.role(RootRole::Targets),
+        &root.keys,
+        &sigs,
+    )?;
+    Ok(parsed)
+}
+
+/// Checks a delegated targets document's signatures against the parent
+/// delegation's role definition and key pool.
+pub fn verify_delegated_targets(
+    role: &ParsedDelegatedRole,
+    keys: &[DecodedKey],
+    doc: &[u8],
+) -> Result<ParsedTargets, TufError> {
+    let parsed = parse_targets_document(doc)?;
+    let sigs = parse_signatures(doc)?;
+    let rk = RootRoleKeys {
+        role: RootRole::DelegatedTargets,
+        threshold: role.threshold,
+        keyids: role.keyids.clone(),
+    };
+    verify_role_signatures(&parsed.payload, Some(&rk), keys, &sigs)?;
+    Ok(parsed)
+}
+
 /// Validates JSON depth, node count, and collection bounds without building a DOM.
 pub fn validate_json_bounds(bytes: &[u8], limits: &Limits) -> Result<(), TufError> {
     bound_json_bytes(bytes, limits, "invalid metadata JSON")

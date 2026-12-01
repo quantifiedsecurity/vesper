@@ -3739,3 +3739,470 @@ pub fn tuf_parse_meta_role(
     }
     META_OK
 }
+
+// ---------------------------------------------------------------------------
+// Targets metadata: `Signed<Targets>` of `tough`, reading `version`,
+// `expires`, `targets` map (`length`, `hashes.sha256`), and optional
+// `delegations` (`keys`, `roles`).
+
+const TGT_OK: u64 = 0;
+const TGT_INVALID: u64 = 1;
+
+const TGT_HEAD_WORDS: u64 = 7;
+const TGT_ENTRY_WORDS: u64 = 3;
+const TGT_KEY_WORDS: u64 = 2;
+const TGT_ROLE_WORDS: u64 = 6;
+
+const TGT_PATH_NONE: u64 = 0;
+const TGT_PATH_PATHS: u64 = 1;
+const TGT_PATH_PREFIXES: u64 = 2;
+
+fn tgt_append_str_array(
+    in doc: ChunkSeq[u8],
+    arr: u64,
+    inout strs: ChunkSeq[u8],
+    inout str_lens: ChunkSeq[u64],
+    inout out_count: u64
+) -> bool {
+    if at_u8(in doc, arr) != BYTE_LBRACKET {
+        return false;
+    }
+    let mut p = canon_skip_ws(in doc, wrapping_add(arr, 1));
+    if at_u8(in doc, p) == BYTE_RBRACKET {
+        return true;
+    }
+    loop {
+        let mut s: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        if !mt_string(in doc, p, inout s) {
+            return false;
+        }
+        strs.extend(in s.as_slice());
+        str_lens.push(s.len());
+        out_count = wrapping_add(out_count, 1);
+        p = canon_skip_ws(in doc, kd_skip_value(in doc, p));
+        if at_u8(in doc, p) != BYTE_COMMA {
+            return at_u8(in doc, p) == BYTE_RBRACKET;
+        }
+        p = canon_skip_ws(in doc, wrapping_add(p, 1));
+    }
+}
+
+pub fn tuf_parse_targets(
+    in doc: ChunkSeq[u8],
+    inout nums: ChunkSeq[u64],
+    inout blob: ChunkSeq[u8]
+) -> u64 eff [Ffi[Crypto]] {
+    let top = canon_skip_ws(in doc, 0);
+    let mut count: u64 = 0;
+    let signed = kd_raw_member(in doc, top, in "signed", inout count);
+    if signed == KD_NONE || count != 1 {
+        return TGT_INVALID;
+    }
+    let _sigs = kd_raw_member(in doc, top, in "signatures", inout count);
+    if count != 1 {
+        return TGT_INVALID;
+    }
+    let spec = kd_raw_member(in doc, signed, in "spec_version", inout count);
+    if spec == KD_NONE || count != 1 || at_u8(in doc, spec) != BYTE_QUOTE {
+        return TGT_INVALID;
+    }
+    let ver = kd_raw_member(in doc, signed, in "version", inout count);
+    let mut version: u64 = 0;
+    if ver == KD_NONE
+        || count != 1
+        || !rt_nonzero_u64(in doc, ver, mt_scalar_end(in doc, ver), inout version)
+    {
+        return TGT_INVALID;
+    }
+    let exp = kd_raw_member(in doc, signed, in "expires", inout count);
+    let mut expires: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if exp == KD_NONE || count != 1 || !mt_string(in doc, exp, inout expires) {
+        return TGT_INVALID;
+    }
+    let targets = kd_raw_member(in doc, signed, in "targets", inout count);
+    if targets == KD_NONE || count != 1 || at_u8(in doc, targets) != BYTE_LBRACE {
+        return TGT_INVALID;
+    }
+    let deleg = kd_raw_member(in doc, signed, in "delegations", inout count);
+    if count > 1 {
+        return TGT_INVALID;
+    }
+    let mut has_deleg: u64 = 0;
+    if deleg != KD_NONE {
+        if mt_is_null(in doc, deleg) || at_u8(in doc, deleg) != BYTE_LBRACE {
+            return TGT_INVALID;
+        }
+        has_deleg = 1;
+    }
+
+    // Check repeated fields inside `delegations` before canonicalizing.
+    let mut raw_keys = KD_NONE;
+    let mut raw_roles = KD_NONE;
+    if has_deleg == 1 {
+        raw_keys = kd_raw_member(in doc, deleg, in "keys", inout count);
+        if raw_keys == KD_NONE || count != 1 || at_u8(in doc, raw_keys) != BYTE_LBRACE {
+            return TGT_INVALID;
+        }
+        raw_roles = kd_raw_member(in doc, deleg, in "roles", inout count);
+        if raw_roles == KD_NONE || count != 1 || at_u8(in doc, raw_roles) != BYTE_LBRACKET {
+            return TGT_INVALID;
+        }
+        let mut ids_seen: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        let mut id_ends: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        let mut ki = rt_raw_first(in doc, raw_keys);
+        loop {
+            if ki == KD_NONE {
+                break;
+            }
+            let mut kname: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            let mut kvpos: u64 = 0;
+            ki = rt_raw_entry(in doc, ki, inout kname, inout kvpos);
+            if kd_key_repeats_field(in doc, kvpos) {
+                return TGT_INVALID;
+            }
+            let start = ids_seen.len();
+            if !kd_hex_decode(in kname, inout ids_seen) {
+                return TGT_INVALID;
+            }
+            let mut p: u64 = 0;
+            let mut p_start: u64 = 0;
+            loop {
+                if p >= id_ends.len() {
+                    break;
+                }
+                let p_end = at_u64(in id_ends, p);
+                if wrapping_sub(p_end, p_start) == wrapping_sub(ids_seen.len(), start)
+                    && bytes_eq_at(
+                        in ids_seen,
+                        p_start,
+                        in ids_seen,
+                        start,
+                        wrapping_sub(p_end, p_start)
+                    )
+                {
+                    return TGT_INVALID;
+                }
+                p_start = p_end;
+                p = wrapping_add(p, 1);
+            }
+            id_ends.push(ids_seen.len());
+        }
+    }
+
+    let mut c: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if tuf_canonical_json(in doc, inout c) != CANON_OK {
+        return TGT_INVALID;
+    }
+    let csigned = kd_member(in c, 0, in "signed");
+    if csigned == KD_NONE {
+        return TGT_INVALID;
+    }
+    let payload = rt_copy(in c, csigned, kd_skip_value(in c, csigned));
+
+    // Parse `targets` entries from raw `doc` (preserving un-normalized target names).
+    let mut t_names: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut t_name_ends: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut t_hashes: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut t_hash_ends: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut t_nums: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut ti = rt_raw_first(in doc, targets);
+    loop {
+        if ti == KD_NONE {
+            break;
+        }
+        let mut tname: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        let mut tobj: u64 = 0;
+        ti = rt_raw_entry(in doc, ti, inout tname, inout tobj);
+        if at_u8(in doc, tobj) != BYTE_LBRACE {
+            return TGT_INVALID;
+        }
+        let tlen = kd_raw_member(in doc, tobj, in "length", inout count);
+        let mut length: u64 = 0;
+        if tlen == KD_NONE || count != 1 || !mt_u64(in doc, tlen, inout length) {
+            return TGT_INVALID;
+        }
+        let thash = kd_raw_member(in doc, tobj, in "hashes", inout count);
+        if thash == KD_NONE || count != 1 || at_u8(in doc, thash) != BYTE_LBRACE {
+            return TGT_INVALID;
+        }
+        let tsha = kd_raw_member(in doc, thash, in "sha256", inout count);
+        let mut sha_text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        let mut sha: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        if tsha == KD_NONE
+            || count != 1
+            || !mt_string(in doc, tsha, inout sha_text)
+            || !kd_hex_decode(in sha_text, inout sha)
+        {
+            return TGT_INVALID;
+        }
+        // Refuse duplicate target names.
+        let mut e: u64 = 0;
+        let mut start: u64 = 0;
+        loop {
+            if e >= t_name_ends.len() {
+                break;
+            }
+            let end = at_u64(in t_name_ends, e);
+            if wrapping_sub(end, start) == tname.len()
+                && bytes_eq_at(in t_names, start, in tname, 0, tname.len())
+            {
+                return TGT_INVALID;
+            }
+            start = end;
+            e = wrapping_add(e, 1);
+        }
+        t_names.extend(in tname.as_slice());
+        t_name_ends.push(t_names.len());
+        t_hashes.extend(in sha.as_slice());
+        t_hash_ends.push(t_hashes.len());
+        t_nums.push(tname.len());
+        t_nums.push(length);
+        t_nums.push(sha.len());
+    }
+
+    // Parse `delegations` if present.
+    let mut key_nums: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut key_ids: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut key_public: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut role_nums: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut role_names: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut role_name_ends: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut role_ids: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut role_id_ends: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut role_paths: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut role_path_ends: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut role_path_lens: ChunkSeq[u64] = ChunkSeq::new[u64]();
+
+    if has_deleg == 1 {
+        let cdeleg = kd_member(in c, csigned, in "delegations");
+        let ckeys = kd_member(in c, cdeleg, in "keys");
+        if cdeleg == KD_NONE || ckeys == KD_NONE || at_u8(in c, ckeys) != BYTE_LBRACE {
+            return TGT_INVALID;
+        }
+        let mut ki = wrapping_add(ckeys, 1);
+        if at_u8(in c, ki) == BYTE_QUOTE {
+            loop {
+                if ki == KD_NONE {
+                    break;
+                }
+                let mut ks: u64 = 0;
+                let mut ke: u64 = 0;
+                let mut vs: u64 = 0;
+                let mut ve: u64 = 0;
+                ki = rt_entry(in c, ki, inout ks, inout ke, inout vs, inout ve);
+                let mut declared: ChunkSeq[u8] = ChunkSeq::new[u8]();
+                if !rt_hex_id(in c, wrapping_sub(ks, 1), inout declared) {
+                    return TGT_INVALID;
+                }
+                let mut public: ChunkSeq[u8] = ChunkSeq::new[u8]();
+                let mut computed: ChunkSeq[u8] = ChunkSeq::new[u8]();
+                let kind = kd_decode_canonical(
+                    in rt_copy(in c, vs, ve),
+                    inout public,
+                    inout computed
+                );
+                if kind == KEY_DECODE_INVALID
+                    || declared.len() != computed.len()
+                    || !bytes_eq_at(in declared, 0, in computed, 0, computed.len())
+                {
+                    return TGT_INVALID;
+                }
+                key_nums.push(kind);
+                key_nums.push(public.len());
+                key_ids.extend(in computed.as_slice());
+                key_public.extend(in public.as_slice());
+            }
+        }
+
+        let mut ri = canon_skip_ws(in doc, wrapping_add(raw_roles, 1));
+        if at_u8(in doc, ri) != BYTE_RBRACKET {
+            loop {
+                if at_u8(in doc, ri) != BYTE_LBRACE {
+                    return TGT_INVALID;
+                }
+                let rname_pos = kd_raw_member(in doc, ri, in "name", inout count);
+                let mut rname: ChunkSeq[u8] = ChunkSeq::new[u8]();
+                if rname_pos == KD_NONE
+                    || count != 1
+                    || !mt_string(in doc, rname_pos, inout rname)
+                {
+                    return TGT_INVALID;
+                }
+                let rthresh_pos = kd_raw_member(in doc, ri, in "threshold", inout count);
+                let mut rthresh: u64 = 0;
+                if rthresh_pos == KD_NONE
+                    || count != 1
+                    || !rt_nonzero_u64(
+                        in doc,
+                        rthresh_pos,
+                        mt_scalar_end(in doc, rthresh_pos),
+                        inout rthresh
+                    )
+                {
+                    return TGT_INVALID;
+                }
+                let rterm_pos = kd_raw_member(in doc, ri, in "terminating", inout count);
+                if rterm_pos == KD_NONE || count != 1 {
+                    return TGT_INVALID;
+                }
+                let rterm_end = mt_scalar_end(in doc, rterm_pos);
+                let mut rterm: u64 = 0;
+                if kd_lit_eq(in doc, rterm_pos, rterm_end, in "true") {
+                    rterm = 1;
+                } else if !kd_lit_eq(in doc, rterm_pos, rterm_end, in "false") {
+                    return TGT_INVALID;
+                }
+                let rkeyids_pos = kd_raw_member(in doc, ri, in "keyids", inout count);
+                if rkeyids_pos == KD_NONE
+                    || count != 1
+                    || at_u8(in doc, rkeyids_pos) != BYTE_LBRACKET
+                {
+                    return TGT_INVALID;
+                }
+                let mut rkid_count: u64 = 0;
+                let mut rki = canon_skip_ws(in doc, wrapping_add(rkeyids_pos, 1));
+                if at_u8(in doc, rki) != BYTE_RBRACKET {
+                    loop {
+                        let mut kid_text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+                        let mut kid_bytes: ChunkSeq[u8] = ChunkSeq::new[u8]();
+                        if !mt_string(in doc, rki, inout kid_text)
+                            || !kd_hex_decode(in kid_text, inout kid_bytes)
+                        {
+                            return TGT_INVALID;
+                        }
+                        if kid_bytes.len() == KD_KEYID_BYTES {
+                            role_ids.extend(in kid_bytes.as_slice());
+                            rkid_count = wrapping_add(rkid_count, 1);
+                        }
+                        rki = canon_skip_ws(in doc, kd_skip_value(in doc, rki));
+                        if at_u8(in doc, rki) != BYTE_COMMA {
+                            if at_u8(in doc, rki) != BYTE_RBRACKET {
+                                return TGT_INVALID;
+                            }
+                            break;
+                        }
+                        rki = canon_skip_ws(in doc, wrapping_add(rki, 1));
+                    }
+                }
+                let rpaths_pos = kd_raw_member(in doc, ri, in "paths", inout count);
+                if count > 1 {
+                    return TGT_INVALID;
+                }
+                let rpref_pos = kd_raw_member(in doc, ri, in "path_hash_prefixes", inout count);
+                if count > 1 {
+                    return TGT_INVALID;
+                }
+                let has_paths = rpaths_pos != KD_NONE && !mt_is_null(in doc, rpaths_pos);
+                let has_prefs = rpref_pos != KD_NONE && !mt_is_null(in doc, rpref_pos);
+                if has_paths == has_prefs {
+                    return TGT_INVALID;
+                }
+                if (rpaths_pos != KD_NONE && mt_is_null(in doc, rpaths_pos))
+                    || (rpref_pos != KD_NONE && mt_is_null(in doc, rpref_pos))
+                {
+                    return TGT_INVALID;
+                }
+                let mut path_kind = TGT_PATH_NONE;
+                let mut path_count: u64 = 0;
+                if has_paths {
+                    path_kind = TGT_PATH_PATHS;
+                    if !tgt_append_str_array(
+                        in doc,
+                        rpaths_pos,
+                        inout role_paths,
+                        inout role_path_lens,
+                        inout path_count
+                    ) {
+                        return TGT_INVALID;
+                    }
+                } else if has_prefs {
+                    path_kind = TGT_PATH_PREFIXES;
+                    if !tgt_append_str_array(
+                        in doc,
+                        rpref_pos,
+                        inout role_paths,
+                        inout role_path_lens,
+                        inout path_count
+                    ) {
+                        return TGT_INVALID;
+                    }
+                }
+
+                role_names.extend(in rname.as_slice());
+                role_name_ends.push(role_names.len());
+                role_id_ends.push(role_ids.len());
+                role_path_ends.push(role_paths.len());
+                role_nums.push(rname.len());
+                role_nums.push(rthresh);
+                role_nums.push(rterm);
+                role_nums.push(rkid_count);
+                role_nums.push(path_kind);
+                role_nums.push(path_count);
+
+                ri = canon_skip_ws(in doc, kd_skip_value(in doc, ri));
+                if at_u8(in doc, ri) != BYTE_COMMA {
+                    if at_u8(in doc, ri) != BYTE_RBRACKET {
+                        return TGT_INVALID;
+                    }
+                    break;
+                }
+                ri = canon_skip_ws(in doc, wrapping_add(ri, 1));
+            }
+        }
+    }
+
+    nums.push(version);
+    nums.push(expires.len());
+    nums.push(payload.len());
+    nums.push(t_nums.len() / TGT_ENTRY_WORDS);
+    nums.push(has_deleg);
+    nums.push(key_nums.len() / TGT_KEY_WORDS);
+    nums.push(role_nums.len() / TGT_ROLE_WORDS);
+    nums.extend(in t_nums.as_slice());
+    nums.extend(in key_nums.as_slice());
+    nums.extend(in role_nums.as_slice());
+    nums.extend(in role_path_lens.as_slice());
+
+    blob.extend(in payload.as_slice());
+    blob.extend(in expires.as_slice());
+
+    let mut k: u64 = 0;
+    let mut n_start: u64 = 0;
+    let mut h_start: u64 = 0;
+    loop {
+        if k >= t_name_ends.len() {
+            break;
+        }
+        let n_end = at_u64(in t_name_ends, k);
+        let h_end = at_u64(in t_hash_ends, k);
+        blob.extend(in t_names[n_start..n_end]);
+        blob.extend(in t_hashes[h_start..h_end]);
+        n_start = n_end;
+        h_start = h_end;
+        k = wrapping_add(k, 1);
+    }
+
+    blob.extend(in key_ids.as_slice());
+    blob.extend(in key_public.as_slice());
+
+    let mut r: u64 = 0;
+    let mut rn_start: u64 = 0;
+    let mut ri_start: u64 = 0;
+    let mut rp_start: u64 = 0;
+    loop {
+        if r >= role_name_ends.len() {
+            break;
+        }
+        let rn_end = at_u64(in role_name_ends, r);
+        let ri_end = at_u64(in role_id_ends, r);
+        let rp_end = at_u64(in role_path_ends, r);
+        blob.extend(in role_names[rn_start..rn_end]);
+        blob.extend(in role_ids[ri_start..ri_end]);
+        blob.extend(in role_paths[rp_start..rp_end]);
+        rn_start = rn_end;
+        ri_start = ri_end;
+        rp_start = rp_end;
+        r = wrapping_add(r, 1);
+    }
+    TGT_OK
+}

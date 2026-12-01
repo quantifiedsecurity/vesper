@@ -2730,3 +2730,264 @@ fn abba_snapshot() {
     }
     println!("flip-gate pairs snapshot_meta {}", pairs.join(" "));
 }
+
+fn reference_targets(
+    tough_root: &tough::schema::Signed<tough::schema::Root>,
+    doc: &[u8],
+) -> Option<(vesper_loom_tuf::ParsedTargets, Vec<u8>)> {
+    use tough::schema::{PathSet, Role, Signed, Targets};
+    let signed: Signed<Targets> = serde_json::from_slice(doc).ok()?;
+    tough_root.signed.verify_role(&signed).ok()?;
+    let payload = signed.signed.canonical_form().ok()?;
+
+    let mut targets: Vec<vesper_loom_tuf::TargetEntry> = signed
+        .signed
+        .targets
+        .iter()
+        .map(|(name, t)| vesper_loom_tuf::TargetEntry {
+            name: name.raw().to_owned(),
+            length: t.length,
+            sha256: t.hashes.sha256.to_vec(),
+        })
+        .collect();
+    targets.sort_by(|a, b| a.name.cmp(&b.name));
+
+    let delegations = signed.signed.delegations.as_ref().map(|d| {
+        let mut dkeys: Vec<vesper_loom_tuf::DecodedKey> = d
+            .keys
+            .iter()
+            .filter_map(|(id, k)| {
+                let id_arr: [u8; KEYID_LEN] = id.as_ref().try_into().ok()?;
+                let raw = serde_json::to_vec(k).ok()?;
+                let decoded = vesper_loom_tuf::decode_key(&raw)?;
+                Some(vesper_loom_tuf::DecodedKey {
+                    id: id_arr,
+                    kind: decoded.kind,
+                    public: decoded.public,
+                })
+            })
+            .collect();
+        dkeys.sort_by_key(|a| a.id);
+        let roles = d
+            .roles
+            .iter()
+            .map(|r| {
+                let keyids = r
+                    .keyids
+                    .iter()
+                    .filter_map(|k| k.as_ref().try_into().ok())
+                    .collect();
+                let to_strings = |v: &serde_json::Value| -> Vec<String> {
+                    v.as_array()
+                        .map(|a| {
+                            a.iter()
+                                .filter_map(|x| x.as_str().map(str::to_owned))
+                                .collect()
+                        })
+                        .unwrap_or_default()
+                };
+                let paths = match &r.paths {
+                    PathSet::Paths(p) if !p.is_empty() => vesper_loom_tuf::DelegatedPathSet::Paths(
+                        to_strings(&serde_json::to_value(p).unwrap()),
+                    ),
+                    PathSet::PathHashPrefixes(p) if !p.is_empty() => {
+                        vesper_loom_tuf::DelegatedPathSet::PathHashPrefixes(to_strings(
+                            &serde_json::to_value(p).unwrap(),
+                        ))
+                    }
+                    _ => vesper_loom_tuf::DelegatedPathSet::None,
+                };
+                vesper_loom_tuf::ParsedDelegatedRole {
+                    name: r.name.clone(),
+                    threshold: r.threshold.get(),
+                    terminating: r.terminating,
+                    keyids,
+                    paths,
+                }
+            })
+            .collect();
+        vesper_loom_tuf::ParsedDelegations { keys: dkeys, roles }
+    });
+
+    let parsed = vesper_loom_tuf::ParsedTargets {
+        version: signed.signed.version.get(),
+        expires: signed.signed.expires,
+        payload: payload.clone(),
+        targets,
+        delegations,
+    };
+    Some((parsed, payload))
+}
+
+fn port_targets(
+    port_root: &vesper_loom_tuf::ParsedRoot,
+    doc: &[u8],
+) -> Option<(vesper_loom_tuf::ParsedTargets, Vec<u8>)> {
+    let mut parsed = vesper_loom_tuf::verify_targets(port_root, doc).ok()?;
+    let payload = parsed.payload.clone();
+    parsed.targets.sort_by(|a, b| a.name.cmp(&b.name));
+    if let Some(d) = &mut parsed.delegations {
+        d.keys.sort_by_key(|a| a.id);
+    }
+    Some((parsed, payload))
+}
+
+#[test]
+fn targets_matches_tough() {
+    use tough::schema::{Root, Signed, Targets};
+    let pool = sign_keys();
+    let root_text = format!(
+        "{{\"signed\":{},\"signatures\":[]}}",
+        signed_root_text(1, &[0, 1], &[0], 1, &pool)
+    );
+    let tough_root: Signed<Root> = serde_json::from_str(&root_text).unwrap();
+    let port_root = vesper_loom_tuf::parse_root_document(root_text.as_bytes()).unwrap();
+
+    let mut rng = 0x51a7_9921_u64;
+    let mut next = || -> u64 {
+        rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+        rng >> 32
+    };
+
+    const TARGETS_CASES: usize = 600;
+    let mut accepted = 0usize;
+    let mut diffs = 0usize;
+
+    for case in 0..TARGETS_CASES {
+        let ver = (next() % 50) + 1;
+        let tcount = (next() % 5) as usize;
+        let mut tentries = Vec::new();
+        for ti in 0..tcount {
+            let len = next() % 100_000;
+            let sha = format!("{:064x}", next());
+            tentries.push(format!(
+                "\"pkg/item-{ti}.tar.zst\":{{\"length\":{len},\"hashes\":{{\"sha256\":\"{sha}\"}}}}"
+            ));
+        }
+        let with_deleg = (next() % 2) == 0;
+        let deleg_part = if with_deleg {
+            let k = &pool[(next() % pool.len() as u64) as usize];
+            let term = if (next() % 2) == 0 { "true" } else { "false" };
+            let path_part = match next() % 2 {
+                0 => ",\"paths\":[\"pkg/*\",\"lib/*.ves\"]".to_string(),
+                _ => ",\"path_hash_prefixes\":[\"00\",\"ff\"]".to_string(),
+            };
+            format!(
+                ",\"delegations\":{{\"keys\":{{\"{}\":{}}},\"roles\":[{{\"name\":\"packages\",\"keyids\":[\"{}\"],\"threshold\":1,\"terminating\":{}{}}}]}}",
+                k.id, k.doc, k.id, term, path_part
+            )
+        } else {
+            String::new()
+        };
+        let signed = format!(
+            "{{\"_type\":\"targets\",\"spec_version\":\"1.0.0\",\"version\":{ver},\"expires\":\"{NORMALIZED_EXPIRES}\",\"targets\":{{{}}}{}}}",
+            tentries.join(","),
+            deleg_part
+        );
+        let probe: Signed<Targets> =
+            serde_json::from_str(&format!("{{\"signed\":{signed},\"signatures\":[]}}")).unwrap();
+        use tough::schema::Role as _;
+        let sig = (pool[0].sign)(&probe.signed.canonical_form().unwrap());
+        let bad_sig = (next() % 10) == 0;
+        let doc = if bad_sig {
+            format!(
+                "{{\"signed\":{signed},\"signatures\":[{{\"keyid\":\"{}\",\"sig\":\"{}\"}}]}}",
+                pool[0].id,
+                "00".repeat(64)
+            )
+        } else {
+            format!(
+                "{{\"signed\":{signed},\"signatures\":[{{\"keyid\":\"{}\",\"sig\":\"{}\"}}]}}",
+                pool[0].id,
+                hex::encode(sig)
+            )
+        };
+        let expected = reference_targets(&tough_root, doc.as_bytes());
+        let got = port_targets(&port_root, doc.as_bytes());
+        if expected != got {
+            diffs += 1;
+            if diffs <= 5 {
+                eprintln!("targets case {case} diff:\n  tough: {expected:?}\n  port:  {got:?}");
+            }
+        } else if expected.is_some() {
+            accepted += 1;
+        }
+    }
+    println!("targets cases {TARGETS_CASES} accepted {accepted} diffs {diffs}");
+    assert_eq!(diffs, 0);
+    assert!(accepted > TARGETS_CASES / 2, "too few accepted: {accepted}");
+}
+
+const ABBA_TARGETS_OPS: usize = 8;
+const ABBA_TARGETS_ENTRIES: usize = 32;
+
+#[test]
+#[ignore = "ABBA flip-gate benchmark; run through aspect ci flip-gate"]
+fn abba_targets() {
+    use tough::schema::{Role, Root, Signed, Targets};
+    let pool = sign_keys();
+    let root_text = format!(
+        "{{\"signed\":{},\"signatures\":[]}}",
+        signed_root_text(1, &[0, 1], &[0], 1, &pool)
+    );
+    let tough_root: Signed<Root> = serde_json::from_str(&root_text).unwrap();
+    let port_root = vesper_loom_tuf::parse_root_document(root_text.as_bytes()).unwrap();
+    let entries: Vec<String> = (0..ABBA_TARGETS_ENTRIES)
+        .map(|i| {
+            format!(
+                "\"pkg/item-{i}.tar.zst\":{{\"length\":{},\"hashes\":{{\"sha256\":\"{}\"}}}}",
+                4096 + i * 17,
+                "ab".repeat(32)
+            )
+        })
+        .collect();
+    let signed = format!(
+        "{{\"_type\":\"targets\",\"spec_version\":\"1.0.0\",\"version\":9,\"expires\":\"{NORMALIZED_EXPIRES}\",\"targets\":{{{}}},\"delegations\":{{\"keys\":{{\"{}\":{}}},\"roles\":[{{\"name\":\"packages\",\"keyids\":[\"{}\"],\"threshold\":1,\"terminating\":true,\"paths\":[\"pkg/*\"]}}]}}}}",
+        entries.join(","),
+        pool[1].id,
+        pool[1].doc,
+        pool[1].id
+    );
+    let probe: Signed<Targets> =
+        serde_json::from_str(&format!("{{\"signed\":{signed},\"signatures\":[]}}")).unwrap();
+    let sig = (pool[0].sign)(&probe.signed.canonical_form().unwrap());
+    let doc = format!(
+        "{{\"signed\":{signed},\"signatures\":[{{\"keyid\":\"{}\",\"sig\":\"{}\"}}]}}",
+        pool[0].id,
+        hex::encode(sig)
+    );
+    let bytes = doc.as_bytes();
+    let run_rust = || {
+        for _ in 0..ABBA_TARGETS_OPS {
+            assert!(black_box(reference_targets(&tough_root, black_box(bytes))).is_some());
+        }
+    };
+    let run_vesper = || {
+        for _ in 0..ABBA_TARGETS_OPS {
+            assert!(black_box(port_targets(&port_root, black_box(bytes))).is_some());
+        }
+    };
+    for _ in 0..ABBA_WARMUP_EPOCHS {
+        run_rust();
+        run_vesper();
+        run_vesper();
+        run_rust();
+    }
+    let mut pairs = Vec::with_capacity(ABBA_EPOCHS);
+    for _ in 0..ABBA_EPOCHS {
+        let t0 = Instant::now();
+        run_rust();
+        let a1 = t0.elapsed().as_nanos().max(1);
+        let t1 = Instant::now();
+        run_vesper();
+        let b1 = t1.elapsed().as_nanos().max(1);
+        let t2 = Instant::now();
+        run_vesper();
+        let b2 = t2.elapsed().as_nanos().max(1);
+        let t3 = Instant::now();
+        run_rust();
+        let a2 = t3.elapsed().as_nanos().max(1);
+        pairs.push(format!("{}:{}", a1 + a2, b1 + b2));
+    }
+    println!("flip-gate pairs targets_parse {}", pairs.join(" "));
+}
