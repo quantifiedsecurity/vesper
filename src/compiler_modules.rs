@@ -86,6 +86,7 @@ pub mod seq;
 mod source_analysis;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod stack_bound;
+mod stream_effects;
 pub mod strings;
 pub mod swap_input;
 pub mod tensor_types;

@@ -489,6 +489,56 @@ pub fn state() -> u64 { 10 }
 }
 
 #[test]
+fn streaming_prelude_reuses_the_library_declarations() {
+    let dir = package(
+        "streaming-prelude",
+        &[
+            (
+                "Loom.toml",
+                &manifest(
+                    "@demo/streaming-prelude",
+                    "[dependencies]\n\"@vesper-std/stream\" = { version = \"0.1.0\", path = \"stream\" }\n",
+                ),
+            ),
+            ("stream/Loom.toml", &manifest("@vesper-std/stream", "")),
+            (
+                "stream/src/lib.ves",
+                "pub trait Stream[T] { fn next(inout self) -> Option[T]; }
+pub linear effect Emit[T] { fn emit(sink item: T); }
+pub fn emit_value(value: u64) eff [Emit[u64]] { Emit::emit(value); }
+pub fn step[T, S: Stream[T]](inout source: S) -> Option[T] { source.next() }",
+            ),
+            (
+                "src/lib.ves",
+                "use @vesper-std/stream::{emit_value, step};
+struct Once { ready: bool }
+impl Stream[u64] for Once {
+    fn next(inout self) -> Option[u64] {
+        if !self.ready { return Option::None; }
+        self.ready = false;
+        Option::Some(42)
+    }
+}
+fn main() -> u64 {
+    let mut source = Once { ready: true };
+    handle Emit[u64] state sum = 0 in {
+        match step[u64, Once](inout source) {
+            Option::Some(item) => emit_value(item),
+            Option::None => (),
+        }
+    } with {
+        return (_, sum) => sum,
+        emit(item, sum, resume) => resume((), wrapping_add(sum, item)),
+    }
+}",
+            ),
+        ],
+    );
+    agree(&dir, 42);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
 fn sugar_reexports_and_aliases_keep_the_rule_and_holes_in_their_lexical_modules() {
     let dir = package(
         "sugar-lexical",

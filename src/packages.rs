@@ -2168,6 +2168,7 @@ struct BoundName<'a> {
 struct Resolver<'a> {
     packages: &'a [Package],
     root: usize,
+    streaming: Option<usize>,
     tables: BTreeMap<ModuleKey, Table>,
     /// `pub use` names of each module: local name -> the original item.
     reexported: BTreeMap<ModuleKey, BTreeMap<String, (ItemKey, Kind)>>,
@@ -2245,6 +2246,9 @@ impl<'a> Resolver<'a> {
         Resolver {
             packages,
             root,
+            streaming: packages
+                .iter()
+                .position(|p| p.name.as_str() == crate::stream_effects::PACKAGE),
             tables,
             reexported: BTreeMap::new(),
             aliases: BTreeMap::new(),
@@ -2265,6 +2269,24 @@ impl<'a> Resolver<'a> {
             return item.clone();
         }
         mangled(self.packages[*pkg].name.as_str(), path, item)
+    }
+
+    /// A stream package already in the graph supplies the same declaration
+    /// for implicit references and explicit imports.
+    fn streaming_name(&self, name: &str, namespace: Kind) -> Option<String> {
+        let package = self.streaming?;
+        if !crate::stream_effects::is_name(name) {
+            return None;
+        }
+        let table = self.tables.get(&(package, vec![]))?;
+        let kind = *table.items.get(name)?;
+        let expected = if name == crate::stream_effects::EMIT {
+            Kind::Type
+        } else {
+            Kind::Trait
+        };
+        (kind == expected && kind.has(namespace) && table.public.contains(name))
+            .then(|| self.name_of(&(package, vec![], name.to_owned())))
     }
     /// Whether `key` names a type of one of its package's `.vsys`
     /// libraries rather than a source item: it keeps its global name.
@@ -2925,6 +2947,9 @@ impl Renamer<'_> {
             if let Some(target) = self.resolver.sugar_name(scope, n, ns) {
                 return Some(target);
             }
+            if let Some(target) = self.resolver.streaming_name(n, ns) {
+                return Some(target);
+            }
             if !n.starts_with(&self.sugar.fresh_prefix)
                 && (self.names.get(n).is_some_and(|name| name.kind.has(ns))
                     || self
@@ -2981,8 +3006,9 @@ impl Renamer<'_> {
                     "items of other modules need an import such as `use self::{n};` or a path such as `self::{n}`"
                 )),
             );
+            return None;
         }
-        None
+        self.resolver.streaming_name(n, ns)
     }
     /// A qualified path, resolved to its internal name (or reported).
     fn qualified(&mut self, n: &mut String, span: &Span) {

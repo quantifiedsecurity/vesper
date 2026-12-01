@@ -129,6 +129,8 @@ pub(crate) fn check_source_module(
     module: &Module,
     retained: Option<&mut Option<crate::ir::Program>>,
 ) -> Checked {
+    let prepared = crate::stream_effects::with_prelude(module);
+    let module = prepared.as_ref();
     if !has_frontend_syntax(module)
         && !builtin_traits::wanted(module)
         && !crate::dyn_fn::uses_fn_objects(module)
@@ -139,7 +141,7 @@ pub(crate) fn check_source_module(
         checked_only: true,
         ..FrontendOptions::default()
     };
-    check_package_with(module, &default_identity(), &options).checked
+    check_prepared_package(module, &default_identity(), &options).checked
 }
 
 pub fn default_identity() -> PackageIdentity {
@@ -151,6 +153,15 @@ pub fn check_package(module: &Module, identity: &PackageIdentity) -> FrontendChe
 }
 
 pub fn check_package_with(
+    module: &Module,
+    identity: &PackageIdentity,
+    options: &FrontendOptions,
+) -> FrontendChecked {
+    let prepared = crate::stream_effects::with_prelude(module);
+    check_prepared_package(&prepared, identity, options)
+}
+
+fn check_prepared_package(
     module: &Module,
     identity: &PackageIdentity,
     options: &FrontendOptions,

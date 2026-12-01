@@ -1179,7 +1179,7 @@ Write $upright("SuspendSafe")(Gamma_l, q_g)$ for the frame condition on the surv
   kind: table,
 )
 
-Push producers transfer each item to `Emit[T]`. The proposed prelude installs the following declaration on demand when user code does not supply `Emit`.
+Push producers transfer each item to `Emit[T]`. The Rust front end makes the following declaration available on demand when user code does not supply `Emit`.
 
 ```rust
 pub linear effect Emit[T] {
@@ -1683,7 +1683,7 @@ pub trait Sink[T] {
 }
 ```
 
-Import these traits and `Emit` from `@vesper-std/stream`. The proposed compiler prelude would make them available on demand. In the generator design, an affine generator conforms to `EffStream[T, r]` for its step row, and to `Stream[T]` when the row is empty. If its pure item type is `Result[U, E]`, its `TryStream[U, E]` projection maps exhaustion to `Ok(None)`, a yielded `Ok(u)` to `Ok(Some(u))`, and a yielded `Err(e)` to `Err(e)`.
+The Rust front end makes these traits and `Emit` available on demand. Explicit imports from `@vesper-std/stream` and implicit references resolve to the same declarations when that package is loaded. Source declarations and imports can shadow the implicit names. In the generator design, an affine generator conforms to `EffStream[T, r]` for its step row, and to `Stream[T]` when the row is empty. If its pure item type is `Result[U, E]`, its `TryStream[U, E]` projection maps exhaustion to `Ok(None)`, a yielded `Ok(u)` to `Ok(Some(u))`, and a yielded `Err(e)` to `Err(e)`.
 
 `@vesper-std/stream` groups operations by how they drive the source. Sources include `Empty`, `Once`, `RepeatN`, `Counter` and `SeqStream`. Lazy adapters include `Take`, `Skip`, `StepBy`, `Enumerate`, `Chain`, `Zip`, `Peekable` and `Chunks`. `Chunks` exposes an inherent `next` that returns a `ChunkSeq` batch. `intersperse_seq`, `sliding_pairs` and `running_sums` use explicit state records with ordinary `next` methods. Terminals include `fold`, `try_fold`, `for_each`, `count`, `sum_i64`, `any_stream`, `all_stream`, `find`, `nth`, `last`, `collect_seq` and `try_collect_seq`. `pipe_to_sink` sends every item in order and calls `flush` on exhaustion. `SeqSink` gathers the items in a sequence.
 

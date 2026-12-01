@@ -852,7 +852,7 @@ Bounded generics monomorphize per call site (rejecting unbounded polymorphic rec
 
 First-class `Box[dyn Trait[args]]` (`affine`, 1-word pointer to `[vtable_ptr, value @ +8]`) is built via `Box::new(v)` or `Box::new[dyn Trait[args]](v)` for `T <= affine` (`E0205`; no `Box(...)` unpack `E0631`), mutates `s[i]` in place on `inout self` (`E0300` if passed as replaceable `Box`), drops once across loops/exits (`E0312` on cross-iteration move), and is rejected on verified/Wasm targets (`E0634`). Function objects `dyn Fn(A) -> R eff [E]`, `dyn FnMut(..)`, and `dyn FnOnce(..)` expose one `call` method (`in`/`inout`/`sink self`, `E0307` on `Fn` capture writes, `E0207` arity), allocate nothing when lent, bar `linear` captures from `Fn`/`FnMut` (`E0310`) and `Box` (`E0205`), and in Stage 1 require typed capture bindings (`E0102`) without enclosing type parameters (`E0633`).
 
-Import the pull-stream traits from `@vesper-std/stream`. `Stream[T]` yields an `Option[T]`, `EffStream[T, r]` adds an effect row, and `TryStream[T, E]` reports errors through `Result`. `IntoStream[T, S]` consumes a receiver to make a source. `Sink[T]` accepts items and can be flushed.
+The Rust front end supplies pull-stream traits on demand, and `@vesper-std/stream` also exports them for explicit imports. `Stream[T]` yields an `Option[T]`, `EffStream[T, r]` adds an effect row, and `TryStream[T, E]` reports errors through `Result`. `IntoStream[T, S]` consumes a receiver to make a source. `Sink[T]` accepts items and can be flushed.
 
 ## 7.4 Keep macro names and authority local
 

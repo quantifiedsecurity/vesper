@@ -120,10 +120,38 @@ fn for_inout_stream_preserves_the_tail_after_break() {
 }
 
 #[test]
+fn stream_prelude_shares_linear_state_across_emissions() {
+    let out = differential(
+        "linear struct Ticket { value: u64 }
+         fn produce(sink ticket: Ticket) -> u64 eff [Emit[u64]] {
+             Emit::emit(40);
+             let Ticket { value } = ticket;
+             Emit::emit(value);
+             value
+         }
+         fn main() -> u64 {
+             handle Emit[u64] state sum = 0 in { produce(Ticket { value: 2 }) } with {
+                 return (_, sum) => sum,
+                 emit(item, sum, resume) => resume((), wrapping_add(sum, item)),
+             }
+         }",
+    );
+    assert_eq!(out, "42");
+}
+
+#[test]
+fn unrelated_source_and_local_effects_keep_their_own_names() {
+    let checked = world("fn text_len() -> u64 { \"Emit and Stream\".len() }");
+    assert!(!checked.world.effects.contains_key("Emit"));
+    assert!(checked.world.elaboration.traits.is_empty());
+    let checked = world("effect Emit {} fn use_local() eff [Emit] {}");
+    assert!(!checked.world.effects["Emit"].linear);
+}
+
+#[test]
 fn owned_stream_loops_step_once_per_iteration() {
     let out = differential(
         "affine struct Counter { current: i64 }
-         trait Stream[T] { fn next(inout self) -> Option[T]; }
          impl Stream[i64] for Counter {
              fn next(inout self) -> Option[i64] {
                  if self.current == 4 { return Option::None; }
@@ -133,7 +161,6 @@ fn owned_stream_loops_step_once_per_iteration() {
              }
          }
          affine struct Source { first: i64 }
-         trait IntoStream[T, S] { fn into_stream(sink self) -> S; }
          impl IntoStream[i64, Counter] for Source {
              fn into_stream(sink self) -> Counter {
                  let Source { first } = self;

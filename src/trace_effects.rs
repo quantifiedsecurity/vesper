@@ -136,18 +136,26 @@ pub fn with_prelude(module: &Module) -> BeaconModule<'_> {
         Item::Trait(t) => PRELUDE_NAMES.contains(&t.name.as_str()),
         _ => false,
     });
-    let mut uses = Uses::default();
+    let mut uses_beacon = false;
+    let mut uses_telemetrable = false;
     if !declares {
-        uses.module(module);
+        visit_names(module, &mut |name| {
+            let head = name.split("::").next().unwrap_or(name);
+            if head == TELEMETRABLE {
+                uses_telemetrable = true;
+            } else if PRELUDE_NAMES.contains(&head) {
+                uses_beacon = true;
+            }
+        });
     }
-    if declares || !(uses.beacon || uses.telemetrable) {
+    if !(uses_beacon || uses_telemetrable) {
         return BeaconModule {
             module: Cow::Borrowed(module),
             active: false,
         };
     }
     let mut items = crate::parser::parse(PRELUDE).module.items;
-    if uses.telemetrable {
+    if uses_telemetrable {
         items.extend(crate::parser::parse(TELEMETRABLE_PRELUDE).module.items);
     }
     let mut module = module.clone();
@@ -288,20 +296,16 @@ pub(crate) fn is_named(t: &Type, name: &str) -> bool {
     matches!(t, Type::Named(n, args) if n == name && args.is_empty())
 }
 
-#[derive(Default)]
-struct Uses {
-    beacon: bool,
-    telemetrable: bool,
+/// Visits names referenced in source types, effects, patterns and expressions.
+pub(crate) fn visit_names(module: &Module, visit: &mut dyn FnMut(&str)) {
+    Uses(visit).module(module);
 }
 
-impl Uses {
+struct Uses<'a>(&'a mut dyn FnMut(&str));
+
+impl Uses<'_> {
     fn name(&mut self, n: &str) {
-        let head = n.split("::").next().unwrap_or(n);
-        if head == TELEMETRABLE {
-            self.telemetrable = true;
-        } else if PRELUDE_NAMES.contains(&head) {
-            self.beacon = true;
-        }
+        (self.0)(n);
     }
     fn ty(&mut self, t: &Type) {
         match t {
@@ -393,6 +397,9 @@ impl Uses {
         });
     }
     fn module(&mut self, module: &Module) {
+        for bound in &module.trait_bounds {
+            self.name(&bound.trait_ref.name);
+        }
         for item in &module.items {
             match item {
                 Item::Adt(a) => a
@@ -409,6 +416,11 @@ impl Uses {
                 Item::Trait(t) => t.methods.iter().for_each(|f| self.function(f)),
                 Item::Conformance(c) => {
                     self.name(&c.trait_ref.name);
+                    c.trait_ref.args.iter().for_each(|ty| self.ty(ty));
+                    for bound in &c.where_clauses {
+                        self.name(&bound.trait_ref.name);
+                        bound.trait_ref.args.iter().for_each(|ty| self.ty(ty));
+                    }
                     self.ty(&c.self_ty);
                     c.methods.iter().for_each(|f| self.function(f));
                 }
